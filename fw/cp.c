@@ -12,7 +12,7 @@ __asm__(".section .entry, \"ax\", @progbits\n"
 
 typedef struct {
   u32 key;
-  u32 l1_base;
+  u32 l1_base, l1_end;
   u32 pc[5];
 } CacheEntry;
 
@@ -21,24 +21,26 @@ typedef struct {
   u32 retired;
   u32 ib_lo, ib_hi, ib_off, ib_len;
   u32 chunk_len, pkt_off;
-  u32 active_workers;
+  u32 pending_completions;
   u32 slot_parity;
   u32 exec_staged;
-  u32 exec_nworkers;
+  u32 staged_base, staged_end, active_base, active_end;
+  u32 exec_completions;
   u32 exec_nrects;
   u32 exec_rects[6];
 } QueueState;
 
 static CacheEntry cache_tbl[CP_CACHE_MAX];
 static u32 cache_count, cache_top, cache_epoch, global_seq;
+static u32 columns;
 static QueueState queues[CP_QUEUES];
 
 static int queue_drain(QueueState *q) {
-  if (!q->active_workers) return 1;
-  if (read32(q->done_addr) < q->active_workers) return 0;
+  if (!q->pending_completions) return 1;
+  if (read32(q->done_addr) < q->pending_completions) return 0;
   write32(q->done_addr, 0);
   fence();
-  q->active_workers = 0;
+  q->pending_completions = 0;
   return 1;
 }
 
@@ -79,26 +81,31 @@ static CacheEntry *cache_load_try(u32 prog_lo, u32 prog_hi, u32 prog_bytes, u32 
   u32 code_bytes = prog_bytes > PROG_HDR_BYTES ? prog_bytes - PROG_HDR_BYTES : 0;
   u32 aligned = (code_bytes + 63u) & ~63u;
 
-  // Evict entire cache on wrap (or table full): drain every active queue first so no running
-  // kernel is overwritten, then reset bump pointer to CODE_CACHE_BASE.
-  if (cache_count >= CP_CACHE_MAX || cache_top + aligned > CODE_CACHE_END) {
-    if (!all_queues_drain()) return (CacheEntry *)0;
-    cache_count = 0;
-    cache_top = CODE_CACHE_BASE;
+  // Reuse the front on wrap. A queued GO can still reference code after the prior
+  // kernel has retired, so protect staged slots as well as executing kernels.
+  u32 base = cache_top;
+  if (aligned > CODE_CACHE_END - CODE_CACHE_BASE) return (CacheEntry *)0;
+  if (base + aligned > CODE_CACHE_END || cache_count >= CP_CACHE_MAX) base = CODE_CACHE_BASE;
+  u32 end = base + aligned;
+  for (u32 i = 0; i < CP_QUEUES; i++) {
+    QueueState *q = &queues[i];
+    if (q->exec_staged && base < q->staged_end && q->staged_base < end) return (CacheEntry *)0;
+    if (base < q->active_end && q->active_base < end && !queue_drain(q)) return (CacheEntry *)0;
   }
+  if (base == CODE_CACHE_BASE) cache_count = 0;
 
   // Pull packed program bundle (64B header + code) from DRAM/host into CP_PROG_STAGE.
   // Can overlap with active kernels running at < cache_top!
   noc_read_sync(prog_lo, prog_hi, 0, prog_bytes, CP_PROG_STAGE);
 
-  u32 base = cache_top;
   if (aligned) send_rects((const u32 *)CP_ALL_RECTS, read32(CP_ALL_NRECTS), CP_PROG_STAGE + PROG_HDR_BYTES, base, aligned, 1);
-  cache_top += aligned;
+  cache_top = end;
   cache_epoch++;
 
   e = &cache_tbl[cache_count++];
   e->key = key;
   e->l1_base = base;
+  e->l1_end = end;
   for (u32 r = 0; r < 5; r++) {
     u32 off = read32(CP_PROG_STAGE + 4 * r);
     e->pc[r] = off ? base + (off - PROG_HDR_BYTES) : 0;
@@ -234,12 +241,16 @@ static int step_queue(QueueState *q, u32 *remote_wait) {
       }
       for (u32 r = 0; r < 5; r++) write32(buf + SLOT_PC + 4 * r, e->pc[r]);
       write32(buf + SLOT_CACHE_EPOCH, cache_epoch);
+      u32 full_grid = nworkers == 10 * columns - 2;
+      write32(buf + SLOT_COLUMN_COMPLETION, full_grid);
       write32(buf + SLOT_DONE_ADDR, q->done_addr);
       fence();
       send_rects(rects, nrects, buf + off, DISPATCH_SLOT0 + next_slot * DISPATCH_SLOT_BYTES + off, SLOT_BYTES - off, 1);
 
+      q->staged_base = e->l1_base;
+      q->staged_end = e->l1_end;
       q->exec_staged = 1;
-      q->exec_nworkers = nworkers;
+      q->exec_completions = full_grid ? columns : nworkers;
       q->exec_nrects = nrects;
       for (u32 i = 0; i < nrects; i++) q->exec_rects[i] = rects[i];
     }
@@ -251,7 +262,9 @@ static int step_queue(QueueState *q, u32 *remote_wait) {
     write32(CP_GO_SRC, ep);
     fence();
     send_rects(q->exec_rects, q->exec_nrects, CP_GO_SRC, STEP_EPOCH, 4, 0);  // the only post-barrier traffic: posted
-    q->active_workers = q->exec_nworkers;
+    q->active_base = q->staged_base;
+    q->active_end = q->staged_end;
+    q->pending_completions = q->exec_completions;
     q->exec_staged = 0;
     q->pkt_off += CP_PKT_BYTES;
     return 1;
@@ -266,6 +279,8 @@ NORETURN cp_main(void) {
   invalidate_icache();
   enable_clock_gating();
   noc_init(0);
+  // The CP occupies the rightmost worker column at translated x = columns + 2.
+  columns = (read32(NODE_ID(0)) & 63) - 2;
 
   cache_count = 0;
   cache_top = CODE_CACHE_BASE;
@@ -283,7 +298,7 @@ NORETURN cp_main(void) {
     s->stage_base = CP_CMDBUF_STAGE + q * CP_CMDBUF_CHUNK;
     s->retired = 0;
     s->ib_len = 0;
-    s->active_workers = 0;
+    s->pending_completions = 0;
     s->slot_parity = 0;
     s->exec_staged = 0;
     write32(s->done_addr, 0);

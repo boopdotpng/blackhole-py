@@ -1,4 +1,4 @@
-// void run_kernel(u32 pc, u32 slot): call a kernel with a0 = slot. The kernel may clobber every register;
+// void run_kernel(u32 slot, u32 pc): call a kernel with a0 = slot. The kernel may clobber every register;
 // it returns by falling into fw.RET_STUB, which jumps through RETURN_PC (return PC, then saved sp).
 #include "hw.h"
 .text
@@ -20,17 +20,14 @@ run_kernel:
   sw s9, 48(sp)
   sw s10, 52(sp)
   sw s11, 56(sp)
-  li t1, RETURN_PC
-  la t2, .Lreturned
-  sw t2, 0(t1)
-  sw sp, 4(t1)
-  mv ra, t2
-  mv t0, a0
-  mv a0, a1
-  jr t0
+  lui t1, %hi(RETURN_PC)
+  la ra, .Lreturned
+  sw ra, %lo(RETURN_PC)(t1)
+  sw sp, %lo(RETURN_PC + 4)(t1)
+  jr a1
 .Lreturned:
-  li t1, RETURN_PC
-  lw sp, 4(t1)
+  lui t1, %hi(RETURN_PC)
+  lw sp, %lo(RETURN_PC + 4)(t1)
   lw ra, 0(sp)
   lw gp, 4(sp)
   lw tp, 8(sp)

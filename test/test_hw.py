@@ -66,7 +66,7 @@ class TestHardware(unittest.TestCase):
     progs = []
     for k in range(18):
       val = 0x1000 + k
-      code = assemble([isa.addi()] * 2000 + li(T1, 0x20000) + li(T2, val) + [isa.sw(rs1=T1, rs2=T2, imm=0)])
+      code = assemble([isa.addi()] * 2000 + li(T1, fw.CODE_CACHE_END) + li(T2, val) + [isa.sw(rs1=T1, rs2=T2, imm=0)])
       progs.append(({"brisc": code}, val))
     for card in _hw_cards():
       with self.subTest(card=card):
@@ -76,7 +76,54 @@ class TestHardware(unittest.TestCase):
           for images, expected in [*progs, progs[0], progs[0]]:
             dev.run(images, cores=[dev.workers[0]])
             dev.synchronize()
-            self.assertEqual(struct.unpack("<I", dev.read_l1(dev.workers[0], 0x20000, 4))[0], expected)
+            self.assertEqual(struct.unpack("<I", dev.read_l1(dev.workers[0], dev.kernel_data_base, 4))[0], expected)
+        finally: dev.close()
+
+  def test_program_install_limits(self):
+    from device import Device
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          limit = dev.kernel_data_base - fw.CODE_CACHE_BASE
+          # Jump over the padding to the return stub, exercising a full-size code fill.
+          size = limit - len(fw.RET_STUB)
+          code = assemble([isa.jal(rd=0, imm=size)]) + bytes(size - 4)
+          image = {"brisc": code}
+          installed = dev.upload_program(image)
+          self.assertEqual(installed[0] >> 62, 3)
+          self.assertEqual(dev.upload_program(image), installed)
+          marker = b"kernel workspace"
+          dev.run(image, data={dev.kernel_data_base: marker})
+          dev.synchronize()
+          self.assertEqual(dev.read_l1(0, dev.kernel_data_base, len(marker)), marker)
+          with self.assertRaises(MemoryError): dev.upload_program({"brisc": code + bytes(4)})
+        finally: dev.close()
+
+  def test_cross_queue_code_wrap(self):
+    from device import Device, Signal
+    from hcq import pack_phys_rect
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          commands, done = [], []
+          for q, core in enumerate(dev.workers[:2]):
+            cq = ComputeQueue()
+            for tag in range(1, 13):
+              addr = dev.kernel_data_base + 4 * tag
+              # Distinct 8 KiB programs force repeated wraps. A wrong PC or stale
+              # instruction line leaves a missing or incorrect marker on this worker.
+              code = assemble(li(T1, addr) + li(T2, 100 * q + tag) + [isa.sw(rs1=T1, rs2=T2)]) + assemble([isa.addi()] * 2048)
+              cq.exec(*dev.upload_program({"brisc": code}), [pack_phys_rect(core)], 1)
+            done.append(Signal(dev.host, dev.alloc_host(64)))
+            commands.append(cq.signal(done[-1].addr, 1).build(dev))
+            dev.card.write(core, dev.kernel_data_base, bytes(52))
+          for q, cmd in enumerate(commands): cmd.submit(signal_timeline=False, queue=q)
+          for q, signal in enumerate(done):
+            signal.wait(1)
+            self.assertEqual(struct.unpack("<12I", dev.read_l1(q, dev.kernel_data_base + 4, 48)),
+                             tuple(100 * q + tag for tag in range(1, 13)))
         finally: dev.close()
 
   def test_kernel_abi_all_roles(self):

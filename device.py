@@ -207,6 +207,8 @@ class Buffer:
   def __repr__(self): return f"Buffer({self.shape}, {self.dtype}{', host' if self.host else ''})"
 
 class Device:
+  kernel_data_base = fw.CODE_CACHE_END
+
   def __init__(self, index:int=0):
     self.card, self.host, self.booted, self.dma = open_card(index), None, False, None
     self._launch_layouts = {}
@@ -221,7 +223,7 @@ class Device:
                       if (x, y) not in (self.dma_core, self.cp_core)]
       self._reset(self.grid)
       self.booted = True
-      # Host memory: [signal page | heap for host buffers/cmdbufs/progs | 2 DMA staging slots | unused 32 MiB tail].
+      # Host memory: [signal page | heap for host buffers/cmdbufs | 2 DMA staging slots | unused 32 MiB tail].
       # DMA from the last 16 MiB of a pin runs at ~33 GB/s instead of ~56 (cause unknown), so nothing lives there.
       stage_base, stage_size = 16 << 20, 8 << 20
       self.host = self.card.alloc_host(stage_base + 2 * stage_size + (32 << 20))
@@ -325,12 +327,14 @@ class Device:
     return offset
 
   def upload_program(self, images:dict[str, bytes]) -> tuple[int, int, int]:
-    """Upload a packed kernel binary once to pinned host memory; the CP caches it in worker L1."""
+    """Upload a packed kernel binary once to on-card DRAM; the CP caches it in worker L1."""
     blob, key = fw.pack_kernel(images)
     if key not in self._prog_cache:
-      off = self.alloc_host(len(blob), align=64)
-      self.host.mem[off:off + len(blob)] = blob
-      self._prog_cache[key] = (self.host.noc_addr + off, len(blob))
+      # A single-bank allocation costs only the padded bundle size, even for tiny programs.
+      bank = max(range(self.dram_banks), key=self.bank_top.__getitem__)
+      addr = self.alloc_dram(len(blob), bank=bank)
+      self.dma.copyin(addr, blob)
+      self._prog_cache[key] = (addr, len(blob))
     addr, nbytes = self._prog_cache[key]
     return addr, nbytes, key
 

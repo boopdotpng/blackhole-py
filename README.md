@@ -51,8 +51,9 @@ dev.close()
 ```
 
 `Device.run(images, args, cores)` takes per-role code (`brisc`, `ncrisc`, `trisc0`, `trisc1`, `trisc2`) and
-up to 128 bytes of args. It packs the code with `fw.pack_kernel`, caches it in L1, and dispatches it over the
-resident command processor (CP). For multi-packet command buffers (waits, signals, timestamps, barriers,
+up to 128 bytes of args. It packs the code with `fw.pack_kernel` and uploads each bundle once to DRAM.
+The command processor (CP) fetches missing code and multicasts it into worker L1. It can stage the next
+program while workers execute the previous one if the code ranges fit. For multi-packet command buffers (waits, signals, timestamps, barriers,
 kernargs), use [`hcq.ComputeQueue`](hcq.py). To compile C kernels, use `fw.compile_kernel`
 (see [`test/kernels/abi.c`](test/kernels/abi.c)).
 
@@ -74,10 +75,15 @@ kernargs), use [`hcq.ComputeQueue`](hcq.py). To compile C kernels, use `fw.compi
 0x00030  NCRISC_GO, WORK_READY, STEP_EPOCH
 0x00040  dispatch slot 0 ┐ 192 B each: args[128] | pc[5] | cache epoch
 0x00100  dispatch slot 1 ┘ the CP fills the next slot while the current launch runs
-0x00200  resident firmware (one image for all 5 RISCs, ~1.6 KiB)
-0x00C00  kernel code cache (125 KiB; bump-allocated and flushed when full)
-0x20000  kernel data, up to 0x180000
+0x001C0  column completion counter (full-grid launches)
+0x00200  resident firmware (one image for all 5 RISCs, 1.43 KiB)
+0x00800  worker executable code area
+0x08000  kernel data start
+0x180000 end of worker L1 (exclusive)
 ```
+
+Use `dev.kernel_data_base` for the first byte available for CBs and other persistent kernel data.
+Each worker has 30 KiB for packed executable code and 1504 KiB for kernel data.
 
 ### Launch cost
 

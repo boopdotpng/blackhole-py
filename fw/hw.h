@@ -29,15 +29,18 @@
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_CACHE_EPOCH 0x94     // monotonic; BRISC invalidates icaches on change
 #define SLOT_DONE_ADDR   0x98     // CP L1 address for worker completion atomic inc (CP_WORK_DONE + 16 * q)
+#define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_BYTES       0xA0     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
+#define COLUMN_DONE      0x1C0    // column leader's local arrival counter
+
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
-// the L1 kernel cache occupies [CODE_CACHE_BASE..CODE_CACHE_END); kernel data lives above that.
+// code starts at CODE_CACHE_BASE and kernel data starts at CODE_CACHE_END.
 #define WORKER_FW_BASE   0x200
-#define WORKER_FW_END    0xC00
-#define CODE_CACHE_BASE  0xC00
-#define CODE_CACHE_END   0x20000
+#define WORKER_FW_END    0x800
+#define CODE_CACHE_BASE  0x800
+#define CODE_CACHE_END   0x8000
 
 // ---- Command Processor (CP) core L1 (COMPUTE:0..3 queues, core (right, 10)) ----
 #define CP_QUEUES        4        // concurrent compute queues (COMPUTE:0..3)

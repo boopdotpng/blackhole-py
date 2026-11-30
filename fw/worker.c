@@ -5,7 +5,7 @@
 //   BRISC sees the new epoch, invalidates icaches if the program cache changed, pushes the slot address to each
 //   active TRISC's PCBuf (TRISCs block on PC_BUF) and to NCRISC_GO, runs its own kernel, waits for
 //   NCRISC_GO == 0 and for each active TRISC to be back on PC_BUF with its Tensix thread idle (a BRISC read
-//   of PCBUF(i)), then atomically increments CP_WORK_DONE.
+//   of PCBUF(i)), then signals completion directly or via its column leader.
 // Kernel ABI: entered with a0 = dispatch slot (args at a0 + 0); may clobber every register and must end by
 // falling into fw.RET_STUB with all of its NoC transactions complete (sent and acked). Firmware does not
 // drain the NoC or reset Tensix / sync state between kernels.
@@ -14,15 +14,16 @@
 #define SETC16(reg) (0xB2000000u | (reg) << 16)
 #define CP_COORD    ((10u << 6) | (GRID_COLS + 2))  // CP core: (right, 10)
 
-extern void run_kernel(u32 pc, u32 slot);
+extern void run_kernel(u32 slot, u32 pc);
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP) "j brisc_main\n"
         ".text\n"
         "ncrisc_entry: " SET_SP(STACK_TOP) "j ncrisc_main\n"
-        "trisc0_entry: " SET_SP(TRISC_STACK_TOP) "li a0, 0\n j trisc_main\n"
-        "trisc1_entry: " SET_SP(TRISC_STACK_TOP) "li a0, 1\n j trisc_main\n"
-        "trisc2_entry: " SET_SP(TRISC_STACK_TOP) "li a0, 2\n j trisc_main\n");
+        "trisc0_entry: li a0, 0\n j 1f\n"
+        "trisc1_entry: li a0, 1\n j 1f\n"
+        "trisc2_entry: li a0, 2\n"
+        "1: " SET_SP(TRISC_STACK_TOP) "j trisc_main\n");
 extern char ncrisc_entry[], trisc0_entry[], trisc1_entry[], trisc2_entry[];
 
 static void noc_boot(u32 niu) {
@@ -75,6 +76,7 @@ NORETURN brisc_main(void) {
   write32(NUM_WORKERS, GRID_COLS * 10 - 2);
   write32(NUM_DRAM_BANKS, BANKS);
   write32(STEP_EPOCH, 0);
+  write32(COLUMN_DONE, 0);
 
   noc_boot(0);
   reset_tensix();
@@ -99,12 +101,24 @@ NORETURN brisc_main(void) {
       if (read32(pcs + 8 + 4 * i)) { write32(PCBUF(i), slot); trisc |= 1u << i; }
     }
     fence();
-    if (pc) run_kernel(pc, slot);
+    if (pc) run_kernel(slot, pc);
     for (u32 i = 0; i < 3; i++) {
       if (trisc >> i & 1) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
     }
     if (nc) WAIT_FAST(read32(NCRISC_GO) == 0);
     fence();
+    if (read32(slot + SLOT_COLUMN_COMPLETION)) {
+      // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
+      u32 xcoord = read32(CORE_NOC) & 63;
+      if (read32(CORE_Y) != 7) {
+        noc_atomic_inc(0, COLUMN_DONE, (9u << 6) | xcoord);
+        continue;
+      }
+      u32 peers = xcoord == GRID_COLS + 2 ? 7 : 9;
+      WAIT_FAST(read32(COLUMN_DONE) == peers);
+      write32(COLUMN_DONE, 0);
+      fence();
+    }
     noc_atomic_inc(0, read32(slot + SLOT_DONE_ADDR), CP_COORD);
   }
 }
@@ -117,7 +131,7 @@ NORETURN ncrisc_main(void) {
   for (;;) {
     u32 slot;
     WAIT_FAST((slot = read32(NCRISC_GO)) != 0);
-    run_kernel(read32(slot + SLOT_PC + 4), slot);
+    run_kernel(slot, read32(slot + SLOT_PC + 4));
     fence();
     write32(NCRISC_GO, 0);
   }
@@ -136,6 +150,6 @@ NORETURN trisc_main(u32 id) {
   for (;;) {
     fence();
     u32 slot = read32(PC_BUF);  // blocks (clock gated) until BRISC pushes a slot
-    run_kernel(read32(slot + SLOT_PC + 8 + 4 * id), slot);
+    run_kernel(slot, read32(slot + SLOT_PC + 8 + 4 * id));
   }
 }

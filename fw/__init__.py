@@ -45,13 +45,14 @@ def dma_images(dram_banks: int) -> tuple[bytes, bytes]:
 
 @functools.cache
 def cp_image(dram_banks: int) -> bytes:
-  return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE, (f"-DBANKS={dram_banks}",))
+  return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE,
+                 ("-flto", "-Wl,--relax", f"-DBANKS={dram_banks}"))
 
 @functools.cache
 def worker_image(cols: int, dram_banks: int) -> bytes:
   """One resident image for all 5 worker RISCs; BRISC enters at WORKER_FW_BASE and starts the others."""
   return compile(["worker.c", "call.S", "noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 (f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
+                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
 
 def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
   """Compile a position-independent C kernel for `role`; its `.entry` must end by jumping to `_end`, where RET_STUB goes."""
