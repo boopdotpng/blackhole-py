@@ -3,13 +3,14 @@ import os
 import struct
 import time
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 import fw
 from hcq import ComputeQueue
 from hw import isa
-from test.rv import T1, T2, assemble, call, li
+from test.rv import T1, T2, assemble, li
 
 
 def _hw_cards():
@@ -78,25 +79,47 @@ class TestHardware(unittest.TestCase):
             self.assertEqual(struct.unpack("<I", dev.read_l1(dev.workers[0], 0x20000, 4))[0], expected)
         finally: dev.close()
 
-  def test_resident_noc_crosses_dram_stripes(self):
+  def test_kernel_abi_all_roles(self):
     from device import Device
+    source = Path(__file__).parent / "kernels/abi.c"
+    images = {role: fw.compile_kernel([source], role) for role in fw.ROLES}
+    args = struct.pack("<5I", *(0x1000 + i for i in range(5)))
     for card in _hw_cards():
       with self.subTest(card=card):
         dev = Device(card)
         try:
-          src, dst = dev.alloc_dram(8192), dev.alloc_dram(128)
-          payload = bytes(i % 251 for i in range(8192))
-          dev.dma.copyin(src, memoryview(payload))
-          for role, niu in (("brisc", 0), ("ncrisc", 1)):
-            code = assemble([*call(fw.FN_NOC_READ, niu, src & 0xFFFFFFFF, src >> 32, 4032, 128, 0x20000, 0),
-                             *call(fw.FN_NOC_WAIT, niu, 0, 1),
-                             *call(fw.FN_NOC_WRITE, niu, dst & 0xFFFFFFFF, dst >> 32, 0, 128, 0x20000, 1),
-                             *call(fw.FN_NOC_WAIT, niu, 1, 1)])
-            dev.run({role: code}, cores=[dev.workers[0]])
-            dev.synchronize()
-            result = bytearray(128)
-            dev.dma.copyout(result, dst)
-            self.assertEqual(result, payload[4032:4160])
+          dev.run(images, args, data={0x20000: bytes(80)})
+          dev.run(images, args)
+          dev.synchronize()
+          ids = set()
+          for core in dev.workers:
+            out = [struct.unpack_from("<3I", dev.read_l1(core, 0x20000, 80), 16 * r) for r in range(5)]
+            self.assertEqual({o[0] for o in out}, {out[0][0]}, core)
+            ids.add(out[0][0])
+            self.assertEqual([o[1:] for o in out], [(0x1000 + r, 2) for r in range(5)], core)
+          self.assertEqual(ids, set(range(len(dev.workers))))
+        finally: dev.close()
+
+  def test_back_to_back_subsets_and_args(self):
+    """Pipelined launches over changing core subsets exercise both dispatch slots; every core sums its args."""
+    from device import Device
+    code = assemble(li(T1, 0x20000) + [isa.lw(rd=T2, rs1=T1, imm=0), isa.lw(rd=8, rs1=10, imm=0),
+                                       isa.add(rd=T2, rs1=T2, rs2=8), isa.sw(rs1=T1, rs2=T2, imm=0)])
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          dev.run({"brisc": code}, data={0x20000: bytes(4)})
+          dev.synchronize()
+          dev.run({"brisc": code}, struct.pack("<I", 0))  # reset baseline was written above
+          subsets = [None, dev.workers[:1], dev.workers[1:2], dev.worker_grid(4, 10), [dev.workers[-1]], dev.worker_grid(12, 3)]
+          expect = {c: 0 for c in dev.workers}
+          for i in range(600):
+            cores = subsets[i % len(subsets)]
+            dev.run({"brisc": code}, struct.pack("<I", i + 1), cores=cores)
+            for c in (dev.workers if cores is None else cores): expect[c] += i + 1
+          dev.synchronize()
+          for c in dev.workers: self.assertEqual(struct.unpack("<I", dev.read_l1(c, 0x20000, 4))[0], expect[c], c)
         finally: dev.close()
 
 

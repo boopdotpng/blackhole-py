@@ -1,10 +1,8 @@
-// Kernel call trampoline (adapted from blackhole-py-archive/fw/call.S).
-// Compiled kernels use gp = LOCAL_MEM + 2048 (0xFFB00800) as spill base (offsets >= 0),
-// tp = SECOND + 2048, and t0 = PC_BUF + 2048 (TRISC0). The return vector lives below
-// spill slot 0 at -16(gp) = 0xFFB007F0 (return PC) and -12(gp) = 0xFFB007F4 (saved sp).
+// void run_kernel(u32 pc, u32 slot): call a kernel with a0 = slot. The kernel may clobber every register;
+// it returns by falling into fw.RET_STUB, which jumps through RETURN_PC (return PC, then saved sp).
+#include "hw.h"
 .text
 .global run_kernel
-// void run_kernel(u32 pc, u32 tp_val, u32 t0_val)
 run_kernel:
   addi sp, sp, -64
   sw ra, 0(sp)
@@ -22,17 +20,17 @@ run_kernel:
   sw s9, 48(sp)
   sw s10, 52(sp)
   sw s11, 56(sp)
-  li gp, 0xffb00800
-  mv tp, a1
-  la t1, .Lreturned
-  sw t1, -16(gp)
-  sw sp, -12(gp)
-  mv ra, t1
-  mv t0, a2
-  jr a0
+  li t1, RETURN_PC
+  la t2, .Lreturned
+  sw t2, 0(t1)
+  sw sp, 4(t1)
+  mv ra, t2
+  mv t0, a0
+  mv a0, a1
+  jr t0
 .Lreturned:
-  li gp, 0xffb00800
-  lw sp, -12(gp)
+  li t1, RETURN_PC
+  lw sp, 4(t1)
   lw ra, 0(sp)
   lw gp, 4(sp)
   lw tp, 8(sp)

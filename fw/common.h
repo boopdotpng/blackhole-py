@@ -55,12 +55,6 @@ INLINE void invalidate_icache(void) {
 
 #define TT(w) __asm__ volatile(".word %0" :: "i"((u32)(w) << 2 | (u32)(w) >> 30) : "memory")
 
-INLINE void tensix_drain(void) {
-  write32(COPROCESSOR_DONE_CHECK, 0);
-  u32 v = read32(COPROCESSOR_DONE_CHECK);
-  __asm__ volatile("andi %0, %0, 0" : "+r"(v) :: "memory");
-}
-
 #define STR_(x) #x
 #define STR(x) STR_(x)
 #define SET_SP(stack) "li sp, " STR(stack) "\n"

@@ -6,57 +6,37 @@
 #define ROLE_TRISC1 3
 #define ROLE_TRISC2 4
 
-// ---- Worker L1 layout (0x0 holds `jal WORKER_BRISC_BASE`) ----
+// ---- Worker L1 layout (0x0 holds `jal WORKER_FW_BASE`) ----
 #define L1_SIZE          0x180000
-#define SUBORDINATE_SYNC 0x14     // 1 byte per NCRISC/TRISC0..2: 2=up, NCRISC 0x80=go / 0=done
-#define STEP_TOKEN       0x18     // BRISC -> TRISC0..2 per-dispatch token
-#define LEADER_COORD     0x1C     // CP NoC0 coord (target of worker completion atomic inc)
-#define WORKER_X         0x20     // logical worker column, set by worker boot
-#define WORKER_Y         0x24     // logical worker row, set by worker boot
-#define WORKER_ID        0x28     // x * 10 + y
-#define NUM_WORKERS      0x2C     // active worker count (followed by dram_banks, grid_cols)
-#define DRAM_BANKS_L1    0x30
-#define GRID_COLS_L1     0x34
-#define FN_NOC_INC       0x38     // jal x0 trampolines to resident RV32 ABI functions
-#define WORK_DONE        0x40     // completion arrival counter (on CP core)
-#define HOST_SIGNAL_ADDR 0x48     // legacy unused on workers
-#define LAUNCH_SEQUENCE  0x50
-#define TENSIX_READY     0x58     // TRISC0 -> TRISC1/2: BRISC Tensix reset drained for token
-#define WORK_READY       0x5C     // worker BRISC sets 1 once resident boot completes
-#define ROLE_PC          0x60     // resident NCRISC, TRISC0..2 boot entry PCs
-#define FN_NOC_READ      0x70
-#define FN_NOC_WRITE     0x74
-#define FN_NOC_WAIT      0x78
-#define FN_NOC_MCAST     0x7C
+// Core info, written once by BRISC at boot; read-only for kernels.
+#define CORE_X           0x10     // logical worker column
+#define CORE_Y           0x14     // logical worker row
+#define CORE_ID          0x18     // CORE_X * GRID_Y + CORE_Y (dense 0..NUM_WORKERS-1)
+#define CORE_NOC         0x1C     // own translated NoC0 coord (y << 6 | x)
+#define GRID_X           0x20     // logical worker columns
+#define GRID_Y           0x24     // logical worker rows
+#define NUM_WORKERS      0x28
+#define NUM_DRAM_BANKS   0x2C
+// Firmware handshakes
+#define NCRISC_GO        0x30     // BRISC -> NCRISC: dispatch slot address; NCRISC writes 0 when done
+#define WORK_READY       0x34     // BRISC sets 1 once resident boot completes
+#define STEP_EPOCH       0x38     // CP -> worker: launch epoch, written after the slot (same ordered VC)
+// Double-buffered dispatch slots: launch `epoch` uses slot epoch & 1, written by the CP while the previous
+// launch is still running. Kernels get the slot address in a0; args are at offset 0.
+#define DISPATCH_SLOT0   0x40
+#define DISPATCH_SLOT_BYTES 0xC0
+#define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
+#define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
+#define SLOT_CACHE_EPOCH 0x94     // monotonic; BRISC invalidates icaches on change
+#define SLOT_BYTES       0xA0     // bytes the CP sends per slot
+#define ARG_BYTES        128
 
-// Contiguous 192-byte dispatch mailbox (64B-aligned, multicast by CP before each launch):
-//   [0x080..0x0FF] ARG_BASE (16 x u64 kernel args)
-//   [0x100..0x113] KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
-//   [0x114]        DISP_NUM_WORKERS
-//   [0x118]        DISP_CB_MASK (bitmask of CBs 0..31 to zero)
-//   [0x11C]        DISP_FLAGS (bit 0 = FLAG_CLEAR_MCAST)
-//   [0x120]        DISP_CACHE_EPOCH (monotonic; workers invalidate icache on change)
-//   [0x13C]        STEP_EPOCH (written last on same VC; change wakes worker BRISC)
-#define ARG_BASE         0x80
-#define DISPATCH_HDR     0x100
-#define KERNEL_PC        0x100
-#define DISP_NUM_WORKERS 0x114
-#define DISP_CB_MASK     0x118
-#define DISP_FLAGS       0x11C
-#define DISP_CACHE_EPOCH 0x120
-#define STEP_EPOCH       0x13C
-#define GATHER_INDEX     0x140    // private BRISC indirect-read result, after dispatch mailbox
-#define DISPATCH_BYTES   0xC0     // 0x80..0x13F (192 bytes)
-#define FLAG_CLEAR_MCAST 1u
-
-// Resident worker firmware occupies [0x200..0x4000); L1 kernel cache occupies [0x4000..0x1EC00).
+// Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
+// the L1 kernel cache occupies [CODE_CACHE_BASE..CODE_CACHE_END); kernel data lives above that.
 #define WORKER_FW_BASE   0x200
-#define WORKER_FW_END    0x4000
-#define CODE_CACHE_BASE  0x4000
-#define CODE_CACHE_END   0x1EC00
-#define MCAST_CTRL_BASE  0x1EC00  // 1 KiB, cleared before each multicast launch
-#define NOC_READ_SCRATCH 0x1F000  // two private 2 KiB stages for unaligned resident transfers
-#define NOC_READ_STAGE   0x800
+#define WORKER_FW_END    0xC00
+#define CODE_CACHE_BASE  0xC00
+#define CODE_CACHE_END   0x20000
 
 // ---- Command Processor (CP) core L1 (COMPUTE:0 queue, core (right, 10)) ----
 #define CP_WORK_DONE     0x40     // atomic-inc target for worker completions
@@ -69,14 +49,15 @@
 #define CP_READY         0xA0     // CP writes 1 once booted
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
-#define CP_SCRATCH       0x4000   // 256 B, 64B-aligned (signal read/write, timestamps)
-#define CP_DISPATCH_BUF  0x4100   // 256 B, 64B-aligned (staged 192B dispatch mailbox)
+#define CP_SCRATCH       0x4000   // 128 B, 64B-aligned (signal read/write, timestamps)
+#define CP_GO_SRC        (0x4080 + (STEP_EPOCH & 63)) // epoch word, same 64B offset as STEP_EPOCH
+#define CP_DISPATCH_BUF  0x4100   // staged dispatch slot
 #define CP_RING          0x5000   // CP_DEPTH x CP_IB_BYTES indirect buffer ring
 #define CP_DEPTH         64
 #define CP_IB_BYTES      32
 #define CP_CMDBUF_STAGE  0x8000   // 16 KiB = 256 x 64B HCQ2 packets
 #define CP_CMDBUF_CHUNK  0x4000
-#define CP_PROG_STAGE    0x10000  // 128 KiB staging for program binary cache fills
+#define CP_PROG_STAGE    0x10000  // staging for program binary cache fills (up to CODE_CACHE_END - CODE_CACHE_BASE)
 #define CP_PKT_BYTES     64       // fixed 64-byte HCQ2 packet size
 #define CP_CACHE_MAX     64       // max resident programs tracked in L1 cache
 
@@ -90,7 +71,7 @@
 #define PKT_MEM_BARRIER  6
 
 // Program bundle header (first 64 bytes at prog_addr in DRAM/host)
-#define PROG_HDR_BYTES   64
+#define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code from the blob start (0 = inactive)
 
 // ---- DMA core L1 (COPY:0 queue, core (right, 11)) ----
 #define PACKET           0x20     // bytes per host-written DMA descriptor
@@ -116,15 +97,12 @@
 #define DMA_STAGING      0x10000  // 2 engines x DMA_SLOTS x DMA_BATCH
 
 #define LOCAL_MEM                0xFFB00000  // each RISC's private data RAM
-#define NOC_BASELINE             (LOCAL_MEM + 0x100) // private pre-kernel transaction counters
-#define CB_RING_OFF              (LOCAL_MEM + 0x600) // 32 x u32 per-RISC CB ring byte offsets (-512(gp)..-388(gp))
-#define RETURN_VEC               (LOCAL_MEM + 0x7F0) // -16(gp): return PC; -12(gp): saved sp
+#define RETURN_PC                (LOCAL_MEM + 0x7F0) // kernel return vector: return PC, then saved sp
 #define STACK_TOP                0xFFB01FF0
 #define TRISC_STACK_TOP          0xFFB00FF0
 #define TDMA_CLK_GATE_EN         0xFFB11024
 #define SOFT_RESET               0xFFB121B0
 #define RESET_BRISC              (1u << 11)
-#define RESET_TRISC0             (1u << 12)
 #define RESET_NCRISC             (1u << 18)
 #define RESET_ALL                0x47800
 #define WALL_CLOCK_L             0xFFB121F0
@@ -135,22 +113,11 @@
 #define NCRISC_RESET_PC_OVERRIDE 0xFFB1223C
 #define DEST_CG_CTRL             0xFFB12240
 
-// ---- Overlay stream registers, reused as CB counters like tt-metal (only the low 16 bits count) ----
-#define OVERLAY_STREAMS 0xFFB40000
-#define STREAM_STRIDE   0x1000
-#define CBS             32
-#define CB_STREAM0      8
-#define CB_PUSHED       8
-#define CB_POPPED       10
-
 // ---- Tensix MMIO windows ----
 #define REGFILE                0xFFE00000  // this thread's 64 Tensix GPRs
 #define INSTRN_BUF             0xFFE40000  // a store pushes one Tensix instruction
-#define PC_BUF                 0xFFE80000
-#define PCBUF(i)               (0xFFE80000 + (i) * 0x10000)
-#define COPROCESSOR_DONE_CHECK 0xFFE80004  // load returns once every Tensix instruction from this thread has finished
-#define MAILBOX_TO_BRISC       0xFFEC0000
-#define MAILBOX_FROM(i)        (0xFFEC1000 + (i) * 0x1000)
+#define PC_BUF                 0xFFE80000  // TRISC: blocking pop of the BRISC -> TRISC FIFO
+#define PCBUF(i)               (0xFFE80000 + (i) * 0x10000) // BRISC: push; read waits for TRISC i idle
 #define TENSIX_CFG             0xFFEF0000  // Config bank (hw/cfg.py), 4 bytes per word
 
 // Config bank words boot touches (hw/cfg.py has the fields)
@@ -180,12 +147,13 @@
 #define CMD_BUF_STRIDE      0x800
 #define NOC_MAX_BURST       0x4000
 #define NOC_ID_LOGICAL      0x148
+#define NOC_CLEAR_OUTSTANDING 0x60 // write a tid mask to zero NOC_OUTSTANDING counters
+#define NOC_WR_ACK_RECEIVED 0x204  // NIU_MST_WR_ACK_RECEIVED: one per acked packet per receiving tile
 #define NOC_OUTSTANDING     0x240  // + 4 * tid: reads and write acks in flight
 #define NOC_OUTGOING        0x280  // + 4 * tid: writes not yet sent out of L1
 #define CTRL_WRITE          (1u << 1)
 #define CTRL_BRCST_PACKET   (1u << 5)
-#define CTRL_BRCST_SRC_INCLUDE (1u << 17)
-#define CTRL_RESP_MARKED    (1u << 4)
+#define CTRL_RESP_MARKED    (1u << 4)  // non-posted: receivers ack once every byte is committed
 #define CTRL_VC_STATIC      (1u << 7)
 
 // ---- Topology, translated NoC coordinates (y << 6 | x) ----

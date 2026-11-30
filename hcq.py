@@ -99,7 +99,7 @@ class ComputeQueue:
     return rel
 
   def exec(self, prog_addr: int, prog_bytes: int, prog_key: int, rects: list[int], nworkers: int,
-           args_rel: int | None = None, *, flags: int = fw.FLAG_CLEAR_MCAST, args_bytes: int = 128):
+           args_rel: int | None = None, *, flags: int = 0, args_bytes: int = 128):
     if not 1 <= len(rects) <= 6: raise ValueError(f"PKT_EXEC supports 1..6 rects, got {len(rects)}")
     off = self._emit(
       fw.PKT_EXEC, flags,

@@ -222,12 +222,10 @@ class Device:
       self.kernel_signal, self.kernel_sequence = Signal(self.host, 16), 0
       self.heap, self.heap_end, self.dram_top = mmap.PAGESIZE, stage_base, 0
       self.dram_limit = self.dram_banks * DRAM_BANK_SIZE
-      self._arena_addr, self._arena_size, self._arena_gen = 0, 0, 0
-      self._linked_schedules: dict = {}
       self.dma = DMA(self.card, self.host, stage_base, stage_size)
       self._prog_cache: dict[int, tuple[int, int]] = {}
       self._cp_window, self._cp_submitted = None, 0
-      self._run_ring_off = self.alloc_host(fw.CP_DEPTH * (256 + 128), align=64)
+      self._run_ring_off = self.alloc_host(fw.CP_DEPTH * (128 + fw.ARG_BYTES), align=64)
       self._run_ring_seq = [0] * fw.CP_DEPTH
       self._boot_dma()
       self._boot_cp()
@@ -284,30 +282,15 @@ class Device:
     self.dram_top = end
     return dram(offset, page, banks)
 
-  def ensure_arena(self, size:int, page:int=DRAM_PAGE_MAX) -> int:
-    """Reusable transient DRAM arena carved from the top of DRAM so it never collides with persistent allocs."""
-    if size <= 0: return 0
-    if size <= self._arena_size: return self._arena_addr
-    if self._arena_size: self.synchronize()
-    banks = self.dram_banks
-    aligned = round_up(size, banks * DRAM_PAGE_MAX)
-    new_limit = (self.dram_banks * DRAM_BANK_SIZE - aligned) // (banks * DRAM_PAGE_MAX) * (banks * DRAM_PAGE_MAX)
-    if new_limit < self.dram_top: raise MemoryError(f"can't allocate {size}-byte DRAM arena")
-    self.dram_limit = new_limit
-    self._arena_size = aligned
-    self._arena_addr = dram(new_limit, page, banks)
-    self._arena_gen += 1
-    return self._arena_addr
-
   def alloc_host(self, size:int, align:int=64) -> int:
     offset = round_up(self.heap, align)
     if offset + size > self.heap_end: raise MemoryError(f"host heap is full: {size} bytes requested")
     self.heap = offset + size
     return offset
 
-  def upload_program(self, images:dict[str, bytes], cb_mask:int=0xFFFFFFFF) -> tuple[int, int, int]:
-    """Upload a packed kernel binary once to pinned host memory; CP caches it in worker L1."""
-    blob, key = fw.pack_kernel(images, cb_mask)
+  def upload_program(self, images:dict[str, bytes]) -> tuple[int, int, int]:
+    """Upload a packed kernel binary once to pinned host memory; the CP caches it in worker L1."""
+    blob, key = fw.pack_kernel(images)
     if key not in self._prog_cache:
       off = self.alloc_host(len(blob), align=64)
       self.host.mem[off:off + len(blob)] = blob
@@ -364,63 +347,37 @@ class Device:
     self._launch_layouts[key] = workers, rectangles
     return workers, rectangles
 
-  def run(self, images:dict[str, bytes], data:dict[int, bytes]|None=None, cores=None) -> int:
-    # Single-kernel dispatch through the resident HCQ2 Command Processor (no SOFT_RESET,
-    # no per-launch firmware/code upload on L1 cache hits). Preserves full compatibility
-    # with tests passing arbitrary L1 `data={addr: blob}` staging blocks.
+  def run(self, images:dict[str, bytes], args:bytes=b"", cores=None, data:dict[int, bytes]|None=None) -> int:
+    """Launch per-role code `images` on `cores` (default: every worker) with up to 128 bytes of `args`.
+    `data` is written to each target's L1 first (synchronizes). Returns the kernel signal sequence."""
+    if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
     workers, targets = self._launch_layout(cores)
     prog_addr, prog_bytes, prog_key = self.upload_program(images)
-
-    arg_blob = b""
-    extra = None
     if data:
-      if list(data.keys()) == [fw.ARG_BASE] and len(data[fw.ARG_BASE]) <= 128:
-        arg_blob = data[fw.ARG_BASE]
-      else:
-        extra = {}
-        for addr, blob in data.items():
-          if addr == fw.ARG_BASE and len(blob) <= 128: arg_blob = blob
-          else: extra[addr] = blob
-    if extra:
       self.synchronize()
       for target in targets:
-        for addr, blob in extra.items(): self.card.write(target, addr, blob)
+        for addr, blob in data.items(): self.card.write(target, addr, blob)
 
     slot = self.kernel_sequence % fw.CP_DEPTH
     if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
-    base_off = self._run_ring_off + slot * (256 + 128)
-    cmd_off, args_off = base_off, base_off + 256
-    args_addr, args_bytes = 0, 0
-    if arg_blob:
-      buf = bytearray(128)
-      buf[:len(arg_blob)] = arg_blob
-      self.host.mem[args_off:args_off + 128] = buf
-      args_addr, args_bytes = self.host.noc_addr + args_off, 128
+    cmd_off = self._run_ring_off + slot * (128 + fw.ARG_BYTES)
+    args_off = cmd_off + 128
+    if args: self.host.mem[args_off:args_off + len(args)] = args
+    args_addr = self.host.noc_addr + args_off if args else 0
 
     rects = [pack_phys_rect(t) for t in targets]
     sequence = self.kernel_sequence + 1
-    pkts = bytearray(128)
-    struct.pack_into(
-      "<16I", pkts, 0,
-      fw.PKT_EXEC, fw.FLAG_CLEAR_MCAST,
-      prog_addr & 0xFFFFFFFF, prog_addr >> 32,
-      prog_bytes, prog_key & 0xFFFFFFFF,
-      args_addr & 0xFFFFFFFF, args_addr >> 32,
-      len(workers), (args_bytes << 8) | len(rects),
-      *rects, *(0,) * (6 - len(rects)),
-    )
-    struct.pack_into(
-      "<16I", pkts, 64,
-      fw.PKT_SIGNAL, 0,
-      self.kernel_signal.addr & 0xFFFFFFFF, self.kernel_signal.addr >> 32,
-      sequence & 0xFFFFFFFF, sequence >> 32,
-      *(0,) * 10,
-    )
-    self.host.mem[cmd_off:cmd_off + 128] = pkts
+    struct.pack_into("<16I", self.host.mem, cmd_off,
+                     fw.PKT_EXEC, 0, prog_addr & 0xFFFFFFFF, prog_addr >> 32, prog_bytes, prog_key,
+                     args_addr & 0xFFFFFFFF, args_addr >> 32, len(workers), (len(args) << 8) | len(rects),
+                     *rects, *(0,) * (6 - len(rects)))
+    struct.pack_into("<16I", self.host.mem, cmd_off + 64,
+                     fw.PKT_SIGNAL, 0, self.kernel_signal.addr & 0xFFFFFFFF, self.kernel_signal.addr >> 32,
+                     sequence & 0xFFFFFFFF, sequence >> 32, *(0,) * 10)
     self.kernel_sequence = sequence
     self._run_ring_seq[slot] = sequence
     self.submit_cp(self.host.noc_addr + cmd_off, 128)
-    return fw.CODE_CACHE_BASE + prog_bytes - fw.PROG_HDR_BYTES
+    return sequence
 
   def close(self):
     if self.card is None: return
@@ -465,17 +422,11 @@ class Device:
       if time.monotonic() > deadline: raise TimeoutError("CP core failed to boot")
 
   def _boot_workers(self):
-    image, pcs = fw.worker_images(self.dram_banks)
     header = bytearray(fw.WORKER_FW_BASE)
-    struct.pack_into("<I", header, 0, isa.jal(imm=pcs["brisc"]))
-    struct.pack_into("<I", header, fw.LEADER_COORD, coord(*self.cp_core))
-    struct.pack_into("<3I", header, fw.NUM_WORKERS, len(self.workers), self.dram_banks, self.cols)
-    struct.pack_into("<4I", header, fw.ROLE_PC, *(pcs[r] for r in fw.ROLES[1:]))
-    payload = bytes(header) + image
-    for rect in self.worker_rects:
-      self.card.write(rect, 0, payload)
-    for rect in self.worker_rects:
-      self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
+    struct.pack_into("<I", header, 0, isa.jal(imm=fw.WORKER_FW_BASE))
+    payload = bytes(header) + fw.worker_image(self.cols, self.dram_banks)
+    for rect in self.worker_rects: self.card.write(rect, 0, payload)
+    for rect in self.worker_rects: self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
     for core in self.workers:
       while self.card.read32(core, fw.WORK_READY) != 1:

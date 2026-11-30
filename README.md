@@ -50,10 +50,44 @@ print(struct.unpack("<I", dev.read_l1(dev.workers[0], 0x20000, 4)))
 dev.close()
 ```
 
-`Device.run` takes per-role code images (`brisc`, `ncrisc`, `trisc0`, `trisc1`, `trisc2`), packs them with
-`fw.pack_kernel`, caches them in L1, and dispatches over the resident CP. For multi-packet command buffers
-(waits, signals, timestamps, barriers, kernargs) build them with [`hcq.ComputeQueue`](hcq.py).
-C kernels can be compiled with `fw.compile_kernel` (see [`test/kernels/noc_mcast.c`](test/kernels/noc_mcast.c)).
+`Device.run(images, args, cores)` takes per-role code (`brisc`, `ncrisc`, `trisc0`, `trisc1`, `trisc2`) and
+up to 128 bytes of args. It packs the code with `fw.pack_kernel`, caches it in L1, and dispatches it over the
+resident command processor (CP). For multi-packet command buffers (waits, signals, timestamps, barriers,
+kernargs), use [`hcq.ComputeQueue`](hcq.py). To compile C kernels, use `fw.compile_kernel`
+(see [`test/kernels/abi.c`](test/kernels/abi.c)).
+
+### Kernel ABI
+
+- Every worker core receives the same program. Each RISC is entered at its role's offset with `a0` = the
+  dispatch slot, and the kernel args are at `a0 + 0`.
+- The kernel may clobber every register. It returns by falling off the end of its code into `fw.RET_STUB`.
+- Before returning, the kernel must complete all of its NoC transactions (sent and acked).
+- The firmware does not drain the NoC, and it resets Tensix and sync state only at boot.
+- Core info is read-only at fixed L1 addresses, written once by BRISC at boot: `CORE_X`, `CORE_Y`,
+  `CORE_ID` (dense, `0..NUM_WORKERS-1`), `CORE_NOC`, `GRID_X`, `GRID_Y`, `NUM_WORKERS`, `NUM_DRAM_BANKS`.
+
+### Worker L1 map ([`fw/hw.h`](fw/hw.h))
+
+```
+0x00000  jal → firmware
+0x00010  core info (8 × u32, written by BRISC at boot)
+0x00030  NCRISC_GO, WORK_READY, STEP_EPOCH
+0x00040  dispatch slot 0 ┐ 192 B each: args[128] | pc[5] | cache epoch
+0x00100  dispatch slot 1 ┘ the CP fills the next slot while the current launch runs
+0x00200  resident firmware (one image for all 5 RISCs, ~1.6 KiB)
+0x00C00  kernel code cache (125 KiB; bump-allocated and flushed when full)
+0x20000  kernel data, up to 0x180000
+```
+
+### Launch cost
+
+`python3 test/bench_launch.py` on a P150 with all 138 workers:
+
+| | per launch |
+|---|---|
+| back-to-back no-op kernels in one command buffer | ~1.0 µs |
+| `run` + `synchronize` round trip from the host | ~7 µs |
+| back-to-back with a new 4 KiB program every launch | ~2.6 µs |
 
 ---
 
@@ -73,7 +107,7 @@ python3 smi.py -r
 
 ## Layout
 
-- [`fw/`](fw/) — resident RISC-V firmware: Command Processor (`cp.c`), DMA engines (`dma.c`), 5-RISC worker loop (`worker.c`), NoC/multicast helpers (`noc.c`), and the L1 layout / MMIO map (`hw.h`)
+- [`fw/`](fw/) — resident RISC-V firmware: command processor (`cp.c`), DMA engines (`dma.c`), worker dispatch loop (`worker.c`, `call.S`), NoC helpers (`noc.c`), and the L1 layout / MMIO map (`hw.h`)
 - [`hw/`](hw/) — Blackhole RV32IM + Tensix instruction encodings (`isa.py`), Tensix config fields (`cfg.py`), and measured SFPU latency/hazard model (`sfpu_lat.py`)
 - [`device.py`](device.py) — card bring-up, DRAM/host buffers, DMA, `FaceBuffer`, and kernel launch
 - [`hcq.py`](hcq.py) — HCQ2 command queue builder for the CP
@@ -88,4 +122,5 @@ python3 smi.py -r
 ```sh
 python3 -m pytest -q test           # firmware builds, program packing, CP packet encoding
 BH_HW=1 python3 -m pytest -q test   # hardware tests on both P150 cards (BH_DEVICE=N for one)
+python3 test/bench_launch.py        # launch latency / throughput
 ```

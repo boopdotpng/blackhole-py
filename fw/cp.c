@@ -1,7 +1,8 @@
 // HCQ2-compatible Command Processor (COMPUTE:0 queue, running on core (right, 10)).
-// Streams 64-byte packets from host/DRAM indirect command buffers, manages the worker L1
-// program cache (bump-allocated with flush-on-full + monotonic cache_epoch), overlaps
-// kernargs / program fetch with the running kernel, and executes WAIT/SIGNAL/TIMESTAMP/BARRIER.
+// Streams 64-byte packets from host/DRAM indirect command buffers and executes EXEC/WAIT/SIGNAL/TIMESTAMP/BARRIER.
+// EXEC overlaps everything it can with the running kernel: program cache fill (bump-allocated, flush-on-full,
+// monotonic cache_epoch), kernargs fetch, and the write of the next dispatch slot. After the barrier only the
+// 4-byte STEP_EPOCH goes out.
 #include "noc.h"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
@@ -12,7 +13,6 @@ typedef struct {
   u32 key;
   u32 l1_base;
   u32 pc[5];
-  u32 cb_mask;
 } CacheEntry;
 
 static CacheEntry cache_tbl[CP_CACHE_MAX];
@@ -32,10 +32,12 @@ static void noc_read_sync(u32 lo, u32 hi, u32 off, u32 size, u32 local) {
   noc_wait(0, 0, 1);
 }
 
-static void mcast_all_workers(u32 local, u32 remote, u32 size) {
-  u32 n = read32(CP_ALL_NRECTS);
-  for (u32 i = 0; i < n; i++) noc_send_rect(0, local, remote, read32(CP_ALL_RECTS + 4 * i), size, 2);
+// acked: return once every byte has landed in every tile; otherwise once the source buffer is reusable.
+static void send_rects(const u32 *rects, u32 n, u32 local, u32 remote, u32 size, u32 acked) {
+  u32 before = noc_acks(0), expect = 0;
+  for (u32 i = 0; i < n; i++) expect += noc_send_rect(0, local, remote, rects[i], size, 2, acked);
   noc_send_rect_flush(0, 2);
+  if (acked) noc_wait_acks(0, 2, before, expect);
 }
 
 static CacheEntry *cache_lookup(u32 key) {
@@ -66,7 +68,7 @@ static CacheEntry *cache_load(u32 prog_lo, u32 prog_hi, u32 prog_bytes, u32 key)
   noc_read_sync(prog_lo, prog_hi, 0, prog_bytes, CP_PROG_STAGE);
 
   u32 base = cache_top;
-  if (aligned) mcast_all_workers(CP_PROG_STAGE + PROG_HDR_BYTES, base, aligned);
+  if (aligned) send_rects((const u32 *)CP_ALL_RECTS, read32(CP_ALL_NRECTS), CP_PROG_STAGE + PROG_HDR_BYTES, base, aligned, 1);
   cache_top += aligned;
   cache_epoch++;
 
@@ -77,7 +79,6 @@ static CacheEntry *cache_load(u32 prog_lo, u32 prog_hi, u32 prog_bytes, u32 key)
     u32 off = read32(CP_PROG_STAGE + 4 * r);
     e->pc[r] = off ? base + (off - PROG_HDR_BYTES) : 0;
   }
-  e->cb_mask = read32(CP_PROG_STAGE + 20);
   return e;
 }
 
@@ -130,36 +131,28 @@ static void run_pkt(const u32 *p) {
   if (op == PKT_EXEC) {
     u32 prog_lo = p[2], prog_hi = p[3], prog_bytes = p[4], prog_key = p[5];
     u32 args_lo = p[6], args_hi = p[7], nworkers = p[8];
-    u32 nrects = p[9] & 0xFFu, args_bytes = p[9] >> 8;
+    u32 nrects = p[9] & 0xFFu, args_bytes = MIN(p[9] >> 8, ARG_BYTES);
+    const u32 *rects = p + 10;
+    (void)flags;
 
-    // Overlap program cache fill and kernargs read with the currently executing kernel.
+    // Everything up to the barrier overlaps the running kernel: it uses the other dispatch slot. The slot (and
+    // any program fill) is acked before STEP_EPOCH goes out, since the NoC doesn't order disjoint writes.
     CacheEntry *e = cache_load(prog_lo, prog_hi, prog_bytes, prog_key);
+    u32 ep = step_epoch + 1, buf = CP_DISPATCH_BUF, off = SLOT_PC;
     if (args_bytes && (args_lo || args_hi)) {
-      noc_read_sync(args_lo, args_hi, 0, args_bytes, CP_DISPATCH_BUF);
-    } else {
-      for (u32 i = 0; i < 32; i++) write32(CP_DISPATCH_BUF + 4 * i, 0);
+      noc_read_sync(args_lo, args_hi, 0, args_bytes, buf);
+      off = 0;
     }
-
-    // Wait for prior kernel before writing live worker dispatch mailboxes.
-    exec_barrier();
-
-    u32 ep = ++step_epoch;
-    u32 hdr = CP_DISPATCH_BUF + 0x80;
-    for (u32 r = 0; r < 5; r++) write32(hdr + 4 * r, e->pc[r]);
-    write32(hdr + 20, nworkers);
-    write32(hdr + 24, e->cb_mask);
-    write32(hdr + 28, flags);
-    write32(hdr + 32, cache_epoch);
-    write32(hdr + 60, ep);
+    for (u32 r = 0; r < 5; r++) write32(buf + SLOT_PC + 4 * r, e->pc[r]);
+    write32(buf + SLOT_CACHE_EPOCH, cache_epoch);
     fence();
+    send_rects(rects, nrects, buf + off, DISPATCH_SLOT0 + (ep & 1) * DISPATCH_SLOT_BYTES + off, SLOT_BYTES - off, 1);
 
-    // Send [0x80..0x13B] then STEP_EPOCH (0x13C) on the same ordered static VC.
-    for (u32 i = 0; i < nrects; i++) {
-      u32 rect = p[10 + i];
-      noc_send_rect(0, CP_DISPATCH_BUF, ARG_BASE, rect, DISPATCH_BYTES - 4, 2);
-      noc_send_rect(0, CP_DISPATCH_BUF + DISPATCH_BYTES - 4, STEP_EPOCH, rect, 4, 2);
-    }
-    noc_send_rect_flush(0, 2);
+    exec_barrier();
+    step_epoch = ep;
+    write32(CP_GO_SRC, ep);
+    fence();
+    send_rects(rects, nrects, CP_GO_SRC, STEP_EPOCH, 4, 0);  // the only post-barrier traffic: posted
     active_workers = nworkers;
     return;
   }

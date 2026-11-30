@@ -17,8 +17,8 @@ CFLAGS = [
 ]
 SOURCES = sorted(p for p in HERE.iterdir() if p.suffix in (".c", ".S", ".h", ".ld"))  # all of it goes in the cache key
 
-# 8-byte return stub appended to every compiled role body: lw t0, -16(gp); jr t0
-RET_STUB = struct.pack("<II", 0xFF01A283, 0x00028067)
+# Return stub appended to every role body: lui t0, 0xFFB00; lw t0, 0x7F0(t0); jr t0  (jumps through RETURN_PC)
+RET_STUB = struct.pack("<3I", 0xFFB002B7, 0x7F02A283, 0x00028067)
 
 def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = (), ld: str = "link.ld") -> bytes:
   srcs = [HERE / s for s in srcs]
@@ -48,47 +48,31 @@ def cp_image(dram_banks: int) -> bytes:
   return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE, (f"-DBANKS={dram_banks}",))
 
 @functools.cache
-def worker_images(dram_banks: int) -> tuple[bytes, dict[str, int]]:
-  """Build the resident 5-RISC worker image linked sequentially into [WORKER_FW_BASE..WORKER_FW_END)."""
-  out, pcs = bytearray(), {}
-  for idx, role in enumerate(ROLES):
-    out.extend(bytes(-len(out) % 16))
-    base = WORKER_FW_BASE + len(out)
-    pcs[role] = base
-    srcs = ["worker.c", "call.S", "noc.c"] if idx < 2 else ["worker.c", "call.S"]
-    part = compile(srcs, base, WORKER_FW_END - base, (f"-DROLE={idx}", f"-DBANKS={dram_banks}"))
-    out += part
-  out.extend(bytes(-len(out) % 64))
-  if WORKER_FW_BASE + len(out) > WORKER_FW_END:
-    raise MemoryError(f"resident worker firmware ({len(out)} B) exceeds WORKER_FW_END")
-  return bytes(out), pcs
+def worker_image(cols: int, dram_banks: int) -> bytes:
+  """One resident image for all 5 worker RISCs; BRISC enters at WORKER_FW_BASE and starts the others."""
+  return compile(["worker.c", "call.S", "noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
+                 (f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
 
 def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
-  """Compile a position-independent C kernel body for `role`; its `.entry` must end by jumping to `_end` (RET_STUB)."""
+  """Compile a position-independent C kernel for `role`; its `.entry` must end by jumping to `_end`, where RET_STUB goes."""
   return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="kernel.ld")
 
-def pack_kernel(images: dict[str, bytes], cb_mask: int = 0xFFFFFFFF) -> tuple[bytes, int]:
-  """Pack per-role compiled bodies with RET_STUB + 64-byte HCQ2 program header; returns (blob, prog_key)."""
-  return _pack_kernel(tuple(sorted(images.items())), cb_mask)
+def pack_kernel(images: dict[str, bytes]) -> tuple[bytes, int]:
+  """Pack per-role code + RET_STUB behind a 64-byte header of role offsets; returns (blob, prog_key)."""
+  return _pack_kernel(tuple(sorted(images.items())))
 
 @functools.lru_cache(maxsize=512)
-def _pack_kernel(items: tuple[tuple[str, bytes], ...], cb_mask: int) -> tuple[bytes, int]:
+def _pack_kernel(items: tuple[tuple[str, bytes], ...]) -> tuple[bytes, int]:
   images = dict(items)
   if unknown := set(images) - set(ROLES): raise ValueError(f"unknown RISC roles: {unknown}")
-  for role, code in images.items():
-    if len(code) % 4: raise ValueError(f"{role} image size {len(code)} is not 4-byte aligned")
   body, offs = bytearray(), [0] * 5
   for idx, role in enumerate(ROLES):
-    code = images.get(role, b"")
-    if not code: continue
+    if not (code := images.get(role, b"")): continue
+    if len(code) % 4: raise ValueError(f"{role} image size {len(code)} is not 4-byte aligned")
     body.extend(bytes(-len(body) % 16))
     offs[idx] = PROG_HDR_BYTES + len(body)
     body += code + RET_STUB
   body.extend(bytes(-len(body) % 64))
-  if len(body) > CODE_CACHE_END - CODE_CACHE_BASE:
-    raise MemoryError(f"kernel code ({len(body)} B) exceeds L1 program cache")
-  hdr = bytearray(PROG_HDR_BYTES)
-  struct.pack_into("<6I", hdr, 0, *offs, cb_mask & 0xFFFFFFFF)
-  blob = bytes(hdr) + bytes(body)
-  key = int.from_bytes(hashlib.sha256(blob).digest()[:4], "little") or 1
-  return blob, key
+  if len(body) > CODE_CACHE_END - CODE_CACHE_BASE: raise MemoryError(f"kernel code ({len(body)} B) exceeds the L1 program cache")
+  blob = struct.pack("<5I", *offs).ljust(PROG_HDR_BYTES, b"\0") + bytes(body)
+  return blob, int.from_bytes(hashlib.sha256(blob).digest()[:4], "little") or 1
