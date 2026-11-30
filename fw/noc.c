@@ -37,8 +37,13 @@ void noc_init(u32 niu) {
 void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap) {
   lo += offset;
   hi += lo < offset;
-  u32 dram = hi >> 31, page = NOC_MAX_BURST, within = 0, bank = 0, port = 0, coord = hi;
-  if (dram) {
+  u32 dram = hi >> 31, bank_local = (hi >> 30) & 1, page = NOC_MAX_BURST, within = 0, bank = 0, port = 0, coord = hi;
+  if (dram && bank_local) {
+    bank = hi & 7;
+    port = (lo >> 14) % 3;
+    hi = 0;
+    coord = dram_ports[bank][port];
+  } else if (dram) {
     u32 shift = hi >> 24 & 63, index;
     if (shift) {
       index = lo >> shift | (hi & 0xFFFFFF) << (32 - shift);
@@ -78,6 +83,10 @@ void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u3
     if (!dram) {
       lo += chunk;
       hi += lo < chunk;
+    } else if (bank_local) {
+      lo += chunk;
+      if (++port == 3) port = 0;
+      coord = dram_ports[bank][port];
     } else if ((within += chunk) == page) {
       within = 0;
       if (++bank == BANKS) {

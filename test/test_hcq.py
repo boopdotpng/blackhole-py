@@ -33,6 +33,8 @@ class TestHCQ2CPU(unittest.TestCase):
     for cols, banks in ((14, 8), (12, 7)):
       self.assertLessEqual(len(fw.cp_image(banks)), fw.CP_BRISC_SIZE)
       self.assertLessEqual(fw.WORKER_FW_BASE + len(fw.worker_image(cols, banks)), fw.WORKER_FW_END)
+      for img, limit in zip(fw.dma_images(banks), (fw.DMA_BRISC_SIZE, fw.DMA_NCRISC_SIZE)):
+        self.assertLessEqual(len(img), limit)
     blob, key = fw.pack_kernel({"brisc": b"\x13\x00\x00\x00", "trisc1": b"\x13\x00\x00\x00"})
     self.assertEqual(len(blob) % 64, 0)
     self.assertNotEqual(key, 0)
@@ -74,6 +76,50 @@ class TestHCQ2CPU(unittest.TestCase):
     sig_w = struct.unpack_from("<16I", dev.host.mem, cb.cmd_off + 4 * 64)
     self.assertEqual(sig_w[0], fw.PKT_SIGNAL)
     self.assertEqual(sig_w[4] | (sig_w[5] << 32), 1)
+
+  def test_multi_queue_encoding_and_dram_bank_allocator(self):
+    from device import DRAM_BANK_SIZE, Device, dram, dram_bank
+    # Multi-queue submission + all-queues barrier flag
+    class _MultiFake(_FakeDevice):
+      def __init__(self):
+        super().__init__()
+        self.kernel_sequences = [0] * fw.CP_QUEUES
+      def submit_cp(self, addr, nbytes, *, queue=0):
+        self.submitted.append((queue, addr, nbytes))
+
+    dev = _MultiFake()
+    q = ComputeQueue().exec_barrier(all_queues=True).signal(fw.CP_SIGNALS, 1)
+    cb = q.build(dev)
+    bar_w = struct.unpack_from("<16I", dev.host.mem, cb.cmd_off)
+    self.assertEqual(bar_w[:2], (fw.PKT_EXEC_BARRIER, 1))
+    cb.submit(signal_timeline=False, queue=2)
+    self.assertEqual(dev.submitted, [(2, cb.cmd_addr, 2 * 64)])
+
+    # Interleaved (grows up) + bank-local (grows down) meet in the middle -> MemoryError
+    alloc = Device.__new__(Device)
+    alloc.dram_banks = 8
+    alloc.dram_top = 0
+    alloc.dram_limit = 8 * DRAM_BANK_SIZE
+    alloc.bank_top = [DRAM_BANK_SIZE] * 8
+
+    a_int = alloc.alloc_dram(8 * (1 << 20))  # 1 MiB per bank from bottom
+    self.assertEqual(a_int, dram(0, banks=8))
+    self.assertEqual(alloc.dram_top // 8, 1 << 20)
+
+    a_b3 = alloc.alloc_dram(1 << 20, bank=3)  # 1 MiB from top of bank 3
+    self.assertEqual(a_b3, dram_bank(3, DRAM_BANK_SIZE - (1 << 20), banks=8))
+    # Bank 3 has DRAM_BANK_SIZE - 2 MiB left; allocating 1 byte more than that must raise
+    with self.assertRaises(MemoryError):
+      alloc.alloc_dram(DRAM_BANK_SIZE - (2 << 20) + 64, bank=3)
+    # Allocate nearly all of bank 3 down to interleaved top
+    alloc.alloc_dram(DRAM_BANK_SIZE - (2 << 20), bank=3)
+    self.assertEqual(alloc.bank_top[3], alloc.dram_top // 8)
+    # Now any further interleaved allocation must collide with bank 3 and raise
+    with self.assertRaises(MemoryError):
+      alloc.alloc_dram(4096)
+    # Other banks (e.g. bank 0) still have full space available
+    a_b0 = alloc.alloc_dram(1 << 20, bank=0)
+    self.assertEqual(a_b0, dram_bank(0, DRAM_BANK_SIZE - (1 << 20), banks=8))
 
 
 if __name__ == "__main__": unittest.main()

@@ -122,5 +122,117 @@ class TestHardware(unittest.TestCase):
           for c in dev.workers: self.assertEqual(struct.unpack("<I", dev.read_l1(c, 0x20000, 4))[0], expect[c], c)
         finally: dev.close()
 
+  def test_bank_local_dram_roundtrip(self):
+    """Single-bank DRAM tensors (growing down from top of each bank) coexist with interleaved tensors."""
+    from device import Device
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          interleaved = np.arange(8192, dtype=np.float32)
+          b_int = dev.array(interleaved)
+          # Exercise every bank with > 3 * 16 KiB so port rotation across all 3 NoC endpoints runs.
+          bank_bufs = []
+          for b in range(dev.dram_banks):
+            vals = (np.arange(16384, dtype=np.uint32) ^ (0xA5000000 + b * 0x10001))
+            bank_bufs.append((b, vals, dev.array(vals, bank=b)))
+          np.testing.assert_array_equal(b_int.numpy(), interleaved)
+          for b, vals, buf in bank_bufs:
+            np.testing.assert_array_equal(buf.numpy(), vals)
+        finally: dev.close()
+
+  def test_multi_queue_concurrent_and_chaining(self):
+    """Disjoint sub-grids run concurrently on separate CP queues, chain via CP-local signals, and migrate cleanly."""
+    from device import Device, Signal
+    from hcq import pack_phys_rect
+
+    # Kernel: spin args[0] iterations, then write args[1] to L1 0x20000.
+    # a0 (x10) = dispatch slot; lw t1, 0(a0) = spin count; lw t2, 4(a0) = tag.
+    spin_code = assemble([
+      isa.lw(rd=T1, rs1=10, imm=0),
+      isa.lw(rd=T2, rs1=10, imm=4),
+      # loop: beq t1, x0, +12; addi t1, t1, -1; jal x0, -4
+      isa.beq(rs1=T1, rs2=0, imm=12),
+      isa.addi(rd=T1, rs1=T1, imm=-1),
+      isa.jal(rd=0, imm=-8),
+      *li(8, 0x20000),
+      isa.sw(rs1=8, rs2=T2, imm=0),
+    ])
+
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          prog_addr, prog_bytes, prog_key = dev.upload_program({"brisc": spin_code})
+          # Partition into disjoint column groups (works on both 14-col and 12-col cards).
+          cols = sorted({x for x, _ in dev.workers})
+          by_col = {x: [c for c in dev.workers if c[0] == x] for x in cols}
+          g0 = [c for x in cols[0:4] for c in by_col[x]]
+          g1 = [c for x in cols[4:8] for c in by_col[x]]
+          g2 = [c for x in cols[8:11] for c in by_col[x]]
+          g3 = [c for x in cols[11:] for c in by_col[x]]
+
+          # 1. Concurrency: Q0 runs a long spin while Q1/Q2/Q3 run short kernels and finish before Q0.
+          dev.run({"brisc": spin_code}, struct.pack("<2I", 0, 0), data={0x20000: bytes(4)})
+          dev.synchronize()
+
+          q0_seq = dev.run({"brisc": spin_code}, struct.pack("<2I", 3_000_000, 0xAA00), cores=g0, queue=0)
+          q1_seq = dev.run({"brisc": spin_code}, struct.pack("<2I", 10, 0xBB11), cores=g1, queue=1)
+          q2_seq = dev.run({"brisc": spin_code}, struct.pack("<2I", 10, 0xCC22), cores=g2, queue=2)
+          q3_seq = dev.run({"brisc": spin_code}, struct.pack("<2I", 10, 0xDD33), cores=g3, queue=3)
+
+          dev.synchronize(queue=1)
+          dev.synchronize(queue=2)
+          dev.synchronize(queue=3)
+          # Q0 must still be running (or at least Q1/Q2/Q3 didn't block behind Q0's 3M-iter spin).
+          q0_done_early = dev.kernel_signals[0].value >= q0_seq
+          dev.synchronize(queue=0)
+          self.assertFalse(q0_done_early, "Q1/Q2/Q3 serialized behind Q0 instead of running concurrently")
+
+          for group, expected in ((g0, 0xAA00), (g1, 0xBB11), (g2, 0xCC22), (g3, 0xDD33)):
+            for c in group:
+              self.assertEqual(struct.unpack("<I", dev.read_l1(c, 0x20000, 4))[0], expected, c)
+
+          # 2. CP-local signal chaining (Q0 -> Q1 -> Q2) + worker migration to full grid on Q2!
+          ts0_off, ts1_off, ts2_off, done_off = (dev.alloc_host(64, align=64) for _ in range(4))
+          for off in (ts0_off, ts1_off, ts2_off, done_off): struct.pack_into("<2Q", dev.host.mem, off, 0, 0)
+          done = Signal(dev.host, done_off)
+          sig01, sig12 = dev.cp_signal_addr(0), dev.cp_signal_addr(1)
+
+          def rects_for(cores):
+            ws, tgts = dev._launch_layout(cores)
+            return [pack_phys_rect(t) for t in tgts], len(ws)
+
+          r0, n0 = rects_for(g0)
+          r1, n1 = rects_for(g1)
+          r_all, n_all = rects_for(None)
+
+          # Submit Q2 first, then Q1, then Q0 to prove ordering is enforced strictly by CP-local signals!
+          cq2 = ComputeQueue()
+          a2 = cq2.alloc_args(struct.pack("<2I", 10, 0xCAFE))
+          cq2.wait(sig12, 1).exec(prog_addr, prog_bytes, prog_key, r_all, n_all, a2).timestamp(dev.host.noc_addr + ts2_off).signal(done.addr, 1)
+          cq2.build(dev).submit(signal_timeline=False, queue=2)
+
+          cq1 = ComputeQueue()
+          a1 = cq1.alloc_args(struct.pack("<2I", 5000, 0xBEEF))
+          cq1.wait(sig01, 1).exec(prog_addr, prog_bytes, prog_key, r1, n1, a1).timestamp(dev.host.noc_addr + ts1_off).signal(sig12, 1)
+          cq1.build(dev).submit(signal_timeline=False, queue=1)
+
+          cq0 = ComputeQueue()
+          a0 = cq0.alloc_args(struct.pack("<2I", 5000, 0xFEED))
+          cq0.exec(prog_addr, prog_bytes, prog_key, r0, n0, a0).timestamp(dev.host.noc_addr + ts0_off).signal(sig01, 1)
+          cq0.build(dev).submit(signal_timeline=False, queue=0)
+
+          done.wait(1, timeout=5.0)
+          t0 = struct.unpack_from("<Q", dev.host.mem, ts0_off + 8)[0]
+          t1 = struct.unpack_from("<Q", dev.host.mem, ts1_off + 8)[0]
+          t2 = struct.unpack_from("<Q", dev.host.mem, ts2_off + 8)[0]
+          self.assertLess(0, t0)
+          self.assertLess(t0, t1)
+          self.assertLess(t1, t2)
+          for c in dev.workers:
+            self.assertEqual(struct.unpack("<I", dev.read_l1(c, 0x20000, 4))[0], 0xCAFE, c)
+        finally: dev.close()
+
 
 if __name__ == "__main__": unittest.main()

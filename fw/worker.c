@@ -105,7 +105,7 @@ NORETURN brisc_main(void) {
     }
     if (nc) WAIT_FAST(read32(NCRISC_GO) == 0);
     fence();
-    noc_atomic_inc(0, CP_WORK_DONE, CP_COORD);
+    noc_atomic_inc(0, read32(slot + SLOT_DONE_ADDR), CP_COORD);
   }
 }
 

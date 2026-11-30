@@ -28,6 +28,7 @@
 #define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_CACHE_EPOCH 0x94     // monotonic; BRISC invalidates icaches on change
+#define SLOT_DONE_ADDR   0x98     // CP L1 address for worker completion atomic inc (CP_WORK_DONE + 16 * q)
 #define SLOT_BYTES       0xA0     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
@@ -38,26 +39,32 @@
 #define CODE_CACHE_BASE  0xC00
 #define CODE_CACHE_END   0x20000
 
-// ---- Command Processor (CP) core L1 (COMPUTE:0 queue, core (right, 10)) ----
-#define CP_WORK_DONE     0x40     // atomic-inc target for worker completions
+// ---- Command Processor (CP) core L1 (COMPUTE:0..3 queues, core (right, 10)) ----
+#define CP_QUEUES        4        // concurrent compute queues (COMPUTE:0..3)
+#define CP_WORK_DONE     0x40     // per-queue atomic-inc targets: CP_WORK_DONE + q * CP_WORK_DONE_STRIDE
+#define CP_WORK_DONE_STRIDE 16    // 0x40, 0x50, 0x60, 0x70
 #define CP_STATE         0x80     // host-initialized state block (0x80..0x17F)
 #define CP_STATE_SIZE    0x100
-#define CP_WPTR          0x80     // host doorbell: latest submitted IB sequence
-#define CP_RPTR          0x84     // CP retired IB sequence
+#define CP_WPTR          0x80     // queue 0 host doorbell: latest submitted IB sequence
+#define CP_RPTR          0x84     // queue 0 CP retired IB sequence
 #define CP_ALL_NRECTS    0x88     // number of physical NoC0 rects covering all workers (1..4)
 #define CP_ALL_RECTS     0x8C     // up to 4 packed rects: (c0 << 12) | c1
 #define CP_READY         0xA0     // CP writes 1 once booted
+#define CP_Q_DOORBELL    0xA8     // queues 1..CP_QUEUES-1: (wptr, rptr) at CP_Q_DOORBELL + 8 * (q - 1)
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
 #define CP_SCRATCH       0x4000   // 128 B, 64B-aligned (signal read/write, timestamps)
 #define CP_GO_SRC        (0x4080 + (STEP_EPOCH & 63)) // epoch word, same 64B offset as STEP_EPOCH
 #define CP_DISPATCH_BUF  0x4100   // staged dispatch slot
-#define CP_RING          0x5000   // CP_DEPTH x CP_IB_BYTES indirect buffer ring
+#define CP_SIGNALS       0x4200   // CP_NUM_SIGNALS x u64 CP-local L1 signals for fast cross-queue sync
+#define CP_NUM_SIGNALS   64
+#define CP_RING          0x5000   // CP_QUEUES x CP_DEPTH x CP_IB_BYTES indirect buffer rings (0x5000..0x6FFF)
 #define CP_DEPTH         64
 #define CP_IB_BYTES      32
-#define CP_CMDBUF_STAGE  0x8000   // 16 KiB = 256 x 64B HCQ2 packets
+#define CP_RING_BYTES    2048     // CP_DEPTH * CP_IB_BYTES
+#define CP_CMDBUF_STAGE  0x8000   // CP_QUEUES x CP_CMDBUF_CHUNK (0x8000..0x17FFF)
 #define CP_CMDBUF_CHUNK  0x4000
-#define CP_PROG_STAGE    0x10000  // staging for program binary cache fills (up to CODE_CACHE_END - CODE_CACHE_BASE)
+#define CP_PROG_STAGE    0x18000  // staging for program binary cache fills (up to CODE_CACHE_END - CODE_CACHE_BASE)
 #define CP_PKT_BYTES     64       // fixed 64-byte HCQ2 packet size
 #define CP_CACHE_MAX     64       // max resident programs tracked in L1 cache
 

@@ -25,6 +25,11 @@ def dram(offset:int, page:int=DRAM_PAGE_MAX, banks:int=8) -> int:
   tag = (page.bit_length() - 1) << 56 if page & (page - 1) == 0 else (page // 64 - 1) << 48
   return 1 << 63 | tag | offset
 
+def dram_bank(bank:int, offset:int, banks:int=8) -> int:
+  if not (0 <= bank < banks and 0 <= offset < DRAM_BANK_SIZE and offset % 64 == 0):
+    raise ValueError(f"invalid bank {bank} or DRAM offset {offset}")
+  return (3 << 62) | (bank << 32) | offset
+
 class Signal:
   # a u64 counter in pinned host memory that the device writes over PCIe
   def __init__(self, host, offset:int): self.mem, self.offset, self.addr = host.mem, offset, host.noc_addr + offset
@@ -166,18 +171,20 @@ class DMA:
       if pending: drain(*pending)
 
 class Buffer:
-  def __init__(self, device: Device, shape, dtype: str | DType, host: bool = False, page: int = DRAM_PAGE_MAX):
-    self.device, self.shape, self.dtype, self.host = device, tuple(shape), dtypes.from_name(dtype), host
+  def __init__(self, device: Device, shape, dtype: str | DType, host: bool = False, page: int = DRAM_PAGE_MAX,
+               bank: int | None = None):
+    self.device, self.shape, self.dtype, self.host, self.bank = device, tuple(shape), dtypes.from_name(dtype), host, bank
     if self.dtype not in HOST_DTYPES: raise ValueError(f"{self.dtype} has no host representation")
     if self.dtype in (dtypes.bfp8, dtypes.bfp4): raise ValueError(f"{self.dtype} requires FaceBuffer")
     self.numpy_type = np.dtype(HOST_DTYPES[self.dtype])
     self.nbytes = math.prod(self.shape) * self.numpy_type.itemsize
     if not 64 <= page <= NOC_MAX_BURST or page % 64: raise ValueError("invalid DRAM page size")
     if host:
+      if bank is not None: raise ValueError("host buffer cannot specify DRAM bank")
       self.offset = device.alloc_host(max(self.nbytes, 64))
       self.addr = device.host.noc_addr + self.offset
     else:
-      self.addr = device.alloc_dram(self.nbytes, page)
+      self.addr = device.alloc_dram(self.nbytes, page, bank=bank)
 
   def numpy(self) -> np.ndarray:
     # Host buffers return a live view: no copy and no synchronization with the device.
@@ -219,14 +226,17 @@ class Device:
       stage_base, stage_size = 16 << 20, 8 << 20
       self.host = self.card.alloc_host(stage_base + 2 * stage_size + (32 << 20))
       # NoC short writes require matching source/destination offsets within a 16-byte word.
-      self.kernel_signal, self.kernel_sequence = Signal(self.host, 16), 0
+      self.kernel_signals = [Signal(self.host, 16 + 16 * q) for q in range(fw.CP_QUEUES)]
+      self.kernel_signal = self.kernel_signals[0]
+      self.kernel_sequences = [0] * fw.CP_QUEUES
       self.heap, self.heap_end, self.dram_top = mmap.PAGESIZE, stage_base, 0
       self.dram_limit = self.dram_banks * DRAM_BANK_SIZE
+      self.bank_top = [DRAM_BANK_SIZE] * self.dram_banks
       self.dma = DMA(self.card, self.host, stage_base, stage_size)
       self._prog_cache: dict[int, tuple[int, int]] = {}
-      self._cp_window, self._cp_submitted = None, 0
-      self._run_ring_off = self.alloc_host(fw.CP_DEPTH * (128 + fw.ARG_BYTES), align=64)
-      self._run_ring_seq = [0] * fw.CP_DEPTH
+      self._cp_window, self._cp_submitted = None, [0] * fw.CP_QUEUES
+      self._run_ring_off = [self.alloc_host(fw.CP_DEPTH * (128 + fw.ARG_BYTES), align=64) for _ in range(fw.CP_QUEUES)]
+      self._run_ring_seq = [[0] * fw.CP_DEPTH for _ in range(fw.CP_QUEUES)]
       self._boot_dma()
       self._boot_cp()
       self._boot_workers()
@@ -235,11 +245,16 @@ class Device:
       raise
     atexit.register(self.close)
 
-  def empty(self, shape, dtype:str|DType, host:bool=False, *, page:int=DRAM_PAGE_MAX) -> Buffer:
-    return Buffer(self, (shape,) if isinstance(shape, int) else shape, dtype, host, page)
+  @property
+  def kernel_sequence(self) -> int: return self.kernel_sequences[0]
+  @kernel_sequence.setter
+  def kernel_sequence(self, value: int): self.kernel_sequences[0] = value
 
-  def zeros(self, shape, dtype:str|DType, host:bool=False) -> Buffer:
-    b = self.empty(shape, dtype, host)
+  def empty(self, shape, dtype:str|DType, host:bool=False, *, page:int=DRAM_PAGE_MAX, bank:int|None=None) -> Buffer:
+    return Buffer(self, (shape,) if isinstance(shape, int) else shape, dtype, host, page, bank=bank)
+
+  def zeros(self, shape, dtype:str|DType, host:bool=False, *, bank:int|None=None) -> Buffer:
+    b = self.empty(shape, dtype, host, bank=bank)
     if host:
       b.numpy().fill(0)
       return b
@@ -248,7 +263,7 @@ class Device:
       self.dma.copyin(b.addr + off, memoryview(chunk)[:min(len(chunk), b.nbytes - off)])
     return b
 
-  def array(self, x, dtype:str|DType|None=None) -> Buffer:
+  def array(self, x, dtype:str|DType|None=None, *, bank:int|None=None) -> Buffer:
     x = np.asarray(x)
     dtype = None if dtype is None else dtypes.from_name(dtype)
     if dtype is dtypes.bf16 and x.dtype.kind == "f":
@@ -257,7 +272,7 @@ class Device:
     dtype = dtype or {"bool": dtypes.bool, "uint8": dtypes.u8, "int32": dtypes.i32, "uint32": dtypes.u32,
                       "uint64": dtypes.u64, "float32": dtypes.fp32}.get(x.dtype.name)
     if dtype is None: raise TypeError(f"no runtime type for {x.dtype}; pass dtype=")
-    return self.empty(x.shape, dtype).copy_from(x)
+    return self.empty(x.shape, dtype, bank=bank).copy_from(x)
 
   def read_l1(self, core:int|tuple[int, int], addr:int, size:int) -> bytes:
     return self.card.read(self.workers[core] if isinstance(core, int) else core, addr, size)
@@ -266,19 +281,40 @@ class Device:
     if not (1 <= gcols <= self.cols - 1 and 1 <= grows <= 10): raise ValueError("invalid worker grid")
     return [(wx + (3 if wx >= 7 else 1), wy + 2) for wx in range(gcols) for wy in range(grows)]
 
-  def synchronize(self, timeout:float=10.0):
+  def cp_signal_addr(self, slot:int) -> int:
+    """CP-local L1 address (hi=0) for fast cross-queue PKT_SIGNAL / PKT_WAIT without PCIe round-trips."""
+    if not 0 <= slot < fw.CP_NUM_SIGNALS: raise ValueError(f"invalid CP signal slot {slot}")
+    return fw.CP_SIGNALS + 8 * slot
+
+  def synchronize(self, timeout:float=10.0, *, queue:int|None=None):
     self.dma.synchronize(timeout)
-    self.kernel_signal.wait(self.kernel_sequence, timeout)
+    if queue is not None:
+      if not 0 <= queue < fw.CP_QUEUES: raise ValueError(f"invalid CP queue {queue}")
+      self.kernel_signals[queue].wait(self.kernel_sequences[queue], timeout)
+    else:
+      for q in range(fw.CP_QUEUES):
+        if self.kernel_sequences[q]: self.kernel_signals[q].wait(self.kernel_sequences[q], timeout)
 
   def stop(self):
     for rect in self.worker_rects: self._reset(rect)
 
-  def alloc_dram(self, size:int, page:int=DRAM_PAGE_MAX) -> int:
-    # bump allocator; every allocation is interleaved page by page across all banks
+  def alloc_dram(self, size:int, page:int=DRAM_PAGE_MAX, *, bank:int|None=None) -> int:
+    # Interleaved allocations grow up from 0 across all banks; single-bank allocations grow down from
+    # DRAM_BANK_SIZE on their bank. Both raise MemoryError if they meet in the middle.
     banks = self.dram_banks
+    if size < 0: raise MemoryError(f"can't allocate {size} bytes of DRAM")
+    if bank is not None:
+      if not 0 <= bank < banks: raise ValueError(f"invalid DRAM bank {bank} (have {banks})")
+      aligned = round_up(size, 64)
+      offset = self.bank_top[bank] - aligned
+      if offset < self.dram_top // banks:
+        raise MemoryError(f"can't allocate {size} bytes on DRAM bank {bank}: collided with interleaved region")
+      self.bank_top[bank] = offset
+      return dram_bank(bank, offset, banks)
     offset = round_up(self.dram_top, banks * page)
     end = round_up(offset + round_up(size, banks * page), banks * DRAM_PAGE_MAX)
-    if size < 0 or end > self.dram_limit: raise MemoryError(f"can't allocate {size} bytes of DRAM")
+    if end > self.dram_limit or end // banks > min(self.bank_top):
+      raise MemoryError(f"can't allocate {size} bytes of interleaved DRAM")
     self.dram_top = end
     return dram(offset, page, banks)
 
@@ -298,20 +334,24 @@ class Device:
     addr, nbytes = self._prog_cache[key]
     return addr, nbytes, key
 
-  def submit_cp(self, cmdbuf_addr:int, cmdbuf_bytes:int, timeout:float=10.0) -> int:
-    """Enqueue one Indirect Buffer (cmdbuf_addr, cmdbuf_bytes) on the Command Processor ring."""
+  def submit_cp(self, cmdbuf_addr:int, cmdbuf_bytes:int, timeout:float=10.0, *, queue:int=0) -> int:
+    """Enqueue one Indirect Buffer (cmdbuf_addr, cmdbuf_bytes) on Command Processor queue `queue` (0..CP_QUEUES-1)."""
+    if not 0 <= queue < fw.CP_QUEUES: raise ValueError(f"invalid CP queue {queue}")
     if cmdbuf_addr % 64 or cmdbuf_bytes % fw.CP_PKT_BYTES: raise ValueError("unaligned CP command buffer")
-    seq = self._cp_submitted + 1
+    wptr_addr = fw.CP_WPTR if queue == 0 else fw.CP_Q_DOORBELL + 8 * (queue - 1)
+    rptr_addr = wptr_addr + 4
+    ring_base = fw.CP_RING + queue * fw.CP_RING_BYTES
+    seq = self._cp_submitted[queue] + 1
     deadline = time.monotonic() + timeout
-    while seq - self._cp_window[fw.CP_RPTR // 4] > fw.CP_DEPTH:
-      if time.monotonic() > deadline: raise TimeoutError("CP ring full")
-    at = (fw.CP_RING + (seq % fw.CP_DEPTH) * fw.CP_IB_BYTES) // 4
+    while seq - self._cp_window[rptr_addr // 4] > fw.CP_DEPTH:
+      if time.monotonic() > deadline: raise TimeoutError(f"CP queue {queue} ring full")
+    at = (ring_base + (seq % fw.CP_DEPTH) * fw.CP_IB_BYTES) // 4
     self._cp_window[at + 0] = cmdbuf_addr & 0xFFFFFFFF
     self._cp_window[at + 1] = cmdbuf_addr >> 32
     self._cp_window[at + 2] = cmdbuf_bytes
     self._cp_window[at + 3] = 0
-    self._cp_window[fw.CP_WPTR // 4] = seq & 0xFFFFFFFF
-    self._cp_submitted = seq
+    self._cp_window[wptr_addr // 4] = seq & 0xFFFFFFFF
+    self._cp_submitted[queue] = seq
     return seq
 
   def _launch_layout(self, cores):
@@ -347,9 +387,10 @@ class Device:
     self._launch_layouts[key] = workers, rectangles
     return workers, rectangles
 
-  def run(self, images:dict[str, bytes], args:bytes=b"", cores=None, data:dict[int, bytes]|None=None) -> int:
-    """Launch per-role code `images` on `cores` (default: every worker) with up to 128 bytes of `args`.
-    `data` is written to each target's L1 first (synchronizes). Returns the kernel signal sequence."""
+  def run(self, images:dict[str, bytes], args:bytes=b"", cores=None, data:dict[int, bytes]|None=None, *, queue:int=0) -> int:
+    """Launch per-role code `images` on `cores` (default: every worker) with up to 128 bytes of `args` on CP `queue`.
+    `data` is written to each target's L1 first (synchronizes). Returns the queue's kernel signal sequence."""
+    if not 0 <= queue < fw.CP_QUEUES: raise ValueError(f"invalid CP queue {queue}")
     if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
     workers, targets = self._launch_layout(cores)
     prog_addr, prog_bytes, prog_key = self.upload_program(images)
@@ -358,25 +399,26 @@ class Device:
       for target in targets:
         for addr, blob in data.items(): self.card.write(target, addr, blob)
 
-    slot = self.kernel_sequence % fw.CP_DEPTH
-    if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
-    cmd_off = self._run_ring_off + slot * (128 + fw.ARG_BYTES)
+    sig = self.kernel_signals[queue]
+    slot = self.kernel_sequences[queue] % fw.CP_DEPTH
+    if prev := self._run_ring_seq[queue][slot]: sig.wait(prev)
+    cmd_off = self._run_ring_off[queue] + slot * (128 + fw.ARG_BYTES)
     args_off = cmd_off + 128
     if args: self.host.mem[args_off:args_off + len(args)] = args
     args_addr = self.host.noc_addr + args_off if args else 0
 
     rects = [pack_phys_rect(t) for t in targets]
-    sequence = self.kernel_sequence + 1
+    sequence = self.kernel_sequences[queue] + 1
     struct.pack_into("<16I", self.host.mem, cmd_off,
                      fw.PKT_EXEC, 0, prog_addr & 0xFFFFFFFF, prog_addr >> 32, prog_bytes, prog_key,
                      args_addr & 0xFFFFFFFF, args_addr >> 32, len(workers), (len(args) << 8) | len(rects),
                      *rects, *(0,) * (6 - len(rects)))
     struct.pack_into("<16I", self.host.mem, cmd_off + 64,
-                     fw.PKT_SIGNAL, 0, self.kernel_signal.addr & 0xFFFFFFFF, self.kernel_signal.addr >> 32,
+                     fw.PKT_SIGNAL, 0, sig.addr & 0xFFFFFFFF, sig.addr >> 32,
                      sequence & 0xFFFFFFFF, sequence >> 32, *(0,) * 10)
-    self.kernel_sequence = sequence
-    self._run_ring_seq[slot] = sequence
-    self.submit_cp(self.host.noc_addr + cmd_off, 128)
+    self.kernel_sequences[queue] = sequence
+    self._run_ring_seq[queue][slot] = sequence
+    self.submit_cp(self.host.noc_addr + cmd_off, 128, queue=queue)
     return sequence
 
   def close(self):
@@ -435,8 +477,8 @@ class Device:
 
 class FaceBuffer:
   """Device tensor storage; pad/tilize and crop/untilize only at the host boundary."""
-  def __init__(self, device, shape, dtype, rows=8, *, address=None):
-    self.device, self.shape, self.dtype, self.rows = device, tuple(shape), dtype, rows
+  def __init__(self, device, shape, dtype, rows=8, *, address=None, bank:int|None=None):
+    self.device, self.shape, self.dtype, self.rows, self.bank = device, tuple(shape), dtype, rows, bank
     self.packed = dtype in (dtypes.bfp8, dtypes.bfp4)
     if dtype not in (dtypes.fp32, dtypes.bf16, dtypes.i32, dtypes.u32, dtypes.bfp8, dtypes.bfp4):
       raise NotImplementedError(f"host face staging for {dtype}")
@@ -447,7 +489,7 @@ class FaceBuffer:
     self.mr, self.nc = round_up(self.m, rows) // rows, round_up(self.n, 16) // 16
     self.face_bytes = 16 + 256 * dtype.bits // 8 if self.packed else rows * 16 * self.host_dtype.itemsize
     self.nbytes = self.batch * self.mr * self.nc * self.face_bytes
-    self.addr = device.alloc_dram(self.nbytes) if address is None else address
+    self.addr = device.alloc_dram(self.nbytes, bank=bank) if address is None else address
 
   def copy_from_raw(self, data):
     if self.packed: raise ValueError("packed tensors require packed checkpoint staging")

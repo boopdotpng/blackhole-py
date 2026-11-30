@@ -25,11 +25,13 @@ class CommandBuffer:
     self.args_addr = device.host.noc_addr + args_off if args_bytes else 0
     self.signal_pkt_off = signal_pkt_off
     self.last_seq = 0
+    self._last_queue = 0
 
-  def wait_previous(self, timeout: float = 10.0):
+  def wait_previous(self, timeout: float = 10.0, *, queue: int | None = None):
     """HCQ2 fence: wait only for the previous run of this command buffer before patching."""
     if self.last_seq:
-      self.device.kernel_signal.wait(self.last_seq, timeout)
+      q = self._last_queue if queue is None else queue
+      self.device.kernel_signals[q].wait(self.last_seq, timeout)
 
   def patch_arg_u64(self, rel_byte_off: int, value: int):
     struct.pack_into("<Q", self.device.host.mem, self.args_off + rel_byte_off, value & 0xFFFFFFFFFFFFFFFF)
@@ -37,15 +39,18 @@ class CommandBuffer:
   def patch_arg_u32(self, rel_byte_off: int, value: int):
     struct.pack_into("<Q", self.device.host.mem, self.args_off + rel_byte_off, value & 0xFFFFFFFF)
 
-  def submit(self, *, signal_timeline: bool = True) -> int:
-    """Ring CP_WPTR once for the entire command buffer; returns the new timeline sequence."""
-    seq = self.device.kernel_sequence
+  def submit(self, *, signal_timeline: bool = True, queue: int = 0) -> int:
+    """Ring queue `queue`'s CP doorbell once for the entire command buffer; returns the new timeline sequence."""
+    seq = self.device.kernel_sequences[queue] if hasattr(self.device, "kernel_sequences") else self.device.kernel_sequence
     if signal_timeline and self.signal_pkt_off is not None:
       seq += 1
       struct.pack_into("<Q", self.device.host.mem, self.cmd_off + self.signal_pkt_off + 16, seq)
-      self.device.kernel_sequence = seq
+      if hasattr(self.device, "kernel_sequences"): self.device.kernel_sequences[queue] = seq
+      else: self.device.kernel_sequence = seq
       self.last_seq = seq
-    self.device.submit_cp(self.cmd_addr, self.cmd_bytes)
+      self._last_queue = queue
+    if queue == 0: self.device.submit_cp(self.cmd_addr, self.cmd_bytes)
+    else: self.device.submit_cp(self.cmd_addr, self.cmd_bytes, queue=queue)
     return seq
 
 
@@ -67,12 +72,12 @@ class ComputeQueue:
     self._emit(fw.PKT_NOP)
     return self
 
-  def exec_barrier(self):
-    self._emit(fw.PKT_EXEC_BARRIER)
+  def exec_barrier(self, *, all_queues: bool = False):
+    self._emit(fw.PKT_EXEC_BARRIER, int(all_queues))
     return self
 
-  def memory_barrier(self):
-    self._emit(fw.PKT_MEM_BARRIER)
+  def memory_barrier(self, *, all_queues: bool = False):
+    self._emit(fw.PKT_MEM_BARRIER, int(all_queues))
     return self
 
   def wait(self, signal_addr: int, value: int, *, eq: bool = False):
