@@ -54,7 +54,6 @@
 #define WORKER_FW_END    0x4000
 #define CODE_CACHE_BASE  0x4000
 #define CODE_CACHE_END   0x1EC00
-#define CODE_BASE        0x4000   // alias for compatibility
 #define MCAST_CTRL_BASE  0x1EC00  // 1 KiB, cleared before each multicast launch
 #define NOC_READ_SCRATCH 0x1F000  // two private 2 KiB stages for unaligned resident transfers
 #define NOC_READ_STAGE   0x800

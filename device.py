@@ -3,7 +3,8 @@ from __future__ import annotations
 import atexit, collections, concurrent.futures, ctypes, math, mmap, struct, time
 import numpy as np
 import fw
-from compiler.uop import DType, dtypes
+from dtype import DType, dtypes
+from hcq import pack_phys_rect
 from hw import isa
 from pci import buffer_address, open_card
 
@@ -367,7 +368,6 @@ class Device:
     # Single-kernel dispatch through the resident HCQ2 Command Processor (no SOFT_RESET,
     # no per-launch firmware/code upload on L1 cache hits). Preserves full compatibility
     # with tests passing arbitrary L1 `data={addr: blob}` staging blocks.
-    from compiler.blackhole.hcq import pack_phys_rect
     workers, targets = self._launch_layout(cores)
     prog_addr, prog_bytes, prog_key = self.upload_program(images)
 
@@ -449,7 +449,6 @@ class Device:
     self.dma.window = self.card.window(core)
 
   def _boot_cp(self):
-    from compiler.blackhole.hcq import pack_phys_rect
     core, image = self.cp_core, fw.cp_image(self.dram_banks)
     state = bytearray(fw.CP_STATE_SIZE)
     rects = [pack_phys_rect(r) for r in self.worker_rects]

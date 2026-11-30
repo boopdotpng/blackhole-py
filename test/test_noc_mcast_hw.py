@@ -23,7 +23,7 @@ class TestNocMulticastHardware(unittest.TestCase):
           with self.subTest(card=card, grid=(cols, rows), bytes=size, iterations=iterations):
             flags = (f"-DGCOLS={cols}", f"-DGROWS={rows}", f"-DAXES={axes}", f"-DITERATIONS={iterations}",
                      f"-DBYTES={size}", f"-DSOURCE_HASH={digest}")
-            images = {role: fw._piece([source], role, flags) for role in ("brisc", "ncrisc", "trisc0")}
+            images = {role: fw.compile_kernel([source], role, flags) for role in ("brisc", "ncrisc", "trisc0")}
             cores = dev.worker_grid(cols, rows)
             for _ in range(launches):
               dev.run(images, cores=cores, data={fw.MCAST_CTRL_BASE: b"\xff" * 0x400, 0x50000: b"\xff" * 8})

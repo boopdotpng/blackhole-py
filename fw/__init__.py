@@ -63,14 +63,9 @@ def worker_images(dram_banks: int) -> tuple[bytes, dict[str, int]]:
     raise MemoryError(f"resident worker firmware ({len(out)} B) exceeds WORKER_FW_END")
   return bytes(out), pcs
 
-def _piece(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
-  return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="boot.ld")
-
-@functools.cache
-def boot_stub(role: str) -> bytes: return _piece(["boot.c", "noc.c"], role)
-
-@functools.cache
-def park_epilogue(role: str) -> bytes: return _piece(["park.c", "noc.c"], role)
+def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
+  """Compile a position-independent C kernel body for `role`; its `.entry` must end by jumping to `_end` (RET_STUB)."""
+  return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="kernel.ld")
 
 def pack_kernel(images: dict[str, bytes], cb_mask: int = 0xFFFFFFFF) -> tuple[bytes, int]:
   """Pack per-role compiled bodies with RET_STUB + 64-byte HCQ2 program header; returns (blob, prog_key)."""
@@ -97,23 +92,3 @@ def _pack_kernel(items: tuple[tuple[str, bytes], ...], cb_mask: int) -> tuple[by
   blob = bytes(hdr) + bytes(body)
   key = int.from_bytes(hashlib.sha256(blob).digest()[:4], "little") or 1
   return blob, key
-
-def pack_megakernel(images: dict[str, bytes]) -> tuple[bytes, dict[str, int], int]:
-  return _pack_megakernel(tuple(images.items()))
-
-@functools.lru_cache(maxsize=256)
-def _pack_megakernel(items: tuple[tuple[str, bytes], ...]) -> tuple[bytes, dict[str, int], int]:
-  images = dict(items)
-  if unknown := set(images) - set(ROLES): raise ValueError(f"unknown RISC roles: {unknown}")
-  for role, code in images.items():
-    if len(code) % 4: raise ValueError(f"{role} image size {len(code)} is not 4-byte aligned")
-  out, pcs = bytearray(), {}
-  for role in ROLES:
-    body = images.get(role, b"")
-    if role != "brisc" and not body: continue
-    out.extend(bytes(-len(out) % 16))
-    pcs[role] = CODE_BASE + len(out)
-    out += boot_stub(role) + body + park_epilogue(role)
-  out.extend(bytes(-len(out) % 16))
-  if CODE_BASE + len(out) > MCAST_CTRL_BASE: raise MemoryError("worker image overlaps multicast control words")
-  return bytes(out), pcs, (CODE_BASE + len(out) + 63) & ~63

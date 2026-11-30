@@ -1,4 +1,4 @@
-// Isolate the resident multicast ABI from compiler scheduling and Tensix.
+// Isolate the resident multicast ABI from Tensix.
 #include "common.h"
 #define MCAST ((void (*)(u32,u32,u32,u32,u32,u32,u32))FN_NOC_MCAST)
 #define INC ((void (*)(u32,u32,u32,u32))FN_NOC_INC)
