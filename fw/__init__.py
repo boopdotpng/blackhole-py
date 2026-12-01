@@ -23,7 +23,7 @@ RET_STUB = struct.pack("<3I", 0xFFB002B7, 0x7F02A283, 0x00028067)
 def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = (), ld: str = "link.ld") -> bytes:
   srcs = [HERE / s for s in srcs]
   key = hashlib.sha256(repr((CFLAGS, flags, srcs, base, size, ld)).encode())
-  for p in SOURCES: key.update(p.read_bytes())
+  for p in (*SOURCES, *srcs): key.update(p.read_bytes())
   if (out := CACHE / f"{key.hexdigest()[:24]}.bin").exists(): return out.read_bytes()
   CACHE.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(dir=CACHE) as d:

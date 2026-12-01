@@ -115,6 +115,7 @@ mulhsu, mulhu = partial(R, opcode=0x33, funct3=2, funct7=1), partial(R, opcode=0
 div, divu = partial(R, opcode=0x33, funct3=4, funct7=1), partial(R, opcode=0x33, funct3=5, funct7=1)
 rem, remu = partial(R, opcode=0x33, funct3=6, funct7=1), partial(R, opcode=0x33, funct3=7, funct7=1)
 fence = partial(I, opcode=0x0F, funct3=0, imm=0xFF)  # imm = pred << 4 | succ, default iorw,iorw
+amoadd, amoswap = partial(R, opcode=0x2F, funct3=2, funct7=0), partial(R, opcode=0x2F, funct3=2, funct7=4)  # .w, local L1 only
 
 RV32 = {n.rstrip("_"): f for n, f in dict(globals()).items() if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, RV)}
 

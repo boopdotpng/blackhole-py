@@ -147,6 +147,24 @@ class TestHardware(unittest.TestCase):
           self.assertEqual(ids, set(range(len(dev.workers))))
         finally: dev.close()
 
+  def test_tensix_reset_between_launches(self):
+    """Each TRISC launch starts from the boot Tensix state: Src banks math kept from earlier launches, a posted
+    semaphore and a set Tensix GPR do not carry over (without the Src bank reset the third launch never returns)."""
+    from device import Device
+    source = Path(__file__).parent / "kernels/tensix_reset.c"
+    images = {role: fw.compile_kernel([source], role) for role in ("trisc0", "trisc1")}
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          dev.run(images, struct.pack("<I", 0), data={0x20000: struct.pack("<2I", 0xFFFF, 0xFFFF)})
+          for _ in range(3): dev.run(images, struct.pack("<I", 0))
+          dev.run(images, struct.pack("<I", 1))
+          dev.synchronize(timeout=5)
+          for core in dev.workers:
+            self.assertEqual(struct.unpack("<2I", dev.read_l1(core, 0x20000, 8)), (0, 0), core)
+        finally: dev.close()
+
   def test_back_to_back_subsets_and_args(self):
     """Pipelined launches over changing core subsets exercise both dispatch slots; every core sums its args."""
     from device import Device

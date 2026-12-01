@@ -436,9 +436,10 @@ class Device:
       self.card = None
 
   def _reset(self, rect):
-    # Reset source ownership while every RISC is held, avoiding the unsafe
-    # asynchronous CLEARDVALID(reset=1) instruction in running Tensix code.
-    self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL | (1 << 15) | (1 << 16))
+    # Hold every RISC, Src bank ownership (15, 16: avoids the unsafe asynchronous CLEARDVALID(reset=1) in running
+    # Tensix code) and the unpackers and packers (0..5, 7: aborts an UNPACR/PACR a hung kernel left in flight).
+    # Never bit 10 (FPU): asserted while an FPU instruction starts, it leaves that thread waiting until a chip reset.
+    self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL | 0x180BF)
 
   def _boot_dma(self):
     core, (brisc, ncrisc) = self.dma_core, fw.dma_images(self.dram_banks)
@@ -467,17 +468,43 @@ class Device:
     while self._cp_window[fw.CP_READY // 4] != 1:
       if time.monotonic() > deadline: raise TimeoutError("CP core failed to boot")
 
+  def _release_tensix(self):
+    # A hung kernel can leave a STALLWAIT/SEMWAIT latched in a TRISC's Tensix Wait Gate, which soft reset does not clear
+    # (SoftReset.md): with work queued behind it the firmware boot waits forever for that thread to go idle, and with
+    # nothing behind it the next process's first kernel on that TRISC blocks. Before every boot, TRISC0 moves each
+    # semaphore through 0 and 1 (its semaphore window bypasses the instruction queues), then BRISC gives zeroed Src
+    # banks to math through thread 0. The firmware's per-launch reset restores semaphores and Src ownership. The
+    # snippets live in the data area: run from the code area, TRISC0 later executed their stale icache lines instead
+    # of the first kernel loaded there.
+    def code(*w): return struct.pack(f"<{len(w)}I", *w)
+    done = lambda k: [isa.addi(rd=6, imm=1), isa.sw(rs1=0, rs2=6, imm=0x7F0 + 4 * k)]
+    sems = [w for i in range(8) for w in (isa.addi(rd=6, imm=1), isa.sw(rs1=5, rs2=6, imm=0x20 + 4 * i), isa.sw(rs1=5, imm=0x20 + 4 * i))]
+    trisc0 = code(isa.lui(rd=5, imm=0xFFE80), *sems, *sems, *done(0), isa.jal(imm=0))
+    nop = [isa.UNPACR_NOP(unpacker=u, set_dvalid=1, mode=1) for u in (0, 1)]   # zero the Src bank, hand it to math
+    brisc = code(isa.fence(), isa.lw(rd=6, imm=0x7F0), isa.beq(rs1=6, rs2=0, imm=-8), isa.lui(rd=5, imm=fw.INSTRN_BUF >> 12),
+                 *[w for n in nop for w in (isa.lui(rd=6, imm=(n + 0x800) >> 12), isa.addi(rd=6, rs1=6, imm=(n & 0xFFF) - ((n & 0x800) << 1)),
+                   isa.sw(rs1=5, rs2=6))], *done(1), isa.jal(imm=0))
+    for rect in self.worker_rects:
+      self.card.write(rect, 0, code(isa.jal(imm=0x10100)) + bytes(0x7EC) + bytes(16))
+      self.card.write(rect, 0x10000, trisc0.ljust(0x100, b"\0") + brisc)
+      self.card.write32(rect, fw.TRISC0_RESET_PC, 0x10000)
+      self.card.write32(rect, fw.TRISC_RESET_PC_OVERRIDE, 1)
+      self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~(fw.RESET_BRISC | 1 << 12))
+    deadline = time.monotonic() + 0.5
+    while any(self.card.read32(c, 0x7F4) != 1 for c in self.workers) and time.monotonic() < deadline: pass
+    for rect in self.worker_rects: self._reset(rect)
+
   def _boot_workers(self):
     header = bytearray(fw.WORKER_FW_BASE)
     struct.pack_into("<I", header, 0, isa.jal(imm=fw.WORKER_FW_BASE))
     payload = bytes(header) + fw.worker_image(self.cols, self.dram_banks)
+    self._release_tensix()
     for rect in self.worker_rects: self.card.write(rect, 0, payload)
     for rect in self.worker_rects: self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
     for core in self.workers:
       while self.card.read32(core, fw.WORK_READY) != 1:
         if time.monotonic() > deadline: raise TimeoutError(f"worker {core} failed to boot")
-
 
 class FaceBuffer:
   """Device tensor storage; pad/tilize and crop/untilize only at the host boundary."""

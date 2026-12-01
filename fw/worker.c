@@ -8,7 +8,10 @@
 //   of PCBUF(i)), then signals completion directly or via its column leader.
 // Kernel ABI: entered with a0 = dispatch slot (args at a0 + 0); may clobber every register and must end by
 // falling into fw.RET_STUB with all of its NoC transactions complete (sent and acked). Firmware does not
-// drain the NoC or reset Tensix / sync state between kernels.
+// drain the NoC between kernels. Before every launch with an active TRISC, the Tensix starts from the boot state:
+// BRISC resets the shared state (reset_shared: config banks, Src bank sync, Dst, SFPU flags and L11, semaphores)
+// and each TRISC resets its own thread (reset_thread: ThreadConfig, GPRs, RWCs, ADCs). Not reset: SFPU LRegs 0-7,
+// SFPLOADMACRO config, MOP_CFG and REPLAY buffers (kernels load what they use), the global config words >= 180.
 #include "noc.h"
 
 #define SETC16(reg) (0xB2000000u | (reg) << 16)
@@ -31,19 +34,27 @@ static void noc_boot(u32 niu) {
   fence();
 }
 
-static void reset_tensix(void) {
-  write32(TENSIX_CFG + CFG_STATE_RESET * 4, 0);
+// Shared Tensix state, from BRISC into Tensix thread 0 with all three threads idle. Kernels that leave a Src bank
+// with the wrong side (or the two sides one bank apart), a semaphore posted, or a Dst offset or config word set
+// otherwise break the next kernel: e.g. a math thread that ends holding its Src banks makes the third such launch
+// block in UNPACR_NOP. CLEARDVALID's reset is unsafe only with an unpack in flight, and the Tensix is idle here.
+static void reset_shared(void) {
+  write32(TENSIX_CFG + CFG_STATE_RESET * 4, 0);  // any write clears the bank's words 0..179 in hardware
   write32(TENSIX_CFG + (CFG_BANK_WORDS + CFG_STATE_RESET) * 4, 0);
-  for (u32 i = CFG_GLOBAL_BASE; i < 185; i++) write32(TENSIX_CFG + 4 * i, 0);
-  for (u32 i = 187; i < CFG_BANK_WORDS; i++) write32(TENSIX_CFG + 4 * i, 0);
+  write32(CFG_ECC_SCRUBBER, 0x803);  // no read-back needed: none of the pushes below reads config
+  TT(CLEARDVALID_RESET);
   TT(ZEROACC_ALL);
   TT(SFPENCC_RESET);
   TT(NOP);
   TT(SFPLOADI_MINUS1);
   TT(SFPCONFIG_L11);
-  write32(CFG_ECC_SCRUBBER, 0x803);
   TT(SEMINIT_ALL);
-  write32(CFG_RISC_PREFETCH_CTRL, 0x11F);
+}
+
+static void reset_tensix(void) {
+  for (u32 i = CFG_GLOBAL_BASE; i < CFG_BANK_WORDS; i++)
+    if (i - 185 > 1) write32(TENSIX_CFG + 4 * i, 0);  // keep 185 (icache invalidate) and 186 (PRNG seed)
+  write32(CFG_RISC_PREFETCH_CTRL, 0x11F);  // the rest of the boot state comes from reset_shared before each TRISC launch
 }
 
 static void boot_subordinates(void) {
@@ -97,8 +108,12 @@ NORETURN brisc_main(void) {
     }
     u32 pc = read32(pcs), nc = read32(pcs + 4), trisc = 0;
     if (nc) write32(NCRISC_GO, slot);
-    for (u32 i = 0; i < 3; i++) {
-      if (read32(pcs + 8 + 4 * i)) { write32(PCBUF(i), slot); trisc |= 1u << i; }
+    for (u32 i = 0; i < 3; i++) trisc |= (read32(pcs + 8 + 4 * i) != 0) << i;
+    if (trisc) {
+      reset_shared();
+      u32 v = read32(PCBUF(0));  // returns once Tensix thread 0 (which ran the reset) is idle
+      __asm__ volatile("andi %0, %0, 0" : "+r"(v));
+      for (u32 i = 0; i < 3; i++) if (trisc >> i & 1) write32(PCBUF(i), slot);
     }
     fence();
     if (pc) run_kernel(slot, pc);
@@ -139,17 +154,23 @@ NORETURN ncrisc_main(void) {
 
 NORETURN trisc_main(u32 id) {
   configure_csr(1);
-  #pragma clang loop unroll(disable)
-  for (u32 i = 0; i < THD_CFG_RESET; i++) {
-    if (i < 64) write32(REGFILE + 4 * i, 0);
-    if (i != THD_CFG_TTSYNC) write32(INSTRN_BUF, SETC16(i));
-  }
-  TT(SETRWC_ZERO);
-  TT(SETADCXY_ZERO);
-  TT(SETADCZW_ZERO);
   for (;;) {
     fence();
     u32 slot = read32(PC_BUF);  // blocks (clock gated) until BRISC pushes a slot
+    // BRISC's invalidate does not reach a TRISC clock gated in the PC_BUF read, which then runs stale kernel code.
+    // The reset loop below separates it from the first kernel fetch. 63 = every RISC (the field is 5 bits wide):
+    // the constant is already in a register here, which keeps the image within its slot.
+    write32(CFG_RISCV_IC_INVALIDATE, 63);
+    // This thread's private state, which only it can write: ThreadConfig (ADDR_MODs, Dst offsets, CLR_DVALID,
+    // SRCA/SRCB_SET, CFG_STATE_ID), its 64 Tensix GPRs, RWCs and ADCs.
+    #pragma clang loop unroll(disable)
+    for (u32 i = 0; i < THD_CFG_RESET; i++) {
+      if (i < 64) write32(REGFILE + 4 * i, 0);
+      if (i != THD_CFG_TTSYNC) write32(INSTRN_BUF, SETC16(i));
+    }
+    TT(SETRWC_ZERO);
+    TT(SETADCXY_ZERO);
+    TT(SETADCZW_ZERO);
     run_kernel(slot, read32(slot + SLOT_PC + 8 + 4 * id));
   }
 }
