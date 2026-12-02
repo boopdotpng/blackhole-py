@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from enum import Enum, IntEnum
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import NamedTuple
 
 class Space(Enum):
@@ -103,6 +104,8 @@ class ThreadCfg:
   addr_mod: tuple[AddrMod, ...]
   pack_addr_mod: tuple[PackAddrMod, ...]
 
+def _per_unpacker(f: Callable[[int], Field]) -> tuple[Field, Field]: return f(0), f(1)
+
 THREAD = ThreadCfg(
   cfg_bank=_t(0, 0, 1, "thread.cfg_bank"),
   dst_offset=_t(1, 0, 12, "thread.dst_offset"),
@@ -113,9 +116,9 @@ THREAD = ThreadCfg(
   disable_clr_dvalid_a=_t(7, 0, 1, "thread.disable_clr_dvalid_a"),
   disable_clr_dvalid_b=_t(7, 1, 1, "thread.disable_clr_dvalid_b"),
   fidelity_phase=_t(11, 0, 2, "thread.fidelity_phase"),
-  unpack_ctx_offset=tuple(_t(41, 8 * i, 4, f"thread.unpack_ctx_offset[{i}]") for i in range(2)),
-  unpack_ctx_reset=tuple(_t(41, 4 + 8 * i, 1, f"thread.unpack_ctx_reset[{i}]") for i in range(2)),
-  unpack_ctx_inc=tuple(_t(41, 5 + 8 * i, 1, f"thread.unpack_ctx_inc[{i}]") for i in range(2)),
+  unpack_ctx_offset=_per_unpacker(lambda i: _t(41, 8 * i, 4, f"thread.unpack_ctx_offset[{i}]")),
+  unpack_ctx_reset=_per_unpacker(lambda i: _t(41, 4 + 8 * i, 1, f"thread.unpack_ctx_reset[{i}]")),
+  unpack_ctx_inc=_per_unpacker(lambda i: _t(41, 5 + 8 * i, 1, f"thread.unpack_ctx_inc[{i}]")),
   addr_mod=tuple(AddrMod.slot(s) for s in range(8)),
   pack_addr_mod=tuple(PackAddrMod.slot(s) for s in range(4)),
 )

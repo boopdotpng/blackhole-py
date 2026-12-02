@@ -1,5 +1,5 @@
-"""BHTPU single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
-import fw
+"""Single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
+from .. import fw
 from . import cfg, ir, isa, noc, rv, sfpu, sfpu_lat, split, tensix
 from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
@@ -71,4 +71,5 @@ def _uses_noc(ops: list) -> bool:
     if isinstance(op, ir.If) and (_uses_noc(op.then_body) or _uses_noc(op.else_body)): return True
   return False
 
-__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "dump_split", "ir", "isa", "noc", "rv", "sfpu", "sfpu_lat", "split", "split_kernel", "tensix"]
+__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "dump_split", "ir", "isa", "noc", "rv", "sfpu", "sfpu_lat", "split",
+           "split_kernel", "tensix"]

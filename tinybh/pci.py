@@ -1,6 +1,9 @@
 import ctypes, ctypes.util, mmap, os, sys
+from typing import Protocol
 
 TLB_SIZE = 1 << 21
+Core = tuple[int, int]               # NoC0 (x, y)
+CoreRect = tuple[Core, Core]         # inclusive ((x0, y0), (x1, y1)), written by multicast
 SUPPORTED = ("p100a", "p150a", "p150b")
 ARC = (8, 0)
 TELEMETRY_DATA, TELEMETRY_PTR = 0x80030430, 0x80030434
@@ -31,7 +34,7 @@ def buffer_address(obj) -> int:
   try: return view.buf or 0
   finally: ctypes.pythonapi.PyBuffer_Release(ctypes.byref(view))
 
-def rect(core) -> tuple[int, int, int, int, int]:
+def rect(core:Core|CoreRect) -> tuple[int, int, int, int, int]:
   # (x, y) or a multicast ((x0, y0), (x1, y1)) -> (x0, y0, x1, y1, mcast)
   return (*core[0], *core[1], 1) if isinstance(core[0], tuple) else (*core, *core, 0)
 
@@ -41,26 +44,45 @@ def telemetry_table(rd) -> dict[int, int]:
   if not table or rd(table) >> 16 & 0xFF > 1 or not 0 < (n := rd(table + 4)) <= 256: raise OSError("bad ARC telemetry table")
   return {e & 0xFFFF: data + 4 * (e >> 16) for e in (rd(table + 8 + 4 * i) for i in range(n))}
 
-class Card:
-  # A backend sets name and tlb_id and implements power(flags), window(core) -> u32-indexed view of a core's L1,
-  # alloc_host(size) -> HostMemory (mem, addr, size, noc_addr, close()), close(), and the TLB primitives below.
-  # Backends with can_pin also implement pin(va, size, read_only) -> NoC address and unpin(va, size).
-  can_pin, tlb_cfg = False, None
+class Words(Protocol):  # u32-indexed view of a core's L1
+  def __getitem__(self, i:int, /) -> int: ...
+  def __setitem__(self, i:int, v:int, /) -> None: ...
 
-  def _configure(self, tlb:int, core, addr:int): raise NotImplementedError  # point TLB `tlb` at core (or rect), addr
+class HostMemory:
+  # pinned host memory the device reaches at noc_addr; mem views it from Python at addr
+  mem: memoryview
+  addr: int
+  size: int
+  noc_addr: int
+  def close(self): raise NotImplementedError
+
+class Card:
+  # Backends implement the methods that raise NotImplementedError and the TLB primitives below.
+  name: str
+  tlb_id: int
+  can_pin = False  # backends with can_pin implement pin(va, size, read_only) -> NoC address and unpin(va, size)
+  tlb_cfg: tuple[Core|CoreRect, int] | None = None
+
+  def power(self, flags:int): raise NotImplementedError
+  def window(self, core:Core|CoreRect) -> Words: raise NotImplementedError
+  def alloc_host(self, size:int) -> HostMemory: raise NotImplementedError
+  def pin(self, va:int, size:int, read_only:bool=False) -> int: raise NotImplementedError
+  def unpin(self, va:int, size:int): raise NotImplementedError
+  def close(self): raise NotImplementedError
+  def _configure(self, tlb:int, core:Core|CoreRect, addr:int): raise NotImplementedError  # point TLB `tlb` at core (or rect), addr
   def _wread(self, off:int, n:int) -> bytes: raise NotImplementedError     # access at `off` in TLB tlb_id
   def _wwrite(self, off:int, data): raise NotImplementedError
   def _wread32(self, off:int) -> int: raise NotImplementedError
   def _wwrite32(self, off:int, v:int): raise NotImplementedError
 
-  def _target(self, core, addr:int) -> int:
+  def _target(self, core:Core|CoreRect, addr:int) -> int:
     base = addr & -TLB_SIZE
     if self.tlb_cfg != (core, base):
       self._configure(self.tlb_id, core, base)
       self.tlb_cfg = (core, base)
     return addr - base
 
-  def write(self, core, addr:int, data):
+  def write(self, core:Core|CoreRect, addr:int, data):
     data = memoryview(data).cast("B")
     while len(data):
       off = self._target(core, addr)
@@ -68,15 +90,15 @@ class Card:
       self._wwrite(off, data[:n])
       addr, data = addr + n, data[n:]
 
-  def read(self, core, addr:int, n:int) -> bytes:
+  def read(self, core:Core, addr:int, n:int) -> bytes:
     out = bytearray()
     while len(out) < n:
       off = self._target(core, addr + len(out))
       out += self._wread(off, min(n - len(out), TLB_SIZE - off))
     return bytes(out)
 
-  def write32(self, core, addr:int, v:int): self._wwrite32(self._target(core, addr), v)
-  def read32(self, core, addr:int) -> int: return self._wread32(self._target(core, addr))
+  def write32(self, core:Core|CoreRect, addr:int, v:int): self._wwrite32(self._target(core, addr), v)
+  def read32(self, core:Core, addr:int) -> int: return self._wread32(self._target(core, addr))
   def arc_read32(self, addr:int) -> int: return self.read32(ARC, addr)
 
   def telemetry(self, tag:int) -> int:
@@ -84,11 +106,14 @@ class Card:
     return self.arc_read32(addr)
 
 class Monitor:
-  # Read-only NoC access for tools like smi that run beside the process holding the card. A backend implements
-  # noc_read(addr, xy) -> u32, in_use() and close(); reads raise OSError when the card is gone.
+  # Read-only NoC access for tools like smi that run beside the process holding the card. Reads raise OSError when the
+  # card is gone.
   table: dict[int, int] | None = None
 
   def noc_read(self, addr:int, xy=ARC) -> int: raise NotImplementedError
+  def in_use(self) -> bool: raise NotImplementedError
+  def vote_idle(self): raise NotImplementedError
+  def close(self): raise NotImplementedError
 
   def telemetry(self, tags:dict[str, int]) -> dict[str, int | None]:
     if self.table is None: self.table = telemetry_table(self.noc_read)
@@ -99,11 +124,11 @@ class Monitor:
     return "?" if kind is None else CARDS.get(kind >> 4 & 0xFFFF, f"{kind >> 4 & 0xFFFF:#x}")
 
 def open_card(index:int=0) -> Card:
-  if sys.platform == "darwin": from pci_macos import MacCard as backend
-  else: from pci_linux import LinuxCard as backend
+  if sys.platform == "darwin": from .pci_macos import MacCard as backend
+  else: from .pci_linux import LinuxCard as backend
   return backend(index)
 
 def open_monitor(index:int=0) -> Monitor:
-  if sys.platform == "darwin": from pci_macos import MacMonitor as backend
-  else: from pci_linux import LinuxMonitor as backend
+  if sys.platform == "darwin": from .pci_macos import MacMonitor as backend
+  else: from .pci_linux import LinuxMonitor as backend
   return backend(index)

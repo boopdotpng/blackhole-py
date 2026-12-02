@@ -1,14 +1,15 @@
 """TRISC0 (Unpacker), TRISC1 (FPU), and TRISC2 (Packer) Tensix codegen with symbolic config caching."""
 from __future__ import annotations
-import fw
+from .. import fw
+from ..dtype import dtypes
 from . import cfg, ir, isa
-from .rv import RvAsm, T0, T1, T2, ZERO
+from .rv import RvAsm, T0, T1, T2
 from .split import Layout
 
 FMT_MAP = {
-  "fp32": cfg.DataFormat.FLOAT32, "fp16": cfg.DataFormat.FLOAT16, "bf16": cfg.DataFormat.FLOAT16_B,
-  "bfp8": cfg.DataFormat.BFP8_B, "bfp4": cfg.DataFormat.BFP4_B, "e4m3": cfg.DataFormat.LF8,
-  "i32": cfg.DataFormat.INT32, "u32": cfg.DataFormat.FLOAT32,
+  dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
+  dtypes.bfp8: cfg.DataFormat.BFP8_B, dtypes.bfp4: cfg.DataFormat.BFP4_B, dtypes.e4m3: cfg.DataFormat.LF8,
+  dtypes.i32: cfg.DataFormat.INT32, dtypes.u32: cfg.DataFormat.FLOAT32,
 }
 RMW_OPS = (isa.RMWCIB0, isa.RMWCIB1, isa.RMWCIB2, isa.RMWCIB3)
 STALL_MAP = {s.name.lower(): s for s in isa.Stall}
@@ -34,11 +35,6 @@ def rmw(a: RvAsm, *sets: cfg.Set):
         entry[1] |= (data >> (8 * b)) & 0xFF
   for (word, b), (mask, data) in sorted(by_byte.items()):
     a.tt(RMW_OPS[b](mask=mask, data=data, word=word))
-
-def setc16(a: RvAsm, *sets: cfg.Set):
-  """Emit SETC16 for ThreadConfig writes (one word per modified ThreadConfig slot)."""
-  for word, val in sorted(cfg.words(sets).items()):
-    a.tt(isa.SETC16(word=word, value=val))
 
 class StateTracker:
   """Field-level hardware state cache: diffs against known state (boot=0) and emits only changed fields."""
@@ -138,22 +134,22 @@ class UnpackEmitter:
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
     assert isinstance(op, ir.Load), f"TRISC0 cannot emit {op}"
     to_dst = isinstance(op.dst, ir.DstBuf)
-    unit = 1 if op.dst == "srcb" else 0
+    unit = 1 if op.dst is ir.SrcReg.B else 0
     u = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[op.fmt]
-    fmt_out = FMT_MAP["fp32" if to_dst else ("bf16" if op.fmt == "fp32" else op.fmt)]
-    bfp = op.fmt in ("bfp8", "bfp4")
+    fmt_out = FMT_MAP[dtypes.fp32 if to_dst else (dtypes.bf16 if op.fmt is dtypes.fp32 else op.fmt)]
+    bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
     # SrcA holds 16x16 faces (256 datums); SrcB and Dst hold 8x16 faces (128 datums)
-    face_datums = 256 if op.dst == "srca" else 128
+    face_datums = 256 if op.dst is ir.SrcReg.A else 128
     total_datums = op.n * face_datums
     faces = (total_datums + 255) // 256 if (bfp or to_dst) else 1
     x = total_datums // faces
-    elem_sz = 4 if to_dst else (1 if op.fmt in ("bfp8", "bfp4", "e4m3") else 2)
+    elem_sz = 4 if to_dst else (1 if op.fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
     dst_addr_val = (64 + self.layout.dst_base[op.dst.name] * 8 * 16) if to_dst else 64
 
     cfg_sets = [
       u.in_fmt(fmt_in), u.out_fmt(fmt_out), u.y_dim(1), u.z_dim(faces), u.x_dim(x),
-      u.transpose(int(op.xpose)), u.lf8_e4m3(int(op.fmt == "e4m3")), u.override_fmt(1),
+      u.transpose(int(op.xpose)), u.lf8_e4m3(int(op.fmt is dtypes.e4m3)), u.override_fmt(1),
       u.row_stride(16 * elem_sz), u.face_stride(256 * elem_sz),
       u.context_in_fmt[0](fmt_in), u.context_out_fmt[0](fmt_out),
       *(f(1) for f in u.disable_zero_compress),
@@ -215,19 +211,19 @@ class FpuEmitter:
           a.tt(isa.ZEROACC(mode=0, fp32=1, where=r))
     elif isinstance(op, ir.Move):
       a.tt(isa.SETRWC(mask=0xF))
-      if isinstance(op.dst, ir.DstBuf) and op.src == "srca":
+      if isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.A:
         base_row = self.layout.dst_base[op.dst.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-      elif isinstance(op.dst, ir.DstBuf) and op.src == "srcb":
+      elif isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.B:
         base_row = self.layout.dst_base[op.dst.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVB2D(src=f * 8, addr_mod=0, mode=4, dst=base_row + f * 8))
-      elif op.dst == "srca" and isinstance(op.src, ir.DstBuf):
+      elif op.dst is ir.SrcReg.A and isinstance(op.src, ir.DstBuf):
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2A(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-      elif op.dst == "srcb" and isinstance(op.src, ir.DstBuf):
+      elif op.dst is ir.SrcReg.B and isinstance(op.src, ir.DstBuf):
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
@@ -254,8 +250,9 @@ class FpuEmitter:
               a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
       a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):
-      fn = {"add": isa.ELWADD, "sub": isa.ELWSUB, "mul": isa.ELWMUL}[op.op]
-      bc = {"none": isa.Broadcast.NONE, "row": isa.Broadcast.ROW, "col": isa.Broadcast.COLUMN, "scalar": isa.Broadcast.SCALAR}[op.bcast]
+      fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]
+      bc = {ir.Broadcast.NONE: isa.Broadcast.NONE, ir.Broadcast.ROW: isa.Broadcast.ROW,
+            ir.Broadcast.COL: isa.Broadcast.COLUMN, ir.Broadcast.SCALAR: isa.Broadcast.SCALAR}[op.bcast]
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
       for f in range(op.n):
@@ -290,10 +287,10 @@ class PackEmitter:
     assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
     p, c = cfg.PACK, cfg.PACK.ctx[0]
     n_datums = op.datums if isinstance(op.datums, int) else op.n * 128
-    bfp = op.fmt in ("bfp8", "bfp4")
+    bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
     self.st.set_cfg(a,
       c.disable_zero_compress(1), c.out_fmt(FMT_MAP[op.fmt]), c.in_fmt(cfg.DataFormat.FLOAT32),
-      p.read_32b(1), p.lf8_e4m3(int(op.fmt == "e4m3")),
+      p.read_32b(1), p.lf8_e4m3(int(op.fmt is dtypes.e4m3)),
       p.y_stride(16 * 4), p.z_stride(256 * 4), p.w_stride(1024 * 4),
       c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16),
       c.exp_section_size((n_datums + 255) // 256 if bfp else 0),

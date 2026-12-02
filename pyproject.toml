@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinybh"
+version = "0.1.0"
+description = "Bare-metal Python runtime, HCQ2 command processor, and single-stream compiler for Tenstorrent Blackhole"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[project.scripts]
+tinybh-smi = "tinybh.smi:main"
+
+[dependency-groups]
+dev = ["ruff", "ty"]
+
+[tool.setuptools.packages.find]
+include = ["tinybh*"]
+
+[tool.setuptools.package-data]
+"tinybh.fw" = ["*.c", "*.S", "*.h", "*.ld"]
+
+[tool.ruff]
+preview = true
+target-version = "py311"
+line-length = 150
+indent-width = 2
+exclude = ["docs/"]
+
+[tool.ruff.lint]
+# tinygrad's rule set, minus E702 (one-line `a: int = ...; b: int = ...` field tables in compiler/isa.py and ir.py)
+select = [
+  "F", "W6", "E71", "E72", "E112", "E113", "E203", "E272", "E275", "E303", "E304", "E501", "E703", "E731",
+  "W191", "W291", "W293", "UP039", "C416", "RET506", "RET507", "A", "FURB110", "RUF018",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tinybh/__init__.py" = ["A004"]             # tinybh.sum / tinybh.max / tinybh.abs
+"tinybh/fw/__init__.py" = ["F821", "A001"]  # hw.h #defines are injected into globals(); fw.compile is deliberate
+"tinybh/compiler/__init__.py" = ["A001"]    # compiler.compile is the public entry point
+"tinybh/dtype.py" = ["A003"]                # dtypes.bool
+
+[tool.ruff.format]
+exclude = ["*"]
+
+[tool.ty.environment]
+python-version = "3.11"
+root = ["."]
+
+[[tool.ty.overrides]]
+include = ["tinybh/fw/__init__.py"]
+[tool.ty.overrides.rules]
+unresolved-reference = "ignore"  # hw.h #defines are injected into globals()

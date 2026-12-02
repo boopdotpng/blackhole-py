@@ -121,6 +121,10 @@ NORETURN brisc_main(void) {
       if (trisc >> i & 1) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
     }
     if (nc) WAIT_FAST(read32(NCRISC_GO) == 0);
+    // Zero this kernel's L1 control region (CBs + sflags) before signaling completion, so the next kernel starts clean.
+    u32 ctrl_end = CODE_CACHE_END + read32(slot + SLOT_CTRL_BYTES);
+    #pragma clang loop unroll(disable)
+    for (u32 a = CODE_CACHE_END; a < ctrl_end; a += 4) write32(a, 0);
     fence();
     if (read32(slot + SLOT_COLUMN_COMPLETION)) {
       // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
@@ -134,7 +138,7 @@ NORETURN brisc_main(void) {
       write32(COLUMN_DONE, 0);
       fence();
     }
-    noc_atomic_inc(0, read32(slot + SLOT_DONE_ADDR), CP_COORD);
+    noc_atomic_inc(0, CP_WORK_DONE, CP_COORD);
   }
 }
 

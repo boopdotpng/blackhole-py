@@ -1,9 +1,11 @@
-"""CPU tests for firmware builds, program packing, and the HCQ2 command queue encoding."""
+"""CPU tests for firmware builds, program packing, single-queue HCQ2, Graph Var/BufVar patching, and profiling."""
 import struct
 import unittest
 
-import fw
-from hcq import ComputeQueue, pack_phys_rect
+import tinybh as bh
+from tinybh import BufVar, ComputeQueue, DRAM, U32, Variable, dtypes, fw, pack_phys_rect
+from tinybh.device import DRAM_BANK_SIZE, Device, dram, dram_bank
+from tinybh.hcq import Graph, ProfileEvent, format_profile_summary
 
 
 class _FakeHost:
@@ -12,20 +14,61 @@ class _FakeHost:
     self.noc_addr = noc_addr
 
 
-class _FakeDevice:
+class _FakeSignal:
+  def __init__(self, host: _FakeHost, offset: int):
+    self.mem, self.offset, self.addr = host.mem, offset, host.noc_addr + offset
+  @property
+  def value(self) -> int: return struct.unpack_from("<Q", self.mem, self.offset)[0]
+  def wait(self, value: int, timeout: float = 10.0):
+    struct.pack_into("<Q", self.mem, self.offset, max(self.value, value))
+
+
+class _FakeBuffer:
+  def __init__(self, device, addr: int, dtype=dtypes.fp32, host: bool = False):
+    self.device, self.addr, self.dtype, self.host = device, addr, dtype, host
+
+
+class _FakeDevice(Device):
   def __init__(self):
-    self.host = _FakeHost()
+    self.host = _FakeHost()  # type: ignore[assignment]
     self.heap = 64
+    self.cols = 14
+    self.dram_banks = 8
+    self.workers = [(1, 2), (1, 3), (1, 4), (1, 5)]
+    self.worker_rects = (((1, 2), (1, 5)),)  # type: ignore[assignment]
+    self.kernel_signal = _FakeSignal(self.host, 16)  # type: ignore[assignment]
     self.kernel_sequence = 0
-    self.submitted = []
+    self.submitted: list[tuple[int, int]] = []
+    self._capture = None
+    self._profiler = None
+    self._compiled_cache = {}
+    self._launch_layouts = {}
+    self._next_prog = 0x80000000
+
+  @property
+  def aiclk_mhz(self) -> float: return 1000.0
 
   def alloc_host(self, size, align=64):
     off = (self.heap + align - 1) & ~(align - 1)
     self.heap = off + size
     return off
 
-  def submit_cp(self, addr, nbytes):
-    self.submitted.append((addr, nbytes))
+  def upload_program(self, images, *, ctrl_bytes=0):
+    blob, key = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
+    addr = self._next_prog
+    self._next_prog += 0x1000
+    return addr, len(blob), key
+
+  def _launch_layout(self, cores):
+    ws = self.workers if cores is None else list(cores)
+    return ws, [ws[0]] if len(ws) == 1 else [(ws[0], ws[-1])]
+
+  def submit_cp(self, cmdbuf_addr, cmdbuf_bytes, timeout=10.0):
+    self.submitted.append((cmdbuf_addr, cmdbuf_bytes))
+    return len(self.submitted)
+
+  def graph(self, *, profile=False):
+    return Graph(self, profile=profile)
 
 
 class TestHCQ2CPU(unittest.TestCase):
@@ -35,14 +78,15 @@ class TestHCQ2CPU(unittest.TestCase):
       self.assertLessEqual(fw.WORKER_FW_BASE + len(fw.worker_image(cols, banks)), fw.WORKER_FW_END)
       for img, limit in zip(fw.dma_images(banks), (fw.DMA_BRISC_SIZE, fw.DMA_NCRISC_SIZE)):
         self.assertLessEqual(len(img), limit)
-    blob, key = fw.pack_kernel({"brisc": b"\x13\x00\x00\x00", "trisc1": b"\x13\x00\x00\x00"})
+    blob, key = fw.pack_kernel({"brisc": b"\x13\x00\x00\x00", "trisc1": b"\x13\x00\x00\x00"}, ctrl_bytes=192)
     self.assertEqual(len(blob) % 64, 0)
     self.assertNotEqual(key, 0)
-    offs = struct.unpack_from("<5I", blob, 0)
+    offs = struct.unpack_from("<6I", blob, 0)
     self.assertEqual(offs[0], fw.PROG_HDR_BYTES)
     self.assertEqual(offs[1:3], (0, 0))
     self.assertGreater(offs[3], offs[0])
     self.assertEqual(offs[4], 0)
+    self.assertEqual(offs[5], 192)
     self.assertEqual(blob[offs[0] + 4:offs[0] + 4 + len(fw.RET_STUB)], fw.RET_STUB)
     self.assertEqual(blob[offs[3] + 4:offs[3] + 4 + len(fw.RET_STUB)], fw.RET_STUB)
 
@@ -66,7 +110,6 @@ class TestHCQ2CPU(unittest.TestCase):
     seq = cb.submit()
     self.assertEqual(seq, 1)
     self.assertEqual(dev.submitted, [(cb.cmd_addr, 5 * 64)])
-    # PKT_EXEC args_addr is link-patched and PKT_SIGNAL value is runtime-patched.
     exec_w = struct.unpack_from("<16I", dev.host.mem, cb.cmd_off + 2 * 64)
     self.assertEqual(exec_w[0], fw.PKT_EXEC)
     self.assertEqual(exec_w[6] | (exec_w[7] << 32), cb.args_addr)
@@ -77,47 +120,75 @@ class TestHCQ2CPU(unittest.TestCase):
     self.assertEqual(sig_w[0], fw.PKT_SIGNAL)
     self.assertEqual(sig_w[4] | (sig_w[5] << 32), 1)
 
-  def test_multi_queue_encoding_and_dram_bank_allocator(self):
-    from device import DRAM_BANK_SIZE, Device, dram, dram_bank
-    # Multi-queue submission + all-queues barrier flag
-    class _MultiFake(_FakeDevice):
-      def __init__(self):
-        super().__init__()
-        self.kernel_sequences = [0] * fw.CP_QUEUES
-      def submit_cp(self, addr, nbytes, *, queue=0):
-        self.submitted.append((queue, addr, nbytes))
+  def test_graph_symbolic_var_and_bufvar_patching_with_profile(self):
+    dev = _FakeDevice()
 
-    dev = _MultiFake()
-    q = ComputeQueue().exec_barrier(all_queues=True).signal(fw.CP_SIGNALS, 1)
-    cb = q.build(dev)
-    bar_w = struct.unpack_from("<16I", dev.host.mem, cb.cmd_off)
-    self.assertEqual(bar_w[:2], (fw.PKT_EXEC_BARRIER, 1))
-    cb.submit(signal_timeline=False, queue=2)
-    self.assertEqual(dev.submitted, [(2, cb.cmd_addr, 2 * 64)])
+    def copy_step(src: DRAM, dst: DRAM, off_bytes: U32):
+      buf = bh.l1(4096)
+      bh.dma_read(buf, src, 4096, ext_off=off_bytes)
+      bh.dma_write(dst, buf, 4096, ext_off=off_bytes)
 
-    # Interleaved (grows up) + bank-local (grows down) meet in the middle -> MemoryError
+    k = dev.compile(copy_step, grid=(1,))
+    src_b = _FakeBuffer(dev, 0x8000000000001000, dtypes.fp32)
+    dst_v = BufVar("dst", dtypes.fp32)
+    pos = Variable("pos", 0, 1024)
+
+    with dev.graph(profile=True) as g:
+      k(src=src_b, dst=dst_v, off_bytes=pos * 4096)
+      k(src=src_b, dst=dst_v + 0x10000, off_bytes=(pos + 1) * 4096)
+
+    self.assertEqual(set(g.vars.keys()), {"dst", "pos"})
+    # 2 launches with profile=True -> TS0, EXEC0, TS1, EXEC1, TS2, SIGNAL = 6 packets
+    assert g.cb is not None
+    self.assertEqual(g.cb.cmd_bytes, 6 * 64)
+
+    slot0 = _FakeBuffer(dev, 0x8000000000200000, dtypes.fp32)
+    slot1 = _FakeBuffer(dev, 0x8000000000400000, dtypes.fp32)
+    g(dst=slot0, pos=3)
+    self.assertEqual(struct.unpack_from("<3Q", dev.host.mem, g.cb.args_off),
+                     (src_b.addr, slot0.addr, 3 * 4096))
+    self.assertEqual(struct.unpack_from("<3Q", dev.host.mem, g.cb.args_off + 128),
+                     (src_b.addr, slot0.addr + 0x10000, 4 * 4096))
+
+    # Replay with new slot + pos (in-place patching, zero rebuild)
+    g(dst=slot1, pos=10)
+    self.assertEqual(struct.unpack_from("<3Q", dev.host.mem, g.cb.args_off),
+                     (src_b.addr, slot1.addr, 10 * 4096))
+    self.assertEqual(struct.unpack_from("<3Q", dev.host.mem, g.cb.args_off + 128),
+                     (src_b.addr, slot1.addr + 0x10000, 11 * 4096))
+
+    # Bounds check on Variable
+    with self.assertRaises(ValueError):
+      g(dst=slot1, pos=2000)
+
+    # Simulate CP timestamp writes and verify summary formatting
+    assert g._ts_off is not None
+    for i, ticks in enumerate((1000, 3500, 9500)):
+      struct.pack_into("<Q", dev.host.mem, g._ts_off + i * 16 + 8, ticks)
+    evs = g.timings()
+    self.assertEqual([e.us for e in evs], [2.5, 6.0])
+    self.assertIn("copy_step", format_profile_summary(evs))
+    self.assertIsInstance(evs[0], ProfileEvent)
+
+  def test_dram_bank_allocator(self):
     alloc = Device.__new__(Device)
     alloc.dram_banks = 8
     alloc.dram_top = 0
     alloc.dram_limit = 8 * DRAM_BANK_SIZE
     alloc.bank_top = [DRAM_BANK_SIZE] * 8
 
-    a_int = alloc.alloc_dram(8 * (1 << 20))  # 1 MiB per bank from bottom
+    a_int = alloc.alloc_dram(8 * (1 << 20))
     self.assertEqual(a_int, dram(0, banks=8))
     self.assertEqual(alloc.dram_top // 8, 1 << 20)
 
-    a_b3 = alloc.alloc_dram(1 << 20, bank=3)  # 1 MiB from top of bank 3
+    a_b3 = alloc.alloc_dram(1 << 20, bank=3)
     self.assertEqual(a_b3, dram_bank(3, DRAM_BANK_SIZE - (1 << 20), banks=8))
-    # Bank 3 has DRAM_BANK_SIZE - 2 MiB left; allocating 1 byte more than that must raise
     with self.assertRaises(MemoryError):
       alloc.alloc_dram(DRAM_BANK_SIZE - (2 << 20) + 64, bank=3)
-    # Allocate nearly all of bank 3 down to interleaved top
     alloc.alloc_dram(DRAM_BANK_SIZE - (2 << 20), bank=3)
     self.assertEqual(alloc.bank_top[3], alloc.dram_top // 8)
-    # Now any further interleaved allocation must collide with bank 3 and raise
     with self.assertRaises(MemoryError):
       alloc.alloc_dram(4096)
-    # Other banks (e.g. bank 0) still have full space available
     a_b0 = alloc.alloc_dram(1 << 20, bank=0)
     self.assertEqual(a_b0, dram_bank(0, DRAM_BANK_SIZE - (1 << 20), banks=8))
 

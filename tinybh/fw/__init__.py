@@ -9,10 +9,11 @@ ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")  # ROLE_* in hw.h
 _hw_h = (HERE / "hw.h").read_text()
 for _name, _value in re.findall(r"^#define (\w+) +(0x[0-9A-F]+|\d+|\(1u << \d+\))u? *(?://.*)?$", _hw_h, re.M):
   globals()[_name] = eval(_value.replace("u", ""), {})
+def __getattr__(name: str) -> int: raise AttributeError(f"fw.{name} is not a plain numeric #define in hw.h")  # types the injected fw.NAME
 _dp_m = re.search(r"#define DRAM_PORT_COORDS\b(.*?)\}\}", _hw_h, re.S)
 DRAM_PORT_COORDS: tuple[int, ...] = tuple(int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", _dp_m.group(1))) if _dp_m else ()
 
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "blackhole-py-rewrite"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tinybh"
 CFLAGS = [
   "--target=riscv32-none-unknown-elf", "-march=rv32im_zicsr", "-mabi=ilp32", "-Os", "-Wall", "-Wextra", "-Werror",
   "-ffunction-sections", "-fno-jump-tables", "-msmall-data-limit=0", "-nostdlib", "-fuse-ld=lld",
@@ -41,10 +42,8 @@ def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = (), ld: s
 
 @functools.cache
 def dma_images(dram_banks: int) -> tuple[bytes, bytes]:
-  return tuple(
-    compile(["dma.c", "noc.c"], *slot, (f"-DDMA_ENGINE={i}", f"-DBANKS={dram_banks}"))
-    for i, slot in enumerate(((DMA_BRISC_BASE, DMA_BRISC_SIZE), (DMA_NCRISC_BASE, DMA_NCRISC_SIZE)))
-  )
+  def image(i:int, base:int, size:int) -> bytes: return compile(["dma.c", "noc.c"], base, size, (f"-DDMA_ENGINE={i}", f"-DBANKS={dram_banks}"))
+  return image(0, DMA_BRISC_BASE, DMA_BRISC_SIZE), image(1, DMA_NCRISC_BASE, DMA_NCRISC_SIZE)
 
 @functools.cache
 def cp_image(dram_banks: int) -> bytes:
@@ -61,12 +60,13 @@ def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
   """Compile a position-independent C kernel for `role`; its `.entry` must end by jumping to `_end`, where RET_STUB goes."""
   return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="kernel.ld")
 
-def pack_kernel(images: dict[str, bytes]) -> tuple[bytes, int]:
-  """Pack per-role code + RET_STUB behind a 64-byte header of role offsets; returns (blob, prog_key)."""
-  return _pack_kernel(tuple(sorted(images.items())))
+def pack_kernel(images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[bytes, int]:
+  """Pack per-role code + RET_STUB behind a 64-byte header (role offsets[5] + ctrl_bytes); returns (blob, prog_key)."""
+  if ctrl_bytes < 0 or ctrl_bytes % 4: raise ValueError(f"ctrl_bytes ({ctrl_bytes}) must be a non-negative multiple of 4")
+  return _pack_kernel(tuple(sorted(images.items())), ctrl_bytes)
 
 @functools.lru_cache(maxsize=512)
-def _pack_kernel(items: tuple[tuple[str, bytes], ...]) -> tuple[bytes, int]:
+def _pack_kernel(items: tuple[tuple[str, bytes], ...], ctrl_bytes: int) -> tuple[bytes, int]:
   images = dict(items)
   if unknown := set(images) - set(ROLES): raise ValueError(f"unknown RISC roles: {unknown}")
   body, offs = bytearray(), [0] * 5
@@ -78,5 +78,5 @@ def _pack_kernel(items: tuple[tuple[str, bytes], ...]) -> tuple[bytes, int]:
     body += code + RET_STUB
   body.extend(bytes(-len(body) % 64))
   if len(body) > CODE_CACHE_END - CODE_CACHE_BASE: raise MemoryError(f"kernel code ({len(body)} B) exceeds the L1 program cache")
-  blob = struct.pack("<5I", *offs).ljust(PROG_HDR_BYTES, b"\0") + bytes(body)
+  blob = struct.pack("<6I", *offs, ctrl_bytes).ljust(PROG_HDR_BYTES, b"\0") + bytes(body)
   return blob, int.from_bytes(hashlib.sha256(blob).digest()[:4], "little") or 1

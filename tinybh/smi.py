@@ -1,11 +1,10 @@
 import argparse, csv, glob, os, re, select, shutil, signal, sys, termios, time, tty
 from collections import deque
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pci import open_monitor
+from .pci import open_monitor
 MAC = sys.platform == "darwin"
-if MAC: import pci_macos
-else: from pci_linux import RESET_ASIC, RESET_ASIC_DMC, RESET_PCIE_LINK, RESET_POST
+if MAC: from . import pci_macos
+else: from .pci_linux import RESET_ASIC, RESET_ASIC_DMC, RESET_PCIE_LINK, RESET_POST
 
 SYS = "/sys/class/tenstorrent"
 BOOT_STATUS = 0x80030408
@@ -42,7 +41,7 @@ def eth(card, on):
   # per enabled Ethernet channel: (training status, ?, retrain count, peer (asic id, channel, logical port) if up)
   out = {}
   for ch in (c for c in range(14) if on >> c & 1):
-    r = lambda off: card.noc_read(BOOT_RESULTS + off, (ETH_X[ch], 1))
+    def r(off, ch=ch): return card.noc_read(BOOT_RESULTS + off, (ETH_X[ch], 1))
     st, peer = r(4), None
     if st == 1:
       w = r(992)
@@ -297,7 +296,7 @@ def watch(mons, args):
   except KeyboardInterrupt:
     pass
   finally:
-    if keys: termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tc)
+    if old_tc is not None: termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tc)
     if live: sys.stdout.write(E + "?25h" + E + "?1049l"); sys.stdout.flush()
     for m in mons: m.close()
 

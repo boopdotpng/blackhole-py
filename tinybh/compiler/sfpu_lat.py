@@ -125,22 +125,3 @@ def fix_sfpu_hazards(words: Sequence[int], macros: dict[int, int] | None = None,
     out.append(nop)
     if hz := sfpu_hazards(out + out, macros): raise SfpuError(f"unresolvable SFPU loop wrap-around hazard: {hz}")
   return out
-
-def verify_sfpu_words(words: Sequence[int], *, macros: dict[int, int] | None = None, is_loop: bool = False) -> None:
-  stream = list(words) * (2 if is_loop else 1)
-  if hz := sfpu_hazards(stream, macros):
-    idx, err = hz[0]
-    raise SfpuError(f"SFPU hazard at word {idx} ({isa.decode(stream[idx])}): {err}")
-  for idx, w in enumerate(words):
-    if (info := sfpu_decode(w)) is None: continue
-    op = info.op
-    if op not in ("SFPCONFIG", "SFPLOADMACRO", "SFPNOP"):
-      vd = w >> 20 & 15 if op in ("SFPLOAD", "SFPLOADI", "SFPSTORE", "SFPLUT") else w >> 4 & 15
-      if vd >= 12: raise SfpuError(f"word {idx} ({op}) has VD={vd} >= 12 (silent backdoor template write)")
-    if op == "SFPSWAP":
-      if (vd := w >> 4 & 15) >= 8: raise SfpuError(f"word {idx} (SFPSWAP) writes illegal VD register L{vd}")
-    elif op != "SFPCONFIG" and (bad := info.writes & ~WRITABLE_LREGS):
-      raise SfpuError(f"word {idx} ({op}) writes read-only/const register L{_lowest_reg(bad)}")
-
-def disasm_sfpu(words: Sequence[int]) -> str:
-  return "\n".join(f"{i:3d}: {dec!r}" if (dec := isa.decode(w)) else f"{i:3d}: 0x{w:08x}" for i, w in enumerate(words))

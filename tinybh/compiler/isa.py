@@ -32,7 +32,8 @@ class Imm(BitField):
     v = sum((w >> lo & ((1 << (hi - lo + 1)) - 1)) << at for hi, lo, at in self.pieces)
     return v if self.unsigned or not v >> (self.nbits - 1) else v - (1 << self.nbits)
 
-def scatter(nbits:int, *pieces:tuple[int, int, int], align:int=1, unsigned:bool=False) -> Any: return Imm(nbits, *pieces, align=align, unsigned=unsigned)
+def scatter(nbits:int, *pieces:tuple[int, int, int], align:int=1, unsigned:bool=False) -> Any:
+  return Imm(nbits, *pieces, align=align, unsigned=unsigned)
 
 class _Bits:
   def __getitem__(self, k:slice | int) -> Any: return BitField(k.start, k.stop) if isinstance(k, slice) else BitField(k, k)
@@ -248,7 +249,8 @@ class IncRwc(Tensix): cr: int = bits[23:18]; dst: int = bits[17:14]; srcb: int =
 class SfpuMem(Tensix): lreg: LReg | int = bits[23:20]; format: SfpuFormat | int = bits[19:16]; addr_mod: int = bits[15:13]; addr: int = bits[12:0]
 class SfpuLoadImm(Tensix): lreg: LReg | int = bits[23:20]; mode: LoadImm | int = bits[19:16]; imm: int = bits[15:0]
 class SfpuConfig(Tensix): imm: int = bits[23:8]; target: int = bits[7:4]; mode: int = bits[3:0]
-class SfpuMad(Tensix): a: LReg | int = bits[23:16]; b: LReg | int = bits[15:12]; c: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
+class SfpuMad(Tensix):
+  a: LReg | int = bits[23:16]; b: LReg | int = bits[15:12]; c: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
 class SfpuImm16(Tensix): imm: int = bits[23:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
 class SfpuLut(Tensix): lreg: LReg | int = bits[23:20]; mode: int = bits[19:16]; addr: int = bits[15:0]
 class SfpuLutFp32(Tensix): dest: int = bits[23:4]; mode: int = bits[3:0]
@@ -263,13 +265,15 @@ NOP, TRNSPSRCB, SFPNOP = partial(NoArgs, O.NOP), partial(NoArgs, O.TRNSPSRCB), p
 MOP, MOP_CFG, REPLAY = partial(Mop, O.MOP), partial(MopCfg, O.MOP_CFG), partial(Replay, O.REPLAY)
 STALLWAIT, SEMINIT, SEMWAIT = partial(StallWait, O.STALLWAIT), partial(SemInit, O.SEMINIT), partial(SemWaitInst, O.SEMWAIT)
 SEMPOST, SEMGET = partial(SemOp, O.SEMPOST), partial(SemOp, O.SEMGET)
-SETC16, WRCFG, RDCFG, CFGSHIFTMASK = partial(SetC16, O.SETC16), partial(WrCfg, O.WRCFG), partial(RdCfg, O.RDCFG), partial(CfgShiftMask, O.CFGSHIFTMASK)
+SETC16, WRCFG, RDCFG = partial(SetC16, O.SETC16), partial(WrCfg, O.WRCFG), partial(RdCfg, O.RDCFG)
+CFGSHIFTMASK = partial(CfgShiftMask, O.CFGSHIFTMASK)
 RMWCIB0, RMWCIB1, RMWCIB2, RMWCIB3 = partial(RmwCib, O.RMWCIB0), partial(RmwCib, O.RMWCIB1), partial(RmwCib, O.RMWCIB2), partial(RmwCib, O.RMWCIB3)
 SETDMAREG, SHIFTDMAREG = partial(SetDmaReg, O.SETDMAREG), partial(ShiftDmaReg, O.SHIFTDMAREG)
 ADDDMAREG, SUBDMAREG, MULDMAREG = partial(DmaRegOp, O.ADDDMAREG), partial(DmaRegOp, O.SUBDMAREG), partial(DmaRegOp, O.MULDMAREG)
 LOADIND, STOREIND = partial(LoadInd, O.LOADIND), partial(StoreInd, O.STOREIND)
 LOADREG, STOREREG = partial(RegMem, O.LOADREG), partial(RegMem, O.STOREREG)
-SETADC, SETADCXX, INCADCXY, INCADCZW = partial(SetAdc, O.SETADC), partial(SetAdcXX, O.SETADCXX), partial(IncAdcXY, O.INCADCXY), partial(IncAdcZW, O.INCADCZW)
+SETADC, SETADCXX = partial(SetAdc, O.SETADC), partial(SetAdcXX, O.SETADCXX)
+INCADCXY, INCADCZW = partial(IncAdcXY, O.INCADCXY), partial(IncAdcZW, O.INCADCZW)
 SETADCXY, ADDRCRXY = partial(AdcXY, O.SETADCXY), partial(AdcXY, O.ADDRCRXY)
 SETADCZW, ADDRCRZW = partial(AdcZW, O.SETADCZW), partial(AdcZW, O.ADDRCRZW)
 UNPACR, UNPACR_NOP, PACR, XMOV = partial(Unpacr, O.UNPACR), partial(UnpacrNop, O.UNPACR_NOP), partial(Pacr, O.PACR), partial(Xmov, O.XMOV)
@@ -290,12 +294,15 @@ SFPOR, SFPXOR, SFPNOT, SFPLZ = partial(SfpuAlu, O.SFPOR), partial(SfpuAlu, O.SFP
 SFPSHFT, SFPSHFT2, SFPIADD = partial(SfpuAlu, O.SFPSHFT), partial(SfpuAlu, O.SFPSHFT2), partial(SfpuAlu, O.SFPIADD)
 SFPEXEXP, SFPEXMAN, SFPDIVP2 = partial(SfpuAlu, O.SFPEXEXP), partial(SfpuAlu, O.SFPEXMAN), partial(SfpuAlu, O.SFPDIVP2)
 SFPSETEXP, SFPSETMAN, SFPSETSGN = partial(SfpuAlu, O.SFPSETEXP), partial(SfpuAlu, O.SFPSETMAN), partial(SfpuAlu, O.SFPSETSGN)
-SFPSWAP, SFPTRANSP, SFPENCC, SFPSETCC = partial(SfpuAlu, O.SFPSWAP), partial(SfpuAlu, O.SFPTRANSP), partial(SfpuAlu, O.SFPENCC), partial(SfpuAlu, O.SFPSETCC)
+SFPSWAP, SFPTRANSP = partial(SfpuAlu, O.SFPSWAP), partial(SfpuAlu, O.SFPTRANSP)
+SFPENCC, SFPSETCC = partial(SfpuAlu, O.SFPENCC), partial(SfpuAlu, O.SFPSETCC)
 SFPGT, SFPLE = partial(SfpuAlu, O.SFPGT), partial(SfpuAlu, O.SFPLE)
 SFPPUSHC, SFPPOPC, SFPCOMPC = partial(SfpuAlu, O.SFPPUSHC), partial(SfpuAlu, O.SFPPOPC), partial(SfpuAlu, O.SFPCOMPC)
 
-TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).values() if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
-_HIDDEN: dict[type, tuple[str, ...]] = {c: ("op",) for c in set(TENSIX.values())} | {c: ("opcode", "funct3", "funct7") for c in (R, I, Shift, S, B, U, J)}
+TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).values()
+                                   if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
+_HIDDEN: dict[type, tuple[str, ...]] = ({c: ("op",) for c in set(TENSIX.values())} |
+                                       {c: ("opcode", "funct3", "funct7") for c in (R, I, Shift, S, B, U, J)})
 
 def decode(w:int) -> Tensix | None:
   # an unrotated Tensix word, or None if it isn't one we encode (unknown opcode or stray bits)
@@ -305,4 +312,3 @@ def decode(w:int) -> Tensix | None:
 def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF  # as stored in a TRISC instruction stream
 def outline(w:int) -> int: return (w >> 2 | w << 30) & 0xFFFFFFFF
 
-MOP_CFG_WORDS = 9

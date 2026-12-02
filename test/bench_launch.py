@@ -3,10 +3,8 @@
 import argparse, struct, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import fw
-from device import Device, Signal
-from hcq import ComputeQueue, pack_phys_rect
-from compiler import isa
+from tinybh import ComputeQueue, Device, Signal, fw, pack_phys_rect
+from tinybh.compiler import isa
 
 NOP = struct.pack("<I", isa.addi())
 
@@ -15,7 +13,6 @@ def program(roles, pad_words=0, tag=0):
   return {r: body for r in roles}
 
 def back_to_back(dev, progs, n):
-  """n PKT_EXECs over the full grid in one command buffer, cycling through `progs`; returns us per launch."""
   _, targets = dev._launch_layout(None)
   rects = [pack_phys_rect(t) for t in targets]
   uploaded = [dev.upload_program(p) for p in progs]

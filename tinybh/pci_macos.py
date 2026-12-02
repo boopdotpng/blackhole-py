@@ -1,5 +1,6 @@
 import fcntl, os, socket, struct, subprocess, sys, tempfile, time
-from pci import ARC, CARDS, SUPPORTED, TELEMETRY_BOARD_ID, TLB_SIZE, Card, Monitor, libc, map_memory, rect, view_at
+from .pci import (ARC, CARDS, SUPPORTED, TELEMETRY_BOARD_ID, TLB_SIZE, Card, Core, CoreRect, HostMemory as _HostMemory, Monitor, libc, map_memory,
+                  rect, view_at)
 
 APP = "/Applications/TTGPU.app/Contents/MacOS/TTGPU"
 SOCK_PATH = os.environ.get("TTGPU_SOCK", os.path.join(tempfile.gettempdir(), "ttgpu.sock"))
@@ -130,13 +131,16 @@ class MacCard(Card):
   def __init__(self, index:int=0):
     if index != 0: raise RuntimeError("macOS: the TTGPU driver exposes one device, index 0")
     if (lk := lock()) is None: raise RuntimeError("the card is in use by another process")
-    self.lock, self.iatus, self.powered, self.io = lk, {}, False, None
+    self.lock, self.iatus, self.powered, self.closed = lk, {}, False, False
+    try: self.io = Server()
+    except BaseException:
+      os.close(lk)
+      raise
     try:
-      self.io = Server()
       if (size := self.io.map_bar(0)) < TLB_REGS + 0x1000: raise RuntimeError(f"BAR0 is {size:#x} bytes, expected 512 MiB")
       self.io.map_bar(2)
       self.free_tlbs = [t for t in range(TLB_2M_COUNT) if t not in (ARC_TLB, NOC_TLB, DEXT_TLB)]
-      self.arc_base = None
+      self.arc_base: int | None = None
       self.tlb_id = self.free_tlbs.pop(0)
       self._arc_msg(ARC_MSG_ASIC_STATE0)
       self.name = os.environ.get("BH_CARD") or CARDS.get(kind := self.telemetry(TELEMETRY_BOARD_ID) >> 4 & 0xFFFF,
@@ -148,15 +152,16 @@ class MacCard(Card):
       raise
 
   def close(self):
+    if self.closed: return
+    self.closed = True
     try:
-      if self.io is not None and self.powered: self.power(0)
+      if self.powered: self.power(0)
     finally:
       try:
         for region in list(self.iatus): self._iatu(region, 0, 0, 0)
       except OSError: pass
-      if self.io is not None: self.io.close()
-      if self.lock is not None: os.close(self.lock)
-      self.io = self.lock = None
+      self.io.close()
+      os.close(self.lock)
 
   def power(self, flags:int):
     self._arc_msg(ARC_MSG_POWER_SETTING | POWER_VALIDITY << 8 | flags << 16)
@@ -164,14 +169,14 @@ class MacCard(Card):
 
   def alloc_host(self, size:int) -> "HostMemory": return HostMemory(self, size)
 
-  def _configure(self, tlb:int, core, addr:int):
+  def _configure(self, tlb:int, core:Core|CoreRect, addr:int):
     x0, y0, x1, y1, mcast = rect(core)
     assert addr % TLB_SIZE == 0 and 0 <= tlb < TLB_2M_COUNT
     v = addr >> 21 | x1 << 43 | y1 << 49 | x0 << 55 | y0 << 61 | mcast << 69 | 1 << 70
     self.io.write(0, TLB_REGS + tlb * TLB_REG_SIZE, struct.pack("<3I", v & 0xFFFFFFFF, v >> 32 & 0xFFFFFFFF, v >> 64))
     if tlb < TLB_STRIDED_COUNT: self.io.write32(0, TLB_STRIDED_REGS + 4 * tlb, 0)
 
-  def window(self, core) -> Window:
+  def window(self, core:Core|CoreRect) -> Window:
     if not self.free_tlbs: raise RuntimeError("no free 2M TLB windows")
     tlb = self.free_tlbs.pop(0)
     self._configure(tlb, core, 0)
@@ -182,7 +187,7 @@ class MacCard(Card):
   def _wread32(self, off): return self.io.read32(0, self.tlb_id * TLB_SIZE + off)
   def _wwrite32(self, off, v): self.io.write32(0, self.tlb_id * TLB_SIZE + off, v)
 
-  def write(self, core, addr, data):
+  def write(self, core:Core|CoreRect, addr:int, data):
     assert addr % 4 == 0, "MMIO writes must be 4-byte aligned"
     data = bytes(memoryview(data).cast("B"))
     if tail := len(data) % 4:
@@ -190,7 +195,7 @@ class MacCard(Card):
       data += struct.pack("<I", self.read32(core, addr + len(data) - tail))[tail:]
     super().write(core, addr, data)
 
-  def read(self, core, addr, n) -> bytes:
+  def read(self, core:Core, addr:int, n:int) -> bytes:
     start = addr & ~3
     return super().read(core, start, -(-(addr + n) // 4) * 4 - start)[addr - start:addr - start + n]
 
@@ -262,9 +267,9 @@ class MacCard(Card):
   def unmap_regions(self, regions:list[int]):
     for r in regions: self._iatu(r, 0, 0, 0)
 
-class HostMemory:
+class HostMemory(_HostMemory):
   def __init__(self, card:MacCard, size:int):
-    self.card, self.addr = card, None
+    self.card, self.closed = card, False
     fd, self.size, _ = card.io.alloc_dma(size)
     try: self.addr = map_memory(self.size, fd)
     finally: os.close(fd)
@@ -278,16 +283,14 @@ class HostMemory:
       self.noc_addr, self.regions = card.map_segments(segments)
     except BaseException:
       libc.munmap(self.addr, self.size)
-      self.addr = None
       raise
 
   def close(self):
-    if self.addr is None: return
+    if self.closed: return
+    self.closed = True
     try:
-      if self.card.io is not None: self.card.unmap_regions(self.regions)
-    finally:
-      libc.munmap(self.addr, self.size)
-      self.addr = None
+      if not self.card.closed: self.card.unmap_regions(self.regions)
+    finally: libc.munmap(self.addr, self.size)
 
 PCI_COMMAND, PCI_COMMAND_PARITY, PCI_CAP_PTR, PCI_CAP_EXP, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL2 = 0x04, 0x40, 0x34, 0x10, 0x08, 0x28
 INTERFACE_TIMER_CONTROL, INTERFACE_TIMER_TARGET = 0x930, 0x934
@@ -358,7 +361,7 @@ def _reset(timeout:float):
 def park(force:bool=False):
   if (lk := lock()) is None and not force: raise RuntimeError("the card is in use by another process")
   card = MacCard.__new__(MacCard)
-  card.io, card.arc_base, card.lock = Server(), None, lk
+  card.io, card.arc_base = Server(), None
   try:
     card.io.map_bar(0)
     card._arc_msg(ARC_MSG_POWER_SETTING | POWER_VALIDITY << 8)
@@ -366,7 +369,7 @@ def park(force:bool=False):
     card.io.close()
     if lk is not None: os.close(lk)
 
-def pcie_link(io:Server|None=None) -> tuple[tuple[int, int], tuple[int, int]]:
+def pcie_link(io:Server|None=None) -> tuple[tuple[int|None, int|None], tuple[int|None, int|None]]:
   own = io is None
   io = Server() if own else io
   try:

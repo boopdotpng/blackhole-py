@@ -1,6 +1,6 @@
 """BRISC (NoC0) and NCRISC (NoC1) DMA, multicast (VC4), and remote atomic (VC1) RV32 lowering."""
 from __future__ import annotations
-import fw
+from .. import fw
 from . import ir, isa
 from .rv import A0, RvAsm, T0, T1, T2, ZERO
 from .split import Layout

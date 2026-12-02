@@ -2,7 +2,7 @@
 from __future__ import annotations
 import struct
 from collections.abc import Callable
-import fw
+from .. import fw
 from . import ir, isa
 from .split import Layout
 
@@ -244,10 +244,10 @@ def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
   a.label(l_spin)
   a.emit(isa.lw(rd=T1, rs1=r, imm=0))
   v = a.reg(op.val, T2)
-  if op.mode == "eq": a.branch(isa.bne, T1, v, l_spin)
+  if op.mode is ir.WaitMode.EQ: a.branch(isa.bne, T1, v, l_spin)
   else: a.branch(isa.blt, T1, v, l_spin)
   a.emit(isa.fence())
-  if op.mode == "dec":
+  if op.mode is ir.WaitMode.DEC:
     a.emit(isa.sub(rd=T1, rs1=T1, rs2=v))
     a.emit(isa.sw(rs1=r, rs2=T1, imm=0))
     a.emit(isa.fence())

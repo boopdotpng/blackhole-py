@@ -1,6 +1,6 @@
 import ctypes, fcntl, functools, mmap, os, platform, struct
 from pathlib import Path
-from pci import ARC, SUPPORTED, TLB_SIZE, Card, Monitor, libc, map_memory, rect, view_at
+from .pci import ARC, SUPPORTED, TLB_SIZE, Card, Core, CoreRect, HostMemory as _HostMemory, Monitor, libc, map_memory, rect, view_at
 
 # tt-kmd ioctls (ioctl.h)
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE, NOC_READ = 6, 7, 8, 10, 11, 13, 15, 18
@@ -28,10 +28,10 @@ def store_fence():
     raise OSError(error, "cannot protect store-fence helper")
   return code, ctypes.CFUNCTYPE(None)(address)
 
-class HostMemory:
+class HostMemory(_HostMemory):
   def __init__(self, card:"LinuxCard", size:int):
     assert size % mmap.PAGESIZE == 0
-    self.card, self.size, self.addr = card, size, map_memory(size, flags=mmap.MAP_PRIVATE)
+    self.card, self.size, self.addr, self.closed = card, size, map_memory(size, flags=mmap.MAP_PRIVATE), False
     try:
       self.mem = view_at(self.addr, size)
       self.noc_addr = card.pin(self.addr, size)
@@ -40,11 +40,10 @@ class HostMemory:
       raise
 
   def close(self):
-    if self.addr is None: return
+    if self.closed: return
+    self.closed = True
     try: self.card.unpin(self.addr, self.size)
-    finally:
-      libc.munmap(self.addr, self.size)
-      self.addr = None
+    finally: libc.munmap(self.addr, self.size)
 
 class LinuxCard(Card):
   can_pin = True
@@ -55,7 +54,7 @@ class LinuxCard(Card):
       raise RuntimeError("enable iommu")
     if (name := (sysfs / "tt_card_type").read_text().strip()) not in SUPPORTED:
       raise RuntimeError(f"unsupported card {name}, expected one of {SUPPORTED}")
-    self.name, self.fd = name, open_dev(index)
+    self.name, self.fd, self.closed = name, open_dev(index), False
     try:
       if not ioctl(self.fd, LOCK_CTL, "IIB3xB3x", 4, LOCK_ACQUIRE, CHIP_IN_USE, 0)[-1]:
         raise RuntimeError(f"/dev/tenstorrent/{index} is in use by another process")
@@ -66,7 +65,7 @@ class LinuxCard(Card):
     try:
       self.power(7)
       self.tlb_id, tlb_addr = self._window()
-      self.write_tlb_id, self.write_addr, self._store_fence = None, None, None
+      self.write_tlb_id, self.write_addr, self._store_fence = 0, None, lambda: None
       if platform.machine() == "x86_64":
         try:
           fence = store_fence()[1]
@@ -78,16 +77,15 @@ class LinuxCard(Card):
       raise
     self.tlb = view_at(tlb_addr, TLB_SIZE)
     self.tlb32 = self.tlb.cast("I")
-    self.write_tlb_cfg = None
+    self.write_tlb_cfg: tuple[Core|CoreRect, int] | None = None
 
   def close(self):
-    if self.fd is None: return
+    if self.closed: return
+    self.closed = True
     for addr in self.windows: libc.munmap(addr, TLB_SIZE)
     self.windows = []
     try: self.power(0)
-    finally:
-      os.close(self.fd)
-      self.fd = None
+    finally: os.close(self.fd)
 
   def power(self, flags:int): set_power(self.fd, flags)
   def alloc_host(self, size:int) -> HostMemory: return HostMemory(self, size)
@@ -100,12 +98,12 @@ class LinuxCard(Card):
     self.windows.append(addr := map_memory(TLB_SIZE, self.fd, wc_offset if write_combining else offset))
     return tlb, addr
 
-  def window(self, core) -> memoryview:
+  def window(self, core:Core|CoreRect) -> memoryview:
     tlb, addr = self._window()
     self._configure(tlb, core, 0)
     return view_at(addr, TLB_SIZE).cast("I")
 
-  def _configure(self, tlb, core, addr):
+  def _configure(self, tlb:int, core:Core|CoreRect, addr:int):
     x0, y0, x1, y1, mcast = rect(core)
     ioctl(self.fd, CONFIGURE_TLB, "IIQ4HBBB21x", tlb, 0, addr, x1, y1, x0, y0, 0, mcast, 1)
 
@@ -114,8 +112,8 @@ class LinuxCard(Card):
   def _wread32(self, off): return self.tlb32[off // 4]
   def _wwrite32(self, off, v): self.tlb32[off // 4] = v
 
-  def write(self, core, addr, data):
-    from pci import buffer_address
+  def write(self, core:Core|CoreRect, addr:int, data):
+    from .pci import buffer_address
     data = memoryview(data).cast("B")
     if self.write_addr is None or len(data) < 64 or not 0 <= addr <= 0x180000 - len(data):
       return super().write(core, addr, data)
