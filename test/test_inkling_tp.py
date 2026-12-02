@@ -123,10 +123,14 @@ class TestInklingTPCompile(unittest.TestCase):
     nh, nkv, it = H // 2, KV // 2, ink.INTER_T // 2
     qn, nk, P = 2 * nh * HT + nh // 2 + 1, nkv * HT + 1, 8
     cases = [
+      (ink.k_qkv_project, (W,), dict(nh=nh, kv_tiles=nk, q_pitch=qn, kv_pitch=nk, group=8, w_dtype=bf, workers=W,
+                                     shared_x=False, x_stride=ink.SMALL_BF16_STRIDE, tile_rows=4), False),
       (ink.k_q_headnorm, (W,), dict(k0=2304, n=qn * 32, group=8, pitch=qn, w_dtype=bf, workers=W, fid=4, nh=nh), False),
       (ink.k_kv_fused, (W,), dict(k0=2304, group=8, pitch=nk, w_dtype=bf, workers=W, fid=4, nkv=nkv), False),
       (ink.k_attention_fused, (W,), dict(sink_tile=qn - 1, gate_t0=nh * HT, workers=W, nkv=nkv), False),
       (ink.k_mm_conv_res, (80,), dict(k0=1536, n=2304, group=8, pitch=73, w_dtype=bf, norm=0.4, workers=80, fid=4, tp=2), True),
+      (ink.k_mm_conv_res, (80,), dict(k0=1536, n=2304, group=8, pitch=73, w_dtype=bf, norm=0.4, workers=80, fid=4, tp=2,
+                                      grouped_tp=True, x_stride=ink.SMALL_BF16_STRIDE, tile_rows=4), True),
       (ink.k_moe_w13, (W,), dict(e_stride=1 << 20, pitch=2 * it + 1, group=8, w_dtype=b8, workers=W, inter_t=it), False),
       (ink.k_moe_w2_conv_res, (W,), dict(e_stride=1 << 20, pitch=73, group=tpm.W2_GROUP, w_dtype=b8, workers=W, norm=0.4,
                                          inter_t=it, tp=2), True),

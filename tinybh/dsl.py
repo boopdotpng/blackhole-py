@@ -286,7 +286,7 @@ class GridBcast:
   and cutting redundant DRAM activation reads from 14x to 2x)."""
   def __init__(self, buf: L1Buf, count: int, nbytes: int,
                read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7):
+               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None):
     if not buf.grid: raise ValueError("grid_bcast requires a grid=True L1 buffer")
     if count < 1: raise ValueError(f"grid_bcast requires count >= 1, got {count}")
     self.buf, self.count, self.nbytes = buf, count, nbytes
@@ -311,7 +311,27 @@ class GridBcast:
         with if_(nxt.lt(count)):
           read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
 
-    if n_cols <= split_x:
+    if starts is not None:
+      if not starts or starts[0] != 0 or tuple(sorted(set(starts))) != starts or starts[-1] >= workers:
+        raise ValueError("grid broadcast group starts must increase from zero within the grid")
+      for begin, end in zip(starts, (*starts[1:], workers)):
+        # Cover a contiguous range of worker IDs. Its two edge columns can be partial.
+        rects = []
+        first, last = begin // rows, (end - 1) // rows
+        if first == last:
+          rects.append(Rect(first, begin % rows, last, (end - 1) % rows))
+        else:
+          if begin % rows:
+            rects.append(Rect(first, begin % rows, first, rows - 1))
+            first += 1
+          full_end = end // rows
+          if first < full_end: rects.append(Rect(first, 0, full_end - 1, rows - 1))
+          if end % rows: rects.append(Rect(last, 0, last, end % rows - 1))
+        # A one-worker edge containing only the sender has no multicast destinations.
+        sx, sy = divmod(begin, rows)
+        rects = [r for r in rects if (r.x0, r.y0, r.x1, r.y1) != (sx, sy, sx, sy)]
+        with if_(core.id.eq(begin)): emit_leader(rects)
+    elif n_cols <= split_x:
       with if_(core.id.eq(0)):
         emit_leader(_grid_rects(0, last_x, rows, last_x, last_rows))
     else:
@@ -330,8 +350,8 @@ class GridBcast:
 
 def grid_bcast(buf: L1Buf, count: int, nbytes: int,
                read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7) -> GridBcast:
-  return GridBcast(buf, count, nbytes, read_chunk, workers=workers, rows=rows, depth=depth, noc=noc, split_x=split_x)
+               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None) -> GridBcast:
+  return GridBcast(buf, count, nbytes, read_chunk, workers=workers, rows=rows, depth=depth, noc=noc, split_x=split_x, starts=starts)
 
 class McastRing:
   """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain.
