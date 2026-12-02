@@ -16,6 +16,7 @@ _INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: is
 CORE_ADDR = {
   "x": fw.CORE_X, "y": fw.CORE_Y, "id": fw.CORE_ID,
   "noc": fw.CORE_NOC, "grid_x": fw.GRID_X, "grid_y": fw.GRID_Y,
+  "device": fw.DEVICE_ID, "num_devices": fw.NUM_DEVICES,
 }
 
 _BIN_R = {

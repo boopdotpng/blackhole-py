@@ -10,6 +10,8 @@ SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileR
             ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift)
 SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
 
+ETH_STAGE_BYTES = 80   # one role's cross-device staging: 64B EthHdr + 16B INCR_GET/TX_DONE return word
+
 @dataclass
 class Layout:
   l1_addr: dict[str, int] = field(default_factory=dict)
@@ -20,7 +22,9 @@ class Layout:
   dst_base: dict[str, int] = field(default_factory=dict)
   dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
   double_dst: bool = False
+  uses_remote_device: bool = False
   mcast_stage: int = fw.CTRL_BASE                    # 16B-aligned staging word for ordered VC4 flag mcasts
+  eth_stage: int = fw.CTRL_BASE                      # 2 x ETH_STAGE_BYTES (one per NIU/role: 64B EthHdr + 16B return) when uses_remote_device
   ctrl_end: int = fw.CTRL_BASE                       # hot L1 control region [CTRL_BASE..ctrl_end)
   l1_end: int = fw.CTRL_BASE
 
@@ -159,8 +163,11 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, 
     addr, cursor = cursor, cursor + size
     return addr
 
-  # Place hot control words (mcast stage, CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
+  # Place hot control words (mcast stage, optional eth stage, CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
   lay.mcast_stage = alloc_next(16 * 8, 16, "mcast_stage")   # noc.MCAST_STAGES words, 16 B apart
+  lay.uses_remote_device = _has_remote_device(k.body if ops is None else ops)
+  if lay.uses_remote_device:
+    lay.eth_stage = alloc_next(2 * ETH_STAGE_BYTES, 16, "eth_stage")  # BRISC (NoC0) and NCRISC (NoC1) each get one
   for b in k.l1_bufs:
     if cb_prod_role is None or b.name in cb_prod_role:
       n_cons = max(1, len(lay.cb_cons_roles.get(b.name, ())))
@@ -183,6 +190,13 @@ def _has_double_scope(ops: list) -> bool:
     if isinstance(op, ir.DstScope) and op.mode is ir.DstMode.DOUBLE: return True
     if isinstance(op, ir.Loop) and _has_double_scope(op.body): return True
     if isinstance(op, ir.If) and (_has_double_scope(op.then_body) or _has_double_scope(op.else_body)): return True
+  return False
+
+def _has_remote_device(ops: list) -> bool:
+  for op in ops:
+    if isinstance(op, (ir.DmaPut, ir.DmaMcast, ir.SyncAdd)) and op.device is not None: return True
+    if isinstance(op, (ir.Loop, ir.DstScope)) and _has_remote_device(op.body): return True
+    if isinstance(op, ir.If) and (_has_remote_device(op.then_body) or _has_remote_device(op.else_body)): return True
   return False
 
 def _lower_ops(ops: list) -> list:
@@ -760,9 +774,19 @@ def verify_split(sp: SplitProgram) -> None:
       elif isinstance(op, ir.DmaPut):
         if not op.l1_dst.grid:
           raise ValueError(f"dma_put target {op.l1_dst} must have grid=True")
+        if op.flag is not None:
+          if not op.flag.grid:
+            raise ValueError(f"dma_put flag {op.flag} must have grid=True")
+          if isinstance(op.idx, int) and not 0 <= op.idx < op.flag.count:
+            raise ValueError("dma_put flag index is out of range")
         for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
           if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
             raise ValueError(f"dma_put exceeds {buf.name}")
+      elif isinstance(op, ir.SyncAdd):
+        if op.device is not None and op.remote is None:
+          raise ValueError("sync_add with device= requires remote=(x, y)")
+        if op.device is not None and not op.flag.grid:
+          raise ValueError(f"sync_add flag {op.flag} with device= must have grid=True")
       elif isinstance(op, ir.DmaMcast):
         if not op.l1_dst.grid or not op.flag.grid:
           raise ValueError(f"dma_mcast target {op.l1_dst} and flag {op.flag} must have grid=True")
@@ -777,7 +801,8 @@ def verify_split(sp: SplitProgram) -> None:
         for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
           if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
             raise ValueError(f"dma_mcast exceeds {buf.name}")
-        mcast_flags.add(op.flag.name)
+        if op.device is None:
+          mcast_flags.add(op.flag.name)
       elif isinstance(op, ir.Loop): walk(op.body, role)
       elif isinstance(op, ir.If): walk(op.then_body, role); walk(op.else_body, role)
   for r in ir.ROLES: walk(sp.streams[r], r)

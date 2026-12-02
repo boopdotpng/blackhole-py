@@ -60,6 +60,10 @@ class _CoreProxy:
   def grid_x(self) -> SVal: return _k().grid_x
   @property
   def grid_y(self) -> SVal: return _k().grid_y
+  @property
+  def device(self) -> SVal: return _k().core_device
+  @property
+  def num_devices(self) -> SVal: return _k().core_num_devices
 
 core = _CoreProxy()
 
@@ -118,24 +122,30 @@ def dma_write(ext: Param, l1_buf: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0,
   return _k().dma_wr(ext, l1_buf, nbytes, ext_off=ext_off, l1_off=l1_off, stride=stride, noc=noc)
 
 def dma_mcast(l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
-              include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
+              include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
+              device: Scalar | None = None):
   return _k().dma_mcast(l1_dst, l1_src, rect, nbytes, flag, val, noc=noc, include_self=include_self, off=off, idx=idx,
-                        dst_off=dst_off)
+                        dst_off=dst_off, device=device)
 
 def dma_put(l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar,
             flag: SFlag | None = None, *, delta: Scalar = 1, off: Scalar = 0, dst_off: Scalar | None = None,
-            idx: Scalar = 0, noc: int = 0):
-  """Acked unicast L1->L1 write to remote worker (x, y), optionally followed by a remote atomic flag increment."""
-  _k().dma_put(l1_dst, l1_src, remote, nbytes, noc=noc, off=off, dst_off=dst_off)
-  if flag is not None:
-    _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
+            idx: Scalar = 0, noc: int = 0, device: Scalar | None = None):
+  """Acked unicast L1->L1 write to remote worker (x, y) (on this or another device), optionally followed by a remote
+  atomic flag increment."""
+  if device is not None:
+    _k().dma_put(l1_dst, l1_src, remote, nbytes, noc=noc, off=off, dst_off=dst_off,
+                 flag=flag, delta=delta, idx=idx, device=device)
+  else:
+    _k().dma_put(l1_dst, l1_src, remote, nbytes, noc=noc, off=off, dst_off=dst_off)
+    if flag is not None:
+      _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
 
 def sync_set(flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: ir.Role = "brisc"):
   return _k().sync_set(flag, val, idx, role=role)
-def sync_add(flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1):
-  """flag[idx] += delta locally (BRISC) or, with remote=(x, y), as a NoC atomic on that worker (NCRISC on NoC1, or BRISC
-  on NoC0 with noc=0)."""
-  return _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
+def sync_add(flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1,
+             device: Scalar | None = None):
+  """flag[idx] += delta locally (BRISC) or, with remote=(x, y) (and optional device=), as a NoC atomic on that worker."""
+  return _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc, device=device)
 def wait(flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: ir.Role | None = None):
   """Spin until flag[idx] reaches val. Every role waits (ordering all later work) unless role names a single one."""
   return _k().wait(flag, val, idx=idx, mode=mode, role=role)
@@ -680,6 +690,7 @@ class CompiledKernel:
     self._param_map = {p.name: p for p in self.params}
     self.images, self.layout = compiler.compile_with_layout(kernel)
     self.ctrl_bytes = self.layout.ctrl_bytes
+    self.uses_remote_device = self.layout.uses_remote_device
     self.prog_addr, self.prog_bytes, self.prog_key = device.upload_program(self.images, ctrl_bytes=self.ctrl_bytes)
     self.cores = self._resolve_cores(device, kernel.grid, cores)
     self.args_bytes = builtins.max((p.offset + 8 for p in self.params), default=0)

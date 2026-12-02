@@ -3,7 +3,7 @@ from __future__ import annotations
 from .. import fw
 from . import ir, isa
 from .rv import A0, RvAsm, T0, T1, T2, ZERO
-from .split import Layout
+from .split import ETH_STAGE_BYTES, Layout
 
 # Register offsets inside a NoC command buffer (matching fw/noc.h)
 TARG_LO, TARG_MID, TARG_COORD = 0x00, 0x04, 0x08
@@ -258,11 +258,195 @@ def _mcast_rects(rect: ir.Rect) -> list[ir.Rect]:
     return [ir.Rect(rect.x0, rect.y0, 6, rect.y1), ir.Rect(7, rect.y0, rect.x1, rect.y1)]
   return [rect]
 
+def _emit_eth_chunked_helper(a: RvAsm, niu: int, eth_stage: int):
+  """Shared per-role cross-device packet sender over resident ERISC1 bridge.
+  Caller populates eth_stage: +0 op, +4 dst_coord, +8 dst_addr, +20 flag_val, +24 final_flag_addr, +28 remaining, +32 local_src.
+  Chunks remaining bytes into ETH_SLOT_BYTES (2048 B) ring slots, attaching final_flag_addr to the final chunk."""
+  # N2 = ETH_LINK_COORDS[CORE_ID % ETH_LINK_COUNT]
+  a.emit(isa.lw(rd=T0, rs1=ZERO, imm=fw.CORE_ID))
+  a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.ETH_LINK_COUNT))
+  a.emit(isa.remu(rd=T0, rs1=T0, rs2=T1))
+  a.emit(isa.slli(rd=T0, rs1=T0, shamt=1))
+  a.emit(isa.lhu(rd=N2, rs1=T0, imm=fw.ETH_LINK_COORDS))
+  a.li(N6, eth_stage)
+  a.emit(isa.addi(rd=N7, rs1=N6, imm=64))  # 16B-aligned local scratch for INCR_GET return & TX_DONE readback
+
+  l_chunk = a.new_label("echk")
+  a.label(l_chunk)
+  a.emit(isa.lw(rd=N1, rs1=N6, imm=28))    # remaining
+  a.li(N0, fw.ETH_SLOT_BYTES)
+  l_cmin = a.new_label("ecmin")
+  a.branch(isa.bltu, N0, N1, l_cmin)
+  a.emit(isa.addi(rd=N0, rs1=N1, imm=0))
+  a.label(l_cmin)                          # N0 = chunk (0..2048)
+  a.emit(isa.sub(rd=N1, rs1=N1, rs2=N0))   # N1 = remaining_after
+  a.emit(isa.sw(rs1=N6, rs2=N1, imm=28))
+  a.emit(isa.sw(rs1=N6, rs2=N0, imm=12))   # hdr.nbytes = chunk
+  a.li(T0, 0)
+  l_noflg = a.new_label("enoflg")
+  a.branch(isa.bne, N1, ZERO, l_noflg)
+  a.emit(isa.lw(rd=T0, rs1=N6, imm=24))    # final_flag_addr on last chunk
+  a.label(l_noflg)
+  a.emit(isa.sw(rs1=N6, rs2=T0, imm=16))   # hdr.flag_addr
+
+  # 1. Claim monotonic TX ring ticket via non-posted NOC_AT_INS_INCR_GET (+1) on ERISC1.ETH_TX_TICKET
+  a.lw_abs(N3, _noc_base(niu) + fw.NOC_ATOMIC_RESP_RECEIVED, T0)
+  a.li(N4, _cbuf(niu, ATOMIC_BUF))
+  _wait_idle(a, N4)
+  a.li(T0, fw.ETH_TX_TICKET); a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=TARG_MID))
+  a.emit(isa.sw(rs1=N4, rs2=N2, imm=TARG_COORD))
+  a.emit(isa.sw(rs1=N4, rs2=N7, imm=RET_LO))
+  a.li(T0, 3 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.li(T0, 1 | fw.CTRL_RESP_MARKED | _static_vc(1)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CTRL))
+  a.li(T0, (1 << 12) | (31 << 2)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
+  a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_DATA))
+  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
+  l_aw = a.new_label("eaw")
+  a.label(l_aw)
+  a.lw_abs(T0, _noc_base(niu) + fw.NOC_ATOMIC_RESP_RECEIVED, T1)
+  a.branch(isa.beq, T0, N3, l_aw)
+  a.emit(isa.fence())
+  _wait_idle(a, N4)
+  a.li(T0, 1 | _static_vc(1)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CTRL))
+  a.emit(isa.lw(rd=N3, rs1=N7, imm=0))     # N3 = ticket
+
+  # 2. Backpressure: wait until (ticket - ETH_TX_DONE) < ETH_RING_SLOTS
+  a.li(N4, _cbuf(niu, READ_BUF))
+  l_bp, l_bp_ok, l_bo = a.new_label("ebp"), a.new_label("ebpok"), a.new_label("ebo")
+  a.label(l_bp)
+  _wait_idle(a, N4)
+  a.li(T0, 1 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.li(T0, fw.ETH_TX_DONE); a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=TARG_MID))
+  a.emit(isa.sw(rs1=N4, rs2=N2, imm=TARG_COORD))
+  a.emit(isa.sw(rs1=N4, rs2=N7, imm=RET_LO))
+  a.li(T0, 4); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
+  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
+  _wait_idle(a, N4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + 1 * 4)
+  a.emit(isa.fence())
+  a.emit(isa.lw(rd=T0, rs1=N7, imm=0))
+  a.emit(isa.sub(rd=T0, rs1=N3, rs2=T0))
+  a.emit(isa.sltiu(rd=T0, rs1=T0, imm=fw.ETH_RING_SLOTS))
+  a.branch(isa.bne, T0, ZERO, l_bp_ok)
+  a.li(T0, 64)
+  a.label(l_bo)
+  a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
+  a.branch(isa.bne, T0, ZERO, l_bo)
+  a.j(l_bp)
+  a.label(l_bp_ok)
+
+  # 3. Write payload chunk to ERISC1.ETH_TX_DATA[slot] (acked before publishing header!)
+  a.emit(isa.andi(rd=N5, rs1=N3, imm=fw.ETH_RING_MASK))   # N5 = slot
+  a.li(N4, _cbuf(niu, WRITE_BUF))
+  l_nodata = a.new_label("enod")
+  a.branch(isa.beq, N0, ZERO, l_nodata)
+  _wait_idle(a, N4)
+  a.li(T0, 2 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.emit(isa.lw(rd=T0, rs1=N6, imm=32))                   # local_src
+  a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
+  a.emit(isa.slli(rd=T1, rs1=N5, shamt=11))               # slot * 2048
+  a.li(T2, fw.ETH_TX_DATA); a.emit(isa.add(rd=T1, rs1=T1, rs2=T2))
+  a.emit(isa.sw(rs1=N4, rs2=T1, imm=RET_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=RET_MID))
+  a.emit(isa.sw(rs1=N4, rs2=N2, imm=RET_COORD))
+  a.emit(isa.sw(rs1=N4, rs2=N0, imm=AT_LEN_BE))
+  a.emit(isa.fence()); a.li(T1, 1); a.emit(isa.sw(rs1=N4, rs2=T1, imm=CMD_CTRL)); a.emit(isa.fence())
+  _wait_idle(a, N4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 2 * 4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + 2 * 4)
+  a.emit(isa.fence())
+  a.label(l_nodata)
+
+  # 4. Commit 64B EthHdr (seq = ticket + 1) to ERISC1.ETH_TX_HDR[slot]
+  a.emit(isa.addi(rd=T0, rs1=N3, imm=1))
+  a.emit(isa.sw(rs1=N6, rs2=T0, imm=60))
+  a.emit(isa.fence())
+  _wait_idle(a, N4)
+  a.li(T0, 2 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.emit(isa.sw(rs1=N4, rs2=N6, imm=TARG_LO))
+  a.emit(isa.slli(rd=T1, rs1=N5, shamt=6))                # slot * 64
+  a.li(T2, fw.ETH_TX_HDR); a.emit(isa.add(rd=T1, rs1=T1, rs2=T2))
+  a.emit(isa.sw(rs1=N4, rs2=T1, imm=RET_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=RET_MID))
+  a.emit(isa.sw(rs1=N4, rs2=N2, imm=RET_COORD))
+  a.li(T0, fw.ETH_HDR_BYTES); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
+  a.emit(isa.fence()); a.li(T1, 1); a.emit(isa.sw(rs1=N4, rs2=T1, imm=CMD_CTRL)); a.emit(isa.fence())
+  _wait_idle(a, N4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 2 * 4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + 2 * 4)
+  a.emit(isa.fence())
+
+  # 5. Advance local_src & dst_addr if more chunks remain
+  a.emit(isa.lw(rd=N1, rs1=N6, imm=28))
+  l_edone = a.new_label("eedone")
+  a.branch(isa.beq, N1, ZERO, l_edone)
+  a.emit(isa.lw(rd=T0, rs1=N6, imm=32)); a.emit(isa.add(rd=T0, rs1=T0, rs2=N0)); a.emit(isa.sw(rs1=N6, rs2=T0, imm=32))
+  a.emit(isa.lw(rd=T0, rs1=N6, imm=8)); a.emit(isa.add(rd=T0, rs1=T0, rs2=N0)); a.emit(isa.sw(rs1=N6, rs2=T0, imm=8))
+  a.j(l_chunk)
+  a.label(l_edone)
+
+def _eth_stage(layout: Layout, niu: int) -> int:
+  """Per-role staging area: BRISC (NoC0) and NCRISC (NoC1) can both send cross-device in the same kernel."""
+  return layout.eth_stage + niu * ETH_STAGE_BYTES
+
+def _call_eth_chunked(a: RvAsm, layout: Layout, niu: int):
+  hname = f"__eth_chunked_{niu}"
+  a.call(a.require_helper(hname, lambda asm, n=niu, st=_eth_stage(layout, niu): _emit_eth_chunked_helper(asm, n, st)))
+
+def _emit_sflag_addr(a: RvAsm, flag: ir.SFlag, idx: ir.Scalar, layout: Layout, dst_r: int):
+  fbase = layout.sf_addr[flag.name]
+  if isinstance(idx, int): a.li(dst_r, fbase + idx * 16)
+  else:
+    a.emit(isa.slli(rd=dst_r, rs1=a.reg(idx, dst_r), shamt=4))
+    a.li(T2, fbase)
+    a.emit(isa.add(rd=dst_r, rs1=dst_r, rs2=T2))
+
+def _emit_local_atomic_inc(a: RvAsm, faddr_r: int, coord_r: int, delta: ir.Scalar, niu: int):
+  a.li(N4, _cbuf(niu, ATOMIC_BUF))
+  _wait_idle(a, N4)
+  a.emit(isa.sw(rs1=N4, rs2=faddr_r, imm=TARG_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=TARG_MID))
+  a.emit(isa.sw(rs1=N4, rs2=coord_r, imm=TARG_COORD))
+  a.li(T0, 3 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.li(T0, (1 << 12) | (31 << 2)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
+  a.emit(isa.sw(rs1=N4, rs2=a.reg(delta, T0), imm=AT_DATA))
+  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
+  _wait_idle(a, N4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
+
 def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
-  """Two-step ordered VC4 multicast: payload, then 1-word arrival flag on the exact same rect & VC4.
+  """Two-step ordered VC4 multicast (on this device or transparently over ERISC1 when device != self).
   Automatically splits static rects spanning the physical DRAM column gap (logical x=6 -> x=7)."""
-  for rect in _mcast_rects(op.rect):
-    _emit_mcast_rect(a, op, rect, layout, niu)
+  rects = _mcast_rects(op.rect)
+  if op.device is None:
+    for rect in rects: _emit_mcast_rect(a, op, rect, layout, niu)
+    return
+  l_local, l_done = a.new_label("mcloc"), a.new_label("mcdone")
+  a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.DEVICE_ID))
+  a.branch(isa.beq, a.reg(op.device, T0), T1, l_local)
+  # Cross-device multicast via ERISC1 packet bridge (always NoC0 rect order; ERISC1 adapts for NoC1)
+  for rect in rects:
+    _emit_worker_coord(a, rect.x0, rect.y0, N0)
+    _emit_worker_coord(a, rect.x1, rect.y1, N1)
+    a.emit(isa.slli(rd=N0, rs1=N0, shamt=12)); a.emit(isa.or_(rd=N0, rs1=N0, rs2=N1))
+    a.li(N6, _eth_stage(layout, niu))
+    a.li(T0, fw.ETH_OP_MCAST); a.emit(isa.sw(rs1=N6, rs2=T0, imm=0))
+    a.emit(isa.sw(rs1=N6, rs2=N0, imm=4))
+    a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, T0)
+    a.emit(isa.sw(rs1=N6, rs2=T0, imm=32))
+    a.addr_reg(layout.l1_addr[op.l1_dst.name], op.off if op.dst_off is None else op.dst_off, T0)
+    a.emit(isa.sw(rs1=N6, rs2=T0, imm=8))
+    a.emit(isa.sw(rs1=N6, rs2=a.reg(op.nbytes, T0), imm=28))
+    _emit_sflag_addr(a, op.flag, op.idx, layout, T0)
+    a.emit(isa.sw(rs1=N6, rs2=T0, imm=24))
+    a.emit(isa.sw(rs1=N6, rs2=a.reg(op.val, T0), imm=20))
+    _call_eth_chunked(a, layout, niu)
+  a.j(l_done)
+  a.label(l_local)
+  for rect in rects: _emit_mcast_rect(a, op, rect, layout, niu)
+  a.label(l_done)
 
 def _emit_mcast_rect(a: RvAsm, op: ir.DmaMcast, rect: ir.Rect, layout: Layout, niu: int):
   a.li(N4, _cbuf(niu, MCAST_BUF))
@@ -332,7 +516,7 @@ def _emit_dma_put_helper(a: RvAsm, niu: int):
   a.emit(isa.fence())
 
 def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
-  """Lower DmaPut (acked unicast worker-to-worker L1 write) via shared per-role subroutine."""
+  """Lower DmaPut (acked unicast worker-to-worker L1 write, local or cross-device via ERISC1)."""
   a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, N0)
   if op.l1_src.depth > 1 and op.l1_src.name in layout.cb_addr:
     role: ir.Role = "brisc" if niu == 0 else "ncrisc"
@@ -353,30 +537,68 @@ def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
     r = a.reg(op.nbytes, N2)
     if r != N2: a.emit(isa.addi(rd=N2, rs1=r, imm=0))
   _emit_worker_coord(a, op.remote[0], op.remote[1], N3)
+  if op.device is None:
+    a.call(a.require_helper(f"__dma_put_{niu}", lambda asm, n=niu: _emit_dma_put_helper(asm, n)))
+    if op.flag is not None:
+      _emit_sflag_addr(a, op.flag, op.idx, layout, N0)
+      _emit_worker_coord(a, op.remote[0], op.remote[1], N1)
+      _emit_local_atomic_inc(a, N0, N1, op.delta, niu)
+    return
+  l_local, l_done = a.new_label("putloc"), a.new_label("putdone")
+  a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.DEVICE_ID))
+  a.branch(isa.beq, a.reg(op.device, T0), T1, l_local)
+  # Cross-device unicast put (with optional fused completion atomic) via ERISC1 bridge
+  a.li(N6, _eth_stage(layout, niu))
+  a.li(T0, fw.ETH_OP_PUT); a.emit(isa.sw(rs1=N6, rs2=T0, imm=0))
+  a.emit(isa.sw(rs1=N6, rs2=N3, imm=4))
+  a.emit(isa.sw(rs1=N6, rs2=N1, imm=8))
+  a.emit(isa.sw(rs1=N6, rs2=N2, imm=28))
+  a.emit(isa.sw(rs1=N6, rs2=N0, imm=32))
+  if op.flag is not None:
+    _emit_sflag_addr(a, op.flag, op.idx, layout, T0)
+    a.emit(isa.sw(rs1=N6, rs2=T0, imm=24))
+    a.emit(isa.sw(rs1=N6, rs2=a.reg(op.delta, T0), imm=20))
+  else:
+    a.emit(isa.sw(rs1=N6, rs2=ZERO, imm=24))
+    a.emit(isa.sw(rs1=N6, rs2=ZERO, imm=20))
+  _call_eth_chunked(a, layout, niu)
+  a.j(l_done)
+  a.label(l_local)
   a.call(a.require_helper(f"__dma_put_{niu}", lambda asm, n=niu: _emit_dma_put_helper(asm, n)))
+  if op.flag is not None:
+    _emit_sflag_addr(a, op.flag, op.idx, layout, N0)
+    _emit_worker_coord(a, op.remote[0], op.remote[1], N1)
+    _emit_local_atomic_inc(a, N0, N1, op.delta, niu)
+  a.label(l_done)
 
 def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
-  """Local L1 atomic add or remote VC1 NoC atomic increment (deadlock-free vs VC4 mcast)."""
-  fbase = layout.sf_addr[op.flag.name]
-  if isinstance(op.idx, int): a.li(N0, fbase + op.idx * 16)
-  else: a.emit(isa.slli(rd=N0, rs1=a.reg(op.idx, N0), shamt=4)); a.li(T0, fbase); a.emit(isa.add(rd=N0, rs1=N0, rs2=T0))
+  """Local L1 atomic add or remote VC1 NoC atomic increment (local device or cross-device via ERISC1)."""
+  _emit_sflag_addr(a, op.flag, op.idx, layout, N0)
   if op.remote is None:
     d = a.reg(op.delta, T1)
     a.emit(isa.amoadd(rd=ZERO, rs1=N0, rs2=d))
     a.emit(isa.fence())
     return
   _emit_worker_coord(a, op.remote[0], op.remote[1], N1)
-  a.li(N4, _cbuf(niu, ATOMIC_BUF))
-  _wait_idle(a, N4)
-  a.emit(isa.sw(rs1=N4, rs2=N0, imm=TARG_LO))
-  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=TARG_MID))
-  a.emit(isa.sw(rs1=N4, rs2=N1, imm=TARG_COORD))
-  a.li(T0, 3 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
-  a.li(T0, (1 << 12) | (31 << 2)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
-  a.emit(isa.sw(rs1=N4, rs2=a.reg(op.delta, T0), imm=AT_DATA))
-  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
-  _wait_idle(a, N4)
-  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
+  if op.device is None:
+    _emit_local_atomic_inc(a, N0, N1, op.delta, niu)
+    return
+  l_local, l_done = a.new_label("saloc"), a.new_label("sadone")
+  a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.DEVICE_ID))
+  a.branch(isa.beq, a.reg(op.device, T0), T1, l_local)
+  a.li(N6, _eth_stage(layout, niu))
+  a.li(T0, fw.ETH_OP_ATOMIC); a.emit(isa.sw(rs1=N6, rs2=T0, imm=0))
+  a.emit(isa.sw(rs1=N6, rs2=N1, imm=4))
+  a.emit(isa.sw(rs1=N6, rs2=ZERO, imm=8))
+  a.emit(isa.sw(rs1=N6, rs2=a.reg(op.delta, T0), imm=20))
+  a.emit(isa.sw(rs1=N6, rs2=N0, imm=24))
+  a.emit(isa.sw(rs1=N6, rs2=ZERO, imm=28))
+  a.emit(isa.sw(rs1=N6, rs2=ZERO, imm=32))
+  _call_eth_chunked(a, layout, niu)
+  a.j(l_done)
+  a.label(l_local)
+  _emit_local_atomic_inc(a, N0, N1, op.delta, niu)
+  a.label(l_done)
 
 def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool, dst_reg: int,
                     role: ir.Role | None = None):

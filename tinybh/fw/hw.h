@@ -8,6 +8,10 @@
 
 // ---- Worker L1 layout (0x0 holds `jal WORKER_FW_BASE`) ----
 #define L1_SIZE          0x180000
+// Multi-device routing info, written at boot (default single-card) and updated by tinybh.eth.Link.
+#define DEVICE_ID        0x04     // logical device rank (0..NUM_DEVICES-1)
+#define NUM_DEVICES      0x08     // total connected devices (1 for single-card)
+#define ETH_LINK_COUNT   0x0C     // active ERISC bridge channels to peer (0..4)
 // Core info, written once by BRISC at boot; read-only for kernels.
 #define CORE_X           0x10     // logical worker column
 #define CORE_Y           0x14     // logical worker row
@@ -35,6 +39,7 @@
 
 #define COLUMN_DONE      0x1C0    // column leader's local arrival counter
 #define DRAM_PORTS       0x1C8    // 8 x 3 x u16 translated DRAM_PORT_COORDS[bank][port], written once at boot
+#define ETH_LINK_COORDS  0x1F8    // up to 4 x u16 logical (translated) coords of active ERISC bridge tiles, valid on both NoCs
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // code starts at CODE_SLOT_BASE and kernel data starts at CTRL_BASE.
@@ -55,6 +60,8 @@
 #define CP_WPTR          0x80     // host doorbell: latest submitted IB sequence
 #define CP_RPTR          0x84     // CP retired IB sequence
 #define CP_READY         0xA0     // CP writes 1 once booted
+#define CP_ETH_COORD     0xA4     // logical coord of the primary ERISC bridge tile (0 = single-card)
+#define CP_ETH_BARRIER_DONE 0xB0  // incremented by primary ERISC1 when peer barrier arrives (16B-aligned atomic target)
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
 #define CP_SCRATCH       0x4000   // 128 B, 64B-aligned (signal read/write, timestamps)
@@ -78,6 +85,7 @@
 #define PKT_TIMESTAMP    5
 #define PKT_PROFILE_SET  6
 #define PKT_COPY         7        // DMA queue only: p[2..6] = dst lo/hi, src lo/hi, bytes
+#define EXEC_SYNC_ETH    (1u << 0) // PKT_EXEC flag: synchronize peer CP over ERISC before launch
 
 // Program bundle header (first 64 bytes at prog_addr in DRAM/host)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
@@ -158,6 +166,7 @@
 #define NOC_MAX_BURST       0x4000
 #define NOC_ID_LOGICAL      0x148
 #define NOC_CLEAR_OUTSTANDING 0x60 // write a tid mask to zero NOC_OUTSTANDING counters
+#define NOC_ATOMIC_RESP_RECEIVED 0x200 // NIU_MST_ATOMIC_RESP_RECEIVED: non-posted atomic return counter
 #define NOC_WR_ACK_RECEIVED 0x204  // NIU_MST_WR_ACK_RECEIVED: one per acked packet per receiving tile
 #define NOC_OUTSTANDING     0x240  // + 4 * tid: reads and write acks in flight
 #define NOC_OUTGOING        0x280  // + 4 * tid: writes not yet sent out of L1
@@ -165,6 +174,50 @@
 #define CTRL_BRCST_PACKET   (1u << 5)
 #define CTRL_RESP_MARKED    (1u << 4)  // non-posted: receivers ack once every byte is committed
 #define CTRL_VC_STATIC      (1u << 7)
+
+// ---- Resident ERISC1 Packet-Bridge L1 layout ----
+// ERISC0 keeps the vendor base firmware. Everything stays inside [0x20000, 0x70000): 0x70000..0x7FFFF is
+// MEM_SYSENG_RESERVED (base firmware, BOOT_RESULTS at 0x7CC00). Every NoC atomic target is 16B-aligned (word 0 of
+// its 16B line), since our atomics never set NOC_AT_IND_32.
+#define ETH_CODE_BASE       0x20000
+#define ETH_CODE_SIZE       0x6000
+#define ETH_STACK_TOP       0x26FF0
+#define ETH_ERISC1_RESET_PC 0xFFB14008
+#define ETH_ERISC0_RESET    (1u << 11)
+#define ETH_ERISC1_RESET    (1u << 12)
+#define ETH_MAGIC           0xE1B41D6E
+#define ETH_CTRL            0x27000
+#define ETH_MAGIC_ADDR      0x27000            // E1 writes ETH_MAGIC once booted
+#define ETH_HEARTBEAT       0x27004            // E1 heartbeat counter
+#define ETH_CP_COORD        0x27008            // host writes CP translated coord for barrier wakeups
+#define ETH_SELF_COORD      0x2700C            // E1 publishes its own NOC_ID_LOGICAL coord (valid on NoC0 and NoC1)
+#define ETH_TX_DONE         0x27010            // monotonic count of TX slots freed after wire send
+#define ETH_TX_TICKET       0x27020            // workers atomic INCR_GET (+1) to claim monotonic TX slot
+#define ETH_RX_WPTR         0x27030            // peer TXQ2 writes monotonic RX slot count
+#define ETH_PEER_RX_DONE    0x27040            // peer TXQ2 writes peer rx_head (our TX credit)
+#define ETH_BARRIER_REQ     0x27050            // local CP atomic_inc (+1) to enter pre-launch barrier
+#define ETH_PEER_BARRIER    0x27060            // peer TXQ2 writes peer barrier seq
+#define ETH_TX_WPTR_SRC     0x27080            // local 16B TXQ2 source for RX_WPTR
+#define ETH_RX_DONE_SRC     0x27090            // local 16B TXQ2 source for PEER_RX_DONE
+#define ETH_BARRIER_SRC     0x270A0            // local 16B TXQ2 source for PEER_BARRIER
+#define ETH_MCAST_STAGE     0x270C0            // local 16B staging word for ordered VC4 mcast flag
+#define ETH_STAT_TX_PKTS    0x27100
+#define ETH_STAT_RX_PKTS    0x27104
+#define ETH_STAT_BARRIERS   0x27108
+#define ETH_CTRL_BYTES      0x1000
+#define ETH_RING_SLOTS      64
+#define ETH_RING_MASK       63
+#define ETH_SLOT_BYTES      2048
+#define ETH_HDR_BYTES       64
+#define ETH_TX_HDR          0x28000  // 64 x 64 B   = 4 KiB   (0x28000..0x28FFF)
+#define ETH_RX_HDR          0x29000  // 64 x 64 B   = 4 KiB   (0x29000..0x29FFF)
+#define ETH_TX_DATA         0x2A000  // 64 x 2048 B = 128 KiB (0x2A000..0x49FFF)
+#define ETH_RX_DATA         0x4A000  // 64 x 2048 B = 128 KiB (0x4A000..0x69FFF)
+#define ETH_L1_END          0x6A000
+#define ETH_SYSENG_RESERVED 0x70000
+#define ETH_OP_PUT          1
+#define ETH_OP_MCAST        2
+#define ETH_OP_ATOMIC       3
 
 // ---- Topology, translated NoC coordinates (y << 6 | x) ----
 #define PCIE_COORD (1u << 24 | 24 << 6 | 19)  // bit 24 selects host memory

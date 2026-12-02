@@ -17,7 +17,7 @@ typedef struct {
   u32 rects[6];
 } ProgCacheEntry;
 
-static u32 global_seq, columns, pending_completions, slot_parity;
+static u32 global_seq, columns, pending_completions, slot_parity, eth_barrier_seq;
 static u32 used[2], cache_n[2], fill_bank, running_bank;
 static u32 prof_lo, prof_hi, prof_idx;
 
@@ -190,6 +190,11 @@ static void exec_packet(const u32 *p) {
     if (prof_on) { p_lo = read32(WALL_CLOCK_L); p_hi = read32(WALL_CLOCK_H); }
 
     drain();
+    if ((flags & EXEC_SYNC_ETH) && read32(CP_ETH_COORD)) {
+      u32 target = ++eth_barrier_seq;
+      noc_atomic_inc(0, ETH_BARRIER_REQ, read32(CP_ETH_COORD));
+      WAIT_FAST(read32(CP_ETH_BARRIER_DONE) >= target);
+    }
 
     if (prof_on) { g_lo = read32(WALL_CLOCK_L); g_hi = read32(WALL_CLOCK_H); }
 
@@ -215,6 +220,7 @@ NORETURN cp_main(void) {
   global_seq = 0;
   pending_completions = 0;
   slot_parity = 0;
+  eth_barrier_seq = 0;
   fill_bank = running_bank = 0;
   used[0] = used[1] = cache_n[0] = cache_n[1] = 0;
   prof_lo = prof_hi = prof_idx = 0;

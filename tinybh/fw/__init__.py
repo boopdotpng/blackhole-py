@@ -56,6 +56,11 @@ def worker_image(cols: int, dram_banks: int) -> bytes:
   return compile(["worker.c", "call.S", "noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
                  ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
 
+@functools.cache
+def eth_image() -> bytes:
+  """Resident ERISC1 transparent NoC-over-Ethernet packet bridge."""
+  return compile(["eth.c"], ETH_CODE_BASE, ETH_CODE_SIZE, ("-flto", "-Wl,--relax"))
+
 def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
   """Compile a position-independent C kernel for `role`; its `.entry` must end by jumping to `_end`, where RET_STUB goes."""
   return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="kernel.ld")

@@ -393,9 +393,12 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
                    q_out: DRAM[dtypes.bf16], rv_out: DRAM[dtypes.bf16], gate_out: DRAM[dtypes.bf16], sink_out: DRAM[dtypes.bf16],
                    tau: Host[dtypes.fp32],
                    *, panels: int, pb: int, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType,
-                   workers: int, depth: int = 4, fid: int | None = None, use_tau: bh.U32):
-  """Multi-panel fused mm:q + headnorm(q) + headnorm(rv). Reuses each W_q fetch across `pb` (=8) panels in Dst!"""
-  assert panels % pb == 0 and 1 <= pb <= 8 and workers >= H * HT
+                   workers: int, depth: int = 4, fid: int | None = None, nh: int = H, use_tau: bh.U32):
+  """Multi-panel fused mm:q + headnorm(q) + headnorm(rv). Reuses each W_q fetch across `pb` (=8) panels in Dst!
+  nh local heads: q [0, nh*HT), gate [nh*HT, 2*nh*HT), rv [2*nh*HT, +nh/2), then the sink tile."""
+  q_t, rv_t0 = nh * HT, 2 * nh * HT
+  rv_t1 = rv_t0 + nh // 2
+  assert panels % pb == 0 and 1 <= pb <= 8 and workers >= q_t
   kt, nt = k0 // 32, n // 32
   kgroups = kt // group
   tb = TILE_BYTES[w_dtype]
@@ -454,7 +457,7 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
     p0 = blk * pb
     col = bh.core.id + j * workers
     with bh.if_(col.lt(nt)):
-      with bh.if_(col.lt(H * HT)) as is_q:
+      with bh.if_(col.lt(q_t)) as is_q:
         t = col & 3
         with bh.if_(t.eq(0)) as is_lead:
           bh.dma_read(lqs, q_scale, HT * 2048, ext_off=col * 2048)
@@ -471,14 +474,14 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
               f *= bh.load(ltau, dtypes.fp32, faces=8)
             for ti, di in enumerate((d0, d1, d2, d3)):
               bh.store(lo_q, di * f, dtypes.bf16, off=ti * 2048)
-            bh.dma_write(q_out, lo_q, HT * 2048, ext_off=((p0 + p_i) * (H * HT) + col) * 2048)
+            bh.dma_write(q_out, lo_q, HT * 2048, ext_off=((p0 + p_i) * q_t + col) * 2048)
         with bh.else_(is_lead):
           lead = col - t
           bh.dma_put(lq_peer, ly_p, (lead // MM_ROWS, lead % MM_ROWS), pb * 2048, flag=sf_q, idx=blk,
                      dst_off=(t - 1) * pb * 2048, noc=0)
       with bh.else_(is_q):
-        with bh.if_(col.ge(192) & col.lt(204)) as is_r:
-          rh = col - 192
+        with bh.if_(col.ge(rv_t0) & col.lt(rv_t1)) as is_r:
+          rh = col - rv_t0
           bh.dma_read(lrs, r_scale, 2048, ext_off=rh * 2048)
           with bh.loop(0, pb) as p_i:
             d = bh.load(ly_p, dtypes.bf16, faces=8, off=p_i * 2048) * bh.load(lrs, dtypes.bf16, faces=8)
@@ -487,12 +490,12 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
               bh.dma_read(ltau, tau, 4096, ext_off=(p0 + p_i) * 4096)
               f *= bh.load(ltau, dtypes.fp32, faces=8)
             bh.store(lo, d * f, dtypes.bf16)
-            bh.dma_write(rv_out, lo, 2048, ext_off=((p0 + p_i) * 12 + rh) * 2048)
+            bh.dma_write(rv_out, lo, 2048, ext_off=((p0 + p_i) * (nh // 2) + rh) * 2048)
         with bh.else_(is_r):
-          with bh.if_(col.lt(192)) as is_g:
-            gcol = col - 96
+          with bh.if_(col.lt(rv_t0)) as is_g:
+            gcol = col - q_t
             with bh.loop(0, pb) as p_i:
-              bh.dma_write(gate_out, ly_p, 2048, l1_off=p_i * 2048, ext_off=((p0 + p_i) * (H * HT) + gcol) * 2048, noc=0)
+              bh.dma_write(gate_out, ly_p, 2048, l1_off=p_i * 2048, ext_off=((p0 + p_i) * q_t + gcol) * 2048, noc=0)
           with bh.else_(is_g):
             with bh.loop(0, pb) as p_i:
               bh.dma_write(sink_out, ly_p, 2048, l1_off=p_i * 2048, ext_off=(p0 + p_i) * 2048, noc=0)
@@ -502,13 +505,15 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
 def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dtypes.bf16], history: DRAM[dtypes.bf16],
                  sel: DRAM[dtypes.bf16], table: DRAM[dtypes.u32], cache_out: DRAM[dtypes.bf16],
                  *, panels: int, pb: int, k0: int, group: int, pitch: int, w_dtype: bh.DType,
-                 workers: int = 100, ksplit: int = 3, depth: int = 4, fid: int | None = None,
+                 workers: int = 100, ksplit: int = 3, depth: int = 4, fid: int | None = None, nkv: int = KV,
                  nblk: bh.U32, flags: bh.U32):
-  """Multi-panel fused mm(k/v) + L1 sconv + headnorm + bulk 8 KiB KV cache writes! Runtime nblk, mode/dyn."""
+  """Multi-panel fused mm(k/v) + L1 sconv + headnorm + bulk 8 KiB KV cache writes! Runtime nblk, mode/dyn.
+  nkv local KV heads: output tiles [0, nkv*HT) plus, with KV_DYN, the dynamic-conv gate tile nkv*HT."""
+  nkt = nkv * HT
   assert panels % pb == 0 and 1 <= pb <= 8
   kt = k0 // 32
   kgroups = kt // group
-  assert kgroups % ksplit == 0 and 33 * ksplit <= workers
+  assert kgroups % ksplit == 0 and (nkt + 1) * ksplit <= workers
   kpg = kgroups // ksplit
   tb = TILE_BYTES[w_dtype]
   gb = group * tb
@@ -516,7 +521,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
   mode_rms = flags & KV_RMS
   dyn = (flags & KV_DYN).ne(0)
   kcol = TAB_RING - dyn * (TAB_RING - TAB_POOL)  # full-attention (dyn) layers address the shared pool
-  nt = 32 + dyn
+  nt = nkt + dyn
 
   lpart = bh.l1((ksplit - 1) * pb * 4096, grid=True)
   lo_part = bh.l1(pb * 4096, grid=True)
@@ -560,7 +565,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
   with bh.if_(ks.eq(0) & col.lt(32)):
     bh.dma_read(meta_p, table, panels * 2048)
     with bh.loop(0, 4) as l:
-      bh.dma_read(ltap, taps, 2048, l1_off=l * 2048, ext_off=(l * 32 + col) * 2048)
+      bh.dma_read(ltap, taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
     with bh.if_(dyn):
       bh.dma_read(lsel, sel, 4 * 2048, ext_off=(col >> 2) * 4 * 2048)
 
@@ -608,7 +613,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
         bh.wait(sf_ly, blk + 1, role="brisc")
         bh.wait(sf_ly, blk + 1, role="trisc0")
 
-        with bh.if_(dyn & col.eq(32)):
+        with bh.if_(dyn & col.eq(nkt)):
           with bh.loop(0, pb) as p_i:
             bh.store(ldyn, bh.load(ly_p, dtypes.bf16, faces=8, off=p_i * 2048), dtypes.bf16, off=(p0 + p_i) * 2048)
           bh.sync_set(sf_dyn, 1, idx=blk, role="trisc2")
@@ -619,7 +624,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
                        off=p0 * 2048, dst_off=p0 * 2048)
           bh.sync_set(sf_dyn, 2, idx=blk, role="ncrisc")
 
-        with bh.if_(col.lt(32)):
+        with bh.if_(col.lt(nkt)):
           with bh.if_(dyn):
             bh.wait(sf_dyn, 2, idx=blk, role="trisc0")
           n_tot = bh.sld(meta_p, 16)
@@ -627,7 +632,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
 
           def from_history(dst_off, slot, pos, lag):
             with bh.if_(pos.ge(lag)) as ok:
-              bh.dma_read(row64, history, 64, ext_off=((slot * 4 + ((pos - lag) & 3)) * 32 + col) * 64)
+              bh.dma_read(row64, history, 64, ext_off=((slot * 4 + ((pos - lag) & 3)) * nkt + col) * 64)
               with bh.loop(0, 8) as w:
                 bh.sst(llag, dst_off + w * 4, bh.sld(row64, w * 4))
                 bh.sst(llag, dst_off + 512 + w * 4, bh.sld(row64, 32 + w * 4))
@@ -661,7 +666,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
                   with bh.loop(0, 8) as w:
                     bh.sst(row64, w * 4, bh.sld(ly_p, src + w * 4))
                     bh.sst(row64, 32 + w * 4, bh.sld(ly_p, src + 512 + w * 4))
-                  bh.dma_write(history, row64, 64, ext_off=((slot * 4 + (pos & 3)) * 32 + col) * 64, noc=0)
+                  bh.dma_write(history, row64, 64, ext_off=((slot * 4 + (pos & 3)) * nkt + col) * 64, noc=0)
 
               def tap_val(l):
                 tv = bh.load(ltap, dtypes.bf16, faces=8, off=l * 2048)
@@ -703,14 +708,14 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
                 pos_p = bh.sld(meta_p, p_base * 64)
                 rem_p = n_tot - p_base
                 with bh.if_(rem_p.ge(32) & (pos_p & 31).eq(0)) as bulk:
-                  base = ((bh.sld(meta_p, p_base * 64 + kcol) + (pos_p >> 5) % nblk) * KV + h) * HT * 2048
+                  base = ((bh.sld(meta_p, p_base * 64 + kcol) + (pos_p >> 5) % nblk) * nkv + h) * HT * 2048
                   bh.dma_write(cache_out, lo_kv, HT * 2048, ext_off=base, noc=0)
                 with bh.else_(bulk):
                   with bh.loop(0, 32) as r:
                     tok = p_base + r
                     with bh.if_(tok.lt(n_tot)):
                       pos = bh.sld(meta_p, tok * 64)
-                      base = ((bh.sld(meta_p, tok * 64 + kcol) + (pos >> 5) % nblk) * KV + h) * HT * 2048
+                      base = ((bh.sld(meta_p, tok * 64 + kcol) + (pos >> 5) % nblk) * nkv + h) * HT * 2048
                       with bh.loop(0, HT) as ti:
                         for fc in (0, 512):
                           bh.dma_write(cache_out, lo_kv, 32, l1_off=ti * 2048 + bh.tile_row_off(r) + fc,
@@ -733,8 +738,10 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
                    history: DRAM[dtypes.bf16], residual: DRAM[dtypes.fp32], table: DRAM[dtypes.u32],
                    out: DRAM[dtypes.fp32],
                    *, panels: int, pb: int, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType,
-                   norm: float, workers: int, depth: int = 4, fid: int | None = None, resid: bh.U32):
-  """Multi-panel fused mm:o + L1 attn_sconv + FP32 residual add. Reuses W_o across `pb` (=8) panels in Dst!"""
+                   norm: float, workers: int, depth: int = 4, fid: int | None = None, tp: int = 1, resid: bh.U32):
+  """Multi-panel fused mm:o + L1 attn_sconv + FP32 residual add. Reuses W_o across `pb` (=8) panels in Dst!
+  tp=2: row-parallel over two cards (each holds half of K); the pb FP32 partials are all-reduced before the epilogue."""
+  assert tp in (1, 2)
   assert panels % pb == 0 and 1 <= pb <= 8
   kt, nt = k0 // 32, n // 32
   kgroups = kt // group
@@ -750,6 +757,7 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
   llag, ltap = bh.l1(3 * 2048), bh.l1(4 * 2048)
   lres = bh.l1(4096)
   lo_f32 = bh.l1(4096, depth=2)
+  tps = _ink.TpSum(pb) if tp == 2 else None
 
   def issue_w(i, lw, l1_off, tid):
     rem = i % (max_u * kgroups)
@@ -781,11 +789,14 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
                             b=(aring.buf, aoff + p_i * 2048, dtypes.bf16),
                             fid=fid, keep_a=(p_i + 1 < pb))
     u_step = bj + 1
+    if tps is not None:
+      for p_i in range(pb): tps.store(p_i, acc[p_i])
+      tps.exchange(bj)
     if isinstance(bj, bh.SVal):
       with bh.if_(bj.gt(0)):
         bh.wait(sf_ly_d, bj, role="trisc2")
     for p_i in range(pb):
-      bh.store(ly_p, acc[p_i], dtypes.bf16, off=p_i * 2048)
+      bh.store(ly_p, acc[p_i] if tps is None else tps.total(bj, p_i), dtypes.bf16, off=p_i * 2048)
     bh.sync_set(sf_ly, u_step, role="trisc2")
     bh.wait(sf_ly, u_step, role="brisc")
     bh.wait(sf_ly, u_step, role="trisc0")
@@ -803,9 +814,11 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
 def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p: DRAM[dtypes.bf16], sink_p: DRAM[dtypes.bf16],
                         kcache: DRAM[dtypes.bf16], vcache: DRAM[dtypes.bf16], rp_tiles: DRAM[dtypes.bf16],
                         table: DRAM[dtypes.u32], out_p: DRAM[dtypes.bf16],
-                        *, panels: int, workers: int, nblk: bh.U32, sliding: bh.U32):
+                        *, panels: int, workers: int, nkv: int = KV, nblk: bh.U32, sliding: bh.U32):
   """32-token-per-head single-pass online FlashAttention over aligned 32-token prompt panels (100% tile fill!).
-  Units: (panel p, query head h) across all 138 workers. Runtime nblk, sliding."""
+  Units: (panel p, query head h) across all 138 workers. Runtime nblk, sliding.
+  nkv local KV groups = nkv * GQA local query heads (the sink tile holds local head h at column h)."""
+  nh = nkv * GQA
   kvb = HT * 2048
   meta_p = bh.l1(panels * 2048)
   lq, lgate = bh.l1(kvb), bh.l1(kvb)
@@ -817,7 +830,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
 
   bh.dma_read(meta_p, table, panels * 2048)
   n_tot = bh.sld(meta_p, 16)
-  n_units = panels * H
+  n_units = panels * nh
   with bh.for_units(n_units, workers) as (uj, u_raw):
     # Balance causal KV-block work: boustrophedon order (odd rounds reversed within that round's unit count) so each
     # core pairs early panels with late ones. Bijective for any number of rounds (P > 8 needs > 2 rounds).
@@ -825,7 +838,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
     cnt = workers + (rem - workers) * rem.lt(workers)
     odd = uj & 1
     u = u_raw + odd * (cnt - 1 - 2 * bh.core.id)
-    p, h = u // H, u % H
+    p, h = u // nh, u % nh
     p_base = p * 32
     with bh.if_(p_base.lt(n_tot)):
       g = h // GQA
@@ -833,10 +846,10 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
       kv_base = bh.sld(meta_p, p_base * 64 + TAB_POOL + sliding * (TAB_RING - TAB_POOL))
       b_q = pos0 >> 5
       # Load full 32x128 Q and gate tiles for (p, h) in 2 contiguous 8 KiB bursts!
-      bh.dma_read(lq, q_p, kvb, ext_off=(p * (H * HT) + h * HT) * 2048)
-      bh.dma_read(lgate, gate_p, kvb, ext_off=(p * (H * HT) + h * HT) * 2048)
+      bh.dma_read(lq, q_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
+      bh.dma_read(lgate, gate_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
       # Extract 32x16 head h from packed rv_p[p, h>>1] into left half of lr (right half = 0)
-      bh.dma_read(lr_raw, rv_p, 2048, ext_off=(p * 12 + (h >> 1)) * 2048)
+      bh.dma_read(lr_raw, rv_p, 2048, ext_off=(p * (nh // 2) + (h >> 1)) * 2048)
       f_src = (h & 1) * 512
       with bh.loop(0, 32) as r:
         ro = bh.tile_row_off(r)
@@ -863,7 +876,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
       with bh.loop(0, nb) as b:
         B = b_lo + b
         m_dist = b_q - B  # block distance 0..b_q
-        kv_off = ((kv_base + B % nblk) * (KV * HT) + g * HT) * 2048
+        kv_off = ((kv_base + B % nblk) * (nkv * HT) + g * HT) * 2048
         bh.dma_read(lk, kcache, kvb, ext_off=kv_off)
         bh.dma_read(lv, vcache, kvb, ext_off=kv_off)
 
@@ -904,7 +917,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
       rl = bh.rcp(bh.load(ll, dtypes.fp32, faces=8))
       for t in range(HT):
         bh.store(lo, O[t] * rl * bh.sigmoid(bh.load(lgate, dtypes.bf16, faces=8, off=t * 2048)), dtypes.bf16, off=t * 2048)
-      bh.dma_write(out_p, lo, kvb, ext_off=(p * (H * HT) + h * HT) * 2048, noc=0)
+      bh.dma_write(out_p, lo, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048, noc=0)
 
 
 # ---- 4. Token-Bucketed Grouped MoE for M >= 256 Prefill (14 Experts in Parallel, Channel-Major Scatter) ----
@@ -1055,7 +1068,7 @@ def k_moe_gather_x(hm_p: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32], pan_meta
 def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: DRAM[dtypes.u32],
                       pan_meta: DRAM[dtypes.u32], act_exp: DRAM[dtypes.bf16],
                       *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int,
-                      workers: int, depth: int = 4):
+                      workers: int, depth: int = 4, inter_t: int = INTER_T):
   """Token-bucketed MoE W13 on all 138 workers: 14 experts in parallel (1 expert per column!).
   Each column reads its expert's compact panels (batches of up to 4) ONCE into L1, streams W13_e with 4-deep async
   prefetch reusing each weight tile across all panels in Dst, applies SwiGLU * route_w, and writes act_exp."""
@@ -1103,7 +1116,7 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
     hg = bh.tanh(g_dst * (1.0 / GC)) * GC * bh.sigmoid(g_dst)
     hu = bh.tanh(u_dst * (1.0 / UC)) * UC * wb
     bh.store(lo, hg * hu, dtypes.bf16)
-    bh.dma_write(act_exp, lo, 2048, ext_off=(pan * INTER_T + c) * 2048)
+    bh.dma_write(act_exp, lo, 2048, ext_off=(pan * inter_t + c) * 2048)
 
   with bh.loop(0, (EXPERTS + ncols - 1) // ncols) as i_e:
     with bh.if_((cx + i_e * ncols).lt(bh.sld(lplan, 0))):
@@ -1129,13 +1142,13 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
           x_seq.set(x_end)
           bh.wait(sf_x, x_seq, role="trisc0")
 
-          with bh.loop(0, (INTER_T + last_rows - 1) // last_rows) as i_c:
+          with bh.loop(0, (inter_t + last_rows - 1) // last_rows) as i_c:
             c = cy + i_c * (MM_ROWS - (MM_ROWS - last_rows) * cx.eq(last_x))
-            with bh.if_(c.lt(INTER_T)):
+            with bh.if_(c.lt(inter_t)):
               with bh.loop(0, depth) as kg0:
                 ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
                 bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb, ext_off=ext0, tid=tid_base + kg0)
-                bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb + gb, ext_off=ext0 + INTER_T * gb, tid=tid_base + kg0)
+                bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb + gb, ext_off=ext0 + inter_t * gb, tid=tid_base + kg0)
 
               with bh.if_(cur_np.eq(1)) as single_p:
                 ag, au = bh.zeros(8), bh.zeros(8)
@@ -1149,7 +1162,7 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
                     ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
                     nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
                     bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + INTER_T * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
+                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
                   bh.wait(sf_w, w_seq, role="trisc0")
                   slot_off = (kg & (nslots - 1)) * 2 * gb
                   with bh.loop(0, group) as gi:
@@ -1171,7 +1184,7 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
                     ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
                     nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
                     bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + INTER_T * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
+                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
                   bh.wait(sf_w, w_seq, role="trisc0")
                   slot_off = (kg & (nslots - 1)) * 2 * gb
                   with bh.loop(0, group) as gi:
@@ -1209,10 +1222,11 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
 def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: DRAM[dtypes.u32],
                      out_exp: DRAM[dtypes.bf16],
                      *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int,
-                     workers: int, depth: int = 4):
+                     workers: int, depth: int = 4, inter_t: int = INTER_T):
   """Token-bucketed MoE W2 on all 138 workers: 14 experts in parallel (1 expert per column!).
   Writes channel-major out_exp[c, pan] [DT, max_pan, 1024] so k_moe_scatter_conv_res reads all panels in 1 burst!"""
-  tb, kgroups = TILE_BYTES[w_dtype], INTER_T // group
+  tb, kgroups = TILE_BYTES[w_dtype], inter_t // group
+  assert inter_t % group == 0 and kgroups >= depth, "the initial weight prefetch issues `depth` K-groups"
   gb = group * tb
   ncols = (workers + MM_ROWS - 1) // MM_ROWS
   last_rows = workers % MM_ROWS if (workers % MM_ROWS) else MM_ROWS
@@ -1221,7 +1235,7 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
   nslots = 2 * depth
 
   lplan = bh.l1(EXP_PLAN_BYTES)
-  la = bh.l1(PB_W2 * INTER_T * 2048, grid=True)  # 288 KiB
+  la = bh.l1(PB_W2 * inter_t * 2048, grid=True)  # 288 KiB
   sf_a = bh.sflag(grid=True)
   sf_done = bh.sflag(grid=True)
   sf_cred = bh.sflag(MM_ROWS, grid=True)
@@ -1261,8 +1275,8 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
             pbase0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2
             with bh.loop(0, cur_np) as pi:
               with bh.loop(0, kgroups) as kg:
-                off_b = (pi * INTER_T + kg * group) * 2048
-                bh.dma_read(la, act_exp, group * 2048, l1_off=off_b, ext_off=((pbase0 + pi) * INTER_T + kg * group) * 2048)
+                off_b = (pi * inter_t + kg * group) * 2048
+                bh.dma_read(la, act_exp, group * 2048, l1_off=off_b, ext_off=((pbase0 + pi) * inter_t + kg * group) * 2048)
                 bh.dma_mcast(la, la, col_rect, group * 2048, sf_a, a_seq + pi * kgroups + kg + 1,
                              noc=0, off=off_b, include_self=False)
             bh.sync_set(sf_a, a_end, role="brisc")
@@ -1312,7 +1326,7 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
                     for p_i in range(PB_W2):
                       bh.mvmul_tile(acc[p_i],
                                     a=(lw, slot * gb + gi * tb, w_dtype) if p_i == 0 else None,
-                                    b=(la, (p_i * INTER_T + a_k) * 2048, dtypes.bf16),
+                                    b=(la, (p_i * inter_t + a_k) * 2048, dtypes.bf16),
                                     keep_a=(p_i + 1 < PB_W2))
                   bh.sync_set(sf_wd, w_seq, role="trisc0")
                 for p_i in range(PB_W2):
@@ -1333,10 +1347,12 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
 def k_moe_scatter_conv_res(out_exp: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32], tok_scatter: DRAM[dtypes.u32],
                            taps: DRAM[dtypes.bf16], history: DRAM[dtypes.bf16], residual: DRAM[dtypes.fp32],
                            table: DRAM[dtypes.u32], out_x: DRAM[dtypes.fp32],
-                           *, panels: int, max_pan: int, norm: float, workers: int = DT):
+                           *, panels: int, max_pan: int, norm: float, workers: int = DT, tp: int = 1):
   """72-core channel-major scatter + 8-expert TRISC1 sum + L1 mlp_sconv + FP32 residual add.
   Reads ALL `total_pan` compact panels of channel c in ONE contiguous DMA burst (~340 KiB for M=256), gathers 8 rows
-  per token purely in L1 into 8 tiles, sums in Dst in 16 cycles, and applies causal conv + residual!"""
+  per token purely in L1 into 8 tiles, sums in Dst in 16 cycles, and applies causal conv + residual!
+  tp=2: each card's experts hold half of INTER, so the per-token FP32 sums are all-reduced across cards first."""
+  assert tp in (1, 2)
   M = panels * 32
   lplan = bh.l1(64)
   lscat = bh.l1(M * 32)
@@ -1347,6 +1363,7 @@ def k_moe_scatter_conv_res(out_exp: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32
   sf_ly = bh.sflag(grid=True)
   llag, ltap, lres = bh.l1(3 * 2048), bh.l1(4 * 2048), bh.l1(4096)
   row64, lo_f32 = bh.l1(64), bh.l1(4096, depth=2)
+  tps = _ink.TpSum(panels) if tp == 2 else None
 
   bh.dma_read(lplan, exp_plan, 64)
   total_pan = bh.sld(lplan, 4)
@@ -1374,7 +1391,13 @@ def k_moe_scatter_conv_res(out_exp: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32
         acc = bh.load(l8, dtypes.bf16, faces=8, off=0)
         for kk in range(1, TOP_K):
           acc += bh.load(l8, dtypes.bf16, faces=8, off=kk * 2048)
-        bh.store(ly_p, acc, dtypes.bf16, off=p * 2048)
+        if tps is None: bh.store(ly_p, acc, dtypes.bf16, off=p * 2048)
+        else: tps.store(p, acc)
+    if tps is not None:
+      tps.exchange(j_c)
+      with bh.loop(0, panels) as p:
+        with bh.if_((p * 32).lt(n_tot)):
+          bh.store(ly_p, tps.total(j_c, p), dtypes.bf16, off=p * 2048)
     bh.sync_set(sf_ly, j_c + 1, role="trisc2")
     bh.wait(sf_ly, j_c + 1, role="brisc")
     bh.wait(sf_ly, j_c + 1, role="trisc0")

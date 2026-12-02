@@ -178,7 +178,7 @@ class SMov: dst: SVal; val: Scalar
 @dataclass(slots=True)
 class SArg: dst: SVal; offset: int
 @dataclass(slots=True)
-class SCore: dst: SVal; field: Literal["x", "y", "id", "noc", "grid_x", "grid_y"]
+class SCore: dst: SVal; field: Literal["x", "y", "id", "noc", "grid_x", "grid_y", "device", "num_devices"]
 @dataclass(slots=True)
 class SBin: dst: SVal; op: str; a: Scalar; b: Scalar
 @dataclass(slots=True)
@@ -205,13 +205,13 @@ class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs:
 @dataclass(slots=True)
 class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None
 @dataclass(slots=True)
-class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None
+class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None; device: Scalar | None = None
 @dataclass(slots=True)
-class DmaPut: l1_dst: L1Buf; l1_src: L1Buf; remote: tuple[Scalar, Scalar]; nbytes: Scalar; noc: int = 0; off: Scalar = 0; dst_off: Scalar | None = None
+class DmaPut: l1_dst: L1Buf; l1_src: L1Buf; remote: tuple[Scalar, Scalar]; nbytes: Scalar; noc: int = 0; off: Scalar = 0; dst_off: Scalar | None = None; flag: SFlag | None = None; delta: Scalar = 1; idx: Scalar = 0; device: Scalar | None = None
 @dataclass(slots=True)
 class SyncSet: flag: SFlag; idx: Scalar; val: Scalar; role: Role = "brisc"
 @dataclass(slots=True)
-class SyncAdd: flag: SFlag; idx: Scalar; delta: Scalar; remote: tuple[Scalar, Scalar] | None = None; noc: int = 1
+class SyncAdd: flag: SFlag; idx: Scalar; delta: Scalar; remote: tuple[Scalar, Scalar] | None = None; noc: int = 1; device: Scalar | None = None
 @dataclass(slots=True)
 class Wait: flag: SFlag; idx: Scalar; mode: WaitMode; val: Scalar; role: Role | None = None   # None: every role
 
@@ -344,7 +344,7 @@ class Kernel:
     d = DstBuf(name, faces, base, layout, fmt, k=self); self.dst_bufs.append(d); return d
 
   # Scalar & Core identity (always hoisted to kernel prologue so any branch/core can read them)
-  def _core(self, field: Literal["x", "y", "id", "noc", "grid_x", "grid_y"]) -> SVal:
+  def _core(self, field: Literal["x", "y", "id", "noc", "grid_x", "grid_y", "device", "num_devices"]) -> SVal:
     if field not in self._core_cache:
       d = self._new_s(f"core_{field}"); self.body.insert(0, SCore(d, field)); self._core_cache[field] = d
     return self._core_cache[field]
@@ -358,6 +358,10 @@ class Kernel:
   def grid_x(self) -> SVal: return self._core("grid_x")
   @property
   def grid_y(self) -> SVal: return self._core("grid_y")
+  @property
+  def core_device(self) -> SVal: return self._core("device")
+  @property
+  def core_num_devices(self) -> SVal: return self._core("num_devices")
   def imm(self, val: int, name: str = "") -> SVal: d = self._new_s(name); self._emit(SImm(d, val)); return d
   def var(self, init: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); self._emit(SMov(d, init)); return d
   def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "", *, width: Literal[16, 32] = 32) -> SVal:
@@ -445,18 +449,22 @@ class Kernel:
       raise ValueError("async dma_write (tid=) needs a grid=True L1 buffer (manual sync)")
     return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc, tid))
   def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
-                include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
-    """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect, then set flag[idx] =
-    val there."""
-    return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off))
+                include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
+                device: Scalar | None = None):
+    """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect (optionally on another
+    device), then set flag[idx] = val there."""
+    return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off, device))
   def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, *, noc: int = 0,
-              off: Scalar = 0, dst_off: Scalar | None = None):
-    """Acked unicast L1-to-L1 write from l1_src[off:] to remote worker's l1_dst[dst_off (default off):]."""
-    return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off))
+              off: Scalar = 0, dst_off: Scalar | None = None, flag: SFlag | None = None, delta: Scalar = 1,
+              idx: Scalar = 0, device: Scalar | None = None):
+    """Acked unicast L1-to-L1 write from l1_src[off:] to remote worker's l1_dst[dst_off (default off):] (optionally on
+    another device), with optional fused remote atomic flag increment."""
+    return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
   def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
     return self._emit(SyncSet(flag, idx, val, role))
-  def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1):
-    return self._emit(SyncAdd(flag, idx, delta, remote, noc))
+  def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1,
+               device: Scalar | None = None):
+    return self._emit(SyncAdd(flag, idx, delta, remote, noc, device))
   def wait(self, flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: Role | None = None):
     return self._emit(Wait(flag, idx, mode, val, role))
   def stall(self, stall: str, wait: str, role: Role = "trisc1"): return self._emit(StallOp(stall, wait))
