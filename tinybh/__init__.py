@@ -2,7 +2,7 @@
 from . import compiler, fw
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Space, SrcReg, VecBin, VecUnary, WaitMode)
-from .device import Buffer, Device, Event, Signal, dram, dram_bank
+from .device import Buffer, CopyEvent, Device, Event, PinnedMemory, Signal, dram, dram_bank
 from .dsl import (DRAM, ColumnBcast, CompiledKernel, GridBcast, Host, McastRing, PrefetchRing, U32, all_reduce_sum, bcast,
                   build_kernel, cast_f32, col_bcast, col_insert, col_mask, column_bcast, core, dma_batch, dma_mcast, dma_put, dma_read, dma_wait,
                   dma_write, dst, dst_scope, else_, exp, face_sum, for_units, fpu_elw, grid_bcast, if_, imm, l1, l1_copy, l1_zero, load, load_srca,
@@ -15,7 +15,7 @@ from .hcq import CommandBuffer, ComputeQueue, Graph, ProfileEvent, Profiler, pac
 from .symbolic import BufVar, SymInt, Variable
 
 __all__ = [
-  "Axis", "Broadcast", "BufVar", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "CompiledKernel", "ComputeQueue",
+  "Axis", "Broadcast", "BufVar", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "CompiledKernel", "ComputeQueue", "CopyEvent", "PinnedMemory",
   "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "McastRing",
   "Param", "PrefetchRing", "ProfileEvent", "Profiler", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
   "SymInt", "U32", "Variable", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "bcast", "build_kernel",

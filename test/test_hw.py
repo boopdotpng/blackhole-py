@@ -57,6 +57,49 @@ class TestHardware(unittest.TestCase):
           self.assertGreater(t1, t0)
         finally: dev.close()
 
+  def test_copy_queue_overlaps_and_orders_against_compute(self):
+    for card in _hw_cards():
+      with self.subTest(card=card):
+        dev = Device(card)
+        try:
+          gate_off = dev.alloc_host(64, align=64)
+          struct.pack_into("<Q", dev.host.mem, gate_off, 0)
+          n = 3 << 20
+          data = np.random.default_rng(card).integers(0, 255, n, dtype=np.uint8)
+          a, b = dev.array(data), dev.empty(n, dtypes.u8)
+          pm = dev.pinned(n + 4096)
+          # park the CP on a host gate: copies must still run, and one ordered after the parked work must not
+          q = ComputeQueue()
+          q.wait(dev.host.noc_addr + gate_off, 1)
+          q.signal(dev.kernel_signal.addr, 0)  # submit() patches in the next compute timeline value
+          q.build(dev).submit()
+          blocked = dev.last_event()
+          free = dev.copy(pm, a, n)
+          free.wait(timeout=5.0)
+          np.testing.assert_array_equal(pm.numpy(count=n), data)
+          held = dev.copy(b, pm, n, after=blocked)
+          time.sleep(0.02)
+          self.assertFalse(held.done)
+          struct.pack_into("<Q", dev.host.mem, gate_off, 1)
+          held.wait(timeout=5.0)
+          np.testing.assert_array_equal(b.numpy(), data)
+          # and the CP waits for a copy: re-gate the copy queue behind the host, queue CP work behind the copy
+          struct.pack_into("<Q", dev.host.mem, gate_off, 0)
+          gated = dev.dma.run(dev.dma.wait_packet(dev.host.noc_addr + gate_off, 2))
+          late = dev.copies([(b, 64, pm, 4096, 4096), (pm, n, a, 0, 4096)])  # unaligned-free, two copies in one buffer
+          cp = dev.wait_for(late)
+          time.sleep(0.02)
+          self.assertFalse(cp.done)
+          self.assertLess(dev.dma.signal.value, gated)
+          struct.pack_into("<Q", dev.host.mem, gate_off, 2)
+          cp.wait(timeout=5.0)
+          self.assertTrue(late.done)
+          np.testing.assert_array_equal(pm.numpy(offset=n, count=4096), data[:4096])
+          # byte-granular ends go through L1
+          dev.copy(b, a, 1000, dst_off=3, src_off=77).wait()
+          np.testing.assert_array_equal(b.numpy()[3:1003], data[77:1077])
+        finally: dev.close()
+
   def test_alternating_worker_code_slots(self):
     for card in _hw_cards():
       with self.subTest(card=card):
