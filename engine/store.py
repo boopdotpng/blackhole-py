@@ -55,6 +55,7 @@ class Blob:
   users: int = 0                       # restores / copies using `pages` (not evictable from host)
   snaps: set = field(default_factory=set)  # snapshot keys referencing it
   holds: int = 0                       # live owners besides snapshots (resident checkpoints)
+  next: int | None = None              # tails: the greedy token after this prefix, when known (prompt ends)
   used: float = field(default_factory=time.monotonic)
 
   @property
@@ -179,7 +180,7 @@ class Store:
     path = self.dir / "blobs" / f"{blob.key}.bin"
     segs, mem = list(self.segments(blob)), self.arena.mem
     def write():
-      tmp = path.with_suffix(".tmp")
+      tmp = path.with_suffix(f".{os.getpid()}.{id(segs)}.tmp")
       with open(tmp, "wb", buffering=0) as f:
         for at, n in segs: f.write(mem[at:at + n])
       os.replace(tmp, path)
@@ -259,7 +260,7 @@ class Store:
     for b in s.blobs: b.snaps.add(key)
     if self.dir and not pinned:
       meta = {"tokens": tokens.tolist(), "chunks": [b.key for b in chunks], "tail": tail.key,
-              "sizes": {b.key: b.nbytes for b in s.blobs}}
+              "sizes": {b.key: b.nbytes for b in s.blobs}, "next": tail.next}
       tmp = self.dir / "snaps" / f"{key}.json.tmp"
       tmp.write_text(json.dumps(meta))
       os.replace(tmp, tmp.with_suffix(""))
@@ -276,11 +277,12 @@ class Store:
     s.pinned = max(0, s.pinned - 1)
 
   def lookup(self, ids: np.ndarray, limit: int) -> tuple[Snapshot | None, int]:
-    """Longest snapshot whose tokens are a prefix of ids[:limit]."""
+    """Longest snapshot whose tokens are a prefix of ids[:limit], or all of ids if it knows the next token."""
     best, bn = None, 0
     for s in self.snaps.values():
       n = s.n
-      if bn < n <= limit and np.array_equal(s.tokens, ids[:n]): best, bn = s, n
+      if bn < n and (n <= limit or (n == len(ids) and s.tail.next is not None)) and np.array_equal(s.tokens, ids[:n]):
+        best, bn = s, n
     return best, bn
 
   def _load_index(self):
@@ -302,6 +304,7 @@ class Store:
         blobs.append(b)
       s = self.snaps[f.stem] = Snapshot(f.stem, np.array(meta["tokens"], np.uint32), blobs[:-1], blobs[-1],
                                         used=f.stat().st_mtime)
+      if meta.get("next") is not None: s.tail.next = meta["next"]
       for b in s.blobs: b.snaps.add(s.key)
     used = {b.path for b in self.blobs.values()}
     for p in files.values():

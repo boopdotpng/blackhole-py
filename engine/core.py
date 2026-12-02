@@ -256,7 +256,7 @@ class Engine:
       if not ok: return          # FCFS: wait until resources free up
       self.waiting.remove(r)
       r.t_admit = time.monotonic()
-      self.active.append(r)
+      if r.state != DONE: self.active.append(r)  # (an identical prompt may finish on its known next token)
 
   def plan(self, req: Request) -> bool | None:
     """Find the longest cached prefix of the request's tokens and start restoring it (or start fresh).
@@ -268,8 +268,8 @@ class Engine:
     for R in self.residents:
       cands = [(R.n, None)] if R.owner is None else []
       cands += [(n, b) for n, b in R.ckpts.items()]
-      for n, blob in cands:
-        if n < bn or n > limit or n == 0: continue
+      for n, blob in cands:  # a checkpoint that knows its next token can serve an identical prompt
+        if n < bn or n == 0 or (n > limit and not (n == L and blob is not None and blob.next is not None)): continue
         k = (0 if blob is None else 1 if R.owner is None else 2)
         if (n > bn or k < rank) and np.array_equal(R.buf[:n], target[:n]): best, bn, rank = (R, blob), n, k
     snap, sn = self.store.lookup(target, limit)
@@ -320,12 +320,23 @@ class Engine:
         req.src = "disk" if any(b.pages is None for b in best.blobs) else "host"
         self.stats[f"hit_{req.src}"] += 1
         req.n_cached = bn
+        self._known_next(req, best, bn, L)
+        if req.state == DECODE: req.state = LOAD
         return True
       else:
         self.stats["miss"] += 1
     req.n_cached = req.res.n
     req.state = DECODE if (req.t is not None and req.res.n == L) else PREFILL
+    self._known_next(req, best, bn, L)
     return True
+
+  def _known_next(self, req: Request, best, bn: int, L: int):
+    """Restored a whole prompt whose next token is known: emit it, no prefill at all."""
+    if bn != L or req.t is not None: return
+    tail = best.tail if isinstance(best, Snapshot) else best[1]
+    req.state = DECODE
+    req.t_first = time.monotonic()
+    self.produce(req, int(tail.next))
 
   def _copy_in(self, items, R: Resident, extra=()):
     copies = list(extra)
@@ -356,7 +367,7 @@ class Engine:
     snap.used = time.monotonic()
     if snap.pinned: self.store.unpin(snap)
     req.load = None
-    req.state = DECODE if (req.t is not None and n == len(req.target)) else PREFILL
+    if req.state != DONE: req.state = DECODE if (req.t is not None and n == len(req.target)) else PREFILL
 
   # ---- checkpoints, offload, growth ----
 
@@ -505,6 +516,7 @@ class Engine:
       return
     if R.n in req.ckpt_at or R.n - max((n for n in R.ckpts if n <= R.n), default=0) >= CKPT_GAP:
       self.checkpoint(req, R)
+    if R.n in R.ckpts: R.ckpts[R.n].next = int(tok)
     req.ckpt_at.clear()
     req.state = DECODE
     req.t_first = time.monotonic()
