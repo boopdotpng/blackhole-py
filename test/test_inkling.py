@@ -182,6 +182,41 @@ class TestInklingKernels(unittest.TestCase):
       np.testing.assert_allclose(got_o, ref_o, rtol=3e-3, atol=3e-3)
       np.testing.assert_allclose(got_n, ref_n, rtol=2e-2, atol=2e-2)
 
+  def test_parallel_prefill_expert_plan(self):
+    from examples import inkling_prefill as pf
+    panels, workers = 8, 8
+    max_pan = ink.EXPERTS + panels * ink.TOP_K
+    rng = np.random.default_rng(17)
+    # Include one expert for every token and leave most experts unused.
+    selected = np.array([[0, *rng.choice(np.arange(1, 28), 7, replace=False)] for _ in range(32 * panels)], np.uint32)
+    weights = rng.random(selected.shape, dtype=np.float32).view(np.uint32)
+    routes = self.dev.array(np.concatenate((selected, weights), axis=1))
+    plan = self.dev.zeros((pf.EXP_PLAN_BYTES // 4,), dtypes.u32)
+    meta = self.dev.zeros((max_pan * 32, 2), dtypes.u32)
+    scatter = self.dev.zeros(selected.shape, dtypes.u32)
+    kernel = self.dev.compile(pf.k_moe_bucket_plan, grid=(workers,), panels=panels, max_pan=max_pan, workers=workers)
+    for n in (256, 33, 1):
+      table = np.zeros(16, np.uint32)
+      table[4] = n
+      kernel(sel_p=routes, table=self.dev.array(table), exp_plan=plan, pan_meta=meta, tok_scatter=scatter).wait(5)
+      entries, slots, inverse = plan.numpy(), meta.numpy(), scatter.numpy()
+      experts = np.unique(selected[:n])
+      self.assertEqual(entries[0], len(experts))
+      base = 0
+      for i, expert in enumerate(experts):
+        tok, k = np.where(selected[:n] == expert)
+        count = (len(tok) + 31) // 32
+        np.testing.assert_array_equal(entries[16 + i * 4:20 + i * 4], [expert, base, count, 0])
+        ids = base * 32 + np.arange(len(tok))
+        np.testing.assert_array_equal(inverse[tok, k], ids)
+        np.testing.assert_array_equal(slots[ids, 0], tok)
+        np.testing.assert_array_equal(slots[ids, 1], weights[tok, k])
+        base += count
+        pad = slots[ids[-1] + 1:base * 32]
+        np.testing.assert_array_equal(pad[:, 0], 0xFFFF)
+        np.testing.assert_array_equal(pad[:, 1], 0)
+      self.assertEqual(entries[1], base)
+
   def test_prefill_mix_query_offset(self):
     from examples import inkling_prefill as pf
     rng, dev = np.random.default_rng(23), self.dev

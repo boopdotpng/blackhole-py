@@ -99,20 +99,21 @@ def mix_apply(lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.fp32
     E = bh.exp(V - bh.tile_max(V))
     bh.col_mask(E, bh.Cmp.GE, nv, 0.0)
     C = E * bh.rcp(bh.tile_sum(E)) * RK
-    inv_norm = None
+    out = bh.zeros(8)
     if gram:
-      # Diagonal sum_j c_j^2 <x_j,x_j> in one tile_sum (cols >= nv of C are 0.0), plus off-diagonals.
+      # Share each broadcast coefficient between its output vector and its Gram row.
       n2 = bh.tile_sum(C * C * P)
-      for j in indices(nv - 1):
+      for j in each(nv):
         cj = bh.col_bcast(C, j)
+        out += load(j) * cj
         with bh.loop(j + 1, nv) as t:
           pair = nv + ((j * (2 * nv - j - 1)) >> 1) + t - j - 1
           n2 += cj * bh.col_bcast(C, t) * bh.col_bcast(P, pair) * 2.0
-      inv_norm = bh.rsqrt(n2 * (1.0 / D) + EPS)
-    out = bh.zeros(8)
-    for j in each(nv):
-      out += load(j) * bh.col_bcast(C, j)
-    normed = out * inv_norm if gram else None
+      normed = out * bh.rsqrt(n2 * (1.0 / D) + EPS)
+    else:
+      for j in each(nv):
+        out += load(j) * bh.col_bcast(C, j)
+      normed = None
     emit(q, out, normed)
 
 

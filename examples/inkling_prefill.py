@@ -334,6 +334,23 @@ def k_mlp_mix_router_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], querie
 
 # ---- 2. Multi-panel Dense Projections (PB = 8 panels in Dst -> 1 weight load per 256 tokens!) ----
 
+def _panel_lags(llag, ly_p, pi, p_base, meta_p, n_tot, from_history):
+  # Within each 16-row face the lagged rows form one contiguous copy.
+  # Only the first three rows of a panel can reach the history ring.
+  for lag in range(1, 4):
+    dst = (lag - 1) * 2048
+    src = pi * 2048
+    bh.l1_copy(llag, dst + lag * 32, ly_p, src, (16 - lag) * 32, stride=512, count=4)
+    bh.l1_copy(llag, dst + 1024, ly_p, src + (16 - lag) * 32, lag * 32, stride=512, count=2)
+    with bh.if_(pi.gt(0)) as prev:
+      bh.l1_copy(llag, dst, ly_p, src - 1024 + (16 - lag) * 32, lag * 32, stride=512, count=2)
+    with bh.else_(prev):
+      with bh.loop(0, lag) as lr:
+        tok = p_base + lr
+        with bh.if_(tok.lt(n_tot)):
+          from_history(dst + lr * 32, bh.sld(meta_p, tok * 64 + 8), bh.sld(meta_p, tok * 64), lag)
+
+
 def _conv_p_epilogue(ly_p, col, llag, ltap, lres, row64, lo_f32, meta_p,
                      taps, history, residual, out, *, panels: int, pb_start, pb: int, ct: int,
                      resid, norm: float, is_last_blk: bool):
@@ -361,20 +378,7 @@ def _conv_p_epilogue(ly_p, col, llag, ltap, lres, row64, lo_f32, meta_p,
           bh.dma_read(lres, residual, 4096, ext_off=(p * ct + col) * 4096)
       elif resid:
         bh.dma_read(lres, residual, 4096, ext_off=(p * ct + col) * 4096)
-      with bh.loop(0, 32) as lr:
-        tok = p_base + lr
-        with bh.if_(tok.lt(n_tot)):
-          dst = bh.tile_row_off(lr)
-          pos, slot = bh.sld(meta_p, tok * 64), bh.sld(meta_p, tok * 64 + 8)
-          with bh.loop(1, 4) as lag:
-            dst_off = (lag - 1) * 2048 + dst
-            with bh.if_(lr.ge(lag)) as in_pan:
-              copy_row16(llag, dst_off, ly_p, pi * 2048 + bh.tile_row_off(lr - lag))
-            with bh.else_(in_pan):
-              with bh.if_(pi.gt(0)) as in_prev:
-                copy_row16(llag, dst_off, ly_p, (pi - 1) * 2048 + bh.tile_row_off(32 + lr - lag))
-              with bh.else_(in_prev):
-                from_history(dst_off, slot, pos, lag)
+      _panel_lags(llag, ly_p, pi, p_base, meta_p, n_tot, from_history)
       # Commit the last <=4 active tokens of the entire chunk (and the last 4 of each non-final pb-block for the next block)
       with bh.loop(0, 32) as lr:
         tok = p_base + lr
@@ -655,20 +659,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
             p = p0 + p_i
             p_base = p * 32
             with bh.if_(p_base.lt(n_tot)):
-              with bh.loop(0, 32) as lr:
-                tok = p_base + lr
-                with bh.if_(tok.lt(n_tot)):
-                  dst = bh.tile_row_off(lr)
-                  pos, slot = bh.sld(meta_p, tok * 64), bh.sld(meta_p, tok * 64 + 8)
-                  with bh.loop(1, 4) as lag:
-                    dst_off = (lag - 1) * 2048 + dst
-                    with bh.if_(lr.ge(lag)) as in_pan:
-                      copy_row16(llag, dst_off, ly_p, p_i * 2048 + bh.tile_row_off(lr - lag))
-                    with bh.else_(in_pan):
-                      with bh.if_(p_i.gt(0)) as in_prev:
-                        copy_row16(llag, dst_off, ly_p, (p_i - 1) * 2048 + bh.tile_row_off(32 + lr - lag))
-                      with bh.else_(in_prev):
-                        from_history(dst_off, slot, pos, lag)
+              _panel_lags(llag, ly_p, p_i, p_base, meta_p, n_tot, from_history)
               with bh.loop(0, 32) as lr:
                 tok = p_base + lr
                 is_end = (tok + 4).ge(n_tot) if n_blks == 1 else ((tok + 4).ge(n_tot) | (blk.lt(n_blks - 1) & p_i.eq(pb - 1) & lr.ge(28)))
@@ -831,11 +822,11 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
                         table: DRAM[dtypes.u32], out_p: DRAM[dtypes.bf16],
                         *, panels: int, workers: int, nkv: int = KV, nblk: bh.U32, sliding: bh.U32):
   """32-token-per-head single-pass online FlashAttention over aligned 32-token prompt panels (100% tile fill!).
-  On full grids (workers >= 80), 8 workers per column share one KV head's DRAM reads via 3-ahead 16 KiB column
-  multicast (8x less KV DRAM traffic) + branch-free Far loop with Dst-resident m/l (zero L1 spills)."""
+  Column workers share KV reads through 3-ahead 16 KiB multicasts. Long full-attention scans hand off
+  FP32 state across columns to balance work while visiting keys in order."""
   nh = nkv * GQA
   kvb = HT * 2048
-  col_h = 8 if workers >= 80 else 1
+  col_h = MM_ROWS if nkv < KV and panels >= 16 and workers >= 100 else (8 if workers >= 80 else 1)
   depth, ahead = 6, (3 if col_h > 1 else 5)
   meta_p = bh.l1(panels * 2048, grid=True)
   lq, lgate = bh.l1(kvb), bh.l1(kvb)
@@ -933,21 +924,34 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
 
   if col_h > 1:
     assert sf_cred is not None
-    n_cols = (workers + MM_ROWS - 1) // MM_ROWS
+    n_cols = workers // MM_ROWS + int(workers % MM_ROWS >= col_h)
     col_rect = bh.Rect(bh.core.x, 1, bh.core.x, col_h - 1)
     lead = bh.core.y.eq(0)
-    with bh.if_(bh.core.y.lt(col_h)):
+    with bh.if_(bh.core.x.lt(n_cols) & bh.core.y.lt(col_h)):
       n_ug = n_pan * GQA
-      n_ct_g = (n_ug + col_h - 1) >> 3
+      n_ct_g = (n_ug + col_h - 1) // col_h
       n_ct = nkv * n_ct_g
       s_base = bh.var(0)
-      n_rounds = (n_ct + n_cols - 1) // n_cols
+      # Divide the ordered KV scan of each head group into n_cols equal shares.
+      # A column owns n_ct consecutive shares. Process its groups in reverse so
+      # a group crossing a column boundary sends its prefix before its suffix waits.
+      split = sliding.eq(0) & bh.sld(meta_p, 0).ge(4096) & n_ct.gt(n_cols) & (n_ct % n_cols).ne(0)
+      left = bh.core.x * n_ct
+      right = left + n_ct
+      first, last = left // n_cols, (right - 1) // n_cols
+      waves = (n_ct + n_cols - 1) // n_cols
+      n_rounds = waves + split * (last - first + 1 - waves)
+      state_bytes = (2 + HT) * 4096
+      state_in = bh.l1(state_bytes, grid=True)
+      state_out = bh.l1(state_bytes)
+      sf_state = bh.sflag(grid=True)
       with bh.loop(0, n_rounds) as rnd:
         rem = n_ct - rnd * n_cols
         cnt = n_cols + (rem - n_cols) * rem.lt(n_cols)
-        with bh.if_(bh.core.x.lt(cnt)):
+        with bh.if_(split | bh.core.x.lt(cnt)):
           odd = rnd & 1
-          ct = rnd * n_cols + bh.core.x + odd * (cnt - 1 - 2 * bh.core.x)
+          normal = rnd * n_cols + bh.core.x + odd * (cnt - 1 - 2 * bh.core.x)
+          ct = normal + split * (last - rnd - normal)
           g = ct // n_ct_g
           cg = ct % n_ct_g
           u0 = cg * col_h
@@ -962,6 +966,15 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
           b_lo_col = ((b_q_min - 32) * b_q_min.gt(32)) * sliding
           nb_col = b_q_max - b_lo_col + 1
           nb_far = (b_q_min - 32 - b_lo_col) * b_q_min.gt(b_lo_col + 32)
+
+          start_share = split * (left - ct * n_cols) * left.gt(ct * n_cols)
+          end_share = n_cols - split * ((ct + 1) * n_cols - right) * right.lt((ct + 1) * n_cols)
+          skip = (nb_col * start_share) // n_cols
+          stop = (nb_col * end_share) // n_cols
+          b_lo_col = b_lo_col + skip
+          nb_col = stop - skip
+          nb_far = nb_far - (nb_far - stop) * nb_far.gt(stop)
+          nb_far = (nb_far - skip) * nb_far.gt(skip)
 
           def issue_col_kv(bi, s_abs):
             B = b_lo_col + bi
@@ -1008,6 +1021,10 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
             m_cur = bh.load(lsk, dtypes.bf16, faces=8)
             l_cur = bh.vimm(1.0, 8)
             O = [bh.zeros(8) for _ in range(HT)]
+            with bh.if_(start_share.gt(0)):
+              bh.wait(sf_state, 1, role="trisc0")
+              for i, val in enumerate([m_cur, l_cur, *O]):
+                bh.load(state_in, dtypes.fp32, faces=8, off=i * 4096, out=val)
             with bh.loop(0, nb_far) as bi:
               kv_l1 = step_col_begin(bi)
               far_step(O, m_cur, l_cur, kv_l1)
@@ -1020,7 +1037,13 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
               with bh.if_(B.ge(b_lo) & B.le(b_q)):
                 near_step(O, kv_l1, b_q - B)
               step_col_end(bi)
-            finish_out(O, p, h)
+            with bh.if_(end_share.lt(n_cols)) as continues:
+              # Send the online state at its original FP32 precision in KV order.
+              for i, val in enumerate([bh.load(lm, dtypes.fp32, faces=8), bh.load(ll, dtypes.fp32, faces=8), *O]):
+                bh.store(state_out, val, dtypes.fp32, off=i * 4096)
+              bh.dma_put(state_in, state_out, (bh.core.x + 1, bh.core.y), state_bytes, flag=sf_state)
+            with bh.else_(continues):
+              finish_out(O, p, h)
           with bh.else_(active_u):
             with bh.loop(0, nb_col) as bi:
               step_col_begin(bi)
@@ -1108,7 +1131,7 @@ def k_moe_topk_p(rlog_p: DRAM[dtypes.fp32], bias: DRAM[dtypes.fp32], table: DRAM
   et = EXPERTS // 32
   meta_p = bh.l1(panels * 2048)
   ll, lbias, ls, lsb = (bh.l1(et * 4096) for _ in range(4))
-  keys, lsc_in, lsc_out, orow = bh.l1(EXPERTS * 4), bh.l1(4096), bh.l1(4096), bh.l1(64)
+  lsc_in, lsc_out, orow = bh.l1(4096), bh.l1(4096), bh.l1(64)
   bh.dma_read(meta_p, table, panels * 2048)
   bh.dma_read(lbias, bias, et * 4096)
   n_tot = bh.sld(meta_p, 16)
@@ -1120,22 +1143,10 @@ def k_moe_topk_p(rlog_p: DRAM[dtypes.fp32], bias: DRAM[dtypes.fp32], table: DRAM
         sg = bh.sigmoid(bh.load(ll, dtypes.fp32, faces=8, off=t * 4096))
         bh.store(ls, sg, dtypes.fp32, off=t * 4096)
         bh.store(lsb, sg + bh.load(lbias, dtypes.fp32, faces=8, off=t * 4096), dtypes.fp32, off=t * 4096)
-      with bh.loop(0, EXPERTS) as e:
-        fb = bh.sld(lsb, bh.tile_elem_off(r, e, dtypes.fp32))
-        bh.sst(keys, e * 4, fb ^ ((0 - (fb >> 31)) & 0x7FFFFFFF))
-      # Zero row 0 of lsc_in (32 words = 0.05 us), fill cols 0..7 with selected sigmoid scores, normalize via SFPU -> lsc_out
-      with bh.loop(0, 16) as w:
-        bh.sst(lsc_in, w * 4, 0)
-        bh.sst(lsc_in, 1024 + w * 4, 0)
-      with bh.loop(0, TOP_K) as kk:
-        bk, be = bh.var(0x80000000), bh.var(0)
-        with bh.loop(0, EXPERTS) as e:
-          key = bh.sld(keys, e * 4)
-          with bh.if_(bk.lt(key)):
-            bk.set(key); be.set(e)
-        bh.sst(keys, be * 4, 0x80000000)
-        bh.sst(orow, kk * 4, be)
-        bh.sst(lsc_in, kk * 4, bh.sld(ls, bh.tile_elem_off(r, be, dtypes.fp32)))
+      _ink._router_top8(r, ls, lsb, orow)
+      bh.l1_copy(lsc_in, 0, orow, 32, 32)
+      bh.l1_zero(lsc_in, 32, 32)
+      bh.l1_zero(lsc_in, 1024, 64)
       sc = bh.load(lsc_in, dtypes.fp32, faces=8)
       bh.store(lsc_out, sc * bh.rcp(bh.tile_sum(sc) + 1e-20) * ROUTE_SCALE, dtypes.fp32)
       with bh.loop(0, TOP_K) as kk:
@@ -1145,67 +1156,83 @@ def k_moe_topk_p(rlog_p: DRAM[dtypes.fp32], bias: DRAM[dtypes.fp32], table: DRAM
 
 def k_moe_bucket_plan(sel_p: DRAM[dtypes.u32], table: DRAM[dtypes.u32],
                       exp_plan: DRAM[dtypes.u32], pan_meta: DRAM[dtypes.u32], tok_scatter: DRAM[dtypes.u32],
-                      *, panels: int, max_pan: int):
-  """1-core token bucketing (~25 us for M=256):
-  - exp_plan: [n_used, total_pan, 0..0 (64B)] + n_used * (e, pbase, npan, 0)
-  - pan_meta[pan, lr] = (tok_idx u32 | 0xFFFF, route_w fp32 bits) = 256 B/panel
-  - tok_scatter[tok, kk] = (pan << 5) | lr (32 B/tok)"""
-  M = panels * 32
+                      *, panels: int, max_pan: int, workers: int = 1):
+  """Stable token bucketing over contiguous token shards. exp_plan holds (expert, first panel, panel count, 0)
+  after its 64-byte header. pan_meta maps expert slots to (token or 0xFFFF, weight), and tok_scatter is the inverse."""
+  shard = (panels * 32 + workers - 1) // workers
+  base = bh.core.id * shard
   meta_p = bh.l1(64)
-  lsel = bh.l1(M * 64)
-  ecnt, cur_pos = bh.l1(EXPERTS * 4), bh.l1(EXPERTS * 4)
+  lsel = bh.l1(shard * 64)
+  counts = bh.l1(EXPERTS * 4)
+  all_counts = bh.l1(workers * EXPERTS * 4, grid=True)
+  ready = bh.sflag(grid=True)
+  starts, cursors, ends = (bh.l1(EXPERTS * 4) for _ in range(3))
   lplan = bh.l1(EXP_PLAN_BYTES)
   lpmeta = bh.l1(max_pan * 256)
-  lscat = bh.l1(M * 32)
+  lscat = bh.l1(shard * 32)
 
   bh.dma_read(meta_p, table, 64)
   n_tot = bh.sld(meta_p, 16)
-  bh.dma_read(lsel, sel_p, M * 64)
-  zero_l1(ecnt, EXPERTS * 4)
-  with bh.loop(0, n_tot) as tok:
-    tb = tok * 64
-    for kk in range(TOP_K):
-      e = bh.sld(lsel, tb + kk * 4)
-      bh.sst(ecnt, e * 4, bh.sld(ecnt, e * 4) + 1)
+  n = (n_tot - base) * n_tot.gt(base)
+  n = n - (n - shard) * n.gt(shard)
+  bh.l1_zero(counts, 0, EXPERTS * 4)
+  with bh.if_(n.gt(0)):
+    bh.dma_read(lsel, sel_p, n * 64, ext_off=base * 64)
+  with bh.loop(0, n) as t:
+    for k in range(TOP_K):
+      off = bh.sld(lsel, t * 64 + k * 4) * 4
+      bh.sst(counts, off, bh.sld(counts, off) + 1)
+  bh.dma_put(all_counts, counts, (0, 0), EXPERTS * 4, dst_off=bh.core.id * EXPERTS * 4, flag=ready)
+  with bh.if_(bh.core.id.eq(0)):
+    bh.wait(ready, workers, role="brisc")
+  bh.mcast_all(all_counts, workers * EXPERTS * 4, workers=workers, rows=MM_ROWS, wait_roles=("brisc",))
 
   n_used, pbase = bh.var(0), bh.var(0)
   with bh.loop(0, EXPERTS) as e:
-    cnt = bh.sld(ecnt, e * 4)
-    with bh.if_(cnt.gt(0)):
-      np_e = (cnt + 31) >> 5
+    before, total = bh.var(0), bh.var(0)
+    for w in range(workers):
+      cnt = bh.sld(all_counts, (w * EXPERTS + e) * 4)
+      before.set(before + cnt * bh.core.id.gt(w))
+      total.set(total + cnt)
+    start = pbase * 32 + before
+    bh.sst(starts, e * 4, start)
+    bh.sst(cursors, e * 4, start)
+    with bh.if_(total.gt(0)):
+      npan = (total + 31) >> 5
       off = 64 + n_used * 16
       bh.sst(lplan, off, e)
       bh.sst(lplan, off + 4, pbase)
-      bh.sst(lplan, off + 8, np_e)
+      bh.sst(lplan, off + 8, npan)
       bh.sst(lplan, off + 12, 0)
-      bh.sst(cur_pos, e * 4, pbase << 5)
-      pbase.set(pbase + np_e)
+      pbase.set(pbase + npan)
       n_used.set(n_used + 1)
-  bh.sst(lplan, 0, n_used)
-  bh.sst(lplan, 4, pbase)
-  bh.dma_write(exp_plan, lplan, EXP_PLAN_BYTES, noc=0)
+    local = bh.sld(counts, e * 4)
+    end = start + local
+    # The worker holding the final token for this expert also writes its padding.
+    end = end + (pbase * 32 - end) * (local.gt(0) & (before + local).eq(total))
+    bh.sst(ends, e * 4, end)
 
-  # Initialize pan_meta[0..pbase-1]: tok = 0xFFFF, weight = 0.0 (unrolled 4x)
-  with bh.loop(0, pbase << 3) as q:
-    qb = q * 32
-    for s_i in range(4):
-      bh.sst(lpmeta, qb + s_i * 8, 0xFFFF)
-      bh.sst(lpmeta, qb + s_i * 8 + 4, 0)
-
-  with bh.loop(0, n_tot) as tok:
-    tb = tok * 64
-    sb = tok * 32
-    for kk in range(TOP_K):
-      e = bh.sld(lsel, tb + kk * 4)
-      wb = bh.sld(lsel, tb + 32 + kk * 4)
-      slot = bh.sld(cur_pos, e * 4)
-      bh.sst(cur_pos, e * 4, slot + 1)
-      bh.sst(lpmeta, slot * 8, tok)
-      bh.sst(lpmeta, slot * 8 + 4, wb)
-      bh.sst(lscat, sb + kk * 4, slot)
-
-  bh.dma_write(pan_meta, lpmeta, pbase * 256, noc=0)
-  bh.dma_write(tok_scatter, lscat, n_tot * 32, noc=0)
+  with bh.if_(bh.core.id.eq(0)):
+    bh.sst(lplan, 0, n_used)
+    bh.sst(lplan, 4, pbase)
+    bh.dma_write(exp_plan, lplan, EXP_PLAN_BYTES, noc=0)
+  with bh.loop(0, n) as t:
+    for k in range(TOP_K):
+      off = bh.sld(lsel, t * 64 + k * 4) * 4
+      slot = bh.sld(cursors, off)
+      bh.sst(cursors, off, slot + 1)
+      bh.sst(lpmeta, slot * 8, base + t)
+      bh.sst(lpmeta, slot * 8 + 4, bh.sld(lsel, t * 64 + 32 + k * 4))
+      bh.sst(lscat, t * 32 + k * 4, slot)
+  with bh.if_(n.gt(0)):
+    bh.dma_write(tok_scatter, lscat, n * 32, ext_off=base * 32, noc=0)
+    with bh.loop(0, EXPERTS) as e:
+      start, end = bh.sld(starts, e * 4), bh.sld(ends, e * 4)
+      with bh.if_(end.gt(start)):
+        with bh.loop(bh.sld(cursors, e * 4), end) as pad:
+          bh.sst(lpmeta, pad * 8, 0xFFFF)
+          bh.sst(lpmeta, pad * 8 + 4, 0)
+        bh.dma_write(pan_meta, lpmeta, (end - start) * 8, l1_off=start * 8, ext_off=start * 8, noc=0)
 
 
 def k_moe_gather_x(hm_p: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32], pan_meta: DRAM[dtypes.u32],
@@ -1220,7 +1247,6 @@ def k_moe_gather_x(hm_p: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32], pan_meta
 
   bh.dma_read(lplan, exp_plan, 64)
   total_pan = bh.sld(lplan, 4)
-  bh.dma_read(lpmeta, pan_meta, total_pan * 256)
 
   SLICES = 7
   with bh.for_units(DT * SLICES, workers) as (_, u):
@@ -1228,8 +1254,10 @@ def k_moe_gather_x(hm_p: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32], pan_meta
     p_lo = (sl * total_pan) // SLICES
     p_hi = ((sl + 1) * total_pan) // SLICES
     with bh.if_(p_lo.lt(p_hi)):
-      with bh.loop(0, panels) as p:
-        bh.dma_read(lsrc, hm_p, 2048, l1_off=p * 2048, ext_off=(p * DT + c) * 2048)
+      with bh.dma_batch():
+        bh.dma_read(lpmeta, pan_meta, (p_hi - p_lo) * 256, l1_off=p_lo * 256, ext_off=p_lo * 256)
+        with bh.loop(0, panels) as p:
+          bh.dma_read(lsrc, hm_p, 2048, l1_off=p * 2048, ext_off=(p * DT + c) * 2048)
       with bh.loop(p_lo, p_hi) as pan:
         with bh.loop(0, 32) as lr:
           tok = bh.sld(lpmeta, (pan * 32 + lr) * 8)
@@ -1294,101 +1322,100 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
     bh.store(lo, hg * hu, dtypes.bf16)
     bh.dma_write(act_exp, lo, 2048, ext_off=(pan * inter_t + c) * 2048)
 
-  with bh.loop(0, (EXPERTS + ncols - 1) // ncols) as i_e:
-    with bh.if_((cx + i_e * ncols).lt(bh.sld(lplan, 0))):
-      with bh.loop(0, (max_pan + PB_E - 1) // PB_E) as i_b:
-        np_e = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 8)
-        with bh.if_((i_b * PB_E).lt(np_e)):
-          rem = np_e - i_b * PB_E
-          cur_np = rem * rem.lt(PB_E) + PB_E * rem.ge(PB_E)
-          with bh.if_(epoch.gt(0) & cy.eq(0)):
-            wait_col_credits(epoch)
-          epoch.set(epoch + 1)
-          x_end = x_seq + cur_np * kgroups
-          with bh.if_(cy.eq(0)):
-            col_rect = bh.Rect(cx, 1, cx, (MM_ROWS - 1) - (MM_ROWS - last_rows) * cx.eq(last_x))
-            pbase0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E
-            with bh.loop(0, cur_np) as pi:
-              with bh.loop(0, kgroups) as kg:
-                off_b = (pi * DT + kg * group) * 2048
-                bh.dma_read(lx, x_exp, group * 2048, l1_off=off_b, ext_off=((pbase0 + pi) * DT + kg * group) * 2048)
-                bh.dma_mcast(lx, lx, col_rect, group * 2048, sf_x, x_seq + pi * kgroups + kg + 1,
-                             noc=0, off=off_b, include_self=False)
-            bh.sync_set(sf_x, x_end, role="brisc")
-          x_seq.set(x_end)
-          bh.wait(sf_x, x_seq, role="trisc0")
+  n_local = (bh.sld(lplan, 0) + ncols - 1 - cx) // ncols
+  with bh.loop(0, n_local) as i_e:
+    np_e = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 8)
+    with bh.loop(0, (np_e + PB_E - 1) // PB_E) as i_b:
+      rem = np_e - i_b * PB_E
+      cur_np = rem * rem.lt(PB_E) + PB_E * rem.ge(PB_E)
+      with bh.if_(epoch.gt(0) & cy.eq(0)):
+        wait_col_credits(epoch)
+      epoch.set(epoch + 1)
+      x_end = x_seq + cur_np * kgroups
+      with bh.if_(cy.eq(0)):
+        col_rect = bh.Rect(cx, 1, cx, (MM_ROWS - 1) - (MM_ROWS - last_rows) * cx.eq(last_x))
+        pbase0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E
+        bh.dma_read(lx, x_exp, cur_np * DT * 2048, ext_off=pbase0 * DT * 2048)
+        with bh.loop(0, cur_np) as pi:
+          with bh.loop(0, kgroups) as kg:
+            off_b = (pi * DT + kg * group) * 2048
+            bh.dma_mcast(lx, lx, col_rect, group * 2048, sf_x, x_seq + pi * kgroups + kg + 1,
+                         noc=0, off=off_b, include_self=False)
+        bh.sync_set(sf_x, x_end, role="brisc")
+      x_seq.set(x_end)
+      bh.wait(sf_x, x_seq, role="trisc0")
 
-          with bh.loop(0, (inter_t + last_rows - 1) // last_rows) as i_c:
-            c = cy + i_c * (MM_ROWS - (MM_ROWS - last_rows) * cx.eq(last_x))
-            with bh.if_(c.lt(inter_t)):
-              with bh.loop(0, depth) as kg0:
-                ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
-                bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb, ext_off=ext0, tid=tid_base + kg0)
-                bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb + gb, ext_off=ext0 + inter_t * gb, tid=tid_base + kg0)
+      with bh.loop(0, (inter_t + last_rows - 1) // last_rows) as i_c:
+        c = cy + i_c * (MM_ROWS - (MM_ROWS - last_rows) * cx.eq(last_x))
+        with bh.if_(c.lt(inter_t)):
+          with bh.loop(0, depth) as kg0:
+            ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
+            bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb, ext_off=ext0, tid=tid_base + kg0)
+            bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb + gb, ext_off=ext0 + inter_t * gb, tid=tid_base + kg0)
 
-              with bh.if_(cur_np.eq(1)) as single_p:
-                ag, au = bh.zeros(8), bh.zeros(8)
-                with bh.loop(0, kgroups) as kg:
-                  bh.dma_wait(tid_base + (kg & (depth - 1)))
-                  w_seq.set(w_seq + 1)
-                  bh.sync_set(sf_w, w_seq, role="brisc")
-                  with bh.if_((kg + depth).lt(kgroups)):
-                    with bh.if_(w_seq.gt(depth)):
-                      bh.wait(sf_wd, w_seq - depth, role="brisc")
-                    ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
-                    nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
-                    bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
-                  bh.wait(sf_w, w_seq, role="trisc0")
-                  slot_off = (kg & (nslots - 1)) * 2 * gb
-                  with bh.loop(0, group) as gi:
-                    x_off = (kg * group + gi) * 2048
-                    bh.mvmul_tile(ag, b=(lx, x_off, dtypes.bf16), a=(lw, slot_off + gi * tb, w_dtype), keep_b=True)
-                    bh.mvmul_tile(au, a=(lw, slot_off + gb + gi * tb, w_dtype))
-                  bh.sync_set(sf_wd, w_seq, role="trisc0")
-                emit_swiglu_store(ag, au, bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E, c)
-              with bh.else_(single_p):
-                acc_g = [bh.zeros(8) for _ in range(PB_E)]
-                acc_u = [bh.zeros(8) for _ in range(PB_E)]
-                with bh.loop(0, kgroups) as kg:
-                  bh.dma_wait(tid_base + (kg & (depth - 1)))
-                  w_seq.set(w_seq + 1)
-                  bh.sync_set(sf_w, w_seq, role="brisc")
-                  with bh.if_((kg + depth).lt(kgroups)):
-                    with bh.if_(w_seq.gt(depth)):
-                      bh.wait(sf_wd, w_seq - depth, role="brisc")
-                    ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
-                    nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
-                    bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                    bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
-                  bh.wait(sf_w, w_seq, role="trisc0")
-                  slot_off = (kg & (nslots - 1)) * 2 * gb
-                  with bh.loop(0, group) as gi:
-                    x_k = kg * group + gi
-                    for p_i in range(PB_E):
-                      bh.mvmul_tile(acc_g[p_i],
-                                    a=(lw, slot_off + gi * tb, w_dtype) if p_i == 0 else None,
-                                    b=(lx, (p_i * DT + x_k) * 2048, dtypes.bf16),
-                                    keep_a=(p_i + 1 < PB_E))
-                    for p_i in range(PB_E):
-                      bh.mvmul_tile(acc_u[p_i],
-                                    a=(lw, slot_off + gb + gi * tb, w_dtype) if p_i == 0 else None,
-                                    b=(lx, (p_i * DT + x_k) * 2048, dtypes.bf16),
-                                    keep_a=(p_i + 1 < PB_E))
-                  bh.sync_set(sf_wd, w_seq, role="trisc0")
+          with bh.if_(cur_np.eq(1)) as single_p:
+            ag, au = bh.zeros(8), bh.zeros(8)
+            with bh.loop(0, kgroups) as kg:
+              bh.dma_wait(tid_base + (kg & (depth - 1)))
+              w_seq.set(w_seq + 1)
+              bh.sync_set(sf_w, w_seq, role="brisc")
+              with bh.if_((kg + depth).lt(kgroups)):
+                with bh.if_(w_seq.gt(depth)):
+                  bh.wait(sf_wd, w_seq - depth, role="brisc")
+                ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
+                nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
+                bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
+                bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
+              bh.wait(sf_w, w_seq, role="trisc0")
+              slot_off = (kg & (nslots - 1)) * 2 * gb
+              with bh.loop(0, group) as gi:
+                x_off = (kg * group + gi) * 2048
+                bh.mvmul_tile(ag, b=(lx, x_off, dtypes.bf16), a=(lw, slot_off + gi * tb, w_dtype), keep_b=True)
+                bh.mvmul_tile(au, a=(lw, slot_off + gb + gi * tb, w_dtype))
+              bh.sync_set(sf_wd, w_seq, role="trisc0")
+            emit_swiglu_store(ag, au, bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E, c)
+          with bh.else_(single_p):
+            acc_g = [bh.zeros(8) for _ in range(PB_E)]
+            acc_u = [bh.zeros(8) for _ in range(PB_E)]
+            with bh.loop(0, kgroups) as kg:
+              bh.dma_wait(tid_base + (kg & (depth - 1)))
+              w_seq.set(w_seq + 1)
+              bh.sync_set(sf_w, w_seq, role="brisc")
+              with bh.if_((kg + depth).lt(kgroups)):
+                with bh.if_(w_seq.gt(depth)):
+                  bh.wait(sf_wd, w_seq - depth, role="brisc")
+                ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
+                nslot = ((kg + depth) & (nslots - 1)) * 2 * gb
+                bh.dma_read(lw, w13, gb, l1_off=nslot, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
+                bh.dma_read(lw, w13, gb, l1_off=nslot + gb, ext_off=ext_n + inter_t * gb, tid=tid_base + ((kg + depth) & (depth - 1)))
+              bh.wait(sf_w, w_seq, role="trisc0")
+              slot_off = (kg & (nslots - 1)) * 2 * gb
+              with bh.loop(0, group) as gi:
+                x_k = kg * group + gi
                 for p_i in range(PB_E):
-                  bh.store(lgu_tmp, acc_g[p_i], dtypes.fp32, off=(p_i * 2) * 4096)
-                  bh.store(lgu_tmp, acc_u[p_i], dtypes.fp32, off=(p_i * 2 + 1) * 4096)
-                with bh.loop(0, cur_np) as p_i:
-                  g_d = bh.load(lgu_tmp, dtypes.fp32, faces=8, off=(p_i * 2) * 4096)
-                  u_d = bh.load(lgu_tmp, dtypes.fp32, faces=8, off=(p_i * 2 + 1) * 4096)
-                  emit_swiglu_store(g_d, u_d, bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E + p_i, c)
-              bh.wait(sf_wd, w_seq, role="brisc")
+                  bh.mvmul_tile(acc_g[p_i],
+                                a=(lw, slot_off + gi * tb, w_dtype) if p_i == 0 else None,
+                                b=(lx, (p_i * DT + x_k) * 2048, dtypes.bf16),
+                                keep_a=(p_i + 1 < PB_E))
+                for p_i in range(PB_E):
+                  bh.mvmul_tile(acc_u[p_i],
+                                a=(lw, slot_off + gb + gi * tb, w_dtype) if p_i == 0 else None,
+                                b=(lx, (p_i * DT + x_k) * 2048, dtypes.bf16),
+                                keep_a=(p_i + 1 < PB_E))
+              bh.sync_set(sf_wd, w_seq, role="trisc0")
+            for p_i in range(PB_E):
+              bh.store(lgu_tmp, acc_g[p_i], dtypes.fp32, off=(p_i * 2) * 4096)
+              bh.store(lgu_tmp, acc_u[p_i], dtypes.fp32, off=(p_i * 2 + 1) * 4096)
+            with bh.loop(0, cur_np) as p_i:
+              g_d = bh.load(lgu_tmp, dtypes.fp32, faces=8, off=(p_i * 2) * 4096)
+              u_d = bh.load(lgu_tmp, dtypes.fp32, faces=8, off=(p_i * 2 + 1) * 4096)
+              emit_swiglu_store(g_d, u_d, bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_E + p_i, c)
+          bh.wait(sf_wd, w_seq, role="brisc")
 
-          bh.sync_set(sf_done, epoch, role="trisc0")
-          bh.wait(sf_done, epoch, role="brisc")
-          with bh.if_(cy.gt(0)):
-            bh.sync_add(sf_cred, 1, idx=cy, remote=(cx, 0), noc=0)
+      bh.sync_set(sf_done, epoch, role="trisc0")
+      bh.wait(sf_done, epoch, role="brisc")
+      with bh.if_(cy.gt(0)):
+        bh.sync_add(sf_cred, 1, idx=cy, remote=(cx, 0), noc=0)
 
   with bh.if_(epoch.gt(0) & cy.eq(0)):
     wait_col_credits(epoch)
@@ -1435,85 +1462,84 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
         for y in range(last_rows, MM_ROWS):
           bh.wait(sf_cred, target, idx=y, role="brisc")
 
-  with bh.loop(0, (EXPERTS + ncols - 1) // ncols) as i_e:
-    with bh.if_((cx + i_e * ncols).lt(bh.sld(lplan, 0))):
-      with bh.loop(0, (max_pan + PB_W2 - 1) // PB_W2) as i_b:
-        np_e = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 8)
-        with bh.if_((i_b * PB_W2).lt(np_e)):
-          rem = np_e - i_b * PB_W2
-          cur_np = rem * rem.lt(PB_W2) + PB_W2 * rem.ge(PB_W2)
-          with bh.if_(epoch.gt(0) & cy.eq(0)):
-            wait_col_credits(epoch)
-          epoch.set(epoch + 1)
-          a_end = a_seq + cur_np * kgroups
-          with bh.if_(cy.eq(0)):
-            col_rect = bh.Rect(cx, 1, cx, (MM_ROWS - 1) - (MM_ROWS - last_rows) * cx.eq(last_x))
-            pbase0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2
-            with bh.loop(0, cur_np) as pi:
-              with bh.loop(0, kgroups) as kg:
-                off_b = (pi * inter_t + kg * group) * 2048
-                bh.dma_read(la, act_exp, group * 2048, l1_off=off_b, ext_off=((pbase0 + pi) * inter_t + kg * group) * 2048)
-                bh.dma_mcast(la, la, col_rect, group * 2048, sf_a, a_seq + pi * kgroups + kg + 1,
-                             noc=0, off=off_b, include_self=False)
-            bh.sync_set(sf_a, a_end, role="brisc")
-          a_seq.set(a_end)
-          bh.wait(sf_a, a_seq, role="trisc0")
+  n_local = (bh.sld(lplan, 0) + ncols - 1 - cx) // ncols
+  with bh.loop(0, n_local) as i_e:
+    np_e = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 8)
+    with bh.loop(0, (np_e + PB_W2 - 1) // PB_W2) as i_b:
+      rem = np_e - i_b * PB_W2
+      cur_np = rem * rem.lt(PB_W2) + PB_W2 * rem.ge(PB_W2)
+      with bh.if_(epoch.gt(0) & cy.eq(0)):
+        wait_col_credits(epoch)
+      epoch.set(epoch + 1)
+      a_end = a_seq + cur_np * kgroups
+      with bh.if_(cy.eq(0)):
+        col_rect = bh.Rect(cx, 1, cx, (MM_ROWS - 1) - (MM_ROWS - last_rows) * cx.eq(last_x))
+        pbase0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2
+        bh.dma_read(la, act_exp, cur_np * inter_t * 2048, ext_off=pbase0 * inter_t * 2048)
+        with bh.loop(0, cur_np) as pi:
+          with bh.loop(0, kgroups) as kg:
+            off_b = (pi * inter_t + kg * group) * 2048
+            bh.dma_mcast(la, la, col_rect, group * 2048, sf_a, a_seq + pi * kgroups + kg + 1,
+                         noc=0, off=off_b, include_self=False)
+        bh.sync_set(sf_a, a_end, role="brisc")
+      a_seq.set(a_end)
+      bh.wait(sf_a, a_seq, role="trisc0")
 
-          with bh.loop(0, (DT + last_rows - 1) // last_rows) as i_c:
-            c = cy + i_c * (MM_ROWS - (MM_ROWS - last_rows) * cx.eq(last_x))
-            with bh.if_(c.lt(DT)):
-              with bh.loop(0, depth) as kg0:
-                ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
-                bh.dma_read(lw, w2, gb, l1_off=kg0 * gb, ext_off=ext0, tid=tid_base + kg0)
-              with bh.if_(cur_np.eq(1)) as single_p:
-                acc = bh.zeros(8)
-                with bh.loop(0, kgroups) as kg:
-                  bh.dma_wait(tid_base + (kg & (depth - 1)))
-                  w_seq.set(w_seq + 1)
-                  bh.sync_set(sf_w, w_seq, role="brisc")
-                  with bh.if_((kg + depth).lt(kgroups)):
-                    with bh.if_(w_seq.gt(depth)):
-                      bh.wait(sf_wd, w_seq - depth, role="brisc")
-                    ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
-                    bh.dma_read(lw, w2, gb, l1_off=((kg + depth) & (nslots - 1)) * gb, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                  bh.wait(sf_w, w_seq, role="trisc0")
-                  slot = kg & (nslots - 1)
-                  with bh.loop(0, group) as gi:
-                    bh.mvmul_tile(acc, b=(la, (kg * group + gi) * 2048, dtypes.bf16),
-                                  a=(lw, slot * gb + gi * tb, w_dtype))
-                  bh.sync_set(sf_wd, w_seq, role="trisc0")
-                bh.store(lo_p, acc, dtypes.bf16, off=0)
-                bh.dma_write(out_exp, lo_p, 2048, l1_off=0, ext_off=(c * max_pan + bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2) * 2048)
-              with bh.else_(single_p):
-                acc = [bh.zeros(8) for _ in range(PB_W2)]
-                with bh.loop(0, kgroups) as kg:
-                  bh.dma_wait(tid_base + (kg & (depth - 1)))
-                  w_seq.set(w_seq + 1)
-                  bh.sync_set(sf_w, w_seq, role="brisc")
-                  with bh.if_((kg + depth).lt(kgroups)):
-                    with bh.if_(w_seq.gt(depth)):
-                      bh.wait(sf_wd, w_seq - depth, role="brisc")
-                    ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
-                    bh.dma_read(lw, w2, gb, l1_off=((kg + depth) & (nslots - 1)) * gb, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
-                  bh.wait(sf_w, w_seq, role="trisc0")
-                  slot = kg & (nslots - 1)
-                  with bh.loop(0, group) as gi:
-                    a_k = kg * group + gi
-                    for p_i in range(PB_W2):
-                      bh.mvmul_tile(acc[p_i],
-                                    a=(lw, slot * gb + gi * tb, w_dtype) if p_i == 0 else None,
-                                    b=(la, (p_i * inter_t + a_k) * 2048, dtypes.bf16),
-                                    keep_a=(p_i + 1 < PB_W2))
-                  bh.sync_set(sf_wd, w_seq, role="trisc0")
+      with bh.loop(0, (DT + last_rows - 1) // last_rows) as i_c:
+        c = cy + i_c * (MM_ROWS - (MM_ROWS - last_rows) * cx.eq(last_x))
+        with bh.if_(c.lt(DT)):
+          with bh.loop(0, depth) as kg0:
+            ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
+            bh.dma_read(lw, w2, gb, l1_off=kg0 * gb, ext_off=ext0, tid=tid_base + kg0)
+          with bh.if_(cur_np.eq(1)) as single_p:
+            acc = bh.zeros(8)
+            with bh.loop(0, kgroups) as kg:
+              bh.dma_wait(tid_base + (kg & (depth - 1)))
+              w_seq.set(w_seq + 1)
+              bh.sync_set(sf_w, w_seq, role="brisc")
+              with bh.if_((kg + depth).lt(kgroups)):
+                with bh.if_(w_seq.gt(depth)):
+                  bh.wait(sf_wd, w_seq - depth, role="brisc")
+                ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
+                bh.dma_read(lw, w2, gb, l1_off=((kg + depth) & (nslots - 1)) * gb, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
+              bh.wait(sf_w, w_seq, role="trisc0")
+              slot = kg & (nslots - 1)
+              with bh.loop(0, group) as gi:
+                bh.mvmul_tile(acc, b=(la, (kg * group + gi) * 2048, dtypes.bf16),
+                              a=(lw, slot * gb + gi * tb, w_dtype))
+              bh.sync_set(sf_wd, w_seq, role="trisc0")
+            bh.store(lo_p, acc, dtypes.bf16, off=0)
+            bh.dma_write(out_exp, lo_p, 2048, l1_off=0, ext_off=(c * max_pan + bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2) * 2048)
+          with bh.else_(single_p):
+            acc = [bh.zeros(8) for _ in range(PB_W2)]
+            with bh.loop(0, kgroups) as kg:
+              bh.dma_wait(tid_base + (kg & (depth - 1)))
+              w_seq.set(w_seq + 1)
+              bh.sync_set(sf_w, w_seq, role="brisc")
+              with bh.if_((kg + depth).lt(kgroups)):
+                with bh.if_(w_seq.gt(depth)):
+                  bh.wait(sf_wd, w_seq - depth, role="brisc")
+                ext_n = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + ((kg + depth) * pitch + c) * gb
+                bh.dma_read(lw, w2, gb, l1_off=((kg + depth) & (nslots - 1)) * gb, ext_off=ext_n, tid=tid_base + ((kg + depth) & (depth - 1)))
+              bh.wait(sf_w, w_seq, role="trisc0")
+              slot = kg & (nslots - 1)
+              with bh.loop(0, group) as gi:
+                a_k = kg * group + gi
                 for p_i in range(PB_W2):
-                  bh.store(lo_p, acc[p_i], dtypes.bf16, off=p_i * 2048)
-                bh.dma_write(out_exp, lo_p, cur_np * 2048, ext_off=(c * max_pan + bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2) * 2048)
-              bh.wait(sf_wd, w_seq, role="brisc")
+                  bh.mvmul_tile(acc[p_i],
+                                a=(lw, slot * gb + gi * tb, w_dtype) if p_i == 0 else None,
+                                b=(la, (p_i * inter_t + a_k) * 2048, dtypes.bf16),
+                                keep_a=(p_i + 1 < PB_W2))
+              bh.sync_set(sf_wd, w_seq, role="trisc0")
+            for p_i in range(PB_W2):
+              bh.store(lo_p, acc[p_i], dtypes.bf16, off=p_i * 2048)
+            bh.dma_write(out_exp, lo_p, cur_np * 2048, ext_off=(c * max_pan + bh.sld(lplan, 64 + (cx + i_e * ncols) * 16 + 4) + i_b * PB_W2) * 2048)
+          bh.wait(sf_wd, w_seq, role="brisc")
 
-          bh.sync_set(sf_done, epoch, role="trisc0")
-          bh.wait(sf_done, epoch, role="brisc")
-          with bh.if_(cy.gt(0)):
-            bh.sync_add(sf_cred, 1, idx=cy, remote=(cx, 0), noc=0)
+      bh.sync_set(sf_done, epoch, role="trisc0")
+      bh.wait(sf_done, epoch, role="brisc")
+      with bh.if_(cy.gt(0)):
+        bh.sync_add(sf_cred, 1, idx=cy, remote=(cx, 0), noc=0)
 
   with bh.if_(epoch.gt(0) & cy.eq(0)):
     wait_col_credits(epoch)

@@ -40,7 +40,9 @@ def _f32_bits(v: float | int) -> int:
 
 def _li_f32(out: list[int], rd: int, val: float | int, is_int: bool = False):
   bits = (int(val) & 0xFFFFFFFF) if is_int else _f32_bits(val)
-  if not is_int and (bits & 0xFFFF) == 0:
+  if is_int and bits <= 0xFFFF:
+    out.append(int(isa.SFPLOADI(lreg=rd, mode=isa.LoadImm.USHORT, imm=bits)))
+  elif not is_int and (bits & 0xFFFF) == 0:
     out.append(int(isa.SFPLOADI(lreg=rd, mode=isa.LoadImm.FLOATB, imm=bits >> 16)))
   else:
     out.append(int(isa.SFPLOADI(lreg=rd, mode=isa.LoadImm.UPPER, imm=bits >> 16)))
@@ -435,10 +437,14 @@ class SfpuEmitter:
     start_tmpl = 4 if has_sval else (2 if self.exp_cfg_ready else 0)
     _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, four_rows=self.rows == 4 and n_faces == 8)
 
-  def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce):
+  def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce, product: tuple[ir.DstBuf, ir.DstBuf] | None = None):
     """Row-wise sum or max across all 32 columns (width=32) or each 16-col face (width=16) of a 32x32 Dst tile."""
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+
+    if product is not None:
+      self._consume(*product)
+      srow = self.layout.dst_base[product[0].name] * 8
 
     def combine(dst_r: int, src_r: int, out: list[int]):
       if op.op is ir.Reduce.ADD: out.append(int(isa.SFPADD(a=L_ONE, b=dst_r, c=src_r, dest=dst_r)))
@@ -446,8 +452,8 @@ class SfpuEmitter:
 
     def row8_reduce(reg: int, tmp: int, out: list[int]):
       for shift in (4, 2, 1):
-        out.append(int(isa.SFPMOV(src=reg, dest=tmp)))
-        for _ in range(shift): out.append(int(isa.SFPSHFT2(src=tmp, dest=tmp, mode=3)))
+        out.append(int(isa.SFPSHFT2(src=reg, dest=tmp, mode=3)))
+        for _ in range(1, shift): out.append(int(isa.SFPSHFT2(src=tmp, dest=tmp, mode=3)))
         combine(reg, tmp, out)
 
     for half_off in range(0, self.rows * 2, 32):
@@ -455,6 +461,15 @@ class SfpuEmitter:
       if op.width == 32:
         for r, off in ((L0, 0), (L1, 2), (L2, 16), (L3, 18)):
           w.append(int(isa.SFPLOAD(lreg=r, format=isa.SfpuFormat.FP32, addr=srow + half_off + off)))
+        if product is not None:
+          # Keep products in the four reduction registers, bypassing a full Dst round trip.
+          for r, off in ((L0, 0), (L1, 2), (L2, 16), (L3, 18)):
+            other = r
+            if product[0] is not product[1]:
+              other = L4 + r
+              row = self.layout.dst_base[product[1].name] * 8 + half_off + off
+              w.append(int(isa.SFPLOAD(lreg=other, format=isa.SfpuFormat.FP32, addr=row)))
+            w.append(int(isa.SFPMUL(a=r, b=other, c=L_ZERO, dest=r)))
         combine(L0, L1, w); combine(L2, L3, w); combine(L0, L2, w)
         row8_reduce(L0, L1, w)
         for off in (0, 2, 16, 18):
@@ -637,25 +652,29 @@ class SfpuEmitter:
       a.emit(isa.slli(rd=T1, rs1=T1, shamt=1))
       a.emit(isa.andi(rd=T2, rs1=r, imm=16))
       a.emit(isa.add(rd=T1, rs1=T1, rs2=T2))
+    # Every group of four rows uses the same lane predicate. Keep it in L5
+    # while REPLAY moves through Dst. L0 and L1 are the data and shuffle scratch.
+    mask = [int(isa.SFPLOADI(lreg=L5, mode=isa.LoadImm.USHORT, imm=14))]
+    if not isinstance(col, int):
+      mask.append(int(isa.SFPAND(imm=L5, src=L_C2, dest=L6, mode=1)))
+    mask.append(int(isa.SFPAND(imm=L5, src=L_LANE_X2, dest=L5, mode=1)))
+    if isinstance(col, int):
+      if col & 14: mask.append(int(isa.SFPIADD(imm=(-(col & 14)) & 0xFFF, src=L5, dest=L5, mode=5)))
+    else:
+      mask.append(int(isa.SFPIADD(src=L6, dest=L5, mode=6)))
+    for ins in sfpu_lat.fix_sfpu_hazards(mask): a.tt(ins)
     for half in range(0, self.rows * 2, 32):
       ld = int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow + half + offset))
       st = int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half + offset))
       w = [ld]
-      _li_f32(w, L5, 14, is_int=True)
-      w.append(int(isa.SFPAND(imm=L5, src=L_LANE_X2, dest=L1, mode=1)))
-      if isinstance(col, int):
-        if col & 14: w.append(int(isa.SFPIADD(imm=(-(col & 14)) & 0xFFF, src=L1, dest=L1, mode=5)))
-      else:
-        w.append(int(isa.SFPAND(imm=L5, src=L_C2, dest=L6, mode=1)))
-        w.append(int(isa.SFPIADD(src=L6, dest=L1, mode=6)))
       w.append(int(isa.SFPENCC(imm=1, mode=2)))
-      w.append(int(isa.SFPSETCC(src=L1, mode=6 if insert else 2)))
+      w.append(int(isa.SFPSETCC(src=L5, mode=6 if insert else 2)))
       w.append(st if insert else int(isa.SFPMOV(src=L_ZERO, dest=L0)))
       w.append(int(isa.SFPENCC(imm=0, mode=2)))
       if not insert:
         for shift in (4, 2, 1):
-          w.append(int(isa.SFPMOV(src=L0, dest=L1)))
-          for _ in range(shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
+          w.append(int(isa.SFPSHFT2(src=L0, dest=L1, mode=3)))
+          for _ in range(1, shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
           w.append(int(isa.SFPADD(a=L_ONE, b=L0, c=L1, dest=L0)))
         for off in (0, 2, 16, 18):
           w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half + off)))

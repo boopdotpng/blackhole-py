@@ -1,5 +1,6 @@
 """Single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
 from .. import fw
+from ..dtype import dtypes
 from . import cfg, ir, isa, noc, rv, sfpu, sfpu_lat, split, tensix
 from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
@@ -55,6 +56,15 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
     fpu = tensix.FpuEmitter(lay, k.tile_rows)
     ve = sfpu.SfpuEmitter(lay, k.tile_rows)
     def _t1_seq(a, seq, i) -> int:
+      op = seq[i]
+      if (isinstance(op, ir.VBin) and op.op is ir.VecBin.MUL and op.n == 8 and isinstance(op.b, ir.DstBuf)
+          and op.a.fmt is dtypes.fp32 and op.b.fmt is dtypes.fp32 and op.dst.fmt is dtypes.fp32
+          and i + 1 < len(seq) and isinstance(red := seq[i + 1], ir.VTileReduce) and red.width == 32
+          and red.src is op.dst and lay.dst_reads[op.dst.name] == 1):
+        fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
+        ve.emit_tile_reduce(a, red, product=(op.a, op.b))
+        return 2
       if not isinstance(seq[i], sfpu.FUSABLE_SFPU): return 0
       n, j = seq[i].n, i + 1
       sv0 = sfpu._op_sval(seq[i])
