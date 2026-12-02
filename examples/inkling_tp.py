@@ -15,6 +15,7 @@ h sits where the single-card kernels look for head h.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -137,23 +138,53 @@ def channel_slice(rank: int, per_head: int, nheads: int) -> slice:
   return slice(rank * n, (rank + 1) * n)
 
 
-# ---- two-card runner ----
+# ---- two-card runner (HCQ2 MultiGraph + engine-compatible interface) ----
+
+class _MirrorKVBase:
+  """List-like view that keeps `kv_base[slot]` identical across every TP rank."""
+  def __init__(self, ranks: Sequence[ink.Inkling]): self._ranks = ranks
+  def __len__(self) -> int: return len(self._ranks[0].kv_base)
+  def __getitem__(self, slot: int) -> int: return self._ranks[0].kv_base[slot]
+  def __setitem__(self, slot: int, base: int):
+    for m in self._ranks: m.kv_base[slot] = base
+
 
 class InklingTP:
-  """Inkling 2 Mini over two linked cards in tensor parallel. Same decode/prefill interface as ink.Inkling."""
+  """Inkling 2 Mini over two linked cards in tensor parallel. Same decode/prefill/engine interface as ink.Inkling.
+
+  Captures and replays every graph variant as a tinybh `MultiGraph` (copying tinygrad's HCQ2 multi-device sync):
+  all ranks capture and compile before any card is submitted, cross-device kernels synchronize via shared host-pinned
+  `PKT_SIGNAL` / `PKT_WAIT` slots, and every replay fences all ranks before re-arming signals and kicking both CPs.
+  """
 
   def __init__(self, devs: Sequence[bh.Device], root: Path = ink.WEIGHTS, **kw):
     if len(devs) != TP: raise ValueError(f"InklingTP needs exactly {TP} devices")
-    self.link = bh.connect(devs)
+    self.devs = tuple(devs)
+    self.link = bh.connect(self.devs)
     try:
-      self.ranks = [ink.Inkling(d, root, tp=(r, TP), **kw) for r, d in enumerate(devs)]
+      self.ranks = [ink.Inkling(d, root, tp=(r, TP), **kw) for r, d in enumerate(self.devs)]
     except BaseException:
       self.link.close()
       raise
     m = self.ranks[0]
+    self.dev = self.devs[0]
     self.vocab, self.slots, self.max_ctx, self.prefill_chunk = m.vocab, m.slots, m.max_ctx, m.prefill_chunk
+    self.pool_blocks = min(rk.pool_blocks for rk in self.ranks)
+    self.tau_floor, self.ring_nblk = m.tau_floor, m.ring_nblk
+    self.full_keys = m.full_keys
+    self.BLOCK_BYTES = m.BLOCK_BYTES * TP   # combined full-attention KV bytes per 32-token block across both ranks
+    self.kv_base = _MirrorKVBase(self.ranks)
+    self.t_wait = 0.0
+    self.graphs: dict[tuple[bool, bool], bh.MultiGraph] = {}          # (prompt, tau) -> MultiGraph
+    self.prefill_graphs: dict[tuple[bool, bool], bh.MultiGraph] = {}  # (with_head, tau) -> MultiGraph
 
-  def close(self): self.link.close()
+  def close(self):
+    for g in (*self.graphs.values(), *self.prefill_graphs.values()):
+      try: g.close()
+      except Exception: pass
+    self.graphs.clear()
+    self.prefill_graphs.clear()
+    self.link.close()
 
   @property
   def profile(self) -> bool: return self.ranks[0].profile
@@ -161,11 +192,28 @@ class InklingTP:
   def profile(self, v: bool):
     for m in self.ranks: m.profile = v
 
-  def _run(self, launch, *args, **kw):
-    # Both cards must be running the same graph: every cross-card kernel launch waits for its peer's (EXEC_SYNC_ETH).
-    events = [launch(m, *args, **kw) for m in self.ranks]
-    for e in events:
-      if e is not None: e.wait(30)
+  def _ensure_graph(self, prompt: bool, tau: bool) -> bh.MultiGraph:
+    g = self.graphs.get((prompt, tau))
+    if g is None:
+      with bh.MultiGraph(self.devs, profile=self.profile) as g:
+        for r, rk in enumerate(self.ranks):
+          rk.tau_on = tau
+          with g.rank(r): rk.enqueue(prompt)
+      self.graphs[prompt, tau] = g
+    return g
+
+  def _ensure_prefill_graph(self, with_head: bool, tau: bool) -> bh.MultiGraph:
+    g = self.prefill_graphs.get((with_head, tau))
+    if g is None:
+      with bh.MultiGraph(self.devs, profile=self.profile) as g:
+        for r, rk in enumerate(self.ranks):
+          rk.tau_on = tau
+          with g.rank(r): rk.enqueue_prefill(with_head)
+      self.prefill_graphs[with_head, tau] = g
+    return g
+
+  def _fence_all(self, timeout: float):
+    for d in self.devs: d.last_event().wait(timeout)
 
   def _merge_tokens(self, rows: Sequence[int]) -> np.ndarray:
     """Greedy token per row: the larger of the two cards' winners (each card's argmax covers its vocabulary half)."""
@@ -181,7 +229,12 @@ class InklingTP:
     return np.concatenate([m.local_logits(rows) for m in self.ranks], axis=1)
 
   def forward(self, rows: list[tuple[int, int, int]], *, prompt: bool, logits: bool = False) -> np.ndarray:
-    self._run(ink.Inkling.launch, rows, prompt=prompt)
+    self._fence_all(30.0)
+    tau = [rk.prepare_step(rows, prompt=prompt) for rk in self.ranks][0]
+    g = self._ensure_graph(prompt, tau)
+    t0 = time.monotonic()
+    g(timeout=30.0).wait(30.0)
+    self.t_wait += time.monotonic() - t0
     idx = range(len(rows))
     return self._merge_logits(idx) if logits else self._merge_tokens(idx)
 
@@ -189,10 +242,22 @@ class InklingTP:
     return self.forward(rows, prompt=False, logits=logits)
 
   def forward_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool, logits: bool = False):
-    self._run(ink.Inkling.launch_prefill, slot, start, tokens, with_head=with_head)
+    self._fence_all(60.0)
+    tau = [rk.prepare_prefill(slot, start, tokens) for rk in self.ranks][0]
+    g = self._ensure_prefill_graph(with_head, tau)
+    t0 = time.monotonic()
+    g(timeout=60.0).wait(60.0)
+    self.t_wait += time.monotonic() - t0
     if not with_head: return None
     last_r = (len(tokens) - 1) & 31
     return self._merge_logits([last_r])[0] if logits else np.int64(self._merge_tokens([last_r])[0])
 
   def prefill(self, slot: int, tokens: list[int], start: int = 0, logits: bool = False) -> np.ndarray:
     return ink.Inkling.prefill(self, slot, tokens, start, logits)  # type: ignore[arg-type]  # same chunking logic
+
+  # ---- sequence state across both cards (for engine snapshots, offload and forks) ----
+  def full_regions(self, base: int, b0: int, b1: int) -> list[tuple[Any, int, int]]:
+    return [reg for rk in self.ranks for reg in rk.full_regions(base, b0, b1)]
+
+  def tail_regions(self, slot: int, n: int) -> list[tuple[Any, int, int]]:
+    return [reg for rk in self.ranks for reg in rk.tail_regions(slot, n)]

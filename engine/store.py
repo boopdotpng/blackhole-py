@@ -80,9 +80,14 @@ class Snapshot:
 
 class Store:
   def __init__(self, dev, host_bytes: int, disk_dir: Path | None, disk_bytes: int, log=print):
-    self.dev, self.log = dev, log
+    devs = tuple(dev) if isinstance(dev, (list, tuple)) else (dev,)
+    self.dev, self.devs, self.log = devs[0], devs, log
     self.npages = max(1, host_bytes // PAGE)
-    self.arena = dev.pinned(self.npages * PAGE)
+    if len(devs) == 1:
+      self.arena = devs[0].pinned(self.npages * PAGE)
+    else:
+      import tinybh as bh
+      self.arena = bh.SharedPinnedMemory(devs, self.npages * PAGE)
     self.free_pages = list(range(self.npages - 1, -1, -1))
     self.blobs: dict[str, Blob] = {}
     self.snaps: dict[str, Snapshot] = {}
@@ -329,3 +334,4 @@ class Store:
   def close(self):
     self.io.shutdown(wait=True)
     self.poll()
+    if hasattr(self.arena, "close"): self.arena.close()

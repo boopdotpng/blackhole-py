@@ -198,6 +198,60 @@ class TestEngineHardware(unittest.TestCase):
     self.assertEqual(eng.stats["preemptions"], 1)
     self.assertEqual(first + rest, fresh)
 
+  def test_tp2_restore_paths_match_fresh_decode(self):
+    if not _weights(): self.skipTest("requires local Inkling weights")
+    import tinybh as bh
+    from engine.core import DONE, Engine, Request
+    from examples.inkling import EOS
+    from examples.inkling_tp import InklingTP
+    devs = [bh.Device(0), bh.Device(1)]
+    for d in devs: self.addCleanup(d.close)
+    m = InklingTP(devs, slots=4, max_ctx=4096, prefill_chunk=256, experts="bfp4", pool_tokens=8192, verbose=False)
+    self.addCleanup(m.close)
+    prompt = (np.random.default_rng(3).integers(1000, 150000, 900)).astype(np.uint32)
+    N = 12
+    m.kv_base[3] = 0
+    t, ref = int(m.prefill(3, prompt.tolist())), []
+    for i in range(N):
+      ref.append(t)
+      if t == EOS: break
+      t = int(m.decode([(len(prompt) + i, 3, t)])[0])
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    store = Store(devs, 1 << 30, Path(tmp.name), 4 << 30, log=lambda *_: None)
+    self.addCleanup(store.close)
+    eng = Engine(m, store, log=lambda *_: None)
+
+    def run(req, until=None, submit=True):
+      if submit: eng.submit(req)
+      toks = []
+      while req.state != DONE:
+        eng.iterate()
+        while not req.q.empty():
+          ev = req.q.get()
+          if ev[0] == "tok": toks.append(ev[1])
+        if until and until(req): return toks
+      while not req.q.empty():
+        ev = req.q.get()
+        if ev[0] == "tok": toks.append(ev[1])
+      return toks
+
+    fresh = run(Request(prompt, N))
+    self.assertEqual(fresh, ref[:len(fresh)])
+    again = run(Request(prompt, N))  # prompt-end checkpoint of the idle resident
+    self.assertEqual(eng.stats["hit_checkpoint"], 1)
+    self.assertEqual(again, fresh)
+    for R in [R for R in eng.residents if R.owner is None]: eng.offload(R)
+    host = run(Request(prompt, N))  # from shared-pinned host snapshot across both cards
+    self.assertEqual(eng.stats["hit_host"], 1)
+    self.assertEqual(host, fresh)
+    req = Request(prompt, N)
+    first = run(req, until=lambda r: r.ngen >= 5 and r.state == "decode" and r.res.ready)
+    eng.preempt(req)
+    rest = run(req, submit=False)
+    self.assertEqual(eng.stats["preemptions"], 1)
+    self.assertEqual(first + rest, fresh)
+
 
 if __name__ == "__main__":
   unittest.main()

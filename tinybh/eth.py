@@ -184,11 +184,11 @@ class Link:
     for d in self.devs:
       if not d.closed:
         try:
-          d.synchronize()
+          d.synchronize(2.0)
           d._cp_window[fw.CP_ETH_COORD // 4] = 0
           hdr = struct.pack("<3I", 0, 1, 0)
           for rect in d.worker_rects: d.card.write(rect, fw.DEVICE_ID, hdr)
-        except OSError: pass
+        except (OSError, TimeoutError): pass
         d.rank, d.num_devices, d.eth_links, d.link = 0, 1, (), None
     for e0, e1 in self._e1:
       e0.stop()

@@ -115,7 +115,7 @@ static void exec_packet(const u32 *p) {
 
   if (op == PKT_SIGNAL) {
     drain();
-    if (prof_lo || prof_hi) {
+    if (!(flags & SIGNAL_NO_PROF) && (prof_lo || prof_hi)) {
       u32 tlo = read32(WALL_CLOCK_L), thi = read32(WALL_CLOCK_H);
       write_prof_record(tlo, thi, tlo, thi);
       prof_lo = prof_hi = 0;

@@ -25,8 +25,8 @@ def log(msg: str): print(time.strftime("%H:%M:%S ") + msg, file=sys.stderr, flus
 
 
 class App:
-  def __init__(self, engine: Engine, tok, effort: str):
-    self.engine, self.tok, self.effort = engine, tok, effort
+  def __init__(self, engine: Engine, tok):
+    self.engine, self.tok = engine, tok
 
   def request(self, ids: list[int], max_tokens, sys_end: int, rid: str) -> Request:
     m = self.engine.m
@@ -73,7 +73,9 @@ class Handler(BaseHTTPRequestHandler):
     rid = f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex}"
     try:
       if chat:
-        text = render(body["messages"], body.get("tools"), body.get("reasoning_effort") or app.effort)
+        effort = body.get("reasoning_effort")
+        if effort is None and isinstance(body.get("reasoning"), dict): effort = body["reasoning"].get("effort")
+        text = render(body["messages"], body.get("tools"), effort)
       else:
         text = body["prompt"] if isinstance(body.get("prompt"), str) else "".join(body["prompt"])
       ids = app.tok.encode(text, add_special_tokens=False).ids
@@ -192,7 +194,7 @@ def warmup(m, log=log):
 def main(argv=None):
   import argparse
   ap = argparse.ArgumentParser(prog="python -m engine", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-  ap.add_argument("--host", default="127.0.0.1")
+  ap.add_argument("--host", default="0.0.0.0")
   ap.add_argument("--port", type=int, default=8000)
   ap.add_argument("--ctx", type=int, default=131072, help="max context per sequence (positions past 8192 use log-scaled attention)")
   ap.add_argument("--slots", type=int, default=32,
@@ -206,14 +208,14 @@ def main(argv=None):
   ap.add_argument("--experts", default="bfp4", choices=("bfp4", "bfp8"),
                   help="routed expert weight format (bfp4: 17 GB leaves ~13 GB for KV; bfp8: 26 GB)")
   ap.add_argument("--pool-tokens", type=int, default=0, help="full-attention KV pool size (0: all free DRAM)")
-  ap.add_argument("--effort", default="none", help="default reasoning_effort: none|minimal|low|medium|high|xhigh|max or 0..0.99")
   ap.add_argument("--host-cache-gb", type=float, default=8, help="pinned host RAM for offloaded KV")
   ap.add_argument("--disk-cache", type=Path, default=Path.home() / ".cache/tinybh/inkling-kv")
   ap.add_argument("--disk-cache-gb", type=float, default=64)
   ap.add_argument("--no-disk-cache", action="store_true")
-  ap.add_argument("--no-warmup", action="store_true")
   ap.add_argument("--weights", type=Path, default=None)
   ap.add_argument("--device", type=int, default=0)
+  ap.add_argument("--tp2", type=int, default=None, metavar="PEER",
+                  help="tensor-parallel across --device and PEER over TT-Link")
   args = ap.parse_args(argv)
 
   import tinybh as bh
@@ -221,21 +223,29 @@ def main(argv=None):
   from .store import Store
   weights = args.weights or WEIGHTS
   tok = load_tokenizer(weights)
-  dev = bh.Device(args.device)
+  devs = [bh.Device(args.device)] + ([bh.Device(args.tp2)] if args.tp2 is not None else [])
+  m = None
   try:
-    m = Inkling(dev, weights, slots=args.slots, max_ctx=args.ctx, prefill_chunk=args.prefill_chunk,
-                experts=args.experts, pool_tokens=args.pool_tokens)
-    if not args.no_warmup: warmup(m)
-    tag = f"{args.experts}-chunk{args.prefill_chunk}-r{m.ring_nblk}"
+    if len(devs) == 1:
+      m = Inkling(devs[0], weights, slots=args.slots, max_ctx=args.ctx, prefill_chunk=args.prefill_chunk,
+                  experts=args.experts, pool_tokens=args.pool_tokens)
+    else:
+      from examples.inkling_tp import InklingTP
+      m = InklingTP(devs, weights, slots=args.slots, max_ctx=args.ctx, prefill_chunk=args.prefill_chunk,
+                    experts=args.experts, pool_tokens=args.pool_tokens)
+    warmup(m)
+    tp_tag = f"tp{len(devs)}-" if len(devs) > 1 else ""
+    tag = f"{tp_tag}{args.experts}-chunk{args.prefill_chunk}-r{m.ring_nblk}"
     disk = None if args.no_disk_cache else args.disk_cache / tag
-    store = Store(dev, int(args.host_cache_gb * 2**30), disk, int(args.disk_cache_gb * 2**30), log=log)
+    store = Store(devs, int(args.host_cache_gb * 2**30), disk, int(args.disk_cache_gb * 2**30), log=log)
     engine = Engine(m, store, prefill_share=args.prefill_share, max_batch=args.max_batch, log=log)
     engine.start()
-    Handler.app = App(engine, tok, args.effort)
+    Handler.app = App(engine, tok)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
+    tp_desc = f", TP{len(devs)} on devices {[args.device, args.tp2]}" if len(devs) > 1 else ""
     log(f"serving {MODEL_ID} on http://{args.host}:{args.port}/v1 ({args.slots} slots, {m.pool_blocks * 32} pool tokens, "
-        f"{args.ctx} max context)")
+        f"{args.ctx} max context{tp_desc})")
     import signal
     import threading
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
@@ -246,4 +256,6 @@ def main(argv=None):
       srv.server_close()
       engine.stop()
       store.close()
-  finally: dev.close()
+  finally:
+    if m is not None and hasattr(m, "close"): m.close()
+    for d in devs: d.close()

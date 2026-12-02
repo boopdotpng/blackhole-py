@@ -430,12 +430,12 @@ def _eth_core(card: _SimCard, link: int, peer: _SimCard) -> _Rv32:
         assert n % 16 == 0 and src % 16 == 0 and dst % 16 == 0, (src, dst, n)
         assert dst + n <= fw.ETH_SYSENG_RESERVED, f"TXQ2 write into reserved L1 {dst:#x}+{n:#x}"
         if fw.ETH_RX_HDR <= dst < fw.ETH_RX_HDR + fw.ETH_RING_SLOTS * fw.ETH_HDR_BYTES:
-          # Header burst for tickets [TX_DONE, TX_DONE + n/64): the peer must have drained every slot it overwrites.
-          last = _u32(l1, fw.ETH_TX_DONE) + n // fw.ETH_HDR_BYTES
+          # Header burst for tickets [STAT_TX_PKTS, STAT_TX_PKTS + n/64): the peer must have drained every slot it overwrites.
+          last = _u32(l1, fw.ETH_STAT_TX_PKTS) + n // fw.ETH_HDR_BYTES
           assert last <= _u32(peer_l1, fw.ETH_STAT_RX_PKTS) + fw.ETH_RING_SLOTS, "RX ring overrun (credit ignored)"
         if dst == fw.ETH_PEER_BARRIER:
           # The barrier must never overtake TX slots that were claimed before the CP asked for it.
-          assert _u32(l1, fw.ETH_TX_DONE) == _u32(l1, fw.ETH_TX_TICKET), "barrier overtook queued TX slots"
+          assert _u32(l1, fw.ETH_STAT_TX_PKTS) == _u32(l1, fw.ETH_TX_TICKET), "barrier overtook queued TX slots"
         peer_l1[dst:dst + n] = l1[src:src + n]
       return
     niu_wr(a, v)
@@ -649,6 +649,45 @@ class TestEthHardware(unittest.TestCase):
     got = bout[1].numpy()
     for c in range(72):
       np.testing.assert_array_equal(got[c], tile[0])
+
+  def test_hw_multigraph_hcq2_sync_and_stress(self):
+    """MultiGraph HCQ2 host-pinned signal sync + 80-worker x 32KiB ring-wrap stress + profile=True."""
+    def k_ring_stress(x: DRAM[dtypes.fp32], out: DRAM[dtypes.fp32]):
+      mine = bh.l1(4096, grid=True)
+      peer = bh.l1(4096, grid=True)
+      sf = bh.sflag(grid=True)
+      c = bh.core.x * 8 + bh.core.y
+      bh.dma_read(mine, x, 4096, ext_off=c * 4096)
+      with bh.loop(0, 8) as i:
+        bh.dma_put(peer, mine, (bh.core.x, bh.core.y), 4096, flag=sf, device=1 - bh.core.device)
+        bh.wait(sf, i + 1, role="ncrisc")
+      a, b = bh.load(mine, dtypes.fp32, faces=8), bh.load(peer, dtypes.fp32, faces=8)
+      lo = bh.l1(4096)
+      with bh.if_(bh.core.device.eq(0)) as is0:
+        bh.store(lo, a + b, dtypes.fp32)
+      with bh.else_(is0):
+        bh.store(lo, b + a, dtypes.fp32)
+      bh.dma_write(out, lo, 4096, ext_off=c * 4096)
+
+    rng = np.random.default_rng(2)
+    xs = [rng.standard_normal((80, 1024)).astype(np.float32) for _ in range(2)]
+    want = xs[0] + xs[1]
+    bx = [d.array(xs[r]) for r, d in enumerate(self.devs)]
+    bo = [d.zeros((80, 1024), dtypes.fp32) for d in self.devs]
+    ks = [d.compile(k_ring_stress, grid=(10, 8)) for d in self.devs]
+
+    with bh.MultiGraph(self.devs, profile=True) as mg:
+      for r in range(2):
+        with mg.rank(r):
+          for _ in range(16): ks[r](x=bx[r], out=bo[r])
+    try:
+      self.assertEqual(mg.sync_points, 16)
+      for _ in range(10): mg(timeout=10.0).wait(10.0)
+      for r in range(2):
+        np.testing.assert_array_equal(bo[r].numpy(), want)
+      self.assertEqual(len(mg.timings(0)), 16)
+    finally:
+      mg.close()
 
 
 if __name__ == "__main__":

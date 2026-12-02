@@ -562,7 +562,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
   wring = bh.prefetch_ring(gb, n_blks * kpg, issue_w, depth=depth)
   aring = bh.mcast_ring(pb * 2048, n_blks * kt, issue_a, rows=MM_ROWS, depth=8, ahead=4, workers=workers)
 
-  with bh.if_(ks.eq(0) & col.lt(32)):
+  with bh.if_(ks.eq(0) & col.lt(nkt)):
     bh.dma_read(meta_p, table, panels * 2048)
     with bh.loop(0, 4) as l:
       bh.dma_read(ltap, taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
@@ -789,19 +789,22 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
                             b=(aring.buf, aoff + p_i * 2048, dtypes.bf16),
                             fid=fid, keep_a=(p_i + 1 < pb))
     u_step = bj + 1
-    if tps is not None:
-      for p_i in range(pb): tps.store(p_i, acc[p_i])
-      tps.exchange(bj)
+    p0 = (bj // max_u) * pb
+    col = bh.core.id + (bj % max_u) * workers
     if isinstance(bj, bh.SVal):
       with bh.if_(bj.gt(0)):
         bh.wait(sf_ly_d, bj, role="trisc2")
-    for p_i in range(pb):
-      bh.store(ly_p, acc[p_i] if tps is None else tps.total(bj, p_i), dtypes.bf16, off=p_i * 2048)
+    if tps is None:
+      for p_i in range(pb):
+        bh.store(ly_p, acc[p_i], dtypes.bf16, off=p_i * 2048)
+    else:
+      with bh.if_(col.lt(nt)):
+        for p_i in range(pb): tps.store(p_i, acc[p_i])
+        tps.exchange(bj)
+        for p_i in range(pb): bh.store(ly_p, tps.total(bj, p_i), dtypes.bf16, off=p_i * 2048)
     bh.sync_set(sf_ly, u_step, role="trisc2")
     bh.wait(sf_ly, u_step, role="brisc")
     bh.wait(sf_ly, u_step, role="trisc0")
-    p0 = (bj // max_u) * pb
-    col = bh.core.id + (bj % max_u) * workers
     with bh.if_(col.lt(nt)):
       _conv_p_epilogue(ly_p, col, llag, ltap, lres, row64, lo_f32, meta_p, taps, history, residual, out,
                        panels=panels, pb_start=p0, pb=pb, ct=nt, resid=resid, norm=norm,
@@ -1394,7 +1397,7 @@ def k_moe_scatter_conv_res(out_exp: DRAM[dtypes.bf16], exp_plan: DRAM[dtypes.u32
         if tps is None: bh.store(ly_p, acc, dtypes.bf16, off=p * 2048)
         else: tps.store(p, acc)
     if tps is not None:
-      tps.exchange(j_c)
+      tps.exchange(j_c, nbytes=((n_tot + 31) >> 5) * 4096)
       with bh.loop(0, panels) as p:
         with bh.if_((p * 32).lt(n_tot)):
           bh.store(ly_p, tps.total(j_c, p), dtypes.bf16, off=p * 2048)

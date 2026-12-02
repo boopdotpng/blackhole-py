@@ -55,6 +55,25 @@ class Event:
   def done(self) -> bool: return self.device.kernel_signal.value >= self.sequence
   synchronize = wait
 
+class MultiEvent:
+  """Completion handle across multiple devices' compute timelines."""
+  def __init__(self, events: Sequence[Event], *, on_timeout: Callable[[], str] | None = None):
+    self.events, self._on_timeout = tuple(events), on_timeout
+
+  def wait(self, timeout: float = 10.0):
+    deadline = time.monotonic() + timeout
+    for e in self.events:
+      rem = max(0.0, deadline - time.monotonic())
+      try: e.wait(rem)
+      except TimeoutError as ex:
+        if self._on_timeout is not None:
+          raise TimeoutError(f"{ex} ({self._on_timeout()})") from None
+        raise
+
+  @property
+  def done(self) -> bool: return all(e.done for e in self.events)
+  synchronize = wait
+
 class CopyEvent:
   """Completion handle for copies on the DMA queue (a value on the copy timeline)."""
   def __init__(self, device: Device, value: int): self.device, self.value = device, value
@@ -62,6 +81,60 @@ class CopyEvent:
   @property
   def done(self) -> bool: return self.device.dma.signal.value >= self.value
   synchronize = wait
+
+class MultiCopyEvent:
+  """Completion handle for async DMA copies across multiple devices."""
+  def __init__(self, events: Sequence[CopyEvent]): self.events = tuple(events)
+  def wait(self, timeout: float = 60.0):
+    deadline = time.monotonic() + timeout
+    for e in self.events: e.wait(max(0.0, deadline - time.monotonic()))
+  @property
+  def done(self) -> bool: return all(e.done for e in self.events)
+  synchronize = wait
+
+class SharedPinnedMemory:
+  """Host memory pinned once into every Device in `devices` (shared HCQ2 signals and multi-card KV host cache)."""
+  def __init__(self, devices: Sequence[Device], nbytes: int):
+    from .pci import libc, map_memory, view_at
+    if not devices: raise ValueError("SharedPinnedMemory requires at least one device")
+    for d in devices:
+      if not d.card.can_pin: raise RuntimeError("this backend cannot pin host memory")
+    self.devices = tuple(devices)
+    self.nbytes, self.closed = round_up(max(nbytes, 1), mmap.PAGESIZE), False
+    self._libc = libc
+    self.va = map_memory(self.nbytes, flags=mmap.MAP_PRIVATE)
+    self.addrs: dict[Device, int] = {}
+    try:
+      self.mem = view_at(self.va, self.nbytes)
+      for d in self.devices:
+        self.addrs[d] = d.card.pin(self.va, self.nbytes)
+    except BaseException:
+      for d in list(self.addrs):
+        try: d.card.unpin(self.va, self.nbytes)
+        except OSError: pass
+      libc.munmap(ctypes.c_void_p(self.va), ctypes.c_size_t(self.nbytes))
+      raise
+    for d in self.devices: d._pinned.add(self)
+
+  def addr_for(self, device: Device) -> int: return self.addrs[device]
+
+  def numpy(self, dtype=np.uint8, offset: int = 0, count: int = -1) -> np.ndarray:
+    return np.frombuffer(self.mem, dtype, count, offset)
+
+  def close(self):
+    if self.closed: return
+    self.closed = True
+    try:
+      for d in self.devices:
+        d._pinned.discard(self)
+        if not d.closed:
+          try: d.card.unpin(self.va, self.nbytes)
+          except OSError: pass
+    finally:
+      self._libc.munmap(ctypes.c_void_p(self.va), ctypes.c_size_t(self.nbytes))
+
+  def __enter__(self): return self
+  def __exit__(self, *_): self.close()
 
 class PinnedMemory:
   """Page-aligned host memory pinned once for the device: copies to and from it are pure DMA packets (no staging,
@@ -357,7 +430,7 @@ class Device:
       self.heap, self.heap_end, self.dram_top = mmap.PAGESIZE, stage_base, 0
       self.dram_limit = self.dram_banks * DRAM_BANK_SIZE
       self.bank_top = [DRAM_BANK_SIZE] * self.dram_banks
-      self._pinned: set[PinnedMemory] = set()
+      self._pinned: set[PinnedMemory | SharedPinnedMemory] = set()
       arena = 2 << 20
       self.dma = DMA(self.card, self.host, stage_base, stage_size, self.alloc_host(arena, align=4096), arena)
       self._program_base = self.alloc_dram(PROGRAM_CACHE_BYTES)
@@ -451,22 +524,29 @@ class Device:
     """Host memory pinned for the life of the object, for async copies (see `copy`)."""
     return PinnedMemory(self, nbytes)
 
-  @staticmethod
-  def _noc(x: Buffer | PinnedMemory | int, off: int) -> int:
+  def _noc(self, x: Buffer | PinnedMemory | SharedPinnedMemory | int, off: int) -> int:
     if isinstance(x, int): return x + off
+    if isinstance(x, SharedPinnedMemory):
+      if not 0 <= off <= x.nbytes: raise ValueError("offset outside pinned memory")
+      return x.addr_for(self) + off
     if isinstance(x, PinnedMemory):
       if not 0 <= off <= x.nbytes: raise ValueError("offset outside pinned memory")
       return x.addr + off
     return x.addr + off
 
-  def copies(self, copies: Sequence[tuple[Buffer | PinnedMemory | int, int, Buffer | PinnedMemory | int, int, int]], *,
-             after: Event | CopyEvent | Sequence[Event | CopyEvent] = ()) -> CopyEvent:
+  def copies(self, copies: Sequence[tuple[Buffer | PinnedMemory | SharedPinnedMemory | int, int,
+                                          Buffer | PinnedMemory | SharedPinnedMemory | int, int, int]], *,
+             after: Event | CopyEvent | MultiEvent | MultiCopyEvent | Sequence[Event | CopyEvent | MultiEvent | MultiCopyEvent] = ()) -> CopyEvent:
     """Queue copies [(dst, dst_off, src, src_off, nbytes), ...] on the DMA core as one command buffer and return at once.
-    dst/src: a DRAM or host Buffer, PinnedMemory, or a raw NoC address. The copies start once every event in `after`
-    is done (kernels on the compute timeline, or earlier copies), checked on the device: neither queue stalls the host.
-    They do NOT wait for other kernels: copying a buffer a queued kernel still uses is the caller's race to avoid."""
+    dst/src: a DRAM or host Buffer, PinnedMemory, SharedPinnedMemory, or a raw NoC address. The copies start once every
+    event in `after` is done (kernels on this device's compute timeline, or earlier copies), checked on the device."""
     pkts = bytearray()
-    for ev in (after,) if isinstance(after, (Event, CopyEvent)) else after:
+    flat: list[Event | CopyEvent] = []
+    for ev in (after,) if isinstance(after, (Event, CopyEvent, MultiEvent, MultiCopyEvent)) else after:
+      if isinstance(ev, (MultiEvent, MultiCopyEvent)): flat.extend(ev.events)
+      else: flat.append(ev)
+    for ev in flat:
+      if ev.device is not self: continue
       if isinstance(ev, Event):
         if ev.sequence and not ev.done: pkts += DMA.wait_packet(self.kernel_signal.addr, ev.sequence)
       elif not ev.done: pkts += DMA.wait_packet(self.dma.signal.addr, ev.value)

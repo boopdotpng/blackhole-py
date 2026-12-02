@@ -69,7 +69,8 @@ static void eth_noc_init(void) {
 
   volatile u32 *a = CMD_BUF(ETH_NOC, ATOMIC_BUF);
   a[TARG_MID] = 0; a[PACKET_TAG] = 1u << 10;
-  a[CTRL] = 1u | STATIC_VC(1);
+  a[RET_LO] = ETH_ATOMIC_RET; a[RET_MID] = 0; a[RET_COORD] = eth_self_coord;
+  a[CTRL] = 1u | CTRL_RESP_MARKED | STATIC_VC(1);
   a[AT_LEN_BE] = (1u << 12) | (31u << 2);
   a[AT_LEN_BE_1] = 0; a[BRCST_EXCLUDE] = 0;
   fence();
@@ -98,7 +99,7 @@ static void eth_wait_writes(void) {
   fence();
 }
 
-static void eth_atomic_add(u32 remote_addr, u32 coord, u32 delta) {
+static void eth_atomic_issue(u32 remote_addr, u32 coord, u32 delta) {
   volatile u32 *a = CMD_BUF(ETH_NOC, ATOMIC_BUF);
   eth_wait_cmd(a);
   a[TARG_LO] = remote_addr;
@@ -107,6 +108,18 @@ static void eth_atomic_add(u32 remote_addr, u32 coord, u32 delta) {
   fence();
   a[CMD_CTRL] = 1;
   fence();
+}
+
+static void eth_atomic_wait(u32 before, u32 count) {
+  eth_wait_cmd(CMD_BUF(ETH_NOC, ATOMIC_BUF));
+  while ((u32)(read32(NOC_REGS(ETH_NOC) + NOC_ATOMIC_RESP_RECEIVED) - before) < count) {}
+  fence();
+}
+
+static void eth_atomic_add(u32 remote_addr, u32 coord, u32 delta) {
+  u32 before = read32(NOC_REGS(ETH_NOC) + NOC_ATOMIC_RESP_RECEIVED);
+  eth_atomic_issue(remote_addr, coord, delta);
+  eth_atomic_wait(before, 1u);
 }
 
 static void eth_mcast_write(u32 local_src, u32 remote_dst, u32 phys_rect, u32 nbytes) {
@@ -135,11 +148,12 @@ static void eth_mcast_flush(void) {
 
 static void drain_rx_batch(u32 from, u32 to) {
   u32 i = from;
+  u32 at_before = read32(NOC_REGS(ETH_NOC) + NOC_ATOMIC_RESP_RECEIVED), at_count = 0u;
   while (i != to) {
     volatile EthHdr *h = hdr_rx(i & ETH_RING_MASK);
     u32 op = h->op;
     if (op == ETH_OP_PUT) {
-      // Pipeline consecutive PUT data writes on NoC1, wait once for all acks, then fire all completion atomics.
+      // Pipeline consecutive PUT data writes on NoC1, wait once for all acks, then pipeline all completion atomics.
       u32 run_end = i;
       u32 has_write = 0;
       while (run_end != to && hdr_rx(run_end & ETH_RING_MASK)->op == ETH_OP_PUT) {
@@ -154,7 +168,10 @@ static void drain_rx_batch(u32 from, u32 to) {
       if (has_write) eth_wait_writes();
       for (u32 k = i; k != run_end; k++) {
         volatile EthHdr *p = hdr_rx(k & ETH_RING_MASK);
-        if (p->flag_addr) eth_atomic_add(p->flag_addr, p->dst_coord, p->flag_val);
+        if (p->flag_addr) {
+          eth_atomic_issue(p->flag_addr, p->dst_coord, p->flag_val);
+          at_count++;
+        }
       }
       i = run_end;
     } else if (op == ETH_OP_MCAST) {
@@ -169,16 +186,17 @@ static void drain_rx_batch(u32 from, u32 to) {
       eth_mcast_flush();
       i++;
     } else if (op == ETH_OP_ATOMIC) {
-      if (h->flag_addr) eth_atomic_add(h->flag_addr, h->dst_coord, h->flag_val);
+      if (h->flag_addr) {
+        eth_atomic_issue(h->flag_addr, h->dst_coord, h->flag_val);
+        at_count++;
+      }
       i++;
     } else {
       i++;
     }
   }
-  // Ensure every atomic issued above has left ERISC1 before advancing credits.
-  eth_wait_cmd(CMD_BUF(ETH_NOC, ATOMIC_BUF));
-  while (read32(OUTGOING(ETH_NOC, 1))) {}
-  fence();
+  // Ensure every non-posted atomic issued above has completed before advancing credits.
+  if (at_count) eth_atomic_wait(at_before, at_count);
 }
 
 // Forward contiguous ready TX ring slots over TT-Link TXQ2 (data burst, header burst, then the RX_WPTR doorbell;
@@ -190,10 +208,11 @@ static u32 forward_tx(u32 tx_tail) {
   if (hdr_tx(s0)->seq != tx_tail + 1u) return tx_tail;
   u32 max_n = MIN(avail, ETH_RING_SLOTS - s0);
   if (max_n > MAX_COALESCE) max_n = MAX_COALESCE;
-  u32 n = 1u, any_data = hdr_tx(s0)->nbytes > 0u;
-  while (n < max_n && hdr_tx(s0 + n)->seq == tx_tail + n + 1u) {
-    if (hdr_tx(s0 + n)->nbytes > 0u) any_data = 1u;
-    n++;
+  u32 n = 1u, any_data = 0u;
+  while (n < max_n && hdr_tx(s0 + n)->seq == tx_tail + n + 1u) n++;
+  fence();
+  for (u32 k = 0u; k < n; k++) {
+    if (hdr_tx(s0 + k)->nbytes > 0u) { any_data = 1u; break; }
   }
   if (any_data) {
     u32 dbytes = (n == 1u) ? ((hdr_tx(s0)->nbytes + 15u) & ~15u) : (n * ETH_SLOT_BYTES);
@@ -203,18 +222,18 @@ static u32 forward_tx(u32 tx_tail) {
   u32 hoff = s0 * ETH_HDR_BYTES;
   txq_send(ETH_TX_HDR + hoff, ETH_RX_HDR + hoff, n * ETH_HDR_BYTES);
   tx_tail += n;
-  txq_wait();
-  write32(ETH_TX_WPTR_SRC, tx_tail);
-  fence();
-  txq_send(ETH_TX_WPTR_SRC, ETH_RX_WPTR, 16u);
-  txq_wait();                      // TXQ2 has read every source byte: the slots may be reused
-  write32(ETH_TX_DONE, tx_tail);
   write32(ETH_STAT_TX_PKTS, tx_tail);
   fence();
   return tx_tail;
 }
 
 NORETURN eth_main(void) {
+  // Disable Blackhole's non-snooped L1 data cache (bit 3) and relaxed load/store ordering (bit 0) on ERISC1,
+  // matching tt-metal's configure_l1_data_cache(). Otherwise wrapped ETH_TX_HDR / ETH_RX_HDR reads return stale
+  // headers from 64 slots earlier.
+  fence();
+  CFG0_SET(8u | 1u);
+  fence();
   eth_noc_init();
   u32 tx_tail = 0, rx_head = 0, rx_credit_sent = 0;
   u32 barrier_local = 0, barrier_done = 0;
@@ -227,12 +246,19 @@ NORETURN eth_main(void) {
     write32(ETH_HEARTBEAT, hb);
     fence();
 
+    // Publish peer's drained RX count as TX_DONE so workers never overwrite a TX slot while TXQ2 may still resend it.
+    u32 peer_done = read32(ETH_PEER_RX_DONE);
+    write32(ETH_TX_DONE, peer_done);
+
     // 1. Forward ready TX slots
     tx_tail = forward_tx(tx_tail);
 
-    // 2. Deliver incoming RX ring slots to local workers over NoC1 and return credit
-    u32 rx_wptr = read32(ETH_RX_WPTR);
+    // 2. Deliver incoming RX ring slots (detected via in-header seq, no separate WPTR packet) and return credit.
+    u32 rx_wptr = rx_head;
+    while ((rx_wptr - rx_head) < ETH_RING_SLOTS && hdr_rx(rx_wptr & ETH_RING_MASK)->seq == rx_wptr + 1u) rx_wptr++;
     if (rx_head != rx_wptr) {
+      fence();
+      write32(ETH_RX_WPTR, rx_wptr);
       drain_rx_batch(rx_head, rx_wptr);
       rx_head = rx_wptr;
       write32(ETH_STAT_RX_PKTS, rx_head);
@@ -245,10 +271,7 @@ NORETURN eth_main(void) {
       }
     }
 
-    // 3. Pre-launch CP barrier. The CP only requests it after every worker of the previous kernel finished, so every
-    //    TX ticket of that kernel is claimed and committed: send the barrier only once all of them are on the wire,
-    //    so it can never overtake their data. Release the local CP once the peer's barrier arrived and every RX slot
-    //    the peer sent before it has been delivered.
+    // 3. Pre-launch CP barrier.
     u32 breq = read32(ETH_BARRIER_REQ);
     if (breq != barrier_local && tx_tail == read32(ETH_TX_TICKET)) {
       txq_wait();
@@ -259,7 +282,7 @@ NORETURN eth_main(void) {
     }
     if (barrier_local != barrier_done && read32(ETH_PEER_BARRIER) != barrier_done) {
       fence();
-      if (rx_head == read32(ETH_RX_WPTR)) {
+      if (hdr_rx(rx_head & ETH_RING_MASK)->seq != rx_head + 1u) {
         barrier_done++;
         write32(ETH_STAT_BARRIERS, barrier_done);
         u32 cp = read32(ETH_CP_COORD);

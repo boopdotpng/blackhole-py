@@ -867,11 +867,11 @@ class TpSum:
     self.recv = bh.l1(2 * ntiles * 4096, grid=True)
     self.sf = bh.sflag(2, grid=True)
 
-  def exchange(self, step):
+  def exchange(self, step, nbytes=None):
     """Send this step's stored partials and wait for the peer's. Call after store() of every tile."""
     par = step & 1
-    bh.dma_put(self.recv, self.send, (bh.core.x, bh.core.y), self.n * 4096, flag=self.sf, idx=par,
-               dst_off=par * (self.n * 4096), noc=0, device=1 - bh.core.device)
+    bh.dma_put(self.recv, self.send, (bh.core.x, bh.core.y), self.n * 4096 if nbytes is None else nbytes,
+               flag=self.sf, idx=par, dst_off=par * (self.n * 4096), noc=0, device=1 - bh.core.device)
     bh.wait(self.sf, (step >> 1) + 1, idx=par, role="trisc0")
 
   def store(self, i, acc): bh.store(self.send, acc, dtypes.fp32, off=i * 4096)
@@ -2465,8 +2465,8 @@ class Inkling:
     lg = untilize_panels(bf16_to_f32(self.logits.numpy()).reshape(1, nt, 1024), 1, nt)[list(rows), :self.vocab_local]
     return np.tanh(lg / SOFTCAP) * SOFTCAP
 
-  def launch(self, rows: list[tuple[int, int, int]], *, prompt: bool):
-    """Start one step over `rows` (see forward) and return its completion event."""
+  def prepare_step(self, rows: list[tuple[int, int, int]], *, prompt: bool) -> bool:
+    """Validate `rows`, populate host table/tau buffers, and return whether log-scaled attention (`tau`) is active."""
     if not 1 <= len(rows) <= 32: raise ValueError("expected 1..32 active rows")
     if any(not (0 <= pos < self.max_ctx and 0 <= slot < self.slots and 0 <= tok < self.vocab
                 and self.kv_base[slot] + (pos >> 5) < self.pool_blocks) for pos, slot, tok in rows):
@@ -2481,6 +2481,11 @@ class Inkling:
     t[0, 4] = len(rows)
     tau = max(pos for pos, _, _ in rows) >= self.tau_floor
     if tau: self.fill_tau(self.htau, [pos for pos, _, _ in rows])
+    return tau
+
+  def launch(self, rows: list[tuple[int, int, int]], *, prompt: bool):
+    """Start one step over `rows` (see forward) and return its completion event."""
+    tau = self.prepare_step(rows, prompt=prompt)
     g = self.graphs.get((prompt, tau))
     if g is None:
       self.tau_on = tau
@@ -2642,8 +2647,8 @@ class Inkling:
     last_r = (len(tokens) - 1) & 31
     return self.local_logits([last_r])[0] if logits else np.int64(self.local_tokens([last_r])[0])
 
-  def launch_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool):
-    """Start one prefill chunk (see forward_prefill) and return its completion event."""
+  def prepare_prefill(self, slot: int, start: int, tokens: list[int]) -> bool:
+    """Validate prefill chunk, populate host table/tau buffers, and return whether log-scaled attention (`tau`) is active."""
     n_tot = len(tokens)
     if not 1 <= n_tot <= self.prefill_chunk: raise ValueError(f"expected 1..{self.prefill_chunk} tokens")
     if start % 32 != 0: raise ValueError("forward_prefill requires 32-aligned start")
@@ -2659,6 +2664,11 @@ class Inkling:
     t[0, 0, 4] = n_tot
     tau = start + n_tot > self.tau_floor
     if tau: self.fill_tau(self.hptau, range(start, start + n_tot))
+    return tau
+
+  def launch_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool):
+    """Start one prefill chunk (see forward_prefill) and return its completion event."""
+    tau = self.prepare_prefill(slot, start, tokens)
     g = self.prefill_graphs.get((with_head, tau))
     if g is None:
       self.tau_on = tau

@@ -86,6 +86,7 @@
 #define PKT_PROFILE_SET  6
 #define PKT_COPY         7        // DMA queue only: p[2..6] = dst lo/hi, src lo/hi, bytes
 #define EXEC_SYNC_ETH    (1u << 0) // PKT_EXEC flag: synchronize peer CP over ERISC before launch
+#define SIGNAL_NO_PROF   (1u << 0) // PKT_SIGNAL flag: intermediate sync signal (do not close profiler)
 
 // Program bundle header (first 64 bytes at prog_addr in DRAM/host)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
@@ -201,6 +202,7 @@
 #define ETH_RX_DONE_SRC     0x27090            // local 16B TXQ2 source for PEER_RX_DONE
 #define ETH_BARRIER_SRC     0x270A0            // local 16B TXQ2 source for PEER_BARRIER
 #define ETH_MCAST_STAGE     0x270C0            // local 16B staging word for ordered VC4 mcast flag
+#define ETH_ATOMIC_RET      0x270D0            // local 16B scratch for non-posted NoC1 atomic responses
 #define ETH_STAT_TX_PKTS    0x27100
 #define ETH_STAT_RX_PKTS    0x27104
 #define ETH_STAT_BARRIERS   0x27108

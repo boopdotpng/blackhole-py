@@ -94,6 +94,7 @@ class Request:
 class Engine:
   def __init__(self, m: Inkling, store: Store, *, prefill_share: float = 0.5, max_batch: int = 32, log=print):
     self.m, self.store, self.dev, self.log = m, store, m.dev, log
+    self.devs = tuple(m.devs) if hasattr(m, "devs") else (m.dev,)
     self.prefill_share, self.max_batch = prefill_share, min(max_batch, 32, m.slots)
     self.pool = BlockPool(m.pool_blocks)
     self.free_slots = list(range(m.slots - 1, -1, -1))
@@ -135,6 +136,23 @@ class Engine:
             "device_utilization": getattr(self, "last_device", None),
             **{k: v for k, v in self.stats.items()}, **{f"store_{k}": v for k, v in self.store.stats.items()}}
 
+  def _sync_all(self, timeout: float):
+    for d in self.devs: d.synchronize(timeout)
+
+  def _copies(self, copies: list):
+    if len(self.devs) == 1:
+      return self.dev.copies(copies, after=self.dev.last_event())
+    by_dev: dict[Any, list] = {d: [] for d in self.devs}
+    for c in copies:
+      dst, _, src, _, _ = c
+      d = getattr(dst, "device", None) or getattr(src, "device", None) or self.dev
+      by_dev[d].append(c)
+    evs = [d.copies(cs, after=d.last_event()) for d, cs in by_dev.items() if cs]
+    if not evs: return self.dev.copies([], after=self.dev.last_event())
+    if len(evs) == 1: return evs[0]
+    import tinybh as bh
+    return bh.MultiCopyEvent(evs)
+
   # ---- loop ----
 
   def run(self):
@@ -143,7 +161,7 @@ class Engine:
       except Exception as ex:  # never leave clients hanging: fail what was in flight and keep serving
         self.log(f"engine error: {ex!r}\n{traceback.format_exc()}")
         for r in list(self.active): self.finish(r, "error", str(ex))
-        self.dev.synchronize(60)
+        self._sync_all(60)
     try: self.persist()
     except Exception as ex: self.log(f"persisting the KV cache failed: {ex!r}")
 
@@ -153,7 +171,7 @@ class Engine:
     self.waiting.clear()
     t0 = time.monotonic()
     for R in list(self.residents): self.offload(R)
-    self.dev.synchronize(120)
+    self._sync_all(120)
     n = self.store.flush()
     if n: self.log(f"kv: saved {len(self.store.snaps)} snapshots ({n / 2**30:.1f} GiB written) in {time.monotonic() - t0:.1f}s")
 
@@ -355,7 +373,7 @@ class Engine:
     for blob, regions in items:
       copies += self.store.copies(blob, regions, to_host=False)
       blob.users += 1
-    ev = self.dev.copies(copies, after=self.dev.last_event())
+    ev = self._copies(copies)
     R.pending.append(ev)
     self.releases.append(_Release(ev, [b for b, _ in items]))
     self.stats["restored_bytes"] += sum(c[4] for c in copies)
@@ -392,8 +410,7 @@ class Engine:
     if blob is None:
       blob = self.store.new_blob(key, self.tail_size(n))
       if blob is None: return
-      blob.ready = self.dev.copies(self.store.copies(blob, self.m.tail_regions(R.slot, n), to_host=True),
-                                   after=self.dev.last_event())
+      blob.ready = self._copies(self.store.copies(blob, self.m.tail_regions(R.slot, n), to_host=True))
       R.pending.append(blob.ready)  # decoding overwrites the ring: wait until it is captured
       self.stats["checkpoints"] += 1
     blob.holds += 1
@@ -435,7 +452,7 @@ class Engine:
         if tail is None: continue
         s = store.add_snapshot(toks[:p], chunks, tail, pinned=pinned_end and p == R.n)
         if p == R.n: end_snap = s
-    ev = self.dev.copies(copies, after=self.dev.last_event()) if copies else None
+    ev = self._copies(copies) if copies else None
     for b in new: b.ready = ev
     if copies: self.stats["offload_bytes"] += sum(c[4] for c in copies)
     return ev, end_snap
@@ -486,7 +503,7 @@ class Engine:
       return False
     nb = -(-R.n // 32)
     d2d = [(d[0], d[1], s[0], s[1], s[2]) for d, s in zip(self.m.full_regions(base, 0, nb), self.m.full_regions(R.base, 0, nb))]
-    ev = self.dev.copies(d2d, after=self.dev.last_event())
+    ev = self._copies(d2d)
     self.pool.release(R.base, R.cap)
     self.fence = ev
     R.base, R.cap = base, got

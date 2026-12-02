@@ -19,9 +19,13 @@ def text_of(c) -> str:
   return "".join(p if isinstance(p, str) else p.get("text", "") for p in c if isinstance(p, str) or p.get("type", "text") in ("text", "input_text"))
 
 
-def render(messages: list[dict], tools: list[dict] | None, effort) -> str:
+def render(messages: list[dict], tools: list[dict] | None, effort=None) -> str:
   j = lambda x, **kw: json.dumps(x, ensure_ascii=False, **kw)  # noqa: E731
-  num = EFFORT[effort.strip()] if isinstance(effort, str) else float(effort)
+  if effort is None or (isinstance(effort, str) and not effort.strip()): num = 0.0
+  elif isinstance(effort, str):
+    s = effort.strip().lower()
+    num = EFFORT[s] if s in EFFORT else float(s)
+  else: num = float(effort)
   effort_msg = f"<|message_system|><|content_text|>Thinking effort level: {num or 0}<|end_message|>"
   out = []
   if tools:
