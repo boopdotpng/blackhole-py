@@ -1,0 +1,74 @@
+"""BHTPU single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
+import fw
+from . import cfg, ir, isa, noc, rv, sfpu, sfpu_lat, split, tensix
+from .ir import Kernel, Rect
+from .split import SplitProgram, dump_split, split_kernel
+
+_NOC_REGS = tuple(r for r in rv.ALLOC_REGS if r not in noc.NOC_SCRATCH)
+
+def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
+  """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
+  sp = split_kernel(k)
+  lay = sp.layout
+  images: dict[str, bytes] = {}
+
+  # BRISC (NoC0) and NCRISC (NoC1)
+  for role, niu in (("brisc", 0), ("ncrisc", 1)):
+    ops = sp.streams[role]
+    if not ops: continue
+    has_noc = _uses_noc(ops)
+    def _noc_lower(a, op, n=niu):
+      if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
+      elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
+      elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
+      else: raise NotImplementedError(f"{role} cannot emit {op}")
+    images[role] = rv.emit_role(
+      ops, lay, _noc_lower,
+      prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
+      alloc_regs=_NOC_REGS if has_noc else rv.ALLOC_REGS,
+      mmio_base=noc._noc_base(niu) if has_noc else None,
+    )
+
+  # TRISC0 (Unpacker)
+  if sp.streams["trisc0"]:
+    upk = tensix.UnpackEmitter(lay)
+    images["trisc0"] = rv.emit_role(sp.streams["trisc0"], lay, upk.emit, mmio_base=fw.INSTRN_BUF, on_cf=upk.st.invalidate)
+
+  # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
+  if sp.streams["trisc1"]:
+    fpu = tensix.FpuEmitter(lay)
+    ve = sfpu.SfpuEmitter(lay)
+    def _t1_seq(a, seq, i) -> int:
+      if not isinstance(seq[i], sfpu.FUSABLE_SFPU): return 0
+      n, j = seq[i].n, i + 1
+      while j < len(seq) and isinstance(seq[j], sfpu.FUSABLE_SFPU) and seq[j].n == n: j += 1
+      fpu.emit_prologue(a)
+      ve.emit_run(a, seq[i:j])
+      return j - i
+    def _t1_op(a, op):
+      if isinstance(op, (ir.VReduce, ir.VBcast)):
+        fpu.emit_prologue(a)
+        ve.emit_collective(a, op)
+      else:
+        fpu.emit(a, op)
+    images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF, on_cf=fpu.st.invalidate)
+
+  # TRISC2 (Packer)
+  if sp.streams["trisc2"]:
+    pk = tensix.PackEmitter(lay)
+    images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, mmio_base=fw.INSTRN_BUF, on_cf=pk.st.invalidate)
+
+  return images, lay
+
+def compile(k: Kernel) -> dict[str, bytes]:
+  """Compile a single-stream BHTPU Kernel into {role: rv32_bytes} ready for Device.run() / fw.pack_kernel()."""
+  return compile_with_layout(k)[0]
+
+def _uses_noc(ops: list) -> bool:
+  for op in ops:
+    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
+    if isinstance(op, ir.Loop) and _uses_noc(op.body): return True
+    if isinstance(op, ir.If) and (_uses_noc(op.then_body) or _uses_noc(op.else_body)): return True
+  return False
+
+__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "dump_split", "ir", "isa", "noc", "rv", "sfpu", "sfpu_lat", "split", "split_kernel", "tensix"]

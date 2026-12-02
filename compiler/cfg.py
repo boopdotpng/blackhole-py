@@ -222,6 +222,7 @@ class PackContext:
   exp_section_size: Field
   l1_dest_addr: Field
   disable_zero_compress: Field
+  disable_pack_zero_flags: Field
   out_fmt: Field
   in_fmt: Field
   l1_acc: Field
@@ -238,6 +239,7 @@ class PackContext:
       exp_section_size=_c(r, 16, 16, f"{p}.exp_section_size"),
       l1_dest_addr=_c(r + 1, 0, 32, f"{p}.l1_dest_addr"),
       disable_zero_compress=_c(r + 2, 0, 1, f"{p}.disable_zero_compress"),
+      disable_pack_zero_flags=_c(r + 2, 2, 1, f"{p}.disable_pack_zero_flags"),
       out_fmt=_c(r + 2, 4, 4, f"{p}.out_fmt"),
       in_fmt=_c(r + 2, 8, 4, f"{p}.in_fmt"),
       l1_acc=_c(r + 3, 19, 1, f"{p}.l1_acc"),

@@ -1,6 +1,6 @@
 """Tiny raw RV32 helpers for hand-written test kernels (stand-in until the BHTPU assembler lands)."""
 import struct
-from hw import isa
+from compiler import isa
 
 T1, T2 = 6, 7
 

@@ -39,7 +39,7 @@ It slots in between this runtime and a future compiler (the tinygrad `tt` UIR).
 ```python
 import struct
 from device import Device
-from hw import isa
+from compiler import isa
 
 # store 42 to L1 0x20000 on one worker, from BRISC
 code = struct.pack("<4I", isa.lui(rd=6, imm=0x20), isa.addi(rd=7, imm=42), isa.sw(rs1=6, rs2=7), isa.addi())

@@ -1,0 +1,324 @@
+"""TRISC0 (Unpacker), TRISC1 (FPU), and TRISC2 (Packer) Tensix codegen with symbolic config caching."""
+from __future__ import annotations
+import fw
+from . import cfg, ir, isa
+from .rv import RvAsm, T0, T1, T2, ZERO
+from .split import Layout
+
+FMT_MAP = {
+  "fp32": cfg.DataFormat.FLOAT32, "fp16": cfg.DataFormat.FLOAT16, "bf16": cfg.DataFormat.FLOAT16_B,
+  "bfp8": cfg.DataFormat.BFP8_B, "bfp4": cfg.DataFormat.BFP4_B, "e4m3": cfg.DataFormat.LF8,
+  "i32": cfg.DataFormat.INT32, "u32": cfg.DataFormat.FLOAT32,
+}
+RMW_OPS = (isa.RMWCIB0, isa.RMWCIB1, isa.RMWCIB2, isa.RMWCIB3)
+STALL_MAP = {s.name.lower(): s for s in isa.Stall}
+WAIT_MAP = {w.name.lower(): w for w in isa.Wait}
+
+def _flags(spec: str, tbl: dict) -> int:
+  val = 0
+  for p in spec.split("|"):
+    if p: val |= int(tbl[p.strip().lower()])
+  return val
+
+def rmw(a: RvAsm, *sets: cfg.Set):
+  """Emit minimal byte-level RMWCIB0..3 instructions for one or more Config field writes."""
+  by_byte: dict[tuple[int, int], list[int]] = {}
+  for s in sets:
+    f = s.field
+    mask, data = f.mask, s.bits
+    for b in range(4):
+      bm = (mask >> (8 * b)) & 0xFF
+      if bm:
+        entry = by_byte.setdefault((f.word, b), [0, 0])
+        entry[0] |= bm
+        entry[1] |= (data >> (8 * b)) & 0xFF
+  for (word, b), (mask, data) in sorted(by_byte.items()):
+    a.tt(RMW_OPS[b](mask=mask, data=data, word=word))
+
+def setc16(a: RvAsm, *sets: cfg.Set):
+  """Emit SETC16 for ThreadConfig writes (one word per modified ThreadConfig slot)."""
+  for word, val in sorted(cfg.words(sets).items()):
+    a.tt(isa.SETC16(word=word, value=val))
+
+class StateTracker:
+  """Field-level hardware state cache: diffs against known state (boot=0) and emits only changed fields."""
+  def __init__(self):
+    self.cfg: dict[cfg.Field, int] = {}
+    self.thd: dict[cfg.Field, int] = {}
+    self.misc: dict[str, object] = {}
+    self.at_boot: bool = True
+
+  def invalidate(self):
+    """Conservatively clear tracked values across control-flow joins (loops / branches)."""
+    self.cfg.clear(); self.thd.clear(); self.misc.clear(); self.at_boot = False
+
+  def set_cfg(self, a: RvAsm, *sets: cfg.Set, pre_stall: tuple[int, int] | None = None) -> bool:
+    default = 0 if self.at_boot else None
+    dirty = [s for s in sets if self.cfg.get(s.field, default) != s.value]
+    if not dirty: return False
+    if pre_stall is not None: a.tt(isa.STALLWAIT(stall=pre_stall[0], wait=pre_stall[1]))
+    rmw(a, *dirty)
+    for s in dirty: self.cfg[s.field] = s.value
+    return True
+
+  def set_thd(self, a: RvAsm, *sets: cfg.Set) -> bool:
+    default = 0 if self.at_boot else None
+    dirty = [s for s in sets if self.thd.get(s.field, default) != s.value]
+    if not dirty: return False
+    for s in dirty: self.thd[s.field] = s.value
+    touched = {s.field.word for s in dirty}
+    by_word: dict[int, int] = {}
+    for f, v in self.thd.items():
+      if f.word in touched: by_word[f.word] = by_word.get(f.word, 0) | (v << f.shift)
+    for w, val in sorted(by_word.items()): a.tt(isa.SETC16(word=w, value=val))
+    return True
+
+def _push_runtime_tt(a: RvAsm, reg: int):
+  """Push a dynamically constructed (unrotated) Tensix word in `reg` to INSTRN_BUF (1 insn via GP_MMIO)."""
+  a.sw_abs(fw.INSTRN_BUF, reg, T2)
+
+def _stream_l1_addr(a: RvAsm, addr_r: int, cfg_word: int, gpr: int, wait_cond: isa.Wait):
+  """Write (l1_addr >> 4) - 1 into a Config register through the Tensix stream (zero RISC stall)."""
+  a.emit(isa.srli(rd=addr_r, rs1=addr_r, shamt=4))
+  a.emit(isa.addi(rd=addr_r, rs1=addr_r, imm=-1))
+  # Low 16 bits -> SETDMAREG(half_reg=2*gpr)
+  a.li(T1, 0xFFFF); a.emit(isa.and_(rd=T1, rs1=addr_r, rs2=T1))
+  a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
+  a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr)))
+  a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
+  _push_runtime_tt(a, T1)
+  # High 16 bits -> SETDMAREG(half_reg=2*gpr+1)
+  a.emit(isa.srli(rd=T1, rs1=addr_r, shamt=16))
+  a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
+  a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr + 1)))
+  a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
+  _push_runtime_tt(a, T1)
+  a.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.THCON | wait_cond))
+  a.tt(isa.WRCFG(gpr=gpr, wide=0, word=cfg_word))
+  a.tt(isa.NOP()); a.tt(isa.NOP())
+
+def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> int:
+  """Compute L1 address into T0, including ring-buffer slot offset when depth > 1."""
+  a.addr_reg(layout.l1_addr[l1.name], off, T0)
+  if l1.depth > 1:
+    a.li(T1, layout.cb_addr[l1.name])
+    a.emit(isa.lw(rd=T1, rs1=T1, imm=0 if is_prod else 16))
+    a.li(T2, l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    a.li(T2, (l1.nbytes + 63) & ~63); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
+  return T0
+
+def emit_sync_op(a: RvAsm, op):
+  """Lower StallOp, SemOp, and BankOp to Tensix instructions."""
+  if isinstance(op, ir.StallOp):
+    a.tt(isa.STALLWAIT(stall=_flags(op.stall, STALL_MAP), wait=_flags(op.wait, WAIT_MAP)))
+  elif isinstance(op, ir.SemOp):
+    mask = 1 << op.sem
+    if op.kind == "post": a.tt(isa.SEMPOST(sems=mask))
+    elif op.kind == "get": a.tt(isa.SEMGET(sems=mask))
+    elif op.kind == "wait_zero": a.tt(isa.SEMWAIT(stall=_flags(op.stall, STALL_MAP), sems=mask, cond=isa.SemWait.STALL_ON_ZERO))
+    elif op.kind == "wait_max": a.tt(isa.SEMWAIT(stall=_flags(op.stall, STALL_MAP), sems=mask, cond=isa.SemWait.STALL_ON_MAX))
+  elif isinstance(op, ir.BankOp):
+    if op.kind == "dvalid_a": a.tt(isa.UNPACR_NOP(unpacker=0, set_dvalid=1, mode=1))
+    elif op.kind == "dvalid_b": a.tt(isa.UNPACR_NOP(unpacker=1, set_dvalid=1, mode=1))
+    elif op.kind == "rel_a": a.tt(isa.SETRWC(release=1, mask=0))
+    elif op.kind == "rel_b": a.tt(isa.SETRWC(release=2, mask=0))
+    elif op.kind == "drain":
+      # ManualTTSync.md: read PC_BUF+4 (COPROCESSOR_DONE_CHECK) and consume value so RISC waits for Tensix idle!
+      a.li(T0, fw.PC_BUF + 4); a.emit(isa.lw(rd=T0, rs1=T0, imm=0)); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
+
+# ---- TRISC0: Unpacker ----
+
+class UnpackEmitter:
+  def __init__(self, layout: Layout):
+    self.layout = layout
+    self.st = StateTracker()
+
+  def emit(self, a: RvAsm, op):
+    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, ir.Load), f"TRISC0 cannot emit {op}"
+    to_dst = isinstance(op.dst, ir.DstBuf)
+    unit = 1 if op.dst == "srcb" else 0
+    u = cfg.UNPACK[unit]
+    fmt_in = FMT_MAP[op.fmt]
+    fmt_out = FMT_MAP["fp32" if to_dst else ("bf16" if op.fmt == "fp32" else op.fmt)]
+    bfp = op.fmt in ("bfp8", "bfp4")
+    # SrcA holds 16x16 faces (256 datums); SrcB and Dst hold 8x16 faces (128 datums)
+    face_datums = 256 if op.dst == "srca" else 128
+    total_datums = op.n * face_datums
+    faces = (total_datums + 255) // 256 if (bfp or to_dst) else 1
+    x = total_datums // faces
+    elem_sz = 4 if to_dst else (1 if op.fmt in ("bfp8", "bfp4", "e4m3") else 2)
+    dst_addr_val = (64 + self.layout.dst_base[op.dst.name] * 8 * 16) if to_dst else 64
+
+    cfg_sets = [
+      u.in_fmt(fmt_in), u.out_fmt(fmt_out), u.y_dim(1), u.z_dim(faces), u.x_dim(x),
+      u.transpose(int(op.xpose)), u.lf8_e4m3(int(op.fmt == "e4m3")), u.override_fmt(1),
+      u.row_stride(16 * elem_sz), u.face_stride(256 * elem_sz),
+      u.context_in_fmt[0](fmt_in), u.context_out_fmt[0](fmt_out),
+      *(f(1) for f in u.disable_zero_compress),
+      u.unpack_to_dst[0](int(to_dst)),
+    ]
+    if unit == 0:
+      cfg_sets += [u.add_dst_addr_cntr(1), u.tile_x_dim[0](x), u.dst_addr[0](dst_addr_val)]
+      if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
+    else:
+      cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
+
+    self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0))
+    if unit == 0:
+      self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
+
+    addr_r = _l1_slot_addr(a, op.l1, op.off, self.layout, is_prod=False)
+    _stream_l1_addr(a, addr_r, u.base_addr[0].word, gpr=4 + unit, wait_cond=isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0)
+    sel = 1 << unit
+    a.tt(isa.SETADCXX(counters=sel, x_end=x - 1, x_start=0))
+    a.tt(isa.SETADCZW(counters=sel, mask=0xF))
+    a.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
+    step = 0x11 if (bfp or to_dst) else 0
+    for j in range(faces):
+      a.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
+
+# ---- TRISC1: FPU ----
+
+class FpuEmitter:
+  def __init__(self, layout: Layout):
+    self.layout = layout
+    self.st = StateTracker()
+
+  def emit_prologue(self, a: RvAsm):
+    self.st.set_cfg(a, cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32))
+    am = cfg.ADDR_MOD
+    self.st.set_thd(a,
+      cfg.THREAD.dst_offset(0),
+      am[1].srca_incr(8), am[1].dst_incr(8),
+      am[2].srcb_incr(8), am[2].dst_incr(8),
+      am[3].srcb_clear(1), am[3].srca_incr(16), am[3].dst_incr(8),
+      am[4].srca_clear(1), am[4].srcb_clear(1), am[4].dst_clear(1), am[4].fidelity_incr(1),
+      am[5].dst_incr(2),
+    )
+    if not self.st.misc.get("rwc_init"):
+      a.tt(isa.SETRWC(mask=0xF))
+      self.st.misc["rwc_init"] = True
+
+  def emit(self, a: RvAsm, op):
+    self.emit_prologue(a)
+    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
+    if isinstance(op, ir.Zero):
+      base_face = self.layout.dst_base[op.dst.name]
+      if base_face % 2 == 0 and op.n % 2 == 0:
+        # mode=1 clears 16-row faces (= two 8x16 faces per instruction, matching ttrv/ops.py:430)
+        for f16 in range(base_face // 2, (base_face + op.n) // 2):
+          a.tt(isa.ZEROACC(mode=1, fp32=1, addr_mod=1, where=f16))
+      else:
+        for r in range(base_face * 8, (base_face + op.n) * 8):
+          a.tt(isa.ZEROACC(mode=0, fp32=1, where=r))
+    elif isinstance(op, ir.Move):
+      a.tt(isa.SETRWC(mask=0xF))
+      if isinstance(op.dst, ir.DstBuf) and op.src == "srca":
+        base_row = self.layout.dst_base[op.dst.name] * 8
+        for f in range(op.n):
+          a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
+      elif isinstance(op.dst, ir.DstBuf) and op.src == "srcb":
+        base_row = self.layout.dst_base[op.dst.name] * 8
+        for f in range(op.n):
+          a.tt(isa.MOVB2D(src=f * 8, addr_mod=0, mode=4, dst=base_row + f * 8))
+      elif op.dst == "srca" and isinstance(op.src, ir.DstBuf):
+        base_row = self.layout.dst_base[op.src.name] * 8
+        for f in range(op.n):
+          a.tt(isa.MOVD2A(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
+      elif op.dst == "srcb" and isinstance(op.src, ir.DstBuf):
+        base_row = self.layout.dst_base[op.src.name] * 8
+        for f in range(op.n):
+          a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
+    elif isinstance(op, ir.Matmul):
+      # Fidelity loop outermost over all bm*bn distinct 8x16 Dst faces (0 Dst stalls when bm*bn >= 6)
+      base_row = self.layout.dst_base[op.dst.name] * 8
+      a.tt(isa.SETRWC(mask=0xF))
+      steps = op.bm * op.bn
+      if steps <= 32:
+        a.tt(isa.REPLAY(start=0, length=steps, execute=1, record=1))
+        for n in range(op.bn):
+          for m in range(op.bm):
+            last_m, last_n = (m + 1 == op.bm), (n + 1 == op.bn)
+            am = 4 if (last_m and last_n) else (3 if last_m else 2)
+            a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
+        for _ in range(op.fid - 1):
+          a.tt(isa.REPLAY(start=0, length=steps, execute=0, record=0))
+      else:
+        for _ in range(op.fid):
+          for n in range(op.bn):
+            for m in range(op.bm):
+              last_m, last_n = (m + 1 == op.bm), (n + 1 == op.bn)
+              am = 4 if (last_m and last_n) else (3 if last_m else 2)
+              a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
+      a.tt(isa.SETRWC(mask=0xF))
+    elif isinstance(op, ir.FpuElw):
+      fn = {"add": isa.ELWADD, "sub": isa.ELWSUB, "mul": isa.ELWMUL}[op.op]
+      bc = {"none": isa.Broadcast.NONE, "row": isa.Broadcast.ROW, "col": isa.Broadcast.COLUMN, "scalar": isa.Broadcast.SCALAR}[op.bcast]
+      base_row = self.layout.dst_base[op.dst.name] * 8
+      a.tt(isa.SETRWC(mask=0xF))
+      for f in range(op.n):
+        a.tt(fn(accumulate=int(op.acc), broadcast=bc, addr_mod=0, dst=base_row + f * 8))
+    else:
+      raise NotImplementedError(f"FpuEmitter cannot emit {op}")
+
+# ---- TRISC2: Packer ----
+
+MOP_CFG_BASE = 0xFFB80000
+
+class PackEmitter:
+  def __init__(self, layout: Layout):
+    self.layout = layout
+    self.st = StateTracker()
+
+  def _ensure_pacr_mop(self, a: RvAsm, n_pacr: int):
+    """Load TRISC2 MOP template 1 once per n_pacr (2x faster than inline PACRs: 34 vs 67.6 cyc/tile)."""
+    if self.st.misc.get("mop_n") == n_pacr: return
+    self.st.misc["mop_n"] = n_pacr
+    nop = int(isa.NOP())
+    p_step, p_last = int(isa.PACR(addr_mod=0, last=0)), int(isa.PACR(addr_mod=1, last=1))
+    words = (1, n_pacr, nop, nop, nop, p_step, nop, p_last, p_last)
+    a.li(T0, fw.PC_BUF + 8); a.emit(isa.lw(rd=T0, rs1=T0, imm=0)); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
+    a.li(T0, MOP_CFG_BASE)
+    for i, w in enumerate(words):
+      a.li(T1, w); a.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * i))
+    a.emit(isa.fence())
+
+  def emit(self, a: RvAsm, op):
+    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
+    p, c = cfg.PACK, cfg.PACK.ctx[0]
+    n_datums = op.datums if isinstance(op.datums, int) else op.n * 128
+    bfp = op.fmt in ("bfp8", "bfp4")
+    self.st.set_cfg(a,
+      c.disable_zero_compress(1), c.out_fmt(FMT_MAP[op.fmt]), c.in_fmt(cfg.DataFormat.FLOAT32),
+      p.read_32b(1), p.lf8_e4m3(int(op.fmt == "e4m3")),
+      p.y_stride(16 * 4), p.z_stride(256 * 4), p.w_stride(1024 * 4),
+      c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16),
+      c.exp_section_size((n_datums + 255) // 256 if bfp else 0),
+      c.l1_acc(int(op.acc)), c.disable_pack_zero_flags(int(op.acc)),
+      p.edge_mask[0](0xFFFF),
+      pre_stall=(isa.Stall.CFG, isa.Wait.PACK0),
+    )
+    m = cfg.PACK_ADDR_MOD
+    self.st.set_thd(a,
+      m[0].ysrc_incr(4), m[0].ydst_incr(4),
+      m[1].ysrc_clear(1), m[1].ydst_clear(1), m[1].zsrc_clear(1),
+    )
+
+    dst_row = self.layout.dst_base[op.src.name] * 8
+    a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=3, value=dst_row // 64))
+    a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=1, value=dst_row % 64))
+    addr_r = _l1_slot_addr(a, op.l1, op.off, self.layout, is_prod=True)
+    _stream_l1_addr(a, addr_r, c.l1_dest_addr.word, gpr=6, wait_cond=isa.Wait.PACK0)
+    a.tt(isa.SETADCXX(counters=isa.Adc.PACK, x_end=15, x_start=0))
+    a.tt(isa.SETADCXY(counters=isa.Adc.PACK, mask=0x9))  # clear ch0_x, ch1_x, ch1_y (keep ch0_y = dst_row % 64)
+    a.tt(isa.SETADCZW(counters=isa.Adc.PACK, mask=0x5))
+    a.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.PACK0))
+    n_pacr = max(1, (n_datums + 63) // 64)
+    if n_pacr >= 2:
+      self._ensure_pacr_mop(a, n_pacr)
+      a.tt(isa.MOP(template=1))
+    else:
+      a.tt(isa.PACR(addr_mod=1, last=1))

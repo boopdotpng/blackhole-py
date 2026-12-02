@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fw
 from device import Device, Signal
 from hcq import ComputeQueue, pack_phys_rect
-from hw import isa
+from compiler import isa
 
 NOP = struct.pack("<I", isa.addi())
 

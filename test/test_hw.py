@@ -9,7 +9,7 @@ import numpy as np
 
 import fw
 from hcq import ComputeQueue
-from hw import isa
+from compiler import isa
 from test.rv import T1, T2, assemble, li
 
 

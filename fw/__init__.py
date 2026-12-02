@@ -6,8 +6,11 @@ HERE = Path(__file__).resolve().parent
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")  # ROLE_* in hw.h
 
 # hw.h is the one copy of the L1 layout and MMIO addresses; its plain numeric #defines become fw.NAME here.
-for _name, _value in re.findall(r"^#define (\w+) +(0x[0-9A-F]+|\d+|\(1u << \d+\))u? *(?://.*)?$", (HERE / "hw.h").read_text(), re.M):
+_hw_h = (HERE / "hw.h").read_text()
+for _name, _value in re.findall(r"^#define (\w+) +(0x[0-9A-F]+|\d+|\(1u << \d+\))u? *(?://.*)?$", _hw_h, re.M):
   globals()[_name] = eval(_value.replace("u", ""), {})
+_dp_m = re.search(r"#define DRAM_PORT_COORDS\b(.*?)\}\}", _hw_h, re.S)
+DRAM_PORT_COORDS: tuple[int, ...] = tuple(int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]+", _dp_m.group(1))) if _dp_m else ()
 
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "blackhole-py-rewrite"
 CFLAGS = [

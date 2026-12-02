@@ -34,6 +34,7 @@
 #define ARG_BYTES        128
 
 #define COLUMN_DONE      0x1C0    // column leader's local arrival counter
+#define DRAM_PORTS       0x1C8    // 8 x 3 x u16 translated DRAM_PORT_COORDS[bank][port], written once at boot
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // code starts at CODE_CACHE_BASE and kernel data starts at CODE_CACHE_END.

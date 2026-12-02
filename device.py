@@ -5,7 +5,7 @@ import numpy as np
 import fw
 from dtype import DType, dtypes
 from hcq import pack_phys_rect
-from hw import isa
+from compiler import isa
 from pci import buffer_address, open_card
 
 TAG_ENABLED_TENSIX_COL = 34
@@ -497,6 +497,7 @@ class Device:
   def _boot_workers(self):
     header = bytearray(fw.WORKER_FW_BASE)
     struct.pack_into("<I", header, 0, isa.jal(imm=fw.WORKER_FW_BASE))
+    struct.pack_into(f"<{len(fw.DRAM_PORT_COORDS)}H", header, fw.DRAM_PORTS, *fw.DRAM_PORT_COORDS)
     payload = bytes(header) + fw.worker_image(self.cols, self.dram_banks)
     self._release_tensix()
     for rect in self.worker_rects: self.card.write(rect, 0, payload)

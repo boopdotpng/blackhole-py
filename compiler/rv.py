@@ -1,0 +1,284 @@
+"""Minimal RV32IM + inline Tensix emitter with linear-scan scalar register allocation and label patching."""
+from __future__ import annotations
+import struct
+from collections.abc import Callable
+import fw
+from . import ir, isa
+from .split import Layout
+
+# Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
+# GP_L1 (x3/gp) pins hot L1 control base (CODE_CACHE_END + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
+ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
+ALLOC_REGS = (8, 9, *range(11, 32))  # 23 allocatable GPRs (s0-s1, a1-a7, s2-s11, t3-t6)
+
+CORE_ADDR = {
+  "x": fw.CORE_X, "y": fw.CORE_Y, "id": fw.CORE_ID,
+  "noc": fw.CORE_NOC, "grid_x": fw.GRID_X, "grid_y": fw.GRID_Y,
+}
+
+_BIN_R = {
+  "add": isa.add, "sub": isa.sub, "mul": isa.mul, "div": isa.div, "rem": isa.rem,
+  "and": isa.and_, "or": isa.or_, "xor": isa.xor, "shl": isa.sll, "shr": isa.srl,
+  "lt": isa.slt,
+}
+
+def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS) -> dict[int, int]:
+  """Linear-scan GPR allocator over a structured op tree (extends loop-invariant uses to loop end)."""
+  pos, first_def, last_use = [0], {}, {}
+  def scan(seq: list, loop_ends: list[int]):
+    for op in seq:
+      p = pos[0]; pos[0] += 1
+      d = getattr(op, "dst", None)
+      if isinstance(d, ir.SVal) and d.id not in first_def: first_def[d.id] = p
+      if isinstance(op, ir.Loop):
+        first_def[op.iv.id] = p
+        for v in (op.start, op.end):
+          if isinstance(v, ir.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
+        start_idx = pos[0]
+        scan(op.body, loop_ends + [start_idx])
+        end_p = pos[0]
+        last_use[op.iv.id] = max(last_use.get(op.iv.id, end_p), end_p)
+        if isinstance(op.end, ir.SVal): last_use[op.end.id] = max(last_use.get(op.end.id, end_p), end_p)
+        # Any value defined before this loop and used inside must stay live until loop exit
+        for sid, u in list(last_use.items()):
+          if first_def.get(sid, end_p) < start_idx and u >= start_idx:
+            last_use[sid] = max(u, end_p)
+      elif isinstance(op, ir.If):
+        last_use[op.cond.id] = max(last_use.get(op.cond.id, p), p)
+        scan(op.then_body, loop_ends)
+        scan(op.else_body, loop_ends)
+      else:
+        for f in getattr(op, "__slots__", ()):
+          if f in ("dst", "iv", "body", "then_body", "else_body"): continue
+          v = getattr(op, f)
+          if isinstance(v, ir.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
+          elif isinstance(v, ir.Rect):
+            for x in (v.x0, v.y0, v.x1, v.y1):
+              if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
+          elif isinstance(v, tuple):
+            for x in v:
+              if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
+  scan(ops, [])
+
+  # Standard linear scan over sorted (start, end, sid) intervals
+  intervals = sorted((s, last_use.get(sid, s), sid) for sid, s in first_def.items())
+  active: list[tuple[int, int]] = []  # (end, reg)
+  free = list(pool)
+  reg_of: dict[int, int] = {}
+  for s, e, sid in intervals:
+    active.sort()
+    while active and active[0][0] < s:
+      _, r = active.pop(0)
+      free.insert(0, r)
+    if not free: raise RuntimeError(f"scalar register pressure exceeded {len(pool)} GPRs")
+    r = free.pop(0)
+    reg_of[sid] = r
+    active.append((e, r))
+  return reg_of
+
+class RvAsm:
+  """Two-pass RV32IM + inline Tensix assembler with pinned GP_L1 / GP_MMIO fast-base addressing."""
+  def __init__(self, regs: dict[int, int] | None = None, gp_l1: int | None = None, gp_mmio: int | None = None):
+    self.words: list[int] = []
+    self.labels: dict[str, int] = {}
+    self.fixups: list[tuple[int, str, Callable[[int], int]]] = []
+    self.regs = regs or {}
+    self.gp_l1, self.gp_mmio = gp_l1, gp_mmio
+    self._lid = 0
+
+  def new_label(self, prefix: str = "L") -> str: self._lid += 1; return f"{prefix}_{self._lid}"
+  def emit(self, w: int): self.words.append(int(w) & 0xFFFFFFFF)
+  def tt(self, w: int): self.words.append(isa.inline(int(w)))
+  def label(self, name: str): self.labels[name] = len(self.words)
+  def j(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=0, imm=off))); self.words.append(0)
+  def branch(self, fn, rs1: int, rs2: int, target: str):
+    self.fixups.append((len(self.words), target, lambda off, f=fn, a=rs1, b=rs2: f(rs1=a, rs2=b, imm=off))); self.words.append(0)
+
+  def li(self, rd: int, val: int):
+    val &= 0xFFFFFFFF
+    if self.gp_l1 is not None and -2048 <= val - self.gp_l1 < 2048:
+      self.emit(isa.addi(rd=rd, rs1=GP_L1, imm=val - self.gp_l1)); return
+    if self.gp_mmio is not None and -2048 <= val - self.gp_mmio < 2048:
+      self.emit(isa.addi(rd=rd, rs1=GP_MMIO, imm=val - self.gp_mmio)); return
+    lo = (val & 0xFFF) - ((val & 0x800) << 1)
+    hi = ((val - lo) >> 12) & 0xFFFFF
+    if hi: self.emit(isa.lui(rd=rd, imm=hi))
+    if lo or not hi: self.emit(isa.addi(rd=rd, rs1=rd if hi else ZERO, imm=lo))
+
+  def base_off(self, addr: int, tmp: int) -> tuple[int, int]:
+    """Resolve constant address to (base_reg, imm12) in 0 extra insns if near 0/GP_L1/GP_MMIO."""
+    if 0 <= addr < 2048: return ZERO, addr
+    if self.gp_l1 is not None and -2048 <= addr - self.gp_l1 < 2048: return GP_L1, addr - self.gp_l1
+    if self.gp_mmio is not None and -2048 <= addr - self.gp_mmio < 2048: return GP_MMIO, addr - self.gp_mmio
+    self.li(tmp, addr)
+    return tmp, 0
+
+  def lw_abs(self, rd: int, addr: int, tmp: int = T0):
+    b, off = self.base_off(addr, tmp); self.emit(isa.lw(rd=rd, rs1=b, imm=off))
+
+  def sw_abs(self, addr: int, rs: int, tmp: int = T0):
+    b, off = self.base_off(addr, tmp); self.emit(isa.sw(rs1=b, rs2=rs, imm=off))
+
+  def reg(self, v: ir.Scalar, tmp: int) -> int:
+    if isinstance(v, ir.SVal): return self.regs[v.id]
+    if v == 0: return ZERO
+    self.li(tmp, v)
+    return tmp
+
+  def addr_reg(self, base: int, off: ir.Scalar, tmp: int) -> int:
+    if isinstance(off, int): self.li(tmp, base + off); return tmp
+    self.li(tmp, base)
+    self.emit(isa.add(rd=tmp, rs1=tmp, rs2=self.regs[off.id]))
+    return tmp
+
+  def finish(self) -> bytes:
+    for idx, target, make in self.fixups:
+      off = (self.labels[target] - idx) * 4
+      self.words[idx] = int(make(off)) & 0xFFFFFFFF
+    return struct.pack(f"<{len(self.words)}I", *self.words)
+
+def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None] | None = None, *,
+              prologue: Callable[[RvAsm], None] | None = None,
+              alloc_regs: tuple[int, ...] = ALLOC_REGS,
+              lower_seq: Callable[[RvAsm, list, int], int] | None = None,
+              mmio_base: int | None = None,
+              on_cf: Callable[[], None] | None = None) -> bytes:
+  """Lower one role's structured op list to RV32IM + inline Tensix machine code."""
+  if not ops: return b""
+  regs = alloc_scalars(ops, alloc_regs)
+  gp_l1 = fw.CODE_CACHE_END + 0x800 if layout.ctrl_end > fw.CODE_CACHE_END else None
+  a = RvAsm(regs)
+  if gp_l1 is not None:
+    a.li(GP_L1, gp_l1)
+    a.gp_l1 = gp_l1
+  if mmio_base is not None:
+    a.li(GP_MMIO, mmio_base)
+    a.gp_mmio = mmio_base
+  if prologue is not None: prologue(a)
+
+  def walk(seq: list):
+    i, n = 0, len(seq)
+    while i < n:
+      if lower_seq is not None and (consumed := lower_seq(a, seq, i)):
+        i += consumed
+        continue
+      op = seq[i]; i += 1
+      if isinstance(op, ir.SImm): a.li(regs[op.dst.id], op.val)
+      elif isinstance(op, ir.SArg): a.emit(isa.lw(rd=regs[op.dst.id], rs1=A0, imm=op.offset))
+      elif isinstance(op, ir.SCore): a.emit(isa.lw(rd=regs[op.dst.id], rs1=ZERO, imm=CORE_ADDR[op.field]))
+      elif isinstance(op, ir.SBin): _emit_sbin(a, op, regs[op.dst.id])
+      elif isinstance(op, ir.SLd):
+        r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
+        a.emit(isa.lw(rd=regs[op.dst.id], rs1=r, imm=0))
+      elif isinstance(op, ir.SSt):
+        r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
+        v = a.reg(op.val, T1)
+        a.emit(isa.sw(rs1=r, rs2=v, imm=0))
+      elif isinstance(op, ir.Loop):
+        if on_cf is not None: on_cf()
+        iv = regs[op.iv.id]
+        if isinstance(op.start, int): a.li(iv, op.start)
+        else: a.emit(isa.addi(rd=iv, rs1=regs[op.start.id], imm=0))
+        l_top, l_end = a.new_label("loop"), a.new_label("lend")
+        a.label(l_top)
+        end_r = a.reg(op.end, T0)
+        if op.step > 0: a.branch(isa.bge, iv, end_r, l_end)
+        else: a.branch(isa.bge, end_r, iv, l_end)
+        walk(op.body)
+        if -2048 <= op.step < 2048: a.emit(isa.addi(rd=iv, rs1=iv, imm=op.step))
+        else: a.li(T0, op.step); a.emit(isa.add(rd=iv, rs1=iv, rs2=T0))
+        a.j(l_top)
+        a.label(l_end)
+        if on_cf is not None: on_cf()
+      elif isinstance(op, ir.If):
+        if on_cf is not None: on_cf()
+        l_else, l_end = a.new_label("else"), a.new_label("endif")
+        a.branch(isa.beq, regs[op.cond.id], ZERO, l_else if op.else_body else l_end)
+        walk(op.then_body)
+        if op.else_body:
+          a.j(l_end)
+          a.label(l_else)
+          if on_cf is not None: on_cf()
+          walk(op.else_body)
+        a.label(l_end)
+        if on_cf is not None: on_cf()
+      elif isinstance(op, ir.SyncSet):
+        r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)
+        v = a.reg(op.val, T1)
+        a.emit(isa.fence())
+        a.emit(isa.sw(rs1=r, rs2=v, imm=0))
+        a.emit(isa.fence())
+      elif isinstance(op, ir.Wait):
+        _emit_wait(a, op, layout)
+      elif isinstance(op, ir.CbOp):
+        _emit_cb(a, op, layout)
+      elif lower_op is not None:
+        lower_op(a, op)
+      else:
+        raise NotImplementedError(f"no emitter for {op}")
+
+  walk(ops)
+  return a.finish()
+
+def _sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, tmp: int) -> int:
+  base = layout.sf_addr[flag.name]
+  if isinstance(idx, int): a.li(rd, base + idx * 16)
+  else:
+    a.emit(isa.slli(rd=rd, rs1=a.regs[idx.id], shamt=4))
+    a.li(tmp, base); a.emit(isa.add(rd=rd, rs1=rd, rs2=tmp))
+  return rd
+
+def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int):
+  ra, rb = a.reg(op.a, T0), a.reg(op.b, T1)
+  if op.op in _BIN_R: a.emit(_BIN_R[op.op](rd=rd, rs1=ra, rs2=rb))
+  elif op.op == "eq": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltiu(rd=rd, rs1=rd, imm=1))
+  elif op.op == "ne": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltu(rd=rd, rs1=ZERO, rs2=rd))
+  elif op.op == "gt": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra))
+  elif op.op == "le": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
+  elif op.op == "ge": a.emit(isa.slt(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
+  else: raise ValueError(f"unknown scalar op {op.op}")
+
+def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
+  r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)
+  l_spin = a.new_label("wait")
+  a.label(l_spin)
+  a.emit(isa.lw(rd=T1, rs1=r, imm=0))
+  v = a.reg(op.val, T2)
+  if op.mode == "eq": a.branch(isa.bne, T1, v, l_spin)
+  else: a.branch(isa.blt, T1, v, l_spin)
+  a.emit(isa.fence())
+  if op.mode == "dec":
+    a.emit(isa.sub(rd=T1, rs1=T1, rs2=v))
+    a.emit(isa.sw(rs1=r, rs2=T1, imm=0))
+    a.emit(isa.fence())
+
+def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
+  """Monotonic L1 ring counter handoff: prod at cb_addr+0, cons at cb_addr+16 (1-insn lw/sw via GP_L1)."""
+  addr = layout.cb_addr[op.buf.name]
+  if op.kind == "reserve":
+    l_spin = a.new_label("cb_res")
+    a.label(l_spin)
+    a.lw_abs(T1, addr, T0)             # prod
+    a.lw_abs(T2, addr + 16, T0)        # cons
+    a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
+    a.li(T2, op.buf.depth)
+    a.branch(isa.bge, T1, T2, l_spin)
+  elif op.kind == "push":
+    a.emit(isa.fence())
+    a.lw_abs(T1, addr, T0)
+    a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
+    a.sw_abs(addr, T1, T0)
+    a.emit(isa.fence())
+  elif op.kind == "wait":
+    l_spin = a.new_label("cb_wait")
+    a.label(l_spin)
+    a.lw_abs(T1, addr, T0)             # prod
+    a.lw_abs(T2, addr + 16, T0)        # cons
+    a.branch(isa.beq, T1, T2, l_spin)
+    a.emit(isa.fence())
+  elif op.kind == "pop":
+    a.emit(isa.fence())
+    a.lw_abs(T1, addr + 16, T0)
+    a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
+    a.sw_abs(addr + 16, T1, T0)
+    a.emit(isa.fence())
