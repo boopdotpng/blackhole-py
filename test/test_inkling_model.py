@@ -351,8 +351,7 @@ class TestInklingModelKernels(unittest.TestCase):
     qs = rng.uniform(0.5, 2.0, ink.H * ink.HD).astype(np.float32)
     rs = rng.uniform(0.5, 2.0, ink.H * 16).astype(np.float32)
     tau_vec = np.linspace(1.0, 1.4, 32, dtype=np.float32)
-    htau = dev.zeros((1, 1024), dtypes.fp32, host=True)
-    htau.numpy()[:] = til(np.repeat(tau_vec[:, None], 32, 1))[:, 0]
+    dtau = dev.array(til(np.repeat(tau_vec[:, None], 32, 1))[:, 0], dtypes.fp32)
     bq, br, bqp = dev.zeros((96, 1024), dtypes.bf16), dev.zeros((12, 1024), dtypes.bf16), dev.zeros((205, 1024), dtypes.bf16)
     kq = dev.compile(ink.k_q_headnorm, grid=(w,), k0=wq_lay["K"], n=wq_lay["N"], group=8, pitch=wq_lay["pitch"],
                      w_dtype=dtypes.bf16, workers=w, ksplit=2, fid=ink.FID_BF16)
@@ -360,7 +359,7 @@ class TestInklingModelKernels(unittest.TestCase):
       kq(x0=dev.array(til(ink.f32_to_bf16(x)), dtypes.bf16), weights=dev.array(wq_img.view(np.uint8), dtypes.u8),
          q_scale=dev.array(ink.bcast_vec_to_tiles(qs, dtypes.bf16), dtypes.bf16),
          r_scale=dev.array(ink.bcast_vec_to_tiles(rs, dtypes.bf16), dtypes.bf16),
-         q_out=bq, rv_out=br, qp_out=bqp, tau=htau, use_tau=use_tau).wait(5)
+         q_out=bq, rv_out=br, qp_out=bqp, tau=dtau, use_tau=use_tau).wait(5)
       ref = x @ bf(wq).T
       scale_t = tau_vec[:, None] if use_tau else 1.0
       want_q = l2clip_np((bf(ref[:, :3072]) * bf(qs)).reshape(32, 24, 128), ink.Q_CLIP).reshape(32, -1) / math.sqrt(128) * scale_t

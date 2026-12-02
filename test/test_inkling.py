@@ -84,6 +84,8 @@ class TestInklingKernels(unittest.TestCase):
     bo = dev.zeros((1, ink.DT, 1024), dtypes.bf16)
     htab = dev.zeros((32, 16), dtypes.u32, host=True)
     dtab = dev.zeros((32, 16), dtypes.u32)
+    htau = dev.zeros((1, 1024), dtypes.fp32, host=True)
+    dtau = dev.zeros((1, 1024), dtypes.fp32)
     t = htab.numpy()
     active_rows = [0, 1, 5, 15, 16, 31]
     toks = [3, 17, 42, 0, 63, 7]
@@ -91,7 +93,7 @@ class TestInklingKernels(unittest.TestCase):
       t[r, :4] = (r, 1, 0, tok)
 
     k_emb = dev.compile(ink.k_embedding, grid=(ink.DT,), panels=1, workers=ink.DT)
-    k_emb(weights=bw, output=bo, host_table=htab, table=dtab).wait(5)
+    k_emb(weights=bw, output=bo, host_table=htab, table=dtab, host_tau=htau, tau=dtau, use_tau=0).wait(5)
 
     got_emb = ink.bf16_to_f32(ink.untilize_panels(bo.numpy(), 1, ink.DT))
     ref_emb = np.zeros((32, ink.D), dtype=np.float32)

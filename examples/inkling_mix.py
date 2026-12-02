@@ -27,13 +27,18 @@ def mix_nstat(nb, nq, gram):
   return nv + (nv * (nv - 1) // 2 if gram else 0) + nq * nv
 
 
-def read_vectors(blocks, cur, lx, *, nb, b0, panels, p, pi, c, cur_dtype=dtypes.fp32, max_nv=None):
+def read_vectors(blocks, cur, lx, *, nb, b0, panels, p, pi, c, cur_dtype=dtypes.fp32, max_nv=None, batch=True):
   stride = (nb + 1) if max_nv is None else max_nv
   base = pi * stride * 4096
-  for j in indices(nb):
-    bh.dma_read(lx, blocks, 4096, l1_off=base + j * 4096, ext_off=(((b0 + j) * panels + p) * DT + c) * 4096)
   size = TILE_BYTES[cur_dtype]
-  bh.dma_read(lx, cur, size, l1_off=base + nb * 4096, ext_off=(p * DT + c) * size)
+  def _issue():
+    for j in indices(nb):
+      bh.dma_read(lx, blocks, 4096, l1_off=base + j * 4096, ext_off=(((b0 + j) * panels + p) * DT + c) * 4096)
+    bh.dma_read(lx, cur, size, l1_off=base + nb * 4096, ext_off=(p * DT + c) * size)
+  if batch:
+    with bh.dma_batch(): _issue()
+  else:
+    _issue()
 
 
 def _vectors(lx, nb, pi, cur_dtype, stride):
@@ -74,47 +79,40 @@ def bh_range(start, stop):
     yield i
 
 
-def mix_apply(lx, lst, lrk, lc, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True, max_nv=None, emit):
+def mix_apply(lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True, max_nv=None, emit):
+  """Packed-tile softmax + Gram norm in Dst: 1 rsqrt, 1 exp/query, 0 L1 spills for lrk/logits/exps/lc."""
   nv = nb + 1
   stride = nv if max_nv is None else max_nv
   each, load = _vectors(lx, nb, pi, cur_dtype, stride)
-  def tile(buf, i):
-    return bh.load(buf, dtypes.fp32, faces=8, off=i * 4096)
-  # Each phase writes a full array that the next phase reads across iterations.
-  logits, exps = bh.l1(stride * 4096), bh.l1(stride * 4096)
-  P = tile(lst, pi)
-  for j in indices(nv):
-    bh.store(lrk, bh.rsqrt(bh.col_bcast(P, j) * (1.0 / D) + EPS), dtypes.fp32, off=j * 4096)
+  P = bh.load(lst, dtypes.fp32, faces=8, off=pi * 4096)
+  # Columns 0..nv-1 of RK hold rsqrt(||x_j||^2 / D + EPS) in one tile op.
+  RK = bh.rsqrt(bh.maximum(P, 0.0) * (1.0 / D) + EPS)
   pair_end = nv + (((nv * (nv - 1)) >> 1) if gram else 0)
+  inv_sqrt_d = 1.0 / math.sqrt(D)
   for q in indices(nq):
-    m = bh.vimm(float('-inf'), 8)
+    # Pack <query_q, x_j> into columns 0..nv-1 of V, then compute all nv softmax coeffs in one packed tile C.
+    V = bh.zeros(8)
     for j in indices(nv):
-      v = bh.col_bcast(P, pair_end + q * nv + j) * tile(lrk, j) * (1.0 / math.sqrt(D))
-      bh.store(logits, v, dtypes.fp32, off=j * 4096)
-      bh.maximum(m, v, out=m)
-    total = bh.zeros(8)
-    for j in indices(nv):
-      v = bh.exp(tile(logits, j) - m)
-      bh.store(exps, v, dtypes.fp32, off=j * 4096)
-      total += v
-    inv = bh.rcp(total)
-    out = bh.zeros(8)
-    for j in each(nv):
-      coeff = tile(exps, j) * inv * tile(lrk, j)
-      if gram: bh.store(lc, coeff, dtypes.fp32, off=j * 4096)
-      out += load(j) * coeff
-    normed = None
+      bh.col_insert(V, bh.col_bcast(P, pair_end + q * nv + j), j)
+    V = V * RK * inv_sqrt_d
+    bh.col_mask(V, bh.Cmp.GE, nv, -1e9)
+    E = bh.exp(V - bh.tile_max(V))
+    bh.col_mask(E, bh.Cmp.GE, nv, 0.0)
+    C = E * bh.rcp(bh.tile_sum(E)) * RK
+    inv_norm = None
     if gram:
-      n2 = bh.zeros(8)
-      for j in indices(nv):
-        cj = tile(lc, j)
-        n2 += cj * cj * bh.col_bcast(P, j)
+      # Diagonal sum_j c_j^2 <x_j,x_j> in one tile_sum (cols >= nv of C are 0.0), plus off-diagonals.
+      n2 = bh.tile_sum(C * C * P)
       for j in indices(nv - 1):
-        cj = tile(lc, j)
+        cj = bh.col_bcast(C, j)
         with bh.loop(j + 1, nv) as t:
           pair = nv + ((j * (2 * nv - j - 1)) >> 1) + t - j - 1
-          n2 += cj * tile(lc, t) * bh.col_bcast(P, pair) * 2.0
-      normed = out * bh.rsqrt(n2 * (1.0 / D) + EPS)
+          n2 += cj * bh.col_bcast(C, t) * bh.col_bcast(P, pair) * 2.0
+      inv_norm = bh.rsqrt(n2 * (1.0 / D) + EPS)
+    out = bh.zeros(8)
+    for j in each(nv):
+      out += load(j) * bh.col_bcast(C, j)
+    normed = out * inv_norm if gram else None
     emit(q, out, normed)
 
 

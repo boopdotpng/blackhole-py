@@ -235,7 +235,8 @@ class UnpackEmitter:
 # ---- TRISC1: FPU ----
 
 class FpuEmitter:
-  def __init__(self, layout: Layout):
+  def __init__(self, layout: Layout, rows: int = 32):
+    self.rows = rows
     self.layout = layout
     self.st = StateTracker()
 
@@ -264,6 +265,13 @@ class FpuEmitter:
 
   def _set_tile32_addrmods(self, a: RvAsm, xpose_a: bool):
     k_step, col_step = (32, 16) if xpose_a else (16, 32)
+    if self.rows == 4:
+      # One 8-row MVMUL covers the live prefix. Visit both column faces for K0, then both for K1.
+      self.st.set_thd(a, cfg.THREAD.dst_offset(0),
+        *self._am(1, srca_incr=k_step, dst_incr=16),
+        *self._am(2, srca_cr=1, srca_incr=col_step, srcb_incr=16, dst_clear=1),
+        *self._am(5, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1))
+      return
     self.st.set_thd(a,
       cfg.THREAD.dst_offset(0),
       *self._am(1, srca_incr=k_step, srcb_cr=1, dst_incr=8),
@@ -363,15 +371,16 @@ class FpuEmitter:
       self._set_tile32_addrmods(a, op.xpose_a)
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
+      sequence = (1, 2, 1, 5) if self.rows == 4 else (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5)
       if self.st.misc.get("mm_replay") == (base_row, op.xpose_a):
         for _ in range(op.fid):
-          a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
+          a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
       else:
-        a.tt(isa.REPLAY(start=0, length=16, execute=1, record=1))
-        for am in (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5):
+        a.tt(isa.REPLAY(start=0, length=len(sequence), execute=1, record=1))
+        for am in sequence:
           a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
         for _ in range(op.fid - 1):
-          a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
+          a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
         self.st.misc["mm_replay"] = (base_row, op.xpose_a)
       a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):

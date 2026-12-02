@@ -175,7 +175,7 @@ class InklingTP:
     self.BLOCK_BYTES = m.BLOCK_BYTES * TP   # combined full-attention KV bytes per 32-token block across both ranks
     self.kv_base = _MirrorKVBase(self.ranks)
     self.t_wait = 0.0
-    self.graphs: dict[tuple[bool, bool], bh.MultiGraph] = {}          # (prompt, tau) -> MultiGraph
+    self.graphs: dict[tuple[bool, bool, int], bh.MultiGraph] = {}          # (prompt, tau, tile_rows) -> MultiGraph
     self.prefill_graphs: dict[tuple[bool, bool], bh.MultiGraph] = {}  # (with_head, tau) -> MultiGraph
 
   def close(self):
@@ -192,14 +192,15 @@ class InklingTP:
   def profile(self, v: bool):
     for m in self.ranks: m.profile = v
 
-  def _ensure_graph(self, prompt: bool, tau: bool) -> bh.MultiGraph:
-    g = self.graphs.get((prompt, tau))
+  def _ensure_graph(self, prompt: bool, tau: bool, tile_rows: int) -> bh.MultiGraph:
+    key = (prompt, tau, tile_rows)
+    g = self.graphs.get(key)
     if g is None:
       with bh.MultiGraph(self.devs, profile=self.profile) as g:
         for r, rk in enumerate(self.ranks):
           rk.tau_on = tau
-          with g.rank(r): rk.enqueue(prompt)
-      self.graphs[prompt, tau] = g
+          with g.rank(r): rk.enqueue(prompt, tile_rows)
+      self.graphs[key] = g
     return g
 
   def _ensure_prefill_graph(self, with_head: bool, tau: bool) -> bh.MultiGraph:
@@ -231,7 +232,7 @@ class InklingTP:
   def forward(self, rows: list[tuple[int, int, int]], *, prompt: bool, logits: bool = False) -> np.ndarray:
     self._fence_all(30.0)
     tau = [rk.prepare_step(rows, prompt=prompt) for rk in self.ranks][0]
-    g = self._ensure_graph(prompt, tau)
+    g = self._ensure_graph(prompt, tau, ink.decode_tile_rows(prompt, len(rows)))
     t0 = time.monotonic()
     g(timeout=30.0).wait(30.0)
     self.t_wait += time.monotonic() - t0

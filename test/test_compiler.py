@@ -218,6 +218,30 @@ class TestCompiler(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("BH_HW") == "1", "set BH_HW=1 to run on Blackhole silicon")
 class TestCompilerHardware(unittest.TestCase):
+  def test_four_live_rows_match_full_tile(self):
+    def project(a: DRAM, b: DRAM, out: DRAM, col: U32, *, transposed: bool):
+      la, lb, y = bh.l1(2048), bh.l1(2048), bh.l1(4096)
+      bh.dma_read(la, a, 2048)
+      bh.dma_read(lb, b, 2048)
+      acc = bh.zeros(8)
+      bh.mvmul_tile(acc, a=(la, 0, dtypes.bf16), b=(lb, 0, dtypes.bf16), fid=4, xpose_a=transposed)
+      v = bh.sigmoid(acc) * bh.col_bcast(acc, col)
+      bh.col_mask(v, bh.Cmp.GE, col, 0.0)
+      bh.store(y, v + bh.tile_sum(v), dtypes.fp32)
+      bh.dma_write(out, y, 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    self.addCleanup(dev.close)
+    rng = np.random.default_rng(19)
+    a, b = [dev.array(to_bf16(rng.normal(size=1024).astype(np.float32)), dtypes.bf16) for _ in range(2)]
+    out = dev.empty(1024, dtypes.fp32)
+    for transposed in (False, True):
+      live = []
+      for rows in (32, 4):
+        dev.compile(project, grid=(1,), tile_rows=rows, transposed=transposed)(a, b, out, 23).wait(5)
+        live.append(out.numpy().reshape(2, 2, 16, 16)[0, :, :4].copy())
+      np.testing.assert_array_equal(*live)
+
   def test_hw_scalar_core_id_and_loop(self):
     def hw_scalar(n: U32):
       out = bh.l1(64, at=bh.Device.kernel_data_base + 0x4000)

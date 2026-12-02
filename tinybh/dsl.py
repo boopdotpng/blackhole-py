@@ -110,6 +110,10 @@ def dma_batch(noc: int = 0):
   """Batch multiple independent dma_read()s asynchronously on one NoC TID and wait once on exit (auto-syncs non-grid CBs)."""
   return _k().dma_batch(noc=noc)
 
+def alloc_tids(n: int, *, noc: int = 0) -> int:
+  """Reserve `n` consecutive async DMA transaction IDs on `noc` (0: BRISC, 1: NCRISC)."""
+  return _k().alloc_tids(n, noc=noc)
+
 def dma_read(l1_buf: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
              tid: Scalar | None = None):
   """Read nbytes into L1. Synchronous by default; with tid (a NoC transaction id in 3..15, may be runtime) the read is
@@ -256,7 +260,7 @@ def _grid_rects(x0: int, x1: int, rows: int, last_x: int, last_rows: int) -> lis
 
 def mcast_all(buf: L1Buf, nbytes: int, *, workers: int, rows: int = 10, noc: int = 0,
               wait_roles: tuple[ir.Role | None, ...] | None = None) -> SFlag | None:
-  """One-shot 2D multicast from core 0 to all `workers` cores (handles irregular last column and DRAM gap).
+  """One-shot 2D multicast from core 0 to all `workers` cores (handles irregular last column, DRAM gap, and >16 KiB).
   By default every role waits on the flag so scalar loads (`sld`) and unpacks (`load`) on any RISC see the broadcast."""
   if not buf.grid: raise ValueError("mcast_all requires a grid=True L1 buffer")
   if workers <= 1: return None
@@ -265,12 +269,16 @@ def mcast_all(buf: L1Buf, nbytes: int, *, workers: int, rows: int = 10, noc: int
   n_cols = (workers + rows - 1) // rows
   last_rows = workers % rows or rows
   rects = _grid_rects(0, n_cols - 1, rows, n_cols - 1, last_rows)
+  nch = (nbytes + 16383) // 16384
   with if_(core.id.eq(0)):
-    for r in rects:
-      dma_mcast(buf, buf, r, nbytes, sf, 1, noc=noc, include_self=False)
-    sync_set(sf, 1, role=role)
+    for ci in range(nch):
+      off = ci * 16384
+      sz = builtins.min(16384, nbytes - off)
+      for r in rects:
+        dma_mcast(buf, buf, r, sz, sf, ci + 1, noc=noc, off=off, include_self=False)
+    sync_set(sf, nch, role=role)
   for wr in (wait_roles if wait_roles is not None else (None,)):
-    wait(sf, 1, role=wr)
+    wait(sf, nch, role=wr)
   return sf
 
 class GridBcast:
@@ -406,11 +414,13 @@ def mcast_ring(slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, S
                rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0, workers: int | None = None) -> McastRing:
   return McastRing(slot_bytes, total, issue, rows=rows, depth=depth, ahead=ahead, noc=noc, workers=workers)
 
-def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, epoch: Scalar = 1) -> None:
-  """In-place 2D binary-tree FP32 tile all-reduce (sum) across a gx x gy rectangular worker grid.
+def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, epoch: Scalar = 1,
+                   broadcast: bool = True) -> None:
+  """In-place 2D FP32 tile all-reduce (sum) across a gx x gy rectangular worker grid.
   `buf` must be a `grid=True` L1Buf of at least `ntiles * 4096` bytes already packed by TRISC2 on each worker.
   Pass monotonically increasing `epoch = p + 1` (1, 2, ...) when invoking inside a runtime loop.
-  On return, every worker's `buf[0 : ntiles*4096]` holds the global sum, synchronized for TRISC0 unpack."""
+  With `broadcast=True` (default), every worker's `buf[0 : ntiles*4096]` holds the global sum; with
+  `broadcast=False`, only core (0, 0) holds the global sum (skips the final multicast)."""
   if not buf.grid: raise ValueError("all_reduce_sum requires a grid=True L1 buffer")
   if ntiles < 1 or buf.nbytes < ntiles * 4096: raise ValueError(f"all_reduce_sum buf too small for {ntiles} FP32 tiles")
   if gx < 1 or gy < 1: raise ValueError(f"invalid all_reduce_sum grid ({gx}, {gy})")
@@ -421,53 +431,94 @@ def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, e
   if gx == 1 and gy == 1: return
   wait(sf_init, epoch, role=role)
 
-  y_steps, x_steps = (gy - 1).bit_length(), (gx - 1).bit_length()
-  nsteps = y_steps + x_steps
-
-  peer = l1(ntiles * 4096, grid=True)
-  sf_rx = sflag(nsteps, grid=True)
-  sf_rdy = sflag(nsteps, grid=True)
-  sf_step = sflag(nsteps, grid=True)
-  sf_bc = sflag(grid=True)
   nbytes = ntiles * 4096
-
-  def reduce_axis(extent: int, steps: int, along_y: bool):
-    if not steps: return
-    coord = core.y if along_y else core.x
-    with loop(0, steps) as i:
-      stride = imm(1) << i
-      step = i if along_y else y_steps + i
-      active = (coord & (stride - 1)).eq(0)
-      if not along_y: active = active & core.y.eq(0)
-      with if_(active & (coord & stride).ne(0)):
-        wait(sf_rdy, epoch, idx=step, role=role)
-        parent = (core.x, coord - stride) if along_y else (coord - stride, 0)
-        dma_put(peer, buf, parent, nbytes, flag=sf_rx, idx=step, noc=noc)
-      with if_(active & (coord & stride).eq(0) & (coord + stride).lt(extent)):
-        child = (core.x, coord + stride) if along_y else (coord + stride, 0)
-        sync_add(sf_rdy, 1, idx=step, remote=child, noc=noc)
-        wait(sf_rx, epoch, idx=step, role="trisc0")
+  # FP32 tile rows 0..3 end at byte 1280 of the second horizontal face.
+  # Keep normal tile strides for every unpack and send through the last live word.
+  transfer_bytes = nbytes - (4096 - 1280) if _k().tile_rows == 4 else nbytes
+  use_fanin = (broadcast or not isinstance(epoch, SVal)) and (gx + gy - 2) * nbytes <= 384 * 1024
+  if use_fanin:
+    # 2-level direct fan-in: all y>0 -> (x, 0) in parallel, then all x>0 -> (0, 0) in parallel (2 hops vs 7 tree levels).
+    if gy > 1:
+      peer_y = l1((gy - 1) * nbytes, grid=True)
+      sf_rx_y, sf_step_y = sflag(grid=True), sflag(grid=True)
+      with if_(core.y.gt(0)):
+        dma_put(peer_y, buf, (core.x, 0), transfer_bytes, flag=sf_rx_y, dst_off=(core.y - 1) * nbytes, noc=noc)
+      with if_(core.y.eq(0)):
+        wait(sf_rx_y, epoch * (gy - 1), role="trisc0")
         with loop(0, ntiles) as t:
           off = t * 4096
-          store(buf, load(buf, dtypes.fp32, faces=8, off=off) + load(peer, dtypes.fp32, faces=8, off=off), dtypes.fp32, off=off)
-        sync_set(sf_step, epoch, idx=step, role="trisc2")
-        wait(sf_step, epoch, idx=step, role=role)
-        wait(sf_step, epoch, idx=step, role="trisc0")
+          acc = load(buf, dtypes.fp32, faces=8, off=off)
+          with loop(0, gy - 1) as k:
+            acc += load(peer_y, dtypes.fp32, faces=8, off=k * nbytes + off)
+          store(buf, acc, dtypes.fp32, off=off)
+        sync_set(sf_step_y, epoch, role="trisc2")
+        wait(sf_step_y, epoch, role=role)
+        wait(sf_step_y, epoch, role="trisc0")
+    if gx > 1:
+      peer_x = l1((gx - 1) * nbytes, grid=True)
+      sf_rx_x, sf_step_x = sflag(grid=True), sflag(grid=True)
+      with if_(core.y.eq(0) & core.x.gt(0)):
+        dma_put(peer_x, buf, (0, 0), transfer_bytes, flag=sf_rx_x, dst_off=(core.x - 1) * nbytes, noc=noc)
+      with if_(core.y.eq(0) & core.x.eq(0)):
+        wait(sf_rx_x, epoch * (gx - 1), role="trisc0")
+        with loop(0, ntiles) as t:
+          off = t * 4096
+          acc = load(buf, dtypes.fp32, faces=8, off=off)
+          with loop(0, gx - 1) as k:
+            acc += load(peer_x, dtypes.fp32, faces=8, off=k * nbytes + off)
+          store(buf, acc, dtypes.fp32, off=off)
+        sync_set(sf_step_x, epoch, role="trisc2")
+        wait(sf_step_x, epoch, role=role)
+        wait(sf_step_x, epoch, role="trisc0")
+  else:
+    y_steps, x_steps = (gy - 1).bit_length(), (gx - 1).bit_length()
+    nsteps = y_steps + x_steps
+    peer = l1(nbytes, grid=True)
+    sf_rx = sflag(nsteps, grid=True)
+    sf_rdy = sflag(nsteps, grid=True)
+    sf_step = sflag(nsteps, grid=True)
 
-  reduce_axis(gy, y_steps, True)
-  reduce_axis(gx, x_steps, False)
+    def reduce_axis(extent: int, steps: int, along_y: bool):
+      if not steps: return
+      coord = core.y if along_y else core.x
+      with loop(0, steps) as i:
+        stride = imm(1) << i
+        step = i if along_y else y_steps + i
+        active = (coord & (stride - 1)).eq(0)
+        if not along_y: active = active & core.y.eq(0)
+        with if_(active & (coord & stride).ne(0)):
+          wait(sf_rdy, epoch, idx=step, role=role)
+          parent = (core.x, coord - stride) if along_y else (coord - stride, 0)
+          dma_put(peer, buf, parent, transfer_bytes, flag=sf_rx, idx=step, noc=noc)
+        with if_(active & (coord & stride).eq(0) & (coord + stride).lt(extent)):
+          child = (core.x, coord + stride) if along_y else (coord + stride, 0)
+          sync_add(sf_rdy, 1, idx=step, remote=child, noc=noc)
+          wait(sf_rx, epoch, idx=step, role="trisc0")
+          with loop(0, ntiles) as t:
+            off = t * 4096
+            store(buf, load(buf, dtypes.fp32, faces=8, off=off) + load(peer, dtypes.fp32, faces=8, off=off), dtypes.fp32, off=off)
+          sync_set(sf_step, epoch, idx=step, role="trisc2")
+          wait(sf_step, epoch, idx=step, role=role)
+          wait(sf_step, epoch, idx=step, role="trisc0")
+
+    reduce_axis(gy, y_steps, True)
+    reduce_axis(gx, x_steps, False)
+
+  if not broadcast: return
 
   # Broadcast global sum from (0, 0) to all gx x gy workers (split across physical DRAM columns between x=6 and x=7)
-  nch = (ntiles + 3) // 4
+  sf_bc = sflag(grid=True)
+  full_chunks, tail = divmod(transfer_bytes, 16384)
+  nch = full_chunks + bool(tail)
   rects = [Rect(0, 0, builtins.min(gx - 1, 6), gy - 1)]
   if gx > 7: rects.append(Rect(7, 0, gx - 1, gy - 1))
-  def broadcast(chunk, size):
+  def broadcast_chunk(chunk, size):
     for rect in rects:
       dma_mcast(buf, buf, rect, size, sf_bc, (epoch - 1) * nch + chunk + 1, noc=noc, include_self=False, off=chunk * 16384)
   with if_(core.x.eq(0) & core.y.eq(0)):
-    if ntiles >= 4:
-      with loop(0, ntiles // 4) as ci: broadcast(ci, 16384)
-    if ntiles % 4: broadcast(ntiles // 4, ntiles % 4 * 4096)
+    if full_chunks:
+      with loop(0, full_chunks) as ci: broadcast_chunk(ci, 16384)
+    if tail: broadcast_chunk(full_chunks, tail)
     sync_set(sf_bc, epoch * nch, role=role)
   wait(sf_bc, epoch * nch, role=role)
   wait(sf_bc, epoch * nch, role="trisc0")
@@ -641,15 +692,21 @@ def _resolve_spec(ann: Any) -> _ParamSpec | None:
   if ann is U32: return _ParamSpec(Space.ARG, dtypes.u32)
   return None
 
-def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None, **consts: Any) -> Kernel:
+def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None,
+          tile_rows: int = 32, **consts: Any) -> Kernel:
   """Trace a plain Python kernel function into an IR Kernel (zero AST parsing).
-  Annotated DRAM/Host/U32 parameters become kernel args; keyword constants specialize the kernel."""
+  Annotated DRAM/Host/U32 parameters become kernel args; keyword constants specialize the kernel.
+  tile_rows=4 allows row-local operations and tile matmuls to leave rows 4..31 undefined.
+  Use it only when subsequent consumers depend exclusively on the leading rows."""
   sig = inspect.signature(fn)
   try: hints = get_type_hints(fn)
   except Exception: hints = fn.__annotations__
 
   fn_name = getattr(fn, "__name__", "kernel")
   k = Kernel(name or fn_name, grid)
+  # Row-local vector ops and tile matmuls may skip padding when only the leading rows are consumed.
+  if tile_rows not in (4, 32): raise ValueError("tile_rows must be 4 or 32")
+  k.tile_rows = tile_rows
   tok = _ACTIVE_KERNEL.set(k)
   try:
     call_args: list[Any] = []

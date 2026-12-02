@@ -3,7 +3,7 @@ from . import compiler, fw
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Space, SrcReg, VecBin, VecUnary, WaitMode)
 from .device import Buffer, CopyEvent, Device, Event, MultiCopyEvent, MultiEvent, PinnedMemory, SharedPinnedMemory, Signal, dram, dram_bank
-from .dsl import (DRAM, ColumnBcast, CompiledKernel, GridBcast, Host, McastRing, PrefetchRing, U32, all_reduce_sum, bcast,
+from .dsl import (DRAM, ColumnBcast, CompiledKernel, GridBcast, Host, McastRing, PrefetchRing, U32, all_reduce_sum, alloc_tids, bcast,
                   build_kernel, cast_f32, col_bcast, col_insert, col_mask, column_bcast, core, dma_batch, dma_mcast, dma_put, dma_read, dma_wait,
                   dma_write, dst, dst_scope, else_, exp, face_sum, for_units, fpu_elw, grid_bcast, if_, imm, l1, l1_copy, l1_zero, load, load_srca,
                   load_srcb, loop, mad, maximum, mcast_all, mcast_ring, minimum, mov, mvmul, mvmul_tile, neg, prefetch_ring, rcp,
@@ -19,7 +19,7 @@ __all__ = [
   "Axis", "Broadcast", "BufVar", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "CompiledKernel", "ComputeQueue", "CopyEvent", "MultiCopyEvent", "MultiEvent", "MultiGraph", "PinnedMemory", "SharedPinnedMemory",
   "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "Link", "McastRing",
   "Param", "PrefetchRing", "ProfileEvent", "Profiler", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
-  "SymInt", "U32", "Variable", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "bcast", "build_kernel",
+  "SymInt", "U32", "Variable", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "alloc_tids", "bcast", "build_kernel",
   "cast_f32", "col_bcast", "col_insert", "col_mask", "column_bcast", "connect", "core", "dma_batch", "dma_mcast", "dma_put", "dma_read", "dma_wait", "dma_write", "dram",
   "dram_bank", "dst", "dst_scope", "dtypes", "else_", "exp", "face_sum", "for_units", "fpu_elw", "fw", "grid_bcast", "if_", "imm",
   "l1", "l1_copy", "l1_zero", "load", "load_srca", "load_srcb", "loop", "mad", "max", "maximum", "mcast_all", "mcast_ring", "minimum", "mov", "mvmul",

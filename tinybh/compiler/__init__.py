@@ -52,8 +52,8 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
 
   # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
   if sp.streams["trisc1"]:
-    fpu = tensix.FpuEmitter(lay)
-    ve = sfpu.SfpuEmitter(lay)
+    fpu = tensix.FpuEmitter(lay, k.tile_rows)
+    ve = sfpu.SfpuEmitter(lay, k.tile_rows)
     def _t1_seq(a, seq, i) -> int:
       if not isinstance(seq[i], sfpu.FUSABLE_SFPU): return 0
       n, j = seq[i].n, i + 1
