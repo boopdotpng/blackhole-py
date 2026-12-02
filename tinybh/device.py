@@ -39,9 +39,13 @@ class Signal:
   @property
   def value(self) -> int: return struct.unpack_from("<Q", self.mem, self.offset)[0]
   def wait(self, value: int, timeout: float = 10.0):
-    deadline = time.monotonic() + timeout
+    if self.value >= value: return
+    start = time.monotonic()
+    deadline, spin = start + timeout, start + 100e-6
     while (v := self.value) < value:
-      if time.monotonic() > deadline: raise TimeoutError(f"signal is {v}, waiting for {value}")
+      now = time.monotonic()
+      if now > deadline: raise TimeoutError(f"signal is {v}, waiting for {value}")
+      if now > spin: time.sleep(0)  # past a short spin, let other Python threads run between polls
 
 class Event:
   """Completion handle returned by eager kernel launches and Graph replays (a value on the compute timeline)."""

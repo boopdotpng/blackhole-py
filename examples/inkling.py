@@ -2056,6 +2056,7 @@ class Inkling:
     self._pf = pf
     t0 = time.time()
     self.dev, self.verbose, self.profile = dev, verbose, False
+    self.t_wait = 0.0  # seconds spent waiting for step graphs (~ device busy time)
     self.graphs: dict[tuple[bool, bool], Any] = {}          # (prompt, tau) -> graph
     self.prefill_graphs: dict[tuple[bool, bool], Any] = {}  # (with_head, tau) -> graph
     if prefill_chunk < 256 or prefill_chunk % 32 != 0:
@@ -2384,7 +2385,9 @@ class Inkling:
       self.tau_on = tau
       with self.dev.graph(profile=self.profile) as g: self.enqueue(prompt)
       self.graphs[prompt, tau] = g
+    t0 = time.monotonic()
     g().wait(30)
+    self.t_wait += time.monotonic() - t0
     if not logits:
       a = self.amax.numpy()[:, :len(rows)]               # [cores, rows, (key, column)]
       keys = a[..., 0].view(np.int32)
@@ -2560,7 +2563,9 @@ class Inkling:
       self.tau_on = tau
       with self.dev.graph(profile=self.profile) as g: self.enqueue_prefill(with_head)
       self.prefill_graphs[with_head, tau] = g
+    t0 = time.monotonic()
     g().wait(60)
+    self.t_wait += time.monotonic() - t0
     if not with_head: return None
     last_r = (n_tot - 1) & 31
     if not logits:
