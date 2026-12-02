@@ -44,6 +44,8 @@ SOFTCAP = 30.0
 EOS = 200006
 RING = (WINDOW + 64) // 32  # sliding KV ring blocks: the window plus a chunk appended ahead (+1 for alignment)
 MASK = -30000.0
+# step table rows: 16 u32 = [pos, active, slot, token, n_rows (row 0), pool base block, ring base block, 0...]
+TAB_POOL, TAB_RING = 20, 24  # byte offsets of the full-attention pool / sliding ring base block of the row's sequence
 PLAN_BYTES = 4 + EXPERTS * 4 + 60  # [n_used, ids...] padded to 64 B
 
 TILE_BYTES = mix_ops.TILE_BYTES
@@ -1142,6 +1144,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
   hgb, hxb = hgroup * tb, hgroup * 2048
   dyn = (flags & KV_DYN).ne(0)
   prompt = (flags & KV_PROMPT).ne(0)
+  kcol = TAB_RING - dyn * (TAB_RING - TAB_POOL)  # full-attention (dyn) layers address the shared pool
   nt = 32 + dyn
 
   lx = bh.l1(kt * 2048, grid=True)
@@ -1302,7 +1305,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
             bh.store(lo_kv, di * f, dtypes.bf16, off=ti * 2048)
           pos0, slot0 = bh.sld(meta, 0), bh.sld(meta, 8)
           with bh.if_(prompt & n_chunk.eq(32) & (pos0 & 31).eq(0)) as bulk:
-            base = ((slot0 * nblk + (pos0 >> 5) % nblk) * KV + h) * HT * 2048
+            base = ((bh.sld(meta, kcol) + (pos0 >> 5) % nblk) * KV + h) * HT * 2048
             with bh.if_(is_v) as v_side:
               bh.dma_write(v_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
             with bh.else_(v_side):
@@ -1311,8 +1314,8 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
             with bh.dma_batch(noc=0):
               with bh.loop(0, 32) as r:
                 with bh.if_(bh.sld(meta, r * 64 + 4)):
-                  pos, slot = bh.sld(meta, r * 64), bh.sld(meta, r * 64 + 8)
-                  base = ((slot * nblk + (pos >> 5) % nblk) * KV + h) * HT * 2048
+                  pos = bh.sld(meta, r * 64)
+                  base = ((bh.sld(meta, r * 64 + kcol) + (pos >> 5) % nblk) * KV + h) * HT * 2048
                   with bh.loop(0, HT) as ti:
                     for fc in (0, 512):
                       l1o = ti * 2048 + bh.tile_row_off(r) + fc
@@ -1376,7 +1379,7 @@ def k_attention_fused(q: DRAM[dtypes.bf16], rv: DRAM[dtypes.bf16], qp: DRAM[dtyp
       task, sp = u // S_max, u % S_max
       lead_id = task * S_max
       r, g = bh.sld(act_rows, (task >> 3) * 4), task & 7
-      pos, slot = bh.sld(meta, r * 64), bh.sld(meta, r * 64 + 8)
+      pos, kv_base = bh.sld(meta, r * 64), bh.sld(meta, r * 64 + TAB_POOL + sliding * (TAB_RING - TAB_POOL))
       s_pos, b_hi = pos & 31, pos >> 5
       lo_pos = ((pos - (WINDOW - 1)) * pos.ge(WINDOW - 1)) * sliding
       b_lo = lo_pos >> 5
@@ -1426,7 +1429,7 @@ def k_attention_fused(q: DRAM[dtypes.bf16], rv: DRAM[dtypes.bf16], qp: DRAM[dtyp
           B = b_lo + b
           mi = b_hi - B
           mc = mi + (33 - mi) * mi.gt(33)
-          kv_off = ((slot * nblk + B % nblk) * (KV * HT) + g * HT) * 2048
+          kv_off = ((kv_base + B % nblk) * (KV * HT) + g * HT) * 2048
           with bh.dma_batch():
             bh.dma_read(lk, kcache, kvb, ext_off=kv_off)
             bh.dma_read(lv, vcache, kvb, ext_off=kv_off)
@@ -2042,7 +2045,12 @@ class Inkling:
   """Inkling 2 Mini on one Blackhole: batched decode over up to 32 rows (one per slot) and M >= 256 multi-panel prefill."""
 
   def __init__(self, dev: bh.Device, root: Path = WEIGHTS, *, slots: int = 4, max_ctx: int = 4096,
-               prefill_chunk: int = 256, experts: str = "bfp8", verbose: bool = True):
+               prefill_chunk: int = 256, experts: str = "bfp8", verbose: bool = True, pool_tokens: int | None = None,
+               reserve_bytes: int = 256 << 20):
+    """slots: sequences resident at once (each owns a sliding-window ring and conv histories). Full-attention KV lives
+    in one pool of 32-token blocks shared by every slot; a slot's sequence uses blocks [kv_base[slot], +ceil(n/32)).
+    pool_tokens: pool size; default slots * max_ctx (slot s at s * max_ctx, the classic layout), or 0 for all DRAM
+    left after reserve_bytes."""
     try: from . import inkling_prefill as pf
     except ImportError: import inkling_prefill as pf
     self._pf = pf
@@ -2143,18 +2151,6 @@ class Inkling:
     self.head = dev.array(st_raw(data, hdr, "lm_head"), dtypes.u8), layout["head"]["lm_head"]
     if verbose: print(f"\rloaded weights in {time.time() - t0:.0f}s", flush=True)
 
-    # Per (layer, pass) KV caches and convolution histories
-    # Sliding ring must hold 32 window blocks + P newly written prefill panels without overwriting panel 0's window.
-    ring_nblk = max(RING, (WINDOW // 32) + 2 + self.prefill_panels)
-    self.caches: dict[tuple[int, int], dict[str, Any]] = {}
-    for i in range(self.n_layers):
-      nblk = ring_nblk if self.sliding[i] else self.max_ctx // 32
-      for p in range(self.passes if i in self.loop else 1):
-        self.caches[i, p] = dict(
-          nblk=nblk, kc=dev.zeros((slots, nblk, KV * HT, 1024), dtypes.bf16), vc=dev.zeros((slots, nblk, KV * HT, 1024), dtypes.bf16),
-          kh=dev.zeros((slots, 4, 32, 32), dtypes.bf16), vh=dev.zeros((slots, 4, 32, 32), dtypes.bf16),
-          ah=dev.zeros((slots, 4, DT, 32), dtypes.bf16), mh=dev.zeros((slots, 4, DT, 32), dtypes.bf16))
-
     # Activations (one 32-row panel)
     z = dev.zeros
     self.htab, self.tab = z((32, 16), dtypes.u32, host=True), z((32, 16), dtypes.u32)
@@ -2202,6 +2198,34 @@ class Inkling:
     self.x_exp = z((MP, DT, 1024), dtypes.bf16)
     self.act_exp = z((MP, INTER_T, 1024), dtypes.bf16)
     self.out_exp = z((DT, MP, 1024), dtypes.bf16)  # channel-major [DT, MP, 1024] for contiguous scatter DMA
+    # Per (layer, pass) KV caches and convolution histories, allocated last from what DRAM is left.
+    # Sliding ring must hold 32 window blocks + P newly written prefill panels without overwriting panel 0's window.
+    self.ring_nblk = ring_nblk = max(RING, (WINDOW // 32) + 2 + self.prefill_panels)
+    keys = [(i, p) for i in range(self.n_layers) for p in range(self.passes if i in self.loop else 1)]
+    self.full_keys = [k for k in keys if not self.sliding[k[0]]]
+    blk_bytes = KV * HT * 1024 * 2  # one 32-position block of one K or V cache
+    hist_bytes = 2 * (4 * 32 * 32 * 2) + 2 * (4 * DT * 32 * 2)
+    per_slot = len(keys) * hist_bytes + (len(keys) - len(self.full_keys)) * 2 * ring_nblk * blk_bytes
+    if pool_tokens is None: pool_tokens = slots * self.max_ctx
+    elif pool_tokens == 0:
+      free = dev.dram_limit - dev.dram_top - reserve_bytes - slots * per_slot
+      pool_tokens = free // (len(self.full_keys) * 2 * blk_bytes) * 32
+    self.pool_blocks = pool_tokens // 32
+    if self.pool_blocks < self.max_ctx // 32: raise MemoryError(f"KV pool of {pool_tokens} tokens < max_ctx {self.max_ctx}")
+    self.kv_base = [s * (self.max_ctx // 32) if (s + 1) * self.max_ctx <= pool_tokens else 0 for s in range(slots)]
+    self.caches: dict[tuple[int, int], dict[str, Any]] = {}
+    for i, p in keys:
+      nblk = ring_nblk if self.sliding[i] else self.pool_blocks
+      rows = slots if self.sliding[i] else 1
+      self.caches[i, p] = dict(
+        nblk=nblk, kc=dev.zeros((rows * nblk, KV * HT, 1024), dtypes.bf16), vc=dev.zeros((rows * nblk, KV * HT, 1024), dtypes.bf16),
+        kh=dev.zeros((slots, 4, 32, 32), dtypes.bf16), vh=dev.zeros((slots, 4, 32, 32), dtypes.bf16),
+        ah=dev.zeros((slots, 4, DT, 32), dtypes.bf16), mh=dev.zeros((slots, 4, DT, 32), dtypes.bf16))
+    if verbose:
+      gib = lambda b: b / 2**30  # noqa: E731
+      print(f"KV: {slots} slots x {gib(per_slot):.2f} GiB rings/histories + {pool_tokens} token pool "
+            f"({gib(self.pool_blocks * len(self.full_keys) * 2 * blk_bytes):.2f} GiB), DRAM {gib(dev.dram_top):.2f}/"
+            f"{gib(dev.dram_limit):.2f} GiB", flush=True)
     if verbose: print(f"ready in {time.time() - t0:.0f}s", flush=True)
 
   # ---- launch helpers ----
@@ -2342,7 +2366,8 @@ class Inkling:
     """rows: (pos, slot, token) per active row (prompt: one slot's consecutive positions). Returns each row's greedy
     next token, or with logits=True the softcapped logits [rows, vocab]."""
     if not 1 <= len(rows) <= 32: raise ValueError("expected 1..32 active rows")
-    if any(not (0 <= pos < self.max_ctx and 0 <= slot < self.slots and 0 <= tok < self.vocab) for pos, slot, tok in rows):
+    if any(not (0 <= pos < self.max_ctx and 0 <= slot < self.slots and 0 <= tok < self.vocab
+                and self.kv_base[slot] + (pos >> 5) < self.pool_blocks) for pos, slot, tok in rows):
       raise ValueError("position, cache slot, or token outside the model allocation")
     if prompt and any((pos, slot) != (rows[0][0] + r, rows[0][1]) for r, (pos, slot, _) in enumerate(rows)):
       raise ValueError("prompt rows must be consecutive positions in one slot")
@@ -2350,7 +2375,7 @@ class Inkling:
     t = self.htab.numpy()
     t[:] = 0
     for r, (pos, slot, tok) in enumerate(rows):
-      t[r, :4] = pos, 1, slot, tok
+      t[r, :7] = pos, 1, slot, tok, 0, self.kv_base[slot], slot * self.ring_nblk
     t[0, 4] = len(rows)
     tau = max(pos for pos, _, _ in rows) >= self.tau_floor
     if tau: self.fill_tau(self.htau, [pos for pos, _, _ in rows])
@@ -2518,13 +2543,15 @@ class Inkling:
     n_tot = len(tokens)
     if not 1 <= n_tot <= self.prefill_chunk: raise ValueError(f"expected 1..{self.prefill_chunk} tokens")
     if start % 32 != 0: raise ValueError("forward_prefill requires 32-aligned start")
-    if not (0 <= slot < self.slots and 0 <= start and start + n_tot <= self.max_ctx):
+    if not (0 <= slot < self.slots and 0 <= start and start + n_tot <= self.max_ctx
+            and self.kv_base[slot] + (start + n_tot + 31) // 32 <= self.pool_blocks):
       raise ValueError("position or slot outside the model allocation")
     if any(not (0 <= tok < self.vocab) for tok in tokens): raise ValueError("token outside vocab")
     t = self.hptab.numpy()
     t[:] = 0
+    pool, ring = self.kv_base[slot], slot * self.ring_nblk
     for g, tok in enumerate(tokens):
-      t[g >> 5, g & 31, :4] = start + g, 1, slot, tok
+      t[g >> 5, g & 31, :7] = start + g, 1, slot, tok, 0, pool, ring
     t[0, 0, 4] = n_tot
     tau = start + n_tot > self.tau_floor
     if tau: self.fill_tau(self.hptau, range(start, start + n_tot))
@@ -2543,6 +2570,35 @@ class Inkling:
     nt = self.head[1]["N"] // 32
     lg = untilize_panels(bf16_to_f32(self.logits.numpy()).reshape(1, nt, 1024), 1, nt)[last_r, :self.vocab]
     return np.tanh(lg / SOFTCAP) * SOFTCAP
+
+  # ---- sequence state (for snapshots, offload and forks) ----
+  BLOCK_BYTES = KV * HT * 1024 * 2  # one 32-position block of one K or V cache
+
+  def full_regions(self, base: int, b0: int, b1: int) -> list[tuple[Any, int, int]]:
+    """(buffer, byte offset, bytes) of full-attention KV blocks [b0, b1) of a sequence at pool block `base`."""
+    if b1 <= b0: return []
+    off, n = (base + b0) * self.BLOCK_BYTES, (b1 - b0) * self.BLOCK_BYTES
+    return [(self.caches[k][c], off, n) for k in self.full_keys for c in ("kc", "vc")]
+
+  def tail_regions(self, slot: int, n: int) -> list[tuple[Any, int, int]]:
+    """(buffer, byte offset, bytes) of everything besides full-attention KV that continuing a length-n sequence in
+    `slot` reads: the sliding rings' last WINDOW positions and every conv history. Sizes depend only on n."""
+    out, nb, R = [], (n + 31) // 32, self.ring_nblk
+    b0 = max(0, (n - WINDOW) // 32)
+    runs, b = [], b0
+    while b < nb:  # a ring is circular: one or two contiguous runs
+      s0 = b % R
+      run = min(nb - b, R - s0)
+      runs.append((s0, run))
+      b += run
+    for k, C in self.caches.items():
+      if self.sliding[k[0]]:
+        for s0, run in runs:
+          out += [(C[c], (slot * R + s0) * self.BLOCK_BYTES, run * self.BLOCK_BYTES) for c in ("kc", "vc")]
+      for c in ("kh", "vh", "ah", "mh"):
+        per = C[c].nbytes // self.slots
+        out.append((C[c], slot * per, per))
+    return out
 
   # ---- generation ----
   def prefill(self, slot: int, tokens: list[int], start: int = 0, logits: bool = False) -> np.ndarray:

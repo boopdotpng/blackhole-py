@@ -27,6 +27,7 @@ mix_nstat, copy_row16, zero_row16, zero_l1, f32_to_bf16, tilize_panels = (
   _ink.mix_nstat, _ink.copy_row16, _ink.zero_row16, _ink.zero_l1, _ink.f32_to_bf16, _ink.tilize_panels)
 MIX_OUT, MIX_NORMED, MIX_GAMMA, MIX_GAMMA_PER_Q, MAX_NV, MAX_MIX_Q, KV_RMS, KV_DYN = (
   _ink.MIX_OUT, _ink.MIX_NORMED, _ink.MIX_GAMMA, _ink.MIX_GAMMA_PER_Q, _ink.MAX_NV, _ink.MAX_MIX_Q, _ink.KV_RMS, _ink.KV_DYN)
+TAB_POOL, TAB_RING = _ink.TAB_POOL, _ink.TAB_RING
 
 
 def rel_proj_tiles(rp: np.ndarray) -> np.ndarray:
@@ -514,6 +515,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
   n_blks = panels // pb
   mode_rms = flags & KV_RMS
   dyn = (flags & KV_DYN).ne(0)
+  kcol = TAB_RING - dyn * (TAB_RING - TAB_POOL)  # full-attention (dyn) layers address the shared pool
   nt = 32 + dyn
 
   lpart = bh.l1((ksplit - 1) * pb * 4096, grid=True)
@@ -698,17 +700,17 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
                 f = bh.load(lf, dtypes.fp32, faces=8)
                 for ti, di in enumerate((d0, d1, d2, d3)):
                   bh.store(lo_kv, di * f, dtypes.bf16, off=ti * 2048)
-                pos_p, slot_p = bh.sld(meta_p, p_base * 64), bh.sld(meta_p, p_base * 64 + 8)
+                pos_p = bh.sld(meta_p, p_base * 64)
                 rem_p = n_tot - p_base
                 with bh.if_(rem_p.ge(32) & (pos_p & 31).eq(0)) as bulk:
-                  base = ((slot_p * nblk + (pos_p >> 5) % nblk) * KV + h) * HT * 2048
+                  base = ((bh.sld(meta_p, p_base * 64 + kcol) + (pos_p >> 5) % nblk) * KV + h) * HT * 2048
                   bh.dma_write(cache_out, lo_kv, HT * 2048, ext_off=base, noc=0)
                 with bh.else_(bulk):
                   with bh.loop(0, 32) as r:
                     tok = p_base + r
                     with bh.if_(tok.lt(n_tot)):
-                      pos, slot = bh.sld(meta_p, tok * 64), bh.sld(meta_p, tok * 64 + 8)
-                      base = ((slot * nblk + (pos >> 5) % nblk) * KV + h) * HT * 2048
+                      pos = bh.sld(meta_p, tok * 64)
+                      base = ((bh.sld(meta_p, tok * 64 + kcol) + (pos >> 5) % nblk) * KV + h) * HT * 2048
                       with bh.loop(0, HT) as ti:
                         for fc in (0, 512):
                           bh.dma_write(cache_out, lo_kv, 32, l1_off=ti * 2048 + bh.tile_row_off(r) + fc,
@@ -828,7 +830,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
     with bh.if_(p_base.lt(n_tot)):
       g = h // GQA
       pos0 = bh.sld(meta_p, p_base * 64)
-      slot = bh.sld(meta_p, p_base * 64 + 8)
+      kv_base = bh.sld(meta_p, p_base * 64 + TAB_POOL + sliding * (TAB_RING - TAB_POOL))
       b_q = pos0 >> 5
       # Load full 32x128 Q and gate tiles for (p, h) in 2 contiguous 8 KiB bursts!
       bh.dma_read(lq, q_p, kvb, ext_off=(p * (H * HT) + h * HT) * 2048)
@@ -861,7 +863,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
       with bh.loop(0, nb) as b:
         B = b_lo + b
         m_dist = b_q - B  # block distance 0..b_q
-        kv_off = ((slot * nblk + B % nblk) * (KV * HT) + g * HT) * 2048
+        kv_off = ((kv_base + B % nblk) * (KV * HT) + g * HT) * 2048
         bh.dma_read(lk, kcache, kvb, ext_off=kv_off)
         bh.dma_read(lv, vcache, kvb, ext_off=kv_off)
 

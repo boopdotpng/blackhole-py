@@ -34,9 +34,10 @@ class TestInklingModelKernels(unittest.TestCase):
   def tearDownClass(cls):
     cls.dev.close()
 
-  def table(self, rows):
+  def table(self, rows, nblk=0):
+    """Step table; nblk: per-slot cache stride, so a slot's pool and ring sequences start at block slot * nblk."""
     t = np.zeros((32, 16), np.uint32)
-    for r, (pos, slot) in rows.items(): t[r, :3] = pos, 1, slot
+    for r, (pos, slot) in rows.items(): t[r, :3], t[r, 5], t[r, 6] = (pos, 1, slot), slot * nblk, slot * nblk
     return t
 
   def test_conv_decode_prefill_dyn(self):
@@ -319,7 +320,7 @@ class TestInklingModelKernels(unittest.TestCase):
            rv=dev.array(til(ink.f32_to_bf16(rv)), dtypes.bf16),
            qp=dev.array(til(ink.f32_to_bf16(qp)), dtypes.bf16),
            kcache=dev.array(kc, dtypes.bf16), vcache=dev.array(vc, dtypes.bf16),
-           rps=brps, table=dev.array(self.table(rows)), out=bo,
+           rps=brps, table=dev.array(self.table(rows, nblk)), out=bo,
            nblk=nblk, sliding=int(sliding)).wait(10)
       got = untile(bo, 96)
       for r, (pos, slot) in rows.items():
@@ -386,7 +387,7 @@ class TestInklingModelKernels(unittest.TestCase):
       bvt = dev.array(np.stack([ink.bcast_vec_to_tiles(vtaps[l], dtypes.bf16) for l in range(4)]), dtypes.bf16)
       bkh, bvh = dev.zeros((2, 4, 32, 32), dtypes.bf16), dev.zeros((2, 4, 32, 32), dtypes.bf16)
       bkc, bvc = dev.zeros((2, 4, 32, 1024), dtypes.bf16), dev.zeros((2, 4, 32, 1024), dtypes.bf16)
-      tab = self.table({r: (r, 1) for r in range(6)}); tab[0, 4] = 6
+      tab = self.table({r: (r, 1) for r in range(6)}, 4); tab[0, 4] = 6
       kkv(xk=dev.array(til(ink.f32_to_bf16(xk)), dtypes.bf16), xv=dev.array(til(ink.f32_to_bf16(xv)), dtypes.bf16),
           wk=dev.array(wk_img.view(np.uint8), dtypes.u8), wv=dev.array(wv_img.view(np.uint8), dtypes.u8),
           k_taps=bkt, v_taps=bvt, k_hist=bkh, v_hist=bvh, sel=self.sel, table=dev.array(tab),
