@@ -7,12 +7,13 @@ from . import ir
 
 FPU_OPS = (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw, ir.Move)
 SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask, ir.VBcast)
-SCALAR_DEFS = (ir.SImm, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
+SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
 
 @dataclass
 class Layout:
   l1_addr: dict[str, int] = field(default_factory=dict)
   cb_addr: dict[str, int] = field(default_factory=dict)   # 32B per CB: [prod, cons] at +0, +16
+  cb_prod_role: dict[str, ir.Role] = field(default_factory=dict)
   sf_addr: dict[str, int] = field(default_factory=dict)
   dst_base: dict[str, int] = field(default_factory=dict)
   dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
@@ -112,9 +113,10 @@ def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
 
   lay.double_dst = _has_double_scope(k.body) and dmax <= 32
 
-def alloc_layout(k: ir.Kernel, ops: list | None = None) -> Layout:
+def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, ir.Role] | None = None) -> Layout:
   """Assign deterministic L1 addresses (64B-aligned from CTRL_BASE) and liveness-packed Dst face bases."""
   lay = Layout()
+  if cb_prod_role: lay.cb_prod_role.update(cb_prod_role)
   used: list[tuple[int, int, str]] = []
   def reserve(addr: int, size: int, name: str):
     end = addr + size
@@ -147,7 +149,8 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None) -> Layout:
   # Place hot control words (mcast stage, CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
   lay.mcast_stage = alloc_next(16 * 8, 16, "mcast_stage")   # noc.MCAST_STAGES words, 16 B apart
   for b in k.l1_bufs:
-    lay.cb_addr[b.name] = alloc_next(32, 16, f"cb:{b.name}")
+    if cb_prod_role is None or b.name in cb_prod_role:
+      lay.cb_addr[b.name] = alloc_next(32, 16, f"cb:{b.name}")
   for f in k.sflags:
     if f.at is None: lay.sf_addr[f.name] = alloc_next(f.count * 16, 16, f"sf:{f.name}")
   lay.ctrl_end = _align(cursor, 64)
@@ -222,6 +225,7 @@ def _op_role(op) -> ir.Role | None:
   if isinstance(op, ir.SyncSet): return op.role
   if isinstance(op, ir.SyncAdd): return "ncrisc" if op.remote is not None and op.noc == 1 else "brisc"
   if isinstance(op, ir.SSt): return op.role
+  if isinstance(op, ir.CbOp): return op.role
   if isinstance(op, ir.Load): return "trisc0"
   if isinstance(op, FPU_OPS + SFPU_OPS + (ir.StallOp, ir.SemOp)): return "trisc1"
   if isinstance(op, ir.Store): return "trisc2"
@@ -254,12 +258,182 @@ def _contains_load_dst(ops: list) -> bool:
     if isinstance(op, ir.If) and (_contains_load_dst(op.then_body) or _contains_load_dst(op.else_body)): return True
   return False
 
+def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
+  """Compute which roles actually consume each SVal (backward slice mirroring _prune_role)."""
+  needed: dict[int, set[ir.Role]] = {}
+  def add_uses(op, roles: set[ir.Role]) -> bool:
+    changed = False
+    for sid in _scalar_uses(op):
+      s = needed.setdefault(sid, set())
+      before = len(s); s.update(roles)
+      if len(s) > before: changed = True
+    return changed
+
+  def walk(seq: list) -> tuple[set[ir.Role], bool]:
+    active: set[ir.Role] = set()
+    changed = False
+    for op in reversed(seq):
+      if isinstance(op, SCALAR_DEFS):
+        if (rs := needed.get(op.dst.id)):
+          if isinstance(op, ir.SMov): active.update(rs)
+          if add_uses(op, rs): changed = True
+      elif isinstance(op, ir.Loop):
+        sub_r, c = walk(op.body)
+        if c: changed = True
+        if sub_r:
+          active.update(sub_r)
+          if add_uses(op, sub_r): changed = True
+      elif isinstance(op, ir.If):
+        er, c1 = walk(op.else_body)
+        tr, c2 = walk(op.then_body)
+        if c1 or c2: changed = True
+        sub_r = tr | er
+        if sub_r:
+          active.update(sub_r)
+          s = needed.setdefault(op.cond.id, set())
+          before = len(s); s.update(sub_r)
+          if len(s) > before: changed = True
+      elif isinstance(op, ir.DstScope):
+        sub_r, c = walk(op.body)
+        if c: changed = True
+        active.update(sub_r)
+      elif isinstance(op, ir.Wait):
+        rs = set(ir.ROLES) if op.role is None else {op.role}
+        if add_uses(op, rs): changed = True
+      else:
+        role = _op_role(op)
+        if role is not None:
+          active.add(role)
+          if add_uses(op, {role}): changed = True
+    return active, changed
+
+  for _ in range(16):
+    _, changed = walk(ops)
+    if not changed: break
+  return needed
+
+def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tuple[set[ir.Role], set[ir.Role]]:
+  """Return (write_roles, read_roles) touching `buf_name` inside `op`."""
+  if isinstance(op, ir.DmaRd): return ({"brisc" if op.noc == 0 else "ncrisc"}, set()) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.SSt): return ({op.role}, set()) if op.buf.name == buf_name else (set(), set())
+  if isinstance(op, ir.Store): return ({"trisc2"}, set()) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.DmaWr): return (set(), {"ncrisc" if op.noc == 1 else "brisc"}) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.Load): return (set(), {"trisc0"}) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.SLd): return (set(), set(sval_roles.get(op.dst.id, ()))) if op.buf.name == buf_name else (set(), set())
+  if isinstance(op, (ir.Loop, ir.DstScope)):
+    w: set[ir.Role] = set(); r: set[ir.Role] = set()
+    for sub in op.body:
+      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
+      w.update(sw); r.update(sr)
+    return w, r
+  if isinstance(op, ir.If):
+    w = set(); r = set()
+    for sub in (*op.then_body, *op.else_body):
+      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
+      w.update(sw); r.update(sr)
+    return w, r
+  return set(), set()
+
+def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role]]:
+  """Automatically insert multi-phase CB (or 1-shot broadcast SFlag) sync for every non-grid L1Buf."""
+  sval_roles = _sval_roles(ops)
+  cb_prod_role: dict[str, ir.Role] = {}
+  cur = ops
+  for b in list(k.l1_bufs):
+    if b.grid: continue
+    def rewrite_seq(seq: list, in_loop: bool) -> list:
+      # First recurse into blocks that internally contain both a write and a remote read of `b`.
+      items: list[tuple[object, set[ir.Role], set[ir.Role], bool]] = []
+      for op in seq:
+        w, r = _buf_accesses(op, b.name, sval_roles)
+        if isinstance(op, (ir.Loop, ir.If, ir.DstScope)) and w and (r - w):
+          if isinstance(op, ir.Loop):
+            op = ir.Loop(op.iv, op.start, op.end, op.step, rewrite_seq(op.body, True))
+          elif isinstance(op, ir.If):
+            op = ir.If(op.cond, rewrite_seq(op.then_body, in_loop), rewrite_seq(op.else_body, in_loop))
+          else:
+            op = ir.DstScope(op.mode, rewrite_seq(op.body, in_loop))
+          items.append((op, set(), set(), True))
+        else:
+          items.append((op, w, r, False))
+
+      # Partition non-neutral items into alternating write phases (by one role W, including same-role reads)
+      # and remote read phases (roles R != W), then attach reserve/push/wait/pop at exact boundaries.
+      before: dict[int, list] = {}
+      after: dict[int, list] = {}
+      n = len(items)
+      i = 0
+      write_phases = 0
+      while i < n:
+        _, w, r, internal = items[i]
+        if internal or not w:
+          i += 1
+          continue
+        if len(w) > 1:
+          raise ValueError(f"non-grid L1 buffer {b.name} written by multiple roles {sorted(w)}; use grid=True")
+        W: ir.Role = next(iter(w))
+        w_start = w_end = i
+        j = i + 1
+        while j < n:
+          _, wj, rj, intj = items[j]
+          if intj: break
+          if not wj and not rj: j += 1; continue
+          if wj and wj != {W}: break
+          if rj - {W}: break
+          w_end = j; j += 1
+        # Now collect following remote read phase (up to next write or internal block)
+        r_start: int | None = None
+        r_end: int = -1
+        remote_roles: set[ir.Role] = set()
+        first_for_role: dict[ir.Role, int] = {}
+        while j < n:
+          _, wj, rj, intj = items[j]
+          if intj or wj: break
+          if not rj: j += 1; continue
+          rem = rj - {W}
+          if rem:
+            if r_start is None: r_start = j
+            r_end = j
+            remote_roles.update(rem)
+            for rr in rem: first_for_role.setdefault(rr, j)
+          j += 1
+        write_phases += 1
+        if len(remote_roles) == 1:
+          R = next(iter(remote_roles))
+          prev_w = cb_prod_role.get(b.name)
+          if prev_w is not None and prev_w != W:
+            raise ValueError(f"non-grid L1 buffer {b.name} switches writer role {prev_w} -> {W}; use grid=True")
+          cb_prod_role[b.name] = W
+          assert r_start is not None
+          before.setdefault(w_start, []).append(ir.CbOp("reserve", b, W))
+          after.setdefault(w_end, []).append(ir.CbOp("push", b, W))
+          before.setdefault(r_start, []).append(ir.CbOp("wait", b, R))
+          after.setdefault(r_end, []).append(ir.CbOp("pop", b, R))
+        elif len(remote_roles) > 1:
+          if in_loop or b.depth > 1 or write_phases > 1:
+            raise ValueError(f"non-grid L1 buffer {b.name} has multiple consumer roles {sorted(remote_roles)} in a loop; use grid=True")
+          sf = k.sflag(name=f"_bc_{b.name}")
+          after.setdefault(w_end, []).append(ir.SyncSet(sf, 0, 1, role=W))
+          for rr in sorted(remote_roles):
+            before.setdefault(first_for_role[rr], []).append(ir.Wait(sf, 0, ir.WaitMode.GE, 1, role=rr))
+        i = j
+
+      out: list = []
+      for idx, (op, _, _, _) in enumerate(items):
+        if idx in before: out.extend(before[idx])
+        out.append(op)
+        if idx in after: out.extend(after[idx])
+      return out
+
+    cur = rewrite_seq(cur, False)
+  return cur, cb_prod_role
+
 def split_kernel(k: ir.Kernel) -> SplitProgram:
   """Project 1 sequential stream onto 5 core streams with mechanical sync and scalar DCE."""
   ops = _lower_ops(k.body)
-  lay = alloc_layout(k, ops)
+  ops, cb_prod_role = _insert_l1_sync(k, ops)
+  lay = alloc_layout(k, ops, cb_prod_role=cb_prod_role)
 
-  l1_pending: dict[str, ir.Role] = {}      # non-grid L1Buf awaiting CbOp("push") on writer role
   trisc1_unit: list[str | None] = [None]   # "fpu" | "sfpu"
   dst_dirty_t1: list[bool] = [False]       # TRISC1 wrote Dst since last TRISC2 handoff
   dst_pending_t0: list[bool] = [False]     # TRISC0 wrote Dst since last TRISC1 wait
@@ -296,7 +470,7 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
       else:
         role = _op_role(op)
         assert role is not None, f"unhandled op {op}"
-        _emit_with_sync(op, role, out, l1_pending, trisc1_unit, dst_dirty_t1, dst_pending_t0)
+        _emit_with_sync(op, role, out, trisc1_unit, dst_dirty_t1, dst_pending_t0)
     return out
 
   raw = project(ops)
@@ -305,31 +479,15 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
   verify_split(sp)
   return sp
 
-def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list], l1_pending: dict[str, ir.Role],
+def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
                     t1_unit: list, dst_dirty_t1: list, dst_pending_t0: list):
-  if isinstance(op, ir.DmaRd):
-    if op.l1.grid:
-      out[role].append(op)
-    else:
-      if l1_pending.get(op.l1.name) != role: out[role].append(ir.CbOp("reserve", op.l1))
-      out[role].append(op)
-      l1_pending[op.l1.name] = role
-    return
-  if isinstance(op, ir.DmaWr):
-    if not op.l1.grid and (w := l1_pending.pop(op.l1.name, None)) is not None and w != role:
-      if w == "trisc2": out[w].append(ir.BankOp("drain"))
-      out[w].append(ir.CbOp("push", op.l1))
-      out[role].extend([ir.CbOp("wait", op.l1), op, ir.CbOp("pop", op.l1)])
-    else:
-      out[role].append(op)
+  if isinstance(op, ir.CbOp):
+    if op.kind == "push" and role == "trisc2": out[role].append(ir.BankOp("drain"))
+    if op.kind == "pop" and role == "trisc0": out[role].extend([ir.StallOp("sync", "unpack0|unpack1"), ir.BankOp("drain")])
+    out[role].append(op)
     return
 
   if isinstance(op, ir.Load):
-    has_cb = (not op.l1.grid) and (w := l1_pending.pop(op.l1.name, None)) is not None and w != "trisc0"
-    if has_cb:
-      if w == "trisc2": out[w].append(ir.BankOp("drain"))
-      out[w].append(ir.CbOp("push", op.l1))
-      out["trisc0"].append(ir.CbOp("wait", op.l1))
     if op.dst is ir.SrcReg.A:
       out["trisc0"].extend([ir.StallOp("unpack", "srca_clr"), op])
     elif op.dst is ir.SrcReg.B:
@@ -345,7 +503,6 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list], l1_pending: dic
         out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
       out["trisc0"].append(op)
       dst_pending_t0[0] = True
-    if has_cb: out["trisc0"].extend([ir.StallOp("sync", "unpack0|unpack1"), ir.BankOp("drain"), ir.CbOp("pop", op.l1)])
     return
 
   if role == "trisc1":
@@ -379,15 +536,12 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list], l1_pending: dic
       dst_dirty_t1[0] = False
     else:
       out["trisc1"].extend([ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 1)])
-    if not op.l1.grid and l1_pending.get(op.l1.name) != "trisc2":
-      out["trisc2"].append(ir.CbOp("reserve", op.l1))
     out["trisc2"].extend([
       ir.SemOp("wait_zero", 1, "tdma|pack|sync"),
       op,
       ir.StallOp("sync", "pack0"),
       ir.SemOp("get", 1),
     ])
-    if not op.l1.grid: l1_pending[op.l1.name] = "trisc2"
     return
 
   if isinstance(op, ir.SyncSet) and role in ("trisc0", "trisc1", "trisc2"):
@@ -420,6 +574,10 @@ def _prune_role(seq: list) -> list:
     return any((isinstance(op, ir.Wait) and op.flag.grid) or (isinstance(op, ir.Loop) and has_grid_wait(op.body))
                or (isinstance(op, ir.If) and (has_grid_wait(op.then_body) or has_grid_wait(op.else_body))) for op in ops)
 
+  def has_smov(ops: list) -> bool:
+    return any(isinstance(op, ir.SMov) or (isinstance(op, ir.Loop) and has_smov(op.body))
+               or (isinstance(op, ir.If) and (has_smov(op.then_body) or has_smov(op.else_body))) for op in ops)
+
   def drop_empty(ops: list, top: bool) -> list:
     # Waits nested in loops/ifs order later work (the next iteration, or code after the block), so they are kept;
     # only waits (or wait-only blocks) trailing the whole role program have no consumer.
@@ -427,10 +585,11 @@ def _prune_role(seq: list) -> list:
     for op in ops:
       if isinstance(op, ir.Loop):
         body = drop_empty(op.body, False)
-        if _has_real_work(body) or has_wait(body): out.append(ir.Loop(op.iv, op.start, op.end, op.step, body))
+        if _has_real_work(body) or has_wait(body) or has_smov(body): out.append(ir.Loop(op.iv, op.start, op.end, op.step, body))
       elif isinstance(op, ir.If):
         t, e = drop_empty(op.then_body, False), drop_empty(op.else_body, False)
-        if _has_real_work(t) or _has_real_work(e) or has_wait(t) or has_wait(e): out.append(ir.If(op.cond, t, e))
+        if _has_real_work(t) or _has_real_work(e) or has_wait(t) or has_wait(e) or has_smov(t) or has_smov(e):
+          out.append(ir.If(op.cond, t, e))
       else: out.append(op)
     if top:   # waits on grid flags stay: remote writes must land before the firmware zeroes the control region on return
       while out and not _has_real_work(out[-1:]) and not isinstance(out[-1], SCALAR_DEFS) and not has_grid_wait(out[-1:]):
@@ -449,14 +608,19 @@ def _prune_role(seq: list) -> list:
           needed.update(_scalar_uses(op))
           kept.append(op)
       elif isinstance(op, ir.Loop):
-        body = mark(op.body)
-        needed.update(_scalar_uses(op))
-        kept.append(ir.Loop(op.iv, op.start, op.end, op.step, body))
+        while True:
+          before_n = len(needed)
+          body = mark(op.body)
+          if len(needed) == before_n: break
+        if body:
+          needed.update(_scalar_uses(op))
+          kept.append(ir.Loop(op.iv, op.start, op.end, op.step, body))
       elif isinstance(op, ir.If):
         e = mark(op.else_body)
         t = mark(op.then_body)
-        needed.add(op.cond.id)
-        kept.append(ir.If(op.cond, t, e))
+        if t or e:
+          needed.add(op.cond.id)
+          kept.append(ir.If(op.cond, t, e))
       else:
         needed.update(_scalar_uses(op))
         kept.append(op)
@@ -465,14 +629,21 @@ def _prune_role(seq: list) -> list:
   return mark(cleaned)
 
 def verify_split(sp: SplitProgram) -> None:
-  """Static safety checks: credit/semaphore balance and NoC multicast rules."""
+  """Static safety checks: credit/semaphore balance, async TID range, and NoC multicast rules."""
   posts: dict[int, int] = {}
   gets: dict[int, int] = {}
-  def walk(ops: list):
+  mcast_flags: set[str] = set()
+  waited_flags: set[str] = set()
+  def walk(ops: list, role: ir.Role):
     for op in ops:
       if isinstance(op, ir.SemOp):
         if op.kind == "post": posts[op.sem] = posts.get(op.sem, 0) + 1
         elif op.kind == "get": gets[op.sem] = gets.get(op.sem, 0) + 1
+      elif isinstance(op, ir.DmaRd) and isinstance(op.tid, int):
+        if not 4 <= op.tid <= 15:
+          raise ValueError(f"async dma_read tid={op.tid} must be in 4..15 (0..3 reserved)")
+      elif isinstance(op, ir.Wait):
+        if role == "brisc": waited_flags.add(op.flag.name)
       elif isinstance(op, ir.DmaMcast):
         if not op.l1_dst.grid or not op.flag.grid:
           raise ValueError(f"dma_mcast target {op.l1_dst} and flag {op.flag} must have grid=True")
@@ -483,12 +654,15 @@ def verify_split(sp: SplitProgram) -> None:
         for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
           if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
             raise ValueError(f"dma_mcast exceeds {buf.name}")
-      elif isinstance(op, ir.Loop): walk(op.body)
-      elif isinstance(op, ir.If): walk(op.then_body); walk(op.else_body)
-  for r in ir.ROLES: walk(sp.streams[r])
+        mcast_flags.add(op.flag.name)
+      elif isinstance(op, ir.Loop): walk(op.body, role)
+      elif isinstance(op, ir.If): walk(op.then_body, role); walk(op.else_body, role)
+  for r in ir.ROLES: walk(sp.streams[r], r)
   for sem in set(posts) | set(gets):
     if posts.get(sem, 0) != gets.get(sem, 0):
       raise AssertionError(f"semaphore {sem} imbalanced: posts={posts.get(sem, 0)} gets={gets.get(sem, 0)}")
+  if undrained := mcast_flags - waited_flags:
+    raise ValueError(f"dma_mcast flag(s) {sorted(undrained)} have no wait on BRISC (late arrivals corrupt next kernel)")
 
 def dump_split(sp: SplitProgram) -> str:
   parts = [f"=== {sp.kernel.name} (L1 end={sp.layout.l1_end:#x}, double_dst={sp.layout.double_dst}) ==="]

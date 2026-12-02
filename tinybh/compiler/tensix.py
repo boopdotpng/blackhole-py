@@ -96,11 +96,17 @@ def _stream_l1_addr(a: RvAsm, addr_r: int, cfg_word: int, gpr: int, wait_cond: i
 def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> int:
   """Compute L1 address into T0, including ring-buffer slot offset when depth > 1."""
   a.addr_reg(layout.l1_addr[l1.name], off, T0)
-  if l1.depth > 1:
-    a.li(T1, layout.cb_addr[l1.name])
-    a.emit(isa.lw(rd=T1, rs1=T1, imm=0 if is_prod else 16))
-    a.li(T2, l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
-    a.li(T2, (l1.nbytes + 63) & ~63); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+  if l1.depth > 1 and l1.name in layout.cb_addr:
+    a.lw_abs(T1, layout.cb_addr[l1.name] + (0 if is_prod else 16), T2)
+    if l1.depth & (l1.depth - 1) == 0:
+      a.emit(isa.andi(rd=T1, rs1=T1, imm=l1.depth - 1))
+    else:
+      a.li(T2, l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (l1.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0:
+      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else:
+      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
     a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
   return T0
 
@@ -130,23 +136,19 @@ class UnpackEmitter:
     self.layout = layout
     self.st = StateTracker()
 
-  def emit(self, a: RvAsm, op):
-    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
-    assert isinstance(op, ir.Load), f"TRISC0 cannot emit {op}"
+  def _load_cfg(self, op: ir.Load):
     to_dst = isinstance(op.dst, ir.DstBuf)
     unit = 1 if op.dst is ir.SrcReg.B else 0
     u = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[op.fmt]
     fmt_out = FMT_MAP[dtypes.fp32 if to_dst else (dtypes.bf16 if op.fmt is dtypes.fp32 else op.fmt)]
     bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
-    # SrcA holds 16x16 faces (256 datums); SrcB and Dst hold 8x16 faces (128 datums)
     face_datums = 256 if op.dst is ir.SrcReg.A else 128
     total_datums = op.n * face_datums
     faces = (total_datums + 255) // 256 if (bfp or to_dst) else 1
     x = total_datums // faces
     elem_sz = 4 if to_dst else (1 if op.fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
     dst_addr_val = (64 + self.layout.dst_base[op.dst.name] * 8 * 16) if to_dst else 64
-
     cfg_sets = [
       u.in_fmt(fmt_in), u.out_fmt(fmt_out), u.y_dim(1), u.z_dim(faces), u.x_dim(x),
       u.transpose(int(op.xpose)), u.lf8_e4m3(int(op.fmt is dtypes.e4m3)), u.override_fmt(1),
@@ -160,6 +162,42 @@ class UnpackEmitter:
       if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
     else:
       cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
+    return unit, to_dst, bfp, faces, x, cfg_sets
+
+  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
+    """Hoist loop-invariant UNPACK config before loop entry; invalidate any varying fields."""
+    by_unit: dict[int, list[ir.Load]] = {0: [], 1: []}
+    def scan(seq: list):
+      for op in seq:
+        if isinstance(op, ir.Load): by_unit[1 if op.dst is ir.SrcReg.B else 0].append(op)
+        elif isinstance(op, ir.Loop): scan(op.body)
+        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
+    scan(loop.body)
+    keep_cfg: dict[cfg.Field, int] = {}
+    keep_thd: dict[cfg.Field, int] = {}
+    for unit, loads in by_unit.items():
+      if not loads: continue
+      sigs = {
+        (isinstance(op.dst, ir.DstBuf), op.fmt, op.n, op.xpose,
+         self.layout.dst_base[op.dst.name] if isinstance(op.dst, ir.DstBuf) else -1)
+        for op in loads
+      }
+      if len(sigs) == 1:
+        _, to_dst, _, _, _, cfg_sets = self._load_cfg(loads[0])
+        self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0))
+        for s in cfg_sets: keep_cfg[s.field] = s.value
+        if unit == 0:
+          self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
+          keep_thd[cfg.THREAD.srca_override_addr] = int(not to_dst)
+    self.st.invalidate()
+    self.st.cfg.update(keep_cfg)
+    self.st.thd.update(keep_thd)
+
+  def emit(self, a: RvAsm, op):
+    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, ir.Load), f"TRISC0 cannot emit {op}"
+    unit, to_dst, bfp, faces, x, cfg_sets = self._load_cfg(op)
+    u = cfg.UNPACK[unit]
 
     self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0))
     if unit == 0:
@@ -223,6 +261,29 @@ class FpuEmitter:
       a.tt(isa.SETRWC(mask=0xF))
       self.st.misc["rwc_init"] = True
 
+  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
+    """Hoist loop-invariant FPU prologue & MatmulTile ADDR_MODs before loop entry."""
+    self.emit_prologue(a)
+    keep_cfg = dict(self.st.cfg)
+    keep_thd = {cfg.THREAD.dst_offset: 0}
+    mm_xposes: set[bool] = set()
+    has_other_am = False
+    def scan(seq: list):
+      nonlocal has_other_am
+      for op in seq:
+        if isinstance(op, ir.MatmulTile): mm_xposes.add(op.xpose_a)
+        elif isinstance(op, ir.Matmul): has_other_am = True
+        elif isinstance(op, ir.Loop): scan(op.body)
+        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
+    scan(loop.body)
+    if not has_other_am and len(mm_xposes) == 1:
+      self._set_tile32_addrmods(a, next(iter(mm_xposes)))
+      keep_thd = dict(self.st.thd)
+    self.st.invalidate()
+    self.st.cfg.update(keep_cfg)
+    self.st.thd.update(keep_thd)
+    self.st.misc["rwc_init"] = True
+
   def emit(self, a: RvAsm, op):
     self.emit_prologue(a)
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
@@ -255,6 +316,7 @@ class FpuEmitter:
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
     elif isinstance(op, ir.Matmul):
       # Fidelity loop outermost over all bm*bn distinct 8x16 Dst faces (0 Dst stalls when bm*bn >= 6)
+      self.st.misc.pop("mm_replay", None)
       self._set_face_addrmods(a)
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
@@ -281,11 +343,16 @@ class FpuEmitter:
       self._set_tile32_addrmods(a, op.xpose_a)
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
-      a.tt(isa.REPLAY(start=0, length=16, execute=1, record=1))
-      for am in (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5):
-        a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
-      for _ in range(op.fid - 1):
-        a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
+      if self.st.misc.get("mm_replay") == (base_row, op.xpose_a):
+        for _ in range(op.fid):
+          a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
+      else:
+        a.tt(isa.REPLAY(start=0, length=16, execute=1, record=1))
+        for am in (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5):
+          a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
+        for _ in range(op.fid - 1):
+          a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
+        self.st.misc["mm_replay"] = (base_row, op.xpose_a)
       a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):
       fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]

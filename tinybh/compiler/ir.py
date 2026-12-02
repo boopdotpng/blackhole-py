@@ -164,6 +164,7 @@ class SVal:
   def le(self, o): return self._bin("le", o)
   def gt(self, o): return self._bin("gt", o)
   def ge(self, o): return self._bin("ge", o)
+  def set(self, val: Scalar) -> SVal: self._k._emit(SMov(self, val)); return self
 
 Scalar = SVal | int
 VecSrc = DstBuf | float | int | SVal
@@ -172,6 +173,8 @@ VecSrc = DstBuf | float | int | SVal
 
 @dataclass(slots=True)
 class SImm: dst: SVal; val: int
+@dataclass(slots=True)
+class SMov: dst: SVal; val: Scalar
 @dataclass(slots=True)
 class SArg: dst: SVal; offset: int
 @dataclass(slots=True)
@@ -248,7 +251,7 @@ class VBcast: axis: Axis; dst: DstBuf; src: DstBuf; n: int
 
 # Internal sync ops inserted mechanically by split.py (never written by users)
 @dataclass(slots=True)
-class CbOp: kind: Literal["reserve", "push", "wait", "pop"]; buf: L1Buf
+class CbOp: kind: Literal["reserve", "push", "wait", "pop"]; buf: L1Buf; role: Role = "brisc"
 @dataclass(slots=True)
 class StallOp: stall: str; wait: str
 @dataclass(slots=True)
@@ -269,12 +272,42 @@ class Kernel:
     self._stack: list[list] = [self.body]
     self._next_s, self._next_arg = 0, 0
     self._next_l1, self._next_sf, self._next_dst = 0, 0, 0
+    self._next_tid: dict[int, int] = {0: 4, 1: 4}   # TIDs 0..3 reserved for fw/sync_rd/sync_wr/mcast+atomic
     self._core_cache: dict[str, SVal] = {}
+    self._epilogue: list = []
+
+  def on_exit(self, fn):
+    """Register a callback invoked at the end of trace() to emit epilogue ops (e.g., multicast drains)."""
+    self._epilogue.append(fn)
+
+  def run_epilogue(self):
+    while self._epilogue:
+      fns, self._epilogue = self._epilogue, []
+      for fn in fns: fn()
+
+  def alloc_tids(self, count: int, *, noc: int = 0) -> int:
+    """Allocate `count` contiguous NoC transaction IDs from the kernel's async pool (4..15)."""
+    if count < 1: raise ValueError(f"alloc_tids requires count >= 1, got {count}")
+    base = self._next_tid[noc]
+    if base + count > 16: raise ValueError(f"NoC{noc} async TID pool exhausted ({base} + {count} > 16)")
+    self._next_tid[noc] = base + count
+    return base
 
   def _emit(self, op): self._stack[-1].append(op); return op
   def _new_s(self, name: str = "") -> SVal:
     s = SVal(self, self._next_s, name); self._next_s += 1; return s
   def _sbin(self, op: str, a: Scalar, b: Scalar) -> SVal:
+    if op == "add":
+      if b == 0 and isinstance(a, SVal): return a
+      if a == 0 and isinstance(b, SVal): return b
+    elif op == "sub" and b == 0 and isinstance(a, SVal): return a
+    elif op == "mul":
+      if b == 1 and isinstance(a, SVal): return a
+      if a == 1 and isinstance(b, SVal): return b
+    elif op in ("div", "shl", "shr") and b == (1 if op == "div" else 0) and isinstance(a, SVal): return a
+    elif op in ("or", "xor"):
+      if b == 0 and isinstance(a, SVal): return a
+      if a == 0 and isinstance(b, SVal): return b
     d = self._new_s(); self._emit(SBin(d, op, a, b)); return d
 
   # Declarations
@@ -312,6 +345,7 @@ class Kernel:
   @property
   def grid_y(self) -> SVal: return self._core("grid_y")
   def imm(self, val: int, name: str = "") -> SVal: d = self._new_s(name); self._emit(SImm(d, val)); return d
+  def var(self, init: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); self._emit(SMov(d, init)); return d
   def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "", *, width: Literal[16, 32] = 32) -> SVal:
     d = self._new_s(name); self._emit(SLd(d, buf, off, width)); return d
   def sst(self, buf: L1Buf, off: Scalar, val: Scalar, *, width: Literal[16, 32] = 32, role: Role = "brisc"):

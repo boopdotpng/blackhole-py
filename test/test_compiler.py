@@ -141,7 +141,19 @@ class TestCompiler(unittest.TestCase):
       k = Kernel("bad_multicast")
       buf, flag = k.l1(fw.NOC_MAX_BURST, grid=True), k.sflag(grid=True)
       k.dma_mcast(buf, buf, Rect(0, 0, 2, 0), size, flag, 1, dst_off=offset, idx=idx)
+      k.wait(flag, 1, role="brisc")
       with self.assertRaises(ValueError): split_kernel(k)
+    # Missing BRISC drain wait on multicast flag is rejected statically
+    k_undrained = Kernel("undrained_mcast")
+    buf, flag = k_undrained.l1(64, grid=True), k_undrained.sflag(grid=True)
+    k_undrained.dma_mcast(buf, buf, Rect(0, 0, 2, 0), 64, flag, 1)
+    with self.assertRaises(ValueError): split_kernel(k_undrained)
+    # Reserved TIDs (< 4) rejected on async dma_read
+    k_bad_tid = Kernel("bad_tid")
+    p = k_bad_tid.param("x", Space.DRAM, dtypes.fp32)
+    b = k_bad_tid.l1(64, grid=True)
+    k_bad_tid.dma_rd(b, p, 64, tid=3)
+    with self.assertRaises(ValueError): split_kernel(k_bad_tid)
 
   def test_scalar_rv32_compile_and_pack(self):
     def scalar_sum(n: U32):
@@ -165,11 +177,12 @@ class TestCompilerHardware(unittest.TestCase):
   def test_hw_scalar_core_id_and_loop(self):
     def hw_scalar(n: U32):
       out = bh.l1(64, at=bh.Device.kernel_data_base + 0x4000)
-      bh.sst(out, 0, 0)
+      acc = bh.var(0)
+      with bh.loop(0, n) as i:
+        acc.set(acc + i)
+      bh.sst(out, 0, acc)
       bh.sst(out, 4, bh.core.id)
       bh.sst(out, 8, bh.core.x * 100 + bh.core.y)
-      with bh.loop(0, n) as i:
-        bh.sst(out, 0, bh.sld(out, 0) + i)
 
     dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
     try:
@@ -180,6 +193,29 @@ class TestCompilerHardware(unittest.TestCase):
         self.assertEqual(s, 45)
         self.assertEqual(cid, idx)
         self.assertEqual(xy, (idx // 10) * 100 + (idx % 10))
+    finally: dev.close()
+
+  def test_hw_multiphase_cb_and_trisc2_to_trisc0(self):
+    """Multi-tile DmaRd -> multi-offset Load, TRISC2 Store -> TRISC0 Load, and TRISC2 Store -> BRISC SLd with zero sflags."""
+    def multiphase(x: DRAM, out: DRAM):
+      lx = bh.l1(2 * 4096)
+      lmid = bh.l1(4096)
+      lo = bh.l1(4096)
+      bh.dma_read(lx, x, 2 * 4096)
+      a = bh.load(lx, dtypes.fp32, faces=8, off=0)
+      b = bh.load(lx, dtypes.fp32, faces=8, off=4096)
+      bh.store(lmid, a + b, dtypes.fp32)
+      c = bh.load(lmid, dtypes.fp32, faces=8)
+      bh.store(lo, c * 2.0, dtypes.fp32)
+      bh.dma_write(out, lo, 4096, noc=0)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(multiphase, grid=(1,))
+      x_np = np.arange(2048, dtype=np.float32) * 0.25 - 1.0
+      bx, bo = dev.array(x_np), dev.zeros(1024, dtypes.fp32)
+      kern(x=bx, out=bo).wait(5)
+      np.testing.assert_allclose(bo.numpy(), (x_np[:1024] + x_np[1024:]) * 2.0, rtol=1e-5, atol=1e-5)
     finally: dev.close()
 
   def test_hw_add_f32_graph_replay_and_profile(self):

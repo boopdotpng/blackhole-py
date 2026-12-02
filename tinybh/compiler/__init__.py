@@ -5,7 +5,7 @@ from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  return noc.NOC_SCRATCH if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.SyncAdd)) else ()
+  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.SyncAdd)) else ()
 
 def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
@@ -29,12 +29,14 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
       prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
       clobbers=_noc_clobbers,
       mmio_base=noc._noc_base(niu) if has_noc else None,
+      role=role,
     )
 
   # TRISC0 (Unpacker)
   if sp.streams["trisc0"]:
     upk = tensix.UnpackEmitter(lay)
-    images["trisc0"] = rv.emit_role(sp.streams["trisc0"], lay, upk.emit, mmio_base=fw.INSTRN_BUF, on_cf=upk.st.invalidate)
+    images["trisc0"] = rv.emit_role(sp.streams["trisc0"], lay, upk.emit, mmio_base=fw.INSTRN_BUF,
+                                    on_cf=upk.st.invalidate, on_loop=upk.hoist_loop, role="trisc0")
 
   # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
   if sp.streams["trisc1"]:
@@ -51,26 +53,31 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
           elif sv.id != sv0.id: break
         j += 1
       fpu.emit_prologue(a)
+      fpu.st.misc.pop("mm_replay", None)
       ve.emit_run(a, seq[i:j])
       return j - i
     def _t1_op(a, op):
       if isinstance(op, (ir.VReduce, ir.VBcast)):
         fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
         ve.emit_collective(a, op)
       elif isinstance(op, ir.VTileReduce):
         fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
         ve.emit_tile_reduce(a, op)
       elif isinstance(op, ir.VColMask):
         fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
         ve.emit_col_mask(a, op)
       else:
         fpu.emit(a, op)
-    images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF, on_cf=fpu.st.invalidate)
+    images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF,
+                                    on_cf=fpu.st.invalidate, on_loop=fpu.hoist_loop, role="trisc1")
 
   # TRISC2 (Packer)
   if sp.streams["trisc2"]:
     pk = tensix.PackEmitter(lay)
-    images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, mmio_base=fw.INSTRN_BUF, on_cf=pk.st.invalidate)
+    images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, mmio_base=fw.INSTRN_BUF, on_cf=pk.st.invalidate, role="trisc2")
 
   return images, lay
 

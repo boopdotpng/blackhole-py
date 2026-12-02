@@ -89,6 +89,7 @@ def dst_scope(mode: DstMode = DstMode.DOUBLE): return _k().dst_scope(mode)
 # ---- Scalar & DMA & Sync ----
 
 def imm(val: int, name: str = "") -> SVal: return _k().imm(val, name)
+def var(init: Scalar = 0, name: str = "") -> SVal: return _k().var(init, name)
 def sld(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name, width=32)
 def sld16(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name, width=16)
 def sst(buf: L1Buf, off: Scalar, val: Scalar, *, role: ir.Role = "brisc"): return _k().sst(buf, off, val, width=32, role=role)
@@ -119,6 +120,159 @@ def sync_add(flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, no
 def wait(flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: ir.Role | None = None):
   """Spin until flag[idx] reaches val. Every role waits (ordering all later work) unless role names a single one."""
   return _k().wait(flag, val, idx=idx, mode=mode, role=role)
+
+# ---- Structured work distribution, tile layout & compiler-managed async/mcast rings ----
+
+@contextmanager
+def for_units(total: Scalar, workers: int):
+  """Distribute `total` work items cyclically across `workers` cores, yielding `(local_idx, global_unit)`."""
+  units = (total + workers - 1 - core.id) // workers
+  with loop(0, units) as j:
+    yield j, core.id + j * workers
+
+def tile_row_off(r: Scalar, dtype: DType = dtypes.bf16) -> Scalar:
+  """Byte offset of face-0/face-2 row `r` (0..31) inside a standard 32x32 Blackhole tile (cols 16..31 at +face_bytes)."""
+  if dtype is dtypes.bf16: return (r >> 4) * 1024 + (r & 15) * 32
+  if dtype is dtypes.fp32: return (r >> 4) * 2048 + (r & 15) * 64
+  raise ValueError(f"tile_row_off supports bf16/fp32, got {dtype}")
+
+def tile_elem_off(r: Scalar, c: Scalar, dtype: DType = dtypes.bf16) -> Scalar:
+  """Byte offset of element `(r, c)` inside a horizontal strip of 32x32 Blackhole tiles."""
+  if dtype is dtypes.bf16: return (c >> 5) * 2048 + (r >> 4) * 1024 + ((c >> 4) & 1) * 512 + (r & 15) * 32 + (c & 15) * 2
+  if dtype is dtypes.fp32: return (c >> 5) * 4096 + (r >> 4) * 2048 + ((c >> 4) & 1) * 1024 + (r & 15) * 64 + (c & 15) * 4
+  raise ValueError(f"tile_elem_off supports bf16/fp32, got {dtype}")
+
+class PrefetchRing:
+  """Compiler-managed async DMA prefetch ring with automatic TID allocation and BRISC<->TRISC0 sync."""
+  def __init__(self, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               depth: int = 4, noc: int = 0):
+    if depth < 2: raise ValueError(f"prefetch_ring requires depth >= 2, got {depth}")
+    self.slot_bytes, self.total, self.issue, self.depth, self.noc = slot_bytes, total, issue, depth, noc
+    self.ahead = depth - 1
+    self.role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+    self.tid_base = _k().alloc_tids(depth, noc=noc)
+    self.buf = l1(depth * slot_bytes, grid=True)
+    self.sf_in = sflag(grid=True)
+    self.sf_done = sflag(grid=True)
+    with loop(0, self.ahead) as i:
+      with if_(i.lt(total)):
+        issue(i, self.buf, i * slot_bytes, self.tid_base + i)
+
+  @contextmanager
+  def step(self, idx: Scalar):
+    """Consume global step `idx` (0..total-1); yields byte offset in `self.buf` and pipelines prefetch of `idx + ahead`."""
+    slot = idx % self.depth
+    dma_wait(self.tid_base + slot, noc=self.noc)
+    sync_set(self.sf_in, idx + 1, role=self.role)
+    nxt = idx + self.ahead
+    with if_(nxt.lt(self.total)):
+      with if_(nxt.ge(self.depth)):
+        wait(self.sf_done, nxt + 1 - self.depth, role=self.role)
+      self.issue(nxt, self.buf, (nxt % self.depth) * self.slot_bytes, self.tid_base + nxt % self.depth)
+    wait(self.sf_in, idx + 1, role="trisc0")
+    try:
+      yield slot * self.slot_bytes
+    finally:
+      sync_set(self.sf_done, idx + 1, role="trisc0")
+
+def prefetch_ring(slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+                  depth: int = 4, noc: int = 0) -> PrefetchRing:
+  return PrefetchRing(slot_bytes, total, issue, depth=depth, noc=noc)
+
+class ColumnBcast:
+  """Column-leader streamed DRAM->L1 broadcast with automatic TID allocation and guaranteed end-of-kernel drain."""
+  def __init__(self, buf: L1Buf, count: int, nbytes: int,
+               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               rows: int = 10, depth: int = 6, noc: int = 0):
+    if not buf.grid: raise ValueError("column_bcast requires a grid=True L1 buffer")
+    if count < 1: raise ValueError(f"column_bcast requires count >= 1, got {count}")
+    self.buf, self.count, self.nbytes = buf, count, nbytes
+    self.sf = sflag(count, grid=True)
+    xd = builtins.min(depth, count)
+    tid_base = _k().alloc_tids(xd, noc=noc)
+    with if_(core.y.eq(0)):
+      col = Rect(core.x, 0, core.x, rows - 1)
+      with loop(0, xd) as g:
+        read_chunk(g, buf, g * nbytes, tid_base + g)
+      with loop(0, count) as h:
+        slot = h % xd
+        dma_wait(tid_base + slot, noc=noc)
+        dma_mcast(buf, buf, col, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h)
+        nxt = h + xd
+        with if_(nxt.lt(count)):
+          read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
+    drain_role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+    def _drain():
+      with loop(0, count) as h:
+        wait(self.sf, 1, idx=h, role=drain_role)
+    _k().on_exit(_drain)
+
+  def wait(self, idx: Scalar, *, role: ir.Role = "trisc0"):
+    wait(self.sf, 1, idx=idx, role=role)
+
+def column_bcast(buf: L1Buf, count: int, nbytes: int,
+                 read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+                 rows: int = 10, depth: int = 6, noc: int = 0) -> ColumnBcast:
+  return ColumnBcast(buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc)
+
+class McastRing:
+  """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain."""
+  def __init__(self, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0):
+    if depth < 2 * ahead: raise ValueError(f"mcast_ring requires depth ({depth}) >= 2 * ahead ({ahead})")
+    self.slot_bytes, self.total, self.issue = slot_bytes, total, issue
+    self.rows, self.depth, self.ahead, self.noc = rows, depth, ahead, noc
+    self.role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+    self.tid_base = _k().alloc_tids(ahead, noc=noc)
+    self.buf = l1(depth * slot_bytes, grid=True)
+    self.sf_a = sflag(grid=True)
+    self.sf_done = sflag(grid=True)
+    self.sf_cred = sflag(rows, grid=True)
+    self.lead = core.y.eq(0)
+    self.rect = Rect(core.x, 1, core.x, rows - 1)
+    with if_(self.lead):
+      with loop(0, ahead) as s0:
+        with if_(s0.lt(total)):
+          self._issue_checked(s0)
+    def _drain():
+      with if_(self.lead) as ld:
+        for y in range(1, rows): wait(self.sf_cred, total, idx=y, role=self.role)
+      with else_(ld):
+        with if_(total.gt(0)):
+          wait(self.sf_done, total, role=self.role)
+          sync_add(self.sf_cred, 1, idx=core.y, remote=(core.x, 0), noc=noc)
+      wait(self.sf_a, total, role=self.role)
+    _k().on_exit(_drain)
+
+  def _issue_checked(self, t: Scalar):
+    with if_(t.ge(self.depth)):
+      for y in range(1, self.rows): wait(self.sf_cred, t - self.depth + 1, idx=y, role=self.role)
+      wait(self.sf_done, t - self.depth + 1, role=self.role)
+    self.issue(t, self.buf, (t % self.depth) * self.slot_bytes, self.tid_base + t % self.ahead)
+
+  @contextmanager
+  def step(self, s: Scalar):
+    """Consume global step `s` (0..total-1); yields byte offset in `self.buf`."""
+    with if_(self.lead) as ld:
+      dma_wait(self.tid_base + s % self.ahead, noc=self.noc)
+      dma_mcast(self.buf, self.buf, self.rect, self.slot_bytes, self.sf_a, s + 1,
+                noc=self.noc, off=(s % self.depth) * self.slot_bytes, include_self=False)
+      sync_set(self.sf_a, s + 1, role=self.role)
+      with if_((s + self.ahead).lt(self.total)):
+        self._issue_checked(s + self.ahead)
+    with else_(ld):
+      with if_(s.gt(0)):
+        wait(self.sf_done, s, role=self.role)
+        sync_add(self.sf_cred, 1, idx=core.y, remote=(core.x, 0), noc=self.noc)
+    wait(self.sf_a, s + 1, role="trisc0")
+    try:
+      yield (s % self.depth) * self.slot_bytes
+    finally:
+      sync_set(self.sf_done, s + 1, role="trisc0")
+
+def mcast_ring(slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0) -> McastRing:
+  return McastRing(slot_bytes, total, issue, rows=rows, depth=depth, ahead=ahead, noc=noc)
 
 # ---- L1 <-> Register <-> Register ----
 
@@ -259,7 +413,9 @@ def build_kernel(name: str = "kernel", grid: tuple[int, ...] | None = (14, 10)):
   """Context manager that activates a Kernel for module-level DSL ops."""
   k = Kernel(name, grid)
   tok = _ACTIVE_KERNEL.set(k)
-  try: yield k
+  try:
+    yield k
+    k.run_epilogue()
   finally: _ACTIVE_KERNEL.reset(tok)
 
 def _resolve_spec(ann: Any) -> _ParamSpec | None:
@@ -301,6 +457,7 @@ def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: 
     if extra := set(consts) - used_consts:
       raise TypeError(f"{fn_name}(): unexpected compile-time constant(s): {sorted(extra)}")
     fn(*call_args, **call_kwargs)
+    k.run_epilogue()
   finally:
     _ACTIVE_KERNEL.reset(tok)
   return k

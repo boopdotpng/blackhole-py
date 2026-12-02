@@ -36,7 +36,9 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
       p = pos[0]; pos[0] += 1
       if clobbers is not None and (cr := clobbers(op)): clob_at.append((p, frozenset(cr)))
       d = getattr(op, "dst", None)
-      if isinstance(d, ir.SVal) and d.id not in first_def: first_def[d.id] = p
+      if isinstance(d, ir.SVal):
+        if d.id not in first_def: first_def[d.id] = p
+        elif isinstance(op, ir.SMov): last_use[d.id] = max(last_use.get(d.id, p), p)
       if isinstance(op, ir.Loop):
         first_def[op.iv.id] = p
         for v in (op.start, op.end):
@@ -95,6 +97,7 @@ class RvAsm:
     self.words: list[int] = []
     self.labels: dict[str, int] = {}
     self.fixups: list[tuple[int, str, Callable[[int], int]]] = []
+    self.helpers: dict[str, Callable[[RvAsm], None]] = {}
     self.regs = regs or {}
     self.gp_l1, self.gp_mmio = gp_l1, gp_mmio
     self._lid = 0
@@ -104,6 +107,11 @@ class RvAsm:
   def tt(self, w: int): self.words.append(isa.inline(int(w)))
   def label(self, name: str): self.labels[name] = len(self.words)
   def j(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=0, imm=off))); self.words.append(0)
+  def call(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=RA, imm=off))); self.words.append(0)
+  def ret(self): self.emit(isa.jalr(rd=ZERO, rs1=RA, imm=0))
+  def require_helper(self, name: str, emit_fn: Callable[[RvAsm], None]) -> str:
+    if name not in self.helpers: self.helpers[name] = emit_fn
+    return name
   def branch(self, fn, rs1: int, rs2: int, target: str):
     self.fixups.append((len(self.words), target, lambda off, f=fn, a=rs1, b=rs2: f(rs1=a, rs2=b, imm=off))); self.words.append(0)
   def j_cond(self, fn, rs1: int, rs2: int, target: str):
@@ -123,12 +131,15 @@ class RvAsm:
     if lo or not hi: self.emit(isa.addi(rd=rd, rs1=rd if hi else ZERO, imm=lo))
 
   def base_off(self, addr: int, tmp: int) -> tuple[int, int]:
-    """Resolve constant address to (base_reg, imm12) in 0 extra insns if near 0/GP_L1/GP_MMIO."""
+    """Resolve constant address to (base_reg, imm12) in 0 extra insns if near 0/GP_L1/GP_MMIO, else 1 lui."""
+    addr &= 0xFFFFFFFF
     if 0 <= addr < 2048: return ZERO, addr
     if self.gp_l1 is not None and -2048 <= addr - self.gp_l1 < 2048: return GP_L1, addr - self.gp_l1
     if self.gp_mmio is not None and -2048 <= addr - self.gp_mmio < 2048: return GP_MMIO, addr - self.gp_mmio
-    self.li(tmp, addr)
-    return tmp, 0
+    lo = (addr & 0xFFF) - ((addr & 0x800) << 1)
+    hi = ((addr - lo) >> 12) & 0xFFFFF
+    if hi: self.emit(isa.lui(rd=tmp, imm=hi)); return tmp, lo
+    return ZERO, lo
 
   def lw_abs(self, rd: int, addr: int, tmp: int = T0):
     b, off = self.base_off(addr, tmp); self.emit(isa.lw(rd=rd, rs1=b, imm=off))
@@ -154,16 +165,67 @@ class RvAsm:
       self.words[idx] = int(make(off)) & 0xFFFFFFFF
     return struct.pack(f"<{len(self.words)}I", *self.words)
 
+def _collect_nonneg(ops: list) -> set[int]:
+  """Provably non-negative 32-bit scalar IDs (safe for unsigned power-of-2 div/rem -> srli/andi)."""
+  mutated: set[int] = set()
+  def find_mut(seq: list):
+    for op in seq:
+      if isinstance(op, ir.SMov): mutated.add(op.dst.id)
+      elif isinstance(op, ir.Loop): find_mut(op.body)
+      elif isinstance(op, ir.If): find_mut(op.then_body); find_mut(op.else_body)
+  find_mut(ops)
+  nn: set[int] = set()
+  def is_nn(v: ir.Scalar) -> bool: return (isinstance(v, int) and v >= 0) or (isinstance(v, ir.SVal) and v.id in nn)
+  def scan(seq: list):
+    for op in seq:
+      if isinstance(op, ir.SImm) and op.val >= 0 and op.dst.id not in mutated: nn.add(op.dst.id)
+      elif isinstance(op, ir.SCore): nn.add(op.dst.id)
+      elif isinstance(op, ir.SLd) and op.width == 16 and op.dst.id not in mutated: nn.add(op.dst.id)
+      elif isinstance(op, ir.SBin) and op.dst.id not in mutated:
+        if op.op in ("eq", "ne", "lt", "le", "gt", "ge"): nn.add(op.dst.id)
+        elif op.op == "and" and (is_nn(op.a) or is_nn(op.b)): nn.add(op.dst.id)
+        elif op.op == "shr" and ((isinstance(op.b, int) and op.b > 0) or is_nn(op.a)): nn.add(op.dst.id)
+        elif op.op in ("add", "mul", "div", "rem", "or") and is_nn(op.a) and is_nn(op.b): nn.add(op.dst.id)
+      elif isinstance(op, ir.Loop):
+        if is_nn(op.start) and op.step > 0: nn.add(op.iv.id)
+        scan(op.body)
+      elif isinstance(op, ir.If):
+        scan(op.then_body); scan(op.else_body)
+  scan(ops)
+  return nn
+
+def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> tuple[int, int]:
+  """Resolve L1 scalar load/store address (base_reg, imm12), including CB ring offset when depth > 1."""
+  if buf.depth > 1 and buf.name in layout.cb_addr:
+    a.addr_reg(layout.l1_addr[buf.name], off, T0)
+    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else 16), T2)
+    if buf.depth & (buf.depth - 1) == 0:
+      a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
+    else:
+      a.li(T2, buf.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (buf.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0:
+      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else:
+      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
+    return T0, 0
+  if isinstance(off, int): return a.base_off(layout.l1_addr[buf.name] + off, T0)
+  return a.addr_reg(layout.l1_addr[buf.name], off, T0), 0
+
 def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None] | None = None, *,
               prologue: Callable[[RvAsm], None] | None = None,
               alloc_regs: tuple[int, ...] = ALLOC_REGS,
               clobbers: Callable[[object], tuple[int, ...]] | None = None,
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
-              on_cf: Callable[[], None] | None = None) -> bytes:
+              on_cf: Callable[[], None] | None = None,
+              on_loop: Callable[[RvAsm, ir.Loop], None] | None = None,
+              role: ir.Role | None = None) -> bytes:
   """Lower one role's structured op list to RV32IM + inline Tensix machine code."""
   if not ops: return b""
   regs = alloc_scalars(ops, alloc_regs, clobbers)
+  nonneg = _collect_nonneg(ops)
   gp_l1 = fw.CTRL_BASE + 0x800 if layout.ctrl_end > fw.CTRL_BASE else None
   a = RvAsm(regs)
   if gp_l1 is not None:
@@ -182,18 +244,24 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         continue
       op = seq[i]; i += 1
       if isinstance(op, ir.SImm): a.li(regs[op.dst.id], op.val)
+      elif isinstance(op, ir.SMov):
+        rd = regs[op.dst.id]
+        if isinstance(op.val, int): a.li(rd, op.val)
+        elif regs[op.val.id] != rd: a.emit(isa.addi(rd=rd, rs1=regs[op.val.id], imm=0))
       elif isinstance(op, ir.SArg): a.emit(isa.lw(rd=regs[op.dst.id], rs1=A0, imm=op.offset))
       elif isinstance(op, ir.SCore): a.emit(isa.lw(rd=regs[op.dst.id], rs1=ZERO, imm=CORE_ADDR[op.field]))
-      elif isinstance(op, ir.SBin): _emit_sbin(a, op, regs[op.dst.id])
+      elif isinstance(op, ir.SBin): _emit_sbin(a, op, regs[op.dst.id], nonneg)
       elif isinstance(op, ir.SLd):
-        r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
-        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=regs[op.dst.id], rs1=r, imm=0))
+        is_prod = role is not None and layout.cb_prod_role.get(op.buf.name) == role
+        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod)
+        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=regs[op.dst.id], rs1=b, imm=imm))
       elif isinstance(op, ir.SSt):
-        r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
+        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=True)
         v = a.reg(op.val, T1)
-        a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=r, rs2=v, imm=0))
+        a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=b, rs2=v, imm=imm))
       elif isinstance(op, ir.Loop):
-        if on_cf is not None: on_cf()
+        if on_loop is not None: on_loop(a, op)
+        elif on_cf is not None: on_cf()
         iv = regs[op.iv.id]
         if isinstance(op.start, int): a.li(iv, op.start)
         else: a.emit(isa.addi(rd=iv, rs1=regs[op.start.id], imm=0))
@@ -236,6 +304,14 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         raise NotImplementedError(f"no emitter for {op}")
 
   walk(ops)
+  if a.helpers:
+    l_ret = a.new_label("ret_stub")
+    a.j(l_ret)
+    for name, fn in a.helpers.items():
+      a.label(name)
+      fn(a)
+      a.ret()
+    a.label(l_ret)
   return a.finish()
 
 def _sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, tmp: int) -> int:
@@ -246,15 +322,38 @@ def _sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, 
     a.li(tmp, base); a.emit(isa.add(rd=rd, rs1=rd, rs2=tmp))
   return rd
 
-def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int):
-  ra, rb = a.reg(op.a, T0), a.reg(op.b, T1)
-  if op.op in _BIN_R: a.emit(_BIN_R[op.op](rd=rd, rs1=ra, rs2=rb))
-  elif op.op == "eq": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltiu(rd=rd, rs1=rd, imm=1))
-  elif op.op == "ne": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltu(rd=rd, rs1=ZERO, rs2=rd))
-  elif op.op == "gt": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra))
-  elif op.op == "le": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
-  elif op.op == "ge": a.emit(isa.slt(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
-  else: raise ValueError(f"unknown scalar op {op.op}")
+def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
+  lhs, rhs, kind = op.a, op.b, op.op
+  if kind in ("add", "mul", "and", "or", "xor") and isinstance(lhs, int) and isinstance(rhs, ir.SVal):
+    lhs, rhs = rhs, lhs
+  if isinstance(rhs, int):
+    ra = a.reg(lhs, T0)
+    if kind == "add" and -2048 <= rhs < 2048: a.emit(isa.addi(rd=rd, rs1=ra, imm=rhs)); return
+    if kind == "sub" and -2047 <= rhs <= 2048: a.emit(isa.addi(rd=rd, rs1=ra, imm=-rhs)); return
+    if kind == "and" and -2048 <= rhs < 2048: a.emit(isa.andi(rd=rd, rs1=ra, imm=rhs)); return
+    if kind == "or" and -2048 <= rhs < 2048: a.emit(isa.ori(rd=rd, rs1=ra, imm=rhs)); return
+    if kind == "xor" and -2048 <= rhs < 2048: a.emit(isa.xori(rd=rd, rs1=ra, imm=rhs)); return
+    if kind == "shl" and 0 <= rhs < 32: a.emit(isa.slli(rd=rd, rs1=ra, shamt=rhs)); return
+    if kind == "shr" and 0 <= rhs < 32: a.emit(isa.srli(rd=rd, rs1=ra, shamt=rhs)); return
+    if kind == "lt" and -2048 <= rhs < 2048: a.emit(isa.slti(rd=rd, rs1=ra, imm=rhs)); return
+    if kind == "ge" and -2048 <= rhs < 2048: a.emit(isa.slti(rd=rd, rs1=ra, imm=rhs)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1)); return
+    if kind == "mul" and rhs > 0 and (rhs & (rhs - 1)) == 0: a.emit(isa.slli(rd=rd, rs1=ra, shamt=rhs.bit_length() - 1)); return
+    lhs_nn = (isinstance(lhs, int) and lhs >= 0) or (isinstance(lhs, ir.SVal) and lhs.id in nonneg)
+    if lhs_nn and rhs > 0 and (rhs & (rhs - 1)) == 0:
+      if kind == "div": a.emit(isa.srli(rd=rd, rs1=ra, shamt=rhs.bit_length() - 1)); return
+      if kind == "rem":
+        mask = rhs - 1
+        if mask < 2048: a.emit(isa.andi(rd=rd, rs1=ra, imm=mask))
+        else: a.li(T1, mask); a.emit(isa.and_(rd=rd, rs1=ra, rs2=T1))
+        return
+  ra, rb = a.reg(lhs, T0), a.reg(rhs, T1)
+  if kind in _BIN_R: a.emit(_BIN_R[kind](rd=rd, rs1=ra, rs2=rb))
+  elif kind == "eq": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltiu(rd=rd, rs1=rd, imm=1))
+  elif kind == "ne": a.emit(isa.sub(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.sltu(rd=rd, rs1=ZERO, rs2=rd))
+  elif kind == "gt": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra))
+  elif kind == "le": a.emit(isa.slt(rd=rd, rs1=rb, rs2=ra)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
+  elif kind == "ge": a.emit(isa.slt(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
+  else: raise ValueError(f"unknown scalar op {kind}")
 
 def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
   r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)

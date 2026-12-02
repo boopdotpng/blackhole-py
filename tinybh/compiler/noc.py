@@ -73,42 +73,20 @@ def _emit_worker_coord(a: RvAsm, x_val: ir.Scalar, y_val: ir.Scalar, dst_r: int)
   a.emit(isa.slli(rd=T1, rs1=T1, shamt=6))
   a.emit(isa.or_(rd=dst_r, rs1=dst_r, rs2=T1))
 
-def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
-  """Lower DmaRd / DmaWr (power-of-2 interleaved DRAM, bank-local DRAM, or Host PCIe) + wait."""
-  is_wr = isinstance(op, ir.DmaWr)
+def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_rd: bool):
+  """Shared per-role DMA loop subroutine. Args: N0=ext_lo, N1=ext_hi, N2=l1_addr, N3=nbytes, (async_rd: N4=tid)."""
   tid = 2 if is_wr else 1
-  atid = None if is_wr else op.tid   # async read: issue only, dma_wait(tid) completes it
   cbuf = _cbuf(niu, WRITE_BUF if is_wr else READ_BUF)
+  cb = T2 if async_rd else N4
 
-  # N0 = lo, N1 = hi (64-bit ext addr + ext_off), N2 = local L1 addr, N3 = bytes left
-  a.emit(isa.lw(rd=N0, rs1=A0, imm=op.ext.offset))
-  a.emit(isa.lw(rd=N1, rs1=A0, imm=op.ext.offset + 4))
-  off_r = a.reg(op.ext_off, T0)
-  if off_r != ZERO:
-    a.emit(isa.add(rd=N0, rs1=N0, rs2=off_r))
-    a.emit(isa.sltu(rd=T1, rs1=N0, rs2=off_r))
-    a.emit(isa.add(rd=N1, rs1=N1, rs2=T1))
-  a.addr_reg(layout.l1_addr[op.l1.name], op.l1_off, N2)
-  # Add ring slot offset when depth > 1: (counter % depth) * align64(nbytes)
-  if op.l1.depth > 1:
-    a.li(T0, layout.cb_addr[op.l1.name])
-    a.emit(isa.lw(rd=T1, rs1=T0, imm=16 if is_wr else 0))  # cons for wr, prod for rd
-    a.li(T2, op.l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
-    a.li(T2, (op.l1.nbytes + 63) & ~63); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
-    a.emit(isa.add(rd=N2, rs1=N2, rs2=T1))
-  if isinstance(op.nbytes, int): a.li(N3, op.nbytes)
-  else: a.emit(isa.addi(rd=N3, rs1=a.regs[op.nbytes.id], imm=0))
-
-  # Program tid once; N4 = cbuf base
-  a.li(N4, cbuf)
-  _wait_idle(a, N4)
-  if atid is None: a.li(T0, tid << 10)
-  elif isinstance(atid, int): a.li(T0, atid << 10)
-  else: a.emit(isa.slli(rd=T0, rs1=a.regs[atid.id], shamt=10))
-  a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.li(cb, cbuf)
+  _wait_idle(a, cb)
+  if async_rd: a.emit(isa.slli(rd=T0, rs1=N4, shamt=10))
+  else: a.li(T0, tid << 10)
+  a.emit(isa.sw(rs1=cb, rs2=T0, imm=PACKET_TAG))
 
   # Chunked transfer loop (decodes interleaved DRAM / bank-local DRAM / PCIe per device.py)
-  # N5 = chunk size, N6 = addr_lo_out, N7 = coord
+  # N5 = chunk size, N6 = addr_lo_out, N7 = coord, T1 = hi_out
   l_loop, l_bank, l_pcie, l_send, l_done = (a.new_label(p) for p in ("dmal", "dmab", "dmap", "dmas", "dmad"))
   a.label(l_loop)
   a.branch(isa.beq, N3, ZERO, l_done)
@@ -132,8 +110,16 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   a.li(T1, 32); a.emit(isa.sub(rd=T1, rs1=T1, rs2=T0))
   a.emit(isa.sll(rd=N7, rs1=N7, rs2=T1)); a.emit(isa.or_(rd=T2, rs1=T2, rs2=N7))        # T2 = page index
   a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.NUM_DRAM_BANKS))                                # banks (7 or 8)
-  a.emit(isa.remu(rd=N7, rs1=T2, rs2=T1))                                               # N7 = bank
+  l_div7, l_adiv = a.new_label("div7"), a.new_label("adiv")
+  a.emit(isa.addi(rd=N7, rs1=T1, imm=-8))
+  a.branch(isa.bne, N7, ZERO, l_div7)
+  a.emit(isa.andi(rd=N7, rs1=T2, imm=7))                                                # fast path: 8 banks
+  a.emit(isa.srli(rd=T2, rs1=T2, shamt=3))
+  a.j(l_adiv)
+  a.label(l_div7)
+  a.emit(isa.remu(rd=N7, rs1=T2, rs2=T1))                                               # N7 = bank (7 banks)
   a.emit(isa.divu(rd=T2, rs1=T2, rs2=T1))                                               # T2 = stripe
+  a.label(l_adiv)
   a.emit(isa.sll(rd=T0, rs1=T2, rs2=T0)); a.emit(isa.add(rd=N6, rs1=T0, rs2=N6))        # N6 = stripe*page + within
   a.emit(isa.lw(rd=T0, rs1=ZERO, imm=fw.CORE_ID)); a.emit(isa.srli(rd=T0, rs1=T0, shamt=3))
   a.emit(isa.add(rd=T2, rs1=T2, rs2=T0))                                                # rotate across 3 ports by core_id//8
@@ -170,26 +156,27 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   if not is_wr:
     l_cap = a.new_label("cap")
     a.label(l_cap)
-    if atid is None or isinstance(atid, int):
-      a.lw_abs(T0, _noc_base(niu) + fw.NOC_OUTSTANDING + (tid if atid is None else atid) * 4, T2)
-    else:
-      a.li(T2, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.regs[atid.id], shamt=2))
+    if async_rd:
+      a.li(T2, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=N4, shamt=2))
       a.emit(isa.add(rd=T2, rs1=T2, rs2=T0)); a.emit(isa.lw(rd=T0, rs1=T2, imm=0))
+    else:
+      a.lw_abs(T0, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4, T2)
     a.emit(isa.sltiu(rd=T0, rs1=T0, imm=4))
     a.branch(isa.beq, T0, ZERO, l_cap)
-  _wait_idle(a, N4)
+  if async_rd: a.li(cb, cbuf)
+  _wait_idle(a, cb)
   if is_wr:
-    a.emit(isa.sw(rs1=N4, rs2=N2, imm=TARG_LO))
-    a.emit(isa.sw(rs1=N4, rs2=N6, imm=RET_LO))
-    a.emit(isa.sw(rs1=N4, rs2=T1, imm=RET_MID))
-    a.emit(isa.sw(rs1=N4, rs2=N7, imm=RET_COORD))
+    a.emit(isa.sw(rs1=cb, rs2=N2, imm=TARG_LO))
+    a.emit(isa.sw(rs1=cb, rs2=N6, imm=RET_LO))
+    a.emit(isa.sw(rs1=cb, rs2=T1, imm=RET_MID))
+    a.emit(isa.sw(rs1=cb, rs2=N7, imm=RET_COORD))
   else:
-    a.emit(isa.sw(rs1=N4, rs2=N6, imm=TARG_LO))
-    a.emit(isa.sw(rs1=N4, rs2=T1, imm=TARG_MID))
-    a.emit(isa.sw(rs1=N4, rs2=N7, imm=TARG_COORD))
-    a.emit(isa.sw(rs1=N4, rs2=N2, imm=RET_LO))
-  a.emit(isa.sw(rs1=N4, rs2=N5, imm=AT_LEN_BE))
-  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
+    a.emit(isa.sw(rs1=cb, rs2=N6, imm=TARG_LO))
+    a.emit(isa.sw(rs1=cb, rs2=T1, imm=TARG_MID))
+    a.emit(isa.sw(rs1=cb, rs2=N7, imm=TARG_COORD))
+    a.emit(isa.sw(rs1=cb, rs2=N2, imm=RET_LO))
+  a.emit(isa.sw(rs1=cb, rs2=N5, imm=AT_LEN_BE))
+  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=cb, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
 
   # Advance pointers
   a.emit(isa.add(rd=N0, rs1=N0, rs2=N5)); a.emit(isa.sltu(rd=T0, rs1=N0, rs2=N5)); a.emit(isa.add(rd=N1, rs1=N1, rs2=T0))
@@ -198,11 +185,48 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   a.j(l_loop)
 
   a.label(l_done)
-  _wait_idle(a, N4)
-  if atid is not None: return
+  if async_rd: a.li(cb, cbuf)
+  _wait_idle(a, cb)
+  if async_rd: return
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + tid * 4)
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4)
   a.emit(isa.fence())
+
+def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
+  """Lower DmaRd / DmaWr via a shared per-role RV32 subroutine (keeps code compact)."""
+  is_wr = isinstance(op, ir.DmaWr)
+  atid = None if is_wr else op.tid   # async read: issue only, dma_wait(tid) completes it
+
+  # N0 = lo, N1 = hi (64-bit ext addr + ext_off), N2 = local L1 addr, N3 = bytes left
+  a.emit(isa.lw(rd=N0, rs1=A0, imm=op.ext.offset))
+  a.emit(isa.lw(rd=N1, rs1=A0, imm=op.ext.offset + 4))
+  off_r = a.reg(op.ext_off, T0)
+  if off_r != ZERO:
+    a.emit(isa.add(rd=N0, rs1=N0, rs2=off_r))
+    a.emit(isa.sltu(rd=T1, rs1=N0, rs2=off_r))
+    a.emit(isa.add(rd=N1, rs1=N1, rs2=T1))
+  a.addr_reg(layout.l1_addr[op.l1.name], op.l1_off, N2)
+  # Add ring slot offset when depth > 1: (counter % depth) * align64(nbytes)
+  if op.l1.depth > 1 and op.l1.name in layout.cb_addr:
+    a.lw_abs(T1, layout.cb_addr[op.l1.name] + (16 if is_wr else 0), T0)
+    if op.l1.depth & (op.l1.depth - 1) == 0:
+      a.emit(isa.andi(rd=T1, rs1=T1, imm=op.l1.depth - 1))
+    else:
+      a.li(T2, op.l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (op.l1.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0:
+      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else:
+      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=N2, rs1=N2, rs2=T1))
+  if isinstance(op.nbytes, int): a.li(N3, op.nbytes)
+  else: a.emit(isa.addi(rd=N3, rs1=a.regs[op.nbytes.id], imm=0))
+  if atid is not None:
+    if isinstance(atid, int): a.li(N4, atid)
+    else: a.emit(isa.addi(rd=N4, rs1=a.regs[atid.id], imm=0))
+
+  hname = f"__dma_{'wr' if is_wr else ('rd_a' if atid is not None else 'rd')}_{niu}"
+  a.call(a.require_helper(hname, lambda asm, n=niu, w=is_wr, ar=(atid is not None): _emit_dma_helper(asm, n, w, ar)))
 
 def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
   """Spin until every read issued with transaction id op.tid has landed in L1."""
@@ -275,9 +299,9 @@ def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
   a.emit(isa.sw(rs1=N4, rs2=N0, imm=TARG_LO))
   a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=TARG_MID))
   a.emit(isa.sw(rs1=N4, rs2=N1, imm=TARG_COORD))
-  a.li(T0, 4 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  a.li(T0, 3 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
   a.li(T0, (1 << 12) | (31 << 2)); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
   a.emit(isa.sw(rs1=N4, rs2=a.reg(op.delta, T0), imm=AT_DATA))
   a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
   _wait_idle(a, N4)
-  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 4 * 4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)

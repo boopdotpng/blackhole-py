@@ -514,10 +514,14 @@ class SfpuEmitter:
     if not op.causal:
       for half_off in (0, 32):
         body = sfpu_lat.fix_sfpu_hazards(emit_group(None, drow + half_off), is_loop=True)
-        for _ in range(4):
-          for ins in body: a.tt(ins)
-          a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
-          a.tt(isa.INCRWC(dst=4))
+        a.li(T0, 4)
+        l_top = a.new_label("cmk")
+        a.label(l_top)
+        for ins in body: a.tt(ins)
+        a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
+        a.tt(isa.INCRWC(dst=4))
+        a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
+        a.branch(isa.bne, T0, ZERO, l_top)
         a.tt(isa.SETRWC(mask=0xF))
     else:
       for g in range(8):
