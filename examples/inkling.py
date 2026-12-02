@@ -849,6 +849,43 @@ def k_headnorm(x: DRAM[dtypes.bf16], scale: DRAM[dtypes.bf16], out: DRAM[dtypes.
     bh.dma_write(out, lo, hw * 2048, ext_off=h * hw * 2048, noc=0)
 
 
+class TpSum:
+  """Tensor-parallel (TP=2) all-reduce of FP32 partial tiles between the same worker on both cards.
+
+  Each card holds half of a row-parallel matmul's K dimension, so every output tile is the sum of two FP32 partials.
+  The worker stores its partials, puts them into the same worker's `recv` on the peer card (the cross-device dma_put
+  goes over the ERISC bridge), waits for the peer's, and returns mine + peer. FP32 addition is commutative, so both
+  cards get bit-identical sums and stay in lockstep. `recv` is double-buffered by step parity with cumulative per-slot
+  flags: a card only sends step s + 2 into a slot after the peer sent step s + 1, which its packer could only do after
+  its unpacker consumed step s from that slot.
+  """
+  def __init__(self, ntiles: int):
+    self.n = ntiles
+    self.send = bh.l1(ntiles * 4096)
+    self.recv = bh.l1(2 * ntiles * 4096, grid=True)
+    self.sf = bh.sflag(2, grid=True)
+
+  def exchange(self, step):
+    """Send this step's stored partials and wait for the peer's. Call after store() of every tile."""
+    par = step & 1
+    bh.dma_put(self.recv, self.send, (bh.core.x, bh.core.y), self.n * 4096, flag=self.sf, idx=par,
+               dst_off=par * (self.n * 4096), noc=0, device=1 - bh.core.device)
+    bh.wait(self.sf, (step >> 1) + 1, idx=par, role="trisc0")
+
+  def store(self, i, acc): bh.store(self.send, acc, dtypes.fp32, off=i * 4096)
+
+  def total(self, step, i):
+    """mine + peer for tile i (after exchange)."""
+    return (bh.load(self.send, dtypes.fp32, faces=8, off=i * 4096) +
+            bh.load(self.recv, dtypes.fp32, faces=8, off=((step & 1) * self.n + i) * 4096))
+
+  def __call__(self, acc, step=0):
+    """Single-tile all-reduce: returns the summed tile as a new Dst value."""
+    self.store(0, acc)
+    self.exchange(step)
+    return self.total(step, 0)
+
+
 def _conv_epilogue(acc, col, ly, llag, ltap, lres, row64, lo_f32, meta,
                    taps, history, residual, out, *, ct: int, resid, prompt, norm: float):
   """Fused causal 4-tap depthwise conv + history update + optional FP32 residual add on one output tile `acc`."""
@@ -943,8 +980,10 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
                   history: DRAM[dtypes.bf16], residual: DRAM[dtypes.fp32], table: DRAM[dtypes.u32],
                   out: DRAM[dtypes.fp32],
                   *, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType,
-                  norm: float, workers: int, ksplit: int = 1, depth: int = 5, fid: int | None = None, flags: bh.U32):
-  """Fused matmul + 4-tap depthwise conv + history update + optional FP32 residual add (for mm:o + attn_sconv)."""
+                  norm: float, workers: int, ksplit: int = 1, depth: int = 5, fid: int | None = None, tp: int = 1,
+                  flags: bh.U32):
+  """Fused matmul + 4-tap depthwise conv + history update + optional FP32 residual add (for mm:o + attn_sconv).
+  tp=2: row-parallel over two cards (each holds half of K); partials are all-reduced before the epilogue."""
   kt, nt = k0 // 32, n // 32
   kgroups = kt // group
   assert kgroups % ksplit == 0 and (ksplit == 1 or workers >= nt)
@@ -962,6 +1001,8 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
   llag, ltap = bh.l1(3 * 2048), bh.l1(4 * 2048)
   lres = bh.l1(4096)
   lo_f32 = bh.l1(4096, depth=2)
+  assert tp in (1, 2) and (tp == 1 or ksplit == 1), "TpSum steps must be every unit (ksplit=1)"
+  tps = TpSum(1) if tp == 2 else None
   total_u = nt * ksplit
   units = (total_u + workers - 1 - bh.core.id) // workers
 
@@ -991,6 +1032,7 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
         with bh.loop(0, group) as g:
           bh.mvmul_tile(acc, b=(lx, xoff + g * 2048, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
     if ksplit == 1:
+      if tps is not None: acc = tps(acc, j)
       _conv_epilogue(acc, col, ly, llag, ltap, lres, row64, lo_f32, meta, taps, history, residual, out,
                      ct=nt, resid=resid, prompt=prompt, norm=norm)
     else:
@@ -1011,11 +1053,14 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
 def k_q_headnorm(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRAM[dtypes.bf16], r_scale: DRAM[dtypes.bf16],
                  q_out: DRAM[dtypes.bf16], rv_out: DRAM[dtypes.bf16], qp_out: DRAM[dtypes.bf16], tau: Host[dtypes.fp32],
                  *, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType, workers: int,
-                 ksplit: int = 2, depth: int = 6, fid: int | None = None, use_tau: bh.U32):
-  """Fused K-split mm:q + headnorm(q) + headnorm(rv). ksplit=2 splits K into 4-tile half-groups (410 units / 138 cores = 99% balance)."""
+                 ksplit: int = 2, depth: int = 6, fid: int | None = None, nh: int = H, use_tau: bh.U32):
+  """Fused K-split mm:q + headnorm(q) + headnorm(rv). ksplit=2 splits K into 4-tile half-groups (410 units / 138 cores = 99% balance).
+  Output columns (nh local heads): q [0, nh*HT), gate [nh*HT, 2*nh*HT) -> qp, rv [2*nh*HT, +nh/2), then sink -> qp."""
   kt, nt = k0 // 32, n // 32
   kgroups = kt // group
-  assert ksplit in (1, 2) and workers >= H * HT
+  q_t, rv_t0 = nh * HT, 2 * nh * HT
+  rv_t1 = rv_t0 + nh // 2
+  assert ksplit in (1, 2) and workers >= q_t and nt == rv_t1 + 1
   hgroup = group // 2 if ksplit == 2 else group
   assert group % hgroup == 0 and (kt // hgroup) % ksplit == 0
   kpg = (kt // hgroup) // ksplit
@@ -1053,7 +1098,7 @@ def k_q_headnorm(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRAM[
                          workers=workers, rows=MM_ROWS, depth=MM_XDEPTH)
 
   def epilogue(acc, col):
-    with bh.if_(col.lt(H * HT)) as is_q:
+    with bh.if_(col.lt(q_t)) as is_q:
       t = col & 3
       with bh.if_(t.eq(0)) as is_lead:
         bh.dma_read(lqs, q_scale, HT * 2048, ext_off=col * 2048)
@@ -1075,8 +1120,8 @@ def k_q_headnorm(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRAM[
         lead = ((ksplit - 1) * nt + col - t) % workers
         bh.dma_put(lq_peer, lq_tmp, (lead // MM_ROWS, lead % MM_ROWS), 2048, flag=sf_q, dst_off=(t - 1) * 2048, noc=0)
     with bh.else_(is_q):
-      with bh.if_(col.ge(192) & col.lt(204)) as is_r:
-        rh = col - 192
+      with bh.if_(col.ge(rv_t0) & col.lt(rv_t1)) as is_r:
+        rh = col - rv_t0
         bh.dma_read(lrs, r_scale, 2048, ext_off=rh * 2048)
         d = bh.rnd_bf16(acc) * bh.load(lrs, dtypes.bf16, faces=8)
         f = bh.minimum(R_CLIP * bh.rcp(bh.sqrt(bh.face_sum(d * d) + 1e-30) + EPS), 1.0)
@@ -1122,10 +1167,12 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
                sel: DRAM[dtypes.bf16], table: DRAM[dtypes.u32],
                k_cache: DRAM[dtypes.bf16], v_cache: DRAM[dtypes.bf16],
                *, k0: int, group: int, pitch: int, w_dtype: bh.DType,
-               workers: int, depth: int = 6, fid: int | None = None,
+               workers: int, depth: int = 6, fid: int | None = None, nkv: int = KV,
                nblk: bh.U32, flags: bh.U32):
   """Fused K+V projection + 4-tap sconv (optional dyn) + headnorm (K: L2-clip, V: RMS) + KV cache append in 1 launch.
-  Left columns (x < k_cols) compute K; right columns (x >= k_cols) compute V; ksplit=2 half-groups when both halves >= 66 cores."""
+  Left columns (x < k_cols) compute K; right columns (x >= k_cols) compute V; ksplit=2 half-groups when both halves >= 66 cores.
+  nkv local KV heads: output tiles [0, nkv*HT) plus, with KV_DYN, the dynamic-conv gate tile nkv*HT."""
+  nkt = nkv * HT
   kt = k0 // 32
   kgroups = kt // group
   n_cols = (workers + MM_ROWS - 1) // MM_ROWS
@@ -1133,8 +1180,8 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
   k_w = k_cols * MM_ROWS
   v_w = workers - k_w
   last_rows = workers % MM_ROWS or MM_ROWS
-  ksplit = 2 if min(k_w, v_w) >= 66 else 1
-  assert min(k_w, v_w) >= 33 * ksplit
+  ksplit = 2 if min(k_w, v_w) >= 2 * (nkt + 1) else 1
+  assert min(k_w, v_w) >= (nkt + 1) * ksplit
   hgroup = group // 2 if ksplit == 2 else group
   assert group % hgroup == 0 and (kt // hgroup) % ksplit == 0
   kpg = (kt // hgroup) // ksplit
@@ -1142,7 +1189,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
   hgb, hxb = hgroup * tb, hgroup * 2048
   dyn = (flags & KV_DYN).ne(0)
   prompt = (flags & KV_PROMPT).ne(0)
-  nt = 32 + dyn
+  nt = nkt + dyn
 
   lx = bh.l1(kt * 2048, grid=True)
   lpart = bh.l1(4096, grid=True) if ksplit == 2 else None
@@ -1203,7 +1250,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
           bh.mvmul_tile(acc, b=(lx, xoff + g * 2048, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
 
     def finish_kv(acc):
-      with bh.if_(dyn & col.eq(32)):
+      with bh.if_(dyn & col.eq(nkt)):
         bh.store(ldyn, acc, dtypes.bf16)
         bh.sync_set(sf_dyn, 1, role="trisc2")
         bh.wait(sf_dyn, 1, role="brisc")
@@ -1214,16 +1261,16 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
         with bh.else_(v_side):
           bh.dma_mcast(ldyn, ldyn, bh.Rect(0, 0, k_cols - 1, MM_ROWS - 1), 2048, sf_dyn, 2, noc=0, include_self=False)
         bh.sync_set(sf_dyn, 2, role="brisc")
-      with bh.if_(col.lt(32)):
+      with bh.if_(col.lt(nkt)):
         dy = bh.rnd_bf16(acc)
         bh.store(ly, dy, dtypes.bf16)
         with bh.dma_batch():
           with bh.if_(is_v) as v_side:
             with bh.loop(0, 4) as l:
-              bh.dma_read(ltap, v_taps, 2048, l1_off=l * 2048, ext_off=(l * 32 + col) * 2048)
+              bh.dma_read(ltap, v_taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
           with bh.else_(v_side):
             with bh.loop(0, 4) as l:
-              bh.dma_read(ltap, k_taps, 2048, l1_off=l * 2048, ext_off=(l * 32 + col) * 2048)
+              bh.dma_read(ltap, k_taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
         with bh.if_(dyn):
           bh.dma_read(lsel, sel, 4 * 2048, ext_off=(col >> 2) * 4 * 2048)
           bh.wait(sf_dyn, 2, role="trisc0")
@@ -1244,7 +1291,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
             with bh.dma_batch():
               with bh.loop(1, 4) as lag:
                 with bh.if_(pos.ge(lag) & (prompt.eq(0) | lr.lt(lag))):
-                  h_ext = ((slot * 4 + ((pos - lag) & 3)) * 32 + col) * 64
+                  h_ext = ((slot * 4 + ((pos - lag) & 3)) * nkt + col) * 64
                   with bh.if_(is_v) as v_side:
                     bh.dma_read(row64, v_hist, 64, l1_off=(lag - 1) * 64, ext_off=h_ext)
                   with bh.else_(v_side):
@@ -1265,7 +1312,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
             with bh.loop(0, 8) as w:
               bh.sst(row64, w * 4, bh.sld(ly, src + w * 4))
               bh.sst(row64, 32 + w * 4, bh.sld(ly, src + 512 + w * 4))
-            h_ext = ((slot * 4 + (pos & 3)) * 32 + col) * 64
+            h_ext = ((slot * 4 + (pos & 3)) * nkt + col) * 64
             with bh.if_(is_v) as v_side:
               bh.dma_write(v_hist, row64, 64, ext_off=h_ext, noc=0)
             with bh.else_(v_side):
@@ -1302,7 +1349,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
             bh.store(lo_kv, di * f, dtypes.bf16, off=ti * 2048)
           pos0, slot0 = bh.sld(meta, 0), bh.sld(meta, 8)
           with bh.if_(prompt & n_chunk.eq(32) & (pos0 & 31).eq(0)) as bulk:
-            base = ((slot0 * nblk + (pos0 >> 5) % nblk) * KV + h) * HT * 2048
+            base = ((slot0 * nblk + (pos0 >> 5) % nblk) * nkv + h) * HT * 2048
             with bh.if_(is_v) as v_side:
               bh.dma_write(v_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
             with bh.else_(v_side):
@@ -1312,7 +1359,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
               with bh.loop(0, 32) as r:
                 with bh.if_(bh.sld(meta, r * 64 + 4)):
                   pos, slot = bh.sld(meta, r * 64), bh.sld(meta, r * 64 + 8)
-                  base = ((slot * nblk + (pos >> 5) % nblk) * KV + h) * HT * 2048
+                  base = ((slot * nblk + (pos >> 5) % nblk) * nkv + h) * HT * 2048
                   with bh.loop(0, HT) as ti:
                     for fc in (0, 512):
                       l1o = ti * 2048 + bh.tile_row_off(r) + fc
@@ -1345,8 +1392,10 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
 
 def k_attention_fused(q: DRAM[dtypes.bf16], rv: DRAM[dtypes.bf16], qp: DRAM[dtypes.bf16], kcache: DRAM[dtypes.bf16],
                       vcache: DRAM[dtypes.bf16], rps: DRAM[dtypes.bf16], table: DRAM[dtypes.u32], out: DRAM[dtypes.bf16],
-                      *, sink_tile: int, gate_t0: int, workers: int, nblk: bh.U32, sliding: bh.U32):
-  """SplitKV online FlashDecoding with binary-tree reduction + fused sigmoid(gate) epilogue across all workers."""
+                      *, sink_tile: int, gate_t0: int, workers: int, nkv: int = KV, nblk: bh.U32, sliding: bh.U32):
+  """SplitKV online FlashDecoding with binary-tree reduction + fused sigmoid(gate) epilogue across all workers.
+  nkv local KV groups (nkv * GQA local query heads; the sink tile holds local head h at column h)."""
+  assert nkv & (nkv - 1) == 0
   kvb = HT * 2048
   meta, act_rows = bh.l1(2048, grid=True), bh.l1(32 * 4)
   hq_buf, hr_buf, hs_buf = bh.l1(GQA * HT * 1024), bh.l1(GQA * 1024), bh.l1(1024)
@@ -1369,13 +1418,13 @@ def k_attention_fused(q: DRAM[dtypes.bf16], rv: DRAM[dtypes.bf16], qp: DRAM[dtyp
 
   ml_ver = bh.var(0)
   with bh.if_(n_act.gt(0)):
-    n_tasks = n_act * KV
+    n_tasks = n_act * nkv
     raw_s = (bh.imm(workers) // n_tasks) * n_tasks.le(workers) + n_tasks.gt(workers)
     S_max = raw_s - (raw_s - 32) * raw_s.gt(32)
     with bh.for_units(n_tasks * S_max, workers) as (_, u):
       task, sp = u // S_max, u % S_max
       lead_id = task * S_max
-      r, g = bh.sld(act_rows, (task >> 3) * 4), task & 7
+      r, g = bh.sld(act_rows, (task >> (nkv.bit_length() - 1)) * 4), task & (nkv - 1)
       pos, slot = bh.sld(meta, r * 64), bh.sld(meta, r * 64 + 8)
       s_pos, b_hi = pos & 31, pos >> 5
       lo_pos = ((pos - (WINDOW - 1)) * pos.ge(WINDOW - 1)) * sliding
@@ -1426,7 +1475,7 @@ def k_attention_fused(q: DRAM[dtypes.bf16], rv: DRAM[dtypes.bf16], qp: DRAM[dtyp
           B = b_lo + b
           mi = b_hi - B
           mc = mi + (33 - mi) * mi.gt(33)
-          kv_off = ((slot * nblk + B % nblk) * (KV * HT) + g * HT) * 2048
+          kv_off = ((slot * nblk + B % nblk) * (nkv * HT) + g * HT) * 2048
           with bh.dma_batch():
             bh.dma_read(lk, kcache, kvb, ext_off=kv_off)
             bh.dma_read(lv, vcache, kvb, ext_off=kv_off)
@@ -1689,8 +1738,10 @@ def k_moe_plan(sel: DRAM[dtypes.u32], table: DRAM[dtypes.u32], wn: DRAM[dtypes.b
 
 def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32], wn: DRAM[dtypes.bf16],
               sel: DRAM[dtypes.bf16], act: DRAM[dtypes.bf16],
-              *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int, depth: int = 5):
-  """act[e, :, c] = swiglu(x @ W13_e[:, c], x @ W13_e[:, 36 + c]) * wn[:, e] for used experts e, c < 36.
+              *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int, depth: int = 5,
+              inter_t: int = INTER_T):
+  """act[e, :, c] = swiglu(x @ W13_e[:, c], x @ W13_e[:, inter_t + c]) * wn[:, e] for used experts e, c < inter_t
+  (36, or 18 per card under TP=2: W13_e columns are [gate inter_t | up inter_t]).
   Splits gate/up into 2*n_used*36 single-tile units (576 for bs=1) with Core-0 mcast of plan/wn, 2-leader grid_bcast
   for x, and SFPU col_bcast(lwn) (zero sel DRAM reads)."""
   tb, kgroups = TILE_BYTES[w_dtype], DT // group
@@ -1698,7 +1749,7 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
   lplan = bh.l1(PLAN_BYTES, grid=True)
   lwn = bh.l1(4 * 2048, grid=True)
   lx = bh.l1(DT * 2048, grid=True)
-  max_slots = (EXPERTS * INTER_T + workers - 1) // workers
+  max_slots = (EXPERTS * inter_t + workers - 1) // workers
   lpart = bh.l1(max_slots * 2048, grid=True)
   lo_part = bh.l1(2048)
   sf_part = bh.sflag(max_slots, grid=True)
@@ -1709,15 +1760,15 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
       bh.dma_read(lwn, wn, 4 * 2048)
   bh.mcast_all(lplan, PLAN_BYTES, workers=workers, rows=MM_ROWS)
   bh.mcast_all(lwn, 4 * 2048, workers=workers, rows=MM_ROWS, wait_roles=("brisc", "trisc0"))
-  n_out = bh.sld(lplan, 0) * INTER_T
+  n_out = bh.sld(lplan, 0) * inter_t
   total_u = n_out * 2
   units = (total_u + workers - 1 - bh.core.id) // workers
 
   def issue_w(i, lw, base, tid):
     u = bh.core.id + (i // kgroups) * workers
     is_g, oc = u // n_out, u % n_out
-    col = oc % INTER_T + (1 - is_g) * INTER_T
-    ext = bh.sld(lplan, 4 + (oc // INTER_T) * 4) * e_stride + ((i % kgroups) * pitch + col) * gb
+    col = oc % inter_t + (1 - is_g) * inter_t
+    ext = bh.sld(lplan, 4 + (oc // inter_t) * 4) * e_stride + ((i % kgroups) * pitch + col) * gb
     bh.dma_read(lw, w13, gb, l1_off=base, ext_off=ext, tid=tid)
 
   wring = bh.prefetch_ring(gb, units * kgroups, issue_w, depth=depth)
@@ -1725,7 +1776,7 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
                          workers=workers, rows=MM_ROWS, depth=5)
   with bh.for_units(total_u, workers) as (j, u):
     is_g, oc = u // n_out, u % n_out
-    e, c = bh.sld(lplan, 4 + (oc // INTER_T) * 4), oc % INTER_T
+    e, c = bh.sld(lplan, 4 + (oc // inter_t) * 4), oc % inter_t
     acc = bh.zeros(8)
     with bh.loop(0, kgroups) as kg:
       with wring.step(j * kgroups + kg) as base:
@@ -1739,7 +1790,7 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
       wb = bh.col_bcast(bh.load(lwn, dtypes.bf16, faces=8, off=(e >> 5) * 2048), e & 31)
       hg = bh.tanh(acc * (1.0 / GC)) * GC * bh.sigmoid(acc)
       bh.store(lo, hg * hu * wb, dtypes.bf16)
-      bh.dma_write(act, lo, 2048, ext_off=(e * INTER_T + c) * 2048)
+      bh.dma_write(act, lo, 2048, ext_off=(e * inter_t + c) * 2048)
     with bh.else_(is_lead):
       bh.store(lo_part, bh.tanh(acc * (1.0 / UC)) * UC, dtypes.bf16)
       lead = (n_out + oc) % workers
@@ -1855,9 +1906,12 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
                       taps: DRAM[dtypes.bf16], history: DRAM[dtypes.bf16], residual: DRAM[dtypes.fp32],
                       table: DRAM[dtypes.u32], out: DRAM[dtypes.fp32],
                       *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int,
-                      norm: float, depth: int = 7, adepth: int = 8, aread: int = 4, prompt: bh.U32):
-  """Fused 138-core proportional ksplit=2 MoE W2 + mlp_sconv + FP32 residual add with 2-leader 2D act ring (7x less act DRAM)."""
-  tb, kgroups = TILE_BYTES[w_dtype], INTER_T // group
+                      norm: float, depth: int = 7, adepth: int = 8, aread: int = 4, inter_t: int = INTER_T,
+                      tp: int = 1, prompt: bh.U32):
+  """Fused 138-core proportional ksplit=2 MoE W2 + mlp_sconv + FP32 residual add with 2-leader 2D act ring (7x less act DRAM).
+  tp=2: each card holds inter_t of every expert's K rows; output partials are all-reduced before the epilogue."""
+  assert inter_t % group == 0 and tp in (1, 2)
+  tb, kgroups = TILE_BYTES[w_dtype], inter_t // group
   gb, ab = group * tb, group * 2048
   lplan = bh.l1(PLAN_BYTES, grid=True)
   meta = bh.l1(2048, grid=True)
@@ -1890,6 +1944,7 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
   lpart = bh.l1(4096, grid=True)
   lo_part = bh.l1(4096)
   sf_part = bh.sflag(grid=True)
+  tps = TpSum(1) if tp == 2 else None
   row64, ly = bh.l1(3 * 64), bh.l1(2048)
   llag, ltap, lres, lo_f32 = bh.l1(3 * 2048), bh.l1(4 * 2048), bh.l1(4096), bh.l1(4096, depth=2)
 
@@ -1905,7 +1960,7 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
     s = s_lo + t
     e = bh.sld(lplan, 4 + (s // kgroups) * 4)
     bh.dma_read(abuf, act, ab, l1_off=(t % adepth) * ab,
-                ext_off=(e * INTER_T + (s % kgroups) * group) * 2048, tid=atid_base + t % aread)
+                ext_off=(e * inter_t + (s % kgroups) * group) * 2048, tid=atid_base + t % aread)
 
   def issue_a_checked(t):
     with bh.if_(t.ge(adepth)):
@@ -1971,6 +2026,7 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
     with bh.if_(has_0):
       bh.wait(sf_part, 1, role="trisc0")
       acc0 += bh.load(lpart, dtypes.fp32, faces=8)
+      if tps is not None: acc0 = tps(acc0)
       _conv_epilogue(acc0, lid, ly, llag, ltap, lres, row64, lo_f32, meta, taps, history, residual, out,
                      ct=DT, resid=True, prompt=prompt, norm=norm)
   with bh.else_(is_lead):
@@ -2039,13 +2095,25 @@ def st_f32(data: np.ndarray, hdr: dict[str, Any], name: str) -> np.ndarray:
 
 
 class Inkling:
-  """Inkling 2 Mini on one Blackhole: batched decode over up to 32 rows (one per slot) and M >= 256 multi-panel prefill."""
+  """Inkling 2 Mini on one Blackhole: batched decode over up to 32 rows (one per slot) and M >= 256 multi-panel prefill.
+  tp=(rank, 2) loads this card's tensor-parallel shard; run both ranks in lockstep with inkling_tp.InklingTP."""
 
   def __init__(self, dev: bh.Device, root: Path = WEIGHTS, *, slots: int = 4, max_ctx: int = 4096,
-               prefill_chunk: int = 256, experts: str = "bfp8", verbose: bool = True):
+               prefill_chunk: int = 256, experts: str = "bfp8", verbose: bool = True, tp: tuple[int, int] = (0, 1)):
     try: from . import inkling_prefill as pf
     except ImportError: import inkling_prefill as pf
     self._pf = pf
+    self.tp_rank, self.tp = tp
+    if self.tp not in (1, 2) or not 0 <= self.tp_rank < self.tp: raise ValueError(f"unsupported tp={tp}")
+    if self.tp > 1 and dev.num_devices != self.tp: raise ValueError("connect the cards (bh.connect) before loading a TP shard")
+    if self.tp > 1:
+      try: from . import inkling_tp as tpm
+      except ImportError: import inkling_tp as tpm
+    self.nh, self.nkv, self.inter_t = H // self.tp, KV // self.tp, INTER_T // self.tp   # local heads / KV heads / tiles
+    r = self.tp_rank
+    def shard(fn, raw, lay):
+      if self.tp == 1: return np.asarray(raw), lay
+      return getattr(tpm, fn)(raw, lay, r)
     t0 = time.time()
     self.dev, self.verbose, self.profile = dev, verbose, False
     self.graphs: dict[tuple[bool, bool], Any] = {}          # (prompt, tau) -> graph
@@ -2089,6 +2157,9 @@ class Inkling:
     self.selector = dev.array(selector_tiles(), dtypes.bf16)
 
     lag = lambda w: w[:, 0, ::-1].T  # noqa: E731  conv1d taps [C, 1, 4] (tap 3 = current) -> lag order [4, C]
+    kv_ch = slice(r * self.nkv * HD, (r + 1) * self.nkv * HD)   # this rank's K/V channels
+    q_ch = slice(r * self.nh * HD, (r + 1) * self.nh * HD)
+    rel_ch = slice(r * self.nh * D_REL, (r + 1) * self.nh * D_REL)
     self.layers: list[dict[str, Any]] = []
     for i in range(self.n_layers):
       p, L = f"layers.{i}.", {}
@@ -2096,12 +2167,13 @@ class Inkling:
       L["mlp_query"], L["mlp_norm"] = f32t(W(f"attn_res.mlp_queries.{i}")), f32t(W(p + "mlp_norm.weight"))
       if self.sliding[i]:
         L["attn_norm"] = f32t(W(p + "attn_norm.weight"))
-        L["k_taps"], L["v_taps"] = (b16t(*lag(W(p + f"attn.{n}_sconv.weight"))) for n in "kv")
+        L["k_taps"], L["v_taps"] = (b16t(*lag(W(p + f"attn.{n}_sconv.weight"))[:, kv_ch]) for n in "kv")
       else:
         L["attn_norm"] = f32t(*(W(p + f"{n}_input_norm.weight") for n in "qkv"))
-        L["k_taps"], L["v_taps"] = (b16t(*W(p + f"attn.{n}_sconv.static_w")) for n in "kv")
+        L["k_taps"], L["v_taps"] = (b16t(*W(p + f"attn.{n}_sconv.static_w")[:, kv_ch]) for n in "kv")
       L["attn_taps"], L["mlp_taps"] = b16t(*lag(W(p + "attn_sconv.weight"))), b16t(*lag(W(p + "mlp_sconv.weight")))
-      L["q_scale"], L["r_scale"] = b16t(W(p + "attn.q_l2_clip.scale").reshape(-1)), b16t(W(p + "attn.rel_l2_clip.scale").reshape(-1))
+      L["q_scale"] = b16t(W(p + "attn.q_l2_clip.scale").reshape(-1)[q_ch])
+      L["r_scale"] = b16t(W(p + "attn.rel_l2_clip.scale").reshape(-1)[rel_ch])
       rp = W(p + "attn.rel_logits_proj.proj")
       L["rps"] = dev.array(rel_shift_tiles(rp), dtypes.bf16)
       L["rp_tiles"] = dev.array(pf.rel_proj_tiles(rp), dtypes.bf16)
@@ -2127,20 +2199,27 @@ class Inkling:
     for i in range(self.n_layers):
       data, hdr = safe_open(root / f"mixed/layer{i:02d}.safetensors")
       lay, L = layout[str(i)], self.layers[i]
-      for n in "qkvo": L[n] = dev.array(st_raw(data, hdr, n), dtypes.u8), lay[n]
+      for n in "qkvo":
+        img, il = shard({"q": "shard_q", "k": "shard_kv", "v": "shard_kv", "o": "shard_o"}[n], st_raw(data, hdr, n), lay[n])
+        L[n] = dev.array(img, dtypes.u8), il
       data, hdr = safe_open(root / f"{edir}/layer{i:02d}.safetensors")
       lay = elayout[str(i)]
       for n in ("w13", "w2"):
         el = lay[f"e0.{n}"]
-        nbytes = hdr[f"e0.{n}"]["data_offsets"][1] - hdr[f"e0.{n}"]["data_offsets"][0]
+        img0, el = shard("shard_" + n, st_raw(data, hdr, f"e0.{n}"), el)
+        nbytes = img0.nbytes
         stride = -(-nbytes // 4096) * 4096
         buf = dev.empty(EXPERTS * stride, dtypes.u8)
         for e in range(EXPERTS):
-          buf.page_view(e * stride, nbytes).copy_from(st_raw(data, hdr, f"e{e}.{n}"))
+          img = img0 if e == 0 else shard("shard_" + n, st_raw(data, hdr, f"e{e}.{n}"), lay[f"e{e}.{n}"])[0]
+          buf.page_view(e * stride, nbytes).copy_from(img)
         L[n] = buf, dict(el, stride=stride)
       if verbose: print(f"\rloaded layer {i} ({time.time() - t0:.0f}s)", end="", flush=True)
     data, hdr = safe_open(root / "mixed/head.safetensors")
-    self.head = dev.array(st_raw(data, hdr, "lm_head"), dtypes.u8), layout["head"]["lm_head"]
+    head, hl = shard("shard_head", st_raw(data, hdr, "lm_head"), layout["head"]["lm_head"])
+    self.head = dev.array(head, dtypes.u8), hl
+    self.vocab0 = tpm.head_cols(layout["head"]["lm_head"]["N"] // 32, r).start * 32 if self.tp > 1 else 0
+    self.vocab_local = min(self.vocab - self.vocab0, hl["N"])   # vocabulary ids [vocab0, vocab0 + vocab_local) live here
     if verbose: print(f"\rloaded weights in {time.time() - t0:.0f}s", flush=True)
 
     # Per (layer, pass) KV caches and convolution histories
@@ -2151,8 +2230,9 @@ class Inkling:
       nblk = ring_nblk if self.sliding[i] else self.max_ctx // 32
       for p in range(self.passes if i in self.loop else 1):
         self.caches[i, p] = dict(
-          nblk=nblk, kc=dev.zeros((slots, nblk, KV * HT, 1024), dtypes.bf16), vc=dev.zeros((slots, nblk, KV * HT, 1024), dtypes.bf16),
-          kh=dev.zeros((slots, 4, 32, 32), dtypes.bf16), vh=dev.zeros((slots, 4, 32, 32), dtypes.bf16),
+          nblk=nblk, kc=dev.zeros((slots, nblk, self.nkv * HT, 1024), dtypes.bf16),
+          vc=dev.zeros((slots, nblk, self.nkv * HT, 1024), dtypes.bf16),
+          kh=dev.zeros((slots, 4, self.nkv * HT, 32), dtypes.bf16), vh=dev.zeros((slots, 4, self.nkv * HT, 32), dtypes.bf16),
           ah=dev.zeros((slots, 4, DT, 32), dtypes.bf16), mh=dev.zeros((slots, 4, DT, 32), dtypes.bf16))
 
     # Activations (one 32-row panel)
@@ -2171,13 +2251,15 @@ class Inkling:
     self.mmpart = z((4096, 1024), dtypes.fp32)
     self.g = z((2, 1024), dtypes.bf16)
     self.msgs = z((4 * len(self.loop), DT, 1024), dtypes.fp32)
-    self.qp, self.q, self.rv = z((205, 1024), dtypes.bf16), z((H * HT, 1024), dtypes.bf16), z((12, 1024), dtypes.bf16)
-    self.kv_proj = z((33, 1024), dtypes.bf16)
+    nq_t = self.nh * HT
+    self.q_cols = 2 * nq_t + self.nh // 2 + 1               # Q projection tiles: q | gate | rv | sink
+    self.qp, self.q, self.rv = z((self.q_cols, 1024), dtypes.bf16), z((nq_t, 1024), dtypes.bf16), z((self.nh // 2, 1024), dtypes.bf16)
+    self.kv_proj = z((self.nkv * HT + 1, 1024), dtypes.bf16)
     self.cv = z((32, 1024), dtypes.bf16)
-    self.att, self.ao, self.o = z((32, KV, HT, 1024), dtypes.bf16), z((H * HT, 1024), dtypes.bf16), z((DT, 1024), dtypes.bf16)
+    self.att, self.ao, self.o = z((32, self.nkv, HT, 1024), dtypes.bf16), z((nq_t, 1024), dtypes.bf16), z((DT, 1024), dtypes.bf16)
     self.rlog, self.sel, self.wn = z((4, 1024), dtypes.fp32), z((32, 16), dtypes.u32), z((4, 1024), dtypes.bf16)
     self.plan = z(PLAN_BYTES // 4, dtypes.u32)
-    self.act, self.moe = z((EXPERTS, INTER_T, 1024), dtypes.bf16), z((DT, 1024), dtypes.bf16)
+    self.act, self.moe = z((EXPERTS, self.inter_t, 1024), dtypes.bf16), z((DT, 1024), dtypes.bf16)
     self.hfin = z((DT, 1024), dtypes.bf16)
     self.logits = z((self.head[1]["N"] // 32, 1024), dtypes.bf16)
 
@@ -2191,16 +2273,16 @@ class Inkling:
     self.hn_p = z((3, P, DT, 1024), dtypes.bf16)
     self.msgs_p = z((4 * len(self.loop), P, DT, 1024), dtypes.fp32)
     self.msgn_p = z((4 * len(self.loop), P, DT, 1024), dtypes.bf16)
-    self.q_p, self.rv_p = z((P, H * HT, 1024), dtypes.bf16), z((P, 12, 1024), dtypes.bf16)
-    self.qgate_p, self.qsink_p = z((P, H * HT, 1024), dtypes.bf16), z((P, 1024), dtypes.bf16)
-    self.ao_p = z((P, H * HT, 1024), dtypes.bf16)
+    self.q_p, self.rv_p = z((P, nq_t, 1024), dtypes.bf16), z((P, self.nh // 2, 1024), dtypes.bf16)
+    self.qgate_p, self.qsink_p = z((P, nq_t, 1024), dtypes.bf16), z((P, 1024), dtypes.bf16)
+    self.ao_p = z((P, nq_t, 1024), dtypes.bf16)
     self.rlog_p = z((P, 4, 1024), dtypes.fp32)
     self.sel_p = z((P * 32, 16), dtypes.u32)
     self.exp_plan = z(pf.EXP_PLAN_BYTES // 4, dtypes.u32)
     self.pan_meta = z((MP, 32, 2), dtypes.u32)
     self.tok_scatter = z((P * 32, TOP_K), dtypes.u32)
     self.x_exp = z((MP, DT, 1024), dtypes.bf16)
-    self.act_exp = z((MP, INTER_T, 1024), dtypes.bf16)
+    self.act_exp = z((MP, self.inter_t, 1024), dtypes.bf16)
     self.out_exp = z((DT, MP, 1024), dtypes.bf16)  # channel-major [DT, MP, 1024] for contiguous scatter DMA
     if verbose: print(f"ready in {time.time() - t0:.0f}s", flush=True)
 
@@ -2299,25 +2381,25 @@ class Inkling:
 
     wq, lq_lay = L["q"]
     self.k(k_q_headnorm, self.mmw, k0=lq_lay["K"], n=lq_lay["N"], group=lq_lay["GROUP"], pitch=lq_lay["pitch"],
-           w_dtype=FMT_FROM_LAYOUT[lq_lay["format"]], workers=self.mmw, fid=FID_BF16)(
+           w_dtype=FMT_FROM_LAYOUT[lq_lay["format"]], workers=self.mmw, fid=FID_BF16, nh=self.nh)(
       x0=hq, weights=wq, q_scale=L["q_scale"], r_scale=L["r_scale"],
       q_out=self.q, rv_out=self.rv, qp_out=self.qp, tau=self.htau, use_tau=int(self.tau_on), tag="q_headnorm")
     (wk, lk_lay), (wv, lv_lay) = L["k"], L["v"]
     assert lk_lay["K"] == lv_lay["K"] and lk_lay["GROUP"] == lv_lay["GROUP"] and lk_lay["pitch"] == lv_lay["pitch"]
     kv_flags = (0 if sliding else KV_DYN) | (KV_PROMPT if prompt else 0)
     self.k(k_kv_fused, self.mmw, k0=lk_lay["K"], group=lk_lay["GROUP"], pitch=lk_lay["pitch"],
-           w_dtype=FMT_FROM_LAYOUT[lk_lay["format"]], workers=self.mmw, fid=FID_BF16)(
+           w_dtype=FMT_FROM_LAYOUT[lk_lay["format"]], workers=self.mmw, fid=FID_BF16, nkv=self.nkv)(
       xk=hk, xv=hv, wk=wk, wv=wv, k_taps=L["k_taps"], v_taps=L["v_taps"],
       k_hist=C["kh"], v_hist=C["vh"], sel=self.selector, table=self.tab,
       k_cache=C["kc"], v_cache=C["vc"], nblk=C["nblk"], flags=kv_flags, tag="kv_conv_hn")
-    self.k(k_attention_fused, self.mmw, sink_tile=204, gate_t0=96, workers=self.mmw)(
+    self.k(k_attention_fused, self.mmw, sink_tile=self.q_cols - 1, gate_t0=self.nh * HT, workers=self.mmw, nkv=self.nkv)(
       q=self.q, rv=self.rv, qp=self.qp, kcache=C["kc"], vcache=C["vc"], rps=L["rps"], table=self.tab, out=self.ao,
       nblk=C["nblk"], sliding=int(sliding), tag="attn_fused")
     wo, lo_lay = L["o"]
     wo_w = min(-(-(lo_lay["N"] // 32) // MM_ROWS) * MM_ROWS, self.mmw)
     o_flags = (0 if first else CONV_RESID) | (CONV_PROMPT if prompt else 0)
     self.k(k_mm_conv_res, wo_w, k0=lo_lay["K"], n=lo_lay["N"], group=lo_lay["GROUP"], pitch=lo_lay["pitch"],
-           w_dtype=FMT_FROM_LAYOUT[lo_lay["format"]], norm=1 / math.sqrt(5), workers=wo_w, fid=FID_BF16)(
+           w_dtype=FMT_FROM_LAYOUT[lo_lay["format"]], norm=1 / math.sqrt(5), workers=wo_w, fid=FID_BF16, tp=self.tp)(
       x0=self.ao, weights=wo, taps=L["attn_taps"], history=C["ah"], residual=x, table=self.tab, out=self.res,
       flags=o_flags, tag="o_conv_res")
 
@@ -2331,16 +2413,33 @@ class Inkling:
       normed=hm, wn=self.wn, plan=self.plan, tag="mlp_mix_router:gated" if j is not None else "mlp_mix_router")
     (w13, l13), (w2, l2) = L["w13"], L["w2"]
     self.k(k_moe_w13, self.mmw, e_stride=l13["stride"], pitch=l13["pitch"], group=l13["GROUP"],
-           w_dtype=FMT_FROM_LAYOUT[l13["format"]], workers=self.mmw)(
+           w_dtype=FMT_FROM_LAYOUT[l13["format"]], workers=self.mmw, inter_t=self.inter_t)(
       x=hm, w13=w13, plan=self.plan, wn=self.wn, sel=self.selector, act=self.act)
     self.k(k_moe_w2_conv_res, self.mmw, e_stride=l2["stride"], pitch=l2["pitch"], group=l2["GROUP"],
-           w_dtype=FMT_FROM_LAYOUT[l2["format"]], workers=self.mmw, norm=1 / math.sqrt(5))(
+           w_dtype=FMT_FROM_LAYOUT[l2["format"]], workers=self.mmw, norm=1 / math.sqrt(5), inter_t=self.inter_t, tp=self.tp)(
       act=self.act, w2=w2, plan=self.plan, taps=L["mlp_taps"], history=C["mh"], residual=self.res,
       table=self.tab, out=self.x, prompt=int(prompt), tag="moe_w2_conv_res")
 
   def forward(self, rows: list[tuple[int, int, int]], *, prompt: bool, logits: bool = False) -> np.ndarray:
     """rows: (pos, slot, token) per active row (prompt: one slot's consecutive positions). Returns each row's greedy
     next token, or with logits=True the softcapped logits [rows, vocab]."""
+    self.launch(rows, prompt=prompt).wait(30)
+    return self.local_logits(range(len(rows))) if logits else self.local_tokens(range(len(rows)))
+
+  def local_tokens(self, rows) -> np.ndarray:
+    """Greedy token per panel row over this card's vocabulary (the whole vocabulary unless tensor parallel)."""
+    a = self.amax.numpy()[:, list(rows)]                # [cores, rows, (key, column)]
+    keys = a[..., 0].view(np.int32)
+    return a[keys.argmax(0), np.arange(keys.shape[1]), 1].astype(np.int64) + self.vocab0
+
+  def local_logits(self, rows) -> np.ndarray:
+    """Softcapped logits of panel rows over this card's vocabulary [len(rows), vocab_local]."""
+    nt = self.head[1]["N"] // 32
+    lg = untilize_panels(bf16_to_f32(self.logits.numpy()).reshape(1, nt, 1024), 1, nt)[list(rows), :self.vocab_local]
+    return np.tanh(lg / SOFTCAP) * SOFTCAP
+
+  def launch(self, rows: list[tuple[int, int, int]], *, prompt: bool):
+    """Start one step over `rows` (see forward) and return its completion event."""
     if not 1 <= len(rows) <= 32: raise ValueError("expected 1..32 active rows")
     if any(not (0 <= pos < self.max_ctx and 0 <= slot < self.slots and 0 <= tok < self.vocab) for pos, slot, tok in rows):
       raise ValueError("position, cache slot, or token outside the model allocation")
@@ -2359,14 +2458,7 @@ class Inkling:
       self.tau_on = tau
       with self.dev.graph(profile=self.profile) as g: self.enqueue(prompt)
       self.graphs[prompt, tau] = g
-    g().wait(30)
-    if not logits:
-      a = self.amax.numpy()[:, :len(rows)]               # [cores, rows, (key, column)]
-      keys = a[..., 0].view(np.int32)
-      return a[keys.argmax(0), np.arange(len(rows)), 1].astype(np.int64)
-    nt = self.head[1]["N"] // 32
-    lg = untilize_panels(bf16_to_f32(self.logits.numpy()).reshape(1, nt, 1024), 1, nt)[:len(rows), :self.vocab]
-    return np.tanh(lg / SOFTCAP) * SOFTCAP
+    return g()
 
   def fill_tau(self, buf, positions):
     """Per-row tau tiles (row r of panel p = tau(position of token 32p + r); padding rows 1.0) into a host buffer."""
@@ -2390,7 +2482,7 @@ class Inkling:
     for i in range(self.loop.stop, self.n_layers): self.layer(i, 0, None, prompt)
     self.mix(self.n_layers // self.block, self.x, self.output_query, gamma=self.final_norm, normed=self.hfin)
     self.mm(self.hfin, self.head, self.logits, tag="lm_head")
-    self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab, workers=self.nw)(
+    self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab_local, workers=self.nw)(
       logits=self.logits, table=self.tab, out=self.amax)
 
   def layer_prefill(self, i: int, p: int, j: int | None):
@@ -2429,7 +2521,7 @@ class Inkling:
     q_dt = FMT_FROM_LAYOUT[lq_lay["format"]]
     self.k(pf.k_q_headnorm_p, self.mmw, panels=P, pb=PB, k0=lq_lay["K"], n=lq_lay["N"], group=lq_lay["GROUP"],
            pitch=lq_lay["pitch"], w_dtype=q_dt, workers=self.mmw,
-           fid=FID_BF16 if q_dt is dtypes.bf16 else None)(
+           fid=FID_BF16 if q_dt is dtypes.bf16 else None, nh=self.nh)(
       x0=hq, weights=wq, q_scale=L["q_scale"], r_scale=L["r_scale"],
       q_out=self.q_p, rv_out=self.rv_p, gate_out=self.qgate_p, sink_out=self.qsink_p, tau=self.hptau,
       use_tau=int(self.tau_on), tag="pf:q_headnorm")
@@ -2439,10 +2531,10 @@ class Inkling:
       kv_flags = is_rms | (0 if sliding else KV_DYN)
       self.k(pf.k_kv_fused_p, 100, panels=P, pb=PB, k0=lkv_lay["K"], group=lkv_lay["GROUP"],
              pitch=lkv_lay["pitch"], w_dtype=kv_dt, workers=100, ksplit=3,
-             fid=FID_BF16 if kv_dt is dtypes.bf16 else None)(
+             fid=FID_BF16 if kv_dt is dtypes.bf16 else None, nkv=self.nkv)(
         x0=hx, weights=wkv, taps=L[n + "_taps"], history=C[n + "h"], sel=self.selector, table=self.ptab,
         cache_out=C[n + "c"], nblk=C["nblk"], flags=kv_flags, tag=f"pf:{n}_conv_hn")
-    self.k(pf.k_attention_prefill, self.mmw, panels=P, workers=self.mmw)(
+    self.k(pf.k_attention_prefill, self.mmw, panels=P, workers=self.mmw, nkv=self.nkv)(
       q_p=self.q_p, rv_p=self.rv_p, gate_p=self.qgate_p, sink_p=self.qsink_p,
       kcache=C["kc"], vcache=C["vc"], rp_tiles=L["rp_tiles"], table=self.ptab, out_p=self.ao_p,
       nblk=C["nblk"], sliding=int(sliding), tag="pf:attn_s" if sliding else "pf:attn_f")
@@ -2451,7 +2543,7 @@ class Inkling:
     wo_w = min(-(-(lo_lay["N"] // 32) // MM_ROWS) * MM_ROWS, self.mmw)
     self.k(pf.k_o_conv_res_p, wo_w, panels=P, pb=PB, k0=lo_lay["K"], n=lo_lay["N"], group=lo_lay["GROUP"],
            pitch=lo_lay["pitch"], w_dtype=o_dt,
-           norm=1 / math.sqrt(5), workers=wo_w, fid=FID_BF16 if o_dt is dtypes.bf16 else None)(
+           norm=1 / math.sqrt(5), workers=wo_w, fid=FID_BF16 if o_dt is dtypes.bf16 else None, tp=self.tp)(
       x0=self.ao_p, weights=wo, taps=L["attn_taps"], history=C["ah"], residual=x, table=self.ptab, out=self.res_p,
       resid=int(not first), tag="pf:o_conv_res")
 
@@ -2472,14 +2564,14 @@ class Inkling:
       hm_p=hm, exp_plan=self.exp_plan, pan_meta=self.pan_meta, x_exp=self.x_exp, tag="pf:moe_gather")
     (w13, l13), (w2, l2) = L["w13"], L["w2"]
     self.k(pf.k_moe_w13_prefill, self.mmw, e_stride=l13["stride"], pitch=l13["pitch"], group=l13["GROUP"],
-           w_dtype=FMT_FROM_LAYOUT[l13["format"]], max_pan=MP, workers=self.mmw)(
+           w_dtype=FMT_FROM_LAYOUT[l13["format"]], max_pan=MP, workers=self.mmw, inter_t=self.inter_t)(
       x_exp=self.x_exp, w13=w13, exp_plan=self.exp_plan, pan_meta=self.pan_meta, act_exp=self.act_exp,
       tag=f"pf:moe_w13:{l13['format']}")
     self.k(pf.k_moe_w2_prefill, self.mmw, e_stride=l2["stride"], pitch=l2["pitch"], group=l2["GROUP"],
-           w_dtype=FMT_FROM_LAYOUT[l2["format"]], max_pan=MP, workers=self.mmw)(
+           w_dtype=FMT_FROM_LAYOUT[l2["format"]], max_pan=MP, workers=self.mmw, inter_t=self.inter_t)(
       act_exp=self.act_exp, w2=w2, exp_plan=self.exp_plan, out_exp=self.out_exp,
       tag=f"pf:moe_w2:{l2['format']}")
-    self.k(pf.k_moe_scatter_conv_res, DT, panels=P, max_pan=MP, norm=1 / math.sqrt(5), workers=DT)(
+    self.k(pf.k_moe_scatter_conv_res, DT, panels=P, max_pan=MP, norm=1 / math.sqrt(5), workers=DT, tp=self.tp)(
       out_exp=self.out_exp, exp_plan=self.exp_plan, tok_scatter=self.tok_scatter,
       taps=L["mlp_taps"], history=C["mh"], residual=self.res_p, table=self.ptab, out_x=self.x_p,
       tag="pf:moe_scatter")
@@ -2510,11 +2602,18 @@ class Inkling:
         dst_blocks=self.blocks, dst_x=self.x, dst_tab=self.tab, tag="pf:extract_last")
       self.mix(self.n_layers // self.block, self.x, self.output_query, gamma=self.final_norm, normed=self.hfin)
       self.mm(self.hfin, self.head, self.logits, tag="lm_head")
-      self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab, workers=self.nw)(
+      self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab_local, workers=self.nw)(
         logits=self.logits, table=self.tab, out=self.amax, tag="pf:argmax")
 
   def forward_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool, logits: bool = False) -> np.ndarray | None:
     """Run one aligned M <= prefill_chunk prefill chunk (`start % 32 == 0`)."""
+    self.launch_prefill(slot, start, tokens, with_head=with_head).wait(60)
+    if not with_head: return None
+    last_r = (len(tokens) - 1) & 31
+    return self.local_logits([last_r])[0] if logits else np.int64(self.local_tokens([last_r])[0])
+
+  def launch_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool):
+    """Start one prefill chunk (see forward_prefill) and return its completion event."""
     n_tot = len(tokens)
     if not 1 <= n_tot <= self.prefill_chunk: raise ValueError(f"expected 1..{self.prefill_chunk} tokens")
     if start % 32 != 0: raise ValueError("forward_prefill requires 32-aligned start")
@@ -2533,16 +2632,7 @@ class Inkling:
       self.tau_on = tau
       with self.dev.graph(profile=self.profile) as g: self.enqueue_prefill(with_head)
       self.prefill_graphs[with_head, tau] = g
-    g().wait(60)
-    if not with_head: return None
-    last_r = (n_tot - 1) & 31
-    if not logits:
-      a = self.amax.numpy()[:, last_r]
-      keys = a[:, 0].view(np.int32)
-      return np.int64(a[keys.argmax(), 1])
-    nt = self.head[1]["N"] // 32
-    lg = untilize_panels(bf16_to_f32(self.logits.numpy()).reshape(1, nt, 1024), 1, nt)[last_r, :self.vocab]
-    return np.tanh(lg / SOFTCAP) * SOFTCAP
+    return g()
 
   # ---- generation ----
   def prefill(self, slot: int, tokens: list[int], start: int = 0, logits: bool = False) -> np.ndarray:
@@ -2595,6 +2685,8 @@ def main():
   ap.add_argument("--ctx", type=int, default=2048)
   ap.add_argument("--weights", type=Path, default=WEIGHTS)
   ap.add_argument("--device", type=int, default=0)
+  ap.add_argument("--tp2", type=int, metavar="PEER", default=None,
+                  help="tensor parallel over --device and this TT-Link-connected peer card (examples.inkling_tp)")
   ap.add_argument("--experts", choices=("bfp8", "bfp4"), default="bfp8",
                   help="routed-expert weight format (bfp8 ~ NVFP4 quality; bfp4 halves expert DRAM for more KV slots)")
   ap.add_argument("--prefill-chunk", type=int, default=256, help="tokens per prefill graph launch (256, 512 or 1024)")
@@ -2603,8 +2695,15 @@ def main():
   tok = load_tokenizer(args.weights)
   texts = [chat_prompt(args.weights, p) if args.chat else p for p in prompts]
   ids = [tok.encode(t, add_special_tokens=False).ids for t in texts]
-  dev = bh.Device(args.device)
-  m = Inkling(dev, args.weights, slots=len(ids), max_ctx=args.ctx, prefill_chunk=args.prefill_chunk, experts=args.experts)
+  kw = dict(slots=len(ids), max_ctx=args.ctx, prefill_chunk=args.prefill_chunk, experts=args.experts)
+  if args.tp2 is None:
+    devs = [bh.Device(args.device)]
+    m = Inkling(devs[0], args.weights, **kw)
+  else:
+    if __package__: from .inkling_tp import InklingTP
+    else: from inkling_tp import InklingTP
+    devs = [bh.Device(args.device), bh.Device(args.tp2)]
+    m = InklingTP(devs, args.weights, **kw)
   t0 = time.time()
   nxt = []
   for s, seq in enumerate(ids):
@@ -2628,7 +2727,8 @@ def main():
   print(f"decode {steps} steps in {dt:.2f}s ({steps / max(dt, 1e-9):.2f} steps/s, batch {len(ids)})")
   for p, o in zip(prompts, out):
     print(repr(p), "->", repr(tok.decode(o)))
-  dev.close()
+  if args.tp2 is not None: m.close()
+  for d in devs: d.close()
 
 
 if __name__ == "__main__":

@@ -90,6 +90,9 @@ NORETURN brisc_main(void) {
 
   u32 node = read32(NODE_ID(0)), x = node & 63, y = (node >> 6 & 63) - 2;
   x -= x >= 10 ? 3 : 1;
+  write32(DEVICE_ID, 0);
+  write32(NUM_DEVICES, 1);
+  write32(ETH_LINK_COUNT, 0);
   write32(CORE_X, x);
   write32(CORE_Y, y);
   write32(CORE_ID, x * 10 + y);

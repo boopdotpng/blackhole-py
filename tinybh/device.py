@@ -234,6 +234,9 @@ class Device:
   _cp_window: Words  # the CP core's L1, set by _boot_cp
 
   def __init__(self, index: int = 0):
+    self.index, self.rank, self.num_devices = index, 0, 1
+    self.eth_links: tuple[int, ...] = ()
+    self.link: Any = None
     self.card, self.booted, self.closed = open_card(index), False, False
     self._launch_layouts: dict[Any, tuple[list[Core], list[CoreRect]]] = {}
     self._capture: Graph | None = None
@@ -430,7 +433,7 @@ class Device:
     return workers, rectangles
 
   def _launch_exec(self, prog_addr: int, prog_bytes: int, prog_key: int, args: bytes,
-                   cores: Sequence[Core | CoreRect] | None, name: str = "kernel") -> Event:
+                   cores: Sequence[Core | CoreRect] | None, name: str = "kernel", *, flags: int = 0) -> Event:
     workers, targets = self._launch_layout(cores)
     slot = self.kernel_sequence % fw.CP_DEPTH
     if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
@@ -449,7 +452,7 @@ class Device:
       off += 64
 
     struct.pack_into("<16I", self.host.mem, off,
-                     fw.PKT_EXEC, 0, prog_addr & 0xFFFFFFFF, prog_addr >> 32, prog_bytes, prog_key,
+                     fw.PKT_EXEC, flags, prog_addr & 0xFFFFFFFF, prog_addr >> 32, prog_bytes, prog_key,
                      args_addr & 0xFFFFFFFF, args_addr >> 32, len(workers), (len(args) << 8) | len(rects),
                      *rects, *(0,) * (6 - len(rects)))
     off += 64
@@ -471,7 +474,8 @@ class Device:
 
   def _launch_compiled(self, kern: CompiledKernel, args: bytes, cores: Sequence[Core | CoreRect] | None,
                        name: str | None = None) -> Event:
-    return self._launch_exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, args, cores, name=name or kern.name)
+    flags = fw.EXEC_SYNC_ETH if kern.uses_remote_device else 0
+    return self._launch_exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, args, cores, name=name or kern.name, flags=flags)
 
   def run(self, images: dict[str, bytes], args: bytes = b"", cores: Sequence[Core | CoreRect] | None = None,
           data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0, name: str = "raw") -> int:
@@ -487,6 +491,9 @@ class Device:
 
   def close(self):
     if self.closed: return
+    if self.link is not None:
+      try: self.link.close()
+      except Exception: pass
     self.closed = True
     try:
       if self.booted: self._reset(self.grid)

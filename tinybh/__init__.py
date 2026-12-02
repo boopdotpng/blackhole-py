@@ -11,15 +11,16 @@ from .dsl import (DRAM, ColumnBcast, CompiledKernel, GridBcast, Host, McastRing,
                   sld16, sqrt, sst, sst16, store, sync_add, sync_set, tanh, tile_elem_off, tile_max, tile_row_off,
                   tile_sum, trace, vabs as abs, var, vimm, wait, where, zero, zeros)
 from .dtype import DType, dtypes
+from .eth import Link, connect
 from .hcq import CommandBuffer, ComputeQueue, Graph, ProfileEvent, Profiler, pack_phys_rect
 from .symbolic import BufVar, SymInt, Variable
 
 __all__ = [
   "Axis", "Broadcast", "BufVar", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "CompiledKernel", "ComputeQueue",
-  "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "McastRing",
+  "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "Link", "McastRing",
   "Param", "PrefetchRing", "ProfileEvent", "Profiler", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
   "SymInt", "U32", "Variable", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "bcast", "build_kernel",
-  "cast_f32", "col_bcast", "col_insert", "col_mask", "column_bcast", "core", "dma_batch", "dma_mcast", "dma_put", "dma_read", "dma_wait", "dma_write", "dram",
+  "cast_f32", "col_bcast", "col_insert", "col_mask", "column_bcast", "connect", "core", "dma_batch", "dma_mcast", "dma_put", "dma_read", "dma_wait", "dma_write", "dram",
   "dram_bank", "dst", "dst_scope", "dtypes", "else_", "exp", "face_sum", "for_units", "fpu_elw", "fw", "grid_bcast", "if_", "imm",
   "l1", "l1_copy", "l1_zero", "load", "load_srca", "load_srcb", "loop", "mad", "max", "maximum", "mcast_all", "mcast_ring", "minimum", "mov", "mvmul",
   "mvmul_tile", "neg", "pack_phys_rect", "prefetch_ring", "rcp", "relative_shift", "reduce_max", "reduce_sum", "rnd_bf16", "rsqrt",

@@ -269,7 +269,8 @@ class Graph:
             if v.name in self.vars and self.vars[v.name] != v:
               raise ValueError(f"conflicting graph variable definition for {v.name!r}: {self.vars[v.name]} vs {v}")
             self.vars[v.name] = v
-      q.exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, rects, len(workers), args_rel, args_bytes=kern.args_bytes)
+      flags = fw.EXEC_SYNC_ETH if kern.uses_remote_device else 0
+      q.exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, rects, len(workers), args_rel, flags=flags, args_bytes=kern.args_bytes)
 
     q.signal(self.device.kernel_signal.addr, 0)
     self.cb = q.build(self.device)
