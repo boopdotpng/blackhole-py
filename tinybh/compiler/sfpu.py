@@ -21,11 +21,12 @@ def _op_sval(op) -> ir.SVal | None:
 
 def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal):
   """Load runtime 32-bit GPR `sval` into SFPU constant register L_C2 via runtime SFPLOADI + SFPCONFIG."""
-  rs = a.regs[sval.id]
+  rs = a.reg(sval, T0)
   a.emit(isa.srli(rd=T0, rs1=rs, shamt=16))
   a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.UPPER, imm=0)))
   a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
   a.sw_abs(fw.INSTRN_BUF, T0, T2)
+  rs = a.reg(sval, T0)
   a.li(T1, 0xFFFF); a.emit(isa.and_(rd=T0, rs1=rs, rs2=T1))
   a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.LOWER, imm=0)))
   a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
@@ -529,6 +530,70 @@ class SfpuEmitter:
         body = sfpu_lat.fix_sfpu_hazards(emit_group(g * 4, drow + half_off + (g % 4) * 4))
         for ins in body: a.tt(ins)
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    a.tt(isa.SETRWC(mask=0xF))
+
+  def _emit_row4_groups(self, a: RvAsm, w: list[int]):
+    """Run a 4-row SFPU body across 4 consecutive groups using REPLAY (or compact RV32 loop if >31 words)."""
+    body = sfpu_lat.fix_sfpu_hazards(w, is_loop=True)
+    a.tt(isa.SETRWC(mask=0xF))
+    if len(body) <= 31:
+      a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=1))
+      for ins in body: a.tt(ins)
+      a.tt(isa.INCRWC(dst=4))
+      for _ in range(4): a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=0))
+    else:
+      a.li(T0, 4)
+      l_top = a.new_label("r4g")
+      a.label(l_top)
+      for ins in body: a.tt(ins)
+      a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
+      a.tt(isa.INCRWC(dst=4))
+      a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
+      a.branch(isa.bne, T0, ZERO, l_top)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+
+  def emit_col_insert(self, a: RvAsm, op: ir.VColInsert):
+    """dst[:, op.col] = src[:, op.col] for a 32x32 FP32 Dst tile, leaving all other columns of dst intact."""
+    self._consume(op.dst, op.src)
+    srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+    f_col = 16 if op.col >= 16 else 0
+    oe = 2 if (op.col & 1) else 0
+    lane_x2 = op.col & 14
+    for half_off in (0, 32):
+      w: list[int] = [int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow + half_off + f_col + oe))]
+      _li_f32(w, L5, 15, is_int=True)
+      w.append(int(isa.SFPAND(imm=L5, src=L_LANE_X2, dest=L1, mode=1)))
+      if lane_x2: w.append(int(isa.SFPIADD(imm=(-lane_x2) & 0xFFF, src=L1, dest=L1, mode=5)))
+      w.append(int(isa.SFPENCC(imm=1, mode=2)))
+      w.append(int(isa.SFPSETCC(src=L1, mode=6)))  # EQ 0
+      w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half_off + f_col + oe)))
+      w.append(int(isa.SFPENCC(imm=0, mode=2)))
+      self._emit_row4_groups(a, w)
+    a.tt(isa.SETRWC(mask=0xF))
+
+  def emit_col_bcast(self, a: RvAsm, op: ir.VColBcast):
+    """dst[r, 0..31] = src[r, op.col] for every row r of a 32x32 FP32 Dst tile."""
+    self._consume(op.src)
+    srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+    f_col = 16 if op.col >= 16 else 0
+    oe = 2 if (op.col & 1) else 0
+    lane_x2 = op.col & 14
+    for half_off in (0, 32):
+      w: list[int] = [int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow + half_off + f_col + oe))]
+      _li_f32(w, L5, 15, is_int=True)
+      w.append(int(isa.SFPAND(imm=L5, src=L_LANE_X2, dest=L1, mode=1)))
+      if lane_x2: w.append(int(isa.SFPIADD(imm=(-lane_x2) & 0xFFF, src=L1, dest=L1, mode=5)))
+      w.append(int(isa.SFPENCC(imm=1, mode=2)))
+      w.append(int(isa.SFPSETCC(src=L1, mode=2)))  # NE 0 -> zero non-target lanes
+      w.append(int(isa.SFPMOV(src=L_ZERO, dest=L0)))
+      w.append(int(isa.SFPENCC(imm=0, mode=2)))
+      for shift in (4, 2, 1):
+        w.append(int(isa.SFPMOV(src=L0, dest=L1)))
+        for _ in range(shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
+        w.append(int(isa.SFPADD(a=L_ONE, b=L0, c=L1, dest=L0)))
+      for off in (0, 2, 16, 18):
+        w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half_off + off)))
+      self._emit_row4_groups(a, w)
     a.tt(isa.SETRWC(mask=0xF))
 
   def emit_collective(self, a: RvAsm, op: ir.VReduce | ir.VBcast):

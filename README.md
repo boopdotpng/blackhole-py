@@ -41,5 +41,5 @@ print(step.profile_summary())
 ### Requirements & commands
 
 - Linux (`/dev/tenstorrent` with IOMMU) or macOS (`macos/ttgpu-dext`), Python 3.11+, `numpy`, RISC-V `clang`/`lld`/`llvm-objcopy`
-- `tinybh-smi` / `tinybh-smi -r` — telemetry and card reset
+- `./smi.py` / `./smi.py -r` — telemetry and card reset (bare `python3`, no install or numpy needed)
 - `pytest -q test` — CPU tests; `BH_HW=1 pytest -q test` — Blackhole silicon tests

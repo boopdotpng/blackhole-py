@@ -28,7 +28,9 @@
 #define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
-#define SLOT_BYTES       0xA0     // bytes the CP sends per slot
+#define SLOT_CTRL_BYTES  0xA0     // kernel control bytes to zero on return (<= CTRL_MAX)
+#define SLOT_ICACHE_INV  0xA4     // 1 on code-cache miss (invalidate icache), 0 on hit
+#define SLOT_BYTES       0xA8     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
 #define COLUMN_DONE      0x1C0    // column leader's local arrival counter
@@ -44,7 +46,7 @@
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif
-#define CTRL_MAX         0x800    // kernel control region (mcast stage, CBs, sflags) cap; zeroed after every kernel
+#define CTRL_MAX         0x1000   // kernel control region (mcast stage, CBs, sflags) cap; zeroed after every kernel
 
 // ---- Command Processor (CP) core L1 (single compute queue, core (right, 10)) ----
 #define CP_WORK_DONE     0x40     // worker completion atomic-inc target
@@ -61,6 +63,7 @@
 #define CP_RING          0x5000   // CP_DEPTH x CP_IB_BYTES indirect buffer ring
 #define CP_DEPTH         64
 #define CP_IB_BYTES      32
+#define CP_PROG_CACHE    0x6000   // resident worker code-arena cache directory (up to 128 entries)
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
 #define CP_PROG_STAGE    0x18000  // staging for program binary cache fills (header + one code slot)
@@ -73,6 +76,7 @@
 #define PKT_WAIT         3
 #define PKT_SIGNAL       4
 #define PKT_TIMESTAMP    5
+#define PKT_PROFILE_SET  6
 
 // Program bundle header (first 64 bytes at prog_addr in DRAM/host)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20

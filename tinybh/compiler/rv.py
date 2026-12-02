@@ -25,10 +25,9 @@ _BIN_R = {
 }
 
 def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
-                  clobbers: Callable[[object], tuple[int, ...]] | None = None) -> dict[int, int]:
-  """Linear-scan GPR allocator over a structured op tree (extends loop-invariant uses to loop end).
-  clobbers(op) names scratch GPRs an op's lowering overwrites (e.g. NoC N0-N7): intervals spanning such an op avoid them,
-  all other intervals may use them, so scratch costs registers only where it is actually live."""
+                  clobbers: Callable[[object], tuple[int, ...]] | None = None) -> tuple[dict[int, int], dict[int, int]]:
+  """Linear-scan GPR allocator with automatic LDM stack spilling when register pressure exceeds `pool`.
+  Returns (reg_of, spill_of). When everything fits in `pool`, spill_of is empty and SP stays allocatable."""
   pos, first_def, last_use = [0], {}, {}
   clob_at: list[tuple[int, frozenset[int]]] = []
   def scan(seq: list, loop_ends: list[int]):
@@ -69,36 +68,58 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
               if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
   scan(ops, [])
 
-  # Standard linear scan over sorted (start, end, sid) intervals
   intervals = sorted((s, last_use.get(sid, s), sid) for sid, s in first_def.items())
   all_clob = frozenset().union(*(c for _, c in clob_at))
-  active: list[tuple[int, int]] = []  # (end, reg)
-  free = list(pool)
-  reg_of: dict[int, int] = {}
-  for s, e, sid in intervals:
-    active.sort()
-    while active and active[0][0] < s:
-      _, r = active.pop(0)
-      free.insert(0, r)
-    banned = frozenset().union(*(c for p, c in clob_at if s <= p <= e))
-    # Crossing intervals take a non-scratch reg; short intervals prefer scratch to keep the safe regs available
-    cands = [r for r in free if r not in banned]
-    if not banned: cands.sort(key=lambda r: r not in all_clob)
-    if not cands:
-      raise RuntimeError(f"scalar register pressure exceeded {len(pool)} GPRs ({len(pool) - len(banned & set(pool))} usable across NoC ops)")
-    r = cands[0]; free.remove(r)
-    reg_of[sid] = r
-    active.append((e, r))
-  return reg_of
+
+  def try_alloc(reg_pool: tuple[int, ...], allow_spill: bool) -> tuple[dict[int, int], dict[int, int]] | None:
+    active: list[tuple[int, int, int]] = []  # (end, reg, sid)
+    free = list(reg_pool)
+    reg_of: dict[int, int] = {}
+    spill_of: dict[int, int] = {}
+    for s, e, sid in intervals:
+      active.sort()
+      while active and active[0][0] < s:
+        _, r, _ = active.pop(0)
+        free.insert(0, r)
+      banned = frozenset().union(*(c for p, c in clob_at if s <= p <= e))
+      cands = [r for r in free if r not in banned]
+      if not banned: cands.sort(key=lambda r: r not in all_clob)
+      if cands:
+        r = cands[0]; free.remove(r)
+        reg_of[sid] = r
+        active.append((e, r, sid))
+        continue
+      if not allow_spill:
+        return None
+      # Spill the active interval with the farthest end whose register is legal for `sid`, else spill `sid` itself.
+      victims = [idx for idx, (_, ar, _) in enumerate(active) if ar not in banned]
+      best = max(victims, key=lambda idx: active[idx][0]) if victims else -1
+      if best >= 0 and active[best][0] > e:
+        _, r, vsid = active.pop(best)
+        del reg_of[vsid]
+        spill_of[vsid] = len(spill_of) * 4
+        reg_of[sid] = r
+        active.append((e, r, sid))
+      else:
+        spill_of[sid] = len(spill_of) * 4
+    return reg_of, spill_of
+
+  if (res := try_alloc(pool, allow_spill=False)) is not None:
+    return res
+  res = try_alloc(tuple(r for r in pool if r != SP), allow_spill=True)
+  assert res is not None
+  return res
 
 class RvAsm:
-  """Two-pass RV32IM + inline Tensix assembler with pinned GP_L1 / GP_MMIO fast-base addressing."""
-  def __init__(self, regs: dict[int, int] | None = None, gp_l1: int | None = None, gp_mmio: int | None = None):
+  """Two-pass RV32IM + inline Tensix assembler with pinned GP_L1 / GP_MMIO fast-base addressing and LDM spills."""
+  def __init__(self, regs: dict[int, int] | None = None, gp_l1: int | None = None, gp_mmio: int | None = None,
+               spill: dict[int, int] | None = None):
     self.words: list[int] = []
     self.labels: dict[str, int] = {}
     self.fixups: list[tuple[int, str, Callable[[int], int]]] = []
     self.helpers: dict[str, Callable[[RvAsm], None]] = {}
     self.regs = regs or {}
+    self.spill = spill or {}
     self.gp_l1, self.gp_mmio = gp_l1, gp_mmio
     self._lid = 0
 
@@ -148,15 +169,26 @@ class RvAsm:
     b, off = self.base_off(addr, tmp); self.emit(isa.sw(rs1=b, rs2=rs, imm=off))
 
   def reg(self, v: ir.Scalar, tmp: int) -> int:
-    if isinstance(v, ir.SVal): return self.regs[v.id]
+    if isinstance(v, ir.SVal):
+      if v.id in self.regs: return self.regs[v.id]
+      self.emit(isa.lw(rd=tmp, rs1=SP, imm=self.spill[v.id]))
+      return tmp
     if v == 0: return ZERO
     self.li(tmp, v)
     return tmp
 
+  def dst_reg(self, sid: int, tmp: int) -> int:
+    return self.regs[sid] if sid in self.regs else tmp
+
+  def commit_dst(self, sid: int, r: int):
+    if sid not in self.regs:
+      self.emit(isa.sw(rs1=SP, rs2=r, imm=self.spill[sid]))
+
   def addr_reg(self, base: int, off: ir.Scalar, tmp: int) -> int:
     if isinstance(off, int): self.li(tmp, base + off); return tmp
+    r = self.reg(off, T2)
     self.li(tmp, base)
-    self.emit(isa.add(rd=tmp, rs1=tmp, rs2=self.regs[off.id]))
+    self.emit(isa.add(rd=tmp, rs1=tmp, rs2=r))
     return tmp
 
   def finish(self) -> bytes:
@@ -224,10 +256,14 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
               role: ir.Role | None = None) -> bytes:
   """Lower one role's structured op list to RV32IM + inline Tensix machine code."""
   if not ops: return b""
-  regs = alloc_scalars(ops, alloc_regs, clobbers)
+  regs, spill = alloc_scalars(ops, alloc_regs, clobbers)
   nonneg = _collect_nonneg(ops)
   gp_l1 = fw.CTRL_BASE + 0x800 if layout.ctrl_end > fw.CTRL_BASE else None
-  a = RvAsm(regs)
+  a = RvAsm(regs, spill=spill)
+  frame = ((len(spill) * 4) + 15) & ~15
+  if frame:
+    assert frame <= 2048, f"LDM spill frame ({frame} B) exceeds 2048 B"
+    a.emit(isa.addi(rd=SP, rs1=SP, imm=-frame))
   if gp_l1 is not None:
     a.li(GP_L1, gp_l1)
     a.gp_l1 = gp_l1
@@ -243,18 +279,35 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         i += consumed
         continue
       op = seq[i]; i += 1
-      if isinstance(op, ir.SImm): a.li(regs[op.dst.id], op.val)
+      if isinstance(op, ir.SImm):
+        rd = a.dst_reg(op.dst.id, T2)
+        a.li(rd, op.val)
+        a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SMov):
-        rd = regs[op.dst.id]
+        rd = a.dst_reg(op.dst.id, T2)
         if isinstance(op.val, int): a.li(rd, op.val)
-        elif regs[op.val.id] != rd: a.emit(isa.addi(rd=rd, rs1=regs[op.val.id], imm=0))
-      elif isinstance(op, ir.SArg): a.emit(isa.lw(rd=regs[op.dst.id], rs1=A0, imm=op.offset))
-      elif isinstance(op, ir.SCore): a.emit(isa.lw(rd=regs[op.dst.id], rs1=ZERO, imm=CORE_ADDR[op.field]))
-      elif isinstance(op, ir.SBin): _emit_sbin(a, op, regs[op.dst.id], nonneg)
+        else:
+          rs = a.reg(op.val, T0)
+          if rs != rd: a.emit(isa.addi(rd=rd, rs1=rs, imm=0))
+        a.commit_dst(op.dst.id, rd)
+      elif isinstance(op, ir.SArg):
+        rd = a.dst_reg(op.dst.id, T2)
+        a.emit(isa.lw(rd=rd, rs1=A0, imm=op.offset))
+        a.commit_dst(op.dst.id, rd)
+      elif isinstance(op, ir.SCore):
+        rd = a.dst_reg(op.dst.id, T2)
+        a.emit(isa.lw(rd=rd, rs1=ZERO, imm=CORE_ADDR[op.field]))
+        a.commit_dst(op.dst.id, rd)
+      elif isinstance(op, ir.SBin):
+        rd = a.dst_reg(op.dst.id, T2)
+        _emit_sbin(a, op, rd, nonneg)
+        a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SLd):
         is_prod = role is not None and layout.cb_prod_role.get(op.buf.name) == role
         b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod)
-        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=regs[op.dst.id], rs1=b, imm=imm))
+        rd = a.dst_reg(op.dst.id, T2)
+        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=rd, rs1=b, imm=imm))
+        a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SSt):
         b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=True)
         v = a.reg(op.val, T1)
@@ -262,24 +315,30 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
       elif isinstance(op, ir.Loop):
         if on_loop is not None: on_loop(a, op)
         elif on_cf is not None: on_cf()
-        iv = regs[op.iv.id]
-        if isinstance(op.start, int): a.li(iv, op.start)
-        else: a.emit(isa.addi(rd=iv, rs1=regs[op.start.id], imm=0))
+        iv_d = a.dst_reg(op.iv.id, T1)
+        if isinstance(op.start, int): a.li(iv_d, op.start)
+        else:
+          rs = a.reg(op.start, T0)
+          if rs != iv_d: a.emit(isa.addi(rd=iv_d, rs1=rs, imm=0))
+        a.commit_dst(op.iv.id, iv_d)
         l_top, l_end = a.new_label("loop"), a.new_label("lend")
         a.label(l_top)
+        iv = a.reg(op.iv, T1)
         end_r = a.reg(op.end, T0)
         if op.step > 0: a.j_cond(isa.bge, iv, end_r, l_end)
         else: a.j_cond(isa.bge, end_r, iv, l_end)
         walk(op.body)
+        iv = a.reg(op.iv, T1)
         if -2048 <= op.step < 2048: a.emit(isa.addi(rd=iv, rs1=iv, imm=op.step))
         else: a.li(T0, op.step); a.emit(isa.add(rd=iv, rs1=iv, rs2=T0))
+        a.commit_dst(op.iv.id, iv)
         a.j(l_top)
         a.label(l_end)
         if on_cf is not None: on_cf()
       elif isinstance(op, ir.If):
         if on_cf is not None: on_cf()
         l_else, l_end = a.new_label("else"), a.new_label("endif")
-        a.j_cond(isa.beq, regs[op.cond.id], ZERO, l_else if op.else_body else l_end)
+        a.j_cond(isa.beq, a.reg(op.cond, T0), ZERO, l_else if op.else_body else l_end)
         walk(op.then_body)
         if op.else_body:
           a.j(l_end)
@@ -304,6 +363,8 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         raise NotImplementedError(f"no emitter for {op}")
 
   walk(ops)
+  if frame:
+    a.emit(isa.addi(rd=SP, rs1=SP, imm=frame))
   if a.helpers:
     l_ret = a.new_label("ret_stub")
     a.j(l_ret)
@@ -318,7 +379,7 @@ def _sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, 
   base = layout.sf_addr[flag.name]
   if isinstance(idx, int): a.li(rd, base + idx * 16)
   else:
-    a.emit(isa.slli(rd=rd, rs1=a.regs[idx.id], shamt=4))
+    a.emit(isa.slli(rd=rd, rs1=a.reg(idx, tmp), shamt=4))
     a.li(tmp, base); a.emit(isa.add(rd=rd, rs1=rd, rs2=tmp))
   return rd
 

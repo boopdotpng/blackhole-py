@@ -5,7 +5,7 @@ from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.SyncAdd)) else ()
+  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.SyncAdd, ir.L1Copy, ir.L1Zero)) else ()
 
 def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
@@ -21,8 +21,11 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
     def _noc_lower(a, op, n=niu):
       if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
       elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
+      elif isinstance(op, ir.DmaPut): noc.emit_dma_put(a, op, lay, n)
       elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
       elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
+      elif isinstance(op, ir.L1Copy): noc.emit_l1_copy(a, op, lay)
+      elif isinstance(op, ir.L1Zero): noc.emit_l1_zero(a, op, lay)
       else: raise NotImplementedError(f"{role} cannot emit {op}")
     images[role] = rv.emit_role(
       ops, lay, _noc_lower,
@@ -69,6 +72,14 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
         fpu.emit_prologue(a)
         fpu.st.misc.pop("mm_replay", None)
         ve.emit_col_mask(a, op)
+      elif isinstance(op, ir.VColInsert):
+        fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
+        ve.emit_col_insert(a, op)
+      elif isinstance(op, ir.VColBcast):
+        fpu.emit_prologue(a)
+        fpu.st.misc.pop("mm_replay", None)
+        ve.emit_col_bcast(a, op)
       else:
         fpu.emit(a, op)
     images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF,
@@ -87,7 +98,7 @@ def compile(k: Kernel) -> dict[str, bytes]:
 
 def _uses_noc(ops: list) -> bool:
   for op in ops:
-    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaWait)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
+    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
     if isinstance(op, ir.Loop) and _uses_noc(op.body): return True
     if isinstance(op, ir.If) and (_uses_noc(op.then_body) or _uses_noc(op.else_body)): return True
   return False

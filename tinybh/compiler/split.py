@@ -6,7 +6,7 @@ from ..dtype import dtypes
 from . import ir
 
 FPU_OPS = (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw, ir.Move)
-SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask, ir.VBcast)
+SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask, ir.VColInsert, ir.VColBcast, ir.VBcast)
 SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
 
 @dataclass
@@ -207,24 +207,25 @@ def _dst_reads(op) -> list[ir.DstBuf]:
   if isinstance(op, ir.VBin): return [op.a] + ([op.b] if isinstance(op.b, ir.DstBuf) else [])
   if isinstance(op, ir.VMad): return [op.a, op.b, op.c]
   if isinstance(op, ir.VSel): return [x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)]
-  if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VBcast)): return [op.src]
+  if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VColBcast, ir.VBcast)): return [op.src]
+  if isinstance(op, ir.VColInsert): return [op.dst, op.src]
   if isinstance(op, ir.VColMask): return [op.dst]
   if isinstance(op, ir.Store): return [op.src]
   if isinstance(op, ir.Move) and isinstance(op.src, ir.DstBuf): return [op.src]
   return []
 
 def _dst_writes(op) -> list[ir.DstBuf]:
-  if isinstance(op, (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw, ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask, ir.VBcast)): return [op.dst]
+  if isinstance(op, (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw, ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask, ir.VColInsert, ir.VColBcast, ir.VBcast)): return [op.dst]
   if isinstance(op, (ir.Load, ir.Move)) and isinstance(op.dst, ir.DstBuf): return [op.dst]
   return []
 
 def _op_role(op) -> ir.Role | None:
   if isinstance(op, (ir.DmaRd, ir.DmaWait)): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.DmaWr): return "ncrisc" if op.noc == 1 else "brisc"
-  if isinstance(op, ir.DmaMcast): return "brisc" if op.noc == 0 else "ncrisc"
+  if isinstance(op, (ir.DmaMcast, ir.DmaPut)): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.SyncSet): return op.role
   if isinstance(op, ir.SyncAdd): return "ncrisc" if op.remote is not None and op.noc == 1 else "brisc"
-  if isinstance(op, ir.SSt): return op.role
+  if isinstance(op, (ir.SSt, ir.L1Copy, ir.L1Zero)): return op.role
   if isinstance(op, ir.CbOp): return op.role
   if isinstance(op, ir.Load): return "trisc0"
   if isinstance(op, FPU_OPS + SFPU_OPS + (ir.StallOp, ir.SemOp)): return "trisc1"
@@ -316,8 +317,14 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
   """Return (write_roles, read_roles) touching `buf_name` inside `op`."""
   if isinstance(op, ir.DmaRd): return ({"brisc" if op.noc == 0 else "ncrisc"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.SSt): return ({op.role}, set()) if op.buf.name == buf_name else (set(), set())
+  if isinstance(op, ir.L1Copy):
+    w = {op.role} if op.dst.name == buf_name else set()
+    r = {op.role} if op.src.name == buf_name else set()
+    return w, r
+  if isinstance(op, ir.L1Zero): return ({op.role}, set()) if op.dst.name == buf_name else (set(), set())
   if isinstance(op, ir.Store): return ({"trisc2"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWr): return (set(), {"ncrisc" if op.noc == 1 else "brisc"}) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.DmaPut): return (set(), {"brisc" if op.noc == 0 else "ncrisc"}) if op.l1_src.name == buf_name else (set(), set())
   if isinstance(op, ir.Load): return (set(), {"trisc0"}) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.SLd): return (set(), set(sval_roles.get(op.dst.id, ()))) if op.buf.name == buf_name else (set(), set())
   if isinstance(op, (ir.Loop, ir.DstScope)):
@@ -456,11 +463,14 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
         trisc1_unit[0] = None
         for r in ir.ROLES: out[r].append(ir.Loop(op.iv, op.start, op.end, op.step, sub[r]))
       elif isinstance(op, ir.If):
-        u_in = trisc1_unit[0]
+        u_in, d_in, p_in = trisc1_unit[0], dst_dirty_t1[0], dst_pending_t0[0]
         t_sub = project(op.then_body)
-        trisc1_unit[0] = u_in
+        d_t, p_t = dst_dirty_t1[0], dst_pending_t0[0]
+        trisc1_unit[0], dst_dirty_t1[0], dst_pending_t0[0] = u_in, d_in, p_in
         e_sub = project(op.else_body)
         trisc1_unit[0] = None
+        dst_dirty_t1[0] = d_t and dst_dirty_t1[0]
+        dst_pending_t0[0] = p_t or dst_pending_t0[0]
         for r in ir.ROLES: out[r].append(ir.If(op.cond, t_sub[r], e_sub[r]))
       elif isinstance(op, ir.DstScope):
         sub = project(op.body)
@@ -498,8 +508,8 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
         out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
         dst_dirty_t1[0] = False
       elif not dst_pending_t0[0]:
-        # Gate TRISC0 behind TRISC1 waiting for any in-flight TRISC2 pack (sem 1) to complete before unpacking into Dst.
-        out["trisc1"].extend([ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 0)])
+        # Gate TRISC0 behind TRISC1 draining any math/sfpu and waiting for any in-flight TRISC2 pack (sem 1).
+        out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 0)])
         out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
       out["trisc0"].append(op)
       dst_pending_t0[0] = True
@@ -531,11 +541,15 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
     return
 
   if isinstance(op, ir.Store):
+    if dst_pending_t0[0]:
+      out["trisc0"].extend([ir.StallOp("sync", "unpack0"), ir.SemOp("post", 2)])
+      out["trisc1"].extend([ir.SemOp("wait_zero", 2, "math|sfpu|sync"), ir.SemOp("get", 2)])
+      dst_pending_t0[0] = False
     if dst_dirty_t1[0]:
       out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("post", 1)])
       dst_dirty_t1[0] = False
     else:
-      out["trisc1"].extend([ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 1)])
+      out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 1)])
     out["trisc2"].extend([
       ir.SemOp("wait_zero", 1, "tdma|pack|sync"),
       op,
@@ -644,6 +658,12 @@ def verify_split(sp: SplitProgram) -> None:
           raise ValueError(f"async dma_read tid={op.tid} must be in 4..15 (0..3 reserved)")
       elif isinstance(op, ir.Wait):
         if role == "brisc": waited_flags.add(op.flag.name)
+      elif isinstance(op, ir.DmaPut):
+        if not op.l1_dst.grid:
+          raise ValueError(f"dma_put target {op.l1_dst} must have grid=True")
+        for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
+          if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
+            raise ValueError(f"dma_put exceeds {buf.name}")
       elif isinstance(op, ir.DmaMcast):
         if not op.l1_dst.grid or not op.flag.grid:
           raise ValueError(f"dma_mcast target {op.l1_dst} and flag {op.flag} must have grid=True")

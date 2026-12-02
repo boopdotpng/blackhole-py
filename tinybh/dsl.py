@@ -94,6 +94,13 @@ def sld(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(bu
 def sld16(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name, width=16)
 def sst(buf: L1Buf, off: Scalar, val: Scalar, *, role: ir.Role = "brisc"): return _k().sst(buf, off, val, width=32, role=role)
 def sst16(buf: L1Buf, off: Scalar, val: Scalar, *, role: ir.Role = "brisc"): return _k().sst(buf, off, val, width=16, role=role)
+def l1_copy(dst: L1Buf, dst_off: Scalar, src: L1Buf, src_off: Scalar, nbytes: int, *,
+            stride: int = 0, count: int = 1, role: ir.Role = "brisc"):
+  """Fast 4-wide pipelined L1->L1 word copy (supports `count` blocks of `nbytes` separated by `stride`)."""
+  return _k().l1_copy(dst, dst_off, src, src_off, nbytes, stride=stride, count=count, role=role)
+def l1_zero(dst: L1Buf, dst_off: Scalar, nbytes: int, *, stride: int = 0, count: int = 1, role: ir.Role = "brisc"):
+  """Fast L1 word zero-fill (supports `count` blocks of `nbytes` separated by `stride`)."""
+  return _k().l1_zero(dst, dst_off, nbytes, stride=stride, count=count, role=role)
 
 def dma_read(l1_buf: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
              tid: Scalar | None = None):
@@ -110,6 +117,14 @@ def dma_mcast(l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SF
               include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
   return _k().dma_mcast(l1_dst, l1_src, rect, nbytes, flag, val, noc=noc, include_self=include_self, off=off, idx=idx,
                         dst_off=dst_off)
+
+def dma_put(l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar,
+            flag: SFlag | None = None, *, delta: Scalar = 1, off: Scalar = 0, dst_off: Scalar | None = None,
+            idx: Scalar = 0, noc: int = 0):
+  """Acked unicast L1->L1 write to remote worker (x, y), optionally followed by a remote atomic flag increment."""
+  _k().dma_put(l1_dst, l1_src, remote, nbytes, noc=noc, off=off, dst_off=dst_off)
+  if flag is not None:
+    _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
 
 def sync_set(flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: ir.Role = "brisc"):
   return _k().sync_set(flag, val, idx, role=role)
@@ -180,18 +195,22 @@ def prefetch_ring(slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf
   return PrefetchRing(slot_bytes, total, issue, depth=depth, noc=noc)
 
 class ColumnBcast:
-  """Column-leader streamed DRAM->L1 broadcast with automatic TID allocation and guaranteed end-of-kernel drain."""
+  """Column-leader streamed DRAM->L1 broadcast with automatic TID allocation and guaranteed end-of-kernel drain.
+  Supports irregular last column (e.g. 138 workers = 13x10 + 1x8) when `workers` is provided."""
   def __init__(self, buf: L1Buf, count: int, nbytes: int,
                read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               rows: int = 10, depth: int = 6, noc: int = 0):
+               rows: int = 10, depth: int = 6, noc: int = 0, workers: int | None = None):
     if not buf.grid: raise ValueError("column_bcast requires a grid=True L1 buffer")
     if count < 1: raise ValueError(f"column_bcast requires count >= 1, got {count}")
     self.buf, self.count, self.nbytes = buf, count, nbytes
     self.sf = sflag(count, grid=True)
     xd = builtins.min(depth, count)
     tid_base = _k().alloc_tids(xd, noc=noc)
+    last_rows = workers % rows if (workers is not None and workers % rows) else rows
+    last_x = workers // rows if workers is not None else -1
+    y_end: Scalar = (rows - 1) if last_rows == rows else ((rows - 1) - (rows - last_rows) * core.x.eq(last_x))
     with if_(core.y.eq(0)):
-      col = Rect(core.x, 0, core.x, rows - 1)
+      col = Rect(core.x, 0, core.x, y_end)
       with loop(0, xd) as g:
         read_chunk(g, buf, g * nbytes, tid_base + g)
       with loop(0, count) as h:
@@ -212,16 +231,19 @@ class ColumnBcast:
 
 def column_bcast(buf: L1Buf, count: int, nbytes: int,
                  read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-                 rows: int = 10, depth: int = 6, noc: int = 0) -> ColumnBcast:
-  return ColumnBcast(buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc)
+                 rows: int = 10, depth: int = 6, noc: int = 0, workers: int | None = None) -> ColumnBcast:
+  return ColumnBcast(buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc, workers=workers)
 
 class McastRing:
-  """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain."""
+  """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain.
+  Supports irregular last column (e.g. 138 workers = 13x10 + 1x8) when `workers` is provided."""
   def __init__(self, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0):
+               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0, workers: int | None = None):
     if depth < 2 * ahead: raise ValueError(f"mcast_ring requires depth ({depth}) >= 2 * ahead ({ahead})")
     self.slot_bytes, self.total, self.issue = slot_bytes, total, issue
     self.rows, self.depth, self.ahead, self.noc = rows, depth, ahead, noc
+    self.last_rows = workers % rows if (workers is not None and workers % rows) else rows
+    self.last_x = workers // rows if workers is not None else -1
     self.role: ir.Role = "brisc" if noc == 0 else "ncrisc"
     self.tid_base = _k().alloc_tids(ahead, noc=noc)
     self.buf = l1(depth * slot_bytes, grid=True)
@@ -229,24 +251,43 @@ class McastRing:
     self.sf_done = sflag(grid=True)
     self.sf_cred = sflag(rows, grid=True)
     self.lead = core.y.eq(0)
-    self.rect = Rect(core.x, 1, core.x, rows - 1)
+    y_end: Scalar = (rows - 1) if self.last_rows == rows else ((rows - 1) - (rows - self.last_rows) * core.x.eq(self.last_x))
+    self.rect = Rect(core.x, 1, core.x, y_end)
     with if_(self.lead):
       with loop(0, ahead) as s0:
-        with if_(s0.lt(total)):
+        if isinstance(total, SVal):
+          with if_(s0.lt(total)):
+            self._issue_checked(s0)
+        elif ahead <= total:
           self._issue_checked(s0)
+        else:
+          with if_(s0.lt(total)):
+            self._issue_checked(s0)
     def _drain():
       with if_(self.lead) as ld:
-        for y in range(1, rows): wait(self.sf_cred, total, idx=y, role=self.role)
+        self._wait_credits(total)
       with else_(ld):
-        with if_(total.gt(0)):
+        if isinstance(total, SVal):
+          with if_(total.gt(0)):
+            wait(self.sf_done, total, role=self.role)
+            sync_add(self.sf_cred, 1, idx=core.y, remote=(core.x, 0), noc=noc)
+        elif total > 0:
           wait(self.sf_done, total, role=self.role)
           sync_add(self.sf_cred, 1, idx=core.y, remote=(core.x, 0), noc=noc)
       wait(self.sf_a, total, role=self.role)
     _k().on_exit(_drain)
 
+  def _wait_credits(self, target: Scalar):
+    for y in range(1, self.last_rows):
+      wait(self.sf_cred, target, idx=y, role=self.role)
+    if self.last_rows < self.rows:
+      with if_(core.x.lt(self.last_x)):
+        for y in range(self.last_rows, self.rows):
+          wait(self.sf_cred, target, idx=y, role=self.role)
+
   def _issue_checked(self, t: Scalar):
     with if_(t.ge(self.depth)):
-      for y in range(1, self.rows): wait(self.sf_cred, t - self.depth + 1, idx=y, role=self.role)
+      self._wait_credits(t - self.depth + 1)
       wait(self.sf_done, t - self.depth + 1, role=self.role)
     self.issue(t, self.buf, (t % self.depth) * self.slot_bytes, self.tid_base + t % self.ahead)
 
@@ -271,8 +312,98 @@ class McastRing:
       sync_set(self.sf_done, s + 1, role="trisc0")
 
 def mcast_ring(slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0) -> McastRing:
-  return McastRing(slot_bytes, total, issue, rows=rows, depth=depth, ahead=ahead, noc=noc)
+               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0, workers: int | None = None) -> McastRing:
+  return McastRing(slot_bytes, total, issue, rows=rows, depth=depth, ahead=ahead, noc=noc, workers=workers)
+
+def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, epoch: Scalar = 1) -> None:
+  """In-place 2D binary-tree FP32 tile all-reduce (sum) across a gx x gy rectangular worker grid.
+  `buf` must be a `grid=True` L1Buf of at least `ntiles * 4096` bytes already packed by TRISC2 on each worker.
+  Pass monotonically increasing `epoch = p + 1` (1, 2, ...) when invoking inside a runtime loop.
+  On return, every worker's `buf[0 : ntiles*4096]` holds the global sum, synchronized for TRISC0 unpack."""
+  if not buf.grid: raise ValueError("all_reduce_sum requires a grid=True L1 buffer")
+  if ntiles < 1 or buf.nbytes < ntiles * 4096: raise ValueError(f"all_reduce_sum buf too small for {ntiles} FP32 tiles")
+  if gx < 1 or gy < 1: raise ValueError(f"invalid all_reduce_sum grid ({gx}, {gy})")
+  role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+  looped = not isinstance(epoch, int) or epoch != 1
+  sf_init = sflag(grid=True)
+  sync_set(sf_init, epoch, role="trisc2")
+  wait(sf_init, epoch, role="trisc0")
+  if gx == 1 and gy == 1: return
+  wait(sf_init, epoch, role=role)
+
+  y_strides = []
+  s = 1
+  while s < gy: y_strides.append(s); s <<= 1
+  x_strides = []
+  s = 1
+  while s < gx: x_strides.append(s); s <<= 1
+  nsteps = len(y_strides) + len(x_strides)
+
+  peer = l1(ntiles * 4096, grid=True)
+  sf_rx = sflag(nsteps, grid=True)
+  sf_rdy = sflag(nsteps, grid=True)
+  sf_step = sflag(nsteps, grid=True)
+  sf_bc = sflag(grid=True)
+  nbytes = ntiles * 4096
+
+  def tree_hop(step_idx: int, is_sender: SVal, is_receiver: SVal,
+               parent: tuple[Scalar, Scalar], child: tuple[Scalar, Scalar]):
+    need_rdy = looped or step_idx > 0
+    with if_(is_sender):
+      if need_rdy:
+        wait(sf_rdy, epoch, idx=step_idx, role=role)
+      dma_put(peer, buf, parent, nbytes, flag=sf_rx, idx=step_idx, noc=noc)
+    with if_(is_receiver):
+      if need_rdy:
+        sync_add(sf_rdy, 1, idx=step_idx, remote=child, noc=noc)
+      wait(sf_rx, epoch, idx=step_idx, role="trisc0")
+      with loop(0, ntiles) as t:
+        off = t * 4096
+        a = load(buf, dtypes.fp32, faces=8, off=off)
+        b = load(peer, dtypes.fp32, faces=8, off=off)
+        store(buf, a + b, dtypes.fp32, off=off)
+      sync_set(sf_step, epoch, idx=step_idx, role="trisc2")
+      wait(sf_step, epoch, idx=step_idx, role=role)
+      wait(sf_step, epoch, idx=step_idx, role="trisc0")
+
+  step = 0
+  for st in y_strides:
+    active = (core.y & (st - 1)).eq(0) if st > 1 else core.y.ge(0)
+    is_snd = active & (core.y & st).ne(0)
+    is_rcv = active & (core.y & st).eq(0) & (core.y + st).lt(gy)
+    tree_hop(step, is_snd, is_rcv, (core.x, core.y - st), (core.x, core.y + st))
+    step += 1
+
+  if x_strides:
+    y0 = core.y.eq(0)
+    for st in x_strides:
+      active = y0 & ((core.x & (st - 1)).eq(0) if st > 1 else y0)
+      is_snd = active & (core.x & st).ne(0)
+      is_rcv = active & (core.x & st).eq(0) & (core.x + st).lt(gx)
+      tree_hop(step, is_snd, is_rcv, (core.x - st, 0), (core.x + st, 0))
+      step += 1
+
+  # Broadcast global sum from (0, 0) to all gx x gy workers (split across physical DRAM columns between x=6 and x=7)
+  chunks = [(t0 * 4096, builtins.min(4, ntiles - t0) * 4096) for t0 in range(0, ntiles, 4)]
+  nch = len(chunks)
+  rects = [Rect(0, 0, builtins.min(gx - 1, 6), gy - 1)]
+  if gx > 7: rects.append(Rect(7, 0, gx - 1, gy - 1))
+  if looped:
+    with if_(core.x.eq(0) & core.y.eq(0)):
+      for ci, (off, nb) in enumerate(chunks):
+        for rect in rects:
+          dma_mcast(buf, buf, rect, nb, sf_bc, (epoch - 1) * nch + ci + 1, noc=noc, include_self=False, off=off)
+      sync_set(sf_bc, epoch * nch, role=role)
+    wait(sf_bc, epoch * nch, role=role)
+    wait(sf_bc, epoch * nch, role="trisc0")
+  else:
+    with if_(core.x.eq(0) & core.y.eq(0)):
+      for ci, (off, nb) in enumerate(chunks):
+        for rect in rects:
+          dma_mcast(buf, buf, rect, nb, sf_bc, ci + 1, noc=noc, include_self=False, off=off)
+      sync_set(sf_bc, nch, role=role)
+    wait(sf_bc, nch, role=role)
+    wait(sf_bc, nch, role="trisc0")
 
 # ---- L1 <-> Register <-> Register ----
 
@@ -399,6 +530,18 @@ def face_sum(x: DstBuf, out: DstBuf | None = None) -> DstBuf:
 def col_mask(x: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False) -> DstBuf:
   _k().vcol_mask(x, cmp, bound, fill, causal=causal)
   return x
+
+def col_insert(dst_tile: DstBuf, src_tile: DstBuf, col: int) -> DstBuf:
+  """Insert column `col` of `src_tile` (32x32 FP32) into column `col` of `dst_tile`, preserving other columns."""
+  _k().vcol_insert(dst_tile, src_tile, col)
+  return dst_tile
+
+def col_bcast(src_tile: DstBuf, col: int, out: DstBuf | None = None) -> DstBuf:
+  """Broadcast column `col` of `src_tile` (32x32 FP32) across all 32 columns of a 32x32 FP32 Dst tile."""
+  k = _k()
+  res = k.dst(8, fmt=src_tile.fmt) if out is None else out
+  k.vcol_bcast(res, src_tile, col)
+  return res
 
 def bcast(x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
   k = _k()
@@ -535,13 +678,13 @@ class CompiledKernel:
           raise TypeError(f"{self.name}({p.name}): expected Buffer or BufVar, got {type(v).__name__}")
     return bytes(block), patches
 
-  def __call__(self, *args: Any, cores: Sequence[Core | CoreRect] | None = None, **kwargs: Any) -> Event:
+  def __call__(self, *args: Any, cores: Sequence[Core | CoreRect] | None = None, tag: str | None = None, **kwargs: Any) -> Event:
     from .device import Event
     block, patches = self.bind(*args, **kwargs)
     target_cores = self.cores if cores is None else cores
     if self.device._capture is not None:
-      self.device._capture.record(self, block, patches, target_cores)
+      self.device._capture.record(self, block, patches, target_cores, name=tag)
       return Event(self.device, 0)
     if patches:
       raise TypeError(f"symbolic arguments {[e for _, e, _ in patches]} can only be passed inside `with dev.graph():`")
-    return self.device._launch_compiled(self, block, target_cores)
+    return self.device._launch_compiled(self, block, target_cores, name=tag)

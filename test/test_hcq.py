@@ -138,9 +138,9 @@ class TestHCQ2CPU(unittest.TestCase):
       k(src=src_b, dst=dst_v + 0x10000, off_bytes=(pos + 1) * 4096)
 
     self.assertEqual(set(g.vars.keys()), {"dst", "pos"})
-    # 2 launches with profile=True -> TS0, EXEC0, TS1, EXEC1, TS2, SIGNAL = 6 packets
+    # 2 launches with profile=True -> PROFILE_SET, EXEC0, EXEC1, SIGNAL = 4 packets (zero drain barriers!)
     assert g.cb is not None
-    self.assertEqual(g.cb.cmd_bytes, 6 * 64)
+    self.assertEqual(g.cb.cmd_bytes, 4 * 64)
 
     slot0 = _FakeBuffer(dev, 0x8000000000200000, dtypes.fp32)
     slot1 = _FakeBuffer(dev, 0x8000000000400000, dtypes.fp32)

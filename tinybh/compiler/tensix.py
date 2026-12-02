@@ -288,14 +288,15 @@ class FpuEmitter:
     self.emit_prologue(a)
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
     if isinstance(op, ir.Zero):
+      a.tt(isa.SETRWC(mask=0xF))  # keep RWCs.Dst == 0 so Blackhole ZEROACC(mode=1) never crosses row 256 half-Dst
       base_face = self.layout.dst_base[op.dst.name]
       if base_face % 2 == 0 and op.n % 2 == 0:
-        # mode=1 clears 16-row faces (= two 8x16 faces per instruction, matching ttrv/ops.py:430)
+        # mode=1 clears 16-row faces (= two 8x16 faces per instruction); addr_mod=0 keeps RWCs.Dst == 0
         for f16 in range(base_face // 2, (base_face + op.n) // 2):
-          a.tt(isa.ZEROACC(mode=1, fp32=1, addr_mod=1, where=f16))
+          a.tt(isa.ZEROACC(mode=1, fp32=1, addr_mod=0, where=f16))
       else:
         for r in range(base_face * 8, (base_face + op.n) * 8):
-          a.tt(isa.ZEROACC(mode=0, fp32=1, where=r))
+          a.tt(isa.ZEROACC(mode=0, fp32=1, addr_mod=0, where=r))
     elif isinstance(op, ir.Move):
       a.tt(isa.SETRWC(mask=0xF))
       if isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.A:

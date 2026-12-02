@@ -9,7 +9,18 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
         "j cp_main\n");
 
+#define PROG_CACHE_MAX   128u
+#define CODE_ARENA_BYTES (2u * CODE_SLOT_BYTES)
+
+typedef struct {
+  u32 key, ctrl, nrects;
+  u32 pc[5];
+  u32 rects[6];
+} ProgCacheEntry;
+
 static u32 global_seq, columns, pending_completions, slot_parity;
+static u32 arena_used, cache_n;
+static u32 prof_lo, prof_hi, prof_idx;
 
 static void drain(void) {
   if (!pending_completions) return;
@@ -39,6 +50,29 @@ static void write_u64_remote(u32 alo, u32 ahi, u32 vlo, u32 vhi) {
   noc_write(0, alo, ahi, stage, 8);
 }
 
+static void write_prof_record(u32 w0, u32 w1, u32 w2, u32 w3) {
+  u32 off = prof_idx++ << 4;
+  u32 alo = prof_lo + off, ahi = prof_hi + (alo < prof_lo);
+  u32 stage = CP_SCRATCH + (alo & 15u);
+  write32(stage + 0, w0);
+  write32(stage + 4, w1);
+  write32(stage + 8, w2);
+  write32(stage + 12, w3);
+  fence();
+  noc_write(0, alo, ahi, stage, 16);
+}
+
+static ProgCacheEntry *cache_find(u32 key, const u32 *rects, u32 nrects) {
+  ProgCacheEntry *tbl = (ProgCacheEntry *)CP_PROG_CACHE;
+  for (u32 i = 0; i < cache_n; i++) {
+    if (tbl[i].key != key || tbl[i].nrects != nrects) continue;
+    u32 ok = 1;
+    for (u32 r = 0; r < nrects; r++) if (tbl[i].rects[r] != rects[r]) { ok = 0; break; }
+    if (ok) return &tbl[i];
+  }
+  return 0;
+}
+
 static void exec_packet(const u32 *p) {
   u32 op = p[0], flags = p[1];
 
@@ -46,6 +80,13 @@ static void exec_packet(const u32 *p) {
 
   if (op == PKT_EXEC_BARRIER) {
     drain();
+    return;
+  }
+
+  if (op == PKT_PROFILE_SET) {
+    prof_lo = p[2];
+    prof_hi = p[3];
+    prof_idx = 0;
     return;
   }
 
@@ -64,6 +105,11 @@ static void exec_packet(const u32 *p) {
 
   if (op == PKT_SIGNAL) {
     drain();
+    if (prof_lo || prof_hi) {
+      u32 tlo = read32(WALL_CLOCK_L), thi = read32(WALL_CLOCK_H);
+      write_prof_record(tlo, thi, tlo, thi);
+      prof_lo = prof_hi = 0;
+    }
     write_u64_remote(p[2], p[3], p[4], p[5]);
     return;
   }
@@ -77,30 +123,59 @@ static void exec_packet(const u32 *p) {
   }
 
   if (op == PKT_EXEC) {
-    u32 prog_lo = p[2], prog_hi = p[3], prog_bytes = p[4];
+    u32 prog_lo = p[2], prog_hi = p[3], prog_bytes = p[4], prog_key = p[5];
     u32 args_lo = p[6], args_hi = p[7], nworkers = p[8];
     u32 nrects = p[9] & 0xFFu, args_bytes = MIN(p[9] >> 8, ARG_BYTES);
     const u32 *rects = p + 10;
 
     u32 next_slot = slot_parity ^ 1u, buf = CP_DISPATCH_BUF, off = SLOT_PC;
-    // Only slot_parity can still be executing. Fill the other slot before drain().
-    u32 base = CODE_SLOT_BASE + next_slot * CODE_SLOT_BYTES;
-    noc_read_sync(prog_lo, prog_hi, 0, prog_bytes, CP_PROG_STAGE);
-    send_rects(rects, nrects, CP_PROG_STAGE + PROG_HDR_BYTES, base, prog_bytes - PROG_HDR_BYTES, 1);
+    ProgCacheEntry *hit = cache_find(prog_key, rects, nrects);
+    u32 icache_inv = 0;
+    if (hit) {
+      for (u32 r = 0; r < 5; r++) write32(buf + SLOT_PC + 4 * r, hit->pc[r]);
+      write32(buf + SLOT_CTRL_BYTES, hit->ctrl);
+    } else {
+      u32 code_sz = (prog_bytes - PROG_HDR_BYTES + 63u) & ~63u;
+      if (arena_used + code_sz > CODE_ARENA_BYTES || cache_n >= PROG_CACHE_MAX) {
+        drain();
+        arena_used = 0;
+        cache_n = 0;
+      }
+      u32 base = CODE_SLOT_BASE + arena_used;
+      noc_read_sync(prog_lo, prog_hi, 0, prog_bytes, CP_PROG_STAGE);
+      send_rects(rects, nrects, CP_PROG_STAGE + PROG_HDR_BYTES, base, prog_bytes - PROG_HDR_BYTES, 1);
+      ProgCacheEntry *e = &((ProgCacheEntry *)CP_PROG_CACHE)[cache_n++];
+      e->key = prog_key;
+      e->ctrl = read32(CP_PROG_STAGE + 20);
+      e->nrects = nrects;
+      for (u32 r = 0; r < nrects; r++) e->rects[r] = rects[r];
+      for (u32 r = 0; r < 5; r++) {
+        u32 pc = read32(CP_PROG_STAGE + 4 * r);
+        u32 abs_pc = pc ? base + pc - PROG_HDR_BYTES : 0;
+        e->pc[r] = abs_pc;
+        write32(buf + SLOT_PC + 4 * r, abs_pc);
+      }
+      write32(buf + SLOT_CTRL_BYTES, e->ctrl);
+      arena_used += code_sz;
+      icache_inv = 1;
+    }
     if (args_bytes && (args_lo || args_hi)) {
       noc_read_sync(args_lo, args_hi, 0, args_bytes, buf);
       off = 0;
     }
-    for (u32 r = 0; r < 5; r++) {
-      u32 pc = read32(CP_PROG_STAGE + 4 * r);
-      write32(buf + SLOT_PC + 4 * r, pc ? base + pc - PROG_HDR_BYTES : 0);
-    }
     u32 full_grid = nworkers == 10 * columns - 2;
     write32(buf + SLOT_COLUMN_COMPLETION, full_grid);
+    write32(buf + SLOT_ICACHE_INV, icache_inv);
     fence();
     send_rects(rects, nrects, buf + off, DISPATCH_SLOT0 + next_slot * DISPATCH_SLOT_BYTES + off, SLOT_BYTES - off, 1);
 
+    u32 prof_on = prof_lo || prof_hi;
+    u32 p_lo = 0, p_hi = 0, g_lo = 0, g_hi = 0;
+    if (prof_on) { p_lo = read32(WALL_CLOCK_L); p_hi = read32(WALL_CLOCK_H); }
+
     drain();
+
+    if (prof_on) { g_lo = read32(WALL_CLOCK_L); g_hi = read32(WALL_CLOCK_H); }
 
     slot_parity = next_slot;
     u32 ep = (++global_seq << 1) | slot_parity;
@@ -108,6 +183,8 @@ static void exec_packet(const u32 *p) {
     fence();
     send_rects(rects, nrects, CP_GO_SRC, STEP_EPOCH, 4, 0);
     pending_completions = full_grid ? columns : nworkers;
+
+    if (prof_on) write_prof_record(p_lo, p_hi, g_lo, g_hi);
   }
 }
 
@@ -121,6 +198,9 @@ NORETURN cp_main(void) {
   global_seq = 0;
   pending_completions = 0;
   slot_parity = 0;
+  arena_used = 0;
+  cache_n = 0;
+  prof_lo = prof_hi = prof_idx = 0;
 
   write32(CP_WORK_DONE, 0);
   write32(CP_RPTR, 0);

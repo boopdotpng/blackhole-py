@@ -218,6 +218,36 @@ class TestCompilerHardware(unittest.TestCase):
       np.testing.assert_allclose(bo.numpy(), (x_np[:1024] + x_np[1024:]) * 2.0, rtol=1e-5, atol=1e-5)
     finally: dev.close()
 
+  def test_hw_all_reduce_sum_8x9_grid(self):
+    """2D tree all_reduce_sum across 8x9=72 workers (crossing x=6/7 DRAM cols, multi-chunk broadcast)."""
+    gx, gy, ntiles = 8, 9, 6
+    def allred(x: DRAM, out: DRAM):
+      c = bh.core.x * gy + bh.core.y
+      lx = bh.l1(ntiles * 4096)
+      acc = bh.l1(ntiles * 4096, grid=True)
+      lo = bh.l1(4096, depth=2)
+      bh.dma_read(lx, x, ntiles * 4096, ext_off=c * ntiles * 4096)
+      for t in range(ntiles):
+        bh.store(acc, bh.load(lx, dtypes.fp32, faces=8, off=t * 4096), dtypes.fp32, off=t * 4096)
+      bh.all_reduce_sum(acc, ntiles, gx=gx, gy=gy)
+      with bh.if_(c.eq(0) | c.eq(gx * gy - 1)):
+        for t in range(ntiles):
+          bh.store(lo, bh.load(acc, dtypes.fp32, faces=8, off=t * 4096), dtypes.fp32)
+          bh.dma_write(out, lo, 4096, ext_off=((c.ne(0)) * ntiles + t) * 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(allred, grid=(gx, gy))
+      rng = np.random.default_rng(19)
+      x_np = rng.uniform(-1.0, 1.0, (gx * gy, ntiles, 1024)).astype(np.float32)
+      bx, bo = dev.array(x_np), dev.zeros((2, ntiles, 1024), dtypes.fp32)
+      kern(x=bx, out=bo).wait(5)
+      want = x_np.sum(axis=0)
+      got = bo.numpy()
+      np.testing.assert_allclose(got[0], want, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(got[1], want, rtol=1e-4, atol=1e-4)
+    finally: dev.close()
+
   def test_hw_add_f32_graph_replay_and_profile(self):
     """Tests traced DSL, worker auto-zero across replays (zero host ctrl writes!), Graph Var/BufVar patching, and PKT_TIMESTAMP profiling."""
     def add_f32(a: DRAM, b: DRAM, out: DRAM, n_tiles: U32):

@@ -270,6 +270,10 @@ class Device:
       self._boot_dma()
       self._boot_cp()
       self._boot_workers()
+      # Wait briefly for ARC to finish ramping AICLK from idle (800 MHz -> 1350 MHz) so WALL_CLOCK profiling is accurate immediately.
+      ramp_deadline = time.monotonic() + 0.15
+      while self.aiclk_mhz <= 800.0 and time.monotonic() < ramp_deadline:
+        time.sleep(0.005)
     except BaseException:
       self.close()
       raise
@@ -465,8 +469,9 @@ class Device:
     self.submit_cp(self.host.noc_addr + cmd_off, off - cmd_off)
     return Event(self, sequence)
 
-  def _launch_compiled(self, kern: CompiledKernel, args: bytes, cores: Sequence[Core | CoreRect] | None) -> Event:
-    return self._launch_exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, args, cores, name=kern.name)
+  def _launch_compiled(self, kern: CompiledKernel, args: bytes, cores: Sequence[Core | CoreRect] | None,
+                       name: str | None = None) -> Event:
+    return self._launch_exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, args, cores, name=name or kern.name)
 
   def run(self, images: dict[str, bytes], args: bytes = b"", cores: Sequence[Core | CoreRect] | None = None,
           data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0, name: str = "raw") -> int:

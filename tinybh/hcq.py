@@ -93,6 +93,11 @@ class ComputeQueue:
     self._emit(fw.PKT_TIMESTAMP, 0, signal_addr & 0xFFFFFFFF, signal_addr >> 32)
     return self
 
+  def profile_set(self, ts_addr: int) -> ComputeQueue:
+    """Enable overlapped per-EXEC profiling into contiguous 16-byte (t_prep, t_go) records at `ts_addr`."""
+    self._emit(fw.PKT_PROFILE_SET, 0, ts_addr & 0xFFFFFFFF, ts_addr >> 32)
+    return self
+
   def alloc_args(self, initial: bytes = b"") -> int:
     """Reserve a 64B-aligned 128-byte kernargs block inside this queue's contiguous args buffer."""
     if len(initial) > fw.ARG_BYTES: raise ValueError(f"kernargs ({len(initial)} B) exceeds {fw.ARG_BYTES}-byte ABI limit")
@@ -139,6 +144,9 @@ class ProfileEvent:
   start_ticks: int
   end_ticks: int
   aiclk_mhz: float
+  prep_end_ticks: int = 0
+  workers: int = 0
+  prog_bytes: int = 0
 
   @property
   def ticks(self) -> int: return max(0, self.end_ticks - self.start_ticks)
@@ -150,16 +158,23 @@ class ProfileEvent:
 def format_profile_summary(events: Sequence[ProfileEvent]) -> str:
   """Render a concise per-kernel timing table."""
   if not events: return "(no profiled launches)"
-  totals: dict[str, list[float]] = {}
-  for e in events: totals.setdefault(e.name, []).append(e.us)
+  totals: dict[str, list[ProfileEvent]] = {}
+  for e in events: totals.setdefault(e.name, []).append(e)
   total_us = sum(e.us for e in events)
-  lines = [f"{'kernel':<32} {'calls':>6} {'total (ms)':>11} {'mean (us)':>10} {'min (us)':>10} {'max (us)':>10} {'%':>6}"]
-  lines.append("-" * len(lines[0]))
-  for name, vals in sorted(totals.items(), key=lambda kv: sum(kv[1]), reverse=True):
+  has_w = any(e.workers for e in events)
+  hdr = f"{'kernel':<32} {'calls':>6} {'total (ms)':>11} {'mean (us)':>10} {'min (us)':>10} {'max (us)':>10}"
+  if has_w: hdr += f" {'avg_w':>6}"
+  hdr += f" {'%':>6}"
+  lines = [hdr, "-" * len(hdr)]
+  for name, evs in sorted(totals.items(), key=lambda kv: sum(x.us for x in kv[1]), reverse=True):
+    vals = [x.us for x in evs]
     tot = sum(vals)
     pct = 100.0 * tot / total_us if total_us > 0 else 0.0
-    lines.append(f"{name:<32} {len(vals):>6} {tot / 1000.0:>11.3f} {tot / len(vals):>10.2f} {min(vals):>10.2f} {max(vals):>10.2f} {pct:>5.1f}%")
-  lines.append("-" * len(lines[0]))
+    row = f"{name:<32} {len(vals):>6} {tot / 1000.0:>11.3f} {tot / len(vals):>10.2f} {min(vals):>10.2f} {max(vals):>10.2f}"
+    if has_w: row += f" {sum(x.workers for x in evs) / len(evs):>6.1f}"
+    row += f" {pct:>5.1f}%"
+    lines.append(row)
+  lines.append("-" * len(hdr))
   lines.append(f"{'TOTAL':<32} {len(events):>6} {total_us / 1000.0:>11.3f}")
   return "\n".join(lines)
 
@@ -228,21 +243,23 @@ class Graph:
     if exc[0] is None: self._build()
 
   def record(self, kern: CompiledKernel, args_block: bytes, patches: list[tuple[int, SymInt | BufVar, bool]],
-             cores: Sequence[Core | CoreRect] | None):
-    self.launches.append((kern.name, kern, args_block, patches, cores))
+             cores: Sequence[Core | CoreRect] | None, name: str | None = None):
+    self.launches.append((name or kern.name, kern, args_block, patches, cores))
 
   def _build(self):
     q = ComputeQueue()
     self.patches.clear()
     self.vars.clear()
+    self._launch_workers: list[int] = []
     if self.profile and self.launches:
       self._ts_count = len(self.launches) + 1
       self._ts_off = self.device.alloc_host(self._ts_count * 16, align=64)
       self.device.host.mem[self._ts_off:self._ts_off + self._ts_count * 16] = bytes(self._ts_count * 16)
-      q.timestamp(self.device.host.noc_addr + self._ts_off)
+      q.profile_set(self.device.host.noc_addr + self._ts_off)
 
-    for i, (_name, kern, block, local_patches, cores) in enumerate(self.launches):
+    for _name, kern, block, local_patches, cores in self.launches:
       workers, targets = self.device._launch_layout(cores)
+      self._launch_workers.append(len(workers))
       rects = [pack_phys_rect(t) for t in targets]
       args_rel = q.alloc_args(block) if kern.args_bytes else None
       if args_rel is not None:
@@ -253,8 +270,6 @@ class Graph:
               raise ValueError(f"conflicting graph variable definition for {v.name!r}: {self.vars[v.name]} vs {v}")
             self.vars[v.name] = v
       q.exec(kern.prog_addr, kern.prog_bytes, kern.prog_key, rects, len(workers), args_rel, args_bytes=kern.args_bytes)
-      if self._ts_off is not None:
-        q.timestamp(self.device.host.noc_addr + self._ts_off + (i + 1) * 16)
 
     q.signal(self.device.kernel_signal.addr, 0)
     self.cb = q.build(self.device)
@@ -278,8 +293,11 @@ class Graph:
     self.cb.fence()
     mhz = self.device.aiclk_mhz
     mem = self.device.host.mem
-    ts = [struct.unpack_from("<Q", mem, self._ts_off + i * 16 + 8)[0] for i in range(self._ts_count)]
-    return [ProfileEvent(self.launches[i][0], ts[i], ts[i + 1], mhz) for i in range(len(self.launches))]
+    recs = [struct.unpack_from("<2Q", mem, self._ts_off + i * 16) for i in range(self._ts_count)]
+    return [ProfileEvent(self.launches[i][0], recs[i][1], recs[i + 1][1], mhz,
+                         prep_end_ticks=recs[i + 1][0], workers=self._launch_workers[i],
+                         prog_bytes=self.launches[i][1].prog_bytes)
+            for i in range(len(self.launches))]
 
   def profile_summary(self) -> str: return format_profile_summary(self.timings())
   def trace_json(self, path: str) -> None: export_chrome_trace(self.timings(), path)

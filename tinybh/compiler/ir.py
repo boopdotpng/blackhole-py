@@ -185,6 +185,10 @@ class SBin: dst: SVal; op: str; a: Scalar; b: Scalar
 class SLd: dst: SVal; buf: L1Buf; off: Scalar = 0; width: Literal[16, 32] = 32
 @dataclass(slots=True)
 class SSt: buf: L1Buf; off: Scalar; val: Scalar; width: Literal[16, 32] = 32; role: Role = "brisc"
+@dataclass(slots=True)
+class L1Copy: dst: L1Buf; dst_off: Scalar; src: L1Buf; src_off: Scalar; nbytes: int; stride: int = 0; count: int = 1; role: Role = "brisc"
+@dataclass(slots=True)
+class L1Zero: dst: L1Buf; dst_off: Scalar; nbytes: int; stride: int = 0; count: int = 1; role: Role = "brisc"
 
 @dataclass(slots=True)
 class Loop: iv: SVal; start: Scalar; end: Scalar; step: int; body: list = field(default_factory=list)
@@ -202,6 +206,8 @@ class DmaWait: tid: Scalar; noc: int = 0   # wait for every async DmaRd issued w
 class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1
 @dataclass(slots=True)
 class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None
+@dataclass(slots=True)
+class DmaPut: l1_dst: L1Buf; l1_src: L1Buf; remote: tuple[Scalar, Scalar]; nbytes: Scalar; noc: int = 0; off: Scalar = 0; dst_off: Scalar | None = None
 @dataclass(slots=True)
 class SyncSet: flag: SFlag; idx: Scalar; val: Scalar; role: Role = "brisc"
 @dataclass(slots=True)
@@ -246,6 +252,10 @@ class VReduce: op: Reduce; axis: Axis; dst: DstBuf; src: DstBuf; n: int
 class VTileReduce: op: Reduce; width: Literal[16, 32]; dst: DstBuf; src: DstBuf
 @dataclass(slots=True)
 class VColMask: dst: DstBuf; cmp: Cmp; bound: Scalar; fill: float = float("-inf"); causal: bool = False
+@dataclass(slots=True)
+class VColInsert: dst: DstBuf; src: DstBuf; col: int
+@dataclass(slots=True)
+class VColBcast: dst: DstBuf; src: DstBuf; col: int
 @dataclass(slots=True)
 class VBcast: axis: Axis; dst: DstBuf; src: DstBuf; n: int
 
@@ -350,6 +360,15 @@ class Kernel:
     d = self._new_s(name); self._emit(SLd(d, buf, off, width)); return d
   def sst(self, buf: L1Buf, off: Scalar, val: Scalar, *, width: Literal[16, 32] = 32, role: Role = "brisc"):
     return self._emit(SSt(buf, off, val, width, role))
+  def l1_copy(self, dst: L1Buf, dst_off: Scalar, src: L1Buf, src_off: Scalar, nbytes: int, *,
+              stride: int = 0, count: int = 1, role: Role = "brisc"):
+    if nbytes <= 0 or nbytes % 4 != 0: raise ValueError(f"l1_copy nbytes={nbytes} must be positive multiple of 4")
+    if count < 1: raise ValueError(f"l1_copy count={count} must be >= 1")
+    return self._emit(L1Copy(dst, dst_off, src, src_off, nbytes, stride, count, role))
+  def l1_zero(self, dst: L1Buf, dst_off: Scalar, nbytes: int, *, stride: int = 0, count: int = 1, role: Role = "brisc"):
+    if nbytes <= 0 or nbytes % 4 != 0: raise ValueError(f"l1_zero nbytes={nbytes} must be positive multiple of 4")
+    if count < 1: raise ValueError(f"l1_zero count={count} must be >= 1")
+    return self._emit(L1Zero(dst, dst_off, nbytes, stride, count, role))
 
   # Structured control flow
   @contextmanager
@@ -393,6 +412,10 @@ class Kernel:
     """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect, then set flag[idx] =
     val there."""
     return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off))
+  def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, *, noc: int = 0,
+              off: Scalar = 0, dst_off: Scalar | None = None):
+    """Acked unicast L1-to-L1 write from l1_src[off:] to remote worker's l1_dst[dst_off (default off):]."""
+    return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off))
   def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
     return self._emit(SyncSet(flag, idx, val, role))
   def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1):
@@ -461,6 +484,14 @@ class Kernel:
   def vcol_mask(self, dst: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False):
     if dst.faces != 8: raise ValueError("vcol_mask requires an 8-face (32x32) DstBuf")
     return self._emit(VColMask(dst, cmp, bound, fill, causal))
+  def vcol_insert(self, dst: DstBuf, src: DstBuf, col: int):
+    if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_insert requires 8-face (32x32) DstBufs")
+    if not 0 <= col < 32: raise ValueError(f"vcol_insert col={col} out of range 0..31")
+    return self._emit(VColInsert(dst, src, col))
+  def vcol_bcast(self, dst: DstBuf, src: DstBuf, col: int):
+    if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_bcast requires 8-face (32x32) DstBufs")
+    if not 0 <= col < 32: raise ValueError(f"vcol_bcast col={col} out of range 0..31")
+    return self._emit(VColBcast(dst, src, col))
   def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
 

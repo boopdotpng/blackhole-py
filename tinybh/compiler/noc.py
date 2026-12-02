@@ -220,10 +220,14 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
       a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
     a.emit(isa.add(rd=N2, rs1=N2, rs2=T1))
   if isinstance(op.nbytes, int): a.li(N3, op.nbytes)
-  else: a.emit(isa.addi(rd=N3, rs1=a.regs[op.nbytes.id], imm=0))
+  else:
+    r_nb = a.reg(op.nbytes, N3)
+    if r_nb != N3: a.emit(isa.addi(rd=N3, rs1=r_nb, imm=0))
   if atid is not None:
     if isinstance(atid, int): a.li(N4, atid)
-    else: a.emit(isa.addi(rd=N4, rs1=a.regs[atid.id], imm=0))
+    else:
+      r_tid = a.reg(atid, N4)
+      if r_tid != N4: a.emit(isa.addi(rd=N4, rs1=r_tid, imm=0))
 
   hname = f"__dma_{'wr' if is_wr else ('rd_a' if atid is not None else 'rd')}_{niu}"
   a.call(a.require_helper(hname, lambda asm, n=niu, w=is_wr, ar=(atid is not None): _emit_dma_helper(asm, n, w, ar)))
@@ -233,7 +237,7 @@ def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
   if isinstance(op.tid, int):
     _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + op.tid * 4)
   else:
-    a.li(T1, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.regs[op.tid.id], shamt=2))
+    a.li(T1, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.reg(op.tid, T0), shamt=2))
     a.emit(isa.add(rd=T1, rs1=T1, rs2=T0))
     l = a.new_label("nwt")
     a.label(l)
@@ -277,17 +281,68 @@ def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
   _wait_idle(a, N4)
   a.emit(isa.sw(rs1=N4, rs2=N1, imm=TARG_LO))
   if isinstance(op.idx, int): a.li(T0, faddr + op.idx * 16)
-  else: a.emit(isa.slli(rd=T0, rs1=a.regs[op.idx.id], shamt=4)); a.li(T1, faddr); a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
+  else: a.emit(isa.slli(rd=T0, rs1=a.reg(op.idx, T0), shamt=4)); a.li(T1, faddr); a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
   a.emit(isa.sw(rs1=N4, rs2=T0, imm=RET_LO))
   a.li(T0, 4); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
   a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
 
+def _emit_dma_put_helper(a: RvAsm, niu: int):
+  """Shared per-role acked unicast L1->L1 write loop. Args: N0=local_src, N1=remote_dst, N2=nbytes, N3=remote_coord."""
+  cbuf = _cbuf(niu, WRITE_BUF)
+  a.li(N4, cbuf)
+  _wait_idle(a, N4)
+  a.li(T0, 2 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  l_loop, l_min, l_done = a.new_label("putl"), a.new_label("putm"), a.new_label("putd")
+  a.label(l_loop)
+  a.branch(isa.beq, N2, ZERO, l_done)
+  a.li(N5, fw.NOC_MAX_BURST)
+  a.branch(isa.bltu, N5, N2, l_min); a.emit(isa.addi(rd=N5, rs1=N2, imm=0)); a.label(l_min)
+  _wait_idle(a, N4)
+  a.emit(isa.sw(rs1=N4, rs2=N0, imm=TARG_LO))
+  a.emit(isa.sw(rs1=N4, rs2=N1, imm=RET_LO))
+  a.emit(isa.sw(rs1=N4, rs2=ZERO, imm=RET_MID))
+  a.emit(isa.sw(rs1=N4, rs2=N3, imm=RET_COORD))
+  a.emit(isa.sw(rs1=N4, rs2=N5, imm=AT_LEN_BE))
+  a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
+  a.emit(isa.add(rd=N0, rs1=N0, rs2=N5))
+  a.emit(isa.add(rd=N1, rs1=N1, rs2=N5))
+  a.emit(isa.sub(rd=N2, rs1=N2, rs2=N5))
+  a.j(l_loop)
+  a.label(l_done)
+  _wait_idle(a, N4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 2 * 4)
+  _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + 2 * 4)
+  a.emit(isa.fence())
+
+def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
+  """Lower DmaPut (acked unicast worker-to-worker L1 write) via shared per-role subroutine."""
+  a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, N0)
+  if op.l1_src.depth > 1 and op.l1_src.name in layout.cb_addr:
+    a.lw_abs(T1, layout.cb_addr[op.l1_src.name] + 16, T0)
+    if op.l1_src.depth & (op.l1_src.depth - 1) == 0:
+      a.emit(isa.andi(rd=T1, rs1=T1, imm=op.l1_src.depth - 1))
+    else:
+      a.li(T2, op.l1_src.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (op.l1_src.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0:
+      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else:
+      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=N0, rs1=N0, rs2=T1))
+  a.addr_reg(layout.l1_addr[op.l1_dst.name], op.off if op.dst_off is None else op.dst_off, N1)
+  if isinstance(op.nbytes, int): a.li(N2, op.nbytes)
+  else:
+    r = a.reg(op.nbytes, N2)
+    if r != N2: a.emit(isa.addi(rd=N2, rs1=r, imm=0))
+  _emit_worker_coord(a, op.remote[0], op.remote[1], N3)
+  a.call(a.require_helper(f"__dma_put_{niu}", lambda asm, n=niu: _emit_dma_put_helper(asm, n)))
+
 def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
   """Local L1 atomic add or remote VC1 NoC atomic increment (deadlock-free vs VC4 mcast)."""
   fbase = layout.sf_addr[op.flag.name]
   if isinstance(op.idx, int): a.li(N0, fbase + op.idx * 16)
-  else: a.emit(isa.slli(rd=N0, rs1=a.regs[op.idx.id], shamt=4)); a.li(T0, fbase); a.emit(isa.add(rd=N0, rs1=N0, rs2=T0))
+  else: a.emit(isa.slli(rd=N0, rs1=a.reg(op.idx, N0), shamt=4)); a.li(T0, fbase); a.emit(isa.add(rd=N0, rs1=N0, rs2=T0))
   if op.remote is None:
     d = a.reg(op.delta, T1)
     a.emit(isa.amoadd(rd=ZERO, rs1=N0, rs2=d))
@@ -305,3 +360,62 @@ def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
   a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
   _wait_idle(a, N4)
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
+
+def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool, dst_reg: int):
+  """Compute exact L1 byte address (including CB ring slot offset when depth > 1) into `dst_reg` (N0/N1)."""
+  a.addr_reg(layout.l1_addr[buf.name], off, dst_reg)
+  if buf.depth > 1 and buf.name in layout.cb_addr:
+    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else 16), T0)
+    if buf.depth & (buf.depth - 1) == 0:
+      a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
+    else:
+      a.li(T2, buf.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (buf.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0:
+      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else:
+      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=dst_reg, rs1=dst_reg, rs2=T1))
+
+def _emit_l1_copy_body(a: RvAsm, nbytes: int, stride: int, count: int):
+  """4-wide pipelined lw/sw copy from N0 -> N1 (zero load-use stalls on Baby RISC-V!)."""
+  regs4 = (T0, T1, T2, N2)
+  for c in range(count):
+    base = c * stride
+    if base + nbytes - 4 >= 2048:
+      a.li(N3, base)
+      a.emit(isa.add(rd=N0, rs1=N0, rs2=N3))
+      a.emit(isa.add(rd=N1, rs1=N1, rs2=N3))
+      base = 0
+    off = 0
+    while off + 16 <= nbytes:
+      for k in range(4): a.emit(isa.lw(rd=regs4[k], rs1=N0, imm=base + off + k * 4))
+      for k in range(4): a.emit(isa.sw(rs1=N1, rs2=regs4[k], imm=base + off + k * 4))
+      off += 16
+    while off < nbytes:
+      a.emit(isa.lw(rd=T0, rs1=N0, imm=base + off))
+      a.emit(isa.sw(rs1=N1, rs2=T0, imm=base + off))
+      off += 4
+
+def emit_l1_copy(a: RvAsm, op: ir.L1Copy, layout: Layout):
+  """Lower L1Copy via a compact shared 4-wide pipelined helper (resolves base+CB once!)."""
+  _resolve_l1_ptr(a, op.src, op.src_off, layout, False, N0)
+  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1)
+  hname = f"__l1cp_{op.nbytes}_{op.stride}_{op.count}"
+  a.call(a.require_helper(hname, lambda asm, nb=op.nbytes, st=op.stride, cn=op.count: _emit_l1_copy_body(asm, nb, st, cn)))
+
+def _emit_l1_zero_body(a: RvAsm, nbytes: int, stride: int, count: int):
+  for c in range(count):
+    base = c * stride
+    if base + nbytes - 4 >= 2048:
+      a.li(N3, base)
+      a.emit(isa.add(rd=N1, rs1=N1, rs2=N3))
+      base = 0
+    for off in range(0, nbytes, 4):
+      a.emit(isa.sw(rs1=N1, rs2=ZERO, imm=base + off))
+
+def emit_l1_zero(a: RvAsm, op: ir.L1Zero, layout: Layout):
+  """Lower L1Zero via a compact shared helper (resolves base+CB once!)."""
+  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1)
+  hname = f"__l1zr_{op.nbytes}_{op.stride}_{op.count}"
+  a.call(a.require_helper(hname, lambda asm, nb=op.nbytes, st=op.stride, cn=op.count: _emit_l1_zero_body(asm, nb, st, cn)))
