@@ -4,7 +4,8 @@ from . import cfg, ir, isa, noc, rv, sfpu, sfpu_lat, split, tensix
 from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
-_NOC_REGS = tuple(r for r in rv.ALLOC_REGS if r not in noc.NOC_SCRATCH)
+def _noc_clobbers(op) -> tuple[int, ...]:
+  return noc.NOC_SCRATCH if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.SyncAdd)) else ()
 
 def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
@@ -21,11 +22,12 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
       if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
       elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
       elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
+      elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
       else: raise NotImplementedError(f"{role} cannot emit {op}")
     images[role] = rv.emit_role(
       ops, lay, _noc_lower,
       prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
-      alloc_regs=_NOC_REGS if has_noc else rv.ALLOC_REGS,
+      clobbers=_noc_clobbers,
       mmio_base=noc._noc_base(niu) if has_noc else None,
     )
 
@@ -41,7 +43,13 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
     def _t1_seq(a, seq, i) -> int:
       if not isinstance(seq[i], sfpu.FUSABLE_SFPU): return 0
       n, j = seq[i].n, i + 1
-      while j < len(seq) and isinstance(seq[j], sfpu.FUSABLE_SFPU) and seq[j].n == n: j += 1
+      sv0 = sfpu._op_sval(seq[i])
+      while j < len(seq) and isinstance(seq[j], sfpu.FUSABLE_SFPU) and seq[j].n == n:
+        sv = sfpu._op_sval(seq[j])
+        if sv is not None:
+          if sv0 is None: sv0 = sv
+          elif sv.id != sv0.id: break
+        j += 1
       fpu.emit_prologue(a)
       ve.emit_run(a, seq[i:j])
       return j - i
@@ -49,6 +57,12 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
       if isinstance(op, (ir.VReduce, ir.VBcast)):
         fpu.emit_prologue(a)
         ve.emit_collective(a, op)
+      elif isinstance(op, ir.VTileReduce):
+        fpu.emit_prologue(a)
+        ve.emit_tile_reduce(a, op)
+      elif isinstance(op, ir.VColMask):
+        fpu.emit_prologue(a)
+        ve.emit_col_mask(a, op)
       else:
         fpu.emit(a, op)
     images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF, on_cf=fpu.st.invalidate)
@@ -66,7 +80,7 @@ def compile(k: Kernel) -> dict[str, bytes]:
 
 def _uses_noc(ops: list) -> bool:
   for op in ops:
-    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
+    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaWait)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
     if isinstance(op, ir.Loop) and _uses_noc(op.body): return True
     if isinstance(op, ir.If) and (_uses_noc(op.then_body) or _uses_noc(op.else_body)): return True
   return False

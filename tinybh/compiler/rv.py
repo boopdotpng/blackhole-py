@@ -7,9 +7,11 @@ from . import ir, isa
 from .split import Layout
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
-# GP_L1 (x3/gp) pins hot L1 control base (CODE_CACHE_END + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
+# GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
 ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
-ALLOC_REGS = (8, 9, *range(11, 32))  # 23 allocatable GPRs (s0-s1, a1-a7, s2-s11, t3-t6)
+ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (call.S saves/restores ra, sp, s0-s11)
+
+_INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: isa.blt, isa.bltu: isa.bgeu, isa.bgeu: isa.bltu}
 
 CORE_ADDR = {
   "x": fw.CORE_X, "y": fw.CORE_Y, "id": fw.CORE_ID,
@@ -22,12 +24,17 @@ _BIN_R = {
   "lt": isa.slt,
 }
 
-def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS) -> dict[int, int]:
-  """Linear-scan GPR allocator over a structured op tree (extends loop-invariant uses to loop end)."""
+def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
+                  clobbers: Callable[[object], tuple[int, ...]] | None = None) -> dict[int, int]:
+  """Linear-scan GPR allocator over a structured op tree (extends loop-invariant uses to loop end).
+  clobbers(op) names scratch GPRs an op's lowering overwrites (e.g. NoC N0-N7): intervals spanning such an op avoid them,
+  all other intervals may use them, so scratch costs registers only where it is actually live."""
   pos, first_def, last_use = [0], {}, {}
+  clob_at: list[tuple[int, frozenset[int]]] = []
   def scan(seq: list, loop_ends: list[int]):
     for op in seq:
       p = pos[0]; pos[0] += 1
+      if clobbers is not None and (cr := clobbers(op)): clob_at.append((p, frozenset(cr)))
       d = getattr(op, "dst", None)
       if isinstance(d, ir.SVal) and d.id not in first_def: first_def[d.id] = p
       if isinstance(op, ir.Loop):
@@ -62,6 +69,7 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS) -> dict[int, in
 
   # Standard linear scan over sorted (start, end, sid) intervals
   intervals = sorted((s, last_use.get(sid, s), sid) for sid, s in first_def.items())
+  all_clob = frozenset().union(*(c for _, c in clob_at))
   active: list[tuple[int, int]] = []  # (end, reg)
   free = list(pool)
   reg_of: dict[int, int] = {}
@@ -70,8 +78,13 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS) -> dict[int, in
     while active and active[0][0] < s:
       _, r = active.pop(0)
       free.insert(0, r)
-    if not free: raise RuntimeError(f"scalar register pressure exceeded {len(pool)} GPRs")
-    r = free.pop(0)
+    banned = frozenset().union(*(c for p, c in clob_at if s <= p <= e))
+    # Crossing intervals take a non-scratch reg; short intervals prefer scratch to keep the safe regs available
+    cands = [r for r in free if r not in banned]
+    if not banned: cands.sort(key=lambda r: r not in all_clob)
+    if not cands:
+      raise RuntimeError(f"scalar register pressure exceeded {len(pool)} GPRs ({len(pool) - len(banned & set(pool))} usable across NoC ops)")
+    r = cands[0]; free.remove(r)
     reg_of[sid] = r
     active.append((e, r))
   return reg_of
@@ -93,6 +106,10 @@ class RvAsm:
   def j(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=0, imm=off))); self.words.append(0)
   def branch(self, fn, rs1: int, rs2: int, target: str):
     self.fixups.append((len(self.words), target, lambda off, f=fn, a=rs1, b=rs2: f(rs1=a, rs2=b, imm=off))); self.words.append(0)
+  def j_cond(self, fn, rs1: int, rs2: int, target: str):
+    """Long-range conditional jump (±1 MiB via inverted branch + jal) for structured Loop/If bodies."""
+    self.emit(_INV_BRANCH[fn](rs1=rs1, rs2=rs2, imm=8))
+    self.j(target)
 
   def li(self, rd: int, val: int):
     val &= 0xFFFFFFFF
@@ -140,13 +157,14 @@ class RvAsm:
 def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None] | None = None, *,
               prologue: Callable[[RvAsm], None] | None = None,
               alloc_regs: tuple[int, ...] = ALLOC_REGS,
+              clobbers: Callable[[object], tuple[int, ...]] | None = None,
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
               on_cf: Callable[[], None] | None = None) -> bytes:
   """Lower one role's structured op list to RV32IM + inline Tensix machine code."""
   if not ops: return b""
-  regs = alloc_scalars(ops, alloc_regs)
-  gp_l1 = fw.CODE_CACHE_END + 0x800 if layout.ctrl_end > fw.CODE_CACHE_END else None
+  regs = alloc_scalars(ops, alloc_regs, clobbers)
+  gp_l1 = fw.CTRL_BASE + 0x800 if layout.ctrl_end > fw.CTRL_BASE else None
   a = RvAsm(regs)
   if gp_l1 is not None:
     a.li(GP_L1, gp_l1)
@@ -169,11 +187,11 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
       elif isinstance(op, ir.SBin): _emit_sbin(a, op, regs[op.dst.id])
       elif isinstance(op, ir.SLd):
         r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
-        a.emit(isa.lw(rd=regs[op.dst.id], rs1=r, imm=0))
+        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=regs[op.dst.id], rs1=r, imm=0))
       elif isinstance(op, ir.SSt):
         r = a.addr_reg(layout.l1_addr[op.buf.name], op.off, T0)
         v = a.reg(op.val, T1)
-        a.emit(isa.sw(rs1=r, rs2=v, imm=0))
+        a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=r, rs2=v, imm=0))
       elif isinstance(op, ir.Loop):
         if on_cf is not None: on_cf()
         iv = regs[op.iv.id]
@@ -182,8 +200,8 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         l_top, l_end = a.new_label("loop"), a.new_label("lend")
         a.label(l_top)
         end_r = a.reg(op.end, T0)
-        if op.step > 0: a.branch(isa.bge, iv, end_r, l_end)
-        else: a.branch(isa.bge, end_r, iv, l_end)
+        if op.step > 0: a.j_cond(isa.bge, iv, end_r, l_end)
+        else: a.j_cond(isa.bge, end_r, iv, l_end)
         walk(op.body)
         if -2048 <= op.step < 2048: a.emit(isa.addi(rd=iv, rs1=iv, imm=op.step))
         else: a.li(T0, op.step); a.emit(isa.add(rd=iv, rs1=iv, rs2=T0))
@@ -193,7 +211,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
       elif isinstance(op, ir.If):
         if on_cf is not None: on_cf()
         l_else, l_end = a.new_label("else"), a.new_label("endif")
-        a.branch(isa.beq, regs[op.cond.id], ZERO, l_else if op.else_body else l_end)
+        a.j_cond(isa.beq, regs[op.cond.id], ZERO, l_else if op.else_body else l_end)
         walk(op.then_body)
         if op.else_body:
           a.j(l_end)
@@ -242,6 +260,7 @@ def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
   r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)
   l_spin = a.new_label("wait")
   a.label(l_spin)
+  a.emit(isa.fence())
   a.emit(isa.lw(rd=T1, rs1=r, imm=0))
   v = a.reg(op.val, T2)
   if op.mode is ir.WaitMode.EQ: a.branch(isa.bne, T1, v, l_spin)
@@ -258,6 +277,7 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
   if op.kind == "reserve":
     l_spin = a.new_label("cb_res")
     a.label(l_spin)
+    a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)             # prod
     a.lw_abs(T2, addr + 16, T0)        # cons
     a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
@@ -272,6 +292,7 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
   elif op.kind == "wait":
     l_spin = a.new_label("cb_wait")
     a.label(l_spin)
+    a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)             # prod
     a.lw_abs(T2, addr + 16, T0)        # cons
     a.branch(isa.beq, T1, T2, l_spin)

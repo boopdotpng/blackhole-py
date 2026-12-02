@@ -27,8 +27,6 @@
 #define DISPATCH_SLOT_BYTES 0xC0
 #define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
-#define SLOT_CACHE_EPOCH 0x94     // monotonic; BRISC invalidates icaches on change
-#define SLOT_CTRL_BYTES  0x98     // bytes from CODE_CACHE_END to zero when the kernel returns (multiple of 4)
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_BYTES       0xA0     // bytes the CP sends per slot
 #define ARG_BYTES        128
@@ -37,11 +35,16 @@
 #define DRAM_PORTS       0x1C8    // 8 x 3 x u16 translated DRAM_PORT_COORDS[bank][port], written once at boot
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
-// code starts at CODE_CACHE_BASE and kernel data starts at CODE_CACHE_END.
+// code starts at CODE_SLOT_BASE and kernel data starts at CTRL_BASE.
 #define WORKER_FW_BASE   0x200
 #define WORKER_FW_END    0x900
-#define CODE_CACHE_BASE  0x900
-#define CODE_CACHE_END   0x8000
+#define CODE_SLOT_BASE   0x900
+#define CODE_SLOT_BYTES  0x40000
+#define CTRL_BASE        0x80900  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#error "worker control data must follow the two program slots"
+#endif
+#define CTRL_MAX         0x800    // kernel control region (mcast stage, CBs, sflags) cap; zeroed after every kernel
 
 // ---- Command Processor (CP) core L1 (single compute queue, core (right, 10)) ----
 #define CP_WORK_DONE     0x40     // worker completion atomic-inc target
@@ -49,8 +52,6 @@
 #define CP_STATE_SIZE    0x100
 #define CP_WPTR          0x80     // host doorbell: latest submitted IB sequence
 #define CP_RPTR          0x84     // CP retired IB sequence
-#define CP_ALL_NRECTS    0x88     // number of physical NoC0 rects covering all workers (1..4)
-#define CP_ALL_RECTS     0x8C     // up to 4 packed rects: (c0 << 12) | c1
 #define CP_READY         0xA0     // CP writes 1 once booted
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
@@ -62,9 +63,8 @@
 #define CP_IB_BYTES      32
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
-#define CP_PROG_STAGE    0x18000  // staging for program binary cache fills (up to CODE_CACHE_END - CODE_CACHE_BASE)
+#define CP_PROG_STAGE    0x18000  // staging for program binary cache fills (header + one code slot)
 #define CP_PKT_BYTES     64       // fixed 64-byte HCQ2 packet size
-#define CP_CACHE_MAX     64       // max resident programs tracked in L1 cache
 
 // Minimal HCQ2 packet opcodes (64 bytes each, 16 x u32)
 #define PKT_NOP          0

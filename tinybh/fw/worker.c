@@ -2,7 +2,7 @@
 //
 // Launch protocol (CP = command processor core):
 //   CP writes dispatch slot (epoch & 1) while the previous launch runs, then STEP_EPOCH after its barrier.
-//   BRISC sees the new epoch, invalidates icaches if the program cache changed, pushes the slot address to each
+//   BRISC sees the new epoch, invalidates the worker instruction caches, pushes the slot address to each
 //   active TRISC's PCBuf (TRISCs block on PC_BUF) and to NCRISC_GO, runs its own kernel, waits for
 //   NCRISC_GO == 0 and for each active TRISC to be back on PC_BUF with its Tensix thread idle (a BRISC read
 //   of PCBUF(i)), then signals completion directly or via its column leader.
@@ -54,7 +54,7 @@ static void reset_shared(void) {
 static void reset_tensix(void) {
   for (u32 i = CFG_GLOBAL_BASE; i < CFG_BANK_WORDS; i++)
     if (i - 185 > 1) write32(TENSIX_CFG + 4 * i, 0);  // keep 185 (icache invalidate) and 186 (PRNG seed)
-  write32(CFG_RISC_PREFETCH_CTRL, 0x11F);  // the rest of the boot state comes from reset_shared before each TRISC launch
+  write32(CFG_RISC_PREFETCH_CTRL, 0x11F);
 }
 
 static void boot_subordinates(void) {
@@ -69,6 +69,16 @@ static void boot_subordinates(void) {
   write32(SOFT_RESET, 0);
   WAIT_FAST(read32(NCRISC_GO) == 0);
   for (u32 i = 0; i < 3; i++) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
+}
+
+// The next kernel's control region (CBs + sflags) must be zero when it starts. Zero it when a kernel *finishes* (and at
+// boot), never at kernel start: once released, a fast core may already multicast data + an arrival flag into a peer that
+// has not started yet, and a start-of-kernel clear would wipe that flag. The CP releases kernel N+1 only after every
+// worker reported kernel N done, so nothing else writes this window in between.
+static void zero_ctrl(void) {
+  #pragma clang loop unroll_count(8)
+  for (u32 a = CTRL_BASE; a < CTRL_BASE + CTRL_MAX; a += 4) write32(a, 0);
+  fence();
 }
 
 NORETURN brisc_main(void) {
@@ -92,20 +102,16 @@ NORETURN brisc_main(void) {
   noc_boot(0);
   reset_tensix();
   boot_subordinates();
-  fence();
+  zero_ctrl();
   write32(WORK_READY, 1);
   fence();
 
-  for (u32 last = 0, last_cache = 0;;) {
+  for (u32 last = 0;;) {
     u32 ep;
     WAIT_FAST((ep = read32(STEP_EPOCH)) != last);
     last = ep;
     u32 slot = DISPATCH_SLOT0 + (ep & 1) * DISPATCH_SLOT_BYTES, pcs = slot + SLOT_PC;
-    u32 cache = read32(slot + SLOT_CACHE_EPOCH);
-    if (cache != last_cache) {
-      last_cache = cache;
-      invalidate_icache();  // all 5 RISCs are idle in firmware here
-    }
+    invalidate_icache();  // the CP has installed new code in the incoming slot
     u32 pc = read32(pcs), nc = read32(pcs + 4), trisc = 0;
     if (nc) write32(NCRISC_GO, slot);
     for (u32 i = 0; i < 3; i++) trisc |= (read32(pcs + 8 + 4 * i) != 0) << i;
@@ -121,11 +127,7 @@ NORETURN brisc_main(void) {
       if (trisc >> i & 1) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
     }
     if (nc) WAIT_FAST(read32(NCRISC_GO) == 0);
-    // Zero this kernel's L1 control region (CBs + sflags) before signaling completion, so the next kernel starts clean.
-    u32 ctrl_end = CODE_CACHE_END + read32(slot + SLOT_CTRL_BYTES);
-    #pragma clang loop unroll(disable)
-    for (u32 a = CODE_CACHE_END; a < ctrl_end; a += 4) write32(a, 0);
-    fence();
+    zero_ctrl();
     if (read32(slot + SLOT_COLUMN_COMPLETION)) {
       // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
       u32 xcoord = read32(CORE_NOC) & 63;
@@ -161,10 +163,10 @@ NORETURN trisc_main(u32 id) {
   for (;;) {
     fence();
     u32 slot = read32(PC_BUF);  // blocks (clock gated) until BRISC pushes a slot
+    fence();  // Complete the blocking PCBuf load before issuing the independent invalidate store.
     // BRISC's invalidate does not reach a TRISC clock gated in the PC_BUF read, which then runs stale kernel code.
-    // The reset loop below separates it from the first kernel fetch. 63 = every RISC (the field is 5 bits wide):
-    // the constant is already in a register here, which keeps the image within its slot.
-    write32(CFG_RISCV_IC_INVALIDATE, 63);
+    // Invalidate this TRISC after wakeup, before the reset loop and first kernel fetch.
+    write32(CFG_RISCV_IC_INVALIDATE, 2u << id);
     // This thread's private state, which only it can write: ThreadConfig (ADDR_MODs, Dst offsets, CLR_DVALID,
     // SRCA/SRCB_SET, CFG_STATE_ID), its 64 Tensix GPRs, RWCs and ADCs.
     #pragma clang loop unroll(disable)

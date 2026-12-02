@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tinybh import ComputeQueue, Device, Signal, dtypes, fw
+from tinybh import ComputeQueue, Device, Signal, dtypes, fw, pack_phys_rect
 from tinybh.compiler import isa
 from test.rv import T1, T2, assemble, li
 
@@ -57,20 +57,26 @@ class TestHardware(unittest.TestCase):
           self.assertGreater(t1, t0)
         finally: dev.close()
 
-  def test_l1_program_cache_hit_and_eviction(self):
-    progs = []
-    for k in range(18):
-      val = 0x1000 + k
-      code = assemble([isa.addi()] * 2000 + li(T1, fw.CODE_CACHE_END) + li(T2, val) + [isa.sw(rs1=T1, rs2=T2, imm=0)])
-      progs.append(({"brisc": code}, val))
+  def test_alternating_worker_code_slots(self):
     for card in _hw_cards():
       with self.subTest(card=card):
         dev = Device(card)
         try:
-          for images, expected in [*progs, progs[0], progs[0]]:
-            dev.run(images, cores=[dev.workers[0]])
-            dev.synchronize()
-            self.assertEqual(struct.unpack("<I", dev.read_l1(dev.workers[0], dev.kernel_data_base, 4))[0], expected)
+          workers = dev.workers[:2]
+          count = 18
+          q = ComputeQueue()
+          for i in range(count):
+            code = li(T1, dev.kernel_data_base) + li(T2, i + 1) + [isa.sw(rs1=T1, rs2=T2, imm=i * 4)]
+            prog = dev.upload_program({"brisc": assemble([isa.addi()] * 2000 + code)})
+            targets = workers[:1] if i % 3 == 1 else workers
+            q.exec(*prog, [pack_phys_rect(c) for c in targets], len(targets))
+          q.signal(dev.kernel_signal.addr, 0)
+          sequence = q.build(dev).submit()
+          dev.kernel_signal.wait(sequence)
+          for n, core in enumerate(workers):
+            actual = struct.unpack(f"<{count}I", dev.read_l1(core, dev.kernel_data_base, count * 4))
+            for i, value in enumerate(actual):
+              if n == 0 or i % 3 != 1: self.assertEqual(value, i + 1)
         finally: dev.close()
 
   def test_program_install_limits(self):
@@ -78,12 +84,12 @@ class TestHardware(unittest.TestCase):
       with self.subTest(card=card):
         dev = Device(card)
         try:
-          limit = dev.kernel_data_base - fw.CODE_CACHE_BASE
+          limit = fw.CODE_SLOT_BYTES
           size = limit - len(fw.RET_STUB)
           code = assemble([isa.jal(rd=0, imm=size)]) + bytes(size - 4)
           image = {"brisc": code}
           installed = dev.upload_program(image)
-          self.assertEqual(installed[0] >> 62, 3)
+          self.assertEqual(installed[0] >> 62, 2)
           self.assertEqual(dev.upload_program(image), installed)
           marker = b"kernel workspace"
           dev.run(image, data={dev.kernel_data_base: marker})

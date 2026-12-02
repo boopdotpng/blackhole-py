@@ -1,15 +1,38 @@
 """TRISC1 SFPU codegen: fuses contiguous vector runs into 32-lane footprint loops with liveness LReg alloc & NOP insertion."""
 from __future__ import annotations
 import struct
+from .. import fw
 from ..dtype import dtypes
 from . import ir, isa, sfpu_lat
-from .rv import RvAsm, T0, ZERO
+from .rv import RvAsm, T0, T1, T2, ZERO
 from .split import Layout
 
 L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
-L_ZERO, L_ONE, L_NEG1, L_C0, L_C1 = isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1
+L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2, L_LANE_X2 = (
+  isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1, isa.LReg.CONFIG2, isa.LReg.LANE_X2,
+)
 
 FUSABLE_SFPU = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel)
+
+def _op_sval(op) -> ir.SVal | None:
+  if isinstance(op, ir.VImm) and isinstance(op.val, ir.SVal): return op.val
+  if isinstance(op, ir.VBin) and isinstance(op.b, ir.SVal): return op.b
+  return None
+
+def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal):
+  """Load runtime 32-bit GPR `sval` into SFPU constant register L_C2 via runtime SFPLOADI + SFPCONFIG."""
+  rs = a.regs[sval.id]
+  a.emit(isa.srli(rd=T0, rs1=rs, shamt=16))
+  a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.UPPER, imm=0)))
+  a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
+  a.sw_abs(fw.INSTRN_BUF, T0, T2)
+  a.li(T1, 0xFFFF); a.emit(isa.and_(rd=T0, rs1=rs, rs2=T1))
+  a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.LOWER, imm=0)))
+  a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
+  a.sw_abs(fw.INSTRN_BUF, T0, T2)
+  a.tt(isa.SFPNOP())
+  a.tt(isa.SFPCONFIG(imm=0, target=L_C2, mode=0))
+  a.tt(isa.SFPNOP())
 
 def _f32_bits(v: float | int) -> int:
   return struct.unpack("<I", struct.pack("<f", float(v)))[0]
@@ -43,8 +66,7 @@ def _emit_rsqrt(w: list[int], x: int, v: int, y: int, t: int, c1: int, c2: int, 
   w.append(int(isa.SFPMOV(src=v, dest=y)))
   w.append(int(isa.SFPSHFT(imm=(-1) & 0xFFF, src=y, dest=y, mode=5)))
   _li_f32(w, t, 0x5F1110A0, is_int=True)
-  w.append(int(isa.SFPIADD(src=y, dest=t, mode=6)))
-  w.append(int(isa.SFPMOV(src=t, dest=y)))
+  w.append(int(isa.SFPIADD(src=t, dest=y, mode=6)))  # y = 0x5F1110A0 - (x >> 1)
   w.append(int(isa.SFPMUL(a=v, b=y, c=L_ZERO, dest=t)))
   w.append(int(isa.SFPMUL(a=y, b=t, c=L_ZERO, dest=t, mode=1)))
   _li_f32(w, c1, 2.2825186); _li_f32(w, c2, 2.2533049)
@@ -58,9 +80,13 @@ def _emit_rsqrt(w: list[int], x: int, v: int, y: int, t: int, c1: int, c2: int, 
   w.append(int(isa.SFPMUL(a=y, b=half, c=L_ZERO, dest=half)))
   w.append(int(isa.SFPMAD(a=t, b=half, c=y, dest=x)))
 
+_EXP_A = (8.261738240896859e-08, 3.4287990201185546e-15, 8.850191950872462e-23, 2.7115176572861316e-30)
+
 def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int, c6: int):
-  """x = exp(x) (uses hoisted L_C0=log2(e), L_C1=c2)."""
-  _li_f32(w, c4, 127.0); _li_f32(w, c5, 7.839635491371155e-08); _li_f32(w, c6, 1.0017248)
+  """x = exp(x) (uses hoisted L_C0=log2(e), L_C1=a4). 2^frac is a quartic with p(0) = 1 exactly (max rel err 3e-6), so
+  exp(0) == 1 and repeated online-softmax rescales l *= exp(0) do not drift; coefficients are pre-scaled by 2^-23k
+  because the fraction is taken as the raw 23-bit mantissa integer."""
+  _li_f32(w, c4, 127.0); _li_f32(w, c5, _EXP_A[2]); _li_f32(w, c6, _EXP_A[1])
   w.append(int(isa.SFPMAD(a=x, b=L_C0, c=c4, dest=t2)))
   _li_f32(w, t0, 255.0)
   w.append(int(isa.SFPSWAP(src=t0, dest=t2, mode=1)))
@@ -70,7 +96,10 @@ def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int,
   w.append(int(isa.SFPEXMAN(src=x, dest=t0, mode=1)))
   w.append(int(isa.SFPCAST(src=t0, dest=t0)))
   w.append(int(isa.SFPMAD(a=t0, b=L_C1, c=c5, dest=t1)))
-  w.append(int(isa.SFPMAD(a=t1, b=t0, c=c6, dest=t0)))
+  w.append(int(isa.SFPMAD(a=t1, b=t0, c=c6, dest=t1)))
+  _li_f32(w, c4, _EXP_A[0])
+  w.append(int(isa.SFPMAD(a=t1, b=t0, c=c4, dest=t1)))
+  w.append(int(isa.SFPMAD(a=t1, b=t0, c=L_ONE, dest=t0)))
   w.append(int(isa.SFPENCC(imm=1, mode=2)))
   w.append(int(isa.SFPSETCC(src=t2, mode=0)))
   w.append(int(isa.SFPMOV(src=L_ZERO, dest=x)))
@@ -185,8 +214,13 @@ class SfpuEmitter:
     n_faces = run[0].n
     if any(isinstance(op, ir.VUnary) and op.op is ir.VecUnary.EXP for op in run) and not self.exp_cfg_ready:
       _config_f32(a, L_C0, 1.4426950216293335)
-      _config_f32(a, L_C1, 4.791750143340323e-15)
+      _config_f32(a, L_C1, _EXP_A[3])
       self.exp_cfg_ready = True
+    svals = {sv.id: sv for op in run if (sv := _op_sval(op)) is not None}
+    assert len(svals) <= 1, "at most one runtime SVal per fused SFPU run"
+    has_sval = bool(svals)
+    if has_sval:
+      _emit_sval_to_c2(a, next(iter(svals.values())))
 
     w: list[int] = []
     cache: dict[str, int] = {}   # dst_buf.name -> lreg (0..7)
@@ -257,13 +291,19 @@ class SfpuEmitter:
     for op in run:
       if isinstance(op, ir.VImm):
         rd = ensure_reg(op.dst, load=False)
-        _li_f32(w, rd, op.val, is_int=(op.fmt is not dtypes.fp32))
+        if isinstance(op.val, ir.SVal): w.append(int(isa.SFPMOV(src=L_C2, dest=rd)))
+        else: _li_f32(w, rd, op.val, is_int=(op.fmt is not dtypes.fp32))
         dirty.add(op.dst.name)
       elif isinstance(op, ir.VUnary):
         dead = self._consume(op.src)
         if op.op in (ir.VecUnary.EXP, ir.VecUnary.RSQRT, ir.VecUnary.RCP, ir.VecUnary.SQRT):
           src_reg = cache.get(op.src.name)
           if src_reg is not None and (op.dst.name == op.src.name or op.src.name in dead): dirty.discard(op.src.name)
+          elif src_reg is not None and op.src.name in dirty:
+            # The source leaves the cache below (moved into L0 and clobbered); write it back if it is read again later.
+            dirty.discard(op.src.name)
+            if self.rem_reads.get(op.src.name, 1) > 0:
+              w.append(int(isa.SFPSTORE(lreg=src_reg, format=fmt_of(op.src), addr=dst_row(op.src))))
           if src_reg is not None and src_reg != L0:
             if L0 in cache.values():
               l0_name = next(nm for nm, r in cache.items() if r == L0)
@@ -312,7 +352,10 @@ class SfpuEmitter:
           rb = temp_reg(forbid_a); _li_f32(w, rb, op.b, is_int=(op.a.fmt is dtypes.i32))
           ra = ensure_reg(op.a, load=True, forbid={rb})
           dead = self._consume(op.a)
-        else: raise NotImplementedError("scalar SVal broadcast in VBin")
+        else:
+          rb = L_C2
+          ra = ensure_reg(op.a, load=True)
+          dead = self._consume(op.a)
         freed = drop_dead(dead, keep=op.dst.name)
         if op.dst.name == op.a.name: rd = ra
         elif freed is not None: rd = bind_reg(op.dst, freed)
@@ -322,8 +365,8 @@ class SfpuEmitter:
         elif op.op is ir.VecBin.MUL: w.append(int(isa.SFPMUL(a=ra, b=rb, c=L_ZERO, dest=rd)))
         elif op.op in (ir.VecBin.MIN, ir.VecBin.MAX):
           t = temp_reg({ra, rb, rd})
+          w.append(int(isa.SFPMOV(src=rb, dest=t)))   # copy b first: rd may reuse b's register when b dies here
           w.append(int(isa.SFPMOV(src=ra, dest=rd)))
-          w.append(int(isa.SFPMOV(src=rb, dest=t)))
           w.append(int(isa.SFPSWAP(src=t, dest=rd, mode=1)))
           if op.op is ir.VecBin.MAX: w.append(int(isa.SFPMOV(src=t, dest=rd)))
         elif op.op is ir.VecBin.AND: w.append(int(isa.SFPAND(imm=ra, src=rb, dest=rd, mode=1)))
@@ -332,8 +375,11 @@ class SfpuEmitter:
           if rd != ra: w.append(int(isa.SFPMOV(src=ra, dest=rd)))
           w.append(int(isa.SFPIADD(src=rb, dest=rd, mode=4)))
         elif op.op is ir.VecBin.ISUB:
-          if rd != ra: w.append(int(isa.SFPMOV(src=ra, dest=rd)))
-          w.append(int(isa.SFPIADD(src=rb, dest=rd, mode=6)))
+          # SFPIADD(mode=6) computes dest = src - dest, so to compute ra - rb into rd:
+          t = temp_reg({ra, rb, rd})
+          w.append(int(isa.SFPMOV(src=rb, dest=t)))
+          w.append(int(isa.SFPIADD(src=ra, dest=t, mode=6)))
+          w.append(int(isa.SFPMOV(src=t, dest=rd)))
         else: raise ValueError(f"unknown VBin op {op.op}")
         dirty.add(op.dst.name)
       elif isinstance(op, ir.VMad):
@@ -370,7 +416,116 @@ class SfpuEmitter:
         cache[op.dst.name] = L3; lru.append(op.dst.name); dirty.add(op.dst.name)
 
     flush_all()
-    _emit_footprint_loop(a, w, n_faces, start_tmpl=2 if self.exp_cfg_ready else 0)
+    start_tmpl = 4 if has_sval else (2 if self.exp_cfg_ready else 0)
+    _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl)
+
+  def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce):
+    """Row-wise sum or max across all 32 columns (width=32) or each 16-col face (width=16) of a 32x32 Dst tile."""
+    self._consume(op.src)
+    srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+
+    def combine(dst_r: int, src_r: int, out: list[int]):
+      if op.op is ir.Reduce.ADD: out.append(int(isa.SFPADD(a=L_ONE, b=dst_r, c=src_r, dest=dst_r)))
+      else: out.append(int(isa.SFPSWAP(src=dst_r, dest=src_r, mode=1)))  # max -> src (dst_r)
+
+    def row8_reduce(reg: int, tmp: int, out: list[int]):
+      for shift in (4, 2, 1):
+        out.append(int(isa.SFPMOV(src=reg, dest=tmp)))
+        for _ in range(shift): out.append(int(isa.SFPSHFT2(src=tmp, dest=tmp, mode=3)))
+        combine(reg, tmp, out)
+
+    for half_off in (0, 32):
+      w: list[int] = []
+      if op.width == 32:
+        for r, off in ((L0, 0), (L1, 2), (L2, 16), (L3, 18)):
+          w.append(int(isa.SFPLOAD(lreg=r, format=isa.SfpuFormat.FP32, addr=srow + half_off + off)))
+        combine(L0, L1, w); combine(L2, L3, w); combine(L0, L2, w)
+        row8_reduce(L0, L1, w)
+        for off in (0, 2, 16, 18):
+          w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half_off + off)))
+      else:
+        for base_off in (0, 16):
+          w.append(int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow + half_off + base_off)))
+          w.append(int(isa.SFPLOAD(lreg=L1, format=isa.SfpuFormat.FP32, addr=srow + half_off + base_off + 2)))
+          combine(L0, L1, w)
+          row8_reduce(L0, L1, w)
+          w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half_off + base_off)))
+          w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + half_off + base_off + 2)))
+      body = sfpu_lat.fix_sfpu_hazards(w, is_loop=True)
+      a.tt(isa.SETRWC(mask=0xF))
+      if len(body) <= 31:
+        a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=1))
+        for ins in body: a.tt(ins)
+        a.tt(isa.INCRWC(dst=4))
+        for _ in range(4): a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=0))
+      else:
+        for _ in range(4):
+          for ins in body: a.tt(ins)
+          a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
+          a.tt(isa.INCRWC(dst=4))
+      a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    a.tt(isa.SETRWC(mask=0xF))
+
+  def emit_col_mask(self, a: RvAsm, op: ir.VColMask):
+    """Mask columns of a 32x32 Dst tile to op.fill where `col <cmp> bound` (or `col <cmp> row + bound` if causal)."""
+    self._consume(op.dst)
+    drow = self.layout.dst_base[op.dst.name] * 8
+    if isinstance(op.bound, ir.SVal):
+      _emit_sval_to_c2(a, op.bound)
+      bound_reg = L_C2
+    else:
+      bound_reg = L6
+
+    cmp_swap = op.cmp in (ir.Cmp.GT, ir.Cmp.LE)
+    cc_mode = {ir.Cmp.LT: 0, ir.Cmp.GE: 4, ir.Cmp.NE: 2, ir.Cmp.EQ: 6, ir.Cmp.GT: 0, ir.Cmp.LE: 4}[op.cmp]
+
+    def emit_group(row0: int | None, dst_base: int) -> list[int]:
+      w: list[int] = []
+      _li_f32(w, L4, op.fill)
+      _li_f32(w, L5, 15, is_int=True)
+      if not isinstance(op.bound, ir.SVal): _li_f32(w, L6, op.bound, is_int=True)
+      if row0 is not None:
+        # L3 = row0 + (LANE_X2 >> 4) + bound
+        w.append(int(isa.SFPSHFT(imm=(-4) & 0xFFF, src=L_LANE_X2, dest=L3, mode=5)))
+        if row0: w.append(int(isa.SFPIADD(imm=row0, src=L3, dest=L3, mode=5)))
+        w.append(int(isa.SFPIADD(imm=0, src=bound_reg, dest=L3, mode=4)))
+        thr_reg = L3
+      else:
+        thr_reg = bound_reg
+      for i, off in enumerate((0, 2, 16, 18)):
+        w.append(int(isa.SFPAND(imm=L5, src=L_LANE_X2, dest=L1, mode=1)))
+        col_off = (i >> 1) * 16 + (i & 1)
+        if col_off: w.append(int(isa.SFPIADD(imm=col_off, src=L1, dest=L1, mode=5)))
+        if cmp_swap:
+          # L2 = thr - col (GT: thr - col < 0, LE: thr - col >= 0)
+          w.append(int(isa.SFPMOV(src=L1, dest=L2)))
+          w.append(int(isa.SFPIADD(imm=0, src=thr_reg, dest=L2, mode=6)))
+        else:
+          # L2 = col - thr (LT: < 0, GE: >= 0, NE: != 0, EQ: == 0)
+          w.append(int(isa.SFPMOV(src=thr_reg, dest=L2)))
+          w.append(int(isa.SFPIADD(imm=0, src=L1, dest=L2, mode=6)))
+        w.append(int(isa.SFPENCC(imm=1, mode=2)))
+        w.append(int(isa.SFPSETCC(src=L2, mode=cc_mode)))
+        w.append(int(isa.SFPSTORE(lreg=L4, format=isa.SfpuFormat.FP32, addr=dst_base + off)))
+        w.append(int(isa.SFPENCC(imm=0, mode=2)))
+      return w
+
+    a.tt(isa.SETRWC(mask=0xF))
+    if not op.causal:
+      for half_off in (0, 32):
+        body = sfpu_lat.fix_sfpu_hazards(emit_group(None, drow + half_off), is_loop=True)
+        for _ in range(4):
+          for ins in body: a.tt(ins)
+          a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
+          a.tt(isa.INCRWC(dst=4))
+        a.tt(isa.SETRWC(mask=0xF))
+    else:
+      for g in range(8):
+        half_off = 32 if g >= 4 else 0
+        body = sfpu_lat.fix_sfpu_hazards(emit_group(g * 4, drow + half_off + (g % 4) * 4))
+        for ins in body: a.tt(ins)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    a.tt(isa.SETRWC(mask=0xF))
 
   def emit_collective(self, a: RvAsm, op: ir.VReduce | ir.VBcast):
     """Row/col reduce (SFPTRANSP + SFPSHFT2) or broadcast over `op.n` consecutive 8x16 faces."""

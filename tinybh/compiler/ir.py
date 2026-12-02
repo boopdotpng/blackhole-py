@@ -179,9 +179,9 @@ class SCore: dst: SVal; field: Literal["x", "y", "id", "noc", "grid_x", "grid_y"
 @dataclass(slots=True)
 class SBin: dst: SVal; op: str; a: Scalar; b: Scalar
 @dataclass(slots=True)
-class SLd: dst: SVal; buf: L1Buf; off: Scalar = 0
+class SLd: dst: SVal; buf: L1Buf; off: Scalar = 0; width: Literal[16, 32] = 32
 @dataclass(slots=True)
-class SSt: buf: L1Buf; off: Scalar; val: Scalar
+class SSt: buf: L1Buf; off: Scalar; val: Scalar; width: Literal[16, 32] = 32; role: Role = "brisc"
 
 @dataclass(slots=True)
 class Loop: iv: SVal; start: Scalar; end: Scalar; step: int; body: list = field(default_factory=list)
@@ -192,17 +192,19 @@ class DstScope: mode: DstMode; body: list = field(default_factory=list)
 
 # Async DMA & cross-core sync (BRISC = NoC0, NCRISC = NoC1)
 @dataclass(slots=True)
-class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0
+class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None
+@dataclass(slots=True)
+class DmaWait: tid: Scalar; noc: int = 0   # wait for every async DmaRd issued with this NoC transaction id
 @dataclass(slots=True)
 class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1
 @dataclass(slots=True)
-class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True
+class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None
 @dataclass(slots=True)
-class SyncSet: flag: SFlag; idx: Scalar; val: Scalar
+class SyncSet: flag: SFlag; idx: Scalar; val: Scalar; role: Role = "brisc"
 @dataclass(slots=True)
-class SyncAdd: flag: SFlag; idx: Scalar; delta: Scalar; remote: tuple[Scalar, Scalar] | None = None
+class SyncAdd: flag: SFlag; idx: Scalar; delta: Scalar; remote: tuple[Scalar, Scalar] | None = None; noc: int = 1
 @dataclass(slots=True)
-class Wait: flag: SFlag; idx: Scalar; mode: WaitMode; val: Scalar
+class Wait: flag: SFlag; idx: Scalar; mode: WaitMode; val: Scalar; role: Role | None = None   # None: every role
 
 # Unified L1 <-> Register <-> Register moves
 @dataclass(slots=True)
@@ -218,13 +220,15 @@ class Zero: dst: DstBuf; n: int
 @dataclass(slots=True)
 class Matmul: dst: DstBuf; bm: int; bn: int; fid: int = 2; keep_a: bool = False; keep_b: bool = False
 @dataclass(slots=True)
+class MatmulTile: dst: DstBuf; fid: int = 2; xpose_a: bool = False; keep_a: bool = False; keep_b: bool = False
+@dataclass(slots=True)
 class FpuElw:
   op: FpuOp; dst: DstBuf; n: int; bcast: Broadcast = Broadcast.NONE; acc: bool = False
   keep_a: bool = False; keep_b: bool = False
 
 # Vector / SFPU (TRISC1; LRegs l0..l7 are hidden inside sfpu.py)
 @dataclass(slots=True)
-class VImm: dst: DstBuf; val: float | int; n: int; fmt: DType = dtypes.fp32
+class VImm: dst: DstBuf; val: float | int | SVal; n: int; fmt: DType = dtypes.fp32
 @dataclass(slots=True)
 class VUnary: op: VecUnary; dst: DstBuf; src: DstBuf; n: int
 @dataclass(slots=True)
@@ -235,6 +239,10 @@ class VMad: dst: DstBuf; a: DstBuf; b: DstBuf; c: DstBuf; n: int
 class VSel: dst: DstBuf; cmp: Cmp; lhs: DstBuf; rhs: VecSrc; t: VecSrc; f: VecSrc; n: int
 @dataclass(slots=True)
 class VReduce: op: Reduce; axis: Axis; dst: DstBuf; src: DstBuf; n: int
+@dataclass(slots=True)
+class VTileReduce: op: Reduce; width: Literal[16, 32]; dst: DstBuf; src: DstBuf
+@dataclass(slots=True)
+class VColMask: dst: DstBuf; cmp: Cmp; bound: Scalar; fill: float = float("-inf"); causal: bool = False
 @dataclass(slots=True)
 class VBcast: axis: Axis; dst: DstBuf; src: DstBuf; n: int
 
@@ -304,8 +312,10 @@ class Kernel:
   @property
   def grid_y(self) -> SVal: return self._core("grid_y")
   def imm(self, val: int, name: str = "") -> SVal: d = self._new_s(name); self._emit(SImm(d, val)); return d
-  def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); self._emit(SLd(d, buf, off)); return d
-  def sst(self, buf: L1Buf, off: Scalar, val: Scalar): return self._emit(SSt(buf, off, val))
+  def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "", *, width: Literal[16, 32] = 32) -> SVal:
+    d = self._new_s(name); self._emit(SLd(d, buf, off, width)); return d
+  def sst(self, buf: L1Buf, off: Scalar, val: Scalar, *, width: Literal[16, 32] = 32, role: Role = "brisc"):
+    return self._emit(SSt(buf, off, val, width, role))
 
   # Structured control flow
   @contextmanager
@@ -337,15 +347,24 @@ class Kernel:
     finally: self._stack.pop()
 
   # DMA & Sync
-  def dma_rd(self, l1: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0):
-    return self._emit(DmaRd(l1, l1_off, ext, ext_off, nbytes, stride, noc))
+  def dma_rd(self, l1: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
+             tid: Scalar | None = None):
+    if tid is not None and not l1.grid: raise ValueError("async dma_read (tid=) needs a grid=True L1 buffer (manual sync)")
+    return self._emit(DmaRd(l1, l1_off, ext, ext_off, nbytes, stride, noc, tid))
+  def dma_wait(self, tid: Scalar, *, noc: int = 0): return self._emit(DmaWait(tid, noc))
   def dma_wr(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1):
     return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc))
-  def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0, include_self: bool = True):
-    return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self))
-  def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0): return self._emit(SyncSet(flag, idx, val))
-  def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None): return self._emit(SyncAdd(flag, idx, delta, remote))
-  def wait(self, flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE): return self._emit(Wait(flag, idx, mode, val))
+  def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
+                include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
+    """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect, then set flag[idx] =
+    val there."""
+    return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off))
+  def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
+    return self._emit(SyncSet(flag, idx, val, role))
+  def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1):
+    return self._emit(SyncAdd(flag, idx, delta, remote, noc))
+  def wait(self, flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: Role | None = None):
+    return self._emit(Wait(flag, idx, mode, val, role))
   def stall(self, stall: str, wait: str, role: Role = "trisc1"): return self._emit(StallOp(stall, wait))
   def sem(self, kind: Literal["post", "get", "wait_zero", "wait_max"], sem: int, stall: str = "math|sync"): return self._emit(SemOp(kind, sem, stall))
 
@@ -375,12 +394,22 @@ class Kernel:
       fmts = [x[2] for x in (a, b) if x is not None]
       fid = 1 if fmts and all(f is dtypes.bfp4 for f in fmts) else 2
     return self._emit(Matmul(dst, bm, bn, fid, keep_a, keep_b))
+  def mvmul_tile(self, dst: DstBuf, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
+                 fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
+    """32x32 tile matmul: Dst[32x32] += SrcB[32x32] @ SrcA[32x32] (or @ SrcA^T when xpose_a=True)."""
+    if dst.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {dst.faces}")
+    if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=8)
+    if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=4, xpose=xpose_a)
+    if fid is None:
+      fmts = [x[2] for x in (a, b) if x is not None]
+      fid = 1 if fmts and any(f is dtypes.bfp4 for f in fmts) else 2
+    return self._emit(MatmulTile(dst, fid, xpose_a, keep_a, keep_b))
   def fpu_elw(self, op: FpuOp, dst: DstBuf, n: int | None = None, *, bcast: Broadcast = Broadcast.NONE, acc: bool = False,
               keep_a: bool = False, keep_b: bool = False):
     return self._emit(FpuElw(op, dst, dst.faces if n is None else n, bcast, acc, keep_a, keep_b))
 
   # Vector / SFPU
-  def vimm(self, dst: DstBuf, val: float | int, n: int | None = None, fmt: DType = dtypes.fp32):
+  def vimm(self, dst: DstBuf, val: float | int | SVal, n: int | None = None, fmt: DType = dtypes.fp32):
     return self._emit(VImm(dst, val, dst.faces if n is None else n, fmt))
   def vunary(self, op: VecUnary, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VUnary(op, dst, src, dst.faces if n is None else n))
@@ -392,6 +421,12 @@ class Kernel:
     return self._emit(VSel(dst, cmp, lhs, rhs, t, f, dst.faces if n is None else n))
   def vreduce(self, op: Reduce, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VReduce(op, axis, dst, src, dst.faces if n is None else n))
+  def vtile_reduce(self, op: Reduce, width: Literal[16, 32], dst: DstBuf, src: DstBuf):
+    if src.faces != 8 or dst.faces != 8: raise ValueError("vtile_reduce requires 8-face (32x32) DstBufs")
+    return self._emit(VTileReduce(op, width, dst, src))
+  def vcol_mask(self, dst: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False):
+    if dst.faces != 8: raise ValueError("vcol_mask requires an 8-face (32x32) DstBuf")
+    return self._emit(VColMask(dst, cmp, bound, fill, causal))
   def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
 

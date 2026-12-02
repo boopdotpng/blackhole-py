@@ -1,0 +1,186 @@
+"""Hardware verification tests for Inkling 2 Mini tilized batched kernels on Blackhole silicon."""
+import math
+import os
+import unittest
+import numpy as np
+import tinybh as bh
+from tinybh import dtypes
+from examples import inkling as ink
+
+
+def rms_np(x: np.ndarray, w: np.ndarray | None = None, eps: float = 1e-6) -> np.ndarray:
+  y = x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
+  return y if w is None else y * w
+
+
+def l2clip_np(x: np.ndarray, thr: float) -> np.ndarray:
+  n = np.linalg.norm(x, axis=-1, keepdims=True)
+  return x * np.minimum(thr / (n + 1e-6), 1.0)
+
+
+def quant_bfp4_image(w: np.ndarray, group: int = 8) -> tuple[np.ndarray, np.ndarray, dict]:
+  """Pack fp32 W [N, K] into BFP4_B weight image matching repack.py, returning (raw_u8, deq_W_f32, layout)."""
+  w = np.asarray(w, dtype=np.float32)
+  n, k = w.shape
+  if n % 32: w = np.pad(w, ((0, 32 - n % 32), (0, 0))); n = w.shape[0]
+  kt, nt = k // 32, n // 32
+  wt = w.T.reshape(kt, 2, 16, nt, 2, 16).transpose(0, 3, 1, 4, 2, 5).reshape(kt, nt, 4, 16, 16)
+  exps = np.zeros((kt, nt, 4, 16), dtype=np.uint8)
+  codes = np.zeros((kt, nt, 4, 16, 16), dtype=np.uint8)
+  deq = np.zeros_like(wt)
+  m = np.max(np.abs(wt), axis=-1, keepdims=True)
+  nz = m > 0
+  e = np.where(nz, np.floor(np.log2(np.where(nz, m, 1.0))).astype(np.int32) + 127, 0)
+  exps[:] = e[..., 0].astype(np.uint8)
+  scale = np.where(nz, np.exp2(e - 127 - 2).astype(np.float32), 1.0)
+  mag = np.where(nz, np.clip(np.round(np.abs(wt) / scale), 0, 7).astype(np.uint8), 0)
+  sgn = np.where((wt < 0) & (mag > 0), np.uint8(0x8), np.uint8(0))
+  codes[:] = sgn | mag
+  deq[:] = np.where(wt < 0, -1.0, 1.0) * mag.astype(np.float32) * scale
+  packed = (codes[..., 0::2] & 0xF) | ((codes[..., 1::2] & 0xF) << 4)
+  tiles = np.concatenate([exps.reshape(kt, nt, 64), packed.reshape(kt, nt, 512)], axis=-1)  # [kt, nt, 576]
+  pitch = nt + (nt + 1) % 2
+  img = np.zeros((kt // group, pitch, group, 576), dtype=np.uint8)
+  img[:, :nt] = tiles.reshape(kt // group, group, nt, 576).swapaxes(1, 2)
+  deq_w = deq.reshape(kt, nt, 2, 2, 16, 16).transpose(0, 2, 4, 1, 3, 5).reshape(k, n).T
+  return img.reshape(-1), deq_w, {"K": k, "N": n, "GROUP": group, "pitch": pitch, "format": "bfp4_b"}
+
+
+@unittest.skipUnless(os.environ.get("BH_HW") == "1", "set BH_HW=1 to run on Blackhole silicon")
+class TestInklingKernels(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.dev.close()
+
+  def test_embedding_and_rmsnorm(self):
+    dev = self.dev
+    rng = np.random.default_rng(1)
+    vocab = 64
+    w_f32 = rng.uniform(-1, 1, (vocab, ink.D)).astype(np.float32)
+    w_bf16 = ink.f32_to_bf16(w_f32)
+    gamma = rng.uniform(0.5, 1.5, ink.D).astype(np.float32)
+
+    bw = dev.array(w_bf16, dtypes.bf16)
+    bo = dev.zeros((1, ink.DT, 1024), dtypes.bf16)
+    htab = dev.zeros((32, 16), dtypes.u32, host=True)
+    dtab = dev.zeros((32, 16), dtypes.u32)
+    t = htab.numpy()
+    active_rows = [0, 1, 5, 15, 16, 31]
+    toks = [3, 17, 42, 0, 63, 7]
+    for r, tok in zip(active_rows, toks):
+      t[r, :4] = (r, 1, 0, tok)
+
+    k_emb = dev.compile(ink.k_embedding, grid=(ink.DT,), panels=1, workers=ink.DT)
+    k_emb(weights=bw, output=bo, host_table=htab, table=dtab).wait(5)
+
+    got_emb = ink.bf16_to_f32(ink.untilize_panels(bo.numpy(), 1, ink.DT))
+    ref_emb = np.zeros((32, ink.D), dtype=np.float32)
+    for r, tok in zip(active_rows, toks):
+      ref_emb[r] = ink.bf16_to_f32(w_bf16[tok])
+    np.testing.assert_array_equal(got_emb, ref_emb)
+    np.testing.assert_array_equal(dtab.numpy(), t)
+
+    bg = dev.array(ink.bcast_vec_to_tiles(gamma, dtypes.fp32), dtypes.fp32)
+    bn = dev.zeros((1, ink.DT, 1024), dtypes.fp32)
+    k_rn = dev.compile(ink.k_embed_norm, grid=(1,))
+    k_rn(cur=bo, gamma=bg, out=bn).wait(5)
+    got_rn = ink.untilize_panels(bn.numpy(), 1, ink.DT)
+    ref_rn = rms_np(ref_emb, gamma)
+    for r in active_rows:
+      np.testing.assert_allclose(got_rn[r], ref_rn[r], rtol=2e-3, atol=2e-3)
+
+  def test_matmul_bfp4_and_x2(self):
+    dev = self.dev
+    rng = np.random.default_rng(2)
+    panels = 1
+    rows = panels * 32
+    k, n, group = 512, 256, 8
+    x_u16 = ink.f32_to_bf16(rng.uniform(-1, 1, (rows, k)).astype(np.float32))
+    w_raw, w_deq, lay = quant_bfp4_image(rng.uniform(-1, 1, (n, k)).astype(np.float32), group=group)
+    bx = dev.array(ink.tilize_panels(x_u16), dtypes.bf16)
+    bw = dev.array(w_raw, dtypes.u8)
+    bo = dev.zeros((panels, n // 32, 1024), dtypes.fp32)
+    kern = dev.compile(ink.k_mm, grid=(10,), k0=k, k1=0, ksplit=1, n=n, group=group, pitch=lay["pitch"],
+                       w_dtype=dtypes.bfp4, out_dtype=dtypes.fp32, workers=10)
+    kern(x0=bx, x1=bx, weights=bw, out=bo).wait(5)
+    got = ink.untilize_panels(bo.numpy(), panels, n // 32)
+    ref = ink.bf16_to_f32(x_u16) @ w_deq.T
+    np.testing.assert_allclose(got, ref, rtol=3e-2, atol=5e-2)
+
+    # Test k_matmul_x2 (concatenated [x0 | x1] -> 64, BF16 weights -> BF16 out)
+    x0_u16 = ink.f32_to_bf16(rng.uniform(-0.5, 0.5, (32, 256)).astype(np.float32))
+    x1_u16 = ink.f32_to_bf16(rng.uniform(-0.5, 0.5, (32, 256)).astype(np.float32))
+    w2_f32 = rng.uniform(-0.5, 0.5, (64, 512)).astype(np.float32)
+    w2_img, lay2 = ink.bf16_weight_image(w2_f32, group=8)
+    bx0, bx1 = dev.array(ink.tilize_panels(x0_u16), dtypes.bf16), dev.array(ink.tilize_panels(x1_u16), dtypes.bf16)
+    bw2 = dev.array(w2_img.view(np.uint8), dtypes.u8)
+    bo2 = dev.zeros((1, 2, 1024), dtypes.bf16)
+    kern2 = dev.compile(ink.k_mm, grid=(10,), k0=256, k1=256, ksplit=1, n=64, group=8, pitch=lay2["pitch"],
+                        w_dtype=dtypes.bf16, out_dtype=dtypes.bf16, workers=10)
+    kern2(x0=bx0, x1=bx1, weights=bw2, out=bo2).wait(5)
+    got2 = ink.bf16_to_f32(ink.untilize_panels(bo2.numpy(), 1, 2))
+    ref2 = np.concatenate([ink.bf16_to_f32(x0_u16), ink.bf16_to_f32(x1_u16)], axis=1) @ w2_f32.T
+    np.testing.assert_allclose(got2, ref2, rtol=3e-2, atol=3e-2)
+
+  def test_mix_block_residual(self):
+    dev = self.dev
+    rng = np.random.default_rng(3)
+    nb, nq = 3, 3
+    blocks = rng.uniform(-1, 1, (nb, 32, ink.D)).astype(np.float32)
+    cur = rng.uniform(-1, 1, (32, ink.D)).astype(np.float32)
+    queries = rng.uniform(-1, 1, (nq, ink.D)).astype(np.float32)
+    gamma = rng.uniform(0.5, 1.5, (nq, ink.D)).astype(np.float32)
+
+    b_blk = dev.array(np.stack([ink.tilize_panels(blocks[j])[0] for j in range(nb)]), dtypes.fp32)
+    b_cur = dev.array(ink.tilize_panels(cur), dtypes.fp32)
+    b_q = dev.array(np.stack([ink.bcast_vec_to_tiles(queries[q], dtypes.fp32) for q in range(nq)]), dtypes.fp32)
+    b_g = dev.array(np.stack([ink.bcast_vec_to_tiles(gamma[q], dtypes.fp32) for q in range(nq)]), dtypes.fp32)
+    b_out = dev.zeros((nq, 1, ink.DT, 1024), dtypes.fp32)
+    b_norm = dev.zeros((nq, 1, ink.DT, 1024), dtypes.bf16)
+
+    model = object.__new__(ink.Inkling)
+    model.dev, model.nw, model.blocks, model.x = dev, 128, b_blk, b_cur
+    nstat = ink.mix_nstat(nb, nq, True)
+    model.parts = dev.zeros((ink.DT * nstat, 1024), dtypes.fp32)
+    model.stats = dev.zeros((nstat, 1024), dtypes.fp32)
+    model.mix(nb, b_cur, b_q, nq=nq, out=b_out, gamma=b_g, normed=b_norm)
+
+    out_np = b_out.numpy()
+    norm_np = b_norm.numpy()
+    for q in range(nq):
+      got_o = ink.untilize_panels(out_np[q], 1, ink.DT)
+      got_n = ink.bf16_to_f32(ink.untilize_panels(norm_np[q], 1, ink.DT))
+      # Exact CPU reference per row
+      s = np.stack([rms_np(blocks[j]) for j in range(nb)] + [rms_np(cur)], axis=0)  # [nv, 32, D]
+      logits = np.einsum("d,nrd->rn", queries[q], s) / math.sqrt(ink.D)
+      p = np.exp(logits - logits.max(-1, keepdims=True))
+      p /= p.sum(-1, keepdims=True)
+      ref_o = np.einsum("rn,nrd->rd", p, s)
+      ref_n = rms_np(ref_o, gamma[q])
+      np.testing.assert_allclose(got_o, ref_o, rtol=3e-3, atol=3e-3)
+      np.testing.assert_allclose(got_n, ref_n, rtol=2e-2, atol=2e-2)
+
+  def test_message_gate(self):
+    dev = self.dev
+    rng = np.random.default_rng(4)
+    # Message gate
+    h = rng.uniform(-1, 1, (32, ink.D)).astype(np.float32)
+    m = rng.uniform(-1, 1, (32, ink.D)).astype(np.float32)
+    g = ink.f32_to_bf16(rng.normal(size=(32, 64)).astype(np.float32))
+    w = rng.normal(0, 0.1, (2 * ink.D, 64)).astype(np.float32)
+    weights, _ = ink.bf16_weight_image(w, group=2)
+    f, a = np.split(ink.bf16_to_f32(g) @ ink.bf16_to_f32(ink.f32_to_bf16(w)).T, 2, axis=1)
+    bo = dev.zeros((1, ink.DT, 1024), dtypes.fp32)
+    dev.compile(ink.k_message_gate, grid=(ink.DT,))(
+      g=dev.array(ink.tilize_panels(g), dtypes.bf16), weights=dev.array(weights.view(np.uint8), dtypes.u8),
+      h=dev.array(ink.tilize_panels(h)), m=dev.array(ink.tilize_panels(m)), out=bo).wait(5)
+    got = ink.untilize_panels(bo.numpy(), 1, ink.DT)
+    ref = (1.0 - np.tanh(f)) * h + np.tanh(a) * m
+    np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+
+if __name__ == "__main__":
+  unittest.main()

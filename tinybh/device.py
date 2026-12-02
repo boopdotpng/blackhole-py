@@ -14,6 +14,7 @@ from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_c
 TAG_AICLK = 14
 TAG_ENABLED_TENSIX_COL = 34
 DRAM_BANK_SIZE, DRAM_PAGE_MAX = 0xFF000000, 4096
+PROGRAM_CACHE_BYTES = 10 << 20
 NOC_MAX_BURST = 0x4000
 HOST_DTYPES = {dtypes.bool: "bool", dtypes.u8: "uint8", dtypes.i32: "int32", dtypes.u32: "uint32",
                dtypes.u64: "uint64", dtypes.fp16: "float16", dtypes.bf16: "uint16", dtypes.fp32: "float32",
@@ -229,7 +230,7 @@ class Buffer:
   def __repr__(self): return f"Buffer({self.shape}, {self.dtype}{', host' if self.host else ''})"
 
 class Device:
-  kernel_data_base = fw.CODE_CACHE_END
+  kernel_data_base = fw.CTRL_BASE + fw.CTRL_MAX   # past the control window the firmware zeroes after each kernel
   _cp_window: Words  # the CP core's L1, set by _boot_cp
 
   def __init__(self, index: int = 0):
@@ -250,7 +251,7 @@ class Device:
       self._reset(self.grid)
       self.booted = True
       # Host memory: [signal page | heap for host buffers/cmdbufs | 2 DMA staging slots | unused 32 MiB tail].
-      stage_base, stage_size = 16 << 20, 8 << 20
+      stage_base, stage_size = 64 << 20, 8 << 20
       self.host = self.card.alloc_host(stage_base + 2 * stage_size + (32 << 20))
       self.kernel_signal = Signal(self.host, 16)
       self.kernel_sequence = 0
@@ -258,7 +259,9 @@ class Device:
       self.dram_limit = self.dram_banks * DRAM_BANK_SIZE
       self.bank_top = [DRAM_BANK_SIZE] * self.dram_banks
       self.dma = DMA(self.card, self.host, stage_base, stage_size)
-      self._prog_cache: dict[int, tuple[int, int]] = {}
+      self._program_base = self.alloc_dram(PROGRAM_CACHE_BYTES)
+      self._program_used = 0
+      self._prog_cache: dict[bytes, int] = {}
       self._cp_submitted = 0
       # Each ring slot holds up to 4 packets (TS0 + EXEC + TS1 + SIGNAL = 256B) + 128B kernargs.
       self._run_slot_stride = 256 + fw.ARG_BYTES
@@ -365,15 +368,15 @@ class Device:
     return offset
 
   def upload_program(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int, int]:
-    """Upload a packed kernel binary once to on-card DRAM; the CP caches it in worker L1."""
+    """Install immutable code in the DRAM arena. Graph packets retain these addresses until close."""
     blob, key = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
-    if key not in self._prog_cache:
-      bank = max(range(self.dram_banks), key=self.bank_top.__getitem__)
-      addr = self.alloc_dram(len(blob), bank=bank)
+    if blob not in self._prog_cache:
+      if self._program_used + len(blob) > PROGRAM_CACHE_BYTES: raise MemoryError("10 MiB device program arena is full")
+      addr = self._program_base + self._program_used
       self.dma.copyin(addr, blob)
-      self._prog_cache[key] = (addr, len(blob))
-    addr, nbytes = self._prog_cache[key]
-    return addr, nbytes, key
+      self._prog_cache[blob] = addr
+      self._program_used += len(blob)
+    return self._prog_cache[blob], len(blob), key
 
   def submit_cp(self, cmdbuf_addr: int, cmdbuf_bytes: int, timeout: float = 10.0) -> int:
     """Enqueue one Indirect Buffer (cmdbuf_addr, cmdbuf_bytes) on the Command Processor."""
@@ -503,10 +506,6 @@ class Device:
   def _boot_cp(self):
     core, image = self.cp_core, fw.cp_image(self.dram_banks)
     state = bytearray(fw.CP_STATE_SIZE)
-    rects = [pack_phys_rect(r) for r in self.worker_rects]
-    struct.pack_into("<I", state, fw.CP_ALL_NRECTS - fw.CP_STATE, len(rects))
-    for i, r in enumerate(rects):
-      struct.pack_into("<I", state, fw.CP_ALL_RECTS - fw.CP_STATE + 4 * i, r)
     self.card.write(core, fw.CP_STATE, state)
     self.card.write(core, fw.CP_BRISC_BASE, image)
     self.card.write32(core, 0, isa.jal(imm=fw.CP_BRISC_BASE))
@@ -544,7 +543,7 @@ class Device:
     for rect in self.worker_rects:
       self.card.write(rect, 0, payload)
       # Zero hot GP_L1 control region (4 KiB of CBs + sflags) once at boot; worker firmware zeroes each kernel's ctrl_bytes on return.
-      self.card.write(rect, fw.CODE_CACHE_END, bytes(4096))
+      self.card.write(rect, fw.CTRL_BASE, bytes(4096))
     for rect in self.worker_rects: self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
     for core in self.workers:

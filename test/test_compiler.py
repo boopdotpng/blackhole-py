@@ -76,7 +76,7 @@ class TestCompiler(unittest.TestCase):
     images = compile_kernel(k)
     self.assertEqual(set(images.keys()), set(ir.ROLES))
     blob, _ = fw.pack_kernel(images, ctrl_bytes=sp.layout.ctrl_bytes)
-    self.assertLess(len(blob), fw.CODE_CACHE_END - fw.CODE_CACHE_BASE)
+    self.assertLess(len(blob), fw.CODE_SLOT_BYTES)
     self.assertEqual(sfpu_lat.sfpu_hazards(_extract_sfpu_words(images["trisc1"])), [])
 
   def test_rmsnorm_functional_dst_reuse(self):
@@ -124,7 +124,7 @@ class TestCompiler(unittest.TestCase):
     images = compile_kernel(k)
     self.assertEqual(set(images.keys()), set(ir.ROLES))
     blob, _ = fw.pack_kernel(images)
-    self.assertLess(len(blob), fw.CODE_CACHE_END - fw.CODE_CACHE_BASE)
+    self.assertLess(len(blob), fw.CODE_SLOT_BYTES)
 
   def test_static_checks(self):
     k = Kernel("bad_xpose")
@@ -136,9 +136,16 @@ class TestCompiler(unittest.TestCase):
     k3.dma_mcast(a, a, Rect(0, 0, 3, 0), 1024, sf, 1)
     with self.assertRaises(ValueError): split_kernel(k3)
 
+  def test_multicast_bounds(self):
+    for size, offset, idx in ((0, 0, 0), (fw.NOC_MAX_BURST + 1, 0, 0), (64, fw.NOC_MAX_BURST, 0), (64, 0, 1)):
+      k = Kernel("bad_multicast")
+      buf, flag = k.l1(fw.NOC_MAX_BURST, grid=True), k.sflag(grid=True)
+      k.dma_mcast(buf, buf, Rect(0, 0, 2, 0), size, flag, 1, dst_off=offset, idx=idx)
+      with self.assertRaises(ValueError): split_kernel(k)
+
   def test_scalar_rv32_compile_and_pack(self):
     def scalar_sum(n: U32):
-      out = bh.l1(64, at=0x20000)
+      out = bh.l1(64, at=bh.Device.kernel_data_base + 0x4000)
       with bh.loop(0, n) as i:
         v = bh.sld(out, 0)
         with bh.if_(i.lt(10)):
@@ -157,7 +164,7 @@ class TestCompiler(unittest.TestCase):
 class TestCompilerHardware(unittest.TestCase):
   def test_hw_scalar_core_id_and_loop(self):
     def hw_scalar(n: U32):
-      out = bh.l1(64, at=0x20000)
+      out = bh.l1(64, at=bh.Device.kernel_data_base + 0x4000)
       bh.sst(out, 0, 0)
       bh.sst(out, 4, bh.core.id)
       bh.sst(out, 8, bh.core.x * 100 + bh.core.y)
@@ -169,7 +176,7 @@ class TestCompilerHardware(unittest.TestCase):
       kern = dev.compile(hw_scalar, grid=(4,))
       kern(n=10).wait(5)
       for idx, c in enumerate(dev.workers[:4]):
-        s, cid, xy = struct.unpack("<3I", dev.read_l1(c, 0x20000, 12))
+        s, cid, xy = struct.unpack("<3I", dev.read_l1(c, bh.Device.kernel_data_base + 0x4000, 12))
         self.assertEqual(s, 45)
         self.assertEqual(cid, idx)
         self.assertEqual(xy, (idx // 10) * 100 + (idx % 10))
@@ -336,9 +343,125 @@ class TestCompilerHardware(unittest.TestCase):
       got = bo.numpy().reshape(4, 1024)
       for x in range(4):
         np.testing.assert_allclose(got[x], a_np * 2.0, rtol=1e-5, atol=1e-5)
-      # After return, worker firmware zeroed sf_cred for the next launch.
+      # Worker firmware zeroes the control window (CBs + sflags) after every kernel, so the second launch started clean
+      # (it would have hung or passed early otherwise) and nothing is left behind.
       cred = struct.unpack("<I", dev.read_l1(row_cores[0], kern.layout.sf_addr["sf_cred"], 4))[0]
       self.assertEqual(cred, 0)
+    finally: dev.close()
+
+  def test_hw_matmul_tile32_bf16_bfp4_and_xpose(self):
+    """32x32 tile matmul: BF16@BF16, BF16@BF16^T (Q@K^T), and BF16@BFP4_B (fid=1 auto)."""
+    def tilize32(x: np.ndarray) -> np.ndarray:
+      return x.reshape(2, 16, 2, 16).transpose(0, 2, 1, 3).reshape(1024)
+    def untilize32(t: np.ndarray) -> np.ndarray:
+      return t.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+    def quant_bfp4_tile(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+      # Pack [32, 32] into Blackhole BFP4_B tile: 64B shared exponents (4 faces x 16 rows) + 512B nibbles = 576B.
+      # val = sign * mag * 2^(exp - 127 - 2), mag in 0..7, sign bit = bit 3 (0x8), low nibble = even col.
+      faces = w_f32.reshape(2, 16, 2, 16).transpose(0, 2, 1, 3).reshape(4, 16, 16)
+      exps = np.zeros((4, 16), dtype=np.uint8)
+      codes = np.zeros((4, 16, 16), dtype=np.uint8)
+      deq = np.zeros((4, 16, 16), dtype=np.float32)
+      for f in range(4):
+        for r in range(16):
+          m = float(np.max(np.abs(faces[f, r])))
+          if m == 0.0: continue
+          e = int(np.floor(np.log2(m))) + 127
+          exps[f, r] = e
+          scale = np.float32(2.0 ** (e - 127 - 2))
+          mag = np.clip(np.round(np.abs(faces[f, r]) / scale), 0, 7).astype(np.uint8)
+          sgn = np.where((faces[f, r] < 0) & (mag > 0), np.uint8(0x8), np.uint8(0))
+          codes[f, r] = sgn | mag
+          deq[f, r] = np.where(faces[f, r] < 0, -1.0, 1.0) * mag.astype(np.float32) * scale
+      packed = (codes[..., 0::2] & 0xF) | ((codes[..., 1::2] & 0xF) << 4)
+      raw = np.concatenate([exps.ravel(), packed.ravel()])
+      return raw, deq.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+
+    def hw_mm32(a: DRAM, b: DRAM, w4: DRAM, out_nn: DRAM, out_nt: DRAM, out_4: DRAM):
+      la, lb, lw, lo = bh.l1(2048), bh.l1(2048), bh.l1(640), bh.l1(4096)
+      # BF16 @ BF16
+      acc = bh.zeros(8)
+      bh.dma_read(lb, a, 2048); bh.dma_read(la, b, 2048)
+      bh.mvmul_tile(acc, b=(lb, 0, dtypes.bf16), a=(la, 0, dtypes.bf16), fid=4)
+      bh.store(lo, acc, dtypes.fp32); bh.dma_write(out_nn, lo, 4096)
+      # BF16 @ BF16^T
+      acc2 = bh.zeros(8)
+      bh.dma_read(lb, a, 2048); bh.dma_read(la, b, 2048)
+      bh.mvmul_tile(acc2, b=(lb, 0, dtypes.bf16), a=(la, 0, dtypes.bf16), fid=4, xpose_a=True)
+      bh.store(lo, acc2, dtypes.fp32); bh.dma_write(out_nt, lo, 4096)
+      # BF16 @ BFP4_B (auto fid=1)
+      acc3 = bh.zeros(8)
+      bh.dma_read(lb, a, 2048); bh.dma_read(lw, w4, 576)
+      bh.mvmul_tile(acc3, b=(lb, 0, dtypes.bf16), a=(lw, 0, dtypes.bfp4))
+      bh.store(lo, acc3, dtypes.fp32); bh.dma_write(out_4, lo, 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(hw_mm32, grid=(1,))
+      rng = np.random.default_rng(11)
+      a_u16 = to_bf16(rng.uniform(-1, 1, (32, 32)).astype(np.float32))
+      b_u16 = to_bf16(rng.uniform(-1, 1, (32, 32)).astype(np.float32))
+      w4_raw, w4_deq = quant_bfp4_tile(rng.uniform(-1, 1, (32, 32)).astype(np.float32))
+      w4_pad = np.zeros(640, dtype=np.uint8); w4_pad[:576] = w4_raw
+      ba, bb, bw4 = dev.array(tilize32(a_u16), dtypes.bf16), dev.array(tilize32(b_u16), dtypes.bf16), dev.array(w4_pad, dtypes.u8)
+      o_nn, o_nt, o_4 = dev.zeros(1024, dtypes.fp32), dev.zeros(1024, dtypes.fp32), dev.zeros(1024, dtypes.fp32)
+      kern(a=ba, b=bb, w4=bw4, out_nn=o_nn, out_nt=o_nt, out_4=o_4).wait(5)
+      af, bf = from_bf16(a_u16), from_bf16(b_u16)
+      np.testing.assert_allclose(untilize32(o_nn.numpy()), af @ bf, rtol=2e-2, atol=2e-2)
+      np.testing.assert_allclose(untilize32(o_nt.numpy()), af @ bf.T, rtol=2e-2, atol=2e-2)
+      np.testing.assert_allclose(untilize32(o_4.numpy()), af @ w4_deq, rtol=5e-2, atol=5e-2)
+    finally: dev.close()
+
+  def test_hw_tile_reduce_sval_mask_and_activations(self):
+    """32x32 tile_sum, tile_max, face_sum, runtime SVal broadcast, causal & non-causal col_mask, sigmoid/tanh."""
+    def tilize32(x: np.ndarray) -> np.ndarray:
+      return x.reshape(2, 16, 2, 16).transpose(0, 2, 1, 3).reshape(1024)
+    def untilize32(t: np.ndarray) -> np.ndarray:
+      return t.reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+
+    def hw_tile_ops(x: DRAM, scale_bits: U32, valid_cols: U32, out_sum: DRAM, out_max: DRAM,
+                    out_fsum: DRAM, out_mask: DRAM, out_cmask: DRAM, out_act: DRAM):
+      lx, lo = bh.l1(2048, grid=True), bh.l1(4096)
+      sf = bh.sflag(grid=True)
+      bh.dma_read(lx, x, 2048)
+      bh.sync_add(sf, 1)
+      bh.wait(sf, 1)
+      dx = bh.load(lx, dtypes.bf16, faces=8)
+      bh.store(lo, bh.tile_sum(dx) * scale_bits, dtypes.fp32); bh.dma_write(out_sum, lo, 4096)
+      bh.store(lo, bh.tile_max(dx), dtypes.fp32); bh.dma_write(out_max, lo, 4096)
+      bh.store(lo, bh.face_sum(dx), dtypes.fp32); bh.dma_write(out_fsum, lo, 4096)
+      dm = bh.load(lx, dtypes.bf16, faces=8)
+      bh.col_mask(dm, bh.Cmp.GE, valid_cols, -99.0)
+      bh.store(lo, dm, dtypes.fp32); bh.dma_write(out_mask, lo, 4096)
+      dc = bh.load(lx, dtypes.bf16, faces=8)
+      bh.col_mask(dc, bh.Cmp.GT, 0, -99.0, causal=True)
+      bh.store(lo, dc, dtypes.fp32); bh.dma_write(out_cmask, lo, 4096)
+      da = bh.load(lx, dtypes.bf16, faces=8)
+      bh.store(lo, bh.tanh(da * 0.25) * 4.0 * bh.sigmoid(da), dtypes.fp32); bh.dma_write(out_act, lo, 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(hw_tile_ops, grid=(1,))
+      rng = np.random.default_rng(42)
+      x_u16 = to_bf16(rng.uniform(-3, 3, (32, 32)).astype(np.float32))
+      xf = from_bf16(x_u16)
+      bx = dev.array(tilize32(x_u16), dtypes.bf16)
+      outs = [dev.zeros(1024, dtypes.fp32) for _ in range(6)]
+      scale = np.float32(0.5)
+      scale_u32 = int(scale.view(np.uint32))
+      kern(x=bx, scale_bits=scale_u32, valid_cols=19,
+           out_sum=outs[0], out_max=outs[1], out_fsum=outs[2], out_mask=outs[3], out_cmask=outs[4], out_act=outs[5]).wait(5)
+      np.testing.assert_allclose(untilize32(outs[0].numpy()), np.broadcast_to(xf.sum(1, keepdims=True) * 0.5, (32, 32)), rtol=2e-3, atol=2e-3)
+      np.testing.assert_allclose(untilize32(outs[1].numpy()), np.broadcast_to(xf.max(1, keepdims=True), (32, 32)), rtol=1e-5, atol=1e-5)
+      ref_fsum = np.concatenate([np.broadcast_to(xf[:, :16].sum(1, keepdims=True), (32, 16)),
+                                 np.broadcast_to(xf[:, 16:].sum(1, keepdims=True), (32, 16))], axis=1)
+      np.testing.assert_allclose(untilize32(outs[2].numpy()), ref_fsum, rtol=2e-3, atol=2e-3)
+      ref_mask = np.where(np.arange(32)[None, :] >= 19, -99.0, xf)
+      np.testing.assert_allclose(untilize32(outs[3].numpy()), ref_mask, rtol=1e-5, atol=1e-5)
+      ref_cmask = np.where(np.arange(32)[None, :] > np.arange(32)[:, None], -99.0, xf)
+      np.testing.assert_allclose(untilize32(outs[4].numpy()), ref_cmask, rtol=1e-5, atol=1e-5)
+      ref_act = np.tanh(xf * 0.25) * 4.0 * (1.0 / (1.0 + np.exp(-xf)))
+      np.testing.assert_allclose(untilize32(outs[5].numpy()), ref_act, rtol=5e-3, atol=5e-3)
     finally: dev.close()
 
 

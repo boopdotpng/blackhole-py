@@ -89,21 +89,36 @@ def dst_scope(mode: DstMode = DstMode.DOUBLE): return _k().dst_scope(mode)
 # ---- Scalar & DMA & Sync ----
 
 def imm(val: int, name: str = "") -> SVal: return _k().imm(val, name)
-def sld(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name)
-def sst(buf: L1Buf, off: Scalar, val: Scalar): return _k().sst(buf, off, val)
+def sld(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name, width=32)
+def sld16(buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return _k().sld(buf, off, name, width=16)
+def sst(buf: L1Buf, off: Scalar, val: Scalar, *, role: ir.Role = "brisc"): return _k().sst(buf, off, val, width=32, role=role)
+def sst16(buf: L1Buf, off: Scalar, val: Scalar, *, role: ir.Role = "brisc"): return _k().sst(buf, off, val, width=16, role=role)
 
-def dma_read(l1_buf: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0):
-  return _k().dma_rd(l1_buf, ext, nbytes, l1_off=l1_off, ext_off=ext_off, stride=stride, noc=noc)
+def dma_read(l1_buf: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
+             tid: Scalar | None = None):
+  """Read nbytes into L1. Synchronous by default; with tid (a NoC transaction id in 3..15, may be runtime) the read is
+  only issued, and dma_wait(tid) waits for every read issued with that id (grid buffers only: sync is manual)."""
+  return _k().dma_rd(l1_buf, ext, nbytes, l1_off=l1_off, ext_off=ext_off, stride=stride, noc=noc, tid=tid)
+
+def dma_wait(tid: Scalar, *, noc: int = 0): return _k().dma_wait(tid, noc=noc)
 
 def dma_write(ext: Param, l1_buf: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1):
   return _k().dma_wr(ext, l1_buf, nbytes, ext_off=ext_off, l1_off=l1_off, stride=stride, noc=noc)
 
-def dma_mcast(l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0, include_self: bool = True):
-  return _k().dma_mcast(l1_dst, l1_src, rect, nbytes, flag, val, noc=noc, include_self=include_self)
+def dma_mcast(l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
+              include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
+  return _k().dma_mcast(l1_dst, l1_src, rect, nbytes, flag, val, noc=noc, include_self=include_self, off=off, idx=idx,
+                        dst_off=dst_off)
 
-def sync_set(flag: SFlag, val: Scalar, idx: Scalar = 0): return _k().sync_set(flag, val, idx)
-def sync_add(flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None): return _k().sync_add(flag, delta, idx=idx, remote=remote)
-def wait(flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE): return _k().wait(flag, val, idx=idx, mode=mode)
+def sync_set(flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: ir.Role = "brisc"):
+  return _k().sync_set(flag, val, idx, role=role)
+def sync_add(flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1):
+  """flag[idx] += delta locally (BRISC) or, with remote=(x, y), as a NoC atomic on that worker (NCRISC on NoC1, or BRISC
+  on NoC0 with noc=0)."""
+  return _k().sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
+def wait(flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: ir.Role | None = None):
+  """Spin until flag[idx] reaches val. Every role waits (ordering all later work) unless role names a single one."""
+  return _k().wait(flag, val, idx=idx, mode=mode, role=role)
 
 # ---- L1 <-> Register <-> Register ----
 
@@ -139,6 +154,12 @@ def mvmul(acc: DstBuf, bm: int, bn: int, *, a: tuple[L1Buf, Scalar, DType] | Non
   _k().mvmul(acc, bm, bn, a=a, b=b, fid=fid, keep_a=keep_a, keep_b=keep_b, xpose_a=xpose_a)
   return acc
 
+def mvmul_tile(acc: DstBuf, *, a: tuple[L1Buf, Scalar, DType] | None = None,
+               b: tuple[L1Buf, Scalar, DType] | None = None, fid: int | None = None,
+               keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False) -> DstBuf:
+  _k().mvmul_tile(acc, a=a, b=b, fid=fid, keep_a=keep_a, keep_b=keep_b, xpose_a=xpose_a)
+  return acc
+
 def fpu_elw(op: FpuOp, target: DstBuf, *, faces: int | None = None, bcast: Broadcast = Broadcast.NONE,
             acc: bool = False, keep_a: bool = False, keep_b: bool = False) -> DstBuf:
   _k().fpu_elw(op, target, faces, bcast=bcast, acc=acc, keep_a=keep_a, keep_b=keep_b)
@@ -158,7 +179,7 @@ def _binary(op: VecBin, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstB
   k.vbin(op, res, a, b, a.faces)
   return res
 
-def vimm(val: float | int, faces: int, *, dtype: DType = dtypes.fp32, out: DstBuf | None = None) -> DstBuf:
+def vimm(val: float | int | SVal, faces: int, *, dtype: DType = dtypes.fp32, out: DstBuf | None = None) -> DstBuf:
   k = _k()
   res = k.dst(faces, fmt=dtype) if out is None else out
   k.vimm(res, val, faces, dtype)
@@ -172,6 +193,9 @@ def vabs(x: DstBuf, out: DstBuf | None = None) -> DstBuf: return _unary(VecUnary
 def neg(x: DstBuf, out: DstBuf | None = None) -> DstBuf: return _unary(VecUnary.NEG, x, out)
 def rnd_bf16(x: DstBuf, out: DstBuf | None = None) -> DstBuf: return _unary(VecUnary.RND_BF16, x, out)
 def cast_f32(x: DstBuf, out: DstBuf | None = None) -> DstBuf: return _unary(VecUnary.CAST_F32, x, out)
+
+def sigmoid(x: DstBuf) -> DstBuf: return rcp(1.0 + exp(minimum(-x, 80.0)))
+def tanh(x: DstBuf) -> DstBuf: return 1.0 - 2.0 * rcp(1.0 + exp(minimum(x * 2.0, 80.0)))
 
 def maximum(a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf: return _binary(VecBin.MAX, a, b, out)
 def minimum(a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf: return _binary(VecBin.MIN, a, b, out)
@@ -199,6 +223,28 @@ def reduce_max(x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
   res = k.dst(x.faces, fmt=x.fmt) if out is None else out
   k.vreduce(Reduce.MAX, axis, res, x, x.faces)
   return res
+
+def tile_sum(x: DstBuf, out: DstBuf | None = None) -> DstBuf:
+  k = _k()
+  res = k.dst(8, fmt=x.fmt) if out is None else out
+  k.vtile_reduce(Reduce.ADD, 32, res, x)
+  return res
+
+def tile_max(x: DstBuf, out: DstBuf | None = None) -> DstBuf:
+  k = _k()
+  res = k.dst(8, fmt=x.fmt) if out is None else out
+  k.vtile_reduce(Reduce.MAX, 32, res, x)
+  return res
+
+def face_sum(x: DstBuf, out: DstBuf | None = None) -> DstBuf:
+  k = _k()
+  res = k.dst(8, fmt=x.fmt) if out is None else out
+  k.vtile_reduce(Reduce.ADD, 16, res, x)
+  return res
+
+def col_mask(x: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False) -> DstBuf:
+  _k().vcol_mask(x, cmp, bound, fill, causal=causal)
+  return x
 
 def bcast(x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
   k = _k()

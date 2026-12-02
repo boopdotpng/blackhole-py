@@ -104,6 +104,8 @@ class ComputeQueue:
 
   def exec(self, prog_addr: int, prog_bytes: int, prog_key: int, rects: list[int], nworkers: int,
            args_rel: int | None = None, *, flags: int = 0, args_bytes: int = fw.ARG_BYTES) -> ComputeQueue:
+    if prog_addr % 64 or prog_bytes % 64 or not fw.PROG_HDR_BYTES <= prog_bytes <= fw.PROG_HDR_BYTES + fw.CODE_SLOT_BYTES:
+      raise ValueError("unaligned program or program exceeds worker code slot")
     if not 1 <= len(rects) <= 6: raise ValueError(f"PKT_EXEC supports 1..6 rects, got {len(rects)}")
     off = self._emit(
       fw.PKT_EXEC, flags,

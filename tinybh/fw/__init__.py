@@ -77,6 +77,6 @@ def _pack_kernel(items: tuple[tuple[str, bytes], ...], ctrl_bytes: int) -> tuple
     offs[idx] = PROG_HDR_BYTES + len(body)
     body += code + RET_STUB
   body.extend(bytes(-len(body) % 64))
-  if len(body) > CODE_CACHE_END - CODE_CACHE_BASE: raise MemoryError(f"kernel code ({len(body)} B) exceeds the L1 program cache")
+  if len(body) > CODE_SLOT_BYTES: raise MemoryError(f"kernel code ({len(body)} B) exceeds one worker code slot")
   blob = struct.pack("<6I", *offs, ctrl_bytes).ljust(PROG_HDR_BYTES, b"\0") + bytes(body)
   return blob, int.from_bytes(hashlib.sha256(blob).digest()[:4], "little") or 1

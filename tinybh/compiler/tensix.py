@@ -182,17 +182,43 @@ class FpuEmitter:
     self.layout = layout
     self.st = StateTracker()
 
-  def emit_prologue(self, a: RvAsm):
-    self.st.set_cfg(a, cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32))
-    am = cfg.ADDR_MOD
+  @staticmethod
+  def _am(slot: int, *, srca_incr: int = 0, srca_cr: int = 0, srca_clear: int = 0,
+          srcb_incr: int = 0, srcb_cr: int = 0, srcb_clear: int = 0,
+          dst_incr: int = 0, dst_cr: int = 0, dst_clear: int = 0, dst_c_to_cr: int = 0,
+          fidelity_incr: int = 0, fidelity_clear: int = 0) -> tuple[cfg.Set, ...]:
+    am = cfg.ADDR_MOD[slot]
+    return (
+      am.srca_incr(srca_incr), am.srca_cr(srca_cr), am.srca_clear(srca_clear),
+      am.srcb_incr(srcb_incr), am.srcb_cr(srcb_cr), am.srcb_clear(srcb_clear),
+      am.dst_incr(dst_incr), am.dst_cr(dst_cr), am.dst_clear(dst_clear), am.dst_c_to_cr(dst_c_to_cr),
+      am.fidelity_incr(fidelity_incr), am.fidelity_clear(fidelity_clear),
+    )
+
+  def _set_face_addrmods(self, a: RvAsm):
     self.st.set_thd(a,
       cfg.THREAD.dst_offset(0),
-      am[1].srca_incr(8), am[1].dst_incr(8),
-      am[2].srcb_incr(8), am[2].dst_incr(8),
-      am[3].srcb_clear(1), am[3].srca_incr(16), am[3].dst_incr(8),
-      am[4].srca_clear(1), am[4].srcb_clear(1), am[4].dst_clear(1), am[4].fidelity_incr(1),
-      am[5].dst_incr(2),
+      *self._am(1, srca_incr=8, dst_incr=8),
+      *self._am(2, srcb_incr=8, dst_incr=8),
+      *self._am(3, srcb_clear=1, srca_incr=16, dst_incr=8),
+      *self._am(4, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1),
+      *self._am(5, dst_incr=2),
     )
+
+  def _set_tile32_addrmods(self, a: RvAsm, xpose_a: bool):
+    k_step, col_step = (32, 16) if xpose_a else (16, 32)
+    self.st.set_thd(a,
+      cfg.THREAD.dst_offset(0),
+      *self._am(1, srca_incr=k_step, srcb_cr=1, dst_incr=8),
+      *self._am(2, srca_cr=1, srcb_incr=32, srcb_cr=1, dst_incr=8),
+      *self._am(3, srcb_incr=8, dst_incr=8),
+      *self._am(4, srca_incr=col_step, srca_cr=1, srcb_incr=48, srcb_cr=1, dst_cr=1),
+      *self._am(5, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1),
+    )
+
+  def emit_prologue(self, a: RvAsm):
+    self.st.set_cfg(a, cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32))
+    self.st.set_thd(a, cfg.THREAD.dst_offset(0))
     if not self.st.misc.get("rwc_init"):
       a.tt(isa.SETRWC(mask=0xF))
       self.st.misc["rwc_init"] = True
@@ -229,6 +255,7 @@ class FpuEmitter:
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
     elif isinstance(op, ir.Matmul):
       # Fidelity loop outermost over all bm*bn distinct 8x16 Dst faces (0 Dst stalls when bm*bn >= 6)
+      self._set_face_addrmods(a)
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
       steps = op.bm * op.bn
@@ -248,6 +275,17 @@ class FpuEmitter:
               last_m, last_n = (m + 1 == op.bm), (n + 1 == op.bn)
               am = 4 if (last_m and last_n) else (3 if last_m else 2)
               a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
+      a.tt(isa.SETRWC(mask=0xF))
+    elif isinstance(op, ir.MatmulTile):
+      # Native 32x32 tile matmul: 16 MVMULs/phase (4 output faces x 2 K halves x 2 8-row halves).
+      self._set_tile32_addrmods(a, op.xpose_a)
+      base_row = self.layout.dst_base[op.dst.name] * 8
+      a.tt(isa.SETRWC(mask=0xF))
+      a.tt(isa.REPLAY(start=0, length=16, execute=1, record=1))
+      for am in (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5):
+        a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
+      for _ in range(op.fid - 1):
+        a.tt(isa.REPLAY(start=0, length=16, execute=0, record=0))
       a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):
       fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]

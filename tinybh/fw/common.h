@@ -39,10 +39,12 @@ INLINE void enable_clock_gating(void) {
 #define CFG0_SET(v) __asm__ volatile("csrs 0x7c0, %0" :: "r"(v) : "memory")
 #define CFG0_CLEAR(v) __asm__ volatile("csrc 0x7c0, %0" :: "r"(v) : "memory")
 INLINE void configure_csr(int trisc) {
+  (void)trisc;
   CFG0_SET(2u);
   fence();
-  if (trisc) CFG0_CLEAR(1u << 18);
-  else CFG0_SET(1u << 18);
+  // Disable .ttinsn 4x gathering (DisTriscCache, bit 18): Blackhole silicon errata (tt-metal#16439) drops
+  // .ttinsn instructions on non-16B-aligned loop entries and breaks REPLAY(record=1, execute=0) in loops.
+  CFG0_SET(1u << 18);
   CFG0_CLEAR(2u);
   fence();
   CFG0_CLEAR(8u);

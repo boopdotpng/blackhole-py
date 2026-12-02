@@ -77,6 +77,7 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   """Lower DmaRd / DmaWr (power-of-2 interleaved DRAM, bank-local DRAM, or Host PCIe) + wait."""
   is_wr = isinstance(op, ir.DmaWr)
   tid = 2 if is_wr else 1
+  atid = None if is_wr else op.tid   # async read: issue only, dma_wait(tid) completes it
   cbuf = _cbuf(niu, WRITE_BUF if is_wr else READ_BUF)
 
   # N0 = lo, N1 = hi (64-bit ext addr + ext_off), N2 = local L1 addr, N3 = bytes left
@@ -101,7 +102,10 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   # Program tid once; N4 = cbuf base
   a.li(N4, cbuf)
   _wait_idle(a, N4)
-  a.li(T0, tid << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
+  if atid is None: a.li(T0, tid << 10)
+  elif isinstance(atid, int): a.li(T0, atid << 10)
+  else: a.emit(isa.slli(rd=T0, rs1=a.regs[atid.id], shamt=10))
+  a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
 
   # Chunked transfer loop (decodes interleaved DRAM / bank-local DRAM / PCIe per device.py)
   # N5 = chunk size, N6 = addr_lo_out, N7 = coord
@@ -166,7 +170,11 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   if not is_wr:
     l_cap = a.new_label("cap")
     a.label(l_cap)
-    a.lw_abs(T0, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4, T2)
+    if atid is None or isinstance(atid, int):
+      a.lw_abs(T0, _noc_base(niu) + fw.NOC_OUTSTANDING + (tid if atid is None else atid) * 4, T2)
+    else:
+      a.li(T2, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.regs[atid.id], shamt=2))
+      a.emit(isa.add(rd=T2, rs1=T2, rs2=T0)); a.emit(isa.lw(rd=T0, rs1=T2, imm=0))
     a.emit(isa.sltiu(rd=T0, rs1=T0, imm=4))
     a.branch(isa.beq, T0, ZERO, l_cap)
   _wait_idle(a, N4)
@@ -191,31 +199,62 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
 
   a.label(l_done)
   _wait_idle(a, N4)
+  if atid is not None: return
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + tid * 4)
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4)
   a.emit(isa.fence())
 
+def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
+  """Spin until every read issued with transaction id op.tid has landed in L1."""
+  if isinstance(op.tid, int):
+    _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + op.tid * 4)
+  else:
+    a.li(T1, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.regs[op.tid.id], shamt=2))
+    a.emit(isa.add(rd=T1, rs1=T1, rs2=T0))
+    l = a.new_label("nwt")
+    a.label(l)
+    a.emit(isa.lw(rd=T0, rs1=T1, imm=0))
+    a.branch(isa.bne, T0, ZERO, l)
+  a.emit(isa.fence())
+
+MCAST_STAGES = 8
+
 def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
   """Two-step ordered VC4 multicast: payload, then 1-word arrival flag on the exact same rect & VC4."""
   a.li(N4, _cbuf(niu, MCAST_BUF))
-  _emit_worker_coord(a, op.rect.x0, op.rect.y0, N0)
-  _emit_worker_coord(a, op.rect.x1, op.rect.y1, N1)
-  a.emit(isa.slli(rd=N0, rs1=N0, shamt=12)); a.emit(isa.or_(rd=N0, rs1=N0, rs2=N1))  # packed rect = c0<<12 | c1
+  # packed rect = start<<12 | end; NoC1 runs the opposite direction, so its multicast starts at the far corner
+  lo_c, hi_c = ((op.rect.x0, op.rect.y0), (op.rect.x1, op.rect.y1))[::(-1 if niu == 1 else 1)]
+  _emit_worker_coord(a, *lo_c, N0)
+  _emit_worker_coord(a, *hi_c, N1)
+  a.emit(isa.slli(rd=N0, rs1=N0, shamt=12)); a.emit(isa.or_(rd=N0, rs1=N0, rs2=N1))
   ctrl = fw.CTRL_WRITE | fw.CTRL_BRCST_PACKET | _static_vc(4) | (CTRL_BRCST_SRC_INCLUDE if op.include_self else 0)
   _wait_idle(a, N4)
   a.li(T0, 3 << 10); a.emit(isa.sw(rs1=N4, rs2=T0, imm=PACKET_TAG))
   a.li(T0, ctrl); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CTRL))
-  a.li(T0, layout.l1_addr[op.l1_src.name]); a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
-  a.li(T0, layout.l1_addr[op.l1_dst.name]); a.emit(isa.sw(rs1=N4, rs2=T0, imm=RET_LO))
+  off_r = a.reg(op.off, T1)
+  a.li(T0, layout.l1_addr[op.l1_src.name])
+  if off_r != ZERO: a.emit(isa.add(rd=T0, rs1=T0, rs2=off_r))
+  a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
+  if op.dst_off is not None: off_r = a.reg(op.dst_off, T1)
+  a.li(T0, layout.l1_addr[op.l1_dst.name])
+  if off_r != ZERO: a.emit(isa.add(rd=T0, rs1=T0, rs2=off_r))
+  a.emit(isa.sw(rs1=N4, rs2=T0, imm=RET_LO))
   a.emit(isa.sw(rs1=N4, rs2=N0, imm=RET_COORD))
   a.emit(isa.sw(rs1=N4, rs2=a.reg(op.nbytes, T0), imm=AT_LEN_BE))
   a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
-  # Ordered 1-word flag write on same VC4 & rect (both mcast_stage and faddr are 16B-aligned!)
-  faddr, stage = layout.sf_addr[op.flag.name], layout.mcast_stage
-  a.sw_abs(stage, a.reg(op.val, T0), T1); a.emit(isa.fence())
+  # Ordered 1-word flag write on same VC4 & rect (both mcast_stage and faddr are 16B-aligned!). The value goes through a
+  # MCAST_STAGES-slot stage ring indexed by the value, so back-to-back multicasts of changing values (s + 1, s + 2, ...)
+  # never overwrite a stage word the NIU may not have read yet.
+  faddr = layout.sf_addr[op.flag.name]
+  v = a.reg(op.val, T0)
+  a.emit(isa.andi(rd=T1, rs1=v, imm=MCAST_STAGES - 1)); a.emit(isa.slli(rd=T1, rs1=T1, shamt=4))
+  a.li(T2, layout.mcast_stage); a.emit(isa.add(rd=N1, rs1=T1, rs2=T2))       # N1 = stage slot (rect packed in N0)
+  a.emit(isa.sw(rs1=N1, rs2=v, imm=0)); a.emit(isa.fence())
   _wait_idle(a, N4)
-  a.li(T0, stage); a.emit(isa.sw(rs1=N4, rs2=T0, imm=TARG_LO))
-  a.li(T0, faddr); a.emit(isa.sw(rs1=N4, rs2=T0, imm=RET_LO))
+  a.emit(isa.sw(rs1=N4, rs2=N1, imm=TARG_LO))
+  if isinstance(op.idx, int): a.li(T0, faddr + op.idx * 16)
+  else: a.emit(isa.slli(rd=T0, rs1=a.regs[op.idx.id], shamt=4)); a.li(T1, faddr); a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
+  a.emit(isa.sw(rs1=N4, rs2=T0, imm=RET_LO))
   a.li(T0, 4); a.emit(isa.sw(rs1=N4, rs2=T0, imm=AT_LEN_BE))
   a.emit(isa.fence()); a.li(T0, 1); a.emit(isa.sw(rs1=N4, rs2=T0, imm=CMD_CTRL)); a.emit(isa.fence())
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
