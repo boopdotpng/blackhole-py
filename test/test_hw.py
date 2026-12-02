@@ -79,6 +79,28 @@ class TestHardware(unittest.TestCase):
               if n == 0 or i % 3 != 1: self.assertEqual(value, i + 1)
         finally: dev.close()
 
+  def test_code_cache_hit_before_bank_eviction(self):
+    for card in _hw_cards():
+      dev = Device(card)
+      try:
+        base = dev.kernel_data_base
+        rect = [pack_phys_rect(dev.workers[0])]
+        dev.card.write(dev.workers[0], base, bytes(12))
+        programs = []
+        for i in range(3):
+          # Each body occupies over half a bank. The delayed write at its tail catches
+          # a refill that overwrites the preceding launch after a hit in the other bank.
+          code = li(T2, 20000) + [isa.addi(rd=T2, rs1=T2, imm=-1), isa.bne(rs1=T2, rs2=0, imm=-4)]
+          code += [isa.addi()] * 10000 + li(T1, base + i * 4)
+          code += [isa.lw(rd=T2, rs1=T1), isa.addi(rd=T2, rs1=T2, imm=1), isa.sw(rs1=T1, rs2=T2)]
+          programs.append(dev.upload_program({"brisc": assemble(code)}))
+        q = ComputeQueue()
+        for i in (0, 1, 0, 2, 1): q.exec(*programs[i], rect, 1)
+        q.signal(dev.kernel_signal.addr, 0)
+        dev.kernel_signal.wait(q.build(dev).submit())
+        self.assertEqual(struct.unpack("<3I", dev.read_l1(0, base, 12)), (2, 2, 1))
+      finally: dev.close()
+
   def test_program_install_limits(self):
     for card in _hw_cards():
       with self.subTest(card=card):

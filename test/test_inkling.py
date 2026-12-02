@@ -46,6 +46,22 @@ def quant_bfp4_image(w: np.ndarray, group: int = 8) -> tuple[np.ndarray, np.ndar
   return img.reshape(-1), deq_w, {"K": k, "N": n, "GROUP": group, "pitch": pitch, "format": "bfp4_b"}
 
 
+class TestInklingCodeSize(unittest.TestCase):
+  def test_fused_kernels_fit_one_code_bank(self):
+    from examples import inkling_prefill as pf
+    grid = (8, 9)
+    kernels = (bh.trace(ink.k_mix_fused, grid=grid),
+               bh.trace(ink.k_attn_mix_gate, grid=grid),
+               bh.trace(ink.k_mlp_mix_router, grid=grid),
+               bh.trace(pf.k_mix_p, grid=grid, panels=8),
+               bh.trace(pf.k_attn_mix_gate_p, grid=grid, panels=8),
+               bh.trace(pf.k_mlp_mix_router_p, grid=grid, panels=8))
+    for kernel in kernels:
+      with self.subTest(kernel=kernel.name):
+        images, layout = bh.compiler.compile_with_layout(kernel)
+        bh.fw.pack_kernel(images, ctrl_bytes=layout.ctrl_bytes)
+
+
 @unittest.skipUnless(os.environ.get("BH_HW") == "1", "set BH_HW=1 to run on Blackhole silicon")
 class TestInklingKernels(unittest.TestCase):
   @classmethod
@@ -163,6 +179,57 @@ class TestInklingKernels(unittest.TestCase):
       ref_n = rms_np(ref_o, gamma[q])
       np.testing.assert_allclose(got_o, ref_o, rtol=3e-3, atol=3e-3)
       np.testing.assert_allclose(got_n, ref_n, rtol=2e-2, atol=2e-2)
+
+  def test_prefill_mix_query_offset(self):
+    from examples import inkling_prefill as pf
+    rng, dev = np.random.default_rng(23), self.dev
+    panels, nq, q0 = 2, 3, 2
+    x, h = (rng.normal(size=(panels * 32, ink.D)).astype(np.float32) for _ in range(2))
+    queries = rng.normal(size=(q0 + nq, ink.D)).astype(np.float32)
+    shape = (q0 + nq, panels, ink.DT, 1024)
+    out, norm = dev.zeros(shape, dtypes.fp32), dev.zeros(shape, dtypes.bf16)
+    query_tiles = np.stack([ink.bcast_vec_to_tiles(v) for v in queries])
+    dev.compile(pf.k_mix_p, grid=(8, 9), panels=panels)(
+      nb=1, b0=0, nq=nq, q0=q0, flags=ink.MIX_OUT | ink.MIX_NORMED,
+      blocks=dev.array(ink.tilize_panels(h)), cur=dev.array(ink.tilize_panels(x)), queries=dev.array(query_tiles),
+      gamma=out, out=out, normed=norm).wait(5)
+    raw, normalized = out.numpy(), norm.numpy()
+    np.testing.assert_array_equal(raw[:q0], 0)
+    src = np.stack((rms_np(h), rms_np(x)))
+    for q in range(q0, q0 + nq):
+      logits = np.einsum("d,nrd->rn", queries[q], src) / math.sqrt(ink.D)
+      prob = np.exp(logits - logits.max(axis=1, keepdims=True))
+      expected = np.einsum("rn,nrd->rd", prob / prob.sum(axis=1, keepdims=True), src)
+      np.testing.assert_allclose(ink.untilize_panels(raw[q], panels, ink.DT), expected, rtol=3e-3, atol=3e-3)
+      np.testing.assert_allclose(ink.bf16_to_f32(ink.untilize_panels(normalized[q], panels, ink.DT)),
+                                 rms_np(expected), rtol=2e-2, atol=2e-2)
+
+  def test_fused_message_offsets(self):
+    from examples import inkling_prefill as pf
+    dev, rng = self.dev, np.random.default_rng(31)
+    panels, mi0 = 8, 2
+    msgs = rng.uniform(-1, 1, (mi0 + 3, panels * 32, ink.D)).astype(np.float32)
+    msg_tiles = np.stack([ink.tilize_panels(m) for m in msgs])
+    down = np.zeros((64, 2 * ink.D), np.float32)
+    down[0, 0] = 1
+    gain = np.zeros((ink.D, 64), np.float32)
+    gain[:, 0] = 0.5
+    gate = ink.pack_gate_c(down, np.zeros_like(gain), gain)
+    w = dev.array(np.stack([gate] * 3), dtypes.bf16)
+    gamma = dev.array(ink.bcast_vec_to_tiles(np.ones(ink.D, np.float32)))
+    for count, fn in ((1, ink.k_attn_mix_gate), (panels, pf.k_attn_mix_gate_p)):
+      shape = (count, ink.DT, 1024)
+      ones = dev.array(np.ones(shape, np.float32))
+      buf = dev.array(np.ascontiguousarray(msg_tiles[:, :count]))
+      out = dev.zeros((3, *shape), dtypes.bf16)
+      if count == 1: kern = dev.compile(fn, grid=(8, 9))
+      else: kern = dev.compile(fn, grid=(8, 9), panels=count)
+      kern(nb=1, b0=0, nq=1, mi0=mi0, blocks=ones, cur=ones, queries=gamma, gamma=gamma, msgs=buf,
+           msgn=dev.zeros(buf.shape, dtypes.bf16), gate_w=w, normed=out).wait(5)
+      for gate_idx, tiles in enumerate(out.numpy()):
+        expected = rms_np(1 + np.tanh(0.5) * msgs[mi0 + gate_idx, :count * 32])
+        got = ink.bf16_to_f32(ink.untilize_panels(tiles, count, ink.DT))
+        np.testing.assert_allclose(got, expected, rtol=0.012, atol=0.004)
 
   def test_message_gate(self):
     dev = self.dev

@@ -73,31 +73,48 @@ def _push_runtime_tt(a: RvAsm, reg: int):
   """Push a dynamically constructed (unrotated) Tensix word in `reg` to INSTRN_BUF (1 insn via GP_MMIO)."""
   a.sw_abs(fw.INSTRN_BUF, reg, T2)
 
-def _stream_l1_addr(a: RvAsm, addr_r: int, cfg_word: int, gpr: int, wait_cond: isa.Wait):
-  """Write (l1_addr >> 4) - 1 into a Config register through the Tensix stream (zero RISC stall)."""
-  a.emit(isa.srli(rd=addr_r, rs1=addr_r, shamt=4))
-  a.emit(isa.addi(rd=addr_r, rs1=addr_r, imm=-1))
+def _runtime_dma_addr(a: RvAsm, gpr: int):
+  """Encode the byte address in T0 as two SETDMAREG instructions."""
+  a.emit(isa.srli(rd=T0, rs1=T0, shamt=4))
+  a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
   # Low 16 bits -> SETDMAREG(half_reg=2*gpr)
-  a.li(T1, 0xFFFF); a.emit(isa.and_(rd=T1, rs1=addr_r, rs2=T1))
-  a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
+  a.emit(isa.slli(rd=T1, rs1=T0, shamt=16))
+  a.emit(isa.srli(rd=T1, rs1=T1, shamt=8))
   a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr)))
   a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
   _push_runtime_tt(a, T1)
   # High 16 bits -> SETDMAREG(half_reg=2*gpr+1)
-  a.emit(isa.srli(rd=T1, rs1=addr_r, shamt=16))
+  a.emit(isa.srli(rd=T1, rs1=T0, shamt=16))
   a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
   a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr + 1)))
   a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
   _push_runtime_tt(a, T1)
-  a.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.THCON | wait_cond))
-  a.tt(isa.WRCFG(gpr=gpr, wide=0, word=cfg_word))
-  a.tt(isa.NOP()); a.tt(isa.NOP())
+
+def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod: bool,
+              cfg_word: int, gpr: int, wait_cond: isa.Wait, name: str, issue):
+  """Share the address commit and tile operation for all transfers with the same hardware encoding."""
+  static = isinstance(off, int) and (l1.depth == 1 or l1.name not in layout.cb_addr)
+  if static:
+    addr = ((layout.l1_addr[l1.name] + off) >> 4) - 1
+    a.tt(isa.SETDMAREG(half_reg=2 * gpr, imm=addr & 0xFFFF))
+    a.tt(isa.SETDMAREG(half_reg=2 * gpr + 1, imm=(addr >> 16) & 0xFFFF))
+  else:
+    _l1_slot_addr(a, l1, off, layout, is_prod)
+
+  def transfer(asm):
+    if not static: _runtime_dma_addr(asm, gpr)
+    asm.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.THCON | wait_cond))
+    asm.tt(isa.WRCFG(gpr=gpr, wide=0, word=cfg_word))
+    asm.tt(isa.NOP()); asm.tt(isa.NOP())
+    issue(asm)
+  a.call(a.require_helper(f"{name}_{int(static)}", transfer))
 
 def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> int:
   """Compute L1 address into T0, including ring-buffer slot offset when depth > 1."""
   a.addr_reg(layout.l1_addr[l1.name], off, T0)
   if l1.depth > 1 and l1.name in layout.cb_addr:
-    a.lw_abs(T1, layout.cb_addr[l1.name] + (0 if is_prod else 16), T2)
+    coff = 0 if is_prod else layout.cb_cons_offset(l1.name, "trisc0")
+    a.lw_abs(T1, layout.cb_addr[l1.name] + coff, T2)
     if l1.depth & (l1.depth - 1) == 0:
       a.emit(isa.andi(rd=T1, rs1=T1, imm=l1.depth - 1))
     else:
@@ -203,15 +220,17 @@ class UnpackEmitter:
     if unit == 0:
       self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
 
-    addr_r = _l1_slot_addr(a, op.l1, op.off, self.layout, is_prod=False)
-    _stream_l1_addr(a, addr_r, u.base_addr[0].word, gpr=4 + unit, wait_cond=isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0)
-    sel = 1 << unit
-    a.tt(isa.SETADCXX(counters=sel, x_end=x - 1, x_start=0))
-    a.tt(isa.SETADCZW(counters=sel, mask=0xF))
-    a.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
     step = 0x11 if (bfp or to_dst) else 0
-    for j in range(faces):
-      a.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
+    def unpack(asm):
+      sel = 1 << unit
+      asm.tt(isa.SETADCXX(counters=sel, x_end=x - 1, x_start=0))
+      asm.tt(isa.SETADCZW(counters=sel, mask=0xF))
+      asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
+      for j in range(faces):
+        asm.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
+    _transfer(a, op.l1, op.off, self.layout, is_prod=False, cfg_word=u.base_addr[0].word, gpr=4 + unit,
+              wait_cond=isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0,
+              name=f"unpack_{unit}_{x}_{faces}_{step}_{int(to_dst)}", issue=unpack)
 
 # ---- TRISC1: FPU ----
 
@@ -374,6 +393,13 @@ class PackEmitter:
   def __init__(self, layout: Layout):
     self.layout = layout
     self.st = StateTracker()
+    # Only the pack emitter writes TRISC2 MOP configuration.
+    self.fixed_mop: int | None = None
+
+  @staticmethod
+  def pacr_count(op: ir.Store) -> int:
+    datums = op.datums if isinstance(op.datums, int) else op.n * 128
+    return max(1, (datums + 63) // 64)
 
   def _ensure_pacr_mop(self, a: RvAsm, n_pacr: int):
     """Load TRISC2 MOP template 1 once per n_pacr (2x faster than inline PACRs: 34 vs 67.6 cyc/tile)."""
@@ -388,40 +414,76 @@ class PackEmitter:
       a.li(T1, w); a.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * i))
     a.emit(isa.fence())
 
-  def emit(self, a: RvAsm, op):
-    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
-    assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
+  def init_mop(self, a: RvAsm):
+    if self.fixed_mop is not None: self._ensure_pacr_mop(a, self.fixed_mop)
+
+  @staticmethod
+  def _store_cfg(op: ir.Store):
     p, c = cfg.PACK, cfg.PACK.ctx[0]
     n_datums = op.datums if isinstance(op.datums, int) else op.n * 128
     bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
-    self.st.set_cfg(a,
-      c.disable_zero_compress(1), c.out_fmt(FMT_MAP[op.fmt]), c.in_fmt(cfg.DataFormat.FLOAT32),
-      p.read_32b(1), p.lf8_e4m3(int(op.fmt is dtypes.e4m3)),
-      p.y_stride(16 * 4), p.z_stride(256 * 4), p.w_stride(1024 * 4),
-      c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16),
-      c.exp_section_size((n_datums + 255) // 256 if bfp else 0),
-      c.l1_acc(int(op.acc)), c.disable_pack_zero_flags(int(op.acc)),
-      p.edge_mask[0](0xFFFF),
-      pre_stall=(isa.Stall.CFG, isa.Wait.PACK0),
-    )
+    exp_sz = (n_datums + 255) // 256 if bfp else 0
+    inv_cfg = [
+      c.disable_zero_compress(1), c.in_fmt(cfg.DataFormat.FLOAT32),
+      p.read_32b(1), p.y_stride(16 * 4), p.z_stride(256 * 4), p.w_stride(1024 * 4),
+      c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16), p.edge_mask[0](0xFFFF),
+    ]
+    var_cfg = [
+      c.out_fmt(FMT_MAP[op.fmt]), p.lf8_e4m3(int(op.fmt is dtypes.e4m3)),
+      c.exp_section_size(exp_sz), c.l1_acc(int(op.acc)), c.disable_pack_zero_flags(int(op.acc)),
+    ]
     m = cfg.PACK_ADDR_MOD
-    self.st.set_thd(a,
-      m[0].ysrc_incr(4), m[0].ydst_incr(4),
-      m[1].ysrc_clear(1), m[1].ydst_clear(1), m[1].zsrc_clear(1),
-    )
+    thd = [m[0].ysrc_incr(4), m[0].ydst_incr(4), m[1].ysrc_clear(1), m[1].ydst_clear(1), m[1].zsrc_clear(1)]
+    return inv_cfg, var_cfg, thd, (op.fmt, op.acc, exp_sz)
+
+  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
+    """Hoist loop-invariant PACK config, addr mods, and MOP template before loop entry."""
+    stores: list[ir.Store] = []
+    def scan(seq: list):
+      for op in seq:
+        if isinstance(op, ir.Store): stores.append(op)
+        elif isinstance(op, ir.Loop): scan(op.body)
+        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
+    scan(loop.body)
+    keep_cfg: dict[cfg.Field, int] = {}
+    keep_thd: dict[cfg.Field, int] = {}
+    keep_mop = self.fixed_mop
+    if stores:
+      inv_cfg, var_cfg, thd, sig0 = self._store_cfg(stores[0])
+      all_same = all(self._store_cfg(st)[3] == sig0 for st in stores[1:])
+      hoist_cfg = inv_cfg + var_cfg if all_same else inv_cfg
+      self.st.set_cfg(a, *hoist_cfg, pre_stall=(isa.Stall.CFG, isa.Wait.PACK0))
+      for s in hoist_cfg: keep_cfg[s.field] = s.value
+      self.st.set_thd(a, *thd)
+      for s in thd: keep_thd[s.field] = s.value
+      if keep_mop is None:
+        mops = {self.pacr_count(st) for st in stores} - {1}
+        if len(mops) == 1:
+          keep_mop = next(iter(mops))
+          self._ensure_pacr_mop(a, keep_mop)
+    self.st.invalidate()
+    self.st.cfg.update(keep_cfg)
+    self.st.thd.update(keep_thd)
+    if keep_mop is not None: self.st.misc["mop_n"] = keep_mop
+
+  def emit(self, a: RvAsm, op):
+    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
+    c = cfg.PACK.ctx[0]
+    inv_cfg, var_cfg, thd, _ = self._store_cfg(op)
+    self.st.set_cfg(a, *inv_cfg, *var_cfg, pre_stall=(isa.Stall.CFG, isa.Wait.PACK0))
+    self.st.set_thd(a, *thd)
 
     dst_row = self.layout.dst_base[op.src.name] * 8
     a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=3, value=dst_row // 64))
     a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=1, value=dst_row % 64))
-    addr_r = _l1_slot_addr(a, op.l1, op.off, self.layout, is_prod=True)
-    _stream_l1_addr(a, addr_r, c.l1_dest_addr.word, gpr=6, wait_cond=isa.Wait.PACK0)
-    a.tt(isa.SETADCXX(counters=isa.Adc.PACK, x_end=15, x_start=0))
-    a.tt(isa.SETADCXY(counters=isa.Adc.PACK, mask=0x9))  # clear ch0_x, ch1_x, ch1_y (keep ch0_y = dst_row % 64)
-    a.tt(isa.SETADCZW(counters=isa.Adc.PACK, mask=0x5))
-    a.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.PACK0))
-    n_pacr = max(1, (n_datums + 63) // 64)
-    if n_pacr >= 2:
-      self._ensure_pacr_mop(a, n_pacr)
-      a.tt(isa.MOP(template=1))
-    else:
-      a.tt(isa.PACR(addr_mod=1, last=1))
+    n_pacr = self.pacr_count(op)
+    if n_pacr >= 2 and self.fixed_mop != n_pacr: self._ensure_pacr_mop(a, n_pacr)
+    def pack(asm):
+      asm.tt(isa.SETADCXX(counters=isa.Adc.PACK, x_end=15, x_start=0))
+      asm.tt(isa.SETADCXY(counters=isa.Adc.PACK, mask=0x9))
+      asm.tt(isa.SETADCZW(counters=isa.Adc.PACK, mask=0x5))
+      asm.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.PACK0))
+      asm.tt(isa.MOP(template=1) if n_pacr >= 2 else isa.PACR(addr_mod=1, last=1))
+    _transfer(a, op.l1, op.off, self.layout, is_prod=True, cfg_word=c.l1_dest_addr.word, gpr=6,
+              wait_cond=isa.Wait.PACK0, name=f"pack_{int(n_pacr >= 2)}", issue=pack)

@@ -226,11 +226,12 @@ def _collect_nonneg(ops: list) -> set[int]:
   scan(ops)
   return nn
 
-def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> tuple[int, int]:
+def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool,
+                    role: ir.Role | None = None) -> tuple[int, int]:
   """Resolve L1 scalar load/store address (base_reg, imm12), including CB ring offset when depth > 1."""
   if buf.depth > 1 and buf.name in layout.cb_addr:
     a.addr_reg(layout.l1_addr[buf.name], off, T0)
-    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else 16), T2)
+    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else layout.cb_cons_offset(buf.name, role)), T2)
     if buf.depth & (buf.depth - 1) == 0:
       a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
     else:
@@ -304,12 +305,12 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SLd):
         is_prod = role is not None and layout.cb_prod_role.get(op.buf.name) == role
-        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod)
+        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod, role=role)
         rd = a.dst_reg(op.dst.id, T2)
         a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=rd, rs1=b, imm=imm))
         a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SSt):
-        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=True)
+        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=True, role=role)
         v = a.reg(op.val, T1)
         a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=b, rs2=v, imm=imm))
       elif isinstance(op, ir.Loop):
@@ -432,17 +433,18 @@ def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
     a.emit(isa.fence())
 
 def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
-  """Monotonic L1 ring counter handoff: prod at cb_addr+0, cons at cb_addr+16 (1-insn lw/sw via GP_L1)."""
+  """Monotonic L1 ring counter handoff: prod at cb_addr+0, cons[i] at cb_addr+16*(1+i) (1-insn lw/sw via GP_L1)."""
   addr = layout.cb_addr[op.buf.name]
   if op.kind == "reserve":
-    l_spin = a.new_label("cb_res")
-    a.label(l_spin)
-    a.emit(isa.fence())
-    a.lw_abs(T1, addr, T0)             # prod
-    a.lw_abs(T2, addr + 16, T0)        # cons
-    a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
-    a.li(T2, op.buf.depth)
-    a.branch(isa.bge, T1, T2, l_spin)
+    for coff in layout.cb_cons_offsets(op.buf.name):
+      l_spin = a.new_label("cb_res")
+      a.label(l_spin)
+      a.emit(isa.fence())
+      a.lw_abs(T1, addr, T0)             # prod
+      a.lw_abs(T2, addr + coff, T0)      # cons[i]
+      a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
+      a.li(T2, op.buf.depth)
+      a.branch(isa.bge, T1, T2, l_spin)
   elif op.kind == "push":
     a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)
@@ -450,16 +452,18 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
     a.sw_abs(addr, T1, T0)
     a.emit(isa.fence())
   elif op.kind == "wait":
+    coff = layout.cb_cons_offset(op.buf.name, op.role)
     l_spin = a.new_label("cb_wait")
     a.label(l_spin)
     a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)             # prod
-    a.lw_abs(T2, addr + 16, T0)        # cons
+    a.lw_abs(T2, addr + coff, T0)      # cons[role]
     a.branch(isa.beq, T1, T2, l_spin)
     a.emit(isa.fence())
   elif op.kind == "pop":
+    coff = layout.cb_cons_offset(op.buf.name, op.role)
     a.emit(isa.fence())
-    a.lw_abs(T1, addr + 16, T0)
+    a.lw_abs(T1, addr + coff, T0)
     a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
-    a.sw_abs(addr + 16, T1, T0)
+    a.sw_abs(addr + coff, T1, T0)
     a.emit(isa.fence())

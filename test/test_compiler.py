@@ -154,6 +154,50 @@ class TestCompiler(unittest.TestCase):
     b = k_bad_tid.l1(64, grid=True)
     k_bad_tid.dma_rd(b, p, 64, tid=3)
     with self.assertRaises(ValueError): split_kernel(k_bad_tid)
+    # Inverted mcast rect rejected statically
+    k_inv = Kernel("inv_mcast")
+    buf, flag = k_inv.l1(64, grid=True), k_inv.sflag(grid=True)
+    k_inv.dma_mcast(buf, buf, Rect(3, 0, 1, 0), 64, flag, 1)
+    k_inv.wait(flag, 1, role="brisc")
+    with self.assertRaises(ValueError): split_kernel(k_inv)
+    # NoC1 multicast drained on NCRISC is accepted statically
+    k_n1 = Kernel("noc1_mcast")
+    buf, flag = k_n1.l1(64, grid=True), k_n1.sflag(grid=True)
+    k_n1.dma_mcast(buf, buf, Rect(0, 0, 7, 1), 64, flag, 1, noc=1)
+    k_n1.wait(flag, 1, role="ncrisc")
+    self.assertIn("ncrisc", compile_kernel(k_n1))
+    # Imbalanced SrcReg keep_a=True (leaked SrcA bank) is rejected statically
+    def bad_keep_a(x: DRAM[dtypes.bf16], w: DRAM[dtypes.bf16], out: DRAM[dtypes.fp32]):
+      lx, lw, lo = bh.l1(2048), bh.l1(2048), bh.l1(4096)
+      bh.dma_read(lx, x, 2048); bh.dma_read(lw, w, 2048)
+      acc = bh.zeros(8)
+      bh.mvmul_tile(acc, b=(lx, 0, dtypes.bf16), a=(lw, 0, dtypes.bf16), keep_a=True)
+      bh.store(lo, acc, dtypes.fp32); bh.dma_write(out, lo, 4096)
+    with self.assertRaises(ValueError): split_kernel(bh.trace(bad_keep_a, grid=(1,)))
+
+  def test_multi_consumer_cb_dma_batch_and_packer_hoist(self):
+    def multi_cons(a: DRAM, b: DRAM, out_mid: DRAM, out_fin: DRAM):
+      la, lb = bh.l1(4096, depth=2), bh.l1(4096, depth=2)
+      lmid, lfin = bh.l1(4096, depth=2), bh.l1(4096, depth=2)
+      with bh.loop(0, 4) as t:
+        with bh.dma_batch():
+          bh.dma_read(la, a, 4096, ext_off=t * 4096)
+          bh.dma_read(lb, b, 4096, ext_off=t * 4096)
+        bh.store(lmid, bh.load(la, dtypes.fp32, faces=8) + bh.load(lb, dtypes.fp32, faces=8), dtypes.fp32)
+        bh.dma_write(out_mid, lmid, 4096, ext_off=t * 4096, noc=0)
+        bh.store(lfin, bh.load(lmid, dtypes.fp32, faces=8) * 3.0, dtypes.fp32)
+        bh.dma_write(out_fin, lfin, 4096, ext_off=t * 4096, noc=1)
+
+    k = bh.trace(multi_cons, grid=(1,))
+    sp = split_kernel(k)
+    self.assertEqual(sp.layout.cb_cons_roles["l1_2"], ("brisc", "trisc0"))
+    self.assertEqual(sp.layout.cb_cons_offsets("l1_2"), (16, 32))
+    self.assertEqual(sp.layout.cb_cons_offset("l1_2", "brisc"), 16)
+    self.assertEqual(sp.layout.cb_cons_offset("l1_2", "trisc0"), 32)
+    imgs = compile_kernel(k)
+    self.assertEqual(set(imgs.keys()), set(ir.ROLES))
+    # Packer config hoisted outside the loop -> compact TRISC2 binary
+    self.assertLess(len(imgs["trisc2"]), 768)
 
   def test_scalar_rv32_compile_and_pack(self):
     def scalar_sum(n: U32):
@@ -478,6 +522,26 @@ class TestCompilerHardware(unittest.TestCase):
       np.testing.assert_allclose(untilize32(o_4.numpy()), af @ w4_deq, rtol=5e-2, atol=5e-2)
     finally: dev.close()
 
+  def test_hw_relative_shift(self):
+    def skew(cur: DRAM, prev: DRAM, out: DRAM):
+      a, b, c = (bh.l1(4096) for _ in range(3))
+      bh.dma_read(a, cur, 4096)
+      bh.dma_read(b, prev, 4096)
+      bh.store(c, bh.relative_shift(bh.load(a, dtypes.fp32, faces=8), bh.load(b, dtypes.fp32, faces=8)), dtypes.fp32)
+      bh.dma_write(out, c, 4096)
+
+    def pack(x): return x.reshape(2, 16, 2, 16).transpose(0, 2, 1, 3).reshape(1024)
+    rows, cols = np.indices((32, 32))
+    cur = (32 * rows + cols + 1).astype(np.float32)
+    prev = -cur
+    expected = np.where(cols <= rows, cur[rows, (cols - rows) % 32], prev[rows, (cols - rows) % 32])
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      out = dev.zeros(1024, dtypes.fp32)
+      dev.compile(skew, grid=(1,))(cur=dev.array(pack(cur)), prev=dev.array(pack(prev)), out=out).wait(5)
+      np.testing.assert_array_equal(out.numpy(), pack(expected))
+    finally: dev.close()
+
   def test_hw_tile_reduce_sval_mask_and_activations(self):
     """32x32 tile_sum, tile_max, face_sum, runtime SVal broadcast, causal & non-causal col_mask, sigmoid/tanh."""
     def tilize32(x: np.ndarray) -> np.ndarray:
@@ -528,6 +592,90 @@ class TestCompilerHardware(unittest.TestCase):
       np.testing.assert_allclose(untilize32(outs[4].numpy()), ref_cmask, rtol=1e-5, atol=1e-5)
       ref_act = np.tanh(xf * 0.25) * 4.0 * (1.0 / (1.0 + np.exp(-xf)))
       np.testing.assert_allclose(untilize32(outs[5].numpy()), ref_act, rtol=5e-3, atol=5e-3)
+    finally: dev.close()
+
+  def test_hw_multi_consumer_cb_and_dma_batch(self):
+    """Multi-consumer depth=2 CB (TRISC2 -> BRISC + TRISC0) and bh.dma_batch() with zero grid=True or manual sflags."""
+    def multi_cons(a: DRAM, b: DRAM, out_mid: DRAM, out_fin: DRAM):
+      la, lb = bh.l1(4096, depth=2), bh.l1(4096, depth=2)
+      lmid, lfin = bh.l1(4096, depth=2), bh.l1(4096, depth=2)
+      with bh.loop(0, 4) as t:
+        with bh.dma_batch():
+          bh.dma_read(la, a, 4096, ext_off=t * 4096)
+          bh.dma_read(lb, b, 4096, ext_off=t * 4096)
+        bh.store(lmid, bh.load(la, dtypes.fp32, faces=8) + bh.load(lb, dtypes.fp32, faces=8), dtypes.fp32)
+        bh.dma_write(out_mid, lmid, 4096, ext_off=t * 4096, noc=0)
+        bh.store(lfin, bh.load(lmid, dtypes.fp32, faces=8) * 3.0, dtypes.fp32)
+        bh.dma_write(out_fin, lfin, 4096, ext_off=t * 4096, noc=1)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(multi_cons, grid=(1,))
+      rng = np.random.default_rng(123)
+      a_np = rng.uniform(-2.0, 2.0, 4 * 1024).astype(np.float32)
+      b_np = rng.uniform(-2.0, 2.0, 4 * 1024).astype(np.float32)
+      ba, bb = dev.array(a_np), dev.array(b_np)
+      om, of = dev.zeros(4 * 1024, dtypes.fp32), dev.zeros(4 * 1024, dtypes.fp32)
+      kern(a=ba, b=bb, out_mid=om, out_fin=of).wait(5)
+      np.testing.assert_allclose(om.numpy(), a_np + b_np, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(of.numpy(), (a_np + b_np) * 3.0, rtol=1e-5, atol=1e-5)
+    finally: dev.close()
+
+  def test_hw_auto_split_mcast_across_dram_gap(self):
+    """Single dma_mcast across logical x=0..7 auto-splits around physical DRAM columns 8..9."""
+    def gap_mcast(src: DRAM, out: DRAM):
+      buf, lo = bh.l1(4096, grid=True), bh.l1(4096)
+      sf = bh.sflag(grid=True)
+      with bh.if_(bh.core.x.eq(0) & bh.core.y.eq(0)):
+        bh.dma_read(buf, src, 4096)
+        bh.dma_mcast(buf, buf, Rect(0, 0, 7, 1), 4096, sf, 1, noc=0, include_self=True)
+      bh.wait(sf, 1)
+      bh.store(lo, bh.load(buf, dtypes.fp32, faces=8) + 1.0, dtypes.fp32)
+      bh.dma_write(out, lo, 4096, ext_off=(bh.core.x * 2 + bh.core.y) * 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      kern = dev.compile(gap_mcast, grid=(8, 2))
+      x_np = np.arange(1024, dtype=np.float32) * 0.25
+      bx, bo = dev.array(x_np), dev.zeros((16, 1024), dtypes.fp32)
+      kern(src=bx, out=bo).wait(5)
+      got = bo.numpy()
+      for i in range(16):
+        np.testing.assert_allclose(got[i], x_np + 1.0, rtol=1e-5, atol=1e-5)
+    finally: dev.close()
+
+  def test_hw_dma_batch_writes_and_grid_bcast(self):
+    """Batched async dma_write(noc=0) with auto-CB pop + mcast_all + 2-leader grid_bcast across irregular 138-core grid."""
+    def batch_wr_bcast(src: DRAM, bias: DRAM, out: DRAM, *, workers: int):
+      lbias = bh.l1(4096, grid=True)
+      lx = bh.l1(2 * 4096, grid=True)
+      lo = bh.l1(4096)
+      with bh.if_(bh.core.id.eq(0)):
+        bh.dma_read(lbias, bias, 4096)
+      bh.mcast_all(lbias, 4096, workers=workers, rows=10)
+      xb = bh.grid_bcast(lx, 2, 4096, lambda g, b, o, t: bh.dma_read(b, src, 4096, l1_off=o, ext_off=g * 4096, tid=t),
+                         workers=workers, rows=10, depth=2)
+      xb.wait(0)
+      xb.wait(1)
+      v = bh.load(lx, dtypes.fp32, faces=8, off=0) + bh.load(lx, dtypes.fp32, faces=8, off=4096) + bh.load(lbias, dtypes.fp32, faces=8)
+      bh.store(lo, v, dtypes.fp32)
+      with bh.dma_batch(noc=0):
+        with bh.loop(0, 4) as c:
+          bh.dma_write(out, lo, 1024, l1_off=c * 1024, ext_off=bh.core.id * 4096 + c * 1024, noc=0)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    try:
+      w = len(dev.workers)
+      kern = dev.compile(batch_wr_bcast, grid=(w,), workers=w)
+      rng = np.random.default_rng(13)
+      x_np = rng.uniform(-1.0, 1.0, (2, 1024)).astype(np.float32)
+      b_np = rng.uniform(-1.0, 1.0, 1024).astype(np.float32)
+      bo = dev.zeros((w, 1024), dtypes.fp32)
+      kern(src=dev.array(x_np), bias=dev.array(b_np), out=bo).wait(5)
+      want = x_np[0] + x_np[1] + b_np
+      got = bo.numpy()
+      for i in (0, 69, 70, w - 1):
+        np.testing.assert_allclose(got[i], want, rtol=1e-5, atol=1e-5, err_msg=f"core {i}")
     finally: dev.close()
 
 

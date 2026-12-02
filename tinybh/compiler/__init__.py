@@ -7,6 +7,14 @@ from .split import SplitProgram, dump_split, split_kernel
 def _noc_clobbers(op) -> tuple[int, ...]:
   return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.SyncAdd, ir.L1Copy, ir.L1Zero)) else ()
 
+def _leaves(ops):
+  for op in ops:
+    if isinstance(op, ir.Loop): yield from _leaves(op.body)
+    elif isinstance(op, ir.If):
+      yield from _leaves(op.then_body)
+      yield from _leaves(op.else_body)
+    else: yield op
+
 def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
   sp = split_kernel(k)
@@ -39,6 +47,7 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   if sp.streams["trisc0"]:
     upk = tensix.UnpackEmitter(lay)
     images["trisc0"] = rv.emit_role(sp.streams["trisc0"], lay, upk.emit, mmio_base=fw.INSTRN_BUF,
+                                    clobbers=lambda op: (rv.RA,) if isinstance(op, ir.Load) else (),
                                     on_cf=upk.st.invalidate, on_loop=upk.hoist_loop, role="trisc0")
 
   # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
@@ -68,27 +77,31 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
         fpu.emit_prologue(a)
         fpu.st.misc.pop("mm_replay", None)
         ve.emit_tile_reduce(a, op)
+      elif isinstance(op, ir.VRelativeShift):
+        fpu.emit_prologue(a)
+        ve.emit_relative_shift(a, op)
       elif isinstance(op, ir.VColMask):
         fpu.emit_prologue(a)
         fpu.st.misc.pop("mm_replay", None)
         ve.emit_col_mask(a, op)
-      elif isinstance(op, ir.VColInsert):
+      elif isinstance(op, (ir.VColInsert, ir.VColBcast)):
         fpu.emit_prologue(a)
         fpu.st.misc.pop("mm_replay", None)
-        ve.emit_col_insert(a, op)
-      elif isinstance(op, ir.VColBcast):
-        fpu.emit_prologue(a)
-        fpu.st.misc.pop("mm_replay", None)
-        ve.emit_col_bcast(a, op)
+        ve.emit_column(a, op)
       else:
         fpu.emit(a, op)
+    uses_exp = any(isinstance(op, ir.VUnary) and op.op is ir.VecUnary.EXP for op in _leaves(sp.streams["trisc1"]))
     images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF,
-                                    on_cf=fpu.st.invalidate, on_loop=fpu.hoist_loop, role="trisc1")
+                                    prologue=ve.init_exp if uses_exp else None, on_cf=fpu.st.invalidate, on_loop=fpu.hoist_loop, role="trisc1")
 
   # TRISC2 (Packer)
   if sp.streams["trisc2"]:
     pk = tensix.PackEmitter(lay)
-    images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, mmio_base=fw.INSTRN_BUF, on_cf=pk.st.invalidate, role="trisc2")
+    counts = {pk.pacr_count(op) for op in _leaves(sp.streams["trisc2"]) if isinstance(op, ir.Store)} - {1}
+    if len(counts) == 1: pk.fixed_mop = counts.pop()
+    images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, prologue=pk.init_mop, mmio_base=fw.INSTRN_BUF,
+                                    clobbers=lambda op: (rv.RA,) if isinstance(op, ir.Store) else (),
+                                    on_cf=pk.st.invalidate, on_loop=pk.hoist_loop, role="trisc2")
 
   return images, lay
 
@@ -97,11 +110,8 @@ def compile(k: Kernel) -> dict[str, bytes]:
   return compile_with_layout(k)[0]
 
 def _uses_noc(ops: list) -> bool:
-  for op in ops:
-    if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or (isinstance(op, ir.SyncAdd) and op.remote is not None): return True
-    if isinstance(op, ir.Loop) and _uses_noc(op.body): return True
-    if isinstance(op, ir.If) and (_uses_noc(op.then_body) or _uses_noc(op.else_body)): return True
-  return False
+  return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or
+             (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
 
 __all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "dump_split", "ir", "isa", "noc", "rv", "sfpu", "sfpu_lat", "split",
            "split_kernel", "tensix"]

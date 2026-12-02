@@ -73,15 +73,15 @@ def _emit_worker_coord(a: RvAsm, x_val: ir.Scalar, y_val: ir.Scalar, dst_r: int)
   a.emit(isa.slli(rd=T1, rs1=T1, shamt=6))
   a.emit(isa.or_(rd=dst_r, rs1=dst_r, rs2=T1))
 
-def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_rd: bool):
-  """Shared per-role DMA loop subroutine. Args: N0=ext_lo, N1=ext_hi, N2=l1_addr, N3=nbytes, (async_rd: N4=tid)."""
+def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_op: bool):
+  """Shared per-role DMA loop subroutine. Args: N0=ext_lo, N1=ext_hi, N2=l1_addr, N3=nbytes, (async_op: N4=tid)."""
   tid = 2 if is_wr else 1
   cbuf = _cbuf(niu, WRITE_BUF if is_wr else READ_BUF)
-  cb = T2 if async_rd else N4
+  cb = T2 if async_op else N4
 
   a.li(cb, cbuf)
   _wait_idle(a, cb)
-  if async_rd: a.emit(isa.slli(rd=T0, rs1=N4, shamt=10))
+  if async_op: a.emit(isa.slli(rd=T0, rs1=N4, shamt=10))
   else: a.li(T0, tid << 10)
   a.emit(isa.sw(rs1=cb, rs2=T0, imm=PACKET_TAG))
 
@@ -151,19 +151,19 @@ def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_rd: bool):
   a.emit(isa.addi(rd=T1, rs1=N1, imm=0))
   a.li(N7, PCIE_COORD)
 
-  # Issue packet (cap in-flight reads to 4 via OUTSTANDING; 1-insn lw via GP_MMIO)
+  # Issue packet (cap in-flight ops to 16 via OUTSTANDING so all 8 DRAM banks stay saturated; 1-insn lw via GP_MMIO)
   a.label(l_send)
-  if not is_wr:
+  if not is_wr or async_op:
     l_cap = a.new_label("cap")
     a.label(l_cap)
-    if async_rd:
+    if async_op:
       a.li(T2, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=N4, shamt=2))
       a.emit(isa.add(rd=T2, rs1=T2, rs2=T0)); a.emit(isa.lw(rd=T0, rs1=T2, imm=0))
     else:
       a.lw_abs(T0, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4, T2)
-    a.emit(isa.sltiu(rd=T0, rs1=T0, imm=4))
+    a.emit(isa.sltiu(rd=T0, rs1=T0, imm=16))
     a.branch(isa.beq, T0, ZERO, l_cap)
-  if async_rd: a.li(cb, cbuf)
+  if async_op: a.li(cb, cbuf)
   _wait_idle(a, cb)
   if is_wr:
     a.emit(isa.sw(rs1=cb, rs2=N2, imm=TARG_LO))
@@ -185,9 +185,9 @@ def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_rd: bool):
   a.j(l_loop)
 
   a.label(l_done)
-  if async_rd: a.li(cb, cbuf)
+  if async_op: a.li(cb, cbuf)
   _wait_idle(a, cb)
-  if async_rd: return
+  if async_op: return
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + tid * 4)
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + tid * 4)
   a.emit(isa.fence())
@@ -195,7 +195,7 @@ def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_rd: bool):
 def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   """Lower DmaRd / DmaWr via a shared per-role RV32 subroutine (keeps code compact)."""
   is_wr = isinstance(op, ir.DmaWr)
-  atid = None if is_wr else op.tid   # async read: issue only, dma_wait(tid) completes it
+  atid = op.tid   # async op: issue only, dma_wait(tid) completes it
 
   # N0 = lo, N1 = hi (64-bit ext addr + ext_off), N2 = local L1 addr, N3 = bytes left
   a.emit(isa.lw(rd=N0, rs1=A0, imm=op.ext.offset))
@@ -208,7 +208,9 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   a.addr_reg(layout.l1_addr[op.l1.name], op.l1_off, N2)
   # Add ring slot offset when depth > 1: (counter % depth) * align64(nbytes)
   if op.l1.depth > 1 and op.l1.name in layout.cb_addr:
-    a.lw_abs(T1, layout.cb_addr[op.l1.name] + (16 if is_wr else 0), T0)
+    role: ir.Role = "brisc" if niu == 0 else "ncrisc"
+    coff = layout.cb_cons_offset(op.l1.name, role) if is_wr else 0
+    a.lw_abs(T1, layout.cb_addr[op.l1.name] + coff, T0)
     if op.l1.depth & (op.l1.depth - 1) == 0:
       a.emit(isa.andi(rd=T1, rs1=T1, imm=op.l1.depth - 1))
     else:
@@ -229,29 +231,43 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
       r_tid = a.reg(atid, N4)
       if r_tid != N4: a.emit(isa.addi(rd=N4, rs1=r_tid, imm=0))
 
-  hname = f"__dma_{'wr' if is_wr else ('rd_a' if atid is not None else 'rd')}_{niu}"
-  a.call(a.require_helper(hname, lambda asm, n=niu, w=is_wr, ar=(atid is not None): _emit_dma_helper(asm, n, w, ar)))
+  hname = f"__dma_{'wr' if is_wr else 'rd'}{'_a' if atid is not None else ''}_{niu}"
+  a.call(a.require_helper(hname, lambda asm, n=niu, w=is_wr, ao=(atid is not None): _emit_dma_helper(asm, n, w, ao)))
 
 def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
-  """Spin until every read issued with transaction id op.tid has landed in L1."""
+  """Spin until every async read/write issued with transaction id op.tid has completed."""
+  regs = (fw.NOC_OUTGOING, fw.NOC_OUTSTANDING) if op.wait_wr else (fw.NOC_OUTSTANDING,)
   if isinstance(op.tid, int):
-    _wait_zero(a, _noc_base(niu) + fw.NOC_OUTSTANDING + op.tid * 4)
+    for reg in regs:
+      _wait_zero(a, _noc_base(niu) + reg + op.tid * 4)
   else:
-    a.li(T1, _noc_base(niu) + fw.NOC_OUTSTANDING); a.emit(isa.slli(rd=T0, rs1=a.reg(op.tid, T0), shamt=2))
-    a.emit(isa.add(rd=T1, rs1=T1, rs2=T0))
-    l = a.new_label("nwt")
-    a.label(l)
-    a.emit(isa.lw(rd=T0, rs1=T1, imm=0))
-    a.branch(isa.bne, T0, ZERO, l)
+    for reg in regs:
+      a.li(T1, _noc_base(niu) + reg); a.emit(isa.slli(rd=T0, rs1=a.reg(op.tid, T0), shamt=2))
+      a.emit(isa.add(rd=T1, rs1=T1, rs2=T0))
+      l = a.new_label("nwt")
+      a.label(l)
+      a.emit(isa.lw(rd=T0, rs1=T1, imm=0))
+      a.branch(isa.bne, T0, ZERO, l)
   a.emit(isa.fence())
 
 MCAST_STAGES = 8
 
+def _mcast_rects(rect: ir.Rect) -> list[ir.Rect]:
+  """Split static worker rects crossing Blackhole's physical DRAM/ETH columns between logical x=6 and x=7."""
+  if isinstance(rect.x0, int) and isinstance(rect.x1, int) and rect.x0 <= 6 < rect.x1:
+    return [ir.Rect(rect.x0, rect.y0, 6, rect.y1), ir.Rect(7, rect.y0, rect.x1, rect.y1)]
+  return [rect]
+
 def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
-  """Two-step ordered VC4 multicast: payload, then 1-word arrival flag on the exact same rect & VC4."""
+  """Two-step ordered VC4 multicast: payload, then 1-word arrival flag on the exact same rect & VC4.
+  Automatically splits static rects spanning the physical DRAM column gap (logical x=6 -> x=7)."""
+  for rect in _mcast_rects(op.rect):
+    _emit_mcast_rect(a, op, rect, layout, niu)
+
+def _emit_mcast_rect(a: RvAsm, op: ir.DmaMcast, rect: ir.Rect, layout: Layout, niu: int):
   a.li(N4, _cbuf(niu, MCAST_BUF))
   # packed rect = start<<12 | end; NoC1 runs the opposite direction, so its multicast starts at the far corner
-  lo_c, hi_c = ((op.rect.x0, op.rect.y0), (op.rect.x1, op.rect.y1))[::(-1 if niu == 1 else 1)]
+  lo_c, hi_c = ((rect.x0, rect.y0), (rect.x1, rect.y1))[::(-1 if niu == 1 else 1)]
   _emit_worker_coord(a, *lo_c, N0)
   _emit_worker_coord(a, *hi_c, N1)
   a.emit(isa.slli(rd=N0, rs1=N0, shamt=12)); a.emit(isa.or_(rd=N0, rs1=N0, rs2=N1))
@@ -319,7 +335,8 @@ def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
   """Lower DmaPut (acked unicast worker-to-worker L1 write) via shared per-role subroutine."""
   a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, N0)
   if op.l1_src.depth > 1 and op.l1_src.name in layout.cb_addr:
-    a.lw_abs(T1, layout.cb_addr[op.l1_src.name] + 16, T0)
+    role: ir.Role = "brisc" if niu == 0 else "ncrisc"
+    a.lw_abs(T1, layout.cb_addr[op.l1_src.name] + layout.cb_cons_offset(op.l1_src.name, role), T0)
     if op.l1_src.depth & (op.l1_src.depth - 1) == 0:
       a.emit(isa.andi(rd=T1, rs1=T1, imm=op.l1_src.depth - 1))
     else:
@@ -361,11 +378,13 @@ def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
   _wait_idle(a, N4)
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
 
-def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool, dst_reg: int):
+def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool, dst_reg: int,
+                    role: ir.Role | None = None):
   """Compute exact L1 byte address (including CB ring slot offset when depth > 1) into `dst_reg` (N0/N1)."""
   a.addr_reg(layout.l1_addr[buf.name], off, dst_reg)
   if buf.depth > 1 and buf.name in layout.cb_addr:
-    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else 16), T0)
+    coff = 0 if is_prod else layout.cb_cons_offset(buf.name, role)
+    a.lw_abs(T1, layout.cb_addr[buf.name] + coff, T0)
     if buf.depth & (buf.depth - 1) == 0:
       a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
     else:
@@ -399,8 +418,8 @@ def _emit_l1_copy_body(a: RvAsm, nbytes: int, stride: int, count: int):
 
 def emit_l1_copy(a: RvAsm, op: ir.L1Copy, layout: Layout):
   """Lower L1Copy via a compact shared 4-wide pipelined helper (resolves base+CB once!)."""
-  _resolve_l1_ptr(a, op.src, op.src_off, layout, False, N0)
-  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1)
+  _resolve_l1_ptr(a, op.src, op.src_off, layout, False, N0, role=op.role)
+  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1, role=op.role)
   hname = f"__l1cp_{op.nbytes}_{op.stride}_{op.count}"
   a.call(a.require_helper(hname, lambda asm, nb=op.nbytes, st=op.stride, cn=op.count: _emit_l1_copy_body(asm, nb, st, cn)))
 
@@ -416,6 +435,6 @@ def _emit_l1_zero_body(a: RvAsm, nbytes: int, stride: int, count: int):
 
 def emit_l1_zero(a: RvAsm, op: ir.L1Zero, layout: Layout):
   """Lower L1Zero via a compact shared helper (resolves base+CB once!)."""
-  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1)
+  _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1, role=op.role)
   hname = f"__l1zr_{op.nbytes}_{op.stride}_{op.count}"
   a.call(a.require_helper(hname, lambda asm, nb=op.nbytes, st=op.stride, cn=op.count: _emit_l1_zero_body(asm, nb, st, cn)))

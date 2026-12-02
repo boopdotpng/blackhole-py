@@ -9,8 +9,7 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
         "j cp_main\n");
 
-#define PROG_CACHE_MAX   128u
-#define CODE_ARENA_BYTES (2u * CODE_SLOT_BYTES)
+#define ENTRIES_PER_BANK 64u
 
 typedef struct {
   u32 key, ctrl, nrects;
@@ -19,7 +18,7 @@ typedef struct {
 } ProgCacheEntry;
 
 static u32 global_seq, columns, pending_completions, slot_parity;
-static u32 arena_used, cache_n;
+static u32 used[2], cache_n[2], fill_bank, running_bank;
 static u32 prof_lo, prof_hi, prof_idx;
 
 static void drain(void) {
@@ -62,13 +61,24 @@ static void write_prof_record(u32 w0, u32 w1, u32 w2, u32 w3) {
   noc_write(0, alo, ahi, stage, 16);
 }
 
-static ProgCacheEntry *cache_find(u32 key, const u32 *rects, u32 nrects) {
-  ProgCacheEntry *tbl = (ProgCacheEntry *)CP_PROG_CACHE;
-  for (u32 i = 0; i < cache_n; i++) {
-    if (tbl[i].key != key || tbl[i].nrects != nrects) continue;
-    u32 ok = 1;
-    for (u32 r = 0; r < nrects; r++) if (tbl[i].rects[r] != rects[r]) { ok = 0; break; }
-    if (ok) return &tbl[i];
+static ProgCacheEntry *cache_bank(u32 bank) {
+  return (ProgCacheEntry *)CP_PROG_CACHE + bank * ENTRIES_PER_BANK;
+}
+
+_Static_assert(2 * ENTRIES_PER_BANK * sizeof(ProgCacheEntry) <= CP_CMDBUF_STAGE - CP_PROG_CACHE, "code directory overlaps command staging");
+
+static ProgCacheEntry *cache_find(u32 key, const u32 *rects, u32 nrects, u32 *bank_out) {
+  for (u32 bank = 0; bank < 2; bank++) {
+    ProgCacheEntry *tbl = cache_bank(bank);
+    for (u32 i = 0; i < cache_n[bank]; i++) {
+      if (tbl[i].key != key || tbl[i].nrects != nrects) continue;
+      u32 r = 0;
+      while (r < nrects && tbl[i].rects[r] == rects[r]) r++;
+      if (r == nrects) {
+        *bank_out = bank;
+        return &tbl[i];
+      }
+    }
   }
   return 0;
 }
@@ -129,22 +139,28 @@ static void exec_packet(const u32 *p) {
     const u32 *rects = p + 10;
 
     u32 next_slot = slot_parity ^ 1u, buf = CP_DISPATCH_BUF, off = SLOT_PC;
-    ProgCacheEntry *hit = cache_find(prog_key, rects, nrects);
+    u32 bank;
+    ProgCacheEntry *hit = cache_find(prog_key, rects, nrects, &bank);
     u32 icache_inv = 0;
     if (hit) {
       for (u32 r = 0; r < 5; r++) write32(buf + SLOT_PC + 4 * r, hit->pc[r]);
       write32(buf + SLOT_CTRL_BYTES, hit->ctrl);
     } else {
       u32 code_sz = (prog_bytes - PROG_HDR_BYTES + 63u) & ~63u;
-      if (arena_used + code_sz > CODE_ARENA_BYTES || cache_n >= PROG_CACHE_MAX) {
-        drain();
-        arena_used = 0;
-        cache_n = 0;
+      bank = fill_bank;
+      if (used[bank] + code_sz > CODE_SLOT_BYTES || cache_n[bank] == ENTRIES_PER_BANK) {
+        // At most one launch is executing. Recycle the other bank even when a cache hit
+        // switched the running kernel away from the bank we were appending to.
+        bank = pending_completions ? running_bank ^ 1u : fill_bank ^ 1u;
+        if (used[bank] + code_sz > CODE_SLOT_BYTES || cache_n[bank] == ENTRIES_PER_BANK) {
+          used[bank] = cache_n[bank] = 0;
+        }
+        fill_bank = bank;
       }
-      u32 base = CODE_SLOT_BASE + arena_used;
+      u32 base = CODE_SLOT_BASE + bank * CODE_SLOT_BYTES + used[bank];
       noc_read_sync(prog_lo, prog_hi, 0, prog_bytes, CP_PROG_STAGE);
       send_rects(rects, nrects, CP_PROG_STAGE + PROG_HDR_BYTES, base, prog_bytes - PROG_HDR_BYTES, 1);
-      ProgCacheEntry *e = &((ProgCacheEntry *)CP_PROG_CACHE)[cache_n++];
+      ProgCacheEntry *e = &cache_bank(bank)[cache_n[bank]++];
       e->key = prog_key;
       e->ctrl = read32(CP_PROG_STAGE + 20);
       e->nrects = nrects;
@@ -156,7 +172,7 @@ static void exec_packet(const u32 *p) {
         write32(buf + SLOT_PC + 4 * r, abs_pc);
       }
       write32(buf + SLOT_CTRL_BYTES, e->ctrl);
-      arena_used += code_sz;
+      used[bank] += code_sz;
       icache_inv = 1;
     }
     if (args_bytes && (args_lo || args_hi)) {
@@ -177,6 +193,7 @@ static void exec_packet(const u32 *p) {
 
     if (prof_on) { g_lo = read32(WALL_CLOCK_L); g_hi = read32(WALL_CLOCK_H); }
 
+    running_bank = bank;
     slot_parity = next_slot;
     u32 ep = (++global_seq << 1) | slot_parity;
     write32(CP_GO_SRC, ep);
@@ -198,8 +215,8 @@ NORETURN cp_main(void) {
   global_seq = 0;
   pending_completions = 0;
   slot_parity = 0;
-  arena_used = 0;
-  cache_n = 0;
+  fill_bank = running_bank = 0;
+  used[0] = used[1] = cache_n[0] = cache_n[1] = 0;
   prof_lo = prof_hi = prof_idx = 0;
 
   write32(CP_WORK_DONE, 0);

@@ -41,8 +41,8 @@
 #define WORKER_FW_BASE   0x200
 #define WORKER_FW_END    0x900
 #define CODE_SLOT_BASE   0x900
-#define CODE_SLOT_BYTES  0x40000
-#define CTRL_BASE        0x80900  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#define CODE_SLOT_BYTES  0x10000
+#define CTRL_BASE        0x20900  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif

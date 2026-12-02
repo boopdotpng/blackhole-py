@@ -171,6 +171,36 @@ class TestInklingModelKernels(unittest.TestCase):
         row = np.concatenate([t[:, rr >> 4, 0, rr & 15], t[:, rr >> 4, 1, rr & 15]], -1).reshape(-1)
         np.testing.assert_array_equal(row, kn[r])
 
+  def test_prefill_relative_bias(self):
+    from examples import inkling_prefill as pf
+    dev, rng = self.dev, np.random.default_rng(27)
+    # Isolate the relative scores (zero Q/K, gate=1/2, sink=0). The oldest block is
+    # beyond the projection extent, and the diagonal and distance-32 blocks need padding.
+    nblk, start = 34, 33 * 32
+    # A one-hot row makes the per-position score exact in BF16, isolating indexing
+    # and the online softmax from dot-product truncation in the projection.
+    rp = rng.integers(-3, 4, (ink.D_REL, ink.REL_EXTENT)).astype(np.float32)
+    rv = np.eye(ink.D_REL, dtype=np.float32)[rng.integers(ink.D_REL, size=(32, ink.H))].reshape(32, -1)
+    v = bf(rng.normal(size=(nblk * 32, ink.KV * ink.HD)).astype(np.float32))
+    zeros = dev.zeros((1, ink.H * ink.HT, 1024), dtypes.bf16)
+    cache = dev.zeros((nblk, ink.KV * ink.HT, 1024), dtypes.bf16)
+    out = dev.zeros((1, ink.H * ink.HT, 1024), dtypes.bf16)
+    tab = self.table({r: (start + r, 0) for r in range(32)})
+    tab[0, 4] = 32
+    dev.compile(pf.k_attention_prefill, grid=(ink.H,), panels=1, workers=ink.H)(
+      q_p=zeros, rv_p=dev.array(til(ink.f32_to_bf16(rv)), dtypes.bf16), gate_p=zeros, sink_p=zeros,
+      kcache=cache, vcache=dev.array(til(ink.f32_to_bf16(v)), dtypes.bf16), rp_tiles=dev.array(pf.rel_proj_tiles(rp), dtypes.bf16),
+      table=dev.array(tab), out_p=out, nblk=nblk, sliding=0).wait(5)
+    got = untile(out, ink.H * ink.HT).reshape(32, ink.H, ink.HD)
+    for h in range(ink.H):
+      proj = bf(rv[:, h * ink.D_REL:(h + 1) * ink.D_REL] @ rp)
+      distances = start + np.arange(32)[:, None] - np.arange(nblk * 32)
+      scores = np.where(distances >= ink.REL_EXTENT, 0, np.take_along_axis(proj, distances.clip(0, ink.REL_EXTENT - 1), axis=1))
+      probs = np.where(distances >= 0, np.exp(scores), 0)
+      g = h // ink.GQA
+      expected = 0.5 * (probs @ v[:, g * ink.HD:(g + 1) * ink.HD]) / (1 + probs.sum(axis=1, keepdims=True))
+      np.testing.assert_allclose(got[:, h], expected, rtol=0.025, atol=0.003)
+
   def test_router_moe(self):
     """k_topk -> k_moe_plan -> k_moe_w13 -> k_moe_w2 on BFP4 experts; a bias steers routing onto 12 experts."""
     dev, rng = self.dev, np.random.default_rng(11)
@@ -233,6 +263,177 @@ class TestInklingModelKernels(unittest.TestCase):
     err = np.abs(got - want).max() / np.abs(want).max()
     print("moe rel err", err, "used", len(used), "max", np.abs(want).max())
     self.assertLess(err, 3e-2, f"moe rel err {err}")
+
+    # Also verify k_moe_w2_conv_res (proportional ksplit=2 on full worker grid)
+    w = len(dev.workers)
+    taps = rng.uniform(-0.5, 0.5, (4, D)).astype(np.float32)
+    btaps = dev.array(np.stack([ink.bcast_vec_to_tiles(taps[l], dtypes.bf16) for l in range(4)]), dtypes.bf16)
+    bhist = dev.zeros((2, 4, ink.DT, 32), dtypes.bf16)
+    res = rng.uniform(-1, 1, (32, D)).astype(np.float32)
+    tab = self.table({0: (0, 0), 5: (0, 1)})
+    bo_f32 = dev.zeros((1, ink.DT, 1024), dtypes.fp32)
+    dev.compile(ink.k_moe_w2_conv_res, grid=(w,), e_stride=s2, pitch=lay2["pitch"], group=4,
+                w_dtype=dtypes.bfp4, workers=w, norm=1 / math.sqrt(5))(
+      act=bact, w2=dev.array(a2.reshape(-1), dtypes.u8), plan=bplan, taps=btaps, history=bhist,
+      residual=dev.array(til(res)), table=dev.array(tab), out=bo_f32, prompt=0).wait(10)
+    got_cr = untile(bo_f32, ink.DT, True)
+    tf0 = bf(taps[0])
+    for r in (0, 5):
+      want_r = (want[r] + want[r] * tf0) / math.sqrt(5) + res[r]
+      rerr = np.abs(got_cr[r] - want_r).max() / max(np.abs(want_r).max(), 1e-6)
+      self.assertLess(rerr, 3e-2, f"moe_w2_conv_res row {r} rel err {rerr}")
+
+  def test_attention_fused_splitkv(self):
+    """Verify SplitKV k_attention_fused across bs=1 (17-way tree & nb=1), sparse bs=3 (5-way tree), and bs=20 (S=1)."""
+    dev, rng = self.dev, np.random.default_rng(19)
+    w = len(dev.workers)
+    H, KV, HD, G = ink.H, ink.KV, ink.HD, ink.GQA
+    rp = bf(rng.uniform(-1, 1, (16, 1024)).astype(np.float32))
+    brps = dev.array(ink.rel_shift_tiles(rp), dtypes.bf16)
+    kern = dev.compile(ink.k_attention_fused, grid=(w,), sink_tile=204, gate_t0=96, workers=w)
+    cases = [
+      (False, 48, {0: (5, 0)}),                                         # bs=1, nb=1 (S_eff=1)
+      (False, 48, {0: (1100, 0)}),                                      # bs=1, nb=35 (S=17, 5-level tree)
+      (True, ink.RING, {0: (1100, 0)}),                                 # bs=1, sliding nb=33 (S=17)
+      (True, ink.RING, {0: (40, 0), 3: (1100, 1), 31: (1023, 2)}),      # sparse bs=3 (S=5)
+      (False, 8, {r: (20 + r * 5, r % 3) for r in range(20)}),          # bs=20 (n_tasks=160 > w -> S=1, multi-unit)
+    ]
+    for sliding, nblk, rows in cases:
+      slots = 3
+      kc = np.zeros((slots, nblk, KV * 4, 1024), np.uint16)
+      vc = np.zeros_like(kc)
+      keys, vals = {}, {}
+      for r, (pos, slot) in rows.items():
+        lo = max(0, pos - 1100) if sliding else 0
+        for t in range(lo, pos + 1):
+          if (slot, t) not in keys:
+            keys[slot, t] = ink.f32_to_bf16(l2clip_np(rng.normal(size=(KV, HD)).astype(np.float32), 3.0).reshape(-1))
+            vals[slot, t] = ink.f32_to_bf16(rng.normal(size=KV * HD).astype(np.float32))
+            kv_cache_put(kc, slot, t, keys[slot, t])
+            kv_cache_put(vc, slot, t, vals[slot, t])
+      q = bf(rng.normal(size=(32, H * HD)).astype(np.float32) * 0.2)
+      rv = bf(rng.normal(size=(32, H * 16)).astype(np.float32))
+      qp = bf(rng.normal(size=(32, 6560)).astype(np.float32))
+      bo = dev.zeros((1, 96, 1024), dtypes.bf16)
+      kern(q=dev.array(til(ink.f32_to_bf16(q)), dtypes.bf16),
+           rv=dev.array(til(ink.f32_to_bf16(rv)), dtypes.bf16),
+           qp=dev.array(til(ink.f32_to_bf16(qp)), dtypes.bf16),
+           kcache=dev.array(kc, dtypes.bf16), vcache=dev.array(vc, dtypes.bf16),
+           rps=brps, table=dev.array(self.table(rows)), out=bo,
+           nblk=nblk, sliding=int(sliding)).wait(10)
+      got = untile(bo, 96)
+      for r, (pos, slot) in rows.items():
+        lo = max(0, pos - 1023) if sliding else 0
+        ts = np.arange(lo, pos + 1)
+        K = np.stack([ink.bf16_to_f32(keys[slot, t]) for t in ts]).reshape(-1, KV, HD)
+        V = np.stack([ink.bf16_to_f32(vals[slot, t]) for t in ts]).reshape(-1, KV, HD)
+        dist = pos - ts
+        rel = rv[r].reshape(H, 16) @ rp
+        bias = np.where(dist < 1024, rel[:, np.minimum(dist, 1023)], 0.0)
+        sc = np.einsum("khd,nkd->khn", q[r].reshape(KV, G, HD), K).reshape(H, -1) + bias
+        sink = qp[r, 6528:6528 + H]
+        z = np.concatenate([sc, sink[:, None]], 1)
+        p = np.exp(z - z.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
+        o = np.einsum("khn,nkd->khd", p[:, :-1].reshape(KV, G, -1), V).reshape(-1)
+        want = o / (1 + np.exp(-qp[r, 3072:6144]))
+        np.testing.assert_allclose(got[r], want, rtol=3e-2, atol=2e-2,
+                                   err_msg=f"splitkv row {r} sliding={sliding} nrows={len(rows)}")
+
+  def test_ksplit_q_kv_and_o(self):
+    """Verify k_q_headnorm (ksplit=2), fused K+V k_kv_fused, and k_mm_conv_res (ksplit=3) on full worker grid."""
+    dev, rng = self.dev, np.random.default_rng(23)
+    w = len(dev.workers)
+    # 1. k_q_headnorm (ksplit=2)
+    x = bf(rng.normal(size=(32, ink.D)).astype(np.float32) * 0.2)
+    wq = rng.normal(size=(6560, ink.D)).astype(np.float32) * 0.05
+    wq_img, wq_lay = ink.bf16_weight_image(wq, group=8)
+    qs = rng.uniform(0.5, 2.0, ink.H * ink.HD).astype(np.float32)
+    rs = rng.uniform(0.5, 2.0, ink.H * 16).astype(np.float32)
+    tau_vec = np.linspace(1.0, 1.4, 32, dtype=np.float32)
+    htau = dev.zeros((1, 1024), dtypes.fp32, host=True)
+    htau.numpy()[:] = til(np.repeat(tau_vec[:, None], 32, 1))[:, 0]
+    bq, br, bqp = dev.zeros((96, 1024), dtypes.bf16), dev.zeros((12, 1024), dtypes.bf16), dev.zeros((205, 1024), dtypes.bf16)
+    kq = dev.compile(ink.k_q_headnorm, grid=(w,), k0=wq_lay["K"], n=wq_lay["N"], group=8, pitch=wq_lay["pitch"],
+                     w_dtype=dtypes.bf16, workers=w, ksplit=2, fid=ink.FID_BF16)
+    for use_tau in (0, 1):
+      kq(x0=dev.array(til(ink.f32_to_bf16(x)), dtypes.bf16), weights=dev.array(wq_img.view(np.uint8), dtypes.u8),
+         q_scale=dev.array(ink.bcast_vec_to_tiles(qs, dtypes.bf16), dtypes.bf16),
+         r_scale=dev.array(ink.bcast_vec_to_tiles(rs, dtypes.bf16), dtypes.bf16),
+         q_out=bq, rv_out=br, qp_out=bqp, tau=htau, use_tau=use_tau).wait(5)
+      ref = x @ bf(wq).T
+      scale_t = tau_vec[:, None] if use_tau else 1.0
+      want_q = l2clip_np((bf(ref[:, :3072]) * bf(qs)).reshape(32, 24, 128), ink.Q_CLIP).reshape(32, -1) / math.sqrt(128) * scale_t
+      want_r = l2clip_np((bf(ref[:, 6144:6528]) * bf(rs)).reshape(32, 24, 16), ink.R_CLIP).reshape(32, -1) * scale_t
+      np.testing.assert_allclose(untile(bq, 96), want_q, rtol=3e-2, atol=2e-2, err_msg=f"q_headnorm q tau={use_tau}")
+      np.testing.assert_allclose(untile(br, 12), want_r, rtol=3e-2, atol=2e-2, err_msg=f"q_headnorm r tau={use_tau}")
+      np.testing.assert_allclose(untile(bqp, 205)[:, 3072:6144], ref[:, 3072:6144], rtol=3e-2, atol=2e-2)
+      np.testing.assert_allclose(untile(bqp, 205)[:, 6528:], ref[:, 6528:], rtol=3e-2, atol=2e-2)
+
+    # 2. Fused K+V k_kv_fused (dyn=0 and dyn=1, prompt=1 then decode prompt=0)
+    xk = bf(rng.normal(size=(32, ink.D)).astype(np.float32) * 0.2)
+    xv = bf(rng.normal(size=(32, ink.D)).astype(np.float32) * 0.2)
+    kkv = dev.compile(ink.k_kv_fused, grid=(w,), k0=ink.D, group=8, pitch=33, w_dtype=dtypes.bf16, workers=w, fid=ink.FID_BF16)
+    for dyn in (0, 1):
+      n_kv = 1056 if dyn else 1024
+      wk = rng.normal(size=(n_kv, ink.D)).astype(np.float32) * 0.05
+      wv = rng.normal(size=(n_kv, ink.D)).astype(np.float32) * 0.05
+      wk_img, wk_lay = ink.bf16_weight_image(wk, group=8)
+      wv_img, wv_lay = ink.bf16_weight_image(wv, group=8)
+      assert wk_lay["pitch"] == 33 and wv_lay["pitch"] == 33
+      ktaps = rng.uniform(-0.4, 0.4, (4, 1024)).astype(np.float32)
+      vtaps = rng.uniform(-0.4, 0.4, (4, 1024)).astype(np.float32)
+      bkt = dev.array(np.stack([ink.bcast_vec_to_tiles(ktaps[l], dtypes.bf16) for l in range(4)]), dtypes.bf16)
+      bvt = dev.array(np.stack([ink.bcast_vec_to_tiles(vtaps[l], dtypes.bf16) for l in range(4)]), dtypes.bf16)
+      bkh, bvh = dev.zeros((2, 4, 32, 32), dtypes.bf16), dev.zeros((2, 4, 32, 32), dtypes.bf16)
+      bkc, bvc = dev.zeros((2, 4, 32, 1024), dtypes.bf16), dev.zeros((2, 4, 32, 1024), dtypes.bf16)
+      tab = self.table({r: (r, 1) for r in range(6)}); tab[0, 4] = 6
+      kkv(xk=dev.array(til(ink.f32_to_bf16(xk)), dtypes.bf16), xv=dev.array(til(ink.f32_to_bf16(xv)), dtypes.bf16),
+          wk=dev.array(wk_img.view(np.uint8), dtypes.u8), wv=dev.array(wv_img.view(np.uint8), dtypes.u8),
+          k_taps=bkt, v_taps=bvt, k_hist=bkh, v_hist=bvh, sel=self.sel, table=dev.array(tab),
+          k_cache=bkc, v_cache=bvc, nblk=4, flags=(ink.KV_DYN if dyn else 0) | ink.KV_PROMPT).wait(5)
+      yk, yv = bf(xk @ bf(wk).T), bf(xv @ bf(wv).T)
+      norm = 1 / 3 if dyn else 1 / math.sqrt(5)
+      kc_got = ink.bf16_to_f32(ink.untilize_panels(bkc.numpy()[1, 0].reshape(1, 32, 1024), 1, 32))
+      vc_got = ink.bf16_to_f32(ink.untilize_panels(bvc.numpy()[1, 0].reshape(1, 32, 1024), 1, 32))
+      for r in range(6):
+        ak, av = yk[r, :1024].copy(), yv[r, :1024].copy()
+        for l in range(4):
+          tk, tv = bf(ktaps[l]).copy(), bf(vtaps[l]).copy()
+          if dyn:
+            tk = tk + np.repeat(yk[r, 1024 + np.arange(8) * 4 + l], 128)
+            tv = tv + np.repeat(yv[r, 1024 + np.arange(8) * 4 + l], 128)
+          if r - l >= 0:
+            ak = ak + yk[r - l, :1024] * tk
+            av = av + yv[r - l, :1024] * tv
+        ak_h = l2clip_np(bf(ak * norm).reshape(8, 128), ink.Q_CLIP).reshape(-1)
+        av_b = bf(av * norm).reshape(8, 128)
+        av_h = (av_b / np.sqrt((av_b * av_b).mean(-1, keepdims=True) + ink.EPS)).reshape(-1)
+        np.testing.assert_allclose(kc_got[r], ak_h, rtol=4e-2, atol=2e-2, err_msg=f"kv_fused K dyn={dyn} row={r}")
+        np.testing.assert_allclose(vc_got[r], av_h, rtol=4e-2, atol=2e-2, err_msg=f"kv_fused V dyn={dyn} row={r}")
+
+    # 3. k_mm_conv_res (ksplit=3)
+    xo = bf(rng.normal(size=(32, 3072)).astype(np.float32) * 0.2)
+    wo = rng.normal(size=(ink.D, 3072)).astype(np.float32) * 0.05
+    wo_img, wo_lay = ink.bf16_weight_image(wo, group=8)
+    otaps = rng.uniform(-0.4, 0.4, (4, ink.D)).astype(np.float32)
+    bot = dev.array(np.stack([ink.bcast_vec_to_tiles(otaps[l], dtypes.bf16) for l in range(4)]), dtypes.bf16)
+    boh = dev.zeros((2, 4, ink.DT, 32), dtypes.bf16)
+    ores = rng.uniform(-1, 1, (32, ink.D)).astype(np.float32)
+    boo = dev.zeros((1, ink.DT, 1024), dtypes.fp32)
+    tab = self.table({r: (r, 0) for r in range(5)}); tab[0, 4] = 5
+    ko = dev.compile(ink.k_mm_conv_res, grid=(w,), k0=3072, n=ink.D, group=8, pitch=wo_lay["pitch"],
+                     w_dtype=dtypes.bf16, norm=1 / math.sqrt(5), workers=w, ksplit=3, fid=ink.FID_BF16)
+    ko(x0=dev.array(til(ink.f32_to_bf16(xo)), dtypes.bf16), weights=dev.array(wo_img.view(np.uint8), dtypes.u8),
+       taps=bot, history=boh, residual=dev.array(til(ores)), table=dev.array(tab), out=boo,
+       flags=ink.CONV_RESID | ink.CONV_PROMPT).wait(5)
+    yo = bf(xo @ bf(wo).T)
+    got_o = untile(boo, ink.DT, True)
+    for r in range(5):
+      acc = yo[r].copy()
+      for l in range(4):
+        if r - l >= 0: acc = acc + yo[r - l] * bf(otaps[l])
+      want_o = acc / math.sqrt(5) + ores[r]
+      np.testing.assert_allclose(got_o[r], want_o, rtol=3e-2, atol=2e-2, err_msg=f"o_conv_res row {r}")
 
 
 @unittest.skipUnless(os.environ.get("BH_HW") == "1", "set BH_HW=1 to run on Blackhole silicon")

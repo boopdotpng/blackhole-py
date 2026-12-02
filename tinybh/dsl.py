@@ -102,6 +102,10 @@ def l1_zero(dst: L1Buf, dst_off: Scalar, nbytes: int, *, stride: int = 0, count:
   """Fast L1 word zero-fill (supports `count` blocks of `nbytes` separated by `stride`)."""
   return _k().l1_zero(dst, dst_off, nbytes, stride=stride, count=count, role=role)
 
+def dma_batch(noc: int = 0):
+  """Batch multiple independent dma_read()s asynchronously on one NoC TID and wait once on exit (auto-syncs non-grid CBs)."""
+  return _k().dma_batch(noc=noc)
+
 def dma_read(l1_buf: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
              tid: Scalar | None = None):
   """Read nbytes into L1. Synchronous by default; with tid (a NoC transaction id in 3..15, may be runtime) the read is
@@ -234,6 +238,83 @@ def column_bcast(buf: L1Buf, count: int, nbytes: int,
                  rows: int = 10, depth: int = 6, noc: int = 0, workers: int | None = None) -> ColumnBcast:
   return ColumnBcast(buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc, workers=workers)
 
+def _grid_rects(x0: int, x1: int, rows: int, last_x: int, last_rows: int) -> list[Rect]:
+  """Cover worker columns [x0..x1] where column `last_x` has `last_rows` rows and earlier columns have `rows` rows."""
+  if x1 < last_x or last_rows == rows: return [Rect(x0, 0, x1, rows - 1)]
+  if x0 == last_x: return [Rect(last_x, 0, last_x, last_rows - 1)]
+  return [Rect(x0, 0, last_x - 1, rows - 1), Rect(last_x, 0, last_x, last_rows - 1)]
+
+def mcast_all(buf: L1Buf, nbytes: int, *, workers: int, rows: int = 10, noc: int = 0,
+              wait_roles: tuple[ir.Role | None, ...] | None = None) -> SFlag | None:
+  """One-shot 2D multicast from core 0 to all `workers` cores (handles irregular last column and DRAM gap).
+  By default every role waits on the flag so scalar loads (`sld`) and unpacks (`load`) on any RISC see the broadcast."""
+  if not buf.grid: raise ValueError("mcast_all requires a grid=True L1 buffer")
+  if workers <= 1: return None
+  role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+  sf = sflag(grid=True)
+  n_cols = (workers + rows - 1) // rows
+  last_rows = workers % rows or rows
+  rects = _grid_rects(0, n_cols - 1, rows, n_cols - 1, last_rows)
+  with if_(core.id.eq(0)):
+    for r in rects:
+      dma_mcast(buf, buf, r, nbytes, sf, 1, noc=noc, include_self=False)
+    sync_set(sf, 1, role=role)
+  for wr in (wait_roles if wait_roles is not None else (None,)):
+    wait(sf, 1, role=wr)
+  return sf
+
+class GridBcast:
+  """1- or 2-leader 2D streamed DRAM->L1 broadcast across all `workers` (splits at `split_x`, avoiding DRAM-gap overhead
+  and cutting redundant DRAM activation reads from 14x to 2x)."""
+  def __init__(self, buf: L1Buf, count: int, nbytes: int,
+               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7):
+    if not buf.grid: raise ValueError("grid_bcast requires a grid=True L1 buffer")
+    if count < 1: raise ValueError(f"grid_bcast requires count >= 1, got {count}")
+    self.buf, self.count, self.nbytes = buf, count, nbytes
+    self.sf = sflag(count, grid=True)
+    xd = builtins.min(depth, count)
+    tid_base = _k().alloc_tids(xd, noc=noc)
+    role: ir.Role = "brisc" if noc == 0 else "ncrisc"
+    n_cols = (workers + rows - 1) // rows
+    last_rows = workers % rows or rows
+    last_x = n_cols - 1
+
+    def emit_leader(rects: list[Rect]):
+      with loop(0, xd) as g:
+        read_chunk(g, buf, g * nbytes, tid_base + g)
+      with loop(0, count) as h:
+        slot = h % xd
+        dma_wait(tid_base + slot, noc=noc)
+        for r in rects:
+          dma_mcast(buf, buf, r, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h, include_self=False)
+        sync_set(self.sf, 1, idx=h, role=role)
+        nxt = h + xd
+        with if_(nxt.lt(count)):
+          read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
+
+    if n_cols <= split_x:
+      with if_(core.id.eq(0)):
+        emit_leader(_grid_rects(0, last_x, rows, last_x, last_rows))
+    else:
+      with if_(core.id.eq(0)):
+        emit_leader(_grid_rects(0, split_x - 1, rows, last_x, last_rows))
+      with if_(core.id.eq(split_x * rows)):
+        emit_leader(_grid_rects(split_x, last_x, rows, last_x, last_rows))
+
+    def _drain():
+      with loop(0, count) as h:
+        wait(self.sf, 1, idx=h, role=role)
+    _k().on_exit(_drain)
+
+  def wait(self, idx: Scalar, *, role: ir.Role = "trisc0"):
+    wait(self.sf, 1, idx=idx, role=role)
+
+def grid_bcast(buf: L1Buf, count: int, nbytes: int,
+               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7) -> GridBcast:
+  return GridBcast(buf, count, nbytes, read_chunk, workers=workers, rows=rows, depth=depth, noc=noc, split_x=split_x)
+
 class McastRing:
   """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain.
   Supports irregular last column (e.g. 138 workers = 13x10 + 1x8) when `workers` is provided."""
@@ -324,20 +405,14 @@ def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, e
   if ntiles < 1 or buf.nbytes < ntiles * 4096: raise ValueError(f"all_reduce_sum buf too small for {ntiles} FP32 tiles")
   if gx < 1 or gy < 1: raise ValueError(f"invalid all_reduce_sum grid ({gx}, {gy})")
   role: ir.Role = "brisc" if noc == 0 else "ncrisc"
-  looped = not isinstance(epoch, int) or epoch != 1
   sf_init = sflag(grid=True)
   sync_set(sf_init, epoch, role="trisc2")
   wait(sf_init, epoch, role="trisc0")
   if gx == 1 and gy == 1: return
   wait(sf_init, epoch, role=role)
 
-  y_strides = []
-  s = 1
-  while s < gy: y_strides.append(s); s <<= 1
-  x_strides = []
-  s = 1
-  while s < gx: x_strides.append(s); s <<= 1
-  nsteps = len(y_strides) + len(x_strides)
+  y_steps, x_steps = (gy - 1).bit_length(), (gx - 1).bit_length()
+  nsteps = y_steps + x_steps
 
   peer = l1(ntiles * 4096, grid=True)
   sf_rx = sflag(nsteps, grid=True)
@@ -346,64 +421,46 @@ def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, e
   sf_bc = sflag(grid=True)
   nbytes = ntiles * 4096
 
-  def tree_hop(step_idx: int, is_sender: SVal, is_receiver: SVal,
-               parent: tuple[Scalar, Scalar], child: tuple[Scalar, Scalar]):
-    need_rdy = looped or step_idx > 0
-    with if_(is_sender):
-      if need_rdy:
-        wait(sf_rdy, epoch, idx=step_idx, role=role)
-      dma_put(peer, buf, parent, nbytes, flag=sf_rx, idx=step_idx, noc=noc)
-    with if_(is_receiver):
-      if need_rdy:
-        sync_add(sf_rdy, 1, idx=step_idx, remote=child, noc=noc)
-      wait(sf_rx, epoch, idx=step_idx, role="trisc0")
-      with loop(0, ntiles) as t:
-        off = t * 4096
-        a = load(buf, dtypes.fp32, faces=8, off=off)
-        b = load(peer, dtypes.fp32, faces=8, off=off)
-        store(buf, a + b, dtypes.fp32, off=off)
-      sync_set(sf_step, epoch, idx=step_idx, role="trisc2")
-      wait(sf_step, epoch, idx=step_idx, role=role)
-      wait(sf_step, epoch, idx=step_idx, role="trisc0")
+  def reduce_axis(extent: int, steps: int, along_y: bool):
+    if not steps: return
+    coord = core.y if along_y else core.x
+    with loop(0, steps) as i:
+      stride = imm(1) << i
+      step = i if along_y else y_steps + i
+      active = (coord & (stride - 1)).eq(0)
+      if not along_y: active = active & core.y.eq(0)
+      with if_(active & (coord & stride).ne(0)):
+        wait(sf_rdy, epoch, idx=step, role=role)
+        parent = (core.x, coord - stride) if along_y else (coord - stride, 0)
+        dma_put(peer, buf, parent, nbytes, flag=sf_rx, idx=step, noc=noc)
+      with if_(active & (coord & stride).eq(0) & (coord + stride).lt(extent)):
+        child = (core.x, coord + stride) if along_y else (coord + stride, 0)
+        sync_add(sf_rdy, 1, idx=step, remote=child, noc=noc)
+        wait(sf_rx, epoch, idx=step, role="trisc0")
+        with loop(0, ntiles) as t:
+          off = t * 4096
+          store(buf, load(buf, dtypes.fp32, faces=8, off=off) + load(peer, dtypes.fp32, faces=8, off=off), dtypes.fp32, off=off)
+        sync_set(sf_step, epoch, idx=step, role="trisc2")
+        wait(sf_step, epoch, idx=step, role=role)
+        wait(sf_step, epoch, idx=step, role="trisc0")
 
-  step = 0
-  for st in y_strides:
-    active = (core.y & (st - 1)).eq(0) if st > 1 else core.y.ge(0)
-    is_snd = active & (core.y & st).ne(0)
-    is_rcv = active & (core.y & st).eq(0) & (core.y + st).lt(gy)
-    tree_hop(step, is_snd, is_rcv, (core.x, core.y - st), (core.x, core.y + st))
-    step += 1
-
-  if x_strides:
-    y0 = core.y.eq(0)
-    for st in x_strides:
-      active = y0 & ((core.x & (st - 1)).eq(0) if st > 1 else y0)
-      is_snd = active & (core.x & st).ne(0)
-      is_rcv = active & (core.x & st).eq(0) & (core.x + st).lt(gx)
-      tree_hop(step, is_snd, is_rcv, (core.x - st, 0), (core.x + st, 0))
-      step += 1
+  reduce_axis(gy, y_steps, True)
+  reduce_axis(gx, x_steps, False)
 
   # Broadcast global sum from (0, 0) to all gx x gy workers (split across physical DRAM columns between x=6 and x=7)
-  chunks = [(t0 * 4096, builtins.min(4, ntiles - t0) * 4096) for t0 in range(0, ntiles, 4)]
-  nch = len(chunks)
+  nch = (ntiles + 3) // 4
   rects = [Rect(0, 0, builtins.min(gx - 1, 6), gy - 1)]
   if gx > 7: rects.append(Rect(7, 0, gx - 1, gy - 1))
-  if looped:
-    with if_(core.x.eq(0) & core.y.eq(0)):
-      for ci, (off, nb) in enumerate(chunks):
-        for rect in rects:
-          dma_mcast(buf, buf, rect, nb, sf_bc, (epoch - 1) * nch + ci + 1, noc=noc, include_self=False, off=off)
-      sync_set(sf_bc, epoch * nch, role=role)
-    wait(sf_bc, epoch * nch, role=role)
-    wait(sf_bc, epoch * nch, role="trisc0")
-  else:
-    with if_(core.x.eq(0) & core.y.eq(0)):
-      for ci, (off, nb) in enumerate(chunks):
-        for rect in rects:
-          dma_mcast(buf, buf, rect, nb, sf_bc, ci + 1, noc=noc, include_self=False, off=off)
-      sync_set(sf_bc, nch, role=role)
-    wait(sf_bc, nch, role=role)
-    wait(sf_bc, nch, role="trisc0")
+  def broadcast(chunk, size):
+    for rect in rects:
+      dma_mcast(buf, buf, rect, size, sf_bc, (epoch - 1) * nch + chunk + 1, noc=noc, include_self=False, off=chunk * 16384)
+  with if_(core.x.eq(0) & core.y.eq(0)):
+    if ntiles >= 4:
+      with loop(0, ntiles // 4) as ci: broadcast(ci, 16384)
+    if ntiles % 4: broadcast(ntiles // 4, ntiles % 4 * 4096)
+    sync_set(sf_bc, epoch * nch, role=role)
+  wait(sf_bc, epoch * nch, role=role)
+  wait(sf_bc, epoch * nch, role="trisc0")
 
 # ---- L1 <-> Register <-> Register ----
 
@@ -531,12 +588,18 @@ def col_mask(x: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *,
   _k().vcol_mask(x, cmp, bound, fill, causal=causal)
   return x
 
-def col_insert(dst_tile: DstBuf, src_tile: DstBuf, col: int) -> DstBuf:
+def relative_shift(current: DstBuf, previous: DstBuf) -> DstBuf:
+  """Skew two column-reversed relative-logit tiles into attention scores, in place.
+  Output [r,j] reads [(r), (j-r) % 32] from current if j <= r or previous otherwise."""
+  _k().vrelative_shift(current, previous)
+  return current
+
+def col_insert(dst_tile: DstBuf, src_tile: DstBuf, col: Scalar) -> DstBuf:
   """Insert column `col` of `src_tile` (32x32 FP32) into column `col` of `dst_tile`, preserving other columns."""
   _k().vcol_insert(dst_tile, src_tile, col)
   return dst_tile
 
-def col_bcast(src_tile: DstBuf, col: int, out: DstBuf | None = None) -> DstBuf:
+def col_bcast(src_tile: DstBuf, col: Scalar, out: DstBuf | None = None) -> DstBuf:
   """Broadcast column `col` of `src_tile` (32x32 FP32) across all 32 columns of a 32x32 FP32 Dst tile."""
   k = _k()
   res = k.dst(8, fmt=src_tile.fmt) if out is None else out

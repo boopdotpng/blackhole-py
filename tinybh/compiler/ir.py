@@ -201,9 +201,9 @@ class DstScope: mode: DstMode; body: list = field(default_factory=list)
 @dataclass(slots=True)
 class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None
 @dataclass(slots=True)
-class DmaWait: tid: Scalar; noc: int = 0   # wait for every async DmaRd issued with this NoC transaction id
+class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False
 @dataclass(slots=True)
-class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1
+class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None
 @dataclass(slots=True)
 class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None
 @dataclass(slots=True)
@@ -253,9 +253,11 @@ class VTileReduce: op: Reduce; width: Literal[16, 32]; dst: DstBuf; src: DstBuf
 @dataclass(slots=True)
 class VColMask: dst: DstBuf; cmp: Cmp; bound: Scalar; fill: float = float("-inf"); causal: bool = False
 @dataclass(slots=True)
-class VColInsert: dst: DstBuf; src: DstBuf; col: int
+class VColInsert: dst: DstBuf; src: DstBuf; col: Scalar
 @dataclass(slots=True)
-class VColBcast: dst: DstBuf; src: DstBuf; col: int
+class VColBcast: dst: DstBuf; src: DstBuf; col: Scalar
+@dataclass(slots=True)
+class VRelativeShift: dst: DstBuf; previous: DstBuf
 @dataclass(slots=True)
 class VBcast: axis: Axis; dst: DstBuf; src: DstBuf; n: int
 
@@ -283,6 +285,8 @@ class Kernel:
     self._next_s, self._next_arg = 0, 0
     self._next_l1, self._next_sf, self._next_dst = 0, 0, 0
     self._next_tid: dict[int, int] = {0: 4, 1: 4}   # TIDs 0..3 reserved for fw/sync_rd/sync_wr/mcast+atomic
+    self._batch_tid: dict[int, int | None] = {0: None, 1: None}
+    self._dma_batch: dict[int, tuple[int, list[L1Buf], list[int]] | None] = {0: None, 1: None}
     self._core_cache: dict[str, SVal] = {}
     self._epilogue: list = []
 
@@ -400,13 +404,46 @@ class Kernel:
     finally: self._stack.pop()
 
   # DMA & Sync
+  @contextmanager
+  def dma_batch(self, noc: int = 0):
+    """Issue multiple independent dma_read()/dma_write()s asynchronously on one NoC TID and wait once on exit (auto-syncs non-grid CBs)."""
+    if noc not in (0, 1): raise ValueError(f"dma_batch noc must be 0 or 1, got {noc}")
+    if self._dma_batch[noc] is not None: raise ValueError(f"nested dma_batch(noc={noc}) is not supported")
+    if self._batch_tid[noc] is None: self._batch_tid[noc] = self.alloc_tids(1, noc=noc)
+    tid = self._batch_tid[noc]
+    assert tid is not None
+    bufs: list[L1Buf] = []
+    rd_bufs: list[L1Buf] = []
+    issued = [0]
+    has_wr = [False]
+    self._dma_batch[noc] = (tid, bufs, rd_bufs, issued, has_wr)
+    try: yield tid
+    finally:
+      self._dma_batch[noc] = None
+      if issued[0]: self._emit(DmaWait(tid, noc, tuple(bufs), tuple(rd_bufs), has_wr[0]))
+
   def dma_rd(self, l1: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
              tid: Scalar | None = None):
-    if tid is not None and not l1.grid: raise ValueError("async dma_read (tid=) needs a grid=True L1 buffer (manual sync)")
+    if tid is None and self._dma_batch[noc] is not None:
+      btid, bufs, _rd_bufs, issued, _has_wr = self._dma_batch[noc]  # type: ignore[misc]
+      tid = btid
+      issued[0] += 1
+      if not l1.grid and l1 not in bufs: bufs.append(l1)
+    elif tid is not None and not l1.grid:
+      raise ValueError("async dma_read (tid=) needs a grid=True L1 buffer (manual sync)")
     return self._emit(DmaRd(l1, l1_off, ext, ext_off, nbytes, stride, noc, tid))
   def dma_wait(self, tid: Scalar, *, noc: int = 0): return self._emit(DmaWait(tid, noc))
-  def dma_wr(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1):
-    return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc))
+  def dma_wr(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1,
+             tid: Scalar | None = None):
+    if tid is None and self._dma_batch[noc] is not None:
+      btid, _bufs, rd_bufs, issued, has_wr = self._dma_batch[noc]  # type: ignore[misc]
+      tid = btid
+      issued[0] += 1
+      has_wr[0] = True
+      if not l1.grid and l1 not in rd_bufs: rd_bufs.append(l1)
+    elif tid is not None and not l1.grid:
+      raise ValueError("async dma_write (tid=) needs a grid=True L1 buffer (manual sync)")
+    return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc, tid))
   def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
                 include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None):
     """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect, then set flag[idx] =
@@ -484,14 +521,17 @@ class Kernel:
   def vcol_mask(self, dst: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False):
     if dst.faces != 8: raise ValueError("vcol_mask requires an 8-face (32x32) DstBuf")
     return self._emit(VColMask(dst, cmp, bound, fill, causal))
-  def vcol_insert(self, dst: DstBuf, src: DstBuf, col: int):
+  def vcol_insert(self, dst: DstBuf, src: DstBuf, col: Scalar):
     if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_insert requires 8-face (32x32) DstBufs")
-    if not 0 <= col < 32: raise ValueError(f"vcol_insert col={col} out of range 0..31")
+    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"vcol_insert col={col} out of range 0..31")
     return self._emit(VColInsert(dst, src, col))
-  def vcol_bcast(self, dst: DstBuf, src: DstBuf, col: int):
+  def vcol_bcast(self, dst: DstBuf, src: DstBuf, col: Scalar):
     if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_bcast requires 8-face (32x32) DstBufs")
-    if not 0 <= col < 32: raise ValueError(f"vcol_bcast col={col} out of range 0..31")
+    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"vcol_bcast col={col} out of range 0..31")
     return self._emit(VColBcast(dst, src, col))
+  def vrelative_shift(self, current: DstBuf, previous: DstBuf):
+    if current.faces != 8 or previous.faces != 8: raise ValueError("relative_shift needs two 32x32 tiles")
+    return self._emit(VRelativeShift(current, previous))
   def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
 
