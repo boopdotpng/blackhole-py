@@ -312,6 +312,20 @@ class Store:
     if self.snaps: self.log(f"kv: {len(self.snaps)} snapshots on disk ({self.disk_used / 2**30:.1f} GiB)")
     self._trim_disk()
 
+  def flush(self) -> int:
+    """Write every snapshot's blobs that are only in host memory to disk (blocking). Returns bytes written."""
+    if self.dir is None: return 0
+    for b in list(self.writing):
+      if b.io is not None: b.io.result()
+    self.poll()
+    todo = {b for s in self.snaps.values() if not s.pinned for b in s.blobs if b.path is None and b.pages is not None}
+    for b in todo:
+      if b.ready is not None: b.ready.wait()
+      self._write(b)
+    for b in todo: b.io.result()
+    self.poll()
+    return sum(b.nbytes for b in todo)
+
   def close(self):
     self.io.shutdown(wait=True)
     self.poll()

@@ -195,9 +195,10 @@ def main(argv=None):
   ap.add_argument("--host", default="127.0.0.1")
   ap.add_argument("--port", type=int, default=8000)
   ap.add_argument("--ctx", type=int, default=131072, help="max context per sequence (positions past 8192 use log-scaled attention)")
-  ap.add_argument("--slots", type=int, default=16,
-                  help="sequences resident on the device at once (each costs ~0.25 GiB of sliding-window state "
-                       "that would otherwise hold ~8k tokens of full-attention KV)")
+  ap.add_argument("--slots", type=int, default=32,
+                  help="sequences resident on the device at once = max concurrent streams (each costs ~0.25 GiB of "
+                       "sliding-window state, ~8k tokens of full-attention KV pool: 32 slots leave a ~164k-token pool, "
+                       "16 slots ~294k for long-context agents)")
   ap.add_argument("--max-batch", type=int, default=32, help="decode rows per step (<= 32)")
   ap.add_argument("--prefill-chunk", type=int, default=512)
   ap.add_argument("--prefill-share", type=float, default=0.5,
@@ -235,9 +236,13 @@ def main(argv=None):
     srv.daemon_threads = True
     log(f"serving {MODEL_ID} on http://{args.host}:{args.port}/v1 ({args.slots} slots, {m.pool_blocks * 32} pool tokens, "
         f"{args.ctx} max context)")
+    import signal
+    import threading
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
     try: srv.serve_forever()
     except KeyboardInterrupt: pass
     finally:
+      log("shutting down")
       srv.server_close()
       engine.stop()
       store.close()

@@ -144,6 +144,18 @@ class Engine:
         self.log(f"engine error: {ex!r}\n{traceback.format_exc()}")
         for r in list(self.active): self.finish(r, "error", str(ex))
         self.dev.synchronize(60)
+    try: self.persist()
+    except Exception as ex: self.log(f"persisting the KV cache failed: {ex!r}")
+
+  def persist(self):
+    """At shutdown: offload every resident and write every snapshot to disk, so the next run starts warm."""
+    for r in list(self.active) + list(self.waiting): self.finish(r, "cancelled")
+    self.waiting.clear()
+    t0 = time.monotonic()
+    for R in list(self.residents): self.offload(R)
+    self.dev.synchronize(120)
+    n = self.store.flush()
+    if n: self.log(f"kv: saved {len(self.store.snaps)} snapshots ({n / 2**30:.1f} GiB written) in {time.monotonic() - t0:.1f}s")
 
   def busy(self) -> bool: return bool(self.active or self.waiting)
 
