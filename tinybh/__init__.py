@@ -3,7 +3,7 @@ from . import fw
 from .compiler import Program
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Space, SrcReg, VecBin, VecUnary, WaitMode)
-from .device import Buffer, CopyEvent, Device, array, empty, tilize, untilize, zeros, Event, MultiCopyEvent, MultiEvent, PinnedMemory, SharedPinnedMemory, Signal, dram, dram_bank
+from .device import Buffer, Device, Event, Pinned, Signal, array, dram, dram_bank, empty, tilize, untilize, zeros
 from .dsl import (DRAM, ColumnBcast, GridBcast, Host, McastRing, PrefetchRing, U32, all_reduce_sum, alloc_tids, bcast,
                   build_kernel, cast_f32, col_bcast, col_insert, col_mask, column_bcast, core, dma_batch, dma_mcast, dma_put, dma_read, dma_wait,
                   dma_write, dst, dst_scope, else_, exp, face_sum, for_units, fpu_elw, grid_bcast, if_, imm, l1, l1_copy, l1_zero, load, load_srca,
@@ -13,10 +13,10 @@ from .dsl import (DRAM, ColumnBcast, GridBcast, Host, McastRing, PrefetchRing, U
                   tile_sum, kernel, vabs as abs, var, vimm, wait, where, zero, dst_zeros)
 from .dtype import DType, dtypes
 from .eth import Link, connect
-from .hcq import CommandBuffer, ComputeQueue, Graph, MultiGraph, graph
+from .hcq import Graph, MultiGraph, graph
 
 __all__ = [
-  "Axis", "Broadcast", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "ComputeQueue", "CopyEvent", "MultiCopyEvent", "MultiEvent", "MultiGraph", "PinnedMemory", "SharedPinnedMemory",
+  "Axis", "Broadcast", "Buffer", "Cmp", "ColumnBcast", "MultiGraph", "Pinned",
   "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "Link", "McastRing",
   "Param", "PrefetchRing", "Program", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
   "U32", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "alloc_tids", "array", "empty", "tilize", "untilize", "bcast", "build_kernel",

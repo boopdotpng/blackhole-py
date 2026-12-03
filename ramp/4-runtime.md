@@ -43,15 +43,23 @@ These are basically a loop and switch statement that execute NoC transactions. T
 
 ### submitting work (ring + doorbell)
 
-Both queues take work the same way. The host never sends packets to the CP directly; it writes them into a command buffer in pinned host memory, then tells the CP where that buffer is. Each queue core keeps a ring in its own L1 (64 entries, each one is just `(address, length)` of a command buffer) plus two counters, WPTR and RPTR.
+Both queues take work the same way, and on the host they are the same class (`Queue` in `tinybh/device.py`, one for the CP and one for the DMA core). The host never sends packets to the CP directly; it writes them into a command buffer in pinned host memory, then tells the CP where that buffer is. Each queue core keeps a ring in its own L1 (64 entries, each one is just `(address, length)` of a command buffer) plus two counters, WPTR and RPTR.
 
 To submit:
 1. the host writes the next ring entry through a TLB window into the CP's L1
-2. the host bumps WPTR (the doorbell). That's it on the host side: two tiny MMIO writes, no ioctls.
+2. the host bumps WPTR (the doorbell). That's it on the host side: a few tiny MMIO writes, no ioctls.
 3. the CP, which spins on WPTR, sees it move, reads the ring entry, and streams the command buffer out of host memory over the NoC in chunks into its own L1
 4. it runs every packet in the buffer in order, then bumps RPTR
 
-RPTR only means the CP has *read* the buffer, not that the kernels are done (EXEC doesn't wait for its kernel to finish). Completion is what SIGNAL is for. The host just checks RPTR so it doesn't overwrite a ring entry the CP hasn't read yet. A single kernel launch and a 400-kernel model graph are both one ring entry, so they cost the host the same.
+RPTR only means the CP has *read* the buffer, not that the kernels are done (EXEC doesn't wait for its kernel to finish). Completion is what SIGNAL is for.
+
+Each queue has a **timeline**: a u64 in pinned host memory, plus the host's count of submissions. Every command buffer ends with a SIGNAL that writes its own sequence number (1, 2, 3, ...) to the timeline, so the timeline's value is "every submission up to this number is done". That one number drives everything on the host:
+
+- **ring entries:** entry N reuses the slot of entry N - 64, so the host waits for the timeline to reach N - 64 before writing it. The host never reads RPTR; this is a read of host RAM, not an MMIO read across PCIe.
+- **command memory:** short-lived command buffers (an eager launch, a copy) and eager kernel args go in a 2 MiB ring buffer per queue in pinned memory (the *arena*). Each piece is tagged with the sequence number of the submission that uses it and is reused once the timeline passes it.
+- **events:** a launch or copy returns an `Event`, which is just `(timeline, value)` pairs; `wait()` polls them, `Event.join` combines events across queues and cards.
+
+A single kernel launch and a 400-kernel model graph are both one ring entry, so they cost the host the same.
 
 ### command processor core 
 Compute queue packets:
@@ -74,9 +82,9 @@ The CP's L1 from `0x18000` to the end (~1.4 MiB) is the kernel cache. The host w
 
 > a NoC multicast is one core writing to many other cores, specified by a rectangle. The exact same bytes are written to each core. 
 
-The host patches runtime args (in pinned memory, every time a graph is replayed), and the CP copies them into each core's dispatch slot before the kernel runs. Args are the same for every core and take up a small amount of L1; if you had different runtime arguments per core, you would have to unicast (one-to-one NoC write) to 138 cores serially, which would wreck ms/token. So some cores will get runtime args they never use. `EXEC` handles this.
+Eager launches put their runtime args in the arena next to the EXEC; a graph keeps its args in pinned memory for its whole life and the host only patches the buffer addresses that changed since the last replay. Either way the CP copies them into each core's dispatch slot before the kernel runs. Args are the same for every core and take up a small amount of L1; if you had different runtime arguments per core, you would have to unicast (one-to-one NoC write) to 138 cores serially, which would wreck ms/token. So some cores will get runtime args they never use. `EXEC` handles this.
 
-**note:** not every kernel runs on every core. the host does multicast rectangle generation (up to 6 rectangles, packed into the EXEC) to figure out the smallest number of multicasts to cover the coreset that the kernel requires. We assign cores column-major.
+**note:** not every kernel runs on every core. A launch runs on the first `n` workers of a block `gy` logical rows tall, assigned column-major, and the EXEC only carries `(gy, n)`. The CP turns that into one multicast rectangle (the first `ceil(n / gy)` columns, minus the rows of the last column past `n`); columns 8-9 aren't Tensix and just forward it.
 
 ### dma core
 **copy queue packets:**
@@ -85,6 +93,18 @@ The host patches runtime args (in pinned memory, every time a graph is replayed)
 - SIGNAL (same)
 
 BRISC and NCRISC split each copy across both NoCs, copying tensors between host sysmem and blackhole's DRAM (or DRAM to DRAM).
+
+The card can only reach pinned memory, so where the host side of a copy lives decides how it runs:
+- **`bh.Pinned` memory:** the copy is just COPY packets, queued on the DMA core and returned at once as an `Event`. The memory is pinned into a card the first time a copy there uses it; one buffer can serve several cards (the engine's KV arena does this: in TP each card copies its own half).
+- **anything else** (a numpy array): `Buffer.copy_from` / `.numpy()` go through two 8 MiB staging slots in the device's pinned memory. The host memcpys one slot (4 threads) while the DMA core copies the other, ~22 GB/s in and ~17 GB/s out on a p150a.
+
+Because both queues signal timelines in the same pinned memory, either queue can WAIT on the other's: `dev.copy(..., after=ev)` makes a copy wait for kernels, and `dev.wait_for(ev)` makes later kernels wait for a copy. Both waits happen on the card; the host returns at once.
+
+## two cards
+
+Cards connected by TT-Link talk to each other directly, never through host memory. Firmware on one ethernet core per link (`fw/eth.c`) bridges packets, so a kernel can write into a worker's L1 on the other card and bump a flag there (`bh.dma_put(..., device=1 - bh.core.device)`); Inkling's tensor-parallel all-reduce is built on this.
+
+Before a kernel that does this starts, both cards' CPs barrier with each other over the link (the `EXEC_SYNC_ETH` flag on its EXEC), so a write from the other card can't land before this card's kernel is running. Eager launches and graphs use the same barrier: a graph whose kernels run on two cards is one command buffer per card (a `MultiGraph`), replayed together, and each card has to run the same number of these kernels.
 
 ## tinybh / the library
 

@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import atexit, collections, concurrent.futures, copy, ctypes, math, mmap, struct, time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 import numpy as np
 from . import fw
 from .compiler import Program, isa
 from .dtype import DType, dtypes
-from .hcq import ACTIVE_GRAPH, Grid, exec_packet
-from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_card
+from .hcq import ACTIVE_GRAPH, Grid, exec_packet, packet
+from .pci import Core, CoreRect, Words, buffer_address, libc, map_memory, open_card, view_at
 
 TAG_ENABLED_TENSIX_COL = 34
 DRAM_BANK_SIZE, DRAM_PAGE_MAX = 0xFF000000, 4096
 NOC_MAX_BURST = 0x4000
+MAX_COPY = 1 << 30      # bytes per COPY packet
+STAGE = 8 << 20         # each of the two host staging slots copies to and from pageable memory go through
+COPY_THREADS = 4        # host memcpy threads filling and draining the staging slots
 HOST_DTYPES = {dtypes.bool: "bool", dtypes.u8: "uint8", dtypes.i32: "int32", dtypes.u32: "uint32",
                dtypes.u64: "uint64", dtypes.fp16: "float16", dtypes.bf16: "uint16", dtypes.fp32: "float32",
                dtypes.bfp8: "uint8", dtypes.bfp4: "uint8", dtypes.e4m3: "uint8"}
@@ -30,9 +33,12 @@ def dram_bank(bank: int, offset: int, banks: int = 8) -> int:
     raise ValueError(f"invalid bank {bank} or DRAM offset {offset}")
   return (3 << 62) | (bank << 32) | offset
 
+# ---- Timelines and events ----
+
 class Signal:
-  # a u64 counter in pinned host memory that the device writes over PCIe
-  def __init__(self, host: HostMemory, offset: int): self.mem, self.offset, self.addr = host.mem, offset, host.noc_addr + offset
+  """A u64 in a device's pinned host memory that one of its queues writes over PCIe (that queue's timeline)."""
+  def __init__(self, device: Device, offset: int):
+    self.device, self.mem, self.offset, self.addr = device, device.host.mem, offset, device.host.noc_addr + offset
   @property
   def value(self) -> int: return struct.unpack_from("<Q", self.mem, self.offset)[0]
   def wait(self, value: int, timeout: float = 10.0):
@@ -41,306 +47,132 @@ class Signal:
     deadline, spin = start + timeout, start + 100e-6
     while (v := self.value) < value:
       now = time.monotonic()
-      if now > deadline: raise TimeoutError(f"signal is {v}, waiting for {value}")
+      if now > deadline: raise TimeoutError(f"device {self.device.index} signal is {v}, waiting for {value}")
       if now > spin: time.sleep(0)  # past a short spin, let other Python threads run between polls
 
 class Event:
-  """Completion handle returned by eager kernel launches and Graph replays (a value on the compute timeline)."""
-  def __init__(self, device: Device, sequence: int): self.device, self.sequence = device, sequence
-  def wait(self, timeout: float = 10.0): self.device.kernel_signal.wait(self.sequence, timeout)
-  @property
-  def done(self) -> bool: return self.device.kernel_signal.value >= self.sequence
-  synchronize = wait
-
-class MultiEvent:
-  """Completion handle across multiple devices' compute timelines."""
-  def __init__(self, events: Sequence[Event], *, on_timeout: Callable[[], str] | None = None):
-    self.events, self._on_timeout = tuple(events), on_timeout
-
-  def wait(self, timeout: float = 10.0):
-    deadline = time.monotonic() + timeout
-    for e in self.events:
-      rem = max(0.0, deadline - time.monotonic())
-      try: e.wait(rem)
-      except TimeoutError as ex:
-        if self._on_timeout is not None:
-          raise TimeoutError(f"{ex} ({self._on_timeout()})") from None
-        raise
-
-  @property
-  def done(self) -> bool: return all(e.done for e in self.events)
-  synchronize = wait
-
-class CopyEvent:
-  """Completion handle for copies on the DMA queue (a value on the copy timeline)."""
-  def __init__(self, device: Device, value: int): self.device, self.value = device, value
-  def wait(self, timeout: float = 60.0): self.device.dma.signal.wait(self.value, timeout)
-  @property
-  def done(self) -> bool: return self.device.dma.signal.value >= self.value
-  synchronize = wait
-
-class MultiCopyEvent:
-  """Completion handle for async DMA copies across multiple devices."""
-  def __init__(self, events: Sequence[CopyEvent]): self.events = tuple(events)
-  def wait(self, timeout: float = 60.0):
-    deadline = time.monotonic() + timeout
-    for e in self.events: e.wait(max(0.0, deadline - time.monotonic()))
-  @property
-  def done(self) -> bool: return all(e.done for e in self.events)
-  synchronize = wait
-
-class SharedPinnedMemory:
-  """Host memory pinned once into every Device in `devices` (shared HCQ2 signals and multi-card KV host cache)."""
-  def __init__(self, devices: Sequence[Device], nbytes: int):
-    from .pci import libc, map_memory, view_at
-    if not devices: raise ValueError("SharedPinnedMemory requires at least one device")
-    for d in devices:
-      if not d.card.can_pin: raise RuntimeError("this backend cannot pin host memory")
-    self.devices = tuple(devices)
-    self.nbytes, self.closed = round_up(max(nbytes, 1), mmap.PAGESIZE), False
-    self._libc = libc
-    self.va = map_memory(self.nbytes, flags=mmap.MAP_PRIVATE)
-    self.addrs: dict[Device, int] = {}
-    try:
-      self.mem = view_at(self.va, self.nbytes)
-      for d in self.devices:
-        self.addrs[d] = d.card.pin(self.va, self.nbytes)
-    except BaseException:
-      for d in list(self.addrs):
-        try: d.card.unpin(self.va, self.nbytes)
-        except OSError: pass
-      libc.munmap(ctypes.c_void_p(self.va), ctypes.c_size_t(self.nbytes))
-      raise
-    for d in self.devices: d._pinned.add(self)
-
-  def addr_for(self, device: Device) -> int: return self.addrs[device]
-
-  def numpy(self, dtype=np.uint8, offset: int = 0, count: int = -1) -> np.ndarray:
-    return np.frombuffer(self.mem, dtype, count, offset)
-
-  def close(self):
-    if self.closed: return
-    self.closed = True
-    try:
-      for d in self.devices:
-        d._pinned.discard(self)
-        if not d.closed:
-          try: d.card.unpin(self.va, self.nbytes)
-          except OSError: pass
-    finally:
-      self._libc.munmap(ctypes.c_void_p(self.va), ctypes.c_size_t(self.nbytes))
-
-  def __enter__(self): return self
-  def __exit__(self, *_): self.close()
-
-class PinnedMemory:
-  """Page-aligned host memory pinned once for the device: copies to and from it are pure DMA packets (no staging,
-  no per-copy pinning), so they can run on the copy queue while kernels run."""
-  def __init__(self, device: Device, nbytes: int):
-    from .pci import libc, map_memory, view_at
-    if not device.card.can_pin: raise RuntimeError("this backend cannot pin host memory")
-    self.device, self.nbytes, self.closed = device, round_up(max(nbytes, 1), mmap.PAGESIZE), False
-    self._libc = libc
-    self.va = map_memory(self.nbytes, flags=mmap.MAP_PRIVATE)
-    try:
-      self.mem = view_at(self.va, self.nbytes)
-      self.addr = device.card.pin(self.va, self.nbytes)  # NoC address of byte 0
-    except BaseException:
-      libc.munmap(self.va, self.nbytes)
-      raise
-    device._pinned.add(self)
-
-  def numpy(self, dtype=np.uint8, offset: int = 0, count: int = -1) -> np.ndarray:
-    return np.frombuffer(self.mem, dtype, count, offset)
-
-  def close(self):
-    if self.closed: return
-    self.closed = True
-    self.device._pinned.discard(self)
-    try: self.device.card.unpin(self.va, self.nbytes)
-    finally: self._libc.munmap(ctypes.c_void_p(self.va), ctypes.c_size_t(self.nbytes))
-
-  def __enter__(self): return self
-  def __exit__(self, *_): self.close()
-
-def _pkt(*words: int) -> bytes: return struct.pack("<16I", *words, *(0,) * (16 - len(words)))
-
-class DMA:
-  """The DMA core's HCQ2 copy queue: command buffers of COPY / WAIT / SIGNAL packets with their own timeline
-  (`signal`), independent of the CP's. Nothing here waits for kernels unless a command buffer says so."""
-  COPY_THREADS = 4
-  PIN_CHUNK, PIN_DEPTH = 64 << 20, 3
-  MAX_COPY = 1 << 30  # bytes per COPY packet
-
-  window: Words  # the DMA core's L1, set by Device._boot_dma
-
-  def __init__(self, card: Card, host: HostMemory, stage_base: int, stage_size: int, arena_off: int, arena_size: int):
-    self.card, self.host, self.stage_base, self.stage_size = card, host, stage_base, stage_size
-    self.signal, self.timeline, self.submitted = Signal(host, 0), 0, 0
-    self.arena_off, self.arena_size, self.head = arena_off, arena_size, 0
-    self.live: collections.deque[tuple[int, int]] = collections.deque()  # (arena start, timeline value) per command buffer
-    self.slot, self.slot_done = 0, [0, 0]
-    self.pool: concurrent.futures.ThreadPoolExecutor | None = None
-    self.pending_pins = []
-
-  def _alloc(self, n: int, timeout: float) -> int:
-    if n >= self.arena_size: raise ValueError(f"copy command buffer of {n} bytes exceeds the {self.arena_size}-byte arena")
-    deadline = time.monotonic() + timeout
-    while True:
-      done = self.signal.value
-      while self.live and self.live[0][1] <= done: self.live.popleft()
-      if not self.live:
-        self.head = 0
-        return 0
-      tail = self.live[0][0]
-      if self.head >= tail:
-        if self.head + n <= self.arena_size: return self.head
-        if n < tail: return 0
-      elif self.head + n < tail: return self.head
-      if time.monotonic() > deadline: raise TimeoutError("copy queue command arena is full")
-
-  def run(self, pkts: bytes | bytearray, timeout: float = 60.0) -> int:
-    value = self.timeline + 1
-    sig = self.signal.addr
-    pkts = bytes(pkts) + _pkt(fw.PKT_SIGNAL, 0, sig & 0xFFFFFFFF, sig >> 32, value & 0xFFFFFFFF, value >> 32)
-    off = self._alloc(len(pkts), timeout)
-    at = self.arena_off + off
-    self.host.mem[at:at + len(pkts)] = pkts
-    self.head = off + round_up(len(pkts), 64)
-    self.live.append((off, value))
-    seq = self.submitted + 1
-    deadline = time.monotonic() + timeout
-    while seq - self.window[fw.DMA_RPTR // 4] > fw.DMA_DEPTH - 1:
-      if time.monotonic() > deadline: raise TimeoutError("DMA ring full")
-    ring = (fw.DMA_RING + (seq % fw.DMA_DEPTH) * fw.CP_IB_BYTES) // 4
-    addr = self.host.noc_addr + at
-    self.window[ring + 0] = addr & 0xFFFFFFFF
-    self.window[ring + 1] = addr >> 32
-    self.window[ring + 2] = len(pkts)
-    self.window[fw.DMA_WPTR // 4] = seq & 0xFFFFFFFF
-    self.submitted, self.timeline = seq, value
-    return value
-
-  @classmethod
-  def copy_packets(cls, copies: Sequence[tuple[int, int, int]]) -> bytearray:
-    out = bytearray()
-    for dst, src, size in copies:
-      for at in range(0, size, cls.MAX_COPY):
-        n, d, s = min(cls.MAX_COPY, size - at), dst + at, src + at
-        out += _pkt(fw.PKT_COPY, 0, d & 0xFFFFFFFF, d >> 32, s & 0xFFFFFFFF, s >> 32, n)
-    return out
+  """Done once each of its timelines (kernels or copies, on one device or several) reaches its value. Returned by
+  kernel launches, graph replays and copies; Event.join combines them."""
+  __slots__ = ("points",)
+  def __init__(self, *points: tuple[Signal, int]): self.points = points
 
   @staticmethod
-  def wait_packet(signal_addr: int, value: int) -> bytes:
-    return _pkt(fw.PKT_WAIT, 0, signal_addr & 0xFFFFFFFF, signal_addr >> 32, value & 0xFFFFFFFF, value >> 32)
+  def join(events: Sequence[Event]) -> Event: return Event(*(p for e in events for p in e.points))
 
-  def submit(self, dst: int, src: int, size: int, timeout: float = 60.0) -> int:
-    if not 0 <= size < 1 << 32: raise ValueError("invalid DMA descriptor")
-    return self.run(self.copy_packets([(dst, src, size)]), timeout)
+  @property
+  def done(self) -> bool: return all(s.value >= v for s, v in self.points)
 
-  def synchronize(self, timeout: float = 10.0):
-    self.signal.wait(self.timeline, timeout)
-    self.release_pins()
+  def wait(self, timeout: float = 60.0):
+    deadline = time.monotonic() + timeout
+    for s, v in self.points: s.wait(v, max(0.0, deadline - time.monotonic()))
+  synchronize = wait
 
-  def release_pins(self, reset=False):
-    if not self.pending_pins: return
-    completed = self.signal.value
-    while self.pending_pins and (reset or self.pending_pins[0][0] <= completed):
-      _, va, size, view = self.pending_pins[0]
-      self.card.unpin(va, size)
-      view.release()
-      self.pending_pins.pop(0)
+# ---- Command queues ----
+
+class Queue:
+  """One core's command ring: the CP runs kernels, the DMA core copies. The host writes a command buffer of 64-byte
+  packets to pinned memory and rings the core's doorbell with its address; the core runs them in order. Every
+  submission ends by signaling the queue's timeline with its sequence number, and that signal is what frees the
+  ring entry and the host memory (arena) the submission used."""
+  def __init__(self, device: Device, core: Core, ring: int, wptr: int, depth: int, signal_off: int, arena_size: int):
+    self.device, self.host, self.ring, self.wptr, self.depth = device, device.host, ring, wptr, depth
+    self.window: Words = device.card.window(core)
+    self.signal, self.timeline = Signal(device, signal_off), 0
+    self.arena_off, self.arena_size, self.head = device.alloc_host(arena_size, align=4096), arena_size, 0
+    self.live: collections.deque[tuple[int, int]] = collections.deque()  # (arena offset, timeline value), oldest first
+
+  def wait_packets(self, events: Sequence[Event]) -> bytes:
+    """WAIT packets for this device's unfinished points of `events`."""
+    out = b""
+    for e in events:
+      for s, v in e.points:
+        if s.device is not self.device: raise ValueError("a queue can only wait on its own device's timelines")
+        if s.value < v: out += packet(fw.PKT_WAIT, 0, s.addr & 0xFFFFFFFF, s.addr >> 32, v & 0xFFFFFFFF, v >> 32)
+    return out
+
+  def stage(self, data: bytes | bytearray, timeout: float = 60.0) -> int:
+    """Copy `data` into the arena; its NoC address stays valid until the next submission is done."""
+    off = self._alloc(len(data), timeout)
+    self.host.mem[off:off + len(data)] = data
+    return self.host.noc_addr + off
+
+  def run(self, pkts: bytes | bytearray, timeout: float = 60.0) -> Event:
+    v = self.timeline + 1
+    s = self.signal.addr
+    return self.kick(self.stage(pkts + packet(fw.PKT_SIGNAL, 0, s & 0xFFFFFFFF, s >> 32, v & 0xFFFFFFFF, v >> 32), timeout),
+                     len(pkts) + 64, timeout)
+
+  def kick(self, addr: int, nbytes: int, timeout: float = 60.0) -> Event:
+    """Submit the command buffer at NoC address `addr`; its last packet must signal `self.timeline + 1`."""
+    if addr % 64 or nbytes % fw.CP_PKT_BYTES: raise ValueError("unaligned command buffer")
+    seq = self.timeline + 1
+    self.signal.wait(seq - self.depth, timeout)   # the ring entry is free once the submission that used it is done
+    at = (self.ring + seq % self.depth * fw.CP_IB_BYTES) // 4
+    self.window[at], self.window[at + 1], self.window[at + 2] = addr & 0xFFFFFFFF, addr >> 32, nbytes
+    self.window[self.wptr // 4] = seq & 0xFFFFFFFF
+    self.timeline = seq
+    return Event((self.signal, seq))
+
+  def _alloc(self, n: int, timeout: float) -> int:
+    n = round_up(n, 64)
+    if n > self.arena_size: raise ValueError(f"{n} bytes exceed the {self.arena_size}-byte command arena")
+    deadline = time.monotonic() + timeout
+    while True:
+      if self.live:
+        tail = self.live[0][0]
+        if self.head >= tail:   # free: [head, end) then [0, tail)
+          if self.head + n > self.arena_size and n < tail: self.head = 0
+          ok = self.head + n <= self.arena_size and (self.head > 0 or n < tail)
+        else: ok = self.head + n < tail
+      else: self.head, ok = 0, True
+      if ok: break
+      done = self.signal.value
+      if self.live[0][1] > done and time.monotonic() > deadline: raise TimeoutError("command arena is full")
+      while self.live and self.live[0][1] <= done: self.live.popleft()
+    off = self.head
+    self.head += n
+    self.live.append((off, self.timeline + 1))
+    return self.arena_off + off
+
+# ---- Host memory ----
+
+class Pinned:
+  """Page-aligned host memory cards can DMA to and from: pinned into a card the first time a copy there uses it (one
+  buffer can serve several cards, each copying its own part), unpinned on close. Copies to and from it are pure DMA
+  packets, so they run on the copy queue while kernels run."""
+  def __init__(self, nbytes: int):
+    self.nbytes = round_up(max(nbytes, 1), mmap.PAGESIZE)
+    self.va = map_memory(self.nbytes, flags=mmap.MAP_PRIVATE)
+    self.mem, self.maps, self.closed = view_at(self.va, self.nbytes), {}, False
+
+  def addr(self, device: Device) -> int:
+    if (a := self.maps.get(device)) is None:
+      if self.closed: raise ValueError("pinned memory is closed")
+      if not device.card.can_pin: raise RuntimeError("this backend cannot pin host memory")
+      a = self.maps[device] = device.card.pin(self.va, self.nbytes)
+      device._pinned.add(self)
+    return a
+
+  def numpy(self, dtype=np.uint8, offset: int = 0, count: int = -1) -> np.ndarray:
+    return np.frombuffer(self.mem, dtype, count, offset)
+
+  def unmap(self, device: Device):
+    if self.maps.pop(device, None) is None: return
+    device._pinned.discard(self)
+    if not device.closed: device.synchronize()   # no copy still reads or writes it (Device.close unmaps after its reset)
+    device.card.unpin(self.va, self.nbytes)
 
   def close(self):
-    self.release_pins(reset=True)
-    if self.pool: self.pool.shutdown()
-
-  def _staged(self, size: int, timeout: float):
-    for off in range(0, size, self.stage_size):
-      i, self.slot = self.slot, self.slot ^ 1
-      self.signal.wait(self.slot_done[i], timeout)
-      yield off, min(self.stage_size, size - off), self.stage_base + i * self.stage_size, i
-
-  def _direct(self, dev_addr: int, host: memoryview, to_device: bool, timeout: float) -> bool:
-    page, n = mmap.PAGESIZE, len(host)
-    if (va := buffer_address(host)) % 64: return False
-    def copy_chunk(at: int, noc: int, size: int) -> int:
-      d, h = dev_addr + (at - va), noc
-      return self.submit(d, h, size, timeout) if to_device else self.submit(h, d, size, timeout)
-    if n < self.PIN_CHUNK // 4 or not self.card.can_pin: return False
-    chunks, at = [], va
-    while at < va + n:
-      stop, pin_va = min(va + n, at // page * page + self.PIN_CHUNK), at // page * page
-      chunks.append((at, stop, pin_va, round_up(stop, page) - pin_va))
-      at = stop
-    pool, pin = self._pool(), lambda c: self.card.pin(c[2], c[3], read_only=to_device)
-    pins = collections.deque((c, pool.submit(pin, c)) for c in chunks[:self.PIN_DEPTH])
-    copying, unpins = collections.deque(), []
-    def retire():
-      c, val = copying[0]
-      try: self.signal.wait(val, timeout)
-      except BaseException:
-        for chunk, value in copying:
-          self.pending_pins.append((value, chunk[2], chunk[3], memoryview(host)))
-        copying.clear()
-        raise
-      copying.popleft()
-      unpins.append(pool.submit(self.card.unpin, c[2], c[3]))
+    if self.closed: return
+    self.closed = True
     try:
-      for k, c in enumerate(chunks):
-        try: noc = pins.popleft()[1].result()
-        except OSError:
-          if k == 0: return False
-          raise
-        if k + self.PIN_DEPTH < len(chunks): pins.append((nxt := chunks[k + self.PIN_DEPTH], pool.submit(pin, nxt)))
-        try: val = copy_chunk(c[0], noc + (c[0] - c[2]), c[1] - c[0])
-        except BaseException:
-          self.card.unpin(c[2], c[3])
-          raise
-        copying.append((c, val))
-        if len(copying) > self.PIN_DEPTH: retire()
-    finally:
-      try:
-        while copying: retire()
-      finally:
-        for c, f in pins:
-          try: f.result()
-          except OSError: continue
-          unpins.append(pool.submit(self.card.unpin, c[2], c[3]))
-        for f in unpins: f.result()
-    return True
+      for d in list(self.maps): self.unmap(d)
+    finally: libc.munmap(self.va, self.nbytes)
 
-  def _pool(self) -> concurrent.futures.ThreadPoolExecutor:
-    if self.pool is None: self.pool = concurrent.futures.ThreadPoolExecutor(self.COPY_THREADS)
-    return self.pool
+  def __enter__(self): return self
+  def __exit__(self, *_): self.close()
 
-  def _memcpy(self, dst: int, src: int, n: int):
-    part = round_up(-(-n // self.COPY_THREADS), 64)
-    list(self._pool().map(lambda at: ctypes.memmove(dst + at, src + at, min(part, n - at)), range(0, n, part)))
-
-  def copyin(self, dest: int, src, timeout: float = 60.0):
-    with memoryview(src).cast("B") as host:
-      if self._direct(dest, host, True, timeout): return
-      va = buffer_address(host)
-      for off, n, buf, slot in self._staged(len(host), timeout):
-        self._memcpy(self.host.addr + buf, va + off, n)
-        self.slot_done[slot] = self.submit(dest + off, self.host.noc_addr + buf, n, timeout)
-    self.synchronize(timeout)
-
-  def copyout(self, dest, src: int, timeout: float = 60.0):
-    with memoryview(dest).cast("B") as host:
-      if host.readonly: raise ValueError("copyout needs a writable buffer")
-      if self._direct(src, host, False, timeout): return
-      va = buffer_address(host)
-      def drain(off, n, buf, val):
-        self.signal.wait(val, timeout)
-        self._memcpy(va + off, self.host.addr + buf, n)
-      pending = None
-      for off, n, buf, slot in self._staged(len(host), timeout):
-        self.slot_done[slot] = val = self.submit(self.host.noc_addr + buf, src + off, n, timeout)
-        if pending: drain(*pending)
-        pending = off, n, buf, val
-      if pending: drain(*pending)
+# ---- Buffers ----
 
 TILE_DTYPES = (dtypes.bf16, dtypes.fp16, dtypes.fp32, dtypes.i32, dtypes.u32, dtypes.u8, dtypes.e4m3)
 
@@ -416,7 +248,7 @@ class Buffer:
     if self.host: return np.ndarray(self.shape, self.numpy_type, self.device.host.mem, self.offset)
     self.device.synchronize()
     out = np.empty(self.stored, self.numpy_type)
-    if self.nbytes: self.device.dma.copyout(out, self.addr)
+    if self.nbytes: self.device.copyout(out, self.addr)
     return out.reshape(*self.stored[:-2], self.stored[-2] // 32, self.stored[-1] // 32, 1024) if self.tiled else out
 
   def numpy(self) -> np.ndarray:
@@ -444,31 +276,44 @@ class Buffer:
       return self
     data = memoryview(np.ascontiguousarray(x)).cast("B")
     if len(data) != self.nbytes: raise ValueError(f"{len(data)} bytes into a {self.nbytes}-byte buffer")
-    self.device.dma.copyin(self.addr, data)
+    self.device.copyin(self.addr, data)
     return self
 
   def __repr__(self):
     return f"Buffer({self.shape}, {self.dtype}{', raw' if not self.tiled and not self.host else ''}{', host' if self.host else ''})"
 
+# ---- Device ----
+
+Place = Buffer | Pinned | int   # where a copy reads or writes: a Buffer, pinned host memory, or a raw NoC address
+
+def copy_packets(copies: Sequence[tuple[int, int, int]]) -> bytes:
+  return b"".join(packet(fw.PKT_COPY, 0, (d := dst + at) & 0xFFFFFFFF, d >> 32, (s := src + at) & 0xFFFFFFFF, s >> 32,
+                         min(MAX_COPY, size - at))
+                  for dst, src, size in copies for at in range(0, size, MAX_COPY))
+
 class Device:
   """An open card. Device(i) opens card i once per process and returns the same object after that (buffers made with
   device=i use it too)."""
   kernel_data_base = fw.CTRL_BASE + fw.CTRL_MAX   # past the control window the firmware zeroes after each kernel
-  _cp_window: Words  # the CP core's L1, set by _boot_cp
   _open: dict[int, Device] = {}
 
   def __new__(cls, index: int = 0):
-    if (d := cls._open.get(index)) is not None and not d.closed: return d
-    return super().__new__(cls)
+    if (d := cls._open.get(index)) is None or d.closed:
+      d = super().__new__(cls)
+      d._init(index)
+      cls._open[index] = d
+    return d
 
-  def __init__(self, index: int = 0):
-    if Device._open.get(index) is self: return   # already open (cached by __new__)
-    Device._open[index] = self
+  def _init(self, index: int):
     self.index, self.rank, self.num_devices = index, 0, 1
-    self.link: Any = None
-    self.card, self.booted, self.closed = open_card(index), False, False
+    self.link: Any = None   # set by bh.connect
+    self.card, self.closed = open_card(index), False
     self._counters = None   # tinybh.counters.HwCounters, set up on the first profile=True launch
     self._loaded: dict[Program, Loaded] = {}
+    self._kernels: dict[bytes, int] = {}   # packed kernel -> its address in the CP's L1
+    self._kernels_top = fw.CP_KERNELS
+    self._pinned: set[Pinned] = set()
+    self._pool: concurrent.futures.ThreadPoolExecutor | None = None
     try:
       self.cols = (self.card.telemetry(TAG_ENABLED_TENSIX_COL) & 0x3FFF).bit_count()
       if self.cols not in (12, 14): raise RuntimeError(f"unsupported {self.card.name}: {self.cols} Tensix columns")
@@ -479,41 +324,42 @@ class Device:
       self.workers = [(x, y) for x in range(1, right + 1) if x not in (8, 9) for y in range(2, 12)
                       if (x, y) not in (self.dma_core, self.cp_core)]
       self._reset(self.grid)
-      self.booted = True
-      # Host memory: [signal page | heap for host buffers/cmdbufs | 2 DMA staging slots | unused 32 MiB tail].
-      stage_base, stage_size = 64 << 20, 8 << 20
-      self.host = self.card.alloc_host(stage_base + 2 * stage_size + (32 << 20))
-      self.kernel_signal = Signal(self.host, 16)
-      self.kernel_sequence = 0
-      self.heap, self.heap_end, self.dram_top = mmap.PAGESIZE, stage_base, 0
-      self.dram_limit = self.dram_banks * DRAM_BANK_SIZE
+      # Host memory: [timelines | heap: host buffers, graphs, command arenas | 2 staging slots | unused 32 MiB tail].
+      # DMA from the last 16 MiB of a pin runs at ~33 GB/s instead of ~56 (cause unknown), so nothing lives there.
+      self.stage_off = 64 << 20
+      self.host = self.card.alloc_host(self.stage_off + 2 * STAGE + (32 << 20))
+      self.heap, self.dram_top = mmap.PAGESIZE, 0
       self.bank_top = [DRAM_BANK_SIZE] * self.dram_banks
-      self._pinned: set[PinnedMemory | SharedPinnedMemory] = set()
-      arena = 2 << 20
-      self.dma = DMA(self.card, self.host, stage_base, stage_size, self.alloc_host(arena, align=4096), arena)
-      self._kernels: dict[bytes, int] = {}   # packed kernel -> its address in the CP's L1
-      self._kernels_top = fw.CP_KERNELS
-      self._cp_submitted = 0
-      # Each ring slot holds up to 4 packets (TS0 + EXEC + TS1 + SIGNAL = 256B) + 128B kernargs.
-      self._run_slot_stride = 256 + fw.ARG_BYTES
-      self._run_ring_off = self.alloc_host(fw.CP_DEPTH * self._run_slot_stride, align=64)
-      self._run_ring_seq = [0] * fw.CP_DEPTH
       self.profile_ts = self.alloc_host(16, align=16)   # CP wall clock before/after the last EXEC_PROFILE launch
-      self._boot_dma()
-      self._boot_cp()
+      self._staged = [Event(), Event()]                 # the last copy through each staging slot
+      self.dma = self._boot(self.dma_core, fw.dma_images(self.dram_banks), fw.DMA_BRISC_BASE, fw.DMA_READY,
+                            Queue(self, self.dma_core, fw.DMA_RING, fw.DMA_WPTR, fw.DMA_DEPTH, 0, 2 << 20))
+      self.cp = self._boot(self.cp_core, (fw.cp_image(self.dram_banks),), fw.CP_BRISC_BASE, fw.CP_READY,
+                           Queue(self, self.cp_core, fw.CP_RING, fw.CP_WPTR, fw.CP_DEPTH, 16, 2 << 20))
       self._boot_workers()
     except BaseException:
       self.close()
       raise
     atexit.register(self.close)
 
-  # ---- Frontend: compile, graph ----
+  # ---- Kernels ----
 
   def load(self, program: Program) -> Loaded:
     if (ld := self._loaded.get(program)) is None:
       addr, nbytes = self.load_code(program.images, ctrl_bytes=program.layout.ctrl_bytes)
       ld = self._loaded[program] = Loaded(program, addr, nbytes, self.launch_grid(program.kernel.grid))
     return ld
+
+  def load_code(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int]:
+    blob = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
+    if (addr := self._kernels.get(blob)) is None:
+      addr = self._kernels_top
+      if addr + len(blob) > fw.L1_SIZE:
+        raise MemoryError(f"CP kernel cache is full: {len(self._kernels)} kernels use {addr - fw.CP_KERNELS} of "
+                          f"{fw.L1_SIZE - fw.CP_KERNELS} bytes, {len(blob)} more requested")
+      self.card.write(self.cp_core, addr, blob)   # lands before any later doorbell (posted writes, same core, in order)
+      self._kernels[blob], self._kernels_top = addr, addr + len(blob)
+    return addr, len(blob)
 
   def launch_grid(self, grid: tuple[int, ...] | None) -> Grid:
     """A kernel grid as (gx, gy, n): the first n workers of the gx x gy block of logical worker columns x rows, in
@@ -535,164 +381,108 @@ class Device:
     gx, gy, n = grid
     return [(x + (3 if x >= 7 else 1), y + 2) for x in range(gx) for y in range(gy)][:n]
 
-  # ---- Low-level runtime ----
+  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, *, flags: int = 0) -> Event:
+    pkts = exec_packet(kern_addr, kern_bytes, grid, self.cp.stage(args) if args else 0, len(args), flags)
+    if flags & fw.EXEC_PROFILE:
+      ts = self.host.noc_addr + self.profile_ts
+      pkts = (packet(fw.PKT_TIMESTAMP, 0, ts & 0xFFFFFFFF, ts >> 32) + pkts +
+              packet(fw.PKT_TIMESTAMP, 0, (ts + 8) & 0xFFFFFFFF, (ts + 8) >> 32))
+    return self.cp.run(pkts)
+
+  # ---- Timelines ----
+
+  def last_event(self) -> Event:
+    """The compute timeline's latest submitted work."""
+    return Event((self.cp.signal, self.cp.timeline))
+
+  def wait_for(self, *events: Event) -> Event:
+    """Make every kernel queued after this call wait (on the device) until `events` are done; the host returns at once."""
+    return self.cp.run(pkts) if (pkts := self.cp.wait_packets(events)) else self.last_event()
 
   def synchronize(self, timeout: float = 10.0):
-    self.dma.synchronize(timeout)
-    if self.kernel_sequence: self.kernel_signal.wait(self.kernel_sequence, timeout)
+    for q in (self.dma, self.cp): q.signal.wait(q.timeline, timeout)
 
-  # ---- Copy queue: copies that overlap kernels ----
+  # ---- Copies ----
 
-  def pinned(self, nbytes: int) -> PinnedMemory:
-    """Host memory pinned for the life of the object, for async copies (see `copy`)."""
-    return PinnedMemory(self, nbytes)
-
-  def _noc(self, x: Buffer | PinnedMemory | SharedPinnedMemory | int, off: int) -> int:
+  def _noc(self, x: Place, off: int) -> int:
     if isinstance(x, int): return x + off
-    if isinstance(x, SharedPinnedMemory):
+    if isinstance(x, Pinned):
       if not 0 <= off <= x.nbytes: raise ValueError("offset outside pinned memory")
-      return x.addr_for(self) + off
-    if isinstance(x, PinnedMemory):
-      if not 0 <= off <= x.nbytes: raise ValueError("offset outside pinned memory")
-      return x.addr + off
+      return x.addr(self) + off
+    if x.device is not self: raise ValueError("a Buffer of another device")
     return x.addr + off
 
-  def copies(self, copies: Sequence[tuple[Buffer | PinnedMemory | SharedPinnedMemory | int, int,
-                                          Buffer | PinnedMemory | SharedPinnedMemory | int, int, int]], *,
-             after: Event | CopyEvent | MultiEvent | MultiCopyEvent | Sequence[Event | CopyEvent | MultiEvent | MultiCopyEvent] = ()) -> CopyEvent:
+  def copies(self, copies: Sequence[tuple[Place, int, Place, int, int]], *, after: Event | Sequence[Event] = ()) -> Event:
     """Queue copies [(dst, dst_off, src, src_off, nbytes), ...] on the DMA core as one command buffer and return at once.
-    dst/src: a DRAM or host Buffer, PinnedMemory, SharedPinnedMemory, or a raw NoC address. The copies start once every
-    event in `after` is done (kernels on this device's compute timeline, or earlier copies), checked on the device."""
-    pkts = bytearray()
-    flat: list[Event | CopyEvent] = []
-    for ev in (after,) if isinstance(after, (Event, CopyEvent, MultiEvent, MultiCopyEvent)) else after:
-      if isinstance(ev, (MultiEvent, MultiCopyEvent)): flat.extend(ev.events)
-      else: flat.append(ev)
-    for ev in flat:
-      if ev.device is not self: continue
-      if isinstance(ev, Event):
-        if ev.sequence and not ev.done: pkts += DMA.wait_packet(self.kernel_signal.addr, ev.sequence)
-      elif not ev.done: pkts += DMA.wait_packet(self.dma.signal.addr, ev.value)
-    pkts += DMA.copy_packets([(self._noc(d, do), self._noc(s, so), n) for d, do, s, so, n in copies if n])
-    return CopyEvent(self, self.dma.run(pkts))
+    They start once every event in `after` (kernels or copies of this device) is done, checked on the device."""
+    pkts = self.dma.wait_packets((after,) if isinstance(after, Event) else after)
+    return self.dma.run(pkts + copy_packets([(self._noc(d, do), self._noc(s, so), n) for d, do, s, so, n in copies if n]))
 
-  def copy(self, dst: Buffer | PinnedMemory | int, src: Buffer | PinnedMemory | int, nbytes: int | None = None, *,
-           dst_off: int = 0, src_off: int = 0, after: Event | CopyEvent | Sequence[Event | CopyEvent] = ()) -> CopyEvent:
+  def copy(self, dst: Place, src: Place, nbytes: int | None = None, *, dst_off: int = 0, src_off: int = 0,
+           after: Event | Sequence[Event] = ()) -> Event:
     """Async copy on the DMA queue (see `copies`)."""
     if nbytes is None: nbytes = min(getattr(dst, "nbytes", 1 << 62) - dst_off, getattr(src, "nbytes", 1 << 62) - src_off)
     return self.copies([(dst, dst_off, src, src_off, nbytes)], after=after)
 
-  def last_event(self) -> Event:
-    """The compute timeline's latest submitted work."""
-    return Event(self, self.kernel_sequence)
+  def _memcpy(self, dst: int, src: int, n: int):
+    if self._pool is None: self._pool = concurrent.futures.ThreadPoolExecutor(COPY_THREADS)
+    part = round_up(-(-n // COPY_THREADS), 64)
+    list(self._pool.map(lambda at: ctypes.memmove(dst + at, src + at, min(part, n - at)), range(0, n, part)))
 
-  def wait_for(self, *events: CopyEvent | Event) -> Event:
-    """Make every kernel queued after this call wait (on the device) until `events` are done; the host returns at once."""
-    pkts = bytearray()
-    for ev in events:
-      if isinstance(ev, CopyEvent):
-        if not ev.done: pkts += DMA.wait_packet(self.dma.signal.addr, ev.value)
-      elif not ev.done: pkts += DMA.wait_packet(self.kernel_signal.addr, ev.sequence)
-    if not pkts: return self.last_event()
-    slot = self.kernel_sequence % fw.CP_DEPTH
-    if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
-    cmd_off = self._run_ring_off + slot * self._run_slot_stride
-    sequence, sig = self.kernel_sequence + 1, self.kernel_signal
-    pkts = pkts + _pkt(fw.PKT_SIGNAL, 0, sig.addr & 0xFFFFFFFF, sig.addr >> 32,
-                                                     sequence & 0xFFFFFFFF, sequence >> 32)
-    if len(pkts) > self._run_slot_stride: raise ValueError("too many events for one wait")
-    self.host.mem[cmd_off:cmd_off + len(pkts)] = pkts
-    self.kernel_sequence = sequence
-    self._run_ring_seq[slot] = sequence
-    self.submit_cp(self.host.noc_addr + cmd_off, len(pkts))
-    return Event(self, sequence)
+  def _stage_slots(self, n: int, timeout: float):
+    for i, off in enumerate(range(0, n, STAGE)):
+      self._staged[i % 2].wait(timeout)
+      yield off, min(STAGE, n - off), self.stage_off + i % 2 * STAGE, i % 2
 
-  def stop(self):
-    for rect in self.worker_rects: self._reset(rect)
+  def copyin(self, dest: int, src, timeout: float = 60.0):
+    """Copy any host buffer to the NoC address `dest` through the staging slots, and wait."""
+    with memoryview(src).cast("B") as host:
+      va = buffer_address(host)
+      for off, n, stage, i in self._stage_slots(len(host), timeout):
+        self._memcpy(self.host.addr + stage, va + off, n)
+        self._staged[i] = self.dma.run(copy_packets([(dest + off, self.host.noc_addr + stage, n)]))
+    Event.join(self._staged).wait(timeout)
+
+  def copyout(self, dest, src: int, timeout: float = 60.0):
+    """Copy from the NoC address `src` into a writable host buffer through the staging slots."""
+    with memoryview(dest).cast("B") as host:
+      if host.readonly: raise ValueError("copyout needs a writable buffer")
+      va, pending = buffer_address(host), None
+      def drain(off, n, stage, i):
+        self._staged[i].wait(timeout)
+        self._memcpy(va + off, self.host.addr + stage, n)
+      for off, n, stage, i in self._stage_slots(len(host), timeout):
+        self._staged[i] = self.dma.run(copy_packets([(self.host.noc_addr + stage, src + off, n)]))
+        if pending: drain(*pending)   # drain the previous slot while this one fills
+        pending = off, n, stage, i
+      if pending: drain(*pending)
+
+  # ---- Memory ----
 
   def alloc_dram(self, size: int, page: int = DRAM_PAGE_MAX, *, bank: int | None = None) -> int:
     banks = self.dram_banks
     if size < 0: raise MemoryError(f"can't allocate {size} bytes of DRAM")
     if bank is not None:
       if not 0 <= bank < banks: raise ValueError(f"invalid DRAM bank {bank} (have {banks})")
-      aligned = round_up(size, 64)
-      offset = self.bank_top[bank] - aligned
+      offset = self.bank_top[bank] - round_up(size, 64)
       if offset < self.dram_top // banks:
         raise MemoryError(f"can't allocate {size} bytes on DRAM bank {bank}: collided with interleaved region")
       self.bank_top[bank] = offset
       return dram_bank(bank, offset, banks)
     offset = round_up(self.dram_top, banks * page)
     end = round_up(offset + round_up(size, banks * page), banks * DRAM_PAGE_MAX)
-    if end > self.dram_limit or end // banks > min(self.bank_top):
+    if end > banks * DRAM_BANK_SIZE or end // banks > min(self.bank_top):
       raise MemoryError(f"can't allocate {size} bytes of interleaved DRAM")
     self.dram_top = end
     return dram(offset, page, banks)
 
   def alloc_host(self, size: int, align: int = 64) -> int:
     offset = round_up(self.heap, align)
-    if offset + size > self.heap_end: raise MemoryError(f"host heap is full: {size} bytes requested")
+    if offset + size > self.stage_off: raise MemoryError(f"host heap is full: {size} bytes requested")
     self.heap = offset + size
     return offset
 
-  def load_code(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int]:
-    blob = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
-    if (addr := self._kernels.get(blob)) is None:
-      addr = self._kernels_top
-      if addr + len(blob) > fw.L1_SIZE:
-        raise MemoryError(f"CP kernel cache is full: {len(self._kernels)} kernels use {addr - fw.CP_KERNELS} of "
-                          f"{fw.L1_SIZE - fw.CP_KERNELS} bytes, {len(blob)} more requested")
-      self.card.write(self.cp_core, addr, blob)   # lands before any later doorbell (posted writes, same core, in order)
-      self._kernels[blob], self._kernels_top = addr, addr + len(blob)
-    return addr, len(blob)
-
-  def submit_cp(self, cmdbuf_addr: int, cmdbuf_bytes: int, timeout: float = 10.0) -> int:
-    if cmdbuf_addr % 64 or cmdbuf_bytes % fw.CP_PKT_BYTES: raise ValueError("unaligned CP command buffer")
-    seq = self._cp_submitted + 1
-    deadline = time.monotonic() + timeout
-    while seq - self._cp_window[fw.CP_RPTR // 4] > fw.CP_DEPTH:
-      if time.monotonic() > deadline: raise TimeoutError("CP ring full")
-    at = (fw.CP_RING + (seq % fw.CP_DEPTH) * fw.CP_IB_BYTES) // 4
-    self._cp_window[at + 0] = cmdbuf_addr & 0xFFFFFFFF
-    self._cp_window[at + 1] = cmdbuf_addr >> 32
-    self._cp_window[at + 2] = cmdbuf_bytes
-    self._cp_window[at + 3] = 0
-    self._cp_window[fw.CP_WPTR // 4] = seq & 0xFFFFFFFF
-    self._cp_submitted = seq
-    return seq
-
-  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, *, flags: int = 0) -> Event:
-    slot = self.kernel_sequence % fw.CP_DEPTH
-    if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
-    cmd_off = self._run_ring_off + slot * self._run_slot_stride
-    args_off = cmd_off + 256
-    if args: self.host.mem[args_off:args_off + len(args)] = args
-    args_addr = self.host.noc_addr + args_off if args else 0
-    sequence = self.kernel_sequence + 1
-
-    off = cmd_off
-    profile = bool(flags & fw.EXEC_PROFILE)
-    ts = self.host.noc_addr + self.profile_ts
-    if profile:
-      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, ts & 0xFFFFFFFF, ts >> 32, *(0,) * 12)
-      off += 64
-
-    self.host.mem[off:off + 64] = exec_packet(kern_addr, kern_bytes, grid, args_addr, len(args), flags)
-    off += 64
-
-    if profile:
-      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, (ts + 8) & 0xFFFFFFFF, (ts + 8) >> 32, *(0,) * 12)
-      off += 64
-
-    sig = self.kernel_signal
-    struct.pack_into("<16I", self.host.mem, off,
-                     fw.PKT_SIGNAL, 0, sig.addr & 0xFFFFFFFF, sig.addr >> 32,
-                     sequence & 0xFFFFFFFF, sequence >> 32, *(0,) * 10)
-    off += 64
-
-    self.kernel_sequence = sequence
-    self._run_ring_seq[slot] = sequence
-    self.submit_cp(self.host.noc_addr + cmd_off, off - cmd_off)
-    return Event(self, sequence)
+  # ---- Boot and shutdown ----
 
   def close(self):
     if self.closed: return
@@ -702,64 +492,32 @@ class Device:
       except Exception: pass
     self.closed = True
     try:
-      if self.booted: self._reset(self.grid)
-      for pm in list(getattr(self, "_pinned", ())): pm.close()
-      if hasattr(self, "dma"): self.dma.close()
+      if hasattr(self, "grid"): self._reset(self.grid)
+      for pm in list(self._pinned): pm.unmap(self)
+      if self._pool: self._pool.shutdown()
       if hasattr(self, "host"): self.host.close()
     finally: self.card.close()
 
   def _reset(self, rect: Core | CoreRect):
     self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL | 0x180BF)
 
-  def _boot_dma(self):
-    core, (brisc, ncrisc) = self.dma_core, fw.dma_images(self.dram_banks)
-    self.card.write(core, fw.DMA_WPTR, bytes(64))
-    self.card.write(core, fw.DMA_BRISC_BASE, brisc)
-    self.card.write(core, fw.DMA_NCRISC_BASE, ncrisc)
-    self.card.write32(core, 0, isa.jal(imm=fw.DMA_BRISC_BASE))
+  def _boot(self, core: Core, images: Sequence[bytes], base: int, ready: int, q: Queue) -> Queue:
+    # the DMA core runs BRISC and NCRISC images back to back from `base`; the CP runs one BRISC image
+    self.card.write(core, fw.CP_STATE, bytes(fw.CP_STATE_SIZE))   # doorbell and ready flags (same offsets on both)
+    self.card.write(core, base, images[0])
+    if len(images) > 1: self.card.write(core, fw.DMA_NCRISC_BASE, images[1])
+    self.card.write32(core, 0, isa.jal(imm=base))
     self.card.write32(core, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
-    self.dma.window = self.card.window(core)
     deadline = time.monotonic() + 5.0
-    while self.dma.window[fw.DMA_READY // 4] != 1:
-      if time.monotonic() > deadline: raise TimeoutError("DMA core failed to boot")
-
-  def _boot_cp(self):
-    core, image = self.cp_core, fw.cp_image(self.dram_banks)
-    state = bytearray(fw.CP_STATE_SIZE)
-    self.card.write(core, fw.CP_STATE, state)
-    self.card.write(core, fw.CP_BRISC_BASE, image)
-    self.card.write32(core, 0, isa.jal(imm=fw.CP_BRISC_BASE))
-    self.card.write32(core, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
-    self._cp_window = self.card.window(core)
-    deadline = time.monotonic() + 5.0
-    while self._cp_window[fw.CP_READY // 4] != 1:
-      if time.monotonic() > deadline: raise TimeoutError("CP core failed to boot")
-
-  def _release_tensix(self):
-    def code(*w): return struct.pack(f"<{len(w)}I", *w)
-    def done(k): return [isa.addi(rd=6, imm=1), isa.sw(rs1=0, rs2=6, imm=0x7F0 + 4 * k)]
-    sems = [w for i in range(8) for w in (isa.addi(rd=6, imm=1), isa.sw(rs1=5, rs2=6, imm=0x20 + 4 * i), isa.sw(rs1=5, rs2=6, imm=0x20 + 4 * i))]
-    trisc0 = code(isa.lui(rd=5, imm=0xFFE80), *sems, *sems, *done(0), isa.jal(imm=0))
-    nop = [isa.UNPACR_NOP(unpacker=u, set_dvalid=1, mode=1) for u in (0, 1)]
-    brisc = code(isa.fence(), isa.lw(rd=6, imm=0x7F0), isa.beq(rs1=6, rs2=0, imm=-8), isa.lui(rd=5, imm=fw.INSTRN_BUF >> 12),
-                 *[w for n in nop for w in (isa.lui(rd=6, imm=(n + 0x800) >> 12), isa.addi(rd=6, rs1=6, imm=(n & 0xFFF) - ((n & 0x800) << 1)),
-                   isa.sw(rs1=5, rs2=6))], *done(1), isa.jal(imm=0))
-    for rect in self.worker_rects:
-      self.card.write(rect, 0, code(isa.jal(imm=0x10100)) + bytes(0x7EC) + bytes(16))
-      self.card.write(rect, 0x10000, trisc0.ljust(0x100, b"\0") + brisc)
-      self.card.write32(rect, fw.TRISC0_RESET_PC, 0x10000)
-      self.card.write32(rect, fw.TRISC_RESET_PC_OVERRIDE, 1)
-      self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~(fw.RESET_BRISC | 1 << 12))
-    deadline = time.monotonic() + 0.5
-    while any(self.card.read32(c, 0x7F4) != 1 for c in self.workers) and time.monotonic() < deadline: pass
-    for rect in self.worker_rects: self._reset(rect)
+    while q.window[ready // 4] != 1:
+      if time.monotonic() > deadline: raise TimeoutError(f"core {core} failed to boot")
+    return q
 
   def _boot_workers(self):
     header = bytearray(fw.WORKER_FW_BASE)
     struct.pack_into("<I", header, 0, isa.jal(imm=fw.WORKER_FW_BASE))
     struct.pack_into(f"<{len(fw.DRAM_PORT_COORDS)}H", header, fw.DRAM_PORTS, *fw.DRAM_PORT_COORDS)
     payload = bytes(header) + fw.worker_image(self.cols, self.dram_banks)
-    self._release_tensix()
     for rect in self.worker_rects:
       self.card.write(rect, 0, payload)
       # Zero hot GP_L1 control region (4 KiB of CBs + sflags) once at boot; worker firmware zeroes each kernel's ctrl_bytes on return.
@@ -799,7 +557,7 @@ def _zero(b: Buffer) -> Buffer:
     return b
   chunk = bytes(min(b.nbytes, 16 << 20))
   for off in range(0, b.nbytes, len(chunk) or 1):
-    b.device.dma.copyin(b.addr + off, memoryview(chunk)[:min(len(chunk), b.nbytes - off)])
+    b.device.copyin(b.addr + off, memoryview(chunk)[:min(len(chunk), b.nbytes - off)])
   return b
 
 # Raw (untiled) buffers: only for Inkling's pre-packed layouts and host staging tables. Not part of the API; these go
@@ -840,10 +598,9 @@ def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = 
   if (cap := ACTIVE_GRAPH.get()) is not None:
     if profile: raise ValueError(f"{program.name}(): profile=True is eager only, not inside a @graph")
     cap.record(target, ld, bound, block, g, tag)
-    return Event(target, 0)
+    return Event()
   flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
-  name = tag or ld.name
   if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, flags=flags)
   from .counters import profile_launch
-  return profile_launch(target, target.grid_workers(g), name, lambda: target._launch_exec(
+  return profile_launch(target, target.grid_workers(g), tag or ld.name, lambda: target._launch_exec(
     ld.prog_addr, ld.prog_bytes, block, g, flags=flags | fw.EXEC_PROFILE))

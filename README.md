@@ -42,13 +42,13 @@ step(x, g, y).wait()                      # 1st call captures; later calls repla
 ### Overlap copies with kernels
 
 The DMA core runs its own HCQ2 queue (COPY / WAIT / SIGNAL packets, own timeline), independent of the CP.
-`dev.copy` / `dev.copies` return a `CopyEvent` immediately; `after=` orders a copy behind kernels (or copies) on
-the device, and `dev.wait_for(ev)` makes later kernels wait for a copy. Copies to and from `dev.pinned(n)` memory
+`dev.copy` / `dev.copies` return an `Event` immediately; `after=` orders a copy behind kernels (or copies) on
+the device, and `dev.wait_for(ev)` makes later kernels wait for a copy. Copies to and from `bh.Pinned(n)` memory
 are pure DMA: ~55 GB/s each way and ~63 GB/s DRAM to DRAM on a p150a (gen5 x16).
 
 ```python
 dev = bh.Device(0)                                 # the same open card the buffers above use
-pm = dev.pinned(y.nbytes)
+pm = bh.Pinned(y.nbytes)                           # pinned into a card on its first copy there
 step(x, g, y)                                      # kernels queued on the CP
 ev = dev.copy(pm, y, after=dev.last_event())       # copy-out runs once they finish, host returns at once
 other_step()                                       # ...meanwhile more kernels run

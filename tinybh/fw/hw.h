@@ -25,6 +25,7 @@
 #define NCRISC_GO        0x30     // BRISC -> NCRISC: dispatch slot address; NCRISC writes 0 when done
 #define WORK_READY       0x34     // BRISC sets 1 once resident boot completes
 #define STEP_EPOCH       0x38     // CP -> worker: launch epoch, written after the slot (same ordered VC)
+#define TRISC_BOOT       0x3C     // TRISC0 -> BRISC at boot: 1 once the semaphores are released
 // Double-buffered dispatch slots: launch `epoch` uses slot epoch & 1, written by the CP while the previous
 // launch is still running. Kernels get the slot address in a0; args are at offset 0.
 #define DISPATCH_SLOT0   0x40
@@ -44,10 +45,10 @@
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
 #define WORKER_FW_BASE   0x200
-#define WORKER_FW_END    0x900
-#define CODE_SLOT_BASE   0x900
+#define WORKER_FW_END    0xA00
+#define CODE_SLOT_BASE   0xA00
 #define CODE_SLOT_BYTES  0x10000
-#define CTRL_BASE        0x20900  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#define CTRL_BASE        0x20A00  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif
@@ -137,6 +138,7 @@
 #define INSTRN_BUF             0xFFE40000  // a store pushes one Tensix instruction
 #define PC_BUF                 0xFFE80000  // TRISC: blocking pop of the BRISC -> TRISC FIFO
 #define PCBUF(i)               (0xFFE80000 + (i) * 0x10000) // BRISC: push; read waits for TRISC i idle
+#define SEM_ACCESS(i)          (0xFFE80020 + 4 * (i))       // TRISC: load = semaphore i's value; store odd = decrement, even = increment
 #define TENSIX_CFG             0xFFEF0000  // Config bank (hw/cfg.py), 4 bytes per word
 
 // Config bank words boot touches (hw/cfg.py has the fields)
@@ -157,6 +159,8 @@
 #define SFPCONFIG_L11     0x910000B0  // SFPCONFIG(config_dest=LReg.NEG_ONE)
 #define SEMINIT_ALL       0xA31003FC  // SEMINIT(max_value=1, sem_sel=0xFF)
 #define CLEARDVALID_RESET 0x36000001  // CLEARDVALID(reset=1): Src bank pointers -> 0, every bank to the unpackers
+#define UNP_GIVE_SRCA     0x43000101  // UNPACR_NOP(unpacker=0, set_dvalid=1, mode=1): hand the SrcA bank to math
+#define UNP_GIVE_SRCB     0x43800101  // UNPACR_NOP(unpacker=1, set_dvalid=1, mode=1): hand the SrcB bank to math
 #define SETRWC_ZERO       0x3700000F  // SETRWC(BitMask=15)
 #define SETADCXY_ZERO     0x51E0000F  // SETADCXY(CntSetMask=7, BitMask=15)
 #define SETADCZW_ZERO     0x54E0000F  // SETADCZW(CntSetMask=7, BitMask=15)

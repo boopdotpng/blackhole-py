@@ -1,4 +1,4 @@
-"""Single-queue HCQ2 command buffer builder, @graph capture/replay (single and multi-device)."""
+"""HCQ2 packets and @graph capture/replay (one command buffer per device)."""
 from __future__ import annotations
 from contextvars import ContextVar
 import struct
@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from . import fw
 
 if TYPE_CHECKING:
-  from .device import Buffer, Device, Event, Loaded, MultiEvent, SharedPinnedMemory
+  from .device import Buffer, Device, Event, Loaded
 
 # The capture kernel calls are recorded into while a @graph function runs; None means kernels launch immediately.
 ACTIVE_GRAPH: ContextVar[_Capture | None] = ContextVar("tinybh_active_graph", default=None)
@@ -14,106 +14,13 @@ ACTIVE_GRAPH: ContextVar[_Capture | None] = ContextVar("tinybh_active_graph", de
 # Which workers a launch runs on: the first n of the gx x gy block of logical worker columns x rows, column-major.
 Grid = tuple[int, int, int]
 
+def packet(*words: int) -> bytes: return struct.pack("<16I", *words, *(0,) * (16 - len(words)))
+
 def exec_packet(kern_addr: int, kern_bytes: int, grid: Grid, args_addr: int, args_bytes: int, flags: int = 0) -> bytes:
   if kern_addr % 64 or kern_bytes % 64 or not fw.CP_KERNELS <= kern_addr <= fw.L1_SIZE - kern_bytes:
     raise ValueError(f"kernel {kern_addr:#x}+{kern_bytes:#x} is not in the CP kernel cache")
   _gx, gy, n = grid
-  return struct.pack("<8I", fw.PKT_EXEC, flags, kern_addr, kern_bytes, args_addr & 0xFFFFFFFF, args_addr >> 32, n << 8 | gy,
-                     args_bytes).ljust(64, b"\0")
-
-class CommandBuffer:
-  """Pre-encoded single-queue HCQ2 command buffer + contiguous kernargs living in pinned host memory."""
-  def __init__(self, device: Device, cmd_off: int, cmd_bytes: int, args_off: int = 0, args_bytes: int = 0,
-               signal_pkt_off: int | None = None):
-    self.device = device
-    self.cmd_off, self.cmd_bytes = cmd_off, cmd_bytes
-    self.cmd_addr = device.host.noc_addr + cmd_off
-    self.args_off, self.args_bytes = args_off, args_bytes
-    self.args_addr = device.host.noc_addr + args_off if args_bytes else 0
-    self.signal_pkt_off = signal_pkt_off
-    self._inflight_seq = 0
-
-  def fence(self, timeout: float = 10.0):
-    if self._inflight_seq:
-      self.device.kernel_signal.wait(self._inflight_seq, timeout)
-
-  def patch_arg_u64(self, rel_byte_off: int, value: int):
-    struct.pack_into("<Q", self.device.host.mem, self.args_off + rel_byte_off, value & 0xFFFFFFFFFFFFFFFF)
-
-  def prepare_submit(self, *, signal_timeline: bool = True) -> int:
-    seq = self.device.kernel_sequence
-    if signal_timeline and self.signal_pkt_off is not None:
-      seq += 1
-      struct.pack_into("<Q", self.device.host.mem, self.cmd_off + self.signal_pkt_off + 16, seq)
-      self.device.kernel_sequence = seq
-      self._inflight_seq = seq
-    return seq
-
-  def kick(self) -> None:
-    self.device.submit_cp(self.cmd_addr, self.cmd_bytes)
-
-  def submit(self, *, signal_timeline: bool = True) -> int:
-    if signal_timeline and self.signal_pkt_off is not None: self.fence()
-    seq = self.prepare_submit(signal_timeline=signal_timeline)
-    self.kick()
-    return seq
-
-class ComputeQueue:
-  """Minimal single-queue HCQ2 HWQueue builder emitting 64-byte packets for fw/cp.c."""
-  def __init__(self):
-    self.pkts = bytearray()
-    self.args = bytearray()
-    self.arg_patches: list[tuple[int, int]] = []  # (pkt_byte_off, rel_args_off)
-    self.last_signal_off: int | None = None
-
-  def _emit(self, *words: int) -> int:
-    off = len(self.pkts)
-    if len(words) > 16: raise ValueError("HCQ2 packet exceeds 16 words (64 bytes)")
-    self.pkts += struct.pack("<16I", *words, *(0,) * (16 - len(words)))
-    return off
-
-  def nop(self) -> ComputeQueue:
-    self._emit(fw.PKT_NOP)
-    return self
-
-  def wait(self, signal_addr: int, value: int, *, eq: bool = False) -> ComputeQueue:
-    self._emit(fw.PKT_WAIT, int(eq), signal_addr & 0xFFFFFFFF, signal_addr >> 32,
-               value & 0xFFFFFFFF, value >> 32)
-    return self
-
-  def signal(self, signal_addr: int, value: int, *, intermediate: bool = False) -> ComputeQueue:
-    off = self._emit(fw.PKT_SIGNAL, 0, signal_addr & 0xFFFFFFFF, signal_addr >> 32, value & 0xFFFFFFFF, value >> 32)
-    if not intermediate: self.last_signal_off = off   # the timeline signal, patched on every submit
-    return self
-
-  def alloc_args(self, initial: bytes = b"") -> int:
-    if len(initial) > fw.ARG_BYTES: raise ValueError(f"kernargs ({len(initial)} B) exceeds {fw.ARG_BYTES}-byte ABI limit")
-    rel = len(self.args)
-    block = bytearray(fw.ARG_BYTES)
-    block[:len(initial)] = initial
-    self.args += block
-    return rel
-
-  def exec(self, kern_addr: int, kern_bytes: int, grid: Grid, args_rel: int | None = None, *,
-           flags: int = 0, args_bytes: int = fw.ARG_BYTES) -> ComputeQueue:
-    off = len(self.pkts)
-    self.pkts += exec_packet(kern_addr, kern_bytes, grid, 0, args_bytes if args_rel is not None else 0, flags)
-    if args_rel is not None: self.arg_patches.append((off, args_rel))   # args address patched in build()
-    return self
-
-  def build(self, device: Device) -> CommandBuffer:
-    if not self.pkts: self.nop()
-    args_off = device.alloc_host(len(self.args), align=64) if self.args else 0
-    if self.args:
-      device.host.mem[args_off:args_off + len(self.args)] = self.args
-    args_base = device.host.noc_addr + args_off if self.args else 0
-    for pkt_off, rel in self.arg_patches:
-      struct.pack_into("<Q", self.pkts, pkt_off + 16, args_base + rel)
-    cmd_off = device.alloc_host(len(self.pkts), align=64)
-    device.host.mem[cmd_off:cmd_off + len(self.pkts)] = self.pkts
-    return CommandBuffer(device, cmd_off, len(self.pkts), args_off, len(self.args), self.last_signal_off)
-
-# ---- Graphs: capture a function's kernel calls, replay them as one command buffer per device ----
+  return packet(fw.PKT_EXEC, flags, kern_addr, kern_bytes, args_addr & 0xFFFFFFFF, args_addr >> 32, n << 8 | gy, args_bytes)
 
 # (arg byte offset in the kernel's arg block, graph input index, byte offset into that input)
 Slot = tuple[int, int, int]
@@ -121,114 +28,56 @@ Slot = tuple[int, int, int]
 Launch = tuple[str, "Loaded", bytes, list[Slot], Grid]
 
 class Graph:
-  """One device's captured kernel launches, replayed as a single HCQ2 command buffer. Made by @graph."""
+  """One device's captured kernel launches, replayed as one command buffer in pinned host memory. Made by @graph.
+  Kernels that talk to another device barrier with its CP over TT-Link first (EXEC_SYNC_ETH), as eager launches do."""
   def __init__(self, device: Device):
+    from .device import Event
     self.device = device
     self.launches: list[Launch] = []
-    self.cb: CommandBuffer | None = None
-    self.patches: list[tuple[int, int, int]] = []   # (arg offset in the command buffer, input index, byte offset)
+    self.patches: list[tuple[int, int, int]] = []   # (host offset of an arg, input index, byte offset into the input)
     self.inputs: tuple[Buffer, ...] = ()            # the Buffers the args currently point at
+    self.last = Event()                             # the latest replay
+    self.cmd_off = self.cmd_bytes = 0
 
-  def _build(self, sync: tuple[SharedPinnedMemory, int, int] | None = None):
-    dev, q = self.device, ComputeQueue()
-    self.patches = []
-    sync_step = 0
-    for _name, kern, block, slots, grid in self.launches:
-      args_rel = q.alloc_args(block) if kern.args_bytes else None
-      if args_rel is not None: self.patches += [(args_rel + off, i, delta) for off, i, delta in slots]
-      flags = 0
-      if kern.uses_remote_device:
-        if sync is None: flags = fw.EXEC_SYNC_ETH
-        else:
-          shared, r, n = sync
-          sync_step += 1
-          base = shared.addr_for(dev)
-          q.signal(base + r * 16, sync_step, intermediate=True)
-          for p in range(n):
-            if p != r: q.wait(base + p * 16, sync_step)
-      q.exec(kern.prog_addr, kern.prog_bytes, grid, args_rel, flags=flags, args_bytes=kern.args_bytes)
-    q.signal(dev.kernel_signal.addr, 0)
-    self.cb = q.build(dev)
-
-  def _retarget(self, inputs: tuple[Buffer, ...] | None):
-    if inputs is None or (len(inputs) == len(self.inputs) and all(a is b for a, b in zip(inputs, self.inputs))): return
-    assert self.cb is not None
-    for off, i, delta in self.patches: self.cb.patch_arg_u64(off, inputs[i].addr + delta)
-    self.inputs = inputs
+  def _build(self):
+    dev, mem, noc = self.device, self.device.host.mem, self.device.host.noc_addr
+    with_args = [ld.args_bytes > 0 for _, ld, _, _, _ in self.launches]
+    args_off = dev.alloc_host(sum(with_args) * fw.ARG_BYTES) if any(with_args) else 0
+    pkts, at = b"", args_off
+    for (_name, ld, block, slots, grid), has in zip(self.launches, with_args):
+      if has:
+        if len(block) > fw.ARG_BYTES: raise ValueError(f"kernargs ({len(block)} B) exceed the {fw.ARG_BYTES}-byte ABI limit")
+        mem[at:at + fw.ARG_BYTES] = block.ljust(fw.ARG_BYTES, b"\0")
+        self.patches += [(at + off, i, delta) for off, i, delta in slots]
+      flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
+      pkts += exec_packet(ld.prog_addr, ld.prog_bytes, grid, noc + at if has else 0, ld.args_bytes if has else 0, flags)
+      at += fw.ARG_BYTES if has else 0
+    sig = dev.cp.signal.addr
+    pkts += packet(fw.PKT_SIGNAL, 0, sig & 0xFFFFFFFF, sig >> 32)   # the timeline value is written on every replay
+    self.cmd_off, self.cmd_bytes = dev.alloc_host(len(pkts)), len(pkts)
+    mem[self.cmd_off:self.cmd_off + len(pkts)] = pkts
 
   def __call__(self, inputs: tuple[Buffer, ...] | None = None) -> Event:
     """Replay (with `inputs` patched in, or the last ones)."""
-    from .device import Event
-    if self.cb is None: raise RuntimeError("graph has not been built yet")
-    self.cb.fence()
-    self._retarget(inputs)
-    return Event(self.device, self.cb.submit(signal_timeline=True))
-
-  def close(self): pass
-
+    dev, mem = self.device, self.device.host.mem
+    self.last.wait()   # the command buffer and its args are rewritten below
+    if inputs is not None and (len(inputs) != len(self.inputs) or any(a is not b for a, b in zip(inputs, self.inputs))):
+      for off, i, delta in self.patches: struct.pack_into("<Q", mem, off, inputs[i].addr + delta)
+      self.inputs = inputs
+    struct.pack_into("<Q", mem, self.cmd_off + self.cmd_bytes - 64 + 16, dev.cp.timeline + 1)
+    self.last = dev.cp.kick(dev.host.noc_addr + self.cmd_off, self.cmd_bytes)
+    return self.last
 
 class MultiGraph:
-  """Captured launches across several devices (mirrors tinygrad's runtime/support/hcq2.py batch model). Made by @graph
-  when the function's kernels touch more than one device.
+  """Graphs on several devices, replayed together. Made by @graph when the function's kernels run on several devices."""
+  def __init__(self, graphs: Sequence[Graph]):
+    counts = [sum(ld.uses_remote_device for _, ld, _, _, _ in g.launches) for g in graphs]
+    if len(set(counts)) != 1: raise ValueError(f"devices disagree on the number of cross-device kernels: {counts}")
+    self.graphs = list(graphs)
 
-  1. Every device's command buffer is built before anything is submitted.
-  2. Cross-device kernels (`uses_remote_device`) synchronize via shared host-pinned 16B signal slots: each device drains
-     its previous kernels into its own slot and `PKT_WAIT`s on every peer's slot before running the remote kernel.
-  3. On replay: fences ALL devices' previous run first, re-arms the slots to 0, retargets args, then rings every
-     device's CP doorbell back-to-back.
-  """
-  def __init__(self, devices: Sequence[Device]):
-    if len(devices) < 2: raise ValueError(f"MultiGraph requires >= 2 devices, got {len(devices)}")
-    self.devices = tuple(devices)
-    self.graphs = [Graph(d) for d in self.devices]
-    self.slots: SharedPinnedMemory | None = None
-    self.sync_points: int = 0
-    self.inputs: tuple[Buffer, ...] = ()
-
-  @property
-  def launches(self) -> list[Launch]: return self.graphs[0].launches
-
-  def _build(self):
-    from .device import SharedPinnedMemory
-    counts = [sum(1 for _, k, _, _, _ in g.launches if k.uses_remote_device) for g in self.graphs]
-    if len(set(counts)) != 1: raise ValueError(f"MultiGraph devices disagree on cross-device sync count: {counts}")
-    self.sync_points, n = counts[0], len(self.devices)
-    if self.sync_points > 0 and self.slots is None:
-      self.slots = SharedPinnedMemory(self.devices, max(4096, n * 16))
-      self.slots.mem[:n * 16] = bytes(n * 16)
-    for r, g in enumerate(self.graphs): g._build((self.slots, r, n) if self.slots is not None else None)
-
-  def fence(self, timeout: float = 60.0):
-    for g in self.graphs:
-      if g.cb is not None: g.cb.fence(timeout)
-
-  def _sync_status(self) -> str:
-    if self.slots is None: return "no cross-device syncs"
-    vals = [struct.unpack_from("<Q", self.slots.mem, r * 16)[0] for r in range(len(self.devices))]
-    return f"hcq2_sync={vals}/{self.sync_points}"
-
-  def __call__(self, inputs: tuple[Buffer, ...] | None = None, *, timeout: float = 60.0) -> MultiEvent:
-    from .device import Event, MultiEvent
-    if any(g.cb is None for g in self.graphs): raise RuntimeError("MultiGraph has not been built yet")
-    self.fence(timeout)                       # 1. previous replay done on ALL devices before touching shared state
-    if self.slots is not None:                # 2. re-arm the sync slots
-      for r in range(len(self.devices)): struct.pack_into("<Q", self.slots.mem, r * 16, 0)
-    seqs = []
-    for g in self.graphs:                     # 3. retarget args + timeline signals before ringing any doorbell
-      g._retarget(inputs)
-      assert g.cb is not None
-      seqs.append(g.cb.prepare_submit(signal_timeline=True))
-    if inputs is not None: self.inputs = inputs
-    for g in self.graphs:                     # 4. kick every device back-to-back
-      assert g.cb is not None
-      g.cb.kick()
-    return MultiEvent([Event(d, s) for d, s in zip(self.devices, seqs)], on_timeout=self._sync_status)
-
-  def close(self):
-    if self.slots is not None:
-      self.slots.close()
-      self.slots = None
-
+  def __call__(self, inputs: tuple[Buffer, ...] | None = None) -> Event:
+    from .device import Event
+    return Event.join([g(inputs) for g in self.graphs])
 
 class _Capture:
   """Active while a @graph function is being captured: kernel calls are recorded here (per device) instead of run."""
@@ -237,8 +86,7 @@ class _Capture:
     self.index = {id(b): i for i, b in enumerate(inputs)}
     self.graphs: dict[Device, Graph] = {}
 
-  def record(self, dev: Device, kern: Loaded, bound: dict[str, Any], block: bytes,
-             grid: Grid, name: str | None):
+  def record(self, dev: Device, kern: Loaded, bound: dict[str, Any], block: bytes, grid: Grid, name: str | None):
     slots: list[Slot] = []
     for p in kern.program.params:
       v = bound[p.name]
@@ -246,7 +94,6 @@ class _Capture:
       if (i := self.index.get(id(root))) is not None: slots.append((p.offset, i, v.addr - self.inputs[i].addr))
     if (g := self.graphs.get(dev)) is None: g = self.graphs[dev] = Graph(dev)
     g.launches.append((name or kern.name, kern, block, slots, grid))
-
 
 class graph:
   """Capture every kernel call in a function into one replayable command buffer per device (like tinygrad's TinyJit).
@@ -264,7 +111,7 @@ class graph:
     self.fn = fn
     self.captures: dict[Any, Graph | MultiGraph] = {}
 
-  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+  def __call__(self, *args: Any, **kwargs: Any) -> Event:
     g, inputs = self._get(args, kwargs)
     return g(inputs)
 
@@ -297,16 +144,9 @@ class graph:
     try: self.fn(*args, **kwargs)
     finally: ACTIVE_GRAPH.reset(tok)
     if not cap.graphs: raise ValueError(f"{self._name}(): no kernel calls to capture")
-    if len(cap.graphs) == 1:
-      g: Graph | MultiGraph = next(iter(cap.graphs.values()))
-    else:
-      g = MultiGraph(list(cap.graphs))
-      g.graphs = list(cap.graphs.values())
-    g._build()
-    g.inputs = inputs
-    for sub in (g.graphs if isinstance(g, MultiGraph) else [g]): sub.inputs = inputs
-    return g
+    for g in cap.graphs.values():
+      g._build()
+      g.inputs = inputs
+    return next(iter(cap.graphs.values())) if len(cap.graphs) == 1 else MultiGraph(list(cap.graphs.values()))
 
-  def close(self):
-    for g in self.captures.values(): g.close()
-    self.captures.clear()
+  def close(self): self.captures.clear()

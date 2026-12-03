@@ -45,7 +45,19 @@ static void reset_tensix(void) {
   write32(CFG_RISC_PREFETCH_CTRL, 0x11F);
 }
 
+// A hung kernel can leave a STALLWAIT/SEMWAIT latched in a Tensix thread's Wait Gate, and soft reset doesn't clear it
+// (SoftReset.md): the thread then never goes idle, so boot (below) or the next launch's reset would wait forever.
+// TRISC0 releases semaphore waits (release_semaphores), then BRISC hands math both Src banks, which releases a math
+// instruction or STALLWAIT waiting for its operands. The per-launch reset_shared puts the semaphores and banks back.
+static void release_srcs(void) {
+  WAIT_FAST(read32(TRISC_BOOT) == 1);  // thread 0 may itself be held by a semaphore wait
+  TT(CLEARDVALID_RESET);  // every bank to the unpackers, so the two pushes below can't block
+  TT(UNP_GIVE_SRCA);
+  TT(UNP_GIVE_SRCB);
+}
+
 static void boot_subordinates(void) {
+  write32(TRISC_BOOT, 0);
   write32(NCRISC_GO, ~0u);
   write32(NCRISC_RESET_PC, (u32)ncrisc_entry);
   write32(NCRISC_RESET_PC_OVERRIDE, 1);
@@ -56,6 +68,7 @@ static void boot_subordinates(void) {
   fence();
   write32(SOFT_RESET, 0);
   WAIT_FAST(read32(NCRISC_GO) == 0);
+  release_srcs();
   for (u32 i = 0; i < 3; i++) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
 }
 
@@ -187,9 +200,21 @@ NORETURN trisc_next(void) {
   RUN_KERNEL(read32(slot + SLOT_PC + 8 + 4 * id), slot);
 }
 
+// Every semaphore to 0, which releases waits on Value >= Max, then to 1, which releases waits on Value == 0 (only the
+// TRISCs can reach the semaphores without going through a thread's instruction queue).
+static void release_semaphores(void) {
+  for (u32 i = 0; i < 8; i++)
+    #pragma clang loop unroll(disable)
+    for (u32 n = 0; n < 15; n++) write32(SEM_ACCESS(i), 1);  // 15 decrements: the largest value a semaphore holds
+  for (u32 i = 0; i < 8; i++) write32(SEM_ACCESS(i), 0);
+  fence();
+  write32(TRISC_BOOT, 1);
+}
+
 NORETURN trisc_main(u32 id) {
   configure_csr(1);
   write32(TRISC_ID, id);
   write32(RETURN_PC, (u32)trisc_ret);
+  if (id == 0) release_semaphores();
   trisc_next();
 }

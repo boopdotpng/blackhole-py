@@ -153,8 +153,8 @@ class Link:
       for rect in d.worker_rects:
         d.card.write(rect, fw.DEVICE_ID, hdr)
         d.card.write(rect, fw.ETH_LINK_COORDS, coord_bytes)
-      d._cp_window[fw.CP_ETH_BARRIER_DONE // 4] = 0
-      d._cp_window[fw.CP_ETH_COORD // 4] = coords[0]
+      d.cp.window[fw.CP_ETH_BARRIER_DONE // 4] = 0
+      d.cp.window[fw.CP_ETH_COORD // 4] = coords[0]
       d.rank = rank
       d.num_devices = len(self.devs)
       d.link = self
@@ -177,7 +177,7 @@ class Link:
       if not d.closed:
         try:
           d.synchronize(2.0)
-          d._cp_window[fw.CP_ETH_COORD // 4] = 0
+          d.cp.window[fw.CP_ETH_COORD // 4] = 0
           hdr = struct.pack("<3I", 0, 1, 0)
           for rect in d.worker_rects: d.card.write(rect, fw.DEVICE_ID, hdr)
         except (OSError, TimeoutError): pass

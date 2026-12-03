@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+import tinybh as bh
 
 from examples.inkling import EOS, Inkling
 from .pool import BlockPool
@@ -149,9 +150,7 @@ class Engine:
       by_dev[d].append(c)
     evs = [d.copies(cs, after=d.last_event()) for d, cs in by_dev.items() if cs]
     if not evs: return self.dev.copies([], after=self.dev.last_event())
-    if len(evs) == 1: return evs[0]
-    import tinybh as bh
-    return bh.MultiCopyEvent(evs)
+    return bh.Event.join(evs)
 
   # ---- loop ----
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import tinybh as bh
 
 PAGE = 2 << 20             # host arena page (one full chunk region: 32 blocks x 64 KiB)
 CHUNK_TOKENS = 1024        # positions per full-attention KV chunk
@@ -49,7 +50,7 @@ class Blob:
   key: str
   nbytes: int
   pages: list[int] | None = None       # host arena pages holding it
-  ready: Any = None                    # CopyEvent of the copy that fills `pages` (None: done)
+  ready: Any = None                    # Event of the copy that fills `pages` (None: done)
   path: Path | None = None             # disk copy
   io: concurrent.futures.Future | None = None  # disk read/write in flight
   users: int = 0                       # restores / copies using `pages` (not evictable from host)
@@ -80,12 +81,9 @@ class Store:
     devs = tuple(dev) if isinstance(dev, (list, tuple)) else (dev,)
     self.dev, self.devs, self.log = devs[0], devs, log
     self.npages = max(1, host_bytes // PAGE)
-    if len(devs) == 1:
-      # TODO macOS: pinned() raises there (can_pin is False: only server-allocated memory can be pinned), so the host tier doesn't start
-      self.arena = devs[0].pinned(self.npages * PAGE)
-    else:
-      import tinybh as bh
-      self.arena = bh.SharedPinnedMemory(devs, self.npages * PAGE)
+    # One arena for every card: each pins it on its first copy and copies only its own part (TP shards never cross).
+    # TODO macOS: pinning raises there (can_pin is False: only server-allocated memory can be pinned), so the host tier doesn't start
+    self.arena = bh.Pinned(self.npages * PAGE)
     self.free_pages = list(range(self.npages - 1, -1, -1))
     self.blobs: dict[str, Blob] = {}
     self.snaps: dict[str, Snapshot] = {}
@@ -332,4 +330,4 @@ class Store:
   def close(self):
     self.io.shutdown(wait=True)
     self.poll()
-    if hasattr(self.arena, "close"): self.arena.close()
+    self.arena.close()
