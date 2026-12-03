@@ -283,33 +283,33 @@ def mcast_all(buf: L1Buf, nbytes: int, *, workers: int, rows: int = 10, noc: int
 
 class GridBcast:
   """1- or 2-leader 2D streamed DRAM->L1 broadcast across all `workers` (splits at `split_x`, avoiding DRAM-gap overhead
-  and cutting redundant DRAM activation reads from 14x to 2x)."""
+  and cutting redundant DRAM activation reads from 14x to 2x). With no reader, chunks already reside on the leaders."""
   def __init__(self, buf: L1Buf, count: int, nbytes: int,
-               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any] | None, *,
                workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None):
     if not buf.grid: raise ValueError("grid_bcast requires a grid=True L1 buffer")
     if count < 1: raise ValueError(f"grid_bcast requires count >= 1, got {count}")
     self.buf, self.count, self.nbytes = buf, count, nbytes
     self.sf = sflag(count, grid=True)
     xd = builtins.min(depth, count)
-    tid_base = _k().alloc_tids(xd, noc=noc)
+    tid_base = _k().alloc_tids(xd, noc=noc) if read_chunk is not None else 0
     role: ir.Role = "brisc" if noc == 0 else "ncrisc"
     n_cols = (workers + rows - 1) // rows
     last_rows = workers % rows or rows
     last_x = n_cols - 1
 
     def emit_leader(rects: list[Rect]):
-      with loop(0, xd) as g:
-        read_chunk(g, buf, g * nbytes, tid_base + g)
+      if read_chunk is not None:
+        with loop(0, xd) as g: read_chunk(g, buf, g * nbytes, tid_base + g)
       with loop(0, count) as h:
         slot = h % xd
-        dma_wait(tid_base + slot, noc=noc)
+        if read_chunk is not None: dma_wait(tid_base + slot, noc=noc)
         for r in rects:
           dma_mcast(buf, buf, r, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h, include_self=False)
         sync_set(self.sf, 1, idx=h, role=role)
-        nxt = h + xd
-        with if_(nxt.lt(count)):
-          read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
+        if read_chunk is not None:
+          nxt = h + xd
+          with if_(nxt.lt(count)): read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
 
     if starts is not None:
       if not starts or starts[0] != 0 or tuple(sorted(set(starts))) != starts or starts[-1] >= workers:
@@ -349,7 +349,7 @@ class GridBcast:
     wait(self.sf, 1, idx=idx, role=role)
 
 def grid_bcast(buf: L1Buf, count: int, nbytes: int,
-               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
+               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any] | None, *,
                workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None) -> GridBcast:
   return GridBcast(buf, count, nbytes, read_chunk, workers=workers, rows=rows, depth=depth, noc=noc, split_x=split_x, starts=starts)
 
@@ -415,8 +415,11 @@ class McastRing:
     """Consume global step `s` (0..total-1); yields byte offset in `self.buf`."""
     with if_(self.lead) as ld:
       dma_wait(self.tid_base + s % self.ahead, noc=self.noc)
-      dma_mcast(self.buf, self.buf, self.rect, self.slot_bytes, self.sf_a, s + 1,
-                noc=self.noc, off=(s % self.depth) * self.slot_bytes, include_self=False)
+      for offset in range(0, self.slot_bytes, fw.NOC_MAX_BURST):
+        size = builtins.min(fw.NOC_MAX_BURST, self.slot_bytes - offset)
+        # Publish the slot only after the final packet.
+        dma_mcast(self.buf, self.buf, self.rect, size, self.sf_a, s + int(offset + size == self.slot_bytes),
+                  noc=self.noc, off=(s % self.depth) * self.slot_bytes + offset, include_self=False)
       sync_set(self.sf_a, s + 1, role=self.role)
       with if_((s + self.ahead).lt(self.total)):
         self._issue_checked(s + self.ahead)
@@ -452,9 +455,10 @@ def all_reduce_sum(buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, e
   wait(sf_init, epoch, role=role)
 
   nbytes = ntiles * 4096
-  # FP32 tile rows 0..3 end at byte 1280 of the second horizontal face.
+  # In a half tile the last live row ends in the second horizontal face.
   # Keep normal tile strides for every unpack and send through the last live word.
-  transfer_bytes = nbytes - (4096 - 1280) if _k().tile_rows == 4 else nbytes
+  rows = _k().tile_rows
+  transfer_bytes = nbytes - 4096 + 1024 + rows * 64 if rows <= 16 else nbytes
   use_fanin = (broadcast or not isinstance(epoch, SVal)) and (gx + gy - 2) * nbytes <= 384 * 1024
   if use_fanin:
     # 2-level direct fan-in: all y>0 -> (x, 0) in parallel, then all x>0 -> (0, 0) in parallel (2 hops vs 7 tree levels).
@@ -588,6 +592,14 @@ def fpu_elw(op: FpuOp, target: DstBuf, *, faces: int | None = None, bcast: Broad
   _k().fpu_elw(op, target, faces, bcast=bcast, acc=acc, keep_a=keep_a, keep_b=keep_b)
   return target
 
+def mul_bf16_tiles(a: L1Buf, b: L1Buf, *, a_off: Scalar = 0, b_off: Scalar = 0) -> DstBuf:
+  """Full-fidelity elementwise BF16 product in FP32 Dst, using the matrix unit."""
+  load_srca(a, dtypes.bf16, 4, off=a_off)
+  load_srcb(b, dtypes.bf16, 8, off=b_off)
+  out = dst(8)
+  fpu_elw(FpuOp.MUL, out)
+  return out
+
 # ---- Vector / SFPU ----
 
 def _unary(op: VecUnary, x: DstBuf, out: DstBuf | None = None) -> DstBuf:
@@ -716,7 +728,7 @@ def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: 
           tile_rows: int = 32, **consts: Any) -> Kernel:
   """Trace a plain Python kernel function into an IR Kernel (zero AST parsing).
   Annotated DRAM/Host/U32 parameters become kernel args; keyword constants specialize the kernel.
-  tile_rows=4 allows row-local operations and tile matmuls to leave rows 4..31 undefined.
+  tile_rows specifies the live row prefix for row-local operations and tile matmuls.
   Use it only when subsequent consumers depend exclusively on the leading rows."""
   sig = inspect.signature(fn)
   try: hints = get_type_hints(fn)
@@ -725,7 +737,7 @@ def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: 
   fn_name = getattr(fn, "__name__", "kernel")
   k = Kernel(name or fn_name, grid)
   # Row-local vector ops and tile matmuls may skip padding when only the leading rows are consumed.
-  if tile_rows not in (4, 32): raise ValueError("tile_rows must be 4 or 32")
+  if tile_rows not in (4, 8, 16, 32): raise ValueError("tile_rows must be 4, 8, 16 or 32")
   k.tile_rows = tile_rows
   tok = _ACTIVE_KERNEL.set(k)
   try:

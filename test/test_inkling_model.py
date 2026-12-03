@@ -40,6 +40,25 @@ class TestInklingModelKernels(unittest.TestCase):
     for r, (pos, slot) in rows.items(): t[r, :3], t[r, 5], t[r, 6] = (pos, 1, slot), slot * nblk, slot * nblk
     return t
 
+  def test_lm_head_ignores_padding_and_selects_first_tied_column_in_tile(self):
+    dev, vocab, n, workers = self.dev, 339, 384, 10
+    # Identity input makes each column of W one row of model logits.
+    x = dev.array(til(ink.f32_to_bf16(np.eye(32, dtype=np.float32))), dtypes.bf16)
+    w = np.full((n, 32), -8.0, dtype=np.float32)
+    first = 320 + np.arange(32) % 16
+    w[first, np.arange(32)] = w[first + 1, np.arange(32)] = -1
+    w[vocab:] = 1000
+    image, layout = ink.bf16_weight_image(w, group=1)
+    logits = dev.empty((n // 32, 1024), dtypes.bf16)
+    best = dev.empty((workers, 32, 2), dtypes.u32, host=True)
+    table = dev.array(self.table({r: (0, r) for r in range(32)}), dtypes.u32)
+    dev.compile(ink.k_lm_head, grid=(workers,), k=32, n=n, group=1, pitch=layout["pitch"], workers=workers,
+                vocab=vocab)(x, dev.array(image.view(np.uint8), dtypes.u8), logits, table, best).wait(5)
+    np.testing.assert_array_equal(untile(logits, n // 32), w.T)
+    winners = best.numpy()
+    rank = winners[..., 0].view(np.int32).argmax(axis=0)
+    np.testing.assert_array_equal(winners[rank, np.arange(32), 1], first)
+
   def test_conv_decode_prefill_dyn(self):
     dev, rng = self.dev, np.random.default_rng(5)
     for ct, dyn in ((ink.DT, False), (32, True)):
@@ -453,3 +472,5 @@ class TestInklingReplay(unittest.TestCase):
     self.assertEqual(int(model.prefill(1, tokens[18:], start=18)), whole)
     a, b = model.decode([(37, 0, whole), (37, 1, whole)])
     self.assertEqual(a, b)
+    logits = model.local_logits(range(2))
+    np.testing.assert_array_equal(logits[[0, 1], [a, b]], logits.max(axis=1))

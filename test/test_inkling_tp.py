@@ -135,7 +135,7 @@ class TestInklingTPCompile(unittest.TestCase):
       (ink.k_moe_w2_conv_res, (W,), dict(e_stride=1 << 20, pitch=73, group=tpm.W2_GROUP, w_dtype=b8, workers=W, norm=0.4,
                                          inter_t=it, tp=2), True),
       (pf.k_q_headnorm_p, (W,), dict(panels=P, pb=8, k0=2304, n=qn * 32, group=8, pitch=qn, w_dtype=bf, workers=W, fid=4, nh=nh), False),
-      (pf.k_kv_fused_p, (100,), dict(panels=P, pb=8, k0=2304, group=8, pitch=nk, w_dtype=bf, workers=100, fid=4, nkv=nkv), False),
+      (pf.k_kv_fused_p, (pf.kv_prefill_grid(nkv, 3)[1],), dict(panels=P, pb=8, k0=2304, group=8, pitch=nk, w_dtype=bf, fid=4, nkv=nkv), False),
       (pf.k_attention_prefill, (W,), dict(panels=P, workers=W, nkv=nkv), False),
       (pf.k_o_conv_res_p, (80,), dict(panels=P, pb=8, k0=1536, n=2304, group=8, pitch=73, w_dtype=bf, norm=0.4, workers=80,
                                       fid=4, tp=2), True),

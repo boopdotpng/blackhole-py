@@ -265,11 +265,12 @@ class FpuEmitter:
 
   def _set_tile32_addrmods(self, a: RvAsm, xpose_a: bool):
     k_step, col_step = (32, 16) if xpose_a else (16, 32)
-    if self.rows == 4:
-      # One 8-row MVMUL covers the live prefix. Visit both column faces for K0, then both for K1.
+    if self.rows <= 16:
+      # Visit the two column faces of the top half for each K half.
       self.st.set_thd(a, cfg.THREAD.dst_offset(0),
-        *self._am(1, srca_incr=k_step, dst_incr=16),
-        *self._am(2, srca_cr=1, srca_incr=col_step, srcb_incr=16, dst_clear=1),
+        *self._am(1, srca_incr=k_step, srcb_cr=1, dst_incr=8 if self.rows == 16 else 16),
+        *self._am(2, srca_cr=1, srca_incr=col_step, srcb_cr=1, srcb_incr=16, dst_clear=1),
+        *self._am(3, srcb_incr=8, dst_incr=8),
         *self._am(5, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1))
       return
     self.st.set_thd(a,
@@ -371,7 +372,9 @@ class FpuEmitter:
       self._set_tile32_addrmods(a, op.xpose_a)
       base_row = self.layout.dst_base[op.dst.name] * 8
       a.tt(isa.SETRWC(mask=0xF))
-      sequence = (1, 2, 1, 5) if self.rows == 4 else (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5)
+      if self.rows <= 8: sequence = (1, 2, 1, 5)
+      elif self.rows == 16: sequence = (3, 1, 3, 2, 3, 1, 3, 5)
+      else: sequence = (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5)
       if self.st.misc.get("mm_replay") == (base_row, op.xpose_a):
         for _ in range(op.fid):
           a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
@@ -388,6 +391,19 @@ class FpuEmitter:
       bc = {ir.Broadcast.NONE: isa.Broadcast.NONE, ir.Broadcast.ROW: isa.Broadcast.ROW,
             ir.Broadcast.COL: isa.Broadcast.COLUMN, ir.Broadcast.SCALAR: isa.Broadcast.SCALAR}[op.bcast]
       base_row = self.layout.dst_base[op.dst.name] * 8
+      if op.op is ir.FpuOp.MUL:
+        # ELWMUL always accumulates. Traverse the source rows once per fidelity phase.
+        if not op.acc: self.emit(a, ir.Zero(op.dst, op.n))
+        self.st.set_thd(a, *self._am(6, srca_incr=8, srcb_incr=8),
+                        *self._am(7, srca_clear=1, srcb_clear=1, fidelity_incr=1))
+        a.tt(isa.SETRWC(mask=0xF))
+        self.st.misc.pop("mm_replay", None)
+        a.tt(isa.REPLAY(start=0, length=op.n, execute=1, record=1))
+        for f in range(op.n):
+          a.tt(fn(broadcast=bc, addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
+        for _ in range(3): a.tt(isa.REPLAY(start=0, length=op.n, execute=0, record=0))
+        a.tt(isa.SETRWC(mask=0xF))
+        return
       a.tt(isa.SETRWC(mask=0xF))
       for f in range(op.n):
         a.tt(fn(accumulate=int(op.acc), broadcast=bc, addr_mod=0, dst=base_row + f * 8))

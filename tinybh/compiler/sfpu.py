@@ -161,7 +161,7 @@ def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], l
     setup.append(int(isa.SFPNOP()))
   return out, setup, macros, max_delay
 
-def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl: int = 0, four_rows: bool = False):
+def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl: int = 0, rows: int = 32):
   """Run a hazard-fixed 32-lane SFPU footprint body over 4 * n_faces footprints (SFPLOADMACRO + REPLAY)."""
   folded, setup, macros, max_delay = _fold_loadmacro(words, start_tmpl)
   try:
@@ -171,18 +171,19 @@ def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl
     body = sfpu_lat.fix_sfpu_hazards(words, is_loop=True)
   if setup:
     for w in sfpu_lat.fix_sfpu_hazards(setup): a.tt(w)
-  n_fp = 4 if four_rows else 4 * n_faces
+  n_fp = rows if n_faces == 8 else 4 * n_faces
+  face_gap = 16 - rows if n_faces == 8 and rows < 16 else 0
   a.tt(isa.SETRWC(mask=0xF))
   if len(body) <= 31:
     a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=1))
     for w in body: a.tt(w)
     a.tt(isa.INCRWC(dst=2))
-    if four_rows:
-      # Four rows across both horizontal faces occupy footprints at Dst offsets 0, 2, 16, 18.
+    if face_gap:
+      # Skip the unused rows between the two horizontal faces.
       replay = isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=0)
-      a.tt(replay); a.tt(replay)
-      a.tt(isa.INCRWC(dst=12))
-      a.tt(replay); a.tt(replay)
+      for _ in range(rows // 2): a.tt(replay)
+      a.tt(isa.INCRWC(dst=face_gap))
+      for _ in range(rows // 2): a.tt(replay)
     else:
       a.li(T0, n_fp)
       l_top = a.new_label("sfp")
@@ -198,11 +199,11 @@ def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SFPU))
     a.tt(isa.INCRWC(dst=2))
     a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
-    if four_rows:
+    if face_gap:
       skip = a.new_label("same_face")
-      a.li(T1, 2)
+      a.li(T1, rows // 2)
       a.branch(isa.bne, T0, T1, skip)
-      a.tt(isa.INCRWC(dst=12))
+      a.tt(isa.INCRWC(dst=face_gap))
       a.label(skip)
     a.branch(isa.bne, T0, ZERO, l_top)
   if macros:
@@ -435,7 +436,7 @@ class SfpuEmitter:
 
     flush_all()
     start_tmpl = 4 if has_sval else (2 if self.exp_cfg_ready else 0)
-    _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, four_rows=self.rows == 4 and n_faces == 8)
+    _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, rows=self.rows)
 
   def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce, product: tuple[ir.DstBuf, ir.DstBuf] | None = None):
     """Row-wise sum or max across all 32 columns (width=32) or each 16-col face (width=16) of a 32x32 Dst tile."""
@@ -618,15 +619,16 @@ class SfpuEmitter:
           a.emit(isa.add(rd=T2, rs1=T2, rs2=T1))
           a.sw_abs(fw.INSTRN_BUF, T2)
         else: a.tt(ins)
-    if self.rows == 4:
+    groups = min(4, self.rows // 4)
+    if groups == 1:
       emit_body()
     elif len(body) <= 31:
       a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=1))
       emit_body()
       a.tt(isa.INCRWC(dst=4))
-      for _ in range(4): a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=0))
+      for _ in range(groups): a.tt(isa.REPLAY(start=0, length=len(body) + 1, execute=0, record=0))
     else:
-      a.li(T0, 4)
+      a.li(T0, groups)
       l_top = a.new_label("r4g")
       a.label(l_top)
       emit_body()

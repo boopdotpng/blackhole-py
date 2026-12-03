@@ -6,7 +6,7 @@ from .device import Buffer, CopyEvent, Device, Event, MultiCopyEvent, MultiEvent
 from .dsl import (DRAM, ColumnBcast, CompiledKernel, GridBcast, Host, McastRing, PrefetchRing, U32, all_reduce_sum, alloc_tids, bcast,
                   build_kernel, cast_f32, col_bcast, col_insert, col_mask, column_bcast, core, dma_batch, dma_mcast, dma_put, dma_read, dma_wait,
                   dma_write, dst, dst_scope, else_, exp, face_sum, for_units, fpu_elw, grid_bcast, if_, imm, l1, l1_copy, l1_zero, load, load_srca,
-                  load_srcb, loop, mad, maximum, mcast_all, mcast_ring, minimum, mov, mvmul, mvmul_tile, neg, prefetch_ring, rcp,
+                  load_srcb, loop, mad, maximum, mcast_all, mcast_ring, minimum, mov, mul_bf16_tiles, mvmul, mvmul_tile, neg, prefetch_ring, rcp,
                   relative_shift, reduce_max as max, reduce_max, reduce_sum as sum, reduce_sum, rnd_bf16, rsqrt, sflag, sigmoid, sld,
                   sld16, sqrt, sst, sst16, store, sync_add, sync_set, tanh, tile_elem_off, tile_max, tile_row_off,
                   tile_sum, trace, vabs as abs, var, vimm, wait, where, zero, zeros)
@@ -22,7 +22,7 @@ __all__ = [
   "SymInt", "U32", "Variable", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "alloc_tids", "bcast", "build_kernel",
   "cast_f32", "col_bcast", "col_insert", "col_mask", "column_bcast", "connect", "core", "dma_batch", "dma_mcast", "dma_put", "dma_read", "dma_wait", "dma_write", "dram",
   "dram_bank", "dst", "dst_scope", "dtypes", "else_", "exp", "face_sum", "for_units", "fpu_elw", "fw", "grid_bcast", "if_", "imm",
-  "l1", "l1_copy", "l1_zero", "load", "load_srca", "load_srcb", "loop", "mad", "max", "maximum", "mcast_all", "mcast_ring", "minimum", "mov", "mvmul",
+  "l1", "l1_copy", "l1_zero", "load", "load_srca", "load_srcb", "loop", "mad", "max", "maximum", "mcast_all", "mcast_ring", "minimum", "mov", "mul_bf16_tiles", "mvmul",
   "mvmul_tile", "neg", "pack_phys_rect", "prefetch_ring", "rcp", "relative_shift", "reduce_max", "reduce_sum", "rnd_bf16", "rsqrt",
   "sflag", "sigmoid", "sld", "sld16", "sqrt", "sst", "sst16", "store", "sum", "sync_add", "sync_set", "tanh",
   "tile_elem_off", "tile_max", "tile_row_off", "tile_sum", "trace", "var", "vimm", "wait", "where", "zero", "zeros",

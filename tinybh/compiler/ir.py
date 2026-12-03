@@ -501,7 +501,7 @@ class Kernel:
                  fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
     """32x32 tile matmul: Dst[32x32] += SrcB[32x32] @ SrcA[32x32] (or @ SrcA^T when xpose_a=True)."""
     if dst.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {dst.faces}")
-    if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=4 if self.tile_rows == 4 and b[2] is dtypes.bf16 else 8)
+    if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=4 if self.tile_rows <= 16 and b[2] is dtypes.bf16 else 8)
     if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=4, xpose=xpose_a)
     if fid is None:
       fmts = [x[2] for x in (a, b) if x is not None]

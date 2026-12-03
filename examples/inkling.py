@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -161,24 +162,15 @@ MM_ROWS = 10   # worker grid column height: activations are multicast down each 
 MM_XDEPTH = 6  # activation chunks in flight on a column leader
 
 
-def k_mm(x0: DRAM[dtypes.bf16], x1: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], out: DRAM[dtypes.bf16],
-         *, k0: int, k1: int, n: int, group: int, pitch: int, w_dtype: bh.DType, out_dtype: bh.DType, ksplit: int,
-         workers: int, depth: int = 4, fid: int | None = None):
-  """One 32-row panel [x0 | x1] (K = k0 + k1) @ W -> [N/32] tiles over units (column, K chunk).
-  Activations broadcast down each grid column (supporting 138 workers = 13x10 + 1x8); weights stream through a
-  compiler-managed prefetch ring. When ksplit > 1, K-split partials reduce directly in L1 via dma_put."""
+@contextmanager
+def _mm_partials(x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, workers, depth, fid):
   kt0, kt, nt = k0 // 32, (k0 + k1) // 32, n // 32
   kgroups = kt // group
   assert kgroups % ksplit == 0 and kt0 % group == 0
   kpg, kg0 = kgroups // ksplit, kt0 // group
   tb, xb = TILE_BYTES[w_dtype], group * 2048
   gb = group * tb
-  max_u = (nt * ksplit + workers - 1) // workers
-  ob = TILE_BYTES[out_dtype]
-  lx, lo = bh.l1(kt * 2048, grid=True), bh.l1(ob, depth=2)
-  lpart = bh.l1(max_u * (ksplit - 1) * 4096, grid=True) if ksplit > 1 else None
-  lo_f32 = bh.l1(4096) if ksplit > 1 else None
-  sf_part = bh.sflag(max_u, grid=True) if ksplit > 1 else None
+  lx = bh.l1(kt * 2048, grid=True)
   units = (nt * ksplit + workers - 1 - bh.core.id) // workers
 
   def read_x(g, buf, l1_off, tid):
@@ -206,6 +198,22 @@ def k_mm(x0: DRAM[dtypes.bf16], x1: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8],
         xoff = (ks * kpg + kg) * xb
         with bh.loop(0, group) as g:
           bh.mvmul_tile(acc, b=(lx, xoff + g * 2048, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
+    yield j, col, ks, acc
+
+
+def k_mm(x0: DRAM[dtypes.bf16], x1: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], out: DRAM[dtypes.bf16],
+         *, k0: int, k1: int, n: int, group: int, pitch: int, w_dtype: bh.DType, out_dtype: bh.DType, ksplit: int,
+         workers: int, depth: int = 4, fid: int | None = None):
+  """One 32-row panel [x0 | x1] (K = k0 + k1) @ W -> [N/32] tiles over units (column, K chunk).
+  Activations broadcast down each grid column (supporting 138 workers = 13x10 + 1x8); weights stream through a
+  compiler-managed prefetch ring. When ksplit > 1, K-split partials reduce directly in L1 via dma_put."""
+  max_u = (n // 32 * ksplit + workers - 1) // workers
+  ob = TILE_BYTES[out_dtype]
+  lo = bh.l1(ob, depth=2)
+  lpart = bh.l1(max_u * (ksplit - 1) * 4096, grid=True) if ksplit > 1 else None
+  lo_f32 = bh.l1(4096) if ksplit > 1 else None
+  sf_part = bh.sflag(max_u, grid=True) if ksplit > 1 else None
+  with _mm_partials(x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, workers, depth, fid) as (j, col, ks, acc):
     if ksplit > 1:
       assert lpart is not None and lo_f32 is not None and sf_part is not None
       with bh.if_(ks.eq(0)) as is_lead:
@@ -286,7 +294,7 @@ MAX_MIX_Q = 12
 
 def k_mix_fused(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries: DRAM[dtypes.fp32], gamma: DRAM[dtypes.fp32],
                 out: DRAM[dtypes.fp32], normed: DRAM[dtypes.bf16],
-                *, nb: bh.U32, b0: bh.U32, nq: bh.U32, q0: bh.U32, flags: bh.U32, norm_stride: int = 2048):
+                *, nb: bh.U32, b0: bh.U32, nq: bh.U32, q0: bh.U32, flags: bh.U32, norm_stride: int = 2048, pair_queries: bool = False):
   """Single-launch Block Mix / RMSNorm on an 8x9=72-worker grid (1 worker per channel tile). Runtime nb, b0, nq, q0, flags."""
   gx, gy = 8, 9
   inv_d = 1.0 / D
@@ -316,7 +324,7 @@ def k_mix_fused(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries: DRAM
     x = bh.load(lx, dtypes.fp32, faces=8)
     bh.store(lst, bh.tile_sum(x * x), dtypes.fp32)
   with bh.else_(is_rms):
-    mix_ops.mix_stats(lx, lq, lst, nb=nb, nq=nq, gram=True, max_nv=MAX_NV)
+    mix_ops.mix_stats(lx, lq, lst, nb=1 if pair_queries else nb, nq=nq, gram=True, max_nv=MAX_NV, pair_queries=pair_queries)
   bh.all_reduce_sum(lst, 1, gx=gx, gy=gy)
 
   with bh.if_(nq.eq(0)) as is_rms2:
@@ -339,7 +347,8 @@ def k_mix_fused(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries: DRAM
           y *= bh.load(lg, dtypes.fp32, faces=8, off=(q * gamma_per_q) * 4096)
         bh.store(ln, y, dtypes.bf16)
         bh.dma_write(normed, ln, norm_stride, ext_off=(q0 + q) * DT * 2048 + c * norm_stride)
-    mix_ops.mix_apply(lx, lst, nb=nb, nq=nq, gram=True, max_nv=MAX_NV, emit=write)
+    if pair_queries: mix_ops.mix_pair_apply(lx, lst, nq=nq, max_nv=MAX_NV, emit=write)
+    else: mix_ops.mix_apply(lx, lst, nb=nb, nq=nq, gram=True, max_nv=MAX_NV, emit=write)
 
 
 def _mix_block_to_l1(blocks, cur, queries, *, nb, b0, nq, c, gx, gy, max_nq=3, resident_res=False):
@@ -439,11 +448,20 @@ def _o_res_l1():
   return bh.l1(8192, at=ROUTE_L1 - 8192, grid=True)
 
 
+MOE_INPUT_SPLIT_X = 7
+
+
+def _moe_input_l1(stride):
+  # Router and W13 share this buffer on the two activation broadcast leaders.
+  guard = max(0, 1024 - stride)
+  return bh.l1(DT * stride + guard, at=bh.Device.kernel_data_base, grid=True)
+
+
 def _moe_route_l1():
   return bh.l1(ROUTE_BYTES, at=ROUTE_L1, grid=True)
 
 
-def _router_top8(row, scores, biased, orow):
+def _router_top8(row, scores, biased, orow, out_off=0):
   """Cache one winner per eight experts. Only the winning group changes after a pick."""
   width = 8
   groups = EXPERTS // width
@@ -472,8 +490,8 @@ def _router_top8(row, scores, biased, orow):
       with bh.if_(bk.lt(key)):
         bk.set(key); winner.set(g)
     e = bh.sld(best_ids, winner * 4)
-    bh.sst(orow, k * 4, e)
-    bh.sst(orow, 32 + k * 4, bh.sld(scores, bh.tile_elem_off(row, e, dtypes.fp32)))
+    bh.sst(orow, out_off + k * 4, e)
+    bh.sst(orow, out_off + 32 + k * 4, bh.sld(scores, bh.tile_elem_off(row, e, dtypes.fp32)))
     bh.sst(keys, e * 4, 0x80000000)
     group_best(winner, False)
 
@@ -528,7 +546,12 @@ def k_mlp_mix_router(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries:
     hm_u = bh.load(lhr, dtypes.bf16, faces=8) * bh.load(lgamma, dtypes.fp32, faces=8)
     bh.store(lhm, hm_u, dtypes.bf16)
 
-  bh.dma_write(normed, lhm, norm_stride, ext_off=c * norm_stride)
+  if resident_route:
+    inputs = _moe_input_l1(norm_stride)
+    for x in (0, MOE_INPUT_SPLIT_X):
+      bh.dma_put(inputs, lhm, (x, 0), norm_stride, dst_off=c * norm_stride, noc=1)
+  else:
+    bh.dma_write(normed, lhm, norm_stride, ext_off=c * norm_stride)
 
   # Local partial router logits -> 4-tile L1 all-reduce
   for t in range(et):
@@ -717,28 +740,47 @@ def k_mix_apply(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], stats: DRAM[d
       bh.dma_write(normed, ln, 2048, ext_off=(q * DT + c) * 2048)
 
 
-def k_argmax(logits: DRAM[dtypes.bf16], table: DRAM[dtypes.u32], out: Host[dtypes.u32], *, nt: int, vocab: int, workers: int):
-  """out[core, r] = (best signed-comparable key, column) of row r over this core's column tiles."""
-  meta, tile, best = bh.l1(2048), bh.l1(2048), bh.l1(256)
+def k_lm_head(x: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], logits: DRAM[dtypes.bf16],
+              table: DRAM[dtypes.u32], out: Host[dtypes.u32], *, k: int, n: int, group: int, pitch: int, vocab: int, workers: int):
+  """Project logits and select each worker's greedy token from the same BF16 tiles in L1."""
+  nt = n // 32
+  max_units = (nt + workers - 1) // workers
+  tiles, maxima = (bh.l1(max_units * 2048, grid=True) for _ in range(2))
+  meta, best = bh.l1(2048), bh.l1(256)
+  ready = bh.sflag(grid=True)
   bh.dma_read(meta, table, 2048)
-  with bh.loop(0, 32) as r:
-    bh.sst(best, r * 8, 0x80000000)
-    bh.sst(best, r * 8 + 4, 0)
-  with bh.for_units(nt, workers) as (_, ct):
-    bh.dma_read(tile, logits, 2048, ext_off=ct * 2048)
-    with bh.loop(0, 32) as r:
-      with bh.if_(bh.sld(meta, r * 64 + 4)):
-        rb = bh.tile_row_off(r)
-        bk, bi = bh.var(bh.sld(best, r * 8)), bh.var(bh.sld(best, r * 8 + 4))
-        with bh.loop(0, 32) as col:
-          e = ct * 32 + col
-          with bh.if_(e.lt(vocab)):
-            v = bh.sld16(tile, rb + (col >> 4) * 512 + (col & 15) * 2) << 16
-            key = v ^ ((0 - (v >> 31)) & 0x7FFFFFFF)
-            with bh.if_(bk.lt(key)):
-              bk.set(key); bi.set(e)
-        bh.sst(best, r * 8, bk)
-        bh.sst(best, r * 8 + 4, bi)
+  with _mm_partials(x, x, weights, k, 0, n, group, pitch, dtypes.bf16, 1, workers, 4, FID_BF16) as (j, col, _, acc):
+    bh.store(tiles, acc, dtypes.bf16, off=j * 2048)
+    if vocab % 32:
+      with bh.if_(col.eq(vocab // 32)):
+        bh.col_mask(acc, Cmp.GE, vocab % 32, float("-inf"))
+    bh.store(maxima, bh.tile_max(acc), dtypes.bf16, off=j * 2048)
+  bh.sync_set(ready, 1, role="trisc2")
+  bh.wait(ready, 1, role="ncrisc")
+  with bh.dma_batch(noc=1):
+    with bh.for_units(nt, workers) as (j, col):
+      bh.dma_write(logits, tiles, 2048, l1_off=j * 2048, ext_off=col * 2048)
+  bh.wait(ready, 1, role="brisc")
+  with bh.loop(0, _panel_row_limit(meta)) as row:
+    with bh.if_(bh.sld(meta, row * 64 + 4)):
+      rb = bh.tile_row_off(row)
+      best_key, best_tile = bh.var(0x80000000), bh.var(0)
+      with bh.for_units((vocab + 31) // 32, workers) as (j, _):
+        bits = bh.sld16(maxima, j * 2048 + rb) << 16
+        key = bits ^ ((0 - (bits >> 31)) & 0x7fffffff)
+        with bh.if_(best_key.lt(key)):
+          best_key.set(key)
+          best_tile.set(j)
+      first = (bh.core.id + best_tile * workers) * 32
+      idx = bh.var(0)
+      # Scan backwards so a BF16 tie selects the first valid column in this tile.
+      with bh.loop(0, 32) as i:
+        col = 31 - i
+        bits = bh.sld16(tiles, best_tile * 2048 + rb + (col >> 4) * 512 + (col & 15) * 2) << 16
+        key = bits ^ ((0 - (bits >> 31)) & 0x7fffffff)
+        with bh.if_(key.eq(best_key) & (first + col).lt(vocab)): idx.set(first + col)
+      bh.sst(best, row * 8, best_key)
+      bh.sst(best, row * 8 + 4, idx)
   bh.dma_write(out, best, 256, ext_off=bh.core.id * 256, noc=0)
 
 
@@ -909,7 +951,7 @@ def k_headnorm(x: DRAM[dtypes.bf16], scale: DRAM[dtypes.bf16], out: DRAM[dtypes.
 
 
 def decode_tile_rows(prompt: bool, nrows: int) -> int:
-  return SMALL_DECODE_ROWS if not prompt and nrows <= SMALL_DECODE_ROWS else 32
+  return 32 if prompt else max(SMALL_DECODE_ROWS, 1 << (nrows - 1).bit_length())
 
 
 def _panel_row_limit(meta):
@@ -1002,68 +1044,60 @@ def _preload_conv(ltap, lres, taps, residual, col, ct, resid, *, resident_res=Fa
     bh.dma_read(lres, residual, 4096, ext_off=col * 4096)
 
 
-def _conv_epilogue(acc, col, ly, llag, ltap, lres, row64, lo_f32, meta,
+def _conv_history(ly, llag, meta, col, ct, prompt, read, write):
+  """Gather all causal taps before updating the four-entry history ring."""
+  end = _panel_row_limit(meta)
+  n_chunk = bh.sld(meta, 16)
+  # DRAM reads must land at the same offset modulo 64 as their source.
+  rows = bh.l1(32 * 3 * 64)
+  with bh.dma_batch():
+    with bh.loop(0, end) as row:
+      with bh.if_(bh.sld(meta, row * 64 + 4)):
+        pos, slot = bh.sld(meta, row * 64), bh.sld(meta, row * 64 + 8)
+        with bh.loop(1, 4) as lag:
+          with bh.if_(pos.ge(lag) & ((1 - prompt) | row.lt(lag))):
+            ext = ((slot * 4 + ((pos - lag) & 3)) * ct + col) * 64
+            read(rows, (row * 3 + lag - 1) * 64, ext)
+  with bh.loop(0, end) as row:
+    with bh.if_(bh.sld(meta, row * 64 + 4)):
+      pos = bh.sld(meta, row * 64)
+      with bh.loop(1, 4) as lag:
+        dst = (lag - 1) * 2048 + bh.tile_row_off(row)
+        with bh.if_(prompt & row.ge(lag)) as in_panel:
+          copy_row16(llag, dst, ly, bh.tile_row_off(row - lag))
+        with bh.else_(in_panel):
+          with bh.if_(pos.ge(lag)) as in_history:
+            src = (row * 3 + lag - 1) * 64
+            bh.l1_copy(llag, dst, rows, src, 32)
+            bh.l1_copy(llag, dst + 512, rows, src + 32, 32)
+          with bh.else_(in_history):
+            zero_row16(llag, dst)
+
+  with bh.dma_batch():
+    with bh.loop(0, end) as row:
+      with bh.if_(bh.sld(meta, row * 64 + 4) & ((1 - prompt) | (row + 4).ge(n_chunk))):
+        pos, slot = bh.sld(meta, row * 64), bh.sld(meta, row * 64 + 8)
+        write(bh.tile_row_off(row), ((slot * 4 + (pos & 3)) * ct + col) * 64)
+
+
+def _conv_epilogue(acc, col, ly, llag, ltap, lres, lo_f32, meta,
                    history, out, *, ct: int, resid, prompt, norm: float, handoff=False):
   """Fused causal 4-tap depthwise conv + history update + optional FP32 residual add on one output tile `acc`."""
-  assert row64.nbytes >= 3 * 64
   dy = bh.rnd_bf16(acc)
   bh.store(ly, dy, dtypes.bf16)
 
-  def copy_hist(dst_off, pos, lag):
-    with bh.if_(pos.ge(lag)) as ok:
-      h_off = (lag - 1) * 64
-      bh.l1_copy(llag, dst_off, row64, h_off, 32)
-      bh.l1_copy(llag, dst_off + 512, row64, h_off + 32, 32)
-    with bh.else_(ok):
-      zero_row16(llag, dst_off)
+  def read(rows, dst, ext):
+    bh.dma_read(rows, history, 64, l1_off=dst, ext_off=ext)
 
-  with bh.loop(0, _panel_row_limit(meta)) as lr:
-    with bh.if_(bh.sld(meta, lr * 64 + 4)):
-      dst = bh.tile_row_off(lr)
-      pos, slot = bh.sld(meta, lr * 64), bh.sld(meta, lr * 64 + 8)
-      with bh.dma_batch():
-        with bh.loop(1, 4) as lag:
-          if isinstance(prompt, bh.SVal):
-            need = pos.ge(lag) & (prompt.eq(0) | lr.lt(lag))
-          elif prompt:
-            need = pos.ge(lag) & lr.lt(lag)
-          else:
-            need = pos.ge(lag)
-          with bh.if_(need):
-            bh.dma_read(row64, history, 64, l1_off=(lag - 1) * 64,
-                        ext_off=((slot * 4 + ((pos - lag) & 3)) * ct + col) * 64)
-      with bh.loop(1, 4) as lag:
-        dst_off = (lag - 1) * 2048 + dst
-        if isinstance(prompt, bh.SVal):
-          with bh.if_(prompt.ne(0) & lr.ge(lag)) as in_chunk:
-            copy_row16(llag, dst_off, ly, bh.tile_row_off(lr - lag))
-          with bh.else_(in_chunk):
-            copy_hist(dst_off, pos, lag)
-        elif prompt:
-          with bh.if_(lr.ge(lag)) as in_chunk:
-            copy_row16(llag, dst_off, ly, bh.tile_row_off(lr - lag))
-          with bh.else_(in_chunk):
-            copy_hist(dst_off, pos, lag)
-        else:
-          copy_hist(dst_off, pos, lag)
+  def write(src, ext):
+    for face in range(2):
+      bh.dma_write(history, ly, 32, l1_off=src + face * 512, ext_off=ext + face * 32, noc=0)
 
-  n_chunk = bh.sld(meta, 16)
-  with bh.loop(0, _panel_row_limit(meta)) as lr:
-    commit = bh.sld(meta, lr * 64 + 4)
-    if isinstance(prompt, bh.SVal):
-      commit = commit & (prompt.eq(0) | (lr + 4).ge(n_chunk))
-    elif prompt:
-      commit = commit & (lr + 4).ge(n_chunk)
-    with bh.if_(commit):
-      pos, slot = bh.sld(meta, lr * 64), bh.sld(meta, lr * 64 + 8)
-      src = bh.tile_row_off(lr)
-      bh.l1_copy(row64, 0, ly, src, 32)
-      bh.l1_copy(row64, 32, ly, src + 512, 32)
-      bh.dma_write(history, row64, 64, ext_off=((slot * 4 + (pos & 3)) * ct + col) * 64, noc=0)
+  _conv_history(ly, llag, meta, col, ct, prompt, read, write)
 
   res = dy + dy * bh.load(ltap, dtypes.bf16, faces=8, off=0)
   for l in range(1, 4):
-    res += bh.load(llag, dtypes.bf16, faces=8, off=(l - 1) * 2048) * bh.load(ltap, dtypes.bf16, faces=8, off=l * 2048)
+    res += bh.mul_bf16_tiles(llag, ltap, a_off=(l - 1) * 2048, b_off=l * 2048)
   res = res * norm
   if isinstance(resid, bh.SVal):
     assert lres is not None
@@ -1101,13 +1135,13 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
   tb, xb = TILE_BYTES[w_dtype], group * x_stride
   gb = group * tb
   resid = flags & CONV_RESID
-  prompt = flags & CONV_PROMPT
+  prompt = (flags & CONV_PROMPT).ne(0)
   lx = bh.l1(kt * 2048, grid=True)
   lpart = bh.l1((ksplit - 1) * 4096, grid=True) if ksplit > 1 else None
   lo_part = bh.l1(4096) if ksplit > 1 else None
   sf_part = bh.sflag(grid=True) if ksplit > 1 else None
   meta = bh.l1(2048, grid=True)
-  row64, ly = bh.l1(3 * 64), bh.l1(2048)
+  ly = bh.l1(2048)
   llag, ltap = bh.l1(3 * 2048), bh.l1(4 * 2048)
   lres = bh.l1(4096)
   assert not resident_res or (grouped_tp and workers >= nt and ksplit == 1)
@@ -1152,7 +1186,7 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
         assert tp == 2 and workers >= nt
         acc = _tp_column_sum(acc, bh.sld(meta, 16), nt)
       elif tps is not None: acc = tps(acc, j, meta=meta)
-      _conv_epilogue(acc, col, ly, llag, ltap, lres, row64, lo_f32, meta, history, out,
+      _conv_epilogue(acc, col, ly, llag, ltap, lres, lo_f32, meta, history, out,
                      ct=nt, resid=resid, prompt=prompt, norm=norm, handoff=resident_res)
     else:
       assert lpart is not None and lo_part is not None and sf_part is not None
@@ -1160,7 +1194,7 @@ def k_mm_conv_res(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dt
         bh.wait(sf_part, ksplit - 1, role="trisc0")
         with bh.loop(0, ksplit - 1) as p:
           acc += bh.load(lpart, dtypes.fp32, faces=8, off=p * 4096)
-        _conv_epilogue(acc, col, ly, llag, ltap, lres, row64, lo_f32, meta, history, out,
+        _conv_epilogue(acc, col, ly, llag, ltap, lres, lo_f32, meta, history, out,
                        ct=nt, resid=resid, prompt=prompt, norm=norm)
       with bh.else_(is_lead):
         bh.store(lo_part, acc, dtypes.fp32)
@@ -1186,9 +1220,9 @@ def _q_epilogue(acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_tau,
       bh.dma_read(lqs, q_scale, HT * 2048, ext_off=col * 2048)
       bh.wait(sf_q, 3, role="trisc0")
       d0 = bh.rnd_bf16(acc) * bh.load(lqs, dtypes.bf16, faces=8, off=0)
-      d1 = bh.load(lq_peer, dtypes.bf16, faces=8, off=0) * bh.load(lqs, dtypes.bf16, faces=8, off=2048)
-      d2 = bh.load(lq_peer, dtypes.bf16, faces=8, off=2048) * bh.load(lqs, dtypes.bf16, faces=8, off=4096)
-      d3 = bh.load(lq_peer, dtypes.bf16, faces=8, off=4096) * bh.load(lqs, dtypes.bf16, faces=8, off=6144)
+      d1 = bh.mul_bf16_tiles(lq_peer, lqs, b_off=2048)
+      d2 = bh.mul_bf16_tiles(lq_peer, lqs, a_off=2048, b_off=4096)
+      d3 = bh.mul_bf16_tiles(lq_peer, lqs, a_off=4096, b_off=6144)
       sq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
       f = bh.minimum(Q_CLIP * bh.rcp(bh.sqrt(bh.tile_sum(sq) + 1e-30) + EPS), 1.0) * (1.0 / math.sqrt(HD))
       with bh.if_(use_tau):
@@ -1368,7 +1402,7 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
                k_cache: DRAM[dtypes.bf16], v_cache: DRAM[dtypes.bf16],
                *, k0: int, group: int, pitch: int, w_dtype: bh.DType,
                workers: int, depth: int = 6, fid: int | None = None, nkv: int = KV,
-               nblk: bh.U32, flags: bh.U32, projected: bool = False, x_stride: int = 2048):
+               nblk: bh.U32, flags: bh.U32, projected: bool = False, x_stride: int = 2048, parallel_append: bool = False):
   """Fused K+V projection + 4-tap sconv (optional dyn) + headnorm (K: L2-clip, V: RMS) + KV cache append in 1 launch.
   Left columns (x < k_cols) compute K; right columns (x >= k_cols) compute V; ksplit=2 half-groups when both halves >= 66 cores.
   nkv local KV heads: output tiles [0, nkv*HT) plus, with KV_DYN, the dynamic-conv gate tile nkv*HT."""
@@ -1402,11 +1436,12 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
   lcv_tmp = bh.l1(2048)
   sf_hn = bh.sflag(grid=True)
   meta = bh.l1(2048, grid=True)
-  row64, ly = bh.l1(3 * 64), bh.l1(2048)
+  ly = bh.l1(2048)
   llag, ltap = bh.l1(3 * 2048), bh.l1(4 * 2048)
   lsel = bh.l1(4 * 2048)
   lf = bh.l1(4096)
-  lo_kv = bh.l1(HT * 2048)
+  lo_kv = bh.l1(HT * 2048, grid=parallel_append)
+  sf_append = bh.sflag(grid=True) if parallel_append else None
 
   is_v = bh.core.x.ge(k_cols)
   base_id = is_v * k_w
@@ -1480,46 +1515,22 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
           bh.dma_read(lsel, sel, 4 * 2048, ext_off=(col >> 2) * 4 * 2048)
           bh.wait(sf_dyn, 2, role="trisc0")
 
-        def copy_hist(dst_off, pos, lag):
-          with bh.if_(pos.ge(lag)) as ok:
-            h_off = (lag - 1) * 64
-            bh.l1_copy(llag, dst_off, row64, h_off, 32)
-            bh.l1_copy(llag, dst_off + 512, row64, h_off + 32, 32)
-          with bh.else_(ok):
-            zero_row16(llag, dst_off)
+        def read(rows, dst, ext):
+          with bh.if_(is_v) as v_side:
+            bh.dma_read(rows, v_hist, 64, l1_off=dst, ext_off=ext)
+          with bh.else_(v_side):
+            bh.dma_read(rows, k_hist, 64, l1_off=dst, ext_off=ext)
 
-        with bh.loop(0, _panel_row_limit(meta)) as lr:
-          with bh.if_(bh.sld(meta, lr * 64 + 4)):
-            dst = bh.tile_row_off(lr)
-            pos, slot = bh.sld(meta, lr * 64), bh.sld(meta, lr * 64 + 8)
-            with bh.dma_batch():
-              with bh.loop(1, 4) as lag:
-                with bh.if_(pos.ge(lag) & (prompt.eq(0) | lr.lt(lag))):
-                  h_ext = ((slot * 4 + ((pos - lag) & 3)) * nkt + col) * 64
-                  with bh.if_(is_v) as v_side:
-                    bh.dma_read(row64, v_hist, 64, l1_off=(lag - 1) * 64, ext_off=h_ext)
-                  with bh.else_(v_side):
-                    bh.dma_read(row64, k_hist, 64, l1_off=(lag - 1) * 64, ext_off=h_ext)
-            with bh.loop(1, 4) as lag:
-              dst_off = (lag - 1) * 2048 + dst
-              with bh.if_(prompt & lr.ge(lag)) as in_chunk:
-                copy_row16(llag, dst_off, ly, bh.tile_row_off(lr - lag))
-              with bh.else_(in_chunk):
-                copy_hist(dst_off, pos, lag)
+        def write(src, ext):
+          with bh.if_(is_v) as v_side:
+            for face in range(2):
+              bh.dma_write(v_hist, ly, 32, l1_off=src + face * 512, ext_off=ext + face * 32, noc=0)
+          with bh.else_(v_side):
+            for face in range(2):
+              bh.dma_write(k_hist, ly, 32, l1_off=src + face * 512, ext_off=ext + face * 32, noc=0)
 
+        _conv_history(ly, llag, meta, col, nkt, prompt, read, write)
         n_chunk = bh.sld(meta, 16)
-        with bh.loop(0, _panel_row_limit(meta)) as lr:
-          commit = bh.sld(meta, lr * 64 + 4) & (prompt.eq(0) | (lr + 4).ge(n_chunk))
-          with bh.if_(commit):
-            pos, slot = bh.sld(meta, lr * 64), bh.sld(meta, lr * 64 + 8)
-            src = bh.tile_row_off(lr)
-            bh.l1_copy(row64, 0, ly, src, 32)
-            bh.l1_copy(row64, 32, ly, src + 512, 32)
-            h_ext = ((slot * 4 + (pos & 3)) * nkt + col) * 64
-            with bh.if_(is_v) as v_side:
-              bh.dma_write(v_hist, row64, 64, ext_off=h_ext, noc=0)
-            with bh.else_(v_side):
-              bh.dma_write(k_hist, row64, 64, ext_off=h_ext, noc=0)
 
         def tap_val(l):
           tv = bh.load(ltap, dtypes.bf16, faces=8, off=l * 2048)
@@ -1535,6 +1546,21 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
         with bh.else_(is_d):
           cv *= (1.0 / math.sqrt(5))
         h, t = col >> 2, col & 3
+        def append_rows(first_tile, tile_count):
+          with bh.dma_batch(noc=0):
+            with bh.loop(0, _panel_row_limit(meta)) as r:
+              with bh.if_(bh.sld(meta, r * 64 + 4)):
+                pos = bh.sld(meta, r * 64)
+                base = ((bh.sld(meta, r * 64 + kcol) + (pos >> 5) % nblk) * nkv + h) * HT * 2048
+                with bh.loop(0, tile_count) as ti:
+                  for fc in (0, 512):
+                    l1o = ti * 2048 + bh.tile_row_off(r) + fc
+                    exo = base + (first_tile + ti) * 2048 + bh.tile_row_off(pos & 31) + fc
+                    with bh.if_(is_v) as v_side:
+                      bh.dma_write(v_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
+                    with bh.else_(v_side):
+                      bh.dma_write(k_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
+
         with bh.if_(t.eq(0)) as is_hlead:
           bh.wait(sf_hn, 3, role="trisc0")
           d0 = bh.rnd_bf16(cv)
@@ -1550,32 +1576,31 @@ def k_kv_fused(xk: DRAM[dtypes.bf16], xv: DRAM[dtypes.bf16], wk: DRAM[dtypes.u8]
           f = bh.load(lf, dtypes.fp32, faces=8)
           for ti, di in enumerate((d0, d1, d2, d3)):
             bh.store(lo_kv, di * f, dtypes.bf16, off=ti * 2048)
-          pos0 = bh.sld(meta, 0)
-          with bh.if_(prompt & n_chunk.eq(32) & (pos0 & 31).eq(0)) as bulk:
-            base = ((bh.sld(meta, kcol) + (pos0 >> 5) % nblk) * nkv + h) * HT * 2048
-            with bh.if_(is_v) as v_side:
-              bh.dma_write(v_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
-            with bh.else_(v_side):
-              bh.dma_write(k_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
-          with bh.else_(bulk):
-            with bh.dma_batch(noc=0):
-              with bh.loop(0, _panel_row_limit(meta)) as r:
-                with bh.if_(bh.sld(meta, r * 64 + 4)):
-                  pos = bh.sld(meta, r * 64)
-                  base = ((bh.sld(meta, r * 64 + kcol) + (pos >> 5) % nblk) * nkv + h) * HT * 2048
-                  with bh.loop(0, HT) as ti:
-                    for fc in (0, 512):
-                      l1o = ti * 2048 + bh.tile_row_off(r) + fc
-                      exo = base + ti * 2048 + bh.tile_row_off(pos & 31) + fc
-                      with bh.if_(is_v) as v_side:
-                        bh.dma_write(v_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
-                      with bh.else_(v_side):
-                        bh.dma_write(k_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
+          if parallel_append:
+            # Return each normalized tile to its owner so the four workers append concurrently.
+            bh.sync_set(sf_append, 1, role="trisc2")
+            bh.wait(sf_append, 1, role="brisc")
+            for ti in range(1, HT):
+              peer = base_id + (col + ti) * ksplit
+              bh.dma_put(lo_kv, lo_kv, (peer // MM_ROWS, peer % MM_ROWS), 2048, off=ti * 2048, dst_off=0, flag=sf_append)
+          else:
+            pos0 = bh.sld(meta, 0)
+            with bh.if_(prompt & n_chunk.eq(32) & (pos0 & 31).eq(0)) as bulk:
+              base = ((bh.sld(meta, kcol) + (pos0 >> 5) % nblk) * nkv + h) * HT * 2048
+              with bh.if_(is_v) as v_side:
+                bh.dma_write(v_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
+              with bh.else_(v_side):
+                bh.dma_write(k_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
+            with bh.else_(bulk):
+              append_rows(0, HT)
         with bh.else_(is_hlead):
           bh.store(lcv_tmp, cv, dtypes.bf16)
           h_lead = base_id + (h * 4) * ksplit
           bh.dma_put(lcv_peer, lcv_tmp, (h_lead // MM_ROWS, h_lead % MM_ROWS), 2048, flag=sf_hn,
                      dst_off=(t - 1) * 2048, noc=0)
+        if parallel_append:
+          bh.wait(sf_append, 1, role="brisc")
+          append_rows(t, 1)
 
     if projected or ksplit == 1:
       finish_kv(acc)
@@ -1999,7 +2024,7 @@ def _moe_act_l1(inter_t, group):
 def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32], wn: DRAM[dtypes.bf16],
               sel: DRAM[dtypes.bf16], act: DRAM[dtypes.bf16],
               *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int, depth: int = 5,
-              inter_t: int = INTER_T, resident_group: int = 0, resident_route: bool = False, x_stride: int = 2048):
+              inter_t: int = INTER_T, resident_group: int = 0, resident_route: bool = False, x_stride: int = 2048, act_stride: int = 2048):
   """act[e, :, c] = swiglu(x @ W13_e[:, c], x @ W13_e[:, inter_t + c]) * wn[:, e] for used experts e, c < inter_t
   (36, or 18 per card under TP=2: W13_e columns are [gate inter_t | up inter_t]).
   Splits gate/up into 2*n_used*36 single-tile units (576 for bs=1) with Core-0 mcast of plan/wn, 2-leader grid_bcast
@@ -2008,7 +2033,7 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
   gb, xb = group * tb, group * x_stride
   lplan = _moe_route_l1() if resident_route else bh.l1(PLAN_BYTES, grid=True)
   lwn = lplan if resident_route else bh.l1(4 * 2048, grid=True)
-  lx = bh.l1(DT * 2048, grid=True)
+  lx = _moe_input_l1(x_stride) if resident_route else bh.l1(DT * 2048, grid=True)
   resident = _moe_act_l1(inter_t, resident_group) if resident_group else None
   if resident_group and inter_t < INTER_T: _o_res_l1()  # reserve the O residual until W2
   max_slots = (EXPERTS * inter_t + workers - 1) // workers
@@ -2037,8 +2062,9 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
     bh.dma_read(lw, w13, gb, l1_off=base, ext_off=ext, tid=tid)
 
   wring = bh.prefetch_ring(gb, units * kgroups, issue_w, depth=depth)
-  xbcast = bh.grid_bcast(lx, kgroups, xb, lambda g, b, o, t: bh.dma_read(b, x, xb, l1_off=o, ext_off=g * xb, tid=t),
-                         workers=workers, rows=MM_ROWS, depth=5)
+  def read_x(g, b, o, t): bh.dma_read(b, x, xb, l1_off=o, ext_off=g * xb, tid=t)
+  xbcast = bh.grid_bcast(lx, kgroups, xb, None if resident_route else read_x,
+                         workers=workers, rows=MM_ROWS, depth=5, split_x=MOE_INPUT_SPLIT_X)
   with bh.for_units(total_u, workers) as (j, u):
     is_g, oc = u // n_out, u % n_out
     e, c = bh.sld(lplan, 4 + (oc // inter_t) * 4), oc % inter_t
@@ -2056,7 +2082,7 @@ def k_moe_w13(x: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], plan: DRAM[dtypes.u32]
       hg = bh.tanh(acc * (1.0 / GC)) * GC * bh.sigmoid(acc)
       bh.store(lo, hg * hu * wb, dtypes.bf16)
       if resident is None:
-        bh.dma_write(act, lo, 2048, ext_off=(e * inter_t + c) * 2048)
+        bh.dma_write(act, lo, act_stride, ext_off=(e * inter_t + c) * act_stride)
       else:
         mid = ((2 * (n_out // resident_group)) // 3) * resident_group
         seg = oc.ge(mid)
@@ -2177,14 +2203,14 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
                       taps: DRAM[dtypes.bf16], history: DRAM[dtypes.bf16], residual: DRAM[dtypes.fp32],
                       table: DRAM[dtypes.u32], out: DRAM[dtypes.fp32],
                       *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int,
-                      norm: float, depth: int = 7, adepth: int = 8, aread: int = 4, inter_t: int = INTER_T,
+                      norm: float, depth: int = 7, inter_t: int = INTER_T,
                       tp: int = 1, resident_act: bool = False, resident_route: bool = False, grouped_tp: bool = False,
-                      resident_res: bool = False, prompt: bh.U32):
+                      resident_res: bool = False, act_stride: int = 2048, prompt: bh.U32):
   """Fused 138-core proportional ksplit=2 MoE W2 + mlp_sconv + FP32 residual add with 2-leader 2D act ring (7x less act DRAM).
   tp=2: each card holds inter_t of every expert's K rows; output partials are all-reduced before the epilogue."""
   assert inter_t % group == 0 and tp in (1, 2)
   tb, kgroups = TILE_BYTES[w_dtype], inter_t // group
-  act_stride = SMALL_BF16_STRIDE if resident_act else 2048
+  if resident_act: act_stride = SMALL_BF16_STRIDE
   gb, ab = group * tb, group * act_stride
   lplan = _moe_route_l1() if resident_route else bh.l1(PLAN_BYTES, grid=True)
   meta = bh.l1(2048, grid=True)
@@ -2206,7 +2232,9 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
   seg = bh.core.x.ge(g0_cols)
   lid = bh.core.id - seg * g0_w
   seg_w = g0_w + seg * (g1_w - g0_w)
-  s_mid = (2 * total) // 3
+  # Resident tiles use the W13 handoff boundary. Streamed tiles circulate one expert per slot.
+  steps = 1 if resident_act else kgroups
+  s_mid = ((2 * (total // steps)) // 3) * steps
   s_lo = seg * s_mid
   s_hi = s_mid + seg * (total - s_mid)
   seg_n = s_hi - s_lo
@@ -2218,7 +2246,7 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
   lo_part = bh.l1(4096)
   sf_part = bh.sflag(grid=True)
   tps = TpSum(1) if tp == 2 and not grouped_tp else None
-  row64, ly = bh.l1(3 * 64), bh.l1(2048)
+  ly = bh.l1(2048)
   llag, ltap = bh.l1(3 * 2048), bh.l1(4 * 2048)
   lres = _o_res_l1() if resident_res else bh.l1(4096)
   lo_f32 = bh.l1(4096, depth=2)
@@ -2226,83 +2254,74 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
   with bh.if_(seg.eq(0) & has_0):
     _preload_conv(ltap, lres, taps, residual, lid, DT, True, resident_res=resident_res)
 
-  # 2-leader 2D segment mcast ring (core (0,0) feeds seg 0; core (8,0) feeds seg 1; followers send NoC1 credits)
-  abuf = _moe_act_l1(inter_t, group) if resident_act else bh.l1(adepth * ab, grid=True)
+  slot_bytes = steps * ab
+  abuf = _moe_act_l1(inter_t, group) if resident_act else bh.l1(2 * slot_bytes + max(0, 1024 - act_stride), grid=True)
   sf_a = bh.sflag(grid=True)
-  sf_done = bh.sflag(grid=True)
-  sf_cred = bh.sflag(adepth, grid=True)
-  atid_base = bh.dsl._k().alloc_tids(aread, noc=0)
   is_seg_lead = bh.core.id.eq(0) | bh.core.id.eq(g0_w)
-
-  def issue_a(t):
-    s = s_lo + t
-    e = bh.sld(lplan, 4 + (s // kgroups) * 4)
-    bh.dma_read(abuf, act, ab, l1_off=(t % adepth) * ab,
-                ext_off=(e * inter_t + (s % kgroups) * group) * 2048, tid=atid_base + t % aread)
-
-  def issue_a_checked(t):
-    with bh.if_(t.ge(adepth)):
-      bh.wait(sf_cred, (t // adepth) * (seg_w - 1), idx=t % adepth, role="brisc")
-      bh.wait(sf_done, t - adepth + 1, role="brisc")
-    issue_a(t)
-
+  slots = seg_n // steps
   if not resident_act:
+    sf_done, sf_cred = bh.sflag(grid=True), bh.sflag(2, grid=True)
+    tid = bh.alloc_tids(2, noc=0)
+
+    def read_expert(i):
+      e = bh.sld(lplan, 4 + (s_lo // kgroups + i) * 4)
+      bh.dma_read(abuf, act, slot_bytes, l1_off=(i % 2) * slot_bytes, ext_off=e * slot_bytes, tid=tid + i % 2)
+
     with bh.if_(is_seg_lead):
-      with bh.loop(0, aread) as t0:
-        with bh.if_(t0.lt(seg_n)):
-          issue_a(t0)
+      with bh.loop(0, 2) as i:
+        with bh.if_(i.lt(slots)): read_expert(i)
 
   def issue_w(i, lw, off, tid):
-    s = s_lo + (i // n_out)
-    col_i = lid + (i % n_out) * g1_w
-    ext = bh.sld(lplan, 4 + (s // kgroups) * 4) * e_stride + ((s % kgroups) * pitch + col_i) * gb
+    s = s_lo + i // n_out
+    col = lid + (i % n_out) * g1_w
+    ext = bh.sld(lplan, 4 + (s // kgroups) * 4) * e_stride + ((s % kgroups) * pitch + col) * gb
     bh.dma_read(lw, w2, gb, l1_off=off, ext_off=ext, tid=tid)
 
   wring = bh.prefetch_ring(gb, seg_n * n_out, issue_w, depth=depth)
   acc0, acc1 = bh.zeros(8), bh.zeros(8)
-  with bh.loop(0, seg_n) as t:
-    aoff = t * ab if resident_act else (t % adepth) * ab
-    with bh.if_(is_seg_lead) as ld:
-      if not resident_act: bh.dma_wait(atid_base + t % aread, noc=0)
-      with bh.if_(seg.eq(0)) as s0:
-        bh.dma_mcast(abuf, abuf, bh.Rect(0, 0, g0_cols - 1, MM_ROWS - 1), ab, sf_a, t + 1,
-                     noc=0, off=aoff, include_self=False)
-      with bh.else_(s0):
-        if n_cols - 2 >= g0_cols:
-          bh.dma_mcast(abuf, abuf, bh.Rect(g0_cols, 0, n_cols - 2, MM_ROWS - 1), ab, sf_a, t + 1,
-                       noc=0, off=aoff, include_self=False)
-        bh.dma_mcast(abuf, abuf, bh.Rect(n_cols - 1, 0, n_cols - 1, last_rows - 1), ab, sf_a, t + 1,
-                     noc=0, off=aoff, include_self=False)
-      bh.sync_set(sf_a, t + 1, role="brisc")
+  burst = bh.fw.NOC_MAX_BURST
+  packets = (slot_bytes + burst - 1) // burst
+  with bh.loop(0, slots) as i:
+    base = i * slot_bytes if resident_act else (i % 2) * slot_bytes
+    with bh.if_(is_seg_lead):
       if not resident_act:
-        with bh.if_((t + aread).lt(seg_n)):
-          issue_a_checked(t + aread)
+        bh.dma_wait(tid + i % 2)
+      for packet in range(packets):
+        off = base + packet * burst
+        size = min(burst, slot_bytes - packet * burst)
+        epoch = i * packets + packet + 1
+        with bh.if_(seg.eq(0)) as first_segment:
+          bh.dma_mcast(abuf, abuf, bh.Rect(0, 0, g0_cols - 1, MM_ROWS - 1), size, sf_a, epoch, off=off, include_self=False)
+        with bh.else_(first_segment):
+          if n_cols - 2 >= g0_cols:
+            bh.dma_mcast(abuf, abuf, bh.Rect(g0_cols, 0, n_cols - 2, MM_ROWS - 1), size, sf_a, epoch, off=off, include_self=False)
+          bh.dma_mcast(abuf, abuf, bh.Rect(n_cols - 1, 0, n_cols - 1, last_rows - 1), size, sf_a, epoch, off=off, include_self=False)
+      bh.sync_set(sf_a, (i + 1) * packets, role="brisc")
+    bh.wait(sf_a, (i + 1) * packets, role="trisc0")
+    with bh.loop(0, steps) as g:
+      t = i * steps + g
+      with bh.if_(has_0):
+        with wring.step(t * n_out) as woff:
+          with bh.loop(0, group) as gi:
+            bh.mvmul_tile(acc0, b=(abuf, base + g * ab + gi * act_stride, dtypes.bf16), a=(wring.buf, woff + gi * tb, w_dtype))
+      with bh.if_(has_2):
+        with wring.step(t * n_out + 1) as woff:
+          with bh.loop(0, group) as gi:
+            bh.mvmul_tile(acc1, b=(abuf, base + g * ab + gi * act_stride, dtypes.bf16), a=(wring.buf, woff + gi * tb, w_dtype))
     if not resident_act:
-      with bh.else_(ld):
-        with bh.if_(t.gt(0)):
-          bh.wait(sf_done, t, role="ncrisc")
-          bh.sync_add(sf_cred, 1, idx=(t - 1) % adepth, remote=(seg * g0_cols, 0), noc=1)
-    bh.wait(sf_a, t + 1, role="trisc0")
-    with bh.if_(has_0):
-      with wring.step(t * n_out) as woff0:
-        with bh.loop(0, group) as gi:
-          bh.mvmul_tile(acc0, b=(abuf, aoff + gi * act_stride, dtypes.bf16), a=(wring.buf, woff0 + gi * tb, w_dtype))
-    with bh.if_(has_2):
-      with wring.step(t * n_out + 1) as woff1:
-        with bh.loop(0, group) as gi:
-          bh.mvmul_tile(acc1, b=(abuf, aoff + gi * act_stride, dtypes.bf16), a=(wring.buf, woff1 + gi * tb, w_dtype))
-    if not resident_act: bh.sync_set(sf_done, t + 1, role="trisc0")
-
-  if not resident_act:
-    with bh.if_(is_seg_lead) as ld:
-      with bh.loop(0, adepth) as sl:
-        with bh.if_(sl.lt(seg_n)):
-          bh.wait(sf_cred, ((seg_n - 1 - sl) // adepth + 1) * (seg_w - 1), idx=sl, role="brisc")
-    with bh.else_(ld):
-      with bh.if_(seg_n.gt(0)):
-        bh.wait(sf_done, seg_n, role="ncrisc")
-        bh.sync_add(sf_cred, 1, idx=(seg_n - 1) % adepth, remote=(seg * g0_cols, 0), noc=1)
-  bh.wait(sf_a, seg_n, role="brisc")
+      bh.sync_set(sf_done, i + 1, role="trisc0")
+      with bh.if_(is_seg_lead) as leader:
+        # Refill the slot freed by the previous iteration while this expert computes.
+        with bh.if_(i.gt(0) & (i + 1).lt(slots)):
+          bh.wait(sf_cred, ((i + 1) // 2) * (seg_w - 1), idx=(i + 1) % 2, role="brisc")
+          bh.wait(sf_done, i, role="brisc")
+          read_expert(i + 1)
+      with bh.else_(leader):
+        # Only reused slots need a credit. The graph boundary drains the last multicast.
+        with bh.if_((i + 2).lt(slots)):
+          bh.wait(sf_done, i + 1, role="ncrisc")
+          bh.sync_add(sf_cred, 1, idx=i % 2, remote=(seg * g0_cols, 0), noc=1)
+  bh.wait(sf_a, slots * packets, role="brisc")
 
   with bh.if_(seg.eq(0)) as is_lead:
     with bh.if_(has_0):
@@ -2310,7 +2329,7 @@ def k_moe_w2_conv_res(act: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], plan: DRAM[dt
       acc0 += bh.load(lpart, dtypes.fp32, faces=8)
       if grouped_tp: acc0 = _tp_column_sum(acc0, bh.sld(meta, 16), DT)
       elif tps is not None: acc0 = tps(acc0, meta=meta)
-      _conv_epilogue(acc0, lid, ly, llag, ltap, lres, row64, lo_f32, meta, history, out,
+      _conv_epilogue(acc0, lid, ly, llag, ltap, lres, lo_f32, meta, history, out,
                      ct=DT, resid=True, prompt=prompt, norm=norm)
   with bh.else_(is_lead):
     bh.store(lo_part, acc0, dtypes.fp32)
@@ -2523,7 +2542,7 @@ class Inkling:
     self.hr = z((3, DT, 1024), dtypes.bf16)                       # rms(h) of the mixes that feed message gates
     self.msgn = z((4 * len(self.loop), DT, 1024), dtypes.bf16)    # rms(messages)
     self.parts, self.stats = z((DT * 100, 1024), dtypes.fp32), z((128, 1024), dtypes.fp32)
-    self.amax = z((self.nw, 32, 2), dtypes.u32, host=True)
+    self.amax = z((self.mmw, 32, 2), dtypes.u32, host=True)
     self.mmpart = z((4096, 1024), dtypes.fp32)
     self.g = z((2, 1024), dtypes.bf16)
     self.msgs = z((4 * len(self.loop), DT, 1024), dtypes.fp32)
@@ -2559,7 +2578,6 @@ class Inkling:
     self.tok_scatter = z((P * 32, TOP_K), dtypes.u32)
     self.x_exp = z((MP, DT, 1024), dtypes.bf16)
     self.act_exp = z((MP, self.inter_t, 1024), dtypes.bf16)
-    self.out_exp = z((DT, MP, 1024), dtypes.bf16)  # channel-major [DT, MP, 1024] for contiguous scatter DMA
     # Per (layer, pass) KV caches and convolution histories, allocated last from what DRAM is left.
     # Sliding ring must hold 32 window blocks + P newly written prefill panels without overwriting panel 0's window.
     self.ring_nblk = ring_nblk = max(RING, (WINDOW // 32) + 2 + self.prefill_panels)
@@ -2618,6 +2636,12 @@ class Inkling:
            w_dtype=FMT_FROM_LAYOUT[lay["format"]], out_dtype=out_dtype, ksplit=ksplit, workers=w, fid=fid)(
       x0=x, x1=x1 if x1 is not None else x, weights=buf, out=out, tag=f"mm:{tag}")
 
+  def lm_head(self, tile_rows=32):
+    weights, lay = self.head
+    self.k(k_lm_head, self.mmw, tile_rows=tile_rows, k=lay["K"], n=lay["N"], group=lay["GROUP"],
+           pitch=lay["pitch"], vocab=self.vocab_local, workers=self.mmw)(
+      x=self.hfin, weights=weights, logits=self.logits, table=self.tab, out=self.amax, tag="mm:lm_head")
+
   def mix(self, nb, cur, queries=None, *, nq=1, b0=0, out=None, gamma=None, normed=None, cur_dtype=dtypes.fp32, tile_rows=32, norm_stride=2048):
     """Single-binary Block Mix / RMSNorm on 8x9=72 workers; chunks large nq (e.g. 48-query messages) into <=12-query passes."""
     if cur_dtype is dtypes.bf16:
@@ -2627,7 +2651,7 @@ class Inkling:
     queries = queries if queries is not None else self.x
     flags = ((MIX_OUT if out is not None else 0) | (MIX_NORMED if normed is not None else 0) |
              (MIX_GAMMA if gamma is not None else 0) | (MIX_GAMMA_PER_Q if gamma is not None and nq > 1 else 0))
-    kern = self.k(k_mix_fused, (8, 9), tile_rows=tile_rows, norm_stride=norm_stride)
+    kern = self.k(k_mix_fused, (8, 9), tile_rows=tile_rows, norm_stride=norm_stride, pair_queries=nb == 1 and nq > 3)
     out_b = out if out is not None else self.hmix
     norm_b = normed if normed is not None else self.hn
     gam_b = gamma if gamma is not None else self.x
@@ -2662,7 +2686,7 @@ class Inkling:
     """One layer pass on self.x (j: index of the loop layer whose messages gate the inputs, None without messages)."""
     L, C, sliding = self.layers[i], self.caches[i, p], self.sliding[i]
     b, first = i // self.block, i % self.block == 0
-    stride = SMALL_BF16_STRIDE if tile_rows == SMALL_DECODE_ROWS else 2048
+    stride = 512 + tile_rows * 32 if tile_rows <= 16 else 2048
     x = self.x
     if p and i == self.loop.start:
       x = self.view(self.blocks, b)  # the first pass already saved this block's input
@@ -2702,7 +2726,8 @@ class Inkling:
         x0=hq, weights=wq, q_scale=L["q_scale"], r_scale=L["r_scale"],
         q_out=self.q, rv_out=self.rv, qp_out=self.qp, tau=self.tau, use_tau=int(self.tau_on), tag="q_headnorm")
     kv_flags = (0 if sliding else KV_DYN) | (KV_PROMPT if prompt else 0)
-    self.k(k_kv_fused, self.mmw, x_stride=stride, projected=fused_qkv, tile_rows=tile_rows, k0=lk_lay["K"], group=lk_lay["GROUP"], pitch=lk_lay["pitch"],
+    self.k(k_kv_fused, self.mmw, x_stride=stride, projected=fused_qkv, parallel_append=not prompt and tile_rows >= 8,
+           tile_rows=tile_rows, k0=lk_lay["K"], group=lk_lay["GROUP"], pitch=lk_lay["pitch"],
            w_dtype=FMT_FROM_LAYOUT[lk_lay["format"]], workers=self.mmw, fid=FID_BF16, nkv=self.nkv)(
       xk=hk, xv=hv, wk=wk, wv=wv, k_taps=L["k_taps"], v_taps=L["v_taps"],
       k_hist=C["kh"], v_hist=C["vh"], sel=self.selector, table=self.tab,
@@ -2734,11 +2759,11 @@ class Inkling:
     resident_act = tile_rows == SMALL_DECODE_ROWS
     self.k(k_moe_w13, self.mmw, x_stride=stride, tile_rows=tile_rows, resident_route=True, e_stride=l13["stride"], pitch=l13["pitch"], group=l13["GROUP"],
            w_dtype=FMT_FROM_LAYOUT[l13["format"]], workers=self.mmw, depth=3 if grouped_tp else 5, inter_t=self.inter_t,
-           resident_group=l2["GROUP"] if resident_act else 0)(
+           resident_group=l2["GROUP"] if resident_act else 0, act_stride=stride)(
       x=hm, w13=w13, plan=self.plan, wn=self.wn, sel=self.selector, act=self.act)
     self.k(k_moe_w2_conv_res, self.mmw, tile_rows=tile_rows, resident_route=True, e_stride=l2["stride"], pitch=l2["pitch"], group=l2["GROUP"],
            w_dtype=FMT_FROM_LAYOUT[l2["format"]], workers=self.mmw, norm=1 / math.sqrt(5), inter_t=self.inter_t, tp=self.tp,
-           resident_act=resident_act, grouped_tp=grouped_tp, resident_res=grouped_tp)(
+           resident_act=resident_act, grouped_tp=grouped_tp, resident_res=grouped_tp, act_stride=stride)(
       act=self.act, w2=w2, plan=self.plan, taps=L["mlp_taps"], history=C["mh"], residual=self.res,
       table=self.tab, out=self.x, prompt=int(prompt), tag="moe_w2_conv_res")
 
@@ -2818,9 +2843,7 @@ class Inkling:
       for j, i in enumerate(self.loop): self.layer(i, p, j, prompt, tile_rows)
     for i in range(self.loop.stop, self.n_layers): self.layer(i, 0, None, prompt, tile_rows)
     self.mix(self.n_layers // self.block, self.x, self.output_query, gamma=self.final_norm, normed=self.hfin, tile_rows=tile_rows)
-    self.mm(self.hfin, self.head, self.logits, tag="lm_head", tile_rows=tile_rows)
-    self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab_local, workers=self.nw)(
-      logits=self.logits, table=self.tab, out=self.amax)
+    self.lm_head(tile_rows)
 
   def layer_prefill(self, i: int, p: int, j: int | None):
     """One layer pass over P panels (M = 32*P tokens) on self.x_p."""
@@ -2866,8 +2889,9 @@ class Inkling:
       wkv, lkv_lay = L[n]
       kv_dt = FMT_FROM_LAYOUT[lkv_lay["format"]]
       kv_flags = is_rms | (0 if sliding else KV_DYN)
-      self.k(pf.k_kv_fused_p, 100, panels=P, pb=PB, k0=lkv_lay["K"], group=lkv_lay["GROUP"],
-             pitch=lkv_lay["pitch"], w_dtype=kv_dt, workers=100, ksplit=3,
+      _, kv_workers = pf.kv_prefill_grid(self.nkv, 3)
+      self.k(pf.k_kv_fused_p, kv_workers, panels=P, pb=PB, k0=lkv_lay["K"], group=lkv_lay["GROUP"],
+             pitch=lkv_lay["pitch"], w_dtype=kv_dt, ksplit=3,
              fid=FID_BF16 if kv_dt is dtypes.bf16 else None, nkv=self.nkv)(
         x0=hx, weights=wkv, taps=L[n + "_taps"], history=C[n + "h"], sel=self.selector, table=self.ptab,
         cache_out=C[n + "c"], nblk=C["nblk"], flags=kv_flags, tag=f"pf:{n}_conv_hn")
@@ -2892,7 +2916,7 @@ class Inkling:
       msgs=self.msgs_p, msgn=self.msgn_p, gate_w=L["gate_mlp_c"] if j is not None else self.hn_p,
       router_w=L["router_c"], normed=hm, rlog_out=self.rlog_p,
       tag="pf:mlp_router:gated" if j is not None else "pf:mlp_router")
-    self.k(pf.k_moe_topk_p, self.nw, panels=P, workers=self.nw)(
+    self.k(pf.k_moe_topk_p, self.nw, panels=P, workers=self.nw, tile_rows=4)(
       rlog_p=self.rlog_p, bias=L["router_bias"], table=self.ptab, sel_p=self.sel_p, tag="pf:moe_topk")
     plan_workers = min(8, P, self.mmw)
     self.k(pf.k_moe_bucket_plan, plan_workers, panels=P, max_pan=MP, workers=plan_workers)(
@@ -2907,10 +2931,10 @@ class Inkling:
       tag=f"pf:moe_w13:{l13['format']}")
     self.k(pf.k_moe_w2_prefill, self.mmw, e_stride=l2["stride"], pitch=l2["pitch"], group=l2["GROUP"],
            w_dtype=FMT_FROM_LAYOUT[l2["format"]], max_pan=MP, workers=self.mmw, inter_t=self.inter_t)(
-      act_exp=self.act_exp, w2=w2, exp_plan=self.exp_plan, out_exp=self.out_exp,
+      act_exp=self.act_exp, w2=w2, exp_plan=self.exp_plan,
       tag=f"pf:moe_w2:{l2['format']}")
     self.k(pf.k_moe_scatter_conv_res, DT, panels=P, max_pan=MP, norm=1 / math.sqrt(5), workers=DT, tp=self.tp)(
-      out_exp=self.out_exp, exp_plan=self.exp_plan, tok_scatter=self.tok_scatter,
+      tok_scatter=self.tok_scatter,
       taps=L["mlp_taps"], history=C["mh"], residual=self.res_p, table=self.ptab, out_x=self.x_p,
       tag="pf:moe_scatter")
 
@@ -2929,7 +2953,7 @@ class Inkling:
     assert nq_msg % 12 == 0 and mix_nstat(nb, 12, True) <= 32
     for p in range(1, self.passes):
       for q0 in range(0, nq_msg, 12):
-        self.k(pf.k_mix_p, (8, 9), panels=P)(
+        self.k(pf.k_mix_p, (8, 9), panels=P, pair_queries=nb == 1)(
           nb=nb, b0=b0, nq=12, q0=q0, flags=MIX_OUT | MIX_NORMED,
           blocks=self.blocks_p, cur=self.x_p, queries=self.message_queries, gamma=self.x_p,
           out=self.msgs_p, normed=self.msgn_p, tag="pf:mix_msg")
@@ -2940,9 +2964,7 @@ class Inkling:
         blocks_p=self.blocks_p, x_p=self.x_p, ptab=self.ptab,
         dst_blocks=self.blocks, dst_x=self.x, dst_tab=self.tab, tag="pf:extract_last")
       self.mix(self.n_layers // self.block, self.x, self.output_query, gamma=self.final_norm, normed=self.hfin)
-      self.mm(self.hfin, self.head, self.logits, tag="lm_head")
-      self.k(k_argmax, self.nw, nt=self.head[1]["N"] // 32, vocab=self.vocab_local, workers=self.nw)(
-        logits=self.logits, table=self.tab, out=self.amax, tag="pf:argmax")
+      self.lm_head()
 
   def forward_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool, logits: bool = False) -> np.ndarray | None:
     """Run one aligned M <= prefill_chunk prefill chunk (`start % 32 == 0`)."""

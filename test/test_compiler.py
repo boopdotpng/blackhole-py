@@ -218,7 +218,23 @@ class TestCompiler(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("BH_HW") == "1", "set BH_HW=1 to run on Blackhole silicon")
 class TestCompilerHardware(unittest.TestCase):
-  def test_four_live_rows_match_full_tile(self):
+  def test_full_fidelity_elementwise_bf16_product(self):
+    def multiply(a: DRAM, b: DRAM, out: DRAM):
+      x, y, z = bh.l1(2048), bh.l1(2048), bh.l1(4096)
+      bh.dma_read(x, a, 2048)
+      bh.dma_read(y, b, 2048)
+      bh.store(z, bh.mul_bf16_tiles(x, y), dtypes.fp32)
+      bh.dma_write(out, z, 4096)
+
+    dev = bh.Device(int(os.environ.get("BH_DEVICE", "0")))
+    self.addCleanup(dev.close)
+    rng = np.random.default_rng(712)
+    a, b = (to_bf16(rng.normal(size=1024).astype(np.float32)) for _ in range(2))
+    out = dev.empty(1024, dtypes.fp32)
+    dev.compile(multiply, grid=(1,))(dev.array(a, dtypes.bf16), dev.array(b, dtypes.bf16), out).wait(5)
+    np.testing.assert_array_equal(out.numpy(), from_bf16(a) * from_bf16(b))
+
+  def test_live_rows_match_full_tile(self):
     def project(a: DRAM, b: DRAM, out: DRAM, col: U32, *, transposed: bool):
       la, lb, y = bh.l1(2048), bh.l1(2048), bh.l1(4096)
       bh.dma_read(la, a, 2048)
@@ -236,11 +252,11 @@ class TestCompilerHardware(unittest.TestCase):
     a, b = [dev.array(to_bf16(rng.normal(size=1024).astype(np.float32)), dtypes.bf16) for _ in range(2)]
     out = dev.empty(1024, dtypes.fp32)
     for transposed in (False, True):
-      live = []
-      for rows in (32, 4):
+      for rows in (32, 16, 8, 4):
         dev.compile(project, grid=(1,), tile_rows=rows, transposed=transposed)(a, b, out, 23).wait(5)
-        live.append(out.numpy().reshape(2, 2, 16, 16)[0, :, :4].copy())
-      np.testing.assert_array_equal(*live)
+        tile = out.numpy().reshape(2, 2, 16, 16).transpose(0, 2, 1, 3).reshape(32, 32)
+        if rows == 32: reference = tile.copy()
+        else: np.testing.assert_array_equal(tile[:rows], reference[:rows])
 
   def test_hw_scalar_core_id_and_loop(self):
     def hw_scalar(n: U32):
