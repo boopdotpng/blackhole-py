@@ -2,7 +2,7 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
-import builtins, inspect, struct, time
+import builtins, inspect
 from typing import TYPE_CHECKING, Any, Callable, Sequence, get_type_hints
 from . import compiler, fw
 from .compiler import ir
@@ -10,7 +10,6 @@ from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, 
                           SFlag, SVal, Scalar, Space, SrcReg, VecBin, VecSrc, VecUnary, WaitMode)
 from .dtype import DType, dtypes
 from .helpers import debug
-from .symbolic import BufVar, SymInt
 
 if TYPE_CHECKING:
   from .device import Buffer, Device, Event
@@ -20,29 +19,37 @@ _ACTIVE_KERNEL: ContextVar[Kernel | None] = ContextVar("tinybh_active_kernel", d
 
 def _k() -> Kernel:
   k = _ACTIVE_KERNEL.get()
-  if k is None: raise RuntimeError("tinybh kernel ops must run inside trace() or dev.compile()")
+  if k is None: raise RuntimeError("tinybh kernel ops must run inside bh.kernel() or build_kernel()")
   return k
 
 # ---- Parameter annotations for traced kernel functions (real types for ty/mypy/pyright) ----
 
 class _ParamSpec:
-  __slots__ = ("space", "dtype")
-  def __init__(self, space: Space, dtype: DType): self.space, self.dtype = space, dtype
-  def __repr__(self) -> str: return f"{self.space.name}[{self.dtype}]"
+  __slots__ = ("space", "dtype", "shape")
+  def __init__(self, space: Space, dtype: DType, shape: tuple[int, ...] | None = None):
+    self.space, self.dtype, self.shape = space, dtype, shape
+  def __repr__(self) -> str: return f"{self.space.name}[{self.dtype}" + (f", {self.shape}" if self.shape is not None else "") + "]"
+
+def _spec(space: Space, item: Any) -> _ParamSpec:
+  """`X[dtype]` or `X[dtype, shape]`."""
+  dtype, shape = item if isinstance(item, tuple) else (item, None)
+  if not isinstance(dtype, DType): raise TypeError(f"expected a DType (e.g. dtypes.bf16), got {dtype!r}")
+  if shape is not None:
+    shape = (shape,) if isinstance(shape, int) else tuple(shape)
+    if not all(isinstance(n, int) and n >= 0 for n in shape): raise TypeError(f"shape must be ints, got {shape!r}")
+  return _ParamSpec(space, dtype, shape)
 
 class DRAM(Param):
-  """Type annotation for a DRAM Buffer parameter in a traced kernel (`x: DRAM`)."""
+  """Type annotation for a DRAM Buffer parameter in a traced kernel: `x: DRAM` (bf16), `x: DRAM[dtypes.fp32]`,
+  `x: DRAM[dtypes.bf16, (32, 32)]`. Calls check the Buffer's dtype, and its shape when given."""
   _space = Space.DRAM
-  def __class_getitem__(cls, dtype: DType) -> _ParamSpec:
-    if not isinstance(dtype, DType): raise TypeError(f"expected a DType (e.g. dtypes.bf16), got {dtype!r}")
-    return _ParamSpec(Space.DRAM, dtype)
+  def __class_getitem__(cls, item: Any) -> _ParamSpec: return _spec(Space.DRAM, item)
 
 class Host(Param):
-  """Type annotation for a pinned Host Buffer parameter in a traced kernel (`table: Host`)."""
+  """Type annotation for a pinned host Buffer parameter in a traced kernel: `t: Host` (u32), `t: Host[dtypes.fp32]`,
+  `t: Host[dtypes.u32, (32, 8)]`."""
   _space = Space.HOST
-  def __class_getitem__(cls, dtype: DType) -> _ParamSpec:
-    if not isinstance(dtype, DType): raise TypeError(f"expected a DType (e.g. dtypes.u32), got {dtype!r}")
-    return _ParamSpec(Space.HOST, dtype)
+  def __class_getitem__(cls, item: Any) -> _ParamSpec: return _spec(Space.HOST, item)
 
 class U32(SVal):
   """Type annotation for a 32-bit scalar kernel argument (`n: U32`)."""
@@ -76,7 +83,7 @@ def l1(nbytes: int, *, depth: int = 1, grid: bool = False, at: int | None = None
 def dst(faces: int, *, base: int | None = None, dtype: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
   return _k().dst(faces, base=base, fmt=dtype, name=name)
 
-def zeros(faces: int, *, base: int | None = None, dtype: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
+def dst_zeros(faces: int, *, base: int | None = None, dtype: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
   d = _k().dst(faces, base=base, fmt=dtype, name=name)
   _k().zero(d)
   return d
@@ -720,13 +727,23 @@ def build_kernel(name: str = "kernel", grid: tuple[int, ...] | None = (14, 10)):
 
 def _resolve_spec(ann: Any) -> _ParamSpec | None:
   if isinstance(ann, _ParamSpec): return ann
-  if ann is DRAM: return _ParamSpec(Space.DRAM, dtypes.fp32)
+  if ann is DRAM: return _ParamSpec(Space.DRAM, dtypes.bf16)
   if ann is Host: return _ParamSpec(Space.HOST, dtypes.u32)
   if ann is U32: return _ParamSpec(Space.ARG, dtypes.u32)
   return None
 
-def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None,
-          tile_rows: int = 32, **consts: Any) -> Kernel:
+_KERNELS: dict[Any, Kernel] = {}
+
+def kernel(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None,
+           tile_rows: int = 32, **consts: Any) -> Kernel:
+  """Trace `fn` into a Kernel (memoized on fn/grid/name/tile_rows/constants, so the same specialization compiles and
+  uploads once). Call the result to run it, or kernel(...).compile() to compile standalone."""
+  key = (fn, grid, name, tile_rows, tuple(sorted(consts.items())))
+  if (k := _KERNELS.get(key)) is None: k = _KERNELS[key] = _trace(fn, grid=grid, name=name, tile_rows=tile_rows, **consts)
+  return k
+
+def _trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None,
+           tile_rows: int = 32, **consts: Any) -> Kernel:
   """Trace a plain Python kernel function into an IR Kernel (zero AST parsing).
   Annotated DRAM/Host/U32 parameters become kernel args; keyword constants specialize the kernel.
   tile_rows specifies the live row prefix for row-local operations and tile matmuls.
@@ -749,7 +766,7 @@ def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: 
       spec = _resolve_spec(hints.get(pname, p.annotation))
       if spec is not None:
         if pname in consts: raise TypeError(f"{fn_name}(): runtime parameter {pname!r} cannot be passed as a compile-time constant")
-        val: Any = k.arg_u32(pname) if spec.space is Space.ARG else k.param(pname, spec.space, spec.dtype)
+        val: Any = k.arg_u32(pname) if spec.space is Space.ARG else k.param(pname, spec.space, spec.dtype, spec.shape)
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD): call_args.append(val)
         else: call_kwargs[pname] = val
       elif pname in consts:
@@ -767,112 +784,3 @@ def trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: 
   finally:
     _ACTIVE_KERNEL.reset(tok)
   return k
-
-# ---- Compiled executable kernel bound to a Device ----
-
-class CompiledKernel:
-  """Compiled 5-core program uploaded once to a Device; callable in both eager mode and inside `with dev.graph():`."""
-  def __init__(self, device: Device, kernel: Kernel, *, cores: Sequence[Core | CoreRect] | None = None):
-    self.device = device
-    self.kernel = kernel
-    self.name = kernel.name
-    self.params = tuple(kernel.params)
-    self._param_map = {p.name: p for p in self.params}
-    t0 = time.perf_counter()
-    self.images, self.layout, split = compiler.compile_split(kernel)
-    self.streams = split.streams
-    self.compile_ms = (time.perf_counter() - t0) * 1e3
-    self.ctrl_bytes = self.layout.ctrl_bytes
-    self.uses_remote_device = self.layout.uses_remote_device
-    self.prog_addr, self.prog_bytes, self.prog_key = device.upload_program(self.images, ctrl_bytes=self.ctrl_bytes)
-    self.cores = self._resolve_cores(device, kernel.grid, cores)
-    self.args_bytes = builtins.max((p.offset + 8 for p in self.params), default=0)
-    if self.args_bytes > fw.ARG_BYTES: raise ValueError(f"kernel {self.name} args ({self.args_bytes} B) exceed {fw.ARG_BYTES} B")
-    if (level := debug()) >= 1: print(self.listing(level))
-
-  def listing(self, level: int = 4, *, color: bool | None = None) -> str:
-    """DEBUG-style listing: 1 summary, 2 + traced IR, 3 + each core's IR, 4 + each core's disassembly."""
-    ncores = None if self.cores is None else len(self.device._launch_layout(self.cores)[0])
-    return compiler.listing.format_kernel(self.kernel, self.streams, self.images, level, args_bytes=self.args_bytes,
-                                          cores=ncores if ncores is not None else len(self.device.workers), color=color)
-
-  def asm(self, core: str | None = None, *, color: bool | None = None) -> str:
-    """Disassembly (RV32IM + inline Tensix) of one core ("brisc", "ncrisc", "trisc0".."trisc2") or of all five."""
-    roles = [core] if core else [r for r in ir.ROLES if self.images.get(r)]
-    out = []
-    for r in roles:
-      if r not in ir.ROLES: raise ValueError(f"unknown core {r!r}; expected one of {ir.ROLES}")
-      if len(roles) > 1: out.append(compiler.listing.colored(f"── {r.upper()} ──", bold=True, on=color))
-      out += compiler.listing.disassemble(self.images.get(r, b""), color=color) + [""]
-    return "\n".join(out).rstrip()
-
-  def __str__(self) -> str: return self.listing(3)   # the IR; .asm() for the machine code
-  def __repr__(self) -> str:
-    return f"<CompiledKernel {self.name} {sum(map(len, self.images.values()))} B code, {self.args_bytes} B args>"
-
-  @staticmethod
-  def _resolve_cores(device: Device, grid: tuple[int, ...] | None,
-                     cores: Sequence[Core | CoreRect] | None) -> Sequence[Core | CoreRect] | None:
-    if cores is not None: return cores
-    if grid is None: return None
-    if len(grid) == 1:
-      n = grid[0]
-      if not 1 <= n <= len(device.workers): raise ValueError(f"grid ({n},) exceeds {len(device.workers)} workers")
-      return device.workers[:n]
-    if len(grid) == 2:
-      gx, gy = grid
-      if gx == device.cols and gy == 10: return None  # full grid (138 workers on P150 / 118 on P100a)
-      return device.worker_grid(gx, gy)
-    raise ValueError(f"unsupported grid shape {grid!r}")
-
-  def bind(self, *pos_args: Any, **kw_args: Any) -> tuple[bytes, list[tuple[int, SymInt | BufVar, bool]]]:
-    """Pack concrete args into a 128B-compatible byte block + collect symbolic patches `(byte_off, expr, is_u64)`."""
-    if len(pos_args) > len(self.params):
-      raise TypeError(f"{self.name}() takes {len(self.params)} arguments, got {len(pos_args)}")
-    bound: dict[str, Any] = {}
-    for p, v in zip(self.params, pos_args): bound[p.name] = v
-    for k, v in kw_args.items():
-      if k in bound: raise TypeError(f"{self.name}() got multiple values for argument {k!r}")
-      if k not in self._param_map: raise TypeError(f"{self.name}() got unexpected argument {k!r}")
-      bound[k] = v
-    if missing := [p.name for p in self.params if p.name not in bound]:
-      raise TypeError(f"{self.name}() missing required argument(s): {missing}")
-
-    block = bytearray(self.args_bytes)
-    patches: list[tuple[int, SymInt | BufVar, bool]] = []
-    for p in self.params:
-      v = bound[p.name]
-      if p.space is Space.ARG:
-        if isinstance(v, SymInt):
-          patches.append((p.offset, v, False))
-        elif isinstance(v, int):
-          struct.pack_into("<Q", block, p.offset, v & 0xFFFFFFFF)
-        else:
-          raise TypeError(f"{self.name}({p.name}): expected int or Variable, got {type(v).__name__}")
-      else:
-        want_host = p.space is Space.HOST
-        if isinstance(v, BufVar):
-          if v.host != want_host:
-            raise TypeError(f"{self.name}({p.name}): expected a {'host' if want_host else 'DRAM'} BufVar")
-          patches.append((p.offset, v, True))
-        elif hasattr(v, "addr") and hasattr(v, "host"):
-          buf: Buffer = v
-          if buf.host != want_host:
-            raise TypeError(f"{self.name}({p.name}): expected a {'host' if want_host else 'DRAM'} Buffer")
-          if buf.device is not self.device:
-            raise ValueError(f"{self.name}({p.name}): Buffer belongs to another Device")
-          struct.pack_into("<Q", block, p.offset, buf.addr)
-        else:
-          raise TypeError(f"{self.name}({p.name}): expected Buffer or BufVar, got {type(v).__name__}")
-    return bytes(block), patches
-
-  def __call__(self, *args: Any, cores: Sequence[Core | CoreRect] | None = None, tag: str | None = None, **kwargs: Any) -> Event:
-    from .device import Event
-    block, patches = self.bind(*args, **kwargs)
-    target_cores = self.cores if cores is None else cores
-    if self.device._capture is not None:
-      self.device._capture.record(self, block, patches, target_cores, name=tag)
-      return Event(self.device, 0)
-    if patches:
-      raise TypeError(f"symbolic arguments {[e for _, e, _ in patches]} can only be passed inside `with dev.graph():`")
-    return self.device._launch_compiled(self, block, target_cores, name=tag)

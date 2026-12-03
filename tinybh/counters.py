@@ -164,7 +164,6 @@ def launch_graphs(graph: Graph) -> list[Graph]:
   """One profiled single-launch Graph per launch of `graph` (built once, cached on the graph)."""
   cached = getattr(graph, "_single_launch_graphs", None)
   if cached is not None: return cached
-  if graph.vars: raise ValueError("step_graph supports graphs without symbolic variables")
   out = []
   for launch in graph.launches:
     g = Graph(graph.device, profile=True)
@@ -186,7 +185,7 @@ def step_graph(graph: Graph, counters: HwCounters | None, *, timeout: float = 30
     if counters is not None:
       bn, bd = counters.niu_baseline(workers)
       n0, d0 = counters.niu_snapshot(workers)
-    g().wait(timeout)
+    g(graph.inputs).wait(timeout)   # the inputs the step last ran with
     us = g.timings()[0].us
     if counters is None:
       yield Sample(name, i, us, workers, np.zeros(0), {}, {}, {}, mhz)
@@ -229,7 +228,7 @@ def step_multigraph(graphs: Sequence[Graph], counters: Sequence[HwCounters] | No
     if counters is not None:
       base = [c.niu_baseline(w) for c, w in zip(counters, layouts)]
       before = [c.niu_snapshot(w) for c, w in zip(counters, layouts)]
-    mg(timeout=timeout).wait(timeout)
+    mg(graphs[0].inputs, timeout=timeout).wait(timeout)
     out = []
     for r, g in enumerate(mg.graphs):
       name, us, workers = g.launches[0][0], g.timings()[0].us, layouts[r]

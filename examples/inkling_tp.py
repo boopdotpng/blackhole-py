@@ -146,9 +146,9 @@ class _MirrorKVBase:
 class InklingTP:
   """Inkling 2 Mini over two linked cards in tensor parallel. Same decode/prefill/engine interface as ink.Inkling.
 
-  Captures and replays every graph variant as a tinybh `MultiGraph` (copying tinygrad's HCQ2 multi-device sync):
-  all ranks capture and compile before any card is submitted, cross-device kernels synchronize via shared host-pinned
-  `PKT_SIGNAL` / `PKT_WAIT` slots, and every replay fences all ranks before re-arming signals and kicking both CPs.
+  Each step is one @bh.graph over both ranks; since their kernels run on two cards it replays as a `MultiGraph`
+  (tinygrad's HCQ2 multi-device sync): cross-device kernels synchronize via shared host-pinned `PKT_SIGNAL` /
+  `PKT_WAIT` slots, and every replay fences all ranks before re-arming signals and kicking both CPs.
   """
 
   def __init__(self, devs: Sequence[bh.Device], root: Path = ink.WEIGHTS, **kw):
@@ -169,43 +169,19 @@ class InklingTP:
     self.BLOCK_BYTES = m.BLOCK_BYTES * TP   # combined full-attention KV bytes per 32-token block across both ranks
     self.kv_base = _MirrorKVBase(self.ranks)
     self.t_wait = 0.0
-    self.graphs: dict[tuple[bool, bool, int], bh.MultiGraph] = {}          # (prompt, tau, tile_rows) -> MultiGraph
-    self.prefill_graphs: dict[tuple[bool, bool], bh.MultiGraph] = {}  # (with_head, tau) -> MultiGraph
+    self.step = bh.graph(lambda *a: [rk.enqueue(*a) for rk in self.ranks])                 # (prompt, tau, tile_rows)
+    self.prefill_step = bh.graph(lambda *a: [rk.enqueue_prefill(*a) for rk in self.ranks])  # (with_head, tau)
 
   def close(self):
-    for g in (*self.graphs.values(), *self.prefill_graphs.values()):
+    for g in (self.step, self.prefill_step):
       try: g.close()
       except Exception: pass
-    self.graphs.clear()
-    self.prefill_graphs.clear()
     self.link.close()
 
   @property
-  def profile(self) -> bool: return self.ranks[0].profile
+  def profile(self) -> bool: return self.step.profile
   @profile.setter
-  def profile(self, v: bool):
-    for m in self.ranks: m.profile = v
-
-  def _ensure_graph(self, prompt: bool, tau: bool, tile_rows: int) -> bh.MultiGraph:
-    key = (prompt, tau, tile_rows)
-    g = self.graphs.get(key)
-    if g is None:
-      with bh.MultiGraph(self.devs, profile=self.profile) as g:
-        for r, rk in enumerate(self.ranks):
-          rk.tau_on = tau
-          with g.rank(r): rk.enqueue(prompt, tile_rows)
-      self.graphs[key] = g
-    return g
-
-  def _ensure_prefill_graph(self, with_head: bool, tau: bool) -> bh.MultiGraph:
-    g = self.prefill_graphs.get((with_head, tau))
-    if g is None:
-      with bh.MultiGraph(self.devs, profile=self.profile) as g:
-        for r, rk in enumerate(self.ranks):
-          rk.tau_on = tau
-          with g.rank(r): rk.enqueue_prefill(with_head)
-      self.prefill_graphs[with_head, tau] = g
-    return g
+  def profile(self, v: bool): self.step.profile = self.prefill_step.profile = v   # applies to graphs captured after
 
   def _fence_all(self, timeout: float):
     for d in self.devs: d.last_event().wait(timeout)
@@ -226,9 +202,8 @@ class InklingTP:
   def forward(self, rows: list[tuple[int, int, int]], *, prompt: bool, logits: bool = False) -> np.ndarray:
     self._fence_all(30.0)
     tau = [rk.prepare_step(rows, prompt=prompt) for rk in self.ranks][0]
-    g = self._ensure_graph(prompt, tau, ink.decode_tile_rows(prompt, len(rows)))
     t0 = time.monotonic()
-    g(timeout=30.0).wait(30.0)
+    self.step(prompt, tau, ink.decode_tile_rows(prompt, len(rows))).wait(30.0)
     self.t_wait += time.monotonic() - t0
     idx = range(len(rows))
     return self._merge_logits(idx) if logits else self._merge_tokens(idx)
@@ -239,9 +214,8 @@ class InklingTP:
   def forward_prefill(self, slot: int, start: int, tokens: list[int], *, with_head: bool, logits: bool = False):
     self._fence_all(60.0)
     tau = [rk.prepare_prefill(slot, start, tokens) for rk in self.ranks][0]
-    g = self._ensure_prefill_graph(with_head, tau)
     t0 = time.monotonic()
-    g(timeout=60.0).wait(60.0)
+    self.prefill_step(with_head, tau).wait(60.0)
     self.t_wait += time.monotonic() - t0
     if not with_head: return None
     last_r = (len(tokens) - 1) & 31

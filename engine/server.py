@@ -187,7 +187,7 @@ def warmup(m, log=log):
       m.forward_prefill(slot, start, toks, with_head=True)
       m.forward([(start + P + i, slot, t) for i, t in enumerate(toks[:5])], prompt=True)
       m.decode([(start + P + 5, slot, toks[0])])
-      if m.slots > 4: m._ensure_graph(False, start + P + 5 >= m.tau_floor, 32)
+      if m.slots > 4: m.step.capture(False, start + P + 5 >= m.tau_floor, 32)
   finally: m.kv_base[slot] = saved
   log(f"warmed up in {time.time() - t0:.1f}s")
 

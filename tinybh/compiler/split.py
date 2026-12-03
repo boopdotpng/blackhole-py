@@ -534,6 +534,31 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
   verify_split(sp)
   return sp
 
+def from_streams(k: ir.Kernel) -> SplitProgram:
+  """Hand-written per-core streams (Kernel.core()): lay out L1/Dst and verify the syncs balance, but insert nothing."""
+  assert k.streams is not None
+  cb_prod_role: dict[str, ir.Role] = {}
+  cons: dict[str, set[ir.Role]] = {}
+  def scan(seq: list, role: ir.Role):
+    for op in seq:
+      if isinstance(op, ir.CbOp):
+        if op.kind in ("reserve", "push"):
+          if cb_prod_role.setdefault(op.buf.name, role) != role:
+            raise ValueError(f"CB {op.buf.name} has two producers ({cb_prod_role[op.buf.name]}, {role})")
+        else: cons.setdefault(op.buf.name, set()).add(role)
+      elif isinstance(op, ir.Loop): scan(op.body, role)
+      elif isinstance(op, ir.If): scan(op.then_body, role); scan(op.else_body, role)
+  for r in ir.ROLES: scan(k.streams[r], r)
+  cb_cons_roles = {b: tuple(r for r in ir.ROLES if r in rs) for b, rs in cons.items()}
+  # Dst liveness over the roles laid end to end (unpack, math, pack): conservative, values never share a slot early.
+  flat = [op for r in ir.ROLES for op in k.streams[r]]
+  lay = alloc_layout(k, flat, cb_prod_role=cb_prod_role, cb_cons_roles=cb_cons_roles)
+  streams = {r: list(k.streams[r]) for r in ir.ROLES}
+  _verify_raw_balance(streams, lay)
+  sp = SplitProgram(k, lay, streams)
+  verify_split(sp)
+  return sp
+
 def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
                     t1_unit: list, dst_dirty_t1: list, dst_pending_t0: list):
   if isinstance(op, ir.CbOp):

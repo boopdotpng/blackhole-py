@@ -25,8 +25,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tinybh as bh
-from tinybh.dsl import CompiledKernel
-from tinybh.hcq import Graph
+from tinybh.hcq import ACTIVE_GRAPH, Graph
 
 import inkling as ink
 
@@ -48,16 +47,18 @@ def corpus_tokens(tok, n: int) -> list[int]:
 
 
 # ---- capture kernel arguments per launch (for the DRAM dataflow / fusion analysis) ----
-_orig_call = CompiledKernel.__call__
-def _call(self, *args, cores=None, tag=None, **kw):
-  g = self.device._capture
-  if g is not None:
+_orig_call = bh.Kernel.__call__
+def _call(self, *args, dev=None, cores=None, tag=None, **kw):
+  cap = ACTIVE_GRAPH.get()
+  if cap is not None:
+    d = dev or next(v.device for v in kw.values() if isinstance(v, bh.Buffer))
+    g = cap.graphs.setdefault(d, Graph(d, profile=cap.profile))
     bufs = {k: (int(v.addr), int(v.nbytes)) for k, v in kw.items() if hasattr(v, "addr") and hasattr(v, "nbytes") and not v.host}
     hostb = [k for k, v in kw.items() if hasattr(v, "host") and v.host]
     ints = {k: v for k, v in kw.items() if isinstance(v, int)}
     g.__dict__.setdefault("_argbufs", []).append({"bufs": bufs, "host": hostb, "ints": ints, "kernel": self.name})
-  return _orig_call(self, *args, cores=cores, tag=tag, **kw)
-CompiledKernel.__call__ = _call
+  return _orig_call(self, *args, dev=dev, cores=cores, tag=tag, **kw)
+bh.Kernel.__call__ = _call
 
 
 def describe(g: Graph) -> list[dict]:
@@ -140,9 +141,9 @@ def main():
   print("meta", meta, flush=True)
   (args.out / "meta.json").write_text(json.dumps(meta))
 
-  def graphs_of(key_dict, key):
-    """(rank graphs) for a model key: single Graph, or the per-rank graphs of a MultiGraph."""
-    g = key_dict[key]
+  def graphs_of(graph, *key):
+    """(rank graphs) for a captured step: single Graph, or the per-rank graphs of a MultiGraph."""
+    g = graph.capture(*key)
     return list(g.graphs) if hasattr(g, "graphs") else [g]
 
   def record(tag: str, gs: list[Graph], run, extra: dict):
@@ -198,7 +199,7 @@ def main():
       tau = pos + len(chunk) > ranks[0].tau_floor
       for with_head in (False, True):
         prefill_run(0, pos, chunk, with_head)
-        gs = graphs_of(m.prefill_graphs, (with_head, tau))
+        gs = graphs_of(m.prefill_step, with_head, tau)
         record(f"prefill_s{pos}{'_head' if with_head else ''}", gs, lambda: prefill_run(0, pos, chunk, with_head),
                {"kind": "prefill", "start": pos, "head": with_head, "tokens": len(chunk),
                 "experts_last_layer": experts_used(ranks[0].exp_plan)})
@@ -236,7 +237,7 @@ def main():
       rows = [(C - 1, s_, int(docs[s_][C - 1])) for s_ in range(B)]
       decode_run(rows)
       tau = C - 1 >= ranks[0].tau_floor
-      gs = graphs_of(m.graphs, (False, tau, ink.decode_tile_rows(False, B)))
+      gs = graphs_of(m.step, False, tau, ink.decode_tile_rows(False, B))
       record(f"decode_b{B}_c{C}", gs, lambda: decode_run(rows),
              {"kind": "decode", "batch": B, "ctx": C, "experts_last_layer": decode_experts()})
   for d in devs: d.close()

@@ -12,7 +12,7 @@ pip install -e .
 ```python
 import numpy as np
 import tinybh as bh
-from tinybh import Axis, BufVar, DRAM, dtypes
+from tinybh import Axis, DRAM, dtypes
 
 def rmsnorm(x: DRAM, g: DRAM, y: DRAM, *, width: int, eps: float = 1e-6):
   lx, lg, ly = bh.l1(2048, depth=2), bh.l1(2048, depth=2), bh.l1(2048, depth=2)
@@ -23,19 +23,20 @@ def rmsnorm(x: DRAM, g: DRAM, y: DRAM, *, width: int, eps: float = 1e-6):
   bh.store(ly, dx * inv_rms * dg, dtypes.bf16)
   bh.dma_write(y, ly, 2048)
 
-dev = bh.Device(0)
-norm = dev.compile(rmsnorm, grid=(14, 8), width=1024)
+norm = bh.kernel(rmsnorm, grid=(14, 8), width=1024)   # compiles + uploads on first call
 
-x = dev.array(np.ones((32, 32), np.float32), dtypes.bf16)
-g = dev.array(np.ones((32, 32), np.float32), dtypes.bf16)
-y = dev.zeros((32, 32), dtypes.bf16)
+x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
+g = bh.array(np.ones((32, 32)), dtypes.bf16)
+y = bh.zeros((32, 32))                                 # bf16 by default
 
-out = BufVar("out", dtypes.bf16)
-with dev.graph(profile=True) as step:
-  norm(x=x, g=g, y=out)
+norm(x=x, g=g, y=y).wait()                # eager: one launch
 
-step(out=y).wait()
-print(step.profile_summary())
+@bh.graph(profile=True)                   # graph: every kernel call in the function, replayed as one submission
+def step(x, g, y):
+  norm(x=x, g=g, y=y)
+
+step(x, g, y).wait()                      # 1st call captures; later calls replay with these Buffers patched in
+print(step.capture(x, g, y).profile_summary())
 ```
 
 ### Overlap copies with kernels
@@ -46,8 +47,9 @@ the device, and `dev.wait_for(ev)` makes later kernels wait for a copy. Copies t
 are pure DMA: ~55 GB/s each way and ~63 GB/s DRAM to DRAM on a p150a (gen5 x16).
 
 ```python
+dev = bh.Device(0)                                 # the same open card the buffers above use
 pm = dev.pinned(y.nbytes)
-step(out=y)                                        # kernels queued on the CP
+step(x, g, y)                                      # kernels queued on the CP
 ev = dev.copy(pm, y, after=dev.last_event())       # copy-out runs once they finish, host returns at once
 other_step()                                       # ...meanwhile more kernels run
 ev.wait()

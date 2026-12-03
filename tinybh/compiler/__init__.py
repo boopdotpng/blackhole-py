@@ -1,5 +1,8 @@
 """Single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
+import struct
+from typing import Any
 from .. import fw
+from ..helpers import debug
 from ..dtype import dtypes
 from . import cfg, ir, isa, listing, noc, rv, sfpu, sfpu_lat, split, tensix
 from .ir import Kernel, Rect
@@ -16,14 +19,9 @@ def _leaves(ops):
       yield from _leaves(op.else_body)
     else: yield op
 
-def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
-  """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
-  images, lay, _ = compile_split(k)
-  return images, lay
-
-def compile_split(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
-  """compile_with_layout, also returning the per-core op streams (for listings)."""
-  sp = split_kernel(k)
+def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
+  """Kernel -> ({role: rv32_bytes}, Layout, per-core op streams). Use Kernel.compile() for a Program."""
+  sp = split.from_streams(k) if k.streams is not None else split_kernel(k)
   lay = sp.layout
   images: dict[str, bytes] = {}
 
@@ -120,13 +118,77 @@ def compile_split(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgr
 
   return images, lay, sp
 
-def compile(k: Kernel) -> dict[str, bytes]:
-  """Compile a single-stream BHTPU Kernel into {role: rv32_bytes} ready for Device.run() / fw.pack_kernel()."""
-  return compile_with_layout(k)[0]
+class Program:
+  """A compiled kernel: one RV32IM + Tensix image per core, the per-core op streams and the L1/Dst layout.
+  Made by Kernel.compile(); never touches a card. Calling the Kernel uploads it to a device on first use."""
+  def __init__(self, k: Kernel):
+    self.kernel, self.name, self.params = k, k.name, tuple(k.params)
+    self.images, self.layout, sp = _compile(k)
+    self.streams: dict[str, list] = sp.streams
+    self.args_bytes = max((p.offset + 8 for p in k.params), default=0)
+    if self.args_bytes > fw.ARG_BYTES: raise ValueError(f"kernel {self.name} args ({self.args_bytes} B) exceed {fw.ARG_BYTES} B")
+    self.uses_remote_device = self.layout.uses_remote_device
+    self._pmap = {p.name: p for p in self.params}
+    if (level := debug()) >= 1: print(self.listing(level))
+
+  @property
+  def nbytes(self) -> int: return sum(len(b) for b in self.images.values())
+
+  def bind(self, *pos_args: Any, **kw_args: Any) -> dict[str, Any]:
+    """Match call args to the kernel's params (by position, then name) and check their kinds."""
+    if len(pos_args) > len(self.params): raise TypeError(f"{self.name}() takes {len(self.params)} arguments, got {len(pos_args)}")
+    bound: dict[str, Any] = {p.name: v for p, v in zip(self.params, pos_args)}
+    for name, v in kw_args.items():
+      if name in bound: raise TypeError(f"{self.name}() got multiple values for argument {name!r}")
+      if name not in self._pmap: raise TypeError(f"{self.name}() got unexpected argument {name!r}")
+      bound[name] = v
+    if missing := [p.name for p in self.params if p.name not in bound]:
+      raise TypeError(f"{self.name}() missing required argument(s): {missing}")
+    for p in self.params:
+      v = bound[p.name]
+      if p.space is ir.Space.ARG:
+        if not isinstance(v, int): raise TypeError(f"{self.name}({p.name}): expected int, got {type(v).__name__}")
+      elif not (hasattr(v, "addr") and hasattr(v, "host")):
+        raise TypeError(f"{self.name}({p.name}): expected Buffer, got {type(v).__name__}")
+      elif v.host != (p.space is ir.Space.HOST):
+        raise TypeError(f"{self.name}({p.name}): expected a {'host' if p.space is ir.Space.HOST else 'DRAM'} Buffer")
+      elif v.dtype is not p.fmt:
+        raise TypeError(f"{self.name}({p.name}): expected a {p.fmt} Buffer, got {v.dtype}")
+      elif p.shape is not None and tuple(v.shape) != p.shape:
+        raise TypeError(f"{self.name}({p.name}): expected shape {p.shape}, got {tuple(v.shape)}")
+    return bound
+
+  def pack(self, bound: dict[str, Any]) -> bytes:
+    """The kernel's arg block: a u64 per param (Buffer address or u32 int)."""
+    block = bytearray(self.args_bytes)
+    for p in self.params:
+      v = bound[p.name]
+      struct.pack_into("<Q", block, p.offset, (v & 0xFFFFFFFF) if p.space is ir.Space.ARG else v.addr)
+    return bytes(block)
+
+  def listing(self, level: int = 4, *, cores: int | None = None, color: bool | None = None) -> str:
+    """DEBUG-style listing: 1 summary, 2 + traced IR, 3 + each core's IR, 4 + each core's disassembly."""
+    return listing.format_kernel(self.kernel, self.streams, self.images, level, args_bytes=self.args_bytes, cores=cores,
+                                 color=color)
+
+  def asm(self, core: str | None = None, *, color: bool | None = None) -> str:
+    """Disassembly (RV32IM + inline Tensix) of one core (Core.TRISC1 or "trisc1") or of all five."""
+    roles = [core] if core else [r for r in ir.ROLES if self.images.get(r)]
+    out = []
+    for r in roles:
+      if r not in ir.ROLES: raise ValueError(f"unknown core {r!r}; expected one of {ir.ROLES}")
+      if len(roles) > 1: out.append(listing.colored(f"── {r.upper()} ──", bold=True, on=color))
+      out += listing.disassemble(self.images.get(r, b""), color=color) + [""]
+    return "\n".join(out).rstrip()
+
+  def __str__(self) -> str: return self.listing(3)   # the IR; .asm() / .listing(4) for the machine code
+  def __repr__(self) -> str:
+    sizes = " ".join(f"{r} {len(self.images[r])}" for r in ir.ROLES if r in self.images)
+    return f"<Program {self.name} {self.nbytes} B code ({sizes}), {self.args_bytes} B args>"
 
 def _uses_noc(ops: list) -> bool:
   return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or
              (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
 
-__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "compile_split", "compile_with_layout", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
+__all__ = ["Kernel", "Program", "Rect", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
            "split_kernel", "tensix"]

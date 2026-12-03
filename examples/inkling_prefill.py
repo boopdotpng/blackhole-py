@@ -193,7 +193,7 @@ def k_attn_mix_gate_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries
       with bh.loop(0, 3) as g_i:
         hsrc = g_i * multi_q
         wbase = g_i * 8 * 2048
-        g0, g1 = bh.zeros(8), bh.zeros(8)
+        g0, g1 = bh.dst_zeros(8), bh.dst_zeros(8)
         bh.mvmul_tile(g0, b=(lhr, hsrc * 2048, dtypes.bf16), a=(lwg, wbase + 0 * 2048, dtypes.bf16), fid=FID_BF16, keep_b=True)
         bh.mvmul_tile(g1, a=(lwg, wbase + 1 * 2048, dtypes.bf16), fid=FID_BF16)
         bh.mvmul_tile(g0, b=(lmr, (pi * 3 + g_i) * 2048, dtypes.bf16), a=(lwg, wbase + 2 * 2048, dtypes.bf16), fid=FID_BF16, keep_b=True)
@@ -204,11 +204,11 @@ def k_attn_mix_gate_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], queries
     with bh.loop(0, pb) as pi:
       with bh.loop(0, 6) as t:
         bh.store(lg_b16, bh.load(lg_f32, dtypes.fp32, faces=8, off=(pi * 6 + t) * 4096), dtypes.bf16, off=t * 2048)
-      packed = bh.zeros(8)
+      packed = bh.dst_zeros(8)
       with bh.loop(0, 3) as g_i:
         hsrc = g_i * multi_q
         wbase = g_i * 8 * 2048
-        f, a = bh.zeros(8), bh.zeros(8)
+        f, a = bh.dst_zeros(8), bh.dst_zeros(8)
         for k_i in (0, 1):
           bh.mvmul_tile(f, b=(lg_b16, (g_i * 2 + k_i) * 2048, dtypes.bf16), a=(lwg, wbase + (4 + k_i) * 2048, dtypes.bf16),
                         fid=FID_BF16, keep_b=True)
@@ -275,7 +275,7 @@ def k_mlp_mix_router_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], querie
     with bh.if_(has_gate) as gated:
       with bh.loop(0, pb) as pi:
         _ink.mix_ops.mix_to_l1(lx, lst, None, None, lo_h, lhr, nb=nb, nq=1, pi=pi, lo_h_base=pi * 4096, max_nv=MAX_NV)
-        g0, g1 = bh.zeros(8), bh.zeros(8)
+        g0, g1 = bh.dst_zeros(8), bh.dst_zeros(8)
         bh.mvmul_tile(g0, b=(lhr, 0, dtypes.bf16), a=(lwg, 0, dtypes.bf16), fid=FID_BF16, keep_b=True)
         bh.mvmul_tile(g1, a=(lwg, 2048, dtypes.bf16), fid=FID_BF16)
         bh.mvmul_tile(g0, b=(lmr, pi * 2048, dtypes.bf16), a=(lwg, 2 * 2048, dtypes.bf16), fid=FID_BF16, keep_b=True)
@@ -286,7 +286,7 @@ def k_mlp_mix_router_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], querie
       with bh.loop(0, pb) as pi:
         for k_i in (0, 1):
           bh.store(lg_b16, bh.load(lg_f32, dtypes.fp32, faces=8, off=(pi * 2 + k_i) * 4096), dtypes.bf16, off=k_i * 2048)
-        f, a = bh.zeros(8), bh.zeros(8)
+        f, a = bh.dst_zeros(8), bh.dst_zeros(8)
         for k_i in (0, 1):
           bh.mvmul_tile(f, b=(lg_b16, k_i * 2048, dtypes.bf16), a=(lwg, (4 + k_i) * 2048, dtypes.bf16), fid=FID_BF16, keep_b=True)
           bh.mvmul_tile(a, a=(lwg, (6 + k_i) * 2048, dtypes.bf16), fid=FID_BF16)
@@ -306,7 +306,7 @@ def k_mlp_mix_router_p(blocks: DRAM[dtypes.fp32], cur: DRAM[dtypes.fp32], querie
       p = p0 + pi
       bh.dma_write(normed, lhm, 2048, l1_off=pi * 2048, ext_off=(p * DT + c) * 2048, noc=0)
       for t in range(et):
-        rt = bh.zeros(8)
+        rt = bh.dst_zeros(8)
         bh.mvmul_tile(rt, b=(lhm, pi * 2048, dtypes.bf16) if t == 0 else None, a=(lwr, t * 2048, dtypes.bf16),
                       fid=FID_BF16, keep_b=(t + 1 < et))
         bh.store(lrlog, rt, dtypes.fp32, off=(pi * et + t) * 4096)
@@ -460,7 +460,7 @@ def k_q_headnorm_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], q_scale: DRA
   aring = _projection_input(x0, kt=kt, group=group, groups=kgroups, units=max_u, pb=pb, blocks=n_blks, workers=workers)
 
   with bh.loop(0, n_blks * max_u) as bj:
-    acc = [bh.zeros(8) for _ in range(pb)]
+    acc = [bh.dst_zeros(8) for _ in range(pb)]
     with bh.loop(0, kgroups) as kg:
       _project_group(acc, wring, aring, bj * kgroups + kg, group, tb, w_dtype, fid)
     u_step = bj + 1
@@ -592,7 +592,7 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
 
   with bh.loop(0, n_blks) as blk:
     p0 = blk * pb
-    acc = [bh.zeros(8) for _ in range(pb)]
+    acc = [bh.dst_zeros(8) for _ in range(pb)]
     with bh.loop(0, kpg) as kg:
       _project_group(acc, wring, aring, blk * kpg + kg, group, tb, w_dtype, fid)
 
@@ -763,7 +763,7 @@ def k_o_conv_res_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[d
   bh.dma_read(meta_p, table, panels * 2048)
 
   with bh.loop(0, n_blks * max_u) as bj:
-    acc = [bh.zeros(8) for _ in range(pb)]
+    acc = [bh.dst_zeros(8) for _ in range(pb)]
     with bh.loop(0, kgroups) as kg:
       _project_group(acc, wring, aring, bj * kgroups + kg, group, tb, w_dtype, fid)
     u_step = bj + 1
@@ -841,7 +841,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
         bh.sst(lsk, ro + 512 + w * 4, word)
 
   def far_step(O, m_cur, l_cur, kv_l1):
-    S = bh.zeros(8)
+    S = bh.dst_zeros(8)
     for t in range(HT):
       bh.mvmul_tile(S, b=(lq, t * 2048, dtypes.bf16), a=(lkv, kv_l1 + t * 2048, dtypes.bf16), fid=4, xpose_a=True)
     tmp = bh.tile_max(S)
@@ -862,12 +862,12 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
                     a=(lkv, kv_l1 + kvb + t * 2048, dtypes.bf16), fid=4, keep_b=t + 1 < HT)
 
   def near_step(O, kv_l1, m_dist):
-    S = bh.zeros(8)
+    S = bh.dst_zeros(8)
     for t in range(HT):
       bh.mvmul_tile(S, b=(lq, t * 2048, dtypes.bf16), a=(lkv, kv_l1 + t * 2048, dtypes.bf16), fid=4, xpose_a=True)
     with bh.if_(m_dist.le(32)):
       bh.dma_read(lrp, rp_tiles, 4096, ext_off=m_dist * 2048)
-      prev, curr = bh.zeros(8), bh.zeros(8)
+      prev, curr = bh.dst_zeros(8), bh.dst_zeros(8)
       bh.mvmul_tile(prev, b=(lr, 0, dtypes.bf16), a=(lrp, 0, dtypes.bf16), fid=4, keep_b=True)
       bh.mvmul_tile(curr, a=(lrp, 2048, dtypes.bf16), fid=4)
       bh.store(lrm, prev, dtypes.bf16)
@@ -995,7 +995,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
             load_q_head(p, h)
             m_cur = bh.load(lsk, dtypes.bf16, faces=8)
             l_cur = bh.vimm(1.0, 8)
-            O = [bh.zeros(8) for _ in range(HT)]
+            O = [bh.dst_zeros(8) for _ in range(HT)]
             with bh.if_(start_share.gt(0)):
               bh.wait(sf_state, 1, role="trisc0")
               for i, val in enumerate([m_cur, l_cur, *O]):
@@ -1067,7 +1067,7 @@ def k_attention_prefill(q_p: DRAM[dtypes.bf16], rv_p: DRAM[dtypes.bf16], gate_p:
 
       m_cur = bh.load(lsk, dtypes.bf16, faces=8)
       l_cur = bh.vimm(1.0, 8)
-      O = [bh.zeros(8) for _ in range(HT)]
+      O = [bh.dst_zeros(8) for _ in range(HT)]
       with bh.loop(0, nb_far) as bi:
         s = s_base + bi
         slot = s % depth
@@ -1336,8 +1336,8 @@ def k_moe_w13_prefill(x_exp: DRAM[dtypes.bf16], w13: DRAM[dtypes.u8], exp_plan: 
             bh.dma_read(lw, w13, gb, l1_off=kg0 * 2 * gb + gb, ext_off=ext0 + inter_t * gb, tid=tid_base + kg0)
 
           def project_panels(count):
-            acc_g = [bh.zeros(8) for _ in range(count)]
-            acc_u = [bh.zeros(8) for _ in range(count)]
+            acc_g = [bh.dst_zeros(8) for _ in range(count)]
+            acc_u = [bh.dst_zeros(8) for _ in range(count)]
             with bh.loop(0, kgroups) as kg:
               bh.dma_wait(tid_base + (kg & (depth - 1)))
               w_seq.set(w_seq + 1)
@@ -1475,7 +1475,7 @@ def k_moe_w2_prefill(act_exp: DRAM[dtypes.bf16], w2: DRAM[dtypes.u8], exp_plan: 
             ext0 = bh.sld(lplan, 64 + (cx + i_e * ncols) * 16) * e_stride + (kg0 * pitch + c) * gb
             bh.dma_read(lw, w2, gb, l1_off=kg0 * gb, ext_off=ext0, tid=tid_base + kg0)
           def project_panels(count):
-            acc = [bh.zeros(8) for _ in range(count)]
+            acc = [bh.dst_zeros(8) for _ in range(count)]
             with bh.loop(0, kgroups) as kg:
               bh.dma_wait(tid_base + (kg & (depth - 1)))
               w_seq.set(w_seq + 1)

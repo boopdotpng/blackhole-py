@@ -223,8 +223,11 @@ def format_kernel(kernel: ir.Kernel, streams: dict[str, list], images: dict[str,
     n = len(images.get(r, b""))
     job = ROLE_JOB[r] if n else colored("idle", dim=True, on=color)
     out.append(f"  {ljust(colored(r.upper(), bold=True, on=color), 8)} {ljust(job, 26)} {n:6d} B  {n // 4:5d} insts")
-  out += ["", colored("  traced (one stream, as written)", "white", bold=True, on=color)]
-  out += ["    " + line for line in format_ir(kernel.body, color=color)]
+  if kernel.streams is None:
+    out += ["", colored("  traced (one stream, as written)", "white", bold=True, on=color)]
+    out += ["    " + line for line in format_ir(kernel.body, color=color)]
+  else:
+    out += ["", colored("  hand-written (5 streams, nothing inserted)", "white", bold=True, on=color)]
   if level >= 3:
     for r in ir.ROLES:
       if not streams.get(r): continue

@@ -60,7 +60,7 @@ def mix_stats(lx, lq, lst, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True, ma
   # Two-source message mixes keep the query scores in corresponding columns of
   # the left and right faces. Columns 13..15 hold the two norms and their dot.
   stat0 = PAIR_GRAM_COL if pair_queries else 0
-  packed = bh.zeros(8)
+  packed = bh.dst_zeros(8)
   for j in each(nv):
     x = load(j)
     bh.col_insert(packed, bh.tile_sum(x * x), stat0 + j)
@@ -118,7 +118,7 @@ def mix_apply(lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.fp32
   inv_sqrt_d = 1.0 / math.sqrt(D)
   for q in indices(nq):
     # Pack <query_q, x_j> into columns 0..nv-1 of V, then compute all nv softmax coeffs in one packed tile C.
-    V = bh.zeros(8)
+    V = bh.dst_zeros(8)
     for j in indices(nv):
       bh.col_insert(V, bh.col_bcast(P, pair_end + q * nv + j), j)
     V = V * RK * inv_sqrt_d
@@ -126,7 +126,7 @@ def mix_apply(lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.fp32
     E = bh.exp(V - bh.tile_max(V))
     bh.col_mask(E, bh.Cmp.GE, nv, 0.0)
     C = E * bh.rcp(bh.tile_sum(E)) * RK
-    out = bh.zeros(8)
+    out = bh.dst_zeros(8)
     if gram:
       # Share each broadcast coefficient between its output vector and its Gram row.
       n2 = bh.tile_sum(C * C * P)

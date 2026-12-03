@@ -404,9 +404,12 @@ class FpuEmitter:
         for _ in range(3): a.tt(isa.REPLAY(start=0, length=op.n, execute=0, record=0))
         a.tt(isa.SETRWC(mask=0xF))
         return
+      # ELWADD/ELWSUB: one pass, stepping SrcA/SrcB 8 rows per 8x16 face, clearing them after the last face.
+      self.st.set_thd(a, *self._am(6, srca_incr=8, srcb_incr=8), *self._am(7, srca_clear=1, srcb_clear=1))
       a.tt(isa.SETRWC(mask=0xF))
       for f in range(op.n):
-        a.tt(fn(accumulate=int(op.acc), broadcast=bc, addr_mod=0, dst=base_row + f * 8))
+        a.tt(fn(accumulate=int(op.acc), broadcast=bc, addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
+      a.tt(isa.SETRWC(mask=0xF))
     else:
       raise NotImplementedError(f"FpuEmitter cannot emit {op}")
 

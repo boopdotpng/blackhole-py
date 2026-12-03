@@ -2,12 +2,20 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Literal
 from ..dtype import DType, dtypes
 
 Role = Literal["brisc", "ncrisc", "trisc0", "trisc1", "trisc2"]
 ROLES: tuple[Role, ...] = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
+
+class Core(StrEnum):
+  """The 5 RISC-V cores in a Tensix tile. Equal to the role strings, so Core.TRISC1 == "trisc1"."""
+  BRISC  = "brisc"    # data movement, NoC 0
+  NCRISC = "ncrisc"   # data movement, NoC 1
+  TRISC0 = "trisc0"   # unpack: L1 -> SrcA / SrcB / Dst
+  TRISC1 = "trisc1"   # math: FPU + SFPU
+  TRISC2 = "trisc2"   # pack: Dst -> L1
 
 # ---- Enums (no stringly-typed ops) ----
 
@@ -82,7 +90,9 @@ class SrcReg(Enum):
 
 @dataclass(frozen=True, slots=True)
 class Param:
-  name: str; offset: int; space: Space; fmt: DType = dtypes.fp32
+  """A kernel argument: one u64 slot in the arg block (a Buffer address, or a u32 for Space.ARG). Calls check the
+  Buffer's dtype against `fmt` and, when given, its shape against `shape`."""
+  name: str; offset: int; space: Space; fmt: DType = dtypes.bf16; shape: tuple[int, ...] | None = None
   def __repr__(self) -> str: return f"{self.space.value}:{self.name}"
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +300,21 @@ class Kernel:
     self._dma_batch: dict[int, tuple[int, list[L1Buf], list[int]] | None] = {0: None, 1: None}
     self._core_cache: dict[str, SVal] = {}
     self._epilogue: list = []
+    self.streams: dict[Role, list] | None = None   # hand-written per-core programs (see core())
+    self._role: Core | None = None
+    self._program = None   # set by compile(); the kernel is frozen after that
+
+  @contextmanager
+  def core(self, role: Core | Role):
+    """Write `role`'s program directly: ops go straight into that core's stream, and the compiler inserts nothing
+    (no CBs, semaphores, stalls or bank handoffs; scalars must be defined in every core that uses them)."""
+    if self._role is not None: raise ValueError(f"core({role!r}) nested inside core({self._role!r})")
+    if self.body: raise ValueError("a kernel is either one traced stream or hand-written per-core streams, not both")
+    if self.streams is None: self.streams = {r: [] for r in ROLES}
+    self._role = role = Core(role)
+    self._stack.append(self.streams[role])
+    try: yield
+    finally: self._stack.pop(); self._role = None
 
   def on_exit(self, fn):
     """Register a callback invoked at the end of trace() to emit epilogue ops (e.g., multicast drains)."""
@@ -308,7 +333,9 @@ class Kernel:
     self._next_tid[noc] = base + count
     return base
 
-  def _emit(self, op): self._stack[-1].append(op); return op
+  def _open(self):
+    if self._program is not None: raise RuntimeError(f"kernel {self.name} is already compiled; build a new Kernel to change it")
+  def _emit(self, op): self._open(); self._stack[-1].append(op); return op
   def _new_s(self, name: str = "") -> SVal:
     s = SVal(self, self._next_s, name); self._next_s += 1; return s
   def _sbin(self, op: str, a: Scalar, b: Scalar) -> SVal:
@@ -326,28 +353,35 @@ class Kernel:
     d = self._new_s(); self._emit(SBin(d, op, a, b)); return d
 
   # Declarations
-  def param(self, name: str, space: Space = Space.DRAM, fmt: DType = dtypes.fp32, offset: int | None = None) -> Param:
+  def param(self, name: str, space: Space = Space.DRAM, fmt: DType = dtypes.bf16, shape: tuple[int, ...] | None = None,
+            offset: int | None = None) -> Param:
+    self._open()
     off = self._next_arg if offset is None else offset
     self._next_arg = max(self._next_arg, off + 8)
-    p = Param(name, off, space, fmt); self.params.append(p); return p
+    p = Param(name, off, space, fmt, None if shape is None else tuple(shape)); self.params.append(p); return p
   def arg_u32(self, name: str, offset: int | None = None) -> SVal:
-    p = self.param(name, Space.ARG, dtypes.u32, offset)
+    p = self.param(name, Space.ARG, dtypes.u32, offset=offset)
     d = self._new_s(name); self._emit(SArg(d, p.offset)); return d
   def l1(self, nbytes: int, *, depth: int = 1, grid: bool = False, at: int | None = None, name: str | None = None) -> L1Buf:
+    self._open()
     if name is None: name = f"l1_{self._next_l1}"; self._next_l1 += 1
     b = L1Buf(name, nbytes, depth, grid, at); self.l1_bufs.append(b); return b
   def sflag(self, count: int = 1, *, grid: bool = False, at: int | None = None, name: str | None = None) -> SFlag:
+    self._open()
     if name is None: name = f"sf_{self._next_sf}"; self._next_sf += 1
     f = SFlag(name, count, grid, at); self.sflags.append(f); return f
   def dst(self, faces: int, *, base: int | None = None, layout: Literal["face", "tile32"] = "face",
           fmt: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
+    self._open()
     if name is None: name = f"d_{self._next_dst}"; self._next_dst += 1
     d = DstBuf(name, faces, base, layout, fmt, k=self); self.dst_bufs.append(d); return d
 
   # Scalar & Core identity (always hoisted to kernel prologue so any branch/core can read them)
   def _core(self, field: Literal["x", "y", "id", "noc", "grid_x", "grid_y", "device", "num_devices"]) -> SVal:
+    if self._role is not None:   # hand-written stream: read it right here, in this core
+      d = self._new_s(f"core_{field}"); self._emit(SCore(d, field)); return d
     if field not in self._core_cache:
-      d = self._new_s(f"core_{field}"); self.body.insert(0, SCore(d, field)); self._core_cache[field] = d
+      self._open(); d = self._new_s(f"core_{field}"); self.body.insert(0, SCore(d, field)); self._core_cache[field] = d
     return self._core_cache[field]
   @property
   def core_x(self) -> SVal: return self._core("x")
@@ -470,6 +504,14 @@ class Kernel:
     return self._emit(Wait(flag, idx, mode, val, role))
   def stall(self, stall: str, wait: str, role: Role = "trisc1"): return self._emit(StallOp(stall, wait))
   def sem(self, kind: Literal["post", "get", "wait_zero", "wait_max"], sem: int, stall: str = "math|sync"): return self._emit(SemOp(kind, sem, stall))
+  def cb(self, kind: Literal["reserve", "push", "wait", "pop"], buf: L1Buf):
+    """L1 circular-buffer credit op (hand-written streams only): producer reserve/push, consumer wait/pop."""
+    if self._role is None: raise ValueError("cb() is only for hand-written streams (inside `with k.core(...)`)")
+    return self._emit(CbOp(kind, buf, self._role))
+  def bank(self, kind: Literal["dvalid_a", "dvalid_b", "rel_a", "rel_b", "flip_dst", "drain"]):
+    """SrcA/SrcB/Dst bank handoff (hand-written streams only)."""
+    if self._role is None: raise ValueError("bank() is only for hand-written streams (inside `with k.core(...)`)")
+    return self._emit(BankOp(kind))
 
   # Unified L1 <-> Register <-> Register moves
   def ld(self, dst: DstBuf | SrcReg, l1: L1Buf, *, fmt: DType = dtypes.bf16, n: int | None = None, off: Scalar = 0,
@@ -543,6 +585,28 @@ class Kernel:
     return self._emit(VRelativeShift(current, previous))
   def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
+
+  def compile(self):
+    """Compile to a Program (5 core images + listings). No card needed. Cached: the kernel is frozen afterwards."""
+    if self._program is None:
+      from . import Program
+      self._program = Program(self)
+    return self._program
+
+  def __call__(self, *args, dev=None, cores=None, tag: str | None = None, **kwargs):
+    """Run the kernel now on the device its Buffer args live on (or `dev=`); while a @bh.graph function is being
+    captured, it is recorded instead. Compiles on first call and uploads on first use per device."""
+    from ..device import launch
+    return launch(self.compile(), args, kwargs, dev=dev, cores=cores, tag=tag)
+
+  def __repr__(self) -> str:
+    def count(ops: list) -> int:
+      return sum(count(op.body) if isinstance(op, (Loop, DstScope)) else count(op.then_body) + count(op.else_body)
+                 if isinstance(op, If) else 1 for op in ops)
+    if self.streams is None: what = f"one stream, {count(self.body)} ops"
+    else: what = "hand-written, " + " ".join(f"{r} {count(ops)}" for r, ops in self.streams.items() if ops)
+    return (f"<Kernel {self.name} grid={self.grid} · {len(self.params)} params · {len(self.l1_bufs)} l1 · "
+            f"{len(self.dst_bufs)} dst · {what}>")
 
   def dump(self) -> str: return f"kernel {self.name} grid={self.grid}\n" + format_ops(self.body, 2)
 
