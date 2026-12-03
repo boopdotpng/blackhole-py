@@ -703,17 +703,6 @@ class Device:
     self.submit_cp(self.host.noc_addr + cmd_off, off - cmd_off)
     return Event(self, sequence)
 
-  def run(self, images: dict[str, bytes], args: bytes = b"", grid: tuple[int, ...] | None = None,
-          data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0) -> int:
-    if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
-    kern_addr, kern_bytes = self.load_code(images, ctrl_bytes=ctrl_bytes)
-    g = self.launch_grid(grid)
-    if data:
-      self.synchronize()
-      for core in self.grid_workers(g):
-        for addr, blob in data.items(): self.card.write(core, addr, blob)
-    return self._launch_exec(kern_addr, kern_bytes, args, g).sequence
-
   def close(self):
     if self.closed: return
     if Device._open.get(self.index) is self: del Device._open[self.index]
