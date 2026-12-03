@@ -1,4 +1,4 @@
-import fcntl, os, socket, struct, subprocess, sys, tempfile, time
+import fcntl, os, socket, struct, subprocess, tempfile, time
 from .pci import (ARC, CARDS, SUPPORTED, TELEMETRY_BOARD_ID, TLB_SIZE, Card, Core, CoreRect, HostMemory as _HostMemory, Monitor, libc, map_memory,
                   rect, view_at)
 
@@ -379,6 +379,3 @@ def pcie_link(io:Server|None=None) -> tuple[tuple[int|None, int|None], tuple[int
   finally:
     if own: io.close()
 
-if __name__ == "__main__":
-  if sys.argv[1:] == ["-r"]: reset()
-  else: print(f"usage: {sys.argv[0]} -r")
