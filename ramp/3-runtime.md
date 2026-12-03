@@ -86,3 +86,7 @@ The host patches runtime args (in pinned memory, every time a graph is replayed)
 - SIGNAL (same)
 
 This core just copies tensors from host to blackhole's DRAM and back.
+
+## tinybh / the library
+
+All of the tinybh code sits on top of this. This library lets you write kernels in a DSL that lowers to blackhole kernels and runs on the card (or two!). With just this library, you can write entire models, forward and backward, without sacrificing performance.
