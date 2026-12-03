@@ -184,7 +184,7 @@ def main():
     else: m.launch(rows, prompt=False).wait(60)
   def experts_used(buf) -> int: return int(buf.numpy().reshape(-1).view(np.uint32)[0])
   def decode_experts() -> int:  # decode keeps the last layer's MoE plan resident in L1 (count of active experts first)
-    return int.from_bytes(ranks[0].dev.read_l1(0, ink.ROUTE_L1, 4), "little")
+    return int.from_bytes(ranks[0].dev.card.read(ranks[0].dev.workers[0], ink.ROUTE_L1, 4), "little")
 
   # ---- 1. fill slot 0 with real text, profiling prefill chunks on the way ----
   ids = corpus_tokens(tok, max(fill, pool))
