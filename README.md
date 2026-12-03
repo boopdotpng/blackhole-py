@@ -79,3 +79,4 @@ p150a, bfp4 experts: 38 tok/s single stream, 340 tok/s at 32 streams (3k context
 
 - Linux (`/dev/tenstorrent` with IOMMU) or macOS (`macos/ttgpu-dext`), Python 3.11+, `numpy`, RISC-V `clang`/`lld`/`llvm-objcopy`
 - `./smi.py` / `./smi.py -r` — telemetry and card reset (bare `python3`, no install or numpy needed)
+- Hardware reference (ISA + measured timing): [boop-docs](https://boopdotpng.github.io/tenstorrent-docs/), ISA page at `isa/index.html`
