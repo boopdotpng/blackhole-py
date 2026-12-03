@@ -201,39 +201,6 @@ def _mm_partials(x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, work
     yield j, col, ks, acc
 
 
-def k_mm(x0: DRAM[dtypes.bf16], x1: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], out: DRAM[dtypes.bf16],
-         *, k0: int, k1: int, n: int, group: int, pitch: int, w_dtype: bh.DType, out_dtype: bh.DType, ksplit: int,
-         workers: int, depth: int = 4, fid: int | None = None):
-  """One 32-row panel [x0 | x1] (K = k0 + k1) @ W -> [N/32] tiles over units (column, K chunk).
-  Activations broadcast down each grid column (supporting 138 workers = 13x10 + 1x8); weights stream through a
-  compiler-managed prefetch ring. When ksplit > 1, K-split partials reduce directly in L1 via dma_put."""
-  max_u = (n // 32 * ksplit + workers - 1) // workers
-  ob = TILE_BYTES[out_dtype]
-  lo = bh.l1(ob, depth=2)
-  lpart = bh.l1(max_u * (ksplit - 1) * 4096, grid=True) if ksplit > 1 else None
-  lo_f32 = bh.l1(4096) if ksplit > 1 else None
-  sf_part = bh.sflag(max_u, grid=True) if ksplit > 1 else None
-  with _mm_partials(x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, workers, depth, fid) as (j, col, ks, acc):
-    if ksplit > 1:
-      assert lpart is not None and lo_f32 is not None and sf_part is not None
-      with bh.if_(ks.eq(0)) as is_lead:
-        bh.wait(sf_part, ksplit - 1, idx=j, role="trisc0")
-        with bh.loop(0, ksplit - 1) as p:
-          acc += bh.load(lpart, dtypes.fp32, faces=8, off=(j * (ksplit - 1) + p) * 4096)
-        bh.store(lo, acc, out_dtype)
-        bh.dma_write(out, lo, ob, ext_off=col * ob)
-      with bh.else_(is_lead):
-        bh.store(lo_f32, acc, dtypes.fp32)
-        u0 = col * ksplit
-        lead = u0 % workers
-        lead_j = u0 // workers
-        bh.dma_put(lpart, lo_f32, (lead // MM_ROWS, lead % MM_ROWS), 4096, flag=sf_part, idx=lead_j,
-                   dst_off=(lead_j * (ksplit - 1) + (ks - 1)) * 4096, noc=0)
-    else:
-      bh.store(lo, acc, out_dtype)
-      bh.dma_write(out, lo, ob, ext_off=col * ob)
-
-
 def k_embed_norm_grid(cur: DRAM[dtypes.bf16], gamma: DRAM[dtypes.fp32], out: DRAM[dtypes.fp32], *, panels: bh.U32):
   """72-worker BF16->FP32 RMSNorm over `panels` consecutive 32-row panels (shared by decode and prefill)."""
   gx, gy = 8, 9
@@ -2055,23 +2022,6 @@ class Inkling:
 
   def view_p(self, buf, i: int, ntiles: int = DT):
     return buf.page_view(i * self.prefill_panels * ntiles * 1024 * buf.numpy_type.itemsize, (self.prefill_panels, ntiles, 1024))
-
-  def mm(self, x, img, out, out_dtype=dtypes.bf16, fid=FID_BF16, x1=None, tag="mm", tile_rows=32):
-    """out = [x | x1] @ W. Splits K across workers while keeping 1 output unit per core (reduced in-kernel via dma_put)."""
-    buf, lay = img
-    nt, kt, group = lay["N"] // 32, lay["K"] // 32, lay["GROUP"]
-    kgroups = kt // group
-    k0 = lay["K"] // 2 if x1 is not None else lay["K"]
-    mw = self.mmw
-    ksplit = 1
-    if nt < mw:
-      for d in range(2, kgroups + 1):
-        if kgroups % d == 0 and nt * d <= mw:
-          ksplit = d
-    w = min(-(-nt * ksplit // MM_ROWS) * MM_ROWS, mw)
-    self.k(k_mm, w, tile_rows=tile_rows, k0=k0, k1=lay["K"] - k0, n=lay["N"], group=group, pitch=lay["pitch"],
-           w_dtype=FMT_FROM_LAYOUT[lay["format"]], out_dtype=out_dtype, ksplit=ksplit, workers=w, fid=fid)(
-      x0=x, x1=x1 if x1 is not None else x, weights=buf, out=out, tag=f"mm:{tag}")
 
   def lm_head(self, tile_rows=32):
     weights, lay = self.head

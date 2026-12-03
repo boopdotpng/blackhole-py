@@ -3,17 +3,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import builtins, inspect
-from typing import TYPE_CHECKING, Any, Callable, Sequence, get_type_hints
-from . import compiler, fw
+from typing import Any, Callable, get_type_hints
+from . import fw
 from .compiler import ir
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Scalar, Space, SrcReg, VecBin, VecSrc, VecUnary, WaitMode)
 from .dtype import DType, dtypes
-from .helpers import debug
 
-if TYPE_CHECKING:
-  from .device import Buffer, Device, Event
-  from .pci import Core, CoreRect
 
 _ACTIVE_KERNEL: ContextVar[Kernel | None] = ContextVar("tinybh_active_kernel", default=None)
 
@@ -31,7 +27,6 @@ class _ParamSpec:
   def __repr__(self) -> str: return f"{self.space.name}[{self.dtype}" + (f", {self.shape}" if self.shape is not None else "") + "]"
 
 def _spec(space: Space, item: Any) -> _ParamSpec:
-  """`X[dtype]` or `X[dtype, shape]`."""
   dtype, shape = item if isinstance(item, tuple) else (item, None)
   if not isinstance(dtype, DType): raise TypeError(f"expected a DType (e.g. dtypes.bf16), got {dtype!r}")
   if shape is not None:
@@ -261,7 +256,6 @@ def column_bcast(buf: L1Buf, count: int, nbytes: int,
   return ColumnBcast(buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc, workers=workers)
 
 def _grid_rects(x0: int, x1: int, rows: int, last_x: int, last_rows: int) -> list[Rect]:
-  """Cover worker columns [x0..x1] where column `last_x` has `last_rows` rows and earlier columns have `rows` rows."""
   if x1 < last_x or last_rows == rows: return [Rect(x0, 0, x1, rows - 1)]
   if x0 == last_x: return [Rect(last_x, 0, last_x, last_rows - 1)]
   return [Rect(x0, 0, last_x - 1, rows - 1), Rect(last_x, 0, last_x, last_rows - 1)]
@@ -744,10 +738,6 @@ def kernel(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name:
 
 def _trace(fn: Callable[..., Any], *, grid: tuple[int, ...] | None = None, name: str | None = None,
            tile_rows: int = 32, **consts: Any) -> Kernel:
-  """Trace a plain Python kernel function into an IR Kernel (zero AST parsing).
-  Annotated DRAM/Host/U32 parameters become kernel args; keyword constants specialize the kernel.
-  tile_rows specifies the live row prefix for row-local operations and tile matmuls.
-  Use it only when subsequent consumers depend exclusively on the leading rows."""
   sig = inspect.signature(fn)
   try: hints = get_type_hints(fn)
   except Exception: hints = fn.__annotations__

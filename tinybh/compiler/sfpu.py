@@ -20,7 +20,6 @@ def _op_sval(op) -> ir.SVal | None:
   return None
 
 def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal):
-  """Load runtime 32-bit GPR `sval` into SFPU constant register L_C2 via runtime SFPLOADI + SFPCONFIG."""
   rs = a.reg(sval, T0)
   a.emit(isa.srli(rd=T0, rs1=rs, shamt=16))
   a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.UPPER, imm=0)))
@@ -55,7 +54,6 @@ def _config_f32(a: RvAsm, target: int, val: float):
   for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
 
 def _emit_recip(w: list[int], x: int, t0: int, t1: int, t2: int):
-  """x = 1 / x (SFPARECIP + 2-term error polynomial)."""
   w.append(int(isa.SFPARECIP(src=x, dest=t0)))
   w.append(int(isa.SFPMAD(a=x, b=t0, c=L_ONE, dest=t1, mode=1)))
   w.append(int(isa.SFPMAD(a=t1, b=t1, c=t1, dest=t2)))
@@ -64,7 +62,6 @@ def _emit_recip(w: list[int], x: int, t0: int, t1: int, t2: int):
   w.append(int(isa.SFPMAD(a=t2, b=t0, c=t0, dest=x)))
 
 def _emit_rsqrt(w: list[int], x: int, v: int, y: int, t: int, c1: int, c2: int, half: int):
-  """x = 1 / sqrt(x) (fast inv-sqrt + polynomial + Newton step)."""
   w.append(int(isa.SFPMOV(src=x, dest=v)))
   w.append(int(isa.SFPMOV(src=v, dest=y)))
   w.append(int(isa.SFPSHFT(imm=(-1) & 0xFFF, src=y, dest=y, mode=5)))
@@ -86,9 +83,6 @@ def _emit_rsqrt(w: list[int], x: int, v: int, y: int, t: int, c1: int, c2: int, 
 _EXP_A = (8.261738240896859e-08, 3.4287990201185546e-15, 8.850191950872462e-23, 2.7115176572861316e-30)
 
 def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int, c6: int):
-  """x = exp(x) (uses hoisted L_C0=log2(e), L_C1=a4). 2^frac is a quartic with p(0) = 1 exactly (max rel err 3e-6), so
-  exp(0) == 1 and repeated online-softmax rescales l *= exp(0) do not drift; coefficients are pre-scaled by 2^-23k
-  because the fraction is taken as the raw 23-bit mantissa integer."""
   _li_f32(w, c4, 127.0); _li_f32(w, c5, _EXP_A[2]); _li_f32(w, c6, _EXP_A[1])
   w.append(int(isa.SFPMAD(a=x, b=L_C0, c=c4, dest=t2)))
   _li_f32(w, t0, 255.0)
@@ -110,7 +104,6 @@ def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int,
   w.append(int(isa.SFPSETEXP(src=t0, dest=x, mode=2)))
 
 def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], list[int], dict[int, int], int]:
-  """Peephole pass: fold SFPLOAD(l0..l3, even row) + MAD(SFPADD/SFPMUL/SFPMAD) + in-place SFPSTORE into SFPLOADMACRO."""
   out: list[int] = []
   tmpls: dict[int, int] = {}
   setup: list[int] = []
@@ -162,7 +155,6 @@ def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], l
   return out, setup, macros, max_delay
 
 def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl: int = 0, rows: int = 32):
-  """Run a hazard-fixed 32-lane SFPU footprint body over 4 * n_faces footprints (SFPLOADMACRO + REPLAY)."""
   folded, setup, macros, max_delay = _fold_loadmacro(words, start_tmpl)
   try:
     body = sfpu_lat.fix_sfpu_hazards(folded, macros=macros or None, is_loop=True)
@@ -233,7 +225,6 @@ class SfpuEmitter:
     return dead
 
   def emit_run(self, a: RvAsm, run: list):
-    """Fuse a contiguous list of same-n elementwise SFPU ops into one 32-lane footprint body."""
     n_faces = run[0].n
     svals = {sv.id: sv for op in run if (sv := _op_sval(op)) is not None}
     assert len(svals) <= 1, "at most one runtime SVal per fused SFPU run"
@@ -439,7 +430,6 @@ class SfpuEmitter:
     _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, rows=self.rows)
 
   def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce, product: tuple[ir.DstBuf, ir.DstBuf] | None = None):
-    """Row-wise sum or max across all 32 columns (width=32) or each 16-col face (width=16) of a 32x32 Dst tile."""
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
 
@@ -544,7 +534,6 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
 
   def emit_col_mask(self, a: RvAsm, op: ir.VColMask):
-    """Mask columns of a 32x32 Dst tile to op.fill where `col <cmp> bound` (or `col <cmp> row + bound` if causal)."""
     self._consume(op.dst)
     drow = self.layout.dst_base[op.dst.name] * 8
     if isinstance(op.bound, ir.SVal):
@@ -609,7 +598,6 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
 
   def _emit_row4_groups(self, a: RvAsm, w: list[int], indexed: tuple[int, ...] = ()):
-    """Run a 4-row SFPU body across 4 consecutive groups using REPLAY (or compact RV32 loop if >31 words)."""
     body = sfpu_lat.fix_sfpu_hazards(w, is_loop=True)
     a.tt(isa.SETRWC(mask=0xF))
     def emit_body():
@@ -684,7 +672,6 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
 
   def emit_collective(self, a: RvAsm, op: ir.VReduce | ir.VBcast):
-    """Row/col reduce (SFPTRANSP + SFPSHFT2) or broadcast over `op.n` consecutive 8x16 faces."""
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
     w: list[int] = [int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow))]

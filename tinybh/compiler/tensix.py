@@ -22,7 +22,6 @@ def _flags(spec: str, tbl: dict) -> int:
   return val
 
 def rmw(a: RvAsm, *sets: cfg.Set):
-  """Emit minimal byte-level RMWCIB0..3 instructions for one or more Config field writes."""
   by_byte: dict[tuple[int, int], list[int]] = {}
   for s in sets:
     f = s.field
@@ -45,7 +44,6 @@ class StateTracker:
     self.at_boot: bool = True
 
   def invalidate(self):
-    """Conservatively clear tracked values across control-flow joins (loops / branches)."""
     self.cfg.clear(); self.thd.clear(); self.misc.clear(); self.at_boot = False
 
   def set_cfg(self, a: RvAsm, *sets: cfg.Set, pre_stall: tuple[int, int] | None = None) -> bool:
@@ -70,11 +68,9 @@ class StateTracker:
     return True
 
 def _push_runtime_tt(a: RvAsm, reg: int):
-  """Push a dynamically constructed (unrotated) Tensix word in `reg` to INSTRN_BUF (1 insn via GP_MMIO)."""
   a.sw_abs(fw.INSTRN_BUF, reg, T2)
 
 def _runtime_dma_addr(a: RvAsm, gpr: int):
-  """Encode the byte address in T0 as two SETDMAREG instructions."""
   a.emit(isa.srli(rd=T0, rs1=T0, shamt=4))
   a.emit(isa.addi(rd=T0, rs1=T0, imm=-1))
   # Low 16 bits -> SETDMAREG(half_reg=2*gpr)
@@ -92,7 +88,6 @@ def _runtime_dma_addr(a: RvAsm, gpr: int):
 
 def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod: bool,
               cfg_word: int, gpr: int, wait_cond: isa.Wait, name: str, issue):
-  """Share the address commit and tile operation for all transfers with the same hardware encoding."""
   static = isinstance(off, int) and (l1.depth == 1 or l1.name not in layout.cb_addr)
   if static:
     addr = ((layout.l1_addr[l1.name] + off) >> 4) - 1
@@ -110,7 +105,6 @@ def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod
   a.call(a.require_helper(f"{name}_{int(static)}", transfer))
 
 def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> int:
-  """Compute L1 address into T0, including ring-buffer slot offset when depth > 1."""
   a.addr_reg(layout.l1_addr[l1.name], off, T0)
   if l1.depth > 1 and l1.name in layout.cb_addr:
     coff = 0 if is_prod else layout.cb_cons_offset(l1.name, "trisc0")
@@ -128,7 +122,6 @@ def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_pro
   return T0
 
 def emit_sync_op(a: RvAsm, op):
-  """Lower StallOp, SemOp, and BankOp to Tensix instructions."""
   if isinstance(op, ir.StallOp):
     a.tt(isa.STALLWAIT(stall=_flags(op.stall, STALL_MAP), wait=_flags(op.wait, WAIT_MAP)))
   elif isinstance(op, ir.SemOp):
@@ -182,7 +175,6 @@ class UnpackEmitter:
     return unit, to_dst, bfp, faces, x, cfg_sets
 
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
-    """Hoist loop-invariant UNPACK config before loop entry; invalidate any varying fields."""
     by_unit: dict[int, list[ir.Load]] = {0: [], 1: []}
     def scan(seq: list):
       for op in seq:
@@ -290,7 +282,6 @@ class FpuEmitter:
       self.st.misc["rwc_init"] = True
 
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
-    """Hoist loop-invariant FPU prologue & MatmulTile ADDR_MODs before loop entry."""
     self.emit_prologue(a)
     keep_cfg = dict(self.st.cfg)
     keep_thd = {cfg.THREAD.dst_offset: 0}
@@ -430,7 +421,6 @@ class PackEmitter:
     return max(1, (datums + 63) // 64)
 
   def _ensure_pacr_mop(self, a: RvAsm, n_pacr: int):
-    """Load TRISC2 MOP template 1 once per n_pacr (2x faster than inline PACRs: 34 vs 67.6 cyc/tile)."""
     if self.st.misc.get("mop_n") == n_pacr: return
     self.st.misc["mop_n"] = n_pacr
     nop = int(isa.NOP())
@@ -465,7 +455,6 @@ class PackEmitter:
     return inv_cfg, var_cfg, thd, (op.fmt, op.acc, exp_sz)
 
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
-    """Hoist loop-invariant PACK config, addr mods, and MOP template before loop entry."""
     stores: list[ir.Store] = []
     def scan(seq: list):
       for op in seq:

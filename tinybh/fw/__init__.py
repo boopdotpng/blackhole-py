@@ -2,7 +2,6 @@ import functools, hashlib, os, re, struct, subprocess, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
 
 _hw_h = (HERE / "hw.h").read_text()
@@ -19,10 +18,8 @@ CFLAGS = [
   "-Wl,--gc-sections,--no-relax,--build-id=none", "-I", str(HERE),
 ]
 SOURCES = sorted(p for p in HERE.iterdir() if p.suffix in (".c", ".h"))
-
 RET_STUB = struct.pack("<3I", 0xFFB002B7, 0x7F02A283, 0x00028067)
 
-# Every image: the .entry code at BASE, then the rest of the code, then all data (one flat binary, no gaps).
 LINK_LD = """OUTPUT_ARCH(riscv)
 _start = {base:#x};
 SECTIONS

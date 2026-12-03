@@ -306,8 +306,6 @@ class Kernel:
 
   @contextmanager
   def core(self, role: Core | Role):
-    """Write `role`'s program directly: ops go straight into that core's stream, and the compiler inserts nothing
-    (no CBs, semaphores, stalls or bank handoffs; scalars must be defined in every core that uses them)."""
     if self._role is not None: raise ValueError(f"core({role!r}) nested inside core({self._role!r})")
     if self.body: raise ValueError("a kernel is either one traced stream or hand-written per-core streams, not both")
     if self.streams is None: self.streams = {r: [] for r in ROLES}
@@ -317,7 +315,6 @@ class Kernel:
     finally: self._stack.pop(); self._role = None
 
   def on_exit(self, fn):
-    """Register a callback invoked at the end of trace() to emit epilogue ops (e.g., multicast drains)."""
     self._epilogue.append(fn)
 
   def run_epilogue(self):
@@ -326,7 +323,6 @@ class Kernel:
       for fn in fns: fn()
 
   def alloc_tids(self, count: int, *, noc: int = 0) -> int:
-    """Allocate `count` contiguous NoC transaction IDs from the kernel's async pool (4..15)."""
     if count < 1: raise ValueError(f"alloc_tids requires count >= 1, got {count}")
     base = self._next_tid[noc]
     if base + count > 16: raise ValueError(f"NoC{noc} async TID pool exhausted ({base} + {count} > 16)")
@@ -445,7 +441,6 @@ class Kernel:
   # DMA & Sync
   @contextmanager
   def dma_batch(self, noc: int = 0):
-    """Issue multiple independent dma_read()/dma_write()s asynchronously on one NoC TID and wait once on exit (auto-syncs non-grid CBs)."""
     if noc not in (0, 1): raise ValueError(f"dma_batch noc must be 0 or 1, got {noc}")
     if self._dma_batch[noc] is not None: raise ValueError(f"nested dma_batch(noc={noc}) is not supported")
     if self._batch_tid[noc] is None: self._batch_tid[noc] = self.alloc_tids(1, noc=noc)
@@ -486,14 +481,10 @@ class Kernel:
   def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
                 include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
                 device: Scalar | None = None):
-    """Multicast l1_src[off:off+nbytes] to l1_dst[dst_off (default off):...] on every core of rect (optionally on another
-    device), then set flag[idx] = val there."""
     return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off, device))
   def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, *, noc: int = 0,
               off: Scalar = 0, dst_off: Scalar | None = None, flag: SFlag | None = None, delta: Scalar = 1,
               idx: Scalar = 0, device: Scalar | None = None):
-    """Acked unicast L1-to-L1 write from l1_src[off:] to remote worker's l1_dst[dst_off (default off):] (optionally on
-    another device), with optional fused remote atomic flag increment."""
     return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
   def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
     return self._emit(SyncSet(flag, idx, val, role))
@@ -505,11 +496,9 @@ class Kernel:
   def stall(self, stall: str, wait: str, role: Role = "trisc1"): return self._emit(StallOp(stall, wait))
   def sem(self, kind: Literal["post", "get", "wait_zero", "wait_max"], sem: int, stall: str = "math|sync"): return self._emit(SemOp(kind, sem, stall))
   def cb(self, kind: Literal["reserve", "push", "wait", "pop"], buf: L1Buf):
-    """L1 circular-buffer credit op (hand-written streams only): producer reserve/push, consumer wait/pop."""
     if self._role is None: raise ValueError("cb() is only for hand-written streams (inside `with k.core(...)`)")
     return self._emit(CbOp(kind, buf, self._role))
   def bank(self, kind: Literal["dvalid_a", "dvalid_b", "rel_a", "rel_b", "flip_dst", "drain"]):
-    """SrcA/SrcB/Dst bank handoff (hand-written streams only)."""
     if self._role is None: raise ValueError("bank() is only for hand-written streams (inside `with k.core(...)`)")
     return self._emit(BankOp(kind))
 
@@ -532,7 +521,6 @@ class Kernel:
   def zero(self, dst: DstBuf, n: int | None = None): return self._emit(Zero(dst, dst.faces if n is None else n))
   def mvmul(self, dst: DstBuf, bm: int, bn: int, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
             fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
-    """MVMUL Dst += SrcB[bm x 8x16] @ SrcA[bn x 16x16]. fid=None auto-selects inference fidelity (bfp4:1, bfp8/bf16:2; pass fid=4 for HiFi4)."""
     if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=bm)
     if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=bn, xpose=xpose_a)
     if fid is None:
@@ -541,7 +529,6 @@ class Kernel:
     return self._emit(Matmul(dst, bm, bn, fid, keep_a, keep_b))
   def mvmul_tile(self, dst: DstBuf, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
                  fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
-    """32x32 tile matmul: Dst[32x32] += SrcB[32x32] @ SrcA[32x32] (or @ SrcA^T when xpose_a=True)."""
     if dst.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {dst.faces}")
     if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=4 if self.tile_rows <= 16 and b[2] is dtypes.bf16 else 8)
     if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=4, xpose=xpose_a)
@@ -607,8 +594,6 @@ class Kernel:
     else: what = "hand-written, " + " ".join(f"{r} {count(ops)}" for r, ops in self.streams.items() if ops)
     return (f"<Kernel {self.name} grid={self.grid} · {len(self.params)} params · {len(self.l1_bufs)} l1 · "
             f"{len(self.dst_bufs)} dst · {what}>")
-
-  def dump(self) -> str: return f"kernel {self.name} grid={self.grid}\n" + format_ops(self.body, 2)
 
 def format_ops(ops: list, indent: int = 0) -> str:
   pad, lines = " " * indent, []

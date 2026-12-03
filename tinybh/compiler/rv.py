@@ -27,8 +27,6 @@ _BIN_R = {
 
 def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
                   clobbers: Callable[[object], tuple[int, ...]] | None = None) -> tuple[dict[int, int], dict[int, int]]:
-  """Linear-scan GPR allocator with automatic LDM stack spilling when register pressure exceeds `pool`.
-  Returns (reg_of, spill_of). When everything fits in `pool`, spill_of is empty and SP stays allocatable."""
   pos, first_def, last_use = [0], {}, {}
   clob_at: list[tuple[int, frozenset[int]]] = []
   def scan(seq: list, loop_ends: list[int]):
@@ -137,7 +135,6 @@ class RvAsm:
   def branch(self, fn, rs1: int, rs2: int, target: str):
     self.fixups.append((len(self.words), target, lambda off, f=fn, a=rs1, b=rs2: f(rs1=a, rs2=b, imm=off))); self.words.append(0)
   def j_cond(self, fn, rs1: int, rs2: int, target: str):
-    """Long-range conditional jump (±1 MiB via inverted branch + jal) for structured Loop/If bodies."""
     self.emit(_INV_BRANCH[fn](rs1=rs1, rs2=rs2, imm=8))
     self.j(target)
 
@@ -153,7 +150,6 @@ class RvAsm:
     if lo or not hi: self.emit(isa.addi(rd=rd, rs1=rd if hi else ZERO, imm=lo))
 
   def base_off(self, addr: int, tmp: int) -> tuple[int, int]:
-    """Resolve constant address to (base_reg, imm12) in 0 extra insns if near 0/GP_L1/GP_MMIO, else 1 lui."""
     addr &= 0xFFFFFFFF
     if 0 <= addr < 2048: return ZERO, addr
     if self.gp_l1 is not None and -2048 <= addr - self.gp_l1 < 2048: return GP_L1, addr - self.gp_l1
@@ -199,7 +195,6 @@ class RvAsm:
     return struct.pack(f"<{len(self.words)}I", *self.words)
 
 def _collect_nonneg(ops: list) -> set[int]:
-  """Provably non-negative 32-bit scalar IDs (safe for unsigned power-of-2 div/rem -> srli/andi)."""
   mutated: set[int] = set()
   def find_mut(seq: list):
     for op in seq:
@@ -229,7 +224,6 @@ def _collect_nonneg(ops: list) -> set[int]:
 
 def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool,
                     role: ir.Role | None = None) -> tuple[int, int]:
-  """Resolve L1 scalar load/store address (base_reg, imm12), including CB ring offset when depth > 1."""
   if buf.depth > 1 and buf.name in layout.cb_addr:
     a.addr_reg(layout.l1_addr[buf.name], off, T0)
     a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else layout.cb_cons_offset(buf.name, role)), T2)
@@ -256,7 +250,6 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
               on_cf: Callable[[], None] | None = None,
               on_loop: Callable[[RvAsm, ir.Loop], None] | None = None,
               role: ir.Role | None = None) -> bytes:
-  """Lower one role's structured op list to RV32IM + inline Tensix machine code."""
   if not ops: return b""
   regs, spill = alloc_scalars(ops, alloc_regs, clobbers)
   nonneg = _collect_nonneg(ops)
@@ -434,7 +427,6 @@ def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
     a.emit(isa.fence())
 
 def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
-  """Monotonic L1 ring counter handoff: prod at cb_addr+0, cons[i] at cb_addr+16*(1+i) (1-insn lw/sw via GP_L1)."""
   addr = layout.cb_addr[op.buf.name]
   if op.kind == "reserve":
     for coff in layout.cb_cons_offsets(op.buf.name):

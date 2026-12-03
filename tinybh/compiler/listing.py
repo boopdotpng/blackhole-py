@@ -121,7 +121,6 @@ _OP = {(0, 0): "add", (0x20, 0): "sub", (0, 1): "sll", (0, 2): "slt", (0, 3): "s
 def _as(cls, w): return int.__new__(cls, w)
 
 def _rv(w: int, pc: int, labels: dict[int, str], c) -> tuple[str, str]:
-  """(mnemonic, operands) for one RV32IM word; `c` colors an operand kind."""
   op, f3, rd, rs1, rs2 = w & 0x7F, w >> 12 & 7, REG[w >> 7 & 31], REG[w >> 15 & 31], REG[w >> 20 & 31]
   r, imm = lambda s: c(s, "reg"), lambda v: c(str(v), "imm")
   tgt = lambda off: c(labels.get(pc + off, f"{pc + off:#06x}"), "label")  # noqa: E731

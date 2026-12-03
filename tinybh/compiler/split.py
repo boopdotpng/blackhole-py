@@ -49,7 +49,6 @@ class SplitProgram:
 def _align(x: int, a: int) -> int: return (x + a - 1) & ~(a - 1)
 
 def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
-  """Liveness-based Dst register allocator (64 x 8x16 FP32 faces; respects explicit base= pins)."""
   pos, first_pos, last_pos, read_cnt = [0], {}, {}, {}
   external: set[str] = set()
 
@@ -130,7 +129,6 @@ def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
 
 def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, ir.Role] | None = None,
                  cb_cons_roles: dict[str, tuple[ir.Role, ...]] | None = None) -> Layout:
-  """Assign deterministic L1 addresses (64B-aligned from CTRL_BASE) and liveness-packed Dst face bases."""
   lay = Layout()
   if cb_prod_role: lay.cb_prod_role.update(cb_prod_role)
   if cb_cons_roles: lay.cb_cons_roles.update(cb_cons_roles)
@@ -200,7 +198,6 @@ def _has_remote_device(ops: list) -> bool:
   return False
 
 def _lower_ops(ops: list) -> list:
-  """Expand bf16/bfp8 Load->Dst into SrcA+Move, and upgrade Zero->SFPU to VImm(0.0) (Dst.md:52)."""
   sfpu_first: set[str] = set()
   zeroed: set[str] = set()
   def scan(seq: list):
@@ -275,7 +272,6 @@ def _scalar_uses(op) -> set[int]:
   return ids
 
 def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
-  """Compute which roles actually consume each SVal (backward slice mirroring _prune_role)."""
   needed: dict[int, set[ir.Role]] = {}
   def add_uses(op, roles: set[ir.Role]) -> bool:
     changed = False
@@ -330,7 +326,6 @@ def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
   return needed
 
 def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tuple[set[ir.Role], set[ir.Role]]:
-  """Return (write_roles, read_roles) touching `buf_name` inside `op`."""
   if isinstance(op, ir.DmaRd): return ({"brisc" if op.noc == 0 else "ncrisc"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWait):
     role: ir.Role = "brisc" if op.noc == 0 else "ncrisc"
@@ -363,7 +358,6 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
   return set(), set()
 
 def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], dict[str, tuple[ir.Role, ...]]]:
-  """Automatically insert multi-phase / multi-consumer CB (or 1-shot broadcast SFlag) sync for every non-grid L1Buf."""
   sval_roles = _sval_roles(ops)
   cb_prod_role: dict[str, ir.Role] = {}
   cb_cons_roles: dict[str, tuple[ir.Role, ...]] = {}
@@ -473,7 +467,6 @@ def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], 
   return cur, cb_prod_role, cb_cons_roles
 
 def split_kernel(k: ir.Kernel) -> SplitProgram:
-  """Project 1 sequential stream onto 5 core streams with mechanical sync and scalar DCE."""
   ops = _lower_ops(k.body)
   ops, cb_prod_role, cb_cons_roles = _insert_l1_sync(k, ops)
   lay = alloc_layout(k, ops, cb_prod_role=cb_prod_role, cb_cons_roles=cb_cons_roles)
@@ -535,7 +528,6 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
   return sp
 
 def from_streams(k: ir.Kernel) -> SplitProgram:
-  """Hand-written per-core streams (Kernel.core()): lay out L1/Dst and verify the syncs balance, but insert nothing."""
   assert k.streams is not None
   cb_prod_role: dict[str, ir.Role] = {}
   cons: dict[str, set[ir.Role]] = {}
@@ -649,7 +641,6 @@ def _has_real_work(seq: list) -> bool:
   return False
 
 def _prune_role(seq: list) -> list:
-  """Drop empty control blocks, trailing local-flag Waits with no consumer, and dead scalar defs (backward slice)."""
   def has_wait(ops: list) -> bool:
     return any(isinstance(op, ir.Wait) or (isinstance(op, ir.Loop) and has_wait(op.body))
                or (isinstance(op, ir.If) and (has_wait(op.then_body) or has_wait(op.else_body))) for op in ops)
@@ -713,7 +704,6 @@ def _prune_role(seq: list) -> list:
   return mark(cleaned)
 
 def _verify_raw_balance(raw: dict[ir.Role, list], lay: Layout) -> None:
-  """Verify per-block (top-level, every Loop body, and every If branch) semaphore, CB, and SrcReg bank balance."""
   def check_block(seqs: dict[ir.Role, list], ctx: str):
     posts: dict[int, int] = {}
     gets: dict[int, int] = {}
@@ -781,7 +771,6 @@ def _verify_raw_balance(raw: dict[ir.Role, list], lay: Layout) -> None:
   check_block(raw, "kernel")
 
 def verify_split(sp: SplitProgram) -> None:
-  """Static safety checks: credit/semaphore balance, async TID range, and NoC multicast rules."""
   posts: dict[int, int] = {}
   gets: dict[int, int] = {}
   mcast_flags: set[str] = set()

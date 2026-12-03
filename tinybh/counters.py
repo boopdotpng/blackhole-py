@@ -1,18 +1,9 @@
-"""Per-launch hardware counters: Tensix perf counters (FPU/SFPU, unpack, pack, L1, coprocessor stalls) on every worker
-and NoC NIU traffic counters on workers and DRAM ports.
-
-For a launch with the EXEC_PROFILE flag, the worker firmware starts every Tensix counter bank when the launch reaches a
-core and stops it once all five RISCs of that core are done (other launches leave the counters alone), so the Tensix counters cover exactly that core's share of the last launch. NIU counters run freely;
-they are differenced around a launch. `k(..., profile=True)` runs one eager launch alone and prints all of them.
-"""
 from __future__ import annotations
-
 import dataclasses
-from typing import Any, Sequence
-
+from typing import Any, Callable, Sequence
 import numpy as np
-
 from . import fw
+from .hcq import Profiler
 
 DEBUG = 0xFFB12000
 # (ref_period, mode, control, out_l, out_h) offsets of each bank (tt-1xx RISCV_DEBUG_REG_PERF_CNT_*)
@@ -54,15 +45,15 @@ NIU_MST = {"rd_words": 0x3, "rd_reqs": 0x5, "np_wr_words": 0x8, "p_wr_words": 0x
 NIU_SLV = {"slv_rd_words": 0x33, "slv_rd_reqs": 0x35, "slv_np_wr_words": 0x38, "slv_p_wr_words": 0x39}
 NOC_WORD = 64  # bytes per NIU data word (a NoC flit; calibrated: 104 cores x 4 KiB DRAM reads = 6656 words)
 
+# The host reads these counters through a NoC0 TLB, so each snapshot adds one NoC0 slave read (1 req, 1 word) per
+# register read on that core: 20 per worker (10 registers x 2 NIUs) and 8 per DRAM port, measured idle on p150a.
+HOST_READS_WORKER, HOST_READS_DRAM = 2 * len(NIU_MST | NIU_SLV), 2 * len(NIU_SLV)
 
 def _coord(packed: int) -> tuple[int, int]: return packed & 63, packed >> 6
 
-
 @dataclasses.dataclass
 class Sample:
-  """Counters of one launch. Tensix events are [workers] arrays of cycles/events on each participating core."""
   name: str
-  index: int
   us: float                      # isolated kernel time (CP timestamps around this launch alone)
   workers: list[tuple[int, int]]
   cycles: np.ndarray             # [workers] cycles each core spent in the launch (counter window)
@@ -71,44 +62,20 @@ class Sample:
   dram: dict[str, np.ndarray]    # DRAM port NIU deltas [2 nocs, ports]
   aiclk_mhz: float
 
-  @property
-  def kernel_cycles(self) -> float: return self.us * self.aiclk_mhz
-  def frac(self, event: str) -> float:
-    """Mean over participating cores of event / that core's own active cycles."""
-    c = np.maximum(self.cycles, 1)
-    return float(np.mean(self.ev[event] / c))
-  def frac_kernel(self, event: str) -> float:
-    """Sum of event over cores / (cores * kernel cycles): utilization of the kernel's whole launch time."""
-    return float(self.ev[event].sum() / max(1.0, len(self.workers) * self.kernel_cycles))
-  @property
-  def dram_rd_bytes(self) -> int: return int(self.dram["slv_rd_words"].sum()) * NOC_WORD
-  @property
-  def dram_wr_bytes(self) -> int: return int((self.dram["slv_np_wr_words"] + self.dram["slv_p_wr_words"]).sum()) * NOC_WORD
-  @property
-  def noc_rd_bytes(self) -> int: return int(self.noc["rd_words"].sum()) * NOC_WORD        # bytes workers pulled in (DRAM + L1)
-  @property
-  def noc_wr_bytes(self) -> int: return int((self.noc["np_wr_words"] + self.noc["p_wr_words"]).sum()) * NOC_WORD
-  @property
-  def l1_served_bytes(self) -> int: return int(self.noc["slv_rd_words"].sum()) * NOC_WORD  # bytes other cores read from workers
-
 
 class HwCounters:
-  def __init__(self, dev: Any, *, l1_mux: int = 0, events: Sequence[str] | None = None):
-    self.dev, self.card = dev, dev.card
-    self.events = list(events or EVENTS)
+  def __init__(self, dev: Any):
+    self.card = dev.card
     self.by_bank: dict[str, list[tuple[str, int]]] = {}
-    for e in self.events:
-      bank, sel = EVENTS[e]
-      self.by_bank.setdefault(bank, []).append((e, sel))
+    for e, (bank, sel) in EVENTS.items(): self.by_bank.setdefault(bank, []).append((e, sel))
     self.dram_ports = [_coord(c) for c in fw.DRAM_PORT_COORDS[:3 * dev.dram_banks]]
-    self._baseline: dict[tuple, tuple[dict[str, np.ndarray], dict[str, np.ndarray]]] = {}
     for core in dev.workers:
       self.card.write32(core, DEBUG + PERF_CNT_ALL, 0)
       for rp, mode, *_ in BANKS.values():
         self.card.write32(core, DEBUG + rp, 0xFFFFFFFF)
         self.card.write32(core, DEBUG + mode, 0)
       mux = self.card.read32(core, DEBUG + MUX_CTRL)
-      self.card.write32(core, DEBUG + MUX_CTRL, (mux & ~L1_MUX_MASK) | (l1_mux << 4 & L1_MUX_MASK))
+      self.card.write32(core, DEBUG + MUX_CTRL, mux & ~L1_MUX_MASK)   # L1 mux 0
 
   def _niu(self, cores, idx: dict[str, int]) -> dict[str, np.ndarray]:
     rd = self.card.read32
@@ -119,24 +86,12 @@ class HwCounters:
     return out
 
   def niu_snapshot(self, workers) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    return self._niu(workers, {**NIU_MST, **NIU_SLV}), self._niu(self.dram_ports, NIU_SLV)
-
-  def niu_baseline(self, workers) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """NIU deltas of two back-to-back snapshots with nothing running: the host's own register reads, subtracted."""
-    key = tuple(workers)
-    if key not in self._baseline:
-      runs = []
-      for _ in range(3):
-        n0, d0 = self.niu_snapshot(workers)
-        n1, d1 = self.niu_snapshot(workers)
-        runs.append((_delta(n0, n1), _delta(d0, d1)))
-      self._baseline[key] = tuple({k: np.min([r[i][k] for r in runs], 0) for k in runs[0][i]} for i in (0, 1))
-    return self._baseline[key]
+    return self._niu(workers, NIU_MST | NIU_SLV), self._niu(self.dram_ports, NIU_SLV)
 
   def read_tensix(self, workers) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     rd, wr = self.card.read32, self.card.write32
     cycles = np.zeros(len(workers), np.int64)
-    ev = {e: np.zeros(len(workers), np.int64) for e in self.events}
+    ev = {e: np.zeros(len(workers), np.int64) for e in EVENTS}
     for j, core in enumerate(workers):
       cycles[j] = rd(core, DEBUG + BANKS["l1"][3])
       for bank, sels in self.by_bank.items():
@@ -147,39 +102,39 @@ class HwCounters:
           ev[e][j] = rd(core, DEBUG + out_h)
     return cycles, ev
 
-
 def format_sample(s: Sample) -> str:
-  """Every counter of one launch: its time, NoC/DRAM traffic, then each Tensix event as a mean per core and as a share
-  of each core's own counter window."""
-  kib = lambda b: f"{b / 1024:.1f} KiB"
+  kib = lambda words: f"{int(words) * NOC_WORD / 1024:.1f} KiB"
+  dram_rd, dram_wr = s.dram["slv_rd_words"].sum(), (s.dram["slv_np_wr_words"] + s.dram["slv_p_wr_words"]).sum()
+  noc_rd, noc_wr = s.noc["rd_words"].sum(), (s.noc["np_wr_words"] + s.noc["p_wr_words"]).sum()
   cyc = s.cycles if len(s.cycles) else np.zeros(1, np.int64)
-  lines = [f"{s.name}: {s.us:.2f} us ({s.kernel_cycles:.0f} cycles @ {s.aiclk_mhz:.0f} MHz) on {len(s.workers)} cores, "
+  lines = [f"{s.name}: {s.us:.2f} us ({s.us * s.aiclk_mhz:.0f} cycles @ {s.aiclk_mhz:.0f} MHz) on {len(s.workers)} cores, "
            f"core window {cyc.mean():.0f} cycles (min {cyc.min()}, max {cyc.max()})",
-           f"  dram rd {kib(s.dram_rd_bytes)}  wr {kib(s.dram_wr_bytes)}   noc rd {kib(s.noc_rd_bytes)}  "
-           f"wr {kib(s.noc_wr_bytes)}  l1 served {kib(s.l1_served_bytes)}"]
-  if s.us > 0: lines[-1] += f"   dram {(s.dram_rd_bytes + s.dram_wr_bytes) / s.us / 1e3:.1f} GB/s"
+           # noc rd: bytes workers pulled in (DRAM + L1); l1 served: bytes other cores read from workers
+           f"  dram rd {kib(dram_rd)}  wr {kib(dram_wr)}   noc rd {kib(noc_rd)}  wr {kib(noc_wr)}  "
+           f"l1 served {kib(s.noc['slv_rd_words'].sum())}"]
+  if s.us > 0: lines[-1] += f"   dram {int(dram_rd + dram_wr) * NOC_WORD / s.us / 1e3:.1f} GB/s"
   hdr = f"  {'event':<22} {'mean/core':>12} {'min':>10} {'max':>10} {'% window':>9}"
   lines += [hdr, "  " + "-" * (len(hdr) - 2)]
+  window = np.maximum(s.cycles, 1)
   for e, v in s.ev.items():
-    lines.append(f"  {e:<22} {v.mean():>12.1f} {v.min():>10} {v.max():>10} {100 * s.frac(e):>8.1f}%")
+    lines.append(f"  {e:<22} {v.mean():>12.1f} {v.min():>10} {v.max():>10} {100 * np.mean(v / window):>8.1f}%")
   return "\n".join(lines)
 
-
-def profile_launch(dev: Any, workers: Sequence, name: str, launch: Any, timeout: float = 30.0) -> Sample:
-  """Run `launch()` (one eager kernel launch on `workers`, with fw.EXEC_PROFILE set) alone and sample its time and every counter around it."""
-  if (c := getattr(dev, "_counters", None)) is None: c = dev._counters = HwCounters(dev)
-  dev.synchronize(timeout)
-  workers = list(workers)
-  bn, bd = c.niu_baseline(workers)
+def profile_launch(dev: Any, workers: Sequence, launch: Callable[[], Any]) -> Any:
+  if dev._counters is None: dev._counters = HwCounters(dev)
+  c, workers = dev._counters, list(workers)
+  dev.synchronize(30.0)
   n0, d0 = c.niu_snapshot(workers)
-  with dev.profile() as p:
-    launch()
-  us = p.events()[0].us   # synchronizes
+  with Profiler(dev) as p: ev = launch()
+  t = p.events()[0]   # synchronizes
   n1, d1 = c.niu_snapshot(workers)
-  cycles, ev = c.read_tensix(workers)
-  noc = {k: np.maximum(v - bn[k], 0) for k, v in _delta(n0, n1).items()}
-  dram = {k: np.maximum(v - bd[k], 0) for k, v in _delta(d0, d1).items()}
-  return Sample(name, 0, us, workers, cycles, ev, noc, dram, dev.aiclk_mhz)
+  cycles, tensix = c.read_tensix(workers)
+  noc, dram = _delta(n0, n1), _delta(d0, d1)
+  for k in ("slv_rd_words", "slv_rd_reqs"):
+    noc[k][0] = np.maximum(noc[k][0] - HOST_READS_WORKER, 0)
+    dram[k][0] = np.maximum(dram[k][0] - HOST_READS_DRAM, 0)
+  print(format_sample(Sample(t.name, t.us, workers, cycles, tensix, noc, dram, t.aiclk_mhz)))
+  return ev
 
 
 def _delta(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

@@ -20,7 +20,6 @@ def _leaves(ops):
     else: yield op
 
 def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
-  """Kernel -> ({role: rv32_bytes}, Layout, per-core op streams). Use Kernel.compile() for a Program."""
   sp = split.from_streams(k) if k.streams is not None else split_kernel(k)
   lay = sp.layout
   images: dict[str, bytes] = {}
@@ -159,7 +158,6 @@ class Program:
     return bound
 
   def pack(self, bound: dict[str, Any]) -> bytes:
-    """The kernel's arg block: a u64 per param (Buffer address or u32 int)."""
     block = bytearray(self.args_bytes)
     for p in self.params:
       v = bound[p.name]

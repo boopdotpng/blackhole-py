@@ -24,7 +24,6 @@ def _asic_id_sysfs(index: int) -> int | None:
   except OSError: return None
 
 def discover_links(devs: Sequence[Device]) -> list[tuple[int, int]]:
-  """Return trained (ch0, ch1) Ethernet channel pairs connecting devs[0] <-> devs[1]."""
   if len(devs) != 2: raise ValueError(f"Link currently supports 2 devices, got {len(devs)}")
   d0, d1 = devs
   id0 = _asic_id_sysfs(d0.index)
@@ -100,8 +99,6 @@ class _E1:
     self._started = True
 
   def wait_ready(self, timeout: float = 1.0) -> int:
-    """Wait for the bridge to boot and return the coord it publishes (its own NOC_ID_LOGICAL), which is what workers
-    and the CP must address it by: the NoC0-physical (x, 1) only reaches it on NoC0."""
     deadline = time.monotonic() + timeout
     while self.dev.card.read32(self.core, fw.ETH_MAGIC_ADDR) != fw.ETH_MAGIC:
       if time.monotonic() > deadline:

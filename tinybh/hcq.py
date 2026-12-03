@@ -1,6 +1,5 @@
-"""Single-queue HCQ2 command buffer builder, @graph capture/replay (single and multi-device), and PKT_TIMESTAMP Profiler."""
+"""Single-queue HCQ2 command buffer builder, @graph capture/replay (single and multi-device), and the PKT_TIMESTAMP Profiler behind profile=True."""
 from __future__ import annotations
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import struct
@@ -17,7 +16,6 @@ ACTIVE_GRAPH: ContextVar[_Capture | None] = ContextVar("tinybh_active_graph", de
 Grid = tuple[int, int, int]
 
 def exec_packet(kern_addr: int, kern_bytes: int, grid: Grid, args_addr: int, args_bytes: int, flags: int = 0) -> bytes:
-  """PKT_EXEC: run the kernel at `kern_addr` in the CP's L1 (Device.load put it there) on `grid` (Device.launch_grid)."""
   if kern_addr % 64 or kern_bytes % 64 or not fw.CP_KERNELS <= kern_addr <= fw.L1_SIZE - kern_bytes:
     raise ValueError(f"kernel {kern_addr:#x}+{kern_bytes:#x} is not in the CP kernel cache")
   _gx, gy, n = grid
@@ -37,19 +35,13 @@ class CommandBuffer:
     self._inflight_seq = 0
 
   def fence(self, timeout: float = 10.0):
-    """Wait until the previous submission of this command buffer has finished before mutating its args or signal."""
     if self._inflight_seq:
       self.device.kernel_signal.wait(self._inflight_seq, timeout)
 
   def patch_arg_u64(self, rel_byte_off: int, value: int):
     struct.pack_into("<Q", self.device.host.mem, self.args_off + rel_byte_off, value & 0xFFFFFFFFFFFFFFFF)
 
-  def patch_arg_u32(self, rel_byte_off: int, value: int):
-    struct.pack_into("<Q", self.device.host.mem, self.args_off + rel_byte_off, value & 0xFFFFFFFF)
-
   def prepare_submit(self, *, signal_timeline: bool = True) -> int:
-    """Patch the timeline PKT_SIGNAL and advance the device sequence without ringing the CP doorbell yet.
-    Caller must have called fence() before mutating kernargs or calling prepare_submit()."""
     seq = self.device.kernel_sequence
     if signal_timeline and self.signal_pkt_off is not None:
       seq += 1
@@ -59,11 +51,9 @@ class CommandBuffer:
     return seq
 
   def kick(self) -> None:
-    """Ring the CP doorbell once for this command buffer."""
     self.device.submit_cp(self.cmd_addr, self.cmd_bytes)
 
   def submit(self, *, signal_timeline: bool = True) -> int:
-    """Ring the CP doorbell once for the entire command buffer; returns the new timeline sequence."""
     if signal_timeline and self.signal_pkt_off is not None: self.fence()
     seq = self.prepare_submit(signal_timeline=signal_timeline)
     self.kick()
@@ -98,7 +88,6 @@ class ComputeQueue:
     return self
 
   def alloc_args(self, initial: bytes = b"") -> int:
-    """Reserve a 64B-aligned 128-byte kernargs block inside this queue's contiguous args buffer."""
     if len(initial) > fw.ARG_BYTES: raise ValueError(f"kernargs ({len(initial)} B) exceeds {fw.ARG_BYTES}-byte ABI limit")
     rel = len(self.args)
     block = bytearray(fw.ARG_BYTES)
@@ -114,7 +103,6 @@ class ComputeQueue:
     return self
 
   def build(self, device: Device) -> CommandBuffer:
-    """Materialize packets + kernargs into pinned host memory, link-patching args addresses."""
     if not self.pkts: self.nop()
     args_off = device.alloc_host(len(self.args), align=64) if self.args else 0
     if self.args:
@@ -140,34 +128,13 @@ class ProfileEvent:
   @property
   def us(self) -> float: return self.ticks / self.aiclk_mhz
 
-def format_profile_summary(events: Sequence[ProfileEvent]) -> str:
-  """Render a concise per-kernel timing table."""
-  if not events: return "(no profiled launches)"
-  totals: dict[str, list[ProfileEvent]] = {}
-  for e in events: totals.setdefault(e.name, []).append(e)
-  total_us = sum(e.us for e in events)
-  hdr = f"{'kernel':<32} {'calls':>6} {'total (ms)':>11} {'mean (us)':>10} {'min (us)':>10} {'max (us)':>10}"
-  hdr += f" {'%':>6}"
-  lines = [hdr, "-" * len(hdr)]
-  for name, evs in sorted(totals.items(), key=lambda kv: sum(x.us for x in kv[1]), reverse=True):
-    vals = [x.us for x in evs]
-    tot = sum(vals)
-    pct = 100.0 * tot / total_us if total_us > 0 else 0.0
-    row = f"{name:<32} {len(vals):>6} {tot / 1000.0:>11.3f} {tot / len(vals):>10.2f} {min(vals):>10.2f} {max(vals):>10.2f}"
-    row += f" {pct:>5.1f}%"
-    lines.append(row)
-  lines.append("-" * len(hdr))
-  lines.append(f"{'TOTAL':<32} {len(events):>6} {total_us / 1000.0:>11.3f}")
-  return "\n".join(lines)
-
 class Profiler:
-  """Eager-mode profiler context (`with dev.profile() as prof:`) backed by CP PKT_TIMESTAMP."""
   def __init__(self, device: Device):
     self.device = device
     self._records: list[tuple[str, int]] = []  # (name, host offset of its two u64 timestamps)
 
   def __enter__(self) -> Profiler:
-    if self.device._profiler is not None: raise RuntimeError("nested dev.profile() is not supported")
+    if self.device._profiler is not None: raise RuntimeError("nested profiling is not supported")
     self.device._profiler = self
     return self
 
@@ -185,7 +152,6 @@ class Profiler:
     mem = self.device.host.mem
     return [ProfileEvent(name, *struct.unpack_from("<2Q", mem, off), mhz) for name, off in self._records]
 
-  def summary(self) -> str: return format_profile_summary(self.events())
 
 # ---- Graphs: capture a function's kernel calls, replay them as one command buffer per device ----
 
@@ -204,8 +170,6 @@ class Graph:
     self.inputs: tuple[Buffer, ...] = ()            # the Buffers the args currently point at
 
   def _build(self, sync: tuple[SharedPinnedMemory, int, int] | None = None):
-    """Encode the launches. `sync` = (shared slots, rank, ranks) for a MultiGraph: cross-device kernels drain this
-    device, publish to its slot and wait for every peer's (HCQ2 barrier) instead of using the ETH sync flag."""
     dev, q = self.device, ComputeQueue()
     self.patches = []
     sync_step = 0
@@ -227,7 +191,6 @@ class Graph:
     self.cb = q.build(dev)
 
   def _retarget(self, inputs: tuple[Buffer, ...] | None):
-    """Point the args at `inputs` (the previous replay must be done; callers fence first)."""
     if inputs is None or (len(inputs) == len(self.inputs) and all(a is b for a, b in zip(inputs, self.inputs))): return
     assert self.cb is not None
     for off, i, delta in self.patches: self.cb.patch_arg_u64(off, inputs[i].addr + delta)
@@ -276,7 +239,6 @@ class MultiGraph:
     for r, g in enumerate(self.graphs): g._build((self.slots, r, n) if self.slots is not None else None)
 
   def fence(self, timeout: float = 60.0):
-    """Wait for the previous replay to finish on ALL devices."""
     for g in self.graphs:
       if g.cb is not None: g.cb.fence(timeout)
 

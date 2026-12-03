@@ -22,7 +22,6 @@ N0, N1, N2, N3, N4, N5, N6, N7 = 24, 25, 26, 27, 28, 29, 30, 31
 NOC_SCRATCH = (N0, N1, N2, N3, N4, N5, N6, N7)
 
 def emit_noc_init(a: RvAsm, niu: int):
-  """Initialize NIU command buffers once in BRISC/NCRISC prologue (matches fw/noc.c:noc_init)."""
   base = _noc_base(niu)
   a.li(T0, base)
   a.li(T1, 0xFFFF); a.emit(isa.sw(rs1=T0, rs2=T1, imm=fw.NOC_CLEAR_OUTSTANDING))
@@ -54,7 +53,6 @@ def _wait_zero(a: RvAsm, reg_addr: int):
   a.branch(isa.bne, T0, ZERO, l)
 
 def _emit_dram_coord(a: RvAsm, bank_r: int, port_r: int, dst_r: int):
-  """Lookup DRAM_PORTS[bank][port] pre-loaded into L1 at fw.DRAM_PORTS (5 branchless RV32 insns)."""
   a.emit(isa.slli(rd=T0, rs1=bank_r, shamt=1))
   a.emit(isa.add(rd=T0, rs1=T0, rs2=bank_r))         # 3 * bank
   a.emit(isa.add(rd=T0, rs1=T0, rs2=port_r))         # 3 * bank + port
@@ -62,7 +60,6 @@ def _emit_dram_coord(a: RvAsm, bank_r: int, port_r: int, dst_r: int):
   a.emit(isa.lhu(rd=dst_r, rs1=T0, imm=fw.DRAM_PORTS))
 
 def _emit_worker_coord(a: RvAsm, x_val: ir.Scalar, y_val: ir.Scalar, dst_r: int):
-  """Logical worker (x, y) -> physical translated NoC0 coord (y+2)<<6 | (x + (1 if x<7 else 3))."""
   rx = a.reg(x_val, T0)
   a.emit(isa.sltiu(rd=T2, rs1=rx, imm=7))
   a.emit(isa.addi(rd=dst_r, rs1=rx, imm=3))
@@ -74,7 +71,6 @@ def _emit_worker_coord(a: RvAsm, x_val: ir.Scalar, y_val: ir.Scalar, dst_r: int)
   a.emit(isa.or_(rd=dst_r, rs1=dst_r, rs2=T1))
 
 def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_op: bool):
-  """Shared per-role DMA loop subroutine. Args: N0=ext_lo, N1=ext_hi, N2=l1_addr, N3=nbytes, (async_op: N4=tid)."""
   tid = 2 if is_wr else 1
   cbuf = _cbuf(niu, WRITE_BUF if is_wr else READ_BUF)
   cb = T2 if async_op else N4
@@ -193,7 +189,6 @@ def _emit_dma_helper(a: RvAsm, niu: int, is_wr: bool, async_op: bool):
   a.emit(isa.fence())
 
 def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
-  """Lower DmaRd / DmaWr via a shared per-role RV32 subroutine (keeps code compact)."""
   is_wr = isinstance(op, ir.DmaWr)
   atid = op.tid   # async op: issue only, dma_wait(tid) completes it
 
@@ -235,7 +230,6 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   a.call(a.require_helper(hname, lambda asm, n=niu, w=is_wr, ao=(atid is not None): _emit_dma_helper(asm, n, w, ao)))
 
 def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
-  """Spin until every async read/write issued with transaction id op.tid has completed."""
   regs = (fw.NOC_OUTGOING, fw.NOC_OUTSTANDING) if op.wait_wr else (fw.NOC_OUTSTANDING,)
   if isinstance(op.tid, int):
     for reg in regs:
@@ -253,15 +247,11 @@ def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
 MCAST_STAGES = 8
 
 def _mcast_rects(rect: ir.Rect) -> list[ir.Rect]:
-  """Split static worker rects crossing Blackhole's physical DRAM/ETH columns between logical x=6 and x=7."""
   if isinstance(rect.x0, int) and isinstance(rect.x1, int) and rect.x0 <= 6 < rect.x1:
     return [ir.Rect(rect.x0, rect.y0, 6, rect.y1), ir.Rect(7, rect.y0, rect.x1, rect.y1)]
   return [rect]
 
 def _emit_eth_chunked_helper(a: RvAsm, niu: int, eth_stage: int):
-  """Shared per-role cross-device packet sender over resident ERISC1 bridge.
-  Caller populates eth_stage: +0 op, +4 dst_coord, +8 dst_addr, +20 flag_val, +24 final_flag_addr, +28 remaining, +32 local_src.
-  Chunks remaining bytes into ETH_SLOT_BYTES (2048 B) ring slots, attaching final_flag_addr to the final chunk."""
   # N2 = ETH_LINK_COORDS[CORE_ID % ETH_LINK_COUNT]
   a.emit(isa.lw(rd=T0, rs1=ZERO, imm=fw.CORE_ID))
   a.emit(isa.lw(rd=T1, rs1=ZERO, imm=fw.ETH_LINK_COUNT))
@@ -388,7 +378,6 @@ def _emit_eth_chunked_helper(a: RvAsm, niu: int, eth_stage: int):
   a.label(l_edone)
 
 def _eth_stage(layout: Layout, niu: int) -> int:
-  """Per-role staging area: BRISC (NoC0) and NCRISC (NoC1) can both send cross-device in the same kernel."""
   return layout.eth_stage + niu * ETH_STAGE_BYTES
 
 def _call_eth_chunked(a: RvAsm, layout: Layout, niu: int):
@@ -417,8 +406,6 @@ def _emit_local_atomic_inc(a: RvAsm, faddr_r: int, coord_r: int, delta: ir.Scala
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
 
 def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
-  """Two-step ordered VC4 multicast (on this device or transparently over ERISC1 when device != self).
-  Automatically splits static rects spanning the physical DRAM column gap (logical x=6 -> x=7)."""
   rects = _mcast_rects(op.rect)
   if op.device is None:
     for rect in rects: _emit_mcast_rect(a, op, rect, layout, niu)
@@ -488,7 +475,6 @@ def _emit_mcast_rect(a: RvAsm, op: ir.DmaMcast, rect: ir.Rect, layout: Layout, n
   _wait_zero(a, _noc_base(niu) + fw.NOC_OUTGOING + 3 * 4)
 
 def _emit_dma_put_helper(a: RvAsm, niu: int):
-  """Shared per-role acked unicast L1->L1 write loop. Args: N0=local_src, N1=remote_dst, N2=nbytes, N3=remote_coord."""
   cbuf = _cbuf(niu, WRITE_BUF)
   a.li(N4, cbuf)
   _wait_idle(a, N4)
@@ -516,7 +502,6 @@ def _emit_dma_put_helper(a: RvAsm, niu: int):
   a.emit(isa.fence())
 
 def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
-  """Lower DmaPut (acked unicast worker-to-worker L1 write, local or cross-device via ERISC1)."""
   a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, N0)
   if op.l1_src.depth > 1 and op.l1_src.name in layout.cb_addr:
     role: ir.Role = "brisc" if niu == 0 else "ncrisc"
@@ -572,7 +557,6 @@ def emit_dma_put(a: RvAsm, op: ir.DmaPut, layout: Layout, niu: int):
   a.label(l_done)
 
 def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
-  """Local L1 atomic add or remote VC1 NoC atomic increment (local device or cross-device via ERISC1)."""
   _emit_sflag_addr(a, op.flag, op.idx, layout, N0)
   if op.remote is None:
     d = a.reg(op.delta, T1)
@@ -602,7 +586,6 @@ def emit_sync_add(a: RvAsm, op: ir.SyncAdd, layout: Layout, niu: int):
 
 def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool, dst_reg: int,
                     role: ir.Role | None = None):
-  """Compute exact L1 byte address (including CB ring slot offset when depth > 1) into `dst_reg` (N0/N1)."""
   a.addr_reg(layout.l1_addr[buf.name], off, dst_reg)
   if buf.depth > 1 and buf.name in layout.cb_addr:
     coff = 0 if is_prod else layout.cb_cons_offset(buf.name, role)
@@ -619,7 +602,6 @@ def _resolve_l1_ptr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_
     a.emit(isa.add(rd=dst_reg, rs1=dst_reg, rs2=T1))
 
 def _emit_l1_copy_body(a: RvAsm, nbytes: int, stride: int, count: int):
-  """4-wide pipelined lw/sw copy from N0 -> N1 (zero load-use stalls on Baby RISC-V!)."""
   regs4 = (T0, T1, T2, N2)
   for c in range(count):
     base = c * stride
@@ -639,7 +621,6 @@ def _emit_l1_copy_body(a: RvAsm, nbytes: int, stride: int, count: int):
       off += 4
 
 def emit_l1_copy(a: RvAsm, op: ir.L1Copy, layout: Layout):
-  """Lower L1Copy via a compact shared 4-wide pipelined helper (resolves base+CB once!)."""
   _resolve_l1_ptr(a, op.src, op.src_off, layout, False, N0, role=op.role)
   _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1, role=op.role)
   hname = f"__l1cp_{op.nbytes}_{op.stride}_{op.count}"
@@ -656,7 +637,6 @@ def _emit_l1_zero_body(a: RvAsm, nbytes: int, stride: int, count: int):
       a.emit(isa.sw(rs1=N1, rs2=ZERO, imm=base + off))
 
 def emit_l1_zero(a: RvAsm, op: ir.L1Zero, layout: Layout):
-  """Lower L1Zero via a compact shared helper (resolves base+CB once!)."""
   _resolve_l1_ptr(a, op.dst, op.dst_off, layout, True, N1, role=op.role)
   hname = f"__l1zr_{op.nbytes}_{op.stride}_{op.count}"
   a.call(a.require_helper(hname, lambda asm, nb=op.nbytes, st=op.stride, cn=op.count: _emit_l1_zero_body(asm, nb, st, cn)))

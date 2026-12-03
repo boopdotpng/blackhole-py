@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 import numpy as np
 from . import fw
-from .compiler import Program, ir, isa
+from .compiler import Program, isa
 from .dtype import DType, dtypes
 from .hcq import ACTIVE_GRAPH, Grid, Profiler, exec_packet
 from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_card
@@ -201,7 +201,6 @@ class DMA:
       if time.monotonic() > deadline: raise TimeoutError("copy queue command arena is full")
 
   def run(self, pkts: bytes | bytearray, timeout: float = 60.0) -> int:
-    """Submit packets as one command buffer followed by a SIGNAL of the next timeline value; returns that value."""
     value = self.timeline + 1
     sig = self.signal.addr
     pkts = bytes(pkts) + _pkt(fw.PKT_SIGNAL, 0, sig & 0xFFFFFFFF, sig >> 32, value & 0xFFFFFFFF, value >> 32)
@@ -347,7 +346,6 @@ class DMA:
 TILE_DTYPES = (dtypes.bf16, dtypes.fp16, dtypes.fp32, dtypes.i32, dtypes.u32, dtypes.u8, dtypes.e4m3)
 
 def tile_shape(shape: Sequence[int]) -> tuple[int, ...]:
-  """The padded shape a tensor is stored as: (N,) is one row, the last two dims round up to multiples of 32."""
   *b, r, c = (1, *shape) if len(shape) == 1 else tuple(shape)
   return (*b, -(-r // 32) * 32, -(-c // 32) * 32)
 
@@ -364,7 +362,6 @@ def untilize(t: np.ndarray, shape: Sequence[int]) -> np.ndarray:
                               .transpose(*range(len(b)), -6, -4, -2, -5, -3, -1).reshape(*b, r, c))
 
 def _to_bf16(x: np.ndarray) -> np.ndarray:
-  """float -> bf16 bits (round to nearest even)."""
   u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
   return ((u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
 
@@ -519,10 +516,9 @@ class Device:
   def aiclk_mhz(self) -> float:
     return float(self.card.telemetry(TAG_AICLK))
 
-  # ---- Frontend: compile, graph, profile ----
+  # ---- Frontend: compile, graph ----
 
   def load(self, program: Program) -> Loaded:
-    """Put a Program's code in the CP's kernel cache once (Kernel calls do this on first use)."""
     if (ld := self._loaded.get(program)) is None:
       addr, nbytes = self.load_code(program.images, ctrl_bytes=program.layout.ctrl_bytes)
       ld = self._loaded[program] = Loaded(program, addr, nbytes, self.launch_grid(program.kernel.grid))
@@ -545,13 +541,8 @@ class Device:
     raise ValueError(f"unsupported grid shape {grid!r}")
 
   def grid_workers(self, grid: Grid) -> list[Core]:
-    """The physical cores of a launch_grid, in order."""
     gx, gy, n = grid
     return [(x + (3 if x >= 7 else 1), y + 2) for x in range(gx) for y in range(gy)][:n]
-
-  def profile(self) -> Profiler:
-    """Profile eager kernel launches using CP PKT_TIMESTAMP."""
-    return Profiler(self)
 
   # ---- Low-level runtime ----
 
@@ -653,9 +644,6 @@ class Device:
     return offset
 
   def load_code(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int]:
-    """Write a kernel into the CP's L1 (once per distinct kernel) and return (address, bytes). It stays there for the
-    life of the Device: PKT_EXECs (and captured graphs) name kernels by this address, and the CP multicasts the code to
-    the workers from it on every launch."""
     blob = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
     if (addr := self._kernels.get(blob)) is None:
       addr = self._kernels_top
@@ -667,7 +655,6 @@ class Device:
     return addr, len(blob)
 
   def submit_cp(self, cmdbuf_addr: int, cmdbuf_bytes: int, timeout: float = 10.0) -> int:
-    """Enqueue one Indirect Buffer (cmdbuf_addr, cmdbuf_bytes) on the Command Processor."""
     if cmdbuf_addr % 64 or cmdbuf_bytes % fw.CP_PKT_BYTES: raise ValueError("unaligned CP command buffer")
     seq = self._cp_submitted + 1
     deadline = time.monotonic() + timeout
@@ -719,7 +706,6 @@ class Device:
 
   def run(self, images: dict[str, bytes], args: bytes = b"", grid: tuple[int, ...] | None = None,
           data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0, name: str = "raw") -> int:
-    """Launch raw per-role code `images` on `grid` (as a kernel's; default: every worker) with up to 128 bytes of `args`."""
     if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
     kern_addr, kern_bytes = self.load_code(images, ctrl_bytes=ctrl_bytes)
     g = self.launch_grid(grid)
@@ -862,8 +848,6 @@ class Loaded:
 
 def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = None,
            grid: tuple[int, ...] | None = None, tag: str | None = None, profile: bool = False) -> Event:
-  """Kernel.__call__: launch now, or record into the @graph being captured. The device is `dev=`, else the one every
-  Buffer arg lives on; `grid=` overrides the kernel's. profile=True runs it alone and prints its time and hardware counters."""
   bound = program.bind(*args, **kwargs)
   bufdevs = {v.device for v in bound.values() if isinstance(v, Buffer)}
   if (target := dev) is None:
@@ -881,10 +865,6 @@ def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = 
   flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
   name = tag or ld.name
   if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, name=name, flags=flags)
-  from .counters import format_sample, profile_launch
-  evs: list[Event] = []
-  s = profile_launch(target, target.grid_workers(g), name,
-                     lambda: evs.append(target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, name=name,
-                                                           flags=flags | fw.EXEC_PROFILE)))
-  print(format_sample(s))
-  return evs[0]
+  from .counters import profile_launch
+  return profile_launch(target, target.grid_workers(g), lambda: target._launch_exec(
+    ld.prog_addr, ld.prog_bytes, block, g, name=name, flags=flags | fw.EXEC_PROFILE))

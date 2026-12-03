@@ -1,5 +1,5 @@
 """tinybh: bare-metal Python runtime, single-queue HCQ2 command processor, and kernel compiler for Tenstorrent Blackhole."""
-from . import compiler, fw
+from . import fw
 from .compiler import Program
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Space, SrcReg, VecBin, VecUnary, WaitMode)
@@ -13,12 +13,12 @@ from .dsl import (DRAM, ColumnBcast, GridBcast, Host, McastRing, PrefetchRing, U
                   tile_sum, kernel, vabs as abs, var, vimm, wait, where, zero, dst_zeros)
 from .dtype import DType, dtypes
 from .eth import Link, connect
-from .hcq import CommandBuffer, ComputeQueue, Graph, MultiGraph, ProfileEvent, Profiler, graph
+from .hcq import CommandBuffer, ComputeQueue, Graph, MultiGraph, graph
 
 __all__ = [
   "Axis", "Broadcast", "Buffer", "Cmp", "ColumnBcast", "CommandBuffer", "ComputeQueue", "CopyEvent", "MultiCopyEvent", "MultiEvent", "MultiGraph", "PinnedMemory", "SharedPinnedMemory",
   "DRAM", "DType", "Device", "DstBuf", "DstMode", "Event", "FpuOp", "Graph", "GridBcast", "Host", "Kernel", "L1Buf", "Link", "McastRing",
-  "Param", "PrefetchRing", "Program", "ProfileEvent", "Profiler", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
+  "Param", "PrefetchRing", "Program", "Rect", "Reduce", "SFlag", "SVal", "Signal", "Space", "SrcReg",
   "U32", "VecBin", "VecUnary", "WaitMode", "abs", "all_reduce_sum", "alloc_tids", "array", "empty", "tilize", "untilize", "bcast", "build_kernel",
   "cast_f32", "col_bcast", "col_insert", "col_mask", "column_bcast", "connect", "core", "dma_batch", "dma_mcast", "dma_put", "dma_read", "dma_wait", "dma_write", "dram",
   "dram_bank", "dst", "dst_scope", "dtypes", "else_", "exp", "face_sum", "for_units", "fpu_elw", "fw", "graph", "grid_bcast", "if_", "imm",
