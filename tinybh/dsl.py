@@ -2,13 +2,14 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
-import builtins, inspect, struct
+import builtins, inspect, struct, time
 from typing import TYPE_CHECKING, Any, Callable, Sequence, get_type_hints
 from . import compiler, fw
 from .compiler import ir
 from .compiler.ir import (Axis, Broadcast, Cmp, DstBuf, DstMode, FpuOp, Kernel, L1Buf, Param, Rect, Reduce,
                           SFlag, SVal, Scalar, Space, SrcReg, VecBin, VecSrc, VecUnary, WaitMode)
 from .dtype import DType, dtypes
+from .helpers import debug
 from .symbolic import BufVar, SymInt
 
 if TYPE_CHECKING:
@@ -777,13 +778,37 @@ class CompiledKernel:
     self.name = kernel.name
     self.params = tuple(kernel.params)
     self._param_map = {p.name: p for p in self.params}
-    self.images, self.layout = compiler.compile_with_layout(kernel)
+    t0 = time.perf_counter()
+    self.images, self.layout, split = compiler.compile_split(kernel)
+    self.streams = split.streams
+    self.compile_ms = (time.perf_counter() - t0) * 1e3
     self.ctrl_bytes = self.layout.ctrl_bytes
     self.uses_remote_device = self.layout.uses_remote_device
     self.prog_addr, self.prog_bytes, self.prog_key = device.upload_program(self.images, ctrl_bytes=self.ctrl_bytes)
     self.cores = self._resolve_cores(device, kernel.grid, cores)
     self.args_bytes = builtins.max((p.offset + 8 for p in self.params), default=0)
     if self.args_bytes > fw.ARG_BYTES: raise ValueError(f"kernel {self.name} args ({self.args_bytes} B) exceed {fw.ARG_BYTES} B")
+    if (level := debug()) >= 1: print(self.listing(level))
+
+  def listing(self, level: int = 4, *, color: bool | None = None) -> str:
+    """DEBUG-style listing: 1 summary, 2 + traced IR, 3 + each core's IR, 4 + each core's disassembly."""
+    ncores = None if self.cores is None else len(self.device._launch_layout(self.cores)[0])
+    return compiler.listing.format_kernel(self.kernel, self.streams, self.images, level, args_bytes=self.args_bytes,
+                                          cores=ncores if ncores is not None else len(self.device.workers), color=color)
+
+  def asm(self, core: str | None = None, *, color: bool | None = None) -> str:
+    """Disassembly (RV32IM + inline Tensix) of one core ("brisc", "ncrisc", "trisc0".."trisc2") or of all five."""
+    roles = [core] if core else [r for r in ir.ROLES if self.images.get(r)]
+    out = []
+    for r in roles:
+      if r not in ir.ROLES: raise ValueError(f"unknown core {r!r}; expected one of {ir.ROLES}")
+      if len(roles) > 1: out.append(compiler.listing.colored(f"── {r.upper()} ──", bold=True, on=color))
+      out += compiler.listing.disassemble(self.images.get(r, b""), color=color) + [""]
+    return "\n".join(out).rstrip()
+
+  def __str__(self) -> str: return self.listing(3)   # the IR; .asm() for the machine code
+  def __repr__(self) -> str:
+    return f"<CompiledKernel {self.name} {sum(map(len, self.images.values()))} B code, {self.args_bytes} B args>"
 
   @staticmethod
   def _resolve_cores(device: Device, grid: tuple[int, ...] | None,

@@ -40,7 +40,7 @@ The 32 GiB of dram is split into 8 banks of 4 GiB, and three tiles on the grid p
 
 The p100a is a binned down version of the p150a: it has one less dram bank (28 vs 32 GiB) and no ethernet cores.
 
-Tensix tiles are disabled a whole column (10 tiles) at a time. The full chip has 140; the p100a has always shipped with 120. Since January 2026 the p150s ship with 120 too, and firmware 19.5 and later also cuts existing p150s down to 120, so every blackhole card looks the same to software. There is an official tenstorrent tool you can use to get your 20 cores back, if you bought your p150 before January (insert link later).
+Tensix tiles are disabled a whole column (10 tiles) at a time. The full chip has 140; the p100a has always shipped with 120. Since January 2026 the p150s ship with 120 too, and firmware 19.5 and later also cuts existing p150s down to 120, so every blackhole card looks the same to software. There is an [official tenstorrent tool](https://github.com/tenstorrent/tt-system-firmware/tree/main/scripts/tooling/tt_update_tensix_disable_count) (`pip install tt-update-tensix-disable-count`) you can use to get your 20 cores back, if you bought your p150 before January.
 
 ## ethernet cores
 

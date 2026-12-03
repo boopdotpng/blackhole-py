@@ -1,7 +1,7 @@
 """Single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
 from .. import fw
 from ..dtype import dtypes
-from . import cfg, ir, isa, noc, rv, sfpu, sfpu_lat, split, tensix
+from . import cfg, ir, isa, listing, noc, rv, sfpu, sfpu_lat, split, tensix
 from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
@@ -18,6 +18,11 @@ def _leaves(ops):
 
 def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
   """Compile a single-stream BHTPU Kernel into ({role: rv32_bytes}, Layout)."""
+  images, lay, _ = compile_split(k)
+  return images, lay
+
+def compile_split(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
+  """compile_with_layout, also returning the per-core op streams (for listings)."""
   sp = split_kernel(k)
   lay = sp.layout
   images: dict[str, bytes] = {}
@@ -113,7 +118,7 @@ def compile_with_layout(k: Kernel) -> tuple[dict[str, bytes], split.Layout]:
                                     clobbers=lambda op: (rv.RA,) if isinstance(op, ir.Store) else (),
                                     on_cf=pk.st.invalidate, on_loop=pk.hoist_loop, role="trisc2")
 
-  return images, lay
+  return images, lay, sp
 
 def compile(k: Kernel) -> dict[str, bytes]:
   """Compile a single-stream BHTPU Kernel into {role: rv32_bytes} ready for Device.run() / fw.pack_kernel()."""
@@ -123,5 +128,5 @@ def _uses_noc(ops: list) -> bool:
   return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or
              (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
 
-__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "dump_split", "ir", "isa", "noc", "rv", "sfpu", "sfpu_lat", "split",
+__all__ = ["Kernel", "Rect", "SplitProgram", "cfg", "compile", "compile_split", "compile_with_layout", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
            "split_kernel", "tensix"]

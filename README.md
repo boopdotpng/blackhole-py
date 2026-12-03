@@ -78,5 +78,8 @@ p150a, bfp4 experts: 38 tok/s single stream, 340 tok/s at 32 streams (3k context
 ### Requirements & commands
 
 - Linux (`/dev/tenstorrent` with IOMMU) or macOS (`macos/ttgpu-dext`), Python 3.11+, `numpy`, RISC-V `clang`/`lld`/`llvm-objcopy`
+- `DEBUG=1..4` prints every kernel as it compiles: 1 a summary line, 2 + the traced IR, 3 + each core's IR after the split
+  (with the syncs the compiler inserts), 4 + each core's RISC-V / Tensix disassembly. `print(kernel)` shows the IR, `kernel.asm()` (or `kernel.asm("trisc1")`) the machine code. Colors only
+  on a terminal; `NO_COLOR=1` turns them off
 - `./smi.py` / `./smi.py -r` — telemetry and card reset (bare `python3`, no install or numpy needed)
 - Hardware reference (ISA + measured timing): [boop-docs](https://boopdotpng.github.io/tenstorrent-docs/), ISA page at `isa/index.html`
