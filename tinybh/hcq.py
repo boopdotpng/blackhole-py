@@ -356,7 +356,7 @@ class MultiGraph:
       raise ValueError(f"MultiGraph ranks disagree on cross-device sync count: {counts}")
     self.sync_points = counts[0]
     n = len(self.devices)
-    if self.sync_points > 0:
+    if self.sync_points > 0 and self.slots is None:  # a caller may hand in shared slots (tinybh.counters)
       self.slots = SharedPinnedMemory(self.devices, max(4096, n * 16))
       self.slots.mem[:n * 16] = bytes(n * 16)
 

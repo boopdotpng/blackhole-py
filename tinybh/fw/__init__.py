@@ -50,11 +50,16 @@ def cp_image(dram_banks: int) -> bytes:
   return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE,
                  ("-flto", "-Wl,--relax", f"-DBANKS={dram_banks}"))
 
+# TINYBH_PERF_COUNTERS=1 boots workers with a profiling image that brackets every launch with a start/stop of the Tensix
+# perf counters (tinybh.counters). Built -Oz to fit the slot; the default image is unchanged.
+PERF_COUNTERS = os.environ.get("TINYBH_PERF_COUNTERS", "0") not in ("", "0")
+
 @functools.cache
 def worker_image(cols: int, dram_banks: int) -> bytes:
   """One resident image for all 5 worker RISCs; BRISC enters at WORKER_FW_BASE and starts the others."""
+  perf = ("-DPERF_COUNTERS", "-Oz") if PERF_COUNTERS else ()
   return compile(["worker.c", "call.S", "noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
+                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}", *perf))
 
 @functools.cache
 def eth_image() -> bytes:

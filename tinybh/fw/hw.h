@@ -120,6 +120,10 @@
 #define TRISC_STACK_TOP          0xFFB00FF0
 #define TDMA_CLK_GATE_EN         0xFFB11024
 #define SOFT_RESET               0xFFB121B0
+// Tensix perf counter banks (RISCV_DEBUG_REG_PERF_CNT_*): control words of INSTRN_THREAD, TDMA_UNPACK, FPU, L1, TDMA_PACK.
+// A rising edge of bit 0 zeroes and starts a bank, of bit 1 stops it; every event of a bank counts at once.
+#define DEBUG_REGS               0xFFB12000
+#define PERF_CNT_CTRLS           {0x08, 0x14, 0x20, 0x38, 0xF8}  // offsets from DEBUG_REGS
 #define RESET_BRISC              (1u << 11)
 #define RESET_NCRISC             (1u << 18)
 #define RESET_ALL                0x47800

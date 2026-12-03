@@ -71,6 +71,17 @@ static void boot_subordinates(void) {
   for (u32 i = 0; i < 3; i++) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
 }
 
+#ifdef PERF_COUNTERS
+// Profiling build (TINYBH_PERF_COUNTERS=1): bracket each launch on this core with a start (cmd 1) / stop (cmd 2) of
+// every Tensix perf counter bank, so the counters cover exactly this core's part of the kernel.
+static void perf_cmd(u32 cmd) {
+  static const u8 ctrls[] = PERF_CNT_CTRLS;
+  for (u32 i = 0; i < 5; i++) { u32 a = DEBUG_REGS + ctrls[i]; write32(a, 0); write32(a, cmd); }
+}
+#else
+#define perf_cmd(cmd)
+#endif
+
 // The next kernel's control region (CBs + sflags) must be zero when it starts. Zero it when a kernel *finishes* (and at
 // boot), never at kernel start: once released, a fast core may already multicast data + an arrival flag into a peer that
 // has not started yet, and a start-of-kernel clear would wipe that flag. The CP releases kernel N+1 only after every
@@ -117,6 +128,7 @@ NORETURN brisc_main(void) {
     last = ep;
     u32 slot = DISPATCH_SLOT0 + (ep & 1) * DISPATCH_SLOT_BYTES, pcs = slot + SLOT_PC;
     if (read32(slot + SLOT_ICACHE_INV)) invalidate_icache();
+    perf_cmd(1);
     u32 pc = read32(pcs), nc = read32(pcs + 4), trisc = 0;
     if (nc) write32(NCRISC_GO, slot);
     for (u32 i = 0; i < 3; i++) trisc |= (read32(pcs + 8 + 4 * i) != 0) << i;
@@ -132,6 +144,7 @@ NORETURN brisc_main(void) {
       if (trisc >> i & 1) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
     }
     if (nc) WAIT_FAST(read32(NCRISC_GO) == 0);
+    perf_cmd(2);
     zero_ctrl(read32(slot + SLOT_CTRL_BYTES));
     if (read32(slot + SLOT_COLUMN_COMPLETION)) {
       // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
