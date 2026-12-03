@@ -122,10 +122,10 @@ def format_sample(s: Sample) -> str:
 def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], Any]) -> Any:
   if dev._counters is None: dev._counters = HwCounters(dev)
   c, workers = dev._counters, list(workers)
-  dev.synchronize(30.0)
+  dev.synchronize()   # nothing else in flight: the NIU counters run freely
   n0, d0 = c.niu_snapshot(workers)
   ev = launch()
-  dev.synchronize(30.0)
+  ev.wait()
   t0, t1 = struct.unpack_from("<2Q", dev.host.mem, dev.profile_ts)
   n1, d1 = c.niu_snapshot(workers)
   cycles, tensix = c.read_tensix(workers)
