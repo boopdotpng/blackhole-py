@@ -1,4 +1,4 @@
-# Tensix config register fields. Per-field notes: docs/index.html
+# Tensix config register fields. Per-field notes: boop-docs isa/index.html
 from __future__ import annotations
 
 from enum import Enum, IntEnum
