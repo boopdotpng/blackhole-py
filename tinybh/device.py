@@ -7,7 +7,7 @@ import numpy as np
 from . import fw
 from .compiler import Program, isa
 from .dtype import DType, dtypes
-from .hcq import ACTIVE_GRAPH, Grid, Profiler, exec_packet
+from .hcq import ACTIVE_GRAPH, Grid, exec_packet
 from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_card
 
 TAG_AICLK = 14
@@ -468,7 +468,6 @@ class Device:
     self.index, self.rank, self.num_devices = index, 0, 1
     self.link: Any = None
     self.card, self.booted, self.closed = open_card(index), False, False
-    self._profiler: Profiler | None = None
     self._counters = None   # tinybh.counters.HwCounters, set up on the first profile=True launch
     self._loaded: dict[Program, Loaded] = {}
     try:
@@ -500,6 +499,7 @@ class Device:
       self._run_slot_stride = 256 + fw.ARG_BYTES
       self._run_ring_off = self.alloc_host(fw.CP_DEPTH * self._run_slot_stride, align=64)
       self._run_ring_seq = [0] * fw.CP_DEPTH
+      self.profile_ts = self.alloc_host(16, align=16)   # CP wall clock before/after the last EXEC_PROFILE launch
       self._boot_dma()
       self._boot_cp()
       self._boot_workers()
@@ -669,8 +669,7 @@ class Device:
     self._cp_submitted = seq
     return seq
 
-  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, name: str = "kernel", *,
-                   flags: int = 0) -> Event:
+  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, *, flags: int = 0) -> Event:
     slot = self.kernel_sequence % fw.CP_DEPTH
     if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
     cmd_off = self._run_ring_off + slot * self._run_slot_stride
@@ -680,17 +679,17 @@ class Device:
     sequence = self.kernel_sequence + 1
 
     off = cmd_off
-    ts1_addr = 0
-    if self._profiler is not None:
-      ts0_addr, ts1_addr = self._profiler._alloc_pair(name)
-      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, ts0_addr & 0xFFFFFFFF, ts0_addr >> 32, *(0,) * 12)
+    profile = bool(flags & fw.EXEC_PROFILE)
+    ts = self.host.noc_addr + self.profile_ts
+    if profile:
+      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, ts & 0xFFFFFFFF, ts >> 32, *(0,) * 12)
       off += 64
 
     self.host.mem[off:off + 64] = exec_packet(kern_addr, kern_bytes, grid, args_addr, len(args), flags)
     off += 64
 
-    if ts1_addr:
-      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, ts1_addr & 0xFFFFFFFF, ts1_addr >> 32, *(0,) * 12)
+    if profile:
+      struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, (ts + 8) & 0xFFFFFFFF, (ts + 8) >> 32, *(0,) * 12)
       off += 64
 
     sig = self.kernel_signal
@@ -705,7 +704,7 @@ class Device:
     return Event(self, sequence)
 
   def run(self, images: dict[str, bytes], args: bytes = b"", grid: tuple[int, ...] | None = None,
-          data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0, name: str = "raw") -> int:
+          data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0) -> int:
     if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
     kern_addr, kern_bytes = self.load_code(images, ctrl_bytes=ctrl_bytes)
     g = self.launch_grid(grid)
@@ -713,7 +712,7 @@ class Device:
       self.synchronize()
       for core in self.grid_workers(g):
         for addr, blob in data.items(): self.card.write(core, addr, blob)
-    return self._launch_exec(kern_addr, kern_bytes, args, g, name=name).sequence
+    return self._launch_exec(kern_addr, kern_bytes, args, g).sequence
 
   def close(self):
     if self.closed: return
@@ -864,7 +863,7 @@ def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = 
     return Event(target, 0)
   flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
   name = tag or ld.name
-  if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, name=name, flags=flags)
+  if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, flags=flags)
   from .counters import profile_launch
-  return profile_launch(target, target.grid_workers(g), lambda: target._launch_exec(
-    ld.prog_addr, ld.prog_bytes, block, g, name=name, flags=flags | fw.EXEC_PROFILE))
+  return profile_launch(target, target.grid_workers(g), name, lambda: target._launch_exec(
+    ld.prog_addr, ld.prog_bytes, block, g, flags=flags | fw.EXEC_PROFILE))

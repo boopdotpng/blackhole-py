@@ -1,7 +1,6 @@
-"""Single-queue HCQ2 command buffer builder, @graph capture/replay (single and multi-device), and the PKT_TIMESTAMP Profiler behind profile=True."""
+"""Single-queue HCQ2 command buffer builder, @graph capture/replay (single and multi-device)."""
 from __future__ import annotations
 from contextvars import ContextVar
-from dataclasses import dataclass
 import struct
 from typing import TYPE_CHECKING, Any, Sequence
 from . import fw
@@ -113,45 +112,6 @@ class ComputeQueue:
     cmd_off = device.alloc_host(len(self.pkts), align=64)
     device.host.mem[cmd_off:cmd_off + len(self.pkts)] = self.pkts
     return CommandBuffer(device, cmd_off, len(self.pkts), args_off, len(self.args), self.last_signal_off)
-
-# ---- Profiling ----
-
-@dataclass(frozen=True)
-class ProfileEvent:
-  name: str
-  start_ticks: int
-  end_ticks: int
-  aiclk_mhz: float
-
-  @property
-  def ticks(self) -> int: return max(0, self.end_ticks - self.start_ticks)
-  @property
-  def us(self) -> float: return self.ticks / self.aiclk_mhz
-
-class Profiler:
-  def __init__(self, device: Device):
-    self.device = device
-    self._records: list[tuple[str, int]] = []  # (name, host offset of its two u64 timestamps)
-
-  def __enter__(self) -> Profiler:
-    if self.device._profiler is not None: raise RuntimeError("nested profiling is not supported")
-    self.device._profiler = self
-    return self
-
-  def __exit__(self, *exc):
-    self.device._profiler = None
-
-  def _alloc_pair(self, name: str) -> tuple[int, int]:
-    off = self.device.alloc_host(16, align=16)
-    self._records.append((name, off))
-    return self.device.host.noc_addr + off, self.device.host.noc_addr + off + 8
-
-  def events(self) -> list[ProfileEvent]:
-    self.device.synchronize()
-    mhz = self.device.aiclk_mhz
-    mem = self.device.host.mem
-    return [ProfileEvent(name, *struct.unpack_from("<2Q", mem, off), mhz) for name, off in self._records]
-
 
 # ---- Graphs: capture a function's kernel calls, replay them as one command buffer per device ----
 

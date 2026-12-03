@@ -1,9 +1,8 @@
 from __future__ import annotations
-import dataclasses
+import dataclasses, struct
 from typing import Any, Callable, Sequence
 import numpy as np
 from . import fw
-from .hcq import Profiler
 
 DEBUG = 0xFFB12000
 # (ref_period, mode, control, out_l, out_h) offsets of each bank (tt-1xx RISCV_DEBUG_REG_PERF_CNT_*)
@@ -120,20 +119,22 @@ def format_sample(s: Sample) -> str:
     lines.append(f"  {e:<22} {v.mean():>12.1f} {v.min():>10} {v.max():>10} {100 * np.mean(v / window):>8.1f}%")
   return "\n".join(lines)
 
-def profile_launch(dev: Any, workers: Sequence, launch: Callable[[], Any]) -> Any:
+def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], Any]) -> Any:
   if dev._counters is None: dev._counters = HwCounters(dev)
   c, workers = dev._counters, list(workers)
   dev.synchronize(30.0)
   n0, d0 = c.niu_snapshot(workers)
-  with Profiler(dev) as p: ev = launch()
-  t = p.events()[0]   # synchronizes
+  ev = launch()
+  dev.synchronize(30.0)
+  t0, t1 = struct.unpack_from("<2Q", dev.host.mem, dev.profile_ts)
+  mhz = dev.aiclk_mhz
   n1, d1 = c.niu_snapshot(workers)
   cycles, tensix = c.read_tensix(workers)
   noc, dram = _delta(n0, n1), _delta(d0, d1)
   for k in ("slv_rd_words", "slv_rd_reqs"):
     noc[k][0] = np.maximum(noc[k][0] - HOST_READS_WORKER, 0)
     dram[k][0] = np.maximum(dram[k][0] - HOST_READS_DRAM, 0)
-  print(format_sample(Sample(t.name, t.us, workers, cycles, tensix, noc, dram, t.aiclk_mhz)))
+  print(format_sample(Sample(name, max(0, t1 - t0) / mhz, workers, cycles, tensix, noc, dram, mhz)))
   return ev
 
 
