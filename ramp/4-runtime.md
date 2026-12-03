@@ -2,17 +2,17 @@
 
 ## device boot
 
-Since blackhole has no DMA engine or Command Queue (think MES, CP, and associated hardware on AMD GPUs), we have to build our own. Without these, you can't create model graphs, launch kernels, or copy tensors to and from the chip without a massive amount of host overhead. Unfortunately, this means we have to steal 2 tensix cores from the 14x10 grid; we pick the core at the bottom-right and the one directly above it. The bottom-most core is the DMA engine, and the one above is the CP (Command Processor). Every other core on the grid is a "worker" core that can run kernels.
+Since blackhole has no DMA engine or Command Queue (think MES, CP, and associated hardware on AMD GPUs), we have to build our own. Without these, you can't create model graphs, launch kernels, or copy tensors to and from the chip without a massive amount of host overhead. Unfortunately, this means we have to steal 2 tensix cores from the grid (14x10 on a full p150a, 12x10 on 120-core cards); we pick the core at the bottom-right and the one directly above it. The bottom-most core is the DMA engine, and the one above is the CP (Command Processor). Every other core on the grid is a "worker" core that can run kernels.
 
 ## workers + kernels
 
 Every worker runs "firmware" that polls its L1 for a launch word and then jumps to the kernel (also in its L1). When the kernel finishes executing, it jumps back to the firmware and starts polling again for the next kernel launch. A few reasons for this: 
 
-- you need to reset configuration state, counters, semaphores, etc between kernel runs so that one kernel's state doesn't affect the results of the next kernel. It's really hard to solve for this in software, and this cost is mostly hidden by the time it takes for the next launch command to show up.
-- you also need a quick way to start a kernel on a core; there are registers on blackhole to do this (you can soft reset brisc and then have brisc bring up all the other cores, but this takes significantly more time. we do this only on initial boot).
+- you need to reset configuration state, counters, semaphores, etc between kernel runs so that one kernel's state doesn't affect the results of the next kernel. Tracking and undoing only what each kernel dirtied is really hard, and resetting everything in firmware is mostly hidden by the time it takes for the next launch command to show up.
+- you also need a quick way to start a kernel on a core; the hardware way (soft-resetting brisc and having it bring up all the other cores) takes significantly more time, so we only do that on initial boot.
 - this allows double-buffering of kernel uploads and megakernels later
 
-Every worker's L1 has the same fixed layout. The first 2.25 KiB belong to the firmware and the CP, then come the two kernel code slots, and everything after that is free for a kernel to write to and clobber.
+Every worker's L1 has the same fixed layout. The first 2.25 KiB belong to the firmware and the CP, then come the two kernel code slots and a 4 KiB control region, and everything after that is free for a kernel to write to and clobber.
 
 | address | size | what |
 |---|---|---|
@@ -35,9 +35,9 @@ The dispatch slots are double-buffered too: the CP fills the next slot while the
 
 > this repo does not implement megakernels (yet!)
 
-## cq + dma cores
+## cp + dma cores
 
-These are basically a loop and switch statement that execute NoC transactions to write data to all the cores' L1. This is modelled heavily off of HCQ2, tinygrad's hardware-agnostic queue. There are two independent queues, compute and copy, which can overlap (this is needed if you run an inference engine). These two cores are the only cores that ever read or write to our pinned memory through the NoC.  
+These are basically a loop and switch statement that execute NoC transactions. This is modeled closely on HCQ2, tinygrad's hardware-agnostic queue. There are two independent queues, compute and copy, which can overlap (this is needed if you run an inference engine). These two cores are the only cores that ever read or write to our pinned memory through the NoC.  
 
 > all accesses must be 64-byte aligned. this caused me a lot of issues early on.
 
@@ -61,31 +61,29 @@ Compute queue packets:
   - uploads the kernel to every core it runs on
   - hits GO! and starts execution. 
 - SIGNAL waits for in-flight kernels to finish (drain), then writes a u64 value to an address. The host and the other queue watch these values to know when work is done.
-- WAIT polls a u64 at an NoC address until >= or == a value
-- TIMESTAMP for profiling and kernel times (uses the wall clock register on the CQ)
+- WAIT polls a u64 at a NoC address until >= or == a value
+- TIMESTAMP for profiling and kernel times (uses the wall clock register on the CP)
 - PROFILE_SET for where the CP should write per-kernel timing records (wall clock when it prepared the launch, and when it hit GO) (this should not be in the queue, note to remove later)
 
-> signal and wait overlap mostly for multi-device graphs. need to figure out a better solution for this. 
+A graph is just a list of hcq2 commands! You can trace a model graph, record all the HCQ2 packets it builds, save those packets in host sysmem, and then point the CP core at it with one ring entry + doorbell. That allows you to run an entire model forward/backward pass in one command. 
 
-A graph is just a list of hcq2 commands! You can trace a model graph, record all the HCQ2 packets it builds, save those packets in host sysmem, and then point the CQ core at it with one ring entry + doorbell. That allows you to run an entire model forward/backward pass in one command. 
+There is some hidden complexity here, regarding the way kernels are uploaded to each core. A core can only execute what's in its L1 memory. Unlike a GPU, it cannot execute from dram. This means every time you have to run a kernel on a core, you have to upload the kernel (all 5 cores' code) to every worker core it runs on, which takes time. Across Inkling's 47 kernels (our inference engine in `engine/`), the median is ~12 KiB and the biggest is 36 KiB; a decode step launches 403 kernels (16-17 unique, ~186 KiB of code). This overhead across tens of thousands of launches noticeably slows execution. To solve this issue, we "double-buffer" kernel uploads. 
 
-There is some hidden complexity here, regarding the way kernels are uploaded to each core. A core can only execute what's in its L1 memory. Unlike a GPU, it cannot execute from dram. This means every time you have to run a kernel on a core, you have to upload the kernel (all 5 cores' code) to every worker core it runs on, which takes time. Across Inkling's 47 kernels, the median is ~12 KiB and the biggest is 36 KiB; a decode step launches 403 kernels (16-17 unique, ~186 KiB of code). This overhead across tens of thousands of launches noticeably slows execution. To solve this issue, we "double-buffer" kernel uploads. 
-
-All unique kernels in your graph are uploaded to the CP's L1 before graph execution, and we reserve two kernel slots in every worker's L1. When the Nth kernel is running, we can prefetch the n+1th kernel's code and multicast it to every core's 2nd kernel slot. Then, when the nth kernel jumps back to firmware, firmware can jump into the n+1th kernel. The n+2th kernel then goes back into the first slot, and so on. 
+All unique kernels in your graph are uploaded to the CP's L1 before graph execution, and we reserve two kernel slots in every worker's L1. When kernel N is running, we can prefetch kernel N+1's code and multicast it to every core's 2nd kernel slot. Then, when kernel N jumps back to firmware, firmware can jump into kernel N+1. Kernel N+2 then goes back into the first slot, and so on. 
 
 > a NoC multicast is one core writing to many other cores, specified by a rectangle. The exact same bytes are written to each core. 
 
-The host patches runtime args (in pinned memory, every time a graph is replayed), and the CQ copies them into each core's dispatch slot before the kernel runs. Args are the same for every core and take up a small amount of L1; if you had different runtime arguments per core, you would have to unicast (one-to-one NoC write) to 138 cores serially, which would wreck ms/token. So some cores will get runtime args they never use. Every kernel can read its runtime args during execution; they are copied in before the kernel runs. `EXEC` handles this.
+The host patches runtime args (in pinned memory, every time a graph is replayed), and the CP copies them into each core's dispatch slot before the kernel runs. Args are the same for every core and take up a small amount of L1; if you had different runtime arguments per core, you would have to unicast (one-to-one NoC write) to 138 cores serially, which would wreck ms/token. So some cores will get runtime args they never use. `EXEC` handles this.
 
 **note:** not every kernel runs on every core. the host does multicast rectangle generation (up to 6 rectangles, packed into the EXEC) to figure out the smallest number of multicasts to cover the coreset that the kernel requires. We assign cores column-major.
 
-## dma core
+### dma core
 **copy queue packets:**
 - COPY (address and nbytes to copy. goes in both directions)
 - WAIT (same as above)
 - SIGNAL (same)
 
-This core just copies tensors from host to blackhole's DRAM and back.
+BRISC and NCRISC split each copy across both NoCs, copying tensors between host sysmem and blackhole's DRAM (or DRAM to DRAM).
 
 ## tinybh / the library
 
