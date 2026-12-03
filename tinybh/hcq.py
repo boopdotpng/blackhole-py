@@ -85,10 +85,6 @@ class ComputeQueue:
     self._emit(fw.PKT_NOP)
     return self
 
-  def exec_barrier(self) -> ComputeQueue:
-    self._emit(fw.PKT_EXEC_BARRIER, 0)
-    return self
-
   def wait(self, signal_addr: int, value: int, *, eq: bool = False) -> ComputeQueue:
     self._emit(fw.PKT_WAIT, int(eq), signal_addr & 0xFFFFFFFF, signal_addr >> 32,
                value & 0xFFFFFFFF, value >> 32)
@@ -99,11 +95,6 @@ class ComputeQueue:
     off = self._emit(fw.PKT_SIGNAL, flags, signal_addr & 0xFFFFFFFF, signal_addr >> 32,
                      value & 0xFFFFFFFF, value >> 32)
     if not intermediate: self.last_signal_off = off
-    return self
-
-  def timestamp(self, signal_addr: int) -> ComputeQueue:
-    """Emit PKT_TIMESTAMP; CP writes 64-bit WALL_CLOCK to `signal_addr + 8` after draining in-flight work."""
-    self._emit(fw.PKT_TIMESTAMP, 0, signal_addr & 0xFFFFFFFF, signal_addr >> 32)
     return self
 
   def profile_set(self, ts_addr: int) -> ComputeQueue:

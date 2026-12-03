@@ -544,17 +544,6 @@ class Kernel:
   def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
     return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
 
-  # Convenience aliases
-  def vadd(self, d, a, b, n=None): return self.vbin(VecBin.ADD, d, a, b, n)
-  def vsub(self, d, a, b, n=None): return self.vbin(VecBin.SUB, d, a, b, n)
-  def vmul(self, d, a, b, n=None): return self.vbin(VecBin.MUL, d, a, b, n)
-  def vmax(self, d, a, b, n=None): return self.vbin(VecBin.MAX, d, a, b, n)
-  def vmin(self, d, a, b, n=None): return self.vbin(VecBin.MIN, d, a, b, n)
-  def vexp(self, d, a, n=None): return self.vunary(VecUnary.EXP, d, a, n)
-  def vrcp(self, d, a, n=None): return self.vunary(VecUnary.RCP, d, a, n)
-  def vrsqrt(self, d, a, n=None): return self.vunary(VecUnary.RSQRT, d, a, n)
-  def vneg(self, d, a, n=None): return self.vunary(VecUnary.NEG, d, a, n)
-
   def dump(self) -> str: return f"kernel {self.name} grid={self.grid}\n" + format_ops(self.body, 2)
 
 def format_ops(ops: list, indent: int = 0) -> str:

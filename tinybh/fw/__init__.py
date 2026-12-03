@@ -66,10 +66,6 @@ def eth_image() -> bytes:
   """Resident ERISC1 transparent NoC-over-Ethernet packet bridge."""
   return compile(["eth.c"], ETH_CODE_BASE, ETH_CODE_SIZE, ("-flto", "-Wl,--relax"))
 
-def compile_kernel(srcs: list, role: str, flags: tuple[str, ...] = ()) -> bytes:
-  """Compile a position-independent C kernel for `role`; its `.entry` must end by jumping to `_end`, where RET_STUB goes."""
-  return compile(srcs, 0, L1_SIZE, ("-mcmodel=medany", f"-DROLE={ROLES.index(role)}", *flags), ld="kernel.ld")
-
 def pack_kernel(images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[bytes, int]:
   """Pack per-role code + RET_STUB behind a 64-byte header (role offsets[5] + ctrl_bytes); returns (blob, prog_key)."""
   if ctrl_bytes < 0 or ctrl_bytes % 4: raise ValueError(f"ctrl_bytes ({ctrl_bytes}) must be a non-negative multiple of 4")

@@ -18,10 +18,6 @@ def eth_core(ch: int) -> tuple[int, int]:
   if not 0 <= ch < len(ETH_X): raise ValueError(f"invalid Ethernet channel {ch}")
   return (ETH_X[ch], 1)
 
-def eth_noc_coord(ch: int) -> int:
-  x, y = eth_core(ch)
-  return (y << 6) | x
-
 def _asic_id_sysfs(index: int) -> int | None:
   p = Path(f"/sys/class/tenstorrent/tenstorrent!{index}/tt_asic_id")
   try: return int(p.read_text().strip(), 16)
@@ -164,7 +160,6 @@ class Link:
       d._cp_window[fw.CP_ETH_COORD // 4] = coords[0]
       d.rank = rank
       d.num_devices = len(self.devs)
-      d.eth_links = tuple(coords)
       d.link = self
 
   def status(self, rank: int, link_idx: int = 0) -> dict[str, int]:
@@ -189,7 +184,7 @@ class Link:
           hdr = struct.pack("<3I", 0, 1, 0)
           for rect in d.worker_rects: d.card.write(rect, fw.DEVICE_ID, hdr)
         except (OSError, TimeoutError): pass
-        d.rank, d.num_devices, d.eth_links, d.link = 0, 1, (), None
+        d.rank, d.num_devices, d.link = 0, 1, None
     for e0, e1 in self._e1:
       e0.stop()
       e1.stop()

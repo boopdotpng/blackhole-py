@@ -15,9 +15,6 @@ class BlockPool:
   @property
   def free(self) -> int: return sum(self.lens.values())
 
-  @property
-  def largest(self) -> int: return max(self.lens.values(), default=0)
-
   def alloc(self, n: int) -> int | None:
     """Start of a run of n blocks (best fit, lowest address on ties), or None."""
     best = None

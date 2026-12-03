@@ -310,5 +310,4 @@ def decode(w:int) -> Tensix | None:
   return int.__new__(cls, w)
 
 def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF  # as stored in a TRISC instruction stream
-def outline(w:int) -> int: return (w >> 2 | w << 30) & 0xFFFFFFFF
 

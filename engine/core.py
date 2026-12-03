@@ -223,7 +223,6 @@ class Engine:
     self.t_report, self.win = now, collections.Counter()
     if not w["wall"]: return
     self.stats["device_busy_s"] += w["device"]
-    self.last_util = w["device"] / w["wall"]
     self.last_device = w["wait"] / w["wall"]
     self.log(f"device {100 * w['wait'] / w['wall']:.0f}% busy over {w['wall']:.1f}s (steps {100 * w['device'] / w['wall']:.0f}%) | decode {w['gen'] / dt:.0f} tok/s, "
              f"batch {w['rows'] / max(w['steps'], 1):.1f} ({1000 * w['dec_s'] / max(w['steps'], 1):.0f} ms/step) | "

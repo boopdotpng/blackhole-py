@@ -404,7 +404,6 @@ class Device:
 
   def __init__(self, index: int = 0):
     self.index, self.rank, self.num_devices = index, 0, 1
-    self.eth_links: tuple[int, ...] = ()
     self.link: Any = None
     self.card, self.booted, self.closed = open_card(index), False, False
     self._launch_layouts: dict[Any, tuple[list[Core], list[CoreRect]]] = {}
@@ -506,9 +505,6 @@ class Device:
     return Profiler(self)
 
   # ---- Low-level runtime ----
-
-  def read_l1(self, core: int | Core, addr: int, size: int) -> bytes:
-    return self.card.read(self.workers[core] if isinstance(core, int) else core, addr, size)
 
   def worker_grid(self, gcols: int, grows: int) -> list[Core]:
     if not (1 <= gcols <= self.cols - 1 and 1 <= grows <= 10): raise ValueError("invalid worker grid")

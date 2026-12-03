@@ -58,9 +58,6 @@ class Blob:
   next: int | None = None              # tails: the greedy token after this prefix, when known (prompt ends)
   used: float = field(default_factory=time.monotonic)
 
-  @property
-  def on_host(self) -> bool: return self.pages is not None and (self.ready is None or self.ready.done)
-
 
 @dataclass(eq=False)
 class Snapshot:
