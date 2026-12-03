@@ -1,5 +1,5 @@
 """Single-stream compiler for Tenstorrent Blackhole (1 Python IR -> 5 RV32IM + Tensix binaries)."""
-import struct
+import inspect, struct
 from typing import Any
 from .. import fw
 from ..helpers import debug
@@ -9,7 +9,7 @@ from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.SyncAdd, ir.L1Copy, ir.L1Zero)) else ()
+  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.SyncAdd, ir.L1Copy)) else ()
 
 def _leaves(ops):
   for op in ops:
@@ -36,7 +36,6 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
       elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
       elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
       elif isinstance(op, ir.L1Copy): noc.emit_l1_copy(a, op, lay)
-      elif isinstance(op, ir.L1Zero): noc.emit_l1_zero(a, op, lay)
       else: raise NotImplementedError(f"{role} cannot emit {op}")
     images[role] = rv.emit_role(
       ops, lay, _noc_lower,
@@ -51,7 +50,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
     upk = tensix.UnpackEmitter(lay)
     images["trisc0"] = rv.emit_role(sp.streams["trisc0"], lay, upk.emit, mmio_base=fw.INSTRN_BUF,
                                     clobbers=lambda op: (rv.RA,) if isinstance(op, ir.Load) else (),
-                                    on_cf=upk.st.invalidate, on_loop=upk.hoist_loop, role="trisc0")
+                                    flow=upk, role="trisc0")
 
   # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
   if sp.streams["trisc1"]:
@@ -104,7 +103,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
         fpu.emit(a, op)
     uses_exp = any(isinstance(op, ir.VUnary) and op.op is ir.VecUnary.EXP for op in _leaves(sp.streams["trisc1"]))
     images["trisc1"] = rv.emit_role(sp.streams["trisc1"], lay, _t1_op, lower_seq=_t1_seq, mmio_base=fw.INSTRN_BUF,
-                                    prologue=ve.init_exp if uses_exp else None, on_cf=fpu.st.invalidate, on_loop=fpu.hoist_loop, role="trisc1")
+                                    prologue=ve.init_exp if uses_exp else None, flow=fpu, role="trisc1")
 
   # TRISC2 (Packer)
   if sp.streams["trisc2"]:
@@ -113,7 +112,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
     if len(counts) == 1: pk.fixed_mop = counts.pop()
     images["trisc2"] = rv.emit_role(sp.streams["trisc2"], lay, pk.emit, prologue=pk.init_mop, mmio_base=fw.INSTRN_BUF,
                                     clobbers=lambda op: (rv.RA,) if isinstance(op, ir.Store) else (),
-                                    on_cf=pk.st.invalidate, on_loop=pk.hoist_loop, role="trisc2")
+                                    flow=pk, role="trisc2")
 
   return images, lay, sp
 
@@ -184,9 +183,45 @@ class Program:
     sizes = " ".join(f"{r} {len(self.images[r])}" for r in ir.ROLES if r in self.images)
     return f"<Program {self.name} {self.nbytes} B code ({sizes}), {self.args_bytes} B args>"
 
+class TracedKernel:
+  """`@bh.kernel`: `fn(k, *runtime, **consts)`. Parameters before `*` are runtime (a Buffer becomes a param, an int a u32
+  arg); keyword-only ones are compile-time constants. Each new (grid, tile_rows, Buffer dtypes/shapes, constants) traces
+  and compiles once."""
+  def __init__(self, fn, grid: tuple[int, ...] | None, tile_rows: int):
+    self.fn, self.grid, self.tile_rows, self.cache = fn, grid, tile_rows, {}
+    self.sig = inspect.signature(fn)
+    self.runtime = [p.name for p in list(self.sig.parameters.values())[1:] if p.kind is not p.KEYWORD_ONLY]
+
+  def _bind(self, args, kw) -> tuple[dict[str, Any], dict[str, Any]]:
+    ba = self.sig.bind(None, *args, **kw)
+    ba.apply_defaults()
+    vals = dict(list(ba.arguments.items())[1:])
+    return {n: vals.pop(n) for n in self.runtime}, vals
+
+  def trace(self, *args, grid=None, tile_rows=None, **kw) -> Kernel:
+    rt, consts = self._bind(args, kw)
+    grid, rows = self.grid if grid is None else grid, self.tile_rows if tile_rows is None else tile_rows
+    key = (grid, rows, tuple(v if isinstance(v, int) else (v.host, v.dtype, tuple(v.shape)) for v in rt.values()),
+           tuple(consts.items()))
+    if (k := self.cache.get(key)) is None:
+      k = self.cache[key] = Kernel(self.fn.__name__, grid, tile_rows=rows)
+      vals = [k.arg_u32(n) if isinstance(v, int) else k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype, v.shape)
+              for n, v in rt.items()]
+      self.fn(k, *vals, **consts)
+    return k
+
+  def __call__(self, *args, dev=None, tag: str | None = None, profile: bool = False, grid=None, tile_rows=None, **kw):
+    from ..device import launch
+    rt, _ = self._bind(args, kw)
+    return launch(self.trace(*args, grid=grid, tile_rows=tile_rows, **kw).compile(), (), rt, dev=dev, tag=tag, profile=profile)
+
+def kernel(fn=None, *, grid: tuple[int, ...] | None = (14, 10), tile_rows: int = 32):
+  """Decorator (`@bh.kernel` or `@bh.kernel(grid=..., tile_rows=...)`); see TracedKernel."""
+  return TracedKernel(fn, grid, tile_rows) if fn is not None else (lambda f: TracedKernel(f, grid, tile_rows))
+
 def _uses_noc(ops: list) -> bool:
   return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or
              (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
 
-__all__ = ["Kernel", "Program", "Rect", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
+__all__ = ["Kernel", "Program", "TracedKernel", "kernel", "Rect", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
            "split_kernel", "tensix"]

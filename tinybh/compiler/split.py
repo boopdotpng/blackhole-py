@@ -285,7 +285,7 @@ def _op_role(op) -> ir.Role | None:
   if isinstance(op, (ir.DmaMcast, ir.DmaPut)): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.SyncSet): return op.role
   if isinstance(op, ir.SyncAdd): return "ncrisc" if op.remote is not None and op.noc == 1 else "brisc"
-  if isinstance(op, (ir.SSt, ir.L1Copy, ir.L1Zero)): return op.role
+  if isinstance(op, (ir.SSt, ir.L1Copy)): return op.role
   if isinstance(op, ir.CbOp): return op.role
   if isinstance(op, ir.Load): return "trisc0"
   if isinstance(op, FPU_OPS + SFPU_OPS + (ir.StallOp, ir.SemOp)): return "trisc1"
@@ -374,9 +374,8 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
   if isinstance(op, ir.SSt): return ({op.role}, set()) if op.buf.name == buf_name else (set(), set())
   if isinstance(op, ir.L1Copy):
     w = {op.role} if op.dst.name == buf_name else set()
-    r = {op.role} if op.src.name == buf_name else set()
+    r = {op.role} if op.src is not None and op.src.name == buf_name else set()
     return w, r
-  if isinstance(op, ir.L1Zero): return ({op.role}, set()) if op.dst.name == buf_name else (set(), set())
   if isinstance(op, ir.Store): return ({"trisc2"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWr): return (set(), {"ncrisc" if op.noc == 1 else "brisc"}) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaPut): return (set(), {"brisc" if op.noc == 0 else "ncrisc"}) if op.l1_src.name == buf_name else (set(), set())
@@ -528,7 +527,7 @@ def _check_raw(ops: list) -> None:
   # Ops whose core is fixed by what they are (unpack, math, pack, a NoC) must be written in that core's block.
   for raw in _deep_raw(ops):
     for o in _deep(raw.body):
-      if isinstance(o, (ir.SyncSet, ir.SSt, ir.L1Copy, ir.L1Zero, ir.CbOp, ir.Wait, ir.SemOp, ir.StallOp, ir.BankOp)): continue   # any core
+      if isinstance(o, (ir.SyncSet, ir.SSt, ir.L1Copy, ir.CbOp, ir.Wait, ir.SemOp, ir.StallOp, ir.BankOp)): continue   # any core
       if (r := _op_role(o)) is not None and r != raw.role:
         raise ValueError(f"{type(o).__name__} runs on {r} but is written in `with k.core({raw.role!r})`"
                          + (" (mvmul's a=/b= shortcut emits the loads: write them in the trisc0 block)" if isinstance(o, ir.Load) else ""))

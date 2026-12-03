@@ -1,6 +1,6 @@
 """Minimal RV32IM + inline Tensix emitter with linear-scan scalar register allocation and label patching."""
 from __future__ import annotations
-import struct
+import bisect, dataclasses, struct
 from collections.abc import Callable
 from .. import fw
 from . import ir, isa
@@ -11,6 +11,7 @@ from .split import Layout
 ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
 ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (the firmware keeps nothing in registers across a kernel)
 
+_FENCE = int(isa.fence()) & 0xFFFFFFFF
 _INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: isa.blt, isa.bltu: isa.bgeu, isa.bgeu: isa.bltu}
 
 CORE_ADDR = {
@@ -116,16 +117,22 @@ class RvAsm:
     self.words: list[int] = []
     self.labels: dict[str, int] = {}
     self.fixups: list[tuple[int, str, Callable[[int], int]]] = []
+    self.relax: list[tuple[int, str, Callable, int, int]] = []   # j_cond sites: 1 word if in branch range, else 2
     self.helpers: dict[str, Callable[[RvAsm], None]] = {}
     self.regs = regs or {}
     self.spill = spill or {}
     self.gp_l1, self.gp_mmio = gp_l1, gp_mmio
     self._lid = 0
+    self._last_label = -1
 
   def new_label(self, prefix: str = "L") -> str: self._lid += 1; return f"{prefix}_{self._lid}"
-  def emit(self, w: int): self.words.append(int(w) & 0xFFFFFFFF)
+  def emit(self, w: int):
+    w = int(w) & 0xFFFFFFFF
+    # fence; fence -> fence (unless a label sits between them: a jump may land on the second)
+    if w == _FENCE and self.words and self.words[-1] == _FENCE and self._last_label != len(self.words): return
+    self.words.append(w)
   def tt(self, w: int): self.words.append(isa.inline(int(w)))
-  def label(self, name: str): self.labels[name] = len(self.words)
+  def label(self, name: str): self.labels[name] = self._last_label = len(self.words)
   def j(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=0, imm=off))); self.words.append(0)
   def call(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=RA, imm=off))); self.words.append(0)
   def ret(self): self.emit(isa.jalr(rd=ZERO, rs1=RA, imm=0))
@@ -135,8 +142,8 @@ class RvAsm:
   def branch(self, fn, rs1: int, rs2: int, target: str):
     self.fixups.append((len(self.words), target, lambda off, f=fn, a=rs1, b=rs2: f(rs1=a, rs2=b, imm=off))); self.words.append(0)
   def j_cond(self, fn, rs1: int, rs2: int, target: str):
-    self.emit(_INV_BRANCH[fn](rs1=rs1, rs2=rs2, imm=8))
-    self.j(target)
+    """Branch to target if fn(rs1, rs2); any distance (finish() shrinks it to one branch when in range)."""
+    self.relax.append((len(self.words), target, fn, rs1, rs2)); self.words += [0, 0]
 
   def li(self, rd: int, val: int):
     val &= 0xFFFFFFFF
@@ -189,10 +196,38 @@ class RvAsm:
     return tmp
 
   def finish(self) -> bytes:
-    for idx, target, make in self.fixups:
-      off = (self.labels[target] - idx) * 4
-      self.words[idx] = int(make(off)) & 0xFFFFFFFF
-    return struct.pack(f"<{len(self.words)}I", *self.words)
+    far: set[int] = set()   # relax sites that need the inverted-branch + jal pair
+    while True:
+      gone = [i + 1 for i, *_ in self.relax if i not in far]   # second word of each short site is dropped
+      pos = lambda i: i - bisect.bisect_left(gone, i)
+      grow = {i for i, t, *_ in self.relax if i not in far and not -4096 <= (pos(self.labels[t]) - pos(i)) * 4 < 4096}
+      if not grow: break
+      far |= grow
+    words = self.words[:]
+    for idx, target, make in self.fixups: words[idx] = int(make((pos(self.labels[target]) - pos(idx)) * 4)) & 0xFFFFFFFF
+    for idx, target, fn, rs1, rs2 in self.relax:
+      if idx in far: words[idx], words[idx + 1] = _INV_BRANCH[fn](rs1=rs1, rs2=rs2, imm=8), isa.jal(rd=0, imm=(pos(self.labels[target]) - pos(idx) - 1) * 4)
+      else: words[idx] = fn(rs1=rs1, rs2=rs2, imm=(pos(self.labels[target]) - pos(idx)) * 4)
+    self.label_pos = {n: pos(i) for n, i in self.labels.items()}
+    keep = set(gone)
+    words = [w & 0xFFFFFFFF for i, w in enumerate(words) if i not in keep]
+    return struct.pack(f"<{len(words)}I", *words)
+
+# compare -> (branch taken when the compare is FALSE, swap operands)
+_SKIP_IF = {"eq": (isa.bne, False), "ne": (isa.beq, False), "lt": (isa.bge, False), "ge": (isa.blt, False),
+            "gt": (isa.bge, True), "le": (isa.blt, True)}
+
+def _use_counts(ops: list) -> dict[int, int]:
+  cnt: dict[int, int] = {}
+  def visit(v):
+    if isinstance(v, ir.SVal): cnt[v.id] = cnt.get(v.id, 0) + 1
+    elif isinstance(v, (list, tuple)):
+      for x in v: visit(x)
+    elif dataclasses.is_dataclass(v) and not isinstance(v, type) and not isinstance(v, (ir.L1Buf, ir.DstBuf, ir.SFlag, ir.Param)):
+      for f in dataclasses.fields(v):
+        if f.name not in ("dst", "iv"): visit(getattr(v, f.name))
+  visit(ops)
+  return cnt
 
 def _collect_nonneg(ops: list) -> set[int]:
   mutated: set[int] = set()
@@ -222,24 +257,26 @@ def _collect_nonneg(ops: list) -> set[int]:
   scan(ops)
   return nn
 
+def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, role: ir.Role | None = None) -> int:
+  """rd = address of `buf + off`; for a ring buffer (depth > 1) in the current slot: the producer's slot when `role` is
+  None, else that consumer's. Clobbers T1, T2 (and T0 unless rd is T0)."""
+  a.addr_reg(layout.l1_addr[buf.name], off, rd)
+  if buf.depth > 1 and buf.name in layout.cb_addr:
+    tmp = T2 if rd == T0 else T0
+    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if role is None else layout.cb_cons_offset(buf.name, role)), tmp)
+    if buf.depth & (buf.depth - 1) == 0: a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
+    else: a.li(T2, buf.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
+    stride = (buf.nbytes + 63) & ~63
+    if stride & (stride - 1) == 0: a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
+    else: a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    a.emit(isa.add(rd=rd, rs1=rd, rs2=T1))
+  return rd
+
 def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool,
                     role: ir.Role | None = None) -> tuple[int, int]:
-  if buf.depth > 1 and buf.name in layout.cb_addr:
-    a.addr_reg(layout.l1_addr[buf.name], off, T0)
-    a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if is_prod else layout.cb_cons_offset(buf.name, role)), T2)
-    if buf.depth & (buf.depth - 1) == 0:
-      a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
-    else:
-      a.li(T2, buf.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
-    stride = (buf.nbytes + 63) & ~63
-    if stride & (stride - 1) == 0:
-      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
-    else:
-      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
-    a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
-    return T0, 0
-  if isinstance(off, int): return a.base_off(layout.l1_addr[buf.name] + off, T0)
-  return a.addr_reg(layout.l1_addr[buf.name], off, T0), 0
+  if isinstance(off, int) and not (buf.depth > 1 and buf.name in layout.cb_addr):
+    return a.base_off(layout.l1_addr[buf.name] + off, T0)
+  return l1_ptr(a, layout, buf, off, T0, None if is_prod else role), 0
 
 def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None] | None = None, *,
               prologue: Callable[[RvAsm], None] | None = None,
@@ -247,8 +284,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
               clobbers: Callable[[object], tuple[int, ...]] | None = None,
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
-              on_cf: Callable[[], None] | None = None,
-              on_loop: Callable[[RvAsm, ir.Loop], None] | None = None,
+              flow=None,
               role: ir.Role | None = None) -> bytes:
   if not ops: return b""
   regs, spill = alloc_scalars(ops, alloc_regs, clobbers)
@@ -267,10 +303,14 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
     a.gp_mmio = mmio_base
   if prologue is not None: prologue(a)
 
+  uses = _use_counts(ops)
+  fused = None   # (branch, rs1, rs2) that skips the next If's then-body, set by a fused compare
+
   def walk(seq: list):
+    nonlocal fused
     i, n = 0, len(seq)
     while i < n:
-      if lower_seq is not None and (consumed := lower_seq(a, seq, i)):
+      if lower_seq is not None and fused is None and (consumed := lower_seq(a, seq, i)):
         i += consumed
         continue
       op = seq[i]; i += 1
@@ -293,6 +333,11 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         rd = a.dst_reg(op.dst.id, T2)
         a.emit(isa.lw(rd=rd, rs1=ZERO, imm=CORE_ADDR[op.field]))
         a.commit_dst(op.dst.id, rd)
+      elif isinstance(op, ir.SBin) and op.op in _SKIP_IF and i < n and isinstance(seq[i], ir.If) and seq[i].cond is op.dst \
+          and uses[op.dst.id] == 1:
+        fn, swap = _SKIP_IF[op.op]
+        x, y = (op.b, op.a) if swap else (op.a, op.b)
+        fused = (fn, a.reg(x, T0), a.reg(y, T1))
       elif isinstance(op, ir.SBin):
         rd = a.dst_reg(op.dst.id, T2)
         _emit_sbin(a, op, rd, nonneg)
@@ -308,8 +353,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         v = a.reg(op.val, T1)
         a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=b, rs2=v, imm=imm))
       elif isinstance(op, ir.Loop):
-        if on_loop is not None: on_loop(a, op)
-        elif on_cf is not None: on_cf()
+        if flow is not None: flow.hoist_loop(a, op)   # emits loop-invariant config, then st.loop_enter()
         iv_d = a.dst_reg(op.iv.id, T1)
         if isinstance(op.start, int): a.li(iv_d, op.start)
         else:
@@ -317,33 +361,38 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
           if rs != iv_d: a.emit(isa.addi(rd=iv_d, rs1=rs, imm=0))
         a.commit_dst(op.iv.id, iv_d)
         l_top, l_end = a.new_label("loop"), a.new_label("lend")
+        lo, hi = (op.start, op.end) if op.step > 0 else (op.end, op.start)
+        if not (isinstance(lo, int) and isinstance(hi, int) and lo < hi):   # trip count may be 0: guard once
+          a.j_cond(isa.bge, *((a.reg(op.iv, T1), a.reg(op.end, T0)) if op.step > 0 else (a.reg(op.end, T0), a.reg(op.iv, T1))), l_end)
         a.label(l_top)
-        iv = a.reg(op.iv, T1)
-        end_r = a.reg(op.end, T0)
-        if op.step > 0: a.j_cond(isa.bge, iv, end_r, l_end)
-        else: a.j_cond(isa.bge, end_r, iv, l_end)
         walk(op.body)
+        if flow is not None: flow.st.loop_back(a)
         iv = a.reg(op.iv, T1)
         if -2048 <= op.step < 2048: a.emit(isa.addi(rd=iv, rs1=iv, imm=op.step))
         else: a.li(T0, op.step); a.emit(isa.add(rd=iv, rs1=iv, rs2=T0))
         a.commit_dst(op.iv.id, iv)
-        a.j(l_top)
+        end_r = a.reg(op.end, T0)
+        a.j_cond(isa.blt, *((iv, end_r) if op.step > 0 else (end_r, iv)), l_top)
         a.label(l_end)
-        if on_cf is not None: on_cf()
+        if flow is not None: flow.st.loop_exit()
       elif isinstance(op, ir.If):
-        if on_cf is not None: on_cf()
+        if not op.cond.mut and not op.else_body:   # merge `if c: A` `if c: B` -> `if c: A; B` (c is immutable)
+          while i < n and isinstance(seq[i], ir.If) and seq[i].cond is op.cond and not seq[i].else_body:
+            op = ir.If(op.cond, op.then_body + seq[i].then_body); i += 1
+        if flow is not None: flow.st.if_enter()
         l_else, l_end = a.new_label("else"), a.new_label("endif")
-        a.j_cond(isa.beq, a.reg(op.cond, T0), ZERO, l_else if op.else_body else l_end)
+        a.j_cond(*(fused or (isa.beq, a.reg(op.cond, T0), ZERO)), l_else if op.else_body else l_end)
+        fused = None
         walk(op.then_body)
         if op.else_body:
           a.j(l_end)
           a.label(l_else)
-          if on_cf is not None: on_cf()
+          if flow is not None: flow.st.else_enter()
           walk(op.else_body)
         a.label(l_end)
-        if on_cf is not None: on_cf()
+        if flow is not None: flow.st.if_exit()
       elif isinstance(op, ir.SyncSet):
-        r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)
+        r = sf_addr(a, layout, op.flag, op.idx, T0, T1)
         v = a.reg(op.val, T1)
         a.emit(isa.fence())
         a.emit(isa.sw(rs1=r, rs2=v, imm=0))
@@ -370,11 +419,12 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
     a.label(l_ret)
   return a.finish()
 
-def _sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, tmp: int) -> int:
+def sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, tmp: int) -> int:
+  """rd = address of flag[idx] (16 B apart); clobbers tmp."""
   base = layout.sf_addr[flag.name]
   if isinstance(idx, int): a.li(rd, base + idx * 16)
   else:
-    a.emit(isa.slli(rd=rd, rs1=a.reg(idx, tmp), shamt=4))
+    a.emit(isa.slli(rd=rd, rs1=a.reg(idx, rd), shamt=4))
     a.li(tmp, base); a.emit(isa.add(rd=rd, rs1=rd, rs2=tmp))
   return rd
 
@@ -412,12 +462,12 @@ def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
   else: raise ValueError(f"unknown scalar op {kind}")
 
 def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
-  r = _sf_addr(a, layout, op.flag, op.idx, T0, T1)
+  r = sf_addr(a, layout, op.flag, op.idx, T0, T1)
+  v = a.reg(op.val, T2)   # loop-invariant: load once, not per spin
   l_spin = a.new_label("wait")
   a.label(l_spin)
   a.emit(isa.fence())
   a.emit(isa.lw(rd=T1, rs1=r, imm=0))
-  v = a.reg(op.val, T2)
   if op.mode is ir.WaitMode.EQ: a.branch(isa.bne, T1, v, l_spin)
   else: a.branch(isa.blt, T1, v, l_spin)
   a.emit(isa.fence())
@@ -435,9 +485,10 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
       a.emit(isa.fence())
       a.lw_abs(T1, addr, T0)             # prod
       a.lw_abs(T2, addr + coff, T0)      # cons[i]
+      if op.buf.depth == 1: a.branch(isa.bne, T1, T2, l_spin); continue   # full while prod != cons
       a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
       a.li(T2, op.buf.depth)
-      a.branch(isa.bge, T1, T2, l_spin)
+      a.branch(isa.bge, T1, T2, l_spin)                                    # full while prod - cons >= depth
   elif op.kind == "push":
     a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)

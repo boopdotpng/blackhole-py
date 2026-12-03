@@ -136,10 +136,13 @@ class Rect:
   x0: SVal | int; y0: SVal | int; x1: SVal | int; y1: SVal | int
   def __repr__(self) -> str: return f"@({self.x0}..{self.x1},{self.y0}..{self.y1})"
 
+_COMMUTATIVE = {"add", "mul", "and", "or", "xor", "eq", "ne"}
+
 class SVal:
   """Virtual 32-bit scalar value; Python arithmetic emits scalar IR ops into the owning Kernel."""
-  __slots__ = ("_k", "id", "name")
-  def __init__(self, k: Kernel, sid: int, name: str = ""): self._k, self.id, self.name = k, sid, name or f"s{sid}"
+  __slots__ = ("_k", "id", "name", "mut")
+  def __init__(self, k: Kernel, sid: int, name: str = "", mut: bool = False):
+    self._k, self.id, self.name, self.mut = k, sid, name or f"s{sid}", mut
   def __repr__(self) -> str: return self.name
   def __hash__(self) -> int: return hash(self.id)
   def _bin(self, op: str, other: SVal | int) -> SVal: return self._k._sbin(op, self, other)
@@ -162,7 +165,9 @@ class SVal:
   def le(self, o): return self._bin("le", o)
   def gt(self, o): return self._bin("gt", o)
   def ge(self, o): return self._bin("ge", o)
-  def set(self, val: Scalar) -> SVal: self._k._emit(SMov(self, val)); return self
+  def set(self, val: Scalar) -> SVal:
+    if not self.mut: raise ValueError(f"{self.name} is not mutable; create it with k.var()")
+    self._k._emit(SMov(self, val)); return self
 
 Scalar = SVal | int
 VecSrc = DstBuf | float | int | SVal
@@ -196,9 +201,8 @@ class SLd: dst: SVal; buf: L1Buf; off: Scalar = 0; width: Literal[16, 32] = 32
 @dataclass(slots=True)
 class SSt: buf: L1Buf; off: Scalar; val: Scalar; width: Literal[16, 32] = 32; role: Role = "brisc"
 @dataclass(slots=True)
-class L1Copy: dst: L1Buf; dst_off: Scalar; src: L1Buf; src_off: Scalar; nbytes: int; stride: int = 0; count: int = 1; role: Role = "brisc"
-@dataclass(slots=True)
-class L1Zero: dst: L1Buf; dst_off: Scalar; nbytes: int; stride: int = 0; count: int = 1; role: Role = "brisc"
+class L1Copy:   # src None: zero fill
+  dst: L1Buf; dst_off: Scalar; src: L1Buf | None; src_off: Scalar; nbytes: int; stride: int = 0; count: int = 1; role: Role = "brisc"
 
 @dataclass(slots=True)
 class Loop: iv: SVal; start: Scalar; end: Scalar; step: int; body: list = field(default_factory=list)
@@ -298,6 +302,11 @@ class Kernel:
     self.dst_bufs: list[DstBuf] = []
     self.body: list = []
     self._stack: list[list] = [self.body]
+    # One entry per open scope: (CSE cache, node that owns the scope, barrier). Pure scalar ops are placed in the
+    # outermost scope where their operands exist (hoisted out of loops/ifs) and reused by any scope inside it.
+    self._scopes: list[tuple[dict, object, bool]] = [({}, None, False)]
+    self._sdepth: dict[int, int] = {}   # SVal id -> scope depth it is defined at
+    self._sdef: dict[int, tuple] = {}   # SVal id -> (op, a, b) of the SBin that made it
     self._next_s, self._next_arg = 0, 0
     self._next_l1, self._next_sf, self._next_dst = 0, 0, 0
     self._next_tid: dict[int, int] = {0: 4, 1: 4}   # TIDs 0..3 reserved for fw/sync_rd/sync_wr/mcast+atomic
@@ -315,9 +324,9 @@ class Kernel:
     if self._role is not None: raise ValueError(f"core({role!r}) nested inside core({self._role!r})")
     node = self._emit(Raw(Core(role).value))
     self._role = node.role
-    self._stack.append(node.body)
-    try: yield
-    finally: self._stack.pop(); self._role = None
+    try:
+      with self._scope(node.body, node, barrier=True): yield
+    finally: self._role = None
 
   def on_exit(self, fn):
     """Call fn() at the end of the kernel body (when it compiles), e.g. to drain a broadcast's flags."""
@@ -338,8 +347,14 @@ class Kernel:
   def _open(self):
     if self._program is not None: raise RuntimeError(f"kernel {self.name} is already compiled; build a new Kernel to change it")
   def _emit(self, op): self._open(); self._stack[-1].append(op); return op
+  @contextmanager
+  def _scope(self, body: list, node, barrier: bool = False, iv: SVal | None = None):
+    self._stack.append(body); self._scopes.append(({}, node, barrier))
+    if iv is not None: self._sdepth[iv.id] = len(self._stack) - 1
+    try: yield
+    finally: self._stack.pop(); self._scopes.pop()
   def _new_s(self, name: str = "") -> SVal:
-    s = SVal(self, self._next_s, name); self._next_s += 1; return s
+    s = SVal(self, self._next_s, name); self._sdepth[s.id] = len(self._stack) - 1; self._next_s += 1; return s
   def _sbin(self, op: str, a: Scalar, b: Scalar) -> SVal:
     if op == "add":
       if b == 0 and isinstance(a, SVal): return a
@@ -352,7 +367,24 @@ class Kernel:
     elif op in ("or", "xor"):
       if b == 0 and isinstance(a, SVal): return a
       if a == 0 and isinstance(b, SVal): return b
-    d = self._new_s(); self._emit(SBin(d, op, a, b)); return d
+    if op == "sub" and isinstance(a, SVal) and isinstance(b, int): op, b = "add", -b
+    if isinstance(a, SVal) and isinstance(b, int) and (da := self._sdef.get(a.id)) and isinstance(da[2], int):
+      if op == da[0] == "mul": return self._sbin("mul", da[1], da[2] * b)       # (x*c1)*c2 -> x*(c1*c2)
+      if op == da[0] == "add": return self._sbin("add", da[1], da[2] + b)       # (x+c1)+c2 -> x+(c1+c2)
+    if isinstance(a, SVal) and a.mut or isinstance(b, SVal) and b.mut: d = self._new_s(); self._emit(SBin(d, op, a, b)); return d
+    ka, kb = (("s", x.id) if isinstance(x, SVal) else ("i", x) for x in (a, b))
+    key = (op, *sorted((ka, kb))) if op in _COMMUTATIVE else (op, ka, kb)
+    if (d := next((sc[0][key] for sc in reversed(self._scopes) if key in sc[0]), None)) is not None: return d
+    t = max([self._sdepth[x.id] for x in (a, b) if isinstance(x, SVal)] +
+            [i for i, sc in enumerate(self._scopes) if sc[2]] + [0])
+    t = next(i for i in range(len(self._stack) - 1, -1, -1) if i <= t or isinstance(self._scopes[i][1], If))
+    d = self._new_s(); self._sdepth[d.id], self._sdef[d.id] = t, (op, a, b)
+    self._scopes[t][0][key] = d
+    if t == len(self._stack) - 1: self._emit(SBin(d, op, a, b))
+    else:   # hoist: just before the construct that opened scope t+1
+      self._open(); body, node = self._stack[t], self._scopes[t + 1][1]
+      body.insert(max(i for i, x in enumerate(body) if x is node), SBin(d, op, a, b))
+    return d
 
   # ---- Declarations ----
   def param(self, name: str, space: Space = Space.DRAM, dtype: DType = dtypes.bf16, shape: tuple[int, ...] | None = None,
@@ -387,6 +419,7 @@ class Kernel:
       d = self._new_s(f"core_{field}"); self._emit(SCore(d, field)); return d
     if field not in self._core_cache:
       self._open(); d = self._new_s(f"core_{field}"); self.body.insert(0, SCore(d, field)); self._core_cache[field] = d
+      self._sdepth[d.id] = 0
     return self._core_cache[field]
   @property
   def core_x(self) -> SVal: return self._core("x")
@@ -403,7 +436,7 @@ class Kernel:
   @property
   def core_num_devices(self) -> SVal: return self._core("num_devices")
   def imm(self, val: int, name: str = "") -> SVal: d = self._new_s(name); self._emit(SImm(d, val)); return d
-  def var(self, init: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); self._emit(SMov(d, init)); return d
+  def var(self, init: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); d.mut = True; self._emit(SMov(d, init)); return d
   def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "", *, width: Literal[16, 32] = 32) -> SVal:
     d = self._new_s(name); self._emit(SLd(d, buf, off, width)); return d
   def sld16(self, buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return self.sld(buf, off, name, width=16)
@@ -420,36 +453,31 @@ class Kernel:
     """Fast L1 word zero-fill (`count` blocks of `nbytes`, `stride` apart)."""
     if nbytes <= 0 or nbytes % 4 != 0: raise ValueError(f"l1_zero nbytes={nbytes} must be positive multiple of 4")
     if count < 1: raise ValueError(f"l1_zero count={count} must be >= 1")
-    return self._emit(L1Zero(dst, dst_off, nbytes, stride, count, role))
+    return self._emit(L1Copy(dst, dst_off, None, 0, nbytes, stride, count, role))
 
   # ---- Structured control flow ----
   @contextmanager
   def loop(self, start: Scalar, end: Scalar, step: int = 1, name: str = ""):
     iv = self._new_s(name or f"i{self._next_s}")
     node = Loop(iv, start, end, step)
-    self._emit(node); self._stack.append(node.body)
-    try: yield iv
-    finally: self._stack.pop()
+    self._emit(node)
+    with self._scope(node.body, node, iv=iv): yield iv
 
   @contextmanager
   def if_(self, cond: SVal):
     node = If(cond)
-    self._emit(node); self._stack.append(node.then_body)
-    try: yield node
-    finally: self._stack.pop()
+    self._emit(node)
+    with self._scope(node.then_body, node): yield node
 
   @contextmanager
   def else_(self, if_node: If):
-    self._stack.append(if_node.else_body)
-    try: yield
-    finally: self._stack.pop()
+    with self._scope(if_node.else_body, if_node, barrier=True): yield   # ops may follow the If before else_
 
   @contextmanager
   def dst_scope(self, mode: DstMode = DstMode.DOUBLE):
     node = DstScope(mode)
-    self._emit(node); self._stack.append(node.body)
-    try: yield
-    finally: self._stack.pop()
+    self._emit(node)
+    with self._scope(node.body, node): yield
 
   @contextmanager
   def for_units(self, total: Scalar, workers: int):
@@ -509,10 +537,7 @@ class Kernel:
               delta: Scalar = 1, off: Scalar = 0, dst_off: Scalar | None = None, idx: Scalar = 0, noc: int = 0,
               device: Scalar | None = None):
     """Acked unicast L1->L1 write to worker (x, y) (on this or another device), then optionally flag[idx] += delta there."""
-    if device is not None:
-      return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
-    self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off))
-    if flag is not None: self.sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
+    return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
   def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
     return self._emit(SyncSet(flag, idx, val, role))
   def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1,

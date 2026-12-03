@@ -3,7 +3,7 @@ from __future__ import annotations
 from .. import fw
 from ..dtype import dtypes
 from . import cfg, ir, isa
-from .rv import RvAsm, T0, T1, T2
+from .rv import RvAsm, T0, T1, T2, l1_ptr
 from .split import Layout
 
 FMT_MAP = {
@@ -36,36 +36,78 @@ def rmw(a: RvAsm, *sets: cfg.Set):
     a.tt(RMW_OPS[b](mask=mask, data=data, word=word))
 
 class StateTracker:
-  """Field-level hardware state cache: diffs against known state (boot=0) and emits only changed fields."""
-  def __init__(self):
-    self.cfg: dict[cfg.Field, int] = {}
-    self.thd: dict[cfg.Field, int] = {}
+  """Field-level hardware state cache that only emits fields whose value may differ. Nothing is assumed at kernel
+  start (the firmware's reset races the previous kernel's threads), so every field is written at least once.
+  It follows control flow: both arms of an `if` start from the state before it and meet after it; a loop body starts
+  from the state before the loop. Each known value remembers the loop depth that wrote it, so a write the body skipped
+  because the value came from before the loop is re-established before the back edge if the body changed it."""
+  def __init__(self, fix_stall: tuple[int, int] | None = None):
+    self.cfg: dict[cfg.Field, tuple[int, int]] = {}   # field -> (value, loop depth that wrote it)
+    self.thd: dict[cfg.Field, tuple[int, int]] = {}
     self.misc: dict[str, object] = {}
-    self.at_boot: bool = True
+    self.fix_stall = fix_stall
+    self._ifs: list[list] = []
+    self._loops: list[tuple[tuple, dict[str, set]]] = []
 
-  def invalidate(self):
-    self.cfg.clear(); self.thd.clear(); self.misc.clear(); self.at_boot = False
+  def _dirty(self, kind: str, sets) -> list[cfg.Set]:
+    d, out = getattr(self, kind), []
+    for s in sets:
+      if (cur := d.get(s.field)) is not None and cur[0] == s.value:   # skipped: relies on the value it had on loop entry
+        for depth, (_, relied) in enumerate(self._loops, 1):
+          if cur[1] < depth: relied[kind].add(s.field)
+      else: out.append(s)
+    return out
 
   def set_cfg(self, a: RvAsm, *sets: cfg.Set, pre_stall: tuple[int, int] | None = None) -> bool:
-    default = 0 if self.at_boot else None
-    dirty = [s for s in sets if self.cfg.get(s.field, default) != s.value]
-    if not dirty: return False
+    if not (dirty := self._dirty("cfg", sets)): return False
     if pre_stall is not None: a.tt(isa.STALLWAIT(stall=pre_stall[0], wait=pre_stall[1]))
     rmw(a, *dirty)
-    for s in dirty: self.cfg[s.field] = s.value
+    for s in dirty: self.cfg[s.field] = (s.value, len(self._loops))
     return True
 
   def set_thd(self, a: RvAsm, *sets: cfg.Set) -> bool:
-    default = 0 if self.at_boot else None
-    dirty = [s for s in sets if self.thd.get(s.field, default) != s.value]
-    if not dirty: return False
-    for s in dirty: self.thd[s.field] = s.value
+    if not (dirty := self._dirty("thd", sets)): return False
+    for s in dirty: self.thd[s.field] = (s.value, len(self._loops))
     touched = {s.field.word for s in dirty}
     by_word: dict[int, int] = {}
-    for f, v in self.thd.items():
-      if f.word in touched: by_word[f.word] = by_word.get(f.word, 0) | (v << f.shift)
+    for f, (v, _) in list(self.thd.items()):   # SETC16 writes whole words: known fields keep their value, others become 0
+      if f.word not in touched: continue
+      self.thd[f] = (v, len(self._loops))
+      by_word[f.word] = by_word.get(f.word, 0) | (v << f.shift)
     for w, val in sorted(by_word.items()): a.tt(isa.SETC16(word=w, value=val))
     return True
+
+  # ---- control flow ----
+  def _snap(self) -> tuple: return dict(self.cfg), dict(self.thd), dict(self.misc)
+  def _meet(self, other: tuple):
+    def meet(mine: dict, theirs: dict) -> dict:
+      return {f: (x[0], min(x[1], y[1])) for f, x in mine.items() if (y := theirs.get(f)) is not None and x[0] == y[0]}
+    self.cfg, self.thd = meet(self.cfg, other[0]), meet(self.thd, other[1])
+    self.misc = {k: v for k, v in self.misc.items() if k in other[2] and other[2][k] == v}
+
+  def if_enter(self): self._ifs.append([self._snap(), None])
+  def else_enter(self):
+    top = self._ifs[-1]; top[1] = self._snap()
+    self.cfg, self.thd, self.misc = (dict(x) for x in top[0])
+  def if_exit(self):
+    before, then_end = self._ifs.pop()
+    self._meet(then_end if then_end is not None else before)
+
+  def loop_enter(self, keep_misc: dict | None = None):
+    """Call after hoisting the loop's invariant writes."""
+    self.misc = dict(keep_misc or {})
+    self._loops.append((self._snap(), {"cfg": set(), "thd": set()}))
+  def loop_back(self, a: RvAsm):
+    """At the end of the body: restore any entry value the body relied on but changed."""
+    entry, relied = self._loops[-1]
+    def fixes(cur: dict, ent: dict, fields: set) -> list[cfg.Set]:
+      return [f(ent[f][0]) for f in sorted(fields, key=lambda f: (f.word, f.shift))
+              if f in ent and (f not in cur or cur[f][0] != ent[f][0])]
+    if (fc := fixes(self.cfg, entry[0], relied["cfg"])): self.set_cfg(a, *fc, pre_stall=self.fix_stall)
+    if (ft := fixes(self.thd, entry[1], relied["thd"])): self.set_thd(a, *ft)
+  def loop_exit(self):
+    entry, _ = self._loops.pop()
+    self._meet(entry)   # the loop may run 0 times
 
 def _push_runtime_tt(a: RvAsm, reg: int):
   a.sw_abs(fw.INSTRN_BUF, reg, T2)
@@ -94,7 +136,7 @@ def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod
     a.tt(isa.SETDMAREG(half_reg=2 * gpr, imm=addr & 0xFFFF))
     a.tt(isa.SETDMAREG(half_reg=2 * gpr + 1, imm=(addr >> 16) & 0xFFFF))
   else:
-    _l1_slot_addr(a, l1, off, layout, is_prod)
+    l1_ptr(a, layout, l1, off, T0, None if is_prod else "trisc0")
 
   def transfer(asm):
     if not static: _runtime_dma_addr(asm, gpr)
@@ -103,23 +145,6 @@ def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod
     asm.tt(isa.NOP()); asm.tt(isa.NOP())
     issue(asm)
   a.call(a.require_helper(f"{name}_{int(static)}", transfer))
-
-def _l1_slot_addr(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool) -> int:
-  a.addr_reg(layout.l1_addr[l1.name], off, T0)
-  if l1.depth > 1 and l1.name in layout.cb_addr:
-    coff = 0 if is_prod else layout.cb_cons_offset(l1.name, "trisc0")
-    a.lw_abs(T1, layout.cb_addr[l1.name] + coff, T2)
-    if l1.depth & (l1.depth - 1) == 0:
-      a.emit(isa.andi(rd=T1, rs1=T1, imm=l1.depth - 1))
-    else:
-      a.li(T2, l1.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
-    stride = (l1.nbytes + 63) & ~63
-    if stride & (stride - 1) == 0:
-      a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
-    else:
-      a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
-    a.emit(isa.add(rd=T0, rs1=T0, rs2=T1))
-  return T0
 
 def emit_sync_op(a: RvAsm, op):
   if isinstance(op, ir.StallOp):
@@ -144,7 +169,7 @@ def emit_sync_op(a: RvAsm, op):
 class UnpackEmitter:
   def __init__(self, layout: Layout):
     self.layout = layout
-    self.st = StateTracker()
+    self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
   def _load_cfg(self, op: ir.Load):
     to_dst = isinstance(op.dst, ir.DstBuf)
@@ -182,8 +207,6 @@ class UnpackEmitter:
         elif isinstance(op, ir.Loop): scan(op.body)
         elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
-    keep_cfg: dict[cfg.Field, int] = {}
-    keep_thd: dict[cfg.Field, int] = {}
     for unit, loads in by_unit.items():
       if not loads: continue
       sigs = {
@@ -194,13 +217,8 @@ class UnpackEmitter:
       if len(sigs) == 1:
         _, to_dst, _, _, _, cfg_sets = self._load_cfg(loads[0])
         self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0))
-        for s in cfg_sets: keep_cfg[s.field] = s.value
-        if unit == 0:
-          self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
-          keep_thd[cfg.THREAD.srca_override_addr] = int(not to_dst)
-    self.st.invalidate()
-    self.st.cfg.update(keep_cfg)
-    self.st.thd.update(keep_thd)
+        if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
+    self.st.loop_enter()
 
   def emit(self, a: RvAsm, op):
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
@@ -283,8 +301,6 @@ class FpuEmitter:
 
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
     self.emit_prologue(a)
-    keep_cfg = dict(self.st.cfg)
-    keep_thd = {cfg.THREAD.dst_offset: 0}
     mm_xposes: set[bool] = set()
     has_other_am = False
     def scan(seq: list):
@@ -295,13 +311,8 @@ class FpuEmitter:
         elif isinstance(op, ir.Loop): scan(op.body)
         elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
-    if not has_other_am and len(mm_xposes) == 1:
-      self._set_tile32_addrmods(a, next(iter(mm_xposes)))
-      keep_thd = dict(self.st.thd)
-    self.st.invalidate()
-    self.st.cfg.update(keep_cfg)
-    self.st.thd.update(keep_thd)
-    self.st.misc["rwc_init"] = True
+    if not has_other_am and len(mm_xposes) == 1: self._set_tile32_addrmods(a, next(iter(mm_xposes)))
+    self.st.loop_enter({"rwc_init": True})
 
   def emit(self, a: RvAsm, op):
     self.emit_prologue(a)
@@ -411,7 +422,7 @@ MOP_CFG_BASE = 0xFFB80000
 class PackEmitter:
   def __init__(self, layout: Layout):
     self.layout = layout
-    self.st = StateTracker()
+    self.st = StateTracker(fix_stall=(isa.Stall.CFG, isa.Wait.PACK0))
     # Only the pack emitter writes TRISC2 MOP configuration.
     self.fixed_mop: int | None = None
 
@@ -462,26 +473,19 @@ class PackEmitter:
         elif isinstance(op, ir.Loop): scan(op.body)
         elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
-    keep_cfg: dict[cfg.Field, int] = {}
-    keep_thd: dict[cfg.Field, int] = {}
     keep_mop = self.fixed_mop
     if stores:
       inv_cfg, var_cfg, thd, sig0 = self._store_cfg(stores[0])
       all_same = all(self._store_cfg(st)[3] == sig0 for st in stores[1:])
       hoist_cfg = inv_cfg + var_cfg if all_same else inv_cfg
       self.st.set_cfg(a, *hoist_cfg, pre_stall=(isa.Stall.CFG, isa.Wait.PACK0))
-      for s in hoist_cfg: keep_cfg[s.field] = s.value
       self.st.set_thd(a, *thd)
-      for s in thd: keep_thd[s.field] = s.value
       if keep_mop is None:
         mops = {self.pacr_count(st) for st in stores} - {1}
         if len(mops) == 1:
           keep_mop = next(iter(mops))
           self._ensure_pacr_mop(a, keep_mop)
-    self.st.invalidate()
-    self.st.cfg.update(keep_cfg)
-    self.st.thd.update(keep_thd)
-    if keep_mop is not None: self.st.misc["mop_n"] = keep_mop
+    self.st.loop_enter({"mop_n": keep_mop} if keep_mop is not None else None)
 
   def emit(self, a: RvAsm, op):
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
