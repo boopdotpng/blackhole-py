@@ -10,20 +10,25 @@ pip install -e .
 ### Write a kernel, profile it, capture a graph
 
 ```python
+import functools
 import numpy as np
 import tinybh as bh
-from tinybh import Axis, DRAM, dtypes
+from tinybh import Axis, dtypes
 
-def rmsnorm(x: DRAM, g: DRAM, y: DRAM, *, width: int, eps: float = 1e-6):
-  lx, lg, ly = bh.l1(2048, depth=2), bh.l1(2048, depth=2), bh.l1(2048, depth=2)
-  bh.dma_read(lx, x, 2048)
-  bh.dma_read(lg, g, 2048)
-  dx, dg = bh.load(lx, dtypes.bf16, faces=8), bh.load(lg, dtypes.bf16, faces=8)
-  inv_rms = bh.rsqrt(bh.sum(dx * dx, Axis.COL) * (1.0 / width) + eps)
-  bh.store(ly, dx * inv_rms * dg, dtypes.bf16)
-  bh.dma_write(y, ly, 2048)
+@functools.cache                                      # one Kernel per width: traced once, compiled + uploaded on first call
+def rmsnorm(width: int, eps: float = 1e-6) -> bh.Kernel:
+  k = bh.Kernel("rmsnorm", grid=(11, 8))
+  x, g, y = k.param("x"), k.param("g"), k.param("y")    # bf16 DRAM Buffers (dtype=, shape= are checked on each call)
+  lx, lg, ly = k.l1(2048, depth=2), k.l1(2048, depth=2), k.l1(2048, depth=2)
+  k.dma_read(lx, x, 2048)
+  k.dma_read(lg, g, 2048)
+  dx, dg = k.load(lx, dtypes.bf16, faces=8), k.load(lg, dtypes.bf16, faces=8)
+  inv_rms = k.rsqrt(k.sum(dx * dx, Axis.COL) * (1.0 / width) + eps)
+  k.store(ly, dx * inv_rms * dg, dtypes.bf16)
+  k.dma_write(y, ly, 2048)
+  return k
 
-norm = bh.kernel(rmsnorm, grid=(11, 8), width=1024)   # compiles + uploads on first call
+norm = rmsnorm(1024)
 
 x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
 g = bh.array(np.ones((32, 32)), dtypes.bf16)

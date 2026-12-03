@@ -4,7 +4,7 @@ from __future__ import annotations
 import dataclasses, struct
 from enum import Enum, Flag
 from ..dtype import DType
-from ..helpers import ansilen, colored, ljust  # noqa: F401 (colored is re-exported for dsl.py)
+from ..helpers import ansilen, colored, ljust
 from . import ir, isa
 
 # ---- IR ----
@@ -101,6 +101,9 @@ def format_ir(ops: list, indent: int = 0, *, color: bool | None = None) -> list[
         lines += format_ir(op.else_body, indent + 1, color=color)
     elif isinstance(op, ir.DstScope):
       lines.append(f"{pad}{kw('dst_scope')} {op.mode.value}:")
+      lines += format_ir(op.body, indent + 1, color=color)
+    elif isinstance(op, ir.Raw):
+      lines.append(f"{pad}{kw('core')} {op.role}:")
       lines += format_ir(op.body, indent + 1, color=color)
     else:
       c, bold = _color_of(op)
@@ -222,11 +225,8 @@ def format_kernel(kernel: ir.Kernel, streams: dict[str, list], images: dict[str,
     n = len(images.get(r, b""))
     job = ROLE_JOB[r] if n else colored("idle", dim=True, on=color)
     out.append(f"  {ljust(colored(r.upper(), bold=True, on=color), 8)} {ljust(job, 26)} {n:6d} B  {n // 4:5d} insts")
-  if kernel.streams is None:
-    out += ["", colored("  traced (one stream, as written)", "white", bold=True, on=color)]
-    out += ["    " + line for line in format_ir(kernel.body, color=color)]
-  else:
-    out += ["", colored("  hand-written (5 streams, nothing inserted)", "white", bold=True, on=color)]
+  out += ["", colored("  traced (one stream, as written; `core` blocks are hand-written)", "white", bold=True, on=color)]
+  out += ["    " + line for line in format_ir(kernel.body, color=color)]
   if level >= 3:
     for r in ir.ROLES:
       if not streams.get(r): continue

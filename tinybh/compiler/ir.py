@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Literal
+from typing import Literal, overload
 from ..dtype import DType, dtypes
 
 Role = Literal["brisc", "ncrisc", "trisc0", "trisc1", "trisc2"]
@@ -106,42 +106,30 @@ class SFlag:
   def __repr__(self) -> str: return f"sf:{self.name}"
 
 class DstBuf:
-  """Virtual FP32/INT32 Dst register slice (N x 8x16 faces). Supports Python vector operators."""
-  __slots__ = ("name", "faces", "base", "layout", "fmt", "_k")
-  def __init__(self, name: str, faces: int, base: int | None = None, layout: Literal["face", "tile32"] = "face",
-               fmt: DType = dtypes.fp32, k: Kernel | None = None):
-    self.name, self.faces, self.base, self.layout, self.fmt, self._k = name, faces, base, layout, fmt, k
+  """Virtual FP32/INT32 Dst register slice (N x 8x16 faces). Python vector operators emit SFPU ops into its Kernel."""
+  __slots__ = ("name", "faces", "base", "fmt", "_k")
+  def __init__(self, name: str, faces: int, base: int | None = None, fmt: DType = dtypes.fp32, k: Kernel | None = None):
+    self.name, self.faces, self.base, self.fmt, self._k = name, faces, base, fmt, k
   def __repr__(self) -> str: return f"d:{self.name}({self.faces}f" + (f"@{self.base}" if self.base is not None else "") + ")"
   def __hash__(self) -> int: return hash(self.name)
   def __eq__(self, other: object) -> bool: return isinstance(other, DstBuf) and self.name == other.name
 
-  def _require_k(self) -> Kernel:
+  @property
+  def k(self) -> Kernel:
     if self._k is None: raise RuntimeError(f"DstBuf {self.name} is not attached to a Kernel")
     return self._k
-  def _tmp(self) -> DstBuf: return self._require_k().dst(self.faces, fmt=self.fmt)
-  def _vbin(self, op: VecBin, other: VecSrc, *, inplace: bool = False) -> DstBuf:
-    k = self._require_k()
-    out = self if inplace else self._tmp()
-    k.vbin(op, out, self, other, self.faces)
-    return out
-
-  def __add__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.ADD, o)
-  def __radd__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.ADD, o)
-  def __sub__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.SUB, o)
-  def __rsub__(self, o: float | int) -> DstBuf:
-    k = self._require_k()
-    neg = self._tmp(); k.vunary(VecUnary.NEG, neg, self, self.faces)
-    out = self._tmp(); k.vbin(VecBin.ADD, out, neg, o, self.faces)
-    return out
-  def __mul__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.MUL, o)
-  def __rmul__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.MUL, o)
-  def __neg__(self) -> DstBuf:
-    out = self._tmp(); self._require_k().vunary(VecUnary.NEG, out, self, self.faces); return out
-  def __and__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.AND, o)
-  def __or__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.OR, o)
-  def __iadd__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.ADD, o, inplace=True)
-  def __isub__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.SUB, o, inplace=True)
-  def __imul__(self, o: VecSrc) -> DstBuf: return self._vbin(VecBin.MUL, o, inplace=True)
+  def __add__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.ADD, self, o)
+  def __radd__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.ADD, self, o)
+  def __sub__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.SUB, self, o)
+  def __rsub__(self, o: float | int) -> DstBuf: return self.k._binary(VecBin.ADD, -self, o)
+  def __mul__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.MUL, self, o)
+  def __rmul__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.MUL, self, o)
+  def __neg__(self) -> DstBuf: return self.k._unary(VecUnary.NEG, self)
+  def __and__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.AND, self, o)
+  def __or__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.OR, self, o)
+  def __iadd__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.ADD, self, o, self)
+  def __isub__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.SUB, self, o, self)
+  def __imul__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.MUL, self, o, self)
 
 @dataclass(frozen=True, slots=True)
 class Rect:
@@ -179,6 +167,18 @@ class SVal:
 Scalar = SVal | int
 VecSrc = DstBuf | float | int | SVal
 
+def tile_row_off(r: Scalar, dtype: DType = dtypes.bf16) -> Scalar:
+  """Byte offset of face-0/face-2 row `r` (0..31) inside a standard 32x32 Blackhole tile (cols 16..31 at +face_bytes)."""
+  if dtype is dtypes.bf16: return (r >> 4) * 1024 + (r & 15) * 32
+  if dtype is dtypes.fp32: return (r >> 4) * 2048 + (r & 15) * 64
+  raise ValueError(f"tile_row_off supports bf16/fp32, got {dtype}")
+
+def tile_elem_off(r: Scalar, c: Scalar, dtype: DType = dtypes.bf16) -> Scalar:
+  """Byte offset of element `(r, c)` inside a horizontal strip of 32x32 Blackhole tiles."""
+  if dtype is dtypes.bf16: return (c >> 5) * 2048 + (r >> 4) * 1024 + ((c >> 4) & 1) * 512 + (r & 15) * 32 + (c & 15) * 2
+  if dtype is dtypes.fp32: return (c >> 5) * 4096 + (r >> 4) * 2048 + ((c >> 4) & 1) * 1024 + (r & 15) * 64 + (c & 15) * 4
+  raise ValueError(f"tile_elem_off supports bf16/fp32, got {dtype}")
+
 # ---- Operations ----
 
 @dataclass(slots=True)
@@ -206,6 +206,8 @@ class Loop: iv: SVal; start: Scalar; end: Scalar; step: int; body: list = field(
 class If: cond: SVal; then_body: list = field(default_factory=list); else_body: list = field(default_factory=list)
 @dataclass(slots=True)
 class DstScope: mode: DstMode; body: list = field(default_factory=list)
+@dataclass(slots=True)
+class Raw: role: Role; body: list = field(default_factory=list)   # `with k.core(role):` ops for one core, as written
 
 # Async DMA & cross-core sync (BRISC = NoC0, NCRISC = NoC1)
 @dataclass(slots=True)
@@ -284,9 +286,12 @@ class BankOp: kind: Literal["dvalid_a", "dvalid_b", "rel_a", "rel_b", "flip_dst"
 # ---- Kernel Builder ----
 
 class Kernel:
-  def __init__(self, name: str = "kernel", grid: tuple[int, ...] | None = (14, 10)):
-    self.name, self.grid = name, grid
-    self.tile_rows = 32
+  """Builds one kernel: call its methods in program order (`k.l1`, `k.dma_read`, `k.load`, `k.exp`, ...), then call it to
+  run (`k(x=buf, ...)`) or `k.compile()`. Ops go into one traced stream that split.py divides across the 5 cores and
+  syncs; `with k.core(role):` blocks are hand-written for one core. tile_rows < 32 lets row-local ops skip padding rows."""
+  def __init__(self, name: str = "kernel", grid: tuple[int, ...] | None = (14, 10), *, tile_rows: int = 32):
+    if tile_rows not in (4, 8, 16, 32): raise ValueError("tile_rows must be 4, 8, 16 or 32")
+    self.name, self.grid, self.tile_rows = name, grid, tile_rows
     self.params: list[Param] = []
     self.l1_bufs: list[L1Buf] = []
     self.sflags: list[SFlag] = []
@@ -300,21 +305,22 @@ class Kernel:
     self._dma_batch: dict[int, tuple[int, list[L1Buf], list[int]] | None] = {0: None, 1: None}
     self._core_cache: dict[str, SVal] = {}
     self._epilogue: list = []
-    self.streams: dict[Role, list] | None = None   # hand-written per-core programs (see core())
-    self._role: Core | None = None
+    self._role: Role | None = None   # set inside `with k.core(...)`
     self._program = None   # set by compile(); the kernel is frozen after that
 
   @contextmanager
   def core(self, role: Core | Role):
+    """Hand-written block: the ops inside run on this one core exactly as written, nothing is inserted inside it.
+    It can sit anywhere in a traced kernel; split.py syncs it with the traced ops around it as one op of that core."""
     if self._role is not None: raise ValueError(f"core({role!r}) nested inside core({self._role!r})")
-    if self.body: raise ValueError("a kernel is either one traced stream or hand-written per-core streams, not both")
-    if self.streams is None: self.streams = {r: [] for r in ROLES}
-    self._role = role = Core(role)
-    self._stack.append(self.streams[role])
+    node = self._emit(Raw(Core(role).value))
+    self._role = node.role
+    self._stack.append(node.body)
     try: yield
     finally: self._stack.pop(); self._role = None
 
   def on_exit(self, fn):
+    """Call fn() at the end of the kernel body (when it compiles), e.g. to drain a broadcast's flags."""
     self._epilogue.append(fn)
 
   def run_epilogue(self):
@@ -348,14 +354,16 @@ class Kernel:
       if a == 0 and isinstance(b, SVal): return b
     d = self._new_s(); self._emit(SBin(d, op, a, b)); return d
 
-  # Declarations
-  def param(self, name: str, space: Space = Space.DRAM, fmt: DType = dtypes.bf16, shape: tuple[int, ...] | None = None,
+  # ---- Declarations ----
+  def param(self, name: str, space: Space = Space.DRAM, dtype: DType = dtypes.bf16, shape: tuple[int, ...] | None = None,
             offset: int | None = None) -> Param:
+    """A Buffer argument: one u64 slot in the arg block. Calls check the Buffer's dtype, and its shape when given."""
     self._open()
     off = self._next_arg if offset is None else offset
     self._next_arg = max(self._next_arg, off + 8)
-    p = Param(name, off, space, fmt, None if shape is None else tuple(shape)); self.params.append(p); return p
+    p = Param(name, off, space, dtype, None if shape is None else tuple(shape)); self.params.append(p); return p
   def arg_u32(self, name: str, offset: int | None = None) -> SVal:
+    """A 32-bit scalar argument, read at this point of the program."""
     p = self.param(name, Space.ARG, dtypes.u32, offset=offset)
     d = self._new_s(name); self._emit(SArg(d, p.offset)); return d
   def l1(self, nbytes: int, *, depth: int = 1, grid: bool = False, at: int | None = None, name: str | None = None) -> L1Buf:
@@ -366,15 +374,16 @@ class Kernel:
     self._open()
     if name is None: name = f"sf_{self._next_sf}"; self._next_sf += 1
     f = SFlag(name, count, grid, at); self.sflags.append(f); return f
-  def dst(self, faces: int, *, base: int | None = None, layout: Literal["face", "tile32"] = "face",
-          fmt: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
+  def dst(self, faces: int, *, base: int | None = None, dtype: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
     self._open()
     if name is None: name = f"d_{self._next_dst}"; self._next_dst += 1
-    d = DstBuf(name, faces, base, layout, fmt, k=self); self.dst_bufs.append(d); return d
+    d = DstBuf(name, faces, base, dtype, k=self); self.dst_bufs.append(d); return d
+  def dst_zeros(self, faces: int, *, base: int | None = None, dtype: DType = dtypes.fp32, name: str | None = None) -> DstBuf:
+    d = self.dst(faces, base=base, dtype=dtype, name=name); self.zero(d); return d
 
-  # Scalar & Core identity (always hoisted to kernel prologue so any branch/core can read them)
+  # ---- Scalars & core identity (identity is hoisted to the kernel prologue so any branch/core can read it) ----
   def _core(self, field: Literal["x", "y", "id", "noc", "grid_x", "grid_y", "device", "num_devices"]) -> SVal:
-    if self._role is not None:   # hand-written stream: read it right here, in this core
+    if self._role is not None:   # hand-written block: read it right here, in this core
       d = self._new_s(f"core_{field}"); self._emit(SCore(d, field)); return d
     if field not in self._core_cache:
       self._open(); d = self._new_s(f"core_{field}"); self.body.insert(0, SCore(d, field)); self._core_cache[field] = d
@@ -397,19 +406,23 @@ class Kernel:
   def var(self, init: Scalar = 0, name: str = "") -> SVal: d = self._new_s(name); self._emit(SMov(d, init)); return d
   def sld(self, buf: L1Buf, off: Scalar = 0, name: str = "", *, width: Literal[16, 32] = 32) -> SVal:
     d = self._new_s(name); self._emit(SLd(d, buf, off, width)); return d
+  def sld16(self, buf: L1Buf, off: Scalar = 0, name: str = "") -> SVal: return self.sld(buf, off, name, width=16)
   def sst(self, buf: L1Buf, off: Scalar, val: Scalar, *, width: Literal[16, 32] = 32, role: Role = "brisc"):
     return self._emit(SSt(buf, off, val, width, role))
+  def sst16(self, buf: L1Buf, off: Scalar, val: Scalar, *, role: Role = "brisc"): return self.sst(buf, off, val, width=16, role=role)
   def l1_copy(self, dst: L1Buf, dst_off: Scalar, src: L1Buf, src_off: Scalar, nbytes: int, *,
               stride: int = 0, count: int = 1, role: Role = "brisc"):
+    """Fast 4-wide pipelined L1->L1 word copy (`count` blocks of `nbytes`, `stride` apart)."""
     if nbytes <= 0 or nbytes % 4 != 0: raise ValueError(f"l1_copy nbytes={nbytes} must be positive multiple of 4")
     if count < 1: raise ValueError(f"l1_copy count={count} must be >= 1")
     return self._emit(L1Copy(dst, dst_off, src, src_off, nbytes, stride, count, role))
   def l1_zero(self, dst: L1Buf, dst_off: Scalar, nbytes: int, *, stride: int = 0, count: int = 1, role: Role = "brisc"):
+    """Fast L1 word zero-fill (`count` blocks of `nbytes`, `stride` apart)."""
     if nbytes <= 0 or nbytes % 4 != 0: raise ValueError(f"l1_zero nbytes={nbytes} must be positive multiple of 4")
     if count < 1: raise ValueError(f"l1_zero count={count} must be >= 1")
     return self._emit(L1Zero(dst, dst_off, nbytes, stride, count, role))
 
-  # Structured control flow
+  # ---- Structured control flow ----
   @contextmanager
   def loop(self, start: Scalar, end: Scalar, step: int = 1, name: str = ""):
     iv = self._new_s(name or f"i{self._next_s}")
@@ -438,9 +451,17 @@ class Kernel:
     try: yield
     finally: self._stack.pop()
 
-  # DMA & Sync
+  @contextmanager
+  def for_units(self, total: Scalar, workers: int):
+    """Distribute `total` work items cyclically across `workers` cores, yielding `(local_idx, global_unit)`."""
+    units = (total + workers - 1 - self.core_id) // workers
+    with self.loop(0, units) as j:
+      yield j, self.core_id + j * workers
+
+  # ---- DMA & sync (BRISC = NoC0, NCRISC = NoC1) ----
   @contextmanager
   def dma_batch(self, noc: int = 0):
+    """Issue the dma_read()s inside on one NoC transaction id and wait once on exit (syncs non-grid buffers)."""
     if noc not in (0, 1): raise ValueError(f"dma_batch noc must be 0 or 1, got {noc}")
     if self._dma_batch[noc] is not None: raise ValueError(f"nested dma_batch(noc={noc}) is not supported")
     if self._batch_tid[noc] is None: self._batch_tid[noc] = self.alloc_tids(1, noc=noc)
@@ -456,8 +477,10 @@ class Kernel:
       self._dma_batch[noc] = None
       if issued[0]: self._emit(DmaWait(tid, noc, tuple(bufs), tuple(rd_bufs), has_wr[0]))
 
-  def dma_rd(self, l1: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
-             tid: Scalar | None = None):
+  def dma_read(self, l1: L1Buf, ext: Param, nbytes: Scalar, *, l1_off: Scalar = 0, ext_off: Scalar = 0, stride=None, noc: int = 0,
+               tid: Scalar | None = None):
+    """Read nbytes into L1. Synchronous by default; with tid (a NoC transaction id in 4..15, may be runtime) the read is
+    only issued, and dma_wait(tid) waits for every read issued with that id (grid buffers only: sync is manual)."""
     if tid is None and self._dma_batch[noc] is not None:
       btid, bufs, _rd_bufs, issued, _has_wr = self._dma_batch[noc]  # type: ignore[misc]
       tid = btid
@@ -467,8 +490,8 @@ class Kernel:
       raise ValueError("async dma_read (tid=) needs a grid=True L1 buffer (manual sync)")
     return self._emit(DmaRd(l1, l1_off, ext, ext_off, nbytes, stride, noc, tid))
   def dma_wait(self, tid: Scalar, *, noc: int = 0): return self._emit(DmaWait(tid, noc))
-  def dma_wr(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1,
-             tid: Scalar | None = None):
+  def dma_write(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1,
+                tid: Scalar | None = None):
     if tid is None and self._dma_batch[noc] is not None:
       btid, _bufs, rd_bufs, issued, has_wr = self._dma_batch[noc]  # type: ignore[misc]
       tid = btid
@@ -482,100 +505,158 @@ class Kernel:
                 include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
                 device: Scalar | None = None):
     return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off, device))
-  def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, *, noc: int = 0,
-              off: Scalar = 0, dst_off: Scalar | None = None, flag: SFlag | None = None, delta: Scalar = 1,
-              idx: Scalar = 0, device: Scalar | None = None):
-    return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
+  def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, flag: SFlag | None = None, *,
+              delta: Scalar = 1, off: Scalar = 0, dst_off: Scalar | None = None, idx: Scalar = 0, noc: int = 0,
+              device: Scalar | None = None):
+    """Acked unicast L1->L1 write to worker (x, y) (on this or another device), then optionally flag[idx] += delta there."""
+    if device is not None:
+      return self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off, flag, delta, idx, device))
+    self._emit(DmaPut(l1_dst, l1_src, remote, nbytes, noc, off, dst_off))
+    if flag is not None: self.sync_add(flag, delta, idx=idx, remote=remote, noc=noc)
   def sync_set(self, flag: SFlag, val: Scalar, idx: Scalar = 0, *, role: Role = "brisc"):
     return self._emit(SyncSet(flag, idx, val, role))
   def sync_add(self, flag: SFlag, delta: Scalar = 1, *, idx: Scalar = 0, remote=None, noc: int = 1,
                device: Scalar | None = None):
+    """flag[idx] += delta locally (BRISC) or, with remote=(x, y) (and optional device=), as a NoC atomic on that worker."""
     return self._emit(SyncAdd(flag, idx, delta, remote, noc, device))
   def wait(self, flag: SFlag, val: Scalar, *, idx: Scalar = 0, mode: WaitMode = WaitMode.GE, role: Role | None = None):
+    """Spin until flag[idx] reaches val. Every core waits (ordering all later work) unless role names one."""
     return self._emit(Wait(flag, idx, mode, val, role))
-  def stall(self, stall: str, wait: str, role: Role = "trisc1"): return self._emit(StallOp(stall, wait))
-  def sem(self, kind: Literal["post", "get", "wait_zero", "wait_max"], sem: int, stall: str = "math|sync"): return self._emit(SemOp(kind, sem, stall))
+
+  # Raw sync, only inside `with k.core(...)` (traced code gets these from split.py)
+  def _raw(self, what: str) -> Role:
+    if self._role is None: raise ValueError(f"{what}() is only for hand-written blocks (inside `with k.core(...)`)")
+    return self._role
+  def stall(self, stall: str, wait: str): self._raw("stall"); return self._emit(StallOp(stall, wait))
+  def sem(self, kind: Literal["post", "get", "wait_zero", "wait_max"], sem: int, stall: str = "math|sync"):
+    self._raw("sem"); return self._emit(SemOp(kind, sem, stall))
   def cb(self, kind: Literal["reserve", "push", "wait", "pop"], buf: L1Buf):
-    if self._role is None: raise ValueError("cb() is only for hand-written streams (inside `with k.core(...)`)")
-    return self._emit(CbOp(kind, buf, self._role))
+    return self._emit(CbOp(kind, buf, self._raw("cb")))
   def bank(self, kind: Literal["dvalid_a", "dvalid_b", "rel_a", "rel_b", "flip_dst", "drain"]):
-    if self._role is None: raise ValueError("bank() is only for hand-written streams (inside `with k.core(...)`)")
-    return self._emit(BankOp(kind))
+    self._raw("bank"); return self._emit(BankOp(kind))
 
-  # Unified L1 <-> Register <-> Register moves
-  def ld(self, dst: DstBuf | SrcReg, l1: L1Buf, *, fmt: DType = dtypes.bf16, n: int | None = None, off: Scalar = 0,
-         xpose: bool = False, stride: Scalar = 0):
-    nf = dst.faces if isinstance(dst, DstBuf) and n is None else n
-    assert nf is not None, "n (face count) required when loading into SrcReg.A/B"
-    if xpose and dst is not SrcReg.A: raise ValueError("hardware face transpose (xpose=True) is only supported on SrcReg.A")
-    return self._emit(Load(dst, l1, off, fmt, nf, xpose, stride))
-  def st(self, l1: L1Buf, src: DstBuf, *, fmt: DType = dtypes.bf16, n: int | None = None, off: Scalar = 0, acc: bool = False,
-         untilize: bool = False, datums: Scalar | None = None):
-    return self._emit(Store(l1, off, src, fmt, src.faces if n is None else n, acc, untilize, datums))
-  def mov(self, dst: DstBuf | SrcReg, src: DstBuf | SrcReg, n: int | None = None):
-    nf = (dst.faces if isinstance(dst, DstBuf) else src.faces if isinstance(src, DstBuf) else None) if n is None else n
-    assert nf is not None, "n required for mov"
-    return self._emit(Move(dst, src, nf))
+  # ---- L1 <-> registers ----
+  @overload
+  def load(self, l1: L1Buf, fmt: DType = ..., *, faces: int | None = ..., off: Scalar = ..., xpose: bool = ..., stride: Scalar = ...,
+           out: DstBuf | None = ...) -> DstBuf: ...
+  @overload
+  def load(self, l1: L1Buf, fmt: DType = ..., *, faces: int | None = ..., off: Scalar = ..., xpose: bool = ..., stride: Scalar = ...,
+           out: SrcReg) -> SrcReg: ...
+  def load(self, l1: L1Buf, fmt: DType = dtypes.bf16, *, faces: int | None = None, off: Scalar = 0, xpose: bool = False,
+           stride: Scalar = 0, out: DstBuf | SrcReg | None = None) -> DstBuf | SrcReg:
+    """Unpack `faces` 8x16 faces from L1 into a new Dst value, or into `out` (a DstBuf, SrcReg.A or SrcReg.B)."""
+    if out is None:
+      if faces is None: raise ValueError("load() needs faces= when out= is not given")
+      out = self.dst(faces)
+    n = out.faces if isinstance(out, DstBuf) and faces is None else faces
+    if n is None: raise ValueError("load() into SrcReg.A/B needs faces=")
+    if xpose and out is not SrcReg.A: raise ValueError("hardware face transpose (xpose=True) is only supported on SrcReg.A")
+    self._emit(Load(out, l1, off, fmt, n, xpose, stride))
+    return out
+  def store(self, l1: L1Buf, src: DstBuf, fmt: DType = dtypes.bf16, *, faces: int | None = None, off: Scalar = 0,
+            acc: bool = False, untilize: bool = False, datums: Scalar | None = None):
+    return self._emit(Store(l1, off, src, fmt, src.faces if faces is None else faces, acc, untilize, datums))
+  def mov(self, dst: DstBuf | SrcReg, src: DstBuf | SrcReg, faces: int | None = None):
+    n = (dst.faces if isinstance(dst, DstBuf) else src.faces if isinstance(src, DstBuf) else None) if faces is None else faces
+    if n is None: raise ValueError("mov() between source registers needs faces=")
+    return self._emit(Move(dst, src, n))
 
-  # Matrix / FPU
-  def zero(self, dst: DstBuf, n: int | None = None): return self._emit(Zero(dst, dst.faces if n is None else n))
-  def mvmul(self, dst: DstBuf, bm: int, bn: int, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
-            fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
-    if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=bm)
-    if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=bn, xpose=xpose_a)
+  # ---- Matrix unit (FPU) ----
+  def zero(self, dst: DstBuf, faces: int | None = None): return self._emit(Zero(dst, dst.faces if faces is None else faces))
+  def mvmul(self, acc: DstBuf, bm: int, bn: int, *, a: tuple[L1Buf, Scalar, DType] | None = None,
+            b: tuple[L1Buf, Scalar, DType] | None = None, fid: int | None = None, keep_a: bool = False, keep_b: bool = False,
+            xpose_a: bool = False) -> DstBuf:
+    if b is not None: self.load(b[0], b[2], off=b[1], faces=bm, out=SrcReg.B)
+    if a is not None: self.load(a[0], a[2], off=a[1], faces=bn, xpose=xpose_a, out=SrcReg.A)
     if fid is None:
       fmts = [x[2] for x in (a, b) if x is not None]
       fid = 1 if fmts and all(f is dtypes.bfp4 for f in fmts) else 2
-    return self._emit(Matmul(dst, bm, bn, fid, keep_a, keep_b))
-  def mvmul_tile(self, dst: DstBuf, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
-                 fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False):
-    if dst.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {dst.faces}")
-    if b is not None: self.ld(SrcReg.B, b[0], off=b[1], fmt=b[2], n=4 if self.tile_rows <= 16 and b[2] is dtypes.bf16 else 8)
-    if a is not None: self.ld(SrcReg.A, a[0], off=a[1], fmt=a[2], n=4, xpose=xpose_a)
+    self._emit(Matmul(acc, bm, bn, fid, keep_a, keep_b))
+    return acc
+  def mvmul_tile(self, acc: DstBuf, *, a: tuple[L1Buf, Scalar, DType] | None = None, b: tuple[L1Buf, Scalar, DType] | None = None,
+                 fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False) -> DstBuf:
+    if acc.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {acc.faces}")
+    if b is not None: self.load(b[0], b[2], off=b[1], faces=4 if self.tile_rows <= 16 and b[2] is dtypes.bf16 else 8, out=SrcReg.B)
+    if a is not None: self.load(a[0], a[2], off=a[1], faces=4, xpose=xpose_a, out=SrcReg.A)
     if fid is None:
       fmts = [x[2] for x in (a, b) if x is not None]
       fid = 1 if fmts and any(f is dtypes.bfp4 for f in fmts) else 2
-    return self._emit(MatmulTile(dst, fid, xpose_a, keep_a, keep_b))
-  def fpu_elw(self, op: FpuOp, dst: DstBuf, n: int | None = None, *, bcast: Broadcast = Broadcast.NONE, acc: bool = False,
-              keep_a: bool = False, keep_b: bool = False):
-    return self._emit(FpuElw(op, dst, dst.faces if n is None else n, bcast, acc, keep_a, keep_b))
+    self._emit(MatmulTile(acc, fid, xpose_a, keep_a, keep_b))
+    return acc
+  def fpu_elw(self, op: FpuOp, dst: DstBuf, *, faces: int | None = None, bcast: Broadcast = Broadcast.NONE, acc: bool = False,
+              keep_a: bool = False, keep_b: bool = False) -> DstBuf:
+    self._emit(FpuElw(op, dst, dst.faces if faces is None else faces, bcast, acc, keep_a, keep_b))
+    return dst
+  def mul_bf16_tiles(self, a: L1Buf, b: L1Buf, *, a_off: Scalar = 0, b_off: Scalar = 0) -> DstBuf:
+    """Full-fidelity elementwise BF16 product in FP32 Dst, using the matrix unit."""
+    self.load(a, dtypes.bf16, faces=4, off=a_off, out=SrcReg.A)
+    self.load(b, dtypes.bf16, faces=8, off=b_off, out=SrcReg.B)
+    return self.fpu_elw(FpuOp.MUL, self.dst(8))
 
-  # Vector / SFPU
-  def vimm(self, dst: DstBuf, val: float | int | SVal, n: int | None = None, fmt: DType = dtypes.fp32):
-    return self._emit(VImm(dst, val, dst.faces if n is None else n, fmt))
-  def vunary(self, op: VecUnary, dst: DstBuf, src: DstBuf, n: int | None = None):
-    return self._emit(VUnary(op, dst, src, dst.faces if n is None else n))
-  def vbin(self, op: VecBin, dst: DstBuf, a: DstBuf, b: VecSrc, n: int | None = None):
-    return self._emit(VBin(op, dst, a, b, dst.faces if n is None else n))
-  def vmad(self, dst: DstBuf, a: DstBuf, b: DstBuf, c: DstBuf, n: int | None = None):
-    return self._emit(VMad(dst, a, b, c, dst.faces if n is None else n))
-  def vsel(self, dst: DstBuf, cmp: Cmp, lhs: DstBuf, rhs: VecSrc, t: VecSrc, f: VecSrc, n: int | None = None):
-    return self._emit(VSel(dst, cmp, lhs, rhs, t, f, dst.faces if n is None else n))
-  def vreduce(self, op: Reduce, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
-    return self._emit(VReduce(op, axis, dst, src, dst.faces if n is None else n))
-  def vtile_reduce(self, op: Reduce, width: Literal[16, 32], dst: DstBuf, src: DstBuf):
-    if src.faces != 8 or dst.faces != 8: raise ValueError("vtile_reduce requires 8-face (32x32) DstBufs")
-    return self._emit(VTileReduce(op, width, dst, src))
-  def vcol_mask(self, dst: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False):
-    if dst.faces != 8: raise ValueError("vcol_mask requires an 8-face (32x32) DstBuf")
-    return self._emit(VColMask(dst, cmp, bound, fill, causal))
-  def vcol_insert(self, dst: DstBuf, src: DstBuf, col: Scalar):
-    if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_insert requires 8-face (32x32) DstBufs")
-    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"vcol_insert col={col} out of range 0..31")
-    return self._emit(VColInsert(dst, src, col))
-  def vcol_bcast(self, dst: DstBuf, src: DstBuf, col: Scalar):
-    if dst.faces != 8 or src.faces != 8: raise ValueError("vcol_bcast requires 8-face (32x32) DstBufs")
-    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"vcol_bcast col={col} out of range 0..31")
-    return self._emit(VColBcast(dst, src, col))
-  def vrelative_shift(self, current: DstBuf, previous: DstBuf):
+  # ---- Vector unit (SFPU): each op makes a new Dst value, or writes `out` ----
+  def _out(self, x: DstBuf, out: DstBuf | None, faces: int | None = None) -> DstBuf:
+    return self.dst(x.faces if faces is None else faces, dtype=x.fmt) if out is None else out
+  def _unary(self, op: VecUnary, x: DstBuf, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(x, out); self._emit(VUnary(op, res, x, x.faces)); return res
+  def _binary(self, op: VecBin, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(a, out); self._emit(VBin(op, res, a, b, a.faces)); return res
+  def vimm(self, val: float | int | SVal, faces: int, *, dtype: DType = dtypes.fp32, out: DstBuf | None = None) -> DstBuf:
+    res = self.dst(faces, dtype=dtype) if out is None else out
+    self._emit(VImm(res, val, faces, dtype)); return res
+  def exp(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.EXP, x, out)
+  def rcp(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.RCP, x, out)
+  def rsqrt(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.RSQRT, x, out)
+  def sqrt(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.SQRT, x, out)
+  def abs(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.ABS, x, out)
+  def neg(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.NEG, x, out)
+  def rnd_bf16(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.RND_BF16, x, out)
+  def cast_f32(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._unary(VecUnary.CAST_F32, x, out)
+  def sigmoid(self, x: DstBuf) -> DstBuf: return self.rcp(1.0 + self.exp(self.minimum(-x, 80.0)))
+  def tanh(self, x: DstBuf) -> DstBuf: return 1.0 - 2.0 * self.rcp(1.0 + self.exp(self.minimum(x * 2.0, 80.0)))
+  def maximum(self, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf: return self._binary(VecBin.MAX, a, b, out)
+  def minimum(self, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf: return self._binary(VecBin.MIN, a, b, out)
+  def mad(self, a: DstBuf, b: DstBuf, c: DstBuf, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(a, out); self._emit(VMad(res, a, b, c, a.faces)); return res
+  def where(self, cmp: Cmp, lhs: DstBuf, rhs: VecSrc, t: VecSrc, f: VecSrc, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(lhs, out); self._emit(VSel(res, cmp, lhs, rhs, t, f, lhs.faces)); return res
+  def sum(self, x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(x, out); self._emit(VReduce(Reduce.ADD, axis, res, x, x.faces)); return res
+  def max(self, x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(x, out); self._emit(VReduce(Reduce.MAX, axis, res, x, x.faces)); return res
+  def bcast(self, x: DstBuf, axis: Axis, out: DstBuf | None = None) -> DstBuf:
+    res = self._out(x, out); self._emit(VBcast(axis, res, x, x.faces)); return res
+  def _tile_reduce(self, op: Reduce, width: Literal[16, 32], x: DstBuf, out: DstBuf | None) -> DstBuf:
+    res = self._out(x, out, 8)
+    if x.faces != 8 or res.faces != 8: raise ValueError("tile reductions need 8-face (32x32) DstBufs")
+    self._emit(VTileReduce(op, width, res, x)); return res
+  def tile_sum(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._tile_reduce(Reduce.ADD, 32, x, out)
+  def tile_max(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._tile_reduce(Reduce.MAX, 32, x, out)
+  def face_sum(self, x: DstBuf, out: DstBuf | None = None) -> DstBuf: return self._tile_reduce(Reduce.ADD, 16, x, out)
+  def col_mask(self, x: DstBuf, cmp: Cmp, bound: Scalar, fill: float = float("-inf"), *, causal: bool = False) -> DstBuf:
+    """In place: columns where `col cmp bound` (per row with causal=True: bound + row) become `fill`."""
+    if x.faces != 8: raise ValueError("col_mask requires an 8-face (32x32) DstBuf")
+    self._emit(VColMask(x, cmp, bound, fill, causal)); return x
+  def relative_shift(self, current: DstBuf, previous: DstBuf) -> DstBuf:
+    """Skew two column-reversed relative-logit tiles into attention scores, in place.
+    Output [r,j] reads [(r), (j-r) % 32] from current if j <= r or previous otherwise."""
     if current.faces != 8 or previous.faces != 8: raise ValueError("relative_shift needs two 32x32 tiles")
-    return self._emit(VRelativeShift(current, previous))
-  def vbcast(self, axis: Axis, dst: DstBuf, src: DstBuf, n: int | None = None):
-    return self._emit(VBcast(axis, dst, src, dst.faces if n is None else n))
+    self._emit(VRelativeShift(current, previous)); return current
+  def col_insert(self, dst: DstBuf, src: DstBuf, col: Scalar) -> DstBuf:
+    """Insert column `col` of `src` (32x32 FP32) into column `col` of `dst`, keeping its other columns."""
+    if dst.faces != 8 or src.faces != 8: raise ValueError("col_insert requires 8-face (32x32) DstBufs")
+    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"col_insert col={col} out of range 0..31")
+    self._emit(VColInsert(dst, src, col)); return dst
+  def col_bcast(self, src: DstBuf, col: Scalar, out: DstBuf | None = None) -> DstBuf:
+    """Broadcast column `col` of `src` (32x32 FP32) across all 32 columns."""
+    res = self._out(src, out, 8)
+    if res.faces != 8 or src.faces != 8: raise ValueError("col_bcast requires 8-face (32x32) DstBufs")
+    if isinstance(col, int) and not 0 <= col < 32: raise ValueError(f"col_bcast col={col} out of range 0..31")
+    self._emit(VColBcast(res, src, col)); return res
 
   def compile(self):
     """Compile to a Program (5 core images + listings). No card needed. Cached: the kernel is frozen afterwards."""
     if self._program is None:
+      self.run_epilogue()
       from . import Program
       self._program = Program(self)
     return self._program
@@ -588,12 +669,10 @@ class Kernel:
 
   def __repr__(self) -> str:
     def count(ops: list) -> int:
-      return sum(count(op.body) if isinstance(op, (Loop, DstScope)) else count(op.then_body) + count(op.else_body)
+      return sum(count(op.body) if isinstance(op, (Loop, DstScope, Raw)) else count(op.then_body) + count(op.else_body)
                  if isinstance(op, If) else 1 for op in ops)
-    if self.streams is None: what = f"one stream, {count(self.body)} ops"
-    else: what = "hand-written, " + " ".join(f"{r} {count(ops)}" for r, ops in self.streams.items() if ops)
     return (f"<Kernel {self.name} grid={self.grid} · {len(self.params)} params · {len(self.l1_bufs)} l1 · "
-            f"{len(self.dst_bufs)} dst · {what}>")
+            f"{len(self.dst_bufs)} dst · {count(self.body)} ops>")
 
 def format_ops(ops: list, indent: int = 0) -> str:
   pad, lines = " " * indent, []

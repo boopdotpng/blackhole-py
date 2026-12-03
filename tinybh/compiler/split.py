@@ -48,6 +48,34 @@ class SplitProgram:
 
 def _align(x: int, a: int) -> int: return (x + a - 1) & ~(a - 1)
 
+def _bodies(op) -> tuple[list, ...]:
+  if isinstance(op, (ir.Loop, ir.DstScope, ir.Raw)): return (op.body,)
+  if isinstance(op, ir.If): return (op.then_body, op.else_body)
+  return ()
+
+def _deep(ops: list, raw: bool = True):
+  """Leaf ops through loops, ifs and scopes; through `core` blocks too unless raw=False."""
+  for op in ops:
+    if isinstance(op, ir.Raw) and not raw: continue
+    if bodies := _bodies(op):
+      for b in bodies: yield from _deep(b, raw)
+    else: yield op
+
+def _deep_raw(ops: list):
+  """`core` blocks, wherever they sit in traced control flow."""
+  for op in ops:
+    if isinstance(op, ir.Raw): yield op
+    else:
+      for b in _bodies(op): yield from _deep_raw(b)
+
+def _deep_uses(ops: list) -> set[int]:
+  """Every scalar read in ops, including loop bounds and if conditions."""
+  ids: set[int] = set()
+  for op in ops:
+    ids |= _scalar_uses(op)
+    for b in _bodies(op): ids |= _deep_uses(b)
+  return ids
+
 def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
   pos, first_pos, last_pos, read_cnt = [0], {}, {}, {}
   external: set[str] = set()
@@ -77,11 +105,17 @@ def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
         scan(op.else_body, bs)
       elif isinstance(op, ir.DstScope):
         scan(op.body, branch_start)
+      elif isinstance(op, ir.Raw):
+        for sub in _deep(op.body): raw_dsts.update(d.name for d in (*_dst_reads(sub), *_dst_writes(sub)))
       else:
         for d in _dst_reads(op): touch(d, p, True, branch_start)
         for d in _dst_writes(op): touch(d, p, False, branch_start)
 
+  # A Dst value used in a `core` block is live for the whole kernel: the order cores reach it is the user's sync.
+  raw_dsts: set[str] = set()
   scan(ops, None)
+  for nm in raw_dsts: first_pos[nm], last_pos[nm] = 0, pos[0]
+  external |= raw_dsts
   for d in k.dst_bufs:
     lay.dst_reads[d.name] = (1 << 30) if d.name in external else read_cnt.get(d.name, 0)
 
@@ -193,7 +227,7 @@ def _has_double_scope(ops: list) -> bool:
 def _has_remote_device(ops: list) -> bool:
   for op in ops:
     if isinstance(op, (ir.DmaPut, ir.DmaMcast, ir.SyncAdd)) and op.device is not None: return True
-    if isinstance(op, (ir.Loop, ir.DstScope)) and _has_remote_device(op.body): return True
+    if isinstance(op, (ir.Loop, ir.DstScope, ir.Raw)) and _has_remote_device(op.body): return True
     if isinstance(op, ir.If) and (_has_remote_device(op.then_body) or _has_remote_device(op.else_body)): return True
   return False
 
@@ -212,7 +246,7 @@ def _lower_ops(ops: list) -> list:
       elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
   scan(ops)
 
-  def rewrite(seq: list) -> list:
+  def rewrite(seq: list) -> list:   # `core` blocks (ir.Raw) are left exactly as written
     out = []
     for op in seq:
       if isinstance(op, ir.Loop): out.append(ir.Loop(op.iv, op.start, op.end, op.step, rewrite(op.body)))
@@ -309,6 +343,11 @@ def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
         sub_r, c = walk(op.body)
         if c: changed = True
         active.update(sub_r)
+      elif isinstance(op, ir.Raw):
+        active.add(op.role)
+        for sid in _deep_uses(op.body):
+          s = needed.setdefault(sid, set())
+          if op.role not in s: s.add(op.role); changed = True
       elif isinstance(op, ir.Wait):
         rs = set(ir.ROLES) if op.role is None else {op.role}
         active.update(rs)
@@ -343,6 +382,12 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
   if isinstance(op, ir.DmaPut): return (set(), {"brisc" if op.noc == 0 else "ncrisc"}) if op.l1_src.name == buf_name else (set(), set())
   if isinstance(op, ir.Load): return (set(), {"trisc0"}) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.SLd): return (set(), set(sval_roles.get(op.dst.id, ()))) if op.buf.name == buf_name else (set(), set())
+  if isinstance(op, ir.Raw):   # one access by the block's core
+    w = r = False
+    for sub in _deep(op.body):
+      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
+      w, r = w or bool(sw), r or bool(sr) or (isinstance(sub, ir.SLd) and sub.buf.name == buf_name)
+    return ({op.role} if w else set()), ({op.role} if r else set())
   if isinstance(op, (ir.Loop, ir.DstScope)):
     w: set[ir.Role] = set(); r: set[ir.Role] = set()
     for sub in op.body:
@@ -357,13 +402,26 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
     return w, r
   return set(), set()
 
+def _l1_names(op) -> set[str]:
+  out: set[str] = set()
+  for f in getattr(op, "__slots__", ()):
+    v = getattr(op, f)
+    out.update(x.name for x in (v if isinstance(v, tuple) else (v,)) if isinstance(x, ir.L1Buf))
+  return out
+
 def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], dict[str, tuple[ir.Role, ...]]]:
   sval_roles = _sval_roles(ops)
   cb_prod_role: dict[str, ir.Role] = {}
   cb_cons_roles: dict[str, tuple[ir.Role, ...]] = {}
+  # Only buffers traced ops touch are synced here; one used only in `core` blocks is the user's to sync.
+  traced = {name for op in _deep(ops, raw=False) for name in _l1_names(op)}
+  manual_cb = {op.buf.name for op in _deep(ops) if isinstance(op, ir.CbOp)}
+  if both := traced & manual_cb:
+    raise ValueError(f"L1 buffer(s) {sorted(both)} have cb() calls in a `core` block but traced ops use them too, and the "
+                     "compiler syncs those: drop the cb() calls, or use grid=True and sync it all by hand")
   cur = ops
   for b in list(k.l1_bufs):
-    if b.grid: continue
+    if b.grid or b.name not in traced: continue
     def rewrite_seq(seq: list, in_loop: bool) -> list:
       # First recurse into blocks that internally contain both a write and a remote read of `b`.
       items: list[tuple[object, set[ir.Role], set[ir.Role], bool]] = []
@@ -466,10 +524,71 @@ def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], 
     cur = rewrite_seq(cur, False)
   return cur, cb_prod_role, cb_cons_roles
 
+def _check_raw(ops: list) -> None:
+  # Ops whose core is fixed by what they are (unpack, math, pack, a NoC) must be written in that core's block.
+  for raw in _deep_raw(ops):
+    for o in _deep(raw.body):
+      if isinstance(o, (ir.SyncSet, ir.SSt, ir.L1Copy, ir.L1Zero, ir.CbOp, ir.Wait, ir.SemOp, ir.StallOp, ir.BankOp)): continue   # any core
+      if (r := _op_role(o)) is not None and r != raw.role:
+        raise ValueError(f"{type(o).__name__} runs on {r} but is written in `with k.core({raw.role!r})`"
+                         + (" (mvmul's a=/b= shortcut emits the loads: write them in the trisc0 block)" if isinstance(o, ir.Load) else ""))
+  # A scalar made inside a `core` block exists only on that core.
+  owner: dict[int, tuple[ir.Role, ir.SVal]] = {}
+  def defs(seq: list, role: ir.Role):
+    for op in seq:
+      if isinstance(op, SCALAR_DEFS): owner[op.dst.id] = (role, op.dst)
+      if isinstance(op, ir.Loop): owner[op.iv.id] = (role, op.iv)
+      for b in _bodies(op): defs(b, role)
+  def uses(seq: list, role: ir.Role | None):
+    for op in seq:
+      if isinstance(op, ir.Raw):
+        if role is None: defs(op.body, op.role)
+        uses(op.body, op.role); continue
+      for sid in _scalar_uses(op):
+        if sid in owner and owner[sid][0] != role:
+          r, v = owner[sid]
+          raise ValueError(f"scalar {v} is made inside `with k.core({r!r})` and exists only there, but is used "
+                           f"{'in traced code' if role is None else f'in a {role} block'}; make it outside the block")
+      for b in _bodies(op): uses(b, role)
+  uses(ops, None)
+
+def _raw_dst_kind(op: ir.Raw) -> str | None:
+  """How a `core` block takes part in the Dst handoff between unpack, math and pack."""
+  leaves = list(_deep(op.body))
+  if op.role == "trisc0" and any(isinstance(o, ir.Load) and isinstance(o.dst, ir.DstBuf) for o in leaves): return "dst_load"
+  if op.role == "trisc1" and any(isinstance(o, FPU_OPS + SFPU_OPS) for o in leaves): return "math"
+  if op.role == "trisc2" and any(isinstance(o, ir.Store) for o in leaves): return "pack"
+  return None
+
+def _flatten_raw(seq: list) -> list:
+  out: list = []
+  for op in seq:
+    if isinstance(op, ir.Raw): out.extend(op.body)
+    elif isinstance(op, ir.Loop): out.append(ir.Loop(op.iv, op.start, op.end, op.step, _flatten_raw(op.body)))
+    elif isinstance(op, ir.If): out.append(ir.If(op.cond, _flatten_raw(op.then_body), _flatten_raw(op.else_body)))
+    else: out.append(op)
+  return out
+
 def split_kernel(k: ir.Kernel) -> SplitProgram:
+  _check_raw(k.body)
   ops = _lower_ops(k.body)
   ops, cb_prod_role, cb_cons_roles = _insert_l1_sync(k, ops)
+  # cb() calls written in `core` blocks
+  man_cons: dict[str, set[ir.Role]] = {}
+  for op in _deep(ops):
+    if not isinstance(op, ir.CbOp) or op.buf.name in cb_cons_roles: continue
+    if op.kind in ("reserve", "push"):
+      if cb_prod_role.setdefault(op.buf.name, op.role) != op.role:
+        raise ValueError(f"CB {op.buf.name} has two producers ({cb_prod_role[op.buf.name]}, {op.role})")
+    else: man_cons.setdefault(op.buf.name, set()).add(op.role)
+  cb_cons_roles |= {b: tuple(r for r in ir.ROLES if r in rs) for b, rs in man_cons.items()}
   lay = alloc_layout(k, ops, cb_prod_role=cb_prod_role, cb_cons_roles=cb_cons_roles)
+  # With traced Dst work the compiler owns semaphores 0..2 and runs `core` blocks through the same Dst handoff.
+  traced_dst = any(isinstance(o, FPU_OPS + SFPU_OPS + (ir.Store,)) or (isinstance(o, ir.Load) and isinstance(o.dst, ir.DstBuf))
+                   for o in _deep(ops, raw=False))
+  if traced_dst and any(isinstance(o, ir.SemOp) and o.sem <= 2 for o in _deep(ops)):
+    raise ValueError("semaphores 0..2 carry the compiler's Dst handoff in a kernel with traced unpack/math/pack ops; "
+                     "use semaphores 3+ in `core` blocks")
 
   trisc1_unit: list[str | None] = [None]   # "fpu" | "sfpu"
   dst_dirty_t1: list[bool] = [False]       # TRISC1 wrote Dst since last TRISC2 handoff
@@ -514,6 +633,8 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
         for r in ir.ROLES: out[r].extend(sub[r])
       elif isinstance(op, ir.Wait):
         for r in ir.ROLES if op.role is None else (op.role,): out[r].append(op)
+      elif isinstance(op, ir.Raw):
+        _emit_with_sync(op, op.role, out, trisc1_unit, dst_dirty_t1, dst_pending_t0, _raw_dst_kind(op) if traced_dst else None)
       else:
         role = _op_role(op)
         assert role is not None, f"unhandled op {op}"
@@ -522,59 +643,41 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
 
   raw = project(ops)
   _verify_raw_balance(raw, lay)
-  pruned = {r: _prune_role(raw[r]) for r in ir.ROLES}
+  pruned = {r: _flatten_raw(_prune_role(raw[r])) for r in ir.ROLES}
   sp = SplitProgram(k, lay, pruned)
   verify_split(sp)
   return sp
 
-def from_streams(k: ir.Kernel) -> SplitProgram:
-  assert k.streams is not None
-  cb_prod_role: dict[str, ir.Role] = {}
-  cons: dict[str, set[ir.Role]] = {}
-  def scan(seq: list, role: ir.Role):
-    for op in seq:
-      if isinstance(op, ir.CbOp):
-        if op.kind in ("reserve", "push"):
-          if cb_prod_role.setdefault(op.buf.name, role) != role:
-            raise ValueError(f"CB {op.buf.name} has two producers ({cb_prod_role[op.buf.name]}, {role})")
-        else: cons.setdefault(op.buf.name, set()).add(role)
-      elif isinstance(op, ir.Loop): scan(op.body, role)
-      elif isinstance(op, ir.If): scan(op.then_body, role); scan(op.else_body, role)
-  for r in ir.ROLES: scan(k.streams[r], r)
-  cb_cons_roles = {b: tuple(r for r in ir.ROLES if r in rs) for b, rs in cons.items()}
-  # Dst liveness over the roles laid end to end (unpack, math, pack): conservative, values never share a slot early.
-  flat = [op for r in ir.ROLES for op in k.streams[r]]
-  lay = alloc_layout(k, flat, cb_prod_role=cb_prod_role, cb_cons_roles=cb_cons_roles)
-  streams = {r: list(k.streams[r]) for r in ir.ROLES}
-  _verify_raw_balance(streams, lay)
-  sp = SplitProgram(k, lay, streams)
-  verify_split(sp)
-  return sp
-
 def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
-                    t1_unit: list, dst_dirty_t1: list, dst_pending_t0: list):
+                    t1_unit: list, dst_dirty_t1: list, dst_pending_t0: list, raw_kind: str | None = None):
+  # A `core` block (ir.Raw) is one op of its core and nothing inside it is touched. With traced unpack/math/pack ops
+  # around it (raw_kind set) it goes through the same Dst handoff as the traced op it stands in for.
+  if isinstance(op, ir.Raw) and raw_kind is None:
+    out[role].append(op)
+    return
+  dst_load = raw_kind == "dst_load" or (isinstance(op, ir.Load) and isinstance(op.dst, ir.DstBuf))
+
   if isinstance(op, ir.CbOp):
     if op.kind == "push" and role == "trisc2": out[role].append(ir.BankOp("drain"))
     if op.kind == "pop" and role == "trisc0": out[role].extend([ir.StallOp("sync", "unpack0|unpack1"), ir.BankOp("drain")])
     out[role].append(op)
     return
 
-  if isinstance(op, ir.Load):
-    if op.dst is ir.SrcReg.A:
-      out["trisc0"].extend([ir.StallOp("unpack", "srca_clr"), op])
-    elif op.dst is ir.SrcReg.B:
-      out["trisc0"].extend([ir.StallOp("unpack", "srcb_clr"), op])
-    else:
-      if dst_dirty_t1[0]:
-        out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("post", 0)])
-        out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
-        dst_dirty_t1[0] = False
-      elif not dst_pending_t0[0]:
-        # Gate TRISC0 behind TRISC1 draining any math/sfpu and waiting for any in-flight TRISC2 pack (sem 1).
-        out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 0)])
-        out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
-      out["trisc0"].append(op)
-      dst_pending_t0[0] = True
+  if isinstance(op, ir.Load) and not dst_load:
+    out["trisc0"].extend([ir.StallOp("unpack", "srca_clr" if op.dst is ir.SrcReg.A else "srcb_clr"), op])
+    return
+
+  if dst_load:
+    if dst_dirty_t1[0]:
+      out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("post", 0)])
+      out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
+      dst_dirty_t1[0] = False
+    elif not dst_pending_t0[0]:
+      # Gate TRISC0 behind TRISC1 draining any math/sfpu and waiting for any in-flight TRISC2 pack (sem 1).
+      out["trisc1"].extend([ir.StallOp("sync", "math|sfpu"), ir.SemOp("wait_max", 1, "math|sfpu|sync"), ir.SemOp("post", 0)])
+      out["trisc0"].extend([ir.SemOp("wait_zero", 0, "unpack|sync"), ir.SemOp("get", 0)])
+    out["trisc0"].append(op)
+    dst_pending_t0[0] = True
     return
 
   if role == "trisc1":
@@ -585,9 +688,10 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
       out["trisc1"].extend([ir.SemOp("wait_zero", 2, "math|sfpu|sync"), ir.SemOp("get", 2)])
       dst_pending_t0[0] = False
     is_sfpu = isinstance(op, SFPU_OPS)
-    unit = "sfpu" if is_sfpu else "fpu"
+    unit = "unknown" if isinstance(op, ir.Raw) else "sfpu" if is_sfpu else "fpu"
     if t1_unit[0] is not None and t1_unit[0] != unit:
-      out["trisc1"].append(ir.StallOp("sfpu", "math") if is_sfpu else ir.StallOp("math", "sfpu"))
+      out["trisc1"].append(ir.StallOp("math|sfpu", "math|sfpu") if unit == "unknown" else
+                           ir.StallOp("sfpu", "math") if is_sfpu else ir.StallOp("math", "sfpu"))
     t1_unit[0] = unit
     if isinstance(op, (ir.Matmul, ir.MatmulTile, ir.FpuElw)):
       out["trisc1"].append(ir.StallOp("math", "srca_vld|srcb_vld"))
@@ -602,7 +706,7 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
     dst_dirty_t1[0] = True
     return
 
-  if isinstance(op, ir.Store):
+  if isinstance(op, ir.Store) or raw_kind == "pack":
     if dst_pending_t0[0]:
       out["trisc0"].extend([ir.StallOp("sync", "unpack0"), ir.SemOp("post", 2)])
       out["trisc1"].extend([ir.SemOp("wait_zero", 2, "math|sfpu|sync"), ir.SemOp("get", 2)])
@@ -696,6 +800,9 @@ def _prune_role(seq: list) -> list:
         if t or e:
           needed.add(op.cond.id)
           kept.append(ir.If(op.cond, t, e))
+      elif isinstance(op, ir.Raw):   # kept as written, with every scalar it reads
+        needed.update(_deep_uses(op.body))
+        kept.append(op)
       else:
         needed.update(_scalar_uses(op))
         kept.append(op)
@@ -712,7 +819,8 @@ def _verify_raw_balance(raw: dict[ir.Role, list], lay: Layout) -> None:
     cf_nodes: dict[ir.Role, list] = {r: [] for r in ir.ROLES}
 
     for r in ir.ROLES:
-      for op in seqs[r]:
+      # `core` blocks are counted flat: their loops are per core, so they can't be matched across cores like traced ones.
+      for op in (o for top in seqs[r] for o in (_deep(top.body) if isinstance(top, ir.Raw) else (top,))):
         if isinstance(op, (ir.Loop, ir.If)):
           cf_nodes[r].append(op)
         elif isinstance(op, ir.SemOp):

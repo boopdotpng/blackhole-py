@@ -20,7 +20,7 @@ def _leaves(ops):
     else: yield op
 
 def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
-  sp = split.from_streams(k) if k.streams is not None else split_kernel(k)
+  sp = split_kernel(k)
   lay = sp.layout
   images: dict[str, bytes] = {}
 
