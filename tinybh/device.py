@@ -10,7 +10,6 @@ from .dtype import DType, dtypes
 from .hcq import ACTIVE_GRAPH, Grid, exec_packet
 from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_card
 
-TAG_AICLK = 14
 TAG_ENABLED_TENSIX_COL = 34
 DRAM_BANK_SIZE, DRAM_PAGE_MAX = 0xFF000000, 4096
 NOC_MAX_BURST = 0x4000
@@ -503,18 +502,10 @@ class Device:
       self._boot_dma()
       self._boot_cp()
       self._boot_workers()
-      # Wait briefly for ARC to finish ramping AICLK from idle (800 MHz -> 1350 MHz) so WALL_CLOCK profiling is accurate immediately.
-      ramp_deadline = time.monotonic() + 0.15
-      while self.aiclk_mhz <= 800.0 and time.monotonic() < ramp_deadline:
-        time.sleep(0.005)
     except BaseException:
       self.close()
       raise
     atexit.register(self.close)
-
-  @property
-  def aiclk_mhz(self) -> float:
-    return float(self.card.telemetry(TAG_AICLK))
 
   # ---- Frontend: compile, graph ----
 

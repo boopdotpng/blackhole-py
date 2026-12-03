@@ -42,6 +42,7 @@ EVENTS: dict[str, tuple[str, int]] = {
 NIU = (0xFFB20000, 0xFFB30000)  # NoC0, NoC1
 NIU_MST = {"rd_words": 0x3, "rd_reqs": 0x5, "np_wr_words": 0x8, "p_wr_words": 0x9, "np_wr_reqs": 0xA, "p_wr_reqs": 0xB}
 NIU_SLV = {"slv_rd_words": 0x33, "slv_rd_reqs": 0x35, "slv_np_wr_words": 0x38, "slv_p_wr_words": 0x39}
+AICLK_MHZ = 1350  # the Tensix clock while kernels run; CP timestamps count it
 NOC_WORD = 64  # bytes per NIU data word (a NoC flit; calibrated: 104 cores x 4 KiB DRAM reads = 6656 words)
 
 # The host reads these counters through a NoC0 TLB, so each snapshot adds one NoC0 slave read (1 req, 1 word) per
@@ -59,7 +60,6 @@ class Sample:
   ev: dict[str, np.ndarray]      # Tensix events per worker
   noc: dict[str, np.ndarray]     # worker NIU deltas [2 nocs, workers] per counter
   dram: dict[str, np.ndarray]    # DRAM port NIU deltas [2 nocs, ports]
-  aiclk_mhz: float
 
 
 class HwCounters:
@@ -106,7 +106,7 @@ def format_sample(s: Sample) -> str:
   dram_rd, dram_wr = s.dram["slv_rd_words"].sum(), (s.dram["slv_np_wr_words"] + s.dram["slv_p_wr_words"]).sum()
   noc_rd, noc_wr = s.noc["rd_words"].sum(), (s.noc["np_wr_words"] + s.noc["p_wr_words"]).sum()
   cyc = s.cycles if len(s.cycles) else np.zeros(1, np.int64)
-  lines = [f"{s.name}: {s.us:.2f} us ({s.us * s.aiclk_mhz:.0f} cycles @ {s.aiclk_mhz:.0f} MHz) on {len(s.workers)} cores, "
+  lines = [f"{s.name}: {s.us:.2f} us ({s.us * AICLK_MHZ:.0f} cycles @ {AICLK_MHZ} MHz) on {len(s.workers)} cores, "
            f"core window {cyc.mean():.0f} cycles (min {cyc.min()}, max {cyc.max()})",
            # noc rd: bytes workers pulled in (DRAM + L1); l1 served: bytes other cores read from workers
            f"  dram rd {kib(dram_rd)}  wr {kib(dram_wr)}   noc rd {kib(noc_rd)}  wr {kib(noc_wr)}  "
@@ -127,14 +127,13 @@ def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], 
   ev = launch()
   dev.synchronize(30.0)
   t0, t1 = struct.unpack_from("<2Q", dev.host.mem, dev.profile_ts)
-  mhz = dev.aiclk_mhz
   n1, d1 = c.niu_snapshot(workers)
   cycles, tensix = c.read_tensix(workers)
   noc, dram = _delta(n0, n1), _delta(d0, d1)
   for k in ("slv_rd_words", "slv_rd_reqs"):
     noc[k][0] = np.maximum(noc[k][0] - HOST_READS_WORKER, 0)
     dram[k][0] = np.maximum(dram[k][0] - HOST_READS_DRAM, 0)
-  print(format_sample(Sample(name, max(0, t1 - t0) / mhz, workers, cycles, tensix, noc, dram, mhz)))
+  print(format_sample(Sample(name, max(0, t1 - t0) / AICLK_MHZ, workers, cycles, tensix, noc, dram)))
   return ev
 
 
