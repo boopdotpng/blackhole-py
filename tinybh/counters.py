@@ -1,24 +1,18 @@
-"""Per-kernel hardware counters: Tensix perf counters (FPU/SFPU, unpack, pack, L1, coprocessor stalls) on every worker
+"""Per-launch hardware counters: Tensix perf counters (FPU/SFPU, unpack, pack, L1, coprocessor stalls) on every worker
 and NoC NIU traffic counters on workers and DRAM ports.
 
-Boot the Device with TINYBH_PERF_COUNTERS=1 (set before importing tinybh): the worker firmware then starts every
-counter bank when a launch reaches a core and stops it once all five RISCs of that core are done, so the Tensix counters
-cover exactly that core's share of the kernel. NIU counters run freely; they are differenced around each launch.
-
-    counters = HwCounters(dev)
-    for s in step_graph(graph, counters): print(s.name, s.us, s.fpu_util, s.dram_rd_bytes)
-
-step_graph replays a captured Graph one launch at a time (same order, same arguments) and samples after each.
+For a launch with the EXEC_PROFILE flag, the worker firmware starts every Tensix counter bank when the launch reaches a
+core and stops it once all five RISCs of that core are done (other launches leave the counters alone), so the Tensix counters cover exactly that core's share of the last launch. NIU counters run freely;
+they are differenced around a launch. `k(..., profile=True)` runs one eager launch alone and prints all of them.
 """
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Iterator, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
 from . import fw
-from .hcq import Graph
 
 DEBUG = 0xFFB12000
 # (ref_period, mode, control, out_l, out_h) offsets of each bank (tt-1xx RISCV_DEBUG_REG_PERF_CNT_*)
@@ -100,8 +94,6 @@ class Sample:
 
 class HwCounters:
   def __init__(self, dev: Any, *, l1_mux: int = 0, events: Sequence[str] | None = None):
-    if not fw.PERF_COUNTERS:
-      raise RuntimeError("set TINYBH_PERF_COUNTERS=1 before importing tinybh so the workers bracket launches with the counters")
     self.dev, self.card = dev, dev.card
     self.events = list(events or EVENTS)
     self.by_bank: dict[str, list[tuple[str, int]]] = {}
@@ -156,89 +148,39 @@ class HwCounters:
     return cycles, ev
 
 
+def format_sample(s: Sample) -> str:
+  """Every counter of one launch: its time, NoC/DRAM traffic, then each Tensix event as a mean per core and as a share
+  of each core's own counter window."""
+  kib = lambda b: f"{b / 1024:.1f} KiB"
+  cyc = s.cycles if len(s.cycles) else np.zeros(1, np.int64)
+  lines = [f"{s.name}: {s.us:.2f} us ({s.kernel_cycles:.0f} cycles @ {s.aiclk_mhz:.0f} MHz) on {len(s.workers)} cores, "
+           f"core window {cyc.mean():.0f} cycles (min {cyc.min()}, max {cyc.max()})",
+           f"  dram rd {kib(s.dram_rd_bytes)}  wr {kib(s.dram_wr_bytes)}   noc rd {kib(s.noc_rd_bytes)}  "
+           f"wr {kib(s.noc_wr_bytes)}  l1 served {kib(s.l1_served_bytes)}"]
+  if s.us > 0: lines[-1] += f"   dram {(s.dram_rd_bytes + s.dram_wr_bytes) / s.us / 1e3:.1f} GB/s"
+  hdr = f"  {'event':<22} {'mean/core':>12} {'min':>10} {'max':>10} {'% window':>9}"
+  lines += [hdr, "  " + "-" * (len(hdr) - 2)]
+  for e, v in s.ev.items():
+    lines.append(f"  {e:<22} {v.mean():>12.1f} {v.min():>10} {v.max():>10} {100 * s.frac(e):>8.1f}%")
+  return "\n".join(lines)
+
+
+def profile_launch(dev: Any, workers: Sequence, name: str, launch: Any, timeout: float = 30.0) -> Sample:
+  """Run `launch()` (one eager kernel launch on `workers`, with fw.EXEC_PROFILE set) alone and sample its time and every counter around it."""
+  if (c := getattr(dev, "_counters", None)) is None: c = dev._counters = HwCounters(dev)
+  dev.synchronize(timeout)
+  workers = list(workers)
+  bn, bd = c.niu_baseline(workers)
+  n0, d0 = c.niu_snapshot(workers)
+  with dev.profile() as p:
+    launch()
+  us = p.events()[0].us   # synchronizes
+  n1, d1 = c.niu_snapshot(workers)
+  cycles, ev = c.read_tensix(workers)
+  noc = {k: np.maximum(v - bn[k], 0) for k, v in _delta(n0, n1).items()}
+  dram = {k: np.maximum(v - bd[k], 0) for k, v in _delta(d0, d1).items()}
+  return Sample(name, 0, us, workers, cycles, ev, noc, dram, dev.aiclk_mhz)
+
+
 def _delta(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
   return {k: (b[k] - a[k]) & 0xFFFFFFFF for k in a}
-
-
-def launch_graphs(graph: Graph) -> list[Graph]:
-  """One profiled single-launch Graph per launch of `graph` (built once, cached on the graph)."""
-  cached = getattr(graph, "_single_launch_graphs", None)
-  if cached is not None: return cached
-  out = []
-  for launch in graph.launches:
-    g = Graph(graph.device, profile=True)
-    g.launches = [launch]
-    g._build()
-    out.append(g)
-  graph._single_launch_graphs = out  # type: ignore[attr-defined]
-  return out
-
-
-def step_graph(graph: Graph, counters: HwCounters | None, *, timeout: float = 30.0) -> Iterator[Sample]:
-  """Replay `graph` one launch at a time; yield each launch's isolated time and (with counters) its hardware counters."""
-  dev = graph.device
-  dev.synchronize(timeout)
-  mhz = dev.aiclk_mhz
-  for i, g in enumerate(launch_graphs(graph)):
-    name, _kern, _block, _patches, cores = g.launches[0]
-    workers, _ = dev._launch_layout(cores)
-    if counters is not None:
-      bn, bd = counters.niu_baseline(workers)
-      n0, d0 = counters.niu_snapshot(workers)
-    g(graph.inputs).wait(timeout)   # the inputs the step last ran with
-    us = g.timings()[0].us
-    if counters is None:
-      yield Sample(name, i, us, workers, np.zeros(0), {}, {}, {}, mhz)
-      continue
-    n1, d1 = counters.niu_snapshot(workers)
-    cycles, ev = counters.read_tensix(workers)
-    noc = {k: np.maximum(v - bn[k], 0) for k, v in _delta(n0, n1).items()}
-    dram = {k: np.maximum(v - bd[k], 0) for k, v in _delta(d0, d1).items()}
-    yield Sample(name, i, us, workers, cycles, ev, noc, dram, mhz)
-
-
-_STEP_SLOTS: dict[tuple, Any] = {}
-
-
-def step_multigraph(graphs: Sequence[Graph], counters: Sequence[HwCounters] | None, *,
-                    timeout: float = 60.0) -> Iterator[list[Sample]]:
-  """Like step_graph for the per-rank graphs of a MultiGraph: launch i of every rank runs as its own 2-device
-  MultiGraph (cross-device kernels keep their barrier); yields one Sample per rank."""
-  from .hcq import MultiGraph
-  n = len(graphs[0].launches)
-  if any(len(g.launches) != n for g in graphs): raise ValueError("ranks have different launch counts")
-  devs = [g.device for g in graphs]
-  for d in devs: d.synchronize(timeout)
-  singles = graphs[0].__dict__.get("_single_launch_multigraphs")
-  if singles is None:
-    from .device import SharedPinnedMemory
-    key = tuple(id(d) for d in devs)
-    if key not in _STEP_SLOTS: _STEP_SLOTS[key] = SharedPinnedMemory(devs, 4096)  # pins are a scarce driver resource
-    singles, slots = [], _STEP_SLOTS[key]  # one pinned sync page shared by every single-launch graph
-    for i in range(n):
-      mg = MultiGraph(devs, profile=True)
-      mg.slots = slots
-      for r, g in enumerate(mg.graphs): g.launches = [graphs[r].launches[i]]
-      mg._build()
-      singles.append(mg)
-    graphs[0].__dict__["_single_launch_multigraphs"] = singles
-  mhz = [d.aiclk_mhz for d in devs]
-  for i, mg in enumerate(singles):
-    layouts = [d._launch_layout(g.launches[0][4])[0] for d, g in zip(devs, mg.graphs)]
-    if counters is not None:
-      base = [c.niu_baseline(w) for c, w in zip(counters, layouts)]
-      before = [c.niu_snapshot(w) for c, w in zip(counters, layouts)]
-    mg(graphs[0].inputs, timeout=timeout).wait(timeout)
-    out = []
-    for r, g in enumerate(mg.graphs):
-      name, us, workers = g.launches[0][0], g.timings()[0].us, layouts[r]
-      if counters is None:
-        out.append(Sample(name, i, us, workers, np.zeros(0), {}, {}, {}, mhz[r]))
-        continue
-      n1, d1 = counters[r].niu_snapshot(workers)
-      cycles, ev = counters[r].read_tensix(workers)
-      (bn, bd), (n0, d0) = base[r], before[r]
-      noc = {k: np.maximum(v - bn[k], 0) for k, v in _delta(n0, n1).items()}
-      dram = {k: np.maximum(v - bd[k], 0) for k, v in _delta(d0, d1).items()}
-      out.append(Sample(name, i, us, workers, cycles, ev, noc, dram, mhz[r]))
-    yield out

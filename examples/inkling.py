@@ -2233,10 +2233,6 @@ class Inkling:
     tau = self.prepare_step(rows, prompt=prompt)
     return self.step(prompt, tau, decode_tile_rows(prompt, len(rows)))
 
-  @property
-  def profile(self) -> bool: return self.step.profile
-  @profile.setter
-  def profile(self, v: bool): self.step.profile = self.prefill_step.profile = v   # applies to graphs captured after
 
   def fill_tau(self, buf, positions):
     """Per-row tau tiles (row r of panel p = tau(position of token 32p + r); padding rows 1.0) into a host buffer."""

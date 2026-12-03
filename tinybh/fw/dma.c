@@ -1,8 +1,3 @@
-// The DMA core (COPY:0 queue, core (right, 11)): BRISC runs an HCQ2 queue like the CP's and splits every copy with
-// NCRISC, one NoC each. The host writes the (address, bytes) of a command buffer of 64-byte packets into a ring in L1
-// and bumps DMA_WPTR; BRISC streams the packets (COPY / WAIT / SIGNAL / TIMESTAMP) and retires the buffer in DMA_RPTR.
-// Copies never synchronize with the CP: a command buffer orders itself against kernels with WAIT / SIGNAL packets on
-// the CP's timeline (and the CP against copies with WAIT on this queue's), so copies overlap compute.
 #include "noc.h"
 
 #define NIU DMA_ENGINE
@@ -168,7 +163,6 @@ static void hcq_copy(const u32 *p) {
 NORETURN _dma_boot(void) {
   configure_csr(0);
   invalidate_icache();
-  enable_clock_gating();
   noc_init(0);
   write32(DMA_NCRISC_SYNC, 0);
   write32(DMA_COPY_GO, 0);

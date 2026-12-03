@@ -12,13 +12,15 @@ enum { MCAST_BUF, READ_BUF, WRITE_BUF, ATOMIC_BUF };
 #define OUTSTANDING(niu, tid) (NOC_REGS(niu) + NOC_OUTSTANDING + (tid) * 4)
 #define OUTGOING(niu, tid) (NOC_REGS(niu) + NOC_OUTGOING + (tid) * 4)
 #define STATIC_VC(vc) (CTRL_VC_STATIC | (vc) << 13)
+// NOC_BRCST_EXCLUDE: leave out the tiles of a broadcast rectangle with x >= x0 and y >= y0 (NoC0 coordinates)
+#define BRCST_EXCLUDE_GE(x0, y0) (1u << 22 | 1u << 21 | 1u << 20 | (y0) << 14 | (x0) << 8)
 
 void noc_init(u32 niu);
 void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap);
 void noc_wait(u32 niu, u32 tid, u32 acked);
 void noc_write(u32 niu, u32 lo, u32 hi, u32 local, u32 size);
 void noc_atomic_inc(u32 niu, u32 remote, u32 coord);
-u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 size, u32 tid, u32 acked);
+u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 exclude, u32 size, u32 tid, u32 acked);
 u32 noc_acks(u32 niu);
 void noc_wait_acks(u32 niu, u32 tid, u32 before, u32 expect);
 void noc_send_rect_flush(u32 niu, u32 tid);

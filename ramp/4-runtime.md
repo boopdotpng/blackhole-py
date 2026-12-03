@@ -19,7 +19,7 @@ Every worker's L1 has the same fixed layout. The first 2.25 KiB belong to the fi
 | `0x00000` | 4 B | `jal` into the firmware (BRISC starts at address 0 when it leaves reset) |
 | `0x00004` | 44 B | core + device info, written once at boot: device id, core x/y/id, own NoC coord, grid size, # workers, # DRAM banks |
 | `0x00030` | 12 B | firmware handshakes: `NCRISC_GO`, `WORK_READY`, and `STEP_EPOCH` (the launch word the firmware polls) |
-| `0x00040` | 2 × 192 B | dispatch slots, written by the CP: 128 B of kernel args, the 5 entry PCs, completion mode, ctrl bytes, icache-invalidate flag |
+| `0x00040` | 2 × 192 B | dispatch slots, written by the CP: 128 B of kernel args, the 5 entry PCs, completion mode, ctrl bytes |
 | `0x001C0` | 8 B | column completion counter (only used on the column leader) |
 | `0x001C8` | 48 B | DRAM port coords (8 banks × 3 ports) |
 | `0x001F8` | 8 B | ethernet bridge coords (multi-card) |
@@ -62,14 +62,15 @@ Compute queue packets:
   - hits GO! and starts execution. 
 - SIGNAL waits for in-flight kernels to finish (drain), then writes a u64 value to an address. The host and the other queue watch these values to know when work is done.
 - WAIT polls a u64 at a NoC address until >= or == a value
-- TIMESTAMP for profiling and kernel times (uses the wall clock register on the CP)
-- PROFILE_SET for where the CP should write per-kernel timing records (wall clock when it prepared the launch, and when it hit GO) (this should not be in the queue, note to remove later)
+- TIMESTAMP writes the CP's wall clock to an address once in-flight kernels finish; `k(..., profile=True)` puts one before and one after a single launch and also prints the Tensix/NoC counters, which the worker firmware starts and stops around launches whose EXEC has the `EXEC_PROFILE` flag
 
 A graph is just a list of hcq2 commands! You can trace a model graph, record all the HCQ2 packets it builds, save those packets in host sysmem, and then point the CP core at it with one ring entry + doorbell. That allows you to run an entire model forward/backward pass in one command. 
 
 There is some hidden complexity here, regarding the way kernels are uploaded to each core. A core can only execute what's in its L1 memory. Unlike a GPU, it cannot execute from dram. This means every time you have to run a kernel on a core, you have to upload the kernel (all 5 cores' code) to every worker core it runs on, which takes time. Across Inkling's 47 kernels (our inference engine in `engine/`), the median is ~12 KiB and the biggest is 36 KiB; a decode step launches 403 kernels (16-17 unique, ~186 KiB of code). This overhead across tens of thousands of launches noticeably slows execution. To solve this issue, we "double-buffer" kernel uploads. 
 
 All unique kernels in your graph are uploaded to the CP's L1 before graph execution, and we reserve two kernel slots in every worker's L1. When kernel N is running, we can prefetch kernel N+1's code and multicast it to every core's 2nd kernel slot. Then, when kernel N jumps back to firmware, firmware can jump into kernel N+1. Kernel N+2 then goes back into the first slot, and so on. 
+
+The CP's L1 from `0x18000` to the end (~1.4 MiB) is the kernel cache. The host writes each distinct kernel there once, the first time it is launched, and it stays for the life of the device; an EXEC names its kernel by that address. Every EXEC multicasts the kernel's code into the slot the previous kernel isn't using, so the CP doesn't track what the workers already hold, and the workers invalidate their instruction caches on every launch. Inkling uses 34 kernels, ~470 KiB.
 
 > a NoC multicast is one core writing to many other cores, specified by a rectangle. The exact same bytes are written to each core. 
 

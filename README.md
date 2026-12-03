@@ -7,7 +7,7 @@ No `tt-metal`, no `ttnn`, no `tt-umd`, no `tt-llk`. ~1.0 µs back-to-back launch
 pip install -e .
 ```
 
-### Write a kernel, capture a graph, profile it
+### Write a kernel, profile it, capture a graph
 
 ```python
 import numpy as np
@@ -23,20 +23,20 @@ def rmsnorm(x: DRAM, g: DRAM, y: DRAM, *, width: int, eps: float = 1e-6):
   bh.store(ly, dx * inv_rms * dg, dtypes.bf16)
   bh.dma_write(y, ly, 2048)
 
-norm = bh.kernel(rmsnorm, grid=(14, 8), width=1024)   # compiles + uploads on first call
+norm = bh.kernel(rmsnorm, grid=(11, 8), width=1024)   # compiles + uploads on first call
 
 x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
 g = bh.array(np.ones((32, 32)), dtypes.bf16)
 y = bh.zeros((32, 32))                                 # bf16 by default
 
 norm(x=x, g=g, y=y).wait()                # eager: one launch
+norm(x=x, g=g, y=y, profile=True)         # eager, runs alone, prints its time and every hardware counter
 
-@bh.graph(profile=True)                   # graph: every kernel call in the function, replayed as one submission
+@bh.graph                                 # graph: every kernel call in the function, replayed as one submission
 def step(x, g, y):
   norm(x=x, g=g, y=y)
 
 step(x, g, y).wait()                      # 1st call captures; later calls replay with these Buffers patched in
-print(step.capture(x, g, y).profile_summary())
 ```
 
 ### Overlap copies with kernels

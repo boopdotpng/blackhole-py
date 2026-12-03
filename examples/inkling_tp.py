@@ -178,11 +178,6 @@ class InklingTP:
       except Exception: pass
     self.link.close()
 
-  @property
-  def profile(self) -> bool: return self.step.profile
-  @profile.setter
-  def profile(self, v: bool): self.step.profile = self.prefill_step.profile = v   # applies to graphs captured after
-
   def _fence_all(self, timeout: float):
     for d in self.devs: d.last_event().wait(timeout)
 

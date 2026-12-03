@@ -7,13 +7,12 @@ import numpy as np
 from . import fw
 from .compiler import Program, ir, isa
 from .dtype import DType, dtypes
-from .hcq import ACTIVE_GRAPH, Profiler, pack_phys_rect
+from .hcq import ACTIVE_GRAPH, Grid, Profiler, exec_packet
 from .pci import Card, Core, CoreRect, HostMemory, Words, buffer_address, open_card
 
 TAG_AICLK = 14
 TAG_ENABLED_TENSIX_COL = 34
 DRAM_BANK_SIZE, DRAM_PAGE_MAX = 0xFF000000, 4096
-PROGRAM_CACHE_BYTES = 10 << 20
 NOC_MAX_BURST = 0x4000
 HOST_DTYPES = {dtypes.bool: "bool", dtypes.u8: "uint8", dtypes.i32: "int32", dtypes.u32: "uint32",
                dtypes.u64: "uint64", dtypes.fp16: "float16", dtypes.bf16: "uint16", dtypes.fp32: "float32",
@@ -472,8 +471,8 @@ class Device:
     self.index, self.rank, self.num_devices = index, 0, 1
     self.link: Any = None
     self.card, self.booted, self.closed = open_card(index), False, False
-    self._launch_layouts: dict[Any, tuple[list[Core], list[CoreRect]]] = {}
     self._profiler: Profiler | None = None
+    self._counters = None   # tinybh.counters.HwCounters, set up on the first profile=True launch
     self._loaded: dict[Program, Loaded] = {}
     try:
       self.cols = (self.card.telemetry(TAG_ENABLED_TENSIX_COL) & 0x3FFF).bit_count()
@@ -481,7 +480,7 @@ class Device:
       self.dram_banks = 7 if self.card.name == "p100a" else 8
       right = 2 + self.cols
       self.dma_core, self.cp_core, self.grid = (right, 11), (right, 10), ((1, 2), (right, 11))
-      self.worker_rects = (((1, 2), (7, 11)), ((10, 2), (right - 1, 11)), ((right, 2), (right, 9)))
+      self.worker_rects = (((1, 2), (right - 1, 11)), ((right, 2), (right, 9)))   # host multicasts pass over cols 8-9
       self.workers = [(x, y) for x in range(1, right + 1) if x not in (8, 9) for y in range(2, 12)
                       if (x, y) not in (self.dma_core, self.cp_core)]
       self._reset(self.grid)
@@ -497,9 +496,8 @@ class Device:
       self._pinned: set[PinnedMemory | SharedPinnedMemory] = set()
       arena = 2 << 20
       self.dma = DMA(self.card, self.host, stage_base, stage_size, self.alloc_host(arena, align=4096), arena)
-      self._program_base = self.alloc_dram(PROGRAM_CACHE_BYTES)
-      self._program_used = 0
-      self._prog_cache: dict[bytes, int] = {}
+      self._kernels: dict[bytes, int] = {}   # packed kernel -> its address in the CP's L1
+      self._kernels_top = fw.CP_KERNELS
       self._cp_submitted = 0
       # Each ring slot holds up to 4 packets (TS0 + EXEC + TS1 + SIGNAL = 256B) + 128B kernargs.
       self._run_slot_stride = 256 + fw.ARG_BYTES
@@ -524,33 +522,38 @@ class Device:
   # ---- Frontend: compile, graph, profile ----
 
   def load(self, program: Program) -> Loaded:
-    """Upload a Program's code to this device once (Kernel calls do this on first use)."""
+    """Put a Program's code in the CP's kernel cache once (Kernel calls do this on first use)."""
     if (ld := self._loaded.get(program)) is None:
-      addr, nbytes, key = self.upload_program(program.images, ctrl_bytes=program.layout.ctrl_bytes)
-      ld = self._loaded[program] = Loaded(program, addr, nbytes, key, self._grid_cores(program.kernel.grid))
+      addr, nbytes = self.load_code(program.images, ctrl_bytes=program.layout.ctrl_bytes)
+      ld = self._loaded[program] = Loaded(program, addr, nbytes, self.launch_grid(program.kernel.grid))
     return ld
 
-  def _grid_cores(self, grid: tuple[int, ...] | None) -> Sequence[Core | CoreRect] | None:
-    if grid is None: return None
+  def launch_grid(self, grid: tuple[int, ...] | None) -> Grid:
+    """A kernel grid as (gx, gy, n): the first n workers of the gx x gy block of logical worker columns x rows, in
+    column-major order. `(n,)` is the first n workers, `(gx, gy)` a block, None every worker (138 on p150a: the CP and
+    DMA cores end the last column)."""
+    if grid is None: return self.cols, 10, len(self.workers)
     if len(grid) == 1:
       n = grid[0]
       if not 1 <= n <= len(self.workers): raise ValueError(f"grid ({n},) exceeds {len(self.workers)} workers")
-      return self.workers[:n]
+      return self.cols, 10, n
     if len(grid) == 2:
       gx, gy = grid
-      if gx == self.cols and gy == 10: return None  # full grid (138 workers on P150 / 118 on P100a)
-      return self.worker_grid(gx, gy)
+      if (gx, gy) == (self.cols, 10): return self.launch_grid(None)
+      if not (1 <= gx <= self.cols and 1 <= gy <= (8 if gx == self.cols else 10)): raise ValueError(f"invalid worker grid {grid}")
+      return gx, gy, gx * gy
     raise ValueError(f"unsupported grid shape {grid!r}")
+
+  def grid_workers(self, grid: Grid) -> list[Core]:
+    """The physical cores of a launch_grid, in order."""
+    gx, gy, n = grid
+    return [(x + (3 if x >= 7 else 1), y + 2) for x in range(gx) for y in range(gy)][:n]
 
   def profile(self) -> Profiler:
     """Profile eager kernel launches using CP PKT_TIMESTAMP."""
     return Profiler(self)
 
   # ---- Low-level runtime ----
-
-  def worker_grid(self, gcols: int, grows: int) -> list[Core]:
-    if not (1 <= gcols <= self.cols - 1 and 1 <= grows <= 10): raise ValueError("invalid worker grid")
-    return [(wx + (3 if wx >= 7 else 1), wy + 2) for wx in range(gcols) for wy in range(grows)]
 
   def synchronize(self, timeout: float = 10.0):
     self.dma.synchronize(timeout)
@@ -649,16 +652,19 @@ class Device:
     self.heap = offset + size
     return offset
 
-  def upload_program(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int, int]:
-    """Install immutable code in the DRAM arena. Graph packets retain these addresses until close."""
-    blob, key = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
-    if blob not in self._prog_cache:
-      if self._program_used + len(blob) > PROGRAM_CACHE_BYTES: raise MemoryError("10 MiB device program arena is full")
-      addr = self._program_base + self._program_used
-      self.dma.copyin(addr, blob)
-      self._prog_cache[blob] = addr
-      self._program_used += len(blob)
-    return self._prog_cache[blob], len(blob), key
+  def load_code(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int]:
+    """Write a kernel into the CP's L1 (once per distinct kernel) and return (address, bytes). It stays there for the
+    life of the Device: PKT_EXECs (and captured graphs) name kernels by this address, and the CP multicasts the code to
+    the workers from it on every launch."""
+    blob = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
+    if (addr := self._kernels.get(blob)) is None:
+      addr = self._kernels_top
+      if addr + len(blob) > fw.L1_SIZE:
+        raise MemoryError(f"CP kernel cache is full: {len(self._kernels)} kernels use {addr - fw.CP_KERNELS} of "
+                          f"{fw.L1_SIZE - fw.CP_KERNELS} bytes, {len(blob)} more requested")
+      self.card.write(self.cp_core, addr, blob)   # lands before any later doorbell (posted writes, same core, in order)
+      self._kernels[blob], self._kernels_top = addr, addr + len(blob)
+    return addr, len(blob)
 
   def submit_cp(self, cmdbuf_addr: int, cmdbuf_bytes: int, timeout: float = 10.0) -> int:
     """Enqueue one Indirect Buffer (cmdbuf_addr, cmdbuf_bytes) on the Command Processor."""
@@ -676,47 +682,14 @@ class Device:
     self._cp_submitted = seq
     return seq
 
-  def _launch_layout(self, cores: Sequence[Core | CoreRect] | None) -> tuple[list[Core], list[CoreRect]]:
-    targets = self.worker_rects if cores is None else tuple(cores)
-    key = tuple(tuple(t) if isinstance(t[0], int) else (tuple(t[0]), tuple(t[1])) for t in targets)
-    if key in self._launch_layouts: return self._launch_layouts[key]
-    def covers(target: Core | CoreRect, core: Core) -> bool:
-      if isinstance(target[0], int): return tuple(target) == core
-      (x0, y0), (x1, y1) = target
-      return x0 <= core[0] <= x1 and y0 <= core[1] <= y1
-    if all(isinstance(target[0], int) for target in targets):
-      selected = {tuple(target) for target in targets}
-      workers = [core for core in self.workers if core in selected]
-    else:
-      workers = [core for core in self.workers if any(covers(t, core) for t in targets)]
-    if not workers: raise ValueError("kernel launch needs at least one worker")
-    rectangles, previous = [], {}
-    for x in sorted({x for x, _ in workers}):
-      ys = sorted(y for cx, y in workers if cx == x)
-      runs = []
-      for y in ys:
-        if runs and runs[-1][1] + 1 == y: runs[-1] = (runs[-1][0], y)
-        else: runs.append((y, y))
-      for y0, y1 in runs:
-        index = previous.get((y0, y1))
-        if index is not None and rectangles[index][1][0] == x - 1:
-          rectangles[index] = (rectangles[index][0], (x, y1))
-        else:
-          previous[y0, y1] = len(rectangles)
-          rectangles.append(((x, y0), (x, y1)))
-    self._launch_layouts[key] = workers, rectangles
-    return workers, rectangles
-
-  def _launch_exec(self, prog_addr: int, prog_bytes: int, prog_key: int, args: bytes,
-                   cores: Sequence[Core | CoreRect] | None, name: str = "kernel", *, flags: int = 0) -> Event:
-    workers, targets = self._launch_layout(cores)
+  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, name: str = "kernel", *,
+                   flags: int = 0) -> Event:
     slot = self.kernel_sequence % fw.CP_DEPTH
     if prev := self._run_ring_seq[slot]: self.kernel_signal.wait(prev)
     cmd_off = self._run_ring_off + slot * self._run_slot_stride
     args_off = cmd_off + 256
     if args: self.host.mem[args_off:args_off + len(args)] = args
     args_addr = self.host.noc_addr + args_off if args else 0
-    rects = [pack_phys_rect(t) for t in targets]
     sequence = self.kernel_sequence + 1
 
     off = cmd_off
@@ -726,10 +699,7 @@ class Device:
       struct.pack_into("<16I", self.host.mem, off, fw.PKT_TIMESTAMP, 0, ts0_addr & 0xFFFFFFFF, ts0_addr >> 32, *(0,) * 12)
       off += 64
 
-    struct.pack_into("<16I", self.host.mem, off,
-                     fw.PKT_EXEC, flags, prog_addr & 0xFFFFFFFF, prog_addr >> 32, prog_bytes, prog_key,
-                     args_addr & 0xFFFFFFFF, args_addr >> 32, len(workers), (len(args) << 8) | len(rects),
-                     *rects, *(0,) * (6 - len(rects)))
+    self.host.mem[off:off + 64] = exec_packet(kern_addr, kern_bytes, grid, args_addr, len(args), flags)
     off += 64
 
     if ts1_addr:
@@ -747,17 +717,17 @@ class Device:
     self.submit_cp(self.host.noc_addr + cmd_off, off - cmd_off)
     return Event(self, sequence)
 
-  def run(self, images: dict[str, bytes], args: bytes = b"", cores: Sequence[Core | CoreRect] | None = None,
+  def run(self, images: dict[str, bytes], args: bytes = b"", grid: tuple[int, ...] | None = None,
           data: dict[int, bytes] | None = None, *, ctrl_bytes: int = 0, name: str = "raw") -> int:
-    """Launch raw per-role code `images` on `cores` (default: every worker) with up to 128 bytes of `args`."""
+    """Launch raw per-role code `images` on `grid` (as a kernel's; default: every worker) with up to 128 bytes of `args`."""
     if len(args) > fw.ARG_BYTES: raise ValueError(f"kernel args ({len(args)} B) exceed {fw.ARG_BYTES} B")
-    prog_addr, prog_bytes, prog_key = self.upload_program(images, ctrl_bytes=ctrl_bytes)
+    kern_addr, kern_bytes = self.load_code(images, ctrl_bytes=ctrl_bytes)
+    g = self.launch_grid(grid)
     if data:
-      _, targets = self._launch_layout(cores)
       self.synchronize()
-      for target in targets:
-        for addr, blob in data.items(): self.card.write(target, addr, blob)
-    return self._launch_exec(prog_addr, prog_bytes, prog_key, args, cores, name=name).sequence
+      for core in self.grid_workers(g):
+        for addr, blob in data.items(): self.card.write(core, addr, blob)
+    return self._launch_exec(kern_addr, kern_bytes, args, g, name=name).sequence
 
   def close(self):
     if self.closed: return
@@ -882,18 +852,18 @@ def raw_array(x, dtype: DType | str | None = None, *, device: Device | int = 0, 
   return raw_empty(x.shape, dt, device=device, bank=bank).copy_from(x)
 
 class Loaded:
-  """A Program uploaded to one device: where its code lives and which cores it launches on by default."""
-  __slots__ = ("program", "name", "prog_addr", "prog_bytes", "prog_key", "cores", "args_bytes", "uses_remote_device")
-  def __init__(self, program: Program, prog_addr: int, prog_bytes: int, prog_key: int, cores: Sequence[Core | CoreRect] | None):
+  """A Program loaded on one device: where its code lives in the CP's L1 and the grid it launches on by default."""
+  __slots__ = ("program", "name", "prog_addr", "prog_bytes", "grid", "args_bytes", "uses_remote_device")
+  def __init__(self, program: Program, prog_addr: int, prog_bytes: int, grid: Grid):
     self.program, self.name = program, program.name
-    self.prog_addr, self.prog_bytes, self.prog_key, self.cores = prog_addr, prog_bytes, prog_key, cores
+    self.prog_addr, self.prog_bytes, self.grid = prog_addr, prog_bytes, grid
     self.args_bytes, self.uses_remote_device = program.args_bytes, program.uses_remote_device
   def __repr__(self) -> str: return f"<Loaded {self.name} {self.prog_bytes} B @ {self.prog_addr:#x}>"
 
 def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = None,
-           cores: Sequence[Core | CoreRect] | None = None, tag: str | None = None) -> Event:
+           grid: tuple[int, ...] | None = None, tag: str | None = None, profile: bool = False) -> Event:
   """Kernel.__call__: launch now, or record into the @graph being captured. The device is `dev=`, else the one every
-  Buffer arg lives on."""
+  Buffer arg lives on; `grid=` overrides the kernel's. profile=True runs it alone and prints its time and hardware counters."""
   bound = program.bind(*args, **kwargs)
   bufdevs = {v.device for v in bound.values() if isinstance(v, Buffer)}
   if (target := dev) is None:
@@ -902,10 +872,19 @@ def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = 
     target = next(iter(bufdevs))
   if bufdevs - {target}: raise ValueError(f"{program.name}(): Buffer args belong to another Device")
   ld = target.load(program)
-  cores = ld.cores if cores is None else cores
+  g = ld.grid if grid is None else target.launch_grid(grid)
   block = program.pack(bound)
   if (cap := ACTIVE_GRAPH.get()) is not None:
-    cap.record(target, ld, bound, block, cores, tag)
+    if profile: raise ValueError(f"{program.name}(): profile=True is eager only, not inside a @graph")
+    cap.record(target, ld, bound, block, g, tag)
     return Event(target, 0)
   flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
-  return target._launch_exec(ld.prog_addr, ld.prog_bytes, ld.prog_key, block, cores, name=tag or ld.name, flags=flags)
+  name = tag or ld.name
+  if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, name=name, flags=flags)
+  from .counters import format_sample, profile_launch
+  evs: list[Event] = []
+  s = profile_launch(target, target.grid_workers(g), name,
+                     lambda: evs.append(target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, name=name,
+                                                           flags=flags | fw.EXEC_PROFILE)))
+  print(format_sample(s))
+  return evs[0]

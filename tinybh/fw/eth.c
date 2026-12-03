@@ -1,12 +1,3 @@
-// Resident ERISC1 transparent NoC-over-Ethernet packet bridge.
-//
-// ERISC0 keeps the vendor base firmware untouched; ERISC1 uses only TT-Link TX queue 2 (already configured
-// by base firmware in TT-link mode) and NoC1 for local delivery so it never collides with ERISC0 or worker NoC0.
-//
-// Workers enqueue cross-device packets (ETH_OP_PUT / ETH_OP_MCAST / ETH_OP_ATOMIC) into a lock-free 64-slot x 2 KiB
-// TX ring via NoC atomic INCR_GET on ETH_TX_TICKET. ERISC1 coalesces contiguous ready slots (up to 16 slots = 32 KiB)
-// into a single TXQ2 burst to the peer ERISC1's RX ring, delivers incoming RX packets directly into local worker L1
-// (pipelining consecutive PUT writes before their completion atomics), and handles CP pre-launch sync barriers.
 #include "noc.h"
 
 #define ETH_NOC        1u

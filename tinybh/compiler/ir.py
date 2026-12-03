@@ -593,11 +593,11 @@ class Kernel:
       self._program = Program(self)
     return self._program
 
-  def __call__(self, *args, dev=None, cores=None, tag: str | None = None, **kwargs):
+  def __call__(self, *args, dev=None, grid=None, tag: str | None = None, profile: bool = False, **kwargs):
     """Run the kernel now on the device its Buffer args live on (or `dev=`); while a @bh.graph function is being
-    captured, it is recorded instead. Compiles on first call and uploads on first use per device."""
+    captured, it is recorded instead. `grid=` overrides the kernel's grid for this call. Compiles on first call and uploads on first use per device."""
     from ..device import launch
-    return launch(self.compile(), args, kwargs, dev=dev, cores=cores, tag=tag)
+    return launch(self.compile(), args, kwargs, dev=dev, grid=grid, tag=tag, profile=profile)
 
   def __repr__(self) -> str:
     def count(ops: list) -> int:

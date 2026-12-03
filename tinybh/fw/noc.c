@@ -123,13 +123,12 @@ void noc_atomic_inc(u32 niu, u32 remote, u32 coord) {
   wait_idle(c);
 }
 
-// Send bytes from the CP (outside worker rects) to a physical NoC0 rectangle (c0 << 12 | c1) of worker tiles:
-// unicast when c0 == c1, non-self-including multicast otherwise, on STATIC_VC(5). The NoC orders two writes at
-// the receiver only where their bytes overlap, so anything a later write publishes must be sent `acked` and
-// waited for (noc_wait_acks) first. Returns the number of acks to expect.
-u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 size, u32 tid, u32 acked) {
+// Send bytes from the CP to a physical NoC0 rectangle (c0 << 12 | c1) of worker tiles, minus the NOC_BRCST_EXCLUDE
+// quadrant `exclude`: unicast when c0 == c1, non-self-including multicast otherwise, on STATIC_VC(5). The NoC orders two
+// writes at the receiver only where their bytes overlap, so anything a later write publishes must be sent `acked` and
+// waited for (noc_wait_acks) first: every receiving tile acks each packet. Returns the number of packets.
+u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 exclude, u32 size, u32 tid, u32 acked) {
   u32 c0 = (phys_rect >> 12) & 0xFFF, c1 = phys_rect & 0xFFF, packets = 0;
-  u32 tiles = ((c1 & 63) - (c0 & 63) + 1) * ((c1 >> 6) - (c0 >> 6) + 1);
   u32 brcst = c0 != c1, self = noc_coord(niu);
   volatile u32 *c = CMD_BUF(niu, brcst ? MCAST_BUF : WRITE_BUF);
   for (u32 done = 0; done < size; done += NOC_MAX_BURST, packets++) {
@@ -140,10 +139,10 @@ u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 size, u32 t
     c[PACKET_TAG] = tid << 10;
     c[CTRL] = CTRL_WRITE | (brcst ? CTRL_BRCST_PACKET : 0) | (acked ? CTRL_RESP_MARKED : 0) | STATIC_VC(5);
     c[AT_LEN_BE] = MIN(size - done, NOC_MAX_BURST);
-    c[AT_LEN_BE_1] = 0; c[AT_DATA] = 0; c[BRCST_EXCLUDE] = 0;
+    c[AT_LEN_BE_1] = 0; c[AT_DATA] = 0; c[BRCST_EXCLUDE] = brcst ? exclude : 0;
     send(c);
   }
-  return acked ? packets * tiles : 0;
+  return packets;
 }
 
 u32 noc_acks(u32 niu) { return read32(NOC_REGS(niu) + NOC_WR_ACK_RECEIVED); }

@@ -9,7 +9,7 @@ from .split import Layout
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
 ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
-ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (call.S saves/restores ra, sp, s0-s11)
+ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (the firmware keeps nothing in registers across a kernel)
 
 _INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: isa.blt, isa.bltu: isa.bgeu, isa.bgeu: isa.bltu}
 

@@ -33,7 +33,7 @@
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_CTRL_BYTES  0xA0     // kernel control bytes to zero on return (<= CTRL_MAX)
-#define SLOT_ICACHE_INV  0xA4     // 1 on code-cache miss (invalidate icache), 0 on hit
+#define SLOT_PROFILE     0xA4     // 1: bracket this launch with the Tensix perf counters (EXEC_PROFILE)
 #define SLOT_BYTES       0xA8     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
@@ -42,7 +42,7 @@
 #define ETH_LINK_COORDS  0x1F8    // up to 4 x u16 logical (translated) coords of active ERISC bridge tiles, valid on both NoCs
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
-// code starts at CODE_SLOT_BASE and kernel data starts at CTRL_BASE.
+// launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
 #define WORKER_FW_BASE   0x200
 #define WORKER_FW_END    0x900
 #define CODE_SLOT_BASE   0x900
@@ -70,25 +70,23 @@
 #define CP_RING          0x5000   // CP_DEPTH x CP_IB_BYTES indirect buffer ring
 #define CP_DEPTH         64
 #define CP_IB_BYTES      32
-#define CP_PROG_CACHE    0x6000   // resident worker code-arena cache directory (up to 128 entries)
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
-#define CP_PROG_STAGE    0x18000  // staging for program binary cache fills (header + one code slot)
+#define CP_KERNELS       0x18000  // kernel cache: every loaded kernel (header + code), written by the host, up to L1_SIZE
 #define CP_PKT_BYTES     64       // fixed 64-byte HCQ2 packet size
 
 // Minimal HCQ2 packet opcodes (64 bytes each, 16 x u32)
 #define PKT_NOP          0
-#define PKT_EXEC         1
-#define PKT_EXEC_BARRIER 2
+#define PKT_EXEC         1        // p[2] kernel addr in CP L1, p[3] kernel bytes, p[4..5] args lo/hi,
+                                  // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes
 #define PKT_WAIT         3
 #define PKT_SIGNAL       4
 #define PKT_TIMESTAMP    5
-#define PKT_PROFILE_SET  6
 #define PKT_COPY         7        // DMA queue only: p[2..6] = dst lo/hi, src lo/hi, bytes
 #define EXEC_SYNC_ETH    (1u << 0) // PKT_EXEC flag: synchronize peer CP over ERISC before launch
-#define SIGNAL_NO_PROF   (1u << 0) // PKT_SIGNAL flag: intermediate sync signal (do not close profiler)
+#define EXEC_PROFILE     (1u << 1) // PKT_EXEC flag: workers start/stop their perf counters around this launch
 
-// Program bundle header (first 64 bytes at prog_addr in DRAM/host)
+// Kernel header (first 64 bytes of each kernel in CP_KERNELS)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
 
 // ---- DMA core L1 (COPY:0 queue, core (right, 11)): an HCQ2 ring like the CP's ----
@@ -115,10 +113,10 @@
 #define DMA_STAGING      0x10000  // 2 engines x DMA_SLOTS x DMA_BATCH
 
 #define LOCAL_MEM                0xFFB00000  // each RISC's private data RAM
-#define RETURN_PC                (LOCAL_MEM + 0x7F0) // kernel return vector: return PC, then saved sp
+#define RETURN_PC                (LOCAL_MEM + 0x7F0) // where fw.RET_STUB jumps at the end of a kernel (set at boot)
+#define TRISC_ID                 (LOCAL_MEM + 0x7F4) // this TRISC's index (0..2), set at boot
 #define STACK_TOP                0xFFB01FF0
 #define TRISC_STACK_TOP          0xFFB00FF0
-#define TDMA_CLK_GATE_EN         0xFFB11024
 #define SOFT_RESET               0xFFB121B0
 // Tensix perf counter banks (RISCV_DEBUG_REG_PERF_CNT_*): control words of INSTRN_THREAD, TDMA_UNPACK, FPU, L1, TDMA_PACK.
 // A rising edge of bit 0 zeroes and starts a bank, of bit 1 stops it; every event of a bank counts at once.
@@ -133,7 +131,6 @@
 #define TRISC_RESET_PC_OVERRIDE  0xFFB12234
 #define NCRISC_RESET_PC          0xFFB12238
 #define NCRISC_RESET_PC_OVERRIDE 0xFFB1223C
-#define DEST_CG_CTRL             0xFFB12240
 
 // ---- Tensix MMIO windows ----
 #define REGFILE                0xFFE00000  // this thread's 64 Tensix GPRs
