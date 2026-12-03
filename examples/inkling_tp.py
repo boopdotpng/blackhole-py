@@ -132,12 +132,6 @@ def shard_head(raw, lay, rank: int):
   return take_cols(raw, lay, head_cols(lay["N"] // 32, rank))
 
 
-def channel_slice(rank: int, per_head: int, nheads: int) -> slice:
-  """Slice of a per-channel vector holding this rank's nheads // TP heads of `per_head` channels each."""
-  n = nheads // TP * per_head
-  return slice(rank * n, (rank + 1) * n)
-
-
 # ---- two-card runner (HCQ2 MultiGraph + engine-compatible interface) ----
 
 class _MirrorKVBase:

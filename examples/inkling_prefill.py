@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import numpy as np
 import tinybh as bh
-from tinybh import Cmp, DRAM, Host, dtypes
+from tinybh import Cmp, DRAM, dtypes
 
 try:
   from . import inkling as _ink
@@ -47,13 +47,6 @@ def k_copy_p(src: DRAM[dtypes.fp32], dst: DRAM[dtypes.fp32], *, panels: int, nti
   with bh.for_units(panels * ntiles, workers) as (_, u):
     bh.dma_read(buf, src, 4096, ext_off=u * 4096)
     bh.dma_write(dst, buf, 4096, ext_off=u * 4096, noc=0)
-
-
-def _mix_stats_into_lst(blocks, cur, lq, lx, lst, *,
-                        nb, b0, nq, panels: int, p, pi, c, max_nv: int = MAX_NV):
-  """Read panel `p` of blocks & cur into lx[pi*max_nv ..] and pack all <=32 mix stats into lst[pi*4096]."""
-  _ink.mix_ops.read_vectors(blocks, cur, lx, nb=nb, b0=b0, panels=panels, p=p, pi=pi, c=c, max_nv=max_nv)
-  _ink.mix_ops.mix_stats(lx, lq, lst, nb=nb, nq=nq, pi=pi, max_nv=max_nv)
 
 
 def _blk_fence_begin(sf, blk):
@@ -568,7 +561,6 @@ def k_kv_fused_p(x0: DRAM[dtypes.bf16], weights: DRAM[dtypes.u8], taps: DRAM[dty
   lcv_peer = bh.l1(3 * panels * 2048, grid=True)
   lcv_tmp = bh.l1(pb * 2048, grid=True)
   sf_cv = bh.sflag(grid=True)
-  sf_cv_d = bh.sflag(grid=True)
   sf_hn = bh.sflag(n_blks, grid=True)
   ly_p = bh.l1(pb * 2048, grid=True)
   sf_ly = bh.sflag(grid=True)
