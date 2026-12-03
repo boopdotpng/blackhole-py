@@ -81,6 +81,7 @@ class Store:
     self.dev, self.devs, self.log = devs[0], devs, log
     self.npages = max(1, host_bytes // PAGE)
     if len(devs) == 1:
+      # TODO macOS: pinned() raises there (can_pin is False: only server-allocated memory can be pinned), so the host tier doesn't start
       self.arena = devs[0].pinned(self.npages * PAGE)
     else:
       import tinybh as bh
