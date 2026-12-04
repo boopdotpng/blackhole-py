@@ -214,6 +214,43 @@ def _has_remote_device(ops: list) -> bool:
     if isinstance(op, ir.If) and (_has_remote_device(op.then_body) or _has_remote_device(op.else_body)): return True
   return False
 
+def _fpu_elementwise(ops: list) -> list:
+  """`c = a (+|-|*) b` on bf16 tiles that were just loaded from L1 and are used nowhere else runs on the FPU: both
+  operands unpack straight into SrcA / SrcB and one ELW op writes c in Dst, instead of moving each into Dst and
+  running the SFPU (two MOVA2D and an SFPU pass saved). Up to 8 faces (one Src bank); block formats in whole 16x16
+  faces (even face counts). fp32 stays on the SFPU: Src registers hold 19 bits."""
+  reads: dict[str, int] = {}
+  writes: dict[str, int] = {}
+  for op in _deep(ops, raw=True):
+    for d in {d.name for d in _dst_reads(op)}: reads[d] = reads.get(d, 0) + 1
+    for d in {d.name for d in _dst_writes(op)}: writes[d] = writes.get(d, 0) + 1
+  fpu = {ir.VecBin.ADD: ir.FpuOp.ADD, ir.VecBin.SUB: ir.FpuOp.SUB, ir.VecBin.MUL: ir.FpuOp.MUL}
+  def rewrite(seq: list) -> list:
+    out: list = []
+    loads: dict[str, int] = {}   # Dst name -> index in out of the Load that wrote it (still untouched since)
+    for op in seq:
+      if isinstance(op, ir.Loop): out.append(ir.Loop(op.iv, op.start, op.end, op.step, rewrite(op.body))); loads.clear(); continue
+      if isinstance(op, ir.If): out.append(ir.If(op.cond, rewrite(op.then_body), rewrite(op.else_body))); loads.clear(); continue
+      if (isinstance(op, ir.VBin) and op.op in fpu and isinstance(op.b, ir.DstBuf) and op.a.name in loads
+          and op.b.name in loads and op.n <= 8 and all(reads.get(d, 0) == 1 and writes.get(d, 0) == 1 for d in {op.a.name, op.b.name})):
+        la, lb = out[loads[op.a.name]], out[loads[op.b.name]]
+        if la.n == lb.n == op.n:
+          for i in sorted({loads[op.a.name], loads[op.b.name]}, reverse=True): out.pop(i)
+          loads = {k: v - sum(i < v for i in {loads[op.a.name], loads[op.b.name]}) for k, v in loads.items()
+                   if k not in (op.a.name, op.b.name)}
+          out.append(ir.Load(ir.SrcReg.A, la.l1, la.off, la.fmt, op.n, la.xpose, la.stride))
+          out.append(ir.Load(ir.SrcReg.B, lb.l1, lb.off, lb.fmt, op.n, lb.xpose, lb.stride))
+          out.append(ir.FpuElw(fpu[op.op], op.dst, op.n))
+          continue
+      touched = {d.name for d in _dst_reads(op)} | {d.name for d in _dst_writes(op)}
+      for d in touched: loads.pop(d, None)
+      if (isinstance(op, ir.Load) and isinstance(op.dst, ir.DstBuf) and op.n <= 8
+          and (op.fmt is dtypes.bf16 or op.fmt in (dtypes.bfp8, dtypes.bfp4) and op.n % 2 == 0)):
+        loads.pop(op.dst.name, None); loads[op.dst.name] = len(out)
+      out.append(op)
+    return out
+  return rewrite(ops)
+
 def _lower_ops(ops: list) -> list:
   sfpu_first: set[str] = set()
   zeroed: set[str] = set()
@@ -776,7 +813,7 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
   _check_raw(k.body)
   ops = _route_broadcasts(_route_copies(k.body))
   check_mcast_overlap(k, ops)
-  ops = _batch_dma(_lower_ops(ops))
+  ops = _batch_dma(_lower_ops(_fpu_elementwise(ops)))
   ops, cb_prod_role, cb_cons_roles = _insert_l1_sync(k, ops)
   # cb() calls written in `core` blocks
   man_cons: dict[str, set[ir.Role]] = {}
