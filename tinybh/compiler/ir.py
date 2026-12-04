@@ -95,10 +95,11 @@ class Tensor:
   (row tiles, column tiles) with any leading dims folded into the rows; `t.size` is the logical (unpadded) shape.
   Pad columns are zero in memory: stores write zeros there, so reductions over columns can include them. `t[i, j]` loads one tile into a Dst value,
   `t[i, j:j + w]` loads w tiles of one band (w a Python int), `t[i, j] = v` stores v's tiles from column tile j."""
-  __slots__ = ("k", "param", "layout", "shape", "size")
-  def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int], size: tuple[int, ...]):
-    self.k, self.param, self.layout, self.shape, self.size = k, param, layout, shape, size
-  def __repr__(self) -> str: return f"tensor:{self.param.name}{list(self.shape)}{self.layout}"
+  __slots__ = ("k", "param", "layout", "shape", "size", "l1")
+  def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int], size: tuple[int, ...],
+               l1: L1Buf | None = None):
+    self.k, self.param, self.layout, self.shape, self.size, self.l1 = k, param, layout, shape, size, l1   # l1: resident copy
+  def __repr__(self) -> str: return f"tensor:{self.param.name}{list(self.shape)}{self.layout}" + (" (L1)" if self.l1 else "")
   @property
   def dtype(self) -> DType: return self.param.fmt
   @property
@@ -473,9 +474,53 @@ class Kernel:
   def load_tiles(self, t: Tensor, i: Scalar, j: Scalar, w: int = 1) -> DstBuf:
     """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
     tb = t.tile_bytes
+    if t.l1 is not None: return self.load(t.l1, t.dtype, faces=w, off=(i * t.shape[1] + j) * tb)
     buf = self.l1(w * tb, depth=4, dtype=t.dtype)
     self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
     return self.load(buf, t.dtype, faces=w)
+  def resident(self, t: Tensor, *, chunk: int = 16384, depth: int = 4) -> Tensor:
+    """A copy of tensor t in every core's L1, filled once here; indexing the result reads L1, not DRAM.
+
+    The launch's first core (core_id 0) reads t in `chunk`-byte pieces on BRISC (`depth` reads in flight) and its
+    NCRISC multicasts each piece on NoC1, as it lands, to every worker of the launch (one rectangle per full block of
+    columns, one for a partial last column), payload only, then one flag after the last piece. Every core waits for its
+    copy here. Measured as the fastest way to give all cores the same bytes (bench/mcast.py: one NoC1 multicast
+    stream of 16 KB pieces, flagged once, ~48-55 GB/s into each of 130 cores; every core reading DRAM itself: ~4)."""
+    if t.l1 is not None: return t
+    total = t.shape[0] * t.shape[1] * t.tile_bytes
+    buf = self.l1(total, grid=True, dtype=t.dtype, name=f"res_{t.param.name}")
+    full, tail = divmod(total, chunk)
+    n = full + (tail > 0)
+    landed, got = self.sflag(grid=True), self.sflag(grid=True)
+    gx, gy = (self.grid[0], self.grid[1]) if self.grid is not None and len(self.grid) == 2 else (None, 10)
+    workers = self.worker_count
+    cols, rem = divmod(workers, gy)
+    rects = ([Rect(0, 0, cols - 1, gy - 1)] if cols else []) + ([Rect(cols, 0, cols, rem - 1)] if rem else [])
+    tid = self.alloc_tids(depth)
+    def size(i):   # bytes of piece i: chunk, except the tail piece (i == full)
+      if not tail: return chunk
+      return chunk - (i // full) * (chunk - tail) if full else tail
+    producer = self.core_id.eq(0)
+    with self.core("brisc"):
+      with self.if_(producer):
+        with self.loop(0, n + depth - 1) as i:
+          with self.if_(i.lt(n)): self.dma_read(buf, t.param, size(i), l1_off=i * chunk, ext_off=i * chunk, tid=tid + i % depth)
+          j = i - (depth - 1)
+          with self.if_(j.ge(0)):
+            self.dma_wait(tid + j % depth)
+            self.sync_set(landed, j + 1)
+    if workers > 1:
+      with self.core("ncrisc"):
+        with self.if_(producer):
+          with self.loop(0, n - 1) as i:   # every piece but the last: payload only
+            self.wait(landed, i + 1, role="ncrisc")
+            for r in rects: self.dma_mcast(buf, buf, r, chunk, None, 0, noc=1, off=i * chunk, include_self=False)
+          self.wait(landed, n, role="ncrisc")
+          for r in rects: self.dma_mcast(buf, buf, r, tail or chunk, got, 1, noc=1, off=(n - 1) * chunk, include_self=False)
+    with self.if_(producer): self.wait(landed, n)
+    with self.if_(producer.eq(0)): self.wait(got, 1)
+    return Tensor(self, t.param, t.layout, t.shape, t.size, buf)
+
   def store_tiles(self, t: Tensor, i: Scalar, j: Scalar, value: DstBuf, w: int | None = None):
     if w is not None and w != value.faces: raise ValueError(f"storing {value.faces} tiles into a {w}-tile slice of {t}")
     tb = t.tile_bytes

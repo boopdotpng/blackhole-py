@@ -18,9 +18,11 @@ def add(k, x, y, out, *, w: int = 1):
 
 @bh.kernel
 def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
-  """out = x / rms(x) * gamma over the columns of each row. gamma is [8, C] (one copy of the vector per tile row)."""
+  """out = x / rms(x) * gamma over the columns of each row. gamma is [8, C] (one copy of the vector per tile row),
+  made resident in every core's L1 at the start."""
   rows, cols = x.shape
   assert cols % chunk == 0
+  gamma = k.resident(gamma)   # one read + multicast into every core's L1; the loop below reads it from there
   inv_n = 1.0 / x.size[-1]   # real column count; pad columns are zero and add nothing to the sum
   for i in range(k.core_id, rows, k.num_cores):
     ss = k.vimm(0.0, 1)
