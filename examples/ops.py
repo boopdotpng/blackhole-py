@@ -10,7 +10,7 @@ from tinybh.layout import T
 def add(k, x, y, out, *, w: int = 1):
   """Blocks of w tiles along a row, round-robin over the cores. w = one DRAM page (16 bf16 tiles) makes every
   transfer one request to one bank, and concurrent cores' streams interleave page by page."""
-  rows, cols = out.shape
+  rows, cols = out.tiles
   assert cols % w == 0, f"{cols} column tiles in blocks of {w}"
   nb = cols // w
   for b in range(k.core_id, rows * nb, k.num_cores):
@@ -21,13 +21,13 @@ def add(k, x, y, out, *, w: int = 1):
 def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
   """out = x / rms(x) * gamma over the columns of each row. gamma is [8, C] (one copy of the vector per tile row),
   made resident in every core's L1 at the start."""
-  rows, cols = x.shape
+  rows, cols = x.tiles
   assert cols % chunk == 0
-  gamma = k.resident(gamma)   # one read + multicast into every core's L1; the loop below reads it from there
-  inv_n = 1.0 / x.size[-1]   # real column count; pad columns are zero and add nothing to the sum
+  gamma = k.copy(gamma, group=k.all)   # one core reads it and multicasts it into every core's L1
+  inv_n = 1.0 / x.shape[-1]   # real column count; pad columns are zero and add nothing to the sum
   for i in range(k.core_id, rows, k.num_cores):   # this core's row bands (8 rows each)
-    xi = k.stage(x, i)                             # band i into L1, read from DRAM once; used by both passes
-    ss = k.vimm(0.0, 1)                            # per-row sum of squares (one 8x16 tile)
+    xi = k.copy(x[i, :])                           # band i into this core's L1, read once; used by both passes
+    ss = k.zeros()                            # per-row sum of squares (one 8x16 tile)
     for j in range(0, cols, chunk):
       v = xi[0, j:j + chunk]
       ss += k.row_sum(v * v)
@@ -39,12 +39,12 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
 def matmul(k, x, w, out, *, kb: int = 4):
   """out = x @ w: x [M, K] in T(8) tiles, w [K, N] in T(16) tiles (16 x 16), out [M, N] in T(8). Each core takes
   output tiles (8 rows x 16 columns) round-robin and accumulates kb K tiles per matrix-unit step."""
-  rows, kt = x.shape
-  cols = out.shape[1]
+  rows, kt = x.tiles
+  cols = out.tiles[1]
   assert kt % kb == 0, f"{kt} K tiles in steps of {kb}"
   for t in range(k.core_id, rows * cols, k.num_cores):
     i, j = t // cols, t % cols
-    acc = k.vimm(0.0, 1)
+    acc = k.zeros()
     for kk in range(0, kt, kb):
       acc += x[i, kk:kk + kb] @ w[kk:kk + kb, j]
     out[i, j] = acc
@@ -54,14 +54,14 @@ def projection(k, x, w, out, *, kb: int = 4):
   """out = x @ w with w streamed: grid column c owns output column tiles c, c + 13, ...; its first core reads w once
   for the column and multicasts it, and member y computes row bands y, y + 10, ... . Every member makes the same w
   loads in the same order, so the band count must be a multiple of 10."""
-  rows, kt = x.shape
-  cols = out.shape[1]
+  rows, kt = x.tiles
+  cols = out.tiles[1]
   assert kt % kb == 0 and rows % 10 == 0
-  ws = k.stream(w, k.column)
+  ws = k.stream(w, group=k.column)
   for r in range(rows // 10):
     i = k.core_y + r * 10
     for j in range(k.core_x, cols, 13):
-      acc = k.vimm(0.0, 1)
+      acc = k.zeros()
       for kk in range(0, kt, kb):
         acc += x[i, kk:kk + kb] @ ws[kk:kk + kb, j]
       out[i, j] = acc
@@ -89,7 +89,7 @@ def _mm(rng, M, K, N, kb):
 
 @bh.kernel
 def plus_one(k, x, out):
-  rows, cols = out.shape
+  rows, cols = out.tiles
   for t in range(k.core_id, rows * cols, k.num_cores):
     i, j = t // cols, t % cols
     out[i, j] = x[i, j] + 1.0
