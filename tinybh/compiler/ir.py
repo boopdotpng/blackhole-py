@@ -254,7 +254,7 @@ class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Sca
 # DmaRd / DmaWr.ahead: on a CB ring, the transfer's slot is `ahead` bytes past the producer (read) / consumer (write)
 # pointer: the pipelined transfers the split issues before publishing the earlier ones.
 @dataclass(slots=True)
-class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False
+class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False; sent_only: bool = False   # writes: wait until they left L1 (not for their acks)
 @dataclass(slots=True)
 class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None; auto_route: bool = False; ahead: Scalar = 0
 @dataclass(slots=True)

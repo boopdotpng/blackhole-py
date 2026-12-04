@@ -17,6 +17,10 @@ void noc_send(volatile u32 *c) {
   fence();
 }
 
+// The core's stores to one NIU stay in order, so the command registers are written before the send without a fence
+// (as tt-metal does; a fence each side costs ~16 cycles per request). The caller fences any L1 store the transfer reads.
+void noc_send_fast(volatile u32 *c) { c[CMD_CTRL] = 1; }
+
 void noc_wait_idle(volatile u32 *c) { while (c[CMD_CTRL]) {} }
 
 u32 noc_coord(u32 niu) { return read32(NODE_ID(niu)) & 0xFFF; }
@@ -97,6 +101,31 @@ void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 loca
       }
       coord = dram_ports[bank][port];
     }
+  }
+}
+
+// noc_move for the common case, interleaved DRAM with a power-of-two page over 8 banks (hi = 2 << 30 | shift << 24 |
+// upper address bits), decoded with shifts and masks; per request only the registers that change are written.
+// Returns 0 (and does nothing) for any other address, which goes through noc_move.
+u32 noc_move_dram(u32 niu, u32 write, u32 lo, u32 hi, u32 size, u32 local, u32 tid, u32 cap, u32 rot) {
+  u32 shift = hi >> 24 & 63;
+  if (BANKS != 8 || hi >> 30 != 2 || !shift) return 0;
+  u32 page = 1u << shift, index = lo >> shift | (hi & 0xFFFFFF) << (32 - shift);
+  u32 within = lo & (page - 1), bank = index & 7, stripe = index >> 3, port = (stripe + rot) % 3;
+  u32 addr = stripe << shift, tag = tid << 10;
+  volatile u32 *c = CMD_BUF(niu, write ? WRITE_BUF : READ_BUF);
+  for (u32 issued = 0;; issued++) {
+    u32 n = MIN(size, page - within), coord = dram_ports[bank][port];
+    if (issued >= cap) while (read32(OUTSTANDING(niu, tid)) >= cap) {}   // only a long transfer polls the cap
+    noc_wait_idle(c);
+    c[PACKET_TAG] = tag;
+    if (write) { c[TARG_LO] = local; c[RET_LO] = addr + within; c[RET_MID] = 0; c[RET_COORD] = coord; }
+    else { c[TARG_LO] = addr + within; c[TARG_MID] = 0; c[TARG_COORD] = coord; c[RET_LO] = local; }
+    c[AT_LEN_BE] = n;
+    noc_send_fast(c);
+    if (!(size -= n)) return 1;
+    local += n; within = 0;
+    if (++bank == 8) { bank = 0; addr += page; if (++port == 3) port = 0; }
   }
 }
 

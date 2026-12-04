@@ -37,6 +37,7 @@ def deliver(k, src, out, *, S: int, C: int, variant: str, group: str, mnoc: int,
         if c >= D: k.dma_wait(tid + c % D)
         k.dma_read(buf, src, C, l1_off=c * C, ext_off=c * C, tid=tid + c % D)
       for t in bh.unroll(D): k.dma_wait(tid + t)
+      k.sync_set(landed, 1)   # for the check's NCRISC read-back
   else:
     # Reader: D DRAM reads in flight; chunk j is published in order once it lands: multicast on NoC0 by BRISC
     # (mnoc 0), handed to NCRISC to multicast on NoC1 (mnoc 1), or alternately (mnoc 2: even chunks NoC0, odd NoC1).
@@ -69,6 +70,7 @@ def deliver(k, src, out, *, S: int, C: int, variant: str, group: str, mnoc: int,
         if mnoc != 0: k.wait(got2, n if mnoc == 1 else n // 2, idx=0, role="brisc")
   if check:
     with k.core("ncrisc"):   # the receive waits above ran on BRISC: wait here too before reading buf
+      if variant == "dram": k.wait(landed, 1, role="ncrisc")
       if variant == "one":
         if m != 0:
           if mnoc != 1: k.wait(got, n if mnoc == 0 else (n + 1) // 2, idx=0, role="ncrisc")

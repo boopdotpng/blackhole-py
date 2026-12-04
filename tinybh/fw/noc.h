@@ -30,10 +30,12 @@ typedef struct {
 
 void wait_zero(u32 counter);
 void noc_send(volatile u32 *c);
+void noc_send_fast(volatile u32 *c);
 void noc_wait_idle(volatile u32 *c);
 u32 noc_coord(u32 niu);
 void noc_init(u32 niu);
 void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap, u32 rot);
+u32 noc_move_dram(u32 niu, u32 write, u32 lo, u32 hi, u32 size, u32 local, u32 tid, u32 cap, u32 rot);
 void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap);
 void noc_wait(u32 niu, u32 tid, u32 acked);
 void noc_write(u32 niu, u32 lo, u32 hi, u32 local, u32 size);

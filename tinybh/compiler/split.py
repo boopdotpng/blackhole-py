@@ -926,13 +926,13 @@ def _pipeline_dma(k: ir.Kernel, seq: list, role: ir.Role) -> list:
         new_body.append(ir.SMov(av, need))
         old = sbin(done, "add", sbin(done, "and", sbin(done, "add", cnt, 1), L), tb)   # issued L iterations ago
         full = sbin(done, "gt", av, L * u)
-        dec = [ir.DmaWait(old, x.noc, (), (), not read), ir.CbOp(b.kind, b.buf, role)]
+        dec = [ir.DmaWait(old, x.noc, (), (), not read, sent_only=True), ir.CbOp(b.kind, b.buf, role)]   # slot reuse: sent
         dec.append(ir.SMov(av, sbin(dec, "sub", av, u)))
         done.append(ir.If(full, dec, []))
       else:
         new_body.append(a)
         new_body.append(dataclasses.replace(x, tid=tid))
-        done.append(ir.DmaWait(tid, x.noc, (), (), not read))
+        done.append(ir.DmaWait(tid, x.noc, (), (), not read, sent_only=True))
         done.append(b)
     new_body.extend(body[pos:])
     new_body.extend(done)

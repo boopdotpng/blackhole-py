@@ -65,7 +65,7 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   call(a, fw.KAPI_DMA)
 
 def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
-  _mov(a, A0, op.tid); a.li(A1, int(op.wait_wr)); a.li(A2, niu)
+  _mov(a, A0, op.tid); a.li(A1, 0 if not op.wait_wr else 1 if op.sent_only else 2); a.li(A2, niu)
   call(a, fw.KAPI_DMA_WAIT)
 
 # ---- Multicast, unicast puts and remote atomics (on this device, or another one through the ERISC bridge) ----

@@ -36,14 +36,19 @@ static volatile u32 eth_ret[2][4] __attribute__((aligned(16)));
 void k_dma(u32 off, const u32 *ext, u32 l1, u32 size, u32 tid, u32 write, u32 niu) {
   u32 sync = tid == 0;
   if (sync) tid = write ? TID_WR : TID_RD;
-  noc_move(niu, write, ext[0], ext[1], off, size, l1, tid, MAX_IN_FLIGHT, read32(CORE_ID) >> 3);
+  u32 lo = ext[0] + off, hi = ext[1] + (lo < off), rot = read32(CORE_ID) >> 3;
+  if (!noc_move_dram(niu, write, lo, hi, size, l1, tid, MAX_IN_FLIGHT, rot))
+    noc_move(niu, write, lo, hi, 0, size, l1, tid, MAX_IN_FLIGHT, rot);
   if (sync) noc_wait(niu, tid, 1);
-  else noc_wait_idle(CMD_BUF(niu, write ? WRITE_BUF : READ_BUF));  // accepted before a later wait polls the counter
 }
 
-// Every read (and with `writes`, every write) issued on `tid` has landed.
+// Every read issued on `tid` has landed; writes (writes != 0): every write has left L1 (writes == 1, the source may be
+// reused) or has also been acknowledged by its target (writes == 2). The command buffers going idle first makes sure
+// the counters include the last request k_dma issued.
 void k_dma_wait(u32 tid, u32 writes, u32 niu) {
+  noc_wait_idle(CMD_BUF(niu, writes ? WRITE_BUF : READ_BUF));
   if (writes) wait_zero(OUTGOING(niu, tid));
+  if (writes == 1) return;
   wait_zero(OUTSTANDING(niu, tid));
 }
 
