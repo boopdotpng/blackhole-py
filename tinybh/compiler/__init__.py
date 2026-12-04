@@ -9,7 +9,7 @@ from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  calls = isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaWait, ir.DmaMcast, ir.DmaPut, ir.L1Copy)) or \
+  calls = isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaWait, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.StreamFill)) or \
           (isinstance(op, ir.SyncAdd) and op.remote is not None)
   return noc.CALL_CLOBBERS if calls else ()
 
@@ -42,6 +42,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
     def _noc_lower(a, op, n=niu):
       if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
       elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
+      elif isinstance(op, ir.StreamFill): noc.emit_stream_fill(a, op, lay, n)
       elif isinstance(op, ir.DmaPut): noc.emit_dma_put(a, op, lay, n)
       elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
       elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
@@ -219,7 +220,7 @@ def kernel(fn=None, *, grid: tuple[int, ...] | int | None = None, tile_rows: int
   return TracedKernel(fn, grid, tile_rows) if fn is not None else (lambda f: TracedKernel(f, grid, tile_rows))
 
 def _uses_noc(ops: list) -> bool:
-  return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait)) or
+  return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait, ir.StreamFill)) or
              (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
 
 __all__ = ["Kernel", "Program", "TracedKernel", "kernel", "frontend", "Rect", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",

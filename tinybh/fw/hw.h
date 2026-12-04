@@ -61,6 +61,7 @@
 #define KAPI_ETH_SEND    0x228    // (op, coord_or_rect, dst, size, src, flag, val, niu)
 #define KAPI_L1_COPY     0x22C    // (dst, src, nbytes, count, stride)
 #define KAPI_L1_ZERO     0x230    // (dst, nbytes, count, stride)
+#define KAPI_STREAM_FILL 0x234    // (&ext_u64, off, l1, size_rows, state, rect, leader, members_slots_stride)
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif

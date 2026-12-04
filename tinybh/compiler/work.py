@@ -69,6 +69,8 @@ def count(k: ir.Kernel, bound: dict, grid: tuple[int, int, int], iter_limit: int
           if cond is None: exact[0] = False; run(op.then_body, scale)   # data-dependent: count the then-arm
           else: run(op.then_body if cond else op.else_body, scale)
         elif isinstance(op, ir.Raw): run(op.body, scale)
+        elif isinstance(op, ir.StreamFill):   # DRAM bytes on the group's leader only
+          if (ev(op.leader[0]), ev(op.leader[1])) == (x, y): out[3, c] += scale * op.nbytes * op.rows
         elif isinstance(op, (ir.DmaRd, ir.DmaWr)):
           nb = ev(op.nbytes)
           if nb is None: exact[0] = False; continue

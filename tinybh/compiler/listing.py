@@ -12,7 +12,7 @@ from . import ir, isa
 ROLE_JOB = {"brisc": "data movement · NoC 0", "ncrisc": "data movement · NoC 1", "trisc0": "unpack · L1 → Src",
             "trisc1": "math · FPU + SFPU", "trisc2": "pack · Dst → L1"}
 
-_MOVE = (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.SyncSet, ir.SyncAdd, ir.Wait)
+_MOVE = (ir.DmaRd, ir.DmaWr, ir.StreamFill, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.SyncSet, ir.SyncAdd, ir.Wait)
 _SYNC = (ir.CbOp, ir.SemOp, ir.StallOp, ir.BankOp, ir.DmaWait)   # inserted by the split, never written by hand
 _UNPACK_PACK = (ir.Load, ir.Store, ir.Move)
 _MATH = (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw)

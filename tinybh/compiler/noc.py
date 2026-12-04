@@ -64,6 +64,24 @@ def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   a.li(A5, int(is_wr)); a.li(A6, niu)
   call(a, fw.KAPI_DMA)
 
+def emit_stream_fill(a: RvAsm, op: ir.StreamFill, layout: Layout, niu: int):
+  """k_stream_fill(&ext, off, slot, size | rows << 24, state, rect, leader, members << 24 | slots << 16 | stride / 64)."""
+  assert niu == 0, "stream fills run on BRISC"
+  _emit_rect(a, (op.rect.x0, op.rect.y0), (op.rect.x1, op.rect.y1), A5)   # (uses A7 as scratch: first)
+  _emit_worker_coord(a, *op.leader, A6)
+  low = op.l1.depth << 16 | op.stride // 64
+  if isinstance(op.members, int): a.li(A7, op.members << 24 | low)
+  else:
+    r = a.reg(op.members, T0)
+    a.emit(isa.slli(rd=A7, rs1=r, shamt=24))
+    a.emit(isa.or_(rd=A7, rs1=A7, rs2=a.const(low, T1)))
+  l1_ptr(a, layout, op.l1, 0, A2, None)   # the producer's slot (the CB reserve before this made it free)
+  _mov(a, A1, op.ext_off)
+  a.emit(isa.addi(rd=A0, rs1=a.args, imm=op.ext.offset))
+  a.li(A3, op.nbytes | op.rows << 24)
+  sf_addr(a, layout, op.flag, 0, A4, T1)
+  call(a, fw.KAPI_STREAM_FILL)
+
 def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
   _mov(a, A0, op.tid); a.li(A1, 0 if not op.wait_wr else 1 if op.sent_only else 2); a.li(A2, niu)
   call(a, fw.KAPI_DMA_WAIT)

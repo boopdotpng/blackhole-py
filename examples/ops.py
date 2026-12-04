@@ -49,6 +49,23 @@ def matmul(k, x, w, out, *, kb: int = 4):
       acc += x[i, kk:kk + kb] @ w[kk:kk + kb, j]
     out[i, j] = acc
 
+@bh.kernel(grid=(13, 10))
+def projection(k, x, w, out, *, kb: int = 4):
+  """out = x @ w with w streamed: grid column c owns output column tiles c, c + 13, ...; its first core reads w once
+  for the column and multicasts it, and member y computes row bands y, y + 10, ... . Every member makes the same w
+  loads in the same order, so the band count must be a multiple of 10."""
+  rows, kt = x.shape
+  cols = out.shape[1]
+  assert kt % kb == 0 and rows % 10 == 0
+  ws = k.stream(w, k.column)
+  for r in range(rows // 10):
+    i = k.core_y + r * 10
+    for j in range(k.core_x, cols, 13):
+      acc = k.vimm(0.0, 1)
+      for kk in range(0, kt, kb):
+        acc += x[i, kk:kk + kb] @ ws[kk:kk + kb, j]
+      out[i, j] = acc
+
 def _check(name, got, want, tol):
   err = np.abs(got - want).max() / max(1e-6, np.abs(want).max())
   print(f"{'PASS' if err <= tol else 'FAIL'}  {name}: max rel err {err:.2e}")
@@ -100,7 +117,13 @@ if __name__ == "__main__":
 
   for M, K, N, kb in ((24, 128, 48, 4), (8, 64, 16, 1), (20, 100, 40, 1), (64, 512, 256, 4)):
     ok &= _mm(rng, M, K, N, kb)
-  for T, D in ((5, 2304), (3, 300)):
-    ok &= _rms(rng, T, D)
+  for M, K, N, kb in ((80, 256, 416, 4), (160, 128, 208, 2)):
+    a, b = rng.standard_normal((M, K)).astype(np.float32), rng.standard_normal((K, N)).astype(np.float32)
+    x, w = bh.array(a, dtypes.bf16), bh.array(b, dtypes.bf16, layout=T(16))
+    o = bh.zeros((M, N), dtypes.fp32)
+    projection(x, w, o, kb=kb).wait()
+    ok &= _check(f"projection (w streamed per column) [{M},{K}] @ [{K},{N}]", o.numpy(), x.numpy() @ w.numpy(), 1e-3)
+  for T_, D in ((5, 2304), (3, 300)):
+    ok &= _rms(rng, T_, D)
   ok &= _pad(rng)
   raise SystemExit(0 if ok else 1)

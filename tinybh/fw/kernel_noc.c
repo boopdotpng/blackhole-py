@@ -18,6 +18,7 @@ __asm__(".section .kapi, \"ax\", @progbits\n"
         "  j k_eth_send\n"       // KAPI_ETH_SEND
         "  j k_l1_copy\n"        // KAPI_L1_COPY
         "  j k_l1_zero\n"        // KAPI_L1_ZERO
+        "  j k_stream_fill\n"   // KAPI_STREAM_FILL
         ".text\n");
 
 #define TID_RD 1u
@@ -175,4 +176,42 @@ void k_l1_zero(u32 dst, u32 nbytes, u32 count, u32 stride) {
     for (; n >= 16; n -= 16, d += 4) { d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0; }
     for (; n; n -= 4) *d++ = 0;
   }
+}
+
+// One fill of a shared stream: the same `rows` x `size` bytes (rows `stride` apart in the external buffer, starting at
+// `off`) land in ring slot `l1` on every core of a group. The group's leader (NoC0 coord `leader`) reads them from DRAM
+// and multicasts them to the group's rectangle (`rect`, NoC0, payload only, then the fill count as the arrival flag);
+// the others wait for that count. Ring slots are reused: before refilling slot s the leader waits until every other
+// member returned a credit for it, and each member returns the credit for a slot's previous fill when it fills it
+// again (the CB reserve before this call has already waited for its own unpacker to free the slot). State, 16-byte
+// words in the kernel control region (zero at launch): [0] fills done here, [1] arrival count, [2 + s] credits for s.
+// mss = members << 24 | slots << 16 | stride / 64.  size_rows = size | rows << 24.
+void k_stream_fill(const u32 *ext, u32 off, u32 l1, u32 size_rows, u32 state, u32 rect, u32 leader, u32 mss) {
+  volatile u32 *st = (volatile u32 *)state;
+  u32 members = mss >> 24, slots = mss >> 16 & 255, stride = (mss & 0xFFFF) * 64;
+  u32 size = size_rows & 0xFFFFFF, rows = size_rows >> 24, n = st[0], slot = n % slots;
+  if (noc_coord(0) != leader) {
+    if (n >= slots) noc_atomic_add(0, state + 16 * (2 + slot), leader, 1, TID_AT);
+    while (st[4] < n + 1) {}
+  } else {
+    if (n >= slots) while (st[4 * (2 + slot)] < (members - 1) * (n / slots)) {}
+    u32 rot = read32(CORE_ID) >> 3;   // every row's read in flight at once, then one wait
+    for (u32 r = 0; r < rows; r++) {
+      u32 o = off + r * stride, lo = ext[0] + o, hi = ext[1] + (lo < o);
+      if (!noc_move_dram(0, 0, lo, hi, size, l1 + r * size, TID_RD, MAX_IN_FLIGHT, rot))
+        noc_move(0, 0, lo, hi, 0, size, l1 + r * size, TID_RD, MAX_IN_FLIGHT, rot);
+    }
+    noc_wait(0, TID_RD, 1);
+    if (members > 1) {
+      u32 total = rows * size;
+      for (u32 done = 0; done < total;) {
+        u32 len = MIN(total - done, NOC_MAX_BURST);
+        done += len;
+        if (done < total) k_mcast(rect, l1 + done - len, l1 + done - len, len, 0, 0, 0, 0);
+        else k_mcast(rect, l1 + done - len, l1 + done - len, len, n + 1, state + 16, 0, 0);
+      }
+    }
+  }
+  st[0] = n + 1;
+  fence();
 }

@@ -304,6 +304,7 @@ def _dst_writes(op) -> list[ir.DstBuf]:
   return []
 
 def _op_role(op) -> ir.Role | None:
+  if isinstance(op, ir.StreamFill): return "brisc"
   if isinstance(op, (ir.DmaRd, ir.DmaWait)): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.DmaWr): return "ncrisc" if op.noc == 1 else "brisc"
   if isinstance(op, (ir.DmaMcast, ir.DmaPut)): return "brisc" if op.noc == 0 else "ncrisc"
@@ -386,6 +387,7 @@ def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
 
 def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tuple[set[ir.Role], set[ir.Role]]:
   if isinstance(op, ir.DmaRd): return ({"brisc" if op.noc == 0 else "ncrisc"}, set()) if op.l1.name == buf_name else (set(), set())
+  if isinstance(op, ir.StreamFill): return ({"brisc"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWait):
     role: ir.Role = "brisc" if op.noc == 0 else "ncrisc"
     w = {role} if any(b.name == buf_name for b in op.bufs) else set()
@@ -648,6 +650,10 @@ def _mcast_trace(ops: list, x: int, y: int) -> list[tuple]:
           if env.get(sid) != then_env.get(sid): env[sid] = None
       elif isinstance(op, ir.Raw): walk(op.body, certain, iters)
       elif isinstance(op, ir.Wait): events.append(("wait", op.role, (id(op), iters), certain))
+      elif isinstance(op, ir.StreamFill):
+        if (ev(op.leader[0]), ev(op.leader[1])) == (x, y):
+          r = tuple(ev(v) for v in (op.rect.x0, op.rect.y0, op.rect.x1, op.rect.y1))
+          events.append(("send", 0, (id(op), iters), None if None in r else r, certain, op))
       elif isinstance(op, ir.DmaMcast) and op.device is None:
         r = tuple(ev(v) for v in (op.rect.x0, op.rect.y0, op.rect.x1, op.rect.y1))
         events.append(("send", op.noc, (id(op), iters), None if None in r else r, certain, op))

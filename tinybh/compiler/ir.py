@@ -95,10 +95,11 @@ class Tensor:
   (row tiles, column tiles) with any leading dims folded into the rows; `t.size` is the logical (unpadded) shape.
   Pad columns are zero in memory: stores write zeros there, so reductions over columns can include them. `t[i, j]` loads one tile into a Dst value,
   `t[i, j:j + w]` loads w tiles of one band (w a Python int), `t[i, j] = v` stores v's tiles from column tile j."""
-  __slots__ = ("k", "param", "layout", "shape", "size", "l1")
+  __slots__ = ("k", "param", "layout", "shape", "size", "l1", "shared")
   def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int], size: tuple[int, ...],
-               l1: L1Buf | None = None):
+               l1: L1Buf | None = None, shared: tuple[Group, int] | None = None):
     self.k, self.param, self.layout, self.shape, self.size, self.l1 = k, param, layout, shape, size, l1   # l1: resident copy
+    self.shared = shared   # (group, ring slots): loads are read once per group and multicast (Kernel.stream)
   def __repr__(self) -> str: return f"tensor:{self.param.name}{list(self.shape)}{self.layout}" + (" (L1)" if self.l1 else "")
   @property
   def dtype(self) -> DType: return self.param.fmt
@@ -285,6 +286,18 @@ class BatchTid(IntEnum):
 class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None; ahead: Scalar = 0
 # DmaRd / DmaWr.ahead: on a CB ring, the transfer's slot is `ahead` bytes past the producer (read) / consumer (write)
 # pointer: the pipelined transfers the split issues before publishing the earlier ones.
+@dataclass(slots=True)
+class StreamFill:
+  """BRISC, one fill of a shared stream's ring slot `l1` (firmware k_stream_fill): `rows` pieces of `nbytes`, `stride`
+  apart from ext + ext_off, read by the group's leader and multicast to `rect`; `flag` holds the fill state."""
+  l1: L1Buf; ext: Param; ext_off: Scalar; nbytes: int; rows: int; stride: int; flag: SFlag; rect: Rect
+  leader: tuple[Scalar, Scalar]; members: Scalar
+
+@dataclass(frozen=True)
+class Group:
+  """Cores that share streamed data: the rectangle they occupy, the core that reads for them, and how many they are."""
+  rect: Rect; leader: tuple[Scalar, Scalar]; members: Scalar
+
 @dataclass(slots=True)
 class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False; sent_only: bool = False   # writes: wait until they left L1 (not for their acks)
 @dataclass(slots=True)
@@ -511,6 +524,9 @@ class Kernel:
     """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
     tb = t.tile_bytes
     if t.l1 is not None: return self.load(t.l1, t.dtype, faces=w * t.layout.rows // 8, off=(i * t.shape[1] + j) * tb)
+    if t.shared is not None:
+      buf = self._fill(t, w * tb, 1, 0, (i * t.shape[1] + j) * tb)
+      return self.load(buf, t.dtype, faces=w * t.layout.rows // 8)
     buf = self.l1(w * tb, depth=4, dtype=t.dtype)
     self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
     return self.load(buf, t.dtype, faces=w * t.layout.rows // 8)
@@ -522,6 +538,9 @@ class Kernel:
     if t.l1 is not None:
       if v.h != 1: raise NotImplementedError(f"{v}: multi-row views of an L1 tensor")
       self.load(t.l1, t.dtype, faces=faces, off=(v.i * t.shape[1] + v.j) * tb, out=reg); return
+    if t.shared is not None:
+      buf = self._fill(t, v.w * tb, v.h, t.shape[1] * tb, (v.i * t.shape[1] + v.j) * tb)
+      self.load(buf, t.dtype, faces=faces, out=reg); return
     buf = self.l1(v.h * v.w * tb, depth=4, dtype=t.dtype)
     for r in range(v.h):   # each row of tiles is contiguous; rows are a band apart
       self.dma_read(buf, t.param, v.w * tb, l1_off=r * v.w * tb, ext_off=((v.i + r) * t.shape[1] + v.j) * tb)
@@ -540,6 +559,38 @@ class Kernel:
     self._tiles_to(b, SrcReg.A)
     self._emit(Mvmul(acc, a.w, fid))
     return acc
+
+  @property
+  def column(self) -> Group:
+    """This core's launch column: its first row reads for the rest."""
+    gy = self.grid[1] if self.grid is not None and len(self.grid) == 2 else 10
+    cols, rem = divmod(self.worker_count, gy)
+    x = self.core_x
+    rows: Scalar = gy if not rem else gy - (gy - rem) * x.eq(cols)
+    return Group(Rect(x, 0, x, rows - 1), (x, 0), rows)
+  @property
+  def row(self) -> Group:
+    """This core's launch row: its first column reads for the rest."""
+    gy = self.grid[1] if self.grid is not None and len(self.grid) == 2 else 10
+    cols, rem = divmod(self.worker_count, gy)
+    y = self.core_y
+    n: Scalar = cols if not rem else cols + y.lt(rem)
+    return Group(Rect(0, y, n - 1, y), (0, y), n)
+
+  def stream(self, t: Tensor, group: Group, *, slots: int = 4) -> Tensor:
+    """t read once per group: each load from the result is read by the group's leader and multicast into a ring of
+    `slots` in every member's L1 (bench/ring.py: 13 column rings of 10 deliver ~34 GB/s into each core, DRAM-bound).
+    Every member must make the same loads in the same order (indices and loop bounds independent of the member)."""
+    if t.l1 is not None or t.shared is not None: raise ValueError(f"{t} is already in L1 or shared")
+    return Tensor(self, t.param, t.layout, t.shape, t.size, shared=(group, slots))
+  def _fill(self, t: Tensor, nbytes: int, rows: int, stride: int, ext_off: Scalar) -> L1Buf:
+    group, slots = t.shared
+    if nbytes % 64 or stride % 64 or stride // 64 >= 1 << 16 or nbytes >= 1 << 24 or rows >= 256:
+      raise ValueError(f"stream fill of {rows} x {nbytes} B every {stride} B is out of range")
+    buf = self.l1(rows * nbytes, depth=slots, dtype=t.dtype)
+    flag = self.sflag(2 + slots, grid=True)
+    self._emit(StreamFill(buf, t.param, ext_off, nbytes, rows, stride, flag, group.rect, group.leader, group.members))
+    return buf
 
   def stage(self, t: Tensor, i: Scalar, *, depth: int = 2) -> Tensor:
     """Row band i of t (all its column tiles) read into this core's L1 with one DMA; indexing the result
