@@ -15,7 +15,7 @@ ROLE_JOB = {"brisc": "data movement · NoC 0", "ncrisc": "data movement · NoC 1
 _MOVE = (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.SyncSet, ir.SyncAdd, ir.Wait)
 _SYNC = (ir.CbOp, ir.SemOp, ir.StallOp, ir.BankOp, ir.DmaWait)   # inserted by the split, never written by hand
 _UNPACK_PACK = (ir.Load, ir.Store, ir.Move)
-_MATH = (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw)
+_MATH = (ir.Zero, ir.MatmulTile, ir.FpuElw)
 _SCALAR = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd, ir.SSt)
 
 def _color_of(op) -> tuple[str | None, bool]:
@@ -99,9 +99,6 @@ def format_ir(ops: list, indent: int = 0, *, color: bool | None = None) -> list[
       if op.else_body:
         lines.append(f"{pad}{kw('else')}:")
         lines += format_ir(op.else_body, indent + 1, color=color)
-    elif isinstance(op, ir.DstScope):
-      lines.append(f"{pad}{kw('dst_scope')} {op.mode.value}:")
-      lines += format_ir(op.body, indent + 1, color=color)
     elif isinstance(op, ir.Raw):
       lines.append(f"{pad}{kw('core')} {op.role}:")
       lines += format_ir(op.body, indent + 1, color=color)

@@ -1,6 +1,7 @@
 """Multi-core data movement patterns built from Kernel ops: prefetch rings, column/grid broadcasts, a multicast ring and a
 2D all-reduce. Each takes the Kernel first. They hardcode the p150 worker grid (10 rows, the DRAM-column gap after x=6)."""
 from __future__ import annotations
+import tinybh as bh
 import builtins
 from contextlib import contextmanager
 from typing import Any, Callable
@@ -11,6 +12,7 @@ from tinybh.dtype import dtypes
 
 class PrefetchRing:
   """Compiler-managed async DMA prefetch ring with automatic TID allocation and BRISC<->TRISC0 sync."""
+  @bh.func
   def __init__(self, k: Kernel, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
                depth: int = 4, noc: int = 0):
     self.k = k
@@ -22,11 +24,12 @@ class PrefetchRing:
     self.buf = k.l1(depth * slot_bytes, grid=True)
     self.sf_in = k.sflag(grid=True)
     self.sf_done = k.sflag(grid=True)
-    with k.loop(0, self.ahead) as i:
-      with k.if_(i.lt(total)):
+    for i in k.range(0, self.ahead):
+      if i < total:
         issue(i, self.buf, i * slot_bytes, self.tid_base + i)
 
   @contextmanager
+  @bh.func
   def step(self, idx: Scalar):
     """Consume global step `idx` (0..total-1); yields byte offset in `self.buf` and pipelines prefetch of `idx + ahead`."""
     k = self.k
@@ -34,8 +37,8 @@ class PrefetchRing:
     k.dma_wait(self.tid_base + slot, noc=self.noc)
     k.sync_set(self.sf_in, idx + 1, role=self.role)
     nxt = idx + self.ahead
-    with k.if_(nxt.lt(self.total)):
-      with k.if_(nxt.ge(self.depth)):
+    if nxt < self.total:
+      if nxt >= self.depth:
         k.wait(self.sf_done, nxt + 1 - self.depth, role=self.role)
       self.issue(nxt, self.buf, (nxt % self.depth) * self.slot_bytes, self.tid_base + nxt % self.depth)
     k.wait(self.sf_in, idx + 1, role="trisc0")
@@ -44,13 +47,12 @@ class PrefetchRing:
     finally:
       k.sync_set(self.sf_done, idx + 1, role="trisc0")
 
-def prefetch_ring(k: Kernel, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-                  depth: int = 4, noc: int = 0) -> PrefetchRing:
-  return PrefetchRing(k, slot_bytes, total, issue, depth=depth, noc=noc)
+prefetch_ring = PrefetchRing
 
 class ColumnBcast:
   """Column-leader streamed DRAM->L1 broadcast with automatic TID allocation and guaranteed end-of-kernel drain.
   Supports irregular last column (e.g. 138 workers = 13x10 + 1x8) when `workers` is provided."""
+  @bh.func
   def __init__(self, k: Kernel, buf: L1Buf, count: int, nbytes: int,
                read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
                rows: int = 10, depth: int = 6, noc: int = 0, workers: int | None = None):
@@ -64,37 +66,34 @@ class ColumnBcast:
     last_rows = workers % rows if (workers is not None and workers % rows) else rows
     last_x = workers // rows if workers is not None else -1
     y_end: Scalar = (rows - 1) if last_rows == rows else ((rows - 1) - (rows - last_rows) * k.core_x.eq(last_x))
-    with k.if_(k.core_y.eq(0)):
+    if k.core_y == 0:
       col = Rect(k.core_x, 0, k.core_x, y_end)
-      with k.loop(0, xd) as g:
+      for g in k.range(0, xd):
         read_chunk(g, buf, g * nbytes, tid_base + g)
-      with k.loop(0, count) as h:
+      for h in k.range(0, count):
         slot = h % xd
         k.dma_wait(tid_base + slot, noc=noc)
         k.dma_mcast(buf, buf, col, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h)
         nxt = h + xd
-        with k.if_(nxt.lt(count)):
+        if nxt < count:
           read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
     drain_role: ir.Role = "brisc" if noc == 0 else "ncrisc"
     def _drain():
-      with k.loop(0, count) as h:
+      for h in k.range(0, count):
         k.wait(self.sf, 1, idx=h, role=drain_role)
     k.on_exit(_drain)
 
   def wait(self, idx: Scalar, *, role: ir.Role = "trisc0"):
-    k = self.k
-    k.wait(self.sf, 1, idx=idx, role=role)
+    self.k.wait(self.sf, 1, idx=idx, role=role)
 
-def column_bcast(k: Kernel, buf: L1Buf, count: int, nbytes: int,
-                 read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-                 rows: int = 10, depth: int = 6, noc: int = 0, workers: int | None = None) -> ColumnBcast:
-  return ColumnBcast(k, buf, count, nbytes, read_chunk, rows=rows, depth=depth, noc=noc, workers=workers)
+column_bcast = ColumnBcast
 
 def _grid_rects(x0: int, x1: int, rows: int, last_x: int, last_rows: int) -> list[Rect]:
   if x1 < last_x or last_rows == rows: return [Rect(x0, 0, x1, rows - 1)]
   if x0 == last_x: return [Rect(last_x, 0, last_x, last_rows - 1)]
   return [Rect(x0, 0, last_x - 1, rows - 1), Rect(last_x, 0, last_x, last_rows - 1)]
 
+@bh.func
 def mcast_all(k: Kernel, buf: L1Buf, nbytes: int, *, workers: int, rows: int = 10, noc: int = 0,
               wait_roles: tuple[ir.Role | None, ...] | None = None) -> SFlag | None:
   """One-shot 2D multicast from core 0 to all `workers` cores (handles irregular last column, DRAM gap, and >16 KiB).
@@ -106,21 +105,26 @@ def mcast_all(k: Kernel, buf: L1Buf, nbytes: int, *, workers: int, rows: int = 1
   n_cols = (workers + rows - 1) // rows
   last_rows = workers % rows or rows
   rects = _grid_rects(0, n_cols - 1, rows, n_cols - 1, last_rows)
-  nch = (nbytes + 16383) // 16384
-  with k.if_(k.core_id.eq(0)):
-    for ci in range(nch):
-      off = ci * 16384
-      sz = builtins.min(16384, nbytes - off)
-      for r in rects:
-        k.dma_mcast(buf, buf, r, sz, sf, ci + 1, noc=noc, off=off, include_self=False)
+  full, tail = divmod(nbytes, 16384)
+  nch = full + bool(tail)
+  def chunk(ci: Scalar, sz: int):
+    for r in rects: k.dma_mcast(buf, buf, r, sz, sf, ci + 1, noc=noc, off=ci * 16384, include_self=False)
+  if k.core_id == 0:
+    if full == 1: chunk(0, 16384)
+    elif full:
+      for ci in k.range(full): chunk(ci, 16384)
+    if tail: chunk(full, tail)
     k.sync_set(sf, nch, role=role)
   for wr in (wait_roles if wait_roles is not None else (None,)):
     k.wait(sf, nch, role=wr)
   return sf
 
 class GridBcast:
-  """1- or 2-leader 2D streamed DRAM->L1 broadcast across all `workers` (splits at `split_x`, avoiding DRAM-gap overhead
-  and cutting redundant DRAM activation reads from 14x to 2x). With no reader, chunks already reside on the leaders."""
+  """Streamed DRAM->L1 broadcast across all `workers` from 1+ leaders (default: split at `split_x`, avoiding DRAM-gap
+  overhead and cutting redundant DRAM activation reads from 14x to 2x; or one leader per worker-ID range in `starts`).
+  All leaders run one copy of the leader loop; each picks its rectangles at runtime from core_id. With no reader,
+  chunks already reside on the leaders."""
+  @bh.func
   def __init__(self, k: Kernel, buf: L1Buf, count: int, nbytes: int,
                read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any] | None, *,
                workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None):
@@ -136,19 +140,8 @@ class GridBcast:
     last_rows = workers % rows or rows
     last_x = n_cols - 1
 
-    def emit_leader(rects: list[Rect]):
-      if read_chunk is not None:
-        with k.loop(0, xd) as g: read_chunk(g, buf, g * nbytes, tid_base + g)
-      with k.loop(0, count) as h:
-        slot = h % xd
-        if read_chunk is not None: k.dma_wait(tid_base + slot, noc=noc)
-        for r in rects:
-          k.dma_mcast(buf, buf, r, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h, include_self=False)
-        k.sync_set(self.sf, 1, idx=h, role=role)
-        if read_chunk is not None:
-          nxt = h + xd
-          with k.if_(nxt.lt(count)): read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
-
+    # (leader core_id, its destination rects); every rect stays on one side of the DRAM-column gap after x=6
+    groups: list[tuple[int, list[Rect]]] = []
     if starts is not None:
       if not starts or starts[0] != 0 or tuple(sorted(set(starts))) != starts or starts[-1] >= workers:
         raise ValueError("grid broadcast group starts must increase from zero within the grid")
@@ -167,34 +160,67 @@ class GridBcast:
           if end % rows: rects.append(Rect(last, 0, last, end % rows - 1))
         # A one-worker edge containing only the sender has no multicast destinations.
         sx, sy = divmod(begin, rows)
-        rects = [r for r in rects if (r.x0, r.y0, r.x1, r.y1) != (sx, sy, sx, sy)]
-        with k.if_(k.core_id.eq(begin)): emit_leader(rects)
+        groups.append((begin, [r for r in rects if (r.x0, r.y0, r.x1, r.y1) != (sx, sy, sx, sy)]))
     elif n_cols <= split_x:
-      with k.if_(k.core_id.eq(0)):
-        emit_leader(_grid_rects(0, last_x, rows, last_x, last_rows))
+      groups.append((0, _grid_rects(0, last_x, rows, last_x, last_rows)))
     else:
-      with k.if_(k.core_id.eq(0)):
-        emit_leader(_grid_rects(0, split_x - 1, rows, last_x, last_rows))
-      with k.if_(k.core_id.eq(split_x * rows)):
-        emit_leader(_grid_rects(split_x, last_x, rows, last_x, last_rows))
+      groups.append((0, _grid_rects(0, split_x - 1, rows, last_x, last_rows)))
+      groups.append((split_x * rows, _grid_rects(split_x, last_x, rows, last_x, last_rows)))
+    groups = [(b, [h for r in rects for h in _gap_split(r)]) for b, rects in groups]
+
+    is_leader = k.core_id.eq(groups[0][0])
+    for b, _ in groups[1:]: is_leader = is_leader | k.core_id.eq(b)
+    if is_leader:
+      sel = [k.core_id.eq(b) for b, _ in groups[1:]]   # leader i > 0
+      def pick(vals: list[int]) -> Scalar:
+        out: Scalar = vals[0]
+        for s, v in zip(sel, vals[1:]):
+          if v != vals[0]: out = out + s * (v - vals[0])
+        return out
+      # Rect slot j, with the leaders that have one (None: every leader)
+      slots: list[tuple[Rect, Scalar | None]] = []
+      for j in range(builtins.max(len(rs) for _, rs in groups)):
+        have = [i for i, (_, rs) in enumerate(groups) if j < len(rs)]
+        rs = [groups[i][1][j] if i in have else groups[have[0]][1][j] for i in range(len(groups))]
+        rect = Rect(*(pick([getattr(r, f) for r in rs]) for f in ("x0", "y0", "x1", "y1")))
+        guard: Scalar | None = None
+        if len(have) < len(groups):
+          guard = k.core_id.eq(groups[have[0]][0])
+          for i in have[1:]: guard = guard | k.core_id.eq(groups[i][0])
+        slots.append((rect, guard))
+      if read_chunk is not None:
+        for g in k.range(xd): read_chunk(g, buf, g * nbytes, tid_base + g)
+      for h in k.range(0, count):
+        slot = h % xd
+        if read_chunk is not None: k.dma_wait(tid_base + slot, noc=noc)
+        for rect, guard in slots:
+          if guard is None: k.dma_mcast(buf, buf, rect, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h, include_self=False)
+          else:
+            if guard: k.dma_mcast(buf, buf, rect, nbytes, self.sf, 1, noc=noc, off=h * nbytes, idx=h, include_self=False)
+        k.sync_set(self.sf, 1, idx=h, role=role)
+        if read_chunk is not None:
+          nxt = h + xd
+          if nxt < count: read_chunk(nxt, buf, nxt * nbytes, tid_base + slot)
 
     def _drain():
-      with k.loop(0, count) as h:
+      for h in k.range(0, count):
         k.wait(self.sf, 1, idx=h, role=role)
     k.on_exit(_drain)
 
   def wait(self, idx: Scalar, *, role: ir.Role = "trisc0"):
-    k = self.k
-    k.wait(self.sf, 1, idx=idx, role=role)
+    self.k.wait(self.sf, 1, idx=idx, role=role)
 
-def grid_bcast(k: Kernel, buf: L1Buf, count: int, nbytes: int,
-               read_chunk: Callable[[Scalar, L1Buf, Scalar, Scalar], Any] | None, *,
-               workers: int, rows: int = 10, depth: int = 5, noc: int = 0, split_x: int = 7, starts: tuple[int, ...] | None = None) -> GridBcast:
-  return GridBcast(k, buf, count, nbytes, read_chunk, workers=workers, rows=rows, depth=depth, noc=noc, split_x=split_x, starts=starts)
+def _gap_split(r: Rect) -> list[Rect]:
+  """Split a static rect at the DRAM-column gap (logical x 6 | 7), as the NoC lowering does for static rects."""
+  if r.x0 <= 6 < r.x1: return [Rect(r.x0, r.y0, 6, r.y1), Rect(7, r.y0, r.x1, r.y1)]   # type: ignore[operator]
+  return [r]
+
+grid_bcast = GridBcast
 
 class McastRing:
   """Column-leader streaming multicast ring with per-row follower credits and guaranteed end-of-kernel drain.
   Supports irregular last column (e.g. 138 workers = 13x10 + 1x8) when `workers` is provided."""
+  @bh.func
   def __init__(self, k: Kernel, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
                rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0, workers: int | None = None):
     self.k = k
@@ -212,51 +238,52 @@ class McastRing:
     self.lead = k.core_y.eq(0)
     y_end: Scalar = (rows - 1) if self.last_rows == rows else ((rows - 1) - (rows - self.last_rows) * k.core_x.eq(self.last_x))
     self.rect = Rect(k.core_x, 1, k.core_x, y_end)
-    with k.if_(self.lead):
-      with k.loop(0, ahead) as s0:
+    if self.lead:
+      for s0 in k.range(0, ahead):
         if isinstance(total, SVal):
-          with k.if_(s0.lt(total)):
+          if s0 < total:
             self._issue_checked(s0)
         elif ahead <= total:
           self._issue_checked(s0)
-        else:
-          with k.if_(s0.lt(total)):
-            self._issue_checked(s0)
+        elif s0 < total:
+          self._issue_checked(s0)
     def _drain():
-      with k.if_(self.lead) as ld:
+      if self.lead:
         self._wait_credits(total)
-      with k.else_(ld):
-        if isinstance(total, SVal):
-          with k.if_(total.gt(0)):
-            k.wait(self.sf_done, total, role=self.role)
-            k.sync_add(self.sf_cred, 1, idx=k.core_y, remote=(k.core_x, 0), noc=noc)
-        elif total > 0:
+      elif isinstance(total, SVal):
+        if total > 0:
           k.wait(self.sf_done, total, role=self.role)
           k.sync_add(self.sf_cred, 1, idx=k.core_y, remote=(k.core_x, 0), noc=noc)
+      elif total > 0:
+        k.wait(self.sf_done, total, role=self.role)
+        k.sync_add(self.sf_cred, 1, idx=k.core_y, remote=(k.core_x, 0), noc=noc)
       k.wait(self.sf_a, total, role=self.role)
     k.on_exit(_drain)
 
+  @bh.func
   def _wait_credits(self, target: Scalar):
     k = self.k
     for y in range(1, self.last_rows):
       k.wait(self.sf_cred, target, idx=y, role=self.role)
     if self.last_rows < self.rows:
-      with k.if_(k.core_x.lt(self.last_x)):
+      if k.core_x < self.last_x:
         for y in range(self.last_rows, self.rows):
           k.wait(self.sf_cred, target, idx=y, role=self.role)
 
+  @bh.func
   def _issue_checked(self, t: Scalar):
     k = self.k
-    with k.if_(t.ge(self.depth)):
+    if t >= self.depth:
       self._wait_credits(t - self.depth + 1)
       k.wait(self.sf_done, t - self.depth + 1, role=self.role)
     self.issue(t, self.buf, (t % self.depth) * self.slot_bytes, self.tid_base + t % self.ahead)
 
   @contextmanager
+  @bh.func
   def step(self, s: Scalar):
     """Consume global step `s` (0..total-1); yields byte offset in `self.buf`."""
     k = self.k
-    with k.if_(self.lead) as ld:
+    if self.lead:
       k.dma_wait(self.tid_base + s % self.ahead, noc=self.noc)
       for offset in range(0, self.slot_bytes, fw.NOC_MAX_BURST):
         size = builtins.min(fw.NOC_MAX_BURST, self.slot_bytes - offset)
@@ -264,22 +291,20 @@ class McastRing:
         k.dma_mcast(self.buf, self.buf, self.rect, size, self.sf_a, s + int(offset + size == self.slot_bytes),
                   noc=self.noc, off=(s % self.depth) * self.slot_bytes + offset, include_self=False)
       k.sync_set(self.sf_a, s + 1, role=self.role)
-      with k.if_((s + self.ahead).lt(self.total)):
+      if (s + self.ahead).lt(self.total):
         self._issue_checked(s + self.ahead)
-    with k.else_(ld):
-      with k.if_(s.gt(0)):
-        k.wait(self.sf_done, s, role=self.role)
-        k.sync_add(self.sf_cred, 1, idx=k.core_y, remote=(k.core_x, 0), noc=self.noc)
+    elif s > 0:
+      k.wait(self.sf_done, s, role=self.role)
+      k.sync_add(self.sf_cred, 1, idx=k.core_y, remote=(k.core_x, 0), noc=self.noc)
     k.wait(self.sf_a, s + 1, role="trisc0")
     try:
       yield (s % self.depth) * self.slot_bytes
     finally:
       k.sync_set(self.sf_done, s + 1, role="trisc0")
 
-def mcast_ring(k: Kernel, slot_bytes: int, total: Scalar, issue: Callable[[Scalar, L1Buf, Scalar, Scalar], Any], *,
-               rows: int = 10, depth: int = 8, ahead: int = 4, noc: int = 0, workers: int | None = None) -> McastRing:
-  return McastRing(k, slot_bytes, total, issue, rows=rows, depth=depth, ahead=ahead, noc=noc, workers=workers)
+mcast_ring = McastRing
 
+@bh.func
 def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, epoch: Scalar = 1,
                    broadcast: bool = True) -> None:
   """In-place 2D FP32 tile all-reduce (sum) across a gx x gy rectangular worker grid.
@@ -308,14 +333,14 @@ def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc:
     if gy > 1:
       peer_y = k.l1((gy - 1) * nbytes, grid=True)
       sf_rx_y, sf_step_y = k.sflag(grid=True), k.sflag(grid=True)
-      with k.if_(k.core_y.gt(0)):
+      if k.core_y > 0:
         k.dma_put(peer_y, buf, (k.core_x, 0), transfer_bytes, flag=sf_rx_y, dst_off=(k.core_y - 1) * nbytes, noc=noc)
-      with k.if_(k.core_y.eq(0)):
+      if k.core_y == 0:
         k.wait(sf_rx_y, epoch * (gy - 1), role="trisc0")
-        with k.loop(0, ntiles) as t:
+        for t in k.range(0, ntiles):
           off = t * 4096
           acc = k.load(buf, dtypes.fp32, faces=8, off=off)
-          with k.loop(0, gy - 1) as j:
+          for j in k.range(0, gy - 1):
             acc += k.load(peer_y, dtypes.fp32, faces=8, off=j * nbytes + off)
           k.store(buf, acc, dtypes.fp32, off=off)
         k.sync_set(sf_step_y, epoch, role="trisc2")
@@ -324,14 +349,14 @@ def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc:
     if gx > 1:
       peer_x = k.l1((gx - 1) * nbytes, grid=True)
       sf_rx_x, sf_step_x = k.sflag(grid=True), k.sflag(grid=True)
-      with k.if_(k.core_y.eq(0) & k.core_x.gt(0)):
+      if k.core_y == 0 and k.core_x > 0:
         k.dma_put(peer_x, buf, (0, 0), transfer_bytes, flag=sf_rx_x, dst_off=(k.core_x - 1) * nbytes, noc=noc)
-      with k.if_(k.core_y.eq(0) & k.core_x.eq(0)):
+      if k.core_y == 0 and k.core_x == 0:
         k.wait(sf_rx_x, epoch * (gx - 1), role="trisc0")
-        with k.loop(0, ntiles) as t:
+        for t in k.range(0, ntiles):
           off = t * 4096
           acc = k.load(buf, dtypes.fp32, faces=8, off=off)
-          with k.loop(0, gx - 1) as j:
+          for j in k.range(0, gx - 1):
             acc += k.load(peer_x, dtypes.fp32, faces=8, off=j * nbytes + off)
           k.store(buf, acc, dtypes.fp32, off=off)
         k.sync_set(sf_step_x, epoch, role="trisc2")
@@ -348,20 +373,20 @@ def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc:
     def reduce_axis(extent: int, steps: int, along_y: bool):
       if not steps: return
       coord = k.core_y if along_y else k.core_x
-      with k.loop(0, steps) as i:
+      for i in k.range(0, steps):
         stride = k.imm(1) << i
         step = i if along_y else y_steps + i
         active = (coord & (stride - 1)).eq(0)
         if not along_y: active = active & k.core_y.eq(0)
-        with k.if_(active & (coord & stride).ne(0)):
+        if active and (coord & stride) != 0:
           k.wait(sf_rdy, epoch, idx=step, role=role)
           parent = (k.core_x, coord - stride) if along_y else (coord - stride, 0)
           k.dma_put(peer, buf, parent, transfer_bytes, flag=sf_rx, idx=step, noc=noc)
-        with k.if_(active & (coord & stride).eq(0) & (coord + stride).lt(extent)):
+        if active and (coord & stride) == 0 and coord + stride < extent:
           child = (k.core_x, coord + stride) if along_y else (coord + stride, 0)
           k.sync_add(sf_rdy, 1, idx=step, remote=child, noc=noc)
           k.wait(sf_rx, epoch, idx=step, role="trisc0")
-          with k.loop(0, ntiles) as t:
+          for t in k.range(0, ntiles):
             off = t * 4096
             k.store(buf, k.load(buf, dtypes.fp32, faces=8, off=off) + k.load(peer, dtypes.fp32, faces=8, off=off), dtypes.fp32, off=off)
           k.sync_set(sf_step, epoch, idx=step, role="trisc2")
@@ -382,9 +407,9 @@ def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc:
   def broadcast_chunk(chunk, size):
     for rect in rects:
       k.dma_mcast(buf, buf, rect, size, sf_bc, (epoch - 1) * nch + chunk + 1, noc=noc, include_self=False, off=chunk * 16384)
-  with k.if_(k.core_x.eq(0) & k.core_y.eq(0)):
+  if k.core_x == 0 and k.core_y == 0:
     if full_chunks:
-      with k.loop(0, full_chunks) as ci: broadcast_chunk(ci, 16384)
+      for ci in k.range(full_chunks): broadcast_chunk(ci, 16384)
     if tail: broadcast_chunk(full_chunks, tail)
     k.sync_set(sf_bc, epoch * nch, role=role)
   k.wait(sf_bc, epoch * nch, role=role)

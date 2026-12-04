@@ -118,14 +118,12 @@ def _runtime_dma_addr(a: RvAsm, gpr: int):
   # Low 16 bits -> SETDMAREG(half_reg=2*gpr)
   a.emit(isa.slli(rd=T1, rs1=T0, shamt=16))
   a.emit(isa.srli(rd=T1, rs1=T1, shamt=8))
-  a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr)))
-  a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
+  a.emit(isa.or_(rd=T1, rs1=T1, rs2=a.const(int(isa.SETDMAREG(half_reg=2 * gpr)), T2)))
   _push_runtime_tt(a, T1)
   # High 16 bits -> SETDMAREG(half_reg=2*gpr+1)
   a.emit(isa.srli(rd=T1, rs1=T0, shamt=16))
   a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
-  a.li(T2, int(isa.SETDMAREG(half_reg=2 * gpr + 1)))
-  a.emit(isa.or_(rd=T1, rs1=T1, rs2=T2))
+  a.emit(isa.or_(rd=T1, rs1=T1, rs2=a.const(int(isa.SETDMAREG(half_reg=2 * gpr + 1)), T2)))
   _push_runtime_tt(a, T1)
 
 def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod: bool,
@@ -162,7 +160,7 @@ def emit_sync_op(a: RvAsm, op):
     elif op.kind == "rel_b": a.tt(isa.SETRWC(release=2, mask=0))
     elif op.kind == "drain":
       # ManualTTSync.md: read PC_BUF+4 (COPROCESSOR_DONE_CHECK) and consume value so RISC waits for Tensix idle!
-      a.li(T0, fw.PC_BUF + 4); a.emit(isa.lw(rd=T0, rs1=T0, imm=0)); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
+      a.lw_abs(T0, fw.PC_BUF + 4); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
 
 # ---- TRISC0: Unpacker ----
 
@@ -263,16 +261,6 @@ class FpuEmitter:
       am.fidelity_incr(fidelity_incr), am.fidelity_clear(fidelity_clear),
     )
 
-  def _set_face_addrmods(self, a: RvAsm):
-    self.st.set_thd(a,
-      cfg.THREAD.dst_offset(0),
-      *self._am(1, srca_incr=8, dst_incr=8),
-      *self._am(2, srcb_incr=8, dst_incr=8),
-      *self._am(3, srcb_clear=1, srca_incr=16, dst_incr=8),
-      *self._am(4, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1),
-      *self._am(5, dst_incr=2),
-    )
-
   def _set_tile32_addrmods(self, a: RvAsm, xpose_a: bool):
     k_step, col_step = (32, 16) if xpose_a else (16, 32)
     if self.rows <= 16:
@@ -302,16 +290,13 @@ class FpuEmitter:
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
     self.emit_prologue(a)
     mm_xposes: set[bool] = set()
-    has_other_am = False
     def scan(seq: list):
-      nonlocal has_other_am
       for op in seq:
         if isinstance(op, ir.MatmulTile): mm_xposes.add(op.xpose_a)
-        elif isinstance(op, ir.Matmul): has_other_am = True
         elif isinstance(op, ir.Loop): scan(op.body)
         elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
-    if not has_other_am and len(mm_xposes) == 1: self._set_tile32_addrmods(a, next(iter(mm_xposes)))
+    if len(mm_xposes) == 1: self._set_tile32_addrmods(a, next(iter(mm_xposes)))
     self.st.loop_enter({"rwc_init": True})
 
   def emit(self, a: RvAsm, op):
@@ -345,30 +330,6 @@ class FpuEmitter:
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-    elif isinstance(op, ir.Matmul):
-      # Fidelity loop outermost over all bm*bn distinct 8x16 Dst faces (0 Dst stalls when bm*bn >= 6)
-      self.st.misc.pop("mm_replay", None)
-      self._set_face_addrmods(a)
-      base_row = self.layout.dst_base[op.dst.name] * 8
-      a.tt(isa.SETRWC(mask=0xF))
-      steps = op.bm * op.bn
-      if steps <= 32:
-        a.tt(isa.REPLAY(start=0, length=steps, execute=1, record=1))
-        for n in range(op.bn):
-          for m in range(op.bm):
-            last_m, last_n = (m + 1 == op.bm), (n + 1 == op.bn)
-            am = 4 if (last_m and last_n) else (3 if last_m else 2)
-            a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
-        for _ in range(op.fid - 1):
-          a.tt(isa.REPLAY(start=0, length=steps, execute=0, record=0))
-      else:
-        for _ in range(op.fid):
-          for n in range(op.bn):
-            for m in range(op.bm):
-              last_m, last_n = (m + 1 == op.bm), (n + 1 == op.bn)
-              am = 4 if (last_m and last_n) else (3 if last_m else 2)
-              a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
-      a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.MatmulTile):
       # Native 32x32 tile matmul: 16 MVMULs/phase (4 output faces x 2 K halves x 2 8-row halves).
       self._set_tile32_addrmods(a, op.xpose_a)
@@ -437,10 +398,10 @@ class PackEmitter:
     nop = int(isa.NOP())
     p_step, p_last = int(isa.PACR(addr_mod=0, last=0)), int(isa.PACR(addr_mod=1, last=1))
     words = (1, n_pacr, nop, nop, nop, p_step, nop, p_last, p_last)
-    a.li(T0, fw.PC_BUF + 8); a.emit(isa.lw(rd=T0, rs1=T0, imm=0)); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
+    a.lw_abs(T0, fw.PC_BUF + 8); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
     a.li(T0, MOP_CFG_BASE)
     for i, w in enumerate(words):
-      a.li(T1, w); a.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * i))
+      a.emit(isa.sw(rs1=T0, rs2=a.const(w, T1), imm=4 * i))
     a.emit(isa.fence())
 
   def init_mop(self, a: RvAsm):

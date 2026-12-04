@@ -12,30 +12,33 @@ L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2, L_LANE_X2 = (
   isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1, isa.LReg.CONFIG2, isa.LReg.LANE_X2,
 )
 
-FUSABLE_SFPU = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel)
+FUSABLE_SFPU = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel)
 
 def _op_sval(op) -> ir.SVal | None:
   if isinstance(op, ir.VImm) and isinstance(op.val, ir.SVal): return op.val
   if isinstance(op, ir.VBin) and isinstance(op.b, ir.SVal): return op.b
   return None
 
-def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal):
+def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal, known: dict | None):
+  _clobber(known, 1 << L0)
   rs = a.reg(sval, T0)
   a.emit(isa.srli(rd=T0, rs1=rs, shamt=16))
-  a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.UPPER, imm=0)))
-  a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
+  a.emit(isa.or_(rd=T0, rs1=T0, rs2=a.const(int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.UPPER, imm=0)), T1)))
   a.sw_abs(fw.INSTRN_BUF, T0, T2)
   rs = a.reg(sval, T0)
-  a.li(T1, 0xFFFF); a.emit(isa.and_(rd=T0, rs1=rs, rs2=T1))
-  a.li(T1, int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.LOWER, imm=0)))
-  a.emit(isa.or_(rd=T0, rs1=T0, rs2=T1))
+  a.emit(isa.slli(rd=T0, rs1=rs, shamt=16)); a.emit(isa.srli(rd=T0, rs1=T0, shamt=16))
+  a.emit(isa.or_(rd=T0, rs1=T0, rs2=a.const(int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.LOWER, imm=0)), T1)))
   a.sw_abs(fw.INSTRN_BUF, T0, T2)
-  a.tt(isa.SFPNOP())
   a.tt(isa.SFPCONFIG(imm=0, target=L_C2, mode=0))
-  a.tt(isa.SFPNOP())
 
 def _f32_bits(v: float | int) -> int:
   return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+# Read-only LReg[9] = 0 and LReg[10] = 1.0 (LReg.md); LReg[11] = -1.0, set by the worker firmware on every launch
+_CONST_LREG = {0x00000000: L_ZERO, 0x3F800000: L_ONE, 0xBF800000: L_NEG1}
+
+def _const_lreg(val: float | int, is_int: bool = False) -> int | None:
+  return _CONST_LREG.get((int(val) & 0xFFFFFFFF) if is_int else _f32_bits(val))
 
 def _li_f32(out: list[int], rd: int, val: float | int, is_int: bool = False):
   bits = (int(val) & 0xFFFFFFFF) if is_int else _f32_bits(val)
@@ -70,20 +73,21 @@ def _emit_rsqrt(w: list[int], x: int, v: int, y: int, t: int, c1: int, c2: int, 
   w.append(int(isa.SFPMUL(a=v, b=y, c=L_ZERO, dest=t)))
   w.append(int(isa.SFPMUL(a=y, b=t, c=L_ZERO, dest=t, mode=1)))
   _li_f32(w, c1, 2.2825186); _li_f32(w, c2, 2.2533049)
-  w.append(int(isa.SFPADD(a=L_ONE, b=c2, c=t, dest=c2)))
-  w.append(int(isa.SFPMAD(a=t, b=c2, c=c1, dest=t)))
+  w.append(int(isa.SFPADD(a=L_ONE, b=c2, c=t, dest=x)))   # x is dead between the first MOV and the last MAD
+  w.append(int(isa.SFPMAD(a=t, b=x, c=c1, dest=t)))
   w.append(int(isa.SFPMUL(a=y, b=t, c=L_ZERO, dest=y)))
   w.append(int(isa.SFPMUL(a=v, b=y, c=L_ZERO, dest=t)))
   w.append(int(isa.SFPMUL(a=y, b=t, c=L_ZERO, dest=t, mode=1)))
   w.append(int(isa.SFPADD(a=L_ONE, b=L_ONE, c=t, dest=t)))
   _li_f32(w, half, 0.5)
-  w.append(int(isa.SFPMUL(a=y, b=half, c=L_ZERO, dest=half)))
-  w.append(int(isa.SFPMAD(a=t, b=half, c=y, dest=x)))
+  w.append(int(isa.SFPMUL(a=y, b=half, c=L_ZERO, dest=v)))   # v is dead after its last use above
+  w.append(int(isa.SFPMAD(a=t, b=v, c=y, dest=x)))
 
 _EXP_A = (8.261738240896859e-08, 3.4287990201185546e-15, 8.850191950872462e-23, 2.7115176572861316e-30)
 
-def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int, c6: int):
-  _li_f32(w, c4, 127.0); _li_f32(w, c5, _EXP_A[2]); _li_f32(w, c6, _EXP_A[1])
+def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int, c6: int, c7: int):
+  # c4..c7 only hold constants, so a footprint loop loads them once (_hoist_consts)
+  _li_f32(w, c4, 127.0); _li_f32(w, c5, _EXP_A[2]); _li_f32(w, c6, _EXP_A[1]); _li_f32(w, c7, _EXP_A[0])
   w.append(int(isa.SFPMAD(a=x, b=L_C0, c=c4, dest=t2)))
   _li_f32(w, t0, 255.0)
   w.append(int(isa.SFPSWAP(src=t0, dest=t2, mode=1)))
@@ -94,8 +98,7 @@ def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int,
   w.append(int(isa.SFPCAST(src=t0, dest=t0)))
   w.append(int(isa.SFPMAD(a=t0, b=L_C1, c=c5, dest=t1)))
   w.append(int(isa.SFPMAD(a=t1, b=t0, c=c6, dest=t1)))
-  _li_f32(w, c4, _EXP_A[0])
-  w.append(int(isa.SFPMAD(a=t1, b=t0, c=c4, dest=t1)))
+  w.append(int(isa.SFPMAD(a=t1, b=t0, c=c7, dest=t1)))
   w.append(int(isa.SFPMAD(a=t1, b=t0, c=L_ONE, dest=t0)))
   w.append(int(isa.SFPENCC(imm=1, mode=2)))
   w.append(int(isa.SFPSETCC(src=t2, mode=0)))
@@ -103,10 +106,9 @@ def _emit_exp(w: list[int], x: int, t0: int, t1: int, t2: int, c4: int, c5: int,
   w.append(int(isa.SFPENCC(imm=0, mode=2)))
   w.append(int(isa.SFPSETEXP(src=t0, dest=x, mode=2)))
 
-def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], list[int], dict[int, int], int]:
+def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], dict[int, int], dict[int, int], int, int]:
   out: list[int] = []
   tmpls: dict[int, int] = {}
-  setup: list[int] = []
   macros: dict[int, int] = {}
   uses_load, max_delay, slot = 0, 0, 0
   i, n = 0, len(words)
@@ -130,37 +132,100 @@ def _fold_loadmacro(words: list[int], start_tmpl: int = 0) -> tuple[list[int], l
         tw = int(type(d1)(d1.op, a=va, b=0 if x_in_vb else vb, c=0 if not x_in_vb else vc, dest=0, mode=0))
         if has_st and not prev_haz and (tw in tmpls or start_tmpl + len(tmpls) < 4):
           tidx = tmpls.setdefault(tw, start_tmpl + len(tmpls))
-          if (tw | ((12 + tidx) << 4)) not in setup:
-            setup.append(tw | ((12 + tidx) << 4))
           mad_byte = (4 + tidx) | (1 << 6) | (x_in_vb << 7)
           seq = (mad_byte << 8) | ((3 | (2 << 3) | (1 << 6)) << 24)
           uses_load |= 1 << slot
           max_delay = max(max_delay, 2)
           macros[slot] = seq
-          if seq >> 16:
-            setup.extend([int(isa.SFPLOADI(lreg=0, mode=isa.LoadImm.UPPER, imm=seq >> 16)),
-                          int(isa.SFPLOADI(lreg=0, mode=isa.LoadImm.LOWER, imm=seq & 0xFFFF)),
-                          int(isa.SFPCONFIG(imm=0, target=4 + slot, mode=0))])
-          else:
-            setup.append(int(isa.SFPCONFIG(imm=seq, target=4 + slot, mode=1)))
           out.append(int(isa.SFPLOADMACRO(lreg=(slot << 2) | x, format=d0.format, addr_mod=0, addr=d0.addr)))
           slot += 1
           i += 3
           folded = True
     if not folded:
       out.append(words[i]); i += 1
-  if macros:
-    setup.append(int(isa.SFPCONFIG(imm=uses_load << 4, target=8, mode=1)))
-    setup.append(int(isa.SFPNOP()))
-  return out, setup, macros, max_delay
+  return out, {tidx: tw for tw, tidx in tmpls.items()}, macros, uses_load, max_delay
 
-def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl: int = 0, rows: int = 32):
-  folded, setup, macros, max_delay = _fold_loadmacro(words, start_tmpl)
+def _macro_setup(tmpls: dict[int, int], macros: dict[int, int], uses_load: int, known: dict | None) -> list[int]:
+  """LoadMacro config words for a fused loop, skipping the parts `known` (StateTracker.misc) says are already set."""
+  if not macros: return []
+  known = {} if known is None else known
+  setup: list[int] = []
+  for tidx, tw in tmpls.items():   # an instruction with VD = 12 + i writes InstructionTemplate[i] (backdoor load)
+    if known.get(("sfpm_t", tidx)) != tw: setup.append(tw | ((12 + tidx) << 4)); known[("sfpm_t", tidx)] = tw
+  for slot, seq in macros.items():
+    if known.get(("sfpm_s", slot)) == seq: continue
+    known[("sfpm_s", slot)] = seq
+    if seq >> 16:
+      setup += [int(isa.SFPLOADI(lreg=0, mode=isa.LoadImm.UPPER, imm=seq >> 16)),
+                int(isa.SFPLOADI(lreg=0, mode=isa.LoadImm.LOWER, imm=seq & 0xFFFF)),
+                int(isa.SFPCONFIG(imm=0, target=4 + slot, mode=0))]
+    else: setup.append(int(isa.SFPCONFIG(imm=seq, target=4 + slot, mode=1)))
+  if known.get("sfpm_misc") != uses_load:
+    known["sfpm_misc"] = uses_load
+    setup.append(int(isa.SFPCONFIG(imm=uses_load << 4, target=8, mode=1)))
+  if setup: setup.append(int(isa.SFPNOP()))   # SFPLOADMACRO.md: SFPNOP after an SFPCONFIG of LoadMacroConfig
+  return setup
+
+_LOADI, _ENCC = int(isa.TensixOp.SFPLOADI), int(isa.TensixOp.SFPENCC)
+
+def _hoist_consts(words: list[int]) -> tuple[dict[int, tuple[int, ...]], list[int]]:
+  """Split a repeated SFPU body into ({lreg: load words}, body): constant loads (SFPLOADI, or an UPPER+LOWER pair) into
+  an LReg the body never writes otherwise, never reads before the load, and always loads with the same value can run
+  once in front of the loop. Loads under a lane predicate stay put (they only write the enabled lanes)."""
+  loads: dict[int, tuple[int, ...]] = {}
+  keep, pinned, pred, i = [], 0, False, 0
+  while i < len(words):
+    w = words[i]
+    d = sfpu_lat.sfpu_decode(w)
+    if d is None or d.op in ("SFPPUSHC", "SFPPOPC", "SFPCOMPC", "SFPLOADMACRO"): return {}, words
+    if w >> 24 == _ENCC:   # mode=2 (EI) sets UseLaneFlagsForLaneEnable from imm bit 0; other modes: give up
+      if w & 15 != 2: return {}, words
+      pred = bool(w >> 12 & 1)
+    if w >> 24 == _LOADI and not pred:
+      reg, mode = w >> 20 & 15, w >> 16 & 15
+      nxt = words[i + 1] if i + 1 < len(words) else 0
+      if mode == isa.LoadImm.UPPER and nxt >> 24 == _LOADI and (nxt >> 20 & 15) == reg and (nxt >> 16 & 15) == isa.LoadImm.LOWER:
+        grp = (w, nxt)
+      elif mode in (isa.LoadImm.UPPER, isa.LoadImm.LOWER): grp = ()
+      else: grp = (w,)
+      if grp and not pinned >> reg & 1 and loads.get(reg, grp) == grp:
+        loads[reg] = grp; keep.append((reg, grp)); i += len(grp); continue
+    pinned |= (d.reads & ~sum(1 << r for r in loads)) | d.writes
+    keep.append((None, (w,))); i += 1
+  ok = {r: g for r, g in loads.items() if not pinned >> r & 1}
+  return ok, [x for r, grp in keep if r not in ok for x in grp]
+
+def _writes(words: list[int]) -> int:
+  m = 0
+  for w in words:
+    d = sfpu_lat.sfpu_decode(w)
+    m |= 0xFF if d is None else d.writes
+  return m & 0xFF
+
+def _load_consts(loads: dict[int, tuple[int, ...]], known: dict | None) -> list[int]:
+  """The hoisted loads, minus those whose LReg `known` says already holds the value; records the new contents."""
+  out = [x for r, g in sorted(loads.items()) if known is None or known.get(("lreg", r)) != g for x in g]
+  if known is not None:
+    for r, g in loads.items(): known[("lreg", r)] = g
+  return out
+
+def _clobber(known: dict | None, mask: int = 0xFF):
+  if known is None: return
+  for r in range(8):
+    if mask >> r & 1: known.pop(("lreg", r), None)
+
+def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl: int = 0, rows: int = 32,
+                         known: dict | None = None):
+  loads, words = _hoist_consts(words)
+  folded, tmpls, macros, uses_load, max_delay = _fold_loadmacro(words, start_tmpl)
   try:
     body = sfpu_lat.fix_sfpu_hazards(folded, macros=macros or None, is_loop=True)
   except sfpu_lat.SfpuError:
-    setup, macros, max_delay = [], {}, 0
+    tmpls, macros, max_delay = {}, {}, 0
     body = sfpu_lat.fix_sfpu_hazards(words, is_loop=True)
+  setup = _macro_setup(tmpls, macros, uses_load, known)
+  _clobber(known, _writes(setup) | _writes(words))   # the setup goes through L0, so constants load after it
+  setup += _load_consts(loads, known)
   if setup:
     for w in sfpu_lat.fix_sfpu_hazards(setup): a.tt(w)
   n_fp = rows if n_faces == 8 else 4 * n_faces
@@ -205,13 +270,15 @@ def _emit_footprint_loop(a: RvAsm, words: list[int], n_faces: int, *, start_tmpl
 
 class SfpuEmitter:
   """Lowers contiguous runs of FUSABLE_SFPU ops + VReduce/VBcast into TRISC1 SFPU streams."""
-  def __init__(self, layout: Layout, rows: int = 32):
-    self.rows = rows
-    self.layout = layout
+  def __init__(self, layout: Layout, rows: int = 32, st=None):
+    self.rows, self.layout, self.st = rows, layout, st   # st: TRISC1's StateTracker (its misc follows control flow)
     self.rem_reads: dict[str, int] = dict(layout.dst_reads)
     self.exp_cfg_ready = False
 
+  def _known(self) -> dict | None: return None if self.st is None else self.st.misc
+
   def init_exp(self, a: RvAsm):
+    _clobber(self._known(), 1 << L0)
     _config_f32(a, L_C0, 1.4426950216293335)
     _config_f32(a, L_C1, _EXP_A[3])
     self.exp_cfg_ready = True
@@ -230,7 +297,7 @@ class SfpuEmitter:
     assert len(svals) <= 1, "at most one runtime SVal per fused SFPU run"
     has_sval = bool(svals)
     if has_sval:
-      _emit_sval_to_c2(a, next(iter(svals.values())))
+      _emit_sval_to_c2(a, next(iter(svals.values())), self._known())
 
     w: list[int] = []
     cache: dict[str, int] = {}   # dst_buf.name -> lreg (0..7)
@@ -329,7 +396,7 @@ class SfpuEmitter:
           if src_reg is None:
             w.append(int(isa.SFPLOAD(lreg=L0, format=fmt_of(op.src), addr=dst_row(op.src))))
           if op.op is ir.VecUnary.RCP: _emit_recip(w, L0, L1, L2, L3)
-          elif op.op is ir.VecUnary.EXP: _emit_exp(w, L0, L1, L2, L3, L4, L5, L6)
+          elif op.op is ir.VecUnary.EXP: _emit_exp(w, L0, L1, L2, L3, L4, L5, L6, L7)
           elif op.op is ir.VecUnary.RSQRT: _emit_rsqrt(w, L0, L6, L1, L2, L3, L4, L5)
           elif op.op is ir.VecUnary.SQRT:
             w.append(int(isa.SFPMOV(src=L0, dest=L7)))
@@ -343,10 +410,8 @@ class SfpuEmitter:
           elif freed is not None: rd = bind_reg(op.dst, freed)
           else: rd = ensure_reg(op.dst, load=False, forbid={rs})
           if op.op is ir.VecUnary.NEG: w.append(int(isa.SFPMUL(a=rs, b=L_NEG1, c=L_ZERO, dest=rd)))
-          elif op.op is ir.VecUnary.ABS: w.append(int(isa.SFPABS(src=rs, dest=rd, mode=1)))
           elif op.op is ir.VecUnary.NOT: w.append(int(isa.SFPNOT(src=rs, dest=rd)))
           elif op.op is ir.VecUnary.RND_BF16: w.append(int(isa.SFP_STOCH_RND(src=rs, dest=rd, mode=1)))
-          elif op.op is ir.VecUnary.CAST_F32: w.append(int(isa.SFPCAST(src=rs, dest=rd)))
           else: raise ValueError(f"unknown VUnary op {op.op}")
           dirty.add(op.dst.name)
       elif isinstance(op, ir.VBin):
@@ -358,8 +423,10 @@ class SfpuEmitter:
             ra = ensure_reg(op.a, load=True, forbid={rb})
           dead = self._consume(op.a, op.b)
         elif isinstance(op.b, (int, float)):
-          forbid_a = {cache[op.a.name]} if op.a.name in cache else set()
-          rb = temp_reg(forbid_a); _li_f32(w, rb, op.b, is_int=(op.a.fmt is dtypes.i32))
+          is_int = op.a.fmt is dtypes.i32
+          if (rb := _const_lreg(op.b, is_int)) is None:
+            forbid_a = {cache[op.a.name]} if op.a.name in cache else set()
+            rb = temp_reg(forbid_a); _li_f32(w, rb, op.b, is_int=is_int)
           ra = ensure_reg(op.a, load=True, forbid={rb})
           dead = self._consume(op.a)
         else:
@@ -392,27 +459,18 @@ class SfpuEmitter:
           w.append(int(isa.SFPMOV(src=t, dest=rd)))
         else: raise ValueError(f"unknown VBin op {op.op}")
         dirty.add(op.dst.name)
-      elif isinstance(op, ir.VMad):
-        ra = ensure_reg(op.a, load=True)
-        rb = ra if op.b.name == op.a.name else ensure_reg(op.b, load=True, forbid={ra})
-        rc = ra if op.c.name == op.a.name else (rb if op.c.name == op.b.name else ensure_reg(op.c, load=True, forbid={ra, rb}))
-        dead = self._consume(op.a, op.b, op.c)
-        freed = drop_dead(dead, keep=op.dst.name)
-        if op.dst.name == op.a.name: rd = ra
-        elif freed is not None: rd = bind_reg(op.dst, freed)
-        else: rd = ensure_reg(op.dst, load=False, forbid={ra, rb, rc})
-        w.append(int(isa.SFPMAD(a=ra, b=rb, c=rc, dest=rd)))
-        dirty.add(op.dst.name)
       elif isinstance(op, ir.VSel):
         flush_all()
         self._consume(*(x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)))
         buf_obj[op.dst.name] = op.dst
         w.append(int(isa.SFPLOAD(lreg=L0, format=fmt_of(op.lhs), addr=dst_row(op.lhs))))
+        rhs = L1
         if isinstance(op.rhs, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L1, format=fmt_of(op.rhs), addr=dst_row(op.rhs))))
-        else: _li_f32(w, L1, op.rhs)
-        w.append(int(isa.SFPMAD(a=L_ONE, b=L0, c=L1, dest=L0, mode=2)))
+        elif (rhs := _const_lreg(op.rhs)) is None: rhs = L1; _li_f32(w, L1, op.rhs)
+        w.append(int(isa.SFPMAD(a=L_ONE, b=L0, c=rhs, dest=L0, mode=2)))
+        t = L2
         if isinstance(op.t, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L2, format=fmt_of(op.t), addr=dst_row(op.t))))
-        else: _li_f32(w, L2, op.t)
+        elif (t := _const_lreg(op.t)) is None: t = L2; _li_f32(w, L2, op.t)
         if isinstance(op.f, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L3, format=fmt_of(op.f), addr=dst_row(op.f))))
         else: _li_f32(w, L3, op.f)
         cmp_mode = {ir.Cmp.LT: 0, ir.Cmp.NE: 2, ir.Cmp.GE: 4, ir.Cmp.EQ: 6}.get(op.cmp)
@@ -421,13 +479,13 @@ class SfpuEmitter:
           cmp_mode = 0 if op.cmp is ir.Cmp.GT else 4
         w.append(int(isa.SFPENCC(imm=1, mode=2)))
         w.append(int(isa.SFPSETCC(src=L0, mode=cmp_mode)))
-        w.append(int(isa.SFPMOV(src=L2, dest=L3)))
+        w.append(int(isa.SFPMOV(src=t, dest=L3)))
         w.append(int(isa.SFPENCC(imm=0, mode=2)))
         cache[op.dst.name] = L3; lru.append(op.dst.name); dirty.add(op.dst.name)
 
     flush_all()
     start_tmpl = 4 if has_sval else (2 if self.exp_cfg_ready else 0)
-    _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, rows=self.rows)
+    _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, rows=self.rows, known=self._known())
 
   def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce, product: tuple[ir.DstBuf, ir.DstBuf] | None = None):
     self._consume(op.src)
@@ -477,6 +535,7 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
 
   def emit_relative_shift(self, a: RvAsm, op: ir.VRelativeShift):
+    _clobber(self._known())
     self._consume(op.dst, op.previous)
     dst, prev = (self.layout.dst_base[b.name] * 8 for b in (op.dst, op.previous))
     # Four registers cover the even/odd columns of the two horizontal faces for four rows.
@@ -537,7 +596,7 @@ class SfpuEmitter:
     self._consume(op.dst)
     drow = self.layout.dst_base[op.dst.name] * 8
     if isinstance(op.bound, ir.SVal):
-      _emit_sval_to_c2(a, op.bound)
+      _emit_sval_to_c2(a, op.bound, self._known())
       bound_reg = L_C2
     else:
       bound_reg = L6
@@ -579,7 +638,10 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
     if not op.causal:
       for half_off in range(0, self.rows * 2, 32):
-        body = sfpu_lat.fix_sfpu_hazards(emit_group(None, drow + half_off), is_loop=True)
+        loads, body = _hoist_consts(emit_group(None, drow + half_off))
+        _clobber(self._known(), _writes(body))
+        for ins in sfpu_lat.fix_sfpu_hazards(_load_consts(loads, self._known())): a.tt(ins)
+        body = sfpu_lat.fix_sfpu_hazards(body, is_loop=True)
         a.li(T0, min(4, self.rows // 4))
         l_top = a.new_label("cmk")
         a.label(l_top)
@@ -590,21 +652,23 @@ class SfpuEmitter:
         a.branch(isa.bne, T0, ZERO, l_top)
         a.tt(isa.SETRWC(mask=0xF))
     else:
-      for g in range(self.rows // 4):
-        half_off = 32 if g >= 4 else 0
-        body = sfpu_lat.fix_sfpu_hazards(emit_group(g * 4, drow + half_off + (g % 4) * 4))
-        for ins in body: a.tt(ins)
+      loads, body = _hoist_consts([x for g in range(self.rows // 4)
+                                   for x in emit_group(g * 4, drow + (32 if g >= 4 else 0) + (g % 4) * 4)])
+      _clobber(self._known(), _writes(body))
+      for ins in sfpu_lat.fix_sfpu_hazards(_load_consts(loads, self._known()) + body): a.tt(ins)
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
     a.tt(isa.SETRWC(mask=0xF))
 
   def _emit_row4_groups(self, a: RvAsm, w: list[int], indexed: tuple[int, ...] = ()):
-    body = sfpu_lat.fix_sfpu_hazards(w, is_loop=True)
+    loads, w = _hoist_consts(w)
+    _clobber(self._known(), _writes(w))
     a.tt(isa.SETRWC(mask=0xF))
+    for ins in sfpu_lat.fix_sfpu_hazards(_load_consts(loads, self._known())): a.tt(ins)
+    body = sfpu_lat.fix_sfpu_hazards(w, is_loop=True)
     def emit_body():
       for ins in body:
         if ins in indexed:
-          a.li(T2, ins)
-          a.emit(isa.add(rd=T2, rs1=T2, rs2=T1))
+          a.emit(isa.add(rd=T2, rs1=a.const(ins, T2), rs2=T1))
           a.sw_abs(fw.INSTRN_BUF, T2)
         else: a.tt(ins)
     groups = min(4, self.rows // 4)
@@ -627,6 +691,7 @@ class SfpuEmitter:
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
 
   def emit_column(self, a: RvAsm, op: ir.VColInsert | ir.VColBcast):
+    _clobber(self._known())
     insert = isinstance(op, ir.VColInsert)
     if insert: self._consume(op.dst, op.src)
     else: self._consume(op.src)
@@ -636,7 +701,7 @@ class SfpuEmitter:
     if isinstance(col, int):
       offset = (col & 16) + 2 * (col & 1)
     else:
-      _emit_sval_to_c2(a, col)
+      _emit_sval_to_c2(a, col, self._known())
       r = a.reg(col, T0)
       a.emit(isa.andi(rd=T1, rs1=r, imm=1))
       a.emit(isa.slli(rd=T1, rs1=T1, shamt=1))
@@ -672,13 +737,14 @@ class SfpuEmitter:
     a.tt(isa.SETRWC(mask=0xF))
 
   def emit_collective(self, a: RvAsm, op: ir.VReduce | ir.VBcast):
+    _clobber(self._known())
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
     w: list[int] = [int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow))]
     if isinstance(op, ir.VReduce):
       for shift in (4, 2, 1):
-        w.append(int(isa.SFPMOV(src=L0, dest=L1)))
-        for _ in range(shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
+        w.append(int(isa.SFPSHFT2(src=L0, dest=L1, mode=3)))
+        for _ in range(1, shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
         if op.op is ir.Reduce.ADD: w.append(int(isa.SFPADD(a=L_ONE, b=L0, c=L1, dest=L0)))
         else: w.append(int(isa.SFPSWAP(src=L0, dest=L1, mode=1)))
       if op.axis is ir.Axis.COL:
@@ -687,7 +753,7 @@ class SfpuEmitter:
           if op.op is ir.Reduce.ADD: w.append(int(isa.SFPADD(a=L_ONE, b=L0, c=r, dest=L0)))
           else: w.append(int(isa.SFPSWAP(src=L0, dest=r, mode=1)))
       w.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow)))
-      _emit_footprint_loop(a, w, op.n)
+      _emit_footprint_loop(a, w, op.n, known=self._known())
     else:
       w = [int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow)),
            int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow))]
@@ -699,4 +765,4 @@ class SfpuEmitter:
             bw.append(int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + f * 8 + fp * 2)))
           for ins in sfpu_lat.fix_sfpu_hazards(bw): a.tt(ins)
       else:
-        _emit_footprint_loop(a, w, op.n)
+        _emit_footprint_loop(a, w, op.n, known=self._known())

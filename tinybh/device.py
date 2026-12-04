@@ -583,9 +583,8 @@ class Loaded:
     self.args_bytes, self.uses_remote_device = program.args_bytes, program.uses_remote_device
   def __repr__(self) -> str: return f"<Loaded {self.name} {self.prog_bytes} B @ {self.prog_addr:#x}>"
 
-def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = None,
-           grid: tuple[int, ...] | None = None, tag: str | None = None, profile: bool = False) -> Event:
-  bound = program.bind(*args, **kwargs)
+def launch(program: Program, bound: dict[str, Any], *, dev: Device | None = None, tag: str | None = None,
+           profile: bool = False) -> Event:
   bufdevs = {v.device for v in bound.values() if isinstance(v, Buffer)}
   if (target := dev) is None:
     if len(bufdevs) != 1:
@@ -593,8 +592,7 @@ def launch(program: Program, args: tuple, kwargs: dict, *, dev: Device | None = 
     target = next(iter(bufdevs))
   if bufdevs - {target}: raise ValueError(f"{program.name}(): Buffer args belong to another Device")
   ld = target.load(program)
-  g = ld.grid if grid is None else target.launch_grid(grid)
-  block = program.pack(bound)
+  g, block = ld.grid, program.pack(bound)
   if (cap := ACTIVE_GRAPH.get()) is not None:
     if profile: raise ValueError(f"{program.name}(): profile=True is eager only, not inside a @graph")
     cap.record(target, ld, bound, block, g, tag)

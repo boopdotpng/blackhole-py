@@ -10,15 +10,12 @@ pip install -e .
 ### Write a kernel, profile it, capture a graph
 
 ```python
-import functools
 import numpy as np
 import tinybh as bh
 from tinybh import Axis, dtypes
 
-@functools.cache                                      # one Kernel per width: traced once, compiled + uploaded on first call
-def rmsnorm(width: int, eps: float = 1e-6) -> bh.Kernel:
-  k = bh.Kernel("rmsnorm", grid=(11, 8))
-  x, g, y = k.param("x"), k.param("g"), k.param("y")    # bf16 DRAM Buffers (dtype=, shape= are checked on each call)
+@bh.kernel(grid=(11, 8))                  # traced + compiled on the first call per (Buffer dtypes, keyword constants)
+def rmsnorm(k, x, g, y, *, width: int, eps: float = 1e-6):   # positional: runtime (Buffer -> address, int -> u32)
   lx, lg, ly = k.l1(2048, depth=2), k.l1(2048, depth=2), k.l1(2048, depth=2)
   k.dma_read(lx, x, 2048)
   k.dma_read(lg, g, 2048)
@@ -26,22 +23,34 @@ def rmsnorm(width: int, eps: float = 1e-6) -> bh.Kernel:
   inv_rms = k.rsqrt(k.sum(dx * dx, Axis.COL) * (1.0 / width) + eps)
   k.store(ly, dx * inv_rms * dg, dtypes.bf16)
   k.dma_write(y, ly, 2048)
-  return k
-
-norm = rmsnorm(1024)
 
 x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
 g = bh.array(np.ones((32, 32)), dtypes.bf16)
 y = bh.zeros((32, 32))                                 # bf16 by default
 
-norm(x=x, g=g, y=y).wait()                # eager: one launch
-norm(x=x, g=g, y=y, profile=True)         # eager, runs alone, prints its time and every hardware counter
+rmsnorm(x, g, y, width=1024).wait()                 # eager: one launch
+rmsnorm(x, g, y, width=1024, profile=True)          # eager, runs alone, prints its time and every hardware counter
 
 @bh.graph                                 # graph: every kernel call in the function, replayed as one submission
 def step(x, g, y):
-  norm(x=x, g=g, y=y)
+  rmsnorm(x, g, y, width=1024)
 
 step(x, g, y).wait()                      # 1st call captures; later calls replay with these Buffers patched in
+```
+
+Control flow in a kernel body is plain Python. `if` / `elif` / `else`, `and` / `or` / `not`, comparisons and
+`if c: continue` on device values (`k.sld(...)`, `k.core_id`, int args, ...) compile to device branches; on Python
+values they run at trace time. `for i in range(a, b)` is a device loop when a bound is a device value and unrolls
+otherwise; `for i in k.range(a, b)` is always a device loop. Helpers called from a kernel get the same treatment
+with `@bh.func`.
+
+```python
+for row in range(end):                    # end = k.sld(meta, 28): device loop
+  if not k.sld(meta, row * 64 + 4): continue
+  pos = k.sld(meta, row * 64)
+  for lag in k.range(1, 4):
+    if pos >= lag and (not prompt or row < lag):
+      ...
 ```
 
 ### Overlap copies with kernels

@@ -5,8 +5,8 @@ from .. import fw
 from ..dtype import dtypes
 from . import ir
 
-FPU_OPS = (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw, ir.Move)
-SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VMad, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask,
+FPU_OPS = (ir.Zero, ir.MatmulTile, ir.FpuElw, ir.Move)
+SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask,
             ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift)
 SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
 
@@ -21,7 +21,6 @@ class Layout:
   sf_addr: dict[str, int] = field(default_factory=dict)
   dst_base: dict[str, int] = field(default_factory=dict)
   dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
-  double_dst: bool = False
   uses_remote_device: bool = False
   mcast_stage: int = fw.CTRL_BASE                    # 16B-aligned staging word for ordered VC4 flag mcasts
   eth_stage: int = fw.CTRL_BASE                      # 2 x ETH_STAGE_BYTES (one per NIU/role: 64B EthHdr + 16B return) when uses_remote_device
@@ -49,7 +48,7 @@ class SplitProgram:
 def _align(x: int, a: int) -> int: return (x + a - 1) & ~(a - 1)
 
 def _bodies(op) -> tuple[list, ...]:
-  if isinstance(op, (ir.Loop, ir.DstScope, ir.Raw)): return (op.body,)
+  if isinstance(op, (ir.Loop, ir.Raw)): return (op.body,)
   if isinstance(op, ir.If): return (op.then_body, op.else_body)
   return ()
 
@@ -103,8 +102,6 @@ def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
         bs = p if branch_start is None else branch_start
         scan(op.then_body, bs)
         scan(op.else_body, bs)
-      elif isinstance(op, ir.DstScope):
-        scan(op.body, branch_start)
       elif isinstance(op, ir.Raw):
         for sub in _deep(op.body): raw_dsts.update(d.name for d in (*_dst_reads(sub), *_dst_writes(sub)))
       else:
@@ -159,7 +156,6 @@ def _alloc_dst(k: ir.Kernel, ops: list, lay: Layout) -> None:
     active.append((e, chosen, chosen + d.faces))
     dmax = max(dmax, chosen + d.faces)
 
-  lay.double_dst = _has_double_scope(k.body) and dmax <= 32
 
 def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, ir.Role] | None = None,
                  cb_cons_roles: dict[str, tuple[ir.Role, ...]] | None = None) -> Layout:
@@ -217,17 +213,10 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, 
   _alloc_dst(k, k.body if ops is None else ops, lay)
   return lay
 
-def _has_double_scope(ops: list) -> bool:
-  for op in ops:
-    if isinstance(op, ir.DstScope) and op.mode is ir.DstMode.DOUBLE: return True
-    if isinstance(op, ir.Loop) and _has_double_scope(op.body): return True
-    if isinstance(op, ir.If) and (_has_double_scope(op.then_body) or _has_double_scope(op.else_body)): return True
-  return False
-
 def _has_remote_device(ops: list) -> bool:
   for op in ops:
     if isinstance(op, (ir.DmaPut, ir.DmaMcast, ir.SyncAdd)) and op.device is not None: return True
-    if isinstance(op, (ir.Loop, ir.DstScope, ir.Raw)) and _has_remote_device(op.body): return True
+    if isinstance(op, (ir.Loop, ir.Raw)) and _has_remote_device(op.body): return True
     if isinstance(op, ir.If) and (_has_remote_device(op.then_body) or _has_remote_device(op.else_body)): return True
   return False
 
@@ -242,7 +231,7 @@ def _lower_ops(ops: list) -> list:
           if d.name in zeroed: sfpu_first.add(d.name); zeroed.discard(d.name)
       elif isinstance(op, FPU_OPS):
         for d in _dst_writes(op): zeroed.discard(d.name)
-      elif isinstance(op, (ir.Loop, ir.DstScope)): scan(op.body)
+      elif isinstance(op, ir.Loop): scan(op.body)
       elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
   scan(ops)
 
@@ -251,7 +240,6 @@ def _lower_ops(ops: list) -> list:
     for op in seq:
       if isinstance(op, ir.Loop): out.append(ir.Loop(op.iv, op.start, op.end, op.step, rewrite(op.body)))
       elif isinstance(op, ir.If): out.append(ir.If(op.cond, rewrite(op.then_body), rewrite(op.else_body)))
-      elif isinstance(op, ir.DstScope): out.append(ir.DstScope(op.mode, rewrite(op.body)))
       elif isinstance(op, ir.Zero) and op.dst.name in sfpu_first: out.append(ir.VImm(op.dst, 0.0, op.n, op.dst.fmt))
       elif isinstance(op, ir.Load) and isinstance(op.dst, ir.DstBuf) and op.fmt not in (dtypes.fp32, dtypes.i32, dtypes.u32):
         if op.n % 2 != 0 or op.n > 8: raise ValueError(f"bf16/bfp Load->Dst requires even n <= 8 (8x16 faces), got {op.n}")
@@ -264,7 +252,6 @@ def _lower_ops(ops: list) -> list:
 def _dst_reads(op) -> list[ir.DstBuf]:
   if isinstance(op, ir.VUnary): return [op.src]
   if isinstance(op, ir.VBin): return [op.a] + ([op.b] if isinstance(op.b, ir.DstBuf) else [])
-  if isinstance(op, ir.VMad): return [op.a, op.b, op.c]
   if isinstance(op, ir.VSel): return [x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)]
   if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VColBcast, ir.VBcast)): return [op.src]
   if isinstance(op, ir.VRelativeShift): return [op.dst, op.previous]
@@ -275,7 +262,7 @@ def _dst_reads(op) -> list[ir.DstBuf]:
   return []
 
 def _dst_writes(op) -> list[ir.DstBuf]:
-  if isinstance(op, (ir.Zero, ir.Matmul, ir.MatmulTile, ir.FpuElw) + SFPU_OPS): return [op.dst]
+  if isinstance(op, (ir.Zero, ir.MatmulTile, ir.FpuElw) + SFPU_OPS): return [op.dst]
   if isinstance(op, (ir.Load, ir.Move)) and isinstance(op.dst, ir.DstBuf): return [op.dst]
   return []
 
@@ -339,10 +326,6 @@ def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
           s = needed.setdefault(op.cond.id, set())
           before = len(s); s.update(sub_r)
           if len(s) > before: changed = True
-      elif isinstance(op, ir.DstScope):
-        sub_r, c = walk(op.body)
-        if c: changed = True
-        active.update(sub_r)
       elif isinstance(op, ir.Raw):
         active.add(op.role)
         for sid in _deep_uses(op.body):
@@ -387,7 +370,7 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
       sw, sr = _buf_accesses(sub, buf_name, sval_roles)
       w, r = w or bool(sw), r or bool(sr) or (isinstance(sub, ir.SLd) and sub.buf.name == buf_name)
     return ({op.role} if w else set()), ({op.role} if r else set())
-  if isinstance(op, (ir.Loop, ir.DstScope)):
+  if isinstance(op, ir.Loop):
     w: set[ir.Role] = set(); r: set[ir.Role] = set()
     for sub in op.body:
       sw, sr = _buf_accesses(sub, buf_name, sval_roles)
@@ -426,13 +409,11 @@ def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], 
       items: list[tuple[object, set[ir.Role], set[ir.Role], bool]] = []
       for op in seq:
         w, r = _buf_accesses(op, b.name, sval_roles)
-        if isinstance(op, (ir.Loop, ir.If, ir.DstScope)) and w and (r - w):
+        if isinstance(op, (ir.Loop, ir.If)) and w and (r - w):
           if isinstance(op, ir.Loop):
             op = ir.Loop(op.iv, op.start, op.end, op.step, rewrite_seq(op.body, True))
-          elif isinstance(op, ir.If):
-            op = ir.If(op.cond, rewrite_seq(op.then_body, in_loop), rewrite_seq(op.else_body, in_loop))
           else:
-            op = ir.DstScope(op.mode, rewrite_seq(op.body, in_loop))
+            op = ir.If(op.cond, rewrite_seq(op.then_body, in_loop), rewrite_seq(op.else_body, in_loop))
           items.append((op, set(), set(), True))
         else:
           items.append((op, w, r, False))
@@ -627,9 +608,6 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
         trisc1_unit[0] = "unknown"
         dst_dirty_t1[0] = d_t and dst_dirty_t1[0]
         for r in ir.ROLES: out[r].append(ir.If(op.cond, t_sub[r], e_sub[r]))
-      elif isinstance(op, ir.DstScope):
-        sub = project(op.body)
-        for r in ir.ROLES: out[r].extend(sub[r])
       elif isinstance(op, ir.Wait):
         for r in ir.ROLES if op.role is None else (op.role,): out[r].append(op)
       elif isinstance(op, ir.Raw):
@@ -692,7 +670,7 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
       out["trisc1"].append(ir.StallOp("math|sfpu", "math|sfpu") if unit == "unknown" else
                            ir.StallOp("sfpu", "math") if is_sfpu else ir.StallOp("math", "sfpu"))
     t1_unit[0] = unit
-    if isinstance(op, (ir.Matmul, ir.MatmulTile, ir.FpuElw)):
+    if isinstance(op, (ir.MatmulTile, ir.FpuElw)):
       out["trisc1"].append(ir.StallOp("math", "srca_vld|srcb_vld"))
       out["trisc1"].append(op)
       if not op.keep_a: out["trisc1"].append(ir.BankOp("rel_a"))
@@ -934,7 +912,7 @@ def verify_split(sp: SplitProgram) -> None:
     raise ValueError(f"dma_mcast flag(s) {sorted(undrained)} have no wait on BRISC/NCRISC (late arrivals corrupt next kernel)")
 
 def dump_split(sp: SplitProgram) -> str:
-  parts = [f"=== {sp.kernel.name} (L1 end={sp.layout.l1_end:#x}, double_dst={sp.layout.double_dst}) ==="]
+  parts = [f"=== {sp.kernel.name} (L1 end={sp.layout.l1_end:#x}) ==="]
   for r in ir.ROLES:
     if not sp.streams[r]: continue
     parts.append(f"--- {r.upper()} ---")

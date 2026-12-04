@@ -380,7 +380,7 @@ def _eth_stage(layout: Layout, niu: int) -> int:
   return layout.eth_stage + niu * ETH_STAGE_BYTES
 
 def _call_eth_chunked(a: RvAsm, layout: Layout, niu: int):
-  _call(a, f"__eth_chunked", lambda asm, st=_eth_stage(layout, niu): _emit_eth_chunked_helper(asm, niu, st))
+  _call(a, "__eth_chunked", lambda asm, st=_eth_stage(layout, niu): _emit_eth_chunked_helper(asm, niu, st))
 
 def _emit_atomic_helper(a: RvAsm, niu: int):
   # N0 = flag address, N1 = worker coord, N2 = delta: flag += delta on that worker, wait until it left this core

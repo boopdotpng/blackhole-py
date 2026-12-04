@@ -141,20 +141,20 @@ def k_embedding(k, weights, output, host_table, table, host_tau, tau, use_tau=0,
   with k.for_units(panels * DT, workers) as (_, u):
     p, c = u // DT, u % DT
     k.dma_read(meta, host_table, 32 * 64, ext_off=p * 32 * 64)
-    with k.if_(c.eq(0)):
+    if c == 0:
       k.dma_write(table, meta, 32 * 64, ext_off=p * 32 * 64, noc=0)
-      with k.if_(use_tau):
+      if use_tau:
         k.dma_read(ltau, host_tau, 4096, ext_off=p * 4096)
         k.dma_write(tau, ltau, 4096, ext_off=p * 4096, noc=0)
-    with k.loop(0, 32) as lr:
+    for lr in k.range(0, 32):
       half_off = bh.tile_row_off(lr)
-      with k.if_(k.sld(meta, lr * 64 + 4)) as act:
+      if k.sld(meta, lr * 64 + 4):
         tok = k.sld(meta, lr * 64 + 12)
         k.dma_read(row64, weights, 64, ext_off=(tok * DT + c) * 64)
-        with k.loop(0, 8) as w:
+        for w in k.range(0, 8):
           k.sst(tile, half_off + w * 4, k.sld(row64, w * 4))
           k.sst(tile, half_off + 512 + w * 4, k.sld(row64, 32 + w * 4))
-      with k.else_(act):
+      else:
         zero_row16(k, tile, half_off)
     k.dma_write(output, tile, 2048, ext_off=(p * DT + c) * 2048, noc=0)
 
@@ -166,6 +166,7 @@ MM_XDEPTH = 6  # activation chunks in flight on a column leader
 
 
 @contextmanager
+@bh.func
 def _mm_partials(k, x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, workers, depth, fid):
   kt0, kt, nt = k0 // 32, (k0 + k1) // 32, n // 32
   kgroups = kt // group
@@ -179,11 +180,10 @@ def _mm_partials(k, x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, w
   def read_x(g, buf, l1_off, tid):
     if k1 == 0:
       k.dma_read(buf, x0, xb, l1_off=l1_off, ext_off=g * xb, tid=tid)
+    elif g < kg0:
+      k.dma_read(buf, x0, xb, l1_off=l1_off, ext_off=g * xb, tid=tid)
     else:
-      with k.if_(g.lt(kg0)) as first:
-        k.dma_read(buf, x0, xb, l1_off=l1_off, ext_off=g * xb, tid=tid)
-      with k.else_(first):
-        k.dma_read(buf, x1, xb, l1_off=l1_off, ext_off=(g - kg0) * xb, tid=tid)
+      k.dma_read(buf, x1, xb, l1_off=l1_off, ext_off=(g - kg0) * xb, tid=tid)
 
   def issue_w(i, lw, l1_off, tid):
     u = k.core_id + (i // kpg) * workers
@@ -195,11 +195,11 @@ def _mm_partials(k, x0, x1, weights, k0, k1, n, group, pitch, w_dtype, ksplit, w
   with k.for_units(nt * ksplit, workers) as (j, u):
     col, ks = u // ksplit, u % ksplit
     acc = k.dst_zeros(8)
-    with k.loop(0, kpg) as kg:
+    for kg in k.range(0, kpg):
       with wring.step(j * kpg + kg) as woff:
         xbcast.wait(ks * kpg + kg)
         xoff = (ks * kpg + kg) * xb
-        with k.loop(0, group) as g:
+        for g in k.range(0, group):
           k.mvmul_tile(acc, b=(lx, xoff + g * 2048, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
     yield j, col, ks, acc
 
@@ -215,8 +215,8 @@ def k_embed_norm_grid(k, cur, gamma, out, panels):
   sf_blk = k.sflag(grid=True)
   c = k.core_x * gy + k.core_y
   k.dma_read(lg, gamma, 4096, ext_off=c * 4096)
-  with k.loop(0, panels) as p:
-    with k.if_(p.gt(0)):
+  for p in k.range(0, panels):
+    if p > 0:
       k.wait(sf_blk, p, role="trisc2")
     k.dma_read(lx, cur, 2048, ext_off=(p * DT + c) * 2048)
     x = k.load(lx, dtypes.bf16, faces=8)
@@ -255,37 +255,37 @@ def k_mix_fused(k, blocks, cur, queries, gamma, out, normed, nb, b0, nq, q0, fla
   c = k.core_x * gy + k.core_y
   with k.dma_batch():
     mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=1, p=0, pi=0, c=c, max_nv=MAX_NV, batch=False)
-    with k.loop(0, nq) as q:
+    for q in k.range(0, nq):
       k.dma_read(lq, queries, 4096, l1_off=q * 4096, ext_off=((q0 + q) * DT + c) * 4096)
-    with k.if_(has_gamma):
+    if has_gamma:
       ng = 1 + (nq - 1) * (gamma_per_q & nq.gt(1))
-      with k.loop(0, ng) as q:
+      for q in k.range(0, ng):
         k.dma_read(lg, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
 
-  with k.if_(nq.eq(0)) as is_rms:
+  if nq == 0:
     x = k.load(lx, dtypes.fp32, faces=8)
     k.store(lst, k.tile_sum(x * x), dtypes.fp32)
-  with k.else_(is_rms):
+  else:
     mix_ops.mix_stats(k, lx, lq, lst, nb=1 if pair_queries else nb, nq=nq, gram=True, max_nv=MAX_NV, pair_queries=pair_queries)
   collectives.all_reduce_sum(k, lst, 1, gx=gx, gy=gy)
 
-  with k.if_(nq.eq(0)) as is_rms2:
+  if nq == 0:
     y = k.load(lx, dtypes.fp32, faces=8) * k.rsqrt(k.load(lst, dtypes.fp32, faces=8) * inv_d + EPS)
-    with k.if_(has_gamma):
+    if has_gamma:
       y *= k.load(lg, dtypes.fp32, faces=8)
-    with k.if_(has_out):
+    if has_out:
       k.store(lo, y, dtypes.fp32)
       k.dma_write(out, lo, 4096, ext_off=c * 4096)
-    with k.if_(has_normed):
+    if has_normed:
       k.store(ln, y, dtypes.bf16)
       k.dma_write(normed, ln, norm_stride, ext_off=c * norm_stride)
-  with k.else_(is_rms2):
+  else:
     def write(q, o, y):
-      with k.if_(has_out):
+      if has_out:
         k.store(lo, o, dtypes.fp32)
         k.dma_write(out, lo, 4096, ext_off=((q0 + q) * DT + c) * 4096)
-      with k.if_(has_normed):
-        with k.if_(has_gamma):
+      if has_normed:
+        if has_gamma:
           y *= k.load(lg, dtypes.fp32, faces=8, off=(q * gamma_per_q) * 4096)
         k.store(ln, y, dtypes.bf16)
         k.dma_write(normed, ln, norm_stride, ext_off=(q0 + q) * DT * 2048 + c * norm_stride)
@@ -293,13 +293,14 @@ def k_mix_fused(k, blocks, cur, queries, gamma, out, normed, nb, b0, nq, q0, fla
     else: mix_ops.mix_apply(k, lx, lst, nb=nb, nq=nq, gram=True, max_nv=MAX_NV, emit=write)
 
 
+@bh.func
 def _mix_block_to_l1(k, blocks, cur, queries, *, nb, b0, nq, c, gx, gy, max_nq=3, resident_res=False):
   lx, lq = k.l1(MAX_NV * 4096), k.l1(max_nq * 4096)
   lst = k.l1(4096, grid=True)
   lo_h, lhr = k.l1(max_nq * 4096), k.l1(max_nq * 2048)
   with k.dma_batch():
     if resident_res:
-      with k.loop(0, nb) as j:
+      for j in k.range(0, nb):
         k.dma_read(lx, blocks, 4096, l1_off=j * 4096, ext_off=((b0 + j) * DT + c) * 4096)
     else:
       mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=1, p=0, pi=0, c=c, max_nv=MAX_NV, batch=False)
@@ -309,7 +310,7 @@ def _mix_block_to_l1(k, blocks, cur, queries, *, nb, b0, nq, c, gx, gy, max_nq=3
     k.l1_copy(lx, nb * 4096, _o_res_l1(k), 4096, SMALL_DECODE_ROWS * 64, count=2, stride=1024)
   mix_ops.mix_stats(k, lx, lq, lst, nb=nb, nq=nq, max_nv=MAX_NV)
   collectives.all_reduce_sum(k, lst, 1, gx=gx, gy=gy)
-  mix_ops.mix_to_l1(k, lx, lst, None, None, lo_h, lhr, nb=nb, nq=nq, max_nv=MAX_NV)
+  mix_ops.mix_to_l1(k, lx, lst, lo_h, lhr, nb=nb, nq=nq, max_nv=MAX_NV)
   return lo_h, lhr
 
 
@@ -330,15 +331,15 @@ def k_attn_mix_gate(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed, 
   ln = k.l1(2048, depth=2)
 
   with k.dma_batch():
-    with k.loop(0, 3) as g_i:
+    for g_i in k.range(0, 3):
       k.dma_read(lm, msgs, 4096, l1_off=g_i * 4096, ext_off=((mi0 + g_i) * DT + c) * 4096)
       k.dma_read(lmr, msgn, 2048, l1_off=g_i * 2048, ext_off=((mi0 + g_i) * DT + c) * 2048)
       k.dma_read(lwg, gate_w, 8 * 2048, l1_off=g_i * 8 * 2048, ext_off=(g_i * DT + c) * 8 * 2048)
-    with k.loop(0, 1 + 2 * multi_q) as q:
+    for q in k.range(0, 1 + 2 * multi_q):
       k.dma_read(lgamma, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
 
   # Batched 3x gate_down -> ONE 6-tile L1 all-reduce
-  with k.loop(0, 3) as g_i:
+  for g_i in k.range(0, 3):
     hsrc = g_i * multi_q
     wbase = g_i * 8 * 2048
     g0, g1 = k.dst_zeros(8), k.dst_zeros(8)
@@ -350,12 +351,12 @@ def k_attn_mix_gate(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed, 
     k.store(lg_f32, g1, dtypes.fp32, off=(g_i * 2 + 1) * 4096)
   collectives.all_reduce_sum(k, lg_f32, 6, gx=gx, gy=gy)
 
-  with k.loop(0, 6) as t:
+  for t in k.range(0, 6):
     k.store(lg_b16, k.load(lg_f32, dtypes.fp32, faces=8, off=t * 4096), dtypes.bf16, off=t * 2048)
 
   # 3x forget/gain + packed 1-tile RMS all-reduce
   packed = k.dst_zeros(8)
-  with k.loop(0, 3) as g_i:
+  for g_i in k.range(0, 3):
     hsrc = g_i * multi_q
     wbase = g_i * 8 * 2048
     f, a = k.dst_zeros(8), k.dst_zeros(8)
@@ -370,7 +371,7 @@ def k_attn_mix_gate(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed, 
   collectives.all_reduce_sum(k, lst_rms, 1, gx=gx, gy=gy)
 
   P = k.load(lst_rms, dtypes.fp32, faces=8)
-  with k.loop(0, 3) as g_i:
+  for g_i in k.range(0, 3):
     r_inv = k.rsqrt(k.col_bcast(P, g_i) * inv_d + EPS)
     y = k.load(lgated, dtypes.fp32, faces=8, off=g_i * 4096) * r_inv * k.load(lgamma, dtypes.fp32, faces=8, off=(g_i * multi_q) * 4096)
     k.store(ln, y, dtypes.bf16)
@@ -402,6 +403,7 @@ def _moe_route_l1(k):
   return k.l1(ROUTE_BYTES, at=ROUTE_L1, grid=True)
 
 
+@bh.func
 def _router_top8(k, row, scores, biased, orow, out_off=0):
   """Cache one winner per eight experts. Only the winning group changes after a pick."""
   width = 8
@@ -409,7 +411,7 @@ def _router_top8(k, row, scores, biased, orow, out_off=0):
   keys, best_keys, best_ids = k.l1(EXPERTS * 4), k.l1(groups * 4), k.l1(groups * 4)
   def group_best(g, initialize):
     bk, be = k.var(0x80000000), k.var(g * width)
-    with k.loop(0, width) as i:
+    for i in k.range(0, width):
       e = g * width + i
       if initialize:
         bits = k.sld(biased, bh.tile_elem_off(row, e, dtypes.fp32))
@@ -417,18 +419,18 @@ def _router_top8(k, row, scores, biased, orow, out_off=0):
         k.sst(keys, e * 4, key)
       else:
         key = k.sld(keys, e * 4)
-      with k.if_(bk.lt(key)):
+      if bk < key:
         bk.set(key); be.set(e)
     k.sst(best_keys, g * 4, bk)
     k.sst(best_ids, g * 4, be)
 
-  with k.loop(0, groups) as g:
+  for g in k.range(0, groups):
     group_best(g, True)
-  with k.loop(0, TOP_K) as ki:
+  for ki in k.range(0, TOP_K):
     bk, winner = k.var(0x80000000), k.var(0)
-    with k.loop(0, groups) as g:
+    for g in k.range(0, groups):
       key = k.sld(best_keys, g * 4)
-      with k.if_(bk.lt(key)):
+      if bk < key:
         bk.set(key); winner.set(g)
     e = k.sld(best_ids, winner * 4)
     k.sst(orow, out_off + ki * 4, e)
@@ -454,12 +456,12 @@ def k_mlp_mix_router(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, router_
   with k.dma_batch():
     k.dma_read(lgamma, gamma, 4096, ext_off=c * 4096)
     k.dma_read(lwr, router_w, et * 2048, ext_off=c * et * 2048)
-    with k.if_(has_gate):
+    if has_gate:
       k.dma_read(lm, msgs, 4096, ext_off=(mi * DT + c) * 4096)
       k.dma_read(lmr, msgn, 2048, ext_off=(mi * DT + c) * 2048)
       k.dma_read(lwg, gate_w, 8 * 2048, ext_off=c * 8 * 2048)
 
-  with k.if_(has_gate) as gated:
+  if has_gate:
     g0, g1 = k.dst_zeros(8), k.dst_zeros(8)
     k.mvmul_tile(g0, b=(lhr, 0, dtypes.bf16), a=(lwg, 0, dtypes.bf16), fid=FID_BF16, keep_b=True)
     k.mvmul_tile(g1, a=(lwg, 2048, dtypes.bf16), fid=FID_BF16)
@@ -480,7 +482,7 @@ def k_mlp_mix_router(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, router_
     collectives.all_reduce_sum(k, lst_rms, 1, gx=gx, gy=gy)
     hm_g = k.load(lgated, dtypes.fp32, faces=8) * k.rsqrt(k.load(lst_rms, dtypes.fp32, faces=8) * inv_d + EPS) * k.load(lgamma, dtypes.fp32, faces=8)
     k.store(lhm, hm_g, dtypes.bf16)
-  with k.else_(gated):
+  else:
     hm_u = k.load(lhr, dtypes.bf16, faces=8) * k.load(lgamma, dtypes.fp32, faces=8)
     k.store(lhm, hm_u, dtypes.bf16)
 
@@ -509,51 +511,51 @@ def k_mlp_mix_router(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, router_
   lplan = _moe_route_l1(k) if resident_route else k.l1(PLAN_BYTES)
   lwn_o = lplan if resident_route else k.l1(2048, depth=2)
 
-  with k.if_(c.lt(32)):
+  if c < 32:
     k.dma_read(meta, table, 2048)
-    with k.if_(k.sld(meta, c * 64 + 4)):
+    if k.sld(meta, c * 64 + 4):
       k.dma_read(lbias, router_bias, et * 4096)
-      for t in range(et):
+      for t in k.range(0, et):
         sg = k.sigmoid(k.load(lrlog, dtypes.fp32, faces=8, off=t * 4096))
         k.store(ls, sg, dtypes.fp32, off=t * 4096)
         k.store(lsb, sg + k.load(lbias, dtypes.fp32, faces=8, off=t * 4096), dtypes.fp32, off=t * 4096)
       _router_top8(k, c, ls, lsb, orow)
-      with k.if_(c.gt(0)) as is_rem:
+      if c > 0:
         k.dma_put(lsel, orow, (0, 0), 64, flag=sf_topk, dst_off=c * 64, noc=0)
-      with k.else_(is_rem):
+      else:
         k.l1_copy(lsel, 0, orow, 0, 64)
 
-  with k.if_(c.eq(0)):
+  if c == 0:
     n_rem = k.var(0)
-    with k.loop(1, _panel_row_limit(k, meta)) as r_i:
-      with k.if_(k.sld(meta, r_i * 64 + 4)):
+    for r_i in k.range(1, _panel_row_limit(k, meta)):
+      if k.sld(meta, r_i * 64 + 4):
         n_rem.set(n_rem + 1)
     # Zero wf via TRISC2 (~0.2 us vs 2048 BRISC stores!) while waiting on remote top-k results
     z0 = k.dst_zeros(8)
-    for t in range(et):
+    for t in k.range(0, et):
       k.store(wf, z0, dtypes.bf16, off=t * 2048)
     k.l1_zero(used, 0, EXPERTS * 4)
     k.wait(sf_topk, n_rem, role="brisc")
-    with k.loop(0, _panel_row_limit(k, meta)) as r_i:
-      with k.if_(k.sld(meta, r_i * 64 + 4)):
-        with k.loop(0, TOP_K) as kk:
+    for r_i in k.range(0, _panel_row_limit(k, meta)):
+      if k.sld(meta, r_i * 64 + 4):
+        for kk in k.range(0, TOP_K):
           e = k.sld(lsel, r_i * 64 + kk * 4)
           sb = k.sld(lsel, r_i * 64 + 32 + kk * 4)
           bf = (sb + 0x7FFF + ((sb >> 16) & 1)) >> 16
           k.sst16(wf, bh.tile_elem_off(r_i, e, dtypes.bf16), bf)
           k.sst(used, e * 4, 1)
     cnt = k.var(0)
-    with k.loop(0, EXPERTS) as e:
-      with k.if_(k.sld(used, e * 4)):
+    for e in k.range(0, EXPERTS):
+      if k.sld(used, e * 4):
         k.sst(lplan, 4 + cnt * 4, e)
         cnt.set(cnt + 1)
     k.sst(lplan, 0, cnt)
     if not resident_route: k.dma_write(plan, lplan, PLAN_BYTES, noc=0)
     rs = k.load(wf, dtypes.bf16, faces=8, off=0)
-    for t in range(1, et):
+    for t in k.range(1, et):
       rs += k.load(wf, dtypes.bf16, faces=8, off=t * 2048)
     f_sc = k.rcp(k.tile_sum(rs) + 1e-20) * ROUTE_SCALE
-    for t in range(et):
+    for t in k.range(0, et):
       k.store(lwn_o, k.load(wf, dtypes.bf16, faces=8, off=t * 2048) * f_sc, dtypes.bf16,
                off=PLAN_BYTES + t * 2048 if resident_route else 0)
       if not resident_route: k.dma_write(wn, lwn_o, 2048, ext_off=t * 2048)
@@ -571,7 +573,7 @@ def k_lm_head(k, x, weights, logits, table, out, *, kdim: int, n: int, group: in
   with _mm_partials(k, x, x, weights, kdim, 0, n, group, pitch, dtypes.bf16, 1, workers, 4, FID_BF16) as (j, col, _, acc):
     k.store(tiles, acc, dtypes.bf16, off=j * 2048)
     if vocab % 32:
-      with k.if_(col.eq(vocab // 32)):
+      if col == (vocab // 32):
         k.col_mask(acc, Cmp.GE, vocab % 32, float("-inf"))
     k.store(maxima, k.tile_max(acc), dtypes.bf16, off=j * 2048)
   k.sync_set(ready, 1, role="trisc2")
@@ -580,24 +582,24 @@ def k_lm_head(k, x, weights, logits, table, out, *, kdim: int, n: int, group: in
     with k.for_units(nt, workers) as (j, col):
       k.dma_write(logits, tiles, 2048, l1_off=j * 2048, ext_off=col * 2048)
   k.wait(ready, 1, role="brisc")
-  with k.loop(0, _panel_row_limit(k, meta)) as row:
-    with k.if_(k.sld(meta, row * 64 + 4)):
+  for row in k.range(0, _panel_row_limit(k, meta)):
+    if k.sld(meta, row * 64 + 4):
       rb = bh.tile_row_off(row)
       best_key, best_tile = k.var(0x80000000), k.var(0)
       with k.for_units((vocab + 31) // 32, workers) as (j, _):
         bits = k.sld16(maxima, j * 2048 + rb) << 16
         key = bits ^ ((0 - (bits >> 31)) & 0x7fffffff)
-        with k.if_(best_key.lt(key)):
+        if best_key < key:
           best_key.set(key)
           best_tile.set(j)
       first = (k.core_id + best_tile * workers) * 32
       idx = k.var(0)
       # Scan backwards so a BF16 tie selects the first valid column in this tile.
-      with k.loop(0, 32) as i:
+      for i in k.range(0, 32):
         col = 31 - i
         bits = k.sld16(tiles, best_tile * 2048 + rb + (col >> 4) * 512 + (col & 15) * 2) << 16
         key = bits ^ ((0 - (bits >> 31)) & 0x7fffffff)
-        with k.if_(key.eq(best_key) & (first + col).lt(vocab)): idx.set(first + col)
+        if key == best_key and first + col < vocab: idx.set(first + col)
       k.sst(best, row * 8, best_key)
       k.sst(best, row * 8 + 4, idx)
   k.dma_write(out, best, 256, ext_off=k.core_id * 256, noc=0)
@@ -614,8 +616,9 @@ def zero_row16(k, dst, dst_off):
   k.l1_zero(dst, dst_off, 32, stride=512, count=2)
 
 
+@bh.func
 def zero_l1(k, buf, nbytes: int, off=0):
-  with k.loop(0, nbytes // 4) as w:
+  for w in k.range(0, nbytes // 4):
     k.sst(buf, off + w * 4, 0)
 
 
@@ -629,6 +632,7 @@ def _panel_row_limit(k, meta):
   return end + end.eq(0) * 32
 
 
+@bh.func
 def _tp_column_sum(k, acc, rows, columns):
   """Gather live FP32 rows per worker column, exchange them over TT-Link, and distribute the peer partials."""
   x, y = k.core_x, k.core_y
@@ -641,22 +645,22 @@ def _tp_column_sum(k, acc, rows, columns):
   ready, received, broadcast = k.sflag(grid=True), k.sflag(grid=True), k.sflag(grid=True)
 
   k.store(tile, acc, dtypes.fp32)
-  with k.loop(0, rows) as r:
+  for r in k.range(0, rows):
     k.l1_copy(payload, r * 128, tile, r * 64, 64)
     k.l1_copy(payload, r * 128 + 64, tile, 1024 + r * 64, 64)
   size = rows * 128
   k.dma_put(gathered, payload, (x, root), size, flag=ready, dst_off=y * size, noc=0)
-  with k.if_(y.eq(root)):
+  if y == root:
     k.wait(ready, height, role="brisc")
     k.dma_put(peer, gathered, (x, root), height * size, flag=received, device=1 - k.core_device, noc=0)
     k.wait(received, 1, role="brisc")
-    with k.if_(height.gt(1)):
+    if height > 1:
       k.dma_mcast(peer, peer, bh.Rect(x, 0, x, height - 1), height * size, broadcast, 1, include_self=False, noc=0)
     k.sync_set(broadcast, 1, role="brisc")
   k.wait(broadcast, 1, role="brisc")
 
   remote = k.l1(4096)
-  with k.loop(0, rows) as r:
+  for r in k.range(0, rows):
     k.l1_copy(remote, r * 64, peer, y * size + r * 128, 64)
     k.l1_copy(remote, 1024 + r * 64, peer, y * size + r * 128 + 64, 64)
   return acc + k.load(remote, dtypes.fp32, faces=8)
@@ -700,19 +704,21 @@ class TpSum:
     return self.total(step, 0)
 
 
+@bh.func
 def _preload_conv(k, ltap, lres, taps, residual, col, ct, resid, *, resident_res=False):
   # Stage the epilogue inputs before the matmul and its cross-card reduction.
   with k.dma_batch():
-    with k.loop(0, 4) as l:
+    for l in k.range(0, 4):
       k.dma_read(ltap, taps, 2048, l1_off=l * 2048, ext_off=(l * ct + col) * 2048)
   if resident_res: return
   if isinstance(resid, bh.SVal):
-    with k.if_(resid):
+    if resid:
       k.dma_read(lres, residual, 4096, ext_off=col * 4096)
   elif resid:
     k.dma_read(lres, residual, 4096, ext_off=col * 4096)
 
 
+@bh.func
 def _conv_history(k, ly, llag, meta, col, ct, prompt, read, write):
   """Gather all causal taps before updating the four-entry history ring."""
   end = _panel_row_limit(k, meta)
@@ -720,35 +726,33 @@ def _conv_history(k, ly, llag, meta, col, ct, prompt, read, write):
   # DRAM reads must land at the same offset modulo 64 as their source.
   rows = k.l1(32 * 3 * 64)
   with k.dma_batch():
-    with k.loop(0, end) as row:
-      with k.if_(k.sld(meta, row * 64 + 4)):
-        pos, slot = k.sld(meta, row * 64), k.sld(meta, row * 64 + 8)
-        with k.loop(1, 4) as lag:
-          with k.if_(pos.ge(lag) & ((1 - prompt) | row.lt(lag))):
-            ext = ((slot * 4 + ((pos - lag) & 3)) * ct + col) * 64
-            read(rows, (row * 3 + lag - 1) * 64, ext)
-  with k.loop(0, end) as row:
-    with k.if_(k.sld(meta, row * 64 + 4)):
-      pos = k.sld(meta, row * 64)
-      with k.loop(1, 4) as lag:
-        dst = (lag - 1) * 2048 + bh.tile_row_off(row)
-        with k.if_(prompt & row.ge(lag)) as in_panel:
-          copy_row16(k, llag, dst, ly, bh.tile_row_off(row - lag))
-        with k.else_(in_panel):
-          with k.if_(pos.ge(lag)) as in_history:
-            src = (row * 3 + lag - 1) * 64
-            k.l1_copy(llag, dst, rows, src, 32)
-            k.l1_copy(llag, dst + 512, rows, src + 32, 32)
-          with k.else_(in_history):
-            zero_row16(k, llag, dst)
-
+    for row in range(end):
+      if not k.sld(meta, row * 64 + 4): continue
+      pos, slot = k.sld(meta, row * 64), k.sld(meta, row * 64 + 8)
+      for lag in k.range(1, 4):
+        if pos >= lag and (not prompt or row < lag):
+          read(rows, (row * 3 + lag - 1) * 64, ((slot * 4 + ((pos - lag) & 3)) * ct + col) * 64)
+  for row in range(end):
+    if not k.sld(meta, row * 64 + 4): continue
+    pos = k.sld(meta, row * 64)
+    for lag in k.range(1, 4):
+      dst = (lag - 1) * 2048 + bh.tile_row_off(row)
+      if prompt and row >= lag:
+        copy_row16(k, llag, dst, ly, bh.tile_row_off(row - lag))
+      elif pos >= lag:
+        src = (row * 3 + lag - 1) * 64
+        k.l1_copy(llag, dst, rows, src, 32)
+        k.l1_copy(llag, dst + 512, rows, src + 32, 32)
+      else:
+        zero_row16(k, llag, dst)
   with k.dma_batch():
-    with k.loop(0, end) as row:
-      with k.if_(k.sld(meta, row * 64 + 4) & ((1 - prompt) | (row + 4).ge(n_chunk))):
+    for row in range(end):
+      if k.sld(meta, row * 64 + 4) and (not prompt or row + 4 >= n_chunk):
         pos, slot = k.sld(meta, row * 64), k.sld(meta, row * 64 + 8)
         write(bh.tile_row_off(row), ((slot * 4 + (pos & 3)) * ct + col) * 64)
 
 
+@bh.func
 def _conv_epilogue(k, acc, col, ly, llag, ltap, lres, lo_f32, meta,
                    history, out, *, ct: int, resid, prompt, norm: float, handoff=False):
   """Fused causal 4-tap depthwise conv + history update + optional FP32 residual add on one output tile `acc`."""
@@ -770,7 +774,7 @@ def _conv_epilogue(k, acc, col, ly, llag, ltap, lres, lo_f32, meta,
   res = res * norm
   if isinstance(resid, bh.SVal):
     assert lres is not None
-    with k.if_(resid):
+    if resid:
       res += k.load(lres, dtypes.fp32, faces=8)
   elif resid:
     assert lres is not None
@@ -816,7 +820,7 @@ def k_mm_conv_res(k, x0, weights, taps, history, residual, table, out, flags, *,
   total_u = nt * ksplit
   units = (total_u + workers - 1 - k.core_id) // workers
 
-  with k.if_(k.core_id.eq(0)):
+  if k.core_id == 0:
     k.dma_read(meta, table, 2048)
   collectives.mcast_all(k, meta, 2048, workers=workers, rows=MM_ROWS)
 
@@ -835,16 +839,15 @@ def k_mm_conv_res(k, x0, weights, taps, history, residual, table, out, flags, *,
     col = u % nt if ksplit > 1 else u
     if ksplit == 1:
       _preload_conv(k, ltap, lres, taps, residual, col, nt, resid)
-    else:
-      with k.if_(k_seg.eq(ksplit - 1)):
-        _preload_conv(k, ltap, lres, taps, residual, col, nt, resid)
+    elif k_seg == ksplit - 1:
+      _preload_conv(k, ltap, lres, taps, residual, col, nt, resid)
     acc = k.dst_zeros(8)
-    with k.loop(0, kpg) as ki:
+    for ki in k.range(0, kpg):
       kg = k_seg * kpg + ki if ksplit > 1 else ki
       with wring.step(j * kpg + ki) as woff:
         xbcast.wait(kg)
         xoff = kg * xb
-        with k.loop(0, group) as g:
+        for g in k.range(0, group):
           k.mvmul_tile(acc, b=(lx, xoff + g * x_stride, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
     if ksplit == 1:
       if grouped_tp:
@@ -855,19 +858,20 @@ def k_mm_conv_res(k, x0, weights, taps, history, residual, table, out, flags, *,
                      ct=nt, resid=resid, prompt=prompt, norm=norm, handoff=resident_res)
     else:
       assert lpart is not None and lo_part is not None and sf_part is not None
-      with k.if_(k_seg.eq(ksplit - 1)) as is_lead:
+      if k_seg == ksplit - 1:
         k.wait(sf_part, ksplit - 1, role="trisc0")
-        with k.loop(0, ksplit - 1) as p:
+        for p in k.range(0, ksplit - 1):
           acc += k.load(lpart, dtypes.fp32, faces=8, off=p * 4096)
         _conv_epilogue(k, acc, col, ly, llag, ltap, lres, lo_f32, meta, history, out,
                        ct=nt, resid=resid, prompt=prompt, norm=norm)
-      with k.else_(is_lead):
+      else:
         k.store(lo_part, acc, dtypes.fp32)
         lead = ((ksplit - 1) * nt + col) % workers
         k.dma_put(lpart, lo_part, (lead // MM_ROWS, lead % MM_ROWS), 4096, flag=sf_part,
                    dst_off=k_seg * 4096, noc=0)
 
 
+@bh.func
 def _q_epilogue(k, acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_tau, *, nh, workers, lead_base):
   q_t, rv_t0 = nh * HT, 2 * nh * HT
   rv_t1 = rv_t0 + nh // 2
@@ -879,9 +883,9 @@ def _q_epilogue(k, acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_t
   lo_q = k.l1(HT * 2048)
   lq_tmp = k.l1(2048)
   ltau = k.l1(4096)
-  with k.if_(col.lt(q_t)) as is_q:
+  if col < q_t:
     t = col & 3
-    with k.if_(t.eq(0)) as is_lead:
+    if t == 0:
       k.dma_read(lqs, q_scale, HT * 2048, ext_off=col * 2048)
       k.wait(sf_q, 3, role="trisc0")
       d0 = k.rnd_bf16(acc) * k.load(lqs, dtypes.bf16, faces=8, off=0)
@@ -890,30 +894,29 @@ def _q_epilogue(k, acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_t
       d3 = k.mul_bf16_tiles(lq_peer, lqs, a_off=4096, b_off=6144)
       sq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
       f = k.minimum(Q_CLIP * k.rcp(k.sqrt(k.tile_sum(sq) + 1e-30) + EPS), 1.0) * (1.0 / math.sqrt(HD))
-      with k.if_(use_tau):
+      if use_tau:
         k.dma_read(ltau, tau, 4096)
         f *= k.load(ltau, dtypes.fp32, faces=8)
       for ti, di in enumerate((d0, d1, d2, d3)):
         k.store(lo_q, di * f, dtypes.bf16, off=ti * 2048)
       k.dma_write(q_out, lo_q, HT * 2048, ext_off=col * 2048)
-    with k.else_(is_lead):
+    else:
       k.store(lq_tmp, acc, dtypes.bf16)
       lead = (lead_base + col - t) % workers
       k.dma_put(lq_peer, lq_tmp, (lead // MM_ROWS, lead % MM_ROWS), 2048, flag=sf_q, dst_off=(t - 1) * 2048, noc=0)
-  with k.else_(is_q):
-    with k.if_(col.ge(rv_t0) & col.lt(rv_t1)) as is_r:
-      rh = col - rv_t0
-      k.dma_read(lrs, r_scale, 2048, ext_off=rh * 2048)
-      d = k.rnd_bf16(acc) * k.load(lrs, dtypes.bf16, faces=8)
-      f = k.minimum(R_CLIP * k.rcp(k.sqrt(k.face_sum(d * d) + 1e-30) + EPS), 1.0)
-      with k.if_(use_tau):
-        k.dma_read(ltau, tau, 4096)
-        f *= k.load(ltau, dtypes.fp32, faces=8)
-      k.store(lo, d * f, dtypes.bf16)
-      k.dma_write(rv_out, lo, 2048, ext_off=rh * 2048)
-    with k.else_(is_r):
-      k.store(lo, acc, dtypes.bf16)
-      k.dma_write(qp_out, lo, 2048, ext_off=col * 2048)
+  elif col >= rv_t0 and col < rv_t1:
+    rh = col - rv_t0
+    k.dma_read(lrs, r_scale, 2048, ext_off=rh * 2048)
+    d = k.rnd_bf16(acc) * k.load(lrs, dtypes.bf16, faces=8)
+    f = k.minimum(R_CLIP * k.rcp(k.sqrt(k.face_sum(d * d) + 1e-30) + EPS), 1.0)
+    if use_tau:
+      k.dma_read(ltau, tau, 4096)
+      f *= k.load(ltau, dtypes.fp32, faces=8)
+    k.store(lo, d * f, dtypes.bf16)
+    k.dma_write(rv_out, lo, 2048, ext_off=rh * 2048)
+  else:
+    k.store(lo, acc, dtypes.bf16)
+    k.dma_write(qp_out, lo, 2048, ext_off=col * 2048)
 
 
 @bh.kernel
@@ -957,12 +960,12 @@ def k_q_headnorm(k, x0, weights, q_scale, r_scale, q_out, rv_out, qp_out, tau, u
     k_seg = u // nt if ksplit == 2 else 0
     col = u % nt if ksplit == 2 else u
     acc = k.dst_zeros(8)
-    with k.loop(0, kpg) as ki:
+    for ki in k.range(0, kpg):
       hg = k_seg * kpg + ki if ksplit == 2 else ki
       with wring.step(j * kpg + ki) as woff:
         xbcast.wait(hg >> 1 if ksplit == 2 else hg)
         xoff = hg * hxb
-        with k.loop(0, hgroup) as g:
+        for g in k.range(0, hgroup):
           k.mvmul_tile(acc, b=(lx, xoff + g * x_stride, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
     if ksplit == 1:
       _q_epilogue(k, acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_tau,
@@ -970,12 +973,12 @@ def k_q_headnorm(k, x0, weights, q_scale, r_scale, q_out, rv_out, qp_out, tau, u
     else:
       assert lpart is not None and lo_part is not None and sf_part is not None
       lead_slot = col // workers
-      with k.if_(k_seg.eq(1)) as is_lead:
+      if k_seg == 1:
         k.wait(sf_part, 1, idx=lead_slot, role="trisc0")
         acc += k.load(lpart, dtypes.fp32, faces=8, off=lead_slot * 4096)
         _q_epilogue(k, acc, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_tau,
                   nh=nh, workers=workers, lead_base=(ksplit - 1) * nt)
-      with k.else_(is_lead):
+      else:
         k.store(lo_part, acc, dtypes.fp32)
         lead = (nt + col) % workers
         k.dma_put(lpart, lo_part, (lead // MM_ROWS, lead % MM_ROWS), 4096, flag=sf_part, idx=lead_slot,
@@ -1002,36 +1005,36 @@ def k_qkv_project(k, xq, xk, xv, wq, wk, wv, q_scale, r_scale, q_out, rv_out, qp
 
   def issue_w(i, buf, off, tid):
     common = col * group * tb
-    with k.if_(is_kv) as kv_side:
+    if is_kv:
       ext = i * kv_pitch * group * tb + common
-      with k.if_(is_v) as v_side:
+      if is_v:
         k.dma_read(buf, wv, group * tb, l1_off=off, ext_off=ext, tid=tid)
-      with k.else_(v_side):
+      else:
         k.dma_read(buf, wk, group * tb, l1_off=off, ext_off=ext, tid=tid)
-    with k.else_(kv_side):
+    else:
       k.dma_read(buf, wq, group * tb, l1_off=off, ext_off=i * q_pitch * group * tb + common, tid=tid)
 
   def read_x(i, buf, off, tid):
     def read(src): k.dma_read(buf, src, group * x_stride, l1_off=off, ext_off=i * group * x_stride, tid=tid)
     if shared_x:
       read(xq)
+    elif is_kv:
+      if is_v: read(xv)
+      else: read(xk)
     else:
-      with k.if_(is_kv) as kv_side:
-        with k.if_(is_v) as v_side: read(xv)
-        with k.else_(v_side): read(xk)
-      with k.else_(kv_side): read(xq)
+      read(xq)
 
   wring = collectives.prefetch_ring(k, group * tb, active * kgroups, issue_w, depth=6)
   xb = collectives.grid_bcast(k, lx, DT // group, group * x_stride, read_x, workers=workers, rows=MM_ROWS,
                      starts=None if shared_x else (0, 70, nq, nq + kv_tiles))
-  with k.if_(active):
+  if active:
     low, high = k.dst_zeros(8), k.dst_zeros(8)
     def accumulate(acc, ki, woff, start, end):
-      with k.loop(start, end) as g:
+      for g in k.range(start, end):
         k.mvmul_tile(acc, b=(lx, (ki * group + g) * x_stride, dtypes.bf16),
                       a=(wring.buf, woff + g * tb, w_dtype), fid=FID_BF16)
     middle, tail = divmod(DT // 2, group)
-    with k.loop(0, middle) as ki:
+    for ki in k.range(0, middle):
       with wring.step(ki) as woff:
         xb.wait(ki)
         accumulate(low, ki, woff, 0, group)
@@ -1040,16 +1043,16 @@ def k_qkv_project(k, xq, xk, xv, wq, wk, wv, q_scale, r_scale, q_out, rv_out, qp
         xb.wait(middle)
         accumulate(low, middle, woff, 0, tail)
         accumulate(high, middle, woff, tail, group)
-    with k.loop(middle + bool(tail), kgroups) as ki:
+    for ki in k.range(middle + bool(tail), kgroups):
       with wring.step(ki) as woff:
         xb.wait(ki)
         accumulate(high, ki, woff, 0, group)
-    with k.if_(is_kv) as kv_side:
+    if is_kv:
       tile = k.l1(4096)
       k.store(tile, low + high, dtypes.fp32)
       dst = is_v * ((workers // MM_ROWS // 2) * MM_ROWS) + 2 * col
       k.dma_put(_projected_kv_l1(k), tile, (dst // MM_ROWS, dst % MM_ROWS), 4096, noc=0)
-    with k.else_(kv_side):
+    else:
       _q_epilogue(k, high + low, col, q_scale, r_scale, q_out, rv_out, qp_out, tau, use_tau,
                   nh=nh, workers=workers, lead_base=0)
 
@@ -1104,7 +1107,7 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
   active_u = lid.lt(nt * ksplit)
   units = active_u
 
-  with k.if_(k.core_id.eq(0)):
+  if k.core_id == 0:
     k.dma_read(meta, table, 2048)
   collectives.mcast_all(k, meta, 2048, workers=workers, rows=MM_ROWS)
 
@@ -1114,71 +1117,71 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
       ext = (((hg >> 1) * pitch + col) * group + (hg & 1) * hgroup) * tb
     else:
       ext = (i * pitch + col) * hgb
-    with k.if_(is_v) as v_side:
+    if is_v:
       k.dma_read(lw, wv, hgb, l1_off=l1_off, ext_off=ext, tid=tid)
-    with k.else_(v_side):
+    else:
       k.dma_read(lw, wk, hgb, l1_off=l1_off, ext_off=ext, tid=tid)
 
   def read_x(g, b, o, t):
-    with k.if_(is_v) as v_side:
+    if is_v:
       k.dma_read(b, xv, xb, l1_off=o, ext_off=g * xb, tid=t)
-    with k.else_(v_side):
+    else:
       k.dma_read(b, xk, xb, l1_off=o, ext_off=g * xb, tid=t)
 
   if not projected:
     wring = collectives.prefetch_ring(k, hgb, units * kpg, issue_w, depth=depth)
     xbcast = collectives.grid_bcast(k, lx, kgroups, xb, read_x, workers=workers, rows=MM_ROWS, depth=5, split_x=k_cols)
-  with k.if_(active_u & ks.eq(0) if projected else active_u):
+  if active_u and (ks.eq(0) if projected else active_u):
     if projected:
       assert ksplit == 2
       acc = k.load(_projected_kv_l1(k), dtypes.fp32, faces=8)
     else:
       acc = k.dst_zeros(8)
-      with k.loop(0, kpg) as ki:
+      for ki in k.range(0, kpg):
         hg = ks * kpg + ki if ksplit == 2 else ki
         with wring.step(ki) as woff:
           xbcast.wait(hg >> 1 if ksplit == 2 else hg)
           xoff = hg * hxb
-          with k.loop(0, hgroup) as g:
+          for g in k.range(0, hgroup):
             k.mvmul_tile(acc, b=(lx, xoff + g * x_stride, dtypes.bf16), a=(wring.buf, woff + g * tb, w_dtype), fid=fid)
 
     def finish_kv(acc):
-      with k.if_(dyn & col.eq(nkt)):
+      if dyn and col == nkt:
         k.store(ldyn, acc, dtypes.bf16)
         k.sync_set(sf_dyn, 1, role="trisc2")
         k.wait(sf_dyn, 1, role="brisc")
-        with k.if_(is_v) as v_side:
+        if is_v:
           if n_cols - 2 >= k_cols:
             k.dma_mcast(ldyn, ldyn, bh.Rect(k_cols, 0, n_cols - 2, MM_ROWS - 1), 2048, sf_dyn, 2, noc=0, include_self=False)
           k.dma_mcast(ldyn, ldyn, bh.Rect(n_cols - 1, 0, n_cols - 1, last_rows - 1), 2048, sf_dyn, 2, noc=0, include_self=False)
-        with k.else_(v_side):
+        else:
           k.dma_mcast(ldyn, ldyn, bh.Rect(0, 0, k_cols - 1, MM_ROWS - 1), 2048, sf_dyn, 2, noc=0, include_self=False)
         k.sync_set(sf_dyn, 2, role="brisc")
-      with k.if_(col.lt(nkt)):
+      if col < nkt:
         dy = k.rnd_bf16(acc)
         k.store(ly, dy, dtypes.bf16)
         with k.dma_batch():
-          with k.if_(is_v) as v_side:
-            with k.loop(0, 4) as l:
+          if is_v:
+            for l in k.range(0, 4):
               k.dma_read(ltap, v_taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
-          with k.else_(v_side):
-            with k.loop(0, 4) as l:
+          else:
+            for l in k.range(0, 4):
               k.dma_read(ltap, k_taps, 2048, l1_off=l * 2048, ext_off=(l * nkt + col) * 2048)
-        with k.if_(dyn):
+        if dyn:
           k.dma_read(lsel, sel, 4 * 2048, ext_off=(col >> 2) * 4 * 2048)
           k.wait(sf_dyn, 2, role="trisc0")
 
         def read(rows, dst, ext):
-          with k.if_(is_v) as v_side:
+          if is_v:
             k.dma_read(rows, v_hist, 64, l1_off=dst, ext_off=ext)
-          with k.else_(v_side):
+          else:
             k.dma_read(rows, k_hist, 64, l1_off=dst, ext_off=ext)
 
         def write(src, ext):
-          with k.if_(is_v) as v_side:
+          if is_v:
             for face in range(2):
               k.dma_write(v_hist, ly, 32, l1_off=src + face * 512, ext_off=ext + face * 32, noc=0)
-          with k.else_(v_side):
+          else:
             for face in range(2):
               k.dma_write(k_hist, ly, 32, l1_off=src + face * 512, ext_off=ext + face * 32, noc=0)
 
@@ -1187,34 +1190,34 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
 
         def tap_val(l):
           tv = k.load(ltap, dtypes.bf16, faces=8, off=l * 2048)
-          with k.if_(dyn):
+          if dyn:
             k.mvmul_tile(tv, b=(ldyn, 0, dtypes.bf16), a=(lsel, l * 2048, dtypes.bf16), fid=4)
           return tv
 
         cv = dy + dy * tap_val(0)
         for l in range(1, 4):
           cv += k.load(llag, dtypes.bf16, faces=8, off=(l - 1) * 2048) * tap_val(l)
-        with k.if_(dyn) as is_d:
+        if dyn:
           cv *= (1.0 / 3.0)
-        with k.else_(is_d):
+        else:
           cv *= (1.0 / math.sqrt(5))
         h, t = col >> 2, col & 3
         def append_rows(first_tile, tile_count):
           with k.dma_batch(noc=0):
-            with k.loop(0, _panel_row_limit(k, meta)) as r:
-              with k.if_(k.sld(meta, r * 64 + 4)):
+            for r in k.range(0, _panel_row_limit(k, meta)):
+              if k.sld(meta, r * 64 + 4):
                 pos = k.sld(meta, r * 64)
                 base = ((k.sld(meta, r * 64 + kcol) + (pos >> 5) % nblk) * nkv + h) * HT * 2048
-                with k.loop(0, tile_count) as ti:
+                for ti in k.range(0, tile_count):
                   for fc in (0, 512):
                     l1o = ti * 2048 + bh.tile_row_off(r) + fc
                     exo = base + (first_tile + ti) * 2048 + bh.tile_row_off(pos & 31) + fc
-                    with k.if_(is_v) as v_side:
+                    if is_v:
                       k.dma_write(v_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
-                    with k.else_(v_side):
+                    else:
                       k.dma_write(k_cache, lo_kv, 32, l1_off=l1o, ext_off=exo, noc=0)
 
-        with k.if_(t.eq(0)) as is_hlead:
+        if t == 0:
           k.wait(sf_hn, 3, role="trisc0")
           d0 = k.rnd_bf16(cv)
           d1 = k.load(lcv_peer, dtypes.bf16, faces=8, off=0)
@@ -1222,9 +1225,9 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
           d3 = k.load(lcv_peer, dtypes.bf16, faces=8, off=4096)
           sq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
           tot = k.tile_sum(sq)
-          with k.if_(is_v) as is_rms:
+          if is_v:
             k.store(lf, k.rsqrt(tot * (1.0 / (32 * HT)) + EPS), dtypes.fp32)
-          with k.else_(is_rms):
+          else:
             k.store(lf, k.minimum(Q_CLIP * k.rcp(k.sqrt(tot + 1e-30) + EPS), 1.0), dtypes.fp32)
           f = k.load(lf, dtypes.fp32, faces=8)
           for ti, di in enumerate((d0, d1, d2, d3)):
@@ -1238,15 +1241,15 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
               k.dma_put(lo_kv, lo_kv, (peer // MM_ROWS, peer % MM_ROWS), 2048, off=ti * 2048, dst_off=0, flag=sf_append)
           else:
             pos0 = k.sld(meta, 0)
-            with k.if_(prompt & n_chunk.eq(32) & (pos0 & 31).eq(0)) as bulk:
+            if prompt and n_chunk == 32 and (pos0 & 31) == 0:
               base = ((k.sld(meta, kcol) + (pos0 >> 5) % nblk) * nkv + h) * HT * 2048
-              with k.if_(is_v) as v_side:
+              if is_v:
                 k.dma_write(v_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
-              with k.else_(v_side):
+              else:
                 k.dma_write(k_cache, lo_kv, HT * 2048, ext_off=base, noc=0)
-            with k.else_(bulk):
+            else:
               append_rows(0, HT)
-        with k.else_(is_hlead):
+        else:
           k.store(lcv_tmp, cv, dtypes.bf16)
           h_lead = base_id + (h * 4) * ksplit
           k.dma_put(lcv_peer, lcv_tmp, (h_lead // MM_ROWS, h_lead % MM_ROWS), 2048, flag=sf_hn,
@@ -1259,15 +1262,15 @@ def k_kv_fused(k, xk, xv, wk, wv, k_taps, v_taps, k_hist, v_hist, sel, table, k_
       finish_kv(acc)
     else:
       assert lpart is not None and lo_part is not None and sf_part is not None
-      with k.if_(ks.eq(0)) as is_lead:
+      if ks == 0:
         k.wait(sf_part, 1, role="trisc0")
         acc += k.load(lpart, dtypes.fp32, faces=8)
         finish_kv(acc)
-      with k.else_(is_lead):
+      else:
         k.store(lo_part, acc, dtypes.fp32)
         u0 = base_id + col * ksplit
         k.dma_put(lpart, lo_part, (u0 // MM_ROWS, u0 % MM_ROWS), 4096, flag=sf_part, dst_off=0, noc=0)
-  with k.if_(dyn):
+  if dyn:
     k.wait(sf_dyn, 2, role="brisc")
 
 
@@ -1291,18 +1294,18 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
   sf_kv_in, sf_kv_done = k.sflag(grid=True), k.sflag(grid=True)
   tid_base = k.alloc_tids(depth, noc=0)
 
-  with k.if_(k.core_id.eq(0)):
+  if k.core_id == 0:
     k.dma_read(meta, table, 2048)
   collectives.mcast_all(k, meta, 2048, workers=workers, rows=MM_ROWS)
   n_act = k.var(0)
-  with k.loop(0, _panel_row_limit(k, meta)) as r_i:
-    with k.if_(k.sld(meta, r_i * 64 + 4)):
+  for r_i in k.range(0, _panel_row_limit(k, meta)):
+    if k.sld(meta, r_i * 64 + 4):
       k.sst(act_rows, n_act * 4, r_i)
       n_act.set(n_act + 1)
 
   ml_ver = k.var(0)
   kv_step_base = k.var(0)
-  with k.if_(n_act.gt(0)):
+  if n_act > 0:
     n_tasks = n_act * nkv
     raw_s = (k.imm(workers) // n_tasks) * n_tasks.le(workers) + n_tasks.gt(workers)
     S_max = raw_s - (raw_s - 32) * raw_s.gt(32)
@@ -1319,36 +1322,36 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
       S_tgt = (nb + 3) >> 2
       S_eff = S_max - (S_max - S_tgt) * S_max.gt(S_tgt)
 
-      with k.if_(sp.lt(S_eff)):
+      if sp < S_eff:
         rh, rw = (r >> 4) * 1024, (r & 15) * 32
         with k.dma_batch():
-          with k.loop(0, GQA) as i:
+          for i in k.range(0, GQA):
             h = g * GQA + i
-            with k.loop(0, HT) as t:
+            for t in k.range(0, HT):
               k.dma_read(hq_buf, q, 1024, l1_off=(i * HT + t) * 1024, ext_off=(h * HT + t) * 2048 + rh)
             k.dma_read(hr_buf, rv, 1024, l1_off=i * 1024, ext_off=(h >> 1) * 2048 + rh)
-          with k.if_(sp.eq(0)):
+          if sp == 0:
             k.dma_read(hs_buf, qp, 1024, ext_off=sink_tile * 2048 + rh)
-        with k.loop(0, GQA) as i:
+        for i in k.range(0, GQA):
           h = g * GQA + i
-          with k.loop(0, HT) as t:
+          for t in k.range(0, HT):
             copy_row16(k, lq, t * 2048 + i * 32, hq_buf, (i * HT + t) * 1024 + rw)
-          with k.loop(0, 8) as w:
+          for w in k.range(0, 8):
             k.sst(lr, i * 32 + w * 4, k.sld(hr_buf, i * 1024 + (h & 1) * 512 + rw + w * 4))
             k.sst(lr, 512 + i * 32 + w * 4, 0)
 
         m_cur, l_cur = k.dst_zeros(8), k.dst_zeros(8)
-        with k.if_(sp.eq(0)) as is_lead:
-          with k.loop(0, GQA) as i:
+        if sp == 0:
+          for i in k.range(0, GQA):
             h = g * GQA + i
             sv = k.sld16(hs_buf, (h >> 4) * 512 + rw + (h & 15) * 2)
             word = sv | (sv << 16)
-            with k.loop(0, 8) as w:
+            for w in k.range(0, 8):
               k.sst(lsk, i * 32 + w * 4, word)
               k.sst(lsk, 512 + i * 32 + w * 4, word)
           k.load(lsk, dtypes.bf16, faces=8, out=m_cur)
           k.vimm(1.0, 8, out=l_cur)
-        with k.else_(is_lead):
+        else:
           k.vimm(MASK, 8, out=m_cur)
           k.vimm(0.0, 8, out=l_cur)
 
@@ -1365,17 +1368,17 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
           B = b_lo + b_start + bi
           slot = s_abs % depth
           tid = tid_base + slot
-          with k.if_(s_abs.ge(depth)):
+          if s_abs >= depth:
             k.wait(sf_kv_done, s_abs + 1 - depth, role="brisc")
           kv_off = ((kv_base + B % nblk) * (nkv * HT) + g * HT) * 2048
           k.dma_read(lkv, kcache, kvb, l1_off=slot * 2 * kvb, ext_off=kv_off, tid=tid)
           k.dma_read(lkv, vcache, kvb, l1_off=slot * 2 * kvb + kvb, ext_off=kv_off, tid=tid)
           mi = b_hi - B
-          with k.if_(mi.le(32)):
+          if mi <= 32:
             k.dma_read(lb_ring, rps, 2048, l1_off=slot * 2048, ext_off=(s_pos * 34 + mi) * 2048, tid=tid)
 
-        with k.loop(0, ahead) as i0:
-          with k.if_(i0.lt(nb_u)):
+        for i0 in k.range(0, ahead):
+          if i0 < nb_u:
             issue_kv(i0, kv_step_base + i0)
 
         O = [k.dst_zeros(8) for _ in range(HT)]
@@ -1399,12 +1402,12 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
                           a=(lkv, kv_l1 + kvb + t * 2048, dtypes.bf16), fid=4, keep_b=t + 1 < HT)
 
         # Hot branch-free far loop (97%+ of blocks at 32k context): no rps, no col_mask, no L1 spills!
-        with k.loop(0, nb_far) as bi:
+        for bi in k.range(0, nb_far):
           s = kv_step_base + bi
           slot = s % depth
           k.dma_wait(tid_base + slot, noc=0)
           k.sync_set(sf_kv_in, s + 1, role="brisc")
-          with k.if_((bi + ahead).lt(nb_u)):
+          if (bi + ahead).lt(nb_u):
             issue_kv(bi + ahead, s + ahead)
           k.wait(sf_kv_in, s + 1, role="trisc0")
           kv_l1 = slot * 2 * kvb
@@ -1415,13 +1418,13 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
           k.sync_set(sf_kv_done, s + 1, role="trisc0")
 
         # Near tail (<= 33 blocks): rel-bias + causal/sliding masks
-        with k.loop(nb_far, nb_u) as bi:
+        for bi in k.range(nb_far, nb_u):
           s = kv_step_base + bi
           slot = s % depth
           B = b_lo + b_start + bi
           k.dma_wait(tid_base + slot, noc=0)
           k.sync_set(sf_kv_in, s + 1, role="brisc")
-          with k.if_((bi + ahead).lt(nb_u)):
+          if (bi + ahead).lt(nb_u):
             issue_kv(bi + ahead, s + ahead)
           k.wait(sf_kv_in, s + 1, role="trisc0")
           kv_l1 = slot * 2 * kvb
@@ -1430,23 +1433,23 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
             k.mvmul_tile(S, b=(lq, t * 2048, dtypes.bf16), a=(lkv, kv_l1 + t * 2048, dtypes.bf16), fid=4, xpose_a=True)
           k.mvmul_tile(S, b=(lr, 0, dtypes.bf16), a=(lb_ring, slot * 2048, dtypes.bf16), fid=4)
           k.col_mask(S, Cmp.GT, 31 - (31 - s_pos) * B.eq(b_hi), MASK)
-          with k.if_(sliding & (b_start + bi).eq(0) & lo_j.gt(0)):
+          if sliding and b_start + bi == 0 and lo_j > 0:
             k.col_mask(S, Cmp.LT, lo_j, MASK)
           online_step(S, kv_l1, m_cur, l_cur)
           k.sync_set(sf_kv_done, s + 1, role="trisc0")
 
         kv_step_base.set(kv_step_base + nb_u)
-        with k.if_(S_eff.gt(1)):
+        if S_eff > 1:
           k.store(lstate, m_cur, dtypes.fp32, off=0)
           k.store(lstate, l_cur, dtypes.fp32, off=4096)
           ml_ver.set(ml_ver + 1)
           k.sync_set(sf_ml, ml_ver, role="trisc2")
 
           stride = k.var(1)
-          with k.loop(0, 5) as st:
-            with k.if_(stride.lt(S_eff)):
+          for st in k.range(0, 5):
+            if stride < S_eff:
               mask = (stride << 1) - 1
-              with k.if_((sp & mask).eq(0) & (sp + stride).lt(S_eff)) as is_rx:
+              if (sp & mask) == 0 and sp + stride < S_eff:
                 k.wait(sf_rx, 1, idx=st, role="trisc0")
                 k.wait(sf_ml, ml_ver, role="trisc0")
                 base = st * (6 * 4096)
@@ -1471,35 +1474,34 @@ def k_attention_fused(k, q, rv, qp, kcache, vcache, rps, table, out, nblk, slidi
                   op = k.load(lpeer, dtypes.fp32, faces=8, off=base + (2 + t) * 4096)
                   op *= a1
                   O[t] += op
-              with k.else_(is_rx):
-                with k.if_((sp & mask).eq(stride)):
-                  for t in range(HT):
-                    k.store(lstate, O[t], dtypes.fp32, off=(2 + t) * 4096)
-                  ml_ver.set(ml_ver + 1)
-                  k.sync_set(sf_ml, ml_ver, role="trisc2")
-                  k.wait(sf_ml, ml_ver, role="brisc")
-                  dst_core = lead_id + sp - stride
-                  k.dma_put(lpeer, lstate, (dst_core // MM_ROWS, dst_core % MM_ROWS), 6 * 4096,
-                             flag=sf_rx, idx=st, dst_off=st * (6 * 4096), noc=0)
+              elif (sp & mask).eq(stride):
+                for t in range(HT):
+                  k.store(lstate, O[t], dtypes.fp32, off=(2 + t) * 4096)
+                ml_ver.set(ml_ver + 1)
+                k.sync_set(sf_ml, ml_ver, role="trisc2")
+                k.wait(sf_ml, ml_ver, role="brisc")
+                dst_core = lead_id + sp - stride
+                k.dma_put(lpeer, lstate, (dst_core // MM_ROWS, dst_core % MM_ROWS), 6 * 4096,
+                           flag=sf_rx, idx=st, dst_off=st * (6 * 4096), noc=0)
             stride.set(stride << 1)
 
-        with k.if_(sp.eq(0)):
+        if sp == 0:
           with k.dma_batch():
-            with k.loop(0, GQA) as i:
+            for i in k.range(0, GQA):
               h = g * GQA + i
-              with k.loop(0, HT) as t:
+              for t in k.range(0, HT):
                 k.dma_read(hq_buf, qp, 1024, l1_off=(i * HT + t) * 1024, ext_off=(gate_t0 + h * HT + t) * 2048 + rh)
-          with k.loop(0, GQA) as i:
-            with k.loop(0, HT) as t:
+          for i in k.range(0, GQA):
+            for t in k.range(0, HT):
               copy_row16(k, lgate, t * 2048 + i * 32, hq_buf, (i * HT + t) * 1024 + rw)
           rl = k.rcp(l_cur)
           for t in range(HT):
             k.store(lo, O[t] * rl * k.sigmoid(k.load(lgate, dtypes.bf16, faces=8, off=t * 2048)), dtypes.bf16, off=t * 2048)
           ro = bh.tile_row_off(r)
           with k.dma_batch(noc=0):
-            with k.loop(0, GQA) as i:
+            for i in k.range(0, GQA):
               h = g * GQA + i
-              with k.loop(0, HT) as t:
+              for t in k.range(0, HT):
                 for fc in (0, 512):
                   k.dma_write(out, lo, 32, l1_off=t * 2048 + i * 32 + fc,
                                ext_off=(h * HT + t) * out_stride + ro + fc, noc=0)
@@ -1517,7 +1519,7 @@ def _moe_act_l1(k, inter_t, group):
 
 
 @bh.kernel
-def k_moe_w13(k, x, w13, plan, wn, sel, act, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int, depth: int = 5, inter_t: int = INTER_T, resident_group: int = 0, resident_route: bool = False, x_stride: int = 2048, act_stride: int = 2048):
+def k_moe_w13(k, x, w13, plan, wn, act, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, workers: int, depth: int = 5, inter_t: int = INTER_T, resident_group: int = 0, resident_route: bool = False, x_stride: int = 2048, act_stride: int = 2048):
   """act[e, :, c] = swiglu(x @ W13_e[:, c], x @ W13_e[:, inter_t + c]) * wn[:, e] for used experts e, c < inter_t
   (36, or 18 per card under TP=2: W13_e columns are [gate inter_t | up inter_t]).
   Splits gate/up into 2*n_used*36 single-tile units (576 for bs=1) with Core-0 mcast of plan/wn, 2-leader grid_bcast
@@ -1537,7 +1539,7 @@ def k_moe_w13(k, x, w13, plan, wn, sel, act, *, e_stride: int, pitch: int, group
   if resident_route:
     collectives.mcast_all(k, lplan, ROUTE_BYTES, workers=workers, rows=MM_ROWS)
   else:
-    with k.if_(k.core_id.eq(0)):
+    if k.core_id == 0:
       with k.dma_batch():
         k.dma_read(lplan, plan, PLAN_BYTES)
         k.dma_read(lwn, wn, 4 * 2048)
@@ -1562,13 +1564,13 @@ def k_moe_w13(k, x, w13, plan, wn, sel, act, *, e_stride: int, pitch: int, group
     is_g, oc = u // n_out, u % n_out
     e, c = k.sld(lplan, 4 + (oc // inter_t) * 4), oc % inter_t
     acc = k.dst_zeros(8)
-    with k.loop(0, kgroups) as kg:
+    for kg in k.range(0, kgroups):
       with wring.step(j * kgroups + kg) as base:
         xbcast.wait(kg)
-        with k.loop(0, group) as gi:
+        for gi in k.range(0, group):
           k.mvmul_tile(acc, b=(lx, (kg * group + gi) * x_stride, dtypes.bf16), a=(wring.buf, base + gi * tb, w_dtype))
     slot = oc // workers
-    with k.if_(is_g.eq(1)) as is_lead:
+    if is_g == 1:
       k.wait(sf_part, 1, idx=slot, role="trisc0")
       hu = k.load(lpart, dtypes.bf16, faces=8, off=slot * 2048)
       wb = k.col_bcast(k.load(lwn, dtypes.bf16, faces=8, off=(PLAN_BYTES if resident_route else 0) + (e >> 5) * 2048), e & 31)
@@ -1581,7 +1583,7 @@ def k_moe_w13(k, x, w13, plan, wn, sel, act, *, e_stride: int, pitch: int, group
         seg = oc.ge(mid)
         # The last word of row 3 in the second BF16 face ends at byte 640.
         k.dma_put(resident, lo, (seg * W2_SPLIT_X, 0), SMALL_BF16_STRIDE, dst_off=(oc - seg * mid) * SMALL_BF16_STRIDE, noc=0)
-    with k.else_(is_lead):
+    else:
       k.store(lo_part, k.tanh(acc * (1.0 / UC)) * UC, dtypes.bf16)
       lead = (n_out + oc) % workers
       k.dma_put(lpart, lo_part, (lead // MM_ROWS, lead % MM_ROWS), 2048, flag=sf_part, idx=slot,
@@ -1598,7 +1600,7 @@ def k_moe_w2_conv_res(k, act, w2, plan, taps, history, residual, table, out, pro
   gb, ab = group * tb, group * act_stride
   lplan = _moe_route_l1(k) if resident_route else k.l1(PLAN_BYTES, grid=True)
   meta = k.l1(2048, grid=True)
-  with k.if_(k.core_id.eq(0)):
+  if k.core_id == 0:
     with k.dma_batch():
       if not resident_route: k.dma_read(lplan, plan, PLAN_BYTES)
       k.dma_read(meta, table, 2048)
@@ -1635,7 +1637,7 @@ def k_moe_w2_conv_res(k, act, w2, plan, taps, history, residual, table, out, pro
   lres = _o_res_l1(k) if resident_res else k.l1(4096)
   lo_f32 = k.l1(4096, depth=2)
 
-  with k.if_(seg.eq(0) & has_0):
+  if seg == 0 and has_0:
     _preload_conv(k, ltap, lres, taps, residual, lid, DT, True, resident_res=resident_res)
 
   slot_bytes = steps * ab
@@ -1651,9 +1653,9 @@ def k_moe_w2_conv_res(k, act, w2, plan, taps, history, residual, table, out, pro
       e = k.sld(lplan, 4 + (s_lo // kgroups + i) * 4)
       k.dma_read(abuf, act, slot_bytes, l1_off=(i % 2) * slot_bytes, ext_off=e * slot_bytes, tid=tid + i % 2)
 
-    with k.if_(is_seg_lead):
-      with k.loop(0, 2) as i:
-        with k.if_(i.lt(slots)): read_expert(i)
+    if is_seg_lead:
+      for i in k.range(0, 2):
+        if i < slots: read_expert(i)
 
   def issue_w(i, lw, off, tid):
     s = s_lo + i // n_out
@@ -1665,60 +1667,60 @@ def k_moe_w2_conv_res(k, act, w2, plan, taps, history, residual, table, out, pro
   acc0, acc1 = k.dst_zeros(8), k.dst_zeros(8)
   burst = bh.fw.NOC_MAX_BURST
   packets = (slot_bytes + burst - 1) // burst
-  with k.loop(0, slots) as i:
+  for i in k.range(0, slots):
     base = i * slot_bytes if resident_act else (i % 2) * slot_bytes
-    with k.if_(is_seg_lead):
+    if is_seg_lead:
       if not resident_act:
         k.dma_wait(tid + i % 2)
       for packet in range(packets):
         off = base + packet * burst
         size = min(burst, slot_bytes - packet * burst)
         epoch = i * packets + packet + 1
-        with k.if_(seg.eq(0)) as first_segment:
+        if seg == 0:
           k.dma_mcast(abuf, abuf, bh.Rect(0, 0, g0_cols - 1, MM_ROWS - 1), size, sf_a, epoch, off=off, include_self=False)
-        with k.else_(first_segment):
+        else:
           if n_cols - 2 >= g0_cols:
             k.dma_mcast(abuf, abuf, bh.Rect(g0_cols, 0, n_cols - 2, MM_ROWS - 1), size, sf_a, epoch, off=off, include_self=False)
           k.dma_mcast(abuf, abuf, bh.Rect(n_cols - 1, 0, n_cols - 1, last_rows - 1), size, sf_a, epoch, off=off, include_self=False)
       k.sync_set(sf_a, (i + 1) * packets, role="brisc")
     k.wait(sf_a, (i + 1) * packets, role="trisc0")
-    with k.loop(0, steps) as g:
+    for g in k.range(0, steps):
       t = i * steps + g
-      with k.if_(has_0):
+      if has_0:
         with wring.step(t * n_out) as woff:
-          with k.loop(0, group) as gi:
+          for gi in k.range(0, group):
             k.mvmul_tile(acc0, b=(abuf, base + g * ab + gi * act_stride, dtypes.bf16), a=(wring.buf, woff + gi * tb, w_dtype))
-      with k.if_(has_2):
+      if has_2:
         with wring.step(t * n_out + 1) as woff:
-          with k.loop(0, group) as gi:
+          for gi in k.range(0, group):
             k.mvmul_tile(acc1, b=(abuf, base + g * ab + gi * act_stride, dtypes.bf16), a=(wring.buf, woff + gi * tb, w_dtype))
     if not resident_act:
       k.sync_set(sf_done, i + 1, role="trisc0")
-      with k.if_(is_seg_lead) as leader:
+      if is_seg_lead:
         # Refill the slot freed by the previous iteration while this expert computes.
-        with k.if_(i.gt(0) & (i + 1).lt(slots)):
+        if i > 0 and i + 1 < slots:
           k.wait(sf_cred, ((i + 1) // 2) * (seg_w - 1), idx=(i + 1) % 2, role="brisc")
           k.wait(sf_done, i, role="brisc")
           read_expert(i + 1)
-      with k.else_(leader):
+      else:
         # Only reused slots need a credit. The graph boundary drains the last multicast.
-        with k.if_((i + 2).lt(slots)):
+        if (i + 2).lt(slots):
           k.wait(sf_done, i + 1, role="ncrisc")
           k.sync_add(sf_cred, 1, idx=i % 2, remote=(seg * g0_cols, 0), noc=1)
   k.wait(sf_a, slots * packets, role="brisc")
 
-  with k.if_(seg.eq(0)) as is_lead:
-    with k.if_(has_0):
+  if seg == 0:
+    if has_0:
       k.wait(sf_part, 1, role="trisc0")
       acc0 += k.load(lpart, dtypes.fp32, faces=8)
       if grouped_tp: acc0 = _tp_column_sum(k, acc0, k.sld(meta, 16), DT)
       elif tps is not None: acc0 = tps(acc0, meta=meta)
       _conv_epilogue(k, acc0, lid, ly, llag, ltap, lres, lo_f32, meta, history, out,
                      ct=DT, resid=True, prompt=prompt, norm=norm)
-  with k.else_(is_lead):
+  else:
     k.store(lo_part, acc0, dtypes.fp32)
     k.dma_put(lpart, lo_part, (lid // MM_ROWS, lid % MM_ROWS), 4096, flag=sf_part, noc=0)
-    with k.if_(has_2):
+    if has_2:
       col1 = lid + g1_w
       k.store(lo_part, acc1, dtypes.fp32)
       k.dma_put(lpart, lo_part, (col1 // MM_ROWS, col1 % MM_ROWS), 4096, flag=sf_part, noc=0)
@@ -2108,7 +2110,7 @@ class Inkling:
     self.k(k_moe_w13, self.mmw, x_stride=stride, tile_rows=tile_rows, resident_route=True, e_stride=l13["stride"], pitch=l13["pitch"], group=l13["GROUP"],
            w_dtype=FMT_FROM_LAYOUT[l13["format"]], workers=self.mmw, depth=3 if grouped_tp else 5, inter_t=self.inter_t,
            resident_group=l2["GROUP"] if resident_act else 0, act_stride=stride)(
-      x=hm, w13=w13, plan=self.plan, wn=self.wn, sel=self.selector, act=self.act)
+      x=hm, w13=w13, plan=self.plan, wn=self.wn, act=self.act)
     self.k(k_moe_w2_conv_res, self.mmw, tile_rows=tile_rows, resident_route=True, e_stride=l2["stride"], pitch=l2["pitch"], group=l2["GROUP"],
            w_dtype=FMT_FROM_LAYOUT[l2["format"]], workers=self.mmw, norm=1 / math.sqrt(5), inter_t=self.inter_t, tp=self.tp,
            resident_act=resident_act, grouped_tp=grouped_tp, resident_res=grouped_tp, act_stride=stride)(

@@ -51,8 +51,6 @@ class AddrMod:
   words: tuple[int, int]
 
   @property
-  def incr(self) -> tuple[Field, ...]: return (self.srca_incr, self.srcb_incr, self.dst_incr, self.fidelity_incr)
-  @property
   def clear(self) -> tuple[Field, ...]: return (self.srca_clear, self.srcb_clear, self.dst_clear, self.fidelity_clear)
   @property
   def cr(self) -> tuple[Field, ...]: return (self.srca_cr, self.srcb_cr, self.dst_cr)
@@ -289,38 +287,4 @@ PACK = PackerCfg(
   edge_mask=tuple(_c(24 + s, 0, 16, f"pack.edge_mask[{s}]") for s in range(4)),
   row_set_mapping=tuple(_c(20 + s, 0, 32, f"pack.row_set_mapping[{s}]") for s in range(4)),
   face_set_mapping=tuple(_c(36 + s, 0, 32, f"pack.face_set_mapping[{s}]") for s in range(4)),
-)
-
-@dataclass(frozen=True)
-class GlobalCfg:
-  icache_invalidate: Field
-  prefetch_trisc: Field
-  prefetch_brisc: Field
-  prefetch_ncrisc: Field
-  prefetch_max_req: Field
-  zeroacc_abs_tile_mode: Field
-  scratch: tuple[Field, ...]
-
-GLOBAL = GlobalCfg(
-  icache_invalidate=_c(185, 0, 5, "global.icache_invalidate"),
-  prefetch_trisc=_c(208, 0, 3, "global.prefetch_trisc"),
-  prefetch_brisc=_c(208, 3, 1, "global.prefetch_brisc"),
-  prefetch_ncrisc=_c(208, 4, 1, "global.prefetch_ncrisc"),
-  prefetch_max_req=_c(208, 5, 8, "global.prefetch_max_req"),
-  zeroacc_abs_tile_mode=_c(220, 3, 1, "global.zeroacc_abs_tile_mode"),
-  scratch=tuple(_c(209 + i, 0, 32, f"global.scratch[{i}]") for i in range(3)),
-)
-
-@dataclass(frozen=True)
-class MoverCfg:
-  src_addr: Field
-  dst_addr: Field
-  size: Field
-  direction: Field
-
-MOVER = MoverCfg(
-  src_addr=_c(88, 0, 32, "mover.src_addr"),
-  dst_addr=_c(89, 0, 32, "mover.dst_addr"),
-  size=_c(90, 0, 30, "mover.size"),
-  direction=_c(90, 30, 2, "mover.direction"),
 )

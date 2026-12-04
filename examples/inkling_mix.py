@@ -11,16 +11,17 @@ PAIR_GRAM_COL = 13  # Last three columns in the left face hold norm0, norm1 and 
 TILE_BYTES = {dtypes.bfp4: 576, dtypes.bfp8: 1088, dtypes.bf16: 2048, dtypes.fp32: 4096}
 
 
+@bh.func
 def indices(k, n):
   """Trace a device loop, folding static empty and single-iteration ranges."""
   if isinstance(n, int):
     if n == 1:
       yield 0
     elif n > 1:
-      with k.loop(0, n) as i:
+      for i in k.range(0, n):
         yield i
   else:
-    with k.loop(0, n) as i:
+    for i in k.range(0, n):
       yield i
 
 
@@ -80,8 +81,9 @@ def mix_stats(k, lx, lq, lst, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True,
   k.store(lst, packed, dtypes.fp32, off=pi * 4096)
 
 
+@bh.func
 def bh_range(k, start, stop):
-  with k.loop(start, stop) as i:
+  for i in k.range(start, stop):
     yield i
 
 
@@ -107,8 +109,9 @@ def mix_pair_apply(k, lx, lst, *, nq, pi=0, max_nv, emit):
     emit(q, out, out * k.col_bcast(scale, q))
 
 
-def mix_apply(k, lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True, max_nv=None, emit):
-  """Packed-tile softmax + Gram norm in Dst: 1 rsqrt, 1 exp/query, 0 L1 spills for lrk/logits/exps/lc."""
+@bh.func
+def mix_apply(k, lx, lst, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, gram=True, max_nv=None, emit):
+  """Packed-tile softmax + Gram norm in Dst: 1 rsqrt, 1 exp/query, 0 L1 spills."""
   nv = nb + 1
   stride = nv if max_nv is None else max_nv
   each, load = _vectors(k, lx, nb, pi, cur_dtype, stride)
@@ -134,7 +137,7 @@ def mix_apply(k, lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.f
       for j in each(nv):
         cj = k.col_bcast(C, j)
         out += load(j) * cj
-        with k.loop(j + 1, nv) as t:
+        for t in k.range(j + 1, nv):
           pair = nv + ((j * (2 * nv - j - 1)) >> 1) + t - j - 1
           n2 += cj * k.col_bcast(C, t) * k.col_bcast(P, pair) * 2.0
       normed = out * k.rsqrt(n2 * (1.0 / D) + EPS)
@@ -145,8 +148,8 @@ def mix_apply(k, lx, lst, lrk=None, lc=None, *, nb, nq, pi=0, cur_dtype=dtypes.f
     emit(q, out, normed)
 
 
-def mix_to_l1(k, lx, lst, lrk, lc, lo_h, lhr, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, lo_h_base=0, max_nv=None):
+def mix_to_l1(k, lx, lst, lo_h, lhr, *, nb, nq, pi=0, cur_dtype=dtypes.fp32, lo_h_base=0, max_nv=None):
   def write(q, out, normed):
     k.store(lo_h, out, dtypes.fp32, off=lo_h_base + q * 4096)
     k.store(lhr, normed, dtypes.bf16, off=q * 2048)
-  mix_apply(k, lx, lst, lrk, lc, nb=nb, nq=nq, pi=pi, cur_dtype=cur_dtype, max_nv=max_nv, emit=write)
+  mix_apply(k, lx, lst, nb=nb, nq=nq, pi=pi, cur_dtype=cur_dtype, max_nv=max_nv, emit=write)

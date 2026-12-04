@@ -10,6 +10,7 @@ from .split import Layout
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
 ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
 ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (the firmware keeps nothing in registers across a kernel)
+PIN_REGS = (*range(23, 10, -1), 9, 8)      # base-register candidates: allocatable, never clobbered by a lowering (x24..x31 are NoC scratch)
 
 _FENCE = int(isa.fence()) & 0xFFFFFFFF
 _INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: isa.blt, isa.bltu: isa.bgeu, isa.bgeu: isa.bltu}
@@ -26,11 +27,10 @@ _BIN_R = {
   "lt": isa.slt,
 }
 
-def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
-                  clobbers: Callable[[object], tuple[int, ...]] | None = None) -> tuple[dict[int, int], dict[int, int]]:
+def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | None = None) -> tuple[dict[int, int], dict[int, int]]:
   pos, first_def, last_use = [0], {}, {}
   clob_at: list[tuple[int, frozenset[int]]] = []
-  def scan(seq: list, loop_ends: list[int]):
+  def scan(seq: list):
     for op in seq:
       p = pos[0]; pos[0] += 1
       if clobbers is not None and (cr := clobbers(op)): clob_at.append((p, frozenset(cr)))
@@ -43,7 +43,7 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
         for v in (op.start, op.end):
           if isinstance(v, ir.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
         start_idx = pos[0]
-        scan(op.body, loop_ends + [start_idx])
+        scan(op.body)
         end_p = pos[0]
         last_use[op.iv.id] = max(last_use.get(op.iv.id, end_p), end_p)
         if isinstance(op.end, ir.SVal): last_use[op.end.id] = max(last_use.get(op.end.id, end_p), end_p)
@@ -53,8 +53,8 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
             last_use[sid] = max(u, end_p)
       elif isinstance(op, ir.If):
         last_use[op.cond.id] = max(last_use.get(op.cond.id, p), p)
-        scan(op.then_body, loop_ends)
-        scan(op.else_body, loop_ends)
+        scan(op.then_body)
+        scan(op.else_body)
       else:
         for f in getattr(op, "__slots__", ()):
           if f in ("dst", "iv", "body", "then_body", "else_body"): continue
@@ -66,7 +66,7 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
           elif isinstance(v, tuple):
             for x in v:
               if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
-  scan(ops, [])
+  scan(ops)
 
   intervals = sorted((s, last_use.get(sid, s), sid) for sid, s in first_def.items())
   all_clob = frozenset().union(*(c for _, c in clob_at))
@@ -104,16 +104,16 @@ def alloc_scalars(ops: list, pool: tuple[int, ...] = ALLOC_REGS,
         spill_of[sid] = len(spill_of) * 4
     return reg_of, spill_of
 
-  if (res := try_alloc(pool, allow_spill=False)) is not None:
+  if (res := try_alloc(ALLOC_REGS, allow_spill=False)) is not None:
     return res
-  res = try_alloc(tuple(r for r in pool if r != SP), allow_spill=True)
+  res = try_alloc(tuple(r for r in ALLOC_REGS if r != SP), allow_spill=True)
   assert res is not None
   return res
 
 class RvAsm:
   """Two-pass RV32IM + inline Tensix assembler with pinned GP_L1 / GP_MMIO fast-base addressing and LDM spills."""
-  def __init__(self, regs: dict[int, int] | None = None, gp_l1: int | None = None, gp_mmio: int | None = None,
-               spill: dict[int, int] | None = None):
+  def __init__(self, regs: dict[int, int] | None = None, spill: dict[int, int] | None = None,
+               pins: dict[int, int] | None = None, uses: list | None = None):
     self.words: list[int] = []
     self.labels: dict[str, int] = {}
     self.fixups: list[tuple[int, str, Callable[[int], int]]] = []
@@ -121,9 +121,20 @@ class RvAsm:
     self.helpers: dict[str, Callable[[RvAsm], None]] = {}
     self.regs = regs or {}
     self.spill = spill or {}
-    self.gp_l1, self.gp_mmio = gp_l1, gp_mmio
+    self.bases: list[tuple[int, int]] = []   # (value, reg) held in a register for the whole image: gp, tp, pins
+    self.pins = pins or {}                   # value -> reg, chosen per image by choose_pins
+    self.uses = uses                         # when a list: records (value, kind) of every constant request
     self._lid = 0
     self._last_label = -1
+
+  def pin(self, reg: int, val: int):
+    """Load `val` into `reg` once; later constants within +-2 KB of it are built from it."""
+    self._li(reg, val); self.bases.append((val & 0xFFFFFFFF, reg))
+
+  def _near(self, val: int) -> tuple[int, int] | None:
+    for b, r in self.bases:
+      if -2048 <= val - b < 2048: return r, val - b
+    return None
 
   def new_label(self, prefix: str = "L") -> str: self._lid += 1; return f"{prefix}_{self._lid}"
   def emit(self, w: int):
@@ -146,11 +157,14 @@ class RvAsm:
     self.relax.append((len(self.words), target, fn, rs1, rs2)); self.words += [0, 0]
 
   def li(self, rd: int, val: int):
+    if self.uses is not None: self.uses.append((val & 0xFFFFFFFF, "li"))
+    self._li(rd, val)
+
+  def _li(self, rd: int, val: int):
     val &= 0xFFFFFFFF
-    if self.gp_l1 is not None and -2048 <= val - self.gp_l1 < 2048:
-      self.emit(isa.addi(rd=rd, rs1=GP_L1, imm=val - self.gp_l1)); return
-    if self.gp_mmio is not None and -2048 <= val - self.gp_mmio < 2048:
-      self.emit(isa.addi(rd=rd, rs1=GP_MMIO, imm=val - self.gp_mmio)); return
+    if (nb := self._near(val)) is not None:
+      if nb != (rd, 0): self.emit(isa.addi(rd=rd, rs1=nb[0], imm=nb[1]))
+      return
     lo = (val & 0xFFF) - ((val & 0x800) << 1)
     hi = ((val - lo) >> 12) & 0xFFFFF
     if hi: self.emit(isa.lui(rd=rd, imm=hi))
@@ -159,12 +173,21 @@ class RvAsm:
   def base_off(self, addr: int, tmp: int) -> tuple[int, int]:
     addr &= 0xFFFFFFFF
     if 0 <= addr < 2048: return ZERO, addr
-    if self.gp_l1 is not None and -2048 <= addr - self.gp_l1 < 2048: return GP_L1, addr - self.gp_l1
-    if self.gp_mmio is not None and -2048 <= addr - self.gp_mmio < 2048: return GP_MMIO, addr - self.gp_mmio
+    if self.uses is not None: self.uses.append((addr, "base"))
+    if (nb := self._near(addr)) is not None: return nb
     lo = (addr & 0xFFF) - ((addr & 0x800) << 1)
     hi = ((addr - lo) >> 12) & 0xFFFFF
     if hi: self.emit(isa.lui(rd=tmp, imm=hi)); return tmp, lo
     return ZERO, lo
+
+  def const(self, val: int, tmp: int) -> int:
+    """A register holding `val`: a pinned one when it holds exactly that value, else tmp after li."""
+    val &= 0xFFFFFFFF
+    if val == 0: return ZERO
+    if self.uses is not None: self.uses.append((val, "reg"))
+    if (nb := self._near(val)) is not None and nb[1] == 0: return nb[0]
+    self._li(tmp, val)
+    return tmp
 
   def lw_abs(self, rd: int, addr: int, tmp: int = T0):
     b, off = self.base_off(addr, tmp); self.emit(isa.lw(rd=rd, rs1=b, imm=off))
@@ -177,9 +200,7 @@ class RvAsm:
       if v.id in self.regs: return self.regs[v.id]
       self.emit(isa.lw(rd=tmp, rs1=SP, imm=self.spill[v.id]))
       return tmp
-    if v == 0: return ZERO
-    self.li(tmp, v)
-    return tmp
+    return self.const(v, tmp)
 
   def dst_reg(self, sid: int, tmp: int) -> int:
     return self.regs[sid] if sid in self.regs else tmp
@@ -191,8 +212,7 @@ class RvAsm:
   def addr_reg(self, base: int, off: ir.Scalar, tmp: int) -> int:
     if isinstance(off, int): self.li(tmp, base + off); return tmp
     r = self.reg(off, T2)
-    self.li(tmp, base)
-    self.emit(isa.add(rd=tmp, rs1=tmp, rs2=r))
+    self.emit(isa.add(rd=tmp, rs1=self.const(base, tmp), rs2=r))
     return tmp
 
   def finish(self) -> bytes:
@@ -208,10 +228,40 @@ class RvAsm:
     for idx, target, fn, rs1, rs2 in self.relax:
       if idx in far: words[idx], words[idx + 1] = _INV_BRANCH[fn](rs1=rs1, rs2=rs2, imm=8), isa.jal(rd=0, imm=(pos(self.labels[target]) - pos(idx) - 1) * 4)
       else: words[idx] = fn(rs1=rs1, rs2=rs2, imm=(pos(self.labels[target]) - pos(idx)) * 4)
-    self.label_pos = {n: pos(i) for n, i in self.labels.items()}
     keep = set(gone)
     words = [w & 0xFFFFFFFF for i, w in enumerate(words) if i not in keep]
     return struct.pack(f"<{len(words)}I", *words)
+
+def _li_cost(v: int) -> int:
+  lo = (v & 0xFFF) - ((v & 0x800) << 1)
+  return 1 + ((((v - lo) >> 12) & 0xFFFFF) != 0 and lo != 0)
+
+def choose_pins(info: dict) -> dict[int, int]:
+  """Greedily give the image's free registers to the constants whose requests they shorten most: an exact match makes a
+  `reg` request free and an `li` one instruction; a value within +-2 KB makes a `base` request free and others one addi."""
+  bases = list(info["bases"])
+  def cur(v: int, kind: str) -> int:
+    for b in bases:
+      if -2048 <= v - b < 2048: return 0 if kind == "base" or (kind == "reg" and v == b) else 1
+    c = _li_cost(v)
+    return c - 1 if kind == "base" else c   # a base request folds the low 12 bits into the load/store
+  cnt: dict[tuple[int, str], int] = {}
+  for key in info["uses"]: cnt[key] = cnt.get(key, 0) + 1
+  reqs = sorted(cnt.items())
+  vals = [v for (v, _), _ in reqs]
+  pins: dict[int, int] = {}
+  for r in info["free"]:
+    def gain(p: int) -> int:
+      g = -_li_cost(p)
+      for (v, kind), n in reqs[bisect.bisect_left(vals, p - 2048):bisect.bisect_left(vals, p + 2048)]:
+        new = 0 if kind == "base" or (kind == "reg" and v == p) else 1
+        g += n * max(0, cur(v, kind) - new)
+      return g
+    best = max(sorted(set(vals) | {(v + 2044) & 0xFFFFFFFC for v in vals}), key=gain, default=None)
+    if best is None or gain(best) <= 0: break
+    pins[best] = r
+    bases.append(best)
+  return pins
 
 # compare -> (branch taken when the compare is FALSE, swap operands)
 _SKIP_IF = {"eq": (isa.bne, False), "ne": (isa.beq, False), "lt": (isa.bge, False), "ge": (isa.blt, False),
@@ -278,29 +328,30 @@ def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_
     return a.base_off(layout.l1_addr[buf.name] + off, T0)
   return l1_ptr(a, layout, buf, off, T0, None if is_prod else role), 0
 
-def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None] | None = None, *,
+def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None], *,
               prologue: Callable[[RvAsm], None] | None = None,
-              alloc_regs: tuple[int, ...] = ALLOC_REGS,
               clobbers: Callable[[object], tuple[int, ...]] | None = None,
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
               flow=None,
-              role: ir.Role | None = None) -> bytes:
+              role: ir.Role,
+              pins: dict[int, int] | None = None,
+              info: dict | None = None) -> bytes:
+  """One core's image. `info` (a dict) collects every constant request and the registers left free by allocation, for
+  choose_pins; `pins` ({value: reg}) are loaded once in the prologue."""
   if not ops: return b""
-  regs, spill = alloc_scalars(ops, alloc_regs, clobbers)
   nonneg = _collect_nonneg(ops)
-  gp_l1 = fw.CTRL_BASE + 0x800 if layout.ctrl_end > fw.CTRL_BASE else None
-  a = RvAsm(regs, spill=spill)
+  regs, spill = alloc_scalars(ops, clobbers)
+  a = RvAsm(regs, spill=spill, uses=None if info is None else info.setdefault("uses", []))
+  if info is not None: info["free"] = [r for r in PIN_REGS if r not in set(regs.values())]
   frame = ((len(spill) * 4) + 15) & ~15
   if frame:
     assert frame <= 2048, f"LDM spill frame ({frame} B) exceeds 2048 B"
     a.emit(isa.addi(rd=SP, rs1=SP, imm=-frame))
-  if gp_l1 is not None:
-    a.li(GP_L1, gp_l1)
-    a.gp_l1 = gp_l1
-  if mmio_base is not None:
-    a.li(GP_MMIO, mmio_base)
-    a.gp_mmio = mmio_base
+  if layout.ctrl_end > fw.CTRL_BASE: a.pin(GP_L1, fw.CTRL_BASE + 0x800)
+  if mmio_base is not None: a.pin(GP_MMIO, mmio_base)
+  if info is not None: info["bases"] = [b for b, _ in a.bases]
+  for val, r in (pins or {}).items(): a.pin(r, val)
   if prologue is not None: prologue(a)
 
   uses = _use_counts(ops)
@@ -343,7 +394,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         _emit_sbin(a, op, rd, nonneg)
         a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SLd):
-        is_prod = role is not None and layout.cb_prod_role.get(op.buf.name) == role
+        is_prod = layout.cb_prod_role.get(op.buf.name) == role
         b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod, role=role)
         rd = a.dst_reg(op.dst.id, T2)
         a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=rd, rs1=b, imm=imm))
@@ -401,10 +452,8 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         _emit_wait(a, op, layout)
       elif isinstance(op, ir.CbOp):
         _emit_cb(a, op, layout)
-      elif lower_op is not None:
-        lower_op(a, op)
       else:
-        raise NotImplementedError(f"no emitter for {op}")
+        lower_op(a, op)
 
   walk(ops)
   if frame:
@@ -425,7 +474,7 @@ def sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, t
   if isinstance(idx, int): a.li(rd, base + idx * 16)
   else:
     a.emit(isa.slli(rd=rd, rs1=a.reg(idx, rd), shamt=4))
-    a.li(tmp, base); a.emit(isa.add(rd=rd, rs1=rd, rs2=tmp))
+    a.emit(isa.add(rd=rd, rs1=rd, rs2=a.const(base, tmp)))
   return rd
 
 def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
@@ -511,3 +560,4 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
     a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
     a.sw_abs(addr + coff, T1, T0)
     a.emit(isa.fence())
+
