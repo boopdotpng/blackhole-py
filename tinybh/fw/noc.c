@@ -6,20 +6,20 @@ static const unsigned short dram_ports[DRAM_BANKS][3] = DRAM_PORT_COORDS;
 #endif
 _Static_assert(BANKS == 7 || BANKS == 8, "Blackhole has 8 DRAM banks (7 on p100a)");
 
-static void wait_zero(u32 counter) {
+void wait_zero(u32 counter) {
   while (read32(counter)) {}
   fence();
 }
 
-static void send(volatile u32 *c) {
+void noc_send(volatile u32 *c) {
   fence();
   c[CMD_CTRL] = 1;
   fence();
 }
 
-static void wait_idle(volatile u32 *c) { while (c[CMD_CTRL]) {} }
+void noc_wait_idle(volatile u32 *c) { while (c[CMD_CTRL]) {} }
 
-static u32 noc_coord(u32 niu) { return read32(NODE_ID(niu)) & 0xFFF; }
+u32 noc_coord(u32 niu) { return read32(NODE_ID(niu)) & 0xFFF; }
 
 void noc_init(u32 niu) {
   write32(NOC_REGS(niu) + NOC_CLEAR_OUTSTANDING, 0xFFFF);  // system firmware leaves tid 0 counts behind
@@ -33,14 +33,15 @@ void noc_init(u32 niu) {
 }
 
 // Read (write=0) or write `size` bytes at host/DRAM address hi:lo + offset; DRAM addresses are bank-interleaved
-// (see device.dram). `cap` > 0 bounds this tid's transactions in flight.
-void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap) {
+// (see device.dram). `cap` > 0 bounds this tid's transactions in flight; `rot` rotates the first DRAM port (0..2) so
+// cores reading the same pages spread over a bank's three NoC endpoints.
+void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap, u32 rot) {
   lo += offset;
   hi += lo < offset;
   u32 dram = hi >> 31, bank_local = (hi >> 30) & 1, page = NOC_MAX_BURST, within = 0, bank = 0, port = 0, coord = hi;
   if (dram && bank_local) {
     bank = hi & 7;
-    port = (lo >> 14) % 3;
+    port = ((lo >> 14) + rot) % 3;
     hi = 0;
     coord = dram_ports[bank][port];
   } else if (dram) {
@@ -58,7 +59,7 @@ void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u3
     }
     bank = index % BANKS;
     u32 stripe = index / BANKS;
-    port = stripe % 3;
+    port = (stripe + rot) % 3;
     lo = stripe * page;
     hi = 0;
     coord = dram_ports[bank][port];
@@ -69,16 +70,16 @@ void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u3
   }
   volatile u32 *c = CMD_BUF(niu, write ? WRITE_BUF : READ_BUF);
   u32 out_reg = OUTSTANDING(niu, tid);
-  wait_idle(c);
+  noc_wait_idle(c);
   c[PACKET_TAG] = tid << 10;
   for (u32 done = 0; done < size;) {
     u32 chunk = MIN(size - done, page - within);
     if (cap) while (read32(out_reg) >= cap) {}
-    wait_idle(c);
+    noc_wait_idle(c);
     if (write) { c[TARG_LO] = local + done; c[RET_LO] = lo + within; c[RET_MID] = hi; c[RET_COORD] = coord; }
     else { c[TARG_LO] = lo + within; c[TARG_MID] = hi; c[TARG_COORD] = coord; c[RET_LO] = local + done; }
     c[AT_LEN_BE] = chunk;
-    send(c);
+    noc_send(c);
     done += chunk;
     if (!dram) {
       lo += chunk;
@@ -99,9 +100,13 @@ void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u3
   }
 }
 
+void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap) {
+  noc_move(niu, write, lo, hi, offset, size, local, tid, cap, 0);
+}
+
 void noc_wait(u32 niu, u32 tid, u32 acked) {
-  wait_idle(CMD_BUF(niu, READ_BUF));
-  wait_idle(CMD_BUF(niu, WRITE_BUF));
+  noc_wait_idle(CMD_BUF(niu, READ_BUF));
+  noc_wait_idle(CMD_BUF(niu, WRITE_BUF));
   wait_zero(OUTGOING(niu, tid));
   if (acked) wait_zero(OUTSTANDING(niu, tid));
 }
@@ -111,17 +116,20 @@ void noc_write(u32 niu, u32 lo, u32 hi, u32 local, u32 size) {
   noc_wait(niu, 5, 1);
 }
 
-void noc_atomic_inc(u32 niu, u32 remote, u32 coord) {
+// Posted `*remote += delta` on tile `coord`; returns once the command buffer took it.
+void noc_atomic_add(u32 niu, u32 remote, u32 coord, u32 delta, u32 tid) {
   volatile u32 *c = CMD_BUF(niu, ATOMIC_BUF);
-  wait_idle(c);
+  noc_wait_idle(c);
   c[TARG_LO] = remote; c[TARG_MID] = 0; c[TARG_COORD] = coord;
-  c[PACKET_TAG] = 1 << 10;
+  c[PACKET_TAG] = tid << 10;
   c[CTRL] = 1 | STATIC_VC(1);
   c[AT_LEN_BE] = 1 << 12 | 31 << 2;
-  c[AT_LEN_BE_1] = 0; c[AT_DATA] = 1; c[BRCST_EXCLUDE] = 0;
-  send(c);
-  wait_idle(c);
+  c[AT_LEN_BE_1] = 0; c[AT_DATA] = delta; c[BRCST_EXCLUDE] = 0;
+  noc_send(c);
+  noc_wait_idle(c);
 }
+
+void noc_atomic_inc(u32 niu, u32 remote, u32 coord) { noc_atomic_add(niu, remote, coord, 1, 1); }
 
 // Send bytes from the CP to a physical NoC0 rectangle (c0 << 12 | c1) of worker tiles, minus the NOC_BRCST_EXCLUDE
 // quadrant `exclude`: unicast when c0 == c1, non-self-including multicast otherwise, on STATIC_VC(5). The NoC orders two
@@ -133,14 +141,14 @@ u32 noc_send_rect(u32 niu, u32 local, u32 remote, u32 phys_rect, u32 exclude, u3
   volatile u32 *c = CMD_BUF(niu, brcst ? MCAST_BUF : WRITE_BUF);
   for (u32 done = 0; done < size; done += NOC_MAX_BURST, packets++) {
     if (brcst) while (read32(OUTGOING(niu, tid)) > 128) {}
-    wait_idle(c);
+    noc_wait_idle(c);
     c[TARG_LO] = local + done; c[TARG_MID] = 0; c[TARG_COORD] = self;
     c[RET_LO] = remote + done; c[RET_MID] = 0; c[RET_COORD] = brcst ? phys_rect : c0;
     c[PACKET_TAG] = tid << 10;
     c[CTRL] = CTRL_WRITE | (brcst ? CTRL_BRCST_PACKET : 0) | (acked ? CTRL_RESP_MARKED : 0) | STATIC_VC(5);
     c[AT_LEN_BE] = MIN(size - done, NOC_MAX_BURST);
     c[AT_LEN_BE_1] = 0; c[AT_DATA] = 0; c[BRCST_EXCLUDE] = brcst ? exclude : 0;
-    send(c);
+    noc_send(c);
   }
   return packets;
 }
@@ -156,7 +164,7 @@ void noc_wait_acks(u32 niu, u32 tid, u32 before, u32 expect) {
 
 // The source buffer may be reused once this returns.
 void noc_send_rect_flush(u32 niu, u32 tid) {
-  wait_idle(CMD_BUF(niu, MCAST_BUF));
-  wait_idle(CMD_BUF(niu, WRITE_BUF));
+  noc_wait_idle(CMD_BUF(niu, MCAST_BUF));
+  noc_wait_idle(CMD_BUF(niu, WRITE_BUF));
   wait_zero(OUTGOING(niu, tid));
 }

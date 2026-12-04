@@ -2,9 +2,10 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from typing import Literal, overload
 from ..dtype import DType, dtypes
+from ..layout import Layout
 
 Role = Literal["brisc", "ncrisc", "trisc0", "trisc1", "trisc2"]
 ROLES: tuple[Role, ...] = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
@@ -89,9 +90,41 @@ class Param:
   name: str; offset: int; space: Space; fmt: DType = dtypes.bf16
   def __repr__(self) -> str: return f"{self.space.value}:{self.name}"
 
+class Tensor:
+  """A tiled tensor argument. Indices are tile coordinates: for T(8) a tile is 8 rows x 16 columns, `t.shape` is
+  (row tiles, column tiles) with any leading dims folded into the rows. `t[i, j]` loads one tile into a Dst value,
+  `t[i, j:j + w]` loads w tiles of one band (w a Python int), `t[i, j] = v` stores v's tiles from column tile j."""
+  __slots__ = ("k", "param", "layout", "shape")
+  def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int]):
+    self.k, self.param, self.layout, self.shape = k, param, layout, shape
+  def __repr__(self) -> str: return f"tensor:{self.param.name}{list(self.shape)}{self.layout}"
+  @property
+  def dtype(self) -> DType: return self.param.fmt
+  @property
+  def tile_bytes(self) -> int: return self.layout.elems * self.param.fmt.itemsize
+  def _index(self, idx) -> tuple[Scalar, Scalar, int | None]:
+    if not (isinstance(idx, tuple) and len(idx) == 2): raise IndexError(f"{self}: index with [row tile, column tile]")
+    i, j = idx
+    if isinstance(j, slice):
+      if j.step not in (None, 1): raise IndexError(f"{self}: column slices must be contiguous")
+      start = 0 if j.start is None else j.start
+      stop = self.shape[1] if j.stop is None else j.stop
+      w = stop - start
+      if not isinstance(w, int):
+        if isinstance(stop, SVal) and isinstance(start, SVal) and (d := self.k._sdef.get(stop.id)) and d[0] == "add" and d[1] is start and isinstance(d[2], int): w = d[2]
+        else: raise IndexError(f"{self}: a column slice needs a compile-time width (j:j + w)")
+      return i, start, w
+    return i, j, None
+  def __getitem__(self, idx) -> DstBuf:
+    i, j, w = self._index(idx)
+    return self.k.load_tiles(self, i, j, 1 if w is None else w)
+  def __setitem__(self, idx, value: DstBuf):
+    i, j, w = self._index(idx)
+    self.k.store_tiles(self, i, j, value, w)
+
 @dataclass(frozen=True, slots=True)
 class L1Buf:
-  name: str; nbytes: int; depth: int = 1; grid: bool = False; at: int | None = None
+  name: str; nbytes: int; depth: int = 1; grid: bool = False; at: int | None = None; dtype: DType | None = None
   def __repr__(self) -> str: return f"l1:{self.name}" + (f"[x{self.depth}]" if self.depth > 1 else "")
 
 @dataclass(frozen=True, slots=True)
@@ -207,14 +240,21 @@ class If: cond: SVal; then_body: list = field(default_factory=list); else_body: 
 class Raw: role: Role; body: list = field(default_factory=list)   # `with k.core(role):` ops for one core, as written
 
 # Async DMA & cross-core sync (BRISC = NoC0, NCRISC = NoC1)
+class BatchTid(IntEnum):
+  READ = 1
+  WRITE = 2
+
 @dataclass(slots=True)
 class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None
 @dataclass(slots=True)
 class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False
 @dataclass(slots=True)
-class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None
+class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None; auto_route: bool = False
 @dataclass(slots=True)
 class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None; device: Scalar | None = None
+@dataclass(slots=True)
+class BroadcastReady:
+  buf: L1Buf; rect: Rect; nbytes: Scalar; after: SFlag; delivered: SFlag; epoch: Scalar; multiple: Scalar
 @dataclass(slots=True)
 class DmaPut: l1_dst: L1Buf; l1_src: L1Buf; remote: tuple[Scalar, Scalar]; nbytes: Scalar; noc: int = 0; off: Scalar = 0; dst_off: Scalar | None = None; flag: SFlag | None = None; delta: Scalar = 1; idx: Scalar = 0; device: Scalar | None = None
 @dataclass(slots=True)
@@ -230,7 +270,7 @@ class Load: dst: DstBuf | SrcReg; l1: L1Buf; off: Scalar; fmt: DType; n: int; xp
 @dataclass(slots=True)
 class Store: l1: L1Buf; off: Scalar; src: DstBuf; fmt: DType; n: int; acc: bool = False; untilize: bool = False; datums: Scalar | None = None
 @dataclass(slots=True)
-class Move: dst: DstBuf | SrcReg; src: DstBuf | SrcReg; n: int
+class Move: dst: DstBuf | SrcReg; src: DstBuf | SrcReg; n: int; face0: int = 0   # face0: first Dst face written
 
 # Matrix / FPU (TRISC1)
 @dataclass(slots=True)
@@ -265,6 +305,10 @@ class VColBcast: dst: DstBuf; src: DstBuf; col: Scalar
 class VRelativeShift: dst: DstBuf; previous: DstBuf
 @dataclass(slots=True)
 class VBcast: axis: Axis; dst: DstBuf; src: DstBuf; n: int
+@dataclass(slots=True)
+class VRowReduce: op: Reduce; dst: DstBuf; src: DstBuf; n: int   # 8-row blocks: n faces -> 1 face, row result in all 16 columns
+@dataclass(slots=True)
+class VExpand: dst: DstBuf; src: DstBuf; n: int   # 1 face -> n faces
 
 # Internal sync ops inserted mechanically by split.py (never written by users)
 @dataclass(slots=True)
@@ -282,9 +326,10 @@ class Kernel:
   """Builds one kernel: call its methods in program order (`k.l1`, `k.dma_read`, `k.load`, `k.exp`, ...), then
   `k.compile()` (`@bh.kernel` does this and launches it). Ops go into one traced stream that split.py divides across the 5 cores and
   syncs; `with k.core(role):` blocks are hand-written for one core. tile_rows < 32 lets row-local ops skip padding rows."""
-  def __init__(self, name: str = "kernel", grid: tuple[int, ...] | None = (14, 10), *, tile_rows: int = 32):
+  def __init__(self, name: str = "kernel", grid: tuple[int, ...] | None = (14, 10), *, tile_rows: int = 32, worker_count: int | None = None):
     if tile_rows not in (4, 8, 16, 32): raise ValueError("tile_rows must be 4, 8, 16 or 32")
     self.name, self.grid, self.tile_rows = name, grid, tile_rows
+    self._worker_count = worker_count
     self.params: list[Param] = []
     self.l1_bufs: list[L1Buf] = []
     self.sflags: list[SFlag] = []
@@ -300,7 +345,7 @@ class Kernel:
     self._next_l1, self._next_sf, self._next_dst = 0, 0, 0
     self._next_tid: dict[int, int] = {0: 4, 1: 4}   # TIDs 0..3 reserved for fw/sync_rd/sync_wr/mcast+atomic
     self._batch_tid: dict[int, int | None] = {0: None, 1: None}
-    self._dma_batch: dict[int, tuple[int, list[L1Buf], list[int]] | None] = {0: None, 1: None}
+    self._dma_batch: dict[int, tuple[int, list[L1Buf], list[L1Buf], list[int], list[bool]] | None] = {0: None, 1: None}
     self._core_cache: dict[str, SVal] = {}
     self._epilogue: list = []
     self._role: Role | None = None   # set inside `with k.core(...)`
@@ -384,10 +429,48 @@ class Kernel:
     """A 32-bit scalar argument (one u64 slot), read at this point of the program."""
     p = self.param(name, Space.ARG, dtypes.u32)
     d = self._new_s(name); self._emit(SArg(d, p.offset)); return d
-  def l1(self, nbytes: int, *, depth: int = 1, grid: bool = False, at: int | None = None, name: str | None = None) -> L1Buf:
+  def l1(self, nbytes: int, *, depth: int = 1, grid: bool = False, at: int | None = None, name: str | None = None, dtype: DType | None = None) -> L1Buf:
     self._open()
     if name is None: name = f"l1_{self._next_l1}"; self._next_l1 += 1
-    b = L1Buf(name, nbytes, depth, grid, at); self.l1_bufs.append(b); return b
+    b = L1Buf(name, nbytes, depth, grid, at, dtype); self.l1_bufs.append(b); return b
+  def tiles(self, dtype: DType, count: int = 1, *, depth: int = 1, grid: bool = False) -> L1Buf:
+    """Allocate count physical tiles per L1 slot, including block-format exponents."""
+    if not isinstance(count, int) or count < 1: raise ValueError("tile count must be a positive compile-time integer")
+    return self.l1(count * dtype.tile_bytes, depth=depth, grid=grid, dtype=dtype)
+
+  def read_tiles(self, src: Param, start: Scalar = 0, count: int = 1, *, dtype: DType | None = None) -> L1Buf:
+    """Stage contiguous full tiles starting at a tile index in external memory."""
+    fmt = dtype or src.fmt
+    buf = self.tiles(fmt, count)
+    self.dma_read(buf, src, buf.nbytes, ext_off=start * fmt.tile_bytes)
+    return buf
+
+  def write_tile(self, dst: Param, index: Scalar, value: DstBuf, *, dtype: DType | None = None, depth: int = 1):
+    """Pack a full tile and write it at a tile index in external memory."""
+    if value.faces != 8: raise ValueError("write_tile needs a full 32x32 tile")
+    fmt = dtype or dst.fmt
+    buf = self.tiles(fmt, depth=depth)
+    self.store(buf, value)
+    self.dma_write(dst, buf, buf.nbytes, ext_off=index * fmt.tile_bytes)
+
+  def tensor(self, name: str, dtype: DType, layout: Layout, shape: tuple[int, int], space: Space = Space.DRAM) -> Tensor:
+    """A tiled tensor argument (what a tiled Buffer becomes in a @bh.kernel)."""
+    if layout.cols != 16 or layout.rows != 8: raise NotImplementedError(f"kernels load and store T(8) tensors so far, got {layout}")
+    if dtype not in (dtypes.bf16, dtypes.fp32): raise NotImplementedError(f"tensor dtype {dtype} (bf16 / fp32 so far)")
+    return Tensor(self, self.param(name, space, dtype), layout, shape)
+  def load_tiles(self, t: Tensor, i: Scalar, j: Scalar, w: int = 1) -> DstBuf:
+    """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
+    tb = t.tile_bytes
+    buf = self.l1(w * tb, dtype=t.dtype)
+    self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
+    return self.load(buf, t.dtype, faces=w)
+  def store_tiles(self, t: Tensor, i: Scalar, j: Scalar, value: DstBuf, w: int | None = None):
+    if w is not None and w != value.faces: raise ValueError(f"storing {value.faces} tiles into a {w}-tile slice of {t}")
+    tb = t.tile_bytes
+    buf = self.l1(value.faces * tb, depth=2, dtype=t.dtype)
+    self.store(buf, value, t.dtype)
+    self.dma_write(t.param, buf, value.faces * tb, ext_off=(i * t.shape[1] + j) * tb)
+
   def sflag(self, count: int = 1, *, grid: bool = False, at: int | None = None, name: str | None = None) -> SFlag:
     self._open()
     if name is None: name = f"sf_{self._next_sf}"; self._next_sf += 1
@@ -459,6 +542,20 @@ class Kernel:
     with self._scope(if_node.else_body, if_node, barrier=True): yield   # ops may follow the If before else_
 
 
+  @property
+  def worker_count(self) -> int:
+    """Number of workers in this launch. An offline trace defaults to the p150a grid."""
+    if self._worker_count is not None: return self._worker_count
+    if self.grid is None or self.grid == (14, 10): return 138
+    return self.grid[0] if len(self.grid) == 1 else self.grid[0] * self.grid[1]
+
+  def work_items(self, total: Scalar):
+    """Iterate (local iteration, global item) assigned round-robin over this launch."""
+    rank = self.core_id if self.grid is None or len(self.grid) == 1 or self.grid[1] == 10 else self.core_x * self.grid[1] + self.core_y
+    workers = self.worker_count
+    for j in self.range((total + workers - 1 - rank) // workers):
+      yield j, rank + j * workers
+
   @contextmanager
   def for_units(self, total: Scalar, workers: int):
     """Distribute `total` work items cyclically across `workers` cores, yielding `(local_idx, global_unit)`."""
@@ -489,8 +586,9 @@ class Kernel:
                tid: Scalar | None = None):
     """Read nbytes into L1. Synchronous by default; with tid (a NoC transaction id in 4..15, may be runtime) the read is
     only issued, and dma_wait(tid) waits for every read issued with that id (grid buffers only: sync is manual)."""
-    if tid is None and self._dma_batch[noc] is not None:
-      btid, bufs, _rd_bufs, issued, _has_wr = self._dma_batch[noc]  # type: ignore[misc]
+    if isinstance(ext, Tensor): ext = ext.param
+    if tid is None and (batch := self._dma_batch[noc]) is not None:
+      btid, bufs, _rd_bufs, issued, _has_wr = batch
       tid = btid
       issued[0] += 1
       if not l1.grid and l1 not in bufs: bufs.append(l1)
@@ -498,21 +596,35 @@ class Kernel:
       raise ValueError("async dma_read (tid=) needs a grid=True L1 buffer (manual sync)")
     return self._emit(DmaRd(l1, l1_off, ext, ext_off, nbytes, stride, noc, tid))
   def dma_wait(self, tid: Scalar, *, noc: int = 0): return self._emit(DmaWait(tid, noc))
-  def dma_write(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int = 1,
+  def dma_write(self, ext: Param, l1: L1Buf, nbytes: Scalar, *, ext_off: Scalar = 0, l1_off: Scalar = 0, stride=None, noc: int | None = None,
                 tid: Scalar | None = None):
-    if tid is None and self._dma_batch[noc] is not None:
-      btid, _bufs, rd_bufs, issued, has_wr = self._dma_batch[noc]  # type: ignore[misc]
+    if isinstance(ext, Tensor): ext = ext.param
+    auto_route = noc is None and tid is None and self._dma_batch[1] is None and self._role is None
+    if noc is None: noc = 1
+    if tid is None and (batch := self._dma_batch[noc]) is not None:
+      btid, _bufs, rd_bufs, issued, has_wr = batch
       tid = btid
       issued[0] += 1
       has_wr[0] = True
       if not l1.grid and l1 not in rd_bufs: rd_bufs.append(l1)
     elif tid is not None and not l1.grid:
       raise ValueError("async dma_write (tid=) needs a grid=True L1 buffer (manual sync)")
-    return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc, tid))
+    return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc, tid, auto_route))
   def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
                 include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
                 device: Scalar | None = None):
     return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off, device))
+  def broadcast(self, buf: L1Buf, rect: Rect, nbytes: Scalar, *, sender: tuple[Scalar, Scalar], after: SFlag, epoch: Scalar = 1):
+    """Broadcast a ready grid buffer in place. Each worker supplies its group's rectangle and sender.
+    The payload fits one NoC burst. The sender waits for after >= epoch. Every participant can read the result on return.
+    For repeated broadcasts at this site, use increasing epochs and release the buffer before reuse."""
+    if not buf.grid: raise ValueError("broadcast requires a grid buffer")
+    delivered = self.sflag(grid=True)
+    multiple = (rect.x1 - rect.x0) | (rect.y1 - rect.y0)
+    with self.if_(self.core_x.eq(sender[0]) & self.core_y.eq(sender[1])):
+      self._emit(BroadcastReady(buf, rect, nbytes, after, delivered, epoch, multiple))
+    self.wait(delivered, epoch)
+
   def dma_put(self, l1_dst: L1Buf, l1_src: L1Buf, remote: tuple[Scalar, Scalar], nbytes: Scalar, flag: SFlag | None = None, *,
               delta: Scalar = 1, off: Scalar = 0, dst_off: Scalar | None = None, idx: Scalar = 0, noc: int = 0,
               device: Scalar | None = None):
@@ -545,10 +657,12 @@ class Kernel:
   @overload
   def load(self, l1: L1Buf, fmt: DType = ..., *, faces: int | None = ..., off: Scalar = ..., xpose: bool = ..., stride: Scalar = ...,
            out: SrcReg) -> SrcReg: ...
-  def load(self, l1: L1Buf, fmt: DType = dtypes.bf16, *, faces: int | None = None, off: Scalar = 0, xpose: bool = False,
+  def load(self, l1: L1Buf, fmt: DType | None = None, *, faces: int | None = None, off: Scalar = 0, xpose: bool = False,
            stride: Scalar = 0, out: DstBuf | SrcReg | None = None) -> DstBuf | SrcReg:
     """Unpack `faces` 8x16 faces from L1 into a new Dst value, or into `out` (a DstBuf, SrcReg.A or SrcReg.B)."""
+    fmt = fmt or l1.dtype or dtypes.bf16
     if out is None:
+      if faces is None and l1.dtype is not None: faces = 8
       if faces is None: raise ValueError("load() needs faces= when out= is not given")
       out = self.dst(faces)
     n = out.faces if isinstance(out, DstBuf) and faces is None else faces
@@ -556,9 +670,9 @@ class Kernel:
     if xpose and out is not SrcReg.A: raise ValueError("hardware face transpose (xpose=True) is only supported on SrcReg.A")
     self._emit(Load(out, l1, off, fmt, n, xpose, stride))
     return out
-  def store(self, l1: L1Buf, src: DstBuf, fmt: DType = dtypes.bf16, *, faces: int | None = None, off: Scalar = 0,
+  def store(self, l1: L1Buf, src: DstBuf, fmt: DType | None = None, *, faces: int | None = None, off: Scalar = 0,
             acc: bool = False, untilize: bool = False, datums: Scalar | None = None):
-    return self._emit(Store(l1, off, src, fmt, src.faces if faces is None else faces, acc, untilize, datums))
+    return self._emit(Store(l1, off, src, fmt or l1.dtype or dtypes.bf16, src.faces if faces is None else faces, acc, untilize, datums))
 
   # ---- Matrix unit (FPU) ----
   def zero(self, dst: DstBuf, faces: int | None = None): return self._emit(Zero(dst, dst.faces if faces is None else faces))
@@ -566,7 +680,7 @@ class Kernel:
                  fid: int | None = None, keep_a: bool = False, keep_b: bool = False, xpose_a: bool = False) -> DstBuf:
     if acc.faces != 8: raise ValueError(f"mvmul_tile requires 8-face (32x32) DstBuf, got {acc.faces}")
     if b is not None: self.load(b[0], b[2], off=b[1], faces=4 if self.tile_rows <= 16 and b[2] is dtypes.bf16 else 8, out=SrcReg.B)
-    if a is not None: self.load(a[0], a[2], off=a[1], faces=4, xpose=xpose_a, out=SrcReg.A)
+    if a is not None: self.load(a[0], a[2], off=a[1], faces=8, xpose=xpose_a, out=SrcReg.A)
     if fid is None:
       fmts = [x[2] for x in (a, b) if x is not None]
       fid = 1 if fmts and any(f is dtypes.bfp4 for f in fmts) else 2
@@ -578,7 +692,7 @@ class Kernel:
     return dst
   def mul_bf16_tiles(self, a: L1Buf, b: L1Buf, *, a_off: Scalar = 0, b_off: Scalar = 0) -> DstBuf:
     """Full-fidelity elementwise BF16 product in FP32 Dst, using the matrix unit."""
-    self.load(a, dtypes.bf16, faces=4, off=a_off, out=SrcReg.A)
+    self.load(a, dtypes.bf16, faces=8, off=a_off, out=SrcReg.A)
     self.load(b, dtypes.bf16, faces=8, off=b_off, out=SrcReg.B)
     return self.fpu_elw(FpuOp.MUL, self.dst(8))
 
@@ -588,7 +702,20 @@ class Kernel:
   def _unary(self, op: VecUnary, x: DstBuf, out: DstBuf | None = None) -> DstBuf:
     res = self._out(x, out); self._emit(VUnary(op, res, x, x.faces)); return res
   def _binary(self, op: VecBin, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf:
+    if isinstance(b, DstBuf) and b.faces != a.faces:   # a one-tile operand repeats across the other's tiles
+      if b.faces == 1: b = self.expand(b, a.faces)
+      elif a.faces == 1 and out is None: a = self.expand(a, b.faces)
+      else: raise ValueError(f"vector op on {a.faces}- and {b.faces}-face values")
     res = self._out(a, out); self._emit(VBin(op, res, a, b, a.faces)); return res
+  def expand(self, x: DstBuf, faces: int) -> DstBuf:
+    """Repeat a one-tile (8x16) value `faces` times."""
+    if x.faces != 1: raise ValueError(f"expand needs a one-face value, got {x.faces}")
+    res = self.dst(faces, dtype=x.fmt); self._emit(VExpand(res, x, faces)); return res
+  def row_sum(self, x: DstBuf) -> DstBuf:
+    """Per-row sum over all columns of a band of 8x16 tiles: one tile, the row's sum in every column."""
+    res = self.dst(1, dtype=x.fmt); self._emit(VRowReduce(Reduce.ADD, res, x, x.faces)); return res
+  def row_max(self, x: DstBuf) -> DstBuf:
+    res = self.dst(1, dtype=x.fmt); self._emit(VRowReduce(Reduce.MAX, res, x, x.faces)); return res
   def vimm(self, val: float | int | SVal, faces: int, *, dtype: DType = dtypes.fp32, out: DstBuf | None = None) -> DstBuf:
     res = self.dst(faces, dtype=dtype) if out is None else out
     self._emit(VImm(res, val, faces, dtype)); return res

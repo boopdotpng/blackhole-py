@@ -14,15 +14,12 @@ import numpy as np
 import tinybh as bh
 from tinybh import Axis, dtypes
 
-@bh.kernel(grid=(11, 8))                  # traced + compiled on the first call per (Buffer dtypes, keyword constants)
+@bh.kernel(grid=1)                        # traced + compiled on the first call per (Buffer dtypes, keyword constants)
 def rmsnorm(k, x, g, y, *, width: int, eps: float = 1e-6):   # positional: runtime (Buffer -> address, int -> u32)
-  lx, lg, ly = k.l1(2048, depth=2), k.l1(2048, depth=2), k.l1(2048, depth=2)
-  k.dma_read(lx, x, 2048)
-  k.dma_read(lg, g, 2048)
-  dx, dg = k.load(lx, dtypes.bf16, faces=8), k.load(lg, dtypes.bf16, faces=8)
+  lx, lg = k.read_tiles(x), k.read_tiles(g)
+  dx, dg = k.load(lx), k.load(lg)
   inv_rms = k.rsqrt(k.sum(dx * dx, Axis.COL) * (1.0 / width) + eps)
-  k.store(ly, dx * inv_rms * dg, dtypes.bf16)
-  k.dma_write(y, ly, 2048)
+  k.write_tile(y, 0, dx * inv_rms * dg)
 
 x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
 g = bh.array(np.ones((32, 32)), dtypes.bf16)
@@ -37,6 +34,19 @@ def step(x, g, y):
 
 step(x, g, y).wait()                      # 1st call captures; later calls replay with these Buffers patched in
 ```
+
+Declare a fixed worker grid with `@bh.kernel(grid=(columns, rows))`. A call can select its grid with `grid=`, and
+a bare `@bh.kernel` defaults to every worker on the target device. `for j, tile in k.work_items(total)` assigns
+tiles round-robin to the launched workers. For example, with three workers the second worker processes tiles
+1, 4, 7, … and its local iteration `j` counts from zero. `k.worker_count` is available at compile time.
+
+`k.tiles(dtype, count, depth=...)` allocates L1 in 32×32 tiles. Load and store infer the format, and a load
+reads a full tile by default. Use `k.l1(nbytes)` for byte-addressed scratch such as a token table.
+Write DMA reads and writes in program order. The compiler batches independent transfers when it can prove
+their destinations are disjoint, and inserts the completion wait before handing buffers to another core.
+Scalar copy kernels can issue reads and writes on the same core. For a ready grid buffer,
+`k.broadcast(buf, rect, nbytes, sender=(x, y), after=ready)` lets the compiler place the multicast and its
+completion signal together. Each group supplies its own rectangle and sender. The payload must fit one NoC burst.
 
 Control flow in a kernel body is plain Python. `if` / `elif` / `else`, `and` / `or` / `not`, comparisons and
 `if c: continue` on device values (`k.sld(...)`, `k.core_id`, int args, ...) compile to device branches; on Python

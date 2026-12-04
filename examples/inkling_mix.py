@@ -30,18 +30,13 @@ def mix_nstat(nb, nq, gram):
   return nv + (nv * (nv - 1) // 2 if gram else 0) + nq * nv
 
 
-def read_vectors(k, blocks, cur, lx, *, nb, b0, panels, p, pi, c, cur_dtype=dtypes.fp32, max_nv=None, batch=True):
+def read_vectors(k, blocks, cur, lx, *, nb, b0, panels, p, pi, c, cur_dtype=dtypes.fp32, max_nv=None):
   stride = (nb + 1) if max_nv is None else max_nv
   base = pi * stride * 4096
   size = TILE_BYTES[cur_dtype]
-  def _issue():
-    for j in indices(k, nb):
-      k.dma_read(lx, blocks, 4096, l1_off=base + j * 4096, ext_off=(((b0 + j) * panels + p) * DT + c) * 4096)
-    k.dma_read(lx, cur, size, l1_off=base + nb * 4096, ext_off=(p * DT + c) * size)
-  if batch:
-    with k.dma_batch(): _issue()
-  else:
-    _issue()
+  for j in indices(k, nb):
+    k.dma_read(lx, blocks, 4096, l1_off=base + j * 4096, ext_off=(((b0 + j) * panels + p) * DT + c) * 4096)
+  k.dma_read(lx, cur, size, l1_off=base + nb * 4096, ext_off=(p * DT + c) * size)
 
 
 def _vectors(k, lx, nb, pi, cur_dtype, stride):

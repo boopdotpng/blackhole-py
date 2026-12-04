@@ -45,10 +45,22 @@
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
 #define WORKER_FW_BASE   0x200
-#define WORKER_FW_END    0xA00
-#define CODE_SLOT_BASE   0xA00
+#define WORKER_FW_END    0x2000
+#define CODE_SLOT_BASE   0x2000
 #define CODE_SLOT_BYTES  0x10000
-#define CTRL_BASE        0x20A00  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#define CTRL_BASE        0x22000  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+// Kernel API (fw/kernel_noc.c): a jump table at a fixed address under 2 KiB, so a kernel in either code slot calls an
+// entry with one `jalr ra, KAPI_x(zero)`. Standard calling convention. Append new entries; never reorder.
+#define KAPI_BASE        0x210
+#define KAPI_NOC_INIT    0x210    // (niu)
+#define KAPI_DMA         0x214    // (off, &ext_u64, l1, size, tid, write, niu); tid == 0: synchronous
+#define KAPI_DMA_WAIT    0x218    // (tid, writes, niu)
+#define KAPI_ATOMIC      0x21C    // (addr, coord, delta, niu)
+#define KAPI_MCAST       0x220    // (rect, src, dst, size, val, flag, include_self, niu)
+#define KAPI_PUT         0x224    // (src, dst, size, coord, niu)
+#define KAPI_ETH_SEND    0x228    // (op, coord_or_rect, dst, size, src, flag, val, niu)
+#define KAPI_L1_COPY     0x22C    // (dst, src, nbytes, count, stride)
+#define KAPI_L1_ZERO     0x230    // (dst, nbytes, count, stride)
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif
@@ -179,6 +191,7 @@
 #define CTRL_WRITE          (1u << 1)
 #define CTRL_BRCST_PACKET   (1u << 5)
 #define CTRL_RESP_MARKED    (1u << 4)  // non-posted: receivers ack once every byte is committed
+#define CTRL_BRCST_SRC_INCLUDE (1u << 17) // a multicast also writes the sender's own tile
 #define CTRL_VC_STATIC      (1u << 7)
 
 // ---- Resident ERISC1 Packet-Bridge L1 layout ----

@@ -8,9 +8,10 @@ from .split import Layout
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
-ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, A0 = 0, 1, 2, 3, 4, 5, 6, 7, 10
+# Kernels that call the firmware (fw.KAPI_*) keep the arg block pointer in S1 and never allocate SP (the firmware's stack).
+ZERO, RA, SP, GP_L1, GP_MMIO, T0, T1, T2, S1, A0, A1, A2, A3, A4, A5, A6, A7 = 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17
 ALLOC_REGS = (1, 2, 8, 9, *range(11, 32))  # 25 allocatable GPRs (the firmware keeps nothing in registers across a kernel)
-PIN_REGS = (*range(23, 10, -1), 9, 8)      # base-register candidates: allocatable, never clobbered by a lowering (x24..x31 are NoC scratch)
+PIN_REGS = (*range(27, 10, -1), 9, 8)      # base-register candidates (x28..x31 stay free for scratch)
 
 _FENCE = int(isa.fence()) & 0xFFFFFFFF
 _INV_BRANCH = {isa.beq: isa.bne, isa.bne: isa.beq, isa.blt: isa.bge, isa.bge: isa.blt, isa.bltu: isa.bgeu, isa.bgeu: isa.bltu}
@@ -27,7 +28,8 @@ _BIN_R = {
   "lt": isa.slt,
 }
 
-def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | None = None) -> tuple[dict[int, int], dict[int, int]]:
+def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | None = None,
+                  reserved: tuple[int, ...] = ()) -> tuple[dict[int, int], dict[int, int]]:
   pos, first_def, last_use = [0], {}, {}
   clob_at: list[tuple[int, frozenset[int]]] = []
   def scan(seq: list):
@@ -104,9 +106,10 @@ def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | Non
         spill_of[sid] = len(spill_of) * 4
     return reg_of, spill_of
 
-  if (res := try_alloc(ALLOC_REGS, allow_spill=False)) is not None:
+  pool = tuple(r for r in ALLOC_REGS if r not in reserved)
+  if (res := try_alloc(pool, allow_spill=False)) is not None:
     return res
-  res = try_alloc(tuple(r for r in ALLOC_REGS if r != SP), allow_spill=True)
+  res = try_alloc(tuple(r for r in pool if r != SP), allow_spill=True)
   assert res is not None
   return res
 
@@ -124,6 +127,7 @@ class RvAsm:
     self.bases: list[tuple[int, int]] = []   # (value, reg) held in a register for the whole image: gp, tp, pins
     self.pins = pins or {}                   # value -> reg, chosen per image by choose_pins
     self.uses = uses                         # when a list: records (value, kind) of every constant request
+    self.args = A0                           # register holding the kernel's arg block (dispatch slot) pointer
     self._lid = 0
     self._last_label = -1
 
@@ -267,6 +271,12 @@ def choose_pins(info: dict) -> dict[int, int]:
 _SKIP_IF = {"eq": (isa.bne, False), "ne": (isa.beq, False), "lt": (isa.bge, False), "ge": (isa.blt, False),
             "gt": (isa.bge, True), "le": (isa.blt, True)}
 
+def _leaf_ops(ops: list):
+  for op in ops:
+    if isinstance(op, ir.Loop): yield from _leaf_ops(op.body)
+    elif isinstance(op, ir.If): yield from _leaf_ops(op.then_body); yield from _leaf_ops(op.else_body)
+    else: yield op
+
 def _use_counts(ops: list) -> dict[int, int]:
   cnt: dict[int, int] = {}
   def visit(v):
@@ -335,15 +345,22 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
               mmio_base: int | None = None,
               flow=None,
               role: ir.Role,
+              calls_fw: bool = False,
               pins: dict[int, int] | None = None,
               info: dict | None = None) -> bytes:
   """One core's image. `info` (a dict) collects every constant request and the registers left free by allocation, for
-  choose_pins; `pins` ({value: reg}) are loaded once in the prologue."""
+  choose_pins; `pins` ({value: reg}) are loaded once in the prologue. `calls_fw`: the image calls the firmware."""
   if not ops: return b""
   nonneg = _collect_nonneg(ops)
-  regs, spill = alloc_scalars(ops, clobbers)
+  reserved = (SP, S1) if calls_fw else ()
+  regs, spill = alloc_scalars(ops, clobbers, reserved)
   a = RvAsm(regs, spill=spill, uses=None if info is None else info.setdefault("uses", []))
-  if info is not None: info["free"] = [r for r in PIN_REGS if r not in set(regs.values())]
+  if calls_fw:
+    a.emit(isa.addi(rd=S1, rs1=A0, imm=0))
+    a.args = S1
+  if info is not None:
+    clobbered = set().union(*(clobbers(op) for op in _leaf_ops(ops))) if clobbers is not None else set()
+    info["free"] = [r for r in PIN_REGS if r not in set(regs.values()) | clobbered | set(reserved)]
   frame = ((len(spill) * 4) + 15) & ~15
   if frame:
     assert frame <= 2048, f"LDM spill frame ({frame} B) exceeds 2048 B"
@@ -378,7 +395,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SArg):
         rd = a.dst_reg(op.dst.id, T2)
-        a.emit(isa.lw(rd=rd, rs1=A0, imm=op.offset))
+        a.emit(isa.lw(rd=rd, rs1=a.args, imm=op.offset))
         a.commit_dst(op.dst.id, rd)
       elif isinstance(op, ir.SCore):
         rd = a.dst_reg(op.dst.id, T2)

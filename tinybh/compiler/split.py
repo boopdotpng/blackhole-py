@@ -1,16 +1,14 @@
 """Pass 1 & 2: L1/Dst layout allocation (with Dst liveness reuse), 1 -> 5 core projection, scalar DCE, and mechanical sync derivation."""
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from .. import fw
 from ..dtype import dtypes
 from . import ir
 
 FPU_OPS = (ir.Zero, ir.MatmulTile, ir.FpuElw, ir.Move)
 SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask,
-            ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift)
+            ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift, ir.VRowReduce, ir.VExpand)
 SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
-
-ETH_STAGE_BYTES = 80   # one role's cross-device staging: 64B EthHdr + 16B INCR_GET/TX_DONE return word
 
 @dataclass
 class Layout:
@@ -22,8 +20,6 @@ class Layout:
   dst_base: dict[str, int] = field(default_factory=dict)
   dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
   uses_remote_device: bool = False
-  mcast_stage: int = fw.CTRL_BASE                    # 16B-aligned staging word for ordered VC4 flag mcasts
-  eth_stage: int = fw.CTRL_BASE                      # 2 x ETH_STAGE_BYTES (one per NIU/role: 64B EthHdr + 16B return) when uses_remote_device
   ctrl_end: int = fw.CTRL_BASE                       # hot L1 control region [CTRL_BASE..ctrl_end)
   l1_end: int = fw.CTRL_BASE
 
@@ -191,11 +187,8 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, 
     addr, cursor = cursor, cursor + size
     return addr
 
-  # Place hot control words (mcast stage, optional eth stage, CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
-  lay.mcast_stage = alloc_next(16 * 8, 16, "mcast_stage")   # noc.MCAST_STAGES words, 16 B apart
+  # Place hot control words (CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
   lay.uses_remote_device = _has_remote_device(k.body if ops is None else ops)
-  if lay.uses_remote_device:
-    lay.eth_stage = alloc_next(2 * ETH_STAGE_BYTES, 16, "eth_stage")  # BRISC (NoC0) and NCRISC (NoC1) each get one
   for b in k.l1_bufs:
     if cb_prod_role is None or b.name in cb_prod_role:
       n_cons = max(1, len(lay.cb_cons_roles.get(b.name, ())))
@@ -242,9 +235,14 @@ def _lower_ops(ops: list) -> list:
       elif isinstance(op, ir.If): out.append(ir.If(op.cond, rewrite(op.then_body), rewrite(op.else_body)))
       elif isinstance(op, ir.Zero) and op.dst.name in sfpu_first: out.append(ir.VImm(op.dst, 0.0, op.n, op.dst.fmt))
       elif isinstance(op, ir.Load) and isinstance(op.dst, ir.DstBuf) and op.fmt not in (dtypes.fp32, dtypes.i32, dtypes.u32):
-        if op.n % 2 != 0 or op.n > 8: raise ValueError(f"bf16/bfp Load->Dst requires even n <= 8 (8x16 faces), got {op.n}")
-        out.append(ir.Load(ir.SrcReg.A, op.l1, op.off, op.fmt, op.n // 2, op.xpose, op.stride))
-        out.append(ir.Move(op.dst, ir.SrcReg.A, op.n))
+        # 16-bit and block formats reach Dst through SrcA (one bank holds 8 faces), then MOVA2D.
+        if op.fmt in (dtypes.bfp8, dtypes.bfp4) and op.n % 2: raise ValueError(f"block-format Load->Dst needs whole 16x16 faces, got {op.n} 8x16 faces")
+        face_bytes = 128 * op.fmt.itemsize if op.fmt not in (dtypes.bfp8, dtypes.bfp4) else None
+        if op.n > 8 and face_bytes is None: raise ValueError("block-format Load->Dst of more than 8 faces")
+        for f0 in range(0, op.n, 8):
+          n = min(8, op.n - f0)
+          out.append(ir.Load(ir.SrcReg.A, op.l1, op.off + f0 * (face_bytes or 0), op.fmt, n, op.xpose, op.stride))
+          out.append(ir.Move(op.dst, ir.SrcReg.A, n, f0))
       else: out.append(op)
     return out
   return rewrite(ops)
@@ -253,7 +251,7 @@ def _dst_reads(op) -> list[ir.DstBuf]:
   if isinstance(op, ir.VUnary): return [op.src]
   if isinstance(op, ir.VBin): return [op.a] + ([op.b] if isinstance(op.b, ir.DstBuf) else [])
   if isinstance(op, ir.VSel): return [x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)]
-  if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VColBcast, ir.VBcast)): return [op.src]
+  if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VColBcast, ir.VBcast, ir.VRowReduce, ir.VExpand)): return [op.src]
   if isinstance(op, ir.VRelativeShift): return [op.dst, op.previous]
   if isinstance(op, ir.VColInsert): return [op.dst, op.src]
   if isinstance(op, ir.VColMask): return [op.dst]
@@ -549,9 +547,235 @@ def _flatten_raw(seq: list) -> list:
     else: out.append(op)
   return out
 
+# ---- Multicast overlap check ----
+# Two cores multicasting at once on the same NoC to overlapping rectangles can deadlock the NoC. For every core of the
+# launch grid this evaluates each dma_mcast's guard and rectangle (core_x / core_y / core_id, constants, and the
+# iterations of short loops with constant bounds) and rejects two different cores that certainly multicast to
+# overlapping rectangles with no wait between them: a wait, on the issuing role, that every core runs. A multicast
+# whose guard or rectangle depends on runtime values (args, L1 loads) can't be checked here.
+
+_MCAST_UNROLL = 16   # loops up to this many iterations are evaluated per iteration; longer ones as "any iteration"
+_SBIN_EVAL = {
+  "add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
+  "div": lambda a, b: a // b if b else None, "rem": lambda a, b: a % b if b else None,
+  "and": lambda a, b: a & b, "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b,
+  "shl": lambda a, b: a << b if 0 <= b < 32 else None, "shr": lambda a, b: a >> b if 0 <= b < 32 else None,
+  "eq": lambda a, b: int(a == b), "ne": lambda a, b: int(a != b), "lt": lambda a, b: int(a < b),
+  "le": lambda a, b: int(a <= b), "gt": lambda a, b: int(a > b), "ge": lambda a, b: int(a >= b),
+}
+
+def _grid_cores(grid: tuple[int, ...] | None) -> list[tuple[int, int]]:
+  """Logical (x, y) of each launched worker, column-major as Device.launch_grid / grid_workers lay them out."""
+  gx, gy, n = (14, 10, 138) if grid is None else (14, 10, grid[0]) if len(grid) == 1 else (grid[0], grid[1], grid[0] * grid[1])
+  return [(x, y) for x in range(gx) for y in range(gy)][:n]
+
+def _mcast_trace(ops: list, x: int, y: int) -> list[tuple]:
+  """One core's run of `ops` as ("send", noc, key, rect | None, certain, op) and ("wait", role, key, certain) events.
+  key = (op identity, loop iterations; None for an iteration not evaluated)."""
+  env: dict[int, int | None] = {}
+  events: list[tuple] = []
+  def ev(v) -> int | None: return v if isinstance(v, int) else env.get(v.id) if isinstance(v, ir.SVal) else None
+  def mutated(seq: list) -> set[int]: return {op.dst.id for op in _deep(seq) if isinstance(op, ir.SMov)}
+  def walk(seq: list, certain: bool, iters: tuple):
+    for op in seq:
+      if isinstance(op, ir.SImm): env[op.dst.id] = op.val
+      elif isinstance(op, ir.SMov): env[op.dst.id] = ev(op.val)
+      elif isinstance(op, ir.SCore): env[op.dst.id] = {"x": x, "y": y, "id": x * 10 + y}.get(op.field)
+      elif isinstance(op, (ir.SArg, ir.SLd)): env[op.dst.id] = None
+      elif isinstance(op, ir.SBin):
+        a, b = ev(op.a), ev(op.b)
+        env[op.dst.id] = None if a is None or b is None else _SBIN_EVAL[op.op](a, b)
+      elif isinstance(op, ir.Loop):
+        s, e = ev(op.start), ev(op.end)
+        trips = range(s, e, op.step) if s is not None and e is not None else None
+        if trips is not None and len(trips) == 0: continue
+        if trips is not None and len(trips) <= _MCAST_UNROLL and any(isinstance(o, ir.DmaMcast) for o in _deep(op.body)):
+          for v in trips:
+            env[op.iv.id] = v
+            walk(op.body, certain, (*iters, v))
+        else:
+          kill = mutated(op.body)
+          for sid in kill: env[sid] = None
+          env[op.iv.id] = None
+          walk(op.body, certain and trips is not None, (*iters, None))
+          for sid in kill: env[sid] = None
+      elif isinstance(op, ir.If):
+        if (c := ev(op.cond)) is not None: walk(op.then_body if c else op.else_body, certain, iters); continue
+        before = dict(env)
+        walk(op.then_body, False, iters)
+        then_env = dict(env); env.clear(); env.update(before)
+        walk(op.else_body, False, iters)
+        for sid in set(env) | set(then_env):
+          if env.get(sid) != then_env.get(sid): env[sid] = None
+      elif isinstance(op, ir.Raw): walk(op.body, certain, iters)
+      elif isinstance(op, ir.Wait): events.append(("wait", op.role, (id(op), iters), certain))
+      elif isinstance(op, ir.DmaMcast) and op.device is None:
+        r = tuple(ev(v) for v in (op.rect.x0, op.rect.y0, op.rect.x1, op.rect.y1))
+        events.append(("send", op.noc, (id(op), iters), None if None in r else r, certain, op))
+  walk(ops, True, ())
+  return events
+
+def check_mcast_overlap(k: ir.Kernel, ops: list | None = None) -> None:
+  ops = k.body if ops is None else ops
+  if not any(isinstance(op, ir.DmaMcast) and op.device is None for op in _deep(ops)): return
+  traces = {c: _mcast_trace(ops, *c) for c in _grid_cores(k.grid)[:k.worker_count]}
+  for noc, role in ((0, "brisc"), (1, "ncrisc")):
+    # A wait splits the multicasts before it from those after it only if every core certainly runs it.
+    def bounds(ev: list) -> set:
+      return {e[2] for e in ev if e[0] == "wait" and e[1] in (None, role) and e[3] and None not in e[2][1]}
+    common = set.intersection(*(bounds(ev) for ev in traces.values()))
+    sends: dict[int, dict[tuple, ir.DmaMcast]] = {}   # epoch -> {(core, rect): op}
+    for core, ev in traces.items():
+      epoch = 0
+      for e in ev:
+        if e[0] == "wait" and e[2] in common: epoch += 1
+        elif e[0] == "send" and e[1] == noc and e[3] is not None and e[4]:
+          sends.setdefault(epoch, {}).setdefault((core, e[3]), e[5])
+    for group in sends.values():
+      items = list(group.items())
+      for i, ((ca, (ax0, ay0, ax1, ay1)), op_a) in enumerate(items):
+        for (cb, (bx0, by0, bx1, by1)), op_b in items[i + 1:]:
+          if ca != cb and ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1:
+            raise ValueError(
+              f"{k.name}: cores {ca} and {cb} can multicast at once on NoC{noc} to overlapping rectangles "
+              f"({ax0},{ay0})..({ax1},{ay1}) and ({bx0},{by0})..({bx1},{by1}) ({op_a.flag.name} / {op_b.flag.name}), "
+              f"which can deadlock the NoC: make the rectangles disjoint, or put a wait every core runs (on {role} or "
+              "all roles) between the two multicasts")
+
+def _route_copies(ops: list) -> list:
+  """For a scalar copy kernel, keep synchronous writes on the reader's core. This eliminates
+  the producer/consumer handshake and preserves program order when external buffers alias."""
+  reads = set()
+  writes = []
+  for op in _deep(ops):
+    if isinstance(op, ir.DmaRd) and op.tid is None and op.l1.depth == 1: reads.add(op.noc)
+    elif isinstance(op, ir.DmaWr) and op.auto_route and op.l1.depth == 1: writes.append(op)
+    elif not isinstance(op, SCALAR_DEFS + (ir.SSt, ir.L1Copy)): return ops
+  if not writes or len(reads) != 1 or any(_deep_raw(ops)): return ops
+  noc = next(iter(reads))
+  role = "brisc" if noc == 0 else "ncrisc"
+  if any(isinstance(op, (ir.SSt, ir.L1Copy)) and op.role != role for op in _deep(ops)): return ops
+  def place(seq):
+    out = []
+    for op in seq:
+      if isinstance(op, ir.DmaWr): op = replace(op, noc=noc)
+      elif isinstance(op, ir.Loop): op = replace(op, body=place(op.body))
+      elif isinstance(op, ir.If): op = replace(op, then_body=place(op.then_body), else_body=place(op.else_body))
+      out.append(op)
+    return out
+  return place(ops)
+
+def _route_broadcasts(ops: list) -> list:
+  """Place each ready-buffer multicast and its publication on one issuer. Prefer a fabric
+  with fewer potentially overlapping multicast sites. The overlap check validates the placed program."""
+  if not any(isinstance(op, ir.BroadcastReady) for op in _deep(ops)): return ops
+  rects = [[], []]
+  for op in _deep(ops):
+    if isinstance(op, ir.DmaMcast) and op.device is None: rects[op.noc].append(op.rect)
+
+  def overlaps(a, b):
+    for hi, lo in ((a.x1, b.x0), (b.x1, a.x0), (a.y1, b.y0), (b.y1, a.y0)):
+      if isinstance(hi, int) and isinstance(lo, int) and hi < lo: return False
+    return True
+
+  def route(seq):
+    out = []
+    for op in seq:
+      if isinstance(op, ir.BroadcastReady):
+        noc = min((0, 1), key=lambda i: sum(overlaps(op.rect, r) for r in rects[i]))
+        role = "brisc" if noc == 0 else "ncrisc"
+        out.append(ir.Wait(op.after, 0, ir.WaitMode.GE, op.epoch, role))
+        send = ir.DmaMcast(op.buf, op.buf, op.rect, op.nbytes, op.delivered, op.epoch, noc=noc, include_self=False)
+        if isinstance(op.multiple, ir.SVal): out.append(ir.If(op.multiple, [send]))
+        elif op.multiple: out.append(send)
+        out.append(ir.SyncSet(op.delivered, 0, op.epoch, role=role))
+        rects[noc].append(op.rect)
+      elif isinstance(op, ir.Loop): out.append(replace(op, body=route(op.body)))
+      elif isinstance(op, ir.Raw):
+        if any(isinstance(x, ir.BroadcastReady) for x in _deep(op.body)): raise ValueError("broadcast requires traced control flow")
+        out.append(op)
+      elif isinstance(op, ir.If): out.append(replace(op, then_body=route(op.then_body), else_body=route(op.else_body)))
+      else: out.append(op)
+    return out
+  return route(ops)
+
+def _batch_dma(ops: list) -> list:
+  """Share a wait across independent transfers. A wait participates in normal buffer handoff analysis."""
+  arithmetic = (ir.SArg, ir.SCore, ir.SBin, ir.SImm)
+  def streaming_transfer(loop):
+    # A simple transfer loop can wait once after all iterations if its destination advances
+    # by at least a transfer each time. Scalar values defined outside the loop are invariant here.
+    transfers = [op for op in loop.body if not isinstance(op, arithmetic)]
+    if len(transfers) != 1: return None
+    dma = transfers[0]
+    if not isinstance(dma, (ir.DmaRd, ir.DmaWr)) or dma.tid is not None: return None
+    off = dma.l1_off if isinstance(dma, ir.DmaRd) else dma.ext_off
+    if not isinstance(dma.nbytes, int) or not isinstance(off, ir.SVal): return None
+    slopes = {loop.iv.id: 1}
+    def slope(v): return slopes.get(v.id, 0) if isinstance(v, ir.SVal) else 0
+    for op in loop.body:
+      if not isinstance(op, ir.SBin): continue
+      a, b = slope(op.a), slope(op.b)
+      if a is None or b is None: value = None
+      elif op.op == "add": value = a + b
+      elif op.op == "sub": value = a - b
+      elif op.op == "mul" and isinstance(op.b, int): value = a * op.b
+      elif op.op == "mul" and isinstance(op.a, int): value = b * op.a
+      else: value = None if a or b else 0
+      slopes[op.dst.id] = value
+    stride = slope(off)
+    return dma if stride is not None and abs(stride * loop.step) >= dma.nbytes else None
+
+  def disjoint(a, b):
+    if type(a) is not type(b) or a.noc != b.noc: return False
+    if isinstance(a, ir.DmaRd):
+      if a.l1 != b.l1: return a.l1.at is None and b.l1.at is None
+      x, y = a.l1_off, b.l1_off
+    else:
+      if a.ext != b.ext: return False  # two launch arguments may refer to overlapping buffer views
+      x, y = a.ext_off, b.ext_off
+    return all(isinstance(v, int) for v in (x, y, a.nbytes, b.nbytes)) and (x + a.nbytes <= y or y + b.nbytes <= x)
+
+  def batch_tid(op): return ir.BatchTid.READ if isinstance(op, ir.DmaRd) else ir.BatchTid.WRITE
+
+  def wait(transfers, tid):
+    write = isinstance(transfers[0], ir.DmaWr)
+    bufs = tuple(dict.fromkeys(op.l1 for op in transfers if not op.l1.grid))
+    return ir.DmaWait(tid, transfers[0].noc, () if write else bufs, bufs if write else (), write)
+
+  def visit(seq):
+    out, pending = [], []
+    def flush():
+      if len(pending) > 1:
+        transfers = [out[i] for i in pending]
+        tid = batch_tid(transfers[0])
+        for i in pending: out[i] = replace(out[i], tid=tid)
+        out.append(wait(transfers, tid))
+      pending.clear()
+    for op in seq:
+      if isinstance(op, (ir.DmaRd, ir.DmaWr)) and op.tid is None:
+        if any(not disjoint(out[i], op) for i in pending): flush()
+        pending.append(len(out))
+      elif not isinstance(op, arithmetic):
+        flush()
+        if isinstance(op, ir.Loop):
+          if (dma := streaming_transfer(op)) is not None:
+            tid = batch_tid(dma)
+            out.append(replace(op, body=[replace(x, tid=tid) if x is dma else x for x in op.body]))
+            out.append(wait([dma], tid))
+            continue
+          op = replace(op, body=visit(op.body))
+        elif isinstance(op, ir.If): op = replace(op, then_body=visit(op.then_body), else_body=visit(op.else_body))
+      out.append(op)
+    flush()
+    return out
+  return visit(ops)
+
 def split_kernel(k: ir.Kernel) -> SplitProgram:
   _check_raw(k.body)
-  ops = _lower_ops(k.body)
+  ops = _route_broadcasts(_route_copies(k.body))
+  check_mcast_overlap(k, ops)
+  ops = _batch_dma(_lower_ops(ops))
   ops, cb_prod_role, cb_cons_roles = _insert_l1_sync(k, ops)
   # cb() calls written in `core` blocks
   man_cons: dict[str, set[ir.Role]] = {}
@@ -866,7 +1090,7 @@ def verify_split(sp: SplitProgram) -> None:
         if op.kind == "post": posts[op.sem] = posts.get(op.sem, 0) + 1
         elif op.kind == "get": gets[op.sem] = gets.get(op.sem, 0) + 1
       elif isinstance(op, (ir.DmaRd, ir.DmaWr)) and isinstance(op.tid, int):
-        if not 4 <= op.tid <= 15:
+        if not isinstance(op.tid, ir.BatchTid) and not 4 <= op.tid <= 15:
           raise ValueError(f"async dma tid={op.tid} must be in 4..15 (0..3 reserved)")
       elif isinstance(op, ir.Wait):
         if role in ("brisc", "ncrisc"): waited_flags.add(op.flag.name)

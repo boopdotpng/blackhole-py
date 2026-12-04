@@ -487,6 +487,47 @@ class SfpuEmitter:
     start_tmpl = 4 if has_sval else (2 if self.exp_cfg_ready else 0)
     _emit_footprint_loop(a, w, n_faces, start_tmpl=start_tmpl, rows=self.rows, known=self._known())
 
+  def _emit_words(self, a: RvAsm, w: list[int]):
+    """One straight-line SFPU block at absolute Dst rows (RWC zeroed), drained before the next math op."""
+    a.tt(isa.SETRWC(mask=0xF))
+    for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+
+  def emit_row_reduce(self, a: RvAsm, op: ir.VRowReduce):
+    """n 8x16 faces -> one face holding each row's sum (or max) over all n*16 columns, in every column.
+    SFPLOAD at row g (+2) takes the even (odd) columns of rows g..g+3 as 4 rows x 8 lanes."""
+    _clobber(self._known())
+    self._consume(op.src)
+    srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+    def combine(d: int, r: int, out: list[int]):
+      if op.op is ir.Reduce.ADD: out.append(int(isa.SFPADD(a=L_ONE, b=d, c=r, dest=d)))
+      else: out.append(int(isa.SFPSWAP(src=d, dest=r, mode=1)))
+    ld = lambda r, row: int(isa.SFPLOAD(lreg=r, format=isa.SfpuFormat.FP32, addr=row))
+    w: list[int] = []
+    for g in (0, 4):
+      w += [ld(L0, srow + g), ld(L1, srow + g + 2)]
+      for f in range(1, op.n):
+        w.append(ld(L2, srow + 8 * f + g)); combine(L0, L2, w)
+        w.append(ld(L3, srow + 8 * f + g + 2)); combine(L1, L3, w)
+      combine(L0, L1, w)
+      for shift in (4, 2, 1):   # across the 8 lanes of each row
+        w.append(int(isa.SFPSHFT2(src=L0, dest=L1, mode=3)))
+        for _ in range(1, shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
+        combine(L0, L1, w)
+      w += [int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + g)),
+            int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + g + 2))]
+    self._emit_words(a, w)
+
+  def emit_expand(self, a: RvAsm, op: ir.VExpand):
+    _clobber(self._known())
+    self._consume(op.src)
+    srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
+    w: list[int] = []
+    for g in (0, 2, 4, 6):
+      w.append(int(isa.SFPLOAD(lreg=L0, format=isa.SfpuFormat.FP32, addr=srow + g)))
+      w += [int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + 8 * f + g)) for f in range(op.n)]
+    self._emit_words(a, w)
+
   def emit_tile_reduce(self, a: RvAsm, op: ir.VTileReduce, product: tuple[ir.DstBuf, ir.DstBuf] | None = None):
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8

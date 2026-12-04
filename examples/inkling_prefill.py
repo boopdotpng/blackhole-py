@@ -47,11 +47,11 @@ def rel_proj_tiles(rp: np.ndarray) -> np.ndarray:
 # ---- 1. Multi-panel Block Mix / Message Gate / RMSNorm (72 workers, weights loaded ONCE for all P panels) ----
 
 @bh.kernel
-def k_copy_p(k, src, dst, *, panels: int, ntiles: int, workers: int):
+def k_copy_p(k, src, dst, *, panels: int, ntiles: int):
   buf = k.l1(4096, depth=2)
-  with k.for_units(panels * ntiles, workers) as (_, u):
+  for _, u in k.work_items(panels * ntiles):
     k.dma_read(buf, src, 4096, ext_off=u * 4096)
-    k.dma_write(dst, buf, 4096, ext_off=u * 4096, noc=0)
+    k.dma_write(dst, buf, 4096, ext_off=u * 4096)
 
 
 @bh.func
@@ -67,10 +67,10 @@ def _blk_fence_end(k, sf, blk):
     k.sync_set(sf, blk + 1, role="trisc2")
 
 
-@bh.kernel
+@bh.kernel(grid=(8, 9))
 def k_mix_p(k, blocks, cur, queries, gamma, out, normed, nb, b0, nq, q0, flags, *, panels: int, pair_queries: bool = False):
   """Multi-panel Block Mix / RMSNorm on 8x9=72 workers: batches PB=min(8,P) panels into ONE all_reduce_sum!"""
-  gx, gy = 8, 9
+  gx, gy = k.grid
   pb = min(8, panels)
   assert panels % pb == 0
   n_blks = panels // pb
@@ -81,37 +81,34 @@ def k_mix_p(k, blocks, cur, queries, gamma, out, normed, nb, b0, nq, q0, flags, 
   gamma_per_q = (flags & MIX_GAMMA_PER_Q).ne(0)
 
   lx = k.l1(pb * MAX_NV * 4096)
-  lq = k.l1(MAX_MIX_Q * 4096)
-  lg = k.l1(3 * 4096)
-  lst = k.l1(pb * 4096, grid=True)
-  lo = k.l1(4096, depth=2)
-  ln = k.l1(2048, depth=2)
+  lq = k.tiles(dtypes.fp32, MAX_MIX_Q)
+  lg = k.tiles(dtypes.fp32, 3)
+  lst = k.tiles(dtypes.fp32, pb, grid=True)
+  lo = k.tiles(dtypes.fp32, depth=2)
+  ln = k.tiles(dtypes.bf16, depth=2)
   sf_blk = k.sflag(grid=True)
 
   c = k.core_x * gy + k.core_y
-  with k.dma_batch():
-    for q in k.range(0, nq):
-      k.dma_read(lq, queries, 4096, l1_off=q * 4096, ext_off=((q0 + q) * DT + c) * 4096)
-    if has_gamma:
-      ng = 1 + (nq - 1) * (gamma_per_q & nq.gt(1))
-      for q in k.range(0, ng):
-        k.dma_read(lg, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
+  for q in k.range(0, nq):
+    k.dma_read(lq, queries, 4096, l1_off=q * 4096, ext_off=((q0 + q) * DT + c) * 4096)
+  if has_gamma:
+    ng = 1 + (nq - 1) * (gamma_per_q & nq.gt(1))
+    for q in k.range(0, ng):
+      k.dma_read(lg, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
 
   def do_blk(blk):
     p0 = blk * pb
     ep = 1 if n_blks == 1 else (blk + 1)
     _blk_fence_begin(k, sf_blk, blk)
     if nq == 0:
-      with k.dma_batch():
-        for pi in k.range(0, pb):
-          k.dma_read(lx, cur, 4096, l1_off=pi * MAX_NV * 4096, ext_off=((p0 + pi) * DT + c) * 4096)
+      for pi in k.range(0, pb):
+        k.dma_read(lx, cur, 4096, l1_off=pi * MAX_NV * 4096, ext_off=((p0 + pi) * DT + c) * 4096)
       for pi in k.range(0, pb):
         x0 = k.load(lx, dtypes.fp32, faces=8, off=pi * MAX_NV * 4096)
         k.store(lst, k.tile_sum(x0 * x0), dtypes.fp32, off=pi * 4096)
     else:
-      with k.dma_batch():
-        for pi in k.range(0, pb):
-          _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=panels, p=p0 + pi, pi=pi, c=c, max_nv=MAX_NV, batch=False)
+      for pi in k.range(0, pb):
+        _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=panels, p=p0 + pi, pi=pi, c=c, max_nv=MAX_NV)
       for pi in k.range(0, pb):
         _ink.mix_ops.mix_stats(k, lx, lq, lst, nb=1 if pair_queries else nb, nq=nq, pi=pi, max_nv=MAX_NV, pair_queries=pair_queries)
     collectives.all_reduce_sum(k, lst, pb, gx=gx, gy=gy, epoch=ep)
@@ -150,10 +147,10 @@ def k_mix_p(k, blocks, cur, queries, gamma, out, normed, nb, b0, nq, q0, flags, 
       do_blk(blk)
 
 
-@bh.kernel
+@bh.kernel(grid=(8, 9))
 def k_attn_mix_gate_p(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed, nb, b0, nq, mi0, *, panels: int):
   """Multi-panel loop-pass attention mix + 3 message gates + 3 RMSNorms: batches PB=4 panels per all_reduce_sum!"""
-  gx, gy = 8, 9
+  gx, gy = k.grid
   pb = min(8, panels)
   assert panels % pb == 0
   n_blks = panels // pb
@@ -161,34 +158,32 @@ def k_attn_mix_gate_p(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed
   c = k.core_x * gy + k.core_y
   multi_q = nq.gt(1)
   lx, lq = k.l1(pb * MAX_NV * 4096), k.l1(3 * 4096)
-  lst = k.l1(pb * 4096, grid=True)
-  lo_h, lhr = k.l1(pb * 3 * 4096), k.l1(3 * 2048)
-  lm, lmr, lwg = k.l1(pb * 3 * 4096), k.l1(pb * 3 * 2048), k.l1(3 * 8 * 2048)
-  lg_f32, lg_b16 = k.l1(pb * 6 * 4096, grid=True), k.l1(6 * 2048)
-  lgated, lst_rms = k.l1(pb * 3 * 4096), k.l1(pb * 4096, grid=True)
-  lgamma = k.l1(3 * 4096)
-  ln = k.l1(2048, depth=2)
+  lst = k.tiles(dtypes.fp32, pb, grid=True)
+  lo_h, lhr = k.tiles(dtypes.fp32, pb * 3), k.tiles(dtypes.bf16, 3)
+  lm, lmr, lwg = k.tiles(dtypes.fp32, pb * 3), k.tiles(dtypes.bf16, pb * 3), k.tiles(dtypes.bf16, 3 * 8)
+  lg_f32, lg_b16 = k.tiles(dtypes.fp32, pb * 6, grid=True), k.tiles(dtypes.bf16, 6)
+  lgated, lst_rms = k.tiles(dtypes.fp32, pb * 3), k.tiles(dtypes.fp32, pb, grid=True)
+  lgamma = k.tiles(dtypes.fp32, 3)
+  ln = k.tiles(dtypes.bf16, depth=2)
   sf_blk = k.sflag(grid=True)
 
-  with k.dma_batch():
-    for q in k.range(0, nq):
-      k.dma_read(lq, queries, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
-    for g_i in k.range(0, 3):
-      k.dma_read(lwg, gate_w, 8 * 2048, l1_off=g_i * 8 * 2048, ext_off=(g_i * DT + c) * 8 * 2048)
-    for q in k.range(0, 1 + 2 * multi_q):
-      k.dma_read(lgamma, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
+  for q in k.range(0, nq):
+    k.dma_read(lq, queries, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
+  for g_i in k.range(0, 3):
+    k.dma_read(lwg, gate_w, 8 * 2048, l1_off=g_i * 8 * 2048, ext_off=(g_i * DT + c) * 8 * 2048)
+  for q in k.range(0, 1 + 2 * multi_q):
+    k.dma_read(lgamma, gamma, 4096, l1_off=q * 4096, ext_off=(q * DT + c) * 4096)
 
   for blk in k.range(0, n_blks):
     p0 = blk * pb
     ep = blk + 1
     _blk_fence_begin(k, sf_blk, blk)
-    with k.dma_batch():
-      for pi in k.range(0, pb):
-        p = p0 + pi
-        _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=panels, p=p, pi=pi, c=c, max_nv=MAX_NV, batch=False)
-        for g_i in k.range(0, 3):
-          k.dma_read(lm, msgs, 4096, l1_off=(pi * 3 + g_i) * 4096, ext_off=(((mi0 + g_i) * panels + p) * DT + c) * 4096)
-          k.dma_read(lmr, msgn, 2048, l1_off=(pi * 3 + g_i) * 2048, ext_off=(((mi0 + g_i) * panels + p) * DT + c) * 2048)
+    for pi in k.range(0, pb):
+      p = p0 + pi
+      _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=b0, panels=panels, p=p, pi=pi, c=c, max_nv=MAX_NV)
+      for g_i in k.range(0, 3):
+        k.dma_read(lm, msgs, 4096, l1_off=(pi * 3 + g_i) * 4096, ext_off=(((mi0 + g_i) * panels + p) * DT + c) * 4096)
+        k.dma_read(lmr, msgn, 2048, l1_off=(pi * 3 + g_i) * 2048, ext_off=(((mi0 + g_i) * panels + p) * DT + c) * 2048)
     for pi in k.range(0, pb):
       _ink.mix_ops.mix_stats(k, lx, lq, lst, nb=nb, nq=nq, pi=pi, max_nv=MAX_NV)
     collectives.all_reduce_sum(k, lst, pb, gx=gx, gy=gy, epoch=ep)
@@ -233,10 +228,10 @@ def k_attn_mix_gate_p(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, normed
     _blk_fence_end(k, sf_blk, blk)
 
 
-@bh.kernel
+@bh.kernel(grid=(8, 9))
 def k_mlp_mix_router_p(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, router_w, normed, rlog_out, nb, has_gate, mi, *, panels: int):
   """Multi-panel MLP mix (+ optional gate) + RMSNorm + router logits [P, 4, 1024]: batches PB=8 panels per all_reduce!"""
-  gx, gy = 8, 9
+  gx, gy = k.grid
   pb = min(8, panels)
   assert panels % pb == 0
   n_blks = panels // pb
@@ -244,33 +239,31 @@ def k_mlp_mix_router_p(k, blocks, cur, queries, gamma, msgs, msgn, gate_w, route
   inv_d = 1.0 / D
   c = k.core_x * gy + k.core_y
   lx, lq = k.l1(pb * MAX_NV * 4096), k.l1(4096)
-  lst = k.l1(pb * 4096, grid=True)
-  lo_h, lhr = k.l1(pb * 4096), k.l1(2048)
-  lgamma, lhm, lwr = k.l1(4096), k.l1(pb * 2048), k.l1(et * 2048)
+  lst = k.tiles(dtypes.fp32, pb, grid=True)
+  lo_h, lhr = k.tiles(dtypes.fp32, pb), k.tiles(dtypes.bf16)
+  lgamma, lhm, lwr = k.tiles(dtypes.fp32), k.tiles(dtypes.bf16, pb), k.tiles(dtypes.bf16, et)
   sf_blk, sf_rlog = k.sflag(grid=True), k.sflag(grid=True)
-  lrlog = k.l1(pb * et * 4096, grid=True)
-  lm, lmr, lwg = k.l1(pb * 4096), k.l1(pb * 2048), k.l1(8 * 2048)
-  lg_f32, lg_b16 = k.l1(pb * 2 * 4096, grid=True), k.l1(2 * 2048)
-  lgated, lst_rms = k.l1(pb * 4096), k.l1(pb * 4096, grid=True)
+  lrlog = k.tiles(dtypes.fp32, pb * et, grid=True)
+  lm, lmr, lwg = k.tiles(dtypes.fp32, pb), k.tiles(dtypes.bf16, pb), k.tiles(dtypes.bf16, 8)
+  lg_f32, lg_b16 = k.tiles(dtypes.fp32, pb * 2, grid=True), k.tiles(dtypes.bf16, 2)
+  lgated, lst_rms = k.tiles(dtypes.fp32, pb), k.tiles(dtypes.fp32, pb, grid=True)
 
-  with k.dma_batch():
-    k.dma_read(lq, queries, 4096, ext_off=c * 4096)
-    k.dma_read(lgamma, gamma, 4096, ext_off=c * 4096)
-    k.dma_read(lwr, router_w, et * 2048, ext_off=c * et * 2048)
-    if has_gate:
-      k.dma_read(lwg, gate_w, 8 * 2048, ext_off=c * 8 * 2048)
+  k.dma_read(lq, queries, 4096, ext_off=c * 4096)
+  k.dma_read(lgamma, gamma, 4096, ext_off=c * 4096)
+  k.dma_read(lwr, router_w, et * 2048, ext_off=c * et * 2048)
+  if has_gate:
+    k.dma_read(lwg, gate_w, 8 * 2048, ext_off=c * 8 * 2048)
 
   def do_blk(blk):
     p0 = blk * pb
     ep = 1 if n_blks == 1 else (blk + 1)
     _blk_fence_begin(k, sf_blk, blk)
-    with k.dma_batch():
-      for pi in k.range(0, pb):
-        p = p0 + pi
-        _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=0, panels=panels, p=p, pi=pi, c=c, max_nv=MAX_NV, batch=False)
-        if has_gate:
-          k.dma_read(lm, msgs, 4096, l1_off=pi * 4096, ext_off=((mi * panels + p) * DT + c) * 4096)
-          k.dma_read(lmr, msgn, 2048, l1_off=pi * 2048, ext_off=((mi * panels + p) * DT + c) * 2048)
+    for pi in k.range(0, pb):
+      p = p0 + pi
+      _ink.mix_ops.read_vectors(k, blocks, cur, lx, nb=nb, b0=0, panels=panels, p=p, pi=pi, c=c, max_nv=MAX_NV)
+      if has_gate:
+        k.dma_read(lm, msgs, 4096, l1_off=pi * 4096, ext_off=((mi * panels + p) * DT + c) * 4096)
+        k.dma_read(lmr, msgn, 2048, l1_off=pi * 2048, ext_off=((mi * panels + p) * DT + c) * 2048)
     for pi in k.range(0, pb):
       _ink.mix_ops.mix_stats(k, lx, lq, lst, nb=nb, nq=1, pi=pi, max_nv=MAX_NV)
     collectives.all_reduce_sum(k, lst, pb, gx=gx, gy=gy, epoch=ep)
@@ -421,18 +414,21 @@ def _projection_input(k, x, *, kt, group, groups, pb, blocks, workers, units=1, 
 
 @bh.func
 def _project_group(k, acc, wring, aring, step, group, tb, w_dtype, fid):
-  with wring.step(step) as woff, aring.step(step) as aoff:
-    for gi in k.range(0, group):
-      for pi, panel in enumerate(acc):
-        k.mvmul_tile(panel, a=(wring.buf, woff + gi * tb, w_dtype) if pi == 0 else None,
-                      b=(aring.buf, aoff + (pi * group + gi) * 2048, dtypes.bf16),
-                      fid=fid, keep_a=pi + 1 < len(acc))
+  for woff in wring.step(step):
+    for aoff in aring.step(step):
+      for gi in k.range(0, group):
+        for pi, panel in enumerate(acc):
+          k.mvmul_tile(panel, a=(wring.buf, woff + gi * tb, w_dtype) if pi == 0 else None,
+                        b=(aring.buf, aoff + (pi * group + gi) * 2048, dtypes.bf16),
+                        fid=fid, keep_a=pi + 1 < len(acc))
 
 
 @bh.kernel
-def k_q_headnorm_p(k, x0, weights, q_scale, r_scale, q_out, rv_out, gate_out, sink_out, tau, use_tau, *, panels: int, pb: int, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType, workers: int, depth: int = 4, fid: int | None = None, nh: int = H):
+def k_q_headnorm_p(k, x0, weights, q_scale, r_scale, q_out, rv_out, gate_out, sink_out, tau, use_tau, *, panels: int, pb: int, layout: _ink.WeightLayout, depth: int = 4, fid: int | None = None, nh: int = H):
   """Multi-panel fused mm:q + headnorm(q) + headnorm(rv). Reuses each W_q fetch across `pb` (=8) panels in Dst!
   nh local heads: q [0, nh*HT), gate [nh*HT, 2*nh*HT), rv [2*nh*HT, +nh/2), then the sink tile."""
+  k0, n, group, pitch, w_dtype = layout
+  workers = k.worker_count
   q_t, rv_t0 = nh * HT, 2 * nh * HT
   rv_t1 = rv_t0 + nh // 2
   assert panels % pb == 0 and 1 <= pb <= 8 and workers >= q_t
@@ -501,7 +497,7 @@ def k_q_headnorm_p(k, x0, weights, q_scale, r_scale, q_out, rv_out, gate_out, si
         else:
           lead = col - t
           k.dma_put(lq_peer, ly_p, (lead // MM_ROWS, lead % MM_ROWS), pb * 2048, flag=sf_q, idx=blk,
-                     dst_off=(t - 1) * pb * 2048, noc=0)
+                     dst_off=(t - 1) * pb * 2048)
       elif col >= rv_t0 and col < rv_t1:
         rh = col - rv_t0
         k.dma_read(lrs, r_scale, 2048, ext_off=rh * 2048)
@@ -531,9 +527,10 @@ def kv_prefill_grid(nkv, ksplit):
 
 
 @bh.kernel
-def k_kv_fused_p(k, x0, weights, taps, history, sel, table, cache_out, nblk, flags, *, panels: int, pb: int, k0: int, group: int, pitch: int, w_dtype: bh.DType, ksplit: int = 3, depth: int = 4, fid: int | None = None, nkv: int = KV):
+def k_kv_fused_p(k, x0, weights, taps, history, sel, table, cache_out, nblk, flags, *, panels: int, pb: int, layout: _ink.WeightLayout, ksplit: int = 3, depth: int = 4, fid: int | None = None, nkv: int = KV):
   """Multi-panel fused mm(k/v) + L1 sconv + headnorm + bulk 8 KiB KV cache writes! Runtime nblk, mode/dyn.
   nkv local KV heads: output tiles [0, nkv*HT) plus, with KV_DYN, the dynamic-conv gate tile nkv*HT."""
+  k0, _, group, pitch, w_dtype = layout
   nkt = nkv * HT
   assert panels % pb == 0 and 1 <= pb <= 8
   kt = k0 // 32
@@ -714,20 +711,22 @@ def k_kv_fused_p(k, x0, weights, taps, history, sel, table, cache_out, nblk, fla
           else:
             h_lead = h * 4
             k.dma_put(lcv_peer, lcv_tmp, (h_lead // MM_ROWS, h_lead % MM_ROWS), pb * 2048, flag=sf_hn, idx=blk,
-                       dst_off=((t - 1) * panels + p0) * 2048, noc=0)
+                       dst_off=((t - 1) * panels + p0) * 2048)
         k.sync_set(sf_ly_d, blk + 1, role="brisc")
       else:
         k.dma_put(lpart, lo_part, (col // MM_ROWS, col % MM_ROWS), pb * 4096, flag=sf_part, idx=blk,
-                   dst_off=((ks - 1) * panels + p0) * 4096, noc=0)
+                   dst_off=((ks - 1) * panels + p0) * 4096)
     k.sync_set(sf_lp_d, blk + 1, role="brisc")
     if dyn and ks == 0:
       k.wait(sf_dyn, 2, idx=blk, role="brisc")
 
 
 @bh.kernel
-def k_o_conv_res_p(k, x0, weights, taps, history, residual, table, out, resid, *, panels: int, pb: int, k0: int, n: int, group: int, pitch: int, w_dtype: bh.DType, norm: float, workers: int, depth: int = 4, fid: int | None = None, tp: int = 1):
+def k_o_conv_res_p(k, x0, weights, taps, history, residual, table, out, resid, *, panels: int, pb: int, layout: _ink.WeightLayout, norm: float, depth: int = 4, fid: int | None = None, tp: int = 1):
   """Multi-panel fused mm:o + L1 attn_sconv + FP32 residual add. Reuses W_o across `pb` (=8) panels in Dst!
   tp=2: row-parallel over two cards (each holds half of K); the pb FP32 partials are all-reduced before the epilogue."""
+  k0, n, group, pitch, w_dtype = layout
+  workers = k.worker_count
   assert tp in (1, 2)
   assert panels % pb == 0 and 1 <= pb <= 8
   kt, nt = k0 // 32, n // 32
@@ -787,10 +786,11 @@ def k_o_conv_res_p(k, x0, weights, taps, history, residual, table, out, resid, *
 # ---- 3. 32-Token-Per-Head Single-Pass Prefill FlashAttention + Fused Gate + Exact Rel-Bias ----
 
 @bh.kernel
-def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, table, out_p, nblk, sliding, *, panels: int, workers: int, nkv: int = KV):
+def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, table, out_p, nblk, sliding, *, panels: int, nkv: int = KV):
   """32-token-per-head single-pass online FlashAttention over aligned 32-token prompt panels (100% tile fill!).
   Column workers share KV reads through 3-ahead 16 KiB multicasts. Long full-attention scans hand off
   FP32 state across columns to balance work while visiting keys in order."""
+  workers = k.worker_count
   nh = nkv * GQA
   kvb = HT * 2048
   col_h = MM_ROWS if nkv < KV and panels >= 16 and workers >= 100 else (8 if workers >= 80 else 1)
@@ -804,7 +804,7 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
   lo = k.l1(kvb)
   sf_a, sf_done = k.sflag(grid=True), k.sflag(grid=True)
   sf_cred = k.sflag(col_h, grid=True) if col_h > 1 else None
-  tid_base = k.alloc_tids(ahead if col_h > 1 else depth, noc=0)
+  tid_base = k.alloc_tids(ahead if col_h > 1 else depth)
 
   if k.core_id == 0:
     k.dma_read(meta_p, table, panels * 2048)
@@ -813,11 +813,10 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
   n_pan = (n_tot + 31) >> 5
 
   def load_q_head(p, h):
-    with k.dma_batch():
-      k.dma_read(lq, q_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
-      k.dma_read(lgate, gate_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
-      k.dma_read(lr_raw, rv_p, 2048, ext_off=(p * (nh // 2) + (h >> 1)) * 2048)
-      k.dma_read(lsk_raw, sink_p, 2048, ext_off=p * 2048)
+    k.dma_read(lq, q_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
+    k.dma_read(lgate, gate_p, kvb, ext_off=(p * (nh * HT) + h * HT) * 2048)
+    k.dma_read(lr_raw, rv_p, 2048, ext_off=(p * (nh // 2) + (h >> 1)) * 2048)
+    k.dma_read(lsk_raw, sink_p, 2048, ext_off=p * 2048)
     f_src = (h & 1) * 512
     for r in k.range(0, 32):
       ro = bh.tile_row_off(r)
@@ -959,8 +958,8 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
             s = s_base + bi
             slot = s % depth
             if lead:
-              k.dma_wait(tid_base + (s % ahead), noc=0)
-              k.dma_mcast(lkv, lkv, col_rect, 2 * kvb, sf_a, s + 1, noc=0, off=slot * 2 * kvb, include_self=False)
+              k.dma_wait(tid_base + (s % ahead))
+              k.dma_mcast(lkv, lkv, col_rect, 2 * kvb, sf_a, s + 1, off=slot * 2 * kvb, include_self=False)
               k.sync_set(sf_a, s + 1, role="brisc")
               if (bi + ahead).lt(nb_col):
                 issue_col_kv(bi + ahead, s + ahead)
@@ -1027,7 +1026,7 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
   else:
     s_base = k.var(0)
     n_units = n_pan * nh
-    with k.for_units(n_units, workers) as (uj, u_raw):
+    for uj, u_raw in k.work_items(n_units):
       rem = n_units - uj * workers
       cnt = workers + (rem - workers) * rem.lt(workers)
       odd = uj & 1
@@ -1062,7 +1061,7 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
       for bi in k.range(0, nb_far):
         s = s_base + bi
         slot = s % depth
-        k.dma_wait(tid_base + slot, noc=0)
+        k.dma_wait(tid_base + slot)
         k.sync_set(sf_a, s + 1, role="brisc")
         if (bi + ahead).lt(nb):
           issue_solo(bi + ahead, s + ahead)
@@ -1074,7 +1073,7 @@ def k_attention_prefill(k, q_p, rv_p, gate_p, sink_p, kcache, vcache, rp_tiles, 
       for bi in k.range(nb_far, nb):
         s = s_base + bi
         slot = s % depth
-        k.dma_wait(tid_base + slot, noc=0)
+        k.dma_wait(tid_base + slot)
         k.sync_set(sf_a, s + 1, role="brisc")
         if (bi + ahead).lt(nb):
           issue_solo(bi + ahead, s + ahead)
@@ -1091,7 +1090,7 @@ EXP_PLAN_BYTES = 64 + EXPERTS * 16  # [n_used, total_panels, ...] + 128 x (e, pb
 
 
 @bh.kernel
-def k_moe_topk_p(k, rlog_p, bias, table, sel_p, *, panels: int, workers: int):
+def k_moe_topk_p(k, rlog_p, bias, table, sel_p, *, panels: int):
   """Parallel top-8 + normalized FP32 route weights across all M = 32*P tokens.
   sel_p[tok] = (8 expert ids u32, 8 normalized route weights fp32 bits) = 64 B/tok."""
   et = EXPERTS // 32
@@ -1102,16 +1101,15 @@ def k_moe_topk_p(k, rlog_p, bias, table, sel_p, *, panels: int, workers: int):
   k.dma_read(meta, table, 64)
   k.dma_read(lbias, bias, et * 4096)
   n_tot = k.sld(meta, 16)
-  with k.for_units(panels * (32 // rows), workers) as (_, unit):
+  for _, unit in k.work_items(panels * (32 // rows)):
     tok = unit * rows
     if tok < n_tot:
       remaining = n_tot - tok
       count = remaining - (remaining - rows) * remaining.gt(rows)
-      with k.dma_batch():
-        for t in k.range(0, et):
-          for face in (0, 1024):
-            k.dma_read(ll, rlog_p, rows * 64, l1_off=t * 4096 + face,
-                        ext_off=((tok >> 5) * et + t) * 4096 + bh.tile_row_off(tok & 31, dtypes.fp32) + face)
+      for t in k.range(0, et):
+        for face in (0, 1024):
+          k.dma_read(ll, rlog_p, rows * 64, l1_off=t * 4096 + face,
+                      ext_off=((tok >> 5) * et + t) * 4096 + bh.tile_row_off(tok & 31, dtypes.fp32) + face)
       for t in k.range(0, et):
         sg = k.sigmoid(k.load(ll, dtypes.fp32, faces=8, off=t * 4096))
         k.store(ls, sg, dtypes.fp32, off=t * 4096)
@@ -1128,9 +1126,10 @@ def k_moe_topk_p(k, rlog_p, bias, table, sel_p, *, panels: int, workers: int):
 
 
 @bh.kernel
-def k_moe_bucket_plan(k, sel_p, table, exp_plan, pan_meta, tok_scatter, *, panels: int, max_pan: int, workers: int = 1):
+def k_moe_bucket_plan(k, sel_p, table, exp_plan, pan_meta, tok_scatter, *, panels: int, max_pan: int):
   """Stable token bucketing over contiguous token shards. exp_plan holds (expert, first panel, panel count, 0)
   after its 64-byte header. pan_meta maps expert slots to (token or 0xFFFF, weight), and tok_scatter is the inverse."""
+  workers = k.worker_count
   shard = (panels * 32 + workers - 1) // workers
   base = k.core_id * shard
   meta_p = k.l1(64)
@@ -1208,7 +1207,7 @@ def k_moe_bucket_plan(k, sel_p, table, exp_plan, pan_meta, tok_scatter, *, panel
 
 
 @bh.kernel
-def k_moe_gather_x(k, hm_p, exp_plan, pan_meta, x_exp, *, panels: int, max_pan: int, workers: int):
+def k_moe_gather_x(k, hm_p, exp_plan, pan_meta, x_exp, *, panels: int, max_pan: int):
   """Gather hm_p [P, DT, 1024] into compact expert-grouped panels x_exp [total_pan, DT, 1024].
   Splits DT=72 channels into 7 panel slices (504 units across 138 workers -> max 4/7 per core!) and
   overlaps BRISC L1 gather with NCRISC (noc=1) double-buffered DRAM writes."""
@@ -1221,15 +1220,14 @@ def k_moe_gather_x(k, hm_p, exp_plan, pan_meta, x_exp, *, panels: int, max_pan: 
   total_pan = k.sld(lplan, 4)
 
   SLICES = 7
-  with k.for_units(DT * SLICES, workers) as (_, u):
+  for _, u in k.work_items(DT * SLICES):
     c, sl = u // SLICES, u % SLICES
     p_lo = (sl * total_pan) // SLICES
     p_hi = ((sl + 1) * total_pan) // SLICES
     if p_lo < p_hi:
-      with k.dma_batch():
-        k.dma_read(lpmeta, pan_meta, (p_hi - p_lo) * 256, l1_off=p_lo * 256, ext_off=p_lo * 256)
-        for p in k.range(0, panels):
-          k.dma_read(lsrc, hm_p, 2048, l1_off=p * 2048, ext_off=(p * DT + c) * 2048)
+      k.dma_read(lpmeta, pan_meta, (p_hi - p_lo) * 256, l1_off=p_lo * 256, ext_off=p_lo * 256)
+      for p in k.range(0, panels):
+        k.dma_read(lsrc, hm_p, 2048, l1_off=p * 2048, ext_off=(p * DT + c) * 2048)
       for pan in k.range(p_lo, p_hi):
         for lr in k.range(0, 32):
           tok = k.sld(lpmeta, (pan * 32 + lr) * 8)
@@ -1242,10 +1240,11 @@ def k_moe_gather_x(k, hm_p, exp_plan, pan_meta, x_exp, *, panels: int, max_pan: 
 
 
 @bh.kernel
-def k_moe_w13_prefill(k, x_exp, w13, exp_plan, pan_meta, act_exp, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int, workers: int, depth: int = 4, inter_t: int = INTER_T):
+def k_moe_w13_prefill(k, x_exp, w13, exp_plan, pan_meta, act_exp, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int, depth: int = 4, inter_t: int = INTER_T):
   """Token-bucketed MoE W13 on all 138 workers: 14 experts in parallel (1 expert per column!).
   Each column reads its expert's compact panels (batches of up to 4) ONCE into L1, streams W13_e with 4-deep async
   prefetch reusing each weight tile across all panels in Dst, applies SwiGLU * route_w, and writes act_exp."""
+  workers = k.worker_count
   tb, kgroups = TILE_BYTES[w_dtype], DT // group
   gb = group * tb
   ncols = (workers + MM_ROWS - 1) // MM_ROWS
@@ -1393,9 +1392,10 @@ def _scatter_panels(k, max_pan):
 
 
 @bh.kernel
-def k_moe_w2_prefill(k, act_exp, w2, exp_plan, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int, workers: int, depth: int = 4, inter_t: int = INTER_T):
+def k_moe_w2_prefill(k, act_exp, w2, exp_plan, *, e_stride: int, pitch: int, group: int, w_dtype: bh.DType, max_pan: int, depth: int = 4, inter_t: int = INTER_T):
   """Token-bucketed MoE W2 on all 138 workers: 14 experts in parallel (1 expert per column!).
   Sends compact BF16 panels to the scatter worker for each output channel."""
+  workers = k.worker_count
   tb, kgroups = TILE_BYTES[w_dtype], inter_t // group
   assert inter_t % group == 0 and kgroups >= depth, "the initial weight prefetch issues `depth` K-groups"
   gb = group * tb
@@ -1505,10 +1505,11 @@ def k_moe_w2_prefill(k, act_exp, w2, exp_plan, *, e_stride: int, pitch: int, gro
 
 
 @bh.kernel
-def k_moe_scatter_conv_res(k, tok_scatter, taps, history, residual, table, out_x, *, panels: int, max_pan: int, norm: float, workers: int = DT, tp: int = 1):
+def k_moe_scatter_conv_res(k, tok_scatter, taps, history, residual, table, out_x, *, panels: int, max_pan: int, norm: float, tp: int = 1):
   """72-core channel-major scatter + 8-expert TRISC1 sum + L1 mlp_sconv + FP32 residual add.
   Gathers eight expert rows per token from resident BF16 panels, sums them in Dst and applies the causal convolution.
   tp=2: each card's experts hold half of INTER, so the per-token FP32 sums are all-reduced across cards first."""
+  workers = k.worker_count
   assert tp in (1, 2) and workers == DT
   M = panels * 32
   lscat = k.l1(M * 32)
@@ -1559,7 +1560,7 @@ def k_moe_scatter_conv_res(k, tok_scatter, taps, history, residual, table, out_x
 
 
 @bh.kernel
-def k_extract_last_panel(k, blocks_p, x_p, ptab, dst_blocks, dst_x, dst_tab, *, panels: int, nblocks: int, workers: int = DT):
+def k_extract_last_panel(k, blocks_p, x_p, ptab, dst_blocks, dst_x, dst_tab, *, panels: int, nblocks: int):
   """Copy only the single panel holding the last active token into 1-panel (dst_blocks, dst_x, dst_tab) for LM head."""
   meta_p = k.l1(panels * 2048)
   buf = k.l1(4096)
@@ -1568,12 +1569,12 @@ def k_extract_last_panel(k, blocks_p, x_p, ptab, dst_blocks, dst_x, dst_tab, *, 
   last_tok = k.sld(meta_p, 16) - 1
   last_p = last_tok >> 5
   last_r = last_tok & 31
-  with k.for_units(DT, workers) as (_, c):
+  for _, c in k.work_items(DT):
     for b in range(nblocks):
       k.dma_read(buf, blocks_p, 4096, ext_off=((b * panels + last_p) * DT + c) * 4096)
-      k.dma_write(dst_blocks, buf, 4096, ext_off=(b * DT + c) * 4096, noc=0)
+      k.dma_write(dst_blocks, buf, 4096, ext_off=(b * DT + c) * 4096)
     k.dma_read(buf, x_p, 4096, ext_off=(last_p * DT + c) * 4096)
-    k.dma_write(dst_x, buf, 4096, ext_off=c * 4096, noc=0)
+    k.dma_write(dst_x, buf, 4096, ext_off=c * 4096)
   if k.core_id == 0:
     for w in k.range(0, 512):
       k.sst(out_tab, w * 4, 0)
@@ -1584,5 +1585,5 @@ def k_extract_last_panel(k, blocks_p, x_p, ptab, dst_blocks, dst_x, dst_tab, *, 
     k.sst(out_tab, dst_off + 8, k.sld(meta_p, src_off + 8))
     k.sst(out_tab, dst_off + 12, k.sld(meta_p, src_off + 12))
     k.sst(out_tab, 16, last_r + 1)
-    k.dma_write(dst_tab, out_tab, 2048, noc=0)
+    k.dma_write(dst_tab, out_tab, 2048)
 

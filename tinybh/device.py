@@ -7,6 +7,7 @@ import numpy as np
 from . import fw
 from .compiler import Program, isa
 from .dtype import DType, dtypes
+from .layout import DEFAULT as DEFAULT_LAYOUT, TILE32, Layout
 from .hcq import ACTIVE_GRAPH, Grid, exec_packet, packet
 from .pci import Core, CoreRect, Words, buffer_address, libc, map_memory, open_card, view_at
 
@@ -176,35 +177,27 @@ class Pinned:
 
 TILE_DTYPES = (dtypes.bf16, dtypes.fp16, dtypes.fp32, dtypes.i32, dtypes.u32, dtypes.u8, dtypes.e4m3)
 
-def tile_shape(shape: Sequence[int]) -> tuple[int, ...]:
-  *b, r, c = (1, *shape) if len(shape) == 1 else tuple(shape)
-  return (*b, -(-r // 32) * 32, -(-c // 32) * 32)
-
 def tilize(x: np.ndarray) -> np.ndarray:
-  """[..., R, C] row-major -> 32x32 tiles of four 16x16 faces, tiles row-major: [..., R//32, C//32, 1024]."""
-  *b, r, c = x.shape
-  return np.ascontiguousarray(x.reshape(*b, r // 32, 2, 16, c // 32, 2, 16)
-                              .transpose(*range(len(b)), -6, -3, -5, -2, -4, -1).reshape(*b, r // 32, c // 32, 1024))
+  """[..., R, C] row-major -> legacy 32x32 tiles of four 16x16 faces: [..., R//32, C//32, 1024]."""
+  return TILE32.tilize(x)
 
 def untilize(t: np.ndarray, shape: Sequence[int]) -> np.ndarray:
-  """Inverse of tilize: tiles back to row-major `shape` ([..., R, C])."""
-  *b, r, c = shape
-  return np.ascontiguousarray(t.reshape(*b, r // 32, c // 32, 2, 2, 16, 16)
-                              .transpose(*range(len(b)), -6, -4, -2, -5, -3, -1).reshape(*b, r, c))
+  """Inverse of tilize: legacy 32x32 tiles back to row-major `shape` ([..., R, C])."""
+  return TILE32.untilize(t, tuple(shape))
 
 def _to_bf16(x: np.ndarray) -> np.ndarray:
   u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
   return ((u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
 
 class Buffer:
-  """A tensor in device DRAM (interleaved across banks, or pinned to one with `bank=`), stored as 32x32 tiles of
-  16x16 faces (the layout kernels load), zero-padded to whole tiles. `shape` is the logical shape. Make them with
-  bh.empty / bh.zeros / bh.array. (tiled=False, host buffers and page views are raw bytes: Inkling's pre-packed
-  layouts and staging tables, until those go away.)"""
+  """A tensor in device DRAM (interleaved across banks, or pinned to one with `bank=`), stored in a tiled `layout`
+  (tinybh.layout: T(8) 8x16 blocks by default), zero-padded to whole tiles. `shape` is the logical shape. Make them
+  with bh.empty / bh.zeros / bh.array. (layout=None: raw bytes, for host buffers, page views and staging tables.)"""
   def __init__(self, device: Device, shape: Sequence[int], dtype: DType | str, host: bool = False, page: int = DRAM_PAGE_MAX,
-               bank: int | None = None, tiled: bool = False):
+               bank: int | None = None, layout: Layout | None = None):
     self.device, self.shape, self.dtype, self.host, self.bank = device, tuple(shape), dtypes.from_name(dtype), host, bank
-    self.tiled = tiled
+    self.layout = layout
+    tiled = layout is not None
     self.base: Buffer | None = None   # the buffer a page_view aliases (graphs patch views of inputs through it)
     if self.dtype not in HOST_DTYPES: raise ValueError(f"{self.dtype} has no host representation")
     if tiled:
@@ -212,7 +205,7 @@ class Buffer:
       if self.dtype not in TILE_DTYPES: raise ValueError(f"{self.dtype} tensors aren't supported yet (block formats need packing)")
       if not self.shape: raise ValueError("a tensor needs at least one dimension")
     self.numpy_type = np.dtype(HOST_DTYPES[self.dtype])
-    self.stored = tile_shape(self.shape) if tiled else self.shape   # padded shape as laid out in memory
+    self.stored = layout.stored(self.shape) if layout is not None else self.shape   # padded shape as laid out in memory
     self.nbytes = math.prod(self.stored) * self.numpy_type.itemsize
     if not 64 <= page <= NOC_MAX_BURST or page % 64: raise ValueError("invalid DRAM page size")
     if host:
@@ -227,7 +220,7 @@ class Buffer:
     if self.host: raise ValueError("page_view requires a DRAM buffer")
     v = copy.copy(self)
     v.shape = v.stored = (shape,) if isinstance(shape, int) else tuple(shape)
-    v.tiled = False   # a byte window: raw
+    v.layout = None   # a byte window: raw
     v.nbytes = math.prod(v.shape) * self.numpy_type.itemsize
     if self.bank is not None:
       align = 64
@@ -249,7 +242,9 @@ class Buffer:
     self.device.synchronize()
     out = np.empty(self.stored, self.numpy_type)
     if self.nbytes: self.device.copyout(out, self.addr)
-    return out.reshape(*self.stored[:-2], self.stored[-2] // 32, self.stored[-1] // 32, 1024) if self.tiled else out
+    if self.layout is None: return out
+    lay = self.layout
+    return out.reshape(*self.stored[:-2], self.stored[-2] // lay.rows, self.stored[-1] // lay.cols, lay.elems)
 
   def numpy(self) -> np.ndarray:
     """Logical values: untilized, unpadded, bf16 as float32. Host buffers: a live view of the raw storage."""
@@ -257,7 +252,7 @@ class Buffer:
     if self.host: return x
     if self.tiled:
       *b, r, c = (1, *self.shape) if len(self.shape) == 1 else self.shape
-      x = untilize(x, self.stored)[..., :r, :c].reshape(self.shape)
+      x = self.layout.untilize(x, self.stored)[..., :r, :c].reshape(self.shape)
     return (x.astype(np.uint32) << 16).view(np.float32) if self.dtype is dtypes.bf16 else x
 
   def copy_from(self, x) -> Buffer:
@@ -269,7 +264,7 @@ class Buffer:
       if x.shape != self.shape: raise ValueError(f"shape {x.shape} into a {self.shape} tensor")
       x = x.astype(self.numpy_type, copy=False).reshape(self.stored[:-2] + (-1, self.shape[-1]))
       pad = [(0, 0)] * (x.ndim - 2) + [(0, self.stored[-2] - x.shape[-2]), (0, self.stored[-1] - x.shape[-1])]
-      x = tilize(np.pad(x, pad))
+      x = self.layout.tilize(np.pad(x, pad))
     self.device.synchronize()
     if self.host:
       self.raw().reshape(-1).view(np.uint8)[:] = np.frombuffer(np.ascontiguousarray(x), np.uint8)
@@ -280,7 +275,11 @@ class Buffer:
     return self
 
   def __repr__(self):
-    return f"Buffer({self.shape}, {self.dtype}{', raw' if not self.tiled and not self.host else ''}{', host' if self.host else ''})"
+    lay = f", {self.layout}" if self.layout is not None else (", host" if self.host else ", raw")
+    return f"Buffer({self.shape}, {self.dtype}{lay})"
+
+  @property
+  def tiled(self) -> bool: return self.layout is not None
 
 # ---- Device ----
 
@@ -532,24 +531,25 @@ class Device:
 def _dev(device: Device | int) -> Device: return device if isinstance(device, Device) else Device(device)
 
 def empty(shape: int | Sequence[int], dtype: DType | str = dtypes.bf16, *, device: Device | int = 0,
-          bank: int | None = None) -> Buffer:
-  """An uninitialized tensor on `device` (a Device or card index), stored as 32x32 tiles."""
-  return Buffer(_dev(device), (shape,) if isinstance(shape, int) else shape, dtype, bank=bank, tiled=True)
+          bank: int | None = None, layout: Layout = DEFAULT_LAYOUT) -> Buffer:
+  """An uninitialized tensor on `device` (a Device or card index), stored in `layout` (T(8): 8x16 blocks)."""
+  return Buffer(_dev(device), (shape,) if isinstance(shape, int) else shape, dtype, bank=bank, layout=layout)
 
 def zeros(shape: int | Sequence[int], dtype: DType | str = dtypes.bf16, *, device: Device | int = 0,
-          bank: int | None = None) -> Buffer:
-  return _zero(empty(shape, dtype, device=device, bank=bank))
+          bank: int | None = None, layout: Layout = DEFAULT_LAYOUT) -> Buffer:
+  return _zero(empty(shape, dtype, device=device, bank=bank, layout=layout))
 
 _NP_DTYPES = {"bool": dtypes.bool, "uint8": dtypes.u8, "int32": dtypes.i32, "uint32": dtypes.u32, "uint64": dtypes.u64,
               "float16": dtypes.fp16, "float32": dtypes.fp32, "float64": dtypes.fp32}
 
-def array(x, dtype: DType | str | None = None, *, device: Device | int = 0, bank: int | None = None) -> Buffer:
-  """Upload a numpy array as a tensor: converted to `dtype` (default: from the array), padded and tilized.
-  `.numpy()` gives the logical values back."""
+def array(x, dtype: DType | str | None = None, *, device: Device | int = 0, bank: int | None = None,
+          layout: Layout = DEFAULT_LAYOUT) -> Buffer:
+  """Upload a numpy array as a tensor: converted to `dtype` (default: from the array), padded and tilized into
+  `layout`. `.numpy()` gives the logical values back."""
   x = np.asarray(x)
   dt = dtypes.from_name(dtype) if dtype is not None else _NP_DTYPES.get(x.dtype.name)
   if dt is None: raise TypeError(f"no runtime type for {x.dtype}; pass dtype=")
-  return empty(x.shape, dt, device=device, bank=bank).copy_from(x)
+  return empty(x.shape, dt, device=device, bank=bank, layout=layout).copy_from(x)
 
 def _zero(b: Buffer) -> Buffer:
   if b.host:

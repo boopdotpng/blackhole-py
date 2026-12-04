@@ -20,6 +20,9 @@ class DType(Enum):
 
   @property
   def itemsize(self) -> int: return max(1, self.bits // 8)
+  @property
+  def tile_bytes(self) -> int:
+    return 128 * self.bits + (64 if self in (DType.bfp4, DType.bfp8) else 0)
   def __repr__(self) -> str: return f"dtypes.{self.name}"
   def __str__(self) -> str: return self.label
 

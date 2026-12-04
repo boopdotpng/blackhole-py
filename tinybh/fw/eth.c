@@ -10,17 +10,6 @@
 #define CMD_DATA       (1u << 1)
 #define MAX_COALESCE   16u   // 16 x 2 KiB = 32 KiB max proven TXQ2 burst
 
-typedef struct {
-  u32 op;
-  u32 dst_coord;
-  u32 dst_addr;
-  u32 nbytes;
-  u32 flag_addr;
-  u32 flag_val;
-  u32 pad[9];
-  u32 seq;
-} EthHdr;
-
 _Static_assert(sizeof(EthHdr) == ETH_HDR_BYTES, "EthHdr size mismatch");
 
 __asm__(".section .entry, \"ax\", @progbits\n"

@@ -176,16 +176,17 @@ class UnpackEmitter:
     fmt_in = FMT_MAP[op.fmt]
     fmt_out = FMT_MAP[dtypes.fp32 if to_dst else (dtypes.bf16 if op.fmt is dtypes.fp32 else op.fmt)]
     bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
-    face_datums = 256 if op.dst is ir.SrcReg.A else 128
-    total_datums = op.n * face_datums
-    faces = (total_datums + 255) // 256 if (bfp or to_dst) else 1
-    x = total_datums // faces
+    total_datums = op.n * 128   # n 8x16 faces
     elem_sz = 4 if to_dst else (1 if op.fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
+    # BFP: one UNPACR per 16x16 face (each has its exponent row group); fp32 -> Dst: 256-datum pieces, or 128 for an odd count
+    piece = 256 if bfp or (to_dst and op.n % 2 == 0) else 128 if to_dst else total_datums
+    faces = total_datums // piece
+    x = piece
     dst_addr_val = (64 + self.layout.dst_base[op.dst.name] * 8 * 16) if to_dst else 64
     cfg_sets = [
       u.in_fmt(fmt_in), u.out_fmt(fmt_out), u.y_dim(1), u.z_dim(faces), u.x_dim(x),
       u.transpose(int(op.xpose)), u.lf8_e4m3(int(op.fmt is dtypes.e4m3)), u.override_fmt(1),
-      u.row_stride(16 * elem_sz), u.face_stride(256 * elem_sz),
+      u.row_stride(16 * elem_sz), u.face_stride(x * elem_sz),
       u.context_in_fmt[0](fmt_in), u.context_out_fmt[0](fmt_out),
       *(f(1) for f in u.disable_zero_compress),
       u.unpack_to_dst[0](int(to_dst)),
@@ -315,7 +316,7 @@ class FpuEmitter:
     elif isinstance(op, ir.Move):
       a.tt(isa.SETRWC(mask=0xF))
       if isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.A:
-        base_row = self.layout.dst_base[op.dst.name] * 8
+        base_row = (self.layout.dst_base[op.dst.name] + op.face0) * 8
         for f in range(op.n):
           a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
       elif isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.B:

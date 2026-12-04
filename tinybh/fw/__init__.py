@@ -27,6 +27,8 @@ SECTIONS
   . = {base:#x};
   .text : {{
     KEEP(*(.entry))
+    . = ALIGN(16);
+    KEEP(*(.kapi))
     *(.text .text.*)
   }}
   .data : ALIGN(8) {{
@@ -35,13 +37,14 @@ SECTIONS
     *(.bss .bss.* .sbss .sbss.* COMMON)
   }}
   ASSERT(. <= {base:#x} + {size:#x}, "image exceeds its slot")
+  ASSERT(!DEFINED(kapi_table) || kapi_table == {kapi:#x}, "kernel API table moved off KAPI_BASE")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) }}
 }}
 """
 
 def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = ()) -> bytes:
   srcs = [HERE / s for s in srcs]
-  ld = LINK_LD.format(base=base, size=size)
+  ld = LINK_LD.format(base=base, size=size, kapi=KAPI_BASE)
   key = hashlib.sha256(repr((CFLAGS, flags, srcs, ld)).encode())
   for p in (*SOURCES, *srcs): key.update(p.read_bytes())
   if (out := CACHE / f"{key.hexdigest()[:24]}.bin").exists(): return out.read_bytes()
@@ -67,10 +70,14 @@ def cp_image(dram_banks: int) -> bytes:
   return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE,
                  ("-flto", "-Wl,--relax", f"-DBANKS={dram_banks}"))
 
+# The worker firmware never touches t3..t6, so kernel values there survive a call into it (fw.KAPI_*): a call
+# clobbers only ra, t0..t2 and a0..a7 (s0..s11 are callee-saved anyway).
+WORKER_FIXED_REGS = ("-ffixed-x28", "-ffixed-x29", "-ffixed-x30", "-ffixed-x31")
+
 @functools.cache
 def worker_image(cols: int, dram_banks: int) -> bytes:
-  return compile(["worker.c", "noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}"))
+  return compile(["worker.c", "noc.c", "kernel_noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
+                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}", *WORKER_FIXED_REGS))
 
 @functools.cache
 def eth_image() -> bytes:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 import tinybh as bh
 import builtins
-from contextlib import contextmanager
 from typing import Any, Callable
 from tinybh import fw
 from tinybh.compiler import ir
@@ -28,7 +27,6 @@ class PrefetchRing:
       if i < total:
         issue(i, self.buf, i * slot_bytes, self.tid_base + i)
 
-  @contextmanager
   @bh.func
   def step(self, idx: Scalar):
     """Consume global step `idx` (0..total-1); yields byte offset in `self.buf` and pipelines prefetch of `idx + ahead`."""
@@ -278,7 +276,6 @@ class McastRing:
       k.wait(self.sf_done, t - self.depth + 1, role=self.role)
     self.issue(t, self.buf, (t % self.depth) * self.slot_bytes, self.tid_base + t % self.ahead)
 
-  @contextmanager
   @bh.func
   def step(self, s: Scalar):
     """Consume global step `s` (0..total-1); yields byte offset in `self.buf`."""
@@ -303,6 +300,22 @@ class McastRing:
       k.sync_set(self.sf_done, s + 1, role="trisc0")
 
 mcast_ring = McastRing
+
+@bh.func
+def grid_sum(k, value, *, epoch=1):
+  """Sum one FP32 tile across a rectangular grid and return it on every worker.
+  For a repeated reduction at this call site, pass successive epochs starting at one."""
+  if k.grid is None or len(k.grid) != 2: raise ValueError("grid_sum needs a rectangular launch")
+  gx, gy = k.grid
+  if gx * gy != k.worker_count: raise ValueError("grid_sum needs a full rectangular launch")
+  tile = k.tiles(dtypes.fp32, grid=True)
+  released = k.sflag()
+  if epoch > 1: k.wait(released, epoch - 1, role="trisc2")
+  k.store(tile, value)
+  all_reduce_sum(k, tile, 1, gx=gx, gy=gy, epoch=epoch)
+  result = k.load(tile)
+  k.sync_set(released, epoch, role="trisc0")
+  return result
 
 @bh.func
 def all_reduce_sum(k: Kernel, buf: L1Buf, ntiles: int, *, gx: int, gy: int, noc: int = 0, epoch: Scalar = 1,

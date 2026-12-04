@@ -9,7 +9,9 @@ from .ir import Kernel, Rect
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  return (rv.RA, *noc.NOC_SCRATCH) if isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.SyncAdd, ir.L1Copy)) else ()
+  calls = isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaWait, ir.DmaMcast, ir.DmaPut, ir.L1Copy)) or \
+          (isinstance(op, ir.SyncAdd) and op.remote is not None)
+  return noc.CALL_CLOBBERS if calls else ()
 
 def _leaves(ops):
   for op in ops:
@@ -36,6 +38,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
     ops = sp.streams[role]
     if not ops: continue
     has_noc = _uses_noc(ops)
+    calls_fw = has_noc or any(_noc_clobbers(op) for op in _leaves(ops))
     def _noc_lower(a, op, n=niu):
       if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
       elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
@@ -44,12 +47,9 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
       elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
       elif isinstance(op, ir.L1Copy): noc.emit_l1_copy(a, op, lay)
       else: raise NotImplementedError(f"{role} cannot emit {op}")
-    images[role] = _pinned(lambda ops=ops, role=role, niu=niu, has_noc=has_noc, low=_noc_lower, **kw: rv.emit_role(
-      ops, lay, low,
-      prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
-      clobbers=_noc_clobbers,
-      mmio_base=noc._noc_base(niu) if has_noc else None,
-      role=role, **kw))
+    images[role] = _pinned(lambda ops=ops, role=role, niu=niu, has_noc=has_noc, calls_fw=calls_fw, low=_noc_lower, **kw:
+      rv.emit_role(ops, lay, low, prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
+                   clobbers=_noc_clobbers, role=role, calls_fw=calls_fw, **kw))
 
   # TRISC0 (Unpacker)
   if sp.streams["trisc0"]:
@@ -96,6 +96,10 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
           fpu.emit_prologue(a)
           fpu.st.misc.pop("mm_replay", None)
           ve.emit_tile_reduce(a, op)
+        elif isinstance(op, (ir.VRowReduce, ir.VExpand)):
+          fpu.emit_prologue(a)
+          fpu.st.misc.pop("mm_replay", None)
+          (ve.emit_row_reduce if isinstance(op, ir.VRowReduce) else ve.emit_expand)(a, op)
         elif isinstance(op, ir.VRelativeShift):
           fpu.emit_prologue(a)
           ve.emit_relative_shift(a, op)
@@ -132,7 +136,7 @@ class Program:
   def __init__(self, k: Kernel):
     self.kernel, self.name, self.params = k, k.name, tuple(k.params)
     self.images, self.layout, sp = _compile(k)
-    self.streams: dict[str, list] = sp.streams
+    self.streams: dict[str, list] = dict(sp.streams)
     self.args_bytes = max((p.offset + 8 for p in k.params), default=0)
     if self.args_bytes > fw.ARG_BYTES: raise ValueError(f"kernel {self.name} args ({self.args_bytes} B) exceed {fw.ARG_BYTES} B")
     self.uses_remote_device = self.layout.uses_remote_device
@@ -184,25 +188,34 @@ class TracedKernel:
     vals = dict(list(ba.arguments.items())[1:])
     return {n: vals.pop(n) for n in self.runtime}, vals
 
-  def trace(self, *args, grid=None, tile_rows=None, **kw) -> Kernel:
+  def trace(self, *args, grid=None, tile_rows=None, dev=None, **kw) -> Kernel:
     rt, consts = self._bind(args, kw)
     grid, rows = self.grid if grid is None else grid, self.tile_rows if tile_rows is None else tile_rows
     if isinstance(grid, int): grid = (grid,)
-    key = (grid, rows, tuple(int if isinstance(v, int) else (v.host, v.dtype) for v in rt.values()), tuple(consts.items()))
+    device = dev if dev is not None else next((v.device for v in rt.values() if hasattr(v, "device")), None)
+    if grid is None and device is not None: grid = (device.cols, 10)
+    workers = device.launch_grid(grid)[2] if device is not None else None
+    key = (grid, workers, rows, tuple(int if isinstance(v, int) else (v.host, v.dtype, getattr(v, "layout", None),
+                                      v.stored if getattr(v, "layout", None) is not None else None) for v in rt.values()),
+           tuple(consts.items()))
     if (k := self.cache.get(key)) is None:
       if self._body is None: self._body = frontend.rewrite(self.fn)
-      k = self.cache[key] = Kernel(self.fn.__name__, grid, tile_rows=rows)
-      self._body(k, *[k.arg_u32(n) if isinstance(v, int) else k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype)
+      k = Kernel(self.fn.__name__, grid, tile_rows=rows, worker_count=workers)
+      self._body(k, *[k.arg_u32(n) if isinstance(v, int) else
+                      k.tensor(n, v.dtype, v.layout, v.layout.tiles(v.stored)) if getattr(v, "layout", None) is not None else
+                      k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype)
                       for n, v in rt.items()], **consts)
+      self.cache[key] = k
     return k
 
   def __call__(self, *args, dev=None, tag: str | None = None, profile: bool = False, grid=None, tile_rows=None, **kw):
     from ..device import launch
-    k = self.trace(*args, grid=grid, tile_rows=tile_rows, **kw)
+    k = self.trace(*args, grid=grid, tile_rows=tile_rows, dev=dev, **kw)
     return launch(k.compile(), self._bind(args, kw)[0], dev=dev, tag=tag, profile=profile)
 
-def kernel(fn=None, *, grid: tuple[int, ...] | int | None = (14, 10), tile_rows: int = 32):
+def kernel(fn=None, *, grid: tuple[int, ...] | int | None = None, tile_rows: int = 32):
   """Decorator (`@bh.kernel` or `@bh.kernel(grid=..., tile_rows=...)`); see TracedKernel."""
+  if isinstance(grid, int): grid = (grid,)
   return TracedKernel(fn, grid, tile_rows) if fn is not None else (lambda f: TracedKernel(f, grid, tile_rows))
 
 def _uses_noc(ops: list) -> bool:
