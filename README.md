@@ -81,25 +81,8 @@ ev.wait()
 
 ### Inkling inference server (`engine/`)
 
-```sh
-python -m engine --port 8000          # OpenAI-compatible: /v1/chat/completions, /v1/completions, /metrics
-```
-
-Continuous batching for Inkling 2 Mini on one card: up to 32 streams decode together (one 32-row step), interleaved
-with chunked prefill (`--prefill-share`), 128k context per stream. Full-attention KV is one pool of 32-token blocks
-shared by all streams (`--slots` trades sliding-window state per stream against pool size: 32 slots leave a ~164k
-token pool, 16 slots ~294k). Sequence state moves between three tiers, always on the DMA queue while kernels run:
-
-- **device**: a finished conversation stays resident; the next turn continues it with no copies;
-- **host**: checkpoints after the system prompt + tools (shared by every conversation that starts with them) and
-  after each prompt (clients drop the reasoning, so the next turn resumes there); evicted conversations and
-  preempted running ones (when the pool is full) are offloaded to pinned RAM (`--host-cache-gb`);
-- **disk**: write-behind from host, persisted across restarts (`--disk-cache`, `--disk-cache-gb`).
-
-Requests that share a prefix with one still prefilling wait for its checkpoint and fork it on the device. Greedy
-decoding only. Outputs can differ slightly with batch composition (split-KV attention reduces in a different order).
-p150a, bfp4 experts: 38 tok/s single stream, 340 tok/s at 32 streams (3k context), ~1.1k tok/s prefill at 16k and
-~900 tok/s averaged over a 100k prompt.
+The Inkling kernels are being rewritten in the tiled kernel style (`examples/ops.py`); the server in `engine/` does not
+run until they land (the previous kernels are in git history, before this commit).
 
 ### Requirements & commands
 
