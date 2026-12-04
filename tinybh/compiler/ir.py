@@ -104,25 +104,55 @@ class Tensor:
   def dtype(self) -> DType: return self.param.fmt
   @property
   def tile_bytes(self) -> int: return self.layout.elems * self.param.fmt.itemsize
-  def _index(self, idx) -> tuple[Scalar, Scalar, int | None]:
+  def _slice(self, j, extent: int) -> tuple[Scalar, int | None]:
+    if not isinstance(j, slice): return j, None
+    if j.step not in (None, 1): raise IndexError(f"{self}: slices must be contiguous")
+    start = 0 if j.start is None else j.start
+    stop = extent if j.stop is None else j.stop
+    w = stop - start
+    if not isinstance(w, int):
+      if isinstance(stop, SVal) and isinstance(start, SVal) and (d := self.k._sdef.get(stop.id)) and d[0] == "add" and d[1] is start and isinstance(d[2], int): w = d[2]
+      else: raise IndexError(f"{self}: a slice needs a compile-time width (j:j + w)")
+    return start, w
+  def _index(self, idx) -> tuple[Scalar, Scalar, int | None, int | None]:
     if not (isinstance(idx, tuple) and len(idx) == 2): raise IndexError(f"{self}: index with [row tile, column tile]")
-    i, j = idx
-    if isinstance(j, slice):
-      if j.step not in (None, 1): raise IndexError(f"{self}: column slices must be contiguous")
-      start = 0 if j.start is None else j.start
-      stop = self.shape[1] if j.stop is None else j.stop
-      w = stop - start
-      if not isinstance(w, int):
-        if isinstance(stop, SVal) and isinstance(start, SVal) and (d := self.k._sdef.get(stop.id)) and d[0] == "add" and d[1] is start and isinstance(d[2], int): w = d[2]
-        else: raise IndexError(f"{self}: a column slice needs a compile-time width (j:j + w)")
-      return i, start, w
-    return i, j, None
-  def __getitem__(self, idx) -> DstBuf:
-    i, j, w = self._index(idx)
-    return self.k.load_tiles(self, i, j, 1 if w is None else w)
-  def __setitem__(self, idx, value: DstBuf):
-    i, j, w = self._index(idx)
-    self.k.store_tiles(self, i, j, value, w)
+    (i, h), (j, w) = self._slice(idx[0], self.shape[0]), self._slice(idx[1], self.shape[1])
+    return i, j, h, w
+  def __getitem__(self, idx) -> TileView:
+    i, j, h, w = self._index(idx)
+    return TileView(self, i, j, 1 if h is None else h, 1 if w is None else w)
+  def __setitem__(self, idx, value):
+    i, j, h, w = self._index(idx)
+    if h not in (None, 1): raise IndexError(f"{self}: stores write one row of tiles")
+    self.k.store_tiles(self, i, j, self.k._val(value), w)
+
+class TileView:
+  """Tiles [i, i+h) x [j, j+w) of a Tensor, not loaded yet: arithmetic loads them into Dst (once), `@` feeds them to
+  the matrix unit instead (activations to SrcB, weights to SrcA)."""
+  __slots__ = ("t", "i", "j", "h", "w", "_v")
+  def __init__(self, t: Tensor, i: Scalar, j: Scalar, h: int, w: int):
+    self.t, self.i, self.j, self.h, self.w, self._v = t, i, j, h, w, None
+  def __repr__(self) -> str: return f"{self.t.param.name}[{self.i}+{self.h}, {self.j}+{self.w}]"
+  def value(self) -> DstBuf:
+    if self._v is None:
+      if self.h != 1: raise ValueError(f"{self}: only one row of tiles loads into Dst (more is for `@`)")
+      self._v = self.t.k.load_tiles(self.t, self.i, self.j, self.w)
+    return self._v
+  def __matmul__(self, o: TileView) -> MatProduct: return MatProduct(self, o)
+  def __add__(self, o): return self.value() + o
+  def __radd__(self, o): return o + self.value()
+  def __sub__(self, o): return self.value() - o
+  def __rsub__(self, o): return o - self.value()
+  def __mul__(self, o): return self.value() * o
+  def __rmul__(self, o): return o * self.value()
+  def __neg__(self): return -self.value()
+  @property
+  def faces(self) -> int: return self.value().faces
+
+class MatProduct:
+  """a @ b, not computed yet: `acc += a @ b` accumulates into acc's Dst tile; anywhere else it becomes a new tile."""
+  __slots__ = ("a", "b")
+  def __init__(self, a: TileView, b: TileView): self.a, self.b = a, b
 
 @dataclass(frozen=True, slots=True)
 class L1Buf:
@@ -153,6 +183,7 @@ class DstBuf:
     return self._k
   def __add__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.ADD, self, o)
   def __radd__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.ADD, self, o)
+  def __matmul__(self, o): raise TypeError("`@` takes tensor tiles (t[i, j:j + w]), not values already in Dst")
   def __sub__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.SUB, self, o)
   def __rsub__(self, o: float | int) -> DstBuf: return self.k._binary(VecBin.ADD, -self, o)
   def __mul__(self, o: VecSrc) -> DstBuf: return self.k._binary(VecBin.MUL, self, o)
@@ -286,6 +317,11 @@ class Move: dst: DstBuf | SrcReg; src: DstBuf | SrcReg; n: int; face0: int = 0  
 class Zero: dst: DstBuf; n: int
 @dataclass(slots=True)
 class MatmulTile: dst: DstBuf; fid: int = 2; xpose_a: bool = False; keep_a: bool = False; keep_b: bool = False
+@dataclass(slots=True)
+class Mvmul:
+  """dst (one 8x16 face) += sum over t < n of SrcB rows [8t, 8t+8) @ SrcA rows [16t, 16t+16): n K steps of one MVMUL
+  each (n <= 4: a SrcA bank is 64 rows), repeated over `fid` fidelity phases (4: exact for bf16 x bf16)."""
+  dst: DstBuf; n: int; fid: int = 4; keep_a: bool = False; keep_b: bool = False
 @dataclass(slots=True)
 class FpuElw:
   op: FpuOp; dst: DstBuf; n: int; bcast: Broadcast = Broadcast.NONE; acc: bool = False
@@ -468,16 +504,43 @@ class Kernel:
 
   def tensor(self, name: str, dtype: DType, layout: Layout, size: tuple[int, ...], space: Space = Space.DRAM) -> Tensor:
     """A tiled tensor argument (what a tiled Buffer becomes in a @bh.kernel)."""
-    if layout.cols != 16 or layout.rows != 8: raise NotImplementedError(f"kernels load and store T(8) tensors so far, got {layout}")
+    if layout.cols != 16 or layout.rows not in (8, 16): raise NotImplementedError(f"kernels use T(8) / T(16) tensors so far, got {layout}")
     if dtype not in (dtypes.bf16, dtypes.fp32): raise NotImplementedError(f"tensor dtype {dtype} (bf16 / fp32 so far)")
     return Tensor(self, self.param(name, space, dtype), layout, layout.tiles(size), tuple(size))
   def load_tiles(self, t: Tensor, i: Scalar, j: Scalar, w: int = 1) -> DstBuf:
     """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
     tb = t.tile_bytes
-    if t.l1 is not None: return self.load(t.l1, t.dtype, faces=w, off=(i * t.shape[1] + j) * tb)
+    if t.l1 is not None: return self.load(t.l1, t.dtype, faces=w * t.layout.rows // 8, off=(i * t.shape[1] + j) * tb)
     buf = self.l1(w * tb, depth=4, dtype=t.dtype)
     self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
-    return self.load(buf, t.dtype, faces=w)
+    return self.load(buf, t.dtype, faces=w * t.layout.rows // 8)
+  def _tiles_to(self, v: TileView, reg: SrcReg) -> None:
+    """Unpack the tiles of a view into SrcA / SrcB, in order (row-major over the view), staged through L1 unless
+    the tensor is already there."""
+    t, tb = v.t, v.t.tile_bytes
+    faces = v.h * v.w * t.layout.rows // 8
+    if t.l1 is not None:
+      if v.h != 1: raise NotImplementedError(f"{v}: multi-row views of an L1 tensor")
+      self.load(t.l1, t.dtype, faces=faces, off=(v.i * t.shape[1] + v.j) * tb, out=reg); return
+    buf = self.l1(v.h * v.w * tb, depth=4, dtype=t.dtype)
+    for r in range(v.h):   # each row of tiles is contiguous; rows are a band apart
+      self.dma_read(buf, t.param, v.w * tb, l1_off=r * v.w * tb, ext_off=((v.i + r) * t.shape[1] + v.j) * tb)
+    self.load(buf, t.dtype, faces=faces, out=reg)
+
+  def matmul(self, acc: DstBuf, p: MatProduct, *, fid: int = 4) -> DstBuf:
+    """acc (one 8x16 tile) += a @ b: a = x[i, k:k + n] (T(8): 8 rows x 16n of K), b = w[k:k + n, j] (T(16): 16n of K x
+    16 columns), n <= 4. a unpacks to SrcB, b to SrcA, one MVMUL per K tile."""
+    a, b = p.a, p.b
+    if a.t.layout.rows != 8 or b.t.layout.rows != 16: raise ValueError(f"{a} @ {b}: x must be T(8), w T(16)")
+    if a.h != 1 or b.w != 1 or a.w != b.h: raise ValueError(f"{a} @ {b}: need x[i, k:k + n] @ w[k:k + n, j]")
+    if not 1 <= a.w <= 4: raise ValueError(f"{a} @ {b}: 1..4 K tiles per product (one SrcA bank)")
+    if a.t.dtype is not dtypes.bf16 or b.t.dtype is not dtypes.bf16: raise NotImplementedError("bf16 operands so far")
+    if acc.faces != 1: raise ValueError(f"matmul accumulates into one 8x16 tile, got {acc}")
+    self._tiles_to(a, SrcReg.B)
+    self._tiles_to(b, SrcReg.A)
+    self._emit(Mvmul(acc, a.w, fid))
+    return acc
+
   def stage(self, t: Tensor, i: Scalar, *, depth: int = 2) -> Tensor:
     """Row band i of t (all its column tiles) read into this core's L1 with one DMA; indexing the result
     (`xs[0, j:j + w]`) reads that copy, so a band used twice is read from DRAM once. The copy is a CB slot of `depth`:
@@ -764,9 +827,17 @@ class Kernel:
   # ---- Vector unit (SFPU): each op makes a new Dst value, or writes `out` ----
   def _out(self, x: DstBuf, out: DstBuf | None, faces: int | None = None) -> DstBuf:
     return self.dst(x.faces if faces is None else faces, dtype=x.fmt) if out is None else out
+  def _val(self, x):
+    """A Dst value from a value, a tile view (loaded now) or a matrix product (computed into a new tile)."""
+    if isinstance(x, TileView): return x.value()
+    if isinstance(x, MatProduct): return self.matmul(self.vimm(0.0, 1), x)
+    return x
   def _unary(self, op: VecUnary, x: DstBuf, out: DstBuf | None = None) -> DstBuf:
+    x = self._val(x)
     res = self._out(x, out); self._emit(VUnary(op, res, x, x.faces)); return res
   def _binary(self, op: VecBin, a: DstBuf, b: VecSrc, out: DstBuf | None = None) -> DstBuf:
+    if isinstance(b, MatProduct) and op is VecBin.ADD and out is a: return self.matmul(a, b)   # acc += x @ w
+    a, b = self._val(a), self._val(b)
     if isinstance(b, DstBuf) and b.faces != a.faces:   # a one-tile operand repeats across the other's tiles
       if b.faces == 1: b = self.expand(b, a.faces)
       elif a.faces == 1 and out is None: a = self.expand(a, b.faces)
@@ -774,12 +845,15 @@ class Kernel:
     res = self._out(a, out); self._emit(VBin(op, res, a, b, a.faces)); return res
   def expand(self, x: DstBuf, faces: int) -> DstBuf:
     """Repeat a one-tile (8x16) value `faces` times."""
+    x = self._val(x)
     if x.faces != 1: raise ValueError(f"expand needs a one-face value, got {x.faces}")
     res = self.dst(faces, dtype=x.fmt); self._emit(VExpand(res, x, faces)); return res
   def row_sum(self, x: DstBuf) -> DstBuf:
     """Per-row sum over all columns of a band of 8x16 tiles: one tile, the row's sum in every column."""
+    x = self._val(x)
     res = self.dst(1, dtype=x.fmt); self._emit(VRowReduce(Reduce.ADD, res, x, x.faces)); return res
   def row_max(self, x: DstBuf) -> DstBuf:
+    x = self._val(x)
     res = self.dst(1, dtype=x.fmt); self._emit(VRowReduce(Reduce.MAX, res, x, x.faces)); return res
   def vimm(self, val: float | int | SVal, faces: int, *, dtype: DType = dtypes.fp32, out: DstBuf | None = None) -> DstBuf:
     res = self.dst(faces, dtype=dtype) if out is None else out

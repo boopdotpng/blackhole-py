@@ -6,7 +6,7 @@ from .. import fw
 from ..dtype import dtypes
 from . import ir
 
-FPU_OPS = (ir.Zero, ir.MatmulTile, ir.FpuElw, ir.Move)
+FPU_OPS = (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw, ir.Move)
 SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask,
             ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift, ir.VRowReduce, ir.VExpand)
 SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
@@ -294,11 +294,12 @@ def _dst_reads(op) -> list[ir.DstBuf]:
   if isinstance(op, ir.VColInsert): return [op.dst, op.src]
   if isinstance(op, ir.VColMask): return [op.dst]
   if isinstance(op, ir.Store): return [op.src]
+  if isinstance(op, ir.Mvmul): return [op.dst]   # accumulates
   if isinstance(op, ir.Move) and isinstance(op.src, ir.DstBuf): return [op.src]
   return []
 
 def _dst_writes(op) -> list[ir.DstBuf]:
-  if isinstance(op, (ir.Zero, ir.MatmulTile, ir.FpuElw) + SFPU_OPS): return [op.dst]
+  if isinstance(op, (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw) + SFPU_OPS): return [op.dst]
   if isinstance(op, (ir.Load, ir.Move)) and isinstance(op.dst, ir.DstBuf): return [op.dst]
   return []
 
@@ -1036,7 +1037,7 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
       out["trisc1"].append(ir.StallOp("math|sfpu", "math|sfpu") if unit == "unknown" else
                            ir.StallOp("sfpu", "math") if is_sfpu else ir.StallOp("math", "sfpu"))
     t1_unit[0] = unit
-    if isinstance(op, (ir.MatmulTile, ir.FpuElw)):
+    if isinstance(op, (ir.MatmulTile, ir.Mvmul, ir.FpuElw)):
       out["trisc1"].append(ir.StallOp("math", "srca_vld|srcb_vld"))
       out["trisc1"].append(op)
       if not op.keep_a: out["trisc1"].append(ir.BankOp("rel_a"))

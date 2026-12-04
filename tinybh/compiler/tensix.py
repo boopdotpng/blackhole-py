@@ -352,6 +352,16 @@ class FpuEmitter:
           a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
         self.st.misc["mm_replay"] = (base_row, op.xpose_a)
       a.tt(isa.SETRWC(mask=0xF))
+    elif isinstance(op, ir.Mvmul):
+      # One MVMUL per K tile: SrcB advances 8 rows, SrcA 16; the last of a phase clears both and steps the fidelity
+      # phase. SETRWC resets every counter (fidelity included) at the end.
+      base_row = self.layout.dst_base[op.dst.name] * 8
+      self.st.set_thd(a, *self._am(1, srca_incr=16, srcb_incr=8), *self._am(2, srca_clear=1, srcb_clear=1, fidelity_incr=1))
+      self.st.misc.pop("mm_replay", None)
+      a.tt(isa.SETRWC(mask=0xF))
+      for _ in range(op.fid):
+        for t in range(op.n): a.tt(isa.MVMUL(addr_mod=2 if t + 1 == op.n else 1, dst=base_row))
+      a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):
       fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]
       bc = {ir.Broadcast.NONE: isa.Broadcast.NONE, ir.Broadcast.ROW: isa.Broadcast.ROW,

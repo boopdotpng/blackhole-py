@@ -27,6 +27,7 @@ class Work:
 def _cost(op, k: ir.Kernel) -> tuple[float, float, float]:
   """(matrix flops, FPU elementwise values, SFPU values) for one execution of op."""
   if isinstance(op, ir.MatmulTile): return 2.0 * op.dst.faces * FACE * 32, 0, 0   # [M x 32] += [M x 32] @ [32 x 32]
+  if isinstance(op, ir.Mvmul): return 2.0 * 8 * 16 * 16 * op.n, 0, 0   # n MVMULs of 8x16 @ 16x16
   if isinstance(op, ir.FpuElw): return 0, op.n * FACE, 0
   if isinstance(op, (ir.VBin, ir.VUnary, ir.VSel, ir.VReduce, ir.VRowReduce)): return 0, 0, op.n * FACE
   if isinstance(op, ir.VTileReduce): return 0, 0, 8 * FACE

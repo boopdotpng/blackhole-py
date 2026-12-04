@@ -4,6 +4,7 @@ device loop. Run this file to check each kernel on card 0 against numpy."""
 import numpy as np
 import tinybh as bh
 from tinybh import dtypes
+from tinybh.layout import T
 
 @bh.kernel
 def add(k, x, y, out, *, w: int = 1):
@@ -34,6 +35,20 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
     for j in range(0, cols, chunk):
       out[i, j:j + chunk] = xi[0, j:j + chunk] * scale * gamma[0, j:j + chunk]
 
+@bh.kernel
+def matmul(k, x, w, out, *, kb: int = 4):
+  """out = x @ w: x [M, K] in T(8) tiles, w [K, N] in T(16) tiles (16 x 16), out [M, N] in T(8). Each core takes
+  output tiles (8 rows x 16 columns) round-robin and accumulates kb K tiles per matrix-unit step."""
+  rows, kt = x.shape
+  cols = out.shape[1]
+  assert kt % kb == 0, f"{kt} K tiles in steps of {kb}"
+  for t in range(k.core_id, rows * cols, k.num_cores):
+    i, j = t // cols, t % cols
+    acc = k.vimm(0.0, 1)
+    for kk in range(0, kt, kb):
+      acc += x[i, kk:kk + kb] @ w[kk:kk + kb, j]
+    out[i, j] = acc
+
 def _check(name, got, want, tol):
   err = np.abs(got - want).max() / max(1e-6, np.abs(want).max())
   print(f"{'PASS' if err <= tol else 'FAIL'}  {name}: max rel err {err:.2e}")
@@ -47,6 +62,13 @@ def _rms(rng, T, D):
   xr = xb.numpy()
   want = xr / np.sqrt((xr * xr).mean(-1, keepdims=True) + 1e-6) * g
   return _check(f"rmsnorm [{T},{D}]", ob.numpy(), want, 2e-3)
+
+def _mm(rng, M, K, N, kb):
+  a, b = rng.standard_normal((M, K)).astype(np.float32), rng.standard_normal((K, N)).astype(np.float32)
+  x, w = bh.array(a, dtypes.bf16), bh.array(b, dtypes.bf16, layout=T(16))
+  o = bh.zeros((M, N), dtypes.fp32)
+  matmul(x, w, o, kb=kb).wait()
+  return _check(f"matmul [{M},{K}] @ [{K},{N}] kb={kb}", o.numpy(), x.numpy() @ w.numpy(), 1e-3)
 
 @bh.kernel
 def plus_one(k, x, out):
@@ -76,6 +98,8 @@ if __name__ == "__main__":
   add(x, y, o).wait()
   ok &= _check("add bf16+fp32->bf16 [20,300]", o.numpy(), x.numpy() + b, 1e-2)
 
+  for M, K, N, kb in ((24, 128, 48, 4), (8, 64, 16, 1), (20, 100, 40, 1), (64, 512, 256, 4)):
+    ok &= _mm(rng, M, K, N, kb)
   for T, D in ((5, 2304), (3, 300)):
     ok &= _rms(rng, T, D)
   ok &= _pad(rng)
