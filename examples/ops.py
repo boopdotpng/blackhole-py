@@ -1,5 +1,6 @@
 """Kernels in the tiled style, brought up one at a time. Tensors are T(8) (8x16 tiles) unless noted; indices are tile
-coordinates. Run this file to check each kernel on card 0 against numpy."""
+coordinates. Every core runs the whole kernel; k.core_id (0..k.num_cores-1) picks its share. `for` over `range` is a
+device loop. Run this file to check each kernel on card 0 against numpy."""
 import numpy as np
 import tinybh as bh
 from tinybh import dtypes
@@ -7,7 +8,7 @@ from tinybh import dtypes
 @bh.kernel
 def add(k, x, y, out):
   rows, cols = out.shape
-  for _, t in k.work_items(rows * cols):
+  for t in range(k.core_id, rows * cols, k.num_cores):
     i, j = t // cols, t % cols
     out[i, j] = x[i, j] + y[i, j]
 
@@ -17,13 +18,13 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
   rows, cols = x.shape
   assert cols % chunk == 0
   inv_n = 1.0 / x.size[-1]   # real column count; pad columns are zero and add nothing to the sum
-  for _, i in k.work_items(rows):
+  for i in range(k.core_id, rows, k.num_cores):
     ss = k.vimm(0.0, 1)
-    for j in k.range(0, cols, chunk):
+    for j in range(0, cols, chunk):
       v = x[i, j:j + chunk]
       ss += k.row_sum(v * v)
     scale = k.rsqrt(ss * inv_n + eps)
-    for j in k.range(0, cols, chunk):
+    for j in range(0, cols, chunk):
       out[i, j:j + chunk] = x[i, j:j + chunk] * scale * gamma[0, j:j + chunk]
 
 def _check(name, got, want, tol):
@@ -43,7 +44,7 @@ def _rms(rng, T, D):
 @bh.kernel
 def plus_one(k, x, out):
   rows, cols = out.shape
-  for _, t in k.work_items(rows * cols):
+  for t in range(k.core_id, rows * cols, k.num_cores):
     i, j = t // cols, t % cols
     out[i, j] = x[i, j] + 1.0
 

@@ -503,7 +503,13 @@ class Kernel:
   @property
   def core_y(self) -> SVal: return self._core("y")
   @property
-  def core_id(self) -> SVal: return self._core("id")
+  def core_id(self) -> SVal:
+    """This core's index in the launch, 0..num_cores-1 (column-major over the launch grid)."""
+    if self.grid is not None and len(self.grid) == 2 and self.grid[1] != 10 and self._role is None:
+      return self.core_x * self.grid[1] + self.core_y   # hardware CORE_ID counts 10 rows per column
+    return self._core("id")
+  @property
+  def num_cores(self) -> int: return self.worker_count
   @property
   def core_device(self) -> SVal: return self._core("device")
   def imm(self, val: int, name: str = "") -> SVal: d = self._new_s(name); self._emit(SImm(d, val)); return d
@@ -535,7 +541,7 @@ class Kernel:
     with self._scope(node.body, node, iv=iv): yield iv
 
   def range(self, start: Scalar, end: Scalar | None = None, step: int = 1):
-    """`for i in k.range(...)`: always a device loop (Python `range` with int bounds unrolls in @bh.kernel code)."""
+    """A device loop for code outside the @bh.kernel rewrite (inside kernels, plain `range` does the same)."""
     if end is None: start, end = 0, start
     with self.loop(start, end, step) as iv: yield iv
 
@@ -556,20 +562,6 @@ class Kernel:
     if self._worker_count is not None: return self._worker_count
     if self.grid is None or self.grid == (14, 10): return 138
     return self.grid[0] if len(self.grid) == 1 else self.grid[0] * self.grid[1]
-
-  def work_items(self, total: Scalar):
-    """Iterate (local iteration, global item) assigned round-robin over this launch."""
-    rank = self.core_id if self.grid is None or len(self.grid) == 1 or self.grid[1] == 10 else self.core_x * self.grid[1] + self.core_y
-    workers = self.worker_count
-    for j in self.range((total + workers - 1 - rank) // workers):
-      yield j, rank + j * workers
-
-  @contextmanager
-  def for_units(self, total: Scalar, workers: int):
-    """Distribute `total` work items cyclically across `workers` cores, yielding `(local_idx, global_unit)`."""
-    units = (total + workers - 1 - self.core_id) // workers
-    with self.loop(0, units) as j:
-      yield j, self.core_id + j * workers
 
   # ---- DMA & sync (BRISC = NoC0, NCRISC = NoC1) ----
   @contextmanager

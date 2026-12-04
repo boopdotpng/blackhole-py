@@ -177,7 +177,7 @@ class GridBcast:
         return out
       # Rect slot j, with the leaders that have one (None: every leader)
       slots: list[tuple[Rect, Scalar | None]] = []
-      for j in range(builtins.max(len(rs) for _, rs in groups)):
+      for j in bh.unroll(builtins.max(len(rs) for _, rs in groups)):
         have = [i for i, (_, rs) in enumerate(groups) if j < len(rs)]
         rs = [groups[i][1][j] if i in have else groups[have[0]][1][j] for i in range(len(groups))]
         rect = Rect(*(pick([getattr(r, f) for r in rs]) for f in ("x0", "y0", "x1", "y1")))
@@ -261,11 +261,11 @@ class McastRing:
   @bh.func
   def _wait_credits(self, target: Scalar):
     k = self.k
-    for y in range(1, self.last_rows):
+    for y in bh.unroll(1, self.last_rows):
       k.wait(self.sf_cred, target, idx=y, role=self.role)
     if self.last_rows < self.rows:
       if k.core_x < self.last_x:
-        for y in range(self.last_rows, self.rows):
+        for y in bh.unroll(self.last_rows, self.rows):
           k.wait(self.sf_cred, target, idx=y, role=self.role)
 
   @bh.func
@@ -282,7 +282,7 @@ class McastRing:
     k = self.k
     if self.lead:
       k.dma_wait(self.tid_base + s % self.ahead, noc=self.noc)
-      for offset in range(0, self.slot_bytes, fw.NOC_MAX_BURST):
+      for offset in bh.unroll(0, self.slot_bytes, fw.NOC_MAX_BURST):
         size = builtins.min(fw.NOC_MAX_BURST, self.slot_bytes - offset)
         # Publish the slot only after the final packet.
         k.dma_mcast(self.buf, self.buf, self.rect, size, self.sf_a, s + int(offset + size == self.slot_bytes),

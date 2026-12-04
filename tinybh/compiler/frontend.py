@@ -1,7 +1,9 @@
 """Plain Python control flow in kernels: `@bh.kernel` / `@bh.func` rewrite the function's AST once so that `if`, `for ...
 in range(...)`, comparisons, `and` / `or` / `not` and `if c: continue` work on device scalars (SVal) as well as on
-Python values. Python values keep Python semantics (the trace unrolls / specializes), SVals become device code."""
+Python values. `if` on a Python value specializes the trace, on an SVal it becomes a device branch. `for i in range(...)`
+is always a device loop (body traced once, i a device value); `bh.unroll(...)` unrolls in Python instead."""
 import ast, inspect, textwrap
+from contextlib import contextmanager
 from .ir import SVal
 
 _CMP = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}
@@ -41,12 +43,28 @@ def or_(*fs):
     elif w: return w
   return v
 
+_tracing: list = []   # kernels being traced by @bh.kernel (innermost last)
+
+@contextmanager
+def tracing(k):
+  _tracing.append(k)
+  try: yield
+  finally: _tracing.pop()
+
 def range_(*args):
-  if not any(isinstance(a, SVal) for a in args): yield from range(*args); return
+  """`for i in range(...)` in kernel code: one device loop whose body is traced once (use `bh.unroll` to unroll)."""
   start, end, step = (0, args[0], 1) if len(args) == 1 else (args[0], args[1], args[2] if len(args) > 2 else 1)
-  if not isinstance(step, int): raise TypeError("a device loop's step must be a Python int")
-  k = next(a for a in args if isinstance(a, SVal))._k
+  if not isinstance(step, int) or step <= 0: raise TypeError(f"a device loop's step must be a positive Python int, got {step}")
+  sv = next((a for a in args if isinstance(a, SVal)), None)
+  if sv is None:
+    n = len(range(start, end, step))
+    if n <= 1 or not _tracing: yield from range(start, end, step); return   # 0 or 1 trips (or no kernel): no loop needed
+  k = sv._k if sv is not None else _tracing[-1]
   with k.loop(start, end, step) as iv: yield iv
+
+def unroll(*args):
+  """`for i in bh.unroll(...)`: a Python loop in kernel code; the body is traced once per iteration with i a Python int."""
+  return range(*args)
 
 class If:
   """`for _ in c.then(): ...` / `for _ in c.orelse(): ...`: the body runs once (device if, or a true Python value) or

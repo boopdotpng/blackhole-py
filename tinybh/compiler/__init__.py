@@ -201,10 +201,10 @@ class TracedKernel:
     if (k := self.cache.get(key)) is None:
       if self._body is None: self._body = frontend.rewrite(self.fn)
       k = Kernel(self.fn.__name__, grid, tile_rows=rows, worker_count=workers)
-      self._body(k, *[k.arg_u32(n) if isinstance(v, int) else
-                      k.tensor(n, v.dtype, v.layout, v.shape) if getattr(v, "layout", None) is not None else
-                      k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype)
-                      for n, v in rt.items()], **consts)
+      with frontend.tracing(k): self._body(k, *[k.arg_u32(n) if isinstance(v, int) else
+                                                k.tensor(n, v.dtype, v.layout, v.shape) if getattr(v, "layout", None) is not None else
+                                                k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype)
+                                                for n, v in rt.items()], **consts)
       self.cache[key] = k
     return k
 
