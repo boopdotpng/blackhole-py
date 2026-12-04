@@ -26,7 +26,8 @@ g = bh.array(np.ones((32, 32)), dtypes.bf16)
 y = bh.zeros((32, 32))                                 # bf16 by default
 
 rmsnorm(x, g, y, width=1024).wait()                 # eager: one launch
-rmsnorm(x, g, y, width=1024, profile=True)          # eager, runs alone, prints its time and every hardware counter
+rmsnorm(x, g, y, width=1024, profile=True)          # eager, runs alone: time, DRAM GB/s and FLOPS vs peak, stalls
+rmsnorm(x, g, y, width=1024, profile="full")        # ... plus every Tensix event counter per core
 
 @bh.graph                                 # graph: every kernel call in the function, replayed as one submission
 def step(x, g, y):

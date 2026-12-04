@@ -60,6 +60,7 @@ class Sample:
   ev: dict[str, np.ndarray]      # Tensix events per worker
   noc: dict[str, np.ndarray]     # worker NIU deltas [2 nocs, workers] per counter
   dram: dict[str, np.ndarray]    # DRAM port NIU deltas [2 nocs, ports]
+  work: Any = None               # compiler.work.Work: what the kernel asked of each core (None: not counted)
 
 
 class HwCounters:
@@ -101,17 +102,55 @@ class HwCounters:
           ev[e][j] = rd(core, DEBUG + out_h)
     return cycles, ev
 
-def format_sample(s: Sample) -> str:
+def _si(v: float, unit: str) -> str:
+  for p, d in (("T", 1e12), ("G", 1e9), ("M", 1e6), ("K", 1e3)):
+    if abs(v) >= d: return f"{v / d:.2f} {p}{unit}"
+  return f"{v:.0f} {unit}"
+
+def summary(s: Sample) -> list[str]:
+  """Achieved rates against the chip's peaks, and where the cores' time went."""
+  from .compiler.work import DRAM_PIN_GBS, MVMUL_FLOPS, SFPU_LANES
+  n, sec = len(s.workers), s.us * 1e-6
+  dram_rd = int(s.dram["slv_rd_words"].sum()) * NOC_WORD
+  dram_wr = int((s.dram["slv_np_wr_words"] + s.dram["slv_p_wr_words"]).sum()) * NOC_WORD
+  out = []
+  if sec > 0:
+    gbs = (dram_rd + dram_wr) / sec / 1e9
+    line = (f"  dram     {_si(dram_rd + dram_wr, 'B')} at the DRAM ports (rd {_si(dram_rd, 'B')}, wr {_si(dram_wr, 'B')})  "
+            f"{gbs:.1f} GB/s = {100 * gbs / DRAM_PIN_GBS:.0f}% of {DRAM_PIN_GBS} pin")
+    if (w := s.work) is not None and (asked := w.dram_rd.sum() + w.dram_wr.sum()):
+      line += f"  · kernel moves {_si(asked, 'B')} ({(dram_rd + dram_wr) / asked:.2f}x at the ports)"
+    out.append(line)
+  if (w := s.work) is not None and sec > 0:
+    clk = AICLK_MHZ * 1e6
+    mm, elw, sf = w.mm_flops.sum(), w.elw_ops.sum(), w.sfpu_ops.sum()
+    parts = []
+    if mm: parts.append(f"matrix {_si(mm / sec, 'FLOPS')} = {100 * mm / sec / (MVMUL_FLOPS * clk * n):.1f}% of MVMUL peak")
+    if elw: parts.append(f"fpu elementwise {_si(elw / sec, 'op/s')}")
+    if sf: parts.append(f"sfpu {_si(sf / sec, 'op/s')} = {100 * sf / sec / (SFPU_LANES * clk * n):.1f}% of SFPU peak")
+    asked = w.dram_rd.sum() + w.dram_wr.sum()
+    if parts: out.append("  compute  " + "  ·  ".join(parts) + (f"  ·  {(mm + elw + sf) / asked:.2f} op/B" if asked else ""))
+    per = w.mm_flops + w.elw_ops + w.sfpu_ops + w.dram_rd + w.dram_wr
+    if per.mean() > 0:
+      out.append(f"  balance  busiest core has {per.max() / per.mean():.2f}x the mean work; core windows "
+                 f"{int(s.cycles.min())}..{int(s.cycles.max())} cycles" + ("" if w.exact else "  (work estimated: data-dependent control flow)"))
+  window = np.maximum(s.cycles, 1)
+  pct = lambda e: 100 * float(np.mean(s.ev[e] / window))
+  out.append(f"  time     math busy {pct('math'):.0f}% (fpu {pct('fpu'):.0f}%, sfpu {pct('sfpu'):.0f}%)  "
+             f"unpack busy {pct('unpack0_busy'):.0f}%  pack busy {pct('pack_busy'):.0f}%  ·  waiting: "
+             f"math on unpacked data {pct('wait_srca_valid'):.0f}%, pack on math {pct('wait_sem_t2'):.0f}%, "
+             f"math on pack {pct('wait_sem_t1'):.0f}%")
+  return out
+
+def format_sample(s: Sample, full: bool = False) -> str:
   kib = lambda words: f"{int(words) * NOC_WORD / 1024:.1f} KiB"
-  dram_rd, dram_wr = s.dram["slv_rd_words"].sum(), (s.dram["slv_np_wr_words"] + s.dram["slv_p_wr_words"]).sum()
   noc_rd, noc_wr = s.noc["rd_words"].sum(), (s.noc["np_wr_words"] + s.noc["p_wr_words"]).sum()
   cyc = s.cycles if len(s.cycles) else np.zeros(1, np.int64)
   lines = [f"{s.name}: {s.us:.2f} us ({s.us * AICLK_MHZ:.0f} cycles @ {AICLK_MHZ} MHz) on {len(s.workers)} cores, "
-           f"core window {cyc.mean():.0f} cycles (min {cyc.min()}, max {cyc.max()})",
+           f"core window {cyc.mean():.0f} cycles (min {cyc.min()}, max {cyc.max()})", *summary(s),
            # noc rd: bytes workers pulled in (DRAM + L1); l1 served: bytes other cores read from workers
-           f"  dram rd {kib(dram_rd)}  wr {kib(dram_wr)}   noc rd {kib(noc_rd)}  wr {kib(noc_wr)}  "
-           f"l1 served {kib(s.noc['slv_rd_words'].sum())}"]
-  if s.us > 0: lines[-1] += f"   dram {int(dram_rd + dram_wr) * NOC_WORD / s.us / 1e3:.1f} GB/s"
+           f"  noc      rd {kib(noc_rd)}  wr {kib(noc_wr)}  l1 served {kib(s.noc['slv_rd_words'].sum())}"]
+  if not full: return "\n".join(lines)
   hdr = f"  {'event':<22} {'mean/core':>12} {'min':>10} {'max':>10} {'% window':>9}"
   lines += [hdr, "  " + "-" * (len(hdr) - 2)]
   window = np.maximum(s.cycles, 1)
@@ -119,7 +158,10 @@ def format_sample(s: Sample) -> str:
     lines.append(f"  {e:<22} {v.mean():>12.1f} {v.min():>10} {v.max():>10} {100 * np.mean(v / window):>8.1f}%")
   return "\n".join(lines)
 
-def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], Any]) -> Any:
+def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], Any], work: Any = None,
+                   full: bool = False) -> Any:
+  """Run one launch alone and print its time, achieved DRAM bandwidth / FLOPS against peak, and where the cores'
+  time went (full=True: every Tensix event). The Sample is kept as dev.last_profile."""
   if dev._counters is None: dev._counters = HwCounters(dev)
   c, workers = dev._counters, list(workers)
   dev.synchronize()   # nothing else in flight: the NIU counters run freely
@@ -133,7 +175,8 @@ def profile_launch(dev: Any, workers: Sequence, name: str, launch: Callable[[], 
   for k in ("slv_rd_words", "slv_rd_reqs"):
     noc[k][0] = np.maximum(noc[k][0] - HOST_READS_WORKER, 0)
     dram[k][0] = np.maximum(dram[k][0] - HOST_READS_DRAM, 0)
-  print(format_sample(Sample(name, max(0, t1 - t0) / AICLK_MHZ, workers, cycles, tensix, noc, dram)))
+  dev.last_profile = Sample(name, max(0, t1 - t0) / AICLK_MHZ, workers, cycles, tensix, noc, dram, work)
+  print(format_sample(dev.last_profile, full))
   return ev
 
 
