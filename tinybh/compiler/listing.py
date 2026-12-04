@@ -61,7 +61,7 @@ def _args(op) -> str:
   if isinstance(op, ir.Store): return f"{_v(op.l1)} ← {_v(op.src)}" + _rest(op, {"l1", "src"})
   if isinstance(op, ir.Move): return f"{_v(op.dst)} ← {_v(op.src)}" + _rest(op, {"src"})
   if isinstance(op, ir.StallOp): return f"{op.stall} until {op.wait}"
-  if isinstance(op, ir.CbOp): return _v(op.buf)
+  if isinstance(op, ir.CbOp): return _v(op.buf) + ("" if op.n is None else f" {_v(op.n)} B")
   if isinstance(op, ir.SemOp): return f"s{op.sem}  stall={op.stall}"
   if isinstance(op, ir.BankOp): return ""
   if isinstance(op, ir.VBin) and (sym := _INFIX.get(op.op.value)):

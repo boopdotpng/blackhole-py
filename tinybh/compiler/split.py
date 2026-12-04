@@ -1,5 +1,6 @@
 """Pass 1 & 2: L1/Dst layout allocation (with Dst liveness reuse), 1 -> 5 core projection, scalar DCE, and mechanical sync derivation."""
 from __future__ import annotations
+import dataclasses
 from dataclasses import dataclass, field, replace
 from .. import fw
 from ..dtype import dtypes
@@ -844,10 +845,114 @@ def split_kernel(k: ir.Kernel) -> SplitProgram:
 
   raw = project(ops)
   _verify_raw_balance(raw, lay)
+  raw = {r: _pipeline_dma(k, seq, r) for r, seq in raw.items()}
   pruned = {r: _flatten_raw(_prune_role(raw[r])) for r in ir.ROLES}
   sp = SplitProgram(k, lay, pruned)
   verify_split(sp)
   return sp
+
+def dma_cap(k: ir.Kernel) -> int:
+  """DRAM transfers a core keeps in flight. Measured on p150a (boop-docs dram_layout FINDINGS, research.md rule 2):
+  routers serve inputs round-robin by packet, so uncapped readers near the DRAM columns starve the rest (452 GB/s,
+  ~10x per-core spread at 139 cores); 1-2 in flight per core gives 511 GB/s at any transfer size from 1 to 16 KB.
+  Fewer cores need more in flight to cover the ~0.35 us DRAM round trip."""
+  if k.dma_cap is not None: return k.dma_cap
+  n = k.worker_count
+  return 2 if n >= 88 else 4 if n >= 42 else 8
+
+def _pipeline_dma(k: ir.Kernel, seq: list, role: ir.Role) -> list:
+  """Keep DRAM transfers in flight across loop iterations (BRISC reads, NCRISC writes).
+
+  In a loop body, a whole-buffer transfer framed by its CB handshake (`reserve, read, push` / `wait, write, pop`) is
+  issued asynchronously and published L iterations later: the push of a read (the pop of a write) waits for that
+  transfer's NoC transaction id first. Each stream rotates through L + 1 ids and addresses its slot `ahead` bytes past
+  the CB pointer. All of an iteration's transfers are issued before any is completed, so with L = 0 they still overlap.
+  The core keeps at most streams x (L + 1) transfers in flight, chosen to stay within dma_cap(k). The consumer side is
+  unchanged: it sees pushes in order, at most L iterations later. Loops whose data-movement core also waits on another
+  core (other than its own CB handshakes) are left alone: a delayed push could hold up the data it is waiting for."""
+  if role not in ("brisc", "ncrisc"): return seq
+  read = role == "brisc"
+  frame = ("reserve", "push") if read else ("wait", "pop")
+  xfer = ir.DmaRd if read else ir.DmaWr
+
+  def triples(body: list) -> list[int] | None:
+    found, i, rest = [], 0, []
+    while i < len(body):
+      if _is_triple(body, i): found.append(i); i += 3
+      else: rest.append(body[i]); i += 1
+    blocking = any(isinstance(o, (ir.Wait, ir.SemOp, ir.SLd, ir.Raw)) or isinstance(o, ir.CbOp) and o.kind in ("wait", "reserve")
+                   for o in _deep(rest))
+    return None if blocking else found
+
+  def _is_triple(body, i):
+    a, x, b = body[i:i + 3] if i + 2 < len(body) else (None, None, None)
+    return (isinstance(a, ir.CbOp) and a.kind == frame[0] and a.role == role and a.n is None and isinstance(x, xfer)
+            and x.l1 is a.buf and x.tid is None and x.l1_off == 0 and x.nbytes == a.buf.nbytes and a.buf.nbytes == a.buf.unit
+            and x.stride is None and isinstance(b, ir.CbOp) and b.kind == frame[1] and b.buf is a.buf and b.n is None)
+
+  def var() -> ir.SVal:
+    d = k._new_s(); d.mut = True; return d
+  def sbin(out: list, op: str, a, b) -> ir.SVal:
+    d = k._new_s(); out.append(ir.SBin(d, op, a, b)); return d
+
+  def loop(op: ir.Loop) -> list:
+    body = walk(op.body)
+    idx = triples(body)
+    if not idx: return [ir.Loop(op.iv, op.start, op.end, op.step, body)]
+    n = len(idx)
+    per = max(1, dma_cap(k) // n)
+    lp1 = 1 << (per.bit_length() - 1)                                     # L + 1, a power of two
+    lp1 = min(lp1, *(1 << (body[i].buf.depth.bit_length() - 1) for i in idx))
+    try: tid0 = k.alloc_tids(n * lp1, noc=0 if read else 1)
+    except ValueError: return [ir.Loop(op.iv, op.start, op.end, op.step, body)]
+    L = lp1 - 1
+    pre: list = []
+    cnt = var(); pre.append(ir.SMov(cnt, 0))
+    ahead = [var() for _ in idx]
+    for v in ahead: pre.append(ir.SMov(v, 0))
+    new_body, done = [], []
+    slot = sbin(new_body, "and", cnt, L) if L else 0
+    pos = 0
+    for s, i in enumerate(idx):
+      new_body.extend(body[pos:i]); pos = i + 3
+      a, x, b = body[i:i + 3]
+      u, tb = a.buf.unit, tid0 + s * lp1
+      tid = sbin(new_body, "add", slot, tb) if L else tb
+      av = ahead[s]
+      if L:
+        need = sbin(new_body, "add", av, u)
+        new_body.append(ir.CbOp(a.kind, a.buf, role, need))
+        new_body.append(dataclasses.replace(x, tid=tid, ahead=av))
+        new_body.append(ir.SMov(av, need))
+        old = sbin(done, "add", sbin(done, "and", sbin(done, "add", cnt, 1), L), tb)   # issued L iterations ago
+        full = sbin(done, "gt", av, L * u)
+        dec = [ir.DmaWait(old, x.noc, (), (), not read), ir.CbOp(b.kind, b.buf, role)]
+        dec.append(ir.SMov(av, sbin(dec, "sub", av, u)))
+        done.append(ir.If(full, dec, []))
+      else:
+        new_body.append(a)
+        new_body.append(dataclasses.replace(x, tid=tid))
+        done.append(ir.DmaWait(tid, x.noc, (), (), not read))
+        done.append(b)
+    new_body.extend(body[pos:])
+    new_body.extend(done)
+    if L: new_body.append(ir.SMov(cnt, sbin(new_body, "add", cnt, 1)))
+    post: list = []
+    if L:
+      for s, i in enumerate(idx):
+        x, b = body[i + 1], body[i + 2]
+        for t in range(lp1): post.append(ir.DmaWait(tid0 + s * lp1 + t, x.noc, (), (), not read))
+        post.append(ir.CbOp(b.kind, b.buf, role, ahead[s]))
+    return [*pre, ir.Loop(op.iv, op.start, op.end, op.step, new_body), *post]
+
+  def walk(ops: list) -> list:
+    out = []
+    for op in ops:
+      if isinstance(op, ir.Loop): out.extend(loop(op))
+      elif isinstance(op, ir.If): out.append(ir.If(op.cond, walk(op.then_body), walk(op.else_body)))
+      else: out.append(op)
+    return out
+  return walk(seq)
 
 def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
                     t1_unit: list, dst_dirty_t1: list, dst_pending_t0: list, raw_kind: str | None = None):

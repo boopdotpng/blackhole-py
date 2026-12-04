@@ -56,7 +56,7 @@ def _dst_off(op: ir.DmaMcast | ir.DmaPut) -> ir.Scalar: return op.off if op.dst_
 
 def emit_dma(a: RvAsm, op: ir.DmaRd | ir.DmaWr, layout: Layout, niu: int):
   is_wr = isinstance(op, ir.DmaWr)
-  l1_ptr(a, layout, op.l1, op.l1_off, A2, ROLE[niu] if is_wr else None)
+  l1_ptr(a, layout, op.l1, op.l1_off, A2, ROLE[niu] if is_wr else None, op.ahead)
   _mov(a, A0, op.ext_off)
   a.emit(isa.addi(rd=A1, rs1=a.args, imm=op.ext.offset))
   _mov(a, A3, op.nbytes)

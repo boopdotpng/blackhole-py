@@ -250,11 +250,13 @@ class BatchTid(IntEnum):
   WRITE = 2
 
 @dataclass(slots=True)
-class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None
+class DmaRd: l1: L1Buf; l1_off: Scalar; ext: Param; ext_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 0; tid: Scalar | None = None; ahead: Scalar = 0
+# DmaRd / DmaWr.ahead: on a CB ring, the transfer's slot is `ahead` bytes past the producer (read) / consumer (write)
+# pointer: the pipelined transfers the split issues before publishing the earlier ones.
 @dataclass(slots=True)
 class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs: tuple[L1Buf, ...] = (); wait_wr: bool = False
 @dataclass(slots=True)
-class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None; auto_route: bool = False
+class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None; auto_route: bool = False; ahead: Scalar = 0
 @dataclass(slots=True)
 class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None; device: Scalar | None = None
 @dataclass(slots=True)
@@ -339,6 +341,7 @@ class Kernel:
     if tile_rows not in (4, 8, 16, 32): raise ValueError("tile_rows must be 4, 8, 16 or 32")
     self.name, self.grid, self.tile_rows = name, grid, tile_rows
     self._worker_count = worker_count
+    self.dma_cap: int | None = None   # DRAM transfers in flight per core (None: split.dma_cap's measured default)
     self.params: list[Param] = []
     self.l1_bufs: list[L1Buf] = []
     self.sflags: list[SFlag] = []
@@ -470,13 +473,13 @@ class Kernel:
   def load_tiles(self, t: Tensor, i: Scalar, j: Scalar, w: int = 1) -> DstBuf:
     """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
     tb = t.tile_bytes
-    buf = self.l1(w * tb, dtype=t.dtype)
+    buf = self.l1(w * tb, depth=4, dtype=t.dtype)
     self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
     return self.load(buf, t.dtype, faces=w)
   def store_tiles(self, t: Tensor, i: Scalar, j: Scalar, value: DstBuf, w: int | None = None):
     if w is not None and w != value.faces: raise ValueError(f"storing {value.faces} tiles into a {w}-tile slice of {t}")
     tb = t.tile_bytes
-    buf = self.l1(value.faces * tb, depth=2, dtype=t.dtype)
+    buf = self.l1(value.faces * tb, depth=4, dtype=t.dtype)
     self.store(buf, value, t.dtype, edge=self._edge_mask(t, j, value.faces))
     self.dma_write(t.param, buf, value.faces * tb, ext_off=(i * t.shape[1] + j) * tb)
   def _edge_mask(self, t: Tensor, j: Scalar, w: int) -> Scalar | None:

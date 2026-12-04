@@ -6,11 +6,15 @@ import tinybh as bh
 from tinybh import dtypes
 
 @bh.kernel
-def add(k, x, y, out):
+def add(k, x, y, out, *, w: int = 1):
+  """Blocks of w tiles along a row, round-robin over the cores. w = one DRAM page (16 bf16 tiles) makes every
+  transfer one request to one bank, and concurrent cores' streams interleave page by page."""
   rows, cols = out.shape
-  for t in range(k.core_id, rows * cols, k.num_cores):
-    i, j = t // cols, t % cols
-    out[i, j] = x[i, j] + y[i, j]
+  assert cols % w == 0, f"{cols} column tiles in blocks of {w}"
+  nb = cols // w
+  for b in range(k.core_id, rows * nb, k.num_cores):
+    i, j = b // nb, b % nb * w
+    out[i, j:j + w] = x[i, j:j + w] + y[i, j:j + w]
 
 @bh.kernel
 def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):

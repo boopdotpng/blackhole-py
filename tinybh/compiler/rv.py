@@ -324,13 +324,16 @@ def _mod(a: RvAsm, r: int, m: int, tmp: int):
     else: a.li(tmp, m - 1); a.emit(isa.and_(rd=r, rs1=r, rs2=tmp))
   else: a.li(tmp, m); a.emit(isa.remu(rd=r, rs1=r, rs2=tmp))
 
-def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, role: ir.Role | None = None) -> int:
+def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, role: ir.Role | None = None,
+           ahead: ir.Scalar = 0) -> int:
   """rd = address of `buf + off`; for a ring buffer (depth > 1) in the current slot: the producer's slot when `role` is
   None, else that consumer's. Clobbers T1, T2 (and T0 unless rd is T0)."""
   a.addr_reg(layout.l1_addr[buf.name], off, rd)
   if buf.depth > 1 and buf.name in layout.cb_addr:
     tmp = T2 if rd == T0 else T0
     a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if role is None else layout.cb_cons_offset(buf.name, role)), tmp)
+    if not isinstance(ahead, int) or ahead >= 2048: a.emit(isa.add(rd=T1, rs1=T1, rs2=a.reg(ahead, T2)))
+    elif ahead: a.emit(isa.addi(rd=T1, rs1=T1, imm=ahead))
     _mod(a, T1, buf.ring, T2)   # byte counter -> offset in the ring
     a.emit(isa.add(rd=rd, rs1=rd, rs2=T1))
   return rd
