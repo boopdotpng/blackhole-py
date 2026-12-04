@@ -176,7 +176,7 @@ class TracedKernel:
   """`@bh.kernel`: `fn(k, *runtime, **consts)`. Parameters before `*` are runtime (a Buffer becomes a param, an int a u32
   arg); keyword-only ones are compile-time constants. The body's `if` / `for i in range(...)` / comparisons / and / or
   / not work on device values (frontend.py). Each new (grid, tile_rows, Buffer dtypes, constants) traces and compiles
-  once; Buffer shapes and int values are not part of the key."""
+  once; shapes of tiled Buffers are part of the key (kernels see them), int values and untiled shapes are not."""
   def __init__(self, fn, grid: tuple[int, ...] | None, tile_rows: int):
     self.fn, self.grid, self.tile_rows, self.cache, self._body = fn, grid, tile_rows, {}, None
     self.sig = inspect.signature(fn)
@@ -196,13 +196,13 @@ class TracedKernel:
     if grid is None and device is not None: grid = (device.cols, 10)
     workers = device.launch_grid(grid)[2] if device is not None else None
     key = (grid, workers, rows, tuple(int if isinstance(v, int) else (v.host, v.dtype, getattr(v, "layout", None),
-                                      v.stored if getattr(v, "layout", None) is not None else None) for v in rt.values()),
+                                      v.shape if getattr(v, "layout", None) is not None else None) for v in rt.values()),
            tuple(consts.items()))
     if (k := self.cache.get(key)) is None:
       if self._body is None: self._body = frontend.rewrite(self.fn)
       k = Kernel(self.fn.__name__, grid, tile_rows=rows, worker_count=workers)
       self._body(k, *[k.arg_u32(n) if isinstance(v, int) else
-                      k.tensor(n, v.dtype, v.layout, v.layout.tiles(v.stored)) if getattr(v, "layout", None) is not None else
+                      k.tensor(n, v.dtype, v.layout, v.shape) if getattr(v, "layout", None) is not None else
                       k.param(n, ir.Space.HOST if v.host else ir.Space.DRAM, v.dtype)
                       for n, v in rt.items()], **consts)
       self.cache[key] = k

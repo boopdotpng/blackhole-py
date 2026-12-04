@@ -16,7 +16,7 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
   """out = x / rms(x) * gamma over the columns of each row. gamma is [8, C] (one copy of the vector per tile row)."""
   rows, cols = x.shape
   assert cols % chunk == 0
-  inv_n = 1.0 / (cols * 16)
+  inv_n = 1.0 / x.size[-1]   # real column count; pad columns are zero and add nothing to the sum
   for _, i in k.work_items(rows):
     ss = k.vimm(0.0, 1)
     for j in k.range(0, cols, chunk):
@@ -31,6 +31,34 @@ def _check(name, got, want, tol):
   print(f"{'PASS' if err <= tol else 'FAIL'}  {name}: max rel err {err:.2e}")
   return err <= tol
 
+def _rms(rng, T, D):
+  xs, g = rng.standard_normal((T, D)).astype(np.float32), rng.standard_normal(D).astype(np.float32)
+  xb, gb = bh.array(xs, dtypes.bf16), bh.array(np.broadcast_to(g, (8, D)), dtypes.fp32)
+  ob = bh.zeros((T, D), dtypes.fp32)
+  rmsnorm(xb, gb, ob, chunk=8 if (D + 15) // 16 % 8 == 0 else 1).wait()
+  xr = xb.numpy()
+  want = xr / np.sqrt((xr * xr).mean(-1, keepdims=True) + 1e-6) * g
+  return _check(f"rmsnorm [{T},{D}]", ob.numpy(), want, 2e-3)
+
+@bh.kernel
+def plus_one(k, x, out):
+  rows, cols = out.shape
+  for _, t in k.work_items(rows * cols):
+    i, j = t // cols, t % cols
+    out[i, j] = x[i, j] + 1.0
+
+def _pad(rng):
+  """x + 1 maps 0 to 1: the store must still leave the pad columns zero (checked in the raw tiled memory)."""
+  a = rng.standard_normal((9, 40)).astype(np.float32)
+  o = bh.array(np.full((9, 40), 7.0, np.float32), dtypes.fp32)
+  plus_one(bh.array(a, dtypes.fp32), o).wait()
+  raw = o.layout.untilize(o.raw(), o.stored)            # [16, 48]: everything including padding
+  ok = _check("x + 1 [9,40] values", raw[:9, :40], a + 1, 1e-6)
+  pad = raw[:, 40:]
+  good = not pad[:9].any()
+  print(f"{'PASS' if good else 'FAIL'}  x + 1 [9,40] pad columns zero" + ("" if good else f": {pad[:9, :4]}"))
+  return ok and good
+
 if __name__ == "__main__":
   rng = np.random.default_rng(0)
   ok = True
@@ -40,12 +68,7 @@ if __name__ == "__main__":
   add(x, y, o).wait()
   ok &= _check("add bf16+fp32->bf16 [20,300]", o.numpy(), x.numpy() + b, 1e-2)
 
-  T, D = 5, 2304
-  xs, g = rng.standard_normal((T, D)).astype(np.float32), rng.standard_normal(D).astype(np.float32)
-  xb, gb = bh.array(xs, dtypes.bf16), bh.array(np.broadcast_to(g, (8, D)), dtypes.fp32)
-  ob = bh.zeros((T, D), dtypes.fp32)
-  rmsnorm(xb, gb, ob).wait()
-  xr = xb.numpy()
-  want = xr / np.sqrt((xr * xr).mean(-1, keepdims=True) + 1e-6) * g
-  ok &= _check(f"rmsnorm [{T},{D}]", ob.numpy(), want, 2e-3)
+  for T, D in ((5, 2304), (3, 300)):
+    ok &= _rms(rng, T, D)
+  ok &= _pad(rng)
   raise SystemExit(0 if ok else 1)

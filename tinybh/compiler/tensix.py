@@ -1,5 +1,6 @@
 """TRISC0 (Unpacker), TRISC1 (FPU), and TRISC2 (Packer) Tensix codegen with symbolic config caching."""
 from __future__ import annotations
+import dataclasses
 from .. import fw
 from ..dtype import dtypes
 from . import cfg, ir, isa
@@ -11,6 +12,7 @@ FMT_MAP = {
   dtypes.bfp8: cfg.DataFormat.BFP8_B, dtypes.bfp4: cfg.DataFormat.BFP4_B, dtypes.e4m3: cfg.DataFormat.LF8,
   dtypes.i32: cfg.DataFormat.INT32, dtypes.u32: cfg.DataFormat.FLOAT32,
 }
+EDGE_GPR = 7   # TRISC2 GPR holding a runtime pack edge mask (6 is the pack L1 address)
 RMW_OPS = (isa.RMWCIB0, isa.RMWCIB1, isa.RMWCIB2, isa.RMWCIB3)
 STALL_MAP = {s.name.lower(): s for s in isa.Stall}
 WAIT_MAP = {w.name.lower(): w for w in isa.Wait}
@@ -417,7 +419,8 @@ class PackEmitter:
     inv_cfg = [
       c.disable_zero_compress(1), c.in_fmt(cfg.DataFormat.FLOAT32),
       p.read_32b(1), p.y_stride(16 * 4), p.z_stride(256 * 4), p.w_stride(1024 * 4),
-      c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16), p.edge_mask[0](0xFFFF),
+      c.pack_per_xy_plane(0), c.pack_reads_per_xy_plane(16), p.edge_mask[0](0xFFFF), p.edge_mode(0),
+      p.row_set_select(0), p.row_set_mapping[0](0),
     ]
     var_cfg = [
       c.out_fmt(FMT_MAP[op.fmt]), p.lf8_e4m3(int(op.fmt is dtypes.e4m3)),
@@ -452,12 +455,32 @@ class PackEmitter:
   def emit(self, a: RvAsm, op):
     if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
     assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
-    c = cfg.PACK.ctx[0]
+    if op.edge is None: self._pack(a, op); return
+    # Edge store: the last face is packed on its own with column mask `edge` (masked columns are written as zeros).
+    assert op.datums is None and op.fmt not in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3), f"edge mask on {op}"
+    if op.n > 1: self._pack(a, dataclasses.replace(op, n=op.n - 1, edge=None))
+    self._pack(a, dataclasses.replace(op, n=1, off=op.off + (op.n - 1) * 128 * op.fmt.itemsize, edge=None), op.n - 1, op.edge)
+
+  def _pack(self, a: RvAsm, op: ir.Store, face0: int = 0, edge: ir.Scalar | None = None):
+    c, p = cfg.PACK.ctx[0], cfg.PACK
     inv_cfg, var_cfg, thd, _ = self._store_cfg(op)
+    if isinstance(edge, int): inv_cfg = [s if s.field is not p.edge_mask[0] else p.edge_mask[0](edge) for s in inv_cfg]
     self.st.set_cfg(a, *inv_cfg, *var_cfg, pre_stall=(isa.Stall.CFG, isa.Wait.PACK0))
     self.st.set_thd(a, *thd)
+    if edge is not None and not isinstance(edge, int):
+      # Whole-word write of PCK_EDGE_OFFSET_SEC0: mask in bits 0..15, edge_mode / row_set_select (kept 0) above.
+      a.addr_reg(0, edge, T0)
+      for half, sh in ((0, 0), (1, 16)):
+        if sh: a.emit(isa.srli(rd=T1, rs1=T0, shamt=16)); a.emit(isa.slli(rd=T1, rs1=T1, shamt=8))
+        else: a.emit(isa.slli(rd=T1, rs1=T0, shamt=16)); a.emit(isa.srli(rd=T1, rs1=T1, shamt=8))
+        a.emit(isa.or_(rd=T1, rs1=T1, rs2=a.const(int(isa.SETDMAREG(half_reg=2 * EDGE_GPR + half)), T2)))
+        _push_runtime_tt(a, T1)
+      a.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.THCON | isa.Wait.PACK0))
+      a.tt(isa.WRCFG(gpr=EDGE_GPR, wide=0, word=p.edge_mask[0].word))
+      a.tt(isa.NOP()); a.tt(isa.NOP())
+      self.st.cfg.pop(p.edge_mask[0], None)   # value unknown from here on
 
-    dst_row = self.layout.dst_base[op.src.name] * 8
+    dst_row = (self.layout.dst_base[op.src.name] + face0) * 8
     a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=3, value=dst_row // 64))
     a.tt(isa.SETADC(counters=isa.Adc.PACK, channel=0, dim=1, value=dst_row % 64))
     n_pacr = self.pacr_count(op)

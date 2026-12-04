@@ -92,11 +92,12 @@ class Param:
 
 class Tensor:
   """A tiled tensor argument. Indices are tile coordinates: for T(8) a tile is 8 rows x 16 columns, `t.shape` is
-  (row tiles, column tiles) with any leading dims folded into the rows. `t[i, j]` loads one tile into a Dst value,
+  (row tiles, column tiles) with any leading dims folded into the rows; `t.size` is the logical (unpadded) shape.
+  Pad columns are zero in memory: stores write zeros there, so reductions over columns can include them. `t[i, j]` loads one tile into a Dst value,
   `t[i, j:j + w]` loads w tiles of one band (w a Python int), `t[i, j] = v` stores v's tiles from column tile j."""
-  __slots__ = ("k", "param", "layout", "shape")
-  def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int]):
-    self.k, self.param, self.layout, self.shape = k, param, layout, shape
+  __slots__ = ("k", "param", "layout", "shape", "size")
+  def __init__(self, k: Kernel, param: Param, layout: Layout, shape: tuple[int, int], size: tuple[int, ...]):
+    self.k, self.param, self.layout, self.shape, self.size = k, param, layout, shape, size
   def __repr__(self) -> str: return f"tensor:{self.param.name}{list(self.shape)}{self.layout}"
   @property
   def dtype(self) -> DType: return self.param.fmt
@@ -268,7 +269,8 @@ class Wait: flag: SFlag; idx: Scalar; mode: WaitMode; val: Scalar; role: Role | 
 @dataclass(slots=True)
 class Load: dst: DstBuf | SrcReg; l1: L1Buf; off: Scalar; fmt: DType; n: int; xpose: bool = False; stride: Scalar = 0
 @dataclass(slots=True)
-class Store: l1: L1Buf; off: Scalar; src: DstBuf; fmt: DType; n: int; acc: bool = False; untilize: bool = False; datums: Scalar | None = None
+class Store: l1: L1Buf; off: Scalar; src: DstBuf; fmt: DType; n: int; acc: bool = False; untilize: bool = False; datums: Scalar | None = None; edge: Scalar | None = None
+# Store.edge: column mask for the last face (bit c keeps column c, the rest are written as zeros); other faces whole
 @dataclass(slots=True)
 class Move: dst: DstBuf | SrcReg; src: DstBuf | SrcReg; n: int; face0: int = 0   # face0: first Dst face written
 
@@ -453,11 +455,11 @@ class Kernel:
     self.store(buf, value)
     self.dma_write(dst, buf, buf.nbytes, ext_off=index * fmt.tile_bytes)
 
-  def tensor(self, name: str, dtype: DType, layout: Layout, shape: tuple[int, int], space: Space = Space.DRAM) -> Tensor:
+  def tensor(self, name: str, dtype: DType, layout: Layout, size: tuple[int, ...], space: Space = Space.DRAM) -> Tensor:
     """A tiled tensor argument (what a tiled Buffer becomes in a @bh.kernel)."""
     if layout.cols != 16 or layout.rows != 8: raise NotImplementedError(f"kernels load and store T(8) tensors so far, got {layout}")
     if dtype not in (dtypes.bf16, dtypes.fp32): raise NotImplementedError(f"tensor dtype {dtype} (bf16 / fp32 so far)")
-    return Tensor(self, self.param(name, space, dtype), layout, shape)
+    return Tensor(self, self.param(name, space, dtype), layout, layout.tiles(size), tuple(size))
   def load_tiles(self, t: Tensor, i: Scalar, j: Scalar, w: int = 1) -> DstBuf:
     """Tiles (i, j..j+w) of a T(8) tensor as one w-face Dst value (staged through L1)."""
     tb = t.tile_bytes
@@ -468,8 +470,14 @@ class Kernel:
     if w is not None and w != value.faces: raise ValueError(f"storing {value.faces} tiles into a {w}-tile slice of {t}")
     tb = t.tile_bytes
     buf = self.l1(value.faces * tb, depth=2, dtype=t.dtype)
-    self.store(buf, value, t.dtype)
+    self.store(buf, value, t.dtype, edge=self._edge_mask(t, j, value.faces))
     self.dma_write(t.param, buf, value.faces * tb, ext_off=(i * t.shape[1] + j) * tb)
+  def _edge_mask(self, t: Tensor, j: Scalar, w: int) -> Scalar | None:
+    """Pack mask keeping the real columns of the last column tile when this store reaches it (None: no padding)."""
+    if not (r := t.size[-1] % 16): return None
+    m = (1 << r) - 1
+    if isinstance(j, int): return m if j + w == t.shape[1] else None
+    return ((j + w).eq(t.shape[1]) * (0xFFFF ^ m)) ^ 0xFFFF
 
   def sflag(self, count: int = 1, *, grid: bool = False, at: int | None = None, name: str | None = None) -> SFlag:
     self._open()
@@ -671,8 +679,8 @@ class Kernel:
     self._emit(Load(out, l1, off, fmt, n, xpose, stride))
     return out
   def store(self, l1: L1Buf, src: DstBuf, fmt: DType | None = None, *, faces: int | None = None, off: Scalar = 0,
-            acc: bool = False, untilize: bool = False, datums: Scalar | None = None):
-    return self._emit(Store(l1, off, src, fmt or l1.dtype or dtypes.bf16, src.faces if faces is None else faces, acc, untilize, datums))
+            acc: bool = False, untilize: bool = False, datums: Scalar | None = None, edge: Scalar | None = None):
+    return self._emit(Store(l1, off, src, fmt or l1.dtype or dtypes.bf16, src.faces if faces is None else faces, acc, untilize, datums, edge))
 
   # ---- Matrix unit (FPU) ----
   def zero(self, dst: DstBuf, faces: int | None = None): return self._emit(Zero(dst, dst.faces if faces is None else faces))
