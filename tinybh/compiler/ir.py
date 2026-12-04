@@ -126,6 +126,10 @@ class Tensor:
 @dataclass(frozen=True, slots=True)
 class L1Buf:
   name: str; nbytes: int; depth: int = 1; grid: bool = False; at: int | None = None; dtype: DType | None = None
+  @property
+  def unit(self) -> int: return (self.nbytes + 63) & ~63   # bytes one load / store of this buffer moves through it
+  @property
+  def ring(self) -> int: return self.unit * self.depth      # ring size: CB counters count bytes, addresses wrap here
   def __repr__(self) -> str: return f"l1:{self.name}" + (f"[x{self.depth}]" if self.depth > 1 else "")
 
 @dataclass(frozen=True, slots=True)
@@ -314,7 +318,10 @@ class VExpand: dst: DstBuf; src: DstBuf; n: int   # 1 face -> n faces
 
 # Internal sync ops inserted mechanically by split.py (never written by users)
 @dataclass(slots=True)
-class CbOp: kind: Literal["reserve", "push", "wait", "pop"]; buf: L1Buf; role: Role = "brisc"
+class CbOp:
+  """Byte-FIFO handshake on a ring buffer (see L1Buf.ring): reserve waits for n free bytes, push publishes n bytes,
+  wait waits for n filled bytes, pop frees n bytes. n None: one unit (the buffer's aligned nbytes)."""
+  kind: Literal["reserve", "push", "wait", "pop"]; buf: L1Buf; role: Role = "brisc"; n: Scalar | None = None
 @dataclass(slots=True)
 class StallOp: stall: str; wait: str
 @dataclass(slots=True)

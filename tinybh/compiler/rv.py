@@ -317,6 +317,13 @@ def _collect_nonneg(ops: list) -> set[int]:
   scan(ops)
   return nn
 
+def _mod(a: RvAsm, r: int, m: int, tmp: int):
+  """r %= m (unsigned; m a power of two when the counter may wrap 2^32)."""
+  if m & (m - 1) == 0:
+    if m - 1 < 2048: a.emit(isa.andi(rd=r, rs1=r, imm=m - 1))
+    else: a.li(tmp, m - 1); a.emit(isa.and_(rd=r, rs1=r, rs2=tmp))
+  else: a.li(tmp, m); a.emit(isa.remu(rd=r, rs1=r, rs2=tmp))
+
 def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, role: ir.Role | None = None) -> int:
   """rd = address of `buf + off`; for a ring buffer (depth > 1) in the current slot: the producer's slot when `role` is
   None, else that consumer's. Clobbers T1, T2 (and T0 unless rd is T0)."""
@@ -324,11 +331,7 @@ def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, rol
   if buf.depth > 1 and buf.name in layout.cb_addr:
     tmp = T2 if rd == T0 else T0
     a.lw_abs(T1, layout.cb_addr[buf.name] + (0 if role is None else layout.cb_cons_offset(buf.name, role)), tmp)
-    if buf.depth & (buf.depth - 1) == 0: a.emit(isa.andi(rd=T1, rs1=T1, imm=buf.depth - 1))
-    else: a.li(T2, buf.depth); a.emit(isa.remu(rd=T1, rs1=T1, rs2=T2))
-    stride = (buf.nbytes + 63) & ~63
-    if stride & (stride - 1) == 0: a.emit(isa.slli(rd=T1, rs1=T1, shamt=stride.bit_length() - 1))
-    else: a.li(T2, stride); a.emit(isa.mul(rd=T1, rs1=T1, rs2=T2))
+    _mod(a, T1, buf.ring, T2)   # byte counter -> offset in the ring
     a.emit(isa.add(rd=rd, rs1=rd, rs2=T1))
   return rd
 
@@ -543,7 +546,19 @@ def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
     a.emit(isa.fence())
 
 def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
-  addr = layout.cb_addr[op.buf.name]
+  """Byte FIFO: prod / cons[i] count bytes. reserve: spin while used > ring - n; wait: spin while used < n."""
+  addr, ring = layout.cb_addr[op.buf.name], op.buf.ring
+  n = op.buf.unit if op.n is None else op.n
+  def n_reg(rd: int) -> int:   # rd = n (T0 is free once the counters are loaded)
+    if isinstance(n, int): a.li(rd, n); return rd
+    return a.reg(n, rd)
+  def bump(off: int):
+    a.emit(isa.fence())
+    a.lw_abs(T1, addr + off, T0)
+    if isinstance(n, int) and n < 2048: a.emit(isa.addi(rd=T1, rs1=T1, imm=n))
+    else: a.emit(isa.add(rd=T1, rs1=T1, rs2=n_reg(T2)))
+    a.sw_abs(addr + off, T1, T0)
+    a.emit(isa.fence())
   if op.kind == "reserve":
     for coff in layout.cb_cons_offsets(op.buf.name):
       l_spin = a.new_label("cb_res")
@@ -551,16 +566,11 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
       a.emit(isa.fence())
       a.lw_abs(T1, addr, T0)             # prod
       a.lw_abs(T2, addr + coff, T0)      # cons[i]
-      if op.buf.depth == 1: a.branch(isa.bne, T1, T2, l_spin); continue   # full while prod != cons
       a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
-      a.li(T2, op.buf.depth)
-      a.branch(isa.bge, T1, T2, l_spin)                                    # full while prod - cons >= depth
-  elif op.kind == "push":
-    a.emit(isa.fence())
-    a.lw_abs(T1, addr, T0)
-    a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
-    a.sw_abs(addr, T1, T0)
-    a.emit(isa.fence())
+      if isinstance(n, int): a.li(T2, ring - n)
+      else: a.li(T0, ring); a.emit(isa.sub(rd=T2, rs1=T0, rs2=n_reg(T2)))
+      a.branch(isa.bltu, T2, T1, l_spin)                                   # full while used > ring - n
+  elif op.kind == "push": bump(0)
   elif op.kind == "wait":
     coff = layout.cb_cons_offset(op.buf.name, op.role)
     l_spin = a.new_label("cb_wait")
@@ -568,13 +578,8 @@ def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
     a.emit(isa.fence())
     a.lw_abs(T1, addr, T0)             # prod
     a.lw_abs(T2, addr + coff, T0)      # cons[role]
-    a.branch(isa.beq, T1, T2, l_spin)
+    a.emit(isa.sub(rd=T1, rs1=T1, rs2=T2))
+    a.branch(isa.bltu, T1, n_reg(T2), l_spin)                              # empty while used < n
     a.emit(isa.fence())
-  elif op.kind == "pop":
-    coff = layout.cb_cons_offset(op.buf.name, op.role)
-    a.emit(isa.fence())
-    a.lw_abs(T1, addr + coff, T0)
-    a.emit(isa.addi(rd=T1, rs1=T1, imm=1))
-    a.sw_abs(addr + coff, T1, T0)
-    a.emit(isa.fence())
+  elif op.kind == "pop": bump(layout.cb_cons_offset(op.buf.name, op.role))
 
