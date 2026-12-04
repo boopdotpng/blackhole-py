@@ -26,11 +26,9 @@ class Work:
 
 def _cost(op, k: ir.Kernel) -> tuple[float, float, float]:
   """(matrix flops, FPU elementwise values, SFPU values) for one execution of op."""
-  if isinstance(op, ir.MatmulTile): return 2.0 * op.dst.faces * FACE * 32, 0, 0   # [M x 32] += [M x 32] @ [32 x 32]
   if isinstance(op, ir.Mvmul): return 2.0 * 8 * 16 * 16 * op.n, 0, 0   # n MVMULs of 8x16 @ 16x16
   if isinstance(op, ir.FpuElw): return 0, op.n * FACE, 0
-  if isinstance(op, (ir.VBin, ir.VUnary, ir.VSel, ir.VReduce, ir.VRowReduce)): return 0, 0, op.n * FACE
-  if isinstance(op, ir.VTileReduce): return 0, 0, 8 * FACE
+  if isinstance(op, (ir.VBin, ir.VUnary, ir.VSel, ir.VRowReduce)): return 0, 0, op.n * FACE
   return 0, 0, 0
 
 def _nodes(ops: list):
@@ -54,11 +52,9 @@ def count(k: ir.Kernel, bound: dict, grid: tuple[int, int, int], iter_limit: int
       return v if isinstance(v, int) else env.get(v.id) if isinstance(v, ir.SVal) else None
     def run(seq: list, scale: float):
       for op in seq:
-        if isinstance(op, ir.SImm): env[op.dst.id] = op.val
-        elif isinstance(op, ir.SMov): env[op.dst.id] = ev(op.val)
+        if isinstance(op, ir.SMov): env[op.dst.id] = ev(op.val)
         elif isinstance(op, ir.SArg): env[op.dst.id] = args.get(op.offset)
-        elif isinstance(op, ir.SCore): env[op.dst.id] = {"x": x, "y": y, "id": x * 10 + y, "device": 0}[op.field]
-        elif isinstance(op, ir.SLd): env[op.dst.id] = None
+        elif isinstance(op, ir.SCore): env[op.dst.id] = {"x": x, "y": y, "id": x * 10 + y}[op.field]
         elif isinstance(op, ir.SBin):
           a, b = ev(op.a), ev(op.b)
           try: env[op.dst.id] = None if a is None or b is None else _SBIN_EVAL[op.op](a, b)
@@ -85,7 +81,7 @@ def count(k: ir.Kernel, bound: dict, grid: tuple[int, int, int], iter_limit: int
       if not trips: return
       # The body's work is the same every iteration unless its control flow depends on the induction variable or on
       # a value the body changes: then step through (up to iter_limit iterations, scaled after that).
-      varying = {op.iv.id} | {o.dst.id for o in _nodes(op.body) if isinstance(o, (ir.SMov, ir.SLd))}
+      varying = {op.iv.id} | {o.dst.id for o in _nodes(op.body) if isinstance(o, ir.SMov)}
       for o in _nodes(op.body):
         if isinstance(o, ir.SBin) and any(isinstance(v, ir.SVal) and v.id in varying for v in (o.a, o.b)): varying.add(o.dst.id)
       def uses(v): return isinstance(v, ir.SVal) and v.id in varying

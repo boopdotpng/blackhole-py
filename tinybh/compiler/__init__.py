@@ -3,14 +3,12 @@ import inspect, struct
 from typing import Any
 from .. import fw
 from ..helpers import debug
-from ..dtype import dtypes
 from . import cfg, frontend, ir, isa, listing, noc, rv, sfpu, sfpu_lat, split, tensix
-from .ir import Kernel, Rect
+from .ir import Kernel
 from .split import SplitProgram, dump_split, split_kernel
 
 def _noc_clobbers(op) -> tuple[int, ...]:
-  calls = isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaWait, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.StreamFill)) or \
-          (isinstance(op, ir.SyncAdd) and op.remote is not None)
+  calls = isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaWait, ir.DmaMcast, ir.StreamFill))
   return noc.CALL_CLOBBERS if calls else ()
 
 def _leaves(ops):
@@ -43,10 +41,7 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
       if isinstance(op, (ir.DmaRd, ir.DmaWr)): noc.emit_dma(a, op, lay, n)
       elif isinstance(op, ir.DmaMcast): noc.emit_mcast(a, op, lay, n)
       elif isinstance(op, ir.StreamFill): noc.emit_stream_fill(a, op, lay, n)
-      elif isinstance(op, ir.DmaPut): noc.emit_dma_put(a, op, lay, n)
-      elif isinstance(op, ir.SyncAdd): noc.emit_sync_add(a, op, lay, n)
       elif isinstance(op, ir.DmaWait): noc.emit_dma_wait(a, op, n)
-      elif isinstance(op, ir.L1Copy): noc.emit_l1_copy(a, op, lay)
       else: raise NotImplementedError(f"{role} cannot emit {op}")
     images[role] = _pinned(lambda ops=ops, role=role, niu=niu, has_noc=has_noc, calls_fw=calls_fw, low=_noc_lower, **kw:
       rv.emit_role(ops, lay, low, prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,
@@ -63,18 +58,9 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
   # TRISC1 (FPU + SFPU, fusing contiguous same-n SFPU runs into 32-lane REPLAY loops)
   if sp.streams["trisc1"]:
     def _t1(**kw):
-      fpu = tensix.FpuEmitter(lay, k.tile_rows)
+      fpu = tensix.FpuEmitter(lay)
       ve = sfpu.SfpuEmitter(lay, k.tile_rows, fpu.st)
       def _t1_seq(a, seq, i) -> int:
-        op = seq[i]
-        if (isinstance(op, ir.VBin) and op.op is ir.VecBin.MUL and op.n == 8 and isinstance(op.b, ir.DstBuf)
-            and op.a.fmt is dtypes.fp32 and op.b.fmt is dtypes.fp32 and op.dst.fmt is dtypes.fp32
-            and i + 1 < len(seq) and isinstance(red := seq[i + 1], ir.VTileReduce) and red.width == 32
-            and red.src is op.dst and lay.dst_reads[op.dst.name] == 1):
-          fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
-          ve.emit_tile_reduce(a, red, product=(op.a, op.b))
-          return 2
         if not isinstance(seq[i], sfpu.FUSABLE_SFPU): return 0
         n, j = seq[i].n, i + 1
         sv0 = sfpu._op_sval(seq[i])
@@ -85,33 +71,12 @@ def _compile(k: Kernel) -> tuple[dict[str, bytes], split.Layout, SplitProgram]:
             elif sv.id != sv0.id: break
           j += 1
         fpu.emit_prologue(a)
-        fpu.st.misc.pop("mm_replay", None)
         ve.emit_run(a, seq[i:j])
         return j - i
       def _t1_op(a, op):
-        if isinstance(op, (ir.VReduce, ir.VBcast)):
+        if isinstance(op, (ir.VRowReduce, ir.VExpand)):
           fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
-          ve.emit_collective(a, op)
-        elif isinstance(op, ir.VTileReduce):
-          fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
-          ve.emit_tile_reduce(a, op)
-        elif isinstance(op, (ir.VRowReduce, ir.VExpand)):
-          fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
           (ve.emit_row_reduce if isinstance(op, ir.VRowReduce) else ve.emit_expand)(a, op)
-        elif isinstance(op, ir.VRelativeShift):
-          fpu.emit_prologue(a)
-          ve.emit_relative_shift(a, op)
-        elif isinstance(op, ir.VColMask):
-          fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
-          ve.emit_col_mask(a, op)
-        elif isinstance(op, (ir.VColInsert, ir.VColBcast)):
-          fpu.emit_prologue(a)
-          fpu.st.misc.pop("mm_replay", None)
-          ve.emit_column(a, op)
         else:
           fpu.emit(a, op)
       uses_exp = any(isinstance(op, ir.VUnary) and op.op is ir.VecUnary.EXP for op in _leaves(sp.streams["trisc1"]))
@@ -140,7 +105,7 @@ class Program:
     self.streams: dict[str, list] = dict(sp.streams)
     self.args_bytes = max((p.offset + 8 for p in k.params), default=0)
     if self.args_bytes > fw.ARG_BYTES: raise ValueError(f"kernel {self.name} args ({self.args_bytes} B) exceed {fw.ARG_BYTES} B")
-    self.uses_remote_device = self.layout.uses_remote_device
+    self.uses_remote_device = False   # read by device.py / hcq.py: no kernel op reaches another card's cores
     if (level := debug()) >= 1: print(self.listing(level))
 
   @property
@@ -159,7 +124,7 @@ class Program:
                                  color=color)
 
   def asm(self, core: str | None = None, *, color: bool | None = None) -> str:
-    """Disassembly (RV32IM + inline Tensix) of one core (Core.TRISC1 or "trisc1") or of all five."""
+    """Disassembly (RV32IM + inline Tensix) of one core ("trisc1") or of all five."""
     roles = [core] if core else [r for r in ir.ROLES if self.images.get(r)]
     out = []
     for r in roles:
@@ -220,8 +185,7 @@ def kernel(fn=None, *, grid: tuple[int, ...] | int | None = None, tile_rows: int
   return TracedKernel(fn, grid, tile_rows) if fn is not None else (lambda f: TracedKernel(f, grid, tile_rows))
 
 def _uses_noc(ops: list) -> bool:
-  return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaPut, ir.DmaWait, ir.StreamFill)) or
-             (isinstance(op, ir.SyncAdd) and op.remote is not None) for op in _leaves(ops))
+  return any(isinstance(op, (ir.DmaRd, ir.DmaWr, ir.DmaMcast, ir.DmaWait, ir.StreamFill)) for op in _leaves(ops))
 
-__all__ = ["Kernel", "Program", "TracedKernel", "kernel", "frontend", "Rect", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
+__all__ = ["Kernel", "Program", "TracedKernel", "kernel", "frontend", "SplitProgram", "cfg", "dump_split", "ir", "isa", "listing", "noc", "rv", "sfpu", "sfpu_lat", "split",
            "split_kernel", "tensix"]

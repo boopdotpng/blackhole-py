@@ -246,8 +246,7 @@ class UnpackEmitter:
 # ---- TRISC1: FPU ----
 
 class FpuEmitter:
-  def __init__(self, layout: Layout, rows: int = 32):
-    self.rows = rows
+  def __init__(self, layout: Layout):
     self.layout = layout
     self.st = StateTracker()
 
@@ -264,25 +263,6 @@ class FpuEmitter:
       am.fidelity_incr(fidelity_incr), am.fidelity_clear(fidelity_clear),
     )
 
-  def _set_tile32_addrmods(self, a: RvAsm, xpose_a: bool):
-    k_step, col_step = (32, 16) if xpose_a else (16, 32)
-    if self.rows <= 16:
-      # Visit the two column faces of the top half for each K half.
-      self.st.set_thd(a, cfg.THREAD.dst_offset(0),
-        *self._am(1, srca_incr=k_step, srcb_cr=1, dst_incr=8 if self.rows == 16 else 16),
-        *self._am(2, srca_cr=1, srca_incr=col_step, srcb_cr=1, srcb_incr=16, dst_clear=1),
-        *self._am(3, srcb_incr=8, dst_incr=8),
-        *self._am(5, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1))
-      return
-    self.st.set_thd(a,
-      cfg.THREAD.dst_offset(0),
-      *self._am(1, srca_incr=k_step, srcb_cr=1, dst_incr=8),
-      *self._am(2, srca_cr=1, srcb_incr=32, srcb_cr=1, dst_incr=8),
-      *self._am(3, srcb_incr=8, dst_incr=8),
-      *self._am(4, srca_incr=col_step, srca_cr=1, srcb_incr=48, srcb_cr=1, dst_cr=1),
-      *self._am(5, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1),
-    )
-
   def emit_prologue(self, a: RvAsm):
     self.st.set_cfg(a, cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32))
     self.st.set_thd(a, cfg.THREAD.dst_offset(0))
@@ -292,14 +272,6 @@ class FpuEmitter:
 
   def hoist_loop(self, a: RvAsm, loop: ir.Loop):
     self.emit_prologue(a)
-    mm_xposes: set[bool] = set()
-    def scan(seq: list):
-      for op in seq:
-        if isinstance(op, ir.MatmulTile): mm_xposes.add(op.xpose_a)
-        elif isinstance(op, ir.Loop): scan(op.body)
-        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
-    scan(loop.body)
-    if len(mm_xposes) == 1: self._set_tile32_addrmods(a, next(iter(mm_xposes)))
     self.st.loop_enter({"rwc_init": True})
 
   def emit(self, a: RvAsm, op):
@@ -333,39 +305,17 @@ class FpuEmitter:
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-    elif isinstance(op, ir.MatmulTile):
-      # Native 32x32 tile matmul: 16 MVMULs/phase (4 output faces x 2 K halves x 2 8-row halves).
-      self._set_tile32_addrmods(a, op.xpose_a)
-      base_row = self.layout.dst_base[op.dst.name] * 8
-      a.tt(isa.SETRWC(mask=0xF))
-      if self.rows <= 8: sequence = (1, 2, 1, 5)
-      elif self.rows == 16: sequence = (3, 1, 3, 2, 3, 1, 3, 5)
-      else: sequence = (3, 1, 3, 2, 3, 1, 3, 4, 3, 1, 3, 2, 3, 1, 3, 5)
-      if self.st.misc.get("mm_replay") == (base_row, op.xpose_a):
-        for _ in range(op.fid):
-          a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
-      else:
-        a.tt(isa.REPLAY(start=0, length=len(sequence), execute=1, record=1))
-        for am in sequence:
-          a.tt(isa.MVMUL(addr_mod=am, dst=base_row))
-        for _ in range(op.fid - 1):
-          a.tt(isa.REPLAY(start=0, length=len(sequence), execute=0, record=0))
-        self.st.misc["mm_replay"] = (base_row, op.xpose_a)
-      a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.Mvmul):
       # One MVMUL per K tile: SrcB advances 8 rows, SrcA 16; the last of a phase clears both and steps the fidelity
       # phase. SETRWC resets every counter (fidelity included) at the end.
       base_row = self.layout.dst_base[op.dst.name] * 8
       self.st.set_thd(a, *self._am(1, srca_incr=16, srcb_incr=8), *self._am(2, srca_clear=1, srcb_clear=1, fidelity_incr=1))
-      self.st.misc.pop("mm_replay", None)
       a.tt(isa.SETRWC(mask=0xF))
       for _ in range(op.fid):
         for t in range(op.n): a.tt(isa.MVMUL(addr_mod=2 if t + 1 == op.n else 1, dst=base_row))
       a.tt(isa.SETRWC(mask=0xF))
     elif isinstance(op, ir.FpuElw):
       fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]
-      bc = {ir.Broadcast.NONE: isa.Broadcast.NONE, ir.Broadcast.ROW: isa.Broadcast.ROW,
-            ir.Broadcast.COL: isa.Broadcast.COLUMN, ir.Broadcast.SCALAR: isa.Broadcast.SCALAR}[op.bcast]
       base_row = self.layout.dst_base[op.dst.name] * 8
       if op.op is ir.FpuOp.MUL:
         # ELWMUL always accumulates. Traverse the source rows once per fidelity phase.
@@ -373,10 +323,9 @@ class FpuEmitter:
         self.st.set_thd(a, *self._am(6, srca_incr=8, srcb_incr=8),
                         *self._am(7, srca_clear=1, srcb_clear=1, fidelity_incr=1))
         a.tt(isa.SETRWC(mask=0xF))
-        self.st.misc.pop("mm_replay", None)
         a.tt(isa.REPLAY(start=0, length=op.n, execute=1, record=1))
         for f in range(op.n):
-          a.tt(fn(broadcast=bc, addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
+          a.tt(fn(addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
         for _ in range(3): a.tt(isa.REPLAY(start=0, length=op.n, execute=0, record=0))
         a.tt(isa.SETRWC(mask=0xF))
         return
@@ -384,7 +333,7 @@ class FpuEmitter:
       self.st.set_thd(a, *self._am(6, srca_incr=8, srcb_incr=8), *self._am(7, srca_clear=1, srcb_clear=1))
       a.tt(isa.SETRWC(mask=0xF))
       for f in range(op.n):
-        a.tt(fn(accumulate=int(op.acc), broadcast=bc, addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
+        a.tt(fn(accumulate=int(op.acc), addr_mod=7 if f + 1 == op.n else 6, dst=base_row + f * 8))
       a.tt(isa.SETRWC(mask=0xF))
     else:
       raise NotImplementedError(f"FpuEmitter cannot emit {op}")

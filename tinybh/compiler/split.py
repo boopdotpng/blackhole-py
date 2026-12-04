@@ -6,10 +6,9 @@ from .. import fw
 from ..dtype import dtypes
 from . import ir
 
-FPU_OPS = (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw, ir.Move)
-SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel, ir.VReduce, ir.VTileReduce, ir.VColMask,
-            ir.VColInsert, ir.VColBcast, ir.VBcast, ir.VRelativeShift, ir.VRowReduce, ir.VExpand)
-SCALAR_DEFS = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd)
+FPU_OPS = (ir.Zero, ir.Mvmul, ir.FpuElw, ir.Move)
+SFPU_OPS = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel, ir.VRowReduce, ir.VExpand)
+SCALAR_DEFS = (ir.SMov, ir.SArg, ir.SCore, ir.SBin)
 
 @dataclass
 class Layout:
@@ -20,7 +19,6 @@ class Layout:
   sf_addr: dict[str, int] = field(default_factory=dict)
   dst_base: dict[str, int] = field(default_factory=dict)
   dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
-  uses_remote_device: bool = False
   ctrl_end: int = fw.CTRL_BASE                       # hot L1 control region [CTRL_BASE..ctrl_end)
   l1_end: int = fw.CTRL_BASE
 
@@ -189,7 +187,6 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, 
     return addr
 
   # Place hot control words (CBs, SFlags) first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
-  lay.uses_remote_device = _has_remote_device(k.body if ops is None else ops)
   for b in k.l1_bufs:
     if cb_prod_role is None or b.name in cb_prod_role:
       n_cons = max(1, len(lay.cb_cons_roles.get(b.name, ())))
@@ -206,13 +203,6 @@ def alloc_layout(k: ir.Kernel, ops: list | None = None, cb_prod_role: dict[str, 
 
   _alloc_dst(k, k.body if ops is None else ops, lay)
   return lay
-
-def _has_remote_device(ops: list) -> bool:
-  for op in ops:
-    if isinstance(op, (ir.DmaPut, ir.DmaMcast, ir.SyncAdd)) and op.device is not None: return True
-    if isinstance(op, (ir.Loop, ir.Raw)) and _has_remote_device(op.body): return True
-    if isinstance(op, ir.If) and (_has_remote_device(op.then_body) or _has_remote_device(op.else_body)): return True
-  return False
 
 def _fpu_elementwise(ops: list) -> list:
   """`c = a (+|-|*) b` on bf16 tiles that were just loaded from L1 and are used nowhere else runs on the FPU: both
@@ -289,17 +279,14 @@ def _dst_reads(op) -> list[ir.DstBuf]:
   if isinstance(op, ir.VUnary): return [op.src]
   if isinstance(op, ir.VBin): return [op.a] + ([op.b] if isinstance(op.b, ir.DstBuf) else [])
   if isinstance(op, ir.VSel): return [x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)]
-  if isinstance(op, (ir.VReduce, ir.VTileReduce, ir.VColBcast, ir.VBcast, ir.VRowReduce, ir.VExpand)): return [op.src]
-  if isinstance(op, ir.VRelativeShift): return [op.dst, op.previous]
-  if isinstance(op, ir.VColInsert): return [op.dst, op.src]
-  if isinstance(op, ir.VColMask): return [op.dst]
+  if isinstance(op, (ir.VRowReduce, ir.VExpand)): return [op.src]
   if isinstance(op, ir.Store): return [op.src]
   if isinstance(op, ir.Mvmul): return [op.dst]   # accumulates
   if isinstance(op, ir.Move) and isinstance(op.src, ir.DstBuf): return [op.src]
   return []
 
 def _dst_writes(op) -> list[ir.DstBuf]:
-  if isinstance(op, (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw) + SFPU_OPS): return [op.dst]
+  if isinstance(op, (ir.Zero, ir.Mvmul, ir.FpuElw) + SFPU_OPS): return [op.dst]
   if isinstance(op, (ir.Load, ir.Move)) and isinstance(op.dst, ir.DstBuf): return [op.dst]
   return []
 
@@ -307,10 +294,8 @@ def _op_role(op) -> ir.Role | None:
   if isinstance(op, ir.StreamFill): return "brisc"
   if isinstance(op, (ir.DmaRd, ir.DmaWait)): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.DmaWr): return "ncrisc" if op.noc == 1 else "brisc"
-  if isinstance(op, (ir.DmaMcast, ir.DmaPut)): return "brisc" if op.noc == 0 else "ncrisc"
+  if isinstance(op, ir.DmaMcast): return "brisc" if op.noc == 0 else "ncrisc"
   if isinstance(op, ir.SyncSet): return op.role
-  if isinstance(op, ir.SyncAdd): return "ncrisc" if op.remote is not None and op.noc == 1 else "brisc"
-  if isinstance(op, (ir.SSt, ir.L1Copy)): return op.role
   if isinstance(op, ir.CbOp): return op.role
   if isinstance(op, ir.Load): return "trisc0"
   if isinstance(op, FPU_OPS + SFPU_OPS + (ir.StallOp, ir.SemOp)): return "trisc1"
@@ -330,62 +315,7 @@ def _scalar_uses(op) -> set[int]:
     add(getattr(op, f))
   return ids
 
-def _sval_roles(ops: list) -> dict[int, set[ir.Role]]:
-  needed: dict[int, set[ir.Role]] = {}
-  def add_uses(op, roles: set[ir.Role]) -> bool:
-    changed = False
-    for sid in _scalar_uses(op):
-      s = needed.setdefault(sid, set())
-      before = len(s); s.update(roles)
-      if len(s) > before: changed = True
-    return changed
-
-  def walk(seq: list) -> tuple[set[ir.Role], bool]:
-    active: set[ir.Role] = set()
-    changed = False
-    for op in reversed(seq):
-      if isinstance(op, SCALAR_DEFS):
-        if (rs := needed.get(op.dst.id)):
-          if isinstance(op, ir.SMov): active.update(rs)
-          if add_uses(op, rs): changed = True
-      elif isinstance(op, ir.Loop):
-        sub_r, c = walk(op.body)
-        if c: changed = True
-        if sub_r:
-          active.update(sub_r)
-          if add_uses(op, sub_r): changed = True
-      elif isinstance(op, ir.If):
-        er, c1 = walk(op.else_body)
-        tr, c2 = walk(op.then_body)
-        if c1 or c2: changed = True
-        sub_r = tr | er
-        if sub_r:
-          active.update(sub_r)
-          s = needed.setdefault(op.cond.id, set())
-          before = len(s); s.update(sub_r)
-          if len(s) > before: changed = True
-      elif isinstance(op, ir.Raw):
-        active.add(op.role)
-        for sid in _deep_uses(op.body):
-          s = needed.setdefault(sid, set())
-          if op.role not in s: s.add(op.role); changed = True
-      elif isinstance(op, ir.Wait):
-        rs = set(ir.ROLES) if op.role is None else {op.role}
-        active.update(rs)
-        if add_uses(op, rs): changed = True
-      else:
-        role = _op_role(op)
-        if role is not None:
-          active.add(role)
-          if add_uses(op, {role}): changed = True
-    return active, changed
-
-  while True:
-    _, changed = walk(ops)
-    if not changed: break
-  return needed
-
-def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tuple[set[ir.Role], set[ir.Role]]:
+def _buf_accesses(op, buf_name: str) -> tuple[set[ir.Role], set[ir.Role]]:
   if isinstance(op, ir.DmaRd): return ({"brisc" if op.noc == 0 else "ncrisc"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.StreamFill): return ({"brisc"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWait):
@@ -393,32 +323,25 @@ def _buf_accesses(op, buf_name: str, sval_roles: dict[int, set[ir.Role]]) -> tup
     w = {role} if any(b.name == buf_name for b in op.bufs) else set()
     r = {role} if any(b.name == buf_name for b in op.rd_bufs) else set()
     return w, r
-  if isinstance(op, ir.SSt): return ({op.role}, set()) if op.buf.name == buf_name else (set(), set())
-  if isinstance(op, ir.L1Copy):
-    w = {op.role} if op.dst.name == buf_name else set()
-    r = {op.role} if op.src is not None and op.src.name == buf_name else set()
-    return w, r
   if isinstance(op, ir.Store): return ({"trisc2"}, set()) if op.l1.name == buf_name else (set(), set())
   if isinstance(op, ir.DmaWr): return (set(), {"ncrisc" if op.noc == 1 else "brisc"}) if op.l1.name == buf_name else (set(), set())
-  if isinstance(op, ir.DmaPut): return (set(), {"brisc" if op.noc == 0 else "ncrisc"}) if op.l1_src.name == buf_name else (set(), set())
   if isinstance(op, ir.Load): return (set(), {"trisc0"}) if op.l1.name == buf_name else (set(), set())
-  if isinstance(op, ir.SLd): return (set(), set(sval_roles.get(op.dst.id, ()))) if op.buf.name == buf_name else (set(), set())
   if isinstance(op, ir.Raw):   # one access by the block's core
     w = r = False
     for sub in _deep(op.body):
-      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
-      w, r = w or bool(sw), r or bool(sr) or (isinstance(sub, ir.SLd) and sub.buf.name == buf_name)
+      sw, sr = _buf_accesses(sub, buf_name)
+      w, r = w or bool(sw), r or bool(sr)
     return ({op.role} if w else set()), ({op.role} if r else set())
   if isinstance(op, ir.Loop):
     w: set[ir.Role] = set(); r: set[ir.Role] = set()
     for sub in op.body:
-      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
+      sw, sr = _buf_accesses(sub, buf_name)
       w.update(sw); r.update(sr)
     return w, r
   if isinstance(op, ir.If):
     w = set(); r = set()
     for sub in (*op.then_body, *op.else_body):
-      sw, sr = _buf_accesses(sub, buf_name, sval_roles)
+      sw, sr = _buf_accesses(sub, buf_name)
       w.update(sw); r.update(sr)
     return w, r
   return set(), set()
@@ -431,7 +354,6 @@ def _l1_names(op) -> set[str]:
   return out
 
 def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], dict[str, tuple[ir.Role, ...]]]:
-  sval_roles = _sval_roles(ops)
   cb_prod_role: dict[str, ir.Role] = {}
   cb_cons_roles: dict[str, tuple[ir.Role, ...]] = {}
   # Only buffers traced ops touch are synced here; one used only in `core` blocks is the user's to sync.
@@ -447,7 +369,7 @@ def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], 
       # First recurse into blocks that internally contain both a write and a remote read of `b`.
       items: list[tuple[object, set[ir.Role], set[ir.Role], bool]] = []
       for op in seq:
-        w, r = _buf_accesses(op, b.name, sval_roles)
+        w, r = _buf_accesses(op, b.name)
         if isinstance(op, (ir.Loop, ir.If)) and w and (r - w):
           if isinstance(op, ir.Loop):
             op = ir.Loop(op.iv, op.start, op.end, op.step, rewrite_seq(op.body, True))
@@ -514,7 +436,7 @@ def _insert_l1_sync(k: ir.Kernel, ops: list) -> tuple[list, dict[str, ir.Role], 
           before.setdefault(first_for_role[R], []).append(ir.CbOp("wait", b, R))
           after.setdefault(last_for_role[R], []).append(ir.CbOp("pop", b, R))
         elif not multi_phase:
-          sf = k.sflag(name=f"_bc_{b.name}")
+          sf = k._sflag(name=f"_bc_{b.name}")
           after.setdefault(w_end, []).append(ir.SyncSet(sf, 0, 1, role=W))
           for rr in remote_roles:
             before.setdefault(first_for_role[rr], []).append(ir.Wait(sf, 0, ir.WaitMode.GE, 1, role=rr))
@@ -547,10 +469,9 @@ def _check_raw(ops: list) -> None:
   # Ops whose core is fixed by what they are (unpack, math, pack, a NoC) must be written in that core's block.
   for raw in _deep_raw(ops):
     for o in _deep(raw.body):
-      if isinstance(o, (ir.SyncSet, ir.SSt, ir.L1Copy, ir.CbOp, ir.Wait, ir.SemOp, ir.StallOp, ir.BankOp)): continue   # any core
+      if isinstance(o, (ir.SyncSet, ir.CbOp, ir.Wait, ir.SemOp, ir.StallOp, ir.BankOp)): continue   # any core
       if (r := _op_role(o)) is not None and r != raw.role:
-        raise ValueError(f"{type(o).__name__} runs on {r} but is written in `with k.core({raw.role!r})`"
-                         + (" (mvmul's a=/b= shortcut emits the loads: write them in the trisc0 block)" if isinstance(o, ir.Load) else ""))
+        raise ValueError(f"{type(o).__name__} runs on {r} but is written in `with k._core({raw.role!r})`")
   # A scalar made inside a `core` block exists only on that core.
   owner: dict[int, tuple[ir.Role, ir.SVal]] = {}
   def defs(seq: list, role: ir.Role):
@@ -566,7 +487,7 @@ def _check_raw(ops: list) -> None:
       for sid in _scalar_uses(op):
         if sid in owner and owner[sid][0] != role:
           r, v = owner[sid]
-          raise ValueError(f"scalar {v} is made inside `with k.core({r!r})` and exists only there, but is used "
+          raise ValueError(f"scalar {v} is made inside `with k._core({r!r})` and exists only there, but is used "
                            f"{'in traced code' if role is None else f'in a {role} block'}; make it outside the block")
       for b in _bodies(op): uses(b, role)
   uses(ops, None)
@@ -619,10 +540,9 @@ def _mcast_trace(ops: list, x: int, y: int) -> list[tuple]:
   def mutated(seq: list) -> set[int]: return {op.dst.id for op in _deep(seq) if isinstance(op, ir.SMov)}
   def walk(seq: list, certain: bool, iters: tuple):
     for op in seq:
-      if isinstance(op, ir.SImm): env[op.dst.id] = op.val
-      elif isinstance(op, ir.SMov): env[op.dst.id] = ev(op.val)
+      if isinstance(op, ir.SMov): env[op.dst.id] = ev(op.val)
       elif isinstance(op, ir.SCore): env[op.dst.id] = {"x": x, "y": y, "id": x * 10 + y}.get(op.field)
-      elif isinstance(op, (ir.SArg, ir.SLd)): env[op.dst.id] = None
+      elif isinstance(op, ir.SArg): env[op.dst.id] = None
       elif isinstance(op, ir.SBin):
         a, b = ev(op.a), ev(op.b)
         env[op.dst.id] = None if a is None or b is None else _SBIN_EVAL[op.op](a, b)
@@ -654,7 +574,7 @@ def _mcast_trace(ops: list, x: int, y: int) -> list[tuple]:
         if (ev(op.leader[0]), ev(op.leader[1])) == (x, y):
           r = tuple(ev(v) for v in (op.rect.x0, op.rect.y0, op.rect.x1, op.rect.y1))
           events.append(("send", 0, (id(op), iters), None if None in r else r, certain, op))
-      elif isinstance(op, ir.DmaMcast) and op.device is None:
+      elif isinstance(op, ir.DmaMcast):
         r = tuple(ev(v) for v in (op.rect.x0, op.rect.y0, op.rect.x1, op.rect.y1))
         events.append(("send", op.noc, (id(op), iters), None if None in r else r, certain, op))
   walk(ops, True, ())
@@ -662,7 +582,7 @@ def _mcast_trace(ops: list, x: int, y: int) -> list[tuple]:
 
 def check_mcast_overlap(k: ir.Kernel, ops: list | None = None) -> None:
   ops = k.body if ops is None else ops
-  if not any(isinstance(op, ir.DmaMcast) and op.device is None for op in _deep(ops)): return
+  if not any(isinstance(op, ir.DmaMcast) for op in _deep(ops)): return
   traces = {c: _mcast_trace(ops, *c) for c in _grid_cores(k.grid)[:k.worker_count]}
   for noc, role in ((0, "brisc"), (1, "ncrisc")):
     # A wait splits the multicasts before it from those after it only if every core certainly runs it.
@@ -695,11 +615,9 @@ def _route_copies(ops: list) -> list:
   for op in _deep(ops):
     if isinstance(op, ir.DmaRd) and op.tid is None and op.l1.depth == 1: reads.add(op.noc)
     elif isinstance(op, ir.DmaWr) and op.auto_route and op.l1.depth == 1: writes.append(op)
-    elif not isinstance(op, SCALAR_DEFS + (ir.SSt, ir.L1Copy)): return ops
+    elif not isinstance(op, SCALAR_DEFS): return ops
   if not writes or len(reads) != 1 or any(_deep_raw(ops)): return ops
   noc = next(iter(reads))
-  role = "brisc" if noc == 0 else "ncrisc"
-  if any(isinstance(op, (ir.SSt, ir.L1Copy)) and op.role != role for op in _deep(ops)): return ops
   def place(seq):
     out = []
     for op in seq:
@@ -710,43 +628,9 @@ def _route_copies(ops: list) -> list:
     return out
   return place(ops)
 
-def _route_broadcasts(ops: list) -> list:
-  """Place each ready-buffer multicast and its publication on one issuer. Prefer a fabric
-  with fewer potentially overlapping multicast sites. The overlap check validates the placed program."""
-  if not any(isinstance(op, ir.BroadcastReady) for op in _deep(ops)): return ops
-  rects = [[], []]
-  for op in _deep(ops):
-    if isinstance(op, ir.DmaMcast) and op.device is None: rects[op.noc].append(op.rect)
-
-  def overlaps(a, b):
-    for hi, lo in ((a.x1, b.x0), (b.x1, a.x0), (a.y1, b.y0), (b.y1, a.y0)):
-      if isinstance(hi, int) and isinstance(lo, int) and hi < lo: return False
-    return True
-
-  def route(seq):
-    out = []
-    for op in seq:
-      if isinstance(op, ir.BroadcastReady):
-        noc = min((0, 1), key=lambda i: sum(overlaps(op.rect, r) for r in rects[i]))
-        role = "brisc" if noc == 0 else "ncrisc"
-        out.append(ir.Wait(op.after, 0, ir.WaitMode.GE, op.epoch, role))
-        send = ir.DmaMcast(op.buf, op.buf, op.rect, op.nbytes, op.delivered, op.epoch, noc=noc, include_self=False)
-        if isinstance(op.multiple, ir.SVal): out.append(ir.If(op.multiple, [send]))
-        elif op.multiple: out.append(send)
-        out.append(ir.SyncSet(op.delivered, 0, op.epoch, role=role))
-        rects[noc].append(op.rect)
-      elif isinstance(op, ir.Loop): out.append(replace(op, body=route(op.body)))
-      elif isinstance(op, ir.Raw):
-        if any(isinstance(x, ir.BroadcastReady) for x in _deep(op.body)): raise ValueError("broadcast requires traced control flow")
-        out.append(op)
-      elif isinstance(op, ir.If): out.append(replace(op, then_body=route(op.then_body), else_body=route(op.else_body)))
-      else: out.append(op)
-    return out
-  return route(ops)
-
 def _batch_dma(ops: list) -> list:
   """Share a wait across independent transfers. A wait participates in normal buffer handoff analysis."""
-  arithmetic = (ir.SArg, ir.SCore, ir.SBin, ir.SImm)
+  arithmetic = (ir.SArg, ir.SCore, ir.SBin)
   def streaming_transfer(loop):
     # A simple transfer loop can wait once after all iterations if its destination advances
     # by at least a transfer each time. Scalar values defined outside the loop are invariant here.
@@ -818,7 +702,7 @@ def _batch_dma(ops: list) -> list:
 
 def split_kernel(k: ir.Kernel) -> SplitProgram:
   _check_raw(k.body)
-  ops = _route_broadcasts(_route_copies(k.body))
+  ops = _route_copies(k.body)
   check_mcast_overlap(k, ops)
   ops = _batch_dma(_lower_ops(_fpu_elementwise(ops)))
   ops, cb_prod_role, cb_cons_roles = _insert_l1_sync(k, ops)
@@ -924,7 +808,7 @@ def _pipeline_dma(k: ir.Kernel, seq: list, role: ir.Role) -> list:
     while i < len(body):
       if _is_triple(body, i): found.append(i); i += 3
       else: rest.append(body[i]); i += 1
-    blocking = any(isinstance(o, (ir.Wait, ir.SemOp, ir.SLd, ir.Raw)) or isinstance(o, ir.CbOp) and o.kind in ("wait", "reserve")
+    blocking = any(isinstance(o, (ir.Wait, ir.SemOp, ir.Raw)) or isinstance(o, ir.CbOp) and o.kind in ("wait", "reserve")
                    for o in _deep(rest))
     return None if blocking else found
 
@@ -947,7 +831,7 @@ def _pipeline_dma(k: ir.Kernel, seq: list, role: ir.Role) -> list:
     per = max(1, dma_cap(k) // n)
     lp1 = 1 << (per.bit_length() - 1)                                     # L + 1, a power of two
     lp1 = min(lp1, *(1 << (body[i].buf.depth.bit_length() - 1) for i in idx))
-    try: tid0 = k.alloc_tids(n * lp1, noc=0 if read else 1)
+    try: tid0 = k._alloc_tids(n * lp1, noc=0 if read else 1)
     except ValueError: return [ir.Loop(op.iv, op.start, op.end, op.step, body)]
     L = lp1 - 1
     pre: list = []
@@ -1043,7 +927,7 @@ def _emit_with_sync(op, role: ir.Role, out: dict[ir.Role, list],
       out["trisc1"].append(ir.StallOp("math|sfpu", "math|sfpu") if unit == "unknown" else
                            ir.StallOp("sfpu", "math") if is_sfpu else ir.StallOp("math", "sfpu"))
     t1_unit[0] = unit
-    if isinstance(op, (ir.MatmulTile, ir.Mvmul, ir.FpuElw)):
+    if isinstance(op, (ir.Mvmul, ir.FpuElw)):
       out["trisc1"].append(ir.StallOp("math", "srca_vld|srcb_vld"))
       out["trisc1"].append(op)
       if not op.keep_a: out["trisc1"].append(ir.BankOp("rel_a"))
@@ -1243,22 +1127,6 @@ def verify_split(sp: SplitProgram) -> None:
           raise ValueError(f"async dma tid={op.tid} must be in 4..15 (0..3 reserved)")
       elif isinstance(op, ir.Wait):
         if role in ("brisc", "ncrisc"): waited_flags.add(op.flag.name)
-      elif isinstance(op, ir.DmaPut):
-        if not op.l1_dst.grid:
-          raise ValueError(f"dma_put target {op.l1_dst} must have grid=True")
-        if op.flag is not None:
-          if not op.flag.grid:
-            raise ValueError(f"dma_put flag {op.flag} must have grid=True")
-          if isinstance(op.idx, int) and not 0 <= op.idx < op.flag.count:
-            raise ValueError("dma_put flag index is out of range")
-        for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
-          if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
-            raise ValueError(f"dma_put exceeds {buf.name}")
-      elif isinstance(op, ir.SyncAdd):
-        if op.device is not None and op.remote is None:
-          raise ValueError("sync_add with device= requires remote=(x, y)")
-        if op.device is not None and not op.flag.grid:
-          raise ValueError(f"sync_add flag {op.flag} with device= must have grid=True")
       elif isinstance(op, ir.DmaMcast):
         if not op.l1_dst.grid or op.flag is not None and not op.flag.grid:
           raise ValueError(f"dma_mcast target {op.l1_dst} and flag {op.flag} must have grid=True")
@@ -1273,7 +1141,7 @@ def verify_split(sp: SplitProgram) -> None:
         for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
           if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
             raise ValueError(f"dma_mcast exceeds {buf.name}")
-        if op.device is None and op.flag is not None:
+        if op.flag is not None:
           mcast_flags.add(op.flag.name)
       elif isinstance(op, ir.Loop): walk(op.body, role)
       elif isinstance(op, ir.If): walk(op.then_body, role); walk(op.else_body, role)

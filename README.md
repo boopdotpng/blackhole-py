@@ -12,57 +12,59 @@ pip install -e .
 ```python
 import numpy as np
 import tinybh as bh
-from tinybh import Axis, dtypes
+from tinybh import dtypes
 
-@bh.kernel(grid=1)                        # traced + compiled on the first call per (Buffer dtypes, keyword constants)
-def rmsnorm(k, x, g, y, *, width: int, eps: float = 1e-6):   # positional: runtime (Buffer -> address, int -> u32)
-  lx, lg = k.read_tiles(x), k.read_tiles(g)
-  dx, dg = k.load(lx), k.load(lg)
-  inv_rms = k.rsqrt(k.sum(dx * dx, Axis.COL) * (1.0 / width) + eps)
-  k.write_tile(y, 0, dx * inv_rms * dg)
+@bh.kernel                                # traced + compiled on the first call per (Buffer dtypes/shapes, keyword constants)
+def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):   # positional: runtime (Buffer -> tensor, int -> u32)
+  rows, cols = x.tiles                    # tile grid; tensors are T(8): 8x16 tiles, indices are tile coordinates
+  gamma = k.copy(gamma, group=k.all)      # one core reads gamma and multicasts it into every core's L1
+  inv_n = 1.0 / x.shape[-1]               # real column count; pad columns are zero
+  for i in range(k.core_id, rows, k.num_cores):   # this core's row bands (8 rows each)
+    xi = k.copy(x[i, :])                  # band i into this core's L1, read once, used by both passes
+    ss = k.zeros()                        # per-row sum of squares (one 8x16 tile in Dst)
+    for j in range(0, cols, chunk):
+      v = xi[0, j:j + chunk]
+      ss += k.row_sum(v * v)
+    scale = k.rsqrt(ss * inv_n + eps)
+    for j in range(0, cols, chunk):
+      out[i, j:j + chunk] = xi[0, j:j + chunk] * scale * gamma[0, j:j + chunk]
 
-x = bh.array(np.random.randn(32, 32), dtypes.bf16)   # numpy -> tilized bf16 tensor on device 0 (device= for others)
-g = bh.array(np.ones((32, 32)), dtypes.bf16)
-y = bh.zeros((32, 32))                                 # bf16 by default
+T, D = 5, 2304
+x = bh.array(np.random.randn(T, D), dtypes.bf16)              # numpy -> tiled bf16 tensor on device 0 (device= for others)
+g = bh.array(np.ones((8, D)), dtypes.fp32)                    # gamma, one copy per tile row
+y = bh.zeros((T, D), dtypes.fp32)
 
-rmsnorm(x, g, y, width=1024).wait()                 # eager: one launch
-rmsnorm(x, g, y, width=1024, profile=True)          # eager, runs alone: time, DRAM GB/s and FLOPS vs peak, stalls
-rmsnorm(x, g, y, width=1024, profile="full")        # ... plus every Tensix event counter per core
+rmsnorm(x, g, y).wait()                   # eager: one launch
+rmsnorm(x, g, y, profile=True)            # eager, runs alone: time, DRAM GB/s and FLOPS vs peak, stalls
+rmsnorm(x, g, y, profile="full")          # ... plus every Tensix event counter per core
 
 @bh.graph                                 # graph: every kernel call in the function, replayed as one submission
 def step(x, g, y):
-  rmsnorm(x, g, y, width=1024)
+  rmsnorm(x, g, y)
 
 step(x, g, y).wait()                      # 1st call captures; later calls replay with these Buffers patched in
 ```
+
+More kernels (elementwise add, matmul, a projection with the weights streamed per grid column) are in
+`examples/ops.py`; run it to check them on card 0.
 
 Declare a fixed worker grid with `@bh.kernel(grid=(columns, rows))`. A call can select its grid with `grid=`, and
 a bare `@bh.kernel` defaults to every worker on the target device. Every core runs the whole kernel and picks its
 share from `k.core_id` (0 .. `k.num_cores` - 1, a compile-time int), GPU style:
 `for t in range(k.core_id, total, k.num_cores)` gives the second of three cores tiles 1, 4, 7, …
 
-`k.tiles(dtype, count, depth=...)` allocates L1 in 32×32 tiles. Load and store infer the format, and a load
-reads a full tile by default. Use `k.l1(nbytes)` for byte-addressed scratch such as a token table.
-Write DMA reads and writes in program order. The compiler batches independent transfers when it can prove
-their destinations are disjoint, and inserts the completion wait before handing buffers to another core.
-Scalar copy kernels can issue reads and writes on the same core. For a ready grid buffer,
-`k.broadcast(buf, rect, nbytes, sender=(x, y), after=ready)` lets the compiler place the multicast and its
-completion signal together. Each group supplies its own rectangle and sender. The payload must fit one NoC burst.
+Indexing a tensor (`x[i, j:j + w]`) loads tiles into Dst; arithmetic, `k.row_sum` / `k.row_max`, `k.exp`,
+`k.rsqrt`, ... compute on them; `out[i, j] = v` stores. `acc += x[i, k:k + n] @ w[k:k + n, j]` accumulates a
+matrix-unit product. Where tiles live is explicit: `k.copy(t)` / `k.copy(t[i, :])` keeps a copy in this core's L1,
+`k.copy(t, group=k.all)` reads it once and multicasts it to a group of cores (`k.all`, `k.column`, `k.row`), and
+`k.stream(t, group=k.column)` streams it through a ring in every member's L1. The compiler splits the kernel across
+the five cores of each worker and inserts every DMA, handoff and wait.
 
 Control flow in a kernel body is plain Python. `if` / `elif` / `else`, `and` / `or` / `not`, comparisons and
-`if c: continue` on device values (`k.sld(...)`, `k.core_id`, int args, ...) compile to device branches; on Python
+`if c: continue` on device values (`k.core_id`, int args, ...) compile to device branches; on Python
 values they run at trace time. `for i in range(a, b)` is always a device loop (the body is traced once and `i` is a
 device value); `for i in bh.unroll(a, b)` unrolls at trace time. Helpers called from a kernel get the same treatment
 with `@bh.func`.
-
-```python
-for row in range(end):                    # end = k.sld(meta, 28): device loop
-  if not k.sld(meta, row * 64 + 4): continue
-  pos = k.sld(meta, row * 64)
-  for lag in range(1, 4):
-    if pos >= lag and (not prompt or row < lag):
-      ...
-```
 
 ### Overlap copies with kernels
 

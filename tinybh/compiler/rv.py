@@ -301,9 +301,7 @@ def _collect_nonneg(ops: list) -> set[int]:
   def is_nn(v: ir.Scalar) -> bool: return (isinstance(v, int) and v >= 0) or (isinstance(v, ir.SVal) and v.id in nn)
   def scan(seq: list):
     for op in seq:
-      if isinstance(op, ir.SImm) and op.val >= 0 and op.dst.id not in mutated: nn.add(op.dst.id)
-      elif isinstance(op, ir.SCore): nn.add(op.dst.id)
-      elif isinstance(op, ir.SLd) and op.width == 16 and op.dst.id not in mutated: nn.add(op.dst.id)
+      if isinstance(op, ir.SCore): nn.add(op.dst.id)
       elif isinstance(op, ir.SBin) and op.dst.id not in mutated:
         if op.op in ("eq", "ne", "lt", "le", "gt", "ge"): nn.add(op.dst.id)
         elif op.op == "and" and (is_nn(op.a) or is_nn(op.b)): nn.add(op.dst.id)
@@ -337,12 +335,6 @@ def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, rol
     _mod(a, T1, buf.ring, T2)   # byte counter -> offset in the ring
     a.emit(isa.add(rd=rd, rs1=rd, rs2=T1))
   return rd
-
-def _l1_scalar_addr(a: RvAsm, buf: ir.L1Buf, off: ir.Scalar, layout: Layout, is_prod: bool,
-                    role: ir.Role | None = None) -> tuple[int, int]:
-  if isinstance(off, int) and not (buf.depth > 1 and buf.name in layout.cb_addr):
-    return a.base_off(layout.l1_addr[buf.name] + off, T0)
-  return l1_ptr(a, layout, buf, off, T0, None if is_prod else role), 0
 
 def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], None], *,
               prologue: Callable[[RvAsm], None] | None = None,
@@ -388,11 +380,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         i += consumed
         continue
       op = seq[i]; i += 1
-      if isinstance(op, ir.SImm):
-        rd = a.dst_reg(op.dst.id, T2)
-        a.li(rd, op.val)
-        a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SMov):
+      if isinstance(op, ir.SMov):
         rd = a.dst_reg(op.dst.id, T2)
         if isinstance(op.val, int): a.li(rd, op.val)
         else:
@@ -416,16 +404,6 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         rd = a.dst_reg(op.dst.id, T2)
         _emit_sbin(a, op, rd, nonneg)
         a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SLd):
-        is_prod = layout.cb_prod_role.get(op.buf.name) == role
-        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=is_prod, role=role)
-        rd = a.dst_reg(op.dst.id, T2)
-        a.emit((isa.lhu if op.width == 16 else isa.lw)(rd=rd, rs1=b, imm=imm))
-        a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SSt):
-        b, imm = _l1_scalar_addr(a, op.buf, op.off, layout, is_prod=True, role=role)
-        v = a.reg(op.val, T1)
-        a.emit((isa.sh if op.width == 16 else isa.sw)(rs1=b, rs2=v, imm=imm))
       elif isinstance(op, ir.Loop):
         if flow is not None: flow.hoist_loop(a, op)   # emits loop-invariant config, then st.loop_enter()
         iv_d = a.dst_reg(op.iv.id, T1)

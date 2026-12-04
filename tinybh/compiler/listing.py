@@ -12,11 +12,11 @@ from . import ir, isa
 ROLE_JOB = {"brisc": "data movement · NoC 0", "ncrisc": "data movement · NoC 1", "trisc0": "unpack · L1 → Src",
             "trisc1": "math · FPU + SFPU", "trisc2": "pack · Dst → L1"}
 
-_MOVE = (ir.DmaRd, ir.DmaWr, ir.StreamFill, ir.DmaMcast, ir.DmaPut, ir.L1Copy, ir.SyncSet, ir.SyncAdd, ir.Wait)
+_MOVE = (ir.DmaRd, ir.DmaWr, ir.StreamFill, ir.DmaMcast, ir.SyncSet, ir.Wait)
 _SYNC = (ir.CbOp, ir.SemOp, ir.StallOp, ir.BankOp, ir.DmaWait)   # inserted by the split, never written by hand
 _UNPACK_PACK = (ir.Load, ir.Store, ir.Move)
-_MATH = (ir.Zero, ir.MatmulTile, ir.Mvmul, ir.FpuElw)
-_SCALAR = (ir.SImm, ir.SMov, ir.SArg, ir.SCore, ir.SBin, ir.SLd, ir.SSt)
+_MATH = (ir.Zero, ir.Mvmul, ir.FpuElw)
+_SCALAR = (ir.SMov, ir.SArg, ir.SCore, ir.SBin)
 
 def _color_of(op) -> tuple[str | None, bool]:
   if isinstance(op, _MOVE): return "blue", False
@@ -39,8 +39,6 @@ def _name(op) -> str:
   if isinstance(op, ir.DmaRd): return "dma_read"
   if isinstance(op, ir.DmaWr): return "dma_write"
   if isinstance(op, (ir.VBin, ir.VUnary)): return op.op.value
-  if isinstance(op, ir.VReduce): return f"reduce_{op.op.value}.{op.axis.value}"
-  if isinstance(op, ir.VTileReduce): return f"tile_{op.op.value}{op.width}"
   if isinstance(op, ir.FpuElw): return f"fpu_{op.op.value}"
   if isinstance(op, ir.CbOp): return f"cb.{op.kind}"
   if isinstance(op, ir.SemOp): return f"sem.{op.kind}"
@@ -66,7 +64,6 @@ def _args(op) -> str:
   if isinstance(op, ir.BankOp): return ""
   if isinstance(op, ir.VBin) and (sym := _INFIX.get(op.op.value)):
     return f"{_v(op.dst)} = {_v(op.a)} {sym} {_v(op.b)}" + _rest(op, {"a", "b"})
-  if isinstance(op, (ir.VReduce, ir.VBcast)): return f"{_v(op.dst)} = {_v(op.src)}" + _rest(op, {"src", "axis"})
   pos = [_v(v) for f in _POSITIONAL if hasattr(op, f) and f not in _SHOWN and (v := getattr(op, f)) is not None]
   dst = _v(op.dst) if hasattr(op, "dst") else ""
   head = f"{dst} = {', '.join(pos)}" if dst and pos else dst or ", ".join(pos)
