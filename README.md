@@ -36,9 +36,9 @@ step(x, g, y).wait()                      # 1st call captures; later calls repla
 ```
 
 Declare a fixed worker grid with `@bh.kernel(grid=(columns, rows))`. A call can select its grid with `grid=`, and
-a bare `@bh.kernel` defaults to every worker on the target device. `for j, tile in k.work_items(total)` assigns
-tiles round-robin to the launched workers. For example, with three workers the second worker processes tiles
-1, 4, 7, … and its local iteration `j` counts from zero. `k.worker_count` is available at compile time.
+a bare `@bh.kernel` defaults to every worker on the target device. Every core runs the whole kernel and picks its
+share from `k.core_id` (0 .. `k.num_cores` - 1, a compile-time int), GPU style:
+`for t in range(k.core_id, total, k.num_cores)` gives the second of three cores tiles 1, 4, 7, …
 
 `k.tiles(dtype, count, depth=...)` allocates L1 in 32×32 tiles. Load and store infer the format, and a load
 reads a full tile by default. Use `k.l1(nbytes)` for byte-addressed scratch such as a token table.
@@ -50,15 +50,15 @@ completion signal together. Each group supplies its own rectangle and sender. Th
 
 Control flow in a kernel body is plain Python. `if` / `elif` / `else`, `and` / `or` / `not`, comparisons and
 `if c: continue` on device values (`k.sld(...)`, `k.core_id`, int args, ...) compile to device branches; on Python
-values they run at trace time. `for i in range(a, b)` is a device loop when a bound is a device value and unrolls
-otherwise; `for i in k.range(a, b)` is always a device loop. Helpers called from a kernel get the same treatment
+values they run at trace time. `for i in range(a, b)` is always a device loop (the body is traced once and `i` is a
+device value); `for i in bh.unroll(a, b)` unrolls at trace time. Helpers called from a kernel get the same treatment
 with `@bh.func`.
 
 ```python
 for row in range(end):                    # end = k.sld(meta, 28): device loop
   if not k.sld(meta, row * 64 + 4): continue
   pos = k.sld(meta, row * 64)
-  for lag in k.range(1, 4):
+  for lag in range(1, 4):
     if pos >= lag and (not prompt or row < lag):
       ...
 ```
