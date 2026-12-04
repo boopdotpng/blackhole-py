@@ -258,7 +258,7 @@ class DmaWait: tid: Scalar; noc: int = 0; bufs: tuple[L1Buf, ...] = (); rd_bufs:
 @dataclass(slots=True)
 class DmaWr: ext: Param; ext_off: Scalar; l1: L1Buf; l1_off: Scalar; nbytes: Scalar; stride: tuple[Scalar, Scalar, Scalar] | None = None; noc: int = 1; tid: Scalar | None = None; auto_route: bool = False; ahead: Scalar = 0
 @dataclass(slots=True)
-class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None; device: Scalar | None = None
+class DmaMcast: l1_dst: L1Buf; l1_src: L1Buf; rect: Rect; nbytes: Scalar; flag: SFlag | None; val: Scalar; noc: int = 0; include_self: bool = True; off: Scalar = 0; idx: Scalar = 0; dst_off: Scalar | None = None; device: Scalar | None = None
 @dataclass(slots=True)
 class BroadcastReady:
   buf: L1Buf; rect: Rect; nbytes: Scalar; after: SFlag; delivered: SFlag; epoch: Scalar; multiple: Scalar
@@ -620,7 +620,7 @@ class Kernel:
     elif tid is not None and not l1.grid:
       raise ValueError("async dma_write (tid=) needs a grid=True L1 buffer (manual sync)")
     return self._emit(DmaWr(ext, ext_off, l1, l1_off, nbytes, stride, noc, tid, auto_route))
-  def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag, val: Scalar, *, noc: int = 0,
+  def dma_mcast(self, l1_dst: L1Buf, l1_src: L1Buf, rect: Rect, nbytes: Scalar, flag: SFlag | None, val: Scalar, *, noc: int = 0,
                 include_self: bool = True, off: Scalar = 0, idx: Scalar = 0, dst_off: Scalar | None = None,
                 device: Scalar | None = None):
     return self._emit(DmaMcast(l1_dst, l1_src, rect, nbytes, flag, val, noc, include_self, off, idx, dst_off, device))

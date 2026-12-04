@@ -56,7 +56,8 @@ void k_atomic(u32 addr, u32 coord, u32 delta, u32 niu) {
 // Multicast `size` bytes (one burst) from `src` to `dst` on every tile of `rect` (start << 12 | end), then `val` to
 // `flag` on the same VC and rectangle, so the flag lands after the payload. The value goes out through a ring of
 // MCAST_STAGES words indexed by the value, so back-to-back multicasts of changing values (s + 1, s + 2, ...) never
-// overwrite a word the NIU may not have read yet.
+// overwrite a word the NIU may not have read yet. flag == 0: send the payload only and return once the command buffer
+// has taken it (the source must stay untouched until a later flagged multicast's wait).
 void k_mcast(u32 rect, u32 src, u32 dst, u32 size, u32 val, u32 flag, u32 include_self, u32 niu) {
   volatile u32 *c = CMD_BUF(niu, MCAST_BUF);
   noc_wait_idle(c);
@@ -66,6 +67,7 @@ void k_mcast(u32 rect, u32 src, u32 dst, u32 size, u32 val, u32 flag, u32 includ
   c[CTRL] = CTRL_WRITE | CTRL_BRCST_PACKET | STATIC_VC(4) | (include_self ? CTRL_BRCST_SRC_INCLUDE : 0);
   c[AT_LEN_BE] = size; c[AT_LEN_BE_1] = 0; c[BRCST_EXCLUDE] = 0;
   noc_send(c);
+  if (!flag) return;   // payload only: the next multicast's flag (same VC, same tree) lands after it
   volatile u32 *stage = mcast_stage[niu][val & (MCAST_STAGES - 1)];
   stage[0] = val;
   fence();

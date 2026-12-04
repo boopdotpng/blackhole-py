@@ -639,7 +639,7 @@ def check_mcast_overlap(k: ir.Kernel, ops: list | None = None) -> None:
           if ca != cb and ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1:
             raise ValueError(
               f"{k.name}: cores {ca} and {cb} can multicast at once on NoC{noc} to overlapping rectangles "
-              f"({ax0},{ay0})..({ax1},{ay1}) and ({bx0},{by0})..({bx1},{by1}) ({op_a.flag.name} / {op_b.flag.name}), "
+              f"({ax0},{ay0})..({ax1},{ay1}) and ({bx0},{by0})..({bx1},{by1}) ({op_a.flag and op_a.flag.name} / {op_b.flag and op_b.flag.name}), "
               f"which can deadlock the NoC: make the rectangles disjoint, or put a wait every core runs (on {role} or "
               "all roles) between the two multicasts")
 
@@ -1216,7 +1216,7 @@ def verify_split(sp: SplitProgram) -> None:
         if op.device is not None and not op.flag.grid:
           raise ValueError(f"sync_add flag {op.flag} with device= must have grid=True")
       elif isinstance(op, ir.DmaMcast):
-        if not op.l1_dst.grid or not op.flag.grid:
+        if not op.l1_dst.grid or op.flag is not None and not op.flag.grid:
           raise ValueError(f"dma_mcast target {op.l1_dst} and flag {op.flag} must have grid=True")
         if isinstance(op.rect.x0, int) and isinstance(op.rect.x1, int) and op.rect.x0 > op.rect.x1:
           raise ValueError(f"dma_mcast rect x0={op.rect.x0} > x1={op.rect.x1}")
@@ -1224,12 +1224,12 @@ def verify_split(sp: SplitProgram) -> None:
           raise ValueError(f"dma_mcast rect y0={op.rect.y0} > y1={op.rect.y1}")
         if isinstance(op.nbytes, int) and not 0 < op.nbytes <= fw.NOC_MAX_BURST:
           raise ValueError("dma_mcast requires a nonempty payload within one NoC burst")
-        if isinstance(op.idx, int) and not 0 <= op.idx < op.flag.count:
+        if op.flag is not None and isinstance(op.idx, int) and not 0 <= op.idx < op.flag.count:
           raise ValueError("dma_mcast arrival flag index is out of range")
         for buf, off in ((op.l1_src, op.off), (op.l1_dst, op.off if op.dst_off is None else op.dst_off)):
           if isinstance(off, int) and isinstance(op.nbytes, int) and not 0 <= off <= buf.nbytes - op.nbytes:
             raise ValueError(f"dma_mcast exceeds {buf.name}")
-        if op.device is None:
+        if op.device is None and op.flag is not None:
           mcast_flags.add(op.flag.name)
       elif isinstance(op, ir.Loop): walk(op.body, role)
       elif isinstance(op, ir.If): walk(op.then_body, role); walk(op.else_body, role)

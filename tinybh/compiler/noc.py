@@ -71,8 +71,9 @@ def emit_dma_wait(a: RvAsm, op: ir.DmaWait, niu: int):
 # ---- Multicast, unicast puts and remote atomics (on this device, or another one through the ERISC bridge) ----
 
 def _mcast_rects(rect: ir.Rect) -> list[ir.Rect]:
-  if isinstance(rect.x0, int) and isinstance(rect.x1, int) and rect.x0 <= 6 < rect.x1:
-    return [ir.Rect(rect.x0, rect.y0, 6, rect.y1), ir.Rect(7, rect.y0, rect.x1, rect.y1)]
+  """A rectangle may span the DRAM columns: their routers forward the broadcast and their tiles opt out of it
+  (tt-isa-documentation NoC README, broadcast receivers). One multicast is never slower than splitting at the gap
+  (bench/mcast.py: 130 cores, 768 KB, NoC0 44 vs 57 us)."""
   return [rect]
 
 def _on_device(a: RvAsm, device: ir.Scalar | None, remote, local):
@@ -97,7 +98,8 @@ def emit_mcast(a: RvAsm, op: ir.DmaMcast, layout: Layout, niu: int):
     a.addr_reg(layout.l1_addr[op.l1_dst.name], _dst_off(op), A2)
     _mov(a, A3, op.nbytes)
     a.addr_reg(layout.l1_addr[op.l1_src.name], op.off, A4)
-    sf_addr(a, layout, op.flag, op.idx, A5, T1)
+    if op.flag is None: a.li(A5, 0)   # payload only
+    else: sf_addr(a, layout, op.flag, op.idx, A5, T1)
     _mov(a, A6, op.val)
   def local():
     for r in rects:
