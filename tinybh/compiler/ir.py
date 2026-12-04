@@ -478,6 +478,16 @@ class Kernel:
     buf = self.l1(w * tb, depth=4, dtype=t.dtype)
     self.dma_read(buf, t.param, w * tb, ext_off=(i * t.shape[1] + j) * tb)
     return self.load(buf, t.dtype, faces=w)
+  def stage(self, t: Tensor, i: Scalar, *, depth: int = 2) -> Tensor:
+    """Row band i of t (all its column tiles) read into this core's L1 with one DMA; indexing the result
+    (`xs[0, j:j + w]`) reads that copy, so a band used twice is read from DRAM once. The copy is a CB slot of `depth`:
+    inside a loop the next band's read overlaps this one's use."""
+    if t.l1 is not None: raise ValueError(f"{t} is already in L1")
+    nbytes = t.shape[1] * t.tile_bytes
+    buf = self.l1(nbytes, depth=depth, dtype=t.dtype)
+    self.dma_read(buf, t.param, nbytes, ext_off=i * nbytes)
+    return Tensor(self, t.param, t.layout, (1, t.shape[1]), t.size, buf)
+
   def resident(self, t: Tensor, *, chunk: int = 16384, depth: int = 4) -> Tensor:
     """A copy of tensor t in every core's L1, filled once here; indexing the result reads L1, not DRAM.
 

@@ -24,14 +24,15 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
   assert cols % chunk == 0
   gamma = k.resident(gamma)   # one read + multicast into every core's L1; the loop below reads it from there
   inv_n = 1.0 / x.size[-1]   # real column count; pad columns are zero and add nothing to the sum
-  for i in range(k.core_id, rows, k.num_cores):
-    ss = k.vimm(0.0, 1)
+  for i in range(k.core_id, rows, k.num_cores):   # this core's row bands (8 rows each)
+    xi = k.stage(x, i)                             # band i into L1, read from DRAM once; used by both passes
+    ss = k.vimm(0.0, 1)                            # per-row sum of squares (one 8x16 tile)
     for j in range(0, cols, chunk):
-      v = x[i, j:j + chunk]
+      v = xi[0, j:j + chunk]
       ss += k.row_sum(v * v)
     scale = k.rsqrt(ss * inv_n + eps)
     for j in range(0, cols, chunk):
-      out[i, j:j + chunk] = x[i, j:j + chunk] * scale * gamma[0, j:j + chunk]
+      out[i, j:j + chunk] = xi[0, j:j + chunk] * scale * gamma[0, j:j + chunk]
 
 def _check(name, got, want, tol):
   err = np.abs(got - want).max() / max(1e-6, np.abs(want).max())
