@@ -37,9 +37,10 @@ def rmsnorm(k, x, gamma, out, *, eps: float = 1e-6, chunk: int = 8):
       out[i, j:j + chunk] = xi[0, j:j + chunk] * scale * gamma[0, j:j + chunk]
 
 @bh.kernel
-def matmul(k, x, w, out, *, kb: int = 4):
+def matmul(k, x, w, out, *, kb: int = 4, fidelity: int = 2):
   """out = x @ w: x [M, K] in T(8) tiles, w [K, N] in T(16) tiles (16 x 16), out [M, N] in T(8). Each core takes
   output tiles (8 rows x 16 columns) round-robin and accumulates kb K tiles per matrix-unit step."""
+  k.fidelity(fidelity)
   rows, kt = x.tiles
   cols = out.tiles[1]
   assert kt % kb == 0, f"{kt} K tiles in steps of {kb}"
@@ -48,6 +49,21 @@ def matmul(k, x, w, out, *, kb: int = 4):
     acc = k.zeros()
     for kk in range(0, kt, kb):
       acc += x[i, kk:kk + kb] @ w[kk:kk + kb, j]
+    out[i, j] = acc
+
+@bh.kernel
+def linear(k, x, w, out, *, kb: int = 4, fidelity: int = 2):
+  """out = x @ w.T: w [N, K] as tinygrad's nn.Linear stores it, in T(16) tiles; the unpacker transposes each 16 x 16
+  block on its way into SrcA. Otherwise as matmul."""
+  k.fidelity(fidelity)
+  rows, kt = x.tiles
+  cols = out.tiles[1]
+  assert kt % kb == 0, f"{kt} K tiles in steps of {kb}"
+  for t in range(k.core_id, rows * cols, k.num_cores):
+    i, j = t // cols, t % cols
+    acc = k.zeros()
+    for kk in range(0, kt, kb):
+      acc += x[i, kk:kk + kb] @ w[j, kk:kk + kb].T
     out[i, j] = acc
 
 @bh.kernel(grid=(13, 10))

@@ -7,7 +7,7 @@ from ..dtype import DType, dtypes
 from . import cfg, isa
 from .alloc import Layout
 from .rv import RvAsm, Scalar, T0, T1, T2, base, l1_ptr
-from .ttops import Ring, TTOps, code, dst_base, is_tt, operands, ring_of, value
+from .ttops import Ring, TTOps, code, dst_base, is_imm, is_tt, operands, ring_of, value
 
 FMT_MAP = {
   dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
@@ -165,12 +165,14 @@ class UnpackEmitter:
     self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
   def _sig(self, u: UOp) -> tuple:
-    """(unpacker, to Dst, format, datums, Dst face)"""
-    to_dst, srcb, n = code(u) is TTOps.UNPACK, code(u) is TTOps.UNPACK_SRCB, int(value(operands(u)[1]))
-    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1
+    """(unpacker, to Dst, format, datums, Dst face, transpose)"""
+    to_dst, srcb, o = code(u) is TTOps.UNPACK, code(u) is TTOps.UNPACK_SRCB, operands(u)
+    n = int(value(o[1]))
+    tr = int(value(o[2])) if code(u) is TTOps.UNPACK_SRCA and len(o) > 2 and is_imm(o[2]) else 0
+    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1, tr
 
   def _load_cfg(self, u: UOp):
-    unit, to_dst, fmt, total_datums, dst_base = self._sig(u)
+    unit, to_dst, fmt, total_datums, dst_base, transpose = self._sig(u)
     up = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[fmt]
     # to Dst: FP32; to SrcA / SrcB: an FP32 source as TF32 (Src registers hold 19 bits), else as stored
@@ -184,7 +186,7 @@ class UnpackEmitter:
     dst_addr_val = (64 + dst_base * 8 * 16) if to_dst else 64
     cfg_sets = [
       up.in_fmt(fmt_in), up.out_fmt(fmt_out), up.y_dim(1), up.z_dim(faces), up.x_dim(x),
-      up.transpose(0), up.lf8_e4m3(int(fmt is dtypes.e4m3)), up.override_fmt(1),
+      up.transpose(transpose), up.lf8_e4m3(int(fmt is dtypes.e4m3)), up.override_fmt(1),
       up.row_stride(16 * elem_sz), up.face_stride(x * elem_sz),
       up.context_in_fmt[0](fmt_in), up.context_out_fmt[0](fmt_out),
       *(f(1) for f in up.disable_zero_compress),
@@ -247,7 +249,16 @@ class FpuEmitter:
   def emit(self, a: RvAsm, u: UOp):
     self.emit_prologue(a)
     if code(u) in SYNC: emit_sync_op(a, u); return
-    a.tt(isa.SETRWC(mask=0xF))
+    a.tt(isa.SETRWC(mask=0xF))   # Src / Dst row counters and the fidelity phase to 0
+    if code(u) is TTOps.MVMUL:
+      # Dst[8 rows of acc] += SrcB[rows 0..7] @ SrcA[rows 0..15], once per fidelity phase. Phase p multiplies a different
+      # slice of the operands' mantissa bits; ADDR_MOD 1 steps the phase after every MVMUL but the last.
+      acc, phases = operands(u)[0], int(value(operands(u)[3]))
+      am = cfg.ADDR_MOD[1]
+      self.st.set_thd(a, am.srca_incr(0), am.srca_cr(0), am.srca_clear(0), am.srcb_incr(0), am.srcb_cr(0), am.srcb_clear(0),
+                      am.dst_incr(0), am.dst_cr(0), am.dst_clear(0), am.dst_c_to_cr(0), am.fidelity_incr(1), am.fidelity_clear(0))
+      for p in range(phases): a.tt(isa.MVMUL(addr_mod=1 if p + 1 < phases else 0, dst=dst_base(acc) * 8))
+      return
     base_row = dst_base(u) * 8
     if code(u) is TTOps.SRCA_TO_DST:
       for f in range(int(value(operands(u)[1]))): a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))

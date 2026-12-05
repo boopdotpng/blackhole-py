@@ -51,6 +51,26 @@ class TestCard(unittest.TestCase):
     want = np.repeat(x.numpy().astype(np.float64).sum(1, keepdims=True), 16, 1)
     self.assertTrue(ops._check("row_sums [20,300] -> [20,16]", o.numpy(), want, 1e-5))
 
+  def _matmul(self, M, K, N, kb, fidelity, linear, tol):
+    """bf16 x in SrcB, bf16 w in SrcA (as [K, N], or [N, K] transposed by the unpacker), f32 accumulation in Dst."""
+    rng = np.random.default_rng(M * K + N)
+    a, b = rng.standard_normal((M, K)).astype(np.float32), rng.standard_normal((K, N)).astype(np.float32)
+    x = bh.array(a, dtypes.bf16)
+    w = bh.array(np.ascontiguousarray(b.T) if linear else b, dtypes.bf16, layout=bh.layout.T(16))
+    o = bh.zeros((M, N), dtypes.fp32)
+    (ops.linear if linear else ops.matmul)(x, w, o, kb=kb, fidelity=fidelity).wait()
+    wn = w.numpy().astype(np.float64)
+    want = x.numpy().astype(np.float64) @ (wn.T if linear else wn)
+    name = f"{'linear' if linear else 'matmul'} [{M},{K}] @ [{K},{N}] kb={kb} fidelity={fidelity}"
+    self.assertTrue(ops._check(name, o.numpy(), want, tol))
+
+  def test_matmul(self):
+    """MVMUL with K in Dst: whole and ragged K tiles, kb K tiles per step. Each fidelity phase adds operand bits; even
+    HiFi4 isn't exact (each lane sums 8 products in fixed point, 10 fractional bits)."""
+    for M, K, N, kb in ((8, 16, 16, 1), (24, 128, 48, 4), (20, 100, 40, 1)):
+      for fid, tol in ((1, 5e-2), (2, 1e-2), (4, 1e-3)):
+        for linear in (False, True): self._matmul(M, K, N, kb, fid, linear, tol)
+
   def test_row_maxes(self):
     a = np.random.default_rng(5).standard_normal((20, 256)).astype(np.float32) - 3   # all negative: max isn't 0 by accident
     x, o = bh.array(a, dtypes.fp32), bh.zeros((20, 16), dtypes.fp32)

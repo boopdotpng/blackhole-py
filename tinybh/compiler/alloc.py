@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from ..dtype import DType
-from .ttops import FPU_MOVES, MATH, SFPU_ROW, TO_DST, Ring, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, ring, src0, tt, value
+from .ttops import FPU, MATH, SFPU_ROW, TO_DST, Ring, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, ring, src0, tt, value
 
 @dataclass
 class Layout:
@@ -62,7 +62,7 @@ def alloc_dst(worker: list[UOp]) -> UOp:
       continue
     ops = [new.get(o, o) for o in operands(u)]
     if code(u) in TO_DST: ops.append(dst_reg(base[u], 1 if code(u) in SFPU_ROW else int(value(operands(u)[-1]))))
-    if code(u) in MATH and code(u) not in FPU_MOVES and code(u) not in (TTOps.SFPU_FILL, TTOps.SFPU_COL_INDEX):
+    if code(u) in MATH and code(u) not in FPU and code(u) not in (TTOps.SFPU_FILL, TTOps.SFPU_COL_INDEX):
       ops.append(imm(sum(1 << i for i, o in enumerate(operands(u)) if last.get(o) == p)))
     new[u] = tt(code(u), src0(u), *ops, after=tuple(new[a] for a in after(u)))
   return new[worker[-1]]

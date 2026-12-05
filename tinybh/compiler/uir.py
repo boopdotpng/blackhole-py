@@ -65,6 +65,13 @@ class Share:
   for a stream."""
   target: tuple[str, int]; group: str; slots: int = 1
 
+@dataclass(frozen=True)
+class Fidelity:
+  """Opt: the matrix unit's fidelity phases per MVMUL. A phase multiplies 5 bits of SrcA's mantissa by 7 of SrcB's;
+  1 (LoFi) is the top bits of each, 2 (HiFi2) adds the rest of SrcA (bf16 weights exact), 3 the rest of SrcB, 4 both
+  remainders (exact for bf16). Default 2."""
+  phases: int
+
 # ---- values ----
 
 def _size(rng: UOp) -> int: return rng.src[0].arg
@@ -105,7 +112,9 @@ class View:
     k, t = self.t.k, self.t
     r, c = k._range(t.layout.rows * self.h, AxisType.UPCAST), k._range(16 * self.w, AxisType.UPCAST)
     return V(k, t.load(t.layout.rows * self.i + r, 16 * self.j + c), r, c)
-  def __matmul__(self, o: View) -> Product: return Product(self, o)
+  @property
+  def T(self) -> Transposed: return Transposed(self)
+  def __matmul__(self, o: View | Transposed) -> Product: return Product(self, o)
   def __add__(self, o): return self.value() + o
   def __radd__(self, o): return o + self.value()
   def __sub__(self, o): return self.value() - o
@@ -114,6 +123,13 @@ class View:
   def __rmul__(self, o): return o * self.value()
   def __truediv__(self, o): return self.value() / o
   def __neg__(self): return -self.value()
+
+class Transposed:
+  """`w[j, k:k + n].T`: a block used as its transpose, only as the right side of `@` (a weight stored [N, K], as
+  tinygrad's nn.Linear stores it: the unpacker transposes it into SrcA)."""
+  __slots__ = ("v",)
+  def __init__(self, v: View): self.v = v
+  def __repr__(self) -> str: return f"{self.v}.T"
 
 class Tensor:
   """A tensor a kernel indexes: an argument (PARAM) or a copy of a region of one in L1 (a LOCAL BUFFER, read after its
@@ -173,7 +189,7 @@ class Kernel:
   def __init__(self, name: str = "kernel", grid: tuple[int, ...] | None = None, *, worker_count: int | None = None):
     self.name, self.grid, self._worker_count = name, grid, worker_count
     self.args: list[Arg] = []
-    self.opts: list[Share] = []
+    self.opts: list[Share | Fidelity] = []
     self._scopes: list[list[UOp]] = [[]]   # effects (STORE / END) of each open device loop, the kernel's outermost
     self._axis, self._local = itertools.count(), itertools.count()
     self._carry = itertools.count()
@@ -261,17 +277,24 @@ class Kernel:
     bu, r, c = self._unify(a, b)
     return V(self, Kernel._BIN[op](_f32(a.u), _f32(bu)), r, c)
   def _matmul(self, p: Product) -> V:
-    """a @ b = REDUCE(a * b) over K: a = x[i, k:k + n] (rows x K), b = w[k:k + n, j] (K x columns)."""
-    a, b = p.a, p.b
-    if a.h != 1 or b.w != 1 or a.w != b.h: raise ValueError(f"{a} @ {b}: need x[i, k:k + n] @ w[k:k + n, j]")
+    """a @ b = REDUCE(a * b) over K: a = x[i, k:k + n] (rows x K), b = w[k:k + n, j] (K x columns) or w[j, k:k + n].T
+    (columns x K in memory)."""
+    a, b, tr = p.a, p.b.v if isinstance(p.b, Transposed) else p.b, isinstance(p.b, Transposed)
+    bk, bn = (b.w, b.h) if tr else (b.h, b.w)
+    if a.h != 1 or bn != 1 or a.w != bk: raise ValueError(f"{a} @ {p.b}: need x[i, k:k + n] @ w[k:k + n, j] or w[j, k:k + n].T")
     va, vb = a.value(), b.value()
-    if _size(va.c) != _size(vb.r): raise ValueError(f"{a} @ {b}: {_size(va.c)} vs {_size(vb.r)} values of K")
-    bu = vb.u.substitute({vb.r: va.c})
-    return V(self, (_f32(va.u) * _f32(bu)).reduce(va.c, arg=Ops.ADD), va.r, vb.c)
+    rk, rn = (vb.c, vb.r) if tr else (vb.r, vb.c)
+    if _size(va.c) != _size(rk): raise ValueError(f"{a} @ {p.b}: {_size(va.c)} vs {_size(rk)} values of K")
+    bu = vb.u.substitute({rk: va.c})
+    return V(self, (_f32(va.u) * _f32(bu)).reduce(va.c, arg=Ops.ADD), va.r, rn)
   def _unary(self, f, x) -> V:
     x = self._v(x)
     return V(self, f(_f32(x.u)), x.r, x.c)
 
+  def fidelity(self, phases: int):
+    """This kernel's matmuls in `phases` fidelity phases (Fidelity): 1 LoFi .. 4 HiFi4."""
+    if phases not in (1, 2, 3, 4): raise ValueError(f"fidelity phases are 1..4, got {phases}")
+    self.opts.append(Fidelity(phases))
   def zeros(self, tiles: int = 1) -> V:
     """A zero value (an accumulator); it takes the shape of whatever it's combined with."""
     return self._v(0.0)

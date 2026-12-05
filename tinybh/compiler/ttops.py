@@ -59,10 +59,13 @@ class TTOps(FastEnum):
   RING_POP = auto()       # consumer: free the slot
   # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
   UNPACK = auto()         # (tile in L1, faces, d) -> Dst register d
-  UNPACK_SRCA = auto()    # (tile in L1, faces) -> SrcA
+  UNPACK_SRCA = auto()    # (tile in L1, faces[, transpose]) -> SrcA; transpose: each 16x16 face lands transposed (only
+                          # unpacker 0 can: a matmul's [N, K] weight as SrcA's K x N)
   UNPACK_SRCB = auto()    # (tile in L1, datums, byte offset in it) -> SrcB rows from 0 (16 datums a row): an operand to broadcast
   # TRISC1: FPU and SFPU on Dst
   SRCA_TO_DST = auto()    # (SrcA, faces, d) -> Dst register d
+  MVMUL = auto()          # (acc, SrcA, SrcB, phases): acc += SrcB[8 x K16] @ SrcA[K16 x 16] in acc's own register (one face),
+                          # in `phases` fidelity phases (1 LoFi, 2 HiFi2, 3 HiFi3, 4 HiFi4: each adds more of the operands' bits)
   SRCB_TO_DST = auto()    # (SrcB, broadcast, faces, d) -> Dst register d: SrcB row 0 down every 8 rows (isa.Broadcast.ROW),
                           # column 0 of each row across it (COLUMN), or both (SCALAR)
   SFPU_FILL = auto()      # (faces, d) -> Dst register d filled with src0's constant
@@ -92,7 +95,8 @@ SFPU_SELECT = (TTOps.SFPU_LT, TTOps.SFPU_WHERE)   # compares and selects: lanewi
 TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW, *SFPU_SELECT,
           TTOps.SFPU_COL_INDEX)   # make a value in Dst
 FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
-MATH = (*FPU_MOVES, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX)
+FPU = (*FPU_MOVES, TTOps.MVMUL)                       # everything on the matrix unit
+MATH = (*FPU_MOVES, TTOps.MVMUL, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX)
 
 SCALAR_TT = (TTOps.READ_SCALAR,)   # instructions whose value is a scalar register (on their core)
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.READ_SCALAR: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",

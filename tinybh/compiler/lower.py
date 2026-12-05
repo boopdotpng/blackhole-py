@@ -9,6 +9,10 @@ Tensix worker -> RV32IM + Tensix images.
        the math    SFPU_* on Dst (TRISC1); a compare is a 1.0 / 0.0 tile (SFPU_LT), a select SFPU_WHERE, the tile's
                    column range its column index (SFPU_COL_INDEX). A reduction loop whose body selects on it (an edge
                    mask) runs its last trip on its own, so only that trip selects, on the column alone
+       a matmul    a REDUCE(ADD) of x * w over an in-tile K, x with the tile's rows and w its columns: an accumulator
+                   (SFPU_FILL 0), then per loop trip and 16-wide slice of K x's 8 x 16 block into SrcB (UNPACK_SRCB), w's
+                   16 x 16 block into SrcA (UNPACK_SRCA, transposed on unpack when w is [N, K]) and MVMUL into it, in
+                   uir.Fidelity phases
        the store   PACK with the edge mask on a partial last column tile (TRISC2), L1_TO_DRAM (NCRISC)
      The instructions are chained in program order (NOOP operands); LOOP ranges and a condition on the core alone (the
      last core's tiles) become RANGE / END and IF / ENDIF in that chain. Scalars (index math, core ids, loop bounds)
@@ -23,10 +27,10 @@ Tensix worker -> RV32IM + Tensix images.
   3. Per core: tinygrad's linearize, then the emitters read the linear UOps directly: L1 rings and Dst slots are
      allocated (alloc.py), and rv / noc / tensix / sfpu emit the images.
 
-Tiles are T(8) / T(16) (rows x 16 columns). Not yet: compares other than <, runtime scalars in tile math, matmul, DMA
-pipelining, multicast."""
+Tiles are T(8) / T(16) (rows x 16 columns). Not yet: compares other than <, runtime scalars in tile math, matmul tiling
+(tile.py) and matmuls into T(16) outputs, DMA pipelining, multicast."""
 from __future__ import annotations
-import math
+import itertools, math
 from tinygrad.codegen.late.linearizer import linearize
 from tinygrad.dtype import AddrSpace, dtypes as tdt
 from tinygrad.uop.ops import AxisType, Ops, UOp
@@ -34,7 +38,7 @@ from tinygrad.uop.symbolic import uop_given_valid
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
-from .ttops import CORE, FPU_MOVES, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
+from .ttops import CORE, FPU, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
@@ -53,8 +57,10 @@ def storage(d) -> DType:
 
 class Builder:
   """The worker's instruction graph from a tiled kernel: `self.last` is the end of the program-order chain."""
-  def __init__(self, args: dict[int, Arg]):
+  def __init__(self, args: dict[int, Arg], fidelity: int = 2):
     self.args = args
+    self.fidelity = fidelity   # MVMUL fidelity phases (uir.Fidelity)
+    self.ids = itertools.count(5000)   # ranges the lowering makes (a matmul's 16-wide K slices)
     self.last: UOp | None = None
     # the in-tile ranges of the tile being computed: its rows (the store's) and columns (the store's, or inside a row
     # reduction the reduced one). A load without one of them is broadcast along it.
@@ -215,6 +221,7 @@ class Builder:
     iteration, in acc's own register), then one row reduction (each row's result in every column)."""
     op = u.arg if not isinstance(u.arg, tuple) else u.arg[0]
     if op not in (Ops.ADD, Ops.MAX): raise NotImplementedError(f"REDUCE {op}")
+    if op is Ops.ADD and (mm := self.contraction(u)) is not None: return self.matmul(u, *mm, faces)
     loops = sorted((r for r in u.src[1:] if r.arg[0] is not AxisType.UPCAST), key=lambda r: r.arg[1])
     cols = [r for r in u.src[1:] if r.arg[0] is AxisType.UPCAST]
     if len(cols) > 1: raise NotImplementedError("a REDUCE over more than the columns of a tile")
@@ -241,6 +248,59 @@ class Builder:
     if faces != 1: raise NotImplementedError(f"a row reduction of {faces} faces combined with them (no expand yet)")
     if not isinstance(x, UOp): x = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=float(x)), imm(faces))
     return self.ins(TTOps.SFPU_ROW_SUM if op is Ops.ADD else TTOps.SFPU_ROW_MAX, u, x, imm(faces))
+
+  def contraction(self, u: UOp) -> tuple[UOp, UOp, UOp] | None:
+    """A REDUCE(ADD) of x * w over one in-tile range K (and loops) that the matrix unit computes: (x's load, the tile's
+    rows by K: SrcB; w's load, K by the tile's columns: SrcA, either way round in memory; K). None if it isn't one."""
+    ks = [r for r in u.src[1:] if r.arg[0] is AxisType.UPCAST]
+    body = _uncast(u.src[0])
+    if len(ks) != 1 or body.op is not Ops.MUL or self.tile_r is None or self.tile_c is None: return None
+    a, b = (_uncast(s) for s in body.src)
+    if a.op is not Ops.INDEX or b.op is not Ops.INDEX: return None
+    def uses(ix: UOp, r: UOp) -> bool: return r in ix.src[1].toposort()
+    k, rr, cr = ks[0], self.tile_r, self.tile_c
+    for x, w in ((a, b), (b, a)):
+      if uses(x, k) and uses(x, rr) and not uses(x, cr) and uses(w, k) and uses(w, cr) and not uses(w, rr): return x, w, k
+    return None
+
+  def matmul(self, u: UOp, x: UOp, w: UOp, k: UOp, faces: int) -> UOp:
+    """acc = 0, then for each trip of the loops and each 16-wide slice of K: x's 8 x 16 block into SrcB, w's 16 x 16
+    block into SrcA (w as [N, K] in memory: transposed by the unpacker), MVMUL into acc. Weights in SrcA: the unpacker
+    can transpose only there, and from HiFi2 on SrcA's bits are all used."""
+    if faces != 1: raise NotImplementedError(f"a matmul into a tile of {8 * faces} rows (one 8-row face so far)")
+    if (n := k.src[0].arg) % 16: raise NotImplementedError(f"a matmul over an in-tile K of {n} (16 at a time)")
+    loops = sorted((r for r in u.src[1:] if r.arg[0] is not AxisType.UPCAST), key=lambda r: r.arg[1])
+    rr, cr = self.tile_r, self.tile_c
+    acc = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=0.0), imm(faces))
+    smap: dict[UOp, UOp] = {}
+    for r in loops:
+      smap[r] = self.last = r.replace(src=(r.src[0].substitute(smap).after(self.last),))
+    for s in range(n // 16):
+      kk = UOp.range(16, next(self.ids), AxisType.UPCAST)
+      sub = {**smap, k: kk + 16 * s}
+      xs, ws = x.substitute(sub), w.substitute(sub)
+      self.tile_r, self.tile_c = rr, kk
+      if (arg := self.args[xs.src[0].arg.slot]).dtype in (dtypes.bfp8, dtypes.bfp4):
+        raise NotImplementedError(f"{arg.name}: a block-format matmul activation (SrcB)")
+      srcb = self.ins(TTOps.UNPACK_SRCB, xs, self.operand_load(xs, 1), imm(128), imm(0))
+      # w's 16 x 16 block: K down its rows (SrcA as is), or along them ([N, K] in memory: transposed on unpack)
+      arg = self.args[ws.src[0].arg.slot]
+      tr = _stride(ws, kk) == 1 and _stride(ws, cr) == arg.shape[-1]
+      self.tile_r, self.tile_c = (cr, kk) if tr else (kk, cr)
+      srca = self.ins(TTOps.UNPACK_SRCA, ws, self.operand_load(ws, 2), imm(2), imm(int(tr)))
+      self.ins(TTOps.MVMUL, u, acc, srca, srcb, imm(self.fidelity))
+    for rw in reversed(list(smap.values())): self.last = UOp(Ops.END, src=(self.last, rw))
+    self.tile_r, self.tile_c = rr, cr
+    return acc
+
+  def operand_load(self, ix: UOp, faces: int) -> UOp:
+    """A matmul operand's block (the tile's rows and columns are tile_r / tile_c) read into L1: DRAM_TO_L1."""
+    arg, base, rr, cr, conds = self._tile(ix)
+    if rr is None or cr is None: raise NotImplementedError(f"{arg.name}: a broadcast matmul operand")
+    off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr, conds)
+    if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face matmul operand block (want {faces}: x in T(8), w in T(16))")
+    own = [c for c in conds if not _uses_upcast(c) and c not in self.store_conds]
+    return self.dram_read(ix, off, nbytes, gate=_and(own) if own else None)
 
   def scalars(self, x: UOp) -> UOp:
     """x with each value it loads from a buffer (an INDEX with no in-tile range: the token id of a gather) read by the
@@ -351,6 +411,15 @@ def _and(cs: list[UOp]) -> UOp:
   out = cs[0]
   for c in cs[1:]: out = out & c
   return out
+def _uncast(u: UOp) -> UOp:
+  while u.op is Ops.CAST: u = u.src[0]
+  return u
+def _stride(ix: UOp, r: UOp) -> int | None:
+  """How far one step of in-tile range r moves an INDEX (every in-tile range at 0), or None if not a constant."""
+  idx = ix.src[1].get_idx()
+  zero = {x: x.const_like(0) for x in idx.toposort() if x.op is Ops.RANGE and x.arg[0] is AxisType.UPCAST}
+  d = (idx.substitute({**zero, r: r.const_like(1)}) - idx.substitute(zero)).simplify()
+  return d.arg if d.op is Ops.CONST else None
 def _uses_upcast(u: UOp) -> bool: return any(r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST for r in u.toposort())
 
 # ---- 2. the split per core ----
@@ -491,7 +560,7 @@ class Split:
     elif k in MATH:
       if not self.dirty: self.sem("trisc1", TTOps.SEM_WAIT_MAX, 1, _S.MATH | _S.SFPU | _S.SYNC)
       self.finish_unpack()
-      unit = "fpu" if k in FPU_MOVES else "sfpu"
+      unit = "fpu" if k in FPU else "sfpu"
       if self.unit is not None and self.unit != unit:
         if unit == "sfpu": self.stall("trisc1", _S.SFPU, _W.MATH)
         else: self.stall("trisc1", _S.MATH, _W.SFPU)
@@ -501,6 +570,9 @@ class Split:
         self.stall("trisc1", _S.MATH, _W.SRCA_VLD); put(); self.ins("trisc1", TTOps.RELEASE_SRCA, None)
       elif k is TTOps.SRCB_TO_DST:
         self.stall("trisc1", _S.MATH, _W.SRCB_VLD); put(); self.ins("trisc1", TTOps.RELEASE_SRCB, None)
+      elif k is TTOps.MVMUL:
+        self.stall("trisc1", _S.MATH, _W.SRCA_VLD | _W.SRCB_VLD); put()
+        self.ins("trisc1", TTOps.RELEASE_SRCA, None); self.ins("trisc1", TTOps.RELEASE_SRCB, None)
       else: put()
       self.dirty = True
     elif k is TTOps.PACK:
@@ -620,7 +692,9 @@ def images(cores: dict[Role, list[UOp]], lay: alloc.Layout, params: dict[int, Pa
 def lower(sink: UOp, args: list[Arg]) -> tuple[dict[str, bytes], alloc.Layout, dict[str, list[UOp]], list[Param]]:
   """A tiled kernel -> (images, L1 / Dst layout, each core's linear program, kernel params)."""
   amap = {a.slot: a for a in args}
-  b = Builder(amap)
+  from .uir import Fidelity
+  fid = next((o.phases for o in (sink.arg.opts_to_apply or ()) if isinstance(o, Fidelity)), 2) if sink.arg is not None else 2
+  b = Builder(amap, fid)
   for e in sink.src: b.effect(e)
   if b.last is None: raise NotImplementedError("a kernel with no tile stores")
   worker = linearize(alloc.alloc_dst(linearize(UOp.sink(b.last))))
