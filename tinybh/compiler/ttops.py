@@ -1,0 +1,101 @@
+"""The TT backend's machine instructions as tinygrad UOps.
+
+An instruction is CALL(NATIVE(TTOps.X, src0), *operands), the form tinygrad uses for its ISA backends (the meetings of
+11-10 and 11-24: instructions are UOps, everything is a CALL):
+
+  src0       the UOp of the kernel graph the instruction implements (an INDEX for a tile load, an ADD for an SFPU add, the
+             STORE for a pack). Dropping the NATIVE and rendering src0 is the computation the instruction does, which is
+             how an instruction stream can be checked on the CPU. Ops that implement nothing (ring and semaphore
+             handshakes, stalls) have a void PARAM there, as UOp.ins makes.
+  operands   values first (other instructions, scalar UOps, CONST immediates), then NOOP(x) for each op x it must come
+             after on its core: the program order the split keeps.
+
+Values are produced, not stored: an UNPACK or SFPU_ADD is a value in Dst, a DRAM_TO_L1 or PACK a value in an L1 ring slot.
+Dst slots are assigned after linearizing (alloc.py), as tinygrad does registers after instruction selection.
+
+Pinned tinygrad (e00991b5b) builds CALL(NATIVE(code, PARAM(-1, dtype)), ...) in UOp.ins; we build the CALL directly
+since `.call()` rejects a body whose src0 still has the kernel's ranges in it."""
+from __future__ import annotations
+from dataclasses import dataclass
+from tinygrad.dtype import dtypes as tdt
+from tinygrad.uop import FastEnum, auto
+from tinygrad.uop.ops import CallInfo, NativeInfo, Ops, UOp
+from ..dtype import DType
+from .mops import Role
+
+class TTOps(FastEnum):
+  # NoC DMA: BRISC reads on NoC 0, NCRISC writes on NoC 1
+  DRAM_TO_L1 = auto()     # (offset, nbytes[, slot]) -> the tile in an L1 ring slot
+  L1_TO_DRAM = auto()     # (tile in L1, offset, nbytes); after the split the tile is the RING_WAIT slot
+  # rings: L1 circular buffers between two cores, added by the split
+  RING_RESERVE = auto()   # producer: wait for a free slot -> the slot
+  RING_PUSH = auto()      # producer: publish the slot
+  RING_WAIT = auto()      # consumer: wait for a filled slot -> the slot
+  RING_POP = auto()       # consumer: free the slot
+  # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
+  UNPACK = auto()         # (tile in L1, faces) -> Dst
+  UNPACK_SRCA = auto()    # (tile in L1, faces) -> SrcA
+  # TRISC1: FPU and SFPU on Dst
+  SRCA_TO_DST = auto()    # (SrcA, faces) -> Dst
+  SFPU_FILL = auto()      # (faces,) -> Dst filled with src0's constant
+  SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces)
+  SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces)
+  # TRISC2: pack Dst -> L1
+  PACK = auto()           # (Dst, faces, edge mask or -1, nbytes[, slot]) -> the tile in an L1 ring slot
+  # a value another TRISC made (in Dst or SrcA): no code, src0 is the producer's src0 (added by the split)
+  RECV = auto()
+  # the TRISCs' Dst handoff and Tensix sync, added by the split; implement nothing
+  SEM_POST = auto(); SEM_GET = auto(); SEM_WAIT_ZERO = auto(); SEM_WAIT_MAX = auto()   # (sem, stall)
+  STALL = auto()          # (stall, wait): isa.Stall / isa.Wait flags
+  DRAIN = auto()          # wait until this TRISC's Tensix instructions are done
+  RELEASE_SRCA = auto()   # math is done with SrcA
+
+SFPU_BINARY = (TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
+SFPU_UNARY = (TTOps.SFPU_NEG, TTOps.SFPU_EXP, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
+TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)   # make a value in Dst
+MATH = (TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)
+
+CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
+                           TTOps.UNPACK_SRCA: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
+
+@dataclass(frozen=True)
+class Ring:
+  """An L1 ring the split made for a value crossing from core `prod` to core `cons`: `depth` slots of `nbytes`."""
+  name: str; nbytes: int; dtype: DType; prod: Role; cons: Role; depth: int = 2
+
+def tt(op: TTOps, src0: UOp | None, *operands: UOp, after: tuple[UOp, ...] = ()) -> UOp:
+  """The instruction `op` implementing `src0`, on `operands`, ordered after `after` on its core."""
+  body = UOp(Ops.NATIVE, src=(src0 if src0 is not None else UOp.param(-1, tdt.void),), arg=NativeInfo(op))
+  return UOp(Ops.CALL, src=(body, *operands, *(UOp(Ops.NOOP, src=(a,)) for a in after)), arg=CallInfo())
+
+def imm(v: int | float) -> UOp: return UOp.const(v)
+
+def is_tt(u: UOp) -> bool: return u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, TTOps)
+def code(u: UOp) -> TTOps: return u.src[0].arg.code
+def src0(u: UOp) -> UOp | None:
+  s = u.src[0].src[0]
+  return None if s.op is Ops.PARAM and s.arg.slot == -1 else s
+def operands(u: UOp) -> tuple[UOp, ...]: return tuple(s for s in u.src[1:] if s.op is not Ops.NOOP)
+def after(u: UOp) -> tuple[UOp, ...]: return tuple(s.src[0] for s in u.src[1:] if s.op is Ops.NOOP)
+def with_operands(u: UOp, ops: tuple[UOp, ...], aft: tuple[UOp, ...]) -> UOp: return tt(code(u), src0(u), *ops, after=aft)
+
+def value(u: UOp) -> int | float:
+  """A CONST immediate (through the CASTs UOp.const puts on it)."""
+  while u.op is Ops.CAST: u = u.src[0]
+  assert u.op is Ops.CONST, f"not an immediate: {u.op}"
+  return u.arg
+
+def render(u: UOp) -> str:
+  """One instruction as a line: `sfpu_add  recv 1.0 1   # add`, src0's op as the comment."""
+  from . import isa
+  def flags(v, kind) -> str: return "|".join(f.name.lower() for f in kind if f.bit_count() == 1 and int(value(v)) & f) or "-"
+  def name(x: UOp) -> str:
+    if is_tt(x): return code(x).name.lower()
+    if x.op is Ops.CONST or (x.op is Ops.CAST and x.src[0].op is Ops.CONST): return str(value(x))
+    if x.op is Ops.PARAM and x.arg.name: return x.arg.name
+    return x.op.name.lower()
+  k, o, s = code(u), operands(u), src0(u)
+  if k is TTOps.STALL: args = f"{flags(o[0], isa.Stall)} until {flags(o[1], isa.Wait)}"
+  elif k.name.startswith("SEM_"): args = f"s{value(o[0])}" + (f" stall={flags(o[1], isa.Stall)}" if "WAIT" in k.name else "")
+  else: args = " ".join(name(x) for x in o)
+  return f"{k.name.lower():14s} {args}" + (f"   # {s.op.name.lower()}" if s is not None else "")

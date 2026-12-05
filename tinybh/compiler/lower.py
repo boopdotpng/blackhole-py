@@ -1,127 +1,73 @@
 """The TT backend: a tiled kernel (the B form: tile.tile's output, or a traced @bh.kernel) -> one program per core of a
 Tensix worker -> RV32IM + Tensix images.
 
-  1. One program for the whole worker, built from the graph. Scalars (index math, core ids, loop bounds) become SBin /
-     SCore / SArg ops, each placed in the outermost loop its operands allow. LOOP ranges become loops. Every tile STORE
-     becomes its pipeline, with its rings made where producer and consumer are known:
-       each load   BRISC reserve, DMA DRAM -> L1, push   |  TRISC0 wait, unpack L1 -> Dst (via SrcA for 16-bit), pop
-       the math    TRISC1 SFPU ops on Dst
-       the store   TRISC2 reserve, pack Dst -> L1 (edge mask on a partial last column tile), push  |  NCRISC wait, DMA, pop
-     A condition on the core alone (the last core's tiles) wraps the whole pipeline in an `if` on every core.
-  2. That program split per core: each op to its core, the TRISCs' Dst handoff (semaphores 0..2) between them, then
-     per core only the scalars and loops it uses.
-  3. L1 / Dst allocation (alloc.py) and the emitters (rv, noc, tensix, sfpu).
+  1. Instruction selection (Builder): the kernel graph -> one graph of TT instructions (ttops.py) for the whole worker,
+     each a UOp whose src0 is the graph op it implements. Every tile STORE becomes its pipeline:
+       each load   DRAM_TO_L1 (BRISC), UNPACK into Dst (TRISC0; 16-bit and block formats: UNPACK_SRCA, SRCA_TO_DST)
+       the math    SFPU_* on Dst (TRISC1)
+       the store   PACK with the edge mask on a partial last column tile (TRISC2), L1_TO_DRAM (NCRISC)
+     The instructions are chained in program order (NOOP operands); LOOP ranges and a condition on the core alone (the
+     last core's tiles) become RANGE / END and IF / ENDIF in that chain. Scalars (index math, core ids, loop bounds)
+     stay the graph's own UOps.
+  2. The split (split): the worker graph -> one graph per core. Each instruction goes to its core; a value crossing
+     cores gets an L1 ring (RING_RESERVE / RING_PUSH on the producer, RING_WAIT / RING_POP on the consumer) or, between
+     TRISCs, the Dst handoff (semaphores 0..2, stalls); loops and ifs a core has no work in are dropped. Each core's
+     graph holds only the scalars its instructions use.
+  3. Per core: tinygrad's linearize, then the emitters. decode() turns the linear UOps into the emitters' op records
+     (mops.py), Dst slots and L1 rings are allocated (alloc.py), and rv / noc / tensix / sfpu emit the images.
 
 Tiles are T(8) / T(16) (rows x 16 columns). Not yet: reductions, selects, matmul, DMA pipelining, multicast."""
 from __future__ import annotations
 import math
-from tinygrad.dtype import dtypes as tdt
+from tinygrad.codegen.late.linearizer import linearize
+from tinygrad.dtype import AddrSpace, dtypes as tdt
 from tinygrad.uop.ops import AxisType, Ops, UOp
 from .. import fw
 from ..dtype import DType, dtypes
-from . import alloc, mops, noc, rv, sfpu, tensix
+from . import alloc, isa, mops, noc, rv, sfpu, tensix
+from .ttops import CORE, MATH, Ring, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
-_SBIN = {Ops.ADD: "add", Ops.SUB: "sub", Ops.MUL: "mul", Ops.AND: "and", Ops.OR: "or", Ops.XOR: "xor", Ops.SHL: "shl",
-         Ops.SHR: "shr", Ops.CMPLT: "lt", Ops.CMPNE: "ne", Ops.CMPEQ: "eq"}
-_VBIN = {Ops.ADD: mops.VecBin.ADD, Ops.SUB: mops.VecBin.SUB, Ops.MUL: mops.VecBin.MUL, Ops.MAX: mops.VecBin.MAX}
 _LOG2E = 1.4426950408889634
-_CORE = {"core_id": "id", "core_x": "x", "core_y": "y"}
+_SFPU = {Ops.ADD: TTOps.SFPU_ADD, Ops.SUB: TTOps.SFPU_SUB, Ops.MUL: TTOps.SFPU_MUL, Ops.MAX: TTOps.SFPU_MAX}
 
 def storage(d) -> DType:
   if isinstance(d, BlockDType): return {"bfp8_b": dtypes.bfp8, "bfp4_b": dtypes.bfp4}[d.name]
   return FROM_TG[d]
 
+def _param(u: UOp) -> UOp:
+  """The kernel argument (PARAM) an instruction's src0 (an INDEX, or a STORE through one) touches."""
+  ix = u.src[0] if u.op is Ops.STORE else u
+  assert ix.op is Ops.INDEX and ix.src[0].op is Ops.PARAM, f"no argument behind {u.op}"
+  return ix.src[0]
+
+# ---- 1. instruction selection ----
+
 class Builder:
-  """Builds the whole worker's program (one stream, per-core ops tagged by kind) from a tiled kernel."""
+  """The worker's instruction graph from a tiled kernel: `self.last` is the end of the program-order chain."""
   def __init__(self, args: dict[int, Arg]):
     self.args = args
-    self.params = {a.slot: mops.Param(a.name, 8 * a.slot, mops.Space.ARG if a.layout is None else mops.Space.HOST if a.host else mops.Space.DRAM,
-                                      a.dtype) for a in args.values()}
-    self.body: list = []
-    self.stack: list[list] = [self.body]
-    self.loops: list[tuple[UOp, mops.Loop]] = []   # open LOOP ranges, outermost first
-    self.scalars: dict[UOp, tuple[mops.Scalar, int]] = {}
-    self.l1_bufs: list[mops.L1Buf] = []
-    self.dst_bufs: list[mops.DstBuf] = []
-    self.cb_prod: dict[str, mops.Role] = {}
-    self.cb_cons: dict[str, tuple[mops.Role, ...]] = {}
-    self._n = 0
+    self.last: UOp | None = None
 
-  # ---- scalars ----
-  def _new(self, name: str = "") -> mops.SVal:
-    self._n += 1
-    return mops.SVal(self._n, name or f"s{self._n}")
-  def _level(self, u: UOp) -> int:
-    """How deep in the open loops u can be computed: past the innermost loop whose range it uses."""
-    deps = set(u.toposort())
-    return max((i + 1 for i, (r, _) in enumerate(self.loops) if r in deps), default=0)
-  def _emit_at(self, level: int, op):
-    if level == len(self.loops): self.stack[-1].append(op)
-    else:   # hoisted: just before the loop that opened level + 1
-      body, node = self.stack[level], self.loops[level][1]
-      body.insert(max(i for i, x in enumerate(body) if x is node), op)
-  def _sbin(self, level: int, op: str, a: mops.Scalar, b: mops.Scalar) -> mops.SVal:
-    d = self._new()
-    self._emit_at(level, mops.SBin(d, op, a, b))
-    return d
-  def scalar(self, u: UOp) -> mops.Scalar:
-    """u (an index / count / condition in core ids, loop ranges, scalar arguments and constants) as a scalar register,
-    computed once at the outermost loop level it can be."""
-    if u.op is Ops.CONST: return int(u.arg)
-    if (hit := self.scalars.get(u)) is not None: return hit[0]
-    lv = self._level(u)
-    if u.op is Ops.RANGE:
-      if (node := next((n for r, n in self.loops if r is u), None)) is None: raise RuntimeError(f"range {u.arg} used outside its loop")
-      return node.iv
-    if u.op is Ops.SPECIAL:
-      d = self._new(u.arg)
-      self._emit_at(0, mops.SCore(d, _CORE[u.arg]))
-    elif u.op is Ops.PARAM:
-      d = self._new(self.args[u.arg.slot].name)
-      self._emit_at(0, mops.SArg(d, 8 * u.arg.slot))
-    elif u.op is Ops.CAST: d = self.scalar(u.src[0])
-    elif u.op in _SBIN: d = self._sbin(lv, _SBIN[u.op], self.scalar(u.src[0]), self.scalar(u.src[1]))
-    elif u.op in (Ops.DIV, Ops.MOD):
-      a, b = self.scalar(u.src[0]), self.scalar(u.src[1])
-      if not isinstance(b, int) or b <= 0: raise NotImplementedError(f"{u.op} by {u.src[1]}")
-      if u.src[0].vmin < 0:   # floor division: trunc((a - (b - 1) * (a < 0)) / b)
-        a = self._sbin(lv, "sub", a, self._sbin(lv, "mul", self._sbin(lv, "lt", a, 0), b - 1))
-        q = self._sbin(lv, "div", a, b)
-        d = q if u.op is Ops.DIV else self._sbin(lv, "sub", self.scalar(u.src[0]), self._sbin(lv, "mul", q, b))
-      else: d = self._sbin(lv, "div" if u.op is Ops.DIV else "rem", a, b)
-    elif u.op is Ops.MAX:   # a + (b - a) * (a < b)
-      a, b = self.scalar(u.src[0]), self.scalar(u.src[1])
-      d = self._sbin(lv, "add", a, self._sbin(lv, "mul", self._sbin(lv, "sub", b, a), self._sbin(lv, "lt", a, b)))
-    elif u.op is Ops.WHERE:   # f + (t - f) * c
-      c, t, f = (self.scalar(s) for s in u.src)
-      d = self._sbin(lv, "add", f, self._sbin(lv, "mul", self._sbin(lv, "sub", t, f), c))
-    elif u.op is Ops.NEG: d = self._sbin(lv, "sub", 0, self.scalar(u.src[0]))
-    else: raise NotImplementedError(f"scalar {u.op}")
-    if isinstance(d, mops.SVal): self.scalars[u] = (d, lv)
-    return d
-
-  # ---- loops ----
-  def open_loop(self, r: UOp):
-    n = self.scalar(r.src[0])
-    node = mops.Loop(self._new(f"i{r.arg[1]}"), 0, n, 1)
-    self.stack[-1].append(node)
-    self.loops.append((r, node))
-    self.stack.append(node.body)
-  def close_loop(self):
-    self.loops.pop(); self.stack.pop()
-    depth = len(self.loops)
-    self.scalars = {u: v for u, v in self.scalars.items() if v[1] <= depth}
-  def iv(self, r: UOp) -> mops.SVal: return next(node.iv for rr, node in self.loops if rr is r)
+  def ins(self, op: TTOps, s0: UOp | None, *ops: UOp) -> UOp:
+    self.last = tt(op, s0, *ops, after=(self.last,) if self.last is not None else ())
+    return self.last
 
   # ---- effects ----
   def effect(self, u: UOp):
     if u.op is Ops.END:
       loops = sorted((r for r in u.src[1:] if r.op is Ops.RANGE and r.arg[0] is not AxisType.UPCAST), key=lambda r: r.arg[1])
-      for r in loops: self.open_loop(r)
-      self.effect(u.src[0])
-      for _ in loops: self.close_loop()
+      before, opened, smap = self.last, [], {}
+      for r in loops:   # each RANGE after what precedes it, so nothing before the loop lands in it
+        bound = r.src[0].substitute(smap)
+        rw = r.replace(src=(bound.after(self.last) if self.last is not None else bound,))
+        smap[r] = self.last = rw
+        opened.append(rw)
+      self.effect(u.src[0].substitute(smap) if smap else u.src[0])
+      if opened and self.last is opened[-1]: self.last = before   # no work in the loop
+      else:
+        for rw in reversed(opened): self.last = UOp(Ops.END, src=(self.last, rw))
     elif u.op is Ops.AFTER:
       for s in u.src: self.effect(s)
     elif u.op is Ops.STACK and not u.src: pass
@@ -147,8 +93,8 @@ class Builder:
     conds = [] if valid.op is Ops.CONST else _terms(valid)
     return arg, base, rr, cr, conds
 
-  def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None) -> tuple[mops.Scalar, mops.Scalar, int, int]:
-    """(byte offset of the first tile, its column tile index, tiles across, faces) of a block starting at `base`."""
+  def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None) -> tuple[UOp, UOp, int, int, int]:
+    """(byte offset of the first tile, its column tile index, tiles across, faces, bytes) of a block starting at `base`."""
     lay, cols = arg.layout, arg.shape[-1]
     th = lay.rows
     if rr is not None and rr.src[0].arg != th: raise NotImplementedError(f"{arg.name}: blocks of {rr.src[0].arg} rows in T({th}) tiles")
@@ -159,93 +105,66 @@ class Builder:
     tiles_c = -(-cols // 16)
     rt, ct = (row0 // th).simplify(), (col0 // 16).simplify()
     tb = lay.elems * arg.dtype.itemsize if arg.dtype not in (dtypes.bfp8, dtypes.bfp4) else arg.dtype.tile_bytes * lay.elems // 1024
-    off = self.scalar((rt * tiles_c + ct) * tb)
-    return off, self.scalar(ct), w, w * th // 8
-
-  def _ring(self, nbytes: int, dtype: DType, prod: mops.Role, cons: mops.Role, depth: int = 2) -> mops.L1Buf:
-    b = mops.L1Buf(f"l1_{len(self.l1_bufs)}", nbytes, depth, dtype=dtype)
-    self.l1_bufs.append(b)
-    self.cb_prod[b.name], self.cb_cons[b.name] = prod, (cons,)
-    return b
-  def _dst(self, faces: int) -> mops.DstBuf:
-    d = mops.DstBuf(f"d_{len(self.dst_bufs)}", faces)
-    self.dst_bufs.append(d)
-    return d
+    return (rt * tiles_c + ct) * tb, ct, w, w * th // 8, w * lay.elems * arg.dtype.itemsize
 
   def tile_store(self, st: UOp):
     arg, base, rr, cr, conds = self._tile(st.src[0])
     core_conds = [c for c in conds if not _uses_upcast(c)]   # this core has no tile here: skip the whole pipeline
     if core_conds:
-      guard = mops.If(self.scalar(_and(core_conds)))
-      self.stack[-1].append(guard)
-      self.stack.append(guard.then_body)
-    off, ct, w, faces = self._tile_offset(arg, base, rr, cr)
-    memo: dict[UOp, object] = {}
+      ifu = UOp(Ops.IF, src=(_and(core_conds), *((self.last,) if self.last is not None else ())))
+      before, self.last = self.last, ifu
+    off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr)
     v = st.src[1]
-    out_dt = arg.dtype
     if v.op is Ops.CAST: v = v.src[0]
-    d = self.value(v, faces, memo)
-    if not isinstance(d, mops.DstBuf):   # a constant stored: put it in Dst
-      c = d
-      d = self._dst(faces)
-      self.stack[-1].append(mops.VImm(d, c, faces))
-    edge = None
+    d = self.value(v, faces, {})
+    if not isinstance(d, UOp): d = self.ins(TTOps.SFPU_FILL, v, imm(faces))   # a constant stored: put it in Dst
+    edge: UOp = imm(-1)
     if (r := arg.shape[-1] % 16):
       m, tiles_c = (1 << r) - 1, -(-arg.shape[-1] // 16)
-      if isinstance(ct, int): edge = m if ct + w == tiles_c else None
-      else:
-        last = self._sbin(len(self.loops), "eq", self._sbin(len(self.loops), "add", ct, w), tiles_c)
-        edge = self._sbin(len(self.loops), "xor", self._sbin(len(self.loops), "mul", last, 0xFFFF ^ m), 0xFFFF)
-    tb = arg.layout.elems * arg.dtype.itemsize
-    buf = self._ring(w * tb, out_dt, "trisc2", "ncrisc")
-    p = self.params[arg.slot]
-    self.stack[-1] += [mops.CbOp("reserve", buf, "trisc2"), mops.Store(buf, 0, d, out_dt, faces, edge=edge), mops.CbOp("push", buf, "trisc2"),
-                       mops.CbOp("wait", buf, "ncrisc"), mops.DmaWr(p, off, buf, 0, w * tb), mops.CbOp("pop", buf, "ncrisc")]
-    if core_conds: self.stack.pop()
+      if ct.op is Ops.CONST: edge = imm(m if ct.arg + w == tiles_c else -1)
+      else:   # m on the last column tile, else every column
+        last = UOp(Ops.CMPEQ, (ct + w, ct.const_like(tiles_c))).cast(ct.dtype)
+        edge = UOp(Ops.XOR, (UOp(Ops.MUL, (last, ct.const_like(0xFFFF ^ m))), ct.const_like(0xFFFF)))
+    p = self.ins(TTOps.PACK, st, d, imm(faces), edge, imm(nbytes))
+    self.ins(TTOps.L1_TO_DRAM, st, p, off, imm(nbytes))
+    if core_conds:
+      if self.last is ifu: self.last = before
+      else: self.last = UOp(Ops.ENDIF, src=(ifu, self.last))
 
-  def value(self, u: UOp, faces: int, memo: dict):
-    """A tile value in Dst (or a Python constant), emitting the loads and math that make it."""
+  def value(self, u: UOp, faces: int, memo: dict) -> UOp | float:
+    """A tile value in Dst (the instruction making it) or a Python constant, emitting the loads and math that make it."""
     if u in memo: return memo[u]
-    if u.op is Ops.CONST: out = float(u.arg)
+    if u.op is Ops.CONST: out: UOp | float = float(u.arg)
     elif u.op is Ops.CAST: out = self.value(u.src[0], faces, memo)   # widening on load / narrowing on pack: the formats
     elif u.op is Ops.INDEX: out = self.tile_load(u, faces)
-    elif u.op in _VBIN:
+    elif u.op in _SFPU:
       a, b = self.value(u.src[0], faces, memo), self.value(u.src[1], faces, memo)
-      op = _VBIN[u.op]
-      if not isinstance(a, mops.DstBuf):
-        if op is mops.VecBin.SUB:   # c - x = -x + c
-          neg = self._dst(faces); self.stack[-1].append(mops.VUnary(mops.VecUnary.NEG, neg, b, faces))
-          a, b, op = neg, a, mops.VecBin.ADD
+      op = _SFPU[u.op]
+      if not isinstance(a, UOp):
+        if op is TTOps.SFPU_SUB:   # c - x = -x + c
+          a, b, op = self.ins(TTOps.SFPU_NEG, UOp(Ops.NEG, (u.src[1],)), b, imm(faces)), a, TTOps.SFPU_ADD
         else: a, b = b, a
-      out = self._dst(faces)
-      self.stack[-1].append(mops.VBin(op, out, a, b, faces))
+      out = self.ins(op, u, a, b if isinstance(b, UOp) else imm(b), imm(faces))
     elif u.op is Ops.EXP2:
       x = u.src[0]   # exp2(x * log2 e) = exp(x)
       if x.op is Ops.MUL and x.src[1].op is Ops.CONST and abs(x.src[1].arg - _LOG2E) < 1e-12: src = self.value(x.src[0], faces, memo)
-      else:
-        src = self._dst(faces); self.stack[-1].append(mops.VBin(mops.VecBin.MUL, src, self.value(x, faces, memo), math.log(2), faces))
-      out = self._dst(faces); self.stack[-1].append(mops.VUnary(mops.VecUnary.EXP, out, src, faces))
+      else: src = self.ins(TTOps.SFPU_MUL, x * math.log(2), self.value(x, faces, memo), imm(math.log(2)), imm(faces))
+      out = self.ins(TTOps.SFPU_EXP, u, src, imm(faces))
     elif u.op in (Ops.RECIP, Ops.SQRT, Ops.NEG):
-      if u.op is Ops.RECIP and u.src[0].op is Ops.SQRT: op, x = mops.VecUnary.RSQRT, u.src[0].src[0]
-      else: op, x = {Ops.RECIP: mops.VecUnary.RCP, Ops.SQRT: mops.VecUnary.SQRT, Ops.NEG: mops.VecUnary.NEG}[u.op], u.src[0]
-      out = self._dst(faces); self.stack[-1].append(mops.VUnary(op, out, self.value(x, faces, memo), faces))
+      if u.op is Ops.RECIP and u.src[0].op is Ops.SQRT: op, x = TTOps.SFPU_RSQRT, u.src[0].src[0]
+      else: op, x = {Ops.RECIP: TTOps.SFPU_RECIP, Ops.SQRT: TTOps.SFPU_SQRT, Ops.NEG: TTOps.SFPU_NEG}[u.op], u.src[0]
+      out = self.ins(op, u, self.value(x, faces, memo), imm(faces))
     else: raise NotImplementedError(f"tile value {u.op}")
     memo[u] = out
     return out
 
-  def tile_load(self, ix: UOp, faces: int) -> mops.DstBuf:
+  def tile_load(self, ix: UOp, faces: int) -> UOp:
     arg, base, rr, cr, _ = self._tile(ix)
-    off, _, w, f = self._tile_offset(arg, base, rr, cr)
+    off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr)
     if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
-    tb = arg.layout.elems * arg.dtype.itemsize
-    buf = self._ring(w * tb, arg.dtype, "brisc", "trisc0")
-    d = self._dst(faces)
-    p = self.params[arg.slot]
-    load = [mops.Load(d, buf, 0, arg.dtype, faces)] if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32) else \
-           [mops.Load(mops.SrcReg.A, buf, 0, arg.dtype, faces), mops.Move(d, mops.SrcReg.A, faces)]   # 16-bit / block: via SrcA
-    self.stack[-1] += [mops.CbOp("reserve", buf, "brisc"), mops.DmaRd(buf, 0, p, off, w * tb), mops.CbOp("push", buf, "brisc"),
-                       mops.CbOp("wait", buf, "trisc0"), *load, mops.CbOp("pop", buf, "trisc0")]
-    return d
+    t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
+    if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
+    return self.ins(TTOps.SRCA_TO_DST, ix, self.ins(TTOps.UNPACK_SRCA, ix, t, imm(faces)), imm(faces))   # 16-bit / block: via SrcA
 
 def _terms(c: UOp) -> list[UOp]: return _terms(c.src[0]) + _terms(c.src[1]) if c.op is Ops.AND else [c]
 def _and(cs: list[UOp]) -> UOp:
@@ -254,136 +173,256 @@ def _and(cs: list[UOp]) -> UOp:
   return out
 def _uses_upcast(u: UOp) -> bool: return any(r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST for r in u.toposort())
 
-# ---- the worker program, split per core (from the previous compiler's split.py) ----
+# ---- 2. the split per core ----
 
-FPU_OPS = (mops.Zero, mops.Mvmul, mops.FpuElw, mops.Move)
-SFPU_OPS = alloc.SFPU_OPS
-SCALAR_DEFS = (mops.SMov, mops.SArg, mops.SCore, mops.SBin)
-
-def _role(op) -> mops.Role:
-  if isinstance(op, mops.DmaRd): return "brisc" if op.noc == 0 else "ncrisc"
-  if isinstance(op, mops.DmaWr): return "ncrisc" if op.noc == 1 else "brisc"
-  if isinstance(op, mops.CbOp): return op.role
-  if isinstance(op, mops.Load): return "trisc0"
-  if isinstance(op, FPU_OPS + SFPU_OPS): return "trisc1"
-  if isinstance(op, mops.Store): return "trisc2"
-  raise NotImplementedError(f"no core for {op}")
+_S, _W = isa.Stall, isa.Wait
+L1_VALUES = (TTOps.DRAM_TO_L1, TTOps.PACK)   # instructions whose value is a tile in an L1 ring slot
 
 class Split:
-  """Per-core streams from the worker program, with the TRISCs' Dst handoff: semaphore 0 (math -> unpack: Dst free to
-  unpack into), 2 (unpack -> math: unpacked), 1 (math -> pack: computed, and pack -> math: packed)."""
-  def __init__(self): self.unit, self.dirty, self.pending = None, False, False
-  def finish_unpack(self, out):
+  """The worker graph -> one graph per core, walking the worker's program order. Between the TRISCs, the Dst handoff:
+  semaphore 0 (math -> unpack: Dst free to unpack into), 2 (unpack -> math: unpacked), 1 (math -> pack: computed, and
+  pack -> math: packed); consecutive unpacks into Dst share one handoff (`pending`), and `dirty` (math wrote Dst since
+  the last handoff) and `unit` (the last of FPU / SFPU) say which waits and stalls are still needed."""
+  def __init__(self, args: dict[int, Arg]):
+    self.args = args
+    self.last: dict[mops.Role, UOp | None] = {r: None for r in mops.ROLES}
+    self.new: dict[UOp, UOp] = {}                         # worker instruction -> its copy on its core
+    self.subst: dict[mops.Role, dict[UOp, UOp]] = {r: {} for r in mops.ROLES}   # worker RANGE -> the core's RANGE
+    self.rings: dict[UOp, Ring] = {}                      # ring PARAM -> its shape and ends
+    self.ring_of: dict[UOp, UOp] = {}                     # worker instruction with an L1 value -> its ring
+    self.origin: dict[UOp, UOp] = {}                      # RECV on a core -> the worker instruction it receives
+    self.unit: str | None = None
+    self.dirty = self.pending = False
+
+  def ins(self, role: mops.Role, op: TTOps, s0: UOp | None, *ops: UOp) -> UOp:
+    last = self.last[role]
+    self.last[role] = u = tt(op, s0, *ops, after=(last,) if last is not None else ())
+    return u
+  def sem(self, role: mops.Role, op: TTOps, n: int, stall: int = 0): self.ins(role, op, None, imm(n), imm(int(stall)))
+  def stall(self, role: mops.Role, stall: int, wait: int): self.ins(role, TTOps.STALL, None, imm(int(stall)), imm(int(wait)))
+
+  def finish_unpack(self):
     if self.pending:
-      out["trisc0"] += [mops.StallOp("sync", "unpack0"), mops.SemOp("post", 2)]
-      out["trisc1"] += [mops.SemOp("wait_zero", 2, "math|sfpu|sync"), mops.SemOp("get", 2)]
+      self.stall("trisc0", _S.SYNC, _W.UNPACK0); self.sem("trisc0", TTOps.SEM_POST, 2)
+      self.sem("trisc1", TTOps.SEM_WAIT_ZERO, 2, _S.MATH | _S.SFPU | _S.SYNC); self.sem("trisc1", TTOps.SEM_GET, 2)
       self.pending = False
-  def project(self, seq: list) -> dict:
-    out: dict = {r: [] for r in mops.ROLES}
-    for op in seq:
-      if isinstance(op, SCALAR_DEFS):
-        for r in mops.ROLES: out[r].append(op)
-      elif isinstance(op, mops.Loop):
-        self.finish_unpack(out); self.dirty, self.unit = False, "unknown"
-        sub = self.project(op.body)
-        self.finish_unpack(sub); self.dirty, self.unit = False, "unknown"
-        for r in mops.ROLES: out[r].append(mops.Loop(op.iv, op.start, op.end, op.step, sub[r]))
-      elif isinstance(op, mops.If):
-        self.finish_unpack(out)
-        u_in, d_in = self.unit, self.dirty
-        t = self.project(op.then_body); self.finish_unpack(t)
-        d_t = self.dirty
-        self.unit, self.dirty = u_in, d_in
-        e = self.project(op.else_body); self.finish_unpack(e)
-        self.unit, self.dirty = "unknown", d_t and self.dirty
-        for r in mops.ROLES: out[r].append(mops.If(op.cond, t[r], e[r]))
-      else: self.emit(op, _role(op), out)
-    return out
-  def emit(self, op, role: mops.Role, out: dict):
-    dst_load = isinstance(op, mops.Load) and isinstance(op.dst, mops.DstBuf)
-    if isinstance(op, mops.CbOp):
-      if op.kind == "push" and role == "trisc2": out[role].append(mops.BankOp("drain"))
-      if op.kind == "pop" and role == "trisc0": out[role] += [mops.StallOp("sync", "unpack0|unpack1"), mops.BankOp("drain")]
-      out[role].append(op)
-    elif isinstance(op, mops.Load) and not dst_load:
-      out["trisc0"] += [mops.StallOp("unpack", "srca_clr" if op.dst is mops.SrcReg.A else "srcb_clr"), op]
-    elif dst_load:
-      if self.dirty:
-        out["trisc1"] += [mops.StallOp("sync", "math|sfpu"), mops.SemOp("post", 0)]
-        out["trisc0"] += [mops.SemOp("wait_zero", 0, "unpack|sync"), mops.SemOp("get", 0)]
-        self.dirty = False
-      elif not self.pending:
-        out["trisc1"] += [mops.StallOp("sync", "math|sfpu"), mops.SemOp("wait_max", 1, "math|sfpu|sync"), mops.SemOp("post", 0)]
-        out["trisc0"] += [mops.SemOp("wait_zero", 0, "unpack|sync"), mops.SemOp("get", 0)]
-      out["trisc0"].append(op)
-      self.pending = True
-    elif role == "trisc1":
-      if not self.dirty: out["trisc1"].append(mops.SemOp("wait_max", 1, "math|sfpu|sync"))
-      self.finish_unpack(out)
-      is_sfpu = isinstance(op, SFPU_OPS)
-      unit = "sfpu" if is_sfpu else "fpu"
+
+  def run(self, worker: UOp) -> dict[mops.Role, UOp]:
+    frames: list[tuple] = []
+    for u in linearize(worker):
+      if u.op is Ops.RANGE:
+        self.finish_unpack(); self.dirty, self.unit = False, "unknown"
+        frames.append(("loop", u, dict(self.last)))
+        bound = u.src[0].src[0] if u.src[0].op is Ops.AFTER else u.src[0]
+        for r in mops.ROLES:
+          b = bound.substitute(self.subst[r])
+          self.last[r] = self.subst[r][u] = u.replace(src=(b.after(self.last[r]) if self.last[r] is not None else b,))
+      elif u.op is Ops.END:
+        self.finish_unpack(); self.dirty, self.unit = False, "unknown"
+        _, rw, before = frames.pop()
+        for r in mops.ROLES:
+          rc = self.subst[r][rw]
+          self.last[r] = before[r] if self.last[r] is rc else UOp(Ops.END, src=(self.last[r], rc))
+      elif u.op is Ops.IF:
+        self.finish_unpack()
+        frames.append(("if", u, dict(self.last), self.unit, self.dirty))
+        for r in mops.ROLES:
+          c = u.src[0].substitute(self.subst[r])
+          self.last[r] = self.subst[r][u] = UOp(Ops.IF, src=(c, *((self.last[r],) if self.last[r] is not None else ())))
+      elif u.op is Ops.ENDIF:
+        self.finish_unpack()
+        _, iw, before, _, d_in = frames.pop()
+        self.unit, self.dirty = "unknown", self.dirty and d_in
+        for r in mops.ROLES:
+          ic = self.subst[r][iw]
+          self.last[r] = before[r] if self.last[r] is ic else UOp(Ops.ENDIF, src=(ic, self.last[r]))
+      elif is_tt(u): self.emit(u)
+    return {r: UOp.sink(self.last[r]) for r in mops.ROLES if self.last[r] is not None}
+
+  def operand(self, role: mops.Role, o: UOp) -> UOp:
+    """A worker instruction's operand as seen on `role`: its own instructions, the ring slot or the value received from
+    another core, or a scalar with the core's own RANGEs."""
+    if not is_tt(o): return o.substitute(self.subst[role]) if self.subst[role] else o
+    if CORE[code(o)] == role: return self.new[o]
+    if code(o) in L1_VALUES: return self.ins(role, TTOps.RING_WAIT, None, self.ring_of[o])
+    recv = tt(TTOps.RECV, src0(o), imm(len(self.origin)))   # a Dst / SrcA value from another TRISC
+    self.origin[recv] = o
+    return recv
+
+  def emit(self, u: UOp):
+    k, role = code(u), CORE[code(u)]
+    def put(*extra: UOp) -> UOp:
+      self.new[u] = v = self.ins(role, k, src0(u), *ops, *extra)
+      return v
+    if k in L1_VALUES:   # the producer of a ring: reserve a slot, fill it, publish it
+      nbytes = int(value(operands(u)[-1]))
+      ring = UOp.param(len(self.rings), tdt.uint8, nbytes, addrspace=AddrSpace.LOCAL, name=f"l1_{len(self.rings)}")
+      cons = "trisc0" if k is TTOps.DRAM_TO_L1 else "ncrisc"
+      self.rings[ring] = Ring(f"l1_{len(self.rings)}", nbytes, self.args[_param(src0(u)).arg.slot].dtype, role, cons)
+      self.ring_of[u] = ring
+    if k is TTOps.DRAM_TO_L1:
+      ops = tuple(self.operand(role, o) for o in operands(u))
+      slot = self.ins(role, TTOps.RING_RESERVE, None, ring)
+      put(slot); self.ins(role, TTOps.RING_PUSH, None, ring)
+    elif k in (TTOps.UNPACK, TTOps.UNPACK_SRCA):
+      ops = tuple(self.operand(role, o) for o in operands(u))   # RING_WAIT for the tile
+      if k is TTOps.UNPACK_SRCA: self.stall("trisc0", _S.UNPACK, _W.SRCA_CLR)
+      else:
+        if self.dirty:
+          self.stall("trisc1", _S.SYNC, _W.MATH | _W.SFPU); self.sem("trisc1", TTOps.SEM_POST, 0)
+          self.sem("trisc0", TTOps.SEM_WAIT_ZERO, 0, _S.UNPACK | _S.SYNC); self.sem("trisc0", TTOps.SEM_GET, 0)
+          self.dirty = False
+        elif not self.pending:
+          self.stall("trisc1", _S.SYNC, _W.MATH | _W.SFPU); self.sem("trisc1", TTOps.SEM_WAIT_MAX, 1, _S.MATH | _S.SFPU | _S.SYNC)
+          self.sem("trisc1", TTOps.SEM_POST, 0)
+          self.sem("trisc0", TTOps.SEM_WAIT_ZERO, 0, _S.UNPACK | _S.SYNC); self.sem("trisc0", TTOps.SEM_GET, 0)
+      put()
+      if k is TTOps.UNPACK: self.pending = True
+      self.stall("trisc0", _S.SYNC, _W.UNPACK0 | _W.UNPACK1); self.ins("trisc0", TTOps.DRAIN, None)
+      self.ins("trisc0", TTOps.RING_POP, None, self.ring_of[operands(u)[0]])
+    elif k in MATH:
+      if not self.dirty: self.sem("trisc1", TTOps.SEM_WAIT_MAX, 1, _S.MATH | _S.SFPU | _S.SYNC)
+      self.finish_unpack()
+      unit = "fpu" if k is TTOps.SRCA_TO_DST else "sfpu"
       if self.unit is not None and self.unit != unit:
-        out["trisc1"].append(mops.StallOp("sfpu", "math") if is_sfpu else mops.StallOp("math", "sfpu"))
+        if unit == "sfpu": self.stall("trisc1", _S.SFPU, _W.MATH)
+        else: self.stall("trisc1", _S.MATH, _W.SFPU)
       self.unit = unit
-      if isinstance(op, mops.Move) and op.src in (mops.SrcReg.A, mops.SrcReg.B):
-        w = "srca_vld" if op.src is mops.SrcReg.A else "srcb_vld"
-        out["trisc1"] += [mops.StallOp("math", w), op, mops.BankOp("rel_a" if op.src is mops.SrcReg.A else "rel_b")]
-      else: out["trisc1"].append(op)
+      ops = tuple(self.operand(role, o) for o in operands(u))
+      if k is TTOps.SRCA_TO_DST:
+        self.stall("trisc1", _S.MATH, _W.SRCA_VLD); put(); self.ins("trisc1", TTOps.RELEASE_SRCA, None)
+      else: put()
       self.dirty = True
-    elif isinstance(op, mops.Store):
-      self.finish_unpack(out)
-      if self.dirty:
-        out["trisc1"] += [mops.StallOp("sync", "math|sfpu"), mops.SemOp("post", 1)]
-        self.dirty = False
-      else: out["trisc1"] += [mops.StallOp("sync", "math|sfpu"), mops.SemOp("wait_max", 1, "math|sfpu|sync"), mops.SemOp("post", 1)]
-      out["trisc2"] += [mops.SemOp("wait_zero", 1, "tdma|pack|sync"), op, mops.StallOp("sync", "pack0"), mops.SemOp("get", 1)]
-    else: out[role].append(op)
+    elif k is TTOps.PACK:
+      self.finish_unpack()
+      slot = self.ins(role, TTOps.RING_RESERVE, None, ring)
+      self.stall("trisc1", _S.SYNC, _W.MATH | _W.SFPU)
+      if not self.dirty: self.sem("trisc1", TTOps.SEM_WAIT_MAX, 1, _S.MATH | _S.SFPU | _S.SYNC)
+      self.sem("trisc1", TTOps.SEM_POST, 1)
+      self.dirty = False
+      self.sem("trisc2", TTOps.SEM_WAIT_ZERO, 1, _S.TDMA | _S.PACK | _S.SYNC)
+      ops = tuple(self.operand(role, o) for o in operands(u))
+      put(slot)
+      self.stall("trisc2", _S.SYNC, _W.PACK0); self.sem("trisc2", TTOps.SEM_GET, 1)
+      self.ins("trisc2", TTOps.DRAIN, None); self.ins("trisc2", TTOps.RING_PUSH, None, ring)
+    elif k is TTOps.L1_TO_DRAM:
+      ops = tuple(self.operand(role, o) for o in operands(u))   # RING_WAIT for the packed tile first
+      put()
+      self.ins(role, TTOps.RING_POP, None, self.ring_of[operands(u)[0]])
+    else: raise NotImplementedError(f"split {k}")
 
-def _uses(op) -> set[int]:
-  ids: set[int] = set()
-  def add(v):
-    if isinstance(v, mops.SVal): ids.add(v.id)
-    elif isinstance(v, tuple):
-      for x in v: add(x)
-  for f in getattr(op, "__slots__", ()):
-    if f not in ("dst", "iv", "body", "then_body", "else_body"): add(getattr(op, f))
-  return ids
+def split(worker: UOp, args: dict[int, Arg]) -> tuple[dict[mops.Role, UOp], Split]:
+  s = Split(args)
+  return s.run(worker), s
 
-def prune(seq: list) -> list:
-  """Drop loops / ifs with no work in them for this core, then every scalar it doesn't use."""
-  def work(ops) -> bool:
-    return any(work(o.body) if isinstance(o, mops.Loop) else work(o.then_body) or work(o.else_body) if isinstance(o, mops.If)
-               else not isinstance(o, SCALAR_DEFS) for o in ops)
-  def drop(ops):
-    out = []
-    for o in ops:
-      if isinstance(o, mops.Loop):
-        if work(b := drop(o.body)): out.append(mops.Loop(o.iv, o.start, o.end, o.step, b))
-      elif isinstance(o, mops.If):
-        t, e = drop(o.then_body), drop(o.else_body)
-        if work(t) or work(e): out.append(mops.If(o.cond, t, e))
-      else: out.append(o)
-    return out
-  seq = drop(seq)
-  if not work(seq): return []
-  needed: set[int] = set()
-  def mark(ops):
-    kept = []
-    for o in reversed(ops):
-      if isinstance(o, SCALAR_DEFS):
-        if o.dst.id in needed: needed.update(_uses(o)); kept.append(o)
-      elif isinstance(o, mops.Loop):
-        while True:
-          n = len(needed); body = mark(o.body)
-          if len(needed) == n: break
-        if body: needed.update(_uses(o)); kept.append(mops.Loop(o.iv, o.start, o.end, o.step, body))
-      elif isinstance(o, mops.If):
-        e, t = mark(o.else_body), mark(o.then_body)
-        if t or e: needed.add(o.cond.id); kept.append(mops.If(o.cond, t, e))
-      else: needed.update(_uses(o)); kept.append(o)
-    kept.reverse()
-    return kept
-  return mark(seq)
+# ---- 3. per core: the emitters' op records ----
+
+_SBIN = {Ops.ADD: "add", Ops.SUB: "sub", Ops.MUL: "mul", Ops.AND: "and", Ops.OR: "or", Ops.XOR: "xor", Ops.SHL: "shl",
+         Ops.SHR: "shr", Ops.CMPLT: "lt", Ops.CMPNE: "ne", Ops.CMPEQ: "eq"}
+_CORE = {"core_id": "id", "core_x": "x", "core_y": "y"}
+_VBIN = {TTOps.SFPU_ADD: mops.VecBin.ADD, TTOps.SFPU_SUB: mops.VecBin.SUB, TTOps.SFPU_MUL: mops.VecBin.MUL, TTOps.SFPU_MAX: mops.VecBin.MAX}
+_VUN = {TTOps.SFPU_NEG: mops.VecUnary.NEG, TTOps.SFPU_EXP: mops.VecUnary.EXP, TTOps.SFPU_RECIP: mops.VecUnary.RCP,
+        TTOps.SFPU_SQRT: mops.VecUnary.SQRT, TTOps.SFPU_RSQRT: mops.VecUnary.RSQRT}
+_SEM = {TTOps.SEM_POST: "post", TTOps.SEM_GET: "get", TTOps.SEM_WAIT_ZERO: "wait_zero", TTOps.SEM_WAIT_MAX: "wait_max"}
+_RING = {TTOps.RING_RESERVE: "reserve", TTOps.RING_PUSH: "push", TTOps.RING_WAIT: "wait", TTOps.RING_POP: "pop"}
+
+def _flag_names(v: int, flags) -> str: return "|".join(f.name.lower() for f in flags if f.bit_count() == 1 and v & f)
+
+class Decoder:
+  """Linear per-core UOps -> the emitters' op records (mops), with the worker's Dst values and the split's rings."""
+  def __init__(self, args: dict[int, Arg], params: dict[int, mops.Param], s: Split):
+    self.args, self.params, self.origin = args, params, s.origin
+    self.l1 = {p: mops.L1Buf(r.name, r.nbytes, r.depth, dtype=r.dtype) for p, r in s.rings.items()}
+    self.dst: dict[UOp, mops.DstBuf] = {}            # worker instruction -> its Dst value
+    self.worker = {v: w for w, v in s.new.items()}   # core instruction -> worker instruction
+    self._n = 0
+
+  def _new(self, name: str = "") -> mops.SVal:
+    self._n += 1
+    return mops.SVal(self._n, name or f"s{self._n}")
+
+  def decode(self, lin: list[UOp], role: mops.Role | None) -> list:
+    """`role` None: the worker program, decoded for Dst liveness only."""
+    sv: dict[UOp, mops.Scalar] = {}
+    body: list = []
+    stack: list[list] = [body]
+    def S(u: UOp) -> mops.Scalar: return sv[u]
+    def sbin(op: str, a: mops.Scalar, b: mops.Scalar) -> mops.Scalar:
+      if isinstance(a, int) and isinstance(b, int): return _fold(op, a, b)
+      d = self._new(); stack[-1].append(mops.SBin(d, op, a, b)); return d
+    def dst(u: UOp, faces: int | None = None) -> mops.DstBuf:
+      w = self.origin[u] if u in self.origin else self.worker.get(u, u)
+      if w not in self.dst: self.dst[w] = mops.DstBuf(f"d_{len(self.dst)}", faces)
+      return self.dst[w]
+    for u in lin:
+      if u.op in (Ops.SINK, Ops.NOOP): continue
+      if u.op is Ops.CONST: sv[u] = u.arg if isinstance(u.arg, int) else 0   # float immediates are read where used
+      elif u.op in (Ops.CAST, Ops.AFTER): sv[u] = sv[u.src[0]]
+      elif u.op is Ops.SPECIAL:
+        d = self._new(u.arg); stack[-1].append(mops.SCore(d, _CORE[u.arg])); sv[u] = d
+      elif u.op is Ops.PARAM:
+        if (a := self.args.get(u.arg.slot)) is None or a.layout is not None or u.arg.addrspace is AddrSpace.LOCAL: continue
+        d = self._new(a.name); stack[-1].append(mops.SArg(d, 8 * u.arg.slot)); sv[u] = d
+      elif u.op is Ops.RANGE:
+        node = mops.Loop(self._new(f"i{u.arg[1]}"), 0, S(u.src[0]), 1)
+        stack[-1].append(node); stack.append(node.body); sv[u] = node.iv
+      elif u.op is Ops.IF:
+        c = S(u.src[0])
+        assert isinstance(c, mops.SVal), "an if on a constant"
+        node = mops.If(c); stack[-1].append(node); stack.append(node.then_body)
+      elif u.op in (Ops.END, Ops.ENDIF): stack.pop()
+      elif u.op in _SBIN: sv[u] = sbin(_SBIN[u.op], S(u.src[0]), S(u.src[1]))
+      elif u.op in (Ops.DIV, Ops.MOD):
+        a, b = S(u.src[0]), S(u.src[1])
+        if not isinstance(b, int) or b <= 0: raise NotImplementedError(f"{u.op} by {u.src[1]}")
+        if u.src[0].vmin < 0:   # floor division: trunc((a - (b - 1) * (a < 0)) / b)
+          q = sbin("div", sbin("sub", a, sbin("mul", sbin("lt", a, 0), b - 1)), b)
+          sv[u] = q if u.op is Ops.DIV else sbin("sub", a, sbin("mul", q, b))
+        else: sv[u] = sbin("div" if u.op is Ops.DIV else "rem", a, b)
+      elif u.op is Ops.MAX:   # a + (b - a) * (a < b)
+        a, b = S(u.src[0]), S(u.src[1])
+        sv[u] = sbin("add", a, sbin("mul", sbin("sub", b, a), sbin("lt", a, b)))
+      elif u.op is Ops.WHERE:   # f + (t - f) * c
+        c, t, f = (S(s) for s in u.src)
+        sv[u] = sbin("add", f, sbin("mul", sbin("sub", t, f), c))
+      elif u.op is Ops.NEG: sv[u] = sbin("sub", 0, S(u.src[0]))
+      elif is_tt(u): self.instruction(u, role, stack[-1], S, dst)
+      else: raise NotImplementedError(f"decode {u.op}")
+    return body
+
+  def instruction(self, u: UOp, role: mops.Role | None, out: list, S, dst):
+    k, o, s = code(u), operands(u), src0(u)
+    def n(x: UOp) -> int: return int(value(x))
+    def fmt() -> DType: return self.args[_param(s).arg.slot].dtype
+    def ring(x: UOp) -> mops.L1Buf | None:   # the ring of a slot (RING_RESERVE / RING_WAIT); none in the worker program
+      return self.l1[operands(x)[0]] if is_tt(x) and code(x) in (TTOps.RING_RESERVE, TTOps.RING_WAIT) else None
+    if k in _RING:
+      if role is not None: out.append(mops.CbOp(_RING[k], self.l1[o[0]], role))
+    elif k is TTOps.DRAM_TO_L1:
+      if role is not None: out.append(mops.DmaRd(ring(o[2]), 0, self.params[_param(s).arg.slot], S(o[0]), n(o[1])))
+    elif k is TTOps.L1_TO_DRAM:
+      if role is not None: out.append(mops.DmaWr(self.params[_param(s).arg.slot], S(o[1]), ring(o[0]), 0, n(o[2])))
+    elif k is TTOps.UNPACK: out.append(mops.Load(dst(u, n(o[1])), ring(o[0]), 0, fmt(), n(o[1])))
+    elif k is TTOps.UNPACK_SRCA: out.append(mops.Load(mops.SrcReg.A, ring(o[0]), 0, fmt(), n(o[1])))
+    elif k is TTOps.SRCA_TO_DST: out.append(mops.Move(dst(u, n(o[1])), mops.SrcReg.A, n(o[1])))
+    elif k is TTOps.SFPU_FILL: out.append(mops.VImm(dst(u, n(o[0])), float(value(s)), n(o[0])))
+    elif k in _VBIN:
+      b = dst(o[1]) if is_tt(o[1]) else float(value(o[1]))
+      out.append(mops.VBin(_VBIN[k], dst(u, n(o[2])), dst(o[0]), b, n(o[2])))
+    elif k in _VUN: out.append(mops.VUnary(_VUN[k], dst(u, n(o[1])), dst(o[0]), n(o[1])))
+    elif k is TTOps.PACK:
+      e = S(o[2])   # -1: no edge mask
+      out.append(mops.Store(ring(o[4]) if len(o) > 4 else None, 0, dst(o[0]), fmt(), n(o[1]), edge=None if e == -1 else e))
+    elif k is TTOps.RECV: pass
+    elif k in _SEM: out.append(mops.SemOp(_SEM[k], n(o[0]), _flag_names(n(o[1]), isa.Stall) or "math|sync"))
+    elif k is TTOps.STALL: out.append(mops.StallOp(_flag_names(n(o[0]), isa.Stall), _flag_names(n(o[1]), isa.Wait)))
+    elif k is TTOps.DRAIN: out.append(mops.BankOp("drain"))
+    elif k is TTOps.RELEASE_SRCA: out.append(mops.BankOp("rel_a"))
+    else: raise NotImplementedError(f"decode {k}")
+
+def _fold(op: str, a: int, b: int) -> int:
+  return {"add": a + b, "sub": a - b, "mul": a * b, "and": a & b, "or": a | b, "xor": a ^ b, "shl": a << b, "shr": a >> b,
+          "lt": int(a < b), "ne": int(a != b), "eq": int(a == b), "div": int(a / b), "rem": a - b * int(a / b)}[op]
 
 # ---- images (from the previous compiler's __init__.py) ----
 
@@ -455,10 +494,20 @@ def images(streams: dict, lay: alloc.Layout, tile_rows: int = 32) -> dict[str, b
     out["trisc2"] = _pinned(t2)
   return out
 
-def lower(sink: UOp, args: list[Arg]) -> tuple[dict[str, bytes], alloc.Layout, dict[str, list], list[mops.Param], list]:
-  """A tiled kernel -> (images, L1 / Dst layout, per-core streams, kernel params, the worker program)."""
-  b = Builder({a.slot: a for a in args})
+def lower(sink: UOp, args: list[Arg]) -> tuple[dict[str, bytes], alloc.Layout, dict[str, list], list[mops.Param], dict[str, list[UOp]]]:
+  """A tiled kernel -> (images, L1 / Dst layout, per-core op records, kernel params, per-core linear instructions)."""
+  amap = {a.slot: a for a in args}
+  b = Builder(amap)
   for e in sink.src: b.effect(e)
-  streams = {r: prune(s) for r, s in Split().project(b.body).items()}
-  lay = alloc.alloc_layout(b.l1_bufs, [], b.dst_bufs, b.body, cb_prod_role=b.cb_prod, cb_cons_roles=b.cb_cons)
-  return images(streams, lay), lay, streams, [b.params[a.slot] for a in args], b.body
+  if b.last is None: raise NotImplementedError("a kernel with no tile stores")
+  worker = UOp.sink(b.last)
+  cores, s = split(worker, amap)
+  params = {a.slot: mops.Param(a.name, 8 * a.slot, mops.Space.ARG if a.layout is None else mops.Space.HOST if a.host else mops.Space.DRAM,
+                               a.dtype) for a in args}
+  dec = Decoder(amap, params, s)
+  program = dec.decode(linearize(worker), None)   # the worker program: Dst liveness for the Dst allocation
+  lin = {r: linearize(c) for r, c in cores.items()}
+  streams = {r: dec.decode(lin[r], r) if r in lin else [] for r in mops.ROLES}
+  lay = alloc.alloc_layout(list(dec.l1.values()), [], list(dec.dst.values()), program,
+                           cb_prod_role={r.name: r.prod for r in s.rings.values()}, cb_cons_roles={r.name: (r.cons,) for r in s.rings.values()})
+  return images(streams, lay), lay, streams, [params[a.slot] for a in args], lin
