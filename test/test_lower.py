@@ -16,6 +16,7 @@ IMPLEMENTS = {TTOps.SFPU_ADD: (Ops.ADD,), TTOps.SFPU_SUB: (Ops.SUB,), TTOps.SFPU
               TTOps.SFPU_NEG: (Ops.NEG,), TTOps.SFPU_EXP: (Ops.EXP2,), TTOps.SFPU_RECIP: (Ops.RECIP,),
               TTOps.SFPU_SQRT: (Ops.SQRT,), TTOps.SFPU_RSQRT: (Ops.RECIP,), TTOps.DRAM_TO_L1: (Ops.INDEX,),
               TTOps.UNPACK: (Ops.INDEX,), TTOps.UNPACK_SRCA: (Ops.INDEX,), TTOps.SRCA_TO_DST: (Ops.INDEX,),
+              TTOps.UNPACK_SRCB: (Ops.INDEX,), TTOps.SRCB_TO_DST: (Ops.INDEX,),
               TTOps.PACK: (Ops.STORE,), TTOps.L1_TO_DRAM: (Ops.STORE,), TTOps.SFPU_FILL: (Ops.CONST,),
               TTOps.SFPU_ACC_ADD: (Ops.REDUCE,), TTOps.SFPU_ACC_MAX: (Ops.REDUCE,), TTOps.SFPU_ROW_SUM: (Ops.REDUCE,),
               TTOps.SFPU_ROW_MAX: (Ops.REDUCE,)}

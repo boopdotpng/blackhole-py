@@ -57,8 +57,11 @@ class TTOps(FastEnum):
   # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
   UNPACK = auto()         # (tile in L1, faces, d) -> Dst register d
   UNPACK_SRCA = auto()    # (tile in L1, faces) -> SrcA
+  UNPACK_SRCB = auto()    # (tile in L1, datums, byte offset in it) -> SrcB rows from 0 (16 datums a row): an operand to broadcast
   # TRISC1: FPU and SFPU on Dst
   SRCA_TO_DST = auto()    # (SrcA, faces, d) -> Dst register d
+  SRCB_TO_DST = auto()    # (SrcB, broadcast, faces, d) -> Dst register d: SrcB row 0 down every 8 rows (isa.Broadcast.ROW),
+                          # column 0 of each row across it (COLUMN), or both (SCALAR)
   SFPU_FILL = auto()      # (faces, d) -> Dst register d filled with src0's constant
   SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces, d, last)
   SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces, d, last)
@@ -73,16 +76,18 @@ class TTOps(FastEnum):
   STALL = auto()          # (stall, wait): isa.Stall / isa.Wait flags
   DRAIN = auto()          # wait until this TRISC's Tensix instructions are done
   RELEASE_SRCA = auto()   # math is done with SrcA
+  RELEASE_SRCB = auto()   # math is done with SrcB
 
 SFPU_BINARY = (TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
 SFPU_UNARY = (TTOps.SFPU_NEG, TTOps.SFPU_EXP, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
 SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX)
 SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX)
-TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW)   # make a value in Dst
-MATH = (TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW)
+TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW)   # make a value in Dst
+FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
+MATH = (*FPU_MOVES, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW)
 
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
-                           TTOps.UNPACK_SRCA: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
+                           TTOps.UNPACK_SRCA: "trisc0", TTOps.UNPACK_SRCB: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
 
 class Ring(NamedTuple):
   """A RING's operands: `depth` slots of `unit` bytes at L1 `addr`, its byte counters at `ctrl` (the producer's at +0,

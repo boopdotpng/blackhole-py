@@ -3,7 +3,9 @@ Tensix worker -> RV32IM + Tensix images.
 
   1. Instruction selection (Builder): the kernel graph -> one graph of TT instructions (ttops.py) for the whole worker,
      each a UOp whose src0 is the graph op it implements. Every tile STORE becomes its pipeline:
-       each load   DRAM_TO_L1 (BRISC), UNPACK into Dst (TRISC0; 16-bit and block formats: UNPACK_SRCA, SRCA_TO_DST)
+       each load   DRAM_TO_L1 (BRISC), UNPACK into Dst (TRISC0; 16-bit and block formats: UNPACK_SRCA, SRCA_TO_DST);
+                   a load without the tile's row or column range is broadcast: UNPACK_SRCB, then SRCB_TO_DST (MOVB2D)
+                   repeats its row down the tile, its column 0 across it, or its one value over it
        the math    SFPU_* on Dst (TRISC1)
        the store   PACK with the edge mask on a partial last column tile (TRISC2), L1_TO_DRAM (NCRISC)
      The instructions are chained in program order (NOOP operands); LOOP ranges and a condition on the core alone (the
@@ -19,7 +21,7 @@ Tensix worker -> RV32IM + Tensix images.
   3. Per core: tinygrad's linearize, then the emitters read the linear UOps directly: L1 rings and Dst slots are
      allocated (alloc.py), and rv / noc / tensix / sfpu emit the images.
 
-Tiles are T(8) / T(16) (rows x 16 columns). Not yet: reductions, selects, matmul, DMA pipelining, multicast."""
+Tiles are T(8) / T(16) (rows x 16 columns). Not yet: selects, matmul, DMA pipelining, multicast."""
 from __future__ import annotations
 import math
 from tinygrad.codegen.late.linearizer import linearize
@@ -28,7 +30,7 @@ from tinygrad.uop.ops import AxisType, Ops, UOp
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
-from .ttops import CORE, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
+from .ttops import CORE, FPU_MOVES, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
@@ -194,14 +196,41 @@ class Builder:
   def tile_load(self, ix: UOp, faces: int) -> UOp:
     arg, base, rr, cr, _ = self._tile(ix)
     no_r, no_c = self.tile_r is not None and rr is None, self.tile_c is not None and cr is None
-    if (no_r or no_c) and rr is None and cr is None: raise NotImplementedError(f"{arg.name}: a scalar operand broadcast over the tile")
-    if no_r: raise NotImplementedError(f"{arg.name}: a 1-row operand broadcast down the rows")
-    if no_c: raise NotImplementedError(f"{arg.name}: a column operand broadcast across the columns")
+    if no_r or no_c: return self.broadcast_load(ix, arg, base, rr, cr, faces)
     off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr)
     if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
     t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
     if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
     return self.ins(TTOps.SRCA_TO_DST, ix, self.ins(TTOps.UNPACK_SRCA, ix, t, imm(faces)), imm(faces))   # 16-bit / block: via SrcA
+
+  def broadcast_load(self, ix: UOp, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, faces: int) -> UOp:
+    """A load the tile is broadcast from, through SrcB: a row (its tile's first 16 values: a 1-row operand, broadcast
+    down the tile's rows), a column (a whole tile of rows, column 0 broadcast across each row), or a scalar (one value).
+    The unpack puts it in SrcB rows from 0, and SRCB_TO_DST broadcasts it into a full Dst tile."""
+    if arg.dtype in (dtypes.bfp8, dtypes.bfp4): raise NotImplementedError(f"{arg.name}: a broadcast operand in a block format")
+    if self.tile_c is not None and self.tile_c.src[0].arg != 16: raise NotImplementedError(f"{arg.name}: a broadcast into a block of tiles")
+    if cr is not None:   # a row: the first row of its tile
+      bc, rr = isa.Broadcast.ROW, None
+    elif rr is not None:   # a column: the tile's rows, then column 0 of each
+      bc = isa.Broadcast.COLUMN
+      if rr.src[0].arg != 8 * faces: raise NotImplementedError(f"{arg.name}: a column operand of {rr.src[0].arg} rows in a {8 * faces}-row tile")
+    else: bc = isa.Broadcast.SCALAR
+    lay = arg.layout
+    if bc is not isa.Broadcast.COLUMN:   # one row of 16 values from the first element's tile; the value must open a row
+      row0, col0 = (base // arg.shape[-1]).simplify(), (base % arg.shape[-1]).simplify()
+      if (c := (col0 % 16).simplify()).op is not Ops.CONST or c.arg != 0:
+        raise NotImplementedError(f"{arg.name}: a broadcast value not at the start of a tile row")
+      tiles_c = -(-arg.shape[-1] // 16)
+      off = ((((row0 // lay.rows) * tiles_c + col0 // 16) * lay.elems + (row0 % lay.rows) * 16) * arg.dtype.itemsize).simplify()
+      # DRAM reads are 64-byte aligned: read the 64 bytes holding the row (a 16-bit row is 32), unpack from inside them
+      inner = (off % 64).simplify()
+      t = self.ins(TTOps.DRAM_TO_L1, ix, (off - inner).simplify(), imm(64))
+      unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(16), inner)
+    else:
+      off, _, _, _, nbytes = self._tile_offset(arg, base, rr, None)
+      t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
+      unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(128 * faces), imm(0))
+    return self.ins(TTOps.SRCB_TO_DST, ix, unp, imm(int(bc)), imm(faces))
 
 def _terms(c: UOp) -> list[UOp]: return _terms(c.src[0]) + _terms(c.src[1]) if c.op is Ops.AND else [c]
 def _and(cs: list[UOp]) -> UOp:
@@ -295,9 +324,10 @@ class Split:
       ops = tuple(self.operand(role, o) for o in operands(u))
       slot = self.ins(role, TTOps.RING_RESERVE, None, ring)
       put(slot); self.ins(role, TTOps.RING_PUSH, None, ring)
-    elif k in (TTOps.UNPACK, TTOps.UNPACK_SRCA):
+    elif k in (TTOps.UNPACK, TTOps.UNPACK_SRCA, TTOps.UNPACK_SRCB):
       ops = tuple(self.operand(role, o) for o in operands(u))   # RING_WAIT for the tile
       if k is TTOps.UNPACK_SRCA: self.stall("trisc0", _S.UNPACK, _W.SRCA_CLR)
+      elif k is TTOps.UNPACK_SRCB: self.stall("trisc0", _S.UNPACK, _W.SRCB_CLR)
       else:
         if self.dirty:
           self.stall("trisc1", _S.SYNC, _W.MATH | _W.SFPU); self.sem("trisc1", TTOps.SEM_POST, 0)
@@ -314,7 +344,7 @@ class Split:
     elif k in MATH:
       if not self.dirty: self.sem("trisc1", TTOps.SEM_WAIT_MAX, 1, _S.MATH | _S.SFPU | _S.SYNC)
       self.finish_unpack()
-      unit = "fpu" if k is TTOps.SRCA_TO_DST else "sfpu"
+      unit = "fpu" if k in FPU_MOVES else "sfpu"
       if self.unit is not None and self.unit != unit:
         if unit == "sfpu": self.stall("trisc1", _S.SFPU, _W.MATH)
         else: self.stall("trisc1", _S.MATH, _W.SFPU)
@@ -322,6 +352,8 @@ class Split:
       ops = tuple(self.operand(role, o) for o in operands(u))
       if k is TTOps.SRCA_TO_DST:
         self.stall("trisc1", _S.MATH, _W.SRCA_VLD); put(); self.ins("trisc1", TTOps.RELEASE_SRCA, None)
+      elif k is TTOps.SRCB_TO_DST:
+        self.stall("trisc1", _S.MATH, _W.SRCB_VLD); put(); self.ins("trisc1", TTOps.RELEASE_SRCB, None)
       else: put()
       self.dirty = True
     elif k is TTOps.PACK:

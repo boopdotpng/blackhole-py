@@ -135,7 +135,8 @@ def _transfer(a: RvAsm, ring: Ring, off: int, *, is_prod: bool, cfg_word: int, g
     issue(asm)
   a.call(a.require_helper(f"{name}_0", transfer))
 
-SYNC = (TTOps.SEM_POST, TTOps.SEM_GET, TTOps.SEM_WAIT_ZERO, TTOps.SEM_WAIT_MAX, TTOps.STALL, TTOps.DRAIN, TTOps.RELEASE_SRCA)
+SYNC = (TTOps.SEM_POST, TTOps.SEM_GET, TTOps.SEM_WAIT_ZERO, TTOps.SEM_WAIT_MAX, TTOps.STALL, TTOps.DRAIN, TTOps.RELEASE_SRCA,
+        TTOps.RELEASE_SRCB)
 
 def emit_sync_op(a: RvAsm, u: UOp):
   k, o = code(u), operands(u)
@@ -146,6 +147,7 @@ def emit_sync_op(a: RvAsm, u: UOp):
   elif k is TTOps.SEM_WAIT_ZERO: a.tt(isa.SEMWAIT(stall=n(1), sems=1 << n(0), cond=isa.SemWait.STALL_ON_ZERO))
   elif k is TTOps.SEM_WAIT_MAX: a.tt(isa.SEMWAIT(stall=n(1), sems=1 << n(0), cond=isa.SemWait.STALL_ON_MAX))
   elif k is TTOps.RELEASE_SRCA: a.tt(isa.SETRWC(release=1, mask=0))
+  elif k is TTOps.RELEASE_SRCB: a.tt(isa.SETRWC(release=2, mask=0))
   elif k is TTOps.DRAIN:
     # ManualTTSync.md: read PC_BUF+4 (COPROCESSOR_DONE_CHECK) and consume value so RISC waits for Tensix idle!
     a.lw_abs(T0, fw.PC_BUF + 4); a.emit(isa.andi(rd=T0, rs1=T0, imm=0))
@@ -153,28 +155,30 @@ def emit_sync_op(a: RvAsm, u: UOp):
 
 # ---- TRISC0: Unpacker ----
 
-UNPACKS = (TTOps.UNPACK, TTOps.UNPACK_SRCA)
+UNPACKS = (TTOps.UNPACK, TTOps.UNPACK_SRCA, TTOps.UNPACK_SRCB)
 
 class UnpackEmitter:
-  """UNPACK (L1 -> Dst, 32-bit formats) and UNPACK_SRCA (L1 -> SrcA, converted to bf16 / kept 16-bit or block)."""
+  """UNPACK (L1 -> Dst, 32-bit formats) and UNPACK_SRCA (L1 -> SrcA, converted to bf16 / kept 16-bit or block) on
+  unpacker 0; UNPACK_SRCB (L1 -> SrcB, likewise) on unpacker 1."""
   def __init__(self, layout: Layout):
     self.layout = layout
     self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
   def _sig(self, u: UOp) -> tuple:
-    to_dst = code(u) is TTOps.UNPACK
-    return to_dst, self.layout.fmt(u), int(value(operands(u)[1])), dst_base(u) if to_dst else -1
+    """(unpacker, to Dst, format, datums, Dst face)"""
+    to_dst, srcb, n = code(u) is TTOps.UNPACK, code(u) is TTOps.UNPACK_SRCB, int(value(operands(u)[1]))
+    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1
 
   def _load_cfg(self, u: UOp):
-    to_dst, fmt, n, dst_base = self._sig(u)
-    up = cfg.UNPACK[0]
+    unit, to_dst, fmt, total_datums, dst_base = self._sig(u)
+    up = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[fmt]
-    fmt_out = FMT_MAP[dtypes.fp32 if to_dst else (dtypes.bf16 if fmt is dtypes.fp32 else fmt)]
+    # to Dst: FP32; to SrcA / SrcB: an FP32 source as TF32 (Src registers hold 19 bits), else as stored
+    fmt_out = FMT_MAP[dtypes.fp32] if to_dst else cfg.DataFormat.TF32 if fmt is dtypes.fp32 else FMT_MAP[fmt]
     bfp = fmt in (dtypes.bfp8, dtypes.bfp4)
-    total_datums = n * 128   # n 8x16 faces
-    elem_sz = 4 if to_dst else (1 if fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
+    elem_sz = 4 if to_dst or fmt is dtypes.fp32 else (1 if fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
     # BFP: one UNPACR per 16x16 face (each has its exponent row group); fp32 -> Dst: 256-datum pieces, or 128 for an odd count
-    piece = 256 if bfp or (to_dst and n % 2 == 0) else 128 if to_dst else total_datums
+    piece = 256 if bfp or (to_dst and total_datums % 256 == 0) else 128 if to_dst else total_datums
     faces = total_datums // piece
     x = piece
     dst_addr_val = (64 + dst_base * 8 * 16) if to_dst else 64
@@ -185,39 +189,46 @@ class UnpackEmitter:
       up.context_in_fmt[0](fmt_in), up.context_out_fmt[0](fmt_out),
       *(f(1) for f in up.disable_zero_compress),
       up.unpack_to_dst[0](int(to_dst)),
-      up.add_dst_addr_cntr(1), up.tile_x_dim[0](x), up.dst_addr[0](dst_addr_val),
     ]
-    if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
-    return to_dst, bfp, faces, x, cfg_sets
+    if unit == 0:
+      cfg_sets += [up.add_dst_addr_cntr(1), up.tile_x_dim[0](x), up.dst_addr[0](dst_addr_val)]
+      if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
+    else: cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
+    return unit, to_dst, bfp, faces, x, cfg_sets
+
+  @staticmethod
+  def _wait(unit: int) -> isa.Wait: return isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0
 
   def hoist_loop(self, a: RvAsm, body: list[UOp]):
-    loads = [u for u in body if is_tt(u) and code(u) in UNPACKS]
-    if loads and len({self._sig(u) for u in loads}) == 1:
-      to_dst, _, _, _, cfg_sets = self._load_cfg(loads[0])
-      self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0))
-      self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
+    for unit in (0, 1):
+      loads = [u for u in body if is_tt(u) and code(u) in UNPACKS and self._sig(u)[0] == unit]
+      if loads and len({self._sig(u) for u in loads}) == 1:
+        _, to_dst, _, _, _, cfg_sets = self._load_cfg(loads[0])
+        self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
+        if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
     self.st.loop_enter()
 
   def emit(self, a: RvAsm, u: UOp):
     if code(u) in SYNC: emit_sync_op(a, u); return
     assert code(u) in UNPACKS, f"TRISC0 cannot emit {code(u)}"
-    to_dst, bfp, faces, x, cfg_sets = self._load_cfg(u)
-    self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0))
-    self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
+    unit, to_dst, bfp, faces, x, cfg_sets = self._load_cfg(u)
+    self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
+    if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
     step = 0x11 if (bfp or to_dst) else 0
     def unpack(asm):
-      asm.tt(isa.SETADCXX(counters=1, x_end=x - 1, x_start=0))
-      asm.tt(isa.SETADCZW(counters=1, mask=0xF))
+      asm.tt(isa.SETADCXX(counters=1 << unit, x_end=x - 1, x_start=0))
+      asm.tt(isa.SETADCZW(counters=1 << unit, mask=0xF))
       asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
       for j in range(faces):
-        asm.tt(isa.UNPACR(unpacker=0, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
-    _transfer(a, ring_of(operands(u)[0]), 0, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
-              wait_cond=isa.Wait.UNPACK0, name=f"unpack_0_{x}_{faces}_{step}_{int(to_dst)}", issue=unpack)
+        asm.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
+    off = base(operands(u)[2]) if unit else 0
+    _transfer(a, ring_of(operands(u)[0]), off, is_prod=False, cfg_word=cfg.UNPACK[unit].base_addr[0].word, gpr=4 + unit,
+              wait_cond=self._wait(unit), name=f"unpack_{unit}_{x}_{faces}_{step}_{int(to_dst)}", issue=unpack)
 
 # ---- TRISC1: FPU ----
 
 class FpuEmitter:
-  """SRCA_TO_DST (MOVA2D) and the TRISC1 sync ops; the SFPU ops are sfpu.py's."""
+  """SRCA_TO_DST (MOVA2D), SRCB_TO_DST (MOVB2D) and the TRISC1 sync ops; the SFPU ops are sfpu.py's."""
   def __init__(self, layout: Layout):
     self.layout = layout
     self.st = StateTracker()
@@ -236,10 +247,19 @@ class FpuEmitter:
   def emit(self, a: RvAsm, u: UOp):
     self.emit_prologue(a)
     if code(u) in SYNC: emit_sync_op(a, u); return
-    assert code(u) is TTOps.SRCA_TO_DST, f"FpuEmitter cannot emit {code(u)}"
     a.tt(isa.SETRWC(mask=0xF))
     base_row = dst_base(u) * 8
-    for f in range(int(value(operands(u)[1]))): a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
+    if code(u) is TTOps.SRCA_TO_DST:
+      for f in range(int(value(operands(u)[1]))): a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
+    elif code(u) is TTOps.SRCB_TO_DST:
+      # MOVB2D's mode: Move4Rows (4), Broadcast1RowTo8 (2), BroadcastCol0 (1). A row is SrcB row 0 into 8 Dst rows at a
+      # time; otherwise 4 SrcB rows at a time into the same Dst rows, column 0 of each across it.
+      bc, n = isa.Broadcast(int(value(operands(u)[1]))), int(value(operands(u)[2]))
+      if bc & isa.Broadcast.ROW:
+        for f in range(n): a.tt(isa.MOVB2D(src=0, addr_mod=0, mode=int(bc), dst=base_row + 8 * f))
+      else:
+        for g in range(2 * n): a.tt(isa.MOVB2D(src=4 * g, addr_mod=0, mode=4 | int(bc), dst=base_row + 4 * g))
+    else: raise NotImplementedError(f"FpuEmitter cannot emit {code(u)}")
 
 # ---- TRISC2: Packer ----
 

@@ -27,6 +27,7 @@ PROGRAMS = {
   "3d_add":     (lambda a, b: a + b, [((4, 20, 300), F32)] * 2),
   "sum_all":    (lambda a: a.sum(), [((20, 300), F32)]),
   "bias_add":   (lambda a, b: a + b, [((20, 300), F32), ((300,), F32)]),
+  "bias_bf16":  (lambda a, b: a + b.float(), [((20, 300), F32), ((300,), BF16)]),
   "rowscale":   (lambda a, s: a * s, [((20, 300), F32), ((20, 1), F32)]),
   "scalar_mul": (lambda a, s: a * s.reshape(1, 1), [((20, 300), F32), ((1,), F32)]),
   "sum_last":   (lambda a: a.sum(-1), [((20, 300), F32)]),
@@ -41,20 +42,18 @@ PROGRAMS = {
 }
 # name: what refuses each of its kernels (a substring of the NotImplementedError), None for a kernel that lowers
 REFUSED: dict[str, tuple[str | None, ...]] = {
-  "bias_add":  ("a 1-row operand broadcast down the rows",),
-  "rowscale":  ("a column operand broadcast across the columns",),
-  "scalar_mul": ("a scalar operand",),
   "sum_last":  ("tile value Ops.WHERE",),
   "max_last":  ("tile value Ops.WHERE",),
   "mean_keep": ("tile value Ops.WHERE",),
   "sum_first": ("not on a tile boundary",),
-  "softmax":   ("tile value Ops.WHERE", "tile value Ops.WHERE", "a column operand broadcast across the columns"),
-  "rmsnorm":   ("tile value Ops.WHERE", "a column operand broadcast across the columns"),
+  "softmax":   ("tile value Ops.WHERE", "tile value Ops.WHERE", None),
+  "rmsnorm":   ("tile value Ops.WHERE", None),
   "where":     ("tile value Ops.WHERE",),
   "transpose": ("a transposed operand",),
   "matmul":    ("contractions (matmul) aren't tiled yet",),
 }
-TOL = {"to_bf16": 1e-2}   # relative to the largest |value|; default 1e-5
+# relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
+TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3}
 NUM_CORES = 138
 
 def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
