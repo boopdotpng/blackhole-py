@@ -60,6 +60,7 @@ class Builder:
     # reduction the reduced one). A load without one of them is broadcast along it.
     self.tile_r: UOp | None = None
     self.tile_c: UOp | None = None
+    self.store_conds: set[UOp] = set()   # the gates of the store being built: its loads' own gates are the others
 
   def ins(self, op: TTOps, s0: UOp | None, *ops: UOp) -> UOp:
     self.last = tt(op, s0, *ops, after=(self.last,) if self.last is not None else ())
@@ -91,7 +92,6 @@ class Builder:
     row, the argument's columns down a column (a one-column argument: down a column)."""
     arg = self.args[ix.src[0].arg.slot]
     idx, valid = ix.src[1].get_idx(), ix.src[1].get_valid()
-    if valid.op is not Ops.CONST: idx = uop_given_valid(valid, idx)   # the address where its gate holds
     ups = [r for r in idx.toposort() if r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST]
     cols = arg.shape[-1]
     zero = {r: r.const_like(0) for r in ups}
@@ -150,6 +150,7 @@ class Builder:
     if core_conds:
       ifu = UOp(Ops.IF, src=(_and(core_conds), *((self.last,) if self.last is not None else ())))
       before, self.last = self.last, ifu
+    self.store_conds = set(conds)
     one_row = rr is None and arg.shape[0] > 1   # e.g. a KV-cache row: the tile's row 0 goes to its row in the buffer's tile
     off, ct, w, faces, nbytes = self._row_offset(arg, base, cr, conds) if one_row else self._tile_offset(arg, base, rr, cr, conds)
     v = st.src[1]
@@ -241,13 +242,53 @@ class Builder:
     if not isinstance(x, UOp): x = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=float(x)), imm(faces))
     return self.ins(TTOps.SFPU_ROW_SUM if op is Ops.ADD else TTOps.SFPU_ROW_MAX, u, x, imm(faces))
 
+  def scalars(self, x: UOp) -> UOp:
+    """x with each value it loads from a buffer (an INDEX with no in-tile range: the token id of a gather) read by the
+    data mover into a register (READ_SCALAR). Only BRISC has them, so they may appear in a load's address and gate."""
+    memo: dict[UOp, UOp] = {}
+    def go(u: UOp) -> UOp:
+      if u in memo: return memo[u]
+      if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM:
+        if _uses_upcast(u): raise NotImplementedError("a tile value in an address")
+        arg = self.args[u.src[0].arg.slot]
+        if arg.dtype not in (dtypes.i32, dtypes.u32): raise NotImplementedError(f"{arg.name}: a {arg.dtype} value in an address")
+        # its gate (the tile's edge) is dropped: the value is only used where that gate holds, and a DRAM read past a
+        # buffer's end faults nothing
+        i = go(u.src[1].get_idx())
+        out = self.ins(TTOps.READ_SCALAR, u, _elem_offset(arg, i))
+      elif not u.src or u.op is Ops.RANGE: out = u
+      else: out = u.replace(src=tuple(go(s) for s in u.src))
+      memo[u] = out
+      return out
+    return go(x)
+
+  def dram_read(self, ix: UOp, off: UOp, nbytes: int, slot_bytes: int | None = None, gate: UOp | None = None,
+                maybe_misaligned: bool = False) -> UOp:
+    """DRAM_TO_L1 of nbytes at byte offset `off` into a ring slot of slot_bytes (default nbytes), zeros where `gate` is
+    false. Tiles and half T(16) tiles are 64-byte aligned by construction; a single row may not be (`maybe_misaligned`,
+    unless its offset simplifies to a multiple of 64): it's read through the scratch area."""
+    off = self.scalars(off)
+    m = (off % 64).simplify() if maybe_misaligned and not _has_tt(off) else None
+    mis = maybe_misaligned and not (m is not None and m.op is Ops.CONST and m.arg == 0)
+    g = self.scalars(gate) if gate is not None else imm(1)
+    return self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes), g, imm(int(mis)), imm(slot_bytes or nbytes))
+
   def tile_load(self, ix: UOp, faces: int) -> UOp:
     arg, base, rr, cr, conds = self._tile(ix)
     no_r, no_c = self.tile_r is not None and rr is None, self.tile_c is not None and cr is None
     if no_r or no_c: return self.broadcast_load(ix, arg, base, rr, cr, faces)
-    off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr, conds)
-    if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
-    t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
+    # a gate on this load alone (not its tile's store): one value per tile, e.g. a gather's bounds check -> zeros
+    own = [c for c in conds if not _uses_upcast(c) and c not in self.store_conds]
+    gate = _and(own) if own else None
+    row0 = _given(conds, base // arg.shape[-1])
+    if rr is None and arg.shape[0] > 1 and ((r := (row0 % 8).simplify()).op is not Ops.CONST or r.arg != 0):
+      # one row of a buffer with other rows (a gathered table row): just its 16 values, at the slot's start
+      off, _, _, f, nbytes = self._row_offset(arg, base, cr, conds)
+      t = self.dram_read(ix, off, nbytes, faces * 128 * arg.dtype.itemsize, gate, maybe_misaligned=True)
+    else:
+      off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr, conds)
+      if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
+      t = self.dram_read(ix, off, nbytes, gate=gate)
     if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
     return self.ins(TTOps.SRCA_TO_DST, ix, self.ins(TTOps.UNPACK_SRCA, ix, t, imm(faces)), imm(faces))   # 16-bit / block: via SrcA
 
@@ -272,11 +313,11 @@ class Builder:
       off = ((((row0 // lay.rows) * tiles_c + col0 // 16) * lay.elems + (row0 % lay.rows) * 16) * arg.dtype.itemsize).simplify()
       # DRAM reads are 64-byte aligned: read the 64 bytes holding the row (a 16-bit row is 32), unpack from inside them
       inner = (off % 64).simplify()
-      t = self.ins(TTOps.DRAM_TO_L1, ix, (off - inner).simplify(), imm(64))
+      t = self.dram_read(ix, (off - inner).simplify(), 64)
       unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(16), inner)
     else:
       off, _, _, _, nbytes = self._tile_offset(arg, base, rr, None)
-      t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
+      t = self.dram_read(ix, off, nbytes)
       unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(128 * faces), imm(0))
     return self.ins(TTOps.SRCB_TO_DST, ix, unp, imm(int(bc)), imm(faces))
 
@@ -296,6 +337,12 @@ def _peel(body: UOp, loops: list[UOp]) -> tuple[UOp, UOp, UOp] | None:
   r1 = r.replace(src=(r.src[0].const_like(n - 1),))
   return r1, graph_rewrite(body.substitute({r: r1}), symbolic), graph_rewrite(body.substitute({r: r.const_like(n - 1)}), symbolic)
 
+def _has_tt(u: UOp) -> bool: return any(is_tt(x) for x in u.toposort())
+def _elem_offset(arg: Arg, i: UOp) -> UOp:
+  """The byte offset of element i of a tiled argument (row-major [rows, P] in T(r) tiles)."""
+  lay, cols, sz = arg.layout, arg.shape[-1], arg.dtype.itemsize
+  row, col = i // cols, i % cols
+  return ((row // lay.rows) * -(-cols // 16) + col // 16) * lay.elems * sz + ((row % lay.rows) * 16 + col % 16) * sz
 def _given(conds: list[UOp], x: UOp) -> UOp:
   """x simplified where every condition holds (tinygrad's uop_given_valid: a gated address where its gate is true)."""
   return uop_given_valid(_and(conds), x).simplify() if conds else x.simplify()
@@ -381,12 +428,18 @@ class Split:
     extent, so otherwise a scalar used after an IF (the next IF's condition, a later address, a `0 * 16` inside one)
     could be computed inside it, where a core that skips the IF never computes it and reads whatever its last kernel
     left in the register."""
-    x = rv_isel(x.substitute(self.subst[role]) if self.subst[role] else x, self.isel)
-    c = self.ctl[role]
+    x = rv_isel(x, self.isel)   # first: it stops at leaves, where the rebuild below adds AFTERs on control flow
+    c, subst = self.ctl[role], self.subst[role]
     memo: dict[UOp, tuple[UOp, bool]] = {}
-    def fix(u: UOp) -> tuple[UOp, bool]:   # (u rebuilt, has a leaf); by hand: no walking into a RANGE's bound or an IF
+    def fix(u: UOp) -> tuple[UOp, bool]:   # (u rebuilt, has a leaf); by hand: no walking into a RANGE's bound, an IF or
+                                           # an instruction (their sources are the program chain)
       if u not in memo:
-        if u.op in (Ops.SPECIAL, Ops.RANGE): memo[u] = (u.after(c) if c is not None else u, True)
+        if u.op in (Ops.SPECIAL, Ops.RANGE):
+          v = subst.get(u, u)   # the core's own RANGE
+          memo[u] = (v.after(c) if c is not None else v, True)
+        elif is_tt(u):   # a scalar an instruction made (READ_SCALAR): only on that instruction's core
+          if CORE[code(u)] != role: raise NotImplementedError(f"a scalar read on {CORE[code(u)]} used on {role}")
+          memo[u] = (self.new[u], True)
         elif u.op is Ops.PARAM: memo[u] = (u, True)
         elif not u.src: memo[u] = (u, False)
         else:
@@ -415,6 +468,9 @@ class Split:
       ops = tuple(self.operand(role, o) for o in operands(u))
       slot = self.ins(role, TTOps.RING_RESERVE, None, ring)
       put(slot); self.ins(role, TTOps.RING_PUSH, None, ring)
+    elif k is TTOps.READ_SCALAR:
+      ops = tuple(self.operand(role, o) for o in operands(u))
+      put()
     elif k in (TTOps.UNPACK, TTOps.UNPACK_SRCA, TTOps.UNPACK_SRCB):
       ops = tuple(self.operand(role, o) for o in operands(u))   # RING_WAIT for the tile
       if k is TTOps.UNPACK_SRCA: self.stall("trisc0", _S.UNPACK, _W.SRCA_CLR)
@@ -474,7 +530,7 @@ def split(worker: list[UOp], args: dict[int, Arg]) -> tuple[dict[Role, UOp], Spl
 def rv_isel(u: UOp, cache: dict[UOp, UOp]) -> UOp:
   """A scalar in ops RV32IM has: floor DIV / MOD -> TRUNCDIV / TRUNCMOD (corrected when the numerator may be negative),
   MAX and WHERE -> arithmetic on a compare, NEG -> 0 - x. Ranges, core ids and arguments are leaves."""
-  if u.op in (Ops.RANGE, Ops.SPECIAL, Ops.PARAM, Ops.CONST): return u
+  if u.op in (Ops.RANGE, Ops.SPECIAL, Ops.PARAM, Ops.CONST) or is_tt(u): return u   # an instruction: a scalar it made
   if (hit := cache.get(u)) is not None: return hit
   src = tuple(rv_isel(s, cache) for s in u.src)
   def alu(op: Ops, *s: UOp) -> UOp: return UOp(op, src=s)
@@ -517,12 +573,13 @@ def _has(ops: list[UOp], *codes: TTOps) -> bool: return any(is_tt(u) and code(u)
 
 def images(cores: dict[Role, list[UOp]], lay: alloc.Layout, params: dict[int, Param], tile_rows: int = 32) -> dict[str, bytes]:
   out: dict[str, bytes] = {}
-  def dma_clobbers(u: UOp) -> tuple[int, ...]: return noc.CALL_CLOBBERS if is_tt(u) and code(u) in noc.DMA else ()
+  def dma_clobbers(u: UOp) -> tuple[int, ...]: return noc.CALL_CLOBBERS if is_tt(u) and code(u) in noc.CALLS else ()
   for role, niu in (("brisc", 0), ("ncrisc", 1)):
     if not (ops := cores.get(role)): continue
-    has_noc = _has(ops, *noc.DMA)
+    has_noc = _has(ops, *noc.CALLS)
     def low(a, u, n=niu, role=role):
       if is_tt(u) and code(u) in noc.DMA: noc.emit_dma(a, u, lay, params, n)
+      elif is_tt(u) and code(u) is TTOps.READ_SCALAR: noc.emit_read_scalar(a, u, lay, params, n)
       else: raise NotImplementedError(f"{role} cannot emit {u.op}")
     out[role] = _pinned(lambda ops=ops, role=role, niu=niu, has_noc=has_noc, low=low, **kw:
       rv.emit_role(ops, lay, low, prologue=(lambda a, n=niu: noc.emit_noc_init(a, n)) if has_noc else None,

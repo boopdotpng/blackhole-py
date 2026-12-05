@@ -72,10 +72,13 @@ def row_range(k: UOp, col: UOp | None, pitch: int | None = None) -> UOp | None:
   output's row pitch (every other range of the output inside one row or stepping whole rows)."""
   if col is None: return None
   stores = [st.src[0].src[1] for st in k.toposort() if st.op is Ops.STORE]
+  # a range indexing a value an address is made from (a gather's tokens[t]): each of its rows comes from elsewhere, so it
+  # can't run down a tile
+  through = {r for ld in loads(k) for inner in ld.src[1].toposort() if inner.op is Ops.INDEX for r in inner.toposort() if r.op is Ops.RANGE}
   def at(ixs, stride: int) -> UOp | None:
     for ix in ixs:
       if (a := affine(ix)) is not None and (r := next((r for r, s in a.items() if r is not None and r.op is Ops.RANGE
-                                                       and r is not col and s == stride), None)) is not None: return r
+                                                       and r is not col and r not in through and s == stride), None)) is not None: return r
     return None
   if pitch is not None: return at(stores, pitch)
   reds = [u for u in k.toposort() if u.op is Ops.REDUCE and col in u.src[1:]]
@@ -84,7 +87,8 @@ def row_range(k: UOp, col: UOp | None, pitch: int | None = None) -> UOp | None:
   if a is None or col not in a: return None
   def ext(v: UOp) -> int: return size(v) if v.op is Ops.RANGE and size(v) is not None else int(v.vmax) + 1
   def fits(p: int) -> bool: return all(v is None or s % p == 0 or s * ext(v) <= p for v, s in a.items() if s != 0)
-  cands = [r for r, s in a.items() if r is not None and r.op is Ops.RANGE and r is not col and s > 0 and size(r) and fits(s)]
+  cands = [r for r, s in a.items() if r is not None and r.op is Ops.RANGE and r is not col and r not in through and s > 0
+           and size(r) and fits(s)]
   return max(cands, key=lambda r: (size(r), -a[r])) if cands else None
 
 def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -> UOp:

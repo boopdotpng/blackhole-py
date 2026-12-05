@@ -6,7 +6,7 @@ from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from . import isa
 from .alloc import Layout
-from .ttops import TTOps, Ring, Role, code, is_dst_reg, is_tt, operands, ring_of
+from .ttops import SCALAR_TT, TTOps, Ring, Role, code, is_dst_reg, is_tt, operands, ring_of
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
@@ -40,13 +40,14 @@ def base(u: UOp) -> Scalar:
   if u.op is not Ops.CONST: return u
   return u.arg if isinstance(u.arg, float) else int(u.arg)   # a float: an SFPU immediate (maybe infinite), never a register
 
-def defines(u: UOp) -> bool: return u.op in SCALAR_OPS or u.op in (Ops.SPECIAL, Ops.PARAM, Ops.RANGE)
+def is_scalar_tt(u: UOp) -> bool: return is_tt(u) and code(u) in SCALAR_TT
+def defines(u: UOp) -> bool: return u.op in SCALAR_OPS or u.op in (Ops.SPECIAL, Ops.PARAM, Ops.RANGE) or is_scalar_tt(u)
 
 def scalar_uses(u: UOp) -> list[UOp]:
   """The scalar registers u reads."""
   if u.op in SCALAR_OPS: srcs: tuple[UOp, ...] = u.src
   elif u.op in (Ops.RANGE, Ops.IF): srcs = u.src[:1]
-  elif is_tt(u): srcs = tuple(o for o in operands(u) if not is_tt(o) and not is_dst_reg(o))
+  elif is_tt(u): srcs = tuple(o for o in operands(u) if (not is_tt(o) or is_scalar_tt(o)) and not is_dst_reg(o))
   else: srcs = ()
   return [v for s in srcs if isinstance(v := base(s), UOp)]
 

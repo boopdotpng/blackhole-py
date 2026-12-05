@@ -13,7 +13,7 @@ from tinygrad.uop.ops import Ops   # noqa: E402
 from tinybh.compiler import lower, place, tile, uir   # noqa: E402
 from tinybh.layout import T   # noqa: E402
 
-F32, BF16 = tdt.float32, tdt.bfloat16
+F32, BF16, I32 = tdt.float32, tdt.bfloat16, tdt.int32
 # name: (program on input Tensors, input shapes and dtypes)
 PROGRAMS = {
   "add":        (lambda a, b: a + b, [((20, 300), F32)] * 2),
@@ -33,6 +33,7 @@ PROGRAMS = {
   "max_last":   (lambda a: a.max(-1), [((20, 300), F32)]),
   "max_neg":    (lambda a: a.max(-1), [((20, 300), F32)]),   # all negative (DATA): the pad columns (0) must not win
   "sum_exp":    (lambda a: a.exp().sum(-1), [((20, 300), F32)]),    # nor count (exp(0) = 1)
+  "max_edge":   (lambda a: a.max(-1), [((20, 17), F32)]),   # every row's max in its one-column edge tile: exact, not via SrcB
   "softmax_sum": (lambda a, m: (a - m).exp().sum(-1, keepdim=True), [((20, 300), F32), ((20, 1), F32)]),
   "mean_keep":  (lambda a: a.mean(-1, keepdim=True), [((20, 300), F32)]),
   "sum_first":  (lambda a: a.sum(0), [((20, 300), F32)]),
@@ -48,6 +49,8 @@ PROGRAMS = {
   "ones_bool":  (lambda a: Tensor.ones(*a.shape, dtype=tdt.bool, device="CPU").contiguous(), [((20, 300), F32)]),   # prefill's mask fill
   "row_write":  (lambda c, x: (c[5:6].assign(x * 2), c)[1], [((20, 64), F32), ((1, 64), F32)]),   # a KV-cache row
   "row_bf16":   (lambda c, x: (c[13:14].assign((x * 2).cast(BF16)), c)[1], [((20, 64), BF16), ((1, 64), F32)]),
+  "gather":     (lambda t, i: t[i], [((100, 64), F32), ((6,), I32)]),    # an embedding lookup (llama's tok[tokens])
+  "gather_bf16": (lambda t, i: t[i].float(), [((100, 64), BF16), ((6,), I32)]),
   "transpose":  (lambda a: a.T.contiguous(), [((20, 300), F32)]),
   "matmul":     (lambda a, b: a @ b, [((20, 64), F32), ((64, 48), F32)]),
 }
@@ -57,10 +60,12 @@ REFUSED: dict[str, tuple[str | None, ...]] = {
   "transpose": ("a transposed operand",),
   "matmul":    ("contractions (matmul) aren't tiled yet",),
 }
-DATA = {"max_neg": lambda d: -np.abs(d) - 1}   # the inputs, from standard normal ones
-# inputs given a layout (their own shape, T(8)) rather than placed, as weights and caches are: the row writes then store
-# into a 20-row buffer
-GIVEN = {"row_write": (0,), "row_bf16": (0,)}
+IDS = lambda d: np.array([3, 97, 0, -1, 50, 150], np.float32)   # noqa: E731  (-1 wraps to 99; 150 is out of range: zeros)
+DATA = {"max_neg": lambda d: -np.abs(d) - 1,   # the inputs, from standard normal ones; a tuple: one function per input
+        "gather": (None, IDS), "gather_bf16": (None, IDS), "max_edge": lambda d: d + 10 * (np.arange(d.shape[-1]) == d.shape[-1] - 1)}
+# inputs given a layout (their own shape, in T(rows) tiles) rather than placed, as weights and caches are: the row
+# writes then store into a 20-row buffer, the gathers read rows of a table in T(16) tiles like llama's tok
+GIVEN = {"row_write": {0: 8}, "row_bf16": {0: 8}, "gather": {0: 16}, "gather_bf16": {0: 16}}   # input -> tile rows
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
 TOL = {"to_bf16": 1e-2, "rope_bf16": 1e-2, "row_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
        "softmax": 2e-3, "rmsnorm": 2e-3}
@@ -68,7 +73,9 @@ NUM_CORES = 138
 
 def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
   rng = np.random.default_rng(seed)
-  data = [DATA.get(name, lambda d: d)(rng.standard_normal(s)).astype(np.float32) for s, _ in PROGRAMS[name][1]]
+  fns = DATA.get(name, lambda d: d)
+  fns = fns if isinstance(fns, tuple) else (fns,) * len(PROGRAMS[name][1])
+  data = [(f or (lambda d: d))(rng.standard_normal(s)).astype(np.float32) for f, (s, _) in zip(fns, PROGRAMS[name][1])]
   return data, [Tensor(d, device="CPU").cast(dt).contiguous().realize() for d, (_, dt) in zip(data, PROGRAMS[name][1])]
 
 def kernels(name: str):
@@ -77,7 +84,7 @@ def kernels(name: str):
   return uir.tinygrad_calls(fn(*ts).contiguous()), ts
 
 def placed(name: str, calls, ts) -> place.Placement:
-  return place.assign(calls, {ts[i].uop.buf_uop: place.place_of(PROGRAMS[name][1][i][0], T(8)) for i in GIVEN.get(name, ())})
+  return place.assign(calls, {ts[i].uop.buf_uop: place.place_of(PROGRAMS[name][1][i][0], T(r)) for i, r in GIVEN.get(name, {}).items()})
 
 def lower_kernel(k, call_args, pl: place.Placement):
   """A kernel of a schedule placed by place.assign: its arguments in their layouts, and the lowered program."""

@@ -46,7 +46,10 @@ class Param:
 
 class TTOps(FastEnum):
   # NoC DMA: BRISC reads on NoC 0, NCRISC writes on NoC 1
-  DRAM_TO_L1 = auto()     # (offset, nbytes[, slot]) -> the tile in an L1 ring slot
+  DRAM_TO_L1 = auto()     # (offset, nbytes, gate, misaligned, slot bytes[, slot]) -> the tile in an L1 ring slot. gate: a
+                          # scalar, zeros instead where it's 0 (a gated load); misaligned: the offset may not be 64-byte
+                          # aligned (read through the scratch area and copied into the slot)
+  READ_SCALAR = auto()    # (offset) -> the 32-bit value at that byte offset of src0's argument, in a BRISC register
   L1_TO_DRAM = auto()     # (tile in L1, offset, nbytes); after the split the tile is the RING_WAIT slot
   # rings: L1 circular buffers between two cores, added by the split
   RING = auto()           # (addr, ctrl, unit, depth): a ring and where it is (alloc.Rings); no code
@@ -91,7 +94,8 @@ TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *
 FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
 MATH = (*FPU_MOVES, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX)
 
-CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
+SCALAR_TT = (TTOps.READ_SCALAR,)   # instructions whose value is a scalar register (on their core)
+CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.READ_SCALAR: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
                            TTOps.UNPACK_SRCA: "trisc0", TTOps.UNPACK_SRCB: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
 
 class Ring(NamedTuple):

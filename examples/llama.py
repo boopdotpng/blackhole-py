@@ -7,6 +7,8 @@ No card and no weights: the tensors are empty, only the graph matters.
   python examples/llama.py --layouts   ... and the layout place.assign gives each buffer, with the row pitch each
                                        kernel's access asks for and the ones that don't fit
   python examples/llama.py --lower     ... and whether each kernel lowers (no card), or what refuses it
+  python examples/llama.py --card      ... and each kernel that lowers run on card 0 against tinygrad on the CPU (--tok:
+                                       also the ones reading the 525 MB token table)
   python examples/llama.py --tile      ... and each elementwise / reduction kernel tiled for TT (tile.tile), run on the
                                        CPU against the untiled kernel"""
 import sys
@@ -154,6 +156,47 @@ def check_tiling(mode: str, num_cores: int = 138) -> list[str]:
     lines.append(f"  {i:2d} {'ok  ' if err < 1e-3 else 'FAIL'} max |diff| {err:.2e}  {describe(k)}")
   return lines
 
+def check_card(mode: str, num_cores: int = 138, skip_big: bool = True) -> list[str]:
+  """Every kernel that lowers, run on card 0 against tinygrad on the CPU: random contents in every buffer it touches
+  (placed as place.assign lays them out), then every buffer compared. `skip_big`: leave out kernels reading the 525 MB
+  token table (the gather is checked in test_tinygrad)."""
+  import numpy as np
+  import tinybh as bh
+  from types import SimpleNamespace
+  from tinybh.compiler import Program, lower
+  from tinybh.device import launch
+  cs, pl, names = placement(mode)
+  rng = np.random.default_rng(0)
+  lines = []
+  for i, (k, args) in enumerate(cs):
+    params = sorted({u.arg.slot: u for u in k.toposort() if u.op is Ops.PARAM}.items())
+    if skip_big and any(names[args[s].buf_uop] == "tok" for s, _ in params):
+      lines.append(f"  {i:2d} skipped: reads tok"); continue
+    try:
+      a = place.kernel_args(k, args, pl)
+      imgs, lay, cores, prm = lower.lower(tile.tile(k, num_cores, place.out_pitch(k, args, pl)), a)
+    except NotImplementedError as e:
+      lines.append(f"  {i:2d} refused: {str(e).splitlines()[0][:100]}"); continue
+    data = []
+    for s, p in params:
+      n = p.src[0].arg if p.src[0].op is Ops.CONST else 1
+      d = rng.integers(0, 100, n) if dtypes.is_int(p.dtype) else rng.standard_normal(n) if p.dtype != dtypes.bool else rng.integers(0, 2, n)
+      data.append(d.astype(np.float32))
+    want = run_cpu(k, [Tensor(d.astype(np.int32) if dtypes.is_int(p.dtype) else d, device="CPU").cast(p.dtype).contiguous().realize()
+                       for d, (_, p) in zip(data, params)])
+    bound = {}
+    for d, x in zip(data, a):
+      full = np.zeros(int(np.prod(x.shape)), np.float32); full[:len(d)] = d
+      bound[x.name] = bh.array(full.reshape(x.shape), x.dtype, layout=x.layout)
+    launch(Program(SimpleNamespace(name=f"{mode}_{i}", grid=None, args=a), imgs, lay, cores, prm), bound).wait()
+    errs = []
+    for x, w in zip(a, want):
+      got = bound[x.name].numpy().reshape(-1)[:w.size].astype(np.float64)
+      w = w.reshape(-1).astype(np.float64)
+      errs.append(np.abs(got - w).max() / max(1e-6, np.abs(w).max()))
+    lines.append(f"  {i:2d} {'ok  ' if max(errs) < 2e-2 else 'FAIL'} max rel err {max(errs):.1e}  {describe(k)}")
+  return lines
+
 if __name__ == "__main__":
   for mode in [m for m in ("decode", "prefill") if m in sys.argv] or ["decode", "prefill"]:
     ks = kernels(mode)
@@ -161,6 +204,7 @@ if __name__ == "__main__":
     for i, k in enumerate(ks): print(f"  {i:2d} {describe(k)}")
     if "--layouts" in sys.argv: print("\n".join(layout_report(mode)))
     if "--lower" in sys.argv: print("\n".join(lower_report(mode)))
+    if "--card" in sys.argv: print("\n".join(check_card(mode, skip_big="--tok" not in sys.argv)))
     if "--tile" in sys.argv: print("\n".join(check_tiling(mode)))
     if "-v" in sys.argv:
       for i, k in enumerate(ks): print(f"\n── {mode} kernel {i}\n" + render_uir(k, color=False))
