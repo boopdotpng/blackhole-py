@@ -6,16 +6,17 @@ from tinygrad.uop.ops import UOp
 from . import isa, sfpu_lat
 from .alloc import Layout
 from .rv import RvAsm, T0, T1, ZERO
-from .ttops import SFPU_BINARY, SFPU_UNARY, TTOps, code, dst_base, dst_of, is_tt, last_reads, operands, src0, value
+from .ttops import SFPU_ACC, SFPU_BINARY, SFPU_UNARY, TTOps, code, dst_base, dst_of, is_tt, last_reads, operands, src0, value
 
 L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
 L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2 = (
   isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1, isa.LReg.CONFIG2,
 )
 
-FUSABLE_SFPU = (TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)   # contiguous runs fuse into one 32-lane loop
+FUSABLE_SFPU = (TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC)   # contiguous runs fuse into one 32-lane loop
+_BINARY_OF = {TTOps.SFPU_ACC_ADD: TTOps.SFPU_ADD, TTOps.SFPU_ACC_MAX: TTOps.SFPU_MAX}
 
-def faces(u: UOp) -> int: return dst_of(u).shape[0] // 128
+def faces(u: UOp) -> int: return dst_of(operands(u)[0] if code(u) in SFPU_ACC else u).shape[0] // 128
 
 class _D(NamedTuple):
   """A Dst register as the LReg cache sees it: values are named by their first face."""
@@ -350,7 +351,9 @@ class SfpuEmitter:
       return free[0]
 
     for u in run:
-      k, o, dst = code(u), operands(u), _dst(u)
+      k, o = code(u), operands(u)
+      dst = _dst(o[0]) if k in SFPU_ACC else _dst(u)   # an accumulation writes its accumulator's register
+      k = _BINARY_OF.get(k, k)
       if k is TTOps.SFPU_FILL:
         rd = ensure_reg(dst, load=False)
         _li_f32(w, rd, value(src0(u)))
@@ -428,3 +431,33 @@ class SfpuEmitter:
 
     flush_all()
     _emit_footprint_loop(a, w, n_faces, start_tmpl=2 if self.exp_cfg_ready else 0, rows=self.rows, known=self._known())
+
+  def emit_row_reduce(self, a: RvAsm, u: UOp):
+    """SFPU_ROW_SUM / SFPU_ROW_MAX: n 8x16 faces -> one face holding each row's sum (or max) over all n*16 columns, in
+    every column. SFPLOAD at row g (+2) takes the even (odd) columns of rows g..g+3 as 4 rows x 8 lanes. In place is
+    safe: rows g, g + 2 of the first face are stored only after they were read."""
+    _clobber(self._known())
+    self._consume(u)
+    o = operands(u)
+    n, srow, drow = int(value(o[1])), dst_base(o[0]) * 8, dst_base(u) * 8
+    def combine(d: int, r: int, out: list[int]):
+      if code(u) is TTOps.SFPU_ROW_SUM: out.append(int(isa.SFPADD(a=L_ONE, b=d, c=r, dest=d)))
+      else: out.append(int(isa.SFPSWAP(src=d, dest=r, mode=1)))
+    def ld(r: int, row: int) -> int: return int(isa.SFPLOAD(lreg=r, format=isa.SfpuFormat.FP32, addr=row))
+    w: list[int] = []
+    for g in (0, 4):
+      w += [ld(L0, srow + g), ld(L1, srow + g + 2)]
+      for f in range(1, n):
+        w.append(ld(L2, srow + 8 * f + g)); combine(L0, L2, w)
+        w.append(ld(L3, srow + 8 * f + g + 2)); combine(L1, L3, w)
+      combine(L0, L1, w)
+      for shift in (4, 2, 1):   # across the 8 lanes of each row
+        w.append(int(isa.SFPSHFT2(src=L0, dest=L1, mode=3)))
+        for _ in range(1, shift): w.append(int(isa.SFPSHFT2(src=L1, dest=L1, mode=3)))
+        combine(L0, L1, w)
+      w += [int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + g)),
+            int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + g + 2))]
+    a.tt(isa.SETRWC(mask=0xF))
+    for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    self.dead.discard(_dst(u).name)

@@ -43,4 +43,18 @@ class TestCard(unittest.TestCase):
     want = np.sqrt(a * a + 1) * a + np.exp(-a) + np.maximum(1 / np.sqrt(a * a + 2), a)
     self.assertTrue(ops._check("unary [16,64]", o.numpy(), want, 1e-4))
 
+  def test_row_sums(self):
+    """A Dst accumulator over each row's 19 tiles (bf16 via SrcA, pad columns zero), then an in-tile row sum."""
+    a = np.random.default_rng(4).standard_normal((20, 300)).astype(np.float32)
+    x, o = bh.array(a, dtypes.bf16), bh.zeros((20, 16), dtypes.fp32)
+    kernels.row_sums(x, o).wait()
+    want = np.repeat(x.numpy().astype(np.float64).sum(1, keepdims=True), 16, 1)
+    self.assertTrue(ops._check("row_sums [20,300] -> [20,16]", o.numpy(), want, 1e-5))
+
+  def test_row_maxes(self):
+    a = np.random.default_rng(5).standard_normal((20, 256)).astype(np.float32) - 3   # all negative: max isn't 0 by accident
+    x, o = bh.array(a, dtypes.fp32), bh.zeros((20, 16), dtypes.fp32)
+    kernels.row_maxes(x, o).wait()
+    self.assertTrue(ops._check("row_maxes [20,256] -> [20,16]", o.numpy(), np.repeat(a.max(1, keepdims=True), 16, 1), 0))
+
 if __name__ == "__main__": unittest.main()

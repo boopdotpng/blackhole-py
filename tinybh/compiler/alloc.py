@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from ..dtype import DType
-from .ttops import MATH, TO_DST, Ring, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, ring, src0, tt, value
+from .ttops import MATH, SFPU_ROW, TO_DST, Ring, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, ring, src0, tt, value
 
 @dataclass
 class Layout:
@@ -46,7 +46,7 @@ def alloc_dst(worker: list[UOp]) -> UOp:
   base: dict[UOp, int] = {}
   active: list[tuple[int, int, int]] = []   # (last position, first face, end face)
   for v in sorted(first, key=lambda v: (first[v], last[v])):
-    n = int(value(operands(v)[-1]))   # faces: the last operand of every Dst-making instruction
+    n = 1 if code(v) in SFPU_ROW else int(value(operands(v)[-1]))   # faces: a row reduction's one, else the last operand
     active = [x for x in active if x[0] > first[v]]
     def fits(b: int) -> bool: return b + n <= 64 and all(not (b < e and s < b + n) for _, s, e in active)
     b = next((b for b in range(0, 65 - n, 2 if n % 2 == 0 else 1) if fits(b)), None)
@@ -61,7 +61,7 @@ def alloc_dst(worker: list[UOp]) -> UOp:
       new[u] = u.replace(src=tuple(new.get(s, s) for s in u.src))
       continue
     ops = [new.get(o, o) for o in operands(u)]
-    if code(u) in TO_DST: ops.append(dst_reg(base[u], int(value(operands(u)[-1]))))
+    if code(u) in TO_DST: ops.append(dst_reg(base[u], 1 if code(u) in SFPU_ROW else int(value(operands(u)[-1]))))
     if code(u) in MATH and code(u) is not TTOps.SRCA_TO_DST and code(u) is not TTOps.SFPU_FILL:
       ops.append(imm(sum(1 << i for i, o in enumerate(operands(u)) if last.get(o) == p)))
     new[u] = tt(code(u), src0(u), *ops, after=tuple(new[a] for a in after(u)))

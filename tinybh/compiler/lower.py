@@ -28,7 +28,7 @@ from tinygrad.uop.ops import AxisType, Ops, UOp
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
-from .ttops import CORE, MATH, ROLES, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
+from .ttops import CORE, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
@@ -147,6 +147,7 @@ class Builder:
       if x.op is Ops.MUL and x.src[1].op is Ops.CONST and abs(x.src[1].arg - _LOG2E) < 1e-12: src = self.value(x.src[0], faces, memo)
       else: src = self.ins(TTOps.SFPU_MUL, x * math.log(2), self.value(x, faces, memo), imm(math.log(2)), imm(faces))
       out = self.ins(TTOps.SFPU_EXP, u, src, imm(faces))
+    elif u.op is Ops.REDUCE: out = self.reduce(u, faces, memo)
     elif u.op in (Ops.RECIP, Ops.SQRT, Ops.NEG):
       if u.op is Ops.RECIP and u.src[0].op is Ops.SQRT: op, x = TTOps.SFPU_RSQRT, u.src[0].src[0]
       else: op, x = {Ops.RECIP: TTOps.SFPU_RECIP, Ops.SQRT: TTOps.SFPU_SQRT, Ops.NEG: TTOps.SFPU_NEG}[u.op], u.src[0]
@@ -154,6 +155,29 @@ class Builder:
     else: raise NotImplementedError(f"tile value {u.op}")
     memo[u] = out
     return out
+
+  def reduce(self, u: UOp, faces: int, memo: dict) -> UOp:
+    """REDUCE over loop ranges and the in-tile column range: an accumulator in Dst (the identity, then acc += v in each
+    iteration, in acc's own register), then one row reduction (each row's result in every column)."""
+    op = u.arg if not isinstance(u.arg, tuple) else u.arg[0]
+    if op not in (Ops.ADD, Ops.MAX): raise NotImplementedError(f"REDUCE {op}")
+    loops = sorted((r for r in u.src[1:] if r.arg[0] is not AxisType.UPCAST), key=lambda r: r.arg[1])
+    cols = [r for r in u.src[1:] if r.arg[0] is AxisType.UPCAST]
+    if len(cols) > 1: raise NotImplementedError("a REDUCE over more than the columns of a tile")
+    if loops:
+      acc = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=0.0 if op is Ops.ADD else -math.inf), imm(faces))
+      smap: dict[UOp, UOp] = {}
+      for r in loops:
+        smap[r] = self.last = r.replace(src=(r.src[0].substitute(smap).after(self.last),))
+      v = self.value(u.src[0].substitute(smap), faces, memo)
+      self.ins(TTOps.SFPU_ACC_ADD if op is Ops.ADD else TTOps.SFPU_ACC_MAX, u, acc, v if isinstance(v, UOp) else imm(v), imm(faces))
+      for rw in reversed(list(smap.values())): self.last = UOp(Ops.END, src=(self.last, rw))
+      x: UOp | float = acc
+    else: x = self.value(u.src[0], faces, memo)
+    if not cols: return x
+    if faces != 1: raise NotImplementedError(f"a row reduction of {faces} faces combined with them (no expand yet)")
+    if not isinstance(x, UOp): x = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=float(x)), imm(faces))
+    return self.ins(TTOps.SFPU_ROW_SUM if op is Ops.ADD else TTOps.SFPU_ROW_MAX, u, x, imm(faces))
 
   def tile_load(self, ix: UOp, faces: int) -> UOp:
     arg, base, rr, cr, _ = self._tile(ix)
@@ -374,13 +398,16 @@ def images(cores: dict[Role, list[UOp]], lay: alloc.Layout, params: dict[int, Pa
     def t1(**kw):
       fpu = tensix.FpuEmitter(lay)
       ve = sfpu.SfpuEmitter(lay, tile_rows, fpu.st)
+      def op1(a, u):
+        if is_tt(u) and code(u) in SFPU_ROW: fpu.emit_prologue(a); ve.emit_row_reduce(a, u)
+        else: fpu.emit(a, u)
       def seq(a, s, i) -> int:   # contiguous SFPU instructions on the same number of faces fuse into one 32-lane loop
         if not (is_tt(s[i]) and code(s[i]) in sfpu.FUSABLE_SFPU): return 0
         n, j = sfpu.faces(s[i]), i + 1
         while j < len(s) and is_tt(s[j]) and code(s[j]) in sfpu.FUSABLE_SFPU and sfpu.faces(s[j]) == n: j += 1
         fpu.emit_prologue(a); ve.emit_run(a, s[i:j])
         return j - i
-      return rv.emit_role(ops1, lay, fpu.emit, lower_seq=seq, mmio_base=fw.INSTRN_BUF, role="trisc1", flow=fpu,
+      return rv.emit_role(ops1, lay, op1, lower_seq=seq, mmio_base=fw.INSTRN_BUF, role="trisc1", flow=fpu,
                           prologue=ve.init_exp if _has(ops1, TTOps.SFPU_EXP) else None, **kw)
     out["trisc1"] = _pinned(t1)
   if ops2 := cores.get("trisc2"):

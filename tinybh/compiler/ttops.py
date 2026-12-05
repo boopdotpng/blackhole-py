@@ -62,6 +62,8 @@ class TTOps(FastEnum):
   SFPU_FILL = auto()      # (faces, d) -> Dst register d filled with src0's constant
   SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces, d, last)
   SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces, d, last)
+  SFPU_ACC_ADD = auto(); SFPU_ACC_MAX = auto()   # (acc, Dst or CONST, faces, last): acc += v in acc's own register (a reduction loop)
+  SFPU_ROW_SUM = auto(); SFPU_ROW_MAX = auto()   # (Dst, faces, d, last) -> one face: each row's sum / max over all its columns, in every column
   # TRISC2: pack Dst -> L1
   PACK = auto()           # (Dst, faces, edge mask or -1, nbytes[, slot]) -> the tile in an L1 ring slot
   # a value another TRISC made (in Dst: its register d; or SrcA): no code, src0 is the producer's src0 (added by the split)
@@ -74,8 +76,10 @@ class TTOps(FastEnum):
 
 SFPU_BINARY = (TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
 SFPU_UNARY = (TTOps.SFPU_NEG, TTOps.SFPU_EXP, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
-TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)   # make a value in Dst
-MATH = (TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)
+SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX)
+SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX)
+TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW)   # make a value in Dst
+MATH = (TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW)
 
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
                            TTOps.UNPACK_SRCA: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
