@@ -11,6 +11,7 @@ sys.argv = sys.argv[:1]
 from tinygrad import Tensor, dtypes as tdt   # noqa: E402
 from tinygrad.uop.ops import Ops   # noqa: E402
 from tinybh.compiler import lower, place, tile, uir   # noqa: E402
+from tinybh.layout import T   # noqa: E402
 
 F32, BF16 = tdt.float32, tdt.bfloat16
 # name: (program on input Tensors, input shapes and dtypes)
@@ -43,6 +44,10 @@ PROGRAMS = {
                  [((8, 4, 64), F32), ((8, 1, 32), F32), ((8, 1, 32), F32)]),
   "rope_bf16":  (lambda x, c, s: (x[..., :32] * c - x[..., 32:] * s).cat(x[..., :32] * s + x[..., 32:] * c, dim=-1).cast(BF16),
                  [((8, 4, 64), F32), ((8, 1, 32), F32), ((8, 1, 32), F32)]),
+  "mask":       (lambda a, b: (a > 0).contiguous().where(b, -1.0), [((20, 300), F32)] * 2),   # a bool buffer between kernels
+  "ones_bool":  (lambda a: Tensor.ones(*a.shape, dtype=tdt.bool, device="CPU").contiguous(), [((20, 300), F32)]),   # prefill's mask fill
+  "row_write":  (lambda c, x: (c[5:6].assign(x * 2), c)[1], [((20, 64), F32), ((1, 64), F32)]),   # a KV-cache row
+  "row_bf16":   (lambda c, x: (c[13:14].assign((x * 2).cast(BF16)), c)[1], [((20, 64), BF16), ((1, 64), F32)]),
   "transpose":  (lambda a: a.T.contiguous(), [((20, 300), F32)]),
   "matmul":     (lambda a, b: a @ b, [((20, 64), F32), ((64, 48), F32)]),
 }
@@ -53,8 +58,11 @@ REFUSED: dict[str, tuple[str | None, ...]] = {
   "matmul":    ("contractions (matmul) aren't tiled yet",),
 }
 DATA = {"max_neg": lambda d: -np.abs(d) - 1}   # the inputs, from standard normal ones
+# inputs given a layout (their own shape, T(8)) rather than placed, as weights and caches are: the row writes then store
+# into a 20-row buffer
+GIVEN = {"row_write": (0,), "row_bf16": (0,)}
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
-TOL = {"to_bf16": 1e-2, "rope_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
+TOL = {"to_bf16": 1e-2, "rope_bf16": 1e-2, "row_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
        "softmax": 2e-3, "rmsnorm": 2e-3}
 NUM_CORES = 138
 
@@ -68,6 +76,9 @@ def kernels(name: str):
   _, ts = inputs(name)
   return uir.tinygrad_calls(fn(*ts).contiguous()), ts
 
+def placed(name: str, calls, ts) -> place.Placement:
+  return place.assign(calls, {ts[i].uop.buf_uop: place.place_of(PROGRAMS[name][1][i][0], T(8)) for i in GIVEN.get(name, ())})
+
 def lower_kernel(k, call_args, pl: place.Placement):
   """A kernel of a schedule placed by place.assign: its arguments in their layouts, and the lowered program."""
   args = place.kernel_args(k, call_args, pl)
@@ -78,10 +89,10 @@ class TestCompile(unittest.TestCase):
   def test_programs(self):
     for name in PROGRAMS:
       with self.subTest(name):
-        calls, _ = kernels(name)
+        calls, ts = kernels(name)
         want = REFUSED.get(name, (None,) * len(calls))
         self.assertEqual(len(calls), len(want), f"{name}: {len(calls)} kernels")
-        pl = place.assign(calls)
+        pl = placed(name, calls, ts)
         for i, ((k, ca), why) in enumerate(zip(calls, want)):
           try:
             lower_kernel(k, ca, pl)
@@ -104,7 +115,7 @@ class TestCard(unittest.TestCase):
     src_of = {t.uop.buf_uop: d for t, d in zip(ts, data)}
     bufs: dict = {}   # buffer identity -> (its device array, shape, layout)
     calls = uir.tinygrad_calls(fn(*ts).contiguous())   # the result as its consumer would see it, not a view
-    pl = place.assign(calls)
+    pl = placed(name, calls, ts)
     for i, (k, call_args) in enumerate(calls):
       args, (imgs, lay, cores, params) = lower_kernel(k, call_args, pl)
       prog = Program(SimpleNamespace(name=f"{name}_{i}", grid=None, args=args), imgs, lay, cores, params)

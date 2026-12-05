@@ -42,6 +42,9 @@ _LOG2E = 1.4426950408889634
 _SFPU = {Ops.ADD: TTOps.SFPU_ADD, Ops.SUB: TTOps.SFPU_SUB, Ops.MUL: TTOps.SFPU_MUL, Ops.MAX: TTOps.SFPU_MAX}
 
 def storage(d) -> DType:
+  """The format a tinygrad dtype is stored in. A bool is a bf16 1.0 / 0.0: the form a compare makes in Dst
+  (SFPU_LT) and a select tests (SFPU_WHERE: != 0), so a bool tile needs no conversion either way."""
+  if d == tdt.bool: return dtypes.bf16
   if isinstance(d, BlockDType): return {"bfp8_b": dtypes.bfp8, "bfp4_b": dtypes.bfp4}[d.name]
   if d not in FROM_TG: raise NotImplementedError(f"a {d} buffer (no storage format for it yet)")
   return FROM_TG[d]
@@ -128,15 +131,27 @@ class Builder:
     off = ((rt * tiles_c + ct) * tb + (row0 % th) * 16 * arg.dtype.itemsize).simplify()
     return off, ct, w, 1, 8 * 16 * arg.dtype.itemsize
 
+  def _row_offset(self, arg: Arg, base: UOp, cr: UOp | None, conds=()) -> tuple[UOp, UOp, int, int, int]:
+    """(byte offset, column tile index, tiles across, faces, bytes) of one row of 16 values starting at `base`, at any
+    row of its tile: a store writes just those bytes, from the packed tile's first row. L1 -> DRAM writes need only the
+    two addresses congruent mod 16 (NoC/Alignment.md), and a tile row is 16 values."""
+    lay, cols = arg.layout, arg.shape[-1]
+    if arg.dtype in (dtypes.bfp8, dtypes.bfp4): raise NotImplementedError(f"{arg.name}: one row of a block-format tile")
+    if cr is not None and cr.src[0].arg != 16: raise NotImplementedError(f"{arg.name}: one row of {cr.src[0].arg // 16} column tiles")
+    row0, col0 = _given(conds, base // cols), _given(conds, base % cols)
+    if (c := (col0 % 16).simplify()).op is not Ops.CONST or c.arg != 0: raise NotImplementedError(f"{arg.name}: a row not on a tile column ({col0})")
+    rt, ct = (row0 // lay.rows).simplify(), (col0 // 16).simplify()
+    off = ((rt * -(-cols // 16) + ct) * lay.elems * arg.dtype.itemsize + (row0 % lay.rows) * 16 * arg.dtype.itemsize).simplify()
+    return off, ct, 1, 1, 16 * arg.dtype.itemsize
+
   def tile_store(self, st: UOp):
     arg, base, rr, cr, conds = self._tile(st.src[0])
     core_conds = [c for c in conds if not _uses_upcast(c)]   # this core has no tile here: skip the whole pipeline
     if core_conds:
       ifu = UOp(Ops.IF, src=(_and(core_conds), *((self.last,) if self.last is not None else ())))
       before, self.last = self.last, ifu
-    if rr is None and arg.shape[0] > 1:
-      raise NotImplementedError(f"{arg.name}: a store of one row into a T({arg.layout.rows}) tile of a {arg.shape[0]}-row buffer")
-    off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr, conds)
+    one_row = rr is None and arg.shape[0] > 1   # e.g. a KV-cache row: the tile's row 0 goes to its row in the buffer's tile
+    off, ct, w, faces, nbytes = self._row_offset(arg, base, cr, conds) if one_row else self._tile_offset(arg, base, rr, cr, conds)
     v = st.src[1]
     if v.op is Ops.CAST: v = v.src[0]
     self.tile_r, self.tile_c = rr, cr
@@ -149,7 +164,8 @@ class Builder:
       else:   # m on the last column tile, else every column
         last = UOp(Ops.CMPEQ, (ct + w, ct.const_like(tiles_c))).cast(ct.dtype)
         edge = UOp(Ops.XOR, (UOp(Ops.MUL, (last, ct.const_like(0xFFFF ^ m))), ct.const_like(0xFFFF)))
-    p = self.ins(TTOps.PACK, st, d, imm(faces), edge, imm(nbytes))
+    tile_bytes = arg.layout.elems * arg.dtype.itemsize if one_row else nbytes
+    p = self.ins(TTOps.PACK, st, d, imm(faces), edge, imm(tile_bytes))
     self.ins(TTOps.L1_TO_DRAM, st, p, off, imm(nbytes))
     if core_conds:
       if self.last is ifu: self.last = before
