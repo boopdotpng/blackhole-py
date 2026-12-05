@@ -240,7 +240,10 @@ class Builder:
     """A tile value in Dst (the instruction making it) or a Python constant, emitting the loads and math that make it."""
     if u in memo: return memo[u]
     if u.op is Ops.CONST: out: UOp | float = float(u.arg)
-    elif u.op is Ops.CAST: out = self.value(u.src[0], faces, memo)   # widening on load / narrowing on pack: the formats
+    elif u.op is Ops.CAST:   # between float formats: widening on load / narrowing on pack, the unpacker's and packer's job
+      if tdt.is_float(u.dtype) != tdt.is_float(u.src[0].dtype) and u.src[0].dtype != tdt.bool:
+        raise NotImplementedError(f"a cast {u.src[0].dtype} -> {u.dtype} (int <-> float conversion on the SFPU)")
+      out = self.value(u.src[0], faces, memo)
     elif u.op is Ops.INDEX: out = self.tile_load(u, faces)
     elif u.op in _SFPU:
       a, b = self.value(u.src[0], faces, memo), self.value(u.src[1], faces, memo)
