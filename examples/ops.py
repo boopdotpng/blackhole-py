@@ -122,8 +122,7 @@ def _tinygrad(name: str) -> list:
   """tinygrad's kernels for the same computation, where the TT backend would take them: scheduled (rangeified), movement
   ops gone, symbolic run; before tinygrad's optimizations and its expander. Ranges are full logical dims, not tiles."""
   from tinygrad import Tensor, dtypes as tdt
-  import tinygrad.codegen as cg
-  from tinygrad.uop.ops import Ops, graph_rewrite
+  from tinybh.compiler import uir
   def E(*shape, dt=tdt.float32): return Tensor.empty(*shape, dtype=dt, device="CPU")
   def rms(x, g): return x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * g
   out = {"add": lambda: (E(20, 300, dt=tdt.bfloat16).float() + E(20, 300)).cast(tdt.bfloat16),
@@ -131,12 +130,7 @@ def _tinygrad(name: str) -> list:
          "projection": lambda: E(80, 256, dt=tdt.bfloat16).float() @ E(256, 416, dt=tdt.bfloat16).float(),
          "rmsnorm": lambda: rms(E(5, 2304, dt=tdt.bfloat16).float(), E(2304)),
          "plus_one": lambda: E(9, 40) + 1.0}[name]()
-  asts = [c.src[0] for c in out.schedule_linear().src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]
-  def cut(ast):
-    s = graph_rewrite(ast, cg.multi_pm, name="multi_pm")
-    s = graph_rewrite(s, cg.pm_mops + cg.pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
-    return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="symbolic")
-  return [cut(a) for a in asts]
+  return uir.tinygrad_kernels(out)
 
 def _show(compare: bool):
   from tinygrad.uop.uir import render_uir

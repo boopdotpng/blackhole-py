@@ -344,6 +344,22 @@ class Kernel:
   def uir(self) -> str: return format_uir(self.sink, self.args)
   def __repr__(self) -> str: return f"<Kernel {self.name} grid={self.grid} · {len(self.args)} args · {len(self.sink.toposort())} uops>"
 
+# ---- tinygrad's kernels ----
+
+def from_tinygrad(ast: UOp) -> UOp:
+  """A kernel tinygrad scheduled (a SINK from rangeify), cut where the TT backend takes it: movement ops gone and symbolic
+  run, before tinygrad's optimizations (TT's own go here) and its expander (which would turn tile ranges into vectors and
+  REDUCEs into accumulators). Ranges are still whole logical dims."""
+  import tinygrad.codegen as cg
+  s = graph_rewrite(ast, cg.multi_pm, name="multi_pm")
+  s = graph_rewrite(s, cg.pm_mops + cg.pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
+  return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="tt cut symbolic")
+
+def tinygrad_kernels(*outs) -> list[UOp]:
+  """The kernels tinygrad schedules to compute these Tensors, each cut with from_tinygrad."""
+  sched = outs[0].schedule_linear(*outs[1:])
+  return [from_tinygrad(c.src[0]) for c in sched.src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]
+
 # ---- printing ----
 
 def format_uir(sink: UOp, args: list[Arg] | None = None, color: bool = False) -> str:
