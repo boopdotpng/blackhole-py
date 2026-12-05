@@ -42,6 +42,7 @@ _SFPU = {Ops.ADD: TTOps.SFPU_ADD, Ops.SUB: TTOps.SFPU_SUB, Ops.MUL: TTOps.SFPU_M
 
 def storage(d) -> DType:
   if isinstance(d, BlockDType): return {"bfp8_b": dtypes.bfp8, "bfp4_b": dtypes.bfp4}[d.name]
+  if d not in FROM_TG: raise NotImplementedError(f"a {d} buffer (no storage format for it yet)")
   return FROM_TG[d]
 
 # ---- 1. instruction selection ----
@@ -104,18 +105,25 @@ class Builder:
     return arg, base, rr, cr, conds
 
   def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None) -> tuple[UOp, UOp, int, int, int]:
-    """(byte offset of the first tile, its column tile index, tiles across, faces, bytes) of a block starting at `base`."""
+    """(byte offset of the block, its column tile index, tiles across, faces, bytes) of a block starting at `base`: 8
+    rows (no row range: its first row is the block's), a whole T(8) tile or half a T(16) one."""
     lay, cols = arg.layout, arg.shape[-1]
     th = lay.rows
-    if rr is not None and rr.src[0].arg != th: raise NotImplementedError(f"{arg.name}: blocks of {rr.src[0].arg} rows in T({th}) tiles")
+    bh = rr.src[0].arg if rr is not None else min(th, 8)
+    if rr is not None and (th % bh or bh % 8): raise NotImplementedError(f"{arg.name}: blocks of {bh} rows in T({th}) tiles")
     w = (cr.src[0].arg // 16) if cr is not None else 1
+    if bh != th and w != 1: raise NotImplementedError(f"{arg.name}: a block of {w} column tiles of {bh} rows in T({th}) tiles")
+    blk = arg.dtype in (dtypes.bfp8, dtypes.bfp4)
+    if bh != th and blk: raise NotImplementedError(f"{arg.name}: part of a block-format tile")
     row0, col0 = (base // cols).simplify(), (base % cols).simplify()
-    if (row0 % th).simplify().op is not Ops.CONST or (row0 % th).simplify().arg != 0 or (col0 % 16).simplify().arg != 0:
+    if (row0 % bh).simplify().op is not Ops.CONST or (row0 % bh).simplify().arg != 0 or (col0 % 16).simplify().arg != 0:
       raise NotImplementedError(f"{arg.name}: a block not on a tile boundary ({row0}, {col0})")
     tiles_c = -(-cols // 16)
     rt, ct = (row0 // th).simplify(), (col0 // 16).simplify()
-    tb = lay.elems * arg.dtype.itemsize if arg.dtype not in (dtypes.bfp8, dtypes.bfp4) else arg.dtype.tile_bytes * lay.elems // 1024
-    return (rt * tiles_c + ct) * tb, ct, w, w * th // 8, w * lay.elems * arg.dtype.itemsize
+    tb = lay.elems * arg.dtype.itemsize if not blk else arg.dtype.tile_bytes * lay.elems // 1024
+    if bh == th: return (rt * tiles_c + ct) * tb, ct, w, w * th // 8, w * lay.elems * arg.dtype.itemsize
+    off = ((rt * tiles_c + ct) * tb + (row0 % th) * 16 * arg.dtype.itemsize).simplify()
+    return off, ct, w, 1, 8 * 16 * arg.dtype.itemsize
 
   def tile_store(self, st: UOp):
     arg, base, rr, cr, conds = self._tile(st.src[0])
@@ -123,6 +131,8 @@ class Builder:
     if core_conds:
       ifu = UOp(Ops.IF, src=(_and(core_conds), *((self.last,) if self.last is not None else ())))
       before, self.last = self.last, ifu
+    if rr is None and arg.shape[0] > 1:
+      raise NotImplementedError(f"{arg.name}: a store of one row into a T({arg.layout.rows}) tile of a {arg.shape[0]}-row buffer")
     off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr)
     v = st.src[1]
     if v.op is Ops.CAST: v = v.src[0]

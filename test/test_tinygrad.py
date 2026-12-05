@@ -10,9 +10,7 @@ import numpy as np
 sys.argv = sys.argv[:1]
 from tinygrad import Tensor, dtypes as tdt   # noqa: E402
 from tinygrad.uop.ops import Ops   # noqa: E402
-from tinybh.compiler import lower, tile, uir   # noqa: E402
-from tinybh.compiler.uir import Arg   # noqa: E402
-from tinybh.layout import T   # noqa: E402
+from tinybh.compiler import lower, place, tile, uir   # noqa: E402
 
 F32, BF16 = tdt.float32, tdt.bfloat16
 # name: (program on input Tensors, input shapes and dtypes)
@@ -60,32 +58,15 @@ def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
   data = [DATA.get(name, lambda d: d)(rng.standard_normal(s)).astype(np.float32) for s, _ in PROGRAMS[name][1]]
   return data, [Tensor(d, device="CPU").cast(dt).contiguous().realize() for d, (_, dt) in zip(data, PROGRAMS[name][1])]
 
-def args_for(k) -> list[Arg]:
-  """A naive layout per argument from how this kernel sees it (tile.views): a matrix as [rows, cols], a row vector as
-  [1, n] (T(1) when it's read and broadcast against a matrix), a column vector as [n, 1], a scalar as [1, 1] (T(1) when
-  it's read), all else T(8)."""
-  vs = tile.views(k)
-  bcast = any(v.kind == "matrix" for v in vs.values())
-  stored = {st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE}
-  out = []
-  for p in sorted({u.arg.slot: u for u in k.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot):
-    v, n = vs.get(p.arg.slot), p.src[0].arg if p.src and p.src[0].op is Ops.CONST else 1
-    kind = v.kind if v is not None else "col"
-    if kind in ("matrix", "transposed"): shape, lay = (v.rows, v.cols), T(8)
-    elif kind == "row": shape, lay = (1, n), T(1) if bcast and p.arg.slot not in stored else T(8)
-    elif kind == "scalar": shape, lay = (1, 1), T(1) if p.arg.slot not in stored else T(8)
-    else: shape, lay = (n, 1), T(8)
-    out.append(Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), shape, lay))
-  return out
-
 def kernels(name: str):
   fn, _ = PROGRAMS[name]
   _, ts = inputs(name)
   return uir.tinygrad_calls(fn(*ts)), ts
 
-def lower_kernel(k):
-  args = args_for(k)
-  return args, lower.lower(tile.tile(k, NUM_CORES), args)
+def lower_kernel(k, call_args, pl: place.Placement):
+  """A kernel of a schedule placed by place.assign: its arguments in their layouts, and the lowered program."""
+  args = place.kernel_args(k, call_args, pl)
+  return args, lower.lower(tile.tile(k, NUM_CORES, place.out_pitch(k, call_args, pl)), args)
 
 class TestCompile(unittest.TestCase):
   """Every kernel of every program lowers, or is refused for the reason REFUSED gives."""
@@ -95,9 +76,10 @@ class TestCompile(unittest.TestCase):
         calls, _ = kernels(name)
         want = REFUSED.get(name, (None,) * len(calls))
         self.assertEqual(len(calls), len(want), f"{name}: {len(calls)} kernels")
-        for i, ((k, _), why) in enumerate(zip(calls, want)):
+        pl = place.assign(calls)
+        for i, ((k, ca), why) in enumerate(zip(calls, want)):
           try:
-            lower_kernel(k)
+            lower_kernel(k, ca, pl)
             got = None
           except NotImplementedError as e: got = str(e)
           if why is None: self.assertIsNone(got, f"{name} kernel {i} is refused")
@@ -106,7 +88,7 @@ class TestCompile(unittest.TestCase):
 @unittest.skipUnless(os.path.exists("/dev/tenstorrent/0"), "no card")
 class TestCard(unittest.TestCase):
   """The programs that lower, on card 0 against tinygrad on CPU. A program of several kernels runs them in order on
-  buffers shared by identity; each kernel's layout of a buffer (args_for) must agree with the one it was made with."""
+  buffers shared by identity, in the layouts place.assign chose for the whole program."""
   def run_program(self, name: str):
     import tinybh as bh
     from tinybh.compiler import Program
@@ -116,8 +98,10 @@ class TestCard(unittest.TestCase):
     want = fn(*ts).float().numpy()
     src_of = {t.uop.buf_uop: d for t, d in zip(ts, data)}
     bufs: dict = {}   # buffer identity -> (its device array, shape, layout)
-    for i, (k, call_args) in enumerate(uir.tinygrad_calls(fn(*ts))):
-      args, (imgs, lay, cores, params) = lower_kernel(k)
+    calls = uir.tinygrad_calls(fn(*ts))
+    pl = place.assign(calls)
+    for i, (k, call_args) in enumerate(calls):
+      args, (imgs, lay, cores, params) = lower_kernel(k, call_args, pl)
       prog = Program(SimpleNamespace(name=f"{name}_{i}", grid=None, args=args), imgs, lay, cores, params)
       bound = {}
       for a, ca in zip(args, call_args):

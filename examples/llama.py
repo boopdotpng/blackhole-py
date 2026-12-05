@@ -4,15 +4,17 @@ No card and no weights: the tensors are empty, only the graph matters.
 
   python examples/llama.py            decode (1 token at position 16) and prefill (8 tokens at 0): one line per kernel
   python examples/llama.py decode -v  ... and each kernel's UIR
-  python examples/llama.py --views     ... and how each kernel sees each buffer in tiles (tile.views), with the buffers
-                                       whose writer and readers see them differently
+  python examples/llama.py --layouts   ... and the layout place.assign gives each buffer, with the row pitch each
+                                       kernel's access asks for and the ones that don't fit
+  python examples/llama.py --lower     ... and whether each kernel lowers (no card), or what refuses it
   python examples/llama.py --tile      ... and each elementwise / reduction kernel tiled for TT (tile.tile), run on the
                                        CPU against the untiled kernel"""
 import sys
 from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops, UOp
 from tinygrad.uop.uir import render_uir
-from tinybh.compiler import tile, uir
+from tinybh.compiler import place, tile, uir
+from tinybh.layout import T
 
 DIM, HIDDEN, HEADS, KV_HEADS, VOCAB, HEAD_DIM, MAX_CTX = 2048, 8192, 32, 8, 128256, 64, 1024
 
@@ -55,27 +57,44 @@ def calls(mode: str) -> list[tuple[UOp, tuple[UOp, ...]]]:
 
 def kernels(mode: str) -> list[UOp]: return [k for k, _ in calls(mode)]
 
-def layout_report(mode: str) -> list[str]:
-  """Each kernel's view of each buffer it touches (tile.views), then the buffers seen two different ways: those need a
-  layout change between kernels, or a kernel that writes the layout its readers want."""
+def placement(mode: str) -> tuple[list, place.Placement, dict[UOp, str]]:
+  """The schedule, place.assign's layouts for it (the weights given: T(16), their own shape) and a name per buffer."""
   cs = calls(mode)
-  names: dict[UOp, str] = {}
-  for w, t in W.items(): names[t.uop.buf_uop] = w
-  seen: dict[UOp, list[tuple[int, str, tile.View]]] = {}
+  names = {t.uop.buf_uop: w for w, t in W.items()}
+  for _, args in cs:
+    for a in args: names.setdefault(a.buf_uop, f"t{len(names) - len(W)}")
+  given = {t.uop.buf_uop: place.place_of(t.shape, T(16)) for t in W.values()}
+  return cs, place.assign(cs, given), names
+
+def layout_report(mode: str) -> list[str]:
+  """Each buffer's layout, then each kernel's accesses: the row pitch each asks for and whether its index fits the
+  chosen one (every variable inside a row, or stepping whole rows)."""
+  cs, pl, names = placement(mode)
+  lines = ["  buffers:"]
+  for b, nm in names.items():
+    if b in pl.places: lines.append(f"    {nm:10s} {pl.places[b]!r:22s} {'given' if b in pl.given else ''}")
+  lines.append("  accesses (P asked -> fits the chosen layout):")
+  for i, (k, args) in enumerate(cs):
+    parts = []
+    for acc in place.accesses(k, place.out_pitch(k, args, pl)):
+      b = args[acc.slot].buf_uop
+      ok = "" if place.fits(acc.strides, pl.places[b].pitch) else " MISFIT"
+      parts.append(f"{names[b]}{'=' if acc.store else ''}{acc.role}:{acc.pitch}{ok}")
+    lines.append(f"    {i:2d} " + "  ".join(dict.fromkeys(parts)))
+  return lines
+
+def lower_report(mode: str, num_cores: int = 138) -> list[str]:
+  """Each kernel placed, tiled and lowered (no card): ok, or what refuses it."""
+  from tinybh.compiler import lower
+  cs, pl, _ = placement(mode)
   lines = []
   for i, (k, args) in enumerate(cs):
-    written = {st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE and tile.buffer_param(st.src[0]) is not None}
-    parts = []
-    for slot, v in sorted(tile.views(k).items()):
-      b = args[slot].buf_uop
-      nm = names.setdefault(b, f"t{len(names) - len(W)}")
-      seen.setdefault(b, []).append((i, "w" if slot in written else "r", v))
-      parts.append(f"{nm}{'=' if slot in written else ''}:{v}")
-    lines.append(f"  {i:2d} " + "  ".join(parts))
-  lines.append("  views that disagree:")
-  for b, uses in seen.items():
-    if len({repr(v) for _, _, v in uses}) > 1:
-      lines.append(f"    {names[b]}: " + ", ".join(f"k{i}{rw} {v}" for i, rw, v in uses))
+    try:
+      a = place.kernel_args(k, args, pl)
+      lower.lower(tile.tile(k, num_cores, place.out_pitch(k, args, pl)), a)
+      res = "lowers"
+    except Exception as e: res = f"{type(e).__name__}: {str(e).splitlines()[0][:140]}"
+    lines.append(f"  {i:2d} {res}")
   return lines
 
 def describe(k: UOp) -> str:
@@ -140,7 +159,8 @@ if __name__ == "__main__":
     ks = kernels(mode)
     print(f"{mode}: {len(ks)} kernels")
     for i, k in enumerate(ks): print(f"  {i:2d} {describe(k)}")
-    if "--views" in sys.argv: print("\n".join(layout_report(mode)))
+    if "--layouts" in sys.argv: print("\n".join(layout_report(mode)))
+    if "--lower" in sys.argv: print("\n".join(lower_report(mode)))
     if "--tile" in sys.argv: print("\n".join(check_tiling(mode)))
     if "-v" in sys.argv:
       for i, k in enumerate(ks): print(f"\n── {mode} kernel {i}\n" + render_uir(k, color=False))
