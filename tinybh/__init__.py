@@ -2,13 +2,13 @@
 from . import fw
 from .compiler import Program, kernel
 from .compiler.frontend import func, unroll
-from .compiler.ir import Cmp, DstBuf, Kernel, SVal
+from .compiler.uir import Kernel
 from .device import Buffer, Device, Event, Pinned, Signal, array, dram, dram_bank, empty, zeros
 from .dtype import DType, dtypes
 from .eth import Link, connect
 from .hcq import Graph, MultiGraph, graph
 
 __all__ = [
-  "Buffer", "Cmp", "DType", "Device", "DstBuf", "Event", "Graph", "Kernel", "Link", "MultiGraph", "Pinned", "Program", "SVal",
+  "Buffer", "DType", "Device", "Event", "Graph", "Kernel", "Link", "MultiGraph", "Pinned", "Program",
   "Signal", "array", "connect", "dram", "dram_bank", "dtypes", "empty", "func", "fw", "graph", "kernel", "unroll", "zeros"
 ]

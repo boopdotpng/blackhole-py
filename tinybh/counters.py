@@ -38,6 +38,10 @@ EVENTS: dict[str, tuple[str, int]] = {
   "math_avail_t1": ("instrn", 16), "unpack_avail_t0": ("instrn", 18), "pack_avail_t2": ("instrn", 23),
   "instrs_t0": ("instrn", 256), "instrs_t1": ("instrn", 264), "instrs_t2": ("instrn", 272),
 }
+MVMUL_FLOPS = 4096     # one MVMUL = 8x16x16 multiply-adds, one per cycle (boop-docs matmul/results/compute-only-peak.md)
+SFPU_LANES = 32        # one SFPU instruction operates on 32 values
+DRAM_PIN_GBS = 514.6   # 8 GDDR6 controllers at 2.01 GHz (boop-docs hardware/gddr6.md)
+
 # NIU counters (NOC_STATUS index): worker initiator side, worker target side, DRAM port target side
 NIU = (0xFFB20000, 0xFFB30000)  # NoC0, NoC1
 NIU_MST = {"rd_words": 0x3, "rd_reqs": 0x5, "np_wr_words": 0x8, "p_wr_words": 0x9, "np_wr_reqs": 0xA, "p_wr_reqs": 0xB}
@@ -60,7 +64,7 @@ class Sample:
   ev: dict[str, np.ndarray]      # Tensix events per worker
   noc: dict[str, np.ndarray]     # worker NIU deltas [2 nocs, workers] per counter
   dram: dict[str, np.ndarray]    # DRAM port NIU deltas [2 nocs, ports]
-  work: Any = None               # compiler.work.Work: what the kernel asked of each core (None: not counted)
+  work: Any = None               # what the kernel asked of each core (None: not counted; the UIR lowering will count it)
 
 
 class HwCounters:
@@ -109,7 +113,6 @@ def _si(v: float, unit: str) -> str:
 
 def summary(s: Sample) -> list[str]:
   """Achieved rates against the chip's peaks, and where the cores' time went."""
-  from .compiler.work import DRAM_PIN_GBS, MVMUL_FLOPS, SFPU_LANES
   n, sec = len(s.workers), s.us * 1e-6
   dram_rd = int(s.dram["slv_rd_words"].sum()) * NOC_WORD
   dram_wr = int((s.dram["slv_np_wr_words"] + s.dram["slv_p_wr_words"]).sum()) * NOC_WORD

@@ -5,18 +5,18 @@ import dataclasses, struct
 from enum import Enum, Flag
 from ..dtype import DType
 from ..helpers import ansilen, colored, ljust
-from . import ir, isa
+from . import mops, isa
 
 # ---- IR ----
 
 ROLE_JOB = {"brisc": "data movement · NoC 0", "ncrisc": "data movement · NoC 1", "trisc0": "unpack · L1 → Src",
             "trisc1": "math · FPU + SFPU", "trisc2": "pack · Dst → L1"}
 
-_MOVE = (ir.DmaRd, ir.DmaWr, ir.StreamFill, ir.DmaMcast, ir.SyncSet, ir.Wait)
-_SYNC = (ir.CbOp, ir.SemOp, ir.StallOp, ir.BankOp, ir.DmaWait)   # inserted by the split, never written by hand
-_UNPACK_PACK = (ir.Load, ir.Store, ir.Move)
-_MATH = (ir.Zero, ir.Mvmul, ir.FpuElw)
-_SCALAR = (ir.SMov, ir.SArg, ir.SCore, ir.SBin)
+_MOVE = (mops.DmaRd, mops.DmaWr, mops.StreamFill, mops.DmaMcast, mops.SyncSet, mops.Wait)
+_SYNC = (mops.CbOp, mops.SemOp, mops.StallOp, mops.BankOp, mops.DmaWait)   # inserted by the split, never written by hand
+_UNPACK_PACK = (mops.Load, mops.Store, mops.Move)
+_MATH = (mops.Zero, mops.Mvmul, mops.FpuElw)
+_SCALAR = (mops.SMov, mops.SArg, mops.SCore, mops.SBin)
 
 def _color_of(op) -> tuple[str | None, bool]:
   if isinstance(op, _MOVE): return "blue", False
@@ -27,8 +27,8 @@ def _color_of(op) -> tuple[str | None, bool]:
   return "green", False   # SFPU vector ops
 
 def _v(x) -> str:
-  if isinstance(x, ir.L1Buf): return x.name
-  if isinstance(x, (ir.DstBuf, ir.SVal, ir.SFlag)): return x.name
+  if isinstance(x, mops.L1Buf): return x.name
+  if isinstance(x, (mops.DstBuf, mops.SVal, mops.SFlag)): return x.name
   if isinstance(x, DType): return str(x)
   if isinstance(x, Enum): return str(x.value)
   if isinstance(x, float): return f"{x:g}"
@@ -36,15 +36,15 @@ def _v(x) -> str:
   return repr(x)
 
 def _name(op) -> str:
-  if isinstance(op, ir.DmaRd): return "dma_read"
-  if isinstance(op, ir.DmaWr): return "dma_write"
-  if isinstance(op, (ir.VBin, ir.VUnary)): return op.op.value
-  if isinstance(op, ir.FpuElw): return f"fpu_{op.op.value}"
-  if isinstance(op, ir.CbOp): return f"cb.{op.kind}"
-  if isinstance(op, ir.SemOp): return f"sem.{op.kind}"
-  if isinstance(op, ir.BankOp): return f"bank.{op.kind}"
-  if isinstance(op, ir.StallOp): return "stall"
-  if isinstance(op, ir.SBin): return f"s.{op.op}"
+  if isinstance(op, mops.DmaRd): return "dma_read"
+  if isinstance(op, mops.DmaWr): return "dma_write"
+  if isinstance(op, (mops.VBin, mops.VUnary)): return op.op.value
+  if isinstance(op, mops.FpuElw): return f"fpu_{op.op.value}"
+  if isinstance(op, mops.CbOp): return f"cb.{op.kind}"
+  if isinstance(op, mops.SemOp): return f"sem.{op.kind}"
+  if isinstance(op, mops.BankOp): return f"bank.{op.kind}"
+  if isinstance(op, mops.StallOp): return "stall"
+  if isinstance(op, mops.SBin): return f"s.{op.op}"
   n = type(op).__name__
   return "".join("_" + c.lower() if c.isupper() and i else c.lower() for i, c in enumerate(n))
 
@@ -53,16 +53,16 @@ _SHOWN = {"op", "kind", "role", "dst"}    # folded into the name or printed as `
 _POSITIONAL = ("a", "b", "c", "src", "lhs", "rhs", "val", "buf", "flag", "cond")
 
 def _args(op) -> str:
-  if isinstance(op, ir.DmaRd): return f"{_v(op.l1)} ← {_v(op.ext)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
-  if isinstance(op, ir.DmaWr): return f"{_v(op.ext)} ← {_v(op.l1)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
-  if isinstance(op, ir.Load): return f"{_v(op.dst)} ← {_v(op.l1)}" + _rest(op, {"l1"})
-  if isinstance(op, ir.Store): return f"{_v(op.l1)} ← {_v(op.src)}" + _rest(op, {"l1", "src"})
-  if isinstance(op, ir.Move): return f"{_v(op.dst)} ← {_v(op.src)}" + _rest(op, {"src"})
-  if isinstance(op, ir.StallOp): return f"{op.stall} until {op.wait}"
-  if isinstance(op, ir.CbOp): return _v(op.buf) + ("" if op.n is None else f" {_v(op.n)} B")
-  if isinstance(op, ir.SemOp): return f"s{op.sem}  stall={op.stall}"
-  if isinstance(op, ir.BankOp): return ""
-  if isinstance(op, ir.VBin) and (sym := _INFIX.get(op.op.value)):
+  if isinstance(op, mops.DmaRd): return f"{_v(op.l1)} ← {_v(op.ext)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
+  if isinstance(op, mops.DmaWr): return f"{_v(op.ext)} ← {_v(op.l1)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
+  if isinstance(op, mops.Load): return f"{_v(op.dst)} ← {_v(op.l1)}" + _rest(op, {"l1"})
+  if isinstance(op, mops.Store): return f"{_v(op.l1)} ← {_v(op.src)}" + _rest(op, {"l1", "src"})
+  if isinstance(op, mops.Move): return f"{_v(op.dst)} ← {_v(op.src)}" + _rest(op, {"src"})
+  if isinstance(op, mops.StallOp): return f"{op.stall} until {op.wait}"
+  if isinstance(op, mops.CbOp): return _v(op.buf) + ("" if op.n is None else f" {_v(op.n)} B")
+  if isinstance(op, mops.SemOp): return f"s{op.sem}  stall={op.stall}"
+  if isinstance(op, mops.BankOp): return ""
+  if isinstance(op, mops.VBin) and (sym := _INFIX.get(op.op.value)):
     return f"{_v(op.dst)} = {_v(op.a)} {sym} {_v(op.b)}" + _rest(op, {"a", "b"})
   pos = [_v(v) for f in _POSITIONAL if hasattr(op, f) and f not in _SHOWN and (v := getattr(op, f)) is not None]
   dst = _v(op.dst) if hasattr(op, "dst") else ""
@@ -86,19 +86,16 @@ def format_ir(ops: list, indent: int = 0, *, color: bool | None = None) -> list[
   pad, lines = "  " * indent, []
   kw = lambda s: colored(s, "magenta", bold=True, on=color)  # noqa: E731
   for op in ops:
-    if isinstance(op, ir.Loop):
+    if isinstance(op, mops.Loop):
       step = f" step {op.step}" if op.step != 1 else ""
       lines.append(f"{pad}{kw('for')} {_v(op.iv)} in {_v(op.start)}..{_v(op.end)}{step}:")
       lines += format_ir(op.body, indent + 1, color=color)
-    elif isinstance(op, ir.If):
+    elif isinstance(op, mops.If):
       lines.append(f"{pad}{kw('if')} {_v(op.cond)}:")
       lines += format_ir(op.then_body, indent + 1, color=color)
       if op.else_body:
         lines.append(f"{pad}{kw('else')}:")
         lines += format_ir(op.else_body, indent + 1, color=color)
-    elif isinstance(op, ir.Raw):
-      lines.append(f"{pad}{kw('core')} {op.role}:")
-      lines += format_ir(op.body, indent + 1, color=color)
     else:
       c, bold = _color_of(op)
       lines.append(f"{pad}{ljust(colored(_name(op), c, bold=bold, on=color), 15)} {_args(op)}".rstrip())
@@ -204,25 +201,25 @@ def _rule(title: str, width: int, ch: str, color: bool | None, **kw) -> str:
   head = f"{ch * 2} {title} "
   return colored(head, **kw, on=color) + colored(ch * max(0, width - ansilen(head)), dim=True, on=color)
 
-def format_kernel(kernel: ir.Kernel, streams: dict[str, list], images: dict[str, bytes], level: int = 4, *,
+def format_kernel(kernel, streams: dict[str, list], images: dict[str, bytes], level: int = 4, *,
                   args_bytes: int = 0, cores: int | None = None, color: bool | None = None) -> str:
   W = 100
   code = sum(len(b) for b in images.values())
   where = f"{cores} cores" if cores is not None else f"grid {kernel.grid}"
   summary = f"{kernel.name}  {where} · {len(kernel.params)} params · {args_bytes} B args · {code} B code"
   if level <= 1:
-    sizes = " ".join(f"{r} {len(images[r])}" for r in ir.ROLES if r in images)
+    sizes = " ".join(f"{r} {len(images[r])}" for r in mops.ROLES if r in images)
     return f"{colored('compiled', 'green', on=color)} {ljust(colored(kernel.name, bold=True, on=color), 28)} " \
            f"{where:>10}  {colored(sizes, dim=True, on=color)}  args {args_bytes} B"
   out = [_rule(summary, W, "━", color, bold=True)]
-  for r in ir.ROLES:
+  for r in mops.ROLES:
     n = len(images.get(r, b""))
     job = ROLE_JOB[r] if n else colored("idle", dim=True, on=color)
     out.append(f"  {ljust(colored(r.upper(), bold=True, on=color), 8)} {ljust(job, 26)} {n:6d} B  {n // 4:5d} insts")
-  out += ["", colored("  traced (one stream, as written; `core` blocks are hand-written)", "white", bold=True, on=color)]
-  out += ["    " + line for line in format_ir(kernel.body, color=color)]
+  out += ["", colored("  UIR (the traced UOp graph)", "white", bold=True, on=color)]
+  out += ["    " + line for line in kernel.uir().split("\n")]
   if level >= 3:
-    for r in ir.ROLES:
+    for r in mops.ROLES:
       if not streams.get(r): continue
       n = len(images.get(r, b""))
       out += ["", _rule(f"{r.upper()} · {ROLE_JOB[r]} · {n} B", W, "─", color, bold=True)]

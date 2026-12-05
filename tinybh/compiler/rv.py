@@ -3,8 +3,8 @@ from __future__ import annotations
 import bisect, dataclasses, struct
 from collections.abc import Callable
 from .. import fw
-from . import ir, isa
-from .split import Layout
+from . import mops, isa
+from .alloc import Layout
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
@@ -37,23 +37,23 @@ def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | Non
       p = pos[0]; pos[0] += 1
       if clobbers is not None and (cr := clobbers(op)): clob_at.append((p, frozenset(cr)))
       d = getattr(op, "dst", None)
-      if isinstance(d, ir.SVal):
+      if isinstance(d, mops.SVal):
         if d.id not in first_def: first_def[d.id] = p
-        elif isinstance(op, ir.SMov): last_use[d.id] = max(last_use.get(d.id, p), p)
-      if isinstance(op, ir.Loop):
+        elif isinstance(op, mops.SMov): last_use[d.id] = max(last_use.get(d.id, p), p)
+      if isinstance(op, mops.Loop):
         first_def[op.iv.id] = p
         for v in (op.start, op.end):
-          if isinstance(v, ir.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
+          if isinstance(v, mops.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
         start_idx = pos[0]
         scan(op.body)
         end_p = pos[0]
         last_use[op.iv.id] = max(last_use.get(op.iv.id, end_p), end_p)
-        if isinstance(op.end, ir.SVal): last_use[op.end.id] = max(last_use.get(op.end.id, end_p), end_p)
+        if isinstance(op.end, mops.SVal): last_use[op.end.id] = max(last_use.get(op.end.id, end_p), end_p)
         # Any value defined before this loop and used inside must stay live until loop exit
         for sid, u in list(last_use.items()):
           if first_def.get(sid, end_p) < start_idx and u >= start_idx:
             last_use[sid] = max(u, end_p)
-      elif isinstance(op, ir.If):
+      elif isinstance(op, mops.If):
         last_use[op.cond.id] = max(last_use.get(op.cond.id, p), p)
         scan(op.then_body)
         scan(op.else_body)
@@ -61,13 +61,13 @@ def alloc_scalars(ops: list, clobbers: Callable[[object], tuple[int, ...]] | Non
         for f in getattr(op, "__slots__", ()):
           if f in ("dst", "iv", "body", "then_body", "else_body"): continue
           v = getattr(op, f)
-          if isinstance(v, ir.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
-          elif isinstance(v, ir.Rect):
+          if isinstance(v, mops.SVal): last_use[v.id] = max(last_use.get(v.id, p), p)
+          elif isinstance(v, mops.Rect):
             for x in (v.x0, v.y0, v.x1, v.y1):
-              if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
+              if isinstance(x, mops.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
           elif isinstance(v, tuple):
             for x in v:
-              if isinstance(x, ir.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
+              if isinstance(x, mops.SVal): last_use[x.id] = max(last_use.get(x.id, p), p)
   scan(ops)
 
   intervals = sorted((s, last_use.get(sid, s), sid) for sid, s in first_def.items())
@@ -199,8 +199,8 @@ class RvAsm:
   def sw_abs(self, addr: int, rs: int, tmp: int = T0):
     b, off = self.base_off(addr, tmp); self.emit(isa.sw(rs1=b, rs2=rs, imm=off))
 
-  def reg(self, v: ir.Scalar, tmp: int) -> int:
-    if isinstance(v, ir.SVal):
+  def reg(self, v: mops.Scalar, tmp: int) -> int:
+    if isinstance(v, mops.SVal):
       if v.id in self.regs: return self.regs[v.id]
       self.emit(isa.lw(rd=tmp, rs1=SP, imm=self.spill[v.id]))
       return tmp
@@ -213,7 +213,7 @@ class RvAsm:
     if sid not in self.regs:
       self.emit(isa.sw(rs1=SP, rs2=r, imm=self.spill[sid]))
 
-  def addr_reg(self, base: int, off: ir.Scalar, tmp: int) -> int:
+  def addr_reg(self, base: int, off: mops.Scalar, tmp: int) -> int:
     if isinstance(off, int): self.li(tmp, base + off); return tmp
     r = self.reg(off, T2)
     self.emit(isa.add(rd=tmp, rs1=self.const(base, tmp), rs2=r))
@@ -273,17 +273,17 @@ _SKIP_IF = {"eq": (isa.bne, False), "ne": (isa.beq, False), "lt": (isa.bge, Fals
 
 def _leaf_ops(ops: list):
   for op in ops:
-    if isinstance(op, ir.Loop): yield from _leaf_ops(op.body)
-    elif isinstance(op, ir.If): yield from _leaf_ops(op.then_body); yield from _leaf_ops(op.else_body)
+    if isinstance(op, mops.Loop): yield from _leaf_ops(op.body)
+    elif isinstance(op, mops.If): yield from _leaf_ops(op.then_body); yield from _leaf_ops(op.else_body)
     else: yield op
 
 def _use_counts(ops: list) -> dict[int, int]:
   cnt: dict[int, int] = {}
   def visit(v):
-    if isinstance(v, ir.SVal): cnt[v.id] = cnt.get(v.id, 0) + 1
+    if isinstance(v, mops.SVal): cnt[v.id] = cnt.get(v.id, 0) + 1
     elif isinstance(v, (list, tuple)):
       for x in v: visit(x)
-    elif dataclasses.is_dataclass(v) and not isinstance(v, type) and not isinstance(v, (ir.L1Buf, ir.DstBuf, ir.SFlag, ir.Param)):
+    elif dataclasses.is_dataclass(v) and not isinstance(v, type) and not isinstance(v, (mops.L1Buf, mops.DstBuf, mops.SFlag, mops.Param)):
       for f in dataclasses.fields(v):
         if f.name not in ("dst", "iv"): visit(getattr(v, f.name))
   visit(ops)
@@ -293,24 +293,24 @@ def _collect_nonneg(ops: list) -> set[int]:
   mutated: set[int] = set()
   def find_mut(seq: list):
     for op in seq:
-      if isinstance(op, ir.SMov): mutated.add(op.dst.id)
-      elif isinstance(op, ir.Loop): find_mut(op.body)
-      elif isinstance(op, ir.If): find_mut(op.then_body); find_mut(op.else_body)
+      if isinstance(op, mops.SMov): mutated.add(op.dst.id)
+      elif isinstance(op, mops.Loop): find_mut(op.body)
+      elif isinstance(op, mops.If): find_mut(op.then_body); find_mut(op.else_body)
   find_mut(ops)
   nn: set[int] = set()
-  def is_nn(v: ir.Scalar) -> bool: return (isinstance(v, int) and v >= 0) or (isinstance(v, ir.SVal) and v.id in nn)
+  def is_nn(v: mops.Scalar) -> bool: return (isinstance(v, int) and v >= 0) or (isinstance(v, mops.SVal) and v.id in nn)
   def scan(seq: list):
     for op in seq:
-      if isinstance(op, ir.SCore): nn.add(op.dst.id)
-      elif isinstance(op, ir.SBin) and op.dst.id not in mutated:
+      if isinstance(op, mops.SCore): nn.add(op.dst.id)
+      elif isinstance(op, mops.SBin) and op.dst.id not in mutated:
         if op.op in ("eq", "ne", "lt", "le", "gt", "ge"): nn.add(op.dst.id)
         elif op.op == "and" and (is_nn(op.a) or is_nn(op.b)): nn.add(op.dst.id)
         elif op.op == "shr" and ((isinstance(op.b, int) and op.b > 0) or is_nn(op.a)): nn.add(op.dst.id)
         elif op.op in ("add", "mul", "div", "rem", "or") and is_nn(op.a) and is_nn(op.b): nn.add(op.dst.id)
-      elif isinstance(op, ir.Loop):
+      elif isinstance(op, mops.Loop):
         if is_nn(op.start) and op.step > 0: nn.add(op.iv.id)
         scan(op.body)
-      elif isinstance(op, ir.If):
+      elif isinstance(op, mops.If):
         scan(op.then_body); scan(op.else_body)
   scan(ops)
   return nn
@@ -322,8 +322,8 @@ def _mod(a: RvAsm, r: int, m: int, tmp: int):
     else: a.li(tmp, m - 1); a.emit(isa.and_(rd=r, rs1=r, rs2=tmp))
   else: a.li(tmp, m); a.emit(isa.remu(rd=r, rs1=r, rs2=tmp))
 
-def l1_ptr(a: RvAsm, layout: Layout, buf: ir.L1Buf, off: ir.Scalar, rd: int, role: ir.Role | None = None,
-           ahead: ir.Scalar = 0) -> int:
+def l1_ptr(a: RvAsm, layout: Layout, buf: mops.L1Buf, off: mops.Scalar, rd: int, role: mops.Role | None = None,
+           ahead: mops.Scalar = 0) -> int:
   """rd = address of `buf + off`; for a ring buffer (depth > 1) in the current slot: the producer's slot when `role` is
   None, else that consumer's. Clobbers T1, T2 (and T0 unless rd is T0)."""
   a.addr_reg(layout.l1_addr[buf.name], off, rd)
@@ -342,7 +342,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
               flow=None,
-              role: ir.Role,
+              role: mops.Role,
               calls_fw: bool = False,
               pins: dict[int, int] | None = None,
               info: dict | None = None) -> bytes:
@@ -380,31 +380,31 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         i += consumed
         continue
       op = seq[i]; i += 1
-      if isinstance(op, ir.SMov):
+      if isinstance(op, mops.SMov):
         rd = a.dst_reg(op.dst.id, T2)
         if isinstance(op.val, int): a.li(rd, op.val)
         else:
           rs = a.reg(op.val, T0)
           if rs != rd: a.emit(isa.addi(rd=rd, rs1=rs, imm=0))
         a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SArg):
+      elif isinstance(op, mops.SArg):
         rd = a.dst_reg(op.dst.id, T2)
         a.emit(isa.lw(rd=rd, rs1=a.args, imm=op.offset))
         a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SCore):
+      elif isinstance(op, mops.SCore):
         rd = a.dst_reg(op.dst.id, T2)
         a.emit(isa.lw(rd=rd, rs1=ZERO, imm=CORE_ADDR[op.field]))
         a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.SBin) and op.op in _SKIP_IF and i < n and isinstance(seq[i], ir.If) and seq[i].cond is op.dst \
+      elif isinstance(op, mops.SBin) and op.op in _SKIP_IF and i < n and isinstance(seq[i], mops.If) and seq[i].cond is op.dst \
           and uses[op.dst.id] == 1:
         fn, swap = _SKIP_IF[op.op]
         x, y = (op.b, op.a) if swap else (op.a, op.b)
         fused = (fn, a.reg(x, T0), a.reg(y, T1))
-      elif isinstance(op, ir.SBin):
+      elif isinstance(op, mops.SBin):
         rd = a.dst_reg(op.dst.id, T2)
         _emit_sbin(a, op, rd, nonneg)
         a.commit_dst(op.dst.id, rd)
-      elif isinstance(op, ir.Loop):
+      elif isinstance(op, mops.Loop):
         if flow is not None: flow.hoist_loop(a, op)   # emits loop-invariant config, then st.loop_enter()
         iv_d = a.dst_reg(op.iv.id, T1)
         if isinstance(op.start, int): a.li(iv_d, op.start)
@@ -427,10 +427,10 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
         a.j_cond(isa.blt, *((iv, end_r) if op.step > 0 else (end_r, iv)), l_top)
         a.label(l_end)
         if flow is not None: flow.st.loop_exit()
-      elif isinstance(op, ir.If):
+      elif isinstance(op, mops.If):
         if not op.cond.mut and not op.else_body:   # merge `if c: A` `if c: B` -> `if c: A; B` (c is immutable)
-          while i < n and isinstance(seq[i], ir.If) and seq[i].cond is op.cond and not seq[i].else_body:
-            op = ir.If(op.cond, op.then_body + seq[i].then_body); i += 1
+          while i < n and isinstance(seq[i], mops.If) and seq[i].cond is op.cond and not seq[i].else_body:
+            op = mops.If(op.cond, op.then_body + seq[i].then_body); i += 1
         if flow is not None: flow.st.if_enter()
         l_else, l_end = a.new_label("else"), a.new_label("endif")
         a.j_cond(*(fused or (isa.beq, a.reg(op.cond, T0), ZERO)), l_else if op.else_body else l_end)
@@ -443,15 +443,15 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
           walk(op.else_body)
         a.label(l_end)
         if flow is not None: flow.st.if_exit()
-      elif isinstance(op, ir.SyncSet):
+      elif isinstance(op, mops.SyncSet):
         r = sf_addr(a, layout, op.flag, op.idx, T0, T1)
         v = a.reg(op.val, T1)
         a.emit(isa.fence())
         a.emit(isa.sw(rs1=r, rs2=v, imm=0))
         a.emit(isa.fence())
-      elif isinstance(op, ir.Wait):
+      elif isinstance(op, mops.Wait):
         _emit_wait(a, op, layout)
-      elif isinstance(op, ir.CbOp):
+      elif isinstance(op, mops.CbOp):
         _emit_cb(a, op, layout)
       else:
         lower_op(a, op)
@@ -469,7 +469,7 @@ def emit_role(ops: list, layout: Layout, lower_op: Callable[[RvAsm, object], Non
     a.label(l_ret)
   return a.finish()
 
-def sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, tmp: int) -> int:
+def sf_addr(a: RvAsm, layout: Layout, flag: mops.SFlag, idx: mops.Scalar, rd: int, tmp: int) -> int:
   """rd = address of flag[idx] (16 B apart); clobbers tmp."""
   base = layout.sf_addr[flag.name]
   if isinstance(idx, int): a.li(rd, base + idx * 16)
@@ -478,9 +478,9 @@ def sf_addr(a: RvAsm, layout: Layout, flag: ir.SFlag, idx: ir.Scalar, rd: int, t
     a.emit(isa.add(rd=rd, rs1=rd, rs2=a.const(base, tmp)))
   return rd
 
-def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
+def _emit_sbin(a: RvAsm, op: mops.SBin, rd: int, nonneg: set[int]):
   lhs, rhs, kind = op.a, op.b, op.op
-  if kind in ("add", "mul", "and", "or", "xor") and isinstance(lhs, int) and isinstance(rhs, ir.SVal):
+  if kind in ("add", "mul", "and", "or", "xor") and isinstance(lhs, int) and isinstance(rhs, mops.SVal):
     lhs, rhs = rhs, lhs
   if isinstance(rhs, int):
     ra = a.reg(lhs, T0)
@@ -494,7 +494,7 @@ def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
     if kind == "lt" and -2048 <= rhs < 2048: a.emit(isa.slti(rd=rd, rs1=ra, imm=rhs)); return
     if kind == "ge" and -2048 <= rhs < 2048: a.emit(isa.slti(rd=rd, rs1=ra, imm=rhs)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1)); return
     if kind == "mul" and rhs > 0 and (rhs & (rhs - 1)) == 0: a.emit(isa.slli(rd=rd, rs1=ra, shamt=rhs.bit_length() - 1)); return
-    lhs_nn = (isinstance(lhs, int) and lhs >= 0) or (isinstance(lhs, ir.SVal) and lhs.id in nonneg)
+    lhs_nn = (isinstance(lhs, int) and lhs >= 0) or (isinstance(lhs, mops.SVal) and lhs.id in nonneg)
     if lhs_nn and rhs > 0 and (rhs & (rhs - 1)) == 0:
       if kind == "div": a.emit(isa.srli(rd=rd, rs1=ra, shamt=rhs.bit_length() - 1)); return
       if kind == "rem":
@@ -511,22 +511,22 @@ def _emit_sbin(a: RvAsm, op: ir.SBin, rd: int, nonneg: set[int]):
   elif kind == "ge": a.emit(isa.slt(rd=rd, rs1=ra, rs2=rb)); a.emit(isa.xori(rd=rd, rs1=rd, imm=1))
   else: raise ValueError(f"unknown scalar op {kind}")
 
-def _emit_wait(a: RvAsm, op: ir.Wait, layout: Layout):
+def _emit_wait(a: RvAsm, op: mops.Wait, layout: Layout):
   r = sf_addr(a, layout, op.flag, op.idx, T0, T1)
   v = a.reg(op.val, T2)   # loop-invariant: load once, not per spin
   l_spin = a.new_label("wait")
   a.label(l_spin)
   a.emit(isa.fence())
   a.emit(isa.lw(rd=T1, rs1=r, imm=0))
-  if op.mode is ir.WaitMode.EQ: a.branch(isa.bne, T1, v, l_spin)
+  if op.mode is mops.WaitMode.EQ: a.branch(isa.bne, T1, v, l_spin)
   else: a.branch(isa.blt, T1, v, l_spin)
   a.emit(isa.fence())
-  if op.mode is ir.WaitMode.DEC:
+  if op.mode is mops.WaitMode.DEC:
     a.emit(isa.sub(rd=T1, rs1=T1, rs2=v))
     a.emit(isa.sw(rs1=r, rs2=T1, imm=0))
     a.emit(isa.fence())
 
-def _emit_cb(a: RvAsm, op: ir.CbOp, layout: Layout):
+def _emit_cb(a: RvAsm, op: mops.CbOp, layout: Layout):
   """Byte FIFO: prod / cons[i] count bytes. reserve: spin while used > ring - n; wait: spin while used < n."""
   addr, ring = layout.cb_addr[op.buf.name], op.buf.ring
   n = op.buf.unit if op.n is None else op.n

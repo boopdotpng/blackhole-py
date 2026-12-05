@@ -600,7 +600,5 @@ def launch(program: Program, bound: dict[str, Any], *, dev: Device | None = None
   flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
   if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, flags=flags)
   from .counters import profile_launch
-  from .compiler.work import count
-  work = count(program.kernel, bound, g) if hasattr(program, "kernel") else None
   return profile_launch(target, target.grid_workers(g), tag or ld.name, lambda: target._launch_exec(
-    ld.prog_addr, ld.prog_bytes, block, g, flags=flags | fw.EXEC_PROFILE), work, full=profile == "full")
+    ld.prog_addr, ld.prog_bytes, block, g, flags=flags | fw.EXEC_PROFILE), None, full=profile == "full")

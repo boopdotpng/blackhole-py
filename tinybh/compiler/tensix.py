@@ -3,9 +3,9 @@ from __future__ import annotations
 import dataclasses
 from .. import fw
 from ..dtype import dtypes
-from . import cfg, ir, isa
+from . import cfg, isa, mops
 from .rv import RvAsm, T0, T1, T2, l1_ptr
-from .split import Layout
+from .alloc import Layout
 
 FMT_MAP = {
   dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
@@ -128,7 +128,7 @@ def _runtime_dma_addr(a: RvAsm, gpr: int):
   a.emit(isa.or_(rd=T1, rs1=T1, rs2=a.const(int(isa.SETDMAREG(half_reg=2 * gpr + 1)), T2)))
   _push_runtime_tt(a, T1)
 
-def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod: bool,
+def _transfer(a: RvAsm, l1: mops.L1Buf, off: mops.Scalar, layout: Layout, *, is_prod: bool,
               cfg_word: int, gpr: int, wait_cond: isa.Wait, name: str, issue):
   static = isinstance(off, int) and (l1.depth == 1 or l1.name not in layout.cb_addr)
   if static:
@@ -147,15 +147,15 @@ def _transfer(a: RvAsm, l1: ir.L1Buf, off: ir.Scalar, layout: Layout, *, is_prod
   a.call(a.require_helper(f"{name}_{int(static)}", transfer))
 
 def emit_sync_op(a: RvAsm, op):
-  if isinstance(op, ir.StallOp):
+  if isinstance(op, mops.StallOp):
     a.tt(isa.STALLWAIT(stall=_flags(op.stall, STALL_MAP), wait=_flags(op.wait, WAIT_MAP)))
-  elif isinstance(op, ir.SemOp):
+  elif isinstance(op, mops.SemOp):
     mask = 1 << op.sem
     if op.kind == "post": a.tt(isa.SEMPOST(sems=mask))
     elif op.kind == "get": a.tt(isa.SEMGET(sems=mask))
     elif op.kind == "wait_zero": a.tt(isa.SEMWAIT(stall=_flags(op.stall, STALL_MAP), sems=mask, cond=isa.SemWait.STALL_ON_ZERO))
     elif op.kind == "wait_max": a.tt(isa.SEMWAIT(stall=_flags(op.stall, STALL_MAP), sems=mask, cond=isa.SemWait.STALL_ON_MAX))
-  elif isinstance(op, ir.BankOp):
+  elif isinstance(op, mops.BankOp):
     if op.kind == "dvalid_a": a.tt(isa.UNPACR_NOP(unpacker=0, set_dvalid=1, mode=1))
     elif op.kind == "dvalid_b": a.tt(isa.UNPACR_NOP(unpacker=1, set_dvalid=1, mode=1))
     elif op.kind == "rel_a": a.tt(isa.SETRWC(release=1, mask=0))
@@ -171,9 +171,9 @@ class UnpackEmitter:
     self.layout = layout
     self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
-  def _load_cfg(self, op: ir.Load):
-    to_dst = isinstance(op.dst, ir.DstBuf)
-    unit = 1 if op.dst is ir.SrcReg.B else 0
+  def _load_cfg(self, op: mops.Load):
+    to_dst = isinstance(op.dst, mops.DstBuf)
+    unit = 1 if op.dst is mops.SrcReg.B else 0
     u = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[op.fmt]
     fmt_out = FMT_MAP[dtypes.fp32 if to_dst else (dtypes.bf16 if op.fmt is dtypes.fp32 else op.fmt)]
@@ -200,19 +200,19 @@ class UnpackEmitter:
       cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
     return unit, to_dst, bfp, faces, x, cfg_sets
 
-  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
-    by_unit: dict[int, list[ir.Load]] = {0: [], 1: []}
+  def hoist_loop(self, a: RvAsm, loop: mops.Loop):
+    by_unit: dict[int, list[mops.Load]] = {0: [], 1: []}
     def scan(seq: list):
       for op in seq:
-        if isinstance(op, ir.Load): by_unit[1 if op.dst is ir.SrcReg.B else 0].append(op)
-        elif isinstance(op, ir.Loop): scan(op.body)
-        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
+        if isinstance(op, mops.Load): by_unit[1 if op.dst is mops.SrcReg.B else 0].append(op)
+        elif isinstance(op, mops.Loop): scan(op.body)
+        elif isinstance(op, mops.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
     for unit, loads in by_unit.items():
       if not loads: continue
       sigs = {
-        (isinstance(op.dst, ir.DstBuf), op.fmt, op.n, op.xpose,
-         self.layout.dst_base[op.dst.name] if isinstance(op.dst, ir.DstBuf) else -1)
+        (isinstance(op.dst, mops.DstBuf), op.fmt, op.n, op.xpose,
+         self.layout.dst_base[op.dst.name] if isinstance(op.dst, mops.DstBuf) else -1)
         for op in loads
       }
       if len(sigs) == 1:
@@ -222,8 +222,8 @@ class UnpackEmitter:
     self.st.loop_enter()
 
   def emit(self, a: RvAsm, op):
-    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
-    assert isinstance(op, ir.Load), f"TRISC0 cannot emit {op}"
+    if isinstance(op, (mops.StallOp, mops.SemOp, mops.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, mops.Load), f"TRISC0 cannot emit {op}"
     unit, to_dst, bfp, faces, x, cfg_sets = self._load_cfg(op)
     u = cfg.UNPACK[unit]
 
@@ -270,14 +270,14 @@ class FpuEmitter:
       a.tt(isa.SETRWC(mask=0xF))
       self.st.misc["rwc_init"] = True
 
-  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
+  def hoist_loop(self, a: RvAsm, loop: mops.Loop):
     self.emit_prologue(a)
     self.st.loop_enter({"rwc_init": True})
 
   def emit(self, a: RvAsm, op):
     self.emit_prologue(a)
-    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
-    if isinstance(op, ir.Zero):
+    if isinstance(op, (mops.StallOp, mops.SemOp, mops.BankOp)): emit_sync_op(a, op); return
+    if isinstance(op, mops.Zero):
       a.tt(isa.SETRWC(mask=0xF))  # keep RWCs.Dst == 0 so Blackhole ZEROACC(mode=1) never crosses row 256 half-Dst
       base_face = self.layout.dst_base[op.dst.name]
       if base_face % 2 == 0 and op.n % 2 == 0:
@@ -287,25 +287,25 @@ class FpuEmitter:
       else:
         for r in range(base_face * 8, (base_face + op.n) * 8):
           a.tt(isa.ZEROACC(mode=0, fp32=1, addr_mod=0, where=r))
-    elif isinstance(op, ir.Move):
+    elif isinstance(op, mops.Move):
       a.tt(isa.SETRWC(mask=0xF))
-      if isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.A:
+      if isinstance(op.dst, mops.DstBuf) and op.src is mops.SrcReg.A:
         base_row = (self.layout.dst_base[op.dst.name] + op.face0) * 8
         for f in range(op.n):
           a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-      elif isinstance(op.dst, ir.DstBuf) and op.src is ir.SrcReg.B:
+      elif isinstance(op.dst, mops.DstBuf) and op.src is mops.SrcReg.B:
         base_row = self.layout.dst_base[op.dst.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVB2D(src=f * 8, addr_mod=0, mode=4, dst=base_row + f * 8))
-      elif op.dst is ir.SrcReg.A and isinstance(op.src, ir.DstBuf):
+      elif op.dst is mops.SrcReg.A and isinstance(op.src, mops.DstBuf):
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2A(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-      elif op.dst is ir.SrcReg.B and isinstance(op.src, ir.DstBuf):
+      elif op.dst is mops.SrcReg.B and isinstance(op.src, mops.DstBuf):
         base_row = self.layout.dst_base[op.src.name] * 8
         for f in range(op.n):
           a.tt(isa.MOVD2B(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
-    elif isinstance(op, ir.Mvmul):
+    elif isinstance(op, mops.Mvmul):
       # One MVMUL per K tile: SrcB advances 8 rows, SrcA 16; the last of a phase clears both and steps the fidelity
       # phase. SETRWC resets every counter (fidelity included) at the end.
       base_row = self.layout.dst_base[op.dst.name] * 8
@@ -314,12 +314,12 @@ class FpuEmitter:
       for _ in range(op.fid):
         for t in range(op.n): a.tt(isa.MVMUL(addr_mod=2 if t + 1 == op.n else 1, dst=base_row))
       a.tt(isa.SETRWC(mask=0xF))
-    elif isinstance(op, ir.FpuElw):
-      fn = {ir.FpuOp.ADD: isa.ELWADD, ir.FpuOp.SUB: isa.ELWSUB, ir.FpuOp.MUL: isa.ELWMUL}[op.op]
+    elif isinstance(op, mops.FpuElw):
+      fn = {mops.FpuOp.ADD: isa.ELWADD, mops.FpuOp.SUB: isa.ELWSUB, mops.FpuOp.MUL: isa.ELWMUL}[op.op]
       base_row = self.layout.dst_base[op.dst.name] * 8
-      if op.op is ir.FpuOp.MUL:
+      if op.op is mops.FpuOp.MUL:
         # ELWMUL always accumulates. Traverse the source rows once per fidelity phase.
-        if not op.acc: self.emit(a, ir.Zero(op.dst, op.n))
+        if not op.acc: self.emit(a, mops.Zero(op.dst, op.n))
         self.st.set_thd(a, *self._am(6, srca_incr=8, srcb_incr=8),
                         *self._am(7, srca_clear=1, srcb_clear=1, fidelity_incr=1))
         a.tt(isa.SETRWC(mask=0xF))
@@ -350,7 +350,7 @@ class PackEmitter:
     self.fixed_mop: int | None = None
 
   @staticmethod
-  def pacr_count(op: ir.Store) -> int:
+  def pacr_count(op: mops.Store) -> int:
     datums = op.datums if isinstance(op.datums, int) else op.n * 128
     return max(1, (datums + 63) // 64)
 
@@ -370,7 +370,7 @@ class PackEmitter:
     if self.fixed_mop is not None: self._ensure_pacr_mop(a, self.fixed_mop)
 
   @staticmethod
-  def _store_cfg(op: ir.Store):
+  def _store_cfg(op: mops.Store):
     p, c = cfg.PACK, cfg.PACK.ctx[0]
     n_datums = op.datums if isinstance(op.datums, int) else op.n * 128
     bfp = op.fmt in (dtypes.bfp8, dtypes.bfp4)
@@ -389,13 +389,13 @@ class PackEmitter:
     thd = [m[0].ysrc_incr(4), m[0].ydst_incr(4), m[1].ysrc_clear(1), m[1].ydst_clear(1), m[1].zsrc_clear(1)]
     return inv_cfg, var_cfg, thd, (op.fmt, op.acc, exp_sz)
 
-  def hoist_loop(self, a: RvAsm, loop: ir.Loop):
-    stores: list[ir.Store] = []
+  def hoist_loop(self, a: RvAsm, loop: mops.Loop):
+    stores: list[mops.Store] = []
     def scan(seq: list):
       for op in seq:
-        if isinstance(op, ir.Store): stores.append(op)
-        elif isinstance(op, ir.Loop): scan(op.body)
-        elif isinstance(op, ir.If): scan(op.then_body); scan(op.else_body)
+        if isinstance(op, mops.Store): stores.append(op)
+        elif isinstance(op, mops.Loop): scan(op.body)
+        elif isinstance(op, mops.If): scan(op.then_body); scan(op.else_body)
     scan(loop.body)
     keep_mop = self.fixed_mop
     if stores:
@@ -412,15 +412,15 @@ class PackEmitter:
     self.st.loop_enter({"mop_n": keep_mop} if keep_mop is not None else None)
 
   def emit(self, a: RvAsm, op):
-    if isinstance(op, (ir.StallOp, ir.SemOp, ir.BankOp)): emit_sync_op(a, op); return
-    assert isinstance(op, ir.Store), f"TRISC2 cannot emit {op}"
+    if isinstance(op, (mops.StallOp, mops.SemOp, mops.BankOp)): emit_sync_op(a, op); return
+    assert isinstance(op, mops.Store), f"TRISC2 cannot emit {op}"
     if op.edge is None: self._pack(a, op); return
     # Edge store: the last face is packed on its own with column mask `edge` (masked columns are written as zeros).
     assert op.datums is None and op.fmt not in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3), f"edge mask on {op}"
     if op.n > 1: self._pack(a, dataclasses.replace(op, n=op.n - 1, edge=None))
     self._pack(a, dataclasses.replace(op, n=1, off=op.off + (op.n - 1) * 128 * op.fmt.itemsize, edge=None), op.n - 1, op.edge)
 
-  def _pack(self, a: RvAsm, op: ir.Store, face0: int = 0, edge: ir.Scalar | None = None):
+  def _pack(self, a: RvAsm, op: mops.Store, face0: int = 0, edge: mops.Scalar | None = None):
     c, p = cfg.PACK.ctx[0], cfg.PACK
     inv_cfg, var_cfg, thd, _ = self._store_cfg(op)
     if isinstance(edge, int): inv_cfg = [s if s.field is not p.edge_mask[0] else p.edge_mask[0](edge) for s in inv_cfg]

@@ -3,23 +3,23 @@ from __future__ import annotations
 import struct
 from .. import fw
 from ..dtype import dtypes
-from . import ir, isa, sfpu_lat
+from . import mops, isa, sfpu_lat
 from .rv import RvAsm, T0, T1, T2, ZERO
-from .split import Layout
+from .alloc import Layout
 
 L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
 L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2 = (
   isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1, isa.LReg.CONFIG2,
 )
 
-FUSABLE_SFPU = (ir.VImm, ir.VUnary, ir.VBin, ir.VSel)
+FUSABLE_SFPU = (mops.VImm, mops.VUnary, mops.VBin, mops.VSel)
 
-def _op_sval(op) -> ir.SVal | None:
-  if isinstance(op, ir.VImm) and isinstance(op.val, ir.SVal): return op.val
-  if isinstance(op, ir.VBin) and isinstance(op.b, ir.SVal): return op.b
+def _op_sval(op) -> mops.SVal | None:
+  if isinstance(op, mops.VImm) and isinstance(op.val, mops.SVal): return op.val
+  if isinstance(op, mops.VBin) and isinstance(op.b, mops.SVal): return op.b
   return None
 
-def _emit_sval_to_c2(a: RvAsm, sval: ir.SVal, known: dict | None):
+def _emit_sval_to_c2(a: RvAsm, sval: mops.SVal, known: dict | None):
   _clobber(known, 1 << L0)
   rs = a.reg(sval, T0)
   a.emit(isa.srli(rd=T0, rs1=rs, shamt=16))
@@ -283,7 +283,7 @@ class SfpuEmitter:
     _config_f32(a, L_C1, _EXP_A[3])
     self.exp_cfg_ready = True
 
-  def _consume(self, *bufs: ir.DstBuf) -> list[str]:
+  def _consume(self, *bufs: mops.DstBuf) -> list[str]:
     dead: list[str] = []
     for d in bufs:
       r = self.rem_reads.get(d.name, 1) - 1
@@ -302,11 +302,11 @@ class SfpuEmitter:
     w: list[int] = []
     cache: dict[str, int] = {}   # dst_buf.name -> lreg (0..7)
     dirty: set[str] = set()
-    buf_obj: dict[str, ir.DstBuf] = {}
+    buf_obj: dict[str, mops.DstBuf] = {}
     lru: list[str] = []
 
-    def dst_row(d: ir.DstBuf) -> int: return self.layout.dst_base[d.name] * 8
-    def fmt_of(d: ir.DstBuf) -> int: return int(isa.SfpuFormat.INT32 if d.fmt is dtypes.i32 else isa.SfpuFormat.FP32)
+    def dst_row(d: mops.DstBuf) -> int: return self.layout.dst_base[d.name] * 8
+    def fmt_of(d: mops.DstBuf) -> int: return int(isa.SfpuFormat.INT32 if d.fmt is dtypes.i32 else isa.SfpuFormat.FP32)
 
     def drop_dead(names: list[str], keep: str | None = None) -> int | None:
       freed = None
@@ -329,7 +329,7 @@ class SfpuEmitter:
     def flush_all():
       for name in list(cache): flush_one(name)
 
-    def bind_reg(d: ir.DstBuf, r: int) -> int:
+    def bind_reg(d: mops.DstBuf, r: int) -> int:
       buf_obj[d.name] = d
       if d.name in cache:
         if cache[d.name] == r:
@@ -339,7 +339,7 @@ class SfpuEmitter:
       cache[d.name] = r; lru.append(d.name)
       return r
 
-    def ensure_reg(d: ir.DstBuf, load: bool, forbid: frozenset[int] | set[int] = frozenset()) -> int:
+    def ensure_reg(d: mops.DstBuf, load: bool, forbid: frozenset[int] | set[int] = frozenset()) -> int:
       buf_obj[d.name] = d
       if d.name in cache and cache[d.name] not in forbid:
         lru.remove(d.name); lru.append(d.name)
@@ -366,14 +366,14 @@ class SfpuEmitter:
       return free[0]
 
     for op in run:
-      if isinstance(op, ir.VImm):
+      if isinstance(op, mops.VImm):
         rd = ensure_reg(op.dst, load=False)
-        if isinstance(op.val, ir.SVal): w.append(int(isa.SFPMOV(src=L_C2, dest=rd)))
+        if isinstance(op.val, mops.SVal): w.append(int(isa.SFPMOV(src=L_C2, dest=rd)))
         else: _li_f32(w, rd, op.val, is_int=(op.fmt is not dtypes.fp32))
         dirty.add(op.dst.name)
-      elif isinstance(op, ir.VUnary):
+      elif isinstance(op, mops.VUnary):
         dead = self._consume(op.src)
-        if op.op in (ir.VecUnary.EXP, ir.VecUnary.RSQRT, ir.VecUnary.RCP, ir.VecUnary.SQRT):
+        if op.op in (mops.VecUnary.EXP, mops.VecUnary.RSQRT, mops.VecUnary.RCP, mops.VecUnary.SQRT):
           src_reg = cache.get(op.src.name)
           if src_reg is not None and (op.dst.name == op.src.name or op.src.name in dead): dirty.discard(op.src.name)
           elif src_reg is not None and op.src.name in dirty:
@@ -395,10 +395,10 @@ class SfpuEmitter:
           buf_obj[op.dst.name] = op.dst
           if src_reg is None:
             w.append(int(isa.SFPLOAD(lreg=L0, format=fmt_of(op.src), addr=dst_row(op.src))))
-          if op.op is ir.VecUnary.RCP: _emit_recip(w, L0, L1, L2, L3)
-          elif op.op is ir.VecUnary.EXP: _emit_exp(w, L0, L1, L2, L3, L4, L5, L6, L7)
-          elif op.op is ir.VecUnary.RSQRT: _emit_rsqrt(w, L0, L6, L1, L2, L3, L4, L5)
-          elif op.op is ir.VecUnary.SQRT:
+          if op.op is mops.VecUnary.RCP: _emit_recip(w, L0, L1, L2, L3)
+          elif op.op is mops.VecUnary.EXP: _emit_exp(w, L0, L1, L2, L3, L4, L5, L6, L7)
+          elif op.op is mops.VecUnary.RSQRT: _emit_rsqrt(w, L0, L6, L1, L2, L3, L4, L5)
+          elif op.op is mops.VecUnary.SQRT:
             w.append(int(isa.SFPMOV(src=L0, dest=L7)))
             _emit_rsqrt(w, L0, L6, L1, L2, L3, L4, L5)
             w.append(int(isa.SFPMUL(a=L0, b=L7, c=L_ZERO, dest=L0)))
@@ -409,13 +409,13 @@ class SfpuEmitter:
           if op.dst.name == op.src.name: rd = rs
           elif freed is not None: rd = bind_reg(op.dst, freed)
           else: rd = ensure_reg(op.dst, load=False, forbid={rs})
-          if op.op is ir.VecUnary.NEG: w.append(int(isa.SFPMUL(a=rs, b=L_NEG1, c=L_ZERO, dest=rd)))
-          elif op.op is ir.VecUnary.NOT: w.append(int(isa.SFPNOT(src=rs, dest=rd)))
-          elif op.op is ir.VecUnary.RND_BF16: w.append(int(isa.SFP_STOCH_RND(src=rs, dest=rd, mode=1)))
+          if op.op is mops.VecUnary.NEG: w.append(int(isa.SFPMUL(a=rs, b=L_NEG1, c=L_ZERO, dest=rd)))
+          elif op.op is mops.VecUnary.NOT: w.append(int(isa.SFPNOT(src=rs, dest=rd)))
+          elif op.op is mops.VecUnary.RND_BF16: w.append(int(isa.SFP_STOCH_RND(src=rs, dest=rd, mode=1)))
           else: raise ValueError(f"unknown VUnary op {op.op}")
           dirty.add(op.dst.name)
-      elif isinstance(op, ir.VBin):
-        if isinstance(op.b, ir.DstBuf):
+      elif isinstance(op, mops.VBin):
+        if isinstance(op.b, mops.DstBuf):
           if op.a.name == op.b.name:
             ra = rb = ensure_reg(op.a, load=True)
           else:
@@ -437,21 +437,21 @@ class SfpuEmitter:
         if op.dst.name == op.a.name: rd = ra
         elif freed is not None: rd = bind_reg(op.dst, freed)
         else: rd = ensure_reg(op.dst, load=False, forbid={ra, rb})
-        if op.op is ir.VecBin.ADD: w.append(int(isa.SFPADD(a=L_ONE, b=ra, c=rb, dest=rd)))
-        elif op.op is ir.VecBin.SUB: w.append(int(isa.SFPMAD(a=L_ONE, b=ra, c=rb, dest=rd, mode=2)))
-        elif op.op is ir.VecBin.MUL: w.append(int(isa.SFPMUL(a=ra, b=rb, c=L_ZERO, dest=rd)))
-        elif op.op in (ir.VecBin.MIN, ir.VecBin.MAX):
+        if op.op is mops.VecBin.ADD: w.append(int(isa.SFPADD(a=L_ONE, b=ra, c=rb, dest=rd)))
+        elif op.op is mops.VecBin.SUB: w.append(int(isa.SFPMAD(a=L_ONE, b=ra, c=rb, dest=rd, mode=2)))
+        elif op.op is mops.VecBin.MUL: w.append(int(isa.SFPMUL(a=ra, b=rb, c=L_ZERO, dest=rd)))
+        elif op.op in (mops.VecBin.MIN, mops.VecBin.MAX):
           t = temp_reg({ra, rb, rd})
           w.append(int(isa.SFPMOV(src=rb, dest=t)))   # copy b first: rd may reuse b's register when b dies here
           w.append(int(isa.SFPMOV(src=ra, dest=rd)))
           w.append(int(isa.SFPSWAP(src=t, dest=rd, mode=1)))
-          if op.op is ir.VecBin.MAX: w.append(int(isa.SFPMOV(src=t, dest=rd)))
-        elif op.op is ir.VecBin.AND: w.append(int(isa.SFPAND(imm=ra, src=rb, dest=rd, mode=1)))
-        elif op.op is ir.VecBin.OR: w.append(int(isa.SFPOR(imm=ra, src=rb, dest=rd, mode=1)))
-        elif op.op is ir.VecBin.IADD:
+          if op.op is mops.VecBin.MAX: w.append(int(isa.SFPMOV(src=t, dest=rd)))
+        elif op.op is mops.VecBin.AND: w.append(int(isa.SFPAND(imm=ra, src=rb, dest=rd, mode=1)))
+        elif op.op is mops.VecBin.OR: w.append(int(isa.SFPOR(imm=ra, src=rb, dest=rd, mode=1)))
+        elif op.op is mops.VecBin.IADD:
           if rd != ra: w.append(int(isa.SFPMOV(src=ra, dest=rd)))
           w.append(int(isa.SFPIADD(src=rb, dest=rd, mode=4)))
-        elif op.op is ir.VecBin.ISUB:
+        elif op.op is mops.VecBin.ISUB:
           # SFPIADD(mode=6) computes dest = src - dest, so to compute ra - rb into rd:
           t = temp_reg({ra, rb, rd})
           w.append(int(isa.SFPMOV(src=rb, dest=t)))
@@ -459,24 +459,24 @@ class SfpuEmitter:
           w.append(int(isa.SFPMOV(src=t, dest=rd)))
         else: raise ValueError(f"unknown VBin op {op.op}")
         dirty.add(op.dst.name)
-      elif isinstance(op, ir.VSel):
+      elif isinstance(op, mops.VSel):
         flush_all()
-        self._consume(*(x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, ir.DstBuf)))
+        self._consume(*(x for x in (op.lhs, op.rhs, op.t, op.f) if isinstance(x, mops.DstBuf)))
         buf_obj[op.dst.name] = op.dst
         w.append(int(isa.SFPLOAD(lreg=L0, format=fmt_of(op.lhs), addr=dst_row(op.lhs))))
         rhs = L1
-        if isinstance(op.rhs, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L1, format=fmt_of(op.rhs), addr=dst_row(op.rhs))))
+        if isinstance(op.rhs, mops.DstBuf): w.append(int(isa.SFPLOAD(lreg=L1, format=fmt_of(op.rhs), addr=dst_row(op.rhs))))
         elif (rhs := _const_lreg(op.rhs)) is None: rhs = L1; _li_f32(w, L1, op.rhs)
         w.append(int(isa.SFPMAD(a=L_ONE, b=L0, c=rhs, dest=L0, mode=2)))
         t = L2
-        if isinstance(op.t, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L2, format=fmt_of(op.t), addr=dst_row(op.t))))
+        if isinstance(op.t, mops.DstBuf): w.append(int(isa.SFPLOAD(lreg=L2, format=fmt_of(op.t), addr=dst_row(op.t))))
         elif (t := _const_lreg(op.t)) is None: t = L2; _li_f32(w, L2, op.t)
-        if isinstance(op.f, ir.DstBuf): w.append(int(isa.SFPLOAD(lreg=L3, format=fmt_of(op.f), addr=dst_row(op.f))))
+        if isinstance(op.f, mops.DstBuf): w.append(int(isa.SFPLOAD(lreg=L3, format=fmt_of(op.f), addr=dst_row(op.f))))
         else: _li_f32(w, L3, op.f)
-        cmp_mode = {ir.Cmp.LT: 0, ir.Cmp.NE: 2, ir.Cmp.GE: 4, ir.Cmp.EQ: 6}.get(op.cmp)
+        cmp_mode = {mops.Cmp.LT: 0, mops.Cmp.NE: 2, mops.Cmp.GE: 4, mops.Cmp.EQ: 6}.get(op.cmp)
         if cmp_mode is None:
           w.append(int(isa.SFPMUL(a=L0, b=L_NEG1, c=L_ZERO, dest=L0)))
-          cmp_mode = 0 if op.cmp is ir.Cmp.GT else 4
+          cmp_mode = 0 if op.cmp is mops.Cmp.GT else 4
         w.append(int(isa.SFPENCC(imm=1, mode=2)))
         w.append(int(isa.SFPSETCC(src=L0, mode=cmp_mode)))
         w.append(int(isa.SFPMOV(src=t, dest=L3)))
@@ -493,14 +493,14 @@ class SfpuEmitter:
     for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
 
-  def emit_row_reduce(self, a: RvAsm, op: ir.VRowReduce):
+  def emit_row_reduce(self, a: RvAsm, op: mops.VRowReduce):
     """n 8x16 faces -> one face holding each row's sum (or max) over all n*16 columns, in every column.
     SFPLOAD at row g (+2) takes the even (odd) columns of rows g..g+3 as 4 rows x 8 lanes."""
     _clobber(self._known())
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8
     def combine(d: int, r: int, out: list[int]):
-      if op.op is ir.Reduce.ADD: out.append(int(isa.SFPADD(a=L_ONE, b=d, c=r, dest=d)))
+      if op.op is mops.Reduce.ADD: out.append(int(isa.SFPADD(a=L_ONE, b=d, c=r, dest=d)))
       else: out.append(int(isa.SFPSWAP(src=d, dest=r, mode=1)))
     ld = lambda r, row: int(isa.SFPLOAD(lreg=r, format=isa.SfpuFormat.FP32, addr=row))
     w: list[int] = []
@@ -518,7 +518,7 @@ class SfpuEmitter:
             int(isa.SFPSTORE(lreg=L0, format=isa.SfpuFormat.FP32, addr=drow + g + 2))]
     self._emit_words(a, w)
 
-  def emit_expand(self, a: RvAsm, op: ir.VExpand):
+  def emit_expand(self, a: RvAsm, op: mops.VExpand):
     _clobber(self._known())
     self._consume(op.src)
     srow, drow = self.layout.dst_base[op.src.name] * 8, self.layout.dst_base[op.dst.name] * 8

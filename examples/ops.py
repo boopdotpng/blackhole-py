@@ -1,6 +1,7 @@
 """Kernels in the tiled style, brought up one at a time. Tensors are T(8) (8x16 tiles) unless noted; indices are tile
 coordinates. Every core runs the whole kernel; k.core_id (0..k.num_cores-1) picks its share. `for` over `range` is a
-device loop. Run this file to check each kernel on card 0 against numpy."""
+device loop. Run this file to check each kernel on card 0 against numpy; `--uir` prints each kernel's traced UIR
+instead (no card)."""
 import numpy as np
 import tinybh as bh
 from tinybh import dtypes
@@ -106,7 +107,22 @@ def _pad(rng):
   print(f"{'PASS' if good else 'FAIL'}  x + 1 [9,40] pad columns zero" + ("" if good else f": {pad[:9, :4]}"))
   return ok and good
 
+def _uir():
+  """Trace every kernel above at the shapes checked below (no card needed) and print its UIR."""
+  from types import SimpleNamespace
+  def B(shape, dt, layout=T(8)): return SimpleNamespace(shape=shape, dtype=dt, layout=layout, host=False)
+  bf, f32 = dtypes.bf16, dtypes.fp32
+  for k in (add.trace(B((20, 300), bf), B((20, 300), f32), B((20, 300), bf)),
+            matmul.trace(B((20, 100), bf), B((100, 40), bf, T(16)), B((20, 40), f32), kb=1),
+            projection.trace(B((80, 256), bf), B((256, 416), bf, T(16)), B((80, 416), f32), kb=4),
+            rmsnorm.trace(B((5, 2304), bf), B((8, 2304), f32), B((5, 2304), f32)),
+            plus_one.trace(B((9, 40), f32), B((9, 40), f32))):
+    print(f"── {k.name} " + "─" * 60)
+    print(k.uir() + "\n")
+
 if __name__ == "__main__":
+  import sys
+  if "--uir" in sys.argv: _uir(); raise SystemExit(0)
   rng = np.random.default_rng(0)
   ok = True
   a, b = rng.standard_normal((20, 300)).astype(np.float32), rng.standard_normal((20, 300)).astype(np.float32)
