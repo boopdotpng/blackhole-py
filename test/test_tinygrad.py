@@ -56,7 +56,6 @@ PROGRAMS = {
 }
 # name: what refuses each of its kernels (a substring of the NotImplementedError), None for a kernel that lowers
 REFUSED: dict[str, tuple[str | None, ...]] = {
-  "sum_first": ("not on a tile boundary",),
   "transpose": ("a transposed operand",),
   "matmul":    ("contractions (matmul) aren't tiled yet",),
 }

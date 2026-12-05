@@ -94,7 +94,11 @@ def accesses(k: UOp, out_pitch: int | None = None) -> list[Access]:
       elif red is not None:
         role = "A"
         pitch, why = (a[row], "A operand [M x K]") if has(row) else (n, "A operand, one row")
-      elif has(col) and a[col] == 1: pitch, why = (a[row], "tile rows") if has(row) else (n, "one row")
+      elif has(col) and a[col] == 1 and has(row): pitch, why = a[row], "tile rows"
+      elif has(col) and a[col] == 1:
+        # no tile rows, but a loop stepping the index by whole rows (e.g. a gather's token): one row of tiles per step
+        steps = [s for v, s in a.items() if v is not None and v is not col and s >= _extent(col)]
+        pitch, why = (min(steps), "one row per step") if steps else (n, "one row")
       elif has(col): pitch, why = a[col], "seen transposed"
       elif has(row): pitch, why = a[row], "column vector"
       elif all(v is None for v in a): pitch, why = max(n, 1), "scalar"
