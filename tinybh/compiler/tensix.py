@@ -7,7 +7,7 @@ from ..dtype import DType, dtypes
 from . import cfg, isa
 from .alloc import Layout
 from .rv import RvAsm, Scalar, T0, T1, T2, base, l1_ptr
-from .ttops import Ring, TTOps, code, dst_base, is_tt, operands, value
+from .ttops import Ring, TTOps, code, dst_base, is_tt, operands, ring_of, value
 
 FMT_MAP = {
   dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
@@ -122,11 +122,11 @@ def _runtime_dma_addr(a: RvAsm, gpr: int):
   a.emit(isa.or_(rd=T1, rs1=T1, rs2=a.const(int(isa.SETDMAREG(half_reg=2 * gpr + 1)), T2)))
   _push_runtime_tt(a, T1)
 
-def _transfer(a: RvAsm, ring: Ring, off: int, layout: Layout, *, is_prod: bool, cfg_word: int, gpr: int, wait_cond: isa.Wait,
+def _transfer(a: RvAsm, ring: Ring, off: int, *, is_prod: bool, cfg_word: int, gpr: int, wait_cond: isa.Wait,
               name: str, issue):
   """Point the unpacker / packer at `off` in this core's slot of `ring` (a runtime address: written through a Tensix
   GPR) and run `issue`, as a shared helper."""
-  l1_ptr(a, layout, ring, off, T0, None if is_prod else "trisc0")
+  l1_ptr(a, ring, off, T0, consumer=not is_prod)
   def transfer(asm):
     _runtime_dma_addr(asm, gpr)
     asm.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.THCON | wait_cond))
@@ -211,7 +211,7 @@ class UnpackEmitter:
       asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
       for j in range(faces):
         asm.tt(isa.UNPACR(unpacker=0, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
-    _transfer(a, self.layout.ring(operands(u)[0]), 0, self.layout, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
+    _transfer(a, ring_of(operands(u)[0]), 0, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
               wait_cond=isa.Wait.UNPACK0, name=f"unpack_0_{x}_{faces}_{step}_{int(to_dst)}", issue=unpack)
 
 # ---- TRISC1: FPU ----
@@ -258,7 +258,7 @@ class PackEmitter:
 
   def job(self, u: UOp) -> _Pack:
     o = operands(u)   # Dst, faces, edge, nbytes, slot
-    return _Pack(self.layout.ring(o[4]), 0, dst_base(o[0]), self.layout.fmt(u), int(value(o[1])))
+    return _Pack(ring_of(o[4]), 0, dst_base(o[0]), self.layout.fmt(u), int(value(o[1])))
   @staticmethod
   def pacr_count(p: _Pack) -> int: return max(1, (p.n * 128 + 63) // 64)
 
@@ -351,5 +351,5 @@ class PackEmitter:
       asm.tt(isa.SETADCZW(counters=isa.Adc.PACK, mask=0x5))
       asm.tt(isa.STALLWAIT(stall=isa.Stall.CFG, wait=isa.Wait.PACK0))
       asm.tt(isa.MOP(template=1) if n_pacr >= 2 else isa.PACR(addr_mod=1, last=1))
-    _transfer(a, p.ring, p.off, self.layout, is_prod=True, cfg_word=c.l1_dest_addr.word, gpr=6, wait_cond=isa.Wait.PACK0,
+    _transfer(a, p.ring, p.off, is_prod=True, cfg_word=c.l1_dest_addr.word, gpr=6, wait_cond=isa.Wait.PACK0,
               name=f"pack_{int(n_pacr >= 2)}", issue=pack)

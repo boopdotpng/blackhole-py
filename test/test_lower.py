@@ -88,7 +88,7 @@ class TestLower(unittest.TestCase):
       for r, lin in p.cores.items():
         for body in loop_bodies(lin):
           for u in body:
-            if is_tt(u) and code(u).name.startswith("RING_"): count[(operands(u)[0].arg.name, code(u), r)] += 1
+            if is_tt(u) and code(u).name.startswith("RING_"): count[(operands(u)[0], code(u), r)] += 1
       rings = {k[0] for k in count}
       for ring in rings:
         mine = {(c, r): n for (g, c, r), n in count.items() if g == ring}

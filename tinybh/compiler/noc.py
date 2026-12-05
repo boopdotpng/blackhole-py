@@ -7,7 +7,7 @@ from .. import fw
 from . import isa
 from .alloc import Layout
 from .rv import A0, A1, A2, A3, A4, A5, A6, A7, RA, RvAsm, Scalar, T0, T1, T2, ZERO, l1_ptr
-from .ttops import Param, Role, TTOps, code, operands, param_of, src0, value
+from .ttops import Param, Role, TTOps, code, operands, param_of, ring_of, src0, value
 
 # What a firmware call may overwrite: the RISC-V calling convention's caller-saved registers, minus t3..t6, which the
 # worker firmware is built never to touch (fw.WORKER_FIXED_REGS). The allocator keeps live values elsewhere.
@@ -32,7 +32,7 @@ def emit_dma(a: RvAsm, u: UOp, layout: Layout, params: dict[int, Param], niu: in
   is_wr = code(u) is TTOps.L1_TO_DRAM
   o = operands(u)
   slot, off, nbytes = (o[0], o[1], o[2]) if is_wr else (o[2], o[0], o[1])
-  l1_ptr(a, layout, layout.ring(slot), 0, A2, ROLE[niu] if is_wr else None)
+  l1_ptr(a, ring_of(slot), 0, A2, consumer=is_wr)
   _mov(a, A0, off)
   a.emit(isa.addi(rd=A1, rs1=a.args, imm=params[param_of(src0(u)).arg.slot].offset))
   _mov(a, A3, int(value(nbytes)))

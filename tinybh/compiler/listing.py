@@ -6,7 +6,7 @@ from enum import Enum, Flag
 from tinygrad.uop.ops import Ops, UOp
 from ..helpers import ansilen, colored, ljust
 from . import isa
-from .ttops import ROLES, TTOps, code, is_ring, is_tt, operands, src0, value
+from .ttops import ROLES, TTOps, code, is_ring, is_tt, operands, ring_of, src0, value
 
 # ---- IR ----
 
@@ -29,8 +29,9 @@ def format_ir(ops: list[UOp], *, color: bool | None = None) -> list[str]:
     while u.op in (Ops.CAST, Ops.AFTER): u = u.src[0]
     if u.op is Ops.CONST: return f"{u.arg:g}" if isinstance(u.arg, float) else str(u.arg)
     if u in names: return names[u]
+    if is_ring(u): return f"l1@{ring_of(u).addr:#x}"
     if is_tt(u): return code(u).name.lower()
-    if is_ring(u) or u.op is Ops.PARAM: return u.arg.name or f"p{u.arg.slot}"
+    if u.op is Ops.PARAM: return u.arg.name or f"p{u.arg.slot}"
     return u.op.name.lower()
   lines, depth = [], 0
   for u in ops:
@@ -44,7 +45,7 @@ def format_ir(ops: list[UOp], *, color: bool | None = None) -> list[str]:
     elif u.op in _SCALAR:
       names[u], n = f"s{n}", n + 1
       lines.append(f"{pad}{colored(names[u], dim=True, on=color)} = {v(u.src[0])} {_SCALAR[u.op]} {v(u.src[1])}")
-    elif is_tt(u) and code(u) is not TTOps.RECV:
+    elif is_tt(u) and code(u) not in (TTOps.RECV, TTOps.RING):
       k, o, s0 = code(u), operands(u), src0(u)
       if k is TTOps.STALL: args = f"{_flags(o[0], isa.Stall)} until {_flags(o[1], isa.Wait)}"
       elif k.name.startswith("SEM_"): args = f"sem{value(o[0])}" + (f"  stall={_flags(o[1], isa.Stall)}" if "WAIT" in k.name else "")

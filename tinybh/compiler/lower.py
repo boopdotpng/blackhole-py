@@ -28,7 +28,7 @@ from tinygrad.uop.ops import AxisType, Ops, UOp
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
-from .ttops import CORE, MATH, ROLES, TO_DST, dst_of, Param, Ring, Role, Space, TTOps, code, imm, is_tt, operands, param_of, src0, tt, value
+from .ttops import CORE, MATH, ROLES, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
@@ -185,8 +185,8 @@ class Split:
     self.last: dict[Role, UOp | None] = {r: None for r in ROLES}
     self.new: dict[UOp, UOp] = {}                         # worker instruction -> its copy on its core
     self.subst: dict[Role, dict[UOp, UOp]] = {r: {} for r in ROLES}   # worker RANGE -> the core's RANGE
-    self.rings: dict[UOp, Ring] = {}                      # ring PARAM -> its shape and ends
-    self.ring_of: dict[UOp, UOp] = {}                     # worker instruction with an L1 value -> its ring
+    self.rings = alloc.Rings()
+    self.ring_of: dict[UOp, UOp] = {}                     # worker instruction with an L1 value -> its RING
     self.unit: str | None = None
     self.dirty = self.pending = False
     self.isel: dict[UOp, UOp] = {}
@@ -250,11 +250,7 @@ class Split:
       self.new[u] = v = self.ins(role, k, src0(u), *ops, *extra)
       return v
     if k in L1_VALUES:   # the producer of a ring: reserve a slot, fill it, publish it
-      nbytes = int(value(operands(u)[-1]))
-      ring = UOp.param(len(self.rings), tdt.uint8, nbytes, addrspace=AddrSpace.LOCAL, name=f"l1_{len(self.rings)}")
-      cons = "trisc0" if k is TTOps.DRAM_TO_L1 else "ncrisc"
-      self.rings[ring] = Ring(f"l1_{len(self.rings)}", nbytes, self.args[param_of(src0(u)).arg.slot].dtype, role, cons)
-      self.ring_of[u] = ring
+      self.ring_of[u] = ring = self.rings.new(int(value(operands(u)[-1])))
     if k is TTOps.DRAM_TO_L1:
       ops = tuple(self.operand(role, o) for o in operands(u))
       slot = self.ins(role, TTOps.RING_RESERVE, None, ring)
@@ -342,8 +338,8 @@ def program(lin: list[UOp], args: dict[int, Arg]) -> list[UOp]:
   """What a core's image is made from: scalars, loops, ifs and instructions. CONSTs (immediates), CASTs / AFTERs (the
   same register), RECVs (a Dst value another TRISC made), rings and buffer arguments emit no code."""
   def keep(u: UOp) -> bool:
-    if u.op is Ops.PARAM: return u.arg.addrspace not in (AddrSpace.LOCAL, AddrSpace.REG) and (a := args.get(u.arg.slot)) is not None and a.layout is None
-    if is_tt(u): return code(u) is not TTOps.RECV
+    if u.op is Ops.PARAM: return u.arg.addrspace is not AddrSpace.REG and (a := args.get(u.arg.slot)) is not None and a.layout is None
+    if is_tt(u): return code(u) not in (TTOps.RECV, TTOps.RING)
     return u.op in rv.SCALAR_OPS or u.op in (Ops.SPECIAL, Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF)
   return [u for u in lin if keep(u)]
 
@@ -406,7 +402,7 @@ def lower(sink: UOp, args: list[Arg]) -> tuple[dict[str, bytes], alloc.Layout, d
   worker = linearize(alloc.alloc_dst(linearize(UOp.sink(b.last))))
   graphs, s = split(worker, amap)
   cores = {r: program(linearize(g), amap) for r, g in graphs.items()}
-  lay = alloc.alloc_layout(s.rings, amap)
+  lay = s.rings.layout(amap)
   params = {a.slot: Param(a.name, 8 * a.slot, Space.ARG if a.layout is None else Space.HOST if a.host else Space.DRAM, a.dtype)
             for a in args}
   return images(cores, lay, params), lay, cores, [params[a.slot] for a in args]

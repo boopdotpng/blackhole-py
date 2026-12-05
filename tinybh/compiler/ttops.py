@@ -20,7 +20,7 @@ since `.call()` rejects a body whose src0 still has the kernel's ranges in it.""
 from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import Literal, NamedTuple
 from tinygrad.dtype import AddrSpace, dtypes as tdt
 from tinygrad.uop import FastEnum, auto
 from tinygrad.uop.ops import CallInfo, NativeInfo, Ops, UOp
@@ -49,6 +49,7 @@ class TTOps(FastEnum):
   DRAM_TO_L1 = auto()     # (offset, nbytes[, slot]) -> the tile in an L1 ring slot
   L1_TO_DRAM = auto()     # (tile in L1, offset, nbytes); after the split the tile is the RING_WAIT slot
   # rings: L1 circular buffers between two cores, added by the split
+  RING = auto()           # (addr, ctrl, unit, depth): a ring and where it is (alloc.Rings); no code
   RING_RESERVE = auto()   # producer: wait for a free slot -> the slot
   RING_PUSH = auto()      # producer: publish the slot
   RING_WAIT = auto()      # consumer: wait for a filled slot -> the slot
@@ -79,14 +80,12 @@ MATH = (TTOps.SRCA_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
                            TTOps.UNPACK_SRCA: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
 
-@dataclass(frozen=True)
-class Ring:
-  """An L1 ring the split made for a value crossing from core `prod` to core `cons`: `depth` slots of `nbytes`."""
-  name: str; nbytes: int; dtype: DType; prod: Role; cons: Role; depth: int = 2
+class Ring(NamedTuple):
+  """A RING's operands: `depth` slots of `unit` bytes at L1 `addr`, its byte counters at `ctrl` (the producer's at +0,
+  the consumer's at +16)."""
+  addr: int; ctrl: int; unit: int; depth: int
   @property
-  def unit(self) -> int: return (self.nbytes + 63) & ~63   # bytes one slot takes: ring counters count bytes
-  @property
-  def ring(self) -> int: return self.unit * self.depth     # addresses wrap here
+  def ring(self) -> int: return self.unit * self.depth   # addresses wrap here
 
 def tt(op: TTOps, src0: UOp | None, *operands: UOp, after: tuple[UOp, ...] = ()) -> UOp:
   """The instruction `op` implementing `src0`, on `operands`, ordered after `after` on its core."""
@@ -122,7 +121,12 @@ def last_reads(u: UOp) -> int:
   """An SFPU instruction's inputs read for the last time here: bit i for input i (set by the Dst allocation)."""
   return int(value(operands(u)[-1]))
 
-def is_ring(u: UOp) -> bool: return u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.LOCAL
+def ring(r: Ring) -> UOp: return tt(TTOps.RING, None, *(imm(x) for x in r))
+def is_ring(u: UOp) -> bool: return is_tt(u) and code(u) is TTOps.RING
+def ring_of(u: UOp) -> Ring:
+  """The ring of a RING or of a slot in it (RING_RESERVE / RING_WAIT)."""
+  if code(u) is not TTOps.RING: u = operands(u)[0]
+  return Ring(*(int(value(o)) for o in operands(u)))
 def is_imm(u: UOp) -> bool:
   while u.op is Ops.CAST: u = u.src[0]
   return u.op is Ops.CONST
@@ -138,6 +142,7 @@ def render(u: UOp) -> str:
   from . import isa
   def flags(v, kind) -> str: return "|".join(f.name.lower() for f in kind if f.bit_count() == 1 and int(value(v)) & f) or "-"
   def name(x: UOp) -> str:
+    if is_ring(x): return f"l1@{ring_of(x).addr:#x}"
     if is_tt(x): return code(x).name.lower()
     if x.op is Ops.CONST or (x.op is Ops.CAST and x.src[0].op is Ops.CONST): return str(value(x))
     if x.op is Ops.PARAM and x.arg.name: return x.arg.name

@@ -1,41 +1,25 @@
 """Allocation for one kernel: Dst faces for the Dst values (alloc_dst, a rewrite of the worker's instructions), and L1
-addresses of the rings and their counters (hot control words first)."""
+for the rings and their counters (Rings, as the split makes them)."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from ..dtype import DType
-from .ttops import MATH, TO_DST, Ring, Role, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, src0, tt, value
+from .ttops import MATH, TO_DST, Ring, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, ring, src0, tt, value
 
 @dataclass
 class Layout:
-  l1_addr: dict[str, int] = field(default_factory=dict)
-  cb_addr: dict[str, int] = field(default_factory=dict)   # (1 + n_cons)*16B per ring: prod at +0, cons[i] at +16*(1+i)
-  cb_prod_role: dict[str, Role] = field(default_factory=dict)
-  cb_cons_roles: dict[str, tuple[Role, ...]] = field(default_factory=dict)
-  ctrl_end: int = fw.CTRL_BASE                       # hot L1 control region [CTRL_BASE..ctrl_end)
+  """What a kernel's images need from the allocation besides their instructions: the hot L1 control window the rings'
+  counters take ([CTRL_BASE, ctrl_end), zeroed after each kernel), the end of L1 data, and the arguments' formats."""
+  ctrl_end: int = fw.CTRL_BASE
   l1_end: int = fw.CTRL_BASE
-  rings: dict[UOp, Ring] = field(default_factory=dict)   # ring PARAM -> ring
   args: dict = field(default_factory=dict)               # PARAM slot -> uir.Arg
 
   @property
   def ctrl_bytes(self) -> int: return self.ctrl_end - fw.CTRL_BASE
-
-  def ring(self, u: UOp) -> Ring:
-    """The ring of a ring PARAM or of a slot (RING_RESERVE / RING_WAIT)."""
-    return self.rings[u if u in self.rings else operands(u)[0]]
   def fmt(self, u: UOp) -> DType:
     """The storage format of the argument an instruction (UNPACK, PACK, DMA) reads or writes."""
     return self.args[param_of(src0(u)).arg.slot].dtype
-
-  def cb_cons_offsets(self, name: str) -> tuple[int, ...]:
-    n = max(1, len(self.cb_cons_roles.get(name, ())))
-    return tuple(16 * (1 + i) for i in range(n))
-
-  def cb_cons_offset(self, name: str, role: Role | None) -> int:
-    cons = self.cb_cons_roles.get(name, ())
-    if len(cons) <= 1 or role not in cons: return 16
-    return 16 * (1 + cons.index(role))
 
 def _align(x: int, a: int) -> int: return (x + a - 1) & ~(a - 1)
 
@@ -83,33 +67,15 @@ def alloc_dst(worker: list[UOp]) -> UOp:
     new[u] = tt(code(u), src0(u), *ops, after=tuple(new[a] for a in after(u)))
   return new[worker[-1]]
 
-def alloc_layout(rings: dict[UOp, Ring], args: dict) -> Layout:
-  """L1 for the rings: counters in the hot control window, data after it."""
-  lay = Layout(rings=rings, args=args)
-  for r in rings.values(): lay.cb_prod_role[r.name], lay.cb_cons_roles[r.name] = r.prod, (r.cons,)
-  used: list[tuple[int, int, str]] = []
-  def reserve(addr: int, size: int, name: str):
-    end = addr + size
-    if addr < fw.CTRL_BASE or end > fw.L1_SIZE:
-      raise MemoryError(f"{name} [{addr:#x}..{end:#x}) outside worker L1 [{fw.CTRL_BASE:#x}..{fw.L1_SIZE:#x})")
-    for a, b, prev in used:
-      if addr < b and a < end: raise MemoryError(f"L1 overlap between {name} [{addr:#x}..{end:#x}) and {prev} [{a:#x}..{b:#x})")
-    used.append((addr, end, name))
-
-  cursor = fw.CTRL_BASE
-  def alloc_next(size: int, align: int, name: str) -> int:
-    nonlocal cursor
-    cursor = _align(cursor, align)
-    reserve(cursor, size, name)
-    addr, cursor = cursor, cursor + size
-    return addr
-
-  # Ring counters first so they sit in one 4 KiB GP_L1 window (1-insn lw/sw)
-  for r in rings.values(): lay.cb_addr[r.name] = alloc_next((1 + len(lay.cb_cons_roles[r.name])) * 16, 16, f"cb:{r.name}")
-  lay.ctrl_end = _align(cursor, 64)
-  if lay.ctrl_end - fw.CTRL_BASE > fw.CTRL_MAX:
-    raise MemoryError(f"control region ({lay.ctrl_end - fw.CTRL_BASE} B of ring counters) exceeds CTRL_MAX ({fw.CTRL_MAX} B)")
-  cursor = max(cursor, fw.CTRL_BASE + fw.CTRL_MAX)   # data stays clear of the control window zeroed after each kernel
-  for r in rings.values(): lay.l1_addr[r.name] = alloc_next(r.unit * r.depth, 64, f"l1:{r.name}")
-  lay.l1_end = cursor
-  return lay
+class Rings:
+  """L1 for the rings, as the split makes them: the counters (32 B a ring) in the hot control window, so they sit in one
+  4 KiB GP_L1 window (one-instruction lw / sw), and the slots after the window."""
+  def __init__(self): self.ctrl, self.data = fw.CTRL_BASE, fw.CTRL_BASE + fw.CTRL_MAX
+  def new(self, nbytes: int, depth: int = 2) -> UOp:
+    r = Ring(self.data, self.ctrl, _align(nbytes, 64), depth)
+    self.ctrl, self.data = self.ctrl + 32, self.data + r.ring
+    if self.ctrl - fw.CTRL_BASE > fw.CTRL_MAX: raise MemoryError(f"ring counters exceed CTRL_MAX ({fw.CTRL_MAX} B)")
+    if self.data > fw.L1_SIZE: raise MemoryError(f"rings end at {self.data:#x}, past worker L1 ({fw.L1_SIZE:#x})")
+    return ring(r)
+  def layout(self, args: dict) -> Layout:
+    return Layout(ctrl_end=_align(self.ctrl, 64), l1_end=self.data, args=args)

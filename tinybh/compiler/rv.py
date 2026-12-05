@@ -6,7 +6,7 @@ from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from . import isa
 from .alloc import Layout
-from .ttops import TTOps, Ring, Role, code, is_dst_reg, is_ring, is_tt, operands
+from .ttops import TTOps, Ring, Role, code, is_dst_reg, is_tt, operands, ring_of
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
@@ -45,7 +45,7 @@ def scalar_uses(u: UOp) -> list[UOp]:
   """The scalar registers u reads."""
   if u.op in SCALAR_OPS: srcs: tuple[UOp, ...] = u.src
   elif u.op in (Ops.RANGE, Ops.IF): srcs = u.src[:1]
-  elif is_tt(u): srcs = tuple(o for o in operands(u) if not is_tt(o) and not is_ring(o) and not is_dst_reg(o))
+  elif is_tt(u): srcs = tuple(o for o in operands(u) if not is_tt(o) and not is_dst_reg(o))
   else: srcs = ()
   return [v for s in srcs if isinstance(v := base(s), UOp)]
 
@@ -285,13 +285,13 @@ def _mod(a: RvAsm, r: int, m: int, tmp: int):
     else: a.li(tmp, m - 1); a.emit(isa.and_(rd=r, rs1=r, rs2=tmp))
   else: a.li(tmp, m); a.emit(isa.remu(rd=r, rs1=r, rs2=tmp))
 
-def l1_ptr(a: RvAsm, layout: Layout, ring: Ring, off: Scalar, rd: int, role: Role | None = None) -> int:
-  """rd = address of `ring + off` in its current slot: the producer's when `role` is None, else that consumer's.
+def l1_ptr(a: RvAsm, ring: Ring, off: Scalar, rd: int, consumer: bool = False) -> int:
+  """rd = address of `ring + off` in its current slot: the producer's, or the consumer's.
   Clobbers T1, T2 (and T0 unless rd is T0)."""
-  a.addr_reg(layout.l1_addr[ring.name], off, rd)
+  a.addr_reg(ring.addr, off, rd)
   if ring.depth > 1:
     tmp = T2 if rd == T0 else T0
-    a.lw_abs(T1, layout.cb_addr[ring.name] + (0 if role is None else layout.cb_cons_offset(ring.name, role)), tmp)
+    a.lw_abs(T1, ring.ctrl + (16 if consumer else 0), tmp)
     _mod(a, T1, ring.ring, T2)   # byte counter -> offset in the ring
     a.emit(isa.add(rd=rd, rs1=rd, rs2=T1))
   return rd
@@ -388,7 +388,7 @@ def emit_role(ops: list[UOp], layout: Layout, lower_op: Callable[[RvAsm, UOp], N
     elif u.op is Ops.ENDIF:
       a.label(labels.pop()[0])
       if flow is not None: flow.st.if_exit()
-    elif is_tt(u) and code(u) in _RING_KIND: _emit_ring(a, u, layout, role)
+    elif is_tt(u) and code(u) in _RING_KIND: _emit_ring(a, u)
     else: lower_op(a, u)
 
   if frame: a.emit(isa.addi(rd=SP, rs1=SP, imm=frame))
@@ -431,11 +431,11 @@ def _emit_sbin(a: RvAsm, kind: str, lhs: Scalar, rhs: Scalar, rd: int):
 
 _RING_KIND = {TTOps.RING_RESERVE: "reserve", TTOps.RING_PUSH: "push", TTOps.RING_WAIT: "wait", TTOps.RING_POP: "pop"}
 
-def _emit_ring(a: RvAsm, u: UOp, layout: Layout, role: Role):
+def _emit_ring(a: RvAsm, u: UOp):
   """Byte FIFO: prod / cons[i] count bytes, a slot at a time. reserve: spin while used > ring - slot; wait: spin while
   used < slot."""
-  kind, ring = _RING_KIND[code(u)], layout.ring(operands(u)[0])
-  addr, n = layout.cb_addr[ring.name], ring.unit
+  kind, ring = _RING_KIND[code(u)], ring_of(u)
+  addr, n = ring.ctrl, ring.unit
   def bump(off: int):
     a.emit(isa.fence())
     a.lw_abs(T1, addr + off, T0)
@@ -444,7 +444,7 @@ def _emit_ring(a: RvAsm, u: UOp, layout: Layout, role: Role):
     a.sw_abs(addr + off, T1, T0)
     a.emit(isa.fence())
   if kind == "reserve":
-    for coff in layout.cb_cons_offsets(ring.name):
+    for coff in (16,):   # one consumer
       l_spin = a.new_label("cb_res")
       a.label(l_spin)
       a.emit(isa.fence())
@@ -455,7 +455,7 @@ def _emit_ring(a: RvAsm, u: UOp, layout: Layout, role: Role):
       a.branch(isa.bltu, T2, T1, l_spin)                                   # full while used > ring - n
   elif kind == "push": bump(0)
   elif kind == "wait":
-    coff = layout.cb_cons_offset(ring.name, role)
+    coff = 16
     l_spin = a.new_label("cb_wait")
     a.label(l_spin)
     a.emit(isa.fence())
@@ -465,4 +465,4 @@ def _emit_ring(a: RvAsm, u: UOp, layout: Layout, role: Role):
     a.li(T2, n)
     a.branch(isa.bltu, T1, T2, l_spin)                                     # empty while used < n
     a.emit(isa.fence())
-  elif kind == "pop": bump(layout.cb_cons_offset(ring.name, role))
+  elif kind == "pop": bump(16)
