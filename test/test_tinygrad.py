@@ -53,11 +53,18 @@ PROGRAMS = {
   "gather_bf16": (lambda t, i: t[i].float(), [((100, 64), BF16), ((6,), I32)]),
   "transpose":  (lambda a: a.T.contiguous(), [((20, 300), F32)]),
   "matmul":     (lambda a, b: a @ b, [((20, 64), F32), ((64, 48), F32)]),
+  "matmul_bf16": (lambda a, b: a @ b, [((24, 128), BF16), ((128, 48), BF16)]),
+  "linear":     (lambda a, w: a @ w.T, [((20, 64), BF16), ((48, 64), BF16)]),   # w [N, K]: transposed into SrcA
+  "matvec":     (lambda a, b: a @ b, [((1, 128), BF16), ((128, 48), BF16)]),    # decode: one row
+  "vecmat_1d":  (lambda a, b: a @ b, [((128,), BF16), ((128, 40), BF16)]),
+  "ragged_k":   (lambda a, b: a @ b, [((20, 100), BF16), ((100, 40), BF16)]),   # K's last tile part pad
+  "bmm":        (lambda a, b: a @ b, [((4, 8, 32), BF16), ((4, 32, 24), BF16)]),
+  "gqa":        (lambda q, k: q @ k.repeat_interleave(4, dim=0), [((8, 1, 32), F32), ((2, 32, 17), BF16)]),   # decode q·Kᵀ: heads h use h // 4
+  "matmul_epi": (lambda a, b, r: (a @ b).float().silu() + r, [((16, 64), BF16), ((64, 32), BF16), ((16, 32), F32)]),   # epilogue in Dst
 }
 # name: what refuses each of its kernels (a substring of the NotImplementedError), None for a kernel that lowers
 REFUSED: dict[str, tuple[str | None, ...]] = {
   "transpose": ("a transposed operand",),
-  "matmul":    ("contractions (matmul) aren't tiled yet",),
 }
 IDS = lambda d: np.array([3, 97, 0, -1, 50, 150], np.float32)   # noqa: E731  (-1 wraps to 99; 150 is out of range: zeros)
 DATA = {"max_neg": lambda d: -np.abs(d) - 1,   # the inputs, from standard normal ones; a tuple: one function per input
@@ -66,7 +73,12 @@ DATA = {"max_neg": lambda d: -np.abs(d) - 1,   # the inputs, from standard norma
 # writes then store into a 20-row buffer, the gathers read rows of a table in T(16) tiles like llama's tok
 GIVEN = {"row_write": {0: 8}, "row_bf16": {0: 8}, "gather": {0: 16}, "gather_bf16": {0: 16}}   # input -> tile rows
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
-TOL = {"to_bf16": 1e-2, "rope_bf16": 1e-2, "row_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
+# a matmul: 16-bit operands at HiFi2 (SrcB keeps 7 of bf16's 8 mantissa bits), fp32 ones at HiFi4 as TF32; each lane sums
+# its products in fixed point (10 fractional bits). bf16 outputs round to ~4e-3 on their own; HiFi2's truncated activations add up to as much
+# again (matvec: 1.1e-2 at HiFi2, 5.3e-3 at HiFi3 / HiFi4)
+MM_TOL = {"matmul": 2e-3, "matmul_bf16": 1e-2, "linear": 1e-2, "matvec": 2e-2, "vecmat_1d": 1e-2, "ragged_k": 1e-2, "bmm": 1e-2,
+          "gqa": 2e-3, "matmul_epi": 1e-2}
+TOL = {**MM_TOL, "to_bf16": 1e-2, "rope_bf16": 1e-2, "row_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
        "softmax": 2e-3, "rmsnorm": 2e-3}
 NUM_CORES = 138
 

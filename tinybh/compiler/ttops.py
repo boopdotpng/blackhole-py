@@ -59,8 +59,9 @@ class TTOps(FastEnum):
   RING_POP = auto()       # consumer: free the slot
   # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
   UNPACK = auto()         # (tile in L1, faces, d) -> Dst register d
-  UNPACK_SRCA = auto()    # (tile in L1, faces[, transpose]) -> SrcA; transpose: each 16x16 face lands transposed (only
-                          # unpacker 0 can: a matmul's [N, K] weight as SrcA's K x N)
+  UNPACK_SRCA = auto()    # (tile in L1, faces[, transpose, row, valid]) -> SrcA from `row`; transpose: each 16x16 face lands
+                          # transposed (only unpacker 0 can: a matmul's [N, K] weight as SrcA's K x N); valid 0: SrcA isn't
+                          # handed to math yet (the first 8-row half of a T(8) weight face)
   UNPACK_SRCB = auto()    # (tile in L1, datums, byte offset in it) -> SrcB rows from 0 (16 datums a row): an operand to broadcast
   # TRISC1: FPU and SFPU on Dst
   SRCA_TO_DST = auto()    # (SrcA, faces, d) -> Dst register d

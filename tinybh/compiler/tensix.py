@@ -165,14 +165,15 @@ class UnpackEmitter:
     self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
   def _sig(self, u: UOp) -> tuple:
-    """(unpacker, to Dst, format, datums, Dst face, transpose)"""
+    """(unpacker, to Dst, format, datums, Dst face, transpose, SrcA row, sets SrcA valid)"""
     to_dst, srcb, o = code(u) is TTOps.UNPACK, code(u) is TTOps.UNPACK_SRCB, operands(u)
     n = int(value(o[1]))
-    tr = int(value(o[2])) if code(u) is TTOps.UNPACK_SRCA and len(o) > 2 and is_imm(o[2]) else 0
-    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1, tr
+    tr, row, dvalid = ((int(value(o[i])) if len(o) > i and is_imm(o[i]) else d) for i, d in ((2, 0), (3, 0), (4, 1))) \
+      if code(u) is TTOps.UNPACK_SRCA else (0, 0, 1)
+    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1, tr, row, dvalid
 
   def _load_cfg(self, u: UOp):
-    unit, to_dst, fmt, total_datums, dst_base, transpose = self._sig(u)
+    unit, to_dst, fmt, total_datums, dst_base, transpose, row, dvalid = self._sig(u)
     up = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[fmt]
     # to Dst: FP32; to SrcA / SrcB: an FP32 source as TF32 (Src registers hold 19 bits), else as stored
@@ -183,7 +184,7 @@ class UnpackEmitter:
     piece = 256 if bfp or (to_dst and total_datums % 256 == 0) else 128 if to_dst else total_datums
     faces = total_datums // piece
     x = piece
-    dst_addr_val = (64 + dst_base * 8 * 16) if to_dst else 64
+    dst_addr_val = (64 + dst_base * 8 * 16) if to_dst else 64 + row * 16   # SrcA row r: (address / 16) - 4
     cfg_sets = [
       up.in_fmt(fmt_in), up.out_fmt(fmt_out), up.y_dim(1), up.z_dim(faces), up.x_dim(x),
       up.transpose(transpose), up.lf8_e4m3(int(fmt is dtypes.e4m3)), up.override_fmt(1),
@@ -196,7 +197,7 @@ class UnpackEmitter:
       cfg_sets += [up.add_dst_addr_cntr(1), up.tile_x_dim[0](x), up.dst_addr[0](dst_addr_val)]
       if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
     else: cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
-    return unit, to_dst, bfp, faces, x, cfg_sets
+    return unit, to_dst, bfp, faces, x, cfg_sets, dvalid
 
   @staticmethod
   def _wait(unit: int) -> isa.Wait: return isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0
@@ -205,7 +206,7 @@ class UnpackEmitter:
     for unit in (0, 1):
       loads = [u for u in body if is_tt(u) and code(u) in UNPACKS and self._sig(u)[0] == unit]
       if loads and len({self._sig(u) for u in loads}) == 1:
-        _, to_dst, _, _, _, cfg_sets = self._load_cfg(loads[0])
+        _, to_dst, _, _, _, cfg_sets, _ = self._load_cfg(loads[0])
         self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
         if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
     self.st.loop_enter()
@@ -213,7 +214,7 @@ class UnpackEmitter:
   def emit(self, a: RvAsm, u: UOp):
     if code(u) in SYNC: emit_sync_op(a, u); return
     assert code(u) in UNPACKS, f"TRISC0 cannot emit {code(u)}"
-    unit, to_dst, bfp, faces, x, cfg_sets = self._load_cfg(u)
+    unit, to_dst, bfp, faces, x, cfg_sets, dvalid = self._load_cfg(u)
     self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
     if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
     step = 0x11 if (bfp or to_dst) else 0
@@ -222,10 +223,10 @@ class UnpackEmitter:
       asm.tt(isa.SETADCZW(counters=1 << unit, mask=0xF))
       asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
       for j in range(faces):
-        asm.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst and j + 1 == faces), last=1))
+        asm.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(dvalid and not to_dst and j + 1 == faces), last=1))
     off = base(operands(u)[2]) if unit else 0
     _transfer(a, ring_of(operands(u)[0]), off, is_prod=False, cfg_word=cfg.UNPACK[unit].base_addr[0].word, gpr=4 + unit,
-              wait_cond=self._wait(unit), name=f"unpack_{unit}_{x}_{faces}_{step}_{int(to_dst)}", issue=unpack)
+              wait_cond=self._wait(unit), name=f"unpack_{unit}_{x}_{faces}_{step}_{int(to_dst)}_{dvalid}", issue=unpack)
 
 # ---- TRISC1: FPU ----
 

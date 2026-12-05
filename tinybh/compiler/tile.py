@@ -61,6 +61,16 @@ def column_range(k: UOp) -> UOp | None:
     if a is not None and (r := next((r for r, s in a.items() if r is not None and s == 1), None)) is not None: return r
   return None
 
+def _weights(contractions: list[UOp], col: UOp | None) -> list[UOp]:
+  """A matmul's weight loads (SrcA): the ones indexed by the output's columns N."""
+  return [ld for red in contractions for ld in loads(red.src[0]) if col is not None and col in ld.src[1].toposort()]
+
+def matmul_k(red: UOp, col: UOp | None) -> UOp | None:
+  """The K range a matmul's tiles run along: the reduce range its activation (the load not indexed by N) is contiguous
+  along. SrcB takes the activation as rows of 16 K values; the weight takes K along its rows or, transposed, its columns."""
+  acts = [ld for ld in loads(red.src[0]) if col is None or col not in ld.src[1].toposort()]
+  return next((r for ld in acts if (a := affine(ld.src[1])) is not None for r in red.src[1:] if a.get(r) == 1), None)
+
 # ---- A -> B: tile a kernel and spread its tiles over the cores ----
 
 _IDENTITY = {Ops.ADD: 0.0, Ops.MAX: -float("inf")}
@@ -92,21 +102,26 @@ def row_range(k: UOp, col: UOp | None, pitch: int | None = None) -> UOp | None:
   return max(cands, key=lambda r: (size(r), -a[r])) if cands else None
 
 def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -> UOp:
-  """An elementwise or row-reduction kernel at the cut, tiled for the TT backend (the B form): the column range split
+  """An elementwise, row-reduction or matmul kernel at the cut, tiled for the TT backend (the B form): the column range split
   into 16-wide UPCAST tile columns, the row range (the output's range at row pitch `pitch`, see row_range) into
   tile_rows-high UPCAST tile rows (8: the matrix and vector units' block; rows past the tensor's last are its tile's
   padding), and every other tile-level range spread over `num_cores` cores as core_id + num_cores * l with
   one trip count on every core. Indices that can reach past a partial last tile, or past the last core's tiles, are
-  gated; a reduction's input past the edge is selected to the reduction's identity."""
+  gated; a reduction's input past the edge is selected to the reduction's identity.
+  A matmul (contraction): its columns are N, its rows M (none when the weight depends on every candidate: one output
+  row per tile, a matvec or a grouped-query head), and its K is split along the activation's contiguous K range into a
+  loop of 16-wide in-tile slices (matmul_k); a ragged K leaves the product unselected, its loads gated instead."""
   from tinygrad.uop.ops import AxisType
   from tinygrad.uop.symbolic import symbolic
   from tinygrad.uop.ops import graph_rewrite
   topo = k.toposort()
-  if any(r.op is Ops.REDUCE and is_contraction(r) for r in topo): raise NotImplementedError("contractions (matmul) aren't tiled yet")
+  contractions = [r for r in topo if r.op is Ops.REDUCE and is_contraction(r)]
   col = column_range(k)
   row = row_range(k, col, pitch)
+  if contractions and row is not None and any(row in ld.src[1].toposort() for ld in _weights(contractions, col)):
+    row = None   # a batch range the weight depends on too (grouped-query attention's h // G): one output row per tile
   ids = iter(range(1000, 2000))
-  new: dict[UOp, tuple[UOp, tuple[UOp, ...], UOp | None]] = {}   # range -> (its value, ranges replacing it, its edge condition)
+  new: dict[UOp, tuple[UOp, tuple[UOp, ...], int | None]] = {}   # range -> (its value, ranges replacing it, its extent if ragged)
   factor: dict[UOp, int] = {}
   def rng(n: int, t) -> UOp: return UOp.range(n, next(ids), t) if n > 1 else UOp.const(0, r0.dtype)   # one trip: no range
   r0 = next(u for u in topo if u.op is Ops.RANGE)
@@ -115,11 +130,15 @@ def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -
     if e is None: raise NotImplementedError(f"a {r} of symbolic size")
     t, u = rng(-(-e // n), AxisType.LOOP), rng(n, AxisType.UPCAST)
     v = t * n + u
-    new[r] = (v, (t, u), (v < e) if e % n else None)
+    new[r] = (v, (t, u), e if e % n else None)
     factor[r] = n
   if col is not None: split(col, 16)
   if row is not None:
     split(row, tile_rows)
+  for red in contractions:   # K: 16 at a time along the activation's contiguous range (the matrix unit's K), the rest loops
+    kr = matmul_k(red, col)
+    if kr is None: raise NotImplementedError("a matmul whose activation isn't contiguous along any of its K ranges")
+    if kr not in new: split(kr, 16)
   reduced = {r for u in topo if u.op is Ops.REDUCE for r in u.src[1:]}
   # tile-level ranges: the tile loops of the row / column splits (unless reduced) and every other unreduced range
   outer = [new[r][1][0] if r in new else r for r in sorted((r for r in topo if r.op is Ops.RANGE and r not in reduced),
@@ -142,19 +161,21 @@ def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -
       t, u = new[r][1]
       return spread.get(t, t) * factor[r] + u
     return spread.get(r, r)
+  def edge_of(r: UOp) -> UOp: return value(r) < new[r][2]   # in the core's own tile (its tile loop spread), not the loop's
   def ranges(rs) -> list[UOp]:
     return [x for r in rs for x in (new[r][1] if r in new else (r,)) if x.op is Ops.RANGE and x not in spread]
   def edge(u: UOp) -> list[UOp]:
     deps = set(u.toposort())
-    conds = [cnd for r, (_, _, cnd) in new.items() if cnd is not None and any(x.op is Ops.RANGE and x in deps for x in new[r][1])]
+    conds = [edge_of(r) for r, (_, _, e) in new.items() if e is not None and any(x.op is Ops.RANGE and x in deps for x in new[r][1])]
     return conds + ([in_range] if in_range is not None and (core in deps or (loop.op is Ops.RANGE and loop in deps)) else [])
   def go(u: UOp) -> UOp:
     if u in memo: return memo[u]
     if u.op is Ops.RANGE: out = value(u)
     elif u.op is Ops.REDUCE:
       x = go(u.src[0])
-      if any(new[r][2] is not None for r in u.src[1:] if r in new):
-        cnd = [new[r][2] for r in u.src[1:] if r in new and new[r][2] is not None]
+      # a matmul's ragged K: its loads are gated (zero past the edge), so x * w stays a plain product the matrix unit takes
+      if u not in contractions and any(new[r][2] is not None for r in u.src[1:] if r in new):
+        cnd = [edge_of(r) for r in u.src[1:] if r in new and new[r][2] is not None]
         c = cnd[0]
         for x2 in cnd[1:]: c = c & x2
         x = c.where(x, _IDENTITY[u.arg[0]])
