@@ -3,7 +3,9 @@ PARAM / RANGE / SPECIAL / INDEX / STORE / END / REDUCE / AFTER / math, under a S
 indices are logical element indices; there are no movement ops, no tiles, no padding and no cores in it.
 
 Tiling, padding and placement are the codegen's problem, as in XLA (layouts on shapes, masks only in the per-kernel code):
-  - each argument's tiled layout and storage format are on the Buffer (Arg.layout / Arg.dtype), outside the graph
+  - each argument's tiled layout is on the Buffer (Arg.layout), outside the graph. A load gives the tensor's values: a
+    bf16 or f32 tensor loads as itself, a block format (bfp8 / bfp4) as its unpacked bf16; where that lands (Src as
+    bf16, Dst as f32) is the codegen's choice. Kernel arithmetic is f32, so operands widen where they're computed on
   - a block `x[i, j:j + w]` is two UPCAST ranges (the tile's rows and columns) over logical indices; an edge that
     isn't a whole tile gates the INDEX (`idx.valid(row < R)`), which the codegen turns into nothing (loads: the pad is
     zero), an edge mask (stores) or a select (reductions where zeros are wrong)
@@ -66,6 +68,9 @@ class Share:
 # ---- values ----
 
 def _size(rng: UOp) -> int: return rng.src[0].arg
+def _f32(u: UOp) -> UOp:
+  """Kernel arithmetic is f32 (Dst): an operand in another dtype (a loaded bf16) widens exactly where it's computed on."""
+  return u if u.dtype == tdt.float32 else u.cast(tdt.float32)
 
 class V:
   """A traced block value: a UOp expression in the ranges `r` (rows) and `c` (columns) of the block it came from, or
@@ -137,7 +142,7 @@ class Tensor:
     return idx.valid(conds[0] & conds[1] if len(conds) == 2 else conds[0])
   def load(self, row, col) -> UOp:
     v = self.buf.index(self._gated(row, col))
-    return v if v.dtype == tdt.float32 else v.cast(tdt.float32)   # compute is f32 (Dst); the cast is the unpack
+    return v.cast(v.dtype.unpacked) if isinstance(v.dtype, BlockDType) else v   # a block format loads as its values (bf16)
   def _slice(self, s, extent: int):
     if not isinstance(s, slice): return s, None
     if s.step not in (None, 1): raise IndexError(f"{self}: slices must be contiguous")
@@ -254,7 +259,7 @@ class Kernel:
   def _bin(self, op, a, b) -> V:
     a, b = self._v(a), self._v(b)
     bu, r, c = self._unify(a, b)
-    return V(self, Kernel._BIN[op](a.u, bu), r, c)
+    return V(self, Kernel._BIN[op](_f32(a.u), _f32(bu)), r, c)
   def _matmul(self, p: Product) -> V:
     """a @ b = REDUCE(a * b) over K: a = x[i, k:k + n] (rows x K), b = w[k:k + n, j] (K x columns)."""
     a, b = p.a, p.b
@@ -262,10 +267,10 @@ class Kernel:
     va, vb = a.value(), b.value()
     if _size(va.c) != _size(vb.r): raise ValueError(f"{a} @ {b}: {_size(va.c)} vs {_size(vb.r)} values of K")
     bu = vb.u.substitute({vb.r: va.c})
-    return V(self, (va.u * bu).reduce(va.c, arg=Ops.ADD), va.r, vb.c)
+    return V(self, (_f32(va.u) * _f32(bu)).reduce(va.c, arg=Ops.ADD), va.r, vb.c)
   def _unary(self, f, x) -> V:
     x = self._v(x)
-    return V(self, f(x.u), x.r, x.c)
+    return V(self, f(_f32(x.u)), x.r, x.c)
 
   def zeros(self, tiles: int = 1) -> V:
     """A zero value (an accumulator); it takes the shape of whatever it's combined with."""
@@ -275,11 +280,11 @@ class Kernel:
     """Per-row sum over a block's columns: a value with rows only (broadcast along columns when combined)."""
     x = self._v(x)
     if x.c is None: raise ValueError("row_sum of a value without columns")
-    return V(self, x.u.reduce(x.c, arg=Ops.ADD), x.r, None)
+    return V(self, _f32(x.u).reduce(x.c, arg=Ops.ADD), x.r, None)
   def row_max(self, x) -> V:
     x = self._v(x)
     if x.c is None: raise ValueError("row_max of a value without columns")
-    return V(self, x.u.reduce(x.c, arg=Ops.MAX), x.r, None)
+    return V(self, _f32(x.u).reduce(x.c, arg=Ops.MAX), x.r, None)
   def exp(self, x) -> V: return self._unary(lambda u: u.exp(), x)
   def rcp(self, x) -> V: return self._unary(lambda u: u.reciprocal(), x)
   def sqrt(self, x) -> V: return self._unary(lambda u: u.sqrt(), x)
@@ -292,7 +297,7 @@ class Kernel:
     cond, t, f = self._v(cond), self._v(t), self._v(f)
     tu, r, c = self._unify(cond, t)
     fu, r, c = self._unify(V(self, cond.u, r, c), f)
-    return V(self, cond.u.where(tu, fu), r, c)
+    return V(self, cond.u.where(_f32(tu), _f32(fu)), r, c)
 
   # ---- effects ----
   def _effect(self, u: UOp): self._scopes[-1].append(u)
