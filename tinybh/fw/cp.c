@@ -80,6 +80,8 @@ static void exec_packet(const u32 *p) {
   if (op == PKT_EXEC) {
     u32 kern = p[2], kern_bytes = p[3], args_lo = p[4], args_hi = p[5], args_bytes = MIN(p[7], ARG_BYTES);
     u32 nworkers = p[6] >> 8;
+    // a program in host memory (tinygrad's command buffers can't write the CP's L1): into the kernel cache first
+    if (flags & EXEC_FETCH) noc_read_sync(p[8], p[9], 0, kern_bytes, kern);
     set_dest(p[6] & 0xFF, nworkers);
 
     u32 next_slot = slot_parity ^ 1u, buf = CP_DISPATCH_BUF, off = SLOT_PC;

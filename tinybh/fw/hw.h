@@ -92,13 +92,15 @@
 // Minimal HCQ2 packet opcodes (64 bytes each, 16 x u32)
 #define PKT_NOP          0
 #define PKT_EXEC         1        // p[2] kernel addr in CP L1, p[3] kernel bytes, p[4..5] args lo/hi,
-                                  // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes
+                                  // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes,
+                                  // p[8..9] the program's NoC address with EXEC_FETCH
 #define PKT_WAIT         3
 #define PKT_SIGNAL       4
 #define PKT_TIMESTAMP    5
 #define PKT_COPY         7        // DMA queue only: p[2..6] = dst lo/hi, src lo/hi, bytes
 #define EXEC_SYNC_ETH    (1u << 0) // PKT_EXEC flag: synchronize peer CP over ERISC before launch
 #define EXEC_PROFILE     (1u << 1) // PKT_EXEC flag: workers start/stop their perf counters around this launch
+#define EXEC_FETCH       (1u << 2) // PKT_EXEC flag: first read the program (kernel bytes) from NoC address p[8..9] into CP L1 at p[2]
 
 // Kernel header (first 64 bytes of each kernel in CP_KERNELS)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
