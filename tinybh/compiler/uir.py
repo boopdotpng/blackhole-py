@@ -360,10 +360,18 @@ def from_tinygrad(ast: UOp) -> UOp:
   s = graph_rewrite(s, cg.pm_flatten_range + cg.pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
   return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="tt cut symbolic")
 
+def tinygrad_calls(*outs) -> list[tuple[UOp, tuple[UOp, ...]]]:
+  """The kernels tinygrad schedules to compute these Tensors, each cut with from_tinygrad, with the buffers it's called
+  on (one per PARAM slot; `.buf_uop` is the buffer's identity). Scheduled without tinygrad's memory planner (it packs
+  intermediates into one arena and reuses space) and without split reductions (a big reduction becomes two kernels,
+  which turned the embedding gather into a [2048, 256] partial sum)."""
+  from tinygrad.helpers import Context
+  with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=0): sched = outs[0].schedule_linear(*outs[1:])
+  return [(from_tinygrad(c.src[0]), c.src[1:]) for c in sched.src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]
+
 def tinygrad_kernels(*outs) -> list[UOp]:
   """The kernels tinygrad schedules to compute these Tensors, each cut with from_tinygrad."""
-  sched = outs[0].schedule_linear(*outs[1:])
-  return [from_tinygrad(c.src[0]) for c in sched.src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]
+  return [k for k, _ in tinygrad_calls(*outs)]
 
 # ---- printing ----
 

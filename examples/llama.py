@@ -3,12 +3,14 @@ layers repeat), and the kernels tinygrad schedules for it, cut where the backend
 No card and no weights: the tensors are empty, only the graph matters.
 
   python examples/llama.py            decode (1 token at position 16) and prefill (8 tokens at 0): one line per kernel
-  python examples/llama.py decode -v  ... and each kernel's UIR"""
+  python examples/llama.py decode -v  ... and each kernel's UIR
+  python examples/llama.py --views     ... and how each kernel sees each buffer in tiles (tile.views), with the buffers
+                                       whose writer and readers see them differently"""
 import sys
 from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops, UOp
 from tinygrad.uop.uir import render_uir
-from tinybh.compiler import uir
+from tinybh.compiler import tile, uir
 
 DIM, HIDDEN, HEADS, KV_HEADS, VOCAB, HEAD_DIM, MAX_CTX = 2048, 8192, 32, 8, 128256, 64, 1024
 
@@ -43,11 +45,36 @@ def step(tokens: Tensor, start: int, T: int, kc: Tensor, vc: Tensor, cos: Tensor
   x = x + ((h @ W["w1"]).float().silu() * (h @ W["w3"]).float()).cast(dtypes.bfloat16).matmul(W["w2"]).float()
   return (rms(x, W["norm"]).cast(dtypes.bfloat16) @ W["tok"].T).float()
 
-def kernels(mode: str) -> list[UOp]:
+def calls(mode: str) -> list[tuple[UOp, tuple[UOp, ...]]]:
   T, start = (1, 16) if mode == "decode" else (8, 0)
   angles = empty(MAX_CTX, HEAD_DIM // 2, dt=dtypes.float32)
   out = step(empty(T, dt=dtypes.int32), start, T, empty(MAX_CTX, KV_HEADS, HEAD_DIM), empty(MAX_CTX, KV_HEADS, HEAD_DIM), angles, angles)
-  return uir.tinygrad_kernels(out)
+  return uir.tinygrad_calls(out)
+
+def kernels(mode: str) -> list[UOp]: return [k for k, _ in calls(mode)]
+
+def layout_report(mode: str) -> list[str]:
+  """Each kernel's view of each buffer it touches (tile.views), then the buffers seen two different ways: those need a
+  layout change between kernels, or a kernel that writes the layout its readers want."""
+  cs = calls(mode)
+  names: dict[UOp, str] = {}
+  for w, t in W.items(): names[t.uop.buf_uop] = w
+  seen: dict[UOp, list[tuple[int, str, tile.View]]] = {}
+  lines = []
+  for i, (k, args) in enumerate(cs):
+    written = {st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE and tile.buffer_param(st.src[0]) is not None}
+    parts = []
+    for slot, v in sorted(tile.views(k).items()):
+      b = args[slot].buf_uop
+      nm = names.setdefault(b, f"t{len(names) - len(W)}")
+      seen.setdefault(b, []).append((i, "w" if slot in written else "r", v))
+      parts.append(f"{nm}{'=' if slot in written else ''}:{v}")
+    lines.append(f"  {i:2d} " + "  ".join(parts))
+  lines.append("  views that disagree:")
+  for b, uses in seen.items():
+    if len({repr(v) for _, _, v in uses}) > 1:
+      lines.append(f"    {names[b]}: " + ", ".join(f"k{i}{rw} {v}" for i, rw, v in uses))
+  return lines
 
 def describe(k: UOp) -> str:
   """Output dims (the ranges its stores index), its reductions (a matmul: an ADD whose range indexes two inputs), how
@@ -70,5 +97,6 @@ if __name__ == "__main__":
     ks = kernels(mode)
     print(f"{mode}: {len(ks)} kernels")
     for i, k in enumerate(ks): print(f"  {i:2d} {describe(k)}")
+    if "--views" in sys.argv: print("\n".join(layout_report(mode)))
     if "-v" in sys.argv:
       for i, k in enumerate(ks): print(f"\n── {mode} kernel {i}\n" + render_uir(k, color=False))
