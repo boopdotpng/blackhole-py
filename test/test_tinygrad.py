@@ -51,7 +51,8 @@ REFUSED: dict[str, tuple[str | None, ...]] = {
 }
 DATA = {"max_neg": lambda d: -np.abs(d) - 1}   # the inputs, from standard normal ones
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
-TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3}
+TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
+       "softmax": 2e-3, "rmsnorm": 2e-3}
 NUM_CORES = 138
 
 def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
@@ -104,7 +105,8 @@ class TestCompile(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists("/dev/tenstorrent/0"), "no card")
 class TestCard(unittest.TestCase):
-  """The single-kernel programs that lower, on card 0 against tinygrad on CPU."""
+  """The programs that lower, on card 0 against tinygrad on CPU. A program of several kernels runs them in order on
+  buffers shared by identity; each kernel's layout of a buffer (args_for) must agree with the one it was made with."""
   def run_program(self, name: str):
     import tinybh as bh
     from tinybh.compiler import Program
@@ -112,23 +114,28 @@ class TestCard(unittest.TestCase):
     fn, _ = PROGRAMS[name]
     data, ts = inputs(name)
     want = fn(*ts).float().numpy()
-    (k, call_args), = uir.tinygrad_calls(fn(*ts))
-    args, (imgs, lay, cores, params) = lower_kernel(k)
-    prog = Program(SimpleNamespace(name=name, grid=None, args=args), imgs, lay, cores, params)
-    out_slot = next(st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE)
     src_of = {t.uop.buf_uop: d for t, d in zip(ts, data)}
-    bound = {}
-    for a, ca in zip(args, call_args):
-      d = src_of.get(ca.buf_uop)
-      bound[a.name] = bh.array(d.reshape(a.shape) if d is not None else np.full(a.shape, np.nan, np.float32), a.dtype, layout=a.layout)
-    launch(prog, bound).wait()
-    got = bound[args[out_slot].name].numpy().reshape(want.shape)
+    bufs: dict = {}   # buffer identity -> (its device array, shape, layout)
+    for i, (k, call_args) in enumerate(uir.tinygrad_calls(fn(*ts))):
+      args, (imgs, lay, cores, params) = lower_kernel(k)
+      prog = Program(SimpleNamespace(name=f"{name}_{i}", grid=None, args=args), imgs, lay, cores, params)
+      bound = {}
+      for a, ca in zip(args, call_args):
+        if (have := bufs.get(ca.buf_uop)) is None:
+          d = src_of.get(ca.buf_uop)
+          have = bufs[ca.buf_uop] = (bh.array(d.reshape(a.shape) if d is not None else np.full(a.shape, np.nan, np.float32), a.dtype,
+                                              layout=a.layout), a.shape, a.layout)
+        self.assertEqual(have[1:], (a.shape, a.layout), f"{name} kernel {i}: {a.name} laid out differently than before")
+        bound[a.name] = have[0]
+      launch(prog, bound).wait()
+      out = bound[args[next(st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE)].name]
+    got = out.numpy().reshape(want.shape)
     err = np.abs(got - want).max() / max(1e-6, np.abs(want).max())
     self.assertLess(err, TOL.get(name, 1e-5), f"{name}: got {got.ravel()[:4]} want {want.ravel()[:4]}")
 
   def test_programs(self):
     for name in PROGRAMS:
-      if any(REFUSED.get(name, ())) or len(kernels(name)[0]) != 1: continue
+      if any(REFUSED.get(name, ())): continue
       with self.subTest(name): self.run_program(name)
 
 if __name__ == "__main__": unittest.main()
