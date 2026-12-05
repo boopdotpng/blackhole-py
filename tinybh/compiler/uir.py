@@ -347,12 +347,17 @@ class Kernel:
 # ---- tinygrad's kernels ----
 
 def from_tinygrad(ast: UOp) -> UOp:
-  """A kernel tinygrad scheduled (a SINK from rangeify), cut where the TT backend takes it: movement ops gone and symbolic
-  run, before tinygrad's optimizations (TT's own go here) and its expander (which would turn tile ranges into vectors and
-  REDUCEs into accumulators). Ranges are still whole logical dims."""
+  """A kernel tinygrad scheduled (a SINK from rangeify), cut where the TT backend takes it: tinygrad's passes up to its
+  optimizations (movement ops gone, a one-hot gather collapsed into an indexed load, ranges split and simplified,
+  symbolic), stopping where apply_opts would run, so TT's own optimizations go there, and before the expander (which
+  would turn tile ranges into vectors and REDUCEs into accumulators). Ranges are still whole logical dims."""
   import tinygrad.codegen as cg
   s = graph_rewrite(ast, cg.multi_pm, name="multi_pm")
   s = graph_rewrite(s, cg.pm_mops + cg.pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
+  s = graph_rewrite(s, cg.pm_load_collapse, name="load collapse")
+  s = graph_rewrite(s, cg.pm_split_ranges + cg.pm_flatten_range, init_ctx=dict, name="split ranges")
+  s = graph_rewrite(s, cg.sym + cg.pm_flatten_range, name="initial symbolic")
+  s = graph_rewrite(s, cg.pm_flatten_range + cg.pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
   return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="tt cut symbolic")
 
 def tinygrad_kernels(*outs) -> list[UOp]:
