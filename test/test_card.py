@@ -1,4 +1,4 @@
-"""plus_one and add on card 0 against numpy. Skipped without a card.
+"""The ops.py and test kernels on card 0 against numpy. Skipped without a card.
 
   python -m unittest test.test_card"""
 import os, sys, unittest
@@ -9,10 +9,11 @@ sys.argv = sys.argv[:1]
 class TestCard(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
-    global bh, dtypes, ops
+    global bh, dtypes, ops, kernels
     import tinybh as bh
     from tinybh import dtypes
     from examples import ops
+    from test import kernels
 
   def test_add(self):
     rng = np.random.default_rng(0)
@@ -24,5 +25,22 @@ class TestCard(unittest.TestCase):
   def test_plus_one(self):
     """x + 1 on [9, 40]: exact, and the pad columns of the last column tile stay zero."""
     self.assertTrue(ops._pad(np.random.default_rng(1)))
+
+  def test_chain(self):
+    """SFPU temporaries dying mid-chain, a bf16 input via SrcA."""
+    rng = np.random.default_rng(2)
+    a, b = rng.standard_normal((16, 64)).astype(np.float32), rng.standard_normal((16, 64)).astype(np.float32)
+    x, y, o = bh.array(a, dtypes.fp32), bh.array(b, dtypes.bf16), bh.zeros((16, 64), dtypes.fp32)
+    kernels.chain(x, y, o).wait()
+    yb = y.numpy()
+    self.assertTrue(ops._check("chain [16,64]", o.numpy(), ((a * a + yb) * 2 - a) * yb + (yb - 3), 1e-5))
+
+  def test_unary(self):
+    """sqrt, exp, rsqrt and max: the SFPU sequences that use every LReg."""
+    a = np.random.default_rng(3).standard_normal((16, 64)).astype(np.float32)
+    x, o = bh.array(a, dtypes.fp32), bh.zeros((16, 64), dtypes.fp32)
+    kernels.unary(x, o).wait()
+    want = np.sqrt(a * a + 1) * a + np.exp(-a) + np.maximum(1 / np.sqrt(a * a + 2), a)
+    self.assertTrue(ops._check("unary [16,64]", o.numpy(), want, 1e-4))
 
 if __name__ == "__main__": unittest.main()

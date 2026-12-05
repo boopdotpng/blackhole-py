@@ -6,7 +6,7 @@ from tinygrad.uop.ops import Ops, UOp
 from .. import fw
 from . import isa
 from .alloc import Layout
-from .ttops import TTOps, Ring, Role, code, is_ring, is_tt, operands
+from .ttops import TTOps, Ring, Role, code, is_dst_reg, is_ring, is_tt, operands
 
 # Register convention on all 5 cores (worker.c enters with a0=x10 = dispatch slot, falls into RET_STUB):
 # GP_L1 (x3/gp) pins hot L1 control base (CTRL_BASE + 0x800); GP_MMIO (x4/tp) pins NIU or INSTRN_BUF base.
@@ -45,7 +45,7 @@ def scalar_uses(u: UOp) -> list[UOp]:
   """The scalar registers u reads."""
   if u.op in SCALAR_OPS: srcs: tuple[UOp, ...] = u.src
   elif u.op in (Ops.RANGE, Ops.IF): srcs = u.src[:1]
-  elif is_tt(u): srcs = tuple(o for o in operands(u) if not is_tt(o) and not is_ring(o))
+  elif is_tt(u): srcs = tuple(o for o in operands(u) if not is_tt(o) and not is_ring(o) and not is_dst_reg(o))
   else: srcs = ()
   return [v for s in srcs if isinstance(v := base(s), UOp)]
 

@@ -7,7 +7,7 @@ from ..dtype import DType, dtypes
 from . import cfg, isa
 from .alloc import Layout
 from .rv import RvAsm, Scalar, T0, T1, T2, base, l1_ptr
-from .ttops import Ring, TTOps, code, is_tt, operands, value
+from .ttops import Ring, TTOps, code, dst_base, is_tt, operands, value
 
 FMT_MAP = {
   dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
@@ -163,7 +163,7 @@ class UnpackEmitter:
 
   def _sig(self, u: UOp) -> tuple:
     to_dst = code(u) is TTOps.UNPACK
-    return to_dst, self.layout.fmt(u), int(value(operands(u)[1])), self.layout.dst(u).base if to_dst else -1
+    return to_dst, self.layout.fmt(u), int(value(operands(u)[1])), dst_base(u) if to_dst else -1
 
   def _load_cfg(self, u: UOp):
     to_dst, fmt, n, dst_base = self._sig(u)
@@ -238,7 +238,7 @@ class FpuEmitter:
     if code(u) in SYNC: emit_sync_op(a, u); return
     assert code(u) is TTOps.SRCA_TO_DST, f"FpuEmitter cannot emit {code(u)}"
     a.tt(isa.SETRWC(mask=0xF))
-    base_row = self.layout.dst(u).base * 8
+    base_row = dst_base(u) * 8
     for f in range(int(value(operands(u)[1]))): a.tt(isa.MOVA2D(src=f * 8, addr_mod=0, rows=2, dst=base_row + f * 8))
 
 # ---- TRISC2: Packer ----
@@ -258,7 +258,7 @@ class PackEmitter:
 
   def job(self, u: UOp) -> _Pack:
     o = operands(u)   # Dst, faces, edge, nbytes, slot
-    return _Pack(self.layout.ring(o[4]), 0, self.layout.dst(o[0]).base, self.layout.fmt(u), int(value(o[1])))
+    return _Pack(self.layout.ring(o[4]), 0, dst_base(o[0]), self.layout.fmt(u), int(value(o[1])))
   @staticmethod
   def pacr_count(p: _Pack) -> int: return max(1, (p.n * 128 + 63) // 64)
 

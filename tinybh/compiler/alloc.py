@@ -1,17 +1,11 @@
-"""Allocation for one kernel: L1 addresses of the rings and their counters (hot control words first), and Dst faces
-for the Dst values (first-fit linear scan over their live ranges in the worker's linear program)."""
+"""Allocation for one kernel: Dst faces for the Dst values (alloc_dst, a rewrite of the worker's instructions), and L1
+addresses of the rings and their counters (hot control words first)."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 from tinygrad.uop.ops import Ops, UOp
 from .. import fw
-from ..dtype import DType, dtypes
-from .ttops import TO_DST, Ring, Role, code, is_tt, operands, param_of, src0, value
-
-@dataclass(eq=False)
-class Dst:
-  """A value in Dst: `faces` 8x16 FP32 faces from face `base` (set by the allocation)."""
-  name: str; faces: int; base: int | None = None; fmt: DType = dtypes.fp32
-  def __repr__(self) -> str: return f"{self.name}({self.faces}f" + (f"@{self.base}" if self.base is not None else "") + ")"
+from ..dtype import DType
+from .ttops import MATH, TO_DST, Ring, Role, TTOps, after, code, dst_reg, imm, is_tt, operands, param_of, src0, tt, value
 
 @dataclass
 class Layout:
@@ -19,11 +13,9 @@ class Layout:
   cb_addr: dict[str, int] = field(default_factory=dict)   # (1 + n_cons)*16B per ring: prod at +0, cons[i] at +16*(1+i)
   cb_prod_role: dict[str, Role] = field(default_factory=dict)
   cb_cons_roles: dict[str, tuple[Role, ...]] = field(default_factory=dict)
-  dst_reads: dict[str, int] = field(default_factory=dict) # total reads across kernel (1<<30 = loop/branch-external)
   ctrl_end: int = fw.CTRL_BASE                       # hot L1 control region [CTRL_BASE..ctrl_end)
   l1_end: int = fw.CTRL_BASE
   rings: dict[UOp, Ring] = field(default_factory=dict)   # ring PARAM -> ring
-  dsts: dict[UOp, Dst] = field(default_factory=dict)     # a Dst value (its instruction, or a RECV of it) -> its Dst
   args: dict = field(default_factory=dict)               # PARAM slot -> uir.Arg
 
   @property
@@ -32,7 +24,6 @@ class Layout:
   def ring(self, u: UOp) -> Ring:
     """The ring of a ring PARAM or of a slot (RING_RESERVE / RING_WAIT)."""
     return self.rings[u if u in self.rings else operands(u)[0]]
-  def dst(self, u: UOp) -> Dst: return self.dsts[u]
   def fmt(self, u: UOp) -> DType:
     """The storage format of the argument an instruction (UNPACK, PACK, DMA) reads or writes."""
     return self.args[param_of(src0(u)).arg.slot].dtype
@@ -48,64 +39,53 @@ class Layout:
 
 def _align(x: int, a: int) -> int: return (x + a - 1) & ~(a - 1)
 
-def dst_values(program: list[UOp]) -> dict[UOp, Dst]:
-  """A Dst for every instruction of the worker program that makes a value in Dst."""
-  out: dict[UOp, Dst] = {}
-  for u in program:
-    if is_tt(u) and code(u) in TO_DST: out[u] = Dst(f"d_{len(out)}", int(value(operands(u)[-1])))   # faces: the last operand
-  return out
-
-def _alloc_dst(dsts: dict[UOp, Dst], program: list[UOp], lay: Layout) -> None:
-  first_pos: dict[str, int] = {}
-  last_pos: dict[str, int] = {}
-  read_cnt: dict[str, int] = {}
-  external: set[str] = set()
-  loops: list[int] = []      # start positions of the open loops
-  branches: list[int] = []   # start positions of the open ifs
-
-  def touch(d: Dst, p: int, is_read: bool):
-    # A read inside an if of a value defined before the if may not execute, so its read count is unreliable; values
-    # both defined and consumed inside keep exact counts (their Dst slot is reused afterwards).
-    if is_read and branches and first_pos.get(d.name, p) < branches[0]: external.add(d.name)
-    if d.name not in first_pos: first_pos[d.name] = p
-    last_pos[d.name] = max(last_pos.get(d.name, p), p)
-    if is_read: read_cnt[d.name] = read_cnt.get(d.name, 0) + 1
-
-  for p, u in enumerate(program):
-    if u.op is Ops.RANGE: loops.append(p + 1)
+def alloc_dst(worker: list[UOp]) -> UOp:
+  """Dst for the worker's linear program, as a rewrite of it: each instruction making a value in Dst gets its register
+  (d, ttops.dst_reg) and each SFPU instruction the inputs it reads for the last time (last). A value lives from its
+  instruction to its last reader; one made before a loop and read in it lives through the loop (and no read in the loop
+  is its last). First fit over the 64 FP32 faces: an instruction's inputs are read before its output is written, so an
+  output may take the faces of an input read for the last time there."""
+  first: dict[UOp, int] = {}
+  last: dict[UOp, int] = {}
+  loops: list[int] = []
+  for p, u in enumerate(worker):
+    if u.op is Ops.RANGE: loops.append(p)
     elif u.op is Ops.END:
-      start_p = loops.pop()
-      for nm, lp in list(last_pos.items()):   # a value from before the loop, read in it: live through the loop
-        if first_pos.get(nm, p) < start_p and lp >= start_p:
-          last_pos[nm] = max(lp, p)
-          external.add(nm)
-    elif u.op is Ops.IF: branches.append(p)
-    elif u.op is Ops.ENDIF: branches.pop()
+      start = loops.pop()
+      for v, e in list(last.items()):
+        if first[v] < start <= e: last[v] = p
     elif is_tt(u):
       for o in operands(u):
-        if o in dsts: touch(dsts[o], p, True)
-      if u in dsts: touch(dsts[u], p, False)
+        if o in first: last[o] = max(last[o], p)
+      if code(u) in TO_DST: first[u] = last[u] = p
 
-  end, values = len(program), list({id(d): d for d in dsts.values()}.values())   # several UOps name one Dst
-  for d in values: lay.dst_reads[d.name] = (1 << 30) if d.name in external else read_cnt.get(d.name, 0)
-  # First-fit linear-scan coloring; at op s, inputs are read before the output is written, so end_pos <= s can reuse
-  todo = sorted(((first_pos.get(d.name, end), last_pos.get(d.name, first_pos.get(d.name, end)), d) for d in values),
-                key=lambda t: (t[0], t[1], t[2].name))
-  active: list[tuple[int, int, int]] = []  # (end_pos, base, end_face)
-  def fits(base: int, n: int) -> bool:
-    return base + n <= 64 and all(not (base < b and a < base + n) for _, a, b in active)
-  for s, e, d in todo:
-    active = [x for x in active if x[0] > s]
-    step = 2 if d.faces % 2 == 0 else 1
-    chosen = next((b for b in range(0, 65 - d.faces, step) if fits(b, d.faces)), None)
-    if chosen is None and step == 2: chosen = next((b for b in range(0, 65 - d.faces) if fits(b, d.faces)), None)
-    if chosen is None: raise ValueError(f"Dst value {d.name} ({d.faces} faces) exceeds 64-face FP32 Dst")
-    d.base = chosen
-    active.append((e, chosen, chosen + d.faces))
+  base: dict[UOp, int] = {}
+  active: list[tuple[int, int, int]] = []   # (last position, first face, end face)
+  for v in sorted(first, key=lambda v: (first[v], last[v])):
+    n = int(value(operands(v)[-1]))   # faces: the last operand of every Dst-making instruction
+    active = [x for x in active if x[0] > first[v]]
+    def fits(b: int) -> bool: return b + n <= 64 and all(not (b < e and s < b + n) for _, s, e in active)
+    b = next((b for b in range(0, 65 - n, 2 if n % 2 == 0 else 1) if fits(b)), None)
+    if b is None: b = next((b for b in range(0, 65 - n) if fits(b)), None)
+    if b is None: raise ValueError(f"{code(v)}: {n} faces don't fit in the 64-face FP32 Dst")
+    base[v] = b
+    active.append((last[v], b, b + n))
 
-def alloc_layout(rings: dict[UOp, Ring], dsts: dict[UOp, Dst], program: list[UOp], args: dict) -> Layout:
-  """L1 for the rings (counters in the hot control window, data after it) and Dst for the worker program's values."""
-  lay = Layout(rings=rings, dsts=dsts, args=args)
+  new: dict[UOp, UOp] = {}
+  for p, u in enumerate(worker):
+    if not is_tt(u):
+      new[u] = u.replace(src=tuple(new.get(s, s) for s in u.src))
+      continue
+    ops = [new.get(o, o) for o in operands(u)]
+    if code(u) in TO_DST: ops.append(dst_reg(base[u], int(value(operands(u)[-1]))))
+    if code(u) in MATH and code(u) is not TTOps.SRCA_TO_DST and code(u) is not TTOps.SFPU_FILL:
+      ops.append(imm(sum(1 << i for i, o in enumerate(operands(u)) if last.get(o) == p)))
+    new[u] = tt(code(u), src0(u), *ops, after=tuple(new[a] for a in after(u)))
+  return new[worker[-1]]
+
+def alloc_layout(rings: dict[UOp, Ring], args: dict) -> Layout:
+  """L1 for the rings: counters in the hot control window, data after it."""
+  lay = Layout(rings=rings, args=args)
   for r in rings.values(): lay.cb_prod_role[r.name], lay.cb_cons_roles[r.name] = r.prod, (r.cons,)
   used: list[tuple[int, int, str]] = []
   def reserve(addr: int, size: int, name: str):
@@ -132,6 +112,4 @@ def alloc_layout(rings: dict[UOp, Ring], dsts: dict[UOp, Dst], program: list[UOp
   cursor = max(cursor, fw.CTRL_BASE + fw.CTRL_MAX)   # data stays clear of the control window zeroed after each kernel
   for r in rings.values(): lay.l1_addr[r.name] = alloc_next(r.unit * r.depth, 64, f"l1:{r.name}")
   lay.l1_end = cursor
-
-  _alloc_dst(dsts, program, lay)
   return lay

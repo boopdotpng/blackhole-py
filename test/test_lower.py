@@ -7,10 +7,11 @@ from collections import Counter
 from tinygrad.uop.ops import Ops, UOp
 sys.argv = sys.argv[:1]
 from examples import ops   # noqa: E402
+from test import kernels   # noqa: E402
 from tinybh import compiler   # noqa: E402
 from tinybh.compiler.ttops import ROLES, TTOps, code, is_tt, operands, src0, value   # noqa: E402
 
-KERNELS = ("plus_one", "add")
+KERNELS = ("plus_one", "add", "chain", "unary")
 IMPLEMENTS = {TTOps.SFPU_ADD: (Ops.ADD,), TTOps.SFPU_SUB: (Ops.SUB,), TTOps.SFPU_MUL: (Ops.MUL,), TTOps.SFPU_MAX: (Ops.MAX,),
               TTOps.SFPU_NEG: (Ops.NEG,), TTOps.SFPU_EXP: (Ops.EXP2,), TTOps.SFPU_RECIP: (Ops.RECIP,),
               TTOps.SFPU_SQRT: (Ops.SQRT,), TTOps.SFPU_RSQRT: (Ops.RECIP,), TTOps.DRAM_TO_L1: (Ops.INDEX,),
@@ -18,7 +19,7 @@ IMPLEMENTS = {TTOps.SFPU_ADD: (Ops.ADD,), TTOps.SFPU_SUB: (Ops.SUB,), TTOps.SFPU
               TTOps.PACK: (Ops.STORE,), TTOps.L1_TO_DRAM: (Ops.STORE,), TTOps.SFPU_FILL: (Ops.CONST,)}
 
 def program(name: str):
-  return compiler.compile(ops._traced()[name])
+  return compiler.compile(ops._traced()[name] if name in ("plus_one", "add") else kernels.traced()[name])
 
 def instructions(lin: list[UOp]) -> list[str]:
   """A core's program without its scalars: loops and instruction names."""
@@ -54,6 +55,20 @@ class TestLower(unittest.TestCase):
                      {"brisc": 232, "ncrisc": 240, "trisc0": 376, "trisc1": 228, "trisc2": 580})
     self.assertEqual({r: len(b) for r, b in program("add").images.items()},
                      {"brisc": 328, "ncrisc": 240, "trisc0": 600, "trisc1": 252, "trisc2": 588})
+
+  def test_last_reads(self):
+    """Every SFPU instruction's inputs read for the last time: only inputs in Dst, and each value's last read at most once."""
+    for name in ("chain", "unary"):
+      lin = program(name).cores["trisc1"]
+      seen = set()
+      for u in lin:
+        if not (is_tt(u) and code(u).name.startswith("SFPU_") and code(u) is not TTOps.SFPU_FILL): continue
+        m = int(value(operands(u)[-1]))
+        for i, o in enumerate(operands(u)):
+          if m >> i & 1:
+            self.assertTrue(is_tt(o), f"{name}: last read of an immediate")
+            self.assertNotIn(o, seen, f"{name}: {o.op} read for the last time twice"); seen.add(o)
+      self.assertTrue(seen, f"{name}: no last reads")
 
   def test_src0(self):
     """Every instruction that implements a graph op has that op as src0; handshakes implement nothing."""

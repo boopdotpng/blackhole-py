@@ -1,12 +1,12 @@
 """TRISC1 SFPU codegen: fuses contiguous vector runs into 32-lane footprint loops with liveness LReg alloc & NOP insertion."""
 from __future__ import annotations
 import struct
+from typing import NamedTuple
 from tinygrad.uop.ops import UOp
-from ..dtype import dtypes
 from . import isa, sfpu_lat
-from .alloc import Dst, Layout
+from .alloc import Layout
 from .rv import RvAsm, T0, T1, ZERO
-from .ttops import SFPU_BINARY, SFPU_UNARY, TTOps, code, operands, src0, value
+from .ttops import SFPU_BINARY, SFPU_UNARY, TTOps, code, dst_base, dst_of, is_tt, last_reads, operands, src0, value
 
 L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
 L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2 = (
@@ -15,7 +15,12 @@ L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2 = (
 
 FUSABLE_SFPU = (TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY)   # contiguous runs fuse into one 32-lane loop
 
-def faces(u: UOp) -> int: return int(value(operands(u)[-1]))
+def faces(u: UOp) -> int: return dst_of(u).shape[0] // 128
+
+class _D(NamedTuple):
+  """A Dst register as the LReg cache sees it: values are named by their first face."""
+  name: str; base: int
+def _dst(u: UOp) -> _D: return _D(f"d{(b := dst_base(u))}", b)
 
 def _f32_bits(v: float | int) -> int:
   return struct.unpack("<I", struct.pack("<f", float(v)))[0]
@@ -258,7 +263,7 @@ class SfpuEmitter:
   """Lowers contiguous runs of SFPU instructions (FUSABLE_SFPU) into TRISC1 SFPU streams."""
   def __init__(self, layout: Layout, rows: int = 32, st=None):
     self.rows, self.layout, self.st = rows, layout, st   # st: TRISC1's StateTracker (its misc follows control flow)
-    self.rem_reads: dict[str, int] = dict(layout.dst_reads)
+    self.dead: set[str] = set()   # Dst registers whose value was read for the last time (no write-back needed)
     self.exp_cfg_ready = False
 
   def _known(self) -> dict | None: return None if self.st is None else self.st.misc
@@ -269,12 +274,11 @@ class SfpuEmitter:
     _config_f32(a, L_C1, _EXP_A[3])
     self.exp_cfg_ready = True
 
-  def _consume(self, *bufs: Dst) -> list[str]:
-    dead: list[str] = []
-    for d in bufs:
-      r = self.rem_reads.get(d.name, 1) - 1
-      self.rem_reads[d.name] = r
-      if r == 0: dead.append(d.name)
+  def _consume(self, u: UOp) -> list[str]:
+    """The registers u reads for the last time (its `last` mask), now dead."""
+    m = last_reads(u)
+    dead = [_dst(o).name for i, o in enumerate(operands(u)) if m >> i & 1]
+    self.dead.update(dead)
     return dead
 
   def emit_run(self, a: RvAsm, run: list[UOp]):
@@ -282,11 +286,11 @@ class SfpuEmitter:
     w: list[int] = []
     cache: dict[str, int] = {}   # Dst name -> lreg (0..7)
     dirty: set[str] = set()
-    buf_obj: dict[str, Dst] = {}
+    buf_obj: dict[str, _D] = {}
     lru: list[str] = []
 
-    def dst_row(d: Dst) -> int: return d.base * 8
-    def fmt_of(d: Dst) -> int: return int(isa.SfpuFormat.INT32 if d.fmt is dtypes.i32 else isa.SfpuFormat.FP32)
+    def dst_row(d: _D) -> int: return d.base * 8
+    def fmt_of(d: _D) -> int: return int(isa.SfpuFormat.FP32)
 
     def drop_dead(names: list[str], keep: str | None = None) -> int | None:
       freed = None
@@ -302,14 +306,14 @@ class SfpuEmitter:
       if name in lru: lru.remove(name)
       if name in dirty:
         dirty.discard(name)
-        if self.rem_reads.get(name, 1) > 0:
+        if name not in self.dead:
           d = buf_obj[name]
           w.append(int(isa.SFPSTORE(lreg=r, format=fmt_of(d), addr=dst_row(d))))
 
     def flush_all():
       for name in list(cache): flush_one(name)
 
-    def bind_reg(d: Dst, r: int) -> int:
+    def bind_reg(d: _D, r: int) -> int:
       buf_obj[d.name] = d
       if d.name in cache:
         if cache[d.name] == r:
@@ -319,7 +323,7 @@ class SfpuEmitter:
       cache[d.name] = r; lru.append(d.name)
       return r
 
-    def ensure_reg(d: Dst, load: bool, forbid: frozenset[int] | set[int] = frozenset()) -> int:
+    def ensure_reg(d: _D, load: bool, forbid: frozenset[int] | set[int] = frozenset()) -> int:
       buf_obj[d.name] = d
       if d.name in cache and cache[d.name] not in forbid:
         lru.remove(d.name); lru.append(d.name)
@@ -346,21 +350,21 @@ class SfpuEmitter:
       return free[0]
 
     for u in run:
-      k, o, dst = code(u), operands(u), self.layout.dst(u)
+      k, o, dst = code(u), operands(u), _dst(u)
       if k is TTOps.SFPU_FILL:
         rd = ensure_reg(dst, load=False)
-        _li_f32(w, rd, value(src0(u)), is_int=(dst.fmt is not dtypes.fp32))
+        _li_f32(w, rd, value(src0(u)))
         dirty.add(dst.name)
       elif k in SFPU_UNARY:
-        src = self.layout.dst(o[0])
-        dead = self._consume(src)
+        src = _dst(o[0])
+        dead = self._consume(u)
         if k is not TTOps.SFPU_NEG:   # exp / rsqrt / recip / sqrt: a fixed sequence on L0 that uses every LReg
           src_reg = cache.get(src.name)
           if src_reg is not None and (dst.name == src.name or src.name in dead): dirty.discard(src.name)
           elif src_reg is not None and src.name in dirty:
             # The source leaves the cache below (moved into L0 and clobbered); write it back if it is read again later.
             dirty.discard(src.name)
-            if self.rem_reads.get(src.name, 1) > 0:
+            if src.name not in self.dead:
               w.append(int(isa.SFPSTORE(lreg=src_reg, format=fmt_of(src), addr=dst_row(src))))
           if src_reg is not None and src_reg != L0:
             if L0 in cache.values():
@@ -392,20 +396,19 @@ class SfpuEmitter:
           w.append(int(isa.SFPMUL(a=rs, b=L_NEG1, c=L_ZERO, dest=rd)))
           dirty.add(dst.name)
       elif k in SFPU_BINARY:
-        x = self.layout.dst(o[0])
-        if o[1] in self.layout.dsts:
-          y = self.layout.dst(o[1])
+        x = _dst(o[0])
+        if is_tt(o[1]):   # a Dst value (its instruction or a RECV), else an immediate
+          y = _dst(o[1])
           if x.name == y.name: ra = rb = ensure_reg(x, load=True)
           else:
             rb = ensure_reg(y, load=True)
             ra = ensure_reg(x, load=True, forbid={rb})
-          dead = self._consume(x, y)
         else:
-          c, is_int = value(o[1]), x.fmt is dtypes.i32
-          if (rb := _const_lreg(c, is_int)) is None:
-            rb = temp_reg({cache[x.name]} if x.name in cache else set()); _li_f32(w, rb, c, is_int=is_int)
+          c = value(o[1])
+          if (rb := _const_lreg(c)) is None:
+            rb = temp_reg({cache[x.name]} if x.name in cache else set()); _li_f32(w, rb, c)
           ra = ensure_reg(x, load=True, forbid={rb})
-          dead = self._consume(x)
+        dead = self._consume(u)
         freed = drop_dead(dead, keep=dst.name)
         if dst.name == x.name: rd = ra
         elif freed is not None: rd = bind_reg(dst, freed)
@@ -421,6 +424,7 @@ class SfpuEmitter:
           w.append(int(isa.SFPMOV(src=t, dest=rd)))
         dirty.add(dst.name)
       else: raise NotImplementedError(f"SFPU {k}")
+      self.dead.discard(dst.name)   # written: a new value
 
     flush_all()
     _emit_footprint_loop(a, w, n_faces, start_tmpl=2 if self.exp_cfg_ready else 0, rows=self.rows, known=self._known())

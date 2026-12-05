@@ -9,13 +9,15 @@ Tensix worker -> RV32IM + Tensix images.
      The instructions are chained in program order (NOOP operands); LOOP ranges and a condition on the core alone (the
      last core's tiles) become RANGE / END and IF / ENDIF in that chain. Scalars (index math, core ids, loop bounds)
      stay the graph's own UOps.
+     The Dst allocation (alloc.alloc_dst) writes each Dst value's register and each SFPU instruction's last reads into
+     the worker graph.
   2. The split (split): the worker graph -> one graph per core. Each instruction goes to its core; a value crossing
      cores gets an L1 ring (RING_RESERVE / RING_PUSH on the producer, RING_WAIT / RING_POP on the consumer) or, between
      TRISCs, the Dst handoff (semaphores 0..2, stalls); loops and ifs a core has no work in are dropped. Each core's
      graph holds only the scalars its instructions use.
      Scalars become ops RV32IM has (rv_isel: floor division, max, where).
   3. Per core: tinygrad's linearize, then the emitters read the linear UOps directly: L1 rings and Dst slots are
-     allocated (alloc.py, Dst over the worker's linear program), and rv / noc / tensix / sfpu emit the images.
+     allocated (alloc.py), and rv / noc / tensix / sfpu emit the images.
 
 Tiles are T(8) / T(16) (rows x 16 columns). Not yet: reductions, selects, matmul, DMA pipelining, multicast."""
 from __future__ import annotations
@@ -26,7 +28,7 @@ from tinygrad.uop.ops import AxisType, Ops, UOp
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
-from .ttops import CORE, MATH, ROLES, Param, Ring, Role, Space, TTOps, code, imm, is_ring, is_tt, operands, param_of, src0, tt, value
+from .ttops import CORE, MATH, ROLES, TO_DST, dst_of, Param, Ring, Role, Space, TTOps, code, imm, is_tt, operands, param_of, src0, tt, value
 from .uir import Arg, BlockDType
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
@@ -185,7 +187,6 @@ class Split:
     self.subst: dict[Role, dict[UOp, UOp]] = {r: {} for r in ROLES}   # worker RANGE -> the core's RANGE
     self.rings: dict[UOp, Ring] = {}                      # ring PARAM -> its shape and ends
     self.ring_of: dict[UOp, UOp] = {}                     # worker instruction with an L1 value -> its ring
-    self.origin: dict[UOp, UOp] = {}                      # RECV on a core -> the worker instruction it receives
     self.unit: str | None = None
     self.dirty = self.pending = False
     self.isel: dict[UOp, UOp] = {}
@@ -241,9 +242,7 @@ class Split:
     if not is_tt(o): return rv_isel(o.substitute(self.subst[role]) if self.subst[role] else o, self.isel)
     if CORE[code(o)] == role: return self.new[o]
     if code(o) in L1_VALUES: return self.ins(role, TTOps.RING_WAIT, None, self.ring_of[o])
-    recv = tt(TTOps.RECV, src0(o), imm(len(self.origin)))   # a Dst / SrcA value from another TRISC
-    self.origin[recv] = o
-    return recv
+    return tt(TTOps.RECV, src0(o), *((dst_of(o),) if code(o) in TO_DST else ()))   # a Dst / SrcA value from another TRISC
 
   def emit(self, u: UOp):
     k, role = code(u), CORE[code(u)]
@@ -343,7 +342,7 @@ def program(lin: list[UOp], args: dict[int, Arg]) -> list[UOp]:
   """What a core's image is made from: scalars, loops, ifs and instructions. CONSTs (immediates), CASTs / AFTERs (the
   same register), RECVs (a Dst value another TRISC made), rings and buffer arguments emit no code."""
   def keep(u: UOp) -> bool:
-    if u.op is Ops.PARAM: return (a := args.get(u.arg.slot)) is not None and a.layout is None and not is_ring(u)
+    if u.op is Ops.PARAM: return u.arg.addrspace not in (AddrSpace.LOCAL, AddrSpace.REG) and (a := args.get(u.arg.slot)) is not None and a.layout is None
     if is_tt(u): return code(u) is not TTOps.RECV
     return u.op in rv.SCALAR_OPS or u.op in (Ops.SPECIAL, Ops.RANGE, Ops.END, Ops.IF, Ops.ENDIF)
   return [u for u in lin if keep(u)]
@@ -404,15 +403,10 @@ def lower(sink: UOp, args: list[Arg]) -> tuple[dict[str, bytes], alloc.Layout, d
   b = Builder(amap)
   for e in sink.src: b.effect(e)
   if b.last is None: raise NotImplementedError("a kernel with no tile stores")
-  worker = linearize(UOp.sink(b.last))
+  worker = linearize(alloc.alloc_dst(linearize(UOp.sink(b.last))))
   graphs, s = split(worker, amap)
   cores = {r: program(linearize(g), amap) for r, g in graphs.items()}
-  dsts = alloc.dst_values(worker)
-  for w, c in s.new.items():
-    if w in dsts: dsts[c] = dsts[w]
-  for recv, w in s.origin.items():
-    if w in dsts: dsts[recv] = dsts[w]
-  lay = alloc.alloc_layout(s.rings, dsts, worker, amap)
+  lay = alloc.alloc_layout(s.rings, amap)
   params = {a.slot: Param(a.name, 8 * a.slot, Space.ARG if a.layout is None else Space.HOST if a.host else Space.DRAM, a.dtype)
             for a in args}
   return images(cores, lay, params), lay, cores, [params[a.slot] for a in args]

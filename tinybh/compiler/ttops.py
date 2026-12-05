@@ -11,7 +11,9 @@ An instruction is CALL(NATIVE(TTOps.X, src0), *operands), the form tinygrad uses
              after on its core: the program order the split keeps.
 
 Values are produced, not stored: an UNPACK or SFPU_ADD is a value in Dst, a DRAM_TO_L1 or PACK a value in an L1 ring slot.
-Dst slots are assigned after linearizing (alloc.py), as tinygrad does registers after instruction selection.
+The Dst allocation (alloc.alloc_dst) then writes each Dst value's register into the instruction that makes it (d, a REG
+PARAM whose slot is the first face, as tinygrad's ISA backends name registers) and, on each SFPU instruction, which of
+its inputs it reads for the last time (last).
 
 Pinned tinygrad (e00991b5b) builds CALL(NATIVE(code, PARAM(-1, dtype)), ...) in UOp.ins; we build the CALL directly
 since `.call()` rejects a body whose src0 still has the kernel's ranges in it."""
@@ -52,16 +54,16 @@ class TTOps(FastEnum):
   RING_WAIT = auto()      # consumer: wait for a filled slot -> the slot
   RING_POP = auto()       # consumer: free the slot
   # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
-  UNPACK = auto()         # (tile in L1, faces) -> Dst
+  UNPACK = auto()         # (tile in L1, faces, d) -> Dst register d
   UNPACK_SRCA = auto()    # (tile in L1, faces) -> SrcA
   # TRISC1: FPU and SFPU on Dst
-  SRCA_TO_DST = auto()    # (SrcA, faces) -> Dst
-  SFPU_FILL = auto()      # (faces,) -> Dst filled with src0's constant
-  SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces)
-  SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces)
+  SRCA_TO_DST = auto()    # (SrcA, faces, d) -> Dst register d
+  SFPU_FILL = auto()      # (faces, d) -> Dst register d filled with src0's constant
+  SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces, d, last)
+  SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces, d, last)
   # TRISC2: pack Dst -> L1
   PACK = auto()           # (Dst, faces, edge mask or -1, nbytes[, slot]) -> the tile in an L1 ring slot
-  # a value another TRISC made (in Dst or SrcA): no code, src0 is the producer's src0 (added by the split)
+  # a value another TRISC made (in Dst: its register d; or SrcA): no code, src0 is the producer's src0 (added by the split)
   RECV = auto()
   # the TRISCs' Dst handoff and Tensix sync, added by the split; implement nothing
   SEM_POST = auto(); SEM_GET = auto(); SEM_WAIT_ZERO = auto(); SEM_WAIT_MAX = auto()   # (sem, stall)
@@ -107,6 +109,18 @@ def param_of(s: UOp) -> UOp:
   ix = s.src[0] if s.op is Ops.STORE else s
   assert ix.op is Ops.INDEX and ix.src[0].op is Ops.PARAM, f"no argument behind {s.op}"
   return ix.src[0]
+
+def is_dst_reg(u: UOp) -> bool: return u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.REG
+def dst_reg(base: int, faces: int) -> UOp:
+  """The Dst register of `faces` 8x16 FP32 faces from face `base`: what the Dst allocation writes into an instruction."""
+  return UOp.param(base, tdt.float32, faces * 128, addrspace=AddrSpace.REG, name=f"d{base}")
+def dst_of(u: UOp) -> UOp:
+  """The Dst register of a Dst value: the instruction that made it, or a RECV of it."""
+  return next(o for o in operands(u) if is_dst_reg(o))
+def dst_base(u: UOp) -> int: return dst_of(u).arg.slot
+def last_reads(u: UOp) -> int:
+  """An SFPU instruction's inputs read for the last time here: bit i for input i (set by the Dst allocation)."""
+  return int(value(operands(u)[-1]))
 
 def is_ring(u: UOp) -> bool: return u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.LOCAL
 def is_imm(u: UOp) -> bool:
