@@ -405,9 +405,9 @@ class PackEmitter:
       self.st.set_cfg(a, *hoist_cfg, pre_stall=(isa.Stall.CFG, isa.Wait.PACK0))
       self.st.set_thd(a, *thd)
       if keep_mop is None:
-        mops = {self.pacr_count(st) for st in stores} - {1}
-        if len(mops) == 1:
-          keep_mop = next(iter(mops))
+        counts = {self.pacr_count(st) for st in stores} - {1}
+        if len(counts) == 1:
+          keep_mop = next(iter(counts))
           self._ensure_pacr_mop(a, keep_mop)
     self.st.loop_enter({"mop_n": keep_mop} if keep_mop is not None else None)
 

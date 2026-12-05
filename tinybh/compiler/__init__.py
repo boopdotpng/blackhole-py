@@ -13,6 +13,7 @@ The lowering from the UIR to per-core machine ops is being rewritten (the previo
 stream, is at git tag legacy-compiler)."""
 import inspect, struct
 from typing import Any
+from ..helpers import debug
 from . import frontend, isa, listing, mops, uir
 from .uir import Kernel
 
@@ -56,7 +57,13 @@ class Program:
     return f"<Program {self.name} {self.nbytes} B code ({sizes}), {self.args_bytes} B args>"
 
 def compile(k: Kernel) -> Program:
-  raise NotImplementedError(f"kernel {k.name}: the UIR -> per-core lowering isn't written yet (k.uir() shows the traced graph)")
+  """Lower a traced kernel (lower.py) to one image per core. Cached on the kernel."""
+  if getattr(k, "_program", None) is None:
+    from .lower import lower
+    imgs, lay, streams, params, _ = lower(k.sink, k.args)
+    k._program = Program(k, imgs, lay, streams, params)
+    if (level := debug()) >= 1: print(k._program.listing(level))
+  return k._program
 
 class TracedKernel:
   """`@bh.kernel`: `fn(k, *runtime, **consts)`. Parameters before `*` are runtime (a tiled Buffer becomes a tensor, an int

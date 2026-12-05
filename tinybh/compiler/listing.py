@@ -206,7 +206,7 @@ def format_kernel(kernel, streams: dict[str, list], images: dict[str, bytes], le
   W = 100
   code = sum(len(b) for b in images.values())
   where = f"{cores} cores" if cores is not None else f"grid {kernel.grid}"
-  summary = f"{kernel.name}  {where} · {len(kernel.params)} params · {args_bytes} B args · {code} B code"
+  summary = f"{kernel.name}  {where} · {len(kernel.args)} args · {args_bytes} B args · {code} B code"
   if level <= 1:
     sizes = " ".join(f"{r} {len(images[r])}" for r in mops.ROLES if r in images)
     return f"{colored('compiled', 'green', on=color)} {ljust(colored(kernel.name, bold=True, on=color), 28)} " \
