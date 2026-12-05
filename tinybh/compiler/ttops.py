@@ -67,6 +67,9 @@ class TTOps(FastEnum):
   SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces, d, last)
   SFPU_ACC_ADD = auto(); SFPU_ACC_MAX = auto()   # (acc, Dst or CONST, faces, last): acc += v in acc's own register (a reduction loop)
   SFPU_ROW_SUM = auto(); SFPU_ROW_MAX = auto()   # (Dst, faces, d, last) -> one face: each row's sum / max over all its columns, in every column
+  SFPU_LT = auto()        # (Dst or CONST, Dst or CONST, faces, d, last) -> 1.0 where a < b, else 0.0
+  SFPU_WHERE = auto()     # (Dst, Dst or CONST, Dst or CONST, faces, d, last) -> t where c != 0, else f
+  SFPU_COL_INDEX = auto() # (faces, d) -> each value's column in its tile (0.0 .. 15.0)
   # TRISC2: pack Dst -> L1
   PACK = auto()           # (Dst, faces, edge mask or -1, nbytes[, slot]) -> the tile in an L1 ring slot
   # a value another TRISC made (in Dst: its register d; or SrcA): no code, src0 is the producer's src0 (added by the split)
@@ -82,9 +85,11 @@ SFPU_BINARY = (TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
 SFPU_UNARY = (TTOps.SFPU_NEG, TTOps.SFPU_EXP, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
 SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX)
 SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX)
-TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW)   # make a value in Dst
+SFPU_SELECT = (TTOps.SFPU_LT, TTOps.SFPU_WHERE)   # compares and selects: lanewise, fused into SFPU runs
+TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW, *SFPU_SELECT,
+          TTOps.SFPU_COL_INDEX)   # make a value in Dst
 FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
-MATH = (*FPU_MOVES, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW)
+MATH = (*FPU_MOVES, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX)
 
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
                            TTOps.UNPACK_SRCA: "trisc0", TTOps.UNPACK_SRCB: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}

@@ -6,14 +6,14 @@ from tinygrad.uop.ops import UOp
 from . import isa, sfpu_lat
 from .alloc import Layout
 from .rv import RvAsm, T0, T1, ZERO
-from .ttops import SFPU_ACC, SFPU_BINARY, SFPU_UNARY, TTOps, code, dst_base, dst_of, is_tt, last_reads, operands, src0, value
+from .ttops import SFPU_ACC, SFPU_BINARY, SFPU_SELECT, SFPU_UNARY, TTOps, code, dst_base, dst_of, is_tt, last_reads, operands, src0, value
 
 L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
 L_ZERO, L_ONE, L_NEG1, L_C0, L_C1, L_C2 = (
   isa.LReg.ZERO, isa.LReg.ONE, isa.LReg.NEG_ONE, isa.LReg.CONFIG0, isa.LReg.CONFIG1, isa.LReg.CONFIG2,
 )
 
-FUSABLE_SFPU = (TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC)   # contiguous runs fuse into one 32-lane loop
+FUSABLE_SFPU = (TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_SELECT)   # contiguous runs fuse into one 32-lane loop
 _BINARY_OF = {TTOps.SFPU_ACC_ADD: TTOps.SFPU_ADD, TTOps.SFPU_ACC_MAX: TTOps.SFPU_MAX}
 
 def faces(u: UOp) -> int: return dst_of(operands(u)[0] if code(u) in SFPU_ACC else u).shape[0] // 128
@@ -426,11 +426,55 @@ class SfpuEmitter:
           w.append(int(isa.SFPSWAP(src=t, dest=rd, mode=1)))
           w.append(int(isa.SFPMOV(src=t, dest=rd)))
         dirty.add(dst.name)
+      elif k in SFPU_SELECT:
+        # the result is computed in a free register s, which then becomes dst's: its inputs stay intact until it's done
+        regs: list[int] = []
+        for x in o[:-3]:   # the inputs: then faces, d, last
+          if is_tt(x): regs.append(ensure_reg(_dst(x), load=True, forbid=set(regs)))
+          elif (r := _const_lreg(value(x))) is not None: regs.append(r)
+          else: regs.append(r := temp_reg(set(regs))); _li_f32(w, r, value(x))
+        sr = temp_reg(set(regs))
+        if k is TTOps.SFPU_LT:   # SFPGT sets s to -1 (all ones) where s > a, i.e. a < b; AND with 1.0's bits: 1.0 / 0.0
+          ra, rb = regs
+          w.append(int(isa.SFPMOV(src=rb, dest=sr)))
+          w.append(int(isa.SFPGT(src=ra, dest=sr, mode=8)))
+          w.append(int(isa.SFPAND(src=L_ONE, dest=sr)))
+        else:   # s = f, then t in the lanes where c != 0
+          rc, rt, rf = regs
+          w.append(int(isa.SFPMOV(src=rf, dest=sr)))
+          w.append(int(isa.SFPENCC(imm=1, mode=2)))
+          w.append(int(isa.SFPSETCC(src=rc, mode=2)))
+          w.append(int(isa.SFPMOV(src=rt, dest=sr)))
+          w.append(int(isa.SFPENCC(imm=0, mode=2)))
+        drop_dead(self._consume(u))
+        bind_reg(dst, sr)
+        dirty.add(dst.name)
       else: raise NotImplementedError(f"SFPU {k}")
       self.dead.discard(dst.name)   # written: a new value
 
     flush_all()
     _emit_footprint_loop(a, w, n_faces, start_tmpl=2 if self.exp_cfg_ready else 0, rows=self.rows, known=self._known())
+
+  def emit_col_index(self, a: RvAsm, u: UOp):
+    """SFPU_COL_INDEX: each value of the tile set to its column (0.0 .. 15.0). An SFPLOAD / SFPSTORE at row g takes the
+    even columns of rows g..g+3 as 8 lanes a row, at g + 2 the odd ones; LReg[15] holds 2 * lane, so 2 * lane & 14 is
+    the lane's even column."""
+    _clobber(self._known(), (1 << L0) | (1 << L1) | (1 << L2))
+    drow, n = dst_base(u) * 8, int(value(operands(u)[0]))
+    w: list[int] = []
+    w.append(int(isa.SFPLOADI(lreg=L0, mode=isa.LoadImm.USHORT, imm=14)))
+    w.append(int(isa.SFPMOV(src=isa.LReg.LANE_X2, dest=L1)))
+    w.append(int(isa.SFPAND(src=L0, dest=L1)))
+    w.append(int(isa.SFPCAST(src=L1, dest=L1)))
+    w.append(int(isa.SFPADD(a=L_ONE, b=L1, c=L_ONE, dest=L2)))
+    for f in range(n):
+      for g in (0, 4):
+        w.append(int(isa.SFPSTORE(lreg=L1, format=isa.SfpuFormat.FP32, addr=drow + 8 * f + g)))
+        w.append(int(isa.SFPSTORE(lreg=L2, format=isa.SfpuFormat.FP32, addr=drow + 8 * f + g + 2)))
+    a.tt(isa.SETRWC(mask=0xF))
+    for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    self.dead.discard(_dst(u).name)
 
   def emit_row_reduce(self, a: RvAsm, u: UOp):
     """SFPU_ROW_SUM / SFPU_ROW_MAX: n 8x16 faces -> one face holding each row's sum (or max) over all n*16 columns, in

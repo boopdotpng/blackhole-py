@@ -19,7 +19,8 @@ IMPLEMENTS = {TTOps.SFPU_ADD: (Ops.ADD,), TTOps.SFPU_SUB: (Ops.SUB,), TTOps.SFPU
               TTOps.UNPACK_SRCB: (Ops.INDEX,), TTOps.SRCB_TO_DST: (Ops.INDEX,),
               TTOps.PACK: (Ops.STORE,), TTOps.L1_TO_DRAM: (Ops.STORE,), TTOps.SFPU_FILL: (Ops.CONST,),
               TTOps.SFPU_ACC_ADD: (Ops.REDUCE,), TTOps.SFPU_ACC_MAX: (Ops.REDUCE,), TTOps.SFPU_ROW_SUM: (Ops.REDUCE,),
-              TTOps.SFPU_ROW_MAX: (Ops.REDUCE,)}
+              TTOps.SFPU_ROW_MAX: (Ops.REDUCE,), TTOps.SFPU_LT: (Ops.CMPLT,), TTOps.SFPU_WHERE: (Ops.WHERE,),
+              TTOps.SFPU_COL_INDEX: (Ops.RANGE,)}
 
 def program(name: str):
   return compiler.compile(ops._traced()[name] if name in ("plus_one", "add") else kernels.traced()[name])

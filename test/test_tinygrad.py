@@ -32,6 +32,9 @@ PROGRAMS = {
   "scalar_mul": (lambda a, s: a * s.reshape(1, 1), [((20, 300), F32), ((1,), F32)]),
   "sum_last":   (lambda a: a.sum(-1), [((20, 300), F32)]),
   "max_last":   (lambda a: a.max(-1), [((20, 300), F32)]),
+  "max_neg":    (lambda a: a.max(-1), [((20, 300), F32)]),   # all negative (DATA): the pad columns (0) must not win
+  "sum_exp":    (lambda a: a.exp().sum(-1), [((20, 300), F32)]),    # nor count (exp(0) = 1)
+  "softmax_sum": (lambda a, m: (a - m).exp().sum(-1, keepdim=True), [((20, 300), F32), ((20, 1), F32)]),
   "mean_keep":  (lambda a: a.mean(-1, keepdim=True), [((20, 300), F32)]),
   "sum_first":  (lambda a: a.sum(0), [((20, 300), F32)]),
   "softmax":    (lambda a: a.softmax(-1), [((20, 300), F32)]),
@@ -42,23 +45,18 @@ PROGRAMS = {
 }
 # name: what refuses each of its kernels (a substring of the NotImplementedError), None for a kernel that lowers
 REFUSED: dict[str, tuple[str | None, ...]] = {
-  "sum_last":  ("tile value Ops.WHERE",),
-  "max_last":  ("tile value Ops.WHERE",),
-  "mean_keep": ("tile value Ops.WHERE",),
   "sum_first": ("not on a tile boundary",),
-  "softmax":   ("tile value Ops.WHERE", "tile value Ops.WHERE", None),
-  "rmsnorm":   ("tile value Ops.WHERE", None),
-  "where":     ("tile value Ops.WHERE",),
   "transpose": ("a transposed operand",),
   "matmul":    ("contractions (matmul) aren't tiled yet",),
 }
+DATA = {"max_neg": lambda d: -np.abs(d) - 1}   # the inputs, from standard normal ones
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
-TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3}
+TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3}
 NUM_CORES = 138
 
 def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
   rng = np.random.default_rng(seed)
-  data = [rng.standard_normal(s).astype(np.float32) for s, _ in PROGRAMS[name][1]]
+  data = [DATA.get(name, lambda d: d)(rng.standard_normal(s)).astype(np.float32) for s, _ in PROGRAMS[name][1]]
   return data, [Tensor(d, device="CPU").cast(dt).contiguous().realize() for d, (_, dt) in zip(data, PROGRAMS[name][1])]
 
 def args_for(k) -> list[Arg]:

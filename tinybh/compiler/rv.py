@@ -37,7 +37,8 @@ Scalar = UOp | int
 def base(u: UOp) -> Scalar:
   """A scalar operand: the UOp holding it (CASTs and AFTERs are the same register), or its value if constant."""
   while u.op in (Ops.CAST, Ops.AFTER): u = u.src[0]
-  return int(u.arg) if u.op is Ops.CONST else u
+  if u.op is not Ops.CONST: return u
+  return u.arg if isinstance(u.arg, float) else int(u.arg)   # a float: an SFPU immediate (maybe infinite), never a register
 
 def defines(u: UOp) -> bool: return u.op in SCALAR_OPS or u.op in (Ops.SPECIAL, Ops.PARAM, Ops.RANGE)
 

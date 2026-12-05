@@ -6,7 +6,9 @@ Tensix worker -> RV32IM + Tensix images.
        each load   DRAM_TO_L1 (BRISC), UNPACK into Dst (TRISC0; 16-bit and block formats: UNPACK_SRCA, SRCA_TO_DST);
                    a load without the tile's row or column range is broadcast: UNPACK_SRCB, then SRCB_TO_DST (MOVB2D)
                    repeats its row down the tile, its column 0 across it, or its one value over it
-       the math    SFPU_* on Dst (TRISC1)
+       the math    SFPU_* on Dst (TRISC1); a compare is a 1.0 / 0.0 tile (SFPU_LT), a select SFPU_WHERE, the tile's
+                   column range its column index (SFPU_COL_INDEX). A reduction loop whose body selects on it (an edge
+                   mask) runs its last trip on its own, so only that trip selects, on the column alone
        the store   PACK with the edge mask on a partial last column tile (TRISC2), L1_TO_DRAM (NCRISC)
      The instructions are chained in program order (NOOP operands); LOOP ranges and a condition on the core alone (the
      last core's tiles) become RANGE / END and IF / ENDIF in that chain. Scalars (index math, core ids, loop bounds)
@@ -21,7 +23,8 @@ Tensix worker -> RV32IM + Tensix images.
   3. Per core: tinygrad's linearize, then the emitters read the linear UOps directly: L1 rings and Dst slots are
      allocated (alloc.py), and rv / noc / tensix / sfpu emit the images.
 
-Tiles are T(8) / T(16) (rows x 16 columns). Not yet: selects, matmul, DMA pipelining, multicast."""
+Tiles are T(8) / T(16) (rows x 16 columns). Not yet: compares other than <, runtime scalars in tile math, matmul, DMA
+pipelining, multicast."""
 from __future__ import annotations
 import math
 from tinygrad.codegen.late.linearizer import linearize
@@ -159,6 +162,16 @@ class Builder:
       else: src = self.ins(TTOps.SFPU_MUL, x * math.log(2), self.value(x, faces, memo), imm(math.log(2)), imm(faces))
       out = self.ins(TTOps.SFPU_EXP, u, src, imm(faces))
     elif u.op is Ops.REDUCE: out = self.reduce(u, faces, memo)
+    elif u.op is Ops.CMPLT:   # a bool tile: 1.0 / 0.0
+      a, b = self.value(u.src[0], faces, memo), self.value(u.src[1], faces, memo)
+      if not isinstance(a, UOp) and not isinstance(b, UOp): out = float(a < b)
+      else: out = self.ins(TTOps.SFPU_LT, u, *(x if isinstance(x, UOp) else imm(x) for x in (a, b)), imm(faces))
+    elif u.op is Ops.WHERE:
+      c, t, f = (self.value(x, faces, memo) for x in u.src)
+      if not isinstance(c, UOp): out = t if c else f
+      else: out = self.ins(TTOps.SFPU_WHERE, u, c, *(x if isinstance(x, UOp) else imm(x) for x in (t, f)), imm(faces))
+    elif u.op is Ops.RANGE and u is self.tile_c and u.src[0].arg == 16: out = self.ins(TTOps.SFPU_COL_INDEX, u, imm(faces))
+    elif u.op in (Ops.RANGE, Ops.SPECIAL): raise NotImplementedError(f"a runtime scalar operand ({u.op} {u.arg})")
     elif u.op in (Ops.RECIP, Ops.SQRT, Ops.NEG):
       if u.op is Ops.RECIP and u.src[0].op is Ops.SQRT: op, x = TTOps.SFPU_RSQRT, u.src[0].src[0]
       else: op, x = {Ops.RECIP: TTOps.SFPU_RECIP, Ops.SQRT: TTOps.SFPU_SQRT, Ops.NEG: TTOps.SFPU_NEG}[u.op], u.src[0]
@@ -179,12 +192,18 @@ class Builder:
     if cols: self.tile_c = cols[0]   # inside, the reduced range runs along the tile's columns
     if loops:
       acc = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=0.0 if op is Ops.ADD else -math.inf), imm(faces))
+      acc_op = TTOps.SFPU_ACC_ADD if op is Ops.ADD else TTOps.SFPU_ACC_MAX
+      body, last = u.src[0], None
+      if (peel := _peel(body, loops)) is not None: loops, body, last = [peel[0]], peel[1], peel[2]
       smap: dict[UOp, UOp] = {}
       for r in loops:
         smap[r] = self.last = r.replace(src=(r.src[0].substitute(smap).after(self.last),))
-      v = self.value(u.src[0].substitute(smap), faces, memo)
-      self.ins(TTOps.SFPU_ACC_ADD if op is Ops.ADD else TTOps.SFPU_ACC_MAX, u, acc, v if isinstance(v, UOp) else imm(v), imm(faces))
+      v = self.value(body.substitute(smap), faces, memo)
+      self.ins(acc_op, u, acc, v if isinstance(v, UOp) else imm(v), imm(faces))
       for rw in reversed(list(smap.values())): self.last = UOp(Ops.END, src=(self.last, rw))
+      if last is not None:   # the peeled last iteration
+        v = self.value(last, faces, memo)
+        self.ins(acc_op, u, acc, v if isinstance(v, UOp) else imm(v), imm(faces))
       x: UOp | float = acc
     else: x = self.value(u.src[0], faces, memo)
     self.tile_c = outer_c
@@ -231,6 +250,22 @@ class Builder:
       t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
       unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(128 * faces), imm(0))
     return self.ins(TTOps.SRCB_TO_DST, ix, unp, imm(int(bc)), imm(faces))
+
+def _peel(body: UOp, loops: list[UOp]) -> tuple[UOp, UOp, UOp] | None:
+  """A reduction over one loop whose body selects on it (tile.tile's edge mask on a partial last tile: `WHERE(16 * j + c
+  < C, x, identity)`): (the loop with one trip less, the body over it, the body of the last trip), each simplified, so
+  the loop has no select and the last trip selects on the column alone (`c < C % 16`). None if there's nothing to peel."""
+  from tinygrad.uop.ops import graph_rewrite
+  from tinygrad.uop.symbolic import symbolic
+  if len(loops) != 1 or (r := loops[0]).src[0].op is not Ops.CONST or (n := r.src[0].arg) < 2: return None
+  seen: set[UOp] = set()
+  def selects(x: UOp) -> bool:   # a WHERE in the values (not an INDEX's gate) that depends on r
+    if x in seen or x.op is Ops.INDEX: return False
+    seen.add(x)
+    return (x.op is Ops.WHERE and r in x.src[0].toposort()) or any(selects(s) for s in x.src)
+  if not selects(body): return None
+  r1 = r.replace(src=(r.src[0].const_like(n - 1),))
+  return r1, graph_rewrite(body.substitute({r: r1}), symbolic), graph_rewrite(body.substitute({r: r.const_like(n - 1)}), symbolic)
 
 def _terms(c: UOp) -> list[UOp]: return _terms(c.src[0]) + _terms(c.src[1]) if c.op is Ops.AND else [c]
 def _and(cs: list[UOp]) -> UOp:
@@ -448,6 +483,7 @@ def images(cores: dict[Role, list[UOp]], lay: alloc.Layout, params: dict[int, Pa
       ve = sfpu.SfpuEmitter(lay, tile_rows, fpu.st)
       def op1(a, u):
         if is_tt(u) and code(u) in SFPU_ROW: fpu.emit_prologue(a); ve.emit_row_reduce(a, u)
+        elif is_tt(u) and code(u) is TTOps.SFPU_COL_INDEX: fpu.emit_prologue(a); ve.emit_col_index(a, u)
         else: fpu.emit(a, u)
       def seq(a, s, i) -> int:   # contiguous SFPU instructions on the same number of faces fuse into one 32-lane loop
         if not (is_tt(s[i]) and code(s[i]) in sfpu.FUSABLE_SFPU): return 0
