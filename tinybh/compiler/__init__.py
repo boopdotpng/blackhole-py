@@ -5,9 +5,8 @@ shapes), which lowers to one RV32IM + Tensix image per core of a Tensix worker (
   frontend.py   the AST rewrite that makes Python control flow in kernels trace into device loops
   ttops.py      the TT instructions as tinygrad UOps (CALL(NATIVE(TTOps.X, src0), ...)), src0 the graph op implemented
   lower.py      instruction selection, the split per core, linearize, then the emitters
-  mops.py       the emitters' op records, decoded from each core's linear instructions
-  alloc.py      L1 / Dst allocation
-  rv.py         RV32IM assembler and per-core program emission
+  alloc.py      L1 rings / Dst allocation
+  rv.py         RV32IM assembler, scalar registers, and each core's linear program -> image
   noc.py, tensix.py, sfpu.py, sfpu_lat.py   NoC DMA, unpack / FPU / pack and SFPU emitters
   isa.py, cfg.py, listing.py   instruction encodings, Tensix config registers, disassembly
 
@@ -15,18 +14,17 @@ The previous compiler (a linear walk over a traced op stream) is at git tag lega
 import inspect, struct
 from typing import Any
 from ..helpers import debug
-from . import frontend, isa, listing, mops, ttops, uir
+from . import frontend, isa, listing, ttops, uir
 from .uir import Kernel
 
 class Program:
   """A compiled kernel: one RV32IM + Tensix image per core, the per-core op streams and the L1 / Dst layout. Made by the
   lowering; never touches a card. What the runtime (device.py, hcq.py) uses: images, layout.ctrl_bytes, params (name,
   offset, space), args_bytes, pack(), kernel.grid, name."""
-  def __init__(self, kernel: Kernel, images: dict[str, bytes], layout, streams: dict[str, list], params: list[mops.Param],
-               instructions: dict[str, list] | None = None):
+  def __init__(self, kernel: Kernel, images: dict[str, bytes], layout, cores: dict[str, list], params: list[ttops.Param]):
     self.kernel, self.name, self.params = kernel, kernel.name, tuple(params)
-    self.instructions = instructions or {}   # per core: the linear UOps (ttops instructions, scalars, RANGE / END)
-    self.images, self.layout, self.streams = images, layout, streams
+    self.images, self.layout = images, layout
+    self.cores = cores   # per core: its linear program (scalars, RANGE / END, IF / ENDIF, ttops instructions)
     self.args_bytes = max((p.offset + 8 for p in params), default=0)
     self.uses_remote_device = False   # read by device.py / hcq.py: no kernel op reaches another card's cores
 
@@ -37,46 +35,38 @@ class Program:
     block = bytearray(self.args_bytes)
     for p in self.params:
       v = bound[p.name]
-      struct.pack_into("<Q", block, p.offset, (v & 0xFFFFFFFF) if p.space is mops.Space.ARG else v.addr)
+      struct.pack_into("<Q", block, p.offset, (v & 0xFFFFFFFF) if p.space is ttops.Space.ARG else v.addr)
     return bytes(block)
 
   def listing(self, level: int = 4, *, cores: int | None = None, color: bool | None = None) -> str:
     """DEBUG-style listing: 1 summary, 2 + the UIR, 3 + each core's ops, 4 + each core's disassembly."""
-    return listing.format_kernel(self.kernel, self.streams, self.images, level, args_bytes=self.args_bytes, cores=cores, color=color)
+    return listing.format_kernel(self.kernel, self.cores, self.images, level, args_bytes=self.args_bytes, cores=cores, color=color)
 
   def ins(self, core: str) -> str:
-    """One core's TT instructions (ttops.py) after the split and linearize: loops indented, scalars left out."""
-    from tinygrad.uop.ops import Ops
-    from .ttops import is_tt, render
-    out, depth = [], 0
-    for u in self.instructions.get(core, []):
-      if u.op in (Ops.END, Ops.ENDIF): depth -= 1
-      if u.op in (Ops.RANGE, Ops.IF, Ops.END, Ops.ENDIF): out.append("  " * depth + u.op.name.lower())
-      elif is_tt(u): out.append("  " * depth + render(u))
-      if u.op in (Ops.RANGE, Ops.IF): depth += 1
-    return "\n".join(out)
+    """One core's linear program after the split: scalars, loops and TT instructions (ttops.py)."""
+    return "\n".join(listing.format_ir(self.cores.get(core, []), color=False))
 
   def asm(self, core: str | None = None, *, color: bool | None = None) -> str:
     """Disassembly (RV32IM + inline Tensix) of one core ("trisc1") or of all five."""
-    roles = [core] if core else [r for r in mops.ROLES if self.images.get(r)]
+    roles = [core] if core else [r for r in ttops.ROLES if self.images.get(r)]
     out = []
     for r in roles:
-      if r not in mops.ROLES: raise ValueError(f"unknown core {r!r}; expected one of {mops.ROLES}")
+      if r not in ttops.ROLES: raise ValueError(f"unknown core {r!r}; expected one of {ttops.ROLES}")
       if len(roles) > 1: out.append(listing.colored(f"── {r.upper()} ──", bold=True, on=color))
       out += listing.disassemble(self.images.get(r, b""), color=color) + [""]
     return "\n".join(out).rstrip()
 
   def __str__(self) -> str: return self.listing(3)
   def __repr__(self) -> str:
-    sizes = " ".join(f"{r} {len(self.images[r])}" for r in mops.ROLES if r in self.images)
+    sizes = " ".join(f"{r} {len(self.images[r])}" for r in ttops.ROLES if r in self.images)
     return f"<Program {self.name} {self.nbytes} B code ({sizes}), {self.args_bytes} B args>"
 
 def compile(k: Kernel) -> Program:
   """Lower a traced kernel (lower.py) to one image per core. Cached on the kernel."""
   if getattr(k, "_program", None) is None:
     from .lower import lower
-    imgs, lay, streams, params, ins = lower(k.sink, k.args)
-    k._program = Program(k, imgs, lay, streams, params, ins)
+    imgs, lay, cores, params = lower(k.sink, k.args)
+    k._program = Program(k, imgs, lay, cores, params)
     if (level := debug()) >= 1: print(k._program.listing(level))
   return k._program
 
@@ -125,4 +115,4 @@ def kernel(fn=None, *, grid: tuple[int, ...] | int | None = None):
   if isinstance(grid, int): grid = (grid,)
   return TracedKernel(fn, grid) if fn is not None else (lambda f: TracedKernel(f, grid))
 
-__all__ = ["Kernel", "Program", "TracedKernel", "compile", "frontend", "isa", "kernel", "listing", "mops", "ttops", "uir"]
+__all__ = ["Kernel", "Program", "TracedKernel", "compile", "frontend", "isa", "kernel", "listing", "ttops", "uir"]

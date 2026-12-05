@@ -17,11 +17,30 @@ Pinned tinygrad (e00991b5b) builds CALL(NATIVE(code, PARAM(-1, dtype)), ...) in 
 since `.call()` rejects a body whose src0 still has the kernel's ranges in it."""
 from __future__ import annotations
 from dataclasses import dataclass
-from tinygrad.dtype import dtypes as tdt
+from enum import Enum
+from typing import Literal
+from tinygrad.dtype import AddrSpace, dtypes as tdt
 from tinygrad.uop import FastEnum, auto
 from tinygrad.uop.ops import CallInfo, NativeInfo, Ops, UOp
-from ..dtype import DType
-from .mops import Role
+from ..dtype import DType, dtypes
+
+# ---- the worker's cores and the kernel's arguments ----
+
+Role = Literal["brisc", "ncrisc", "trisc0", "trisc1", "trisc2"]
+ROLES: tuple[Role, ...] = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
+
+class Space(Enum):
+  DRAM = "dram"
+  HOST = "host"
+  ARG  = "arg"
+
+@dataclass(frozen=True, slots=True)
+class Param:
+  """A kernel argument: one u64 slot in the arg block (a Buffer address, or a u32 for Space.ARG)."""
+  name: str; offset: int; space: Space; fmt: DType = dtypes.bf16
+  def __repr__(self) -> str: return f"{self.space.value}:{self.name}"
+
+# ---- instructions ----
 
 class TTOps(FastEnum):
   # NoC DMA: BRISC reads on NoC 0, NCRISC writes on NoC 1
@@ -62,6 +81,10 @@ CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.L1_TO_DRAM: "ncrisc"
 class Ring:
   """An L1 ring the split made for a value crossing from core `prod` to core `cons`: `depth` slots of `nbytes`."""
   name: str; nbytes: int; dtype: DType; prod: Role; cons: Role; depth: int = 2
+  @property
+  def unit(self) -> int: return (self.nbytes + 63) & ~63   # bytes one slot takes: ring counters count bytes
+  @property
+  def ring(self) -> int: return self.unit * self.depth     # addresses wrap here
 
 def tt(op: TTOps, src0: UOp | None, *operands: UOp, after: tuple[UOp, ...] = ()) -> UOp:
   """The instruction `op` implementing `src0`, on `operands`, ordered after `after` on its core."""
@@ -78,6 +101,17 @@ def src0(u: UOp) -> UOp | None:
 def operands(u: UOp) -> tuple[UOp, ...]: return tuple(s for s in u.src[1:] if s.op is not Ops.NOOP)
 def after(u: UOp) -> tuple[UOp, ...]: return tuple(s.src[0] for s in u.src[1:] if s.op is Ops.NOOP)
 def with_operands(u: UOp, ops: tuple[UOp, ...], aft: tuple[UOp, ...]) -> UOp: return tt(code(u), src0(u), *ops, after=aft)
+
+def param_of(s: UOp) -> UOp:
+  """The kernel argument (PARAM) an instruction's src0 (an INDEX, or a STORE through one) touches."""
+  ix = s.src[0] if s.op is Ops.STORE else s
+  assert ix.op is Ops.INDEX and ix.src[0].op is Ops.PARAM, f"no argument behind {s.op}"
+  return ix.src[0]
+
+def is_ring(u: UOp) -> bool: return u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.LOCAL
+def is_imm(u: UOp) -> bool:
+  while u.op is Ops.CAST: u = u.src[0]
+  return u.op is Ops.CONST
 
 def value(u: UOp) -> int | float:
   """A CONST immediate (through the CASTs UOp.const puts on it)."""
@@ -96,6 +130,6 @@ def render(u: UOp) -> str:
     return x.op.name.lower()
   k, o, s = code(u), operands(u), src0(u)
   if k is TTOps.STALL: args = f"{flags(o[0], isa.Stall)} until {flags(o[1], isa.Wait)}"
-  elif k.name.startswith("SEM_"): args = f"s{value(o[0])}" + (f" stall={flags(o[1], isa.Stall)}" if "WAIT" in k.name else "")
+  elif k.name.startswith("SEM_"): args = f"sem{value(o[0])}" + (f" stall={flags(o[1], isa.Stall)}" if "WAIT" in k.name else "")
   else: args = " ".join(name(x) for x in o)
   return f"{k.name.lower():14s} {args}" + (f"   # {s.op.name.lower()}" if s is not None else "")

@@ -1,105 +1,60 @@
 """Human-readable kernel listings: the traced IR, each core's IR after the split, and each core's RV32IM + inline Tensix
 disassembly. Used by DEBUG=N and by print(compiled_kernel)."""
 from __future__ import annotations
-import dataclasses, struct
+import struct
 from enum import Enum, Flag
-from ..dtype import DType
+from tinygrad.uop.ops import Ops, UOp
 from ..helpers import ansilen, colored, ljust
-from . import mops, isa
+from . import isa
+from .ttops import ROLES, TTOps, code, is_ring, is_tt, operands, src0, value
 
 # ---- IR ----
 
 ROLE_JOB = {"brisc": "data movement · NoC 0", "ncrisc": "data movement · NoC 1", "trisc0": "unpack · L1 → Src",
             "trisc1": "math · FPU + SFPU", "trisc2": "pack · Dst → L1"}
 
-_MOVE = (mops.DmaRd, mops.DmaWr, mops.StreamFill, mops.DmaMcast, mops.SyncSet, mops.Wait)
-_SYNC = (mops.CbOp, mops.SemOp, mops.StallOp, mops.BankOp, mops.DmaWait)   # inserted by the split, never written by hand
-_UNPACK_PACK = (mops.Load, mops.Store, mops.Move)
-_MATH = (mops.Zero, mops.Mvmul, mops.FpuElw)
-_SCALAR = (mops.SMov, mops.SArg, mops.SCore, mops.SBin)
+_SYNC = (TTOps.RING_RESERVE, TTOps.RING_PUSH, TTOps.RING_WAIT, TTOps.RING_POP, TTOps.SEM_POST, TTOps.SEM_GET,
+         TTOps.SEM_WAIT_ZERO, TTOps.SEM_WAIT_MAX, TTOps.STALL, TTOps.DRAIN, TTOps.RELEASE_SRCA)   # added by the split
+_COLOR = {TTOps.DRAM_TO_L1: "blue", TTOps.L1_TO_DRAM: "blue", TTOps.UNPACK: "cyan", TTOps.UNPACK_SRCA: "cyan",
+          TTOps.SRCA_TO_DST: "cyan", TTOps.PACK: "cyan", **{k: "yellow" for k in _SYNC}}
+_SCALAR = {Ops.ADD: "+", Ops.SUB: "-", Ops.MUL: "*", Ops.TRUNCDIV: "/", Ops.TRUNCMOD: "%", Ops.AND: "&", Ops.OR: "|",
+           Ops.XOR: "^", Ops.SHL: "<<", Ops.SHR: ">>", Ops.CMPLT: "<", Ops.CMPNE: "!=", Ops.CMPEQ: "=="}
 
-def _color_of(op) -> tuple[str | None, bool]:
-  if isinstance(op, _MOVE): return "blue", False
-  if isinstance(op, _SYNC): return "yellow", False
-  if isinstance(op, _UNPACK_PACK): return "cyan", False
-  if isinstance(op, _MATH): return "green", True
-  if isinstance(op, _SCALAR): return None, False
-  return "green", False   # SFPU vector ops
-
-def _v(x) -> str:
-  if isinstance(x, mops.L1Buf): return x.name
-  if isinstance(x, (mops.DstBuf, mops.SVal, mops.SFlag)): return x.name
-  if isinstance(x, DType): return str(x)
-  if isinstance(x, Enum): return str(x.value)
-  if isinstance(x, float): return f"{x:g}"
-  if isinstance(x, tuple): return "(" + ", ".join(map(_v, x)) + ")"
-  return repr(x)
-
-def _name(op) -> str:
-  if isinstance(op, mops.DmaRd): return "dma_read"
-  if isinstance(op, mops.DmaWr): return "dma_write"
-  if isinstance(op, (mops.VBin, mops.VUnary)): return op.op.value
-  if isinstance(op, mops.FpuElw): return f"fpu_{op.op.value}"
-  if isinstance(op, mops.CbOp): return f"cb.{op.kind}"
-  if isinstance(op, mops.SemOp): return f"sem.{op.kind}"
-  if isinstance(op, mops.BankOp): return f"bank.{op.kind}"
-  if isinstance(op, mops.StallOp): return "stall"
-  if isinstance(op, mops.SBin): return f"s.{op.op}"
-  n = type(op).__name__
-  return "".join("_" + c.lower() if c.isupper() and i else c.lower() for i, c in enumerate(n))
-
-_INFIX = {"add": "+", "sub": "-", "mul": "*"}
-_SHOWN = {"op", "kind", "role", "dst"}    # folded into the name or printed as `dst =`
-_POSITIONAL = ("a", "b", "c", "src", "lhs", "rhs", "val", "buf", "flag", "cond")
-
-def _args(op) -> str:
-  if isinstance(op, mops.DmaRd): return f"{_v(op.l1)} ← {_v(op.ext)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
-  if isinstance(op, mops.DmaWr): return f"{_v(op.ext)} ← {_v(op.l1)}" + _rest(op, {"l1", "ext", "noc"}) + f"  noc{op.noc}"
-  if isinstance(op, mops.Load): return f"{_v(op.dst)} ← {_v(op.l1)}" + _rest(op, {"l1"})
-  if isinstance(op, mops.Store): return f"{_v(op.l1)} ← {_v(op.src)}" + _rest(op, {"l1", "src"})
-  if isinstance(op, mops.Move): return f"{_v(op.dst)} ← {_v(op.src)}" + _rest(op, {"src"})
-  if isinstance(op, mops.StallOp): return f"{op.stall} until {op.wait}"
-  if isinstance(op, mops.CbOp): return _v(op.buf) + ("" if op.n is None else f" {_v(op.n)} B")
-  if isinstance(op, mops.SemOp): return f"s{op.sem}  stall={op.stall}"
-  if isinstance(op, mops.BankOp): return ""
-  if isinstance(op, mops.VBin) and (sym := _INFIX.get(op.op.value)):
-    return f"{_v(op.dst)} = {_v(op.a)} {sym} {_v(op.b)}" + _rest(op, {"a", "b"})
-  pos = [_v(v) for f in _POSITIONAL if hasattr(op, f) and f not in _SHOWN and (v := getattr(op, f)) is not None]
-  dst = _v(op.dst) if hasattr(op, "dst") else ""
-  head = f"{dst} = {', '.join(pos)}" if dst and pos else dst or ", ".join(pos)
-  return (head + _rest(op, set(_POSITIONAL))).strip()
-
-def _rest(op, skip: set[str]) -> str:
-  out = []
-  for f in dataclasses.fields(op):
-    if f.name in skip or f.name in _SHOWN: continue
-    v = getattr(op, f.name)
-    if f.default is not dataclasses.MISSING and v == f.default: continue
-    if isinstance(v, int) and not isinstance(v, bool) and f.name in ("off", "l1_off", "ext_off") and v == 0: continue
-    if isinstance(v, DType) and f.name == "fmt": out.append(str(v)); continue
-    if f.name == "nbytes" and isinstance(v, int): out.append(f"{v} B"); continue
-    if v is True: out.append(f.name); continue
-    out.append(f"{f.name}={_v(v)}")
-  return ("  " + " ".join(out)) if out else ""
-
-def format_ir(ops: list, indent: int = 0, *, color: bool | None = None) -> list[str]:
-  pad, lines = "  " * indent, []
+def format_ir(ops: list[UOp], *, color: bool | None = None) -> list[str]:
+  """One core's linear program: scalars as `s3 = s1 * 10`, loops and ifs indented, then the instructions."""
   kw = lambda s: colored(s, "magenta", bold=True, on=color)  # noqa: E731
-  for op in ops:
-    if isinstance(op, mops.Loop):
-      step = f" step {op.step}" if op.step != 1 else ""
-      lines.append(f"{pad}{kw('for')} {_v(op.iv)} in {_v(op.start)}..{_v(op.end)}{step}:")
-      lines += format_ir(op.body, indent + 1, color=color)
-    elif isinstance(op, mops.If):
-      lines.append(f"{pad}{kw('if')} {_v(op.cond)}:")
-      lines += format_ir(op.then_body, indent + 1, color=color)
-      if op.else_body:
-        lines.append(f"{pad}{kw('else')}:")
-        lines += format_ir(op.else_body, indent + 1, color=color)
-    else:
-      c, bold = _color_of(op)
-      lines.append(f"{pad}{ljust(colored(_name(op), c, bold=bold, on=color), 15)} {_args(op)}".rstrip())
+  names: dict[UOp, str] = {}
+  n = 0
+  def v(u: UOp) -> str:
+    while u.op in (Ops.CAST, Ops.AFTER): u = u.src[0]
+    if u.op is Ops.CONST: return f"{u.arg:g}" if isinstance(u.arg, float) else str(u.arg)
+    if u in names: return names[u]
+    if is_tt(u): return code(u).name.lower()
+    if is_ring(u) or u.op is Ops.PARAM: return u.arg.name or f"p{u.arg.slot}"
+    return u.op.name.lower()
+  lines, depth = [], 0
+  for u in ops:
+    pad = "  " * depth
+    if u.op in (Ops.END, Ops.ENDIF): depth -= 1
+    elif u.op is Ops.RANGE:
+      names[u] = f"i{u.arg[1]}"
+      lines.append(f"{pad}{kw('for')} {names[u]} in 0..{v(u.src[0])}:"); depth += 1
+    elif u.op is Ops.IF: lines.append(f"{pad}{kw('if')} {v(u.src[0])}:"); depth += 1
+    elif u.op in (Ops.SPECIAL, Ops.PARAM): names[u] = u.arg if u.op is Ops.SPECIAL else (u.arg.name or f"p{u.arg.slot}")
+    elif u.op in _SCALAR:
+      names[u], n = f"s{n}", n + 1
+      lines.append(f"{pad}{colored(names[u], dim=True, on=color)} = {v(u.src[0])} {_SCALAR[u.op]} {v(u.src[1])}")
+    elif is_tt(u) and code(u) is not TTOps.RECV:
+      k, o, s0 = code(u), operands(u), src0(u)
+      if k is TTOps.STALL: args = f"{_flags(o[0], isa.Stall)} until {_flags(o[1], isa.Wait)}"
+      elif k.name.startswith("SEM_"): args = f"sem{value(o[0])}" + (f"  stall={_flags(o[1], isa.Stall)}" if "WAIT" in k.name else "")
+      else: args = " ".join(v(x) for x in o)
+      note = colored(f"  # {s0.op.name.lower()}", dim=True, on=color) if s0 is not None else ""
+      name = colored(k.name.lower(), _COLOR.get(k, "green"), on=color)
+      lines.append(f"{pad}{ljust(name, 15)} {args}{note}".rstrip())
   return lines
+
+def _flags(u: UOp, kind) -> str: return "|".join(f.name.lower() for f in kind if f.bit_count() == 1 and int(value(u)) & f) or "-"
 
 # ---- RV32IM + inline Tensix disassembly ----
 
@@ -208,18 +163,18 @@ def format_kernel(kernel, streams: dict[str, list], images: dict[str, bytes], le
   where = f"{cores} cores" if cores is not None else f"grid {kernel.grid}"
   summary = f"{kernel.name}  {where} · {len(kernel.args)} args · {args_bytes} B args · {code} B code"
   if level <= 1:
-    sizes = " ".join(f"{r} {len(images[r])}" for r in mops.ROLES if r in images)
+    sizes = " ".join(f"{r} {len(images[r])}" for r in ROLES if r in images)
     return f"{colored('compiled', 'green', on=color)} {ljust(colored(kernel.name, bold=True, on=color), 28)} " \
            f"{where:>10}  {colored(sizes, dim=True, on=color)}  args {args_bytes} B"
   out = [_rule(summary, W, "━", color, bold=True)]
-  for r in mops.ROLES:
+  for r in ROLES:
     n = len(images.get(r, b""))
     job = ROLE_JOB[r] if n else colored("idle", dim=True, on=color)
     out.append(f"  {ljust(colored(r.upper(), bold=True, on=color), 8)} {ljust(job, 26)} {n:6d} B  {n // 4:5d} insts")
   out += ["", colored("  UIR (the traced UOp graph)", "white", bold=True, on=color)]
   out += ["    " + line for line in kernel.uir().split("\n")]
   if level >= 3:
-    for r in mops.ROLES:
+    for r in ROLES:
       if not streams.get(r): continue
       n = len(images.get(r, b""))
       out += ["", _rule(f"{r.upper()} · {ROLE_JOB[r]} · {n} B", W, "─", color, bold=True)]
