@@ -67,17 +67,25 @@ _IDENTITY = {Ops.ADD: 0.0, Ops.MAX: -float("inf")}
 
 def row_range(k: UOp, col: UOp | None, pitch: int | None = None) -> UOp | None:
   """The range that steps a kernel's tile rows. With the output's row pitch: the output's range at that stride.
-  Without (the output not placed yet): the one indexing a reduction's input (or else the output) at a stride equal to
-  the column range's extent."""
+  Without (the output not placed yet): in a row reduction, the one indexing its input at a stride equal to the column
+  range's extent; otherwise the output range that fills tiles best (the largest) among those whose stride can be the
+  output's row pitch (every other range of the output inside one row or stepping whole rows)."""
   if col is None: return None
-  c = size(col) if pitch is None else pitch
   stores = [st.src[0].src[1] for st in k.toposort() if st.op is Ops.STORE]
-  idxs = stores if pitch is not None else \
-    [ld.src[1] for red in (u for u in k.toposort() if u.op is Ops.REDUCE) if col in red.src[1:] for ld in loads(red.src[0])] + stores
-  for ix in idxs:
-    if (a := affine(ix)) is not None and (r := next((r for r, s in a.items() if r is not None and r.op is Ops.RANGE
-                                                     and r is not col and s == c), None)) is not None: return r
-  return None
+  def at(ixs, stride: int) -> UOp | None:
+    for ix in ixs:
+      if (a := affine(ix)) is not None and (r := next((r for r, s in a.items() if r is not None and r.op is Ops.RANGE
+                                                       and r is not col and s == stride), None)) is not None: return r
+    return None
+  if pitch is not None: return at(stores, pitch)
+  reds = [u for u in k.toposort() if u.op is Ops.REDUCE and col in u.src[1:]]
+  if reds: return at([ld.src[1] for red in reds for ld in loads(red.src[0])] + stores, size(col))
+  a = affine(stores[0]) if stores else None
+  if a is None or col not in a: return None
+  def ext(v: UOp) -> int: return size(v) if v.op is Ops.RANGE and size(v) is not None else int(v.vmax) + 1
+  def fits(p: int) -> bool: return all(v is None or s % p == 0 or s * ext(v) <= p for v, s in a.items() if s != 0)
+  cands = [r for r, s in a.items() if r is not None and r.op is Ops.RANGE and r is not col and s > 0 and size(r) and fits(s)]
+  return max(cands, key=lambda r: (size(r), -a[r])) if cands else None
 
 def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -> UOp:
   """An elementwise or row-reduction kernel at the cut, tiled for the TT backend (the B form): the column range split
@@ -163,4 +171,41 @@ def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -
     else: out = u.replace(src=tuple(go(s) for s in u.src)) if u.src else u
     memo[u] = out
     return out
-  return graph_rewrite(go(k), symbolic, name="tt tile symbolic")
+  return split_tile_selects(graph_rewrite(go(k), symbolic, name="tt tile symbolic"))
+
+MAX_SELECT_SPLITS = 3   # per store: up to 2**3 copies of its pipeline
+
+def _per_tile(c: UOp) -> bool:
+  """A condition with one value per tile: no in-tile (UPCAST) range and nothing loaded or reduced in it."""
+  from tinygrad.uop.ops import AxisType
+  return not any(x.op in (Ops.INDEX, Ops.REDUCE) or (x.op is Ops.RANGE and x.arg[0] is AxisType.UPCAST) for x in c.toposort())
+
+def _tile_select(v: UOp) -> UOp | None:
+  """A WHERE in a stored value, outside any reduction, whose condition is the same for the whole tile."""
+  seen: set[UOp] = set()
+  def find(u: UOp) -> UOp | None:   # not into an INDEX (its address and gates) or a REDUCE
+    if u in seen or u.op in (Ops.INDEX, Ops.REDUCE): return None
+    seen.add(u)
+    if u.op is Ops.WHERE and _per_tile(u.src[0]): return u
+    return next((w for s in u.src if (w := find(s)) is not None), None)
+  return find(v)
+
+def split_tile_selects(k: UOp) -> UOp:
+  """A select whose condition is the same for the whole tile (it uses only ranges outside the tile, the core id or
+  loop counters, e.g. rope's `cat`: which half of the head this core's tile is in) is control flow, not lane math: the
+  store becomes one store per branch, each gated on its condition, and the lowering puts an IF around each one's
+  pipeline. A tile runs only its own branch. Selects that differ within a tile stay SFPU_WHERE."""
+  from tinygrad.uop.ops import graph_rewrite
+  from tinygrad.uop.symbolic import symbolic
+  def split(st: UOp, depth: int) -> UOp:
+    if (w := _tile_select(st.src[1])) is None: return st
+    if depth == MAX_SELECT_SPLITS: raise NotImplementedError(f"more than {MAX_SELECT_SPLITS} per-tile selects in one store")
+    ix = st.src[0]
+    idx, valid = ix.src[1].get_idx(), ix.src[1].get_valid()
+    def gated(c: UOp, val: UOp) -> UOp:
+      g = c if valid.op is Ops.CONST and valid.arg is True else valid & c
+      return split(st.replace(src=(ix.replace(src=(ix.src[0], idx.valid(g))), st.src[1].substitute({w: val}), *st.src[2:])), depth + 1)
+    return UOp.group(gated(w.src[0], w.src[1]), gated(w.src[0].logical_not(), w.src[2]))
+  subst = {st: split(st, 0) for st in k.toposort() if st.op is Ops.STORE}
+  subst = {a: b for a, b in subst.items() if a is not b}
+  return graph_rewrite(k.substitute(subst), symbolic, name="tt split tile selects") if subst else k

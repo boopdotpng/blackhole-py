@@ -30,6 +30,7 @@ import math
 from tinygrad.codegen.late.linearizer import linearize
 from tinygrad.dtype import AddrSpace, dtypes as tdt
 from tinygrad.uop.ops import AxisType, Ops, UOp
+from tinygrad.uop.symbolic import uop_given_valid
 from .. import fw
 from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
@@ -87,6 +88,7 @@ class Builder:
     row, the argument's columns down a column (a one-column argument: down a column)."""
     arg = self.args[ix.src[0].arg.slot]
     idx, valid = ix.src[1].get_idx(), ix.src[1].get_valid()
+    if valid.op is not Ops.CONST: idx = uop_given_valid(valid, idx)   # the address where its gate holds
     ups = [r for r in idx.toposort() if r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST]
     cols = arg.shape[-1]
     zero = {r: r.const_like(0) for r in ups}
@@ -104,9 +106,10 @@ class Builder:
     conds = [] if valid.op is Ops.CONST else _terms(valid)
     return arg, base, rr, cr, conds
 
-  def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None) -> tuple[UOp, UOp, int, int, int]:
+  def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, conds=()) -> tuple[UOp, UOp, int, int, int]:
     """(byte offset of the block, its column tile index, tiles across, faces, bytes) of a block starting at `base`: 8
-    rows (no row range: its first row is the block's), a whole T(8) tile or half a T(16) one."""
+    rows (no row range: its first row is the block's), a whole T(8) tile or half a T(16) one. Its row and column are
+    simplified where its gates (`conds`) hold."""
     lay, cols = arg.layout, arg.shape[-1]
     th = lay.rows
     bh = rr.src[0].arg if rr is not None else min(th, 8)
@@ -115,7 +118,7 @@ class Builder:
     if bh != th and w != 1: raise NotImplementedError(f"{arg.name}: a block of {w} column tiles of {bh} rows in T({th}) tiles")
     blk = arg.dtype in (dtypes.bfp8, dtypes.bfp4)
     if bh != th and blk: raise NotImplementedError(f"{arg.name}: part of a block-format tile")
-    row0, col0 = (base // cols).simplify(), (base % cols).simplify()
+    row0, col0 = _given(conds, base // cols), _given(conds, base % cols)
     if (row0 % bh).simplify().op is not Ops.CONST or (row0 % bh).simplify().arg != 0 or (col0 % 16).simplify().arg != 0:
       raise NotImplementedError(f"{arg.name}: a block not on a tile boundary ({row0}, {col0})")
     tiles_c = -(-cols // 16)
@@ -133,7 +136,7 @@ class Builder:
       before, self.last = self.last, ifu
     if rr is None and arg.shape[0] > 1:
       raise NotImplementedError(f"{arg.name}: a store of one row into a T({arg.layout.rows}) tile of a {arg.shape[0]}-row buffer")
-    off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr)
+    off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr, conds)
     v = st.src[1]
     if v.op is Ops.CAST: v = v.src[0]
     self.tile_r, self.tile_c = rr, cr
@@ -223,10 +226,10 @@ class Builder:
     return self.ins(TTOps.SFPU_ROW_SUM if op is Ops.ADD else TTOps.SFPU_ROW_MAX, u, x, imm(faces))
 
   def tile_load(self, ix: UOp, faces: int) -> UOp:
-    arg, base, rr, cr, _ = self._tile(ix)
+    arg, base, rr, cr, conds = self._tile(ix)
     no_r, no_c = self.tile_r is not None and rr is None, self.tile_c is not None and cr is None
     if no_r or no_c: return self.broadcast_load(ix, arg, base, rr, cr, faces)
-    off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr)
+    off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr, conds)
     if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
     t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
     if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
@@ -277,6 +280,9 @@ def _peel(body: UOp, loops: list[UOp]) -> tuple[UOp, UOp, UOp] | None:
   r1 = r.replace(src=(r.src[0].const_like(n - 1),))
   return r1, graph_rewrite(body.substitute({r: r1}), symbolic), graph_rewrite(body.substitute({r: r.const_like(n - 1)}), symbolic)
 
+def _given(conds: list[UOp], x: UOp) -> UOp:
+  """x simplified where every condition holds (tinygrad's uop_given_valid: a gated address where its gate is true)."""
+  return uop_given_valid(_and(conds), x).simplify() if conds else x.simplify()
 def _terms(c: UOp) -> list[UOp]: return _terms(c.src[0]) + _terms(c.src[1]) if c.op is Ops.AND else [c]
 def _and(cs: list[UOp]) -> UOp:
   out = cs[0]
@@ -304,6 +310,8 @@ class Split:
     self.unit: str | None = None
     self.dirty = self.pending = False
     self.isel: dict[UOp, UOp] = {}
+    # the role's latest IF / ENDIF: the scalars an instruction uses are computed after it (see scalar)
+    self.ctl: dict[Role, UOp | None] = {r: None for r in ROLES}
 
   def ins(self, role: Role, op: TTOps, s0: UOp | None, *ops: UOp) -> UOp:
     last = self.last[role]
@@ -326,7 +334,7 @@ class Split:
         frames.append(("loop", u, dict(self.last)))
         bound = u.src[0].src[0] if u.src[0].op is Ops.AFTER else u.src[0]
         for r in ROLES:
-          b = rv_isel(bound.substitute(self.subst[r]), self.isel)
+          b = self.scalar(r, bound)
           self.last[r] = self.subst[r][u] = u.replace(src=(b.after(self.last[r]) if self.last[r] is not None else b,))
       elif u.op is Ops.END:
         self.finish_unpack(); self.dirty, self.unit = False, "unknown"
@@ -336,24 +344,46 @@ class Split:
           self.last[r] = before[r] if self.last[r] is rc else UOp(Ops.END, src=(self.last[r], rc))
       elif u.op is Ops.IF:
         self.finish_unpack()
-        frames.append(("if", u, dict(self.last), self.unit, self.dirty))
+        frames.append(("if", u, dict(self.last), self.unit, self.dirty, dict(self.ctl)))
         for r in ROLES:
-          c = rv_isel(u.src[0].substitute(self.subst[r]), self.isel)
-          self.last[r] = self.subst[r][u] = UOp(Ops.IF, src=(c, *((self.last[r],) if self.last[r] is not None else ())))
+          c = self.scalar(r, u.src[0])
+          self.last[r] = self.subst[r][u] = self.ctl[r] = UOp(Ops.IF, src=(c, *((self.last[r],) if self.last[r] is not None else ())))
       elif u.op is Ops.ENDIF:
         self.finish_unpack()
-        _, iw, before, _, d_in = frames.pop()
+        _, iw, before, _, d_in, ctl = frames.pop()
         self.unit, self.dirty = "unknown", self.dirty and d_in
         for r in ROLES:
           ic = self.subst[r][iw]
-          self.last[r] = before[r] if self.last[r] is ic else UOp(Ops.ENDIF, src=(ic, self.last[r]))
+          if self.last[r] is ic: self.last[r], self.ctl[r] = before[r], ctl[r]
+          else: self.last[r] = self.ctl[r] = UOp(Ops.ENDIF, src=(ic, self.last[r]))
       elif is_tt(u): self.emit(u)
     return {r: UOp.sink(self.last[r]) for r in ROLES if self.last[r] is not None}
+
+  def scalar(self, role: Role, x: UOp) -> UOp:
+    """A worker scalar on `role`: its ranges the core's own, its leaves (core id, loop counters) taken after the role's
+    latest IF / ENDIF, and every part of it with no leaf folded to a constant. The linearizer knows nothing of an IF's
+    extent, so otherwise a scalar used after an IF (the next IF's condition, a later address, a `0 * 16` inside one)
+    could be computed inside it, where a core that skips the IF never computes it and reads whatever its last kernel
+    left in the register."""
+    x = rv_isel(x.substitute(self.subst[role]) if self.subst[role] else x, self.isel)
+    c = self.ctl[role]
+    memo: dict[UOp, tuple[UOp, bool]] = {}
+    def fix(u: UOp) -> tuple[UOp, bool]:   # (u rebuilt, has a leaf); by hand: no walking into a RANGE's bound or an IF
+      if u not in memo:
+        if u.op in (Ops.SPECIAL, Ops.RANGE): memo[u] = (u.after(c) if c is not None else u, True)
+        elif u.op is Ops.PARAM: memo[u] = (u, True)
+        elif not u.src: memo[u] = (u, False)
+        else:
+          srcs = [fix(v) for v in u.src]
+          n, leaf = u.replace(src=tuple(v for v, _ in srcs)), any(lf for _, lf in srcs)
+          memo[u] = (n if leaf or u.op is Ops.AFTER else rv_isel(n.simplify(), self.isel), leaf)
+      return memo[u]
+    return fix(x)[0]
 
   def operand(self, role: Role, o: UOp) -> UOp:
     """A worker instruction's operand as seen on `role`: its own instructions, the ring slot or the value received from
     another core, or a scalar with the core's own RANGEs."""
-    if not is_tt(o): return rv_isel(o.substitute(self.subst[role]) if self.subst[role] else o, self.isel)
+    if not is_tt(o): return self.scalar(role, o)
     if CORE[code(o)] == role: return self.new[o]
     if code(o) in L1_VALUES: return self.ins(role, TTOps.RING_WAIT, None, self.ring_of[o])
     return tt(TTOps.RECV, src0(o), *((dst_of(o),) if code(o) in TO_DST else ()))   # a Dst / SrcA value from another TRISC

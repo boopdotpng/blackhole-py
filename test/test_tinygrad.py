@@ -38,6 +38,11 @@ PROGRAMS = {
   "softmax":    (lambda a: a.softmax(-1), [((20, 300), F32)]),
   "rmsnorm":    (lambda a: a * (a.square().mean(-1, keepdim=True) + 1e-6).rsqrt(), [((20, 300), F32)]),
   "where":      (lambda a, b: (a > 0).where(b, 0.0), [((20, 300), F32)] * 2),
+  "cat":        (lambda a, b: (a * 2).cat(b + 1, dim=-1), [((20, 64), F32), ((20, 32), F32)]),   # a select per tile
+  "rope":       (lambda x, c, s: (x[..., :32] * c - x[..., 32:] * s).cat(x[..., :32] * s + x[..., 32:] * c, dim=-1),
+                 [((8, 4, 64), F32), ((8, 1, 32), F32), ((8, 1, 32), F32)]),
+  "rope_bf16":  (lambda x, c, s: (x[..., :32] * c - x[..., 32:] * s).cat(x[..., :32] * s + x[..., 32:] * c, dim=-1).cast(BF16),
+                 [((8, 4, 64), F32), ((8, 1, 32), F32), ((8, 1, 32), F32)]),
   "transpose":  (lambda a: a.T.contiguous(), [((20, 300), F32)]),
   "matmul":     (lambda a, b: a @ b, [((20, 64), F32), ((64, 48), F32)]),
 }
@@ -49,7 +54,7 @@ REFUSED: dict[str, tuple[str | None, ...]] = {
 }
 DATA = {"max_neg": lambda d: -np.abs(d) - 1}   # the inputs, from standard normal ones
 # relative to the largest |value|; default 1e-5. A broadcast FP32 operand goes through SrcB as TF32 (10 mantissa bits).
-TOL = {"to_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
+TOL = {"to_bf16": 1e-2, "rope_bf16": 1e-2, "bias_add": 1e-3, "rowscale": 1e-3, "scalar_mul": 1e-3, "softmax_sum": 1e-3,
        "softmax": 2e-3, "rmsnorm": 2e-3}
 NUM_CORES = 138
 
@@ -61,7 +66,7 @@ def inputs(name: str, seed: int = 0) -> tuple[list[np.ndarray], list[Tensor]]:
 def kernels(name: str):
   fn, _ = PROGRAMS[name]
   _, ts = inputs(name)
-  return uir.tinygrad_calls(fn(*ts)), ts
+  return uir.tinygrad_calls(fn(*ts).contiguous()), ts
 
 def lower_kernel(k, call_args, pl: place.Placement):
   """A kernel of a schedule placed by place.assign: its arguments in their layouts, and the lowered program."""
@@ -98,7 +103,7 @@ class TestCard(unittest.TestCase):
     want = fn(*ts).float().numpy()
     src_of = {t.uop.buf_uop: d for t, d in zip(ts, data)}
     bufs: dict = {}   # buffer identity -> (its device array, shape, layout)
-    calls = uir.tinygrad_calls(fn(*ts))
+    calls = uir.tinygrad_calls(fn(*ts).contiguous())   # the result as its consumer would see it, not a view
     pl = place.assign(calls)
     for i, (k, call_args) in enumerate(calls):
       args, (imgs, lay, cores, params) = lower_kernel(k, call_args, pl)
