@@ -5,7 +5,9 @@ No card and no weights: the tensors are empty, only the graph matters.
   python examples/llama.py            decode (1 token at position 16) and prefill (8 tokens at 0): one line per kernel
   python examples/llama.py decode -v  ... and each kernel's UIR
   python examples/llama.py --views     ... and how each kernel sees each buffer in tiles (tile.views), with the buffers
-                                       whose writer and readers see them differently"""
+                                       whose writer and readers see them differently
+  python examples/llama.py --tile      ... and each elementwise / reduction kernel tiled for TT (tile.tile), run on the
+                                       CPU against the untiled kernel"""
 import sys
 from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops, UOp
@@ -92,11 +94,53 @@ def describe(k: UOp) -> str:
   alu = sorted({u.op.name.lower() for u in topo if u.op in (Ops.EXP2, Ops.LOG2, Ops.RECIP, Ops.SQRT, Ops.WHERE)})
   return f"out[{'x'.join(str(size(r)) for r in out)}]".ljust(22) + f" {' '.join(reds) or 'elementwise':36} inputs={n_in} {' '.join(alu)}"
 
+def run_cpu(k: UOp, inputs: list[Tensor]) -> list:
+  """Run a kernel graph on tinygrad's CPU backend: its PARAM slot i is inputs[i]. The core id (SPECIAL core_id), which
+  a CPU has no launch grid for, becomes an outer loop. Returns every buffer's contents after the kernel, as numpy."""
+  from tinygrad.uop.ops import AxisType, KernelInfo
+  def fxn(*ph):
+    sub = {p: ph[p.arg.slot] for p in k.toposort() if p.op is Ops.PARAM}
+    g = k.substitute(sub)
+    if (cores := [u for u in g.toposort() if u.op is Ops.SPECIAL]):
+      r = UOp.range(cores[0].src[0].arg, 999, AxisType.LOOP)
+      g = g.substitute({cores[0]: r})
+      g = UOp.sink(*[x.end(r) for x in g.src], arg=g.arg)
+    return g.replace(arg=KernelInfo(name=k.arg.name, opts_to_apply=()))
+  outs = Tensor.custom_kernel(*inputs, fxn=fxn)
+  return [o.numpy() for o in outs]
+
+def check_tiling(mode: str, num_cores: int = 138) -> list[str]:
+  """Tile every elementwise and row-reduction kernel (tile.tile) and run it against the untiled kernel on the CPU with
+  the same random inputs."""
+  import numpy as np
+  rng = np.random.default_rng(0)
+  lines = []
+  for i, k in enumerate(kernels(mode)):
+    try: kb = tile.tile(k, num_cores)
+    except NotImplementedError as e:
+      lines.append(f"  {i:2d} skipped: {e}"); continue
+    params = sorted({u.arg.slot: u for u in k.toposort() if u.op is Ops.PARAM}.items())
+    def inputs():
+      out = []
+      for _, p in params:
+        n = p.src[0].arg if p.src[0].op is Ops.CONST else 1
+        a = rng.integers(0, 100, n) if dtypes.is_int(p.dtype) else rng.standard_normal(n)
+        out.append(Tensor(a.astype(np.int32 if dtypes.is_int(p.dtype) else np.float32), device="CPU").cast(p.dtype).contiguous().realize())
+      return out
+    state = rng.bit_generator.state
+    want = run_cpu(k, inputs())
+    rng.bit_generator.state = state
+    got = run_cpu(kb, inputs())
+    err = max(float(np.nanmax(np.abs(a.astype(np.float64) - b.astype(np.float64)), initial=0)) for a, b in zip(want, got))
+    lines.append(f"  {i:2d} {'ok  ' if err < 1e-3 else 'FAIL'} max |diff| {err:.2e}  {describe(k)}")
+  return lines
+
 if __name__ == "__main__":
   for mode in [m for m in ("decode", "prefill") if m in sys.argv] or ["decode", "prefill"]:
     ks = kernels(mode)
     print(f"{mode}: {len(ks)} kernels")
     for i, k in enumerate(ks): print(f"  {i:2d} {describe(k)}")
     if "--views" in sys.argv: print("\n".join(layout_report(mode)))
+    if "--tile" in sys.argv: print("\n".join(check_tiling(mode)))
     if "-v" in sys.argv:
       for i, k in enumerate(ks): print(f"\n── {mode} kernel {i}\n" + render_uir(k, color=False))

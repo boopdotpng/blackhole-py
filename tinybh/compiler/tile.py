@@ -103,3 +103,105 @@ def views(k: UOp) -> dict[int, View]:
         if ix in red.src[0].toposort() and (kr := _stride1(ix.src[1], red.src[1:])) is not None: c = kr
     out.setdefault(p.arg.slot, _classify(a, c, n))
   return out
+
+# ---- A -> B: tile a kernel and spread its tiles over the cores ----
+
+_IDENTITY = {Ops.ADD: 0.0, Ops.MAX: -float("inf")}
+
+def row_range(k: UOp, col: UOp | None) -> UOp | None:
+  """The range that steps a kernel's tile rows: the one indexing a reduction's input (or else the output) with stride
+  equal to the column range's extent."""
+  if col is None: return None
+  c = size(col)
+  idxs = [ld.src[1] for red in (u for u in k.toposort() if u.op is Ops.REDUCE) if col in red.src[1:] for ld in loads(red.src[0])]
+  idxs += [st.src[0].src[1] for st in k.toposort() if st.op is Ops.STORE]
+  for ix in idxs:
+    if (a := affine(ix)) is not None and col in a and (r := next((r for r, s in a.items() if r is not None and r.op is Ops.RANGE
+                                                                  and r is not col and s == c), None)) is not None: return r
+  return None
+
+def tile(k: UOp, num_cores: int, tile_rows: int | None = None) -> UOp:
+  """An elementwise or row-reduction kernel at the cut, tiled for the TT backend (the B form): the column range split
+  into 16-wide UPCAST tile columns, the row range into tile_rows-high UPCAST tile rows (default: up to 8, the fewest
+  that hold the rows), and every other tile-level range spread over `num_cores` cores as core_id + num_cores * l with
+  one trip count on every core. Indices that can reach past a partial last tile, or past the last core's tiles, are
+  gated; a reduction's input past the edge is selected to the reduction's identity."""
+  from tinygrad.uop.ops import AxisType
+  from tinygrad.uop.symbolic import symbolic
+  from tinygrad.uop.ops import graph_rewrite
+  topo = k.toposort()
+  if any(r.op is Ops.REDUCE and is_contraction(r) for r in topo): raise NotImplementedError("contractions (matmul) aren't tiled yet")
+  col = column_range(k)
+  row = row_range(k, col)
+  ids = iter(range(1000, 2000))
+  new: dict[UOp, tuple[UOp, tuple[UOp, ...], UOp | None]] = {}   # range -> (its value, ranges replacing it, its edge condition)
+  factor: dict[UOp, int] = {}
+  def rng(n: int, t) -> UOp: return UOp.range(n, next(ids), t) if n > 1 else UOp.const(0, r0.dtype)   # one trip: no range
+  r0 = next(u for u in topo if u.op is Ops.RANGE)
+  def split(r: UOp, n: int):
+    e = size(r)
+    if e is None: raise NotImplementedError(f"a {r} of symbolic size")
+    t, u = rng(-(-e // n), AxisType.LOOP), rng(n, AxisType.UPCAST)
+    v = t * n + u
+    new[r] = (v, (t, u), (v < e) if e % n else None)
+    factor[r] = n
+  if col is not None: split(col, 16)
+  if row is not None:
+    th = tile_rows or min(8, 1 << max(0, (size(row) - 1).bit_length()))
+    split(row, th)
+  reduced = {r for u in topo if u.op is Ops.REDUCE for r in u.src[1:]}
+  # tile-level ranges: the tile loops of the row / column splits (unless reduced) and every other unreduced range
+  outer = [new[r][1][0] if r in new else r for r in sorted((r for r in topo if r.op is Ops.RANGE and r not in reduced),
+                                                            key=lambda r: r.arg[1])]
+  n_tiles = 1
+  for r in outer: n_tiles *= size(r) if r.op is Ops.RANGE else 1
+  core = UOp.special(num_cores, "core_id")
+  loop = rng(-(-n_tiles // num_cores), AxisType.LOOP)
+  flat = core + loop * num_cores
+  spread: dict[UOp, UOp] = {}
+  rest = flat
+  for r in reversed(outer):   # the last tile-level range varies fastest across cores
+    if r.op is not Ops.RANGE: continue
+    spread[r] = rest % size(r)
+    rest = rest // size(r)
+  in_range = (flat < n_tiles) if n_tiles % num_cores else None
+  memo: dict[UOp, UOp] = {}
+  def value(r: UOp) -> UOp:
+    if r in new:
+      t, u = new[r][1]
+      return spread.get(t, t) * factor[r] + u
+    return spread.get(r, r)
+  def ranges(rs) -> list[UOp]:
+    return [x for r in rs for x in (new[r][1] if r in new else (r,)) if x.op is Ops.RANGE and x not in spread]
+  def edge(u: UOp) -> list[UOp]:
+    deps = set(u.toposort())
+    conds = [cnd for r, (_, _, cnd) in new.items() if cnd is not None and any(x.op is Ops.RANGE and x in deps for x in new[r][1])]
+    return conds + ([in_range] if in_range is not None and (core in deps or (loop.op is Ops.RANGE and loop in deps)) else [])
+  def go(u: UOp) -> UOp:
+    if u in memo: return memo[u]
+    if u.op is Ops.RANGE: out = value(u)
+    elif u.op is Ops.REDUCE:
+      x = go(u.src[0])
+      if any(new[r][2] is not None for r in u.src[1:] if r in new):
+        cnd = [new[r][2] for r in u.src[1:] if r in new and new[r][2] is not None]
+        c = cnd[0]
+        for x2 in cnd[1:]: c = c & x2
+        x = c.where(x, _IDENTITY[u.arg[0]])
+      out = x.reduce(*ranges(u.src[1:]), arg=u.arg[0])
+    elif u.op is Ops.END:
+      body = go(u.src[0])
+      rs = ranges(u.src[1:]) + ([loop] if loop.op is Ops.RANGE and any(r in spread or (r in new and new[r][1][0] in spread)
+                                                                         for r in u.src[1:]) else [])
+      out = body.end(*dict.fromkeys(rs))
+    elif u.op is Ops.INDEX and buffer_param(u) is not None:
+      idx = go(u.src[1])
+      conds = edge(idx)
+      if conds:
+        c = conds[0]
+        for x in conds[1:]: c = c & x
+        idx = idx.valid(c)
+      out = u.src[0].index(idx) if u.src[0].op is Ops.PARAM else go(u.src[0]).index(idx)
+    else: out = u.replace(src=tuple(go(s) for s in u.src)) if u.src else u
+    memo[u] = out
+    return out
+  return graph_rewrite(go(k), symbolic, name="tt tile symbolic")
