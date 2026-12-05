@@ -369,9 +369,11 @@ def tinygrad_calls(*outs) -> list[tuple[UOp, tuple[UOp, ...]]]:
   """The kernels tinygrad schedules to compute these Tensors, each cut with from_tinygrad, with the buffers it's called
   on (one per PARAM slot, EXTERNs resolved to what they bind; `.buf_uop` is the buffer's identity). Scheduled without
   tinygrad's memory planner (it packs intermediates into one arena and reuses space) and without split reductions (a
-  big reduction becomes two kernels, which turned the embedding gather into a [2048, 256] partial sum)."""
+  big reduction becomes two kernels, which turned the embedding gather into a [2048, 256] partial sum), and with every
+  computed matmul input realized to its own buffer (FUSE_MATMUL_INPUTS=0: the matrix unit unpacks its operands from L1,
+  so math on an operand can't be folded into the load)."""
   from tinygrad.helpers import Context
-  with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=0): sched, externs = outs[0].linear_with_externs(*outs[1:])
+  with Context(NO_MEMORY_PLANNER=1, SPLIT_REDUCEOP=0, FUSE_MATMUL_INPUTS=0): sched, externs = outs[0].linear_with_externs(*outs[1:])
   def bind(a: UOp) -> UOp: return externs[a.arg.slot] if a.op is Ops.EXTERN else a   # an argument from outside: its buffer
   return [(from_tinygrad(c.src[0]), tuple(bind(a) for a in c.src[1:]))
           for c in sched.src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]

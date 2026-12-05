@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Bare-metal Python runtime, HCQ2 command processor, and single-stream compiler for Tenstorrent Blackhole"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy", "tinygrad @ git+https://github.com/tinygrad/tinygrad@e00991b5b37bf20c589ebc04a9f311500303f69a"]
+dependencies = ["numpy", "tinygrad @ git+https://github.com/boopdotpng/tinygrad@8925704de6c9b474640a50ab9b1091e7185ff138"]
 
 [dependency-groups]
 dev = ["ruff", "ty"]
