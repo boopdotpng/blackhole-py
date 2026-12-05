@@ -46,6 +46,10 @@ class Builder:
   def __init__(self, args: dict[int, Arg]):
     self.args = args
     self.last: UOp | None = None
+    # the in-tile ranges of the tile being computed: its rows (the store's) and columns (the store's, or inside a row
+    # reduction the reduced one). A load without one of them is broadcast along it.
+    self.tile_r: UOp | None = None
+    self.tile_c: UOp | None = None
 
   def ins(self, op: TTOps, s0: UOp | None, *ops: UOp) -> UOp:
     self.last = tt(op, s0, *ops, after=(self.last,) if self.last is not None else ())
@@ -73,7 +77,8 @@ class Builder:
 
   def _tile(self, ix: UOp) -> tuple[Arg, UOp, UOp | None, UOp | None, list[UOp]]:
     """An INDEX into an argument: (arg, the index of its tile's first element, its row range, its column range, its
-    conditions)."""
+    conditions). A range is the tile's rows or columns by identity (tile_r / tile_c), else by its stride: 1 along a
+    row, the argument's columns down a column (a one-column argument: down a column)."""
     arg = self.args[ix.src[0].arg.slot]
     idx, valid = ix.src[1].get_idx(), ix.src[1].get_valid()
     ups = [r for r in idx.toposort() if r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST]
@@ -84,9 +89,12 @@ class Builder:
     for r in ups:
       step = (idx.substitute({**zero, r: r.const_like(1)}) - base).simplify()
       if step.op is not Ops.CONST: raise NotImplementedError(f"{arg.name}: a tile dim with stride {step}")
-      if step.arg == 1: cr = r
-      elif step.arg == cols: rr = r
-      else: raise NotImplementedError(f"{arg.name}: a tile dim with stride {step.arg} (columns {cols})")
+      is_row = r is self.tile_r or (r is not self.tile_c and step.arg == cols)
+      if step.arg != (cols if is_row else 1):
+        if step.arg == (1 if is_row else cols): raise NotImplementedError(f"{arg.name}: a transposed operand (the tile's rows along its columns)")
+        raise NotImplementedError(f"{arg.name}: a tile dim with stride {step.arg} (columns {cols})")
+      if is_row: rr = r
+      else: cr = r
     conds = [] if valid.op is Ops.CONST else _terms(valid)
     return arg, base, rr, cr, conds
 
@@ -113,6 +121,7 @@ class Builder:
     off, ct, w, faces, nbytes = self._tile_offset(arg, base, rr, cr)
     v = st.src[1]
     if v.op is Ops.CAST: v = v.src[0]
+    self.tile_r, self.tile_c = rr, cr
     d = self.value(v, faces, {})
     if not isinstance(d, UOp): d = self.ins(TTOps.SFPU_FILL, v, imm(faces))   # a constant stored: put it in Dst
     edge: UOp = imm(-1)
@@ -164,6 +173,8 @@ class Builder:
     loops = sorted((r for r in u.src[1:] if r.arg[0] is not AxisType.UPCAST), key=lambda r: r.arg[1])
     cols = [r for r in u.src[1:] if r.arg[0] is AxisType.UPCAST]
     if len(cols) > 1: raise NotImplementedError("a REDUCE over more than the columns of a tile")
+    outer_c = self.tile_c
+    if cols: self.tile_c = cols[0]   # inside, the reduced range runs along the tile's columns
     if loops:
       acc = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=0.0 if op is Ops.ADD else -math.inf), imm(faces))
       smap: dict[UOp, UOp] = {}
@@ -174,6 +185,7 @@ class Builder:
       for rw in reversed(list(smap.values())): self.last = UOp(Ops.END, src=(self.last, rw))
       x: UOp | float = acc
     else: x = self.value(u.src[0], faces, memo)
+    self.tile_c = outer_c
     if not cols: return x
     if faces != 1: raise NotImplementedError(f"a row reduction of {faces} faces combined with them (no expand yet)")
     if not isinstance(x, UOp): x = self.ins(TTOps.SFPU_FILL, UOp(Ops.CONST, arg=float(x)), imm(faces))
@@ -181,6 +193,10 @@ class Builder:
 
   def tile_load(self, ix: UOp, faces: int) -> UOp:
     arg, base, rr, cr, _ = self._tile(ix)
+    no_r, no_c = self.tile_r is not None and rr is None, self.tile_c is not None and cr is None
+    if (no_r or no_c) and rr is None and cr is None: raise NotImplementedError(f"{arg.name}: a scalar operand broadcast over the tile")
+    if no_r: raise NotImplementedError(f"{arg.name}: a 1-row operand broadcast down the rows")
+    if no_c: raise NotImplementedError(f"{arg.name}: a column operand broadcast across the columns")
     off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr)
     if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
     t = self.ins(TTOps.DRAM_TO_L1, ix, off, imm(nbytes))
