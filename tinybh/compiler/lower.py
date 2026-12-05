@@ -40,6 +40,7 @@ from ..dtype import DType, dtypes
 from . import alloc, isa, noc, rv, sfpu, tensix
 from .ttops import CORE, FPU, MATH, ROLES, SFPU_ROW, TO_DST, dst_of, Param, Role, Space, TTOps, code, imm, is_tt, operands, src0, tt, value
 from .uir import Arg, BlockDType
+from ..layout import Linear
 
 FROM_TG: dict = {tdt.bfloat16: dtypes.bf16, tdt.float32: dtypes.fp32, tdt.half: dtypes.fp16, tdt.int32: dtypes.i32, tdt.uint32: dtypes.u32}
 _LOG2E = 1.4426950408889634
@@ -106,9 +107,16 @@ class Builder:
     zero = {r: r.const_like(0) for r in ups}
     base = _isub(idx, zero).simplify()
     rr = cr = None
+    lin = isinstance(arg.layout, Linear)
     for r in ups:
       step = (_isub(idx, {**zero, r: r.const_like(1)}) - base).simplify()
       if step.op is not Ops.CONST: raise NotImplementedError(f"{arg.name}: a tile dim with stride {step}")
+      if lin:   # linear storage: a tile's rows are any stride apart, each one 16 contiguous values (a tile column is a 16-wide range)
+        is_row = r is self.tile_r or (r is not self.tile_c and (step.arg != 1 or r.src[0].arg != 16))
+        if not is_row and step.arg != 1: raise NotImplementedError(f"{arg.name}: a transposed operand (the tile's rows along its columns)")
+        if is_row: rr = r
+        else: cr = r
+        continue
       is_row = r is self.tile_r or (r is not self.tile_c and step.arg == cols)
       if step.arg != (cols if is_row else 1):
         if step.arg == (1 if is_row else cols): raise NotImplementedError(f"{arg.name}: a transposed operand (the tile's rows along its columns)")
@@ -117,6 +125,39 @@ class Builder:
       else: cr = r
     conds = [] if valid.op is Ops.CONST else _terms(valid)
     return arg, base, rr, cr, conds
+
+  def linear_rows(self, ix: UOp, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, conds) -> tuple[UOp, int, int, int, UOp, UOp]:
+    """A block of a linear argument as rows: (byte offset of row 0, bytes between rows, rows, bytes of a row, the valid
+    bytes of each row, the valid rows). A row is 16 values (one value with no column range); the valid parts are where
+    the block's gates on its row and column ranges hold (`r + c < e`: a count from the block's start)."""
+    if arg.dtype in (dtypes.bfp8, dtypes.bfp4): raise NotImplementedError(f"{arg.name}: a block format in linear storage")
+    isz = arg.dtype.itemsize
+    if cr is not None and cr.src[0].arg != 16: raise NotImplementedError(f"{arg.name}: a linear block of {cr.src[0].arg // 16} column tiles")
+    rows = rr.src[0].arg if rr is not None else 1
+    rstride = _stride(ix, rr) if rr is not None else 0
+    def valid(r: UOp | None, n: int) -> UOp:
+      out: UOp | None = None
+      for c in conds:
+        if r is None or r not in _index_vars(c): continue
+        if c.op is not Ops.CMPLT or _step(c.src[0], r) != 1: raise NotImplementedError(f"{arg.name}: a tile gate {c} (not `r + .. < e`)")
+        first = {x: x.const_like(0) for x in _index_vars(c.src[0]) if x.op is Ops.RANGE and x.arg[0] is AxisType.UPCAST}
+        k = (c.src[1] - _isub(c.src[0], first)).simplify()
+        out = k if out is None else out.minimum(k)
+      if out is None: return imm(n)
+      return out.maximum(0).minimum(n).simplify()
+    vcols = valid(cr, 16) if cr is not None else imm(1)
+    vbytes = (vcols * isz).simplify() if vcols.op is not Ops.CONST else imm(int(value(vcols)) * isz)
+    return (base * isz).simplify(), rstride * isz, rows, 16 * isz, vbytes, valid(rr, rows)
+
+  def linear_read(self, ix: UOp, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, conds, faces: int) -> UOp:
+    """DRAM_TO_L1 of a block of a linear argument, row by row into the slot's rows; past the valid parts: zeros."""
+    off, rstride, rows, rbytes, vbytes, vrows = self.linear_rows(ix, arg, base, rr, cr, conds)
+    slot = faces * 128 * arg.dtype.itemsize
+    if rows * rbytes > slot: raise NotImplementedError(f"{arg.name}: {rows} rows of {rbytes} B in a {slot} B slot")
+    own = [c for c in conds if not _uses_upcast(c) and c not in self.store_conds]
+    g = self.scalars(_and(own)) if own else imm(1)
+    return self.ins(TTOps.DRAM_TO_L1, ix, self.scalars(off), imm(rbytes), g, imm(1), imm(rows), imm(rstride),
+                    self.scalars(vbytes), self.scalars(vrows), imm(slot))
 
   def _tile_offset(self, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, conds=()) -> tuple[UOp, UOp, int, int, int]:
     """(byte offset of the block, its column tile index, tiles across, faces, bytes) of a block starting at `base`: 8
@@ -160,6 +201,20 @@ class Builder:
       ifu = UOp(Ops.IF, src=(_and(core_conds), *((self.last,) if self.last is not None else ())))
       before, self.last = self.last, ifu
     self.store_conds = set(conds)
+    if isinstance(arg.layout, Linear):   # row by row: only the rows and columns inside the tensor
+      off, rstride, rows, rbytes, vbytes, vrows = self.linear_rows(st.src[0], arg, base, rr, cr, conds)
+      faces = max(1, rows // 8)
+      v = st.src[1]
+      if v.op is Ops.CAST: v = v.src[0]
+      self.tile_r, self.tile_c = rr, cr
+      d = self.value(v, faces, {})
+      if not isinstance(d, UOp): d = self.ins(TTOps.SFPU_FILL, v, imm(faces))
+      p = self.ins(TTOps.PACK, st, d, imm(faces), imm(-1), imm(faces * 128 * arg.dtype.itemsize))
+      self.ins(TTOps.L1_TO_DRAM, st, p, self.scalars(off), imm(rbytes), imm(rows), imm(rstride), self.scalars(vbytes), self.scalars(vrows))
+      if core_conds:
+        if self.last is ifu: self.last = before
+        else: self.last = UOp(Ops.ENDIF, src=(ifu, self.last))
+      return
     one_row = rr is None and arg.shape[0] > 1   # e.g. a KV-cache row: the tile's row 0 goes to its row in the buffer's tile
     off, ct, w, faces, nbytes = self._row_offset(arg, base, cr, conds) if one_row else self._tile_offset(arg, base, rr, cr, conds)
     v = st.src[1]
@@ -291,9 +346,9 @@ class Builder:
       srcb = self.ins(TTOps.UNPACK_SRCB, xs, self.operand_load(xs, 1), imm(128), imm(0))
       # w's 16 x 16 block: K down its rows (SrcA as is), or along them ([N, K] in memory: transposed on unpack)
       arg = self.args[ws.src[0].arg.slot]
-      tr = _stride(ws, kk) == 1 and _stride(ws, cr) == arg.shape[-1]
+      tr = _stride(ws, kk) == 1 and _stride(ws, cr) != 1
       br, self.tile_c = (cr, kk) if tr else (kk, cr)   # the block's rows and columns in memory
-      if arg.layout.rows == 16:
+      if isinstance(arg.layout, Linear) or arg.layout.rows == 16:
         self.tile_r = br
         srca = self.ins(TTOps.UNPACK_SRCA, ws, self.operand_load(ws, 2), imm(2), imm(int(tr)))
       else:   # T(8): two 8-row tiles into SrcA rows 0..7 and 8..15 (transposed: its columns); the second marks SrcA full
@@ -324,6 +379,7 @@ class Builder:
     an edge of its buffer (its first row or column is: K's last slice of a T(8) weight) reads zeros instead."""
     arg, base, rr, cr, conds = self._tile(ix)
     if cr is None: raise NotImplementedError(f"{arg.name}: a matmul operand broadcast along its columns")
+    if isinstance(arg.layout, Linear): return self.linear_read(ix, arg, base, rr, cr, conds, faces)
     first = {r: r.const_like(0) for c in conds for r in _index_vars(c) if r.op is Ops.RANGE and r.arg[0] is AxisType.UPCAST}
     own = [g for c in conds if c not in self.store_conds and not ((g := _isub(c, first).simplify()).op is Ops.CONST and g.arg)]
     gate = _and(own) if own else None
@@ -370,6 +426,12 @@ class Builder:
     arg, base, rr, cr, conds = self._tile(ix)
     no_r, no_c = self.tile_r is not None and rr is None, self.tile_c is not None and cr is None
     if no_r or no_c: return self.broadcast_load(ix, arg, base, rr, cr, faces)
+    if isinstance(arg.layout, Linear): t = self.linear_read(ix, arg, base, rr, cr, conds, faces)
+    else: t = self.tiled_read(ix, arg, base, rr, cr, conds, faces)
+    if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
+    return self.ins(TTOps.SRCA_TO_DST, ix, self.ins(TTOps.UNPACK_SRCA, ix, t, imm(faces)), imm(faces))   # 16-bit / block: via SrcA
+
+  def tiled_read(self, ix: UOp, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, conds, faces: int) -> UOp:
     # a gate on this load alone (not its tile's store): one value per tile, e.g. a gather's bounds check -> zeros
     own = [c for c in conds if not _uses_upcast(c) and c not in self.store_conds]
     gate = _and(own) if own else None
@@ -382,8 +444,7 @@ class Builder:
       off, _, _, f, nbytes = self._tile_offset(arg, base, rr, cr, conds)
       if f != faces: raise NotImplementedError(f"{arg.name}: a {f}-face block in a {faces}-face tile")
       t = self.dram_read(ix, off, nbytes, gate=gate)
-    if arg.dtype in (dtypes.fp32, dtypes.i32, dtypes.u32): return self.ins(TTOps.UNPACK, ix, t, imm(faces))
-    return self.ins(TTOps.SRCA_TO_DST, ix, self.ins(TTOps.UNPACK_SRCA, ix, t, imm(faces)), imm(faces))   # 16-bit / block: via SrcA
+    return t
 
   def broadcast_load(self, ix: UOp, arg: Arg, base: UOp, rr: UOp | None, cr: UOp | None, faces: int) -> UOp:
     """A load the tile is broadcast from, through SrcB: a row (its tile's first 16 values: a 1-row operand, broadcast
@@ -391,6 +452,14 @@ class Builder:
     The unpack puts it in SrcB rows from 0, and SRCB_TO_DST broadcasts it into a full Dst tile."""
     if arg.dtype in (dtypes.bfp8, dtypes.bfp4): raise NotImplementedError(f"{arg.name}: a broadcast operand in a block format")
     if self.tile_c is not None and self.tile_c.src[0].arg != 16: raise NotImplementedError(f"{arg.name}: a broadcast into a block of tiles")
+    if isinstance(arg.layout, Linear):   # its rows (or the one row) into the slot's rows from 0: a row, a column (each row's first value), a value
+      bc = isa.Broadcast.ROW if cr is not None else isa.Broadcast.COLUMN if rr is not None else isa.Broadcast.SCALAR
+      if bc is isa.Broadcast.COLUMN and rr.src[0].arg != 8 * faces:
+        raise NotImplementedError(f"{arg.name}: a column operand of {rr.src[0].arg} rows in a {8 * faces}-row tile")
+      conds = [] if (v := ix.src[1].get_valid()).op is Ops.CONST else _terms(v)
+      t = self.linear_read(ix, arg, base, rr if bc is isa.Broadcast.COLUMN else None, cr, conds, faces)
+      unp = self.ins(TTOps.UNPACK_SRCB, ix, t, imm(128 * faces if bc is isa.Broadcast.COLUMN else 16), imm(0))
+      return self.ins(TTOps.SRCB_TO_DST, ix, unp, imm(int(bc)), imm(faces))
     if cr is not None:   # a row: the first row of its tile
       bc, rr = isa.Broadcast.ROW, None
     elif rr is not None:   # a column: the tile's rows, then column 0 of each
@@ -434,6 +503,7 @@ def _has_tt(u: UOp) -> bool: return any(is_tt(x) for x in u.toposort())
 def _elem_offset(arg: Arg, i: UOp) -> UOp:
   """The byte offset of element i of a tiled argument (row-major [rows, P] in T(r) tiles)."""
   lay, cols, sz = arg.layout, arg.shape[-1], arg.dtype.itemsize
+  if isinstance(lay, Linear): return i * sz
   row, col = i // cols, i % cols
   return ((row // lay.rows) * -(-cols // 16) + col // 16) * lay.elems * sz + ((row % lay.rows) * 16 + col % 16) * sz
 def _given(conds: list[UOp], x: UOp) -> UOp:
@@ -447,6 +517,11 @@ def _and(cs: list[UOp]) -> UOp:
 def _uncast(u: UOp) -> UOp:
   while u.op is Ops.CAST: u = u.src[0]
   return u
+def _step(x: UOp, r: UOp) -> int | None:
+  """How far one step of range r moves x (every in-tile range at 0), or None if not a constant."""
+  zero = {v: v.const_like(0) for v in _index_vars(x) if v.op is Ops.RANGE and v.arg[0] is AxisType.UPCAST}
+  d = (_isub(x, {**zero, r: r.const_like(1)}) - _isub(x, zero)).simplify()
+  return d.arg if d.op is Ops.CONST else None
 def _stride(ix: UOp, r: UOp) -> int | None:
   """How far one step of in-tile range r moves an INDEX (every in-tile range at 0), or None if not a constant."""
   idx = ix.src[1].get_idx()

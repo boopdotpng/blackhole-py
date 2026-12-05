@@ -55,5 +55,14 @@ class Layout:
 
 def T(rows: int, cols: int = 16) -> Layout: return Layout(rows, cols)
 
+@dataclass(frozen=True)
+class Linear:
+  """Row-major and unpadded: how every other tinygrad device stores a buffer (and so what tinygrad's TT device stores,
+  until layout assignment). A kernel reads and writes its tiles a row of 16 values at a time: the data movers tile on
+  the way into L1 and untile on the way out, zero-filling the parts of a tile past the tensor's edges."""
+  def __repr__(self) -> str: return "linear"
+
+LINEAR = Linear()
+
 TILE32 = Layout(32, 32)
 DEFAULT = Layout(8)

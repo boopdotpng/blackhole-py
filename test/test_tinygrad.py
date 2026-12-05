@@ -156,4 +156,43 @@ class TestCard(unittest.TestCase):
       if any(REFUSED.get(name, ())): continue
       with self.subTest(name): self.run_program(name)
 
+LINEAR_REFUSED = {"transpose": "a transposed operand"}
+
+@unittest.skipUnless(os.path.exists("/dev/tenstorrent/0"), "no card")
+class TestCardLinear(unittest.TestCase):
+  """Every program with every buffer linear (row-major, unpadded: how tinygrad's TT device stores buffers), on card 0
+  against tinygrad on CPU: the data movers tile each block row by row."""
+  def run_program(self, name: str):
+    from tinybh.compiler import Program
+    from tinybh.device import launch, raw_array
+    from tinybh.layout import LINEAR
+    fn, _ = PROGRAMS[name]
+    _, ts = inputs(name)
+    want = fn(*ts).float().numpy()
+    src_of = {t.uop.buf_uop: t.numpy() for t in ts}
+    bufs: dict = {}
+    for i, (k, call_args) in enumerate(uir.tinygrad_calls(fn(*ts).contiguous())):
+      params = sorted({u.arg.slot: u for u in k.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot)
+      args = [uir.Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), (p.src[0].arg if p.src else 1,), LINEAR) for p in params]
+      imgs, lay, cores, prm = lower.lower(tile.tile(k, NUM_CORES), args)
+      prog = Program(SimpleNamespace(name=f"{name}_{i}", grid=None, args=args), imgs, lay, cores, prm)
+      bound = {}
+      for a, ca in zip(args, call_args):
+        if ca.buf_uop not in bufs:
+          d = src_of.get(ca.buf_uop)
+          bufs[ca.buf_uop] = raw_array(d.ravel() if d is not None else np.full(a.shape, np.nan, np.float32), a.dtype)
+        bound[a.name] = bufs[ca.buf_uop]
+      launch(prog, bound).wait()
+      out = bound[args[next(st.src[0].src[0].arg.slot for st in k.toposort() if st.op is Ops.STORE)].name]
+    got = out.numpy().astype(np.float32).reshape(want.shape)
+    err = np.abs(got - want).max() / max(1e-6, np.abs(want).max())
+    self.assertLess(err, TOL.get(name, 1e-5), f"{name}: got {got.ravel()[:4]} want {want.ravel()[:4]}")
+
+  def test_programs(self):
+    for name in PROGRAMS:
+      with self.subTest(name):
+        if name in LINEAR_REFUSED:
+          with self.assertRaisesRegex(NotImplementedError, LINEAR_REFUSED[name]): self.run_program(name)
+        else: self.run_program(name)
+
 if __name__ == "__main__": unittest.main()
