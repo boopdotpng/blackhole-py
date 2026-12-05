@@ -1,7 +1,7 @@
 """Kernels in the tiled style, brought up one at a time. Tensors are T(8) (8x16 tiles) unless noted; indices are tile
 coordinates. Every core runs the whole kernel; k.core_id (0..k.num_cores-1) picks its share. `for` over `range` is a
-device loop. Run this file to check each kernel on card 0 against numpy; `--uir` prints each kernel's traced UIR
-instead (no card)."""
+device loop. Run this file to check each kernel on card 0 against numpy. No card needed: `--uir` prints each kernel's
+traced UIR, `--tinygrad` also prints tinygrad's kernels for the same computation where the TT backend would take them."""
 import numpy as np
 import tinybh as bh
 from tinybh import dtypes
@@ -107,22 +107,48 @@ def _pad(rng):
   print(f"{'PASS' if good else 'FAIL'}  x + 1 [9,40] pad columns zero" + ("" if good else f": {pad[:9, :4]}"))
   return ok and good
 
-def _uir():
-  """Trace every kernel above at the shapes checked below (no card needed) and print its UIR."""
+def _traced():
+  """Every kernel above traced at the shapes checked below (no card needed)."""
   from types import SimpleNamespace
   def B(shape, dt, layout=T(8)): return SimpleNamespace(shape=shape, dtype=dt, layout=layout, host=False)
   bf, f32 = dtypes.bf16, dtypes.fp32
-  for k in (add.trace(B((20, 300), bf), B((20, 300), f32), B((20, 300), bf)),
-            matmul.trace(B((20, 100), bf), B((100, 40), bf, T(16)), B((20, 40), f32), kb=1),
-            projection.trace(B((80, 256), bf), B((256, 416), bf, T(16)), B((80, 416), f32), kb=4),
-            rmsnorm.trace(B((5, 2304), bf), B((8, 2304), f32), B((5, 2304), f32)),
-            plus_one.trace(B((9, 40), f32), B((9, 40), f32))):
-    print(f"── {k.name} " + "─" * 60)
-    print(k.uir() + "\n")
+  return {"add": add.trace(B((20, 300), bf), B((20, 300), f32), B((20, 300), bf)),
+          "matmul": matmul.trace(B((20, 100), bf), B((100, 40), bf, T(16)), B((20, 40), f32), kb=1),
+          "projection": projection.trace(B((80, 256), bf), B((256, 416), bf, T(16)), B((80, 416), f32), kb=4),
+          "rmsnorm": rmsnorm.trace(B((5, 2304), bf), B((8, 2304), f32), B((5, 2304), f32)),
+          "plus_one": plus_one.trace(B((9, 40), f32), B((9, 40), f32))}
+
+def _tinygrad(name: str) -> list:
+  """tinygrad's kernels for the same computation, where the TT backend would take them: scheduled (rangeified), movement
+  ops gone, symbolic run; before tinygrad's optimizations and its expander. Ranges are full logical dims, not tiles."""
+  from tinygrad import Tensor, dtypes as tdt
+  import tinygrad.codegen as cg
+  from tinygrad.uop.ops import Ops, graph_rewrite
+  def E(*shape, dt=tdt.float32): return Tensor.empty(*shape, dtype=dt, device="CPU")
+  def rms(x, g): return x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * g
+  out = {"add": lambda: (E(20, 300, dt=tdt.bfloat16).float() + E(20, 300)).cast(tdt.bfloat16),
+         "matmul": lambda: E(20, 100, dt=tdt.bfloat16).float() @ E(100, 40, dt=tdt.bfloat16).float(),
+         "projection": lambda: E(80, 256, dt=tdt.bfloat16).float() @ E(256, 416, dt=tdt.bfloat16).float(),
+         "rmsnorm": lambda: rms(E(5, 2304, dt=tdt.bfloat16).float(), E(2304)),
+         "plus_one": lambda: E(9, 40) + 1.0}[name]()
+  asts = [c.src[0] for c in out.schedule_linear().src if c.op is Ops.CALL and c.src[0].op is Ops.SINK]
+  def cut(ast):
+    s = graph_rewrite(ast, cg.multi_pm, name="multi_pm")
+    s = graph_rewrite(s, cg.pm_mops + cg.pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
+    return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="symbolic")
+  return [cut(a) for a in asts]
+
+def _show(compare: bool):
+  from tinygrad.uop.uir import render_uir
+  for name, k in _traced().items():
+    print(f"── {name}: ours " + "─" * 50 + "\n" + k.uir() + "\n")
+    if compare:
+      for i, s in enumerate(ks := _tinygrad(name)):
+        print(f"── {name}: tinygrad, kernel {i + 1} of {len(ks)} " + "─" * 36 + "\n" + render_uir(s, color=False) + "\n")
 
 if __name__ == "__main__":
   import sys
-  if "--uir" in sys.argv: _uir(); raise SystemExit(0)
+  if "--uir" in sys.argv or "--tinygrad" in sys.argv: _show("--tinygrad" in sys.argv); raise SystemExit(0)
   rng = np.random.default_rng(0)
   ok = True
   a, b = rng.standard_normal((20, 300)).astype(np.float32), rng.standard_normal((20, 300)).astype(np.float32)
