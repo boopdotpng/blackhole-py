@@ -5,7 +5,8 @@
 //
 // Table (u32 words): STREAMS_HDR_WORDS of header {flags, n_streams, 0, 0} then n_streams descriptors of STREAM_WORDS
 // words (S_* in hw.h). S_SINK consumes write slots without issuing DRAM requests. A stream moves `total` slots of its CB, each slot `per_slot` chunks of `chunk` bytes. Chunk g is
-// at buffer byte offset off + CORE_X * xstride + CORE_Y * ystride + sum_k idx_k(g) * stride_k, idx the mixed-radix
+// at buffer byte offset off + min(CORE_X * xstride, xmax) + min(CORE_Y * ystride, ymax) + sum_k idx_k(g) * stride_k (a max of 0:
+// no clamp), idx the mixed-radix
 // digits of g over count[0..3] (innermost first). With cores > 1 the slots are dealt in contiguous runs (core c = CORE_ID:
 // start c*q + min(c, r), length q + (c < r), q = total / cores, r = total % cores); otherwise every core walks all of
 // them. Within a slot, chunks whose buffer addresses follow each other merge into one request, split at DRAM pages.
@@ -288,7 +289,12 @@ static COLD u32 setup(Stream *s, const u32 *d, u32 slot, u32 niu) {
   if (s->members <= 1) s->members = 1, s->me = 0;
   s->lc = s->depth % s->members;
   u32 g = start * d[S_PER_SLOT];
-  s->addr = d[S_OFF] + cx * d[S_XSTRIDE] + cy * d[S_YSTRIDE];
+  // A core's offset along each grid axis, clamped (S_XMAX / S_YMAX, 0: none): the last cores' windows shift back to end at the
+  // buffer's end when the grid doesn't divide it (they recompute and rewrite a few of their neighbours' tiles, the same bytes)
+  u32 xo = cx * d[S_XSTRIDE], yo = cy * d[S_YSTRIDE];
+  if (d[S_XMAX] && xo > d[S_XMAX]) xo = d[S_XMAX];
+  if (d[S_YMAX] && yo > d[S_YMAX]) yo = d[S_YMAX];
+  s->addr = d[S_OFF] + xo + yo;
   // Decode the starting digit of each dimension, omitting singleton axes.
   u32 dims = 0, rewind = 0;
   for (u32 k = 0; k < 4; k++) {

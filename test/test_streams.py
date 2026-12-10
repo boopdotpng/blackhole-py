@@ -19,7 +19,7 @@ class TestStreams(unittest.TestCase):
     global bh, fw, streams
     import tinybh as bh
     from tinybh import fw, streams
-    cls.dev = bh.Device(0)
+    cls.dev = bh.Device(int(os.getenv("CARD", "0")))   # CARD=1: the second card
     cls.grid = cls.dev.launch_grid(None)
     cls.cores = cls.grid[2]
 
@@ -314,6 +314,23 @@ class TestStreams(unittest.TestCase):
         dst = bh.zeros((n*per, chunk), np.uint8, device=self.dev)
         self.assertEqual(self._execute(streams.images([rd, wr], fifo=fifo), [src.addr, dst.addr], grid), [0])
         np.testing.assert_array_equal(dst.numpy(), expected)
+
+  def test_clamped_core_offsets(self):
+    # S_XMAX / S_YMAX clamp a core's offset along each grid axis: on a 3x3 grid reading lines at xstride and ystride, with the
+    # clamps one line short, the last column and row read the line before theirs (a matmul's last windows shifted back)
+    gx, gy, n, chunk = 3, 3, 5, 256
+    line = n * chunk
+    data = np.random.default_rng(22).integers(0, 1 << 32, (gy * gx * line) // 4, dtype=np.uint32)
+    src = bh.array(data, device=self.dev)
+    grid = self.dev.launch_grid((gx, gy))
+    rd = streams.Stream(False, 0, CB, chunk, 3, COUNTER, chunk, 1, n, walk=((0, chunk),), xstride=line, ystride=gx * line,
+                        xmax=(gx - 2) * line, ymax=(gy - 2) * gx * line)
+    wr = streams.Stream(True, 1, CB, chunk, 3, COUNTER, chunk, 1, n, walk=((0, chunk),), xstride=line, ystride=gx * line)
+    dst = bh.zeros((gy, gx, line // 4), np.uint32, device=self.dev)
+    self.assertEqual(self._execute(streams.images([rd, wr]), [src.addr, dst.addr], grid), [0] * (gx * gy))
+    lines = data.reshape(gy, gx, -1)
+    for y in range(gy):
+      for x in range(gx): np.testing.assert_array_equal(dst.numpy()[y, x], lines[min(y, gy - 2), min(x, gx - 2)], f"core ({x},{y})")
 
   def test_noc1_multicast_gather(self):
     # More than 256 reads per slot and a payload larger than a multicast burst.

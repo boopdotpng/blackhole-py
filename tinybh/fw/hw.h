@@ -63,6 +63,8 @@
 #define S_YSTRIDE        19       // byte offset per CORE_Y (logical worker row)
 #define S_MCAST          20       // multicast read: members | axis << 8 (0: along the grid row, 1: the column); 0 / 1: none
 #define S_MSTATE         21       // multicast: 256 B of the control region (arrival words, credits)
+#define S_XMAX           22       // clamp of CORE_X * xstride (0: none): the last cores' windows end at the buffer's end
+#define S_YMAX           23       // clamp of CORE_Y * ystride (0: none)
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif

@@ -31,6 +31,8 @@ class Stream:
   members: int = 0       # multicast read: the first `members` cores along the grid's x (axis 0) or y (axis 1) share it
   axis: int = 0
   mstate: int = 0        # multicast: 256 B of the zeroed control region (arrival words, credits)
+  xmax: int = 0          # clamp of CORE_X * xstride (0: none): the last cores' windows shift back to the buffer's end
+  ymax: int = 0          # clamp of CORE_Y * ystride (0: none)
 
   def words(self) -> list[int]:
     if not 0 <= self.arg < 16: raise ValueError("a stream argument index must be 0..15")
@@ -43,7 +45,7 @@ class Stream:
     walk = list(self.walk) + [(1, 0)] * (4 - len(self.walk))
     w = [int(self.write) | (fw.S_SINK if self.sink else 0) | (fw.S_OTHER if self.other else 0) | self.arg << 8, self.cb, self.slot_bytes, self.depth, self.counter, self.chunk, self.per_slot,
          self.total, self.cores, self.off, *(c for c, _ in walk), *(s & 0xFFFFFFFF for _, s in walk),
-         self.xstride & 0xFFFFFFFF, self.ystride & 0xFFFFFFFF, self.members | self.axis << 8, self.mstate]
+         self.xstride & 0xFFFFFFFF, self.ystride & 0xFFFFFFFF, self.members | self.axis << 8, self.mstate, self.xmax, self.ymax]
     if self.members > 1 and (self.write or not self.mstate): raise ValueError("a multicast is a read with mstate")
     return w + [0] * (fw.STREAM_WORDS - len(w))
 
