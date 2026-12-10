@@ -3,8 +3,12 @@
 #define SETC16(reg) (0xB2000000u | (reg) << 16)
 #define CP_COORD    ((10u << 6) | (GRID_COLS + 2))  // CP core: (right, 10)
 
+// The kernel API (KAPI_STREAMS in hw.h) is a jump at a fixed offset of this entry section.
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP) "j brisc_main\n"
+        ".org " STR(KAPI_STREAMS - WORKER_FW_BASE) "\n"
+        ".globl kapi_streams\n"
+        "kapi_streams: j streams_run\n"
         ".text\n"
         "brisc_ret: " SET_SP(STACK_TOP) "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP) "j ncrisc_main\n"
@@ -24,6 +28,12 @@ NORETURN brisc_launch(u32 last);
 static void noc_boot(u32 niu) {
   write32(NOC_REGS(niu) + NOC_CLEAR_OUTSTANDING, 0xFFFF);  // system firmware leaves tid 0 counts behind
   fence();
+}
+
+// Returns once Tensix thread i is idle (a read of its PC buffer).
+static void tensix_idle(u32 i) {
+  u32 v = read32(PCBUF(i));
+  __asm__ volatile("andi %0, %0, 0" : "+r"(v));
 }
 
 static void reset_shared(void) {
@@ -70,12 +80,7 @@ static void boot_subordinates(void) {
   write32(SOFT_RESET, 0);
   WAIT_FAST(read32(NCRISC_GO) == 0);
   release_srcs();
-  for (u32 i = 0; i < 3; i++) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
-}
-
-static void perf_cmd(u32 cmd) {
-  static const u8 ctrls[] = PERF_CNT_CTRLS;
-  for (u32 i = 0; i < 5; i++) { u32 a = DEBUG_REGS + ctrls[i]; write32(a, 0); write32(a, cmd); }
+  for (u32 i = 0; i < 3; i++) tensix_idle(i);
 }
 
 static void zero_ctrl(u32 nbytes) {
@@ -87,14 +92,11 @@ static void zero_ctrl(u32 nbytes) {
 }
 
 NORETURN brisc_main(void) {
-  configure_csr(0);
+  configure_csr();
   invalidate_icache();
 
   u32 node = read32(NODE_ID(0)), x = node & 63, y = (node >> 6 & 63) - 2;
   x -= x >= 10 ? 3 : 1;
-  write32(DEVICE_ID, 0);
-  write32(NUM_DEVICES, 1);
-  write32(ETH_LINK_COUNT, 0);
   write32(CORE_X, x);
   write32(CORE_Y, y);
   write32(CORE_ID, x * 10 + y);
@@ -102,7 +104,6 @@ NORETURN brisc_main(void) {
   write32(GRID_X, GRID_COLS);
   write32(GRID_Y, 10);
   write32(NUM_WORKERS, GRID_COLS * 10 - 2);
-  write32(NUM_DRAM_BANKS, BANKS);
   write32(STEP_EPOCH, 0);
   write32(COLUMN_DONE, 0);
 
@@ -129,13 +130,11 @@ NORETURN brisc_launch(u32 last) {
   WAIT_FAST((ep = read32(STEP_EPOCH)) != last);
   u32 slot = epoch_slot(ep), pcs = slot + SLOT_PC;
   invalidate_icache();  // the CP rewrote this code slot
-  if (read32(slot + SLOT_PROFILE)) perf_cmd(1);
   u32 pc = read32(pcs), trisc = active_triscs(pcs);
   if (read32(pcs + 4)) write32(NCRISC_GO, slot);
   if (trisc) {
     reset_shared();
-    u32 v = read32(PCBUF(0));  // returns once Tensix thread 0 (which ran the reset) is idle
-    __asm__ volatile("andi %0, %0, 0" : "+r"(v));
+    tensix_idle(0);  // thread 0 ran the reset
     for (u32 i = 0; i < 3; i++) if (trisc >> i & 1) write32(PCBUF(i), slot);
   }
   fence();
@@ -144,11 +143,8 @@ NORETURN brisc_launch(u32 last) {
 
 NORETURN brisc_done(void) {
   u32 ep = read32(STEP_EPOCH), slot = epoch_slot(ep), pcs = slot + SLOT_PC, trisc = active_triscs(pcs);
-  for (u32 i = 0; i < 3; i++) {
-    if (trisc >> i & 1) { u32 v = read32(PCBUF(i)); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
-  }
+  for (u32 i = 0; i < 3; i++) if (trisc >> i & 1) tensix_idle(i);
   if (read32(pcs + 4)) WAIT_FAST(read32(NCRISC_GO) == 0);
-  if (read32(slot + SLOT_PROFILE)) perf_cmd(2);
   zero_ctrl(read32(slot + SLOT_CTRL_BYTES));
   if (read32(slot + SLOT_COLUMN_COMPLETION)) {
     // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
@@ -176,7 +172,7 @@ NORETURN ncrisc_next(void) {
 }
 
 NORETURN ncrisc_main(void) {
-  configure_csr(0);
+  configure_csr();
   noc_boot(1);
   write32(RETURN_PC, (u32)ncrisc_ret);
   ncrisc_next();
@@ -213,7 +209,7 @@ static void release_semaphores(void) {
 }
 
 NORETURN trisc_main(u32 id) {
-  configure_csr(1);
+  configure_csr();
   write32(TRISC_ID, id);
   write32(RETURN_PC, (u32)trisc_ret);
   if (id == 0) release_semaphores();

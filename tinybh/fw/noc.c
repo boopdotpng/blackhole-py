@@ -1,10 +1,6 @@
 #include "noc.h"
 
-static const unsigned short dram_ports[DRAM_BANKS][3] = DRAM_PORT_COORDS;
-#ifndef BANKS
-#define BANKS 8
-#endif
-_Static_assert(BANKS == 7 || BANKS == 8, "Blackhole has 8 DRAM banks (7 on p100a)");
+const unsigned short dram_ports[DRAM_BANKS][3] = DRAM_PORT_COORDS;
 
 void wait_zero(u32 counter) {
   while (read32(counter)) {}
@@ -16,10 +12,6 @@ void noc_send(volatile u32 *c) {
   c[CMD_CTRL] = 1;
   fence();
 }
-
-// The core's stores to one NIU stay in order, so the command registers are written before the send without a fence
-// (as tt-metal does; a fence each side costs ~16 cycles per request). The caller fences any L1 store the transfer reads.
-void noc_send_fast(volatile u32 *c) { c[CMD_CTRL] = 1; }
 
 void noc_wait_idle(volatile u32 *c) { while (c[CMD_CTRL]) {} }
 
@@ -36,35 +28,25 @@ void noc_init(u32 niu) {
   r[BRCST_EXCLUDE] = w[BRCST_EXCLUDE] = 0;
 }
 
-// Read (write=0) or write `size` bytes at host/DRAM address hi:lo + offset; DRAM addresses are bank-interleaved
-// (see device.dram). `cap` > 0 bounds this tid's transactions in flight; `rot` rotates the first DRAM port (0..2) so
-// cores reading the same pages spread over a bank's three NoC endpoints.
-void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap, u32 rot) {
+// Read (write=0) or write `size` bytes at NoC address hi:lo + offset: DRAM interleaved over the 8 banks in power-of-two
+// pages (2 << 30 | log2(page) << 24 | upper address bits, see device.dram), one bank's DRAM (3 << 30 | bank,
+// device.dram_bank), host memory, or this core's L1 (hi = 0). `cap` > 0 bounds this tid's transactions in flight.
+void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap) {
   lo += offset;
   hi += lo < offset;
   u32 dram = hi >> 31, bank_local = (hi >> 30) & 1, page = NOC_MAX_BURST, within = 0, bank = 0, port = 0, coord = hi;
   if (dram && bank_local) {
     bank = hi & 7;
-    port = ((lo >> 14) + rot) % 3;
+    port = (lo >> 14) % 3;
     hi = 0;
     coord = dram_ports[bank][port];
   } else if (dram) {
-    u32 shift = hi >> 24 & 63, index;
-    if (shift) {
-      index = lo >> shift | (hi & 0xFFFFFF) << (32 - shift);
-      page = 1u << shift;
-      within = lo & (page - 1);
-    } else {
-      u32 upper = hi & 0xFFFF;
-      page = ((hi >> 16 & 255) + 1) * 64;
-      u32 rem = lo % page + upper * (0xFFFFFFFFu % page + 1);
-      index = lo / page + upper * (0xFFFFFFFFu / page) + rem / page;
-      within = rem % page;
-    }
-    bank = index % BANKS;
-    u32 stripe = index / BANKS;
-    port = (stripe + rot) % 3;
-    lo = stripe * page;
+    u32 shift = hi >> 24 & 63, index = lo >> shift | (hi & 0xFFFFFF) << (32 - shift);
+    page = 1u << shift;
+    within = lo & (page - 1);
+    bank = index & 7;
+    port = (index >> 3) % 3;
+    lo = index >> 3 << shift;
     hi = 0;
     coord = dram_ports[bank][port];
   } else if (hi >> 28) {
@@ -94,7 +76,7 @@ void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 loca
       coord = dram_ports[bank][port];
     } else if ((within += chunk) == page) {
       within = 0;
-      if (++bank == BANKS) {
+      if (++bank == DRAM_BANKS) {
         bank = 0;
         lo += page;
         if (++port == 3) port = 0;
@@ -104,35 +86,6 @@ void noc_move(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 loca
   }
 }
 
-// noc_move for the common case, interleaved DRAM with a power-of-two page over 8 banks (hi = 2 << 30 | shift << 24 |
-// upper address bits), decoded with shifts and masks; per request only the registers that change are written.
-// Returns 0 (and does nothing) for any other address, which goes through noc_move.
-u32 noc_move_dram(u32 niu, u32 write, u32 lo, u32 hi, u32 size, u32 local, u32 tid, u32 cap, u32 rot) {
-  u32 shift = hi >> 24 & 63;
-  if (BANKS != 8 || hi >> 30 != 2 || !shift) return 0;
-  u32 page = 1u << shift, index = lo >> shift | (hi & 0xFFFFFF) << (32 - shift);
-  u32 within = lo & (page - 1), bank = index & 7, stripe = index >> 3, port = (stripe + rot) % 3;
-  u32 addr = stripe << shift, tag = tid << 10;
-  volatile u32 *c = CMD_BUF(niu, write ? WRITE_BUF : READ_BUF);
-  for (u32 issued = 0;; issued++) {
-    u32 n = MIN(size, page - within), coord = dram_ports[bank][port];
-    if (issued >= cap) while (read32(OUTSTANDING(niu, tid)) >= cap) {}   // only a long transfer polls the cap
-    noc_wait_idle(c);
-    c[PACKET_TAG] = tag;
-    if (write) { c[TARG_LO] = local; c[RET_LO] = addr + within; c[RET_MID] = 0; c[RET_COORD] = coord; }
-    else { c[TARG_LO] = addr + within; c[TARG_MID] = 0; c[TARG_COORD] = coord; c[RET_LO] = local; }
-    c[AT_LEN_BE] = n;
-    noc_send_fast(c);
-    if (!(size -= n)) return 1;
-    local += n; within = 0;
-    if (++bank == 8) { bank = 0; addr += page; if (++port == 3) port = 0; }
-  }
-}
-
-void noc_move_paced(u32 niu, u32 write, u32 lo, u32 hi, u32 offset, u32 size, u32 local, u32 tid, u32 cap) {
-  noc_move(niu, write, lo, hi, offset, size, local, tid, cap, 0);
-}
-
 void noc_wait(u32 niu, u32 tid, u32 acked) {
   noc_wait_idle(CMD_BUF(niu, READ_BUF));
   noc_wait_idle(CMD_BUF(niu, WRITE_BUF));
@@ -140,25 +93,29 @@ void noc_wait(u32 niu, u32 tid, u32 acked) {
   if (acked) wait_zero(OUTSTANDING(niu, tid));
 }
 
-void noc_write(u32 niu, u32 lo, u32 hi, u32 local, u32 size) {
-  noc_move_paced(niu, 1, lo, hi, 0, size, local, 5, 0);
-  noc_wait(niu, 5, 1);
+// Synchronous NoC0 transfers (tid 0 reads, tid 5 writes)
+void noc_read(u32 lo, u32 hi, u32 offset, u32 size, u32 local) {
+  noc_move(0, 0, lo, hi, offset, size, local, 0, 0);
+  noc_wait(0, 0, 1);
 }
 
-// Posted `*remote += delta` on tile `coord`; returns once the command buffer took it.
-void noc_atomic_add(u32 niu, u32 remote, u32 coord, u32 delta, u32 tid) {
+void noc_write(u32 lo, u32 hi, u32 local, u32 size) {
+  noc_move(0, 1, lo, hi, 0, size, local, 5, 0);
+  noc_wait(0, 5, 1);
+}
+
+// Posted `*remote += 1` on tile `coord`; returns once the command buffer took it.
+void noc_atomic_inc(u32 niu, u32 remote, u32 coord) {
   volatile u32 *c = CMD_BUF(niu, ATOMIC_BUF);
   noc_wait_idle(c);
   c[TARG_LO] = remote; c[TARG_MID] = 0; c[TARG_COORD] = coord;
-  c[PACKET_TAG] = tid << 10;
+  c[PACKET_TAG] = 1 << 10;
   c[CTRL] = 1 | STATIC_VC(1);
   c[AT_LEN_BE] = 1 << 12 | 31 << 2;
-  c[AT_LEN_BE_1] = 0; c[AT_DATA] = delta; c[BRCST_EXCLUDE] = 0;
+  c[AT_LEN_BE_1] = 0; c[AT_DATA] = 1; c[BRCST_EXCLUDE] = 0;
   noc_send(c);
   noc_wait_idle(c);
 }
-
-void noc_atomic_inc(u32 niu, u32 remote, u32 coord) { noc_atomic_add(niu, remote, coord, 1, 1); }
 
 // Send bytes from the CP to a physical NoC0 rectangle (c0 << 12 | c1) of worker tiles, minus the NOC_BRCST_EXCLUDE
 // quadrant `exclude`: unicast when c0 == c1, non-self-including multicast otherwise, on STATIC_VC(5). The NoC orders two
@@ -196,4 +153,47 @@ void noc_send_rect_flush(u32 niu, u32 tid) {
   noc_wait_idle(CMD_BUF(niu, MCAST_BUF));
   noc_wait_idle(CMD_BUF(niu, WRITE_BUF));
   wait_zero(OUTGOING(niu, tid));
+}
+
+// PKT_WAIT, PKT_SIGNAL and PKT_TIMESTAMP (hw.h). A NoC read keeps its address's offset in a 64-byte word and a write in a
+// 16-byte word, so the u64 is staged at that offset in scratch (reads) or scratch + 64 (writes).
+void queue_packet(const u32 *p, u32 scratch) {
+  u32 lo = p[2], hi = p[3];
+  if (p[0] == PKT_WAIT) {
+    u32 stage = scratch + (lo & 63);
+    for (;;) {
+      noc_read(lo, hi, 0, 8, stage);
+      u32 vlo = read32(stage), vhi = read32(stage + 4);
+      if ((p[1] & 1) ? (vlo == p[4] && vhi == p[5]) : (vhi > p[5] || (vhi == p[5] && vlo >= p[4]))) return;
+      spin(POLL_BACKOFF);
+    }
+  }
+  if (p[0] == PKT_SIGNAL || p[0] == PKT_TIMESTAMP) {
+    u32 stamp = p[0] == PKT_TIMESTAMP, stage = scratch + 64 + (lo & 15);
+    write32(stage, stamp ? read32(WALL_CLOCK_L) : p[4]);
+    write32(stage + 4, stamp ? read32(WALL_CLOCK_H) : p[5]);
+    fence();
+    noc_write(lo, hi, stage, 8);
+  }
+}
+
+// Retire the ring's command buffers in order: read each into `stage`, `chunk` bytes at a time, and run its packets.
+NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p)) {
+  write32(QUEUE_RPTR, 0);
+  fence();
+  write32(QUEUE_READY, 1);
+  fence();
+  for (u32 retired = 0;;) {
+    WAIT_FAST(read32(QUEUE_WPTR) != retired);
+    u32 seq = ++retired, entry = ring + (seq % QUEUE_DEPTH) * QUEUE_ENTRY_BYTES;
+    u32 lo = read32(entry), hi = read32(entry + 4), bytes = read32(entry + 8);
+    for (u32 off = 0; off < bytes; off += chunk) {
+      u32 n = MIN(bytes - off, chunk);
+      noc_read(lo, hi, off, n, stage);
+      for (u32 at = 0; at < n; at += PKT_BYTES) packet((const u32 *)(stage + at));
+    }
+    fence();
+    write32(QUEUE_RPTR, seq);
+    fence();
+  }
 }

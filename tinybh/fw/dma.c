@@ -16,8 +16,8 @@ static void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u3
   if (first >= size) return;
   u32 chunks = (size - first + stride - 1) / stride;
   #define AT(i) (first + (i) * stride)
-  #define READ(i) noc_move_paced(NIU, 0, src_lo, src_hi, AT(i), MIN(size - AT(i), DMA_BATCH), \
-                                 STAGING(base + (i) % DMA_SLOTS), RD_TID((i) % DMA_SLOTS), DMA_CAP)
+  #define READ(i) noc_move(NIU, 0, src_lo, src_hi, AT(i), MIN(size - AT(i), DMA_BATCH), \
+                           STAGING(base + (i) % DMA_SLOTS), RD_TID((i) % DMA_SLOTS), DMA_CAP)
   for (u32 i = 0; i < DMA_SLOTS - 1 && i < chunks; i++) READ(i);
   for (u32 i = 0; i < chunks; i++) {
     u32 ahead = i + DMA_SLOTS - 1;
@@ -27,7 +27,7 @@ static void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u3
     }
     u32 s = i % DMA_SLOTS;
     noc_wait(NIU, RD_TID(s), 1);
-    noc_move_paced(NIU, 1, dst_lo, dst_hi, AT(i), MIN(size - AT(i), DMA_BATCH), STAGING(base + s), WR_TID(s), DMA_CAP);
+    noc_move(NIU, 1, dst_lo, dst_hi, AT(i), MIN(size - AT(i), DMA_BATCH), STAGING(base + s), WR_TID(s), DMA_CAP);
   }
   for (u32 s = 0; s < DMA_SLOTS; s++) noc_wait(NIU, WR_TID(s), 1);
   #undef READ
@@ -39,8 +39,8 @@ static void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u3
   u32 chunks = (size + DMA_BATCH - 1) / DMA_BATCH;
 #if DMA_ENGINE == 0
   (void)dst_lo; (void)dst_hi;
-  #define ISSUE(j) noc_move_paced(0, 0, src_lo, src_hi, (j) * DMA_BATCH, MIN(size - (j) * DMA_BATCH, DMA_BATCH), \
-                                  STAGING((j) & 3), SRC_TID((j) & 3), DMA_CAP)
+  #define ISSUE(j) noc_move(0, 0, src_lo, src_hi, (j) * DMA_BATCH, MIN(size - (j) * DMA_BATCH, DMA_BATCH), \
+                            STAGING((j) & 3), SRC_TID((j) & 3), DMA_CAP)
   u32 issued = 0;
   for (u32 i = 0; i < chunks; i++) {
     if (issued == i) {
@@ -62,7 +62,7 @@ static void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u3
   for (u32 i = 0; i < chunks; i++) {
     WAIT_SLOW(read32(DMA_PIPE_PROD) > i);
     u32 at = i * DMA_BATCH, n = MIN(size - at, DMA_BATCH);
-    noc_move_paced(1, 1, dst_lo, dst_hi, at, n, STAGING(i & 3), 3, DMA_CAP);
+    noc_move(1, 1, dst_lo, dst_hi, at, n, STAGING(i & 3), 3, DMA_CAP);
     noc_wait(1, 3, 0);
     write32(DMA_PIPE_CONS, i + 1);
     fence();
@@ -77,13 +77,13 @@ static void dma_copy_bytes(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 s
 #if DMA_ENGINE == 0
   for (u32 at = 0; at < size;) {
     u32 n = MIN(size - at, DMA_BATCH - 64), rd = STAGING(0) + ((src_lo + at) & 63), wr = STAGING(1) + ((dst_lo + at) & 15);
-    noc_move_paced(0, 0, src_lo, src_hi, at, n, rd, 1, DMA_CAP);
+    noc_move(0, 0, src_lo, src_hi, at, n, rd, 1, DMA_CAP);
     noc_wait(0, 1, 1);
     if (!((rd ^ wr) & 15)) wr = rd;
     else if ((rd | wr) & 3) for (u32 i = 0; i < n; i++) write8(wr + i, read8(rd + i));
     else for (u32 i = 0; i < n; i += 4) write32(wr + i, read32(rd + i));
     fence();
-    noc_move_paced(0, 1, dst_lo, dst_hi, at, n, wr, 3, DMA_CAP);
+    noc_move(0, 1, dst_lo, dst_hi, at, n, wr, 3, DMA_CAP);
     noc_wait(0, 3, 1);
     at += n;
   }
@@ -102,7 +102,7 @@ static void dma_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
 #if DMA_ENGINE == 1
 
 NORETURN _dma_boot(void) {
-  configure_csr(0);
+  configure_csr();
   noc_init(1);
   write32(DMA_NCRISC_SYNC, 2);
   fence();
@@ -120,33 +120,6 @@ NORETURN _dma_boot(void) {
 
 #else
 
-static void hcq_read(u32 lo, u32 hi, u32 off, u32 size, u32 local) {
-  noc_move_paced(0, 0, lo, hi, off, size, local, 0, 0);
-  noc_wait(0, 0, 1);
-}
-
-// PKT_WAIT: until the u64 at the address is >= the value (== with flag bit 0)
-static void hcq_wait(const u32 *p) {
-  u32 stage = DMA_SCRATCH + (p[2] & 63u);  // a NoC read keeps its offset in a 64-byte word
-  for (;;) {
-    hcq_read(p[2], p[3], 0, 8, stage);
-    u32 lo = read32(stage), hi = read32(stage + 4);
-    if ((p[1] & 1u) ? (lo == p[4] && hi == p[5]) : (hi > p[5] || (hi == p[5] && lo >= p[4]))) return;
-    u32 n = POLL_BACKOFF;
-    __asm__ volatile("1: addi %0, %0, -1\n bnez %0, 1b" : "+r"(n));
-  }
-}
-
-// PKT_SIGNAL stores the packet's u64 at the address, PKT_TIMESTAMP the wall clock 8 bytes after it
-static void hcq_signal(const u32 *p) {
-  u32 stamp = p[0] == PKT_TIMESTAMP, lo = p[2] + 8u * stamp, hi = p[3] + (lo < p[2]);
-  u32 stage = DMA_SCRATCH + 64 + (lo & 15u);  // a NoC write keeps its offset in a 16-byte word
-  write32(stage, stamp ? read32(WALL_CLOCK_L) : p[4]);
-  write32(stage + 4, stamp ? read32(WALL_CLOCK_H) : p[5]);
-  fence();
-  noc_write(0, lo, hi, stage, 8);
-}
-
 // PKT_COPY {dst lo, hi, src lo, hi, bytes} at p[2..6]: publish it to NCRISC under a new sequence number, copy BRISC's share
 static void hcq_copy(const u32 *p) {
   static u32 copies;
@@ -160,8 +133,13 @@ static void hcq_copy(const u32 *p) {
   WAIT_SLOW(read32(DMA_COPY_DONE) == seq);
 }
 
+static void packet(const u32 *p) {
+  if (p[0] == PKT_COPY) hcq_copy(p);
+  else queue_packet(p, DMA_SCRATCH);
+}
+
 NORETURN _dma_boot(void) {
-  configure_csr(0);
+  configure_csr();
   invalidate_icache();
   noc_init(0);
   write32(DMA_NCRISC_SYNC, 0);
@@ -173,29 +151,7 @@ NORETURN _dma_boot(void) {
   fence();
   write32(SOFT_RESET, RESET_ALL & ~(RESET_BRISC | RESET_NCRISC));
   WAIT_FAST(read32(DMA_NCRISC_SYNC) == 2);
-
-  write32(DMA_RPTR, 0);
-  fence();
-  write32(DMA_READY, 1);
-  fence();
-  for (u32 retired = 0;;) {
-    WAIT_FAST(read32(DMA_WPTR) != retired);
-    u32 seq = ++retired, desc = DMA_RING + (seq % DMA_DEPTH) * CP_IB_BYTES;
-    u32 lo = read32(desc), hi = read32(desc + 4), bytes = read32(desc + 8);
-    for (u32 off = 0; off < bytes; off += DMA_CMDBUF_CHUNK) {
-      u32 chunk = MIN(bytes - off, DMA_CMDBUF_CHUNK);
-      hcq_read(lo, hi, off, chunk, DMA_CMDBUF_STAGE);
-      for (u32 at = 0; at < chunk; at += CP_PKT_BYTES) {
-        const u32 *p = (const u32 *)(DMA_CMDBUF_STAGE + at);
-        if (p[0] == PKT_COPY) hcq_copy(p);
-        else if (p[0] == PKT_WAIT) hcq_wait(p);
-        else if (p[0] == PKT_SIGNAL || p[0] == PKT_TIMESTAMP) hcq_signal(p);
-      }
-    }
-    fence();
-    write32(DMA_RPTR, seq);
-    fence();
-  }
+  queue_run(DMA_RING, DMA_CMDBUF_STAGE, DMA_CMDBUF_CHUNK, packet);
 }
 
 #endif

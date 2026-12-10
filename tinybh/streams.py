@@ -68,20 +68,6 @@ def stub(role: int, tbl: bytes) -> bytes:
   return struct.pack("<5I", *code) + fw.RET_STUB + tbl
 
 
-def over_limit_role(images: dict[str, bytes]) -> str | None:
-  """Find an oversubscribed inline-table stub before dispatch starts its dependent peers."""
-  for role, name in enumerate(("brisc", "ncrisc")):
-    code = images.get(name, b"")
-    prefix = stub(role, b"")
-    header_end = len(prefix) + 4 * fw.STREAMS_HDR_WORDS
-    if len(code) < header_end or not code.startswith(prefix): continue
-    count, = struct.unpack_from("<I", code, len(prefix) + 4)
-    if count <= fw.STREAMS_PER_ENGINE or len(code) < header_end + count * 4 * fw.STREAM_WORDS: continue
-    flags = (struct.unpack_from("<I", code, header_end + 4*(k*fw.STREAM_WORDS + fw.S_FLAGS))[0] for k in range(count))
-    if sum(((f ^ (f >> 2)) & 1) == role for f in flags) > fw.STREAMS_PER_ENGINE: return name
-  return None
-
-
 def images(streams: list[Stream], *, fifo: bool = True) -> dict[str, bytes]:
   tbl = table(streams, fifo=fifo)
   out = {}

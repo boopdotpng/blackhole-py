@@ -91,9 +91,6 @@ void *memset(void *d, int c, unsigned n) {
 INLINE u32 mod3(u32 x) { return x - 3 * (u32)(((unsigned long long)x * 0xAAAAAAABull) >> 33); }
 static COLD u32 wrap(u32 x, u32 n) { return ++x == n ? 0 : x; }
 
-INLINE u32 noc_x_of(u32 lx) { return lx + (lx >= 7 ? 3 : 1); }   // logical worker column -> NoC x (8, 9 aren't Tensix)
-INLINE u32 noc_y_of(u32 ly) { return ly + 2; }
-
 static COLD void fail(u32 role, u32 s, u32 code) {
   u32 previous = read32(ENGINE_ERR);
   if (code != 13 || !(previous & 0xffff))
@@ -145,7 +142,7 @@ static NOINLINE void drain_data(Engine *e) {
 // thereafter only advance the bank and port; a discontinuity seeks again.
 static COLD u32 seek(Stream *s, u32 off, u32 len) {
   u32 lo = s->lo + off, hi = s->hi + (lo < off), carry = lo + len - 1 < lo;
-  if (s->banked ? hi != s->hi || carry : (hi & 0xffffffu) + carry >= BANKS) return 5;
+  if (s->banked ? hi != s->hi || carry : (hi & 0xffffffu) + carry >= DRAM_BANKS) return 5;
   u32 index = lo >> s->shift | (hi & 0xffffff) << (32 - s->shift);
   u32 stripe = s->banked ? lo >> 14 : index >> 3;
   s->within = lo & (s->page - 1);
@@ -199,7 +196,7 @@ static u32 slot_free(Stream *s, u32 i) {
 
 // Credits for the slots the TRISCs freed here since last time, to the leaders that will refill them.
 INLINE u32 member_coord(Stream *s, u32 m) {
-  return s->self | (s->axis ? noc_y_of(m) << 6 : noc_x_of(m));
+  return s->self | (s->axis ? (m + 2) << 6 : noc_x(m));
 }
 
 static COLD void send_credits(Engine *e, Stream *s) {
@@ -243,12 +240,12 @@ static COLD u32 setup(Stream *s, const u32 *d, u32 slot, u32 niu) {
   s->banked = s->hi >> 30 == 3;
   if (s->banked) {
     s->bank = s->hi & 0x3fffffffu;
-    if (s->bank >= BANKS) return 5;
+    if (s->bank >= DRAM_BANKS) return 5;
   }
   else if (s->hi >> 30 == 2) {
     s->shift = s->hi >> 24 & 63;
-    if (s->shift < 6 || s->shift > 14 || BANKS != 8) return 4;   // only power-of-two pages over 8 banks
-    if ((s->hi & 0xffffffu) >= BANKS) return 5;
+    if (s->shift < 6 || s->shift > 14) return 4;   // only power-of-two pages
+    if ((s->hi & 0xffffffu) >= DRAM_BANKS) return 5;
   } else return 5;   // host memory and L1: not a stream source yet
   if ((d[S_FLAGS] & ~0xf07u) || ((d[S_FLAGS] & S_SINK) && !s->write) || (d[S_MCAST] & ~0x1ffu)) return 6;
   s->depth = d[S_DEPTH]; s->cnt = d[S_COUNTER];
@@ -554,8 +551,7 @@ COLD void streams_run(const u32 *table, u32 slot, u32 role) {
   u32 at_table = (u32)table;
   if ((at_table & 3) || at_table > L1_SIZE - STREAMS_HDR_WORDS * 4) { fail(role, 31, 1); return; }
   u32 nall = table[1];
-  for (u32 i = 0; i < DRAM_BANKS * 3; i++)
-    e.ports[i] = *(volatile unsigned short *)(DRAM_PORTS + 2*(3*(i & 7) + (i >> 3)));
+  for (u32 i = 0; i < DRAM_BANKS * 3; i++) e.ports[i] = dram_ports[i & 7][i >> 3];
   if ((table[0] & ~STREAMS_NO_FIFO) || nall > 32 || nall > (L1_SIZE - at_table - STREAMS_HDR_WORDS * 4) / (STREAM_WORDS * 4)) { fail(role, 31, 1); return; }
   for (u32 i = 0; i < nall; i++) {
     const u32 *d = table + STREAMS_HDR_WORDS + i * STREAM_WORDS;

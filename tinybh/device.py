@@ -1,38 +1,58 @@
 from __future__ import annotations
 
-import atexit, collections, concurrent.futures, copy, ctypes, math, mmap, struct, time
+import atexit, collections, concurrent.futures, ctypes, math, mmap, struct, time
 from collections.abc import Sequence
-from typing import Any
 import numpy as np
 from . import fw
-from .compiler import Program, isa
-from .dtype import DType, dtypes
-from .layout import DEFAULT as DEFAULT_LAYOUT, TILE32, Layout
-from .hcq import ACTIVE_GRAPH, Grid, exec_packet, packet
 from .pci import Core, CoreRect, Words, buffer_address, libc, map_memory, open_card, view_at
 
 TAG_ENABLED_TENSIX_COL = 34
-DRAM_BANK_SIZE, DRAM_PAGE_MAX = 0xFF000000, 4096
-NOC_MAX_BURST = 0x4000
+DRAM_BANK_SIZE, DRAM_PAGE, DRAM_BANKS = 0xFF000000, 4096, 8
 MAX_COPY = 1 << 30      # bytes per COPY packet
 STAGE = 8 << 20         # each of the two host staging slots copies to and from pageable memory go through
 COPY_THREADS = 4        # host memcpy threads filling and draining the staging slots
-HOST_DTYPES = {dtypes.bool: "bool", dtypes.u8: "uint8", dtypes.i32: "int32", dtypes.u32: "uint32",
-               dtypes.u64: "uint64", dtypes.fp16: "float16", dtypes.bf16: "uint16", dtypes.fp32: "float32",
-               dtypes.bfp8: "uint8", dtypes.bfp4: "uint8", dtypes.e4m3: "uint8"}
 
 def round_up(x: int, n: int) -> int: return -(-x // n) * n
 
-def dram(offset: int, page: int = DRAM_PAGE_MAX, banks: int = 8) -> int:
-  if not (0 <= offset < banks * DRAM_BANK_SIZE and 64 <= page <= 16384 and page % 64 == 0):
+def dram(offset: int, page: int = DRAM_PAGE) -> int:
+  """The NoC address of `offset` in DRAM interleaved over the 8 banks in `page`-byte pages (a power of two)."""
+  if not (0 <= offset < DRAM_BANKS * DRAM_BANK_SIZE and 64 <= page <= 16384 and page & (page - 1) == 0):
     raise ValueError(f"invalid DRAM offset {offset} or page size {page}")
-  tag = (page.bit_length() - 1) << 56 if page & (page - 1) == 0 else (page // 64 - 1) << 48
-  return 1 << 63 | tag | offset
+  return 1 << 63 | (page.bit_length() - 1) << 56 | offset
 
-def dram_bank(bank: int, offset: int, banks: int = 8) -> int:
-  if not (0 <= bank < banks and 0 <= offset < DRAM_BANK_SIZE and offset % 64 == 0):
+def dram_bank(bank: int, offset: int) -> int:
+  if not (0 <= bank < DRAM_BANKS and 0 <= offset < DRAM_BANK_SIZE and offset % 64 == 0):
     raise ValueError(f"invalid bank {bank} or DRAM offset {offset}")
   return (3 << 62) | (bank << 32) | offset
+
+# ---- Packets and kernels ----
+
+# Which workers a launch runs on: the first n of the gx x gy block of logical worker columns x rows, column-major.
+Grid = tuple[int, int, int]
+
+def packet(*words: int) -> bytes: return struct.pack("<16I", *words, *(0,) * (16 - len(words)))
+
+def exec_packet(kern_addr: int, kern_bytes: int, grid: Grid, args_addr: int, args_bytes: int) -> bytes:
+  if kern_addr % 64 or kern_bytes % 64 or not fw.CP_KERNELS <= kern_addr <= fw.L1_SIZE - kern_bytes:
+    raise ValueError(f"kernel {kern_addr:#x}+{kern_bytes:#x} is not in the CP kernel cache")
+  _gx, gy, n = grid
+  return packet(fw.PKT_EXEC, 0, kern_addr, kern_bytes, args_addr & 0xFFFFFFFF, args_addr >> 32, n << 8 | gy, args_bytes)
+
+def pack_kernel(images: dict[str, bytes], ctrl_bytes: int = 0) -> bytes:
+  """A kernel as the CP launches it: a PROG_HDR_BYTES header (each role's code offset, 0 = inactive, then the control
+  bytes the workers zero after it) and each role's program followed by fw.RET_STUB."""
+  if ctrl_bytes < 0 or ctrl_bytes % 4: raise ValueError(f"ctrl_bytes ({ctrl_bytes}) must be a non-negative multiple of 4")
+  if unknown := set(images) - set(fw.ROLES): raise ValueError(f"unknown RISC roles: {unknown}")
+  body, offs = bytearray(), [0] * 5
+  for idx, role in enumerate(fw.ROLES):
+    if not (code := images.get(role, b"")): continue
+    if len(code) % 4: raise ValueError(f"{role} image size {len(code)} is not 4-byte aligned")
+    body.extend(bytes(-len(body) % 16))
+    offs[idx] = fw.PROG_HDR_BYTES + len(body)
+    body += code + fw.RET_STUB
+  body.extend(bytes(-len(body) % 64))
+  if len(body) > fw.CODE_SLOT_BYTES: raise MemoryError(f"kernel code ({len(body)} B) exceeds one worker code slot")
+  return struct.pack("<6I", *offs, ctrl_bytes).ljust(fw.PROG_HDR_BYTES, b"\0") + bytes(body)
 
 # ---- Timelines and events ----
 
@@ -75,8 +95,8 @@ class Queue:
   packets to pinned memory and rings the core's doorbell with its address; the core runs them in order. Every
   submission ends by signaling the queue's timeline with its sequence number, and that signal is what frees the
   ring entry and the host memory (arena) the submission used."""
-  def __init__(self, device: Device, core: Core, ring: int, wptr: int, depth: int, signal_off: int, arena_size: int):
-    self.device, self.host, self.ring, self.wptr, self.depth = device, device.host, ring, wptr, depth
+  def __init__(self, device: Device, core: Core, ring: int, depth: int, signal_off: int, arena_size: int):
+    self.device, self.host, self.ring, self.depth = device, device.host, ring, depth
     self.window: Words = device.card.window(core)
     self.signal, self.timeline = Signal(device, signal_off), 0
     self.arena_off, self.arena_size, self.head = device.alloc_host(arena_size, align=4096), arena_size, 0
@@ -105,12 +125,12 @@ class Queue:
 
   def kick(self, addr: int, nbytes: int, timeout: float = 60.0) -> Event:
     """Submit the command buffer at NoC address `addr`; its last packet must signal `self.timeline + 1`."""
-    if addr % 64 or nbytes % fw.CP_PKT_BYTES: raise ValueError("unaligned command buffer")
+    if addr % 64 or nbytes % fw.PKT_BYTES: raise ValueError("unaligned command buffer")
     seq = self.timeline + 1
     self.signal.wait(seq - self.depth, timeout)   # the ring entry is free once the submission that used it is done
-    at = (self.ring + seq % self.depth * fw.CP_IB_BYTES) // 4
+    at = (self.ring + seq % self.depth * fw.QUEUE_ENTRY_BYTES) // 4
     self.window[at], self.window[at + 1], self.window[at + 2] = addr & 0xFFFFFFFF, addr >> 32, nbytes
-    self.window[self.wptr // 4] = seq & 0xFFFFFFFF
+    self.window[fw.QUEUE_WPTR // 4] = seq & 0xFFFFFFFF
     self.timeline = seq
     return Event((self.signal, seq))
 
@@ -175,111 +195,37 @@ class Pinned:
 
 # ---- Buffers ----
 
-TILE_DTYPES = (dtypes.bf16, dtypes.fp16, dtypes.fp32, dtypes.i32, dtypes.u32, dtypes.u8, dtypes.e4m3)
-
-def tilize(x: np.ndarray) -> np.ndarray:
-  """[..., R, C] row-major -> legacy 32x32 tiles of four 16x16 faces: [..., R//32, C//32, 1024]."""
-  return TILE32.tilize(x)
-
-def untilize(t: np.ndarray, shape: Sequence[int]) -> np.ndarray:
-  """Inverse of tilize: legacy 32x32 tiles back to row-major `shape` ([..., R, C])."""
-  return TILE32.untilize(t, tuple(shape))
-
-def _to_bf16(x: np.ndarray) -> np.ndarray:
-  u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
-  return ((u + 0x7FFF + (u >> 16 & 1)) >> 16).astype(np.uint16)
-
 class Buffer:
-  """A tensor in device DRAM (interleaved across banks, or pinned to one with `bank=`), stored in a tiled `layout`
-  (tinybh.layout: T(8) 8x16 blocks by default), zero-padded to whole tiles. `shape` is the logical shape. Make them
-  with bh.empty / bh.zeros / bh.array. (layout=None: raw bytes, for host buffers, page views and staging tables.)"""
-  def __init__(self, device: Device, shape: Sequence[int], dtype: DType | str, host: bool = False, page: int = DRAM_PAGE_MAX,
-               bank: int | None = None, layout: Layout | None = None):
-    self.device, self.shape, self.dtype, self.host, self.bank = device, tuple(shape), dtypes.from_name(dtype), host, bank
-    self.layout = layout
-    tiled = layout is not None
-    self.base: Buffer | None = None   # the buffer a page_view aliases (graphs patch views of inputs through it)
-    if self.dtype not in HOST_DTYPES: raise ValueError(f"{self.dtype} has no host representation")
-    if tiled:
-      if host: raise ValueError("host buffers can't be tiled")
-      if self.dtype not in TILE_DTYPES: raise ValueError(f"{self.dtype} tensors aren't supported yet (block formats need packing)")
-      if not self.shape: raise ValueError("a tensor needs at least one dimension")
-    self.numpy_type = np.dtype(HOST_DTYPES[self.dtype])
-    self.stored = layout.stored(self.shape) if layout is not None else self.shape   # padded shape as laid out in memory
-    self.nbytes = math.prod(self.stored) * self.numpy_type.itemsize
-    if not 64 <= page <= NOC_MAX_BURST or page % 64: raise ValueError("invalid DRAM page size")
+  """Raw bytes in device DRAM (interleaved across the banks, or in one with `bank=`) or pinned host memory (`host=True`),
+  viewed as a numpy `shape` / `dtype` array. Make them with bh.empty / bh.zeros / bh.array."""
+  def __init__(self, device: Device, shape: Sequence[int], dtype, host: bool = False, bank: int | None = None):
+    self.device, self.shape, self.dtype, self.host, self.bank = device, tuple(shape), np.dtype(dtype), host, bank
+    self.nbytes = math.prod(self.shape) * self.dtype.itemsize
     if host:
       if bank is not None: raise ValueError("host buffer cannot specify DRAM bank")
       self.offset = device.alloc_host(max(self.nbytes, 64))
       self.addr = device.host.noc_addr + self.offset
     else:
-      self.addr = device.alloc_dram(self.nbytes, page, bank=bank)
-
-  def page_view(self, byte_offset: int, shape: int | Sequence[int]) -> Buffer:
-    """Alias a page-aligned sub-region of this DRAM buffer (preserves bank interleaving; zero copy)."""
-    if self.host: raise ValueError("page_view requires a DRAM buffer")
-    v = copy.copy(self)
-    v.shape = v.stored = (shape,) if isinstance(shape, int) else tuple(shape)
-    v.layout = None   # a byte window: raw
-    v.nbytes = math.prod(v.shape) * self.numpy_type.itemsize
-    if self.bank is not None:
-      align = 64
-    else:
-      shift = (self.addr >> 56) & 63
-      align = (1 << shift) if shift else (((self.addr >> 48) & 255) + 1) * 64
-    if byte_offset < 0 or byte_offset % align or byte_offset + v.nbytes > self.nbytes or any(n < 0 for n in v.shape):
-      raise ValueError(f"invalid DRAM page_view: offset={byte_offset}, align={align}, nbytes={v.nbytes}/{self.nbytes}")
-    v.addr = self.addr + byte_offset
-    v.base = self.base or self
-    return v
-
-  view = page_view
-
-  def raw(self) -> np.ndarray:
-    """The stored elements in storage dtype (bf16 as uint16 bits), tiles as laid out: [..., R/32, C/32, 1024] for
-    tensors. Host buffers: a live view."""
-    if self.host: return np.ndarray(self.shape, self.numpy_type, self.device.host.mem, self.offset)
-    self.device.synchronize()
-    out = np.empty(self.stored, self.numpy_type)
-    if self.nbytes: self.device.copyout(out, self.addr)
-    if self.layout is None: return out
-    lay = self.layout
-    return out.reshape(*self.stored[:-2], self.stored[-2] // lay.rows, self.stored[-1] // lay.cols, lay.elems)
+      self.addr = device.alloc_dram(self.nbytes, bank=bank)
 
   def numpy(self) -> np.ndarray:
-    """Logical values: untilized, unpadded, bf16 as float32. Host buffers: a live view of the raw storage."""
-    x = self.raw()
-    if self.host: return x
-    if self.tiled:
-      *b, r, c = (1, *self.shape) if len(self.shape) == 1 else self.shape
-      x = self.layout.untilize(x, self.stored)[..., :r, :c].reshape(self.shape)
-    return (x.astype(np.uint32) << 16).view(np.float32) if self.dtype is dtypes.bf16 else x
+    """The contents (host buffers: a live view)."""
+    if self.host: return np.ndarray(self.shape, self.dtype, self.device.host.mem, self.offset)
+    self.device.synchronize()
+    out = np.empty(self.shape, self.dtype)
+    if self.nbytes: self.device.copyout(out, self.addr)
+    return out
 
   def copy_from(self, x) -> Buffer:
-    """Upload logical values: floats round to bf16 for bf16 tensors (uint16 is taken as bf16 bits), then pad and
-    tilize. Raw buffers take any array with the right number of bytes."""
-    x = np.asarray(x)
-    if self.dtype is dtypes.bf16 and x.dtype.kind == "f": x = _to_bf16(x)
-    if self.tiled:
-      if x.shape != self.shape: raise ValueError(f"shape {x.shape} into a {self.shape} tensor")
-      x = x.astype(self.numpy_type, copy=False).reshape(self.stored[:-2] + (-1, self.shape[-1]))
-      pad = [(0, 0)] * (x.ndim - 2) + [(0, self.stored[-2] - x.shape[-2]), (0, self.stored[-1] - x.shape[-1])]
-      x = self.layout.tilize(np.pad(x, pad))
-    self.device.synchronize()
-    if self.host:
-      self.raw().reshape(-1).view(np.uint8)[:] = np.frombuffer(np.ascontiguousarray(x), np.uint8)
-      return self
+    """Upload any array with the right number of bytes."""
     data = memoryview(np.ascontiguousarray(x)).cast("B")
     if len(data) != self.nbytes: raise ValueError(f"{len(data)} bytes into a {self.nbytes}-byte buffer")
-    self.device.copyin(self.addr, data)
+    self.device.synchronize()
+    if self.host: self.numpy().reshape(-1).view(np.uint8)[:] = np.frombuffer(data, np.uint8)
+    else: self.device.copyin(self.addr, data)
     return self
 
-  def __repr__(self):
-    lay = f", {self.layout}" if self.layout is not None else (", host" if self.host else ", raw")
-    return f"Buffer({self.shape}, {self.dtype}{lay})"
-
-  @property
-  def tiled(self) -> bool: return self.layout is not None
+  def __repr__(self): return f"Buffer({self.shape}, {self.dtype}{', host' if self.host else ''})"
 
 # ---- Device ----
 
@@ -293,7 +239,6 @@ def copy_packets(copies: Sequence[tuple[int, int, int]]) -> bytes:
 class Device:
   """An open card. Device(i) opens card i once per process and returns the same object after that (buffers made with
   device=i use it too)."""
-  kernel_data_base = fw.KERNEL_DATA_BASE   # past the control window the firmware zeroes after each kernel
   _open: dict[int, Device] = {}
 
   def __new__(cls, index: int = 0):
@@ -304,11 +249,8 @@ class Device:
     return d
 
   def _init(self, index: int):
-    self.index, self.rank, self.num_devices = index, 0, 1
-    self.link: Any = None   # set by bh.connect
+    self.index = index
     self.card, self.closed = open_card(index), False
-    self._counters = None   # tinybh.counters.HwCounters, set up on the first profile=True launch
-    self._loaded: dict[Program, Loaded] = {}
     self._kernels: dict[bytes, int] = {}   # packed kernel -> its address in the CP's L1
     self._kernels_top = fw.CP_KERNELS
     self._pinned: set[Pinned] = set()
@@ -316,7 +258,7 @@ class Device:
     try:
       self.cols = (self.card.telemetry(TAG_ENABLED_TENSIX_COL) & 0x3FFF).bit_count()
       if self.cols not in (12, 14): raise RuntimeError(f"unsupported {self.card.name}: {self.cols} Tensix columns")
-      self.dram_banks = 7 if self.card.name == "p100a" else 8
+      if self.card.name == "p100a": raise RuntimeError("p100a (7 DRAM banks) is not supported")
       right = 2 + self.cols
       self.dma_core, self.cp_core, self.grid = (right, 11), (right, 10), ((1, 2), (right, 11))
       self.worker_rects = (((1, 2), (right - 1, 11)), ((right, 2), (right, 9)))   # host multicasts pass over cols 8-9
@@ -328,13 +270,12 @@ class Device:
       self.stage_off = 64 << 20
       self.host = self.card.alloc_host(self.stage_off + 2 * STAGE + (32 << 20))
       self.heap, self.dram_top = mmap.PAGESIZE, 0
-      self.bank_top = [DRAM_BANK_SIZE] * self.dram_banks
-      self.profile_ts = self.alloc_host(16, align=16)   # CP wall clock before/after the last EXEC_PROFILE launch
+      self.bank_top = [DRAM_BANK_SIZE] * DRAM_BANKS
       self._staged = [Event(), Event()]                 # the last copy through each staging slot
-      self.dma = self._boot(self.dma_core, fw.dma_images(self.dram_banks), fw.DMA_BRISC_BASE, fw.DMA_READY,
-                            Queue(self, self.dma_core, fw.DMA_RING, fw.DMA_WPTR, fw.DMA_DEPTH, 0, 2 << 20))
-      self.cp = self._boot(self.cp_core, (fw.cp_image(self.dram_banks),), fw.CP_BRISC_BASE, fw.CP_READY,
-                           Queue(self, self.cp_core, fw.CP_RING, fw.CP_WPTR, fw.CP_DEPTH, 16, 2 << 20))
+      self.dma = self._boot(self.dma_core, fw.dma_images(DRAM_BANKS), fw.DMA_BRISC_BASE,
+                            Queue(self, self.dma_core, fw.DMA_RING, fw.QUEUE_DEPTH, 0, 2 << 20))
+      self.cp = self._boot(self.cp_core, (fw.cp_image(DRAM_BANKS),), fw.CP_BRISC_BASE,
+                           Queue(self, self.cp_core, fw.CP_RING, fw.QUEUE_DEPTH, 16, 2 << 20))
       self._boot_workers()
     except BaseException:
       self.close()
@@ -343,14 +284,9 @@ class Device:
 
   # ---- Kernels ----
 
-  def load(self, program: Program) -> Loaded:
-    if (ld := self._loaded.get(program)) is None:
-      addr, nbytes = self.load_code(program.images, ctrl_bytes=program.layout.ctrl_bytes)
-      ld = self._loaded[program] = Loaded(program, addr, nbytes, self.launch_grid(program.kernel.grid))
-    return ld
-
   def load_code(self, images: dict[str, bytes], *, ctrl_bytes: int = 0) -> tuple[int, int]:
-    blob = fw.pack_kernel(images, ctrl_bytes=ctrl_bytes)
+    """Pack a kernel (pack_kernel) into the CP's kernel cache, once; returns its address and size there."""
+    blob = pack_kernel(images, ctrl_bytes)
     if (addr := self._kernels.get(blob)) is None:
       addr = self._kernels_top
       if addr + len(blob) > fw.L1_SIZE:
@@ -380,13 +316,8 @@ class Device:
     gx, gy, n = grid
     return [(x + (3 if x >= 7 else 1), y + 2) for x in range(gx) for y in range(gy)][:n]
 
-  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid, *, flags: int = 0) -> Event:
-    pkts = exec_packet(kern_addr, kern_bytes, grid, self.cp.stage(args) if args else 0, len(args), flags)
-    if flags & fw.EXEC_PROFILE:
-      ts = self.host.noc_addr + self.profile_ts
-      pkts = (packet(fw.PKT_TIMESTAMP, 0, ts & 0xFFFFFFFF, ts >> 32) + pkts +
-              packet(fw.PKT_TIMESTAMP, 0, (ts + 8) & 0xFFFFFFFF, (ts + 8) >> 32))
-    return self.cp.run(pkts)
+  def _launch_exec(self, kern_addr: int, kern_bytes: int, args: bytes, grid: Grid) -> Event:
+    return self.cp.run(exec_packet(kern_addr, kern_bytes, grid, self.cp.stage(args) if args else 0, len(args)))
 
   # ---- Timelines ----
 
@@ -458,8 +389,8 @@ class Device:
 
   # ---- Memory ----
 
-  def alloc_dram(self, size: int, page: int = DRAM_PAGE_MAX, *, bank: int | None = None) -> int:
-    banks = self.dram_banks
+  def alloc_dram(self, size: int, page: int = DRAM_PAGE, *, bank: int | None = None) -> int:
+    banks = DRAM_BANKS
     if size < 0: raise MemoryError(f"can't allocate {size} bytes of DRAM")
     if bank is not None:
       if not 0 <= bank < banks: raise ValueError(f"invalid DRAM bank {bank} (have {banks})")
@@ -467,13 +398,13 @@ class Device:
       if offset < self.dram_top // banks:
         raise MemoryError(f"can't allocate {size} bytes on DRAM bank {bank}: collided with interleaved region")
       self.bank_top[bank] = offset
-      return dram_bank(bank, offset, banks)
+      return dram_bank(bank, offset)
     offset = round_up(self.dram_top, banks * page)
-    end = round_up(offset + round_up(size, banks * page), banks * DRAM_PAGE_MAX)
+    end = round_up(offset + round_up(size, banks * page), banks * DRAM_PAGE)
     if end > banks * DRAM_BANK_SIZE or end // banks > min(self.bank_top):
       raise MemoryError(f"can't allocate {size} bytes of interleaved DRAM")
     self.dram_top = end
-    return dram(offset, page, banks)
+    return dram(offset, page)
 
   def alloc_host(self, size: int, align: int = 64) -> int:
     offset = round_up(self.heap, align)
@@ -486,9 +417,6 @@ class Device:
   def close(self):
     if self.closed: return
     if Device._open.get(self.index) is self: del Device._open[self.index]
-    if self.link is not None:
-      try: self.link.close()
-      except Exception: pass
     self.closed = True
     try:
       if hasattr(self, "grid"): self._reset(self.grid)
@@ -500,27 +428,21 @@ class Device:
   def _reset(self, rect: Core | CoreRect):
     self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL | 0x180BF)
 
-  def _boot(self, core: Core, images: Sequence[bytes], base: int, ready: int, q: Queue) -> Queue:
+  def _boot(self, core: Core, images: Sequence[bytes], base: int, q: Queue) -> Queue:
     # the DMA core runs BRISC and NCRISC images back to back from `base`; the CP runs one BRISC image
-    self.card.write(core, fw.CP_STATE, bytes(fw.CP_STATE_SIZE))   # doorbell and ready flags (same offsets on both)
+    self.card.write(core, fw.QUEUE_STATE, bytes(fw.QUEUE_STATE_SIZE))   # doorbell and ready flag
     self.card.write(core, base, images[0])
     if len(images) > 1: self.card.write(core, fw.DMA_NCRISC_BASE, images[1])
-    self.card.write32(core, 0, isa.jal(imm=base))
+    self.card.write32(core, 0, jal(base))
     self.card.write32(core, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
-    while q.window[ready // 4] != 1:
+    while q.window[fw.QUEUE_READY // 4] != 1:
       if time.monotonic() > deadline: raise TimeoutError(f"core {core} failed to boot")
     return q
 
   def _boot_workers(self):
-    header = bytearray(fw.WORKER_FW_BASE)
-    struct.pack_into("<I", header, 0, isa.jal(imm=fw.WORKER_FW_BASE))
-    struct.pack_into(f"<{len(fw.DRAM_PORT_COORDS)}H", header, fw.DRAM_PORTS, *fw.DRAM_PORT_COORDS)
-    payload = bytes(header) + fw.worker_image(self.cols, self.dram_banks)
-    for rect in self.worker_rects:
-      self.card.write(rect, 0, payload)
-      # Zero hot GP_L1 control region (4 KiB of CBs + sflags) once at boot; worker firmware zeroes each kernel's ctrl_bytes on return.
-      self.card.write(rect, fw.CTRL_BASE, bytes(fw.CTRL_MAX))
+    payload = struct.pack("<I", jal(fw.WORKER_FW_BASE)).ljust(fw.WORKER_FW_BASE, b"\0") + fw.worker_image(self.cols, DRAM_BANKS)
+    for rect in self.worker_rects: self.card.write(rect, 0, payload)
     for rect in self.worker_rects: self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
     for core in self.workers:
@@ -528,77 +450,27 @@ class Device:
         if time.monotonic() > deadline: raise TimeoutError(f"worker {core} failed to boot")
 
 
+def jal(target: int) -> int:
+  """`jal zero, target` at address 0."""
+  return (target >> 20 & 1) << 31 | (target >> 1 & 0x3FF) << 21 | (target >> 11 & 1) << 20 | (target >> 12 & 0xFF) << 12 | 0x6F
+
 def _dev(device: Device | int) -> Device: return device if isinstance(device, Device) else Device(device)
 
-def empty(shape: int | Sequence[int], dtype: DType | str = dtypes.bf16, *, device: Device | int = 0,
-          bank: int | None = None, layout: Layout = DEFAULT_LAYOUT) -> Buffer:
-  """An uninitialized tensor on `device` (a Device or card index), stored in `layout` (T(8): 8x16 blocks)."""
-  return Buffer(_dev(device), (shape,) if isinstance(shape, int) else shape, dtype, bank=bank, layout=layout)
+def empty(shape: int | Sequence[int], dtype=np.uint8, *, device: Device | int = 0, host: bool = False, bank: int | None = None) -> Buffer:
+  """An uninitialized buffer on `device` (a Device or card index)."""
+  return Buffer(_dev(device), (shape,) if isinstance(shape, int) else shape, dtype, host, bank)
 
-def zeros(shape: int | Sequence[int], dtype: DType | str = dtypes.bf16, *, device: Device | int = 0,
-          bank: int | None = None, layout: Layout = DEFAULT_LAYOUT) -> Buffer:
-  return _zero(empty(shape, dtype, device=device, bank=bank, layout=layout))
-
-_NP_DTYPES = {"bool": dtypes.bool, "uint8": dtypes.u8, "int32": dtypes.i32, "uint32": dtypes.u32, "uint64": dtypes.u64,
-              "float16": dtypes.fp16, "float32": dtypes.fp32, "float64": dtypes.fp32}
-
-def array(x, dtype: DType | str | None = None, *, device: Device | int = 0, bank: int | None = None,
-          layout: Layout = DEFAULT_LAYOUT) -> Buffer:
-  """Upload a numpy array as a tensor: converted to `dtype` (default: from the array), padded and tilized into
-  `layout`. `.numpy()` gives the logical values back."""
-  x = np.asarray(x)
-  dt = dtypes.from_name(dtype) if dtype is not None else _NP_DTYPES.get(x.dtype.name)
-  if dt is None: raise TypeError(f"no runtime type for {x.dtype}; pass dtype=")
-  return empty(x.shape, dt, device=device, bank=bank, layout=layout).copy_from(x)
-
-def _zero(b: Buffer) -> Buffer:
+def zeros(shape: int | Sequence[int], dtype=np.uint8, *, device: Device | int = 0, host: bool = False, bank: int | None = None) -> Buffer:
+  b = empty(shape, dtype, device=device, host=host, bank=bank)
   if b.host:
-    b.raw().fill(0)
+    b.numpy().fill(0)
     return b
   chunk = bytes(min(b.nbytes, 16 << 20))
   for off in range(0, b.nbytes, len(chunk) or 1):
     b.device.copyin(b.addr + off, memoryview(chunk)[:min(len(chunk), b.nbytes - off)])
   return b
 
-# Raw (untiled) buffers: only for Inkling's pre-packed layouts and host staging tables. Not part of the API; these go
-# away once Inkling uploads logical tensors and host data is staged into DRAM by the graph.
-def raw_empty(shape: int | Sequence[int], dtype: DType | str, *, device: Device | int = 0, host: bool = False,
-              page: int = DRAM_PAGE_MAX, bank: int | None = None) -> Buffer:
-  return Buffer(_dev(device), (shape,) if isinstance(shape, int) else shape, dtype, host, page, bank=bank)
-def raw_zeros(shape: int | Sequence[int], dtype: DType | str, *, device: Device | int = 0, host: bool = False,
-              bank: int | None = None) -> Buffer:
-  return _zero(raw_empty(shape, dtype, device=device, host=host, bank=bank))
-def raw_array(x, dtype: DType | str | None = None, *, device: Device | int = 0, bank: int | None = None) -> Buffer:
+def array(x, *, device: Device | int = 0, bank: int | None = None) -> Buffer:
+  """Upload a numpy array."""
   x = np.asarray(x)
-  dt = dtypes.from_name(dtype) if dtype is not None else _NP_DTYPES.get(x.dtype.name)
-  if dt is None: raise TypeError(f"no runtime type for {x.dtype}; pass dtype=")
-  return raw_empty(x.shape, dt, device=device, bank=bank).copy_from(x)
-
-class Loaded:
-  """A Program loaded on one device: where its code lives in the CP's L1 and the grid it launches on by default."""
-  __slots__ = ("program", "name", "prog_addr", "prog_bytes", "grid", "args_bytes", "uses_remote_device")
-  def __init__(self, program: Program, prog_addr: int, prog_bytes: int, grid: Grid):
-    self.program, self.name = program, program.name
-    self.prog_addr, self.prog_bytes, self.grid = prog_addr, prog_bytes, grid
-    self.args_bytes, self.uses_remote_device = program.args_bytes, program.uses_remote_device
-  def __repr__(self) -> str: return f"<Loaded {self.name} {self.prog_bytes} B @ {self.prog_addr:#x}>"
-
-def launch(program: Program, bound: dict[str, Any], *, dev: Device | None = None, tag: str | None = None,
-           profile: bool | str = False) -> Event:
-  bufdevs = {v.device for v in bound.values() if isinstance(v, Buffer)}
-  if (target := dev) is None:
-    if len(bufdevs) != 1:
-      raise ValueError(f"{program.name}(): can't tell which device to run on ({len(bufdevs)} devices in the Buffer args); pass dev=")
-    target = next(iter(bufdevs))
-  if bufdevs - {target}: raise ValueError(f"{program.name}(): Buffer args belong to another Device")
-  ld = target.load(program)
-  g, block = ld.grid, program.pack(bound)
-  if (cap := ACTIVE_GRAPH.get()) is not None:
-    if profile: raise ValueError(f"{program.name}(): profile=True is eager only, not inside a @graph")
-    cap.record(target, ld, bound, block, g, tag)
-    return Event()
-  flags = fw.EXEC_SYNC_ETH if ld.uses_remote_device else 0
-  if not profile: return target._launch_exec(ld.prog_addr, ld.prog_bytes, block, g, flags=flags)
-  from .counters import profile_launch
-  return profile_launch(target, target.grid_workers(g), tag or ld.name, lambda: target._launch_exec(
-    ld.prog_addr, ld.prog_bytes, block, g, flags=flags | fw.EXEC_PROFILE), None, full=profile == "full")
+  return empty(x.shape, x.dtype, device=device, bank=bank).copy_from(x)

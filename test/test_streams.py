@@ -36,7 +36,7 @@ class TestStreams(unittest.TestCase):
     total = n_chunks // per_slot
     nbytes = n_chunks * chunk
     src_np = np.random.default_rng(n_chunks + chunk).integers(0, 1 << 32, nbytes // 4, dtype=np.uint32)
-    src, dst = bh.device.raw_array(src_np, device=self.dev), bh.device.raw_zeros((nbytes // 4,), "u32", device=self.dev)
+    src, dst = bh.array(src_np, device=self.dev), bh.zeros((nbytes // 4,), np.uint32, device=self.dev)
     slot = chunk * per_slot
     common = dict(cb=CB, slot_bytes=slot, depth=3, counter=COUNTER, chunk=chunk, per_slot=per_slot, total=total,
                   cores=self.cores)
@@ -89,7 +89,7 @@ class TestStreams(unittest.TestCase):
     total = n // per
     src_bytes, dst_bytes = n * rd_pitch, n * wr_pitch
     src_np = np.random.default_rng(n).integers(0, 1 << 32, src_bytes // 4, dtype=np.uint32)
-    src, dst = bh.device.raw_array(src_np, device=self.dev), bh.device.raw_zeros((dst_bytes // 4,), "u32", device=self.dev)
+    src, dst = bh.array(src_np, device=self.dev), bh.zeros((dst_bytes // 4,), np.uint32, device=self.dev)
     common = dict(cb=CB, slot_bytes=chunk * per, depth=3, counter=COUNTER, chunk=chunk, per_slot=per, total=total,
                   cores=self.cores)
     imgs = streams.images([streams.Stream(write=False, arg=0, walk=rd_walk, **common),
@@ -119,7 +119,7 @@ class TestStreams(unittest.TestCase):
       for first in (0, 1, 2, 3, 5):
         n = 4
         data = np.random.default_rng(face + first).integers(0, 256, (first + n) * face, dtype=np.uint8)
-        src = bh.device.raw_array(data, device=self.dev)
+        src = bh.array(data, device=self.dev)
         slot = face + 48
         c = dict(cb=CB, slot_bytes=slot, depth=n, counter=COUNTER, chunk=face, per_slot=1, total=n, cores=1)
         imgs = streams.images([streams.Stream(write=False, arg=0, off=first * face, walk=((0, face),), **c),
@@ -142,8 +142,8 @@ class TestStreams(unittest.TestCase):
     g = self.dev.launch_grid((gx, gy))
     lines, members = (gy, gx) if axis == 0 else (gx, gy)
     a = np.random.default_rng(gx * 7 + gy + axis).integers(0, 1 << 32, lines * k_slabs * slab // 4, dtype=np.uint32)
-    src = bh.device.raw_array(a, device=self.dev)
-    out = bh.device.raw_zeros((gx * gy * k_slabs * slab // 4,), "u32", device=self.dev)
+    src = bh.array(a, device=self.dev)
+    out = bh.zeros((gx * gy * k_slabs * slab // 4,), np.uint32, device=self.dev)
     line_bytes = k_slabs * slab
     common = dict(cb=CB, slot_bytes=slab, depth=depth, counter=COUNTER, chunk=slab, per_slot=1, total=k_slabs)
     rd = streams.Stream(write=False, arg=0, walk=((0, slab),), members=members, axis=axis, mstate=COUNTER + 0x100,
@@ -178,7 +178,7 @@ class TestStreams(unittest.TestCase):
 
   def test_errors(self):
     from dataclasses import replace
-    src = bh.device.raw_zeros(4096, "u8", device=self.dev)
+    src = bh.zeros(4096, np.uint8, device=self.dev)
     g = self.dev.launch_grid((1,))
     rd = streams.Stream(False, 0, CB, 64, 2, COUNTER, 64, 1, 1)
     # Include an inactive descriptor so the error index differs from the local stream number.
@@ -195,18 +195,15 @@ class TestStreams(unittest.TestCase):
     # Six depth-4 readers on either engine may use all their CB space.
     # Descriptor seven fails in setup even with nobody running the CB peer.
     data = np.arange(64, dtype=np.uint8)
-    payload = bh.device.raw_array(data, device=self.dev)
+    payload = bh.array(data, device=self.dev)
     for role in (0, 1):
       group = [replace(rd, depth=4, cb=CB + k*768, counter=COUNTER + k*64, other=bool(role)) for k in range(6)]
       self.assertEqual(self._execute(streams.images(group), [payload.addr], g, 384), [0])
       for r in group:
         self.assertEqual(self.dev.card.read(self.dev.grid_workers(g)[0], r.cb, 64), data.tobytes())
-      from bench.stream_tiles import peer
-      oversized = streams.images([*group, group[0]])
-      oversized["trisc0"] = peer(1, 1, 4, False, 64)
-      self.assertEqual(self._execute(oversized, [payload.addr], g, 384),
+      self.assertEqual(self._execute(streams.images([*group, group[0]]), [payload.addr], g, 384),
                        [(role+1) << 24 | 6 << 16 | 2])
-    for raw, code in [(0, 5), (bh.device.dram(0, page=192), 4)]:
+    for raw, code in [(0, 5), (1 << 63 | 2 << 48, 4)]:   # not a DRAM address; 192-byte (non-power-of-two) pages
       self.assertEqual(self._execute(streams.images([rd]), [raw], g), [1 << 24 | code])
     # A contiguous writer also has to return when the producer is absent.
     wr = replace(rd, write=True, walk=((0, 64),))
@@ -215,11 +212,11 @@ class TestStreams(unittest.TestCase):
   def test_stale_fifo_fallback(self):
     from pathlib import Path
     fixture = Path(__file__).with_name("stream_fifo_fixture.c").resolve()
-    code = fw.compile([fixture, "noc.c"], 0, fw.CODE_SLOT_BYTES, ("-flto", "-DBANKS=8"))
+    code = fw.compile([fixture, "noc.c"], 0, fw.CODE_SLOT_BYTES, ("-flto", "-mcmodel=medany"))   # PC-relative: runs from either code slot
     grid = self.dev.launch_grid((1,))
     core, = self.dev.grid_workers(grid)
     data = np.arange(256, dtype=np.uint8)
-    src = bh.device.raw_array(data, device=self.dev)
+    src = bh.array(data, device=self.dev)
     rd = streams.Stream(False, 0, CB, 64, 4, COUNTER, 64, 1, 4, walk=((0, 64),))
     args = struct.pack("<Q", src.addr) + streams.table([rd])
     addr, size = self.dev.load_code({"brisc": code}, ctrl_bytes=128)
@@ -236,7 +233,7 @@ class TestStreams(unittest.TestCase):
     grid = self.dev.launch_grid((5,))
     for n in (3, 39):
       chunk, depth = 576, 4
-      dst = bh.device.raw_zeros((n, chunk // 4), "u32", device=self.dev)
+      dst = bh.zeros((n, chunk // 4), np.uint32, device=self.dev)
       wr = streams.Stream(True, 0, CB, chunk, depth, COUNTER, chunk, 1, n, grid[2], walk=((0, chunk),))
       imgs = streams.images([wr])
       imgs["trisc2"] = peer(n, grid[2], depth, True, chunk)
@@ -257,7 +254,7 @@ class TestStreams(unittest.TestCase):
       for other in (False, True):
         for n in range(253, 258):
           data = rng.integers(0, 256, n * size, dtype=np.uint8)
-          src = bh.device.raw_array(data, device=self.dev)
+          src = bh.array(data, device=self.dev)
           rd = streams.Stream(False, 0, CB, slot, depth, COUNTER, size, 1, n, walk=((0, size),), other=other)
           imgs = streams.images([rd])
           imgs["trisc0"] = peer(n, 1, depth, False, slot, 64)
@@ -276,14 +273,14 @@ class TestStreams(unittest.TestCase):
   def test_mixed_streams(self):
     from dataclasses import replace
     data = np.random.default_rng(131).integers(0, 256, 8192, dtype=np.uint8)
-    src = bh.device.raw_array(data, device=self.dev)
+    src = bh.array(data, device=self.dev)
     desc = []
     for i, depth in enumerate((2, 4)):
       r = streams.Stream(False, 0, CB + 4096 * i, 64, depth, COUNTER + 64 * i, 64, 1, 64,
                          off=4096 * i, walk=((0, 64),))
       desc.extend([r, replace(r, write=True, arg=1)])
     for same_engine in (False, True):
-      dst = bh.device.raw_zeros(data.size, "u8", device=self.dev)
+      dst = bh.zeros(data.size, np.uint8, device=self.dev)
       imgs = streams.images([replace(s, other=s.write and same_engine) for s in desc])
       self.assertEqual(self._execute(imgs, [src.addr, dst.addr], self.dev.launch_grid((1,)), 128), [0])
       np.testing.assert_array_equal(dst.numpy(), data)
@@ -292,10 +289,10 @@ class TestStreams(unittest.TestCase):
     from dataclasses import replace
     n, per = 7, 301
     data = np.random.default_rng(256).integers(0, 256, (n * per, 128), dtype=np.uint8)
-    src = bh.device.raw_array(data, device=self.dev)
+    src = bh.array(data, device=self.dev)
     rd = streams.Stream(False, 0, CB, per * 64, 4, COUNTER, 64, per, n, walk=((0, 128),), other=True)
     for fifo in (True, False):
-      dst = bh.device.raw_zeros(data.shape, "u8", device=self.dev)
+      dst = bh.zeros(data.shape, np.uint8, device=self.dev)
       wr = replace(rd, write=True, arg=1)
       self.assertEqual(self._execute(streams.images([rd, wr], fifo=fifo), [src.addr, dst.addr], self.dev.launch_grid((1,))), [0])
       expected = np.zeros_like(data)
@@ -308,13 +305,13 @@ class TestStreams(unittest.TestCase):
     grid = self.dev.launch_grid((1,))
     n, per, chunk = 19, 31, 64
     src_data = np.random.default_rng(257).integers(0, 256, (n*per*2, chunk), dtype=np.uint8)
-    src = bh.device.raw_array(src_data, device=self.dev)
+    src = bh.array(src_data, device=self.dev)
     for pitch, first in ((128, 64), (-128, (2*n*per-1)*chunk), (0, 4032)):
       rd = streams.Stream(False, 0, CB, per*chunk, 4, COUNTER, chunk, per, n, off=first, walk=((0, pitch),))
       wr = streams.Stream(True, 1, CB, per*chunk, 4, COUNTER, per*chunk, 1, n, walk=((0, per*chunk),))
       expected = src_data[first//chunk + np.arange(n*per)*(pitch//chunk)]
       for fifo in (False, True):
-        dst = bh.device.raw_zeros((n*per, chunk), "u8", device=self.dev)
+        dst = bh.zeros((n*per, chunk), np.uint8, device=self.dev)
         self.assertEqual(self._execute(streams.images([rd, wr], fifo=fifo), [src.addr, dst.addr], grid), [0])
         np.testing.assert_array_equal(dst.numpy(), expected)
 
@@ -324,13 +321,13 @@ class TestStreams(unittest.TestCase):
     n, per, members = 73, 259, 4
     slot = per * 64
     data = np.random.default_rng(259).integers(0, 256, (n * per, 128), dtype=np.uint8)
-    src = bh.device.raw_array(data, device=self.dev)
+    src = bh.array(data, device=self.dev)
     grid = self.dev.launch_grid((1, members))
     rd = streams.Stream(False, 0, CB, slot, 4, COUNTER, 64, per, n, walk=((0, 128),), other=True,
                         members=members, axis=1, mstate=COUNTER + 256)
     wr = streams.Stream(True, 1, CB, slot, 4, COUNTER, slot, 1, n, walk=((0, slot),), other=True, ystride=n * slot)
     for fifo in (True, False):
-      dst = bh.device.raw_zeros((members, n * per, 64), "u8", device=self.dev)
+      dst = bh.zeros((members, n * per, 64), np.uint8, device=self.dev)
       self.assertEqual(self._execute(streams.images([rd, wr], fifo=fifo), [src.addr, dst.addr], grid, 512), [0] * members)
       for got in dst.numpy(): np.testing.assert_array_equal(got, data[:, :64])
 
@@ -340,8 +337,8 @@ class TestStreams(unittest.TestCase):
     grid = self.dev.launch_grid((gx, gy))
     n, size, depth = int(rng.integers(33, 81)), int(rng.choice([64, 576, 2048])), int(rng.integers(1, 5))
     rows, cols = [rng.integers(0, 256, (groups, n, size), dtype=np.uint8) for groups in (gy, gx)]
-    inputs = [bh.device.raw_array(x, device=self.dev) for x in (rows, cols)]
-    outputs = [bh.device.raw_zeros((gy, gx, n, size), "u8", device=self.dev) for _ in inputs]
+    inputs = [bh.array(x, device=self.dev) for x in (rows, cols)]
+    outputs = [bh.zeros((gy, gx, n, size), np.uint8, device=self.dev) for _ in inputs]
     desc = []
     for axis, members in enumerate((gx, gy)):
       rd = streams.Stream(False, axis, CB + axis*depth*size, size, depth, COUNTER + axis*64, size, 1, n,
@@ -381,13 +378,13 @@ class TestStreams(unittest.TestCase):
         walk = tuple((d, stride * chunk // order.itemsize) for d, stride in zip(order.shape[::-1], order.strides[::-1]))
         data = rng.integers(0, 256, (n, chunk), dtype=np.uint8)
         bank = int(rng.integers(8)) if iteration % 3 == 0 else None
-        src = bh.device.raw_array(data, device=self.dev, bank=bank)
+        src = bh.array(data, device=self.dev, bank=bank)
         rd = streams.Stream(False, 0, CB, per * chunk, depth, COUNTER, chunk, per, n // per, cores,
                             off=int(order.flat[0]) * chunk, walk=walk, other=bool(iteration & 1))
         pairs = int(rng.integers(1, min(3, (fw.L1_SIZE - CB)//(depth*per*chunk)) + 1))
         outputs, desc = [], []
         for k in range(pairs):
-          outputs.append(bh.device.raw_zeros(data.shape, "u8", device=self.dev, bank=bank))
+          outputs.append(bh.zeros(data.shape, np.uint8, device=self.dev, bank=bank))
           r = replace(rd, cb=CB + k*depth*per*chunk, counter=COUNTER + k*64, other=bool(rng.integers(2)))
           desc += [r, replace(r, write=True, arg=k+1, off=0, walk=((0, chunk),), other=bool(rng.integers(2)))]
         self.assertEqual(self._execute(streams.images(desc, fifo=bool(iteration & 2)), [src.addr, *(b.addr for b in outputs)],

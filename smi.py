@@ -2,7 +2,7 @@
 import argparse, csv, glob, os, re, select, shutil, signal, sys, termios, time, tty, types
 from collections import deque
 
-# Load tinybh's stdlib-only PCI layer without running tinybh/__init__ (numpy, compiler), so this runs with bare python3.
+# Load tinybh's stdlib-only PCI layer without running tinybh/__init__ (numpy), so this runs with bare python3.
 _pkg = types.ModuleType("tinybh")
 _pkg.__path__ = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "tinybh")]
 sys.modules["tinybh"] = _pkg

@@ -6,12 +6,11 @@ slot includes space for every read phase. Times include launch overhead.
 import argparse
 import struct
 import time
+from pathlib import Path
 
+import numpy as np
 import tinybh as bh
 from tinybh import fw, streams
-from tinybh.compiler import isa
-from tinybh.compiler.rv import RvAsm
-from tinybh.device import raw_zeros
 
 PROFILE = fw.L1_SIZE - 4096
 CB, COUNTER = fw.KERNEL_DATA_BASE, fw.CTRL_BASE
@@ -19,76 +18,26 @@ SIZES = (144, 272, 512, 576, 1024, 1088, 2048, 4096)
 
 
 def peer(total, cores, depth, write, slot_bytes, sample_offset=0, count_streams=1, cb=CB, counter=COUNTER):
-  """TRISC0 sums one payload word per slot. TRISC2 stamps each slot before publishing it."""
-  a = RvAsm()
-  count, limit, observed, index, base = range(10, 15)
-  quotient, remainder = divmod(total, cores)
-  a.lw_abs(index, fw.CORE_ID)
-  a.li(count, remainder)
-  a.emit(isa.sltu(rd=limit, rs1=index, rs2=count))
-  a.li(count, quotient)
-  a.emit(isa.add(rd=limit, rs1=limit, rs2=count))
-  a.li(count, 0)
-  a.li(base, counter)
-  a.branch(isa.beq, count, limit, "end")
-  ptr, end, stride, checksum = range(15, 19)
-  a.li(ptr, cb)
-  a.li(end, cb + depth * slot_bytes)
-  a.li(stride, slot_bytes)
-  a.li(checksum, 0)
-  a.label("slot")
-  for k in range(count_streams):
-    a.label(f"wait{k}")
-    a.emit(isa.fence())
-    a.emit(isa.lw(rd=observed, rs1=base, imm=64*k + (32 if write else 0)))
-    if write: a.emit(isa.addi(rd=observed, rs1=observed, imm=depth))
-    a.branch(isa.bgeu, count, observed, f"wait{k}")
-    addr = ptr
-    if k:
-      addr = 19
-      a.li(addr, k * depth * slot_bytes)
-      a.emit(isa.add(rd=addr, rs1=addr, rs2=ptr))
-    a.emit(isa.addi(rd=20, rs1=count, imm=1))
-    if write:
-      a.emit(isa.sw(rs1=addr, rs2=20, imm=0))
-      a.emit(isa.fence())
-    else:
-      a.emit(isa.lw(rd=observed, rs1=addr, imm=sample_offset))
-      a.emit(isa.add(rd=checksum, rs1=checksum, rs2=observed))
-    a.emit(isa.sw(rs1=base, rs2=20, imm=64*k + (0 if write else 32)))
-  a.emit(isa.addi(rd=count, rs1=count, imm=1))
-  a.emit(isa.add(rd=ptr, rs1=ptr, rs2=stride))
-  a.branch(isa.bne, ptr, end, "publish")
-  a.li(ptr, cb)
-  a.label("publish")
-  a.branch(isa.bltu, count, limit, "slot")
-  if not write: a.sw_abs(PROFILE + 8, checksum)
-  a.emit(isa.fence())
-  a.label("end")
-  return a.finish()
+  """TRISC0 sums one payload word per slot. TRISC2 stamps each slot before publishing it (bench/stream_peer.c)."""
+  defs = dict(TOTAL=total, CORES=cores, DEPTH=depth, WRITE=int(write), SLOT=slot_bytes, SAMPLE=sample_offset,
+              NSTREAMS=count_streams, CB=cb, COUNTER=counter, PROFILE=PROFILE)
+  return fw.compile([Path(__file__).with_name("stream_peer.c").resolve()], 0, fw.CODE_SLOT_BYTES,
+                    ("-flto", *(f"-D{k}={v}u" for k, v in defs.items())))
 
 
 def profiled_stub(role, tbl):
-  # PC-relative table after the return stub. KAPI preserves t3 and t4.
-  a = RvAsm()
-  a.emit(isa.addi(rd=11, rs1=10, imm=0))
-  a.emit(10 << 7 | 0x17)  # auipc a0, 0
-  a.emit(isa.addi(rd=10, rs1=10, imm=0))
-  a.li(12, role)
-  def csr(rd, address): return address << 20 | 2 << 12 | rd << 7 | 0x73  # csrrs rd, csr, zero
-  a.emit(csr(28, 0xc00))
-  a.emit(csr(29, 0xc02))
-  a.emit(isa.jalr(rd=1, rs1=0, imm=fw.KAPI_STREAMS))
-  a.emit(csr(10, 0xc00))
-  a.emit(csr(11, 0xc02))
-  a.emit(isa.sub(rd=10, rs1=10, rs2=28))
-  a.emit(isa.sub(rd=11, rs1=11, rs2=29))
-  a.sw_abs(PROFILE, 10)
-  a.sw_abs(PROFILE + 4, 11)
-  a.emit(isa.fence())
-  code = bytearray(a.finish() + fw.RET_STUB)
-  struct.pack_into("<I", code, 8, isa.addi(rd=10, rs1=10, imm=len(code)-4))
-  return bytes(code) + tbl
+  """streams.stub with the cycles and retired instructions of the KAPI_STREAMS call stored at PROFILE, PROFILE + 4.
+  s0 / s1 hold the counters across the call (callee-saved); the table follows the return stub, PC-relative."""
+  A0, A1, A2, S0, S1, T0, RA = 10, 11, 12, 8, 9, 5, 1
+  i = streams._i
+  def csr(rd, c): return i(c, 0, rd, 2, 0x73)   # csrrs rd, c, zero
+  def sub(rd, rs1, rs2): return 0x20 << 25 | rs2 << 20 | rs1 << 15 | rd << 7 | 0x33
+  def sw(rs2, rs1, imm): return (imm >> 5) << 25 | rs2 << 20 | rs1 << 15 | 2 << 12 | (imm & 31) << 7 | 0x23
+  code = [i(0, A0, A1, 0, 0x13), A0 << 7 | 0x17, 0, i(role, 0, A2, 0, 0x13), csr(S0, 0xC00), csr(S1, 0xC02),
+          i(fw.KAPI_STREAMS, 0, RA, 0, 0x67), csr(A0, 0xC00), csr(A1, 0xC02), sub(A0, A0, S0), sub(A1, A1, S1),
+          PROFILE | T0 << 7 | 0x37, sw(A0, T0, 0), sw(A1, T0, 4), 0x0FF0000F]   # lui t0, PROFILE; sw; sw; fence
+  code[2] = i(4 * len(code) + len(fw.RET_STUB) - 4, A0, A0, 0, 0x13)   # addi a0, a0: the table, after the return stub
+  return struct.pack(f"<{len(code)}I", *code) + fw.RET_STUB + tbl
 
 
 def measure(dev, grid, buf, size, depth, write, fifo, reps, profile, nstreams=1, chunk=None, pitch=None):
@@ -128,15 +77,13 @@ def measure(dev, grid, buf, size, depth, write, fifo, reps, profile, nstreams=1,
 
 def multicast(dev, gx, gy, size, depth, total, fifo=True, reps=3, seed=1):
   """Two input CBs consumed in lockstep by TRISC0, and an independent TRISC2 output CB."""
-  import numpy as np
-  from tinybh.device import raw_array
   grid = dev.launch_grid((gx, gy))
   if size % 64: raise ValueError("multicast benchmark slabs must be 64-byte aligned")
   ring, line = size * depth, size * total
   rng = np.random.default_rng(seed)
   a, b = [rng.integers(0, 1 << 32, (n, total, size//4), dtype=np.uint32) for n in (gy, gx)]
-  inputs = [raw_array(x, device=dev) for x in (a, b)]
-  out = raw_zeros((gy, gx, total, size//4), "u32", device=dev)
+  inputs = [bh.array(x, device=dev) for x in (a, b)]
+  out = bh.zeros((gy, gx, total, size//4), np.uint32, device=dev)
   common = dict(slot_bytes=size, chunk=size, depth=depth, per_slot=1, total=total, walk=((0, size),))
   desc = [
     streams.Stream(False, 0, CB, counter=COUNTER, members=gx, ystride=line, mstate=COUNTER+256, **common),
@@ -201,7 +148,7 @@ def main():
   print("streams,cores,size,depth,Mslots/s,GB/s" + (",cycles/slot,insns/slot" if args.profile else ""), flush=True)
   for cores in args.cores or (1, dev.launch_grid(None)[2]):
     grid = dev.launch_grid((cores,))
-    buf = raw_zeros(((args.mib if cores > 1 else max(1, args.mib // 8)) << 20,), "u8", device=dev, bank=args.bank)
+    buf = bh.zeros(((args.mib if cores > 1 else max(1, args.mib // 8)) << 20,), np.uint8, device=dev, bank=args.bank)
     for size in sizes:
       for depth in args.depths:
         for n in args.streams:

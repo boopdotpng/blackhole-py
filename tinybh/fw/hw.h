@@ -1,17 +1,7 @@
 #pragma once
 
-#define ROLE_BRISC  0
-#define ROLE_NCRISC 1
-#define ROLE_TRISC0 2
-#define ROLE_TRISC1 3
-#define ROLE_TRISC2 4
-
 // ---- Worker L1 layout (0x0 holds `jal WORKER_FW_BASE`) ----
 #define L1_SIZE          0x180000
-// Multi-device routing info, written at boot (default single-card) and updated by tinybh.eth.Link.
-#define DEVICE_ID        0x04     // logical device rank (0..NUM_DEVICES-1)
-#define NUM_DEVICES      0x08     // total connected devices (1 for single-card)
-#define ETH_LINK_COUNT   0x0C     // active ERISC bridge channels to peer (0..4)
 // Core info, written once by BRISC at boot; read-only for kernels.
 #define CORE_X           0x10     // logical worker column
 #define CORE_Y           0x14     // logical worker row
@@ -20,7 +10,6 @@
 #define GRID_X           0x20     // logical worker columns
 #define GRID_Y           0x24     // logical worker rows
 #define NUM_WORKERS      0x28
-#define NUM_DRAM_BANKS   0x2C
 // Firmware handshakes
 #define NCRISC_GO        0x30     // BRISC -> NCRISC: dispatch slot address; NCRISC writes 0 when done
 #define WORK_READY       0x34     // BRISC sets 1 once resident boot completes
@@ -34,13 +23,10 @@
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_CTRL_BYTES  0xA0     // kernel control bytes to zero on return (<= CTRL_MAX)
-#define SLOT_PROFILE     0xA4     // 1: bracket this launch with the Tensix perf counters (EXEC_PROFILE)
-#define SLOT_BYTES       0xA8     // bytes the CP sends per slot
+#define SLOT_BYTES       0xA4     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
 #define COLUMN_DONE      0x1C0    // column leader's local arrival counter (ENGINE_ERR at 0x1C4, below)
-#define DRAM_PORTS       0x1C8    // 8 x 3 x u16 translated DRAM_PORT_COORDS[bank][port], written once at boot
-#define ETH_LINK_COORDS  0x1F8    // up to 4 x u16 logical (translated) coords of active ERISC bridge tiles, valid on both NoCs
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
@@ -49,19 +35,8 @@
 #define CODE_SLOT_BASE   0x4000
 #define CODE_SLOT_BYTES  0x2000   // 8 KiB: a kernel is its TRISC programs + a stream table (tinygrad kernels measure <= 3.8 KB)
 #define CTRL_BASE        0x8000   // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
-// Kernel API (fw/kernel_noc.c): a jump table at a fixed address under 2 KiB, so a kernel in either code slot calls an
-// entry with one `jalr ra, KAPI_x(zero)`. Standard calling convention. Append new entries; never reorder.
-#define KAPI_BASE        0x210
-#define KAPI_NOC_INIT    0x210    // (niu)
-#define KAPI_DMA         0x214    // (off, &ext_u64, l1, size, tid, write, niu); tid == 0: synchronous
-#define KAPI_DMA_WAIT    0x218    // (tid, writes, niu)
-#define KAPI_ATOMIC      0x21C    // (addr, coord, delta, niu)
-#define KAPI_MCAST       0x220    // (rect, src, dst, size, val, flag, include_self, niu)
-#define KAPI_PUT         0x224    // (src, dst, size, coord, niu)
-#define KAPI_ETH_SEND    0x228    // (op, coord_or_rect, dst, size, src, flag, val, niu)
-#define KAPI_L1_COPY     0x22C    // (dst, src, nbytes, count, stride)
-#define KAPI_L1_ZERO     0x230    // (dst, nbytes, count, stride)
-#define KAPI_STREAM_FILL 0x234    // (&ext_u64, off, l1, size_rows, state, rect, leader, members_slots_stride)
+// Kernel API: a jump at a fixed address under 2 KiB (worker.c), so a kernel in either code slot calls it with one
+// `jalr ra, KAPI_STREAMS(zero)`. Standard calling convention.
 #define KAPI_STREAMS     0x238    // (table, slot, role): run the stream table's reads (role 0, BRISC) or writes (1, NCRISC)
 // Stream engine (fw/streams.c). A table is STREAMS_HDR_WORDS words {flags, n_streams, 0, 0} then n_streams x
 // STREAM_WORDS words:
@@ -94,45 +69,42 @@
 #define CTRL_MAX         0x1000   // kernel control region (mcast stage, CBs, sflags) cap; zeroed after every kernel
 #define KERNEL_DATA_BASE 0x9000   // CTRL_BASE + CTRL_MAX: kernel CBs and buffers, to L1_SIZE
 
-// ---- Command Processor (CP) core L1 (single compute queue, core (right, 10)) ----
+// ---- Queue cores: the CP (compute queue, core (right, 10)) and the DMA core (copy queue, (right, 11)) ----
+// Each runs a ring of QUEUE_DEPTH entries {u64 NoC address, u32 bytes} of command buffers of 64-byte packets (noc.c queue_run).
+#define QUEUE_STATE      0x80     // host-zeroed state block before boot (0x80..0x17F)
+#define QUEUE_STATE_SIZE 0x100
+#define QUEUE_WPTR       0x80     // host doorbell: latest submitted ring entry
+#define QUEUE_RPTR       0x84     // latest retired ring entry
+#define QUEUE_READY      0xA0     // 1 once the queue runs
+#define QUEUE_DEPTH      64
+#define QUEUE_ENTRY_BYTES 32
+#define PKT_BYTES        64
+
+// HCQ2 packet opcodes (16 x u32). WAIT / SIGNAL / TIMESTAMP run on both queues.
+#define PKT_EXEC         1        // CP: p[2] kernel addr in CP L1, p[3] kernel bytes, p[4..5] args lo/hi,
+                                  // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes,
+                                  // p[8..9] the program's NoC address with EXEC_FETCH
+#define PKT_WAIT         3        // p[2..3] address, p[4..5] value: until the u64 there is >= the value (== with p[1] bit 0)
+#define PKT_SIGNAL       4        // p[2..3] address, p[4..5] value: store the u64 there
+#define PKT_TIMESTAMP    5        // p[2..3] address: store the u64 wall clock there
+#define PKT_COPY         7        // DMA queue: p[2..6] = dst lo/hi, src lo/hi, bytes
+#define EXEC_FETCH       (1u << 2) // PKT_EXEC flag: first read the program (kernel bytes) from NoC address p[8..9] into CP L1 at p[2]
+
 #define CP_WORK_DONE     0x40     // worker completion atomic-inc target
-#define CP_STATE         0x80     // host-initialized state block (0x80..0x17F)
-#define CP_STATE_SIZE    0x100
-#define CP_WPTR          0x80     // host doorbell: latest submitted IB sequence
-#define CP_RPTR          0x84     // CP retired IB sequence
-#define CP_READY         0xA0     // CP writes 1 once booted
-#define CP_ETH_COORD     0xA4     // logical coord of the primary ERISC bridge tile (0 = single-card)
-#define CP_ETH_BARRIER_DONE 0xB0  // incremented by primary ERISC1 when peer barrier arrives (16B-aligned atomic target)
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
 #define CP_SCRATCH       0x4000   // 128 B, 64B-aligned (signal read/write, timestamps)
 #define CP_GO_SRC        (0x4080 + (STEP_EPOCH & 63)) // epoch word, same 64B offset as STEP_EPOCH
 #define CP_DISPATCH_BUF  0x4100   // staged dispatch slot
-#define CP_RING          0x5000   // CP_DEPTH x CP_IB_BYTES indirect buffer ring
-#define CP_DEPTH         64
-#define CP_IB_BYTES      32
+#define CP_RING          0x5000   // the ring
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
 #define CP_KERNELS       0x18000  // kernel cache: every loaded kernel (header + code), written by the host, up to L1_SIZE
-#define CP_PKT_BYTES     64       // fixed 64-byte HCQ2 packet size
-
-// Minimal HCQ2 packet opcodes (64 bytes each, 16 x u32)
-#define PKT_NOP          0
-#define PKT_EXEC         1        // p[2] kernel addr in CP L1, p[3] kernel bytes, p[4..5] args lo/hi,
-                                  // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes,
-                                  // p[8..9] the program's NoC address with EXEC_FETCH
-#define PKT_WAIT         3
-#define PKT_SIGNAL       4
-#define PKT_TIMESTAMP    5
-#define PKT_COPY         7        // DMA queue only: p[2..6] = dst lo/hi, src lo/hi, bytes
-#define EXEC_SYNC_ETH    (1u << 0) // PKT_EXEC flag: synchronize peer CP over ERISC before launch
-#define EXEC_PROFILE     (1u << 1) // PKT_EXEC flag: workers start/stop their perf counters around this launch
-#define EXEC_FETCH       (1u << 2) // PKT_EXEC flag: first read the program (kernel bytes) from NoC address p[8..9] into CP L1 at p[2]
 
 // Kernel header (first 64 bytes of each kernel in CP_KERNELS)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
 
-// ---- DMA core L1 (COPY:0 queue, core (right, 11)): an HCQ2 ring like the CP's ----
+// ---- DMA core L1 ----
 #define DMA_BATCH        0x20000  // bytes per chunk
 #define DMA_SLOTS        4        // staging slots per engine
 #define DMA_NCRISC_SYNC  0x10     // NCRISC boot handshake (writes 2 when up)
@@ -140,17 +112,13 @@
 #define DMA_COPY_DONE    0x30     // NCRISC -> BRISC: copy sequence number finished
 #define DMA_PIPE_PROD    0x40     // DRAM-source copy: chunks BRISC has staged
 #define DMA_PIPE_CONS    0x50     // DRAM-source copy: chunks NCRISC has written out
-#define DMA_WPTR         0x80     // host doorbell: latest submitted command buffer
-#define DMA_RPTR         0x84     // latest retired command buffer
-#define DMA_READY        0xA0     // 1 once the queue runs
 #define DMA_COPY_DESC    0xB0     // the copy BRISC shares with NCRISC: dst, src, bytes
 #define DMA_SCRATCH      0x100    // 128 B (signal read/write, timestamps)
 #define DMA_BRISC_BASE   0x200
 #define DMA_BRISC_SIZE   0x3E00
 #define DMA_NCRISC_BASE  0x4000
 #define DMA_NCRISC_SIZE  0x4000
-#define DMA_RING         0x9000   // DMA_DEPTH x CP_IB_BYTES indirect buffer ring
-#define DMA_DEPTH        64
+#define DMA_RING         0x9000   // the ring
 #define DMA_CMDBUF_STAGE 0xA000   // DMA_CMDBUF_CHUNK bytes of packets
 #define DMA_CMDBUF_CHUNK 0x4000
 #define DMA_STAGING      0x10000  // 2 engines x DMA_SLOTS x DMA_BATCH
@@ -161,10 +129,6 @@
 #define STACK_TOP                0xFFB01FF0
 #define TRISC_STACK_TOP          0xFFB00FF0
 #define SOFT_RESET               0xFFB121B0
-// Tensix perf counter banks (RISCV_DEBUG_REG_PERF_CNT_*): control words of INSTRN_THREAD, TDMA_UNPACK, FPU, L1, TDMA_PACK.
-// A rising edge of bit 0 zeroes and starts a bank, of bit 1 stops it; every event of a bank counts at once.
-#define DEBUG_REGS               0xFFB12000
-#define PERF_CNT_CTRLS           {0x08, 0x14, 0x20, 0x38, 0xF8}  // offsets from DEBUG_REGS
 #define RESET_BRISC              (1u << 11)
 #define RESET_NCRISC             (1u << 18)
 #define RESET_ALL                0x47800
@@ -225,54 +189,9 @@
 #define CTRL_BRCST_SRC_INCLUDE (1u << 17) // a multicast also writes the sender's own tile
 #define CTRL_VC_STATIC      (1u << 7)
 
-// ---- Resident ERISC1 Packet-Bridge L1 layout ----
-// ERISC0 keeps the vendor base firmware. Everything stays inside [0x20000, 0x70000): 0x70000..0x7FFFF is
-// MEM_SYSENG_RESERVED (base firmware, BOOT_RESULTS at 0x7CC00). Every NoC atomic target is 16B-aligned (word 0 of
-// its 16B line), since our atomics never set NOC_AT_IND_32.
-#define ETH_CODE_BASE       0x20000
-#define ETH_CODE_SIZE       0x6000
-#define ETH_STACK_TOP       0x26FF0
-#define ETH_ERISC1_RESET_PC 0xFFB14008
-#define ETH_ERISC0_RESET    (1u << 11)
-#define ETH_ERISC1_RESET    (1u << 12)
-#define ETH_MAGIC           0xE1B41D6E
-#define ETH_CTRL            0x27000
-#define ETH_MAGIC_ADDR      0x27000            // E1 writes ETH_MAGIC once booted
-#define ETH_HEARTBEAT       0x27004            // E1 heartbeat counter
-#define ETH_CP_COORD        0x27008            // host writes CP translated coord for barrier wakeups
-#define ETH_SELF_COORD      0x2700C            // E1 publishes its own NOC_ID_LOGICAL coord (valid on NoC0 and NoC1)
-#define ETH_TX_DONE         0x27010            // monotonic count of TX slots freed after wire send
-#define ETH_TX_TICKET       0x27020            // workers atomic INCR_GET (+1) to claim monotonic TX slot
-#define ETH_RX_WPTR         0x27030            // peer TXQ2 writes monotonic RX slot count
-#define ETH_PEER_RX_DONE    0x27040            // peer TXQ2 writes peer rx_head (our TX credit)
-#define ETH_BARRIER_REQ     0x27050            // local CP atomic_inc (+1) to enter pre-launch barrier
-#define ETH_PEER_BARRIER    0x27060            // peer TXQ2 writes peer barrier seq
-#define ETH_TX_WPTR_SRC     0x27080            // local 16B TXQ2 source for RX_WPTR
-#define ETH_RX_DONE_SRC     0x27090            // local 16B TXQ2 source for PEER_RX_DONE
-#define ETH_BARRIER_SRC     0x270A0            // local 16B TXQ2 source for PEER_BARRIER
-#define ETH_MCAST_STAGE     0x270C0            // local 16B staging word for ordered VC4 mcast flag
-#define ETH_ATOMIC_RET      0x270D0            // local 16B scratch for non-posted NoC1 atomic responses
-#define ETH_STAT_TX_PKTS    0x27100
-#define ETH_STAT_RX_PKTS    0x27104
-#define ETH_STAT_BARRIERS   0x27108
-#define ETH_CTRL_BYTES      0x1000
-#define ETH_RING_SLOTS      64
-#define ETH_RING_MASK       63
-#define ETH_SLOT_BYTES      2048
-#define ETH_HDR_BYTES       64
-#define ETH_TX_HDR          0x28000  // 64 x 64 B   = 4 KiB   (0x28000..0x28FFF)
-#define ETH_RX_HDR          0x29000  // 64 x 64 B   = 4 KiB   (0x29000..0x29FFF)
-#define ETH_TX_DATA         0x2A000  // 64 x 2048 B = 128 KiB (0x2A000..0x49FFF)
-#define ETH_RX_DATA         0x4A000  // 64 x 2048 B = 128 KiB (0x4A000..0x69FFF)
-#define ETH_L1_END          0x6A000
-#define ETH_SYSENG_RESERVED 0x70000
-#define ETH_OP_PUT          1
-#define ETH_OP_MCAST        2
-#define ETH_OP_ATOMIC       3
-
 // ---- Topology, translated NoC coordinates (y << 6 | x) ----
 #define PCIE_COORD (1u << 24 | 24 << 6 | 19)  // bit 24 selects host memory
-#define DRAM_BANKS 8
+#define DRAM_BANKS 8   // p150; the firmware doesn't support p100a's 7
 // three NoC endpoints per bank (x 17 for banks 0..3, 18 for 4..7), by y; banks 4..7 are reversed
 #define DRAM_PORT_COORDS {                                                       \
   {0x391, 0x351, 0x311}, {0x3D1, 0x411, 0x451}, {0x491, 0x4D1, 0x511}, {0x551, 0x591, 0x5D1}, \
