@@ -76,7 +76,7 @@ WORKER_FIXED_REGS = ("-ffixed-x28", "-ffixed-x29", "-ffixed-x30", "-ffixed-x31")
 
 @functools.cache
 def worker_image(cols: int, dram_banks: int) -> bytes:
-  return compile(["worker.c", "noc.c", "kernel_noc.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
+  return compile(["worker.c", "noc.c", "kernel_noc.c", "streams.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
                  ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}", f"-DBANKS={dram_banks}", *WORKER_FIXED_REGS))
 
 @functools.cache
@@ -91,6 +91,11 @@ def pack_kernel(images: dict[str, bytes], *, ctrl_bytes: int = 0) -> bytes:
 def _pack_kernel(items: tuple[tuple[str, bytes], ...], ctrl_bytes: int) -> bytes:
   images = dict(items)
   if unknown := set(images) - set(ROLES): raise ValueError(f"unknown RISC roles: {unknown}")
+  if len(images) > 1:
+    from ..streams import over_limit_role
+    if role := over_limit_role(images):
+      # Run the offending engine to report ENGINE_ERR. Its peers would wait on CBs it cannot service.
+      images = {role: images[role]}
   body, offs = bytearray(), [0] * 5
   for idx, role in enumerate(ROLES):
     if not (code := images.get(role, b"")): continue

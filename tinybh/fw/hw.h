@@ -38,17 +38,17 @@
 #define SLOT_BYTES       0xA8     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
-#define COLUMN_DONE      0x1C0    // column leader's local arrival counter
+#define COLUMN_DONE      0x1C0    // column leader's local arrival counter (ENGINE_ERR at 0x1C4, below)
 #define DRAM_PORTS       0x1C8    // 8 x 3 x u16 translated DRAM_PORT_COORDS[bank][port], written once at boot
 #define ETH_LINK_COORDS  0x1F8    // up to 4 x u16 logical (translated) coords of active ERISC bridge tiles, valid on both NoCs
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
 #define WORKER_FW_BASE   0x200
-#define WORKER_FW_END    0x2000
-#define CODE_SLOT_BASE   0x2000
-#define CODE_SLOT_BYTES  0x10000
-#define CTRL_BASE        0x22000  // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
+#define WORKER_FW_END    0x4000
+#define CODE_SLOT_BASE   0x4000
+#define CODE_SLOT_BYTES  0x2000   // 8 KiB: a kernel is its TRISC programs + a stream table (tinygrad kernels measure <= 3.8 KB)
+#define CTRL_BASE        0x8000   // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 // Kernel API (fw/kernel_noc.c): a jump table at a fixed address under 2 KiB, so a kernel in either code slot calls an
 // entry with one `jalr ra, KAPI_x(zero)`. Standard calling convention. Append new entries; never reorder.
 #define KAPI_BASE        0x210
@@ -62,10 +62,37 @@
 #define KAPI_L1_COPY     0x22C    // (dst, src, nbytes, count, stride)
 #define KAPI_L1_ZERO     0x230    // (dst, nbytes, count, stride)
 #define KAPI_STREAM_FILL 0x234    // (&ext_u64, off, l1, size_rows, state, rect, leader, members_slots_stride)
+#define KAPI_STREAMS     0x238    // (table, slot, role): run the stream table's reads (role 0, BRISC) or writes (1, NCRISC)
+// Stream engine (fw/streams.c). A table is STREAMS_HDR_WORDS words {flags, n_streams, 0, 0} then n_streams x
+// STREAM_WORDS words:
+#define ENGINE_ERR       0x1C4    // sticky (host clears): role + 1 << 24 | stream << 16 | code; bit 30 + role: FIFO had stale entries
+#define STREAMS_PER_ENGINE 6
+#define STREAMS_HDR_WORDS 4
+#define STREAMS_NO_FIFO  1        // header flag: issue with the poll-per-request path
+#define STREAM_WORDS     24
+#define S_FLAGS          0        // bit 0: write (CB -> DRAM, NCRISC); bits 8..11: kernel argument holding the buffer address
+#define S_SINK           2        // S_FLAGS bit, write streams: free each full slot without sending it (read benchmarks)
+#define S_OTHER          4        // S_FLAGS bit: run on the other engine (a read on NCRISC / NoC1, a write on BRISC / NoC0)
+#define S_CB             1        // L1 address of slot 0
+#define S_SLOT_BYTES     2        // L1 stride between slots
+#define S_DEPTH          3        // slots (1..4)
+#define S_COUNTER        4        // L1 address of the CB's full count (freed count at + 32)
+#define S_CHUNK          5        // bytes per chunk (one contiguous run in the buffer and in L1)
+#define S_PER_SLOT       6        // chunks per slot
+#define S_TOTAL          7        // slots in the whole walk
+#define S_CORES          8        // cores the slots are dealt over in contiguous runs (<= 1: every core walks all)
+#define S_OFF            9        // buffer byte offset of chunk 0
+#define S_COUNT          10       // 4 x chunk counts, innermost first (0 or the last: unbounded)
+#define S_STRIDE         14       // 4 x byte strides (two's complement)
+#define S_XSTRIDE        18       // byte offset per CORE_X (logical worker column)
+#define S_YSTRIDE        19       // byte offset per CORE_Y (logical worker row)
+#define S_MCAST          20       // multicast read: members | axis << 8 (0: along the grid row, 1: the column); 0 / 1: none
+#define S_MSTATE         21       // multicast: 256 B of the control region (arrival words, credits)
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif
 #define CTRL_MAX         0x1000   // kernel control region (mcast stage, CBs, sflags) cap; zeroed after every kernel
+#define KERNEL_DATA_BASE 0x9000   // CTRL_BASE + CTRL_MAX: kernel CBs and buffers, to L1_SIZE
 
 // ---- Command Processor (CP) core L1 (single compute queue, core (right, 10)) ----
 #define CP_WORK_DONE     0x40     // worker completion atomic-inc target
@@ -173,6 +200,7 @@
 #define SFPLOADI_MINUS1   0x7100BF80  // SFPLOADI(imm16=0xBF80): -1.0 as bf16
 #define SFPCONFIG_L11     0x910000B0  // SFPCONFIG(config_dest=LReg.NEG_ONE)
 #define SEMINIT_ALL       0xA31003FC  // SEMINIT(max_value=1, sem_sel=0xFF)
+#define ZEROSRC_ALL       0x11000007  // ZEROSRC(both_banks=1, srcs=3): both banks of SrcA and SrcB to 0
 #define CLEARDVALID_RESET 0x36000001  // CLEARDVALID(reset=1): Src bank pointers -> 0, every bank to the unpackers
 #define UNP_GIVE_SRCA     0x43000101  // UNPACR_NOP(unpacker=0, set_dvalid=1, mode=1): hand the SrcA bank to math
 #define UNP_GIVE_SRCB     0x43800101  // UNPACR_NOP(unpacker=1, set_dvalid=1, mode=1): hand the SrcB bank to math

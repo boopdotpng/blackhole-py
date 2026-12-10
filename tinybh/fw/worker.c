@@ -31,6 +31,7 @@ static void reset_shared(void) {
   write32(TENSIX_CFG + (CFG_BANK_WORDS + CFG_STATE_RESET) * 4, 0);
   write32(CFG_ECC_SCRUBBER, 0x803);  // no read-back needed: none of the pushes below reads config
   TT(CLEARDVALID_RESET);
+  TT(ZEROSRC_ALL);  // Src register contents too: a kernel never sees what the last one unpacked (the unpackers are idle here)
   TT(ZEROACC_ALL);
   TT(SFPENCC_RESET);
   TT(NOP);

@@ -293,7 +293,7 @@ def copy_packets(copies: Sequence[tuple[int, int, int]]) -> bytes:
 class Device:
   """An open card. Device(i) opens card i once per process and returns the same object after that (buffers made with
   device=i use it too)."""
-  kernel_data_base = fw.CTRL_BASE + fw.CTRL_MAX   # past the control window the firmware zeroes after each kernel
+  kernel_data_base = fw.KERNEL_DATA_BASE   # past the control window the firmware zeroes after each kernel
   _open: dict[int, Device] = {}
 
   def __new__(cls, index: int = 0):
@@ -520,7 +520,7 @@ class Device:
     for rect in self.worker_rects:
       self.card.write(rect, 0, payload)
       # Zero hot GP_L1 control region (4 KiB of CBs + sflags) once at boot; worker firmware zeroes each kernel's ctrl_bytes on return.
-      self.card.write(rect, fw.CTRL_BASE, bytes(4096))
+      self.card.write(rect, fw.CTRL_BASE, bytes(fw.CTRL_MAX))
     for rect in self.worker_rects: self.card.write32(rect, fw.SOFT_RESET, fw.RESET_ALL & ~fw.RESET_BRISC)
     deadline = time.monotonic() + 5.0
     for core in self.workers:

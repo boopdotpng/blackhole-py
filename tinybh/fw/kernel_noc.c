@@ -19,6 +19,7 @@ __asm__(".section .kapi, \"ax\", @progbits\n"
         "  j k_l1_copy\n"        // KAPI_L1_COPY
         "  j k_l1_zero\n"        // KAPI_L1_ZERO
         "  j k_stream_fill\n"   // KAPI_STREAM_FILL
+        "  j streams_run\n"     // KAPI_STREAMS (streams.c)
         ".text\n");
 
 #define TID_RD 1u
