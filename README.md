@@ -11,9 +11,29 @@ pip install -e .
 
 `tinybh/fw` is the C firmware of every core: the CP (`cp.c`, the compute queue: launches kernels on the workers), the
 DMA core (`dma.c`, the copy queue) and the workers (`worker.c`, with the stream engine `streams.c` a kernel's BRISC
-and NCRISC call through `KAPI_STREAMS`). `hw.h` has the L1 layout of every core and the packet format;
+and NCRISC call through `KAPI_*`). `hw.h` has the L1 layout of every core and the packet format;
 `fw.worker_image(cols)`, `fw.cp_image()` and `fw.dma_images()` build the images (clang, cached).
-`test/test_streams.py` and `bench/stream_tiles.py` exercise the stream engine on card 0.
+
+### The stream engine: kernels say what to move, the firmware drives the NoC
+
+A kernel's BRISC / NCRISC program never builds a NoC request. It hands the engine a table of streams and, for anything
+that isn't an affine walk, computes slot addresses itself and queues them; the engine merges requests across slots,
+splits them at DRAM pages, keeps the NIU request FIFO full, rotates DRAM ports and runs multicast, round robin over every
+stream, so a stalled CB never holds up another. The API (`fw/kapi.h`, jumps at fixed addresses in `hw.h`):
+
+| call | |
+|---|---|
+| `KAPI_STREAMS(table, slot, role)` | run a table to completion: a table-only kernel's whole program (`streams.stub`) |
+| `KAPI_BEGIN(table, slot, role)` | start the engine on the table's streams of this role and return |
+| `eng_fetch(j, arg, off, bytes, runs, stride)` | the next slot of queue stream j (`S_QUEUE`): `runs` runs of `bytes`, `stride` apart, from kernel argument `arg`'s buffer. Inline: stores into a ring in private RAM, a `KAPI_KICK` call once a batch is pending |
+| `KAPI_WAIT(addr, value)` | keep every stream moving until a word reaches a value (an index CB's full count) |
+| `KAPI_END()` | close the queues, finish every stream |
+
+A walk stream (the table's affine walk, dealt over cores, multicast along a grid row or a whole column group with
+`members=255`) and a queue stream (gathers, pads, `cat`, scatters, `X[indices]`) share one CB protocol and one issuer.
+Up to 12 streams per engine, 8 of them queues (the state is in each RISC's private RAM), depth up to 8.
+`test/test_streams.py` (walks) and `test/test_fetch.py` (queues, `test/fetch_movers.c`) check them on card 0;
+`bench/stream_tiles.py` and `bench/fetch.py` (walk vs queue, matmul and projection traffic on 138 cores) time them.
 
 ### Overlap copies with kernels
 

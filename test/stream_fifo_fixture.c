@@ -3,6 +3,7 @@
 // there. The kernel arguments hold the DRAM address followed by the stream table.
 #include "noc.h"
 #define read32(addr) ((addr) == NOC_REGS(0) + 0x64 ? read32(addr) & read32(CTRL_BASE + 64) : read32(addr))
+#define STREAMS_RUN_ONLY
 #include "streams.c"
 
 __asm__(".section .entry,\"ax\"\n"

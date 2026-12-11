@@ -186,23 +186,24 @@ class TestStreams(unittest.TestCase):
     cases = [([replace(rd, off=16)], 1, 9),
              ([replace(rd, cb=CB + 16)], 1, 3),
              ([replace(rd, counter=COUNTER + 1)], 1, 6),
-             ([replace(rd, depth=1, total=0)] * 7, 7, 2),
+             ([replace(rd, depth=1, total=0)] * (fw.STREAMS_PER_ENGINE + 1), fw.STREAMS_PER_ENGINE + 1, 2),
              ([replace(rd, total=3)], 1, 13)]
     for desc, index, code in cases:
       with self.subTest(code=code):
         imgs = {"brisc": streams.stub(0, streams.table([inactive, *desc]))}
         self.assertEqual(self._execute(imgs, [src.addr], g), [1 << 24 | index << 16 | code])
-    # Six depth-4 readers on either engine may use all their CB space.
-    # Descriptor seven fails in setup even with nobody running the CB peer.
+    # STREAMS_PER_ENGINE depth-4 readers on either engine may use all their CB space.
+    # One more descriptor fails in setup even with nobody running the CB peer.
     data = np.arange(64, dtype=np.uint8)
     payload = bh.array(data, device=self.dev)
     for role in (0, 1):
-      group = [replace(rd, depth=4, cb=CB + k*768, counter=COUNTER + k*64, other=bool(role)) for k in range(6)]
-      self.assertEqual(self._execute(streams.images(group), [payload.addr], g, 384), [0])
+      n = fw.STREAMS_PER_ENGINE
+      group = [replace(rd, depth=4, cb=CB + k*768, counter=COUNTER + k*64, other=bool(role)) for k in range(n)]
+      self.assertEqual(self._execute(streams.images(group), [payload.addr], g, 64*n), [0])
       for r in group:
         self.assertEqual(self.dev.card.read(self.dev.grid_workers(g)[0], r.cb, 64), data.tobytes())
-      self.assertEqual(self._execute(streams.images([*group, group[0]]), [payload.addr], g, 384),
-                       [(role+1) << 24 | 6 << 16 | 2])
+      self.assertEqual(self._execute(streams.images([*group, group[0]]), [payload.addr], g, 64*n),
+                       [(role+1) << 24 | n << 16 | 2])
     for raw, code in [(0, 5), (1 << 63 | 2 << 48, 4)]:   # not a DRAM address; 192-byte (non-power-of-two) pages
       self.assertEqual(self._execute(streams.images([rd]), [raw], g), [1 << 24 | code])
     # A contiguous writer also has to return when the producer is absent.

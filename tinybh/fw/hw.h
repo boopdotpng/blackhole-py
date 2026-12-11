@@ -37,17 +37,35 @@
 #define CTRL_BASE        0x8000   // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 // Kernel API: a jump at a fixed address under 2 KiB (worker.c), so a kernel in either code slot calls it with one
 // `jalr ra, KAPI_STREAMS(zero)`. Standard calling convention.
-#define KAPI_STREAMS     0x238    // (table, slot, role): run the stream table's reads (role 0, BRISC) or writes (1, NCRISC)
+#define KAPI_STREAMS     0x238    // (table, slot, role): KAPI_BEGIN then KAPI_END: run a table to completion
+#define KAPI_BEGIN       0x23C    // (table, slot, role): start the engine on the table's streams of this role; returns at once
+#define KAPI_FETCH       0x240    // (queue, arg, off, bytes, runs, stride): queue one slot of a queue stream (S_QUEUE); a
+                                  // program can also write the entry itself (ENGINE_RING) and call KAPI_KICK (fw/kapi.h)
+#define KAPI_WAIT        0x244    // (addr, value): run the engine until the u32 at addr >= value
+#define KAPI_END         0x248    // (): close every queue, run the engine until every stream is done, release the NIU
+#define KAPI_KICK        0x24C    // (queue): `kick` entries are pending: issue them (fw/kapi.h's eng_fetch calls it)
 // Stream engine (fw/streams.c). A table is STREAMS_HDR_WORDS words {flags, n_streams, 0, 0} then n_streams x
 // STREAM_WORDS words:
 #define ENGINE_ERR       0x1C4    // sticky (host clears): role + 1 << 24 | stream << 16 | code; bit 30 + role: FIFO had stale entries
-#define STREAMS_PER_ENGINE 6
+#define STREAMS_PER_ENGINE 12      // descriptors per engine: a software limit (state in each RISC's private RAM, ENGINE_STATE)
+#define QUEUES_PER_ENGINE 8        // of which queue streams
+#define QUEUE_SLOTS      16        // entries a queue holds; a kick that finds it full runs the engine until half are issued
+// Queue j of an engine (the j-th S_QUEUE descriptor of that role in the table) is at ENGINE_RING + j * QUEUE_BYTES in the
+// RISC's private RAM: u32 pushed (entries), slots (complete slots: entries without MORE), both the program's; issued
+// (slots), taken (entries), kick (slots pending before the program kicks), all the engine's; 3 words pad; then QUEUE_SLOTS
+// entries of 3 words {off, stride, bytes | runs << 20 | more << 27 | arg << 28} (bytes < 1 MiB, runs < 128) at
+// (i % QUEUE_SLOTS). An entry with MORE continues its slot: the next entry's runs land after it. A slot is at most
+// QUEUE_SLOTS / 2 entries.
+#define QUEUE_BYTES      224
+#define Q_MORE           (1u << 27)
+#define STREAM_MAX_DEPTH 8
 #define STREAMS_HDR_WORDS 4
 #define STREAMS_NO_FIFO  1        // header flag: issue with the poll-per-request path
 #define STREAM_WORDS     24
 #define S_FLAGS          0        // bit 0: write (CB -> DRAM, NCRISC); bits 8..11: kernel argument holding the buffer address
 #define S_SINK           2        // S_FLAGS bit, write streams: free each full slot without sending it (read benchmarks)
 #define S_OTHER          4        // S_FLAGS bit: run on the other engine (a read on NCRISC / NoC1, a write on BRISC / NoC0)
+#define S_QUEUE          8        // S_FLAGS bit: slots come from KAPI_FETCH calls, not the walk (the walk fields are unused)
 #define S_CB             1        // L1 address of slot 0
 #define S_SLOT_BYTES     2        // L1 stride between slots
 #define S_DEPTH          3        // slots (1..4)
@@ -61,7 +79,10 @@
 #define S_STRIDE         14       // 4 x byte strides (two's complement)
 #define S_XSTRIDE        18       // byte offset per CORE_X (logical worker column)
 #define S_YSTRIDE        19       // byte offset per CORE_Y (logical worker row)
-#define S_MCAST          20       // multicast read: members | axis << 8 (0: along the grid row, 1: the column); 0 / 1: none
+#define S_MCAST          20       // multicast read: members | axis << 8 (0: along the grid row, 1: the column); 0 / 1: none;
+                                  // 255 members: every worker of my row / column (the last column is two short on p150)
+#define S_MGROUP         0x200    // S_MCAST bit: the row / column splits into consecutive groups of `members` (the last
+                                  // may be shorter), each its own multicast
 #define S_MSTATE         21       // multicast: 256 B of the control region (arrival words, credits)
 #define S_XMAX           22       // clamp of CORE_X * xstride (0: none): the last cores' windows end at the buffer's end
 #define S_YMAX           23       // clamp of CORE_Y * ystride (0: none)
@@ -128,6 +149,9 @@
 #define LOCAL_MEM                0xFFB00000  // each RISC's private data RAM
 #define RETURN_PC                (LOCAL_MEM + 0x7F0) // where fw.RET_STUB jumps at the end of a kernel (set at boot)
 #define TRISC_ID                 (LOCAL_MEM + 0x7F4) // this TRISC's index (0..2), set at boot
+#define ENGINE_RING              0xFFB00000  // BRISC / NCRISC: the stream engine's fetch queues (QUEUES_PER_ENGINE x QUEUE_BYTES)
+#define ENGINE_STATE             0xFFB00800  // BRISC / NCRISC: the stream engine's state, to ENGINE_STATE_END
+#define ENGINE_STATE_END         0xFFB01A00  // the stack keeps 1.5 KiB below STACK_TOP
 #define STACK_TOP                0xFFB01FF0
 #define TRISC_STACK_TOP          0xFFB00FF0
 #define SOFT_RESET               0xFFB121B0
