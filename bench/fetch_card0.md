@@ -1,6 +1,22 @@
-# Walk streams vs queue streams on card 0
+# Queue DMA on card 0
 
-The engine (`fw/streams.c`) runs two kinds of stream through one issuer. A **walk** stream follows the table's affine walk, as
+The queue-only firmware uses generated BRISC/NCRISC movers for all transfers. A seven-launch run of
+`python -m bench.fetch stream --reps 7 --mib 96 --sizes 512 4096` measured the following throughput in GB/s.
+
+| Direction | Cores | Slot bytes | Generated mover | Handwritten mover |
+|---|---:|---:|---:|---:|
+| Read | 1 | 512 | 2.7 | 2.7 |
+| Read | 1 | 4096 | 17.4 | 17.3 |
+| Read | 138 | 512 | 333.7 | 337.2 |
+| Read | 138 | 4096 | 472.5 | 493.3 |
+| Write | 1 | 512 | 3.5 | 3.5 |
+| Write | 1 | 4096 | 24.1 | 24.2 |
+| Write | 138 | 512 | 426.7 | 426.5 |
+| Write | 138 | 4096 | 444.8 | 440.1 |
+
+## Historical comparison at 3770cfc
+
+At this revision the engine ran two kinds of stream through one issuer. A **walk** stream follows the table's affine walk, as
 before. A **queue** stream's slots come from the kernel's own code: `eng_fetch` (`fw/kapi.h`) stores an entry in a ring in
 private RAM and calls into the engine only once a batch is pending. Both use the NIU request FIFO, page splits, port
 rotation, merging across slots and multicast. The queue programs are `test/fetch_movers.c`, C standing in for generated

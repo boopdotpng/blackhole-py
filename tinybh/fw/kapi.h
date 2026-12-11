@@ -21,7 +21,7 @@
 
 // bytes < 1 MiB, runs < 128, arg < 16 (hw.h QUEUE_BYTES). Header words: pushed, slots, issued, taken, kick.
 static inline __attribute__((always_inline)) void eng_entry(u32 j, u32 arg, u32 off, u32 bytes, u32 runs, u32 stride, u32 more) {
-  volatile u32 *q = (volatile u32 *)(ENGINE_RING + j * QUEUE_BYTES);
+  volatile u32 *q = (volatile u32 *)QUEUE_ADDRESS(j);
   u32 p = q[0];
   volatile u32 *x = q + 8 + (p & (QUEUE_SLOTS - 1)) * 3;
   x[0] = off; x[1] = stride; x[2] = bytes | runs << 20 | more | arg << 28;

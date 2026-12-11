@@ -31,9 +31,9 @@ class TestFetch(unittest.TestCase):
     self.assertEqual(errs, {}, "ENGINE_ERR")
 
   def mover(self, role, desc, **defs):
-    tbl = streams.table(desc)
+    tbl = desc
     imgs = {("ncrisc" if role else "brisc"): streams.program(MOVERS, tbl, ROLE=role, **defs)}
-    if any((s.write != s.other) != bool(role) for s in desc): imgs["brisc" if role else "ncrisc"] = streams.stub(1 - role, tbl)
+    if any((s.write != s.other) != bool(role) for s in desc): imgs["brisc" if role else "ncrisc"] = streams.mover(1 - role, tbl)
     return imgs
 
   def test_boxes(self):
@@ -91,7 +91,7 @@ class TestFetch(unittest.TestCase):
     ird = streams.Stream(False, 0, icb, ib, 1, icnt, ids.nbytes, 1, 1, walk=((0, ids.nbytes),))
     rd = streams.Stream(False, 1, cb, ROW, 4, COUNTER, ROW, 1, 0, cores, queue=True)
     wr = streams.Stream(True, 2, cb, ROW, 4, COUNTER, ROW, 1, cores * steps, cores, walk=((0, ROW),))
-    self.run_kernel(self.mover(0, [ird, rd, wr], MODE=2, Q=0, STEPS=steps, ROW=ROW, ICB=icb, ICNT=icnt),
+    self.run_kernel(self.mover(0, [ird, rd, wr], MODE=2, Q=1, STEPS=steps, ROW=ROW, ICB=icb, ICNT=icnt),
                     [idx.addr, rows.addr, out.addr], grid)
     np.testing.assert_array_equal(out.numpy().view(np.uint32).reshape(-1, ROW // 4), rows_np.reshape(V, -1)[ids])
 

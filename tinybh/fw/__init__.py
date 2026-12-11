@@ -33,14 +33,14 @@ SECTIONS
     *(.bss .bss.* .sbss .sbss.* COMMON)
   }}
   ASSERT(. <= {base:#x} + {size:#x}, "image exceeds its slot")
-  ASSERT(!DEFINED(kapi_streams) || kapi_streams == {kapi:#x}, "the kernel API entry moved off KAPI_STREAMS")
+  ASSERT(!DEFINED(eng_begin_entry) || eng_begin_entry == {kapi:#x}, "the kernel API entry moved off KAPI_BEGIN")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) }}
 }}
 """
 
 def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = ()) -> bytes:
   srcs = [HERE / s for s in srcs]
-  ld = LINK_LD.format(base=base, size=size, kapi=KAPI_STREAMS)
+  ld = LINK_LD.format(base=base, size=size, kapi=KAPI_BEGIN)
   key = hashlib.sha256(repr((CFLAGS, flags, srcs, ld)).encode())
   for p in (*SOURCES, *srcs): key.update(p.read_bytes())
   if (out := CACHE / f"{key.hexdigest()[:24]}.bin").exists(): return out.read_bytes()

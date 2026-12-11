@@ -1,11 +1,6 @@
-"""Stream tables for the worker firmware's stream engine (fw/streams.c, KAPI_STREAMS).
-
-A kernel whose BRISC / NCRISC move data only through circular buffers doesn't need data-movement code: its BRISC and
-NCRISC programs are `stub(role, table)`, and the firmware reads every stream of the table (role 0, NoC0) and writes
-them (role 1, NoC1). See fw/streams.c for the walk, the dealing over cores and the CB protocol."""
+"""Generate BRISC and NCRISC programs that feed the firmware DMA queues."""
 from __future__ import annotations
 
-import struct
 from dataclasses import dataclass
 from . import fw
 
@@ -34,64 +29,69 @@ class Stream:
   xmax: int = 0          # clamp of CORE_X * xstride (0: none): the last cores' windows shift back to the buffer's end
   ymax: int = 0          # clamp of CORE_Y * ystride (0: none)
   group: bool = False    # multicast: the row / column splits into consecutive groups of `members`, each its own
-  queue: bool = False    # slots come from the kernel's KAPI_FETCH calls (fw/kapi.h), not the walk; chunk / per_slot / total
-                         # / walk are unused (chunk = slot_bytes), cores only marks a many-core stream
+  queue: bool = False    # the caller supplies the address loop for this CB
 
   def words(self) -> list[int]:
-    if not 0 <= self.arg < 16: raise ValueError("a stream argument index must be 0..15")
-    if self.chunk <= 0 or self.per_slot <= 0: raise ValueError("chunk and per_slot must be positive")
-    if self.sink and not self.write: raise ValueError("a sink is a write stream")
-    if not 0 <= self.members <= 255 or self.axis not in (0, 1): raise ValueError("invalid multicast members or axis (255: the whole row / column)")
-    if len(self.walk) > 4: raise ValueError("a stream walks at most 4 dimensions")
-    if not 1 <= self.depth <= fw.STREAM_MAX_DEPTH: raise ValueError(f"stream depth {self.depth} is not 1..{fw.STREAM_MAX_DEPTH}")
-    if self.chunk * self.per_slot > self.slot_bytes: raise ValueError("a slot's chunks exceed slot_bytes")
-    walk = list(self.walk) + [(1, 0)] * (4 - len(self.walk))
-    w = [int(self.write) | (fw.S_SINK if self.sink else 0) | (fw.S_OTHER if self.other else 0) | (fw.S_QUEUE if self.queue else 0) | self.arg << 8, self.cb, self.slot_bytes, self.depth, self.counter, self.chunk, self.per_slot,
-         self.total, self.cores, self.off, *(c for c, _ in walk), *(s & 0xFFFFFFFF for _, s in walk),
-         self.xstride & 0xFFFFFFFF, self.ystride & 0xFFFFFFFF, self.members | self.axis << 8 | (fw.S_MGROUP if self.group else 0), self.mstate, self.xmax, self.ymax]
-    if self.members > 1 and (self.write or not self.mstate): raise ValueError("a multicast is a read with mstate")
-    return w + [0] * (fw.STREAM_WORDS - len(w))
+    if not 0 <= self.arg < 16 or self.chunk <= 0 or self.per_slot <= 0: raise ValueError("invalid DMA argument or transfer size")
+    return [int(self.write) | fw.S_SINK * self.sink | fw.S_OTHER * self.other, self.cb, self.slot_bytes, self.depth, self.counter,
+            self.members | self.axis << 8 | fw.S_MGROUP * self.group, self.mstate, 0]
 
 
-def table(streams: list[Stream], *, fifo: bool = True) -> bytes:
-  words = [0 if fifo else fw.STREAMS_NO_FIFO, len(streams), 0, 0] + [x for s in streams for x in s.words()]
-  return struct.pack(f"<{len(words)}I", *words)
+def queue_index(desc: list[Stream], i: int) -> int:
+  return sum((s.write != s.other) == (desc[i].write != desc[i].other) for s in desc[:i])
 
 
-def _i(imm: int, rs1: int, rd: int, funct3: int, op: int) -> int: return (imm & 0xFFF) << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | op
+def _bounds(s: Stream) -> tuple[str, str]:
+  if s.cores <= 1: return "0", str(s.total)
+  q, r = divmod(s.total, s.cores)
+  return f"(core*{q}u+MIN(core,{r}u))", f"(core<{s.cores}u ? {q}u+(core<{r}u) : 0u)"
 
 
-def stub(role: int, tbl: bytes) -> bytes:
-  """BRISC (role 0) or NCRISC (1) program: KAPI_STREAMS(table, slot, role), then return to the firmware. The table
-  follows the code, found PC-relative (either code slot)."""
-  A0, A1, A2, RA = 10, 11, 12, 1
-  code = [_i(0, A0, A1, 0, 0x13),               # addi a1, a0, 0     the dispatch slot (kernel arguments)
-          A0 << 7 | 0x17,                       # auipc a0, 0
-          _i(7 * 4, A0, A0, 0, 0x13),           # addi a0, a0, 28    the table, 7 words after the auipc
-          _i(role, 0, A2, 0, 0x13),             # addi a2, zero, role
-          _i(fw.KAPI_STREAMS, 0, RA, 0, 0x67)]  # jalr ra, KAPI_STREAMS(zero)
-  return struct.pack("<5I", *code) + fw.RET_STUB + tbl
+def _feed(s: Stream, j: int) -> str:
+  """Emit a slot as strided DMA entries, breaking at a carry of the innermost digit."""
+  start, n = _bounds(s)
+  offset = str(s.off) + "u"
+  for coord, stride, top in (("CORE_X", s.xstride, s.xmax), ("CORE_Y", s.ystride, s.ymax)):
+    if stride:
+      pos = f"(read32({coord})*{stride}u)"
+      offset += "+" + (f"MIN({pos},{top}u)" if top else pos)
+  digits = [(c,k) for c,k in s.walk if c != 1] or [(0,0)]
+  divisor = 1
+  for count,stride in digits:
+    digit = f"(g/{divisor}u)"
+    if count: digit = f"({digit}%{count}u)"
+    offset += f"+{digit}*{stride & 0xffffffff}u"
+    if not count: break
+    divisor *= count
+  count, stride = digits[0]
+  avail = f"MIN(left,{count}u-g%{count}u)" if count else "left"
+  # The engine encodes a run length in 20 bits and a run count in 7.
+  contiguous = stride == s.chunk
+  limit = ((1 << 20)-1)//s.chunk if contiguous else 127
+  if not limit: raise ValueError("DMA run exceeds entry length")
+  return (f"if (i<{n}) {{ u32 g=({start}+i)*{s.per_slot}u, left={s.per_slot}u; while(left) {{ "
+          f"u32 take=MIN({avail},{limit}u), off={offset}; left-=take; "
+          f"eng_entry({j},{s.arg},off,{s.chunk}u{'*take' if contiguous else ''},{'1' if contiguous else 'take'},"
+          f"{stride & 0xffffffff}u,left?Q_MORE:0); g+=take; }} }}")
 
 
-def images(streams: list[Stream], *, fifo: bool = True) -> dict[str, bytes]:
-  tbl = table(streams, fifo=fifo)
-  out = {}
-  if any(s.write == s.other for s in streams): out["brisc"] = stub(0, tbl)
-  if any(s.write != s.other for s in streams): out["ncrisc"] = stub(1, tbl)
-  return out
-
-
-def program(src, tbl: bytes, **defines: int) -> bytes:
-  """A BRISC / NCRISC data-mover program in C (fw/kapi.h): `src` with the table as `static const u32 table[] = {TABLE};`
-  and each define as an unsigned -D. Position-independent, so it runs from either code slot."""
+def program(src, desc: list[Stream], *, ROLE: int, fifo: bool=True, **defines: int) -> bytes:
+  """Compile the role's local address program. Only queue geometry is passed to eng_begin."""
   from pathlib import Path
-  words = struct.unpack(f"<{len(tbl) // 4}I", tbl)
-  flags = ("-flto", "-mcmodel=medany", f"-DTABLE={','.join(f'{w}u' for w in words)}",
-           *(f"-D{k}={v & 0xFFFFFFFF}u" for k, v in defines.items()))
+  selected = [(queue_index(desc,i),s) for i,s in enumerate(desc) if (s.write != s.other) == bool(ROLE)]
+  automatic = [(j,s) for j,s in selected if not s.queue]
+  steps = " ".join(_feed(s,j) for j,s in automatic) if len(selected) <= fw.QUEUES_PER_ENGINE else ""
+  bounds = " ".join(f"limit=MAX(limit,{count});" for count in dict.fromkeys(_bounds(s)[1] for _,s in automatic))
+  words = [0 if fifo else fw.STREAMS_NO_FIFO,len(desc),0,0,*(w for s in desc for w in s.words())]
+  flags = ("-flto", "-mcmodel=medany", f"-DTABLE={','.join(f'{w}u' for w in words)}", f"-DROLE={ROLE}",
+           f"-DFEED_BODY={steps}", f"-DFEED_LIMIT={bounds}", *(f"-D{k}={v & 0xffffffff}u" for k,v in defines.items()))
   return fw.compile([Path(src).resolve()], 0, fw.CODE_SLOT_BYTES, flags)
 
 
-def queue_index(streams_: list[Stream], i: int) -> int:
-  """The queue number (fw/kapi.h eng_fetch's j) of table entry i: its rank among the queue streams of its engine."""
-  engine = streams_[i].write != streams_[i].other
-  return sum(1 for s in streams_[:i] if s.queue and (s.write != s.other) == engine)
+def mover(role: int, desc: list[Stream], *, fifo: bool=True, **defines: int) -> bytes:
+  from pathlib import Path
+  return program(Path(__file__).with_name("mover.c"), desc, ROLE=role, fifo=fifo, **defines)
+
+
+def images(desc: list[Stream], *, fifo: bool=True) -> dict[str, bytes]:
+  return {name:mover(i,desc,fifo=fifo) for i,name in enumerate(("brisc","ncrisc")) if any((s.write != s.other) == bool(i) for s in desc)}

@@ -1,6 +1,6 @@
-"""Walk (table) streams vs queue streams (KAPI_FETCH calls from a C program, test/fetch_movers.c) on card 0.
+"""Generated and handwritten DMA queue programs on card 0.
 
-  python -m bench.fetch stream      DRAM -> TRISC0 and TRISC2 -> DRAM, one slot per call vs the table's walk
+  python -m bench.fetch stream      DRAM -> TRISC0 and TRISC2 -> DRAM, one slot per call
   python -m bench.fetch boxes       non-affine 2-D boxes of tiles (pool / conv / pad footprints) vs contiguous slots
   python -m bench.fetch matmul      matmul operand traffic: A multicast along grid rows (NoC0), B down grid columns (NoC1,
                                     column groups), C written out; 13x10 and the full 138-core grid (last column 8 deep)
@@ -38,8 +38,8 @@ def stream(dev, cores, size, depth, write, queue, reps, mib):
   buf = bh.zeros(((mib if cores > 1 else max(1, mib // 8)) << 20,), np.uint8, device=dev)
   total = buf.nbytes // size
   s = streams.Stream(write, 0, CB, size, depth, COUNTER, size, 1, total, cores, walk=((0, size),), queue=queue)
-  tbl, role = streams.table([s]), int(write)
-  mover = streams.program(MOVERS, tbl, ROLE=role, MODE=0, Q=0, TOTAL=total, CORES=cores, SIZE=size) if queue else streams.stub(role, tbl)
+  tbl, role = [s], int(write)
+  mover = streams.program(MOVERS, tbl, ROLE=role, MODE=0, Q=0, TOTAL=total, CORES=cores, SIZE=size) if queue else streams.mover(role, tbl)
   imgs = {("ncrisc" if write else "brisc"): mover, ("trisc2" if write else "trisc0"): peer(total, cores, depth, write, size)}
   return total * size / timed(dev, imgs, [buf.addr], grid, 64, reps) / 1e9
 
@@ -52,14 +52,14 @@ def boxes(dev, br, bc, tb, depth, steps, reps, cores=None, R=64):
   src = bh.zeros((R * C * tb,), np.uint8, device=dev)
   slot = br * bc * tb
   s = streams.Stream(False, 0, CB, slot, depth, COUNTER, slot, 1, 0, cores, queue=True)
-  tbl = streams.table([s])
+  tbl = [s]
   imgs = {"brisc": streams.program(MOVERS, tbl, ROLE=0, MODE=1, Q=0, STEPS=steps, R=R, C=C, TB=tb, BR=br, BC=bc),
           "trisc0": peer(steps * cores, cores, depth, False, slot)}
   return cores * steps * slot / timed(dev, imgs, [src.addr], grid, 64, reps) / 1e9
 
 
 def operands(dev, full, size, depth, total, a, b, c, reps, seed=1, bgroup=0):
-  """Matmul operand traffic. a / b: None, "table" or "queue"; c: write each core's output stream. Returns
+  """Matmul operand traffic. a / b: None, "generated" or "queue"; c: write each core's output stream. Returns
   (seconds, DRAM GB/s, CB GB/s, A+B CB GB/s). Every core's input checksums and the whole output are checked."""
   grid = dev.launch_grid(None if full else (13, 10))
   gx, gy, cores = grid
@@ -86,12 +86,12 @@ def operands(dev, full, size, depth, total, a, b, c, reps, seed=1, bgroup=0):
   if c:
     out = bh.zeros((gx, gy, total, size // 4), np.uint32, device=dev)
     desc.append(streams.Stream(True, len(ins), CB + k * ring, counter=COUNTER + 64 * k, xstride=gy * line, ystride=line, **common))
-  tbl = streams.table(desc)
+  tbl = desc
   for role, name in enumerate(("brisc", "ncrisc")):
     if isinstance(imgs.get(name), tuple):
       q, arg, axis = imgs[name]
       imgs[name] = streams.program(MOVERS, tbl, ROLE=role, MODE=5, Q=streams.queue_index(desc, q), ARG=arg, AXIS=axis, PERM=1, STEPS=total, SIZE=size)
-    elif any((s.write != s.other) == bool(role) for s in desc): imgs[name] = streams.stub(role, tbl)
+    elif any((s.write != s.other) == bool(role) for s in desc): imgs[name] = streams.mover(role, tbl)
   imgs["trisc0"] = peer(total, 1, depth, False, size, count_streams=nin)
   if c: imgs["trisc2"] = peer(total, 1, depth, True, size, cb=CB + nin * ring, counter=COUNTER + 64 * nin)
   args = [x.addr for x in ins] + ([out.addr] if c else [])
@@ -131,7 +131,7 @@ def main():
   args = ap.parse_args()
   dev = bh.Device(0)
   if args.what == "stream":
-    print("dir,cores,size,depth,table_GB/s,queue_GB/s")
+    print("dir,cores,size,depth,generated_GB/s,handwritten_GB/s")
     for write in (False, True):
       for cores in (1, dev.launch_grid(None)[2]):
         for size in args.sizes or (512, 1024, 2048, 4096):
@@ -153,7 +153,7 @@ def main():
       for size in args.sizes or (2048, 4096, 8192):
         for depth in args.depths or (4,):
           total = max(1, (args.mib << 20) // (130 * size))
-          for a, b in (("table", "table"), ("table", "queue"), ("queue", "queue")):
+          for a, b in (("generated", "generated"), ("generated", "queue"), ("queue", "queue")):
             dt, dram, cb, ab = operands(dev, full, size, depth, total, a, b, True, args.reps)
             gx, gy, cores = dev.launch_grid(None if full else (13, 10))
             print("138" if full else "13x10", size, depth, a, b, f"{dram:.1f}", f"{cb:.1f}", f"{ab:.1f}",
@@ -164,7 +164,7 @@ def main():
     print("grid,block_B,depth,B,group,weights_DRAM_GB/s,delivered_GB/s")
     size = 32 * 1088
     for depth in args.depths or (2, 4):
-      for b in ("table", "queue"):
+      for b in ("generated", "queue"):
         for g in (10, 5, 2, 1):
           total = max(1, (args.mib << 20) // (130 * size))
           dt, dram, cb, ab = operands(dev, True, size, depth, total, None, b, False, args.reps, bgroup=g)

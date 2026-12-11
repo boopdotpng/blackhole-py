@@ -25,21 +25,6 @@ def peer(total, cores, depth, write, slot_bytes, sample_offset=0, count_streams=
                     ("-flto", *(f"-D{k}={v}u" for k, v in defs.items())))
 
 
-def profiled_stub(role, tbl):
-  """streams.stub with the cycles and retired instructions of the KAPI_STREAMS call stored at PROFILE, PROFILE + 4.
-  s0 / s1 hold the counters across the call (callee-saved); the table follows the return stub, PC-relative."""
-  A0, A1, A2, S0, S1, T0, RA = 10, 11, 12, 8, 9, 5, 1
-  i = streams._i
-  def csr(rd, c): return i(c, 0, rd, 2, 0x73)   # csrrs rd, c, zero
-  def sub(rd, rs1, rs2): return 0x20 << 25 | rs2 << 20 | rs1 << 15 | rd << 7 | 0x33
-  def sw(rs2, rs1, imm): return (imm >> 5) << 25 | rs2 << 20 | rs1 << 15 | 2 << 12 | (imm & 31) << 7 | 0x23
-  code = [i(0, A0, A1, 0, 0x13), A0 << 7 | 0x17, 0, i(role, 0, A2, 0, 0x13), csr(S0, 0xC00), csr(S1, 0xC02),
-          i(fw.KAPI_STREAMS, 0, RA, 0, 0x67), csr(A0, 0xC00), csr(A1, 0xC02), sub(A0, A0, S0), sub(A1, A1, S1),
-          PROFILE | T0 << 7 | 0x37, sw(A0, T0, 0), sw(A1, T0, 4), 0x0FF0000F]   # lui t0, PROFILE; sw; sw; fence
-  code[2] = i(4 * len(code) + len(fw.RET_STUB) - 4, A0, A0, 0, 0x13)   # addi a0, a0: the table, after the return stub
-  return struct.pack(f"<{len(code)}I", *code) + fw.RET_STUB + tbl
-
-
 def measure(dev, grid, buf, size, depth, write, fifo, reps, profile, nstreams=1, chunk=None, pitch=None):
   if size < 64 or size % 16: raise ValueError("benchmark slots must be at least 64 bytes and a multiple of 16")
   chunk = size if chunk is None else chunk
@@ -57,7 +42,7 @@ def measure(dev, grid, buf, size, depth, write, fifo, reps, profile, nstreams=1,
   images["trisc2" if write else "trisc0"] = peer(total, grid[2], depth, write, slot_bytes, 64 if size % 64 else 0, nstreams)
   args = struct.pack("<Q", buf.addr)
   if profile:
-    images["ncrisc" if write else "brisc"] = profiled_stub(int(write), streams.table(desc, fifo=fifo))
+    images["ncrisc" if write else "brisc"] = streams.mover(int(write), desc, fifo=fifo, PROFILE=PROFILE)
   addr, length = dev.load_code(images, ctrl_bytes=64*nstreams)
   workers = dev.grid_workers(grid)
   for core in workers: dev.card.write32(core, fw.ENGINE_ERR, 0)

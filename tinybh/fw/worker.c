@@ -3,13 +3,12 @@
 #define SETC16(reg) (0xB2000000u | (reg) << 16)
 #define CP_COORD    ((10u << 6) | (GRID_COLS + 2))  // CP core: (right, 10)
 
-// The kernel API (KAPI_STREAMS in hw.h) is a jump at a fixed offset of this entry section.
+// The mover API starts at KAPI_BEGIN. Each entry is one jump at a fixed offset.
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP) "j brisc_main\n"
-        ".org " STR(KAPI_STREAMS - WORKER_FW_BASE) "\n"
-        ".globl kapi_streams\n"
-        "kapi_streams: j streams_run\n"
-        "j kapi_begin\n"
+        ".org " STR(KAPI_BEGIN - WORKER_FW_BASE) "\n"
+        ".globl eng_begin_entry\n"
+        "eng_begin_entry: j kapi_begin\n"
         "j kapi_fetch\n"
         "j kapi_wait\n"
         "j kapi_end\n"
@@ -104,11 +103,7 @@ NORETURN brisc_main(void) {
   x -= x >= 10 ? 3 : 1;
   write32(CORE_X, x);
   write32(CORE_Y, y);
-  write32(CORE_ID, x * 10 + y);
   write32(CORE_NOC, node & 0xFFF);
-  write32(GRID_X, GRID_COLS);
-  write32(GRID_Y, 10);
-  write32(NUM_WORKERS, GRID_COLS * 10 - 2);
   write32(STEP_EPOCH, 0);
   write32(COLUMN_DONE, 0);
 
@@ -134,6 +129,12 @@ NORETURN brisc_launch(u32 last) {
   u32 ep;
   WAIT_FAST((ep = read32(STEP_EPOCH)) != last);
   u32 slot = epoch_slot(ep), pcs = slot + SLOT_PC;
+  u32 grid = read32(slot + SLOT_GRID), gy = grid >> 8 & 255;
+  write32(GRID_X, grid & 255);
+  write32(GRID_Y, gy);
+  write32(NUM_WORKERS, grid >> 16);
+  write32(CORE_ID, read32(CORE_X) * gy + read32(CORE_Y));
+  fence();
   invalidate_icache();  // the CP rewrote this code slot
   u32 pc = read32(pcs), trisc = active_triscs(pcs);
   if (read32(pcs + 4)) write32(NCRISC_GO, slot);

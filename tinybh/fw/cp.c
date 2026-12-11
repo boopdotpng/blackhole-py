@@ -37,10 +37,10 @@ static void send_dest(u32 local, u32 remote, u32 size, u32 acked) {
 
 static void exec(const u32 *p) {
   u32 kern = p[2], kern_bytes = p[3], args_lo = p[4], args_hi = p[5], args_bytes = MIN(p[7], ARG_BYTES);
-  u32 nworkers = p[6] >> 8;
+  u32 nworkers = p[6] >> 8, gy = p[6] & 255;
   // a program in host memory (tinygrad's command buffers can't write the CP's L1): into the kernel cache first
   if (p[1] & EXEC_FETCH) noc_read(p[8], p[9], 0, kern_bytes, kern);
-  set_dest(p[6] & 0xFF, nworkers);
+  set_dest(gy, nworkers);
 
   u32 next_slot = slot_parity ^ 1u, buf = CP_DISPATCH_BUF, off = SLOT_PC;
   u32 code = CODE_SLOT_BASE + next_slot * CODE_SLOT_BYTES;
@@ -49,6 +49,7 @@ static void exec(const u32 *p) {
     u32 pc = read32(kern + 4 * r);
     write32(buf + SLOT_PC + 4 * r, pc ? code + pc - PROG_HDR_BYTES : 0);
   }
+  write32(buf + SLOT_GRID, (nworkers + gy - 1) / gy | MIN(gy,nworkers) << 8 | nworkers << 16);
   write32(buf + SLOT_CTRL_BYTES, read32(kern + 20));
   if (args_bytes && (args_lo || args_hi)) {
     noc_read(args_lo, args_hi, 0, args_bytes, buf);

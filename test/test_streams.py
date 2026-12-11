@@ -75,6 +75,23 @@ class TestStreams(unittest.TestCase):
       self._copy(name, n, chunk, per, rw, ro, ww, wo, exp)
       if bench: self._copy(name, n, chunk, per, rw, ro, ww, wo, exp, fifo=False)
 
+  def test_fifo_mode_across_launches(self):
+    # Both roles release the NIU to the next kernel, including across changes of issuance mode.
+    for fifo in (True,False,True):
+      self._copy("alternating NIU mode", 1024, 512, 1, ((0,512),), 0, ((0,512),), 0, lambda s:s, fifo=fifo, reps=1)
+
+  def test_packed_scalar_writes(self):
+    src_np = np.arange(64*16, dtype=np.uint32)
+    src = bh.array(src_np, device=self.dev)
+    initial = np.full(66, 0x12345678, dtype=np.uint32)
+    dst = bh.array(initial, device=self.dev)
+    geom = dict(cb=CB, slot_bytes=64, depth=3, counter=COUNTER, chunk=4, per_slot=1, total=64)
+    read = streams.Stream(False, 0, walk=((0,64),), **geom)
+    write = streams.Stream(True, 1, off=4, walk=((0,4),), **geom)
+    self.assertEqual(self._execute(streams.images([read,write]), [src.addr,dst.addr], self.dev.launch_grid((1,))), [0])
+    initial[1:-1] = src_np[::16]
+    np.testing.assert_array_equal(dst.numpy(), initial)
+
   def test_gather_scatter(self):
     """Small runs `pitch` apart: request-bound, where issuing through the NIU FIFO should pay."""
     bench = os.environ.get("BENCH")
@@ -190,7 +207,7 @@ class TestStreams(unittest.TestCase):
              ([replace(rd, total=3)], 1, 13)]
     for desc, index, code in cases:
       with self.subTest(code=code):
-        imgs = {"brisc": streams.stub(0, streams.table([inactive, *desc]))}
+        imgs = {"brisc": streams.mover(0, [inactive, *desc])}
         self.assertEqual(self._execute(imgs, [src.addr], g), [1 << 24 | index << 16 | code])
     # STREAMS_PER_ENGINE depth-4 readers on either engine may use all their CB space.
     # One more descriptor fails in setup even with nobody running the CB peer.
@@ -209,25 +226,6 @@ class TestStreams(unittest.TestCase):
     # A contiguous writer also has to return when the producer is absent.
     wr = replace(rd, write=True, walk=((0, 64),))
     self.assertEqual(self._execute(streams.images([wr]), [src.addr], g), [2 << 24 | 13])
-
-  def test_stale_fifo_fallback(self):
-    from pathlib import Path
-    fixture = Path(__file__).with_name("stream_fifo_fixture.c").resolve()
-    code = fw.compile([fixture, "noc.c"], 0, fw.CODE_SLOT_BYTES, ("-flto", "-mcmodel=medany"))   # PC-relative: runs from either code slot
-    grid = self.dev.launch_grid((1,))
-    core, = self.dev.grid_workers(grid)
-    data = np.arange(256, dtype=np.uint8)
-    src = bh.array(data, device=self.dev)
-    rd = streams.Stream(False, 0, CB, 64, 4, COUNTER, 64, 1, 4, walk=((0, 64),))
-    args = struct.pack("<Q", src.addr) + streams.table([rd])
-    addr, size = self.dev.load_code({"brisc": code}, ctrl_bytes=128)
-    for mask, err in ((0xffffefff, 1 << 30), (0xffffffff, 0)):
-      self.dev.card.write32(core, fw.ENGINE_ERR, 0)
-      self.dev.card.write32(core, COUNTER + 64, mask)
-      self.dev.card.write(core, CB, bytes(256))
-      self.dev._launch_exec(addr, size, args, grid).wait(5)
-      self.assertEqual(self.dev.card.read32(core, fw.ENGINE_ERR), err)
-      self.assertEqual(self.dev.card.read(core, CB, 256), data.tobytes())
 
   def test_trisc2_producer(self):
     from bench.stream_tiles import peer
