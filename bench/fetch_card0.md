@@ -14,6 +14,11 @@ The queue-only firmware uses generated BRISC/NCRISC movers for all transfers. A 
 | Write | 138 | 512 | 426.7 | 426.5 |
 | Write | 138 | 4096 | 444.8 | 440.1 |
 
+With both operands multicast and C written, `python -m bench.fetch matmul --sizes 4096 --reps 5`
+measured 412.1 GB/s of DRAM traffic and 1053.2 GB/s at the CBs on 138 cores. The operand CBs
+received 702.1 GB/s. On the rectangular 13×10 grid the corresponding rates were 412.3, 1051.0,
+and 700.7 GB/s. The benchmark checked the input checksums and output buffers.
+
 ## Historical comparison at 3770cfc
 
 At this revision the engine ran two kinds of stream through one issuer. A **walk** stream follows the table's affine walk, as
