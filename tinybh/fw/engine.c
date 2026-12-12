@@ -104,10 +104,11 @@ enum { ENGINE_OFF, ENGINE_GENERAL, PLAIN_READY, PLAIN_INFLIGHT };
 typedef struct {
   Engine e;
 #ifdef DM_PROFILE
-  u32 prof[12], moved;
+  u32 prof[12];
 #endif
-  u32 live, ns, nq, slot, completion, deferred, coalesce;
-  u32 released, gate_seq, gate_mask;   // launch overlap (hw.h DONE_SEQ)
+  u8 live, ns, nq, released;   // engine mode, stream and queue counts, launch gate status
+  u32 slot, completion, deferred, coalesce;
+  u32 gate_seq, gate_mask;   // launch overlap (hw.h DONE_SEQ)
   unsigned char qs[DM_MAX_CBS];  // queue j -> stream
   Stream ss[DM_MAX_CBS];
 } State;
@@ -1007,6 +1008,32 @@ API void dm_wait(u32 addr, u32 value) {
   if (STATE->live) pump(STATE, addr, value);
   else WAIT_FAST(read32(addr) >= value);
   PROF(5, t0);
+}
+
+// BRISC, once the read queues have drained and released NoC0. Every rank sends its packed partial to the same offset on
+// every peer (including itself). Ack the payloads before publishing arrivals: the writes and atomics can take different VCs.
+API COLD void dm_exchange(u32 src, u32 dst, u32 stride, u32 ranks, u32 arrivals) {
+  u32 id = read32(CORE_ID), rank = id % ranks, gy = read32(GRID_Y);
+  // A peer's preceding kernel might still own the receive storage during launch overlap.
+  u32 prev = (read32(CUR_EPOCH) >> 1) - 1;
+  WAIT_FAST((int)(read32(DONE_SEQ) - prev) >= 0);
+  volatile u32 *c = CMD_BUF(0, WRITE_BUF);
+  noc_wait_idle(c);
+  c[TARG_LO] = src; c[TARG_MID] = 0; c[TARG_COORD] = read32(CORE_NOC);
+  c[RET_LO] = dst + rank * stride; c[RET_MID] = 0;
+  c[PACKET_TAG] = TID0 << 10;
+  c[CTRL] = CTRL_WRITE | CTRL_RESP_MARKED | STATIC_VC(1);
+  c[AT_LEN_BE] = stride; c[AT_LEN_BE_1] = 0; c[AT_DATA] = 0; c[BRCST_EXCLUDE] = 0;
+  for (u32 pass = 0; pass < 2; pass++) {
+    for (u32 peer = id - rank; peer < id - rank + ranks; peer++) {
+      u32 coord = ((peer % gy + 2) << 6) | noc_x(peer / gy);
+      if (pass) noc_atomic_inc(0, arrivals, coord);
+      else { noc_wait_idle(c); c[RET_COORD] = coord; noc_send(c); }
+    }
+    noc_wait_idle(c);
+    wait_zero(OUTSTANDING(0, TID0));
+  }
+  WAIT_FAST(read32(arrivals) == ranks);
 }
 
 API COLD void dm_end(void) {

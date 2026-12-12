@@ -57,6 +57,7 @@
                                   // Rows of row-major storage (hi = 16 lo) or of tiled faces (lo = a face row's bytes).
 #define DM_WAIT          0x244    // (addr, value): keep the engine running until the u32 at addr >= value
 #define DM_END           0x248    // (): run until every slot queued has moved, then release the NIU
+#define DM_EXCHANGE      0x24C    // (src, dst, stride, ranks, arrivals): BRISC all-gather after DM_END (see mover.h)
 #define DM_MORE          (1u << 27)
 // The table: DM_HDR_WORDS words {CBs | DM_NO_FIFO, window} then per CB DM_CB_WORDS words {cb, slot, mode, ctrl}.
 #define DM_HDR_WORDS     2

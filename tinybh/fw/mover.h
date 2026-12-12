@@ -21,5 +21,9 @@
 #define dm_part(cb, arg, off, bytes, runs, stride) dm_slot(cb, arg, off, (bytes) | DM_MORE, runs, stride)
 #define dm_wait(addr, value) ((void (*)(u32, u32))DM_WAIT)(addr, value)
 #define dm_end() ((void (*)(void))DM_END)()
+// Once after dm_end per exchange buffer. Contiguous groups of ranks workers, each contributing stride bytes (a whole number of
+// 64-byte granules, at most one NoC burst). dst holds ranks slots, arrivals is a dedicated zeroed control word.
+#define dm_exchange(src, dst, stride, ranks, arrivals) \
+  ((void (*)(u32, u32, u32, u32, u32))DM_EXCHANGE)(src, dst, stride, ranks, arrivals)
 
 #define MOVER(fn) __asm__(".section .entry,\"ax\"\n call " #fn "\n li t0, " STR(RETURN_PC) "\n lw t0, 0(t0)\n jr t0\n .text\n")

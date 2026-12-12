@@ -75,4 +75,4 @@ def worker_image(cols: int, dram_banks: int = DRAM_BANKS, profile: bool = bool(o
   """DM_PROFILE=1: the engine counts cycles per phase (fw/engine.c, hw.h DM_PROF)."""
   _banks(dram_banks)
   return compile(["worker.c", "noc.c", "engine.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 ("-flto", "-O2", "-Wl,--relax", f"-DGRID_COLS={cols}", *(["-DDM_PROFILE"] if profile else [])))
+                 ("-flto", "-Oz" if profile else "-O2", "-Wl,--relax", f"-DGRID_COLS={cols}", *(["-DDM_PROFILE"] if profile else [])))
