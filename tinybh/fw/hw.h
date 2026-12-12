@@ -22,12 +22,18 @@
 #define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_GRID        0x94     // logical gx | gy << 8 | worker count << 16
+#define SLOT_PROFILE     0x98     // bracket the launch with the five Tensix perf counter banks
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_CTRL_BYTES  0xA0     // kernel control bytes to zero on return (<= CTRL_MAX)
-#define SLOT_BYTES       0xA4     // bytes the CP sends per slot
+#define SLOT_GATE        0xA4     // args an earlier launch of the batch writes: their reads wait for DONE_SEQ (launch overlap)
+#define SLOT_BYTES       0xA8     // bytes the CP sends per slot
 #define ARG_BYTES        128
 
-#define COLUMN_DONE      0x1C0    // column leader's local arrival counter (ENGINE_ERR at 0x1C4, below)
+#define COLUMN_DONE      0x1C0    // column leader's local arrival counter, + 0x20 for odd epochs (DM_ERR at 0x1C4, below)
+// Launch overlap: a worker starts the next launch as soon as it finishes its own part of the last one. Its reads of buffers an
+// earlier launch writes, its writes and its shared CBs wait until the CP publishes that every earlier launch has finished.
+#define DONE_SEQ         0x1D0    // CP -> worker: the last launch sequence number every worker has finished
+#define CUR_EPOCH        0x1D4    // the epoch this worker runs (STEP_EPOCH may already announce the next launch)
 
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END);
 // launch `epoch` runs from code slot epoch & 1 (same parity as its dispatch slot); kernel data starts at CTRL_BASE.
@@ -36,46 +42,52 @@
 #define CODE_SLOT_BASE   0x4000
 #define CODE_SLOT_BYTES  0x4000   // bytes per executable kernel image
 #define CTRL_BASE        0xC000   // CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
-// Kernel API: a jump at a fixed address under 2 KiB (worker.c), so a kernel in either code slot calls it with one
-// `jalr ra, KAPI_FETCH(zero)`. Standard calling convention.
-#define KAPI_BEGIN       0x23C    // (table, slot, role): start the engine on the table's streams of this role; returns at once
-#define KAPI_FETCH       0x240    // (queue, arg, off, bytes, runs, stride): queue one slot on a queue; a
-                                  // program can also write the entry itself (ENGINE_RING) and call KAPI_KICK (fw/kapi.h)
-#define KAPI_WAIT        0x244    // (addr, value): run the engine until the u32 at addr >= value
-#define KAPI_END         0x248    // (): close every queue, run the engine until every stream is done, release the NIU
-#define KAPI_KICK        0x24C    // (queue): `kick` entries are pending: issue them (fw/kapi.h's eng_fetch calls it)
-// Stream engine (fw/streams.c). A table is STREAMS_HDR_WORDS words {flags, n_streams, 0, 0} then n_streams x
-// STREAM_WORDS words:
-#define ENGINE_ERR       0x1C4    // sticky (host clears): role + 1 << 24 | stream << 16 | code; bit 30 + role: FIFO had stale entries
-#define STREAMS_PER_ENGINE 12      // descriptors per engine: a software limit (state in each RISC's private RAM, ENGINE_STATE)
-#define QUEUES_PER_ENGINE 12
-#define QUEUE_SLOTS      16        // entries a queue holds; a kick that finds it full runs the engine until half are issued
-// Queue j of an engine (the j-th CB descriptor of that role) is at QUEUE_ADDRESS(j) in the
-// RISC's private RAM: u32 pushed (entries), slots (complete slots: entries without MORE), both the program's; issued
-// (slots), taken (entries), kick (slots pending before the program kicks), all the engine's; 3 words pad; then QUEUE_SLOTS
-// entries of 3 words {off, stride, bytes | runs << 20 | more << 27 | arg << 28} (bytes < 1 MiB, runs < 128) at
-// (i % QUEUE_SLOTS). An entry with MORE continues its slot: the next entry's runs land after it. A slot is at most
-// QUEUE_SLOTS / 2 entries.
-#define QUEUE_BYTES      224
+// Data movers (fw/mover.h, fw/engine.c): a BRISC / NCRISC program computes the addresses of its CBs' slots and queues them;
+// the firmware's DMA engine moves them. BRISC moves the read CBs (DRAM -> L1, NoC0), NCRISC the write CBs (L1 -> DRAM,
+// NoC1) and the column multicasts of read CBs. Each call is a jump at a fixed address under 2 KiB (worker.c), so a
+// program in either code slot calls it with one `jalr ra, DM_SLOT(zero)`. Standard calling convention.
+#define DM_BEGIN         0x23C    // (table, slot): start the engine on the table's CBs of this RISC; returns at once
+#define DM_SLOT          0x240    // (cb, arg, off, bytes, runs, stride): the next slot of this RISC's cb-th CB (counting
+                                  // its CBs in table order): `runs` runs of `bytes` from kernel argument `arg`'s buffer
+                                  // at off + r * stride, back to back in the slot (bytes < 1 MiB, runs < 128, arg < 16).
+                                  // bytes | DM_MORE: the slot continues with the next call's runs (N-D boxes, cat)
+                                  // A gather: a part of 0 runs, (cb, arg, table, n | DM_MORE, 0, hi), then the part whose
+                                  // runs it addresses, (cb, arg, base, bytes, runs, lo): run r is at base + (i >> 4) * hi +
+                                  // (i & 15) * lo, i = the int32 at L1 address table + 4r clamped to [0, n) (n < 1 Mi).
+                                  // Rows of row-major storage (hi = 16 lo) or of tiled faces (lo = a face row's bytes).
+#define DM_WAIT          0x244    // (addr, value): keep the engine running until the u32 at addr >= value
+#define DM_END           0x248    // (): run until every slot queued has moved, then release the NIU
+#define DM_MORE          (1u << 27)
+// The table: DM_HDR_WORDS words {CBs | DM_NO_FIFO, window} then per CB DM_CB_WORDS words {cb, slot, mode, ctrl}.
+#define DM_HDR_WORDS     2
+#define DM_NO_FIFO       (1u << 31) // issue each request and wait for it to leave (debugging; the NIU FIFO otherwise)
+                                  // window: requests in flight per RISC (0: 16, and the CBs' batch size on > 64 cores)
+#define DM_CB_WORDS      4
+#define DM_CB            0        // L1 address of slot 0
+#define DM_SLOT_BYTES    1        // L1 bytes between slots
+#define DM_MODE          2        // depth (reads 1..DM_MAX_DEPTH, writes 1..255) | DM_WRITE | share | group << 16
+#define DM_CTRL          3        // the CB's control block (16-byte aligned, DM_CTRL_SHARE bytes plain or DM_CTRL_BYTES shared): full
+                                  // count at +0 (the producer's), freed count at +32 (the consumer's), shared state
+#define DM_WRITE         0x100    // L1 -> DRAM (NCRISC); else DRAM -> L1 (BRISC)
+// Shared reads: every member of the CB queues the same slots. Each slot is read from DRAM by one member, its leader,
+// and multicast to the rest. The firmware sets the routes: reads on NoC0, rows and the whole grid multicast on NoC0
+// (BRISC), columns on NoC1 (NCRISC). NCRISC also runs the members' side (arrivals, credits): a kernel with a shared
+// read needs an NCRISC program even without write CBs.
+#define DM_ROW           0x200    // my logical row (13 or 14 workers on p150), the leader rotating slot by slot
+#define DM_COL           0x400    // my logical column (8 or 10 workers), the leader rotating
+#define DM_ALL           0x600    // every worker of the launch, core 0 leading (the CP and DMA cores excluded)
+                                  // group << 16 (DM_ROW / DM_COL): the line splits into consecutive groups of `group`
+                                  // (the last may be shorter), each its own CB; 0: the whole line
+#define DM_MAX_DEPTH     8        // read slots (multicast arrival and credit arrays). Writes use the full 8-bit depth.
+#define DM_MAX_CBS       12       // per RISC, column multicasts included (state in the RISC's private RAM, DM_STATE)
+#define DM_CTRL_BYTES    320
+#define DM_CTRL_SHARE    64       // shared state in the control block
+#define DM_ERR           0x1C4    // sticky (host clears): role + 1 << 24 | CB << 16 | code; bit 30 + role: FIFO had stale entries
+#define DM_PROF          0x17F800 // DM_PROFILE builds: 12 u32 per role, banks 64 bytes apart (fw/engine.c)
+#define DM_QUEUE_SLOTS   16       // entries a queue holds; a full queue runs the engine until half of it is issued
+#define DM_QUEUE_BYTES   224
 // The first nine queues fit below RETURN_PC. The others start just beyond that reserved area.
-#define QUEUE_ADDRESS(j) (ENGINE_RING + (j) * QUEUE_BYTES + ((j) >= 9 ? 32 : 0))
-#define Q_MORE           (1u << 27)
-#define STREAM_MAX_DEPTH 8
-#define STREAMS_HDR_WORDS 4
-#define STREAMS_NO_FIFO  1        // header flag: issue with the poll-per-request path
-#define STREAM_WORDS     8
-#define S_FLAGS          0        // bit 0: write (CB -> DRAM, NCRISC)
-#define S_SINK           2        // S_FLAGS bit, write streams: free each full slot without sending it (read benchmarks)
-#define S_OTHER          4        // S_FLAGS bit: run on the other engine (a read on NCRISC / NoC1, a write on BRISC / NoC0)
-#define S_CB             1        // L1 address of slot 0
-#define S_SLOT_BYTES     2        // L1 stride between slots
-#define S_DEPTH          3        // slots (1..STREAM_MAX_DEPTH)
-#define S_COUNTER        4        // L1 address of the CB's full count (freed count at + 32)
-#define S_MCAST          5       // multicast read: members | axis << 8 (0: along the grid row, 1: the column); 0 / 1: none;
-                                  // 255 members: every worker of my row / column (the last column is two short on p150)
-#define S_MGROUP         0x200    // S_MCAST bit: the row / column splits into consecutive groups of `members` (the last
-                                  // may be shorter), each its own multicast
-#define S_MSTATE         6       // multicast: 256 B of the control region (arrival words, credits)
+#define DM_QUEUE_ADDRESS(j) (DM_RING + (j) * DM_QUEUE_BYTES + ((j) >= 9 ? 32 : 0))
 #if CTRL_BASE != CODE_SLOT_BASE + 2 * CODE_SLOT_BYTES
 #error "worker control data must follow the two program slots"
 #endif
@@ -101,18 +113,24 @@
 #define PKT_SIGNAL       4        // p[2..3] address, p[4..5] value: store the u64 there
 #define PKT_TIMESTAMP    5        // p[2..3] address: store the u64 wall clock there
 #define PKT_COPY         7        // DMA queue: p[2..6] = dst lo/hi, src lo/hi, bytes
+#define EXEC_PROFILE     (1u << 1)
 #define EXEC_FETCH       (1u << 2) // PKT_EXEC flag: first read the program (kernel bytes) from NoC address p[8..9] into CP L1 at p[2]
+                                  // (kept in a cache by its id p[11], 0: fetch every time)
+#define EXEC_OVERLAP     (1u << 3) // PKT_EXEC flag: workers start it while the last launch drains. p[10]: args an earlier launch
+                                  // writes (their reads wait, as do every write and shared CB: hw.h DONE_SEQ)
 
-#define CP_WORK_DONE     0x40     // worker completion atomic-inc target
+#define CP_WORK_DONE     0x40     // worker completion atomic-inc target, + 0x10 for odd epochs
 #define CP_BRISC_BASE    0x200
 #define CP_BRISC_SIZE    0x3E00
 #define CP_SCRATCH       0x4000   // 128 B, 64B-aligned (signal read/write, timestamps)
 #define CP_GO_SRC        (0x4080 + (STEP_EPOCH & 63)) // epoch word, same 64B offset as STEP_EPOCH
+#define CP_DONE_SRC      (0x4080 + (DONE_SEQ & 63)) // DONE_SEQ word, same 64B offset
 #define CP_DISPATCH_BUF  0x4100   // staged dispatch slot
 #define CP_RING          0x5000   // the ring
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
-#define CP_KERNELS       0x18000  // kernel cache: every loaded kernel (header + code), written by the host, up to L1_SIZE
+#define CP_KERNELS       0x18000  // kernel cache: every loaded kernel (header + code), fetched from the host (cp.c load_kernel)
+#define CP_KERNELS_END   L1_SIZE
 
 // Kernel header (first 64 bytes of each kernel in CP_KERNELS)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20
@@ -139,9 +157,10 @@
 #define LOCAL_MEM                0xFFB00000  // each RISC's private data RAM
 #define RETURN_PC                (LOCAL_MEM + 0x7F0) // where fw.RET_STUB jumps at the end of a kernel (set at boot)
 #define TRISC_ID                 (LOCAL_MEM + 0x7F4) // this TRISC's index (0..2), set at boot
-#define ENGINE_RING              0xFFB00000  // BRISC / NCRISC: the stream engine's fetch queues (QUEUES_PER_ENGINE x QUEUE_BYTES)
-#define ENGINE_STATE             0xFFB00B00  // BRISC / NCRISC: the stream engine's state, to ENGINE_STATE_END
-#define ENGINE_STATE_END         0xFFB01A00  // the stack keeps 1.5 KiB below STACK_TOP
+#define MOVER_ROLE               (LOCAL_MEM + 0x7F4) // BRISC 0, NCRISC 1, set at boot
+#define DM_RING                  0xFFB00000  // BRISC / NCRISC: the DMA engine's queues (DM_MAX_CBS x DM_QUEUE_BYTES)
+#define DM_STATE                 0xFFB00B00  // BRISC / NCRISC: the DMA engine's state, to DM_STATE_END
+#define DM_STATE_END             0xFFB01A00  // the stack keeps 1.5 KiB below STACK_TOP
 #define STACK_TOP                0xFFB01FF0
 #define TRISC_STACK_TOP          0xFFB00FF0
 #define SOFT_RESET               0xFFB121B0

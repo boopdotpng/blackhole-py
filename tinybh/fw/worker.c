@@ -3,16 +3,15 @@
 #define SETC16(reg) (0xB2000000u | (reg) << 16)
 #define CP_COORD    ((10u << 6) | (GRID_COLS + 2))  // CP core: (right, 10)
 
-// The mover API starts at KAPI_BEGIN. Each entry is one jump at a fixed offset.
+// The data mover API starts at DM_BEGIN. Each entry is one jump at a fixed offset.
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP) "j brisc_main\n"
-        ".org " STR(KAPI_BEGIN - WORKER_FW_BASE) "\n"
-        ".globl eng_begin_entry\n"
-        "eng_begin_entry: j kapi_begin\n"
-        "j kapi_fetch\n"
-        "j kapi_wait\n"
-        "j kapi_end\n"
-        "j kapi_kick\n"
+        ".org " STR(DM_BEGIN - WORKER_FW_BASE) "\n"
+        ".globl dm_begin_entry\n"
+        "dm_begin_entry: j dm_begin\n"
+        "j dm_slot\n"
+        "j dm_wait\n"
+        "j dm_end\n"
         ".text\n"
         "brisc_ret: " SET_SP(STACK_TOP) "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP) "j ncrisc_main\n"
@@ -87,6 +86,12 @@ static void boot_subordinates(void) {
   for (u32 i = 0; i < 3; i++) tensix_idle(i);
 }
 
+static void perf_cmd(u32 cmd) {
+  // INSTRN_THREAD, TDMA_UNPACK, FPU, L1 and TDMA_PACK
+  static const u8 ctrls[] = {0x08, 0x14, 0x20, 0x38, 0xF8};
+  for (u32 i = 0; i < 5; i++) { u32 a = 0xFFB12000u + ctrls[i]; write32(a, 0); write32(a, cmd); }
+}
+
 static void zero_ctrl(u32 nbytes) {
   if (!nbytes) return;
   u32 end = CTRL_BASE + MIN(nbytes, CTRL_MAX);
@@ -106,6 +111,8 @@ NORETURN brisc_main(void) {
   write32(CORE_NOC, node & 0xFFF);
   write32(STEP_EPOCH, 0);
   write32(COLUMN_DONE, 0);
+  write32(COLUMN_DONE + 0x20, 0);
+  write32(DONE_SEQ, 0);
 
   noc_boot(0);
   reset_tensix();
@@ -115,6 +122,7 @@ NORETURN brisc_main(void) {
   fence();
 
   write32(RETURN_PC, (u32)brisc_ret);
+  write32(MOVER_ROLE, 0);
   brisc_launch(0);
 }
 
@@ -134,8 +142,10 @@ NORETURN brisc_launch(u32 last) {
   write32(GRID_Y, gy);
   write32(NUM_WORKERS, grid >> 16);
   write32(CORE_ID, read32(CORE_X) * gy + read32(CORE_Y));
+  write32(CUR_EPOCH, ep);
   fence();
   invalidate_icache();  // the CP rewrote this code slot
+  if (read32(slot + SLOT_PROFILE)) perf_cmd(1);
   u32 pc = read32(pcs), trisc = active_triscs(pcs);
   if (read32(pcs + 4)) write32(NCRISC_GO, slot);
   if (trisc) {
@@ -148,23 +158,26 @@ NORETURN brisc_launch(u32 last) {
 }
 
 NORETURN brisc_done(void) {
-  u32 ep = read32(STEP_EPOCH), slot = epoch_slot(ep), pcs = slot + SLOT_PC, trisc = active_triscs(pcs);
+  u32 ep = read32(CUR_EPOCH), slot = epoch_slot(ep), pcs = slot + SLOT_PC, trisc = active_triscs(pcs);
   for (u32 i = 0; i < 3; i++) if (trisc >> i & 1) tensix_idle(i);
   if (read32(pcs + 4)) WAIT_FAST(read32(NCRISC_GO) == 0);
+  if (read32(slot + SLOT_PROFILE)) perf_cmd(2);
   zero_ctrl(read32(slot + SLOT_CTRL_BYTES));
+  // the next launch may already be running elsewhere: count completions per epoch parity
+  u32 column_done = COLUMN_DONE + 0x20 * (ep & 1);
   if (read32(slot + SLOT_COLUMN_COMPLETION)) {
     // Logical row 7 (NoC row 9) exists even in the final column, shared with the CP and DMA.
     u32 xcoord = read32(CORE_NOC) & 63;
     if (read32(CORE_Y) != 7) {
-      noc_atomic_inc(0, COLUMN_DONE, (9u << 6) | xcoord);
+      noc_atomic_inc(0, column_done, (9u << 6) | xcoord);
       brisc_launch(ep);
     }
     u32 peers = xcoord == GRID_COLS + 2 ? 7 : 9;
-    WAIT_FAST(read32(COLUMN_DONE) == peers);
-    write32(COLUMN_DONE, 0);
+    WAIT_FAST(read32(column_done) == peers);
+    write32(column_done, 0);
     fence();
   }
-  noc_atomic_inc(0, CP_WORK_DONE, CP_COORD);
+  noc_atomic_inc(0, CP_WORK_DONE + 16 * (ep & 1), CP_COORD);
   brisc_launch(ep);
 }
 
@@ -181,6 +194,7 @@ NORETURN ncrisc_main(void) {
   configure_csr();
   noc_boot(1);
   write32(RETURN_PC, (u32)ncrisc_ret);
+  write32(MOVER_ROLE, 1);
   ncrisc_next();
 }
 

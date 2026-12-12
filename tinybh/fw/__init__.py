@@ -33,14 +33,14 @@ SECTIONS
     *(.bss .bss.* .sbss .sbss.* COMMON)
   }}
   ASSERT(. <= {base:#x} + {size:#x}, "image exceeds its slot")
-  ASSERT(!DEFINED(eng_begin_entry) || eng_begin_entry == {kapi:#x}, "the kernel API entry moved off KAPI_BEGIN")
+  ASSERT(!DEFINED(dm_begin_entry) || dm_begin_entry == {kapi:#x}, "the data mover API entry moved off DM_BEGIN")
   /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) }}
 }}
 """
 
 def compile(srcs: list, base: int, size: int, flags: tuple[str, ...] = ()) -> bytes:
   srcs = [HERE / s for s in srcs]
-  ld = LINK_LD.format(base=base, size=size, kapi=KAPI_BEGIN)
+  ld = LINK_LD.format(base=base, size=size, kapi=DM_BEGIN)
   key = hashlib.sha256(repr((CFLAGS, flags, srcs, ld)).encode())
   for p in (*SOURCES, *srcs): key.update(p.read_bytes())
   if (out := CACHE / f"{key.hexdigest()[:24]}.bin").exists(): return out.read_bytes()
@@ -71,7 +71,8 @@ def cp_image(dram_banks: int = DRAM_BANKS) -> bytes:
   return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE, ("-flto", "-Wl,--relax"))
 
 @functools.cache
-def worker_image(cols: int, dram_banks: int = DRAM_BANKS) -> bytes:
+def worker_image(cols: int, dram_banks: int = DRAM_BANKS, profile: bool = bool(os.environ.get("DM_PROFILE"))) -> bytes:
+  """DM_PROFILE=1: the engine counts cycles per phase (fw/engine.c, hw.h DM_PROF)."""
   _banks(dram_banks)
-  return compile(["worker.c", "noc.c", "streams.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 ("-flto", "-Wl,--relax", f"-DGRID_COLS={cols}"))
+  return compile(["worker.c", "noc.c", "engine.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
+                 ("-flto", "-O2", "-Wl,--relax", f"-DGRID_COLS={cols}", *(["-DDM_PROFILE"] if profile else [])))

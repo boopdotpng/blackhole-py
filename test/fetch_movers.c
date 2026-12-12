@@ -1,7 +1,7 @@
 // Data-mover programs for test/test_fetch.py and bench/fetch.py: what generated BRISC / NCRISC code does with the
-// engine's kernel API (fw/kapi.h). Each MODE computes its slots' addresses in plain code and queues them; the engine
+// data mover API (fw/mover.h). Each MODE computes its slots' addresses in plain code and queues them; the engine
 // does every NoC request. Defines come from streams.program.
-#include "kapi.h"
+#include "mover.h"
 
 static const u32 table[] = {TABLE};
 
@@ -14,14 +14,14 @@ INLINE u32 csr_instret(void) { u32 v; __asm__ volatile("csrr %0, 0xC02" : "=r"(v
 
 void mover(u32 slot) {
   u32 c0 = csr_cycle(), i0 = csr_instret();
-  eng_begin(table, slot, ROLE);
+  dm_begin(table, slot);
   u32 core = core_id();
   (void)core;
   u32 limit = 0;
   FEED_LIMIT
   u32 next = 0;
   if (next < limit) feed(core, next++);
-#define submit(...) do { eng_fetch(__VA_ARGS__); if (next < limit) feed(core, next++); } while (0)
+#define submit(...) do { dm_slot(__VA_ARGS__); if (next < limit) feed(core, next++); } while (0)
 #if MODE == 0   // contiguous: this core's dealt run of TOTAL slots of SIZE bytes (the walk stream's job, as calls)
   u32 q = TOTAL / CORES, r = TOTAL % CORES, start = core * q + MIN(core, r), n = core < CORES ? q + (core < r) : 0;
   for (u32 i = 0; i < n; i++) submit(Q, 0, (start + i) * SIZE, SIZE, 1, 0);
@@ -43,7 +43,7 @@ void mover(u32 slot) {
     submit(Q, 0, (r0 * C + c0) * TB, BC * TB, BR, C * TB);
   }
 #elif MODE == 2   // index gather (an embedding / X[samples]): ROWS row ids arrive in an index CB, then the rows they name
-  eng_wait(ICNT, 1);
+  dm_wait(ICNT, 1);
   const u32 *ids = (const u32 *)ICB;
   for (u32 i = 0; i < STEPS; i++) submit(Q, 1, ids[core * STEPS + i] * ROW, ROW, 1, 0);
   write32(ICNT + 32, 1);   // the index slot is free
@@ -68,13 +68,21 @@ void mover(u32 slot) {
     u32 p0 = (3 * k / 5) % (P - BP + 1), r0 = (7 * k / 16) % (R - BR + 1), c0 = (k * 5) % (C - BC + 1);
     for (u32 p = 0; p < BP; p++) {
       u32 off = (((p0 + p) * R + r0) * C + c0) * TB;
-      if (p + 1 < BP) eng_fetch_part(Q, p & 1, off, BC * TB, BR, C * TB);   // planes alternate between two copies
+      if (p + 1 < BP) dm_part(Q, p & 1, off, BC * TB, BR, C * TB);   // planes alternate between two copies
       else submit(Q, p & 1, off, BC * TB, BR, C * TB);
     }
   }
+#elif MODE == 8   // row gather / scatter (fw/hw.h DM_SLOT): each slot RUNS runs of BYTES at BASE + (i >> 4) * HI + (i & 15) * LO,
+                  // i the next id of an index table an index CB lands in L1 (NCRISC: reads it once BRISC's walk landed it)
+  dm_wait(ICNT, 1);
+  for (u32 i = 0; i < STEPS; i++) {
+    u32 k = core * STEPS + i;
+    dm_part(Q, ARG, ICB + k * RUNS * 4, N | DM_MORE, 0, HI);
+    submit(Q, ARG, BASE, BYTES, RUNS, LO);
+  }
 #endif
   while (next < limit) feed(core, next++);
-  eng_end();
+  dm_end();
 #ifdef PROFILE
   write32(PROFILE, csr_cycle() - c0);
   write32(PROFILE + 4, csr_instret() - i0);

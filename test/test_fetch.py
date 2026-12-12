@@ -1,4 +1,4 @@
-"""Queue streams (fw/streams.c KAPI_FETCH) on card 0: a C program (test/fetch_movers.c) computes each slot's addresses
+"""Address programs (fw/mover.h dm_slot) on card 1: a C program (test/fetch_movers.c) computes each slot's addresses
 the way generated code would and queues them; the engine issues every request. Each test copies through a CB (the
 other side a walk stream) and checks the output byte for byte.
 
@@ -20,20 +20,20 @@ class TestFetch(unittest.TestCase):
     global bh, streams
     import tinybh as bh
     from tinybh import streams
-    cls.dev = bh.Device(int(os.getenv("CARD", "0")))
+    cls.dev = bh.Device(int(os.getenv("CARD", "1")))
 
-  def run_kernel(self, imgs, args, grid, ctrl=256):
+  def run_kernel(self, imgs, args, grid, ctrl=2 * fw.DM_CTRL_BYTES):
     workers = self.dev.grid_workers(grid)
-    for core in workers: self.dev.card.write32(core, fw.ENGINE_ERR, 0)
+    for core in workers: self.dev.card.write32(core, fw.DM_ERR, 0)
     addr, size = self.dev.load_code(imgs, ctrl_bytes=ctrl)
     self.dev._launch_exec(addr, size, struct.pack("<16Q", *args, *[0] * (16 - len(args))), grid).wait(30)
-    errs = {c: hex(e) for c in workers if (e := self.dev.card.read32(c, fw.ENGINE_ERR))}
-    self.assertEqual(errs, {}, "ENGINE_ERR")
+    errs = {c: hex(e) for c in workers if (e := self.dev.card.read32(c, fw.DM_ERR))}
+    self.assertEqual(errs, {}, "DM_ERR")
 
   def mover(self, role, desc, **defs):
     tbl = desc
     imgs = {("ncrisc" if role else "brisc"): streams.program(MOVERS, tbl, ROLE=role, **defs)}
-    if any((s.write != s.other) != bool(role) for s in desc): imgs["brisc" if role else "ncrisc"] = streams.mover(1 - role, tbl)
+    if 1 - role in streams.roles(desc): imgs["brisc" if role else "ncrisc"] = streams.mover(1 - role, tbl)
     return imgs
 
   def test_boxes(self):
@@ -87,13 +87,61 @@ class TestFetch(unittest.TestCase):
     idx, rows = bh.array(ids, device=self.dev), bh.array(rows_np, device=self.dev)
     out = bh.zeros((cores * steps * ROW // 4,), np.uint32, device=self.dev)
     ib = (ids.nbytes + 63) & ~63
-    icb, icnt, cb = CB, COUNTER + 64, CB + ib
+    icb, icnt, cb = CB, COUNTER + fw.DM_CTRL_BYTES, CB + ib
     ird = streams.Stream(False, 0, icb, ib, 1, icnt, ids.nbytes, 1, 1, walk=((0, ids.nbytes),))
     rd = streams.Stream(False, 1, cb, ROW, 4, COUNTER, ROW, 1, 0, cores, queue=True)
     wr = streams.Stream(True, 2, cb, ROW, 4, COUNTER, ROW, 1, cores * steps, cores, walk=((0, ROW),))
     self.run_kernel(self.mover(0, [ird, rd, wr], MODE=2, Q=1, STEPS=steps, ROW=ROW, ICB=icb, ICNT=icnt),
                     [idx.addr, rows.addr, out.addr], grid)
     np.testing.assert_array_equal(out.numpy().view(np.uint32).reshape(-1, ROW // 4), rows_np.reshape(V, -1)[ids])
+
+  def test_row_gather(self):
+    """Per-row gather (BRISC) and scatter (NCRISC): every run of a slot at an offset from an int32 index table in L1, clamped
+    to [0, N): rows of row-major storage (HI = 16 LO) and rows of tiled faces (LO a face row, HI a tile)."""
+    cores, steps, runs = 138, 4, 16
+    n_ids = cores * steps * runs
+    for write in (False, True):
+      for name, BYTES, LO, HI in (("rows", 128, 512, 16 * 512), ("faces", 64, 64, 4096)):
+        with self.subTest(write=write, layout=name):
+          grid = self.dev.launch_grid((cores,))
+          rng = np.random.default_rng(7 + write)
+          if not write:
+            N = 1000
+            ids = rng.integers(-40, N + 40, n_ids).astype(np.int32)   # out of range ids clamp
+          else:   # every row written once: unique ids, one past each end clamping onto the unused first and last rows
+            N = n_ids + 2
+            ids = (rng.permutation(n_ids) + 1).astype(np.int32)
+            ids[5], ids[9] = N + 77, -5
+          clamp = np.clip(ids, 0, N - 1)
+          span = (N - 1 >> 4) * HI + 15 * LO + 64 * 3 + BYTES
+          span = (span + 4095) & ~4095
+          base = 64 * 3
+          ib = (ids.nbytes + 63) & ~63
+          idx = bh.array(ids.view(np.uint32), device=self.dev)
+          icb, icnt, cb = CB, COUNTER + fw.DM_CTRL_BYTES, CB + ib
+          slot = runs * BYTES
+          def at(i): return base + (i >> 4) * HI + (i & 15) * LO
+          ird = streams.Stream(False, 0, icb, ib, 1, icnt, ids.nbytes, 1, 1, walk=((0, ids.nbytes),))
+          if not write:
+            src_np = rng.integers(0, 1 << 32, span // 4, dtype=np.uint32)
+            src, out = bh.array(src_np, device=self.dev), bh.zeros((cores * steps * slot // 4,), np.uint32, device=self.dev)
+            rd = streams.Stream(False, 1, cb, slot, 4, COUNTER, slot, 1, 0, cores, queue=True)
+            wr = streams.Stream(True, 2, cb, slot, 4, COUNTER, slot, 1, cores * steps, cores, walk=((0, slot),))
+            self.run_kernel(self.mover(0, [ird, rd, wr], MODE=8, Q=1, ARG=1, STEPS=steps, RUNS=runs, N=N, BASE=base, BYTES=BYTES,
+                                       LO=LO, HI=HI, ICB=icb, ICNT=icnt), [idx.addr, src.addr, out.addr], grid)
+            b = src_np.view(np.uint8)
+            want = np.concatenate([b[at(i):at(i) + BYTES] for i in clamp.tolist()])
+            np.testing.assert_array_equal(out.numpy().view(np.uint8), want)
+          else:
+            src_np = rng.integers(0, 1 << 32, cores * steps * slot // 4, dtype=np.uint32)
+            src, out = bh.array(src_np, device=self.dev), bh.zeros((span // 4,), np.uint32, device=self.dev)
+            rd = streams.Stream(False, 1, cb, slot, 4, COUNTER, slot, 1, cores * steps, cores, walk=((0, slot),))
+            wr = streams.Stream(True, 2, cb, slot, 4, COUNTER, slot, 1, 0, cores, queue=True)
+            self.run_kernel(self.mover(1, [ird, rd, wr], MODE=8, Q=0, ARG=2, STEPS=steps, RUNS=runs, N=N, BASE=base, BYTES=BYTES,
+                                       LO=LO, HI=HI, ICB=icb, ICNT=icnt), [idx.addr, src.addr, out.addr], grid)
+            want = np.zeros(span, np.uint8)
+            for r, i in enumerate(clamp.tolist()): want[at(i):at(i) + BYTES] = src_np.view(np.uint8)[r * BYTES:(r + 1) * BYTES]
+            np.testing.assert_array_equal(out.numpy().view(np.uint8), want)
 
   def test_cat(self):
     """Slots from two buffers (per-entry kernel argument)."""
@@ -126,24 +174,23 @@ class TestFetch(unittest.TestCase):
     np.testing.assert_array_equal(out.numpy().view(np.uint32).reshape(n, -1), want)
 
   def test_multicast_queue(self):
-    """A queue shared by a whole row (NoC0) or column (NoC1, the last column 8 deep) of the 138-core grid: every member
-    queues the same slots, each slot's leader reads it and multicasts it."""
+    """A queue shared by a whole row (NoC0) or column (NoC1, the last column 8 deep) of the 138-core grid, or groups of
+    them: every member queues the same slots, each slot's leader reads it and multicasts it."""
     SIZE, steps = 2048, 16
     grid = self.dev.launch_grid(None)
     gx, gy, cores = grid
-    for axis, members, group in ((0, 255, False), (1, 255, False), (1, 3, True), (0, 4, True)):
-      with self.subTest(axis=axis, members=members):
+    for axis, group in ((0, 0), (1, 0), (1, 3), (0, 4)):
+      with self.subTest(axis=axis, group=group):
         lines = gx if axis else gy
         src_np = np.random.default_rng(6 + axis).integers(0, 1 << 32, lines * steps * SIZE // 4, dtype=np.uint32)
         src = bh.array(src_np, device=self.dev)
         line = steps * SIZE
         out = bh.zeros((gx * gy * line // 4,), np.uint32, device=self.dev)
-        rd = streams.Stream(False, 0, CB, SIZE, 4, COUNTER, SIZE, 1, 0, cores, queue=True, members=members, group=group, axis=axis,
-                            mstate=COUNTER + 256, other=bool(axis))
+        rd = streams.Stream(False, 0, CB, SIZE, 4, COUNTER, SIZE, 1, 0, cores, queue=True, share=("row", "col")[axis], group=group)
         wr = streams.Stream(True, 1, CB, SIZE, 4, COUNTER, SIZE, 1, steps, walk=((0, SIZE),), xstride=gy * line,
-                            ystride=line, other=bool(axis))
-        self.run_kernel(self.mover(axis, [rd, wr], MODE=5, Q=0, ARG=0, PERM=5, STEPS=steps, SIZE=SIZE, AXIS=axis), [src.addr, out.addr],
-                        grid, ctrl=512)
+                            ystride=line)
+        self.run_kernel(self.mover(0, [rd, wr], MODE=5, Q=0, ARG=0, PERM=5, STEPS=steps, SIZE=SIZE, AXIS=axis), [src.addr, out.addr],
+                        grid)
         got = out.numpy().view(np.uint32).reshape(gx, gy, steps, -1)
         want = src_np.reshape(lines, steps, -1)[:, np.arange(steps) * 5 % steps]
         for x in range(gx):

@@ -3,7 +3,7 @@
 Run with python -m bench.stream_tiles. Faces are tightly packed in DRAM. The L1
 slot includes space for every read phase. Times include launch overhead.
 """
-import argparse
+import argparse, os
 import struct
 import time
 from pathlib import Path
@@ -36,23 +36,23 @@ def measure(dev, grid, buf, size, depth, write, fifo, reps, profile, nstreams=1,
   slot_bytes = (size + (48 if size % 64 else 0) + 63) & ~63
   stride = (total * footprint) & ~63
   total = stride // footprint
-  desc = [streams.Stream(write, 0, CB + k * slot_bytes * depth, slot_bytes, depth, COUNTER + k * 64, chunk, per, total,
+  desc = [streams.Stream(write, 0, CB + k * slot_bytes * depth, slot_bytes, depth, COUNTER + k * fw.DM_CTRL_BYTES, chunk, per, total,
                          grid[2], off=k * stride, walk=((0, pitch),)) for k in range(nstreams)]
   images = streams.images(desc, fifo=fifo)
   images["trisc2" if write else "trisc0"] = peer(total, grid[2], depth, write, slot_bytes, 64 if size % 64 else 0, nstreams)
   args = struct.pack("<Q", buf.addr)
   if profile:
     images["ncrisc" if write else "brisc"] = streams.mover(int(write), desc, fifo=fifo, PROFILE=PROFILE)
-  addr, length = dev.load_code(images, ctrl_bytes=64*nstreams)
+  addr, length = dev.load_code(images, ctrl_bytes=fw.DM_CTRL_BYTES*nstreams)
   workers = dev.grid_workers(grid)
-  for core in workers: dev.card.write32(core, fw.ENGINE_ERR, 0)
+  for core in workers: dev.card.write32(core, fw.DM_ERR, 0)
   dev._launch_exec(addr, length, args, grid).wait(30)
   start = time.perf_counter()
   for _ in range(reps): ev = dev._launch_exec(addr, length, args, grid)
   ev.wait(30)
   elapsed = (time.perf_counter() - start) / reps
   for core in workers:
-    if err := dev.card.read32(core, fw.ENGINE_ERR): raise RuntimeError(f"{core} ENGINE_ERR {err:#x}")
+    if err := dev.card.read32(core, fw.DM_ERR): raise RuntimeError(f"{core} DM_ERR {err:#x}")
   row = [f"{nstreams * total / elapsed / 1e6:.3f}", f"{nstreams * total * size / elapsed / 1e9:.3f}"]
   if profile:
     local_slots = (total + grid[2] - 1) // grid[2]
@@ -71,19 +71,18 @@ def multicast(dev, gx, gy, size, depth, total, fifo=True, reps=3, seed=1):
   out = bh.zeros((gy, gx, total, size//4), np.uint32, device=dev)
   common = dict(slot_bytes=size, chunk=size, depth=depth, per_slot=1, total=total, walk=((0, size),))
   desc = [
-    streams.Stream(False, 0, CB, counter=COUNTER, members=gx, ystride=line, mstate=COUNTER+256, **common),
-    streams.Stream(False, 1, CB+ring, counter=COUNTER+64, other=True, members=gy, axis=1, xstride=line,
-                   mstate=COUNTER+512, **common),
-    streams.Stream(True, 2, CB+2*ring, counter=COUNTER+128, xstride=line, ystride=gx*line, **common),
+    streams.Stream(False, 0, CB, ctrl=COUNTER, share="row", ystride=line, **common),
+    streams.Stream(False, 1, CB+ring, ctrl=COUNTER+fw.DM_CTRL_BYTES, share="col", xstride=line, **common),
+    streams.Stream(True, 2, CB+2*ring, ctrl=COUNTER+2*fw.DM_CTRL_BYTES, xstride=line, ystride=gx*line, **common),
   ]
   imgs = streams.images(desc, fifo=fifo)
   imgs["trisc0"] = peer(total, 1, depth, False, size, count_streams=2)
-  imgs["trisc2"] = peer(total, 1, depth, True, size, cb=CB+2*ring, counter=COUNTER+128)
-  addr, length = dev.load_code(imgs, ctrl_bytes=768)
+  imgs["trisc2"] = peer(total, 1, depth, True, size, cb=CB+2*ring, counter=COUNTER+2*fw.DM_CTRL_BYTES)
+  addr, length = dev.load_code(imgs, ctrl_bytes=3*fw.DM_CTRL_BYTES)
   args = struct.pack("<3Q", inputs[0].addr, inputs[1].addr, out.addr)
   workers = dev.grid_workers(grid)
   for core in workers:
-    dev.card.write32(core, fw.ENGINE_ERR, 0)
+    dev.card.write32(core, fw.DM_ERR, 0)
     dev.card.write(core, CB+2*ring, bytes(ring))
   dev._launch_exec(addr, length, args, grid).wait(30)
   start = time.perf_counter()
@@ -93,7 +92,7 @@ def multicast(dev, gx, gy, size, depth, total, fifo=True, reps=3, seed=1):
   for x in range(gx):
     for y in range(gy):
       core = workers[x*gy+y]
-      if err := dev.card.read32(core, fw.ENGINE_ERR): raise RuntimeError(f"{core} ENGINE_ERR {err:#x}")
+      if err := dev.card.read32(core, fw.DM_ERR): raise RuntimeError(f"{core} DM_ERR {err:#x}")
       expected = (int(a[y,:,0].sum()) + int(b[x,:,0].sum())) & 0xffffffff
       if dev.card.read32(core, PROFILE+8) != expected: raise ValueError(f"{core} input checksum mismatch")
   expected = np.zeros((gy, gx, total, size//4), dtype=np.uint32)
@@ -120,7 +119,7 @@ def main():
   ap.add_argument("--reps", type=int, default=3)
   args = ap.parse_args()
   sizes = args.sizes or ((512, 2048) if args.multicast else SIZES)
-  dev = bh.Device(0)
+  dev = bh.Device(int(os.getenv("CARD", "1")))
   if args.multicast:
     print("gx,gy,size,depth,slots_per_core,us,DRAM_GB/s,CB_GB/s")
     for size in sizes:
