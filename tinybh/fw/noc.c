@@ -177,14 +177,19 @@ void queue_packet(const u32 *p, u32 scratch) {
   }
 }
 
-// Retire the ring's command buffers in order: read each into `stage`, `chunk` bytes at a time, and run its packets.
-NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p)) {
+// Retire the ring's command buffers in order: read each into `stage`, `chunk` bytes at a time, and run its packets. `idle`
+// (if any) runs while the ring is empty.
+NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p), void (*idle)(void)) {
   write32(QUEUE_RPTR, 0);
   fence();
   write32(QUEUE_READY, 1);
   fence();
   for (u32 retired = 0;;) {
-    WAIT_FAST(read32(QUEUE_WPTR) != retired);
+    while (read32(QUEUE_WPTR) == retired) {
+      if (idle) idle();
+      fence();
+    }
+    fence();
     u32 seq = ++retired, entry = ring + (seq % QUEUE_DEPTH) * QUEUE_ENTRY_BYTES;
     u32 lo = read32(entry), hi = read32(entry + 4), bytes = read32(entry + 8);
     for (u32 off = 0; off < bytes; off += chunk) {

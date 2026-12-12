@@ -33,14 +33,14 @@ def timed(dev, imgs, args, grid, ctrl, reps):
   return dt
 
 
-def stream(dev, cores, size, depth, write, queue, reps, mib, window=0):
+def stream(dev, cores, size, depth, write, queue, reps, mib):
   grid = dev.launch_grid((cores,))
   buf = bh.zeros(((mib if cores > 1 else max(1, mib // 8)) << 20,), np.uint8, device=dev)
   total = buf.nbytes // size
   s = streams.Stream(write, 0, CB, size, depth, COUNTER, size, 1, total, cores, walk=((0, size),), queue=queue)
   tbl, role = [s], int(write)
-  mover = (streams.program(MOVERS, tbl, ROLE=role, window=window, MODE=0, Q=0, TOTAL=total, CORES=cores, SIZE=size) if queue else
-           streams.mover(role, tbl, window=window))
+  mover = (streams.program(MOVERS, tbl, ROLE=role, MODE=0, Q=0, TOTAL=total, CORES=cores, SIZE=size) if queue else
+           streams.mover(role, tbl))
   imgs = {("ncrisc" if write else "brisc"): mover, ("trisc2" if write else "trisc0"): peer(total, cores, depth, write, size)}
   return total * size / timed(dev, imgs, [buf.addr], grid, fw.DM_CTRL_BYTES, reps) / 1e9
 
@@ -59,7 +59,7 @@ def boxes(dev, br, bc, tb, depth, steps, reps, cores=None, R=64):
   return cores * steps * slot / timed(dev, imgs, [src.addr], grid, fw.DM_CTRL_BYTES, reps) / 1e9
 
 
-def operands(dev, shape, size, depth, total, a, b, c, reps, seed=1, bgroup=0, window=0):
+def operands(dev, shape, size, depth, total, a, b, c, reps, seed=1, bgroup=0):
   """Matmul operand traffic on launch_grid(shape): A shared along grid rows (multicast on NoC0), B down grid columns
   (read on NoC0, multicast on NoC1), in column groups of `bgroup` (0: whole columns); c: write each core's output.
   Returns (seconds, DRAM GB/s, CB GB/s, A+B CB GB/s). Every core's input checksums and the whole output are checked."""
@@ -83,7 +83,7 @@ def operands(dev, shape, size, depth, total, a, b, c, reps, seed=1, bgroup=0, wi
     out = bh.zeros((gx, gy, total, size // 4), np.uint32, device=dev)
     desc.append(streams.Stream(True, len(ins), CB + k * ring, ctrl=COUNTER + fw.DM_CTRL_BYTES * k, xstride=gy * line,
                                ystride=line, **common))
-  imgs = streams.images(desc, window=window)
+  imgs = streams.images(desc)
   imgs["trisc0"] = peer(total, 1, depth, False, size, count_streams=nin)
   if c: imgs["trisc2"] = peer(total, 1, depth, True, size, cb=CB + nin * ring, counter=COUNTER + fw.DM_CTRL_BYTES * nin)
   args = [x.addr for x in ins] + ([out.addr] if c else [])
@@ -122,19 +122,17 @@ def main():
   ap.add_argument("--mib", type=int, default=96)
   ap.add_argument("--sizes", nargs="+", type=int)
   ap.add_argument("--depths", nargs="+", type=int)
-  ap.add_argument("--windows", nargs="+", type=int, default=[0], help="requests in flight per RISC (0: the default)")
   ap.add_argument("--groups", nargs="+", type=int, default=[10, 5, 2, 1])
   args = ap.parse_args()
   dev = bh.Device(args.card)
   if args.what == "stream":
-    print("dir,cores,size,depth,window,generated_GB/s,handwritten_GB/s")
+    print("dir,cores,size,depth,generated_GB/s,handwritten_GB/s")
     for write in (False, True):
       for cores in (1, dev.launch_grid(None)[2]):
         for size in args.sizes or (512, 1024, 2048, 4096):
           for depth in args.depths or (4,):
-            for window in args.windows:
-              t, q = (stream(dev, cores, size, depth, write, queue, args.reps, args.mib, window) for queue in (False, True))
-              print("write" if write else "read", cores, size, depth, window, f"{t:.1f}", f"{q:.1f}", sep=",", flush=True)
+            t, q = (stream(dev, cores, size, depth, write, queue, args.reps, args.mib) for queue in (False, True))
+            print("write" if write else "read", cores, size, depth, f"{t:.1f}", f"{q:.1f}", sep=",", flush=True)
   elif args.what == "boxes":
     print("cores,box,tile,depth,slot_B,boxes_64x64_GB/s,boxes_256x256_GB/s,contiguous_queue_GB/s")
     full = dev.launch_grid(None)[2]
@@ -145,27 +143,25 @@ def main():
           q = stream(dev, cores, br * bc * tb, depth, False, True, args.reps, args.mib)
           print(cores, f"{br}x{bc}", tb, depth, br * bc * tb, f"{small:.1f}", f"{big:.1f}", f"{q:.1f}", sep=",", flush=True)
   elif args.what == "matmul":
-    print("grid,size,depth,window,DRAM_GB/s,CB_GB/s,AB_CB_GB/s,4096^3_ceiling_TFLOPS")
+    print("grid,size,depth,DRAM_GB/s,CB_GB/s,AB_CB_GB/s,4096^3_ceiling_TFLOPS")
     for shape in ((13, 10), None):
       for size in args.sizes or (2048, 4096, 8192):
         for depth in args.depths or (4,):
-          for window in args.windows:
-            total = max(1, (args.mib << 20) // (130 * size))
-            dt, dram, cb, ab = operands(dev, shape, size, depth, total, True, True, True, args.reps, window=window)
-            gx, gy, cores = dev.launch_grid(shape)
-            print("13x10" if shape else "138", size, depth, window, f"{dram:.1f}", f"{cb:.1f}", f"{ab:.1f}",
-                  f"{matmul_ceiling(ab, gx, gy, cores):.0f}", sep=",", flush=True)
+          total = max(1, (args.mib << 20) // (130 * size))
+          dt, dram, cb, ab = operands(dev, shape, size, depth, total, True, True, True, args.reps)
+          gx, gy, cores = dev.launch_grid(shape)
+          print("13x10" if shape else "138", size, depth, f"{dram:.1f}", f"{cb:.1f}", f"{ab:.1f}",
+                f"{matmul_ceiling(ab, gx, gy, cores):.0f}", sep=",", flush=True)
   else:
     # projection.ttrv: BATCH 32 bfp8 tiles (1088 B) per weight block, multicast down a column of 10 (8 in the last column)
     # Column groups of g cores (g = 10: the whole column, as projection.ttrv; 1: every core reads its own copy)
-    print("grid,block_B,depth,window,group,weights_DRAM_GB/s,delivered_GB/s,us")
+    print("grid,block_B,depth,group,weights_DRAM_GB/s,delivered_GB/s,us")
     size = 32 * 1088
     for depth in args.depths or (2, 4):
-      for window in args.windows:
-        for g in args.groups:
-          total = max(1, (args.mib << 20) // (130 * size))
-          dt, dram, cb, ab = operands(dev, None, size, depth, total, False, True, False, args.reps, bgroup=g, window=window)
-          print("138", size, depth, window, g, f"{dram:.1f}", f"{cb:.1f}", f"{dt * 1e6:.0f}", sep=",", flush=True)
+      for g in args.groups:
+        total = max(1, (args.mib << 20) // (130 * size))
+        dt, dram, cb, ab = operands(dev, None, size, depth, total, False, True, False, args.reps, bgroup=g)
+        print("138", size, depth, g, f"{dram:.1f}", f"{cb:.1f}", f"{dt * 1e6:.0f}", sep=",", flush=True)
 
 
 if __name__ == "__main__": main()

@@ -37,4 +37,4 @@ void noc_send_rect_flush(u32 niu, u32 tid);
 
 // The queue cores (cp.c, dma.c): WAIT / SIGNAL / TIMESTAMP through `scratch` (128 B, 64-byte aligned), and the ring loop.
 void queue_packet(const u32 *p, u32 scratch);
-NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p));
+NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p), void (*idle)(void));

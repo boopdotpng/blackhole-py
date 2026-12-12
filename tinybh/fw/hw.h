@@ -22,7 +22,7 @@
 #define SLOT_ARGS        0x00     // 128 B kernel args (16 x u64)
 #define SLOT_PC          0x80     // KERNEL_PC[5] (brisc, ncrisc, trisc0, trisc1, trisc2; 0 = role inactive)
 #define SLOT_GRID        0x94     // logical gx | gy << 8 | worker count << 16
-#define SLOT_PROFILE     0x98     // bracket the launch with the five Tensix perf counter banks
+#define SLOT_PROFILE     0x98     // record the launch's counters (PMC_*)
 #define SLOT_COLUMN_COMPLETION 0x9C // full grid: one completion per worker column
 #define SLOT_CTRL_BYTES  0xA0     // kernel control bytes to zero on return (<= CTRL_MAX)
 #define SLOT_GATE        0xA4     // args an earlier launch of the batch writes: their reads wait for DONE_SEQ (launch overlap)
@@ -61,8 +61,8 @@
 #define DM_MORE          (1u << 27)
 // The table: DM_HDR_WORDS words {CBs | DM_NO_FIFO, window} then per CB DM_CB_WORDS words {cb, slot, mode, ctrl}.
 #define DM_HDR_WORDS     2
-#define DM_NO_FIFO       (1u << 31) // issue each request and wait for it to leave (debugging; the NIU FIFO otherwise)
-                                  // window: requests in flight per RISC (0: 16, and the CBs' batch size on > 64 cores)
+#define DM_NO_FIFO       (1u << 31) // issue each request and wait for it to leave (the NIU FIFO otherwise). The engine also falls
+                                  // back to this when the FIFO has stale entries (DM_ERR bit 30 + role). window: reserved (0)
 #define DM_CB_WORDS      4
 #define DM_CB            0        // L1 address of slot 0
 #define DM_SLOT_BYTES    1        // L1 bytes between slots
@@ -84,7 +84,6 @@
 #define DM_CTRL_BYTES    320
 #define DM_CTRL_SHARE    64       // shared state in the control block
 #define DM_ERR           0x1C4    // sticky (host clears): role + 1 << 24 | CB << 16 | code; bit 30 + role: FIFO had stale entries
-#define DM_PROF          0x17F800 // DM_PROFILE builds: 12 u32 per role, banks 64 bytes apart (fw/engine.c)
 #define DM_QUEUE_SLOTS   16       // entries a queue holds; a full queue runs the engine until half of it is issued
 #define DM_QUEUE_BYTES   224
 // The first nine queues fit below RETURN_PC. The others start just beyond that reserved area.
@@ -109,16 +108,19 @@
 // HCQ2 packet opcodes (16 x u32). WAIT / SIGNAL / TIMESTAMP run on both queues.
 #define PKT_EXEC         1        // CP: p[2] kernel addr in CP L1, p[3] kernel bytes, p[4..5] args lo/hi,
                                   // p[6] # workers << 8 | grid rows (see cp.c set_dest), p[7] args bytes,
-                                  // p[8..9] the program's NoC address with EXEC_FETCH
+                                  // p[8..9] the program's NoC address with EXEC_FETCH, p[10] gated args (EXEC_DEPS),
+                                  // p[11] kernel cache id, p[12..13] the PMC host area (EXEC_PROFILE)
 #define PKT_WAIT         3        // p[2..3] address, p[4..5] value: until the u64 there is >= the value (== with p[1] bit 0)
 #define PKT_SIGNAL       4        // p[2..3] address, p[4..5] value: store the u64 there
-#define PKT_TIMESTAMP    5        // p[2..3] address: store the u64 wall clock there
+#define PKT_TIMESTAMP    5        // p[2..3] address: store the u64 wall clock there. On the CP, a timestamp right after a PKT_EXEC is
+                                  // the launch's end (written once its workers finish), one right before it the launch's
+                                  // start (its go, or the end of the launch before it if that is later). Neither waits.
 #define PKT_COPY         7        // DMA queue: p[2..6] = dst lo/hi, src lo/hi, bytes
-#define EXEC_PROFILE     (1u << 1)
+#define EXEC_PROFILE     (1u << 1) // PKT_EXEC flag: run the launch alone and record its counters (PMC_*) in the host area at p[12..13]
 #define EXEC_FETCH       (1u << 2) // PKT_EXEC flag: first read the program (kernel bytes) from NoC address p[8..9] into CP L1 at p[2]
                                   // (kept in a cache by its id p[11], 0: fetch every time)
-#define EXEC_OVERLAP     (1u << 3) // PKT_EXEC flag: workers start it while the last launch drains. p[10]: args an earlier launch
-                                  // writes (their reads wait, as do every write and shared CB: hw.h DONE_SEQ)
+#define EXEC_DEPS        (1u << 3) // p[10] is valid: bit i marks an argument an earlier launch in this batch
+                                  // writes. See DONE_SEQ for how the worker orders these transfers.
 
 #define CP_WORK_DONE     0x40     // worker completion atomic-inc target, + 0x10 for odd epochs
 #define CP_BRISC_BASE    0x200
@@ -131,7 +133,34 @@
 #define CP_CMDBUF_STAGE  0x8000   // CP_CMDBUF_CHUNK staging buffer for command packets
 #define CP_CMDBUF_CHUNK  0x10000
 #define CP_KERNELS       0x18000  // kernel cache: every loaded kernel (header + code), fetched from the host (cp.c load_kernel)
-#define CP_KERNELS_END   L1_SIZE
+#define CP_KERNELS_END   0x160000
+#define CP_PMC_TABLE     0x160000 // PMC_TABLE_BYTES: the host area's tables, read for each profiled launch
+#define CP_PMC_BEFORE    0x161000 // PMC_CP_REGS x 64 B: the CP's registers before the go (a read keeps its 64 B offset)
+#define CP_PMC_AFTER     0x165000 // PMC_CP_REGS x 64 B: after the launch
+#define CP_PMC_RECORD    0x169000 // PMC_LAUNCH_BYTES: the record, written to the host area
+
+// ---- Counters of profiled launches (EXEC_PROFILE) ----
+// The host area: the worker table, the CP's register list, then PMC_RING records, launch `seq` at seq % PMC_RING.
+// Worker table: word 0 = niu | end << 8, then `niu` register addresses (recorded as their change over the launch), then `end`
+// entries read when the launch is done: a register address, or (below 1 << 29) a Tensix perf counter select:
+// mode register offset | output register offset << 10 | select << 20, offsets from PERF_REGS.
+// CP register list: word 0 = n, then n pairs {NoC coord, register address} (DRAM ports), recorded as their change over the launch.
+#define PMC_WORKER_TABLE 0x180    // bytes of the worker table (96 words)
+#define PMC_CP_LIST      0x180    // host area offset of the CP register list
+#define PMC_CP_REGS      256
+#define PMC_TABLE_BYTES  0x1000   // the tables, then the records
+#define PMC_RING         256
+#define PMC_HDR_BYTES    0x40     // record header: seq, workers | rows << 16, start stamp address lo/hi, go lo/hi, done lo/hi
+#define PMC_REC_CP       0x40     // record: the CP's register changes (PMC_CP_REGS words)
+#define PMC_REC_CORES    0x440    // record: PMC_CORE_BYTES per worker, by CORE_ID
+#define PMC_CORE_BYTES   0x180
+#define PMC_MAX_CORES    140
+#define PMC_LAUNCH_BYTES 0xD640   // PMC_REC_CORES + PMC_MAX_CORES * PMC_CORE_BYTES
+// A worker keeps the table and its start snapshot in the last PMC_TAIL_BYTES of the launch's code slot, and writes its record
+// to the start of the slot once the kernel is done. A profiled kernel is at most CODE_SLOT_BYTES - PMC_TAIL_BYTES.
+#define PMC_TAIL_BYTES   0x200
+#define PMC_SNAP         0x180    // tail offset of the start snapshot
+#define PERF_REGS        0xFFB12000
 
 // Kernel header (first 64 bytes of each kernel in CP_KERNELS)
 #define PROG_HDR_BYTES   64       // u32 offset[5] of each role's code (0 = inactive) + u32 ctrl_words at +20

@@ -6,6 +6,11 @@
 // The data mover API starts at DM_BEGIN. Each entry is one jump at a fixed offset.
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP) "j brisc_main\n"
+        // the return and entry stubs fill the room below DM_BEGIN
+        "brisc_ret: " SET_SP(STACK_TOP) "j brisc_done\n"
+        "ncrisc_entry: " SET_SP(STACK_TOP) "j ncrisc_main\n"
+        "ncrisc_ret: " SET_SP(STACK_TOP) "j ncrisc_next\n"
+        "trisc_ret: " SET_SP(TRISC_STACK_TOP) "j trisc_next\n"
         ".org " STR(DM_BEGIN - WORKER_FW_BASE) "\n"
         ".globl dm_begin_entry\n"
         "dm_begin_entry: j dm_begin\n"
@@ -14,14 +19,10 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "j dm_end\n"
         "j dm_exchange\n"
         ".text\n"
-        "brisc_ret: " SET_SP(STACK_TOP) "j brisc_done\n"
-        "ncrisc_entry: " SET_SP(STACK_TOP) "j ncrisc_main\n"
-        "ncrisc_ret: " SET_SP(STACK_TOP) "j ncrisc_next\n"
         "trisc0_entry: li a0, 0\n j 1f\n"
         "trisc1_entry: li a0, 1\n j 1f\n"
         "trisc2_entry: li a0, 2\n"
-        "1: " SET_SP(TRISC_STACK_TOP) "j trisc_main\n"
-        "trisc_ret: " SET_SP(TRISC_STACK_TOP) "j trisc_next\n");
+        "1: " SET_SP(TRISC_STACK_TOP) "j trisc_main\n");
 extern char brisc_ret[], ncrisc_entry[], ncrisc_ret[], trisc0_entry[], trisc1_entry[], trisc2_entry[], trisc_ret[];
 
 typedef __attribute__((noreturn)) void (*Kernel)(u32 slot);
@@ -90,7 +91,35 @@ static void boot_subordinates(void) {
 static void perf_cmd(u32 cmd) {
   // INSTRN_THREAD, TDMA_UNPACK, FPU, L1 and TDMA_PACK
   static const u8 ctrls[] = {0x08, 0x14, 0x20, 0x38, 0xF8};
-  for (u32 i = 0; i < 5; i++) { u32 a = 0xFFB12000u + ctrls[i]; write32(a, 0); write32(a, cmd); }
+  for (u32 i = 0; i < 5; i++) { u32 a = PERF_REGS + ctrls[i]; write32(a, 0); write32(a, cmd); }
+}
+
+// A profiled launch (hw.h PMC_*): the CP left the table at the end of the code slot. Snapshot the table's NIU registers and start
+// the Tensix banks; once done, stop them and write the record to the start of the code slot, where the CP reads it.
+INLINE u32 code_slot(u32 ep) { return CODE_SLOT_BASE + (ep & 1) * CODE_SLOT_BYTES; }
+
+static void pmc_begin(u32 ep) {
+  u32 t = code_slot(ep) + CODE_SLOT_BYTES - PMC_TAIL_BYTES, niu = read32(t) & 255;
+  for (u32 i = 0; i < niu; i++) write32(t + PMC_SNAP + 4 * i, read32(read32(t + 4 + 4 * i)));
+  perf_cmd(1);
+}
+
+static void pmc_end(u32 ep) {
+  perf_cmd(2);
+  u32 rec = code_slot(ep), t = rec + CODE_SLOT_BYTES - PMC_TAIL_BYTES, hdr = read32(t), niu = hdr & 255, n = niu + (hdr >> 8 & 255);
+  for (u32 i = 0; i < n; i++) {
+    u32 e = read32(t + 4 + 4 * i), v;
+    if (i < niu) v = read32(e) - read32(t + PMC_SNAP + 4 * i);
+    else if (e >> 29) v = read32(e);
+    else {
+      u32 mode = PERF_REGS + (e & 1023), sel = e >> 20 << 8;
+      write32(mode, sel);
+      WAIT_FAST(read32(mode) == sel);
+      v = read32(PERF_REGS + (e >> 10 & 1023));
+    }
+    write32(rec + 4 * i, v);
+  }
+  fence();
 }
 
 static void zero_ctrl(u32 nbytes) {
@@ -146,7 +175,7 @@ NORETURN brisc_launch(u32 last) {
   write32(CUR_EPOCH, ep);
   fence();
   invalidate_icache();  // the CP rewrote this code slot
-  if (read32(slot + SLOT_PROFILE)) perf_cmd(1);
+  if (read32(slot + SLOT_PROFILE)) pmc_begin(ep);
   u32 pc = read32(pcs), trisc = active_triscs(pcs);
   if (read32(pcs + 4)) write32(NCRISC_GO, slot);
   if (trisc) {
@@ -162,7 +191,7 @@ NORETURN brisc_done(void) {
   u32 ep = read32(CUR_EPOCH), slot = epoch_slot(ep), pcs = slot + SLOT_PC, trisc = active_triscs(pcs);
   for (u32 i = 0; i < 3; i++) if (trisc >> i & 1) tensix_idle(i);
   if (read32(pcs + 4)) WAIT_FAST(read32(NCRISC_GO) == 0);
-  if (read32(slot + SLOT_PROFILE)) perf_cmd(2);
+  if (read32(slot + SLOT_PROFILE)) pmc_end(ep);
   zero_ctrl(read32(slot + SLOT_CTRL_BYTES));
   // the next launch may already be running elsewhere: count completions per epoch parity
   u32 column_done = COLUMN_DONE + 0x20 * (ep & 1);

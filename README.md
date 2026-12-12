@@ -12,8 +12,7 @@ pip install -e .
 `tinybh/fw` is the C firmware of every core: the CP (`cp.c`, the compute queue: launches kernels on the workers), the
 DMA core (`dma.c`, the copy queue) and the workers (`worker.c`, with the data movers' DMA engine `engine.c` a kernel's
 BRISC and NCRISC call through `DM_*`). `hw.h` has the L1 layout of every core and the packet format;
-`fw.worker_image(cols)`, `fw.cp_image()` and `fw.dma_images()` build the images (clang, cached; `DM_PROFILE=1` builds an
-engine that counts cycles per phase).
+`fw.worker_image(cols)`, `fw.cp_image()` and `fw.dma_images()` build the images (clang, cached).
 
 ### Data movers: kernels say what to move, the firmware drives the NoC
 

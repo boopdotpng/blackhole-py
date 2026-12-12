@@ -71,8 +71,7 @@ def cp_image(dram_banks: int = DRAM_BANKS) -> bytes:
   return compile(["cp.c", "noc.c"], CP_BRISC_BASE, CP_BRISC_SIZE, ("-flto", "-Wl,--relax"))
 
 @functools.cache
-def worker_image(cols: int, dram_banks: int = DRAM_BANKS, profile: bool = bool(os.environ.get("DM_PROFILE"))) -> bytes:
-  """DM_PROFILE=1: the engine counts cycles per phase (fw/engine.c, hw.h DM_PROF)."""
+def worker_image(cols: int, dram_banks: int = DRAM_BANKS) -> bytes:
   _banks(dram_banks)
   return compile(["worker.c", "noc.c", "engine.c"], WORKER_FW_BASE, WORKER_FW_END - WORKER_FW_BASE,
-                 ("-flto", "-Oz" if profile else "-O2", "-Wl,--relax", f"-DGRID_COLS={cols}", *(["-DDM_PROFILE"] if profile else [])))
+                 ("-flto", "-O2", "-Wl,--relax", f"-DGRID_COLS={cols}"))

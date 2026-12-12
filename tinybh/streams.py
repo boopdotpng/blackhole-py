@@ -46,8 +46,8 @@ def ctrl_bytes(desc: list[Stream]) -> int:
   return max(s.ctrl + fw.DM_CTRL_BYTES for s in desc) - fw.CTRL_BASE if desc else 0
 
 
-def table(desc: list[Stream], *, fifo: bool=True, window: int=0) -> list[int]:
-  return [len(desc) | (0 if fifo else fw.DM_NO_FIFO), window, *(w for s in desc for w in s.words())]
+def table(desc: list[Stream], *, fifo: bool=True) -> list[int]:
+  return [len(desc) | (0 if fifo else fw.DM_NO_FIFO), 0, *(w for s in desc for w in s.words())]  # word 1 reserved
 
 
 def _bounds(s: Stream) -> tuple[str, str]:
@@ -84,22 +84,22 @@ def _feed(s: Stream, j: int) -> str:
           f"{stride & 0xffffffff}u); g+=take; }} }}")
 
 
-def program(src, desc: list[Stream], *, ROLE: int, fifo: bool=True, window: int=0, **defines: int) -> bytes:
+def program(src, desc: list[Stream], *, ROLE: int, fifo: bool=True, **defines: int) -> bytes:
   """Compile the role's address program (0: BRISC, 1: NCRISC) with the kernel's table."""
   from pathlib import Path
   selected = [(cb_index(desc,i),s) for i,s in enumerate(desc) if s.write == bool(ROLE)]
   automatic = [(j,s) for j,s in selected if not s.queue]
   steps = " ".join(_feed(s,j) for j,s in automatic) if len(selected) <= fw.DM_MAX_CBS else ""
   bounds = " ".join(f"limit=MAX(limit,{count});" for count in dict.fromkeys(_bounds(s)[1] for _,s in automatic))
-  words = table(desc, fifo=fifo, window=window)
+  words = table(desc, fifo=fifo)
   flags = ("-flto", "-mcmodel=medany", f"-DTABLE={','.join(f'{w}u' for w in words)}", f"-DROLE={ROLE}",
            f"-DFEED_BODY={steps}", f"-DFEED_LIMIT={bounds}", *(f"-D{k}={v & 0xffffffff}u" for k,v in defines.items()))
   return fw.compile([Path(src).resolve()], 0, fw.CODE_SLOT_BYTES, flags)
 
 
-def mover(role: int, desc: list[Stream], *, fifo: bool=True, window: int=0, **defines: int) -> bytes:
+def mover(role: int, desc: list[Stream], *, fifo: bool=True, **defines: int) -> bytes:
   from pathlib import Path
-  return program(Path(__file__).with_name("mover.c"), desc, ROLE=role, fifo=fifo, window=window, **defines)
+  return program(Path(__file__).with_name("mover.c"), desc, ROLE=role, fifo=fifo, **defines)
 
 
 def roles(desc: list[Stream]) -> list[int]:
@@ -107,5 +107,5 @@ def roles(desc: list[Stream]) -> list[int]:
   return [r for r in (0, 1) if any(s.write == bool(r) or (r and s.share) for s in desc)]
 
 
-def images(desc: list[Stream], *, fifo: bool=True, window: int=0) -> dict[str, bytes]:
-  return {("brisc", "ncrisc")[r]: mover(r, desc, fifo=fifo, window=window) for r in roles(desc)}
+def images(desc: list[Stream], *, fifo: bool=True) -> dict[str, bytes]:
+  return {("brisc", "ncrisc")[r]: mover(r, desc, fifo=fifo) for r in roles(desc)}

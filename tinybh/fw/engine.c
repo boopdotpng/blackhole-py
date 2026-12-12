@@ -87,25 +87,10 @@ typedef struct {
   unsigned short ports[DRAM_BANKS * 3];
 } Engine;
 
-// DM_PROFILE builds count cycles per engine phase (fw.worker_image(profile=True)); dm_end stores them at DM_PROF + 64 * role:
-// retire, advance, issue, rounds, rounds that moved something, cycles in the API, dm_slot calls, dm_begin -> dm_end,
-// credits, multicasts, arrivals, dense
-#ifdef DM_PROFILE
-INLINE u32 cycles(void) { u32 v; __asm__ volatile("rdcycle %0" : "=r"(v)); return v; }
-#define PROF(i, t) (STATE->prof[i] += cycles() - (t))
-#define PROF_T(t) u32 t = cycles()
-#else
-#define PROF(i, t) ((void)0)
-#define PROF_T(t) ((void)0)
-#endif
-
 enum { ENGINE_OFF, ENGINE_GENERAL, PLAIN_READY, PLAIN_INFLIGHT };
 
 typedef struct {
   Engine e;
-#ifdef DM_PROFILE
-  u32 prof[12];
-#endif
   u8 live, ns, nq, released;   // engine mode, stream and queue counts, launch gate status
   u32 slot, completion, deferred, coalesce;
   u32 gate_seq, gate_mask;   // launch overlap (hw.h DONE_SEQ)
@@ -257,13 +242,11 @@ static COLD void mcast(Engine *e, Stream *s, u32 src, u32 dst, u32 len) {
 
 // Slot `i`, which this core leads, has landed: send it and then its arrival word down the same route (they land in order).
 static COLD void forward(Engine *e, Stream *s, u32 i) {
-  PROF_T(t0);
   u32 k = s->kf, span = read32(s->mstate + M_SPAN + 4 * k), at = s->cb + k * s->slot_bytes, src = s->mstate + M_SRC + 4 * k;
   mcast(e, s, at + (span >> 24), at + (span >> 24), (span & 0xffffff) - (span >> 24));
   write32(src, i + 1);
   fence();   // the arrival word in L1 before the NoC reads it
   mcast(e, s, src, s->mstate + M_ARRIVE + 4 * k, 4);
-  PROF(9, t0);
 }
 
 // Forward every landed slot this core leads.
@@ -291,7 +274,6 @@ INLINE u32 member_coord(Stream *s, u32 m) {
 // Credits for the slots the TRISCs freed here, to the leaders that will refill them. Only for slots this core's program
 // has queued (every member queues the same slots): a credit for a slot that never comes could land after the kernel.
 static COLD void send_credits(Engine *e, Stream *s, u32 total) {
-  PROF_T(t0);
   u32 freed = MIN(s->done, read32(s->cnt + 32)), queued = read32(s->mstate + M_QUEUED);
   for (; s->credited < freed; s->credited++, s->kc = wrap(s->kc, s->depth), s->lc = wrap(s->lc, s->nlead)) {
     u32 next = s->credited + s->depth;
@@ -304,7 +286,6 @@ static COLD void send_credits(Engine *e, Stream *s, u32 total) {
     c[TARG_LO] = s->mstate + M_CREDIT + 16 * s->kc; c[TARG_COORD] = member_coord(s, s->lc);
     fire(e, c);
   }
-  PROF(8, t0);
 }
 
 // The DRAM buffer in kernel argument `arg`.
@@ -580,7 +561,7 @@ static COLD u32 fragment(Stream *s, Fragment *w, u32 *size, u32 *at) {
 
 // NoC writes require matching low four bits on L1 and DRAM. A packed CB can start at any
 // byte offset in DRAM. Stage these fragments at the required phase until their requests depart.
-static u8 write_stage[128] __attribute__((aligned(64)));
+static u8 write_stage[80] __attribute__((aligned(16)));  // a write keeps its 16-byte phase; fragments are at most 64 bytes
 static COLD u32 phase_write(Engine *e, u32 src, u32 phase, u32 bytes) {
   fence();
   while (queued(e)) {}
@@ -627,9 +608,7 @@ static NOINLINE u32 issue(State *st, u32 k) {
         continue;
       }
       if (s->members > 1 && !slot_free(s, issued+filled)) break;
-      PROF_T(td);
       u32 got = dense(st, s, issued + filled, batch - filled);
-      PROF(11, td);
       if (got == ~0u) { err = 12; break; }
       if (got) {
         filled += got;
@@ -669,11 +648,9 @@ static NOINLINE u32 issue(State *st, u32 k) {
 
 // The slots landed here that are ready for the TRISCs: a slot I lead, or one whose arrival word came.
 static COLD u32 arrivals(Stream *s, u32 landed) {
-  PROF_T(t0);
   u32 ready = s->done;
   for (; ready < landed; ready++, s->kd = wrap(s->kd, s->depth), s->ld = wrap(s->ld, s->nlead))
     if (s->ld != s->mine && read32(s->mstate + M_ARRIVE + 4 * s->kd) <= ready) break;
-  PROF(10, t0);
   return ready;
 }
 
@@ -729,14 +706,12 @@ static NOINLINE u32 advance(State *st, Stream *s, u32 now) {
 // Only one tag is needed for a sole plain CB. Publish as soon as its batch lands
 // (or leaves L1 for a small-grid write). The address program can do this between kicks.
 INLINE u32 publish_plain(State *st, Stream *s) {
-  PROF_T(t0);
-  if (queued(&st->e) || read32(st->completion)) { PROF(0, t0); return 0; }
+  if (queued(&st->e) || read32(st->completion)) return 0;
   fence();
   write32(s->own, s->issued);
   s->done = s->landed = s->issued;
   s->progress = read32(WALL_CLOCK_L);
   st->live = PLAIN_READY;
-  PROF(0, t0);
   return 1;
 }
 
@@ -749,16 +724,13 @@ static NOINLINE u32 plain_batch(State *st) {
   if (st->live == PLAIN_INFLIGHT && !publish_plain(st, s)) return 1;
   u32 done = s->done, t = s->taken, size = s->slot_bytes;
   if (done == s->n || done == q->slots || done != s->issued || s->bh != s->bt) return 0;
-  PROF_T(ta);
   u32 available = read32(s->peer) + s->bias - done;
   // A full small-slot CB can coalesce a page. Give a consumer already draining it a
   // bounded chance to free the rest before sending a short request to a busy DRAM bank.
   if (st->coalesce && available < s->depth && q->slots - done >= s->depth)
     for (u32 i = 0; i < 32 && available < s->depth; i++) available = read32(s->peer) + s->bias - done;
-  PROF(1, ta);
   if (!available && read32(WALL_CLOCK_L) - s->progress < STALL_CYCLES) return 1;
   if (!available || available > s->depth) return 0;
-  PROF_T(ti);
   Entry *x = &q->ring[t & (DM_QUEUE_SLOTS-1)];
   if (held(st, s, E_ARG(x))) return 1;
   u32 len = x->len, off = x->off;
@@ -802,53 +774,22 @@ static NOINLINE u32 plain_batch(State *st) {
   q->taken = s->taken = t+got;
   q->issued = s->issued = done+got;
   st->live = PLAIN_INFLIGHT;
-  PROF(2, ti);
   return 1;
 }
 
 // One round: retire, advance every CB, issue what each can. Returns the CBs with more to do.
 static NOINLINE u32 step(State *st) {
-  PROF_T(t0);
-#ifdef DM_PROFILE
-  u32 was_done = st->ss[0].done, was_issued = st->ss[0].issued;
-#endif
-  if (st->live >= PLAIN_READY && plain_batch(st)) {
-#ifdef DM_PROFILE
-    st->prof[3]++;
-    st->prof[4] += was_done != st->ss[0].done || was_issued != st->ss[0].issued;
-#endif
-    return st->ss[0].done != st->ss[0].n;
-  }
+  if (st->live >= PLAIN_READY && plain_batch(st)) return st->ss[0].done != st->ss[0].n;
   if (st->live >= PLAIN_READY && st->deferred) { wait_zero(OUTSTANDING(st->e.niu, TID0)); st->deferred = 0; }
-  u32 moved = retire(st);
-  PROF(0, t0);
-  PROF_T(t1);
+  retire(st);
   u32 now = read32(WALL_CLOCK_L), left = 0;
-  for (u32 k = 0; k < st->ns; k++) {
-#ifdef DM_PROFILE
-    u32 was = st->ss[k].done + st->ss[k].fwd;
-    left += advance(st, &st->ss[k], now);
-    moved += st->ss[k].done + st->ss[k].fwd != was;
-#else
-    left += advance(st, &st->ss[k], now);
-#endif
-  }
-  PROF(1, t1);
-  PROF_T(t2);
+  for (u32 k = 0; k < st->ns; k++) left += advance(st, &st->ss[k], now);
   for (u32 k = 0; k < st->ns; k++) {
     Stream *s = &st->ss[k];
     if (s->kind != K_QUEUE || s->done == s->n) continue;
-    u32 was = s->issued;
     u32 err = issue(st, k);
-    moved += s->issued != was;
     if (err) { fail(st->e.niu, s->descriptor, err); stop(s); }
   }
-  PROF(2, t2);
-#ifdef DM_PROFILE
-  st->prof[3]++;
-  st->prof[4] += moved != 0;
-#endif
-  (void)moved;
   return left;
 }
 
@@ -869,10 +810,6 @@ API COLD void dm_begin(const u32 *table, u32 slot) {
   Engine *e = &st->e;   // field by field: an initializer would call memset
   u32 role = read32(MOVER_ROLE);
   st->live = st->ns = st->nq = 0;
-#ifdef DM_PROFILE
-  for (u32 i = 0; i < 12; i++) if (i != 7) st->prof[i] = 0;
-  st->prof[7] = cycles();
-#endif
   st->slot = slot;
   st->released = 0;
   st->gate_seq = (read32(CUR_EPOCH) >> 1) - 1;
@@ -883,10 +820,10 @@ API COLD void dm_begin(const u32 *table, u32 slot) {
   e->dbuf = 8 * (role ? WRITE_BUF : READ_BUF);
   u32 at_table = (u32)table;
   if ((at_table & 3) || at_table > L1_SIZE - DM_HDR_WORDS * 4) { fail(role, 31, 1); return; }
-  u32 n = table[0] & ~DM_NO_FIFO, window = table[1];
+  u32 n = table[0] & ~DM_NO_FIFO;  // table[1] is reserved
   for (u32 i = 0; i < DRAM_BANKS * 3; i++) e->ports[i] = dram_ports[i & 7][i >> 3];
-  if (n > 32 || window > 64 || n > (L1_SIZE - at_table - DM_HDR_WORDS * 4) / (DM_CB_WORDS * 4)) { fail(role, 31, 1); return; }
-  e->window = window ? window : 16;
+  if (n > 32 || n > (L1_SIZE - at_table - DM_HDR_WORDS * 4) / (DM_CB_WORDS * 4)) { fail(role, 31, 1); return; }
+  e->window = 16;
   Stream *ss = st->ss;
   u32 ns = 0, wide_read = 0, slot_window = 0;
   for (u32 i = 0; i < n; i++) {
@@ -916,7 +853,7 @@ API COLD void dm_begin(const u32 *table, u32 slot) {
     s->kick = s->cap;
     s->next_off = ~0u;
     s->progress = read32(WALL_CLOCK_L);
-    if (!window && read32(NUM_WORKERS) > 64) {
+    if (read32(NUM_WORKERS) > 64) {
       e->window = MIN(e->window, s->cap);
       if (!role && !s->share) {
         // A private read slot of n 4 KiB pages is n requests, one per bank up to a stripe.
@@ -969,7 +906,7 @@ API COLD void dm_begin(const u32 *table, u32 slot) {
   u32 large_grid = read32(NUM_WORKERS) > 64;
   st->coalesce = large_grid && !ss[0].write && ss[0].slot_bytes < 4096;
   st->completion = ss[0].write && !large_grid ? OUTGOING(role, TID0) : OUTSTANDING(role, TID0);
-  st->live = ns == 1 && e->fifo && !window && ss[0].kind == K_QUEUE && ss[0].members == 1 &&
+  st->live = ns == 1 && e->fifo && ss[0].kind == K_QUEUE && ss[0].members == 1 &&
              (!large_grid || !ss[0].write || ss[0].depth * ss[0].slot_bytes < 4096) &&
              ss[0].depth <= 4 && ss[0].slot_bytes <= 4096 && !(ss[0].slot_bytes & (ss[0].slot_bytes-1)) ?
              PLAIN_READY : ENGINE_GENERAL;
@@ -992,22 +929,15 @@ API void dm_slot(u32 j, u32 arg, u32 off, u32 bytes, u32 runs, u32 stride) {
     qh->slots++;
     if (s->members > 1) write32(s->mstate + M_QUEUED, qh->slots);
   }
-#ifdef DM_PROFILE
-  st->prof[6]++;
-#endif
   if (qh->slots - s->issued < s->kick && qh->pushed - s->taken < DM_QUEUE_SLOTS) return;
-  PROF_T(t0);
   step(st);
   while (s->done != s->n && qh->pushed - s->taken > DM_QUEUE_SLOTS / 2) step(st);
   s->kick = s->cap + ((st->live == PLAIN_INFLIGHT || st->e.free != (1u << NTID) - 1) ? qh->slots - s->issued : 0);
-  PROF(5, t0);
 }
 
 API void dm_wait(u32 addr, u32 value) {
-  PROF_T(t0);
   if (STATE->live) pump(STATE, addr, value);
   else WAIT_FAST(read32(addr) >= value);
-  PROF(5, t0);
 }
 
 // BRISC, once the read queues have drained and released NoC0. Every rank sends its packed partial to the same offset on
@@ -1047,13 +977,7 @@ API COLD void dm_end(void) {
     if (s->n != s->done) s->n = s->qh->slots;   // a trailing unfinished slot is dropped
     if (s->members > 1) write32(s->mstate + M_TOTAL, s->n + 1);
   }
-  PROF_T(t0);
   pump(st, 0, 0);
-  PROF(5, t0);
-#ifdef DM_PROFILE
-  st->prof[7] = cycles() - st->prof[7];
-  for (u32 i = 0; i < 12; i++) write32(DM_PROF + 64 * role + 4 * i, st->prof[i]);
-#endif
   // every request out and acknowledged; then hand the NIU back with the FIFO off
   if (e->fifo) { fence(); while (read32(AVAIL_REG(e->niu)) != FIFO_EMPTY) {} }
   else idle_commands(role);

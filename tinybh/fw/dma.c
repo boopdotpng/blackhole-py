@@ -151,7 +151,7 @@ NORETURN _dma_boot(void) {
   fence();
   write32(SOFT_RESET, RESET_ALL & ~(RESET_BRISC | RESET_NCRISC));
   WAIT_FAST(read32(DMA_NCRISC_SYNC) == 2);
-  queue_run(DMA_RING, DMA_CMDBUF_STAGE, DMA_CMDBUF_CHUNK, packet);
+  queue_run(DMA_RING, DMA_CMDBUF_STAGE, DMA_CMDBUF_CHUNK, packet, 0);
 }
 
 #endif
