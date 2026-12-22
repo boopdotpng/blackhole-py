@@ -7,8 +7,7 @@ from tinybh.helpers import dedup, to_tuple, colored, size_to_str, profiling, TT_
 from tinybh.runtime.device import Device, Buffer, BufferSpec, ProfileProgramEvent
 from tinybh.ir.ops import Ops, UOp, UPat, PatternMatcher, sym_infer
 from tinybh.dtype import AddrSpace, truncate
-from tinybh.compiler.base import Estimates
-from tinybh.hw.program import kernarg_offsets, scalar_dtype, PROG_EXCHANGE, PROG_HDR_BYTES, PROG_SLOT_BYTES, KERNEL_CTRL
+from tinybh.hw.program import Estimates, kernarg_offsets, scalar_dtype, PROG_EXCHANGE, PROG_HDR_BYTES, PROG_SLOT_BYTES, KERNEL_CTRL
 from tinybh.hw import pmc
 from tinybh.runtime.tt import (TTDevice, PKT_SIZE, PKT_EXEC, PKT_LINK, LINK_ASYNC, PKT_COPY, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP,
                                MAX_COPY, STAGE_CHUNK, STAGE_SLOTS, ARG_BYTES)

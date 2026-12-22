@@ -1,33 +1,36 @@
 from collections import deque
+from dataclasses import replace
 from tinybh.helpers import DEFAULT_FLOAT, DEFAULT_INT, SPEC, DEBUG, VIZ, PMC, Context, partition
 from tinybh.ir.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, trace_kernel, ProgramInfo, GroupOp, gate_kernel_sink, pm_drop_after
 from tinybh.ir.spec import type_verify, spec_tensor
 from tinybh.ir.movement import mop_cleanup
-from tinybh.compiler import TTRenderer
-from tinybh.compiler.linearizer import linearize  # noqa: F401
+from tinybh.compiler import is_blackhole_kernel
 from tinybh.runtime.multi import multi_pm
 from tinybh.runtime.memory import memory_plan_rewrite
 
 program_info:dict[bytes, object] = {}
 
 @Context(ALLOW_DEVICE_USAGE=0)
-def do_to_program(ast:UOp, renderer:TTRenderer) -> UOp:
+def do_to_program(ast:UOp) -> UOp:
+  from tinybh.compiler.lower import assemble
   sink = ast.src[0] if ast.op is Ops.PROGRAM else ast
-  if not renderer.is_lowered(sink): raise NotImplementedError(f"expected a Blackhole kernel, got {sink.arg}")
+  if not is_blackhole_kernel(sink): raise NotImplementedError(f"expected a Blackhole kernel, got {sink.arg}")
   with trace_kernel(sink.arg.name) as trace:
-    prg = renderer.assemble_program(UOp(Ops.PROGRAM, src=(sink,), arg=ProgramInfo.from_sink(sink)), sink)
-    trace.key, trace.binary = prg.key, prg.src[3].arg
+    image, estimates = assemble(sink)
+    if sink.arg.estimates is None: sink = sink.replace(arg=replace(sink.arg, estimates=estimates))
+    prg = UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR), UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=image)), arg=ProgramInfo.from_sink(sink))
+    trace.key, trace.binary = prg.key, image
     if trace.info is not None: program_info[prg.key] = trace.info
   return prg
 
 to_program_config = (DEFAULT_FLOAT, DEFAULT_INT, PMC, VIZ)
 to_program_context = (*to_program_config, SPEC, DEBUG)
-def to_program_key(ast:UOp, renderer:TTRenderer) -> tuple:
+def to_program_key(ast:UOp) -> tuple:
   return (ast.key, *[x.value for x in to_program_config])
 
 to_program_cache: dict[tuple, UOp] = {}
-def to_program(ast:UOp, renderer:TTRenderer) -> UOp:
-  if (prg:=to_program_cache.get(key:=to_program_key(ast, renderer))) is None: to_program_cache[key] = prg = do_to_program(ast, renderer)
+def to_program(ast:UOp) -> UOp:
+  if (prg:=to_program_cache.get(key:=to_program_key(ast))) is None: to_program_cache[key] = prg = do_to_program(ast)
   return prg
 
 # **** schedule linearizer

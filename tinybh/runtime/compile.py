@@ -2,22 +2,21 @@ from dataclasses import replace
 from tinybh.helpers import DEBUG, Context, profiling, SCACHE, TT_LINK, srccache_get, srccache_put, NO_MEMORY_PLANNER
 from tinybh.ir.ops import Ops, UOp, graph_rewrite, ProgramInfo, KernelInfo, pm_flatten_linear
 from tinybh.dtype import AddrSpace
-from tinybh.compiler import TTRenderer
 from tinybh.runtime.schedule import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_cache, create_linear
 from tinybh.runtime.hcq import pm_unwrap_multi, pm_insert_copy_staging
 from tinybh.runtime.worker import get_worker_pool, terminate_worker_pool
 
 # **** parallel lowering + compilation
 
-def _compile_kernel(x:tuple[int, tuple[UOp, TTRenderer], dict]) -> tuple[int, UOp]:
-  with Context(**x[2]): return x[0], to_program(*x[1])
+def _compile_kernel(x:tuple[int, UOp, dict]) -> tuple[int, UOp]:
+  with Context(**x[2]): return x[0], to_program(x[1])
 
-def _get_call_to_compile(c:UOp) -> tuple[UOp, TTRenderer]|None:
+def _get_call_to_compile(c:UOp) -> UOp|None:
   ast = c.body
   # a PROGRAM with a ProgramInfo and a BINARY is already compiled
   if (ast.op is Ops.SINK and isinstance(ast.arg, KernelInfo)) or \
      (ast.op is Ops.PROGRAM and not (isinstance(ast.arg, ProgramInfo) and ast.src[-1].op is Ops.BINARY)):
-    return ast, TTRenderer()
+    return ast
   return None
 
 def lower_and_compile(linear:UOp) -> UOp:
@@ -25,12 +24,12 @@ def lower_and_compile(linear:UOp) -> UOp:
   if not len(ar:={c: a for c in linear.toposort() if c.op is Ops.CALL and (a:=_get_call_to_compile(c)) is not None}): return linear
 
   # lower and compile what's not cached, in parallel if there's a worker pool
-  keys = {c: to_program_key(*a) for c, a in ar.items()}
+  keys = {c: to_program_key(a) for c, a in ar.items()}
   todo = list({keys[c]: a for c, a in ar.items() if keys[c] not in to_program_cache}.items())
   if len(todo):
     pool = None if len(todo) == 1 or DEBUG >= 4 or profiling() else get_worker_pool()
     ctx = {v.key: v.value for v in to_program_context}
-    tasks = ((i, ast_ren, ctx) for i, (_, ast_ren) in enumerate(todo))
+    tasks = ((i, ast, ctx) for i, (_, ast) in enumerate(todo))
     try:
       for i, prg in (map if pool is None else pool.imap_unordered)(_compile_kernel, tasks): to_program_cache[todo[i][0]] = prg
     except KeyboardInterrupt:

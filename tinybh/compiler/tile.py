@@ -1,17 +1,20 @@
 """Tile views and ordered stores to loops of hardware operations."""
 from __future__ import annotations
-import contextlib, itertools
+import contextlib, heapq, itertools
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.helpers import prod
 from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, GATHER, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, EXCHANGE,
-                             SFPMACRO, SFPU, SHARE, TILEIZE, TRANSPOSE, UNPACK, dstrows as D, faces, tileize)
+                             SFPMACRO, SFPU, SHARE, TILEIZE, TRANSPOSE, UNPACK, faces, tileize)
 from tinybh.compiler.tensix import code
 from tinybh.hw import tensix as tt
 from tinybh.hw.program import L1Overflow
 from tinybh.ir.ops import AxisType, exec_alu, Ops, Ring, UOp, sint
+
+DST_HALF = 512  # physical rows per Dst half
 
 FMT_NAME = {dtypes.float32: "float", dtypes.bfloat16: "bfloat16", dtypes.float16: "half", dtypes.fp8e4m3: "fp8e4m3", dtypes.int32: "int"}
 
@@ -418,7 +421,44 @@ class Buf:
     if self.l1 != o.l1 or self.is_param or o.is_param: return False
     return self.at < o.at + o.size and o.at < self.at + self.size if self.l1 else bool(self.all_phys & o.all_phys)
   @property
-  def all_phys(self) -> frozenset[int]: return self.phys if self.depth == 1 else self.phys | {p + D.HALF for p in self.phys}
+  def all_phys(self) -> frozenset[int]: return self.phys if self.depth == 1 else self.phys | {p + DST_HALF for p in self.phys}
+
+def linearize_dag(sink:UOp) -> list[UOp]:
+  """Order a legacy unstructured DAG sink (from raw kernel() / put() tests) into a linear UOp list with control-flow deps."""
+  deps: dict[UOp, dict[UOp, None]] = {}
+  nesting: dict[UOp, UOp] = {}
+  for u in sink.toposort():
+    deps[u] = {}
+    for s in u.src_without_body: deps[u] |= deps[s]
+    if u.op is Ops.LINEAR: deps[u] = {x:None for x in deps[u] if x not in u.src}
+    if u.op in (Ops.END, Ops.BACKEDGE, Ops.SINK):
+      nesting |= {x:u for x in deps[u] if x.op in (Ops.END, Ops.BACKEDGE) and (u.op is Ops.SINK or u.src[1] in deps[x]) and x not in nesting}
+    if u.op in (Ops.RANGE, Ops.END, Ops.BACKEDGE): deps[u][u] = None
+  edges, siblings = {}, defaultdict(list)
+  for k, vv in nesting.items(): siblings[vv].append(k)
+  for k, v in siblings.items():
+    order = sorted(v, key=lambda x: len([u for u in v if u in deps[x]]))
+    for x, y in (zip(order, order[1:]) if k.op is Ops.SINK else zip([k.src[1]] + order, order)):
+      r = y.src[1]
+      assert r not in deps[x]
+      edges[r] = r.replace(src=(r.src[0].after(x),))
+  sink = sink.substitute(edges, name="add control flow")
+  out_degree: defaultdict[UOp, int] = defaultdict(int)
+  priorities: dict[UOp, tuple[int, int, Any]] = {}
+  for u in sink.toposort():
+    for s in u.src_without_body: out_degree[s] += 1
+    extra = u.arg.slot if u.op is Ops.PARAM else None
+    prio = (-20 if u.op is Ops.PARAM else (-17 if u.addrspace == AddrSpace.LOCAL else -18) if u.op is Ops.BUFFER else
+            -1 if u.op is Ops.LOAD else 1 if u.op is Ops.STORE else 5 if u.op is Ops.RANGE else -5 if u.op in (Ops.END, Ops.BACKEDGE) else 0)
+    priorities[u] = (len(u.ranges), prio, extra)
+  nkey = {u:i for i,u in enumerate(sorted(priorities, key=priorities.__getitem__))}
+  heap, out = [(-nkey[sink], sink)], []
+  while heap:
+    out.append(u:=heapq.heappop(heap)[1])
+    for v in u.src_without_body:
+      out_degree[v] -= 1
+      if out_degree[v] == 0: heapq.heappush(heap, (-nkey[v], v))
+  return out[::-1]
 
 def around(root:Loop, *bufs:UOp) -> tuple[Loop, ...]:
   """The loops around everything that touches one of bufs, outermost first"""

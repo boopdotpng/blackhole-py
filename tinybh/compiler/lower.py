@@ -12,20 +12,20 @@ from typing import Any, Callable, cast
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.helpers import VIZ, prod, profiling, round_up
 from tinybh.hw.debug import debug_enabled
-from tinybh.compiler.linearizer import add_control_flow, linearize
-from tinybh.compiler.base import Estimates
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import FENCE, RV32Renderer, RVOps, fw_call, mem_ld, mem_st, rodata
-from tinybh.compiler import BRISC, GATHER, L2, MATH, NCRISC, PACK, RAW, SCALAR, SEND, SFPMACRO, SHARE, UNPACK, Role, Seq, dstrows as D, load_lreg
+from tinybh.compiler import BRISC, GATHER, L2, MATH, NCRISC, PACK, RAW, SCALAR, SEND, SFPMACRO, SHARE, UNPACK, Role, Seq, load_lreg
 from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_sfpu, lreg, lregs_of, written as lregs_written
 from tinybh.compiler.tensix import SETTLE, code, config, config_dyn, consumed, dyn, lower_trisc, tx
 from tinybh.hw import cfg, tensix as tt
-from tinybh.hw.program import L1Overflow as L1Overflow, CTRL_MAX, GRID_ROWS, KERNEL_CTRL, PROG_EXCHANGE, PROG_READ_PORTS, Image, kernarg_offsets
+from tinybh.hw.program import Estimates, L1Overflow as L1Overflow, CTRL_MAX, GRID_ROWS, KERNEL_CTRL, PROG_EXCHANGE, PROG_READ_PORTS, Image, kernarg_offsets
 from tinybh.ir.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, graph_rewrite, sint, smin, tracing
 from tinybh.ir.uir import render_uir
 from tinybh.compiler.tile import (Unsupported, check, written, base, runs, offset, extent, l1_ref, stripped, refs, num, const, mul, plus, nbytes, evaluate,
-                                  max_trips, prod_n, Affine, Op, Loop, raw_words, ops, operand, fill, statements, build, Buf, around, may_skip, passed_in, FMT_NAME, VIEWS)
-from tinybh.compiler.sync import check_dram, edges, Edge, write_port, semaphores
+                                  max_trips, prod_n, Affine, Op, Loop, raw_words, ops, operand, fill, statements, build, Buf, around, may_skip, passed_in,
+                                  linearize_dag, FMT_NAME, VIEWS)
+from tinybh.compiler.sync import check_dram, edges, Edge, write_port, semaphores, verify_sync
+from tinybh.compiler import place as D
 from tinybh.compiler.place import place_dst, check_dst, place_l1
 from tinybh.hw.disasm import print_program, listing
 
@@ -55,7 +55,7 @@ class Lower(Loops):
     self.cores_uop = next(u.src[0] for u in sink.src if u.op is Ops.SPECIAL and u.arg == "cores")
     self.cores = int(self.cores_uop.vmax)
     self.structured = sink.src[0].op is Ops.LINEAR
-    self.ordered = list(sink.src[0].src) if self.structured else linearize(add_control_flow(sink))
+    self.ordered = list(sink.src[0].src) if self.structured else linearize_dag(sink)
     self.stores = dict[Op,UOp]()
     stores = [u for u in self.ordered if u.op is Ops.STORE]
     lines = dict(zip(stores, sink.arg.lines)) if len(stores) == len(sink.arg.lines) else {}
@@ -103,6 +103,11 @@ class Lower(Loops):
       self.es = [replace(e, sem=False) if e in g else e for e in self.es]
     check(len(groups) <= 8, f"{sum(map(len, groups))} Dst hand-overs in {len(groups)} different orders, the hardware has 8 semaphores")
     self.sem = {e:i for i,g in enumerate(groups) for e in g}
+    self.sem_init = {i: g[0].lag * sum(o.path[-1] is g[0].path[-1] for o in g) for i,g in enumerate(groups) if g[0].lag}
+    for i, g in enumerate(groups):
+      if g[0].lag:
+        per_loop = {sum(o.path[-1] is l for o in g) for l in {e.path[-1] for e in g}}
+        assert len(per_loop) == 1, f"sem{i} merged lag>0 loops with unequal edge counts {per_loop}"
     self.ctr, at = dict[Edge, int](), KERNEL_CTRL + 32*len(self.counts)
     # Each TRISC producer publishes non-lag handovers in statement order within an unconditional loop (and at root).
     # Keep DMA consumer edges in loops on their own counters so FW_STREAM sees +1/slot.
@@ -180,6 +185,7 @@ class Lower(Loops):
     self.ctrl = self.exchange_ctrl + (32 if self.exchange_bytes else 0) - KERNEL_CTRL
     check(self.ctrl <= CTRL_MAX, f"too many L1 hand-overs: {self.ctrl}/{CTRL_MAX} bytes "
           f"(loops {32*len(self.counts)}, counters {16*len(counters)}, credits {at-self.zero-16}, other {self.ctrl-at+KERNEL_CTRL+16})")
+    verify_sync(self.root, self.es, self.sem, self.ctr, self.progress, self.sem_init, self.name)
 
   def check_loads(self):
     """A scalar is loaded where it's used, so that has to be before anything else is written there"""
@@ -895,12 +901,9 @@ class Lower(Loops):
           target = mul(n, self.credit_mul[o])
         unwaited[self.credits[o]] = target
       if unwaited: out += self.resolve([fw_call(cfg.FW_WAIT, addr, target) for addr,target in unwaited.items()])
-    # a free slot is a credit: the semaphore of a ring's return edge starts at its depth
-    back = dict[int, list[Edge]]()
-    for e,s in self.sem.items():
-      if e.c == t and e.lag: back.setdefault(s, []).append(e)
-    start = tx(*(tt.SEMINIT(max=15, init=g[0].lag * min(sum(o.path[-1] is e.path[-1] for o in g) for e in g), sems=1 << s)
-                 for s,g in back.items()))
+    # a free slot is a credit: the semaphore of a ring's return edge starts at its depth * per-loop edge count
+    back = sorted({s for e,s in self.sem.items() if e.c == t and e.lag})
+    start = tx(*(tt.SEMINIT(max=15, init=self.sem_init[s], sems=1 << s) for s in back))
     work = [*start, *pre, *out, *([fw_call(cfg.FW_WAIT, 0, 0)] if t >= BRISC else [])]
     if const(self.cores_uop) is None: work = self.gate(num(UOp.special(self.cores, "core_id").cast(dtypes.int) < self.cores_uop), work)
     return work

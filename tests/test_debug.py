@@ -2,7 +2,7 @@
 import contextlib, io, os, unittest
 from unittest.mock import patch
 from tinybh.compiler import BRISC, MATH, kernel_5risc, lower, rv32, tensix
-from tinybh.compiler.base import Estimates
+from tinybh.hw.program import Estimates
 from tinybh.dtype import dtypes
 from tinybh.helpers import Context, ansistrip
 from tinybh.hw import cfg, tensix as tt

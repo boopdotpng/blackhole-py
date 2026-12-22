@@ -15,7 +15,7 @@ from tinybh.helpers import SPEC, get_shape, fully_flatten
 from tinybh.helpers import colored, ansilen, strides_for_shape, canonicalize_device
 if TYPE_CHECKING:
   from tinybh.runtime.device import Buffer, MultiBuffer
-  from tinybh.compiler.base import Estimates
+  from tinybh.hw.program import Estimates
 
 
 class AxisType(Enum):

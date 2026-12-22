@@ -5,7 +5,7 @@ from tinybh.dtype import AddrSpace
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import fw_call, mem_ld, mem_st
 from tinybh.compiler import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
-                                  dstrows as D, dyn, elwadd, elwmul, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row, mcast_rows,
+                                  place as D, dyn, elwadd, elwmul, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row, mcast_rows,
                                   mvmul, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq, sfpmacro, sfpu, SfpuFormat, share,
                                   tensix as B, tileize, tiles, transpose, tx, UNPACK, when)
 from tinybh.compiler.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
@@ -577,5 +577,36 @@ class TestGrid(unittest.TestCase):
     self.assertEqual(len({lower.compile_kernel(kernel("t", lambda y=y, x=x: build(y, x), 1)()) for y,x in shapes}), 1)
     with self.assertRaisesRegex(lower.Unsupported, "EXPAND"):  # one tile to four does repeat
       lower.compile_kernel(kernel("t", lambda: shapes[0][0].store(put(l1(4, dtype=F32), shapes[0][1][0])), 1)())
+
+  def test_sync_cross_loop_lag_and_deadlock_verifier(self):
+    from tinybh.compiler.sync import Edge, semaphores, verify_sync
+    from tinybh.compiler.tile import Loop, Op
+    # Regression for D4DRC convlstm_lstm_l1: merging lag>0 semaphores across loops with unequal edge counts deadlocks!
+    op = lambda k, r: Op(k, r, (), (), None)
+    l0 = Loop(UOp.range(8, 0), 8, None, [op("elw", MATH), op("elw", MATH), op("pack", PACK), op("pack", PACK)])
+    l1_ = Loop(UOp.range(8, 1), 8, None, [op("elw", MATH), op("pack", PACK)])
+    root = Loop(None, 1, None, [l0, l1_])
+    # 9 edges (>8 hardware semaphores) forces Pass 2 cross-loop merging.
+    es = [
+      Edge("d0_fwd", MATH, PACK, 1, 2, (root, l0), 0, True),
+      Edge("d1_fwd", MATH, PACK, 1, 3, (root, l0), 0, True),
+      Edge("d0_ret", PACK, MATH, 2, 0, (root, l0), 1, True),
+      Edge("d1_ret", PACK, MATH, 3, 1, (root, l0), 1, True),
+      Edge("s_fwd", MATH, PACK, 0, 1, (root, l1_), 0, True),
+      Edge("s_ret", PACK, MATH, 1, 0, (root, l1_), 1, True),
+      *(Edge(f"extra{i}", UNPACK, MATH, 0, 0, (root, l0), 0, True) for i in range(3)),
+    ]
+    groups = semaphores(root, list(es))
+    # Every lag>0 group must have identical per-loop edge counts across all loops in the group.
+    for g in groups:
+      if g[0].lag:
+        counts = {sum(o.path[-1] is l for o in g) for l in {e.path[-1] for e in g}}
+        self.assertEqual(len(counts), 1, f"merged lag>0 loops with unequal counts: {g}")
+    # Deliberately passing a broken SEMINIT(init=1) for a 2-edge lag=1 loop must be caught by verify_sync().
+    sem = {es[0]: 0, es[1]: 0, es[2]: 1, es[3]: 1}
+    with self.assertRaisesRegex(Unsupported, "deadlock"):
+      verify_sync(root, es[:4], sem, {}, {}, {1: 1}, "broken_sem_init")
+    # With correct SEMINIT(init=2), verify_sync() passes cleanly.
+    verify_sync(root, es[:4], sem, {}, {}, {1: 2}, "fixed_sem_init")
 
 if __name__ == "__main__": unittest.main()

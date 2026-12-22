@@ -1,14 +1,38 @@
 # flake8: noqa: E702
 from __future__ import annotations
-import struct
-from bisect import bisect_right
+import itertools, struct
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from tinybh.dtype import AddrSpace, DType, dtypes
-from tinybh.helpers import round_up
-from tinybh.compiler.isa import ISARenderer, LinearContext, rdef, regs, vdef, vreg
+from tinybh.helpers import get_single_element, round_up
 from tinybh.ir import FastEnum, Ops, auto
+from tinybh.ir.match import line_rewrite
 from tinybh.ir.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
+
+# ---- Virtual / physical register helpers ----
+
+def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> UOp:
+  return UOp(Ops.STACK, src=choices).after(UOp.param(slot, dtype, addrspace=AddrSpace.REG))
+
+def regs(u:UOp, ren=None) -> tuple[UOp, ...]:
+  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return (r,) if (r:=ren.regbuf_reg(u)) is not None else ()
+  if u.op is not Ops.CALL: return ()
+  src = u.body.src[0]
+  ret = src.src if src.op is Ops.AFTER and src.src[1].op is not Ops.PARAM else (src,)
+  return tuple(r.src[0] if r.op is Ops.CAST else r for r in ret)
+
+def vdef(u:UOp, ren=None) -> UOp|None:
+  if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0], ren)
+  if not (operands:=regs(u, ren)): return None
+  return operands[0].src[1] if operands[0].op is Ops.AFTER else operands[0] if operands[0].addrspace is AddrSpace.REG else None
+
+def rdef(u:UOp, ren=None) -> UOp|None:
+  return p if (p:=vdef(u, ren)) in _PHYS else None
+
+def register_choices(u:UOp, ren) -> dict[UOp, tuple[UOp, ...]]:
+  return {p.src[1] if p.op is Ops.AFTER else p:(p.src[0].src if p.op is Ops.AFTER else (p,))
+          for p in regs(u, ren) if p.op is Ops.AFTER or p in _PHYS}
 
 # ---- RV32IM bit encoders (pure ints, usable standalone e.g. boot jumps in ops_tt.py) ----
 
@@ -170,9 +194,15 @@ _ISEL = PatternMatcher([
   (UPat(Ops.CALL, name="x"), _load_consts),
 ])
 
-# ---- Pre/Post regalloc (reuses tinygrad's LinearScanRegallocContext) ----
+# ---- Linear-scan register allocator + prologue/epilogue ----
 
-class RV32LinearContext(LinearContext):
+_REGALLOC_OPS = {Ops.CALL, Ops.BUFFER, Ops.RANGE, Ops.END}
+
+class RV32LinearContext:
+  def __init__(self, ren:RV32Renderer, uops:list[UOp]):
+    self.ren, self.stack_size = ren, 0
+    self.vregs = itertools.count(min([0]+[p.arg.slot for u in uops for p in register_choices(u, ren)])-1, -1)
+
   def assign_spill_slot(self, r:UOp) -> int:
     off = self.stack_size
     self.stack_size += 4
@@ -207,13 +237,13 @@ class RV32LinearContext(LinearContext):
     epi.append(UOp.ins(RVOps.RET, (), dtypes.void))
     return pro + uops + epi
 
-def _in_reg(ctx:LinearContext, v:UOp) -> tuple[UOp, list[UOp]]:
+def _in_reg(ctx:RV32LinearContext, v:UOp) -> tuple[UOp, list[UOp]]:
   v = _mov_imm(v.without_after)
   if v.op is not Ops.CALL or vdef(v, ctx.ren) is not None: return v, []
-  nv = UOp.ins(v.body.arg.code, v.src_without_body, v.dtype, vreg(next(ctx.vregs), v.dtype, ctx.ren.alloc_gpr))  # type: ignore[attr-defined]
+  nv = UOp.ins(v.body.arg.code, v.src_without_body, v.dtype, vreg(next(ctx.vregs), v.dtype, ctx.ren.alloc_gpr))
   return nv, [nv]
 
-def _alloc_vregs(ctx:LinearContext, x:UOp):
+def _alloc_vregs(ctx:RV32LinearContext, x:UOp):
   op = _code(x)
   if op is None: return None
   if op is RVOps.CALL:
@@ -223,23 +253,23 @@ def _alloc_vregs(ctx:LinearContext, x:UOp):
     nx = x.replace(src=(x.body, *moves, x.src_without_body[-1]))
     return nx, [*moves, nx]
   if x.dtype is dtypes.void or vdef(x, ctx.ren) is not None: return None
-  nx = UOp.ins(op, x.src_without_body, x.dtype, vreg(next(ctx.vregs), x.dtype, ctx.ren.alloc_gpr))  # type: ignore[attr-defined]
+  nx = UOp.ins(op, x.src_without_body, x.dtype, vreg(next(ctx.vregs), x.dtype, ctx.ren.alloc_gpr))
   return nx, [nx]
 
-def _lower_range(ctx:LinearContext, x:UOp):
+def _lower_range(ctx:RV32LinearContext, x:UOp):
   if is_gate(x):
     cond, pre = _in_reg(ctx, x.src[0])
     return x, pre + [x, UOp.ins(RVOps.BEQ, (_label(x), cond, ZERO), dtypes.void)]
   if x.dtype is dtypes.void: return x, [x, _label(x)]
   dt, (bound, pre) = _dt(x), _in_reg(ctx, x.src[0])
-  idx = UOp.ins(RVOps.ADDI, (ZERO, _cc(0)), dt, vreg(next(ctx.vregs), dt, ctx.ren.alloc_gpr))  # type: ignore[attr-defined]
+  idx = UOp.ins(RVOps.ADDI, (ZERO, _cc(0)), dt, vreg(next(ctx.vregs), dt, ctx.ren.alloc_gpr))
   return idx.after(x), pre + [idx, x, start := _label(x), UOp.ins(RVOps.BGE, (start, idx, bound), dtypes.void)]
 
-def _lower_end(ctx:LinearContext, x:UOp, c:UOp):
+def _lower_end(ctx:RV32LinearContext, x:UOp, c:UOp):
   inc = UOp.ins(RVOps.ADDI, (c, _cc(1)), c.dtype, *regs(c.src[0], ctx.ren))
   return (end := x.replace(src=(x.src[0], c.src[1]))), [inc, end]
 
-def _lower_backedge(ctx:LinearContext, x:UOp):
+def _lower_backedge(ctx:RV32LinearContext, x:UOp):
   ra, pa = _in_reg(ctx, x.src[2])
   rb, pb = _in_reg(ctx, x.src[3] if len(x.src) > 3 else ZERO)
   br = x.arg if isinstance(x.arg, RVOps) else RVOps.BNE
@@ -256,22 +286,126 @@ _POST_REGALLOC = PatternMatcher([
    (x, [UOp.ins(RVOps.J, (x.src[1],), dtypes.void), _label(_label(x.src[1]))])),
 ])
 
-# ---- RV32Renderer (ISARenderer subclass) ----
+class _RegallocCtx:
+  def __init__(self, ctx:RV32LinearContext, uops:list[UOp], ren:RV32Renderer):
+    self.uops = uops = [u for u in uops if u.op in _REGALLOC_OPS]
+    self.ren, self.idx = ren, itertools.count()
+    self.live_range: dict[UOp, list[int]] = {}
+    self.defs = [register_choices(u, ren) for u in uops]
+    self.uses = [tuple(vdef(s, ren) for s in u.src) for u in uops]
+    choices = {p:rs for defs in self.defs for p,rs in defs.items()}
+    lr, loops = self.live_range, {}
+    last_reader = {s:i for i,u in enumerate(uops) for s in u.src if s.op is Ops.RANGE}
+    for idx in range(len(uops)):
+      for v in self.defs[idx]:
+        if not (lv:=lr.setdefault(v, [])) or lv[-1] != idx: lv.append(idx)
+      for v in self.uses[idx]:
+        if v is not None and (not (lv:=lr.setdefault(v, [])) or lv[-1] != idx): lv.append(idx)
+    if last_reader:
+      neg_s, span_e = [], []
+      for idx in range(len(uops) - 1, -1, -1):
+        if neg_s:
+          for v in self.defs[idx]:
+            x = lr[v][-1]
+            if (j:=bisect_left(neg_s, -x)) < len(neg_s) and x < span_e[j]: lr[v].append(span_e[j])
+        if uops[idx].op is Ops.RANGE:
+          e = loops[idx] = last_reader[uops[idx]]
+          if e > idx:
+            while span_e and span_e[-1] <= e: neg_s.pop(); span_e.pop()
+            neg_s.append(-idx); span_e.append(e)
+    loop_ends = set(loops.values())
+    choices = ren.choices_in(choices, lr, uops)
 
-class RV32Renderer(ISARenderer):
-  device = "RV32"
-  has_local = False
-  pre_isel_matcher = PatternMatcher([])
-  isel_matcher = _ISEL
-  pre_regalloc_matcher = _PRE_REGALLOC
-  post_regalloc_matcher = _POST_REGALLOC
-  linear_ctx_type = RV32LinearContext
+    self.spills: dict[UOp, int] = {}
+    spill_regs: dict[UOp, UOp] = {}
+    self.reals: dict[int, dict[UOp, UOp]] = {}
+    self.insert_before: dict[int, list[tuple[UOp, UOp]]] = {}
+    live: dict[UOp, UOp] = {}
+    live_inv: dict[UOp, UOp] = {}
+    live_ins: list[dict[UOp, UOp]] = []
+
+    def set_live(v:UOp, r:UOp):
+      if (old:=live.get(v)) is not None: live_inv.pop(old, None)
+      if (prev:=live_inv.get(r)) is not None: live.pop(prev, None)
+      live[v], live_inv[r] = r, v
+    def pop_live(v:UOp) -> UOp:
+      r = live.pop(v); live_inv.pop(r, None); return r
+    def alloc(cons:tuple[UOp, ...], i:int) -> UOp:
+      assert cons, "no register choices"
+      furthest = -1
+      for r in cons:
+        if (v:=live_inv.get(r)) is None: return r
+        if (j:=bisect_left(lr[v], i)) == len(lr[v]): return pop_live(v)
+        if lr[v][j] > furthest: furthest, victim = lr[v][j], v
+      return pop_live(victim)
+    def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
+      r = alloc(cons if cons is not None else choices[v], i)
+      spill_regs.setdefault(v, r)
+      self.insert_before.setdefault(i, []).append((v, r))
+      return r
+
+    for i, u in enumerate(uops):
+      restore = live_ins.pop() if i in loop_ends else {}
+      for v, r in restore.items():
+        if live.get(v) is not r: set_live(v, fill(v, i, (r,)))
+      for v in self.uses[i]:
+        if v is None: continue
+        if v not in live: set_live(v, fill(v, i, tuple(r for r in choices[v] if r not in restore.values()) if restore else None))
+        self.reals.setdefault(i, {})[v] = live[v]
+      for v in self.defs[i]:
+        if v not in live: set_live(v, alloc(choices[v], i+1))
+        self.reals.setdefault(i, {})[v] = live[v]
+      if u.op is Ops.RANGE:
+        loop_end, used_in_loop = loops[i], []
+        for v in live.keys() | spill_regs.keys():
+          lv = lr[v]
+          if (j:=bisect_left(lv, i)) < len(lv) and lv[j] < loop_end: used_in_loop.append((lv[j] - i, lv[0], v))
+        used_in_loop.sort(key=lambda t: (t[0], t[1], t[2].key))
+        live_in, live_in_regs = {}, set()
+        for v in sorted(dict.fromkeys(v for v in self.uses[loop_end] if v is not None), key=lambda v: len(choices[v])):
+          live_in_regs.add(next(r for r in reversed(choices[v]) if r not in live_in_regs))
+        for _, _, v in used_in_loop:
+          if v in live and live[v] in live_in_regs and len(choices[v]) > 1: pop_live(v)
+          if v not in live:
+            if not (avail := tuple(r for r in choices[v] if r not in live_in_regs)): continue
+            set_live(v, fill(v, i, avail))
+          live_in[v] = r = live[v]; live_in_regs.add(r)
+        live_ins.append(live_in)
+      if i in loop_ends:
+        for v in list(live.keys()):
+          if v in spill_regs and v not in restore: pop_live(v)
+
+    free_slots: list[tuple[int, int]] = []
+    for v in sorted(spill_regs, key=lambda v: lr[v][0]):
+      start, end = lr[v][0], lr[v][-1]
+      if (hit := next((k for k, (e, _) in enumerate(free_slots) if e < start), None)) is not None:
+        _, slot = free_slots[hit]; free_slots[hit] = (end, slot)
+      else:
+        slot = ctx.assign_spill_slot(spill_regs[v]); free_slots.append((end, slot))
+      self.spills[v] = slot
+
+def _regalloc_rewrite(ctx:_RegallocCtx, x:UOp):
+  i, nx = next(ctx.idx), x
+  if (reals:=ctx.reals.get(i)):
+    nx = x.replace(src=tuple(reals[v].cast(s.dtype) if v in reals else s for v,s in zip(ctx.uses[i], x.src, strict=True)))
+  if (defs:=ctx.defs[i]):
+    r = tuple(ctx.reals[i][v] for v in defs)
+    nx = get_single_element(r).cast(nx.dtype) if nx.op is Ops.BUFFER else UOp.ins(nx.body.arg.code, nx.src_without_body, nx.dtype, *r)
+  before = [ctx.ren.fill(ctx.spills[v], ctx.uops[ctx.live_range[v][0]], r) for v,r in ctx.insert_before.get(i, [])]
+  after = [ctx.ren.spill(ctx.spills[v], nx) for v in defs if v in ctx.spills]
+  return nx, before + [nx] + after
+
+_PM_REGALLOC = PatternMatcher([(UPat(_REGALLOC_OPS, name="x"), _regalloc_rewrite)])
+
+# ---- RV32IM Assembler ----
+
+class RV32Renderer:
   physical_regs = _PHYS
   alloc_gpr: tuple[UOp, ...] = ALLOC_GPR
   gp_base: int|None = None
   tp_base: int|None = None
 
-  def __init__(self, target:str="RV32"): super().__init__(target)
+  def __init__(self, target:str="RV32"): self.name = target
   def regbuf_reg(self, x:UOp) -> UOp: return x if x in _PHYS else vreg(x.arg.slot, x.dtype, self.alloc_gpr)
 
   def choices_in(self, choices:dict[UOp, tuple[UOp, ...]], live:dict[UOp, list[int]], uops:list[UOp]) -> dict[UOp, tuple[UOp, ...]]:
@@ -339,18 +473,16 @@ class RV32Renderer(ISARenderer):
                put_rodata:Callable[[bytes], int]|None=None, special:dict[str, int]|None=None, kernargs:dict[int, int]|None=None,
                name:str="RV32", show:Callable[[str, list[UOp]], None]=lambda *_: None) -> bytes:
     """Lower an ordered per-RISC statement stream (RV32 scalar ops + InlineWords + control flow) to RV32IM machine code."""
-    from tinybh.ir.match import line_rewrite
-    from tinybh.compiler.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
     self.gp_base, self.tp_base = gp_base, tp_base
     flat = self._flatten_ordered(stream, {"special": special or {}, "kernargs": kernargs or {}, "name":f"{name} instruction selection"})
     show("linearize RV32", flat)
     lst = [ZERO, SP, S0, *flat]
     self.alloc_gpr = (*CALL_SAFE, *ARGS) if any(_code(u) is RVOps.CALL for u in lst) else ALLOC_GPR
-    ctx = self.linear_ctx_type(self, lst)
-    lst = line_rewrite(lst, self.pre_regalloc_matcher, ctx)
+    ctx = RV32LinearContext(self, lst)
+    lst = line_rewrite(lst, _PRE_REGALLOC, ctx)
     show("virtual registers", lst)
-    lst = line_rewrite(lst, pm_regalloc_rewrite, LinearScanRegallocContext(ctx, lst, self))
-    lst = line_rewrite(ctx.insert_linearized(lst), self.post_regalloc_matcher, ctx)
+    lst = line_rewrite(lst, _PM_REGALLOC, _RegallocCtx(ctx, lst, self))
+    lst = line_rewrite(ctx.insert_linearized(lst), _POST_REGALLOC, ctx)
     show("register allocation", lst)
     words = self._relax(self._encode_items([u for u in lst if u.op is Ops.CALL], put_rodata), base)
     return struct.pack(f"<{len(words)}I", *words)

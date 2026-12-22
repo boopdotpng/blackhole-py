@@ -49,6 +49,16 @@ def kernarg_offsets(params) -> dict[int, int]:
 
 class L1Overflow(ValueError): pass
 
+@dataclass(frozen=True)
+class Estimates:
+  ops: int|object = 0   # FLOPs (int or symbolic UOp)
+  lds: int|object = 0   # bytes accessed in loads and stores
+  mem: int|object = 0   # unique DRAM bytes accessed
+  def __add__(self, o:Estimates): return Estimates(self.ops + o.ops, self.lds + o.lds, self.mem + o.mem)
+  def simplify(self):
+    s = lambda x: x.ssimplify() if hasattr(x, "ssimplify") else x
+    return Estimates(s(self.ops), s(self.lds), s(self.mem))
+
 class Image:
   """One kernel's program binary linker (position-independent code, rodata, and 64B header)."""
   def __init__(self):

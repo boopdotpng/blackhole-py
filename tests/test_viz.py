@@ -7,13 +7,12 @@ from tests._viz import save_viz
 from tests.test_kernel import card, lowered, run as run_gemv, sink
 from tests.test_checks import one
 from tinybh import Device, dtypes
-from tinybh.compiler import Seq, TTRenderer, dst, kernel_5risc, lower, put, sfpmacro
-from tinybh.compiler.base import Estimates
+from tinybh.compiler import Seq, dst, kernel_5risc, lower, put, sfpmacro
+from tinybh.hw.program import DATA_BASE, Estimates, L1_END
 from tinybh.dtype import AddrSpace
 from tinybh.helpers import GlobalCounters, PMC, ProfilePointEvent, ansistrip
 from tinybh.hw import pmc, tensix as tt
 from tinybh.hw.disasm import code_sizes, disassemble
-from tinybh.hw.program import DATA_BASE, L1_END
 from tinybh.hw.viz import memory_map
 from tinybh.ir.ops import KernelInfo, RewriteTrace, UOp
 from tinybh.runtime.device import ProfileProgramEvent, ProfileGraphEntry, ProfileGraphEvent
@@ -38,7 +37,7 @@ def profile(duration=20):
 class TestViews(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
-    with save_viz() as out: do_to_program(sink(2,3,32,act="sfpu"), TTRenderer("TT"))
+    with save_viz() as out: do_to_program(sink(2,3,32,act="sfpu"))
     cls.data = serve.load(pickle.loads(pickle.dumps(out[0].trace)), [])
     cls.steps = {s["name"]:s for s in cls.data.ctxs[0]["steps"]}
 
@@ -56,23 +55,23 @@ class TestViews(unittest.TestCase):
   def test_failed_kernel_trace(self):
     with save_viz() as out:
       with self.assertRaises(NotImplementedError):
-        do_to_program(UOp.param(0, dtypes.int, 1, "TT").index(0).store(UOp.const(1, dtypes.int)).sink(arg=KernelInfo("not_tt")), TTRenderer("TT"))
-      with self.assertRaises(lower.Unsupported): do_to_program(one(lambda x: put(dst(1,depth=2,at=40),x)), TTRenderer("TT"))
+        do_to_program(UOp.param(0, dtypes.int, 1, "TT").index(0).store(UOp.const(1, dtypes.int)).sink(arg=KernelInfo("not_tt")))
+      with self.assertRaises(lower.Unsupported): do_to_program(one(lambda x: put(dst(1,depth=2,at=40),x)))
     failed, = out[0].ctxs
     self.assertEqual(failed["steps"][0]["name"],"kernel UOps")
     self.assertNotIn("machine code", [s["name"] for s in failed["steps"]])
 
   def test_estimates_and_disasm(self):
     s = sink(2, 3, 32)
-    p = do_to_program(s, TTRenderer("TT"))
+    p = do_to_program(s)
     self.assertEqual(p.src[0].arg.estimates.ops, 2*3*64*32*16*2)
     self.assertEqual(p.src[0].arg.estimates.mem, 2*3*64*4 + 2*3*32*1024*2 + 32*16*2)
-    self.assertEqual(do_to_program(kernel_5risc("manual", lambda: {}, estimates=Estimates(17))(), TTRenderer("TT")).src[0].arg.estimates.ops, 17)
+    self.assertEqual(do_to_program(kernel_5risc("manual", lambda: {}, estimates=Estimates(17))()).src[0].arg.estimates.ops, 17)
     self.assertEqual([r for r,_,_ in code_sizes(p.src[3].arg)], ["BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"])
     mad, ld = tt.SFPMAD(a=10, b=0, c=10), tt.SFPLOADMACRO(lreg=0, format=tt.SfpuFormat.FP32)
     sm = one(lambda x: put(d:=put(dst(1, depth=1), x), sfpmacro(d, (ld,), (mad,), (Seq(mad=(0, 0, 0xc0), store=(1, 0x40)),))))
     n = UOp.param(2, dtypes.int, addrspace=AddrSpace.ALU, vmin_vmax=(1,12), name="n")
-    pm = do_to_program(sm.replace(src=(sm.src[0], UOp.special(n, "cores"))), TTRenderer("TT"))
+    pm = do_to_program(sm.replace(src=(sm.src[0], UOp.special(n, "cores"))))
     self.assertEqual(estimate_uop(pm.call(*[UOp.const(3,dtypes.int)]*3)).ops, 3*256*2)
     listing = disassemble(pm.src[3].arg)[4]["src"]
     for text in ("capture SFPMACRO template[0]", "mad delay=0 T0 SFPMAD", "store delay=1 SFPSTORE", "run SFPMACRO seq[0]"):

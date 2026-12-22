@@ -1,11 +1,69 @@
-"""Place L1 and Dst rings by lifetime and verify physical Dst row use."""
+"""Physical Dst row geometry/tracking and L1/Dst ring placement by lifetime."""
 from __future__ import annotations
-from typing import cast
+from typing import Any, Callable, cast
+from tinybh.dtype import DType, dtypes
 from tinybh.helpers import prod, round_up
-from tinybh.compiler import dstrows as D
 from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow
-from tinybh.ir.ops import Ring, UOp
+from tinybh.ir.ops import Ops, Ring, UOp
 from tinybh.compiler.tile import Unsupported, check, written, base, refs, const, max_trips, Op, Loop, ops, Buf, around, items, interleaved, VIEWS
+
+# **** Physical Dst rows (1024 x 16 x 16-bit swizzled memory, 2 halves of 512 rows) ****
+
+HALF = 512  # physical rows per half
+FORMATS = (dtypes.float32, dtypes.bfloat16, dtypes.float16, dtypes.int32)
+
+def adj16(r:int) -> int: return (r & 0x3c7) ^ ((r & 0x30) >> 1) ^ ((r & 8) << 2)
+def adj32(r:int) -> int:
+  r = adj16(r)
+  r = (r & 0x3f3) ^ ((r & 0x18) >> 1) ^ ((r & 4) << 1)
+  return ((r & 0x1f8) << 1) | (r & 0x207)
+
+def wide(dtype:DType) -> bool: return dtype.itemsize == 4
+def tiles_per_half(dtype:DType) -> int: return 16 if wide(dtype) else 32
+def half_rows(dtype:DType) -> int: return 16 * tiles_per_half(dtype)
+
+def physical(at:int, tiles:int, rows:int, dtype:DType) -> frozenset[int]:
+  """The physical rows, in the first slot of the ring, of `tiles` tiles of `rows` rows 16 apart from slot `at`."""
+  logical = [16*(at+t) + r for t in range(tiles) for r in range(rows)]
+  return frozenset(p for r in logical for p in ((adj32(r), adj32(r)+8) if wide(dtype) else (adj16(r),)))
+
+Held = frozenset[tuple[tuple[Any, UOp|None], frozenset[tuple[UOp, bool]]]]
+UNWRITTEN:Held = frozenset({((None, None), frozenset())})
+
+class State:
+  """What each physical Dst row may hold and of which buffer, tagged with when() branch conditions."""
+  def __init__(self, fail:Callable[[str], None]):
+    self.rows:dict[int, Held] = {}
+    self.fail = fail
+  def held(self, r:int) -> Held: return self.rows.get(r, UNWRITTEN)
+  def write(self, rows:frozenset[int], what:Any, by:UOp):
+    for r in rows: self.rows[r] = frozenset({((what, by), frozenset())})
+  @staticmethod
+  def sided(cond:UOp) -> tuple[UOp, bool]:
+    side = True
+    while cond.op in (Ops.CMPNE, Ops.CMPEQ) and cond.src[0].dtype is dtypes.bool and cond.src[1].op is Ops.CONST:
+      cond, side = cond.src[0], side is (bool(cond.src[1].arg) is (cond.op is Ops.CMPEQ))
+    return cond, side
+  def assume(self, cond:UOp):
+    cond, side = self.sided(cond)
+    self.rows = {r:frozenset(x for x in hs if (cond, not side) not in x[1]) or UNWRITTEN for r,hs in self.rows.items()}
+  def either(self, cond:UOp, before:dict[int, Held]):
+    def tag(hs:Held, taken:bool) -> Held: return frozenset((h, c | {(cond, taken)}) for h,c in hs if (cond, not taken) not in c)
+    cond, side = self.sided(cond)
+    self.rows = {**before, **{r:tag(hs, side) | tag(before.get(r, UNWRITTEN), not side) for r,hs in self.rows.items()
+                              if {h for h,_ in hs} != {h for h,_ in before.get(r, UNWRITTEN)}}}
+  def join(self, o:dict[int, Held]): self.rows = {r:self.held(r) | o.get(r, UNWRITTEN) for r in {**self.rows, **o}}
+  def forget(self, changes:Callable[[UOp], bool]):
+    self.rows = {r:frozenset((h, frozenset(x for x in c if not changes(x[0]))) for h,c in hs) for r,hs in self.rows.items()}
+  def read(self, rows:frozenset[int], dtype:DType, what:str, bitcast:bool=False) -> tuple[set[Any], set[UOp]]:
+    all_held = {h for r in rows for h,_ in self.held(r)}
+    held = {h for h,_ in all_held}
+    maybe = ", if the loop or when() that writes them doesn't run" if len(held) > 1 else ""
+    for h in (h for h in held if isinstance(h, DType)):
+      if wide(h) != wide(dtype): self.fail(f"{what} reads {dtype} from Dst rows that hold {h}: the widths have different layouts")
+      if h is not dtype and not bitcast: self.fail(f"{what} reads {dtype} from Dst rows that hold {h}, use dst_bitcast if you mean it")
+    if None in held: self.fail(f"{what} reads Dst rows nothing wrote{maybe}")
+    return {h for h in held if h is not None and not isinstance(h, DType)}, {by for _,by in all_held if by is not None}
 
 def place_dst(root:Loop, bufs:dict[UOp,Buf]):
   bs = [b for b in bufs.values() if not b.l1]
@@ -13,7 +71,7 @@ def place_dst(root:Loop, bufs:dict[UOp,Buf]):
   prog = ops(root)
   idx_of = {o:i for i,o in enumerate(prog)}
   for b in bs:
-    check(b.u.dtype in D.FORMATS, f"Dst doesn't hold {b.u.dtype}: {b.name}")
+    check(b.u.dtype in FORMATS, f"Dst doesn't hold {b.u.dtype}: {b.name}")
     check(b.depth in (0, 1, 2), f"Dst has two halves: a depth of 1 or 2, not {b.name}")
     check(b.shape[-2] <= 16, f"{b.name}: tiles have at most 16 rows")
   # Resolve auto depth (depth == 0) per SFPU/BCAST connected component (operands of one op must share depth and half).
@@ -39,7 +97,7 @@ def place_dst(root:Loop, bufs:dict[UOp,Buf]):
     loops = len({b.path for b in comp}) == 1 and prod(max_trips(l.n) for l in comp[0].path) > 1
     not_acc = all(b.u not in next(o for o in prog if b.u in o.uses).reads for b in comp)
     handoff = any(len({o.risc for o in prog if b.u in o.uses}) > 1 for b in comp)
-    slots32 = sum(int(prod(b.shape[:-2])) * (2 if D.wide(b.u.dtype) else 1) for b in comp)
+    slots32 = sum(int(prod(b.shape[:-2])) * (2 if wide(b.u.dtype) else 1) for b in comp)
     d = 2 if loops and not_acc and handoff and slots32 <= 32 else 1
     for b in comp: b.depth = d
     if d == 2: auto_comps.append(comp)
@@ -64,20 +122,20 @@ def place_dst(root:Loop, bufs:dict[UOp,Buf]):
   def place_fixed():
     for b in fixed:
       at, dt = cast(int, b.ring.at), b.u.dtype
-      n, rows, limit = int(prod(b.shape[:-2])), b.shape[-2], 2*D.tiles_per_half(dt)//b.depth
+      n, rows, limit = int(prod(b.shape[:-2])), b.shape[-2], 2*tiles_per_half(dt)//b.depth
       check(at + n <= limit, f"{b.name} in slots {at} to {at+n-1}, {limit} fit at depth {b.depth}")
-      b.at, b.phys = 16*at, D.physical(at, n, rows, dt)
+      b.at, b.phys = 16*at, physical(at, n, rows, dt)
   place_fixed()
   if not todo: return
   # Place largest / earliest auto buffers first; try disjoint slots, then live-interval reuse; if depth=2 auto buffers don't fit, demote to 1.
-  order = sorted(todo, key=lambda b: (-int(prod(b.shape[:-2])) * (2 if D.wide(b.u.dtype) else 1), lives[b][0]))
+  order = sorted(todo, key=lambda b: (-int(prod(b.shape[:-2])) * (2 if wide(b.u.dtype) else 1), lives[b][0]))
   def interferes(a:Buf, b:Buf) -> bool:
     return (lives[a][0] <= lives[b][1] and lives[b][0] <= lives[a][1]) or interleaved(root, a.u, b.u)
   def try_place(sharing:bool) -> bool:
     placed = list(fixed)
     for b in order:
       dt, n, rows = b.u.dtype, int(prod(b.shape[:-2])), b.shape[-2]
-      limit = 2*D.tiles_per_half(dt)//b.depth
+      limit = 2*tiles_per_half(dt)//b.depth
       avoid:set[int] = set()
       for o in placed:
         if not sharing or interferes(o, b): avoid |= o.all_phys
@@ -85,8 +143,8 @@ def place_dst(root:Loop, bufs:dict[UOp,Buf]):
       cands = list(range(0, limit - n + 1))
       if rows == 1 and n <= 4: cands = [a for a in cands if a % 4 == 0] + [a for a in cands if a % 4 != 0]
       for at in cands:
-        phys = D.physical(at, n, rows, dt)
-        all_p = phys if b.depth == 1 else phys | {p + D.HALF for p in phys}
+        phys = physical(at, n, rows, dt)
+        all_p = phys if b.depth == 1 else phys | {p + HALF for p in phys}
         if not (all_p & avoid):
           b.at, b.phys = 16*at, phys
           placed.append(b)
@@ -107,7 +165,7 @@ def check_dst(root:Loop, bufs:dict[UOp,Buf], lines:dict[Op,str|None]) -> set[Op]
   """What each op reads was written, in that format, by the op before it. Returns the stores of 0 whose rows an SFPU op reads: ZEROACC only marks
   them, which that doesn't see"""
   def fail(msg): raise Unsupported(f"TT: {msg}")
-  st, unseen = D.State(fail), set[Op]()
+  st, unseen = State(fail), set[Op]()
   def visit(o:Op):
     for u,view in [(u, next((a for a in (o.out, *o.args) if isinstance(a, UOp) and a.op in VIEWS and base(a) is u),
                             u)) for u in o.reads if u in bufs]:

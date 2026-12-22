@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from math import prod
-from tinybh.compiler import UNPACK, dstrows
+from tinybh.compiler import UNPACK, place as dstrows
 from tinybh.hw.program import KERNEL_CTRL, CTRL_MAX, PROG_SLOT0, DATA_BASE, L1_END, PROG_SLOT_BYTES
 from tinybh.compiler.lower import NAMES, Edge, Loop, Lower, TTStreamsInfo, handoff, ops
 from tinybh.ir.ops import Ops, PatternMatcher, UOp, graph_rewrite, srender, tracing, TrackedGraphRewrite

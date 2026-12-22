@@ -21,14 +21,18 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, cast
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Context, all_int, prod
-from tinybh.compiler.base import Estimates, Renderer, with_storage
 from tinybh.compiler import lregs
 from tinybh.compiler.tensix import SETTLE, Config, ConfigDyn, Record, Settle, config, config_dyn, dyn, tx
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set, Space  # noqa: F401  # for UIR eval of RAW.config
 from tinybh.hw.tensix import Broadcast, SfpuFormat  # noqa: F401  # for UIR eval of ELW/SFPMACRO
-from tinybh.hw.program import GRID_ROWS, Grid, scalar_dtype, worker_x, worker_y
+from tinybh.hw.program import Estimates, GRID_ROWS, Grid, scalar_dtype, worker_x, worker_y
 from tinybh.ir.ops import AxisType, GroupOp, KernelInfo, Ops, Ring, UOp
+
+def with_storage(x:UOp, dt:DType) -> UOp:
+  if x.op in GroupOp.Defines: return x.replace(arg=replace(x.arg, dtype=dt))
+  if x.op is Ops.BITCAST: return x.replace(arg=dt)
+  return x.replace(src=(with_storage(x.src[0], dt),)+x.src[1:])
 
 UNPACK, MATH, PACK, BRISC, NCRISC = range(5)  # the RISCs: TRISC0..2, then the two that drive the NoCs
 
@@ -491,21 +495,7 @@ def launch(kern:UOp|Callable[..., UOp], *args:Any) -> list[Any]:
         t.uop = t.uop.substitute({base:updates[base]}, walk=True)
   return [passed[i][0] for i in stored]
 
-class TTRenderer(Renderer):
-  device = "TT"
-  has_local = has_shared = False
-  def supported_dtypes(self):
-    return {dtypes.float, dtypes.bfloat16, dtypes.half, dtypes.fp8e4m3, dtypes.int, dtypes.uint, dtypes.bool, dtypes.uint8}
-  def is_lowered(self, sink:UOp) -> bool: return any(u.op is Ops.SPECIAL and u.arg == "cores" for u in sink.src)
-  def assemble_program(self, prg:UOp, sink:UOp) -> UOp:
-    from tinybh.compiler.lower import assemble
-    image, estimates = assemble(sink)
-    if sink.arg.estimates is None: sink = sink.replace(arg=replace(sink.arg, estimates=estimates))
-    return prg.replace(src=(sink, UOp(Ops.LINEAR), UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=image)))
-  def asm(self, prg:UOp, sink:UOp) -> bytes:
-    from tinybh.compiler.lower import compile_kernel
-    if not self.is_lowered(sink): raise NotImplementedError(f"TT only runs kernels written with tinybh.compiler, not {sink.arg.name}")
-    return compile_kernel(sink)
+def is_blackhole_kernel(sink:UOp) -> bool: return any(u.op is Ops.SPECIAL and u.arg == "cores" for u in sink.src)
 
 __all__ = [
   "UNPACK", "MATH", "PACK", "BRISC", "NCRISC",
@@ -517,5 +507,5 @@ __all__ = [
   "l1", "dst", "tiles", "put", "accumulate", "when", "addr", "scalar", "dst_bitcast",
   "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "share", "send", "gather", "exchange", "load_lreg", "sfpu",
   "sfpmacro", "relu", "dst_reduce", "dst_bcast", "raw_tensix", "raw_rv32",
-  "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "TTRenderer",
+  "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "is_blackhole_kernel", "Estimates",
 ]

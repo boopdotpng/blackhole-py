@@ -1,6 +1,6 @@
 """Inter-RISC dependencies, Dst write-port arbitration and semaphore allocation."""
 from __future__ import annotations
-import warnings
+import itertools, warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, cast
@@ -10,7 +10,7 @@ from tinybh.compiler import MATH, UNPACK
 from tinybh.compiler.tensix import code
 from tinybh.hw import tensix as tt
 from tinybh.ir.ops import UOp
-from tinybh.compiler.tile import check, max_trips, Op, Loop, ops, statements, Buf, around, may_skip, interleaved, base, offset, Affine, runs, extent
+from tinybh.compiler.tile import Unsupported, check, max_trips, Op, Loop, ops, statements, Buf, around, may_skip, interleaved, base, offset, Affine, runs, extent
 
 def check_dram(path:dict[Op,tuple[Loop,...]], edges:list[Edge], name:str):
   """Warn about loop-carried dependencies between independent DMA queues."""
@@ -230,14 +230,155 @@ def semaphores(root:Loop, es:list[Edge]) -> list[list[Edge]]:
       if post: posted[e] += 1
       elif e in held_: held_[e][-1] -= 1
     held.update(held_)
-  for across in (False, True):  # hand-overs of one loop first: of several, the credits are those of the loop with the fewest
-    if len(groups) <= 8: break
-    groups = []
-    for e in sorted(es, key=lambda e: (at(e, True), at(e, False))):
-      for g in groups:
-        if (g[0].p, g[0].c, g[0].lag) == (e.p, e.c, e.lag) and (across or g[0].path[-1] is e.path[-1]) and \
-           all(at(o, False) <= at(e, False) for o in g) and max(map(sum, zip(*(held[o] for o in (*g, e))))) + e.lag*(len(g)+1) <= 15:
-          g.append(e)
-          break
-      else: groups.append([e])
-  return groups
+  # Pass 1: merge ordered edges within the same loop.
+  groups = []
+  for e in sorted(es, key=lambda e: (at(e, True), at(e, False))):
+    for g in groups:
+      if (g[0].p, g[0].c, g[0].lag) == (e.p, e.c, e.lag) and g[0].path[-1] is e.path[-1] and \
+         all(at(o, False) <= at(e, False) for o in g) and max(map(sum, zip(*(held[o] for o in (*g, e))))) + e.lag*(len(g)+1) <= 15:
+        g.append(e)
+        break
+    else: groups.append([e])
+  if len(groups) <= 8: return groups
+  # Pass 2: merge whole per-loop groups across disjoint sequential loops.
+  # For lag > 0, every loop in a merged group MUST have the exact same edge count k so SEMINIT(init = lag * k)
+  # neither deadlocks a larger loop nor races a smaller one.
+  merged: list[tuple[list[Edge], int]] = []
+  for g in groups:
+    k = len(g)
+    for m, mk in merged:
+      if (m[0].p, m[0].c, m[0].lag) != (g[0].p, g[0].c, g[0].lag): continue
+      if g[0].lag > 0 and mk != k: continue
+      if any(a.path[-1] in b.path or b.path[-1] in a.path for a in m for b in g): continue
+      if not all(at(a, True) <= at(b, True) and at(a, False) <= at(b, False) for a in m for b in g): continue
+      if max(map(sum, zip(*(held[o] for o in (*m, *g))))) + g[0].lag * mk <= 15:
+        m.extend(g)
+        break
+    else: merged.append((list(g), k))
+  return [m for m, _ in merged]
+
+def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, int], progress:dict[Edge, tuple[int, int]],
+                sem_init:dict[int, int], name:str=""):
+  """Statically simulate all 5 RISCs' semaphore & counter hand-overs across loop iterations and when() polarities.
+  Guarantees at compile time that no emitted kernel can deadlock on sync, overflow a 4-bit semaphore, or leak semaphore credits."""
+  if not es: return
+  from tinybh.compiler.place import State
+  risc_names = ("TRISC0 unpack", "TRISC1 math", "TRISC2 pack", "BRISC", "NCRISC")
+  max_lag = max((e.lag for e in es), default=0)
+  by_wait: dict[tuple[Loop, int, int], list[Edge]] = {}
+  by_post: dict[tuple[Loop, int, int], list[Edge]] = {}
+  for e in es:
+    by_wait.setdefault((e.path[-1], e.at_c, e.c), []).append(e)
+    by_post.setdefault((e.path[-1], e.at_p, e.p), []).append(e)
+  # Collect canonical when() conditions and potentially zero-trip dynamic loops.
+  conds: list[UOp] = []
+  dyn_zero: list[Loop] = []
+  def scan(l:Loop):
+    for x in l.body:
+      if isinstance(x, Loop):
+        if x.cond is not None and not isinstance(x.n, int):
+          base_c, _ = State.sided(x.cond)
+          if base_c not in conds: conds.append(base_c)
+        elif not isinstance(x.n, int) and x.n.vmin == 0:
+          dyn_zero.append(x)
+        scan(x)
+  scan(root)
+  scenarios: list[tuple[str, dict[UOp, bool], set[Loop]]] = []
+  if not conds:
+    scenarios.append(("all loops active", {}, set()))
+  elif len(conds) <= 4:
+    for bits in itertools.product((True, False), repeat=len(conds)):
+      asgn = dict(zip(conds, bits))
+      label = ", ".join(f"{c.render()}={v}" for c, v in asgn.items())
+      scenarios.append((f"when({label})", asgn, set()))
+  else:
+    scenarios.append(("all when()=True", {c: True for c in conds}, set()))
+    scenarios.append(("all when()=False", {c: False for c in conds}, set()))
+    for c in conds:
+      scenarios.append((f"{c.render()}=False", {k: k is not c for k in conds}, set()))
+  if dyn_zero:
+    scenarios.append(("0-trip dynamic loops", {c: True for c in conds}, set(dyn_zero)))
+
+  def trips_for(x:Loop, asgn:dict[UOp, bool], zero_loops:set[Loop]) -> int:
+    if isinstance(x.n, int): return min(x.n, max_lag + 2)
+    if x.cond is not None:
+      base_c, pol = State.sided(x.cond)
+      return 1 if asgn.get(base_c, True) is pol else 0
+    if x in zero_loops: return 0
+    return min(max_trips(x.n), max_lag + 2)
+
+  # Precompute per-loop RISC presence so trace building is O(ops).
+  has_risc: dict[tuple[int, int], bool] = {}
+  def risc_in(t:int, x:Loop|Op) -> bool:
+    key = (t, id(x))
+    if key not in has_risc: has_risc[key] = any(o.risc == t for o in ops(x))
+    return has_risc[key]
+
+  for label, asgn, zero_loops in scenarios:
+    # Build per-RISC event streams: ("w"|"p", "s"|"c", id, val, Edge)
+    streams: list[list[tuple[str, str, int, int, Edge]]] = [[] for _ in range(5)]
+    for t in range(5):
+      ev = streams[t]
+      loop_done: dict[Loop, int] = {}  # total completed iterations of each loop (models self.counts / epoch)
+      def walk(l:Loop, cur_epoch:int):
+        for i, x in enumerate(l.body):
+          if not risc_in(t, x): continue
+          for e in by_wait.get((l, i, t), ()):
+            if e in sem: ev.append(("w", "s", sem[e], 1, e))
+            elif e in progress:
+              stride, rank = progress[e]
+              ev.append(("w", "c", ctr[e], cur_epoch * stride + rank, e))
+            else: ev.append(("w", "c", ctr[e], cur_epoch + 1 - e.lag, e))
+          if isinstance(x, Loop):
+            n = trips_for(x, asgn, zero_loops)
+            base_ep = loop_done.get(x, 0)
+            for it in range(n): walk(x, base_ep + it)
+            loop_done[x] = base_ep + n
+          seen_c: set[int] = set()
+          for e in by_post.get((l, i, t), ()):
+            if e in sem: ev.append(("p", "s", sem[e], 1, e))
+            elif (addr:=ctr[e]) not in seen_c:
+              seen_c.add(addr)
+              if e in progress:
+                stride, rank = progress[e]
+                ev.append(("p", "c", addr, cur_epoch * stride + rank, e))
+              else: ev.append(("p", "c", addr, cur_epoch + 1, e))
+      walk(root, 0)
+
+    # Simulate concurrent execution of the 5 RISCs.
+    sem_v = {s: sem_init.get(s, 0) for s in set(sem.values())}
+    ctr_v: dict[int, int] = {}
+    pc = [0] * 5
+    while True:
+      progressed = False
+      for t in range(5):
+        st = streams[t]
+        while pc[t] < len(st):
+          kind, res, rid, val, e = st[pc[t]]
+          if kind == "p":
+            if res == "s":
+              sem_v[rid] = sem_v.get(rid, 0) + 1
+              if sem_v[rid] > 15:
+                raise Unsupported(f"TT sync overflow in {name} ({label}): sem{rid} exceeded 15 on post of {e.name}")
+            else:
+              ctr_v[rid] = max(ctr_v.get(rid, 0), val)
+            pc[t] += 1; progressed = True
+          else:
+            ready = sem_v.get(rid, 0) >= val if res == "s" else ctr_v.get(rid, 0) >= val
+            if not ready: break
+            if res == "s": sem_v[rid] -= val
+            pc[t] += 1; progressed = True
+      if not progressed: break
+    if any(pc[t] < len(streams[t]) for t in range(5)):
+      stuck = []
+      for t in range(5):
+        if pc[t] < len(streams[t]):
+          _, res, rid, val, e = streams[t][pc[t]]
+          cur = sem_v.get(rid, 0) if res == "s" else ctr_v.get(rid, 0)
+          rdesc = f"sem{rid} (cur={cur})" if res == "s" else f"ctr {rid:#x} (cur={cur}, need={val})"
+          stuck.append(f"  {risc_names[t]} blocked waiting on {rdesc} from {risc_names[e.p]} ({e.name}, lag={e.lag})")
+      raise Unsupported(f"TT sync deadlock detected at compile time in {name} ({label}):\n" + "\n".join(stuck))
+    for s, v in sem_v.items():
+      exp = sem_init.get(s, 0)
+      if v != exp:
+        raise Unsupported(f"TT sync semaphore imbalance in {name} ({label}): sem{s} ended at {v}, expected {exp}")
