@@ -11,19 +11,18 @@ Standalone Tenstorrent Blackhole kernel compiler, Python-AST DSL (`@tinybh.kerne
   - `tinybh/viz/` — VIZ web server & CLI profiler (`make viz`, `make viz-cli`)
 - `fw/` — Resident Blackhole RISC-V firmware (`dma0`, `dma1`, `cp`, `worker`, `lib`)
 - `lean/` — Lean 4 precision & kernel verification (`make lean`)
-- `models/inkling/` — End-to-end Inkling 2 Mini looped MoE transformer
-- `examples/` — `gemv.py`, `matmul.py` (92% of peak 2D multicast BF16), `bench_matmul.py`
+- `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `gemv.py`, `matmul.py` (92% of peak 2D multicast BF16), `bench_matmul.py`
 - `tests/` — Unit, DSL, profile/VIZ, and on-card Blackhole tests
 
 ## Quick start
 
 ```bash
-make fw              # build RISC-V firmware -> fw/build/*.bin
-make test            # run offline unit + DSL + VIZ/PMC tests
-make test-card       # run full on-card test suite (DEV=TT)
-make lean            # build Lean 4 precision proofs
-make inkling-golden  # validate Inkling 2 Mini golden layers on Blackhole
-make inkling-gen     # run full 48-layer Inkling 2 Mini decode
+make                 # build RISC-V firmware -> fw/build/*.bin
+DEV=CPU python3 -m unittest discover -s tests -v
+DEV=TT  python3 -m unittest discover -s tests -v
+lake -d lean build
+DEV=TT  python3 examples/inkling.py --golden
+DEV=TT  python3 examples/inkling.py --prompt "The capital of France is"
 ```
 
 ## License & Credits
