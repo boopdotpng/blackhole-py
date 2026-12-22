@@ -15,7 +15,7 @@ It does: sync, L1 addresses, config registers, FW_STREAM, MOP and REPLAY, stalls
 
 lower.py makes this one stream of instruction UOps per RISC (layer 2, seen with VIZ=1 or DEBUG=5), tensix.py the machine code."""
 from __future__ import annotations
-import functools, itertools, pathlib
+import contextlib, functools, itertools, linecache, pathlib, re, sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Callable, cast
@@ -28,7 +28,7 @@ from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set, Space  # noqa: F401  # for UIR eval of RAW.config
 from tinybh.hw.tensix import Broadcast, SfpuFormat  # noqa: F401  # for UIR eval of ELW/SFPMACRO
 from tinybh.hw.program import GRID_ROWS, Grid, scalar_dtype, worker_x, worker_y
-from tinybh.ir.ops import KernelInfo, Ops, UOp
+from tinybh.ir.ops import AxisType, GroupOp, KernelInfo, Ops, Ring, UOp
 
 UNPACK, MATH, PACK, BRISC, NCRISC = range(5)  # the RISCs: TRISC0..2, then the two that drive the NoCs
 
@@ -154,31 +154,61 @@ def mcast(x0, y0, w, h, lead_x, lead_y, noc:int) -> Group:
 def mcast_row(cols) -> Group:
   """Each row its own group on NoC0, led from the diagonal"""
   return mcast(0, core_y(), cols, 1, core_y() % cols, core_y(), 0)
+def mcast_rows(n:int) -> Group:
+  """mcast_row for the first n cores, column by column as a launch counts them: each row is as wide as the launch is there"""
+  full, more = divmod(n, GRID_ROWS)
+  w = (core_y() < more).where(full + 1, max(full, 1)) if more else _int(full)
+  return mcast(0, core_y(), w, 1, core_y() if full >= GRID_ROWS else core_y() % w, core_y(), 0)
 def mcast_col(rows) -> Group:
   """Each column its own group on NoC1, led from beside mcast_row's diagonal"""
   return mcast(core_x(), 0, 1, rows, core_x(), (core_x() + 1) % rows, 1)
 
 # ***** tiles: the element of every buffer is a tile of `rows` x 16, so only tiles are ever indexed *****
 
-_slots = itertools.count(1)
+_numbers = [itertools.count(1)]  # what the buffers and when()s of the kernel being built are numbered by, the last one's
+@contextlib.contextmanager
+def numbered():
+  """A kernel's buffers and when()s count from 0, so building it twice gives the same UOps"""
+  _numbers.append(itertools.count())
+  try: yield
+  finally: _numbers.pop()
+def written_at() -> tuple[str, str]:
+  """The author's lines that are being run, innermost first and up to the kernel's own, and the text of the first"""
+  f, lines, text = sys._getframe(1), list[str](), ""
+  while f is not None:
+    ours = f.f_globals.get("__name__", "").startswith("tinybh.")
+    if ours and lines: break
+    if not ours:
+      lines.append(f"{pathlib.Path(f.f_code.co_filename).name}:{f.f_lineno}")
+      text = text or linecache.getline(f.f_code.co_filename, f.f_lineno).strip()
+    f = f.f_back
+  return ", from ".join(lines[:4]), text
 def _ring(n:tuple[int, ...], rows:int, dtype:DType, depth:int, addrspace:AddrSpace, at:int|None) -> UOp:
-  shape = (*n, rows, 16)
-  buf = UOp.alloc((depth, *shape), dtype, next(_slots), addrspace, name=None if at is None else f"at{at}")
-  return buf.shrink(((0, 1), *((0, s) for s in shape))).reshape(shape)
+  (line, text), shape = written_at(), (*n, rows, 16)
+  name = f"{m[1]} " if (m:=re.match(r"(\w+) *:?= *[^=]", text)) else ""
+  buf = UOp.alloc((prod(shape),), dtype, next(_numbers[-1]), addrspace, name=f"{name}at {line.split(',')[0]}" if line else None)
+  return buf.replace(arg=replace(buf.arg, ring=Ring(shape, depth, at))).reshape(shape)
+def _stored_rows(rows:int, dtype:DType) -> int:
+  """The rows of 16 elements that a tile of so many rows is stored in: a block float's are bytes, its exponents among them"""
+  if dtype not in dtypes.bfps: return rows
+  if rows % 16: raise ValueError(f"{dtype} tiles are whole faces of 16 rows, not {rows} rows")
+  return rows//16 * (1 + 2*_bits(dtype))
+def _bits(dtype:DType) -> int: return 8 if dtype is dtypes.bfp8 else 4
 def l1(*n:int, dtype:DType, depth:int=1, rows:int=16, at:int|None=None) -> UOp:
-  """at: a fixed address. Buffers there may overlap, which waits for the earlier one and keeps its bytes: a second view of them"""
-  return _ring(n, rows, dtype, depth, AddrSpace.LOCAL, at)
+  """at: a fixed address. Buffers there may overlap, which waits for the earlier one and keeps its bytes: a second view of them.
+  A bfp8 or bfp4 tile of `rows` rows (64 for one of 32 x 32) has the shape of the bytes that hold it"""
+  return _ring(n, _stored_rows(rows, dtype), dtype, depth, AddrSpace.LOCAL, at)
 def dst(*n:int, at:int=0, dtype:DType=dtypes.float32, depth:int=2, rows:int=16) -> UOp:
   """Tiles of Dst from slot `at`, counted in 16x16 tiles of this dtype: Dst holds 32 of 32 bits or 64 of 16, half as many at depth 2 (the
   halves, filled and packed in turn). Buffers may overlap: that reuses the rows, and the later one waits for the earlier"""
   return _ring(n, rows, dtype, depth, AddrSpace.REG, at)
 def tiles(buf:UOp, *n:int, rows:int=16, dtype:DType|None=None) -> UOp:
-  """A param as tiles. dtype reads its bytes as another type of that size"""
-  return (buf if dtype is None else with_storage(buf, dtype)).reshape((*n, rows, 16))
+  """A param as tiles. dtype reads its bytes as another type of that size, also as block floats: bfp8 or bfp4, of 64 rows for tiles of 32 x 32"""
+  return (buf if dtype is None else with_storage(buf, dtype)).reshape((*n, _stored_rows(rows, buf.dtype if dtype is None else dtype), 16))
 
 def put(buf:UOp, val:UOp) -> UOp:
   """buf once val is in it: a DRAM read, a pack, an unpack or an op on Dst, by where the two live"""
-  return buf.after(buf.store(val))
+  return buf.after(buf.store(faces(val) if buf.addrspace is AddrSpace.REG else val))
 def accumulate(acc:UOp, loops:tuple[UOp, ...], step:Callable[[UOp], UOp], outer:tuple[UOp, ...]=()) -> UOp:
   """acc = 0 in each iteration of outer, then acc = step(acc) over loops"""
   zero = (acc.after(*outer) if outer else acc).store(UOp.const(0.0, acc.dtype).expand(acc.shape))
@@ -187,10 +217,10 @@ def accumulate(acc:UOp, loops:tuple[UOp, ...], step:Callable[[UOp], UOp], outer:
   for r in reversed(loops): st = st.end(r)
   return acc.after(st)
 def when(cond:UOp, body:UOp|None=None, slot:int|None=None) -> UOp:
-  """A 0-or-1 trip conditional RANGE.
+  """A conditional: a RANGE of the axis type IF, over the condition as 0 or 1.
   - `when(cond, store)`: runs `store` only where `cond` is true (attaches `.after(g)` and `.end(g)`).
   - `g = when(cond)`: returns the RANGE; attach `.after(g)` to root ops inside it and `.end(g)` at the end."""
-  g = UOp.range(cond.where(1, 0), next(_slots) if slot is None else slot, dtype=dtypes.int)
+  g = UOp.range(cond.cast(dtypes.bool).cast(dtypes.int), next(_numbers[-1]) if slot is None else slot, AxisType.IF, dtype=dtypes.int)
   if body is None: return g
   if body.op is Ops.STORE: return body.replace(src=(body.src[0].after(g), body.src[1])).end(g)
   return body.after(g).end(g)
@@ -209,16 +239,29 @@ def scalar(x:UOp) -> UOp:
 def native(code, *args:UOp, like:UOp) -> UOp:
   """A hardware op on args. The NATIVE's src states the type of its result, that of `like`"""
   return UOp.native(code, shape=like.shape, dtype=like.dtype).call(*args)
-def mvmul(srca:UOp, srcb:UOp, acc:UOp, phases:int=0) -> UOp:
+def _fpu(code, a:UOp, b:UOp, acc:UOp|None) -> UOp:
+  """An op of the FPU, which works in place: its result is in the Dst buffer it's stored to. acc is that buffer, for the ops that also read it.
+  Without one it has no shape yet, that of the store is it, and tinybh.dsl's `d += ` gives it its acc"""
+  args = [faces(x) for x in (a, b)] + ([] if acc is None else [acc])
+  return native(code, *args, like=acc) if acc is not None else UOp.native(code, dtype=dtypes.float32).call(*args)
+def mvmul(srca:UOp, srcb:UOp, acc:UOp|None=None, phases:int=0) -> UOp:
   """acc[m, n] += srcb[m] @ srca[n], tiles of K x 16 and up to 16 x K. With one tile of SrcB the m axis can go. An operand of this or of an elw*
   can be in Dst instead of L1: it costs a move of 4 rows a cycle, and is truncated to the 10 bit mantissas of SrcA and SrcB as one from L1 is"""
-  return native(MVMUL(phases), srca, srcb, acc, like=acc)
-def _elw(op:Ops, a:UOp, b:UOp, acc:UOp, bcast=tt.Broadcast.NONE, add:bool=False, phases:int=0) -> UOp:
-  return native(ELW(op, bcast, add, phases), a, b, acc, like=acc)
-def elwadd(a:UOp, b:UOp, acc:UOp, **kw) -> UOp: return _elw(Ops.ADD, a, b, acc, **kw)
-def elwsub(a:UOp, b:UOp, acc:UOp, **kw) -> UOp: return _elw(Ops.SUB, a, b, acc, **kw)
-def elwmul(a:UOp, b:UOp, acc:UOp, **kw) -> UOp: return _elw(Ops.MUL, a, b, acc, **kw)
-def transpose(x:UOp) -> UOp: return native(TRANSPOSE(), x, like=x)
+  return _fpu(MVMUL(phases), srca, srcb, acc)
+def elwadd(a:UOp, b:UOp, acc:UOp|None=None, bcast=tt.Broadcast.NONE, add:bool=False) -> UOp:
+  """a + b, and with add= also + what is in acc"""
+  return _fpu(ELW(Ops.ADD, bcast, add), a, b, acc)
+def elwsub(a:UOp, b:UOp, acc:UOp|None=None, bcast=tt.Broadcast.NONE, add:bool=False) -> UOp: return _fpu(ELW(Ops.SUB, bcast, add), a, b, acc)
+def elwmul(a:UOp, b:UOp, acc:UOp|None=None, bcast=tt.Broadcast.NONE, phases:int=0) -> UOp:
+  """acc += a * b: the hardware has no product that doesn't add"""
+  return _fpu(ELW(Ops.MUL, bcast, True, phases), a, b, acc)
+def adds(code) -> bool:
+  """Whether an op of the FPU adds to what Dst holds"""
+  return isinstance(code, MVMUL) or isinstance(code, ELW) and code.acc
+def transpose(x:UOp) -> UOp: return native(TRANSPOSE(), x:=faces(x), like=x)
+def faces(x:UOp) -> UOp:
+  """An L1 view of a block float dtype as the faces in it, which is what an op reads. The ops of this file do it themselves"""
+  return bfp(x.bitcast(dtypes.uint8), _bits(x.dtype)) if x.dtype in dtypes.bfps else x
 def bfp(x:UOp, bits:int) -> UOp:
   """An L1 operand of the FPU, or an unpack to a bf16 Dst: the uint8 view x holds faces of 8 (272 bytes) or 4 bit (144 bytes) block floats.
   A 32x32 tile is l1(rows=68, dtype=uint8) or rows=36. A negative zero in them reads as -inf"""
@@ -254,17 +297,20 @@ def sfpu(fxn:Callable[..., UOp|float], *xs:UOp, thread:int=MATH, like:UOp|None=N
   An x of shape () is a value the RISC computes, an int32 or float32 that is the same in every lane: a Variable, a RANGE, a SPECIAL, integer
   arithmetic on them. It costs an LReg for the whole op (7, then down, past those fxn names) and, each time the op runs, two words the RISC
   builds and pushes. It is short for raw_tensix(d, thread, load_lreg(7, x), d) and then lregs.lreg(7) in fxn, and makes the same words.
+  An x of one tile, where the result has more, is read again for each of them. If no x is a tile and there is no `like`, the result has no shape
+  yet: that of the store is it.
   fxn runs per 4 rows and column half, 32 lanes. span: how many of those, in that order, each run stores its result to: 2 for all 16 columns,
   max(2, rows//2) for a whole tile, 0 for all of the result. The operands are then where the first of them is, lregs.at() reads the others"""
-  out = next(x for x in (like, *xs) if x is not None and x.shape != ())
+  out = like if like is not None else max((x for x in xs if x.shape != ()), key=lambda x: prod(x.shape[:-2]), default=None)
   xs = tuple(x.cast(dtypes.int32) if x.dtype is dtypes.weakint else x for x in xs)
   # a constant is part of fxn, the operands are what it's a function of
   slots = itertools.count()
   body = fxn(*[x if _is_const(x) else UOp.param(next(slots), x.dtype, (), addrspace=AddrSpace.ALU) for x in xs])
   xs = tuple(x for x in xs if not _is_const(x))
-  if not isinstance(body, UOp): body = UOp.const(body, out.dtype)  # sfpu(lambda: 0.0, like=d) fills d, which a store of 0 only marks
-  if body.dtype in dtypes.weaks: body = body.cast(out.dtype)
-  return UOp.native(SFPU(thread, span), body.expand(out.shape)).call(*xs)
+  dtype = scalar_dtype(body.dtype if isinstance(body, UOp) else dtypes.from_py(body)) if out is None else out.dtype
+  if not isinstance(body, UOp): body = UOp.const(body, dtype)
+  if body.dtype in dtypes.weaks: body = body.cast(dtype)
+  return UOp.native(SFPU(thread, span), body if out is None else body.expand(out.shape)).call(*xs)
 def sfpmacro(x:UOp, words:tuple[tt.Tensix, ...], templates:tuple[tt.Tensix, ...]=(), seqs:tuple[Seq, ...]=(), setup:tuple[tt.Tensix, ...]=(),
              thread:int=MATH, store_format:tt.SfpuFormat=tt.SfpuFormat.FP32) -> UOp:
   """Your words, once per 4 rows and column half of x: the Dst addresses in them are relative to it"""
@@ -292,32 +338,28 @@ def raw_tensix(out:UOp, thread:int, words:tuple[tt.Tensix|UOp, ...], *reads:UOp,
   """The value of `out` that these words leave there. The Dst rows of a half and pinned L1 addresses are yours to write into them.
   A word can be dyn(word, value): the RISC computes value, ors it into the word (keep it inside its field) and pushes that, in order"""
   dynamic = any(isinstance(w, UOp) for w in words)
-  stmts = [w if isinstance(w, UOp) else tx(w)[0] for w in words] if dynamic else []
+  stmts = [UOp(Ops.LINEAR, src=tuple(w if isinstance(w, UOp) else tx(w)[0] for w in words))] if dynamic else []
   return native(RAW(thread, () if dynamic else tuple(int(cast(int, w)) for w in words), config, replay, len(reads)), *reads, *stmts, like=out)
 def raw_rv32(out:UOp, risc:int, stmts:tuple[UOp, ...], *reads:UOp) -> UOp:
   """The value of `out`, L1, Dst or DRAM, that these statements of any RISC leave there: RV32 ones (mem_ld, mem_st, fw_call, RANGE and END), and on a
   TRISC tx, dyn, config and config_dyn too. addr and scalar say where the buffers are, params are the NoC library's buf_ptr"""
-  nest:list[list[UOp]] = [[]]  # what a loop of theirs holds goes into its END, so that its RANGE doesn't leave the block
-  for u in stmts:
-    if u.op is Ops.RANGE: nest.append([])
-    elif u.op in (Ops.END, Ops.BACKEDGE):
-      body = UOp(Ops.NOOP, src=tuple(nest.pop()))
-      nest[-1].append(u.replace(src=(body, *u.src[1:])))
-    else: nest[-1].append(u)
-  return native(RAW(risc, reads=len(reads)), *reads, *nest[0], like=out)
+  return native(RAW(risc, reads=len(reads)), *reads, UOp(Ops.LINEAR, src=tuple(stmts)), like=out)
 def dst_bitcast(x:UOp, dtype:DType) -> UOp: return x.bitcast(dtype)
 
 Cores = int|Callable[..., int|UOp]|None
 def _cores(cores:Cores, params:tuple[UOp, ...]) -> int|UOp: return grid().workers if cores is None else cores(*params) if callable(cores) else cores
 
-def kernel(name:str, fxn:Callable[..., UOp], cores:Cores=None, estimates:Estimates|None=None) -> Callable[..., UOp]:
+def kernel(name:str, fxn:Callable[..., UOp], cores:Cores=None, estimates:Estimates|None=None, lines:Sequence[str]=()) -> Callable[..., UOp]:
   """A Tensor.custom_kernel of fxn(*params), which returns the kernel's last STOREs ended, run on the first `cores` cores, column by column: all
-  the card has, if you don't say. cores may be a callable of *params returning a symbolic count (gates core_id < cores at launch, up to cores.vmax)."""
+  the card has, if you don't say. cores may be a callable of *params returning a symbolic count (gates core_id < cores at launch, up to cores.vmax).
+  lines: where each STORE was written, in the order they run, if that is the only one there is"""
   def build(*params:UOp) -> UOp:
-    c = _cores(cores, params)
-    sink = UOp.sink(fxn(*params), UOp.special(c, "cores"), arg=KernelInfo(name=name, opts_to_apply=(), estimates=estimates))
-    # number the buffers by position, so building a kernel twice gives the same program. walk: a new number may be another's old one
-    return sink.substitute({a:a.replace(arg=replace(a.arg, slot=i)) for i,a in enumerate(u for u in sink.toposort() if u.op is Ops.ALLOC)}, walk=True)
+    with numbered(): body, c = fxn(*params), _cores(cores, params)
+    most = c if isinstance(c, int) else int(c.vmax)
+    for u in body.toposort():
+      if u.op is Ops.SPECIAL and u.arg == "core_id" and u.src[0].vmax < most:
+        raise ValueError(f"{name} runs on {most} cores, but has a core_id({u.src[0].vmax}): it would be taken for less than it is")
+    return UOp.sink(body, UOp.special(c, "cores"), arg=KernelInfo(name=name, opts_to_apply=(), estimates=estimates, lines=tuple(lines)))
   return build
 
 def kernel_5risc(name:str, fxn:Callable[..., dict[int, Any]], cores:Cores=None, ctrl:int=0, flags:int=0,
@@ -347,38 +389,67 @@ def load_uir(source:str|pathlib.Path, **params:int|float) -> UOp:
 def _placeholder(s:UOp, i:int) -> UOp:
   if s.is_variable: return s.replace(arg=replace(s.arg, slot=i, val=None))
   if s.addrspace in (None, AddrSpace.ALU):
-    vv = (s.vmin, s.vmax) if isinstance(s.vmin, int) and isinstance(s.vmax, int) else None
+    # a constant is passed too, so the kernel must not be made for its value. Whether it's negative it may know: that is most of what helps an index
+    lo, hi = s.vmin, s.vmax
+    vv = (0 if lo >= 0 else dtypes.int32.min, dtypes.int32.max) if isinstance(lo, int) and s.dtype is not dtypes.bool and s.op is Ops.CONST else \
+      (lo, hi) if isinstance(lo, int) and isinstance(hi, int) else None
     return UOp.param(i, scalar_dtype(s.dtype), (), vmin_vmax=vv, addrspace=AddrSpace.ALU)
   return UOp.placeholder_like(s, i) if all_int(s.shape) else UOp.placeholder((s.max_numel(),), s.dtype, i)
 
+def _whole(u:UOp) -> tuple[UOp, int]|None:
+  """The storage that u is a slice of and the element it starts at, None if u is all of its storage. What it isn't is a copy: that takes a kernel"""
+  if u.addrspace in (None, AddrSpace.ALU) or u.has_buffer_identity(after_ok=True): return None
+  if (v:=u.contiguous_view()) is None or not v[0].has_buffer_identity(after_ok=True):
+    raise ValueError(f"a kernel takes a Tensor that lies in one piece in a buffer, not {u.shape} of {u.base.shape}: realize() it or slice its first axes")
+  return v
 def _call(kern:UOp|Callable[..., UOp], args:tuple[Any, ...], grad_fxn:Callable|None=None) -> tuple[list[tuple[Any, UOp]], UOp]:
-  """The args that are passed, each with its UOp, and the CALL. A number isn't: it's compiled into the kernel, bind a Variable to change it"""
+  """The args that are passed, each with its UOp, and the CALL. A number isn't: it's compiled into the kernel. A Variable or UOp.const(number) is.
+  Of a slice the storage is passed, and after all args where in it the slice starts: any slice of that size is the same program"""
   from tinybh.tensor import Tensor
   passed = [(a, a.uop if isinstance(a, Tensor) else a) for a in args if not isinstance(a, (int, float))]
+  of = [_whole(u) for _,u in passed]
+  starts = {i:len(passed) + n for n,i in enumerate(i for i,w in enumerate(of) if w is not None)}
+  def param(i:int, u:UOp) -> UOp:
+    if (w:=of[i]) is None: return _placeholder(u, i)
+    start = UOp.param(starts[i], dtypes.int32, (), vmin_vmax=(0, int(w[0].numel()) - int(prod(u.shape))), addrspace=AddrSpace.ALU)
+    return UOp.placeholder((int(w[0].numel()),), u.dtype, i).shrink(((start, start + int(prod(u.shape))),)).reshape(u.shape)
   slots = itertools.count()
   params = [UOp.const(a, dtypes.int32 if isinstance(a, int) else dtypes.float32) if isinstance(a, (int, float)) else
-            _placeholder(a.uop if isinstance(a, Tensor) else a, next(slots)) for a in args]
+            param(i:=next(slots), passed[i][1]) for a in args]
   if not isinstance(kern, UOp): body = kern(*params)
-  elif len(passed) == len(args): body = kern
+  elif len(passed) == len(args) and not starts: body = kern
   else:
-    of = {p:params[p.arg.slot] for p in kern.toposort() if p.op is Ops.PARAM and p.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)}
-    body = kern.substitute({p:v.cast(p.dtype) if v.op is not Ops.PARAM else p.replace(arg=replace(p.arg, slot=v.arg.slot)) for p,v in of.items()}, walk=True)
-  return passed, body.call(*(u for _,u in passed), grad_fxn=grad_fxn)
+    ps = {p:params[p.arg.slot] for p in kern.toposort() if p.op is Ops.PARAM and p.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)}
+    def given(p:UOp, v:UOp) -> UOp:
+      if (w:=v.src[0] if v.op is Ops.RESHAPE else v).op is Ops.PARAM: return p.replace(arg=replace(p.arg, slot=w.arg.slot))
+      return v.cast(p.dtype) if p.addrspace is AddrSpace.ALU else with_storage(v, p.dtype).reshape(p.shape)
+    body = kern.substitute({p:given(p, v) for p,v in ps.items()}, walk=True)
+  srcs = [u if w is None else w[0] for (_,u),w in zip(passed, of)] + [UOp.const(w[1]) for w in of if w is not None]
+  return passed, body.call(*srcs, grad_fxn=grad_fxn)
+def _after(u:UOp, call:UOp) -> UOp:
+  """u once the call has run: of a slice, its storage is"""
+  return u.after(call) if (w:=_whole(u)) is None else u.substitute({w[0]: w[0].after(call)}, walk=True)
 def run_kernel(kern:UOp|Callable[..., UOp], *args:Any, grad_fxn:Callable|None=None) -> list[Any]:
   """Run a TT kernel (Layer 1/2 builder or parsed .uir SINK) on Tensors, Variables or other UOps the host computes, and numbers.
   Returns every Tensor arg as it is after the kernel, the args themselves stay what they were: launch() updates them instead"""
   from tinybh.tensor import Tensor
   passed, call = _call(kern, args, grad_fxn)
-  return [Tensor(u.after(call)) for a,u in passed if isinstance(a, Tensor)]
+  return [Tensor(_after(u, call)) for a,u in passed if isinstance(a, Tensor)]
 def launch(kern:UOp|Callable[..., UOp], *args:Any) -> list[Any]:
-  """run_kernel in place: the Tensors the kernel stores to are their new contents from here on, and what this returns, in the order of args.
-  Like run_kernel it's lazy, nothing runs before a realize(). Realize what a launch wrote no later than what overwrites its inputs"""
-  from tinybh.tensor import Tensor
+  """run_kernel in place: the Tensors the kernel stores to are their new contents from here on, and what this returns, in the order of args. If one is
+  a slice so is the Tensor it was taken from, and its other slices. Like run_kernel it's lazy, nothing runs before a realize(). Realize what a
+  launch wrote no later than what overwrites its inputs"""
+  from tinybh.tensor import Tensor, all_tensors
   passed, call = _call(kern, args)
   stored = sorted({b.arg.slot for u in call.body.toposort() if u.op is Ops.STORE and (b:=u.src[0].buf_uop).op is Ops.PARAM})
   if not stored: raise ValueError(f"{call.body.arg.name} has no STORE to an argument to tell what it writes (is it a kernel_5risc?): use run_kernel")
   if any(not isinstance(passed[i][0], Tensor) for i in stored): raise TypeError(f"{call.body.arg.name} writes an argument that isn't a Tensor")
-  for i in stored: passed[i][0].uop = passed[i][1].after(call)
+  def viewed(u:UOp) -> UOp: return viewed(u.src[0]) if u.op in GroupOp.Movement or u.op is Ops.BITCAST else u
+  for was in dict.fromkeys(w[0] for i in stored if (w:=_whole(passed[i][1])) is not None):
+    for t in [t for ref in list(all_tensors) if (t:=ref()) is not None and viewed(t.uop) is was]:
+      t.uop = t.uop.substitute({was: was.after(call)}, walk=True)
+  for i in stored:
+    if passed[i][0].uop is passed[i][1]: passed[i][0].uop = passed[i][1].after(call)
   return [passed[i][0] for i in stored]
 
 class TTRenderer(Renderer):
@@ -403,9 +474,9 @@ __all__ = [
   "SHARE", "SEND", "RAW", "L2", "Role", "NATIVES",
   "Broadcast", "SfpuFormat", "Field", "Set", "Space",
   "Config", "ConfigDyn", "Record", "Settle", "SETTLE", "tx", "dyn", "config", "config_dyn",
-  "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_col",
+  "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_rows", "mcast_col",
   "l1", "dst", "tiles", "put", "accumulate", "when", "addr", "scalar", "dst_bitcast",
-  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "tileize", "pack", "first", "share", "send", "load_lreg", "sfpu",
+  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "first", "share", "send", "load_lreg", "sfpu",
   "sfpmacro", "relu", "dst_reduce", "dst_bcast", "raw_tensix", "raw_rv32",
   "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "TTRenderer",
 ]

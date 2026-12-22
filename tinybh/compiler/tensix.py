@@ -77,6 +77,9 @@ def parse(stream:list[UOp]) -> list:
       stack[-1].append(Nest(heads.pop(), body, u))
     else: stack[-1].append(u)
   return stack[0]
+def may_skip(x:Nest) -> bool:
+  """Whether a core can go past it without running what's inside: a when(), or a loop that may have no trips"""
+  return x.head.dtype is not dtypes.void and bool(x.head.src) and x.head.src[0].vmin < 1
 def flatten(b:list) -> list[UOp]: return [y for x in b for y in ([x.head, *flatten(x.body), x.tail] if isinstance(x, Nest) else [x])]
 
 # ***** config *****
@@ -187,7 +190,9 @@ def finish(b:list, st:State) -> list:
       sf = [c for u in flatten(body) if isinstance(c:=code(u), tt.Tensix) and c.is_sfpu]
       if sf and tt.needs_sfp_nop(sf[-1], sf[0]): body.extend(tx(tt.SFPNOP()))
       out.append(Nest(x.head, body, x.tail))
-      st.held = {f:v for f,v in st.held.items() if not (isinstance(v, UOp) and x.head in v.ranges)}
+      # who skipped it has what was there before
+      if may_skip(x): st.cfg.invalidate(inner)
+      st.held = {f:v for f,v in st.held.items() if not (isinstance(v, UOp) and x.head in v.ranges) and not (may_skip(x) and f in inner)}
       continue
     c = code(x)
     if isinstance(c, (Config, ConfigDyn)): write(config_want(x))
@@ -257,7 +262,7 @@ def form_mops(b:list, rep:Replay, risc:int) -> list:
     if loaded is None: return []
     return [*(drained(8) if mopped else []), *(mem_st(cfg.MOP_CFG + 4*i, w - (1 << 32 if w >> 31 else 0)) for i,w in enumerate(loaded)), FENCE]
   def form(b:list) -> list:
-    nonlocal mopped
+    nonlocal mopped, loaded
     out, skip = list[Any](), 0
     for x in b:
       if skip: skip -= 1
@@ -267,7 +272,10 @@ def form_mops(b:list, rep:Replay, risc:int) -> list:
         if x in mops:
           out += tx(tt.MOP(template=1))
           skip = mops[x][1]
-        else: out.append(Nest(x.head, form(x.body), x.tail))
+        else:
+          was = loaded
+          out.append(Nest(x.head, form(x.body), x.tail))
+          if may_skip(x) and loaded != was: loaded = None  # which one is depends on whether it ran
       else:
         mopped |= is_mop(x)
         out.append(x)

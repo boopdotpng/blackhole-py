@@ -51,6 +51,7 @@ def dtype_to_fmt(dt:DType) -> str:
   if dt == dtypes.float16: return "fp16"
   if dt == dtypes.fp8e4m3: return "fp8e4m3"
   if dt == dtypes.fp8e5m2: return "fp8e5m2"
+  if dt in dtypes.bfps: return dt.name
   if dt in (dtypes.int32, dtypes.uint32, dtypes.int16, dtypes.uint16, dtypes.uint8, dtypes.int8, dtypes.bool): return "i32"
   return "f32"
 
@@ -221,8 +222,7 @@ def analyze_kernel(sink:UOp) -> GraphReport:
       seen_allocs.add(u.arg.slot)
       space = "L1" if u.addrspace is AddrSpace.LOCAL else "Dst" if u.addrspace is AddrSpace.REG else "ALU"
       fmt = dtype_to_fmt(u.dtype)
-      depth = int(u.shape[0]) if u.shape and isinstance(u.shape[0], int) else 1
-      rep.buffers.append(BufferInfo(space, u.arg.slot, fmt, u.shape, depth=depth, name=u.arg.name or ""))
+      rep.buffers.append(BufferInfo(space, u.arg.slot, fmt, u.arg.ring.shape, depth=u.arg.ring.depth, name=u.arg.name or ""))
       if space == "Dst":
         is_wide = fmt in ("f32", "i32")
         dst_widths.add(is_wide)

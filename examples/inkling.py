@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 from tinybh import Device, Tensor, TinyJit, Variable, dtypes
-from tinybh.compiler import bfp, core_y, dst_reduce, elwadd, lregs as L, math as M, mcast, mvmul, scalar, sfpu, share, tiles, transpose
+from tinybh.compiler import dst_reduce, lregs as L, math as M, mcast_rows, mvmul, scalar, sfpu, share, tiles, transpose
 from tinybh.dsl import cores, dst, kernel, l1, loop, when
 from tinybh.ir.ops import Ops, UOp
 
@@ -33,14 +33,13 @@ QKV_K_T8, QKV_R_ROW, QKV_SINK_ROW, QKV_DYN_ROW = 52, 384, 408, 544
 
 reg = functools.partial(dst, depth=1)  # tiles of Dst that keep their place from one iteration to the next
 
-def fill(d:UOp, v:float|int): d[:] = sfpu(lambda: v, like=d)
 def total(d:UOp, x:UOp, op=Ops.ADD): d[:] = dst_reduce(x, op, d)  # of all lanes, in every lane
 def pick(i:UOp, rows:tuple[tuple[int, int], ...]) -> UOp|int:
   """The row of the last (start, row) with start <= i"""
   return functools.reduce(lambda x, r: (i >= r[0]).where(r[1], x), rows[1:], rows[0][1])
 def grid(x:UOp, n:int=CORES) -> UOp:
-  """A DRAM read by one core of each row of the first n cores (130 are 13 whole columns), multicast to its row"""
-  return share(x, mcast(0, core_y(), (core_y() < n - 130).where(14, 13), 1, core_y(), core_y(), 0))
+  """A DRAM read by one core of each row of the first n cores, multicast to its row"""
+  return share(x, mcast_rows(n))
 
 def dot(d:UOp, x:UOp, y:UOp):
   """d = x . y, two rows of D numbers in Dst, in every lane"""
@@ -53,8 +52,8 @@ def mix(out:UOp, rows:UOp, query:UOp):
   """out = softmax(s @ query / sqrt(D)) @ s, of s = rows / rms. out is at Dst slot 0, those after it up to 22 are used"""
   n, lane, q = rows.shape[0], L.lane(), reg(query, at=0)
   scores, inv, r, d = (reg(1, at=2*NT + i) for i in range(4))  # lane i of the first two is row i's
-  fill(scores, -1e30)
-  fill(inv, 0.0)
+  scores[:] = -1e30
+  inv[:] = 0.0
   for i in loop(n):
     x = reg(rows[i], at=NT)
     rms_inv(r, x)
@@ -66,13 +65,12 @@ def mix(out:UOp, rows:UOp, query:UOp):
   total(r, scores)
   scores[:] = scores * M.recip(r) * inv
   w = l1(scores)
-  fill(out, 0.0)
-  for i in loop(n): out[:] = out + reg(rows[i], at=NT) * scalar(w[0, 0, i])
+  out[:] = 0.0
+  for i in loop(n): out += reg(rows[i], at=NT) * scalar(w[0, 0, i])
 def norm(x:UOp, gamma:UOp|None=None):
   """x = x / rms * gamma, a row at Dst slot 0"""
   rms_inv(inv:=reg(1, at=2*NT), x)
-  r = scalar(l1(inv)[0, 0, 0])
-  x[:] = x*r if gamma is None else x*r * reg(gamma, at=NT)
+  x[:] = x*inv if gamma is None else x*inv * reg(gamma, at=NT)
 def bf16_rows(x:UOp) -> UOp: return l1(x, dtype=BF16).reshape(16*NT, 1, 16)  # as project reads them
 def prepared(src:UOp, gamma:UOp, query:UOp|None, n_s:int, row:UOp|int=0, rows:int=1, get=lambda x: x) -> UOp:
   """A projection's input: the mix of src[:n_s] by query[row], or without a query src[row], normed with gamma[row]. row: one of so many rows, as
@@ -83,15 +81,15 @@ def prepared(src:UOp, gamma:UOp, query:UOp|None, n_s:int, row:UOp|int=0, rows:in
   norm(x, g[row])
   return bf16_rows(x)
 
-def accumulate(d:UOp, W:UOp, x:UOp, phases:int=0, bits:int=0):
-  """d += W @ x. W[o, i] are tiles in DRAM, read all i at a time, 4 of these ahead. bits: W is block floats, its faces transposed"""
+def accumulate(d:UOp, W:UOp, x:UOp, phases:int=0):
+  """d += W @ x. W[o, i] are tiles in DRAM, read all i at a time, 4 of these ahead. The faces of block floats are transposed"""
   for o in loop(W.shape[0]):
     w = l1(W[o], depth=min(4, W.shape[0]))
-    for i in loop(W.shape[1]): d[:] = mvmul(transpose(bfp(w[i], bits)) if bits else w[i], x[o*W.shape[1] + i], d, phases)
+    for i in loop(W.shape[1]): d += mvmul(transpose(w[i]) if w.dtype in dtypes.bfps else w[i], x[o*W.shape[1] + i], phases=phases)
 def project(d:UOp, W:UOp, x:UOp, **kw):
   d[:] = 0
   accumulate(d, W, x, **kw)
-def experts(w:UOp, *n:int, bits:int) -> UOp: return tiles(w, 128, *n, rows=4 + 8*bits)  # 128 experts' weights, tiles of 64 x 16 block floats
+def experts(w:UOp, *n:int, bits:int) -> UOp: return tiles(w, 128, *n, rows=64, dtype=dtypes.bfp8 if bits == 8 else dtypes.bfp4)  # the weights of 128
 
 def clip(v:UOp, tmp:UOp, limit:float, *scale:UOp):
   """v *= min(1, limit / |v|) * scale"""
@@ -115,16 +113,8 @@ def embed(table, tokens, gamma, streams, pos):
   """streams[0] = table[tokens[pos]], RMS normed"""
   cores(1)
   tok = scalar(l1(tiles(tokens, -1, rows=1)[pos])[0, 0])
-  e, x, g = l1(tiles(table, -1, 3, 3, dtype=BF16)[tok]), l1(3, 3, dtype=F32), l1(tiles(gamma, NT, 1))
-  zero, d = l1(3, dtype=BF16), dst(3)
-  d[:] = 0
-  zero[:] = d
-  for t in loop(3):  # bf16 to f32 is the FPU's to do
-    d = dst(3)
-    d[:] = 0
-    d[:] = elwadd(e[t], zero, d)
-    x[t] = d
-  v = reg(x.reshape(NT, 1, 16, 16), at=0)
+  e, g = l1(tiles(table, -1, NT, 1, dtype=BF16)[tok]), l1(tiles(gamma, NT, 1))
+  v = reg(e, at=0, dtype=F32)
   norm(v, g)
   tiles(streams, -1, NT, 1)[0] = l1(v)
 
@@ -144,7 +134,7 @@ def mix_messages(streams, queries, out, *, row, n):
 # ***** the loop's controllers: n inputs mixed as attention or the MLP would, each with a message of the last pass gated in *****
 
 @kernel
-def control_down(streams, queries, messages, W, mixed, down, *, n, n_s, first):
+def control_down(streams, queries, messages, W, mixed, down, first, *, n, n_s):
   """16n cores: down[j] = W[j] @ [mixed[j] / rms, messages[first + j] / rms], in 4 parts by K, to be added up"""
   c = cores(16*n)
   j, part, nb, row = c // 16, c // 4 % 4, c % 4, l1(NT, 1, dtype=F32)
@@ -152,7 +142,7 @@ def control_down(streams, queries, messages, W, mixed, down, *, n, n_s, first):
     x = reg(NT, 1, at=0)
     mix(x, l1(tiles(streams, -1, NT, 1)[:n_s]), l1(tiles(queries, -1, NT, 1)[j % (queries.shape[0] // D)]))
     row[:] = x
-  with when((part // 2).eq(1)): row[:] = tiles(messages, -1, NT, 1)[first + j]
+  with when(part >= 2): row[:] = tiles(messages, -1, NT, 1)[first + j]
   with when((c % 16).eq(0)): tiles(mixed, -1, NT, 1)[j] = row
   x = reg(row, at=0)
   norm(x)
@@ -161,7 +151,7 @@ def control_down(streams, queries, messages, W, mixed, down, *, n, n_s, first):
   tiles(down, -1, 4, 4, 1, rows=1)[j, part, nb] = l1(d)
 
 @kernel
-def control_gate(mixed, messages, down, F, G, out, *, n, first):
+def control_gate(mixed, messages, down, F, G, out, first, *, n):
   """36n cores: out[j] = (1 - tanh(F[j] @ down[j])) * mixed[j] + tanh(G[j] @ down[j]) * messages[first + j]"""
   c = cores(36*n)
   j, nb = c // 36, c % 36
@@ -228,9 +218,9 @@ def attend(qkv, q_scale, r_scale, rel, tau, cache, y, pos, *, ctx, full, heads=2
   m[:] = l1(tiles(q_scale, heads, 1, rows=8)[h])
   q[:] = q*m
   clip(q, m, math.sqrt(512), *t)
-  m[:] = sfpu(lambda s: s, scalar(ls[0, 0, h % 16]), like=m)
-  fill(l, 1.0)
-  fill(o, 0.0)
+  m[:] = scalar(ls[0, 0, h % 16])
+  l[:] = 1.0
+  o[:] = 0.0
   K = tiles(cache, 2, 8, ctx, 1, rows=8)
   for i in loop(last + 1):
     back = last - i
@@ -252,7 +242,7 @@ def attend(qkv, q_scale, r_scale, rel, tau, cache, y, pos, *, ctx, full, heads=2
   tiles(y, heads, 1, rows=8, dtype=BF16)[h] = l1(o, dtype=BF16)
 
 @kernel
-def attn_out(attn, W, ring, w, streams, pos, *, boundary, row):
+def attn_out(attn, W, ring, w, streams, pos, row, *, boundary):
   """72 cores: a = sconv(W @ attn). streams[row] += a, or at a block's boundary it is the new row's first"""
   c = cores(72)
   R, s = tiles(ring, 4, 72, 2, rows=1), tiles(streams, -1, 72, 2, rows=1)[row, c]
@@ -286,7 +276,7 @@ def moe_topk8(logits, bias, ids, wts, *, scale):
   key[:] = l1(tiles(bias, 1, rows=8))
   key[:] = sc + key
   used, di, dw, a, b = (reg(1, at=2+i, rows=8, dtype=I32 if i == 1 else F32) for i in range(5))
-  for d in (used, di, dw): fill(d, 0)
+  for d in (used, di, dw): d[:] = 0
   for k in loop(8):
     a[:] = (used < 0.5).where(key, -1e30)
     total(b, a, Ops.MAX)
@@ -311,7 +301,7 @@ def moe_up(x, W, ids, wts, y, *, bits, gate_cap=4.0, up_cap=25.0):
     job = c + step*CORES
     e, nb = job // 18, job % 18
     g, u, s = (dst(4, at=4*i, rows=1) for i in range(3))
-    for half,d in enumerate((g, u)): project(d, W[scalar(li[0, 0, e]), half, nb], lx, phases=3, bits=bits)
+    for half,d in enumerate((g, u)): project(d, W[scalar(li[0, 0, e]), half, nb], lx, phases=3)
     u[:] = M.tanh(u * (1/up_cap)) * scalar(lw[0, 0, e])
     s[:] = M.sigmoid(g)
     g[:] = M.tanh(g * (1/gate_cap))
@@ -327,11 +317,11 @@ def moe_down(act, W, ids, y, *, bits):
   d[:] = 0
   for e in loop((part < 2).where(3, 2)):
     x = l1(tiles(act, 8, 72, rows=1, dtype=BF16)[part*3 + e], depth=2)
-    accumulate(d, W[scalar(li[0, 0, part*3 + e]), nb], x, phases=3, bits=bits)
+    accumulate(d, W[scalar(li[0, 0, part*3 + e]), nb], x, phases=3)
   tiles(y, 3, 36, 4, rows=1)[part, nb] = l1(d)
 
 @kernel
-def moe_add(parts, ring, w, streams, pos, *, row):
+def moe_add(parts, ring, w, streams, pos, row):
   """9 cores: streams[row] += sconv(the sum of parts[3, D])"""
   t = cores(NT)
   R, s, P = tiles(ring, 4, NT, 1), tiles(streams, -1, NT, 1)[row, t], tiles(parts, 3, NT, 1)
@@ -350,8 +340,8 @@ def unembed(src, gamma, query, W, logits, best, *, n_s, cap, blocks=3126):
   c, (base, more) = cores(CORES), divmod(blocks, CORES)
   x = prepared(src, gamma, query, n_s, get=grid)
   top, at = reg(4, at=0, rows=1), reg(4, at=4, rows=1, dtype=I32)
-  fill(top, -1e30)
-  fill(at, 0)
+  top[:] = -1e30
+  at[:] = 0
   for step in loop((c < more).where(base + 1, base)):
     job, d = c + step*CORES, reg(4, at=8, rows=1)
     project(d, tiles(W, blocks, 4, 36, 4, dtype=BF16)[job], x)
@@ -367,8 +357,8 @@ def next_token(best, tokens, out, pos):
   cores(1)
   tops, ats = (l1(tiles(best, CORES, 2, 1, rows=4, dtype=dt)[:, i]) for i,dt in enumerate((F32, I32)))
   top, at = reg(1, at=0, rows=4), reg(1, at=1, rows=4, dtype=I32)
-  fill(top, -1e30)
-  fill(at, 0)
+  top[:] = -1e30
+  at[:] = 0
   for c in loop(CORES):
     v = reg(tops[c], at=2)
     at[:] = (top < v).where(reg(ats[c], at=3), at)
@@ -461,8 +451,8 @@ class Inkling2Mini:
   def control(self, l:SimpleNamespace, who:str, query:Tensor, n:int, first:int, n_s:int):
     """s.gated = the n mixes of the streams that attention or the MLP would take, with the messages from `first` on gated in"""
     s, (down, forget, gain) = self.s, (getattr(l, f"{who}_{w}") for w in ("down", "forget", "gain"))
-    control_down(s.streams, query, s.messages, down, s.mixed, s.down, n=n, n_s=n_s, first=first)
-    control_gate(s.mixed, s.messages, s.down, forget, gain, s.gated, n=n, first=first)
+    control_down(s.streams, query, s.messages, down, s.mixed, s.down, first, n=n, n_s=n_s)
+    control_gate(s.mixed, s.messages, s.down, forget, gain, s.gated, first, n=n)
   def attention(self, i:int, row:int, pos:UOp, p:int=0) -> int:
     """Layer i's attention in pass p, on s.streams[:row+1]. Returns the row it leaves, a new one at a block's boundary"""
     s, l, c, n, inputs = self.s, self.layers[i], self.cache(i, p), QKV_BLOCKS[self.layers[i].full], ((0, 0), (104, 1), (120, 2), (136, 1), (137, 2))
@@ -473,7 +463,7 @@ class Inkling2Mini:
     kv_cache(s.qkv, c.kv_ring, l.kv_conv, c.kv, pos, ctx=c.ctx, full=l.full)
     attend(s.qkv, l.q_scale, l.r_scale, l.rel, self.tau, c.kv, s.attn, pos, ctx=c.ctx, full=l.full)
     boundary = i % self.cfg["n_layers_per_attn_res_block"] == 0
-    attn_out(s.attn, l.o, c.attn_ring, l.attn_conv, s.streams, pos, boundary=boundary, row=row+boundary)
+    attn_out(s.attn, l.o, c.attn_ring, l.attn_conv, s.streams, pos, row + boundary, boundary=boundary)
     return row + boundary
   def mlp(self, i:int, row:int, pos:UOp, p:int=0):
     s, l, c = self.s, self.layers[i], self.cache(i, p)
@@ -484,7 +474,7 @@ class Inkling2Mini:
     moe_topk8(s.router, l.bias, s.ids, s.wts, scale=self.cfg["route_scale"])
     moe_up(s.hn, l.w13, s.ids, s.wts, s.act, bits=l.bits)
     moe_down(s.act, l.w2, s.ids, s.parts, bits=l.bits)
-    moe_add(s.parts, c.mlp_ring, l.mlp_conv, s.streams, pos, row=row)
+    moe_add(s.parts, c.mlp_ring, l.mlp_conv, s.streams, pos, row)
 
   def _body(self, pos:UOp):
     """The token at pos through the layers"""

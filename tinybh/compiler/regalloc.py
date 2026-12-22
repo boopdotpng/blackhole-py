@@ -40,6 +40,7 @@ class LinearScanRegallocContext:
             while span_e and span_e[-1] <= e: neg_s.pop(); span_e.pop()
             neg_s.append(-idx); span_e.append(e)
     loop_ends = set(loops.values())
+    choices = ren.choices_in(choices, lr, uops)
 
     # allocate registers
     self.spills: dict[UOp, int] = {} # mapping from virtual to stack offset

@@ -57,6 +57,8 @@ def add_control_flow(sink:UOp) -> UOp:
     # get the deps from the src
     deps[u] = {}
     for s in u.src_without_body: deps[u] |= deps[s]
+    # the loops in a list of statements are in order as they are, and nothing outside is ordered with them
+    if u.op is Ops.LINEAR: deps[u] = {x:None for x in deps[u] if x not in u.src}
 
     if u.op in (Ops.END, Ops.BACKEDGE, Ops.SINK):
       nesting |= {x:u for x in deps[u] if x.op in (Ops.END, Ops.BACKEDGE) and (u.op is Ops.SINK or u.src[1] in deps[x]) and x not in nesting}

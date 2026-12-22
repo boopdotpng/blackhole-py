@@ -59,5 +59,8 @@ class ISARenderer(Renderer):
 
   def regbuf_reg(self, x:UOp) -> UOp|None: raise NotImplementedError("arch specific")
   def is_two_address(self, x:UOp) -> bool: return False
+  def choices_in(self, choices:dict[UOp, tuple[UOp, ...]], live:dict[UOp, list[int]], uops:list[UOp]) -> dict[UOp, tuple[UOp, ...]]:
+    """The registers each virtual one can have, given where in uops it's live"""
+    return choices
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")

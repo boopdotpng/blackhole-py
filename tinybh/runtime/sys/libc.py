@@ -27,8 +27,6 @@ R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADD_ABS_LO12_NC = 275, 277
 R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC = 284, 285, 286, 299
 R_AARCH64_JUMP26, R_AARCH64_CALL26 = 282, 283
 
-def ELF32_R_SYM(i:int) -> int: return i >> 8
-def ELF32_R_TYPE(i:int) -> int: return i & 0xff
 def ELF64_R_SYM(i:int) -> int: return i >> 32
 def ELF64_R_TYPE(i:int) -> int: return i & 0xffffffff
 

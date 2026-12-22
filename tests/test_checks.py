@@ -6,7 +6,7 @@ from tinybh.dtype import AddrSpace
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import fw_call, mem_ld, mem_st
 from tinybh.compiler import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
-                                  dstrows as D, dyn, elwadd, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row,
+                                  dstrows as D, dyn, elwadd, elwmul, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row, mcast_rows,
                                   mvmul, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq, sfpmacro, sfpu, SfpuFormat, share,
                                   tensix as B, tileize, tiles, transpose, tx, UNPACK, when)
 from tinybh.compiler.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
@@ -46,10 +46,14 @@ class TestChecks(unittest.TestCase):
     lower.compile_kernel(one(op))
   def test_never_written(self): self.refuses("nothing wrote", one(lambda x: put(d:=dst(1, depth=1), relu(d))))
   def test_sfpu_of_zeroed(self):
-    def op(x):
-      d = dst(1, depth=1)
-      return put(d, relu(d.after(d.store(UOp.const(0.0, F32).expand(d.shape)))))
-    self.refuses("only zeroed", one(op))
+    # ZEROACC only marks rows as 0, which the SFPU doesn't see: what it reads is filled instead, what the FPU or the packer does is not
+    def kinds(op):
+      s = one(op)
+      lower.compile_kernel(s)
+      return [o.kind for o in lower.ops(Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).root) if o.risc == MATH]
+    def zeroed(d): return d.after(d.store(UOp.const(0.0, F32).expand(d.shape)))
+    self.assertEqual(kinds(lambda x: put(d:=dst(1, depth=1), relu(zeroed(d)))), ["sfpu", "sfpu"])
+    self.assertEqual(kinds(lambda x: put(d:=dst(1, depth=1), elwmul(x, x, zeroed(d)))), ["zero", "elw"])
   def test_dst_size(self):
     self.refuses("16 fit at depth 2", one(lambda x: put(dst(1, at=16), x)))
     self.refuses("32 fit at depth 2", one(lambda x: put(dst(1, at=32, dtype=BF16), x)))
@@ -123,6 +127,7 @@ class TestChecks(unittest.TestCase):
       lower.compile_kernel(go(lambda d: (fill if n < 8 else fill_const)(n, d), lambda d: use(n, d), lambda d: use(n, d)))
     lower.compile_kernel(go(lambda d: use(8, d), lambda d: use(11, d)))
     self.refuses("reads LReg 7, which nothing wrote", go(lambda d: use(7, d)))
+    self.refuses("reads LReg 7, which nothing wrote", go(lambda d: d.after(when(core_id() < 1, fill(7, d).src[1])), lambda d: use(7, d)))
     # another op's LRegs, its constants through LReg 0 and in 12 to 14, a scalar's LReg, and a loop's own body in its next iteration
     self.refuses("reads LReg 0, but the sfpu op", go(lambda d: fill(0, d), lambda d: put(d, relu(d)), lambda d: use(0, d)))
     self.refuses("reads LReg 12, but the sfpu op", go(lambda d: fill_const(12, d), lambda d: put(d, sfpu(lambda v: v*3.0, d)),
@@ -188,7 +193,20 @@ class TestChecks(unittest.TestCase):
     def fpu(srca, srcb): return build(lambda y, x: y.store(put(l1(1, dtype=F32), put(d:=dst(1), elwadd(srca, srcb, d)))), T, T)
     self.refuses("exponents differ", fpu(bfp(u8(9), 4), l1(1, dtype=dtypes.float16)))
     self.refuses("only SrcA", fpu(l1(1, dtype=BF16), transpose(bfp(u8(9), 4))))
-    self.refuses("block floats unpack to as many bf16", one(lambda x: put(dst(1, depth=1), bfp(u8(9), 4))))
+    with self.assertRaisesRegex(ValueError, "cannot broadcast"): put(dst(1), bfp(u8(18), 4))
+    # the dtype says the same as bfp() on bytes, and a tile's rows are then those of its datums
+    self.assertEqual(l1(3, rows=64, dtype=dtypes.bfp4).shape, (3, 36, 16))
+    self.assertEqual(l1(3, rows=64, dtype=dtypes.bfp8).shape, (3, 68, 16))
+    with self.assertRaisesRegex(ValueError, "whole faces of 16 rows"): l1(rows=8, dtype=dtypes.bfp8)
+    def go(w, bits):
+      def kern(y, x, w_):
+        a = put(l1(rows=w[0], dtype=w[1]), tiles(w_, rows=w[0], dtype=w[1]))
+        d = dst(4, rows=1)
+        d = d.after(d.store(UOp.const(0.0, F32).expand(d.shape)))
+        return y.store(put(l1(4, rows=1, dtype=F32), put(d, mvmul(transpose(bfp(a, bits) if bits else a), put(l1(rows=1, dtype=BF16), x), d))))
+      return lower.compile_kernel(kernel("t", lambda y, x, w: kern(tiles(y, 4, rows=1), tiles(x, rows=1, dtype=BF16), w), 1)(
+        UOp.param(0, F32, 64), UOp.param(1, dtypes.uint16, 16), UOp.param(2, dtypes.uint8, 576)))
+    self.assertEqual(go((36, dtypes.uint8), 4), go((64, dtypes.bfp4), 0))
   def test_large_buffers_at_the_top(self):
     # what no W counter reaches across goes to the top, so the rings are next to each other from the bottom on
     def kern(y, x):
@@ -200,7 +218,7 @@ class TestChecks(unittest.TestCase):
       d = put(d, elwadd(w[i].reshape(T), extra[i % 270].reshape(T), d, add=True))
       return y[i].reshape(T).store(put(l1(1, dtype=F32, depth=2), d)).end(i)
     s = build(kern, (300, 16, 16), (300, 16, 16))
-    at = {b.shape[:2]:(b.at, b.size) for b in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).bufs.values() if b.l1}
+    at = {(b.depth, b.shape[0]):(b.at, b.size) for b in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).bufs.values() if b.l1}
     self.assertEqual(sum(at[1, 300]), L1_END)
     self.assertLessEqual(sum(at[1, 270]), at[1, 300][0])
     self.assertLess(max(sum(v) for k,v in at.items() if k[1] == 1), DATA_BASE + (1 << 18))
@@ -247,7 +265,68 @@ class TestChecks(unittest.TestCase):
       i = UOp.range(800, 0)
       d = dst(1)
       return y[i].reshape(T).store(put(l1(1, dtype=F32), put(d, elwadd(a[i].reshape(T), b[i].reshape(T), d)))).end(i)
-    self.refuses(r"steps 0 to 2: L1 buffer \d+ \(", build(kern, (800, 16, 16), (2, 800, 16, 16)), L1Overflow)
+    self.refuses(r"steps 0 to 2: L1 buffer at test_checks.py:\d+ \(", build(kern, (800, 16, 16), (2, 800, 16, 16)), L1Overflow)
+
+  def test_when_is_a_gate_however_its_condition_is_written(self):
+    X = (8, 16, 16)
+    def gates(cond, trisc=PACK):
+      c = core_id(8)
+      s = build(lambda y, x: when(cond(c), y[c].reshape(T).store(put(l1(1, dtype=F32), x[c].reshape(T)))), X, X, cores=8)
+      rs = [u for u in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).risc(NCRISC) if u.op is Ops.RANGE and u.dtype is not dtypes.void]
+      lower.compile_kernel(s)
+      return [rv32.is_gate(r) for r in rs]
+    # tinygrad writes c >= 2 as (c < 2) != True, and a WHERE of that with its branches swapped
+    for f in (lambda c: c >= 2, lambda c: c < 2, lambda c: c.ne(3), lambda c: (c // 2) >= 1, lambda c: (c < 2).where(0, 1)): self.assertEqual(gates(f), [True])
+    self.assertEqual((gates(lambda c: c >= 0), gates(lambda c: c > 8)), ([], []))
+  def test_complementary_whens_write_all_of_it(self):
+    X = (4, 16, 16)
+    def kern(y, x):
+      c, a, d = core_id(4), put(l1(1, dtype=F32), x[0].reshape(T)), dst(1, depth=1)
+      d = d.after(when(c < 2, d.store(a)))
+      d = d.after(when(c >= 2, d.store(a)))
+      return y[c].reshape(T).store(put(l1(1, dtype=F32), d))
+    lower.compile_kernel(build(kern, X, X, cores=4))
+  def test_only_in_its_place(self):
+    self.refuses("transpose\\(\\) is how mvmul and elw", one(lambda x: put(dst(1, depth=1), transpose(x))))
+    self.refuses("first\\(\\) is for DRAM", one(lambda x: put(d:=dst(1, depth=1), elwadd(first(x, core_id(1)), x, d))))
+    self.refuses("store this value to one first", one(lambda x: put(d:=dst(1, depth=1), elwadd(relu(d), x, d))))
+    self.refuses("give them that buffer as acc", one(lambda x: put(dst(1, depth=1), elwmul(x, x))))
+    lower.compile_kernel(one(lambda x: put(dst(1, depth=1), elwadd(x, x))))
+    with self.assertRaises(TypeError): elwmul(l1(1, dtype=F32), l1(1, dtype=F32), dst(1), add=False)
+    self.refuses("doesn't go to", one(lambda x: put(dst(1, depth=1, dtype=dtypes.int32), sfpu(lambda: 0.5))))
+  def test_cores_agree(self):
+    with self.assertRaisesRegex(ValueError, "runs on 4 cores, but has a core_id\\(2\\)"):
+      build(lambda y, x: y[core_id(2)].reshape(T).store(put(l1(1, dtype=F32), x[0].reshape(T))), (4, 16, 16), T, cores=4)
+    # a multicast to cores that aren't in the launch would hang
+    def shared(g, cores): return build(lambda y, x: y[core_id(cores)].reshape(T).store(put(l1(1, dtype=F32), share(x, g))), (cores, 16, 16), T, cores=cores)
+    self.refuses("groups of 14 cores, but only 13", shared(mcast_row(14), 138))
+    self.refuses("groups of 3 cores, but only 2", shared(mcast_row(3), 24))
+    for n in (1, 7, 10, 24, 130, 138): lower.compile_kernel(shared(mcast_rows(n), n))
+  def test_order_nobody_wrote(self):
+    def pairs(tie):
+      def kern(y, x):
+        a, b = put(l1(1, dtype=F32), x[0].reshape(T)), l1(1, dtype=F32)
+        b = put(b.after(a) if tie else b, x[1].reshape(T))
+        return y.store(put(l1(1, dtype=F32), put(d:=dst(1), elwadd(a, b, d))))
+      k = Lower(s:=build(kern, T, (2, 16, 16)), tuple(u for u in s.toposort() if u.op is Ops.PARAM))
+      return [(a.kind, b.kind) for a,b in lower.unordered(k.root, k.stores)]
+    self.assertEqual((pairs(False), pairs(True)), ([("read", "read")], []))
+  def test_buffers_are_numbered_by_kernel(self):
+    def kern(y, x): return y.store(put(l1(1, dtype=F32), x))
+    a = build(kern, T, T)
+    l1(1, dtype=F32)
+    self.assertIs(a, build(kern, T, T))
+  def test_errors_name_the_line(self):
+    from tinybh import dsl
+    @dsl.kernel
+    def bad(y, x):
+      dsl.cores(1)
+      d = dsl.dst(1)
+      for _ in dsl.loop(3):
+        d[:] = d * 2.0
+      tiles(y, 1)[:] = dsl.l1(d)
+    with self.assertRaises(Unsupported) as e: lower.compile_kernel(bad(UOp.param(0, F32, 256), UOp.param(1, F32, 256)))
+    self.assertRegex(str(e.exception), r"(?s)Dst buffer d at test_checks.py:\d+ .*in kernel bad at test_checks.py:\d+: d\[:\] = d \* 2.0")
 
 class TestDst(unittest.TestCase):
   def test_rows(self):

@@ -1,12 +1,11 @@
 from __future__ import annotations
 from typing import Callable, Generator, cast
-import subprocess, pathlib, struct
+import subprocess, pathlib
 from dataclasses import dataclass, replace
-from tinybh.helpers import prod, Target, EMULATED_DTYPES, CCACHE, getenv, diskcache_get, diskcache_put, unwrap, round_up
+from tinybh.helpers import prod, Target, EMULATED_DTYPES, CCACHE, getenv, diskcache_get, diskcache_put, round_up
 from tinybh.ir.ops import Ops, UOp, sint, ssimplify, smin, GroupOp, PatternMatcher
 from tinybh.dtype import AddrSpace, DType, dtypes
 
-class CompileError(Exception): pass
 
 class Compiler:
   def __init__(self, cachekey:str|None=None): self.cachekey = cachekey if CCACHE else None
@@ -20,10 +19,6 @@ class Compiler:
   def server(self, cmd:str, arch:str, *args) -> subprocess.Popen:
     argv = f"{cmd} {pathlib.Path(__file__).parent.parent}/runtime/support/compileserver.py {type(self).__module__}:{type(self).__name__} {arch}"
     return subprocess.Popen(argv.split() + [str(a) for a in args], stdout=subprocess.PIPE, stdin=subprocess.PIPE, bufsize=0)
-  def compile_server(self, src:str, proc:subprocess.Popen) -> bytes:
-    unwrap(proc.stdin).write(struct.pack("I", len(src.encode())) + src.encode())
-    if (lib:=unwrap(proc.stdout).read(struct.unpack("I", unwrap(proc.stdout).read(4))[0])): return lib
-    raise CompileError("Compilation Error")
 
 
 @dataclass

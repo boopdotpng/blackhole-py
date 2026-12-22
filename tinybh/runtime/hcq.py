@@ -1,5 +1,5 @@
-from typing import Any, Sequence, Callable
-import itertools, ctypes, struct, time
+from typing import Any, Sequence
+import itertools, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
 from tinybh.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, ALL2ALL, colored, size_to_str, prod, profiling
@@ -9,7 +9,6 @@ from tinybh.ir.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewr
 from tinybh.ir.ops import pm_renumber_slots, sint_to_uop, AxisType
 from tinybh.dtype import dtypes, AddrSpace, truncate
 from tinybh.compiler.base import Estimates, TinyELF
-from tinybh.runtime.sys.c import Struct
 
 # **** calls
 
@@ -103,36 +102,7 @@ def announce(slots:dict[str, UOp], num_queues:dict[str, int], dep:UOp) -> list[U
 
 def ins(name:str, *src:UOp|int) -> UOp: return UOp.native(name).call(*[UOp.const(s, dtypes.u32) if isinstance(s, int) else s for s in src])
 
-def lockstep(streams:list[list[tuple]]) -> list[UOp]: # a step issues the next (issue, complete, range) command of each stream, then completes all
-  # the trip each command starts at, a command without a range is one trip
-  starts = [list(itertools.accumulate((r.src[0].val if r is not None else 1 for _, _, r in st), initial=0)) for st in streams]
-  out:list[UOp] = []
-  # a step runs to the next command boundary of any stream, so the loops of the streams merge
-  for a, b in itertools.pairwise(sorted(set(flatten(starts)))):
-    k = UOp.range(b - a, next(UOp.unique_num), dtype=dtypes.u64) if b - a > 1 else UOp.const(0, dtypes.u64)
-    heads = [(*cmd, a - t) for st, ts in zip(streams, starts) for cmd, t, e in zip(st, ts, ts[1:]) if t <= a < e]
-    ops = flatten(issue for issue, _, _, _ in heads) + flatten(complete for _, complete, _, _ in heads)
-    step = UOp.sink(*ops).substitute({r: k + off for _, _, r, off in heads if r is not None}).src
-    out += [UOp(Ops.LINEAR, src=step).end(k)] if b - a > 1 else list(step)
-  return out
 
-def copy_submit(s:UOp, keys:dict[int, Any], encode:Callable[[UOp, list[UOp]], list[list[tuple]]]) -> UOp|None:
-  if not keys: return None
-  call, *deps = s.src
-  lin, queue = call.body, call.src[1]
-  # a stream (a drive, a qp) encodes all its copies of the submit at once, they share its slots
-  ids:dict[Any, list[int]] = defaultdict(list)
-  for i, key in keys.items(): ids[key].append(i)
-  copies = {i: cmds for idx in ids.values() for i, cmds in zip(idx, encode(queue, [lin.src[i] for i in idx]))}
-  # copies next to each other in the linear overlap, anything between them (a barrier, a wait, a stamp) keeps them apart
-  out:list[UOp] = []
-  for active, run in itertools.groupby(range(len(lin.src)), lambda i: i in keys):
-    if not active: out += [lin.src[i] for i in run]
-    else:
-      streams:dict[Any, list[tuple]] = {}
-      for i in run: streams.setdefault(keys[i], []).extend(copies[i])
-      out += lockstep(list(streams.values()))
-  return call.replace(src=(lin.replace(src=tuple(out)), queue)).after(*deps)
 
 # **** patchers
 
@@ -176,11 +146,6 @@ def ccall(fn:Any, *args:UOp|int) -> UOp:
   ret = dtypes.void if fn.restype is None else getattr(dtypes, fn.restype.__name__[2:], dtypes.u64) # void, c_int -> int, pointers -> u64
   return UOp.native(fn.__name__, dtype=ret).call(*[UOp.const(a, dtypes.i32) if isinstance(a, int) else a for a in args])
 
-def cstruct(struct_t:type[Struct], **fields:UOp|int) -> UOp:
-  flds = {n: (o, {d.itemsize: d for d in dtypes.uints}[ctypes.sizeof(t)]) for n, t, o, *_ in struct_t._real_fields_ if ctypes.sizeof(t)}
-  rows = [(flds[n][0], UOp.const(v, flds[n][1])) for n, v in fields.items()]
-  buf = UOp.alloc((ctypes.sizeof(struct_t),), dtypes.u8, device=host_of(), name=struct_t.__name__)
-  return patch(buf, rows, bytes(ctypes.sizeof(struct_t)))
 
 # **** prep: unwrap multi, staging copies
 

@@ -2,9 +2,9 @@
 import struct, unittest
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.compiler import rv32
-from tinybh.compiler.rv32 import FENCE, GATE, RV32Renderer, RVOps, fw_call, inline_words, mem_ld, mem_st, push_word, rodata
+from tinybh.compiler.rv32 import FENCE, RV32Renderer, RVOps, fw_call, inline_words, mem_ld, mem_st, push_word, rodata
 from tinybh.hw import cfg, tensix as tt
-from tinybh.ir.ops import Ops, UOp
+from tinybh.ir.ops import AxisType, Ops, UOp
 
 def _words(blob:bytes) -> list[int]: return list(struct.unpack(f"<{len(blob) // 4}I", blob))
 
@@ -30,7 +30,7 @@ class TestRV32Renderer(unittest.TestCase):
   def test_value_used_after_a_gate(self):
     # core_y is read in the gate's body and after it: the load has to come before the branch
     x, y = (UOp.special(n, f"core_{a}").cast(dtypes.int32) for n,a in ((14, "x"), (10, "y")))
-    r = UOp(Ops.RANGE, src=(x,), arg=(*UOp.range(1, 0).arg, GATE))
+    r = UOp.range(x, 0, AxisType.IF, dtype=dtypes.int32)
     ws = _words(RV32Renderer().assemble([r, mem_st(0x100, y), UOp(Ops.NOOP).end(r), mem_st(0x104, y)],
                                         special={"core_x": cfg.CORE_X, "core_y": cfg.CORE_Y}))
     load, branch = next(i for i,w in enumerate(ws) if w >> 20 == cfg.CORE_Y and w & 0x7F == 3), next(i for i,w in enumerate(ws) if w & 0x7F == 0x63)
@@ -72,8 +72,7 @@ class TestRV32Renderer(unittest.TestCase):
 
   def test_branch_relaxation_over_4kb(self):
     ren = RV32Renderer()
-    r = UOp.range(UOp.special(14, "core_x"), 0, dtype=dtypes.int32)
-    r = r.replace(arg=(*r.arg, GATE))
+    r = UOp.range(UOp.special(14, "core_x"), 0, AxisType.IF, dtype=dtypes.int32)
     # 1200 inline words = 4800 bytes > 4094 signed 13-bit branch limit
     big = inline_words(tuple(tt.inline(int(tt.NOP())) for _ in range(1200)))
     blob = ren.assemble([r, big, UOp(Ops.NOOP).end(r)], special={"core_x": cfg.CORE_X})
@@ -98,6 +97,17 @@ class TestRV32Renderer(unittest.TestCase):
     self.assertEqual((ws[0] & 0x7F), 0x13)  # addi sp, sp, -frame
     self.assertEqual(((ws[0] >> 7) & 31), 2)  # rd == sp
     self.assertEqual(ws[-1], rv32.jalr(0, 1, 0))
+
+  def test_argument_registers_between_calls(self):
+    # 22 values at once take more than what a call leaves alone, but none is live across one: no spill. Those that are don't get a0 to a7
+    vals = [mem_ld(0x10000 + 4 * i) for i in range(22)]
+    acc = vals[0]
+    for v in vals[1:]: acc = acc + v
+    call = fw_call(cfg.FW_WAIT, 0, 0)
+    ws = _words(RV32Renderer().assemble([call, *vals, mem_st(0x3604, acc), call]))
+    stored = [w for w in ws if w & 0x7F == 0x23 and (w >> 15) & 31 == 2]
+    saved = [w for w in stored if (w >> 20) & 31 in (1, 8, 9, *range(18, 28))]
+    self.assertEqual(len(stored), len(saved))
 
   def test_kernarg_global_and_alu_params(self):
     p_buf = UOp.param(0, dtypes.float32, 256, addrspace=AddrSpace.GLOBAL)

@@ -22,6 +22,16 @@ class AxisType(Enum):
   # LOOP iterations run in order. WEAK ones may run in parallel or be upcast
   DEVICE = auto(); GLOBAL = auto(); LOCAL = auto(); WARP = auto(); WEAK = auto(); LOOP = auto() # noqa: E702
   UPCAST = auto(); PLACEHOLDER = auto() # noqa: E702
+  # not a loop: what it holds runs once if its bound, a condition cast to an int, isn't 0
+  IF = auto()
+
+@dataclass(frozen=True, order=True)
+class Ring:
+  """A LOCAL or REG ALLOC of `depth` slots of this shape, one after another. The ALLOC is any one of them, whichever the loops around a use are at.
+  at: where the first is, an L1 address or a slot of Dst, None if the compiler finds a place"""
+  shape: tuple[int, ...]
+  depth: int = 1
+  at: int|None = None
 
 @dataclass(frozen=True, order=True)
 class ParamArg:
@@ -41,9 +51,10 @@ class ParamArg:
   val: PyConst|None = None
   # the memory the linker gives an ALLOC
   spec: BufferSpec|None = None
+  ring: Ring|None = None
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
-              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None))
+              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None), ("ring", None))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
       args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
@@ -439,6 +450,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def ended_ranges(self) -> tuple[UOp, ...]:
     if self.op is Ops.END: return tuple(r for r in self.src[1:] if r.op is Ops.RANGE)
     if self.op is Ops.BACKEDGE: return self.src[1:2]  # the condition's other ranges remain live
+    # a list of statements: the loops among them end in it, though what they hold isn't a src of their END
+    if self.op is Ops.LINEAR: return tuple(r for s in self.src if s.op in (Ops.END, Ops.BACKEDGE) for r in s.ended_ranges)
     if self.op in range_start: return self.src[range_start[self.op]:]
     if self.op is Ops.AFTER: return tuple(flatten([x.ended_ranges for x in self.src[1:]]))
     if self.op is Ops.BARRIER: return tuple(flatten([x.ended_ranges for x in self.src]))
@@ -1342,6 +1355,7 @@ class KernelInfo:
   beam: int = 0
   optimized: bool = False       # the AST has been through the optimizer, skip re-optimization
   kernel: bool = True           # launched by the runtime, not called from another kernel
+  lines: tuple[str, ...] = ()   # where each STORE was written, in their order, for error messages
   @property
   def function_name(self): return to_function_name(self.name)
 

@@ -2,9 +2,9 @@ from __future__ import annotations
 from typing import Final, ClassVar, Callable, Literal, TYPE_CHECKING
 import math, struct, ctypes, functools
 from dataclasses import dataclass, fields
-from tinybh.helpers import getenv, DEFAULT_FLOAT, DEFAULT_INT
+from tinybh.helpers import DEFAULT_FLOAT, DEFAULT_INT
 from enum import IntEnum, auto
-if TYPE_CHECKING: import numpy as np, torch
+if TYPE_CHECKING: import numpy as np
 
 class ConstFloat(float):
   """Float subclass that distinguishes -0.0 from 0.0 and where nan == nan."""
@@ -140,6 +140,10 @@ class DTypes:
   bf16: Final[DType] = DType.new(13, 16, "bf16", None)
   f32: Final[DType] = DType.new(14, 32, "f32", 'f')
   f64: Final[DType] = DType.new(15, 64, "f64", 'd')
+  # block floats, whose elements are the bytes they are stored in: a face of 16 x 16 is its 16 exponents, then 256 signs and magnitudes, of 8 bits
+  # or of 4. They are only moved and unpacked, so they are in none of the groups below
+  bfp8: Final[DType] = DType.new(-1, 8, "bfp8", 'B')
+  bfp4: Final[DType] = DType.new(-1, 8, "bfp4", 'B')
 
   # legacy dtype aliases
   float16 = half = f16; bfloat16 = bf16; float32 = float = f32; float64 = double = f64 # noqa: E702
@@ -154,6 +158,7 @@ class DTypes:
   fp8_ocp = (fp8e4m3, fp8e5m2)
   fp8_fnuz = (fp8e4m3fnuz, fp8e5m2fnuz)
   fp8s = fp8_ocp + fp8_fnuz
+  bfps = (bfp8, bfp4)
   floats = fp8s + (float16, bfloat16, float32, float64)
   int8s = (uint8, int8)
   int16s = (uint16, int16)
@@ -216,11 +221,6 @@ def can_lossless_cast(dt0:DType, dt1:DType) -> bool:
   e0, m0 = dtypes.finfo(dt0)
   return e0 <= e1 and m0 <= m1 and (e0, m0) != (e1, m1)
 
-def sum_acc_dtype(dt:DType):
-  # default acc dtype for sum
-  if dtypes.is_unsigned(dt): return least_upper_dtype(dt, dtypes.uint)
-  if dtypes.is_int(dt) or dt == dtypes.bool: return least_upper_dtype(dt, dtypes.int)
-  return least_upper_dtype(dt, to_dtype(getenv("SUM_DTYPE", "float32")))
 
 def float_to_fp16(x):
   try: return struct.unpack('e', struct.pack('e', float(x)))[0]
@@ -314,13 +314,3 @@ def _from_np_dtype(npdtype:'np.dtype') -> DType:
   import numpy as np
   return DTYPES_DICT[np.dtype(npdtype).name]
 
-@functools.cache
-def _to_torch_dtype(dtype:DType) -> 'torch.dtype'|None:
-  import numpy as np, torch
-  dtype = strong_dtype(dtype)
-  if dtype == dtypes.bfloat16: return torch.bfloat16
-  if dtype in dtypes.fp8s: return torch.uint8
-  return getattr(torch, np.dtype(dtype.fmt).name, None) if dtype.fmt is not None else None
-@functools.cache
-def _from_torch_dtype(torchdtype:'torch.dtype') -> DType:
-  return DTYPES_DICT[str(torchdtype).split('.')[-1]]

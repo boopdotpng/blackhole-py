@@ -1,20 +1,9 @@
 from __future__ import annotations
 import ctypes, functools, os, pathlib, re, sys, sysconfig
 from tinybh.helpers import ceildiv, getenv, DEBUG, OSX
-from typing import TYPE_CHECKING, get_args, Generic, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Generic, ParamSpec, TypeVar
 
-def _do_ioctl(__idir, __base, __nr, __struct, __fd, *args, __payload=None, **kwargs):
-  import tinybh.runtime.sys.system as system, fcntl
-  ioctl = __fd.ioctl if isinstance(__fd, system.FileIOInterface) else functools.partial(fcntl.ioctl, __fd)
-  if __struct is None: return ioctl((__base<<8)|__nr, __payload or (args[0] if args else 0))
-  if (rc:=ioctl((__idir<<30)|(ctypes.sizeof(out:=(__payload or __struct(*args, **kwargs)))<<16)|(__base<<8)|__nr, out)):
-    raise RuntimeError(f"ioctl returned {rc}")
-  return out
 
-def _IO(base, nr): return functools.partial(_do_ioctl, 0, ord(base) if isinstance(base, str) else base, nr, None)
-def _IOW(base, nr, typ): return functools.partial(_do_ioctl, 1, ord(base) if isinstance(base, str) else base, nr, typ)
-def _IOR(base, nr, typ): return functools.partial(_do_ioctl, 2, ord(base) if isinstance(base, str) else base, nr, typ)
-def _IOWR(base, nr, typ): return functools.partial(_do_ioctl, 3, ord(base) if isinstance(base, str) else base, nr, typ)
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -31,10 +20,6 @@ else: _CFuncPtr = ctypes._CFuncPtr
 class CFUNCTYPE(Generic[T, P], _CFuncPtr):
   _flags_ = 0
   def __class_getitem__(cls, key): return ctypes.CFUNCTYPE(key[0], *key[1])
-class Array(Generic[T, U], ctypes.Array):
-  _type_, _length_ = ctypes.c_byte, 0
-  def __class_getitem__(cls, key): return key[0] * get_args(key[1])[0]
-  def __new__(cls, ty, l): return ty * l
 
 class Struct(ctypes.Structure):
   SIZE = 0
@@ -44,10 +29,6 @@ class Struct(ctypes.Structure):
     ctypes.Structure.__init__(self)
     for f,v in [*zip((rf[0] for rf in self._real_fields_), args), *kwargs.items()]: setattr(self, f, v)
 
-  @classmethod
-  def register_fields(cls, fields):
-    setattr(cls, "_real_fields_", fields)
-    for i, (name, *args) in enumerate(fields): setattr(cls, name, Field(*args, name=name, idx=i))
 
 def record(cls) -> type[Struct]:
   setattr(cls, "_fields_", [('_mem_', ctypes.c_byte * cls.SIZE)])
@@ -80,11 +61,6 @@ class Field:
   def __get__(self, obj, objtype=None): return self._resolve(objtype).__get__(obj, objtype) if objtype else self
   def __set__(self, obj, value): self._resolve(obj.__class__).__set__(obj, value)
 
-@functools.cache
-def init_c_struct_t(sz:int, fields: tuple[tuple, ...]):
-  (CStruct:=type("CStruct", (Struct,), {'_fields_': [('_mem_', ctypes.c_byte * sz)]})).register_fields(fields) # type: ignore
-  return CStruct
-def init_c_var(ty, creat_cb): return (creat_cb(v:=ty()), v)[1]
 
 class DLL(ctypes.CDLL):
   _loaded_: dict[str, ctypes.CDLL] = {}

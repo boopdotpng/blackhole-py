@@ -42,6 +42,10 @@ def lower_and_compile(linear:UOp) -> UOp:
     except KeyboardInterrupt:
       if pool is not None: terminate_worker_pool()
       raise
+    except (NotImplementedError, ValueError) as e:
+      # what the compiler refuses names the kernel and the line in it. How it got to a worker is no help
+      if pool is None or DEBUG: raise
+      raise e.with_traceback(None) from None
 
   # swap the compiled PROGRAMs into the calls
   return linear.substitute({c: c.replace(src=(to_program_cache[keys[c]], *c.src[1:])) for c in ar},

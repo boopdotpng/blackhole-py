@@ -1,15 +1,14 @@
 from __future__ import annotations
-from typing import cast, Iterator, Any, Sequence
+from typing import cast, Any, Sequence
 import decimal, struct
 from dataclasses import dataclass, replace, field
-from tinybh.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, to_name
+from tinybh.helpers import colored, DEBUG, GlobalCounters, ansipad, to_tuple, dedup, to_name
 from tinybh.helpers import time_to_str, profiling, ProfilePointEvent, cpu_events, perf_counter_us
 from tinybh.ir.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu
 from tinybh.runtime.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
 from tinybh.dtype import AddrSpace, dtypes, truncate
 from tinybh.compiler.base import TinyELF
 from tinybh.runtime.schedule import to_program
-from tinybh.runtime.compile import compile_linear
 from tinybh.runtime.hcq import unwrap_lane, get_call_arg_uops, get_call_outs_ins, get_call_name, estimate_uop
 
 # **************** Helpers ****************
@@ -235,13 +234,3 @@ def run_linear(linear:UOp, var_vals:dict[str, int]|None=None, input_uops:Sequenc
   ctx = ExecContext(var_vals, tuple(input_uops), update_stats, jit, wait or DEBUG>=2)
   for call in linear.src: track_stats(ctx, call.without_after, perf_counter_us(), pm_exec.rewrite(call.without_after, ctx))
 
-def time_call(call:UOp, var_vals:dict[str, int]|None=None, timeout:int|None=None, clear_l2:bool=False) -> Iterator[float]:
-  ctx = ExecContext(var_vals or {}, update_stats=False, wait=True, timeout=timeout, cache=False)
-  linear = link_linear(compile_linear(UOp(Ops.LINEAR, src=(call,)), beam=0, profile=True))
-  while True:
-    if clear_l2:
-      if hasattr(dev:=Device[call.device], 'invalidate_caches'): dev.invalidate_caches()
-      else:
-        from tinybh.tensor import Tensor
-        with Context(DEBUG=0, BEAM=0, CAPTURING=0, TRACK_MATCH_STATS=0): Tensor.ones(1024, 1024).contiguous().realize(do_update_stats=False)
-    yield max(map(unwrap, pm_exec.rewrite(c:=linear.src[0].without_after, ctx)[c.arg.hcq is not None:]))

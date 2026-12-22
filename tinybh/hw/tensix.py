@@ -123,23 +123,9 @@ class Tensix(Inst):
   @property
   def writes_shared_cfg(self) -> bool: return _SHARED_CFG_TBL[self >> 24]
   @property
-  def writes_cfg(self) -> bool: return _WRITES_CFG_TBL[self >> 24]
-  @property
-  def modifies_rwc(self) -> bool: return _MOD_RWC_TBL[self >> 24]
-  @property
   def stall_block(self) -> Stall: return _STALL_BLOCK_TBL[self >> 24]
   @property
-  def cfg_post_nops(self) -> int: return 2 if (self >> 24) == 0xB0 else 0
-  @property
   def sfpu_subunit(self) -> SfpuSubunit | None: return _SUBUNIT_TBL[self >> 24]
-  @property
-  def sfpu_latency(self) -> int:
-    """SFPU execution/write latency in cycles (BlackholeA0 ISA)."""
-    b = self >> 24
-    if not _IS_SFPU_TBL[b]: return 0
-    if _SUBUNIT_TBL[b] is SfpuSubunit.MAD or b == 0x92: return 2
-    if b == 0x94 and int(getattr(self, "mode", 0)) in (2, 3, 4): return 2
-    return 1
   @property
   def sfpu_post_nop(self) -> bool: return False
   @property
@@ -389,7 +375,6 @@ _UNIT_TBL = tuple(
   Wait.XMOV if op is O.XMOV else Wait(0) for i, op in enumerate(_OP_BY_BYTE))
 _SHARED_CFG_TBL = tuple(op in _SHARED_CFG_OPS for op in _OP_BY_BYTE)
 _WRITES_CFG_TBL = tuple(op in _SHARED_CFG_OPS or op is O.SETC16 for op in _OP_BY_BYTE)
-_MOD_RWC_TBL = tuple(op in (O.SETRWC, O.INCRWC) for op in _OP_BY_BYTE)
 _STALL_BLOCK_TBL = tuple(
   Stall.THREAD if op in (O.STALLWAIT, O.SEMWAIT) else Stall(0) if op is O.NOP else Stall.SFPU if _IS_SFPU_TBL[i] else
   Stall.MATH if op in _MATH_UNIT_OPS or op in (O.SETRWC, O.INCRWC, O.CLEARDVALID) else
@@ -505,29 +490,3 @@ def mop_repeat_words(n:int, body:list[Tensix]|tuple[Tensix, ...], replay_start:i
   cfg9 = mop_cfg_t1(n, 1, int(fixed[-1]), start=int(replay_exec(len(rec), replay_start)))
   return cfg9, replay_record(rec, start=replay_start), [MOP(template=1)]
 
-def sfpmacro_setup(seqs:list[tuple[tuple[int, int, Tensix, int, bool], ...]]|tuple[tuple[tuple[int, int, Tensix, int, bool], ...], ...],
-                   fmt_ld:SfpuFormat, fmt_st:SfpuFormat, use_l16:bool, paired:bool=False) -> list[Tensix]|None:
-  """Encode 1..4 SFPLOADMACRO sequences (up to 4 templates total) into pure Tensix setup words (including target=8 enable), else None.
-  Each stage is `(subunit 0=Simple/1=MAD/2=Round, use_vb, template_insn, latency, is_swap)`."""
-  if len(seqs) > 4 or sum(len(s) for s in seqs) > 4: return None
-  setup: list[Tensix] = []
-  t = 0
-  for m, stages in enumerate(seqs):
-    seq_val, delay = 0, 2 if paired and (m & 1) else 0
-    for idx_s, (su, use_vb, tmpl, lat, is_sw) in enumerate(stages):
-      if is_sw:
-        if t > 2: return None  # LReg[12..14] writable via SFPCONFIG; LReg[15] is read-only LANE_X2
-        setup += [SFPLOADI(lreg=0, mode=LoadImm.FLOATB, imm={9: 0x0000, 10: 0x3F80, 11: 0xBF80}[tmpl.imm]),
-                  SFPCONFIG(imm=0, target=12 + t, mode=0)]
-        tmpl = tmpl.replace(imm=0)
-      setup.append(tmpl.replace(dest=12 + t))
-      seq_val |= ((use_vb << 7) | (0x40 if idx_s == len(stages) - 1 and use_l16 and not is_sw else 0) | (delay << 3) | (4 + t)) << (8 * su)
-      delay, t = delay + lat, t + 1
-    if delay > 4: return None  # keep 3 + store_delay <= 7 cycles (Dst half-lock protection)
-    if not paired or (m & 1): seq_val |= ((0x40 if use_l16 else 0) | (delay << 3) | 3) << 24
-    setup += [SFPLOADI(lreg=0, mode=LoadImm.UPPER, imm=(seq_val >> 16) & 0xFFFF),
-              SFPLOADI(lreg=0, mode=LoadImm.LOWER, imm=seq_val & 0xFFFF), SFPCONFIG(imm=0, target=4 + m, mode=0)]
-  mask = ((1 << len(seqs)) - 1) if fmt_ld == fmt_st else 0
-  mod0 = 0 if fmt_ld == fmt_st else int(fmt_st)
-  setup.append(SFPCONFIG(imm=(mask << 4) | mod0, target=8, mode=1))
-  return setup

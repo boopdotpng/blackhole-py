@@ -6,8 +6,8 @@ buffers in the same place are a second chain: the later one waits for the earlie
 Tensix semaphores between uses of Dst, counters in L1 for the rest. SrcA and SrcB have the hardware's data valid bits. The RISCs that load a
 buffer's scalars do so side by side, not in the chain. And whatever they are for, the FPU's writes to Dst and the unpacker's take turns."""
 from __future__ import annotations
-import itertools, struct
-from collections.abc import Iterable
+import contextlib, itertools, struct
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, cast
 from tinybh.dtype import AddrSpace, dtypes
@@ -15,14 +15,14 @@ from tinybh.helpers import DEBUG, VIZ, prod, round_up
 from tinybh.compiler.linearizer import add_control_flow, linearize
 from tinybh.compiler.base import Estimates
 from tinybh.compiler import rv32
-from tinybh.compiler.rv32 import FENCE, GATE, RV32Renderer, RVOps, fw_call, mem_ld, mem_st, rodata
-from tinybh.compiler import (ADDR, BCAST, BFP, BRISC, ELW, FIRST, L2, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, SFPMACRO, SFPU,
-                                  SHARE, TILEIZE, TRANSPOSE, UNPACK, Role, Seq, dstrows as D, load_lreg)
-from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_sfpu, lreg, lregs_of, written
+from tinybh.compiler.rv32 import FENCE, RV32Renderer, RVOps, fw_call, mem_ld, mem_st, rodata
+from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, FIRST, L2, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, SFPMACRO, SFPU,
+                                  SHARE, TILEIZE, TRANSPOSE, UNPACK, Role, Seq, dstrows as D, faces, load_lreg)
+from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_sfpu, lreg, lregs_of, written as lregs_written
 from tinybh.compiler.tensix import SETTLE, code, config, config_dyn, consumed, dyn, lower_trisc, tx
 from tinybh.hw import cfg, tensix as tt
-from tinybh.hw.program import CTRL_MAX, DATA_BASE, KERNEL_CTRL, L1_END, PROG_READ_PORTS, Image, L1Overflow, kernarg_offsets
-from tinybh.ir.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite, sint, smin, tracing
+from tinybh.hw.program import CTRL_MAX, DATA_BASE, GRID_ROWS, KERNEL_CTRL, L1_END, PROG_READ_PORTS, Image, L1Overflow, kernarg_offsets
+from tinybh.ir.ops import AxisType, exec_alu, GroupOp, Ops, PatternMatcher, Ring, UOp, graph_rewrite, sint, smin, tracing
 from tinybh.ir.uir import render_uir
 
 NAMES = {BRISC: "BRISC", NCRISC: "NCRISC", UNPACK: "TRISC0 unpack", MATH: "TRISC1 math", PACK: "TRISC2 pack"}
@@ -32,6 +32,14 @@ S = tt.Stall
 class Unsupported(NotImplementedError): pass
 def check(cond, msg:str):
   if not cond: raise Unsupported(f"TT: {msg}")
+@contextlib.contextmanager
+def written(line:str|None, name:str=""):
+  """What is refused in here is refused for the statement on that line of the author's, in the kernel of that name"""
+  try: yield
+  except (Unsupported, L1Overflow) as e:
+    if name: raise type(e)(str(e).replace("\n  at ", f"\n  in kernel {name} at ") if "\n  at " in str(e) else f"{e}\n  in kernel {name}") from None
+    if line is None or "\n  at " in str(e): raise
+    raise type(e)(f"{e}\n  at {line}") from None
 
 # ***** views *****
 
@@ -64,7 +72,7 @@ def strides(u:UOp) -> tuple[int, ...]:
   return tuple(out[::-1])
 def runs(u:UOp) -> list[tuple[int, int]]: return merged(u.shape, strides(u))
 def offset(u:UOp) -> UOp:
-  """The offset of a view's first element in its buffer, in RANGEs and SPECIALs, from the start of slot 0"""
+  """The offset of a view's first element in its buffer, in RANGEs and SPECIALs, from the start of a slot"""
   off:UOp|int = 0
   while u.op in VIEWS:
     starts = u.src[1:] if u.op is Ops.INDEX else tuple(m[0] for m in u.marg) if u.op is Ops.SHRINK else ()
@@ -115,18 +123,26 @@ def bound(r:UOp) -> int|UOp:
   if b.dtype is not dtypes.int: b = num(b.cast(dtypes.int))
   if (c:=const(b)) is not None: return c
   if b.vmin < 0 and refs(b): b = num((b < 0).where(0, b))  # what L1 holds is only known then
-  check(b.vmin >= 0, f"loop bound must be non-negative, got {b}")
+  check(b.vmin >= 0, f"loop bound must be non-negative, got {b.render()}")
   return b
+def condition(r:UOp) -> UOp|None:
+  """What a when()'s RANGE depends on, None if r is a loop's"""
+  if r.axis_type is not AxisType.IF: return None
+  b = plain(r.src[0].without_after)
+  while b.op is Ops.CAST: b = b.src[0]
+  return b if b.dtype is dtypes.bool else b.ne(0)
+def evaluate(u:UOp, at:dict[str, int]) -> int:
+  """Integer arithmetic on SPECIALs, on the core where they have these values"""
+  vals = dict[UOp, Any]()
+  for x in u.toposort():
+    vals[x] = x.arg if x.op is Ops.CONST else at[x.arg] if x.op is Ops.SPECIAL else int(vals[x.src[0]]) if x.op is Ops.CAST else \
+      exec_alu(x.op, x.dtype, [vals[s] for s in x.src])
+  return int(vals[u])
 def max_trips(n:int|UOp) -> int: return n if isinstance(n, int) else int(n.vmax)
 def prod_n(ns:Iterable[int|UOp]) -> int|UOp:
   out:int|UOp = 1
   for n in ns: out = out * n if isinstance(out, int) and isinstance(n, int) else num(out * n)
   return out
-def gate_cond(n:int|UOp) -> UOp|None:
-  """If `n` is a 0-or-1 conditional `cond.where(1, 0)`, return `cond` so it emits one branch instead of a loop."""
-  while isinstance(n, UOp) and n.op is Ops.CAST: n = n.src[0]
-  if isinstance(n, UOp) and n.op is Ops.WHERE and const(n.src[1]) == 1 and const(n.src[2]) == 0: return n.src[0]
-  return None
 
 class Affine(dict):
   """sum(coef * term), the constant under None. An address in this form shows what each loop adds to it"""
@@ -162,8 +178,10 @@ class Op:
     self.bufs = self.uses | self.loads
 @dataclass(eq=False)
 class Loop:
+  """n trips of its body, or with a cond, a when()'s, one or none"""
   r: UOp|None
   n: int|UOp
+  cond: UOp|None = None
   body: list = field(default_factory=list)
 def raw_words(o:Op) -> list[tt.Tensix]:
   """What a raw op of a TRISC runs, without the values the RISC ors into some"""
@@ -172,11 +190,15 @@ def raw_words(o:Op) -> list[tt.Tensix]:
   return [*cast(list, ws), *(c for u in statements(o.args) if isinstance(c:=code(u), tt.Tensix))]
 def ops(x) -> list[Op]: return [x] if isinstance(x, Op) else [o for b in x.body for o in ops(b)]
 
+# what these make isn't a value but how another op reads its operand, and which
+ONLY_IN = {TRANSPOSE: "transpose() is how mvmul and elw* read their first operand", BFP: "bfp() is how an unpack reads L1, to Dst or for the FPU",
+           TILEIZE: "tileize() is how an unpack reads L1, to Dst or for the FPU", FIRST: "first() is for DRAM reads and writes, a store's whole value"}
 def operand(a:UOp) -> tuple[UOp, str, bool, bool]:
   """What the unpacker reads for it, as which format (of cfg.DTYPE_FMT), and whether it transposes the faces and tileizes rows"""
   if (t:=a.op is Ops.CALL and isinstance(a.body.arg.code, TRANSPOSE)): a = a.src_without_body[0]
   if a.op is Ops.CALL and isinstance(a.body.arg.code, BFP): return whole(a.src_without_body[0]), f"bfp{a.body.arg.code.bits}", t, False
   if (rows:=a.op is Ops.CALL and isinstance(a.body.arg.code, TILEIZE)): a = a.src_without_body[0]
+  check(a.op is not Ops.CALL, ONLY_IN.get(type(a.body.arg.code), "an operand is a view of L1 or Dst: store this value to one first") if a.op is Ops.CALL else "")
   check(a.dtype in FMT_NAME, f"can't unpack {a.dtype}")
   return a if rows else whole(a), FMT_NAME[a.dtype], t, rows
 def same_tiles(out:UOp, val:UOp) -> tuple[UOp, UOp]:
@@ -185,12 +207,29 @@ def same_tiles(out:UOp, val:UOp) -> tuple[UOp, UOp]:
   v, expands = val, False
   while v.op in (Ops.EXPAND, Ops.RESHAPE) and prod(v.src[0].shape) == prod(v.shape): v, expands = v.src[0], expands or v.op is Ops.EXPAND
   return (out.reshape(v.shape), v) if v is not val and (expands or v.without_after.op is Ops.CALL) else (out, val)
+def fill(out:UOp, v, stored:SFPU=SFPU()) -> Op: return Op("sfpu", stored.thread, (), (base(out),), out, (), stored, UOp.const(v, out.dtype))
+def through_srca(out:UOp, val:UOp) -> list[Op]:
+  """The unpacker makes no 32 bits of Dst of 16 in L1, but SrcA takes them and the FPU moves that to Dst, 4 tiles at a time"""
+  n, of = int(prod(out.shape[:-2])), faces(val)
+  wrap = of.op is Ops.CALL  # block floats or rows, in one piece
+  check(n <= 4 or not wrap, f"{n} faces of block floats or rows go to a 32 bit Dst at once, 4 at most")
+  ret = list[Op]()
+  for i in range(0, n, 4):
+    a, d = (of, out) if n <= 4 else (x.reshape((n, *x.shape[-2:]))[i:min(i+4, n)] for x in (of, out))
+    src = operand(a)
+    ret += [Op("unpack", UNPACK, (base(src[0]),), (), src[0], (0, *src[1:])), Op("srca", MATH, (), (base(out),), d)]
+  return ret
 def lower_store(st:UOp) -> list[Op]:
-  out, val = same_tiles(*st.src)
+  out, val = st.src
+  # an op without a shape of its own has the target's
+  whose = val
+  while whose.op in (Ops.EXPAND, Ops.RESHAPE): whose = whose.src[0]
+  if whose.op is Ops.CALL and whose.shape == () and isinstance(whose.body.arg.code, (SFPU, MVMUL, ELW)): val = whose
+  else: out, val = same_tiles(out, val)
   db, space = base(out), base(out).addrspace
   L1, REG = AddrSpace.LOCAL, AddrSpace.REG
   v = val.without_after if val.op is Ops.AFTER and val.without_after.op is Ops.CALL else val
-  some:tuple[UOp, ...] = ()
+  v, some = faces(v) if space is REG else v, tuple[UOp, ...]()
   if v.op is Ops.CALL and isinstance(v.body.arg.code, FIRST):
     v, some = v.src_without_body[0], v.src_without_body[1:]
     check({space, base(v).addrspace} == {L1, AddrSpace.GLOBAL}, "first is for DRAM reads and writes")
@@ -201,9 +240,10 @@ def lower_store(st:UOp) -> list[Op]:
       acc = args[1:]
       return [Op("pack", PACK, (base(args[0]), *((db,) if acc else ())), (db,), out if c.untileize else whole(out), (whole(args[0]), *acc), c)]
     if isinstance(c, (BFP, TILEIZE)):
-      check((space, base(args[0]).addrspace) == (REG, L1), "an unpack reads L1, to Dst or as an operand of the FPU")
-      check(isinstance(c, TILEIZE) or out.dtype is dtypes.bfloat16 and prod(out.shape) == prod(v.shape),
-            f"{prod(v.shape)} block floats unpack to as many bf16 of Dst, not {out.dtype} {out.shape}")
+      check((space, base(args[0]).addrspace) == (REG, L1), ONLY_IN[type(c)])
+      check(isinstance(c, TILEIZE) or out.dtype in (dtypes.bfloat16, dtypes.float32) and prod(out.shape) == prod(v.shape),
+            f"{prod(v.shape)} block floats unpack to as many floats of Dst, not {out.dtype} {out.shape}")
+      if out.dtype is dtypes.float32 and v.dtype is dtypes.bfloat16: return through_srca(out, v)
       return [Op("todst", UNPACK, (base(args[0]),), (db,), out, (args[0], *operand(v)[1:]))]
     if isinstance(c, SEND):
       check((space, base(args[0]).addrspace) == (L1, L1) and out.shape == args[0].shape and out.dtype is args[0].dtype,
@@ -217,16 +257,21 @@ def lower_store(st:UOp) -> list[Op]:
       for r in refs(*args[c.reads:]):
         check(isinstance(r.body.arg.code, SCALAR) or base(r.src[1]) in {db, *reads}, "a raw block is given the buffers whose addr() it takes")
       return [Op("raw", c.risc, reads, (db,) if db.op is Ops.ALLOC else (), out, args[c.reads:], c)]
-    check(space is REG, "a hardware op writes Dst")
+    check(type(c) not in ONLY_IN, ONLY_IN.get(type(c), ""))
+    check(space is REG, "a hardware op writes Dst: store it to a dst(), then pack that")
     if isinstance(c, SFPU):
       expr = v.body.src[0].src[0] if v.body.src[0].op is Ops.EXPAND else v.body.src[0]
+      check(dtypes.is_float(expr.dtype) == dtypes.is_float(out.dtype), f"an sfpu() of {expr.dtype} doesn't go to {out.dtype} Dst: cast() or bitcast() it")
       return [Op("sfpu", c.thread, tuple(base(a) for a in args if a.shape != ()), (db,), out, args, c, expr)]
     if isinstance(c, SFPMACRO): return [Op("sfpu", c.thread, tuple(map(base, args)), (db,), out, args, c)]
     if isinstance(c, BCAST): return [Op("fill", UNPACK, (), (), out, (1, args[0].dtype)), Op("bcast", MATH, (base(args[0]),), (db,), out, args, c)]
     check(isinstance(c, (MVMUL, ELW)), f"no lowering for {c}")
+    if len(args) == 2:
+      check(not adds(c), "mvmul and elwmul add to what Dst holds: give them that buffer as acc, in tinybh.dsl with d += mvmul(a, b)")
+      args = (*args, out)
     check(base(args[2]) is db, "the FPU works in place: store into the Dst buffer it was given")
     unpacks = list[Op]()
-    reads = (db,) if isinstance(c, MVMUL) or c.acc or c.op is Ops.MUL else ()
+    reads = (db,) if adds(c) else ()
     for i,(a,fmt,t,rows) in enumerate(map(operand, args[:2])):
       in_dst = base(a).addrspace is REG
       check(in_dst or base(a).addrspace is L1, "the FPU's operands come from L1 or Dst")
@@ -239,11 +284,13 @@ def lower_store(st:UOp) -> list[Op]:
     return [*unpacks, Op("mvmul" if isinstance(c, MVMUL) else "elw", MATH, reads, (db,), out, args, c)]
   while v.op in (Ops.EXPAND, Ops.RESHAPE, Ops.CAST) and v.src[0].addrspace in (None, AddrSpace.ALU): v = v.src[0]
   if v.op is Ops.CONST:
-    check(space is REG and v.arg == 0, "only 0 can be stored directly")
-    return [Op("zero", MATH, (), (db,), out)]
+    check(space is REG, "a constant is stored to Dst: pack that to have it in L1")
+    # marks the rows as zero, which is all the FPU and the packer need. check_dst makes it a fill() if the SFPU reads them
+    return [Op("zero", MATH, (), (db,), out)] if v.arg == 0 else [fill(out, v.arg)]
   check(v.addrspace is not None and base(v).op in (Ops.PARAM, Ops.ALLOC), f"no lowering for a STORE of {v.op}, use a NATIVE")
   sb, move = base(v), (space, base(v).addrspace)
   if move == (L1, REG): return [Op("pack", PACK, (sb,), (db,), whole(out), (whole(v),), PACKER())]
+  if move == (REG, L1) and out.dtype is dtypes.float32 and v.dtype is dtypes.bfloat16: return through_srca(out, v)
   check(nbytes(out) == nbytes(v) or move == (REG, L1), f"can't move {v.dtype} {v.shape} to {out.dtype} {out.shape}")
   if move == (REG, L1): return [Op("todst", UNPACK, (sb,), (db,), whole(out), (v, *operand(v)[1:]))]
   check(out.dtype is v.dtype, f"a DRAM transfer can't convert {v.dtype} to {out.dtype}")
@@ -251,18 +298,17 @@ def lower_store(st:UOp) -> list[Op]:
   if move == (AddrSpace.GLOBAL, L1): return [Op("write", NCRISC, (sb,), (), out, (v, *some))]
   raise Unsupported(f"TT: no data path {move[1]} -> {move[0]}")
 
-def statements(us:Iterable[UOp]) -> list[UOp]:
-  """A raw block's, with its own loops as their RANGE, what's in them and their END"""
-  return [y for u in us for y in ([u.src[1], *statements(u.src[0].src), u.replace(src=(UOp(Ops.NOOP), *u.src[1:]))]
-                                  if u.op in (Ops.END, Ops.BACKEDGE) else [u])]
-def build(ordered:list[UOp], stores:dict[Op,UOp]) -> Loop:
+def statements(args:tuple[UOp, ...]) -> tuple[UOp, ...]:
+  """A raw block's, if they aren't fixed words: the LINEAR after the buffers it reads"""
+  return args[-1].src if args and args[-1].op is Ops.LINEAR else ()
+def build(ordered:list[UOp], stores:dict[Op,UOp], lines:dict[UOp, str]) -> Loop:
   root = Loop(None, 1)
   stack, loaded, around = [root], list[tuple[UOp, ...]]([()]), list[UOp]()
-  own = {x for u in ordered if u.op is Ops.CALL and isinstance(c:=u.body.arg.code, RAW) for x in statements(u.src_without_body[c.reads:])}
+  own = {x for u in ordered if u.op is Ops.LINEAR for x in u.src}
   for u in ordered:
-    if u in own or u.op is Ops.END and u.src[0].op is Ops.NOOP: continue
+    if u in own: continue
     if u.op is Ops.RANGE:
-      stack.append(Loop(counter(u), bound(u)))
+      stack.append(Loop(counter(u), bound(u), condition(u)))
       around.append(u)
       loaded.append((*loaded[-1], *(s for s in refs(u.src[0]) if isinstance(s.body.arg.code, SCALAR))))
       stack[-2].body.append(stack[-1])
@@ -270,11 +316,13 @@ def build(ordered:list[UOp], stores:dict[Op,UOp]) -> Loop:
       loaded.pop()
       around.pop()
       done = stack.pop()
-      check(done.body or gate_cond(done.n) is None,
+      check(done.body or done.cond is None,
             "empty when() block: attach .after(g) to the op(s) inside it or pass the STORE to when(cond, store)")
     elif u.op is Ops.STORE:
-      check(all(r in u.ranges for r in around), "an op that isn't in a loop was put there: tie one of the two to the other with .after()")
-      for o in lower_store(u):
+      with written(lines.get(u)):
+        check(all(r in u.ranges for r in around), "an op that isn't in a loop was put there: tie one of the two to the other with .after()")
+        lowered = lower_store(u)
+      for o in lowered:
         mine = [s for s in refs(o.out, *(a for a in o.args if isinstance(a, UOp))) if isinstance(s.body.arg.code, SCALAR)]
         # numbers the RISC works out, as opposed to views and what the unpacker does with them
         nums = [isinstance(a, UOp) and o.kind != "raw" and a.shape == () and a.addrspace in (None, AddrSpace.ALU) for a in o.args]
@@ -286,18 +334,25 @@ def build(ordered:list[UOp], stores:dict[Op,UOp]) -> Loop:
 class Buf:
   """Where a buffer is: the L1 address or Dst row of its slot 0, and the loops around its epoch, outermost first"""
   u: UOp
-  shape: tuple[int, ...]
   path: tuple[Loop, ...]
   at: int = -1
   phys: frozenset[int] = frozenset()
   @property
-  def depth(self) -> int: return self.shape[0]
+  def ring(self) -> Ring: return self.u.arg.ring
+  @property
+  def shape(self) -> tuple[int, ...]: return self.ring.shape
+  @property
+  def depth(self) -> int: return self.ring.depth
   @property
   def l1(self) -> bool: return self.u.addrspace is AddrSpace.LOCAL
   @property
-  def size(self) -> int: return self.u.max_numel() * self.u.dtype.itemsize
+  def slot_size(self) -> int: return self.u.max_numel() * self.u.dtype.itemsize
   @property
-  def name(self) -> str: return f"{'L1' if self.l1 else 'Dst'} buffer {self.u.arg.slot} ({self.u.dtype.name} {self.shape})"
+  def size(self) -> int: return self.depth * self.slot_size
+  @property
+  def name(self) -> str:
+    where = self.u.arg.name or f"{self.u.arg.slot}"
+    return f"{'L1' if self.l1 else 'Dst'} buffer {where} ({self.u.dtype.name} {self.shape}{f' x {self.depth}' if self.depth > 1 else ''})"
   def overlaps(self, o:Buf) -> bool:
     if self.l1 != o.l1: return False
     return self.at < o.at + o.size and o.at < self.at + self.size if self.l1 else bool(self.all_phys & o.all_phys)
@@ -310,6 +365,15 @@ def around(root:Loop, *bufs:UOp) -> tuple[Loop, ...]:
   while len(c:=[x for x in path[-1].body if any(want & o.bufs for o in ops(x))]) == 1 and isinstance(c[0], Loop): path.append(c[0])
   return tuple(path)
 def items(l:Loop, b:UOp) -> list[int]: return [i for i,x in enumerate(l.body) if any(b in o.bufs for o in ops(x))]
+def may_skip(x:Loop|Op) -> bool: return isinstance(x, Loop) and (x.n if isinstance(x.n, int) else x.n.vmin) < 1
+def passed_in(l:Loop, b:UOp) -> list[Loop]:
+  """The loops in the items of l in which b goes from one RISC to another, though l is the innermost around all its uses"""
+  return [y for x in l.body if isinstance(x, Loop) and len({o.risc for o in ops(x) if b in o.uses}) > 1 for y in (x, *passed_in(x, b))]
+def interleaved(root:Loop, x:UOp, y:UOp) -> bool:
+  """Whether one of two buffers is used again after the other was"""
+  l = around(root, x, y)[-1]
+  ix, iy = items(l, x), items(l, y)
+  return not (max(ix) < min(iy) or max(iy) < min(ix))
 
 # ***** sync *****
 
@@ -327,10 +391,40 @@ class Edge:
   sem: bool = False
   ring: Buf|None = None
 
+@dataclass(frozen=True)
+class Use:
+  """An item of a loop, or a run of them, as whoever needs the same thing before or after sees it: the RISCs that have it first and last, each with
+  the item where it does. whose: the first and the last buffer in it. through: it may not run, and then nobody in it passes on what came before"""
+  first: tuple[tuple[int, int], ...]
+  last: tuple[tuple[int, int], ...]
+  whose: tuple[Any, Any] = (None, None)
+  through: bool = False
+def pass_on(uses:list[Use], again:bool) -> Iterator[tuple[int, int, int, int, bool]]:
+  """The hand-overs from each use to the next, and past one that may not run to those after it: who posts after which item, who waits before which,
+  and whether that is in the next iteration, of a loop that has one"""
+  for n,a in enumerate(uses):
+    for m,z in enumerate(uses[n+1:] + (uses[:n+1] if again else [])):
+      if a.whose[1] is None or a.whose[1] is not z.whose[0]:
+        yield from ((p, c, at_p, at_c, n+1+m >= len(uses)) for p,at_p in a.last for c,at_c in z.first if p != c)
+      if not z.through: break
+
 def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf, Buf], bool]) -> list[Edge]:
   ret:list[Edge] = []
   for u,b in bufs.items():
-    loop, chain = b.path[-1], list[list[int]]()
+    loop = b.path[-1]
+    def chain(l:Loop, path:tuple[Loop, ...], lag:int) -> tuple[int, int]:
+      """Hands b on along its uses in l, and in the loops in there. Returns the RISCs that have it first and last"""
+      uses = list[Use]()
+      for i,x in enumerate(l.body):
+        if not (riscs:=list(dict.fromkeys(o.risc for o in ops(x) if u in o.uses))): continue
+        # one RISC waits before the loop it uses b in and posts after it, whether that runs or not
+        first, last = (riscs[0], riscs[0]) if len(riscs) == 1 else chain(cast(Loop, x), (*path, cast(Loop, x)), 1)
+        uses.append(Use(((first, i),), ((last, i),), through=first != last and may_skip(x)))
+      # in the loops further in b keeps its slot, so there the first waits for the last of the iteration before
+      again = max_trips(l.n) > 1 if l is not loop else prod(max_trips(x.n) for x in b.path) > b.depth
+      ret.extend(Edge(b.name, p, c, at_p, at_c, path, lag if nxt else 0, not b.l1, b) for p,c,at_p,at_c,nxt in pass_on(uses, again))
+      return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else (-1, -1)
+    chain(loop, b.path, b.depth)
     # by item the RISC that writes, by RISC the items where it uses the buffer, and where it loads scalars from it
     writes, used, loads = dict[int, int](), dict[int, list[int]](), dict[int, list[int]]()
     for i,x in enumerate(loop.body):
@@ -338,15 +432,9 @@ def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf,
       writes.update((i, o.risc) for o in ops(x) if u in o.writes)
       for r in riscs: used.setdefault(r, []).append(i)
       for r in sorted({o.risc for o in ops(x) if u in o.loads}): loads.setdefault(r, []).append(i)
-      check(len(riscs) < 2 and not (i in writes and any(i in at for at in loads.values())),
-            f"{b.name} passes between RISCs in an inner loop and is also used outside it: use a second buffer there, at the same place "
-                            "if it holds the same data")
-      for r in riscs:
-        if chain and chain[-1][0] == r: chain[-1][2] = i
-        else: chain.append([r, i, i])
-    for (p,_,last),(c,first,_) in zip(chain, chain[1:]): ret.append(Edge(b.name, p, c, last, first, b.path, 0, not b.l1, b))
-    if len(chain) > 1 and chain[0][0] != chain[-1][0] and prod(max_trips(l.n) for l in b.path) > b.depth:
-      ret.append(Edge(b.name, chain[-1][0], chain[0][0], chain[-1][2], chain[0][1], b.path, b.depth, not b.l1, b))
+      check(not (i in writes and any(i in at for at in loads.values())),
+            f"{b.name} is written and its scalars are loaded in an inner loop, and it's also used outside that: use a second buffer there, at the "
+            "same place if it holds the same data")
     # RISCs that load scalars do so at the same time: each waits for the write, and the next write for each. No edge where the chain has one
     for r,at in sorted(loads.items()):
       check(not writes or min(at) > min(writes), f"a scalar of {b.name} is loaded before it's written")
@@ -358,15 +446,33 @@ def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf,
         if writes[to] == r or any(mine[-1] <= i and (nxt is None or i < nxt) for i in used.get(r, ())): continue
         if nxt is not None or prod(max_trips(l.n) for l in b.path) > b.depth:
           ret.append(Edge(b.name, r, writes[to], mine[-1], to, b.path, 0 if nxt is not None else b.depth, False, b))
-  # buffers in the same place: all of the earlier one's use, then the later one's
+  # buffers in the same place: all of the earlier one's use, then the later one's. Those in Dst may also take turns, see check_dst
   seen:list[tuple[Buf, Buf]] = []
   bs = sorted(bufs.values(), key=lambda b: min(i for i,o in enumerate(ops(root)) if b.u in o.bufs))
   for j,y in enumerate(bs):
     for x in reversed(bs[:j]):
       if not x.overlaps(y) or any(a is x and any(c is z and d is y for c,d in seen) for a,z in seen): continue
       path = around(root, x.u, y.u)
-      ix, iy = items(path[-1], x.u), items(path[-1], y.u)
-      check(max(ix) < min(iy), f"{x.name} and {y.name} overlap and are in use at the same time")
+      if interleaved(root, x.u, y.u):
+        slots = [min(b.depth, prod(max_trips(l.n) for l in b.path)) for b in (x, y)]  # that are ever used
+        check(not x.l1 and (slots == [1, 1] or x.path == y.path and x.depth == y.depth),
+              f"{x.name} and {y.name} overlap and are in use at the same time" + ("" if x.l1 else ": to take turns both need a depth of 1"))
+        def turns(l:Loop, path:tuple[Loop, ...], x:Buf=x, y:Buf=y) -> Use:
+          """Hands the place on wherever its user changes in l, and in the loops in there. Returns l as a use of it"""
+          uses = list[Use]()
+          for i,z in enumerate(l.body):
+            if not (mine:=[(b.u, o.risc) for o in ops(z) for b in (x, y) if b.u in o.uses]): continue
+            if len({b for b,_ in mine}) > 1 and isinstance(z, Loop):
+              inner = turns(z, (*path, z))
+              use = Use(((inner.first[0][0], i),), ((inner.last[0][0], i),), inner.whose, may_skip(z))
+            else: use = Use(((mine[0][1], i),), ((mine[-1][1], i),), (mine[0][0], mine[-1][0]))
+            uses.append(use)
+          lag = x.depth if x.path == y.path == path else 1
+          ret.extend(Edge(f"{x.name} / {y.name}", p, c, at_p, at_c, path, lag if nxt else 0, True)
+                     for p,c,at_p,at_c,nxt in pass_on(uses, prod(max_trips(q.n) for q in (path if lag > 1 else path[-1:])) > lag))
+          return Use(uses[0].first, uses[-1].last, (uses[0].whose[0], uses[-1].whose[1]))
+        turns(path[-1], path)
+        continue
       seen.append((x, y))
       def ends(b:Buf, last:bool) -> list[tuple[int, int]]:
         """The RISCs at that end of the buffer's chain, and those that load scalars there, each with its item"""
@@ -389,23 +495,20 @@ def write_port(root:Loop, es:list[Edge]) -> list[Edge]:
   other whichever rows or half they are for (Dst.md)"""
   ret:list[Edge] = []
   def user(o:Op) -> int|None:
-    fpu = o.kind in ("mvmul", "elw", "zero", "bcast") or o.kind == "raw" and o.risc == MATH and any(
+    fpu = o.kind in ("mvmul", "elw", "zero", "bcast", "srca") or o.kind == "raw" and o.risc == MATH and any(
       isinstance(w, tt.Tensix) and w.unit & tt.Wait.MATH for w in (*map(tt.decode, o.code.words), *map(code, statements(o.args))))
     to_dst = o.kind == "todst" or o.kind == "raw" and o.risc == UNPACK and any(w.addrspace is AddrSpace.REG for w in o.writes)
     return MATH if fpu else UNPACK if to_dst else None
   def go(l:Loop, path:tuple[Loop, ...]) -> tuple[int, int]|None:
     """The first and the last to use it in l"""
-    use = [(i, go(x, (*path, x)) if isinstance(x, Loop) else None if (r:=user(x)) is None else (r, r)) for i,x in enumerate(l.body)]
-    seq = [(i, *u, isinstance(x:=l.body[i], Loop) and (x.n if isinstance(x.n, int) else int(x.n.vmin)) < 1) for i,u in use if u is not None]
-    def order(a, z, lag:int=0):
-      e = Edge("Dst's write port", a[2], z[1], a[0], z[0], path, lag, True)
-      if e.p != e.c and not any(implied(e, o) for o in (*es, *ret)): ret.append(e)
-    for n,a in enumerate(seq):
-      # to the next, and past a loop that may not run, which its first and last user hand it over in
-      for m,z in enumerate(seq[n+1:] + (seq[:n+1] if max_trips(l.n) > 1 else [])):
-        order(a, z, int(n+1+m >= len(seq)))
-        if not (z[3] and z[1] != z[2]): break
-    return (seq[0][1], seq[-1][2]) if seq else None
+    uses = list[Use]()
+    for i,x in enumerate(l.body):
+      if (u:=go(x, (*path, x)) if isinstance(x, Loop) else None if (r:=user(x)) is None else (r, r)) is not None:
+        uses.append(Use(((u[0], i),), ((u[1], i),), through=u[0] != u[1] and may_skip(x)))
+    for p,c,at_p,at_c,nxt in pass_on(uses, max_trips(l.n) > 1):
+      e = Edge("Dst's write port", p, c, at_p, at_c, path, int(nxt), True)
+      if not any(implied(e, o) for o in (*es, *ret)): ret.append(e)
+    return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else None
   go(root, (root,))
   return ret
 def semaphores(root:Loop, es:list[Edge]) -> list[list[Edge]]:
@@ -453,31 +556,37 @@ def semaphores(root:Loop, es:list[Edge]) -> list[list[Edge]]:
 
 # ***** instructions *****
 
-FRESH = itertools.count(1 << 20)  # ids of the loops made here, apart from the author's
-
 FMT_NAME = {dtypes.float32: "float", dtypes.bfloat16: "bfloat16", dtypes.float16: "half", dtypes.fp8e4m3: "fp8e4m3", dtypes.int32: "int"}
-def gate(cond:UOp, body:list[UOp]) -> list[UOp]:
-  if (c:=const(cond)) is not None: return body if c else []
-  r = UOp(Ops.RANGE, src=(cond.cast(dtypes.int),), arg=(*UOp.range(1, next(FRESH)).arg, GATE))
-  return [r, *body, UOp(Ops.NOOP).end(r)]
-def loop(n:int|UOp, body:Callable[[UOp], list[UOp]]) -> list[UOp]:
-  if isinstance(n, int) and n <= 0: return []
-  r = UOp.range(n, next(FRESH), dtype=dtypes.int)
-  return [r, *body(r), UOp(Ops.NOOP).end(r)]
+class Loops:
+  """Makes the loops of a program that its author didn't write, numbered apart from theirs"""
+  def __init__(self): self.ids = itertools.count(1 << 20)
+  def gate(self, cond:UOp, body:list[UOp]) -> list[UOp]:
+    if (c:=const(cond)) is not None: return body if c else []
+    r = UOp.range(cond.cast(dtypes.int), next(self.ids), AxisType.IF, dtype=dtypes.int)
+    return [r, *body, UOp(Ops.NOOP).end(r)]
+  def loop(self, n:int|UOp, body:Callable[[UOp], list[UOp]]) -> list[UOp]:
+    if isinstance(n, int) and n <= 0: return []
+    r = UOp.range(n, next(self.ids), dtype=dtypes.int)
+    return [r, *body(r), UOp(Ops.NOOP).end(r)]
 def ptr(slot:int) -> UOp: return UOp.ins(RVOps.ADDI, (rv32.S0, UOp.cconst(slot, dtypes.int32)), dtypes.uint32)
 
-class Lower:
+class Lower(Loops):
   def __init__(self, sink:UOp, params:tuple[UOp, ...]):
+    super().__init__()
     self.cores_uop = next(u.src[0] for u in sink.src if u.op is Ops.SPECIAL and u.arg == "cores")
     self.cores = int(self.cores_uop.vmax)
     self.ordered, self.stores = linearize(add_control_flow(sink)), dict[Op,UOp]()
-    self.root, self.kernargs = build(self.ordered, self.stores), kernarg_offsets(params)
+    stores = [u for u in self.ordered if u.op is Ops.STORE]
+    lines = dict(zip(stores, sink.arg.lines)) if len(stores) == len(sink.arg.lines) else {}
+    self.root, self.kernargs = build(self.ordered, self.stores, lines), kernarg_offsets(params)
+    self.lines = {o:lines.get(u) for o,u in self.stores.items()}
     self.bufs:dict[UOp, Buf] = {}
-    shapes = {b:u.shape for u in sink.toposort() if u.op is Ops.RESHAPE and (b:=u.src[0].without_after).op is Ops.ALLOC}
     for o in ops(self.root):
       for u in (*o.reads, *o.writes, *(base(x.src[1]) for x in o.scalars)):
-        if u not in self.bufs: self.bufs[u] = Buf(u, tuple(map(int, shapes[u])), around(self.root, u))
+        if u not in self.bufs: self.bufs[u] = Buf(u, around(self.root, u))
     self.place_dst()
+    while more:=self.check_dst():
+      for o in more: o.__dict__.update(fill(o.out, 0).__dict__)
     self.place_l1()
     self.path:dict[Op, tuple[Loop, ...]] = {}
     self.counts, self.lds = dict[Loop, int](), dict[UOp, UOp]()
@@ -494,22 +603,30 @@ class Lower:
     self.check_loads()
     # each RISC counts their iterations in a word of its own, 32 bytes a loop
     self.counts = {l:KERNEL_CTRL + 32*i for i,l in enumerate(l for l in varying if any(l in path for path in
-                   (*(b.path for b in self.bufs.values()), *(self.path[o] for o in self.path if isinstance(o.code, (SHARE, SEND))))))}
+                   (*(b.path for b in self.bufs.values()), *(passed_in(b.path[-1], b.u) for b in self.bufs.values() if b.l1),
+                    *(self.path[o] for o in self.path if isinstance(o.code, (SHARE, SEND))))))}
     self.es = edges(self.root, self.bufs, self.apart)
     self.es += write_port(self.root, self.es)
-    self.check_dst()
     self.check_lregs()
+    self.check_groups()
     # L1 counters 16 B apart, then a line that stays 0, each multicast's count of what landed and its credits, and the argument of a FW_STREAM
     # for BRISC and NCRISC
     groups = semaphores(self.root, [e for e in self.es if e.sem])
     self.es = [e for e in self.es if not e.sem or any(e in g for g in groups)]
+    # there are 8 semaphores. The rarest of more hand-overs take a counter in L1, for which the RISCs wait themselves, if they can tell its epoch
+    def often(g:list[Edge]) -> int: return sum(prod(max_trips(l.n) for l in e.path) for e in g)
+    able = sorted((g for g in groups if not any(l in varying and l not in self.counts for e in g for l in e.path)), key=often)
+    for g in able[:max(0, len(groups) - 8)]:
+      groups.remove(g)
+      self.es = [replace(e, sem=False) if e in g else e for e in self.es]
     check(len(groups) <= 8, f"{sum(map(len, groups))} Dst hand-overs in {len(groups)} different orders, the hardware has 8 semaphores")
     self.sem = {e:i for i,g in enumerate(groups) for e in g}
     self.ctr, at = dict[Edge, int](), KERNEL_CTRL + 32*len(self.counts)
     for i,e in enumerate(self.es):
       if e.sem: continue
       # one counter for all that wait for the same thing
-      same = next((o for o in self.es[:i] if e.ring is not None and o.ring is e.ring and o.p == e.p and o.at_p == e.at_p and o in self.ctr), None)
+      same = next((o for o in self.es[:i] if e.ring is not None and o.ring is e.ring and (o.p, o.at_p, o.path[-1]) == (e.p, e.at_p, e.path[-1])
+                   and o in self.ctr), None)
       if same is not None: self.ctr[e] = self.ctr[same]
       else: self.ctr[e], at = at, at + 16
     self.zero = at
@@ -520,12 +637,12 @@ class Lower:
       if isinstance(o.code, SHARE) and self.path[o] == self.bufs[o.writes[0]].path and sum(o.writes[0] in x.writes for x in ops(self.root)) == 1:
         self.posts_itself.add(o)
       if isinstance(o.code, SHARE): self.credits[o], at = at, at + 16*(1 + int(o.args[1].vmax))
-    self.lines = dict[Op, int]()  # each send's credits
+    self.sent = dict[Op, int]()  # each send's credits
     for o in ops(self.root):
       if o.kind != "send": continue
       check(self.path[o] == self.bufs[o.writes[0]].path and sum(o.writes[0] in x.writes for x in ops(self.root)) == 1,
             f"what another core sends to {self.bufs[o.writes[0]].name} fills a whole slot of it, which nothing else writes")
-      self.lines[o], at = at, at + 16
+      self.sent[o], at = at, at + 16
     self.stream_args = round_up(at, 64)
     self.ctrl = self.stream_args + 128 - KERNEL_CTRL
     check(self.ctrl <= CTRL_MAX, "too many L1 hand-overs")
@@ -538,36 +655,40 @@ class Lower:
         b, w = self.bufs[base(s.src[1])], next((w for w in reversed(prog[:i]) if base(s.src[1]) in w.writes), None)
         if s not in after: after[s] = s.toposort()
         if w is not None: check(self.stores[w] in after[s], f"a scalar of {b.name} is used after it has been overwritten")
-        else: check(self.pin(b) is not None and any(b.overlaps(x) for x in self.bufs.values() if x is not b),
+        else: check(b.ring.at is not None and any(b.overlaps(x) for x in self.bufs.values() if x is not b),
                     f"nothing wrote {b.name}, whose scalar is used")
 
   # ***** placement *****
 
-  def pin(self, b:Buf) -> int|None: return int(b.u.arg.name[2:]) if b.u.arg.name else None
   def place_dst(self):
     for b in self.bufs.values():
       if b.l1: continue
-      at, dt = cast(int, self.pin(b)), b.u.dtype
-      n, rows, limit = int(prod(b.shape[1:-2])), b.shape[-2], 2*D.tiles_per_half(dt)//b.depth
-      check(dt in D.FORMATS, f"Dst doesn't hold {dt}")
-      check(b.depth in (1, 2), "Dst has two halves: a depth of 1 or 2")
+      at, dt = cast(int, b.ring.at), b.u.dtype
+      check(dt in D.FORMATS, f"Dst doesn't hold {dt}: {b.name}")
+      check(b.depth in (1, 2), f"Dst has two halves: a depth of 1 or 2, not {b.name}")
+      n, rows, limit = int(prod(b.shape[:-2])), b.shape[-2], 2*D.tiles_per_half(dt)//b.depth
       check(rows <= 16 and at + n <= limit, f"{b.name} in slots {at} to {at+n-1}, {limit} fit at depth {b.depth}")
       b.at, b.phys = 16*at, D.physical(at, n, rows, dt)
-  def check_dst(self):
-    """What each op reads was written, in that format, by the op before it"""
+  def check_dst(self) -> set[Op]:
+    """What each op reads was written, in that format, by the op before it. Returns the stores of 0 whose rows an SFPU op reads: ZEROACC only marks
+    them, which that doesn't see"""
     def fail(msg): raise Unsupported(f"TT: {msg}")
-    st = D.State(fail)
+    st, unseen = D.State(fail), set[Op]()
     def visit(o:Op):
       for u,view in [(u, next((a for a in (o.out, *o.args) if isinstance(a, UOp) and a.op in VIEWS and base(a) is u),
                               u)) for u in o.reads if u in self.bufs]:
         if (b:=self.bufs[u]).l1: continue
-        st.read(b.phys, view.dtype, f"{o.kind} of {b.name}", zero_ok=o.kind != "sfpu", bitcast=view.dtype is not u.dtype)
+        marked, by = st.read(b.phys, view.dtype, f"{o.kind} of {b.name}", bitcast=view.dtype is not u.dtype)
+        # what lies there may be read as another buffer, but not where the two take turns: then it's one that was overwritten
+        for w in by - {u}: check(not interleaved(self.root, u, w), f"{o.kind} of {b.name} reads what {self.bufs[w].name} has overwritten")
+        if o.kind == "sfpu": unseen.update(marked)
       for u in o.writes:
-        if not self.bufs[u].l1: st.write(self.bufs[u].phys, None if o.kind == "zero" else u.dtype)
+        if not self.bufs[u].l1: st.write(self.bufs[u].phys, o if o.kind == "zero" else u.dtype, u)
     def walk(l:Loop):
       for x in l.body:
-        if isinstance(x, Op): visit(x)
-        elif (cond:=gate_cond(x.n)) is not None:
+        if isinstance(x, Op):
+          with written(self.lines[x]): visit(x)
+        elif (cond:=x.cond) is not None and const(cond) is None:
           before = dict(st.rows)
           st.assume(cond)
           walk(x)
@@ -586,6 +707,25 @@ class Lower:
           st.rows = end
           if not isinstance(x.n, int) and x.n.vmin < 1: st.join(before)
     walk(self.root)
+    return unseen
+
+  def check_groups(self):
+    """A multicast waits for all of its rectangle, so every core of that has to be in the launch"""
+    if (cores:=const(self.cores_uop)) is None: return
+    for o in ops(self.root):
+      if not isinstance(o.code, SHARE): continue
+      n, _, _, coord, rect = o.args[1:]
+      if any(u.op not in GroupOp.ALU and u.op not in (Ops.CONST, Ops.CAST, Ops.SPECIAL) for u in UOp.sink(n, coord, rect).toposort() if u.op is not Ops.SINK):
+        continue  # groups that change from one time to the next
+      groups = dict[tuple[int, int], list[int]]()  # by leader and rectangle: how many cores there should be, and are
+      for c in range(cores):
+        at = {"core_id": c, "core_x": c // GRID_ROWS, "core_y": c % GRID_ROWS}
+        want, *key = (evaluate(x, at) for x in (n, coord, rect))
+        groups.setdefault(tuple(key), [want, 0])[1] += 1
+      for want,got in groups.values():
+        with written(self.lines[o]):
+          check(got >= want, f"share() to groups of {want} cores, but only {got} of one are among the {cores} this runs on: it would wait for the rest "
+                             "for ever. mcast_rows(n) makes groups of the first n cores")
 
   def check_lregs(self):
     """What an lreg() reads is what raw words left there, with no other SFPU op since that writes that LReg"""
@@ -597,24 +737,28 @@ class Lower:
       for x in l.body:
         if isinstance(x, Loop):
           # twice, for what the end of an iteration leaves to the next
-          for _ in range(1 if gate_cond(x.n) is not None or x.n == 1 else 2): walk(x)
+          before = set(last)
+          for _ in range(1 if x.cond is not None or x.n == 1 else 2): walk(x)
+          if may_skip(x):  # what is only filled in there may not be
+            for r in set(last) - before: del last[r]
         elif x in sf:
-          for r in sorted(lregs_of(x.expr)) if x.expr is not None else ():
-            if 8 <= r <= 11 or r == 15: continue
-            check(r in last, f"an sfpu() reads LReg {r}, which nothing wrote: fill it with raw_tensix on the same thread")
-            check(last[r].kind == "raw", f"an sfpu() reads LReg {r}, but the {last[r].kind} op into {self.bufs[last[r].writes[0]].name} used it "
-                                         "since your raw words: fill it again, or name another")
-          if x.kind == "raw": ws, lane = raw_words(x), None
-          else:
-            load, sf_, tail = self.sfpu_words(x)
-            ws, lane = [*load, *sf_.setup, *sf_.body, *tail], sf_.lane
-          for r in written(ws) | ({lane} if lane is not None else set()): last[r] = x
+          with written(self.lines[x]):
+            for r in sorted(lregs_of(x.expr)) if x.expr is not None else ():
+              if 8 <= r <= 11 or r == 15: continue
+              check(r in last, f"an sfpu() reads LReg {r}, which nothing wrote: fill it with raw_tensix on the same thread")
+              check(last[r].kind == "raw", f"an sfpu() reads LReg {r}, but the {last[r].kind} op into {self.bufs[last[r].writes[0]].name} used it "
+                                           "since your raw words: fill it again, or name another")
+            if x.kind == "raw": ws, lane = raw_words(x), None
+            else:
+              load, sf_, tail = self.sfpu_words(x)
+              ws, lane = [*load, *sf_.setup, *sf_.body, *tail], sf_.lane
+          for r in lregs_written(ws) | ({lane} if lane is not None else set()): last[r] = x
     walk(self.root)
 
   def place_l1(self):
     bs = [b for b in self.bufs.values() if b.l1]
     for b in bs:
-      if (at:=self.pin(b)) is not None:
+      if (at:=b.ring.at) is not None:
         check(at % 64 == 0 and DATA_BASE <= at and at + b.size <= L1_END,
               f"{b.name} at {at:#x}: L1 for buffers is {DATA_BASE:#x} to {L1_END:#x}, by 64")
         b.at = at
@@ -653,8 +797,8 @@ class Lower:
     """The iterations of the path's loops so far, as one number"""
     n = UOp.const(0, dtypes.int)
     for l in path[1:]:
-      if l in self.counts: n = plus(self.count(l), 0 if gate_cond(l.n) is not None else l.r)
-      elif gate_cond(l.n) is None: n = plus(mul(n, l.n), l.r)
+      if l in self.counts: n = plus(self.count(l), 0 if l.cond is not None else l.r)
+      elif l.cond is None: n = plus(mul(n, l.n), l.r)
     return n
   def count(self, l:Loop) -> UOp:
     """The iterations of a loop in all the times it ran before, as this RISC counts them"""
@@ -664,7 +808,7 @@ class Lower:
     if not self.has_refs or not (rs:=refs(*(a for u in us for a in u.src_without_body))): return us
     for r in reversed(rs):
       buf, off = r.src[1:]
-      at = plus((Affine.of(off, buf.dtype.itemsize) + Affine.of(self.slot(self.bufs[buf]), self.bufs[buf].size // self.bufs[buf].depth) +
+      at = plus((Affine.of(off, buf.dtype.itemsize) + Affine.of(self.slot(self.bufs[buf]), self.bufs[buf].slot_size) +
                  {None: self.bufs[buf].at}).uop, 0).substitute(self.lds)
       self.lds[r] = mem_ld(at, dt=r.dtype) if isinstance(r.body.arg.code, SCALAR) else at.cast(dtypes.int32)
     return list(UOp(Ops.LINEAR, src=tuple(us)).substitute(self.lds).src)
@@ -676,7 +820,7 @@ class Lower:
   def l1_addr(self, u:UOp) -> Affine:
     """From the start of the buffer"""
     b = self.bufs[base(u)]
-    return Affine.of(offset(u), u.dtype.itemsize) + Affine.of(self.slot(b), b.size // b.depth)
+    return Affine.of(offset(u), u.dtype.itemsize) + Affine.of(self.slot(b), b.slot_size)
   def addr(self, u:UOp) -> UOp: return (self.l1_addr(u) + {None: self.bufs[base(u)].at}).uop
   def apart(self, path:tuple[Loop, ...], *bufs:Buf) -> bool:
     """Whether each iteration of the path's last loop has its own stretch of L1 for all it does with bufs"""
@@ -713,7 +857,7 @@ class Lower:
     target = plus(self.epoch(e.path), 1 - e.lag)
     # The library publishes a finished transfer's post only while it runs: a bare poll here could wait on what this RISC itself holds back
     if e.c in (BRISC, NCRISC): return [fw_call(cfg.FW_WAIT, self.ctr[e], target)]
-    r = UOp.range(UOp(Ops.NOOP), next(FRESH), dtype=dtypes.void)
+    r = UOp.range(UOp(Ops.NOOP), next(self.ids), dtype=dtypes.void)
     return [r, FENCE, UOp(Ops.NOOP).backedge(r, mem_ld(self.ctr[e], dt=dtypes.int32) < target), FENCE]
   def post(self, es:list[Edge], risc:int) -> list[UOp]:
     # the stalls before these are stage B's: it knows what may still be running
@@ -781,13 +925,13 @@ class Lower:
     pre += [config(*cfgs), *zw, *tx(tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=n-1))]
     word = tx(tt.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(not to_dst), last=1))
     # Z steps over the pieces on both sides, and the FPU gets the bank with the last
-    word = [*loop(pieces-1, lambda _: tx(tt.UNPACR(unpacker=unit, steps=0x11, per_ctx=1, last=1))), *word]
+    word = [*self.loop(pieces-1, lambda _: tx(tt.UNPACR(unpacker=unit, steps=0x11, per_ctx=1, last=1))), *word]
     if by_row:
       # in L1 Y is a tile's place in the row and Z the row, in Src or Dst Y is the row and Z the tile
       def row(last:bool) -> tt.Tensix: return tt.UNPACR(unpacker=unit, steps=0x41, per_ctx=1, set_dvalid=int(last and not to_dst), last=1)
       word = [w for t in range(tiles) for w in (*(tx(tt.SETADCXY(counters=adc, mask=8), tt.SETADCZW(counters=adc, mask=1),
                 tt.SETADC(counters=adc, channel=0, dim=1, value=t), tt.SETADC(counters=adc, channel=1, dim=2, value=t)) if t else []),
-                *loop(rows-1, lambda _: tx(row(False))), *tx(row(t == tiles-1)))]
+                *self.loop(rows-1, lambda _: tx(row(False))), *tx(row(t == tiles-1)))]
     return (pre, word) if step else ([], pre + word)
 
   def math_config(self, op:Op) -> list[UOp]:
@@ -821,7 +965,7 @@ class Lower:
   def phases(self, body:list, phases:int, last:tt.Tensix) -> list[UOp]:
     """The fidelity phases are the outer loop: the same rows again right away would stall (Dst.md)"""
     if len(body)*phases <= tt.REPLAY_LEN + 1: return tx(*(body*phases)[:-1], last)
-    return [*loop(phases-1, lambda _: tx(*body)), *tx(*body[:-1], last)]
+    return [*self.loop(phases-1, lambda _: tx(*body)), *tx(*body[:-1], last)]
   def elw(self, op:Op) -> list[UOp]:
     c, (n, r, _), row = op.code, op.out.shape[-3:] if len(op.out.shape) > 2 else (1, *op.out.shape), self.row(op.out)
     check(r == 16 and len(op.out.shape) <= 3 and n <= 4, f"an elementwise op takes 1 to 4 whole tiles, not {op.out.shape}")
@@ -850,11 +994,16 @@ class Lower:
     span = span or len(at)
     check(span in (1, 2, len(at)//n, len(at)), f"an SFPU op's span is 1, 2, {len(at)//n} (a tile) or 0 (all), not {span}")
     return at[::span], at[:span]
-  def sfpu_words(self, op:Op) -> tuple[list[tt.Tensix], Compiled, list[tt.Tensix]]:
-    """The words that load its scalars (their values are operands of the UOps in sfpu), its expression, a tail"""
+  def repeated(self, op:Op) -> set[int]:
+    """The operands of an SFPU op that are one tile, read for each of the result's"""
+    if op.expr is None or prod(op.out.shape[:-2]) == 1 or len(self.sfpu_runs(op)[0]) == 1: return set()
+    return {i for i,a in enumerate(op.args) if a.shape != () and prod(a.shape[:-2]) == 1}
+  def sfpu_words(self, op:Op, tile:int=0) -> tuple[list[tt.Tensix], Compiled, list[tt.Tensix]]:
+    """The words that load its scalars (their values are operands of the UOps in sfpu), its expression, a tail. tile: of the result, which only
+    makes a difference to where its repeated() operands are from there"""
     xs, out, (runs, stores) = [a for a in op.args if a.shape != ()], self.row(op.out), self.sfpu_runs(op)
     to = self.bufs[base(op.out)]
-    check(all(D.wide(a.dtype) == D.wide(op.out.dtype) and (b:=self.bufs[base(a)]).depth == to.depth and (to.depth == 1 or b.path == to.path)
+    check(all(D.wide(a.dtype) == D.wide(op.out.dtype) and (b:=self.bufs[base(a)]).depth == to.depth and self.slot(b) is self.slot(to)
               for a in xs), "an SFPU op's operands are in the half of its result, of one width")
     if op.expr is None:
       check([self.row(a) for a in xs] == [out], "a macro works in place")
@@ -863,13 +1012,15 @@ class Lower:
       return [], Compiled(setup, body), tail
     regs = self.scalar_lregs(op)
     expr = op.expr.substitute({UOp.param(i, a.dtype, (), addrspace=AddrSpace.ALU):lreg(n, a.dtype) for i,(a,n) in regs.items()})
-    try: sf = compile_sfpu(expr, [-1 if i in regs else self.row(a) for i,a in enumerate(op.args)],
+    again = self.repeated(op)
+    try: sf = compile_sfpu(expr, [-1 if i in regs else (self.row(a) - 16*tile*(i in again)) & 1023 for i,a in enumerate(op.args)],
                            [SFPU_FMT[a.dtype] for a in op.args], [out + d for d in stores], SFPU_FMT[op.out.dtype])
     except SFPUError as e: raise Unsupported(f"TT: {e}") from e
     check(sf.lane is None or len(stores) == 1, "lane() is one place, and this op's results go to more: read lreg(15)")
     for i,by in sf.loads:
       check(op.args[i].shape == op.out.shape and not by or
-            all((d+by)//16 < prod(op.args[i].shape[:-2]) and (d+by) % 16 // 4 * 4 < op.args[i].shape[-2] for d in runs),
+            all((e:=d % 16 if i in again else d)//16 + by//16 < prod(op.args[i].shape[:-2]) and (e+by) % 16 // 4 * 4 < op.args[i].shape[-2] and
+                (e % 16 + by % 16 < 16) for d in runs),
             f"an SFPU op reads operand {i}, {op.args[i].shape}, past its end: it has the result's shape, {op.out.shape}, or is read at() places")
     return [w for a,n in regs.values() for u in load_lreg(n, a) if isinstance(w:=code(u), tt.Tensix)], sf, []
   def scalar_lregs(self, op:Op) -> dict[int, tuple[UOp, int]]:
@@ -891,17 +1042,29 @@ class Lower:
       if op.expr is not None: graph_rewrite(op.expr, PatternMatcher([]), name=f"{NAMES[op.risc]} SFPU expression")
       stage = "allocate SFPU LRegs" if op.expr is not None else "expand SFPMACRO"
       graph_rewrite(UOp(Ops.LINEAR, src=tuple(tx(*setup, *body, *tail))), PatternMatcher([]), name=f"{NAMES[op.risc]} {stage}")
-    if r > 4 and len(runs) > 1:
+    if self.repeated(op):
+      # each tile has words of its own, as the operand that stays is elsewhere from there
+      check(lane is None, "lane() in an sfpu() that repeats an operand of one tile: give it as many as the result")
+      per = len(runs)//n
+      bodies = [self.sfpu_words(op, t)[1].body for t in range(n)]
+      if per == 1: stream = tx(*(w.replace(addr=(w.addr + 16*t) & 1023) if isinstance(w, tt.SfpuMem) else w for t,b in enumerate(bodies) for w in b))
+      else:
+        stream = [config(*cfg.addr_mod_sets(7, dst_incr=runs[1]))]
+        for b in bodies:
+          b[-1] = cast(tt.SfpuMem, b[-1]).replace(addr_mod=7)
+          stream += self.loop(per, lambda _, b=b: tx(*b)) + (tx(tt.INCRWC(dst=16 - per*runs[1])) if per*runs[1] < 16 else [])
+        stream += tx(tt.SETRWC(mask=4))
+    elif r > 4 and len(runs) > 1:
       # each run's addresses are the last one's + by, except from one tile of 8 rows to the next
       by, whole = runs[1], r == 16 or n == 1 or runs[1] == 16
       body[-1] = cast(tt.SfpuMem, body[-1]).replace(addr_mod=7)
-      if lane is None and whole: stream = loop(len(runs), lambda _: tx(*body))
+      if lane is None and whole: stream = self.loop(len(runs), lambda _: tx(*body))
       else:
         # the column halves of 4 rows are 1 apart in lane(), the next 4 rows 64 on
-        vecs = loop(len(runs)//n, lambda _: tx(*body)) if lane is None else [
-          *tx(tt.SFPMOV(src=tt.LReg.LANE_X2, dest=lane)), *loop(r//4, lambda _: tx(*body, step(lane, 1), *body, step(lane, 63)))]
+        vecs = self.loop(len(runs)//n, lambda _: tx(*body)) if lane is None else [
+          *tx(tt.SFPMOV(src=tt.LReg.LANE_X2, dest=lane)), *self.loop(r//4, lambda _: tx(*body, step(lane, 1), *body, step(lane, 63)))]
         vecs += [] if whole else tx(tt.INCRWC(dst=8))
-        stream = loop(n, lambda _: vecs) if n > 1 else vecs
+        stream = self.loop(n, lambda _: vecs) if n > 1 else vecs
       stream = [config(*cfg.addr_mod_sets(7, dst_incr=by)), *stream, *tx(tt.SETRWC(mask=4))]
     else:
       def at(d:int) -> list[tt.Tensix]:
@@ -915,6 +1078,11 @@ class Lower:
     unit, dt = op.args
     up, f = cfg.UNPACK[unit], cfg.DTYPE_FMT[FMT_NAME[dt]]
     return [config(up.in_fmt(f.l1_fmt), up.out_fmt(f.src_fmt)), *tx(tt.UNPACR_NOP(unpacker=unit, set_dvalid=1, stall_own_bank=1, mode=1))]
+  def from_srca(self, op:Op) -> list[UOp]:
+    """What unpack gave SrcA, bf16 or block floats, to the rows of a 32 bit Dst"""
+    n, r, row = int(prod(op.out.shape[:-2])), int(op.out.shape[-2]), self.row(op.out)
+    moves = [tt.MOVA2D(src=16*t + i, rows=2, dst=row + 16*t + i) for t in range(n) for i in range(0, r, 8)]
+    return [self.bank(op.out), config(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0)), *tx(*moves, tt.SETRWC(release=1))]
   def bcast(self, op:Op) -> list[UOp]:
     x, out, kind, wide, B, M, T = op.args[0], op.out, op.code.kind, D.wide(op.out.dtype), tt.Broadcast, cfg.MATH, cfg.THREAD
     (nx, rx), (n, r) = ((int(prod(a.shape[:-2])), int(a.shape[-2])) for a in (x, out))
@@ -987,14 +1155,14 @@ class Lower:
       if not strided:
         return [*out_, *(w for y in range(r) for w in (*(tx(tt.SETADC(counters=A, channel=0, dim=1, value=y),
                   tt.SETADC(counters=A, channel=0, dim=2, value=row//16 % 4)) if y else []),
-                *loop(n-1, lambda _: tx(tt.PACR(rows=1, addr_mod=3))), *tx(tt.PACR(rows=1, addr_mod=2, last=int(pitch > 0 or y == r-1)))))]
+                *self.loop(n-1, lambda _: tx(tt.PACR(rows=1, addr_mod=3))), *tx(tt.PACR(rows=1, addr_mod=2, last=int(pitch > 0 or y == r-1)))))]
       line, few = [tt.PACR(strided=1, addr_mod=3, rows=15)]*((n-1)//4), (1 << (n-1) % 4 + 1) - 1
-      return [*out_, *loop(r-1, lambda _: tx(*line, tt.PACR(strided=1, addr_mod=2, rows=few, last=int(pitch > 0)))),
+      return [*out_, *self.loop(r-1, lambda _: tx(*line, tt.PACR(strided=1, addr_mod=2, rows=few, last=int(pitch > 0)))),
               *tx(*line, tt.PACR(strided=1, addr_mod=1, rows=few, last=1))]
     if strided: return [*out_, *tx(tt.PACR(strided=1, addr_mod=1, last=1, rows=(1 << n) - 1))]
-    if r == 16: return [*out_, *loop(4*n-1, lambda _: tx(tt.PACR(rows=15))), *tx(tt.PACR(rows=15, addr_mod=1, last=1))]
+    if r == 16: return [*out_, *self.loop(4*n-1, lambda _: tx(tt.PACR(rows=15))), *tx(tt.PACR(rows=15, addr_mod=1, last=1))]
     tile, few = [tt.PACR(rows=15)]*(r//4 - 1), (1 << min(r, 4)) - 1
-    return [*out_, *(loop(n-1, lambda _: tx(*tile, tt.PACR(rows=few, addr_mod=2))) if gaps else []),
+    return [*out_, *(self.loop(n-1, lambda _: tx(*tile, tt.PACR(rows=few, addr_mod=2))) if gaps else []),
             *tx(*tile, tt.PACR(rows=few, addr_mod=1, last=1))]
 
   def raw(self, op:Op) -> list[UOp]:
@@ -1009,7 +1177,7 @@ class Lower:
   def trisc_op(self, op:Op, l:Loop) -> tuple[list[UOp], list[UOp]]:
     if op.kind in ("unpack", "todst"): return self.unpack(op, l)
     return [], {"zero": self.zero_dst, "mvmul": self.mvmul, "elw": self.elw, "sfpu": self.sfpu, "pack": self.pack, "raw": self.raw,
-                "fill": self.fill, "bcast": self.bcast}[op.kind](op)
+                "fill": self.fill, "bcast": self.bcast, "srca": self.from_srca}[op.kind](op)
 
   # ***** BRISC and NCRISC *****
 
@@ -1040,19 +1208,19 @@ class Lower:
     # a part of a slot: landed() waits for all of them before the slot is handed over
     if post is None: done = (self.credits[op], target)
     wait_all = fw_call(cfg.FW_WAIT, UOp.const(line - (1 << 31), dtypes.int), target, num(cores + lead*65536))
-    return [*pre, *gate(num(me.ne(lead)), [fw_call(cfg.FW_BCAST, plus(mul(me, 16), line), 0, coord, 0, 0)]),
-            *gate(num(me.eq(lead)), [wait_all, fw_call(FW_SHARE, p, off, at, n, *done, rect)])]
+    return [*pre, *self.gate(num(me.ne(lead)), [fw_call(cfg.FW_BCAST, plus(mul(me, 16), line), 0, coord, 0, 0)]),
+            *self.gate(num(me.eq(lead)), [wait_all, fw_call(FW_SHARE, p, off, at, n, *done, rect)])]
 
   def send(self, op:Op, posts:list[Edge]) -> list[UOp]:
     """Each core tells the one that sends to it that its slot is free, then waits for the same from the one it sends to. The data brings with it
     the post of the slot's counter there: only a core that gets nothing posts that itself"""
-    (src, to, frm), line, noc1 = op.args, self.lines[op], 1 << 24
+    (src, to, frm), line, noc1 = op.args, self.sent[op], 1 << 24
     there, here = [e for e in posts if e.ring is self.bufs[op.writes[0]]], [e for e in posts if e.ring is not self.bufs[op.writes[0]]]
     flag, done = ((0, 0) if e is None else (self.ctr[e], plus(self.epoch(e.path), 1)) for e in (next(iter(there), None), next(iter(here), None)))
-    return [*gate(num(frm.ne(0)), [fw_call(cfg.FW_BCAST, line, 0, plus(frm, noc1), 0, 0)]),
-            *gate(num(to.ne(0)), [fw_call(cfg.FW_WAIT, line, plus(self.epoch(self.path[op]), 1)),
+    return [*self.gate(num(frm.ne(0)), [fw_call(cfg.FW_BCAST, line, 0, plus(frm, noc1), 0, 0)]),
+            *self.gate(num(to.ne(0)), [fw_call(cfg.FW_WAIT, line, plus(self.epoch(self.path[op]), 1)),
                                   fw_call(cfg.FW_SEND, to, self.addr(op.out), self.addr(src), nbytes(src), *flag, *done)]),
-            *gate(num(to.eq(0)), self.post(here[:1], NCRISC)), *self.post(here[1:], NCRISC), *gate(num(frm.eq(0)), self.post(there, NCRISC))]
+            *self.gate(num(to.eq(0)), self.post(here[:1], NCRISC)), *self.post(here[1:], NCRISC), *self.gate(num(frm.eq(0)), self.post(there, NCRISC))]
 
   def landed(self, x:Loop|Op, path:tuple[Loop, ...]) -> list[UOp]:
     """A peer sees a multicast only by its flag: before what x read is handed over, wait for those that don't post it themselves"""
@@ -1067,7 +1235,7 @@ class Lower:
     src, out = op.args[0], op.out
     local, dram = (out, src) if op.kind == "read" else (src, out)
     b, off = self.bufs[base(local)], Affine.of(offset(dram), dram.dtype.itemsize)
-    inner, outer = nest, [l for l in b.path[1:len(b.path)-len(nest)] if gate_cond(l.n) is None or l in self.counts]
+    inner, outer = nest, [l for l in b.path[1:len(b.path)-len(nest)] if l.cond is None or l in self.counts]
     if b.path[-len(nest):] != nest or nbytes(local)*b.depth != b.size or len(op.args) > 1 and op.code is None: return None
     if len(runs(dram)) > 1 or len(runs(local)) > 1: return None
     counters = {l.r for l in inner}
@@ -1078,7 +1246,8 @@ class Lower:
     if step < 0 or any(off.get(l.r, 0) != step * prod(cast(int, x.n) for x in loops[i+1:]) for i,l in enumerate(loops)): return None
     first = mul(self.epoch(b.path[:len(b.path)-len(nest)]), total)
     if outer and (not isinstance(total, int) or total % b.depth): return None
-    if op.kind == "write" and wait is None: return None
+    # with nobody to free the slots it would wait for room for ever
+    if wait is None and (op.kind == "write" or max_trips(total) > b.depth): return None
     shared = isinstance(op.code, SHARE)
     if shared and (outer or post is None): return None
     args = self.stream_args + 64*(op.kind == "write")
@@ -1088,10 +1257,10 @@ class Lower:
       return [*(mem_st(args + 4*i, v) for i,v in enumerate(vals)), FENCE, fw_call(FW_STREAM, args)]
     if not shared: return call()
     cores, me, lead, coord, rect = op.args[1:]
-    peer = loop(num(total - b.depth) if isinstance(total, UOp) else total - b.depth,
+    peer = self.loop(num(total - b.depth) if isinstance(total, UOp) else total - b.depth,
                 lambda i: [fw_call(cfg.FW_WAIT, self.ctr[cast(Edge, wait)], i+1),
                            fw_call(cfg.FW_BCAST, plus(mul(me, 16), self.credits[op] + 16), 0, coord, 0, 0)])
-    return [*gate(num(me.eq(lead)), call(rect, self.credits[op] + 16, cores, lead)), *gate(num(me.ne(lead)), peer)]
+    return [*self.gate(num(me.eq(lead)), call(rect, self.credits[op] + 16, cores, lead)), *self.gate(num(me.ne(lead)), peer)]
 
   # ***** streams *****
 
@@ -1108,7 +1277,7 @@ class Lower:
         if isinstance(x, Loop):
           for e in waits: out += self.wait(e)
           nest, y = list[Loop](), cast("Loop|Op", x)
-          while isinstance(y, Loop) and gate_cond(y.n) is None and len(b:=[z for z in y.body if any(o.risc == t for o in ops(z))]) == 1:
+          while isinstance(y, Loop) and y.cond is None and len(b:=[z for z in y.body if any(o.risc == t for o in ops(z))]) == 1:
             nest, y = [*nest, y], b[0]
           if nest and t >= BRISC and isinstance(y, Op) and y.kind in ("read", "write"):
             on = [e for e in self.es if any(e.path[-1] is n for n in nest)]
@@ -1125,7 +1294,7 @@ class Lower:
           r = cast(UOp, x.r)
           none = {q:r.const_like(0) for q in (r, *self.resolve([r]))}
           if isinstance(x.n, int) and x.n == 0: pass
-          elif (gc:=gate_cond(x.n)) is not None: out += gate(gc, [u.substitute(none) for u in b_])
+          elif x.cond is not None and not isinstance(x.n, int): out += self.gate(x.cond, [u.substitute(none) for u in b_])
           elif isinstance(x.n, int) and x.n == 1: out += [u.substitute(none) for u in b_]
           else: out += [r, *b_, UOp(Ops.NOOP).end(r)]
           if x in self.counts: out += [mem_st(self.counts[x] + 4*t, plus(self.count(x), x.n)), FENCE]
@@ -1140,7 +1309,7 @@ class Lower:
           p_ = next((e for e in posts if e.ring is own), None) if x not in self.credits or x in self.posts_itself else None
           for e in waits:
             if e is not w: out += self.wait(e)
-          out += self.dma(x, w, p_)
+          with written(self.lines[x]): out += self.dma(x, w, p_)
           posts = [e for e in posts if p_ is None or self.ctr[e] != self.ctr[p_]]
         else:
           for e in waits: out += self.wait(e)
@@ -1149,7 +1318,7 @@ class Lower:
             out += [SETTLE] if t < BRISC else [fw_call(cfg.FW_WAIT, 0, 0), FENCE]
           if t >= BRISC: out += self.raw(x)
           else:
-            p, b_ = self.trisc_op(x, l)
+            with written(self.lines[x]): p, b_ = self.trisc_op(x, l)
             pre += p
             out += b_
         if t == BRISC and posts: out += self.landed(x, path)
@@ -1163,7 +1332,7 @@ class Lower:
     start = tx(*(tt.SEMINIT(max=15, init=g[0].lag * min(sum(o.path[-1] is e.path[-1] for o in g) for e in g), sems=1 << s)
                  for s,g in back.items()))
     work = [*start, *pre, *out, *([fw_call(cfg.FW_WAIT, 0, 0)] if t >= BRISC else [])]
-    if const(self.cores_uop) is None: work = gate(num(UOp.special(self.cores, "core_id").cast(dtypes.int) < self.cores_uop), work)
+    if const(self.cores_uop) is None: work = self.gate(num(UOp.special(self.cores, "core_id").cast(dtypes.int) < self.cores_uop), work)
     return work
 
   def estimates(self) -> Estimates:
@@ -1278,6 +1447,12 @@ class TTStreamsInfo:
   sems:tuple[tuple[int, str], ...]
   def __str__(self): return f"{self.name}  {len(self.buffers)} buffers  {len(self.counters)} counters  {len(self.sems)} semaphores"
   def ctrl_name(self, addr:int) -> str|None: return dict(self.counters).get(addr)
+def unordered(l:Loop, stores:dict[Op, UOp]) -> list[tuple[Op, Op]]:
+  """The neighbours whose order was the linearizer's to choose"""
+  sides = [(ops(x), x) for x in l.body if ops(x)]
+  return [*((a[-1], b[0]) for (a,_),(b,_) in zip(sides, sides[1:]) if stores[a[-1]] is not stores[b[0]] and
+            not {stores[o] for o in a} & set(UOp.sink(*(stores[o] for o in b)).toposort())),
+          *(p for x in l.body if isinstance(x, Loop) for p in unordered(x, stores))]
 def handoff(e:Edge) -> str: return f"{NAMES[e.p]} -> {NAMES[e.c]}  {e.name}" + (f"  lag {e.lag}" if e.lag else "")
 def streams_info(k:Lower, sink:UOp, estimates:Estimates) -> TTStreamsInfo:
   params = {p.arg.slot:p for p in sink.toposort() if p.op is Ops.PARAM and p.arg.slot in k.kernargs}
@@ -1290,8 +1465,8 @@ MAX_UOPS = 2000
 def compile_kernel(sink:UOp) -> bytes: return assemble(sink)[0]
 
 def assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
-  global FRESH
-  FRESH = itertools.count(1 << 20)
+  with written(None, sink.arg.name): return _assemble(sink)
+def _assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
   if VIZ: graph_rewrite(sink, PatternMatcher([]), name="kernel UOps")
   params = tuple(sorted((u for u in sink.toposort() if u.op is Ops.PARAM and u.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)),
                         key=lambda p: p.arg.slot))
@@ -1302,7 +1477,7 @@ def assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
     img.active, img.flags = cores, l2.flags
     if l2.ctrl: img.bss = (KERNEL_CTRL, KERNEL_CTRL + l2.ctrl)
     roles = {u.arg.risc: (list(u.src), u.arg.replay) for u in sink.src if u.op is Ops.LINEAR and isinstance(u.arg, Role)}
-    streams = {t: (gate(num(UOp.special(cores, "core_id").cast(dtypes.int) < cores_uop), s) if const(cores_uop) is None and s else s)
+    streams = {t: (Loops().gate(num(UOp.special(cores, "core_id").cast(dtypes.int) < cores_uop), s) if const(cores_uop) is None and s else s)
                for t in range(5) for s in (roles.get(t, ([], 0))[0],)}
     if DEBUG >= 4: print(render_uir(sink))
     image = _assemble_streams(streams, {t: roles.get(t, ([], 0))[1] for t in range(5)}, img, kernarg_offsets(params))
@@ -1321,6 +1496,9 @@ def assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
   if DEBUG >= 3:
     print("\n".join([f"TT: {sink.arg.name} on {k.cores} cores", *(f"  {hex(b.at) if b.l1 else f'row {b.at}':>8}  {b.name}" for b in k.bufs.values()),
       *(f"  {NAMES[e.p]} -> {NAMES[e.c]}  {'semaphore' if e.sem else 'counter'}{f', lag {e.lag}' if e.lag else ''}: {e.name}" for e in k.es)]))
+  if DEBUG >= 3:
+    for a,b in unordered(k.root, k.stores): print(f"TT: nothing says that the {a.kind} into {a.out.shape} is before the {b.kind} into {b.out.shape}: "
+                                                  "tie them with .after() if it matters, or write the kernel in tinybh.dsl, which runs as written")
   if DEBUG >= 4: print(render_uir(sink))
   reserved = {t:max([0, *(o.code.replay for o in ops(k.root) if o.risc == t and isinstance(o.code, RAW))]) for t in range(5)}
   image = _assemble_streams({t: k.risc(t) for t in range(5)}, reserved, img, k.kernargs)

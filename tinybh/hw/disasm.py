@@ -61,8 +61,6 @@ def _cfg_index() -> dict[tuple[cfg.Space, int], list[cfg.Field]]:
   for v in list(vars(cfg).values()): walk(v)
   return {k: sorted(v, key=lambda f: f.shift) for k, v in out.items()}
 CFG_FIELDS = _cfg_index()
-_L1_ADDR_WORDS = {w for (sp, w), fs in CFG_FIELDS.items()
-                  if sp is cfg.Space.CONFIG and any("base_addr" in f.name or "l1_dest_addr" in f.name for f in fs)}
 
 def _imm(v:int) -> str: return str(v) if -10 < v < 10 else hex(v)
 

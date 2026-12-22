@@ -1,13 +1,14 @@
 # flake8: noqa: E702
 from __future__ import annotations
 import struct
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Target, round_up
 from tinybh.compiler.isa import ISARenderer, LinearContext, rdef, regs, vdef, vreg
 from tinybh.ir import FastEnum, Ops, auto
-from tinybh.ir.ops import PatternMatcher, UOp, UPat, graph_rewrite
+from tinybh.ir.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
 
 # ---- RV32IM bit encoders (pure ints, usable standalone e.g. boot jumps in ops_tt.py) ----
 
@@ -39,7 +40,8 @@ S2, S3, S4, S5, S6, S7, S8, S9, S10, S11 = GPR[18:28]
 T3, T4, T5, T6 = GPR[28:32]
 SAVED = (S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11)
 CALL_SAFE = (T1, T2, T3, T4, T5, T6, *SAVED)
-ALLOC_GPR = (T1, T2, T3, T4, T5, T6, A0, A1, A2, A3, A4, A5, A6, A7, *SAVED)
+ARGS = (A0, A1, A2, A3, A4, A5, A6, A7)
+ALLOC_GPR = (T1, T2, T3, T4, T5, T6, *ARGS, *SAVED)
 _PHYS = frozenset(GPR)
 _RA, _SP, _GP, _TP, _T0, _S0 = (r.arg.slot for r in (RA, SP, GP, TP, T0, S0))
 
@@ -85,8 +87,7 @@ def _is_imm(u:UOp) -> bool: return _unwrap(u).op is Ops.CONST
 def _imm_val(u:UOp) -> int: return int(_unwrap(u).arg)
 def _label(x:UOp) -> UOp: return UOp.ins(RVOps.LABEL, (x,), dtypes.void)
 def _code(u:UOp): return u.body.arg.code if u.op is Ops.CALL and u.body.op is Ops.NATIVE else None
-GATE = "if"
-def is_gate(r:UOp) -> bool: return r.op is Ops.RANGE and isinstance(r.arg, tuple) and GATE in r.arg
+def is_gate(r:UOp) -> bool: return r.op is Ops.RANGE and r.axis_type is AxisType.IF
 def _li_words(rd:int, val:int) -> list[int]:
   s = _s32(val)
   if _fits12(s): return [_i(0x13, 0, rd, 0, s)]
@@ -227,10 +228,8 @@ def _alloc_vregs(ctx:LinearContext, x:UOp):
 
 def _lower_range(ctx:LinearContext, x:UOp):
   if is_gate(x):
-    ra, pa = _in_reg(ctx, x.src[0])
-    rb, pb = _in_reg(ctx, x.src[1] if len(x.src) > 1 else ZERO)
-    br = next((v for v in x.arg if isinstance(v, RVOps)), RVOps.BEQ)
-    return x, pa + pb + [x, UOp.ins(br, (_label(x), ra, rb), dtypes.void)]
+    cond, pre = _in_reg(ctx, x.src[0])
+    return x, pre + [x, UOp.ins(RVOps.BEQ, (_label(x), cond, ZERO), dtypes.void)]
   if x.dtype is dtypes.void: return x, [x, _label(x)]
   dt, (bound, pre) = _dt(x), _in_reg(ctx, x.src[0])
   idx = UOp.ins(RVOps.ADDI, (ZERO, _cc(0)), dt, vreg(next(ctx.vregs), dt, ctx.ren.alloc_gpr))  # type: ignore[attr-defined]
@@ -275,6 +274,13 @@ class RV32Renderer(ISARenderer):
   def __init__(self, target=Target("RV32")): super().__init__(target)
   def regbuf_reg(self, x:UOp) -> UOp: return x if x in _PHYS else vreg(x.arg.slot, x.dtype, self.alloc_gpr)
 
+  def choices_in(self, choices:dict[UOp, tuple[UOp, ...]], live:dict[UOp, list[int]], uops:list[UOp]) -> dict[UOp, tuple[UOp, ...]]:
+    """a0 to a7 hold no value from where a firmware call's arguments are put in place until it returns"""
+    calls = [(i - len(u.src_without_body) + 1, i) for i,u in enumerate(uops) if _code(u) is RVOps.CALL]
+    starts, args = [a for a,_ in calls], set(ARGS)
+    def across(v:UOp) -> bool: return (k:=bisect_right(starts, live[v][-1])) > 0 and calls[k-1][1] >= live[v][0]
+    return {v:tuple(r for r in rs if r not in args) if len(rs) > 1 and across(v) else rs for v,rs in choices.items()} if calls else choices
+
   def spill(self, spill_slot:int, x:UOp) -> UOp:
     if _code(x) is RVOps.LI or isinstance(_code(x), Rodata): return UOp.ins(RVOps.MOV, (x,), x.dtype, *regs(x, self))
     return UOp.ins(RVOps.SW, (SP, x, _cc(spill_slot)), dtypes.void)
@@ -289,33 +295,36 @@ class RV32Renderer(ISARenderer):
     emitted: set[UOp] = set()
     # equal loads are one UOp, but memory changes: a load, and what is computed from it, runs again for each statement that uses it
     fixed, once = {*ctx["special"].values()}, set[UOp]()
+    def varies(u:UOp) -> bool:
+      """A load of what isn't the same all the time, as kernargs and the core's place are"""
+      if _code(u) not in _LD_TBL: return False
+      at, off = u.src_without_body
+      return at is not S0 and not (at is ZERO and _imm_val(off) in fixed)
     def emit_expr(u:UOp) -> bool:
       """Whether u depends on a load"""
       if u in once: return True
       if u in emitted or u.op in (Ops.CONST, Ops.RANGE, Ops.PARAM, Ops.BUFFER, Ops.NOOP): return False
       if u.op is Ops.AFTER: return emit_expr(u.src[0])
-      loads = [emit_expr(s) for s in (u.src_without_body if u.op is Ops.CALL else u.src)]
-      if _code(u) in _LD_TBL:
-        at, off = u.src_without_body
-        loads.append(at is not S0 and not (at is ZERO and _imm_val(off) in fixed))  # kernargs and the core's place don't change
-      loaded = any(loads)
+      loaded = any([*(emit_expr(s) for s in (u.src_without_body if u.op is Ops.CALL else u.src)), varies(u)])
       (once if loaded else emitted).add(u); out.append(u)
       return loaded
     sel = graph_rewrite(UOp(Ops.LINEAR, src=tuple(stream)), _ISEL, ctx=ctx, bottom_up=True, name=ctx.get("name", "RV32 instruction selection")).src
     def args(u:UOp) -> tuple[UOp, ...]: return u.src_without_body if u.op is Ops.CALL else () if u.op in (Ops.END, Ops.RANGE) else u.src
-    def after_gate(i:int) -> list[UOp]:
-      """What a gate's body computes that is used after it too: a core that skips the body still needs it"""
+    def may_skip(r:UOp) -> bool: return r.dtype is not dtypes.void and not (_is_imm(r.src[0]) and _imm_val(r.src[0]) > 0)
+    def after_skip(i:int) -> list[UOp]:
+      """What the body of a gate, or of a loop that may run 0 times, computes that is used after it too: who skips the body still needs it"""
       end = next(j for j in range(i, len(sel)) if sel[j].op is Ops.END and sel[j].src[1] is sel[i])
       later = {x for u in sel[end+1:] for s in (*args(u),
                                                 *(u.src[2:] if u.op is Ops.END else u.src if u.op is Ops.RANGE else ())) for x in s.toposort()}
       inside = {u for u in sel[i:end] if u.op is Ops.RANGE}
-      return [x for u in sel[i+1:end] for s in args(u) for x in s.toposort() if x in later and _code(x) is not None and not inside & set(x.ranges)]
+      return [x for u in sel[i+1:end] for s in args(u) for x in s.toposort() if x in later and _code(x) is not None and not inside & set(x.ranges)
+              and not any(varies(l) for l in x.toposort())]
     for i,u in enumerate(sel):
       once.clear()
       if u.op is Ops.NOOP: continue
       if u.op is Ops.RANGE:
-        if is_gate(u):
-          for x in after_gate(i): emit_expr(x)
+        if may_skip(u):
+          for x in after_skip(i): emit_expr(x)
         for s in u.src: emit_expr(s)
         emitted.add(u); out.append(u)
       elif u.op in (Ops.END, Ops.BACKEDGE):
@@ -336,7 +345,7 @@ class RV32Renderer(ISARenderer):
     flat = self._flatten_ordered(stream, {"special": special or {}, "kernargs": kernargs or {}, "name":f"{name} instruction selection"})
     show("linearize RV32", flat)
     lst = [ZERO, SP, S0, *flat]
-    self.alloc_gpr = CALL_SAFE if any(_code(u) is RVOps.CALL for u in lst) else ALLOC_GPR
+    self.alloc_gpr = (*CALL_SAFE, *ARGS) if any(_code(u) is RVOps.CALL for u in lst) else ALLOC_GPR
     ctx = self.linear_ctx_type(self, lst)
     lst = line_rewrite(lst, self.pre_regalloc_matcher, ctx)
     show("virtual registers", lst)

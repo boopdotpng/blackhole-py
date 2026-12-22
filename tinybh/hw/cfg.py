@@ -415,15 +415,7 @@ _MOD_FIELDS = ("srca_incr", "srca_cr", "srca_clear", "srcb_incr", "srcb_cr", "sr
 def addr_mod_sets(s:int, **kw:int) -> tuple[Set, ...]:
   return tuple(getattr(ADDR_MOD[s], n)(kw.get(n, 0)) for n in _MOD_FIELDS)
 
-def fixed_addr_sets() -> tuple[Set, ...]: return addr_mod_sets(4) + addr_mod_sets(5, dst_incr=16)
 
-def elw_addr_sets(bcast:bool=False, f_incr:int=1) -> tuple[Set, ...]:
-  tail = addr_mod_sets(2, srca_clear=1, srcb_cr=1, dst_cr=1, fidelity_incr=f_incr) + \
-         addr_mod_sets(3, srca_clear=1, srcb_cr=1, dst_incr=8, dst_c_to_cr=1, fidelity_clear=1)
-  if bcast:
-    return addr_mod_sets(1, srca_incr=8, dst_incr=8) + tail + \
-           addr_mod_sets(4, srca_incr=8, srcb_incr=1, dst_incr=8) + addr_mod_sets(5, srca_incr=8, srcb_clear=1, dst_incr=8)
-  return addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8) + tail
 
 def mvmul_addr_sets(phases:int, halves:int=2, f_incr:int=1) -> tuple[Set, ...]:
   dstep = 16 if halves == 1 else 8
@@ -474,15 +466,7 @@ class ConfigState:
     self.cregs = {k: v for k, v in self.cregs.items() if other.cregs.get(k) == v}
     self.dirty_readers |= other.dirty_readers
 
-  def need_mop_cfg(self, cfg9:tuple[int, ...]) -> bool:
-    if self.mop_cfg == cfg9: return False
-    self.mop_cfg = cfg9
-    return True
 
-  def need_creg(self, slot:int, val_u32:int) -> bool:
-    if self.cregs.get(slot) == val_u32: return False
-    self.cregs[slot] = val_u32
-    return True
 
   def diff(self, sets:Sequence[Set]) -> list[tt.Tensix]:
     """Emit minimal STALLWAIT(CFG) + SETC16 / RMWCIB writes to satisfy `sets`, updating tracked state."""

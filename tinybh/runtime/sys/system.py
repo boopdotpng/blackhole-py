@@ -39,5 +39,3 @@ class FileIOInterface:
   def exists(path): return os.path.exists(path)
   @staticmethod
   def readlink(path): return os.readlink(path)
-  @staticmethod
-  def eventfd(initval, flags=None): return FileIOInterface(fd=os.eventfd(initval, flags))
