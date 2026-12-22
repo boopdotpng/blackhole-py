@@ -466,7 +466,7 @@ class Lower:
     self.ordered, self.stores = linearize(add_control_flow(sink)), dict[Op,UOp]()
     self.root, self.kernargs = build(self.ordered, self.stores), kernarg_offsets(params)
     self.bufs:dict[UOp, Buf] = {}
-    shapes = {u.src[0]:u.shape for u in sink.toposort() if u.op is Ops.RESHAPE and u.src[0].op is Ops.ALLOC}
+    shapes = {b:u.shape for u in sink.toposort() if u.op is Ops.RESHAPE and (b:=u.src[0].without_after).op is Ops.ALLOC}
     for o in ops(self.root):
       for u in (*o.reads, *o.writes, *(base(x.src[1]) for x in o.scalars)):
         if u not in self.bufs: self.bufs[u] = Buf(u, tuple(map(int, shapes[u])), around(self.root, u))

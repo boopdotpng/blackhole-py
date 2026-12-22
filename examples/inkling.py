@@ -1,1050 +1,579 @@
-"""Inkling 2 Mini looped MoE transformer on Blackhole (single-file kernels, runner, golden check, CLI).
+"""Inkling 2 Mini, a looped MoE transformer, on Blackhole: its kernels in tinybh.dsl, the runner, a check against golden activations, a CLI.
 
-Run generation:  DEV=TT python3 examples/inkling.py --prompt "The capital of France is" --tokens 24
-Run golden test: DEV=TT python3 examples/inkling.py --golden
-"""
+Generate:  DEV=TT python3 examples/inkling.py --prompt "The capital of France is" --tokens 24
+Check:     DEV=TT python3 examples/inkling.py --golden"""
 from __future__ import annotations
-import argparse, base64, functools, json, math, time
-from dataclasses import dataclass
+import argparse, base64, functools, json, math, operator, time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Iterator
 import numpy as np
 import torch
 from safetensors import safe_open
 from tinybh import Device, Tensor, TinyJit, Variable, dtypes
+from tinybh.compiler import bfp, core_y, dst_reduce, elwadd, lregs as L, math as M, mcast, mvmul, scalar, sfpu, share, tiles, transpose
+from tinybh.dsl import cores, dst, kernel, l1, loop, when
 from tinybh.ir.ops import Ops, UOp
-from tinybh.compiler import (accumulate, bfp, core_id, core_y, dst, dst_reduce, kernel, l1, lregs as L, math as M, mcast,
-                                mvmul, put, run_kernel, scalar, sfpu, share, tiles, transpose, when)
 
-F32, BF16, I32, U8, CORES = dtypes.float32, dtypes.bfloat16, dtypes.int32, dtypes.uint8, 138
+F32, BF16, I32, CORES = dtypes.float32, dtypes.bfloat16, dtypes.int32, 138
+D, NT = 2304, 9  # the width of the model, and in tiles of 16 x 16
+WEIGHTS = Path("/home/boop/tenstorrent/weights/inkling-2-mini")
 
-WEIGHTS_ROOT = Path("/home/boop/tenstorrent/weights/inkling-2-mini")
-DEFAULT_WEIGHTS = WEIGHTS_ROOT / "tt.safetensors"
-DEFAULT_CONFIG = WEIGHTS_ROOT / "nvfp4/config.json"
-TOKENIZER_DIR = WEIGHTS_ROOT / "nvfp4"
-GOLDEN_DIR = WEIGHTS_ROOT / "golden"
-
-# Fused QKV output layout (64-float blocks = 4 rows of 16):
-#   [0..48)    blocks (t8 0..24):    q      [24, 128]  (3072 f32, x0)
-#   [48..96)   blocks (t8 24..48):   gate   [24, 128]  (3072 f32, x0)
-#   [96..102)  blocks (r1 384..408): r      [24, 16]   (384 f32,  x0)
-#   [102..104) blocks (r1 408..410): sink   [24] padded to 128 f32 (2 blocks so K/V align to t8!)
-#   [104..120) blocks (t8 52..60):   k      [8, 128]   (1024 f32, x1)
-#   [120..136) blocks (t8 60..68):   v      [8, 128]   (1024 f32, x2)
-#   [136..137) block  (r1 544..546): k_dyn  [8, 4] padded to 64 f32 (global only, x1)
-#   [137..138) block  (r1 548..550): v_dyn  [8, 4] padded to 64 f32 (global only, x2)
-QKV_BLOCKS_SWA, QKV_BLOCKS_FULL = 136, 138
-QKV_LEN_SWA, QKV_LEN_FULL = QKV_BLOCKS_SWA * 64, QKV_BLOCKS_FULL * 64
-QKV_R_ROW, QKV_SINK_ROW = 384, 408
-QKV_K_T8, QKV_V_T8 = 52, 60
-QKV_KDYN_ROW, QKV_VDYN_ROW = 544, 548
+# The output of the fused q/gate/r/sink/k/v projection, by where each starts in blocks of 64 floats (a GEMV job), tiles of 8 rows and rows of 16:
+#   blocks   0: q [24, 128]   48: gate [24, 128]   96: r [24, 16]   102: sink [24], padded to 2 blocks   104: k [8, 128]   120: v [8, 128]
+#   and in full attention layers 136, 137: the dynamic parts [8, 4] of the k and v convolutions
+QKV_BLOCKS = (136, 138)  # by whether it's a full attention layer
+QKV_K_T8, QKV_R_ROW, QKV_SINK_ROW, QKV_DYN_ROW = 52, 384, 408, 544
 
 # =============================================================================
-# Section 1: Blackhole Decode Kernels (`tinybh.compiler`)
+# Kernels
 # =============================================================================
 
-def row_group():
-  """All 138 cores by rows (14 cols on rows 0..7, 13 on rows 8..9), diagonal leaders."""
-  return mcast(0, core_y(), (core_y() < 8).where(14, 13), 1, core_y(), core_y(), 0)
+# ***** what they are made of: functions that write statements *****
 
-def bfp_rows(bits:int) -> int: return 4 * (1 + 2 * bits)  # 36 rows (576 B) for bfp4, 68 rows (1088 B) for bfp8
+reg = functools.partial(dst, depth=1)  # tiles of Dst that keep their place from one iteration to the next
 
-# ***** 1. Dense BF16 GEMV (QKV, router, O-proj, controllers, LM head) *****
+def fill(d:UOp, v:float|int): d[:] = sfpu(lambda: v, like=d)
+def total(d:UOp, x:UOp, op=Ops.ADD): d[:] = dst_reduce(x, op, d)  # of all lanes, in every lane
+def pick(i:UOp, rows:tuple[tuple[int, int], ...]) -> UOp|int:
+  """The row of the last (start, row) with start <= i"""
+  return functools.reduce(lambda x, r: (i >= r[0]).where(r[1], x), rows[1:], rows[0][1])
+def grid(x:UOp, n:int=CORES) -> UOp:
+  """A DRAM read by one core of each row of the first n cores (130 are 13 whole columns), multicast to its row"""
+  return share(x, mcast(0, core_y(), (core_y() < n - 130).where(14, 13), 1, core_y(), core_y(), 0))
 
-@functools.cache
-def gemv(blocks:int, k:int, faces:int=4, chunk:int=36, out=F32, x_map:tuple[tuple[int, int], ...]=((0, 0),), softcap:float|None=None):
-  """y[blocks, faces*16] = W @ x (with optional tanh softcap).
-  x_map: sorted `(start_block, x_row)` transitions so one launch can mix inputs (e.g. q/k/v/k_dyn/v_dyn on 138 cores)."""
-  kf, cores = k // 16, min(blocks, CORES)
-  n_x = max(r for _, r in x_map) + 1
-  assert kf % chunk == 0 and x_map[0][0] == 0
-  def build(x:UOp, W:UOp, y:UOp) -> UOp:
-    X, W = tiles(x, n_x, kf, rows=1, dtype=BF16), tiles(W, blocks, kf // chunk, chunk, faces, dtype=BF16)
-    Y, core = tiles(y, blocks, faces, rows=1, dtype=BF16 if out is BF16 else None), core_id(cores)
-    base, more = divmod(blocks, cores)
-    step = UOp.range((core < more).where(base + 1, base) if more else base, 0)
-    o, i, job = UOp.range(kf // chunk, 1), UOp.range(chunk, 2), core + step * cores
-    x_idx: UOp = UOp.const(x_map[0][1], dtypes.int)
-    for b0, xr in x_map[1:]: x_idx = (core >= b0).where(xr, x_idx)
-    xl = put(l1(kf, dtype=BF16, rows=1), share(X[x_idx], row_group()) if cores == CORES and n_x == 1 else X[x_idx])
-    w = put(l1(chunk, faces, dtype=BF16, depth=4 if chunk * faces * 512 <= 80000 else 2), W[job, o])[i]
-    acc = accumulate(dst(faces, rows=1), (o, i), lambda acc: mvmul(w, xl[o * chunk + i], acc), outer=(step,))
-    if softcap is not None:
-      acc = put(acc, sfpu(lambda v: M.tanh(v * (1.0 / softcap)) * softcap, acc))
-    return Y[job].store(put(l1(faces, dtype=out, depth=2, rows=1), acc)).end(step)
-  tag = f"gemv_{blocks}x{faces*16}_{k}_{'bf16' if out is BF16 else 'f32'}{f'_cap{int(softcap)}' if softcap else ''}_nx{n_x}"
-  return kernel(tag, build, cores)
+def dot(d:UOp, x:UOp, y:UOp):
+  """d = x . y, two rows of D numbers in Dst, in every lane"""
+  d[:] = sfpu(lambda x, y: functools.reduce(operator.add, (L.at(x, t) * L.at(y, t) for t in range(NT))), x, y, like=d)
+  total(d, d)
+def rms_inv(d:UOp, x:UOp):
+  dot(d, x, x)
+  d[:] = M.rsqrt(d * (1/D) + 1e-6)
+def mix(out:UOp, rows:UOp, query:UOp):
+  """out = softmax(s @ query / sqrt(D)) @ s, of s = rows / rms. out is at Dst slot 0, those after it up to 22 are used"""
+  n, lane, q = rows.shape[0], L.lane(), reg(query, at=0)
+  scores, inv, r, d = (reg(1, at=2*NT + i) for i in range(4))  # lane i of the first two is row i's
+  fill(scores, -1e30)
+  fill(inv, 0.0)
+  for i in loop(n):
+    x = reg(rows[i], at=NT)
+    rms_inv(r, x)
+    dot(d, x, q)
+    scores[:] = lane.eq(i).where(d*r * (1/math.sqrt(D)), scores)
+    inv[:] = lane.eq(i).where(r, inv)
+  total(r, scores, Ops.MAX)
+  scores[:] = (lane < n).where(M.exp(scores - r), 0.0)
+  total(r, scores)
+  scores[:] = scores * M.recip(r) * inv
+  w = l1(scores)
+  fill(out, 0.0)
+  for i in loop(n): out[:] = out + reg(rows[i], at=NT) * scalar(w[0, 0, i])
+def norm(x:UOp, gamma:UOp|None=None):
+  """x = x / rms * gamma, a row at Dst slot 0"""
+  rms_inv(inv:=reg(1, at=2*NT), x)
+  r = scalar(l1(inv)[0, 0, 0])
+  x[:] = x*r if gamma is None else x*r * reg(gamma, at=NT)
+def bf16_rows(x:UOp) -> UOp: return l1(x, dtype=BF16).reshape(16*NT, 1, 16)  # as project reads them
+def prepared(src:UOp, gamma:UOp, query:UOp|None, n_s:int, row:UOp|int=0, rows:int=1, get=lambda x: x) -> UOp:
+  """A projection's input: the mix of src[:n_s] by query[row], or without a query src[row], normed with gamma[row]. row: one of so many rows, as
+  the cores can differ in it. get: how they come from DRAM, grid if one read is for all"""
+  s, g, x = l1(get(tiles(src, -1, NT, 1)[:n_s])), l1(get(tiles(gamma, -1, NT, 1)[:rows])), reg(NT, 1, at=0)
+  if query is None: x[:] = s[row]
+  else: mix(x, s, l1(get(tiles(query, -1, NT, 1)[:rows]))[row])
+  norm(x, g[row])
+  return bf16_rows(x)
 
-# ***** 2. MoE: Router Top-8, BFP4/8 Gate+Up+SiTU, BFP4/8 3-way Down, Reduce+SConv+Residual *****
+def accumulate(d:UOp, W:UOp, x:UOp, phases:int=0, bits:int=0):
+  """d += W @ x. W[o, i] are tiles in DRAM, read all i at a time, 4 of these ahead. bits: W is block floats, its faces transposed"""
+  for o in loop(W.shape[0]):
+    w = l1(W[o], depth=min(4, W.shape[0]))
+    for i in loop(W.shape[1]): d[:] = mvmul(transpose(bfp(w[i], bits)) if bits else w[i], x[o*W.shape[1] + i], d, phases)
+def project(d:UOp, W:UOp, x:UOp, **kw):
+  d[:] = 0
+  accumulate(d, W, x, **kw)
+def experts(w:UOp, *n:int, bits:int) -> UOp: return tiles(w, 128, *n, rows=4 + 8*bits)  # 128 experts' weights, tiles of 64 x 16 block floats
 
-@functools.cache
-def moe_topk8(route_scale:float=8.0):
-  """1-core exact top-8 selection over 128 router logits + bias -> ids[16] i32, wts[16] f32 (normalized * route_scale)."""
-  def build(logits:UOp, bias:UOp, ids:UOp, wts:UOp) -> UOp:
-    d_sc = put(dst(1, at=0, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), tiles(logits, 1, rows=8)))
-    d_bi = put(dst(1, at=1, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), tiles(bias, 1, rows=8)))
-    d_sc = put(d_sc, sfpu(M.sigmoid, d_sc))
-    d_bi = put(d_bi, sfpu(lambda s, b: s + b, d_sc, d_bi))
-    used = dst(1, at=2, rows=8, depth=1)
-    used0 = put(used, sfpu(lambda: 0.0, like=used))
-    ids_d = dst(1, at=3, dtype=I32, rows=8, depth=1)
-    ids0 = put(ids_d, sfpu(lambda: 0, like=ids_d))
-    wts_d = dst(1, at=4, dtype=F32, rows=8, depth=1)
-    wts0 = put(wts_d, sfpu(lambda: 0.0, like=wts_d))
-    tmp = dst(1, at=5, rows=8, depth=1)
-    tmp2 = dst(1, at=6, rows=8, depth=1)
+def clip(v:UOp, tmp:UOp, limit:float, *scale:UOp):
+  """v *= min(1, limit / |v|) * scale"""
+  tmp[:] = v*v
+  total(tmp, tmp)
+  v[:] = functools.reduce(operator.mul, scale, v * (M.rsqrt(tmp + 1e-12) * limit).minimum(1.0))
+def past(ring:UOp, pos:UOp, i:UOp) -> list[UOp]: return [l1(ring[(pos + 4 - k) & 3, i]) for k in (1, 2, 3)]
+def sconv(x:UOp, past:list[UOp], w:list[UOp], scale:float, dyn:list[UOp]|None=None):
+  """x = (x + x*w0 + past * w1..3) * scale, with dyn added to w. x is at Dst slot 0, as many again and those after them are used"""
+  n = x.shape[0]
+  def tap(k:int, at:int) -> UOp: return reg(w[k], at=at) if dyn is None else reg(w[k], at=at) + dyn[k]
+  x[:] = x * (tap(0, n) + 1.0)
+  for k in (1, 2, 3):
+    y = x + reg(past[k-1], at=n) * tap(k, 2*n)
+    x[:] = y*scale if k == 3 else y
 
-    k = UOp.range(8, 0)
-    u_k = used.after(used0, ids0, wts0, k)
-    i_k = ids_d.after(used0, ids0, wts0, k)
-    w_k = wts_d.after(used0, ids0, wts0, k)
-    cand = put(tmp, sfpu(lambda u, b: (u < 0.5).where(b, -1e30), u_k, d_bi))
-    mx = put(tmp2, dst_reduce(cand, Ops.MAX, tmp2))
-    neg_i = put(tmp, sfpu(lambda c, m: (c < m).where(-999.0, -L.lane().cast(F32)), cand, mx))
-    best_f = put(tmp2, sfpu(lambda v: -v, put(tmp2, dst_reduce(neg_i, Ops.MAX, tmp2))))
-    bw_lane = put(tmp, sfpu(lambda bf, s: L.lane().cast(F32).eq(bf).where(s, 0.0), best_f, d_sc))
-    best_w = put(tmp, dst_reduce(bw_lane, Ops.ADD, tmp))
-    i_n = put(ids_d, sfpu(lambda old, bf, kk: L.lane().eq(kk).where(bf.cast(I32), old), i_k, best_f, k))
-    w_n = put(wts_d, sfpu(lambda old, bw, kk: L.lane().eq(kk).where(bw, old), w_k, best_w, k))
-    done = used.store(sfpu(lambda old, bf: L.lane().cast(F32).eq(bf).where(1.0, old), u_k.after(i_n, w_n), best_f)).end(k)
+# ***** the stream rows, which the layers read and add to *****
 
-    w_sum = put(tmp, dst_reduce(wts_d.after(done), Ops.ADD, tmp))
-    w_norm = put(wts_d, sfpu(lambda w, s: w * M.recip(s + 1e-20) * route_scale, wts_d.after(done), w_sum))
-    l_id = put(l1(1, dtype=I32, rows=8), ids_d.after(done))
-    l_wt = put(l1(1, dtype=F32, rows=8), w_norm)
-    s0 = tiles(ids, 1, rows=1)[0].store(l_id.reshape(8, 1, 16)[0])
-    s1 = tiles(wts, 1, rows=1)[0].store(l_wt.reshape(8, 1, 16)[0])
-    return UOp.group(s0, s1)
-  return kernel(f"moe_topk8_{int(route_scale)}", build, 1)
+@kernel
+def embed(table, tokens, gamma, streams, pos):
+  """streams[0] = table[tokens[pos]], RMS normed"""
+  cores(1)
+  tok = scalar(l1(tiles(tokens, -1, rows=1)[pos])[0, 0])
+  e, x, g = l1(tiles(table, -1, 3, 3, dtype=BF16)[tok]), l1(3, 3, dtype=F32), l1(tiles(gamma, NT, 1))
+  zero, d = l1(3, dtype=BF16), dst(3)
+  d[:] = 0
+  zero[:] = d
+  for t in loop(3):  # bf16 to f32 is the FPU's to do
+    d = dst(3)
+    d[:] = 0
+    d[:] = elwadd(e[t], zero, d)
+    x[t] = d
+  v = reg(x.reshape(NT, 1, 16, 16), at=0)
+  norm(v, g)
+  tiles(streams, -1, NT, 1)[0] = l1(v)
 
-@functools.cache
-def moe_up(bits:int=4, chunk:int=24, gate_cap:float=4.0, up_cap:float=25.0, phases:int=3):
-  """act[8, 1152] bf16 = w * cap(gate) * sigmoid(gate) * cap(up), 144 jobs on 138 cores."""
-  jobs, kt = 144, 144
-  def build(x:UOp, W:UOp, ids:UOp, wts:UOp, y:UOp) -> UOp:
-    W, core, grp = tiles(W, 128, 2, 18, kt // chunk, chunk, rows=bfp_rows(bits)), core_id(CORES), row_group()
-    lx = put(l1(kt, dtype=BF16, rows=1), share(tiles(x, kt, rows=1, dtype=BF16), grp))
-    li = put(l1(1, dtype=I32, rows=1), share(tiles(ids, 1, rows=1), grp))
-    lw = put(l1(1, dtype=F32, rows=1), share(tiles(wts, 1, rows=1), grp))
-    step = UOp.range((core < jobs - CORES).where(2, 1), 0)
-    job = core + step * CORES
-    e, nb = job // 18, job % 18
-    def half(h:int) -> UOp:
-      o, i = UOp.range(kt // chunk, 1 + 2 * h), UOp.range(chunk, 2 + 2 * h)
-      w = put(l1(chunk, dtype=U8, rows=bfp_rows(bits), depth=4), W[scalar(li[0, 0, e]), h, nb, o])[i]
-      return accumulate(dst(4, at=4 * h, rows=1), (o, i), lambda acc: mvmul(transpose(bfp(w, bits)), lx[o * chunk + i], acc, phases), outer=(step,))
-    g, u = half(0), half(1)
-    u = put(u, sfpu(lambda v, w: M.tanh(v * (1.0 / up_cap)) * w, u, scalar(lw[0, 0, e])))
-    s = put(dst(4, at=8, rows=1), sfpu(M.sigmoid, g))
-    g = put(g, sfpu(lambda v: M.tanh(v * (1.0 / gate_cap)), g.after(s)))
-    act = put(g, sfpu(lambda a, b, c: a * b * c * (gate_cap * up_cap), g, u, s))
-    return tiles(y, 8, 18, 4, rows=1, dtype=BF16)[e, nb].store(put(l1(4, dtype=BF16, depth=2, rows=1), act)).end(step)
-  return kernel(f"moe_up_{bits}", build, CORES)
+@kernel
+def copy_rows(streams, *, moves):
+  """9 cores: streams[b] = streams[a] for (a, b) in moves"""
+  t, s = cores(NT), tiles(streams, -1, NT, 1)
+  for a,b in moves: s[b, t] = l1(s[a, t])
 
-@functools.cache
-def moe_down(bits:int=4, chunk:int=24, phases:int=3):
-  """parts[3, 2304] = sums over experts {0..2}, {3..5}, {6,7} of W2[e] @ act[e], 108 cores."""
-  kt = 72
-  def build(act:UOp, W:UOp, ids:UOp, y:UOp) -> UOp:
-    W, core = tiles(W, 128, 36, kt // chunk, chunk, rows=bfp_rows(bits)), core_id(108)
-    part, nb = core // 36, core % 36
-    li = put(l1(1, dtype=I32, rows=1), tiles(ids, 1, rows=1))
-    e, o, i = UOp.range((part < 2).where(3, 2), 0), UOp.range(kt // chunk, 1), UOp.range(chunk, 2)
-    la = put(l1(kt, dtype=BF16, rows=1, depth=2), tiles(act, 8, kt, rows=1, dtype=BF16)[part * 3 + e])
-    w = put(l1(chunk, dtype=U8, rows=bfp_rows(bits), depth=4), W[scalar(li[0, 0, part * 3 + e]), nb, o])[i]
-    acc = accumulate(dst(4, rows=1), (e, o, i), lambda acc: mvmul(transpose(bfp(w, bits)), la[o * chunk + i], acc, phases))
-    return tiles(y, 3, 36, 4, rows=1)[part, nb].store(put(l1(4, dtype=F32, rows=1), acc))
-  return kernel(f"moe_down_{bits}", build, 108)
+@kernel
+def mix_messages(streams, queries, out, *, row, n):
+  """n cores: out[n, D], each the mix of streams[row:row+2] by its query"""
+  c, x = cores(n), reg(NT, 1, at=0)
+  mix(x, l1(tiles(streams, -1, NT, 1)[row:row+2]), l1(tiles(queries, -1, NT, 1)[c]))
+  tiles(out, -1, NT, 1)[c] = l1(x)
 
-@functools.cache
-def moe_reduce_sconv_add(dst_stream_row:int, dim:int=2304):
-  """9 cores: sum parts[3, dim] -> moe_out, 4-tap static sconv + ring update, add residual -> cur_x & streams[dst_stream_row]."""
-  nt = dim // 256
-  inv_s5 = 1.0 / math.sqrt(5.0)
-  def build(parts:UOp, ring:UOp, w:UOp, res:UOp, moe_out:UOp, cur_x:UOp, streams:UOp, pos:UOp) -> UOp:
-    t = core_id(nt)
-    P, R, W = tiles(parts, 3, nt, 1), tiles(ring, 4, nt, 1), tiles(w, 4, nt, 1)
-    p0 = put(dst(1, at=0, depth=1), put(l1(1, dtype=F32), P[0, t]))
-    p1 = put(dst(1, at=1, depth=1), put(l1(1, dtype=F32), P[1, t]))
-    p2 = put(dst(1, at=2, depth=1), put(l1(1, dtype=F32), P[2, t]))
-    x = put(p0, sfpu(lambda a, b, c: a + b + c, p0, p1, p2))
-    lx = put(l1(1, dtype=F32), x)
-    l1_r = [put(l1(1, dtype=F32), R[(pos + (4 - k)) & 3, t]) for k in (1, 2, 3)]
-    r1 = put(dst(1, at=1, depth=1), l1_r[0].after(p1))
-    r2 = put(dst(1, at=2, depth=1), l1_r[1].after(p2))
-    r3 = put(dst(1, at=3, depth=1), l1_r[2])
-    w0 = put(dst(1, at=4, depth=1), put(l1(1, dtype=F32), W[0, t]))
-    w1 = put(dst(1, at=5, depth=1), put(l1(1, dtype=F32), W[1, t]))
-    w2 = put(dst(1, at=6, depth=1), put(l1(1, dtype=F32), W[2, t]))
-    w3 = put(dst(1, at=7, depth=1), put(l1(1, dtype=F32), W[3, t]))
-    acc = put(w0, sfpu(lambda xv, wv: xv * (wv + 1.0), x, w0))
-    acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r1, w1))
-    acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r2, w2))
-    acc = put(acc, sfpu(lambda a, rv, wv: (a + rv * wv) * inv_s5, acc, r3, w3))
-    rv = put(dst(1, at=1, depth=1), put(l1(1, dtype=F32), tiles(res, nt, 1)[t]).after(acc))
-    out = put(acc, sfpu(lambda a, b: a + b, acc, rv))
-    lo = put(l1(1, dtype=F32), out)
-    st_moe = tiles(moe_out, nt, 1)[t].store(lx)
-    st_ring = R[pos & 3, t].after(*l1_r).store(lx)
-    st_cur = tiles(cur_x, nt, 1)[t].store(lo)
-    st_str = tiles(streams, 5, nt, 1)[dst_stream_row, t].store(lo)
-    return UOp.group(st_moe, st_ring, st_cur, st_str)
-  return kernel(f"moe_reduce_sconv_add_r{dst_stream_row}_{dim}", build, nt)
+# ***** the loop's controllers: n inputs mixed as attention or the MLP would, each with a message of the last pass gated in *****
 
-# ***** 3. Q / K / V / R Prep + Short Convs + KV Cache Writes *****
+@kernel
+def control_down(streams, queries, messages, W, mixed, down, *, n, n_s, first):
+  """16n cores: down[j] = W[j] @ [mixed[j] / rms, messages[first + j] / rms], in 4 parts by K, to be added up"""
+  c = cores(16*n)
+  j, part, nb, row = c // 16, c // 4 % 4, c % 4, l1(NT, 1, dtype=F32)
+  with when(part < 2):
+    x = reg(NT, 1, at=0)
+    mix(x, l1(tiles(streams, -1, NT, 1)[:n_s]), l1(tiles(queries, -1, NT, 1)[j % (queries.shape[0] // D)]))
+    row[:] = x
+  with when((part // 2).eq(1)): row[:] = tiles(messages, -1, NT, 1)[first + j]
+  with when((c % 16).eq(0)): tiles(mixed, -1, NT, 1)[j] = row
+  x = reg(row, at=0)
+  norm(x)
+  d = dst(1, rows=1)
+  project(d, tiles(W, n, 4, 4, 2, 36, 1, dtype=BF16)[j, nb, part], bf16_rows(x).reshape(2, 72, 1, 16)[part % 2])
+  tiles(down, -1, 4, 4, 1, rows=1)[j, part, nb] = l1(d)
 
-@functools.cache
-def q_prep(full:bool=False, heads:int=24, threshold:float=22.627416997969522):
-  """24 cores (rows=8): q_ready[h] = l2clip(qkv_out[h] * q_scale[h], threshold) * (tau if full else 1)."""
-  def build(qkv_out:UOp, q_scale:UOp, tau:UOp, q_out:UOp) -> UOp:
-    h = core_id(heads)
-    Q_in = tiles(qkv_out, QKV_BLOCKS_FULL // 2 if full else QKV_BLOCKS_SWA // 2, 1, rows=8)
-    d_q = put(dst(1, at=0, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), Q_in[h]))
-    d_s = put(dst(1, at=1, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), tiles(q_scale, heads, 1, rows=8)[h]))
-    qs = put(d_q, sfpu(lambda q, s: q * s, d_q, d_s))
-    sq = put(d_s, sfpu(lambda v: v * v, qs))
-    ssq = put(d_s, dst_reduce(sq, Ops.ADD, d_s))
-    if full:
-      lt = put(l1(1, dtype=F32, rows=1), tiles(tau, 1, rows=1))
-      out = put(qs, sfpu(lambda v, s, tv: v * (M.rsqrt(s + 1e-12) * threshold).minimum(1.0) * tv, qs, ssq, scalar(lt[0, 0, 0])))
-    else:
-      out = put(qs, sfpu(lambda v, s: v * (M.rsqrt(s + 1e-12) * threshold).minimum(1.0), qs, ssq))
-    return tiles(q_out, heads, 1, rows=8)[h].store(put(l1(1, dtype=F32, rows=8), out))
-  return kernel(f"q_prep_{'full' if full else 'swa'}", build, heads)
+@kernel
+def control_gate(mixed, messages, down, F, G, out, *, n, first):
+  """36n cores: out[j] = (1 - tanh(F[j] @ down[j])) * mixed[j] + tanh(G[j] @ down[j]) * messages[first + j]"""
+  c = cores(36*n)
+  j, nb = c // 36, c % 36
+  parts = l1(tiles(down, -1, 4, 4, rows=1)[j])
+  p = [reg(parts[i], at=4*i) for i in range(4)]
+  p[0][:] = p[0] + p[1] + p[2] + p[3]
+  x, f, g = l1(p[0], dtype=BF16), reg(4, at=0, rows=1), reg(4, at=4, rows=1)
+  for d,W in ((f, F), (g, G)):
+    project(d, tiles(W, 36*n, 1, 4, 4, dtype=BF16)[c], x)
+    d[:] = M.tanh(d)
+  f[:] = (1.0 - f) * reg(l1(tiles(mixed, -1, 36, 4, rows=1)[j, nb]), at=8) + g * reg(l1(tiles(messages, -1, 36, 4, rows=1)[first + j, nb]), at=12)
+  tiles(out, -1, 36, 4, rows=1)[j, nb] = l1(f)
 
-@functools.cache
-def kv_sconv_cache(ctx:int, sliding:bool, is_v:bool, kvs:int=8, threshold:float=22.627416997969522, eps:float=1e-6):
-  """8 cores (rows=8): read K or V directly from qkv_out, run 4-tap static (sliding) or dynamic (global) sconv,
-  update 4-row conv ring, apply l2clip (K) or rms (V), write into kv_cache[kv, slot]."""
-  full = not sliding
-  qkv_t8 = QKV_V_T8 if is_v else QKV_K_T8
-  dyn_row = QKV_VDYN_ROW if is_v else QKV_KDYN_ROW
-  n_t8 = QKV_BLOCKS_FULL // 2 if full else QKV_BLOCKS_SWA // 2
-  n_r1 = QKV_BLOCKS_FULL * 4 if full else QKV_BLOCKS_SWA * 4
-  inv_scale = 1.0 / math.sqrt(5.0) if sliding else 1.0 / 3.0
-  def build(qkv_out:UOp, ring:UOp, w:UOp, cache:UOp, pos:UOp) -> UOp:
-    kv = core_id(kvs)
-    Q8, R, W = tiles(qkv_out, n_t8, 1, rows=8), tiles(ring, 4, kvs, 1, rows=8), tiles(w, 4, kvs, 1, rows=8)
-    lx = put(l1(1, dtype=F32, rows=8), Q8[qkv_t8 + kv])
-    lr = [put(l1(1, dtype=F32, rows=8), R[(pos + (4 - k)) & 3, kv]) for k in (1, 2, 3)]
-    x = put(dst(1, at=0, rows=8, depth=1), lx)
-    r1 = put(dst(1, at=1, rows=8, depth=1), lr[0])
-    r2 = put(dst(1, at=2, rows=8, depth=1), lr[1])
-    r3 = put(dst(1, at=3, rows=8, depth=1), lr[2])
-    w0 = put(dst(1, at=4, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), W[0, kv]))
-    w1 = put(dst(1, at=5, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), W[1, kv]))
-    w2 = put(dst(1, at=6, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), W[2, kv]))
-    w3 = put(dst(1, at=7, rows=8, depth=1), put(l1(1, dtype=F32, rows=8), W[3, kv]))
-    if full:
-      ld = put(l1(2, dtype=F32, rows=1), tiles(qkv_out, n_r1, rows=1)[dyn_row:dyn_row + 2])
-      d0 = scalar(ld[kv // 4, 0, (kv % 4) * 4 + 0])
-      d1 = scalar(ld[kv // 4, 0, (kv % 4) * 4 + 1])
-      d2 = scalar(ld[kv // 4, 0, (kv % 4) * 4 + 2])
-      d3 = scalar(ld[kv // 4, 0, (kv % 4) * 4 + 3])
-      acc = put(w0, sfpu(lambda xv, wv, dv: xv * (wv + dv + 1.0), x, w0, d0))
-      acc = put(acc, sfpu(lambda a, rv, wv, dv: a + rv * (wv + dv), acc, r1, w1, d1))
-      acc = put(acc, sfpu(lambda a, rv, wv, dv: a + rv * (wv + dv), acc, r2, w2, d2))
-      acc = put(acc, sfpu(lambda a, rv, wv, dv: (a + rv * (wv + dv)) * inv_scale, acc, r3, w3, d3))
-    else:
-      acc = put(w0, sfpu(lambda xv, wv: xv * (wv + 1.0), x, w0))
-      acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r1, w1))
-      acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r2, w2))
-      acc = put(acc, sfpu(lambda a, rv, wv: (a + rv * wv) * inv_scale, acc, r3, w3))
-    sq = put(r1, sfpu(lambda v: v * v, acc))
-    ssq = put(r1, dst_reduce(sq, Ops.ADD, r1))
-    if is_v:
-      out = put(acc, sfpu(lambda v, s: v * M.rsqrt(s * (1.0 / 128.0) + eps), acc, ssq))
-    else:
-      out = put(acc, sfpu(lambda v, s: v * (M.rsqrt(s + 1e-12) * threshold).minimum(1.0), acc, ssq))
-    slot = (pos & (ctx - 1)) if sliding else pos
-    st_cache = tiles(cache, kvs, ctx, 1, rows=8)[kv, slot].store(put(l1(1, dtype=F32, rows=8), out))
-    st_ring = R[pos & 3, kv].after(*lr).store(lx)
-    return UOp.group(st_cache, st_ring)
-  return kernel(f"{'v' if is_v else 'k'}_sconv_cache_{ctx}_{'swa' if sliding else 'full'}", build, kvs)
+# ***** attention *****
 
-@functools.cache
-def r_prep_rel(full:bool=False, heads:int=24, threshold:float=8.0):
-  """24 cores: l2clip(r_raw[h] * r_scale[h], 8.0) * tau -> BF16 -> @ rel_proj[16, 4, 16, 16] -> rel[24, 1024]."""
-  n_r1 = QKV_BLOCKS_FULL * 4 if full else QKV_BLOCKS_SWA * 4
-  def build(qkv_out:UOp, r_scale:UOp, tau:UOp, rel_proj:UOp, rel_out:UOp) -> UOp:
-    h = core_id(heads)
-    d_r = put(dst(1, at=0, rows=1, depth=1), put(l1(1, dtype=F32, rows=1), tiles(qkv_out, n_r1, 1, rows=1)[QKV_R_ROW + h]))
-    d_s = put(dst(1, at=1, rows=1, depth=1), put(l1(1, dtype=F32, rows=1), tiles(r_scale, heads, 1, rows=1)[h]))
-    rv = put(d_r, sfpu(lambda a, b: a * b, d_r, d_s))
-    sq = put(d_s, sfpu(lambda v: v * v, rv))
-    ssq = put(d_s, dst_reduce(sq, Ops.ADD, d_s))
-    if full:
-      lt = put(l1(1, dtype=F32, rows=1), tiles(tau, 1, rows=1))
-      r_clip = put(rv, sfpu(lambda v, s, tv: v * (M.rsqrt(s + 1e-12) * threshold).minimum(1.0) * tv, rv, ssq, scalar(lt[0, 0, 0])))
-    else:
-      r_clip = put(rv, sfpu(lambda v, s: v * (M.rsqrt(s + 1e-12) * threshold).minimum(1.0), rv, ssq))
-    l_rb = put(l1(1, dtype=BF16, rows=1), r_clip)
-    nb = UOp.range(16, 0)
-    lp = put(l1(4, dtype=BF16, depth=2), tiles(rel_proj, 16, 4, dtype=BF16)[nb])
-    acc = dst(4, at=2, rows=1, depth=1)
-    z = acc.after(nb, l_rb).store(UOp.const(0.0, F32).expand(acc.shape))
-    out = put(acc.after(z), mvmul(lp, l_rb[0], acc.after(z)))
-    return tiles(rel_out, heads, 16, 4, rows=1)[h, nb].store(put(l1(4, dtype=F32, depth=2, rows=1), out)).end(nb)
-  return kernel(f"r_prep_rel_{'full' if full else 'swa'}", build, heads)
+@kernel
+def qkv_project(src, gamma, W, y, query=None, *, n, x_map, n_s):
+  """n cores: y = W @ prepared x, see QKV_BLOCKS. x_map: (first block, row) pairs, as q, k and v can each have an input of their own"""
+  c = cores(n)
+  x, d = prepared(src, gamma, query, n_s, pick(c, x_map), len({r for _,r in x_map}), lambda x: grid(x, n)), dst(4, rows=1)
+  project(d, tiles(W, n, 4, 36, 4, dtype=BF16)[c], x)
+  tiles(y, -1, 4, rows=1)[c] = l1(d)
 
-# ***** 4. Online-Softmax Attention (reads sink & gate straight from qkv_out!) *****
+@kernel
+def kv_cache(qkv, ring, w, cache, pos, *, ctx, full):
+  """16 cores, 8 for k and 8 for v: their static (sliding) or dynamic (full) sconv, l2clip (k) or rms (v) -> cache[kv, pos]"""
+  c = cores(16)
+  R, W = tiles(ring, 4, 16, 1, rows=8), tiles(w, 4, 16, 1, rows=8)
+  x, old, dyn = l1(tiles(qkv, -1, 1, rows=8)[QKV_K_T8 + c]), past(R, pos, c), None
+  if full:
+    ld = l1(tiles(qkv, -1, 1, rows=1)[QKV_DYN_ROW + c // 8 * 4 + c % 8 // 4])
+    dyn = [scalar(ld[0, 0, c % 4 * 4 + i]) for i in range(4)]
+  R[pos & 3, c] = x
+  v = reg(x, at=0)
+  sconv(v, old, [l1(W[k, c]) for k in range(4)], 1/3 if full else 1/math.sqrt(5), dyn)
+  tmp = reg(1, at=1, rows=8)
+  with when(c < 8): clip(v, tmp, math.sqrt(512))
+  with when(c >= 8):
+    tmp[:] = v*v
+    total(tmp, tmp)
+    v[:] = v * M.rsqrt(tmp * (1/128) + 1e-6)
+  tiles(cache, 16, ctx, 1, rows=8)[c, pos if full else pos & (ctx-1)] = l1(v)
 
-@functools.cache
-def attend(ctx:int, sliding:bool, heads:int=24, kvs:int=8, extent:int=1024):
-  """24 cores (rows=8): online softmax attention reading sink & gate directly from qkv_out."""
-  full = not sliding
-  n_t8 = QKV_BLOCKS_FULL // 2 if full else QKV_BLOCKS_SWA // 2
-  n_r1 = QKV_BLOCKS_FULL * 4 if full else QKV_BLOCKS_SWA * 4
-  def build(q:UOp, k:UOp, v:UOp, rel:UOp, qkv_out:UOp, y:UOp, pos:UOp) -> UOp:
-    h = core_id(heads)
-    def one(at:int) -> UOp: return dst(1, at=at, rows=8, depth=1)
-    last = pos.minimum(extent - 1) if sliding else pos
-    i = UOp.range(last + 1, 0)
+@kernel
+def attend(qkv, q_scale, r_scale, rel, tau, cache, y, pos, *, ctx, full, heads=24, extent=1024):
+  """24 cores, a head each: l2clip q and r, then softmax attention over the cache in one pass, with r @ rel, by distance, added to the scores.
+  m is the largest score so far, l and o the sums of weights and of weighted v. The sink is a score with v = 0. y = o/l * sigmoid(gate)"""
+  h = cores(heads)
+  t = [scalar(l1(tiles(tau, -1, rows=1)[pos // 16])[0, pos % 16])] if full else []
+  row, last = tiles(qkv, -1, 1, rows=1), pos if full else pos.minimum(extent - 1)
+  P, ls, lr = l1(tiles(rel, 16, 4, dtype=BF16)), l1(row[QKV_SINK_ROW + h // 16]), l1(16, 4, dtype=F32, rows=1)
+  r = reg(l1(row[QKV_R_ROW + h]), at=0)
+  r[:] = r * reg(l1(tiles(r_scale, heads, 1, rows=1)[h]), at=1)
+  clip(r, reg(1, at=1, rows=1), 8.0, *t)
+  rb = l1(r, dtype=BF16)
+  for i in loop(16):
+    d = dst(4, rows=1)
+    d[:] = 0
+    d[:] = mvmul(P[i], rb[0], d)
+    lr[i] = d
+
+  q, m, l, o, s, v, a, b = (reg(1, at=i, rows=8) for i in range(8))
+  q[:] = l1(tiles(qkv, -1, 1, rows=8)[h])
+  m[:] = l1(tiles(q_scale, heads, 1, rows=8)[h])
+  q[:] = q*m
+  clip(q, m, math.sqrt(512), *t)
+  m[:] = sfpu(lambda s: s, scalar(ls[0, 0, h % 16]), like=m)
+  fill(l, 1.0)
+  fill(o, 0.0)
+  K = tiles(cache, 2, 8, ctx, 1, rows=8)
+  for i in loop(last + 1):
     back = last - i
-    slot = (pos + ctx - back) % ctx if sliding else i
-    lr = put(l1(extent // 256, dtype=F32), tiles(rel, heads, extent // 256)[h])
-    ls = put(l1(2, dtype=F32, rows=1), tiles(qkv_out, n_r1, rows=1)[QKV_SINK_ROW:QKV_SINK_ROW + 2])
-    qd = put(one(0), put(l1(1, dtype=F32, rows=8), tiles(q, heads, 1, rows=8)[h]))
-    m, l, o = one(1), one(2), one(3)
-    m0 = put(m, sfpu(lambda s: s, scalar(ls[h // 16, 0, h % 16]), like=m))
-    l0, o0 = put(l, sfpu(lambda: 1.0, like=l)), put(o, sfpu(lambda: 0.0, like=o))
-    mi, li, oi = m.after(m0, l0, o0, i), l.after(m0, l0, o0, i), o.after(m0, l0, o0, i)
-    kd = put(one(4), put(l1(1, dtype=F32, rows=8, depth=4), tiles(k, kvs, ctx, 1, rows=8)[h // (heads // kvs), slot]).after(i))
-    vd = put(one(5), put(l1(1, dtype=F32, rows=8, depth=4), tiles(v, kvs, ctx, 1, rows=8)[h // (heads // kvs), slot]).after(i))
-    dot = put(kd, dst_reduce(put(kd, sfpu(lambda a, b: a * b, qd, kd)), Ops.ADD, kd))
-    near = (back < extent).where(back, 0)
-    sc = put(kd, sfpu(lambda d, b, far: d * 128**-0.5 + far.ne(0).where(0.0, b), dot, scalar(lr[near // 256, near // 16 % 16, near % 16]),
-                      (back < extent).where(0, 1)))
-    a = put(one(6), sfpu(lambda mv, s: M.exp(mv - mv.maximum(s)), mi, sc))
-    b = put(one(7), sfpu(lambda mv, s: M.exp(s - mv.maximum(s)), mi, sc))
-    on = put(o, sfpu(lambda ov, vv, av, bv: ov * av + vv * bv, oi, vd, a, b))
-    ln = put(l, sfpu(lambda lv, av, bv: lv * av + bv, li, a, b))
-    done = m.store(sfpu(lambda mv, s: mv.maximum(s), mi.after(a, b, on, ln), sc)).end(i)
-    g = put(qd, put(l1(1, dtype=F32, rows=8), tiles(qkv_out, n_t8, 1, rows=8)[24 + h]).after(done))
-    g = put(qd, sfpu(M.sigmoid, g))
-    out = put(o, sfpu(lambda ov, lv, gv: ov * M.recip(lv) * gv, o.after(done), l.after(done), g))
-    return tiles(y, heads, 1, rows=8, dtype=BF16)[h].store(put(l1(1, dtype=BF16, rows=8), out))
-  return kernel(f"attend_{ctx}_{'swa' if sliding else 'full'}", build, heads)
+    at, near = i if full else (pos + ctx - back) % ctx, (back < extent).where(back, 0)
+    s[:] = l1(K[0, h // 3, at], depth=4)
+    v[:] = l1(K[1, h // 3, at], depth=4)
+    s[:] = q*s
+    total(s, s)
+    s[:] = sfpu(lambda s, r, far: s * 128**-0.5 + far.ne(0).where(0.0, r), s, scalar(lr[near // 64, near // 16 % 4, 0, near % 16]),
+                (back < extent).where(0, 1))
+    a[:] = M.exp(m - m.maximum(s))
+    b[:] = M.exp(s - m.maximum(s))
+    o[:] = o*a + v*b
+    l[:] = l*a + b
+    m[:] = m.maximum(s)
+  q[:] = l1(tiles(qkv, -1, 1, rows=8)[heads + h])
+  q[:] = M.sigmoid(q)
+  o[:] = o * M.recip(l) * q
+  tiles(y, heads, 1, rows=8, dtype=BF16)[h] = l1(o, dtype=BF16)
 
-# ***** 5. Post-Attention Static SConv + Residual + Stream Write *****
+@kernel
+def attn_out(attn, W, ring, w, streams, pos, *, boundary, row):
+  """72 cores: a = sconv(W @ attn). streams[row] += a, or at a block's boundary it is the new row's first"""
+  c = cores(72)
+  R, s = tiles(ring, 4, 72, 2, rows=1), tiles(streams, -1, 72, 2, rows=1)[row, c]
+  x, old, lw = l1(tiles(attn, 192, rows=1, dtype=BF16)), past(R, pos, c), l1(tiles(w, 4, 72, 2, rows=1)[:, c])
+  if not boundary: res = l1(s)
+  d = reg(2, at=0, rows=1)
+  project(d, tiles(W, 72, 6, 32, 2, dtype=BF16)[c], x)
+  R[pos & 3, c] = l1(d)
+  sconv(d, old, [lw[k] for k in range(4)], 1/math.sqrt(5))
+  if not boundary: d[:] = d + reg(res, at=2)
+  s[:] = l1(d)
 
-@functools.cache
-def attn_sconv_res(is_boundary:bool, dst_stream_row:int, dim:int=2304):
-  """9 cores: 4-tap static sconv on o_raw -> a_conv, residual = a_conv (+ cur_x if not boundary), write streams[dst_stream_row]."""
-  nt = dim // 256
-  inv_s5 = 1.0 / math.sqrt(5.0)
-  def build(o_raw:UOp, ring:UOp, w:UOp, cur_x:UOp, a_conv:UOp, res_out:UOp, streams:UOp, pos:UOp) -> UOp:
-    t = core_id(nt)
-    R, W = tiles(ring, 4, nt, 1), tiles(w, 4, nt, 1)
-    lx = put(l1(1, dtype=F32), tiles(o_raw, nt, 1)[t])
-    lr = [put(l1(1, dtype=F32), R[(pos + (4 - k)) & 3, t]) for k in (1, 2, 3)]
-    x = put(dst(1, at=0, depth=1), lx)
-    r1 = put(dst(1, at=1, depth=1), lr[0])
-    r2 = put(dst(1, at=2, depth=1), lr[1])
-    r3 = put(dst(1, at=3, depth=1), lr[2])
-    w0 = put(dst(1, at=4, depth=1), put(l1(1, dtype=F32), W[0, t]))
-    w1 = put(dst(1, at=5, depth=1), put(l1(1, dtype=F32), W[1, t]))
-    w2 = put(dst(1, at=6, depth=1), put(l1(1, dtype=F32), W[2, t]))
-    w3 = put(dst(1, at=7, depth=1), put(l1(1, dtype=F32), W[3, t]))
-    acc = put(w0, sfpu(lambda xv, wv: xv * (wv + 1.0), x, w0))
-    acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r1, w1))
-    acc = put(acc, sfpu(lambda a, rv, wv: a + rv * wv, acc, r2, w2))
-    acc = put(acc, sfpu(lambda a, rv, wv: (a + rv * wv) * inv_s5, acc, r3, w3))
-    la = put(l1(1, dtype=F32), acc)
-    st_a = tiles(a_conv, nt, 1)[t].store(la)
-    st_ring = R[pos & 3, t].after(*lr).store(lx)
-    if is_boundary:
-      st_res = tiles(res_out, nt, 1)[t].store(la)
-      st_str = tiles(streams, 5, nt, 1)[dst_stream_row, t].store(la)
-    else:
-      cx = put(dst(1, at=1, depth=1), put(l1(1, dtype=F32), tiles(cur_x, nt, 1)[t]).after(acc))
-      rr = put(acc, sfpu(lambda a, b: a + b, acc, cx))
-      lo = put(l1(1, dtype=F32), rr)
-      st_res = tiles(res_out, nt, 1)[t].store(lo)
-      st_str = tiles(streams, 5, nt, 1)[dst_stream_row, t].store(lo)
-    return UOp.group(st_a, st_ring, st_res, st_str)
-  return kernel(f"attn_sconv_res_b{int(is_boundary)}_r{dst_stream_row}_{dim}", build, nt)
+# ***** MoE: router top-8, BFP4/8 gate+up+SiTU, BFP4/8 down in 3 parts, their sum + sconv + residual *****
 
-# ***** 6. RMSNorm, Block Attention Residual Mix, Loop Controllers, Copy *****
+@kernel
+def route(src, gamma, W, hn, y, query=None, *, n_s=1):
+  """16 cores: hn = prepared x, y = W @ hn in 2 parts by K, to be added up"""
+  c = cores(16)
+  x, d = prepared(src, gamma, query, n_s), dst(1, rows=1)
+  with when(c.eq(0)): tiles(hn, 16*NT, rows=1, dtype=BF16)[:] = x
+  project(d, tiles(W, 8, 2, 2, 36, 1, dtype=BF16)[c % 8, c // 8], x.reshape(2, 72, 1, 16)[c // 8])
+  tiles(y, 2, 8, 1, rows=1)[c // 8, c % 8] = l1(d)
 
-@functools.cache
-def rms_norm(dim:int=2304, out_bf16:bool=True, n_rows:int=1, eps:float=1e-6):
-  """n_rows cores: weighted RMSNorm of x[n_rows, dim] * gamma[n_rows, dim] -> out[n_rows, dim] (bf16 or f32)."""
-  nt = dim // 256
-  out_dt = BF16 if out_bf16 else F32
-  def build(x:UOp, gamma:UOp, out:UOp) -> UOp:
-    r = core_id(n_rows)
-    lx = put(l1(nt, 1, dtype=F32), tiles(x, n_rows, nt, 1)[r])
-    lg = put(l1(nt, 1, dtype=F32), tiles(gamma, n_rows, nt, 1)[r])
-    acc = dst(1, at=0, depth=1)
-    t0 = UOp.range(nt, 0)
-    a0 = put(acc, sfpu(lambda: 0.0, like=acc))
-    xt0 = put(dst(1, at=1, depth=1), lx[t0].after(a0))
-    st0 = acc.after(a0, t0).store(sfpu(lambda a, v: a + v * v, acc.after(a0, t0), xt0)).end(t0)
-    inv = put(acc, sfpu(lambda s: M.rsqrt(s * (1.0 / dim) + eps), put(acc, dst_reduce(acc.after(st0), Ops.ADD, acc))))
-    t1 = UOp.range(nt, 1)
-    xt1 = put(dst(1, at=1, depth=1), lx[t1].after(inv))
-    gt1 = put(dst(1, at=2, depth=1), lg[t1].after(inv))
-    y = put(xt1, sfpu(lambda xv, iv, gv: xv * iv * gv, xt1, inv, gt1))
-    lo = l1(nt, 1, dtype=out_dt)
-    pk = lo[t1].store(y).end(t1)
-    return tiles(out, n_rows, nt, 1, dtype=out_dt)[r].store(lo.after(pk))
-  return kernel(f"rms_norm_{n_rows}x{dim}_{'bf16' if out_bf16 else 'f32'}", build, n_rows)
+@kernel
+def moe_topk8(logits, bias, ids, wts, *, scale):
+  """The 8 largest of 128 sigmoid(logits[0] + logits[1]) + bias -> ids[16] i32, and their sigmoids, normalized * scale -> wts[16]"""
+  cores(1)
+  lane, parts = L.lane().cast(F32), l1(tiles(logits, 2, 1, rows=8))
+  sc, key = reg(parts[0], at=0), reg(parts[1], at=1)
+  sc[:] = M.sigmoid(sc + key)
+  key[:] = l1(tiles(bias, 1, rows=8))
+  key[:] = sc + key
+  used, di, dw, a, b = (reg(1, at=2+i, rows=8, dtype=I32 if i == 1 else F32) for i in range(5))
+  for d in (used, di, dw): fill(d, 0)
+  for k in loop(8):
+    a[:] = (used < 0.5).where(key, -1e30)
+    total(b, a, Ops.MAX)
+    a[:] = (a < b).where(-999.0, -lane)
+    total(b, a, Ops.MAX)
+    b[:] = -b
+    a[:] = lane.eq(b).where(sc, 0.0)
+    total(a, a)
+    di[:] = L.lane().eq(k).where(b.cast(I32), di)
+    dw[:] = L.lane().eq(k).where(a, dw)
+    used[:] = lane.eq(b).where(1.0, used)
+  total(a, dw)
+  dw[:] = dw * M.recip(a + 1e-20) * scale
+  for out,d in ((ids, di), (wts, dw)): tiles(out, 1, rows=1)[0] = l1(d).reshape(8, 1, 16)[0]
 
-@functools.cache
-def attn_res_mix(n_s:int, n_q:int, dim:int=2304, out_bf16:bool=False, n_streams:int=5, n_out:int|None=None, eps:float=1e-6):
-  """n_q cores: block attention residual mix over n_s streams -> out[n_q, dim].
-  If out_bf16=True, also fuses final weighted RMSNorm with gamma[n_q, dim] -> BF16."""
-  nt = dim // 256
-  n_out_ = n_q if n_out is None else n_out
-  inv_sqrt_d = 1.0 / math.sqrt(dim)
-  def build(*params:UOp) -> UOp:
-    if out_bf16: streams, queries, gamma, out = params
-    else: streams, queries, out = params
-    q = core_id(n_q)
-    S_in = tiles(streams, n_streams, nt, 1)
-    lq = put(l1(nt, 1, dtype=F32), tiles(queries, n_q, nt, 1)[q])
-    lns = l1(n_s, nt, 1, dtype=F32)
-    lraw = l1(nt, 1, dtype=F32)
-    dots = dst(1, at=0, depth=1)
-    dots0 = put(dots, sfpu(lambda: -1e30, like=dots))
+@kernel
+def moe_up(x, W, ids, wts, y, *, bits, gate_cap=4.0, up_cap=25.0):
+  """act[8, 1152] bf16 = w * cap(gate) * sigmoid(gate) * cap(up), 144 jobs on 138 cores"""
+  c, jobs, W = cores(CORES), 144, experts(W, 2, 18, 6, 24, bits=bits)
+  lx, li, lw = (l1(grid(t)) for t in (tiles(x, 144, rows=1, dtype=BF16), tiles(ids, 1, rows=1), tiles(wts, 1, rows=1)))
+  for step in loop((c < jobs - CORES).where(2, 1)):
+    job = c + step*CORES
+    e, nb = job // 18, job % 18
+    g, u, s = (dst(4, at=4*i, rows=1) for i in range(3))
+    for half,d in enumerate((g, u)): project(d, W[scalar(li[0, 0, e]), half, nb], lx, phases=3, bits=bits)
+    u[:] = M.tanh(u * (1/up_cap)) * scalar(lw[0, 0, e])
+    s[:] = M.sigmoid(g)
+    g[:] = M.tanh(g * (1/gate_cap))
+    g[:] = g*u*s * (gate_cap*up_cap)
+    tiles(y, 8, 18, 4, rows=1, dtype=BF16)[e, nb] = l1(g, dtype=BF16, depth=2)
 
-    s_i = UOp.range(n_s, 0)
-    rd = lraw.after(dots0, s_i).store(S_in[s_i])
-    sr = lraw.after(rd)
-    ssq = dst(1, at=1, depth=1)
-    ssq0 = put(ssq.after(s_i, rd), sfpu(lambda: 0.0, like=ssq))
-    t0 = UOp.range(nt, 1)
-    x0 = put(dst(1, at=2, depth=1), sr[t0].after(ssq0))
-    st_ssq = ssq.after(ssq0, t0).store(sfpu(lambda a, v: a + v * v, ssq.after(ssq0, t0), x0)).end(t0)
-    inv_rms = put(ssq, sfpu(lambda v: M.rsqrt(v * (1.0 / dim) + eps), put(ssq, dst_reduce(ssq.after(st_ssq), Ops.ADD, ssq))))
-    dot = dst(1, at=2, depth=1)
-    dot0 = put(dot.after(inv_rms), sfpu(lambda: 0.0, like=dot))
-    t1 = UOp.range(nt, 2)
-    x1 = put(dst(1, at=3, depth=1), sr[t1].after(dot0))
-    qv = put(dst(1, at=4, depth=1), lq[t1].after(dot0))
-    ns_t = put(x1, sfpu(lambda xv, iv: xv * iv, x1, inv_rms))
-    pk_ns = lns[s_i, t1].store(ns_t)
-    st_dot = dot.after(dot0, t1).store(sfpu(lambda a, nv, q_: a + nv * q_ * inv_sqrt_d, dot.after(dot0, t1), ns_t.after(pk_ns), qv)).end(t1)
-    dot_sc = put(dot, dst_reduce(dot.after(st_dot), Ops.ADD, dot))
-    st_dots = dots.after(dots0, s_i).store(sfpu(lambda old, sc, si: L.lane().eq(si).where(sc, old),
-                                                dots.after(dots0, s_i), dot_sc, s_i)).end(s_i)
+@kernel
+def moe_down(act, W, ids, y, *, bits):
+  """parts[3, D] = sums over experts {0..2}, {3..5}, {6,7} of W2[e] @ act[e], 108 cores"""
+  c = cores(108)
+  part, nb, W = c // 36, c % 36, experts(W, 36, 3, 24, bits=bits)
+  li, d = l1(tiles(ids, 1, rows=1)), dst(4, rows=1)
+  d[:] = 0
+  for e in loop((part < 2).where(3, 2)):
+    x = l1(tiles(act, 8, 72, rows=1, dtype=BF16)[part*3 + e], depth=2)
+    accumulate(d, W[scalar(li[0, 0, part*3 + e]), nb], x, phases=3, bits=bits)
+  tiles(y, 3, 36, 4, rows=1)[part, nb] = l1(d)
 
-    d1 = dst(1, at=1, depth=1)
-    mx = put(d1, dst_reduce(dots.after(st_dots), Ops.MAX, d1))
-    ex = put(dots, sfpu(lambda d, m: (L.lane() < n_s).where(M.exp(d - m), 0.0), dots.after(st_dots), mx))
-    lsum = put(d1, dst_reduce(ex, Ops.ADD, d1))
-    w_d = put(dots, sfpu(lambda e, s: e * M.recip(s), ex, lsum))
-    lw = put(l1(1, dtype=F32), w_d)
+@kernel
+def moe_add(parts, ring, w, streams, pos, *, row):
+  """9 cores: streams[row] += sconv(the sum of parts[3, D])"""
+  t = cores(NT)
+  R, s, P = tiles(ring, 4, NT, 1), tiles(streams, -1, NT, 1)[row, t], tiles(parts, 3, NT, 1)
+  x, old, res = reg(l1(P[0, t]), at=0), past(R, pos, t), l1(s)
+  x[:] = x + reg(l1(P[1, t]), at=1) + reg(l1(P[2, t]), at=2)
+  R[pos & 3, t] = l1(x)
+  sconv(x, old, [l1(tiles(w, 4, NT, 1)[k, t]) for k in range(4)], 1/math.sqrt(5))
+  x[:] = x + reg(res, at=1)
+  s[:] = l1(x)
 
-    l_comb = l1(nt, 1, dtype=F32)
-    t2 = UOp.range(nt, 3)
-    oa = dst(1, at=1, depth=1)
-    oa0 = put(oa.after(lw, t2), sfpu(lambda: 0.0, like=oa))
-    s2 = UOp.range(n_s, 4)
-    ns2 = put(dst(1, at=2, depth=1), lns.after(st_dots)[s2, t2].after(oa0))
-    st_c = oa.after(oa0, s2).store(sfpu(lambda a, v, ws: a + v * ws, oa.after(oa0, s2), ns2, scalar(lw[0, 0, s2]))).end(s2)
-    pk_c = l_comb[t2].store(oa.after(st_c)).end(t2)
-    if not out_bf16:
-      return tiles(out, n_out_, nt, 1)[q].store(l_comb.after(pk_c))
+# ***** the next token *****
 
-    lg = put(l1(nt, 1, dtype=F32), tiles(gamma, n_q, nt, 1)[q].after(pk_c))
-    lc = l_comb.after(pk_c)
-    acc = dst(1, at=0, depth=1)
-    a0 = put(acc.after(pk_c), sfpu(lambda: 0.0, like=acc))
-    t3 = UOp.range(nt, 5)
-    xt3 = put(dst(1, at=1, depth=1), lc[t3].after(a0))
-    st3 = acc.after(a0, t3).store(sfpu(lambda a, v: a + v * v, acc.after(a0, t3), xt3)).end(t3)
-    inv = put(acc, sfpu(lambda s: M.rsqrt(s * (1.0 / dim) + eps), put(acc, dst_reduce(acc.after(st3), Ops.ADD, acc))))
-    t4 = UOp.range(nt, 6)
-    xt4 = put(dst(1, at=1, depth=1), lc[t4].after(inv))
-    gt4 = put(dst(1, at=2, depth=1), lg[t4].after(inv))
-    y = put(xt4, sfpu(lambda xv, iv, gv: xv * iv * gv, xt4, inv, gt4))
-    lo = l1(nt, 1, dtype=BF16)
-    pk_o = lo[t4].store(y).end(t4)
-    return tiles(out, n_out_, nt, 1, dtype=BF16)[q].store(lo.after(pk_o))
-  return kernel(f"attn_res_mix_s{n_s}_q{n_q}_ns{n_streams}_no{n_out_}_{'bf16' if out_bf16 else 'f32'}", build, n_q)
+@kernel
+def unembed(src, gamma, query, W, logits, best, *, n_s, cap, blocks=3126):
+  """logits = cap * tanh(W @ prepared x / cap). best[core]: the largest of each of 64 columns of what a core made, and in which block"""
+  c, (base, more) = cores(CORES), divmod(blocks, CORES)
+  x = prepared(src, gamma, query, n_s, get=grid)
+  top, at = reg(4, at=0, rows=1), reg(4, at=4, rows=1, dtype=I32)
+  fill(top, -1e30)
+  fill(at, 0)
+  for step in loop((c < more).where(base + 1, base)):
+    job, d = c + step*CORES, reg(4, at=8, rows=1)
+    project(d, tiles(W, blocks, 4, 36, 4, dtype=BF16)[job], x)
+    d[:] = M.tanh(d * (1/cap)) * cap
+    at[:] = (top < d).where(job, at)
+    top[:] = top.maximum(d)
+    tiles(logits, blocks, 4, rows=1)[job] = l1(d, depth=2)
+  for i,(v,dt) in enumerate(((top, F32), (at, I32))): tiles(best, CORES, 2, 4, rows=1, dtype=dt)[c, i] = l1(v)
 
-@functools.cache
-def rms_concat2_multi(h_rows:tuple[int, ...], m_rows:tuple[int, ...], n_h:int=3, n_m:int=4, dim:int=2304, eps:float=1e-6):
-  """len(h_rows)*2 cores: each pair of cores normalizes h[h_rows[j]] and m[m_rows[j]] -> out[j, 2*dim] bf16."""
-  nt = dim // 256
-  n_c = len(h_rows)
-  def build(h_buf:UOp, m_buf:UOp, out:UOp) -> UOp:
-    c = core_id(n_c * 2)
-    j, side = c // 2, c % 2
-    hr: UOp = UOp.const(h_rows[0], dtypes.int)
-    mr: UOp = UOp.const(m_rows[0], dtypes.int)
-    for idx in range(1, n_c):
-      hr = j.eq(idx).where(h_rows[idx], hr)
-      mr = j.eq(idx).where(m_rows[idx], mr)
-    H, M_ = tiles(h_buf, n_h, nt, 1), tiles(m_buf, n_m, nt, 1)
-    lx = l1(nt, 1, dtype=F32)
-    g0 = when(side.eq(0), slot=10)
-    rd0 = lx.after(g0).store(H[hr]).end(g0)
-    g1 = when(side.eq(1), slot=11)
-    rd1 = lx.after(g1).store(M_[mr]).end(g1)
-    lxr = lx.after(rd0, rd1)
-    acc = dst(1, at=0, depth=1)
-    a0 = put(acc, sfpu(lambda: 0.0, like=acc))
-    t0 = UOp.range(nt, 0)
-    xt0 = put(dst(1, at=1, depth=1), lxr[t0].after(a0))
-    st0 = acc.after(a0, t0).store(sfpu(lambda a, v: a + v * v, acc.after(a0, t0), xt0)).end(t0)
-    inv = put(acc, sfpu(lambda s: M.rsqrt(s * (1.0 / dim) + eps), put(acc, dst_reduce(acc.after(st0), Ops.ADD, acc))))
-    t1 = UOp.range(nt, 1)
-    xt1 = put(dst(1, at=1, depth=1), lxr[t1].after(inv))
-    y = put(xt1, sfpu(lambda xv, iv: xv * iv, xt1, inv))
-    lo = l1(nt, 1, dtype=BF16)
-    pk = lo[t1].store(y).end(t1)
-    return tiles(out, n_c, 2, nt, 1, dtype=BF16)[j, side].store(lo.after(pk))
-  return kernel(f"rms_concat2_{n_c}_{dim}", build, n_c * 2)
-
-@functools.cache
-def msg_gate_apply(h_rows:tuple[int, ...]=(0,), m_rows:tuple[int, ...]=(0,), n_h:int=1, n_m:int=1, dim:int=2304):
-  """len(h_rows)*9 cores: out[j] = (1 - tanh(f[j])) * h[h_rows[j]] + tanh(g[j]) * m[m_rows[j]]."""
-  nt = dim // 256
-  n_c = len(h_rows)
-  def build(h:UOp, m:UOp, f:UOp, g:UOp, out:UOp) -> UOp:
-    c = core_id(n_c * nt)
-    j, t = c // nt, c % nt
-    hr: UOp = UOp.const(h_rows[0], dtypes.int)
-    mr: UOp = UOp.const(m_rows[0], dtypes.int)
-    for idx in range(1, n_c):
-      hr = j.eq(idx).where(h_rows[idx], hr)
-      mr = j.eq(idx).where(m_rows[idx], mr)
-    dh = put(dst(1, at=0, depth=1), put(l1(1, dtype=F32), tiles(h, n_h, nt, 1)[hr, t]))
-    dm = put(dst(1, at=1, depth=1), put(l1(1, dtype=F32), tiles(m, n_m, nt, 1)[mr, t]))
-    df = put(dst(1, at=2, depth=1), put(l1(1, dtype=F32), tiles(f, n_c, nt, 1)[j, t]))
-    dg = put(dst(1, at=3, depth=1), put(l1(1, dtype=F32), tiles(g, n_c, nt, 1)[j, t]))
-    df = put(df, sfpu(M.tanh, df))
-    dg = put(dg, sfpu(M.tanh, dg))
-    y = put(dh, sfpu(lambda hv, mv, fv, gv: (1.0 - fv) * hv + gv * mv, dh, dm, df, dg))
-    return tiles(out, n_c, nt, 1)[j, t].store(put(l1(1, dtype=F32), y))
-  return kernel(f"msg_gate_apply_{n_c}_{dim}", build, n_c * nt)
-
-@functools.cache
-def copy_row(dim:int=2304, src_row:int=0, dst_row:int=0, n_src:int=5, n_dst:int=5):
-  """9 cores: copy src[src_row] -> dst[dst_row] (f32)."""
-  nt = dim // 256
-  def build(src:UOp, dst_buf:UOp) -> UOp:
-    t = core_id(nt)
-    lx = put(l1(1, dtype=F32), tiles(src, n_src, nt, 1)[src_row, t])
-    return tiles(dst_buf, n_dst, nt, 1)[dst_row, t].store(lx)
-  return kernel(f"copy_row_{dim}_s{src_row}_d{dst_row}_{n_src}_{n_dst}", build, nt)
+@kernel
+def next_token(best, tokens, out, pos):
+  """tokens[pos+1] and out = an argmax of the logits"""
+  cores(1)
+  tops, ats = (l1(tiles(best, CORES, 2, 1, rows=4, dtype=dt)[:, i]) for i,dt in enumerate((F32, I32)))
+  top, at = reg(1, at=0, rows=4), reg(1, at=1, rows=4, dtype=I32)
+  fill(top, -1e30)
+  fill(at, 0)
+  for c in loop(CORES):
+    v = reg(tops[c], at=2)
+    at[:] = (top < v).where(reg(ats[c], at=3), at)
+    top[:] = top.maximum(v)
+  v = reg(1, at=2, rows=4)
+  total(v, top, Ops.MAX)
+  v[:] = (top < v).where(-1e30, -((at << 6) + L.lane()).cast(F32))
+  total(v, v, Ops.MAX)
+  at[:] = (-v).cast(I32)
+  tok = l1(at).reshape(4, 1, 16)[:1]
+  tiles(tokens, -1, 1, rows=1)[pos + 1] = tok
+  tiles(out, 1, 1, rows=1)[0] = tok
 
 # =============================================================================
-# Section 2: Model Runner, Weight Repacking, KV/Conv Caches
+# The runner
 # =============================================================================
 
-def _tt_f32(arr:np.ndarray) -> Tensor: return Tensor(np.ascontiguousarray(arr, np.float32).ravel(), device="TT").realize()
-def _tt_i32(arr:np.ndarray) -> Tensor: return Tensor(np.ascontiguousarray(arr, np.int32).ravel(), device="TT").realize()
-def _tt_u16(arr:np.ndarray) -> Tensor: return Tensor(np.ascontiguousarray(arr, np.uint16).ravel(), device="TT").realize()
-def _tt_u8(arr:np.ndarray) -> Tensor: return Tensor(np.ascontiguousarray(arr).view(np.uint8).ravel(), device="TT").realize()
-def _zeros_f32(n:int) -> Tensor: return _tt_f32(np.zeros(n, np.float32))
-def _zeros_i32(n:int) -> Tensor: return _tt_i32(np.zeros(n, np.int32))
-def _zeros_u16(n:int) -> Tensor: return _tt_u16(np.zeros(n, np.uint16))
-
-def _bf16_u16(t:torch.Tensor) -> np.ndarray:
-  return (t if t.dtype is torch.bfloat16 else t.to(torch.bfloat16)).view(torch.uint16).numpy()
-def _f32_np(t:torch.Tensor) -> np.ndarray: return t.float().numpy()
-def _bf16_to_f32(t:Tensor) -> np.ndarray:
-  return (t.numpy().view(np.uint16).astype(np.uint32) << 16).view(np.float32)
-
-def repack_bf16(w_u16:np.ndarray, faces:int=4) -> np.ndarray:
-  """[N, K] bf16 (uint16) -> [N_pad // (16*faces), K//16, faces, 16(k), 16(n)] uint16."""
-  n, k = w_u16.shape
-  assert k % 16 == 0
-  pad = (-n) % (16 * faces)
-  if pad: w_u16 = np.pad(w_u16, ((0, pad), (0, 0)))
-  return np.ascontiguousarray(w_u16.reshape(-1, faces, 16, k // 16, 16).transpose(0, 3, 1, 4, 2))
-
-def _repack_rel_proj(proj_u16:np.ndarray) -> np.ndarray:
-  """[16, 1024] bf16 -> [16(nb), 4(faces), 16(k), 16(n)] uint16."""
-  assert proj_u16.shape == (16, 1024)
-  return np.ascontiguousarray(proj_u16.reshape(16, 16, 4, 16).transpose(1, 2, 0, 3))
-
-@dataclass
-class LayerCache:
-  k: Tensor     # [8, max_ctx, 128] f32
-  v: Tensor     # [8, max_ctx, 128] f32
-  kc: Tensor    # [4, 1024] f32
-  vc: Tensor    # [4, 1024] f32
-  ac: Tensor    # [4, 2304] f32
-  mc: Tensor    # [4, 2304] f32
-  max_ctx: int
-
-@dataclass
-class Scratch:
-  streams: Tensor       # [5, 2304] f32
-  pre_streams: Tensor   # [2, 2304] f32
-  prev_streams: Tensor  # [2, 2304] f32
-  cur_x: Tensor         # [2304] f32
-  mixed_qkv: Tensor     # [3, 2304] f32
-  messages: Tensor      # [4, 2304] f32
-  mixed_mlp: Tensor     # [2304] f32
-  x_single_bf16: Tensor # [2304] bf16 (u16)
-  x_qkv_bf16: Tensor    # [3, 2304] bf16 (u16)
-  hn_bf16: Tensor       # [2304] bf16 (u16)
-  ctrl_hm3: Tensor      # [3, 4608] bf16 (u16)
-  ctrl_g3: Tensor       # [3, 64] bf16 (u16)
-  ctrl_f3: Tensor       # [3, 2304] f32
-  ctrl_gn3: Tensor      # [3, 2304] f32
-  ctrl_out3: Tensor     # [3, 2304] f32
-  ctrl_hm1: Tensor      # [4608] bf16 (u16)
-  ctrl_g1: Tensor       # [64] bf16 (u16)
-  ctrl_f1: Tensor       # [2304] f32
-  ctrl_gn1: Tensor      # [2304] f32
-  ctrl_out1: Tensor     # [2304] f32
-  qkv_out_swa: Tensor   # [QKV_LEN_SWA] f32
-  qkv_out: Tensor       # [QKV_LEN_FULL] f32
-  q_ready: Tensor       # [3072] f32
-  rel: Tensor           # [24, 1024] f32
-  attn_bf16: Tensor     # [3072] bf16 (u16)
-  o_raw: Tensor         # [2304] f32
-  a_conv: Tensor        # [2304] f32
-  residual: Tensor      # [2304] f32
-  router_logits: Tensor # [128] f32
-  expert_ids: Tensor    # [16] i32 (first 8 valid)
-  expert_wts: Tensor    # [16] f32 (first 8 valid)
-  moe_act: Tensor       # [8, 1152] bf16 (u16)
-  moe_parts: Tensor     # [3, 2304] f32
-  moe_raw: Tensor       # [2304] f32
-  final_h: Tensor       # [2304] bf16 (u16)
-  logits: Tensor        # [200064] f32
-
-  @staticmethod
-  def alloc() -> "Scratch":
-    return Scratch(
-      streams=_zeros_f32(5 * 2304), pre_streams=_zeros_f32(2 * 2304), prev_streams=_zeros_f32(2 * 2304),
-      cur_x=_zeros_f32(2304), mixed_qkv=_zeros_f32(3 * 2304), messages=_zeros_f32(4 * 2304),
-      mixed_mlp=_zeros_f32(2304), x_single_bf16=_zeros_u16(2304), x_qkv_bf16=_zeros_u16(3 * 2304), hn_bf16=_zeros_u16(2304),
-      ctrl_hm3=_zeros_u16(3 * 4608), ctrl_g3=_zeros_u16(3 * 64), ctrl_f3=_zeros_f32(3 * 2304),
-      ctrl_gn3=_zeros_f32(3 * 2304), ctrl_out3=_zeros_f32(3 * 2304),
-      ctrl_hm1=_zeros_u16(4608), ctrl_g1=_zeros_u16(64), ctrl_f1=_zeros_f32(2304),
-      ctrl_gn1=_zeros_f32(2304), ctrl_out1=_zeros_f32(2304),
-      qkv_out_swa=_zeros_f32(QKV_LEN_SWA), qkv_out=_zeros_f32(QKV_LEN_FULL), q_ready=_zeros_f32(3072), rel=_zeros_f32(24 * 1024),
-      attn_bf16=_zeros_u16(3072), o_raw=_zeros_f32(2304), a_conv=_zeros_f32(2304),
-      residual=_zeros_f32(2304), router_logits=_zeros_f32(128), expert_ids=_zeros_i32(16),
-      expert_wts=_zeros_f32(16), moe_act=_zeros_u16(8 * 1152), moe_parts=_zeros_f32(3 * 2304),
-      moe_raw=_zeros_f32(2304), final_h=_zeros_u16(2304), logits=_zeros_f32(200064),
-    )
+def tt(a:np.ndarray|torch.Tensor) -> Tensor:
+  if isinstance(a, torch.Tensor): a = (a.view(torch.uint16) if a.dtype is torch.bfloat16 else a).numpy()
+  return Tensor(np.ascontiguousarray(a, np.float32 if a.dtype.kind == "f" else a.dtype).ravel(), device="TT").realize()
+def zeros(n:int, dtype=np.float32) -> Tensor: return tt(np.zeros(n, dtype))
+def bf16_np(t:Tensor) -> np.ndarray: return (t.numpy().astype(np.uint32) << 16).view(np.float32)
+def faces(w:torch.Tensor, n:int=4) -> np.ndarray:
+  """[N, K] -> bf16 [N / (16*n) rounded up, K/16, n, 16 (k), 16 (n)], what a gemv of n faces reads"""
+  a = w.to(torch.bfloat16).view(torch.uint16).numpy()
+  a = np.pad(a, ((0, -a.shape[0] % (16*n)), (0, 0)))
+  return a.reshape(-1, n, 16, a.shape[1] // 16, 16).transpose(0, 3, 1, 4, 2)
 
 class Inkling2Mini:
-  def __init__(self, weights_path:Path=DEFAULT_WEIGHTS, config_path:Path=DEFAULT_CONFIG,
-               max_ctx:int=2048, layers_to_load:list[int]|None=None, load_lm_head:bool=True):
-    self.cfg = json.loads(config_path.read_text())["text_config"]
-    self.D = self.cfg["hidden_size"]
-    self.H = self.cfg["num_attention_heads"]
-    self.KV = self.cfg["num_key_value_heads"]
-    self.HD = self.cfg["head_dim"]
-    self.n_layers = self.cfg["num_hidden_layers"]
-    lc = self.cfg["loop_config"]
-    self.loop = range(lc["core_start"], lc["core_end"])
-    self.passes = lc["num_passes"]
-    self.block = self.cfg["n_layers_per_attn_res_block"]
-    self.sliding = [i in self.cfg["local_layer_ids"] for i in range(self.n_layers)]
-    self.window = self.cfg["sliding_window_size"]
-    self.unpadded_vocab = self.cfg["unpadded_vocab_size"]
-    self.max_ctx = max_ctx
-    self.pos_var = Variable("pos", 0, max_ctx - 1)
+  def __init__(self, max_ctx:int=2048, layers:list[int]|None=None, head:bool=True):
+    t0, self.cfg = time.perf_counter(), json.loads((WEIGHTS / "nvfp4/config.json").read_text())["text_config"]
+    cfg, lc = self.cfg, self.cfg["loop_config"]
+    self.loop, self.passes, self.n_layers, self.max_ctx = range(lc["core_start"], lc["core_end"]), lc["num_passes"], cfg["num_hidden_layers"], max_ctx
+    self.f, self.pos = safe_open(str(WEIGHTS / "tt.safetensors"), framework="pt"), Variable("pos", 0, max_ctx - 1)
+    self.embed_norm, self.norm, self.output_query = (tt(self.get(n)) for n in ("embed_norm.weight", "norm.weight", "attn_res.output_query"))
+    q, kv = (self.get(f"middle_cycle_cross_pass_{n}").reshape(-1, 2, D) for n in ("queries", "kv_queries"))
+    self.message_queries = tt(torch.cat([q[:, :1], kv, q[:, 1:]], 1))  # [12 layers, 4 for x, k, v and the MLP, D]
+    if head:
+      self.embed = tt(self.f.get_tensor("model.llm.embed.weight"))
+      self.unembed = tt(faces(self.f.get_tensor("model.llm.unembed.weight")[:cfg["unpadded_vocab_size"]]))
+    self.layers = {i: self.load_layer(i) for i in (range(self.n_layers) if layers is None else layers)}
+    # what the kernels leave to each other. streams: rows 0 to 4 are the blocks' so far, the last of them what the layers add to, 5 and 6 the
+    # last two of the pass before, 7 and 8 the loop's first two
+    f32 = dict(streams=9*D, messages=48*D, mixed=3*D, gated=3*D, down=3*4*64, qkv=QKV_BLOCKS[1]*64, router=256, wts=16, parts=3*D, logits=200064,
+               best=CORES*128)
+    self.s = SimpleNamespace(**{k: zeros(n) for k,n in f32.items()}, **{k: zeros(n, np.uint16) for k,n in dict(attn=3072, hn=D, act=8*1152).items()},
+                             ids=zeros(16, np.int32), out=zeros(16, np.int32))
+    scale = np.maximum(np.arange(1, -(-max_ctx // 16)*16 + 1) / cfg["log_scaling_n_floor"], 1)
+    self.tau = tt(1 + cfg["log_scaling_alpha"] * np.log(scale))
+    self.reset([])
+    print(f"Loaded {len(self.layers)} layers in {time.perf_counter() - t0:.2f}s", flush=True)
 
-    layer_ids = list(range(self.n_layers)) if layers_to_load is None else list(layers_to_load)
-    t0 = time.perf_counter()
-    self._f = safe_open(str(weights_path), framework="pt")
-    self.embed_slice = self._f.get_slice("model.llm.embed.weight")
-    self.embed_norm = _tt_f32(_f32_np(self._f.get_tensor("model.llm.embed_norm.weight")))
-    self.norm = _tt_f32(_f32_np(self._f.get_tensor("model.llm.norm.weight")))
-    self.output_query = _tt_f32(_f32_np(self._f.get_tensor("model.llm.attn_res.output_query")))
-
-    q_cp = _f32_np(self._f.get_tensor("model.llm.middle_cycle_cross_pass_queries")).reshape(-1, 2, self.D)
-    kv_cp = _f32_np(self._f.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries")).reshape(-1, 2, self.D)
-    msg_q = np.concatenate([q_cp[:, :1], kv_cp, q_cp[:, 1:]], axis=1)  # [12, 4, D]
-    self.message_queries = [_tt_f32(msg_q[j]) for j in range(msg_q.shape[0])]
-
-    if load_lm_head:
-      unembed = _bf16_u16(self._f.get_tensor("model.llm.unembed.weight")[:self.unpadded_vocab])
-      self.unembed = _tt_u16(repack_bf16(unembed, faces=4))
-    else:
-      self.unembed = None
-
-    self.layers: dict[int, dict] = {i: self._load_layer(i) for i in layer_ids}
-    self.s = Scratch.alloc()
-    self.caches: dict[tuple[int, int], LayerCache] = {}
-    self._step_jit = TinyJit(self._step_impl)
-    self.reset()
-    print(f"Loaded {len(layer_ids)} layers (+head={load_lm_head}) to TT DRAM in {time.perf_counter() - t0:.2f}s", flush=True)
-
-  def _load_layer(self, i:int) -> dict:
-    p = f"model.llm.layers.{i}."
-    get = self._f.get_tensor
-    layer: dict = {}
-    wq = _bf16_u16(get(p + "attn.wq_du.weight"))
-    gate = _bf16_u16(get(p + "attn.gate_attn.weight"))
-    wr = _bf16_u16(get(p + "attn.wr_du.weight"))
-    sink = _bf16_u16(get(p + "attn.attn_sink_proj.weight"))
-    wk = _bf16_u16(get(p + "attn.wk_dv.weight"))
-    wv = _bf16_u16(get(p + "attn.wv_dv.weight"))
-    wo = _bf16_u16(get(p + "attn.wo_ud.weight"))
-
-    # Pad sink to 2 blocks (128 f32) so K and V start at exact rows=8 tile boundaries (52 and 60)
-    sink_pad = np.zeros((1, self.D // 16, 4, 16, 16), np.uint16)
-    qkv_parts = [repack_bf16(wq, 4), repack_bf16(gate, 4), repack_bf16(wr, 4),
-                 repack_bf16(sink, 4), sink_pad, repack_bf16(wk, 4), repack_bf16(wv, 4)]
-    layer["wo"] = _tt_u16(repack_bf16(wo, faces=2))  # 72 blocks (2 faces/block) -> 72 cores!
-    layer["q_scale"] = _tt_f32(_f32_np(get(p + "attn.q_l2_clip.scale")))
-    layer["r_scale"] = _tt_f32(_f32_np(get(p + "attn.rel_l2_clip.scale")))
-    layer["rel_proj"] = _tt_u16(_repack_rel_proj(_bf16_u16(get(p + "attn.rel_logits_proj.proj"))))
-
-    layer["attn_conv"] = _tt_f32(_f32_np(get(p + "attn_sconv.weight"))[:, 0, ::-1].T)
-    layer["mlp_conv"] = _tt_f32(_f32_np(get(p + "mlp_sconv.weight"))[:, 0, ::-1].T)
-    layer["mlp_norm"] = _tt_f32(_f32_np(get(p + "mlp_norm.weight")))
-    layer["router_w"] = _tt_u16(repack_bf16(_bf16_u16(get(p + "mlp.gate.weight")), faces=1))
-    layer["router_b"] = _tt_f32(_f32_np(get(p + "mlp.gate.bias")))
-
-    w13 = get(p + "mlp.experts.w13_weight").numpy()
-    w2 = get(p + "mlp.experts.w2_weight").numpy()
-    layer["bits"] = 8 if w13.shape[-1] == 1088 else 4
-    layer["w13"], layer["w2"] = _tt_u8(w13), _tt_u8(w2)
-
-    if self.sliding[i]:
-      an = _f32_np(get(p + "attn_norm.weight"))
-      layer["attn_norm"] = _tt_f32(an)
-      layer["qkv_norms"] = _tt_f32(np.stack([an, an, an], axis=0))
-      layer["k_conv"] = _tt_f32(_f32_np(get(p + "attn.k_sconv.weight"))[:, 0, ::-1].T)
-      layer["v_conv"] = _tt_f32(_f32_np(get(p + "attn.v_sconv.weight"))[:, 0, ::-1].T)
-    else:
-      qkv_n = [_f32_np(get(p + f"{n}_input_norm.weight")) for n in "qkv"]
-      layer["qkv_norms"] = _tt_f32(np.stack(qkv_n, axis=0))
-      for n in "kv":
-        layer[n + "_conv"] = _tt_f32(_f32_np(get(p + f"attn.{n}_sconv.static_w")))
-        qkv_parts.append(repack_bf16(_bf16_u16(get(p + f"attn.{n}_sconv.weight_proj")), 4))
-    layer["w_qkv"] = _tt_u16(np.concatenate(qkv_parts, axis=0))
-
-    if i > 0: layer["attn_query"] = _tt_f32(_f32_np(get(f"model.llm.attn_res.attn_queries.{i - 1}")))
-    layer["mlp_query"] = _tt_f32(_f32_np(get(f"model.llm.attn_res.mlp_queries.{i}")))
-
+  def get(self, name:str) -> torch.Tensor: return self.f.get_tensor("model.llm." + name).float()
+  def load_layer(self, i:int) -> SimpleNamespace:
+    def get(name:str) -> torch.Tensor: return self.f.get_tensor(f"model.llm.layers.{i}.{name}")
+    def f32(name:str) -> torch.Tensor: return get(name).float()
+    def taps(name:str) -> torch.Tensor: return f32(name + ".weight")[:, 0].flip(-1).T  # of a depthwise convolution, newest first
+    full = i not in self.cfg["local_layer_ids"]
+    proj = [faces(get(f"attn.{n}.weight")) for n in ("wq_du", "gate_attn", "wr_du", "attn_sink_proj")]
+    proj += [np.zeros_like(proj[-1][:1]), *(faces(get(f"attn.{n}.weight")) for n in ("wk_dv", "wv_dv"))]
+    if full: proj += [faces(get(f"attn.{n}_sconv.weight_proj")) for n in "kv"]
+    w13, w2 = (get(f"mlp.experts.{n}_weight") for n in ("w13", "w2"))
+    l = dict(qkv=np.concatenate(proj), o=faces(get("attn.wo_ud.weight"), 2), q_scale=f32("attn.q_l2_clip.scale"), r_scale=f32("attn.rel_l2_clip.scale"),
+             rel=faces(get("attn.rel_logits_proj.proj").T).swapaxes(0, 1), attn_conv=taps("attn_sconv"), mlp_conv=taps("mlp_sconv"),
+             kv_conv=torch.cat([f32(f"attn.{n}_sconv.static_w") if full else taps(f"attn.{n}_sconv") for n in "kv"], 1),
+             qkv_norms=torch.stack([f32(f"{n}_input_norm.weight" if full else "attn_norm.weight") for n in "qkv"]), mlp_norm=f32("mlp_norm.weight"),
+             router=faces(get("mlp.gate.weight"), 1), bias=f32("mlp.gate.bias"), w13=w13, w2=w2, mlp_query=self.get(f"attn_res.mlp_queries.{i}"))
+    if i: l["attn_query"] = self.get(f"attn_res.attn_queries.{i-1}")
     if i in self.loop:
-      dw_akv, fw_akv, gw_akv = [], [], []
-      for n in ("attn", "k", "v", "mlp"):
-        dw = repack_bf16(_bf16_u16(get(p + f"controllers.{n}.down_weight")), faces=1)
-        fw = repack_bf16(_bf16_u16(get(p + f"controllers.{n}.forget_weight")), faces=4)
-        gw = repack_bf16(_bf16_u16(get(p + f"controllers.{n}.gain_weight")), faces=4)
-        if n == "mlp":
-          layer["ctrl_mlp_down"], layer["ctrl_mlp_f"], layer["ctrl_mlp_g"] = _tt_u16(dw), _tt_u16(fw), _tt_u16(gw)
-        else:
-          dw_akv.append(dw); fw_akv.append(fw); gw_akv.append(gw)
-      layer["ctrl_akv_down"] = _tt_u16(np.concatenate(dw_akv, axis=0))
-      layer["ctrl_akv_f"] = _tt_u16(np.concatenate(fw_akv, axis=0))
-      layer["ctrl_akv_g"] = _tt_u16(np.concatenate(gw_akv, axis=0))
-    return layer
+      for w,n in (("down", 1), ("forget", 4), ("gain", 4)):
+        l["akv_"+w] = np.concatenate([faces(get(f"controllers.{c}.{w}_weight"), n) for c in ("attn", "k", "v")])
+        l["mlp_"+w] = faces(get(f"controllers.mlp.{w}_weight"), n)
+    return SimpleNamespace(full=full, bits=8 if w13.shape[-1] == 1088 else 4, **{k: tt(v) for k,v in l.items()})
 
-  def reset(self):
-    self.caches.clear()
-    self._step_jit.reset()
+  def reset(self, prompt:list[int]):
+    """Forget the context, and start on this one"""
+    self.caches, self.body, self.head = {}, TinyJit(self._body), TinyJit(self._head)
+    self.s.tokens = tt(np.array([[t]*16 for t in prompt + [0]*(self.max_ctx + 1 - len(prompt))], np.int32))  # a row each: the least a core writes
     if len(self.layers) == self.n_layers:
-      for i in range(self.n_layers):
-        for p in (range(self.passes) if i in self.loop else (0,)): self.get_cache(i, p)
+      for i in self.layers:
+        for p in range(self.passes if i in self.loop else 1): self.cache(i, p)
+  def cache(self, i:int, p:int) -> SimpleNamespace:
+    if (i, p) not in self.caches:
+      ctx = self.max_ctx if self.layers[i].full else self.cfg["sliding_window_size"]
+      # k, v = kv, and the last 4 inputs of each convolution
+      self.caches[i, p] = SimpleNamespace(ctx=ctx, kv=zeros(16*ctx*128), kv_ring=zeros(4*2048), attn_ring=zeros(4*D), mlp_ring=zeros(4*D))
+    return self.caches[i, p]
+  def realize(self): Tensor.realize(*(t for n in (self.s, *self.caches.values()) for t in vars(n).values() if isinstance(t, Tensor)))
 
-  def get_cache(self, i:int, p:int) -> LayerCache:
-    key = (i, p)
-    if key not in self.caches:
-      mc = self.window if self.sliding[i] else self.max_ctx
-      self.caches[key] = LayerCache(
-        k=_zeros_f32(self.KV * mc * self.HD), v=_zeros_f32(self.KV * mc * self.HD),
-        kc=_zeros_f32(4 * self.KV * self.HD), vc=_zeros_f32(4 * self.KV * self.HD),
-        ac=_zeros_f32(4 * self.D), mc=_zeros_f32(4 * self.D), max_ctx=mc,
-      )
-    return self.caches[key]
+  def control(self, l:SimpleNamespace, who:str, query:Tensor, n:int, first:int, n_s:int):
+    """s.gated = the n mixes of the streams that attention or the MLP would take, with the messages from `first` on gated in"""
+    s, (down, forget, gain) = self.s, (getattr(l, f"{who}_{w}") for w in ("down", "forget", "gain"))
+    control_down(s.streams, query, s.messages, down, s.mixed, s.down, n=n, n_s=n_s, first=first)
+    control_gate(s.mixed, s.messages, s.down, forget, gain, s.gated, n=n, first=first)
+  def attention(self, i:int, row:int, pos:UOp, p:int=0) -> int:
+    """Layer i's attention in pass p, on s.streams[:row+1]. Returns the row it leaves, a new one at a block's boundary"""
+    s, l, c, n, inputs = self.s, self.layers[i], self.cache(i, p), QKV_BLOCKS[self.layers[i].full], ((0, 0), (104, 1), (120, 2), (136, 1), (137, 2))
+    if p:
+      self.control(l, "akv", l.attn_query, 3, 4*(i - self.loop.start), row + 1)
+      qkv_project(s.gated, l.qkv_norms, l.qkv, s.qkv, n=n, n_s=3, x_map=inputs if l.full else inputs[:3])
+    else: qkv_project(s.streams, l.qkv_norms, l.qkv, s.qkv, *([l.attn_query] if i else []), n=n, n_s=row+1, x_map=inputs if l.full else inputs[:1])
+    kv_cache(s.qkv, c.kv_ring, l.kv_conv, c.kv, pos, ctx=c.ctx, full=l.full)
+    attend(s.qkv, l.q_scale, l.r_scale, l.rel, self.tau, c.kv, s.attn, pos, ctx=c.ctx, full=l.full)
+    boundary = i % self.cfg["n_layers_per_attn_res_block"] == 0
+    attn_out(s.attn, l.o, c.attn_ring, l.attn_conv, s.streams, pos, boundary=boundary, row=row+boundary)
+    return row + boundary
+  def mlp(self, i:int, row:int, pos:UOp, p:int=0):
+    s, l, c = self.s, self.layers[i], self.cache(i, p)
+    if p:
+      self.control(l, "mlp", l.mlp_query, 1, 4*(i - self.loop.start) + 3, row + 1)
+      route(s.gated, l.mlp_norm, l.router, s.hn, s.router)
+    else: route(s.streams, l.mlp_norm, l.router, s.hn, s.router, l.mlp_query, n_s=row+1)
+    moe_topk8(s.router, l.bias, s.ids, s.wts, scale=self.cfg["route_scale"])
+    moe_up(s.hn, l.w13, s.ids, s.wts, s.act, bits=l.bits)
+    moe_down(s.act, l.w2, s.ids, s.parts, bits=l.bits)
+    moe_add(s.parts, c.mlp_ring, l.mlp_conv, s.streams, pos, row=row)
 
-  def _apply_ctrl_akv(self, layer:dict, sliding:bool):
+  def _body(self, pos:UOp):
+    """The token at pos through the layers"""
+    s, row = self.s, 0
+    embed(self.embed, s.tokens, self.embed_norm, s.streams, pos)
+    for p,i in [(0, i) for i in range(self.loop.stop)] + [(p, i) for p in range(1, self.passes) for i in self.loop] + \
+               [(0, i) for i in range(self.loop.stop, self.n_layers)]:
+      if i == self.loop.start:  # each pass starts from the same streams, with messages from the one before it
+        copy_rows(s.streams, moves=((2, 5), (3, 6), (7, 0), (8, 1)) if p else ((0, 7), (1, 8)))
+        if p: mix_messages(s.streams, self.message_queries, s.messages, row=5, n=48)
+        row = 1
+      row = self.attention(i, row, pos, p)
+      self.mlp(i, row, pos, p)
+      self.realize()
+  def _head(self, pos:UOp):
+    """The token after pos, from what _body left"""
     s = self.s
-    h_rows = (0, 0, 0) if sliding else (0, 1, 2)
-    s.ctrl_hm3 = run_kernel(rms_concat2_multi(h_rows, (0, 1, 2), n_h=3, n_m=4, dim=self.D), s.mixed_qkv, s.messages, s.ctrl_hm3)[2]
-    s.ctrl_g3 = run_kernel(gemv(12, 4608, faces=1, chunk=36, out=dtypes.bfloat16, x_map=((0, 0), (4, 1), (8, 2))),
-                           s.ctrl_hm3, layer["ctrl_akv_down"], s.ctrl_g3)[2]
-    s.ctrl_f3 = run_kernel(gemv(108, 64, faces=4, chunk=4, x_map=((0, 0), (36, 1), (72, 2))), s.ctrl_g3, layer["ctrl_akv_f"], s.ctrl_f3)[2]
-    s.ctrl_gn3 = run_kernel(gemv(108, 64, faces=4, chunk=4, x_map=((0, 0), (36, 1), (72, 2))), s.ctrl_g3, layer["ctrl_akv_g"], s.ctrl_gn3)[2]
-    s.ctrl_out3 = run_kernel(msg_gate_apply(h_rows, (0, 1, 2), n_h=3, n_m=4, dim=self.D),
-                             s.mixed_qkv, s.messages, s.ctrl_f3, s.ctrl_gn3, s.ctrl_out3)[4]
-    s.x_qkv_bf16 = run_kernel(rms_norm(self.D, out_bf16=True, n_rows=3), s.ctrl_out3, layer["qkv_norms"], s.x_qkv_bf16)[2]
-
-  def _apply_ctrl_mlp(self, layer:dict):
-    s = self.s
-    s.ctrl_hm1 = run_kernel(rms_concat2_multi((0,), (3,), n_h=1, n_m=4, dim=self.D), s.mixed_mlp, s.messages, s.ctrl_hm1)[2]
-    s.ctrl_g1 = run_kernel(gemv(4, 4608, faces=1, chunk=36, out=dtypes.bfloat16), s.ctrl_hm1, layer["ctrl_mlp_down"], s.ctrl_g1)[2]
-    s.ctrl_f1 = run_kernel(gemv(36, 64, faces=4, chunk=4), s.ctrl_g1, layer["ctrl_mlp_f"], s.ctrl_f1)[2]
-    s.ctrl_gn1 = run_kernel(gemv(36, 64, faces=4, chunk=4), s.ctrl_g1, layer["ctrl_mlp_g"], s.ctrl_gn1)[2]
-    s.ctrl_out1 = run_kernel(msg_gate_apply((0,), (3,), n_h=1, n_m=4, dim=self.D),
-                             s.mixed_mlp, s.messages, s.ctrl_f1, s.ctrl_gn1, s.ctrl_out1)[4]
-    s.hn_bf16 = run_kernel(rms_norm(self.D, out_bf16=True, n_rows=1), s.ctrl_out1, layer["mlp_norm"], s.hn_bf16)[2]
-
-  def run_layer(self, i:int, n_blocks:int, pos_v:UOp, tau_t:Tensor, p:int=0, has_messages:bool=False,
-                capture:dict[str, np.ndarray]|None=None) -> int:
-    layer, c, s = self.layers[i], self.get_cache(i, p), self.s
-    sliding, full, is_boundary = self.sliding[i], not self.sliding[i], (i % self.block == 0)
-    n_s = n_blocks + 1
-
-    # 1. Attention mix + optional controllers + RMSNorm -> x_single_bf16 or x_qkv_bf16
-    if sliding:
-      if not has_messages:
-        if i > 0:
-          s.x_single_bf16 = run_kernel(attn_res_mix(n_s, 1, self.D, out_bf16=True), s.streams, layer["attn_query"], layer["attn_norm"], s.x_single_bf16)[3]
-        else:
-          s.x_single_bf16 = run_kernel(rms_norm(self.D, out_bf16=True, n_rows=1), s.cur_x, layer["attn_norm"], s.x_single_bf16)[2]
-        x_map: tuple[tuple[int, int], ...] = ((0, 0),)
-      else:
-        s.mixed_qkv = run_kernel(attn_res_mix(n_s, 1, self.D, out_bf16=False, n_out=3), s.streams, layer["attn_query"], s.mixed_qkv)[2]
-        self._apply_ctrl_akv(layer, sliding=True)
-        x_map = ((0, 0), (104, 1), (120, 2))
-    else:
-      if not has_messages:
-        s.x_qkv_bf16 = run_kernel(attn_res_mix(n_s, 3, self.D, out_bf16=True), s.streams, layer["attn_query"], layer["qkv_norms"], s.x_qkv_bf16)[3]
-      else:
-        s.mixed_qkv = run_kernel(attn_res_mix(n_s, 3, self.D, out_bf16=False), s.streams, layer["attn_query"], s.mixed_qkv)[2]
-        self._apply_ctrl_akv(layer, sliding=False)
-      x_map = ((0, 0), (104, 1), (120, 2), (136, 1), (137, 2))
-
-    # 2. Single-launch 136/138-core Q/Gate/R/Sink/K/V/(K_dyn/V_dyn) projection
-    qkv_blocks = QKV_BLOCKS_FULL if full else QKV_BLOCKS_SWA
-    qkv_in = s.x_single_bf16 if len(x_map) == 1 else s.x_qkv_bf16
-    if full:
-      s.qkv_out = run_kernel(gemv(qkv_blocks, self.D, faces=4, chunk=36, x_map=x_map), qkv_in, layer["w_qkv"], s.qkv_out)[2]
-      qkv_dst = s.qkv_out
-    else:
-      s.qkv_out_swa = run_kernel(gemv(qkv_blocks, self.D, faces=4, chunk=36, x_map=x_map), qkv_in, layer["w_qkv"], s.qkv_out_swa)[2]
-      qkv_dst = s.qkv_out_swa
-
-    # 3. Q prep, fused K/V sconv+cache write, R prep + rel_proj
-    s.q_ready = run_kernel(q_prep(full), qkv_dst, layer["q_scale"], tau_t, s.q_ready)[3]
-    c.kc, c.k = run_kernel(kv_sconv_cache(c.max_ctx, sliding, is_v=False), qkv_dst, c.kc, layer["k_conv"], c.k, pos_v)[1:4:2]
-    c.vc, c.v = run_kernel(kv_sconv_cache(c.max_ctx, sliding, is_v=True), qkv_dst, c.vc, layer["v_conv"], c.v, pos_v)[1:4:2]
-    s.rel = run_kernel(r_prep_rel(full), qkv_dst, layer["r_scale"], tau_t, layer["rel_proj"], s.rel)[4]
-
-    # 4. Online-softmax attention
-    s.attn_bf16 = run_kernel(attend(c.max_ctx, sliding), s.q_ready, c.k, c.v, s.rel, qkv_dst, s.attn_bf16, pos_v)[5]
-
-    # 5. O-projection (72 cores) + post-attention sconv + residual + stream write
-    s.o_raw = run_kernel(gemv(72, 3072, faces=2, chunk=32), s.attn_bf16, layer["wo"], s.o_raw)[2]
-    new_n_blocks = n_blocks + 1 if is_boundary else n_blocks
-    out_a = run_kernel(attn_sconv_res(is_boundary, new_n_blocks, self.D),
-                       s.o_raw, c.ac, layer["attn_conv"], s.cur_x, s.a_conv, s.residual, s.streams, pos_v)
-    c.ac, s.a_conv, s.residual, s.streams = out_a[1], out_a[4], out_a[5], out_a[6]
-
-    if capture is not None:
-      Tensor.realize(qkv_in, qkv_dst, s.q_ready, s.rel, s.attn_bf16, s.a_conv, c.k, c.v, c.kc, c.vc, c.ac)
-      Device[Device.DEFAULT].synchronize()
-      if len(x_map) == 1:
-        x0 = _bf16_to_f32(s.x_single_bf16)
-        capture["xq"] = capture["xk"] = capture["xv"] = x0
-      else:
-        x_all = _bf16_to_f32(s.x_qkv_bf16).reshape(3, self.D)
-        capture["xq"], capture["xk"], capture["xv"] = x_all[0], x_all[1], x_all[2]
-      qkv_np = qkv_dst.numpy()
-      capture["q"] = s.q_ready.numpy().reshape(24, 128)
-      capture["rel"] = s.rel.numpy().reshape(24, 1024)
-      capture["sink"] = qkv_np[QKV_SINK_ROW * 16 : QKV_SINK_ROW * 16 + 24]
-      capture["gate"] = 1.0 / (1.0 + np.exp(-qkv_np[3072:6144]))
-      capture["attn"] = _bf16_to_f32(s.attn_bf16)
-      capture["a"] = s.a_conv.numpy()
-
-    # 6. MLP mix + optional controller + RMSNorm -> hn_bf16
-    if not has_messages:
-      s.hn_bf16 = run_kernel(attn_res_mix(new_n_blocks + 1, 1, self.D, out_bf16=True), s.streams, layer["mlp_query"], layer["mlp_norm"], s.hn_bf16)[3]
-    else:
-      s.mixed_mlp = run_kernel(attn_res_mix(new_n_blocks + 1, 1, self.D, out_bf16=False), s.streams, layer["mlp_query"], s.mixed_mlp)[2]
-      self._apply_ctrl_mlp(layer)
-
-    # 7. MoE: router -> top-8 -> BFP4/8 up -> 3-way BFP4/8 down -> fused reduce+sconv+residual+stream
-    s.router_logits = run_kernel(gemv(8, self.D, faces=1, chunk=36), s.hn_bf16, layer["router_w"], s.router_logits)[2]
-    _, _, s.expert_ids, s.expert_wts = run_kernel(moe_topk8(self.cfg["route_scale"]),
-                                                  s.router_logits, layer["router_b"], s.expert_ids, s.expert_wts)
-    s.moe_act = run_kernel(moe_up(layer["bits"]), s.hn_bf16, layer["w13"], s.expert_ids, s.expert_wts, s.moe_act)[4]
-    s.moe_parts = run_kernel(moe_down(layer["bits"]), s.moe_act, layer["w2"], s.expert_ids, s.moe_parts)[3]
-    out_m = run_kernel(moe_reduce_sconv_add(new_n_blocks, self.D),
-                       s.moe_parts, c.mc, layer["mlp_conv"], s.residual, s.moe_raw, s.cur_x, s.streams, pos_v)
-    c.mc, s.moe_raw, s.cur_x, s.streams = out_m[1], out_m[4], out_m[5], out_m[6]
-
-    Tensor.realize(
-      s.cur_x, s.streams, c.k, c.v, c.kc, c.vc, c.ac, c.mc, s.x_qkv_bf16, s.mixed_qkv, s.mixed_mlp,
-      qkv_dst, s.q_ready, s.rel, s.attn_bf16, s.o_raw, s.a_conv, s.residual, s.hn_bf16, s.router_logits,
-      s.expert_ids, s.expert_wts, s.moe_act, s.moe_parts, s.moe_raw,
-      s.ctrl_hm3, s.ctrl_g3, s.ctrl_f3, s.ctrl_gn3, s.ctrl_out3, s.ctrl_hm1, s.ctrl_g1, s.ctrl_f1, s.ctrl_gn1, s.ctrl_out1,
-    )
-    if capture is not None:
-      Device[Device.DEFAULT].synchronize()
-      capture["hn"] = _bf16_to_f32(s.hn_bf16)
-      capture["logits"] = s.router_logits.numpy()
-      capture["ids"] = s.expert_ids.numpy()[:8]
-      capture["weights"] = s.expert_wts.numpy()[:8]
-      capture["moe"] = s.moe_raw.numpy()
-      capture["out"] = s.cur_x.numpy()
-    return new_n_blocks
-
-  def _step_impl(self, emb_t:Tensor, pos_v:UOp, tau_t:Tensor) -> Tensor:
-    s = self.s
-    s.cur_x = run_kernel(rms_norm(self.D, out_bf16=False, n_rows=1), emb_t, self.embed_norm, s.cur_x)[2]
-    s.streams = run_kernel(copy_row(self.D, src_row=0, dst_row=0, n_src=1, n_dst=5), s.cur_x, s.streams)[1]
-    n_blocks = 0
-
-    for i in range(self.loop.start):
-      n_blocks = self.run_layer(i, n_blocks, pos_v, tau_t, p=0, has_messages=False)
-
-    assert n_blocks == 1
-    pre_n_blocks = n_blocks
-    s.pre_streams = run_kernel(copy_row(self.D, src_row=0, dst_row=0, n_src=5, n_dst=2), s.streams, s.pre_streams)[1]
-    s.pre_streams = run_kernel(copy_row(self.D, src_row=0, dst_row=1, n_src=1, n_dst=2), s.cur_x, s.pre_streams)[1]
-    Tensor.realize(s.pre_streams)
-
-    for i in self.loop:
-      n_blocks = self.run_layer(i, n_blocks, pos_v, tau_t, p=0, has_messages=False)
-
-    for p in range(1, self.passes):
-      assert n_blocks == 3
-      s.prev_streams = run_kernel(copy_row(self.D, src_row=2, dst_row=0, n_src=5, n_dst=2), s.streams, s.prev_streams)[1]
-      s.prev_streams = run_kernel(copy_row(self.D, src_row=0, dst_row=1, n_src=1, n_dst=2), s.cur_x, s.prev_streams)[1]
-      Tensor.realize(s.prev_streams)
-      n_blocks = pre_n_blocks
-      s.streams = run_kernel(copy_row(self.D, src_row=0, dst_row=0, n_src=2, n_dst=5), s.pre_streams, s.streams)[1]
-      s.cur_x = run_kernel(copy_row(self.D, src_row=1, dst_row=0, n_src=2, n_dst=1), s.pre_streams, s.cur_x)[1]
-      s.streams = run_kernel(copy_row(self.D, src_row=1, dst_row=1, n_src=2, n_dst=5), s.pre_streams, s.streams)[1]
-
-      for j, i in enumerate(self.loop):
-        s.messages = run_kernel(attn_res_mix(2, 4, self.D, out_bf16=False, n_streams=2),
-                                s.prev_streams, self.message_queries[j], s.messages)[2]
-        n_blocks = self.run_layer(i, n_blocks, pos_v, tau_t, p=p, has_messages=True)
-
-    for i in range(self.loop.stop, self.n_layers):
-      n_blocks = self.run_layer(i, n_blocks, pos_v, tau_t, p=0, has_messages=False)
-
-    assert n_blocks == 4
-    s.final_h = run_kernel(attn_res_mix(n_blocks + 1, 1, self.D, out_bf16=True), s.streams, self.output_query, self.norm, s.final_h)[3]
-    assert self.unembed is not None
-    cap = self.cfg["final_logit_softcapping"]
-    s.logits = run_kernel(gemv(200064 // 64, self.D, faces=4, chunk=36, softcap=cap), s.final_h, self.unembed, s.logits)[2]
-    return s.logits.realize()
-
-  def step(self, token_id:int, pos:int, use_jit:bool=True) -> np.ndarray:
-    emb_t = _tt_f32(_f32_np(self.embed_slice[token_id : token_id + 1][0]))
-    tau_val = 1.0 + self.cfg["log_scaling_alpha"] * math.log(max((pos + 1) / self.cfg["log_scaling_n_floor"], 1.0))
-    tau_t = _tt_f32(np.array([tau_val, *([0.0] * 15)], np.float32))
-    pos_v = self.pos_var.bind(pos)
-    logits_t = self._step_jit(emb_t, pos_v, tau_t) if use_jit else self._step_impl(emb_t, pos_v, tau_t)
-    Device[Device.DEFAULT].synchronize()
-    return logits_t.numpy()[:self.unpadded_vocab]
+    unembed(s.streams, self.norm, self.output_query, self.unembed, s.logits, s.best, n_s=5, cap=self.cfg["final_logit_softcapping"])
+    next_token(s.best, s.tokens, s.out, pos)
+    self.realize()
+  def generate(self, prompt:list[int], n:int) -> Iterator[int]:
+    """The argmax tokens after a prompt"""
+    self.reset(prompt)
+    for i in range(len(prompt) + n - 1):
+      self.body(pos:=self.pos.bind(i))
+      if i < len(prompt) - 1: continue
+      self.head(pos)
+      yield int(self.s.out.numpy()[0])
 
 # =============================================================================
-# Section 3: Golden Layer Validation, Tokenizer & Generation CLI
+# The check against golden activations, and the CLI
 # =============================================================================
 
-def _rel_err(a:np.ndarray, b:np.ndarray) -> float:
-  a, b = a.astype(np.float64), b.astype(np.float64)
-  denom = np.linalg.norm(b)
-  return float(np.linalg.norm(a - b) / (denom if denom > 0 else 1.0))
+def check_golden(model:Inkling2Mini, layer:int, p:int, n_tokens:int):
+  g = np.load(WEIGHTS / f"golden/{layer}_{p}_decode.npz")
+  streams, s, errs, hits = g["streams"], model.s, dict[str, list[float]](), 0  # streams: [rows, tokens, D]
+  n_tokens, t0 = min(n_tokens, streams.shape[1]), time.perf_counter()
+  model.reset([])
+  for i in range(n_tokens):
+    pos, was = model.pos.bind(i), np.pad(streams[:, i], ((0, 9 - len(streams)), (0, 0)))
+    s.streams = tt(was)
+    if p: s.messages = tt(np.pad(g["messages"][:, i], ((first:=4*(layer - model.loop.start), 44 - first), (0, 0))))
+    row = model.attention(layer, len(streams) - 1, pos, p)
+    model.realize()
+    qkv, res = s.qkv.numpy(), s.streams.numpy().reshape(9, D)[row]
+    model.mlp(layer, row, pos, p)
+    model.realize()
+    out = s.streams.numpy().reshape(9, D)[row]
+    got = dict(sink=qkv[QKV_SINK_ROW*16:][:24], gate=1 / (1 + np.exp(-qkv[3072:6144])), attn=bf16_np(s.attn), a=res - was[row], hn=bf16_np(s.hn),
+               logits=s.router.numpy().reshape(2, 128).sum(0), weights=s.wts.numpy()[:8], moe=s.parts.numpy().reshape(3, D).sum(0), out=out)
+    ids = s.ids.numpy()[:8]
+    hits += np.isin(ids, g["ids"][i]).sum()
+    for k,v in got.items():
+      want = g[k][i].astype(np.float64)
+      if k != "weights" or np.array_equal(ids, g["ids"][i]): errs.setdefault(k, []).append(np.linalg.norm(v - want) / np.linalg.norm(want))
+  print(f"\n=== Golden {layer}_{p}: {n_tokens} tokens in {time.perf_counter() - t0:.2f}s, {hits}/{8*n_tokens} experts the same ===")
+  for k,v in errs.items():
+    print(f"  {k:8s} mean={np.mean(v):.4e} max={np.max(v):.4e}", flush=True)
+    assert np.mean(v) < 1.5e-2, f"layer {layer}_{p}: {k} is off by {np.mean(v):.4e}"
 
-def check_golden(model:Inkling2Mini, layer_idx:int, pass_idx:int, n_tokens:int=31):
-  g = np.load(GOLDEN_DIR / f"{layer_idx}_{pass_idx}_decode.npz")
-  streams = g["streams"]  # [N_s, T, D]
-  has_msg = "messages" in g.files
-  messages = g["messages"] if has_msg else None
-  n_s, T, D = streams.shape
-  n_blocks = n_s - 1
-  T = min(T, n_tokens)
-
-  model.reset()
-  s = model.s
-  errs: dict[str, list[float]] = {k: [] for k in ("xq", "xk", "xv", "q", "rel", "sink", "gate", "attn", "a", "hn", "logits", "weights", "moe", "out")}
-  id_matches = id_total = 0
-
-  t0 = time.perf_counter()
-  for pos in range(T):
-    for b in range(n_blocks):
-      s.streams = run_kernel(copy_row(D, src_row=0, dst_row=b, n_src=1, n_dst=5), _tt_f32(streams[b, pos]), s.streams)[1]
-    s.cur_x = _tt_f32(streams[n_blocks, pos])
-    s.streams = run_kernel(copy_row(D, src_row=0, dst_row=n_blocks, n_src=1, n_dst=5), s.cur_x, s.streams)[1]
-    if has_msg:
-      assert messages is not None
-      s.messages = _tt_f32(messages[:, pos])
-
-    tau_val = 1.0 + model.cfg["log_scaling_alpha"] * math.log(max((pos + 1) / model.cfg["log_scaling_n_floor"], 1.0))
-    tau_t = _tt_f32(np.array([tau_val, *([0.0] * 15)], np.float32))
-
-    cap: dict[str, np.ndarray] = {}
-    model.run_layer(layer_idx, n_blocks, model.pos_var.bind(pos), tau_t, p=pass_idx, has_messages=has_msg, capture=cap)
-
-    for k in errs:
-      if k == "weights":
-        if np.array_equal(cap["ids"], g["ids"][pos]): errs[k].append(_rel_err(cap[k], g[k][pos]))
-      else:
-        errs[k].append(_rel_err(cap[k], g[k][pos]))
-    id_matches += int(np.sum(np.isin(cap["ids"], g["ids"][pos])))
-    id_total += 8
-
-  dt = time.perf_counter() - t0
-  print(f"\n=== Golden {layer_idx}_{pass_idx} ({T} tokens in {dt:.2f}s, {dt/T*1000:.1f} ms/tok) ===", flush=True)
-  print(f"  expert set overlap: {id_matches}/{id_total} ({100*id_matches/id_total:.1f}%)", flush=True)
-  for k, vs in errs.items():
-    if vs: print(f"  {k:8s}: mean={np.mean(vs):.4e}  max={np.max(vs):.4e}  pos0={vs[0]:.4e}  last={vs[-1]:.4e}", flush=True)
-  for k in ("xq", "xk", "xv", "q", "sink", "gate", "attn", "a", "hn", "logits"):
-    assert np.mean(errs[k]) < 1.5e-2, f"Layer {layer_idx}_{pass_idx} stage {k} error too high: {np.mean(errs[k]):.4e}"
-  assert np.mean(errs["out"]) < 1.2e-1, f"Layer {layer_idx}_{pass_idx} out error too high: {np.mean(errs['out']):.4e}"
-
-def load_tokenizer(path:Path=TOKENIZER_DIR):
+def load_tokenizer():
   import tiktoken
-  ranks = {}
-  for line in (path / "tiktoken/tokenizer.model").read_text().splitlines():
-    if line:
-      tok, rank = line.split()
-      ranks[base64.b64decode(tok)] = int(rank)
-  tc = json.loads((path / "tokenizer_config.json").read_text())
-  special = {v["content"]: int(k) for k, v in tc["added_tokens_decoder"].items()}
+  lines = (WEIGHTS / "nvfp4/tiktoken/tokenizer.model").read_text().split()
+  special = json.loads((WEIGHTS / "nvfp4/tokenizer_config.json").read_text())["added_tokens_decoder"]
   pat = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
-  return tiktoken.Encoding(name="inkling2", pat_str=pat, mergeable_ranks=ranks, special_tokens=special)
+  return tiktoken.Encoding(name="inkling2", pat_str=pat, mergeable_ranks={base64.b64decode(t): int(r) for t,r in zip(lines[::2], lines[1::2])},
+                           special_tokens={v["content"]: int(k) for k,v in special.items()})
 
 def main():
-  ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--golden", action="store_true", help="validate layers 0_0, 1_0, 5_0, 6_1 against golden npz files")
+  ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap.add_argument("--golden", action="store_true", help="check layers 0, 1, 5 and pass 1 of 6 against golden activations")
   ap.add_argument("--prompt", default="The capital of France is")
-  ap.add_argument("--tokens", type=int, default=None, help="tokens to generate (default 24) or golden steps (default 31)")
+  ap.add_argument("--tokens", type=int, help="to generate (default 24), or golden steps (default 31)")
   ap.add_argument("--max-ctx", type=int, default=1024)
-  ap.add_argument("--no-jit", action="store_true")
   args = ap.parse_args()
-
   if args.golden:
-    n_tok = 31 if args.tokens is None else args.tokens
-    model = Inkling2Mini(layers_to_load=[0, 1, 5, 6], load_lm_head=False, max_ctx=128)
-    for li, pi in ((0, 0), (1, 0), (5, 0), (6, 1)):
-      check_golden(model, li, pi, n_tokens=n_tok)
-    Device[Device.DEFAULT].synchronize()
-    print(f"\nALL 4 GOLDEN LAYERS (0_0, 1_0, 5_0, 6_1) PASSED ACROSS ALL {n_tok} TOKENS!")
-    return
+    model = Inkling2Mini(max_ctx=128, layers=[0, 1, 5, 6], head=False)
+    for layer,p in ((0, 0), (1, 0), (5, 0), (6, 1)): check_golden(model, layer, p, args.tokens or 31)
+    return print("\nALL GOLDEN LAYERS PASSED")
 
-  n_tok = 24 if args.tokens is None else args.tokens
-  enc = load_tokenizer()
-  prompt_ids = enc.encode(args.prompt, allowed_special="all")
-  print(f"Prompt ({len(prompt_ids)} tokens): {args.prompt!r}", flush=True)
-
-  model = Inkling2Mini(weights_path=DEFAULT_WEIGHTS, config_path=DEFAULT_CONFIG, max_ctx=args.max_ctx)
-  eos = model.cfg.get("eos_token_id", 200006)
-  seq, gen_ids, jit_times = list(prompt_ids), [], []
-
-  t_start = time.perf_counter()
-  for pos in range(len(prompt_ids) + n_tok - 1):
-    t0 = time.perf_counter()
-    logits = model.step(seq[pos], pos, use_jit=not args.no_jit)
-    dt = time.perf_counter() - t0
-    if pos >= 2: jit_times.append(dt)
-    if pos >= len(prompt_ids) - 1:
-      nxt = int(np.argmax(logits))
-      seq.append(nxt); gen_ids.append(nxt)
-      top5 = np.argsort(-logits)[:5]
-      top5_str = ", ".join(f"{enc.decode([int(k)])!r}({logits[k]:.2f})" for k in top5)
-      print(f"  pos={pos:3d} ({dt*1000:6.2f} ms) -> {nxt:6d} {enc.decode([nxt])!r:14s} | top5: {top5_str}", flush=True)
-      if nxt == eos: break
-    else:
-      print(f"  prefill pos={pos:3d} ({dt*1000:6.2f} ms) tok={seq[pos]} {enc.decode([seq[pos]])!r}", flush=True)
-
-  if jit_times:
-    med, mean = float(np.median(jit_times)), float(np.mean(jit_times))
-    print(f"\nDecode speed (pos>=2, n={len(jit_times)}): median={med*1000:.2f} ms/tok ({1/med:.2f} tok/s), mean={mean*1000:.2f} ms/tok ({1/mean:.2f} tok/s)")
-  print(f"Generated ({len(gen_ids)} tokens in {time.perf_counter() - t_start:.2f}s):\n{enc.decode(gen_ids)}")
+  enc, model = load_tokenizer(), Inkling2Mini(max_ctx=args.max_ctx)
+  prompt, out, times = enc.encode(args.prompt, allowed_special="all"), [], [time.perf_counter()]
+  print(args.prompt, end="", flush=True)
+  for tok in model.generate(prompt, args.tokens or 24):
+    if tok == model.cfg.get("eos_token_id", 200006): break
+    out.append(tok)
+    times.append(time.perf_counter())
+    print(enc.decode([tok]), end="", flush=True)
+  # the first token is after the prompt, the next two while the JIT captures
+  if len(times) > 4: print(f"\n\n{len(out)} tokens, {(ms:=np.median(np.diff(times)[2:])*1e3):.2f} ms each ({1e3/ms:.1f} tok/s)")
 
 if __name__ == "__main__": main()
