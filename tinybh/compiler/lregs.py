@@ -269,6 +269,8 @@ class Select:
       for m,c,mode in ((s[0], s[1], sub), (s[1], s[0], sub//2)):
         if (p:=product(m)) is None: continue
         if c.op is Ops.MUL and is_const(c.src[1], -1.0) and self.least(c) is None: c, mode = c.src[0], mode ^ 2
+        # the rest of a sum before the loads of its last product: a dot product then holds 3 LRegs, not 2 for each of its terms
+        if c.op is Ops.ADD and all(x.op is Ops.PARAM or x.op is Ops.CALL and x.body.arg.code is SF.AT for x in p[:2]): self(c)
         return self.mad(self(p[0]), self(p[1]), self(c), mode ^ p[2])
       return self.mad(self.const(0x3f800000), self(s[0]), self(s[1]), sub)
     if u.op is Ops.MUL and flt: return self.mad(self(s[0]), self(s[1]), self.const(0))

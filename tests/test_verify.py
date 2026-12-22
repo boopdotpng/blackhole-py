@@ -115,18 +115,22 @@ class TestGraphAnalyzerAndLeanExport(unittest.TestCase):
     self.assertIn("FPU_HIFI1", codes)
 
   def test_analyze_inkling_kernels_and_export_lean(self):
-    from examples.inkling import attend, moe_up, rms_norm
-    s_rms = rms_norm(2304, out_bf16=True)(
-      UOp.param(0, dtypes.float32, 2304), UOp.param(1, dtypes.float32, 2304), UOp.param(2, dtypes.uint16, 2304)
+    from examples.inkling import attend, moe_up, route
+    # route includes RMS norm (rsqrt + dstReduce) and BF16 pack narrowing
+    s_route = route(
+      UOp.param(0, dtypes.float32, 2304), UOp.param(1, dtypes.float32, 2304),
+      UOp.param(2, dtypes.uint16, 8 * 2 * 2 * 36 * 256), UOp.param(3, dtypes.uint16, 2304),
+      UOp.param(4, dtypes.float32, 256), n_s=1,
     )
-    rep_rms = analyze_kernel(s_rms)
-    self.assertIn("rsqrt", rep_rms.sfpu_ops)
-    self.assertTrue(any(st.kind == "dstReduce" for st in rep_rms.steps))
-    self.assertTrue(any(h.code == "PACK_NARROW" for h in rep_rms.hazards))
+    rep_route = analyze_kernel(s_route)
+    self.assertIn("rsqrt", rep_route.sfpu_ops)
+    self.assertTrue(any(st.kind == "dstReduce" for st in rep_route.steps))
+    self.assertTrue(any(h.code == "PACK_NARROW" for h in rep_route.hazards))
 
-    s_moe = moe_up(bits=4)(
+    s_moe = moe_up(
       UOp.param(0, dtypes.uint16, 2304), UOp.param(1, dtypes.uint8, 128 * 2 * 18 * 144 * 576),
       UOp.param(2, dtypes.int32, 16), UOp.param(3, dtypes.float32, 16), UOp.param(4, dtypes.uint16, 8 * 1152),
+      bits=4,
     )
     rep_moe = analyze_kernel(s_moe)
     self.assertTrue(rep_moe.has_mcast)
@@ -134,11 +138,12 @@ class TestGraphAnalyzerAndLeanExport(unittest.TestCase):
     self.assertIn("tanh", rep_moe.sfpu_ops)
     self.assertIn("sigmoid", rep_moe.sfpu_ops)
 
-    s_att = attend(1024, sliding=True)(
-      UOp.param(0, dtypes.float32, 3072), UOp.param(1, dtypes.float32, 8 * 1024 * 128),
-      UOp.param(2, dtypes.float32, 8 * 1024 * 128), UOp.param(3, dtypes.float32, 24 * 1024),
-      UOp.param(4, dtypes.float32, 136 * 64), UOp.param(5, dtypes.uint16, 3072),
-      Variable("pos", 0, 1023),
+    s_att = attend(
+      UOp.param(0, dtypes.float32, 138 * 64), UOp.param(1, dtypes.float32, 24 * 128),
+      UOp.param(2, dtypes.float32, 24 * 16), UOp.param(3, dtypes.uint16, 16 * 4 * 256),
+      UOp.param(4, dtypes.float32, 1024), UOp.param(5, dtypes.float32, 16 * 1024 * 128),
+      UOp.param(6, dtypes.uint16, 3072), Variable("pos", 0, 1023),
+      ctx=1024, full=False,
     )
     rep_att = analyze_kernel(s_att)
     self.assertIn("exp", rep_att.sfpu_ops)
