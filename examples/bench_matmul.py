@@ -1,5 +1,5 @@
 """The matmul of matmul.py on random BF16 data: checked against numpy on some of the cores, and timed.
-python3 -m examples.bench_matmul, on the second card DEV=:1+TT python3 -m examples.bench_matmul"""
+python3 -m examples.bench_matmul, on the second card TT_DEVICES=1 python3 -m examples.bench_matmul"""
 import contextlib, io
 import numpy as np
 from tinybh import Device, Tensor, grid

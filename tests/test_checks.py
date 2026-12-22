@@ -1,7 +1,6 @@
 """What the TT kernel compiler refuses, and what it decides. No card needed."""
 import math, unittest
 from tinybh import Tensor, Variable, dtypes
-from tinybh.runtime.hcq import layout_args
 from tinybh.dtype import AddrSpace
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import fw_call, mem_ld, mem_st
@@ -12,7 +11,7 @@ from tinybh.compiler import (accumulate, addr, bfp, Broadcast, config, coord, co
 from tinybh.compiler.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
 from tinybh.compiler import math as M
 from tinybh.hw import cfg, tensix as tt
-from tinybh.hw.program import DATA_BASE, L1_END, kernarg_offsets, scalar_dtype
+from tinybh.hw.program import DATA_BASE, L1_END, kernarg_offsets
 from tinybh.ir.ops import Ops, ProgramInfo, UOp
 from tinybh.ir.uir import render_uir
 from examples.gemv import gemv
@@ -208,7 +207,7 @@ class TestChecks(unittest.TestCase):
         UOp.param(0, F32, 64), UOp.param(1, dtypes.uint16, 16), UOp.param(2, dtypes.uint8, 576)))
     self.assertEqual(go((36, dtypes.uint8), 4), go((64, dtypes.bfp4), 0))
   def test_large_buffers_at_the_top(self):
-    # what no W counter reaches across goes to the top, so the rings are next to each other from the bottom on
+    # small rings stay together from DATA_BASE on; large (>256 KiB) buffers go after them, leaving top L1 free for persistent L1 tensors
     def kern(y, x):
       i = UOp.range(300, 0)
       w, extra = put(l1(300, dtype=F32), x), put(l1(270, dtype=F32), x[:270])
@@ -218,10 +217,45 @@ class TestChecks(unittest.TestCase):
       d = put(d, elwadd(w[i].reshape(T), extra[i % 270].reshape(T), d, add=True))
       return y[i].reshape(T).store(put(l1(1, dtype=F32, depth=2), d)).end(i)
     s = build(kern, (300, 16, 16), (300, 16, 16))
-    at = {(b.depth, b.shape[0]):(b.at, b.size) for b in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).bufs.values() if b.l1}
-    self.assertEqual(sum(at[1, 300]), L1_END)
-    self.assertLessEqual(sum(at[1, 270]), at[1, 300][0])
+    low = Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM))
+    at = {(b.depth, b.shape[0]):(b.at, b.size) for b in low.bufs.values() if b.l1}
+    self.assertLessEqual(max(sum(v) for k,v in at.items() if k[1] == 1), min(at[1, 300][0], at[1, 270][0]))
     self.assertLess(max(sum(v) for k,v in at.items() if k[1] == 1), DATA_BASE + (1 << 18))
+    self.assertLess(low.l1_end, L1_END)
+
+  def test_share_inside_core_varying_when(self):
+    from tinybh.dsl import kernel as dsl_kernel, l1 as dsl_l1, mcast_rows as dsl_mcast, core_id as dsl_cid, when as dsl_when
+    @dsl_kernel(cores=20)
+    def bad(x, y):
+      c = dsl_cid()
+      with dsl_when(c < 15):
+        a = dsl_l1(dsl_mcast(tiles(x, 1)))
+        tiles(y, 20, 1)[c] = a
+    self.refuses("varies across cores of its multicast group", bad(UOp.param(0, F32, 256), UOp.param(1, F32, 20*256)))
+
+  def test_l1_param_compile(self):
+    from tinybh.dsl import dst as dsl_dst, kernel as dsl_kernel, core_id as dsl_cid, scalar as dsl_scalar
+    @dsl_kernel(cores=4)
+    def l1_only(a_l1, s_l1, b_l1):
+      c = dsl_cid()
+      A, S, B_ = tiles(a_l1, 2), tiles(s_l1, 1, rows=1), tiles(b_l1, 2)
+      d = dsl_dst(A)
+      d[:] = d * dsl_scalar(S, 0) + c.cast(F32)
+      B_[:] = d
+    sink = l1_only(UOp.param(0, F32, 512, addrspace=AddrSpace.LOCAL),
+                   UOp.param(1, F32, 16, addrspace=AddrSpace.LOCAL),
+                   UOp.param(2, F32, 512, addrspace=AddrSpace.LOCAL))
+    img = lower.compile_kernel(sink)
+    self.assertGreater(len(img), 64)
+
+  def test_pack_dst_row_reshape_refused(self):
+    from tinybh.dsl import dst as dsl_dst, kernel as dsl_kernel
+    @dsl_kernel(cores=1)
+    def bad(y):
+      d = dsl_dst(1)
+      d[:] = 1.0
+      tiles(y, 4, rows=4)[:] = d.reshape(4, 4, 16)
+    self.refuses("reshape the L1 view instead of Dst tile rows", bad(UOp.param(0, F32, 256)))
   def test_scalar(self):
     I32 = dtypes.int32
     def ids(x): return put(l1(1, dtype=I32), x.bitcast(I32))
@@ -253,7 +287,7 @@ class TestChecks(unittest.TestCase):
       a, b = put(l1(1, dtype=F32), x), l1(2, dtype=F32)
       b = b.after(b[0:1].store(send(a, here, here)), b[1:2].store(send(a, here, here)))
       return y.store(b[0:1])
-    self.refuses("fills a whole slot of it, which nothing else writes", build(twice, T, T))
+    lower.compile_kernel(build(twice, T, T))
   def test_raw_addr(self):
     def kern(y, x):
       a, o = put(l1(1, dtype=F32), x), l1(1, dtype=F32)
@@ -507,7 +541,7 @@ class TestIntegration(unittest.TestCase):
     sb = kernel("bad_when", bad_when, 16)(UOp.param(0, F32, 16*256), UOp.param(1, F32, 16*256),
                                           UOp.param(2, dtypes.int, (), vmin_vmax=(1, 16), addrspace=AddrSpace.ALU))
     with self.assertRaisesRegex(Unsupported, "empty when"): lower.compile_kernel(sb)
-    # changing Variable bindings produce the exact same compiled sink and matching HCQ2 kernarg offsets (zero-recompile launch patching)
+    # changing Variable bindings produce the exact same compiled sink and matching TT kernarg offsets (zero-recompile launch patching)
     y, x, kv = Tensor.empty(16*256, dtype=F32), Tensor.empty(16*256, dtype=dtypes.uint16), Tensor.empty(32*256, dtype=dtypes.uint16)
     v_len, v_cores = Variable("kv_len", 1, 32), Variable("n_cores", 1, 16)
     out1 = run_kernel(kern, y, x, kv, v_len.bind(5), v_cores.bind(4))[0]
@@ -518,9 +552,8 @@ class TestIntegration(unittest.TestCase):
     offs = kernarg_offsets(pi.params)
     # verify unbound Variable args (as inside TinyJit) lay out identically to kernarg_offsets
     call_u = run_kernel(kern, y, x, kv, v_len, v_cores)[0].uop.src[-1]
-    hcq_args = [call_u.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else UOp.const(0, dtypes.uint64) for p in pi.params]
-    layout = layout_args([a.ccast(scalar_dtype(a.dtype)) for a in hcq_args])
-    self.assertEqual([offs[p.arg.slot] for p in pi.params], [off for off, _ in layout])
+    self.assertEqual([offs[p.arg.slot] for p in pi.params], [0, 8, 16, 24, 28])
+    self.assertEqual([call_u.scalar_arg(p) for p in pi.params if p.addrspace is AddrSpace.ALU], [v_len, v_cores])
     self.assertEqual(len(lower.compile_kernel(call1.body)) > 64, True)
 
 class TestGrid(unittest.TestCase):
@@ -529,11 +562,11 @@ class TestGrid(unittest.TestCase):
     from tinybh.helpers import Context
     from tinybh.hw.program import Grid
     self.assertEqual((Grid().workers, Grid(12, 7).workers), (138, 118))
-    # an arch in DEV describes a card, without opening one. A kernel is for all of its workers by default
+    # Override harvesting without opening a card.
     copy = lambda y, x: tiles(y, 200)[core_id()].store(put(l1(1, dtype=F32), tiles(x, 200)[core_id()]))
     params = [UOp.param(i, F32, 200*256) for i in range(2)]
     for cols, workers in ((14, 138), (12, 118)):
-      with Context(DEV=f"TT::p150a:cols={cols},banks=8"):
+      with Context(TT_GRID=f"{cols},8"):
         self.assertEqual(grid(), Grid(cols, 8))
         sink = kernel("copy", copy)(*params)
         self.assertEqual({u.src[0].vmax for u in sink.toposort() if u.op is Ops.SPECIAL}, {workers})

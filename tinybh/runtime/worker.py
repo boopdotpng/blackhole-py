@@ -2,11 +2,11 @@ import multiprocessing, multiprocessing.util, atexit, signal, sys, os, threading
 from multiprocessing.context import SpawnContext, SpawnProcess
 from tinybh.helpers import Context, getenv, PARALLEL
 
-# generic pool of worker processes for parallel compilation, shared by kernel lowering and BEAM search
+# generic pool of worker processes for parallel compilation
 
 # workers should not open devices and should ignore ctrl c and should not launch VIZ and should exit when the parent dies
 def _init_worker():
-  Context(ALLOW_DEVICE_USAGE=0, VIZ=0, TRACK_MATCH_STATS=0).__enter__()
+  Context(ALLOW_DEVICE_USAGE=0, VIZ=0, PMC=0, TRACK_MATCH_STATS=0).__enter__()
   signal.signal(signal.SIGINT, signal.SIG_IGN)
   threading.Thread(target=lambda: (multiprocessing.parent_process().join(), os._exit(0)), daemon=True).start() # type: ignore[union-attr]
 
@@ -41,7 +41,7 @@ def get_worker_pool():
   global worker_pool
   if multiprocessing.current_process().daemon or PARALLEL == 0: return None
   if worker_pool is None:
-    worker_pool = _WorkerContext().Pool(PARALLEL.value, _init_worker, (), getenv("BEAM_MAX_TASKS_PER_CHILD", 16))
+    worker_pool = _WorkerContext().Pool(PARALLEL.value, _init_worker, (), getenv("TT_MAX_TASKS_PER_CHILD", 16))
     @atexit.register
     def close_pool(pool=worker_pool): pool.close()
   return worker_pool

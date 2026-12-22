@@ -43,7 +43,7 @@ def unary(op, x:np.ndarray) -> np.ndarray:
     return one(y, i).store(put(l1(1, dtype=F32, depth=2), put(d, op(d)))).end(i)
   return run(k, x.shape, x)
 
-@unittest.skipUnless(Device.DEFAULT.startswith("TT"), "needs the card")
+@unittest.skipUnless(Device.available(), "needs the card")
 class TestOps(unittest.TestCase):
   # ***** FPU *****
   def matmul(self, m, n, r=16, phases=0, depth=2, k=8, tol=2e-3):
@@ -111,11 +111,11 @@ class TestOps(unittest.TestCase):
       return one(tiles(y, 9), i).store(put(l1(1, dtype=F32, depth=2), put(e, sfpu(lambda e, f, m: e + f*m, e, f, m)))).end(i)
     k = np.arange(9)[:, None, None]*3 - 4
     ref = a + ((a + b)*k)[:, 5:6]*a.max((1, 2), keepdims=True)
-    for launch in range(3):
+    for iteration in range(3):
       y = run_kernel(kernel("halves", op, 1), Tensor(np.zeros(a.size, np.float32)).realize(), Tensor(x.reshape(-1)).realize(),
                      Variable("s", 0, 7).bind(3))[0].realize()
       Device[Device.DEFAULT].synchronize()
-      with self.subTest(launch=launch): close(y.numpy().reshape(a.shape), ref, 3e-3)
+      with self.subTest(launch=iteration): close(y.numpy().reshape(a.shape), ref, 3e-3)
   def test_dst_operand_16(self):
     # a bf16 operand in Dst beside a result of 32 bits, with 4 rows in SrcB
     a, b = rand(2, 16, 16), rand(1, 16, 16, seed=1)

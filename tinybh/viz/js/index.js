@@ -135,7 +135,14 @@ const drawGraph = (data) => {
 
 // ** UOp graph
 
-let workerUrl = null, worker = null;
+let workerUrl = null, worker = null, busy = false;
+function cancelLayout() {
+  if (!busy) return;
+  worker.terminate();
+  worker = null;
+  busy = false;
+  updateProgress(Status.COMPLETE);
+}
 async function initWorker() {
   const resp = await Promise.all(["/assets/dagrejs.github.io/project/dagre/latest/dagre.min.js","/js/worker.js"].map(u => fetch(u)));
   workerUrl = URL.createObjectURL(new Blob([(await Promise.all(resp.map((r) => r.text()))).join("\n")], { type: "application/javascript" }));
@@ -143,11 +150,13 @@ async function initWorker() {
 
 function renderDag(layoutSpec, { recenter }) {
   // start calculating the new layout (non-blocking)
+  cancelLayout();
   updateProgress(Status.STARTED, "Rendering new graph...");
-  if (worker != null) worker.terminate();
-  worker = new Worker(workerUrl);
+  worker ??= new Worker(workerUrl);
+  busy = true;
   worker.postMessage(layoutSpec);
   worker.onmessage = (e) => {
+    busy = false;
     if (e.data.error) {
       updateProgress(Status.ERR, "Error in graph layout:\n"+e.data.error);
       return;
@@ -178,14 +187,147 @@ function renderDag(layoutSpec, { recenter }) {
     anchor = null;
   };
   worker.onerror = (e) => {
+    cancelLayout();
     e.preventDefault();
     updateProgress(Status.ERR, "Error in graph layout:\n"+e.message);
   }
 }
 
+// ** Blackhole views
+
+function simpleTable(root, columns, rows) {
+  const table = root.append("table");
+  table.append("thead").append("tr").selectAll("th").data(columns).join("th").text(d => d);
+  const tr = table.append("tbody").selectAll("tr").data(rows).join("tr").attr("class","main-row");
+  tr.selectAll("td").data(d => d).join("td").text(d => d ?? "–");
+  return tr;
+}
+
+function renderSummary(root, rows) {
+  if (!rows.length) return;
+  root.append("h3").text("Kernels by total time");
+  const metrics = ["FPU %","SFPU %","unpackA %","unpackB %","pack %"].filter(k => rows.some(r => r.pmc?.[k] != null));
+  const rate = v => v == null ? "–" : (v/1e9).toFixed(1);
+  const tr = simpleTable(root, ["Kernel","Total µs","Run %","Launches","Avg µs","GFLOPS","DRAM GB/s","L1 GB/s", ...metrics],
+    rows.map(r => [parseColors(r.name).map(t => t.st).join(""),r.us.toFixed(2),r.pct.toFixed(2),r.count,r.avg_us.toFixed(2),
+      rate(r.rates.FLOPS),rate(r.rates["B/s DRAM"]),rate(r.rates["B/s L1"]), ...metrics.map(k => r.pmc?.[k])]));
+  tr.attr("data-ref", (_,i) => rows[i].ref);
+  tr.filter((_,i) => rows[i].ref != null).attr("tabindex",0).on("click", function() { switchCtx(Number(this.dataset.ref)); })
+    .on("keydown", function(e) { if (e.key === "Enter") { e.stopPropagation(); this.click(); } });
+}
+
+function renderLayout(root, {l1,dst}) {
+  const hex = n => "0x"+n.toString(16).padStart(6,"0");
+  const color = i => d3.schemeTableau10[i%10];
+  const aliases = r => r.aliases?.join(", ") || "–";
+  root.append("h3").text(`L1 · ${l1.pct.toFixed(2)}% allocated or reserved · ${l1.free.toLocaleString()} B free`);
+  root.append("p").attr("class","muted").text(`0x0 – ${hex(l1.size)} · end addresses exclusive · shared storage counted once`);
+  const bar = root.append("div").attr("class","map-bar");
+  const bg = (r,i) => r.kind === "free" ? "#252836" : r.kind === "reserved" ? ["#606987","#b9a8ea","#5484b4","#39658e"][i] : color(r.slot);
+  bar.selectAll("span").data(l1.regions).join("span").style("left",r => 100*r.base/l1.size+"%").style("width",r => 100*r.size/l1.size+"%")
+    .style("background",bg).attr("title",r => `${r.name} · ${hex(r.base)} · ${r.size.toLocaleString()} B`);
+  simpleTable(root,["Region","Base","End","Bytes","Slot","Depth","B / slot","Aliases"],
+    l1.regions.map(r => [r.name,hex(r.base),hex(r.base+r.size),r.size.toLocaleString(),r.slot,r.depth,r.slot_bytes,aliases(r)]))
+    .select("td").style("border-left",(_,i) => "4px solid "+bg(l1.regions[i],i));
+  root.append("h3").text(`Dst · ${dst.used_rows} / ${dst.rows} physical rows · ${dst.pct.toFixed(2)}%`);
+  root.append("p").attr("class","muted").text("Logical tile slots by operand width. Both formats share physical storage. Hover for buffer names.");
+  for (const bits of [32,16]) {
+    const half = bits === 32 ? 16 : 32;
+    for (let h=0; h<2; h++) {
+      root.append("p").attr("class","muted").text(`${bits}-bit · half ${h}`);
+      const slots = root.append("div").attr("class","slots");
+      for (let i=h*half; i<(h+1)*half; i++) {
+        const hits = dst.buffers.filter(b => b.bits === bits && b.starts.some(a => a <= i && i < a+b.tiles));
+        const cell = slots.append("span").text(i).attr("title",hits.map(b => b.name).join("\n") || "Unused at this width");
+        if (hits.length) cell.style("background",color(hits[0].slot)).style("color","#08090e");
+      }
+    }
+  }
+  simpleTable(root,["Buffer","Slot","Tile starts","Tiles","Rows / tile","Depth","Aliases"],
+    dst.buffers.map(r => [r.name,r.slot,r.starts.join(", "),r.tiles,r.rows,r.depth,aliases(r)]))
+    .select("td").style("border-left",(_,i) => "4px solid "+color(dst.buffers[i].slot));
+}
+
+function renderSwimlane(root, {lanes,events}) {
+  root.append("p").attr("class","muted").text("Schedule order, top to bottom. Dashed arrows return credits from a previous epoch. Hover a handoff for its buffer.");
+  const box = root.append("div").attr("class","lanes");
+  box.append("div").attr("class","lane-head").selectAll("b").data(lanes).join("b").text(d => d);
+  const w = 212, h = 38, width = w*lanes.length, height = h*events.length;
+  const svg = box.append("svg").attr("viewBox",`0 0 ${width} ${height}`).attr("width","100%");
+  const palette = d3.scaleOrdinal(d3.schemeTableau10);
+  const edges = new Map();
+  for (const i of lanes.keys()) svg.append("rect").attr("x",i*w).attr("width",w-1).attr("height",height).attr("fill",i%2 ? "#11131c" : "#161925");
+  const links = svg.append("g");
+  for (const [i,e] of events.entries()) {
+    const y = (i+0.5)*h, x = (lanes.indexOf(e.lane)+0.5)*w;
+    const group = svg.append("g");
+    const text = group.append("text").attr("y",y+4).attr("fill","#dae0f5");
+    if (!e.lane) {
+      text.attr("x",12+e.depth*16).text(e.label).attr("fill","#9aa5ce");
+      group.append("line").attr("x1",0).attr("x2",width).attr("y1",y-15).attr("y2",y-15).attr("stroke","#35394b");
+      continue;
+    }
+    const color = e.resource ? palette(e.resource) : "#343a51";
+    group.insert("rect","text").attr("x",x-88).attr("y",y-13).attr("width",176).attr("height",26).attr("rx",4)
+      .attr("fill","#222637").attr("stroke",color);
+    const label = e.resource ? `${e.kind} ${e.resource}` : e.label;
+    text.attr("x",x).attr("text-anchor","middle").text(label.length > 23 ? label.slice(0,22)+"…" : label);
+    group.append("title").text(e.label+(e.lag ? " · previous epoch" : ""));
+    if (!e.resource) continue;
+    if (!edges.has(e.edge)) edges.set(e.edge,{color,lag:e.lag,label:e.label});
+    edges.get(e.edge)[e.kind] = {x,y};
+  }
+  for (const {POST:p,WAIT:q,color,lag,label} of edges.values()) {
+    const dir = q.x > p.x ? 1 : -1, end = q.x-dir*89, elbow = p.x+dir*99;
+    links.append("path").attr("d",`M${p.x+dir*88} ${p.y} H${elbow} V${q.y} H${end}`).attr("fill","none")
+      .attr("stroke",color).attr("stroke-width",1.6).attr("stroke-dasharray",lag ? "5 4" : null).append("title").text(label);
+    links.append("path").attr("d",`M${end} ${q.y} l${-dir*8} -5 v10 Z`).attr("fill",color);
+    if (lag) links.append("text").attr("x",end-dir*12).attr("y",q.y-5).attr("text-anchor",dir>0 ? "end" : "start").attr("fill",color).text("lag "+lag);
+  }
+}
+
+function renderListing(root, bar, view) {
+  const code = root.append("div").attr("class","listing");
+  function show(diff) {
+    bar.selectAll(".mode").classed("active", (_,i) => Boolean(i) === diff);
+    const lines = diff ? view.pass_diff : view.instructions;
+    code.selectAll("div").data(lines.length ? lines : [diff ? "No changes" : "Empty stream"]).join("div")
+      .attr("data-line",(_,i) => diff ? "" : i+1).attr("class",s => diff && s.startsWith("+") ? "add" : diff && s.startsWith("-") ? "del" : null)
+      .html(s => hljs.highlight(s,{language:"tensix"}).value);
+  }
+  bar.append("button").attr("class","btn mode").text("Listing").on("click",() => show(false));
+  if (view.previous) bar.append("button").attr("class","btn mode").text("Diff").attr("title","Compare with "+view.previous).on("click",() => show(true));
+  show(false);
+}
+
+function renderGrid(root, grid) {
+  const {width,height,metrics} = grid;
+  const picker = root.append("select").attr("aria-label","Worker metric");
+  picker.selectAll("option").data(Object.keys(metrics)).join("option").text(k => k);
+  const scale = root.append("p").attr("class","muted");
+  const cells = root.append("div").attr("class","cores").style("grid-template-columns",`repeat(${width}, minmax(54px,1fr))`);
+  function show() {
+    const key = picker.property("value"), values = metrics[key], pct = key.endsWith("%");
+    const [lo,hi] = d3.extent(values);
+    const color = d3.scaleLinear().domain([lo ?? 0,hi ?? 1]).range(["#1a324c","#b54b30"]);
+    scale.text(`${key} · low ${lo ?? "–"} → high ${hi ?? "–"} · blank cores inactive · gap = max cycles − worker cycles`);
+    cells.html("");
+    for (let y=0; y<height; y++) for (let x=0; x<width; x++) {
+      const i = x*height+y, active = i < values.length, v = values[i];
+      const cell = cells.append("span").style("background",v == null ? null : color(v));
+      cell.append("small").text(`(${x},${y})`);
+      cell.append("b").text(!active ? "" : v == null ? "–" : pct ? v.toFixed(1)+"%" : d3.format(".3~s")(v));
+      cell.attr("title",active ? [`Worker ${i} (${x}, ${y})`,...Object.entries(metrics).map(([k,a]) => `${k}  ${a[i] ?? "n/a"}`)].join("\n") : "Inactive");
+    }
+  }
+  picker.on("change",show);
+  show();
+}
+
 // ** profiler graph
 
 function formatMicroseconds(ts, showUs=true) {
+  if (showUs && ts < 10) return ts.toFixed(2)+" µs";
   const s = Math.floor(ts / 1e6), ms = Math.floor((ts % 1e6) / 1e3), us = Math.round(ts % 1e3);
   const parts = [];
   if (s) parts.push(`${s}s`);
@@ -293,6 +435,16 @@ function setFocus(key) {
     }
     if (e.arg.ctx != null) {
       const i = e.arg.ctx;
+      const counters = ctxs[i+1].steps.find(s => s.name === "hardware counters");
+      if (counters && e.arg.launch != null) {
+        const panel = html.append("div");
+        panel.append("h3").text("PMC · launch "+(e.arg.launch+1));
+        fetchValue(counters.query+"&launch="+e.arg.launch+"&summary=1").then(result => {
+          const {cycles,cores,...rest} = result.summary;
+          panel.append(() => tabulate([["Workers",cores],["Cycles",cycles.toLocaleString()],
+            ...Object.entries(rest).filter(([k]) => k.endsWith(" %")).map(([k,v]) => [k,v ?? "–"])]));
+        });
+      }
       for (const [j, step] of ctxs[i+1].steps.entries())
         if (["kernel UOps", "machine code", "hardware counters"].includes(step.name)) html.append("a").text(step.name).on("click", () => switchCtx(i, j));
     }
@@ -322,7 +474,9 @@ async function renderProfiler(path, opts) {
   // layout once!
   if (data.tracks.size !== 0) return updateProgress(Status.COMPLETE);
   const profiler = d3.select("#profiler").html("");
-  const buf = cache[path] ?? await fetchValue(path);
+  const buf = cache[path] ??= await fetchValue(path);
+  if (state.currentCtx !== 0) return;
+  if (!buf.byteLength) return profiler.append("p").text("No device timeline recorded. Select a kernel in the sidebar.");
   const view = new DataView(buf);
   let offset = 0;
   const u8 = () => { const ret = view.getUint8(offset); offset += 1; return ret; }
@@ -332,11 +486,12 @@ async function renderProfiler(path, opts) {
   const optional = (i) => i === 0 ? null : i-1;
   const dur = u32(), tracePeak = u64(), indexLen = u32(), layoutsLen = u32(); data.dur = dur;
   const textDecoder = new TextDecoder("utf-8");
-  const { strings, markers } = JSON.parse(textDecoder.decode(new Uint8Array(buf, offset, indexLen))); offset += indexLen;
+  const { strings, markers, summary, ordinals } = JSON.parse(textDecoder.decode(new Uint8Array(buf, offset, indexLen))); offset += indexLen;
   // place devices on the y axis and set vertical positions
   const [tickSize, padding, baseOffset] = [5, 8, markers.length ? 14 : 0];
-  const deviceList = profiler.append("div").attr("id", "device-list").style("padding-top", tickSize+padding+baseOffset+"px");
-  const canvas = profiler.append("canvas").attr("id", "timeline").node();
+  const tracks = profiler.append("div").style("display","flex");
+  const deviceList = tracks.append("div").attr("id", "device-list").style("padding-top", tickSize+padding+baseOffset+"px");
+  const canvas = tracks.append("canvas").attr("id", "timeline").node();
   // NOTE: scrolling via mouse can only zoom the graph
   canvas.addEventListener("wheel", e => (e.stopPropagation(), e.preventDefault()), { passive:false });
   const ctx = canvas.getContext("2d");
@@ -386,7 +541,7 @@ async function renderProfiler(path, opts) {
           }); coloredNames.set(e.name, label);
         }
         const key = `${k}-${j}`;
-        const arg = { tooltipText:[" N:"+shapes.length, formatMicroseconds(e.dur), ...formatData(e.fmt)].join("\n"), label, bufs:[], key, ctx:e.ref, step:e.ref != null ? 0 : null };
+        const arg = { tooltipText:[" N:"+shapes.length, formatMicroseconds(e.dur), ...formatData(e.fmt)].join("\n"), label, bufs:[], key, launch:ordinals[k]?.[j], ctx:e.ref, step:e.ref != null ? 0 : null };
         if (e.key != null) shapeMap.set(e.key, key);
         // offset y by depth
         shapes.push({x:e.st, y:levelHeight*depth, width:e.dur, height:levelHeight, arg, label, fillColor });
@@ -478,6 +633,7 @@ async function renderProfiler(path, opts) {
       });
     }
   }
+  renderSummary(profiler.append("div").attr("id","summary"),summary);
   for (const m of markers) m.label = m.name.split(/(\s+)/).map(st => ({ st, color:m.color, width:ctx.measureText(st).width }));
   updateProgress(Status.COMPLETE);
   // draw events on a timeline
@@ -714,7 +870,7 @@ function toggleCls(prev, next, cls, value) {
   requestAnimationFrame(() => next?.scrollIntoView({ behavior: "auto", block: "nearest" }));
 }
 
-// ** hljs extra definitions for UOps and float4
+// ** hljs extra definitions for UOps and Tensix
 hljs.registerLanguage("python", (hljs) => ({
   ...hljs.getLanguage("python"),
   case_insensitive: false,
@@ -729,7 +885,7 @@ hljs.registerLanguage("python", (hljs) => ({
 hljs.registerLanguage("tensix", (hljs) => ({
   contains: [
     { begin: /^  [\da-f]+ +[\da-f]{8}\b/, className: "meta" },
-    { begin: /\b(?:tt\.[A-Z0-9_]+|FW_[A-Z0-9_]+)\b/, className: "keyword" },
+    { begin: /\b(?:tt\.[A-Z0-9_]+|FW_[A-Z0-9_]+|[A-Z][A-Z0-9_]+|Config|loop|range)\b/, className: "keyword" },
     { begin: /\b(?:L_[\da-f]+|replay\[\d+\])/, className: "section" },
     { begin: /\b(?:zero|ra|sp|gp|tp|[ast]\d+|L\d+)\b/, className: "built_in" },
     { begin: /\b\w+(?==)/, className: "attr" },
@@ -737,11 +893,6 @@ hljs.registerLanguage("tensix", (hljs) => ({
     hljs.HASH_COMMENT_MODE, hljs.C_NUMBER_MODE,
   ]
 }));
-hljs.registerLanguage("cpp", (hljs) => ({
-  ...hljs.getLanguage('cpp'),
-  contains: [{ begin: '\\b(?:float|half)[0-9]+\\b', className: 'type' }, ...hljs.getLanguage('cpp').contains]
-}));
-
 async function fetchValue(path) {
   const res = await fetch(path);
   return (await (res.headers.get("content-type") === "application/json" ? res.json() : res.arrayBuffer()));
@@ -751,7 +902,14 @@ var ret = [];
 var cache = {};
 var codeTab = 0; // the selected tab of a tabbed code view (TT disassembly: one per RISC), kept across kernels
 var ctxs = null;
-const evtSources = [];
+let activeSrc = null, generation = 0;
+const search = document.getElementById("kernel-search");
+search.oninput = () => {
+  const term = search.value.toLowerCase();
+  document.querySelectorAll(".ctx-list > ul").forEach((el,i) => {
+    el.hidden = i > 0 && !el.firstElementChild.textContent.toLowerCase().includes(term);
+  });
+};
 // VIZ displays graph rewrites in 3 levels, from bottom-up:
 // rewrite: a single UOp transformation
 // step: collection of rewrites
@@ -761,6 +919,7 @@ function setState(ns) {
   if (["currentCtx", "currentStep", "currentRewrite"].some(k => k in ns && state[k] !== ns[k])) saveToHistory(state);
   const { ctx:prevCtx, step:prevStep } = select(state.currentCtx, state.currentStep);
   const prevRewrite = state.currentRewrite;
+  if (ns.currentCtx !== undefined || ns.currentStep !== undefined) state.graph = false;
   Object.assign(state, ns);
   // update element styles if needed
   const { ctx, step } = select(state.currentCtx, state.currentStep);
@@ -790,7 +949,10 @@ function saveToHistory(ns) {
 }
 
 // switch to the start of a new graph and expand all the steps
-const switchCtx = (newCtx, step) => setState({ expandSteps:true, currentCtx:newCtx+1, currentStep:step ?? 0, currentRewrite:0 });
+function switchCtx(newCtx, step) {
+  if (select(newCtx+1,0).ctx.hidden) { search.value = ""; search.oninput(); }
+  setState({ expandSteps:true, currentCtx:newCtx+1, currentStep:step ?? 0, currentRewrite:0 });
+}
 
 window.addEventListener("popstate", (e) => {
   if (e.state?.shape != null) return setFocus(e.state?.shape);
@@ -832,6 +994,8 @@ function appendSteps(root, idx, steps) {
 }
 
 async function main() {
+  const request = ++generation;
+  cancelLayout();
   // ** left sidebar context list
   if (ctxs == null) {
     ctxs = [{ name:"Profiler", steps:[] }];
@@ -850,25 +1014,33 @@ async function main() {
     return setState({ currentCtx:0 });
   }
   // ** center graph
-  const { currentCtx, currentStep, currentRewrite, expandSteps } = state;
+  const { currentCtx, currentStep, currentRewrite } = state;
   if (currentCtx == -1) return;
   const ctx = ctxs[currentCtx];
   const step = ctx.steps[currentStep];
   const ckey = step?.query;
-  // close any pending event sources
-  let activeSrc = null;
-  for (const e of evtSources) {
-    const url = new URL(e.url);
-    if (url.pathname+url.search !== ckey) e.close();
-    else if (e.readyState === EventSource.OPEN) activeSrc = e;
-  }
-  if (ctx.name === "Profiler") return renderProfiler("/get_profile", {width:"132px"});
-  if (workerUrl == null) await initWorker();
-  if (ckey in cache) {
-    ret = cache[ckey];
+  if (activeSrc && !activeSrc.url.endsWith(ckey)) { activeSrc.close(); activeSrc = null; }
+  if (currentCtx === 0) return renderProfiler("/get_profile", {width:"132px"});
+  if (!step) return;
+  const viewButton = (root,text) => root.append("button").attr("class","btn").text(text).on("click",() => setState({graph:!state.graph}));
+  if (step.view && !state.graph) {
+    const url = ckey.replace("/rewrites","/view");
+    const result = cache[url] ??= await fetchValue(url);
+    if (request !== generation) return;
+    metadata.replaceChildren(codeBlock(step.code_line,"python",{loc:step.loc,wrap:true}));
+    displaySelection("#custom");
+    const root = d3.select("#custom").html("").append("div").attr("class","raw-text");
+    const bar = root.append("div").attr("class","tab-bar");
+    bar.append("h3").text(step.name);
+    viewButton(bar,"Graph / UOps");
+    if (result.layout) return renderLayout(root,result.layout);
+    if (result.swimlane) return renderSwimlane(root,result.swimlane);
+    return renderListing(root,bar,result);
   }
   if (!ckey.startsWith("/rewrites")) {
-    if (!(ckey in cache)) cache[ckey] = ret = await fetchValue(ckey);
+    const result = cache[ckey] ??= await fetchValue(ckey+(ckey.startsWith("/pmc") ? "&lazy=1" : ""));
+    if (request !== generation) return;
+    const ret = result;
     const metaTable = (m) => tabulate(m.map((e) => [e.label.trim(), typeof e.value === "string" ? e.value : formatUnit(e.value)]));
     metadata.replaceChildren(...((ret.metadata ?? []).map(metaTable)));
     displaySelection("#custom");
@@ -882,15 +1054,18 @@ async function main() {
         const tr = table.append("tr").classed("main-row", true);
         for (const [i,value] of r.entries()) {
           // nested table
-          if (value.cols != null) {
+          if (value?.cols != null || value?.launch != null) {
             tr.classed("has-children", true);
-            tr.on("click", () => {
+            tr.on("click", async () => {
               const el = tr.node().nextElementSibling;
               if (el?.classList.contains("nested-row")) { tr.classed("expanded", false); return el.remove(); }
               tr.classed("expanded", true);
               const td = table.insert("tr", () => tr.node().nextSibling).classed("nested-row", true).append("td");
               td.attr("colSpan", ret.cols.length);
-              renderTable(td, value);
+              if (value.launch != null) {
+                input.property("value",value.launch+1);
+                renderTable(td,await selectLaunch(value.launch,true));
+              } else renderTable(td,value);
             });
             continue;
           }
@@ -900,6 +1075,22 @@ async function main() {
         }
       }
       return table;
+    }
+    let input, selected = 0;
+    const grid = ret.count ? root.append("div") : null;
+    async function selectLaunch(i,expand=false) {
+      selected = i;
+      const details = await fetchValue(ckey+"&launch="+i+(expand ? "" : "&grid=1"));
+      if (selected === i) renderGrid(grid.html(""),details.grid);
+      return details;
+    }
+    if (ret.count) {
+      const control = root.insert("label",":first-child").text("Worker grid · launch ");
+      input = control.append("input").attr("type","number").attr("min",1).attr("max",ret.count).property("value",Number(ret.rows[1][0]))
+        .on("change",function() { if (this.value && this.checkValidity()) selectLaunch(this.valueAsNumber-1); });
+      control.append("span").text(" of "+ret.count);
+      selectLaunch(input.property("value")-1);
+      root.append("h3").text("Launches · slowest first"+(ret.count > 50 ? " · top 50" : ""));
     }
     if (ret.cols != null) renderTable(root, ret);
     else if (ret.tabs != null) {
@@ -918,27 +1109,32 @@ async function main() {
     return document.querySelector("#custom").replaceChildren(root.node());
   }
   // ** Graph view
+  if (workerUrl == null) await initWorker();
+  if (request !== generation) return;
+  ret = cache[ckey] ?? [];
   // if we don't have a complete cache yet we start streaming graphs in this step
   if (!(ckey in cache) || (!cache[ckey].done && activeSrc == null)) {
     ret = [];
     cache[ckey] = ret;
     const eventSource = new EventSource(ckey);
-    evtSources.push(eventSource);
+    activeSrc = eventSource;
+    const chunks = ret;
     eventSource.onmessage = (e) => {
-      if (e.data === "[DONE]") { ret.done = true; eventSource.close(); return; }
+      if (eventSource !== activeSrc) return;
+      if (e.data === "[DONE]") { chunks.done = true; eventSource.close(); activeSrc = null; return; }
       const chunk = JSON.parse(e.data);
-      ret.push(chunk);
-      // if it's the first one render this new rgaph
-      if (ret.length === 1) return main();
+      chunks.push(chunk);
+      // if it's the first one render this new graph
+      if (chunks.length === 1) return main();
       // otherwise just enable the graph selector
       const ul = document.getElementById(`rewrite-${ret.length-1}`);
       if (ul != null) ul.classList.remove("disabled");
     };
   }
-  if (ret.length === 0) return;
+  if (!ret[currentRewrite]) return;
   // ** center graph
   const data = ret[currentRewrite];
-  const render = (layoutOpts, renderOpts) => renderDag({ data, opts:layoutOpts }, renderOpts);
+  const render = (layoutOpts, renderOpts) => renderDag({ data:{graph:data.graph,change:data.change}, opts:layoutOpts }, renderOpts);
   const getOpts = () => ({ showIndexing:showIndexing.toggle.checked, showCallSrc:showCallSrc.toggle.checked, showSink:showSink.toggle.checked,
     callSrcMask:state.callSrcMask, expandedNodes:state.expandedNodes });
   render(getOpts(), { recenter:currentRewrite === 0 });
@@ -948,6 +1144,7 @@ async function main() {
   // ** right sidebar metadata
   let uop = data.uop != null ? metadata.querySelector("#uop") : null;
   for (const child of [...metadata.children]) if (child !== uop) child.remove();
+  if (step.view) metadata.prepend(viewButton(d3.select(metadata),"Back to "+step.view).node());
   if (ckey.includes("rewrites")) for (const label of [showIndexing.label, showCallSrc.label, showSink.label]) metadata.insertBefore(label, uop);
   if (step.code_line != null) metadata.insertBefore(codeBlock(step.code_line, "python", { loc:step.loc, wrap:true }), uop);
   if (step.trace) metadata.insertBefore(traceBlock(step.trace), uop);
@@ -1022,7 +1219,12 @@ const deselect = (element) => {
 const isExpanded = (el) => el?.classList.contains("expanded");
 
 document.addEventListener("keydown", (event) => {
+  if (event.target.matches("input,select,button") || state.currentCtx < 0) return;
   const { currentCtx, currentStep, currentRewrite, expandSteps } = state;
+  function adjacent(dir) {
+    for (let i=currentCtx+dir; i>=0 && i<ctxs.length; i+=dir) if (!select(i,0).ctx.hidden) return i;
+    return currentCtx;
+  }
   // up and down change the step or context from the list
   const changeStep = expandSteps && ctxs[currentCtx].steps?.length;
   const { step, ctx } = select(currentCtx, currentStep);
@@ -1033,7 +1235,7 @@ document.addEventListener("keydown", (event) => {
       if (prev.step == null && isExpanded(step.parentElement)) prev = deselect(step.parentElement);
       return prev.step != null && !isExpanded(step) && setState({ currentRewrite:0, currentStep:prev.step });
     }
-    return setState({ currentStep:0, currentRewrite:0, currentCtx:Math.max(0, currentCtx-1), expandSteps:false });
+    return setState({ currentStep:0, currentRewrite:0, currentCtx:adjacent(-1), expandSteps:false });
   }
   if (event.key == "ArrowDown") {
     event.preventDefault();
@@ -1041,7 +1243,7 @@ document.addEventListener("keydown", (event) => {
       const next = deselect(isExpanded(step) ? step.children[1] : step.nextElementSibling);
       return next.step != null && setState({ currentRewrite:0, currentStep:next.step });
     }
-    return setState({ currentStep:0, currentRewrite:0, currentCtx:Math.min(ctxs.length-1, currentCtx+1), expandSteps:false });
+    return setState({ currentStep:0, currentRewrite:0, currentCtx:adjacent(1), expandSteps:false });
   }
   // enter toggles focus on a single rewrite stage
   if (event.key == "Enter") {
@@ -1049,17 +1251,18 @@ document.addEventListener("keydown", (event) => {
     if (currentCtx === -1) {
       return setState({ currentCtx:0, expandSteps:true });
     }
-    if (expandSteps && getSubrewrites(step).length) return step.children[0].click();
+    if (step && expandSteps && getSubrewrites(step).length) return step.children[0].click();
     return setState({ expandSteps:!expandSteps });
   }
   // left and right go through rewrites in a single UOp, in profiler go forward/backward in time
   if (event.key == "ArrowLeft" || event.key == "ArrowRight") {
     event.preventDefault()
-    if (profiler.style.display !== "none" && focusedShape != null) {
+    if (currentCtx === 0 && focusedShape != null) {
       const [t, idx] = focusedShape.split("-");
       const i = parseInt(idx), last = data.tracks.get(t).shapes.length-1;
       return setFocus(`${t}-${event.key == "ArrowLeft" ? Math.max(0, i-1) : Math.min(last, i+1)}`);
     }
+    if (!step?.match_count) return;
     if (event.key == "ArrowLeft") return setState({ currentRewrite:Math.max(0, currentRewrite-1) });
     const totalRewrites = ret.length-1;
     return setState({ currentRewrite:Math.min(totalRewrites, currentRewrite+1) });
@@ -1069,12 +1272,11 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault()
     document.getElementById("zoom-to-fit-btn").click();
   }
-  // r key toggles indexing
-  if (event.key === "r") showIndexing.toggle.click();
-  // c key toggles CALL src
-  if (event.key === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) showCallSrc.toggle.click();
-  // s key toggles SINK
-  if (event.key === "s") showSink.toggle.click();
+  if (document.getElementById("graph").style.display !== "none") {
+    if (event.key === "r") showIndexing.toggle.click();
+    if (event.key === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) showCallSrc.toggle.click();
+    if (event.key === "s") showSink.toggle.click();
+  }
   // cmd shift \ toggles sidebars
   if (event.code === "Backslash" && event.metaKey && event.shiftKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault();

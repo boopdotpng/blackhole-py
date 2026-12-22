@@ -10,7 +10,7 @@ from examples.gemv import gemv
 
 def bf16(a:np.ndarray) -> np.ndarray: return (a.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 def f32(a:np.ndarray) -> np.ndarray: return (a.astype(np.uint32) << 16).view(np.float32)
-card = unittest.skipUnless(Device.DEFAULT.startswith("TT"), "needs the card")
+card = unittest.skipUnless(Device.available(), "needs the card")
 
 def sink(cores, blocks, k, **kw) -> UOp:
   return gemv(cores, blocks, k, **kw)(UOp.param(0, dtypes.float32, cores*blocks*64), UOp.param(1, dtypes.uint16, cores*blocks*k*1024),

@@ -1,5 +1,5 @@
 """One fixed request, two legal schedules and a broken packer. No device needed.
-Run from the repo root with DEV=CPU python3 -m examples.verify_gemv
+Run from the repo root with python3 -m examples.verify_gemv
 """
 from examples.gemv import gemv
 from tinybh import Tensor, dtypes

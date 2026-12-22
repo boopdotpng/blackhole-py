@@ -1,95 +1,42 @@
 from __future__ import annotations
-from dataclasses import dataclass, replace, field
+from dataclasses import dataclass, replace
 from collections import defaultdict
-from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
-import importlib, inspect, functools, itertools, os, sys, contextlib, atexit, pickle, decimal, mmap, time, statistics
-from tinybh.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, VIZ, PMC, profiling, temp, colored
-from tinybh.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
-from tinybh.helpers import select_by_name, select_first_inited, DEV, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
-from tinybh.helpers import perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, NODE_NDEVS
+from typing import Any, Generic, TypeVar, TYPE_CHECKING
+import functools, itertools, os, contextlib, atexit, pickle, decimal, time
+from tinybh.helpers import mv_address, LRU, DEBUG, GlobalCounters, VIZ, PMC, profiling, temp
+from tinybh.helpers import ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
+from tinybh.helpers import size_to_str, unwrap, is_numpy_ndarray, canonicalize_device_name
 from tinybh.dtype import dtypes
 from tinybh.runtime.sys.memory import MMIOInterface
-from tinybh.compiler.base import Renderer, Compiler, TinyELF
-from tinybh.ir.ops import PatternMatcher
-
-# **************** Device ****************
-
-ALL_DEVICES = ["TT", "CPU"] # without DEV: the card if there is one
-HCQ_DEVS = frozenset(("TT", "NULL"))
-HOST_DEVS = frozenset(("CPU", "PYTHON"))
+from tinybh.runtime.sys.system import visible_cards
+if TYPE_CHECKING: from tinybh.runtime.tt import TTDevice
 
 class _Device:
-  def __init__(self) -> None:
-    self._devices = ["TT", "CPU", "NPY", "NULL"]
-    self._opened_devices:dict[str, Compiled] = {}
-  # NOTE: you can't cache canonicalize in case Device.DEFAULT changes
-  def canonicalize(self, device:str|None) -> str: return canonicalize_device_name(device if device is not None else Device.DEFAULT)
-  def __getitem__(self, ix:str) -> Compiled:
-    ix = self.canonicalize(ix)
-    assert ALLOW_DEVICE_USAGE or ix.split(":")[0] in ["DISK", "NPY", "PYTHON"], f"usage of device {ix} disallowed"
-    return self.__get_canonicalized_item(ix)
-  @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
-  def get_class(self, ix:str):
-    base = (__package__ or __name__).split('.')[0]
-    x = ix.split(":")[0].lower()
-    return [cls for cname, cls in inspect.getmembers(importlib.import_module(f'{base}.runtime.{x}')) if (cname.lower() == x + "device")][0]
-  @functools.cache  # this class is a singleton, pylint: disable=method-cache-max-size-none
-  def __get_canonicalized_item(self, ix:str) -> Compiled:
-    self._opened_devices[ix] = ret = self.get_class(ix)(ix)
-    if DEBUG >= 1: print(f"opened device {ix} from pid:{os.getpid()} as DEV={self.target_for(ix)}")
-    return ret
-  def target_for(self, device:str) -> Target:
-    if (t:=DEV.target(device.split(':')[0])).arch: return t
-    try: d = self._opened_devices.get(device:=self.canonicalize(device)) or self[device]
-    except Exception as e: raise RuntimeError(f"no target for {device}: set its arch in DEV, or open it") from e
-    iface = type(d.iface).__name__[:-5] if hasattr(d, "iface") else ""
-    return replace(t, arch=d.arch or "", interface=t.interface or iface, props=",".join(f"{k}={v}" for k, v in (d.props | t.opts).items()))
-  def renderer_for(self, device:str, hcq=False) -> Renderer:
-    return select_renderer(replace(t:=DEV.target((d:=self.target_for(device)).device, arch=d.arch), renderer=hcq and d.get("hcq", "") or t.renderer))
+  DEFAULT = "TT"
+  def __init__(self): self._opened_devices:dict[str, TTDevice] = {}
+  def available(self) -> bool: return bool(visible_cards())
+  def __getitem__(self, device:str) -> TTDevice:
+    from tinybh.runtime.tt import TTDevice
+    name = canonicalize_device_name(device)
+    if name == "HOST": raise ValueError("HOST is storage only")
+    if not ALLOW_DEVICE_USAGE: raise RuntimeError(f"usage of device {name} disallowed")
+    if name not in self._opened_devices:
+      self._opened_devices[name] = TTDevice(name)
+      if DEBUG >= 1: print(f"opened {name} ({self._opened_devices[name].iface.card})")
+    return self._opened_devices[name]
   @property
-  def default(self) -> Compiled: return self[self.DEFAULT]
-  def get_available_devices(self) -> Iterator[str]:
-    for device in ALL_DEVICES:
-      try: yield self[device].device
-      except Exception as e:
-        # a card that is there but busy or broken must not silently become the CPU, which runs no TT kernel
-        if device == "TT" and os.path.isdir("/dev/tenstorrent"): print(colored(f"can't open TT, trying the CPU: {e}", "yellow"), file=sys.stderr)
-  @property
-  def DEFAULT(self) -> str: return DEV.device or self._select_device
-  @DEFAULT.setter
-  def DEFAULT(self, v): raise AttributeError(f'setting Device.DEFAULT is deprecated, use "with Context(DEV={v!r})" or "DEV.value = {v!r}"')
-  @functools.cached_property
-  def _select_device(self) -> str:
-    assert (dev:=next((d for d in self._devices if d not in ["DISK", "NPY"] and getenv(d) == 1), None)) is None, \
-      f"{dev}=1 is deprecated, use DEV={dev} instead"
-    try:
-      device = next(self.get_available_devices())
-      os.environ["DEV"] = device   # we set this in environment for spawned children
-      return device
-    except StopIteration as exc: raise RuntimeError("no usable devices") from exc
-Device: _Device = _Device()
-atexit.register(lambda: [Device[dn].finalize() for dn in tuple(Device._opened_devices)])
-def node_of(dev:str) -> str:
-  if dev.startswith("CPU:") and dev.count(":") == 2: return dev[4:]
-  nodes = [n if n == "local" or ":" in n else f"{n}:6667" for n in getenv("REMOTE", "").split(",") if n]
-  if dev.split(":")[0] not in HCQ_DEVS or not nodes: return "local"
-  assert len(nodes) == 1 or NODE_NDEVS, f"REMOTE={getenv('REMOTE', '')} has several nodes, set NODE_NDEVS to the gpus of one"
-  return nodes[int(dev.split(":")[1]) // NODE_NDEVS.value if ":" in dev and NODE_NDEVS else 0]
-def host_of(dev:str="") -> str:
-  if dev.split(":")[0] == "NULL": return dev
-  return next((t.device for t in DEV.value if t.device in HOST_DEVS), "CPU") if (node:=node_of(dev)) == "local" else f"CPU:{node}"
-def peer_group(dev:str) -> str:
-  if (node:=node_of(dev:=Device.canonicalize(dev))) != "local": return node
-  return dev if (iface:=Device.target_for(dev).interface).endswith(("USB", "KMD")) else "PCI" if iface.endswith("PCI") else dev.split(":")[0]
-def is_iface_usb(dev:str|tuple[str, ...]) -> bool: return Device.target_for(Device.canonicalize(to_tuple(dev)[0])).interface.endswith("USB")
+  def default(self) -> TTDevice: return self[self.DEFAULT]
+
+Device = _Device()
+atexit.register(lambda: [dev.finalize() for dev in tuple(Device._opened_devices.values())])
 
 # **************** Profile ****************
 
 @dataclass(frozen=True)
-class ProfileDeviceEvent(ProfileEvent): device:str; tdiff:decimal.Decimal=decimal.Decimal(0); target:Target|None=None # noqa: E702
+class ProfileDeviceEvent(ProfileEvent): device:str; tdiff:decimal.Decimal=decimal.Decimal(0); target:Any=None # noqa: E702
 
 @dataclass(frozen=True)
-class ProfileProgramEvent(ProfileEvent): device:str; name:str; lib:bytes|None; tag:int|None=None; profile_key:bytes|None=None # noqa: E702
+class ProfileProgramEvent(ProfileEvent): device:str; name:str; lib:bytes|None; tag:int|None=None; profile_key:bytes|None=None; info:Any=None # noqa: E702
 
 @dataclass(frozen=True)
 class ProfileGraphEntry: device:str; name:str; st_id:int; en_id:int; profile_key:bytes|None=None # noqa: E702
@@ -105,11 +52,12 @@ class BufferSpec:
   cpu_access: bool = False
   host: bool = False
   nolru: bool = False
+  l1: bool = False
   external_ptr: int|None = None
 
 class MultiBuffer:
-  def __init__(self, device:tuple[str, ...], nbytes:int):
-    self.bufs = [Buffer(d, nbytes) for d in device]
+  def __init__(self, device:tuple[str, ...], nbytes:int, options:BufferSpec|None=None):
+    self.bufs = [Buffer(d, nbytes, options=options) for d in device]
   @property
   def device(self): return tuple(x.device for x in self.bufs)
   @property
@@ -118,14 +66,14 @@ class MultiBuffer:
   def __repr__(self): return f"<multibuf real:{self.is_allocated()} device:{tuple(x.device for x in self.bufs)} nbytes:{self.nbytes}>"
 
 @dataclass(frozen=True)
-class BufferStorage: buf:Any; meta:Any=None; host:MMIOInterface|None=None; maps:dict[Compiled, BufferStorage]=field(default_factory=dict) # noqa: E702
+class BufferStorage: buf:Any; meta:Any=None; host:MMIOInterface|None=None # noqa: E702
 
 class Buffer:
   profile_events:list[ProfileEvent] = []
   def __init__(self, device:str, nbytes:int, opaque:Any=None, options:BufferSpec|None=None,
                initial_value:bytes|pickle.PickleBuffer|None=None, base:Buffer|None=None, offset:int=0, preallocate=False,
                allocator:Allocator|None=None):
-    self.device, self.nbytes, self.offset, self._base = Device.canonicalize(device), nbytes, offset, base
+    self.device, self.nbytes, self.offset, self._base = canonicalize_device_name(device), nbytes, offset, base
     if allocator is not None: self.allocator = allocator
     self.options = options if options is not None else BufferSpec()
     self._storage:BufferStorage|None = None
@@ -135,7 +83,7 @@ class Buffer:
       if initial_value is not None:
         self.allocate()
         if (host:=self.get_storage().host) is not None: host[:] = memoryview(initial_value).cast('B')
-        else: self.copy_from(Buffer("PYTHON", self.nbytes, initial_value=initial_value))
+        else: self.copy_from(Buffer("HOST", self.nbytes, initial_value=initial_value))
         if isinstance(initial_value, pickle.PickleBuffer): initial_value.release()
     else:
       assert base._base is None, "base can't have a base"
@@ -160,17 +108,7 @@ class Buffer:
   @property
   def meta(self) -> Any: return self.get_storage().meta
 
-  def get_storage(self, device:str|None=None) -> BufferStorage:
-    storage = unwrap(self.ensure_allocated()._storage)
-    device = Device.canonicalize(device) if device is not None else self.device
-    if device == self.device: return storage
-    if (dev:=Device[device]) not in storage.maps:
-      alloc = dev.allocator
-      storage.maps[dev] = BufferStorage(alloc._offset(self.base.get_buf(device), self.nbytes, self.offset)) if self._base else alloc.map(self)
-    if storage.maps[dev].host is not storage.host: storage.maps[dev] = replace(storage.maps[dev], host=storage.host)
-    return storage.maps[dev]
-
-  def get_buf(self, device:str) -> Any: return self.get_storage(device).buf
+  def get_storage(self) -> BufferStorage: return unwrap(self.ensure_allocated()._storage)
 
   def is_allocated(self) -> bool: return self._storage is not None and (self._base is None or self._base_storage is self.base._storage)
   def ensure_allocated(self) -> Buffer: return self.allocate() if not self.is_allocated() else self
@@ -178,11 +116,11 @@ class Buffer:
     assert not self.is_allocated(), "can't allocate already allocated buffer"
     if DEBUG >= 7: print(f"buffer: allocate {self.nbytes} bytes on {self.device}")
     # MAX_BUFFER_SIZE limits raw storage bytes (not logical elements).
-    if not self.device.startswith("NULL") and self.nbytes > MAX_BUFFER_SIZE > 0 and self.options.external_ptr is None:
+    if self.nbytes > MAX_BUFFER_SIZE > 0 and self.options.external_ptr is None:
       raise RuntimeError(f"buffer of size {self.nbytes/1e6:.2f}MB is too large")
     if external_ptr is not None: self.options = replace(self.options, external_ptr=external_ptr)
     if self._base is not None:
-      storage = replace(self.base.get_storage(), buf=self.allocator._offset(self.base._buf, self.nbytes, self.offset), maps={})
+      storage = replace(self.base.get_storage(), buf=self.base._buf + self.offset)
     elif opaque is not None:
       self.options = replace(self.options, nolru=True)
       if is_numpy_ndarray(opaque):
@@ -191,10 +129,14 @@ class Buffer:
       elif isinstance(opaque, memoryview):
         opaque = BufferStorage(addr:=mv_address(opaque) if self.nbytes else 0, opaque, MMIOInterface(addr, self.nbytes))
       storage = opaque if isinstance(opaque, BufferStorage) else BufferStorage(opaque)
+    elif self.device == "HOST":
+      data = bytearray(self.nbytes)
+      addr = mv_address(data) if data else 0
+      storage = BufferStorage(addr, data, MMIOInterface(addr, self.nbytes))
     else: storage = self.allocator.alloc(self.nbytes, self.options)
     storage = replace(storage, host=storage.host.view(self.offset, self.nbytes, fmt='B') if storage.host is not None else None)
     if self._base is None:
-      if not is_disk_device(self.device) and self.options.external_ptr is None:
+      if self.options.external_ptr is None:
         GlobalCounters.mem_used += self.nbytes
         GlobalCounters.mem_used_per_device[self.device] += self.nbytes
       if profiling(): Buffer.profile_events.append(ProfilePointEvent(self.device, "alloc", self.trace_num, {"nbytes":self.nbytes}))
@@ -205,21 +147,17 @@ class Buffer:
     assert self._storage is not None, "buffer must be allocated to deallocate"
     if DEBUG is not None and DEBUG >= 7: print(f"buffer: deallocate {self.nbytes} bytes on {self.device}")
     if self._base is None:
-      if GlobalCounters is not None and not is_disk_device(self.device) and self.options.external_ptr is None:
+      if GlobalCounters is not None and self.options.external_ptr is None:
         GlobalCounters.mem_used -= self.nbytes
         GlobalCounters.mem_used_per_device[self.device] -= self.nbytes
       if profiling(): Buffer.profile_events.append(ProfilePointEvent(self.device, "free", self.trace_num))
-      self.allocator.free(self._storage, self.nbytes, self.options)
+      if self.device != "HOST": self.allocator.free(self._storage, self.nbytes, self.options)
     self._storage, self._base_storage = None, None
 
   def __reduce_ex__(self, protocol):
     buf:bytearray|pickle.PickleBuffer|None = None
     if self._base is not None:
       return self.__class__, (self.device, self.nbytes, None, None, None, self.base, self.offset, self.is_allocated())
-    if self.device == "NPY" and self.is_allocated():
-      import numpy as np
-      arr = np.frombuffer(self.meta, np.uint8, count=self.nbytes) # an out-of-band pickle buffer keeps the storage alive
-      return self.__class__, (self.device, self.nbytes, arr, self.options, None)
     if self.is_allocated():
       buf = pickle.PickleBuffer(self.as_memoryview()) if protocol >= 5 else bytearray(self.as_memoryview())
     return self.__class__, (self.device, self.nbytes, None, self.options, buf)
@@ -229,22 +167,22 @@ class Buffer:
     if not hasattr(self, '_trace_num'): self._trace_num = len(Buffer.profile_events)
     return self._trace_num
 
-  def _host_mv(self) -> memoryview|None:
-    if self.is_allocated() and hasattr(host:=self.get_storage().host, 'mv'): return unwrap(host).view(fmt='B').mv
-    if self.is_allocated() and hasattr(self.allocator, '_as_buffer'): return self.allocator._as_buffer(self._buf)
-    return None
-
   def as_memoryview(self, allow_zero_copy=False) -> memoryview:
-    if (mv:=self._host_mv()) is not None:
-      self.allocator.dev.synchronize()
-      if allow_zero_copy: return mv
-      return memoryview(bytearray(mv))
-    Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
+    if self.options.l1: raise RuntimeError("L1 buffers live per-core on worker SRAM; transfer via a kernel or use Tensor.read_core()")
+    if (host:=self.get_storage().host) is not None:
+      if self.device != "HOST": self.allocator.dev.synchronize()
+      return host.mv if allow_zero_copy else memoryview(bytearray(host.mv))
+    Buffer("HOST", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
 
   def copy_from(self, src:Buffer) -> Buffer:
+    if self.options.l1 or src.options.l1:
+      raise RuntimeError("L1 buffers live per-core on worker SRAM; transfer via a kernel or use Tensor.read_core()/write_core()")
     assert self.nbytes == src.nbytes, f"copy size mismatch, {self.nbytes} != {src.nbytes}"
     assert self.is_allocated() and src.is_allocated(), "copy requires allocated buffers"
+    if self.device == src.device == "HOST":
+      self.host[:] = src.host[:]
+      return self
     from tinybh.runtime.realize import link_linear, run_linear
     from tinybh.runtime.compile import compile_linear
     from tinybh.ir.ops import UOp, Ops
@@ -254,7 +192,7 @@ class Buffer:
     return self
 
   def view(self, nbytes:int, offset:int) -> Buffer:
-    assert offset < self.nbytes, "offset must be less than nbytes"
+    if offset < 0 or nbytes < 0 or offset+nbytes > self.nbytes: raise ValueError("view exceeds buffer")
     return Buffer(self.device, nbytes, base=self.base, offset=self.offset+offset)
 
 DeviceType = TypeVar('DeviceType', bound='Compiled')
@@ -265,13 +203,13 @@ class Allocator(Generic[DeviceType]):
 
   def __init__(self, dev:DeviceType):
     self.dev: DeviceType = dev
-    self.cache:dict[tuple[int, BufferSpec|None], list[tuple[BufferStorage, dict[Compiled, int]]]] = defaultdict(list)
+    self.cache:dict[tuple[int, BufferSpec|None], list[tuple[BufferStorage, int]]] = defaultdict(list)
 
   def alloc(self, size:int, options:BufferSpec|None=None) -> BufferStorage:
     assert size > 0, f"alloc size must be positive, getting {size}"
 
     # check if old most is free
-    if (c:=self.cache[(size, options)]) and all(dev.timeline.host.view(fmt='Q')[0] >= freed_at for dev, freed_at in c[0][1].items()):
+    if (c:=self.cache[(size, options)]) and self.dev.timeline.host.view(fmt='Q')[0] >= c[0][1]:
       return c.pop(0)[0]
 
     spec = options if options is not None else BufferSpec()
@@ -285,9 +223,8 @@ class Allocator(Generic[DeviceType]):
     spec = options if options is not None else BufferSpec()
     if not LRU or not self.lru or spec.nolru or spec.external_ptr is not None: return self.do_free(storage, spec)
 
-    # add that buf to cache
-    users:list[Compiled] = [self.dev, *storage.maps] if storage.host is not None else []
-    freed_at = {dev:dev.timeline.host.view(fmt='Q')[1] for dev in users if 'timeline' in vars(dev)}
+    # DRAM is ordered by the device timeline. The host can overwrite pinned command buffers immediately.
+    freed_at = self.dev.timeline.host.view(fmt="Q")[1] if storage.host is not None else 0
     self.cache[(size, options)].append((storage, freed_at))
 
   def free_cache(self):
@@ -296,150 +233,36 @@ class Allocator(Generic[DeviceType]):
       storages.clear()
 
   def do_free(self, storage:BufferStorage, options:BufferSpec):
-    for dev in storage.maps: dev.synchronize()
-    for dev, mb in storage.maps.items(): dev.allocator._unmap(mb)
     if options.external_ptr is None: self._free(storage, options)
 
-  def map(self, buf:Buffer) -> BufferStorage: return self._map(buf.ensure_allocated())
-
-  # implemented by the runtime
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage: raise NotImplementedError("need alloc")
   def _free(self, storage:BufferStorage, options:BufferSpec): pass  # if opaque is a Python object, you don't need a free
-  def _copyin(self, dest, src:memoryview): raise NotImplementedError("need copyin")
-  def _copyout(self, dest:memoryview, src): raise NotImplementedError("need copyout")
-  def _map(self, buf) -> BufferStorage: raise NotImplementedError("need map")
-  def _unmap(self, mb): pass  # default no-op; override if _map allocates iface-side state
-  def _offset(self, buf, size:int, offset:int): raise NotImplementedError("need offset")
-
-class HostAllocator(Allocator):
-  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    if options.external_ptr is not None: view, meta = self._view(options.external_ptr, size), None
-    elif (remote:=getattr(self.dev, "remote", None)) is not None: view, meta = remote.alloc_sysmem(round_up(size, mmap.PAGESIZE))
-    else: view = self._view(mv_address(meta:=mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)), size)
-    return BufferStorage(view.addr, meta, view)
-
-  def _free(self, storage:BufferStorage, options:BufferSpec):
-    if (remote:=getattr(self.dev, "remote", None)) is not None:
-      self.dev.synchronize()
-      remote.free_sysmem(storage.host)
-
-  def _view(self, addr:int, size:int) -> MMIOInterface:
-    return remote.cpu_view(addr, size) if (remote:=getattr(self.dev, "remote", None)) is not None else MMIOInterface(addr, size, fmt='B')
-
-  def _copyin(self, dest:int, src:memoryview):
-    self.dev.synchronize()
-    self._view(dest, src.nbytes)[:] = src.cast('B')
-  def _copyout(self, dest:memoryview, src:int):
-    self.dev.synchronize()
-    dest[:] = self._view(src, dest.nbytes)[:]
-  def _map(self, buf:Buffer) -> BufferStorage:
-    if host_of(buf.device) != host_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
-    return BufferStorage(buf.host.addr)
-  def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
-
-# **************** for Compiled Devices ****************
-
-class Program(Generic[DeviceType]):
-  def __init__(self, dev:DeviceType, obj:TinyELF, links:dict[str,Program[DeviceType]]): pass
-  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False) -> float|None: pass
-
-# a renderer is built from a fully specified Target alone, the device isn't opened
-def renderer_name(r:type[Renderer], device:str) -> str: return r.__name__.upper().removesuffix("RENDERER").removeprefix(device) or device
-@functools.cache
-def select_renderer(t:Target) -> Renderer:
-  if not (renderers:=Device.get_class(t.device).renderers): raise RuntimeError(f"{t.device} has no renderers, it can't run kernels")
-  assert (rn:=next((renderer_name(r, t.device) for r in renderers if getenv(f"{t.device}_{renderer_name(r, t.device)}")), None)) is None, \
-    f"{t.device}_{rn}=1 is deprecated, use DEV={t.device}:{rn} instead"
-  candidates = select_by_name(renderers, lambda r: renderer_name(r, t.device), t.renderer, f"{t.device} has no renderer {t.renderer!r}")
-  return select_first_inited(candidates, f"No renderer for {t.device} is available", None, t)
 
 class Compiled:
-  ifaces:list[Callable] = []
-  renderers:list[type[Renderer]] = []
-  profile_events:list[ProfileEvent] = [ProfileDeviceEvent("CPU")] # NOTE: CPU is the default device.
-
-  timestamp_divider: float = 1000.0
-  wait_timeout_ms: float = 30000.0
-  sleep_timeout_ms: int|None = None
-  can_recover:bool = False
-
-  # hcq2
-  pm_encode:PatternMatcher = PatternMatcher([])
-  pm_lower:PatternMatcher = PatternMatcher([])
-  pm_link:PatternMatcher = PatternMatcher([])
-  link_bufs:dict[str, Buffer|int|Callable[..., Buffer|int]] = {"timeline": lambda b: Device[b.device].timeline}
-
-  def __init__(self, device:str, allocator:Allocator, runtime:type[Program[Self]]|None, arch=None, props:dict[str, Any]|None=None):
-    self.device, self.allocator, self.runtime_t = device, allocator, runtime
-    self.arch, self.props = arch, props or {}
-
-    # profiling
-    self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {} # (a batch's timestamps, start slot) -> entry, read at synchronize
-
-  @property
-  def renderer(self) -> Renderer: return Device.renderer_for(self.device)
-
-  @property
-  def compiler(self) -> Compiler: return self.renderer.compiler
-
-  def runtime(self, obj:TinyELF, links:dict[str,Program[Self]]={}) -> Program[Self]:
-    return unwrap(self.runtime_t)(self, obj, links=links)
+  profile_events:list[ProfileEvent] = []
+  def __init__(self, device:str, allocator:Allocator):
+    self.device, self.allocator = device, allocator
+    self.prof_ents:dict[tuple[Buffer, int], ProfileGraphEntry] = {}
 
   @functools.cached_property
   def timeline(self) -> Buffer: # [the signal, the value the last submitted batch signals]
     return Buffer(self.device, 16, options=BufferSpec(host=True, uncached=True, cpu_access=True), initial_value=bytes(16))
 
-  @functools.cached_property
-  def error_state(self) -> Buffer: return Buffer(host_of(self.device), 8, options=BufferSpec(nolru=True), preallocate=True)
-
-  def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
-    timeout = timeout if timeout is not None and self.can_recover else None
-    st, done, err = time.perf_counter(), sig[0], self.error_state.host.view(fmt='q')
-    while done < value and not err[0]:
-      if done != (done:=sig[0]): st = time.perf_counter()
-      elif (elapsed:=time.perf_counter() - st) > (timeout or self.wait_timeout_ms) / 1000: raise RuntimeError(f"{self.device} signal wait timed out")
-      elif self.sleep_timeout_ms is not None and elapsed > self.sleep_timeout_ms / 1000: self.on_sleep()
-    if err[0]: raise RuntimeError(f"{self.device} failed with {err[0]}")
+  def wait_signal(self, sig:memoryview, value:int, index:int=0, timeout:int|None=None):
+    start, done = time.perf_counter(), sig[index]
+    while done < value:
+      if done != (done:=sig[index]): start = time.perf_counter()
+      elif time.perf_counter() - start > (timeout or self.wait_timeout_ms) / 1000: self.on_device_hang()
 
   def synchronize(self, timeout:int|None=None):
-    try: self._wait_signal(tl:=self.timeline.host.view(fmt='Q'), tl[1], timeout)
-    except RuntimeError:
-      self.on_device_hang()
-      raise
+    tl = self.timeline.host.view(fmt="Q").mv
+    self.wait_signal(tl, tl[1], timeout=timeout)
     if self.prof_ents: self.collect_prof()
 
-  def count(self) -> int:
-    """
-    Returns the number of physical accelerators available to the runtime.
-    """
-    return self.iface.count if hasattr(self, 'iface') else 1
-
-  def on_device_hang(self): raise RuntimeError(f"{self.device} hang detected")
-
-  def on_sleep(self):
-    if (iface:=getattr(self, "iface", None)) is not None and hasattr(iface, "sleep"): iface.sleep(self.sleep_timeout_ms)
-
   def finalize(self):
-    """
-    Called at the end of process lifetime to allow the device to finalize.
-    """
-    try: self.synchronize() # try to finalize the device in any case
+    try: self.synchronize()
     except RuntimeError as e: print(f"{self.device} synchronization failed before finalizing: {e}")
-    if hasattr(self, 'iface') and hasattr(self.iface, 'device_fini'): self.iface.device_fini()
-
-  # helpers
-
-  def _select_iface(self, device:str):
-    device_id = int(device.split(":")[1]) if ":" in device else 0
-    assert (v:=getenv(k:=f'{type(self).__name__[:-6].upper()}_IFACE', "")) == "",  \
-      f"{k}={v} is deprecated, use DEV={replace(DEV.target(type(self).__name__[:-6]), interface=v)} instead"
-    t = DEV.target(dev:=type(self).__name__[:-6])
-    filtered = select_by_name(self.ifaces, lambda i: i.__name__[:-5], t.interface, f"{dev} has no interface {t.interface!r}")
-    filtered = [i for i in filtered if t.interface.startswith("MOCK") or not i.__name__[:-5].startswith("MOCK")] # never fallback to mock ifaces
-    return select_first_inited([functools.partial(iface, self, device_id) for iface in filtered],
-                               f"No interface for {dev}:{device_id} is available")
-
-  # profiling
+    self.iface.device_fini()
 
   def collect_prof(self):
     div = decimal.Decimal(self.timestamp_divider)
@@ -447,23 +270,10 @@ class Compiled:
       Compiled.profile_events.append(ProfileGraphEvent([e for _, e in g], [t/div for t in buf.host.view(fmt='Q')[:]]))
     self.prof_ents.clear()
 
-  def _at_profile_finalize(self):
-    if self.device.split(":")[0] not in HCQ_DEVS: return
-    from tinybh.tensor import Tensor
-    tdiffs, n = [], len(Compiled.profile_events)
-    for _ in range(5):
-      with Context(DEBUG=0, BEAM=0, TRACK_MATCH_STATS=0): Tensor.ones(1, device=self.device).contiguous().realize()
-      if not (ents:=list(self.prof_ents.items())): return
-      st = perf_counter_us()
-      self.synchronize()
-      gpu = max(buf.host.view(fmt='Q')[e.en_id] for (buf, _), e in ents)/decimal.Decimal(self.timestamp_divider)
-      tdiffs.append((st+perf_counter_us())/2 - gpu)
-    del Compiled.profile_events[n:] # cut calibration kernels
-    Compiled.profile_events.append(ProfileDeviceEvent(self.device, statistics.median(tdiffs), Device.target_for(self.device)))
-
 if profiling():
   @atexit.register
   def finalize_profile():
+    if not Device._opened_devices and not Compiled.profile_events and not cpu_events and not Buffer.profile_events: return
     devs = [Device[d] for d in Device._opened_devices]
     for dev in devs: dev.synchronize()
     for dev in devs: dev._at_profile_finalize()
@@ -474,32 +284,3 @@ if profiling():
       with contextlib.suppress(FileNotFoundError): os.remove(temp("tinybh_rewrites.pkl", append_user=True))
       from tinybh.hw.pmc import summary
       print(summary(Compiled.profile_events) + "\nsaved the profile, for more: python3 -m tinybh.viz.cli --pmc [KERNEL]")
-
-def enumerate_devices_str() -> Generator[str, None, None]:
-  from tinybh import Tensor, Device
-
-  for device in ALL_DEVICES:
-    ren_results, iface_results = [], []
-    try:
-      d = Device[device]
-      for iface in [i for i in d.ifaces if not i.__name__.startswith("MOCK")]:
-        try:
-          name = iface.__name__[:-5]
-          default_text, count = ("(default)", d.count()) if type(d.iface) is iface else (f"(DEV={name}+{device} to make default)", iface(d, 0).count) # type: ignore
-          iface_results.append(f"{colored('+', 'green')} {name}: {pluralize('device', count)} {default_text}")
-        except Exception as e: iface_results.append(f"{colored('-', 'red')} {iface.__name__[:-5]}: {e}")
-      for r in d.renderers:
-        name = renderer_name(r, device.split(':')[0])
-        try:
-          with Context(CACHELEVEL=0, DEV=f"{device}:{name}"): test = (Tensor([1,2,3], device=device) * 2).tolist()
-          if test != [2,4,6]: raise ValueError(f"got {test} instead of [2, 4, 6]")
-          default_text = '(default)' if type(d.renderer) is r else f'(DEV={device}:{name} to make default)'
-          ren_results.append(f"{colored('+', 'green')} {name} {default_text}")
-        except Exception as e: ren_results.append(f"{colored('-', 'red')} {name}: {e}")
-      result = (colored('PASS', 'green') + ("\n"+" "*12+"interfaces:\n" if iface_results else "") + '\n'.join([" "*13+x for x in iface_results]) +
-                (("\n"+" "*12+"renderers:\n") + '\n'.join([" "*13+x for x in ren_results]) if len(ren_results) > 1 else ""))
-    except Exception as e: result = f"{colored('FAIL', 'red')} {e}"
-    yield f"{'*' if device == Device.DEFAULT else ' '} {device:8s}: {result}"
-
-if __name__ == "__main__":
-  for s in enumerate_devices_str(): print(s)

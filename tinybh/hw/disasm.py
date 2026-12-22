@@ -7,7 +7,7 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from tinybh.compiler import rv32
-from tinybh.ir.ops import srender
+from tinybh.ir.ops import UOp, srender
 from tinybh.hw import cfg, tensix
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
 if TYPE_CHECKING:
@@ -81,9 +81,11 @@ def _sem_note(mask:int, info:TTStreamsInfo|None) -> str:
   sems = dict(info.sems) if info else {}
   return ", ".join(f"sem{i}" + (f" {sems[i]}" if i in sems else "") for i in range(8) if mask & (1 << i))
 
-def buffer_name(info:TTStreamsInfo, a:int) -> str|None:
+def buffer_name(info:TTStreamsInfo, a:int, *, descriptive:bool=False) -> str|None:
   # Aliasing is legal. Don't choose a single name for reused storage.
-  hits = [f"L1 buffer {slot}" + (f"+{a-base:#x}" if a != base else "") for base,size,slot,_ in info.buffers if base <= a < base+size]
+  # Keep short slot identifiers for symbolic propagation. Source locations can contain dots.
+  hits = [(name if descriptive and name else f"L1 buffer {slot}") + (f"+{a-base:#x}" if a != base else "")
+          for base,size,slot,name in info.buffers if base <= a < base+size]
   return "/".join(hits) or None
 
 def addr_name(a:int, value:int|None=None, info:TTStreamsInfo|None=None) -> str|None:
@@ -107,7 +109,7 @@ def addr_name(a:int, value:int|None=None, info:TTStreamsInfo|None=None) -> str|N
   if KERNEL_CTRL <= a < KERNEL_CTRL + CTRL_MAX:
     if info is not None and (cn := info.ctrl_name(a)) is not None: return cn
     return f"cb_ctrl+{a - KERNEL_CTRL:#x}"
-  if info and (buf:=buffer_name(info, a)): return buf
+  if info and (buf:=buffer_name(info, a, descriptive=True)): return buf
   if LINK_BASE <= a < LINK_BASE + 0x10000: return f"prog+{a - LINK_BASE:#x}"
   return None
 
@@ -532,9 +534,12 @@ def _listing(ctx:_Ctx, entry:int, end:int) -> tuple[str,int,int]:
     lines.append(f"{line:<60}  # {note}" if note else line)
   return "\n".join(lines), len(words)-ntt, ntt
 
+def tab_sizes(tabs:list[dict]) -> list[tuple[str, int, int]]:
+  return [(t["name"].split()[0], *(m["value"] for m in t["metadata"])) for t in tabs[1:]]
+
 def code_sizes(img:bytes) -> list[tuple[str, int, int]]:
   """(RISC, RV32 instructions, Tensix ones among its code) of a program"""
-  return [(t["name"].split()[0], *(m["value"] for m in t["metadata"])) for t in disassemble(img)[1:]]
+  return tab_sizes(disassemble(img))
 
 def disassemble(img:bytes, info:TTStreamsInfo|None=None) -> list[dict]:
   if len(img) < PROG_HDR_BYTES: raise ValueError("truncated TT program")
@@ -556,3 +561,66 @@ def disassemble(img:bytes, info:TTStreamsInfo|None=None) -> list[dict]:
     lines += [(f"{a:#08x}  {n:7d} B" if n else f"row {a:<3}           ")+f"  {name}" for a,n,_,name in info.buffers]
     lines += ["", "# Synchronization", *(f"{a:#06x}  {s}" for a,s in info.counters), *(f"sem{i}    {s}" for i,s in info.sems)]
   return [{"name":"Overview","src":"\n".join(lines),"lang":"python"},*tabs]
+
+def print_program(image:bytes, name:str, info:TTStreamsInfo|None=None):
+  from tinybh.hw.debug import debug_enabled
+  sizes, asm = debug_enabled("sizes", name), debug_enabled("asm", name)
+  if not (sizes or asm): return
+  tabs = disassemble(image, info)
+  if sizes:
+    counts = ", ".join(f"{role} {rv}+{tt}" if tt else f"{role} {rv}" for role,rv,tt in tab_sizes(tabs))
+    print(f"TT: {name} is {len(image)} B: {counts} (RV32+Tensix instructions)")
+  if asm:
+    if info is None: print(f"# {name}")
+    print("\n\n".join(t["src"] for t in tabs))
+
+def listing(stream:list[UOp], info:TTStreamsInfo|None=None) -> str:
+  """Print one compiler pass, retaining register names and resolving static firmware and MMIO operands."""
+  from tinybh.compiler.rv32 import RVOps, RV32Renderer
+  from tinybh.compiler.tensix import code
+  from tinybh.ir.ops import Ops
+  # fw/src/hw.h. Only annotate pointer positions, since e.g. a byte count can equal an L1 address.
+  pointers = {"FW_DMA":(2,4), "FW_DMA2D":(2,3,4), "FW_WAIT":(0,), "FW_BCAST":(0,3), "FW_INDEXED":(1,2,5,6),
+              "FW_READ":(4,), "FW_WRITE":(2,), "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_OPEN":(0,1), "FW_NEXT":(0,)}
+  ren = RV32Renderer()
+  def reg(s:UOp) -> str:
+    if (r:=rv32.vdef(s, ren)) is None: return ""
+    return r.arg.name or f"v{r.arg.slot}"
+  def immediate(s:UOp) -> int|None:
+    while code(s) in (RVOps.MOV, RVOps.LI): s = s.src_without_body[0]
+    return 0 if s is rv32.ZERO else rv32._imm_val(s) if rv32._is_imm(s) else None
+  def operand(s:UOp) -> str:
+    if r:=reg(s): return r
+    if s.op is Ops.CALL: return str(s.body.arg.code)
+    return s.render(simplify=False)
+  def instruction(u:UOp) -> str:
+    if (c:=code(u)) is None: return f"{u.op.name} {u.arg}" if u.op is Ops.RANGE else u.op.name
+    srcs = u.src_without_body
+    args = [operand(s) for s in srcs]
+    text, note = c.name if isinstance(c, RVOps) else str(c), None
+    if isinstance(c, tensix.Tensix): text, note = fmt_tensix(c, info)
+    elif c is RVOps.CALL and (target:=immediate(srcs[-1])) is not None and (fw:=FW_CALLS.get(target)):
+      text, args = fw, args[:-1]
+      for i in pointers.get(fw, ()):
+        if i >= len(args) or (a:=immediate(srcs[i])) is None: continue
+        if fw == "FW_WAIT" and a == 0: return "FW_WAIT drain NoC"
+        if fw == "FW_WAIT" and a & (1<<31):
+          a &= 0x7fffffff
+          args[i] = f"multicast credits at {addr_name(a, info=info) or hex(a)}"
+        elif label:=addr_name(a, info=info): args[i] = f"{label} ({a & 0xffffffff:#x})"
+    elif (c in rv32._LD_TBL or c in rv32._ST_TBL) and (base:=immediate(srcs[0])) is not None and (off:=immediate(srcs[-1])) is not None:
+      note = addr_name(base + off, immediate(srcs[1]) if c in rv32._ST_TBL else None, info)
+    return (f"{r} = " if (r:=reg(u)) else "") + text + (" " + ", ".join(args) if args else "") + (f"  # {note}" if note else "")
+
+  out, depth = [], 0
+  for u in stream:
+    if u.op in (Ops.END, Ops.BACKEDGE): depth -= 1
+    if isinstance(c:=code(u), rv32.InlineWords):
+      for w in c.words:
+        if w&3 != 3 and (t:=tensix.decode(tensix.outline(w))) is not None:
+          text, note = fmt_tensix(t, info)
+          out.append("  "*depth + text + (f"  # {note}" if note else ""))
+        else: out.append("  "*depth + f".word {w:#010x}")
+    else: out.append("  "*depth + instruction(u))
+    if u.op is Ops.RANGE: depth += 1
+  return "\n".join(out)

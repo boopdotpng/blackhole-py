@@ -1,7 +1,6 @@
 import functools, itertools, math
 from tinybh.ir.ops import PatternMatcher, UPat, Ops, UOp
 from tinybh.dtype import dtypes
-from tinybh.helpers import unwrap
 
 # NOTE: this cache is only on index UOps
 @functools.cache

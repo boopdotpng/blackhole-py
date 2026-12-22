@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, cast
 from tinybh.dtype import dtypes
-from tinybh.helpers import DEBUG
+from tinybh.hw.debug import debug_enabled
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import FENCE, RVOps, inline_words, mem_ld, mem_st, push_word
 from tinybh.hw import cfg, tensix as tt
@@ -225,7 +225,7 @@ def fixed(b:list) -> list[tt.Tensix]:
   ws = [c for u in b if not isinstance(u, Nest) and isinstance(c:=code(u), tt.Tensix) and not u.src_without_body]
   return ws if len(ws) == len(b) else []
 
-def form_mops(b:list, rep:Replay, risc:int) -> list:
+def form_mops(b:list, rep:Replay, risc:int, name:str|None=None) -> list:
   mops:dict[Nest, tuple[tuple[int, ...], int]] = {}  # the template of a loop, and how many words after the loop it takes in
   def match(b:list):
     for i,x in enumerate(b):
@@ -246,7 +246,7 @@ def form_mops(b:list, rep:Replay, risc:int) -> list:
         if t is not None:
           mops[x] = (t, 0 if last is None else len(ws))
           continue
-        if DEBUG >= 3: print(f"TT: RISC {risc} runs a loop of {n} x {len(ws)} words without a MOP")
+        if debug_enabled("warn", name): print(f"TT: {name or 'kernel'} RISC {risc} runs a loop of {n} x {len(ws)} words without a MOP")
       match(x.body)
   match(b)
   loaded:tuple[int, ...]|None = None
@@ -307,14 +307,15 @@ def encode(stream:list[UOp]) -> list[UOp]:
   flush()
   return out
 
-def lower_trisc(stream:list[UOp], risc:int, reserved:int=0, show:Callable[[str, list[UOp]], None]=lambda *_: None, *, trace:bool=False) -> list[UOp]:
+def lower_trisc(stream:list[UOp], risc:int, reserved:int=0, show:Callable[[str, list[UOp]], None]=lambda *_: None,
+                *, trace:bool=False, name:str|None=None) -> list[UOp]:
   # the whole kernel is a loop of one: what never changes is set once, at its start
   root = hoist([Nest(once:=UOp.range(1, -1, dtype=dtypes.int), parse(stream), UOp(Ops.NOOP).end(once))])
   tree, rep = [*root[:-1], *root[-1].body], Replay(reserved)
   if trace: show("hoist configs", flatten(tree))
   tree = finish(tree, State(cfg.ConfigState()))
   if trace: show("config writes and stalls", flatten(tree))
-  body = flatten(form_mops(tree, rep, risc))
+  body = flatten(form_mops(tree, rep, risc, name))
   if trace: show("form MOP and REPLAY", body)
   ret = [*(UOp.ins(Record(at, ws), (), dtypes.void) for ws,at in rep.held.items()), *body]
   show("machine", ret)

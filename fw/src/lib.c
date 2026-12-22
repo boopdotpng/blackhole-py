@@ -251,7 +251,8 @@ COLD void fw_open(Channel *c, const Stream *s) {
   u32 base = read32(s->buf_ptr), lo = base + s->off, hi = read32(s->buf_ptr + 4) + (lo < base);
   c->addr = lo >> 4 | hi << 28;
   c->step = s->step >> 4;
-  c->at = c->start = s->local;
+  c->start = s->local;
+  c->at = s->local + s->first % s->depth * s->size;
   c->wrap = s->local + s->depth * s->size;
   c->size = s->size;
   c->in = s->in;

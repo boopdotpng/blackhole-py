@@ -196,14 +196,16 @@ NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p),
 }
 
 // The first `workers` workers as multicast rectangles. CORE_ID is column-major: complete columns, split around the NoC gap, then any
-// partial column (one tile is a unicast).
+// partial column (one tile is a unicast). CP code, dispatch slots and go
+// words must stay ordered. Use VC4 for every CP multicast so a cache fill
+// overlapping the preceding kernel never competes with worker VC5 broadcasts.
 void worker_rects(Rects *r, u32 workers) {
   u32 cols = workers / GRID_ROWS, rows = workers % GRID_ROWS, n = 0, x = noc_x(cols);
   #pragma clang loop unroll(full)
-  for (u32 i = 0; i < 3; i++) r->ctrl[i] = CTRL_WRITE | CTRL_BRCST_PACKET | STATIC_VC(5);
+  for (u32 i = 0; i < 3; i++) r->ctrl[i] = CTRL_WRITE | CTRL_BRCST_PACKET | STATIC_VC(4);
   if (cols) r->coord[n++] = ((2 * 64 + 1) << 12) | (11 * 64 + MIN(cols, 7));
   if (cols > 7) r->coord[n++] = ((2 * 64 + 10) << 12) | (11 * 64 + noc_x(cols - 1));
-  if (rows == 1) { r->ctrl[n] = CTRL_WRITE | STATIC_VC(5); r->coord[n++] = 2 * 64 + x; }
+  if (rows == 1) { r->ctrl[n] = CTRL_WRITE | STATIC_VC(0); r->coord[n++] = 2 * 64 + x; }
   else if (rows) r->coord[n++] = ((2 * 64 + x) << 12) | ((1 + rows) * 64 + x);
   r->n = n;
 }

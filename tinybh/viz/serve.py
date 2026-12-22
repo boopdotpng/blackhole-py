@@ -17,7 +17,7 @@ from tinybh.ir.uir import render_uir, uops_colors, _inline, _render_arg
 from tinybh.runtime.device import ProfileDeviceEvent, ProfileGraphEvent, ProfileGraphEntry, ProfileProgramEvent
 from tinybh.dtype import dtypes, AddrSpace
 from tinybh.compiler import BRISC, MATH, NCRISC, PACK, UNPACK
-from tinybh.compiler.lower import NAMES, TTStreamsInfo
+from tinybh.compiler.lower import NAMES, TTStreamsInfo, listing
 from tinybh.hw import pmc
 from tinybh.hw.disasm import FW_CALLS, disassemble, _sem_note
 
@@ -58,6 +58,7 @@ class VizData:
   trace:RewriteTrace = field(default_factory=lambda: RewriteTrace([], {}))
   ctxs:list[dict] = field(default_factory=list)      # the kernels: a name and steps
   refs:dict[bytes, int] = field(default_factory=dict)  # a PROGRAM's key to its place in ctxs
+  samples:dict[bytes, list[pmc.ProfileTTCounters]] = field(default_factory=dict)
   all_uops:dict[int, UOp] = field(default_factory=dict)
 
 def is_device(name:str) -> bool: return name.split(":")[0] == "TT"
@@ -70,8 +71,13 @@ def load(trace:RewriteTrace, profile:list[ProfileEvent]) -> VizData:
     steps:list[dict] = []
     def add(name:str, fmt:str, step:Any, **kwargs):
       steps.append({"name":name, "query":f"/{fmt}?ctx={len(data.ctxs)}&step={len(steps)}", "_data":step, "_info":info, "depth":0, **kwargs})
+    previous:dict[int, TrackedGraphRewrite] = {}
     def add_rewrite(s:TrackedGraphRewrite, depth:int, label:str|None=None):
       add(s.name, "rewrites", s, label=label or s.name, loc=s.loc, match_count=len(s.matches), code_line=printable(s.loc), trace=tb if not steps else None, depth=depth+s.depth)
+      if hasattr(s, "view"): steps[-1]["view"] = next(iter(s.view))
+      if (t:=risc(s)) is not None and trace.uop_fields[s.sink][0] is Ops.LINEAR:
+        steps[-1].update(view="instructions", _previous=previous.get(t))
+        previous[t] = s
     # what a RISC's stream goes through is under that stream, in the order of the program
     def risc(s:TrackedGraphRewrite) -> int|None: return next((t for t,n in NAMES.items() if s.name.startswith(n+" ")), None)
     for s in rewrites:
@@ -82,16 +88,19 @@ def load(trace:RewriteTrace, profile:list[ProfileEvent]) -> VizData:
         add_rewrite(s, 0, NAMES[t]) if s.name.endswith(" instructions") else add_rewrite(s, 1, s.name.removeprefix(NAMES[t]+" "))
     if binary is not None: add("machine code", "asm", binary)
     if key is not None:
-      data.refs[key] = len(data.ctxs)
+      data.refs.setdefault(key, len(data.ctxs))
       if (es:=launches.pop(key, None)): add("hardware counters", "pmc", es)
     data.ctxs.append({"name":name + (f" n{names[name]}" if names[name] > 1 else ""), "steps":steps})
   launches:dict[bytes, list[pmc.ProfileTTCounters]] = defaultdict(list)
   for e in profile:
     if isinstance(e, pmc.ProfileTTCounters): launches[e.profile_key].append(e)
+  data.samples.update(launches)
   for k in trace.kernels: add_kernel(k.name, k.key, k.binary, k.info, k.rewrites, k.tb)
   # PMC=1 without VIZ has no rewrites, only the programs
   for e in profile:
-    if isinstance(e, ProfileProgramEvent) and is_device(e.device) and e.profile_key not in data.refs: add_kernel(e.name, e.profile_key, e.lib, None, [])
+    if isinstance(e, ProfileProgramEvent) and is_device(e.device) and e.profile_key not in data.refs:
+      add_kernel(e.name, e.profile_key, e.lib, getattr(e, "info", None), [])
+  for key,es in list(launches.items()): add_kernel(es[0].name, key, None, None, [])
   return data
 
 # ** get the complete UOp graphs for one rewrite
@@ -202,9 +211,18 @@ def _reconstruct(data:VizData, a:int) -> UOp:
       stack.extend((s, False) for s in data.trace.uop_fields[num][1])
   return data.all_uops[a]
 
-def get_full_rewrite(data:VizData, ctx:TrackedGraphRewrite, update_sink=True, info:TTStreamsInfo|None=None) -> Generator[GraphRewriteDetails, None, None]:
+def step_view(data:VizData, step:dict) -> dict:
+  s = step["_data"]
+  if step.get("view") != "instructions": return getattr(s, "view", {})
+  def stream(p): return ansistrip(listing(list(_reconstruct(data, p.sink).src), step["_info"])).splitlines()
+  ret:dict = {"instructions":(lines:=stream(s))}
+  if prev:=step["_previous"]:
+    ret.update(previous=prev.name, pass_diff=list(difflib.unified_diff(stream(prev), lines, prev.name, s.name, lineterm="")))
+  return ret
+
+def get_full_rewrite(data:VizData, ctx:TrackedGraphRewrite, update_sink=True, info:TTStreamsInfo|None=None, view=None) -> Generator[GraphRewriteDetails, None, None]:
   next_sink, err = _reconstruct(data, ctx.sink), False
-  yield {"graph":uop_to_json(next_sink, info), "uop":tokenize_uir(next_sink, info),
+  yield {**(view or {}), "graph":uop_to_json(next_sink, info), "uop":tokenize_uir(next_sink, info),
          "change":None, "diff":None, "upat":None}
   replaces: dict[UOp, UOp] = {}
   for u0_num,u1_num,upat_loc,dur in ctx.matches:
@@ -245,7 +263,8 @@ def flatten_events(profile:list[ProfileEvent]) -> Generator[tuple[Decimal, Decim
       for ent in e.ents: yield (e.sigs[ent.st_id]+(diff:=diffs.get(ent.device, Decimal(0))), e.sigs[ent.en_id]+diff, ent)
 
 # normalize event timestamps and attach kernel metadata
-def timeline_layout(data:VizData, dev_events:list[tuple[int, int, float, DevEvent]], start_ts:int, scache:dict[str, int]) -> bytes|None:
+def timeline_layout(data:VizData, dev_events:list[tuple[int, int, float, DevEvent]], start_ts:int, scache:dict[str, int],
+                    summary:dict, samples:dict, ordinals:list) -> bytes|None:
   events:list[bytes] = []
   # A batch can enqueue the same program several times before its first device range starts.
   pending:dict[bytes, deque[ProfilePointEvent]] = defaultdict(deque)
@@ -256,7 +275,15 @@ def timeline_layout(data:VizData, dev_events:list[tuple[int, int, float, DevEven
     if ref is not None: name = data.ctxs[ref]["name"]
     if e.profile_key is not None and (queue:=pending.get(e.profile_key)):
       key = (ei:=queue.popleft()).key
-      fmt = {k:int(v/(dur*1e-6)) for k,v in zip(("FLOPS", "B/s mem", "B/s lds"), ei.arg["estimates"])}
+      fmt = {k:int(v/(dur*1e-6)) for k,v in zip(("FLOPS", "B/s DRAM", "B/s L1"), ei.arg["estimates"])}
+    if e.profile_key is not None:
+      row = summary.setdefault(e.profile_key, {"name":name, "ref":ref, "us":0., "count":0, "rates":defaultdict(float)})
+      row["us"] += dur
+      row["count"] += 1
+      for field,value in fmt.items(): row["rates"][field] += value*dur
+      if samples:
+        q = samples.get((e.device,e.profile_key))
+        ordinals.append(q.popleft() if q else None)
     events.append(struct.pack("<IIIIfI", enum_str(name, scache), option(ref), option(key), rel_ts(st,start_ts, f"'{name}' on {e.device}"),
                               dur, enum_str(json.dumps(fmt),scache)))
   return struct.pack("<BI", 0, len(events))+b"".join(events) if events else None
@@ -321,13 +348,27 @@ def get_profile(data:VizData, profile:list[ProfileEvent]) -> bytes|None:
   layout:dict[str, bytes|None] = {}
   scache:dict[str, int] = {}
   peaks:list[int] = []
+  samples:dict[tuple[str, bytes], deque[int]] = defaultdict(deque)
+  for key,es in data.samples.items():
+    for i,sample in enumerate(es): samples[sample.device,key].append(i)
+  summary, ordinals = {}, {}
   for k,v in dev_events.items():
     v.sort(key=lambda e:e[0])
-    layout[k] = timeline_layout(data, v, start_ts, scache)
+    compute, copies = [], []
+    for item in v:
+      (copies if isinstance(item[-1], ProfileGraphEntry) and item[-1].profile_key is None else compute).append(item)
+    track = k+" COMPUTE" if copies else k
+    layout[track] = timeline_layout(data, compute, start_ts, scache, summary, samples, ordinals.setdefault(track, []))
+    if copies: layout[k+" COPY"] = timeline_layout(data, copies, start_ts, scache, summary, samples, [])
     layout.update([memory_layout(k, v, start_ts, unwrap(end_ts), peaks, scache)])
   sorted_layout = sorted([k for k,v in layout.items() if v is not None], key=lambda k: (k.endswith(" Memory"), k))
   ret = [b"".join([struct.pack("<B", len(k)), k.encode(), unwrap(layout[k])]) for k in sorted_layout]
-  index = json.dumps({"strings":list(scache),
+  duration = unwrap(end_ts)-start_ts
+  for key,row in summary.items():
+    row.update(avg_us=row["us"]/row["count"], pct=100*row["us"]/duration if duration else 0,
+               rates={k:v/row["us"] for k,v in row["rates"].items()})
+    if key in data.samples: row["pmc"] = pmc.aggregate(data.samples[key], short=True)
+  index = json.dumps({"strings":list(scache), "summary":sorted(summary.values(), key=lambda r:-r["us"]), "ordinals":ordinals,
                       "markers":[{"ts":rel_ts(e.ts, start_ts, f"marker '{e.arg.get('name','?')}'"), **e.arg} for e in markers]}).encode()
   return struct.pack("<IQII", rel_ts(unwrap(end_ts), start_ts, "end_ts"), max(peaks,default=0), len(index), len(ret))+index+b"".join(ret)
 
@@ -335,10 +376,20 @@ def get_profile(data:VizData, profile:list[ProfileEvent]) -> bytes|None:
 
 def get_render(data:VizData, query:str, **kwargs) -> dict:
   url = urlparse(query)
+  if url.path not in ("/view", "/rewrites", "/asm", "/pmc"): return {}
   step = data.ctxs[get_int(qs:=parse_qs(url.query), "ctx")]["steps"][get_int(qs, "step")]
-  if url.path == "/rewrites": return {"value":get_full_rewrite(data, step["_data"], info=step["_info"], **kwargs), "content_type":"text/event-stream"}
+  if url.path == "/view": return step_view(data, step)
+  if url.path == "/rewrites":
+    return {"value":get_full_rewrite(data, step["_data"], info=step["_info"], view=step_view(data, step), **kwargs), "content_type":"text/event-stream"}
   if url.path == "/asm": return {"tabs":disassemble(step["_data"], step["_info"])}
-  if url.path == "/pmc": return pmc.launches(step["_data"])
+  if url.path == "/pmc":
+    es = step["_data"]
+    if "launch" in qs:
+      e = es[get_int(qs, "launch")]
+      if "summary" in qs: return {"summary":pmc.aggregate([e], short=True)}
+      if "grid" in qs: return {"grid":pmc.grid(e)}
+      return {"summary":pmc.aggregate([e]), "grid":pmc.grid(e), **pmc.unpack(e, compact=True)}
+    return pmc.launches(es, lazy="lazy" in qs)
   return {}
 
 # ** HTTP server
@@ -363,7 +414,7 @@ class Handler(HTTPRequestHandler):
     elif url.path == "/ctxs":
       lst = [{"name":c["name"], "steps":[filter_keys(s) for s in c["steps"]]} for c in data.ctxs]
       ret, content_type = json.dumps(lst).encode(), "application/json"
-    elif url.path == "/get_profile" and profile_ret: ret, content_type = profile_ret, "application/octet-stream"
+    elif url.path == "/get_profile": ret, content_type = profile_ret or b"", "application/octet-stream"
     else:
       if not (render_src:=get_render(data, self.path)): status_code = 404
       else:
@@ -409,7 +460,7 @@ if __name__ == "__main__":
   data = load(load_pickle(args.paths[1], default=RewriteTrace([], {})), profile:=load_pickle(args.paths[0], default=[]))
   profile_ret = get_profile(data, profile)
 
-  server = TCPServerWithReuse(('', PORT), Handler)
+  server = TCPServerWithReuse(('127.0.0.1', PORT), Handler)
   reloader_thread = threading.Thread(target=reloader)
   reloader_thread.start()
   print(colored(f"*** ready in {(time.perf_counter()-st)*1e3:4.2f}ms", "green"), flush=True)

@@ -92,6 +92,10 @@ The stride is the selected words plus one word, rounded up to 64 bytes (default 
 The last word carries the launched worker count, or zero on a selector error. The counter words follow
 table order. The next start command resets the counters. Readout costs time between launches.
 
+The CP uses NoC0 multicast VC4 for code, dispatch slots and go words. Worker
+broadcasts use VC5. Keeping those channels separate lets the CP fill the next
+code slot while workers multicast tiles from the preceding launch.
+
 ## NoC library
 
 Kernels call it at fixed addresses (`FW_*` in `src/hw.h`, which has each call's arguments). BRISC reads on NoC0, NCRISC writes on

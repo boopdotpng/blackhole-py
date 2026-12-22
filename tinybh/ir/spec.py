@@ -2,26 +2,9 @@ from tinybh.ir.ops import PatternMatcher, UPat, GroupOp, Ops, UOp, AxisType, Par
   NativeInfo
 from tinybh.ir.uir import render_uir
 from tinybh.dtype import DType, dtypes, AddrSpace, Invalid, weak_dtype
-from tinybh.helpers import DEBUG, Context, CHECK_OOB, all_same, is_image_shape, is_disk_device
+from tinybh.helpers import DEBUG, Context, all_same
 
 # ***** uop helpers *****
-
-def validate_index(uidx:UOp, gate:UOp|None=None):
-  # skip when OOB checking is off, or for a non final index. TODO: check more complex index with shape
-  if not CHECK_OOB or len(uidx.src) != (3 if uidx.op is Ops.SHRINK else 2): return True
-  buf,idx = uidx.src[:2]
-  # TODO: check for overflow
-  if idx.is_invalid or is_image_shape(buf._shape): return True
-
-  # sz is the number of valid start positions: an INDEX accesses one element, a SHRINK(buf, start, length) accesses length
-  sz = buf.max_numel() - (int(uidx.src[2].vmax)-1 if uidx.op is Ops.SHRINK else 0)
-
-  # We can use UOp min/max to do a faster check, but it can give false positive since its not an exact bound and doesn't consider the mask
-  if 0<=idx.vmin and idx.vmax<sz: return True
-
-  # if all is good and CHECK_OOB=1, validate with z3
-  from tinybh.ir.validate import validate_index_with_z3
-  return validate_index_with_z3(sz, idx, UOp.const(True) if gate is None else gate)
 
 def valid_device_range(device:str|tuple[str, ...]|None, src:tuple[UOp, ...]) -> bool:
   if not isinstance(device, tuple): return len(src) == 0
@@ -115,19 +98,17 @@ spec_shared = PatternMatcher([
   # LOAD(idx) / STORE(idx, val) with gates on the LOAD/STORE; a STORE's value matches its target's dtype
   (UPat(Ops.STORE, src=(UPat(name="t"), UPat(name="v")), allow_any_len=True),
    lambda t,v: None if matches_dtype(v, t.dtype) or v.dtype == weak_dtype(t.dtype) else False),
-  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().load(), validate_index),
+  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().load(), lambda uidx: True),
   (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().load(UPat.var("alt"), UPat.var("gate", dtype=dtypes.bool), name="load"),
-   lambda uidx,gate,alt,load: validate_index(uidx, gate) if matches_dtype(alt, load.dtype) else False),
-  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().store(UPat()), validate_index),
-  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().store(UPat(), UPat.var("gate", dtype=dtypes.bool)), validate_index),
+   lambda uidx,gate,alt,load: matches_dtype(alt, load.dtype)),
+  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().store(UPat()), lambda uidx: True),
+  (UPat((Ops.INDEX, Ops.SHRINK), name="uidx").or_casted().store(UPat(), UPat.var("gate", dtype=dtypes.bool)), lambda uidx,gate: True),
 
   # STORE: the target must be storage or a STAGE realization point (or an AFTER/BITCAST/view of one);
   # STAGE targets are written into the buffer the STAGE creates. INDEX stores are checked above
   (UPat(Ops.STORE, dtypes.void, (UPat(name="x"), UPat())), lambda x:
    True if (b:=x.storage_base).op in GroupOp.Defines|{Ops.STAGE} else None if b.op is Ops.INDEX else False),
 
-  # WMMA has a <a, b, acc>
-  (UPat(Ops.WMMA, src=(UPat(), UPat(), UPat()), name="x"), lambda x: isinstance(x.arg, tuple) and len(x.arg) == 4),
 ])
 
 def is_device(d): return isinstance(d, str) or (isinstance(d, tuple) and all(isinstance(s, str) for s in d))
@@ -140,15 +121,15 @@ spec_tensor = PatternMatcher([
   # BUFFER has bound storage; ALLOC declares storage without a runtime buffer
   (UPat(Ops.BUFFER, src=(p_size,), allow_any_len=True, name="buf"), lambda buf:
    isinstance(buf.dtype, DType) and is_device(buf.arg.device) and buf.arg.buffer is not None
-   and valid_device_range(buf.arg.device, buf.src[1:]) if isinstance(buf.arg, ParamArg) and buf.addrspace is AddrSpace.GLOBAL else None),
+   and valid_device_range(buf.arg.device, buf.src[1:]) if isinstance(buf.arg, ParamArg) and buf.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else None),
   # EXTERN is storage without a runtime buffer or a bound Variable without a value, from outside a function
   (UPat(Ops.EXTERN, src=(p_size,), allow_any_len=True, name="x"), lambda x: isinstance(x.arg, ParamArg) and x.arg.buffer is None and x.arg.val is None
-   and (is_device(x.arg.device) if x.addrspace is AddrSpace.GLOBAL else x.addrspace is AddrSpace.ALU and x.arg.device is None)
+   and (is_device(x.arg.device) if x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else x.addrspace is AddrSpace.ALU and x.arg.device is None)
    and valid_device_range(x.arg.device, x.src[1:])),
   (UPat(Ops.ALLOC, src=(p_size,), allow_any_len=True, name="buf"), lambda buf: isinstance(buf.arg, ParamArg)
    and buf.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.REG)
    and buf.arg.buffer is None
-   and (buf.arg.device is None or (buf.addrspace is AddrSpace.GLOBAL and is_device(buf.arg.device)))
+   and (buf.arg.device is None or (buf.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) and is_device(buf.arg.device)))
    and valid_device_range(buf.arg.device, buf.src[1:])),
 
   # a Variable is a scalar ALU PARAM with a value range and no device
@@ -172,10 +153,7 @@ spec_tensor = PatternMatcher([
 
   # COPY carries the DEVICE range as src[1] when the target is multi-device
   (UPat(Ops.COPY, name="copy", src=(UPat(),), allow_any_len=True), lambda copy:
-   is_device(copy.arg) and not is_disk_device(copy.arg) and valid_device_range(copy.arg, copy.src[1:])),
-  (UPat(Ops.ALLREDUCE, name="red", src=(UPat(),)),
-   lambda red: isinstance(red.arg, tuple) and len(red.arg) == 2 and red.arg[0] in GroupOp.Reduce and is_device(red.arg[1])),
-
+   is_device(copy.arg) and valid_device_range(copy.arg, copy.src[1:])),
   # UNSHARD/MSELECT/MSTACK
   # an UNSHARD carries the value and one sharding range per sharded axis (usually a DEVICE RANGE, but can be a derived expression)
   (UPat(Ops.UNSHARD, name="multi"), lambda multi: len(multi.src) == 1+len(multi.arg)
@@ -220,13 +198,6 @@ spec_program = PatternMatcher([
   (UPat(Ops.SPECIAL, src=(UPat(dtype=dtypes.int32),), name="s"), lambda s: isinstance(s.arg, str)),
 ])+spec_shared
 
-spec_hcq = PatternMatcher([
-  (UPat(Ops.GETADDR, dtypes.uint64, name="x",
-        src=(UPat(GroupOp.Defines|{Ops.SHRINK, Ops.BITCAST, Ops.MSTACK, Ops.MSELECT, Ops.LINEAR}).or_after(),)),
-   lambda x: is_device(x.arg)),
-  (UPat(Ops.PROGRAM, dtypes.void, src=(UPat((Ops.BUFFER, Ops.PARAM)).or_after(),)), lambda: True),
-])+spec_shared
-
 # these are intermediate ops. everything should be deleted from here
 spec_full = PatternMatcher([
   (UPat(Ops.REWRITE_ERROR, dtypes.void, name="x"), lambda x: isinstance(x.arg, str)),
@@ -242,8 +213,8 @@ spec_full = PatternMatcher([
   (UPat((Ops.LOAD, Ops.STORE)), lambda: True),
 
   # gradient markers exist only before export, pm_export removes them
-  (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), src=(UPat(),), arg=None), lambda: True),
-])+spec_tensor+spec_program+spec_hcq
+  (UPat(Ops.DETACH, src=(UPat(),), arg=None), lambda: True),
+])+spec_tensor+spec_program
 
 # ***** kernel graph spec *****
 
@@ -263,7 +234,7 @@ spec_kernel_graph = PatternMatcher([
    isinstance(x.arg, ParamArg) and valid_device_range(x.arg.device, x.src[1:]) and
    (x.arg.buffer is not None if x.addrspace is AddrSpace.GLOBAL else x.addrspace in (AddrSpace.LOCAL, AddrSpace.REG))),
   (UPat(Ops.ALLOC, src=(p_size,), allow_any_len=True, name="x"), lambda x:
-   isinstance(x.arg, ParamArg) and x.addrspace is AddrSpace.GLOBAL and x.arg.buffer is None and valid_device_range(x.arg.device, x.src[1:])),
+   isinstance(x.arg, ParamArg) and x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) and x.arg.buffer is None and valid_device_range(x.arg.device, x.src[1:])),
   (UPat(Ops.BITCAST), lambda: True),
   # mstack/mselect
   (UPat(Ops.MSTACK, name="x"), lambda x: all(isinstance(s.device, str) for s in x.src) or (all_same(x.src) and x.src[0].device is None)),

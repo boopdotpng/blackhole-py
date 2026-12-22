@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable
 from tinybh.helpers import ProfileEvent, ansistrip, getenv, round_up
-from tinybh.hw.program import GRID_ROWS
+from tinybh.hw.program import GRID_ROWS, Grid
 
 BASE, TABLE, MAX_BYTES = 0xffb12000, 0x5600, 448  # lib.c fw_pmc, hw.h
 # REG1 offset, OUT_L offset from BASE+0x100. OUT_H (+4) is the selected event, OUT_L the reference cycles.
@@ -92,7 +92,7 @@ def unpack(e:ProfileTTCounters, compact:bool=False) -> dict:
   """Totals and expandable worker rows. Normalize busy cycles against their own block, never an event count."""
   columns = e.columns()
   rows = []
-  if (cycles:=columns.get("FPU_CYCLES")):
+  if columns and (cycles:=columns[clock_column(columns)]):
     order = sorted(range(len(cycles)), key=cycles.__getitem__, reverse=True)
     rows.append(["Worker cycles (max)", max(cycles), {"cols":["Worker","X","Y","Cycles","Gap"],
                  "rows":[(i,*divmod(i,GRID_ROWS),cycles[i],cycles[order[0]]-cycles[i]) for i in order]}])
@@ -127,39 +127,66 @@ def reference(name:str) -> str:
                  if n.removesuffix("_RISC").removesuffix("_TRISC")+"_GRANT" == name), "")
   return next((f"{b}_CYCLES" for i in range(len(L1_PORTS)) for b,events in counters(i).items() if name in events.values()), "")
 
+def clock_column(columns:dict) -> str:
+  return next(n for n in columns if n.endswith("_CYCLES"))
+
+def grid(e:ProfileTTCounters) -> dict:
+  """Metric vectors in firmware order. Worker x,y is x*height+y, missing workers are inactive."""
+  cols = e.columns()
+  cycles = cols[clock_column(cols)]
+  slowest = max(cycles)
+  metrics = {"cycles":cycles, "gap":[slowest-c for c in cycles]}
+  for name,vals in cols.items():
+    if name not in SHORT and not name.endswith("_GRANT"): continue
+    if counts:=cols.get(reference(name)):
+      metrics[SHORT.get(name, name)+" %"] = [round(100*v/c, 2) if c else None for v,c in zip(vals, counts)]
+  return {"width":Grid().cols, "height":GRID_ROWS, "metrics":metrics}
+
+def aggregate(es:list[ProfileTTCounters], short:bool=False) -> dict:
+  """Time is set by the last worker. Pool counts before dividing, even across different worker counts."""
+  cycles, cores, totals, refs = [], 0, defaultdict(int), defaultdict(int)
+  for e in es:
+    cols = e.columns()
+    clock = cols[clock_column(cols)]
+    cycles.append(max(clock))
+    cores = max(cores, len(clock))
+    for n,vals in cols.items():
+      if n.endswith("_CYCLES") or (short and n not in SHORT) or n+"_GRANT" in cols: continue
+      if (ref:=reference(n)) in cols:
+        totals[n] += sum(vals)
+        refs[n] += sum(cols[ref])
+  return {"launches":len(es), "cores":cores, "cycles":sum(cycles)//len(es), "total":sum(cycles),
+          **{SHORT.get(n,n)+" %":round(100*v/refs[n], 1) if refs[n] else None for n,v in totals.items()}}
+
 def summarize(events:Iterable[ProfileEvent], kernel:str="") -> list[dict]:
-  """A row for each kernel like this regex, the longest first: its launches, their cycles until the last worker was done, and what share of all
-  workers' cycles each unit was busy. Of more counters than fit a table, those in SHORT"""
+  """One row per matching kernel, longest first."""
   runs:dict[str, list[ProfileTTCounters]] = defaultdict(list)
   for e in events:
     if isinstance(e, ProfileTTCounters) and (not kernel or re.search(kernel, ansistrip(e.name), re.IGNORECASE)): runs[ansistrip(e.name)].append(e)
-  rows, names = [], {n for es in runs.values() for e in es for n in e.names if not n.endswith("_CYCLES")}
-  for name,es in runs.items():
-    cols = [e.columns() for e in es]
-    clock = next(n for n in es[0].names if n.endswith("_CYCLES"))
-    cycles = [max(c[clock]) for c in cols]
-    row:dict = {"kernel":name, "launches":len(es), "cores":len(cols[0][clock]), "cycles":sum(cycles)//len(es), "total":sum(cycles)}
-    for n in es[0].names:
-      if (ref:=reference(n)) not in es[0].names or (len(names) > 12 and n not in SHORT) or n+"_GRANT" in names: continue
-      total = sum(sum(c[ref]) for c in cols)
-      row[SHORT.get(n, n)+" %"] = round(100*sum(sum(c[n]) for c in cols)/total, 1) if total else None
-    rows.append(row)
-  return sorted(rows, key=lambda r: -r["total"])
+  short = len({n for es in runs.values() for e in es for n in e.names if not n.endswith("_CYCLES")}) > 12
+  return sorted(({"kernel":name, **aggregate(es, short)} for name,es in runs.items()), key=lambda r:-r["total"])
 
-def launches(events:list[ProfileTTCounters], limit:int=50) -> dict:
+def launches(events:list[ProfileTTCounters], limit:int=50, lazy:bool=False) -> dict:
   """One kernel's launches, the longest first, each with its workers' counts"""
-  every, rows = summarize(events)[0], sorted(((summarize([e])[0], i, e) for i,e in enumerate(events)), key=lambda r: -r[0]["cycles"])
+  short = len(events[0].names) > 17
+  every = aggregate(events, short)
+  rows = sorted(((aggregate([e], short), i, e) for i,e in enumerate(events)), key=lambda r: -r[0]["cycles"])
   shares = [k for k in every if k.endswith(" %")]
   def row(name:str, r:dict) -> list: return [name, r["cycles"], *("-" if r.get(k) is None else f"{r[k]}%" for k in shares)]
-  return {"cols":["launch", "cycles", *(k.removesuffix(" %") for k in shares)],
-          "rows":[row(f"all {len(events)}", every), *([*row(f"{i+1}", r), unpack(e, compact=True)] for r,i,e in rows[:limit])]}
+  return {"count":len(events), "cols":["launch", "cycles", *(k.removesuffix(" %") for k in shares)],
+          "rows":[row(f"all {len(events)}", every), *([*row(f"{i+1}", r), {"launch":i} if lazy else unpack(e, compact=True)] for r,i,e in rows[:limit])]}
 
-def table(rows:list[dict], limit:int=0) -> str:
+def wall_time(cycles:int) -> str:
+  us = cycles / 1350.0
+  return f"{us:.2f} us" if us < 1000 else f"{us/1000:.2f} ms"
+
+def table(rows:list[dict], limit:int=0, timing:bool=False) -> str:
   shares = list(dict.fromkeys(k for r in rows for k in r if k.endswith(" %")))
   total, width = sum(r["total"] for r in rows), max(len(r["kernel"]) for r in rows)
-  out = [f"{'kernel':{width}}  launches  cores     cycles   time %" + "".join(f"  {k:>7}" for k in shares)]
+  out = [f"{'kernel':{width}}  launches  cores     cycles" + ("     avg time" if timing else "") + "   time %" + "".join(f"  {k:>7}" for k in shares)]
   for r in rows[:limit or None]:
-    out.append(f"{r['kernel']:{width}}  {r['launches']:8d}  {r['cores']:5d}  {r['cycles']:9d}  {100*r['total']/total:6.1f}%" +
+    out.append(f"{r['kernel']:{width}}  {r['launches']:8d}  {r['cores']:5d}  {r['cycles']:9d}" +
+               (f"  {wall_time(r['cycles']):>11}" if timing else "") + f"  {100*r['total']/(total or 1):6.1f}%" +
                "".join(f"  {'-' if (v:=r.get(k)) is None else v:>{max(7, len(k))}}" for k in shares))
   if limit and len(rows) > limit: out.append(f"and {len(rows)-limit} more kernels")
   return "\n".join(out)

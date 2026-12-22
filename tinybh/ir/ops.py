@@ -8,12 +8,12 @@ from tinybh.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_up
 from tinybh.dtype import PyConst, InvalidType, bitcast
 from tinybh.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
 from tinybh.helpers import dedup, cdiv, cmod, floordiv, floormod, to_function_name, get_stacktrace
-from tinybh.helpers import VIZ, SPEC, DISALLOW_BROADCAST, get_shape, fully_flatten, to_tuple
-from tinybh.helpers import colored, ansilen, printable, Target, is_image_shape, strides_for_shape, is_disk_device, canonicalize_device
+from tinybh.helpers import VIZ, SPEC, get_shape, fully_flatten
+from tinybh.helpers import colored, ansilen, printable, strides_for_shape, canonicalize_device
 if TYPE_CHECKING:
-  from tinybh.runtime.device import Buffer, BufferSpec, MultiBuffer
+  from tinybh.runtime.device import Buffer, MultiBuffer
   from tinybh.compiler.base import Estimates
-  from tinybh.runtime.hcq import HCQInfo
+
 
 class AxisType(Enum):
   def __repr__(self): return str(self)
@@ -41,20 +41,15 @@ class ParamArg:
   name: str|None = None
   addrspace: AddrSpace = AddrSpace.GLOBAL
   device: str|tuple[str, ...]|None = None
-  volatile: bool = False
-  # (h, w) if this is an image2d buffer, then the size CONST is h*w*4
-  image: tuple[int, int]|None = None
   # the device Buffer for a realized BUFFER. the UOp is the owner of the Buffer: they live and die together (1:1)
   buffer: Buffer|MultiBuffer|None = None
   bind_on_realize: bool = False
   # the bound value of a Variable (an ALU PARAM with a value range); None means unbound
   val: PyConst|None = None
-  # the memory the linker gives an ALLOC
-  spec: BufferSpec|None = None
   ring: Ring|None = None
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
-              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None), ("ring", None))
+              ("bind_on_realize", False), ("val", None), ("ring", None))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
       args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
@@ -157,10 +152,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
     case Ops.NATIVE:
       return src[0].dtype if src else dtypes.void
     case Ops.INDEX:
-      # an image access is always float, no matter the storage dtype
-      # TODO: should there be a CAST so src[0].dtype just work?
-      if (b:=src[0]).op is Ops.PARAM and is_image_shape(b.shape): return dtypes.float
-      return b.dtype
+      return src[0].dtype
     case Ops.CMPLT | Ops.CMPNE | Ops.CMPEQ:
       return dtypes.bool
     case Ops.SIN | Ops.LOG2 | Ops.EXP2 | Ops.SQRT | Ops.RECIP:
@@ -171,13 +163,6 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
     case Ops.STACK:
       if len(src) == 0: return dtypes.void
       return promo_dtype(src)
-    case Ops.WMMA:
-      # WMMA output dtype is the accumulator dtype (src[2])
-      return src[2].dtype
-    case Ops.GETADDR:
-      return dtypes.uint64
-    case Ops.THREEFRY:
-      return dtypes.uint64
     case Ops.FDIV:
       return least_upper_float(promo_dtype(src))
     case Ops.SHL | Ops.SHR:
@@ -254,7 +239,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @recursive_property
   def dtype(self) -> DType: return dtype_from_uop(self.op, self.src, self.arg)
   def __del__(self):
-    # NOTE: getattr because this object may be partially constructed (e.g. if __init__ raised, like the BEAM timeout SIGALRM)
+    # NOTE: getattr because this object may be partially constructed
     try: del UOpMetaClass.ucache[(self.op, self.src, self.arg, type(self.arg))]
     except (AttributeError, KeyError): pass
   def __reduce__(self): return UOp, (self.op, self.src, self.arg)
@@ -266,7 +251,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def val(self):
     if self.op is Ops.CONST: return self.arg
-    if self.op is Ops.GETADDR: return cast("Buffer", self.src[0].buffer).get_buf(to_tuple(self.arg)[0])
+
     # a casted const CAST(dt, CONST(v)) is one const: .val reads the value through the CAST
     assert self.op is Ops.CAST and self.src[0].op is Ops.CONST, f"val is only for consts, got {self.op}"
     return self.src[0].val
@@ -343,8 +328,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in GroupOp.Broadcastable:
       input_shapes = [x._shape for x in self.src]
       assert len(self.src) > 0 and all(x is not None for x in input_shapes), f"None input shape not supported for {self.op}"
-      if DISALLOW_BROADCAST and not all_same(input_shapes):
-        raise RuntimeError(f"shape mismatch at {self.op}: {input_shapes} {[x.op for x in self.src]}")
       # broadcasting lives in _shape property now
       return _broadcast_shape(*input_shapes)
 
@@ -364,26 +347,21 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return ()
 
       # some ops init the shape
-      case Ops.GETADDR: return ()
+
       case Ops.RANGE | Ops.SPECIAL: return ()
       case Ops.BINARY: return (len(self.arg),)
       case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
         assert len(self.src[0].as_shape) <= 1
-        if (img:=self.arg.image) is not None: return (img[0], img[1], 4)
+
         return self.src[0].as_shape
       case Ops.PYLITERAL: return None
       case Ops.STAGE:
         # STAGE adds its range extents to the front, opposite of INDEX
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
-      case Ops.WMMA:
-        if not self.src[2].shape: return ()
-        wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
-        return wmma_b + (self.src[2].shape[-1],)
-
       # passthrough ops
-      case Ops.MSTACK | Ops.MSELECT | Ops.DETACH | Ops.CONTIGUOUS_BACKWARD | Ops.AFTER | Ops.LOAD | \
-           Ops.COPY | Ops.ALLREDUCE | Ops.STORE | Ops.END | Ops.CALL:
+      case Ops.MSTACK | Ops.MSELECT | Ops.DETACH | Ops.AFTER | Ops.LOAD | \
+           Ops.COPY | Ops.STORE | Ops.END | Ops.CALL:
         return self.src[0]._shape
 
       case Ops.NATIVE:
@@ -459,10 +437,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
-    # un-expanded WMMA contracts its K upcast ranges (present in operands, absent from output axes)
-    if self.op is Ops.WMMA and isinstance(self.arg[3], tuple) and len(self.arg[3]) == 3 and isinstance(self.arg[3][0], tuple):
-      in_a = {a for ax in self.arg[3][:2] for a, _ in ax} - {a for a, _ in self.arg[3][2]}
-      return tuple(dict.fromkeys(r for s in self.src[:2] for r in s.ranges if r.arg in in_a))
     return ()
 
   # determine what ranges this is in
@@ -627,10 +601,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def loop(axis_id:int): return UOp.range(UOp(Ops.NOOP), axis_id, dtype=dtypes.void)
   @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
-  @staticmethod
-  def wmma(a:UOp, b:UOp, acc:UOp, dims:tuple[int, int, int], threads:int, tc_upcast_axes=None):
-    # dtype_in is stored in the arg (not derived from src[0].dtype) because bitcast rewrites change src dtypes
-    return UOp(Ops.WMMA, src=(a, b, acc), arg=(dims, a.dtype, threads, tc_upcast_axes))
   def _rop(self, op:Ops, axis:tuple[int, ...]):
     # NOTE: we don't allow reduce on 1s axis
     axis = tuple(sorted(axis))
@@ -654,9 +624,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.REDUCE, src=(self,)+src, arg=(arg, 0) if isinstance(arg, Ops) else arg, **kwargs)
 
   def stage(self, *args, **kwargs): return UOp(Ops.STAGE, src=(self,)+args, **kwargs)
-  def allreduce(self, op, device:str|tuple[str, ...]):
-    assert isinstance(self.device, tuple), f"allreduce must be on tuple {self.device} isn't"
-    return UOp(Ops.ALLREDUCE, src=(self,), arg=(op, device))
   def overflows(self, dtype:DType) -> bool: return self.vmin < dtype.min or dtype.max < self.vmax
 
   def split_uop(self:UOp, sep:Ops) -> Iterator[UOp]:
@@ -735,8 +702,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return copied if axis is None else copied._shard(axis, UOp.range(len(devices), 0, AxisType.DEVICE)).unshard(axis)
 
   def copy_to_device(self, device:str|tuple[str, ...]):
-    if is_disk_device(device):
-      raise RuntimeError("COPY to DISK is not allowed; use STORE to an explicit disk buffer")
     if self.dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {self.dtype}")
     # multi-device COPYs carry the DEVICE range as src[1] (like UNSHARD's sharding ranges)
     return UOp(Ops.COPY, src=(self, *UOp.device_range_src(device)), arg=device)
@@ -747,8 +712,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def mstack(self, *srcs: UOp) -> UOp: return UOp(Ops.MSTACK, src=(self,)+srcs) if len(srcs) else self
 
   # little helpers
-  def on_disk(self:UOp): return isinstance(self.device, str) and is_disk_device(self.device)
-  def on_creation_device(self:UOp): return isinstance(self.device, str) and self.device.startswith(("DISK", "NPY", "PYTHON"))
+  def on_creation_device(self:UOp): return self.device == "HOST"
   def needs_storage(self:UOp) -> bool: return not self.is_virtual and (self.storage_base.op is Ops.ALLOC or not self.has_buffer_identity())
 
   # *** uop movement ops ***
@@ -806,9 +770,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   unique_num = itertools.count(0)
 
-  def getaddr(self, device=None) -> UOp:
-    if self.without_after.op not in GroupOp.Defines|{Ops.SHRINK, Ops.BITCAST, Ops.MSTACK, Ops.MSELECT, Ops.LINEAR}: return self
-    return UOp(Ops.GETADDR, src=(self,), arg=device or to_tuple(self.device)[0])
   @staticmethod
   def device_range_src(device:str|tuple[str, ...]|None) -> tuple[UOp, ...]:
     # BUFFER/ALLOC/COPY carry a DEVICE range when targeting multiple devices
@@ -819,14 +780,15 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.BUFFER, src=(shape_to_shape_arg((size,)),)+UOp.device_range_src(device),
                arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name))
   @staticmethod
-  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
+  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None, addrspace:AddrSpace=AddrSpace.GLOBAL):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
     assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
-    from tinybh.runtime.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize)
-    return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
+    from tinybh.runtime.device import Buffer, BufferSpec, MultiBuffer
+    opts = BufferSpec(l1=True, nolru=True) if addrspace is AddrSpace.LOCAL else None
+    buf = MultiBuffer(device, size * dtype.itemsize, options=opts) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize, options=opts)
+    return UOp._buffer(size, dtype, slot, addrspace=addrspace, device=device, buffer=buf)
   @staticmethod
   def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
@@ -840,21 +802,18 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp.empty(self.shape, dtype=self.commit_dtype() if dtype is None else dtype, device=device, axis=axis)
   @staticmethod
   def _frompy(x:list|tuple|bytes, dtype:DType) -> UOp:
-    if isinstance(x, bytes): ret, data = UOp.new_buffer("PYTHON", len(x)//dtype.itemsize, dtype), x
+    if isinstance(x, bytes): ret, data = UOp.new_buffer("HOST", len(x)//dtype.itemsize, dtype), x
     else:
       # bfloat16 and fp8 have no struct format, so pack a float32 buffer and cast
       bdtype = dtypes.float32 if dtype in [dtypes.bfloat16, *dtypes.fp8s] else dtype
       assert bdtype.fmt is not None, f"{bdtype=} has None fmt"
-      ret = UOp.new_buffer("PYTHON", prod(shape:=get_shape(x)), bdtype).reshape(shape)
+      ret = UOp.new_buffer("HOST", prod(shape:=get_shape(x)), bdtype).reshape(shape)
       data = struct.pack(f"{prod(shape)}{bdtype.fmt}", *[truncate[bdtype](bdtype.const(xi)) for xi in fully_flatten(x)])
-    if not data: ret.buffer.allocate(memoryview(bytearray()))
-    else: (buf:=ret.buffer.ensure_allocated()).allocator._copyin(buf._buf, memoryview(data))
+    ret.buffer.allocate(memoryview(bytearray(data)))
     if ret.dtype != dtype: ret = ret.cast(dtype)
     return ret
   def clone(self, device=None) -> UOp:
     device = canonicalize_device(device or self.device)
-    if is_disk_device(device):
-      raise RuntimeError("cannot clone DISK storage; use STORE to an explicit disk buffer")
     ret = self.empty_like(device=device)
     src = self if self.device is None or self.device == device else self.copy_to_device(device)
     return ret.after(ret.store(src.cast(ret.dtype)))
@@ -869,7 +828,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.MSTACK: return tuple(x.device for x in self.src)
     if self.op in {Ops.BUFFER, Ops.ALLOC, Ops.EXTERN}: return self.arg.device
     if self.op is Ops.COPY: return self.arg
-    if self.op is Ops.ALLREDUCE: return self.arg[1]
+
     if self.op is Ops.CALL and self.body.op is Ops.STORE: return self.src[2].device # a copy pushes from its src
     for x in self.src:
       if x.device is not None: return x.device
@@ -889,7 +848,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op in {Ops.INDEX, Ops.CAST, Ops.AFTER, Ops.REDUCE, Ops.MSTACK, Ops.MSELECT, Ops.END, Ops.UNSHARD}:
       return self.src[0].addrspace
     if self.op in GroupOp.Movement: return self.src[0].addrspace
-    if self.op in {Ops.STACK, Ops.WMMA} or self.op in GroupOp.Elementwise:
+    if self.op is Ops.STACK or self.op in GroupOp.Elementwise:
       ad = [x.addrspace for x in self.src if x.addrspace is not None]
       if not len(ad) or not all_same(ad): return None
       return ad[0]
@@ -904,15 +863,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return s
 
   def contiguous_view(self) -> tuple[UOp, int]|None:
-    from tinybh.runtime.prepare import pm_mops
+    from tinybh.runtime.indexing import pm_mops
     from tinybh.ir.symbolic import symbolic
-
-    # WEBGPU and CL do not support views.
-    # WEBGPU requires that minUniformBufferOffsetAlignment be at least 32 bytes: https://gpuweb.github.io/gpuweb/#adapter-capability-guarantees
-    # CL 1.1 provides the clCreateSubBuffer API, but at the time of writing, relevant CL runtimes (rusticl, adreno, nvidia, amd) do not provide
-    # reasonable values for CL_DEVICE_MEM_BASE_ADDR_ALIGN. cl_ext_buffer_device_address could potentially help, but this extension is not provided
-    # by relevant CL runtimes at time of writing.
-    if (dev:=self.device) is not None and any(d.startswith(("WEBGPU", "CL")) for d in to_tuple(dev)): return None
 
     rng = UOp.range(self.numel(), 0)
     out = graph_rewrite(self.flatten().index(rng), pm_mops+symbolic, name="contiguous_view_offset")
@@ -945,8 +897,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     from tinybh.runtime.device import Buffer, MultiBuffer
     # a bare STAGE (same-device materialization) keeps the source's buffer
     if self.op is Ops.STAGE and self.arg is None: return self.src[0].buffer
-    if self.op in {Ops.CONTIGUOUS_BACKWARD, Ops.RESHAPE, Ops.UNSHARD, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
-    # this buffer can process disk tensors and simple movement ops.
+    if self.op in {Ops.RESHAPE, Ops.UNSHARD, Ops.DETACH, Ops.AFTER, Ops.BITCAST}: return self.src[0].buffer
     # NOTE: the view Buffer returned here is transient (short-lived), it only wraps an offset into the base BUFFER's storage
     if self is not self.base:
       src, offset = self.buffer_view
@@ -971,8 +922,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD: return self.src[0].realized
     # only these can be realized
     if self.op not in (Ops.BUFFER, Ops.MSTACK): return None
-    # LOCAL/REG scratch buffers are never realized
-    if self.op is Ops.BUFFER and self.addrspace in (AddrSpace.LOCAL, AddrSpace.REG): return None
+    # REG scratch buffers (and unbound LOCAL buffers) are never realized
+    if self.op is Ops.BUFFER and (self.addrspace is AddrSpace.REG or self.arg.buffer is None): return None
     # an ALLOC (directly or as an MSTACK source) is not realized
     if self.op_in_backward_slice_with_self(Ops.ALLOC): return None
     return self.buffer if self.buffer.is_allocated() else None
@@ -1143,7 +1094,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # PAD adds zeros, as does a read with a masked coordinate
     if self.op is Ops.PAD or (self.op is Ops.INDEX and not all(c.get_valid() is UOp.const(True) for c in self.src[1:])):
       return min(self.src[0].vmin, 0), max(self.src[0].vmax, 0)
-    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY, Ops.CONTIGUOUS_BACKWARD}: return self.src[0]._min_max
+    if self.op in GroupOp.Movement|{Ops.INDEX, Ops.STAGE, Ops.AFTER, Ops.DETACH, Ops.COPY}: return self.src[0]._min_max
     if self.op is Ops.CAST and dtypes.is_float(self.dtype): return rounded(self.dtype, *self.src[0]._min_max)
     if self.op is Ops.CAST and dtypes.is_int(self.dtype):
       smin, smax = (math.trunc(v) if math.isfinite(v) else v for v in self.src[0]._min_max)
@@ -1185,15 +1136,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, device=None, axis:int|None=None,
-            spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None):
+            bind_on_realize:bool=False, name:str|None=None):
     ret = UOp(Ops.ALLOC, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),)),)+UOp.device_range_src(device),
               arg=ParamArg(next(UOp.unique_num) if slot is None else slot, strong_dtype(dtype),
-                           addrspace=addrspace, device=device, spec=spec, bind_on_realize=bind_on_realize, name=name))
+                           addrspace=addrspace, device=device, bind_on_realize=bind_on_realize, name=name))
     return ret.reshape(()) if not shape else ret.view_as(shape, axis)
-  @staticmethod
-  def extern(shape:tuple[int, ...], dtype:DType, device, name:str):
-    if not shape: return UOp(Ops.EXTERN, src=(UOp(Ops.STACK),), arg=ParamArg(0, dtype, (dtype.min, dtype.max), name, AddrSpace.ALU))
-    return UOp.alloc(shape, dtype, 0, device=device, name=name).replace(op=Ops.EXTERN)
   def as_extern(self, slot:int) -> UOp: return self.replace(op=Ops.EXTERN, arg=replace(self.arg, slot=slot, buffer=None, name=None, val=None))
   def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL): return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace)
 
@@ -1218,23 +1165,24 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def param(slot:int, dtype:DType, shape:tuple[sint, ...]|sint|None=None, device=None, vmin_vmax:tuple[PyConst, PyConst]|None=None,
-            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False):
+            name=None, addrspace=AddrSpace.GLOBAL):
     """create a PARAM: a single sint or 1-d shape gives a flat param of that size, a None shape gives a scalar param.
     src[0] stores the concrete max size for runtime-variable shapes, or the exact symbolic size expression for template shapes:
     a multi-dim shape is a RESHAPE on top of the flat param, a runtime-variable shape is a max-size param shrunk to the real shape"""
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
     shape = (shape,) if isinstance(shape, (int, UOp)) else shape or ()
     ret = UOp(Ops.PARAM, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),) if shape else ()),),
-              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile))
+              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device))
     return ret.view_as(shape)
   def param_like(self, slot:int, name:str|None=None):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
+    space = self.addrspace if self.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else AddrSpace.GLOBAL
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
     if isinstance(self.device, tuple) and self.axis is not None:
-      return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
-    return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
+      return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name, addrspace=space).view_as(self.shard_shape, self.axis)
+    return UOp.param(slot, self.dtype, self._shape, self.device, name=name, addrspace=space)
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
     """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the UNSHARD gives back the multiplied shape"""
     storage_shape = _sshape(shape := tuple(ssimplify(s) for s in shape))
@@ -1250,16 +1198,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
 
   def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
-           precompile:bool=False, precompile_backward:bool=False, inline:bool=False, hcq:HCQInfo|None=None) -> UOp:
+           precompile:bool=False, precompile_backward:bool=False, inline:bool=False) -> UOp:
     """call a body with the given args: a plain CallInfo CALL. all inputs must be ready (buffers/params), this never
     creates ALLOCs: use call_with_outputs for calls that produce values"""
     assert self.op in OPAQUE_CALL_BODIES, f"cannot call a {self.op} body, use call_with_outputs for value-producing bodies"
     # calls are launched per device, so an open DEVICE range is allowed to cross the call boundary
     assert all(r.axis_type is AxisType.DEVICE for r in self.ranges), \
       f"ranges {self.ranges} are leaking out of the call in {self.render_uir()}"
-    # an external C call is a CALL on a NATIVE body stating the (possibly void) return dtype, the callee
-    # (a function pointer) in source, rendered as an indirect call
-    return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, precompile_backward, inline, hcq))
+    return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, precompile_backward, inline))
   def lift_args(self, free:list[UOp]) -> UOp:
     """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others.
     the value of a DEVICE range is the device number, bound per device at launch"""
@@ -1314,10 +1260,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @functools.cached_property
   def kernel_params(self) -> tuple[UOp, ...]:
-    # the kernel's params in slot order. the LINEAR keeps two IMAGE params of one slot in order, isel and packing replace PARAMs
-    params = [u for u in self.src[1].src if u in self.arg.params]
-    params += [p for p in self.arg.params if p.arg.slot not in {u.arg.slot for u in params}]
-    return tuple(sorted(params, key=lambda p: p.arg.slot))
+    return self.arg.params
 
   def scalar_arg(self, p:UOp) -> UOp:
     # a scalar param is the call's arg at its slot, a bound Variable passes its value
@@ -1352,45 +1295,31 @@ class KernelInfo:
   applied_opts: tuple = tuple()
   opts_to_apply: tuple|None = None
   estimates: Estimates|None = None
-  beam: int = 0
-  optimized: bool = False       # the AST has been through the optimizer, skip re-optimization
-  kernel: bool = True           # launched by the runtime, not called from another kernel
   lines: tuple[str, ...] = ()   # where each STORE was written, in their order, for error messages
   @property
   def function_name(self): return to_function_name(self.name)
 
 @dataclass(frozen=True)
 class ProgramInfo:
-  global_size: tuple[sint|float, ...] = (1, 1, 1)
-  local_size: tuple[sint, ...] = (1, 1, 1)
   params: tuple[UOp, ...] = ()
   globals: tuple[int, ...] = ()
   outs: tuple[int, ...] = ()
   ins: tuple[int, ...] = ()
-  target: Target = Target()
-
-  def launch_dims(self, call:UOp): return tuple(map(call.bind_symbols, self.global_size)), tuple(map(call.bind_symbols, self.local_size))
-
   @staticmethod
-  def from_sink(sink:UOp, target:Target=Target()) -> ProgramInfo:
+  def from_sink(sink:UOp) -> ProgramInfo:
     _params: list[UOp] = []
     _globals: list[int] = []
     outs: list[int] = []
     ins: list[int] = []
-    global_size: list[sint] = [1, 1, 1]
-    local_size: list[sint] = [1, 1, 1]
     for u in sink.toposort():
       if u.op is Ops.PARAM: _params.append(u)
       if u.op is Ops.PARAM and u.addrspace != AddrSpace.ALU: _globals.append(u.arg.slot)
       if u.op in (Ops.STORE, Ops.LOAD) and (buf:=u.src[0].buf_uop).op is Ops.PARAM: (outs if u.op is Ops.STORE else ins).append(buf.arg.slot)
       # a callee is opaque, its buffer args count as written
       if u.op is Ops.CALL: outs += [s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM]
-      # the last character is the axis. A name without one is a value the device has, not a launch dimension
-      if u.op is Ops.SPECIAL and u.arg[-1].isdigit(): (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
     if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
-    return ProgramInfo(tuple(global_size), tuple(local_size),
-                       tuple(sorted(_params, key=lambda p: p.arg.slot)), tuple(sorted(dedup(_globals))), tuple(sorted(dedup(outs))),
-                       tuple(sorted(dedup(ins))), target)
+    return ProgramInfo(tuple(sorted(_params, key=lambda p: p.arg.slot)), tuple(sorted(dedup(_globals))), tuple(sorted(dedup(outs))),
+                       tuple(sorted(dedup(ins))))
 
 # the body of a CALL is always one of these: programs (SINK/PROGRAM/LINEAR), bulk stores, and function references
 OPAQUE_CALL_BODIES = {Ops.SINK, Ops.PROGRAM, Ops.LINEAR, Ops.STORE, Ops.NATIVE}
@@ -1408,11 +1337,10 @@ class CallInfo:
   precompile: bool = False
   precompile_backward: bool = False
   inline: bool = False
-  hcq: HCQInfo|None = None
   # grad_fxn can't be pickled
-  def __reduce__(self): return (CallInfo, (None, self.precompile, self.precompile_backward, self.inline, self.hcq))
+  def __reduce__(self): return (CallInfo, (None, self.precompile, self.precompile_backward, self.inline))
   def __repr__(self):
-    return f"CallInfo({_fxn_key(self.grad_fxn)}, {self.precompile}, {self.precompile_backward}, {self.inline}, {self.hcq})"
+    return f"CallInfo({_fxn_key(self.grad_fxn)}, {self.precompile}, {self.precompile_backward}, {self.inline})"
 
 def _fxn_key(f:Callable|None) -> str|None:
   # stable across processes for module level functions (and partials of them) so a grad_fxn doesn't break the disk cache keys

@@ -1,7 +1,7 @@
 """Weight files and number formats, and Tensors of the formats numpy doesn't have. None of it needs the card"""
 import json, pathlib, tempfile, unittest
 import numpy as np
-from tinybh import Tensor, dtypes
+from tinybh import Context, Device, Tensor, dtypes
 from tinybh.io import SafeTensors, from_bf16, load_safetensors, pack_bfp, repack_bf16, to_bf16, to_device, unpack_bfp
 
 def write(path:pathlib.Path, **ts:tuple[str, np.ndarray]):
@@ -59,23 +59,32 @@ class TestSafeTensors(unittest.TestCase):
       np.testing.assert_array_equal(f.f32("b"), from_bf16(b))
       np.testing.assert_array_equal(f.bf16("a"), to_bf16(a))
       with self.assertRaises(ValueError): f["a"][0, 0] = 1  # a view of the file
-      ts = load_safetensors(p, device="CPU")
+      ts = load_safetensors(p, device="HOST")
       self.assertEqual({n:(t.shape, t.dtype) for n,t in ts.items()}, {"a": ((3, 4), dtypes.float32), "b": ((2, 3), dtypes.bfloat16), "c": ((5,), dtypes.uint8)})
       for n,ref in (("a", a), ("b", from_bf16(b)), ("c", c)): np.testing.assert_array_equal(ts[n].numpy(), ref)
-      self.assertEqual(list(load_safetensors(p, "b", device="CPU")), ["b"])
+      self.assertEqual(list(load_safetensors(p, "b", device="HOST")), ["b"])
 
 class TestTensor(unittest.TestCase):
+  def test_lazy_default(self):
+    with Context(ALLOW_DEVICE_USAGE=0):
+      self.assertEqual(Device.DEFAULT, "TT")
+      x = Tensor.empty(2, 256)
+      self.assertEqual((x[1] + 1).device, "TT")
+      self.assertEqual(Tensor.empty(1, device="TT:1").device, "TT:1")
+      data = Tensor(np.arange(8, dtype=np.int32)).contiguous()
+      self.assertEqual(data.device, "TT")
+      linear, _ = data.linear_with_externs()
+      self.assertEqual([(c.src[1].device, c.src[2].device) for c in linear.src], [("TT", "HOST")])
+
   def test_no_numpy_dtype(self):
-    # on the default device, which has no kernel to convert them when it's the card
-    from tinybh import Device
     x = np.array([[1.5, -2.25], [np.inf, 0.0]], np.float32)
-    t = to_device(to_bf16(x), dtypes.bfloat16, Device.DEFAULT)
+    t = to_device(to_bf16(x), dtypes.bfloat16, "HOST")
     self.assertEqual(t.numpy().dtype, np.float32)
     np.testing.assert_array_equal(t.numpy(), x)
     self.assertEqual(t.tolist(), x.tolist())
-    self.assertEqual(to_device(to_bf16(x[:1, :1]), dtypes.bfloat16, Device.DEFAULT).item(), 1.5)
-    np.testing.assert_array_equal(Tensor(to_bf16(x)).realize().bitcast(dtypes.bfloat16).numpy(), x)
-    self.assertEqual(to_device(np.array([0x38, 0xc0, 0x01], np.uint8), dtypes.fp8e4m3, Device.DEFAULT).tolist(), [1.0, -2.0, 2**-9])
-    with self.assertRaisesRegex(ValueError, "aren't"): to_device(x, dtypes.bfloat16, Device.DEFAULT)
+    self.assertEqual(to_device(to_bf16(x[:1, :1]), dtypes.bfloat16, "HOST").item(), 1.5)
+    np.testing.assert_array_equal(Tensor(to_bf16(x), device="HOST").realize().bitcast(dtypes.bfloat16).numpy(), x)
+    self.assertEqual(to_device(np.array([0x38, 0xc0, 0x01], np.uint8), dtypes.fp8e4m3, "HOST").tolist(), [1.0, -2.0, 2**-9])
+    with self.assertRaisesRegex(ValueError, "aren't"): to_device(x, dtypes.bfloat16, "HOST")
 
 if __name__ == "__main__": unittest.main()

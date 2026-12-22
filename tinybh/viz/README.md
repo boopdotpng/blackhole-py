@@ -11,15 +11,34 @@ What the compiler did to each kernel and what its launches did on the card.
 In a terminal `VIZ=1` opens the web page when the program ends, `VIZ=-1` (or `-2`) only saves the files. `VIZ=2 PMC=0` leaves the counters out,
 to time kernels without their readout. Scheduling, the host's command queues and compile times aren't recorded.
 
-The sidebar is the list of kernels. Each opens to its steps, in order:
+## In the browser
 
-- **kernel UOps**: the graph you wrote, as the DSL or `tinybh.compiler` made it
-- **place L1 and Dst**, **tile graph with sync**, **linearize tiles**, **insert sync**: buffers get addresses, the waits and posts between RISCs
-  are shown on the original stores, then as a chain per RISC. A `previous epoch` is the credit of a ring that is reused
-- **BRISC**, **NCRISC**, **TRISC0 unpack**, **TRISC1 math**, **TRISC2 pack instructions**: a stream each. Open one for its passes: configuration,
-  stalls, MOP and REPLAY, SFPU registers, instruction selection, register allocation. Arrow keys go through the single rewrites
-- **machine code**: the linked program, disassembled
-- **hardware counters**: its launches, the longest first. Expand one for its workers
+Run `python3 -m tinybh.viz.serve` to reopen the latest run on `http://127.0.0.1:8000`. Use `PORT=8001` to change the port.
+Pass `--paths PROFILE [REWRITES]` to open saved files. Only open trusted pickle files.
+
+The profiler separates **COMPUTE** and **COPY** when a device has copy or link events. Expand **TT Memory** to inspect individual
+allocations and the launches that used them. Click a launch for its duration, DRAM and L1 rates, buffers and recorded PMC values.
+Double-click to open the kernel. The table below the timeline ranks kernels by total device time. Click a row to jump to the kernel.
+**Run %** divides summed launch time by the full timeline span. Concurrent launches can add up to more than 100%.
+Rates divide total estimated work by total launch time. Busy percentages pool counts across workers and launches.
+
+Type part of a kernel name in the sidebar to filter the list. Open a kernel to inspect its steps.
+
+- **kernel UOps** shows the graph produced by the DSL or `tinybh.compiler`.
+- **place L1 and Dst** maps firmware, CB control, both program arenas, rings and gaps from 0 to 0x180000. End addresses are exclusive.
+  L1 usage includes reserved space and counts overlapping regions once. The two Dst maps show logical 32-bit slots 0–31 and 16-bit
+  slots 0–63 by half. They share storage. Aliases and usage account for the physical row swizzle and partially filled tiles.
+- **tile graph with sync** shows dependencies on the original stores. **linearize tiles** shows their order.
+  **insert sync** shows loops and handoffs across the five RISCs in schedule order, independent of elapsed time.
+  Follow a colored POST to its WAIT. A dashed arrow with lag N consumes a credit from N iterations earlier.
+- **BRISC**, **NCRISC**, **TRISC0 unpack**, **TRISC1 math** and **TRISC2 pack** open annotated instruction streams.
+  Select a pass and choose **Diff** to compare with the preceding linear step on that RISC. **Graph / UOps** opens the original graph.
+  Older traces without placement and schedule details still use the graph.
+- **machine code** shows linked disassembly. PMC-only recordings can also supply buffer, counter and semaphore names.
+- **hardware counters** opens on the slowest launch. Enter a launch number or expand one of the 50 longest launches.
+  The 14 × 10 grid uses logical worker coordinates, with worker ID `10*x+y`. Blank cells are inactive. Hover for exact values.
+  Choose cycles, gap below the maximum, FPU or SFPU activity, unpack or pack activity, waits or L1 grants per request.
+  Only metrics with captured counters are available. A dash means the reference count was zero.
 
 ## In the terminal
 
@@ -28,13 +47,24 @@ VIZ=2 python3 -m examples.bench_matmul
 python3 -m tinybh.viz.cli                                # the kernels that took longest, -t -1 for all
 python3 -m tinybh.viz.cli matmul_138                     # the steps of a kernel
 python3 -m tinybh.viz.cli matmul_138 "tile graph"        # what a step made, with -v every rewrite as a diff
+python3 -m tinybh.viz.cli matmul_138 "place L1 and Dst"  # memory map
+python3 -m tinybh.viz.cli matmul_138 "TRISC2 pack hoist configs" -v  # unified pass diff
 python3 -m tinybh.viz.cli --asm matmul_138 --tab math    # disassembly, of all RISCs or one
 python3 -m tinybh.viz.cli --pmc                          # counters of all kernels
+python3 -m tinybh.viz.cli --pmc matmul --grid            # per-launch worker maps
+python3 -m tinybh.viz.cli --compare old.pkl new.pkl      # two profile files, no rewrite files needed
 python3 -m tinybh.viz.cli --timeline --interval "step 2" "step 3"  # launches and copies between two profile_marker()s
 python3 -m tinybh.viz.cli --memory
 ```
 
 Kernels, steps and `--tab` are regexes. `--json` prints a line of JSON each. `NO_COLOR=1` turns colors off.
+
+`--pmc` shows average slowest-worker cycles and the corresponding time at 1,350 cycles/µs. `--grid` prints cycles and the first
+available utilization metric per launch, usually FPU. Each grid runs from blue (low) to red (high). A dot marks an inactive worker.
+Use `--json` for every metric. `--compare` matches kernels by name, reports additions and removals, and shows old, new and
+new minus old for total and mean duration, launch count, average cycles and available PMC percentages. The headline percentage
+is the change in total time. Counter differences are percentage points. If only counters were recorded, durations use the same
+1,350 cycles/µs conversion.
 
 ## Without VIZ
 

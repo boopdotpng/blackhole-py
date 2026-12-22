@@ -14,7 +14,7 @@ INLINE u32 stream_avail(const Stream *s, u32 room) {
 static COLD void stream_slow(const Stream *s, u32 room) {
   for (u32 i = 0; i < s->total; i++) {
     while ((int)(stream_avail(s, room) - i) <= 0) q_retire();
-    fw_share(s->buf_ptr, s->off + (s->table ? ((const u32 *)s->table)[i] : i * s->step), s->local + i % s->depth * s->size, s->size,
+    fw_share(s->buf_ptr, s->off + (s->table ? ((const u32 *)s->table)[i] : i * s->step), s->local + (s->first + i) % s->depth * s->size, s->size,
              s->out, s->first + i + 1, s->rect);
   }
 }
@@ -42,7 +42,7 @@ static COLD void hand_over(const Stream *s, u32 done, u32 pushed, u32 limit, u32
 static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
   const u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, tids = Q->outstanding, size = s->size, total = s->total;
   const u32 page_step = s->step >> 12, within_step = s->step & 4095, start = s->local, wrap = start + s->depth * size;
-  u32 pushed = Q->count[0], limit = Q->count[8], initiated = Q->initiated, end[QN], i = 0, done = 0, at = start, avail = 0, len = 0;
+  u32 pushed = Q->count[0], limit = Q->count[8], initiated = Q->initiated, end[QN], i = 0, done = 0, at = start + s->first % s->depth * size, avail = 0, len = 0;
   u32 tag = QTID << 10, done_tag = QTID << 10, page0 = page, within0 = within;
 #define END(t) (*(u32 *)((u32)end + TAG_WORD(t)))
   for (;;) {
@@ -60,7 +60,7 @@ static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
       }
       done_tag = NEXT_TAG(done_tag);
       done++;
-      if (s->rect) fw_bcast(start + (done - 1) % s->depth * size, size, s->rect, s->out, s->first + done);
+      if (s->rect) fw_bcast(start + (s->first + done - 1) % s->depth * size, size, s->rect, s->out, s->first + done);
       else write32(s->out, s->first + done);
     }
     if (i == total) {
@@ -112,7 +112,7 @@ static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
 static __attribute__((noinline)) void run_pages(const Stream *s, u32 room, u32 a) {
   const u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, tids = Q->outstanding, size = s->size, step = s->step >> 4;
   const u32 start = s->local, wrap = start + s->depth * size, first = Q->count[0], last = first + s->total, port = (u32)Q->port;
-  u32 limit = Q->count[8], initiated = Q->initiated, pushed = first, done = first, at = start, avail = first;
+  u32 limit = Q->count[8], initiated = Q->initiated, pushed = first, done = first, at = start + s->first % s->depth * size, avail = first;
   u32 tag = QTID << 10, done_tag = QTID << 10, value = s->first, out = s->out;
   write32(cmd + 4 * AT_LEN_BE, size);
   for (;;) {
@@ -242,8 +242,12 @@ static void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u3
 // 2D async DMA: `rows` rows of `size` bytes, `pitch` apart in DRAM from off and `stride` apart in L1 from local, each row
 // clipped to [0, limit) of the buffer (0xFFFFFFFF: no limit), described by `u32 desc[5] = {size, rows, pitch, stride, limit}`
 // (in the kernel's .rodata). A 0 size or rows takes dyn_size / dyn_rows.
+// Bit 31 of stride marks a packed, fixed-size read followed by multicast.
+// In that case dyn_rows carries rect_niu, and q_retire publishes the flag.
 void dma2d(u32 buf_ptr, u32 off, u32 local, const u32 *d, u32 post_addr, u32 post_val, u32 dyn_rows, u32 dyn_size) {
   u32 niu = Q->niu, size = d[0] ? d[0] : dyn_size, rows = d[1] ? d[1] : dyn_rows, pitch = d[2], stride = d[3], limit = d[4];
+  u32 rect = stride >> 31 ? dyn_rows : 0, dst = local, bytes = rows * size;
+  stride &= 0x7fffffffu;
   q_wait_slot();
   u32 tid = QTID + Q->issued % QN, base_lo = read32(buf_ptr), base_hi = read32(buf_ptr + 4);
   // Only batch fully in-bounds rows. The per-row loop clips any remaining tail.
@@ -265,7 +269,7 @@ void dma2d(u32 buf_ptr, u32 off, u32 local, const u32 *d, u32 post_addr, u32 pos
     u32 lo = base_lo + off, hi = base_hi + (lo < off);
     q_move(niu, tid, lo, hi, n, local);
   }
-  q_finish(post_addr, post_val, 0, 0, 0);
+  q_finish(post_addr, post_val, rect, dst, bytes);
 }
 
 static __attribute__((noinline)) void copy_el(u32 dst, u32 src, u32 item) {

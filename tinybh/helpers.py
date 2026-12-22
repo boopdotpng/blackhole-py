@@ -1,11 +1,11 @@
 from __future__ import annotations
 import time
 START_TIME = time.perf_counter()
-import os, functools, re, contextlib, operator, hashlib, pickle, sqlite3, tempfile, pathlib, string, ctypes, sys, gzip, getpass, gc, threading
+import os, functools, re, contextlib, operator, hashlib, pickle, sqlite3, tempfile, pathlib, string, ctypes, sys, getpass, gc, threading
 from collections import defaultdict
-import shutil, math, types, copyreg, inspect, importlib, decimal, itertools, difflib
-from dataclasses import dataclass, field, replace
-from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, overload, TYPE_CHECKING
+import math, types, copyreg, inspect, importlib, decimal, itertools
+from dataclasses import dataclass, field
+from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Generic, overload, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 
 T = TypeVar("T")
@@ -13,8 +13,6 @@ U = TypeVar("U")
 # NOTE: it returns int 1 if x is empty regardless of the type of x
 def prod(x:Iterable[T]) -> T|int: return functools.reduce(operator.mul, x, 1)
 
-# NOTE: helpers is not allowed to import from anything else in tinygrad
-OSX = sys.platform == "darwin"
 BASEDIR = pathlib.Path(__file__).parent
 
 def dedup(x:Iterable[T]): return list(dict.fromkeys(x))   # retains list order
@@ -32,7 +30,6 @@ def get_shape(x) -> tuple[int, ...]:
   if not hasattr(x, "__len__") or isinstance(x, str) or getattr(x, "shape", None) == (): return ()
   if not all_same(subs:=[get_shape(xi) for xi in x]): raise ValueError(f"inhomogeneous shape from {x}")
   return (len(subs),) + (subs[0] if subs else ())
-def is_image_shape(shape): return shape is not None and len(shape) == 3 and shape[-1] == 4
 def all_int(t: Sequence[Any]) -> TypeGuard[tuple[int, ...]]: return all(isinstance(s, int) for s in t)
 def is_numpy_ndarray(x) -> TypeGuard[numpy.ndarray]: return str(type(x)) == "<class 'numpy.ndarray'>"
 def colored(st, color:str|None, background=False): # replace the termcolor library
@@ -49,13 +46,14 @@ def ansilen(s:str): return len(ansistrip(s))
 def ansipad(s:str, w:int): return s+' '*max(w-ansilen(s), 0)
 def make_tuple(x:int|Sequence[int], cnt:int) -> tuple[int, ...]: return (x,)*cnt if isinstance(x, int) else tuple(x)
 def to_tuple(x:T|tuple[T, ...]) -> tuple[T, ...]: return x if isinstance(x, tuple) else (x,)
-def is_disk_device(device:str|tuple[str, ...]) -> bool: return any(d.split(":", 1)[0].upper() in ("DISK", "NVME") for d in to_tuple(device))
 @functools.cache
-def canonicalize_device_name(device:str) -> str: return re.sub(r":0$", "", (d:=device.split(":", 1)[0].upper()) + device[len(d):])
+def canonicalize_device_name(device:str) -> str:
+  device = device.upper()
+  if device in ("TT", "TT:0"): return "TT"
+  if device == "HOST" or re.fullmatch(r"TT:[1-9][0-9]*", device): return device
+  raise ValueError(f"expected a Blackhole card (TT, TT:1, ...), got {device!r}")
 def canonicalize_device(device:str|tuple|list|None) -> str|tuple[str, ...]:
-  if device is None:
-    from tinybh.runtime.device import Device  # the default device is selected by opening the devices
-    device = Device.DEFAULT
+  if device is None: return "TT"
   if not isinstance(device, (tuple, list)): return canonicalize_device_name(device)
   return canonical[0] if len(canonical:=tuple(canonicalize_device_name(d) for d in device)) == 1 else canonical
 def flatten(l:Iterable[Iterable[T]]): return [item for sublist in l for item in sublist]
@@ -114,22 +112,6 @@ def suppress_finalizing(func):
       if not getattr(sys, 'is_finalizing', lambda: True)(): raise # re-raise if not finalizing
   return wrapper
 
-def select_by_name(candidates:Sequence[T], get_name:Callable[...,str], query:str, err_msg:str) -> list[T]:
-  if len(ret:=[c for c in candidates if not query or get_name(c) == query]) == 0:
-    raise RuntimeError(err_msg + (f", did you mean: {m[0]!r}?" if (m:=difflib.get_close_matches(query, map(get_name, candidates))) else ""))
-  return ret
-
-def select_first_inited(candidates:Sequence[Callable[...,T]], err_msg:str, cache:dict|None=None, *args):
-  excs = []
-  for typ in candidates:
-    if cache is not None and (typ,) + args in cache: return cache[(typ,) + args]
-    try:
-      x = typ(*args)
-      if cache is not None: cache[(typ,) + args] = x
-      return x
-    except Exception as e: excs.append(e)
-  raise excs[0] if len(excs) == 1 else ExceptionGroup(err_msg, excs)
-
 def pluralize(st:str, cnt:int): return f"{cnt} {st}"+('' if cnt == 1 else 's')
 
 # for length N coefficients `p`, returns p[0] * x**(N-1) + p[1] * x**(N-2) + ... + p[-2] * x + p[-1]
@@ -174,69 +156,30 @@ class ContextVar(Generic[T]):
     assert isinstance(self.value, str)
     return [getattr(obj, x) if obj else x for x in self.value.split(',') if x]
 
-@dataclass(frozen=True)
-class Target:
-  device: str = ""
-  renderer: str = ""
-  arch: str = ""
-  interface: str = ""
-  indices: str = ""
-  props: str = ""
-
-  @staticmethod
-  def parse(s:str) -> Target:
-    if len(split:=s.split('+')) == 2:
-      (iface, indices), s = ((iface_split[0], iface_split[1]) if len(iface_split:=split[0].rsplit(":", 1)) == 2 else (split[0], ""), split[1])
-    elif len(split) > 2: raise RuntimeError(f"too many '+' in target string: {s!r}")
-    else: iface, indices = "", ""
-    if len(parts:=s.split(':')) > 4: raise RuntimeError(f"too many ':' in target string: {s!r}")
-    dev, ren, arch, props = parts + [""]*(4-len(parts))
-    return Target(dev.upper(), ren.upper(), arch, iface, indices, props)
-  def __repr__(self):
-    fst, snd = ":".join([self.interface, self.indices]).rstrip(":"), ":".join([self.device, self.renderer, self.arch, self.props]).rstrip(":")
-    return (fst + "+" if fst else "") + snd
+class _DebugVar(ContextVar[int|str]):
+  def __init__(self, key:str, default_value:int=0):
+    if key in ContextVar._cache: raise RuntimeError(f"attempt to recreate ContextVar {key}")
+    ContextVar._cache[key] = self
+    raw = os.getenv(key)
+    self.key = key
+    self.value = default_value if raw is None else int(raw) if raw.strip().isdecimal() else raw
   @property
-  def opts(self) -> dict[str, str]: return dict(x.split("=", 1) for x in self.props.split(",") if x)
-  def get(self, key:str, default:Any=None) -> Any:
-    if default is None and key not in self.opts: raise RuntimeError(f"no {key} for {self.device}: set it in DEV")
-    return self.opts[key] if default is None else type(default)(self.opts.get(key, default))
-  # replaces if not already set
-  def replacedefault(self, **kwargs) -> Target: return replace(self, **{k:v for k,v in kwargs.items() if not getattr(self, k)})
+  def level(self) -> int:
+    if isinstance(self.value, int): return self.value
+    return max((int(s) for p in str(self.value).split(",") if (s:=p.strip()).isdecimal()), default=0)
+  def __bool__(self): return bool(self.value) and str(self.value).strip() != "0"
+  def __eq__(self, x): return self.level == x if isinstance(x, int) else self.value == x
+  def __ge__(self, x): return self.level >= x
+  def __gt__(self, x): return self.level > x
+  def __lt__(self, x): return self.level < x
 
-class _DEV(ContextVar):
-  _value: list[Target] = [Target()]
-  @property
-  def value(self) -> list[Target]: return self._value
-  @value.setter
-  def value(self, v:str|Target|list[Target]):
-    self._value = v if isinstance(v, list) else [v] if isinstance(v, Target) else [Target.parse(t) for t in v.split(';')]
-  def __repr__(self) -> str: return ";".join([repr(t) for t in self._value])
-  def __getattr__(self, k): return getattr(self._value[0], k)
-  # get target for device string, kwargs are passed if not already specified
-  def target(self, dev:str, **kwargs) -> Target:
-    assert (v:=getenv(k:=f"{dev}_CC", "")) == "", \
-      f"{k}={v} is deprecated, use DEV='{';'.join([repr(t) for t in self._value if t.device and t.device != dev] + [f'{dev}:{v}'])}' instead"
-    t = next((t for t in self._value if not t.device or t.device == dev), Target(device=dev))
-    return t if t.device == dev and not kwargs else replace(t.replacedefault(**kwargs), device=dev)
-
-DEV, DEBUG, BEAM, NOOPT = _DEV("DEV", ""), ContextVar("DEBUG", 0), ContextVar("BEAM", 0), ContextVar("NOOPT", 0)
-IMAGE, FLOAT16, OPENPILOT_HACKS = ContextVar("IMAGE", 0), ContextVar("FLOAT16", 0), ContextVar("OPENPILOT_HACKS", 0)
-JIT = ContextVar("JIT", 1)
-WINO, CAPTURING, NO_COLOR = ContextVar("WINO", 0), ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
-USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 0), ContextVar("TC_MIN_GLOBALS", 0)
-TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
-SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
-REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
-RING, ALL2ALL, ALLREDUCE_CAST = ContextVar("RING", 1), ContextVar("ALL2ALL", 0), ContextVar("ALLREDUCE_CAST", 1)
-RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE = ContextVar("RING_ALLREDUCE_THRESHOLD", 256_000), ContextVar("LATE_ALLREDUCE", 1)
-NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k to gpu k
-CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
-VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
-# TODO: this is broken for some indexing
-DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
+TT_GRID = ContextVar("TT_GRID", "")
+TT_LINK = ContextVar("TT_LINK", -1)
+DEBUG, JIT = _DebugVar("DEBUG", 0), ContextVar("JIT", 1)
+CAPTURING, NO_COLOR = ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
+NO_MEMORY_PLANNER, LRU = ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
+CACHELEVEL = ContextVar("CACHELEVEL", 2)
 ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE = ContextVar("ALLOW_DEVICE_USAGE", 1), ContextVar("MAX_BUFFER_SIZE", 0)
-MAX_KERNEL_BUFFERS = ContextVar("MAX_KERNEL_BUFFERS", 0)
-EMULATED_DTYPES = ContextVar("EMULATED_DTYPES", "")
 DEFAULT_FLOAT, DEFAULT_INT = ContextVar("DEFAULT_FLOAT", "float32"), ContextVar("DEFAULT_INT", "int32")
 def _get_cpu_count() -> int:
   # os.process_cpu_count is available in 3.13+, then try affinity, then fallback to cpu_count
@@ -250,29 +193,19 @@ def _get_cpu_count() -> int:
   except (FileNotFoundError, ValueError, ZeroDivisionError): pass
   return count
 CPU_COUNT = _get_cpu_count()
-NULL_ALLOW_COPYOUT = ContextVar("NULL_ALLOW_COPYOUT", 0)
 # VIZ=1 records the device timeline and every rewrite, PMC=1 the timeline and each launch's hardware counters. VIZ=2 is both
 VIZ = ContextVar("VIZ", 0)
 PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
 def profiling() -> bool: return bool(VIZ or PMC)
-# this PARALLEL is for BEAM and compilation, it's currently disabled if you are using VIZ
+# this PARALLEL is for compilation, it's currently disabled if you are using VIZ
 # pytest-xdist workers share the CPU budget, and a share of one CPU defaults to no pool. explicit PARALLEL still overrides this default
 _cpu_share = CPU_COUNT // max(1, getenv("PYTEST_XDIST_WORKER_COUNT", 1))
 PARALLEL = ContextVar("PARALLEL", _cpu_share if VIZ == 0 and _cpu_share > 1 else 0)
 SPEC = ContextVar("SPEC", 1)
-# TODO: disable by default due to speed
-CHECK_OOB = ContextVar("CHECK_OOB", 0)
 # set to 0 to disable the compiler cache
 CCACHE = ContextVar("CCACHE", 1)
-# allow tf32 to be used on NVIDIA GPUs
-ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
 SCACHE = ContextVar("SCACHE", 2)
-# allow use of atomics for embedding backward
-# don't allow broadcast
-DISALLOW_BROADCAST = ContextVar("DISALLOW_BROADCAST", 0)
-# set to 0 to disable optional slopkernels
-
 # **************** global state Counters ****************
 
 class GlobalCounters:
@@ -320,10 +253,10 @@ def profile_marker(name:str, color="gray") -> None:
 
 # *** universal database cache ***
 
-cache_dir: str = getenv("TINYBH_CACHE_DIR", os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/Library/Caches" if OSX else "~/.cache")), "tinybh"))
+cache_dir: str = getenv("TINYBH_CACHE_DIR", os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tinybh"))
 CACHEDB: str = getenv("CACHEDB", os.path.abspath(os.path.join(cache_dir, "cache.db")))
 
-VERSION = 26
+VERSION = 27
 _db_connection = threading.local()
 def db_connection():
   if (conn:=getattr(_db_connection, "conn", None)) is None:
@@ -369,98 +302,8 @@ def srccache_get(table:str, key:dict|str|int): return hit[-1] if (hit:=diskcache
 def srccache_put(table:str, key:dict|str|int, val:Any): return diskcache_put(table, key, (source_key(), [*val.toposort(enter_calls=True)], val))[-1]
 
 
-# *** http support ***
-
-def _ensure_downloads_dir() -> pathlib.Path:
-  return pathlib.Path(cache_dir) / "downloads"
-
-def fetch(url:str, name:pathlib.Path|str|None=None, subdir:str|None=None, gunzip:bool=False, allow_caching=not getenv("DISABLE_HTTP_CACHE"),
-          headers:dict[str, str]={}, sha256:str|None=None, extract:bool=False) -> pathlib.Path:
-  import urllib.request
-  if url.startswith(("/", ".")): return pathlib.Path(url)
-  if name is not None and (isinstance(name, pathlib.Path) or '/' in name): fp = pathlib.Path(name)
-  else:
-    hh = "_"+hashlib.md5(("\n".join(f"{k.strip()}:{v.strip()}" for k,v in sorted(headers.items()))).encode("utf-8")).hexdigest() if headers else ""
-    fp = _ensure_downloads_dir() / (subdir or "") / ((name or hashlib.md5(url.encode('utf-8')).hexdigest()) + hh + (".gunzip" if gunzip else ""))
-  extract_dir = fp.parent / f"{fp.name}.extract"
-  if not fp.is_file() or not allow_caching or (sha256 and hashlib.sha256(fp.read_bytes()).hexdigest() != sha256):
-    if extract: shutil.rmtree(extract_dir, ignore_errors=True)
-    (_dir := fp.parent).mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tinybh", **headers}), timeout=10) as r:
-      assert r.status in {200, 206}, r.status
-      length = int(r.headers.get('content-length', 0)) if not gunzip else None
-      readfile = gzip.GzipFile(fileobj=r) if gunzip else r
-      progress_bar:tqdm = tqdm(total=length, unit='B', unit_scale=True, desc=f"{url}")
-      h = hashlib.sha256() if sha256 else None
-      with tempfile.NamedTemporaryFile(dir=_dir, delete=False) as f:
-        while chunk := readfile.read(16384):
-          if h: h.update(chunk)
-          progress_bar.update(f.write(chunk))
-        f.close()
-        if h and (actual_sha256:=h.hexdigest()) != sha256: raise RuntimeError(f"fetch sha mismatch, expected {sha256} but got {actual_sha256}")
-        pathlib.Path(f.name).rename(fp)
-      progress_bar.update(close=True)
-      if length and (file_size:=os.stat(fp).st_size) < length: raise RuntimeError(f"fetch size incomplete, {file_size} < {length}")
-  if extract:
-    if not extract_dir.is_dir():
-      import tarfile
-      tmpdir = tempfile.mkdtemp(dir=fp.parent)
-      try:
-        with tarfile.open(fp) as t: t.extractall(tmpdir, filter="data")
-        try: os.rename(tmpdir, extract_dir)  # rename is atomic, so concurrent fetches can't see a partial extraction
-        except OSError:
-          if not extract_dir.is_dir(): raise
-      finally: shutil.rmtree(tmpdir, ignore_errors=True)
-    return extract_dir
-  return fp
-
-
-
-# *** ctypes helpers
-
-# TODO: make this work with read only memoryviews (if possible)
 def to_mv(ptr:int, sz:int) -> memoryview: return memoryview((ctypes.c_uint8 * sz).from_address(ptr)).cast("B")
 def mv_address(mv): return ctypes.addressof(ctypes.c_char.from_buffer(mv))
-
-# *** tqdm
-
-class tqdm(Generic[T]):
-  def __init__(self, iterable:Iterable[T]|None=None, desc:str='', disable:bool|None=False,
-               unit:str='it', unit_scale=False, total:int|None=None, rate:int=100):
-    self.disable, self.tty = not sys.stderr.isatty() if disable is None else disable, sys.stderr.isatty()
-    self.iterable, self.unit, self.unit_scale, self.rate = iterable, unit, unit_scale, rate
-    self.st, self.i, self.n, self.skip, self.t = time.perf_counter(), -1, 0, 1, getattr(iterable, "__len__", lambda:0)() if total is None else total
-    self.set_description(desc)
-    self.update(0)
-  def __iter__(self) -> Iterator[T]:
-    assert self.iterable is not None, "need an iterable to iterate"
-    for item in self.iterable:
-      yield item
-      self.update(1)
-    self.update(close=True)
-  def __enter__(self): return self
-  def __exit__(self, *_): self.update(close=True)
-  def set_description(self, desc:str): self.desc = f"{desc}: " if desc else ""
-  def update(self, n:int=0, close:bool=False):
-    self.n, self.i = self.n+n, self.i+1
-    if self.disable or (not close and (self.i % self.skip != 0 or not self.tty)): return
-    prog, elapsed, ncols = self.n/self.t if self.t else 0, time.perf_counter()-self.st, shutil.get_terminal_size().columns
-    if elapsed and self.i/elapsed > self.rate and self.i: self.skip = max(int(self.i/elapsed)//self.rate,1)
-    def HMS(t): return ':'.join(f'{x:02d}' if i else str(x) for i,x in enumerate([int(t)//3600,int(t)%3600//60,int(t)%60]) if i or x)
-    def SI(x):
-      if not x: return '0.00'
-      v = f"{x/1000**int(g:=round(math.log(x,1000),6)):.{int(3-3*math.fmod(g,1))}f}"[:4].rstrip('.')
-      return (f"{x/1000**(int(g)+1):.3f}"[:4].rstrip('.')+' kMGTPEZY'[int(g)+1]) if v == "1000" else v+' kMGTPEZY'[int(g)].strip()
-    prog_text = f'{SI(self.n)}{f"/{SI(self.t)}" if self.t else self.unit}' if self.unit_scale else f'{self.n}{f"/{self.t}" if self.t else self.unit}'
-    est_text = f'<{HMS(elapsed/prog-elapsed) if self.n else "?"}' if self.t else ''
-    it_text = (SI(self.n/elapsed) if self.unit_scale else f"{self.n/elapsed:5.2f}") if self.n else "?"
-    pre, suf = '\r'*self.tty, f'{prog_text} [{HMS(elapsed)}{est_text}, {it_text}{self.unit}/s]'
-    sz = max(ncols-ansilen(self.desc)-3-2-2-len(suf), 1)
-    bar = pre + self.desc + (f'{100*prog:3.0f}%|{("█"*int(num:=sz*prog)+" ▏▎▍▌▋▊▉"[int(8*num)%8].strip()).ljust(sz," ")}| ' if self.t else '') + suf
-    print(bar, flush=True, end='\n'*close, file=sys.stderr)
-  @classmethod
-  def write(cls, s:str): print('\r\033[K' * sys.stderr.isatty() + s, flush=True, file=sys.stderr)
-
 
 class disable_gc(contextlib.ContextDecorator):
   # ContextDecorator otherwise reuses self, so recursive calls overwrite _was_enabled.

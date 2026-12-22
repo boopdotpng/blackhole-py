@@ -183,7 +183,7 @@ def export_tensor_expr(spec, inputs:Sequence=()) -> str:
       return f"(.where_ {exprs[u.src[0]]} {exprs[u.src[1]]} {exprs[u.src[2]]})"
     if u.op is Ops.CAST:
       return f"(.cast {_lean_dtype(u.dtype)} {exprs[u.src[0]]})"
-    if u.op in (Ops.DETACH, Ops.CONTIGUOUS_BACKWARD, Ops.STAGE):
+    if u.op in (Ops.DETACH, Ops.STAGE):
       return exprs[u.src[0]]
     if u.op is Ops.CALL and u.body.op is Ops.NATIVE:
       code = u.body.arg.code

@@ -14,10 +14,8 @@ onmessage = (e) => {
     const g = new dagre.graphlib.Graph({ compound: true }).setDefaultEdgeLabel(function() { return {}; });
     layoutUOp(g, data, opts);
     postMessage({result: dagre.graphlib.json.write(g)});
-    self.close();
   } catch (err) {
     postMessage({error: err.stack || err.message || String(err)});
-    self.close();
   }
 }
 
@@ -31,14 +29,14 @@ const layoutUOp = (g, { graph, change }, opts) => {
     // adjust node dims by label size (excluding escape codes) + add padding
     let dims, source, lang;
     if (label.startsWith("SOURCE\n")) {
-      source = label.slice("SOURCE\n".length); lang = "cpp";
+      source = label.slice("SOURCE\n".length); lang = "tensix";
       const lines = source.split("\n");
       let width = 0;
       for (const line of lines) width = Math.max(width, monoCtx.measureText(line).width);
       dims = rectDims(width, lines.length*LINE_HEIGHT);
     } else {
       let [width, height] = [0, 0];
-      for (line of label.replace(/\u001B\[(?:K|.*?m)/g, "").split("\n")) {
+      for (const line of label.replace(/\u001B\[(?:K|.*?m)/g, "").split("\n")) {
         width = Math.max(width, ctx.measureText(line).width);
         height += lineHeight;
       }

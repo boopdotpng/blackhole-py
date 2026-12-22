@@ -1,14 +1,15 @@
 from __future__ import annotations
 import os, ctypes, fcntl
-from tinybh.helpers import getenv, pluralize, DEV
+from tinybh.helpers import getenv
 from tinybh.runtime.sys import libc
 
-def filter_visible_devices(devs, device):
-  assert (v:=getenv("HCQ_VISIBLE_DEVICES", "")) == "", f"HCQ_VISIBLE_DEVICES={v} is deprecated, use DEV={DEV.target(device, indices=v)} instead"
-  if '-' in (idstr:=DEV.target(device).indices)[1:]: ids = list(range(int(idstr.split('-')[0]), int(idstr.split('-')[1])+1))
-  else: ids = [int(x) for x in idstr.split(',') if x.strip()]
-  assert all(x < len(devs) for x in ids), f"invalid visibility filter: {ids} ({pluralize('device', len(devs))} available)"
-  return [devs[x] for x in ids] if ids else devs
+def visible_cards() -> list[int]:
+  try: cards = sorted(int(x) for x in os.listdir("/dev/tenstorrent") if x.isdigit())
+  except FileNotFoundError: return []
+  if not (visible:=getenv("TT_DEVICES", "")): return cards
+  ids = [int(x) for x in visible.split(",")]
+  if len(set(ids)) != len(ids) or any(i < 0 or i >= len(cards) for i in ids): raise ValueError(f"invalid TT_DEVICES={visible} for {cards}")
+  return [cards[i] for i in ids]
 
 class FileIOInterface:
   def __init__(self, path:str="", flags:int=os.O_RDONLY, fd:int|None=None):

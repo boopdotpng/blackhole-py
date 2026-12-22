@@ -1,7 +1,7 @@
 """Tests for tinybh.dsl: each statement is the UOp it says, in the order written."""
 import unittest
 import numpy as np
-from tinybh import Device, Tensor, TinyJit, dtypes
+from tinybh import Context, Device, Tensor, TinyJit, dtypes
 from tinybh.compiler import BRISC, NCRISC, PACK, addr, core_id, elwadd, elwmul, lower, lregs as L, math as M, mvmul, pack, raw_rv32, sfpu, tiles, transpose
 from tinybh.compiler.rv32 import FENCE, fw_call, mem_st
 from tinybh.hw import cfg
@@ -12,7 +12,7 @@ from tinybh.ir.ops import Ops, UOp
 from examples.gemv import gemv as ref_gemv
 
 F32, BF16, I32 = dtypes.float32, dtypes.bfloat16, dtypes.int32
-card = unittest.skipUnless(Device.DEFAULT.startswith("TT"), "needs the card")
+card = unittest.skipUnless(Device.available(), "needs the card")
 def bf16(a:np.ndarray) -> np.ndarray: return (a.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
 def f32(a:np.ndarray) -> np.ndarray: return (a.astype(np.uint32) << 16).view(np.float32)
 def rand(*s, seed=0) -> np.ndarray: return f32(bf16(np.random.default_rng(seed).standard_normal(s).astype(np.float32)))  # that fits bf16
@@ -58,9 +58,11 @@ class TestDSL(unittest.TestCase):
       tiles(y, 4, 1)[c] = a
     sink = k(UOp.param(0, F32, 1024), UOp.param(1, F32, 1024), var(2, 1, 4))
     first, second, third = stores(sink)
-    self.assertIn(first, second.toposort())
-    self.assertIn(second, third.toposort())
-    self.assertEqual([len(s.ranges) for s in (first, second, third)], [0, 2, 0])
+    body = sink.src[0]
+    self.assertIs(body.op, Ops.LINEAR)
+    self.assertEqual([u.op for u in body.src], [Ops.STORE, Ops.RANGE, Ops.RANGE, Ops.STORE, Ops.END, Ops.END, Ops.STORE])
+    self.assertEqual(body.src[::3], (first, second, third))
+    self.assertFalse(any(u.op is Ops.AFTER for u in sink.toposort()))
     lower.compile_kernel(sink)
 
   def test_errors(self):
@@ -296,7 +298,7 @@ class TestCard(unittest.TestCase):
     @kernel
     def whens(x, y, *, depth):
       c, X = cores(n), l1(tiles(x, n, 1)[core_id(n)])
-      a, b, s = dst(1, depth=depth), dst(1, depth=depth), dst(1, at=2, depth=depth)
+      a, b, s = dst(1, at=0, depth=depth), dst(1, at=0, depth=depth), dst(1, at=2, depth=depth)
       s[:] = 0
       with when(c < 5):
         a[:] = X
@@ -311,7 +313,7 @@ class TestCard(unittest.TestCase):
     @kernel
     def loops(x, y):
       cores(1)
-      a, b, s = dst(1, depth=1), dst(1, depth=1), dst(1, at=2, depth=1)
+      a, b, s = dst(1, at=0, depth=1), dst(1, at=0, depth=1), dst(1, at=2, depth=1)
       s[:] = 0
       for i in loop(n):
         a[:] = l1(tiles(x, n, 1)[i], depth=2)
@@ -325,7 +327,7 @@ class TestCard(unittest.TestCase):
     @kernel
     def clobbered(x, y):
       cores(1)
-      a, b = dst(1, depth=1), dst(1, depth=1)
+      a, b = dst(1, at=0, depth=1), dst(1, at=0, depth=1)
       a[:] = l1(tiles(x, 1))
       b[:] = a*2.0
       a[:] = a + 1.0
@@ -393,6 +395,7 @@ class TestCard(unittest.TestCase):
     for v,y in enumerate(ys): refused(x, y, v=float(v + 2))
     with self.assertRaisesRegex(lower.Unsupported, r"in kernel refused_\d_0 at test_dsl.py:\d+: d\[:\] = d\*v") as e: Tensor.realize(*ys)
     self.assertNotIn("RemoteTraceback", "".join(traceback.format_exception(e.exception)))
+  @Context(SCACHE=1)  # count in-process compilations even when a disk cache exists
   def test_numbers_and_slices(self):
     from tinybh.runtime.schedule import to_program_cache
     x = rand(8, 2, 16, 16)
@@ -423,5 +426,115 @@ class TestCard(unittest.TestCase):
     for t in range(4):
       step(on_card(x + t).reshape(8, 512).realize(), out:=on_card(np.zeros(3*512, np.float32)))
       np.testing.assert_allclose(out.numpy().reshape(3, 2, 16, 16), (x[1:4] + t)*2 + np.arange(3)[:, None, None, None], atol=1e-5)
+
+  def test_sugar_and_auto_dst(self):
+    # @kernel(cores=...), auto Dst slot/depth allocation, dst(DRAM), DRAM=dst, -=, *=, scalar(buf, i), reduce_sum/max, bool .where on SFPU
+    from tinybh.dsl import core_id as dsl_cid, mcast_rows, reduce_max, reduce_sum, scalar as dsl_scalar
+    x, y_in = rand(4, 3, 16, 16), rand(4, 3, 16, 16, seed=2)
+    @kernel(cores=lambda *, n, **_: n)
+    def k(a, b, out, *, n):
+      c = dsl_cid()
+      A, B = l1(mcast_rows(tiles(a, n, 3))), tiles(b, n, 3)
+      da, db = dst(A[c]), dst(B[c])
+      dot = dst(reduce_sum(da * db, rows=1))
+      dot_val = dsl_scalar(l1(dot), 0)
+      mx = dst(reduce_max(da, rows=1))
+      da *= 2.0
+      da -= 1.0
+      da += (c < 2).where(dot_val, 0.0) + dsl_scalar(l1(mx), 0)
+      tiles(out, n, 3)[c] = da
+    ref = x * 2 - 1 + np.where(np.arange(4)[:, None, None, None] < 2, (x * y_in).sum((1, 2, 3), keepdims=True), 0) + x.max((1, 2, 3), keepdims=True)
+    self.check(k, ref, on_card(x), on_card(y_in), tol=1e-4, n=4)
+
+  def test_l1_resident_tensors(self):
+    # First-class L1-resident Tensors persisting across kernels, with zero-DRAM intermediate kernels, scalar(), send(), >256KiB, TinyJit, and overflow check
+    from tinybh.dsl import coord, core_id as dsl_cid, l1_tensor, scalar as dsl_scalar, send
+    n = 4
+    x = rand(n, 2, 16, 16)
+    w = rand(1, 16, 16, seed=3)
+
+    @kernel(cores=n)
+    def load_to_l1(x_dram, a_l1, opt_l1):
+      c = dsl_cid()
+      tiles(a_l1, 2)[:] = tiles(x_dram, n, 2)[c]
+      d = dst(1, rows=1)
+      d[:] = 2.5
+      tiles(opt_l1, 1, rows=1)[:] = d
+
+    @kernel(cores=n)
+    def l1_compute(a_l1, w_l1, opt_l1, b_l1):
+      # L1-only kernel: zero DRAM arguments, reads scalar() written by load_to_l1, mvmuls persistent L1 weights, writes persistent L1 b_l1
+      A, W, O, B = tiles(a_l1, 2), tiles(w_l1, 1), tiles(opt_l1, 1, rows=1), tiles(b_l1, 2)
+      scale = dsl_scalar(O, 0)
+      d = dst(2, 1)
+      d[:] = 0
+      d += mvmul(W, A)
+      d[:] = d * scale + 1.0
+      B[:] = d.reshape(2, 16, 16)
+
+    @kernel(cores=n)
+    def l1_ring_shift(src_l1, dst_l1):
+      # Direct NoC1 send() between persistent L1 tensors across cores
+      c = dsl_cid()
+      to, frm = coord(0, (c + 1) % n), coord(0, (c + n - 1) % n)
+      tiles(dst_l1, 2)[:] = send(tiles(src_l1, 2), to, frm)
+
+    @kernel(cores=n)
+    def store_from_l1(b_l1, y_dram):
+      c = dsl_cid()
+      tiles(y_dram, n, 2)[c] = tiles(b_l1, 2)
+
+    a_l1 = l1_tensor(2, 16, 16)
+    b_l1 = l1_tensor(2, 16, 16)
+    s_l1 = l1_tensor(2, 16, 16)
+    w_l1 = l1_tensor(1, 16, 16).fill_l1(w)
+    opt_l1 = l1_tensor(16)
+    y_dram = on_card(np.zeros((n, 2, 16, 16), np.float32))
+
+    # Run inside TinyJit across 3 iterations to verify JIT capture, replay, and L1 dependency ordering
+    @TinyJit
+    def pipe(x_in):
+      load_to_l1(x_in, a_l1, opt_l1)
+      l1_compute(a_l1, w_l1, opt_l1, b_l1)
+      l1_ring_shift(b_l1, s_l1)
+      store_from_l1(s_l1, y_dram)
+      Tensor.realize(y_dram)
+      return y_dram
+
+    for step in range(3):
+      xs = x + step * 0.25
+      out = pipe(on_card(xs)).numpy().reshape(n, 2, 16, 16)
+      ref_b = np.einsum("ntik,kj->ntij", xs, w[0]) * 2.5 + 1.0
+      ref_s = np.roll(ref_b, 1, axis=0)
+      np.testing.assert_allclose(out, ref_s, atol=2e-3 * max(1.0, float(np.abs(ref_s).max())))
+    # Host read_core() inspects persisted L1 directly after the last step
+    np.testing.assert_allclose(b_l1.read_core(2), ref_b[2], atol=2e-3 * max(1.0, float(np.abs(ref_b).max())))
+
+    # Large (>256 KiB) persistent L1 tensor exercising non-W-counter config_dyn pack & unpack
+    big_n = 280
+    big_x = rand(big_n, 16, 16, seed=9)
+    big_l1 = l1_tensor(big_n, 16, 16).write_core(0, big_x)
+    @kernel(cores=1)
+    def scale_big(buf_l1):
+      B = tiles(buf_l1, big_n)
+      for i in loop(big_n):
+        d = dst(B[i:i+1])
+        d *= 0.5
+        B[i:i+1] = d
+    scale_big(big_l1)
+    np.testing.assert_allclose(big_l1.read_core(0), big_x * 0.5, atol=1e-5)
+
+    # Collision check: allocating a scratch buffer that would overlap live persistent L1 tensors raises L1Overflow
+    huge = l1_tensor(1000, 16, 16).write_core(0, np.zeros((1000,16,16), np.float32))  # ~1000 KiB resident from L1_END downward
+    @kernel(cores=1)
+    def big_scratch(y):
+      buf = l1(500, dtype=F32)  # ~500 KiB scratch from DATA_BASE upward -> overlaps huge!
+      buf[:] = tiles(y, 500)
+      tiles(y, 500)[:] = buf
+    with self.assertRaises(lower.L1Overflow):
+      y_ov = on_card(np.zeros((500, 16, 16), np.float32))
+      big_scratch(y_ov)
+      y_ov.realize()
+    del huge
 
 if __name__ == "__main__": unittest.main()

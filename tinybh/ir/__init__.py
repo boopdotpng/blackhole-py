@@ -36,9 +36,6 @@ class Ops(FastEnum):
   # vector creation / item selection
   STACK = auto()
 
-  # hcq specific
-  GETADDR = auto()
-
   # ** 3 -- load/store **
 
   # INDEX is a BinaryOp similar to ADD, but it operates on pointers
@@ -49,9 +46,6 @@ class Ops(FastEnum):
 
   # ** 4 -- math **
 
-  # tensor core math op, not elementwise
-  WMMA = auto()
-
   # UnaryOps
   CAST = auto(); BITCAST = auto(); EXP2 = auto(); LOG2 = auto(); SIN = auto()
   SQRT = auto(); RECIP = auto(); NEG = auto(); TRUNC = auto()
@@ -60,7 +54,7 @@ class Ops(FastEnum):
   ADD = auto(); MUL = auto(); SHL = auto(); SHR = auto(); TRUNCDIV = auto(); MAX = auto(); TRUNCMOD = auto()
   CMPLT = auto(); CMPNE = auto(); CMPEQ = auto()
   XOR = auto(); OR = auto(); AND = auto()
-  THREEFRY = auto(); SUB = auto(); FDIV = auto(); POW = auto()
+  SUB = auto(); FDIV = auto(); POW = auto()
   DIV = auto(); MOD = auto()
 
   # TernaryOps
@@ -78,7 +72,7 @@ class Ops(FastEnum):
   # ** 6 -- ops that don't exist in programs **
 
   # ops that adjust the behavior of the scheduler
-  CONTIGUOUS_BACKWARD = auto(); DETACH = auto()
+  DETACH = auto()
 
   # buffer ops
   STAGE = auto(); COPY = auto(); MSELECT = auto(); MSTACK = auto(); NATIVE = auto()
@@ -88,7 +82,7 @@ class Ops(FastEnum):
   UNSHARD = auto()  # UNSHARD is really a movement op
 
   # reduce
-  REDUCE = auto(); ALLREDUCE = auto()
+  REDUCE = auto()
 
   # ** 7 -- pattern compiler IR (used in upat.py) **
   # PYLITERAL carries a Python literal as an arg for custom predicates
@@ -97,7 +91,7 @@ class Ops(FastEnum):
 class GroupOp:
   Unary = {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP, Ops.NEG, Ops.TRUNC}
   Binary = {Ops.ADD, Ops.MUL, Ops.TRUNCDIV, Ops.MAX, Ops.TRUNCMOD, Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ,
-            Ops.XOR, Ops.SHL, Ops.SHR, Ops.OR, Ops.AND, Ops.THREEFRY, Ops.SUB, Ops.FDIV, Ops.POW, Ops.DIV, Ops.MOD}
+            Ops.XOR, Ops.SHL, Ops.SHR, Ops.OR, Ops.AND, Ops.SUB, Ops.FDIV, Ops.POW, Ops.DIV, Ops.MOD}
   Ternary = {Ops.WHERE, Ops.MULACC}
   ALU = set.union(Unary, Binary, Ternary)
   Broadcastable = set.union(Binary, Ternary)
@@ -108,14 +102,14 @@ class GroupOp:
 
   Defines = {Ops.PARAM, Ops.REFPARAM, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN, Ops.BINARY}
 
-  Irreducible = {Ops.CONST, Ops.SPECIAL, Ops.RANGE, Ops.PARAM, Ops.GETADDR}
+  Irreducible = {Ops.CONST, Ops.SPECIAL, Ops.RANGE, Ops.PARAM}
   Movement = {Ops.RESHAPE, Ops.EXPAND, Ops.PERMUTE, Ops.PAD, Ops.SHRINK}
   # ops with a shape from the shape of src[0] and the arg
   ShapeChanging = Movement | {Ops.UNSHARD, Ops.REDUCE}
 
   # ops with the dtype of their first src, and ops with the promoted dtype of their srcs. the other ops are in dtype_from_uop
-  PassthroughDType = {Ops.LOAD, Ops.UNSHARD, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.CONTIGUOUS_BACKWARD, Ops.COPY, Ops.STAGE, Ops.DETACH,
-                      Ops.MSTACK, Ops.MSELECT, Ops.ALLREDUCE, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
+  PassthroughDType = {Ops.LOAD, Ops.UNSHARD, Ops.REDUCE, Ops.AFTER, Ops.RANGE, Ops.COPY, Ops.STAGE, Ops.DETACH,
+                      Ops.MSTACK, Ops.MSELECT, Ops.SPECIAL, Ops.END, Ops.NEG, Ops.TRUNC} | Movement
 
   # ops that may have a side effect each time they run
   Effect = {Ops.STORE, Ops.CALL, Ops.BARRIER}
@@ -129,11 +123,11 @@ class GroupOp:
   # BinaryOps that satisfy f(x,x)=x see https://en.wikipedia.org/wiki/Idempotence
   Idempotent = {Ops.OR, Ops.AND, Ops.MAX}
 
-  # ALU ops valid as the reduce op in REDUCE/ALLREDUCE arg
+  # ALU ops valid as the reduce op in REDUCE arg
   Reduce = {Ops.ADD, Ops.MUL, Ops.MAX}
 
   # These can change the dtype to bool
   Comparison = {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ}
-  PromoteDType = Broadcastable - Comparison - {Ops.WHERE, Ops.THREEFRY, Ops.FDIV, Ops.SHL, Ops.SHR}
+  PromoteDType = Broadcastable - Comparison - {Ops.WHERE, Ops.FDIV, Ops.SHL, Ops.SHR}
 
   All = set(Ops)

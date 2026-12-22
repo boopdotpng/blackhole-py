@@ -21,26 +21,26 @@ from tinybh import dtype
 from tinybh.dtype import dtypes, DType, AddrSpace, Invalid
 from tinybh.ir import Ops, GroupOp, ops
 from tinybh.ir.ops import UOp, KernelInfo, CallInfo, NativeInfo, ProgramInfo, ParamArg, AxisType, StageOpts
-from tinybh.helpers import colored, ansistrip, Target
+from tinybh.helpers import colored, ansistrip
 
 # ***** render *****
 
 uops_colors = {Ops.LOAD: "#ffc0c0", Ops.STORE: "#87CEEB", Ops.CONST: "#e0e0e0", Ops.REDUCE: "#FF5B5B",
                Ops.RANGE: "#c8a0e0", Ops.BARRIER: "#ff8080", Ops.IF: "#c8b0c0", Ops.SPECIAL: "#c0c0ff",
                Ops.INDEX: "#CEF9B7", Ops.STACK: "#D8F9E4",
-               Ops.WMMA: "#efefc0", Ops.UNSHARD: "#f6ccff",
-               **{x:"#D8F9E4" for x in GroupOp.Movement}, **{x:"#ffffc0" for x in GroupOp.ALU}, Ops.THREEFRY:"#ffff80",
-               Ops.BUFFER: "#B0BDFF", Ops.EXTERN: "#7FA8D8", Ops.GETADDR: "#9DB1F0", Ops.COPY: "#ff90c0", Ops.NATIVE: "#bf71b6",
+               Ops.UNSHARD: "#f6ccff",
+               **{x:"#D8F9E4" for x in GroupOp.Movement}, **{x:"#ffffc0" for x in GroupOp.ALU},
+               Ops.BUFFER: "#B0BDFF", Ops.EXTERN: "#7FA8D8", Ops.COPY: "#ff90c0", Ops.NATIVE: "#bf71b6",
                Ops.CALL: "#00B7C8", Ops.PARAM: "#14686F", Ops.SOURCE: "#c0c0c0", Ops.BINARY: "#404040",
                Ops.LINEAR: "#7DF4FF", Ops.ALLOC: "#C07788", Ops.PROGRAM: "#a0a0a0",
-               Ops.ALLREDUCE: "#ff40a0", Ops.MSELECT: "#d040a0", Ops.MSTACK: "#d040a0",
+               Ops.MSELECT: "#d040a0", Ops.MSTACK: "#d040a0",
                Ops.STAGE: "#FFC14D", Ops.REWRITE_ERROR: "#1a1b26", Ops.AFTER: "#8A7866", Ops.END: "#524C46", Ops.BACKEDGE: "#464752"}
 
-# keys whose value is written by its name: dtype=f32 addrspace=REG axis=LOOP op=add target=CPU
-_named_keys = {"dtype", "addrspace", "axis", "op", "target"}
+# keys whose value is written by its name: dtype=f32 addrspace=REG axis=LOOP op=add
+_named_keys = {"dtype", "addrspace", "axis", "op"}
 _keywords = {"true", "false", "inf", "nan", "invalid"}
 # ops whose arg is one value with a name, and ops whose arg is a dataclass written as key=value per field
-_arg_key = {Ops.CAST:"dtype", Ops.BITCAST:"dtype", Ops.COPY:"device", Ops.GETADDR:"device", Ops.SPECIAL:"name", Ops.UNSHARD:"axes",
+_arg_key = {Ops.CAST:"dtype", Ops.BITCAST:"dtype", Ops.COPY:"device", Ops.SPECIAL:"name", Ops.UNSHARD:"axes",
             Ops.MSELECT:"index"}
 _skip_fields = {"buffer", "grad_fxn"}   # runtime objects
 
@@ -56,7 +56,7 @@ def _const_str(x:UOp) -> str:
 def _val(v, named:bool, ref:Callable[[UOp], str|None]) -> str:
   """literals and one-word strings are bare, tuples are [a b], a UOp with a line is its %id, any other python object is `module:repr`"""
   if named and isinstance(v, (Enum, DType)): return v.name.lower() if isinstance(v, Ops) else v.name
-  if named and isinstance(v, Target): return _val(repr(v), False, ref)
+  if named and isinstance(v): return _val(repr(v), False, ref)
   if isinstance(v, bool): return str(v).lower()
   if type(v) in (int, float): return repr(v)   # exact types, a ConstFloat or an enum is a python object
   if isinstance(v, tuple): return "[" + " ".join(_val(x, False, ref) for x in v) + "]"
@@ -83,7 +83,6 @@ def _render_arg(x:UOp, ref:Callable[[UOp], str|None]=lambda _: None) -> str:
     slot = a[1] if len(a) == 2 else a[1:]
     return f"slot={_val(slot, False, ref)}" + ("" if a[0] is AxisType.LOOP else f" axis={a[0].name}")
   if x.op is Ops.REDUCE: return f"op={a[0].name.lower()}" + (f" pop={a[1]}" if a[1] else "")
-  if x.op is Ops.ALLREDUCE: return f"op={a[0].name.lower()} device={_val(a[1], False, ref)}"
   if type(a) is _struct_args.get(x.op):
     # the first field is always written, so a default arg isn't None. a CALL's arg is always a CallInfo
     return _fields_str(a, ref, first=x.op is not Ops.CALL)
@@ -132,7 +131,7 @@ def _eval(expr:str) -> Any:
     expr = expr[m.end():]
   return eval(expr, ns)  # pylint: disable=eval-used
 
-_tuple_keys = {Ops.RANGE: {"slot", "axis"}, Ops.REDUCE: {"op", "pop"}, Ops.ALLREDUCE: {"op", "device"}}
+_tuple_keys = {Ops.RANGE: {"slot", "axis"}, Ops.REDUCE: {"op", "pop"}}
 
 def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any]) -> UOp:
   """make the UOp for `name srcs key=value`. any op's arg can be a lone arg="""
@@ -140,14 +139,12 @@ def _build(name:str, srcs:tuple[UOp, ...], kv:dict[str, Any]) -> UOp:
   struct = _struct_args.get(op)
   keys = _tuple_keys.get(op) or ({f.name for f in fields(struct)} if struct else {_arg_key.get(op, "arg")})
   if set(kv) - keys and set(kv) != {"arg"}: raise ValueError(f"{name} has no {sorted(set(kv) - keys)}, its args are {sorted(keys)}")
-  if "target" in kv: kv["target"] = Target.parse(kv["target"])   # a Target is written as its string
   arg: Any = None
   if set(kv) == {"arg"}: arg = kv["arg"]
   elif op is Ops.RANGE:
     slot = kv["slot"]
     arg = (kv.get("axis", AxisType.LOOP), *(slot if isinstance(slot, tuple) else (slot,)))
   elif op is Ops.REDUCE: arg = (kv["op"], kv.get("pop", 0))
-  elif op is Ops.ALLREDUCE: arg = (kv["op"], kv["device"])
   elif struct is not None and (kv or op is Ops.CALL): arg = struct(**kv)   # a CALL always has a CallInfo
   elif kv: arg = kv[_arg_key[op]]
   return UOp(op, srcs, arg)

@@ -51,8 +51,8 @@ def fp16_bh(x:np.ndarray) -> np.ndarray:
 def fp8_bh(x:np.ndarray, fmt:str="e4m3") -> np.ndarray:
   """Blackhole FP8 quantization (`e4m3`: bias 7, 3-bit mantissa; `e5m2`: bias 15, 2-bit mantissa, FTZ)."""
   a = np.asarray(x, dtype=np.float32)
-  if fmt == "e4m3": exp_bits, mant_bits, bias, max_val = 4, 3, 7, 448.0
-  elif fmt == "e5m2": exp_bits, mant_bits, bias, max_val = 5, 2, 15, 57344.0
+  if fmt == "e4m3": mant_bits, bias, max_val = 3, 7, 448.0
+  elif fmt == "e5m2": mant_bits, bias, max_val = 2, 15, 57344.0
   else: raise ValueError(f"unknown fp8 fmt {fmt!r}")
   sign = np.sign(a)
   mag = np.minimum(np.abs(a), np.float32(max_val))
@@ -315,10 +315,12 @@ def sfpu_exp2(x:np.ndarray) -> np.ndarray:
   return _scale2(_poly(f, 0.00132644537, 0.00967172533, 0.0555073619, 0.240222394, 0.693147004, 1.0), t)
 
 def sfpu_exp(x:np.ndarray) -> np.ndarray:
+  underflow = np.asarray(x, dtype=np.float32) < np.float32(-87.33)
   x = np.clip(np.asarray(x, dtype=np.float32), np.float32(-87.33), np.float32(88.72))
   t = np.float32(x * _LOG2E + _BIG)
   r = np.float32(x - np.float32(t - _BIG) * _LN2)
-  return _scale2(_poly(r, 0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), t)
+  y = _scale2(_poly(r, 0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), t)
+  return np.where(underflow, np.float32(0), y)
 
 def sfpu_log2(x:np.ndarray) -> np.ndarray:
   x = np.asarray(x, dtype=np.float32)

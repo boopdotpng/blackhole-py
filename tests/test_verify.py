@@ -8,13 +8,14 @@ from tinybh.hw import tensix as tt
 from tinybh.ir.ops import Ops, UOp
 from tinybh.verify import (
   HANDLED_NATIVES, analyze_kernel, bf16_round, bf16_truncate, bfp_decode, bfp_encode, export_kernel_lean,
-  fp8_bh, fp16_bh, fpu_matvec, fpu_matvec_split_l1acc, fpu_mul, fpu_mul_sig, sfpu_exp, sfpu_exp2, sfpu_log2,
+  fp8_bh, fp16_bh, fpu_matvec, fpu_mul_sig, sfpu_exp, sfpu_exp2, sfpu_log2,
   sfpu_recip, sfpu_rsqrt, sfpu_sigmoid, sfpu_sqrt, sfpu_tanh, sfpu_tanh_fast, tf32_truncate,
 )
+from tinybh.verify.hw_arith import _arecip
 from examples.gemv import gemv
 from examples.matmul import Plan, matmul
 
-card = unittest.skipUnless(Device.DEFAULT.startswith("TT"), "needs the card")
+card = unittest.skipUnless(Device.available(), "needs the card")
 
 
 class TestHwArith(unittest.TestCase):
@@ -72,6 +73,20 @@ class TestHwArith(unittest.TestCase):
     self.assertLess(float(np.max(np.abs(sfpu_tanh(x) - np.tanh(x.astype(np.float64))))), 1e-6)
     self.assertLess(float(np.max(np.abs(sfpu_tanh_fast(x) - np.tanh(x.astype(np.float64))))), 1.5e-2)
 
+  def test_reciprocal_seed_bins_and_thresholds(self):
+    i = np.arange(128, dtype=np.uint32)
+    a = (0x3f800000 + (i << 16))[:, None] + np.array([0, 65535], dtype=np.uint32)
+    x = a.view(np.float32)
+    expected = np.rint(256 / (1 + (i + 0.5) / 128)) / 256
+    for sign in (1, -1):
+      y = _arecip(sign*x)
+      np.testing.assert_array_equal(y, sign*np.broadcast_to(expected[:, None], x.shape))
+      self.assertEqual(np.max(np.abs(sign*x.astype(np.float64)*y - 1)), 183/32768)
+    edge = np.array([0, 0x007fffff, 0x00800000, 0x3f800000, 0x7e7fffff, 0x7e800000, 0x7f800000, 0x7fc00000], np.uint32)
+    exp_edge = np.array([0x7f800000, 0x7f800000, 0x7e7f0000, 0x3f7f0000, 0x00800000, 0, 0, 0], np.uint32)
+    for sign in (0, 0x80000000):
+      np.testing.assert_array_equal(_arecip((edge | sign).view(np.float32)).view(np.uint32), exp_edge | sign)
+
 
 class TestGraphAnalyzerAndLeanExport(unittest.TestCase):
   def test_analyze_gemv_bf16_and_bfp4(self):
@@ -118,12 +133,12 @@ class TestGraphAnalyzerAndLeanExport(unittest.TestCase):
     self.assertIn("FPU_HIFI1", codes)
 
   def test_analyze_inkling_kernels_and_export_lean(self):
-    from examples.inkling import attend, moe_up, route
+    from examples.inkling import ROUTE_K, attend, moe_up, route
     # route includes RMS norm (rsqrt + dstReduce) and BF16 pack narrowing
     s_route = route(
       UOp.param(0, dtypes.float32, 2304), UOp.param(1, dtypes.float32, 2304),
       UOp.param(2, dtypes.uint16, 8 * 2 * 2 * 36 * 256), UOp.param(3, dtypes.uint16, 2304),
-      UOp.param(4, dtypes.float32, 256), n_s=1,
+      UOp.param(4, dtypes.float32, ROUTE_K * 128), n_s=1,
     )
     rep_route = analyze_kernel(s_route)
     self.assertIn("rsqrt", rep_route.sfpu_ops)

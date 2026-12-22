@@ -43,6 +43,9 @@ def exp2_fast(x:UOp) -> UOp:
   t = x + BIG
   return scale2(poly(x - (t - BIG), 0.0551703423, 0.242620587, 0.693261921, 0.999927521), t)
 def exp(x:UOp) -> UOp:
+  """Flush underflow to zero, including masked attention scores."""
+  return (x < -87.33).where(0.0, exp_fast(x))
+def exp_fast(x:UOp) -> UOp:
   """e^x, at least 1.2e-38 and at most 3.4e38: x is clamped to -87.33 and 88.72. Error 1.8e-7 for |x| < 10, 8.6e-7 at the ends. 218 cycles"""
   x = x.maximum(-87.33).minimum(88.72)
   t = x*LOG2E + BIG

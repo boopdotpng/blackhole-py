@@ -10,7 +10,6 @@
   <link rel="stylesheet" href="assets/cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/styles/default.min.css">
   <script src="assets/cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/highlight.min.js"></script>
   <script src="assets/cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/languages/python.min.js"></script>
-  <script src="assets/cdnjs.cloudflare.com/ajax/libs/highlight.js/11.10.0/languages/cpp.min.js"></script>
   <link rel="stylesheet" href="assets/unpkg.com/@highlightjs/cdn-assets@11.10.0/styles/tokyo-night-dark.min.css" />
   <style>
   * {
@@ -405,6 +404,48 @@
   tr.main-row.has-children.expanded > td:first-child::before {
     content: "▾ ";
   }
+  #kernel-search, select, input[type=number] {
+    color: inherit;
+    background: #1a1b26;
+    border: 1px solid #4a4b56;
+    border-radius: 4px;
+    padding: 7px;
+  }
+  #kernel-search { width: 100%; margin-bottom: 12px; }
+  .ctx-list { height: calc(100% - 46px); }
+  :focus-visible { outline: 1px solid #87caff; }
+  #profiler { flex-direction: column; }
+  #profiler > div { flex: none; }
+  #summary { margin-top: 24px; width: 100%; overflow-x: auto; }
+  #summary td, #summary th { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #summary tr > :first-child { text-align: left; position: sticky; left: 0; background: inherit; }
+  #summary tr { background: #1a1b26; }
+  #summary tr:hover { background: #2a2d3a; }
+  #summary tbody tr[data-ref], tr.has-children { cursor: pointer; }
+  h3 { margin: 16px 0 10px; font-size: 15px; font-weight: 500; }
+  .muted { color: #a0a6b8; font-size: 12px; margin: 6px 0; }
+  .map-bar { position: relative; height: 26px; margin: 10px 0; background: #252836; }
+  .map-bar span { height: 100%; position: absolute; min-width: 1px; border-right: 1px solid #08090e; }
+  .map-bar span:hover { outline: 1px solid white; z-index: 1; }
+  .slots, .cores { display: grid; gap: 2px; margin: 8px 0; }
+  .slots { grid-template-columns: repeat(16, minmax(26px,1fr)); }
+  .slots span, .cores span { padding: 5px 0; text-align: center; background: #242635; font: 12px monospace; }
+  .cores span { line-height: 1.5; border-radius: 3px; }
+  .cores small { display: block; color: #dce2fa; }
+  .cores span:hover { outline: 1px solid white; }
+  .lanes { min-width: 940px; }
+  .lane-head { position: sticky; top: 48px; z-index: 1; background: #20222e; display: grid; grid-template-columns: repeat(5,1fr); }
+  .lane-head b { text-align: center; padding: 10px 0; font-size: 13px; }
+  .lanes text { font: 12px monospace; }
+  .listing { font: 13px/1.65 monospace; background: #1a1b26; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .listing div { padding: 0 12px 0 58px; position: relative; }
+  .listing div::before { content: attr(data-line); position: absolute; left: 8px; color: #8189a6; }
+  .listing .add { background: #15352e; }
+  .listing .del { background: #43232e; }
+  .listing div:hover { box-shadow: inset 3px 0 #87caff; }
+  .tab-bar { align-items: center; }
+  .tab-bar h3 { margin: 0 8px 0 0; }
+  .info .args { overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
@@ -420,7 +461,10 @@
       </button>
     </div>
     <div id="progress-message"></div>
-    <div class="container ctx-list-parent"><div class="ctx-list"></div></div>
+    <div class="container ctx-list-parent">
+      <input type="search" id="kernel-search" placeholder="Filter kernels" aria-label="Filter kernels">
+      <div class="ctx-list"></div>
+    </div>
     <div class="view" id="profiler"></div>
     <div class="view" id="graph">
       <svg id="graph-svg" preserveAspectRatio="xMidYMid meet">

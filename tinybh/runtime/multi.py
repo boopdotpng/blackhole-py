@@ -1,7 +1,7 @@
-from tinybh.helpers import all_same, prod, LATE_ALLREDUCE, ALLREDUCE_CAST
+from tinybh.helpers import all_same, prod
 from tinybh.ir.ops import Ops, UOp, PatternMatcher, UPat, GroupOp, AxisType, graph_rewrite, broadcast_axes, sint_to_uop
 from tinybh.dtype import dtypes
-from tinybh.runtime.allreduce import handle_allreduce
+
 
 # ***** multi rewrite MSELECT/MSTACK *****
 
@@ -26,7 +26,7 @@ def lower_broadcast_copy(c:UOp, x:UOp):
   if (sx:=x.simplify()).device is None: return UOp(Ops.MSTACK, src=tuple(sx.copy_to_device(d) for d in c.device))
   return UOp(Ops.MSTACK, src=tuple(x.pad_to(x.max_shape).contiguous().copy_to_device(d) for d in c.device)).shrink_to(c.shape)
 
-replace_allreduce = PatternMatcher([
+multi_copy = PatternMatcher([
   # BROADCAST: explicitly expand broadcast copies and combine with MSTACK
   (UPat(Ops.COPY, name="c", src=(UPat(name="x"),), allow_any_len=True), lower_broadcast_copy),
   # a deviceless value is copied straight to its final device, never through another one
@@ -46,11 +46,6 @@ replace_allreduce = PatternMatcher([
   (UPat(Ops.MSELECT, src=(UPat(GroupOp.ALU, name="a"),), name="ms"), lambda a,ms:
    a.replace(src=tuple(s.mselect(ms.arg) if isinstance(s.device, tuple) else s for s in a.src))),
 ])
-
-_early_allreduce = PatternMatcher([
-  (UPat(Ops.ALLREDUCE, src=(UPat.var("buf"),), name="red"), handle_allreduce),
-])
-if not LATE_ALLREDUCE: replace_allreduce = _early_allreduce + replace_allreduce
 
 # ***** multi functions *****
 
@@ -92,19 +87,6 @@ def elementwise_multi(root:UOp):
       full = m if m.axis is None else copy_multi(m, m.device)
       srcs.append(full if axis in broadcast_axes(m.shape, root.shape) else full._shard(src_axis, sharding_rng))
   return UOp(root.op, src=tuple(srcs)).unshard(axis, sharding_rng)
-
-def reduce_multi(root:UOp, multi:UOp):
-  op, num_axes = root.arg
-  local = multi.src[0]._rop(op, tuple(range(num_axes)))
-  if any(ax < num_axes for ax in multi.arg):
-    assert all(ax < num_axes for ax in multi.arg), f"partial allreduce not supported for multi-axis sharding {multi.arg}"
-    # all sharded axes are reduced: full allreduce
-    if ALLREDUCE_CAST and multi.src[0].op is Ops.CAST and multi.src[0].src[0].dtype in (dtypes.bfloat16, dtypes.half):
-      orig_dtype = multi.src[0].src[0].dtype
-      return local.cast(orig_dtype).allreduce(op, multi.device).cast(local.dtype)
-    return local.allreduce(op, multi.device)
-  # no sharded axes reduced: piecewise, keep all remaining sharding
-  return local.unshard(tuple(ax - num_axes for ax in multi.arg), multi.src[1:])
 
 def reshape_multi(root:UOp, multi:UOp):
   if prod(multi.shape) != prod(new_shape:=root.marg): raise RuntimeError("reshape must maintain prod(shape)")
@@ -169,12 +151,7 @@ def copy_multi(multi:UOp, device:str | tuple[str, ...]):
       for idxs, p in pieces: groups.setdefault(idxs[:-1], []).append(p)
       pieces = [(key, UOp.cat(*grp, dim=ax)) for key, grp in groups.items()]
     return pieces[0][1]
-  # multi-device target: unshard all axes and allreduce
-  val = multi.src[0]
-  for ax, rng in multi.sharding:
-    bsz = val.shape[ax]
-    val = val.pad(tuple((0,0) if a != ax else (bsz*rng, bsz*int(rng.vmax) - bsz*rng) for a in range(len(val.shape))))
-  return val.allreduce(Ops.ADD, device)
+  raise NotImplementedError("resharding requires an explicit TT kernel")
 
 def store_after_multi(dest:UOp, src:UOp): return dest.after(dest.store(src.src[0])).unshard(src.arg, src.src[1:])
 
@@ -204,7 +181,6 @@ def rewrite_into_function(call:UOp):
 # NOTE: this is the same pattern as unrolled ranges
 multi_pm = PatternMatcher([
   (UPat(GroupOp.ALU | {Ops.STACK}, name="root", custom_early_reject=set([Ops.UNSHARD])), elementwise_multi),
-  (UPat(Ops.REDUCE, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root"), reduce_multi),
   (UPat(Ops.RESHAPE, src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), reshape_multi),
   (UPat((Ops.EXPAND, Ops.PERMUTE), src=(UPat(Ops.UNSHARD, name="multi"), UPat()), name="root"), passthrough_multi),
   (UPat(Ops.PAD, src=(UPat(Ops.UNSHARD, name="multi"), UPat(), UPat()), name="root"), pad_multi),
@@ -213,9 +189,6 @@ multi_pm = PatternMatcher([
   (UPat(Ops.AFTER, src=(UPat(Ops.UNSHARD), UPat(Ops.STORE, src=(UPat(Ops.UNSHARD, name="dest"), UPat(Ops.UNSHARD, name="src"))))), store_after_multi),
   # a COPY of a sharded value copies every shard to the target device
   (UPat(Ops.COPY, src=(UPat(Ops.UNSHARD, name="multi"),), allow_any_len=True, name="copy"), lambda multi,copy: copy_multi(multi, copy.arg)),
-  (UPat(Ops.ALLREDUCE, src=(UPat(Ops.UNSHARD, name="multi"),), name="red"),
-    lambda multi,red: multi.src[0].allreduce(*red.arg).unshard(multi.arg, multi.src[1:])),
-
   # rewrite value-producing calls explicitly for UNSHARD
   # NOTE: lambda for late binding, rewrite_into_function references multi_pm
   (UPat(Ops.CALL, name="call"), lambda call: rewrite_into_function(call)),
@@ -228,4 +201,4 @@ multi_pm = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat.var("dest"), UPat(Ops.UNSHARD, name="multi"))), store_value_multi),
   # STORE into a sharded dest (e.g. the fragment init): every shard stores into its own shard
   (UPat(Ops.STORE, src=(UPat(Ops.UNSHARD, name="multi"), ), name="root", allow_any_len=True), store_dest_multi),
-])+replace_allreduce
+])+multi_copy

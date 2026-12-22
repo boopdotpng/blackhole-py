@@ -2,8 +2,8 @@
 import math
 from collections import defaultdict
 from tinybh.ir.ops import Ops, PatternMatcher, UPat, UOp, GroupOp, BottomUpGate, exec_alu, promo_dtype, identity_element
-from tinybh.dtype import PyConst, ConstFloat, dtypes, can_lossless_cast, Invalid, bitcast, truncate
-from tinybh.helpers import partition, all_same, prod, flatten, IMAGE, dedup, ceildiv
+from tinybh.dtype import DType, PyConst, ConstFloat, dtypes, can_lossless_cast, Invalid, bitcast, truncate
+from tinybh.helpers import partition, all_same, prod, flatten, dedup, ceildiv
 from tinybh.ir.divandmod import div_and_mod_symbolic
 from tinybh.ir.movement import mop_cleanup
 from tinybh.ir.weak import pm_uncast_const
@@ -136,7 +136,25 @@ def fold_const_where(gate:UOp, c0:UOp, c1:UOp, w:UOp) -> UOp:
   ret = c0 if gate.val else c1
   return ret.ccast(w.dtype) if ret.op is Ops.CONST and ret.dtype in dtypes.weaks and w.dtype not in dtypes.weaks else ret
 
+def cancel_terms(x:UOp) -> UOp|None:
+  # Slice lengths often subtract two offsets with the same non-affine origin.
+  # Treat min, max and selects as indivisible terms, even when nested.
+  # Propagate coefficients once per distinct subexpression, even for shared DAGs.
+  def additive(u:UOp):
+    return u.op in (Ops.ADD, Ops.SUB, Ops.NEG) or (u.op is Ops.MUL and u.src[1].op is Ops.CONST and u.src[1].arg == -1)
+  terms = {x:1}
+  for u in reversed(x.toposort(gate=additive)):
+    k = terms.pop(u)
+    a = u.src[0]
+    terms[a] = terms.get(a, 0) + (k if u.op in (Ops.ADD, Ops.SUB) else -k)
+    if u.op in (Ops.ADD, Ops.SUB):
+      b = u.src[1]
+      terms[b] = terms.get(b, 0) + (k if u.op is Ops.ADD else -k)
+  if 0 in terms.values(): return sum((u*k for u,k in terms.items() if k), x.const_like(0))
+  return None
+
 sym_simple = pm_data_invalid + PatternMatcher([
+  (UPat((Ops.ADD, Ops.SUB), dtype=(dtypes.weakint, dtypes.int32), name="x"), cancel_terms),
   # ** self folding **
   (UPat({Ops.ADD, Ops.XOR, Ops.OR}, src=[UPat.var("x"), UPat.const(0)]), lambda x: x),  # x+0 / x^0 / x|0 -> x
   (UPat({Ops.SHL, Ops.SHR}, src=(UPat.var("x"), UPat.const(0))), lambda x: x),          # x<<0 / x>>0 -> x
@@ -176,10 +194,9 @@ sym_simple = pm_data_invalid + PatternMatcher([
   (UPat(Ops.CAST, dtypes.all, name="root", src=(UPat(Ops.CAST, dtypes.all, src=(UPat(Ops.CONST, name="c"),)),)),
    lambda root,c: root.const_like(c.val)),
   # one rule per spelling: bare has no width, a pair evaluates at its stated width, mixed commits to the promotion
-  # NOTE: THREEFRY(const,const) folds via its decomposition
-  (UPat(GroupOp.ALU-{Ops.THREEFRY}, src=bare_const, name="a"), fold_const_alu),
-  (UPat(GroupOp.ALU-{Ops.THREEFRY}, src=casted_const, name="a"), fold_const_alu),
-  (UPat(GroupOp.Binary-{Ops.THREEFRY}, src=[casted_const, bare_const], name="a"), lambda a:
+  (UPat(GroupOp.ALU, src=bare_const, name="a"), fold_const_alu),
+  (UPat(GroupOp.ALU, src=casted_const, name="a"), fold_const_alu),
+  (UPat(GroupOp.Binary, src=[casted_const, bare_const], name="a"), lambda a:
    a.replace(src=tuple(s.ccast(dt) if s.dtype in dtypes.weaks else s for s in a.src))
    if (dt:=promo_dtype(a.src)) not in dtypes.weaks else None),
   # ** two stage ALU folding **
@@ -467,8 +484,6 @@ pm_move_where_on_load = PatternMatcher([
 def gated_given_valid(cond:UOp, x:UOp, i:UOp) -> UOp|None:
   # pure index math only: a LOAD in x executes even where cond is false, so its INDEX valid must survive the assumption
   if x.dtype is not dtypes.weakint or x.op_in_backward_slice_with_self(Ops.INDEX): return None
-  # Skip if x contains DIV/MOD AND IMAGE mode is enabled -> image index e.g. openpilot
-  if IMAGE.value > 0 and x.op_in_backward_slice_with_self(Ops.TRUNCDIV, Ops.TRUNCMOD, Ops.DIV, Ops.MOD): return None
   return cond.where(uop_given_valid(cond, x, try_simplex=False), i)
 
 pm_simplify_valid = PatternMatcher([

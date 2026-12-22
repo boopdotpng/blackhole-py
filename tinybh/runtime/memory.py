@@ -1,7 +1,7 @@
 from collections import defaultdict
-from tinybh.helpers import NO_MEMORY_PLANNER, DEBUG, round_up, to_tuple
+from tinybh.helpers import NO_MEMORY_PLANNER, DEBUG, round_up
 from tinybh.ir.ops import UOp, Ops, GroupOp
-from tinybh.dtype import dtypes
+from tinybh.dtype import AddrSpace, dtypes
 from tinybh.runtime.sys.memory import TLSFAllocator
 
 def _collect_bufs(u:UOp) -> list[UOp]:
@@ -11,10 +11,9 @@ def _collect_bufs(u:UOp) -> list[UOp]:
 
 # only unbound storage is planned, anything else is held by someone outside the linear
 def _can_plan(b:UOp) -> bool:
-  # CL and WEBGPU do not support views, see explanation in contiguous_view_offset
-  return b.op is Ops.ALLOC and b.device is not None and all(not d.startswith(("DISK", "NVME", "CL", "WEBGPU")) for d in to_tuple(b.device))
+  return b.op is Ops.ALLOC and b.device is not None
 
-LaneKey = tuple[str, int]
+LaneKey = tuple[str, AddrSpace, int]
 
 def memory_plan_rewrite(linear:UOp) -> UOp:
   if NO_MEMORY_PLANNER: return linear
@@ -31,8 +30,8 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
     if si.src[0].op is Ops.STORE: copy_bufs.update(si_bufs)
   if not first_appearance: return linear
 
-  # separate copy and compute buffers into different lanes to avoid introducing dependencies (copy->compute->copy)
-  def _key(b:UOp): return (b.device, 1 if b in copy_bufs else 0)
+  # separate copy and compute buffers (and DRAM vs L1) into different lanes to avoid introducing dependencies
+  def _key(b:UOp): return (b.device, b.addrspace, 1 if b in copy_bufs else 0)
   buf_hold = {b: last_appearance[b] - first_appearance[b] + 1 for b in first_appearance if b in copy_bufs}
 
   # suballocation: build sorted open/close events, then alloc/free in order
@@ -51,7 +50,7 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
   arena_sizes = {key: round_up(peak, block_size) for key, (peak, _) in peaks.items()}
 
   # build replace_map: each buffer becomes a SHRINK/BITCAST into a shared per-device-lane arena
-  arenas = {key: UOp.alloc((sz,), dtypes.int8, device=key[0]) for key, sz in arena_sizes.items()}
+  arenas = {key: UOp.alloc((sz,), dtypes.int8, device=key[0], addrspace=key[1]) for key, sz in arena_sizes.items()}
   replace_map = {buf_uop:arenas[_key(buf_uop)][offset:offset+buf_uop.nbytes()].bitcast(buf_uop.dtype) for buf_uop, offset in offsets.items()}
 
   if DEBUG >= 1 and (omem:=sum(nbytes.values()) / 1e6) != (nmem:=sum(arena_sizes.values()) / 1e6):

@@ -1,18 +1,18 @@
 """Slim buffer-backed Tensor wrapper for Blackhole kernels, TinyJit, and multi-device sharding."""
 from __future__ import annotations
-import pathlib, sys, weakref
+import contextlib, pathlib, sys, weakref
 from dataclasses import dataclass, field, replace
 from typing import Callable, TYPE_CHECKING, cast
 if TYPE_CHECKING: import numpy
 from tinybh.dtype import AddrSpace, ConstType, DType, DTypeLike, PyConst, dtypes, least_upper_dtype, to_dtype, fp8_to_float, _from_np_dtype, _to_np_dtype
-from tinybh.helpers import CAPTURING, Context, VALIDATE_WITH_CPU, all_int, canonicalize_device, canonicalize_device_name
-from tinybh.helpers import disable_gc, getenv, is_disk_device, is_numpy_ndarray, prod
+from tinybh.helpers import CAPTURING, all_int, canonicalize_device, canonicalize_device_name
+from tinybh.helpers import disable_gc, getenv, is_numpy_ndarray, prod
 from tinybh.ir.ops import AxisType, ConstLike, GroupOp, KernelInfo, Ops, PatternMatcher, UOp, UPat, graph_rewrite, pm_drop_after
 from tinybh.mixin import Mixin
-from tinybh.runtime.schedule import contiguous_mops_to_view, create_linear
-from tinybh.runtime.compile import compile_linear, get_targets
+from tinybh.runtime.schedule import create_linear
+from tinybh.runtime.compile import compile_linear
 from tinybh.runtime.device import Buffer
-from tinybh.runtime.realize import capturing, link_linear, run_linear
+from tinybh.runtime.realize import capturing, Executable, link_linear, run_linear
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value, ALLOCs get canonical slots ****
 
@@ -23,7 +23,7 @@ class ExportCtx:
   calls: dict[tuple[UOp, int], UOp] = field(default_factory=dict)
 
 def to_extern(ctx:ExportCtx, x:UOp) -> UOp|None:
-  if not (x.is_bound_var or (x.op is Ops.BUFFER and x.addrspace is AddrSpace.GLOBAL)): return None
+  if not (x.is_bound_var or (x.op is Ops.BUFFER and x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL))): return None
   return ctx.externs.setdefault(x, x.as_extern(len(ctx.externs)))
 
 def canonicalize_alloc(ctx:ExportCtx, b:UOp) -> UOp|None:
@@ -41,7 +41,7 @@ pm_export: PatternMatcher = PatternMatcher([
   (UPat((Ops.BUFFER, Ops.PARAM), name="x"), to_extern),
   (UPat(Ops.ALLOC, name="b"), canonicalize_alloc),
   (UPat(Ops.CALL, name="c"), export_call),
-  (UPat((Ops.DETACH, Ops.CONTIGUOUS_BACKWARD), name="x"), lambda x: x.src[0]),
+  (UPat(Ops.DETACH, name="x"), lambda x: x.src[0]),
 ])
 
 # *** all in-scope Tensors ***
@@ -59,9 +59,41 @@ def _tensor_holds(u:UOp) -> bool: return any((t:=tref()) is not None and t.uop i
 def _fromnp(x:'numpy.ndarray', dtype:DType|None=None) -> UOp: # dtype: what the bytes are, for one numpy doesn't have
   x = x.astype(x.dtype.newbyteorder("="), copy=False)
   if dtype is not None and dtype.itemsize != x.dtype.itemsize: raise ValueError(f"the elements of a {x.dtype} array aren't {dtype}")
-  ret = UOp.new_buffer("NPY", x.size, dtype or _from_np_dtype(x.dtype))
+  ret = UOp.new_buffer("HOST", x.size, dtype or _from_np_dtype(x.dtype))
   ret.buffer.allocate(x)
   return ret.reshape(x.shape)
+
+# A JIT step already specifies launch order. Keep a flat list until a host
+# observation or the end of the step. Raw DAGs and transfers still use export().
+_launches:list[list[UOp]] = []
+
+@contextlib.contextmanager
+def launch_batch():
+  if _launches:
+    yield
+    return
+  _launches.append([])
+  try:
+    yield
+    flush_launches()
+  finally: _launches.pop()
+
+def flush_launches():
+  if not _launches or not _launches[-1]: return
+  from tinybh.runtime.memory import memory_plan_rewrite
+  linear, _launches[-1] = UOp(Ops.LINEAR, src=tuple(_launches[-1])), []
+  # Only unallocated temporaries with no surviving views may share an arena.
+  live = {t.uop.storage_base for ref in list(all_tensors) if (t:=ref()) is not None}
+  storage = [u for u in linear.toposort() if u.op is Ops.BUFFER or u.is_bound_var]
+  if not capturing:
+    scratch = {u:UOp.alloc((u.max_numel(),), u.dtype, device=u.device, addrspace=u.addrspace)
+               for u in storage if u.op is Ops.BUFFER and u not in live and not u.buffer.is_allocated()}
+    linear = memory_plan_rewrite(linear.substitute(scratch, walk=True))
+    storage = [u for u in storage if u not in scratch]
+  externs = {u.as_extern(i):u for i,u in enumerate(storage)}
+  linear = linear.substitute({u:e for e,u in externs.items()}, walk=True)
+  if capturing: capturing[0].add_linear(linear, externs)
+  else: Tensor.run(Tensor.compile(linear), tuple(storage))
 
 class Tensor(Mixin):
   __slots__ = "uop",
@@ -70,6 +102,9 @@ class Tensor(Mixin):
                device:str|tuple|list|None=None, dtype:DTypeLike|None=None):
     if device is None and isinstance(data, UOp): device = data.device
     _dtype:DType|None = to_dtype(dtype) if dtype is not None else None
+    if _dtype is dtypes.bfloat16 and (is_numpy_ndarray(data) or isinstance(data, (list, tuple))):
+      from tinybh.io import to_bf16
+      data = _fromnp(to_bf16(data), _dtype)
     if data is None: data = UOp.const(0.0, _dtype)
     elif isinstance(data, ConstType): data = UOp.const(data, _dtype)
     elif is_numpy_ndarray(data) and data.shape == (): data = UOp.const(data.item(), _dtype or _from_np_dtype(data.dtype))
@@ -90,6 +125,19 @@ class Tensor(Mixin):
     ret.uop = new_uop
     all_tensors[weakref.ref(ret, all_tensors.pop)] = None
     return ret
+
+  def cast(self, dtype:DTypeLike) -> Tensor:
+    dt = to_dtype(dtype)
+    if dt is not self.dtype and dtypes.bfloat16 in (self.dtype, dt) and self.device == "HOST":
+      return Tensor(self.numpy(), device="HOST", dtype=dt)
+    if {self.dtype, dt} == {dtypes.float32, dtypes.bfloat16} and isinstance(self.device, str) and not self.is_l1:
+      from tinybh.dsl import cast_tiles, empty_like
+      # Leave symbolic arithmetic and unbound Tensor specs as CAST nodes.
+      if self.uop.base.op in (Ops.BUFFER, Ops.COPY, Ops.AFTER) and self.numel() and self.numel() % 16 == 0:
+        out = empty_like(self, dtype=dt)
+        cast_tiles(self, out)
+        return out
+    return super().cast(dt)
 
   def alu(self, op:Ops, *src:Tensor) -> Tensor: return self._apply_uop(self.uop.alu(op, *(t.uop for t in src)))
   def _mop(self, op:Ops, arg) -> Tensor: return self._apply_uop(self.uop._mop(op, arg))
@@ -122,21 +170,21 @@ class Tensor(Mixin):
       raise RuntimeError("cannot realize a weak dtype; cast to a concrete dtype first")
     bases = {x.base for x in sink.src}
     for x in list(bases):
-      while x.op in {Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD}: x = x.src[0].base
+      while x.op in {Ops.STAGE, Ops.DETACH}: x = x.src[0].base
       if (b:=x.storage_base).op is Ops.ALLOC: bases.add(b)
 
     tensor_map:dict[UOp, UOp] = {}
     for x in sink.toposort():
       u = x.replace(src=tuple(tensor_map.get(s, s) for s in x.src))
-      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype)
+      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype, addrspace=x.addrspace)
       elif x in bases and u.needs_storage():
         src, contiguous = u, False
-        while src.op in {Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD}:
+        while src.op in {Ops.STAGE, Ops.DETACH}:
           contiguous |= src.op is Ops.STAGE
           src = src.src[0]
-        if src.is_virtual or src.on_disk() or 0 in src.shape or src.has_buffer_identity(after_ok=True): u = src
+        if src.is_virtual or 0 in src.shape or src.has_buffer_identity(after_ok=True): u = src
         elif src.op is Ops.AFTER and (src.src[1].op is Ops.STORE or (not contiguous and src.storage_base.has_buffer_identity())): u = src
-        elif contiguous and (view := contiguous_mops_to_view(None, u, src)) is not None: u = view
+        elif contiguous and src.storage_base.op in (Ops.BUFFER, Ops.MSELECT) and src.contiguous_view() is not None: u = src
         else:
           buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
           if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
@@ -162,19 +210,20 @@ class Tensor(Mixin):
 
   @staticmethod
   def compile(fn:UOp) -> UOp:
-    get_targets(fn)
-    with Context(ALLOW_DEVICE_USAGE=0): return compile_linear(fn, validate=VALIDATE_WITH_CPU, cache=True)
+    return compile_linear(fn, cache=True)
   @staticmethod
-  def link(linear:UOp, externs:tuple[UOp, ...]) -> UOp: return link_linear(linear, list(externs))
+  def link(linear:UOp, externs:tuple[UOp, ...]) -> Executable: return link_linear(linear, list(externs))
   @staticmethod
   def run(linear:UOp, externs:tuple[UOp, ...], do_update_stats=True) -> None:
     run_linear(Tensor.link(linear, externs), input_uops=externs, update_stats=do_update_stats)
 
   @disable_gc()
   def realize(self, *lst:Tensor, do_update_stats=True) -> Tensor:
+    flush_launches()
     to_realize = [x for x in (self,)+lst if x.uop.base.needs_storage()]
     if len(to_realize):
       fn, externs = Tensor.export(*to_realize)
+      if not fn.src: return self
       if capturing and CAPTURING: capturing[0].add_export(fn, externs)
       else: Tensor.run(Tensor.compile(fn), externs, do_update_stats=do_update_stats)
     return self
@@ -214,7 +263,18 @@ class Tensor(Mixin):
       raise JitError("cannot access tensor data during JIT capture, the value will be baked in")
     x = self.contiguous()
     if (b:=self.uop.base).op is Ops.AFTER and b.src[-1].op is Ops.CALL and b.src[-1].has_unbound_outputs: x = self.clone()
-    if self.uop.device is None or isinstance(self.device, tuple): x = x.clone("CPU")
+    if self.uop.device is None:
+      value = self.uop.simplify()
+      if value.op is not Ops.CONST: raise ValueError("only a constant has host data without storage")
+      return UOp._frompy([value.val], value.dtype).buffer
+    if isinstance(self.device, tuple):
+      u = self.realize().uop
+      if u.axis is None: return u.unsharded_base.mselect(0).buffer.ensure_allocated()
+      # Gather contiguous lane buffers into their slices along the sharded dimension.
+      import numpy as np
+      data = np.concatenate([np.frombuffer(b.as_memoryview(), np.uint8).reshape(*u.shard_shape, u.dtype.itemsize)
+                             for b in u.buffer.bufs], axis=u.axis)
+      return Buffer("HOST", data.nbytes, opaque=data)
     return cast(Buffer, x.realize().uop.buffer).ensure_allocated()
 
   def _data(self) -> memoryview: return self._buffer().as_memoryview()
@@ -231,7 +291,7 @@ class Tensor(Mixin):
     assert all_int(self.shape), f"no data if shape is symbolic, {self.shape=}"
     import numpy as np
     if 0 in self.shape: return np.empty(self.shape, dtype=_to_np_dtype(self.dtype) or np.float32)
-    # numpy has neither, they come back as float32. The host converts: a card has no kernel for a cast
+    # NumPy has neither BF16 nor FP8. Decode their storage as float32.
     if self.dtype is dtypes.bfloat16:
       from tinybh.io import from_bf16
       return from_bf16(np.frombuffer(self._data(), np.uint16)).reshape(self.shape)
@@ -254,9 +314,6 @@ class Tensor(Mixin):
   def to(self, device:str|tuple[str, ...]|None, force:bool=False) -> Tensor:
     if self.uop.device is None and not force: return self
     if (device:=canonicalize_device(device)) == self.device: return self
-    if isinstance(device, str) and is_disk_device(device):
-      dst = self.uop.empty_like(device=device)
-      return Tensor(dst.after(dst.store(self.uop.cast(dst.dtype))))
     return Tensor(self.uop.clone(device) if self.uop.on_creation_device() else self.uop.copy_to_device(device))
 
   def to_(self, device:str|tuple[str, ...]|None) -> Tensor: return self.replace(self.to(device))
@@ -282,3 +339,69 @@ class Tensor(Mixin):
     assert isinstance(r.device, str)
     cast(Buffer, r.realize().uop.buffer).allocate(external_ptr=ptr)
     return r
+
+  @property
+  def is_l1(self) -> bool: return self.uop.addrspace is AddrSpace.LOCAL
+
+  @staticmethod
+  def l1(*shape:int|tuple[int, ...], dtype:DTypeLike|None=None, device:str|None=None) -> Tensor:
+    """Allocate a persistent per-core L1-resident Tensor (same L1 address on every worker core, persists across kernel launches)."""
+    from tinybh.helpers import argfix
+    s = argfix(*shape)
+    dt = to_dtype(dtype) if dtype is not None else dtypes.float32
+    dev = canonicalize_device(device)
+    assert isinstance(dev, str) and dev != "HOST", f"L1 tensor requires a TT device, got {dev}"
+    buf = UOp.new_buffer(dev, prod(s), dt, addrspace=AddrSpace.LOCAL)
+    return Tensor(buf.reshape(s))
+
+  def _l1_dev_buf(self) -> tuple:
+    from tinybh.runtime.device import Device
+    assert self.is_l1, "expected an L1-resident Tensor (created with Tensor.l1 / l1_tensor)"
+    self.realize()
+    assert isinstance(self.device, str)
+    dev = Device[self.device]
+    dev.synchronize()
+    buf = cast(Buffer, self.uop.buffer).ensure_allocated()
+    return dev, buf
+
+  def read_core(self, core:int=0) -> 'numpy.ndarray':
+    """Read this L1-resident Tensor from worker `core`'s SRAM into a NumPy array."""
+    import numpy as np
+    dev, buf = self._l1_dev_buf()
+    raw = bytes(dev.iface.at(dev.iface.workers[core], buf._buf)[:buf.nbytes])
+    if self.dtype is dtypes.bfloat16:
+      from tinybh.io import from_bf16
+      return from_bf16(np.frombuffer(raw, np.uint16)).reshape(self.shape)
+    if self.dtype in dtypes.fp8s:
+      return np.array([fp8_to_float(i, self.dtype) for i in range(256)], np.float32)[np.frombuffer(raw, np.uint8)].reshape(self.shape)
+    np_dtype = _to_np_dtype(self.dtype)
+    assert np_dtype is not None, f"no np dtype for {self.dtype}"
+    return np.frombuffer(raw, dtype=np_dtype).reshape(self.shape).copy()
+
+  def _to_l1_bytes(self, data:'numpy.ndarray') -> bytes:
+    import numpy as np
+    arr = np.ascontiguousarray(data)
+    if self.dtype is dtypes.bfloat16:
+      from tinybh.io import to_bf16
+      raw = (arr if arr.dtype == np.uint16 else to_bf16(arr)).tobytes()
+    else:
+      np_dtype = _to_np_dtype(self.dtype)
+      assert np_dtype is not None, f"no np dtype for {self.dtype}"
+      raw = arr.astype(np_dtype, copy=False).tobytes()
+    if len(raw) != int(self.numel()) * self.dtype.itemsize:
+      raise ValueError(f"L1 write size mismatch: got {len(raw)} bytes, expected {int(self.numel()) * self.dtype.itemsize}")
+    return raw
+
+  def write_core(self, core:int, data:'numpy.ndarray') -> Tensor:
+    """Write a NumPy array directly into worker `core`'s SRAM for this L1-resident Tensor."""
+    dev, buf = self._l1_dev_buf()
+    raw = self._to_l1_bytes(data)
+    dev.iface.at(dev.iface.workers[core], buf._buf)[:len(raw)] = raw
+    return self
+
+  def fill_l1(self, data:'numpy.ndarray') -> Tensor:
+    """Broadcast a NumPy array directly into every worker core's SRAM for this L1-resident Tensor."""
+    dev, buf = self._l1_dev_buf()
+    raw = self._to_l1_bytes(data)
+    for w in dev.iface.bcast: w.mv[buf._buf:buf._buf+len(raw)] = raw
+    return self

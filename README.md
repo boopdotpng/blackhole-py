@@ -1,6 +1,6 @@
 # tinybh
 
-Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`), RISC-V firmware, HCQ2 runtime + `TinyJit`, VIZ/PMC profiler, and Lean 4 precision verifier.
+Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`), RISC-V firmware, Python command queues + `TinyJit`, VIZ/PMC profiler, and Lean 4 precision verifier.
 
 ## Layout
 
@@ -8,8 +8,8 @@ Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`)
   - `tinybh/dsl.py` — `@tinybh.kernel`: kernels as plain Python, traced to one UOp a statement, in the order written
   - `tinybh/ir/` — UOp IR, `UPat` pattern matcher, symbolic simplifier, text UIR
   - `tinybh/hw/` — Blackhole Tensix ISA, config registers, firmware ABI/loader, disassembler, PMC
-  - `tinybh/compiler/` — 2-layer Blackhole compiler (`lower`, `tensix`, `lregs`, `dstrows`, `math`), `rv32`, `linearizer`, `regalloc`
-  - `tinybh/runtime/` — Blackhole KMD/PCIe device (`tt.py`), HCQ2 command queues, `realize`, multi-device, host submitter (`cpu.py`, `sys/`)
+  - `tinybh/compiler/` — tile lowering (`tile`), placement (`place`), synchronization (`sync`), five RISC streams (`lower`), Tensix and RV32 code generation
+  - `tinybh/runtime/` — Blackhole KMD/PCIe device (`tt.py`), compute and DMA queues, staged transfers, TT-link, and replay
   - `tinybh/jit.py`, `tinybh/tensor.py` — `TinyJit` & slim buffer-backed `Tensor`
   - `tinybh/io.py` — mmapped safetensors, BF16/BFP4/BFP8 packing (numpy only)
   - `tinybh/viz/` — kernel rewrites, timeline and counters, as a web page and CLI ([README](tinybh/viz/README.md))
@@ -22,36 +22,55 @@ Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`)
 
 ```bash
 make                 # build RISC-V firmware -> fw/build/*.bin
-DEV=CPU python3 -m unittest discover -s tests -v
-python3 -m unittest discover -s tests -v        # on the card
+python3 -m unittest discover -s tests -v  # card tests skip when no card is visible
 lake -d lean build
-python3 examples/inkling.py --golden
+python3 -m examples.train_mnist --check
+python3 -m examples.train_llama3 --check
+python3 -m examples.inkling --golden
 python3 examples/inkling.py --prompt "The capital of France is"
 ```
 
-The card is used if there is one, `DEV=:1+TT` is the second and `DEV=CPU` none. Its workers and DRAM banks are read from the card: `tinybh.grid()`.
+Tensors default to `TT` (the first visible card). Use `device="TT:1"` for the second or `TT_DEVICES=1,0` to reorder the visible cards.
+Creating a tensor or building its graph does not allocate card memory. Realizing a transfer or kernel opens the card.
+`tinybh.grid()` queries the default card when present and otherwise uses the full Blackhole grid.
+Set `TT_GRID=12,8` or use `Context(TT_GRID="12,8")` to compile offline for 12 columns and 8 DRAM banks.
 Kernels run on all workers unless you say otherwise.
 
 ```python
 import numpy as np
-from tinybh import Tensor, cores, dst, dtypes, kernel, l1, loop, mvmul, tiles, when
+from tinybh import Tensor, dst, dtypes, empty_like, grid_jobs, kernel
 
-@kernel
-def matvec(y, W, x, row, *, n, k):               # Tensors and numbers, then what the kernel is specialized for
-  c, X = cores(n), l1(tiles(x, k, rows=1, dtype=dtypes.bf16))
-  d = dst(4, rows=1)
-  d[:] = 0                                       # a store: to Dst, L1 or DRAM, by what is on the left
-  for i in loop(k): d += mvmul(l1(tiles(W, -1, n, k, 4, dtype=dtypes.bf16)[row, c, i], depth=4), X[i])
-  with when(c.eq(0)): d += 1.0                   # arithmetic on tiles of Dst is the SFPU's
-  tiles(y, n, 4, rows=1)[c] = l1(d)
+@kernel(out=empty_like)
+def square(x, y):
+  for i in grid_jobs(x.shape[0]):
+    a = dst(x[i], dtype=dtypes.float32)
+    a *= a
+    y[i] = a
 
-matvec(y, W, x, 3, n=8, k=16)                    # y is updated in place, lazily
-print(y.numpy())
+x = Tensor(np.arange(1024, dtype=np.float32).reshape(4, 16, 16), dtype=dtypes.bfloat16)
+print(square(x).numpy())
 ```
 
-`row` is passed to the card with each launch, so every row is the same program. Each value of `n` and `k` is another. A Tensor can be a slice,
-`W[4:8]`. What the compiler refuses names the buffer and the line. The top of [dsl.py](tinybh/dsl.py) has all of the syntax,
-[inkling.py](examples/inkling.py) a whole model in it, and `tinybh.compiler` the same ops without the tracing.
+An output factory receives the input tensors and specialization keywords. It returns a tensor or tuple of tensors.
+Use `l1_like` for per-worker results. The kernel gets these outputs after the inputs. Pass `out=existing` at the call site to reuse storage.
+Omit the decorator's `out=` for in-place updates.
+Tile axes, dtype and device travel with the tensor. `dst(DRAM)` and stores back to DRAM stage through L1 at depth two in loops.
+Use explicit `l1(..., depth=...)` to control storage or prefetch earlier.
+NumPy inputs converted to BF16 use round-to-nearest-even. A tiled FP32 tensor on TT can use `.cast(dtypes.bfloat16)`,
+which uses the hardware packer and rounds halfway cases up in magnitude.
+
+`grid_jobs(n, blk=k)` distributes *n* blocks and yields their starting offsets in elements.
+Use `row_balanced=True` for row multicast so each worker in a row takes the same number of trips.
+For fixed-size groups of workers, `all_reduce(x)` sums tiled L1 values in place, `bcast(x)` copies core zero's
+value to the others, and `all_gather(x)` returns an L1 tensor with a leading source-core axis.
+
+`@TinyJit` captures launches in Python order per model instance. Use `with launch_batch():` for one-shot execution
+with the same memory planning. Keep weight and cache tensors on the model. Local temporaries can share DRAM and L1
+after their last use. Outside a batch, `realize()` or reading a result runs the lazy graph.
+
+See [MNIST](examples/train_mnist.py) for per-core convolution and collectives, [Llama](examples/train_llama3.py)
+for strided multicast and two-card training, and [Inkling](examples/inkling.py) for fused decode kernels.
+The DSL emits ordered `LINEAR` UOps. Raw graph kernels still use the DAG linearizer and `kernel_5risc` accepts explicit streams.
 
 `DEBUG=2` prints every launch, `PMC=1` counts what the hardware did, `VIZ=1` shows how each kernel was compiled. See [VIZ](tinybh/viz/README.md).
 
@@ -66,6 +85,8 @@ make
 TT_LINK=11 python3 -m unittest tests.test_link -v
 TT_LINK=11 python3 -m examples.bench_link
 TT_LINK=11 python3 -m examples.bench_exchange
+TT_LINK=11 python3 -m examples.train_llama3 --check-ddp
+TT_LINK=11 python3 -m examples.train_llama3 --ddp --bs 16 --seq 512 --steps 5
 ```
 
 Use ordinary tensor copies, including inside `TinyJit`. For example, given a realized tensor `x` on `TT`,
@@ -107,7 +128,7 @@ sum_pair(x, y)
 y.realize()
 ```
 
-HCQ launches both lanes of a sharded call together. For separate calls, realize both outputs
+The runtime launches both lanes of a sharded call together. For separate calls, realize both outputs
 together with `a.realize(b)`. Use the same fixed worker count, bytes per worker and number of
 exchanges on both cards. Each kernel uses one exchange size, contiguous 64-byte aligned L1
 views in multiples of 64 bytes, and fixed loop counts. Every worker must participate.

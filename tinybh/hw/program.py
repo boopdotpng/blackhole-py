@@ -53,6 +53,7 @@ class Image:
   """One kernel's program binary linker (position-independent code, rodata, and 64B header)."""
   def __init__(self):
     self.active = self.flags = 0
+    self.l1_end = DATA_BASE
     self.exchange:tuple[int, int] = (0, 0)
     self.low, self.high = LINK_BASE + PROG_HDR_BYTES, L1_END
     self.segments: list[tuple[int, bytes]] = []
@@ -81,6 +82,7 @@ class Image:
     if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
     out = bytearray(struct.pack("<8I", *(e - LINK_BASE for e in entries), round_up(ctrl, 16), self.active, self.flags).ljust(PROG_HDR_BYTES, b"\0"))
     if self.flags & PROG_EXCHANGE: struct.pack_into("<II", out, 32, *self.exchange)
+    struct.pack_into("<I", out, 40, self.l1_end)
     for addr, data in self.segments:
       off = addr - LINK_BASE
       out += bytes(off - len(out))

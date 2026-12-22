@@ -130,11 +130,14 @@ NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU
 # ***** the grid *****
 
 def grid() -> Grid:
-  """The default device's columns, workers and DRAM banks, as harvesting left them. All of the chip if that isn't a card, to compile without one"""
+  """Use TT_GRID=cols,banks for offline compilation, otherwise query the default card when present."""
+  from tinybh.helpers import TT_GRID
   from tinybh.runtime.device import Device
-  if not Device.DEFAULT.startswith("TT"): return Grid()
-  t = Device.target_for(Device.DEFAULT)
-  return Grid(t.get("cols", Grid.cols), t.get("banks", Grid.banks))
+  if TT_GRID:
+    cols, banks = map(int, TT_GRID.value.split(","))
+    if not (1 <= cols <= Grid.cols and 1 <= banks <= Grid.banks): raise ValueError(f"invalid TT_GRID={TT_GRID.value}")
+    return Grid(cols, banks)
+  return Device.default.iface.grid if Device.available() else Grid()
 def core_id(n:int|None=None) -> UOp: return UOp.special(grid().workers if n is None else n, "core_id").cast(dtypes.int)
 def core_x(n:int|None=None) -> UOp: return UOp.special(grid().cols if n is None else n, "core_x").cast(dtypes.int)
 def core_y(n:int=GRID_ROWS) -> UOp: return UOp.special(n, "core_y").cast(dtypes.int)
@@ -201,10 +204,11 @@ def l1(*n:int, dtype:DType, depth:int=1, rows:int=16, at:int|None=None) -> UOp:
   """at: a fixed address. Buffers there may overlap, which waits for the earlier one and keeps its bytes: a second view of them.
   A bfp8 or bfp4 tile of `rows` rows (64 for one of 32 x 32) has the shape of the bytes that hold it"""
   return _ring(n, _stored_rows(rows, dtype), dtype, depth, AddrSpace.LOCAL, at)
-def dst(*n:int, at:int=0, dtype:DType=dtypes.float32, depth:int=2, rows:int=16) -> UOp:
-  """Tiles of Dst from slot `at`, counted in 16x16 tiles of this dtype: Dst holds 32 of 32 bits or 64 of 16, half as many at depth 2 (the
-  halves, filled and packed in turn). Buffers may overlap: that reuses the rows, and the later one waits for the earlier"""
-  return _ring(n, rows, dtype, depth, AddrSpace.REG, at)
+def dst(*n:int, at:int|None=0, dtype:DType=dtypes.float32, depth:int|None=2, rows:int=16) -> UOp:
+  """Tiles of Dst from slot `at` (None: placed by the compiler), counted in 16x16 tiles of this dtype: Dst holds 32 of 32 bits or 64 of 16,
+  half as many at depth 2 (the halves, filled and packed in turn; depth=None: compiler picks 2 when pipelined in a loop, else 1).
+  Buffers may overlap: that reuses the rows, and the later one waits for the earlier"""
+  return _ring(n, rows, dtype, 0 if depth is None else depth, AddrSpace.REG, at)
 def tiles(buf:UOp, *n:int, rows:int=16, dtype:DType|None=None) -> UOp:
   """A param as tiles. dtype reads its bytes as another type of that size, also as block floats: bfp8 or bfp4, of 64 rows for tiles of 32 x 32"""
   return (buf if dtype is None else with_storage(buf, dtype)).reshape((*n, _stored_rows(rows, buf.dtype if dtype is None else dtype), 16))
@@ -308,7 +312,7 @@ def sfpu(fxn:Callable[..., UOp|float], *xs:UOp, thread:int=MATH, like:UOp|None=N
   yet: that of the store is it.
   fxn runs per 4 rows and column half, 32 lanes. span: how many of those, in that order, each run stores its result to: 2 for all 16 columns,
   max(2, rows//2) for a whole tile, 0 for all of the result. The operands are then where the first of them is, lregs.at() reads the others"""
-  out = like if like is not None else max((x for x in xs if x.shape != ()), key=lambda x: prod(x.shape[:-2]), default=None)
+  out = like if like is not None else max((x for x in xs if x.shape != ()), key=lambda x: prod(x.shape), default=None)
   xs = tuple(x.cast(dtypes.int32) if x.dtype is dtypes.weakint else x for x in xs)
   # a constant is part of fxn, the operands are what it's a function of
   slots = itertools.count()
@@ -401,6 +405,8 @@ def _placeholder(s:UOp, i:int) -> UOp:
     vv = (0 if lo >= 0 else dtypes.int32.min, dtypes.int32.max) if isinstance(lo, int) and s.dtype is not dtypes.bool and s.op is Ops.CONST else \
       (lo, hi) if isinstance(lo, int) and isinstance(hi, int) else None
     return UOp.param(i, scalar_dtype(s.dtype), (), vmin_vmax=vv, addrspace=AddrSpace.ALU)
+  if s.addrspace is AddrSpace.LOCAL:
+    return UOp.param(i, s.dtype, s.max_shard_shape if all_int(s.shape) else (s.max_numel(),), addrspace=AddrSpace.LOCAL)
   return UOp.placeholder_like(s, i) if all_int(s.shape) else UOp.placeholder((s.max_numel(),), s.dtype, i)
 
 def _whole(u:UOp) -> tuple[UOp, int]|None:
@@ -416,22 +422,28 @@ def _call(kern:UOp|Callable[..., UOp], args:tuple[Any, ...], grad_fxn:Callable|N
   passed = [(a, a.uop if isinstance(a, Tensor) else a) for a in args if not isinstance(a, (int, float))]
   of = [_whole(u) for _,u in passed]
   starts = {i:len(passed) + n for n,i in enumerate(i for i,w in enumerate(of) if w is not None)}
+  # Preserve 16-byte alignment in the symbolic L1 offset so unpack and pack
+  # can address slices without specializing the program for each start.
+  units = {i:16 // u.dtype.itemsize if u.addrspace is AddrSpace.LOCAL and w[1]*u.dtype.itemsize % 16 == 0 else 1
+           for i,((_,u),w) in enumerate(zip(passed, of)) if w is not None}
   def param(i:int, u:UOp) -> UOp:
     if (w:=of[i]) is None: return _placeholder(u, i)
-    start = UOp.param(starts[i], dtypes.int32, (), vmin_vmax=(0, int(w[0].numel()) - int(prod(u.shape))), addrspace=AddrSpace.ALU)
-    return UOp.placeholder((int(w[0].numel()),), u.dtype, i).shrink(((start, start + int(prod(u.shape))),)).reshape(u.shape)
+    limit = (int(w[0].numel()) - int(prod(u.shape))) // units[i]
+    start = UOp.param(starts[i], dtypes.int32, (), vmin_vmax=(0, limit), addrspace=AddrSpace.ALU)
+    if units[i] > 1: start = start * units[i]
+    return UOp.param(i, u.dtype, int(w[0].numel()), addrspace=u.addrspace).shrink(((start, start + int(prod(u.shape))),)).reshape(u.shape)
   slots = itertools.count()
   params = [UOp.const(a, dtypes.int32 if isinstance(a, int) else dtypes.float32) if isinstance(a, (int, float)) else
             param(i:=next(slots), passed[i][1]) for a in args]
   if not isinstance(kern, UOp): body = kern(*params)
   elif len(passed) == len(args) and not starts: body = kern
   else:
-    ps = {p:params[p.arg.slot] for p in kern.toposort() if p.op is Ops.PARAM and p.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)}
+    ps = {p:params[p.arg.slot] for p in kern.toposort() if p.op is Ops.PARAM and p.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.ALU)}
     def given(p:UOp, v:UOp) -> UOp:
       if (w:=v.src[0] if v.op is Ops.RESHAPE else v).op is Ops.PARAM: return p.replace(arg=replace(p.arg, slot=w.arg.slot))
       return v.cast(p.dtype) if p.addrspace is AddrSpace.ALU else with_storage(v, p.dtype).reshape(p.shape)
     body = kern.substitute({p:given(p, v) for p,v in ps.items()}, walk=True)
-  srcs = [u if w is None else w[0] for (_,u),w in zip(passed, of)] + [UOp.const(w[1]) for w in of if w is not None]
+  srcs = [u if w is None else w[0] for (_,u),w in zip(passed, of)] + [UOp.const(w[1] // units[i]) for i,w in enumerate(of) if w is not None]
   return passed, body.call(*srcs, grad_fxn=grad_fxn)
 def _after(u:UOp, call:UOp) -> UOp:
   """u once the call has run: of a slice, its storage is"""
@@ -446,17 +458,31 @@ def launch(kern:UOp|Callable[..., UOp], *args:Any) -> list[Any]:
   """run_kernel in place: the Tensors the kernel stores to are their new contents from here on, and what this returns, in the order of args. If one is
   a slice so is the Tensor it was taken from, and its other slices. Like run_kernel it's lazy, nothing runs before a realize(). Realize what a
   launch wrote no later than what overwrites its inputs"""
-  from tinybh.tensor import Tensor, all_tensors
+  from tinybh.tensor import Tensor, all_tensors, _launches, flush_launches
+  flat = bool(_launches) and not any(isinstance(a, Tensor) and isinstance(a.device, tuple) for a in args)
+  if flat:
+    pending = [a for a in args if isinstance(a, Tensor) and a.uop.base.needs_storage() and a.uop.storage_base.op is not Ops.ALLOC]
+    if pending: Tensor.realize(*pending)
+    # Give new tensor storage a stable identity without allocating device memory.
+    allocs = {a.uop.storage_base for a in args if isinstance(a, Tensor) and a.uop.storage_base.op is Ops.ALLOC}
+    if allocs:
+      from tinybh.tensor import _apply_map_to_tensors
+      _apply_map_to_tensors({u:UOp.new_buffer(u.device, u.max_numel(), u.dtype, addrspace=u.addrspace) for u in allocs}, "launch")
+  else: flush_launches()
   passed, call = _call(kern, args)
   stored = sorted({b.arg.slot for u in call.body.toposort() if u.op is Ops.STORE and (b:=u.src[0].buf_uop).op is Ops.PARAM})
   if not stored: raise ValueError(f"{call.body.arg.name} has no STORE to an argument to tell what it writes (is it a kernel_5risc?): use run_kernel")
   if any(not isinstance(passed[i][0], Tensor) for i in stored): raise TypeError(f"{call.body.arg.name} writes an argument that isn't a Tensor")
-  def viewed(u:UOp) -> UOp: return viewed(u.src[0]) if u.op in GroupOp.Movement or u.op is Ops.BITCAST else u
-  for was in dict.fromkeys(w[0] for i in stored if (w:=_whole(passed[i][1])) is not None):
-    for t in [t for ref in list(all_tensors) if (t:=ref()) is not None and viewed(t.uop) is was]:
-      t.uop = t.uop.substitute({was: was.after(call)}, walk=True)
-  for i in stored:
-    if passed[i][0].uop is passed[i][1]: passed[i][0].uop = passed[i][1].after(call)
+  if flat: _launches[-1].append(call)
+  else:
+    # Every view, including a full reshape, observes one version of the same storage.
+    def viewed(u:UOp) -> UOp:
+      while u.op in GroupOp.Movement or u.op is Ops.BITCAST: u = u.src[0]
+      return u
+    updates = {u:u.after(call) for i in stored for u in (viewed(passed[i][1]),)}
+    for ref in list(all_tensors):
+      if (t:=ref()) is not None and (base:=viewed(t.uop)) in updates:
+        t.uop = t.uop.substitute({base:updates[base]}, walk=True)
   return [passed[i][0] for i in stored]
 
 class TTRenderer(Renderer):

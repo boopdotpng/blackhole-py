@@ -1,10 +1,14 @@
-"""HCQ TT-link lowering, and bit-exact streaming tests with TT_LINK set."""
-import struct, unittest
+"""TT-link lowering, and bit-exact streaming tests with TT_LINK set."""
+import contextlib, io, struct, unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import numpy as np
-from tinybh import Context, Device, Tensor, TinyJit, UOp, dtypes, getenv, kernel, cores, tiles, l1, dst, exchange, loop, when
+from tinybh import Context, Device, GlobalCounters, Tensor, TinyJit, Variable, UOp, dtypes, getenv, kernel, cores, tiles, l1, dst, exchange, loop, when
 from tinybh.ir.ops import Ops, graph_rewrite, pm_flatten_linear
-from tinybh.runtime.hcq import pm_insert_copy_staging, sched_batches, make_submit
-from tinybh.runtime.tt import PKT_LINK, TTQueue
+from tinybh.runtime.hcq import DepsTracker, pm_insert_copy_staging, sched_batches, device_of, get_call_outs_ins, Packets
+from tinybh.runtime.tt import PKT_LINK, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_COPY, TTQueue, RING_DEPTH, STAGE_CHUNK, STAGE_SLOTS
+from tinybh.runtime.device import Buffer, Compiled
+from tinybh.hw.program import Grid
 
 @kernel
 def stream(x, y, *, workers, count, rounds):
@@ -26,20 +30,20 @@ def sum_pair(x, y):
 
 class TestLink(unittest.TestCase):
   def setUp(self):
-    self.a, self.b, self.host = (UOp.param(i, dtypes.u8, 1048579, device=d) for i,d in enumerate(("TT", "TT:1", "CPU")))
+    self.a, self.b, self.host = (UOp.param(i, dtypes.u8, 1048579, device=d) for i,d in enumerate(("TT", "TT:1", "HOST")))
 
   def test_exchange_pair(self):
     from tinybh.runtime.compile import lower_and_compile
     def program(dev, rounds):
       args = [UOp.param(i, dtypes.float, rounds*256, device=dev) for i in range(2)]
       return stream(*args, workers=1, count=1, rounds=rounds).call(*args)
-    with Context(DEV="KMD+TT::p150a:link=75"):
+    with Context(TT_LINK=11, TT_GRID="14,8"):
       a,b,c = lower_and_compile(UOp(Ops.LINEAR, src=(program("TT", 3), program("TT:1", 3), program("TT:1", 2)))).src
-      self.assertEqual(sched_batches(UOp(Ops.LINEAR, src=(a,b)), True).src[0].arg.hcq.device, ("TT", "TT:1"))
+      self.assertEqual(tuple(map(device_of, sched_batches(UOp(Ops.LINEAR, src=(a,b)))[0])), ("TT", "TT:1"))
       for calls in ((a,), (a,c)):
-        with self.assertRaisesRegex(ValueError, "matching"): sched_batches(UOp(Ops.LINEAR, src=calls), False)
-    with Context(DEV="KMD+TT::p150a"):
-      with self.assertRaisesRegex(ValueError, "TT_LINK"): sched_batches(UOp(Ops.LINEAR, src=(a,b)), False)
+        with self.assertRaisesRegex(ValueError, "matching"): sched_batches(UOp(Ops.LINEAR, src=calls))
+    with Context(TT_LINK=-1, TT_GRID="14,8"):
+      with self.assertRaisesRegex(ValueError, "TT_LINK"): sched_batches(UOp(Ops.LINEAR, src=(a,b)))
 
   def test_conditional(self):
     from tinybh.compiler.lower import compile_kernel
@@ -51,32 +55,146 @@ class TestLink(unittest.TestCase):
       compile_kernel(bad(*(UOp.param(i, dtypes.float, 512) for i in range(2))))
 
   def test_peer(self):
-    with Context(DEV="KMD+TT::p150a:link=75"):
+    with Context(TT_LINK=11, TT_GRID="14,8"):
       pair = graph_rewrite(self.b.store_call(self.a), pm_insert_copy_staging)
-      batch, = sched_batches(pair, True).src
-      self.assertEqual(batch.arg.hcq.device, ("TT", "TT:1"))
-      self.assertEqual([k[-1] for k in batch.arg.hcq.kernels], [((), (0,)), ((0,), ())])
+      batch, = sched_batches(pair)
+      self.assertEqual(tuple(map(device_of, batch)), ("TT", "TT:1"))
+      self.assertEqual(list(map(get_call_outs_ins, batch)), [((), (0,)), ((0,), ())])
       for call, send in zip(pair.src, (1, 0)):
-        dev = call.src[1].device
-        q = TTQueue(make_submit(call, dev=dev, queue="COPY:0", deps=(UOp.group(),)))
-        q.q_rewrite.rewrite(call, ctx=q)
-        self.assertEqual(len(q.blob), 64)
-        self.assertEqual(struct.unpack_from("<II8xII", q.blob), (PKT_LINK, send, 1048579, 75))
-        self.assertEqual(q.patches[0][1].src[0].arg, (dev,))
+        q = Packets(SimpleNamespace(link=75, timeline=SimpleNamespace(_buf=1)))
+        q.transfer(call)
+        self.assertEqual(len(q.blob), 128)
+        self.assertEqual(struct.unpack_from("<II8xII", q.blob, 64), (PKT_LINK, send, 1048579, 75))
+        self.assertEqual(q.addresses, {(call.src[1].arg.slot,None):[(72,0)]})
+
+  def test_reject_invalid_commands(self):
+    with self.assertRaisesRegex(ValueError, "staged"): device_of(UOp.native("tt_send").call(self.host))
+    with self.assertRaisesRegex(NotImplementedError, "unsupported TT command"): device_of(UOp.native("unknown").call(self.a))
 
   def test_mixed(self):
-    with Context(DEV="KMD+TT::p150a:link=75"):
+    with Context(TT_LINK=11, TT_GRID="14,8"):
       calls = (self.a.store_call(self.host), self.b.store_call(self.a), self.host.store_call(self.b))
       lin = graph_rewrite(UOp(Ops.LINEAR, src=calls), pm_insert_copy_staging+pm_flatten_linear)
-      self.assertEqual([x.arg.hcq.device for x in sched_batches(lin, False).src], [("TT", "CPU"), ("TT", "TT:1"), ("TT:1", "CPU")])
+      self.assertEqual([tuple(map(device_of, batch)) for batch in sched_batches(lin)], [("TT",), ("TT", "TT:1"), ("TT:1",)])
 
   def test_without_link(self):
-    with Context(DEV="KMD+TT::p150a"):
+    with Context(TT_LINK=-1, TT_GRID="14,8"):
       a,b = graph_rewrite(self.b.store_call(self.a), pm_insert_copy_staging).src
-      self.assertEqual(a.src[1].device, "CPU")
+      self.assertEqual(a.src[1].device, "HOST")
       self.assertIs(a.src[1], b.src[2])
 
-@unittest.skipUnless(getenv("TT_LINK", -1) >= 0 and Device.DEFAULT.startswith("TT"), "needs two linked cards")
+# A recording queue lets us check the real capture and packet patcher without a card.
+class Recorder(Compiled):
+  inline_args, profile_slots, wait_timeout_ms, timestamp_divider, link = 128, 0, 50, 1350, 75
+  iface = SimpleNamespace(grid=Grid())
+  def __init__(self, device="TT"):
+    super().__init__(device, self)
+    self.compute, self.copy, self.submitted = self, self, []
+  def check_l1(self, end, name):
+    from tinybh.hw.program import L1_END
+    assert end <= L1_END, name
+  def alloc(self, n, options):
+    buf = Buffer("HOST", n, preallocate=True)
+    return buf.get_storage()
+  def free(self, *args): pass
+  def submit(self, buf):
+    from tinybh.runtime.tt import PKT_SIZE, PKT_TIMESTAMP
+    from tinybh.runtime.sys.memory import MMIOInterface
+    self.submitted.append(buf)
+    mv, tick = buf.host.mv, 1000
+    for off in range(0, len(mv), PKT_SIZE):
+      op, _, addr = struct.unpack_from("<IIQ", mv, off)
+      if op == PKT_TIMESTAMP and addr:
+        MMIOInterface(addr, 8, fmt="Q")[0] = tick
+        tick += 1350
+    self.timeline.host.view(fmt="Q")[0] += 1
+
+
+class TestSubmission(unittest.TestCase):
+  def test_dependencies(self):
+    tracker = DepsTracker(["dma", "cp", "cp", "dma"])
+    buf = UOp.param(0, dtypes.u8, 64, "TT")
+    self.assertEqual(tracker.access_resources([(buf[:32], True)], 0), [])
+    self.assertEqual(tracker.access_resources([(buf[32:], False)], 1), [])
+    self.assertEqual(tracker.access_resources([(buf[8:16], False)], 2), [0])
+    self.assertCountEqual(tracker.access_resources([(buf[12:40], True)], 3), [0,1,2])
+
+  @Context(SCACHE=0, TT_GRID="14,8", TT_LINK=11, DEBUG=2, NO_COLOR=1, PARALLEL=0)
+  def test_sharded_debug(self):
+    cards = {d:Recorder(d) for d in ("TT","TT:1")}
+    with patch.dict(Device._opened_devices, cards), contextlib.redirect_stdout(io.StringIO()) as output:
+      n = 9*32*4*256
+      x = Tensor.empty(2*n).shard(tuple(cards), 0).realize()
+      y = Tensor.empty(n, device=tuple(cards))
+      start = GlobalCounters.kernel_count
+      sum_pair(x, y)
+      y.realize()
+      for i,dev in enumerate(cards.values()):
+        packet = dev.submitted[-1].host.mv
+        self.assertEqual(struct.unpack_from("<I", packet, 128)[0], PKT_EXEC)
+        self.assertEqual(struct.unpack_from("<QQ", packet, 160), (x.uop.buffer.bufs[i]._buf, y.uop.buffer.bufs[i]._buf))
+      lines = [line for line in output.getvalue().splitlines() if "sum_pair" in line]
+      self.assertEqual([int(line.split()[2]) for line in lines], [start+1, start+2])
+      self.assertTrue(all("DRAM " in line and "L1 " in line for line in lines))
+
+  def test_ring_wrap(self):
+    window = Buffer("HOST", 4096, preallocate=True)
+    dev = SimpleNamespace(iface=SimpleNamespace(window=lambda core: (None,window.host)))
+    q = TTQueue(dev, (1,1), 512)
+    q.put, q.ptrs[1] = RING_DEPTH-1, RING_DEPTH-1
+    q.submit(SimpleNamespace(_buf=0x123456789abcdef0, nbytes=128))
+    self.assertEqual(q.ptrs[0], RING_DEPTH)
+    self.assertEqual(q.ring[:3].tolist(), [0x9abcdef0, 0x12345678, 128])
+
+  def test_stage_wrap(self):
+    n = STAGE_CHUNK*STAGE_SLOTS + 3
+    stage = Buffer("HOST", STAGE_CHUNK*STAGE_SLOTS, preallocate=True)
+    ctl = Buffer("HOST", 32, initial_value=struct.pack("<4Q", *[STAGE_SLOTS]*4))
+    dev = SimpleNamespace(stage=stage, stagectl=ctl, timeline=SimpleNamespace(_buf=1))
+    host, card = UOp.new_buffer("HOST", n, dtypes.u8), UOp.param(0, dtypes.u8, n, "TT")
+    host.buffer.ensure_allocated().host[:3], host.buffer.host[-3:] = b"old", b"new"
+    waits = []
+    dev.wait_signal = lambda _, value, index: waits.append(value)
+    dev.reset_stage = lambda: None
+    q = Packets(dev)
+    q.transfer(card.store_call(host))
+    self.assertEqual([q.blob[i] for i in range(64, len(q.blob), 64)], [PKT_WAIT, PKT_COPY, PKT_SIGNAL]*(STAGE_SLOTS+1))
+    q.feed(())
+    self.assertEqual(waits, [1,2,3,4,5,9])
+    self.assertEqual(stage.host[:3], b"new")
+    q = Packets(dev)
+    q.transfer(host.store_call(card))
+    q.feed(())
+    self.assertEqual(waits[6:], [5,6,7,8,9,9])
+    self.assertEqual(host.buffer.host[:3], b"new")
+
+  @Context(SCACHE=0, TT_GRID="14,8", PARALLEL=0, DEBUG=0)
+  def test_replay(self):
+    @kernel
+    def pick(x, y, row):
+      c = cores(1)
+      tiles(y, 1, 1)[c] = l1(tiles(x, 2, 1)[row])
+    for inline in (0,128):
+      dev = Recorder()
+      dev.inline_args = inline
+      @TinyJit
+      def run(x, row):
+        y = Tensor.empty(256)
+        pick(x, y, row)
+        return y
+      with patch.dict(Device._opened_devices, {"TT":dev}):
+        for i in range(4):
+          x = Tensor.empty(768).realize()
+          x.uop.buffer.ensure_allocated()
+          y = run(x[256:], Variable("row", 0, 1).bind(i%2))
+          buf = dev.submitted[-1]
+          mv = buf.base.host.mv
+          self.assertEqual(struct.unpack_from("<I", mv, 64)[0], PKT_EXEC)
+          at = 96 if inline else struct.unpack_from("<Q", mv, 64+28)[0] - buf._buf
+          self.assertEqual(struct.unpack_from("<QQii", mv, at), (x.uop.buffer._buf, y.uop.buffer._buf, i%2, 256))
+        self.assertIs(dev.submitted[1], dev.submitted[-1])
+
+@unittest.skipUnless(getenv("TT_LINK", -1) >= 0 and Device.available(), "needs two linked cards")
 class TestLinkCards(unittest.TestCase):
   def test_exchange(self):
     # All packets differ, including the short tail after multiple wraps.

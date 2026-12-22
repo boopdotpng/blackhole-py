@@ -17,7 +17,7 @@ Lean checks the fixed-point sums. Loop counts and SFPU classification are heuris
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
-from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, NATIVES, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
+from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
                              SHARE, TILEIZE, TRANSPOSE)
 from tinybh.compiler.lower import operand
 from tinybh.dtype import AddrSpace, DType, dtypes
@@ -159,8 +159,8 @@ def _classify_sfpu_body(body:UOp) -> list[str]:
   consts = {u.val for u in nodes if u.op is Ops.CONST}
   native_codes = {u.arg.code for u in nodes if u.op is Ops.NATIVE}
   native_names = {str(c) for c in native_codes}
-  ops_in_body = {u.op for u in nodes}
-  has_recip = Ops.RECIP in ops_in_body or any("ARECIP" in n for n in native_names)
+  recip_calls = sum(1 for u in nodes if u.op is Ops.RECIP or (u.op is Ops.CALL and u.body.op is Ops.NATIVE and "ARECIP" in str(u.body.arg.code)))
+  has_recip = recip_calls > 0
   ops: list[str] = []
   if any("LUT" in n for n in native_names): ops.append("lut6")
   if 0x5f3759df in consts: ops.append("rsqrt")
@@ -169,6 +169,7 @@ def _classify_sfpu_body(body:UOp) -> list[str]:
     ops.append("tanh")
   elif any(isinstance(c, float) and abs(c - 0.00831239857) < 1e-9 for c in consts):
     ops.append("sigmoid" if has_recip else "exp")
+    if recip_calls > 1: ops.append("recip")
   elif any(isinstance(c, float) and abs(c - 0.00132644537) < 1e-9 for c in consts):
     ops.append("exp2")
   elif has_recip:
@@ -231,8 +232,8 @@ def analyze_kernel(sink:UOp) -> GraphReport:
     rep.hazards.append(Hazard("warn", "MIXED_DST_16_32",
                               "Kernel mixes 32-bit and 16-bit Dst buffers (Blackhole DstLow bit-12 erratum may cause +-1 ULP on 16-bit Dst)"))
 
-  # Walk every STORE in topological order — mirrors `lower.lower_store` 1-to-1!
-  for u in topo:
+  # Preserve repeated stores in a traced kernel, including identical in-place updates.
+  for u in sink.src[0].src if sink.src[0].op is Ops.LINEAR else topo:
     if u.op is not Ops.STORE: continue
     dst_u, raw_src = u.src[0], u.src[1]
     dst_sp, dst_fmt = _buf_space(dst_u), dtype_to_fmt(dst_u.dtype)

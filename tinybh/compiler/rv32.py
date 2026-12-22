@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from tinybh.dtype import AddrSpace, DType, dtypes
-from tinybh.helpers import Target, round_up
+from tinybh.helpers import round_up
 from tinybh.compiler.isa import ISARenderer, LinearContext, rdef, regs, vdef, vreg
 from tinybh.ir import FastEnum, Ops, auto
 from tinybh.ir.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
@@ -110,7 +110,7 @@ FENCE = UOp.ins(RVOps.FENCE, (), dtypes.void)
 
 # ---- Scalar instruction selection (RV32IM) ----
 
-_INTS, _SINTS = dtypes.ints + (dtypes.bool,), dtypes.sints + (dtypes.weakint,)
+_INTS, _SINTS = dtypes.ints + (dtypes.bool, dtypes.weakint), dtypes.sints + (dtypes.weakint,)
 _ALU = [
   (Ops.ADD, _INTS, RVOps.ADD, RVOps.ADDI, False), (Ops.SUB, _INTS, RVOps.SUB, None, False),
   (Ops.MUL, _INTS, RVOps.MUL, None, False),
@@ -271,7 +271,7 @@ class RV32Renderer(ISARenderer):
   gp_base: int|None = None
   tp_base: int|None = None
 
-  def __init__(self, target=Target("RV32")): super().__init__(target)
+  def __init__(self, target:str="RV32"): super().__init__(target)
   def regbuf_reg(self, x:UOp) -> UOp: return x if x in _PHYS else vreg(x.arg.slot, x.dtype, self.alloc_gpr)
 
   def choices_in(self, choices:dict[UOp, tuple[UOp, ...]], live:dict[UOp, list[int]], uops:list[UOp]) -> dict[UOp, tuple[UOp, ...]]:
