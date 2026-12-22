@@ -21,8 +21,11 @@
 // COL_SELF, and once the whole column is in the leader's NCRISC counts it into the CP's CP_WORK_DONE.
 #define COL_DONE         0x40     // atomic-inc target (a 16 B line)
 #define COL_SELF         0x50
-#define LINK_NOC         0x60     // TILE_ADDR high word for the local ERISC
+#define LINK_NOC         0x60     // TILE_ADDR high word for this worker's ERISC1
 #define DRAM_BANKS_ADDR  0x64     // host writes enabled GDDR banks (7 on p100a, 8 on p150; 0 defaults to 8)
+#define LINK_RANK        0x68     // this worker's dense slot on its ERISC1 (cid / links)
+#define LINK_LANE        0x6C     // this worker's ERISC1 lane (cid % links)
+#define LINK_LINKS       0x70     // number of striped ERISC1 links for exchange (0 or 1 = single link)
 
 // BRISC restages a DRAM read whose source and L1 destination differ mod 64 here (lib.c q_move): a NoC read from DRAM keeps the
 // source's offset in its 64-byte word, so a buffer view at an odd offset would land shifted.
@@ -42,7 +45,7 @@
 #define FW_SEND          (LIB_BASE + 0x10)  // (coord, dst, src, size, flag, val, post_addr, post_val): NCRISC: L1 -> tile coord's L1, then *flag = val there
 #define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: FW_DMA, then FW_BCAST once it lands
 #define FW_STREAM        (LIB_BASE + 0x18)  // (const Stream *): a whole loop of FW_DMA / FW_SHARE over a ring in one call
-#define FW_WRITE         (LIB_BASE + 0x1C)  // noc_write(lo, hi, local, size): NoC0, waits for the acks
+#define FW_EXCHANGE      (LIB_BASE + 0x1C)  // (src, dst, size, workers, desc): multi-link worker L1 exchange over ERISC1
 #define FW_PMC           (LIB_BASE + 0x20)  // BRISC: start (0) or stop and save (dispatch slot)
 // FW_STREAM's argument (words, anywhere the RISC can load from): `total` slots of `size` bytes, slot i at `off` + i * `step` of the
 // buffer and at local + ((first + i) % depth) * size in L1.

@@ -1,7 +1,8 @@
 """Duplex Tensix L1 exchange. TT_LINK=11 python3 -m examples.bench_exchange"""
 import argparse, time
 import numpy as np
-from tinybh import Device, Tensor, TinyJit, cores, exchange, getenv, kernel, l1, loop, tiles
+from tinybh import Device, Tensor, TinyJit, cores, exchange, kernel, l1, loop, tiles
+from tinybh.helpers import TT_LINK
 
 @kernel
 def swap(x, y, *, workers, count, rounds):
@@ -30,8 +31,9 @@ def bench(workers:int, count:int, rounds:int, reps:int):
   for out,expected in zip((a,b), data[::-1] if rounds % 2 else data): np.testing.assert_array_equal(out.numpy().view(np.uint32), expected.view(np.uint32))
   size = data[0].nbytes * rounds
   rate = size / seconds / 1e9
+  nlinks = max(1, len(Device["TT"].links))
   print(f"{workers} workers x {count} KiB x {rounds} rounds = {size/2**20:g} MiB each way in {seconds*1e3:.3f} ms"
-        f"  {rate:.2f} GB/s per direction  {2*rate:.2f} GB/s duplex  {rate/50:.1%} of line rate")
+        f"  {rate:.2f} GB/s per direction  {2*rate:.2f} GB/s duplex  {rate/(50*nlinks):.1%} of {nlinks}x400G line rate")
 
 if __name__ == "__main__":
   p = argparse.ArgumentParser(description=__doc__)
@@ -40,6 +42,6 @@ if __name__ == "__main__":
   p.add_argument("--rounds", type=int, default=65)
   p.add_argument("--reps", type=int, default=5)
   args = p.parse_args()
-  if getenv("TT_LINK", -1) < 0: p.error("set TT_LINK to the Ethernet channel connecting both cards")
+  if TT_LINK < 0: p.error("set TT_LINK to an Ethernet channel (e.g. 11, 11,13, or auto)")
   if min(vars(args).values()) <= 0: p.error("all arguments must be positive")
   bench(args.workers, args.kib, args.rounds, args.reps)

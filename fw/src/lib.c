@@ -5,17 +5,18 @@
 // A call is one fast path: the common case (aligned DRAM pages, a wait that already holds) runs straight through with its state
 // in private RAM, and everything else is a COLD tail call. MMIO and L1 loads cost 7-8 cycles, a fence 4-12, a private load 2.
 #include "lib.h"
+#include "link.h"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
-        "j fw_dma\n"      // FW_DMA    (0x200)
-        "j fw_dma2d\n"    // FW_DMA2D  (0x204)
-        "j fw_wait\n"     // FW_WAIT   (0x208)
-        "j fw_bcast\n"    // FW_BCAST  (0x20C)
-        "j fw_send\n"     // FW_SEND   (0x210)
-        "j fw_share\n"    // FW_SHARE  (0x214)
-        "j fw_stream\n"   // FW_STREAM (0x218)
-        "j noc_write\n"   // FW_WRITE  (0x21C)
-        "j fw_pmc\n"      // FW_PMC    (0x220)
+        "j fw_dma\n"      // FW_DMA      (0x200)
+        "j fw_dma2d\n"    // FW_DMA2D    (0x204)
+        "j fw_wait\n"     // FW_WAIT     (0x208)
+        "j fw_bcast\n"    // FW_BCAST    (0x20C)
+        "j fw_send\n"     // FW_SEND     (0x210)
+        "j fw_share\n"    // FW_SHARE    (0x214)
+        "j fw_stream\n"   // FW_STREAM   (0x218)
+        "j fw_exchange\n" // FW_EXCHANGE (0x21C)
+        "j fw_pmc\n"      // FW_PMC      (0x220)
         ".text\n"
         // loops.c is compiled without WORKER_ABI's reserved registers: its loops need them all, so they're saved here, once a call
         ".macro SAVED name, body\n"
@@ -307,6 +308,29 @@ void fw_wait(u32 addr, u32 target, u32 npos_skip) {
     fence();
   }
   fence();
+}
+
+// Multi-link worker L1 exchange over ERISC1 (BRISC): drains earlier reads, posts one aligned 16-byte request to this worker's
+// assigned ERISC1 lane (round-robin across LINK_LINKS active Ethernet channels), and waits for ERISC1's completion word.
+COLD void fw_exchange(u32 src, u32 dst, u32 size, u32 workers, u32 desc) {
+  drain();
+  u32 links = read32(LINK_LINKS), slot, count;
+  if (links <= 1) {
+    slot = read32(CORE_ID);
+    count = workers;
+  } else {
+    u32 lane = read32(LINK_LANE);
+    slot = read32(LINK_RANK);
+    count = (workers + links - 1 - lane) / links;
+  }
+  write32(desc + 16, 0);
+  write32(desc + 0, src);
+  write32(desc + 4, dst | (read32(CORE_NOC) << 21));
+  write32(desc + 8, size);
+  write32(desc + 12, (count << 16) | (desc + 16));
+  fence();
+  noc_write(LINK_WORK(slot), read32(LINK_NOC), desc, 16);
+  WAIT_FAST(read32(desc + 16) >= 1);
 }
 
 // The host configures the counters at boot. Freeze before any thread resets or profile traffic.

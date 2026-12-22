@@ -1,7 +1,8 @@
 """One-way TinyJit peer copies. Run with TT_LINK=11 python3 -m examples.bench_link."""
 import argparse, time
 import numpy as np
-from tinybh import Device, Tensor, TinyJit, getenv
+from tinybh import Device, Tensor, TinyJit
+from tinybh.helpers import TT_LINK
 
 def bench(src:str, dst:str, size:int, reps:int):
   @TinyJit
@@ -23,6 +24,6 @@ if __name__ == "__main__":
   p.add_argument("--mib", type=int, default=128)
   p.add_argument("--reps", type=int, default=20)
   args = p.parse_args()
-  if getenv("TT_LINK", -1) < 0: p.error("set TT_LINK to the Ethernet channel connecting both cards")
+  if TT_LINK < 0: p.error("set TT_LINK to an Ethernet channel (e.g. 11, 11,13, or auto)")
   if min(args.mib, args.reps) <= 0: p.error("size and repetitions must be positive")
   for src,dst in (("TT", "TT:1"), ("TT:1", "TT")): bench(src, dst, args.mib << 20, args.reps)

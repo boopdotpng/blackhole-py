@@ -137,11 +137,14 @@ class _Stream:
     if slices[-1][0] + slices[-1][1] < nbytes:
       o, sz, ec = slices[-1]
       slices[-1] = (o, nbytes - o, ec)
-    for idx, (base_off, sz, ec) in enumerate(slices):
-      for off in range(0, sz, MAX_COPY):
-        last = (idx == len(slices) - 1) and (off + MAX_COPY >= sz)
+    waves = max((sz + MAX_COPY - 1) // MAX_COPY for _, sz, _ in slices)
+    for w in range(waves):
+      wave = [(base_off + w * MAX_COPY, min(MAX_COPY, sz - w * MAX_COPY), ec)
+              for base_off, sz, ec in slices if w * MAX_COPY < sz]
+      for idx, (off, nb, ec) in enumerate(wave):
+        last = (w == waves - 1) and (idx == len(wave) - 1)
         flags = int(send) | (0 if last else LINK_ASYNC)
-        self.pkt("IIQII", PKT_LINK, flags, dram_addr + base_off + off, min(MAX_COPY, sz - off), ec)
+        self.pkt("IIQII", PKT_LINK, flags, dram_addr + off, nb, ec)
 
   def add_ring(self, send:bool, dram_addr:int, nbytes:int, ring:SharedRing):
     """Autonomous zero-CPU pipelined transfer through a SharedRing mapped into both cards."""

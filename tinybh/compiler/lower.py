@@ -711,12 +711,8 @@ class Lower(Loops):
     a,b = self.bufs[base(src)], self.bufs[base(dst)]
     check((a is not b and (a.is_param or b.is_param)) or (not a.is_param and not b.is_param and (a.at + a.size <= b.at or b.at + b.size <= a.at))
           or self.addr(src) is self.addr(dst), "exchange needs separate source and destination buffers or the same in-place view")
-    # One atomic 16-byte request. ERISC writes the completion behind the
-    # last incoming payload. Wait before releasing either local CB slot.
-    vals = (self.addr(src), self.addr(dst) + (mem_ld(cfg.CORE_NOC, dt=dtypes.int) << 21), nbytes(src), self.cores << 16 | (desc + 16))
-    return [fw_call(cfg.FW_WAIT, 0, 0), mem_st(desc + 16, 0), *(mem_st(desc + 4*i, v) for i,v in enumerate(vals)), FENCE,
-            fw_call(cfg.FW_WRITE, cfg.LINK_WORK + mem_ld(cfg.CORE_ID)*16, mem_ld(cfg.LINK_NOC), desc, 16),
-            fw_call(cfg.FW_WAIT, desc + 16, 1), FENCE]
+    # Single firmware call: drains earlier reads, posts one aligned 16B request to this worker's ERISC1 lane, and waits for completion.
+    return [fw_call(cfg.FW_EXCHANGE, self.addr(src), self.addr(dst), nbytes(src), self.cores, desc), FENCE]
 
   def send(self, op:Op, posts:list[Edge]) -> list[UOp]:
     """Each core tells the one that sends to it that its slot is free, then waits for the same from the one it sends to. The data brings with it

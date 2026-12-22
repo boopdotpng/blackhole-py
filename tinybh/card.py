@@ -2,7 +2,7 @@
 
 Zero dependency on tinybh.ir or tinygrad's runtime/device layers."""
 from __future__ import annotations
-import atexit, collections, contextlib, glob, mmap, os, struct, time
+import atexit, collections, contextlib, glob, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from tinybh import hw as fw
 from tinybh.hw import cfg, pmc
@@ -80,18 +80,24 @@ class Mem:
 
 class RingQueue:
   """One firmware command ring (CP compute queue or DMA copy queue) in uncached L1."""
-  def __init__(self, card:Card, core:tuple[int, int], offset:int):
-    self.card, self.put = card, 0
-    _, l1 = card.window(core)
+  def __init__(self, card_or_dev, core:tuple[int, int], offset:int):
+    self.card = getattr(card_or_dev, "iface", card_or_dev)
+    self._owner = card_or_dev
+    self.put = 0
+    _, l1 = self.card.window(core)
     self.ring = l1.view(offset, RING_DEPTH * RING_ENTRY * 4, fmt="I").mv
     self.ptrs = l1.view(WPTR, 8, fmt="I").mv
 
-  def submit(self, cmd_addr:int, nbytes:int):
+  def submit(self, cmd_addr_or_buf, nbytes:int|None=None):
+    if nbytes is None: cmd_addr, nbytes = cmd_addr_or_buf._buf, cmd_addr_or_buf.nbytes
+    else: cmd_addr = cmd_addr_or_buf
     seq = (self.put + 1) & 0xffffffff
     if (seq - self.ptrs[1]) & 0xffffffff > RING_DEPTH:
       st = time.perf_counter()
+      timeout_s = getattr(self.card, "timeout_s", TT_TIMEOUT_MS / 1000.0)
       while (seq - self.ptrs[1]) & 0xffffffff > RING_DEPTH:
-        if time.perf_counter() - st > self.card.timeout_s: self.card.on_hang()
+        if time.perf_counter() - st > timeout_s:
+          (getattr(self._owner, "on_device_hang", None) or self.card.on_hang)()
     at = (seq % RING_DEPTH) * RING_ENTRY
     self.ring[at], self.ring[at + 1], self.ring[at + 2] = cmd_addr & 0xffffffff, cmd_addr >> 32, nbytes
     self.ptrs[0] = self.put = seq
@@ -305,8 +311,22 @@ class Card:
     self.write32(core, SOFT_RESET, held & ~ERISC_RESET)
     self._wait_for(core, LINK_BOX)
     if self.read32(core, LINK_BOX + 4) != 1: raise RuntimeError("ERISC firmware mismatch: run make -C fw")
-    if set_worker_link or len(self.eriscs) == 1:
-      for r in self.rects: self.write32(r, cfg.LINK_NOC, 1 << 30 | core[1] << 6 | core[0])
+    if set_worker_link or len(self.eriscs) == 1: self.configure_exchange([ch])
+
+  def configure_exchange(self, channels:list[int]|tuple[int, ...]):
+    """Assign workers round-robin across `channels` for multi-link striped FW_EXCHANGE (cid % k -> lane, cid // k -> slot)."""
+    k = len(channels)
+    if k == 0: return
+    nocs = [1 << 30 | (1 << 6) | ETH_X[ch] for ch in channels]
+    if k == 1:
+      for r in self.rects:
+        self.write32(r, cfg.LINK_NOC, nocs[0])
+        self.write32(r, cfg.LINK_LINKS, 1)
+    else:
+      for cid, w in enumerate(self.workers):
+        lane, slot = cid % k, cid // k
+        self.at(w, cfg.LINK_NOC, "I")[0] = nocs[lane]
+        self.at(w, cfg.LINK_RANK, "B")[0:12] = struct.pack("<3I", slot, lane, k)
 
   def stop_eth(self):
     if not self.eriscs: return
@@ -407,7 +427,8 @@ class Card:
       self.compute.put = self.copy_q.put = 0
       self.reset_stage()
       self.tl[0] = self.tl[1]
-      for i, ch in enumerate(chs): self.start_eth(ch, set_worker_link=(i == 0))
+      for ch in chs: self.start_eth(ch)
+      if chs: self.configure_exchange(chs)
     except Exception as e: msg += f"\nrecovery failed: {e!r}"
     raise RuntimeError(msg)
 
@@ -419,12 +440,15 @@ class Card:
     self.stop_eth()
     for va, sz, _, _ in list(self.host_arenas.values()):
       with contextlib.suppress(OSError): self.unpin(va, sz)
-      with contextlib.suppress(OSError): FileIOInterface.munmap(va, sz)
+      if not sys.is_finalizing():
+        with contextlib.suppress(OSError): FileIOInterface.munmap(va, sz)
     self.host_arenas.clear()
     with contextlib.suppress(OSError): self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
     with contextlib.suppress(OSError): self.set_power(False)
-    for va in self._tlb_mmaps:
-      with contextlib.suppress(OSError): FileIOInterface.munmap(va, TLB_SIZE)
+    with contextlib.suppress(OSError): self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 1, 20, 0)  # release lock
+    if not sys.is_finalizing():
+      for va in self._tlb_mmaps:
+        with contextlib.suppress(OSError): FileIOInterface.munmap(va, TLB_SIZE)
     self._tlb_mmaps.clear()
     with contextlib.suppress(OSError): self.fd.close()
 
@@ -454,6 +478,12 @@ class Cluster:
               b.start_eth(ch_b, set_worker_link=not self.links[b, a])
               self.links[a, b].append(EthLink(a, b, ch_a, ch_b))
               self.links[b, a].append(EthLink(b, a, ch_b, ch_a))
+    # Configure multi-link striped FW_EXCHANGE on every linked pair (preserving matched lane order on both cards).
+    configured:set[Card] = set()
+    for (a, b), ls in self.links.items():
+      if a not in configured and ls:
+        a.configure_exchange([l.src_ch for l in ls])
+        configured.add(a)
 
   def shared_ring(self, src:Card, dst:Card, *, slots:int=4, slot_bytes:int=1 << 20) -> SharedRing:
     key = (src, dst)

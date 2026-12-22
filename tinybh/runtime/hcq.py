@@ -10,7 +10,7 @@ from tinybh.dtype import AddrSpace, truncate
 from tinybh.compiler.base import Estimates
 from tinybh.hw.program import kernarg_offsets, scalar_dtype, PROG_EXCHANGE, PROG_HDR_BYTES, PROG_SLOT_BYTES, KERNEL_CTRL
 from tinybh.hw import pmc
-from tinybh.runtime.tt import (TTDevice, PKT_SIZE, PKT_EXEC, PKT_LINK, PKT_COPY, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP,
+from tinybh.runtime.tt import (TTDevice, PKT_SIZE, PKT_EXEC, PKT_LINK, LINK_ASYNC, PKT_COPY, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP,
                                MAX_COPY, STAGE_CHUNK, STAGE_SLOTS, ARG_BYTES)
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
@@ -189,10 +189,25 @@ class Packets:
     dst, src = call.src[1], call.src[-1]
     size = src.max_numel()*src.dtype.itemsize
     if is_link(call):
-      if not self.dev.link: raise ValueError("link transfer requires TT_LINK")
-      for off in range(0, size, MAX_COPY):
-        at = self.packet("IIQII", PKT_LINK, int(call.body.arg.code == "tt_send"), 0, min(MAX_COPY, size-off), self.dev.link)
-        self.address(at+8, src, off)
+      coords = getattr(self.dev, "links", None) or ([self.dev.link] if self.dev.link else [])
+      if not coords: raise ValueError("link transfer requires TT_LINK")
+      send = int(call.body.arg.code == "tt_send")
+      if len(coords) == 1 or size < 65536:
+        for off in range(0, size, MAX_COPY):
+          at = self.packet("IIQII", PKT_LINK, send, 0, min(MAX_COPY, size-off), coords[0])
+          self.address(at+8, src, off)
+      else:
+        chunk = round_up(size // len(coords), 4096)
+        slices = [(off, min(chunk, size - off), coords[i]) for i, off in enumerate(range(0, size, chunk)) if i < len(coords)]
+        if slices[-1][0] + slices[-1][1] < size: slices[-1] = (slices[-1][0], size - slices[-1][0], slices[-1][2])
+        waves = max((sz + MAX_COPY - 1) // MAX_COPY for _, sz, _ in slices)
+        for w in range(waves):
+          wave = [(base_off + w * MAX_COPY, min(MAX_COPY, sz - w * MAX_COPY), ec)
+                  for base_off, sz, ec in slices if w * MAX_COPY < sz]
+          for idx, (off, nb, ec) in enumerate(wave):
+            last = (w == waves - 1) and (idx == len(wave) - 1)
+            at = self.packet("IIQII", PKT_LINK, send | (0 if last else LINK_ASYNC), 0, nb, ec)
+            self.address(at+8, src, off)
     elif "HOST" not in (dst.device, src.device):
       for off in range(0, size, MAX_COPY):
         at = self.packet("IIQQI", PKT_COPY, 0, 0, 0, min(MAX_COPY, size-off))

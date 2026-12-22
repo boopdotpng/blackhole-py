@@ -173,8 +173,36 @@ class _DebugVar(ContextVar[int|str]):
   def __gt__(self, x): return self.level > x
   def __lt__(self, x): return self.level < x
 
+class _LinkVar(ContextVar[int|str]):
+  """TT_LINK: -1 (off), single channel '11', multi-channel '11,13', or 'auto'/'all' for auto-discovered Ethernet links."""
+  def __init__(self, key:str, default_value:int=-1):
+    if key in ContextVar._cache: raise RuntimeError(f"attempt to recreate ContextVar {key}")
+    ContextVar._cache[key] = self
+    raw = os.getenv(key)
+    self.key = key
+    if raw is None: self.value = default_value
+    else:
+      s = raw.strip()
+      self.value = int(s) if (s.isdecimal() or (s.startswith("-") and s[1:].isdecimal())) else s
+  @property
+  def enabled(self) -> bool:
+    if isinstance(self.value, int): return self.value >= 0
+    s = str(self.value).strip().lower()
+    return bool(s) and s not in ("-1", "0", "off", "none", "false")
+  @property
+  def auto(self) -> bool: return isinstance(self.value, str) and self.value.strip().lower() in ("auto", "all")
+  @property
+  def channels(self) -> tuple[int, ...]:
+    if not self.enabled or self.auto: return ()
+    if isinstance(self.value, int): return (self.value,)
+    return tuple(int(p.strip()) for p in str(self.value).split(",") if p.strip())
+  def __bool__(self): return self.enabled
+  def __ge__(self, x): return (0 if self.enabled else -1) >= x
+  def __gt__(self, x): return (0 if self.enabled else -1) > x
+  def __lt__(self, x): return (0 if self.enabled else -1) < x
+
 TT_GRID = ContextVar("TT_GRID", "")
-TT_LINK = ContextVar("TT_LINK", -1)
+TT_LINK = _LinkVar("TT_LINK", -1)
 DEBUG, JIT = _DebugVar("DEBUG", 0), ContextVar("JIT", 1)
 CAPTURING, NO_COLOR = ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
 NO_MEMORY_PLANNER, LRU = ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)

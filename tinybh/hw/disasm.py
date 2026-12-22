@@ -18,7 +18,7 @@ _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
 FW_CALLS = {0x200+4*i:"FW_"+name for i,name in enumerate(
-  ("DMA","DMA2D","WAIT","BCAST","SEND","SHARE","STREAM","WRITE","PMC"))}
+  ("DMA","DMA2D","WAIT","BCAST","SEND","SHARE","STREAM","EXCHANGE","PMC"))}
 _LOADS = {op.name.lower() for op in rv32._LD_TBL}
 _R = {v:k.name.lower() for k,v in rv32._R_TBL.items()}
 _SHIFT = {v:k.name.lower() for k,v in rv32._SH_TBL.items()}
@@ -410,7 +410,7 @@ def _noc_note(ctx:_Ctx, call:int, regs:_Regs) -> str|None:
   if call == cfg.FW_STREAM: return f"NoC stream {direction}, descriptor {ctrl(0) or 'a0'}"
   if call == cfg.FW_SHARE: return f"{flow}DRAM -> L1 multicast, {value(3)} B{post}"
   if call == cfg.FW_SEND: return f"NoC send {value(3)} B to tile {value(0)}"
-  if call == cfg.FW_WRITE: return f"NoC0 write {value(3)} B"
+  if call == cfg.FW_EXCHANGE: return f"ERISC exchange {value(2)} B ({value(3)} workers)"
   if call == cfg.FW_DMA: return f"{flow}{direction}, {value(3)} B{post}"
   if call != cfg.FW_DMA2D: return None
   if (ptr:=arg(3)) is None or not PROG_HDR_BYTES <= ptr-LINK_BASE <= len(ctx.img)-16: return f"{flow}{direction}{post}"
@@ -574,7 +574,7 @@ def listing(stream:list[UOp], info:TTStreamsInfo|None=None) -> str:
   from tinybh.ir.ops import Ops
   # fw/src/hw.h. Only annotate pointer positions, since e.g. a byte count can equal an L1 address.
   pointers = {"FW_DMA":(2,4), "FW_DMA2D":(2,3,4), "FW_WAIT":(0,), "FW_BCAST":(0,3),
-              "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_WRITE":(2,)}
+              "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_EXCHANGE":(0,1,4)}
   ren = RV32Renderer()
   def reg(s:UOp) -> str:
     if (r:=rv32.vdef(s, ren)) is None: return ""

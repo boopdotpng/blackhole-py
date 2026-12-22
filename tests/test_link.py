@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np
 from tinybh import Context, Device, GlobalCounters, Tensor, TinyJit, Variable, UOp, dtypes, getenv, kernel, cores, tiles, l1, dst, exchange, loop, when
+from tinybh.helpers import TT_LINK
 from tinybh.ir.ops import Ops, graph_rewrite, pm_flatten_linear
 from tinybh.runtime.hcq import DepsTracker, pm_insert_copy_staging, sched_batches, device_of, get_call_outs_ins, Packets
 from tinybh.runtime.tt import PKT_LINK, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_COPY, TTQueue, RING_DEPTH, STAGE_CHUNK, STAGE_SLOTS
@@ -194,7 +195,7 @@ class TestSubmission(unittest.TestCase):
           self.assertEqual(struct.unpack_from("<QQii", mv, at), (x.uop.buffer._buf, y.uop.buffer._buf, i%2, 256))
         self.assertIs(dev.submitted[1], dev.submitted[-1])
 
-@unittest.skipUnless(getenv("TT_LINK", -1) >= 0 and Device.available(), "needs two linked cards")
+@unittest.skipUnless(TT_LINK >= 0 and Device.available(), "needs two linked cards")
 class TestLinkCards(unittest.TestCase):
   def test_exchange(self):
     # All packets differ, including the short tail after multiple wraps.

@@ -70,6 +70,24 @@ class TestHeterogeneousTopology(unittest.TestCase):
     self.assertEqual((p.cores, p.ctrl, p.flags, p.l1_end), (118, 256, PROG_DMA_ONLY | PROG_READ_PORTS, DATA_BASE + 8192))
     self.assertEqual(p.entries[0], PROG_HDR_BYTES)
 
+  def test_multilink_wave_interleaving(self):
+    """Transfers larger than K*MAX_COPY interleave MAX_COPY waves across links so all links stay busy in every wave."""
+    from tinybh.card import LINK_ASYNC, MAX_COPY, PKT_LINK, PKT_SIZE
+    from tinybh.queue import _Stream
+    s = _Stream.__new__(_Stream)
+    s.blob = bytearray()
+    size = 4 * MAX_COPY
+    s.add_link(True, 0x8000_0000_0000_0000, size, [75, 74])
+    pkts = [struct.unpack_from("<IIQII", s.blob, i) for i in range(0, len(s.blob), PKT_SIZE)]
+    self.assertEqual(len(pkts), 4)
+    half = size // 2
+    self.assertEqual([(p[0], p[1], p[2] - 0x8000_0000_0000_0000, p[3], p[4]) for p in pkts], [
+      (PKT_LINK, 1 | LINK_ASYNC, 0, MAX_COPY, 75),
+      (PKT_LINK, 1 | LINK_ASYNC, half, MAX_COPY, 74),
+      (PKT_LINK, 1 | LINK_ASYNC, MAX_COPY, MAX_COPY, 75),
+      (PKT_LINK, 1, half + MAX_COPY, MAX_COPY, 74),
+    ])
+
 @unittest.skipUnless(len(visible_cards()) >= 1, "requires a Blackhole card")
 class TestStandaloneCardAndQueue(unittest.TestCase):
   def test_standalone_exec_patch_and_copy(self):
