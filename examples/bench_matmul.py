@@ -1,13 +1,11 @@
-"""The matmul of extra/tt/matmul.py on random BF16 data: checked against numpy on some of the cores, and timed.
-DEV=:1+TT python3 -m extra.tt.bench_matmul"""
+"""The matmul of matmul.py on random BF16 data: checked against numpy on some of the cores, and timed.
+python3 -m examples.bench_matmul, on the second card DEV=:1+TT python3 -m examples.bench_matmul"""
 import contextlib, io
 import numpy as np
-from tinybh import Device, Tensor
+from tinybh import Device, Tensor, grid
+from tinybh.io import from_bf16 as f32, to_bf16 as bf16
 from tinybh.helpers import Context, GlobalCounters
 from examples.matmul import Plan, matmul
-
-def bf16(a:np.ndarray) -> np.ndarray: return (a.astype(np.float32).view(np.uint32) + 0x7fff >> 16).astype(np.uint16)
-def f32(a:np.ndarray) -> np.ndarray: return (a.astype(np.uint32) << 16).view(np.float32)
 
 def bench(p:Plan, runs:int=12, check:tuple[int, ...]|None=None) -> tuple[float, float, float]:
   """(median us, share of the FPU's peak, worst error against numpy)"""
@@ -37,7 +35,7 @@ def bench(p:Plan, runs:int=12, check:tuple[int, ...]|None=None) -> tuple[float, 
   return med, p.bm*p.bn*32*p.k*p.phases / (med * 1350), err
 
 if __name__ == "__main__":
-  for p in (Plan(), Plan(cores=130)):
+  for p in (Plan(), Plan(cores=(grid().cols-1)*10)):  # all, and only whole columns
     us, share, err = bench(p)
     print(f"{p.cores} cores {p.bm*64}x{p.bn*64}x{p.k*16} each, {p.phases} phases: {us:.1f} us, {share:.1%} of peak, "
           f"{2*p.cores*p.bm*p.bn*4096*p.k*16/us/1e6:.1f} TF/s, max error {err:.4f}", flush=True)

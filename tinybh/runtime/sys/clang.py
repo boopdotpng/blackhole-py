@@ -1,6 +1,6 @@
 import subprocess
 from tinybh.compiler.base import Compiler
-from tinybh.helpers import getenv, cpu_objdump
+from tinybh.helpers import getenv
 
 class ClangCompiler(Compiler):
   def __init__(self, arch:list[str], cachekey="compile_clang_obj"):
@@ -16,5 +16,3 @@ class ClangCompiler(Compiler):
   def compile(self, src:str) -> bytes:
     return subprocess.check_output([getenv("CC", 'clang'), '-c', '-x', 'c', '-O2', '-fPIC', '-ffreestanding', '-fno-math-errno', '-nostdlib',
                                     '-fno-ident', f'--target={self.arch}-none-unknown-elf', *self.args, '-', '-o', '-'], input=src.encode('utf-8'))
-
-  def disassemble(self, lib:bytes): cpu_objdump(lib)

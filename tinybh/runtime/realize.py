@@ -2,9 +2,9 @@ from __future__ import annotations
 from typing import cast, Iterator, Any, Sequence
 import decimal, struct
 from dataclasses import dataclass, replace, field
-from tinybh.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
-from tinybh.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
-from tinybh.ir.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
+from tinybh.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, to_name
+from tinybh.helpers import time_to_str, profiling, ProfilePointEvent, cpu_events, perf_counter_us
+from tinybh.ir.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu
 from tinybh.runtime.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
 from tinybh.dtype import AddrSpace, dtypes, truncate
 from tinybh.compiler.base import TinyELF
@@ -28,12 +28,13 @@ first_run_cache:set[bytes] = set()
 def track_stats(ctx:ExecContext, call:UOp, st:decimal.Decimal, ets:list[float|None]):
   if ctx.update_stats:
     is_hcq = call.arg.hcq is not None
-    estimates, n = estimate_uop(call), 1 if is_hcq else len(get_call_kernels(call))
+    estimates, n = estimate_uop(call), 1 if is_hcq else 0 if call.body.op is Ops.STORE else len(get_call_kernels(call))
     GlobalCounters.kernel_count += len(call.arg.hcq.kernels) if is_hcq else n
     GlobalCounters.global_ops += n*sym_infer(estimates.ops, ctx.var_vals)
     GlobalCounters.global_mem += n*sym_infer(estimates.mem, ctx.var_vals)
-    GlobalCounters.time_sum_s += sum(et for et in ets if et is not None)
-  if DEBUG < 2 and not PROFILE: return
+    # of a submit, the time its kernels took on the device. The first is the host's, handing them over
+    GlobalCounters.time_sum_s += sum(et for et in (ets[1:] if is_hcq else ets) if et is not None)
+  if DEBUG < 2 and not profiling(): return
 
   kernels = get_call_kernels(call) # everything below is the per kernel display: exec events for the profiler and DEBUG=2 lines
   args = [] if call.arg.hcq is not None else get_call_arg_uops(call)
@@ -43,11 +44,13 @@ def track_stats(ctx:ExecContext, call:UOp, st:decimal.Decimal, ets:list[float|No
     bufs = [_buffer(b, ctx.input_uops) for b in args] if stats is None else [cast(Buffer, ctx.input_uops[s].buffer) for s in stats[3]]
     display_name, estimates, key = (get_call_name(call, ctx.var_vals), estimate_uop(call), call.body.key) if stats is None else stats[:3]
     op_est, mem_est, lds_est = (sym_infer(x, ctx.var_vals) for x in (estimates.ops, estimates.mem, estimates.lds))
-    if PROFILE: # backdate the event to the start of the call, the viz matches a device range with the exec event before it
+    if profiling(): # backdate the event to the start of the call, the viz matches a device range with the exec event before it
       outputs, inputs = get_call_outs_ins(call) if stats is None else stats[4]
       cpu_events.append(ProfilePointEvent(device, "exec", len(cpu_events), {"program": key, "estimates": (op_est, mem_est, lds_est),
         "bufs": [b.trace_num for b in bufs], "name": display_name, "outputs": outputs, "inputs": inputs}, ts=st))
-    if DEBUG < (3 if stats is None and call.arg.hcq is not None else 2) or not ctx.update_stats: continue
+    # DEBUG=2 is what ran on the device. The host's part, submits and staging copies, is DEBUG=3
+    host = stats is None and (call.arg.hcq is not None or call.body.op is Ops.STORE)
+    if DEBUG < (3 if host else 2) or not ctx.update_stats: continue
     if et is None and not (call.arg.hcq is not None and call.arg.hcq.skip_wait):
       Device[device].synchronize()
       et, st = float(perf_counter_us() - st)*1e-6, perf_counter_us()
@@ -98,7 +101,7 @@ def exec_copy(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   dest, src = [_buffer(b, ctx.input_uops).ensure_allocated() for b in get_call_arg_uops(call)[:2]]
   if dest.get_storage().host is not None and src.get_storage().host is not None:
     for b in (dest, src): b.allocator.dev.synchronize()
-    with cpu_profile(f"{src.device} -> {dest.device}", f"{src.device}:COPY"): dest.host[:] = src.host[:]
+    dest.host[:] = src.host[:]
   elif dest._host_mv() is not None: src.allocator._copyout(dest.as_memoryview(allow_zero_copy=True), src._buf)
   else: dest.allocator._copyin(dest._buf, src.as_memoryview(allow_zero_copy=True))
   return []
@@ -135,10 +138,10 @@ def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   info = call.arg.hcq
   if ctx.wait and info.skip_wait: ctx = replace(ctx, wait=False)
   slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, call.src[1:])} if info.kernels and info.kernels[0][3] else {}
-  if PROFILE:
+  if profiling():
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
   ets = exec_kernel(ctx, call, ast, device=host_of(info.device[0]))
-  if not (ctx.wait or PROFILE): return ets
+  if not (ctx.wait or profiling()): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:
     if prof: Device[d].prof_ents[(slots[d], prof[0])] = ProfileGraphEntry(d, name, prof[0], prof[1], pkey)
@@ -216,7 +219,6 @@ pm_resolve_link = PatternMatcher([
   (UPat(Ops.AFTER, name="a"), resolve_after),
 ])
 
-@rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
 def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
   # link opens the devices the linear uses, opening a device registers its link buffers and rules
   for d in devices_of(linear): Device[d]

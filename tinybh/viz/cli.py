@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-import argparse, pathlib, signal, struct, json, os, itertools, heapq, re
-os.environ["VIZ"] = "0"
+"""The kernels of the last run with VIZ=1, PMC=1 or VIZ=2 (both), in the terminal.
+
+  python3 -m tinybh.viz.cli                      the kernels that took longest
+  python3 -m tinybh.viz.cli KERNEL               its steps, from the UOps you wrote to machine code
+  python3 -m tinybh.viz.cli KERNEL STEP          what a step made: its UOps, with -v every rewrite as a diff
+  python3 -m tinybh.viz.cli --asm KERNEL         its disassembly, --tab math for one RISC
+  python3 -m tinybh.viz.cli --pmc [KERNEL]       hardware counters
+
+KERNEL, STEP and --tab are regexes, a kernel's whole name is only that kernel."""
+import argparse, pathlib, signal, struct, json, os, heapq, re
+os.environ["VIZ"] = os.environ["PMC"] = "0"
 if hasattr(signal, "SIGPIPE"): signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 from typing import Iterator
 from tinybh.viz import serve as viz
 from tinybh.viz.serve import fmt_colored
 from tinybh.ir.ops import RewriteTrace
-from tinybh.helpers import temp, ansistrip, colored, time_to_str, ansilen, ProfilePointEvent, ProfileRangeEvent, TracingKey, unwrap, NO_COLOR, DEBUG
-from tinybh.helpers import Context
+from tinybh.helpers import temp, ansistrip, colored, time_to_str, ansilen, Context
+from tinybh.hw import pmc
 
 # profile decoder used in CLI and tests
 def decode_profile(data:bytes) -> dict:
@@ -35,17 +44,12 @@ def decode_profile(data:bytes) -> dict:
         name, ref, key, st, dur, fmt = u("<IIIIfI")
         v["events"].append({"name":strings[name], "ref":option(ref), "key":option(key), "st":st, "dur":dur, "fmt":json.loads(strings[fmt])})
     else:
-      v["linear"] = u("<B")[0]
       v["peak"] = u("<Q")[0]
       for _ in range(event_count):
-        if v["linear"]:
-          ts, value = u("<IQ")
-          v["events"].append({"event":"freq", "ts":ts, "value":value})
-        else:
-          alloc, ts, key = u("<BII")
-          if alloc: v["events"].append({"event":"alloc", "ts":ts, "key":key, "arg": {"nbytes":u("<Q")[0]}})
-          else: v["events"].append({"event":"free", "ts":ts, "key":key, "arg": {"users":[(k, strings[rep], num, mode) \
-              for k,rep,num,mode in [u("<IIIB") for _ in range(u("<I")[0])]]}})
+        alloc, ts, key = u("<BII")
+        if alloc: v["events"].append({"event":"alloc", "ts":ts, "key":key, "arg": {"nbytes":u("<Q")[0]}})
+        else: v["events"].append({"event":"free", "ts":ts, "key":key, "arg": {"users":[(k, strings[rep], num, mode) \
+            for k,rep,num,mode in [u("<IIIB") for _ in range(u("<I")[0])]]}})
   return {"dur":total_dur, "peak":global_peak, "layout":layout, "markers":markers}
 
 def to_str(k:str, v) -> str:
@@ -59,187 +63,117 @@ def marker_st(markers:list[dict], name:str) -> int:
   try: return next(e["ts"] for e in markers if e["name"] == name)
   except StopIteration: raise RuntimeError(f"marker not found: {name}") from None
 
-def get(data:dict, key:str):
-  for k,v in data.items():
-    if ansistrip(k) == key: return v
-  import difflib
-  match = difflib.get_close_matches(key, [ansistrip(k) for k in data], n=1, cutoff=0.6)
-  raise RuntimeError(f'item "{key}" not found in list'+(f", did you mean {match[0]!r}?" if match else ''))
+def matches(name:str, query:str) -> bool: return re.search(query, ansistrip(name), re.IGNORECASE) is not None
+def select(ctxs:list[dict], query:str) -> list[dict]:
+  if not (ret:=[c for c in ctxs if c["name"] == query] or [c for c in ctxs if matches(c["name"], query)]):
+    raise RuntimeError(f"no kernel like {query!r}, there " + (f"are {', '.join(c['name'] for c in ctxs)}" if ctxs else "are none"))
+  return ret
 
-def matches(name:str, query:str) -> bool: return bool(query) and re.search(query, name, re.IGNORECASE) is not None
-
-def fmt_top(k:dict) -> str:
-  return f"{fmt_colored(k['name'])}{' ' * max(0, 38-ansilen(k['name']))} {time_to_str(k['dur_ms']*1e-3, w=9)} {k['count']:7d} {k['pct']:6.2f}%"+\
+def fmt_row(k:dict) -> str:
+  return f"{fmt_colored(k['name'])}{' ' * max(0, 46-ansilen(k['name']))} {time_to_str(k['dur_ms']*1e-3, w=9)} {k['count']:7d} {k['pct']:6.2f}%"+\
       (" "*4+fmt_data(k['fmt']) if k['fmt'] else "")
-
-def fmt_all(k:dict) -> str:
-  if k["device"] in {"MARKER", "SOURCE"}: return f"--- {k['device']} {k['name']}"+(f"/{k['st_ms']:9.2f}ms" if k['st_ms'] else "")
-  ptm = colored(time_to_str(k["dur_ms"]*1e-3, w=9), "yellow" if k["dur_ms"] > 10 else None)
-  name = f"*** {k['device'][:7]:7s} "+k["name"]+" "*(46-ansilen(k["name"]))
-  return f"{name} tm {ptm}/{k['st_ms']:9.2f}ms"+(f" ({fmt_data(k['fmt'])})" if k["fmt"] else "")
+def fmt_launch(k:dict) -> str:
+  if k["device"] == "MARKER": return f"--- {k['name']} /{k['st_ms']:9.2f}ms"
+  return f"*** {k['device'][:7]:7s} {fmt_colored(k['name'])}{' '*(46-ansilen(k['name']))} tm {time_to_str(k['dur_ms']*1e-3, w=9)}/{k['st_ms']:9.2f}ms"+\
+      (f" ({fmt_data(k['fmt'])})" if k["fmt"] else "")
 
 @Context(ALLOW_DEVICE_USAGE=0)
 def main(args) -> None:
-  if len(args.paths) == 1: args.paths.append(None)
-  viz.load_rewrites(viz_data:=viz.VizData(viz.load_pickle(args.paths[1], default=RewriteTrace([], [], {}))))
+  def emit(val, to_str=str) -> None: print(json.dumps(val if isinstance(val, dict) else {"value":val}) if args.json else to_str(val))
+  events = viz.load_pickle(args.paths[0], default=[])
+  data = viz.load(viz.load_pickle(args.paths[1] if len(args.paths) > 1 else None, default=RewriteTrace([], {})), events)
+  if not events and not data.ctxs: raise RuntimeError("nothing recorded, run with VIZ=1, PMC=1 or VIZ=2 (both)")
 
-  def emit(val, to_str=str) -> str: return json.dumps(val if isinstance(val, dict) else {"value":val}) if args.json else to_str(val)
+  if args.pmc is not None:
+    if not (rows:=pmc.summarize(events, args.pmc)): raise RuntimeError(f"no counters{f' of a kernel like {args.pmc!r}' if args.pmc else ''}, record them with PMC=1")
+    if not args.json: print(pmc.table(rows))
+    for r in rows if args.json else (): emit(r)
+    return
 
-  def print_step(step:dict, reconstruct_matches=False) -> None:
-    data = viz.get_render(viz_data, step["query"], update_sink=False)
-    if isinstance(data.get("value"), Iterator):
-      for m in data["value"]:
-        if "uop" in m: print(emit(''.join(t["st"] for t in m["uop"])))
-        if not reconstruct_matches: return None
-        if m.get("diff"):
-          loc = pathlib.Path(m["upat"][0][0])
-          print(emit(f"{loc.parent.name}/{loc.name}:{m['upat'][0][1]}\n{m['upat'][1]}"))
-          for line in m["diff"]: print(emit(colored(line, "red" if line.startswith("-") else "green" if line.startswith("+") else None)))
-    if data.get("src") is not None: print(emit(data["src"]))
-    for tab in data.get("tabs", []):
-      if not args.tab or matches(tab["name"], args.tab): print(emit(tab, lambda t: t["src"]))
+  def print_step(c:dict, step:dict) -> None:
+    ret = viz.get_render(data, step["query"], update_sink=False)
+    if step["name"] == "hardware counters":
+      return emit({"kernel":c["name"], **ret}, lambda _: "\n".join("  ".join(f"{x:>12}" for x in r if not isinstance(x, dict)) for r in (ret["cols"], *ret["rows"])))
+    for tab in ret.get("tabs", []):
+      if not args.tab or matches(tab["name"], args.tab): emit({"kernel":c["name"], **tab}, lambda t: t["src"]+"\n")
+    for i,m in enumerate(ret.get("value", ())):
+      if i == 0: emit("".join(t["st"] for t in m["uop"]), fmt_colored)
+      elif not args.verbose: break
+      else:
+        loc = pathlib.Path(m["upat"][0][0])
+        emit(f"{loc.parent.name}/{loc.name}:{m['upat'][0][1]}\n{m['upat'][1]}")
+        for line in m["diff"]: emit(line, lambda l: colored(l, "red" if l.startswith("-") else "green" if l.startswith("+") else None))
 
-  profile_bytes = viz.get_profile(viz_data, viz.load_pickle(args.paths[0], default=[]))
-  if profile_bytes is None: raise RuntimeError(f"empty profile in {args.paths[0]}")
+  kernel, step = ((args.asm or None), "^machine code$") if args.asm is not None else (args.kernel, args.step)
+  if kernel is not None:
+    for c in select(data.ctxs, kernel):
+      steps = [s for s in c["steps"] if step is None or s["name"] == step] or [s for s in c["steps"] if matches(s["name"], step)]
+      if not steps: raise RuntimeError(f"{c['name']} has no step like {step!r}, but: {', '.join(s['name'] for s in c['steps'])}")
+      if not args.json: print(colored(f"# {c['name']}", "green"))
+      for s in steps:
+        if step is None: emit({"kernel":c["name"], "step":s["name"], "matches":s.get("match_count", 0)},
+                              lambda _: "  "*(s["depth"]+1) + s["name"] + (f" - {n}" if (n:=s.get("match_count", 0)) else ""))
+        else:
+          if len(steps) > 1 and not args.json: print(colored(f"## {s['name']}", "green"))
+          print_step(c, s)
+    return
+  if args.asm is not None: return emit("--asm which?\n" + "\n".join(f"  {c['name']}" for c in data.ctxs))
+
+  if (profile_bytes:=viz.get_profile(data, events)) is None: raise RuntimeError(f"nothing ran on the card in {args.paths[0]}")
   profile = decode_profile(profile_bytes)
-  profile["layout"].update([(f'{c["name"][5:]}{" SQTT" if s["name"].endswith("PKTS") else ""} {s["name"]}', s["_data"]) for c in viz_data.ctxs
-                            if c["name"].startswith("SQTT") for s in c["steps"] if s["name"].endswith(("PMC", "PKTS"))])
-  profile["layout"].update((s["source"],s["_data"]) for c in viz_data.ctxs for s in c["steps"] if "source" in s)
-  if args.list and not args.src: return print("\n".join(emit(fmt_colored(k)) for k in ["ALL"]+list(profile["layout"])))
+  if args.memory:
+    for n,l in profile["layout"].items():
+      if l["event_type"] != 1: continue
+      emit({"device":n, "peak":l["peak"]}, lambda x: f"{x['device']}, peak {x['peak']}\n{'TS':<10}  {'Event':<6}  {'Key':>8}  Info")
+      for e in l["events"]:
+        info = str(arg:=e.pop("arg", {}))
+        if e["event"] == "free": info = ', '.join([f"{fmt_colored(k)} {['read','write','write+read'][m]}@data{num}" for _,k,num,m in arg["users"]])
+        emit({**e, "info":info}, lambda e: f"{e['ts']:<10}  {e['event']:<6}  {e['key']:>8}  {e['info']}")
+    return
 
-  # ** SQTT printer
-  data = None if not args.src else get(profile["layout"], args.src[0])
-  if args.src and "SQTT" in args.src[0]:
-    # modern terminals support 24-bit color
-    def hex_colored(st:str, color:str) -> str: return f"\x1b[38;2;{int(color[1:3],16)};{int(color[3:5],16)};{int(color[5:7],16)}m{st}\x1b[0m"
-    print(emit(f"{'Clk':<12} {'Unit':<20} {'Op':<22} {'Dur':<4} {'Delay':<4} {'Info'}"))
-    print(emit("-" * 100))
-    pc_map:dict[int, str] = {}
-    pkt_idxs:dict[str, itertools.count] = {}
-    dispatch_to_inst:dict[str, tuple[str, int]] = {}
-    inst_st:int|None = None
-    for e in viz.sqtt_timeline(*unwrap(data)):
-      if isinstance(e, ProfilePointEvent) and e.key == 'pcMap': pc_map = e.arg
-      if not isinstance(e, ProfileRangeEvent): continue
-      if inst_st is None: inst_st = int(e.st)
-      assert isinstance(e.name, TracingKey)
-      op_name, ret, info = e.name.display_name, json.loads(e.name.ret[4:]) if e.name.ret else {}, ""
-      color = next((v for k,v in viz.wave_colors.items() if k in op_name), None)
-      op_str = hex_colored(op_name, color) if color and not NO_COLOR else op_name
-      inst, phase, delay = None, None, 0
-      idx = next(pkt_idxs.setdefault(e.device, itertools.count()))
-      if e.device.startswith("WAVE"):
-        inst = f"0x{pc:05x} {pc_map[pc]}" if (pc:=ret.get("pc")) is not None else f"{'':7} {op_name}"
-        dispatch_to_inst[f"{e.device}-{idx}"] = (inst, int(e.st))
-        phase = "DISPATCH"
-      if (link:=ret.get("link")) is not None:
-        inst, dispatch_st = dispatch_to_inst[link]
-        phase, delay = "EXEC", int(e.st) - dispatch_st
-      if inst and phase: info = f"{phase:<8} {inst}"
-      unit = e.device.replace(" ", "-")
-      row = {"clk":int(e.st)-inst_st, "cycle":int(e.st), "unit":unit, "op":op_name, "dur":int(unwrap(e.en)-e.st), "delay":delay or "", "info":info}
-      print(emit(row, lambda _: f"{row['clk']:<12} {unit:<20} {op_str}{' '*(22-ansilen(op_str))} {row['dur']:<4} {str(row['delay']):<4} {info}"))
-
-  # ** PMC printer
-  elif args.src and "PMC" in args.src[0]:
-    pmc = viz.unpack_pmc(unwrap(data), compact=not (args.query or args.json))
-    pmc_fmt:list[str] = []
-    if args.query: pmc["rows"] = [r for r in pmc["rows"] if matches(r[0], "".join(args.query))]
-    for name,val,*detail in pmc["rows"]:
-      if type(data).__name__ == "ProfileTTCounters" and not args.query:
-        if name != "Raw counters": pmc_fmt.append(f"{name:44s} {val:>14}")
-        continue
-      pmc_fmt += [f"{name} {val}"]+([" ".join(f"{k}={v}" for k,v in zip(detail[0]["cols"], r)) for r in detail[0]["rows"]] if detail else [])
-    print(emit(pmc, lambda _: "\n".join(pmc_fmt)))
-
-  # ** Memory printer
-  elif data is not None and data["event_type"] == 1:
-    print(emit({"peak":data["peak"]}, lambda _: f"Peak: {data['peak']}"+"\n"+f"{'TS':<10}  {'Event':<6}  {'Key':>8}  Info"))
-    for e in data["events"]:
-      info = str(arg:=e.pop("arg", {}))
-      if e["event"] == "free": info = ', '.join([f"{fmt_colored(k)} {['read','write','write+read'][m]}@data{n}" for _,k,n,m in arg["users"]])
-      print(emit({**e, "info":info}, lambda _: f"{e['ts']:<10}  {e['event']:<6}  {e.get('key', ''):>8}  {info}"))
-
-  # ** Profiler printer
-  else:
-    timelines = [(n,l) for n,l in profile["layout"].items() if isinstance(l, dict) and l.get("event_type") == 0]
-    markers = profile.get("markers", [])
-    interval:tuple[int, int]|None = None
-    if (rng:=args.interval): interval = (marker_st(markers, rng[0]), marker_st(markers, rng[1]) if len(rng) > 1 else profile["dur"])
-    def produce_top_kernels() -> Iterator[dict]:
-      tagged = ((n,e) for n,l in timelines for e in l["events"]) if not args.src else ((args.src[0],e) for e in unwrap(data)["events"])
-      agg:dict[tuple[str,str], tuple[float, int, int|None, dict[str, float]]] = {} # map (device, kernel name) to (total time, count, ref, est)
-      est_keys = ("FLOPS", "B/s mem", "B/s lds")
-      total = 0
-      for dev,e in tagged:
-        if interval and not interval[0] <= e["st"] <= interval[1]: continue
-        et = e["dur"] * 1e-3
-        t, c, ref, est = agg.get((dev,e["name"]), (0.0, 0, None, {}))
-        est.update({k:est.get(k, 0.0)+e["fmt"][k]*e["dur"]*1e-6 for k in est_keys if k in e["fmt"]})
-        agg[(dev,e["name"])] = (t+et, c+1, e["ref"], est)
-        total += et
-      items = sorted(agg.items(), key=lambda kv:kv[1][0], reverse=True)
-      num_rows = len(items) if args.t < 0 else args.t
-      for (dev,name),(t,c,ref,est) in items[:num_rows]:
-        display = f"{dev[:7]:7s} {fmt_colored(name)}" if not args.src else fmt_colored(name)
-        yield {"name":display, "dur_ms":t, "count":c, "pct":t/total*100.0, "ref":ref, "fmt":{k:int(est[k]/(t*1e-3)) for k in est_keys if k in est}}
-      if num_rows > 0 and items[num_rows:]:
-        other_t = sum(t for _,(t,_,_,_) in items[num_rows:])
-        other_c = sum(c for _,(_,c,_,_) in items[num_rows:])
-        yield {"name":"Other", "dur_ms":other_t, "count":other_c, "pct":other_t/total*100.0, "ref":None, "fmt":None}
-    def produce_all_kernels() -> Iterator[dict]:
-      event_streams = [[(e["st"], n, e) for e in l["events"]] for n,l in timelines] if not args.src \
-                      else [[(e["st"], args.src[0], e) for e in unwrap(data)["events"]]]
-      if not args.src:
-        for n,l in profile["layout"].items():
-          if not isinstance(l, dict) or l.get("event_type") != 0: yield {"device":"SOURCE", "name":n, "st_ms":0, "ref":None, "ext":None}
-      marker_stream = sorted([(m["ts"], "MARKER", m) for m in markers], key=lambda t:t[0])
-      for ts,dev,e in heapq.merge(*event_streams, marker_stream, key=lambda t:t[0]):
-        if interval is not None and not interval[0] <= ts <= interval[1]: continue
-        if dev == "MARKER":
-          yield {"device":dev, "name":fmt_colored(e["name"]), "st_ms":ts*1e-3, "ref":None, "ext":None}
-          continue
-        ext, fmt = [], e["fmt"]
-        if (tb:=fmt.pop("tb", [])):
-          while tb:
-            file, lineno, fxn, code = tb.pop()
-            line = f"{file.split('/')[-1]}:{lineno} {fxn}"
-            if fmt: ext.append(f"{line} {code}")
-            elif not file.startswith("<") and not fxn.startswith("<"): fmt["loc"] = line
-        yield {"device":dev, "name":fmt_colored(e["name"]), "dur_ms":e["dur"]*1e-3, "st_ms":e["st"]*1e-3, "fmt":fmt, "ref":e["ref"],
-               "ext":"\n".join(ext)}
-    fmt_row, query = fmt_top if args.t else fmt_all, "".join(args.query) if args.query else None
-    seen_refs:set[int] = set()
-    def render_event(k:dict, ls=args.list) -> None:
-      if len(args.src) > 1 and ansistrip(k["name"]) not in args.src and query is None: return None
-      if (debug_steps:=query is None or matches(ansistrip(k["name"]), query)): print(emit(k, to_str=fmt_row))
-      if k["ref"] is not None and k["ref"] not in seen_refs:
-        seen_refs.add(k["ref"])
-        for i,s in enumerate(viz_data.ctxs[k["ref"]]["steps"]):
-          if debug_steps:
-            if DEBUG >= 3 and s["name"] == "View Base AST": print_step(s)
-            if DEBUG >= 4 and s["name"] == "View Source": print_step(s)
-            if DEBUG >= 5 or ls: print(emit(" "*s["depth"]+s["name"]+(f" - {s['match_count']}" if s.get('match_count', 0) else '')))
-            if DEBUG >= 6 or (DEBUG >= 5 and s["name"] == "View Kernel Graph") or (s["name"] in args.src):
-              print_step(s, reconstruct_matches=s["name"] in args.src)
-            if DEBUG >= 7: print_step(s, reconstruct_matches=True)
-          elif query is not None and matches(s["name"], query): print_step(s, reconstruct_matches=DEBUG >= 7)
-      elif debug_steps and (DEBUG >= 3 and k.get("ext")): print(emit(k["ext"]))
-    for k in (produce_top_kernels if args.t else produce_all_kernels)(): render_event(k)
+  timelines, markers = [(n,l) for n,l in profile["layout"].items() if l["event_type"] == 0], profile["markers"]
+  st, et = 0, profile["dur"]
+  if (rng:=args.interval): st, et = marker_st(markers, rng[0]), marker_st(markers, rng[1]) if len(rng) > 1 else et
+  launches = heapq.merge(*([(e["st"], n, e) for e in l["events"]] for n,l in timelines), [(m["ts"], "MARKER", m) for m in markers], key=lambda t:t[0])
+  if args.timeline:
+    for ts,dev,e in launches:
+      if st <= ts <= et: emit({"device":dev, "name":e["name"], "dur_ms":e.get("dur", 0)*1e-3, "st_ms":ts*1e-3, "fmt":e.get("fmt")}, fmt_launch)
+    return
+  agg:dict[str, tuple[float, int, dict[str, float]]] = {}  # name to (total time, count, work done)
+  copied, copies = 0.0, 0
+  for ts,dev,e in launches:
+    if dev == "MARKER" or not st <= ts <= et: continue
+    if e["ref"] is None:
+      copied, copies = copied+e["dur"]*1e-3, copies+1
+      continue
+    t, c, work = agg.get(name:=e["name"] if len(timelines) == 1 else f"{dev} {e['name']}", (0.0, 0, {}))
+    agg[name] = (t+e["dur"]*1e-3, c+1, {k:work.get(k, 0.0)+v*e["dur"]*1e-6 for k,v in e["fmt"].items()})
+  total, items = sum(t for t,_,_ in agg.values()), sorted(agg.items(), key=lambda kv:kv[1][0], reverse=True)
+  shown = items if args.t < 0 else items[:args.t]
+  def rows() -> Iterator[dict]:
+    for name,(t,c,work) in shown: yield {"name":name, "dur_ms":t, "count":c, "pct":t/total*100, "fmt":{k:int(v/(t*1e-3)) for k,v in work.items()}}
+    if (rest:=items[len(shown):]): yield {"name":f"{len(rest)} more", "dur_ms":(t:=sum(x[0] for _,x in rest)), "count":sum(x[1] for _,x in rest), "pct":t/total*100, "fmt":None}
+  for r in rows(): emit(r, fmt_row)
+  if copies and not args.json: print(f"and {copies} copies in {copied:.2f} ms (--timeline)")
 
 def get_arg_parser() -> argparse.ArgumentParser:
-  parser = argparse.ArgumentParser(prog="python -m tinybh.viz.cli")
-  parser.add_argument("-s", "--src", nargs="+", default=[], metavar="NAME", help="Select a data source (default: all)")
-  parser.add_argument("--tab", metavar="REGEX", help="Select matching tabs in multi-part sources and disassemblies")
-  parser.add_argument("--list", "--ls", dest="list", action="store_true", help="List sources")
-  parser.add_argument("--interval", nargs="+", metavar=("START", "END"), help="Optional start and end marker")
-  parser.add_argument("-t", nargs="?", type=int, const=20, metavar="COUNT", help="Aggregate top kernels (optional count, default 20)")
-  parser.add_argument("-q", "--query", nargs="+", default=[], metavar="REGEX", help="Search query")
-  parser.add_argument("--paths", nargs="+", metavar=("PROFILE", "REWRITES"), help="Paths to profile and optional rewrites (default: latest files)",
+  parser = argparse.ArgumentParser(prog="python3 -m tinybh.viz.cli", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument("kernel", nargs="?", metavar="KERNEL")
+  parser.add_argument("step", nargs="?", metavar="STEP")
+  parser.add_argument("-v", "--verbose", action="store_true", help="every rewrite of a step")
+  parser.add_argument("-t", nargs="?", type=int, const=20, default=20, metavar="COUNT", help="how many kernels (default 20, -1 for all)")
+  parser.add_argument("--asm", nargs="?", const="", metavar="KERNEL", help="disassemble a kernel")
+  parser.add_argument("--tab", metavar="REGEX", help="only this part of a disassembly: overview, brisc, ncrisc, unpack, math or pack")
+  parser.add_argument("--pmc", nargs="?", const="", metavar="KERNEL", help="the hardware counters of all kernels, or some")
+  parser.add_argument("--timeline", action="store_true", help="every launch and copy, in order")
+  parser.add_argument("--memory", action="store_true", help="every buffer, and the kernels that used it")
+  parser.add_argument("--interval", nargs="+", metavar=("START", "END"), help="only between these profile_marker()s")
+  parser.add_argument("--json", action="store_true", help="JSON, a line each")
+  parser.add_argument("--paths", nargs="+", metavar=("PROFILE", "REWRITES"), help="other files than the last run's",
                       default=[temp("tinybh_profile.pkl", append_user=True), temp("tinybh_rewrites.pkl", append_user=True)])
-  parser.add_argument("--json", action="store_true", help="Emit profiler output as JSON")
   return parser
 
 if __name__ == "__main__":
   try: main(get_arg_parser().parse_args())
   except KeyboardInterrupt: pass
+  except RuntimeError as e: raise SystemExit(f"error: {e}") from None

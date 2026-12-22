@@ -1,35 +1,15 @@
 """VIZ snapshots of the TT schedule. These nodes never enter the executable program."""
 from __future__ import annotations
-from dataclasses import dataclass
 from collections import defaultdict
-from tinybh.compiler.base import Estimates
 from tinybh.compiler import UNPACK
-from tinybh.compiler.lower import NAMES, Edge, Loop, Lower, ops
+from tinybh.compiler.lower import NAMES, Edge, Loop, Lower, TTStreamsInfo, handoff, ops
 from tinybh.ir.ops import Ops, PatternMatcher, UOp, graph_rewrite, srender
 
-@dataclass(frozen=True)
-class TTStreamsInfo:
-  name:str
-  estimates:Estimates
-  params:tuple[tuple[int, str], ...]
-  buffers:tuple[tuple[int, int, int, str], ...]
-  counters:tuple[tuple[int, str], ...]
-  sems:tuple[tuple[int, str], ...]
-  def __str__(self): return f"{self.name}  {len(self.buffers)} buffers  {len(self.counters)} counters  {len(self.sems)} semaphores"
-  def ctrl_name(self, addr:int) -> str|None: return dict(self.counters).get(addr)
-
-def trace_schedule(k:Lower, sink:UOp, estimates:Estimates):
-  def handoff(e:Edge):
-    return f"{NAMES[e.p]} -> {NAMES[e.c]}  {e.name}" + (f"  lag {e.lag}" if e.lag else "")
+def trace_schedule(k:Lower, info:TTStreamsInfo):
   def label(e:Edge):
     return (f"sem{k.sem[e]}" if e.sem else f"counter {k.ctr[e]:#x}") + "  " + handoff(e)
-  params = {p.arg.slot:p for p in sink.toposort() if p.op is Ops.PARAM and p.arg.slot in k.kernargs}
-  info = TTStreamsInfo(sink.arg.name, estimates,
-    tuple((off, f"p{i} {params[i].dtype.name}{params[i].shape}") for i,off in k.kernargs.items()),
-    tuple((b.at, b.size if b.l1 else 0, b.u.arg.slot, b.name) for b in k.bufs.values()),
-    tuple((a, handoff(e)) for e,a in k.ctr.items()), tuple((s, handoff(e)) for e,s in k.sem.items()))
   layout = [UOp(Ops.NOOP, arg=f"{name} @ " + (f"{at:#x} + {size} B" if size else f"row {at}")) for at,size,_,name in info.buffers]
-  graph_rewrite(UOp(Ops.LINEAR, src=tuple(layout), arg=info), PatternMatcher([]), name="TT place L1 and Dst")
+  graph_rewrite(UOp(Ops.LINEAR, src=tuple(layout), arg=str(info)), PatternMatcher([]), name="place L1 and Dst")
   # Project the scheduled edges back onto the unlowered STORE graph. A loop handoff surrounds
   # the first/last participating store. A lagged wait belongs to the next trip, so don't create a cycle.
   before:dict[UOp,list[Edge]] = defaultdict(list)
@@ -49,8 +29,8 @@ def trace_schedule(k:Lower, sink:UOp, estimates:Estimates):
     for e in after.get(u, ()): signals[e] = UOp(Ops.BARRIER, src=(v,), arg="POST  "+label(e))
     mapped[u] = v
   root = mapped[k.ordered[-1]]
-  graph_rewrite(root.replace(src=(*root.src, *(signals[e] for e in k.es if e.lag))), PatternMatcher([]), name="TT tile graph with sync")
-  graph_rewrite(UOp(Ops.LINEAR, src=tuple(k.ordered)), PatternMatcher([]), name="TT linearize tiles")
+  graph_rewrite(root.replace(src=(*root.src, *(signals[e] for e in k.es if e.lag))), PatternMatcher([]), name="tile graph with sync")
+  graph_rewrite(UOp(Ops.LINEAR, src=tuple(k.ordered)), PatternMatcher([]), name="linearize tiles")
   # Keep a chain per RISC. A forward wait depends on its post. A return edge consumes a credit from an
   # earlier iteration, represented by a separate input so the graph stays acyclic.
   tails:dict[int,UOp] = {}
@@ -73,4 +53,4 @@ def trace_schedule(k:Lower, sink:UOp, estimates:Estimates):
       for e in k.es:
         if e.path[-1] is loop and e.at_p == i: posts[e] = emit(e.p, Ops.BARRIER, f"POST  {label(e)}")
   visit(k.root)
-  graph_rewrite(UOp.sink(*tails.values()), PatternMatcher([]), name="TT insert sync")
+  graph_rewrite(UOp.sink(*tails.values()), PatternMatcher([]), name="insert sync")

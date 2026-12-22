@@ -117,14 +117,14 @@ class DLL(ctypes.CDLL):
   def __init__(self, nm:str, paths:str|list[str], extra_paths=[], emsg="", **kwargs):
     self.nm, self.emsg = nm, emsg or f"try setting {nm.upper()+'_PATH'}?"
     if (path:= DLL.findlib(nm, paths if isinstance(paths, list) else [paths], extra_paths if isinstance(extra_paths, list) else [extra_paths])):
-      if DEBUG >= 3: print(f"loading {nm} from {path}")
+      if DEBUG >= 7: print(f"loading {nm} from {path}")
       try:
         super().__init__(path, **kwargs)
         self._loaded_[self.nm] = self
       except OSError as e:
         self.emsg = str(e)
-        if DEBUG >= 3: print(f"loading {nm} failed: {e}")
-    elif DEBUG >= 3: print(f"loading {nm} failed: not found on system")
+        if DEBUG >= 7: print(f"loading {nm} failed: {e}")
+    elif DEBUG >= 7: print(f"loading {nm} failed: not found on system")
 
   def bind(self, restype, *argtypes):
     def wrap(fn):

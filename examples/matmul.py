@@ -1,12 +1,12 @@
-"""BF16 matmul C = A @ B on every core, written in tinygrad.renderer.tt: rows share A over NoC0, columns share B over NoC1.
+"""BF16 matmul C = A @ B on every core: rows share A over NoC0, columns share B over NoC1.
 
 A core makes BM x BN tiles of C, a tile being 4 x 4 faces (64 x 64). The first part of K is streamed, a slab of A and B at a time, and added to
 C in L1. The last `tail` steps of B stay in L1 instead, so that tiles of C finish one after another and go out while the next is computed."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tinybh import dtypes
 from tinybh.ir.ops import UOp
-from tinybh.compiler import accumulate, core_id, core_x, core_y, dst, kernel, l1, mcast, mvmul, pack, put, share, tiles
+from tinybh.compiler import accumulate, core_id, core_x, core_y, dst, grid, kernel, l1, mcast, mvmul, pack, put, share, tiles
 from tinybh.hw.program import L1_END
 
 BF16, FACES = dtypes.bfloat16, 16
@@ -22,7 +22,7 @@ class Plan:
   chunk: int = 16
   depths: tuple[int, int, int, int] = (4, 2, 3, 2)
   phases: int = 3
-  cores: int = 138
+  cores: int = field(default_factory=lambda: grid().workers)
   def __post_init__(self):
     fits = self.tail % self.chunk == 0 and self.tail >= 2*self.chunk and (self.k - self.tail) % (self.slab*self.chunks) == 0
     assert fits, f"{self}: see its docstring"
@@ -41,7 +41,7 @@ class Plan:
 def matmul(p:Plan):
   def build(*params:UOp) -> UOp:
     C, A0, B0, A1, B1 = (tiles(t, *s, dtype=BF16) for t,s in zip(params, p.shapes.values()))
-    x, y, full = core_x(), core_y(), p.cores // 10  # the last column of 138 cores has 8
+    x, y, full = core_x(), core_y(), p.cores // 10  # the card's last column has 8
     rest = p.cores % 10
     width, height = (y < rest).where(full+1, full) if rest else full, x.eq(full).where(rest, 10) if rest else 10
     row = mcast(0, y, width, 1, y % width, y, 0)

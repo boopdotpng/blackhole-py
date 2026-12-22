@@ -32,13 +32,6 @@ const colored = n => d3.create("span").call(s => s.selectAll("span")
 const rect = (s) => (typeof s === "string" ? document.querySelector(s) : s).getBoundingClientRect();
 const viewBounds = () => [rect(".ctx-list-parent").right, rect(".metadata-parent").left];
 
-// dims of shapes on the canvas aren't tracked by the browser, we compute it
-const canvasRect = (s, pixelScale) => {
-  const { e } = selectShape(s), t = data.tracks.get(s.split("-")[0]);
-  const x = pixelScale(e.x), w = pixelScale(e.x+e.width)-x, y = t.offsetY+e.y;
-  return {x0:x, x1:x+w, y0:y, y1:y+e.height};
-};
-
 let timeout = null;
 const Status = {STARTED:0, COMPLETE:1, ERR:2}
 const updateProgress = (st, msg) => {
@@ -85,7 +78,6 @@ const drawGraph = (data) => {
       if (parents == null && children == null) return;
       const src = [...parents, ...children, d.id];
       nodes.classed("highlight", n => src.includes(n.id)).classed("child", n => children.includes(n.id));
-      if (!e.target.classList.contains("token")) labels.selectAll("rect.bg").classed("highlight", false);
       const matchEdge = (v, w) => (v===d.id && children.includes(w)) ? "highlight child " : (parents.includes(v) && w===d.id) ? "highlight " : "";
       d3.select("#edges").selectAll("path.edgePath").attr("class", e => matchEdge(e.v, e.w)+"edgePath");
       d3.select("#edge-labels").selectAll("g.port").attr("class",  (_, i, n) => matchEdge(...n[i].id.split("-"))+"port");
@@ -94,12 +86,10 @@ const drawGraph = (data) => {
     });
   nodes.selectAll("rect").data(d => [d]).join("rect").attr("width", d => d.width).attr("height", d => d.height).attr("fill", d => d.color)
     .attr("x", d => -d.width/2).attr("y", d => -d.height/2).classed("node", true);
-  const STROKE_WIDTH = 1.4, textSpace = g.graph().textSpace;
+  const STROKE_WIDTH = 1.4;
   const labels = nodes.selectAll("g.label").data(d => d.source == null ? [d] : []).join("g").attr("class", "label");
   labels.attr("transform", d => `translate(${d.labelX-d.labelWidth/2}, -${d.labelHeight/2+STROKE_WIDTH*2})`);
-  const rectGroup = labels.selectAll("g.rect-group").data(d => [d]).join("g").attr("class", "rect-group");
-  const tokens = labels.selectAll("g.text-group").data(d => [d]).join("g").attr("class", "text-group").selectAll("text").data(d => {
-    if (Array.isArray(d.label)) return [d.label];
+  labels.selectAll("g.text-group").data(d => [d]).join("g").attr("class", "text-group").selectAll("text").data(d => {
     const ret = [[]];
     for (const s of parseColors(d.label, defaultColor="initial")) {
       const color = darkenHex(s.color, 25);
@@ -109,19 +99,8 @@ const drawGraph = (data) => {
     }
     return [ret];
   }).join("text").style("font-family", g.graph().font).selectAll("tspan").data(d => d).join("tspan").attr("x", "0").attr("dy", g.graph().lh)
-    .selectAll("tspan").data(d => d).join("tspan").attr("dx", (d, i) => i > 0 && d.st !== "," ? textSpace: 0).text(d => d.st).classed("token", true)
+    .selectAll("tspan").data(d => d).join("tspan").text(d => d.st)
     .attr("xml:space", "preserve").attr("fill", d => d.color);
-  const tokensBg = rectGroup.selectAll("rect.bg").data((d, i, nodes) => {
-    const ret = [];
-    d3.select(nodes[i].parentElement).select("g.text-group").selectAll("tspan.token").each((d, i, nodes) => {
-      if (!d.keys?.length) return;
-      const b = nodes[i].getBBox(); ret.push({ keys:d.keys, x:b.x, y:b.y, width:b.width, height:b.height });
-    });
-    return ret;
-  }).join("rect").attr("class", "bg").attr("x", d => d.x).attr("y", d => d.y).attr("width", d => d.width).attr("height", d => d.height);
-  tokens.on("click", (e, { keys }) => {
-    tokensBg.classed("highlight", (d, i, nodes) => !nodes[i].classList.contains("highlight") && d.keys.some(k => keys?.includes(k)));
-  });
   nodes.selectAll("foreignObject.source-node").data(d => d.source != null ? [d] : []).join("foreignObject").attr("class", "source-node")
     .attr("x", d => -d.width/2).attr("y", d => -d.height/2).attr("width", d => d.width).attr("height", d => d.height)
     .each((d, i, nodes) => nodes[i].replaceChildren(codeBlock(d.source, d.lang)));
@@ -142,9 +121,6 @@ const drawGraph = (data) => {
       } else { if (state.expandedNodes.has(d.id)) state.expandedNodes.delete(d.id); else state.expandedNodes.add(d.id); }
       return setState({});
     }));
-  addTags(nodes.selectAll("g.ref").data(d => d.ref != null ? [d] : []).join("g").attr("class", "tag ref")
-    .attr("transform", d => `translate(${d.width/2-2}, ${-d.height/2+2})`).on("click", (e,d) => { e.stopPropagation(); switchCtx(d.ref); }).datum(d => ({ref:d.ref})),
-    "M-1.7 1.7 L1.7 -1.7 M-0.55 -1.7 H1.7 V0.55");
   // draw edges
   const line = d3.line().x(d => d.x).y(d => d.y).curve(d3.curveBasis), edges = g.edges();
   d3.select("#edges").selectAll("path.edgePath").data(edges).join("path").attr("class", "edgePath").attr("d", (e) => {
@@ -218,31 +194,12 @@ function formatMicroseconds(ts, showUs=true) {
   return parts.join(' ');
 }
 
-function formatCycles(cycles) {
-  const M = Math.floor(cycles / 1e6), K = Math.floor((cycles % 1e6) / 1e3), s = Math.round(cycles % 1e3);
-  const parts = [];
-  if (M) parts.push(`${M}M`);
-  if (K) parts.push(`${K}K`);
-  if (s || (!M && !K)) parts.push(`${s}`);
-  return parts.join(" ");
-}
-
 const formatUnit = (d, unit="") => d3.format(".3~s")(d)+unit;
-const skipFmt = new Set(["tb", "pc", "link"]);
-const formatData = (fmt) => Object.entries(fmt ?? {}).filter(([k]) => !skipFmt.has(k)).map(([k, v]) => typeof(v) === "string" ? `${k} ${v}` : formatUnit(v, k));
+const formatData = (fmt) => Object.entries(fmt ?? {}).filter(([k]) => k !== "tb").map(([k, v]) => typeof(v) === "string" ? `${k} ${v}` : formatUnit(v, k));
 
-const waveColor = (op) => {
-  let ret = data.waveColors.find(([pattern]) => op.includes(pattern))?.[1] ?? "#ffffff";
-  if (op.includes("OTHER_") || op.includes("_ALT")) { ret = darkenHex(ret, 75) }
-  if (op.includes("LDS_")) { ret = darkenHex(ret, 25) }
-  return ret
-};
-const colorScheme = {TINY:new Map([["Schedule","#1b5745"],["do_to_program","#1d2e62"],["lift","#292B62"],["DEFAULT","#354f52"]]),
+const colorScheme = {
   DEFAULT:["#2b2e39", "#2c2f3a", "#31343f", "#323544", "#2d303a", "#2e313c", "#343746", "#353847", "#3c4050", "#404459", "#444862", "#4a4e65"],
-  BUFFER:["#342483", "#3E2E94", "#4938A4", "#5442B4", "#5E4CC2", "#674FCA"],
-  GPC:new Map([["NONE","#1a7a2e"],["MEMORY_DEPENDENCY","#8b1a00"],["EXEC_DEPENDENCY","#006b6b"],["INST_FETCH","#7a7a00"],["SYNC","#6b006b"],
-    ["PIPE_BUSY","#7a4a00"],["MEMORY_THROTTLE","#5c0000"],["CONSTANT_MEMORY","#1a3d7a"],["NOT_SELECTED","#2e2e3a"],["OTHER","#4a4a55"],
-    ["SLEEPING","#1a1a2a"],["DEFAULT","#3a3a45"]]), WAVE:waveColor, VMEMEXEC:waveColor, ALUEXEC:waveColor}
+  BUFFER:["#342483", "#3E2E94", "#4938A4", "#5442B4", "#5E4CC2", "#674FCA"]}
 const cycleColors = (lst, i) => lst[i%lst.length];
 
 const rescaleTrack = (source, tid, k) => {
@@ -274,7 +231,7 @@ function tabulate(rows) {
   return root.node();
 }
 
-var data, focusedDevice, focusedShape, formatTime, canvasZoom, zoomLevel = d3.zoomIdentity;
+var data, focusedDevice, focusedShape, canvasZoom, zoomLevel = d3.zoomIdentity;
 
 const canvasDims = () => {
   const sideRect = rect("#device-list");
@@ -293,33 +250,12 @@ function selectShape(key) {
 // scaling function for time to pixels
 const timelineScale = () => d3.scaleLinear().domain([data.first, data.dur]).range([0, canvasDims()[0]]);
 
-function timeAtCycle(clk) {
-  if (clk < data.instSt || clk > data.instEt || data.tracks.get("Shader Clock") == null) return "-";
-  let cur = data.instSt, ns = 0, freq = null;
-  // walk through all frequency changes and accumulate time in nanoseconds
-  for (const [s, v] of data.tracks.get("Shader Clock").valueMap) {
-    if (freq != null && freq > 0 && cur < s) {
-      const et = Math.min(clk, s);
-      ns += (et - cur) * 1e9 / freq;
-      cur = et;
-      if (cur === clk) break;
-    }
-    freq = v;
-  }
-  // ending cycles use the last known frequency
-  if (cur < clk) ns += (clk - cur) * 1e9 / freq;
-  const remNs = Math.round(ns % 1000);
-  return ns/1000>1 ? formatMicroseconds(ns / 1000, true) + (remNs ? ` ${remNs}ns` : "") : Math.round(ns)+"ns";
-}
-
 function getZoomIdentity() {
   const xscale = timelineScale(), deviceRight = rect("#device-list").right, [viewLeft, sidebarLeft] = viewBounds();
   const viewRight = sidebarLeft || rect(".main-container").right;
   const x0 = Math.max(0, viewLeft-deviceRight), x1 = Math.min(canvasDims()[0], viewRight-deviceRight);
-  // for packets, set zoom to the full range of instruction events
-  const [st, et] = data.instSt != null ? [data.instSt, data.instEt] : [data.first, data.dur];
-  const k = (x1-x0)/(xscale(et)-xscale(st));
-  return d3.zoomIdentity.translate(x0-xscale(st)*k, 0).scale(k);
+  const k = (x1-x0)/(xscale(data.dur)-xscale(data.first));
+  return d3.zoomIdentity.translate(x0-xscale(data.first)*k, 0).scale(k);
 }
 
 const Modes = {0:'read', 1:'write', 2:'write+read'};
@@ -335,8 +271,6 @@ function setFocus(key) {
       const [st, et] = xscale.range().map(zoomLevel.invertX, zoomLevel).map(xscale.invert, xscale);
       if (x1 < st || x0 > et) zoomLevel = d3.zoomIdentity.translate(-xscale((x0+x1)/2-(et-st)/2)*zoomLevel.k, 0).scale(zoomLevel.k);
     }
-    const link = e?.arg.link ?? data.links.get(key);
-    data.link = link == null ? null : [key, link];
     focusedShape = key; d3.select("#timeline").call(canvasZoom.transform, zoomLevel);
     const tooltip = document.getElementById("tooltip");
     if (tooltip.dataset.key !== key) tooltip.style.display = "none";
@@ -346,14 +280,7 @@ function setFocus(key) {
   const html = d3.select(".info").html("");
   if (eventType === EventTypes.EXEC) {
     const [n, _, ...rest] = e.arg.tooltipText.split("\n");
-    const tableData = [["Name", colored(e.arg.label)], ["Duration", formatTime(e.width)]];
-    if (data.tracks.get("Shader Clock") != null) {
-      const p = d3.create("p");
-      p.append("span").text(timeAtCycle(e.x));
-      p.append("span").style("margin-left", "8px").style("color", "#f0f0f566").text(formatTime(e.x));
-      tableData.push(["Cycle", formatTime(e.x-data.instSt)], ["Time", p.node()]);
-    } else tableData.push(["Start Time", formatTime(e.x)]);
-    if (data.link != null) tableData.push(["Delay", `${formatTime(Math.abs(selectShape(data.link[0]).e.x - selectShape(data.link[1]).e.x))} Cycles`]);
+    const tableData = [["Name", colored(e.arg.label)], ["Duration", formatMicroseconds(e.width)], ["Start Time", formatMicroseconds(e.x)]];
     html.append(() => tabulate(tableData));
     let group = html.append("div").classed("args", true);
     for (const r of rest) group.append("p").text(r);
@@ -365,12 +292,10 @@ function setFocus(key) {
       });
     }
     if (e.arg.ctx != null) {
-      const i = e.arg.ctx; s = e.arg.step;
-      html.append("a").text(ctxs[i+1].steps[s].name).on("click", () => switchCtx(i, s));
-      const prgSrc = ctxs[i+1].steps.findIndex(s => s.name === "View Source");
-      if (prgSrc !== -1) html.append("a").text("View Source").on("click", () => switchCtx(i, prgSrc));
+      const i = e.arg.ctx;
+      for (const [j, step] of ctxs[i+1].steps.entries())
+        if (["kernel UOps", "machine code", "hardware counters"].includes(step.name)) html.append("a").text(step.name).on("click", () => switchCtx(i, j));
     }
-    if (e.arg.trace != null) html.append(() => traceBlock(e.arg.trace.slice(1).reverse()));
   }
   if (eventType === EventTypes.BUF) {
     const [nbytes, dur] = e.arg.tooltipText.split("\n");
@@ -386,36 +311,13 @@ function setFocus(key) {
       if (shape != null) p.style("cursor", "pointer").on("click", () => setFocus(shape));
     }
   }
-  // instructions list renderer
-  let instList = document.getElementById("insts");
-  if (data.pcMap == null) return d3.select(instList?.parentElement).html("");
-  if (instList == null) {
-    let contents = "";
-    for (let [pc, label] of Object.entries(data.pcMap)) {
-      pc = parseInt(pc);
-      const pcHex = pc.toString(16);
-      contents += `<div class="line"><span class="left" id="inst-${pc}"><span class="pc">${"0x"+pcHex.padStart(Math.max(4, Math.ceil(pcHex.length/4)*4), 0)}</span><span class="label">${label}</span></span></div>`;
-    }
-    instList = d3.create("pre").append("code").classed("hljs", true).style("margin-top", "20px").attr("id", "insts").html(contents).node();
-    metadata.insertBefore(instList.parentElement, html.node());
-  }
-  d3.select(instList).selectAll("span").classed("highlight", false);
-  let instLine = document.getElementById(`inst-${e?.arg.pc}`);
-  if (instLine == null && data.link != null) instLine = document.getElementById(`inst-${selectShape(data.link[1]).e.arg.pc}`);
-  if (instLine != null) {
-    instLine.classList.add("highlight");
-    const r = rect(instLine), c = rect(instList);
-    if (Math.max(c.top-r.bottom, r.top-c.bottom)>=-30) instList.scrollTop = instLine.offsetTop-instList.clientHeight/2+instLine.clientHeight/2;
-  }
 }
 
 const EventTypes = { EXEC:0, BUF:1 };
 
 async function renderProfiler(path, opts) {
   displaySelection("#profiler");
-  // support non realtime x axis units
-  formatTime = opts.unit === "ms" ? formatMicroseconds : formatCycles;
-  if (data?.path !== path) { data = {tracks:new Map(), axes:{}, path, first:null, links:new Map()}; focusedDevice = null; focusedShape = null; }
+  if (data?.path !== path) { data = {tracks:new Map(), axes:{}, path, first:null}; focusedDevice = null; focusedShape = null; }
   setFocus(focusedShape);
   // layout once!
   if (data.tracks.size !== 0) return updateProgress(Status.COMPLETE);
@@ -430,13 +332,10 @@ async function renderProfiler(path, opts) {
   const optional = (i) => i === 0 ? null : i-1;
   const dur = u32(), tracePeak = u64(), indexLen = u32(), layoutsLen = u32(); data.dur = dur;
   const textDecoder = new TextDecoder("utf-8");
-  const { strings, markers, ...extData } = JSON.parse(textDecoder.decode(new Uint8Array(buf, offset, indexLen))); offset += indexLen;
-  for (const [k,v] of Object.entries(extData)) data[k] = v;
+  const { strings, markers } = JSON.parse(textDecoder.decode(new Uint8Array(buf, offset, indexLen))); offset += indexLen;
   // place devices on the y axis and set vertical positions
   const [tickSize, padding, baseOffset] = [5, 8, markers.length ? 14 : 0];
-  const secondaryTick = data.tracks.get("Shader Clock") != null ? timeAtCycle : null;
-  const axisHeight = secondaryTick != null ? tickSize*2+(padding*2) : tickSize;
-  const deviceList = profiler.append("div").attr("id", "device-list").style("padding-top", axisHeight+padding+baseOffset+"px");
+  const deviceList = profiler.append("div").attr("id", "device-list").style("padding-top", tickSize+padding+baseOffset+"px");
   const canvas = profiler.append("canvas").attr("id", "timeline").node();
   // NOTE: scrolling via mouse can only zoom the graph
   canvas.addEventListener("wheel", e => (e.stopPropagation(), e.preventDefault()), { passive:false });
@@ -452,20 +351,18 @@ async function renderProfiler(path, opts) {
     const k = textDecoder.decode(new Uint8Array(buf, offset, nameLen)); offset += nameLen;
     const div = deviceList.append("div").attr("id", k).text(k).style("padding", padding+"px").style("width", opts.width);
     const { y:baseY, height:baseHeight } = rect(div.node());
-    const [dname, dnum] = k.split(":", 2);
-    const colors = colorScheme[dname] ?? colorScheme.DEFAULT;
+    const colors = colorScheme.DEFAULT;
     const offsetY = baseY-canvasTop+padding/2;
     const shapes = [], visible = [];
     const eventType = u8(), eventsLen = u32();
-    const [pcolor, scolor] = path.includes("sqtt") ? ["#00c72f", "#858b9d"] : ["#9ea2ad", null];
     // last row doesn't get a border
     const rowBorderColor = i<layoutsLen-1 ? "#22232a" : null;
     if (rowBorderColor != null) div.style("border-bottom", `1px solid ${rowBorderColor}`);
     if (eventType === EventTypes.EXEC) {
-      const levelHeight = (baseHeight-padding)*(opts.heightScale ?? 1);
-      const levels = [], ends = [];
-      data.tracks.set(k, { shapes, eventType, visible, offsetY, scolor, pcolor, rowBorderColor, ends });
-      let colorKey, ref;
+      const levelHeight = baseHeight-padding;
+      const levels = [];
+      data.tracks.set(k, { shapes, eventType, visible, offsetY, pcolor:"#9ea2ad", rowBorderColor });
+      let colorKey;
       for (let j=0; j<eventsLen; j++) {
         const e = {name:strings[u32()], ref:optional(u32()), key:optional(u32()), st:u32(), dur:f32(), fmt:JSON.parse(strings[u32()])};
         // find a free level to put the event
@@ -475,11 +372,9 @@ async function renderProfiler(path, opts) {
           depth = levels.length;
           levels.push(et);
         } else levels[depth] = et;
-        if (depth === 0 || opts.colorByName) colorKey = e.name.split(" ")[0];
+        if (depth === 0) colorKey = e.name.split(" ")[0];
         if (!colorMap.has(colorKey)) {
-          const color = typeof colors === "function" ? colors(colorKey)
-                      : colors instanceof Map ? (colors.get(colorKey) || colors.get("DEFAULT")) : cycleColors(colors, colorMap.size);
-          colorMap.set(colorKey, d3.rgb(color));
+          colorMap.set(colorKey, d3.rgb(cycleColors(colors, colorMap.size)));
         }
         const fillColor = colorMap.get(colorKey).brighter(0.3*depth).toString();
         let label = coloredNames.get(e.name);
@@ -490,36 +385,22 @@ async function renderProfiler(path, opts) {
             return parts;
           }); coloredNames.set(e.name, label);
         }
-        let shapeRef = e.ref;
-        if (shapeRef != null) { ref = {ctx:e.ref, step:0}; shapeRef = ref; }
-        else if (ref != null) {
-          const start = ref.step>0 ? ref.step+1 : 0;
-          const steps = ctxs[ref.ctx+1].steps;
-          for (let si=start; si<steps.length; si++) {
-            if (steps[si].name == e.name) { ref.step = si; shapeRef = ref; break; }
-          }
-        }
-        // tiny device events go straight to the rewrite rule
-        const key = k.startsWith("TINY") ? null : `${k}-${j}`;
-        const trace = e.fmt.tb, pc = e.fmt.pc, link = e.fmt.link;
-        if (link != null) data.links.set(link, key);
-        const arg = { tooltipText:[" N:"+shapes.length, formatTime(e.dur), ...formatData(e.fmt)].join("\n"), label, pc, trace, link, bufs:[], key, ctx:shapeRef?.ctx, step:shapeRef?.step };
+        const key = `${k}-${j}`;
+        const arg = { tooltipText:[" N:"+shapes.length, formatMicroseconds(e.dur), ...formatData(e.fmt)].join("\n"), label, bufs:[], key, ctx:e.ref, step:e.ref != null ? 0 : null };
         if (e.key != null) shapeMap.set(e.key, key);
         // offset y by depth
-        shapes.push({x:e.st, y:levelHeight*depth, width:e.dur, height:levelHeight, arg, label:opts.hideLabels ? null : label, fillColor });
-        if (e.name.includes("WAVEEND")) ends.push(e.st+e.dur);
+        shapes.push({x:e.st, y:levelHeight*depth, width:e.dur, height:levelHeight, arg, label, fillColor });
         if (j === 0) data.first = data.first == null ? e.st : Math.min(data.first, e.st);
       }
       div.style("height", levelHeight*levels.length+padding+"px").style("pointerEvents", "none");
     } else {
-      const linear = u8(), peak = u64();
+      const peak = u64();
       const timestamps = [], valueMap = new Map();
       // start by unpacking the raw events
       const memEvents = [];
       let x = 0, y = 0, shapeIdx = 0;
       const allocs = new Map();
       for (let j=0; j<eventsLen; j++) {
-        if (linear) { const ts = u32(), value = u64(); timestamps.push(ts); valueMap.set(ts, value); continue; }
         const alloc = u8(), ts = u32(), key = u32();
         if (alloc) {
           const nbytes = u64();
@@ -537,11 +418,11 @@ async function renderProfiler(path, opts) {
         }
       }
       timestamps.push(dur);
-      const height = linear ? (baseHeight-padding)*(opts.heightScale ?? 1)*2 : heightScale(peak);
+      const height = heightScale(peak);
       const yscale = d3.scaleLinear().domain([0, peak]).range([height, 0]);
       // generic polygon merger
       const base0 = yscale(0);
-      const sum = {x:[], y0:[], y1:[], fillColor:linear ? null : "#2b1b72"};
+      const sum = {x:[], y0:[], y1:[], fillColor:"#2b1b72"};
       for (let i=0; i<timestamps.length-1; i++) {
         const yv = yscale(valueMap.get(timestamps[i]));
         sum.x.push(timestamps[i], timestamps[i+1]); sum.y1.push(yv, yv); sum.y0.push(base0, base0);
@@ -574,16 +455,15 @@ async function renderProfiler(path, opts) {
         for (const [num, {nbytes, y, x:steps, users}] of buf_shapes) {
           const x = steps.map(s => timestamps[s]);
           const dur = x.at(-1)-x[0];
-          const arg = { tooltipText:`${formatUnit(nbytes, 'B')}\n${formatTime(dur)}`, users, key:`${k}-${bufShapes.length}` };
+          const arg = { tooltipText:`${formatUnit(nbytes, 'B')}\n${formatMicroseconds(dur)}`, users, key:`${k}-${bufShapes.length}` };
           bufShapes.push({ x, y0:y.map(yscale), y1:y.map(y0 => yscale(y0+nbytes)), arg, fillColor:cycleColors(colorScheme.BUFFER, bufShapes.length) });
         }
         return bufShapes;
       };
       if (timestamps.length > 0) data.first = data.first == null ? timestamps[0] : Math.min(data.first, timestamps[0]);
-      data.tracks.set(k, { shapes:[sum], eventType, linear, visible, offsetY, pcolor:linear ? "#4fa3cc" : "#c9a8ff", height, peak, scaleFactor:maxheight*4/height,
-                           get views() { return [[sum], linear ? null : buildBufShapes()]; }, valueMap, rowBorderColor, unit:linear ? "Hz" : "B" });
+      data.tracks.set(k, { shapes:[sum], eventType, visible, offsetY, pcolor:"#c9a8ff", height, peak, scaleFactor:maxheight*4/height,
+                           get views() { return [[sum], buildBufShapes()]; }, valueMap, rowBorderColor, unit:"B" });
       div.style("height", height+padding+"px").style("cursor", "pointer").on("click", (e) => {
-        if (linear) return;
         const newFocus = e.currentTarget.id === focusedDevice ? null : e.currentTarget.id;
         let offset = 0;
         for (const [tid, track] of data.tracks) {
@@ -599,14 +479,6 @@ async function renderProfiler(path, opts) {
     }
   }
   for (const m of markers) m.label = m.name.split(/(\s+)/).map(st => ({ st, color:m.color, width:ctx.measureText(st).width }));
-  if (data.pcMap != null) setFocus(focusedShape);
-  // secondary axis mapping
-  let instRange = null;
-  for (const [k, { shapes }] of data.tracks) if (k !== "Shader Clock" && path.includes("sqtt")) {
-    const first = shapes[0].x, last = shapes.at(-1).x+shapes.at(-1).width;
-    instRange = instRange == null ? [first, last] : [Math.min(first, instRange[0]), Math.max(last, instRange[1])];
-  }
-  if (instRange != null) [data.instSt, data.instEt] = instRange;
   updateProgress(Status.COMPLETE);
   // draw events on a timeline
   const dpr = window.devicePixelRatio || 1;
@@ -636,11 +508,10 @@ async function renderProfiler(path, opts) {
     const visibleYStart = profilerEl.scrollTop-canvasTop + rect(profilerEl).top, visibleYEnd = visibleYStart+profilerEl.clientHeight;
     ctx.textBaseline = "middle";
     // draw shapes
-    for (const [k, { shapes, eventType, linear, visible, offsetY, valueMap, pcolor, scolor, unit, rowBorderColor, ends }] of data.tracks) {
+    for (const [k, { shapes, eventType, visible, offsetY, valueMap, pcolor, unit, rowBorderColor }] of data.tracks) {
       visible.length = 0;
       const trackHeight = rect(document.getElementById(k)).height;
       if (offsetY+trackHeight < visibleYStart || offsetY > visibleYEnd) continue;
-      const link0 = data.link?.[0]; const link1 = data.link?.[1], highlightRect = focusedShape != null || data.link != null, splitRects = scolor != null;
       if (eventType === EventTypes.BUF) { // generic polygon
         for (const e of shapes) {
           if (e.x[0]>et || e.x.at(-1)<st) continue;
@@ -653,9 +524,9 @@ async function renderProfiler(path, opts) {
             if (arg == null && valueMap != null) arg = {tooltipText: formatUnit(valueMap.get(e.x[i-1]), unit)}
             visible.push({ x0:x[i-1], x1:x[i], y0:offsetY+e.y1[i-1], y1:offsetY+e.y0[i], arg });
           }
-          if (linear) { ctx.strokeStyle = pcolor; ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1; }
           // walk the path back and fill the complete shape
-          else { for (let i=x.length-1; i>=0; i--) ctx.lineTo(x[i], offsetY+e.y0[i]); ctx.closePath(); ctx.fillStyle = e.fillColor; ctx.fill(); }
+          for (let i=x.length-1; i>=0; i--) ctx.lineTo(x[i], offsetY+e.y0[i]);
+          ctx.closePath(); ctx.fillStyle = e.fillColor; ctx.fill();
           if (focusedShape != null && e.arg?.key === focusedShape) { ctx.strokeStyle = pcolor; ctx.stroke(); }
         }
       } else { // contiguous rect
@@ -669,16 +540,7 @@ async function renderProfiler(path, opts) {
           ctx.fillRect(x, y, width, e.height);
           // add label
           drawText(ctx, e.label, x+2, y+e.height/2, width);
-          // draw highlights
-          if (highlightRect) {
-            const key = e.arg.key; if (key === focusedShape || key === link0 || key === link1) { ctx.strokeStyle = pcolor; ctx.strokeRect(x, y, width, e.height); continue; }
-          }
-          if (splitRects && width > 10) { ctx.strokeStyle = scolor; ctx.strokeRect(x, y, width, e.height); }
-        }
-        for (let i=0; i<ends.length; i++) {
-          const end = ends[i]; if (end<st || end>et) continue;
-          const x = xscale(end)+0.5;
-          drawLine(ctx, [x, x], [offsetY-padding/2-0.5, offsetY+trackHeight-padding/2-0.5], { color:"#22232a" });
+          if (focusedShape != null && e.arg.key === focusedShape) { ctx.strokeStyle = pcolor; ctx.strokeRect(x, y, width, e.height); }
         }
       }
       // draw row line
@@ -687,35 +549,20 @@ async function renderProfiler(path, opts) {
         drawLine(ctx, [0, canvasWidth], [y, y], { color:rowBorderColor });
       }
     }
-    // draw the link
-    if (data.link != null) {
-      const [a, b] = [canvasRect(data.link[0], xscale), canvasRect(data.link[1], xscale)];
-      const [left, right] = a.x0 <= b.x0 ? [a, b] : [b, a];
-      const startX = left.x1, endX = right.x0;
-      const leftY = (left.y0+left.y1)/2, rightY = (right.y0+right.y1)/2;
-      const dx = endX-startX, bend = Math.max(12, Math.min(40, dx/2));
-      ctx.beginPath(); ctx.moveTo(startX, leftY); ctx.bezierCurveTo(startX+bend, leftY, endX-bend, rightY, endX, rightY); ctx.strokeStyle = "#858b9d"; ctx.stroke();
-    }
     // draw axes
     ctx.translate(0, baseOffset);
-    const y = secondaryTick != null ? tickSize+padding : 0;
-    drawLine(ctx, xscale.range(), [y, y]);
+    drawLine(ctx, xscale.range(), [0, 0]);
     let lastLabelEnd = -Infinity;
     for (const tick of xscale.ticks()) {
       if (!Number.isInteger(tick)) continue;
       const x = xscale(tick);
-      drawLine(ctx, [x, x], [y, y+tickSize]);
+      drawLine(ctx, [x, x], [0, tickSize]);
       const labelX = x+ctx.lineWidth+2;
       if (labelX <= lastLabelEnd) continue;
-      const label = formatTime(tick, et-st <= 1e3);
+      const label = formatMicroseconds(tick, et-st <= 1e3);
       ctx.textBaseline = "top";
-      ctx.fillText(label, labelX, y+tickSize);
+      ctx.fillText(label, labelX, tickSize);
       lastLabelEnd = labelX + ctx.measureText(label).width + 4;
-      if (secondaryTick != null) {
-        drawLine(ctx, [x, x], [y, y-tickSize]);
-        const label = secondaryTick(tick, st, et); ctx.fillText(label, labelX, 0);
-        lastLabelEnd = Math.max(lastLabelEnd, labelX + ctx.measureText(label).width + 4);
-      }
     }
     if (data.axes.y != null) {
       drawLine(ctx, [0, 0], data.axes.y.range);
@@ -960,8 +807,6 @@ const showIndexing = createToggle("show-indexing", "Show indexing (r)");
 const showCallSrc = createToggle("show-call-body", "Show CALL bodies (c)"); showCallSrc.toggle.checked = false;
 const showSink = createToggle("show-sink", "Show SINK (s)");
 showSink.toggle.checked = false;
-const showGraph = createToggle("show-graph", "Show graph (g)");
-showGraph.toggle.onchange = () => displaySelection(rect("#graph").width > 0 ? "#custom" : "#graph");
 
 function appendSteps(root, idx, steps) {
   const stack = [];
@@ -971,7 +816,7 @@ function appendSteps(root, idx, steps) {
     u.li = list.appendChild(document.createElement("ul"));
     u.li.id = `step-${idx}-${j}`
     const p = u.li.appendChild(document.createElement("p"));
-    p.appendChild(colored(`${u.name}`+(u.match_count ? ` - ${u.match_count}` : '')));
+    p.appendChild(colored((u.label ?? u.name)+(u.match_count ? ` - ${u.match_count}` : '')));
     p.onclick = (e) => {
       e.stopPropagation();
       const subrewrites = getSubrewrites(e.currentTarget.parentElement);
@@ -1002,7 +847,7 @@ async function main() {
       }
       appendSteps(ul, i, steps);
     }
-    return setState({ currentCtx:-1 });
+    return setState({ currentCtx:0 });
   }
   // ** center graph
   const { currentCtx, currentStep, currentRewrite, expandSteps } = state;
@@ -1017,22 +862,16 @@ async function main() {
     if (url.pathname+url.search !== ckey) e.close();
     else if (e.readyState === EventSource.OPEN) activeSrc = e;
   }
-  if (ctx.name === "Profiler") return renderProfiler("/get_profile", {unit:"ms", width:"132px"});
+  if (ctx.name === "Profiler") return renderProfiler("/get_profile", {width:"132px"});
   if (workerUrl == null) await initWorker();
   if (ckey in cache) {
     ret = cache[ckey];
   }
-  if (!ckey.startsWith("/graph")) {
+  if (!ckey.startsWith("/rewrites")) {
     if (!(ckey in cache)) cache[ckey] = ret = await fetchValue(ckey);
-    // timeline with cycles on the x axis
-    if (ret instanceof ArrayBuffer) return renderProfiler(ckey, {heightScale:0.5, hideLabels:true, colorByName:true});
     const metaTable = (m) => tabulate(m.map((e) => [e.label.trim(), typeof e.value === "string" ? e.value : formatUnit(e.value)]));
     metadata.replaceChildren(...((ret.metadata ?? []).map(metaTable)));
-    // graph render
-    if (ret.data != null) {
-      metadata.prepend(showGraph.label);
-      renderDag(ret, { recenter:true });
-    } else displaySelection("#custom");
+    displaySelection("#custom");
     // table / plaintext render
     const root = d3.create("div").classed("raw-text", true);
     function renderTable(root, ret) {
@@ -1057,7 +896,7 @@ async function main() {
           }
           const td = tr.append("td").classed(ret.cols[i], true);
           // string format scalar values
-          td.append(() => typeof value === "string" ? colored(value) : d3.create("p").text(ret.cols[i] === "Duration" ? formatMicroseconds(value) : formatUnit(value)).node());
+          td.append(() => typeof value === "string" ? colored(value) : d3.create("p").text(formatUnit(value)).node());
         }
       }
       return table;
@@ -1236,8 +1075,6 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) showCallSrc.toggle.click();
   // s key toggles SINK
   if (event.key === "s") showSink.toggle.click();
-  // g key toggles graph
-  if (event.key === "g") showGraph.toggle.click();
   // cmd shift \ toggles sidebars
   if (event.code === "Backslash" && event.metaKey && event.shiftKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault();

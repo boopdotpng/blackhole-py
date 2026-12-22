@@ -1,7 +1,7 @@
 """Kernels written in TT UOps: what the compiler makes of them, and that the card computes the right thing."""
 import unittest
 import numpy as np
-from tinybh import Device, Tensor, dtypes
+from tinybh import Device, Tensor, dtypes, grid
 from tinybh.compiler import rv32
 from tinybh.compiler import MATH, PACK, UNPACK, lower, tensix as B
 from tinybh.hw import tensix as tt
@@ -76,7 +76,7 @@ class TestGemv(unittest.TestCase):
     self.check(2, 3, 32, act=None, cols=3, fill=float("-inf"))
   def test_relaunch(self):
     # a corrupted replay load hangs a later launch, a DMA post held back a long one
-    self.check(138, 2, 64, launches=25, reps=300)
-    self.check(138, 3, 32, launches=25)
+    self.check(grid().workers, 2, 64, launches=25, reps=300)
+    self.check(grid().workers, 3, 32, launches=25)
 
 if __name__ == "__main__": unittest.main()

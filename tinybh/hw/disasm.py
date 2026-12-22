@@ -11,7 +11,7 @@ from tinybh.ir.ops import srender
 from tinybh.hw import cfg, tensix
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
 if TYPE_CHECKING:
-  from tinybh.hw.viz import TTStreamsInfo
+  from tinybh.compiler.lower import TTStreamsInfo
 
 ABI = rv32._NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
@@ -533,6 +533,10 @@ def _listing(ctx:_Ctx, entry:int, end:int) -> tuple[str,int,int]:
     line = f"  {pc:04x}    {w:08x}  {indent}{text}"
     lines.append(f"{line:<60}  # {note}" if note else line)
   return "\n".join(lines), len(words)-ntt, ntt
+
+def code_sizes(img:bytes) -> list[tuple[str, int, int]]:
+  """(RISC, RV32 instructions, Tensix ones among its code) of a program"""
+  return [(t["name"].split()[0], *(m["value"] for m in t["metadata"])) for t in disassemble(img)[1:]]
 
 def disassemble(img:bytes, info:TTStreamsInfo|None=None) -> list[dict]:
   if len(img) < PROG_HDR_BYTES: raise ValueError("truncated TT program")

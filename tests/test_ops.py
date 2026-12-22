@@ -2,9 +2,11 @@
 import math, struct, unittest
 import numpy as np
 from tinybh import Device, Tensor, TinyJit, Variable, dtypes
+from tinybh.io import pack_bfp, to_device, unpack_bfp
+from tinybh.dtype import AddrSpace
 from tinybh.compiler.rv32 import FENCE, fw_call, mem_ld, mem_st, rodata
 from tinybh.compiler import (accumulate, addr, bfp, BRISC, config, config_dyn, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast,
-                                  dst_reduce, dyn, elwadd, elwmul, elwsub, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lregs as L, MATH,
+                                  dst_reduce, dyn, elwadd, elwmul, elwsub, first, grid, kernel, kernel_5risc, l1, launch, load_lreg, load_uir, lregs as L, MATH,
                                   mcast_col, mcast_row, mvmul, NCRISC, pack, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq,
                                   sfpmacro, sfpu, share, tileize, tiles, transpose, tx, UNPACK, when)
 from tinybh.compiler import math as M
@@ -27,20 +29,6 @@ def run(fxn, out:tuple[int, ...], *xs:np.ndarray, cores=1, launches=1) -> np.nda
     y = Tensor.custom_kernel(Tensor.empty(math.prod(out), dtype=F32), *ts, fxn=kernel("t", build, cores))[0].realize()
     Device[Device.DEFAULT].synchronize()  # a hang shows here, where the card recovers from it
   return y.numpy().reshape(out)
-def to_bfp(x:np.ndarray, bits:int) -> np.ndarray:
-  """Faces (..., n, 16, 16) as L1 holds them, uint8 (..., bytes / 16, 16): every row's exponent, then sign and magnitude, the low nibble first"""
-  e = np.frexp(np.abs(x).max(-1, keepdims=True))[1] + 126  # so that the row's largest magnitude is in [1, 2)
-  mag = np.minimum(np.round(np.abs(x) * 2.0**(127 - e + bits-2)), 2**(bits-1) - 1).astype(np.uint8)
-  d = (mag | (x < 0).astype(np.uint8) << bits-1).reshape(*x.shape[:-3], -1)
-  if bits == 4: d = d[..., ::2] | d[..., 1::2] << 4
-  return np.concatenate([e.astype(np.uint8).reshape(*x.shape[:-3], -1), d], -1).reshape(*x.shape[:-3], -1, 16)
-def from_bfp(b:np.ndarray, bits:int) -> np.ndarray:
-  b = b.reshape(*b.shape[:-2], -1)
-  n = b.shape[-1] // (16 + 32*bits)
-  e, d = b[..., :16*n].astype(np.int32), b[..., 16*n:]
-  if bits == 4: d = np.stack([d & 15, d >> 4], -1).reshape(*d.shape[:-1], -1)
-  mag, neg = (d & (1 << bits-1) - 1).astype(np.float32), d >> bits-1
-  return np.where(neg, -mag, mag).reshape(*b.shape[:-1], n, 16, 16) * 2.0**(e.reshape(*b.shape[:-1], n, 16, 1) - 127 - (bits-2)).astype(np.float32)
 def close(got, ref, tol=1e-6): np.testing.assert_allclose(got, ref, atol=tol*max(1e-30, float(np.abs(ref).max())), rtol=0)
 
 def one(t:UOp, *i) -> UOp:
@@ -154,14 +142,14 @@ class TestOps(unittest.TestCase):
   # ***** block floats *****
   def gemv(self, bits, tr, k=9, srcb=False, r=1):
     # k tiles of 4 faces through SrcA, one row of bf16 (or r) through SrcB. Rows of very different size show whose exponent is used
-    B = from_bfp(to_bfp(rand(k, 4, 16, 16, seed=1) * 2.0**np.random.default_rng(2).integers(-6, 6, (k, 4, 16, 1)), bits), bits)
+    B = unpack_bfp(pack_bfp(rand(k, 4, 16, 16, seed=1) * 2.0**np.random.default_rng(2).integers(-6, 6, (k, 4, 16, 1)), bits), bits)
     A = rand(k, r, 16)
     def kern(y, a, b):
       i = UOp.range(k, 0)
       w = bfp(put(l1(3, dtype=U8, rows=b.shape[-2], depth=2), b.reshape(k//3, 3, -1, 16)[i // 3])[i % 3], bits)
       acc = accumulate(dst(4, rows=r), (i,), lambda acc: mvmul(transpose(w) if tr else w, put(l1(k, dtype=BF16, rows=r), a)[i], acc))
       return y.store(put(l1(4, dtype=F32, rows=r), acc))
-    close(run(kern, (4, r, 16), bf16(A), to_bfp(B, bits)), np.einsum("kri,kjci->jrc" if tr else "kri,kjic->jrc", A, B), 1e-2 if bits == 4 else 5e-3)
+    close(run(kern, (4, r, 16), bf16(A), pack_bfp(B, bits)), np.einsum("kri,kjci->jrc" if tr else "kri,kjic->jrc", A, B), 1e-2 if bits == 4 else 5e-3)
   def test_bfp(self):
     for bits in (4, 8):
       for tr in (False, True):
@@ -169,16 +157,16 @@ class TestOps(unittest.TestCase):
         with self.subTest(bits=bits, transpose=tr, rows=16): self.gemv(bits, tr, r=16)
   def test_bfp_srcb_elw_and_dst(self):
     for bits in (4, 8):
-      a, b = (from_bfp(to_bfp(rand(4, 16, 16, seed=s), bits), bits) for s in (0, 1))
+      a, b = (unpack_bfp(pack_bfp(rand(4, 16, 16, seed=s), bits), bits) for s in (0, 1))
       def kern(y, a, b):
         d = dst(4)
         return y.store(put(l1(4, dtype=F32), put(d, elwadd(bfp(put(l1(rows=a.shape[-2], dtype=U8), a), bits),
                                                            bfp(put(l1(rows=b.shape[-2], dtype=U8), b), bits), d))))
-      with self.subTest(bits=bits, to="srcb"): close(run(kern, a.shape, to_bfp(a, bits), to_bfp(b, bits)), a + b, 1e-2)
+      with self.subTest(bits=bits, to="srcb"): close(run(kern, a.shape, pack_bfp(a, bits), pack_bfp(b, bits)), a + b, 1e-2)
       def todst(y, a):
         d = put(dst(4, dtype=BF16, depth=1), bfp(put(l1(rows=a.shape[-2], dtype=U8), a), bits))
         return tiles(y, 4, dtype=BF16).store(put(l1(4, dtype=BF16), d))
-      y = Tensor.custom_kernel(Tensor(np.zeros(1024, np.uint16)).realize(), Tensor(to_bfp(a, bits).reshape(-1)).realize(),
+      y = Tensor.custom_kernel(Tensor(np.zeros(1024, np.uint16)).realize(), Tensor(pack_bfp(a, bits).reshape(-1)).realize(),
                                fxn=kernel("todst", lambda y, p: todst(y, tiles(p, rows=4 + 8*bits)), 1))[0]
       with self.subTest(bits=bits, to="dst"): np.testing.assert_array_equal(f32(y.numpy()).reshape(a.shape), a)
 
@@ -759,13 +747,13 @@ class TestOps(unittest.TestCase):
           tt.UNPACR(unpacker=0, per_ctx=1, last=1))), la)
   def test_raw_unpack(self):
     # block floats, and rows of a wider buffer (32 columns at once: row i is Dst's rows 2i and 2i+1), as registers. bfp and tileize say the same
-    w = from_bfp(to_bfp(rand(3, 4, 16, 16), 4), 4)
+    w = unpack_bfp(pack_bfp(rand(3, 4, 16, 16), 4), 4)
     def blocks(y, w):
       i, d = UOp.range(3, 0), dst(4, dtype=BF16, depth=1)
       lw = put(l1(rows=36, dtype=U8, depth=2), tiles(w, 3, rows=36)[i])
       return tiles(y, 3, 4, dtype=BF16)[i].store(put(l1(4, dtype=BF16, depth=2),
                                                      put(d, self.raw_unpack(d, lw, cfg.DataFormat.BFP4_B, 1, 1024)))).end(i)
-    y = Tensor.custom_kernel(Tensor(np.zeros(w.size, np.uint16)).realize(), Tensor(to_bfp(w, 4).reshape(-1)).realize(), fxn=kernel("b", blocks, 1))[0]
+    y = Tensor.custom_kernel(Tensor(np.zeros(w.size, np.uint16)).realize(), Tensor(pack_bfp(w, 4).reshape(-1)).realize(), fxn=kernel("b", blocks, 1))[0]
     np.testing.assert_array_equal(f32(y.numpy()).reshape(w.shape), w)
     x = np.random.default_rng(0).standard_normal((16, 6, 1, 16)).astype(np.float32)
     def rows(y, x):
@@ -842,11 +830,11 @@ class TestOps(unittest.TestCase):
 
   # ***** many cores *****
   def test_grid(self):
-    x = np.random.default_rng(0).standard_normal((138, 16, 16)).astype(np.float32)
+    x = np.random.default_rng(0).standard_normal((grid().workers, 16, 16)).astype(np.float32)
     def kern(y, x):
       c = core_x()*10 + core_y()
       return one(y, core_id()).store(put(l1(1, dtype=F32), one(x, c)))
-    np.testing.assert_array_equal(run(kern, x.shape, x, cores=138), x)
+    np.testing.assert_array_equal(run(kern, x.shape, x, cores=grid().workers), x)
   def test_share(self):
     # each core packs the sum of its row's and its column's tiles, read by one core of each
     n, cols, rows = 9, 13, 10
@@ -928,9 +916,50 @@ class TestOps(unittest.TestCase):
       for c in range(nc): ref_s[c] = sum(a[c] @ b[i] for i in range(cl))
       close(y_s.numpy().reshape(8, 16, 16), ref_s, 1e-2)
 
+  def test_one_tile(self):
+    # tiles(x, n)[i] is (16, 16) and an l1(1) or dst(1) is (1, 16, 16): a read, a pack, an op and a write between the two shapes
+    x = rand(4, 16, 16)
+    def kern(y, x):
+      i = UOp.range(4, 0)
+      d = put(dst(1, depth=1), put(l1(1, dtype=F32, depth=2), x[i]))
+      return y[i].store(put(l1(1, dtype=F32, depth=2), put(d, sfpu(lambda v: v + 1.0, d[0])))).end(i)
+    close(run(kern, x.shape, x), x + 1.0)
+
+  def test_launch(self):
+    # in place: only what the kernel stores to changes, also under a TinyJit
+    def add(y, x, n): return tiles(y, 1).store(put(l1(1, dtype=F32), put(d:=put(dst(1, depth=1), put(l1(1, dtype=F32), tiles(x, 1))), sfpu(lambda v, n: v + n, d, n))))
+    k, a = kernel("launch_add", add, 1), rand(256)
+    x, y, z = Tensor(a).realize(), to_device(np.zeros(256, np.float32), device=Device.DEFAULT), to_device(np.zeros(256, np.float32), device=Device.DEFAULT)
+    was = x.uop
+    self.assertIs(launch(k, y, x, 1.0)[0], y)
+    self.assertIs(x.uop, was)
+    launch(k, z, y, 2.0)
+    launch(k, y, z, 3.0)  # overwrites what the one before read
+    Tensor.realize(y, z)
+    close(z.numpy(), a + 3)
+    close(y.numpy(), a + 6)
+    @TinyJit
+    def step(x):
+      launch(k, y, x, 1.0)
+      launch(k, z, y, 1.0)
+      return z.realize()
+    for i in range(4): close(step(Tensor(a + i).realize()).numpy(), a + i + 2, 1e-5)
+    with self.assertRaisesRegex(ValueError, "use run_kernel"): launch(kernel_5risc("l2", lambda y: {}, 1), y)
+    # a number is compiled in, also into UIR, whose other arguments then move up
+    y = to_device(np.zeros(256, np.float32), device=Device.DEFAULT)
+    def scaled(y, n, x): return add(y, x, n)
+    for n in (2, 0.5): close(launch(kernel("launch_scaled", scaled, 1), y, n, x)[0].numpy(), a + n)
+    uir = load_uir(render_uir(kernel("launch_scaled", scaled, 1)(UOp.param(0, F32, 256), UOp.param(1, dtypes.int32, (), vmin_vmax=(0, 9), addrspace=AddrSpace.ALU),
+                                                                 UOp.param(2, F32, 256)), color=False))
+    close(launch(uir, y, 4, x)[0].numpy(), a + 4)
+
+  def test_too_many_cores(self):
+    with self.assertRaisesRegex(ValueError, "is for 200 cores"):
+      run(lambda y, x: y[core_id(200)].store(put(l1(1, dtype=F32), x[core_id(200)])), (200, 16, 16), rand(200, 16, 16), cores=200)
+
   def test_matmul(self):
     from examples.bench_matmul import Plan, bench
-    for p in (Plan(cores=138, bm=2, bn=2, k=48, slab=8, tail=16, chunk=8), Plan(cores=20, bm=2, bn=2, k=48, slab=8, tail=16, chunk=8)):
+    for p in (Plan(bm=2, bn=2, k=48, slab=8, tail=16, chunk=8), Plan(cores=20, bm=2, bn=2, k=48, slab=8, tail=16, chunk=8)):
       with self.subTest(cores=p.cores): self.assertLess(bench(p, runs=2)[2], 3e-3)
 
 if __name__ == "__main__": unittest.main()

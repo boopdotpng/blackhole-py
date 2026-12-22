@@ -6,7 +6,7 @@ import tinybh.compiler as tt
 from tinybh.compiler.cstyle import CStyleLanguage
 from tinybh.ir.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinybh.dtype import dtypes
-from tinybh.helpers import getenv, dedup, prod, panic, cpu_events, perf_counter_us, NULL_ALLOW_COPYOUT, PROFILE
+from tinybh.helpers import getenv, dedup, prod, panic, cpu_events, perf_counter_us, NULL_ALLOW_COPYOUT, profiling
 from tinybh.runtime.hcq import HWQueue, layout_args, pack_args, get_call_kernel_args
 
 class NullRenderer(CStyleLanguage):
@@ -46,7 +46,7 @@ class NullProgram(Program['NullDevice']):
     # timestamps are emulated: every exec and copy takes 1us
     for op, addr, done in zip(words[0::4], words[1::4], itertools.accumulate(op in (EXEC, COPY) for op in words[0::4])):
       if op == TIMESTAMP: MMIOInterface(addr, 8, fmt='Q')[0] = int((st + done) * 1000)
-    descs = [list(null_events)[event] for op, event in zip(words[0::4], words[3::4]) if op in (EXEC, COPY)] if PROFILE else []
+    descs = [list(null_events)[event] for op, event in zip(words[0::4], words[3::4]) if op in (EXEC, COPY)] if profiling() else []
     sigs = [st + sum(x[0] == d[0] for x in descs[:i]) + k for i, d in enumerate(descs) for k in (0, 1)]
     if descs: cpu_events.append(ProfileGraphEvent([ProfileGraphEntry(d, n, 2*i, 2*i+1, k) for i, (d, n, k) in enumerate(descs)], sigs))
 

@@ -2,14 +2,13 @@ from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
 from tinybh.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
-from tinybh.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
+from tinybh.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, Context, panic, prod
 from tinybh.helpers import DEV, all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinybh.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinybh.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
-from tinybh.ir.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
+from tinybh.ir.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, trace_kernel, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinybh.ir.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinybh.ir.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
-from tinybh.ir.uir import render_uir
 from tinybh.ir.spec import type_verify, spec_tensor, spec_program
 from tinybh.compiler.base import Renderer, Estimates, TinyELF, with_storage
 from tinybh.compiler.isa import ISARenderer
@@ -287,7 +286,6 @@ pm_implicit_barriers = PatternMatcher([
 ])
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=False) -> UOp:
-  if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
   sink = graph_rewrite(ast, multi_pm, name="multi_pm")
   sink = graph_rewrite(sink, pm_mops+pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
@@ -375,8 +373,6 @@ def pack_args(sink:UOp, params:tuple[UOp, ...]) -> UOp:
 
 def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
   if DEBUG >= 3 and sink.arg.applied_opts: print(f"{sink.arg.function_name:<25} opts: {sink.arg.applied_opts}")
-  # a kernel in the renderer's own NATIVEs is assembled from its sink
-  if ctx.is_lowered(sink): return ctx.assemble_program(prg, sink)
   if isinstance(ctx, ISARenderer): lst = ctx.linearize(sink)
   else:
     lst = linearize_cleanups(linearize(sink))
@@ -385,21 +381,14 @@ def do_linearize(ctx:Renderer, prg:UOp, sink:UOp) -> UOp:
 
 def do_assemble(ctx:Renderer, prg:UOp, lin:UOp) -> UOp|None:
   if getattr(type(ctx), "asm") is Renderer.asm: return None
-  src = lin.render_uir()
-  if DEBUG >= 4: print(src)
-  binary = ctx.asm(prg, lin)
-  if DEBUG >= 7: ctx.compiler.disassemble(binary)
-  return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=binary)))
+  return prg.replace(src=prg.src[:2]+(UOp(Ops.SOURCE, arg=lin.render_uir()), UOp(Ops.BINARY, arg=ctx.asm(prg, lin))))
 
 def do_render(ctx:Renderer, prg:UOp, lin:UOp) -> UOp:
   src = ctx.render(list(lin.src))
   return prg.replace(src=prg.src + (UOp(Ops.SOURCE, arg=src),))
 
 def do_compile(ctx:Renderer, prg:UOp, source:UOp) -> UOp|None:
-  if DEBUG >= 4: print(source.arg)
-  lib = ctx.compiler.compile_cached(source.arg)
-  if DEBUG >= 7: ctx.compiler.disassemble(lib)
-  return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=lib),))
+  return prg.replace(src=prg.src + (UOp(Ops.BINARY, arg=ctx.compiler.compile_cached(source.arg)),))
 
 pm_to_program = PatternMatcher([
   (UPat(Ops.PROGRAM, src=(UPat(Ops.SINK, name="sink"),), name="prg"), do_linearize),
@@ -408,7 +397,6 @@ pm_to_program = PatternMatcher([
   (UPat(Ops.PROGRAM, src=(UPat(), UPat(Ops.LINEAR), UPat(Ops.SOURCE, name="source")), name="prg"), do_compile),
 ])
 
-@rewrite_group(name=lambda ast,renderer,ret,**_: TracingKey((k:=ret.src[0].arg).name,(ret.key,k.function_name),ret=renderer),replay="process_replay")
 @Context(ALLOW_DEVICE_USAGE=0)
 def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   """
@@ -421,10 +409,14 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   Returns:
     The Ops.PROGRAM with SINK/LINEAR/SOURCE/BINARY.
   """
-  if VIZ: graph_rewrite(ast, PatternMatcher([]), name="View Base AST")
+  # a kernel in the renderer's own NATIVEs is assembled from its sink
+  if renderer.is_lowered(sink:=ast.src[0] if ast.op is Ops.PROGRAM else ast):
+    with trace_kernel(sink.arg.name) as trace:
+      prg = renderer.assemble_program(UOp(Ops.PROGRAM, src=(sink,), arg=ProgramInfo.from_sink(sink, renderer.target)), sink)
+      trace.key, trace.binary = prg.key, prg.src[3].arg
+    return prg
   ast = graph_rewrite(ast, pm_lower_calls, ctx=LowerCallsCtx(renderer), name="lower calls", walk=True)
   if ast.op is Ops.PROGRAM: prg = ast
-  elif ast.op is Ops.SINK and renderer.is_lowered(ast): prg = UOp(Ops.PROGRAM, src=(ast,), arg=ProgramInfo.from_sink(ast, renderer.target))
   elif ast.op is Ops.SINK:
     assert isinstance(ast.arg, KernelInfo), "requires KernelInfo on arg to to_program"
     full_sink = full_rewrite_to_sink(ast, renderer, optimize=not ast.arg.optimized)
@@ -441,9 +433,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))
-  prg = graph_rewrite(prg, pm_to_program, ctx=renderer, name="linearize/render")
-  if VIZ: graph_rewrite(prg, PatternMatcher([]), name="View Program")
-  return prg
+  return graph_rewrite(prg, pm_to_program, ctx=renderer, name="linearize/render")
 
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
@@ -473,59 +463,57 @@ def _states(s: UOp) -> list[UOp]:
   return [s]
 
 def create_schedule(sched_sink:UOp) -> UOp:
-  with cpu_profile(TracingKey("toposort sched_sink")):
-    # build dependency graph: kernels and buffer-state barriers
-    children: dict[UOp, list[UOp]] = {}
-    in_degree: dict[UOp, int] = {}
-    writes: dict[UOp, tuple[UOp, tuple[UOp, ...]]] = {}  # superseded state -> (AFTER, new kernels)
-    reads: list[tuple[UOp, UOp, UOp]] = []  # (reader AFTER, reader kernel, buffer state read)
-    for u in sched_sink.toposort(gate_kernel_sink):
-      if u.op is not Ops.AFTER: continue
-      kernels, after_deps = partition(u.src[1:], lambda s: s.op is Ops.CALL)
-      assert all(s.op is Ops.AFTER for s in after_deps), f"AFTER source should be CALL or AFTER, not {[s.op for s in after_deps]}"
-      read_states = {k:[st for s in k.src[1:] for st in _states(s)] for k in kernels}
-      # the prior state is the first of its source and the same-buffer states its kernels read that is not superseded yet
-      prior_states = [_unwrap_src(u.src[0]), *[st for k in kernels for st in read_states[k] if st.storage_base is u.storage_base]]
-      prev_state = next((st for st in prior_states if st not in writes), prior_states[0])
-      # writes to one buffer are a chain of states: at most one AFTER supersedes a state
-      if prev_state in writes: raise RuntimeError("sibling AFTERs detected in assign graph")
-      new_kernels = tuple(k for k in kernels if all(a.storage_base is not u.storage_base for a in children.get(k, [])))
-      writes[prev_state] = (u, new_kernels)
-      # a buffer state is a node after its prior state, its joins and its kernels, so readers inherit its history
-      in_degree.setdefault(u, 0)
-      for st in ([prev_state] if prev_state.op is Ops.AFTER else []) + [*after_deps, *kernels]:
-        children.setdefault(st, []).append(u)
-        in_degree[u] += 1
-      for k in kernels:
-        in_degree.setdefault(k, 0)
-        reads += [(u, k, st) for st in read_states[k]]
-        # RAW deps: a kernel runs after the states it reads or joins
-        for st in read_states[k] + [st for s in after_deps for st in _states(s)]:
-          if st.op is Ops.AFTER:
-            children.setdefault(st, []).append(k)
-            in_degree[k] += 1
-    # WAR deps: a kernel reading buffer state S must run before another write that supersedes S. an AFTER only
-    # supersedes its immediate prior state; a kernel already on an earlier state of the same buffer is an ordering dep, not a write
-    for u, k, s in reads:
-      a, write_kernels = writes.get(s, (u, ()))
-      if a is u: continue
-      for t in write_kernels:
-        if t is not k:
-          children.setdefault(k, []).append(t)
-          in_degree[t] += 1
+  # build dependency graph: kernels and buffer-state barriers
+  children: dict[UOp, list[UOp]] = {}
+  in_degree: dict[UOp, int] = {}
+  writes: dict[UOp, tuple[UOp, tuple[UOp, ...]]] = {}  # superseded state -> (AFTER, new kernels)
+  reads: list[tuple[UOp, UOp, UOp]] = []  # (reader AFTER, reader kernel, buffer state read)
+  for u in sched_sink.toposort(gate_kernel_sink):
+    if u.op is not Ops.AFTER: continue
+    kernels, after_deps = partition(u.src[1:], lambda s: s.op is Ops.CALL)
+    assert all(s.op is Ops.AFTER for s in after_deps), f"AFTER source should be CALL or AFTER, not {[s.op for s in after_deps]}"
+    read_states = {k:[st for s in k.src[1:] for st in _states(s)] for k in kernels}
+    # the prior state is the first of its source and the same-buffer states its kernels read that is not superseded yet
+    prior_states = [_unwrap_src(u.src[0]), *[st for k in kernels for st in read_states[k] if st.storage_base is u.storage_base]]
+    prev_state = next((st for st in prior_states if st not in writes), prior_states[0])
+    # writes to one buffer are a chain of states: at most one AFTER supersedes a state
+    if prev_state in writes: raise RuntimeError("sibling AFTERs detected in assign graph")
+    new_kernels = tuple(k for k in kernels if all(a.storage_base is not u.storage_base for a in children.get(k, [])))
+    writes[prev_state] = (u, new_kernels)
+    # a buffer state is a node after its prior state, its joins and its kernels, so readers inherit its history
+    in_degree.setdefault(u, 0)
+    for st in ([prev_state] if prev_state.op is Ops.AFTER else []) + [*after_deps, *kernels]:
+      children.setdefault(st, []).append(u)
+      in_degree[u] += 1
+    for k in kernels:
+      in_degree.setdefault(k, 0)
+      reads += [(u, k, st) for st in read_states[k]]
+      # RAW deps: a kernel runs after the states it reads or joins
+      for st in read_states[k] + [st for s in after_deps for st in _states(s)]:
+        if st.op is Ops.AFTER:
+          children.setdefault(st, []).append(k)
+          in_degree[k] += 1
+  # WAR deps: a kernel reading buffer state S must run before another write that supersedes S. an AFTER only
+  # supersedes its immediate prior state; a kernel already on an earlier state of the same buffer is an ordering dep, not a write
+  for u, k, s in reads:
+    a, write_kernels = writes.get(s, (u, ()))
+    if a is u: continue
+    for t in write_kernels:
+      if t is not k:
+        children.setdefault(k, []).append(t)
+        in_degree[t] += 1
 
-  with cpu_profile(TracingKey("linearize schedule")):
-    queue: deque[UOp] = deque(k for k,v in in_degree.items() if v == 0)
-    linearized: list[UOp] = []
-    while len(queue):
-      rk = queue.popleft()
-      if rk.op is Ops.CALL:
-        buf_uops = tuple(_unwrap_src(s).buf_uop for s in rk.src[1:])
-        linearized.append(rk.replace(src=(rk.body, *buf_uops)))
-      for x in children.get(rk, []):
-        in_degree[x] -= 1
-        if in_degree[x] == 0: queue.append(x)
-    if any(in_degree.values()): raise RuntimeError("cycle detected in assign graph")
+  queue: deque[UOp] = deque(k for k,v in in_degree.items() if v == 0)
+  linearized: list[UOp] = []
+  while len(queue):
+    rk = queue.popleft()
+    if rk.op is Ops.CALL:
+      buf_uops = tuple(_unwrap_src(s).buf_uop for s in rk.src[1:])
+      linearized.append(rk.replace(src=(rk.body, *buf_uops)))
+    for x in children.get(rk, []):
+      in_degree[x] -= 1
+      if in_degree[x] == 0: queue.append(x)
+  if any(in_degree.values()): raise RuntimeError("cycle detected in assign graph")
   return UOp(Ops.LINEAR, src=tuple(linearized))
 
 
@@ -562,7 +550,7 @@ def lower_sink_to_linear(call:UOp) -> UOp|None:
   else:
     # schedule cache hit (memory or disk)
     linear = schedule_cache[cache_key] = sc_ret
-  if (DEBUG >= 1 and len(linear.src) > 1) or DEBUG >= 3:
+  if DEBUG >= 3:
     for frm in inspect.stack():
       if frm.filename == "<string>": continue
       if not frm.filename.startswith(str(BASEDIR)) and not frm.filename.endswith("/contextlib.py"): break
@@ -639,7 +627,6 @@ pm_contiguous_views = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, name="src"), UPat()), name="c", allow_any_len=True), contiguous_mops_to_view),
 ])
 
-@rewrite_group(lambda fn,ret,**_: f"Schedule {len(fn.src)} -> {len(ret.src)}")
 def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
   # a contiguous view of storage is a different buffer: it's an input of the scheduled function, the call arg is the view

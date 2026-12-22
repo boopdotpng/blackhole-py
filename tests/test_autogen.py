@@ -85,7 +85,7 @@ class TestTTAutogen(unittest.TestCase):
     from tinybh.compiler import TTRenderer
     from tinybh.hw.program import Image
     self.assertNotIn("fp8e5m2", [d.name for d in TTRenderer(Target("TT")).supported_dtypes()])
-    img = Image(138)
+    img = Image()
     pc = img.put(b"\x13\x00\x00\x00")
     self.assertGreaterEqual(len(img.binary((pc, pc, pc, pc, pc))), 64)
 

@@ -1,6 +1,6 @@
 from dataclasses import replace
 from tinybh.dtype import AddrSpace, dtypes, to_dtype
-from tinybh.ir.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, rewrite_group, identity_element, resolve_returned_after
+from tinybh.ir.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, identity_element, resolve_returned_after
 from tinybh.ir.movement import mop_cleanup
 from tinybh.ir.symbolic import symbolic
 from tinybh.helpers import prod, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
@@ -253,7 +253,6 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   (UPat(Ops.AFTER, name="s"), lambda s: s.replace(src=(s.src[0],)+tuple(walk_mop(u) for u in s.src[1:] if u.op is not Ops.NOOP))),
 ])
 
-@rewrite_group(new_ctx=False)
 def prepare_rangeify(sink:UOp) -> UOp:
   # prepare for rangeify
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")

@@ -22,7 +22,8 @@ from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_
 from tinybh.compiler.tensix import SETTLE, code, config, config_dyn, consumed, dyn, lower_trisc, tx
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import CTRL_MAX, DATA_BASE, KERNEL_CTRL, L1_END, PROG_READ_PORTS, Image, L1Overflow, kernarg_offsets
-from tinybh.ir.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite, sint, smin
+from tinybh.ir.ops import GroupOp, Ops, PatternMatcher, UOp, graph_rewrite, sint, smin, tracing
+from tinybh.ir.uir import render_uir
 
 NAMES = {BRISC: "BRISC", NCRISC: "NCRISC", UNPACK: "TRISC0 unpack", MATH: "TRISC1 math", PACK: "TRISC2 pack"}
 FW_SHARE, FW_STREAM = 0x220, 0x224
@@ -178,8 +179,14 @@ def operand(a:UOp) -> tuple[UOp, str, bool, bool]:
   if (rows:=a.op is Ops.CALL and isinstance(a.body.arg.code, TILEIZE)): a = a.src_without_body[0]
   check(a.dtype in FMT_NAME, f"can't unpack {a.dtype}")
   return a if rows else whole(a), FMT_NAME[a.dtype], t, rows
+def same_tiles(out:UOp, val:UOp) -> tuple[UOp, UOp]:
+  """A store broadcasts its value to the target's shape. Where that only adds or drops axes of 1, tiles(x, n)[i] to an l1(1), it's the target
+  that is viewed in the value's shape. A value that really repeats stays an EXPAND, which has no lowering"""
+  v, expands = val, False
+  while v.op in (Ops.EXPAND, Ops.RESHAPE) and prod(v.src[0].shape) == prod(v.shape): v, expands = v.src[0], expands or v.op is Ops.EXPAND
+  return (out.reshape(v.shape), v) if v is not val and (expands or v.without_after.op is Ops.CALL) else (out, val)
 def lower_store(st:UOp) -> list[Op]:
-  out, val = st.src
+  out, val = same_tiles(*st.src)
   db, space = base(out), base(out).addrspace
   L1, REG = AddrSpace.LOCAL, AddrSpace.REG
   v = val.without_after if val.op is Ops.AFTER and val.without_after.op is Ops.CALL else val
@@ -1110,7 +1117,7 @@ class Lower:
             if alone and (s:=self.stream(y, tuple(nest), next(iter(ins), None), next(iter(outs), None))) is not None:
               out += [*s, *self.post(posts, t)]
               continue
-            if DEBUG >= 2:
+            if DEBUG >= 3:
               moved = self.bufs[(y.writes or y.reads)[0]].name
               print(f"TT: {NAMES[t]} runs a {y.kind} of {moved} a slot at a time, not as a FW_STREAM")
           p, b_ = body(x, (*path, x))
@@ -1260,38 +1267,72 @@ def _assemble_streams(streams:dict[int, list[UOp]], reserved:dict[int, int], img
     entry[t] = img.put(asm)
   return img.binary((entry[BRISC], entry[NCRISC], entry[UNPACK], entry[MATH], entry[PACK]))
 
+@dataclass(frozen=True)
+class TTStreamsInfo:
+  """What the disassembler names addresses, arguments and semaphores by"""
+  name:str
+  estimates:Estimates
+  params:tuple[tuple[int, str], ...]
+  buffers:tuple[tuple[int, int, int, str], ...]
+  counters:tuple[tuple[int, str], ...]
+  sems:tuple[tuple[int, str], ...]
+  def __str__(self): return f"{self.name}  {len(self.buffers)} buffers  {len(self.counters)} counters  {len(self.sems)} semaphores"
+  def ctrl_name(self, addr:int) -> str|None: return dict(self.counters).get(addr)
+def handoff(e:Edge) -> str: return f"{NAMES[e.p]} -> {NAMES[e.c]}  {e.name}" + (f"  lag {e.lag}" if e.lag else "")
+def streams_info(k:Lower, sink:UOp, estimates:Estimates) -> TTStreamsInfo:
+  params = {p.arg.slot:p for p in sink.toposort() if p.op is Ops.PARAM and p.arg.slot in k.kernargs}
+  return TTStreamsInfo(sink.arg.name, estimates,
+    tuple((off, f"p{i} {params[i].dtype.name}{params[i].shape}") for i,off in k.kernargs.items()),
+    tuple((b.at, b.size if b.l1 else 0, b.u.arg.slot, b.name) for b in k.bufs.values()),
+    tuple((a, handoff(e)) for e,a in k.ctr.items()), tuple((s, handoff(e)) for e,s in k.sem.items()))
+
 MAX_UOPS = 2000
 def compile_kernel(sink:UOp) -> bytes: return assemble(sink)[0]
 
 def assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
   global FRESH
   FRESH = itertools.count(1 << 20)
+  if VIZ: graph_rewrite(sink, PatternMatcher([]), name="kernel UOps")
   params = tuple(sorted((u for u in sink.toposort() if u.op is Ops.PARAM and u.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)),
                         key=lambda p: p.arg.slot))
   if (l2:=next((u.arg.code for u in sink.src if u.op is Ops.NATIVE and isinstance(u.arg.code, L2)), None)) is not None:
     cores_uop = next(u.src[0] for u in sink.src if u.op is Ops.SPECIAL and u.arg == "cores")
     cores = int(cores_uop.vmax)
-    img = Image(138)
+    img = Image()
     img.active, img.flags = cores, l2.flags
     if l2.ctrl: img.bss = (KERNEL_CTRL, KERNEL_CTRL + l2.ctrl)
     roles = {u.arg.risc: (list(u.src), u.arg.replay) for u in sink.src if u.op is Ops.LINEAR and isinstance(u.arg, Role)}
     streams = {t: (gate(num(UOp.special(cores, "core_id").cast(dtypes.int) < cores_uop), s) if const(cores_uop) is None and s else s)
                for t in range(5) for s in (roles.get(t, ([], 0))[0],)}
-    return _assemble_streams(streams, {t: roles.get(t, ([], 0))[1] for t in range(5)}, img, kernarg_offsets(params)), None
+    if DEBUG >= 4: print(render_uir(sink))
+    image = _assemble_streams(streams, {t: roles.get(t, ([], 0))[1] for t in range(5)}, img, kernarg_offsets(params))
+    if DEBUG >= 4: print_program(image, sink.arg.name)
+    return image, None
   # tiles are the elements, so a kernel is small. Every pass walks the graph: one that isn't was unrolled by mistake
   if (n:=len(sink.toposort())) > MAX_UOPS: raise Unsupported(f"TT: {n} UOps in {sink.arg.name}, {MAX_UOPS} at most: loop with RANGEs over tiles")
-  k, img = Lower(sink, params), Image(138)
+  k, img = Lower(sink, params), Image()
   estimates = sink.arg.estimates or k.estimates()
   if VIZ:
     from tinybh.hw.viz import trace_schedule
-    trace_schedule(k, sink, estimates)
+    trace_schedule(k, info:=streams_info(k, sink, estimates))
+    if tracing: tracing[-1].info = info
   img.active, img.flags = k.cores, PROG_READ_PORTS if k.reads_more() else 0
   img.bss = (KERNEL_CTRL, KERNEL_CTRL + k.ctrl)
-  if DEBUG >= 4:
-    for b in k.bufs.values(): print(f"TT: {b.name} at {hex(b.at) if b.l1 else f'row {b.at}'}")
-    for e in k.es: print(f"TT: {NAMES[e.p]} -> {NAMES[e.c]} {f'lag {e.lag} ' if e.lag else ''}{'semaphore' if e.sem else 'counter'}: {e.name}")
+  if DEBUG >= 3:
+    print("\n".join([f"TT: {sink.arg.name} on {k.cores} cores", *(f"  {hex(b.at) if b.l1 else f'row {b.at}':>8}  {b.name}" for b in k.bufs.values()),
+      *(f"  {NAMES[e.p]} -> {NAMES[e.c]}  {'semaphore' if e.sem else 'counter'}{f', lag {e.lag}' if e.lag else ''}: {e.name}" for e in k.es)]))
+  if DEBUG >= 4: print(render_uir(sink))
   reserved = {t:max([0, *(o.code.replay for o in ops(k.root) if o.risc == t and isinstance(o.code, RAW))]) for t in range(5)}
-  return _assemble_streams({t: k.risc(t) for t in range(5)}, reserved, img, k.kernargs), estimates
+  image = _assemble_streams({t: k.risc(t) for t in range(5)}, reserved, img, k.kernargs)
+  if DEBUG >= 4: print_program(image, sink.arg.name, lambda: streams_info(k, sink, estimates))
+  return image, estimates
+
+def print_program(image:bytes, name:str, info:Callable[[], Any]=lambda: None):
+  """DEBUG=4: the size of each RISC's code. DEBUG=6: all of it, disassembled"""
+  from tinybh.hw.disasm import code_sizes, disassemble
+  if DEBUG >= 6: print("\n\n".join(t["src"] for t in disassemble(image, info())))
+  else: print(f"TT: {name} is {len(image)} B: " + ", ".join(f"{role} {rv}+{tensix}" if tensix else f"{role} {rv}" for role,rv,tensix in code_sizes(image))
+              + " (RV32+Tensix instructions)")
 
 def listing(stream:list[UOp]) -> str:
   out, depth = [], 0

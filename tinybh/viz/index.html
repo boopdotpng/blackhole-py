@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
-  <title>tinygrad viz</title>
+  <title>tinybh viz</title>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="data:;base64,iVBORw0KGgo=">
@@ -122,19 +122,6 @@
     font-size: 6px;
     fill: #08090e;
   }
-  g.tag.ref * {
-    cursor: pointer;
-  }
-  g.tag.ref circle {
-    fill: #9FDDE6;
-    stroke: #4a4b57;
-  }
-  g.tag.ref path {
-    fill: none;
-    stroke: #08090e;
-    stroke-width: 0.7;
-    stroke-linejoin: miter;
-  }
   .label text {
     font-weight: 300;
   }
@@ -155,35 +142,12 @@
     fill: none;
     stroke-width: 1.4px;
   }
-  g.label rect.bg {
-    fill: transparent;
-    stroke: none;
-  }
-  g.label rect.bg.highlight {
-    fill: #5f0059;
-  }
   .uir-ref {
     cursor: pointer;
     color: #a0a6b8;
   }
   .uir-ref.highlight {
     background-color: #3d425c;
-  }
-  #insts .line {
-    display: flex;
-    flex-direction: column;
-    margin-bottom: 8px;
-  }
-  #insts .left {
-    width: fit-content;
-    display: flex;
-    gap: 4px;
-  }
-  #insts .left.highlight {
-    background-color: rgba(0, 199, 47, 0.2);
-  }
-  #insts .pc {
-    color: #73daca;
   }
   g.node.highlight rect.node, .edgePath.highlight, g.port circle {
     stroke: #89C9A2;

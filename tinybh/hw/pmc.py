@@ -1,9 +1,11 @@
 """Blackhole debug performance counters. Selects follow tt-llk tools/include/perf_counters/blackhole.h.
 Each block counts all its events simultaneously. L1 sees one group of up to eight ports per run."""
 from __future__ import annotations
-import struct
+import functools, re, struct
+from collections import defaultdict
 from dataclasses import dataclass
-from tinybh.helpers import ProfileEvent, getenv, round_up
+from typing import Iterable
+from tinybh.helpers import ProfileEvent, ansistrip, getenv, round_up
 from tinybh.hw.program import GRID_ROWS
 
 BASE, TABLE, MAX_BYTES = 0xffb12000, 0x5600, 448  # lib.c fw_pmc, hw.h
@@ -81,10 +83,14 @@ class ProfileTTCounters(ProfileEvent):
   profile_key:bytes
   names:tuple[str, ...]
   rows:bytes
+  def columns(self) -> dict[str, tuple[int, ...]]:
+    """A count of each worker, by counter"""
+    n = len(self.names)
+    return dict(zip(self.names, zip(*(struct.unpack_from(f"<{n}I", self.rows, i) for i in range(0, len(self.rows), row_bytes(self.names))))))
 
 def unpack(e:ProfileTTCounters, compact:bool=False) -> dict:
   """Totals and expandable worker rows. Normalize busy cycles against their own block, never an event count."""
-  columns = dict(zip(e.names,zip(*(struct.unpack_from(f"<{len(e.names)}I",e.rows,i) for i in range(0,len(e.rows),row_bytes(e.names))))))
+  columns = e.columns()
   rows = []
   if (cycles:=columns.get("FPU_CYCLES")):
     order = sorted(range(len(cycles)), key=cycles.__getitem__, reverse=True)
@@ -108,3 +114,54 @@ def unpack(e:ProfileTTCounters, compact:bool=False) -> dict:
   if compact and rows: rows.append(["Raw counters",len(raw),{"cols":["Name","Sum"],"rows":raw}])
   else: rows.extend(raw)
   return {"cols":["Name","Total"], "rows":rows}
+
+# ***** all kernels in one table *****
+
+SHORT = {"FPU":"FPU", "SFPU":"SFPU", "UNPACK0_BUSY_THREAD0":"unpackA", "UNPACK1_BUSY_THREAD0":"unpackB", "PACKER_BUSY":"pack",
+         "WAITING_FOR_SRCA_VALID":"waitA", "WAITING_FOR_SRCB_VALID":"waitB", "L1_0_UNPACKER_0_GRANT":"L1 unpA", "L1_0_UNPACKER_1_ECC_GRANT":"L1 unpB"}
+@functools.cache
+def reference(name:str) -> str:
+  """What a count is a share of: its block's cycles, for a grant the requests"""
+  if name.endswith("_GRANT"):
+    return next((n for i in range(len(L1_PORTS)) for n in counters(i)["L1"].values()
+                 if n.removesuffix("_RISC").removesuffix("_TRISC")+"_GRANT" == name), "")
+  return next((f"{b}_CYCLES" for i in range(len(L1_PORTS)) for b,events in counters(i).items() if name in events.values()), "")
+
+def summarize(events:Iterable[ProfileEvent], kernel:str="") -> list[dict]:
+  """A row for each kernel like this regex, the longest first: its launches, their cycles until the last worker was done, and what share of all
+  workers' cycles each unit was busy. Of more counters than fit a table, those in SHORT"""
+  runs:dict[str, list[ProfileTTCounters]] = defaultdict(list)
+  for e in events:
+    if isinstance(e, ProfileTTCounters) and (not kernel or re.search(kernel, ansistrip(e.name), re.IGNORECASE)): runs[ansistrip(e.name)].append(e)
+  rows, names = [], {n for es in runs.values() for e in es for n in e.names if not n.endswith("_CYCLES")}
+  for name,es in runs.items():
+    cols = [e.columns() for e in es]
+    clock = next(n for n in es[0].names if n.endswith("_CYCLES"))
+    cycles = [max(c[clock]) for c in cols]
+    row:dict = {"kernel":name, "launches":len(es), "cores":len(cols[0][clock]), "cycles":sum(cycles)//len(es), "total":sum(cycles)}
+    for n in es[0].names:
+      if (ref:=reference(n)) not in es[0].names or (len(names) > 12 and n not in SHORT) or n+"_GRANT" in names: continue
+      total = sum(sum(c[ref]) for c in cols)
+      row[SHORT.get(n, n)+" %"] = round(100*sum(sum(c[n]) for c in cols)/total, 1) if total else None
+    rows.append(row)
+  return sorted(rows, key=lambda r: -r["total"])
+
+def launches(events:list[ProfileTTCounters], limit:int=50) -> dict:
+  """One kernel's launches, the longest first, each with its workers' counts"""
+  every, rows = summarize(events)[0], sorted(((summarize([e])[0], i, e) for i,e in enumerate(events)), key=lambda r: -r[0]["cycles"])
+  shares = [k for k in every if k.endswith(" %")]
+  def row(name:str, r:dict) -> list: return [name, r["cycles"], *("-" if r.get(k) is None else f"{r[k]}%" for k in shares)]
+  return {"cols":["launch", "cycles", *(k.removesuffix(" %") for k in shares)],
+          "rows":[row(f"all {len(events)}", every), *([*row(f"{i+1}", r), unpack(e, compact=True)] for r,i,e in rows[:limit])]}
+
+def table(rows:list[dict], limit:int=0) -> str:
+  shares = list(dict.fromkeys(k for r in rows for k in r if k.endswith(" %")))
+  total, width = sum(r["total"] for r in rows), max(len(r["kernel"]) for r in rows)
+  out = [f"{'kernel':{width}}  launches  cores     cycles   time %" + "".join(f"  {k:>7}" for k in shares)]
+  for r in rows[:limit or None]:
+    out.append(f"{r['kernel']:{width}}  {r['launches']:8d}  {r['cores']:5d}  {r['cycles']:9d}  {100*r['total']/total:6.1f}%" +
+               "".join(f"  {'-' if (v:=r.get(k)) is None else v:>{max(7, len(k))}}" for k in shares))
+  if limit and len(rows) > limit: out.append(f"and {len(rows)-limit} more kernels")
+  return "\n".join(out)
+def summary(events:Iterable[ProfileEvent]) -> str:
+  return table(rows, 30) if (rows:=summarize(events)) else "PMC: no kernel was launched"

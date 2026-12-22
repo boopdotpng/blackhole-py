@@ -2,10 +2,10 @@ from typing import Any, Sequence, Callable
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass, field
 from collections import defaultdict, Counter
-from tinybh.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod
-from tinybh.runtime.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
+from tinybh.helpers import dedup, unwrap, to_tuple, partition, to_name, flatten, ALL2ALL, colored, size_to_str, prod, profiling
+from tinybh.runtime.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, ProfileProgramEvent
 from tinybh.runtime.device import is_iface_usb, peer_group, host_of
-from tinybh.ir.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
+from tinybh.ir.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinybh.ir.ops import pm_renumber_slots, sint_to_uop, AxisType
 from tinybh.dtype import dtypes, AddrSpace, truncate
 from tinybh.compiler.base import Estimates, TinyELF
@@ -53,9 +53,9 @@ def estimate_uop(call:UOp) -> Estimates:
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
   if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
-  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS - UVM_DEVS: return d
+  if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
-  return None if dev.split(":")[0] not in HCQ_DEVS or (call.body.op is Ops.STORE and dev.split(":")[0] in UVM_DEVS) else dev
+  return None if dev.split(":")[0] not in HCQ_DEVS else dev
 
 def unwrap_lane(v:UOp) -> tuple[UOp, int|None, int]: # look through views and a lane select to (base, lane, byte offset)
   sel, off = v.buffer_view
@@ -69,7 +69,7 @@ def timeline_value(dev:str) -> UOp: return timeline(dev).index(1).load()
 
 def make_program(prg:UOp, size:int, device:str) -> UOp:
   slot = int.from_bytes(prg.key[:8], "little")
-  if PROFILE: Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
+  if profiling(): Compiled.profile_events.append(ProfileProgramEvent(device, prg.src[0].arg.function_name, prg.src[3].arg, slot, prg.key))
   return UOp.alloc((size,), dtypes.u8, slot, device=device, name="program")
 
 def make_submit(*cmds:UOp, dev:str, queue:str, deps:tuple[UOp, ...]) -> UOp: # a submit calls its commands on a queue, after deps
@@ -367,7 +367,6 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   return sink.call(*(ctx.slots.values() if ctx.profile else ()), hcq=info)
 
-@rewrite_group(new_ctx=False)
 def sched_batches(l:UOp, profile:bool) -> UOp:
   copies = [c for c in l.src if c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
@@ -525,8 +524,6 @@ def lower_call(call:UOp) -> UOp|None:
   body = graph_rewrite(call.body, Compiled.pm_encode, ctx=(lt_patches:=list[UOp]()), bpm=pm_hoist_links, name="encode")
   body = graph_rewrite(body, Compiled.pm_lower, ctx=lt_patches, bpm=pm_hoist_links, enter_calls=True, name="lower")
   body = graph_rewrite(body, pm_lift, walk=True, enter_calls=True, name="lift")
-
-  if VIZ: graph_rewrite(UOp.sink(*dedup(lt_patches)), PatternMatcher([]), name="View Link-Time Patches")
 
   # batch args, link patches wait after the call
   return lift(call.replace(src=(body, *call.src[1:])), root=True).after(*dedup(lt_patches))

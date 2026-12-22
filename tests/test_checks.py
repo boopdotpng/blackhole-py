@@ -444,4 +444,28 @@ class TestIntegration(unittest.TestCase):
     self.assertEqual([offs[p.arg.slot] for p in pi.params], [off for off, _ in layout])
     self.assertEqual(len(lower.compile_kernel(call1.body)) > 64, True)
 
+class TestGrid(unittest.TestCase):
+  def test_grid(self):
+    from tinybh import grid
+    from tinybh.helpers import Context
+    from tinybh.hw.program import Grid
+    self.assertEqual((Grid().workers, Grid(12, 7).workers), (138, 118))
+    # an arch in DEV describes a card, without opening one. A kernel is for all of its workers by default
+    copy = lambda y, x: tiles(y, 200)[core_id()].store(put(l1(1, dtype=F32), tiles(x, 200)[core_id()]))
+    params = [UOp.param(i, F32, 200*256) for i in range(2)]
+    for cols, workers in ((14, 138), (12, 118)):
+      with Context(DEV=f"TT::p150a:cols={cols},banks=8"):
+        self.assertEqual(grid(), Grid(cols, 8))
+        sink = kernel("copy", copy)(*params)
+        self.assertEqual({u.src[0].vmax for u in sink.toposort() if u.op is Ops.SPECIAL}, {workers})
+        self.assertEqual(int.from_bytes(lower.compile_kernel(sink)[24:28], "little"), workers)
+  def test_one_tile(self):
+    shapes = [(tiles(UOp.param(0, F32, 1024), 4, *a), tiles(UOp.param(1, F32, 1024), 4, *b)) for a in ((), (1,)) for b in ((), (1,))]
+    def build(y, x):
+      i = UOp.range(4, 0)
+      return y[i].store(put(l1(1, dtype=F32, depth=2), x[i])).end(i)
+    self.assertEqual(len({lower.compile_kernel(kernel("t", lambda y=y, x=x: build(y, x), 1)()) for y,x in shapes}), 1)
+    with self.assertRaisesRegex(lower.Unsupported, "EXPAND"):  # one tile to four does repeat
+      lower.compile_kernel(kernel("t", lambda: shapes[0][0].store(put(l1(4, dtype=F32), shapes[0][1][0])), 1)())
+
 if __name__ == "__main__": unittest.main()

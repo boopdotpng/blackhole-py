@@ -5,7 +5,7 @@ import os, functools, re, contextlib, operator, hashlib, pickle, sqlite3, tempfi
 from collections import defaultdict
 import shutil, math, types, copyreg, inspect, importlib, decimal, itertools, difflib
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, Generator, overload, TYPE_CHECKING
+from typing import ClassVar, Iterable, Any, TypeVar, Callable, Sequence, TypeGuard, Iterator, Generic, overload, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 
 T = TypeVar("T")
@@ -264,7 +264,6 @@ ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE = ContextVar("ALLOW_DEVICE_USAGE", 1), Conte
 MAX_KERNEL_BUFFERS = ContextVar("MAX_KERNEL_BUFFERS", 0)
 EMULATED_DTYPES = ContextVar("EMULATED_DTYPES", "")
 DEFAULT_FLOAT, DEFAULT_INT = ContextVar("DEFAULT_FLOAT", "float32"), ContextVar("DEFAULT_INT", "int32")
-CAPTURE_PROCESS_REPLAY = ContextVar("CAPTURE_PROCESS_REPLAY", 0)
 def _get_cpu_count() -> int:
   # os.process_cpu_count is available in 3.13+, then try affinity, then fallback to cpu_count
   count = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else
@@ -278,14 +277,14 @@ def _get_cpu_count() -> int:
   return count
 CPU_COUNT = _get_cpu_count()
 NULL_ALLOW_COPYOUT = ContextVar("NULL_ALLOW_COPYOUT", 0)
-# VIZ implies PROFILE, but you can run PROFILE without VIZ
+# VIZ=1 records the device timeline and every rewrite, PMC=1 the timeline and each launch's hardware counters. VIZ=2 is both
 VIZ = ContextVar("VIZ", 0)
 PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
+def profiling() -> bool: return bool(VIZ or PMC)
 # this PARALLEL is for BEAM and compilation, it's currently disabled if you are using VIZ
 # pytest-xdist workers share the CPU budget, and a share of one CPU defaults to no pool. explicit PARALLEL still overrides this default
 _cpu_share = CPU_COUNT // max(1, getenv("PYTEST_XDIST_WORKER_COUNT", 1))
 PARALLEL = ContextVar("PARALLEL", _cpu_share if VIZ == 0 and _cpu_share > 1 else 0)
-PROFILE = ContextVar("PROFILE", abs(VIZ.value))
 SPEC = ContextVar("SPEC", 1)
 # TODO: disable by default due to speed
 CHECK_OOB = ContextVar("CHECK_OOB", 0)
@@ -365,43 +364,15 @@ def get_stacktrace(frm, max_frames=30) -> tuple[tuple, ...]:
     ret.append(((fc:=frm.f_code).co_filename, frm.f_lineno, fc.co_name, printable((fc.co_filename, frm.f_lineno))))
   return tuple(ret)
 
-@dataclass(frozen=True)
-class TracingKey:
-  display_name:str                       # display name of this trace event
-  keys:tuple[Any, ...]=()                # optional keys to search for related traces
-  ret:Any=None
-  tb:tuple[tuple, ...]|None=field(default_factory=lambda: get_stacktrace(sys._getframe(1)) if VIZ else None)
-
 class ProfileEvent: pass
-
-@dataclass
-class ProfileRangeEvent(ProfileEvent):
-  device:str; name:str|TracingKey; st:decimal.Decimal; en:decimal.Decimal|None=None; profile_key:bytes|None=None # noqa: E702
 
 @dataclass(frozen=True)
 class ProfilePointEvent(ProfileEvent):
   device:str; name:str; key:Any; arg:Any=field(default_factory=dict); ts:decimal.Decimal=field(default_factory=perf_counter_us) # noqa: E702
 
 cpu_events:list[ProfileEvent] = []
-@contextlib.contextmanager
-def cpu_profile(name:str|TracingKey, device="TINY", display=True, profile_key:bytes|None=None) -> Generator[ProfileRangeEvent, None, None]:
-  res = ProfileRangeEvent(device, name, perf_counter_us(), profile_key=profile_key)
-  try: yield res
-  finally:
-    res.en = perf_counter_us()
-    if PROFILE and display: cpu_events.append(res)
-
 def profile_marker(name:str, color="gray") -> None:
-  cpu_events.append(ProfilePointEvent("TINY", "marker", None, {"name":name, "color":color}))
-
-if getenv("DEBUG_GC"):
-  gc_start: decimal.Decimal = perf_counter_us()
-  def my_gc_callback(phase, info):
-    global gc_start
-    if phase == 'start': gc_start = perf_counter_us()
-    elif phase == "stop":
-      cpu_events.append(ProfileRangeEvent("GC", f"collected: {info['collected']} (gen {info['generation']})", gc_start, perf_counter_us()))
-  if PROFILE: gc.callbacks.append(my_gc_callback)
+  cpu_events.append(ProfilePointEvent("MARKER", "marker", None, {"name":name, "color":color}))
 
 # *** universal database cache ***
 
@@ -518,49 +489,6 @@ def fetch_fw(path:str, name:str, sha256:str) -> bytes:
     except ImportError: pass
   return fetch(f"https://gitlab.com/kernel-firmware/linux-firmware/-/raw/0a6871b19abf5d6e024b5d208b101ae53e7fa0de/{path}/{name}",
                subdir="fw", sha256=sha256).read_bytes()
-
-# *** Exec helpers
-
-def system(cmd:str, **kwargs) -> str:
-  import subprocess
-  st = time.perf_counter()
-  try: ret = subprocess.check_output(cmd.split(), stderr=subprocess.STDOUT, **kwargs).decode().strip()
-  except subprocess.CalledProcessError as e:
-    raise RuntimeError(f"system: '{cmd}' failed with exit code {e.returncode}\n{(e.output or b'').decode().strip()}") from e
-  if DEBUG >= 1: print(f"system: '{cmd}' returned {len(ret)} bytes in {(time.perf_counter() - st)*1e3:.2f} ms")
-  return ret
-
-def cpu_objdump(lib, objdump_tool='objdump'):
-  with tempfile.TemporaryDirectory() as tmpdir:
-    path = pathlib.Path(tmpdir) / "kernel.o"
-    path.write_bytes(lib)
-    print(system(f"{objdump_tool} -d {path}"))
-
-def capstone_flatdump(lib: bytes, arch:str):
-  try: import capstone
-  except ImportError:
-    print("Disassembler Error: Capstone not installed.")
-    return
-  match arch:
-    case 'x86_64': cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    case 'arm64': cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-    case machine: raise NotImplementedError(f"Capstone disassembly isn't supported for {machine}")
-  cs.skipdata = True
-  for instr in cs.disasm(lib, 0):
-    print(f"{instr.address:#08x}: {instr.mnemonic}\t{instr.op_str}")
-  sys.stdout.flush()
-
-def _find_llvm_objdump():
-  if OSX: return '/opt/homebrew/opt/llvm/bin/llvm-objdump'
-  # Try ROCm path first, then versioned, then unversioned
-  for p in ['/opt/rocm/llvm/bin/llvm-objdump', 'llvm-objdump-21', 'llvm-objdump-20', 'llvm-objdump']:
-    if shutil.which(p): return p
-  raise FileNotFoundError("llvm-objdump not found")
-
-def amdgpu_disassemble(lib:bytes):
-  asm = system(f"{_find_llvm_objdump()} -d -", input=lib).splitlines()
-  while asm and ("s_nop 0" in asm[-1] or "s_code_end" in asm[-1]): asm.pop()
-  print("\n".join(asm))
 
 def wait_cond(cb, *args, value=True, timeout_ms=10000, msg="") -> bool:
   start_time = int(time.perf_counter() * 1000)

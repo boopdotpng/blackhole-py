@@ -391,7 +391,7 @@ def _capture_env(fn:Callable) -> dict[str, Any]:
       except ValueError: pass
   return env
 
-def dsl_kernel(cores:int|str|Callable[..., int|UOp]=138, name:str|None=None) -> Callable[[Callable], Callable[..., UOp]]:
+def dsl_kernel(cores:int|str|Callable[..., int|UOp]|None=None, name:str|None=None) -> Callable[[Callable], Callable[..., UOp]]:
   """Decorator compiling a Python function AST into a `tinybh.compiler` Layer 1 kernel builder."""
   def deco(fn:Callable) -> Callable[..., UOp]:
     src = textwrap.dedent(inspect.getsource(fn))
@@ -399,7 +399,7 @@ def dsl_kernel(cores:int|str|Callable[..., int|UOp]=138, name:str|None=None) -> 
     fn_ast = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
     kname = name or fn.__name__
     arg_names = [a.arg for a in fn_ast.args.args]
-    cores_arg: int|Callable[..., int|UOp]
+    cores_arg: int|Callable[..., int|UOp]|None
     if isinstance(cores, str):
       idx = arg_names.index(cores)
       cores_arg = lambda *ps, _i=idx: ps[_i]

@@ -1,7 +1,7 @@
 import itertools, sys
 from dataclasses import dataclass, field, replace
 from tinybh.ir.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
-from tinybh.ir.ops import AxisType, rewrite_group, SENTINEL, StageOpts
+from tinybh.ir.ops import AxisType, SENTINEL, StageOpts
 from tinybh.ir.symbolic import symbolic, invalid_pat
 from tinybh.ir.spec import type_verify, spec_kernel_graph
 from tinybh.runtime.simplify import pm_reduce_simplify
@@ -200,7 +200,6 @@ pm_simplify_graph = PatternMatcher([
   (UPat(Ops.REDUCE, name="r"), lambda r: r.replace(src=(r.src[0], *[s for s in r.src[1:] if s.op is not Ops.CONST]))),
 ])
 
-@rewrite_group(new_ctx=False)
 def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_insert_stages, ctx=count_uses(tsink), bottom_up=True, name="insert stages")
   tsink = graph_rewrite(tsink, pm_add_ranges+pm_convert_index_to_where, walk=True, name="add ranges")

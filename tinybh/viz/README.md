@@ -1,144 +1,86 @@
-VIZ is a tool for inspecting tinygrad's rewrites and runtime profiling.
+# VIZ
 
-to use:
-1. Run tinygrad with `VIZ=1` (this saves the pkls and launches the server in interactive shells)
-2. That's it!
+What the compiler did to each kernel and what its launches did on the card.
 
-# VIZ in the command line
+| | records |
+|---|---|
+| `VIZ=1` | the timeline, and every rewrite of every kernel |
+| `PMC=1` | the timeline, and hardware counters of each launch. Prints a table of them on exit |
+| `VIZ=2` | both |
 
-Use `python -m tinygrad.viz.cli` (add --json for scripting) to view the full timeline of events.
+In a terminal `VIZ=1` opens the web page when the program ends, `VIZ=-1` (or `-2`) only saves the files. `VIZ=2 PMC=0` leaves the counters out,
+to time kernels without their readout. Scheduling, the host's command queues and compile times aren't recorded.
 
-### Profiling examples
+The sidebar is the list of kernels. Each opens to its steps, in order:
 
-Get kernel times and ASTs
+- **kernel UOps**: the graph you wrote, as the DSL or `tinybh.compiler` made it
+- **place L1 and Dst**, **tile graph with sync**, **linearize tiles**, **insert sync**: buffers get addresses, the waits and posts between RISCs
+  are shown on the original stores, then as a chain per RISC. A `previous epoch` is the credit of a ring that is reused
+- **BRISC**, **NCRISC**, **TRISC0 unpack**, **TRISC1 math**, **TRISC2 pack instructions**: a stream each. Open one for its passes: configuration,
+  stalls, MOP and REPLAY, SFPU registers, instruction selection, register allocation. Arrow keys go through the single rewrites
+- **machine code**: the linked program, disassembled
+- **hardware counters**: its launches, the longest first. Expand one for its workers
 
-```bash
-DEBUG=3 python -m tinygrad.viz.cli --json > /tmp/events.jsonl
-```
-
-Search kernels or rewrite passes
-
-```
-python -m tinygrad.viz.cli -q 'schedule|linear'
-```
-
-Select events between two markers
-
-Markers are set using the `profile_marker` helper in user code. To list them:
-```
-python -m tinygrad.viz.cli | rg MARKER
-```
-Then:
-```
-python -m tinygrad.viz.cli --interval "train @ 2" "train @ 3"
-```
-
-Set `-t` to aggregate events.
-
-### Rewrites Debugging example
-
-Query rewrites:
+## In the terminal
 
 ```bash
-python -m tinygrad.viz.cli -q 'tensor graph'
-python -m tinygrad.viz.cli -q 'devectorize2'
-python -m tinygrad.viz.cli -q '^E_'
+VIZ=2 python3 -m examples.bench_matmul
+python3 -m tinybh.viz.cli                                # the kernels that took longest, -t -1 for all
+python3 -m tinybh.viz.cli matmul_138                     # the steps of a kernel
+python3 -m tinybh.viz.cli matmul_138 "tile graph"        # what a step made, with -v every rewrite as a diff
+python3 -m tinybh.viz.cli --asm matmul_138 --tab math    # disassembly, of all RISCs or one
+python3 -m tinybh.viz.cli --pmc                          # counters of all kernels
+python3 -m tinybh.viz.cli --timeline --interval "step 2" "step 3"  # launches and copies between two profile_marker()s
+python3 -m tinybh.viz.cli --memory
 ```
 
-Select specific rewrites:
+Kernels, steps and `--tab` are regexes. `--json` prints a line of JSON each. `NO_COLOR=1` turns colors off.
 
-```bash
-python -m tinygrad.viz.cli -s TINY "Schedule 6 Kernels n1"
-```
+## Without VIZ
 
-### Environment variables
+`DEBUG=2` prints a line per launch. Each level adds to the one before:
 
-Combine `DEBUG` with the CLI command to include additional information
+| DEBUG | |
+|---:|---|
+| 1 | devices opened, JIT capture and replay |
+| 2 | each launch and copy on the card: time, total time, GFLOPS, DRAM and L1 bandwidth |
+| 3 | L1 and Dst placement, sync between the RISCs, loops that missed a MOP or stream, schedules, submits and host copies |
+| 4 | kernel UIR and the size of each RISC's code |
+| 5 | the stream of each RISC after every pass |
+| 6 | disassembly |
+| 7 | buffers allocated and freed |
 
-| DEBUG | Includes |
-|------:|----------|
-| 3 | Base AST |
-| 4 | Generated source |
-| 5 | Rewrite steps and kernel graph |
-| 6 | All UOp graphs |
-| 7 | All rewrites |
+## Estimates
 
-Set `NO_COLOR=1` to disable colors.
+FLOPS and bandwidths come from the kernel's graph: logical operations (two per multiply-add, independent of fidelity), DRAM bytes capped
+at each argument's size per direction, and L1 transfers including unpack and pack. Scalar loop and worker counts bind at launch. Worker-dependent
+bounds use their maximum. For raw instructions or Layer 2, pass `estimates=Estimates(ops=..., mem=..., lds=...)` to `kernel` or `kernel_5risc`.
 
-# SQTT / PMC profiling (DEV=AMD only)
+## Counters
 
-PMC profiling is included by default, select using:
+Busy percentages are counts over the cycles of the same block, summed over workers and launches. `L1 unpA` and `L1 unpB` are L1 grants per request of the
+two unpackers. Start with the spread of worker cycles, FPU and SFPU, unpack and pack, then the waits for SrcA and SrcB. A semaphore wait
+measures a thread and can cover several hand-overs, `tile graph with sync` has the buffers it can be.
 
-```bash
-python -m tinygrad.viz.cli -s "gemm PMC"
-```
-
-SQTT has additional overhead. Set VIZ=2 to include it in pkls.
-
-```bash
-python -m tinygrad.viz.cli -s "kernel SQTT SE:0 PKTS" --json
-```
-
-# Tenstorrent Blackhole (DEV=TT)
-
-Use `VIZ=1` for timing and named compiler stages. `VIZ=2` adds per-worker hardware counters.
-`VIZ=1 PMC=1` also collects counters, and `PROFILE=1 PMC=1` collects them without compiler traces.
-Set `PMC=0` to time kernels without the counter readout. All modes use the same resident firmware.
-
-```bash
-DEV=TT VIZ=2 python -m extra.tt.bench_matmul
-python -m tinygrad.viz.cli -s TT -t
-python -m tinygrad.viz.cli -s TT matmul_138_6x5x256 --list
-python -m tinygrad.viz.cli -s TT matmul_138_6x5x256 "TT tile graph with sync"
-python -m tinygrad.viz.cli -s TT matmul_138_6x5x256 "View Disassembly" --tab math
-python -m tinygrad.viz.cli -s "matmul_138_6x5x256 PMC"
-python -m tinygrad.viz.cli -s "matmul_138_6x5x256 n2 PMC" -q '^FPU %$' --json
-```
-
-**Compiler.** Open a kernel on the timeline. `TT place L1 and Dst` shows allocation.
-`TT tile graph with sync` projects scheduled waits and posts onto the original stores before the
-linear listing. A previous epoch supplies the credit for ring reuse. `TT insert sync` separates the
-five RISC streams and shows hardware SrcA/SrcB dependencies. Follow each stream through configuration,
-stalls, MOP and REPLAY formation, instruction selection and register allocation. `View Source` shows
-kernel UIR. `View UOp List` and `View Disassembly` have a tab per RISC. All launched workers share
-those routines. Branches can select different paths at runtime.
-
-**Estimates.** `DEBUG=2` reports rates, and `GlobalCounters` aggregates across launches without VIZ.
-Layer 1 counts logical operations (two per multiply-add, independent of fidelity), DRAM bytes capped
-at each argument's size per direction, and L1 transfers including unpack and pack. Scalar loop and
-worker counts bind at launch. Worker-dependent bounds use their maximum. For opaque instructions or
-Layer 2, pass `estimates=Estimates(ops=..., mem=..., lds=...)` to `kernel` or `kernel_5risc`.
-
-**Hardware.** Each launch has a PMC step. Expand a metric for logical worker coordinates and counts.
-In the CLI use `-q` to print matching worker rows or `--json` for all details. Start with worker cycle
-spread, FPU/SFPU busy, unpack and pack busy, SrcA/B waits, and L1 grants per request. Busy percentages
-divide summed counts by summed block cycles. A semaphore wait measures a thread and can cover multiple
-compiler-generated handoffs. The sync graph identifies the possible buffers.
-
-| Block | Events | What to look for |
+| Block | Events | |
 |---|---:|---|
 | FPU | 3 | FPU, SFPU and math activity |
-| Unpack | 18 | Busy cycles, source readiness and writes |
-| Pack | 5 | Packer activity, destination port and scoreboard |
-| Instruction | 59 | Instructions, issue availability, waits and stalls by thread |
-| L1 | 84 | Requests and grants for unpack, pack, RISC and NoC ports across six groups |
+| Unpack | 18 | busy cycles, source readiness and writes |
+| Pack | 5 | packer activity, destination port and scoreboard |
+| Instruction | 59 | instructions, issue availability, waits and stalls by thread |
+| L1 | 84 | requests and grants for unpack, pack, RISC and NoC ports across six groups |
 
-The default captures 11 events and four reference cycles in 64 bytes per launched worker. Expand
-`Raw counters` for the counts. Set `PMC_COUNTERS=all` for up to 101 events plus five cycle counts
-(448 bytes), or select e.g. `PMC_COUNTERS=FPU,SFPU,PACKER_BUSY`. The runtime includes the corresponding
-reference cycles. `TT_PMC_L1=0` through `5` selects one L1 port group. The compact set uses the first
-two ports in that group. Counters are 32-bit.
-
-Counter mode reserves 1 KiB of the worker control region. The command processor records the end
-timestamp when all workers have frozen their counters. It then releases workers to read out and
-transfer results. This adds time between launches and to end-to-end runs. Counter setup and the
-completion handshake can still affect very short kernels.
-
-List all selectable names for each group with
+By default 11 events and four reference cycles are captured, in 64 bytes per launched worker. `PMC_COUNTERS=all` takes up to 101 events
+plus five cycle counts (448 bytes), or select e.g. `PMC_COUNTERS=FPU,SFPU,PACKER_BUSY`, the reference cycles are added. `TT_PMC_L1=0` to `5`
+selects the group of L1 ports. Counters are 32-bit. All names:
 
 ```python
-from tinybh.runtime.support.tt.pmc import counters
+from tinybh.hw.pmc import counters
 for group in range(6):
   for block, events in counters(group).items():
     if not group or block == "L1": print(block, *events.values())
 ```
+
+Counting takes 1 KiB of the worker control region. The command processor records the end timestamp when all workers have frozen their
+counters, then releases them to read out. That adds time between launches and to end-to-end runs, and the setup and handshake can still show in
+very short kernels.

@@ -1,6 +1,6 @@
 from __future__ import annotations
-import platform, ctypes, struct
-from tinybh.helpers import OSX, unwrap, cpu_profile
+import platform, ctypes, struct, time
+from tinybh.helpers import OSX, unwrap
 from tinybh.runtime.device import Compiled, Program, HostAllocator, BufferSpec
 from tinybh.compiler.base import TinyELF
 from tinybh.runtime.sys.c import DLL
@@ -30,9 +30,9 @@ class CPUProgram(Program['CPUDevice']):
                wait:bool=False, timeout:int|None=None) -> float|None:
     kernargs = ctypes.create_string_buffer(len(args) * 8)
     self.packer.pack_into(kernargs, 0, *args)
-    with cpu_profile(self.name, self.dev.device, profile_key=self.profile_key) as prof:
-      self.fxn(kernargs)
-    return float(unwrap(prof.en) - prof.st) * 1e-6 if wait else None
+    st = time.perf_counter()
+    self.fxn(kernargs)
+    return time.perf_counter() - st if wait else None
 
 class CPUDevice(Compiled):
   renderers = [ClangRenderer]

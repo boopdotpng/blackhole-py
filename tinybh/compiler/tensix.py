@@ -241,7 +241,7 @@ def form_mops(b:list, rep:Replay, risc:int) -> list:
         if t is not None:
           mops[x] = (t, 0 if last is None else len(ws))
           continue
-        if DEBUG >= 2: print(f"TT: RISC {risc} runs a loop of {n} x {len(ws)} words without a MOP")
+        if DEBUG >= 3: print(f"TT: RISC {risc} runs a loop of {n} x {len(ws)} words without a MOP")
       match(x.body)
   match(b)
   loaded:tuple[int, ...]|None = None

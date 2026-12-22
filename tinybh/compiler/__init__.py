@@ -27,7 +27,7 @@ from tinybh.compiler.tensix import SETTLE, Config, ConfigDyn, Record, Settle, co
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set, Space  # noqa: F401  # for UIR eval of RAW.config
 from tinybh.hw.tensix import Broadcast, SfpuFormat  # noqa: F401  # for UIR eval of ELW/SFPMACRO
-from tinybh.hw.program import GRID_ROWS, scalar_dtype, worker_x, worker_y
+from tinybh.hw.program import GRID_ROWS, Grid, scalar_dtype, worker_x, worker_y
 from tinybh.ir.ops import KernelInfo, Ops, UOp
 
 UNPACK, MATH, PACK, BRISC, NCRISC = range(5)  # the RISCs: TRISC0..2, then the two that drive the NoCs
@@ -126,8 +126,14 @@ NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU
 
 # ***** the grid *****
 
-def core_id(n:int=138) -> UOp: return UOp.special(n, "core_id").cast(dtypes.int)
-def core_x(n:int=14) -> UOp: return UOp.special(n, "core_x").cast(dtypes.int)
+def grid() -> Grid:
+  """The default device's columns, workers and DRAM banks, as harvesting left them. All of the chip if that isn't a card, to compile without one"""
+  from tinybh.runtime.device import Device
+  if not Device.DEFAULT.startswith("TT"): return Grid()
+  t = Device.target_for(Device.DEFAULT)
+  return Grid(t.get("cols", Grid.cols), t.get("banks", Grid.banks))
+def core_id(n:int|None=None) -> UOp: return UOp.special(grid().workers if n is None else n, "core_id").cast(dtypes.int)
+def core_x(n:int|None=None) -> UOp: return UOp.special(grid().cols if n is None else n, "core_x").cast(dtypes.int)
 def core_y(n:int=GRID_ROWS) -> UOp: return UOp.special(n, "core_y").cast(dtypes.int)
 def coord(x, y) -> UOp: return ((worker_y(y) * 64) + worker_x(x)).cast(dtypes.int)
 
@@ -242,6 +248,7 @@ def load_lreg(n:int, value:UOp) -> tuple[UOp, UOp]:
   """The two raw_tensix words that put an int32 or float32 the RISC computes in every lane of LReg n, for lregs.lreg(n)"""
   v = value.bitcast(dtypes.uint32) if value.dtype is dtypes.float32 else value.cast(dtypes.uint32)
   return dyn(tt.SFPLOADI(lreg=n, mode=tt.LoadImm.UPPER), v >> 16), dyn(tt.SFPLOADI(lreg=n, mode=tt.LoadImm.LOWER), v & 0xffff)
+def _is_const(x:UOp) -> bool: return x.op is Ops.CONST or x.op is Ops.CAST and _is_const(x.src[0])
 def sfpu(fxn:Callable[..., UOp|float], *xs:UOp, thread:int=MATH, like:UOp|None=None, span:int=1) -> UOp:
   """fxn of a lane of each x, in tinygrad ops and those of lregs.py, for each lane of the result, which is like the first tile in xs or `like`.
   An x of shape () is a value the RISC computes, an int32 or float32 that is the same in every lane: a Variable, a RANGE, a SPECIAL, integer
@@ -251,7 +258,10 @@ def sfpu(fxn:Callable[..., UOp|float], *xs:UOp, thread:int=MATH, like:UOp|None=N
   max(2, rows//2) for a whole tile, 0 for all of the result. The operands are then where the first of them is, lregs.at() reads the others"""
   out = next(x for x in (like, *xs) if x is not None and x.shape != ())
   xs = tuple(x.cast(dtypes.int32) if x.dtype is dtypes.weakint else x for x in xs)
-  body = fxn(*[UOp.param(i, x.dtype, (), addrspace=AddrSpace.ALU) for i,x in enumerate(xs)])
+  # a constant is part of fxn, the operands are what it's a function of
+  slots = itertools.count()
+  body = fxn(*[x if _is_const(x) else UOp.param(next(slots), x.dtype, (), addrspace=AddrSpace.ALU) for x in xs])
+  xs = tuple(x for x in xs if not _is_const(x))
   if not isinstance(body, UOp): body = UOp.const(body, out.dtype)  # sfpu(lambda: 0.0, like=d) fills d, which a store of 0 only marks
   if body.dtype in dtypes.weaks: body = body.cast(out.dtype)
   return UOp.native(SFPU(thread, span), body.expand(out.shape)).call(*xs)
@@ -297,21 +307,24 @@ def raw_rv32(out:UOp, risc:int, stmts:tuple[UOp, ...], *reads:UOp) -> UOp:
   return native(RAW(risc, reads=len(reads)), *reads, *nest[0], like=out)
 def dst_bitcast(x:UOp, dtype:DType) -> UOp: return x.bitcast(dtype)
 
-def kernel(name:str, fxn:Callable[..., UOp], cores:int|Callable[..., int|UOp]=138, estimates:Estimates|None=None) -> Callable[..., UOp]:
-  """A Tensor.custom_kernel of fxn(*params), which returns the kernel's last STOREs ended, run on the first `cores` cores, column by column.
-  cores may be a callable of *params returning a symbolic count (gates core_id < cores at launch, up to cores.vmax)."""
+Cores = int|Callable[..., int|UOp]|None
+def _cores(cores:Cores, params:tuple[UOp, ...]) -> int|UOp: return grid().workers if cores is None else cores(*params) if callable(cores) else cores
+
+def kernel(name:str, fxn:Callable[..., UOp], cores:Cores=None, estimates:Estimates|None=None) -> Callable[..., UOp]:
+  """A Tensor.custom_kernel of fxn(*params), which returns the kernel's last STOREs ended, run on the first `cores` cores, column by column: all
+  the card has, if you don't say. cores may be a callable of *params returning a symbolic count (gates core_id < cores at launch, up to cores.vmax)."""
   def build(*params:UOp) -> UOp:
-    c = cores(*params) if callable(cores) else cores
+    c = _cores(cores, params)
     sink = UOp.sink(fxn(*params), UOp.special(c, "cores"), arg=KernelInfo(name=name, opts_to_apply=(), estimates=estimates))
     # number the buffers by position, so building a kernel twice gives the same program. walk: a new number may be another's old one
     return sink.substitute({a:a.replace(arg=replace(a.arg, slot=i)) for i,a in enumerate(u for u in sink.toposort() if u.op is Ops.ALLOC)}, walk=True)
   return build
 
-def kernel_5risc(name:str, fxn:Callable[..., dict[int, Any]], cores:int|Callable[..., int|UOp]=138, ctrl:int=0, flags:int=0,
+def kernel_5risc(name:str, fxn:Callable[..., dict[int, Any]], cores:Cores=None, ctrl:int=0, flags:int=0,
                  estimates:Estimates|None=None) -> Callable[..., UOp]:
   """A Layer 2 Tensor.custom_kernel: fxn(*params) returns {risc: stream} or {risc: (stream, reserved_replay_slots)}."""
   def build(*params:UOp) -> UOp:
-    c = cores(*params) if callable(cores) else cores
+    c = _cores(cores, params)
     streams = fxn(*params)
     roles:list[UOp] = []
     for t in (BRISC, NCRISC, UNPACK, MATH, PACK):
@@ -338,14 +351,35 @@ def _placeholder(s:UOp, i:int) -> UOp:
     return UOp.param(i, scalar_dtype(s.dtype), (), vmin_vmax=vv, addrspace=AddrSpace.ALU)
   return UOp.placeholder_like(s, i) if all_int(s.shape) else UOp.placeholder((s.max_numel(),), s.dtype, i)
 
-def run_kernel(kern:UOp|Callable[..., UOp], *args:Any, grad_fxn:Callable|None=None) -> list[Any]:
-  """Run a TT kernel (Layer 1/2 builder or parsed .uir SINK) on Tensor buffers and optional Variable/UOp/scalar args."""
+def _call(kern:UOp|Callable[..., UOp], args:tuple[Any, ...], grad_fxn:Callable|None=None) -> tuple[list[tuple[Any, UOp]], UOp]:
+  """The args that are passed, each with its UOp, and the CALL. A number isn't: it's compiled into the kernel, bind a Variable to change it"""
   from tinybh.tensor import Tensor
-  uargs = [a.uop if isinstance(a, Tensor) else UOp.const(a, dtypes.int32 if isinstance(a, int) else dtypes.float32)
-           if isinstance(a, (int, float)) else a for a in args]
-  body = kern if isinstance(kern, UOp) else kern(*[_placeholder(s, i) for i,s in enumerate(uargs)])
-  call = body.call(*uargs, grad_fxn=grad_fxn)
-  return [Tensor(u.after(call)) for a,u in zip(args, uargs) if isinstance(a, Tensor)]
+  passed = [(a, a.uop if isinstance(a, Tensor) else a) for a in args if not isinstance(a, (int, float))]
+  slots = itertools.count()
+  params = [UOp.const(a, dtypes.int32 if isinstance(a, int) else dtypes.float32) if isinstance(a, (int, float)) else
+            _placeholder(a.uop if isinstance(a, Tensor) else a, next(slots)) for a in args]
+  if not isinstance(kern, UOp): body = kern(*params)
+  elif len(passed) == len(args): body = kern
+  else:
+    of = {p:params[p.arg.slot] for p in kern.toposort() if p.op is Ops.PARAM and p.addrspace in (AddrSpace.GLOBAL, AddrSpace.ALU)}
+    body = kern.substitute({p:v.cast(p.dtype) if v.op is not Ops.PARAM else p.replace(arg=replace(p.arg, slot=v.arg.slot)) for p,v in of.items()}, walk=True)
+  return passed, body.call(*(u for _,u in passed), grad_fxn=grad_fxn)
+def run_kernel(kern:UOp|Callable[..., UOp], *args:Any, grad_fxn:Callable|None=None) -> list[Any]:
+  """Run a TT kernel (Layer 1/2 builder or parsed .uir SINK) on Tensors, Variables or other UOps the host computes, and numbers.
+  Returns every Tensor arg as it is after the kernel, the args themselves stay what they were: launch() updates them instead"""
+  from tinybh.tensor import Tensor
+  passed, call = _call(kern, args, grad_fxn)
+  return [Tensor(u.after(call)) for a,u in passed if isinstance(a, Tensor)]
+def launch(kern:UOp|Callable[..., UOp], *args:Any) -> list[Any]:
+  """run_kernel in place: the Tensors the kernel stores to are their new contents from here on, and what this returns, in the order of args.
+  Like run_kernel it's lazy, nothing runs before a realize(). Realize what a launch wrote no later than what overwrites its inputs"""
+  from tinybh.tensor import Tensor
+  passed, call = _call(kern, args)
+  stored = sorted({b.arg.slot for u in call.body.toposort() if u.op is Ops.STORE and (b:=u.src[0].buf_uop).op is Ops.PARAM})
+  if not stored: raise ValueError(f"{call.body.arg.name} has no STORE to an argument to tell what it writes (is it a kernel_5risc?): use run_kernel")
+  if any(not isinstance(passed[i][0], Tensor) for i in stored): raise TypeError(f"{call.body.arg.name} writes an argument that isn't a Tensor")
+  for i in stored: passed[i][0].uop = passed[i][1].after(call)
+  return [passed[i][0] for i in stored]
 
 class TTRenderer(Renderer):
   device = "TT"
@@ -369,9 +403,9 @@ __all__ = [
   "SHARE", "SEND", "RAW", "L2", "Role", "NATIVES",
   "Broadcast", "SfpuFormat", "Field", "Set", "Space",
   "Config", "ConfigDyn", "Record", "Settle", "SETTLE", "tx", "dyn", "config", "config_dyn",
-  "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_col",
+  "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_col",
   "l1", "dst", "tiles", "put", "accumulate", "when", "addr", "scalar", "dst_bitcast",
   "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "tileize", "pack", "first", "share", "send", "load_lreg", "sfpu",
   "sfpmacro", "relu", "dst_reduce", "dst_bcast", "raw_tensix", "raw_rv32",
-  "kernel", "kernel_5risc", "load_uir", "run_kernel", "TTRenderer",
+  "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "TTRenderer",
 ]

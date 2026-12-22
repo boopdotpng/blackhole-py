@@ -1,14 +1,14 @@
 from __future__ import annotations
 from typing import Any, Callable, cast, TYPE_CHECKING, Type, Sequence, Iterable, Final, Iterator
-import sys, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct
-from dataclasses import dataclass, replace
+import sys, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct, contextlib
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from tinybh.ir import Ops, GroupOp
 from tinybh.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace, strong_dtype
 from tinybh.dtype import PyConst, InvalidType, bitcast
 from tinybh.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
-from tinybh.helpers import PROFILE, dedup, cdiv, cmod, floordiv, floormod, diskcache_put, to_function_name, cpu_profile, TracingKey
-from tinybh.helpers import VIZ, SPEC, CAPTURE_PROCESS_REPLAY, DISALLOW_BROADCAST, get_shape, fully_flatten, to_tuple
+from tinybh.helpers import dedup, cdiv, cmod, floordiv, floormod, to_function_name, get_stacktrace
+from tinybh.helpers import VIZ, SPEC, DISALLOW_BROADCAST, get_shape, fully_flatten, to_tuple
 from tinybh.helpers import colored, ansilen, printable, Target, is_image_shape, strides_for_shape, is_disk_device, canonicalize_device
 if TYPE_CHECKING:
   from tinybh.runtime.device import Buffer, BufferSpec, MultiBuffer
@@ -1636,73 +1636,38 @@ class TrackedGraphRewrite:
   walk:bool
   enter_calls:bool
 
-tracked_keys:list[TracingKey] = []
-tracked_ctxs:list[list[TrackedGraphRewrite]] = []
-_name_cnt:dict[str, itertools.count] = {}
-
-# find the unittest frame we're capturing in
-PROCESS_REPLAY_LOC = ContextVar("PROCESS_REPLAY_LOC", "")
-def get_process_replay_loc() -> str:
-  if PROCESS_REPLAY_LOC.value: return PROCESS_REPLAY_LOC.value
-  frm = sys._getframe(1)
-  while (f_back:=frm.f_back) is not None and f_back.f_globals.get("__name__", "").split(".")[0] not in ("unittest", "_pytest"):
-    frm = f_back
-  return f"{frm.f_code.co_filename.split('/')[-1]}:{frm.f_lineno} {frm.f_code.co_name}"
-
-if CAPTURE_PROCESS_REPLAY:
-  replay_capture: list[tuple[str, bytes]] = []
-  import atexit, uuid
-  @atexit.register
-  def save_to_diskcache():
-    uid = uuid.uuid4() # one id per process
-    for i,(k,v) in enumerate(replay_capture): diskcache_put(k, f"{uid}_{i}", v, prepickled=True)
-
-def add_trace_group(kt:TracingKey) -> None:
-  tracked_keys.append(kt)
-  tracked_ctxs.append([])
-
-active_group:list[int] = []
+@dataclass
+class KernelTrace:
+  """What VIZ shows of a kernel: every rewrite, from the UOps its author wrote to its machine code"""
+  name:str
+  tb:tuple[tuple, ...]                         # where it was launched
+  rewrites:list[TrackedGraphRewrite] = field(default_factory=list)
+  key:bytes|None = None                        # of its PROGRAM, as in the profile. None if it didn't compile
+  binary:bytes|None = None
+  info:Any = None                              # what the disassembler calls things (lower.py TTStreamsInfo)
+traced_kernels:list[KernelTrace] = []
+tracing:list[KernelTrace] = []                 # the kernel being compiled: the rewrites of all else aren't recorded
 active_rewrites:list[TrackedGraphRewrite] = []
-def rewrite_group(name:Callable[..., str|TracingKey]|bool=True, replay:str="", new_ctx:bool=True):
-  if not new_ctx: assert not callable(name) and not replay, "name fxn and replay are only supported for new_ctx groups"
-  def _decorator(func):
-    def __wrapper(*args, **kwargs):
-      # without tracking, we just call the function (unless top-level, which always profiles)
-      if TRACK_MATCH_STATS < 2 and not new_ctx: return func(*args, **kwargs)
-      fn = key = func.__name__
-      idx = -1
-      if TRACK_MATCH_STATS >= 2:
-        if new_ctx:
-          add_trace_group(key:=TracingKey(n:=f"{fn} n{next(_name_cnt.setdefault(fn, itertools.count(1)))}", (n,)))
-          active_group.append(idx:=len(tracked_keys)-1)
-        else:
-          rewrite_name = str(kwargs.get("name", None) or fn)
-          assert args and isinstance(args[0], UOp), f"invalid match tracing inputs for {rewrite_name} with {args}"
-          loc = ((frm:=sys._getframe(1)).f_code.co_filename, frm.f_lineno)
-          depth = len(active_rewrites)
-          if not tracked_ctxs: add_trace_group(TracingKey(f"default {fn}"))
-          dest_group = active_group[-1] if active_group else len(tracked_ctxs)-1
-          tracked_ctxs[dest_group].append(ctx:=TrackedGraphRewrite(loc, args[0].trace_num, [], rewrite_name, depth, kwargs.get("bottom_up", False),
-                                                                   kwargs.get("walk", False), kwargs.get("enter_calls", False)))
-          active_rewrites.append(ctx)
-          key = rewrite_name  # profile spans are named after the rewrite step
-      with cpu_profile(key, "TINY") as e:
-        ret = func(*args, **kwargs)
-      if TRACK_MATCH_STATS >= 2:
-        if new_ctx: active_group.pop()
-        else: active_rewrites.pop()
-        if callable(name):
-          name_ret = name(*args, **kwargs, ret=ret)
-          assert isinstance(name_ret, (TracingKey, str)), f"name function returned {type(name_ret)}"
-          tracked_keys[idx] = k = TracingKey(n:=tracked_keys[idx].display_name.replace(fn, name_ret), (n,)) if isinstance(name_ret, str) else name_ret
-          e.name = TracingKey(k.display_name if isinstance(name_ret, str) else f"{fn} for {k.display_name}", k.keys)
-      if CAPTURE_PROCESS_REPLAY and replay:
-        # capture global context vars and all the args passed in
-        with Context(PROCESS_REPLAY_LOC=get_process_replay_loc()):
-          replay_capture.append((replay, pickle.dumps((fn, args, kwargs, ContextVar._cache, ret))))
-      return ret
-    return __wrapper
-  return _decorator
+
+@contextlib.contextmanager
+def trace_kernel(name:str) -> Iterator[KernelTrace]:
+  k = KernelTrace(name, get_stacktrace(sys._getframe(2)) if TRACK_MATCH_STATS >= 2 else ())
+  if TRACK_MATCH_STATS >= 2: traced_kernels.append(k)
+  tracing.append(k)
+  try: yield k
+  finally: tracing.pop()
+
+def _traced_rewrite(func):
+  @functools.wraps(func)
+  def wrapper(sink:UOp, *args, **kwargs):
+    if TRACK_MATCH_STATS < 2 or not tracing: return func(sink, *args, **kwargs)
+    loc = ((frm:=sys._getframe(1)).f_code.co_filename, frm.f_lineno)
+    active_rewrites.append(ctx:=TrackedGraphRewrite(loc, sink.trace_num, [], str(kwargs.get("name") or func.__name__), len(active_rewrites),
+                                                    *(kwargs.get(k, False) for k in ("bottom_up", "walk", "enter_calls"))))
+    tracing[-1].rewrites.append(ctx)
+    try: return func(sink, *args, **kwargs)
+    finally: active_rewrites.pop()
+  return wrapper
 
 class TrackedPatternMatcher(PatternMatcher):
   def rewrite(self, uop:UOp, ctx=None):
@@ -1733,17 +1698,15 @@ class TrackedPatternMatcher(PatternMatcher):
     return None
 
 @dataclass(frozen=True)
-class RewriteTrace: keys:list[TracingKey]; rewrites:list[list[TrackedGraphRewrite]]; uop_fields:dict[int, tuple] # noqa: E702
+class RewriteTrace: kernels:list[KernelTrace]; uop_fields:dict[int, tuple] # noqa: E702
 
-if TRACK_MATCH_STATS or PROFILE:
+if TRACK_MATCH_STATS or VIZ:
   PatternMatcher = TrackedPatternMatcher  # type: ignore
   import atexit
   @atexit.register
   def print_match_stats():
     if TRACK_MATCH_STATS >= 2:
-      with open(fn:=temp("tinybh_rewrites.pkl", append_user=True), "wb") as f:
-        print(f"rewrote {len(tracked_ctxs)} graphs and matched {sum(len(r.matches) for x in tracked_ctxs for r in x)} times, saved to {fn}")
-        pickle.dump(RewriteTrace(tracked_keys, tracked_ctxs, uop_fields), f)
+      with open(temp("tinybh_rewrites.pkl", append_user=True), "wb") as f: pickle.dump(RewriteTrace(traced_kernels, uop_fields), f)
     if getenv("PRINT_MATCH_STATS", int(TRACK_MATCH_STATS.value and not VIZ)):
       ret = [0,0,0.0,0.0]
       for k,v in sorted(list(match_stats.items()), key=lambda x: x[1][2]+x[1][3]):
@@ -1752,19 +1715,11 @@ if TRACK_MATCH_STATS or PROFILE:
         ret = [x+y for x,y in zip(ret, v)]
       print(f"{ret[0]:6d} / {ret[1]:7d} -- {ret[3]*1000.:9.2f} / {(ret[2]+ret[3])*1000.:9.2f} ms -- TOTAL")
       print(f"{len(match_stats)} rules, {sum(v[0] > 0 for v in match_stats.values())} matched once")
-    TRACK_MATCH_STATS.value = 0
-    launch_viz("REWRITE_DATA", temp("tinybh_rewrites.pkl", append_user=True))
-
-  def launch_viz(env_str:str, data:str):
-    os.environ[f"{env_str}_DATA"] = data
-    if not TRACK_MATCH_STATS and not PROFILE:
-      os.environ["VIZ"], os.environ["PROFILE"], os.environ["TRACK_MATCH_STATS"] = "0", "0", "0"
-      args = ['--paths', os.getenv("PROFILE_DATA", temp("tinybh_profile.pkl", append_user=True)),
-                         os.getenv("REWRITE_DATA", temp("tinybh_rewrites.pkl", append_user=True))]
-      viz_path = pathlib.Path(__file__).resolve().parent.parent / "viz" / "serve.py"
-      if VIZ > 0 and sys.stdout.isatty(): os.execv(sys.executable, [sys.executable, viz_path.as_posix()] + args)
-      if VIZ: print("saved viz files, view using: python -m tinybh.viz.cli")
-      VIZ.value = 0
+    # registered before device.py's finalize_profile, so this runs after it: both files are there
+    if VIZ > 0 and sys.stdout.isatty():
+      os.environ.update({k:"0" for k in ("VIZ", "PMC", "TRACK_MATCH_STATS")})
+      os.execv(sys.executable, [sys.executable, (pathlib.Path(__file__).resolve().parent.parent / "viz" / "serve.py").as_posix()])
+    if VIZ: print("saved viz files, view using: python3 -m tinybh.viz.cli")
 
 # *** simple graph rewrite engine ***
 
@@ -1885,7 +1840,7 @@ class RewriteContext:
                          "A replacement may depend on the node being rewritten.\n" + "\n".join(details))
     return self.replace[root]
 
-@rewrite_group(new_ctx=False)
+@_traced_rewrite
 def graph_rewrite(sink:UOp, pm:PatternMatcher, ctx=None, bottom_up=False, name=None, bpm=None, walk=False, enter_calls=False,
                   init_ctx:type|None=None) -> UOp:
   if init_ctx is not None:

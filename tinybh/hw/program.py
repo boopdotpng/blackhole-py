@@ -7,6 +7,7 @@ The CB control region (the counters, zeroed after every launch) is at KERNEL_CTR
 most PROG_SLOT_BYTES. Firmware caches programs in two arenas below DATA_BASE."""
 from __future__ import annotations
 import struct
+from dataclasses import dataclass
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import round_up
 
@@ -24,6 +25,16 @@ GRID_ROWS = 10
 def worker_x(x): return x + (1 if x < 7 else 3) if isinstance(x, int) else x + (x < 7).where(x.const_like(1), x.const_like(3))
 def worker_y(y): return y + 2
 
+@dataclass(frozen=True)
+class Grid:
+  """What harvesting left of a card, out of its ARC telemetry: columns of GRID_ROWS Tensix and DRAM banks. The defaults are all of the chip,
+  a p150. A p100a has 12 columns and 7 banks, and CMFW since 19.5 may leave a p150 12 or 13 columns. The last two tiles of the last column
+  run the command processor and the DMA engine, the others are workers"""
+  cols: int = 14
+  banks: int = 8
+  @property
+  def workers(self) -> int: return self.cols*GRID_ROWS - 2
+
 def scalar_dtype(dtype:DType) -> DType:
   return dtypes.float32 if dtype is dtypes.weakfloat else dtypes.int32 if dtype in dtypes.weaks else dtype
 
@@ -39,8 +50,7 @@ class L1Overflow(ValueError): pass
 
 class Image:
   """One kernel's program binary linker (position-independent code, rodata, and 64B header)."""
-  def __init__(self, cores:int):
-    self.cores = cores
+  def __init__(self):
     self.active = self.flags = 0
     self.low, self.high = LINK_BASE + PROG_HDR_BYTES, L1_END
     self.segments: list[tuple[int, bytes]] = []

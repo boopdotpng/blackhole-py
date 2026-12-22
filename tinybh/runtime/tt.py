@@ -5,28 +5,29 @@ from tinybh.runtime.hcq import HWQueue, to_name, get_time_ms, ccall, ins, patch,
 from tinybh.ir.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinybh.runtime.device import ProfileDeviceEvent, ProfileGraphEvent, Device, BufferStorage, BufferSpec, Buffer, Allocator, Compiled, host_of, HOST_DEVS
 from tinybh.dtype import dtypes, AddrSpace
-from tinybh.helpers import PMC, PROFILE, perf_counter_us, round_up, getenv, pluralize, unwrap, ceildiv, to_tuple
+from tinybh.helpers import PMC, perf_counter_us, round_up, getenv, pluralize, unwrap, ceildiv, to_tuple
 from tinybh.compiler import rv32
 from tinybh.compiler import TTRenderer
 from tinybh.runtime.sys import libc
 from tinybh.runtime.sys.memory import MMIOInterface, TLSFAllocator
 from tinybh.runtime.sys.system import FileIOInterface, filter_visible_devices
 from tinybh import hw as fw
-from tinybh.hw.program import KERNEL_CTRL, PROG_HDR_BYTES, PROG_SLOT_BYTES, scalar_dtype
+from tinybh.hw.program import GRID_ROWS, KERNEL_CTRL, PROG_HDR_BYTES, PROG_SLOT_BYTES, Grid, scalar_dtype
 from tinybh.hw import pmc
 
 # tt-kmd, ioctl.h
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
 RESET_PCIE_LINK, RESET_ASIC, RESET_POST = 1, 4, 6 # RESET_DEVICE flags
 TLB_SIZE = 2 << 20
-CARDS, BANKS = ("p150a", "p150b"), 8 # the cards, with 8 dram banks
+CARDS, FW_BANKS = ("p100a", "p150a", "p150b", "p150c"), 8 # the firmware stripes pages over 8 dram banks (fw hw.h DRAM_BANKS)
 
 # a core is (x, y) in translated NoC coordinates, a rect of them (x0, y0, x1, y1)
-ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR, TAG_HEARTBEAT, TAG_TENSIX_COLS = (8, 0), 0x80030408, 0x80030430, 0x80030434, 32, 34
+ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR, TAG_HEARTBEAT = (8, 0), 0x80030408, 0x80030430, 0x80030434, 32
+TAG_TENSIX_COLS, TAG_GDDR_BANKS = 34, 36 # masks of what harvesting left enabled
 TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS = 72, 0x2 # per GDDR instance (a nibble each), the noc2axi port MRISC runs on
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
 # worker L1 (fw hw.h): the NoC library at LIB_BASE, the firmware from WORKER_FW_BASE behind a jump at 0, the grid the host tells it, the boot word
-GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, LIB_BASE, WORKER_FW_BASE, GRID_ROWS, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x3a00, 10, 0x1c0
+GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, LIB_BASE, WORKER_FW_BASE, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x3a00, 0x1c0
 # a queue core's L1: the state block the host zeroes (doorbell WPTR, RPTR after it, READY), the firmware, the ring. The CP runs
 # the compute queue on (right, 10), the DMA core the copy queue on (right, 11)
 STATE, STATE_SIZE, WPTR, READY, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x80, 0x100, 0x80, 0xa0, 0x200, 0x4000, 0x9000, 0x5000
@@ -78,6 +79,8 @@ class TTQueue(HWQueue): # the CP's compute queue and the DMA core's copy queue: 
   def exec(self, call:UOp, prg:UOp):
     image, args = prg.src[3].arg, get_call_kernel_args(call, prg, self.devs)
     if not PROG_HDR_BYTES <= len(image) <= PROG_SLOT_BYTES: raise ValueError(f"invalid TT program size {len(image)}")
+    if (cores:=struct.unpack_from("<I", image, 24)[0]) > (workers:=Device.target_for(self.devs[0]).get("workers", 0)):
+      raise ValueError(f"{prg.src[0].arg.name} is for {cores} cores, {self.devs[0]} has {workers}: size kernels by tinybh.grid().workers")
     if Device.target_for(self.devs[0]).get("profile_slots", 0) and struct.unpack_from("<I", image, 20)[0] > pmc.TABLE - KERNEL_CTRL:
       raise ValueError("TT PMC needs the last 1024 bytes of the control region, reduce the number of handoffs or set PMC=0")
     layout = layout_args([a.ccast(scalar_dtype(a.dtype)) for a in args])
@@ -199,7 +202,8 @@ class TTAllocator(Allocator['TTDevice']):
   def __init__(self, dev:TTDevice):
     super().__init__(dev)
     # a dram buffer is whole stripes of a page per bank
-    self.dram = TLSFAllocator(BANKS * DRAM_BANK_SIZE, base=DRAM, block_size=BANKS * DRAM_PAGE)
+    banks = dev.iface.grid.banks
+    self.dram = TLSFAllocator(banks * DRAM_BANK_SIZE, base=DRAM, block_size=banks * DRAM_PAGE)
     # tt-kmd maps 16 pinned ranges of host memory at most, so the small host buffers share one
     self.arenas:dict[TLSFAllocator,BufferStorage] = {}
     self.deferred:collections.deque[tuple[int,BufferStorage]] = collections.deque()
@@ -272,16 +276,17 @@ class KMDIface:
     if (card:=FileIOInterface(f"{sysfs}/tt_card_type").read().strip()) not in CARDS: raise RuntimeError(f"unsupported TT card {card}")
     self.card = card
     self.set_power(True)
-    self.cols = (self.telemetry(TAG_TENSIX_COLS) & 0x3fff).bit_count()
+    self.grid = Grid((self.telemetry(TAG_TENSIX_COLS) & 0x3fff).bit_count(), (self.telemetry(TAG_GDDR_BANKS) & 0xff).bit_count())
+    if self.grid.banks != FW_BANKS: raise RuntimeError(f"this {card} has {self.grid.banks} DRAM banks, the firmware only stripes over {FW_BANKS}")
     # the firmware's per-NoC DRAM endpoints (noc.c, SYS-1419) assume CMFW's pre-relocation MRISC ports. Old CMFW lacks the tag
     try: mrisc = self.telemetry(TAG_GDDR_MRISC_NOC2AXI_PORT)
     except RuntimeError: mrisc = MRISC_PORTS
     if mrisc != MRISC_PORTS: raise RuntimeError(f"CMFW reports MRISC DRAM ports {mrisc:#x}, the firmware's DRAM endpoints assume {MRISC_PORTS:#x}")
     # The last two tiles are the CP and the DMA core.
-    *self.workers, self.cp, self.dma = [tile(x, y) for x in range(self.cols) for y in range(GRID_ROWS)]
+    *self.workers, self.cp, self.dma = [tile(x, y) for x in range(self.grid.cols) for y in range(GRID_ROWS)]
     x0, y0 = self.workers[0]
     self.all_tiles = (x0, y0, *self.dma)
-    self.rects = [(x0, y0, tile(self.cols - 2, 0)[0], self.dma[1]), (self.dma[0], y0, *self.workers[-1])]
+    self.rects = [(x0, y0, tile(self.grid.cols - 2, 0)[0], self.dma[1]), (self.dma[0], y0, *self.workers[-1])]
     # a window per worker rect, each written to all of its workers at once: the launch path
     self.bcast = [self.window(r)[1] for r in self.rects]
     self.boot()
@@ -357,7 +362,7 @@ class KMDIface:
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL | RESET_HOLD)
     low = bytearray(LIB_BASE)
     struct.pack_into("<I", low, 0, rv32.jal(imm=WORKER_FW_BASE))
-    struct.pack_into("<3I", low, GRID_X, self.cols, 0, len(self.workers))
+    struct.pack_into("<3I", low, GRID_X, self.grid.cols, 0, len(self.workers))
     struct.pack_into("<I", low, CP_NOC, self.cp[1] << 6 | self.cp[0])
     blob = bytes(low) + fw.lib_image().ljust(WORKER_FW_BASE - LIB_BASE, b"\0") + fw.worker_image()
     for w in self.bcast: w.mv[:len(blob)] = blob
@@ -378,12 +383,12 @@ class TTDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    props = {"cols": self.iface.cols, "banks": BANKS, "workers": len(self.iface.workers), "rows": GRID_ROWS}
+    props = {"cols": (grid:=self.iface.grid).cols, "banks": grid.banks, "workers": grid.workers, "rows": GRID_ROWS}
     props["inline_args"] = self.iface.read32(self.iface.cp, CP_INLINE_ARGS)
     self.pmc_names:tuple[str, ...] = ()
-    if PROFILE and PMC:
+    if PMC:
       if self.iface.read32(self.iface.cp, CP_PMC_ABI) != (1<<16 | pmc.MAX_BYTES):
-        raise RuntimeError("TT PMC requires updated tt-tinygrad-firmware")
+        raise RuntimeError("PMC needs newer firmware: run make")
       self.pmc_names = pmc.configure(self.iface)
       props["profile_slots"] = pmc.row_bytes(self.pmc_names) * len(self.iface.workers) // 16
     super().__init__(device, TTAllocator(self), None, arch=self.iface.card, props=props)

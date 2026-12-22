@@ -1,8 +1,8 @@
 from dataclasses import replace
-from tinybh.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
+from tinybh.helpers import DEBUG, Context, to_tuple, BEAM, profiling, SCACHE
 from tinybh.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
-from tinybh.ir.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
-from tinybh.ir.ops import pm_flatten_linear, rewrite_group
+from tinybh.ir.ops import Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
+from tinybh.ir.ops import pm_flatten_linear
 from tinybh.runtime.device import Device, DEV, host_of
 from tinybh.dtype import AddrSpace
 from tinybh.compiler.base import Renderer
@@ -24,7 +24,7 @@ def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
     return ast, Device.renderer_for(host_of() if c.arg.hcq is not None else Device.canonicalize(to_tuple(c.device)[0]), c.arg.hcq is not None)
   return None
 
-def lower_and_compile(linear:UOp, verbose=True) -> UOp:
+def lower_and_compile(linear:UOp) -> UOp:
   # collect the kernels to lower and compile, deduped by their compile cache key
   if not len(ar:={c: a for c in linear.toposort() if c.op is Ops.CALL and (a:=_get_call_to_compile(c)) is not None}): return linear
 
@@ -33,16 +33,12 @@ def lower_and_compile(linear:UOp, verbose=True) -> UOp:
   todo = list({keys[c]: a for c, a in ar.items() if keys[c] not in to_program_cache}.items())
   if len(todo):
     # kernels that beam search must compile in the parent, beam needs device access to time candidates
-    pool = None if len(todo) == 1 or any(getattr(ast.arg, "beam", 0) for _, (ast, _) in todo) else get_worker_pool()
+    # and from DEBUG=4 on each prints pages, which must not interleave
+    pool = None if len(todo) == 1 or DEBUG >= 4 or any(getattr(ast.arg, "beam", 0) for _, (ast, _) in todo) else get_worker_pool()
     ctx = {v.key: v.value for v in to_program_context}
-    if CAPTURE_PROCESS_REPLAY: ctx["PROCESS_REPLAY_LOC"] = get_process_replay_loc()
     tasks = ((i, ast_ren, ctx) for i, (_, ast_ren) in enumerate(todo))
     try:
-      with tqdm(total=len(todo), desc="compiling", disable=DEBUG<1 or not verbose) as pbar:
-        for i, prg in (map if pool is None else pool.imap_unordered)(_compile_kernel, tasks):
-          pbar.set_description(f"compiling {ansipad(prg.src[0].arg.name, 40)}")
-          to_program_cache[todo[i][0]] = prg
-          pbar.update(1)
+      for i, prg in (map if pool is None else pool.imap_unordered)(_compile_kernel, tasks): to_program_cache[todo[i][0]] = prg
     except KeyboardInterrupt:
       if pool is not None: terminate_worker_pool()
       raise
@@ -66,13 +62,12 @@ pm_beam = PatternMatcher([
    lambda ctx,call,sink: call.replace(src=(sink.replace(arg=replace(sink.arg, beam=ctx)), *call.src[1:])) if sink.arg.beam == 0 else None),
 ])
 
-@rewrite_group(lambda linear,profile,ret=None: f"Compile {pluralize('Kernel', len(ret.src))}")
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
   if any(c.without_after.arg.hcq is not None for c in linear.src): return linear # compiled already
 
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
-  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)
+  with Context(EMULATED_DTYPES=""): return lower_and_compile(lin)
 
 def get_targets(u:UOp) -> list[Target]:
   devs = {d for x in u.toposort(enter_calls=True) for d in to_tuple(x.device) if d is not None}
@@ -84,7 +79,7 @@ def canonical_alloc_slots(linear:UOp) -> UOp:
   return linear.substitute({b:b.replace(arg=replace(b.arg, slot=-1-i)) for i,b in enumerate(allocs)}, walk=True, name="canonical alloc slots")
 
 def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|None=None, cache=False) -> UOp:
-  beam, profile = BEAM.value if beam is None else beam, bool(PROFILE or DEBUG >= 2) if profile is None else profile
+  beam, profile = BEAM.value if beam is None else beam, bool(profiling() or DEBUG >= 2) if profile is None else profile
   if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
 
   # cache lookup

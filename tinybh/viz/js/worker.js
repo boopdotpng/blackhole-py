@@ -12,7 +12,7 @@ onmessage = (e) => {
   try {
     const { data, opts } = e.data;
     const g = new dagre.graphlib.Graph({ compound: true }).setDefaultEdgeLabel(function() { return {}; });
-    (data.blocks != null ? layoutCfg : layoutUOp)(g, data, opts);
+    layoutUOp(g, data, opts);
     postMessage({result: dagre.graphlib.json.write(g)});
     self.close();
   } catch (err) {
@@ -21,43 +21,13 @@ onmessage = (e) => {
   }
 }
 
-const layoutCfg = (g, { blocks, paths, pc_tokens }) => {
-  const lineHeight = 18;
-  g.setGraph({ rankdir:"TD", font:"monospace", lh:lineHeight, textSpace:"1ch" });
-  ctx.font = `300 ${lineHeight}px ${g.graph().font}`;
-  // basic blocks render the assembly in nodes
-  const tokenColors = {0:"#7aa2f7", 1:"#9aa5ce"};
-  for (const [lead, members] of Object.entries(blocks)) {
-    let [width, height, label] = [0, 0, []];
-    // show a smaller view for repeated instructions in the graph
-    for (let i=0; i<members.length;) {
-      const tokens = pc_tokens[members[i]], signature = JSON.stringify(tokens);
-      let j = i+1;
-      while (j<members.length && JSON.stringify(pc_tokens[members[j]]) === signature) j++;
-      const line = tokens.map((t) => ({st:t.st, keys:t.keys, color:tokenColors[t.kind]}));
-      if (j-i > 1) line.push({st:`(${j-i}x)`, keys:[], color:tokenColors[0]});
-      label.push(line);
-      width = Math.max(width, ctx.measureText(line.map((t) => t.st).join("")).width);
-      height += lineHeight;
-      i = j;
-    }
-    g.setNode(lead, { ...rectDims(width, height), label, labelX:0, id:lead, color:"#1a1b26", addrspace:null });
-  }
-  // paths become edges between basic blocks
-  const pathColors = {0:"#3f7564", 1:"#7a4540", 2:"#3b5f7e"};
-  for (const [lead, value] of Object.entries(paths)) {
-    for (const [id, color] of Object.entries(value)) g.setEdge(lead, id, {label:{type:"port", text:""}, color:pathColors[color]});
-  }
-  dagre.layout(g);
-}
-
 const layoutUOp = (g, { graph, change }, opts) => {
   const lineHeight = 14;
   g.setGraph({ rankdir: "LR", font:"sans-serif", lh:lineHeight });
   ctx.font = `300 ${lineHeight}px ${g.graph().font}`;
   if (change?.length) g.setNode("overlay", {label:"", labelWidth:0, labelHeight:0, labelX:0, className:"overlay"});
   let callCount = 0;
-  for (const [k, {label, src, ref, color, exclude, addrspace}] of Object.entries(graph)) {
+  for (const [k, {label, src, color, exclude, addrspace}] of Object.entries(graph)) {
     // adjust node dims by label size (excluding escape codes) + add padding
     let dims, source, lang;
     if (label.startsWith("SOURCE\n")) {
@@ -78,7 +48,7 @@ const layoutUOp = (g, { graph, change }, opts) => {
     const callNode = op === "CALL" || op === "PROGRAM";
     const collapsePorts = op === "CALL" ? [0] : op === "PROGRAM" ? [0, 1] : null;
     if (callNode) callCount++;
-    g.setNode(k, {...dims, label, labelX:0, ref, id:k, color, callNode, collapsePorts, exclude, addrspace, source, lang,
+    g.setNode(k, {...dims, label, labelX:0, id:k, color, callNode, collapsePorts, exclude, addrspace, source, lang,
       className:label.startsWith("REWRITE_ERROR") ? "err" : null});
     // add edges
     const edgeCounts = {};

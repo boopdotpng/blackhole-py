@@ -2,11 +2,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace, field
 from collections import defaultdict
 from typing import Any, Callable, Generic, TypeVar, Iterator, Generator, Self
-import importlib, inspect, functools, itertools, pathlib, os, contextlib, atexit, pickle, decimal, mmap, time, statistics
-from tinybh.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, PROFILE, temp, colored
+import importlib, inspect, functools, itertools, os, sys, contextlib, atexit, pickle, decimal, mmap, time, statistics
+from tinybh.helpers import mv_address, LRU, getenv, DEBUG, GlobalCounters, VIZ, PMC, profiling, temp, colored
 from tinybh.helpers import Context, ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE, cpu_events, ProfileEvent, ProfilePointEvent, suppress_finalizing
-from tinybh.helpers import select_by_name, select_first_inited, DEV, TracingKey, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
-from tinybh.helpers import cpu_profile, perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, NODE_NDEVS
+from tinybh.helpers import select_by_name, select_first_inited, DEV, size_to_str, pluralize, unwrap, round_up, is_numpy_ndarray
+from tinybh.helpers import perf_counter_us, is_disk_device, canonicalize_device_name, Target, to_tuple, NODE_NDEVS
 from tinybh.dtype import dtypes
 from tinybh.runtime.sys.memory import MMIOInterface
 from tinybh.compiler.base import Renderer, Compiler, TinyELF
@@ -14,10 +14,9 @@ from tinybh.ir.ops import PatternMatcher
 
 # **************** Device ****************
 
-ALL_DEVICES = ["METAL", "AMD", "NV", "QCOM", "CUDA", "HIP", "CL", "TT", "CPU", "DSP", "WEBGPU"]
-HCQ_DEVS = frozenset(("AMD", "NV", "QCOM", "CUDA", "HIP", "NULL", "METAL", "CL", "TT"))
+ALL_DEVICES = ["TT", "CPU"] # without DEV: the card if there is one
+HCQ_DEVS = frozenset(("TT", "NULL"))
 HOST_DEVS = frozenset(("CPU", "PYTHON"))
-UVM_DEVS = frozenset(("QCOM", "METAL", "CL")) # cl uses host memcpys
 
 class _Device:
   def __init__(self) -> None:
@@ -51,7 +50,10 @@ class _Device:
   def default(self) -> Compiled: return self[self.DEFAULT]
   def get_available_devices(self) -> Iterator[str]:
     for device in ALL_DEVICES:
-      with contextlib.suppress(Exception): yield self[device].device
+      try: yield self[device].device
+      except Exception as e:
+        # a card that is there but busy or broken must not silently become the CPU, which runs no TT kernel
+        if device == "TT" and os.path.isdir("/dev/tenstorrent"): print(colored(f"can't open TT, trying the CPU: {e}", "yellow"), file=sys.stderr)
   @property
   def DEFAULT(self) -> str: return DEV.device or self._select_device
   @DEFAULT.setter
@@ -90,7 +92,7 @@ class ProfileDeviceEvent(ProfileEvent): device:str; tdiff:decimal.Decimal=decima
 class ProfileProgramEvent(ProfileEvent): device:str; name:str; lib:bytes|None; tag:int|None=None; profile_key:bytes|None=None # noqa: E702
 
 @dataclass(frozen=True)
-class ProfileGraphEntry: device:str; name:str|TracingKey; st_id:int; en_id:int; profile_key:bytes|None=None # noqa: E702
+class ProfileGraphEntry: device:str; name:str; st_id:int; en_id:int; profile_key:bytes|None=None # noqa: E702
 
 @dataclass(frozen=True)
 class ProfileGraphEvent(ProfileEvent): ents:list[ProfileGraphEntry]; sigs:list[decimal.Decimal] # noqa: E702
@@ -195,7 +197,7 @@ class Buffer:
       if not is_disk_device(self.device) and self.options.external_ptr is None:
         GlobalCounters.mem_used += self.nbytes
         GlobalCounters.mem_used_per_device[self.device] += self.nbytes
-      if PROFILE: Buffer.profile_events.append(ProfilePointEvent(self.device, "alloc", self.trace_num, {"nbytes":self.nbytes}))
+      if profiling(): Buffer.profile_events.append(ProfilePointEvent(self.device, "alloc", self.trace_num, {"nbytes":self.nbytes}))
     self._storage, self._base_storage = storage, self.base._storage if self._base else None
     return self
 
@@ -206,7 +208,7 @@ class Buffer:
       if GlobalCounters is not None and not is_disk_device(self.device) and self.options.external_ptr is None:
         GlobalCounters.mem_used -= self.nbytes
         GlobalCounters.mem_used_per_device[self.device] -= self.nbytes
-      if PROFILE: Buffer.profile_events.append(ProfilePointEvent(self.device, "free", self.trace_num))
+      if profiling(): Buffer.profile_events.append(ProfilePointEvent(self.device, "free", self.trace_num))
       self.allocator.free(self._storage, self.nbytes, self.options)
     self._storage, self._base_storage = None, None
 
@@ -236,7 +238,7 @@ class Buffer:
     if (mv:=self._host_mv()) is not None:
       self.allocator.dev.synchronize()
       if allow_zero_copy: return mv
-      with cpu_profile(f"{self.device} -> TINY", f"{self.device}:COPY"): return memoryview(bytearray(mv))
+      return memoryview(bytearray(mv))
     Buffer("NPY", self.nbytes, opaque=(mv:=memoryview(bytearray(self.nbytes)))).copy_from(self)
     return mv
 
@@ -326,10 +328,10 @@ class HostAllocator(Allocator):
 
   def _copyin(self, dest:int, src:memoryview):
     self.dev.synchronize()
-    with cpu_profile(f"TINY -> {self.dev.device}", f"{self.dev.device}:COPY"): self._view(dest, src.nbytes)[:] = src.cast('B')
+    self._view(dest, src.nbytes)[:] = src.cast('B')
   def _copyout(self, dest:memoryview, src:int):
     self.dev.synchronize()
-    with cpu_profile(f"{self.dev.device} -> TINY", f"{self.dev.device}:COPY"): dest[:] = self._view(src, dest.nbytes)[:]
+    dest[:] = self._view(src, dest.nbytes)[:]
   def _map(self, buf:Buffer) -> BufferStorage:
     if host_of(buf.device) != host_of(self.dev.device): raise RuntimeError(f"host memory is not on the node of {self.dev.device}")
     return BufferStorage(buf.host.addr)
@@ -441,7 +443,7 @@ class Compiled:
 
   def collect_prof(self):
     div = decimal.Decimal(self.timestamp_divider)
-    for buf, g in itertools.groupby(self.prof_ents.items(), key=lambda x: x[0][0]) if PROFILE else []:
+    for buf, g in itertools.groupby(self.prof_ents.items(), key=lambda x: x[0][0]) if profiling() else []:
       Compiled.profile_events.append(ProfileGraphEvent([e for _, e in g], [t/div for t in buf.host.view(fmt='Q')[:]]))
     self.prof_ents.clear()
 
@@ -459,18 +461,19 @@ class Compiled:
     del Compiled.profile_events[n:] # cut calibration kernels
     Compiled.profile_events.append(ProfileDeviceEvent(self.device, statistics.median(tdiffs), Device.target_for(self.device)))
 
-if PROFILE:
+if profiling():
   @atexit.register
   def finalize_profile():
     devs = [Device[d] for d in Device._opened_devices]
     for dev in devs: dev.synchronize()
     for dev in devs: dev._at_profile_finalize()
 
-    with open(fn:=temp("tinybh_profile.pkl", append_user=True), "wb") as f: pickle.dump(cpu_events+Compiled.profile_events+Buffer.profile_events, f)
-
-    PROFILE.value = 0
-    from tinybh.ir.ops import launch_viz
-    launch_viz("PROFILE", fn)
+    with open(temp("tinybh_profile.pkl", append_user=True), "wb") as f: pickle.dump(cpu_events+Compiled.profile_events+Buffer.profile_events, f)
+    if PMC and not VIZ:
+      # the rewrites of an earlier run aren't this one's
+      with contextlib.suppress(FileNotFoundError): os.remove(temp("tinybh_rewrites.pkl", append_user=True))
+      from tinybh.hw.pmc import summary
+      print(summary(Compiled.profile_events) + "\nsaved the profile, for more: python3 -m tinybh.viz.cli --pmc [KERNEL]")
 
 def enumerate_devices_str() -> Generator[str, None, None]:
   from tinybh import Tensor, Device

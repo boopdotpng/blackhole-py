@@ -1,13 +1,13 @@
 """Slim buffer-backed Tensor wrapper for Blackhole kernels, TinyJit, and multi-device sharding."""
 from __future__ import annotations
-import functools, inspect, pathlib, sys, weakref
+import pathlib, sys, weakref
 from dataclasses import dataclass, field, replace
-from typing import Callable, ParamSpec, TypeVar, TYPE_CHECKING, cast
+from typing import Callable, TYPE_CHECKING, cast
 if TYPE_CHECKING: import numpy
-from tinybh.dtype import AddrSpace, ConstType, DType, DTypeLike, PyConst, dtypes, least_upper_dtype, to_dtype, _from_np_dtype, _to_np_dtype
-from tinybh.helpers import CAPTURING, Context, PROFILE, TracingKey, VALIDATE_WITH_CPU, VIZ, all_int, canonicalize_device, canonicalize_device_name
-from tinybh.helpers import cpu_profile, disable_gc, getenv, is_disk_device, is_numpy_ndarray, prod
-from tinybh.ir.ops import AxisType, ConstLike, GroupOp, KernelInfo, Ops, PatternMatcher, UOp, UPat, graph_rewrite, pm_drop_after, rewrite_group
+from tinybh.dtype import AddrSpace, ConstType, DType, DTypeLike, PyConst, dtypes, least_upper_dtype, to_dtype, fp8_to_float, _from_np_dtype, _to_np_dtype
+from tinybh.helpers import CAPTURING, Context, VALIDATE_WITH_CPU, all_int, canonicalize_device, canonicalize_device_name
+from tinybh.helpers import disable_gc, getenv, is_disk_device, is_numpy_ndarray, prod
+from tinybh.ir.ops import AxisType, ConstLike, GroupOp, KernelInfo, Ops, PatternMatcher, UOp, UPat, graph_rewrite, pm_drop_after
 from tinybh.mixin import Mixin
 from tinybh.runtime.schedule import contiguous_mops_to_view, create_linear
 from tinybh.runtime.compile import compile_linear, get_targets
@@ -48,18 +48,18 @@ pm_export: PatternMatcher = PatternMatcher([
 
 all_tensors: dict[weakref.ref[Tensor], None] = {}
 def _apply_map_to_tensors(applied_map:dict[UOp, UOp], name:str) -> None:
-  with cpu_profile(TracingKey(name), "TINY"):
-    in_scope: dict[UOp, bool] = dict.fromkeys(applied_map, True)
-    def visitor(node:UOp) -> bool: return any(map(in_scope.get, node.src))
-    scope_tensors: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and t.uop.topovisit(visitor, in_scope)]
-    new_sink = UOp.sink(*[t.uop for t in scope_tensors]).substitute(applied_map, name=f"substitute {name}", walk=True)
-    for t, ns in zip(scope_tensors, new_sink.src): t.uop = ns
+  in_scope: dict[UOp, bool] = dict.fromkeys(applied_map, True)
+  def visitor(node:UOp) -> bool: return any(map(in_scope.get, node.src))
+  scope_tensors: list[Tensor] = [t for tref in list(all_tensors) if (t:=tref()) is not None and t.uop.topovisit(visitor, in_scope)]
+  new_sink = UOp.sink(*[t.uop for t in scope_tensors]).substitute(applied_map, name=f"substitute {name}", walk=True)
+  for t, ns in zip(scope_tensors, new_sink.src): t.uop = ns
 
 def _tensor_holds(u:UOp) -> bool: return any((t:=tref()) is not None and t.uop is u for tref in list(all_tensors))
 
-def _fromnp(x:'numpy.ndarray') -> UOp:
+def _fromnp(x:'numpy.ndarray', dtype:DType|None=None) -> UOp: # dtype: what the bytes are, for one numpy doesn't have
   x = x.astype(x.dtype.newbyteorder("="), copy=False)
-  ret = UOp.new_buffer("NPY", x.size, _from_np_dtype(x.dtype))
+  if dtype is not None and dtype.itemsize != x.dtype.itemsize: raise ValueError(f"the elements of a {x.dtype} array aren't {dtype}")
+  ret = UOp.new_buffer("NPY", x.size, dtype or _from_np_dtype(x.dtype))
   ret.buffer.allocate(x)
   return ret.reshape(x.shape)
 
@@ -116,10 +116,8 @@ class Tensor(Mixin):
   def custom_kernel(self, *lst:Tensor, fxn:Callable) -> list[Tensor]:
     return [Tensor(u) for u in UOp.custom_kernel(*[t.uop for t in (self,)+lst], fxn=fxn)]
 
-  @rewrite_group(lambda *tensors,ret,**_: f"Export {len(tensors)} -> {len(ret[1])} externs")
   def export(self, *lst:Tensor) -> tuple[UOp, tuple[UOp, ...]]:
     sink = UOp.sink(*[t.uop for t in (self,)+lst])
-    if VIZ: graph_rewrite(sink, PatternMatcher([]), name="View Tensor Graph")
     if any(u.dtype in dtypes.weaks and u.device is not None for u in sink.src):
       raise RuntimeError("cannot realize a weak dtype; cast to a concrete dtype first")
     bases = {x.base for x in sink.src}
@@ -232,18 +230,23 @@ class Tensor(Mixin):
     if self.dtype in dtypes.weaks: return self.cast(self.commit_dtype()).numpy()
     assert all_int(self.shape), f"no data if shape is symbolic, {self.shape=}"
     import numpy as np
-    if self.dtype in {dtypes.bfloat16, *dtypes.fp8s}: return self.float().numpy()
-    if 0 in self.shape: return np.empty(self.shape, dtype=_to_np_dtype(self.dtype))
+    if 0 in self.shape: return np.empty(self.shape, dtype=_to_np_dtype(self.dtype) or np.float32)
+    # numpy has neither, they come back as float32. The host converts: a card has no kernel for a cast
+    if self.dtype is dtypes.bfloat16:
+      from tinybh.io import from_bf16
+      return from_bf16(np.frombuffer(self._data(), np.uint16)).reshape(self.shape)
+    if self.dtype in dtypes.fp8s:
+      return np.array([fp8_to_float(i, self.dtype) for i in range(256)], np.float32)[np.frombuffer(self._data(), np.uint8)].reshape(self.shape)
     np_dtype = _to_np_dtype(self.dtype)
     assert np_dtype is not None, f"no np dtype for {self.dtype}"
     return np.frombuffer(self._data(), dtype=np_dtype).reshape(self.shape)
 
   def item(self) -> ConstType:
     assert self.numel() == 1, f"item() requires 1 element, got {self.shape}"
-    return self.reshape(()).data()[()]
+    return self.reshape(()).tolist()
 
   def tolist(self):
-    if self.dtype in (dtypes.half, dtypes.bfloat16, *dtypes.fp8s): return self.cast(dtypes.float32).tolist()
+    if self.dtype in (dtypes.half, dtypes.bfloat16, *dtypes.fp8s): return self.numpy().tolist()
     return self.data().tolist()
 
   def clone(self, device:str|tuple[str, ...]|None=None) -> Tensor: return Tensor(self.uop.clone(device=device))
@@ -279,19 +282,3 @@ class Tensor(Mixin):
     assert isinstance(r.device, str)
     cast(Buffer, r.realize().uop.buffer).allocate(external_ptr=ptr)
     return r
-
-P = ParamSpec("P")
-T = TypeVar("T")
-
-def _profile_wrapper(fn:Callable[P, T]) -> Callable[P, T]:
-  @functools.wraps(fn)
-  def _wrapper(*args:P.args, **kwargs:P.kwargs) -> T:
-    if not PROFILE: return fn(*args, **kwargs)
-    with cpu_profile(TracingKey(fn.__name__), "USER"):
-      return fn(*args, **kwargs)
-  return _wrapper
-
-for name, fn in inspect.getmembers(Tensor, inspect.isfunction):
-  if name in ["__init__", "__repr__", "__hash__"]: continue
-  wrapped = _profile_wrapper(fn)
-  setattr(Tensor, name, staticmethod(wrapped) if isinstance(inspect.getattr_static(Tensor, name), staticmethod) else wrapped)
