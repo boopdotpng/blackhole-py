@@ -5,7 +5,7 @@ import numpy as np
 from tinybh import Device, Tensor, Variable, dtypes
 from tinybh.compiler import (NATIVES, Broadcast, coord, dst, dst_bcast, elwadd, kernel, l1, mvmul, put, raw_tensix, send, sfpu, tiles)
 from tinybh.hw import tensix as tt
-from tinybh.ir.ops import UOp
+from tinybh.ir.ops import Ops, UOp
 from tinybh.verify import (
   HANDLED_NATIVES, analyze_kernel, bf16_round, bf16_truncate, bfp_decode, bfp_encode, export_kernel_lean,
   fp8_bh, fp16_bh, fpu_matvec, fpu_matvec_split_l1acc, fpu_mul, fpu_mul_sig, sfpu_exp, sfpu_exp2, sfpu_log2,
@@ -80,8 +80,11 @@ class TestGraphAnalyzerAndLeanExport(unittest.TestCase):
                             UOp.param(2, dtypes.uint16, 64 * 16))
     rep = analyze_kernel(s_bf16)
     self.assertEqual(rep.cores, "4")
-    # phases=0 on BF16xBF16 resolves via cfg.fidelity_plan (HiFi4 = 4 phases)
-    self.assertIn(4, rep.fpu_phases)
+    # Compare with the compiler. Auto BF16 GEMV uses three phases.
+    from tinybh.compiler import lower
+    params = tuple(sorted((u for u in s_bf16.toposort() if u.op is Ops.PARAM), key=lambda p:p.arg.slot))
+    tree = lower.Lower(s_bf16, params)
+    self.assertEqual(rep.fpu_phases, {tree.fidelity(o)[0] for o in lower.ops(tree.root) if o.kind == "mvmul"})
     self.assertEqual(rep.bfp_bits, set())
     self.assertTrue(any(st.kind == "fpuMvmul" for st in rep.steps))
     self.assertTrue(any(st.kind == "unpackToSrc" for st in rep.steps))

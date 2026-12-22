@@ -38,7 +38,7 @@ def steps : List GraphStep := [
   {steps_lean}
 ]
 
-/-- Certified first-order error budget in units of `2^-24` ({budget / ERR_SCALE:.6e}). -/
+/-- Limit on the estimated pipeline cost in units of `2^-24` ({budget / ERR_SCALE:.6e}). -/
 def maxErrUnits : Nat := {budget}
 
 theorem precision_within_budget : pipelineErrUnits steps ≤ maxErrUnits := by

@@ -1,6 +1,6 @@
 """High-level Layer-1 UOp graph precision & data-movement analyzer.
 
-Mirrors `tinybh.compiler.lower.lower_store` 1-to-1 so EVERY Layer-1 UOp edge is explicitly tracked:
+Estimates precision costs for these Layer-1 operations:
   - DRAM <-> L1 (`read`, `write`, `SHARE` mcast, `FIRST` partial transfer)
   - L1 <-> L1 (`SEND` core-to-core)
   - L1 -> Dst direct (`todst`, `BFP -> Dst`, `TILEIZE`, narrowing `F32 -> Dst(16b)`)
@@ -12,13 +12,14 @@ Mirrors `tinybh.compiler.lower.lower_store` 1-to-1 so EVERY Layer-1 UOp edge is 
   - Pack (`Dst -> L1` direct OR split `l1_acc` accumulation in BF16/F32 L1 across slabs!)
   - Mixed 16-bit + 32-bit Dst buffers (`DstLow` bit-12 erratum) and opaque `RAW` blocks.
 
-All error budgets use the exact `ERR_SCALE = 2^24` fixed-point calculus proved in `lean/Blackhole/Precision.lean`.
+Lean checks the fixed-point sums. Loop counts and SFPU classification are heuristic, and the sum does not bound output error.
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, NATIVES, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
                              SHARE, TILEIZE, TRANSPOSE)
+from tinybh.compiler.lower import operand
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.hw import cfg
 from tinybh.ir.ops import Ops, UOp
@@ -39,10 +40,6 @@ FPU_PHASE_MAX_ERR: dict[int, int] = {0: 0, 1: 2033, 2: 255, 3: 7, 4: 0}
 SFPU_ERR_UNITS: dict[str, int] = {
   "exact": 1, "recip": 4, "recipFast": 521, "exp": 15, "exp2": 3, "log2": 6,
   "rsqrt": 2, "sqrt": 2, "sigmoid": 16, "tanh": 12, "tanhFast": 201327, "lut6": 201327,
-}
-CFG_FMT_NAME: dict[str, str] = {
-  "f32": "f32", "tf32": "f32", "bf16": "bf16", "fp16": "fp16", "bfp8": "bfp8", "bfp4": "bfp4",
-  "fp8e4m3": "fp8e4m3", "fp8e5m2": "fp8e4m3", "i32": "i32",
 }
 
 def dtype_to_fmt(dt:DType) -> str:
@@ -124,7 +121,7 @@ class GraphReport:
     for i, s in enumerate(self.steps):
       err_str = f"err={s.err_float:.2e} ({s.err_units}/2^24)" if s.err_units else "lossless"
       lines.append(f"    [{i:2d}] {s.kind:12s}  {s.detail:48s}  {err_str}")
-    lines.append(f"  Certified first-order error budget: {self.total_err_float:.4e} ({self.total_err_units} / 2^24)")
+    lines.append(f"  Estimated precision cost: {self.total_err_float:.4e} ({self.total_err_units} / 2^24)")
     if self.hazards:
       lines.append(f"  Precision hazards ({len(self.hazards)}):")
       for h in self.hazards: lines.append(f"    [{h.severity.upper()}] {h.code}: {h.message}")
@@ -185,13 +182,6 @@ def _loop_trip_product(u:UOp, loops_const:dict[UOp, int], exclude:set[UOp]|None=
     if exclude and r in exclude: continue
     if r in loops_const and loops_const[r] > 0: prod_k *= loops_const[r]
   return prod_k
-
-def _resolve_phases(requested:int, a_fmt:str, b_fmt:str, exact:bool=False) -> int:
-  if requested: return requested
-  ca, cb = CFG_FMT_NAME.get(a_fmt, "bf16"), CFG_FMT_NAME.get(b_fmt, "bf16")
-  if ca in cfg.DTYPE_FMT and cb in cfg.DTYPE_FMT:
-    return cfg.fidelity_plan(ca, cb, exact)[0]
-  return 4
 
 def _strip_same_tiles(val:UOp) -> UOp:
   v = val
@@ -337,12 +327,11 @@ def analyze_kernel(sink:UOp) -> GraphReport:
         acc_fmt = dtype_to_fmt(args[2].dtype)
         is_mvmul = isinstance(c, MVMUL)
         is_elw_add = isinstance(c, ELW) and c.op is not Ops.MUL
-        phases = 1 if is_elw_add else _resolve_phases(c.phases, fmts[0], fmts[1], exact=not is_mvmul)
+        phases = 1 if is_elw_add else c.phases or cfg.fidelity_plan(operand(args[0])[1], operand(args[1])[1], exact=not is_mvmul)[0]
         rep.fpu_phases.add(phases)
         if is_mvmul:
-          # Only count reduction loops (loops not indexing output Dst or outer step)
+          # Range dependencies only approximate the reduction length after fusion.
           k_tiles = max(1, _loop_trip_product(v, loops_const))
-          # BFP4 in SrcA has 4 sig bits (srcALo=0), so phases=1 drops only 1 LSB of SrcB (err=255), phases>=2 is exact on SrcA
           phase_err = FPU_PHASE_MAX_ERR.get(phases, 0) * 256
           err = phase_err + LANE_ALIGN_ERR + k_tiles * (2 if acc_fmt == "f32" else 65536)
           rep.steps.append(GraphStep("fpuMvmul", f"MVMUL(phases={phases}{' auto' if c.phases == 0 else ''}, k~{k_tiles}, dst={acc_fmt})",
