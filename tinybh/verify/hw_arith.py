@@ -1,15 +1,14 @@
-"""Bit-accurate Blackhole Tensix arithmetic model in NumPy.
+"""Blackhole Tensix arithmetic models in NumPy.
 
 Standard NumPy/CPU FP32/FP16 diverges from Blackhole hardware because Blackhole uses:
   - BFP4 / BFP8 block-floating formats (shared 8-bit exp per 16 datums, sign-magnitude mantissa,
     and the `-0 -> -inf` hardware decoding quirk)
-  - FPU fidelity-phase partial products (SrcA 7b+1b x SrcB 5b+3b: LoFi, HiFi2, HiFi3, HiFi4)
+  - FPU fidelity-phase partial products (SrcA 5b+3b x SrcB 7b+1b: LoFi, HiFi2, HiFi3, HiFi4)
   - Flush-to-zero (FTZ) on subnormals
   - SFPU polynomial / LUT6 approximations (`tinybh.compiler.math`)
 
-This module mirrors `lean/Blackhole/Precision.lean` bit-for-bit so kernels can be checked
-against both (1) exact ideal math specs (with proven error bounds) and (2) the exact hardware
-model (down to ~0-1 ULP, even on BFP4/BFP8 quantized weights).
+The SFPU expressions use NumPy rounding. Only individual operations have
+Lean proofs, e.g. the initial reciprocal approximation in Blackhole.Reciprocal.
 """
 from __future__ import annotations
 import math
@@ -288,14 +287,20 @@ def _poly(x:np.ndarray, *cs:float) -> np.ndarray:
 def _scale2(y:np.ndarray, t:np.ndarray) -> np.ndarray:
   return (np.asarray(y, np.float32).view(np.int32) + (np.asarray(t, np.float32).view(np.int32) << np.int32(23))).view(np.float32)
 
+# BlackholeA0 SFPARECIP.md, mode 0. Rounding the reciprocal at each bin's
+# midpoint reproduces all 128 documented entries (including the implicit bit).
+_RECIP_LUT = np.array([((65536 + 128 + i) // (257 + 2*i) - 128) << 16 for i in range(128)], dtype=np.uint32)
+
 def _arecip(x:np.ndarray) -> np.ndarray:
-  """Approximation matching Blackhole SFPARECIP (~0.5% accuracy)."""
-  x = np.asarray(x, dtype=np.float32)
-  # 8-bit mantissa reciprocal LUT approximation matching SFPARECIP's <= 0.0056 rel error
-  with np.errstate(divide="ignore", invalid="ignore"):
-    exact = np.float32(1.0) / x
-  bits = exact.view(np.uint32)
-  return (bits & np.uint32(0xFFFF8000)).view(np.float32)
+  """FP32 reciprocal seed before refinement, including the ISA's flush thresholds."""
+  bits = np.asarray(x, dtype=np.float32).view(np.uint32)
+  sign = bits & np.uint32(0x80000000)
+  mag = bits & np.uint32(0x7fffffff)
+  exp = (mag >> np.uint32(23)).astype(np.int32)
+  frac = _RECIP_LUT[(mag >> np.uint32(16)) & np.uint32(127)]
+  normal = ((np.int32(253) - exp).astype(np.uint32) << np.uint32(23)) | frac
+  seed = np.where(exp == 0, np.uint32(0x7f800000), np.where(exp < 253, normal, np.uint32(0)))
+  return (sign | seed).view(np.float32)
 
 def sfpu_recip(x:np.ndarray) -> np.ndarray:
   x = np.asarray(x, dtype=np.float32)

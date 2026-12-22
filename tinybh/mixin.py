@@ -1,10 +1,42 @@
 """Compact math, dtype, movement, and creation mixin shared by UOp and Tensor."""
 from __future__ import annotations
 import functools, math, operator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Self, Sequence
-from tinybh.dtype import ConstType, DType, DTypeLike, Invalid, dtypes, commit_int, least_upper_dtype, strong_dtype, to_dtype, weak_dtype
+from tinybh.dtype import ConstType, DType, DTypeLike, Invalid, dtypes, commit_int, least_upper_dtype, strong_dtype, sum_acc_dtype, to_dtype, weak_dtype
 from tinybh.helpers import all_int, argfix, argsort, canonicalize_device, ceildiv, dedup, flatten, make_tuple, prod, round_up
 from tinybh.ir import Ops
+
+@dataclass(frozen=True)
+class SpecIota:
+  """Semantic 0..n-1 index vector primitive for Lean Tensor specs."""
+  n: int
+  start: int = 0
+  step: int = 1
+
+@dataclass(frozen=True)
+class SpecTopK:
+  """Semantic top-k primitive with explicit tie-breaking policy."""
+  k: int
+  dim: int
+  largest: bool = True
+  ties: str = "lowest_index"
+  output: Literal["values", "indices"] = "values"
+
+@dataclass(frozen=True)
+class SpecContract:
+  """Logical precision/accuracy contract attached to a Tensor spec node."""
+  name: str
+  storage: DType|None = None
+  accumulate: DType|None = None
+  full_product: bool = False
+  max_abs_err: tuple[int, int]|None = None  # exact rational (num, den)
+  max_rel_err: tuple[int, int]|None = None  # exact rational (num, den)
+
+def _spec_call(code, shape:tuple, dtype:DType, *args:UOp) -> UOp:
+  from tinybh.ir.ops import UOp
+  proto = UOp.param(-1, dtype, prod(shape)).reshape(shape) if shape else UOp.param(-1, dtype, ())
+  return UOp.native(code, proto).call(*args)
 
 if TYPE_CHECKING:
   from tinybh.ir.ops import UOp, sint
@@ -393,3 +425,115 @@ class Mixin:
   def __ge__(self, x:Self|ConstType) -> Self: return (self < x).logical_not()
   def __le__(self, x:Self|ConstType) -> Self: return (self > x).logical_not()
   def __ne__(self, x:Self|ConstType) -> Self: return self.ne(x)  # type: ignore[override]
+
+  # **** reductions (lightly copied from tinygrad) ****
+  def _reduce(self, op:Ops, axis:int|Sequence[int]|None=None, keepdim:bool=False) -> Self:
+    self = self.cast(self.commit_dtype())
+    ax = tuple(self._resolve_dim(x) for x in (range(self.ndim) if axis is None else make_tuple(axis, 1)))
+    if self.ndim == 0: ax = ()
+    ret = self._rop(op, ax)
+    return ret.reshape(tuple(1 if i in ax else s for i, s in enumerate(self.shape))) if keepdim else ret
+  def sum(self, axis:int|Sequence[int]|None=None, keepdim:bool=False, dtype:DTypeLike|None=None) -> Self:
+    ret = self.cast(sum_acc_dtype(self.commit_dtype()) if dtype is None else dtype)._reduce(Ops.ADD, axis, keepdim)
+    return ret.cast(self.dtype) if dtype is None and self.dtype in (dtypes.float16, dtypes.bfloat16, *dtypes.fp8s) else ret
+  def prod(self, axis:int|Sequence[int]|None=None, keepdim:bool=False, dtype:DTypeLike|None=None) -> Self:
+    return self.cast(dtype if dtype is not None else self.dtype)._reduce(Ops.MUL, axis, keepdim)
+  def max(self, axis:int|Sequence[int]|None=None, keepdim:bool=False) -> Self: return self._reduce(Ops.MAX, axis, keepdim)
+  def min(self, axis:int|Sequence[int]|None=None, keepdim:bool=False) -> Self: return -((-self).max(axis, keepdim))
+  def any(self, axis:int|Sequence[int]|None=None, keepdim:bool=False) -> Self: return self.bool().max(axis, keepdim)
+  def all(self, axis:int|Sequence[int]|None=None, keepdim:bool=False) -> Self: return self.logical_not().any(axis, keepdim).logical_not()
+  def mean(self, axis:int|Sequence[int]|None=None, keepdim:bool=False, dtype:DTypeLike|None=None) -> Self:
+    ax = tuple(self._resolve_dim(x) for x in (range(self.ndim) if axis is None else make_tuple(axis, 1)))
+    count = prod(self.shape[i] for i in ax)
+    return self.sum(axis=axis, keepdim=keepdim, dtype=dtype).div(count)
+
+  # **** linear algebra, indexing & ML ops (lightly copied from tinygrad) ****
+  def dot(self, w:Self, dtype:DTypeLike|None=None) -> Self:
+    x, dx, dw = self, self.ndim, w.ndim
+    if not (dx > 0 and dw > 0): raise RuntimeError(f"both tensors need to be at least 1D, got {dx}D and {dw}D")
+    axis_w = -min(dw, 2)
+    if x.shape[-1] != w.shape[axis_w]: raise RuntimeError(f"cannot dot {x.shape} and {w.shape}")
+    x = x.reshape(*x.shape[:-1], *[1]*min(dx-1, dw-1, 1), x.shape[-1])
+    w = w.reshape(*w.shape[:-2], *[1]*min(dx-1, dw-1, 1), *w.shape[axis_w:]).transpose(-1, axis_w)
+    out_dt = least_upper_dtype(x.dtype, w.dtype) if dtype is None else to_dtype(dtype)
+    return (x * w).sum(-1, dtype=dtype).cast(out_dt)
+  def matmul(self, x:Self, reverse:bool=False, dtype:DTypeLike|None=None) -> Self:
+    return x.dot(self, dtype=dtype) if reverse else self.dot(x, dtype=dtype)
+  def __matmul__(self, x:Self) -> Self: return self.matmul(x)
+  def __rmatmul__(self, x:Self) -> Self: return self.matmul(x, reverse=True)
+  def linear(self, weight:Self, bias:Self|None=None, dtype:DTypeLike|None=None) -> Self:
+    x = self.mul(weight) if len(weight.shape) == 1 else self.dot(weight, dtype=dtype)
+    return x.add(bias) if bias is not None else x
+
+  def cat(self, *args:Self, dim:int=0) -> Self:
+    tensors = (self, *argfix(*args))
+    dim = self._resolve_dim(dim)
+    assert all(t.ndim == self.ndim and all(t.shape[i] == self.shape[i] for i in range(self.ndim) if i != dim) for t in tensors), \
+      f"cat shape mismatch {[t.shape for t in tensors]} on {dim=}"
+    total = sum(t.shape[dim] for t in tensors)
+    off, padded = 0, []
+    for t in tensors:
+      sz = t.shape[dim]
+      padded.append(t.pad(tuple((off, total - off - sz) if i == dim else None for i in range(self.ndim))))
+      off += sz
+    return functools.reduce(operator.add, padded)
+
+  def take(self, indices:Self, axis:int=0) -> Self:
+    """Gather slices along `axis` via Ops.INDEX (clean semantic gather without one-hot reduction)."""
+    axis = self._resolve_dim(axis)
+    perm = (axis,) + tuple(i for i in range(self.ndim) if i != axis)
+    indexed = self.permute(perm)._uop.index(indices._uop)
+    ir = indices.ndim
+    inv = tuple(range(ir, ir + axis)) + tuple(range(ir)) + tuple(range(ir + axis, indexed.ndim))
+    return self._wrap_uop(indexed).permute(inv)
+
+  def relu(self) -> Self: return (self > 0).where(self, 0)
+  def sigmoid(self) -> Self: return (1 + (self * (-1 / math.log(2))).exp2()).reciprocal()
+  def silu(self) -> Self: return self * self.sigmoid()
+  def swish(self) -> Self: return self.silu()
+  def tanh(self) -> Self: return 2.0 * (2.0 * self).sigmoid() - 1.0
+  def gelu(self) -> Self: return 0.5 * self * (1 + (self * 0.7978845608 * (1 + 0.044715 * self * self)).tanh())
+  def softplus(self, beta:float=1.0) -> Self: return (1.0 / beta) * (1.0 + (self * beta).exp()).log()
+  def _softmax(self, axis:int=-1, dtype:DTypeLike|None=None) -> tuple[Self, Self, Self]:
+    m = self - self.max(axis=axis, keepdim=True).detach()
+    if dtype is not None: m = m.cast(dtype)
+    e = m.exp()
+    return m, e, e.sum(axis=axis, keepdim=True)
+  def softmax(self, axis:int=-1, dtype:DTypeLike|None=None) -> Self:
+    _, e, ss = self._softmax(axis, dtype)
+    return e * ss.reciprocal()
+  def log_softmax(self, axis:int=-1, dtype:DTypeLike|None=None) -> Self:
+    m, _, ss = self._softmax(axis, dtype)
+    return m - ss.log()
+  def rmsnorm(self, weight:Self|None=None, eps:float=1e-6, axis:int=-1) -> Self:
+    y = self * (self * self).mean(axis=axis, keepdim=True).add(eps).rsqrt()
+    return y * weight if weight is not None else y
+  def layernorm(self, axis:int=-1, eps:float=1e-5) -> Self:
+    y = self - self.mean(axis=axis, keepdim=True)
+    return y * (y * y).mean(axis=axis, keepdim=True).add(eps).rsqrt()
+
+  # **** clean Lean spec primitives & precision contracts ****
+  @classmethod
+  def arange(cls, start:int, stop:int|None=None, step:int=1, dtype:DTypeLike=dtypes.int32) -> Self:
+    if stop is None: start, stop = 0, start
+    if step == 0: raise ValueError("arange step cannot be 0")
+    n = max(0, (stop - start + (step - 1 if step > 0 else step + 1)) // step)
+    return cls._wrap_uop(_spec_call(SpecIota(n, start, step), (n,), to_dtype(dtype)))
+
+  def topk(self, k:int, dim:int=-1, largest:bool=True, ties:str="lowest_index") -> tuple[Self, Self]:
+    dim = self._resolve_dim(dim)
+    if k < 0 or (isinstance(self.shape[dim], int) and k > self.shape[dim]):
+      raise ValueError(f"invalid topk {k=} for dim {dim} of shape {self.shape}")
+    out_shape = self.shape[:dim] + (k,) + self.shape[dim+1:]
+    vals = _spec_call(SpecTopK(k, dim, largest, ties, "values"), out_shape, self.commit_dtype(), self._uop)
+    idxs = _spec_call(SpecTopK(k, dim, largest, ties, "indices"), out_shape, dtypes.int32, self._uop)
+    return self._wrap_uop(vals), self._wrap_uop(idxs)
+
+  def require(self, name:str, *, storage:DTypeLike|None=None, accumulate:DTypeLike|None=None,
+              full_product:bool=False, max_abs_err:tuple[int, int]|None=None,
+              max_rel_err:tuple[int, int]|None=None) -> Self:
+    """Attach a logical precision/accuracy contract to this spec node. Transparent to exact math."""
+    c = SpecContract(name, to_dtype(storage) if storage is not None else None,
+                     to_dtype(accumulate) if accumulate is not None else None,
+                     full_product, max_abs_err, max_rel_err)
+    return self._wrap_uop(_spec_call(c, self.shape, self.commit_dtype(), self._uop))
