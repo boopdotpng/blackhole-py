@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Final, ClassVar, Callable, Literal, TYPE_CHECKING
 import math, struct, ctypes, functools
 from dataclasses import dataclass, fields
-from tinybh.helpers import DEFAULT_FLOAT, DEFAULT_INT
+from tinybh.helpers import getenv, DEFAULT_FLOAT, DEFAULT_INT
 from enum import IntEnum, auto
 if TYPE_CHECKING: import numpy as np
 
@@ -221,6 +221,10 @@ def can_lossless_cast(dt0:DType, dt1:DType) -> bool:
   e0, m0 = dtypes.finfo(dt0)
   return e0 <= e1 and m0 <= m1 and (e0, m0) != (e1, m1)
 
+def sum_acc_dtype(dt:DType) -> DType:
+  if dtypes.is_unsigned(dt): return least_upper_dtype(dt, dtypes.uint)
+  if dtypes.is_int(dt) or dt == dtypes.bool: return least_upper_dtype(dt, dtypes.int)
+  return least_upper_dtype(dt, to_dtype(getenv("SUM_DTYPE", "float32")))
 
 def float_to_fp16(x):
   try: return struct.unpack('e', struct.pack('e', float(x)))[0]
