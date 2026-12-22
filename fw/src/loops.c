@@ -1,4 +1,4 @@
-// The calls that loop: FW_DMA2D, FW_INDEXED and FW_STREAM (hw.h). Compiled with every register; lib.c's entries save t1..t6.
+// The calls that loop: FW_DMA2D and FW_STREAM (hw.h). Compiled with every register; lib.c's entries save t1..t6.
 #include "lib.h"
 
 // Slots that can be issued: what the consumer (or producer) and, for a multicast, the slowest peer allow.
@@ -14,7 +14,7 @@ INLINE u32 stream_avail(const Stream *s, u32 room) {
 static COLD void stream_slow(const Stream *s, u32 room) {
   for (u32 i = 0; i < s->total; i++) {
     while ((int)(stream_avail(s, room) - i) <= 0) q_retire();
-    fw_share(s->buf_ptr, s->off + (s->table ? ((const u32 *)s->table)[i] : i * s->step), s->local + (s->first + i) % s->depth * s->size, s->size,
+    fw_share(s->buf_ptr, s->off + i * s->step, s->local + (s->first + i) % s->depth * s->size, s->size,
              s->out, s->first + i + 1, s->rect);
   }
 }
@@ -36,14 +36,14 @@ static COLD void hand_over(const Stream *s, u32 done, u32 pushed, u32 limit, u32
   fence();
 }
 
-// The loop for aligned DRAM slots.
+// The loop for aligned DRAM slots (works for both 8-bank p150 and 7-bank p100a).
 #define NEXT_TAG(t) ((((t) + (1 << 10)) & (QN - 1) << 10) | QTID << 10)
 #define TAG_WORD(t) ((t) >> 8 & (QN - 1) << 2)  // byte offset of the tag's word in an array of QN
 static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
   const u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, tids = Q->outstanding, size = s->size, total = s->total;
-  const u32 page_step = s->step >> 12, within_step = s->step & 4095, start = s->local, wrap = start + s->depth * size;
+  const u32 page_step = s->step >> 12, within_step = s->step & 4095, start = s->local, wrap = start + s->depth * size, banks = Q->banks;
   u32 pushed = Q->count[0], limit = Q->count[8], initiated = Q->initiated, end[QN], i = 0, done = 0, at = start + s->first % s->depth * size, avail = 0, len = 0;
-  u32 tag = QTID << 10, done_tag = QTID << 10, page0 = page, within0 = within;
+  u32 tag = QTID << 10, done_tag = QTID << 10;
 #define END(t) (*(u32 *)((u32)end + TAG_WORD(t)))
   for (;;) {
     // publish the slots that are complete, in order
@@ -76,17 +76,13 @@ static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
     if ((int)(total - stop) < 0) stop = total;
     // issue every slot there is room for
     while ((int)(i - stop) < 0) {
-      if (s->table) {
-        u32 o = within0 + ((const u32 *)s->table)[i];
-        page = page0 + (o >> 12);
-        within = o & 4095;
-      }
       write32(cmd + 4 * PACKET_TAG, tag);
       u32 p = page, w = within, left = size, dst = at;
       for (;;) {
-        u32 k = MIN(left, 4096 - w);
-        write32(remote, dram_offset(p) + w);
-        write32(remote + 8, DRAM_COORD(p));
+        u32 k = MIN(left, 4096 - w), poff, bank;
+        dram_page(p, banks, &poff, &bank);
+        write32(remote, poff + w);
+        write32(remote + 8, DRAM_COORD(bank, p));
         write32(loc, dst);
         if (k != len) write32(cmd + 4 * AT_LEN_BE, len = k);
         own_push(cmd, &pushed, &limit);
@@ -106,8 +102,8 @@ static COLD void run(const Stream *s, u32 room, u32 page, u32 within) {
   hand_over(s, done, pushed, limit, initiated, end);
 }
 
-// The same for the common case, where the RISC's own time matters most: every slot lies in one DRAM page, so it is one request, a
-// slot's last push is the first push + its index, and the length never changes. `a` is the DRAM address in 16 B units (32 bits
+// The same for the 8-bank common case, where the RISC's own time matters most: every slot lies in one DRAM page, so it is one request,
+// a slot's last push is the first push + its index, and the length never changes. `a` is the DRAM address in 16 B units (32 bits
 // reach 64 GiB). About 40 instructions to issue a slot and 12 to publish it.
 static __attribute__((noinline)) void run_pages(const Stream *s, u32 room, u32 a) {
   const u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, tids = Q->outstanding, size = s->size, step = s->step >> 4;
@@ -165,19 +161,20 @@ COLD void stream(const Stream *arg) {
   if ((int)hi >= 0 || ((lo ^ s.local) | s.size | s.step) & Q->align || s.size - 1 >= 128 * 4096) { stream_slow(&s, room); return; }
   drain();
   // no slot crosses a page: the size divides it, and every slot starts at a multiple of the size
-  if (!s.table && !s.rect && !(4096 % s.size) && !((lo | s.step) & (s.size - 1))) run_pages(&s, room, lo >> 4 | hi << 28);
+  if (Q->banks == 8 && !s.rect && !(4096 % s.size) && !((lo | s.step) & (s.size - 1))) run_pages(&s, room, lo >> 4 | hi << 28);
   else run(&s, room, (lo >> 12) | (hi << 20), lo & 4095);
 }
 
-// ---- rows, gather and scatter ----
+// ---- 2D strided rows ----
 
 // Push one request of the queue's kind for `size` bytes of a DRAM page (or, slowly, anything else), on the tid last tagged.
 static __attribute__((noinline)) void push_one(u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
-  u32 cmd = Q->cmd, page = (lo >> 12) | (hi << 20), within = lo & 4095;
+  u32 cmd = Q->cmd, page = (lo >> 12) | (hi << 20), within = lo & 4095, poff, bank;
   if (__builtin_expect((int)hi >= 0 || within + size > 4096, 0)) { noc_move_tid(Q->niu, Q->niu, tid, 0, lo, hi, size, local); return; }
+  dram_page(page, Q->banks, &poff, &bank);
   write32(cmd + 4 * PACKET_TAG, tid << 10);
-  write32(Q->remote, dram_offset(page) + within);
-  write32(Q->remote + 8, DRAM_COORD(page));
+  write32(Q->remote, poff + within);
+  write32(Q->remote + 8, DRAM_COORD(bank, page));
   write32(Q->local, local);
   write32(cmd + 4 * AT_LEN_BE, size);
   own_push(cmd, &Q->count[0], &Q->count[8]);
@@ -210,20 +207,23 @@ static COLD void write_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pit
 // crossing a 4 KiB page goes as two requests. At most 96 + 2 x 64 of them are in flight on the tid: its counter has 8 bits.
 static void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local, u32 stride) {
   const u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, page_step = pitch >> 12, within_step = pitch & 4095, fits = 4096 - size;
-  const u32 counter = OUTSTANDING(Q->niu, tid);
+  const u32 counter = OUTSTANDING(Q->niu, tid), banks = Q->banks;
   u32 pushed = Q->count[0], limit = Q->count[8], page = (lo >> 12) | (hi << 20), within = lo & 4095;
   write32(cmd + 4 * PACKET_TAG, tid << 10);
   write32(cmd + 4 * AT_LEN_BE, size);
   for (;;) {
-    write32(remote, dram_offset(page) + within);
-    write32(remote + 8, DRAM_COORD(page));
+    u32 poff, bank;
+    dram_page(page, banks, &poff, &bank);
+    write32(remote, poff + within);
+    write32(remote + 8, DRAM_COORD(bank, page));
     write32(loc, local);
     if (__builtin_expect(within > fits, 0)) {
-      u32 n0 = 4096 - within;
+      u32 n0 = 4096 - within, poff1, bank1;
       write32(cmd + 4 * AT_LEN_BE, n0);
       own_push(cmd, &pushed, &limit);
-      write32(remote, dram_offset(page + 1));
-      write32(remote + 8, DRAM_COORD(page + 1));
+      dram_page(page + 1, banks, &poff1, &bank1);
+      write32(remote, poff1);
+      write32(remote + 8, DRAM_COORD(bank1, page + 1));
       write32(loc, local + n0);
       write32(cmd + 4 * AT_LEN_BE, size - n0);
       own_push(cmd, &pushed, &limit);
@@ -239,120 +239,28 @@ static void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u3
   Q->count[8] = limit;
 }
 
-// 2D async DMA: `rows` rows of `size` bytes, `pitch` apart in DRAM from off and `stride` apart in L1 from local, each row
-// clipped to [0, limit) of the buffer (0xFFFFFFFF: no limit), described by `u32 desc[5] = {size, rows, pitch, stride, limit}`
-// (in the kernel's .rodata). A 0 size or rows takes dyn_size / dyn_rows.
-// Bit 31 of stride marks a packed, fixed-size read followed by multicast.
-// In that case dyn_rows carries rect_niu, and q_retire publishes the flag.
-void dma2d(u32 buf_ptr, u32 off, u32 local, const u32 *d, u32 post_addr, u32 post_val, u32 dyn_rows, u32 dyn_size) {
-  u32 niu = Q->niu, size = d[0] ? d[0] : dyn_size, rows = d[1] ? d[1] : dyn_rows, pitch = d[2], stride = d[3], limit = d[4];
-  u32 rect = stride >> 31 ? dyn_rows : 0, dst = local, bytes = rows * size;
+// 2D async DMA: `rows` rows of `size` bytes, `pitch` apart in DRAM from off and `stride` apart in L1 from local, described by
+// `u32 desc[4] = {size, rows, pitch, stride}` (in the kernel's .rodata).
+// Bit 31 of stride marks a packed, fixed-size read followed by multicast (`rect` in a6).
+void dma2d(u32 buf_ptr, u32 off, u32 local, const u32 *d, u32 post_addr, u32 post_val, u32 rect_arg) {
+  u32 niu = Q->niu, size = d[0], rows = d[1], pitch = d[2], stride = d[3];
+  u32 rect = stride >> 31 ? rect_arg : 0, dst = local, bytes = rows * size;
   stride &= 0x7fffffffu;
   q_wait_slot();
   u32 tid = QTID + Q->issued % QN, base_lo = read32(buf_ptr), base_hi = read32(buf_ptr + 4);
-  // Only batch fully in-bounds rows. The per-row loop clips any remaining tail.
-  u32 fast = limit == 0xFFFFFFFFu ? rows
-           : off < limit && size <= limit - off ? MIN(rows, (pitch ? (limit - off - size) / pitch : rows) + 1) : 0;
-  if (fast && size) {
+  if (rows && size) {
     u32 lo = base_lo + off, hi = base_hi + (lo < off);
-    if (pitch == size && stride == size) q_move(niu, tid, lo, hi, fast * size, local);
+    if (pitch == size && stride == size) q_move(niu, tid, lo, hi, rows * size, local);
     else if ((hi >> 31) && size <= 4096 && (!niu || size > 16) && !(((local ^ lo) | (pitch ^ stride)) & (niu ? 15 : 63)))
-      dram_rows(tid, lo, hi, size, fast, pitch, local, stride);
+      dram_rows(tid, lo, hi, size, rows, pitch, local, stride);
     else if ((hi >> 31) && niu && size <= WRITE_STAGE_SIZE / 2 - 16)
-      write_rows(tid, lo, hi, size, fast, pitch, local, stride);
-    else fast = 0;
-    local += fast * stride; off += fast * pitch; rows -= fast;
-  }
-  for (; rows; rows--, off += pitch, local += stride) {
-    u32 n = limit == 0xFFFFFFFFu ? size : MIN(size, off < limit ? limit - off : 0);
-    if (!n) continue;
-    u32 lo = base_lo + off, hi = base_hi + (lo < off);
-    q_move(niu, tid, lo, hi, n, local);
-  }
-  q_finish(post_addr, post_val, rect, dst, bytes);
-}
-
-static __attribute__((noinline)) void copy_el(u32 dst, u32 src, u32 item) {
-  u32 v = !src ? 0 : item == 4 ? read32(src) : item == 2 ? *(volatile unsigned short *)src : read8(src);
-  if (item == 4) write32(dst, v);
-  else if (item == 2) *(volatile unsigned short *)dst = (unsigned short)v;
-  else write8(dst, v);
-}
-
-// Indexed gather (BRISC): 16 64 B lines of `scratch` are a ring of 4 groups of up to 4 lines, each group on its own tid (GTID+),
-// so reads stay in flight while the elements of earlier groups are copied out. Consecutive elements of one line share its read.
-#define GTID 4
-static void gather(u32 lo0, u32 hi0, const u32 *offs, u32 local, u32 count, u32 item, u32 limit, u32 scratch) {
-  const u32 cmd = Q->cmd, port = (u32)Q->port, dram = hi0 >> 31, last = limit - item;  // offsets <= last fit
-  u32 at[4][16], n[4], end[4], i = 0, issued = 0, done = 0, pushed = Q->count[0], left_cap = Q->count[8], initiated = pushed;
-  if (item > limit) count = 0;
-  write32(cmd + 4 * AT_LEN_BE, 64);
-  while (i < count || done != issued) {
-    if (i < count && issued - done < 4) {
-      u32 g = issued++ & 3, *slot = at[g], *stop = slot + 16, buf = scratch + g * 256 - 64, buf_end = buf + 256, prev = 1;
-      write32(cmd + 4 * PACKET_TAG, (GTID + g) << 10);
-      for (; i < count && slot != stop; i++) {
-        u32 off = offs[i], lo = lo0 + off, line = lo >> 6;
-        if (__builtin_expect(off > last, 0)) { *slot++ = 0; continue; }
-        if (line != prev) {
-          if (buf == buf_end) break;
-          buf += 64;
-          prev = line;
-          u32 hi = hi0 + (lo < off);
-          if (__builtin_expect(dram, 1)) {
-            u32 a = line << 2 | hi << 28;
-            write32(cmd + 4 * TARG_LO, unit_offset(a));
-            write32(cmd + 4 * TARG_COORD, unit_coord(port, a));
-            write32(cmd + 4 * RET_LO, buf);
-            own_push(cmd, &pushed, &left_cap);
-          } else {
-            Q->count[0] = pushed; Q->count[8] = left_cap;
-            noc_move_tid(0, 0, GTID + g, 0, line << 6, hi, 64, buf);
-            pushed = Q->count[0]; left_cap = Q->count[8];
-          }
-        }
-        *slot++ = buf + (lo & 63);
+      write_rows(tid, lo, hi, size, rows, pitch, local, stride);
+    else {
+      for (; rows; rows--, off += pitch, local += stride) {
+        u32 rlo = base_lo + off, rhi = base_hi + (rlo < off);
+        q_move(niu, tid, rlo, rhi, size, local);
       }
-      n[g] = slot - at[g];
-      end[g] = pushed;
-    } else {
-      u32 g = done++ & 3, *slot = at[g], *stop = slot + n[g];
-      Q->count[0] = pushed;
-      while ((int)(initiated - end[g]) < 0) {
-        fence();
-        u32 left = noc_left(0, READ_BUF);
-        if (!noc_ctrl_busy(0, READ_BUF)) initiated = left;
-      }
-      wait_zero(OUTSTANDING(0, GTID + g));
-      if (item == 4) for (; slot != stop; local += 4) { u32 p = *slot++; write32(local, p ? read32(p) : 0); }
-      else for (; slot != stop; local += item) copy_el(local, *slot++, item);
     }
   }
-  Q->count[0] = pushed;
-  Q->count[8] = left_cap;
-}
-
-// Indexed scatter (NCRISC): elements are staged 16 at a time in WRITE_STAGE (16 x 32 B), at their DRAM address's offset mod 16.
-static COLD void scatter(u32 lo0, u32 hi0, const u32 *offs, u32 local, u32 count, u32 item, u32 limit, u32 tid) {
-  for (u32 i = 0; i < count; i++, local += item) {
-    u32 off = offs[i], lo = lo0 + off, at = WRITE_STAGE + (i & 15) * 32 + (lo & 15);
-    if (!(i & 15)) wait_stage();
-    if (off >= limit || item > limit - off) continue;
-    copy_el(at, local, item);
-    readback(at & ~3u);
-    fence();
-    push_one(tid, lo, hi0 + (lo < off), item, at);
-    Q->stage_tid = tid;
-  }
-}
-
-// offs_l1 holds u32[count] DRAM byte offsets (0xFFFFFFFF = masked: gathers 0, scatters nothing); spec = count | (item << 16), the
-// items being 1, 2 or 4 bytes at multiples of their size.
-void indexed(u32 buf_ptr, u32 offs_l1, u32 local_l1, u32 spec, u32 limit, u32 scratch, u32 post_addr, u32 post_val) {
-  u32 lo = read32(buf_ptr), hi = read32(buf_ptr + 4), count = spec & 0xFFFFu, item = spec >> 16;
-  q_wait_slot();
-  if (Q->niu) scatter(lo, hi, (const u32 *)offs_l1, local_l1, count, item, limit, QTID + Q->issued % QN);
-  else gather(lo, hi, (const u32 *)offs_l1, local_l1, count, item, limit, scratch);
-  fence();
-  q_finish(post_addr, post_val, 0, 0, 0);
+  q_finish(post_addr, post_val, rect, dst, bytes);
 }

@@ -1,8 +1,10 @@
 from typing import TypeVar, Generic, Callable, Any, overload
 import functools, weakref
 from tinybh.tensor import Tensor, all_tensors, launch_batch
-from tinybh.helpers import flatten, merge_dicts, dedup, DEBUG, Context, JIT, disable_gc, SCACHE
+from tinybh.helpers import flatten, merge_dicts, dedup, DEBUG, Context, JIT, disable_gc, SCACHE, round_up
+from tinybh.dtype import AddrSpace, dtypes
 from tinybh.ir.ops import UOp, Variable, Ops
+from tinybh.runtime.device import Device
 from tinybh.runtime.realize import capturing, Executable, bind_storage, link_linear, run_linear
 from tinybh.runtime.compile import compile_linear
 from tinybh.runtime.schedule import create_linear
@@ -52,6 +54,7 @@ class CapturedJit(Generic[ReturnType]):
   expected_input_info: list[tuple[UOp, tuple[Variable, ...]]]  # (view, bound variables) per input
   var_vals: dict[str, int]  # the values of the Variables at capture, inputs are replaced every call
   _linked: Executable|None = None
+  _l1_scratch_spec: tuple[tuple[str, int], ...] = ()
   _copies: dict[tuple[UOp, ...], tuple[Executable, dict[UOp, UOp]]] = field(default_factory=dict)  # aliased inputs -> (linked copies, staging)
 
   def __reduce__(self): return self.__class__, (self.ret, self._linear, self._externs, self.expected_names, self.expected_input_info, self.var_vals)
@@ -63,21 +66,52 @@ class CapturedJit(Generic[ReturnType]):
   def _symbolic_ret(self) -> list[tuple[Tensor, UOp, dict[Variable, int]]]:
     return [(t, *ub) for t in get_parameters(self.ret) if (ub:=t.uop.unbind_all())[1]]
 
+  def _prepare_l1_scratch(self, base_slot:int) -> UOp:
+    # Bind intra-JIT L1 scratch arenas as patched PARAM slots backed by each device's shared L1 scratch buffer.
+    l1_allocs = [u for u in self._linear.toposort() if u.op is Ops.ALLOC and u.addrspace is AddrSpace.LOCAL and isinstance(u.device, str)]
+    if not l1_allocs:
+      self._l1_scratch_spec = ()
+      return self._linear
+    by_dev:dict[str, list[UOp]] = {}
+    for u in l1_allocs: by_dev.setdefault(u.device, []).append(u)
+    spec, rep = [], {}
+    for di, (d, us) in enumerate(sorted(by_dev.items())):
+      offs, off = {}, 0
+      for u in us:
+        offs[u] = off
+        off += round_up(u.max_numel() * u.dtype.itemsize, 64)
+      spec.append((d, off))
+      p = UOp.param(base_slot + di, dtypes.int8, off, d, addrspace=AddrSpace.LOCAL)
+      for u in us:
+        nb = u.max_numel() * u.dtype.itemsize
+        rep[u] = p if u.dtype is dtypes.int8 and offs[u] == 0 and nb == off else p[offs[u]:offs[u]+nb].bitcast(u.dtype)
+    self._l1_scratch_spec = tuple(spec)
+    return self._linear.substitute(rep, walk=True)
+
   def __call__(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
-    if self._linked is None: self._linked = link_linear(self._linear, [*input_uops, *self._externs])
-    # aliased inputs
-    if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
-      staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype, addrspace=u.addrspace) for u in aliased}
-      self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
+    if self._linked is None:
+      linear = self._prepare_l1_scratch(len(input_uops) + len(self._externs))
+    scratch_devs = [Device[d] for d,_ in self._l1_scratch_spec]
+    scratch_uops = tuple(Device[d].l1_scratch(sz) for d,sz in self._l1_scratch_spec)
+    for dev in scratch_devs: dev._l1_scratch_pinned = True
+    try:
+      if self._linked is None: self._linked = link_linear(linear, [*input_uops, *self._externs, *scratch_uops])
+      # aliased inputs
+      if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
+        staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype, addrspace=u.addrspace) for u in aliased}
+        self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
 
-    copies, staging = self._copies[aliased]
-    if DEBUG >= 1 and len(self._linear.src) >= 10: print(f"jit execs {len(self._linear.src)} calls")
-    run_linear(copies, jit=True)
-    run_linear(self._linked, {**self.var_vals, **var_vals}, input_uops=tuple(staging.get(u, u) for u in input_uops)+self._externs, jit=True)
-    for t,u,vals in self._symbolic_ret: t.uop = u.substitute({v:v.bind(var_vals.get(v.expr, i)) for v,i in vals.items()}, walk=True)
-    return self.ret
+      copies, staging = self._copies[aliased]
+      if DEBUG >= 1 and len(self._linear.src) >= 10: print(f"jit execs {len(self._linear.src)} calls")
+      run_linear(copies, jit=True)
+      run_linear(self._linked, {**self.var_vals, **var_vals},
+                 input_uops=tuple(staging.get(u, u) for u in input_uops) + self._externs + scratch_uops, jit=True)
+      for t,u,vals in self._symbolic_ret: t.uop = u.substitute({v:v.bind(var_vals.get(v.expr, i)) for v,i in vals.items()}, walk=True)
+      return self.ret
+    finally:
+      for dev in scratch_devs: dev._l1_scratch_pinned = False
 
-  def free_intermediates(self): self._linked, self._copies = None, {}
+  def free_intermediates(self): self._linked, self._l1_scratch_spec, self._copies = None, (), {}
 
 def _prepare_jit_inputs(args, kwargs):
   input_tensors: list[tuple[int|str, Tensor]] = [(name,t) for name,t in list(enumerate(args))+sorted(kwargs.items()) if t.__class__ is Tensor]

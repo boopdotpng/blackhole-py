@@ -16,7 +16,7 @@ from tinybh.compiler.linearizer import add_control_flow, linearize
 from tinybh.compiler.base import Estimates
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import FENCE, RV32Renderer, RVOps, fw_call, mem_ld, mem_st, rodata
-from tinybh.compiler import BRISC, L2, MATH, NCRISC, PACK, RAW, SCALAR, SEND, SFPMACRO, SHARE, UNPACK, Role, Seq, dstrows as D, load_lreg
+from tinybh.compiler import BRISC, GATHER, L2, MATH, NCRISC, PACK, RAW, SCALAR, SEND, SFPMACRO, SHARE, UNPACK, Role, Seq, dstrows as D, load_lreg
 from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_sfpu, lreg, lregs_of, written as lregs_written
 from tinybh.compiler.tensix import SETTLE, code, config, config_dyn, consumed, dyn, lower_trisc, tx
 from tinybh.hw import cfg, tensix as tt
@@ -30,7 +30,7 @@ from tinybh.compiler.place import place_dst, check_dst, place_l1
 from tinybh.hw.disasm import print_program, listing
 
 NAMES = {BRISC: "BRISC", NCRISC: "NCRISC", UNPACK: "TRISC0 unpack", MATH: "TRISC1 math", PACK: "TRISC2 pack"}
-FW_SHARE, FW_STREAM = 0x220, 0x224
+FW_SHARE, FW_STREAM = cfg.FW_SHARE, cfg.FW_STREAM
 S = tt.Stall
 
 # ***** instructions *****
@@ -85,7 +85,7 @@ class Lower(Loops):
     # each RISC counts their iterations in a word of its own, 32 bytes a loop
     self.counts = {l:KERNEL_CTRL + 32*i for i,l in enumerate(l for l in varying if any(l in path for path in
                    (*(b.path for b in self.bufs.values()), *(passed_in(b.path[-1], b.u) for b in self.bufs.values() if b.l1),
-                    *(self.path[o] for o in self.path if isinstance(o.code, (SHARE, SEND))))))}
+                    *(self.path[o] for o in self.path if isinstance(o.code, (SHARE, SEND, GATHER))))))}
     self.es = edges(self.root, self.bufs, self.apart)
     check_dram(self.path, self.es, self.name)
     self.es += write_port(self.root, self.es)
@@ -104,51 +104,68 @@ class Lower(Loops):
     check(len(groups) <= 8, f"{sum(map(len, groups))} Dst hand-overs in {len(groups)} different orders, the hardware has 8 semaphores")
     self.sem = {e:i for i,g in enumerate(groups) for e in g}
     self.ctr, at = dict[Edge, int](), KERNEL_CTRL + 32*len(self.counts)
-    # At the root each TRISC publishes in order. One monotonic progress
-    # counter per producer covers all its root-level handovers, without resets.
+    # Each TRISC producer publishes non-lag handovers in statement order within an unconditional loop (and at root).
+    # Keep DMA consumer edges in loops on their own counters so FW_STREAM sees +1/slot.
     counters = {}
-    self.progress = {}
+    self.progress:dict[Edge, tuple[int, int]] = {}  # edge -> (stride M per epoch, rank 1..M)
+    prog_groups:dict[tuple, list[Edge]] = {}
+    for e in self.es:
+      if e.sem: continue
+      if e.p < BRISC and not e.lag and e.path[-1].cond is None and (len(e.path) == 1 or e.c < BRISC):
+        prog_groups.setdefault((e.p, e.path), []).append(e)
+    for key, grp in prog_groups.items():
+      ranks = {at_p: r + 1 for r, at_p in enumerate(sorted({e.at_p for e in grp}))}
+      for e in grp: self.progress[e] = (len(ranks), ranks[e.at_p])
     for e in self.es:
       if e.sem: continue
       # A send posts local completion and remote arrival independently.
-      key = (e.ring, e.p, e.at_p, e.path[-1]) if e.ring is not None else e
-      if e.p < BRISC and len(e.path) == 1 and not e.lag:
-        key = e.p
-        self.progress[e] = e.at_p + 1
+      key = (e.p, e.path) if e in self.progress else ((e.ring, e.p, e.at_p, e.path[-1]) if e.ring is not None else e)
       if key not in counters: counters[key], at = at, at + 16
       self.ctr[e] = counters[key]
     self.zero = at
     at += 16
     self.credits, self.posts_itself, self.sent = {}, set(), {}
-    self.credit_step, shared = {}, {}
+    self.credit_step, self.credit_mul = {}, {}
     self.sync_send, self.round_credits = set(), set()
     writers = {}
     for o in self.path:
       for b in o.writes: writers[b] = writers.get(b, 0) + 1
+    share_groups:dict[tuple, list[Op]] = {}
     for o,path in self.path.items():
-      if not isinstance(o.code, (SHARE, SEND)): continue
+      if isinstance(o.code, SHARE) and o.kind == "read":
+        # Same unconditional loop nest and multicast group: every member reaches these in lockstep, so one credit table suffices.
+        key = (path, o.args[1:]) if all(l.cond is None for l in path[1:]) else (o,)
+        share_groups.setdefault(key, []).append(o)
+    for grp in share_groups.values():
+      table = at
+      at += 16*(1 + int(grp[0].args[1].vmax))
+      for idx,o in enumerate(grp):
+        b = self.bufs[o.writes[0]]
+        sole = self.path[o] == b.path and writers[b.u] == 1
+        posts = any(e.ring is b and e.p == o.risc and e.path[-1].body[e.at_p] is o for e in self.ctr)
+        if sole and posts: self.posts_itself.add(o)
+        self.credits[o], self.credit_step[o], self.credit_mul[o] = table, idx, len(grp)
+    for o,path in self.path.items():
+      if o.kind == "bcast_l1":
+        self.sent[o], at = at, at + 32  # [0]: arrival flag, [16]: peer credit counter
+        continue
+      if o.kind == "gather":
+        check(prod(max_trips(l.n) for l in path) == 1, "gather() runs once per launch (outside multi-trip loops)")
+        self.sent[o], at = at, at + 16
+        continue
+      if not isinstance(o.code, SEND): continue
       b = self.bufs[o.writes[0]]
       sole = path == b.path and writers[b.u] == 1
       posts = any(e.ring is b and e.p == o.risc and e.path[-1].body[e.at_p] is o for e in self.ctr)
-      if isinstance(o.code, SHARE):
-        if sole and posts: self.posts_itself.add(o)
-        # Same peer set and leader, reached exactly once by every member.
-        # Peers increment the same credits and the leader waits for version i.
-        key = o.args[1:] if len(path) == 1 else o
-        if key not in shared:
-          shared[key] = (at, 0)
-          at += 16*(1 + int(o.args[1].vmax))
-        self.credits[o], self.credit_step[o] = shared[key]
-        shared[key] = (self.credits[o], self.credit_step[o]+1)
-      else:
-        # A changing partner can skip rounds or grant a future round early.
-        # Give each such round its own credit and retire it before reusing the slot.
-        rounds = 1
-        if any(a.ranges for a in o.args[1:]):
-          self.round_credits.add(o)
-          rounds = prod(max_trips(l.n) for l in path)
-        if not sole or not posts or o in self.round_credits: self.sync_send.add(o)
-        self.sent[o], at = at, at + 16*(rounds + int(o in self.sync_send))
+      # A changing partner can skip rounds or grant a future round early.
+      # Give each such round its own credit and retire it before reusing the slot.
+      rounds = 1
+      if any(a.ranges for a in o.args[1:]):
+        self.round_credits.add(o)
+        rounds = prod(max_trips(l.n) for l in path)
+      overlaps = any(x is not b and x.overlaps(b) for x in self.bufs.values())
+      if not sole or not posts or overlaps or o in self.round_credits: self.sync_send.add(o)
+      self.sent[o], at = at, at + 16*(rounds + int(o in self.sync_send))
     self.stream_args = round_up(at, 64)
     self.exchange_bytes = self.rounds = 0
     for o,path in self.path.items():
@@ -179,7 +196,7 @@ class Lower(Loops):
     """A multicast waits for all of its rectangle, so every core of that has to be in the launch and reach it the same number of times"""
     if (cores:=const(self.cores_uop)) is None: return
     for o in ops(self.root):
-      if not isinstance(o.code, SHARE): continue
+      if not isinstance(o.code, SHARE) or o.kind != "read": continue
       n, _, _, coord, rect = o.args[1:]
       if any(u.op not in GroupOp.ALU and u.op not in (Ops.CONST, Ops.CAST, Ops.SPECIAL) for u in UOp.sink(n, coord, rect).toposort() if u.op is not Ops.SINK):
         continue  # groups that change from one time to the next
@@ -297,11 +314,16 @@ class Lower(Loops):
 
   # ***** hand-overs *****
 
+  def _ctr_target(self, e:Edge, wait:bool=False) -> UOp:
+    if e in self.progress:
+      stride, rank = self.progress[e]
+      return plus(mul(self.epoch(e.path), stride), rank)
+    return plus(self.epoch(e.path), 1 - (e.lag if wait else 0))
   def wait(self, e:Edge) -> list[UOp]:
     if e in self.sem:
       stall = S.MATH|S.SFPU|S.PACK|S.UNPACK|S.SYNC|S.CFG
       return tx(tt.SEMWAIT(stall=stall, sems=1 << self.sem[e], cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=1 << self.sem[e]))
-    target = self.progress[e] if e in self.progress else plus(self.epoch(e.path), 1 - e.lag)
+    target = self._ctr_target(e, wait=True)
     # The library publishes a finished transfer's post only while it runs: a bare poll here could wait on what this RISC itself holds back
     if e.c in (BRISC, NCRISC): return [fw_call(cfg.FW_WAIT, self.ctr[e], target)]
     r = UOp.range(UOp(Ops.NOOP), next(self.ids), dtype=dtypes.void)
@@ -311,7 +333,7 @@ class Lower(Loops):
     out = tx(*(tt.SEMPOST(sems=1 << self.sem[e]) for e in es if e in self.sem))
     if ctrs:=list({self.ctr[e]:e for e in es if e in self.ctr}.values()):
       out += [SETTLE] if risc < BRISC else [fw_call(cfg.FW_WAIT, 0, 0), FENCE]
-      out += [mem_st(self.ctr[e], self.progress[e] if e in self.progress else plus(self.epoch(e.path), 1)) for e in ctrs] + [FENCE]
+      out += [mem_st(self.ctr[e], self._ctr_target(e)) for e in ctrs] + [FENCE]
     return out
 
   # ***** TRISCs *****
@@ -656,20 +678,20 @@ class Lower(Loops):
     done = (0, 0) if post is None else (self.ctr[post], plus(self.epoch(post.path), 1))
     if not isinstance(op.code, SHARE):
       # contiguous on both sides, or rows of one size, each side's its own pitch apart
-      size, sides, lead = local.dtype.itemsize, (runs(dram), runs(local)), local.shape[0]
+      size, sides = local.dtype.itemsize, (runs(dram), runs(local))
       row = min(s[0][0] for s in sides)
-      rows, some = n // size // row, op.args[1] if len(op.args) > 1 else None
+      rows = n // size // row
       check(all(s[0][1] == 1 and (len(s) == 1 or len(s) == 2 and s[0][0] == row) for s in sides),
             f"a DRAM transfer is rows of one size, a pitch apart on each side: not {dram.shape} of {base(dram).shape} and {local.shape} of a buffer")
       if rows == 1 or all(len(s) == 1 for s in sides):
-        return [*pre, fw_call(cfg.FW_DMA, p, off, at, n if some is None else mul(some, n // lead), *done)]
-      check(some is None or rows % lead == 0, f"first counts rows, or groups of them, not {lead} parts of {rows}")
+        return [*pre, fw_call(cfg.FW_DMA, p, off, at, n, *done)]
       pitch, stride = ((s[1][1] if len(s) == 2 else row) * size for s in sides)
-      desc = rodata(struct.pack("<5I", row*size, rows if some is None else 0, pitch, stride, cfg.NO_LIMIT))
-      return [*pre, fw_call(cfg.FW_DMA2D, p, off, at, desc, *done, *(() if some is None else (mul(some, rows // lead),)))]
+      desc = rodata(struct.pack("<4I", row*size, rows, pitch, stride))
+      return [*pre, fw_call(cfg.FW_DMA2D, p, off, at, desc, *done)]
     # each time every peer credits the leader once the slot is free there. The leader waits for all of them, and its own
     cores, me, lead, coord, rect = op.args[1:]
-    line, target = self.credits[op] + 16, plus(self.epoch(self.path[op]), 1+self.credit_step[op])
+    line = self.credits[op] + 16
+    target = plus(mul(self.epoch(self.path[op]), self.credit_mul[op]), 1 + self.credit_step[op])
     # a part of a slot: landed() waits for all of them before the slot is handed over
     if post is None: done = (self.credits[op], target)
     transfer = fw_call(FW_SHARE, p, off, at, n, *done, rect)
@@ -677,7 +699,7 @@ class Lower(Loops):
       check(len(layout) == 2 and layout[0][1] == 1, "share needs contiguous rows at a fixed pitch")
       (width,_), (rows,pitch) = layout
       width *= dram.dtype.itemsize
-      desc = rodata(struct.pack("<5I", width, rows, pitch*dram.dtype.itemsize, width | (1<<31), cfg.NO_LIMIT))
+      desc = rodata(struct.pack("<4I", width, rows, pitch*dram.dtype.itemsize, width | (1<<31)))
       transfer = fw_call(cfg.FW_DMA2D, p, off, at, desc, *done, rect)
     wait_all = fw_call(cfg.FW_WAIT, UOp.const(line - (1 << 31), dtypes.int), target, num(cores + lead*65536))
     return [*pre, *self.gate(num(me.ne(lead)), [fw_call(cfg.FW_BCAST, plus(mul(me, 16), line), 0, coord, 0, 0)]),
@@ -719,6 +741,28 @@ class Lower(Loops):
                                   fw_call(cfg.FW_SEND, to, self.addr(op.out), self.addr(src), nbytes(src), *flag, *done)]),
             *self.gate(num(to.eq(0)), self.post(here[:1], NCRISC)), *self.post(here[1:], NCRISC), *self.gate(num(frm.eq(0)), self.post(there, NCRISC))]
 
+  def gather(self, op:Op, posts:list[Edge]) -> list[UOp]:
+    """All-to-one L1 gather over NoC1: senders write their slice to leader's L1 and atomically increment arrival; leaders wait for count."""
+    (src, to, count), arrival, noc1 = op.args, self.sent[op], 1 << 24
+    return [*self.gate(num(to.ne(0)), [
+              fw_call(cfg.FW_SEND, to, self.addr(op.out), self.addr(src), nbytes(src), 0, 0, 0, 0),
+              fw_call(cfg.FW_WAIT, 0, 0),
+              fw_call(cfg.FW_BCAST, arrival, 0, plus(to, noc1), 0, 0)]),
+            *self.gate(num(count.ne(0)), [fw_call(cfg.FW_WAIT, arrival, count)]),
+            *self.post(posts, NCRISC)]
+
+  def bcast_l1(self, op:Op, posts:list[Edge]) -> list[UOp]:
+    """One-to-all in-place L1 multicast over NoC1: peers credit leader, leader calls FW_BCAST with trailing arrival flag."""
+    (_, cores, me, lead, coord, rect), arrival, noc1 = op.args, self.sent[op], 1 << 24
+    cred, target = arrival + 16, plus(self.epoch(self.path[op]), 1)
+    return [*self.gate(num(me.ne(lead)), [
+              fw_call(cfg.FW_BCAST, cred, 0, plus(coord, noc1), 0, 0),
+              fw_call(cfg.FW_WAIT, arrival, target)]),
+            *self.gate(num(me.eq(lead)), [
+              *self.gate(num(cores > 1), [fw_call(cfg.FW_WAIT, cred, mul(target, plus(cores, -1)))]),
+              fw_call(cfg.FW_BCAST, self.addr(op.out), nbytes(op.out), rect, arrival, target)]),
+            *self.post(posts, NCRISC)]
+
   def stream(self, op:Op, nest:tuple[Loop, ...], wait:Edge|None, post:Edge|None) -> list[UOp]|None:
     """A loop nest that only moves one ring's slots is one FW_STREAM call, if its DRAM address advances evenly. None: it isn't"""
     src, out = op.args[0], op.out
@@ -734,13 +778,13 @@ class Lower(Loops):
     if any(not isinstance(l.n, int) for l in loops[1:]): return None
     if step < 0 or any(off.get(l.r, 0) != step * prod(cast(int, x.n) for x in loops[i+1:]) for i,l in enumerate(loops)): return None
     first = mul(self.epoch(b.path[:len(b.path)-len(nest)]), total)
-    # with nobody to free the slots it would wait for room for ever
-    if wait is None and (op.kind == "write" or max_trips(total) > b.depth): return None
+    # with nobody to free the slots it would wait for room for ever (including on later outer-loop trips when first > 0)
+    if wait is None and (op.kind == "write" or prod(max_trips(l.n) for l in b.path) > b.depth): return None
     shared = isinstance(op.code, SHARE)
-    if shared and (outer or post is None or op not in self.posts_itself): return None
+    if shared and (outer or post is None or op not in self.posts_itself or self.credit_mul[op] > 1): return None
     args = self.stream_args + 64*(op.kind == "write")
     def call(rect:UOp|int=0, cred:int=0, peers:UOp|int=0, me:UOp|int=0) -> list[UOp]:
-      vals = (ptr(self.kernargs[base(dram).arg.slot]), off.without(*(l.r for l in inner)).uop, step, 0, self.l1_base(b), nbytes(local), b.depth, total,
+      vals = (ptr(self.kernargs[base(dram).arg.slot]), off.without(*(l.r for l in inner)).uop, step, self.l1_base(b), nbytes(local), b.depth, total,
               self.zero if wait is None else self.ctr[wait], self.zero + 4 if post is None else self.ctr[post], first, rect, cred, peers, me)
       return [*(mem_st(args + 4*i, v) for i,v in enumerate(vals)), FENCE, fw_call(FW_STREAM, args)]
     if not shared: return call()
@@ -750,10 +794,27 @@ class Lower(Loops):
                            fw_call(cfg.FW_BCAST, plus(mul(me, 16), self.credits[op] + 16), 0, coord, 0, 0)])
     return [*self.gate(num(me.eq(lead)), call(rect, self.credits[op] + 16, cores, lead)), *self.gate(num(me.ne(lead)), peer)]
 
+  def landed(self, x:Loop|Op, path:tuple[Loop, ...], waited:set[Op]) -> list[UOp]:
+    """A peer sees a multicast only by its flag: before what x read is handed over, wait for those that don't post it themselves."""
+    by_addr:dict[int, tuple[Op, UOp]] = {}
+    for o in ops(x):
+      if o not in self.credits or o in self.posts_itself: continue
+      waited.add(o)
+      if self.path[o] == path:
+        target = plus(mul(self.epoch(path), self.credit_mul[o]), 1 + self.credit_step[o])
+      else:
+        n = plus(self.epoch(path), 1)
+        for l in self.path[o][len(path):]: n = self.count(l) if l in self.counts else mul(n, l.n)
+        target = mul(n, self.credit_mul[o])
+      by_addr[self.credits[o]] = (o, target)
+    return [fw_call(cfg.FW_WAIT, addr, target) for addr,(_,target) in by_addr.items()]
+
   # ***** streams *****
 
   def risc(self, t:int) -> list[UOp]:
     self.t, self.lds = t, {}
+    waited_shares:set[Op] = set()
+    brisc_reads = {u for o in ops(self.root) if o.risc == BRISC for u in (*o.reads, *o.loads)} if t == BRISC else set()
     def body(l:Loop, path:tuple[Loop, ...]) -> tuple[list[UOp], list[UOp]]:
       """What runs before the loop, and in it"""
       pre, out = list[UOp](), list[UOp]()
@@ -793,6 +854,14 @@ class Lower(Loops):
           for e in waits: out += self.wait(e)
           out += self.send(x, posts)
           posts = []
+        elif x.kind == "gather":
+          for e in waits: out += self.wait(e)
+          out += self.gather(x, posts)
+          posts = []
+        elif x.kind == "bcast_l1":
+          for e in waits: out += self.wait(e)
+          out += self.bcast_l1(x, posts)
+          posts = []
         elif t >= BRISC and x.kind != "raw":
           # a transfer posts its own buffer's counter when it lands
           own = self.bufs[(x.writes or x.reads)[0]]
@@ -812,11 +881,24 @@ class Lower(Loops):
             with written(self.lines[x]): p, b_ = self.trisc_op(x, l)
             pre += p
             out += b_
-        if t == BRISC and isinstance(x, Op) and x in self.credits and x not in self.posts_itself:
-          out += [fw_call(cfg.FW_WAIT, self.credits[x], plus(self.epoch(path), 1+self.credit_step[x]))]
+        if t == BRISC and (posts or isinstance(x, Op) and x in self.credits and x.writes[0] in brisc_reads):
+          out += self.landed(x, path, waited_shares)
         out += self.post(posts, t)
       return self.resolve(pre), self.resolve(out)
     pre, out = body(self.root, (self.root,))
+    if t == BRISC:
+      # Any multicast into a persistent L1 tensor with no consumer in this kernel must finish landing before BRISC exits.
+      unwaited:dict[int, UOp] = {}
+      for o in ops(self.root):
+        if o not in self.credits or o in self.posts_itself or o in waited_shares: continue
+        if len(self.path[o]) == 1:
+          target = UOp.const(1 + self.credit_step[o], dtypes.int)
+        else:
+          n:UOp|int = UOp.const(1, dtypes.int)
+          for l in self.path[o][1:]: n = self.count(l) if l in self.counts else mul(n, l.n)
+          target = mul(n, self.credit_mul[o])
+        unwaited[self.credits[o]] = target
+      if unwaited: out += self.resolve([fw_call(cfg.FW_WAIT, addr, target) for addr,target in unwaited.items()])
     # a free slot is a credit: the semaphore of a ring's return edge starts at its depth
     back = dict[int, list[Edge]]()
     for e,s in self.sem.items():
@@ -864,7 +946,7 @@ class Lower(Loops):
         l1 += size
         if isinstance(o.code, SHARE): size //= max(1, int(o.args[1].vmin))
         traffic[key] = smin(traffic.get(key, 0) + size, buf.max_numel() * buf.dtype.itemsize)
-      elif o.kind in ("unpack", "pack", "send", "exchange"): l1 += count * nbytes(o.out)
+      elif o.kind in ("unpack", "pack", "send", "gather", "bcast_l1", "exchange"): l1 += count * nbytes(o.out)
       elif o.kind == "todst": l1 += count * nbytes(o.args[0])
     return Estimates(flops, l1, sum(traffic.values())).simplify()
 

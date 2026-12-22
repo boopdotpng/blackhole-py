@@ -720,8 +720,6 @@ class Model:
       idx[:, :B_CORE] = (np.arange(start, start + self.bs, dtype=np.int32) % n_test).reshape(self.nc, B_CORE)
       hits = self._eval_step(x_test, y_test, tt(idx)).numpy().reshape(self.bs, 16)[:, 0]
       correct += float(hits[:n].sum())
-    # Training needs the L1 scratch used by the evaluation replay.
-    if self._eval_step.captured: self._eval_step.captured.free_intermediates()
     return correct / n_test * 100.0
 
 def load_mnist(fashion:bool=False) -> tuple[Tensor, Tensor, Tensor, Tensor, int, int]:

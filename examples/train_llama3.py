@@ -150,6 +150,14 @@ def zero_tiles(buf, *, n_tiles, rows, is_bf16):
     B[j] = lz
 
 # Transposing faces changes their contents. Plain strided views go directly to share().
+@kernel(out=lambda x, *, mb, kt: empty_like(x, shape=(mb, kt, 4, 16, 16)))
+def repack_4m(src, dst_buf, *, mb, kt):
+  """[mb, 4_m, kt, 16, 16] -> [mb, kt, 4_m, 16, 16] BF16 for contiguous 32 KiB row shares."""
+  S, D = tiles(src, mb, 4, kt, dtype=BF16), tiles(dst_buf, mb, kt, 4, dtype=BF16)
+  for job in grid_jobs(mb * kt):
+    m, k = job // kt, job % kt
+    D[m, k] = l1(S[m, :, k], depth=4)
+
 @kernel(out=lambda x, *, mt, kb: empty_like(x, shape=(kb, mt, 4, 16, 16)))
 def repack_t4(src, dst_buf, *, mt, kb):
   """[mt, kb, 4_k, 16_m, 16_k] -> [kb, mt, 4_k, 16_k, 16_m] BF16 (face-transposed)."""
@@ -194,12 +202,8 @@ def gemm_4x4(a, b, c_out, *residual, mb, nb, kt, rm, rn, slab, out_bf16, add_out
   n_slabs = kt // slab
   m_steps, n_steps = -(-(mb // rm) // gr), -(-(nb // rn) // gc)
   c_dt = BF16 if out_bf16 else F32
-  if tilized_out:
-    A = tiles(a, mb // rm, rm, n_slabs, slab, 4)
-    B = tiles(b, n_slabs, slab, nb // rn, rn, 4)
-  else:
-    A = tiles(a, mb // rm, rm, 4, n_slabs, slab)
-    B = tiles(b, nb // rn, rn, n_slabs, slab, 4)
+  A = tiles(a, mb // rm, rm, n_slabs, slab, 4)
+  B = tiles(b, n_slabs, slab, nb // rn, rn, 4) if tilized_out else tiles(b, nb // rn, rn, n_slabs, slab, 4)
   C = tiles(c_out, nb // rn, rn, mb // rm, rm, 4, 4, dtype=c_dt) if tilized_out else tiles(c_out, mb // rm, rm, 4, nb // rn, rn, 4, dtype=c_dt)
   R = residual[0].reshape(C.shape) if residual else C
   for ms in loop(m_steps):
@@ -218,10 +222,7 @@ def gemm_4x4(a, b, c_out, *residual, mb, nb, kt, rm, rn, slab, out_bf16, add_out
         lb = l1(rn, slab, 4, dtype=BF16, depth=2)
         for j in loop(rn): lb[j] = share(B[sl, :, ni, j] if tilized_out else B[ni, j, sl], col_g)
         for r in loop(rm):
-          if tilized_out: la = l1(share(A[mi, r, sl], row_g), depth=4)
-          else:
-            la = l1(slab, 4, dtype=BF16, depth=4)
-            for k in loop(slab): la[k] = share(A[mi, r, :, sl, k], row_g)
+          la = l1(share(A[mi, r, sl], row_g), depth=4)
           for j in loop(rn):
             d = dst(4, 4, at=0, depth=2)
             d[:] = 0
@@ -1037,15 +1038,18 @@ class Llama3Trainer:
     else:
       gemm_small_res(a, b_til, res, c_out, mt=mt, kt=kt, nb=nb)
 
-  def linear(self, x:Tensor, w:MatrixParam, residual:Tensor|None=None) -> Tensor:
-    y = empty_like(x, shape=(self.mt, w.nt, 16, 16), dtype=BF16 if residual is None else F32)
-    if residual is None: self._gemm(x, w.w_bf16, y, self.mt, w.kt, w.nt, out_bf16=True)
-    else: self._gemm_res(x, w.w_bf16, residual, y, self.mt, w.kt, w.nt)
+  def _prep_4m(self, x:Tensor, mt:int, kt:int) -> Tensor:
+    return repack_4m(x, mb=mt // 4, kt=kt) if mt % 4 == 0 else x
+
+  def linear(self, x_4m:Tensor, w:MatrixParam, residual:Tensor|None=None) -> Tensor:
+    y = empty_like(x_4m, shape=(self.mt, w.nt, 16, 16), dtype=BF16 if residual is None else F32)
+    if residual is None: self._gemm(x_4m, w.w_bf16, y, self.mt, w.kt, w.nt, out_bf16=True)
+    else: self._gemm_res(x_4m, w.w_bf16, residual, y, self.mt, w.kt, w.nt)
     return y
 
-  def _mm_linear_bwd_x(self, dy:Tensor, w:MatrixParam, dx:Tensor, mt:int, *, out_bf16:bool=False, add_out:bool=False):
+  def _mm_linear_bwd_x(self, dy_4m:Tensor, w:MatrixParam, dx:Tensor, mt:int, *, out_bf16:bool=False, add_out:bool=False):
     wt = repack_wt(w.w_bf16, kb=w.kb, nb=w.nb)
-    self._gemm(dy, wt, dx, mt, w.nt, w.kt, out_bf16=out_bf16, add_out=add_out)
+    self._gemm(dy_4m, wt, dx, mt, w.nt, w.kt, out_bf16=out_bf16, add_out=add_out)
 
   def _mm_linear_bwd_w(self, x_t4:Tensor, dy:Tensor, dw:Tensor, mt:int, kt:int, nt:int, *, add_out:bool=False):
     self._gemm(x_t4, dy, dw, kt, mt, nt, out_bf16=False, add_out=add_out, tilized_out=True)
@@ -1077,16 +1081,18 @@ class Llama3Trainer:
     saved = []
     for layer in self.layers:
       x, r1 = rmsnorm_fwd(h, layer.norm1.w, **norm)
-      q = self.rope(self.linear(x, layer.wq), cfg.num_attention_heads)
-      k = self.rope(self.linear(x, layer.wk), cfg.num_key_value_heads)
-      v = self.linear(x, layer.wv)
+      x_4m = self._prep_4m(x, mt, cfg.dt)
+      q = self.rope(self.linear(x_4m, layer.wq), cfg.num_attention_heads)
+      k = self.rope(self.linear(x_4m, layer.wk), cfg.num_key_value_heads)
+      v = self.linear(x_4m, layer.wv)
       attn, lse = attn_fwd(q, k, v, **self.attention)
-      mid = self.linear(attn, layer.wo, h)
+      mid = self.linear(self._prep_4m(attn, mt, cfg.dt), layer.wo, h)
       y, r2 = rmsnorm_fwd(mid, layer.norm2.w, **norm)
-      gate, up = self.linear(y, layer.w_gate), self.linear(y, layer.w_up)
+      y_4m = self._prep_4m(y, mt, cfg.dt)
+      gate, up = self.linear(y_4m, layer.w_gate), self.linear(y_4m, layer.w_up)
       act = swiglu_fwd(gate, up)
       saved.append(SavedLayer(h, x, r1, q, k, v, attn, lse, mid, y, r2, gate, up, None if self.fused_opt else act))
-      h = self.linear(act, layer.w_down, mid)
+      h = self.linear(self._prep_4m(act, mt, cfg.ft), layer.w_down, mid)
     return h, saved
 
   def loss_and_grad(self, h:Tensor, targets:Tensor):
@@ -1102,12 +1108,12 @@ class Llama3Trainer:
       t = targets.reshape(chunks, ct, 16, 16)[i]
       dx = grad.reshape(chunks, ct, dt, 16, 16)[i]
       logits = empty_like(grad, shape=(ct, vt, 16, 16))
-      self._gemm(x, wt, logits, ct, dt, vt)
+      self._gemm(self._prep_4m(x, ct, dt), wt, logits, ct, dt, vt)
       stats = ce_stats_part(logits, t, **config)
       lse = empty_like(logits, shape=(ct, 16, 16))
       ce_stats_merge(*stats, lse, parts[i], ct=ct, v_splits=self.v_splits)
       dy = ce_dlogits(logits, t, lse, total_tokens=mt*16, **config)
-      self._gemm(dy, self.embed.w_bf16, dx, ct, vt, dt)
+      self._gemm(self._prep_4m(dy, ct, vt), self.embed.w_bf16, dx, ct, vt, dt)
       self._mm_linear_bwd_w(repack_t4(dy, mt=ct, kb=cfg.vb), x, self.embed.dw, ct, vt, dt, add_out=i>0)
     return sum_loss(parts, mt=mt), grad
 
@@ -1126,15 +1132,15 @@ class Llama3Trainer:
       # --- MLP backward ---
       dh_bf16 = dh.cast(BF16)
       dact = empty_like(a.gate, dtype=F32)
-      self._mm_linear_bwd_x(dh_bf16, l.w_down, dact, mt, out_bf16=False)
+      self._mm_linear_bwd_x(self._prep_4m(dh_bf16, mt, dt), l.w_down, dact, mt, out_bf16=False)
       act_buf = a.act if a.act is not None else swiglu_fwd(a.gate, a.up)
       act_t4 = repack_t4(act_buf, mt=mt, kb=cfg.fb)
       self._mm_linear_bwd_w(act_t4, dh_bf16, l.w_down.dw, mt, ft, dt)
       if self.fused_opt: self._step_mat(l.w_down)
 
       dgate, dup = swiglu_bwd(dact, a.gate, a.up)
-      self._mm_linear_bwd_x(dgate, l.w_gate, dh_norm, mt, out_bf16=False, add_out=False)
-      self._mm_linear_bwd_x(dup, l.w_up, dh_norm, mt, out_bf16=False, add_out=True)
+      self._mm_linear_bwd_x(self._prep_4m(dgate, mt, ft), l.w_gate, dh_norm, mt, out_bf16=False, add_out=False)
+      self._mm_linear_bwd_x(self._prep_4m(dup, mt, ft), l.w_up, dh_norm, mt, out_bf16=False, add_out=True)
 
       xn2_t4 = repack_t4(a.x_norm2, mt=mt, kb=cfg.db)
       self._mm_linear_bwd_w(xn2_t4, dgate, l.w_gate.dw, mt, dt, ft)
@@ -1149,7 +1155,7 @@ class Llama3Trainer:
       # --- Attention backward ---
       dh_bf16 = dh.cast(BF16)
       do = empty_like(a.attn)
-      self._mm_linear_bwd_x(dh_bf16, l.wo, do, mt, out_bf16=True)
+      self._mm_linear_bwd_x(self._prep_4m(dh_bf16, mt, dt), l.wo, do, mt, out_bf16=True)
       ao_t4 = repack_t4(a.attn, mt=mt, kb=cfg.db)
       self._mm_linear_bwd_w(ao_t4, dh_bf16, l.wo.dw, mt, dt, dt)
       if self.fused_opt: self._step_mat(l.wo)
@@ -1160,9 +1166,9 @@ class Llama3Trainer:
       dk_bf16 = self.rope(dk, cfg.num_key_value_heads, inverse=True)
       dv_bf16 = dv.cast(BF16)
 
-      self._mm_linear_bwd_x(dq_bf16, l.wq, dh_norm, mt, out_bf16=False, add_out=False)
-      self._mm_linear_bwd_x(dk_bf16, l.wk, dh_norm, mt, out_bf16=False, add_out=True)
-      self._mm_linear_bwd_x(dv_bf16, l.wv, dh_norm, mt, out_bf16=False, add_out=True)
+      self._mm_linear_bwd_x(self._prep_4m(dq_bf16, mt, dt), l.wq, dh_norm, mt, out_bf16=False, add_out=False)
+      self._mm_linear_bwd_x(self._prep_4m(dk_bf16, mt, kvt), l.wk, dh_norm, mt, out_bf16=False, add_out=True)
+      self._mm_linear_bwd_x(self._prep_4m(dv_bf16, mt, kvt), l.wv, dh_norm, mt, out_bf16=False, add_out=True)
 
       xn1_t4 = repack_t4(a.x_norm1, mt=mt, kb=cfg.db)
       self._mm_linear_bwd_w(xn1_t4, dq_bf16, l.wq.dw, mt, dt, dt)

@@ -19,26 +19,47 @@ INLINE u32 noc_x(u32 lx) { return lx + (lx >= 7 ? 3 : 1); }
 extern const unsigned short dram_ports[DRAM_BANKS][3];   // translated NoC coords of each bank's three endpoints
 
 // TT tensor buffers use 4 KiB pages. Permute the banks within each stripe to spread
-// power-of-two matrix pitches over the eight banks without changing the byte layout.
-INLINE u32 dram_bank(u32 page) {
+// power-of-two matrix pitches over the live banks (8 on p150, 7 on p100a) without changing the byte layout.
+INLINE u32 dram_bank8(u32 page) {
 #ifdef TT_DRAM_SWIZZLE
   return (page ^ (page >> 5) ^ (page >> 9)) & 7;
 #else
   return page & 7;
 #endif
 }
-// A page's offset in its bank, and the bank endpoint `niu` uses for it (noc.c noc_move_tid).
+// Exact unsigned divide by 7 for all u32 (Hacker's Delight).
+INLINE u32 div7(u32 p) {
+  u32 q = (u32)(((unsigned long long)p * 0x24924925ull) >> 32);
+  return (((p - q) >> 1) + q) >> 2;
+}
+INLINE void dram_page(u32 page, u32 banks, u32 *off, u32 *bank) {
+  if (__builtin_expect(banks == 8, 1)) {
+    *off = (page >> 3) << 12;
+    *bank = dram_bank8(page);
+  } else {
+    u32 q = div7(page), r = page - q * 7;
+    *off = q << 12;
+#ifdef TT_DRAM_SWIZZLE
+    r += q & 3;
+    if (r >= 7) r -= 7;
+#endif
+    *bank = r;
+  }
+}
+// Legacy fast 8-bank helpers for run_pages() and 8-bank ERISC fast path.
+INLINE u32 dram_bank(u32 page) { return dram_bank8(page); }
 INLINE u32 dram_offset(u32 page) { return (page >> 3) << 12; }
-INLINE u32 dram_port(u32 niu, u32 page) { return dram_ports[dram_bank(page)][niu]; }
+INLINE u32 dram_port(u32 niu, u32 bank) { return dram_ports[bank][niu]; }
 
-// The fast form of the two for this RISC's own NIU, from its private RAM.
-#define DRAM_COORD(page) (Q->port[dram_bank(page) | ((page) & 8)])
+// The fast form of the bank endpoint for this RISC's own NIU, from its private RAM.
+#define DRAM_COORD(bank, page) (Q->port[(bank) | ((page) & 8)])
 // A NoC address whose bit 62 is set names a tile's L1 (hw.h TILE_ADDR): the high word's low bits are its coord.
 INLINE u32 is_tile(u32 hi) { return hi >> 30 == 1; }
 
 INLINE void wait_zero(u32 counter) { while (read32(counter)) {} fence(); }
 u32 noc_coord(u32 niu);
 void noc_init(u32 niu);  // preconfigures the initiators and enables the NIU request FIFOs
+extern u32 dram_banks;   // 7 on p100a, 8 on p150 (set from boot config)
 
 // The NIU request FIFOs are always on: each initiator queues up to 16 requests, and a request captures the initiator's
 // fields when CMD_CTRL is written, so the fields can be reprogrammed right away. Each RISC counts the requests it has pushed
@@ -68,8 +89,9 @@ typedef struct {
   u32 outstanding;      // OUTSTANDING(niu, QTID)
   u32 avail_shift, align;  // of its byte in CMD_BUF_AVAIL; the address bits both sides have to agree on, less 1
   Transfer e[QN];
-  u16 port[16];         // this RISC's DRAM endpoints, by dram_bank | (page >> 3 & 1) << 3 (noc.c q_ports)
+  u16 port[16];         // this RISC's DRAM endpoints, by bank | (page >> 3 & 1) << 3 (noc.c q_ports)
   u32 reads;            // PROG_READ_PORTS as they are set
+  u32 banks;            // enabled DRAM banks (7 on p100a, 8 on p150)
   u32 stage_tid;        // NCRISC: the tid of the last write sourced from WRITE_STAGE
   u32 flag_end[2][2], flag_idx[2];  // lib.c flag_line, by NIU: pushes once each half's last flag was queued, and the next line
 } Queue;

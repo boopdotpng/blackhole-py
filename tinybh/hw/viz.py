@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from math import prod
 from tinybh.compiler import UNPACK, dstrows
-from tinybh.hw.program import KERNEL_CTRL, CTRL_MAX, DATA_BASE, L1_END, PROG_SLOT_BYTES
+from tinybh.hw.program import KERNEL_CTRL, CTRL_MAX, PROG_SLOT0, DATA_BASE, L1_END, PROG_SLOT_BYTES
 from tinybh.compiler.lower import NAMES, Edge, Loop, Lower, TTStreamsInfo, handoff, ops
 from tinybh.ir.ops import Ops, PatternMatcher, UOp, graph_rewrite, srender, tracing, TrackedGraphRewrite
 
@@ -22,6 +22,7 @@ def memory_map(k:Lower) -> dict:
   def region(name, base, size, kind="reserved"):
     return {"name":name, "base":base, "size":size, "kind":kind}
   regions = [region("Firmware", 0, KERNEL_CTRL), region("CB control", KERNEL_CTRL, CTRL_MAX),
+             region("PMC", KERNEL_CTRL + CTRL_MAX, PROG_SLOT0 - (KERNEL_CTRL + CTRL_MAX)),
              *(region(f"Program arena {i}", DATA_BASE-(2-i)*PROG_SLOT_BYTES, PROG_SLOT_BYTES) for i in range(2))]
   dst, rows, cursor = [], set(), DATA_BASE
   for b in sorted((b for b in k.bufs.values() if not b.is_param), key=lambda b:b.at):

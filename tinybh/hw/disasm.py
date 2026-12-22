@@ -18,7 +18,7 @@ _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
 FW_CALLS = {0x200+4*i:"FW_"+name for i,name in enumerate(
-  ("DMA","DMA2D","WAIT","BCAST","INDEXED","READ","WRITE","SEND","SHARE","STREAM","OPEN","NEXT","PMC"))}
+  ("DMA","DMA2D","WAIT","BCAST","SEND","SHARE","STREAM","WRITE","PMC"))}
 _LOADS = {op.name.lower() for op in rv32._LD_TBL}
 _R = {v:k.name.lower() for k,v in rv32._R_TBL.items()}
 _SHIFT = {v:k.name.lower() for k,v in rv32._SH_TBL.items()}
@@ -407,23 +407,16 @@ def _noc_note(ctx:_Ctx, call:int, regs:_Regs) -> str|None:
   flow = (f"{p_s} → {cb_s}: " if ctx.role == "BRISC" else f"{cb_s} → {p_s}: ") if (p_s and cb_s) else \
          (f"{cb_s}: " if cb_s else f"{p_s}: " if p_s else "")
   post = f", post {c}={value(5)}" if (c := ctrl(4)) else ""
-  if call == 0x228: return f"open NoC channel {direction}, descriptor {ctrl(1) or 'a1'}"
-  if call == 0x22c: return f"advance NoC channel {direction}"
-  if call == 0x224: return f"NoC stream {direction}, descriptor {ctrl(0) or 'a0'}"
-  if call == 0x220: return f"{flow}DRAM -> L1 multicast, {value(3)} B{post}"
-  if call == 0x21c: return f"NoC send {value(3)} B to tile {value(0)}"
-  if call in (0x214, 0x218): return f"NoC0 {'read' if call == 0x214 else 'write'} {value(3)} B"
-  if call == 0x200: return f"{flow}{direction}, {value(3)} B{post}"
-  if call == 0x210:
-    offs = f" (offs={s})" if (s := sym(1)) else ""
-    post7 = f", post {c}={value(7)}" if (c := ctrl(6)) else ""
-    if (spec:=arg(3)) is not None: return f"{flow}{direction}, indexed {spec&0xffff} × {spec>>16} B{offs}{post7}"
-    return f"{flow}{direction}, indexed{offs}{post7}"
-  if call != 0x204: return None
-  if (ptr:=arg(3)) is None or not PROG_HDR_BYTES <= ptr-LINK_BASE <= len(ctx.img)-20: return f"{flow}{direction}{post}"
-  size, rows, pitch, stride, limit = struct.unpack_from("<5I", ctx.img, ptr-LINK_BASE)
-  desc = f"{rows or value(6)} × {size or value(7)} B, DRAM pitch {pitch} B, L1 stride {stride} B"
-  return f"{flow}{direction}, {desc}" + (f", limit {limit} B" if limit != 0xffffffff else "") + post
+  if call == cfg.FW_STREAM: return f"NoC stream {direction}, descriptor {ctrl(0) or 'a0'}"
+  if call == cfg.FW_SHARE: return f"{flow}DRAM -> L1 multicast, {value(3)} B{post}"
+  if call == cfg.FW_SEND: return f"NoC send {value(3)} B to tile {value(0)}"
+  if call == cfg.FW_WRITE: return f"NoC0 write {value(3)} B"
+  if call == cfg.FW_DMA: return f"{flow}{direction}, {value(3)} B{post}"
+  if call != cfg.FW_DMA2D: return None
+  if (ptr:=arg(3)) is None or not PROG_HDR_BYTES <= ptr-LINK_BASE <= len(ctx.img)-16: return f"{flow}{direction}{post}"
+  size, rows, pitch, stride = struct.unpack_from("<4I", ctx.img, ptr-LINK_BASE)
+  desc = f"{rows} × {size} B, DRAM pitch {pitch} B, L1 stride {stride & 0x7fffffff} B"
+  return f"{flow}{direction}, {desc}" + (", mcast" if stride >> 31 else "") + post
 
 
 @dataclass
@@ -580,8 +573,8 @@ def listing(stream:list[UOp], info:TTStreamsInfo|None=None) -> str:
   from tinybh.compiler.tensix import code
   from tinybh.ir.ops import Ops
   # fw/src/hw.h. Only annotate pointer positions, since e.g. a byte count can equal an L1 address.
-  pointers = {"FW_DMA":(2,4), "FW_DMA2D":(2,3,4), "FW_WAIT":(0,), "FW_BCAST":(0,3), "FW_INDEXED":(1,2,5,6),
-              "FW_READ":(4,), "FW_WRITE":(2,), "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_OPEN":(0,1), "FW_NEXT":(0,)}
+  pointers = {"FW_DMA":(2,4), "FW_DMA2D":(2,3,4), "FW_WAIT":(0,), "FW_BCAST":(0,3),
+              "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_WRITE":(2,)}
   ren = RV32Renderer()
   def reg(s:UOp) -> str:
     if (r:=rv32.vdef(s, ren)) is None: return ""

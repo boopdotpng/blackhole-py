@@ -163,6 +163,8 @@ static void packet(const u32 *p) {
 NORETURN cp_main(void) {
   configure_csr(0);
   invalidate_icache();
+  u32 b = read32(DRAM_BANKS_ADDR);
+  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
   noc_init(0);
   u32 right = noc_coord(0) & 63;
   workers = (right - 2) * GRID_ROWS - 2;

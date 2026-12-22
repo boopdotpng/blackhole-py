@@ -3,7 +3,6 @@
 #include "noc.h"
 
 typedef struct { STREAM_FIELDS } Stream;
-typedef struct { CHANNEL_FIELDS } Channel;
 
 // Transfer n of the queue has requests outstanding.
 #define TBUSY(n) read32(Q->outstanding + (n) % QN * 4)

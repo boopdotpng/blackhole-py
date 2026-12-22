@@ -35,10 +35,10 @@ static void shift(u32 to, u32 from, u32 n) {
   fence();
 }
 
-// A full, page-aligned slot needs four DRAM requests. Reserve the
+// A full, page-aligned slot on 8-bank cards needs four DRAM requests. Reserve the
 // initiator FIFO once and only rewrite fields that vary by page.
 INLINE void move_slot(u32 wr, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
-  if ((lo & 4095) || n != LINK_BYTES || !(hi >> 31)) {
+  if (dram_banks != 8 || (lo & 4095) || n != LINK_BYTES || !(hi >> 31)) {
     noc_move(FLAGS(1, wr, TID(s), 0), lo, hi, at, n, local);
     return;
   }
@@ -51,7 +51,7 @@ INLINE void move_slot(u32 wr, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
   #pragma clang loop unroll(full)
   for (u32 i = 0; i < 4; i++) {
     c[remote] = dram_offset(page + i);
-    c[remote + 2] = dram_port(1, page + i);
+    c[remote + 2] = dram_port(1, dram_bank(page + i));
     c[wr ? TARG_LO : RET_LO] = local + 4096 * i;
     c[CMD_CTRL] = 1;
   }
@@ -181,6 +181,8 @@ static void exchange(u32 *next) {
 }
 
 NORETURN _link_boot(void) {
+  u32 b = read32(LINK_BOX + 8);
+  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
   noc_init(1);
   for (u32 i = 1; i <= LINK_SLOTS; i++) {
     write32(LINK_CREDIT(LINK_SLOT(i)), i - LINK_SLOTS);
@@ -190,14 +192,15 @@ NORETURN _link_boot(void) {
   write32(LINK_BOX + 4, 1);  // worker exchange ABI
   fence();
   write32(LINK_BOX, 1);
-  u32 next[2] = {1, 1};
-  for (u32 req = 1;; req++) {
-    while (read32(LINK_REQ) != req) {
+  u32 next[2] = {1, 1}, req = 0, next_req;
+  for (;;) {
+    while ((next_req = read32(LINK_REQ)) == req) {
       if (read32(LINK_WORK(0))) { fence(); exchange(next); }
       fence();
     }
+    req = next_req;
     fence();
-    u32 tx = read32(LINK_DESC), lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
+    u32 tx = read32(LINK_DESC) & 1, lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
     if (tx) transmit(lo, hi, size, next[1]);
     else receive(lo, hi, size, next[0]);
     next[tx] += (size + LINK_BYTES - 1) / LINK_BYTES;

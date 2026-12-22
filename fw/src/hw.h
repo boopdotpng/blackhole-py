@@ -22,6 +22,7 @@
 #define COL_DONE         0x40     // atomic-inc target (a 16 B line)
 #define COL_SELF         0x50
 #define LINK_NOC         0x60     // TILE_ADDR high word for the local ERISC
+#define DRAM_BANKS_ADDR  0x64     // host writes enabled GDDR banks (7 on p100a, 8 on p150; 0 defaults to 8)
 
 // BRISC restages a DRAM read whose source and L1 destination differ mod 64 here (lib.c q_move): a NoC read from DRAM keeps the
 // source's offset in its 64-byte word, so a buffer view at an odd offset would land shifted.
@@ -34,34 +35,23 @@
 #define FLAG_STAGE       (LIB_END - 0x200) // lib.c flag_line: 3 rings of 8 x 16 B
 #define SEND_STAGE       (LIB_END - 0x80)   // lib.c fw_send: a 16 B flag line per transfer of NCRISC's queue
 #define FW_DMA           (LIB_BASE + 0x00)  // (buf_ptr, off, local, size, post_addr, post_val): async 1D
-#define FW_DMA2D         (LIB_BASE + 0x04)  // (buf_ptr, off, local, desc, post_addr, post_val, dyn_rows, dyn_size): async 2D
+#define FW_DMA2D         (LIB_BASE + 0x04)  // (buf_ptr, off, local, desc[4], post_addr, post_val [, rect]): async 2D
 #define FW_WAIT          (LIB_BASE + 0x08)  // (addr_or_cred, target [, npos_skip]): 0 drains; bit31=1 waits npos cred lines != skip
-#define FW_BCAST         (LIB_BASE + 0x0C)  // (addr, size, rect_niu [, sent, val]): size==0 -> atomic_inc; sent!=0 -> publish+bcast sent
-#define FW_INDEXED       (LIB_BASE + 0x10)  // (buf_ptr, offs_l1, local_l1, count|(item<<16), limit, scratch, post_addr, post_val)
-#define FW_READ          (LIB_BASE + 0x14)  // noc_read(lo, hi, offset, size, local): NoC0, waits for the data
-#define FW_WRITE         (LIB_BASE + 0x18)  // noc_write(lo, hi, local, size): NoC0, waits for the acks
-#define FW_SEND          (LIB_BASE + 0x1C)  // (coord, dst, src, size, flag, val, post_addr, post_val): NCRISC: L1 -> tile coord's L1, then *flag = val there
-#define FW_SHARE         (LIB_BASE + 0x20)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: FW_DMA, then FW_BCAST once it lands
-#define FW_STREAM        (LIB_BASE + 0x24)  // (const Stream *): a whole loop of FW_DMA / FW_SHARE over a ring in one call
+#define FW_BCAST         (LIB_BASE + 0x0C)  // (addr, size, rect_niu [, sent, val]): size==0 -> atomic_inc; bit25 -> all active workers
+#define RECT_ALL         (1u << 25)         // rect_niu flag: multicast to all active workers of the launch (bit 24 picks NIU)
+#define FW_SEND          (LIB_BASE + 0x10)  // (coord, dst, src, size, flag, val, post_addr, post_val): NCRISC: L1 -> tile coord's L1, then *flag = val there
+#define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: FW_DMA, then FW_BCAST once it lands
+#define FW_STREAM        (LIB_BASE + 0x18)  // (const Stream *): a whole loop of FW_DMA / FW_SHARE over a ring in one call
+#define FW_WRITE         (LIB_BASE + 0x1C)  // noc_write(lo, hi, local, size): NoC0, waits for the acks
+#define FW_PMC           (LIB_BASE + 0x20)  // BRISC: start (0) or stop and save (dispatch slot)
 // FW_STREAM's argument (words, anywhere the RISC can load from): `total` slots of `size` bytes, slot i at `off` + i * `step` of the
-// buffer (or at off + table[i]) and at local + (i % depth) * size in L1.
+// buffer and at local + ((first + i) % depth) * size in L1.
 //   BRISC reads slot i once *in >= first + i + 1 - depth (the consumer has freed it) and sets *out = first + i + 1 when it is in.
 //   NCRISC writes slot i once *in >= first + i + 1 (the producer has filled it) and sets *out = first + i + 1 when it is out.
 //   rect: slots are then multicast like FW_SHARE's; slot i is read only once every peer's credit line (cred + 16 * p for p < peers,
 //   p != self) is >= i + 1 - depth too.
 // It returns once every slot is issued: the last ones complete under later calls, as FW_DMA's do (FW_WAIT(0) drains).
-#define STREAM_FIELDS u32 buf_ptr, off, step, table, local, size, depth, total, in, out, first, rect, cred, peers, self;
-#define FW_OPEN          (LIB_BASE + 0x28)  // (Channel *, const Stream *): set up a channel for FW_NEXT
-#define FW_NEXT          (LIB_BASE + 0x2C)  // (Channel *): wait for room, issue the channel's next slot, advance it
-#define FW_PMC           (LIB_BASE + 0x30)  // BRISC: start (0) or stop and save (dispatch slot)
-// A channel is a FW_STREAM one slot at a time, for a loop that does other things in between (several buffers in turn). It lives in the
-// RISC's private RAM (the stack), so a call loads its arguments at 1-2 cycles each, and the kernel may store to a field between calls
-// instead of passing it: `addr` to go somewhere else in the buffer, `total` isn't checked. Its slots lie in one 4 KiB DRAM page each.
-#define CHANNEL_FIELDS u32 addr, step;      /* of the next slot in DRAM and from one to the next, in 16 B units */ \
-                       u32 at, start, wrap; /* its L1 address, and the ring's bounds */ \
-                       u32 size, in, out;   \
-                       u32 value, avail;    /* the last slot's *out value, and the one *in last allowed */ \
-                       u32 room;            /* avail - *in: the depth for a read, 0 for a write */
+#define STREAM_FIELDS u32 buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, self;
 // A u64 buffer address naming a tile's L1 (high word): FW_DMA / FW_DMA2D then read (BRISC) or write (NCRISC) that tile, `off` its L1 address
 #define TILE_ADDR(coord) (1u << 30 | (coord))
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END).
@@ -85,17 +75,17 @@
 #define WRITE_STAGE_SIZE 0x200
 // The CB control region (counters): zeroed at boot and, SLOT_CTRL bytes of it, after each kernel.
 #define KERNEL_CTRL      0x5000
-#define CTRL_MAX         0xA00
-// Reserved only for counter collection: the host loads a selector table once, then each worker stages its own row.
-#define PMC_TABLE        0x5600   // count, then packed {mode offset:8, output offset - 0x100:8, select:16}
-#define PMC_RELEASE      0x57F0   // CP releases BRISCs to read out only after the end timestamp
-#define PMC_ROW          0x5800
+#define CTRL_MAX         0xC00
+// Dedicated 1 KiB for performance counter collection, separate from KERNEL_CTRL so PMC never steals control space.
+#define PMC_TABLE        0x5C00   // count, then packed {mode offset:8, output offset - 0x100:8, select:16}
+#define PMC_RELEASE      0x5DF0   // CP releases BRISCs to read out only after the end timestamp
+#define PMC_ROW          0x5E00
 #define PMC_BYTES        448
 #define PERF_DEBUG       0xFFB12000
 // Two worker code arenas, each large enough for any single program.
-#define PROG_SLOT0       0x5A00
+#define PROG_SLOT0       0x6000
 #define PROG_SLOT_BYTES  0xC000
-#define KERNEL_DATA      (PROG_SLOT0 + 2 * PROG_SLOT_BYTES)  // CB rings up to L1_SIZE
+#define KERNEL_DATA      (PROG_SLOT0 + 2 * PROG_SLOT_BYTES)  // 0x1E000: CB rings up to L1_SIZE
 // Program header: u32 entry[5] offsets, ctrl bytes, active workers (0 for all), flags. Position independent code follows.
 #define PROG_DMA_ONLY    1        // no TRISC work or Tensix state changes
 #define PROG_READ_PORTS  4        // the launch reads DRAM more than it writes: endpoint 2 of each bank goes to NoC0 (noc.c)
@@ -237,7 +227,7 @@
 
 // ---- Topology, translated NoC coordinates (y << 6 | x) ----
 #define PCIE_COORD (1u << 24 | 24 << 6 | 19)  // bit 24 selects host memory
-#define DRAM_BANKS 8   // p150; the firmware doesn't support p100a's 7
+#define DRAM_BANKS 8   // max banks (p150 has 8, p100a has 7 mapped into translated slots 0..6)
 // three NoC endpoints per bank (x 17 for banks 0..3, 18 for 4..7), by y; banks 4..7 are reversed
 #define DRAM_PORT_COORDS {                                                       \
   {0x391, 0x351, 0x311}, {0x3D1, 0x411, 0x451}, {0x491, 0x4D1, 0x511}, {0x551, 0x591, 0x5D1}, \

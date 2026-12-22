@@ -6,7 +6,7 @@ from tinybh.io import pack_bfp, to_device, unpack_bfp
 from tinybh.dtype import AddrSpace
 from tinybh.compiler.rv32 import FENCE, fw_call, mem_ld, mem_st, rodata
 from tinybh.compiler import (accumulate, addr, bfp, BRISC, config, config_dyn, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast,
-                                  dst_reduce, dyn, elwadd, elwmul, elwsub, first, grid, kernel, kernel_5risc, l1, launch, load_lreg, load_uir, lregs as L, MATH,
+                                  dst_reduce, dyn, elwadd, elwmul, elwsub, grid, kernel, kernel_5risc, l1, launch, load_lreg, load_uir, lregs as L, MATH,
                                   mcast_col, mcast_row, mvmul, NCRISC, pack, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq,
                                   sfpmacro, sfpu, share, tileize, tiles, transpose, tx, UNPACK, when)
 from tinybh.compiler import math as M
@@ -383,27 +383,6 @@ class TestOps(unittest.TestCase):
       s = put(l1(5, 3, rows=1, dtype=F32), x.reshape(10, 4, 20, 1, 16)[2:7, 1, 5:8])
       return y.store(s)
     np.testing.assert_array_equal(run(skip, (5, 3, 1, 16), x), x.reshape(10, 4, 20, 1, 16)[2:7, 1, 5:8])
-  def test_dma_first(self):
-    # as many tiles, or rows of a window, as L1 says, 0 of them included. What isn't moved stays
-    x, n = np.random.default_rng(0).standard_normal((6, 4, 16, 16)).astype(np.float32), np.zeros((6, 1, 16), np.int32)
-    n[:, 0, 0] = (3, 0, 4, 1, 0, 2)
-    def kern(y, x, n):
-      i = UOp.range(6, 0)
-      c = scalar(put(l1(rows=1, dtype=I32), n[i])[0, 0])
-      a = put(l1(4, dtype=F32, depth=2), first(x[i], c))
-      return y[i].store(first(a, c)).end(i)
-    ref = np.where(np.arange(4)[None, :, None, None] < n[:, 0, :1, None, None], x, -1)
-    def rows(y, x, n):
-      i = UOp.range(6, 0)
-      c = scalar(put(l1(rows=1, dtype=I32), n[i])[0, 0])
-      a = put(l1(16, 2, rows=1, dtype=F32, depth=2), first(x.reshape(6, 16, 4, 1, 16)[i, :, 1:3], c*4))
-      return y.reshape(6, 16, 4, 1, 16)[i, :, 1:3].store(first(a, c*4)).end(i)
-    rref = np.full((6, 16, 4, 16), -1, np.float32)
-    for i,c in enumerate(n[:, 0, 0]): rref[i, :4*c, 1:3] = x.reshape(6, 16, 4, 16)[i, :4*c, 1:3]
-    for k,want in ((kern, ref), (rows, rref.reshape(x.shape))):
-      y = Tensor.custom_kernel(Tensor(np.full(x.size, -1, np.float32)).realize(), Tensor(x.reshape(-1)).realize(), Tensor(n.reshape(-1)).realize(),
-                               fxn=kernel("first", lambda y, x, n: k(tiles(y, 6, 4), tiles(x, 6, 4), tiles(n, 6, rows=1)), 1))[0]
-      with self.subTest(kern=k.__name__): np.testing.assert_array_equal(y.numpy().reshape(x.shape), want)
   def test_dma_parts(self):
     # a slot filled by three reads, one of them a loop's, and written out by two
     x = np.random.default_rng(0).standard_normal((9, 6, 16, 16)).astype(np.float32)
@@ -763,7 +742,7 @@ class TestOps(unittest.TestCase):
   def test_raw_noc(self):
     # the NoC library's own calls, each core for itself: rows with a pitch from DRAM, sent from one buffer to the next with a flag, rows back
     x = np.random.default_rng(0).standard_normal((8, 20, 1, 16)).astype(np.float32)
-    def rows(size, n, pitch, stride): return rodata(struct.pack("<5I", size, n, pitch, stride, cfg.NO_LIMIT))
+    def rows(size, n, pitch, stride): return rodata(struct.pack("<4I", size, n, pitch, stride))
     def kern(py, px):
       me, y = core_id(4), tiles(py, 4, 8, 3, rows=1)
       a, b, flag = l1(8, 3, rows=1, dtype=F32), l1(8, 3, rows=1, dtype=F32), l1(rows=1, dtype=I32)

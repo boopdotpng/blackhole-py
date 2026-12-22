@@ -155,7 +155,6 @@ class Packets:
     if l1_end > self.max_l1_end: self.max_l1_end, self.max_l1_name = l1_end, name
     if l1_end: dev.allocator.check_l1(l1_end, name)
     if cores > dev.iface.grid.workers: raise ValueError(f"{name} is for {cores} cores, {dev.device} has {dev.iface.grid.workers}")
-    if dev.profile_slots and ctrl > pmc.TABLE - KERNEL_CTRL: raise ValueError("TT PMC needs the last 1024 bytes of the control region")
     if (key:=(dev.device, prg)) not in programs:
       lib = pinned(dev, len(image))
       lib.host[:] = image

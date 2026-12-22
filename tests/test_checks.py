@@ -5,7 +5,7 @@ from tinybh.dtype import AddrSpace
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import fw_call, mem_ld, mem_st
 from tinybh.compiler import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
-                                  dstrows as D, dyn, elwadd, elwmul, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row, mcast_rows,
+                                  dstrows as D, dyn, elwadd, elwmul, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row, mcast_rows,
                                   mvmul, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq, sfpmacro, sfpu, SfpuFormat, share,
                                   tensix as B, tileize, tiles, transpose, tx, UNPACK, when)
 from tinybh.compiler.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
@@ -280,8 +280,7 @@ class TestChecks(unittest.TestCase):
     self.refuses("must be contiguous here", rows(l1(16, 2, rows=1, dtype=F32)[:, :1].reshape(T)))
     self.refuses("rows of one size, a pitch apart", build(lambda y, x: y.store(put(l1(2, 4, 2, rows=1, dtype=F32), x[:2, :4, :2]).reshape(T)),
                                                           T, (4, 8, 4, 1, 16)))
-  def test_first_and_send(self):
-    self.refuses("first is for DRAM", one(lambda x: put(dst(1, depth=1), first(x, core_id(1)))))
+  def test_send_multi_write(self):
     def twice(y, x):
       here = coord(core_x(), core_y())
       a, b = put(l1(1, dtype=F32), x), l1(2, dtype=F32)
@@ -322,7 +321,6 @@ class TestChecks(unittest.TestCase):
     lower.compile_kernel(build(kern, X, X, cores=4))
   def test_only_in_its_place(self):
     self.refuses("transpose\\(\\) is how mvmul and elw", one(lambda x: put(dst(1, depth=1), transpose(x))))
-    self.refuses("first\\(\\) is for DRAM", one(lambda x: put(d:=dst(1, depth=1), elwadd(first(x, core_id(1)), x, d))))
     self.refuses("store this value to one first", one(lambda x: put(d:=dst(1, depth=1), elwadd(relu(d), x, d))))
     self.refuses("give them that buffer as acc", one(lambda x: put(dst(1, depth=1), elwmul(x, x))))
     lower.compile_kernel(one(lambda x: put(dst(1, depth=1), elwadd(x, x))))

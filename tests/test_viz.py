@@ -49,7 +49,7 @@ class TestViews(unittest.TestCase):
     l1 = layout["l1"]
     self.assertEqual(l1["size"],L1_END)
     self.assertEqual(l1["used"]+l1["free"],L1_END)
-    self.assertEqual(sum(r["size"] for r in l1["regions"][:4]),DATA_BASE)
+    self.assertEqual(sum(r["size"] for r in l1["regions"][:5]),DATA_BASE)
     self.assertEqual(layout["dst"]["buffers"][0]["starts"],[0,16])
     for text in ("0x180000","32b","16b","CB control","free"): self.assertIn(text,cli.fmt_layout(layout))
 

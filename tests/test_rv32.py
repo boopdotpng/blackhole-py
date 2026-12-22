@@ -60,7 +60,7 @@ class TestRV32Renderer(unittest.TestCase):
     ro: dict[bytes, int] = {}
     def put_ro(data:bytes) -> int:
       return ro.setdefault(data, 0x1000200 + 32 * len(ro))
-    desc = rodata(struct.pack("<5I", 512, 16, 1024, 512, cfg.NO_LIMIT))
+    desc = rodata(struct.pack("<4I", 512, 16, 1024, 512))
     c = fw_call(cfg.FW_DMA2D, UOp.const(0x10000, dtypes.int32), desc, UOp.const(0x20000, dtypes.int32))
     blob = ren.assemble([c, FENCE], base=0x1000040, put_rodata=put_ro)
     ws = _words(blob)

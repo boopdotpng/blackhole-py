@@ -20,6 +20,7 @@ CORE_X = 0x10                 # logical worker column (0..GRID_X-1), written by 
 CORE_Y = 0x14                 # logical worker row (0..9), written by BRISC at boot
 CORE_ID = 0x18                # dense worker index 0..cores-1, written by BRISC at boot
 LINK_NOC = 0x60               # TILE_ADDR high word of this device's ERISC
+DRAM_BANKS_ADDR = 0x64        # host writes enabled GDDR banks (7 on p100a, 8 on p150)
 LINK_WORK = 0x2C100           # Ethernet L1 request array (fw link.h)
 CORE_NOC = 0x1C               # translated NoC0 coord (y << 6 | x)
 GRID_X = 0x20                 # logical worker columns
@@ -27,9 +28,9 @@ GRID_Y = 0x24                 # logical worker rows (10)
 NUM_WORKERS = 0x28            # active participants (cores 0..N-1)
 
 # Resident NoC library jump table in worker L1 (fw hw.h FW_*, lib.c)
-FW_WRITE = 0x218
-FW_DMA, FW_DMA2D, FW_WAIT, FW_BCAST, FW_INDEXED, FW_SEND = 0x200, 0x204, 0x208, 0x20C, 0x210, 0x21C
-NO_LIMIT = 0xFFFFFFFF
+FW_DMA, FW_DMA2D, FW_WAIT, FW_BCAST = 0x200, 0x204, 0x208, 0x20C
+FW_SEND, FW_SHARE, FW_STREAM, FW_WRITE = 0x210, 0x214, 0x218, 0x21C
+RECT_ALL = 1 << 25            # FW_BCAST/FW_SHARE rect_niu flag: all active workers of the launch
 
 # ---- Register spaces & fields ----
 

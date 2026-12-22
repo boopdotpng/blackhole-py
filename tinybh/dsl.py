@@ -22,8 +22,8 @@ import contextlib, functools, inspect, re
 from dataclasses import replace
 from typing import Any, Callable, Iterator
 from tinybh import compiler as tt
-from tinybh.compiler import (BRISC, MATH, NCRISC, PACK, UNPACK, Broadcast, addr, coord, core_x, core_y, dst_bcast, dst_bitcast, dst_reduce,
-                             elwadd, elwmul, elwsub, exchange, first, grid, mcast, mcast_col, mcast_row, mvmul, pack, raw_rv32, raw_tensix,
+from tinybh.compiler import (BRISC, MATH, NCRISC, PACK, UNPACK, Broadcast, addr, coord, core_y, dst_bcast, dst_bitcast, dst_reduce,
+                             elwadd, elwmul, elwsub, exchange, gather, grid, mcast, mcast_all, mcast_col, mcast_row, mvmul, pack, raw_rv32, raw_tensix,
                              relu, send, sfpmacro, sfpu, share, tileize, tiles, transpose)
 from tinybh.compiler.lregs import SF, at as lreg_at, fabs, lane
 from tinybh.compiler.math import exp, exp2, gelu, log2, recip, rsqrt, sigmoid, silu, sqrt, tanh
@@ -108,6 +108,12 @@ def core_id(n:int|None=None) -> UOp:
   """This core's index in [0, n). Inside @kernel, defaults to the kernel's core count."""
   if n is None and _traces and (c:=_traces[-1].count) is not None: n = c if isinstance(c, int) else int(c.vmax)
   return tt.core_id(n)
+def core_x(n:int|None=None) -> UOp:
+  """This core's column in [0, n). Inside @kernel with fixed cores, defaults to the launched column count."""
+  if n is None and _traces and isinstance(c:=_traces[-1].count, int):
+    from tinybh.hw.program import GRID_ROWS
+    n = min(grid().cols, -(-c // GRID_ROWS))
+  return tt.core_x(n)
 def mcast_rows(x:int|UOp, n:int|None=None):
   """On an int: tt.mcast_rows(n) Group. On a DRAM UOp view: share(view, mcast_rows(cores))."""
   if isinstance(x, int): return tt.mcast_rows(x)
@@ -128,7 +134,7 @@ def _alloc(ring:Callable[..., UOp], *, auto_dst:bool=False) -> Callable[..., UOp
       kw.setdefault("at", None)
       kw.setdefault("depth", None)
     if not n or not isinstance(val:=n[0], UOp): return ring(*n, **kw)
-    if auto_dst and (val.addrspace is AddrSpace.GLOBAL or val.op is Ops.CALL and isinstance(val.body.arg.code, (tt.SHARE, tt.FIRST))):
+    if auto_dst and (val.addrspace is AddrSpace.GLOBAL or val.op is Ops.CALL and isinstance(val.body.arg.code, tt.SHARE)):
       val = l1(val, depth=_trace().depth)
     shape = val.shape
     if shape == () and auto_dst and (parsed:=_sfpu_expr(val)) is not None:
@@ -266,7 +272,8 @@ def grid_jobs(n:int, *, blk:int=1, row_balanced:bool=False):
   if row_balanced and nc > GRID_ROWS:
     cols, tail = divmod(nc, GRID_ROWS)
     if tail or n % cols: raise ValueError("row-balanced jobs require full columns and a job count divisible by the column count")
-    c = core_y() * cols + core_x()
+    # Prioritize bottom rows (y=9..0) where Blackhole NoC0 DRAM bandwidth is highest.
+    c = (GRID_ROWS - 1 - core_y()) * cols + core_x()
   for i in loop((c < more).where(base + 1, base)):
     yield (c + i * nc) * blk
 
@@ -304,11 +311,26 @@ def all_reduce(x:UOp):
   _tree(x, True)
   bcast(x)
 
+def bcast_all(x:UOp) -> UOp:
+  """In-place hardware L1 multicast from worker 0 to all active workers of this launch (single FW_BCAST RECT_ALL)."""
+  c = _trace().count
+  if not isinstance(c, int): raise ValueError("bcast_all(buf) needs a fixed integer core count")
+  x[:] = share(x, mcast_all(c, noc=1))
+  return x
+
 def all_gather(x:UOp) -> UOp:
-  """Collect a tiled L1 value from every worker, indexed by source core."""
+  """Collect a tiled L1 value from every worker, indexed by source core (ring over NoC1, O(1) KERNEL_CTRL)."""
   n,c,at = _peers()
   out = l1(n, *x.shape[:-2], rows=x.shape[-2], dtype=x.dtype)
-  for i in loop(n): out[c] = send(x, at((c+i)%n), at((c+n-i)%n))
+  count = int(prod(x.shape[:-2]))
+  block = next(k for k in range(min(count, 8), 0, -1) if not count % k)
+  src_v, dst_v = x.reshape(count//block, block, *x.shape[-2:]), out[c].reshape(count//block, block, *x.shape[-2:])
+  for j in loop(count//block): dst_v[j] = dst(src_v[j])
+  if n > 1:
+    to, frm = at((c+1)%n), at((c+n-1)%n)
+    for i in loop(n-1):
+      idx = (c+n-i)%n
+      out[idx] = send(out[idx], to, frm)
   return out
 
 def _eval_cores(c, params:tuple[UOp, ...], cfg:dict[str, Any]):
@@ -363,9 +385,9 @@ def cast_tiles(x, y):
 
 __all__ = [
   "UNPACK", "MATH", "PACK", "BRISC", "NCRISC", "Broadcast",
-  "kernel", "empty_like", "l1_like", "grid_jobs", "all_reduce", "all_gather", "bcast", "cores", "core_id", "core_x", "core_y", "coord", "grid",
+  "kernel", "empty_like", "l1_like", "grid_jobs", "all_reduce", "all_gather", "bcast", "bcast_all", "cores", "core_id", "core_x", "core_y", "coord", "grid",
   "l1", "l1_tensor", "dst", "tiles", "loop", "when", "scalar", "addr",
-  "mcast", "mcast_row", "mcast_rows", "mcast_col", "share", "send", "exchange", "first",
+  "mcast", "mcast_row", "mcast_rows", "mcast_col", "mcast_all", "share", "send", "gather", "exchange",
   "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "tileize", "pack",
   "sfpu", "sfpmacro", "dst_reduce", "dst_bcast", "dst_bitcast", "raw_tensix", "raw_rv32",
   "reduce_sum", "reduce_max", "select", "gemv", "gemv_add",

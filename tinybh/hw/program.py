@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import round_up
 
-KERNEL_CTRL, CTRL_MAX, PROG_SLOT_BYTES, L1_END = 0x5000, 0xA00, 0xC000, 0x180000
-DATA_BASE = KERNEL_CTRL + CTRL_MAX + 2 * PROG_SLOT_BYTES  # the CB rings, and any L1 address a kernel places itself
+KERNEL_CTRL, CTRL_MAX, PROG_SLOT0, PROG_SLOT_BYTES, L1_END = 0x5000, 0xC00, 0x6000, 0xC000, 0x180000
+DATA_BASE = PROG_SLOT0 + 2 * PROG_SLOT_BYTES  # 0x1E000: CB rings, and any L1 address a kernel places itself
 PROG_HDR_BYTES = 64
 PROG_EXCHANGE = 8  # host reads bytes per worker and rounds at offsets 32 and 36 before CP reuses the header
 PROG_DMA_ONLY = 1  # no TRISC work, leave Tensix state untouched

@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Self-contained Blackhole firmware, NoC, and queue microbenchmark suite.
+
+Runs directly on tinybh.card + tinybh.queue with zero tinybh.ir / tinygrad dependencies.
+Usage:
+  python3 fw/bench.py                  # run all benchmarks
+  python3 fw/bench.py --only launch    # launch gap & barrier stress
+  python3 fw/bench.py --only dram      # FW_STREAM read/write + per-row y=0..9 curve
+  python3 fw/bench.py --only noc       # FW_SEND & FW_BCAST (row, col, RECT_ALL 138-core)
+  python3 fw/bench.py --only dma       # DMA queue + 1-link/2-link ETH + zero-CPU PCIe ring
+"""
+from __future__ import annotations
+import argparse, pathlib, struct, sys, time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from tinybh.card import Card, Cluster, WALL_CLOCK_HZ
+from tinybh.hw import cfg
+from tinybh.hw.program import DATA_BASE, GRID_ROWS, KERNEL_CTRL, PROG_DMA_ONLY, PROG_HDR_BYTES, PROG_READ_PORTS
+from tinybh.queue import CommandGraph, Program
+
+# ---- Tiny RV32IM assembler (zero compiler/IR dependency) ----
+ZERO, RA, SP, S0, S1, S2, S3, S4, A0, A1, A2, A3, A4, A5, A6, A7, T0 = 0, 1, 2, 8, 9, 18, 19, 20, 10, 11, 12, 13, 14, 15, 16, 17, 5
+def addi(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+def slli(rd, rs1, sh): return ((sh & 31) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
+def lui(rd, imm): return (imm & 0xfffff000) | (rd << 7) | 0x37
+def add(rd, rs1, rs2): return (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+def sub(rd, rs1, rs2): return (0x20 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+def mul(rd, rs1, rs2): return (1 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
+def lw(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
+def sw(rs2, rs1, imm): return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((imm & 0x1f) << 7) | 0x23
+def bne(rs1, rs2, off):
+  o = off & 0x1fff
+  return (((o >> 12) & 1) << 31) | (((o >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | (((o >> 1) & 0xf) << 8) | (((o >> 11) & 1) << 7) | 0x63
+def beq(rs1, rs2, off):
+  o = off & 0x1fff
+  return (((o >> 12) & 1) << 31) | (((o >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (((o >> 1) & 0xf) << 8) | (((o >> 11) & 1) << 7) | 0x63
+def jalr(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x67
+def fence(): return 0x0ff0000f
+def ret(): return jalr(0, RA, 0)
+def li(rd, val):
+  val &= 0xffffffff
+  lo = val & 0xfff
+  if lo >= 0x800: lo -= 0x1000
+  hi = (val - lo) & 0xffffffff
+  return [lui(rd, hi), addi(rd, rd, lo)] if hi else [addi(rd, 0, lo)]
+
+def make_prog(brisc:list[int], ncrisc:list[int]|None=None, *, cores:int=0, ctrl:int=256,
+              flags:int=PROG_DMA_ONLY, l1_end:int=DATA_BASE + 0x10000, name:str="bench") -> Program:
+  nc = ncrisc if ncrisc is not None else [ret()]
+  b_off = PROG_HDR_BYTES
+  n_off = b_off + len(brisc) * 4
+  stub = n_off + len(nc) * 4
+  code = b"".join(struct.pack("<I", w) for w in (*brisc, *nc, ret()))
+  hdr = struct.pack("<11I", b_off, n_off, stub, stub, stub, ctrl, cores, flags, 0, 0, l1_end).ljust(PROG_HDR_BYTES, b"\0")
+  return Program(hdr + code, name=name)
+
+# ---- 1. Launch latency & barrier ----
+
+def bench_launch(card:Card):
+  print("\n=== 1. Launch Latency (warm back-to-back empty kernel gap) ===")
+  reps = 500
+  nw = len(card.workers)
+  for label, flags in (("DMA-only (no Tensix reset)", PROG_DMA_ONLY), ("Full worker (with Tensix reset)", 0)):
+    print(f"  [{label}]")
+    for cores in (1, 10, 70, min(118, nw), nw):
+      prog = make_prog([ret()], [ret()], cores=cores, ctrl=0, flags=flags, l1_end=DATA_BASE, name=f"noop_{cores}")
+      g = CommandGraph()
+      for i in range(reps): g.exec(card, prog, b"\0" * 16, timed=(i == 0 or i == reps - 1))
+      cg = g.compile()
+      cg.run(wait=True)  # warm CP + worker code cache
+      t0 = time.perf_counter()
+      cg.run(wait=True)
+      wall_us = (time.perf_counter() - t0) * 1e6 / reps
+      # Use wall clock between first start and last end in the same batch
+      mv = cg.slots[card].host.view(fmt="Q").mv
+      hw_us = (int(mv[4 + 3]) - int(mv[4 + 0])) / WALL_CLOCK_HZ / reps
+      print(f"    cores={cores:3d}  hw={hw_us:5.2f} us/launch  wall={wall_us:5.2f} us/launch")
+
+  # Inline (32B) vs out-of-line (256B) kernargs on full grid
+  for argsz in (16, 128, 256):
+    prog = make_prog([ret()], [ret()], cores=nw, ctrl=0, flags=PROG_DMA_ONLY, l1_end=DATA_BASE, name=f"args_{argsz}")
+    g = CommandGraph()
+    for i in range(reps): g.exec(card, prog, b"\0" * argsz, timed=(i == 0 or i == reps - 1))
+    cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
+    mv = cg.slots[card].host.view(fmt="Q").mv
+    hw_us = (int(mv[4 + 3]) - int(mv[4 + 0])) / WALL_CLOCK_HZ / reps
+    print(f"    cores={nw:3d}  kernargs={argsz:3d} B ({'inline' if argsz <= card.inline_args else 'indirect':8s})  hw={hw_us:5.2f} us/launch")
+
+# ---- 2. DRAM NoC Stream Bandwidth & Per-Row Curve ----
+
+def _stream_prog(write:bool, slot_bytes:int, depth:int, total:int, cores:int, read_ports:bool) -> Program:
+  # Stream struct at KERNEL_CTRL + 64 (14 u32 words: buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, self)
+  # kernargs a0: [0]=dram_buf(u64), [8]=per_core_stride(u32)
+  # Consumer/producer counter at KERNEL_CTRL+16 is pre-set to `total` so stream runs unthrottled at pure NoC/DRAM speed!
+  s_addr, c_in, c_out = KERNEL_CTRL + 64, KERNEL_CTRL + 16, KERNEL_CTRL + 32
+  body = [
+    addi(S2, RA, 0), addi(S1, A0, 0),
+    lw(S3, ZERO, cfg.CORE_ID), lw(T0, S1, 8), mul(S3, S3, T0),  # off = core_id * per_core_stride
+    *li(S4, s_addr),
+    *li(T0, total + depth), sw(T0, S4, c_in - s_addr),          # *in = total + depth (always ready)
+    sw(S1, S4, 0),                                               # buf_ptr = a0
+    sw(S3, S4, 4),                                               # off
+    *li(T0, slot_bytes), sw(T0, S4, 8),                          # step = slot_bytes
+    *li(T0, DATA_BASE), sw(T0, S4, 12),                          # local
+    *li(T0, slot_bytes), sw(T0, S4, 16),                         # size
+    *li(T0, depth), sw(T0, S4, 20),                              # depth
+    *li(T0, total), sw(T0, S4, 24),                              # total
+    *li(T0, c_in), sw(T0, S4, 28),                               # in
+    *li(T0, c_out), sw(T0, S4, 32),                              # out
+    sw(ZERO, S4, 36), sw(ZERO, S4, 40), sw(ZERO, S4, 44), sw(ZERO, S4, 48), sw(ZERO, S4, 52),
+    fence(),
+    addi(A0, S4, 0), jalr(RA, 0, cfg.FW_STREAM),
+    addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
+    addi(RA, S2, 0), ret(),
+  ]
+  flags = PROG_DMA_ONLY | (PROG_READ_PORTS if read_ports else 0)
+  return make_prog([ret()] if write else body, body if write else [ret()], cores=cores, ctrl=256,
+                   flags=flags, l1_end=DATA_BASE + depth * slot_bytes, name=f"stream_{'w' if write else 'r'}_{slot_bytes}")
+
+def bench_dram(card:Card):
+  print("\n=== 2. DRAM NoC Stream Bandwidth (FW_STREAM, all workers) ===")
+  nw = len(card.workers)
+  per_core = 1 << 20  # 1 MiB per worker -> 138 MiB total
+  buf = card.alloc_dram(nw * per_core)
+  for write, rp in ((False, True), (False, False), (True, False), (True, True)):
+    tag = f"{'WRITE' if write else 'READ ':5s} READ_PORTS={int(rp)}"
+    row = []
+    for sz in (512, 2048, 4096, 8192):
+      depth = min(8, 32768 // sz)
+      total = per_core // sz
+      prog = _stream_prog(write, sz, depth, total, nw, rp)
+      g = CommandGraph(); g.exec(card, prog, [buf, per_core], timed=True)
+      cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
+      us = cg.timings_us()[0][1]
+      gbps = (nw * per_core) / 1e9 / (us / 1e6)
+      row.append(f"{sz:4d}B(d={depth}): {gbps:5.1f} GB/s")
+    print(f"  {tag}  |  " + "  |  ".join(row))
+
+  # Per-row y=0..9 DRAM read bandwidth curve (critical for balanced_jobs!)
+  print("\n  [Per-row y=0..9 DRAM READ curve (4 KiB slots, depth=8, READ_PORTS=1, all 138 cores active)]")
+  # Each core runs FW_STREAM and records its own WALL_CLOCK cycles into a small DRAM array (core_id * 4)
+  slot_bytes, depth, total = 4096, 8, per_core // 4096
+  s_addr, c_in, c_out = KERNEL_CTRL + 64, KERNEL_CTRL + 16, KERNEL_CTRL + 32
+  # kernargs: [0]=data_buf(u64), [8]=cyc_buf(u64), [16]=per_core(u32)
+  brisc = [
+    addi(S2, RA, 0), addi(S1, A0, 0),
+    lw(S3, ZERO, cfg.CORE_ID), lw(T0, S1, 16), mul(S3, S3, T0),
+    *li(S4, s_addr),
+    *li(T0, total + depth), sw(T0, S4, c_in - s_addr),
+    sw(S1, S4, 0), sw(S3, S4, 4),
+    *li(T0, slot_bytes), sw(T0, S4, 8), *li(T0, DATA_BASE), sw(T0, S4, 12),
+    *li(T0, slot_bytes), sw(T0, S4, 16), *li(T0, depth), sw(T0, S4, 20), *li(T0, total), sw(T0, S4, 24),
+    *li(T0, c_in), sw(T0, S4, 28), *li(T0, c_out), sw(T0, S4, 32),
+    sw(ZERO, S4, 36), sw(ZERO, S4, 40), sw(ZERO, S4, 44), sw(ZERO, S4, 48), sw(ZERO, S4, 52),
+    fence(),
+    *li(T0, 0xffb121f0), lw(S3, T0, 0),  # start wall_clock_l
+    addi(A0, S4, 0), jalr(RA, 0, cfg.FW_STREAM),
+    addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
+    *li(T0, 0xffb121f0), lw(T0, T0, 0), sub(S3, T0, S3),  # elapsed cycles
+    *li(T0, DATA_BASE + depth * slot_bytes), sw(S3, T0, 0), fence(),
+    *li(A4, KERNEL_CTRL + 48), addi(A5, ZERO, 1), sw(A5, A4, 0), fence(),
+    addi(RA, S2, 0), ret(),
+  ]
+  # NCRISC writes the 16-byte line with elapsed cycles to cyc_buf + core_id * 64
+  ncrisc = [
+    addi(S2, RA, 0), addi(S1, A0, 0),
+    *li(A0, KERNEL_CTRL + 48), addi(A1, ZERO, 1), jalr(RA, 0, cfg.FW_WAIT),
+    addi(A0, S1, 8), lw(A1, ZERO, cfg.CORE_ID), slli(A1, A1, 6),
+    *li(A2, DATA_BASE + depth * slot_bytes), addi(A3, ZERO, 16), addi(A4, ZERO, 0), addi(A5, ZERO, 0),
+    jalr(RA, 0, cfg.FW_DMA),
+    addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
+    addi(RA, S2, 0), ret(),
+  ]
+  prog = make_prog(brisc, ncrisc, cores=nw, ctrl=256, flags=PROG_DMA_ONLY | PROG_READ_PORTS,
+                   l1_end=DATA_BASE + depth * slot_bytes + 64, name="row_curve")
+  cyc_dram = card.alloc_dram(nw * 64)
+  cyc_host = bytearray(nw * 64)
+  g = CommandGraph(); g.exec(card, prog, [buf, cyc_dram, per_core], timed=True)
+  cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
+  gd = CommandGraph(); gd.copy(memoryview(cyc_host), cyc_dram); gd.compile().run(wait=True)
+  cycs = [struct.unpack_from("<I", cyc_host, i * 64)[0] for i in range(nw)]
+  row_med = []
+  for y in range(GRID_ROWS):
+    vals = sorted(cycs[x * GRID_ROWS + y] for x in range(card.grid.cols) if x * GRID_ROWS + y < nw)
+    med = vals[len(vals) // 2]
+    row_med.append(med)
+  avg = sum(row_med) / len(row_med)
+  weights = [avg / m for m in row_med]
+  for y, (m, w) in enumerate(zip(row_med, weights)):
+    gbps = (per_core / 1e9) / (m / (WALL_CLOCK_HZ * 1e6))
+    print(f"    y={y}: median={m:7d} cyc ({m/WALL_CLOCK_HZ:6.1f} us, {gbps:4.2f} GB/s/core)  rel_weight={w:.2f}x")
+  buf.free(); cyc_dram.free()
+
+# ---- 3. On-chip L1 Collectives (FW_BCAST RECT_ALL & FW_SEND) ----
+
+def bench_noc(card:Card):
+  print("\n=== 3. On-chip L1 Collectives (FW_BCAST RECT_ALL & FW_SEND) ===")
+  nw = len(card.workers)
+  reps = 100
+  # Full-grid RECT_ALL L1 broadcast from worker 0 -> all 138 workers over NoC1 (single FW_BCAST call!)
+  cred, arrival = KERNEL_CTRL + 16, KERNEL_CTRL + 32
+  for sz in (64, 1024, 4096, 16384):
+    # Loop `reps` rounds inside one kernel to isolate pure collective latency
+    # Worker != 0: send atomic-inc credit to (1,2) cred, wait arrival >= i+1
+    # Worker == 0: wait cred >= (i+1)*(nw-1), FW_BCAST(DATA_BASE, sz, RECT_ALL|(1<<24), arrival, i+1)
+    coord0 = (2 << 6) | 1  # worker (0,0) = translated (1,2)
+    peer_loop = [
+      *li(S3, 0), *li(S4, reps),
+      # loop:
+      *li(A0, cred), addi(A1, ZERO, 0), *li(A2, coord0 | (1 << 24)), addi(A3, ZERO, 0), addi(A4, ZERO, 0),
+      jalr(RA, 0, cfg.FW_BCAST),
+      addi(S3, S3, 1),
+      *li(A0, arrival), addi(A1, S3, 0), jalr(RA, 0, cfg.FW_WAIT),
+      bne(S3, S4, -44),  # back 11 insns? computed cleanly below
+    ]
+    # Assemble with exact branch offsets
+    def _bcast_ncrisc():
+      w = [addi(S2, RA, 0), lw(T0, ZERO, cfg.CORE_ID)]
+      branch_to_peer_idx = len(w); w.append(0)  # placeholder bne T0, ZERO, peer
+      # Leader (core 0): S3 = i (1..reps), S4 = target_cred
+      w += [addi(S3, ZERO, 0), addi(S4, ZERO, 0)]
+      l_start = len(w)
+      w += [addi(S3, S3, 1), *li(T0, nw - 1), add(S4, S4, T0),
+            *li(A0, cred), addi(A1, S4, 0), jalr(RA, 0, cfg.FW_WAIT),
+            *li(A0, DATA_BASE), *li(A1, sz), *li(A2, cfg.RECT_ALL | (1 << 24)), *li(A3, arrival), addi(A4, S3, 0),
+            jalr(RA, 0, cfg.FW_BCAST),
+            *li(T0, reps)]
+      w.append(bne(S3, T0, (l_start - len(w)) * 4))
+      w += [addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT), addi(RA, S2, 0), ret()]
+      # Peer (core != 0):
+      p_entry = len(w)
+      w[branch_to_peer_idx] = bne(T0, ZERO, (p_entry - branch_to_peer_idx) * 4)
+      w += [addi(S3, ZERO, 0)]
+      p_start = len(w)
+      w += [*li(A0, cred), addi(A1, ZERO, 0), *li(A2, coord0 | (1 << 24)), addi(A3, ZERO, 0), addi(A4, ZERO, 0),
+            jalr(RA, 0, cfg.FW_BCAST),
+            addi(S3, S3, 1),
+            *li(A0, arrival), addi(A1, S3, 0), jalr(RA, 0, cfg.FW_WAIT),
+            *li(T0, reps)]
+      w.append(bne(S3, T0, (p_start - len(w)) * 4))
+      w += [addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT), addi(RA, S2, 0), ret()]
+      return w
+    prog = make_prog([ret()], _bcast_ncrisc(), cores=nw, ctrl=128, flags=PROG_DMA_ONLY,
+                     l1_end=DATA_BASE + sz + 64, name=f"bcast_all_{sz}")
+    g = CommandGraph(); g.exec(card, prog, timed=True)
+    cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
+    us = cg.timings_us()[0][1] / reps
+    print(f"  FW_BCAST RECT_ALL ({nw} cores) {sz:5d} B: {us:5.2f} us/bcast  (agg delivery {sz*(nw-1)/1e9/(us/1e6):6.1f} GB/s)")
+
+# ---- 4. DMA Queue & Multi-Device Transport ----
+
+def bench_dma(cluster:Cluster):
+  print("\n=== 4. DMA Queue & Multi-Device Transport ===")
+  c0 = cluster.cards[0]
+  n = 64 << 20
+  m0, m0b, h0 = c0.alloc_dram(n), c0.alloc_dram(n), c0.alloc_host(n)
+  for label, dst, src in (("c0 Pinned H2D (64 MiB)", m0, h0), ("c0 Pinned D2H (64 MiB)", h0, m0), ("c0 DRAM<->DRAM (64 MiB)", m0b, m0)):
+    g = CommandGraph(cluster); g.copy(dst, src, timed=True)
+    cg = g.compile(); cg.run(wait=True)
+    t0 = time.perf_counter()
+    for _ in range(5): cg.run(wait=True)
+    dt = (time.perf_counter() - t0) / 5
+    hw_us = cg.timings_us()[0][1]
+    print(f"  {label:32s}: wall={dt*1e3:6.2f} ms ({n/1e9/dt:5.2f} GB/s)  hw={hw_us/1e3:6.2f} ms")
+  m0b.free(); h0.free()
+
+  if len(cluster.cards) < 2:
+    m0.free(); return
+  c1 = cluster.cards[1]
+  m1 = c1.alloc_dram(n)
+  links = cluster.links.get((c0, c1), [])
+  print(f"  Topology: {c0.name}({c0.card}, {c0.grid.banks}b) <-> {c1.name}({c1.card}, {c1.grid.banks}b), ETH links={[(l.src_ch, l.dst_ch) for l in links]}")
+  for sz in (1 << 20, 16 << 20, 64 << 20):
+    v0, v1 = m0.view(0, sz), m1.view(0, sz)
+    modes = []
+    if links:
+      modes.append(("ETH 1-link", dict(via="eth", max_links=1)))
+      if len(links) >= 2: modes.append((f"ETH {len(links)}-link striped", dict(via="eth")))
+    modes.append(("PCIe SharedRing (zero-CPU)", dict(via="pcie")))
+    for label, kw in modes:
+      g = CommandGraph(cluster); g.copy(v1, v0, timed=True, **kw)
+      cg = g.compile(); cg.run(wait=True)
+      reps = 10 if sz <= (16 << 20) else 5
+      t0 = time.perf_counter()
+      for _ in range(reps): cg.run(wait=True)
+      dt = (time.perf_counter() - t0) / reps
+      print(f"  {label:28s} {sz>>20:2d} MiB: wall={dt*1e3:6.2f} ms ({sz/1e9/dt:5.2f} GB/s)")
+  m0.free(); m1.free()
+
+def main():
+  ap = argparse.ArgumentParser()
+  ap.add_argument("--only", choices=("launch", "dram", "noc", "dma"))
+  args = ap.parse_args()
+  cl = Cluster()
+  try:
+    c0 = cl.cards[0]
+    print(f"Blackhole fw/bench: {[f'{c.name}={c.card}({c.grid.cols}x10,{c.grid.banks}b)' for c in cl.cards]}")
+    if args.only in (None, "launch"): bench_launch(c0)
+    if args.only in (None, "dram"): bench_dram(c0)
+    if args.only in (None, "noc"): bench_noc(c0)
+    if args.only in (None, "dma"): bench_dma(cl)
+  finally:
+    cl.close()
+    for c in cl.cards: c.close()
+
+if __name__ == "__main__": main()

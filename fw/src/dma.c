@@ -105,6 +105,8 @@ static void dma_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
 
 NORETURN _dma_boot(void) {
   configure_csr(0);
+  u32 b = read32(DRAM_BANKS_ADDR);
+  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
   noc_init(1);
   write32(DMA_NCRISC_SYNC, 2);
   fence();
@@ -135,20 +137,40 @@ static void hcq_copy(const u32 *p) {
   WAIT_SLOW(read32(DMA_COPY_DONE) == seq);
 }
 
-// The ERISC moves DRAM directly. Ring its doorbell after the descriptor
-// lands and retire the HCQ packet only when all local accesses are done.
+// The ERISC moves DRAM directly. Ring its doorbell after the descriptor lands.
+// Bit 1 of p[1] (LINK_ASYNC) starts the channel without blocking so multiple Ethernet links can run in parallel;
+// a sync PKT_LINK (bit 1 clear) or any other packet drains all pending channels.
+#define MAX_LINK_PEND 8
+static struct { u32 eth, seq; } link_pend[MAX_LINK_PEND];
+static u32 link_n, link_seq;
+
+static void drain_links(void) {
+  for (u32 i = 0; i < link_n; i++) {
+    do { noc_read(LINK_DONE, link_pend[i].eth, 0, 4, DMA_SCRATCH); } while (read32(DMA_SCRATCH) != link_pend[i].seq);
+  }
+  link_n = 0;
+}
+
 static void hcq_link(const u32 *p) {
-  static u32 seq;
-  u32 eth = TILE_ADDR(p[5]);
-  for (u32 i = 0; i < 4; i++) write32(DMA_SCRATCH + i * 4, p[i + 1]);
-  fence();
-  noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
-  write32(DMA_SCRATCH, ++seq);
-  noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
-  do { noc_read(LINK_DONE, eth, 0, 4, DMA_SCRATCH); } while (read32(DMA_SCRATCH) != seq);
+  if (p[4]) {
+    u32 eth = TILE_ADDR(p[5]);
+    if (link_n == MAX_LINK_PEND) drain_links();
+    for (u32 i = 0; i < link_n; i++) if (link_pend[i].eth == eth) { drain_links(); break; }
+    u32 seq = ++link_seq;
+    for (u32 i = 0; i < 4; i++) write32(DMA_SCRATCH + i * 4, p[i + 1]);
+    fence();
+    noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
+    write32(DMA_SCRATCH, seq);
+    noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
+    link_pend[link_n].eth = eth;
+    link_pend[link_n].seq = seq;
+    link_n++;
+  }
+  if (!(p[1] & 2)) drain_links();
 }
 
 static void packet(const u32 *p) {
+  if (link_n && p[0] != PKT_LINK) drain_links();
   if (p[0] == PKT_COPY) hcq_copy(p);
   else if (p[0] == PKT_LINK) hcq_link(p);
   else queue_packet(p, DMA_SCRATCH);
@@ -157,6 +179,8 @@ static void packet(const u32 *p) {
 NORETURN _dma_boot(void) {
   configure_csr(0);
   invalidate_icache();
+  u32 b = read32(DRAM_BANKS_ADDR);
+  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
   noc_init(0);
   write32(DMA_NCRISC_SYNC, 0);
   write32(DMA_COPY_GO, 0);

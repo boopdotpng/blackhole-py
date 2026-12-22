@@ -5,7 +5,7 @@ from tinybh.helpers import prod, round_up
 from tinybh.compiler import dstrows as D
 from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow
 from tinybh.ir.ops import Ring, UOp
-from tinybh.compiler.tile import Unsupported, check, written, base, refs, const, max_trips, Op, Loop, ops, Buf, items, interleaved, VIEWS
+from tinybh.compiler.tile import Unsupported, check, written, base, refs, const, max_trips, Op, Loop, ops, Buf, around, items, interleaved, VIEWS
 
 def place_dst(root:Loop, bufs:dict[UOp,Buf]):
   bs = [b for b in bufs.values() if not b.l1]
@@ -154,24 +154,54 @@ def place_l1(root:Loop, bufs:dict[UOp,Buf]) -> int:
   todo = sorted((b for b in bs if b.at < 0), key=lambda b: (b.size > 1 << 18, -b.size))
   if not todo:
     return max((b.at + b.size for b in bs), default=DATA_BASE)
-  # A RISC can start the next iteration while a transfer is still in flight.
-  # Recycle across complete top-level statements, never inside a pipelined loop.
-  def life(b:Buf) -> tuple[int, int]:
-    its = items(root, b.u)
-    return its[0], its[-1]
-  lives = {b:life(b) for b in bs}
+  prog = ops(root)
+  carries = {b: (b.u in (first:=next(o for o in prog if b.u in o.bufs)).reads or b.u in first.loads) for b in bs}
+  riscs = {b: {o.risc for o in prog if b.u in o.bufs} for b in bs}
+  writers = {b: {o.risc for o in prog if b.u in o.writes} for b in bs}
+  # Forward happens-before bitmask per op (same-RISC program order + RAW buffer deps): reusing an earlier buffer
+  # whose every use already happens-before every write of the later buffer adds zero WAR sync stalls.
+  hb, last_risc, last_writes = [0]*len(prog), dict[int, int](), dict[UOp, int]()
+  for i, o in enumerate(prog):
+    m = 0
+    if (prev:=last_risc.get(o.risc)) is not None: m |= hb[prev] | (1 << prev)
+    for u in (*o.reads, *o.loads): m |= last_writes.get(u, 0)
+    hb[i] = m
+    last_risc[o.risc] = i
+    for u in o.writes: last_writes[u] = last_writes.get(u, 0) | m | (1 << i)
+  use_idxs = {b: [i for i, o in enumerate(prog) if b.u in o.bufs] for b in bs}
+  write_idxs = {b: [i for i, o in enumerate(prog) if b.u in o.writes] for b in bs}
+  has_l1_param = any(b.l1 and b.is_param for b in bufs.values())
+  def interferes(o:Buf, b:Buf, no_cross_risc:bool, in_loop_all:bool) -> bool:
+    if o.ring.at is not None or b.ring.at is not None or interleaved(root, o.u, b.u): return True
+    scope = around(root, o.u, b.u)[-1]
+    io, ib = items(scope, o.u), items(scope, b.u)
+    if io[0] <= ib[-1] and ib[0] <= io[-1]: return True
+    if no_cross_risc:
+      earlier, later = (o, b) if io[-1] < ib[0] else (b, o)
+      if not all((hb[w] >> u) & 1 for u in use_idxs[earlier] for w in write_idxs[later]): return True
+      if scope is not root and max_trips(scope.n) > 1 and not (riscs[later] <= writers[earlier]): return True
+    if scope is root: return False
+    # Never share across a pipelined ring at this loop, or a buffer carrying state across iterations.
+    if carries[o] or carries[b]: return True
+    if (o.depth > 1 and o.path[-1] is scope) or (b.depth > 1 and b.path[-1] is scope): return True
+    return not in_loop_all and min(o.size, b.size) < 4096
   # Place scratch bottom-up from DATA_BASE (rings <= 256 KiB first, then larger buffers) so persistent L1 tensors can grow down from L1_END.
-  placed = [b for b in bs if b not in todo]
-  for b in todo:
-    others = sorted((o for o in placed if o.ring.at is not None or
-                     (lives[o][0] <= lives[b][1] and lives[b][0] <= lives[o][1])), key=lambda o: o.at)
-    at = DATA_BASE
-    for o in others:
-      if at + b.size <= o.at: break
-      at = max(at, round_up(o.at + o.size, 64))
-    b.at = at
-    placed.append(b)
-  l1_end = max(b.at + b.size for b in bs)
-  if l1_end <= L1_END: return l1_end
+  # Avoid aliasing buffers across different RISCs (which creates false WAR stalls like TRISC0 -> BRISC) whenever they fit.
+  tiers = [(True, False, min(L1_END, DATA_BASE + (1 << 18)))]
+  if not has_l1_param: tiers.append((True, False, L1_END))
+  tiers += [(False, False, L1_END), (False, True, L1_END)]
+  for no_cross_risc, in_loop_all, limit in tiers:
+    placed = [b for b in bs if b not in todo]
+    for b in todo:
+      others = sorted((o for o in placed if interferes(o, b, no_cross_risc, in_loop_all)), key=lambda o: o.at)
+      at = DATA_BASE
+      for o in others:
+        if at + b.size <= o.at: break
+        at = max(at, round_up(o.at + o.size, 64))
+      b.at = at
+      placed.append(b)
+    l1_end = max(b.at + b.size for b in bs)
+    if l1_end <= limit: return l1_end
+  lives = {b: (items(root, b.u)[0], items(root, b.u)[-1]) for b in bs}
   table = "\n".join(f"  {b.size:>9} bytes, steps {lives[b][0]} to {lives[b][1]}: {b.name}" for b in sorted(bs, key=lambda b: lives[b]))
   raise L1Overflow(f"TT L1: {L1_END - DATA_BASE} bytes of buffers fit at once, these need more:\n{table}")

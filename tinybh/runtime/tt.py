@@ -14,7 +14,7 @@ from tinybh.hw import cfg, pmc
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
 RESET_PCIE_LINK, RESET_ASIC, RESET_POST = 1, 4, 6 # RESET_DEVICE flags
 TLB_SIZE = 2 << 20
-CARDS, FW_BANKS = ("p100a", "p150a", "p150b", "p150c"), 8 # the firmware stripes pages over 8 dram banks (fw hw.h DRAM_BANKS)
+CARDS, FW_BANKS = ("p100a", "p150a", "p150b", "p150c"), (7, 8) # firmware stripes over 7 (p100a) or 8 (p150) dram banks
 
 # a core is (x, y) in translated NoC coordinates, a rect of them (x0, y0, x1, y1)
 ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR, TAG_HEARTBEAT = (8, 0), 0x80030408, 0x80030430, 0x80030434, 32
@@ -88,6 +88,10 @@ class TTAllocator(Allocator['TTDevice']):
     if l1_end > self.l1_floor and self.deferred:
       self.dev.synchronize()
       self._reap()
+    if l1_end > self.l1_floor and self.dev._l1_scratch is not None and not self.dev._l1_scratch_pinned:
+      self.dev.release_l1_scratch()
+      self.dev.synchronize()
+      self._reap()
     if l1_end > self.l1_floor:
       raise L1Overflow(f"TT L1: {name} scratch ends at {l1_end:#x}, overlapping persistent L1 tensors down to {self.l1_floor:#x} "
                        f"({(L1_END - self.l1_floor)/1024:.1f} KiB resident)")
@@ -108,6 +112,8 @@ class TTAllocator(Allocator['TTDevice']):
     if options.external_ptr is not None: return BufferStorage(options.external_ptr)
     try: return self._alloc_now(size, options)
     except MemoryError:
+      if options.l1 and self.dev._l1_scratch is not None and not self.dev._l1_scratch_pinned:
+        self.dev.release_l1_scratch()
       if not self.deferred: raise
       # freed storage comes back once the timeline passes the launches that used it: wait for them, then retry
       self.dev.synchronize()
@@ -164,7 +170,7 @@ class KMDIface:
     self.card = card
     self.set_power(True)
     self.grid = Grid((self.telemetry(TAG_TENSIX_COLS) & 0x3fff).bit_count(), (self.telemetry(TAG_GDDR_BANKS) & 0xff).bit_count())
-    if self.grid.banks != FW_BANKS: raise RuntimeError(f"this {card} has {self.grid.banks} DRAM banks, the firmware only stripes over {FW_BANKS}")
+    if self.grid.banks not in FW_BANKS: raise RuntimeError(f"this {card} has {self.grid.banks} DRAM banks, firmware supports {FW_BANKS}")
     # the firmware's per-NoC DRAM endpoints (noc.c, SYS-1419) assume CMFW's pre-relocation MRISC ports. Old CMFW lacks the tag
     try: mrisc = self.telemetry(TAG_GDDR_MRISC_NOC2AXI_PORT)
     except RuntimeError: mrisc = MRISC_PORTS
@@ -238,6 +244,7 @@ class KMDIface:
     # the queue cores run their images behind a jump at 0: the DMA core's BRISC and NCRISC, the CP's BRISC
     for core, images in ((self.dma, zip((QUEUE_FW_BASE, DMA_NCRISC_BASE), fw.dma_images())), (self.cp, [(QUEUE_FW_BASE, fw.cp_image())])):
       self.at(core, STATE)[:STATE_SIZE] = bytes(STATE_SIZE)
+      self.write32(core, cfg.DRAM_BANKS_ADDR, self.grid.banks)
       for base, image in images: self.at(core, base)[:len(image)] = image
       self.write32(core, 0, rv32.jal(imm=QUEUE_FW_BASE))
       self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
@@ -251,6 +258,7 @@ class KMDIface:
     struct.pack_into("<I", low, 0, rv32.jal(imm=WORKER_FW_BASE))
     struct.pack_into("<3I", low, GRID_X, self.grid.cols, 0, len(self.workers))
     struct.pack_into("<I", low, CP_NOC, self.cp[1] << 6 | self.cp[0])
+    struct.pack_into("<I", low, cfg.DRAM_BANKS_ADDR, self.grid.banks)
     blob = bytes(low) + fw.lib_image().ljust(WORKER_FW_BASE - LIB_BASE, b"\0") + fw.worker_image()
     for w in self.bcast: w.mv[:len(blob)] = blob
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
@@ -267,6 +275,7 @@ class KMDIface:
     image = fw.load_fw("erisc.bin")
     if not 0 < len(image) <= 0x8000: raise ValueError("invalid ERISC image size")
     self.at(core, LINK_BOX)[:0x2000] = bytes(0x2000)
+    self.write32(core, LINK_BOX + 8, self.grid.banks)
     self.at(core, ERISC_CODE)[:len(image)] = image
     if self.at(core, ERISC_CODE)[:len(image)] != image: raise RuntimeError("ERISC image readback mismatch")
     self.write32(core, ERISC_PC, ERISC_CODE)
@@ -312,6 +321,7 @@ class TTDevice(Compiled):
     # the host copy stage and its chunk counters, in pinned memory both the host and the DMA core reach
     self.stage, self.stagectl = (Buffer(device, n, options=BufferSpec(host=True), allocator=self.allocator, preallocate=True)
                                  for n in (STAGE_SLOTS * STAGE_CHUNK, 32))
+    self._l1_scratch, self._l1_scratch_pinned = None, False
     self.reset_stage()
     if (ch:=TT_LINK.value) != -1 and device in ("TT", "TT:1"):
       if not 0 <= ch < len(ETH_X): raise ValueError(f"invalid TT_LINK channel {ch}")
@@ -321,6 +331,8 @@ class TTDevice(Compiled):
         self.peer, peer.peer = peer, self
 
   def connect(self, peer:TTDevice, ch:int):
+    for dev in (self, peer):
+      if not (dev.iface.telemetry(35) & (1 << ch)): raise RuntimeError(f"TT-link channel {ch} is harvested on {dev.device}")
     core, pair = (ETH_X[ch], 1), (self.iface, peer.iface)
     # Vendor boot_results_t: port_status, rx_link_up, local_info and remote_info.
     # Match the physical channel and board IDs in both directions.
@@ -368,6 +380,24 @@ class TTDevice(Compiled):
         raise RuntimeError(f"TT PMC incomplete counter sample for {e.name}")
       Compiled.profile_events.append(pmc.ProfileTTCounters(self.device, str(e.name), e.profile_key, self.pmc_names, rows))
     self.prof_ents.clear()
+
+  def l1_scratch(self, size:int):
+    """Shared transient L1 scratch arena reused across serialized TinyJit replays on this device."""
+    from tinybh.ir.ops import UOp
+    from tinybh.dtype import AddrSpace, dtypes
+    if self._l1_scratch is None or self._l1_scratch.buffer.nbytes < size:
+      if self._l1_scratch is not None:
+        self._l1_scratch = None
+        if self.allocator.deferred:
+          self.synchronize()
+          self.allocator._reap()
+      buf = UOp.new_buffer(self.device, round_up(size, 64), dtypes.int8, addrspace=AddrSpace.LOCAL)
+      buf.buffer.ensure_allocated()
+      self._l1_scratch = buf
+    return self._l1_scratch
+
+  def release_l1_scratch(self):
+    if not self._l1_scratch_pinned: self._l1_scratch = None
 
   def reset_stage(self): self.stagectl.host[0:24] = struct.pack("<3Q", *[STAGE_SLOTS] * 3)
 

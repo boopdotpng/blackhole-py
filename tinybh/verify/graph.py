@@ -1,7 +1,7 @@
 """High-level Layer-1 UOp graph precision & data-movement analyzer.
 
 Estimates precision costs for these Layer-1 operations:
-  - DRAM <-> L1 (`read`, `write`, `SHARE` mcast, `FIRST` partial transfer)
+  - DRAM <-> L1 (`read`, `write`, `SHARE` mcast)
   - L1 <-> L1 (`SEND` core-to-core)
   - L1 -> Dst direct (`todst`, `BFP -> Dst`, `TILEIZE`, narrowing `F32 -> Dst(16b)`)
   - L1 -> SrcA/SrcB (`unpack` into 10-bit TF32/FP16 registers: flags `F32 -> TF32` 13-bit truncation!)
@@ -17,7 +17,7 @@ Lean checks the fixed-point sums. Loop counts and SFPU classification are heuris
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
-from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
+from tinybh.compiler import (ADDR, BCAST, BFP, ELW, GATHER, L2, MVMUL, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
                              SHARE, TILEIZE, TRANSPOSE)
 from tinybh.compiler.lower import operand
 from tinybh.dtype import AddrSpace, DType, dtypes
@@ -28,7 +28,7 @@ ERR_SCALE = 1 << 24  # 16,777,216 (matches Blackhole.Precision.ERR_SCALE)
 LANE_ALIGN_ERR = 8192  # 2^-11: 10-fractional-bit 8-multiplier lane alignment (MatrixUnitArithmetic.md)
 
 # Every Layer-1 NATIVE in tinybh.compiler.NATIVES explicitly accounted for by this analyzer
-HANDLED_NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, EXCHANGE, RAW, L2)
+HANDLED_NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, GATHER, EXCHANGE, RAW, L2)
 
 MANTISSA_BITS: dict[str, int] = {
   "f32": 23, "tf32": 10, "fp16": 10, "bf16": 7, "bfp8": 7, "bfp4": 3, "fp8e4m3": 3, "fp8e5m2": 2, "i32": 31,
@@ -239,11 +239,6 @@ def analyze_kernel(sink:UOp) -> GraphReport:
     dst_sp, dst_fmt = _buf_space(dst_u), dtype_to_fmt(dst_u.dtype)
     v = _strip_same_tiles(raw_src)
 
-    first_partial = False
-    if v.op is Ops.CALL and v.body.op is Ops.NATIVE and isinstance(v.body.arg.code, FIRST):
-      first_partial = True
-      v = _strip_same_tiles(v.src_without_body[0])
-
     if v.op is Ops.CALL and v.body.op is Ops.NATIVE:
       c, args = v.body.arg.code, v.src_without_body
       if isinstance(c, SHARE):
@@ -253,6 +248,8 @@ def analyze_kernel(sink:UOp) -> GraphReport:
         raise NotImplementedError("exchange needs both chips' graphs to verify the received values")
       elif isinstance(c, SEND):
         rep.steps.append(GraphStep("send", f"L1 -> L1 send ({dst_fmt} {dst_u.shape})", f".send .{dst_fmt}", 0))
+      elif isinstance(c, GATHER):
+        rep.steps.append(GraphStep("gather", f"L1 -> L1 gather ({dst_fmt} {dst_u.shape})", f".gather .{dst_fmt}", 0))
       elif isinstance(c, PACKER):
         src_fmt = dtype_to_fmt(args[0].dtype)
         has_l1_acc = len(args) > 1
@@ -376,11 +373,10 @@ def analyze_kernel(sink:UOp) -> GraphReport:
     while v.op in (Ops.EXPAND, Ops.RESHAPE, Ops.CAST) and v.src and v.src[0].addrspace in (None, AddrSpace.ALU): v = v.src[0]
     if v.op is Ops.CONST: continue  # ZEROACC (Dst <- 0), exact
     src_sp, src_fmt = _buf_space(v), dtype_to_fmt(v.dtype)
-    part_s = " [first]" if first_partial else ""
     if dst_sp == "L1" and src_sp == "DRAM":
-      rep.steps.append(GraphStep("dramToL1", f"DRAM -> L1 ({dst_fmt} {dst_u.shape}){part_s}", f".dramToL1 .{dst_fmt}", 0))
+      rep.steps.append(GraphStep("dramToL1", f"DRAM -> L1 ({dst_fmt} {dst_u.shape})", f".dramToL1 .{dst_fmt}", 0))
     elif dst_sp == "DRAM" and src_sp == "L1":
-      rep.steps.append(GraphStep("l1ToDram", f"L1 -> DRAM ({dst_fmt} {dst_u.shape}){part_s}", f".l1ToDram .{dst_fmt}", 0))
+      rep.steps.append(GraphStep("l1ToDram", f"L1 -> DRAM ({dst_fmt} {dst_u.shape})", f".l1ToDram .{dst_fmt}", 0))
     elif dst_sp == "Dst" and src_sp == "L1":
       err = cast_err_units(src_fmt, dst_fmt)
       rep.steps.append(GraphStep("l1ToDst", f"L1({src_fmt}) -> Dst({dst_fmt}) {dst_u.shape}", f".l1ToDst .{src_fmt} .{dst_fmt}", err))

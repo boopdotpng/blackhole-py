@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.helpers import prod
-from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, FIRST, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, EXCHANGE,
+from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, GATHER, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, EXCHANGE,
                              SFPMACRO, SFPU, SHARE, TILEIZE, TRANSPOSE, UNPACK, dstrows as D, faces, tileize)
 from tinybh.compiler.tensix import code
 from tinybh.hw import tensix as tt
@@ -178,7 +178,7 @@ def ops(x) -> list[Op]: return [x] if isinstance(x, Op) else [o for b in x.body 
 
 # what these make isn't a value but how another op reads its operand, and which
 ONLY_IN = {TRANSPOSE: "transpose() is how mvmul and elw* read their first operand", BFP: "bfp() is how an unpack reads L1, to Dst or for the FPU",
-           TILEIZE: "tileize() is how an unpack reads L1, to Dst or for the FPU", FIRST: "first() is for DRAM reads and writes, a store's whole value"}
+           TILEIZE: "tileize() is how an unpack reads L1, to Dst or for the FPU"}
 def operand(a:UOp) -> tuple[UOp, str, bool, bool]:
   """What the unpacker reads for it, as which format (of cfg.DTYPE_FMT), and whether it transposes the faces and tileizes rows"""
   if (t:=a.op is Ops.CALL and isinstance(a.body.arg.code, TRANSPOSE)): a = a.src_without_body[0]
@@ -217,10 +217,7 @@ def lower_store(st:UOp) -> list[Op]:
   db, space = base(out), base(out).addrspace
   L1, REG = AddrSpace.LOCAL, AddrSpace.REG
   v = val.without_after if val.op is Ops.AFTER and val.without_after.op is Ops.CALL else val
-  v, some = faces(v) if space is REG else v, tuple[UOp, ...]()
-  if v.op is Ops.CALL and isinstance(v.body.arg.code, FIRST):
-    v, some = v.src_without_body[0], v.src_without_body[1:]
-    check({space, base(v).addrspace} == {L1, AddrSpace.GLOBAL}, "first is for DRAM reads and writes")
+  v = faces(v) if space is REG else v
   if v.op is Ops.CALL:
     c, args = v.body.arg.code, v.src_without_body
     if isinstance(c, PACKER):
@@ -241,7 +238,15 @@ def lower_store(st:UOp) -> list[Op]:
       check((space, base(args[0]).addrspace) == (L1, L1) and out.shape == args[0].shape and out.dtype is args[0].dtype,
             f"send moves L1 to L1 as it is, not {args[0].dtype} {args[0].shape} to {out.dtype} {out.shape}")
       return [Op("send", NCRISC, (base(args[0]),), (db,), whole(out), (whole(args[0]), *args[1:]), c)]
+    if isinstance(c, GATHER):
+      check((space, base(args[0]).addrspace) == (L1, L1) and out.shape == args[0].shape and out.dtype is args[0].dtype,
+            f"gather moves L1 to L1 as it is, not {args[0].dtype} {args[0].shape} to {out.dtype} {out.shape}")
+      return [Op("gather", NCRISC, (base(args[0]),), (db,), whole(out), (whole(args[0]), *args[1:]), c)]
     if isinstance(c, SHARE):
+      if base(args[0]).addrspace is L1:
+        check(space is L1 and base(args[0]) is db and out.shape == args[0].shape and out.dtype is args[0].dtype,
+              "L1 share() multicasts an L1 view in place (buf[:] = share(buf, group))")
+        return [Op("bcast_l1", NCRISC, (db,), (db,), whole(out), (whole(args[0]), *args[1:]), c)]
       check(space is L1 and base(args[0]).op is Ops.PARAM and base(args[0]).addrspace is AddrSpace.GLOBAL, "share reads DRAM to L1")
       return [Op("read", BRISC, (), (db,), whole(out), (args[0], *args[1:]), c)]
     if isinstance(c, RAW):
@@ -289,8 +294,8 @@ def lower_store(st:UOp) -> list[Op]:
   check(nbytes(out) == nbytes(v) or move == (REG, L1), f"can't move {v.dtype} {v.shape} to {out.dtype} {out.shape}")
   if move == (REG, L1): return [Op("todst", UNPACK, (sb,), (db,), whole(out), (v, *operand(v)[1:]))]
   check(out.dtype is v.dtype, f"a DRAM transfer can't convert {v.dtype} to {out.dtype}")
-  if move == (L1, AddrSpace.GLOBAL): return [Op("read", BRISC, (), (db,), out, (v, *some))]
-  if move == (AddrSpace.GLOBAL, L1): return [Op("write", NCRISC, (sb,), (), out, (v, *some))]
+  if move == (L1, AddrSpace.GLOBAL): return [Op("read", BRISC, (), (db,), out, (v,))]
+  if move == (AddrSpace.GLOBAL, L1): return [Op("write", NCRISC, (sb,), (), out, (v,))]
   raise Unsupported(f"TT: no data path {move[1]} -> {move[0]}")
 
 def statements(args:tuple[UOp, ...]) -> tuple[UOp, ...]:
@@ -322,27 +327,65 @@ def build(ordered:list[UOp], stores:dict[Op,UOp], lines:dict[UOp, str], structur
         else: check(all(r in u.ranges for r in around), "an op that isn't in a loop was put there: tie one of the two to the other with .after()")
         lowered = lower_store(u)
       for o in lowered:
-        # SFPLOAD reads four different rows. Replicate a single row through SrcB
-        # before the SFPU, retaining both halves of each FP32 value.
-        if o.kind == "sfpu" and o.expr is not None and o.out.shape[-2] > 1:
-          args = list(o.args)
-          for i,a in enumerate(args):
-            if not a.shape or a.shape[-2] != 1: continue
-            shape = (*a.shape[:-2], o.out.shape[-2], 16)
-            tmp = UOp.alloc((prod(shape),), a.dtype, next(temps), AddrSpace.REG)
-            tmp = tmp.replace(arg=replace(tmp.arg, ring=Ring(shape, 0, None))).reshape(shape)
-            for move in (Op("fill", UNPACK, (), (), tmp, (1, a.dtype)), Op("bcast", MATH, (base(a),), (base(tmp),), tmp, (a,), BCAST(tt.Broadcast.ROW))):
-              stack[-1].body.append(move)
-              stores[move] = u
-            args[i] = tmp
-          o = replace(o, args=tuple(args), reads=tuple(base(a) for a in args if a.shape))
         mine = [s for s in refs(o.out, *(a for a in o.args if isinstance(a, UOp))) if isinstance(s.body.arg.code, SCALAR)]
         # numbers the RISC works out, as opposed to views and what the unpacker does with them
         nums = [isinstance(a, UOp) and o.kind != "raw" and a.shape == () and a.addrspace in (None, AddrSpace.ALU) for a in o.args]
         stack[-1].body.append(o:=replace(o, args=tuple(plain(a) if n else a for a,n in zip(o.args, nums)), scalars=(*loaded[-1], *mine)))
         stores[o] = u
   check(len(stack) == 1, "unterminated RANGE")
+  hoist_row_bcast(root, stores, temps)
   return root
+
+def hoist_row_bcast(root:Loop, stores:dict[Op,UOp], temps:itertools.count):
+  """Broadcast rows=1 Dst operands of SFPU ops via SrcB once at the outermost loop where they are invariant (chunking >4 tiles)."""
+  cache:dict[tuple, UOp] = {}
+  inserts:dict[tuple[Loop, Any], list[Op]] = {}
+  def walk(l:Loop, path:tuple[Loop, ...]):
+    for i,x in enumerate(l.body):
+      if isinstance(x, Loop):
+        walk(x, (*path, x))
+        continue
+      if not (x.kind == "sfpu" and x.expr is not None and x.out.shape[-2] > 1): continue
+      args, changed = list(x.args), False
+      out_rows = int(x.out.shape[-2])
+      for ai,a in enumerate(args):
+        if not a.shape or int(a.shape[-2]) != 1: continue
+        ab = base(a)
+        depth = len(path) - 1
+        while depth > 0:
+          cur = path[depth]
+          if cur.cond is not None or cur.r in a.ranges or any(ab in o.writes for o in ops(cur)): break
+          depth -= 1
+        tloop = path[depth]
+        anchor = path[depth + 1] if depth + 1 < len(path) else x
+        aidx = tloop.body.index(anchor)
+        last_w = max((j for j in range(aidx) if any(ab in o.writes for o in ops(tloop.body[j]))), default=-1)
+        key = (tloop, last_w, a, out_rows)
+        if (tmp:=cache.get(key)) is None:
+          nt = int(prod(a.shape[:-2]))
+          shape = (*a.shape[:-2], out_rows, 16)
+          tmp = UOp.alloc((prod(shape),), a.dtype, next(temps), AddrSpace.REG)
+          tmp = tmp.replace(arg=replace(tmp.arg, ring=Ring(shape, 0, None))).reshape(shape)
+          moves:list[Op] = []
+          for t0 in range(0, nt, 4):
+            t1 = min(t0 + 4, nt)
+            sa = a if nt <= 4 else a.reshape(nt, 1, 16)[t0:t1]
+            st = tmp if nt <= 4 else tmp.reshape(nt, out_rows, 16)[t0:t1]
+            moves += [Op("fill", UNPACK, (), (), st, (1, a.dtype)),
+                      Op("bcast", MATH, (ab,), (base(tmp),), st, (sa,), BCAST(tt.Broadcast.ROW))]
+          for m in moves: stores[m] = stores[x]
+          inserts.setdefault((tloop, anchor), []).extend(moves)
+          cache[key] = tmp
+        args[ai], changed = tmp, True
+      if changed:
+        nx = replace(x, args=tuple(args), reads=tuple(base(a) for a in args if a.shape))
+        stores[nx] = stores[x]
+        l.body[i] = nx
+        if (l, x) in inserts: inserts[(l, nx)] = inserts.pop((l, x))
+  walk(root, (root,))
+  for (tloop, anchor), moves in inserts.items():
+    idx = tloop.body.index(anchor)
+    tloop.body[idx:idx] = moves
 
 @dataclass(eq=False)
 class Buf:

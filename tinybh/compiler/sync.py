@@ -78,18 +78,30 @@ def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf,
   ret:list[Edge] = []
   for u,b in bufs.items():
     loop = b.path[-1]
-    def chain(l:Loop, path:tuple[Loop, ...], lag:int) -> tuple[int, int]:
+    def chain(l:Loop, path:tuple[Loop, ...], lag:int) -> tuple[tuple[int, ...], tuple[int, ...]]:
       """Hands b on along its uses in l, and in the loops in there. Returns the RISCs that have it first and last"""
-      uses = list[Use]()
+      uses, r_first, r_last = list[Use](), dict[int, int](), dict[int, int]()
+      def flush_reads():
+        if r_first:
+          uses.append(Use(tuple(r_first.items()), tuple(r_last.items())))
+          r_first.clear(); r_last.clear()
       for i,x in enumerate(l.body):
         if not (riscs:=list(dict.fromkeys(o.risc for o in ops(x) if u in o.uses))): continue
+        # Concurrent pure readers of an L1 buffer all wait on the write, never on each other.
+        if b.l1 and not any(u in o.writes for o in ops(x)):
+          for r in riscs:
+            r_first.setdefault(r, i)
+            r_last[r] = i
+          continue
+        flush_reads()
         # one RISC waits before the loop it uses b in and posts after it, whether that runs or not
-        first, last = (riscs[0], riscs[0]) if len(riscs) == 1 else chain(cast(Loop, x), (*path, cast(Loop, x)), 1)
-        uses.append(Use(((first, i),), ((last, i),), through=first != last and may_skip(x)))
+        first, last = ((riscs[0],), (riscs[0],)) if len(riscs) == 1 else chain(cast(Loop, x), (*path, cast(Loop, x)), 1)
+        uses.append(Use(tuple((r, i) for r in first), tuple((r, i) for r in last), through=first != last and may_skip(x)))
+      flush_reads()
       # in the loops further in b keeps its slot, so there the first waits for the last of the iteration before
       again = max_trips(l.n) > 1 if l is not loop else prod(max_trips(x.n) for x in b.path) > b.depth
       ret.extend(Edge(b.name, p, c, at_p, at_c, path, lag if nxt else 0, not b.l1, b) for p,c,at_p,at_c,nxt in pass_on(uses, again))
-      return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else (-1, -1)
+      return (tuple(dict.fromkeys(r for r,_ in uses[0].first)), tuple(dict.fromkeys(r for r,_ in uses[-1].last))) if uses else ((), ())
     chain(loop, b.path, b.depth)
     # by item the RISC that writes, by RISC the items where it uses the buffer, and where it loads scalars from it
     writes, used, loads = dict[int, int](), dict[int, list[int]](), dict[int, list[int]]()
@@ -121,9 +133,11 @@ def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf,
   bs = sorted(bufs.values(), key=lambda b: min(i for i,o in enumerate(ops(root)) if b.u in o.bufs))
   for j,y in enumerate(bs):
     for x in reversed(bs[:j]):
-      if not x.overlaps(y) or any(a is x and any(c is z and d is y for c,d in seen) for a,z in seen): continue
+      if not x.overlaps(y): continue
+      transitive = any(a is x and any(c is z and d is y for c,d in seen) for a,z in seen)
       path = around(root, x.u, y.u)
       if interleaved(root, x.u, y.u):
+        if transitive: continue
         slots = [min(b.depth, prod(max_trips(l.n) for l in b.path)) for b in (x, y)]  # that are ever used
         check(not x.l1 and (slots == [1, 1] or x.path == y.path and x.depth == y.depth),
               f"{x.name} and {y.name} overlap and are in use at the same time" + ("" if x.l1 else ": to take turns both need a depth of 1"))
@@ -143,15 +157,19 @@ def edges(root:Loop, bufs:dict[UOp, Buf], apart:Callable[[tuple[Loop, ...], Buf,
           return Use(uses[0].first, uses[-1].last, (uses[0].whose[0], uses[-1].whose[1]))
         turns(path[-1], path)
         continue
-      seen.append((x, y))
+      if not transitive: seen.append((x, y))
       def ends(b:Buf, last:bool) -> list[tuple[int, int]]:
         """The RISCs at that end of the buffer's chain, and those that load scalars there, each with its item"""
         acc = [(i, o) for i,z in enumerate(path[-1].body) for o in ops(z) if b.u in o.bufs][::-1 if last else 1]
         written = next((n for n,(_,o) in enumerate(acc) if b.u in o.writes), len(acc))
-        riscs = dict.fromkeys([o.risc for _,o in acc if b.u in o.uses][:1] + sorted({o.risc for _,o in acc[:written] if b.u in o.loads}))
+        end_uses = sorted({o.risc for _,o in acc[:written] if b.u in o.uses}) if b.l1 and written else [o.risc for _,o in acc if b.u in o.uses][:1]
+        riscs = dict.fromkeys(end_uses + sorted({o.risc for _,o in acc[:written] if b.u in o.loads}))
         return [(r, next(i for i,o in acc if o.risc == r)) for r in riscs]
       same = x.path == y.path == path and x.depth == y.depth
-      for a,z,lag in ((x, y, 0), (y, x, x.depth if same else 1)):
+      # Forward (lag=0) chains transitively through an intermediate buffer z, but the wrap-around return edge
+      # (y -> x, lag>0) must still reach the earliest overlapping buffer x before the next iteration overwrites y.
+      pairs = ((y, x, x.depth if same else 1),) if transitive else ((x, y, 0), (y, x, x.depth if same else 1))
+      for a,z,lag in pairs:
         if lag and apart(path, x, y) or prod(max_trips(l.n) for l in path) <= lag: continue
         ret += [Edge(f"{x.name} / {y.name}", p, c, at_p, at_c, path, lag, same and not x.l1)
                 for p,at_p in ends(a, True) for c,at_c in ends(z, False) if p != c]

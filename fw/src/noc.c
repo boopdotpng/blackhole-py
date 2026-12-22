@@ -1,6 +1,7 @@
 #include "noc.h"
 
 const unsigned short dram_ports[DRAM_BANKS][3] = DRAM_PORT_COORDS;
+u32 dram_banks = DRAM_BANKS;
 
 u32 noc_coord(u32 niu) { return read32(NODE_ID(niu)) & 0xFFF; }
 
@@ -35,6 +36,8 @@ COLD void q_init(u32 niu) {
   Q->outstanding = OUTSTANDING(niu, QTID);
   Q->avail_shift = 8 * buf;
   Q->align = niu ? 15 : 63;
+  u32 b = read32(DRAM_BANKS_ADDR);
+  Q->banks = dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
 }
 
 COLD void noc_init(u32 niu) {
@@ -68,9 +71,10 @@ COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32
     u32 remote = lo, mid = dram ? 0 : hi, coord = PCIE_COORD, chunk = MIN(size, NOC_MAX_BURST);
     if (is_tile(hi)) { mid = 0; coord = hi & 0xFFF; }
     if (dram) {
-      u32 page = (lo >> 12) | ((hi & 0xFF) << 20), within = lo & 4095;
-      remote = dram_offset(page) + within;
-      coord = dram_port(niu, page);
+      u32 page = (lo >> 12) | ((hi & 0xFF) << 20), within = lo & 4095, off, bank;
+      dram_page(page, dram_banks, &off, &bank);
+      remote = off + within;
+      coord = dram_port(niu, bank);
       chunk = MIN(size, 4096 - within);
     }
     if (cap) {

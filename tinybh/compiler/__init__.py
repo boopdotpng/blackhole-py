@@ -54,9 +54,6 @@ class BFP:
 class TILEIZE:
   """An L1 operand that lies there row by row: r rows of c x 16, up to a pitch apart, read as c tiles of r x 16"""
 @dataclass(frozen=True)
-class FIRST:
-  """Only so many of a DRAM transfer's leading axis, worked out by the RISC"""
-@dataclass(frozen=True)
 class ADDR:
   """The L1 address of a view, in the slot of the ring that its place in the loops uses"""
 @dataclass(frozen=True)
@@ -107,6 +104,9 @@ class EXCHANGE:
 class SEND:
   """L1 to another core's L1. Operands: the source, the NoC coordinates of the core it goes to and of the one whose data arrives here"""
 @dataclass(frozen=True)
+class GATHER:
+  """All-to-one L1 gather over NoC1 into a leader's L1 buffer at each sender's slice."""
+@dataclass(frozen=True)
 class RAW:
   """Your own Tensix words or, as operands, statements: `tx` and `dyn` words, RV32 ones. They still get sync for the buffers they are given.
   config: the registers the words need set. replay: how many slots at the top of the replay buffer are theirs"""
@@ -125,7 +125,7 @@ class Role:
   """One RISC's explicit Layer 2 UOp stream (BRISC, NCRISC, UNPACK, MATH, PACK)."""
   risc: int
   replay: int = 0
-NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, EXCHANGE, RAW, L2)
+NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, GATHER, EXCHANGE, RAW, L2)
 
 # ***** the grid *****
 
@@ -141,7 +141,9 @@ def grid() -> Grid:
 def core_id(n:int|None=None) -> UOp: return UOp.special(grid().workers if n is None else n, "core_id").cast(dtypes.int)
 def core_x(n:int|None=None) -> UOp: return UOp.special(grid().cols if n is None else n, "core_x").cast(dtypes.int)
 def core_y(n:int=GRID_ROWS) -> UOp: return UOp.special(n, "core_y").cast(dtypes.int)
-def coord(x, y) -> UOp: return ((worker_y(y) * 64) + worker_x(x)).cast(dtypes.int)
+def coord(x, y) -> UOp:
+  v = (worker_y(y) * 64) + worker_x(x)
+  return UOp.const(v, dtypes.int) if isinstance(v, int) else v.cast(dtypes.int)
 
 @dataclass(frozen=True)
 class Group:
@@ -168,6 +170,10 @@ def mcast_rows(n:int) -> Group:
 def mcast_col(rows) -> Group:
   """Each column its own group on NoC1, led from beside mcast_row's diagonal"""
   return mcast(core_x(), 0, 1, rows, core_x(), (core_x() + 1) % rows, 1)
+def mcast_all(n:int|None=None, noc:int=1) -> Group:
+  """All `n` active workers of the launch (default: whole grid), led by worker 0 via firmware RECT_ALL (1..3 hardware rects)."""
+  cnt = grid().workers if n is None else n
+  return Group(_int(cnt), core_id(cnt), _int(0), coord(0, 0), _int(cfg.RECT_ALL | (noc << 24)))
 
 # ***** tiles: the element of every buffer is a tile of `rows` x 16, so only tiles are ever indexed *****
 
@@ -285,10 +291,6 @@ def pack(x:UOp, relu:bool=False, cols:int=16, fill:float=0.0, l1_acc:UOp|bool=Fa
   acc = () if l1_acc is False else (UOp.const(True, dtypes.bool) if l1_acc is True else l1_acc,)
   shape = (x.shape[-2], int(prod(x.shape[:-2])), 1, 16) if untileize else x.shape
   return UOp.native(PACKER(relu, cols, fill, untileize), shape=shape, dtype=x.dtype).call(x, *acc)
-def first(x:UOp, n:UOp) -> UOp:
-  """What a DRAM read or write stores, but only the first n of x's leading axis, 0 included: the rest of the destination keeps what it has.
-  The bytes to move are then a number the RISC works out"""
-  return native(FIRST(), x, n, like=x)
 def share(src:UOp, g:Group) -> UOp: return native(SHARE(), src, g.n, g.me, g.lead, g.coord, g.rect, like=src)
 def exchange(src:UOp) -> UOp:
   """Swap L1 data with the same worker on the peer. Launch both kernels together with matching cores, sizes and trip counts."""
@@ -298,6 +300,10 @@ def send(src:UOp, to:UOp, frm:UOp) -> UOp:
   """For put(l1, send(...)): this core's src goes to that buffer on the core `to`, and it gets there what the core `frm` sends, as counted by the
   loops around it. They are coord()s, 0 for nobody: then nothing goes, or the buffer stays as it is. It takes NoC1, which runs up and left"""
   return native(SEND(), src, to, frm, like=src)
+def gather(src:UOp, to:UOp, count:int|UOp) -> UOp:
+  """For out[slot] = gather(src, to, count): each core with to!=0 writes src to out[slot] on core `to` over NoC1; cores with count!=0 wait for
+  `count` arrivals into `out`."""
+  return native(GATHER(), src, _int(to), _int(count), like=src)
 def load_lreg(n:int, value:UOp) -> tuple[UOp, UOp]:
   """The two raw_tensix words that put an int32 or float32 the RISC computes in every lane of LReg n, for lregs.lreg(n)"""
   v = value.bitcast(dtypes.uint32) if value.dtype is dtypes.float32 else value.cast(dtypes.uint32)
@@ -503,13 +509,13 @@ class TTRenderer(Renderer):
 
 __all__ = [
   "UNPACK", "MATH", "PACK", "BRISC", "NCRISC",
-  "MVMUL", "ELW", "TRANSPOSE", "BFP", "TILEIZE", "FIRST", "ADDR", "SCALAR", "BCAST", "SFPU", "Seq", "SFPMACRO", "PACKER",
-  "SHARE", "SEND", "EXCHANGE", "RAW", "L2", "Role", "NATIVES",
+  "MVMUL", "ELW", "TRANSPOSE", "BFP", "TILEIZE", "ADDR", "SCALAR", "BCAST", "SFPU", "Seq", "SFPMACRO", "PACKER",
+  "SHARE", "SEND", "GATHER", "EXCHANGE", "RAW", "L2", "Role", "NATIVES",
   "Broadcast", "SfpuFormat", "Field", "Set", "Space",
   "Config", "ConfigDyn", "Record", "Settle", "SETTLE", "tx", "dyn", "config", "config_dyn",
-  "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_rows", "mcast_col",
+  "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_rows", "mcast_col", "mcast_all",
   "l1", "dst", "tiles", "put", "accumulate", "when", "addr", "scalar", "dst_bitcast",
-  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "first", "share", "send", "exchange", "load_lreg", "sfpu",
+  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "share", "send", "gather", "exchange", "load_lreg", "sfpu",
   "sfpmacro", "relu", "dst_reduce", "dst_bcast", "raw_tensix", "raw_rv32",
   "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "TTRenderer",
 ]

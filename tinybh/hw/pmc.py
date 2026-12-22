@@ -8,7 +8,7 @@ from typing import Iterable
 from tinybh.helpers import ProfileEvent, ansistrip, getenv, round_up
 from tinybh.hw.program import GRID_ROWS, Grid
 
-BASE, TABLE, MAX_BYTES = 0xffb12000, 0x5600, 448  # lib.c fw_pmc, hw.h
+BASE, TABLE, MAX_BYTES = 0xffb12000, 0x5c00, 448  # lib.c fw_pmc, hw.h
 # REG1 offset, OUT_L offset from BASE+0x100. OUT_H (+4) is the selected event, OUT_L the reference cycles.
 BLOCKS = {"FPU":(0x1c,32), "UNPACK":(0x10,8), "PACK":(0xf4,16), "INSTRN":(4,0), "L1":(0x34,24)}
 L1_PORTS = (
