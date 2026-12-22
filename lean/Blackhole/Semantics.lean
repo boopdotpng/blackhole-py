@@ -146,6 +146,12 @@ def sumInt (n : Nat) (f : Nat → Int) : Int :=
   | 0 => 0
   | k + 1 => sumInt k f + f k
 
+theorem sumInt_congr {n : Nat} {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
+    sumInt n f = sumInt n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [sumInt, sumInt, ih (fun i hi => h i (by omega)), h n (by omega)]
+
 theorem sumInt_add (a b : Nat) (f : Nat → Int) :
     sumInt (a + b) f = sumInt a f + sumInt b (fun i => f (a + i)) := by
   induction b with

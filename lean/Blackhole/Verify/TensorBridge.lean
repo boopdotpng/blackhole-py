@@ -660,15 +660,7 @@ theorem analyzeMatVec_sound (env : Nat → Nat → Int) {e : Expr} {rows width :
                                               rw [← evalInt_stripWrappers env e [n], hsw]
                                               simp only [Expr.eval, intOps, hbody_sh, List.take_succ_cons, List.take_zero,
                                                          reduceAxes, specGemv]
-                                              have hcongr : ∀ a (f g : Nat → Int), (∀ k, k < a → f k = g k) →
-                                                  Blackhole.Semantics.sumInt a f = Blackhole.Semantics.sumInt a g := by
-                                                intro a f g hfg
-                                                induction a with
-                                                | zero => rfl
-                                                | succ a ih =>
-                                                    simp only [Blackhole.Semantics.sumInt]
-                                                    rw [ih (fun k hk => hfg k (by omega)), hfg a (by omega)]
-                                              apply hcongr
+                                              apply Blackhole.Semantics.sumInt_congr
                                               intro k hk
                                               change body.evalInt env [k, n] = _
                                               rw [← evalInt_stripWrappers env body [k, n], hbw]

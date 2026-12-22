@@ -79,12 +79,7 @@ theorem evalInt_matmul2d (env : Nat → Nat → Int) (M K N : Nat)
   dsimp only [Expr.evalInt, Expr.eval]
   rw [hperm_s]
   simp only [List.take_succ_cons, List.take_zero, reduceAxes]
-  have hcongr : ∀ a (f g : Nat → Int), (∀ k, k < a → f k = g k) → sumInt a f = sumInt a g := by
-    intro a f g hfg
-    induction a with
-    | zero => rfl
-    | succ a ih => simp only [sumInt]; rw [ih (fun k hk => hfg k (by omega)), hfg a (by omega)]
-  apply hcongr
+  apply Blackhole.Semantics.sumInt_congr
   intro k hk
   rw [hps]
   have hinv3 : invPermuteIdx [2, 0, 1] [M, N, K].length [k, m, n] = [m, n, k] := rfl

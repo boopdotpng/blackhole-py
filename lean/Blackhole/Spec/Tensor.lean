@@ -406,17 +406,9 @@ theorem reduceAdd_two_axes (m n : Nat) (f : Nat → Nat → Int) :
       have h := Blackhole.Semantics.nested_sumInt_eq m (n' + 1) (fun k => f (k / (n' + 1)) (k % (n' + 1)))
       rw [← h]
       have hpos : 0 < n' + 1 := Nat.succ_pos n'
-      have hcongr : ∀ a (g₁ g₂ : Nat → Int), (∀ i, i < a → g₁ i = g₂ i) →
-          Blackhole.Semantics.sumInt a g₁ = Blackhole.Semantics.sumInt a g₂ := by
-        intro a g₁ g₂ hfg
-        induction a with
-        | zero => rfl
-        | succ a ih =>
-            simp only [Blackhole.Semantics.sumInt]
-            rw [ih (fun i hi => hfg i (by omega)), hfg a (by omega)]
-      apply hcongr
+      apply Blackhole.Semantics.sumInt_congr
       intro i _
-      apply hcongr
+      apply Blackhole.Semantics.sumInt_congr
       intro j hj
       have hd : (i * (n' + 1) + j) / (n' + 1) = i := by
         rw [Nat.mul_comm, Nat.mul_add_div hpos, Nat.div_eq_of_lt hj, Nat.add_zero]

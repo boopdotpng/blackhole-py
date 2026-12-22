@@ -103,12 +103,6 @@ private theorem mul_stride {i n : Nat} (h : i < n) (step : Nat) :
     simp [this]
   · rfl
 
-private theorem sum_congr {n : Nat} {f g : Nat → Int} (h : ∀ i, i < n → f i = g i) :
-    sumInt n f = sumInt n g := by
-  induction n with
-  | zero => rfl
-  | succ n ih => rw [sumInt, sumInt, ih (fun i hi => h i (by omega)), h n (by omega)]
-
 private theorem flatten_lt {a b m n : Nat} (ha : a < m) (hb : b < n) :
     a * n + b < m * n := by
   have h := Nat.mul_le_mul_right n ha
@@ -155,11 +149,11 @@ theorem sound {s : Spec} {p : Plan} (ok : Valid s p) (W : Nat → Nat → Int) (
   rw [cols, ite_eq_left (Nat.mod_lt _ (by decide : 0 < 16)), act, width]
   rw [show p.tiles * 16 = p.outer * p.chunk * 16 from rfl, ← gemv_k_loop_eq]
   apply congrArg (activate s.relu)
-  apply sum_congr
+  apply sumInt_congr
   intro o ho
-  apply sum_congr
+  apply sumInt_congr
   intro i hi
-  apply sum_congr
+  apply sumInt_congr
   intro k _
   have h : o * p.chunk + i < p.tiles := flatten_lt ho hi
   have wt : p.weights.eval c b o 0 + p.localW.eval c b o i =
