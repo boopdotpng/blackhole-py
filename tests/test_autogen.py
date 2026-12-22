@@ -1,6 +1,6 @@
 """Unit tests for Phase 0 & Phase 1: autogen/tt ConfigState, dtype table, MOP/REPLAY/SFPLOADMACRO, and boundary specs."""
 import unittest
-from tinybh.runtime.autogen.tt import cfg, tensix as tt
+from tinybh.hw import cfg, tensix as tt
 
 class TestTTAutogen(unittest.TestCase):
   def test_dtype_table(self):
@@ -82,8 +82,8 @@ class TestTTAutogen(unittest.TestCase):
 
   def test_renderer_and_image(self):
     from tinybh.helpers import Target
-    from tinybh.renderer.tt import TTRenderer
-    from tinybh.runtime.support.tt.program import Image
+    from tinybh.compiler import TTRenderer
+    from tinybh.hw.program import Image
     self.assertNotIn("fp8e5m2", [d.name for d in TTRenderer(Target("TT")).supported_dtypes()])
     img = Image(138)
     pc = img.put(b"\x13\x00\x00\x00")

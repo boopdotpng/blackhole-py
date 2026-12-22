@@ -1,15 +1,15 @@
 import struct, unittest
 from tinybh import Device, dtypes
-from tinybh.codegen import do_to_program
-from tinybh.codegen.hcq2 import estimate_uop
+from tinybh.runtime.schedule import do_to_program
+from tinybh.runtime.hcq import estimate_uop
 from tinybh.dtype import AddrSpace
 from tinybh.helpers import GlobalCounters, PMC, PROFILE, Target
-from tinybh.renderer import Estimates
-from tinybh.renderer.tt import TTRenderer, Seq, dst, kernel_5risc, lower, put, sfpmacro
-from tinybh.runtime.autogen.tt import tensix as tt
-from tinybh.runtime.support.tt import pmc
-from tinybh.runtime.support.tt.disasm import disassemble
-from tinybh.uop.ops import UOp
+from tinybh.compiler.base import Estimates
+from tinybh.compiler import TTRenderer, Seq, dst, kernel_5risc, lower, put, sfpmacro
+from tinybh.hw import tensix as tt
+from tinybh.hw import pmc
+from tinybh.hw.disasm import disassemble
+from tinybh.ir.ops import UOp
 from tinybh.viz.serve import VizData, get_render, load_tt_counters
 from tests.test_checks import one
 from tests.test_kernel import card, run, sink

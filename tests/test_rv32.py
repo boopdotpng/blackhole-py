@@ -1,10 +1,10 @@
 """Unit tests for tinygrad/renderer/rv32.py (ISARenderer subclass, regalloc, inline words, calls, branch relaxation)."""
 import struct, unittest
 from tinybh.dtype import AddrSpace, dtypes
-from tinybh.renderer import rv32
-from tinybh.renderer.rv32 import FENCE, GATE, RV32Renderer, RVOps, fw_call, inline_words, mem_ld, mem_st, push_word, rodata
-from tinybh.runtime.autogen.tt import cfg, tensix as tt
-from tinybh.uop.ops import Ops, UOp
+from tinybh.compiler import rv32
+from tinybh.compiler.rv32 import FENCE, GATE, RV32Renderer, RVOps, fw_call, inline_words, mem_ld, mem_st, push_word, rodata
+from tinybh.hw import cfg, tensix as tt
+from tinybh.ir.ops import Ops, UOp
 
 def _words(blob:bytes) -> list[int]: return list(struct.unpack(f"<{len(blob) // 4}I", blob))
 

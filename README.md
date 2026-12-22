@@ -6,11 +6,14 @@ Standalone Tenstorrent Blackhole kernel compiler, Python-AST DSL (`@tinybh.kerne
 
 - `tinybh/` — Python package (`pip install -e .`, zero collision with `tinygrad`)
   - `tinybh/dsl.py` — `@tinybh.kernel` Python-AST frontend (`for`/`if`/`+=` → Layer 1/2 UOps)
-  - `tinybh/renderer/tt/` — 2-layer Blackhole compiler (`lower`, `tensix`, `lregs`, `dstrows`, `math`) + `rv32.py`
-  - `tinybh/runtime/` — `ops_tt.py`, firmware loader, PMC counters, disassembler, VIZ hooks, host CPU/HCQ2
-  - `tinybh/viz/` — VIZ web server & CLI profiler (`make viz`, `make viz-cli`)
-- `fw/` — Resident Blackhole RISC-V firmware (`dma0`, `dma1`, `cp`, `worker`, `lib`)
-- `lean/` — Lean 4 precision & kernel verification (`make lean`)
+  - `tinybh/ir/` — UOp IR, `UPat` pattern matcher, symbolic simplifier, text UIR
+  - `tinybh/hw/` — Blackhole Tensix ISA, config registers, firmware ABI/loader, disassembler, PMC
+  - `tinybh/compiler/` — 2-layer Blackhole compiler (`lower`, `tensix`, `lregs`, `dstrows`, `math`), `rv32`, `linearizer`, `regalloc`
+  - `tinybh/runtime/` — Blackhole KMD/PCIe device (`tt.py`), HCQ2 command queues, `realize`, multi-device, host submitter (`cpu.py`, `sys/`)
+  - `tinybh/jit.py`, `tinybh/tensor.py` — `TinyJit` & slim buffer-backed `Tensor`
+  - `tinybh/viz/` — profiler CLI & server (`python3 -m tinybh.viz.cli`)
+- `fw/` — Resident Blackhole RISC-V firmware (`make` builds `fw/build/*.bin`)
+- `lean/` — Lean 4 precision & kernel verification (`lake -d lean build`)
 - `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `gemv.py`, `matmul.py` (92% of peak 2D multicast BF16), `bench_matmul.py`
 - `tests/` — Unit, DSL, profile/VIZ, and on-card Blackhole tests
 

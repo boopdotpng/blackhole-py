@@ -5,7 +5,7 @@ if hasattr(signal, "SIGPIPE"): signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 from typing import Iterator
 from tinybh.viz import serve as viz
 from tinybh.viz.serve import fmt_colored
-from tinybh.uop.ops import RewriteTrace
+from tinybh.ir.ops import RewriteTrace
 from tinybh.helpers import temp, ansistrip, colored, time_to_str, ansilen, ProfilePointEvent, ProfileRangeEvent, TracingKey, unwrap, NO_COLOR, DEBUG
 from tinybh.helpers import Context
 
@@ -228,7 +228,7 @@ def main(args) -> None:
     for k in (produce_top_kernels if args.t else produce_all_kernels)(): render_event(k)
 
 def get_arg_parser() -> argparse.ArgumentParser:
-  parser = argparse.ArgumentParser(prog="python -m tinygrad.viz.cli")
+  parser = argparse.ArgumentParser(prog="python -m tinybh.viz.cli")
   parser.add_argument("-s", "--src", nargs="+", default=[], metavar="NAME", help="Select a data source (default: all)")
   parser.add_argument("--tab", metavar="REGEX", help="Select matching tabs in multi-part sources and disassemblies")
   parser.add_argument("--list", "--ls", dest="list", action="store_true", help="List sources")
@@ -236,7 +236,7 @@ def get_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("-t", nargs="?", type=int, const=20, metavar="COUNT", help="Aggregate top kernels (optional count, default 20)")
   parser.add_argument("-q", "--query", nargs="+", default=[], metavar="REGEX", help="Search query")
   parser.add_argument("--paths", nargs="+", metavar=("PROFILE", "REWRITES"), help="Paths to profile and optional rewrites (default: latest files)",
-                      default=[temp("profile.pkl", append_user=True), temp("rewrites.pkl", append_user=True)])
+                      default=[temp("tinybh_profile.pkl", append_user=True), temp("tinybh_rewrites.pkl", append_user=True)])
   parser.add_argument("--json", action="store_true", help="Emit profiler output as JSON")
   return parser
 

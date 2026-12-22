@@ -1,3 +1,0 @@
-# the full mixin stack shared by Tensor, UOp and UPat
-from tinybh.mixin.rand import RandMixin as Mixin
-__all__ = ["Mixin"]

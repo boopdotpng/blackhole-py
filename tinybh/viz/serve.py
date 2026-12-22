@@ -37,11 +37,11 @@ class HTTPRequestHandler(BaseHTTPRequestHandler):
     # pass if client closed connection
     except (BrokenPipeError, ConnectionResetError): source.close()
 
-from tinybh.uop.ops import TrackedGraphRewrite, RewriteTrace, UOp, Ops, GroupOp, srender, sint, range_str, range_start, multirange_str
-from tinybh.uop.ops import KernelInfo, ParamArg, ProgramInfo
-from tinybh.uop.render import render_index
-from tinybh.uop.uir import render_uir, uops_colors, _inline, _render_arg
-from tinybh.device import ProfileDeviceEvent, ProfileGraphEvent, ProfileGraphEntry, ProfileProgramEvent
+from tinybh.ir.ops import TrackedGraphRewrite, RewriteTrace, UOp, Ops, GroupOp, srender, sint, range_str, range_start, multirange_str
+from tinybh.ir.ops import KernelInfo, ParamArg, ProgramInfo
+from tinybh.ir.render import render_index
+from tinybh.ir.uir import render_uir, uops_colors, _inline, _render_arg
+from tinybh.runtime.device import ProfileDeviceEvent, ProfileGraphEvent, ProfileGraphEntry, ProfileProgramEvent
 from tinybh.dtype import dtypes, AddrSpace
 
 
@@ -109,14 +109,14 @@ def _const_int(u:UOp) -> int|None:
 def _native_label(u:UOp, tt_info=None) -> str:
   code = u.body.arg.code
   if type(code).__name__ == "RVOps" and code.name == "CALL" and (args:=u.src_without_body):
-    from tinybh.runtime.support.tt.disasm import FW_CALLS
+    from tinybh.hw.disasm import FW_CALLS
     if (target:=_const_int(args[-1])) is not None and (fw:=FW_CALLS.get(target)):
       if fw == "FW_WAIT" and (a:=_const_int(args[0])) is not None:
         if a == 0: return f"{fw} drain NoC"
         if tt_info and (label:=tt_info.ctrl_name(a)): return f"{fw} {label}"
       return fw
   if tt_info and hasattr(code, "sems"):
-    from tinybh.runtime.support.tt.disasm import _sem_note
+    from tinybh.hw.disasm import _sem_note
     return f"{code}  {_sem_note(code.sems, tt_info)}"
   return str(code)
 
@@ -343,7 +343,7 @@ metrics:dict[str, Callable[[dict[str, tuple[int, int, int]]], str]] = {
 
 def unpack_pmc(e, compact:bool=False) -> dict:
   if type(e).__name__ == "ProfileTTCounters":
-    from tinybh.runtime.support.tt.pmc import unpack
+    from tinybh.hw.pmc import unpack
     return unpack(e, compact)
   agg_cols = ["Name", "Sum"]
   rows:list[list] = []
@@ -372,7 +372,7 @@ def unpack_pmc(e, compact:bool=False) -> dict:
 # ** on startup, list all the performance counter traces
 
 def load_tt_counters(data:VizData, profile:list) -> None:
-  from tinybh.runtime.support.tt.pmc import ProfileTTCounters
+  from tinybh.hw.pmc import ProfileTTCounters
   runs:dict[str,int] = defaultdict(int)
   for e in profile:
     if not isinstance(e, ProfileTTCounters): continue
@@ -597,7 +597,7 @@ def get_stdout(f: Callable) -> str:
   return buf.getvalue()
 
 def get_elf_section(lib:bytes, name:str):
-  from tinybh.runtime.support.elf import elf_loader
+  from tinybh.runtime.sys.elf import elf_loader
   return next((sh for sh in elf_loader(lib)[1] if sh.name == name))
 
 def get_arch(target:str) -> str: return "rdna3" if target.startswith("gfx11") else "rdna4" if target.startswith("gfx12") else "cdna"
@@ -709,7 +709,7 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
     lib:bytes = sink.arg
     if renderer.target.device == "TT":
-      from tinybh.runtime.support.tt.disasm import disassemble
+      from tinybh.hw.disasm import disassemble
       ret["tabs"] = disassemble(lib, _tt_disasm_info(viz_data, i))
     else: ret["src"] = get_stdout(lambda: renderer.compiler.disassemble(lib))
     return ret
@@ -791,7 +791,7 @@ def load_pickle(path:str|None, default:T) -> T:
 if __name__ == "__main__":
   parser = argparse.ArgumentParser()
   parser.add_argument('--paths', nargs='+', metavar=('PROFILE', 'REWRITES'), help='Paths to profile and optional rewrites (default: latest files)',
-                      default=[temp("profile.pkl", append_user=True), temp("rewrites.pkl", append_user=True)])
+                      default=[temp("tinybh_profile.pkl", append_user=True), temp("tinybh_rewrites.pkl", append_user=True)])
   args = parser.parse_args()
   if len(args.paths) == 1: args.paths.append(None)
 

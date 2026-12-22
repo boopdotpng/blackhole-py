@@ -55,7 +55,7 @@ def is_disk_device(device:str|tuple[str, ...]) -> bool: return any(d.split(":", 
 def canonicalize_device_name(device:str) -> str: return re.sub(r":0$", "", (d:=device.split(":", 1)[0].upper()) + device[len(d):])
 def canonicalize_device(device:str|tuple|list|None) -> str|tuple[str, ...]:
   if device is None:
-    from tinybh.device import Device  # the default device is selected by opening the devices
+    from tinybh.runtime.device import Device  # the default device is selected by opening the devices
     device = Device.DEFAULT
   if not isinstance(device, (tuple, list)): return canonicalize_device_name(device)
   return canonical[0] if len(canonical:=tuple(canonicalize_device_name(d) for d in device)) == 1 else canonical
@@ -405,10 +405,10 @@ if getenv("DEBUG_GC"):
 
 # *** universal database cache ***
 
-cache_dir: str = os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/Library/Caches" if OSX else "~/.cache")), "tinybh")
+cache_dir: str = getenv("TINYBH_CACHE_DIR", os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/Library/Caches" if OSX else "~/.cache")), "tinybh"))
 CACHEDB: str = getenv("CACHEDB", os.path.abspath(os.path.join(cache_dir, "cache.db")))
 
-VERSION = 25
+VERSION = 26
 _db_connection = threading.local()
 def db_connection():
   if (conn:=getattr(_db_connection, "conn", None)) is None:
@@ -434,7 +434,9 @@ def diskcache_get(table:str, key:dict|str|int) -> Any:
     res = cur.execute(f"SELECT val FROM '{table}_{VERSION}' WHERE {' AND '.join([f'{x}=?' for x in key.keys()])}", tuple(key.values()))
   except sqlite3.OperationalError:
     return None  # table doesn't exist
-  if (val:=res.fetchone()) is not None: return pickle.loads(val[0])
+  if (val:=res.fetchone()) is not None:
+    try: return pickle.loads(val[0])
+    except (ModuleNotFoundError, AttributeError, pickle.UnpicklingError): return None
   return None
 
 def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):
@@ -465,14 +467,6 @@ def diskcache(func:Callable[..., T]):
 # *** http support ***
 
 def _ensure_downloads_dir() -> pathlib.Path:
-  # if we are on a tinybox, use the raid array
-  if pathlib.Path("/etc/tinybox-release").is_file():
-    # try creating dir with sudo
-    if not (downloads_dir := pathlib.Path("/raid/downloads")).exists():
-      system(f"sudo mkdir -p {downloads_dir}")
-      system(f"sudo chown tiny:root {downloads_dir}")
-      system(f"sudo chmod 775 {downloads_dir}")
-    return downloads_dir
   return pathlib.Path(cache_dir) / "downloads"
 
 def fetch(url:str, name:pathlib.Path|str|None=None, subdir:str|None=None, gunzip:bool=False, allow_caching=not getenv("DISABLE_HTTP_CACHE"),
@@ -487,7 +481,7 @@ def fetch(url:str, name:pathlib.Path|str|None=None, subdir:str|None=None, gunzip
   if not fp.is_file() or not allow_caching or (sha256 and hashlib.sha256(fp.read_bytes()).hexdigest() != sha256):
     if extract: shutil.rmtree(extract_dir, ignore_errors=True)
     (_dir := fp.parent).mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tinygrad 0.14.0", **headers}), timeout=10) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tinybh", **headers}), timeout=10) as r:
       assert r.status in {200, 206}, r.status
       length = int(r.headers.get('content-length', 0)) if not gunzip else None
       readfile = gzip.GzipFile(fileobj=r) if gunzip else r

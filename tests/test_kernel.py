@@ -2,10 +2,10 @@
 import unittest
 import numpy as np
 from tinybh import Device, Tensor, dtypes
-from tinybh.renderer import rv32
-from tinybh.renderer.tt import MATH, PACK, UNPACK, lower, tensix as B
-from tinybh.runtime.autogen.tt import tensix as tt
-from tinybh.uop.ops import Ops, UOp
+from tinybh.compiler import rv32
+from tinybh.compiler import MATH, PACK, UNPACK, lower, tensix as B
+from tinybh.hw import tensix as tt
+from tinybh.ir.ops import Ops, UOp
 from examples.gemv import gemv
 
 def bf16(a:np.ndarray) -> np.ndarray: return (a.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)

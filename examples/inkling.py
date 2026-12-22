@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from safetensors import safe_open
 from tinybh import Device, Tensor, TinyJit, Variable, dtypes
-from tinybh.uop.ops import Ops, UOp
-from tinybh.renderer.tt import (accumulate, bfp, core_id, core_y, dst, dst_reduce, kernel, l1, lregs as L, math as M, mcast,
+from tinybh.ir.ops import Ops, UOp
+from tinybh.compiler import (accumulate, bfp, core_id, core_y, dst, dst_reduce, kernel, l1, lregs as L, math as M, mcast,
                                 mvmul, put, run_kernel, scalar, sfpu, share, tiles, transpose, when)
 
 F32, BF16, I32, U8, CORES = dtypes.float32, dtypes.bfloat16, dtypes.int32, dtypes.uint8, 138
@@ -39,7 +39,7 @@ QKV_K_T8, QKV_V_T8 = 52, 60
 QKV_KDYN_ROW, QKV_VDYN_ROW = 544, 548
 
 # =============================================================================
-# Section 1: Blackhole Decode Kernels (`tinybh.renderer.tt`)
+# Section 1: Blackhole Decode Kernels (`tinybh.compiler`)
 # =============================================================================
 
 def row_group():

@@ -1,8 +1,8 @@
 import contextlib, gc
 from typing import Generator
-from tinybh.device import Buffer
+from tinybh.runtime.device import Buffer
 from tinybh.helpers import Context, cpu_events, unwrap
-from tinybh.uop.ops import RewriteTrace, _name_cnt, active_group, active_rewrites, tracked_ctxs, tracked_keys, uop_fields
+from tinybh.ir.ops import RewriteTrace, _name_cnt, active_group, active_rewrites, tracked_ctxs, tracked_keys, uop_fields
 from tinybh.viz.serve import VizData, get_full_rewrite, load_rewrites
 
 class VizTrace:

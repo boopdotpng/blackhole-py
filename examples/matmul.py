@@ -5,9 +5,9 @@ C in L1. The last `tail` steps of B stay in L1 instead, so that tiles of C finis
 from __future__ import annotations
 from dataclasses import dataclass
 from tinybh import dtypes
-from tinybh.uop.ops import UOp
-from tinybh.renderer.tt import accumulate, core_id, core_x, core_y, dst, kernel, l1, mcast, mvmul, pack, put, share, tiles
-from tinybh.runtime.support.tt.program import L1_END
+from tinybh.ir.ops import UOp
+from tinybh.compiler import accumulate, core_id, core_x, core_y, dst, kernel, l1, mcast, mvmul, pack, put, share, tiles
+from tinybh.hw.program import L1_END
 
 BF16, FACES = dtypes.bfloat16, 16
 @dataclass(frozen=True)

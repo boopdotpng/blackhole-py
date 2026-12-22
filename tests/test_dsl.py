@@ -3,8 +3,8 @@ import unittest
 import tinybh as bh
 from tinybh import dtypes
 from tinybh.dtype import AddrSpace
-from tinybh.renderer.tt import lower
-from tinybh.uop.ops import UOp
+from tinybh.compiler import lower
+from tinybh.ir.ops import UOp
 from examples.gemv import gemv as ref_gemv
 
 class TestDSL(unittest.TestCase):

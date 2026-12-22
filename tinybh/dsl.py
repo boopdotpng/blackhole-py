@@ -1,4 +1,4 @@
-"""Python-AST frontend (`@kernel`) compiling structured Python to `tinygrad.renderer.tt` Layer 1/2 UOps.
+"""Python-AST frontend (`@kernel`) compiling structured Python to `tinybh.compiler` Layer 1/2 UOps.
 
 Write natural Python (`for i in range(n):`, `if cond:`, `d[:] = 0`, `d += mvmul(w, x)`, `y[i] = out`, `a if c else b`,
 `==`/`!=` on UOps) with zero manual `UOp.range` IDs, `.after()`, `.end()`, or `outer=` plumbing.
@@ -8,13 +8,13 @@ import ast, functools, inspect, itertools, textwrap
 from typing import Any, Callable
 from tinybh import dtypes
 from tinybh.dtype import AddrSpace, DType
-from tinybh.renderer import tt as _tt
-from tinybh.renderer.tt import (BRISC, MATH, NCRISC, PACK, UNPACK, Broadcast, Seq, SfpuFormat, addr, bfp, config, config_dyn, coord,
+from tinybh import compiler as _tt
+from tinybh.compiler import (BRISC, MATH, NCRISC, PACK, UNPACK, Broadcast, Seq, SfpuFormat, addr, bfp, config, config_dyn, coord,
                                   core_id, core_x, core_y, dst as _tt_dst, dst_bcast, dst_bitcast, dst_reduce, dyn, elwadd, elwmul, elwsub,
                                   first, kernel as _tt_kernel, kernel_5risc, l1 as _tt_l1, load_lreg, load_uir, mcast, mcast_col, mcast_row,
                                   mvmul, native, pack, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, sfpmacro, sfpu, share,
                                   tileize, tiles, transpose, tx, when)
-from tinybh.uop.ops import Ops, UOp
+from tinybh.ir.ops import Ops, UOp
 
 class _Unroll:
   """Marker for explicit compile-time Python unrolling: `for i in unroll(n):`."""
@@ -392,7 +392,7 @@ def _capture_env(fn:Callable) -> dict[str, Any]:
   return env
 
 def dsl_kernel(cores:int|str|Callable[..., int|UOp]=138, name:str|None=None) -> Callable[[Callable], Callable[..., UOp]]:
-  """Decorator compiling a Python function AST into a `tinygrad.renderer.tt` Layer 1 kernel builder."""
+  """Decorator compiling a Python function AST into a `tinybh.compiler` Layer 1 kernel builder."""
   def deco(fn:Callable) -> Callable[..., UOp]:
     src = textwrap.dedent(inspect.getsource(fn))
     tree = ast.parse(src)

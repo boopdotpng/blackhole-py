@@ -1,7 +1,7 @@
 """BF16 GEMV y = relu(W @ x) written in UOps, on weights streamed from DRAM or held in L1."""
 from tinybh import dtypes
-from tinybh.uop.ops import UOp
-from tinybh.renderer.tt import MATH, accumulate, bfp, core_id, dst, kernel, l1, mvmul, pack, put, relu, tiles, transpose
+from tinybh.ir.ops import UOp
+from tinybh.compiler import MATH, accumulate, bfp, core_id, dst, kernel, l1, mvmul, pack, put, relu, tiles, transpose
 
 def gemv(cores:int, blocks:int, k:int, chunk:int=16, reps:int=0, act:str|None="pack",
          sfpu_thread:int=MATH, depth:int=2, phases:int=0, cols:int=16, fill:float=0.0, bits:int=0):

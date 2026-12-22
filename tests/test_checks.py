@@ -1,20 +1,20 @@
 """What the TT kernel compiler refuses, and what it decides. No card needed."""
 import math, unittest
 from tinybh import Tensor, Variable, dtypes
-from tinybh.codegen.hcq2 import layout_args
+from tinybh.runtime.hcq import layout_args
 from tinybh.dtype import AddrSpace
-from tinybh.renderer import rv32
-from tinybh.renderer.rv32 import fw_call, mem_ld, mem_st
-from tinybh.renderer.tt import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
+from tinybh.compiler import rv32
+from tinybh.compiler.rv32 import fw_call, mem_ld, mem_st
+from tinybh.compiler import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
                                   dstrows as D, dyn, elwadd, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row,
                                   mvmul, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq, sfpmacro, sfpu, SfpuFormat, share,
                                   tensix as B, tileize, tiles, transpose, tx, UNPACK, when)
-from tinybh.renderer.tt.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
-from tinybh.renderer.tt import math as M
-from tinybh.runtime.autogen.tt import cfg, tensix as tt
-from tinybh.runtime.support.tt.program import DATA_BASE, L1_END, kernarg_offsets, scalar_dtype
-from tinybh.uop.ops import Ops, ProgramInfo, UOp
-from tinybh.uop.uir import render_uir
+from tinybh.compiler.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
+from tinybh.compiler import math as M
+from tinybh.hw import cfg, tensix as tt
+from tinybh.hw.program import DATA_BASE, L1_END, kernarg_offsets, scalar_dtype
+from tinybh.ir.ops import Ops, ProgramInfo, UOp
+from tinybh.ir.uir import render_uir
 from examples.gemv import gemv
 from examples.matmul import Plan, matmul
 

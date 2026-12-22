@@ -2,15 +2,15 @@
 import math, struct, unittest
 import numpy as np
 from tinybh import Device, Tensor, TinyJit, Variable, dtypes
-from tinybh.renderer.rv32 import FENCE, fw_call, mem_ld, mem_st, rodata
-from tinybh.renderer.tt import (accumulate, addr, bfp, BRISC, config, config_dyn, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast,
+from tinybh.compiler.rv32 import FENCE, fw_call, mem_ld, mem_st, rodata
+from tinybh.compiler import (accumulate, addr, bfp, BRISC, config, config_dyn, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast,
                                   dst_reduce, dyn, elwadd, elwmul, elwsub, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lregs as L, MATH,
                                   mcast_col, mcast_row, mvmul, NCRISC, pack, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq,
                                   sfpmacro, sfpu, share, tileize, tiles, transpose, tx, UNPACK, when)
-from tinybh.renderer.tt import math as M
-from tinybh.runtime.autogen.tt import cfg, tensix as tt
-from tinybh.uop.ops import Ops, UOp
-from tinybh.uop.uir import render_uir
+from tinybh.compiler import math as M
+from tinybh.hw import cfg, tensix as tt
+from tinybh.ir.ops import Ops, UOp
+from tinybh.ir.uir import render_uir
 
 F32, BF16, U8, I32 = dtypes.float32, dtypes.bfloat16, dtypes.uint8, dtypes.int32
 def bf16(a:np.ndarray) -> np.ndarray: return (a.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
