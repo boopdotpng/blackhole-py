@@ -14,7 +14,7 @@ Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`)
   - `tinybh/io.py` — mmapped safetensors, BF16/BFP4/BFP8 packing (numpy only)
   - `tinybh/viz/` — kernel rewrites, timeline and counters, as a web page and CLI ([README](tinybh/viz/README.md))
 - `fw/` — Resident Blackhole RISC-V firmware (`make` builds `fw/build/*.bin`)
-- `lean/` — Lean 4 precision & kernel verification (`lake -d lean build`)
+- `lean/` — [Lean 4 workload and precision checks](lean/README.md) (`lake -d lean build`)
 - `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `gemv.py`, `matmul.py` (92% of peak 2D multicast BF16), `bench_matmul.py`
 - `tests/` — Unit, DSL, profile/VIZ, and on-card Blackhole tests
 

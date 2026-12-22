@@ -7,9 +7,10 @@ DEV=CPU python3 -m examples.verify_gemv
 lake -d lean build
 ```
 
-The example asks for one result, `relu(W @ x)`, written directly as a general tinygrad-style `Tensor` graph (no bespoke spec dataclass needed). It builds the UOps for two implementations: one applies ReLU while packing the matrix product, and the other launches a second kernel that reads the first kernel's result. Both verify against the same `Tensor` spec.
+The [example](../examples/verify_gemv.py) checks the same logical `relu(W @ x)` with ReLU fused into the projection or computed in a second launch. It also checks two tilings and rejects a kernel that discards a column. The proof covers all inputs in the exact integer model. It does not establish floating-point accuracy or correctness of an Inkling decode step.
 
 ```python
+from examples.verify_gemv import model
 from tinybh import Tensor, dtypes
 from tinybh.verify.spec import verify_tensor_spec
 
@@ -17,17 +18,20 @@ W = Tensor.empty(256, 128, dtype=dtypes.bfloat16)
 x = Tensor.empty(128, dtype=dtypes.bfloat16)
 spec = (W @ x).require("proj", accumulate=dtypes.float32, full_product=True).relu()
 
+w_flat = Tensor.empty(256*128, dtype=dtypes.uint16)
+x_flat = Tensor.empty(128, dtype=dtypes.uint16)
+output = model(w_flat, x_flat, fused=True)
 source = verify_tensor_spec(spec, output, inputs=(W, x), impl_inputs=(w_flat, x_flat))
 ```
 
-## General Tensor-Graph Spec Layer
+Pass the lazy output before realization or scheduling. The caller specifies how logical inputs correspond to packed buffers. A bare kernel `SINK` checks a parameterized plan with fixed slots and no concrete buffer bindings.
 
-- [Blackhole/Spec/Tensor.lean](Blackhole/Spec/Tensor.lean) defines a 100% model- and hardware-agnostic `Expr` IR mirroring tinygrad's closed Tensor UOp dialect (`param`, `const`, the 5 movement ops `reshape`/`permute`/`expand`/`pad`/`shrink`, `index`, `reduce`, elementwise ALU, `where`, `cast`), plus clean semantic primitives (`iota`, `topk`) and transparent `contract` markers for precision/accuracy policies. Its denotational semantics evaluates every `Expr` as a pure function `Idx → V` over any algebra `MathOps V` (`Int`, `Rat`, or future symbolic/transcendental algebras).
-- [Blackhole/Spec/TensorLaws.lean](Blackhole/Spec/TensorLaws.lean) proves general algebraic laws over `Expr` (reshape roundtrip, transpose involution, leading-axis `index`/`take`, shrink/pad cancellation, 2D matmul `A @ B` contraction, and exact rational normalization).
-- [Blackhole/Verify/TensorBridge.lean](Blackhole/Verify/TensorBridge.lean) connects `Spec.Expr` directly to Blackhole kernel graphs (`Graph.Program`) via a verified (untrusted-free) symbolic analyzer `analyzeSpec`, proving `RefinesTensor specExpr width candidate` directly against `Expr.evalInt` and attached `PrecisionContract`s.
-- [tinybh/verify/spec.py](../tinybh/verify/spec.py) exports any `Tensor` UOp DAG (`export_tensor_expr`) with `let`-sharing and checks Blackhole kernels against it (`verify_tensor_spec`).
+## Export and verification
 
-Pass a lazy output before realizing or scheduling it. Both `verify_tensor_spec` and the older `verify_graph`/`verify_gemv` return Lean source after Lean checks the proof. The device and golden outputs are unnecessary; `DEV=CPU` builds symbolic tensors without opening a card.
+- [spec.py](../tinybh/verify/spec.py) serializes tensor expressions. Export alone proves nothing. [TensorLaws.lean](Blackhole/Spec/TensorLaws.lean) proves selected identities, including 2D matmul and rational normalization.
+- [Tensor.lean](Blackhole/Spec/Tensor.lean) represents more operations than the checker verifies. In particular, `topk` evaluates to zero, and the integer and rational instances return zero for `exp2`, `sqrt` and other unsupported unary operations. Casts preserve the exact value. A shape check on a softmax or router graph says nothing about its values.
+- [TensorBridge.lean](Blackhole/Verify/TensorBridge.lean) recognizes a two-input GEMV with optional ReLU and proves that recognition preserves the integer expression. Only the full-product flag and FP32 accumulation request are supported. The Python adapter requires FP32 Dst. Lean rejects storage requests, other accumulator formats, and absolute or relative error limits.
+- `verify_tensor_spec` returns proof source only after Lean accepts it. Rejection can mean an unsupported expression, an unsupported schedule or a violated condition. A tool failure also stops the check.
 
 ## What a pass means
 
@@ -50,7 +54,7 @@ The policy belongs to the mathematical value, even if a kernel keeps the value i
 | Router, argmax | Exact decision with declared tie behavior | A margin proof or an explicit policy for ambiguous cases |
 | Decode or training step | Preserve next state, including caches, optimizer slots and RNG | State invariants across iterations and a bound on accumulated error |
 
-The older `pipelineErrUnits` adds estimates. Its total alone cannot certify any of these output conditions.
+The older `pipelineErrUnits` adds estimates. The default exporter sets the budget to its own computed total. Checking that sum cannot certify an output error bound. Even four phases leave room for cancellation error. With weights `[1, -1, 2^-12, 0, …]` and an all-ones input, the exact dot product is `2^-12` while the CPU model in [hw_arith.py](../tinybh/verify/hw_arith.py) returns zero after lane alignment.
 
 [Reciprocal.lean](Blackhole/Reciprocal.lean) bounds the internal SFPARECIP mode 0 seed for normal inputs with magnitude in `[2^-126, 2^126)`. The relative error is at most `183/32768`. This table is separate from the programmable six-piece SFPLUTFP32 used for fast activations.
 
@@ -70,3 +74,15 @@ Given a positive ideal denominator and the seed relation, the theorem concludes
 ```
 
 For a probability, M can be 1. For a weighted average, M depends on the values being averaged. The cubic term follows from the algebra of the reciprocal correction. It is only one part of the bound. This lemma is separate from the GEMV checker. The verifier does not yet derive N, D, R, F or G from an attention kernel. Measured approximation errors are useful for testing hardware assumptions, but they do not discharge those premises.
+
+## Extending the check to Inkling
+
+Use a fixed reference and a fixed checker outside the optimizer's editable files. Keep the reference independent of tile sizes, kernel boundaries and device placement. A useful target is a single decode step from a token, position, weights and old state to logits and new state. The [runner](../examples/inkling.py) realizes tensors between layers, so capture the logical reads and writes at each boundary.
+
+1. **Start with the actual QKV projection.** Give the checker prepared input rows first. Validate the weight packing, which row feeds each Q/K/V block, row multicast, 136 and 138 block variants, and live versus padded lanes. Then bring normalization and stream mixing inside the proof. Mutating an input row or K tile should fail, while changing a legal tiling should pass.
+2. **Compose kernels by value and state.** Represent each write as a new buffer version, including untouched slices. Check bounds, initialized reads and unique writes across branches, runtime loops, multiple outputs and aliases. Prove that cache and convolution reads retrieve the correct history at initialization, wraparound and each loop pass. Slot arithmetic alone cannot show what a slot contains.
+3. **Model the nonlinear and discrete operations.** Give normalization, online attention with its sink, top-8 routing, expert gathers and gated BFP4/8 projections meaningful semantics. Check expert IDs and weights together. For token selection specify ties and exclude padded vocabulary entries. Test ties across cores and an all-negative set of live logits.
+4. **Check numerical obligations where they matter.** Compare against the declared decoded weights. Track actual casts, lane alignment, reduction order, SFPU approximations and finite ranges. If every score has absolute error at most ε, a gap greater than 2ε between the eighth and ninth scores preserves the selected set. Smaller gaps need more evidence or an explicit ambiguity policy. Apply the same reasoning to the two highest logits.
+5. **Prove repeated steps by induction.** Start from reset and show each step preserves the state relation. For training, specify backward computation, optimizer state and randomness separately. Keep compiler, firmware and hardware assumptions explicit.
+
+To keep proofs small, normalize views into index maps and reductions into a shared expression language. Reuse proved rules for maps, reductions and state updates across different fusions. A candidate can supply a partition into regions and the proposed rewrites. Lean must check each rewrite and coverage of every observable output and state update.
