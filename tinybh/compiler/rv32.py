@@ -339,7 +339,7 @@ class RV32Renderer(ISARenderer):
                put_rodata:Callable[[bytes], int]|None=None, special:dict[str, int]|None=None, kernargs:dict[int, int]|None=None,
                name:str="RV32", show:Callable[[str, list[UOp]], None]=lambda *_: None) -> bytes:
     """Lower an ordered per-RISC statement stream (RV32 scalar ops + InlineWords + control flow) to RV32IM machine code."""
-    from tinybh.runtime.schedule import line_rewrite
+    from tinybh.ir.match import line_rewrite
     from tinybh.compiler.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
     self.gp_base, self.tp_base = gp_base, tp_base
     flat = self._flatten_ordered(stream, {"special": special or {}, "kernargs": kernargs or {}, "name":f"{name} instruction selection"})

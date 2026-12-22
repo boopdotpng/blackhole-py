@@ -376,7 +376,7 @@ def kernel(name:str, fxn:Callable[..., UOp], cores:Cores=None, estimates:Estimat
     for u in body.toposort():
       if u.op is Ops.SPECIAL and u.arg == "core_id" and u.src[0].vmax < most:
         raise ValueError(f"{name} runs on {most} cores, but has a core_id({u.src[0].vmax}): it would be taken for less than it is")
-    return UOp.sink(body, UOp.special(c, "cores"), arg=KernelInfo(name=name, opts_to_apply=(), estimates=estimates, lines=tuple(lines)))
+    return UOp.sink(body, UOp.special(c, "cores"), arg=KernelInfo(name=name, estimates=estimates, lines=tuple(lines)))
   return build
 
 def kernel_5risc(name:str, fxn:Callable[..., dict[int, Any]], cores:Cores=None, ctrl:int=0, flags:int=0,
@@ -393,7 +393,7 @@ def kernel_5risc(name:str, fxn:Callable[..., dict[int, Any]], cores:Cores=None, 
       else: body, replay = entry, 0
       roles.append(UOp(Ops.LINEAR, src=tuple(body), arg=Role(t, replay)))
     return UOp.sink(*roles, UOp.special(c, "cores"), UOp.native(L2(ctrl, flags)), *params,
-                    arg=KernelInfo(name=name, opts_to_apply=(), estimates=estimates))
+                    arg=KernelInfo(name=name, estimates=estimates))
   return build
 
 def load_uir(source:str|pathlib.Path, **params:int|float) -> UOp:

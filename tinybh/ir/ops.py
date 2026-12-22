@@ -1,15 +1,18 @@
 from __future__ import annotations
 from typing import Any, Callable, cast, TYPE_CHECKING, Type, Sequence, Iterable, Final, Iterator
-import sys, time, functools, itertools, math, operator, hashlib, os, types, pickle, pathlib, inspect, weakref, collections, struct, contextlib
-from dataclasses import dataclass, field, replace
+import functools, hashlib, itertools, math, operator, struct, weakref, collections
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from tinybh.ir import Ops, GroupOp
+from tinybh.ir.match import (BottomUpGate, KernelTrace, PatternMatcher, REWRITE_STACK_LIMIT, RewriteContext, RewriteTrace,
+                             TRACK_MATCH_STATS, TrackedGraphRewrite, TrackedPatternMatcher, UPat, graph_rewrite,
+                             trace_kernel, traced_kernels, tracing, ucount, uop_fields)
 from tinybh.dtype import ConstType, dtypes, DType, DTypeLike, truncate, least_upper_dtype, least_upper_float, Invalid, AddrSpace, strong_dtype
 from tinybh.dtype import PyConst, InvalidType, bitcast
-from tinybh.helpers import ContextVar, all_int, prod, getenv, all_same, Context, partition, temp, unwrap, T, argfix, flatten
-from tinybh.helpers import dedup, cdiv, cmod, floordiv, floormod, to_function_name, get_stacktrace
-from tinybh.helpers import VIZ, SPEC, get_shape, fully_flatten
-from tinybh.helpers import colored, ansilen, printable, strides_for_shape, canonicalize_device
+from tinybh.helpers import all_int, prod, all_same, Context, partition, unwrap, T, argfix, flatten
+from tinybh.helpers import dedup, cdiv, cmod, floordiv, floormod, to_function_name
+from tinybh.helpers import SPEC, get_shape, fully_flatten
+from tinybh.helpers import colored, ansilen, strides_for_shape, canonicalize_device
 if TYPE_CHECKING:
   from tinybh.runtime.device import Buffer, MultiBuffer
   from tinybh.compiler.base import Estimates
@@ -18,11 +21,8 @@ if TYPE_CHECKING:
 class AxisType(Enum):
   def __repr__(self): return str(self)
   def __lt__(self, other:AxisType): return self.value < other.value
-  # Nesting order: RANGE args sort by axis type, then axis id.
-  # LOOP iterations run in order. WEAK ones may run in parallel or be upcast
-  DEVICE = auto(); GLOBAL = auto(); LOCAL = auto(); WARP = auto(); WEAK = auto(); LOOP = auto() # noqa: E702
-  UPCAST = auto(); PLACEHOLDER = auto() # noqa: E702
-  # not a loop: what it holds runs once if its bound, a condition cast to an int, isn't 0
+  DEVICE = auto(); LOOP = auto(); PLACEHOLDER = auto() # noqa: E702
+  # not a loop: what it holds runs once if its bound (a condition cast to int) isn't 0
   IF = auto()
 
 @dataclass(frozen=True, order=True)
@@ -59,12 +59,8 @@ class ParamArg:
 class StageOpts:
   device: str|tuple[str, ...]|None
   addrspace: AddrSpace = AddrSpace.GLOBAL
-  removable: bool = False
 
-axis_letters = {AxisType.DEVICE: "d", AxisType.GLOBAL: "g", AxisType.LOCAL: "l", AxisType.WARP: "w", AxisType.WEAK: "L",
-                AxisType.LOOP: "L", AxisType.UPCAST: "u"}
-axis_colors = {AxisType.DEVICE: "green", AxisType.GLOBAL: "blue", AxisType.LOCAL: "cyan", AxisType.WARP: "CYAN",
-               AxisType.WEAK: "red", AxisType.LOOP: "red", AxisType.UPCAST: "yellow"}
+axis_colors = {AxisType.DEVICE: "green", AxisType.LOOP: "red", AxisType.PLACEHOLDER: "yellow", AxisType.IF: "cyan"}
 
 range_start = {Ops.STAGE: 1, Ops.REDUCE: 1, Ops.END: 1, Ops.LINEAR: 0}
 
@@ -142,8 +138,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
   if op in GroupOp.PromoteDType: return promo_dtype(src)
   match op:
     case Ops.STORE | Ops.LINEAR | Ops.SINK | Ops.PROGRAM | Ops.SOURCE | \
-         Ops.BACKEDGE | Ops.BARRIER | Ops.IF | Ops.ENDIF | Ops.NOOP | \
-         Ops.REWRITE_ERROR | Ops.PYLITERAL:
+         Ops.BACKEDGE | Ops.BARRIER | Ops.NOOP | Ops.REWRITE_ERROR:
       # always void
       return dtypes.void
     case Ops.CALL:
@@ -169,7 +164,7 @@ def dtype_from_uop(op:Ops, src:tuple[UOp,...], arg:Any) -> DType:
       if not all(dtypes.is_int(x.dtype) or x.base.is_invalid for x in src):
         raise RuntimeError(f"shift operands must be int, got {[x.dtype for x in src]}")
       return src[0].dtype
-    case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
+    case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM:
       assert isinstance(arg, ParamArg), f"{op} must have ParamArg"
       return arg.dtype
     case Ops.BINARY:
@@ -333,7 +328,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
     match self.op:
       # late ops don't have shape
-      case Ops.IF | Ops.BARRIER | Ops.SINK | Ops.REWRITE_ERROR | Ops.ENDIF | Ops.BACKEDGE | \
+      case Ops.BARRIER | Ops.SINK | Ops.REWRITE_ERROR | Ops.BACKEDGE | \
            Ops.LINEAR | Ops.PROGRAM | Ops.SOURCE | Ops.NOOP:
         return None
 
@@ -350,11 +345,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
       case Ops.RANGE | Ops.SPECIAL: return ()
       case Ops.BINARY: return (len(self.arg),)
-      case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM | Ops.REFPARAM:
+      case Ops.BUFFER | Ops.ALLOC | Ops.EXTERN | Ops.PARAM:
         assert len(self.src[0].as_shape) <= 1
-
         return self.src[0].as_shape
-      case Ops.PYLITERAL: return None
       case Ops.STAGE:
         # STAGE adds its range extents to the front, opposite of INDEX
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
@@ -522,12 +515,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @property
   def has_unbound_outputs(self) -> bool:
     """does this call still have unresolved outputs: ALLOCs among its inputs (minted by call_with_outputs,
-    resolved when the call is inlined or the outputs are materialized). a lifecycle query, not a call type"""
+    resolved when the call is inlined or the outputs are materialized)."""
     return self.op is Ops.CALL and any((b:=x.unsharded_base).op is Ops.ALLOC and not b.arg.bind_on_realize for x in self.src[1:])
-  @property
-  def unbound_outputs(self) -> tuple[UOp, ...]:
-    """the unresolved outputs of this call: an AFTER on each ALLOC input, usable like a normal buffer"""
-    return tuple(x.after(self) for x in self.src[1:] if (b:=x.unsharded_base).op is Ops.ALLOC and not b.arg.bind_on_realize)
   def index(self, *srcs:UOp|int|None, **kwargs):
     new_srcs: list[UOp] = [UOp.const(x) if isinstance(x, int) else x for x in srcs if x is not None]
     if len(new_srcs) == 1 and new_srcs[0].op is Ops.CONST and self.op is Ops.STACK: return self.src[new_srcs[0].val]
@@ -554,9 +543,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def const_like(self, b:ConstLike, dtype:DType|None=None):
     ret = UOp.const(b, dtype or self.dtype)
     return ret._mop(Ops.EXPAND, arg=self._shape) if self._shape and ret._shape != self._shape else ret
-  def vconst_like(self, b:ConstLike):
-    # for use after movement ops have been removed
-    return UOp.const(b, self.dtype).broadcast(self.max_numel())
   def broadcast(self, count:int):
     if count == 1: return self
     return UOp(Ops.STACK, src=(self,)*count)
@@ -571,15 +557,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def after(self, *src:UOp): return UOp(Ops.AFTER, src=(self,)+src) if len(src) else self
   @property
   def without_after(self) -> UOp: return self.src[0].without_after if self.op is Ops.AFTER else self
-  def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
     native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
     return native.call(*src)
-  def contract(self, *rngs:UOp):
-    assert all(x.axis_type == AxisType.UPCAST for x in rngs), "all contract ranges must be upcast"
-    return UOp.stack(*[self.substitute(dict(zip(rngs, [r.const_like(i) for r,i in zip(rngs, idx)])))
-                           for idx in itertools.product(*[range(int(r.vmax)+1) for r in rngs])])
   def alu(self, op, *src:UOp, **kwargs): return UOp(op, src=(self, *src), **kwargs)
   @staticmethod
   def const(b:ConstLike, dtype:DType|None=None):
@@ -841,7 +822,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def addrspace(self) -> AddrSpace|None:
     # anything that has dtype void has no memory backing, it lives in the ALU
     if self.dtype is dtypes.void: return AddrSpace.ALU
-    if self.op in {Ops.PARAM, Ops.REFPARAM, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN}: return self.arg.addrspace
+    if self.op in {Ops.PARAM, Ops.BUFFER, Ops.ALLOC, Ops.EXTERN}: return self.arg.addrspace
     if self.op in {Ops.SPECIAL, Ops.RANGE, Ops.CONST}: return AddrSpace.ALU
     if self.op is Ops.BINARY: return AddrSpace.GLOBAL
     if self.op is Ops.LOAD: return AddrSpace.ALU # LOAD brings things into the ALU
@@ -1142,7 +1123,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
                            addrspace=addrspace, device=device, bind_on_realize=bind_on_realize, name=name))
     return ret.reshape(()) if not shape else ret.view_as(shape, axis)
   def as_extern(self, slot:int) -> UOp: return self.replace(op=Ops.EXTERN, arg=replace(self.arg, slot=slot, buffer=None, name=None, val=None))
-  def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL): return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace)
 
   @staticmethod
   def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None):
@@ -1197,15 +1177,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       src = UOp.param(-1, dtype or dtypes.void, shape or ())
     return UOp(Ops.NATIVE, src=(src,) if src is not None else (), arg=NativeInfo(code, fmt))
 
-  def call(self, *srcs:UOp, grad_fxn:Callable|None=None,
-           precompile:bool=False, precompile_backward:bool=False, inline:bool=False) -> UOp:
+  def call(self, *srcs:UOp, grad_fxn:Callable|None=None, precompile:bool=False, inline:bool=False) -> UOp:
     """call a body with the given args: a plain CallInfo CALL. all inputs must be ready (buffers/params), this never
     creates ALLOCs: use call_with_outputs for calls that produce values"""
     assert self.op in OPAQUE_CALL_BODIES, f"cannot call a {self.op} body, use call_with_outputs for value-producing bodies"
     # calls are launched per device, so an open DEVICE range is allowed to cross the call boundary
     assert all(r.axis_type is AxisType.DEVICE for r in self.ranges), \
       f"ranges {self.ranges} are leaking out of the call in {self.render_uir()}"
-    return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, precompile_backward, inline))
+    return UOp(Ops.CALL, src=(self,)+srcs, arg=CallInfo(grad_fxn, precompile, inline))
   def lift_args(self, free:list[UOp]) -> UOp:
     """the CALL's body reads these from the enclosing scope: each becomes a PARAM at a new slot and its value an arg after the others.
     the value of a DEVICE range is the device number, bound per device at launch"""
@@ -1216,27 +1195,16 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def call_with_outputs(values:tuple[UOp, ...], *srcs:UOp, grad_fxn:Callable|None=None,
-                        precompile:bool=False, precompile_backward:bool=False,
-                        output_pos:tuple[int, ...]|None=None) -> tuple[UOp, ...]:
-    """call a body producing the given values, returning the outputs. the body stores into output PARAMs, and the
-    outputs are ALLOCs passed as extra inputs to the call (you AFTER on them like normal buffers).
-    the buffers are bound to the output PARAMs positionally wherever the call is resolved, just like the args.
-    output_pos gives the position of each output in the arg list (default: a block after the inputs), the inputs take
-    the remaining positions in order; when it's given, input params must already be slotted at their final positions.
-    output_pos must be strictly ascending: the body's stores and the call args pair positionally by values order"""
-    # the device defaults to the first device in the values or args, like srcs-based device resolution
+                        precompile:bool=False, output_pos:tuple[int, ...]|None=None) -> tuple[UOp, ...]:
     default_dev = next((x.device for x in itertools.chain(values, srcs) if x.device is not None), None)
     pos = tuple(range(len(srcs), len(srcs)+len(values))) if output_pos is None else output_pos
     assert len(pos) == len(values) and len(set(pos)) == len(pos), "output_pos must be one distinct position per output"
     assert all(a < b for a, b in zip(pos, pos[1:])), f"output_pos {output_pos} must be strictly ascending"
     assert all(0 <= p < len(srcs)+len(values) for p in pos), f"output_pos {output_pos} must be within the arg list"
-    # the inputs take the slots not in pos, in order: symbolic output shapes resolve against the final argument slots
     it = iter(srcs)
     param_map: list[UOp|None] = [None if i in pos else next(it) for i in range(len(srcs) + len(values))]
-    # nothing has a device, so the call can't run on its own: it's inlined where its values are used
-    if default_dev is None: precompile = precompile_backward = False
+    if default_dev is None: precompile = False
     def mint(o:UOp, p:int) -> tuple[UOp, UOp]:
-      # Declare output storage in the callee's shape, then bind its shape in the caller's scope.
       dev = o.device if o.device is not None else default_dev
       axis = o.axis if isinstance(o.device, tuple) else None
       buf = UOp.alloc(o.shard_shape, o.dtype, device=dev, axis=axis)
@@ -1247,10 +1215,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])
     out = iter(rets)
     args = [next(out) if x is None else x.contiguous() if precompile else x for x in param_map]
-    call = body.call(*args, grad_fxn=grad_fxn, precompile=precompile, precompile_backward=precompile_backward)
+    call = body.call(*args, grad_fxn=grad_fxn, precompile=precompile)
     return tuple(r.after(call) for r in rets)
 
-  # one-line convenience for the single-output case: self is the value
   def call_with_output(self, *srcs:UOp, **kwargs) -> UOp: return UOp.call_with_outputs((self,), *srcs, **kwargs)[0]
   def custom_kernel(*srcs:UOp, fxn:Callable, grad_fxn:Callable|None=None) -> list[UOp]:
     placeholders = [s.replace(arg=replace(s.arg, slot=i, val=None)) if s.is_variable else UOp.placeholder_like(s, slot=i)
@@ -1259,41 +1226,22 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return [s.after(kernel) for s in srcs]
 
   @functools.cached_property
-  def kernel_params(self) -> tuple[UOp, ...]:
-    return self.arg.params
+  def kernel_params(self) -> tuple[UOp, ...]: return self.arg.params
 
   def scalar_arg(self, p:UOp) -> UOp:
-    # a scalar param is the call's arg at its slot, a bound Variable passes its value
     if p.arg.slot+1 >= len(self.src): raise RuntimeError(f"scalar param {p.expr} at slot {p.arg.slot} has no arg, the call passes {len(self.src)-1}")
     return UOp.const(a.arg.val, p.dtype) if (a:=self.src[1+p.arg.slot]).is_bound_var else a
 
   def bind_symbols(self, x):
-    # the scalar params in x (launch sizes, estimates) become this call's args
     if not isinstance(x, UOp): return x
     return x.substitute({p:self.scalar_arg(p).ccast(p.dtype) for p in x.variables() if p.op is Ops.PARAM and p.arg.slot >= 0}, walk=True).ssimplify()
 
   @property
   def src_without_body(self) -> tuple[UOp, ...]: return self.src[1:] if self.op is Ops.CALL else self.src
 
-def uopfunc(fn:Callable[..., UOp]) -> Callable[..., UOp]: # sugar for body.call(*args): uop args become params
-  def param(i:int, n:str, a:UOp) -> UOp:
-    if a.addrspace in (None, AddrSpace.ALU): return UOp.param(i, a.commit_dtype(dtypes.int), name=n, addrspace=AddrSpace.ALU)
-    return UOp.param(i, a.dtype, 1 if a.op is Ops.INDEX else a.max_numel(), a.device, name=n, addrspace=a.addrspace)
-  def outlined(*args, name:str|None=None, **kwargs) -> UOp:
-    bound = inspect.signature(fn).bind(*args, **kwargs).arguments
-    ins = {n: a for n, a in bound.items() if isinstance(a, UOp)}
-    f = graph_rewrite(fn(**(bound|{n: param(i, n, a) for i, (n, a) in enumerate(ins.items())})), pm_renumber_slots,
-                      init_ctx=itertools.count, walk=True)
-    assert f.op is Ops.SINK, f"expected a sink, got {f.op}"
-    if f.arg is None: f = f.replace(arg=KernelInfo(name or fn.__name__))
-    with Context(TRACK_MATCH_STATS=0): return f.call(*ins.values())
-  return functools.wraps(fn)(outlined)
-
 @dataclass(frozen=True)
 class KernelInfo:
-  name: str = "test"            # name of the kernel
-  applied_opts: tuple = tuple()
-  opts_to_apply: tuple|None = None
+  name: str = "test"
   estimates: Estimates|None = None
   lines: tuple[str, ...] = ()   # where each STORE was written, in their order, for error messages
   @property
@@ -1335,15 +1283,11 @@ class NativeInfo:
 class CallInfo:
   grad_fxn: Callable|None = None
   precompile: bool = False
-  precompile_backward: bool = False
   inline: bool = False
-  # grad_fxn can't be pickled
-  def __reduce__(self): return (CallInfo, (None, self.precompile, self.precompile_backward, self.inline))
-  def __repr__(self):
-    return f"CallInfo({_fxn_key(self.grad_fxn)}, {self.precompile}, {self.precompile_backward}, {self.inline})"
+  def __reduce__(self): return (CallInfo, (None, self.precompile, self.inline))
+  def __repr__(self): return f"CallInfo({_fxn_key(self.grad_fxn)}, {self.precompile}, {self.inline})"
 
 def _fxn_key(f:Callable|None) -> str|None:
-  # stable across processes for module level functions (and partials of them) so a grad_fxn doesn't break the disk cache keys
   if f is None: return None
   if isinstance(f, functools.partial): return f"{_fxn_key(f.func)}{f.args!r}{sorted(f.keywords.items())!r}"
   if "<" not in (qn:=getattr(f, "__qualname__", "<")): return f"{f.__module__}.{qn}"
@@ -1355,16 +1299,10 @@ def safe_exp2(x):
   try: return 2 ** x
   except OverflowError: return math.inf
 
-def safe_pow(x, y):
-  if isinstance(x, int) and isinstance(y, int) and y < 0: return x**(y%2) if abs(x) == 1 else 0
-  try: return math.nan if isinstance(p:=pow(x, y), complex) else p
-  except ZeroDivisionError: return math.inf
-  except ValueError: return math.inf if x > 0 else -math.inf
-
-python_alu: dict[Ops, Callable]  = {
+python_alu: dict[Ops, Callable] = {
   Ops.LOG2: lambda x: math.log2(x) if x > 0 else -math.inf if x == 0 else math.nan, Ops.EXP2: safe_exp2,
   Ops.SQRT: lambda x: math.sqrt(x) if x >= 0 else math.nan, Ops.RECIP: lambda x: 1/x if x != 0 else math.copysign(math.inf, x),
-  Ops.SIN: lambda x: math.sin(x) if not math.isinf(x) else math.nan, Ops.POW: safe_pow,
+  Ops.SIN: lambda x: math.sin(x) if not math.isinf(x) else math.nan,
   Ops.TRUNC: lambda x: math.modf(x)[1] if isinstance(x, float) else x,
   Ops.NEG: operator.neg, Ops.ADD: operator.add, Ops.SUB: operator.sub, Ops.MUL: operator.mul, Ops.CMPNE: operator.ne, Ops.CMPLT: operator.lt,
   Ops.XOR: operator.xor, Ops.OR: operator.or_, Ops.AND: operator.and_, Ops.SHR: operator.rshift, Ops.SHL: operator.lshift, Ops.MAX: max,
@@ -1379,455 +1317,21 @@ def exec_alu(op:Ops, dtype:DType, operands):
   alu = python_alu[op](*operands)
   return alu if alu is Invalid or (truncate_fxn:=truncate.get(dtype)) is None else truncate_fxn(alu)
 
-# ***** pattern matcher *****
-
-def get_location() -> tuple[str, int]:
-  frm = sys._getframe(1)
-  # skip over ops.py and anything in mixin
-  while frm.f_back is not None and not frm.f_back.f_code.co_filename.startswith("<frozen"):
-    fn = frm.f_code.co_filename.replace("\\", "/")
-    if not (fn.endswith("/ops.py") or "/mixin/" in fn): break
-    frm = frm.f_back
-  return frm.f_code.co_filename, frm.f_lineno
-
-class UPat(Mixin):
-  __slots__ = ("op", "match_dtype", "arg", "name", "src", "is_any")
-  def __init__(self, op:Ops|tuple[Ops, ...]|set[Ops]|None=None, dtype:DType|tuple[DType, ...]|set[DType]|None=None,
-               src:tuple[UPat, ...]|list[UPat]|UPat|None=None, arg:Any=None,
-               name:str|None=None, allow_any_len:bool=False, custom_early_reject:set[Ops]|None=None, location=None, is_any:bool=False):
-    assert op is None or isinstance(op, (Ops, tuple, set)), f"op must be Ops or tuple of Ops, not {op!r}"
-    self.op: tuple[Ops, ...]|None = (op,) if isinstance(op, Ops) else (tuple(op) if isinstance(op, set) else op)
-    self.match_dtype: tuple[DType, ...]|None = (dtype,) if isinstance(dtype, DType) else (tuple(dtype) if isinstance(dtype, set) else dtype)
-    # a float arg is stored like a CONST's arg (a ConstFloat with nan == nan), so matching nan and compiling the pattern work the same
-    self.arg = dtypes.weakfloat.const(arg) if type(arg) is float else arg
-    self.name, self._in_src, self.custom_early_reject = name, src, custom_early_reject
-    self.src: Any = None
-    self.is_any = is_any
-    assert self.name != "ctx", "UPat can't be named ctx"
-    assert dtype is None or isinstance(dtype, DType) or all(isinstance(x, DType) for x in dtype), f"invalid dtype {dtype}"
-
-    # try all permutations if it's a list
-    if isinstance(src, list): self.src = list(itertools.permutations(src)) if not all_same(src) else [tuple(src)]
-    # only one if it's a tuple
-    elif isinstance(src, tuple): self.src = [src]
-    # repeat if it's a UPat
-    elif isinstance(src, UPat): self.src = [itertools.repeat(src)]
-
-    self.strict_length = not (is_any or allow_any_len or isinstance(src, UPat) or src is None)
-    self.required_len: int = 0 if is_any or isinstance(src, UPat) or src is None else len(src)
-    self.location = location or get_location()
-
-    if custom_early_reject is not None: self.early_reject = custom_early_reject
-    else:
-      upat_match = [src] if isinstance(src, UPat) else ([] if src is None else self.src[0])
-      self.early_reject = {pp.op[0] for pp in upat_match if pp.op is not None and len(pp.op) == 1}
-
-  @property
-  def dtype(self) -> DType: return self.match_dtype[0] if self.match_dtype else dtypes.void
-
-  def __reduce__(self):
-    return UPat, (self.op, self.match_dtype, self._in_src, self.arg, self.name, not self.strict_length, self.custom_early_reject, self.location,
-                  self.is_any)
-  def named(self, name:str):
-    return UPat(self.op, self.match_dtype, self._in_src, self.arg, name, not self.strict_length, self.custom_early_reject, is_any=self.is_any)
-
-  @staticmethod
-  def any(*src): return UPat(src=src, is_any=True)
-  def or_casted(self, name:str|None=None): return UPat.any(self if name is None else self.named(name), UPat(Ops.CAST, name=name, src=(self,)))
-  def or_bitcasted(self, name:str|None=None): return UPat.any(self if name is None else self.named(name), UPat(Ops.BITCAST, name=name, src=(self,)))
-  def or_after(self, name:str|None=None):
-    return UPat.any(self if name is None else self.named(name), UPat(Ops.AFTER, name=name, src=(self,), allow_any_len=True))
-  @staticmethod
-  @functools.cache
-  def var(name:str|None=None, dtype:DType|tuple[DType, ...]|None=None): return UPat(dtype=dtype, name=name)
-  @staticmethod
-  @functools.cache
-  def cvar(name:str|None=None, dtype:DType|tuple[DType, ...]|None=None, arg=None): return UPat(Ops.CONST, dtype, name=name, arg=arg)
-  @staticmethod
-  def const(b:ConstType, dtype:DType|tuple[DType, ...]|None=None): return UPat(Ops.CONST, dtype=dtype, arg=b)
-  @staticmethod
-  def native(code:Any, **kwargs): return UPat(Ops.NATIVE, arg=NativeInfo(code), **kwargs)
-
-  # lil helper
-  def f(self, op, **kwargs): return UPat(op, src=(self,), **kwargs)
-
-  # copied from UOp
-  def sink(*srcs:UPat|None, **kwargs):  # pylint: disable=no-self-argument
-    return UPat(Ops.SINK, src=tuple([x for x in srcs if x is not None]) or None, **kwargs)
-  def index(self, *srcs:UPat|None, **kwargs):
-    return UPat(Ops.INDEX, src=(self,)+tuple(x for x in srcs if x is not None), **kwargs)
-  def cast(self, dtype=None, **kwargs):
-    if dtype is not None and self.match_dtype == (dtype,): return self
-    return UPat(Ops.CAST, dtype, (self,), **kwargs)
-  def bitcast(self, dtype=None): return UPat(Ops.BITCAST, dtype, (self,))
-  def stage(self, *src:UPat, **kwargs): return UPat(Ops.STAGE, src=(self,)+src, **kwargs)
-  def load(self, *src:UPat, **kwargs): return UPat(Ops.LOAD, src=(self,)+src, **kwargs)
-  def store(self, *src:UPat, **kwargs): return UPat(Ops.STORE, src=(self,)+src, **kwargs)
-  def reduce(self, *src:UPat, arg=None, **kwargs):
-    return UPat(Ops.REDUCE, self.match_dtype, src=(self,)+src, arg=(arg, 0) if isinstance(arg, Ops) else arg, **kwargs)
-  def broadcast(self, **kwargs): return UPat(Ops.STACK, self.match_dtype, src=self, **kwargs)
-  def after(self, *src:UPat, **kwargs): return UPat(Ops.AFTER, self.match_dtype, (self,)+src, **kwargs)
-  def call(self, *src:UPat, **kwargs): return UPat(Ops.CALL, src=(self,)+src, **kwargs)
-  def end(self, *src:UPat, **kwargs): return UPat(Ops.END, src=(self,)+src, **kwargs)
-  def backedge(self, loop:UPat, cond:UPat, **kwargs): return UPat(Ops.BACKEDGE, src=(self, loop, cond), **kwargs)
-
-  def _broadcasted(self, y, reverse=False) -> tuple[UPat, UPat]:
-    y = self.ufix(y)
-    return (y, self) if reverse else (self, y)
-  def ufix(self, x): return UPat.cvar(arg=x) if not isinstance(x, UPat) else x
-  def __floordiv__(self, x): return self._binop(Ops.DIV, x, False)
-  def __rfloordiv__(self, x): return self._binop(Ops.DIV, x, True)
-  def mod(self, x, reverse=False): return self._binop(Ops.MOD, x, reverse)
-  def alu(self, op:Ops, *src:UPat):
-    asrc = (self,)+src
-    return UPat(op, dtypes.bool if op in GroupOp.Comparison else asrc[-1].match_dtype, list(asrc) if op in GroupOp.Commutative else asrc)
-
-  def match(self:UPat, uop:UOp, store:dict[str, UOp]) -> list[dict[str, UOp]]:
-    if (self.op is not None and uop.op not in self.op) or \
-       (self.name is not None and store.setdefault(self.name, uop) is not uop) or \
-       (self.match_dtype is not None and uop.dtype not in self.match_dtype) or \
-       (self.arg is not None and self.arg != uop.arg) or \
-       (len(uop.src) < self.required_len) or \
-       (self.strict_length and len(uop.src) != self.required_len): return []
-    if self.is_any: return flatten([x.match(uop, store.copy()) for x in self.src[0]])
-    if self.src is None: return [store]
-    res: list[dict[str, UOp]] = []
-    for vp in self.src:
-      stores, new_stores = [store.copy()], []
-      for uu, vv in zip(uop.src, vp):
-        for s in stores: new_stores.extend(vv.match(uu, s))
-        stores, new_stores = new_stores, []
-      res.extend(stores)
-    return res
-
-def deconstruct_function(fxn:Callable) -> tuple:
-  # globals can be referenced from arbitrarily nested code objects (comprehensions/lambdas, pre PEP 709)
-  def names(co:types.CodeType) -> set: return set(co.co_names).union(*(names(c) for c in co.co_consts if isinstance(c, types.CodeType)))
-  used = names(fxn.__code__)
-  new_globals = {k:v for k,v in fxn.__globals__.items() if k in used}
-  # NOTE: optional round trip through pickle!
-  assert fxn.__closure__ is None, "closures are not supported in pattern matchers"
-  ret = fxn.__code__, new_globals, fxn.__name__, fxn.__defaults__
-  return pickle.loads(pickle.dumps(ret)) if getenv("TEST_PICKLE") else ret
-
-@functools.cache
-def upat_interpret(p:UPat, fxn:Callable) -> Callable:
-  if 'ctx' in inspect.signature(fxn).parameters:
-    def universal_match(uop, ctx):
-      for match in p.match(uop, {}):
-        if (ret:=fxn(ctx=ctx, **match)) is not None: return ret
-      return None
-  else:
-    def universal_match(uop, _):
-      for match in p.match(uop, {}):
-        if (ret:=fxn(**match)) is not None: return ret
-      return None
-  return universal_match
-
-def upat_deferred_compile(p:UPat, fxn:Callable, entry:list) -> Callable:
-  def lazy_compile(uop, ctx):
-    from tinybh.ir.upat import upat_compile
-    entry[1] = upat_compile(p, fxn)
-    return entry[1](uop, ctx)
-  return lazy_compile
-
-class PatternMatcher:
-  def __init__(self, patterns:Sequence[tuple[UPat, Callable|tuple]], compiled=bool(getenv("UPAT_COMPILE", 1))):
-    # if this comes from a pickle, we reconstruct the lambda functions here
-    self.patterns:list[tuple[UPat, Callable]] = [(p,types.FunctionType(*fxn) if isinstance(fxn, tuple) else fxn) for p,fxn in patterns]
-    # NOTE: use of DefaultDict here is very dangerous! all keys will live for the lifetime of the PatternMatcher!
-    self.pdict: dict[Ops, list[list]] = {}
-    # uop is required, arg is optional
-    for p,fxn in self.patterns:
-      assert p.op is not None
-      entry: list = [p, None, p.early_reject]
-      entry[1] = upat_deferred_compile(p, fxn, entry) if compiled else upat_interpret(p, fxn)
-      for uop in p.op: self.pdict.setdefault(uop, []).append(entry)
-
-  def __reduce__(self): return PatternMatcher, ([(x,deconstruct_function(fxn) if fxn.__name__ == "<lambda>" else fxn) for x,fxn in self.patterns],)
-
-  @functools.cache  # pylint: disable=method-cache-max-size-none
-  def __add__(self, more:PatternMatcher) -> PatternMatcher: return PatternMatcher(self.patterns+more.patterns)
-
-  def rewrite(self, uop:UOp, ctx=None):
-    if len(pats:=self.pdict.get(uop.op, [])):
-      if (ler:=uop.__dict__.get('_src_ops')) is None: uop.__dict__['_src_ops'] = ler = {u.op for u in uop.src}
-      for _,match,early_reject in pats:
-        if not early_reject.issubset(ler): continue
-        if (ret:=match(uop, ctx)) is not None and ret is not uop: return ret
-    return None
-
-# *** tracking pattern matcher ***
-
-TRACK_MATCH_STATS = ContextVar("TRACK_MATCH_STATS", 2 if VIZ else 0)
-REWRITE_STACK_LIMIT = ContextVar("REWRITE_STACK_LIMIT", 250000)
-match_stats:dict[UPat, list[int|float]] = dict()
-
-# TRACK_MATCH_STATS>=2 or VIZ=1 saves all matches
-ucount = itertools.count()
-uop_fields:dict[int, tuple] = {}
-
-@dataclass(frozen=True)
-class TrackedGraphRewrite:
-  loc:tuple[str, int]                           # location that called graph_rewrite
-  sink:int                                      # the sink input to graph_rewrite
-  matches:list[tuple[int, int, tuple, float]]   # before/after UOp, UPat location and time
-  name:str                                      # name of the rewrite
-  depth:int                                     # depth if it's a subrewrite
-  bottom_up:bool
-  walk:bool
-  enter_calls:bool
-
-@dataclass
-class KernelTrace:
-  """What VIZ shows of a kernel: every rewrite, from the UOps its author wrote to its machine code"""
-  name:str
-  tb:tuple[tuple, ...]                         # where it was launched
-  rewrites:list[TrackedGraphRewrite] = field(default_factory=list)
-  key:bytes|None = None                        # of its PROGRAM, as in the profile. None if it didn't compile
-  binary:bytes|None = None
-  info:Any = None                              # what the disassembler calls things (lower.py TTStreamsInfo)
-traced_kernels:list[KernelTrace] = []
-tracing:list[KernelTrace] = []                 # the kernel being compiled: the rewrites of all else aren't recorded
-active_rewrites:list[TrackedGraphRewrite] = []
-
-@contextlib.contextmanager
-def trace_kernel(name:str) -> Iterator[KernelTrace]:
-  k = KernelTrace(name, get_stacktrace(sys._getframe(2)) if TRACK_MATCH_STATS >= 2 else ())
-  if TRACK_MATCH_STATS >= 2: traced_kernels.append(k)
-  tracing.append(k)
-  try: yield k
-  finally: tracing.pop()
-
-def _traced_rewrite(func):
-  @functools.wraps(func)
-  def wrapper(sink:UOp, *args, **kwargs):
-    if TRACK_MATCH_STATS < 2 or not tracing: return func(sink, *args, **kwargs)
-    loc = ((frm:=sys._getframe(1)).f_code.co_filename, frm.f_lineno)
-    active_rewrites.append(ctx:=TrackedGraphRewrite(loc, sink.trace_num, [], str(kwargs.get("name") or func.__name__), len(active_rewrites),
-                                                    *(kwargs.get(k, False) for k in ("bottom_up", "walk", "enter_calls"))))
-    tracing[-1].rewrites.append(ctx)
-    try: return func(sink, *args, **kwargs)
-    finally: active_rewrites.pop()
-  return wrapper
-
-class TrackedPatternMatcher(PatternMatcher):
-  def rewrite(self, uop:UOp, ctx=None):
-    if len(pats:=self.pdict.get(uop.op, [])):
-      ret = None
-      ler = {u.op for u in uop.src}
-      for p,match,early_reject in pats:
-        if p not in match_stats: match_stats[p] = [0,0,0.0,0.0]
-        st = time.perf_counter()
-        if not early_reject.issubset(ler):
-          match_stats[p][2] += time.perf_counter()-st
-          continue
-        match_stats[p][1] += 1
-        try: ret = match(uop, ctx)
-        except Exception as e:
-          if TRACK_MATCH_STATS >= 2 and active_rewrites:
-            err_str = f"{type(e).__name__}\n{sys.exc_info()[1]}"
-            active_rewrites[-1].matches.append((uop.trace_num, UOp(Ops.REWRITE_ERROR, src=uop.src, arg=err_str).trace_num, p.location, 0))
-          raise
-        if ret is not None and ret is not uop:
-          match_stats[p][0] += 1
-          match_stats[p][3] += (et:=time.perf_counter()-st)
-          if TRACK_MATCH_STATS >= 3: print(f"{et*1e6:7.2f} us -- ", printable(p.location))
-          if TRACK_MATCH_STATS >= 2 and isinstance(ret, UOp) and active_rewrites:
-            active_rewrites[-1].matches.append((uop.trace_num, ret.trace_num, p.location, et))
-          return ret
-        match_stats[p][2] += time.perf_counter()-st
-    return None
-
-@dataclass(frozen=True)
-class RewriteTrace: kernels:list[KernelTrace]; uop_fields:dict[int, tuple] # noqa: E702
-
-if TRACK_MATCH_STATS or VIZ:
-  PatternMatcher = TrackedPatternMatcher  # type: ignore
-  import atexit
-  @atexit.register
-  def print_match_stats():
-    if TRACK_MATCH_STATS >= 2:
-      with open(temp("tinybh_rewrites.pkl", append_user=True), "wb") as f: pickle.dump(RewriteTrace(traced_kernels, uop_fields), f)
-    if getenv("PRINT_MATCH_STATS", int(TRACK_MATCH_STATS.value and not VIZ)):
-      ret = [0,0,0.0,0.0]
-      for k,v in sorted(list(match_stats.items()), key=lambda x: x[1][2]+x[1][3]):
-        loc_str = f"{k.location[0].split('/')[-1]}:{k.location[1]}"
-        if v[1] != 0: print(f"{v[0]:6d} / {v[1]:7d} -- {v[3]*1000.:9.2f} / {(v[2]+v[3])*1000.:9.2f} ms -- {loc_str:20s}", printable(k.location))
-        ret = [x+y for x,y in zip(ret, v)]
-      print(f"{ret[0]:6d} / {ret[1]:7d} -- {ret[3]*1000.:9.2f} / {(ret[2]+ret[3])*1000.:9.2f} ms -- TOTAL")
-      print(f"{len(match_stats)} rules, {sum(v[0] > 0 for v in match_stats.values())} matched once")
-    # registered before device.py's finalize_profile, so this runs after it: both files are there
-    if VIZ > 0 and sys.stdout.isatty():
-      os.environ.update({k:"0" for k in ("VIZ", "PMC", "TRACK_MATCH_STATS")})
-      os.execv(sys.executable, [sys.executable, (pathlib.Path(__file__).resolve().parent.parent / "viz" / "serve.py").as_posix()])
-    if VIZ: print("saved viz files, view using: python3 -m tinybh.viz.cli")
-
-# *** simple graph rewrite engine ***
-
-# A pure Python sentinel, but *typed* as UOp so it fits all the dict annotations
-SENTINEL: Final[UOp] = cast(UOp, object())
-class BottomUpGate(Exception): pass
-
-class RewriteContext:
-  def __init__(self, pm, bpm, ctx=None, enter_calls=False):
-    self.pm: PatternMatcher|None = pm
-    self.bpm: PatternMatcher|None = bpm
-    self.bpm_cache: dict[UOp, UOp|None] = {}
-    self.ctx = ctx
-    self.replace: dict[UOp, UOp] = {}
-    self.enter_calls = enter_calls
-
-  # bpm can see a node more than once, so it's cached. pm runs at most once per UOp due to the replace dict check in unified_rewrite
-  def cached_bpm_rewrite(self, x:UOp) -> UOp|None:
-    if (ret:=self.bpm_cache.get(x,SENTINEL)) is not SENTINEL: return ret
-    ret = self.bpm_cache[x] = unwrap(self.bpm).rewrite(x, self.ctx)
-    return ret
-
-  def walk_rewrite(self, root:UOp) -> UOp:
-    """MLIR-style Walk Pattern Rewrite Driver: single-pass, no re-traversal into rewritten subtrees."""
-    stack: list[tuple[UOp, bool]] = [(root, False)]
-    while stack:
-      n, processed = stack.pop()
-      if n in self.replace: continue
-      if not processed:
-        # bottom-up: try bpm on original node first, if it rewrites, use result as-is (no traversal into replacement)
-        if self.bpm is not None and (rewritten:=self.cached_bpm_rewrite(n)) is not None:
-          self.replace[n] = rewritten
-          continue
-        # no rewrite, process children then come back to rebuild
-        stack.append((n, True))
-        # CALL bodies are never rewritten separately, rewrites that need them pass enter_calls=True
-        for x in reversed(n.src[1:] if n.op is Ops.CALL and not self.enter_calls else n.src):
-          if x not in self.replace: stack.append((x, False))
-      else:
-        # rebuild node with rewritten srcs
-        skip = int(n.op is Ops.CALL and not self.enter_calls)
-        new_src = n.src[:skip] + tuple(self.replace.get(x, x) for x in n.src[skip:])
-        new_n = UOp(n.op, new_src, n.arg) if new_src != n.src else n
-        # top-down: try pm on rebuilt node, use result as-is (no re-traversal)
-        if self.pm is not None and (rewritten:=self.pm.rewrite(new_n, self.ctx)) is not None: new_n = rewritten
-        self.replace[n] = new_n
-    return self.replace.get(root, root)
-
-  def unified_rewrite(self, root:UOp) -> UOp:
-    stack: collections.deque[tuple[UOp, int, UOp]] = collections.deque([(root, 0, root)])
-    on_stack = {root}  # all UOps either on the stack or in self.replace, i.e. dont have to be placed again
-    waitlist: dict[UOp, list[tuple[UOp, int, UOp]]] = {}  # UOps waiting on a dependency to be in self.replace
-    limit = REWRITE_STACK_LIMIT.value
-    while stack:
-      if len(stack) > limit: raise RuntimeError("infinite loop in graph_rewrite (stack too big)")
-      n, stage, new_n = stack.pop()
-      if n in self.replace: continue  # skip any nodes we have seen
-      if stage == 0:
-        # if bottom up, we rewrite this node early. in both cases, we add its srcs to the stack
-        if self.bpm is not None:
-          # apply rewrite rules until a fixed point is reached. may return `uop` itself if PatternMatcher doesn't match
-          test_n: UOp|None = n
-          seen = set()
-          try:
-            while test_n is not None:
-              if test_n in seen: raise RuntimeError("infinite loop in fixed_point_rewrite")
-              seen.add(test_n)
-              new_n, test_n = test_n, self.cached_bpm_rewrite(test_n)
-          except BottomUpGate:
-            # if the bpm matching raised a gate, we are done with this node and dont continue down the srcs
-            self.replace[n] = unwrap(test_n)
-            if n in waitlist: stack.extend(waitlist.pop(n))
-            continue
-        stack.append((n, 1, new_n))
-        # NOTE: CALLs are handled as a special case: their bodies are not included in the graph_rewrite,
-        # rewrites that need them pass enter_calls=True
-        for x in reversed(new_n.src[1:] if new_n.op is Ops.CALL and not self.enter_calls else new_n.src):
-          if x in on_stack: continue
-          stack.append((x, 0, x))
-          on_stack.add(x)
-      elif stage == 1:
-        skip = int(new_n.op is Ops.CALL and not self.enter_calls)
-        tmp = list(new_n.src[:skip])
-        for x in new_n.src[skip:]:
-          if (rx:=self.replace.get(x, SENTINEL)) is SENTINEL:
-            # source not ready: register in waitlist instead of spinning
-            waitlist.setdefault(x, []).append((n, 1, new_n))
-            break
-          tmp.append(rx)
-        else:
-          # in stage 1, once all srcs are rewritten, rebuild (if changed) or run top-down rewrite
-          if (new_src:=tuple(tmp)) == new_n.src:
-            # if top down, do the rewrite. if no rewrite or bottom up, we are done rewriting this node so we add it to the dict
-            if self.pm is None or (new_src_n:=self.pm.rewrite(new_n, self.ctx)) is None:
-              self.replace[n] = new_n
-              if n in waitlist: stack.extend(waitlist.pop(n))
-              continue
-          else:
-            # if srcs changed from rewrites, construct a new UOp with the new srcs
-            new_src_n = UOp(new_n.op, new_src, new_n.arg)
-          # trigger a rewrite of new_src_n, then after that rewrite is done, link it back to n
-          stack.append((n, 2, new_src_n))
-          stack.append((new_src_n, 0, new_src_n))
-      else:
-        # in stage 2, we link the result of new_n to the result of n
-        if (replaced_new_n:=self.replace.get(new_n, SENTINEL)) is SENTINEL:
-          # not ready: register in waitlist instead of spinning
-          waitlist.setdefault(new_n, []).append((n, 2, new_n))
-        else:
-          # otherwise we are done
-          self.replace[n] = replaced_new_n
-          if n in waitlist: stack.extend(waitlist.pop(n))
-    if root not in self.replace:
-      def label(u:UOp) -> str: return f"{u.op.name}@{id(u):x}"
-      details = [f"  {label(n)} -> {label(new_n)} waits for {label(dep)}"
-                 for dep, waiters in itertools.islice(waitlist.items(), 5) for n, _, new_n in waiters[:1]]
-      raise RuntimeError("graph_rewrite stalled: unresolved rewrite dependencies (possible cycle). "
-                         "A replacement may depend on the node being rewritten.\n" + "\n".join(details))
-    return self.replace[root]
-
-@_traced_rewrite
-def graph_rewrite(sink:UOp, pm:PatternMatcher, ctx=None, bottom_up=False, name=None, bpm=None, walk=False, enter_calls=False,
-                  init_ctx:type|None=None) -> UOp:
-  if init_ctx is not None:
-    assert ctx is None
-    ctx = init_ctx()
-  rewrite_ctx = RewriteContext(pm if not bottom_up else None, pm if bottom_up else bpm, ctx, enter_calls)
-  return rewrite_ctx.walk_rewrite(sink) if walk else rewrite_ctx.unified_rewrite(sink)
-
-
 def sint_to_uop(x:sint, dtype=dtypes.weakint) -> UOp: return UOp.const(x, dtype)
 
 _substitute = PatternMatcher([(UPat(tuple(Ops), name="x"), lambda ctx,x: ctx.get(x,None))])
 pm_resolve_params = PatternMatcher([(UPat(Ops.PARAM, name="p"), lambda ctx,p: ctx[p.arg.slot] if p.arg.slot >= 0 else None)])
-# flatten LINEAR-in-LINEAR: any nested LINEAR child gets inlined into its parent's src
 pm_flatten_linear = PatternMatcher([
   (UPat(Ops.LINEAR, custom_early_reject={Ops.LINEAR}, name="lin"),
    lambda lin: lin.replace(src=tuple(flatten(c.src if c.op is Ops.LINEAR else (c,) for c in lin.src)))),
 ])
-
-def resolve_returned_after(r:UOp, t:UOp) -> UOp|None:
-  """A call output is its target after the matching store, or the stored value if that store writes all of a private target in order."""
-  stores = [st for st in t.src if st.op is Ops.STORE and st.src[0].unsharded_base is r.unsharded_base]
-  if len(stores) != 1: return None
-  dst = stores[0].src[0]
-  while dst.op is Ops.RESHAPE: dst = dst.src[0]  # storage is flat, its shaped views are reshapes of it
-  if dst is r and r.storage_base.op not in {Ops.PARAM, Ops.EXTERN}: return stores[0].src[1].reshape(r.shape)
-  return r.after(stores[0])
-
-# a store's storage keeps the views and drops AFTERs (they only sequence stores)
 pm_drop_after = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a: a.src[0])])
-
-pm_renumber_slots = PatternMatcher([
-  (UPat(Ops.RANGE, name="u"), lambda ctx, u: u.replace(arg=(u.axis_type, next(ctx))+u.axis_id[1:])),
-  (UPat(Ops.BUFFER, name="u"), lambda ctx, u: u.replace(arg=replace(u.arg, slot=next(ctx))) if u.addrspace is AddrSpace.REG else None),
-])
 
 def gate_kernel_sink(x:UOp) -> bool:
   if x.op is Ops.LINEAR: return False
   if x.op is Ops.SINK and isinstance(x.arg, KernelInfo): return False
   return True
 
-
-# *** what was symbolic.py ***
-
 sint = int|UOp
 Variable = UOp
-
 ConstLike = ConstType|Variable|tuple[ConstType, ...]

@@ -284,7 +284,7 @@ def profile_marker(name:str, color="gray") -> None:
 cache_dir: str = getenv("TINYBH_CACHE_DIR", os.path.join(getenv("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tinybh"))
 CACHEDB: str = getenv("CACHEDB", os.path.abspath(os.path.join(cache_dir, "cache.db")))
 
-VERSION = 27
+VERSION = 28
 _db_connection = threading.local()
 def db_connection():
   if (conn:=getattr(_db_connection, "conn", None)) is None:
@@ -308,7 +308,7 @@ def diskcache_get(table:str, key:dict|str|int) -> Any:
     return None  # table doesn't exist
   if (val:=res.fetchone()) is not None:
     try: return pickle.loads(val[0])
-    except (ModuleNotFoundError, AttributeError, pickle.UnpicklingError): return None
+    except (ModuleNotFoundError, AttributeError, TypeError, pickle.UnpicklingError): return None
   return None
 
 def diskcache_put(table:str, key:dict|str|int, val:Any, prepickled=False):

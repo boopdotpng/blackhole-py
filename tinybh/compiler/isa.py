@@ -49,7 +49,8 @@ class ISARenderer(Renderer):
     return linearize_cleanups(lst)
 
   def linearize(self, sink:UOp) -> list[UOp]:
-    from tinybh.runtime.schedule import linearize, line_rewrite
+    from tinybh.compiler.linearizer import linearize
+    from tinybh.ir.match import line_rewrite
     from tinybh.compiler.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
     lst = self.prepare_linear(linearize(sink))
     ctx = self.linear_ctx_type(self, lst)

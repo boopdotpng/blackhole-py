@@ -70,7 +70,6 @@ spec_shared = PatternMatcher([
 
   # PARAM/BUFFER carry a size CONST or an empty STACK for scalars
   (UPat(Ops.PARAM, src=(p_size,), name="x"), lambda x: isinstance(x.arg, ParamArg) and x.addrspace is not AddrSpace.TEMPLATE),
-  (UPat(Ops.REFPARAM, src=(p_size, UPat(dtype=dtypes.uint64)), name="x"), lambda x: isinstance(x.arg, ParamArg)),
   (UPat(Ops.BUFFER, src=(p_size,), name="x"), lambda x: isinstance(x.arg, ParamArg) and x.addrspace in (AddrSpace.REG, AddrSpace.LOCAL)),
 
   (UPat(Ops.BINARY, dtypes.uint8, src=(), name="x"), lambda x: isinstance(x.arg, bytes)),
@@ -88,9 +87,6 @@ spec_shared = PatternMatcher([
   (UPat(Ops.NATIVE, name="x"), lambda x: isinstance(x.arg, NativeInfo) and len(x.src) <= 1),
   # CALL: the body is always an opaque body stating the dtype, the arg is a CallInfo
   (UPat(Ops.CALL, src=(UPat(tuple(OPAQUE_CALL_BODIES)),), allow_any_len=True, name="x"), lambda x: isinstance(x.arg, CallInfo)),
-
-  # pattern compiler IR ops (not in tensor/program graphs, but spec-compliant)
-  (UPat(Ops.PYLITERAL), lambda: True),
 
   # BARRIER (on any length)
   (UPat(Ops.BARRIER, dtypes.void), lambda: True),
@@ -173,77 +169,14 @@ spec_tensor = PatternMatcher([
   (UPat(Ops.PROGRAM, dtypes.void, src=(UPat(Ops.SINK), UPat(Ops.LINEAR), UPat(Ops.SOURCE), UPat(Ops.BINARY))), lambda: True),
 ])+spec_shared
 
-# these ops can exist in programs but not the tensor spec. example: LOAD
-spec_program = PatternMatcher([
-  # a bool is x != 0 and bool storage can hold any byte, so a program holds bool storage as uint8: nothing in memory is a bool
-  (UPat(GroupOp.All, dtypes.bool, name="x"), lambda x: False if x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL, AddrSpace.REG) else None),
-  # a bare CONST only appears under its width CAST or as a PARAM/BUFFER/ALLOC size
-  (UPat(GroupOp.All-GroupOp.Defines, name="x"), lambda x: False if x.op is not Ops.CAST and any(s.op is Ops.CONST for s in x.src) else None),
-  (UPat(GroupOp.All-{Ops.CONST}, dtypes.weaks), lambda: False),
-
-  # allow special SHRINK of a buffer or its bitcast
-  (UPat(Ops.SHRINK, src=(UPat(GroupOp.Defines|{Ops.AFTER}).or_bitcasted(), UPat(), UPat.cvar().or_casted())), lambda: True),
-
-  # movement ops are not allowed in programs
-  (UPat(GroupOp.Movement), lambda: False),
-
-  # Invalid is not allowed in program
-  (UPat(Ops.CONST, arg=Invalid), lambda: False),
-
-  # if has a <gate, index_for_dedup>
-  (UPat(Ops.IF, dtype=dtypes.void, src=(UPat(dtype=dtypes.bool), UPat((Ops.CAST, Ops.INDEX, Ops.SHRINK)))), lambda: True),
-  (UPat(Ops.ENDIF, dtype=dtypes.void, src=(UPat(Ops.IF),)), lambda: True),
-
-  # SPECIAL is int32 after index lowering
-  (UPat(Ops.SPECIAL, src=(UPat(dtype=dtypes.int32),), name="s"), lambda s: isinstance(s.arg, str)),
-])+spec_shared
-
-# these are intermediate ops. everything should be deleted from here
+# Full spec used by SPEC>=2 on UOp construction (permits intermediate IR ops).
 spec_full = PatternMatcher([
   (UPat(Ops.REWRITE_ERROR, dtypes.void, name="x"), lambda x: isinstance(x.arg, str)),
-
-  # codegen may end ranges after gpudims has replaced RANGE with SPECIAL.
   (UPat(Ops.END, src=(UPat(dtype=dtypes.void), UPat()), allow_any_len=True, name="x"),
    lambda x: x.arg is None and all(dtypes.is_int(u.dtype) for u in x.src[1:])),
-
-  # allow any AFTER
   (UPat(Ops.AFTER, src=(UPat(),), allow_any_len=True), lambda: True),
-
-  # all loads/stores
   (UPat((Ops.LOAD, Ops.STORE)), lambda: True),
-
-  # gradient markers exist only before export, pm_export removes them
   (UPat(Ops.DETACH, src=(UPat(),), arg=None), lambda: True),
-])+spec_tensor+spec_program
-
-# ***** kernel graph spec *****
-
-spec_kernel_graph = PatternMatcher([
-  # sink
-  (UPat(Ops.SINK, dtypes.void), lambda: True),
-  # const + stack to make vconsts and shape args. a 0-size/bound reduce keeps its const casted
-  (UPat(Ops.CONST, src=()), lambda: True),
-  (UPat(Ops.CAST, src=(UPat(Ops.CONST, src=()),)), lambda: True),
-  (UPat(Ops.STACK, name="s"), lambda s: all(x.op in (Ops.CONST, Ops.PARAM, Ops.EXTERN) for x in s.src) or None),
-  # linear for more kernels (TODO: we should enter non sink calls)
-  #(UPat(Ops.LINEAR), lambda: True),
-  # PARAM is caller-provided storage (or a Variable in the ALU addrspace), EXTERN is storage from outside, ALLOC is call-local storage
-  (UPat(Ops.PARAM, src=(p_size,), name="x"), lambda x: isinstance(x.arg, ParamArg) and x.addrspace is not AddrSpace.TEMPLATE),
-  (UPat(Ops.EXTERN, src=(p_size,), allow_any_len=True, name="x"), lambda x: isinstance(x.arg, ParamArg)),
-  (UPat(Ops.BUFFER, src=(p_size,), allow_any_len=True, name="x"), lambda x:
-   isinstance(x.arg, ParamArg) and valid_device_range(x.arg.device, x.src[1:]) and
-   (x.arg.buffer is not None if x.addrspace is AddrSpace.GLOBAL else x.addrspace in (AddrSpace.LOCAL, AddrSpace.REG))),
-  (UPat(Ops.ALLOC, src=(p_size,), allow_any_len=True, name="x"), lambda x:
-   isinstance(x.arg, ParamArg) and x.addrspace in (AddrSpace.GLOBAL, AddrSpace.LOCAL) and x.arg.buffer is None and valid_device_range(x.arg.device, x.src[1:])),
-  (UPat(Ops.BITCAST), lambda: True),
-  # mstack/mselect
-  (UPat(Ops.MSTACK, name="x"), lambda x: all(isinstance(s.device, str) for s in x.src) or (all_same(x.src) and x.src[0].device is None)),
-  (UPat(Ops.MSELECT, name="x"), lambda x: isinstance(x.src[0].device, tuple) and x.arg < len(x.src[0].device)),
-  # open DEVICE ranges are bound per device at launch (e.g. the range on a multi-device BUFFER/ALLOC)
-  (UPat(Ops.RANGE, name="r"), lambda r: r.axis_type is AxisType.DEVICE),
-  # all calls are on opaque bodies
-  (UPat(Ops.CALL, src=(UPat(tuple(OPAQUE_CALL_BODIES)),), allow_any_len=True), lambda: True),
-  # after on PARAM or AFTER
-  (UPat(Ops.AFTER, src=(UPat(GroupOp.Movement|GroupOp.Defines|{Ops.AFTER, Ops.MSTACK, Ops.MSELECT, Ops.BITCAST}),), allow_any_len=True),
-   lambda: True),
-])
+  (UPat(Ops.SHRINK, src=(UPat(GroupOp.Defines|{Ops.AFTER}).or_bitcasted(), UPat(), UPat.cvar().or_casted())), lambda: True),
+  (UPat(Ops.SPECIAL, src=(UPat(dtype=dtypes.int32),), name="s"), lambda s: isinstance(s.arg, str)),
+])+spec_tensor

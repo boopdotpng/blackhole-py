@@ -1,5 +1,5 @@
 from collections import deque
-from tinybh.helpers import DEFAULT_FLOAT, DEFAULT_INT, SPEC, DEBUG, VIZ, PMC, Context, panic, partition
+from tinybh.helpers import DEFAULT_FLOAT, DEFAULT_INT, SPEC, DEBUG, VIZ, PMC, Context, partition
 from tinybh.ir.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, trace_kernel, ProgramInfo, GroupOp, gate_kernel_sink, pm_drop_after
 from tinybh.ir.spec import type_verify, spec_tensor
 from tinybh.ir.movement import mop_cleanup
@@ -7,35 +7,6 @@ from tinybh.compiler import TTRenderer
 from tinybh.compiler.linearizer import linearize  # noqa: F401
 from tinybh.runtime.multi import multi_pm
 from tinybh.runtime.memory import memory_plan_rewrite
-from tinybh.dtype import dtypes
-
-# inject IF/ENDIF. only needed if device doesn't support gated stores
-pm_linearize_cleanups = PatternMatcher([
-  # if statements are not allowed in the graph
-  (UPat((Ops.IF, Ops.ENDIF)), lambda: panic(RuntimeError, "if not allowed in graph")),
-  # gated STORE becomes IF-STORE-ENDIF. this is the only use of IF-ENDIF
-  (UPat(Ops.STORE, name="u", src=(UPat((Ops.INDEX, Ops.SHRINK)).or_casted(), UPat(), UPat(name="gate", dtype=dtypes.bool))),
-   lambda u, gate: ((st:=u.replace(src=u.src[0:2])), [mif:=UOp(Ops.IF, src=(gate, u.src[0])), st, UOp(Ops.ENDIF, src=(mif,))])),
-])
-
-# requires lst be toposorted. like graph rewrite, but for lines
-def line_rewrite(lst:list[UOp], pm:PatternMatcher, ctx=None) -> list[UOp]:
-  newlst = []
-  replaced: dict[UOp, UOp] = {}
-  for u in lst:
-    nu = u
-    if replaced and (src:=tuple(replaced.get(x, x) for x in u.src)) != u.src: nu = UOp(u.op, src, u.arg)
-    if (ret:=pm.rewrite(nu, ctx)) is not None:
-      nu, emitted = ret
-      newlst.extend(emitted)
-    else: newlst.append(nu)
-    if nu is not u: replaced[u] = nu
-    elif u in replaced: del replaced[u]
-  return newlst
-
-def linearize_cleanups(lst:list[UOp]) -> list[UOp]:
-  return line_rewrite(lst, pm_linearize_cleanups)
-
 
 program_info:dict[bytes, object] = {}
 

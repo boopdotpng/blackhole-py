@@ -26,7 +26,7 @@ from tinybh.helpers import colored, ansistrip
 # ***** render *****
 
 uops_colors = {Ops.LOAD: "#ffc0c0", Ops.STORE: "#87CEEB", Ops.CONST: "#e0e0e0", Ops.REDUCE: "#FF5B5B",
-               Ops.RANGE: "#c8a0e0", Ops.BARRIER: "#ff8080", Ops.IF: "#c8b0c0", Ops.SPECIAL: "#c0c0ff",
+               Ops.RANGE: "#c8a0e0", Ops.BARRIER: "#ff8080", Ops.SPECIAL: "#c0c0ff",
                Ops.INDEX: "#CEF9B7", Ops.STACK: "#D8F9E4",
                Ops.UNSHARD: "#f6ccff",
                **{x:"#D8F9E4" for x in GroupOp.Movement}, **{x:"#ffffc0" for x in GroupOp.ALU},
@@ -44,7 +44,7 @@ _arg_key = {Ops.CAST:"dtype", Ops.BITCAST:"dtype", Ops.COPY:"device", Ops.SPECIA
             Ops.MSELECT:"index"}
 _skip_fields = {"buffer", "grad_fxn"}   # runtime objects
 
-_struct_args: dict[Ops, type] = {Ops.PARAM: ParamArg, Ops.REFPARAM: ParamArg, Ops.BUFFER: ParamArg, Ops.ALLOC: ParamArg, Ops.EXTERN: ParamArg,
+_struct_args: dict[Ops, type] = {Ops.PARAM: ParamArg, Ops.BUFFER: ParamArg, Ops.ALLOC: ParamArg, Ops.EXTERN: ParamArg,
                                  Ops.SINK: KernelInfo, Ops.CALL: CallInfo, Ops.NATIVE: NativeInfo, Ops.STAGE: StageOpts, Ops.PROGRAM: ProgramInfo}
 
 def _inline(u:UOp) -> bool: return u.op is Ops.CONST or (u.op is Ops.STACK and all(s.op is Ops.CONST for s in u.src))
@@ -56,7 +56,6 @@ def _const_str(x:UOp) -> str:
 def _val(v, named:bool, ref:Callable[[UOp], str|None]) -> str:
   """literals and one-word strings are bare, tuples are [a b], a UOp with a line is its %id, any other python object is `module:repr`"""
   if named and isinstance(v, (Enum, DType)): return v.name.lower() if isinstance(v, Ops) else v.name
-  if named and isinstance(v): return _val(repr(v), False, ref)
   if isinstance(v, bool): return str(v).lower()
   if type(v) in (int, float): return repr(v)   # exact types, a ConstFloat or an enum is a python object
   if isinstance(v, tuple): return "[" + " ".join(_val(x, False, ref) for x in v) + "]"
