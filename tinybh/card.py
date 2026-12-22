@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from tinybh import hw as fw
 from tinybh.hw import cfg, pmc
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, Grid, L1Overflow
-from tinybh.runtime.sys.memory import MMIOInterface, TLSFAllocator
-from tinybh.runtime.sys.system import FileIOInterface, visible_cards
+from tinybh.sys import FileIOInterface, MMIOInterface, TLSFAllocator, visible_cards
 from tinybh.helpers import getenv, round_up
 
 # tt-kmd ioctl numbers (ioctl.h)

@@ -1,7 +1,7 @@
 [project]
 name = "tinybh"
-version = "0.2.0"
-description = "Tenstorrent Blackhole kernel compiler, Python-AST DSL, firmware, runtime, VIZ/PMC profiler, and Lean 4 verifier"
+version = "0.3.0"
+description = "Minimal zero-UOp Tenstorrent Blackhole kernel compiler, TileIR, @kernel DSL, firmware, and runtime"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["numpy"]
@@ -12,6 +12,3 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["tinybh*"]
-
-[tool.setuptools.package-data]
-"tinybh.viz" = ["index.html", "README.md", "js/*", "assets/**/*"]

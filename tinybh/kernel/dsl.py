@@ -667,6 +667,16 @@ class KernelDef:
     return assemble_tile_kernel(self.trace(*specs, **cfg), l1_limit=l1_limit)
 
   def __call__(self, *args, **cfg):
+    from tinybh.tensor import Tensor
+    from tinybh.queue import CommandGraph
+    if any(isinstance(a, Tensor) for a in args):
+      specs = tuple(a.arg_spec() if isinstance(a, Tensor) else int(a) for a in args)
+      card = next(a.card for a in args if isinstance(a, Tensor))
+      prog = self.compile(*specs, l1_limit=card.l1_floor, **cfg)
+      g = CommandGraph()
+      g.exec(card, prog, [a.mem if isinstance(a, Tensor) else a for a in args])
+      g.compile().run(wait=True)
+      return prog
     return self.compile(*args, **cfg)
 
 def kernel(fxn:Callable[..., None]|None=None, *, cores:int|Callable[..., int|Sym]|None=None):

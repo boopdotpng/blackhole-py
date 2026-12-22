@@ -7,7 +7,7 @@ from tinybh.card import Card, Cluster, EthLink, SharedRing, tile
 from tinybh.hw import cfg
 from tinybh.hw.program import DATA_BASE, Grid, PROG_DMA_ONLY, PROG_HDR_BYTES, PROG_READ_PORTS
 from tinybh.queue import CommandGraph, Param, Program
-from tinybh.runtime.sys.system import visible_cards
+from tinybh.sys import visible_cards
 
 # Minimal RV32IM instruction encoders (zero dependency on tinybh.ir or tinybh.compiler)
 def _addi(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13

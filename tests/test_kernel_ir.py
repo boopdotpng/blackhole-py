@@ -7,7 +7,7 @@ from tinybh.hw import cfg
 from tinybh.hw.program import DATA_BASE, KERNEL_CTRL, LINK_BASE, PROG_DMA_ONLY, PROG_HDR_BYTES, Image
 from tinybh.kernel import (A0, Buf, Const, DmaRead, DmaWrite, Kernel, LParam, Loop, Mvmul, Pack, RInst, RV32Builder,
                            S0, Sfpu, Var, When, ZeroDst, ZERO, assemble_rv32, render_asm, render_kernel, sided, sym, tiled_view)
-from tinybh.runtime.sys.system import visible_cards
+from tinybh.sys import visible_cards
 
 class TestSymAndView(unittest.TestCase):
   def test_zero_uop_import(self):
@@ -317,6 +317,27 @@ class TestLiveTensixZeroUOp(unittest.TestCase):
       np.testing.assert_array_equal(out_m[c], X[c % 10])
       np.testing.assert_array_equal(out_b[c], Z[0])
     np.testing.assert_array_equal(out_r, np.roll(Y, 1, axis=0))
+
+  def test_tensor_direct_kernel_launch_and_disasm(self):
+    """End-to-end Tensor -> @kernel execution -> numpy() + binary disassembler (zero UOps anywhere)."""
+    from tinybh import Tensor, core_id, dst, kernel, silu
+    from tinybh.hw.disasm import disassemble
+
+    @kernel(cores=2)
+    def act_silu(X, Y):
+      c = core_id()
+      d = dst(X[c:c+1])
+      d[:] = silu(d)
+      Y[c:c+1] = d
+
+    arr = np.linspace(-2.0, 2.0, 512, dtype=np.float32).reshape(2, 16, 16)
+    x = Tensor.from_numpy(arr, device=self.card)
+    y = Tensor.empty(arr.shape, dtypes.float32, device=self.card)
+    prog = act_silu(x, y)
+    np.testing.assert_allclose(y.numpy(), arr / (1.0 + np.exp(-arr)), rtol=1e-5, atol=1e-5)
+    tabs = disassemble(prog.image)
+    self.assertEqual(len(tabs), 6)  # Overview + 5 RISCs
+    self.assertIn("TRISC1 math", [t["name"] for t in tabs])
 
 if __name__ == "__main__":
   unittest.main()

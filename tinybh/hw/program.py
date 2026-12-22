@@ -39,14 +39,6 @@ class Grid:
 def scalar_dtype(dtype:DType) -> DType:
   return dtypes.float32 if dtype is dtypes.weakfloat else dtypes.int32 if dtype in dtypes.weaks else dtype
 
-def kernarg_offsets(params) -> dict[int, int]:
-  offs, off = {}, 0
-  for p in sorted(params, key=lambda p: p.arg.slot):
-    sz = scalar_dtype(p.dtype).itemsize if p.addrspace is AddrSpace.ALU else 8
-    offs[p.arg.slot] = off = round_up(off, sz)
-    off += sz
-  return offs
-
 class L1Overflow(ValueError): pass
 
 @dataclass(frozen=True)

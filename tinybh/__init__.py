@@ -1,19 +1,12 @@
-import os
-if int(os.getenv("TYPED", "0")):
-  from typeguard import install_import_hook
-  install_import_hook(__name__)
-from tinybh.tensor import Tensor, launch_batch                                    # noqa: F401
-from tinybh.jit import TinyJit                                      # noqa: F401
-from tinybh.ir.ops import UOp, Ops  # noqa: F401
-from tinybh.compiler import Broadcast, lregs as L, math as M  # noqa: F401
-from tinybh.dsl import empty_like, l1_like, grid_jobs, all_gather, all_reduce, bcast, bcast_all  # noqa: F401
-Variable = UOp.variable
-from tinybh.dtype import dtypes                                     # noqa: F401
-from tinybh.helpers import GlobalCounters, Context, getenv   # noqa: F401
-from tinybh.runtime.device import Device                            # noqa: F401
-from tinybh.dsl import (cores, core_id, core_x, dst, kernel, l1, l1_tensor, loop, when, mcast_rows, scalar, reduce_sum, reduce_max, select, gemv, gemv_add,  # noqa: F401
-                        fabs, lane, exp, exp2, log2, sqrt, rsqrt, recip, sigmoid, tanh, silu, gelu)                                      # noqa: F401
-from tinybh.compiler import (tiles, grid, core_y, coord, mcast, mcast_row, mcast_col, mcast_all,                                         # noqa: F401
-                             mvmul, elwadd, elwsub, elwmul, transpose, bfp, tileize, pack, share, send, gather, exchange, sfpu, sfpmacro, # noqa: F401
-                             relu, dst_reduce, dst_bcast, dst_bitcast, addr, raw_tensix, raw_rv32, load_lreg,                            # noqa: F401
-                             kernel_5risc, load_uir, run_kernel, launch)                                                                 # noqa: F401
+"""blackhole-py: minimal, zero-UOp Blackhole kernel compiler, runtime, and @kernel DSL."""
+from tinybh.card import Card, Cluster, EthLink, Mem, SharedRing
+from tinybh.queue import CommandGraph, CompiledGraph, Param, Program
+from tinybh.tensor import Tensor, get_card, get_cluster
+from tinybh.dtype import AddrSpace, DType, dtypes
+from tinybh.helpers import Context, getenv
+from tinybh.kernel import (ArgSpec, BRISC, Broadcast, Kernel, MATH, NCRISC, PACK, UNPACK, addr, assemble_tile_kernel,
+                           bcast_all, compile_tile_kernel, coord, core_id, core_x, core_y, cores, dst, dst_bcast, elwadd,
+                           elwmul, elwsub, exchange, exp, exp2, gather, gelu, gemv, gemv_add, grid, grid_jobs, kernel, l1,
+                           log2, loop, mcast, mcast_all, mcast_col, mcast_row, mcast_rows, mvmul, pack, recip, reduce_max,
+                           reduce_sum, relu, render_asm, render_kernel, ring_shift, rsqrt, scalar, send, sfpu, share,
+                           sigmoid, silu, sqrt, tanh, tileize, tiles, transpose, when)

@@ -71,11 +71,11 @@ class SafeTensors:
   def bf16(self, name:str) -> np.ndarray:
     return self[name] if self.dtype(name) is dtypes.bfloat16 else to_bf16(self[name])
 
-def to_device(x:np.ndarray, dtype:DType|None=None, device:str="TT") -> Tensor:
-  """x in a buffer of its own on the device. dtype is what its bytes are, if that isn't x.dtype: bfloat16 for a uint16 x"""
-  from tinybh.tensor import Tensor, _fromnp
-  return Tensor(_fromnp(np.ascontiguousarray(x), dtype), device=device).realize()
-def load_safetensors(path:str|pathlib.Path, *names:str, device:str="TT") -> dict[str, Tensor]:
-  """These tensors of the file, or all of them, as they are"""
+def to_device(x:np.ndarray, dtype:DType|None=None, device:int|str="TT") -> Tensor:
+  """Copy numpy array to a DRAM Tensor on the card. Pass dtype=dtypes.bfloat16 for uint16 bf16 arrays."""
+  from tinybh.tensor import Tensor
+  return Tensor.from_numpy(x, dtype=dtype, device=device)
+def load_safetensors(path:str|pathlib.Path, *names:str, device:int|str="TT") -> dict[str, Tensor]:
+  """Load selected tensors (or all tensors) from a safetensors file onto the card."""
   f = SafeTensors(path)
   return {n: to_device(f[n], f.dtype(n), device) for n in names or f}

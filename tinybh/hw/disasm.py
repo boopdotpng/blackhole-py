@@ -5,24 +5,21 @@ import struct
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from tinybh.compiler import rv32
-from tinybh.ir.ops import UOp, srender
+from typing import Any
 from tinybh.hw import cfg, tensix
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
-if TYPE_CHECKING:
-  from tinybh.compiler.lower import TTStreamsInfo
+from tinybh.kernel import asm as _asm
 
-ABI = rv32._NAMES
+ABI = _asm.REG_NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
 FW_CALLS = {0x200+4*i:"FW_"+name for i,name in enumerate(
   ("DMA","DMA2D","WAIT","BCAST","SEND","SHARE","STREAM","EXCHANGE","PMC"))}
-_LOADS = {op.name.lower() for op in rv32._LD_TBL}
-_R = {v:k.name.lower() for k,v in rv32._R_TBL.items()}
-_SHIFT = {v:k.name.lower() for k,v in rv32._SH_TBL.items()}
-_IMM = {(opcode,v):k.name.lower() for opcode,table in ((0x03,rv32._LD_TBL), (0x13,rv32._I_TBL), (0x23,rv32._ST_TBL), (0x63,rv32._BR_TBL))
+_LOADS = set(_asm._LD_TBL)
+_R = {v:k for k,v in _asm._R_TBL.items()}
+_SHIFT = {v:k for k,v in _asm._SH_TBL.items()}
+_IMM = {(opcode,v):k for opcode,table in ((0x03,_asm._LD_TBL), (0x13,_asm._I_TBL), (0x23,_asm._ST_TBL), (0x63,_asm._BR_TBL))
         for k,v in table.items()}
 
 def rv_decode(w:int) -> tuple[str, SimpleNamespace]|None:
@@ -468,7 +465,7 @@ def _listing(ctx:_Ctx, entry:int, end:int) -> tuple[str,int,int]:
     name,i = d
     if name in _CMP or name == "jal": preds.setdefault(pc+i.imm, []).append(pc)
     writes[pc] = {1,5,*range(10,18)} if name == "jalr" else {i.rd}
-    if w == rv32.jalr(0, _RA): break
+    if w == _asm.jalr(0, _RA): break
   loops = [(t,p) for t,ps in preds.items() for p in ps if t <= p]
   lines = [f"# {ctx.role}    entry +0x{entry:04x}", "#    pc    encoding  instruction"]
   mop:dict[int,int] = {}
@@ -540,7 +537,7 @@ def disassemble(img:bytes, info:TTStreamsInfo|None=None) -> list[dict]:
   lines = [f"# {info.name if info else 'Blackhole'}   {active or 'all'} workers   {len(img)} B program   {ctrl} B control   flags={flags:#x}"]
   if info:
     e = info.estimates
-    def fmt(x): return f"{x:,}" if isinstance(x,int) else srender(x)
+    def fmt(x): return f"{x:,}" if isinstance(x, int) else str(x)
     lines.append(f"# Estimates    {fmt(e.ops)} ops    {fmt(e.mem)} B DRAM    {fmt(e.lds)} B L1")
   lines.extend(["", "RISC                 Entry    RV32  Tensix"])
   tabs = []
@@ -555,7 +552,7 @@ def disassemble(img:bytes, info:TTStreamsInfo|None=None) -> list[dict]:
     lines += ["", "# Synchronization", *(f"{a:#06x}  {s}" for a,s in info.counters), *(f"sem{i}    {s}" for i,s in info.sems)]
   return [{"name":"Overview","src":"\n".join(lines),"lang":"python"},*tabs]
 
-def print_program(image:bytes, name:str, info:TTStreamsInfo|None=None):
+def print_program(image:bytes, name:str, info:Any=None):
   from tinybh.hw.debug import debug_enabled
   sizes, asm = debug_enabled("sizes", name), debug_enabled("asm", name)
   if not (sizes or asm): return
@@ -566,54 +563,3 @@ def print_program(image:bytes, name:str, info:TTStreamsInfo|None=None):
   if asm:
     if info is None: print(f"# {name}")
     print("\n\n".join(t["src"] for t in tabs))
-
-def listing(stream:list[UOp], info:TTStreamsInfo|None=None) -> str:
-  """Print one compiler pass, retaining register names and resolving static firmware and MMIO operands."""
-  from tinybh.compiler.rv32 import RVOps, RV32Renderer
-  from tinybh.compiler.tensix import code
-  from tinybh.ir.ops import Ops
-  # fw/src/hw.h. Only annotate pointer positions, since e.g. a byte count can equal an L1 address.
-  pointers = {"FW_DMA":(2,4), "FW_DMA2D":(2,3,4), "FW_WAIT":(0,), "FW_BCAST":(0,3),
-              "FW_SEND":(1,2,4,6), "FW_SHARE":(2,4), "FW_STREAM":(0,), "FW_EXCHANGE":(0,1,4)}
-  ren = RV32Renderer()
-  def reg(s:UOp) -> str:
-    if (r:=rv32.vdef(s, ren)) is None: return ""
-    return r.arg.name or f"v{r.arg.slot}"
-  def immediate(s:UOp) -> int|None:
-    while code(s) in (RVOps.MOV, RVOps.LI): s = s.src_without_body[0]
-    return 0 if s is rv32.ZERO else rv32._imm_val(s) if rv32._is_imm(s) else None
-  def operand(s:UOp) -> str:
-    if r:=reg(s): return r
-    if s.op is Ops.CALL: return str(s.body.arg.code)
-    return s.render(simplify=False)
-  def instruction(u:UOp) -> str:
-    if (c:=code(u)) is None: return f"{u.op.name} {u.arg}" if u.op is Ops.RANGE else u.op.name
-    srcs = u.src_without_body
-    args = [operand(s) for s in srcs]
-    text, note = c.name if isinstance(c, RVOps) else str(c), None
-    if isinstance(c, tensix.Tensix): text, note = fmt_tensix(c, info)
-    elif c is RVOps.CALL and (target:=immediate(srcs[-1])) is not None and (fw:=FW_CALLS.get(target)):
-      text, args = fw, args[:-1]
-      for i in pointers.get(fw, ()):
-        if i >= len(args) or (a:=immediate(srcs[i])) is None: continue
-        if fw == "FW_WAIT" and a == 0: return "FW_WAIT drain NoC"
-        if fw == "FW_WAIT" and a & (1<<31):
-          a &= 0x7fffffff
-          args[i] = f"multicast credits at {addr_name(a, info=info) or hex(a)}"
-        elif label:=addr_name(a, info=info): args[i] = f"{label} ({a & 0xffffffff:#x})"
-    elif (c in rv32._LD_TBL or c in rv32._ST_TBL) and (base:=immediate(srcs[0])) is not None and (off:=immediate(srcs[-1])) is not None:
-      note = addr_name(base + off, immediate(srcs[1]) if c in rv32._ST_TBL else None, info)
-    return (f"{r} = " if (r:=reg(u)) else "") + text + (" " + ", ".join(args) if args else "") + (f"  # {note}" if note else "")
-
-  out, depth = [], 0
-  for u in stream:
-    if u.op in (Ops.END, Ops.BACKEDGE): depth -= 1
-    if isinstance(c:=code(u), rv32.InlineWords):
-      for w in c.words:
-        if w&3 != 3 and (t:=tensix.decode(tensix.outline(w))) is not None:
-          text, note = fmt_tensix(t, info)
-          out.append("  "*depth + text + (f"  # {note}" if note else ""))
-        else: out.append("  "*depth + f".word {w:#010x}")
-    else: out.append("  "*depth + instruction(u))
-    if u.op is Ops.RANGE: depth += 1
-  return "\n".join(out)
