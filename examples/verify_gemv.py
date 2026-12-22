@@ -6,7 +6,7 @@ from tinybh import Tensor, dtypes
 from tinybh.compiler import core_id, dst, kernel, l1, mcast, pack, put, run_kernel, tiles
 from tinybh.verify.workload import verify_graph
 from tinybh.ir.ops import UOp
-from tinybh.verify.gemv import GemvMismatch, GemvSpec, verify_gemv
+from tinybh.verify.gemv import GemvSpec
 from tinybh.verify.spec import SpecMismatch, verify_tensor_spec
 
 # The request is independent of the number of cores, tiles and loops.
@@ -37,8 +37,9 @@ if __name__ == "__main__":
   tensor_spec = (W @ X).require("proj", accumulate=dtypes.float32, full_product=True).relu()
   w, x = Tensor.empty(256*128, dtype=dtypes.uint16), Tensor.empty(128, dtype=dtypes.uint16)
   for fused in (True, False):
-    verify_tensor_spec(tensor_spec, model(w, x, fused), inputs=(W, X), impl_inputs=(w, x))
-    verify_graph(request, model(w, x, fused).uop, weights=w.uop, x=x.uop)
+    output = model(w, x, fused)
+    verify_tensor_spec(tensor_spec, output, inputs=(W, X), impl_inputs=(w, x))
+    verify_graph(request, output.uop, weights=w.uop, x=x.uop)
     print("Verified the same Tensor spec with", "one fused launch" if fused else "two launches")
   for cores, blocks, chunk in ((2, 2, 4), (4, 1, 2)):
     verify_tensor_spec(tensor_spec, candidate(cores, blocks, chunk), inputs=(W, X))

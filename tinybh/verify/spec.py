@@ -7,21 +7,19 @@ Blackhole `CALL`/`AFTER` + `Lower.root` program as `candidate : Program`, and
 asks Lean to certify `RefinesTensor specExpr width candidate`.
 """
 from __future__ import annotations
-from fractions import Fraction
-import subprocess
+import math
 from typing import Sequence
 from tinybh.dtype import DType, dtypes
 from tinybh.ir.ops import Ops, UOp
 from tinybh.mixin import SpecContract, SpecIota, SpecTopK
-from tinybh.verify.export_lean import DEFAULT_LEAN_DIR, find_lake
-from tinybh.verify.gemv import GemvMismatch, UnsupportedGemv, _plan
-from tinybh.verify.workload import _pack
+from tinybh.verify.gemv import GemvMismatch, UnsupportedGemv, _check, _plan
+from tinybh.verify.workload import _program
 
 class UnsupportedSpec(ValueError):
   """The Tensor spec graph contains an operation not yet modeled in Blackhole.Spec."""
 
 class SpecMismatch(GemvMismatch):
-  """Lean refuted refinement between the Tensor spec graph and the Blackhole program."""
+  """The Lean checker returned false for this spec and candidate."""
 
 _DTYPE_MAP: dict[DType, str] = {
   dtypes.bool: ".bool",
@@ -152,8 +150,9 @@ def export_tensor_expr(spec, inputs:Sequence=()) -> str:
       if isinstance(v, float):
         if v == 0.0: return "(.constInt 0 [])"
         if v.is_integer(): return f"(.constInt {_lean_int(int(v))} [])"
-        frac = Fraction(v).limit_denominator(10**9)
-        return f"(.constRat {_lean_int(frac.numerator)} {frac.denominator} [])"
+        if not math.isfinite(v): raise UnsupportedSpec(f"non-finite constant {v}")
+        num, den = v.as_integer_ratio()
+        return f"(.constRat {_lean_int(num)} {den} [])"
       raise UnsupportedSpec(f"unsupported CONST value {v!r}")
     if u.op is Ops.RESHAPE:
       return f"(.reshape {exprs[u.src[0]]} {_lean_shape(u.shape)})"
@@ -212,44 +211,27 @@ def export_tensor_expr(spec, inputs:Sequence=()) -> str:
   prefix = "\n  ".join(f"let {nm} : Expr := {val}" for nm, val in lets)
   return f"\n  {prefix}\n  {exprs[root]}"
 
-def _export_program_graph(output:UOp, *, weights:UOp, x:UOp) -> str:
-  """Walk backwards from the Blackhole lazy output across CALL/AFTER launch boundaries."""
-  leaves = (Ops.ALLOC, Ops.BUFFER, Ops.PARAM)
-  if not (weights is not x and weights.op in leaves and x.op in leaves):
-    raise UnsupportedGemv("expected distinct weight and vector inputs")
-  used = {weights, x}
-
-  def visit(value:UOp) -> str:
-    if not (value.op is Ops.AFTER and len(value.src) == 2): raise UnsupportedGemv("missing producer")
-    dest, call = value.src
-    if not (call.op is Ops.CALL and call.body.op is Ops.SINK): raise UnsupportedGemv("expected a kernel call")
-    args = call.src_without_body
-    if not (len(args) in (2, 3) and args[0] is dest and dest.op in leaves and dest not in used):
-      raise UnsupportedGemv("unexpected output or alias")
-    used.add(dest)
-    params = sorted((u for u in call.body.toposort() if u.op is Ops.PARAM), key=lambda u:u.arg.slot)
-    if not (len(params) == len(args) and all(a.shape == p.shape and (a.dtype == p.dtype or
-            (a.dtype == dtypes.uint16 and p.dtype == dtypes.bfloat16)) for a, p in zip(args, params))):
-      raise UnsupportedGemv("argument layout")
-    if len(args) == 3:
-      if not (args[1] is weights and args[2] is x): raise UnsupportedGemv("projection reads different model inputs")
-      return f".projection {_plan(call.body)}"
-    return f".pack {_pack(call.body)} ({visit(args[1])})"
-
-  return visit(output)
-
 def export_tensor_verification(spec, output, *, inputs:Sequence, impl_inputs:Sequence|None=None) -> str:
   """Generate a standalone Lean 4 obligation proving that a Blackhole lazy graph
   refines a general tinygrad-style `Tensor` specification."""
   impl_in = tuple(_unwrap(u) for u in (inputs if impl_inputs is None else impl_inputs))
   if len(impl_in) != 2:
     raise UnsupportedGemv(f"current Blackhole kernel extractor supports 2 inputs, got {len(impl_in)}")
-  spec_lean = export_tensor_expr(spec, inputs=inputs)
+  logical = tuple(_unwrap(u) for u in inputs)
+  if len(logical) != 2 or any(u.dtype != dtypes.bfloat16 for u in logical):
+    raise UnsupportedSpec("the GEMV checker requires BF16 weight and vector inputs")
+  # An unbound PARAM could otherwise reuse a declared input's slot. The exact
+  # model erases floating-point rounding, but cannot erase e.g. conversion to bool.
+  for u in _unwrap(spec).toposort(gate=lambda u: u not in logical):
+    if u.op is Ops.PARAM: raise UnsupportedSpec(f"unbound spec parameter {u.arg.slot}")
+    if u.op is Ops.CAST and u.dtype not in (dtypes.bfloat16, dtypes.float32):
+      raise UnsupportedSpec(f"unsupported GEMV cast to {u.dtype}")
+  spec_lean = export_tensor_expr(spec, inputs=logical)
   out_uop = _unwrap(output)
   if out_uop.op is Ops.SINK:
     cand_lean = f".projection {_plan(out_uop)}"
   else:
-    cand_lean = _export_program_graph(out_uop, weights=impl_in[0], x=impl_in[1])
+    cand_lean = _program(out_uop, weights=impl_in[0], x=impl_in[1])
 
   return f"""import Blackhole.Verify.TensorBridge
 open Blackhole.Spec Blackhole.Graph Blackhole.GemvCheck Blackhole.Verify.TensorBridge
@@ -266,14 +248,4 @@ def verify_tensor_spec(spec, output, *, inputs:Sequence, impl_inputs:Sequence|No
   """Check in Lean 4 that `output` (a Blackhole kernel SINK or lazy CALL/AFTER graph)
   refines the general Tensor-UOp specification `spec`."""
   source = export_tensor_verification(spec, output, inputs=inputs, impl_inputs=impl_inputs)
-  lake = find_lake()
-  subprocess.run([lake, "build", "Blackhole.Verify.TensorBridge"], cwd=DEFAULT_LEAN_DIR, check=True, stdout=subprocess.DEVNULL)
-  result = subprocess.run([lake, "env", "lean", "--stdin"], cwd=DEFAULT_LEAN_DIR, input=source, text=True, capture_output=True)
-  if result.returncode:
-    message = result.stdout + result.stderr
-    if ("Tactic `decide` proved that the proposition" in message or
-        "failed to synthesize" in message or
-        "False" in message):
-      raise SpecMismatch(message.strip())
-    raise RuntimeError(message.strip())
-  return source
+  return _check(source, "Blackhole.Verify.TensorBridge", SpecMismatch)

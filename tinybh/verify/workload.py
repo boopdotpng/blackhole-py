@@ -25,7 +25,7 @@ def _pack(sink:UOp) -> str:
   return _literal((tree.cores, address(read.args[0], 64, tree.cores), address(write.out, 64, tree.cores),
                    pack.code.cols, pack.code.relu))
 
-def export_graph(spec:GemvSpec, output:UOp, *, weights:UOp, x:UOp) -> str:
+def _program(output:UOp, *, weights:UOp, x:UOp) -> str:
   """Walk backwards from the returned value. Bind inputs by identity, independently of kernel names."""
   leaves = (Ops.ALLOC, Ops.BUFFER, Ops.PARAM)
   _require(weights is not x and weights.op in leaves and x.op in leaves, "expected distinct weight and vector inputs")
@@ -46,11 +46,14 @@ def export_graph(spec:GemvSpec, output:UOp, *, weights:UOp, x:UOp) -> str:
       return f".projection {_plan(call.body)}"
     return f".pack {_pack(call.body)} ({visit(args[1])})"
 
+  return visit(output)
+
+def export_graph(spec:GemvSpec, output:UOp, *, weights:UOp, x:UOp) -> str:
   return f"""import Blackhole.Graph
 open Blackhole.GemvCheck Blackhole.Graph
 
 def requested : Spec := {_request(spec)}
-def candidate : Program := {visit(output)}
+def candidate : Program := {_program(output, weights=weights, x=x)}
 
 theorem checked : ∀ W x n, n < requested.rows →
     Program.eval W x candidate n = spec requested W x n := by

@@ -748,8 +748,16 @@ def programPhases : Program → Nat
   | .projection p => p.phases
   | .pack _ src => programPhases src
 
-/-- Top-level refinement contract stated PURELY against `Spec.Expr` (no `GemvSpec`!). -/
+/-- The extractor requires an FP32 accumulator for the single projection.
+    No storage policy or numerical error bound can be discharged by this model. -/
+def supportedContracts (e : Expr) : Bool :=
+  e.contracts.all fun (_, req) =>
+    req.storage.isNone && (req.accumulate.isNone || req.accumulate == some .fp32) &&
+    req.maxAbsErr.isNone && req.maxRelErr.isNone
+
+/-- Logical GEMV refinement with only the supported contract fields. -/
 structure RefinesTensor (spec : Expr) (width : Nat) (cand : Program) : Prop where
+  supported : supportedContracts spec = true
   functional : ∀ env idx, inBounds spec.shape idx →
     evalProgramEnv width cand env idx = spec.evalInt env idx
   fullProductContract : requiresFullProduct spec = true →
@@ -765,9 +773,11 @@ private theorem ready_full_product {s : GemvCheck.Spec} : ∀ {g : Program},
     from a tinygrad `Spec.Expr` and a Blackhole `Graph.Program`. -/
 theorem verifyTensorProgram (specExpr : Expr) (cand : Program) (s : GemvCheck.Spec)
     (hSpec : analyzeSpec specExpr = some s)
+    (hSupported : supportedContracts specExpr = true)
     (hReady : Ready s cand)
     (hAct : cand.relu = s.relu) :
     RefinesTensor specExpr s.width cand where
+  supported := hSupported
   functional := by
     intro env idx hib
     have ⟨hsh, _, hev⟩ := analyzeSpec_sound hSpec
@@ -789,7 +799,7 @@ theorem verifyTensorProgram (specExpr : Expr) (cand : Program) (s : GemvCheck.Sp
 
 /-- Spec-parameter-free checker: Lean itself derives the contract `s` from `specExpr`
     and proves `RefinesTensor specExpr s.width cand`. Python never supplies a spec struct. -/
-def checkTensorProgram (specExpr : Expr) (cand : Program) : Prop :=
+private def checkPlan (specExpr : Expr) (cand : Program) : Prop :=
   match analyzeSpec specExpr with
   | some s => Ready s cand ∧ cand.relu = s.relu
   | none => False
@@ -803,20 +813,29 @@ instance (s : GemvCheck.Spec) : ∀ g : Program, Decidable (Ready s g)
       haveI := instDecidableReady s src
       unfold Ready; infer_instance
 
-instance (specExpr : Expr) (cand : Program) : Decidable (checkTensorProgram specExpr cand) := by
-  unfold checkTensorProgram
+instance (specExpr : Expr) (cand : Program) : Decidable (checkPlan specExpr cand) := by
+  unfold checkPlan
   cases analyzeSpec specExpr with
   | none => exact isFalse id
   | some s => infer_instance
 
+-- Reject unsupported contracts before comparing expressions containing rational bounds.
+def checkTensorProgram (specExpr : Expr) (cand : Program) : Prop :=
+  supportedContracts specExpr = true ∧ checkPlan specExpr cand
+
+instance (specExpr : Expr) (cand : Program) : Decidable (checkTensorProgram specExpr cand) := by
+  unfold checkTensorProgram
+  infer_instance
+
 theorem verifyTensor (specExpr : Expr) (cand : Program)
     (h : checkTensorProgram specExpr cand) :
     ∃ s, analyzeSpec specExpr = some s ∧ RefinesTensor specExpr s.width cand := by
-  unfold checkTensorProgram at h
+  obtain ⟨supported, h⟩ := h
+  unfold checkPlan at h
   cases hSpec : analyzeSpec specExpr with
   | none => rw [hSpec] at h; exact False.elim h
   | some s =>
       rw [hSpec] at h
-      exact ⟨s, rfl, verifyTensorProgram specExpr cand s hSpec h.1 h.2⟩
+      exact ⟨s, rfl, verifyTensorProgram specExpr cand s hSpec supported h.1 h.2⟩
 
 end Blackhole.Verify.TensorBridge

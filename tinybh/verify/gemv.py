@@ -146,12 +146,12 @@ def verify_gemv(spec:GemvSpec, sink:UOp) -> str:
   """Return the checked Lean source, or raise on unsupported input, mismatch or build failure."""
   return _check(export_gemv(spec, sink))
 
-def _check(source:str) -> str:
+def _check(source:str, target:str="Blackhole.Graph", mismatch:type[GemvMismatch]=GemvMismatch) -> str:
   lake = find_lake()
-  subprocess.run([lake, "build", "Blackhole.Graph"], cwd=DEFAULT_LEAN_DIR, check=True, stdout=subprocess.DEVNULL)
+  subprocess.run([lake, "build", target], cwd=DEFAULT_LEAN_DIR, check=True, stdout=subprocess.DEVNULL)
   result = subprocess.run([lake, "env", "lean", "--stdin"], cwd=DEFAULT_LEAN_DIR, input=source, text=True, capture_output=True)
   if result.returncode:
     message = result.stdout + result.stderr
-    if "Tactic `decide` proved that the proposition" in message: raise GemvMismatch(message.strip())
+    if "Tactic `decide` proved that the proposition" in message: raise mismatch(message.strip())
     raise RuntimeError(message.strip())
   return source

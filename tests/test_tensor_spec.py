@@ -15,7 +15,7 @@ from tinybh.compiler import mcast
 from tinybh.compiler.lower import compile_kernel
 from tinybh.ir.ops import Ops, UOp
 from tinybh.verify.export_lean import DEFAULT_LEAN_DIR, find_lake
-from tinybh.verify.spec import SpecMismatch, export_tensor_expr, export_tensor_verification, verify_tensor_spec
+from tinybh.verify.spec import SpecMismatch, UnsupportedSpec, export_tensor_expr, export_tensor_verification, verify_tensor_spec
 
 def _check_lean(src:str):
   lake = find_lake()
@@ -24,6 +24,16 @@ def _check_lean(src:str):
   if res.returncode: raise AssertionError(res.stdout + res.stderr)
 
 class TestGeneralTensorOps(unittest.TestCase):
+  def test_gemv_input_binding_and_casts(self):
+    w = Tensor.empty(256, 128, dtype=dtypes.bfloat16)
+    x = Tensor.empty(128, dtype=dtypes.bfloat16)
+    sink = candidate(2, 2, 4)
+    with self.assertRaisesRegex(UnsupportedSpec, "cast"):
+      export_tensor_verification((w @ x).relu().bool(), sink, inputs=(w, x))
+    other = Tensor(UOp.param(1, dtypes.bfloat16, 128))
+    with self.assertRaisesRegex(UnsupportedSpec, "unbound"):
+      export_tensor_verification((w @ other).relu(), sink, inputs=(w, x))
+
   def test_high_level_ops_build_valid_graphs(self):
     W = Tensor.empty(64, 32, dtype=dtypes.bfloat16)
     x = Tensor.empty(32, dtype=dtypes.bfloat16)
@@ -147,6 +157,17 @@ theorem mm_eval_point (env : Nat → Nat → Int) :
     # With full_product=True contract on the intermediate (even before relu!), Lean rejects HiFi3.
     with self.assertRaises(SpecMismatch):
       verify_tensor_spec((W @ x).require("proj", full_product=True).relu(), sink_hifi3, inputs=(W, x))
+
+  def test_rejects_unproved_contracts_and_nonzero_floor(self):
+    w = Tensor.empty(256, 128, dtype=dtypes.bfloat16)
+    x = Tensor.empty(128, dtype=dtypes.bfloat16)
+    y, sink = w @ x, candidate(2, 2, 4)
+    for policy in (dict(storage=dtypes.int32), dict(accumulate=dtypes.float16),
+                   dict(max_abs_err=(0, 1)), dict(max_rel_err=(0, 1))):
+      with self.subTest(policy=policy), self.assertRaises(SpecMismatch):
+        verify_tensor_spec(y.require("proj", **policy).relu(), sink, inputs=(w, x))
+    with self.assertRaises(SpecMismatch):
+      verify_tensor_spec(y.maximum(1e-12), sink, inputs=(w, x))
 
   def test_rejects_broken_kernels_and_wrong_shapes(self):
     W = Tensor.empty(256, 128, dtype=dtypes.bfloat16)
