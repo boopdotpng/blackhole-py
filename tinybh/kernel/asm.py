@@ -121,10 +121,12 @@ def render_asm(insts:list[RInst]) -> str:
 
 class RV32Builder:
   """Emits flat RInsts directly from Sym expressions, loops, gates, loads/stores, and firmware calls."""
-  def __init__(self, *, special:dict[str, int]|None=None, kernargs:dict[int, int]|None=None):
+  def __init__(self, *, special:dict[str, int]|None=None, kernargs:dict[int, int]|None=None,
+               var_resolver:Callable[[RV32Builder, Var], Reg]|None=None):
     self.insts: list[RInst] = []
     self.special = special or {}
     self.kernargs = kernargs or {}
+    self.var_resolver = var_resolver
     self._v = 0
     self._l = 0
     self._var_reg: dict[Var, Reg] = {}
@@ -179,6 +181,8 @@ class RV32Builder:
         r = self.ld(S0, self.kernargs[s.slot])
         self._var_reg[s] = r
         return r
+      if self.var_resolver is not None:
+        return self.var_resolver(self, s)
       raise KeyError(f"unbound RV32 Var {s}")
     if isinstance(s, Where):
       c, t, f = self.eval_sym(s.cond), self.eval_sym(s.t), self.eval_sym(s.f)
@@ -259,11 +263,10 @@ class RV32Builder:
     l_top, l_end = self.label("loop_"), self.label("end_")
     self.insts.append(RInst("label", label=l_top))
     self.insts.append(RInst("bge", rs1=iv, rs2=breg, label=l_end))
-    prev = self._var_reg.get(var)
+    prev_vars = dict(self._var_reg)
     self._var_reg[var] = iv
     body_fn(iv)
-    if prev is None: self._var_reg.pop(var, None)
-    else: self._var_reg[var] = prev
+    self._var_reg = prev_vars
     self.insts.append(RInst("addi", rd=iv, rs1=iv, imm=1))
     self.insts.append(RInst("j", label=l_top))
     self.insts.append(RInst("label", label=l_end))
@@ -272,7 +275,9 @@ class RV32Builder:
     creg = self.eval_sym(cond)
     l_end = self.label("endif_")
     self.insts.append(RInst("beq", rs1=creg, rs2=ZERO, label=l_end))
+    prev_vars = dict(self._var_reg)
     body_fn()
+    self._var_reg = prev_vars
     self.insts.append(RInst("label", label=l_end))
 
 # ---- Linear-Scan Register Allocation + Prologue/Epilogue + Relax + Encode ----
@@ -307,7 +312,7 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
         last_use[u] = max(last_use.get(u, i), i)
   for lo, hi in backedges:
     for v, d in first_def.items():
-      if d < hi and last_use[v] > lo:
+      if d < lo and last_use[v] > lo:
         last_use[v] = max(last_use[v], hi)
 
   def crosses_call(s:int, e:int) -> bool:
@@ -317,9 +322,10 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
 
   def run_alloc(exclude:set[PReg]) -> tuple[dict[VReg, PReg], dict[VReg, int], int]:
     pool_all = tuple(r for r in ((*CALL_SAFE, *ARGS) if call_spans else ALLOC_GPR) if r not in exclude)
-    safe_set = set(CALL_SAFE) - exclude
+    pool_safe = tuple(r for r in CALL_SAFE if r not in exclude)
+    safe_set = set(pool_safe)
     active: list[tuple[int, VReg, PReg]] = []
-    free: list[PReg] = list(pool_all)
+    free: set[PReg] = set(pool_all)
     assigned: dict[VReg, PReg] = {}
     spills: dict[VReg, int] = {}
     stk = 0
@@ -327,13 +333,14 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
       s, e = first_def[v], last_use[v]
       still = []
       for ae, av, ar in active:
-        if ae < s: free.append(ar)
+        if ae < s: free.add(ar)
         else: still.append((ae, av, ar))
       active = still
       need_safe = crosses_call(s, e)
-      cand = next((r for r in pool_all if r in free and (not need_safe or r in safe_set)), None)
+      pool = pool_safe if need_safe else pool_all
+      cand = next((r for r in pool if r in free), None)
       if cand is not None:
-        free.remove(cand); assigned[v] = cand; active.append((e, v, cand))
+        free.discard(cand); assigned[v] = cand; active.append((e, v, cand))
       else:
         cands = [(ae, av, ar) for ae, av, ar in active if not need_safe or ar in safe_set]
         if cands and max(cands, key=lambda t: t[0])[0] > e:

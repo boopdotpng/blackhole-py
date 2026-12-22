@@ -171,7 +171,7 @@ class Bin(Sym):
     return _eval_bin(self.op, self.a.eval(env), self.b.eval(env), self.is_bool)
   def render(self) -> str:
     if self.op in ("min", "max", "cdiv", "cmod"): return f"{self.op}({self.a.render()}, {self.b.render()})"
-    if self.op == "==" and self.b == Const(False) and self.a.is_bool: return f"!({self.a.render()})"
+    if self.op == "==" and self.b.is_bool and self.b.val is False and self.a.is_bool: return f"!({self.a.render()})"
     return f"({self.a.render()} {self.op} {self.b.render()})"
 
 @dataclass(frozen=True, slots=True)
@@ -368,10 +368,10 @@ def _cmp(op:str, a:Sym, b:Sym) -> Sym:
   if isinstance(a, Const) and isinstance(b, Const): return Const(bool(_eval_bin(op, a.val, b.val, True)))
   if op == "==" and a == b: return Const(True)
   if op in ("<", "!=") and a == b: return Const(False)
-  if op == "==" and a.is_bool and b == Const(True): return a
-  if op == "!=" and a.is_bool and b == Const(False): return a
-  if op == "!=" and a.is_bool and b == Const(True): return ~a
-  if op == "==" and b == Const(False) and isinstance(a, Bin) and a.op == "==" and a.b == Const(False) and a.a.is_bool:
+  if op == "==" and a.is_bool and b.is_bool and b.val is True: return a
+  if op == "!=" and a.is_bool and b.is_bool and b.val is False: return a
+  if op == "!=" and a.is_bool and b.is_bool and b.val is True: return ~a
+  if op == "==" and b.is_bool and b.val is False and isinstance(a, Bin) and a.op == "==" and a.b.is_bool and a.b.val is False and a.a.is_bool:
     return a.a  # !!x -> x
   lo, hi = _bin_bounds(op, a, b)
   if lo == hi: return Const(bool(lo))
@@ -383,13 +383,14 @@ def _bin(op:str, a:Sym, b:Sym) -> Sym:
   if op in ("&", "|", "min", "max") and a == b: return a
   if op == "^" and a == b: return Const(False if is_bool else 0)
   if op == "&":
-    if b == Const(0) or b == Const(False) or a == Const(0) or a == Const(False): return Const(False if is_bool else 0)
-    if b == Const(True): return a
-    if a == Const(True): return b
+    if (isinstance(b, Const) and int(b.val) == 0) or (isinstance(a, Const) and int(a.val) == 0): return Const(False if is_bool else 0)
+    if b.is_bool and isinstance(b, Const) and b.val is True: return a
+    if a.is_bool and isinstance(a, Const) and a.val is True: return b
   if op == "|":
-    if b == Const(True) or a == Const(True): return Const(True)
-    if b == Const(0) or b == Const(False): return a
-    if a == Const(0) or a == Const(False): return b
+    if b.is_bool and isinstance(b, Const) and b.val is True: return Const(True)
+    if a.is_bool and isinstance(a, Const) and a.val is True: return Const(True)
+    if (isinstance(b, Const) and int(b.val) == 0): return a
+    if (isinstance(a, Const) and int(a.val) == 0): return b
   if op in ("<<", ">>") and b == Const(0): return a
   if op == "min":
     if a.vmax <= b.vmin: return a
@@ -404,10 +405,10 @@ def _bin(op:str, a:Sym, b:Sym) -> Sym:
 def _where(c:Sym, t:Sym, f:Sym) -> Sym:
   if isinstance(c, Const): return t if c.val else f
   if t == f: return t
-  if t == Const(True) and f == Const(False): return c
-  if t == Const(False) and f == Const(True): return ~c
+  if t.is_bool and isinstance(t, Const) and t.val is True and f.is_bool and isinstance(f, Const) and f.val is False: return c
+  if t.is_bool and isinstance(t, Const) and t.val is False and f.is_bool and isinstance(f, Const) and f.val is True: return ~c
   # (~c).where(t, f) -> c.where(f, t)
-  if isinstance(c, Bin) and c.op == "==" and c.b == Const(False) and c.a.is_bool: return Where(c.a, f, t, (min(t.vmin, f.vmin), max(t.vmax, f.vmax)))
+  if isinstance(c, Bin) and c.op == "==" and c.b.is_bool and isinstance(c.b, Const) and c.b.val is False and c.a.is_bool: return Where(c.a, f, t, (min(t.vmin, f.vmin), max(t.vmax, f.vmax)))
   lo, hi = min(t.vmin, f.vmin), max(t.vmax, f.vmax)
   return Const(bool(lo) if (t.is_bool and f.is_bool) else lo) if lo == hi else Where(c, t, f, (lo, hi))
 

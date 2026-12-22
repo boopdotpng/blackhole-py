@@ -159,5 +159,164 @@ class TestLiveSiliconRV32(unittest.TestCase):
     finally:
       c.close()
 
+@unittest.skipUnless(len(visible_cards()) >= 1, "requires a Blackhole card")
+class TestLiveTensixZeroUOp(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    from tinybh.card import Card
+    cls.card = Card(0)
+  @classmethod
+  def tearDownClass(cls):
+    cls.card.close()
+
+  def _run(self, prog, args, copies_in=(), copies_out=()):
+    from tinybh.queue import CommandGraph
+    g = CommandGraph()
+    for dst_m, src_arr in copies_in: g.copy(dst_m, memoryview(src_arr))
+    g.exec(self.card, prog, args)
+    for dst_arr, src_m in copies_out: g.copy(memoryview(dst_arr), src_m)
+    g.compile().run(wait=True)
+
+  @staticmethod
+  def _f32_to_bf16_u16(x:np.ndarray) -> np.ndarray:
+    u32 = np.asarray(x, dtype=np.float32).view(np.uint32)
+    return ((u32 + 0x7fff + ((u32 >> 16) & 1)) >> 16).astype(np.uint16)
+
+  @staticmethod
+  def _bf16_u16_to_f32(x:np.ndarray) -> np.ndarray:
+    return (x.astype(np.uint32) << 16).view(np.float32)
+
+  def test_place_l1_budget_and_demotion(self):
+    """place_l1 respects l1_limit and demotes auto-depth rings when tight."""
+    from tinybh.kernel import ArgSpec, kernel, l1, loop, dst, mvmul, pack
+    from tinybh.hw.program import L1Overflow
+
+    @kernel(cores=1)
+    def tight_k(A, B):
+      for i in loop(4):
+        a = l1(A[i])
+        B[i] = a
+
+    k = tight_k.trace(ArgSpec((4, 16, 16, 16), dtypes.float32), ArgSpec((4, 16, 16, 16), dtypes.float32))
+    # 16 tiles * 256 * 4B = 16 KiB per slot; depth 2 = 32 KiB, depth 1 = 16 KiB
+    from tinybh.kernel.emit import compile_tile_kernel
+    p_full = compile_tile_kernel(k, l1_limit=DATA_BASE + 65536)
+    self.assertLessEqual(p_full.l1_end, DATA_BASE + 65536)
+    p_demoted = compile_tile_kernel(k, l1_limit=DATA_BASE + 20480)
+    self.assertLessEqual(p_demoted.l1_end, DATA_BASE + 20480)
+    with self.assertRaises(L1Overflow):
+      compile_tile_kernel(k, l1_limit=DATA_BASE + 4096)
+
+  def test_live_bf16_gemv_silu(self):
+    """Full 5-RISC BF16 GEMV + SFPU SiLU compiled purely by tinybh.kernel (zero UOps) on 8 P150A cores."""
+    from tinybh.kernel import ArgSpec, core_id, dst, kernel, l1, loop, mvmul, pack, silu
+
+    CORES, K_TILES, N_TILES = 8, 8, 2  # 8 cores * 2 N-tiles = 16 output tiles, K = 8 tiles (128)
+    @kernel(cores=CORES)
+    def gemv_silu(W, X, Y):
+      c = core_id()
+      acc = dst(N_TILES, dtype=dtypes.float32, depth=1)
+      acc[:] = 0
+      for k in loop(K_TILES):
+        w = l1(W[c, k], depth=2)    # (N_TILES, 16, 16) bf16
+        x = l1(X[k:k+1], depth=2)   # (1, 16, 16) bf16
+        acc += mvmul(w, x)
+      acc[:] = silu(acc)
+      out = l1(acc, dtype=dtypes.float32, depth=1)
+      Y[c] = out
+
+    prog = gemv_silu.compile(
+      ArgSpec((CORES, K_TILES, N_TILES, 16, 16), dtypes.bfloat16, name="W"),
+      ArgSpec((K_TILES, 16, 16), dtypes.bfloat16, name="X"),
+      ArgSpec((CORES, N_TILES, 16, 16), dtypes.float32, name="Y"),
+    )
+    rng = np.random.default_rng(42)
+    W_f = rng.standard_normal((CORES, K_TILES, N_TILES, 16, 16)).astype(np.float32) * 0.25
+    X_f = rng.standard_normal((K_TILES, 16, 16)).astype(np.float32) * 0.25
+    W_bf = self._f32_to_bf16_u16(W_f)
+    X_bf = self._f32_to_bf16_u16(X_f)
+    W_q, X_q = self._bf16_u16_to_f32(W_bf), self._bf16_u16_to_f32(X_bf)
+    # Blackhole MVMUL computes SrcB @ SrcA -> sum_k X[k] @ W[c, k, n]
+    ref = np.einsum("kij,cknjm->cnim", X_q, W_q)
+    ref = ref / (1.0 + np.exp(-ref))
+
+    mW = self.card.alloc_dram(W_bf.nbytes)
+    mX = self.card.alloc_dram(X_bf.nbytes)
+    mY = self.card.alloc_dram(ref.nbytes)
+    out = np.zeros_like(ref)
+    self._run(prog, [mW, mX, mY], copies_in=[(mW, W_bf), (mX, X_bf)], copies_out=[(out, mY)])
+    max_err = float(np.max(np.abs(out - ref)))
+    self.assertLess(max_err, 5e-3, f"GEMV+SiLU max abs err {max_err}")
+
+  def test_live_elw_and_reduce_sum(self):
+    """Full F32 elementwise (elwadd + SFPU + reduce_sum) with auto-staging DRAM -> Dst -> DRAM on 4 cores."""
+    from tinybh.kernel import ArgSpec, core_id, dst, elwadd, kernel, reduce_sum
+
+    CORES = 4
+    @kernel(cores=CORES)
+    def elw_red(A, B, OutSum, OutElw):
+      c = core_id()
+      d = dst(1, dtype=dtypes.float32)
+      d[:] = elwadd(A[c:c+1], B[c:c+1])
+      OutElw[c:c+1] = d
+      s = dst(reduce_sum(d, axis=(1, 2)))
+      OutSum[c:c+1] = s
+
+    prog = elw_red.compile(
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+    )
+    rng = np.random.default_rng(7)
+    A = rng.standard_normal((CORES, 16, 16)).astype(np.float32)
+    B = rng.standard_normal((CORES, 16, 16)).astype(np.float32)
+    mA, mB = self.card.alloc_dram(A.nbytes), self.card.alloc_dram(B.nbytes)
+    mS, mE = self.card.alloc_dram(A.nbytes), self.card.alloc_dram(A.nbytes)
+    out_s, out_e = np.zeros_like(A), np.zeros_like(A)
+    self._run(prog, [mA, mB, mS, mE], copies_in=[(mA, A), (mB, B)], copies_out=[(out_s, mS), (out_e, mE)])
+    np.testing.assert_allclose(out_e, A + B, rtol=1e-2, atol=1e-2)  # FPU TF32 precision
+    for c in range(CORES):
+      expected_sum = float(np.sum(out_e[c]))
+      np.testing.assert_allclose(out_s[c], expected_sum, rtol=1e-5, atol=1e-4)
+
+  def test_live_mcast_and_ring_shift(self):
+    """True 2-column (20-core) DRAM->L1 mcast_rows (Share), L1 bcast_all, and NoC1 ring_shift (Send)."""
+    from tinybh.kernel import ArgSpec, bcast_all, core_id, core_y, kernel, l1, mcast_rows, ring_shift
+
+    CORES = 20  # 2 columns x 10 rows -> 2 cores per multicast row!
+    @kernel(cores=CORES)
+    def mcast_ring(X, Y, Z, OutM, OutR, OutB):
+      c, ry = core_id(), core_y()
+      xm = l1(mcast_rows(X[ry:ry+1]))
+      OutM[c:c+1] = xm
+      src = l1(Y[c:c+1])
+      shifted = ring_shift(src, step=1)
+      OutR[c:c+1] = shifted
+      zb = l1(Z[c:c+1])
+      bcast_all(zb)
+      OutB[c:c+1] = zb
+
+    prog = mcast_ring.compile(
+      ArgSpec((10, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+      ArgSpec((CORES, 16, 16), dtypes.float32),
+    )
+    X = np.arange(10 * 256, dtype=np.float32).reshape(10, 16, 16)
+    Y = (np.arange(CORES * 256, dtype=np.float32) * 2.0 + 1.0).reshape(CORES, 16, 16)
+    Z = (np.arange(CORES * 256, dtype=np.float32) * 3.0 + 7.0).reshape(CORES, 16, 16)
+    mX, mY, mZ = (self.card.alloc_dram(a.nbytes) for a in (X, Y, Z))
+    mOM, mOR, mOB = (self.card.alloc_dram(Y.nbytes) for _ in range(3))
+    out_m, out_r, out_b = (np.zeros_like(Y) for _ in range(3))
+    self._run(prog, [mX, mY, mZ, mOM, mOR, mOB],
+              copies_in=[(mX, X), (mY, Y), (mZ, Z)], copies_out=[(out_m, mOM), (out_r, mOR), (out_b, mOB)])
+    for c in range(CORES):
+      np.testing.assert_array_equal(out_m[c], X[c % 10])
+      np.testing.assert_array_equal(out_b[c], Z[0])
+    np.testing.assert_array_equal(out_r, np.roll(Y, 1, axis=0))
+
 if __name__ == "__main__":
   unittest.main()
