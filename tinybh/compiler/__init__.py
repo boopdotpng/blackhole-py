@@ -101,6 +101,9 @@ class PACKER:
 class SHARE:
   """A DRAM read by one core of a rectangle, multicast to the rest. Operands: the source, then Group's fields"""
 @dataclass(frozen=True)
+class EXCHANGE:
+  """Swap a contiguous L1 view with the same worker on the paired device"""
+@dataclass(frozen=True)
 class SEND:
   """L1 to another core's L1. Operands: the source, the NoC coordinates of the core it goes to and of the one whose data arrives here"""
 @dataclass(frozen=True)
@@ -122,7 +125,7 @@ class Role:
   """One RISC's explicit Layer 2 UOp stream (BRISC, NCRISC, UNPACK, MATH, PACK)."""
   risc: int
   replay: int = 0
-NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, RAW, L2)
+NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, EXCHANGE, RAW, L2)
 
 # ***** the grid *****
 
@@ -283,6 +286,10 @@ def first(x:UOp, n:UOp) -> UOp:
   The bytes to move are then a number the RISC works out"""
   return native(FIRST(), x, n, like=x)
 def share(src:UOp, g:Group) -> UOp: return native(SHARE(), src, g.n, g.me, g.lead, g.coord, g.rect, like=src)
+def exchange(src:UOp) -> UOp:
+  """Swap L1 data with the same worker on the peer. Launch both kernels together with matching cores, sizes and trip counts."""
+  return native(EXCHANGE(), src, like=src)
+
 def send(src:UOp, to:UOp, frm:UOp) -> UOp:
   """For put(l1, send(...)): this core's src goes to that buffer on the core `to`, and it gets there what the core `frm` sends, as counted by the
   loops around it. They are coord()s, 0 for nobody: then nothing goes, or the buffer stays as it is. It takes NoC1, which runs up and left"""
@@ -388,7 +395,7 @@ def load_uir(source:str|pathlib.Path, **params:int|float) -> UOp:
 
 def _placeholder(s:UOp, i:int) -> UOp:
   if s.is_variable: return s.replace(arg=replace(s.arg, slot=i, val=None))
-  if s.addrspace in (None, AddrSpace.ALU):
+  if s.addrspace in (None, AddrSpace.ALU) and s.base.op is not Ops.COPY:
     # a constant is passed too, so the kernel must not be made for its value. Whether it's negative it may know: that is most of what helps an index
     lo, hi = s.vmin, s.vmax
     vv = (0 if lo >= 0 else dtypes.int32.min, dtypes.int32.max) if isinstance(lo, int) and s.dtype is not dtypes.bool and s.op is Ops.CONST else \
@@ -471,12 +478,12 @@ class TTRenderer(Renderer):
 __all__ = [
   "UNPACK", "MATH", "PACK", "BRISC", "NCRISC",
   "MVMUL", "ELW", "TRANSPOSE", "BFP", "TILEIZE", "FIRST", "ADDR", "SCALAR", "BCAST", "SFPU", "Seq", "SFPMACRO", "PACKER",
-  "SHARE", "SEND", "RAW", "L2", "Role", "NATIVES",
+  "SHARE", "SEND", "EXCHANGE", "RAW", "L2", "Role", "NATIVES",
   "Broadcast", "SfpuFormat", "Field", "Set", "Space",
   "Config", "ConfigDyn", "Record", "Settle", "SETTLE", "tx", "dyn", "config", "config_dyn",
   "grid", "core_id", "core_x", "core_y", "coord", "Group", "mcast", "mcast_row", "mcast_rows", "mcast_col",
   "l1", "dst", "tiles", "put", "accumulate", "when", "addr", "scalar", "dst_bitcast",
-  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "first", "share", "send", "load_lreg", "sfpu",
+  "native", "mvmul", "elwadd", "elwsub", "elwmul", "transpose", "bfp", "faces", "tileize", "pack", "first", "share", "send", "exchange", "load_lreg", "sfpu",
   "sfpmacro", "relu", "dst_reduce", "dst_bcast", "raw_tensix", "raw_rv32",
   "kernel", "kernel_5risc", "load_uir", "run_kernel", "launch", "TTRenderer",
 ]

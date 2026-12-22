@@ -13,7 +13,7 @@ from tinybh.runtime.sys.memory import MMIOInterface, TLSFAllocator
 from tinybh.runtime.sys.system import FileIOInterface, filter_visible_devices
 from tinybh import hw as fw
 from tinybh.hw.program import GRID_ROWS, KERNEL_CTRL, PROG_HDR_BYTES, PROG_SLOT_BYTES, Grid, scalar_dtype
-from tinybh.hw import pmc
+from tinybh.hw import cfg, pmc
 
 # tt-kmd, ioctl.h
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
@@ -34,6 +34,11 @@ STATE, STATE_SIZE, WPTR, READY, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RIN
 CP_INLINE_ARGS, CP_PMC_ABI = 0xa4, 0xa8 # inline EXEC capacity, PMC ABI version << 16 | largest PMC row, zero on older firmware
 RING_DEPTH, RING_ENTRY = 64, 8 # in dwords: the address of a cmdbuf, its bytes
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY = 64, 1, 3, 4, 5, 7
+PKT_LINK, DMA_LINK_ABI = 8, 0xac
+# NoC0 x of Ethernet channel n, y=1. ERISC0 runs vendor firmware.
+ETH_X = (1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10)
+ERISC_PC, ERISC_RESET, ERISC_CODE, LINK_BOX = 0xffb14008, 1 << 12, 0x20000, 0x2c000
+SET_NOC_CLEANUP = 14
 MAX_COPY = 1 << 30
 # logical worker (x, y) to its translated NoC coords: NoC x 8 and 9 aren't Tensix
 def tile(x:int, y:int) -> tuple[int, int]: return x + (1 if x < 7 else 3), y + 2
@@ -98,6 +103,17 @@ class TTQueue(HWQueue): # the CP's compute queue and the DMA core's copy queue: 
   def copy(self, dst:UOp, src:UOp, sz:int|UOp):
     for off, nb in ([(0, sz)] if isinstance(sz, UOp) else [(off, min(sz - off, MAX_COPY)) for off in range(0, sz, MAX_COPY)]):
       self.pkt(PKT_COPY, 0, *(a + UOp.const(off, dtypes.uint64) if off else a for a in (dst.getaddr(self.devs), src.getaddr(self.devs))), nb)
+
+  q_rewrite = HWQueue.q_rewrite + PatternMatcher([
+    (UPat(Ops.CALL, src=(UPat.native("tt_send"), UPat(name="buf"))), lambda ctx, buf: ctx.link(buf, True)),
+    (UPat(Ops.CALL, src=(UPat.native("tt_recv"), UPat(name="buf"))), lambda ctx, buf: ctx.link(buf, False)),
+  ])
+
+  def link(self, buf:UOp, send:bool):
+    coord = int(Device.target_for(self.devs[0]).get("link"))
+    size = buf.max_numel() * buf.dtype.itemsize
+    for off in range(0, size, MAX_COPY):
+      self.pkt(PKT_LINK, int(send), buf.getaddr(self.devs) + UOp.const(off, dtypes.u64), min(MAX_COPY, size - off), coord)
 
   def submit(self, cmdbuf:UOp) -> UOp:
     base, off = cmdbuf.buffer_view
@@ -371,11 +387,40 @@ class KMDIface:
 
   def wait_for(self, core:tuple[int, int], addr:int): until(f"TT core {core} to boot", lambda: self.read32(core, addr) == 1, 5.0)
 
+  erisc:tuple[tuple[int, int], int]|None = None
+
+  def start_link(self, core:tuple[int, int]):
+    held = self.read32(core, SOFT_RESET)
+    if held & RESET_BRISC or not held & ERISC_RESET: raise RuntimeError(f"cannot take ownership of ERISC1 on {core} ({held:#x})")
+    if self.read32(self.dma, DMA_LINK_ABI) != 1: raise RuntimeError("TT-link needs matching DMA firmware: run make")
+    image = fw.load_fw("erisc.bin")
+    if not 0 < len(image) <= 0x8000: raise ValueError("invalid ERISC image size")
+    self.at(core, LINK_BOX)[:0x2000] = bytes(0x2000)
+    self.at(core, ERISC_CODE)[:len(image)] = image
+    if self.at(core, ERISC_CODE)[:len(image)] != image: raise RuntimeError("ERISC image readback mismatch")
+    self.write32(core, ERISC_PC, ERISC_CODE)
+    # KMD parks ERISC1 even if the process is killed.
+    self.ioctl(SET_NOC_CLEANUP, "IIBBBBIQQ", 32, 0, 1, *core, 0, 0, SOFT_RESET, held)
+    self.erisc = core, held
+    self.write32(core, SOFT_RESET, held & ~ERISC_RESET)
+    self.wait_for(core, LINK_BOX)
+    if self.read32(core, LINK_BOX + 4) != 1: raise RuntimeError("TT-link needs matching ERISC firmware: run make")
+    for rect in self.rects: self.write32(rect, cfg.LINK_NOC, 1 << 30 | core[1] << 6 | core[0])
+
+  def stop_link(self):
+    if self.erisc is None: return
+    core, held = self.erisc
+    self.write32(core, SOFT_RESET, held)
+    self.ioctl(SET_NOC_CLEANUP, "IIBBBBIQQ", 32, 0, 0, 0, 0, 0, 0, 0, 0)
+    self.erisc = None
+
   def device_fini(self):
+    self.stop_link()
     self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
     self.set_power(False)
 
 class TTDevice(Compiled):
+  peer:TTDevice|None = None
   renderers = [TTRenderer]
   ifaces = [KMDIface]
   wait_timeout_ms = float(TT_TIMEOUT_MS)
@@ -406,6 +451,33 @@ class TTDevice(Compiled):
                                  for n in (STAGE_SLOTS * STAGE_CHUNK, 32))
     Compiled.link_bufs |= {to_name(device, "stage", "COPY:0"): self.stage, to_name(device, "stagectl", "COPY:0"): self.stagectl}
     self.reset_stage()
+    if (ch:=getenv("TT_LINK", -1)) != -1 and device in ("TT", "TT:1"):
+      if not 0 <= ch < len(ETH_X): raise ValueError(f"invalid TT_LINK channel {ch}")
+      self.props["link"] = 64 + ETH_X[ch]
+      if (peer:=Device._opened_devices.get("TT:1" if device == "TT" else "TT")) is not None:
+        self.connect(peer, ch)
+        self.peer, peer.peer = peer, self
+
+  def connect(self, peer:TTDevice, ch:int):
+    core, pair = (ETH_X[ch], 1), (self.iface, peer.iface)
+    # Vendor boot_results_t: port_status, rx_link_up, local_info and remote_info.
+    # Match the physical channel and board IDs in both directions.
+    for a,b in (pair, pair[::-1]):
+      if a.read32(core, 0x7cc04) != 1 or a.read32(core, 0x7ce04) != 1:
+        raise RuntimeError(f"TT-link channel {ch} is down")
+      if a.at(core, 0x7cfe0, 'I')[:3] != b.at(core, 0x7cfc0, 'I')[:3]:
+        raise RuntimeError(f"TT-link channel {ch} does not connect TT and TT:1")
+    try:
+      for iface in pair: iface.start_link(core)
+    except BaseException:
+      for iface in pair: iface.stop_link()
+      raise
+
+  def finalize(self):
+    # The sender can retire while ERISC is still forwarding its last slots.
+    if self.peer is not None and self.peer.iface.erisc:
+      with contextlib.suppress(RuntimeError): self.peer.synchronize()
+    super().finalize()
 
   def _at_profile_finalize(self):
     # Sample the same wall clock as PKT_TIMESTAMP. No synthetic calibration kernel is needed.
@@ -440,11 +512,16 @@ class TTDevice(Compiled):
   def on_device_hang(self):
     msg = f"{self.device} hang detected: a queue did not finish in {self.wait_timeout_ms:.0f} ms"
     try:
-      self.iface.boot()
-      if self.pmc_names: pmc.configure(self.iface)
-      for put in self.puts: put[0] = 0
-      self.reset_stage()
-      from tinybh.runtime.device import Device
-      for tl in (x.timeline.host.view(fmt='Q') for x in (self, Device[host_of(self.device)])): tl[0] = tl[1]
+      # DMA and ERISC sequence numbers form one session across both cards.
+      # Park both ERISCs before any outstanding DRAM allocation can be reused.
+      devices = (self, self.peer) if self.peer is not None else (self,)
+      for dev in devices: dev.iface.stop_link()
+      for dev in devices:
+        dev.iface.boot()
+        if dev.pmc_names: pmc.configure(dev.iface)
+        for put in dev.puts: put[0] = 0
+        dev.reset_stage()
+      if self.peer is not None: self.connect(self.peer, getenv("TT_LINK", -1))
+      for tl in (x.timeline.host.view(fmt='Q') for x in (*devices, Device[host_of(self.device)])): tl[0] = tl[1]
     except Exception as e: msg += f"\nrecovery failed: {e!r}"
     raise RuntimeError(msg)

@@ -21,6 +21,7 @@
 // COL_SELF, and once the whole column is in the leader's NCRISC counts it into the CP's CP_WORK_DONE.
 #define COL_DONE         0x40     // atomic-inc target (a 16 B line)
 #define COL_SELF         0x50
+#define LINK_NOC         0x60     // TILE_ADDR high word for the local ERISC
 
 // BRISC restages a DRAM read whose source and L1 destination differ mod 64 here (lib.c q_move): a NoC read from DRAM keeps the
 // source's offset in its 64-byte word, so a buffer view at an odd offset would land shifted.
@@ -136,6 +137,8 @@
 #define PKT_SIGNAL       4        // p[2..3] address, p[4..5] value: store the u64 there
 #define PKT_TIMESTAMP    5        // p[2..3] address: store the u64 wall clock there
 #define PKT_COPY         7        // DMA core: p[2..6] = dst lo/hi, src lo/hi, bytes
+#define PKT_LINK         8        // DMA core: p[1] send, p[2..3] local address, p[4] bytes, p[5] Ethernet coord
+#define DMA_LINK_ABI     0xAC
 #define PKT_EXEC         1        // CP: p[2..3] program, p[4] its bytes, p[5..6] its id, p[1] inline bytes from p[8], continuing in whole packets
                                   // p[1] == 0: p[7..8] kernargs, p[9] their bytes
 

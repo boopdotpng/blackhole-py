@@ -16,12 +16,12 @@ from tinybh.compiler.linearizer import add_control_flow, linearize
 from tinybh.compiler.base import Estimates
 from tinybh.compiler import rv32
 from tinybh.compiler.rv32 import FENCE, RV32Renderer, RVOps, fw_call, mem_ld, mem_st, rodata
-from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, FIRST, L2, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, SFPMACRO, SFPU,
+from tinybh.compiler import (ADDR, adds, BCAST, BFP, BRISC, ELW, FIRST, L2, MATH, MVMUL, NCRISC, PACK, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
                                   SHARE, TILEIZE, TRANSPOSE, UNPACK, Role, Seq, dstrows as D, faces, load_lreg)
 from tinybh.compiler.lregs import FMT as SFPU_FMT, Compiled, SFPUError, compile_sfpu, lreg, lregs_of, written as lregs_written
 from tinybh.compiler.tensix import SETTLE, code, config, config_dyn, consumed, dyn, lower_trisc, tx
 from tinybh.hw import cfg, tensix as tt
-from tinybh.hw.program import CTRL_MAX, DATA_BASE, GRID_ROWS, KERNEL_CTRL, L1_END, PROG_READ_PORTS, Image, L1Overflow, kernarg_offsets
+from tinybh.hw.program import CTRL_MAX, DATA_BASE, GRID_ROWS, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS, Image, L1Overflow, kernarg_offsets
 from tinybh.ir.ops import AxisType, exec_alu, GroupOp, Ops, PatternMatcher, Ring, UOp, graph_rewrite, sint, smin, tracing
 from tinybh.ir.uir import render_uir
 
@@ -245,6 +245,10 @@ def lower_store(st:UOp) -> list[Op]:
             f"{prod(v.shape)} block floats unpack to as many floats of Dst, not {out.dtype} {out.shape}")
       if out.dtype is dtypes.float32 and v.dtype is dtypes.bfloat16: return through_srca(out, v)
       return [Op("todst", UNPACK, (base(args[0]),), (db,), out, (args[0], *operand(v)[1:]))]
+    if isinstance(c, EXCHANGE):
+      check((space, base(args[0]).addrspace) == (L1, L1) and out.shape == args[0].shape and out.dtype is args[0].dtype,
+            "exchange needs matching L1 views")
+      return [Op("exchange", BRISC, (base(args[0]),), (db,), whole(out), (whole(args[0]),), c)]
     if isinstance(c, SEND):
       check((space, base(args[0]).addrspace) == (L1, L1) and out.shape == args[0].shape and out.dtype is args[0].dtype,
             f"send moves L1 to L1 as it is, not {args[0].dtype} {args[0].shape} to {out.dtype} {out.shape}")
@@ -644,7 +648,17 @@ class Lower(Loops):
             f"what another core sends to {self.bufs[o.writes[0]].name} fills a whole slot of it, which nothing else writes")
       self.sent[o], at = at, at + 16
     self.stream_args = round_up(at, 64)
-    self.ctrl = self.stream_args + 128 - KERNEL_CTRL
+    self.exchange_bytes = self.rounds = 0
+    for o,path in self.path.items():
+      if o.kind != "exchange": continue
+      check(self.cores > 0 and const(self.cores_uop) is not None and all(isinstance(l.n, int) and l.cond is None for l in path),
+            "exchange needs fixed cores and unconditional, fixed-trip loops")
+      n = nbytes(o.out)
+      check(n > 0 and n % 64 == 0 and self.exchange_bytes in (0, n), "exchange needs one size per kernel, in multiples of 64 bytes")
+      self.exchange_bytes = n
+      self.rounds += prod(int(l.n) for l in path)
+    self.exchange_ctrl = self.stream_args + 128
+    self.ctrl = self.exchange_ctrl + (32 if self.exchange_bytes else 0) - KERNEL_CTRL
     check(self.ctrl <= CTRL_MAX, "too many L1 hand-overs")
 
   def check_loads(self):
@@ -1211,6 +1225,19 @@ class Lower(Loops):
     return [*pre, *self.gate(num(me.ne(lead)), [fw_call(cfg.FW_BCAST, plus(mul(me, 16), line), 0, coord, 0, 0)]),
             *self.gate(num(me.eq(lead)), [wait_all, fw_call(FW_SHARE, p, off, at, n, *done, rect)])]
 
+  def exchange(self, op:Op) -> list[UOp]:
+    src, dst, desc = op.args[0], op.out, self.exchange_ctrl
+    check(all(v % 64 == 0 for u in (src, dst) for v in self.l1_addr(u).values()), "exchange requires 64-byte aligned L1 views")
+    a,b = self.bufs[base(src)], self.bufs[base(dst)]
+    check(a.at + a.size <= b.at or b.at + b.size <= a.at or self.addr(src) is self.addr(dst),
+          "exchange needs separate source and destination buffers or the same in-place view")
+    # One atomic 16-byte request. ERISC writes the completion behind the
+    # last incoming payload. Wait before releasing either local CB slot.
+    vals = (self.addr(src), self.addr(dst) + (mem_ld(cfg.CORE_NOC, dt=dtypes.int) << 21), nbytes(src), self.cores << 16 | (desc + 16))
+    return [fw_call(cfg.FW_WAIT, 0, 0), mem_st(desc + 16, 0), *(mem_st(desc + 4*i, v) for i,v in enumerate(vals)), FENCE,
+            fw_call(cfg.FW_WRITE, cfg.LINK_WORK + mem_ld(cfg.CORE_ID)*16, mem_ld(cfg.LINK_NOC), desc, 16),
+            fw_call(cfg.FW_WAIT, desc + 16, 1), FENCE]
+
   def send(self, op:Op, posts:list[Edge]) -> list[UOp]:
     """Each core tells the one that sends to it that its slot is free, then waits for the same from the one it sends to. The data brings with it
     the post of the slot's counter there: only a core that gets nothing posts that itself"""
@@ -1298,6 +1325,9 @@ class Lower(Loops):
           elif isinstance(x.n, int) and x.n == 1: out += [u.substitute(none) for u in b_]
           else: out += [r, *b_, UOp(Ops.NOOP).end(r)]
           if x in self.counts: out += [mem_st(self.counts[x] + 4*t, plus(self.count(x), x.n)), FENCE]
+        elif x.kind == "exchange":
+          for e in waits: out += self.wait(e)
+          out += self.exchange(x)
         elif x.kind == "send":
           for e in waits: out += self.wait(e)
           out += self.send(x, posts)
@@ -1372,7 +1402,7 @@ class Lower(Loops):
         l1 += size
         if isinstance(o.code, SHARE): size //= max(1, int(o.args[1].vmin))
         traffic[key] = smin(traffic.get(key, 0) + size, buf.max_numel() * buf.dtype.itemsize)
-      elif o.kind in ("unpack", "pack", "send"): l1 += count * nbytes(o.out)
+      elif o.kind in ("unpack", "pack", "send", "exchange"): l1 += count * nbytes(o.out)
       elif o.kind == "todst": l1 += count * nbytes(o.args[0])
     return Estimates(flops, l1, sum(traffic.values())).simplify()
 
@@ -1492,6 +1522,9 @@ def _assemble(sink:UOp) -> tuple[bytes, Estimates|None]:
     trace_schedule(k, info:=streams_info(k, sink, estimates))
     if tracing: tracing[-1].info = info
   img.active, img.flags = k.cores, PROG_READ_PORTS if k.reads_more() else 0
+  if k.exchange_bytes:
+    img.flags |= PROG_EXCHANGE
+    img.exchange = (k.exchange_bytes, k.rounds)
   img.bss = (KERNEL_CTRL, KERNEL_CTRL + k.ctrl)
   if DEBUG >= 3:
     print("\n".join([f"TT: {sink.arg.name} on {k.cores} cores", *(f"  {hex(b.at) if b.l1 else f'row {b.at}':>8}  {b.name}" for b in k.bufs.values()),

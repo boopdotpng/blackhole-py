@@ -1,4 +1,5 @@
 #include "noc.h"
+#include "link.h"
 
 #define NIU DMA_ENGINE
 #define DMA_CAP 32
@@ -134,8 +135,22 @@ static void hcq_copy(const u32 *p) {
   WAIT_SLOW(read32(DMA_COPY_DONE) == seq);
 }
 
+// The ERISC moves DRAM directly. Ring its doorbell after the descriptor
+// lands and retire the HCQ packet only when all local accesses are done.
+static void hcq_link(const u32 *p) {
+  static u32 seq;
+  u32 eth = TILE_ADDR(p[5]);
+  for (u32 i = 0; i < 4; i++) write32(DMA_SCRATCH + i * 4, p[i + 1]);
+  fence();
+  noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
+  write32(DMA_SCRATCH, ++seq);
+  noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
+  do { noc_read(LINK_DONE, eth, 0, 4, DMA_SCRATCH); } while (read32(DMA_SCRATCH) != seq);
+}
+
 static void packet(const u32 *p) {
   if (p[0] == PKT_COPY) hcq_copy(p);
+  else if (p[0] == PKT_LINK) hcq_link(p);
   else queue_packet(p, DMA_SCRATCH);
 }
 
@@ -152,6 +167,7 @@ NORETURN _dma_boot(void) {
   fence();
   write32(SOFT_RESET, RESET_ALL & ~(RESET_BRISC | RESET_NCRISC));
   WAIT_FAST(read32(DMA_NCRISC_SYNC) == 2);
+  write32(DMA_LINK_ABI, 1);
   queue_run(DMA_RING, DMA_CMDBUF_STAGE, DMA_CMDBUF_CHUNK, packet, 0);
 }
 

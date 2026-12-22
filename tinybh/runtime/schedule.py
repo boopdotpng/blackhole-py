@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinybh.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinybh.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, Context, panic, prod
-from tinybh.helpers import DEV, all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
+from tinybh.helpers import DEV, to_tuple, all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinybh.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinybh.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinybh.ir.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, trace_kernel, KernelInfo, ProgramInfo, GroupOp, AxisType
@@ -580,7 +580,9 @@ def copy_kernel_to_store(ctx:UOp, dst:UOp, src:UOp, i:UOp, j:UOp, r:UOp|None=Non
 
 def simplify_copy_kernel(call:UOp, ast:UOp, dst:UOp, src:UOp):
   # NOTE: this is a codegen for SDMA devices
-  if dst.is_virtual or src.is_virtual or (dst.device == src.device and not dst.on_disk()): return None
+  # Sharding also creates local copies into each lane. TT runs these on DMA.
+  if dst.is_virtual or src.is_virtual: return None
+  if dst.device == src.device and not dst.on_disk() and not all(d and d.split(":")[0] == "TT" for d in to_tuple(dst.device)): return None
   sink = graph_rewrite(ast, sym+pm_mops+pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges in copy")
   # a kernel whose simplified body is not a copy goes to codegen unchanged
   return pm_copy_kernel.rewrite(sink, ctx=call)

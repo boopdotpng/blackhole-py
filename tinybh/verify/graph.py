@@ -17,7 +17,7 @@ All error budgets use the exact `ERR_SCALE = 2^24` fixed-point calculus proved i
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
-from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, NATIVES, PACKER, RAW, SCALAR, SEND, SFPMACRO, SFPU,
+from tinybh.compiler import (ADDR, BCAST, BFP, ELW, FIRST, L2, MVMUL, NATIVES, PACKER, RAW, SCALAR, SEND, EXCHANGE, SFPMACRO, SFPU,
                              SHARE, TILEIZE, TRANSPOSE)
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.hw import cfg
@@ -27,7 +27,7 @@ ERR_SCALE = 1 << 24  # 16,777,216 (matches Blackhole.Precision.ERR_SCALE)
 LANE_ALIGN_ERR = 8192  # 2^-11: 10-fractional-bit 8-multiplier lane alignment (MatrixUnitArithmetic.md)
 
 # Every Layer-1 NATIVE in tinybh.compiler.NATIVES explicitly accounted for by this analyzer
-HANDLED_NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, RAW, L2)
+HANDLED_NATIVES = (MVMUL, ELW, TRANSPOSE, BFP, TILEIZE, FIRST, ADDR, SCALAR, BCAST, SFPU, SFPMACRO, PACKER, SHARE, SEND, EXCHANGE, RAW, L2)
 
 MANTISSA_BITS: dict[str, int] = {
   "f32": 23, "tf32": 10, "fp16": 10, "bf16": 7, "bfp8": 7, "bfp4": 3, "fp8e4m3": 3, "fp8e5m2": 2, "i32": 31,
@@ -258,6 +258,8 @@ def analyze_kernel(sink:UOp) -> GraphReport:
       if isinstance(c, SHARE):
         rep.has_mcast = True
         rep.steps.append(GraphStep("mcast", f"DRAM -> L1 mcast ({dst_fmt} {dst_u.shape})", f".mcast .{dst_fmt}", 0))
+      elif isinstance(c, EXCHANGE):
+        raise NotImplementedError("exchange needs both chips' graphs to verify the received values")
       elif isinstance(c, SEND):
         rep.steps.append(GraphStep("send", f"L1 -> L1 send ({dst_fmt} {dst_u.shape})", f".send .{dst_fmt}", 0))
       elif isinstance(c, PACKER):

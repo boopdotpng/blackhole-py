@@ -19,12 +19,15 @@ TENSIX_CFG = 0xFFEF0000       # Shared Config bank, 4 bytes per word (BRISC/TRIS
 CORE_X = 0x10                 # logical worker column (0..GRID_X-1), written by BRISC at boot
 CORE_Y = 0x14                 # logical worker row (0..9), written by BRISC at boot
 CORE_ID = 0x18                # dense worker index 0..cores-1, written by BRISC at boot
+LINK_NOC = 0x60               # TILE_ADDR high word of this device's ERISC
+LINK_WORK = 0x2C100           # Ethernet L1 request array (fw link.h)
 CORE_NOC = 0x1C               # translated NoC0 coord (y << 6 | x)
 GRID_X = 0x20                 # logical worker columns
 GRID_Y = 0x24                 # logical worker rows (10)
 NUM_WORKERS = 0x28            # active participants (cores 0..N-1)
 
 # Resident NoC library jump table in worker L1 (fw hw.h FW_*, lib.c)
+FW_WRITE = 0x218
 FW_DMA, FW_DMA2D, FW_WAIT, FW_BCAST, FW_INDEXED, FW_SEND = 0x200, 0x204, 0x208, 0x20C, 0x210, 0x21C
 NO_LIMIT = 0xFFFFFFFF
 

@@ -23,11 +23,14 @@ class HCQInfo:
 
 def get_call_arg_uops(call:UOp) -> tuple[UOp, ...]: return tuple(s for s in call.src[1:] if s.addrspace is not AddrSpace.ALU)
 
+def is_link(c:UOp) -> bool: return c.body.op is Ops.NATIVE and c.body.arg.code in ("tt_send", "tt_recv")
+
 def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   ast = call.body
   if call.arg.hcq is not None: return (), ()
   if ast.op is Ops.PROGRAM: return tuple(ast.arg.outs), tuple(ast.arg.ins)
   if ast.op is Ops.STORE: return (0,), (1,)
+  if is_link(call): return ((0,), ()) if ast.arg.code == "tt_recv" else ((), (0,))
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return (0,), tuple(range(1, len(get_call_arg_uops(call))))
   return (), ()
 
@@ -37,6 +40,7 @@ def get_call_name(call:UOp, var_vals:dict[str, int]|None=None) -> str:
 
   ast, args = call.body, get_call_arg_uops(call)
   if ast.op is Ops.PROGRAM: return ast.src[0].arg.name
+  if is_link(call): return colored(f"{ast.arg.code} {_uop_sz_to_str(args[0])}", "yellow")
   if ast.op is Ops.STORE: return colored(f"copy {_uop_sz_to_str(args[0]):>10}, {_dev_str(args[0]):>7s} <- {_dev_str(args[1]):7s}", "yellow")
   if ast.op is Ops.NATIVE and ast.arg.code == "encdec": return colored(f"enc/dec {_uop_sz_to_str(args[0])}", "yellow")
   raise NotImplementedError("get_call_name is not implemented")
@@ -45,13 +49,13 @@ def estimate_uop(call:UOp) -> Estimates:
   call = call.without_after
   if call.arg.hcq is not None: return call.arg.hcq.estimates
   if (ast:=call.body).op is Ops.PROGRAM and (est:=ast.src[0].arg.estimates): return Estimates(*map(call.bind_symbols, (est.ops, est.lds, est.mem)))
-  if ast.op is Ops.STORE or (ast.op is Ops.NATIVE and ast.arg.code == "encdec"):
+  if ast.op is Ops.STORE or is_link(call) or (ast.op is Ops.NATIVE and ast.arg.code == "encdec"):
     return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
   return Estimates()
 
 def get_enqueue_dev(call:UOp) -> str|None:
   if call.op is not Ops.CALL or call.arg.hcq is not None: return None
-  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
+  if call.body.op not in (Ops.PROGRAM, Ops.STORE) and not is_link(call) and not (call.body.op is Ops.NATIVE and call.body.arg.code == "encdec"): return None
   if call.body.op is Ops.STORE and (d:=Device.canonicalize(to_tuple(call.device)[0])).split(":")[0] in HCQ_DEVS: return d
   dev = Device.canonicalize(to_tuple(get_call_arg_uops(call)[0].device)[0])
   return None if dev.split(":")[0] not in HCQ_DEVS else dev
@@ -174,6 +178,12 @@ def stage_copy(call:UOp, dst:UOp, src:UOp) -> UOp|None:
   devs = [Device.canonicalize(to_tuple(b.device)[0]) for b in (dst, src)]
   if any(d.startswith("RDMA") for d in devs): return None # over the nic
   if not (device:=get_enqueue_dev(call)): return None
+
+  # TT-link has no remote address space. The two local DMA queues
+  # rendezvous in copy order, each tracking only its own buffer.
+  if set(devs) == {"TT", "TT:1"} and all(Device.target_for(d).get("link", 0) for d in devs):
+    if dst.max_numel()*dst.dtype.itemsize != src.max_numel()*src.dtype.itemsize: raise ValueError("TT-link copy size mismatch")
+    return UOp(Ops.LINEAR, src=(ins("tt_send", src), ins("tt_recv", dst)))
 
   host, peer = host_of(device), peer_group(device)
   mappable = HOST_DEVS
@@ -332,6 +342,15 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   return sink.call(*(ctx.slots.values() if ctx.profile else ()), hcq=info)
 
+def exchange_signature(c:UOp, dev:str) -> tuple[int, int, int]|None:
+  if c.body.op is not Ops.PROGRAM or dev.split(":")[0] != "TT": return None
+  from tinybh.hw.program import PROG_EXCHANGE
+  cores, flags, size, rounds = struct.unpack_from("<4I", c.body.src[3].arg, 24)
+  if not flags & PROG_EXCHANGE: return None
+  if dev not in ("TT", "TT:1") or not Device.target_for(dev).get("link", 0):
+    raise ValueError("exchange requires TT_LINK connecting TT and TT:1")
+  return cores, size, rounds
+
 def sched_batches(l:UOp, profile:bool) -> UOp:
   copies = [c for c in l.src if c.body.op is Ops.STORE]
   ring = sorted({Device.canonicalize(d) for c in copies for b in get_call_arg_uops(c) for d in to_tuple(b.device) if d.split(":")[0] in HCQ_DEVS})
@@ -341,6 +360,7 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
   def queue_for(c:UOp) -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
+    if is_link(c): return "COPY:0"
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
@@ -349,6 +369,22 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
     if not hcq: srcs += [c for c, _ in grp]
     else:
       run = [(c, unwrap(d)) for c, d in grp]
+      exchanges = {c:s for c,d in run if (s:=exchange_signature(c, d)) is not None}
+      if exchanges or any(is_link(c) for c, _ in run):
+        # Submit both ends before any host wait. A TT host copy feeds
+        # its stage synchronously, so keep it outside these batches.
+        def group(cd):
+          c, d = cd
+          # The copy and compute queues share the same ERISC rings.
+          if exchanges and is_link(c): return "link"
+          return d if any(b.device.split(":")[0] in HOST_DEVS for b in get_call_arg_uops(c)) else None
+        for _, it in itertools.groupby(run, group):
+          chunk = list(it)
+          if exchanges:
+            a,b = ([exchanges[c] for c,d in chunk if d == dev and c in exchanges] for dev in ("TT", "TT:1"))
+            if a != b: raise ValueError(f"exchange requires matching TT and TT:1 kernels in one realize: {a} vs {b}")
+          srcs.append(_finalize_batch(BatchCtx([(c, d, queue_for(c)) for c, d in chunk], profile)))
+        continue
       peers = {d: peer_group(d) for d in dedup(d for _, d in run)}
       batches = [[(c, d, queue_for(c)) for c, d in run if peers[d] == pg] for pg in dedup(peers.values())]
       srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]

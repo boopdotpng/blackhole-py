@@ -8,9 +8,50 @@ Minimal resident RISC-V (RV32IM) firmware for tinygrad's Tenstorrent Blackhole b
 |---|---|---:|---:|---|
 | `cp.bin` | CP BRISC, (right, 10) | `0x0200` | `0x3E00` | HCQ2 compute queue, program cache and multicast dispatch |
 | `dma0.bin` | DMA core BRISC, (right, 11) | `0x0200` | `0x3E00` | HCQ2 copy queue (engine 0) |
+| `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x8000` | Optional TT-link DRAM and worker L1 streaming |
 | `dma1.bin` | DMA core NCRISC | `0x4000` | `0x4000` | Parallel DRAM/PCIe DMA engine (engine 1) |
 | `lib.bin` | Tensix workers | `0x0200` | `0x3800` | The NoC library kernels call through its jump table (below) |
 | `worker.bin` | Tensix workers (all 5 RISCs) | `0x3A00` | `0x1000` | Tensix and NoC reset, two execution slots and direct completion signals |
+
+## TT-link copy protocol
+
+HCQ pairs a send on the source DMA queue with a receive on the destination DMA queue, in the
+same order on both sides. Each `PKT_LINK` has a direction, local DRAM address, byte count and
+local Ethernet coordinate. The DMA BRISC writes a descriptor and then a doorbell on NoC0.
+It waits for ERISC1 to finish accessing the local buffer before retiring the packet. This
+lets the regular HCQ dependency tracker order compute and copies on each card.
+
+ERISC1 uses NoC1 for DRAM and TX queue 2 for TT-link. ERISC0 keeps running the vendor firmware.
+[link.h](src/link.h) places two circular buffers of eight 16 KiB slots below the vendor region.
+The send and receive sequence numbers start at 1 and persist across packets and JIT replays.
+
+1. To send sequence `n`, wait for credit `n - 8` in slot `n % 8`. The first eight credits are
+   initialized at boot. Read up to three slots ahead directly from striped DRAM.
+2. After the NoC reads complete, send a slot with a 16-byte trailer containing the sequence
+   and valid byte count. A short tail sends the trailer separately on the same ordered queue.
+3. The receiver checks the trailer, issues up to two DRAM writes concurrently and sends the
+   trailer back as credit only after the corresponding writes are acknowledged.
+
+A sender can reuse its source DRAM once the reads finish. The receiver's timeline covers delivery.
+The host installs a KMD cleanup action to return ERISC1 to reset when the device file closes.
+
+### Worker exchanges
+
+HCQ checks the worker count, bytes and round count in each paired program header before submission.
+It puts DRAM link copies in separate batches so they cannot race the kernels for the rings.
+
+Each BRISC drains earlier reads and uses `FW_WRITE` on NoC0 to publish one aligned 16-byte request at
+`LINK_WORK(CORE_ID)`. Its words hold the source address, destination address with the local NoC coordinate
+in bits 31..21, byte count, and worker count above the 16-bit completion address. ERISC1 visits workers in
+order, using NoC1 to read the source directly into TX slots and write RX slots into the destination. It
+clears the request and writes a 1 behind the last payload on the same static VC. BRISC waits for that
+word before releasing the source or posting the destination to a consumer.
+
+The duplex loop issues a read at step `j`, sends packet `j-2`, receives `j-4` and retires write `j-6`.
+Before sending packet `k+8`, the peer has received our packet `k+5`, which we could send only after
+retiring our receive of `k`. The eight slots therefore provide backpressure without a return message on
+every packet. The first use of each slot waits for its previous credit and the last use returns one.
+This also works when the two directions start at different sequence numbers after a one-way copy.
 
 ## Compute queue
 
@@ -88,7 +129,7 @@ Requires `clang` (with RISC-V target), `lld`, and `llvm-objcopy`:
 make
 ```
 
-Artifacts are written to `build/{dma0,dma1,cp,worker,lib}.bin` along with their SHA-256 digests.
+Artifacts are written to `build/{erisc,dma0,dma1,cp,worker,lib}.bin` along with their SHA-256 digests.
 
 ## Local Development with tinygrad
 

@@ -14,6 +14,7 @@ from tinybh.helpers import round_up
 KERNEL_CTRL, CTRL_MAX, PROG_SLOT_BYTES, L1_END = 0x5000, 0xA00, 0xC000, 0x180000
 DATA_BASE = KERNEL_CTRL + CTRL_MAX + 2 * PROG_SLOT_BYTES  # the CB rings, and any L1 address a kernel places itself
 PROG_HDR_BYTES = 64
+PROG_EXCHANGE = 8  # host reads bytes per worker and rounds at offsets 32 and 36 before CP reuses the header
 PROG_DMA_ONLY = 1  # no TRISC work, leave Tensix state untouched
 PROG_READ_PORTS = 4  # DRAM reads get a second endpoint per bank (about 500 GB/s, not 425) and writes one (300, not 440)
 # Code is linked at LINK_BASE and only ever refers to itself PC-relative (jal, auipc), so it runs in either arena. Calls below
@@ -52,6 +53,7 @@ class Image:
   """One kernel's program binary linker (position-independent code, rodata, and 64B header)."""
   def __init__(self):
     self.active = self.flags = 0
+    self.exchange:tuple[int, int] = (0, 0)
     self.low, self.high = LINK_BASE + PROG_HDR_BYTES, L1_END
     self.segments: list[tuple[int, bytes]] = []
     self.bss: tuple[int, int] = (0, 0)
@@ -78,6 +80,7 @@ class Image:
     ctrl = self.bss[1] - self.bss[0] if self.bss[1] else 0
     if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
     out = bytearray(struct.pack("<8I", *(e - LINK_BASE for e in entries), round_up(ctrl, 16), self.active, self.flags).ljust(PROG_HDR_BYTES, b"\0"))
+    if self.flags & PROG_EXCHANGE: struct.pack_into("<II", out, 32, *self.exchange)
     for addr, data in self.segments:
       off = addr - LINK_BASE
       out += bytes(off - len(out))
