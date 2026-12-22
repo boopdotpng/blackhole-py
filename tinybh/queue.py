@@ -304,8 +304,12 @@ class CommandGraph:
 
   def exec(self, card:Card, prog:Program, args:bytes|Sequence[Mem|int|Param]=b"", *,
            reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str=""):
-    self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args),
-                        tuple(_span(m) for m in reads), tuple(_span(m) for m in writes)))
+    if not reads and not writes and not isinstance(args, (bytes, bytearray)):
+      mems = tuple(_span(m) for m in args if isinstance(m, Mem))
+      r_spans, w_spans = mems, mems
+    else:
+      r_spans, w_spans = tuple(_span(m) for m in reads), tuple(_span(m) for m in writes)
+    self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args), r_spans, w_spans))
 
   def copy(self, dst:Mem|memoryview|bytearray, src:Mem|memoryview|bytearray, *,
            nbytes:int|None=None, via:str|None=None, max_links:int|None=None, timed:bool=False, name:str=""):
