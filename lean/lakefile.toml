@@ -1,0 +1,6 @@
+name = "blackhole"
+version = "0.1.0"
+defaultTargets = ["Blackhole"]
+
+[[lean_lib]]
+name = "Blackhole"

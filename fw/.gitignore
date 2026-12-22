@@ -1,0 +1,5 @@
+build/
+*.elf
+*.bin
+*.ld
+__pycache__/

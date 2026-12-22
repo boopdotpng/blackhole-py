@@ -1,0 +1,447 @@
+"""What the TT kernel compiler refuses, and what it decides. No card needed."""
+import math, unittest
+from tinybh import Tensor, Variable, dtypes
+from tinybh.codegen.hcq2 import layout_args
+from tinybh.dtype import AddrSpace
+from tinybh.renderer import rv32
+from tinybh.renderer.rv32 import fw_call, mem_ld, mem_st
+from tinybh.renderer.tt import (accumulate, addr, bfp, Broadcast, config, coord, core_id, core_x, core_y, dst, dst_bcast, dst_bitcast, dst_reduce,
+                                  dstrows as D, dyn, elwadd, first, kernel, kernel_5risc, l1, load_lreg, load_uir, lower, lregs as L, MATH, mcast_row,
+                                  mvmul, PACK, put, raw_rv32, raw_tensix, relu, run_kernel, scalar, send, Seq, sfpmacro, sfpu, SfpuFormat, share,
+                                  tensix as B, tileize, tiles, transpose, tx, UNPACK, when)
+from tinybh.renderer.tt.lower import BRISC, L1Overflow, Lower, NCRISC, Unsupported
+from tinybh.renderer.tt import math as M
+from tinybh.runtime.autogen.tt import cfg, tensix as tt
+from tinybh.runtime.support.tt.program import DATA_BASE, L1_END, kernarg_offsets, scalar_dtype
+from tinybh.uop.ops import Ops, ProgramInfo, UOp
+from tinybh.uop.uir import render_uir
+from examples.gemv import gemv
+from examples.matmul import Plan, matmul
+
+F32, BF16 = dtypes.float32, dtypes.bfloat16
+def build(fxn, *shapes, cores=1) -> UOp:
+  ps = [UOp.param(i, F32, math.prod(s)) for i,s in enumerate(shapes)]
+  return kernel("t", lambda *ps: fxn(*(tiles(p, *s[:-2], rows=s[-2]) for p,s in zip(ps, shapes))), cores)(*ps)
+T = (1, 16, 16)
+def one(op): return build(lambda y, x: y.store(put(l1(1, dtype=F32), op(put(l1(1, dtype=F32), x)))), T, T)
+
+class TestChecks(unittest.TestCase):
+  def refuses(self, msg:str, sink, err=Unsupported):
+    with self.assertRaisesRegex(err, msg): lower.compile_kernel(sink)
+  def test_width(self):
+    # the same rows, written as 32 bit and read as 16
+    def op(x):
+      d = put(dst(1, depth=1), x)
+      return dst(1, at=0, dtype=BF16, depth=1).after(d)
+    self.refuses("the widths have different layouts", one(op))
+  def test_format(self):
+    def op(x):
+      d = put(dst(1, depth=1), x)
+      return put(e:=dst(1, at=4, dtype=F32, depth=1), sfpu(lambda v: v.cast(F32), dst(1, dtype=dtypes.int32, depth=1).after(d, e)))
+    self.refuses("use dst_bitcast", one(op))
+  def test_bitcast(self):
+    def op(x):
+      i = put(dst(1, at=1, dtype=dtypes.int32, depth=1), sfpu(lambda v: v + 1, dst_bitcast(put(dst(1, depth=1), x), dtypes.int32)))
+      return dst_bitcast(i, F32)
+    lower.compile_kernel(one(op))
+  def test_never_written(self): self.refuses("nothing wrote", one(lambda x: put(d:=dst(1, depth=1), relu(d))))
+  def test_sfpu_of_zeroed(self):
+    def op(x):
+      d = dst(1, depth=1)
+      return put(d, relu(d.after(d.store(UOp.const(0.0, F32).expand(d.shape)))))
+    self.refuses("only zeroed", one(op))
+  def test_dst_size(self):
+    self.refuses("16 fit at depth 2", one(lambda x: put(dst(1, at=16), x)))
+    self.refuses("32 fit at depth 2", one(lambda x: put(dst(1, at=32, dtype=BF16), x)))
+    lower.compile_kernel(one(lambda x: put(dst(1, at=31, depth=1), x)))
+  def test_unpack_to_dst_beside_the_fpu(self):
+    # both write Dst through one port, so whatever rows they write the later waits for the earlier, in a loop also for the last time around
+    def kern(y, x):
+      i, a = UOp.range(4, 0), put(l1(1, dtype=F32), x)
+      f = dst(1, depth=1)
+      f = put(f, elwadd(a, a, f.after(i)))
+      return y.store(put(l1(1, dtype=F32), put(dst(1, at=8, depth=1), a.after(f)))).end(i)
+    s = build(kern, T, T)
+    es = [(e.p, e.c, e.lag) for e in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).es if e.name == "Dst's write port"]
+    self.assertEqual(es, [(MATH, UNPACK, 0), (UNPACK, MATH, 1)])
+  def test_dst_in_loops_and_whens(self):
+    X = (4, 16, 16)
+    def kern(body): return build(lambda y, x: body(y, put(l1(1, dtype=F32), x[0].reshape(T)), core_id(4)), T, X, cores=4)
+    def done(y, d): return y.store(put(l1(1, dtype=F32), d))
+    def when_one(y, a, c):
+      d = dst(1, depth=1)
+      return done(y, d.after(when(c < 2, d.store(a))))
+    self.refuses("nothing wrote, if the loop or when", kern(when_one))
+    def same_when(y, a, c, other=lambda c: c < 2):
+      d, g = dst(1, depth=1), when(other(c))
+      return y.after(g).store(put(l1(1, dtype=F32).after(g), d.after(when(c < 2, d.store(a))))).end(g)
+    lower.compile_kernel(kern(same_when))
+    self.refuses("nothing wrote, if the loop or when", kern(lambda y, a, c: same_when(y, a, c, lambda c: c < 3)))
+    def loop_of(n):
+      def body(y, a, c):
+        i, d = UOp.range(n(c), 0), dst(1, depth=1)
+        return done(y, d.after(d.after(i).store(a).end(i)))
+      return kern(body)
+    self.refuses("nothing wrote, if the loop or when", loop_of(lambda c: c))
+    lower.compile_kernel(loop_of(lambda c: c + 1))
+    # fine the first time around, but by the next a later op of the loop has written the rows as bf16
+    def wraps(y, a, c):
+      i, d, e = UOp.range(3, 0), put(dst(1, depth=1), a), dst(1, dtype=BF16, depth=1)
+      o = l1(1, dtype=F32)
+      packed = o.store(dst(1, depth=1).after(d, i))
+      return y.store(o.after(e.store(put(l1(1, dtype=BF16), d).after(packed)).end(i)))
+    self.refuses("the widths have different layouts", kern(wraps))
+  def test_too_many_lregs(self):
+    def nine(v):
+      ps = [v]
+      for _ in range(8): ps.append(ps[-1]*v)
+      return sum(ps[::-1][1:], ps[-1]*ps[0])
+    self.refuses("9 values live at once", one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(nine, d))))
+  def test_macro(self):
+    mad, ld = tt.SFPMAD(a=10, b=0, c=10), tt.SFPLOADMACRO(lreg=0, format=tt.SfpuFormat.FP32)
+    def go(seq, words=(ld,)): return one(lambda x: put(d:=put(dst(1, depth=1), x), sfpmacro(d, words, (mad,), (seq,))))
+    self.refuses("doesn't run on SIMPLE", go(Seq(simple=(0, 0))))
+    self.refuses("delay is at most 4", go(Seq(mad=(0, 0, 0xc0), store=(5, 0x40))))
+    self.refuses("the last word", go(Seq(), (ld, tt.SFPNOP())))
+  def test_raw_config(self):
+    self.refuses("config goes in config=", one(lambda x: put(d:=put(dst(1, depth=1), x),
+                                                             raw_tensix(d, MATH, (tt.RMWCIB0(mask=1, data=1, word=2),), d))))
+  def test_raw_dyn_config(self):
+    self.refuses("config goes in config=", one(lambda x: put(d:=put(dst(1, depth=1), x),
+                                                             raw_tensix(d, MATH, (dyn(tt.RMWCIB0(mask=1, word=2), core_id()),), d))))
+  def test_lreg(self):
+    def fill(n, d): return put(d, raw_tensix(d, MATH, load_lreg(n, core_id()), d))
+    def fill_const(n, d): return put(d, raw_tensix(d, MATH, (*load_lreg(0, core_id()), tt.SFPCONFIG(target=n)), d))
+    def use(n, d, f=lambda x: x): return put(d, sfpu(lambda x: f(x) + L.lreg(n), d))
+    def go(*steps, unpack=lambda x: put(dst(1, depth=1), x)):
+      def op(x):
+        d = unpack(x)
+        for s in steps: d = s(d)
+        return d
+      return one(op)
+    for n in (0, 5, 7, 12, 14):
+      lower.compile_kernel(go(lambda d: (fill if n < 8 else fill_const)(n, d), lambda d: use(n, d), lambda d: use(n, d)))
+    lower.compile_kernel(go(lambda d: use(8, d), lambda d: use(11, d)))
+    self.refuses("reads LReg 7, which nothing wrote", go(lambda d: use(7, d)))
+    # another op's LRegs, its constants through LReg 0 and in 12 to 14, a scalar's LReg, and a loop's own body in its next iteration
+    self.refuses("reads LReg 0, but the sfpu op", go(lambda d: fill(0, d), lambda d: put(d, relu(d)), lambda d: use(0, d)))
+    self.refuses("reads LReg 12, but the sfpu op", go(lambda d: fill_const(12, d), lambda d: put(d, sfpu(lambda v: v*3.0, d)),
+                                                      lambda d: use(12, d)))
+    self.refuses("reads LReg 7, but the sfpu op", go(lambda d: fill(7, d), lambda d: put(d, sfpu(lambda v, s: v*s.cast(F32), d, core_id())),
+                                                     lambda d: use(7, d)))
+    def looped(d):
+      d = fill(0, d)
+      i = UOp.range(4, 0)
+      return d.after(use(0, d.after(i), lambda x: x*3.0 + 0.7).src[1].end(i))
+    lower.compile_kernel(go(looped))
+    def loop_bad(d):
+      d = fill(0, d)
+      i = UOp.range(4, 0)
+      e = use(0, d.after(i))
+      return d.after(put(e, relu(e)).src[1].end(i))
+    self.refuses("reads LReg 0, but the sfpu op", go(loop_bad))
+    self.refuses("also LReg 7, which this expression names",
+                 go(lambda d: fill(7, d), lambda d: use(7, d, lambda v: L.transpose4(v, v+1.0, v+2.0, v+3.0)[0])))
+    self.refuses("two threads use the SFPU", go(lambda d: fill(7, d), lambda d: use(7, d), lambda d: put(d, relu(d, thread=PACK))))
+    def full(x):
+      ps = [x]
+      for _ in range(8): ps.append(ps[-1]*x)
+      return sum(ps[::-1][1:], ps[-1])
+    self.refuses("8 values live at once in 7 LRegs", go(lambda d: fill(7, d), lambda d: use(7, d, full)))
+  def test_lut(self):
+    def go(f): return one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(f, d)))
+    lower.compile_kernel(go(lambda v: M.tanh_fast(v) + M.tanh_fast(v*2.0)))
+    self.refuses("two lut6 tables", go(lambda v: M.tanh_fast(v) + L.lut6(v, (1.0,)*6, (0.5,)*6)))
+    self.refuses("transpose writes all of LReg 0 to 7, also LReg 0", go(lambda v: L.fold_rows(M.tanh_fast(v), Ops.ADD)))
+    self.refuses("a lut6 table needs LReg 4", one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(
+      lambda v: M.tanh_fast(v) + L.lreg(4), put(d, raw_tensix(d, MATH, load_lreg(4, core_id()), d))))))
+    self.refuses("values live at once in 2 LRegs", go(lambda v: M.tanh_fast(v)*v*M.exp(v)))
+    with self.assertRaisesRegex(L.SFPUError, "lut6 has no 1e-05"): go(lambda v: L.lut6(v, (1e-5,)*6, (0.5,)*6))
+  def test_within_dst(self):
+    def go(f, rows=16, n=1): return one(lambda x: put(e:=dst(1, at=4, depth=1), f(dst(n, depth=1, rows=rows).after(put(dst(1, depth=1), x)), e)))
+    lower.compile_kernel(go(lambda d, e: sfpu(lambda v: v + L.at(v, row=12, odd=True), d, like=e, span=0)))
+    self.refuses("reads operand 0, .* past its end", go(lambda d, e: sfpu(lambda v: v + L.at(v, row=4), d, like=e)))
+    self.refuses("reads operand 0, .* past its end", go(lambda d, e: sfpu(lambda v: L.at(v, tile=1), d, like=e, span=0)))
+    self.refuses("reads operand 0, .* past its end", go(lambda d, e: sfpu(lambda v: v, d, like=e), rows=4))
+    self.refuses("span is 1, 2, 8", go(lambda d, e: sfpu(lambda v: v, d, like=e, span=4)))
+    self.refuses("this op's results go to more", go(lambda d, e: sfpu(lambda v: v + L.lane().cast(F32), d, like=e, span=2)))
+    self.refuses("a column of 8 rows to 16", go(lambda d, e: dst_bcast(d, Broadcast.COLUMN, e), rows=8))
+    self.refuses("can't broadcast ROW 9", go(lambda d, e: dst_bcast(d, Broadcast.ROW, e, row=9), rows=8))
+    with self.assertRaisesRegex(NotImplementedError, "reduce both"): go(lambda d, e: dst_reduce(d, Ops.ADD, e, (1,)))
+    self.refuses("takes floats from Dst", go(lambda d, e: elwadd(dst_bitcast(d, dtypes.int32), d, e)))
+    self.refuses("transposed on the way, from L1", go(lambda d, e: elwadd(transpose(d), d, e)))
+  def test_sfpu_no_instruction(self):
+    def go(f): return one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(f, d)))
+    self.refuses("no SFPU instruction for Ops.MUL of", go(lambda v: (v.bitcast(dtypes.int32)*3).cast(F32)))
+    self.refuses("no SFPU instruction for Ops.SHL of", go(lambda v: (L.lane() << L.lane()).cast(F32)))
+  def test_scalar_dtype(self):
+    self.refuses("no float instructions", one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(lambda v, s: v*s, d, core_id().cast(F32)))))
+    self.refuses("is an int32 or a float32", one(lambda x: put(d:=put(dst(1, depth=1), x), sfpu(lambda v, s: v, d, core_id().cast(dtypes.uint8)))))
+  def test_exponents(self):
+    def kern(y, x):
+      d = dst(1)
+      return y.store(put(l1(1, dtype=F32), put(d, elwadd(put(l1(1, dtype=F32), x), l1(1, dtype=dtypes.float16), d))))
+    self.refuses("exponents differ", build(kern, T, T))
+  def test_bfp(self):
+    def u8(rows): return l1(rows=rows, dtype=dtypes.uint8)
+    with self.assertRaisesRegex(ValueError, "bfp4 faces are 144 uint8"): bfp(u8(35), 4)
+    def fpu(srca, srcb): return build(lambda y, x: y.store(put(l1(1, dtype=F32), put(d:=dst(1), elwadd(srca, srcb, d)))), T, T)
+    self.refuses("exponents differ", fpu(bfp(u8(9), 4), l1(1, dtype=dtypes.float16)))
+    self.refuses("only SrcA", fpu(l1(1, dtype=BF16), transpose(bfp(u8(9), 4))))
+    self.refuses("block floats unpack to as many bf16", one(lambda x: put(dst(1, depth=1), bfp(u8(9), 4))))
+  def test_large_buffers_at_the_top(self):
+    # what no W counter reaches across goes to the top, so the rings are next to each other from the bottom on
+    def kern(y, x):
+      i = UOp.range(300, 0)
+      w, extra = put(l1(300, dtype=F32), x), put(l1(270, dtype=F32), x[:270])
+      a, b = (put(l1(1, dtype=F32, depth=4), x[i].reshape(T)) for _ in range(2))
+      d = dst(1)
+      d = put(d, elwadd(a, b, d))
+      d = put(d, elwadd(w[i].reshape(T), extra[i % 270].reshape(T), d, add=True))
+      return y[i].reshape(T).store(put(l1(1, dtype=F32, depth=2), d)).end(i)
+    s = build(kern, (300, 16, 16), (300, 16, 16))
+    at = {b.shape[:2]:(b.at, b.size) for b in Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM)).bufs.values() if b.l1}
+    self.assertEqual(sum(at[1, 300]), L1_END)
+    self.assertLessEqual(sum(at[1, 270]), at[1, 300][0])
+    self.assertLess(max(sum(v) for k,v in at.items() if k[1] == 1), DATA_BASE + (1 << 18))
+  def test_scalar(self):
+    I32 = dtypes.int32
+    def ids(x): return put(l1(1, dtype=I32), x.bitcast(I32))
+    with self.assertRaisesRegex(ValueError, "one int32 or float32 element"): scalar(l1(1, dtype=BF16)[0, 0, 0])
+    with self.assertRaisesRegex(ValueError, "one int32 or float32 element"): scalar(l1(1, dtype=I32)[0, 0])
+    X = (8, 16, 16)
+    def copy(y, x, i, *after): return y.store(put(l1(1, dtype=F32), x[i].reshape(T).after(*after)))
+    self.refuses("nothing wrote L1 buffer", build(lambda y, x: copy(y, x, scalar(l1(1, dtype=I32)[0, 0, 0])), T, X))
+    def overwritten(y, x):
+      buf = ids(x[0].reshape(T))
+      s, again = scalar(buf[0, 0, 0]), buf.store(x[1].reshape(T).bitcast(I32))
+      return copy(y, x, s, again)
+    self.refuses("used after it has been overwritten", build(overwritten, T, X))
+  def test_short_tiles(self):
+    def fpu(op): return build(lambda y, x: y.store(put(l1(1, dtype=F32), put(d:=dst(1), op(put(l1(1, dtype=F32), x), d)))), T, T)
+    self.refuses("4 tiles at most, of 1, 2, 4, 8 or 16 rows", fpu(lambda a, d: elwadd(l1(16, rows=1, dtype=F32), a, d)))
+    self.refuses("MVMUL makes as many rows as SrcB", fpu(lambda a, d: mvmul(a, l1(4, rows=4, dtype=F32), d)))
+  def test_rows(self):
+    def rows(a): return build(lambda y, x: y.store(put(l1(1, dtype=F32), put(dst(1), a))), T, T)
+    self.refuses("up to 4080 wide", rows(tileize(l1(16, 256, rows=1, dtype=F32)[:, :1])))
+    # an unpack needs its elements next to each other, a DRAM transfer rows with one pitch
+    self.refuses("must be contiguous here", rows(l1(16, 2, rows=1, dtype=F32)[:, :1].reshape(T)))
+    self.refuses("rows of one size, a pitch apart", build(lambda y, x: y.store(put(l1(2, 4, 2, rows=1, dtype=F32), x[:2, :4, :2]).reshape(T)),
+                                                          T, (4, 8, 4, 1, 16)))
+  def test_first_and_send(self):
+    self.refuses("first is for DRAM", one(lambda x: put(dst(1, depth=1), first(x, core_id(1)))))
+    def twice(y, x):
+      here = coord(core_x(), core_y())
+      a, b = put(l1(1, dtype=F32), x), l1(2, dtype=F32)
+      b = b.after(b[0:1].store(send(a, here, here)), b[1:2].store(send(a, here, here)))
+      return y.store(b[0:1])
+    self.refuses("fills a whole slot of it, which nothing else writes", build(twice, T, T))
+  def test_raw_addr(self):
+    def kern(y, x):
+      a, o = put(l1(1, dtype=F32), x), l1(1, dtype=F32)
+      return y.store(put(o, raw_rv32(o, MATH, (mem_st(addr(o), mem_ld(addr(a))),))))
+    self.refuses("is given the buffers whose addr", build(kern, T, T))
+  def test_l1_overflow_says_why(self):
+    def kern(y, x):
+      a, b = put(l1(800, dtype=F32), x[0]), put(l1(800, dtype=F32), x[1])
+      i = UOp.range(800, 0)
+      d = dst(1)
+      return y[i].reshape(T).store(put(l1(1, dtype=F32), put(d, elwadd(a[i].reshape(T), b[i].reshape(T), d)))).end(i)
+    self.refuses(r"steps 0 to 2: L1 buffer \d+ \(", build(kern, (800, 16, 16), (2, 800, 16, 16)), L1Overflow)
+
+class TestDst(unittest.TestCase):
+  def test_rows(self):
+    # tiles don't share rows, whatever the width, and fill each half exactly
+    for dt in (F32, BF16):
+      n = D.tiles_per_half(dt)
+      rows = [D.physical(t, 1, 16, dt) for t in range(n)]
+      self.assertEqual(sum(map(len, rows)), D.HALF)
+      self.assertEqual(frozenset().union(*rows), frozenset(range(D.HALF)))
+
+class TestLregs(unittest.TestCase):
+  def words(self, f):
+    c = L.compile_sfpu(f(UOp.param(0, F32, ())), [0], [tt.SfpuFormat.FP32], [0], tt.SfpuFormat.FP32)
+    return c.setup, c.body
+  def test_no_needless_instructions(self):
+    for f,setup,body in ((lambda v: v.maximum(0.0), 0, 3), (lambda v: v*v + 1.0, 0, 3), (lambda v: 1.0 - v*v, 0, 3), (lambda v: v*0.5, 3, 3),
+                         (lambda v: v*2.5*v - v*0.75, 5, 5)):
+      s, b = self.words(f)
+      self.assertEqual((len(s), len(b)), (setup, body), [str(x) for x in (*s, *b)])
+
+class TestPasses(unittest.TestCase):
+  def test_config_follows_the_value(self):
+    # a field two loops disagree on is written once in front of each, one that never changes once in all
+    a, b, f, g = UOp.range(4, 0, dtype=dtypes.int), UOp.range(4, 1, dtype=dtypes.int), cfg.PACK.read_32b, cfg.PACK.round_10b
+    def body(r, v): return [r, B.config(f(v), g(1)), *B.tx(tt.PACR(last=1), tt.SETADCXY(counters=4, mask=11)), UOp(Ops.NOOP).end(r)]
+    out:list = []
+    B.lower_trisc([*body(a, 0), *body(b, 1)], 2, 0, lambda _, s: out.extend(s))
+    ws = [c for u in out if isinstance(c:=B.code(u), tt.Tensix)]
+    self.assertEqual([w.op.name for w in ws], ["RMWCIB0", "RMWCIB0", "MOP", "STALLWAIT", "RMWCIB0", "MOP"])
+  def test_stall_between_units(self):
+    out:list = []
+    B.lower_trisc(B.tx(tt.MVMUL(), tt.SFPLOAD(lreg=0), tt.SFPLOAD(lreg=1), tt.SEMPOST(sems=1)), 1, 0, lambda _, s: out.extend(s))
+    self.assertEqual([B.code(u).op.name for u in out], ["MVMUL", "STALLWAIT", "SFPLOAD", "SFPLOAD", "STALLWAIT", "SEMPOST"])
+    self.assertEqual(B.code(out[4]).wait, tt.Wait.SFPU)
+  def test_stream_calls(self):
+    def kern(y, x):
+      i = UOp.range(9, 0)
+      return y[i].reshape(T).store(put(l1(1, dtype=F32, depth=4), share(x[core_y(), i].reshape(T), mcast_row(13)))).end(i)
+    s = build(kern, (9, 16, 16), (10, 9, 16, 16), cores=130)
+    k = Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM))
+    for t in (BRISC, NCRISC):
+      calls = [rv32._imm_val(u.src_without_body[-1]) for u in k.risc(t) if u.op is Ops.CALL and u.body.arg.code is lower.RVOps.CALL]
+      self.assertEqual(calls.count(lower.FW_STREAM), 1)
+  def test_matmul_is_small(self):
+    p = Plan()
+    s = matmul(p)(*[UOp.param(i, dtypes.uint16, math.prod(v)*256) for i,v in enumerate(p.shapes.values())])
+    self.assertLess(len(s.toposort()), 320)
+    self.assertLess(len(lower.compile_kernel(s)), 6000)
+
+class TestIntegration(unittest.TestCase):
+  def check_uir(self, sink:UOp):
+    reloaded = load_uir(render_uir(sink, color=False))
+    self.assertIs(reloaded, sink)
+    self.assertEqual(lower.compile_kernel(reloaded), lower.compile_kernel(sink))
+
+  def test_scalar_is_a_raw_load(self):
+    # the scalar form of sfpu makes the machine words of raw_tensix + lreg, in a loop too
+    def go(easy):
+      def kern(y, x, f, n):
+        i = UOp.range(5, 0)
+        d = put(dst(1, depth=1), put(l1(1, dtype=F32, depth=2), tiles(x, 5, 1)[i]))
+        def fxn(v, a, b): return v*a + (b.cast(F32) + 0.7)*v.maximum(2.5)
+        if easy: d = put(d, sfpu(fxn, d, f, i*n + 3))
+        else:
+          d = put(d, raw_tensix(d, MATH, (*load_lreg(7, f), *load_lreg(6, i*n + 3)), d))
+          d = put(d, sfpu(lambda v: fxn(v, L.lreg(7), L.lreg(6, dtypes.int32)), d))
+        return tiles(y, 5, 1)[i].store(put(l1(1, dtype=F32, depth=2), d)).end(i)
+      return kernel("s", kern, 1)(UOp.param(0, F32, 5*256), UOp.param(1, F32, 5*256), UOp.param(2, F32, (), addrspace=AddrSpace.ALU),
+                                  UOp.param(3, dtypes.int, (), vmin_vmax=(1, 9), addrspace=AddrSpace.ALU))
+    a, b = go(True), go(False)
+    self.assertIsNot(a, b)
+    self.assertEqual(lower.compile_kernel(a), lower.compile_kernel(b))
+    self.check_uir(a)
+    self.check_uir(b)
+
+  def test_uir_roundtrip_dst(self):
+    def kern(y, x):
+      d, e = put(dst(1, depth=1), put(l1(1, dtype=F32), tiles(x, 1))), dst(1, at=1, depth=1)
+      e = put(e, dst_reduce(d, Ops.ADD, e))
+      d = put(d, dst_bcast(e, Broadcast.SCALAR, d))
+      d = put(d, elwadd(d, d, d, bcast=Broadcast.ROW))
+      d = put(d, sfpu(lambda v, i: M.recip(v) + (L.lane() + i).cast(F32), put(d, sfpu(M.sigmoid_fast, d)), core_id()))
+      return tiles(y, 1).store(put(l1(1, dtype=F32), d))
+    self.check_uir(kernel("dst", kern, 1)(UOp.param(0, F32, 256), UOp.param(1, F32, 256)))
+  def test_uir_roundtrip_layer1(self):
+    self.check_uir(gemv(4, 2, 32)(UOp.param(0, F32, 4*2*64), UOp.param(1, dtypes.uint16, 4*2*32*1024), UOp.param(2, dtypes.uint16, 32*16)))
+    p = Plan()
+    self.check_uir(matmul(p)(*[UOp.param(i, dtypes.uint16, math.prod(v)*256) for i,v in enumerate(p.shapes.values())]))
+    def full(y, x, a, pos):
+      lx = put(l1(1, dtype=F32), tiles(x, 16, 1)[pos])
+      la = put(l1(1, dtype=BF16), tiles(a, 1, dtype=BF16))
+      d = put(dst(1, depth=1), lx)
+      d = put(d, sfpu(lambda v: M.exp(v.maximum(0.0)), d))
+      mad, ld = tt.SFPMAD(a=10, b=0, c=10), tt.SFPLOADMACRO(lreg=0, format=SfpuFormat.FP32)
+      d = put(d, sfpmacro(d, (ld,), (mad,), (Seq(mad=(0, 0, 0xc0), store=(1, 0x40)),), store_format=SfpuFormat.FP32))
+      d = put(d, raw_tensix(d, MATH, (tt.NOP(),), d, config=(cfg.MATH.relu_mode(0),)))
+      d2 = dst(1, at=4, depth=1)
+      d2 = put(d2, elwadd(transpose(la), la, d2, bcast=Broadcast.SCALAR))
+      return tiles(y, 16, 1)[pos].store(put(l1(1, dtype=F32), d.after(d2)))
+    s = kernel("full", full, 1)(UOp.param(0, F32, 16*256), UOp.param(1, F32, 16*256), UOp.param(2, dtypes.uint16, 256),
+                                UOp.param(3, dtypes.int, (), addrspace=AddrSpace.ALU))
+    self.check_uir(s)
+    pi = ProgramInfo.from_sink(s)
+    self.assertEqual([(q.arg.slot, q.addrspace) for q in pi.params],
+                     [(0, AddrSpace.GLOBAL), (1, AddrSpace.GLOBAL), (2, AddrSpace.GLOBAL), (3, AddrSpace.ALU)])
+
+  def test_uir_roundtrip_scalar_and_raw(self):
+    def kern(y, x, w):
+      ids = put(l1(rows=1, dtype=dtypes.int32), x[0][0:1].bitcast(dtypes.int32))
+      i, j = UOp.range(scalar(ids[0, 0]), 0), UOp.range(4, 1, dtype=dtypes.int)
+      a, o = put(l1(1, dtype=F32, depth=2), x[scalar(ids[0, 1]) + i].reshape(T)), l1(1, dtype=F32, depth=2)
+      o = put(o, raw_rv32(o, PACK, (j, mem_st(addr(o) + j*4, mem_ld(addr(a) + j*4)), UOp(Ops.NOOP).end(j)), a))
+      acc = accumulate(dst(4, rows=1), (i,), lambda acc: mvmul(transpose(bfp(put(l1(rows=36, dtype=dtypes.uint8), w), 4)), o[0, 0:1], acc))
+      return y.store(put(l1(4, rows=1, dtype=F32), acc))
+    ps = UOp.param(0, F32, 64), UOp.param(1, F32, 8*256), UOp.param(2, dtypes.uint8, 576)
+    self.check_uir(kernel("t", lambda y, x, w: kern(tiles(y, 4, rows=1), tiles(x, 8), tiles(w, rows=36)), 1)(*ps))
+  def test_layer2_kernel_5risc_and_uir(self):
+    def l2_copy(y, x, pos):
+      off = (pos * 1024).cast(dtypes.int32)
+      return {
+        BRISC: [fw_call(cfg.FW_DMA, x, off, 0x20000, 1024, 0x5000, 1), fw_call(cfg.FW_WAIT, 0, 0)],
+        NCRISC: [fw_call(cfg.FW_WAIT, 0x5000, 1), fw_call(cfg.FW_DMA, y, off, 0x20000, 1024, 0, 0), fw_call(cfg.FW_WAIT, 0, 0)],
+        MATH: [config(cfg.MATH.fp32_dst_acc(1)), *tx(tt.NOP())],
+      }
+    s = kernel_5risc("l2_copy", l2_copy, cores=1, ctrl=64)(UOp.param(0, F32, 16*256), UOp.param(1, F32, 16*256),
+                                                            UOp.param(2, dtypes.int, (), addrspace=AddrSpace.ALU))
+    self.check_uir(s)
+    pi = ProgramInfo.from_sink(s)
+    self.assertEqual([(q.arg.slot, q.addrspace) for q in pi.params], [(0, AddrSpace.GLOBAL), (1, AddrSpace.GLOBAL), (2, AddrSpace.ALU)])
+    self.assertEqual((pi.globals, pi.outs), ((0, 1), (0, 1)))
+
+  def test_run_kernel_with_variable_and_uir(self):
+    def copy_slice(y, x, pos):
+      d = put(dst(1, depth=1), put(l1(1, dtype=F32), tiles(x, 16, 1)[pos]))
+      return tiles(y, 16, 1)[pos].store(put(l1(1, dtype=F32), put(d, relu(d))))
+    pos = Variable("pos", 0, 15).bind(3)
+    y, x = Tensor.empty(16*256, dtype=F32), Tensor.empty(16*256, dtype=F32)
+    out = run_kernel(kernel("copy_slice", copy_slice, 1), y, x, pos)[0]
+    sink = out.uop.src[-1].body
+    out_uir = run_kernel(load_uir(render_uir(sink, color=False)), y, x, pos)[0]
+    self.assertIs(out_uir.uop.src[-1].body, sink)
+
+  def test_symbolic_loop_when_and_cores(self):
+    # symbolic KV-style accumulation loop + per-core when() gate + symbolic active cores launch param
+    def kv_dot(y, x, kv, kv_len, n_cores):
+      g = when(core_id(16) < n_cores, slot=1)
+      k = UOp.range(kv_len, 0)
+      lx = put(l1(1, dtype=BF16).after(g), tiles(x, 16, 1, dtype=BF16)[core_id(16)])
+      lk = put(l1(1, dtype=BF16, depth=2).after(g), tiles(kv, 32, 1, dtype=BF16)[k])
+      acc = accumulate(dst(1, 1), (k,), lambda d: mvmul(lk, lx, d), outer=(g,))
+      return tiles(y, 16, 1)[core_id(16)].after(g).store(put(l1(1, dtype=F32), acc)).end(g)
+    kern = kernel("kv_dot", kv_dot, cores=lambda _y, _x, _kv, _len, nc: nc)
+    s = kern(
+      UOp.param(0, F32, 16*256), UOp.param(1, dtypes.uint16, 16*256), UOp.param(2, dtypes.uint16, 32*256),
+      UOp.param(3, dtypes.int, (), vmin_vmax=(1, 32), addrspace=AddrSpace.ALU),
+      UOp.param(4, dtypes.int, (), vmin_vmax=(1, 16), addrspace=AddrSpace.ALU),
+    )
+    self.check_uir(s)
+    k = Lower(s, tuple(u for u in s.toposort() if u.op is Ops.PARAM))
+    # symbolic loop must NOT be folded into a constant MOP on TRISC1, and BRISC FW_STREAM must fire inside when() with symbolic total
+    trisc1 = B.lower_trisc(k.risc(MATH), MATH)
+    self.assertTrue(any(u.op is Ops.RANGE and u.dtype is not dtypes.void and not rv32.is_gate(u) for u in trisc1))
+    brisc_calls = [rv32._imm_val(u.src_without_body[-1]) for u in k.risc(BRISC) if u.op is Ops.CALL and u.body.arg.code is lower.RVOps.CALL]
+    self.assertEqual(brisc_calls.count(lower.FW_STREAM), 1)
+    self.assertEqual(k.cores, 16)
+    # single-store when(cond, store) lowers to a single RV32 GATE (no loop), and forgetting .after(g) is caught
+    def gated_write(y, x, n_cores):
+      d = put(dst(1, depth=1), put(l1(1, dtype=F32), tiles(x, 16, 1)[core_id(16)]))
+      return when(core_id(16) < n_cores, tiles(y, 16, 1)[core_id(16)].store(put(l1(1, dtype=F32), put(d, relu(d)))))
+    sg = kernel("gated_write", gated_write, 16)(UOp.param(0, F32, 16*256), UOp.param(1, F32, 16*256),
+                                                UOp.param(2, dtypes.int, (), vmin_vmax=(1, 16), addrspace=AddrSpace.ALU))
+    kg = Lower(sg, tuple(u for u in sg.toposort() if u.op is Ops.PARAM))
+    self.assertTrue(any(rv32.is_gate(u) for u in kg.risc(NCRISC)))
+    self.assertFalse(any(u.op is Ops.RANGE and not rv32.is_gate(u) for u in kg.risc(NCRISC)))
+    def bad_when(y, x, n_cores):
+      g = when(core_id(16) < n_cores, slot=1)
+      return tiles(y, 16, 1)[0].store(put(l1(1, dtype=F32), tiles(x, 16, 1)[0])).end(g)
+    sb = kernel("bad_when", bad_when, 16)(UOp.param(0, F32, 16*256), UOp.param(1, F32, 16*256),
+                                          UOp.param(2, dtypes.int, (), vmin_vmax=(1, 16), addrspace=AddrSpace.ALU))
+    with self.assertRaisesRegex(Unsupported, "empty when"): lower.compile_kernel(sb)
+    # changing Variable bindings produce the exact same compiled sink and matching HCQ2 kernarg offsets (zero-recompile launch patching)
+    y, x, kv = Tensor.empty(16*256, dtype=F32), Tensor.empty(16*256, dtype=dtypes.uint16), Tensor.empty(32*256, dtype=dtypes.uint16)
+    v_len, v_cores = Variable("kv_len", 1, 32), Variable("n_cores", 1, 16)
+    out1 = run_kernel(kern, y, x, kv, v_len.bind(5), v_cores.bind(4))[0]
+    out2 = run_kernel(kern, y, x, kv, v_len.bind(12), v_cores.bind(9))[0]
+    call1, call2 = out1.uop.src[-1], out2.uop.src[-1]
+    self.assertIs(call1.body, call2.body)
+    pi = ProgramInfo.from_sink(call1.body)
+    offs = kernarg_offsets(pi.params)
+    # verify unbound Variable args (as inside TinyJit) lay out identically to kernarg_offsets
+    call_u = run_kernel(kern, y, x, kv, v_len, v_cores)[0].uop.src[-1]
+    hcq_args = [call_u.scalar_arg(p).ccast(p.dtype) if p.addrspace is AddrSpace.ALU else UOp.const(0, dtypes.uint64) for p in pi.params]
+    layout = layout_args([a.ccast(scalar_dtype(a.dtype)) for a in hcq_args])
+    self.assertEqual([offs[p.arg.slot] for p in pi.params], [off for off, _ in layout])
+    self.assertEqual(len(lower.compile_kernel(call1.body)) > 64, True)
+
+if __name__ == "__main__": unittest.main()
