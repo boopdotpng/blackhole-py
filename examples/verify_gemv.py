@@ -7,6 +7,7 @@ from tinybh.compiler import core_id, dst, kernel, l1, mcast, pack, put, run_kern
 from tinybh.verify.workload import verify_graph
 from tinybh.ir.ops import UOp
 from tinybh.verify.gemv import GemvMismatch, GemvSpec, verify_gemv
+from tinybh.verify.spec import SpecMismatch, verify_tensor_spec
 
 # The request is independent of the number of cores, tiles and loops.
 # y = relu(W @ x), using all the bits in each BF16 significand product.
@@ -32,16 +33,19 @@ def model(w:Tensor, x:Tensor, fused:bool) -> Tensor:
   return run_kernel(kernel("relu", relu_kernel, 4), Tensor.empty(256), h)[0]
 
 if __name__ == "__main__":
+  W, X = Tensor.empty(256, 128, dtype=dtypes.bfloat16), Tensor.empty(128, dtype=dtypes.bfloat16)
+  tensor_spec = (W @ X).require("proj", accumulate=dtypes.float32, full_product=True).relu()
   w, x = Tensor.empty(256*128, dtype=dtypes.uint16), Tensor.empty(128, dtype=dtypes.uint16)
   for fused in (True, False):
+    verify_tensor_spec(tensor_spec, model(w, x, fused), inputs=(W, X), impl_inputs=(w, x))
     verify_graph(request, model(w, x, fused).uop, weights=w.uop, x=x.uop)
-    print("Verified the same request with", "one fused launch" if fused else "two launches")
+    print("Verified the same Tensor spec with", "one fused launch" if fused else "two launches")
   for cores, blocks, chunk in ((2, 2, 4), (4, 1, 2)):
-    verify_gemv(request, candidate(cores, blocks, chunk))
-    print(f"Verified logical GEMV (cores={cores}, blocks_per_core={blocks}, chunk={chunk})")
+    verify_tensor_spec(tensor_spec, candidate(cores, blocks, chunk), inputs=(W, X))
+    print(f"Verified logical GEMV against Tensor spec (cores={cores}, blocks_per_core={blocks}, chunk={chunk})")
   try:
-    verify_gemv(request, candidate(2, 2, 4, cols=15))
-  except GemvMismatch as e:
+    verify_tensor_spec(tensor_spec, candidate(2, 2, 4, cols=15), inputs=(W, X))
+  except SpecMismatch as e:
     print("Lean rejected the kernel that discards column 15")
     print(e)
   else:

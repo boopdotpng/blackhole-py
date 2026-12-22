@@ -7,3 +7,6 @@ import Blackhole.GemvCheck
 import Blackhole.Graph
 import Blackhole.Reciprocal
 import Blackhole.Normalization
+import Blackhole.Spec.Tensor
+import Blackhole.Spec.TensorLaws
+import Blackhole.Verify.TensorBridge

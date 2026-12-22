@@ -7,19 +7,27 @@ DEV=CPU python3 -m examples.verify_gemv
 lake -d lean build
 ```
 
-The example asks for one result, `relu(W @ x)`. It builds the UOps for two implementations. One applies ReLU while packing the matrix product. The other launches a second kernel that reads the first kernel's result. Both use the same request.
+The example asks for one result, `relu(W @ x)`, written directly as a general tinygrad-style `Tensor` graph (no bespoke spec dataclass needed). It builds the UOps for two implementations: one applies ReLU while packing the matrix product, and the other launches a second kernel that reads the first kernel's result. Both verify against the same `Tensor` spec.
 
 ```python
-from tinybh.verify.gemv import GemvSpec, verify_gemv
-from tinybh.verify.workload import verify_graph
+from tinybh import Tensor, dtypes
+from tinybh.verify.spec import verify_tensor_spec
 
-request = GemvSpec(rows=256, width=128, relu=True, full_product=True)
-source = verify_graph(request, output.uop, weights=w.uop, x=x.uop)
-# For an individual Layer 1 SINK implementing the whole request
-source = verify_gemv(request, sink)
+W = Tensor.empty(256, 128, dtype=dtypes.bfloat16)
+x = Tensor.empty(128, dtype=dtypes.bfloat16)
+spec = (W @ x).require("proj", accumulate=dtypes.float32, full_product=True).relu()
+
+source = verify_tensor_spec(spec, output, inputs=(W, x), impl_inputs=(w_flat, x_flat))
 ```
 
-Pass a lazy output before realizing or scheduling it. Both functions return Lean source after Lean checks the proof. The corresponding `export_*` functions only generate source. The device and a set of golden outputs are unnecessary. `DEV=CPU` lets the example build symbolic tensors without opening a card.
+## General Tensor-Graph Spec Layer
+
+- [Blackhole/Spec/Tensor.lean](Blackhole/Spec/Tensor.lean) defines a 100% model- and hardware-agnostic `Expr` IR mirroring tinygrad's closed Tensor UOp dialect (`param`, `const`, the 5 movement ops `reshape`/`permute`/`expand`/`pad`/`shrink`, `index`, `reduce`, elementwise ALU, `where`, `cast`), plus clean semantic primitives (`iota`, `topk`) and transparent `contract` markers for precision/accuracy policies. Its denotational semantics evaluates every `Expr` as a pure function `Idx → V` over any algebra `MathOps V` (`Int`, `Rat`, or future symbolic/transcendental algebras).
+- [Blackhole/Spec/TensorLaws.lean](Blackhole/Spec/TensorLaws.lean) proves general algebraic laws over `Expr` (reshape roundtrip, transpose involution, leading-axis `index`/`take`, shrink/pad cancellation, 2D matmul `A @ B` contraction, and exact rational normalization).
+- [Blackhole/Verify/TensorBridge.lean](Blackhole/Verify/TensorBridge.lean) connects `Spec.Expr` directly to Blackhole kernel graphs (`Graph.Program`) via a verified (untrusted-free) symbolic analyzer `analyzeSpec`, proving `RefinesTensor specExpr width candidate` directly against `Expr.evalInt` and attached `PrecisionContract`s.
+- [tinybh/verify/spec.py](../tinybh/verify/spec.py) exports any `Tensor` UOp DAG (`export_tensor_expr`) with `let`-sharing and checks Blackhole kernels against it (`verify_tensor_spec`).
+
+Pass a lazy output before realizing or scheduling it. Both `verify_tensor_spec` and the older `verify_graph`/`verify_gemv` return Lean source after Lean checks the proof. The device and golden outputs are unnecessary; `DEV=CPU` builds symbolic tensors without opening a card.
 
 ## What a pass means
 
