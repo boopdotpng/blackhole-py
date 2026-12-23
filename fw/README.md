@@ -50,9 +50,15 @@ completions in order.
 | `FW_STREAM` | `(const StreamDesc *, n)` | N concurrent 1D/2D/N-D DRAM/L1/Share/Peer streams |
 | `FW_EXCHANGE` | `(src, dst, size, workers, desc)` | Multi-link worker L1 exchange over ERISC1 |
 
-- **DRAM ports (SYS-1419).** Each DRAM bank endpoint belongs to one NoC; default gives writes 2 of 3 ports
-  (reads 425 GB/s, writes 440 GB/s). Setting `PROG_READ_PORTS` gives reads 2 of 3 (reads 500 GB/s, writes 300 GB/s).
-- **Direction.** NoC0 moves right/down, NoC1 left/up.
+- **DRAM ports (SYS-1419).** Each bank endpoint belongs to one NoC. Writes get two of three ports by
+  default. Setting `PROG_READ_PORTS` gives the second port to reads instead.
+- **Routing.** NoC0 goes right then down. NoC1 goes up then left. Worker DRAM writes use a separate
+  static virtual channel for each destination column (X=17 on VC1, X=18 on VC0) so traffic for one
+  column can pass traffic stalled on the other. Peer sends keep payload and flag together on VC1.
+
+On P150A, 138 workers streaming 4 KiB at a time (1 MiB each) measured about 428 GB/s read and
+482 GB/s write with the default split, or 494 GB/s read and 348 GB/s write with `PROG_READ_PORTS`.
+These are separate single-direction runs of the stream benchmark.
 
 ## TT-link protocol
 

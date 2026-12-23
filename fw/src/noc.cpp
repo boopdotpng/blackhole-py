@@ -66,7 +66,7 @@ COLD void noc_init(u32 niu) {
   u32 self = noc_coord(niu);
   r->targ.mid = 0; r->targ.coord = self;
   r->ret.mid = 0; r->ret.coord = self; r->ctrl = CTRL_RESP_MARKED | static_vc(1);
-  w->targ.mid = 0; w->ret.mid = 0; w->targ.coord = self; w->ctrl = CTRL_WRITE | CTRL_RESP_MARKED | static_vc(1);
+  w->targ.mid = 0; w->ret.mid = 0; w->targ.coord = self; w->set_write_vc();
   r->at_len_be_1 = 0; w->at_len_be_1 = 0;
   r->at_data = 0; w->at_data = 0;
   r->brcst_exclude = 0; w->brcst_exclude = 0;
@@ -103,6 +103,9 @@ COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32
       fence();
       while (read32(outstanding_reg(niu, tid)) >= cap) {}
     }
+#ifdef WORKER_FW
+    if (write) c->set_write_vc(dram ? dram_write_vc(coord) : 1u);
+#endif
     if (write) { c->targ.lo = local; c->ret.lo = remote; c->ret.mid = mid; c->ret.coord = coord; }
     else       { c->targ.lo = remote; c->targ.mid = mid; c->targ.coord = coord; c->ret.lo = local; }
     c->at_len_be = chunk;

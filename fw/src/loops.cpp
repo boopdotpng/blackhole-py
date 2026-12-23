@@ -197,9 +197,7 @@ __attribute__((noinline)) void run_pages(const StreamDesc &s, u32 room, u32 a, O
     if (before(last, stop)) stop = last;
     while (before(pushed, stop)) {
       port.cmd->packet_tag = tag;
-      port.remote->lo = unit_offset(a);
-      port.remote->coord = unit_coord(Q->port, a);
-      port.local->lo = at;
+      port.set_remote(unit_offset(a), unit_coord(Q->port, a), at);
       own_push(port.cmd, fifo);
       walk.advance(a);
       tag = next_tag(tag);

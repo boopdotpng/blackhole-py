@@ -2,6 +2,10 @@
 #pragma once
 #include "mmio.hpp"
 
+// Separate NoC1 writes by destination column so a stalled column doesn't block both.
+// Translated X is 17 for banks 0..3 and 18 for banks 4..7.
+constexpr u32 dram_write_vc(u32 coord) { return coord & 1u; }
+
 struct NocAddr { volatile u32 lo, mid, coord; };
 struct NocCmdBuf {
   NocAddr targ, ret;           // 0x00, 0x0C
@@ -14,6 +18,7 @@ struct NocCmdBuf {
   volatile u32 pad[4];         // 0x30..0x3C
   volatile u32 cmd_ctrl;       // 0x40
 
+  void set_write_vc(u32 vc = 1) { ctrl = CTRL_WRITE | CTRL_RESP_MARKED | static_vc(vc); }
   void set_range(u32 src, u32 dst, u32 bytes) { targ.lo = src; ret.lo = dst; at_len_be = bytes; }
 };
 static_assert(offsetof(NocCmdBuf, cmd_ctrl) == 0x40);
@@ -86,6 +91,7 @@ struct StreamPort {
   NocCmdBuf *cmd;
   NocAddr *remote, *local;
 
+  void set_remote(u32 offset, u32 coord, u32 at) const;
   void address(u32 page, u32 within, u32 at, u32 banks) const;
 };
 
@@ -104,11 +110,16 @@ struct Queue {
 };
 #define Q (reinterpret_cast<Queue *>(LOCAL_MEM))
 
+inline void StreamPort::set_remote(u32 offset, u32 coord, u32 at) const {
+  if (Q->niu) cmd->set_write_vc(dram_write_vc(coord));
+  remote->lo = offset;
+  remote->coord = coord;
+  local->lo = at;
+}
+
 inline void StreamPort::address(u32 page, u32 within, u32 at, u32 banks) const {
   auto [off, bank] = dram_page(page, banks);
-  remote->lo = off + within;
-  remote->coord = Q->dram_coord(bank, page);
-  local->lo = at;
+  set_remote(off + within, Q->dram_coord(bank, page), at);
 }
 
 INLINE void wait_zero(u32 counter) { while (read32(counter)) {} fence(); }

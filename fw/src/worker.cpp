@@ -254,6 +254,7 @@ void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
   auto *c = cmd_buf(1, WRITE_BUF);
   u32 stage = SEND_STAGE + (n % QN) * 16 + (flag & 15u);
   if (flag) write32(stage, val);
+  c->set_write_vc();  // Restore the peer VC after a DRAM stream.
   c->packet_tag = (QTID + n % QN) << 10;
   c->ret.coord = coord;
   while (size) {
