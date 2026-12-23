@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="369" viewBox="0 0 960 369" role="img" aria-labelledby="title desc">
+  <title id="title">Sharing a matmul across four neighboring workers</title>
+  <desc id="desc">Each row needs the same part of x. Each column needs the same part of w. Workers 0 and 2 send to the right on NoC0. Workers 2 and 3 send upward on NoC1.</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans", Arial, sans-serif; font-size: 17px; fill: #182f38; text-anchor: middle }
+      .head { font-size: 23px; font-weight: bold; text-anchor: start }
+      .small { font-size: 15px; fill: #475f67 }
+      .label { font-weight: bold }
+      .blue { fill: #1555ae; font-weight: bold }
+      .rust { fill: #ac3a17; font-weight: bold }
+      .noc0 { stroke: #1862c5; stroke-width: 4; marker-end: url(#east) }
+      .noc1 { stroke: #c04720; stroke-width: 4; marker-end: url(#west) }
+    </style>
+    <marker id="east" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto"><path d="M0 0 6 3 0 6 1.5 3Z" fill="#1862c5"/></marker>
+    <marker id="west" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto"><path d="M0 0 6 3 0 6 1.5 3Z" fill="#c04720"/></marker>
+  </defs>
+  <rect width="960" height="369" fill="#fafbf9" rx="14"/>
+  <text x="24" y="37" class="head">four workers computing a 128 × 128 output</text>
+  <text x="335" y="78" class="rust">w[:, :64]</text>
+  <text x="730" y="78" class="rust">w[:, 64:]</text>
+  <text x="107" y="143" class="blue">x[:64, :]</text>
+  <text x="107" y="310" class="blue">x[64:, :]</text>
+  <defs>
+    <rect id="worker" width="266" height="88" rx="8" fill="#cdeee4" stroke="#227562" stroke-width="1.5"/>
+  </defs>
+  <g>
+    <use xlink:href="#worker" x="202" y="94"/>
+    <use xlink:href="#worker" x="597" y="94"/>
+    <use xlink:href="#worker" x="202" y="261"/>
+    <use xlink:href="#worker" x="597" y="261"/>
+    <text class="label" x="335" y="130">worker 0</text>
+    <text class="label" x="730" y="130">worker 1</text>
+    <text class="label" x="335" y="297">worker 2</text>
+    <text class="label" x="730" y="297">worker 3</text>
+    <text x="335" y="159">y[:64, :64]</text>
+    <text x="730" y="159">y[:64, 64:]</text>
+    <text x="335" y="326">y[64:, :64]</text>
+    <text x="730" y="326">y[64:, 64:]</text>
+  </g>
+  <g fill="none">
+    <path class="noc0" d="M469 138H593"/><path class="noc0" d="M469 305H593"/>
+    <path class="noc1" d="M335 260V186"/><path class="noc1" d="M730 260V186"/>
+  </g>
+  <text x="531" y="122" class="blue">send x</text><text x="531" y="289" class="blue">send x</text>
+  <text x="389" y="229" class="rust">send w</text><text x="784" y="229" class="rust">send w</text>
+</svg>

@@ -33,26 +33,18 @@ class TileView(LaneExpr):
   __slots__ = ("_view",)
   def __init__(self, view:View): self._view = view
 
-  @property
-  def shape(self): return self._view.shape
-  @property
-  def dtype(self): return self._view.dtype
-  @property
-  def layout(self): return self._view.layout
-  @property
-  def numel(self): return self._view.numel
-  @property
-  def nbytes(self): return self._view.nbytes
-  @property
-  def logical_shape(self): return self._view.logical_shape
+  shape = property(lambda self: self._view.shape)
+  dtype = property(lambda self: self._view.dtype)
+  layout = property(lambda self: self._view.layout)
+  numel = property(lambda self: self._view.numel)
+  nbytes = property(lambda self: self._view.nbytes)
+  logical_shape = property(lambda self: self._view.logical_shape)
+  tiles = property(lambda self: self.spec.tiles)
+  T = property(lambda self: _Transpose(self._snapshot()))
   @property
   def spec(self):
     space = AddrSpace.LOCAL if self._view.buf.l1 else AddrSpace.GLOBAL
     return Spec(self.shape,self.dtype,space,layout=self.layout,pad=self._view.buf.pad)
-  @property
-  def tiles(self): return self.spec.tiles
-  @property
-  def T(self): return _Transpose(self._snapshot())
 
   def __getitem__(self, key): return type(self)(self._view[_index(key)])
   def __setitem__(self, key, value): _store(self[key]._snapshot(), value)
@@ -96,15 +88,9 @@ class Reg(TileView):
     if isinstance(value,_Fpu): value.issue(self._snapshot())
     else: self[...] = self + value
     return self
-  def __isub__(self, value):
-    self[...] = self - value
-    return self
-  def __imul__(self, value):
-    self[...] = self * value
-    return self
-  def __itruediv__(self, value):
-    self[...] = self / value
-    return self
+  def __isub__(self, value): self[...] = self - value; return self
+  def __imul__(self, value): self[...] = self * value; return self
+  def __itruediv__(self, value): self[...] = self / value; return self
 
   def bitcast(self,dtype): return LaneExpr.bitcast(self,dtype)
 
@@ -393,8 +379,6 @@ def copy(src,to,*,route=None,where=None):
 
 def _transpose_pad(p): return Pad(p.cols,p.rows,p.fill) if p else None
 
-def _tileize(v): return v.layout is ROW_MAJOR and len(v.shape) == 4 and v.shape[-2] == 1 and v.shape[0] > 1
-
 def _compute_dtype(dt):
   if dt in (*dtypes.bfps,BF16): return F32
   if dt is dtypes.fp8e4m3: return F16
@@ -648,7 +632,6 @@ def _pack(x,to=None,*,dtype=None,layout=None,stages=None,relu=False,add=False,ma
   if pad and (rows,cols) != (pad.rows,pad.cols): raise ValueError("mask conflicts with tile axes")
   if mask and (rows < x.shape[-2] or cols < 16): pad = Pad(min(rows, x.shape[-2]),cols)
   if to is None:
-    if add is not False: raise ValueError("accumulation needs an existing L1 destination")
     shape, dtype = x.shape, dtype or x.dtype
     if dtype in dtypes.bfps:
       if shape[-2] != 16: raise ValueError("BFP requires full faces")
@@ -656,7 +639,6 @@ def _pack(x,to=None,*,dtype=None,layout=None,stages=None,relu=False,add=False,ma
     if layout is ROW_MAJOR: shape = (shape[-2], prod(shape[:-2]), 1, 16)
     to = _trace().alloc(AddrSpace.LOCAL, shape, dtype, stages, layout=layout or TILED, pad=pad)
   to = as_faces(to)
-  if not to.buf.l1: raise TypeError("pack destination must be L1")
   if to.dtype is dtypes.fp8e4m3 and x.dtype in (F32, BF16): x = _compute(LRef(x,x.dtype),dtype=F16)
   if type(relu) is not bool and not (isinstance(relu, tuple) and len(relu) == 2 and relu[0] in ("min", "max")
                                     and type(relu[1]) in (int, float) and 0 <= relu[1] < float("inf")):

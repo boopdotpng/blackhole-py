@@ -131,11 +131,7 @@ def _inner_vars(b:list[TxItem]) -> set[Var]:
   return out
 
 def _wants(b:list[TxItem]) -> list[dict[Field, Sym|int]]:
-  out: list[dict[Field, Sym|int]] = []
-  for x in b:
-    if isinstance(x, (TxLoop, TxWhen)): out.extend(_wants(x.body))
-    elif w := _config_want(x): out.append(w)
-  return out
+  return [w for x in _iter_items(b) if (w := _config_want(x))]
 
 def _sfpu_word_writes(w:tt.Tensix) -> tuple[int, bool]:
   """Return (bitmask of LReg 0..7 written by `w`, True if `w` mutates SFPCONFIG / LoadMacroConfig / L12..L14)."""
@@ -147,13 +143,6 @@ def _sfpu_word_writes(w:tt.Tensix) -> tuple[int, bool]:
   if hasattr(w, "dest") and int(cast(Any, w).dest) >= 12: return 0, True
   return w.lreg_writes & 0xFF, False
 
-def _sfpu_setups(b:list[TxItem]) -> list[TxSfpuSetup]:
-  out: list[TxSfpuSetup] = []
-  for x in b:
-    if isinstance(x, (TxLoop, TxWhen)): out.extend(_sfpu_setups(x.body))
-    elif isinstance(x, TxSfpuSetup): out.append(x)
-  return out
-
 def _sfpu_body_clobbers(b:list[TxItem]) -> tuple[int, bool]:
   mask, cfg_w = 0, False
   for x in _iter_items(b):
@@ -163,13 +152,12 @@ def _sfpu_body_clobbers(b:list[TxItem]) -> tuple[int, bool]:
       mask |= m; cfg_w |= c
   return mask, cfg_w
 
-def _strip_sfpu_setup(b:list[TxItem], key:tuple[int, ...]) -> list[TxItem]:
+def _map_tx(b:list[TxItem], fn) -> list[TxItem]:
   out: list[TxItem] = []
   for x in b:
-    if isinstance(x, TxLoop): out.append(TxLoop(x.var, x.n, _strip_sfpu_setup(x.body, key)))
-    elif isinstance(x, TxWhen): out.append(TxWhen(x.cond, _strip_sfpu_setup(x.body, key)))
-    elif isinstance(x, TxSfpuSetup) and tuple(map(int, x.words)) == key: continue
-    else: out.append(x)
+    if isinstance(x, TxLoop): out.append(TxLoop(x.var, x.n, _map_tx(x.body, fn)))
+    elif isinstance(x, TxWhen): out.append(TxWhen(x.cond, _map_tx(x.body, fn)))
+    else: out.extend(fn(x))
   return out
 
 # **** Pass 1: hoist loop-invariant configs & SFPU macro/LUT setups ****
@@ -188,29 +176,19 @@ def hoist(b:list[TxItem]) -> list[TxItem]:
             if not (isinstance(v, Sym) and (v.vars() & inside or _loads_mem(v)))}
       if up:
         out.extend(tx_configs(up))
-        body = _strip(body, up)
+        body = _map_tx(body, lambda z: tx_configs({f: v for f, v in w.items() if f not in up}) if (w := _config_want(z)) else [z])
       # Hoist unique loop-invariant SFPU setup (LoadMacroConfig, LUT tables, L12..L14 consts) out of loops
       if isinstance(x, TxLoop):
-        setups = _sfpu_setups(body)
-        keys = {tuple(map(int, s.words)): s for s in setups}
+        keys = {tuple(map(int, s.words)): s for s in _iter_items(body) if isinstance(s, TxSfpuSetup)}
         if len(keys) == 1:
           key, su = next(iter(keys.items()))
           wmask, cfg_w = _sfpu_body_clobbers(body)
           if not cfg_w and not any((wmask >> r) & 1 for r in su.keeps):
             out.append(su)
-            body = _strip_sfpu_setup(body, key)
+            body = _map_tx(body, lambda z: [] if isinstance(z, TxSfpuSetup) and tuple(map(int, z.words)) == key else [z])
       out.append(TxLoop(x.var, x.n, body) if isinstance(x, TxLoop) else TxWhen(x.cond, body))
     else:
       out.append(x)
-  return out
-
-def _strip(b:list[TxItem], up:dict[Field, Sym|int]) -> list[TxItem]:
-  out: list[TxItem] = []
-  for x in b:
-    if isinstance(x, TxLoop): out.append(TxLoop(x.var, x.n, _strip(x.body, up)))
-    elif isinstance(x, TxWhen): out.append(TxWhen(x.cond, _strip(x.body, up)))
-    elif want := _config_want(x): out.extend(tx_configs({f: v for f, v in want.items() if f not in up}))
-    else: out.append(x)
   return out
 
 # **** Pass 2: config diffs, STALLWAITs, SFPNOPs ****

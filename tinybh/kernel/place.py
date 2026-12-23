@@ -7,7 +7,7 @@ from tinybh.dtype import DType, dtypes
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, L1Overflow
 from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Loop, Node, PACK, Pack, Sfpu, Stmt,
-                              UNPACK, Unpack, When, ZeroDst, bind_lane, effect, iter_stmts, scalar_views)
+                              UNPACK, Unpack, When, ZeroDst, bind_lane, effect, iter_stmts, node_stmts, scalar_views)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only, sided
 from tinybh.kernel.view import Buf, View
 
@@ -101,16 +101,11 @@ class PlacedBuf:
   at: int = -1                   # L1 byte address or Dst logical row (16 * tile_slot)
   phys: frozenset[int] = frozenset()
   core_mask: int = 1             # bitmask of active cores (0..cores-1) that ever touch this buffer
-  @property
-  def l1(self) -> bool: return self.buf.l1
-  @property
-  def is_param(self) -> bool: return self.buf.is_param
-  @property
-  def slot_bytes(self) -> int: return self.buf.slot_bytes
-  @property
-  def size(self) -> int: return self.depth * self.slot_bytes
-  @property
-  def all_phys(self) -> frozenset[int]: return self.phys if self.depth == 1 else self.phys | {p + HALF for p in self.phys}
+  l1 = property(lambda self: self.buf.l1)
+  is_param = property(lambda self: self.buf.is_param)
+  slot_bytes = property(lambda self: self.buf.slot_bytes)
+  size = property(lambda self: self.depth * self.slot_bytes)
+  all_phys = property(lambda self: self.phys if self.depth == 1 else self.phys | {p + HALF for p in self.phys})
   def overlaps(self, o:PlacedBuf) -> bool:
     if self.l1 != o.l1 or self.is_param or o.is_param: return False
     if (self.core_mask & o.core_mask) == 0: return False
@@ -133,12 +128,12 @@ def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
 def around(root:Loop, *bufs:Buf) -> tuple[Loop|When, ...]:
   path: list[Loop|When] = [root]
   want = set(bufs)
-  while len(c:=[x for x in path[-1].body if any(b in want for s in (iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]) for b in stmt_bufs(s))]) == 1 and isinstance(c[0], (Loop, When)):
+  while len(c:=[x for x in path[-1].body if any(b in want for s in node_stmts(x) for b in stmt_bufs(s))]) == 1 and isinstance(c[0], (Loop, When)):
     path.append(c[0])
   return tuple(path)
 
 def items_in(scope:Loop|When, b:Buf) -> list[int]:
-  return [i for i, x in enumerate(scope.body) if any(b in stmt_bufs(s) for s in (iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]))]
+  return [i for i, x in enumerate(scope.body) if any(b in stmt_bufs(s) for s in node_stmts(x))]
 
 def interleaved(root:Loop, x:Buf, y:Buf) -> bool:
   scope = around(root, x, y)[-1]
@@ -165,16 +160,11 @@ def normalize_core_whens(nodes:list[Node], cores:int, mask:int|None=None) -> lis
     elif isinstance(x, Loop):
       nb = normalize_core_whens(x.body, cores, mask) if max_trips(x.n) else []
       if not nb: continue
-      if all(isinstance(z, When) and is_core_only(z.cond) for z in nb):
-        ws = [z for z in nb if isinstance(z, When)]
+      ws = [z for z in nb if isinstance(z, When) and is_core_only(z.cond)]
+      if len(ws) == len(nb):
         ms = [mask & core_mask_upper(z.cond, cores, GRID_ROWS) for z in ws]
-        seen = 0
-        disjoint = True
-        for m in ms:
-          if seen & m: disjoint = False; break
-          seen |= m
-        if disjoint:
-          for z in ws: out.append(When(z.cond, [replace(x, body=z.body)]))
+        if sum(m.bit_count() for m in ms) == functools.reduce(int.__or__, ms, 0).bit_count():
+          out.extend(When(z.cond, [replace(x, body=z.body)]) for z in ws)
           continue
       out.append(replace(x, body=nb))
     else:

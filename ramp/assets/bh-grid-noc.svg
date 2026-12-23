@@ -1,0 +1,284 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="736" viewBox="0 0 960 736" role="img" aria-labelledby="title desc">
+  <title id="title">Blackhole, full 17 by 12 grid in NoC0 coordinates</title>
+  <desc id="desc">The full chip has 140 Tensix tiles in two groups of seven columns, ten rows tall. DRAM ports are in columns 0 and 9. The worker at (4, 7) receives a read response from D2 on NoC0 and writes to D3 on NoC1.</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans", Arial, sans-serif; font-size: 17px; fill: #182f38; text-anchor: middle }
+      .head { font-size: 23px; font-weight: bold; text-anchor: start }
+      .small { font-size: 15px; fill: #475f67 }
+      .label { font-weight: bold }
+      .blue { fill: #1555ae; font-weight: bold }
+      .rust { fill: #ac3a17; font-weight: bold }
+      .data, .cmd, .noc0, .noc1 { fill: none; stroke-linejoin: round }
+      .noc0 { stroke: #1862c5; stroke-width: 4; marker-end: url(#east) }
+      .noc1 { stroke: #c04720; stroke-width: 4; marker-end: url(#west) }
+    </style>
+    <marker id="east" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto"><path d="M0 0 6 3 0 6 1.5 3Z" fill="#1862c5"/></marker>
+    <marker id="west" markerWidth="6" markerHeight="6" refX="5.4" refY="3" orient="auto"><path d="M0 0 6 3 0 6 1.5 3Z" fill="#c04720"/></marker>
+  </defs>
+  <rect width="960" height="736" fill="#fafbf9" rx="14"/>
+  <text x="24" y="37" class="head">blackhole  /  17 × 12</text>
+  <text x="912" y="36" class="small" style="text-anchor:end">physical coordinates on NoC0</text>
+  <defs>
+    <g id="worker"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#cdeee4" stroke="#72ab9e"/></g>
+    <g id="port"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#e8defa" stroke="#986ec6"/></g>
+    <g id="other"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#e1e8eb" stroke="#96a8ad"/></g>
+    <g id="empty"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#f2f4f3" stroke="#d8dfde"/></g>
+    <g id="eth"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#fff0bc" stroke="#c7a149"/><text y="5" style="font-size:14px">Eth</text></g>
+    <g id="queue"><rect x="-22" y="-19" width="44" height="38" rx="5" fill="#203944"/></g>
+  </defs>
+  <g stroke="#c4cfce" stroke-width="2">
+    <path d="M68 111v506 M120 111v506 M172 111v506 M224 111v506 M276 111v506 M328 111v506 M380 111v506 M432 111v506 M484 111v506 M536 111v506 M588 111v506 M640 111v506 M692 111v506 M744 111v506 M796 111v506 M848 111v506 M900 111v506"/>
+    <path d="M68 111h832 M68 157h832 M68 203h832 M68 249h832 M68 295h832 M68 341h832 M68 387h832 M68 433h832 M68 479h832 M68 525h832 M68 571h832 M68 617h832"/>
+  </g>
+  <g class="axes">
+    <text class="small" x="68" y="77">0</text><text class="small" x="120" y="77">1</text><text class="small" x="172" y="77">2</text><text class="small" x="224" y="77">3</text><text class="small" x="276" y="77">4</text><text class="small" x="328" y="77">5</text><text class="small" x="380" y="77">6</text><text class="small" x="432" y="77">7</text><text class="small" x="484" y="77">8</text><text class="small" x="536" y="77">9</text><text class="small" x="588" y="77">10</text><text class="small" x="640" y="77">11</text><text class="small" x="692" y="77">12</text><text class="small" x="744" y="77">13</text><text class="small" x="796" y="77">14</text><text class="small" x="848" y="77">15</text><text class="small" x="900" y="77">16</text>
+    <text class="small" x="22" y="116">0</text><text class="small" x="22" y="162">1</text><text class="small" x="22" y="208">2</text><text class="small" x="22" y="254">3</text><text class="small" x="22" y="300">4</text><text class="small" x="22" y="346">5</text><text class="small" x="22" y="392">6</text><text class="small" x="22" y="438">7</text><text class="small" x="22" y="484">8</text><text class="small" x="22" y="530">9</text><text class="small" x="22" y="576">10</text><text class="small" x="22" y="622">11</text>
+  </g>
+  <g transform="translate(68 111)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D0</text>
+    <use x="52" xlink:href="#empty"/>
+    <use x="104" xlink:href="#other"/><text x="104" y="6" style="font-size:14px">PCIe</text>
+    <use x="156" xlink:href="#empty"/>
+    <use x="208" xlink:href="#empty"/>
+    <use x="260" xlink:href="#empty"/>
+    <use x="312" xlink:href="#empty"/>
+    <use x="364" xlink:href="#empty"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">ARC</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D4</text>
+    <use x="520" xlink:href="#empty"/>
+    <use x="572" xlink:href="#other"/><text x="572" y="6" style="font-size:14px">PCIe</text>
+    <use x="624" xlink:href="#empty"/>
+    <use x="676" xlink:href="#empty"/>
+    <use x="728" xlink:href="#empty"/>
+    <use x="780" xlink:href="#empty"/>
+    <use x="832" xlink:href="#empty"/>
+  </g>
+  <g transform="translate(68 157)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D0</text>
+    <use x="52" xlink:href="#eth"/>
+    <use x="104" xlink:href="#eth"/>
+    <use x="156" xlink:href="#eth"/>
+    <use x="208" xlink:href="#eth"/>
+    <use x="260" xlink:href="#eth"/>
+    <use x="312" xlink:href="#eth"/>
+    <use x="364" xlink:href="#eth"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D4</text>
+    <use x="520" xlink:href="#eth"/>
+    <use x="572" xlink:href="#eth"/>
+    <use x="624" xlink:href="#eth"/>
+    <use x="676" xlink:href="#eth"/>
+    <use x="728" xlink:href="#eth"/>
+    <use x="780" xlink:href="#eth"/>
+    <use x="832" xlink:href="#eth"/>
+  </g>
+  <g transform="translate(68 203)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D1</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">Sec</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D5</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 249)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D1</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">CPU</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D5</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 295)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D2</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D6</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 341)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D3</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">CPU</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D7</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 387)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D3</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D7</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 433)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D3</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">CPU</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D7</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 479)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D2</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D6</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 525)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D2</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#other"/><text x="416" y="6" style="font-size:14px">CPU</text>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D6</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#worker"/>
+  </g>
+  <g transform="translate(68 571)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D1</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D5</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#queue"/><text x="832" y="6" style="font-size:14px;fill:white;font-weight:bold">CP</text>
+  </g>
+  <g transform="translate(68 617)">
+    <use x="0" xlink:href="#port"/><text x="0" y="6" style="font-weight:bold;fill:#53278b">D0</text>
+    <use x="52" xlink:href="#worker"/>
+    <use x="104" xlink:href="#worker"/>
+    <use x="156" xlink:href="#worker"/>
+    <use x="208" xlink:href="#worker"/>
+    <use x="260" xlink:href="#worker"/>
+    <use x="312" xlink:href="#worker"/>
+    <use x="364" xlink:href="#worker"/>
+    <use x="416" xlink:href="#empty"/>
+    <use x="468" xlink:href="#port"/><text x="468" y="6" style="font-weight:bold;fill:#53278b">D4</text>
+    <use x="520" xlink:href="#worker"/>
+    <use x="572" xlink:href="#worker"/>
+    <use x="624" xlink:href="#worker"/>
+    <use x="676" xlink:href="#worker"/>
+    <use x="728" xlink:href="#worker"/>
+    <use x="780" xlink:href="#worker"/>
+    <use x="832" xlink:href="#queue"/><text x="832" y="6" style="font-size:14px;fill:white;font-weight:bold">DMA</text>
+  </g>
+  <!-- Payload paths. A read request also travels on NoC0 and wraps around. -->
+  <rect x="254" y="414" width="44" height="38" rx="5" fill="#0e6556"/>
+  <text x="276" y="438" style="font-size:14px;fill:white;font-weight:bold">4,7</text>
+  <path d="M92 295H285V411" class="noc0"/>
+  <path d="M267 411V341H93" class="noc1"/>
+  <path d="M167 287l14 8-14 8Z" fill="#1862c5"/>
+  <path d="M259 386l8-14 8 14Z" fill="#c04720"/>
+
+  <use xlink:href="#worker" transform="translate(56 665) scale(.52)"/>
+  <text x="79" y="671" style="text-anchor:start">Tensix worker</text>
+  <use xlink:href="#port" transform="translate(260 665) scale(.52)"/>
+  <text x="282" y="671" style="text-anchor:start">DRAM port</text>
+  <rect x="435" y="655" width="23" height="20" rx="3" fill="#fff0bc" stroke="#c7a149"/>
+  <text x="468" y="671" style="text-anchor:start">Ethernet</text>
+  <use xlink:href="#queue" transform="translate(630 665) scale(.52)"/>
+  <text x="652" y="671" style="text-anchor:start">Tensix running CP or DMA</text>
+  <path d="M45 705h52" class="noc0"/><text class="blue" x="112" y="711" style="text-anchor:start">NoC0 read response from D2</text>
+  <path d="M490 705h-52" class="noc1"/><text x="508" y="711" class="rust" style="text-anchor:start">NoC1 write to D3</text>
+</svg>

@@ -10,7 +10,8 @@ from tinybh.hw.cfg import RECT_ALL
 from tinybh.hw.program import GRID_ROWS, worker_x
 from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Loop, Pack, Send, When, effect, iter_stmts
 from tinybh.kernel.place import check
-from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, _split_add, _term_coeff, is_core_only, sym
+from tinybh.kernel.stream import _linear_coeff
+from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, _split_add, is_core_only, sym
 
 def _coord(cid):
   x, y = divmod(cid, GRID_ROWS)
@@ -44,17 +45,6 @@ _OPS = {"+":operator.add, "-":operator.sub, "*":operator.mul, "//":operator.floo
         "min":np.minimum, "max":np.maximum}
 
 class _OrderedOnly(Exception): pass
-
-def _linear(x:Sym, var:Var) -> tuple[int, Sym]|None:
-  const, coeff, rest = 0, 0, Const(0)
-  for p in _split_add(x):
-    if isinstance(p, Const): const += int(p.val)
-    else:
-      t, k = _term_coeff(p)
-      if t == var: coeff += k
-      elif var in t.vars(): return None
-      else: rest = rest + t * k
-  return coeff, rest + const
 
 def _indices(x, env):
   if not -2**63 < x.vmin <= x.vmax < 2**63: raise _OrderedOnly
@@ -113,7 +103,7 @@ def _dram(kernel, nodes) -> bool:
             var, n = node.var, sym(node.n)
             if (n.vmin < 0 or not isinstance(span, Const) or var in route_vars or var in check_vars
                 or any(var in g.vars() for g in guards)): break
-            lc = _linear(base, var)
+            lc = _linear_coeff(base, var)
             if lc is None or abs(lc[0]) != int(span.val): break
             step, rest = lc
             base = rest if step > 0 else rest + (n - 1) * step
@@ -125,7 +115,7 @@ def _dram(kernel, nodes) -> bool:
           while p and isinstance(node := p[-1], Loop):
             var, n = node.var, sym(node.n)
             if n.vmin < 0 or var in route_vars or var in check_vars or any(var in g.vars() for g in guards): break
-            l_lo, l_hi = _linear(lo_off, var), _linear(hi_off, var)
+            l_lo, l_hi = _linear_coeff(lo_off, var), _linear_coeff(hi_off, var)
             if l_lo is None or l_hi is None: break
             lo_off = l_lo[1] + (l_lo[0] * (n - 1) if l_lo[0] < 0 else 0)
             hi_off = l_hi[1] + (l_hi[0] * (n - 1) if l_hi[0] > 0 else 0)

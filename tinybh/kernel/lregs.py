@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 from tinybh.dtype import DType, dtypes
 from tinybh.hw import tensix as tt
-from tinybh.kernel.ir import LBinary, LCast, LConst, LParam, LRef, LSf, LUnary, LWhere, LaneExpr, MATH, SfpMacro, SfpSeq, maximum, minimum
+from tinybh.kernel.ir import (LBinary, LCast, LConst, LParam, LRef, LSf, LUnary, LWhere, LaneExpr, MATH, SfpMacro, SfpSeq,
+                              iter_lane, map_lane, maximum, minimum)
 from tinybh.kernel.view import View
 
 class SFPUError(NotImplementedError): pass
@@ -19,7 +20,6 @@ def arecip(x:LaneExpr) -> LaneExpr: return LSf("arecip", (x._as_lane(),), dtypes
 def exexp(x:LaneExpr) -> LaneExpr: return LSf("exexp", (x._as_lane(),), dtypes.int32)
 def exman(x:LaneExpr) -> LaneExpr: return LSf("exman", (x._as_lane(),), dtypes.int32)
 def setexp(x:LaneExpr, e:int) -> LaneExpr: return LSf("setexp", (x._as_lane(), LConst(e, dtypes.int32)), dtypes.float32)
-def fabs(x:LaneExpr) -> LaneExpr: return LSf("abs", (x._as_lane(),), dtypes.float32)
 
 def transpose4(*xs:LaneExpr) -> tuple[LaneExpr, ...]:
   if len(xs) not in (4, 8): raise SFPUError("transpose4 takes 4 or 8 values")
@@ -59,37 +59,8 @@ def tile_idx():
   i = lane()
   return i >> 4, i & 15
 
-def iter_lane(root:LaneExpr) -> list[LaneExpr]:
-  seen: set[LaneExpr] = set()
-  order: list[LaneExpr] = []
-  def walk(u:LaneExpr):
-    if u in seen: return
-    seen.add(u)
-    if isinstance(u, LUnary): walk(u.x)
-    elif isinstance(u, LBinary): walk(u.a); walk(u.b)
-    elif isinstance(u, LWhere): walk(u.cond); walk(u.t); walk(u.f)
-    elif isinstance(u, LCast): walk(u.x)
-    elif isinstance(u, LSf):
-      for a in u.args: walk(a)
-    order.append(u)
-  walk(root)
-  return order
-
 def subst_lane(root:LaneExpr, env:dict[int, LaneExpr]) -> LaneExpr:
-  if not env: return root
-  memo: dict[LaneExpr, LaneExpr] = {}
-  def go(u:LaneExpr) -> LaneExpr:
-    if u in memo: return memo[u]
-    if isinstance(u, LParam): res = env.get(u.slot, u)
-    elif isinstance(u, LUnary): res = LUnary(u.op, go(u.x), u.dtype)
-    elif isinstance(u, LBinary): res = LBinary(u.op, go(u.a), go(u.b), u.dtype)
-    elif isinstance(u, LWhere): res = LWhere(go(u.cond), go(u.t), go(u.f), u.dtype)
-    elif isinstance(u, LCast): res = LCast(go(u.x), u.dtype, u.bitcast)
-    elif isinstance(u, LSf): res = LSf(u.op, tuple(go(a) for a in u.args), u.dtype)
-    else: res = u
-    memo[u] = res
-    return res
-  return go(root)
+  return map_lane(root, lambda u, _: env.get(u.slot, u) if isinstance(u, LParam) else u) if env else root
 
 def lregs_of(body:LaneExpr) -> set[int]:
   return {int(u.args[0].val) for u in iter_lane(body) if isinstance(u, LSf) and u.op == "lreg" and isinstance(u.args[0], LConst)}
@@ -225,20 +196,7 @@ SFPU_MACRO_OPS: dict[str, tuple[int, frozenset[int]]] = {
 
 def expand_lane(root:LaneExpr) -> LaneExpr:
   """Expand named elementary math LUnary ops before use-counting & SFPMAD fusion."""
-  memo: dict[LaneExpr, LaneExpr] = {}
-  def go(u:LaneExpr) -> LaneExpr:
-    if u in memo: return memo[u]
-    if isinstance(u, LUnary):
-      x = go(u.x)
-      res: LaneExpr = go(_UNARY_MATH[u.op](x)) if dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else LUnary(u.op, x, u.dtype)
-    elif isinstance(u, LBinary): res = LBinary(u.op, go(u.a), go(u.b), u.dtype)
-    elif isinstance(u, LWhere): res = LWhere(go(u.cond), go(u.t), go(u.f), u.dtype)
-    elif isinstance(u, LCast): res = LCast(go(u.x), u.dtype, u.bitcast)
-    elif isinstance(u, LSf): res = LSf(u.op, tuple(go(a) for a in u.args), u.dtype)
-    else: res = u
-    memo[u] = res
-    return res
-  return go(root)
+  return map_lane(root, lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u)
 
 # **** Virtual-register IR & selector ****
 
@@ -300,6 +258,14 @@ def _zeros(a:LaneExpr, b:LaneExpr) -> tuple[LaneExpr, LaneExpr]:
   if u == 0: a = LConst(0.0, a.dtype)
   if v == 0: b = LConst(-0.0, b.dtype)
   return a, b
+
+_SF_UNARY = {
+  "ror8":   lambda d, a: [tt.SFPSHFT2(src=a, dest=d, mode=3)],
+  "arecip": lambda d, a: [tt.SFPARECIP(src=a, dest=d)],
+  "exexp":  lambda d, a: [tt.SFPEXEXP(src=a, dest=d)],
+  "exman":  lambda d, a: [tt.SFPEXMAN(src=a, dest=d)],
+  "abs":    lambda d, a: [tt.SFPSETSGN(src=a, dest=d, mode=1)],
+}
 
 class Select:
   def __init__(self, addrs:Sequence[int], formats:Sequence[tt.SfpuFormat]):
@@ -480,11 +446,7 @@ class Select:
       if u.op == "lane":
         if self.lane is None: self.lane = Val("lane")
         return self.lane
-      if u.op == "ror8": return self.add("ror8", lambda d, a: [tt.SFPSHFT2(src=a, dest=d, mode=3)], self(s[0]))
-      if u.op == "arecip": return self.add("arecip", lambda d, a: [tt.SFPARECIP(src=a, dest=d)], self(s[0]))
-      if u.op == "exexp": return self.add("exexp", lambda d, a: [tt.SFPEXEXP(src=a, dest=d)], self(s[0]))
-      if u.op == "exman": return self.add("exman", lambda d, a: [tt.SFPEXMAN(src=a, dest=d)], self(s[0]))
-      if u.op == "abs": return self.add("abs", lambda d, a: [tt.SFPSETSGN(src=a, dest=d, mode=1)], self(s[0]))
+      if (fn := _SF_UNARY.get(u.op)) is not None: return self.add(u.op, fn, self(s[0]))
       if u.op == "setexp":
         e = int(s[1].val)
         return self.add("setexp", lambda d, a, e=e: [tt.SFPSETEXP(imm=e, src=a, dest=d, mode=1)], self(s[0]))
@@ -509,9 +471,7 @@ class Select:
     body = expand_lane(body)
     self.uses.clear(); self.groups.clear()
     for u in iter_lane(body):
-      children = ((u.x,) if isinstance(u, (LUnary, LCast)) else (u.a, u.b) if isinstance(u, LBinary) else
-                  (u.cond, u.t, u.f) if isinstance(u, LWhere) else u.args if isinstance(u, LSf) else ())
-      for c in children: self.uses[c] = self.uses.get(c, 0) + 1
+      for c in u.children(): self.uses[c] = self.uses.get(c, 0) + 1
     return self(body)
 
 # **** Linear-scan LReg allocator (exact parity with compiler/lregs.py) ****
@@ -732,15 +692,11 @@ def sfpu_macro_for(op:str, dst:View, avoid:frozenset[int]=frozenset(), thread:in
     return SfpMacro(dst, (dst,), (_lm(0, 3, 0),), (int(tt.SFPLUTFP32(dest=12, mode=6)),),
                     (SfpSeq(mad=(0, 0, 0x40), store=(2, 0x40)),), _lut_setup(TANH_LUT), 0, thread, 1, spec)
 
-  if op == "sigmoid_fast":
-    return SfpMacro(dst, (dst,), (_lm(0, 3, 0), int(tt.SFPLUTFP32(dest=3, mode=7)), int(tt.SFPNOP())),
-                    (int(tt.SFPMAD(a=tt.LReg.ONE, b=0, c=12, dest=12, mode=0)),),
-                    (SfpSeq(mad=(0, 2, 0xC0), store=(4, 0x40)),), _lut_setup(SIG_LUT, True), 0, thread, 1, spec)
-
-  if op in ("silu_fast", "gelu_fast"):
-    lut, mode = (SILU_LUT, 3) if op == "silu_fast" else (GELU_LUT, 2)
-    return SfpMacro(dst, (dst,), (_lm(0, 3, 0), int(tt.SFPLUTFP32(dest=7, mode=mode)), int(tt.SFPNOP())),
-                    (int(tt.SFPMAD(a=12, b=0, c=7, dest=12, mode=0)),),
+  if op in (lut_mad := {"sigmoid_fast": (SIG_LUT, 7, 3, tt.LReg.ONE, 12),
+                        "silu_fast": (SILU_LUT, 3, 7, 12, 7), "gelu_fast": (GELU_LUT, 2, 7, 12, 7)}):
+    lut, mode, lut_d, mad_a, mad_c = lut_mad[op]
+    return SfpMacro(dst, (dst,), (_lm(0, 3, 0), int(tt.SFPLUTFP32(dest=lut_d, mode=mode)), int(tt.SFPNOP())),
+                    (int(tt.SFPMAD(a=mad_a, b=0, c=mad_c, dest=12, mode=0)),),
                     (SfpSeq(mad=(0, 2, 0xC0), store=(4, 0x40)),), _lut_setup(lut, True), 0, thread, 1, spec)
 
   if op in ("exp_fast", "exp2_fast"):

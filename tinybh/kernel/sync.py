@@ -7,13 +7,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from tinybh.helpers import prod
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL
-from tinybh.kernel.ir import BRISC, Copy, Loop, Node, SfpMacro, Sfpu, Stmt, When, ZeroDst, effect, iter_stmts
+from tinybh.kernel.ir import BRISC, Copy, Loop, Node, SfpMacro, Sfpu, Stmt, When, ZeroDst, effect, iter_stmts, node_stmts
 from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, interleaved, may_skip,
                                  node_trips, stmt_bufs, touched, write_ports)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, is_core_only
 from tinybh.kernel.view import Buf
-
-RISC_NAMES = ("TRISC0 unpack", "TRISC1 math", "TRISC2 pack", "BRISC", "NCRISC")
 
 def stmt_riscs(s:Stmt) -> tuple[int, ...]:
   """RISCs that execute for statement `s`."""
@@ -41,8 +39,6 @@ class Semaphore:
   slot: int
 
 Signal = Counter | Semaphore
-
-def _node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]
 
 @dataclass(eq=False, slots=True)
 class Touch:
@@ -240,9 +236,6 @@ def _resource_edges(root, es, name, users) -> list[Edge]:
     if not ordered(e, (*es, *ret)): ret.append(e)
   return ret
 
-def _sfpu_users(root):
-  return {s for s in iter_stmts(root.body) if isinstance(s, (Sfpu,SfpMacro))}
-
 def dst_ports(s:Stmt, v, bufs=None) -> int:
   """What a Dst write occupies. Writers on two threads may overlap only if these are disjoint.
 
@@ -254,7 +247,8 @@ def dst_ports(s:Stmt, v, bufs=None) -> int:
 
 def write_port_edges(root:Loop, es:list[Edge], bufs=None) -> list[Edge]:
   port = defaultdict(set)
-  for s in iter_stmts(root.body):
+  prog = iter_stmts(root.body)
+  for s in prog:
     for v in s.write_views:
       if not v.buf.dst: continue
       mask = dst_ports(s, v, bufs)
@@ -263,7 +257,7 @@ def write_port_edges(root:Loop, es:list[Edge], bufs=None) -> list[Edge]:
   ret = []
   for users in dict.fromkeys(map(frozenset,port.values())):
     if len({s.risc for s in users}) > 1: ret.extend(_resource_edges(root, es + ret, "Dst write port", users))
-  return ret + _resource_edges(root, es + ret, "shared SFPU", _sfpu_users(root))
+  return ret + _resource_edges(root, es + ret, "shared SFPU", {s for s in prog if isinstance(s, (Sfpu, SfpMacro))})
 
 def semaphore_limits(es:list[Edge]) -> dict[Edge, int]:
   """Prove a bound on posts minus waits in *every prefix*, including loop wrap.
@@ -408,7 +402,7 @@ def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, in
     check(type(e.lag) is int and 0 <= e.lag <= 8, "invalid initial credit")
     check((e.p != e.c or e.p >= BRISC) and (e.lag > 0 or e.at_p < e.at_c), f"backward wait without credit: {e.name}")
     for r,i in ((e.p,e.at_p),(e.c,e.at_c)):
-      check(0 <= i < len(scope.body) and any(r in stmt_riscs(s) for s in _node_stmts(scope.body[i])), "missing sync endpoint")
+      check(0 <= i < len(scope.body) and any(r in stmt_riscs(s) for s in node_stmts(scope.body[i])), "missing sync endpoint")
     check((e in sem) == e.sem and (e in ctr) != e.sem, "unassigned or multiply assigned edge")
     if e.sem:
       check(e.p < 3 and e.c < 3, "hardware semaphore needs Tensix endpoints")

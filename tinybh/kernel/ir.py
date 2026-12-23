@@ -24,6 +24,7 @@ class LaneExpr:
   """Typed expression over a 32-lane SFPU LReg (float32 / int32 / bool)."""
   __slots__ = ()
   dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return ()
   def _as_lane(self) -> LaneExpr: return self
   def _wrap(self, x, hint:DType|None=None) -> LaneExpr:
     dt = self.dtype if hint is None else hint
@@ -123,26 +124,31 @@ class LRef(LaneExpr):
 @dataclass(frozen=True, slots=True, eq=False)
 class LUnary(LaneExpr):
   op: str; x: LaneExpr; dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.x,)
   def render(self) -> str: return f"{self.op}({self.x.render()})"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LBinary(LaneExpr):
   op: str; a: LaneExpr; b: LaneExpr; dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.a, self.b)
   def render(self) -> str: return f"({self.a.render()} {self.op} {self.b.render()})"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LWhere(LaneExpr):
   cond: LaneExpr; t: LaneExpr; f: LaneExpr; dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.cond, self.t, self.f)
   def render(self) -> str: return f"where({self.cond.render()}, {self.t.render()}, {self.f.render()})"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LCast(LaneExpr):
   x: LaneExpr; dtype: DType; bitcast: bool = False
+  def children(self) -> tuple[LaneExpr, ...]: return (self.x,)
   def render(self) -> str: return f"{'bitcast' if self.bitcast else 'cast'}<{self.dtype.name}>({self.x.render()})"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LSf(LaneExpr):
   op: str; args: tuple[LaneExpr, ...]; dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return self.args
   def render(self) -> str: return f"sf.{self.op}({', '.join(a.render() for a in self.args)})"
 
 def _unary(op:str):
@@ -183,40 +189,44 @@ def _extreme(op,a,b):
 def maximum(a,b): return _extreme("max",a,b)
 def minimum(a,b): return _extreme("min",a,b)
 
-def lane_refs(root:LaneExpr) -> tuple[View|Sym, ...]:
-  refs: list[View|Sym] = []
-  seen_n, seen_r = set[LaneExpr](), set[Any]()
+def iter_lane(root:LaneExpr) -> list[LaneExpr]:
+  seen, order = set[LaneExpr](), list[LaneExpr]()
   def walk(u:LaneExpr):
-    if u in seen_n: return
-    seen_n.add(u)
-    if isinstance(u, LRef):
-      if u.ref not in seen_r: seen_r.add(u.ref); refs.append(u.ref)
-    elif isinstance(u, (LUnary, LCast)): walk(u.x)
-    elif isinstance(u, LBinary): walk(u.a); walk(u.b)
-    elif isinstance(u, LWhere): walk(u.cond); walk(u.t); walk(u.f)
-    elif isinstance(u, LSf):
-      for a in u.args: walk(a)
+    if u in seen: return
+    seen.add(u)
+    for c in u.children(): walk(c)
+    order.append(u)
   walk(root)
-  return tuple(refs)
+  return order
+
+def map_lane(root:LaneExpr, fn) -> LaneExpr:
+  memo: dict[LaneExpr, LaneExpr] = {}
+  def go(u:LaneExpr) -> LaneExpr:
+    if u not in memo:
+      old = u.children()
+      kids = tuple(go(c) for c in old)
+      rebuilt = u
+      if any(a is not b for a, b in zip(kids, old)):
+        if isinstance(u, LUnary): rebuilt = LUnary(u.op, kids[0], u.dtype)
+        elif isinstance(u, LBinary): rebuilt = LBinary(u.op, kids[0], kids[1], u.dtype)
+        elif isinstance(u, LWhere): rebuilt = LWhere(kids[0], kids[1], kids[2], u.dtype)
+        elif isinstance(u, LCast): rebuilt = LCast(kids[0], u.dtype, u.bitcast)
+        elif isinstance(u, LSf): rebuilt = LSf(u.op, kids, u.dtype)
+      memo[u] = fn(rebuilt, go)
+    return memo[u]
+  return go(root)
+
+def lane_refs(root:LaneExpr) -> tuple[View|Sym, ...]:
+  return tuple(dict.fromkeys(u.ref for u in iter_lane(root) if isinstance(u, LRef)))
 
 def bind_lane(root:LaneExpr, base_args:tuple[View|Sym, ...]=(), *, transform=None) -> tuple[LaneExpr, tuple[View|Sym, ...]]:
-  args, amap, memo = list(base_args), dict[Any, int](), dict[LaneExpr, LaneExpr]()
-  def go(u:LaneExpr) -> LaneExpr:
-    if u in memo: return memo[u]
-    if isinstance(u, LRef):
-      if transform is not None: res = transform(u)
-      else:
-        if u.ref not in amap: amap[u.ref] = len(args); args.append(u.ref)
-        res = LParam(amap[u.ref], u.dtype)
-    elif isinstance(u, LUnary): res = LUnary(u.op, go(u.x), u.dtype)
-    elif isinstance(u, LBinary): res = LBinary(u.op, go(u.a), go(u.b), u.dtype)
-    elif isinstance(u, LWhere): res = LWhere(go(u.cond), go(u.t), go(u.f), u.dtype)
-    elif isinstance(u, LCast): res = LCast(go(u.x), u.dtype, u.bitcast)
-    elif isinstance(u, LSf): res = LSf(u.op, tuple(go(a) for a in u.args), u.dtype)
-    else: res = u
-    memo[u] = res
-    return res
-  return go(root), tuple(args)
+  args, amap = list(base_args), dict[Any, int]()
+  def fn(u:LaneExpr, _go) -> LaneExpr:
+    if not isinstance(u, LRef): return u
+    if transform is not None: return transform(u)
+    if u.ref not in amap: amap[u.ref] = len(args); args.append(u.ref)
+    return LParam(amap[u.ref], u.dtype)
+  return map_lane(root, fn), tuple(args)
 
 # **** Structured TileIR Statements & Control Flow ****
 
@@ -331,7 +341,6 @@ class Resolved:
   base: int = 0
   shape: tuple[int, ...] = ()
   dtype: DType|None = None
-  round_10b: int = 0
   acc_dtype: str = ""
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -643,8 +652,8 @@ def infer_releases(nodes:list[Node]) -> list[Node]:
     return list(reversed(out))
   return block(nodes, NONE)
 
-def resolve_lowering(name:str, nodes:list[Node]) -> dict[Stmt, Resolved]:
-  """Check affine bank ownership and compute derived hardware lowering metadata for every Stmt."""
+def _walk_banks(name:str, nodes:list[Node], *, rewrite:bool) -> tuple[list[Node], dict[Stmt, Resolved]]:
+  """Check affine bank ownership, optionally rewrite default phases / Dst->Dst bcast, and compute Resolved metadata."""
   from math import prod
   bases = _transpose_bases(nodes)
   bank: dict[int, tuple[DType, int, int, int]] = {}
@@ -685,6 +694,7 @@ def resolve_lowering(name:str, nodes:list[Node]) -> dict[Stmt, Resolved]:
         raise ValueError(f"{name}: incompatible elementwise shapes")
       auto, inc = cfg.fidelity_plan(x, y, exact=isinstance(s, Elw))
       if isinstance(s, Elw) and s.op != "mul" or isinstance(s, Mvmul) and s.pool: auto, inc = 1, 0
+      if rewrite and not s.phases: s = replace(s, phases=auto)
       resolved[s] = Resolved(fidelity_incr=1 if s.phases and s.phases != auto else inc, base=base, na=na, nb=nb,
                              src_a_fmt=fa.src_fmt.name, src_b_fmt=fb.src_fmt.name, dst_acc=s.dst.dtype.name)
     elif isinstance(s, Pack):
@@ -692,63 +702,43 @@ def resolve_lowering(name:str, nodes:list[Node]) -> dict[Stmt, Resolved]:
       if s.src.dtype is dtypes.bf16 and s.dst.dtype is dtypes.f16:
         raise ValueError("direct BF16 to FP16 pack reinterprets exponent bits. Widen to F32 first")
       acc = s.l1_acc is not False
-      intermediate = s.src.dtype
-      if s.dst.dtype is dtypes.fp8e4m3: intermediate = dtypes.f16
-      elif s.dst.dtype is dtypes.bf16 and s.src.dtype is dtypes.f32 and not acc: intermediate = dtypes.bf16
-      elif dtypes.is_int(s.dst.dtype): intermediate = s.dst.dtype
+      intermediate = (dtypes.f16 if s.dst.dtype is dtypes.fp8e4m3 else
+                      dtypes.bf16 if s.dst.dtype is dtypes.bf16 and s.src.dtype is dtypes.f32 and not acc else
+                      s.dst.dtype if dtypes.is_int(s.dst.dtype) else s.src.dtype)
       inf = cfg.DTYPE_FMT[dtype_fmt_name(intermediate)].l1_fmt
       resolved[s] = Resolved(in_fmt=inf.name, out_fmt=cfg.DTYPE_FMT[dtype_fmt_name(s.dst.dtype)].l1_fmt.name,
                              acc_dtype=s.dst.dtype.name if acc else "")
-  def walk(body):
-    for s in body:
-      if isinstance(s, (Loop, When)):
-        before = bank.copy()
-        walk(s.body)
-        if bank != before: raise ValueError(f"{name}: unbalanced source banks across block")
-        continue
-      e = effect(s)
-      _bank_step(s, sum(bank))
-      check_stmt(s)
-      for b in (SRCA, SRCB):
-        if e.release & b: del bank[b]
-  walk(nodes)
-  if bank: raise ValueError(f"{name}: unreleased source banks")
-  return resolved
-
-def resolve_precision(name:str, nodes:list[Node]) -> list[Node]:
-  """Infer bank releases, resolve default fidelity phases, fold lossless Dst->Dst bcast, and validate."""
-  bank: dict[int, DType] = {}
+    return s
   def walk(body):
     out = []
     for s in body:
       if isinstance(s, (Loop, When)):
         before = bank.copy()
-        out.append(replace(s, body=walk(s.body)))
+        sub = walk(s.body)
         if bank != before: raise ValueError(f"{name}: unbalanced source banks across block")
+        if rewrite: out.append(replace(s, body=sub))
         continue
       e = effect(s)
       _bank_step(s, sum(bank))
-      inst = s
-      if isinstance(s, Unpack) and s.dst is None: bank[1 << s.unit] = s.src.dtype
-      elif isinstance(s, Mov):
-        if isinstance(s.src, View): bank[s.dst] = s.src.dtype
-        elif s.dst == SRCA: bank[SRCA] = bank[s.src]
-      elif isinstance(s, (Mvmul, Elw)) and not s.phases:
-        x, y = dtype_fmt_name(bank[SRCA]), dtype_fmt_name(bank[SRCB])
-        auto, _ = cfg.fidelity_plan(x, y, exact=isinstance(s, Elw))
-        if isinstance(s, Elw) and s.op != "mul" or isinstance(s, Mvmul) and s.pool: auto = 1
-        inst = replace(s, phases=auto)
-      if (isinstance(inst, Mov) and inst.bcast and inst.src == SRCB and inst.release == SRCB and out
-          and isinstance(out[-1], Mov) and out[-1].dst == SRCB):
-        # Preserve both FP32 halves for a Dst -> B -> Dst broadcast.
-        inst = replace(inst, src=out.pop().src, release=NONE)
-      out.append(inst)
+      inst = check_stmt(s)
+      if rewrite:
+        if (isinstance(inst, Mov) and inst.bcast and inst.src == SRCB and inst.release == SRCB and out
+            and isinstance(out[-1], Mov) and out[-1].dst == SRCB):
+          # Preserve both FP32 halves for a Dst -> B -> Dst broadcast.
+          inst = replace(inst, src=out.pop().src, release=NONE)
+        out.append(inst)
       for b in (SRCA, SRCB):
         if e.release & b: del bank[b]
     return out
-  body = walk(infer_releases(nodes))
-  resolve_lowering(name, body)
-  return body
+  out = walk(nodes)
+  if bank: raise ValueError(f"{name}: unreleased source banks")
+  return out, resolved
+
+def resolve_lowering(name:str, nodes:list[Node]) -> dict[Stmt, Resolved]:
+  return _walk_banks(name, nodes, rewrite=False)[1]
+
+def resolve_precision(name:str, nodes:list[Node]) -> list[Node]:
+  return _walk_banks(name, infer_releases(nodes), rewrite=True)[0]
 
 # **** Compact, LLM-readable Tile UIR renderer ****
 
@@ -831,3 +821,5 @@ def render_kernel(k:Kernel) -> str:
 
 def iter_stmts(nodes):
   return [s for op in nodes for s in (iter_stmts(op.body) if isinstance(op, (Loop, When)) else (op,))]
+
+def node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]
