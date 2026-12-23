@@ -1,0 +1,165 @@
+\section{Kernel intermediate representation}\label{sec:ir}
+\begin{definition}[Memory SSA]
+A place $p$ is a buffer or a logical source bank. A value $p^v$ names version $v\in\N$ of $p$. A binding maps incoming versions to fresh versions of exactly the places it modifies.
+\end{definition}
+\[
+\begin{aligned}
+ \op{Kernel}&=(\mathrm{name},\mathrm{params},\mathrm{cores},\op{Binding}^{*},
+                       \mathrm{bufs},\mathrm{outputs})\\
+ \op{Binding}&=(\mathrm{op},\mathrm{inputs},\mathrm{outputs},\mathrm{params},
+                        \mathrm{body},\mathrm{yields})\\
+ \op{Node}&=\op{Loop}\mid\op{When}\mid\op{Stmt}
+ &\op{Place}&=\op{Buf}\mid A\mid B\\
+ \op{Effect}&=(\mathrm{risc},R,W,U,G,F,\mathrm{live})
+ &\op{Value}&=\op{Place}\times\N .
+\end{aligned}
+\]
+$R,W$ are view reads and writes. $U,G,F\subseteq\{A,B\}$ are required, given and released banks. For occupied set $S$, a legal step satisfies
+\[
+ U\subseteq S,\qquad G\cap S=\varnothing,\qquad F\subseteq U,\qquad
+ S'=(S\setminus F)\cup G .
+\]
+\subsection{Statements}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l l l Y@{}}
+\toprule
+Node & Issue & Data flow & Parameters and surface form\\
+\midrule
+\code{Copy} & BR / NC & $M\to M'$ & Source, destination, route. \code{copy}.\\
+\code{Unpack} & U & $L\to A,B$ or $D$ & Unit, optional Dst, transpose, tileize, formats, base. \code{A}, \code{B}, \code{D}.\\
+\code{Mov} & M & $D\leftrightarrow A,B$ or $B\to A$ & Release, broadcast, row, base, shape, dtype. \code{A}, \code{B}, \code{D}.\\
+\code{Transpose} & M & $B\to B'$ & One $16\times16$ face. \code{b.T()}.\\
+\code{Release} & M & $F\to\varnothing$ & Inferred bank mask. No tensor result.\\
+\code{ZeroDst} & M & $\to D_{\rm empty}$ & Destination view. \code{empty}.\\
+\midrule
+\code{Mvmul} & M & $A,B,D\to D'$ & Face counts, base, broadcast, pool, $\pi$, $F$. \code{mm}, \code{gmpool}.\\
+\code{Elw} & M & $A,B[,D]\to D'$ & Add, sub or mul, accumulate, broadcast, base, $\pi$, $F$. \code{elw}.\\
+\code{Sfpu} & M / P & $e(\vec x)\to D'$ & Expression, arguments, thread, span, reduction, axes. \code{D}, \code{sum}, \code{max}.\\
+\code{SfpMacro} & M / P & $\vec D\to D'$ & Words, templates, sequences, setup, store format, thread, span, optional claim.\\
+\code{Pack} & P & $D[,L]\to L'$ & ReLU, L1 add, rows, columns, fill, untileize, formats, rounding, accumulator type.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+$M$ denotes DRAM or L1, $L$ denotes L1 and $D$ denotes Dst.
+$\pi=(\mathrm{phases},\mathrm{fidelity\_incr},f_A,f_B,f_D)$.
+U, M, P denote TRISC0, 1, 2. BR and NC denote BRISC and NCRISC. A move giving a bank also requires U. The \code{live} flag requires materialized inputs.
+
+\emph{Scope.} Node forms describe the IR. Sections \ref{sec:model}--\ref{sec:cert} specify proposed verification obligations. See \code{ISSUES.md} for gaps in lowering and proof coverage.
+\src{\code{tinybh/kernel/ir.py}, \code{dsl.py}. Signatures omit diagnostic fields.}
+
+\clearpage
+\subsection{Regions and symbolic expressions}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l l Y@{}}
+\toprule
+Node & Fields & Interpretation\\
+\midrule
+\code{Loop} & $v,n,\mathrm{body},\mathrm{locals}$ & $v\in[n]$. Reinitialize local places on entry to each iteration.\\
+\code{When} & $g,\mathrm{body}$ & Execute once if $g$, otherwise preserve inputs.\\
+\midrule
+\code{Const} & value & Integer or Boolean literal.\\
+\code{Var} & name, bounds, kind, slot, ref & Parameter, core coordinate, induction variable or scalar L1 read.\\
+\code{Bin} & op, $a,b$, bounds & Integer, bitwise, Boolean or comparison operator.\\
+\code{Where} & $g,t,f$, bounds & $t$ if $g$, else $f$.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+Write $[n]=\{0,\ldots,n-1\}$, $[0]=\varnothing$. For \code{loop(a,b,h)}, $h\in\Z\setminus\{0\}$ is constant.
+\[
+ n=\max(0,\lceil (b-a)/h\rceil),\qquad i_v=a+vh,\qquad
+ \sigma_{v+1}=\sem{\mathrm{body}}(i_v,\sigma_v),\qquad \sigma_{\rm out}=\sigma_n .
+\]
+Region inputs initialize parameters. Yields supply the next parameters or final results.
+\code{on(mask)} restricts cores. \code{where=} guards a statement. \code{on(PACK)} selects a thread.
+
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+\code{Bin} family & Operators and side conditions\\
+\midrule
+Arithmetic & $+,-,\times,\min,\max$. Prove compatible RV32 ranges or model overflow.\\
+Division & \code{//}, \texttt{\%} use floor. \code{cdiv}, \code{cmod} truncate toward zero. $r=a-bq$, $b\ne0$.\\
+Bits and predicates & \code{&}, \code{|}, \code{^}, \code{<<}, \code{>>}, $<,=,\ne$. Prove shift counts and signedness.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\subsection{Storage descriptors and routes}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Record & Fields or alternatives\\
+\midrule
+\code{ArgSpec} & Shape, dtype, address space, name, layout, value range, core mask.\\
+\code{Buf} & Identity, space, dtype, shape, name, parameter slot, depth, placement, origin, layout, value range, output flag, core mask.\\
+\code{View} & Buffer, shape, offset, strides, dtype, version stamp, index checks.\\
+\code{Layout} & \code{TILED} or \code{ROW_MAJOR}.\\
+\midrule
+\code{None} & Ordinary DRAM $\leftrightarrow$ L1 transfer.\\
+\code{Group} & Size, member rank, leader rank, leader coordinate, rectangle, kind, NoC.\\
+\code{Send} & Destination and matching source coordinate.\\
+\code{Gather} & Destination and optional predicate. Disabled destination encoded as zero.\\
+\code{Link.LINK} & Uniform inter-device exchange rounds.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\[
+ \mathrm{offset}_V(i)=o_V+\sum_j i_j s_j,\qquad
+ \mathrm{slot}(t)=t\bmod d,\quad d_{L1}\in[1,8],\quad d_D\in\{1,2\}.
+\]
+\code{axis}, \code{grid_2d}, \code{scalar}, \code{l1} and \code{output} are builders. Proposed \code{barrier} and \code{Atomic} are outside the node union.
+\src{\code{tinybh/kernel/sym.py}, \code{view.py}, \code{dsl.py}, \code{ir.py}.}
+
+\clearpage
+\subsection{Lane expressions}
+A lane expression has a scalar dtype and a domain of 32 lanes per vector. Binding replaces references by argument slots. Registers are allocated at materialization.
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l l Y@{}}
+\toprule
+Node & Operands & Interpretation at lane $\ell$\\
+\midrule
+\code{LConst} & $c$ & Constant $c$ replicated across lanes.\\
+\code{LRef} & view or symbol & Dst datum, or broadcast scalar.\\
+\code{LParam} & slot $j$, name & Bound argument $x_j(\ell)$.\\
+\code{LUnary} & $f,x$ & $f(x_\ell)$, with domain and implementation contract.\\
+\code{LBinary} & $f,x,y$ & $f(x_\ell,y_\ell)$. Comparisons return Boolean.\\
+\code{LWhere} & $g,t,f$ & $t_\ell$ if $g_\ell$, else $f_\ell$.\\
+\code{LCast} & $x$, bitcast flag & Numeric conversion or reinterpretation of bits.\\
+\code{LSf} & opcode, arguments & Intrinsic on lanes, fields or registers.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Family & Opcode strings\\
+\midrule
+Unary & \code{neg}, \code{not}, \code{trunc}, \code{stoch_round}, \code{log2}, \code{sqrt}.\\
+Unary, also \code{_fast} & \code{exp}, \code{exp2}, \code{rsqrt}, \code{recip}, \code{sigmoid}, \code{tanh}, \code{silu}, \code{gelu}.\\
+Binary & \code{add}, \code{sub}, \code{mul}, \code{max}, \code{min}, \code{lt}, \code{eq}, \code{ne}, \code{and}, \code{or}, \code{xor}, \code{shl}, \code{shr}.\\
+Reduction & \code{Sfpu.reduce} is empty, \code{add} or \code{max}. Axes $0,1,2$ denote face, row, column.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\code{x / c} builds multiplication by a host constant $1/c$. Charge its representation error.
+\code{stoch_round} targets F16 or BF16 from F32 and requires a randomness contract.
+
+\subsection{Intrinsic semantics}
+Let $\ell=8r+c$, $(r,c)\in[4]\times[8]$. Let $s,E,m$ be the sign, exponent field and fraction field of an FP32 word. Assume active lanes and default extraction modes.
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+\code{LSf.op} & Function or machine observation\\
+\midrule
+\code{lane}, \code{lreg} & Lane ID $\ell$ or current register $R_j[\ell]$. Require a reaching definition.\\
+\code{at} & Dst operand with relative address $16t+u+2b$, $u\equiv0\bmod4$, $b\in\{0,1\}$.\\
+\code{ror8} & $y_{r,c}=x_{r,(c-1)\bmod8}$.\\
+\code{transpose} & $y_{i,r,c}=x_{r,i,c}$ per group of four registers, via \code{transpose4}.\\
+\code{abs}, \code{arecip} & Clear sign via \code{fabs}, or compute reciprocal seed with a residual bound.\\
+\code{exexp}, \code{exman} & $E-127$ and $2^{23}+m$, respectively.\\
+\code{setexp} & Replace $E$ by the encoded exponent, preserving $s,m$.\\
+\code{lut} & For $|x|\in[b_j,b_{j+1})$, $z=a_j|x|+c_j$ with decoded coefficients and $b=(0,0.5,1,1.5,2,h,\infty)$, $h\in\{3,4\}$. Return $z$ or $\mathrm{copysign}(z,x)$ per mode.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\rulehead{Macro schedule} \code{SfpSeq} has optional \code{simple}, \code{mad}, \code{round} entries $(\mathrm{template},\mathrm{delay},\mathrm{flags}?)$ and a \code{store} entry $(\mathrm{delay},\mathrm{flags}?)$. Resource use includes clobbered registers, condition flags and pending stores.
+\src{\code{tinybh/kernel/ir.py}, \code{lregs.py}, \code{emit.py}. ISA references appear in Section \ref{sec:step}.}

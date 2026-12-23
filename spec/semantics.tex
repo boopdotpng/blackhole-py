@@ -1,0 +1,479 @@
+\clearpage
+\section{Reference semantics}\label{sec:model}
+\begin{definition}[Tensor]
+For $s\in\N^d$ and scalar sort $\tau$,
+\[
+ \Idx(s)=\prod_{a<d}[s_a],\qquad
+ T(s,\tau)=\Idx(s)\to\Val_\tau,\qquad
+ \mathrm{flat}_s(i)=\sum_{a<d}i_a\prod_{a<b<d}s_b .
+\]
+$\Idx(())=\{()\}$. Scalar sorts include $\R$, $\Z$, Booleans and fixed-width words.
+Let $i[a:=j]$ replace coordinate $a$ and $\iota_a(i,j)$ insert $j$ at axis $a$.
+\end{definition}
+
+\subsection{Frozen model dialect}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Expression & $\sem{e}(i)$, writing $x(i)$ for $\sem{x}(i)$\\
+\midrule
+\code{Input}, \code{Const}, \code{Iota} & $\rho(\mathrm{id})(i)$, $c$, $i_a$, respectively.\\
+\code{reshape} $s\to t$ & $x(\mathrm{flat}_s^{-1}(\mathrm{flat}_t(i)))$, $\prod s=\prod t$.\\
+\code{permute} $\pi$ & $x(j)$ with $j_{\pi(a)}=i_a$.\\
+\code{expand} & $x(b_s(i))$. Drop new leading axes and set singleton coordinates to zero.\\
+\code{pad}, \code{shrink} & $x(i-o)$ if $i-o\in\Idx(s)$, else $f$. Shrink gives $x(i+o)$ in bounds.\\
+\code{gather} & $x(i[a:=J(i)])$ for an index field $J(i)\in[s_a]$.\\
+\midrule
+\code{sum}, \code{max} & $\bigoplus_{j<s_a}x(\iota_a(i,j))$. Require nonempty maximum or a declared bottom.\\
+\code{topk} & First $k$ pairs $(x_j,j)$ sorted by $(-x_j,j)$ along the axis, $0\le k\le s_a$.\\
+\code{where} & $t(i)$ if $g(i)$, else $f(i)$. Broadcast arguments first.\\
+\code{cast} & Declared conversion $C_{\tau\to\tau'}(x(i))$, including any specified rounding.\\
+\code{contract} & $x(i)$ with an external error, product or decision obligation.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\[
+ \sem{f(x_1,\ldots,x_m)}(i)=f(x_1(b_{s_1}(i)),\ldots,x_m(b_{s_m}(i))).
+\]
+\[
+\begin{aligned}
+ f_2&\in\{+,-,\times,/, \min,\max,<,\le,=,\ne,\ge,>\},\\
+ f_1&\in\{\exp,\exp_2,\log_2,\sqrt{\cdot},\mathrm{rsqrt},\mathrm{recip},\sigma,\tanh,\mathrm{SiLU},\mathrm{GELU}\},\\
+ \sigma(x)&=(1+e^{-x})^{-1},\qquad
+ \mathrm{SiLU}(x)=x\sigma(x),\qquad \mathrm{GELU}(x)=x\Phi(x).
+\end{aligned}
+\]
+Here $\Phi$ is the standard normal CDF. A tanh approximation needs an error bound or its own named reference. Division and reciprocal require nonzero denominators, $\log_2$ and inverse square root positive inputs, square root nonnegative inputs.
+
+\subsection{Observables}
+\[
+ \mathcal M:X\times S\to Y\times S,\qquad
+ \mathcal I(K_n\circ\cdots\circ K_1)=\mathcal I(K_n)\circ\cdots\circ\mathcal I(K_1).
+\]
+$S$ includes all persistent state. Each launch acts on the entire environment by preserving untouched entries. For admissible $(x,s)$ and storage binding $\beta$ the ideal obligation is
+\[
+ \forall o\in Y_{\rm fields}\cup S_{\rm fields},\ \forall i\in\Idx(s_o),\quad
+ \mathcal I(K,\beta(x,s))_o(i)=\mathcal M(x,s)_o(i).
+\]
+\rulehead{State update} For a cache of capacity $C>0$, position $p$ and new value $v$,
+\[
+ S'(j)=\begin{cases}v & j=p\bmod C,\\S(j)&\text{otherwise}.\end{cases}
+ \qquad \mathrm{history}(b)=S'((p-b)\bmod C),\quad 0\le b<\min(C,p+1).
+\]
+\src{\code{FORMAL.md}. The reference fixes the input domain, update order, codecs and budgets.}
+
+\clearpage
+\section{From memory SSA to functions}
+\begin{definition}[Paired interpretation]
+For each version $v$, retain its ideal term $I_v$, physical interpretation $H_v$ and defined domain $D_v$. $H_v$ acts on encoded data and machine state. Write $\widehat v=\mathrm{decode}(H_v)$ on valid lanes.
+\[
+ I_v:D_v\to\Val_\tau,\qquad
+ \Gamma\vdash v:(J_v,\epsilon_v)
+ \iff\forall i\in D_v,\quad I_v(i)\in J_v(i)\ \land\
+ \abs{\widehat v(i)-I_v(i)}\le\epsilon_v(i).
+\]
+The bound applies to real-valued results. Use equality or an explicit relation for discrete values.
+\end{definition}
+\subsection{Views, stores and routes}
+Let $\alpha_V$ map view indices to backing positions. For fixed-size elements its byte address is $\mathrm{base}+w\,\mathrm{offset}_V(i)$, with $w$ bytes per element. For a shared-exponent codec use a block address and a lane selector.
+\[
+ I_{\mathrm{read}(V,p^v)}(i)=I_{p^v}(\alpha_V(i)),\qquad
+ \alpha_V(i)\in D_{p^v}.
+\]
+For active events $e=(\mathrm{core},\mathrm{iteration},\mathrm{lane})$, define source $a_e$, destination $b_e$ and predicate $g_e$. Include device and owner in both addresses. Set $E_j=\{e\mid g_e\land b_e=j\}$.
+\[
+ I_{p^{v+1}}(j)=
+ \begin{cases}
+    F_e(I_{q^u}(a_e),j)&E_j=\{e\},\\
+    I_{p^v}(j)& E_j=\varnothing,\ j\in D_{p^v},\\
+    \text{undefined}& E_j=\varnothing,\ j\notin D_{p^v}.
+ \end{cases}
+ \qquad D_{p^{v+1}}=D_{p^v}\cup\{j:E_j\ne\varnothing\}.
+\]
+Require $\abs{E_j}\le1$ for unordered stores. Ordered updates use the region fold. Fresh outputs require exactly one writer per required position.
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Operation & Index or value map\\
+\midrule
+\code{Copy} & Pair equal byte offsets in the two view traversals. $F_e(x,j)=x$ on compatible decoded elements. Equal byte count, layout and dtype are required.\\
+\code{Group} & $(\mathrm{leader},a)\mapsto(c,b)$ for every member $c$.\\
+\code{Send}, \code{Gather}, \code{LINK} & Pair peer endpoints by round and byte range. A gather writes disjoint slices at the receiver.\\
+\code{Unpack} & Decode the L1 codec. For row-major tileization $Y_{t,r,c}=X_{r,t,0,c}$. Transpose swaps $r,c$ within a face.\\
+\code{Mov}, \code{Transpose} & $Y(i)=X(\beta(i))$. Use identity, face transpose or the broadcast maps below. Charge any format change to $H$.\\
+\code{Release} & Drop the bank binding. All surviving $I_v$ are unchanged.\\
+\code{read}, \code{bitcast} & $\mathrm{decode}_{f'}(\mathrm{regroup}_{f\to f'}(\mathrm{bits}_f(X)))$. Require initialized physical rows and a bit-level witness.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\[
+\begin{array}{c|cccc}
+ \beta(r,c)&\mathrm{none}&\mathrm{column}&\mathrm{row}&\mathrm{scalar}\\ \hline
+ & (r,c)&(r,0)&(r_0,c)&(r_0,0)
+\end{array}
+\]
+\rulehead{Layout} A packing map is bijective on live positions. Padding and shared metadata require separate predicates.
+
+\clearpage
+\subsection{Matrix and vector operations}
+Write $A_{u,k,c}$, $B_{v,r,k}$ for source faces and $D_{v,u,r,c}$ for the corresponding destination. The mapping $(v,u)\mapsto\text{Dst face}$ is an explicit layout obligation.
+\[
+ A:[n_A]\times[16]\times[16]\to\R,\quad
+ B:[n_B]\times[R]\times[16]\to\R,\quad
+ n_A,n_B\le4,\quad R\in\{1,2,4,8,16\}.
+\]
+\rulehead{ZeroDst} $\mathrm{state}'(D)=\mathrm{empty}$. For an operation with identity $e$,
+\[
+ \mathrm{acc}_e(D,i)=
+ \begin{cases}
+   e & \mathrm{empty},\\
+   I_D(i) & \mathrm{live},\\
+   \text{undefined} & \mathrm{uninitialized}.
+ \end{cases}
+\]
+SFPU inputs require live rows. A pack of empty rows requires an explicit zero-flag rule.
+
+\rulehead{Mvmul} For $i=(v,u,r,c)$ and $\rho(r)=r$ or the selected broadcast row,
+\[
+ I_{D'}(i)=\mathrm{acc}_0(D,i)+\sum_{k=0}^{15} B_{v,\rho(r),k}A_{u,k,c}.
+\]
+\rulehead{Mvmul with pool} For one floating face and positive normal scales $b_k=B_{0,0,k}$,
+\[
+ I_{D'}(0,c)=\max\left(\mathrm{acc}_{-\infty}(D,(0,c)),
+ \max_{k<16} 2^{\lfloor\log_2 b_k\rfloor} A_{0,k,c}\right).
+\]
+Other scale encodings need a separate rule. Include all physical rows clobbered by pooling.
+
+\rulehead{Elw} For $f\in\{+,-,\times\}$ and broadcast projection $\beta$,
+\[
+ I_{D'}(i)=f(A_i,B_{\beta(i)})+
+ \begin{cases}\mathrm{acc}_0(D,i)&\mathrm{accumulate},\\0&\mathrm{otherwise}.\end{cases}
+\]
+A fresh multiply lowers to \code{ZeroDst} followed by accumulating \code{ELWMUL}.
+
+\rulehead{Sfpu} For reduced axes $J$ and projection $\pi_{\bar J}$, the logical result is
+\[
+ I_{D'}(i)=
+ \begin{cases}
+ \sem{e}(i)&J=\varnothing,\\
+ \displaystyle\bigoplus_{\pi_{\bar J}(j)=i}\sem{e}(j)&\oplus\in\{+,\max\}.
+ \end{cases}
+\]
+Check physical replication against $\pi_{\bar J}$. For \code{SfpMacro}, decode setup, templates, sequences and words, including the drain. Prove the claimed expression and error contract on every live lane.
+
+\rulehead{Pack} Proposed ideal order, for live $D$, mask $m=[r<R_m\land c<C_m]$ and $h\in\{\mathrm{id},\mathrm{ReLU}\}$,
+\[
+ z_i=\begin{cases}h(I_D(i))&m,\\ f_{\rm fill}&\neg m,\end{cases}\qquad
+ I_{L'}(j)=\begin{cases}I_L(j)+z_i&\mathrm{add},\\z_i&\mathrm{otherwise}.\end{cases}
+\]
+$j$ is the packed position, using the inverse tileization map if requested. Apply the guarded store rule. Validate mask, add, conversion and rounding order against the emitted mode.
+\src{\code{SPEC.md}, \code{FORMAL.md}. The equations above specify the ordinary floating-point fragment.}
+
+\clearpage
+\section{Equivalence by reindexing}
+\begin{proposition}[Partition rule]
+Let $w:E\to O$ be a bijection from live store events to output indices. For each $e$, let $\kappa_e:T_e\to K_{w(e)}$ be a bijection of reduction domains. If $f(e,t)=g(w(e),\kappa_e(t))$ and $(V,\oplus,0)$ is a commutative monoid, then
+\[
+ \forall j\in O,\quad
+ \bigoplus_{t\in T_{w^{-1}(j)}} f(w^{-1}(j),t)=\bigoplus_{k\in K_j}g(j,k).
+\]
+\end{proposition}
+\proof Substitute $e=w^{-1}(j)$ and reindex the finite fold by $\kappa_e$. \qed
+
+\subsection{Inkling QKV projection}
+Fix prepared BF16 rows $X$ and decoded BF16 weights. Let $n\in\{269,271\}$,
+$j\in[n]$, $u<2$, $c<16$. Let $r(j)$ select the row at the last applicable threshold in \code{x_map}.
+\begin{lstlisting}
+acc = empty((2, 1, 16))
+for o in loop(36):
+    w = copy(W[j, o])
+    for i in loop(4):
+        acc = mm(acc, A(w[i]), B(xs[r, 4*o+i]))
+copy(pack(acc), y[j])
+\end{lstlisting}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Witness & Constraint\\
+\midrule
+Output block & $j=\mathrm{base}(p)+s$, $s<\mathrm{count}(p)$ on worker $p$.\\
+Output feature & $a=32j+16u+c$. In block 268 retain only $16u+c<24$.\\
+Reduction & $q=64o+16i+k$, $(o,i,k)\in[36]\times[4]\times[16]$.\\
+Packing & $W[j,o,i,u,k,c]=W^{\rm ref}[a,q]$ on live rows.\\
+Row binding & $\mathrm{xs}[r,4o+i,0,k]=X[r,q]$, $r=r(j)$.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\begin{align*}
+ I_y(j,u,0,c)
+ &=\sum_{o<36}\sum_{i<4}\sum_{k<16}
+ \mathrm{xs}[r(j),4o+i,0,k]\ W[j,o,i,u,k,c]\\
+ &=\sum_{q<2304}X[r(j),q]\,W^{\rm ref}[32j+16u+c,q].
+\end{align*}
+\proof The inner invariant after $t=4o+i$ faces is the sum over $q<16t$. Initialization uses $\mathrm{acc}_0$. Each \code{mm} appends $[16t,16t+16)$. The inverse is
+\[
+ o=\lfloor q/64\rfloor,\qquad i=\lfloor q/16\rfloor\bmod4,\qquad k=q\bmod16 .
+\]
+For a row of $P$ workers splitting $J=Pb+h$ jobs, local worker $p$ starts at $pb+\min(p,h)$ and takes $b+[p<h]$ jobs. Adjacent endpoints agree. Prefix sums of row totals cover $[n]$. \qed
+
+\rulehead{Boundary} The physical store covers 32 lanes even in block 268. Projection excludes its eight padding lanes and any unused capacity of the 272-block buffer. Preparation, actual input bindings and rounding require separate proofs.
+\src{\code{examples/inkling.py} (\code{faces}, \code{gemv}, \code{qkv_project}, \code{attention}). \code{Verify/Qkv.lean} checks destination coverage given a permutation witness.}
+
+\clearpage
+\section{Progress and translation validation}
+\begin{definition}[Event graph]
+Fix admissible launch parameters. Expand finite regions into events $E$. Let $\prec$ include program order, data dependencies, resource handoffs, transfers, acknowledgements and all blocking prerequisites. For a depth-$d$ channel with one producer and one consumer,
+\[
+ \mathrm{produce}_t\prec\mathrm{consume}_t,\qquad
+ \mathrm{consume}_t\prec\mathrm{produce}_{t+d}\quad(t+d<n).
+\]
+The first $d$ productions use initial free slots. Every later reuse follows the last reader.
+\end{definition}
+
+\begin{proposition}[Conditional progress]
+Suppose $E$ is finite and $\lambda:E\to\N$ strictly increases on every edge. Every event whose predecessors finish remains enabled until it finishes. Under fair service and finite completion of issued work, every event finishes.
+\end{proposition}
+\proof Induct on rank. The finite predecessor set finishes by induction. Fair service and completion then discharge the event. \qed
+
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Resource & Required invariant for every reachable prefix $P$\\
+\midrule
+Semaphore $s$ & $0\le q_s^0+\#\mathrm{post}_s(P)-\#\mathrm{get}_s(P)\le15$. Restore $q_s^0$ at exit. Prove coalescing preserves the intended matches.\\
+Banks & Apply Section \ref{sec:ir}. Preserve the entry occupancy at each backedge. Match the producer version as well as the occupied bit.\\
+Dst & Map each access to the 1,024 physical rows, including swizzle, width, validity, implicit writes and shared write ports. Order conflicts.\\
+L1 and DRAM & Initialized, in bounds, aligned, no unordered conflicting aliases. Scratch intervals lie within each owner's reserved limits.\\
+Peers & Live coordinates, matched byte counts and rounds, uniform group participation, leader membership, exact receiver counts.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\subsection{Lowering nodes}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Record & Payload or validation rule\\
+\midrule
+\code{Edge} & Producer, consumer, sites, region path, lag, semaphore flag and ring.\\
+\code{TxWord} & Instruction, dynamic bits and physical Dst mask.\\
+\code{TxConfig}, \code{TxConfigDyn} & Static field writes or field and symbolic value. Recover effective state.\\
+\code{TxSfpuSetup}, \code{TxSfpuDrain} & Setup words and retained registers, or required drain cycles.\\
+\code{TxSettle}, \code{TxDrain} & Outstanding unit waits and command buffer drain.\\
+\code{TxRecord}, \code{TxMopLoad} & Replay offset and words, or MOP configuration words. Expand repeats.\\
+\code{TxWaitCtr}, \code{TxStoreCtr} & Counter address and target or stored value. Check wrap and ordering.\\
+\code{TxLoop}, \code{TxWhen} & Induction variable and count, or predicate, with nested stream.\\
+\code{RInst} & RV32 opcode, registers, immediate, label, inline words, data and call arguments. Validate branches, addresses and firmware effects.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\[
+ \mathrm{decode}(\mathrm{image})\ \preceq_{\rm progress,\,effects,\,values}\ H(K).
+\]
+Require a simulation with finite internal steps. An external firmware or NoC stall outside the model remains an assumption.
+\src{\code{tinybh/kernel/sync.py}, \code{tensix.py}, \code{asm.py}, \code{emit.py}.}
+
+\clearpage
+\section{Numerical semantics}
+\subsection{BF16 fidelity phases}
+For finite normal BF16 inputs $a=(-1)^{s_a}m_a2^{e_a-7}$, $b=(-1)^{s_b}m_b2^{e_b-7}$ with unbiased exponents and $128\le m_a,m_b<256$, write
+\[
+ m_a=8A+a_0,\quad m_b=2B+b_0,\quad 0\le a_0<8,\quad 0\le b_0<2 .
+\]
+\[
+ (P_0,P_1,P_2,P_3)=(16AB,\,2a_0B,\,8Ab_0,\,a_0b_0),\qquad
+ m_am_b=\sum_{\phi=0}^3P_\phi .
+\]
+For ordered phase list $L$ without duplicates, the missing magnitude before alignment is
+\[
+ \eta_L(a,b)=2^{e_a+e_b-14}\left(m_am_b-\sum_{\phi\in L}P_\phi\right).
+\]
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l l Y r@{}}
+\toprule
+Count & $L$ & Omitted significand terms & Maximum\\
+\midrule
+1 & $(0)$ & $2a_0B+8Ab_0+a_0b_0$ & 2033\\
+2 & $(0,1)$ & $m_ab_0$ & 255\\
+2 & $(0,2)$ & $a_0m_b$ & 1785\\
+3 & $(0,1,2)$ & $a_0b_0$ & 7\\
+4 & $(0,1,2,3)$ & $0$ & 0\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+All maxima occur at $m_a=m_b=255$. If $a_0=0$, phases $(0,2)$ suffice for an exact significand product. A full-product contract checks the selected terms and operand format.
+
+\subsection{Alignment and accumulation}
+For one instruction, partition the 16 products into $K_0=[8]$ and $K_1=[8,16)$. Let $z_{\phi k}$ be the signed phase contribution, $E_h$ the maximum unbiased exponent sum in group $h$ over nonzero operand pairs, and $d_\phi=5(\phi\bmod2)+7\lfloor\phi/2\rfloor$.
+\[
+ \Delta_{\phi h}=2^{E_h-d_\phi-10},\qquad
+ S_{\phi h}=\sum_{k\in K_h}Q_{\Delta_{\phi h}}^{\rm away}(z_{\phi k}),\qquad
+ |S_{\phi h}-\sum_{k\in K_h}z_{\phi k}|\le4\Delta_{\phi h}.
+\]
+$Q_\Delta^{\rm away}$ rounds to the nearest multiple of $\Delta$, ties away from zero. The bound assumes ordinary exponents without flush or overflow. An all-zero group contributes zero.
+\[
+ H_{t+1}=\mathrm{write}_{f_D}\big(
+      \mathrm{align}_D(H_t)+\mathrm{align}_0(S_{\phi0})+
+      \mathrm{align}_1(S_{\phi1})\big),\qquad \phi=L_t .
+\]
+Use the common exponent of both groups and Dst. Group alignment ties go toward $+\infty$. Include Dst alignment and destination rounding on every issued phase.
+
+\rulehead{Counterexample} Put $(1,-1,2^{-12},0,\ldots)$ against ones in the first group, the other group zero, and start empty. Phase 0 has $\Delta=2^{-10}$, so $Q_\Delta(2^{-12})=0$. All lower terms vanish. The four-phase result is zero and the exact sum is $2^{-12}$.
+\src{\code{Blackhole/Precision.lean} (significands). \code{MatrixUnitArithmetic.md} (alignment and Dst).}
+
+\clearpage
+\subsection{Compositional error bounds}
+Let $x\in J_x$, $M_x=\sup_{u\in J_x}|u|$, $|\widehat x-x|\le e_x$ and $J_x^+=J_x+[-e_x,e_x]$. A local implementation bound $\eta$ must hold over the enlarged input domain.
+\[
+ \eta_f\ \ge\ \sup_{u\in J^+,\ \omega\in\Omega}
+ \left|\mathrm{decode}(H_f(u,\omega))-f(u)\right|.
+\]
+$\Omega$ includes permitted internal states, rounding choices and instruction configurations.
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Ideal result & Sufficient absolute radius\\
+\midrule
+$x\pm y$ & $e_x+e_y+\eta$\\
+$xy$ & $M_xe_y+M_ye_x+e_xe_y+\eta$\\
+$\max_i x_i$ or $\min_i x_i$ & $\max_i e_i+\eta$\\
+$f(x)$ & $L_fe_x+\eta_f$ for $L_f$ Lipschitz on $J_x^+$\\
+$1/x$ & $e_x/(m(m-e_x))+\eta$ for $m=\inf_{u\in J_x}|u|>e_x$\\
+$\mathrm{where}(g,t,f)$ & Selected radius if the guard agrees. Otherwise bound both cross-branch differences or reject.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\begin{proposition}[Dot product]
+For $y=d+\sum_k a_k b_k$, let $\eta_{\rm arith}$ bound the difference between the machine fold and the exact sum of selected partial products on decoded operands with initial $\widehat d$. Then
+\[
+ e_y=e_d+\sum_k\left(M_{a_k} e_{b_k}+M_{b_k} e_{a_k}+e_{a_k}e_{b_k}
+ +\sup_{J_{a_k}^+\times J_{b_k}^+}\eta_{L_k}\right)+\eta_{\rm arith}
+\]
+is sufficient on the domain of the phase model.
+\end{proposition}
+\proof Expand $(a+\delta a)(b+\delta b)-ab$. Insert the selected phase sum and use the triangle inequality. \qed
+
+\subsection{Conversions and approximations}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Boundary & Required certificate\\
+\midrule
+Checkpoint & $e_w=|\mathrm{decode}_C(B)_i-w_i|$. Zero for the same decoded reference and verified byte binding.\\
+Shared exponent & For BFP4/8 enclose the complete block. Prove exponent selection, mantissa rounding, saturation and zero encoding.\\
+Pack and L1 add & Apply the local rules in actual order. Nearest BF16 on normal in-range values gives $2^{-8}|x|$. Truncation needs up to $2^{-7}|x|$. Flush requires an absolute term.\\
+SFPU and LUT & Split $J^+$ at all cuts. Bound $\sup |a_jx+b_j-f(x)|$ per piece using decoded coefficients, then add evaluation error. Include sign handling and endpoint selection.\\
+Bit operations & Prove field identities on words. A small real error need not imply bitwise agreement.\\
+Exceptional values & Exclude by range proof or supply explicit semantics for nonfinite data, underflow, saturation, hidden state and random rounding.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\rulehead{Relative error} Report $e_x/\inf_{J_x}|x|$ only when the denominator is positive.
+
+\clearpage
+\section{Model composition}\label{sec:step}
+\subsection{Online softmax}
+For a nonempty prefix $P$, finite scores $s_j$ and values $v_j$, define
+\[
+ m_P=\max_{j\in P}s_j,\qquad
+ l_P=\sum_{j\in P}e^{s_j-m_P},\qquad
+ o_P=\sum_{j\in P}e^{s_j-m_P}v_j .
+\]
+Initialize the first item by $(s,1,v)$. A sink with score $s_0$ and zero value initializes $(s_0,1,0)$. For the next item $(s,v)$,
+\[
+ m'=\max(m,s),\quad a=e^{m-m'},\quad b=e^{s-m'},\quad
+ l'=al+b,\quad o'=ao+bv .
+\]
+\proof For each old item, $a e^{s_j-m}=e^{s_j-m'}$. The new term has weight $b$. Thus $o'/l'$ is the reference normalized sum. \qed
+
+\subsection{Reciprocal and normalization}
+Let $p=T/S$, $S>0$, and let $n,d,r,y$ be the computed numerator, denominator, reciprocal and output. For seed $z$ satisfying $|1-dz|\le u=183/32768$,
+\[
+ e=1-dz,\quad r_*=z(1+e+e^2),\qquad 1-dr_*=e^3 .
+\]
+\[
+ \begin{gathered}
+ |p|\le M,\quad |r|\le G,\quad |n-T|\le N,\quad |d-S|\le D,\quad
+ |d(r-r_*)|\le R,\quad |y-nr|\le F,\\[3pt]
+ \boxed{|y-p|\le F+(N+MD)G+M(R+u^3).}
+ \end{gathered}
+\]
+\proof $y-p=(y-nr)+(n-T+p(S-d))r+p(d(r-r_*)+dr_*-1)$. \qed
+
+The mode-0 seed bound requires the seed table relation and normal magnitudes in $[2^{-126},2^{126})$. The cubic residual alone omits execution error.
+
+\subsection{Decisions and state}
+\begin{proposition}[Selection]
+Let $A$ be the reference top-$k$ set, $0<k<n$. If
+$\min_{i\in A}(s_i-e_i)>\max_{j\notin A}(s_j+e_j)$,
+then the computed set is $A$.
+\end{proposition}
+\proof Every selected lower endpoint exceeds every excluded upper endpoint. \qed
+
+For a uniform radius $\epsilon$, a gap $>2\epsilon$ suffices. Internal order, ties and expert weights need separate obligations. Exclude padded lanes before selection.
+\[
+ \frac{\mathcal R_0(s_0,\widehat s_0)\qquad
+ \forall t<T,\quad \mathcal R_t\land P_t
+ \ \Longrightarrow\ \mathcal R_{t+1}\land
+ \|\widehat y_t-y_t\|_\infty\le B_t\land\mathrm{DecisionsAgree}_t}
+ {\forall t<T,\quad \mathcal R_t\land\|\widehat y_t-y_t\|_\infty\le B_t
+ \quad\text{under }\bigwedge_{t<T}P_t}
+\]
+$\mathcal R_t$ relates cache contents, position, persistent buffers and any RNG state. A missing range, margin or lowering proof leaves the corresponding obligation open.
+\src{\code{Reciprocal.lean}, \code{Normalization.lean}. ISA model from \code{tt-isa-documentation} at \code{4bb4415}, BlackholeA0 TensixCoprocessor and linked shared pages.}
+
+\clearpage
+\section{Verification contract}\label{sec:cert}
+\begin{definition}[Witness]
+For a fixed reference $\mathcal M$, input predicate $P$, hardware model $\mathcal H$ and budgets $B$, the candidate consists of a schedule $K$, executable $b$ and witness
+\[
+ W=(\beta,\mathcal C,\{w_c,\kappa_c,\ell_c,J_c,e_c\}_{c\in\mathcal C},\lambda,\mathcal R).
+\]
+\end{definition}
+\begin{atlas}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Component & Checked obligation\\
+\midrule
+$\beta$ & Input identity, state relation, codec, packing, padding and aliases.\\
+$\mathcal C$ & Acyclic cutpoints between groups of kernel bindings and model subterms. Cover every observable and every state update.\\
+$w_c,\kappa_c$ & Output ownership and reduction bijections, or a proved fold invariant.\\
+$\ell_c$ & Instantiated rewrite lemma. Check all premises at the cutpoint.\\
+$J_c,e_c$ & Range enclosure, implementation residual and inherited absolute error.\\
+$\lambda$ & Progress ranking on the complete dependency graph.\\
+$\mathcal R$ & Simulation of the instruction stream and relation on persistent state.\\
+\bottomrule
+\end{tabularx}
+\end{atlas}
+\subsection{Error ledger}
+For cutpoint $c$ with inputs $p$, let $L_{cp}$ bound sensitivity to argument $p$ over the enlarged domain. Split the local absolute residual by cause after converting each term to output units.
+\[
+ \eta_c=\eta_{\rm codec}+\eta_{\rm phase}+\eta_{\rm align}+\eta_{\rm Dst}
+              +\eta_{\rm SFPU}+\eta_{\rm pack},\qquad
+ e_c\ge\eta_c+\sum_{p\to c}L_{cp}e_p .
+\]
+For shared errors, retain signed coefficients and a certified remainder.
+\[
+ \widehat x_c-x_c=\sum_j a_{cj}\xi_j+r_c,\qquad
+ |\xi_j|\le1,\quad |r_c|\le R_c,\qquad e_c=\sum_j|a_{cj}|+R_c .
+\]
+At addition $a_{x+y,j}=a_{xj}+a_{yj}$. At multiplication use $a_{xy,j}=x a_{yj}+y a_{xj}$ with exact symbolic $x,y$ and
+$R_{xy}\ge M_xR_y+M_yR_x+e_xe_y+\eta_{\rm mul}$. Bound symbolic coefficients over $P$.
+
+\subsection{Acceptance criterion}
+Let $\mathrm{Obs}$ decode the executable outputs and state. Let $\mathcal A$ include fair service, firmware contracts, and fidelity of the hardware model. For every admissible input and permitted execution,
+\[
+\frac{
+ \begin{gathered}
+ \mathrm{SafeProgress}_{\mathcal H}(K,\lambda)\quad
+ \mathcal I(K,\beta)=\mathcal M\quad
+ b\preceq_{\mathcal R} H(K)\\
+ \forall o\in O_{\rm real},\quad \Gamma\vdash o:(J_o,e_o)\ \land\ \sup_i e_o(i)\le B_o\\
+ \mathrm{DiscreteAgreement}\qquad \mathrm{StateInvariant}
+ \end{gathered}}
+ {\mathcal A,P\ \vdash\
+ b\Downarrow\ \land\
+ \forall o\in O_{\rm real},\quad
+ \|\mathrm{Obs}(b)_o-\mathcal M_o\|_\infty\le B_o\
+ \land\ \mathrm{Obs}(b)_{\rm discrete}=\mathcal M_{\rm discrete}}
+\]
+The numerator lists proof obligations. The conclusion is conditional on their discharge. Throughput, utilization and verification time are measured separately.
