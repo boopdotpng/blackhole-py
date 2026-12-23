@@ -1,7 +1,7 @@
 """Offline checks for stream lowering, address proofs and the Llama layouts."""
 import unittest
 from dataclasses import replace
-from tinybh import A, B, D, BF16, F16, F32, ArgSpec, Tensor, all_cores, copy, core, empty, kernel, l1, loop, mm, output, pack
+from tinybh import A, B, D, BF16, F16, F32, ArgSpec, Tensor, all_cores, copy, core, empty, kernel, l1, loop, mm, output, pack, shard
 from tinybh.hw import cfg, tensix as tt
 from tinybh.kernel import BRISC, NCRISC, CompileError, Loop, Pack, TileEmitter, TxConfigDyn, TxWord, Var
 from tinybh.kernel.place import _happens_before
@@ -146,3 +146,24 @@ class Lowering(unittest.TestCase):
     self.assertIsNone(row["avg_us"])
     self.assertIn("Offline build",render_overview([row]))
     self.assertFalse(_group_rows({**data, "offline":False}))
+
+  def test_shard(self):
+    @kernel(cores=20)
+    def copy_3d(x):
+      y = output(x.shape, x.dtype)
+      for a, b, c in shard(*x.shape[:3]):
+        copy(copy(x[a, b, c]), y[a, b, c])
+      return y
+    @kernel(cores=20)
+    def copy_skew(x):
+      y = output(x.shape, x.dtype)
+      for i in shard(x.shape[0], skew=(2,)*10):
+        copy(copy(x[i]), y[i])
+      return y
+    copy_3d.compile(ArgSpec((2, 3, 5, 16, 16), BF16))
+    copy_skew.compile(ArgSpec((20, 16, 16), BF16))
+    with self.assertRaises(ValueError):
+      @kernel(cores=20)
+      def bad(x):
+        for i in shard(): pass
+      bad.trace(ArgSpec((16, 16), BF16))

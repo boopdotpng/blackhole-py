@@ -22,4 +22,4 @@ from tinybh.kernel.emit import TileEmitter, assemble_tile_kernel, compile_tile_k
 from tinybh.kernel.view import Layout, TILED, ROW_MAJOR
 from tinybh.kernel.dsl import (A, B, D, BF16, F16, F32, I32, ArgSpec, Broadcast, KernelDef, TileView, all_cores, axis, barrier,
                                coord, copy, core, elw, empty, gmpool, grid, grid_2d, kernel, l1, loop, mm, on, output,
-                               pack, rect, scalar, sfpmacro)
+                               pack, rect, scalar, sfpmacro, shard)

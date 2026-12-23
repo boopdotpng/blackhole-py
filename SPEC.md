@@ -125,7 +125,7 @@ Data rows, valid bits and the 32 shared write ports have separate hazard masks. 
 
 ## 3. Authoring Surface (Surface B)
 
-**Decorator, grid & control:** `@kernel(cores=...)`, `core.id` / `core.x` / `core.y`, `axis(extent, role, skew=)`, `grid_2d(mb, nb, step=)`, `loop(stop)` / `loop(lo, hi[, step])`, `with on(core_mask | PACK):`, `barrier(group)`.
+**Decorator, grid & control:** `@kernel(cores=...)`, `core.id` / `core.x` / `core.y`, `axis(extent, role, skew=)`, `shard(*dims, skew=)`, `grid_2d(mb, nb, step=)`, `loop(stop)` / `loop(lo, hi[, step])`, `with on(core_mask | PACK):`, `barrier(group)`.
 
 **Storage & views:** `output(shape, dtype, layout=TILED)`, `l1(shape, dtype, d=, at=, layout=TILED)` (scratch/halo/receive only), `scalar(l1_val)`, `d.read(dtype)`, `d.sum(axis=, to=)` / `d.max(axis=, to=)`.
 

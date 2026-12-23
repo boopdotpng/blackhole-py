@@ -248,6 +248,20 @@ def axis(extent, role, *, skew=None):
     while row < len(skew) and skew[row] == jobs and len(range(row, n, GRID_ROWS)) == width: row += 1
   return base, count
 
+def shard(*dims, skew=None):
+  if not dims or any(type(n) is not int or n < 0 for n in dims): raise ValueError("shard expects nonnegative integer extents")
+  base, size = axis(prod(dims), "core", skew=skew)
+  for step in loop(size):
+    idx = base + step
+    if len(dims) == 1: yield idx
+    else:
+      stride, out = prod(dims), []
+      for d in dims:
+        stride //= d
+        q = idx // stride if stride > 1 else idx
+        out.append(q % d if out else q)
+      yield tuple(out)
+
 def grid_2d(mb, nb, *, step=(1, 1)):
   rm, rn = step
   if min(rm, rn, mb, nb) < 1 or mb % rm or nb % rn: raise ValueError("grid_2d requires complete per-worker blocks")

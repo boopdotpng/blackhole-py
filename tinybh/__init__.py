@@ -8,5 +8,5 @@ from tinybh.kernel import (A, B, D, BF16, F16, F32, I32, ArgSpec, Atomic, Broadc
                            TILED, Send, SfpSeq, all_cores, arecip, at, axis, barrier, coord, copy, core, elw, empty, exexp,
                            exman, exp, exp2, exp2_fast, exp_fast, fabs, gelu, gelu_fast, gmpool, grid, grid_2d,
                            kernel, l1, lane, log2, loop, lut6, mm, on, output, pack, recip, recip_fast, rect,
-                           render_kernel, ror8, rsqrt, rsqrt_fast, scalar, setexp, sfpmacro, sigmoid, sigmoid_fast,
+                           render_kernel, ror8, rsqrt, rsqrt_fast, scalar, setexp, sfpmacro, shard, sigmoid, sigmoid_fast,
                            silu, silu_fast, sqrt, stored_rows, tanh, tanh_fast, tiled_shape, transpose4)

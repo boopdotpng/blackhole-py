@@ -12,9 +12,9 @@ from __future__ import annotations
 import argparse, functools, math, time
 from dataclasses import dataclass
 import numpy as np
-from tinybh import (A, B, D, BF16, F32, I32, Broadcast, CommandGraph, LINK, Tensor, axis, copy, core, empty, exp,
+from tinybh import (A, B, D, BF16, F32, I32, Broadcast, CommandGraph, LINK, Tensor, copy, core, empty, exp,
                     get_cluster, grid, grid_2d, kernel, l1, lane, log2, loop, mm, output, pack, recip, rsqrt, scalar,
-                    sigmoid, silu, sqrt)
+                    shard, sigmoid, silu, sqrt)
 
 def chunk(x, count, i, *shape):
   size = x.nbytes // count
@@ -143,10 +143,6 @@ def precompute_rope(seq_len:int, head_dim:int, theta:float=500000.0, scaling:boo
 
 WORKERS, FACE = grid().workers, (1, 16, 16)
 
-def jobs(count):
-  base, size = axis(count, "core")
-  return loop(base, base + size)
-
 # ***** 2D multicast GEMM *****
 
 def gemm_rhs(b, kt, nb, T_b, tilized_out):
@@ -194,8 +190,7 @@ def gemm_small(a, b, c, *residual, mt, kt, nb, add_out=False, T_b=False, tilized
   x = a.tiled(kt, mt) if tilized_out else a.tiled(mt, kt)
   w = gemm_rhs(b, kt, nb, T_b, tilized_out)
   out = c.tiled(nb, mt, 4) if tilized_out else c.tiled(mt, nb, 4)
-  for job in jobs(mt * nb):
-    m, n = job // nb, job % nb
+  for m, n in shard(mt, nb):
     dst = out[n, m] if tilized_out else out[m, n]
     if add_out or residual:
       src = copy(residual[0].tiled(mt, nb, 4)[m, n] if residual else dst)
@@ -217,7 +212,7 @@ def rmsnorm_fwd(x, gamma, *, mt, dt, eps):
   blk = pick_blk(dt)
   x, y = (t.tiled(mt, -1, blk) for t in (x, out))
   g = gamma.tiled(-1, blk, rows=1)
-  for m in jobs(mt):
+  for m in shard(mt):
     acc = D(0., FACE)
     for j in loop(dt // blk):
       block = copy(x[m, j])
@@ -237,7 +232,7 @@ def rmsnorm_bwd_dx(dy, x, scales, gamma, dx, *, mt, dt, add_out, for_gemm=True):
   blk = pick_blk(dt)
   dy, x, dx = (t.tiled(mt, -1, blk) for t in (dy, x, dx))
   g = gamma.tiled(-1, blk, rows=1)
-  for m in jobs(mt):
+  for m in shard(mt):
     rstd = D(copy(scales[m:m+1]))
     dot = D(0., FACE)
     for j in loop(dt // blk):
@@ -255,7 +250,7 @@ def rmsnorm_bwd_dx(dy, x, scales, gamma, dx, *, mt, dt, add_out, for_gemm=True):
 
 @kernel(cores=WORKERS)
 def rmsnorm_bwd_dg(dy, x, scales, dgamma, *, mt, dt):
-  for d in jobs(dt):
+  for d in shard(dt):
     acc = D(0., FACE)
     for m in loop(mt):
       grad, inp, rstd = D(copy(dy[m, d:d+1])), D(copy(x[m, d:d+1])), D(copy(scales[m:m+1]))
@@ -266,8 +261,7 @@ def rmsnorm_bwd_dg(dy, x, scales, dgamma, *, mt, dt):
 def rope_apply(x, cos_tab, sin_tab, *, bs, st, n_heads, hdt, inverse=False):
   out = output(x.shape, BF16)
   x, y = (v.tiled(bs, st, n_heads, 2, hdt//2) for v in (x, out))
-  for job in jobs(bs * st * n_heads):
-    b, s, h = job // (st * n_heads), (job // n_heads) % st, job % n_heads
+  for b, s, h in shard(bs, st, n_heads):
     lo, hi = (copy(x[b, s, h, i]) for i in range(2))
     a, z = (D(A(v), dtype=F32) if x.dtype is BF16 else D(v) for v in (lo, hi))
     cos, sin = D(copy(cos_tab[s])), D(copy(sin_tab[s]))
@@ -299,8 +293,7 @@ def attn_fwd(q, k, v, *, bs, st, hq, hkv, hdt):
   out, lse = output(q.shape, q.dtype), output((bs, hq, st, 16, 16))
   q, y = (heads(t, bs, st, hq) for t in (q, out))
   k, v = (heads(t, bs, st, hkv) for t in (k, v))
-  for job in jobs(bs * hq * st):
-    b, h, qt = job // (hq * st), (job // st) % hq, job % st
+  for b, h, qt in shard(bs, hq, st):
     hk, query = h // (hq // hkv), copy(q[b, qt, h])
     o, m, total = D(0., (hdt, 16, 16)), D(-1e30, FACE), D(0., FACE)
     for kt in loop(qt + 1):
@@ -322,8 +315,7 @@ def attn_bwd_dq(q, k, v, o, do, lse, *, bs, st, hq, hkv, hdt):
   delta, out = output(lse.shape), output(q.shape)
   q, o, do, dq = (heads(t, bs, st, hq) for t in (q, o, do, out))
   k, v = (heads(t, bs, st, hkv) for t in (k, v))
-  for job in jobs(bs * hq * st):
-    b, h, qt = job // (hq * st), (job // st) % hq, job % st
+  for b, h, qt in shard(bs, hq, st):
     hk = h // (hq // hkv)
     query, grad, act = (copy(t[b, qt, h]) for t in (q, do, o))
     logsum = D(copy(lse[b, h, qt:qt+1]))
@@ -344,8 +336,7 @@ def attn_bwd_dkv(q, k, v, do, lse, delta, *, bs, st, hq, hkv, hdt):
   q, do = (heads(t, bs, st, hq) for t in (q, do))
   k, v, dk, dv = (heads(t, bs, st, hkv) for t in (k, v, out_k, out_v))
   grp = hq // hkv
-  for job in jobs(bs * hkv * st):
-    b, hk, kt = job // (hkv * st), (job // st) % hkv, job % st
+  for b, hk, kt in shard(bs, hkv, st):
     key, val = copy(k[b, kt, hk]), copy(v[b, kt, hk])
     ak, av = D(0., (hdt, 16, 16)), D(0., (hdt, 16, 16))
     for g in loop(grp):
@@ -364,7 +355,7 @@ def attn_bwd_dkv(q, k, v, do, lse, delta, *, bs, st, hq, hkv, hdt):
 def swiglu_fwd(gate, up):
   out = output(gate.shape, BF16)
   gate, up, act = (t.tiled(-1, 4) for t in (gate, up, out))
-  for j in jobs(gate.shape[0]):
+  for j in shard(gate.shape[0]):
     g, u = (D(A(copy(t[j])), dtype=F32) for t in (gate, up))
     copy(pack(D(silu(g) * u), dtype=BF16), act[j])
   return out
@@ -373,7 +364,7 @@ def swiglu_fwd(gate, up):
 def swiglu_bwd(grad, gate, up):
   dg, du = output(gate.shape, BF16), output(up.shape, BF16)
   grad, gate, up, dgate, dup = (t.tiled(-1, 4) for t in (grad, gate, up, dg, du))
-  for j in jobs(gate.shape[0]):
+  for j in shard(gate.shape[0]):
     da = D(copy(grad[j]))
     g, u = (D(A(copy(t[j])), dtype=F32) for t in (gate, up))
     s = D(sigmoid(g))
@@ -387,8 +378,7 @@ def swiglu_bwd(grad, gate, up):
 def embed_fwd(w, tokens, *, mt, db):
   out = output((mt, db * 4, 16, 16))
   y = out.tiled(mt, db, 4)
-  for job in jobs(mt * db):
-    m, d = job // db, job % db
+  for m, d in shard(mt, db):
     ids, block = copy(tokens[m]), l1((4, 16, 16))
     # Both sides are tiled. DMA each token directly into the matching row of four faces.
     for r in loop(16):
@@ -401,7 +391,7 @@ def embed_fwd(w, tokens, *, mt, db):
 def embed_bwd(dh, tokens, dw, *, mt, db):
   dh = dh.tiled(mt, db * 4, 16, rows=1)
   dw = dw.tiled(db, -1, 4, 16, rows=1)
-  for d in jobs(db * 4):
+  for d in shard(db * 4):
     for m in loop(mt):
       ids, grad = copy(tokens[m]), copy(dh[m, d])
       for r in loop(16):
@@ -418,8 +408,7 @@ def ce_stats_part(logits, targets, *, ct, vt, v_splits):
   count = vt // v_splits
   x = logits.tiled(ct, v_splits, count, 1)
   out = tuple(output((ct, v_splits, 16, 16)) for _ in range(3))
-  for job in jobs(ct * v_splits):
-    t, vs = job // v_splits, job % v_splits
+  for t, vs in shard(ct, v_splits):
     labels = D(copy(targets[t:t+1]))
     mx, total, target = D(-1e30, FACE), D(0., FACE), D(0., FACE)
     for i in loop(count):
@@ -435,7 +424,7 @@ def ce_stats_part(logits, targets, *, ct, vt, v_splits):
 @kernel(cores=WORKERS)
 def ce_stats_merge(max_part, sum_part, tgt_part, loss_part, *, ct, v_splits):
   out = output((ct, 16, 16))
-  for t in jobs(ct):
+  for t in shard(ct):
     mx, total, target = D(-1e30, FACE), D(0., FACE), D(0., FACE)
     for vs in loop(v_splits):
       m, s, v = (D(copy(x[t, vs:vs+1])) for x in (max_part, sum_part, tgt_part))
@@ -454,8 +443,7 @@ def ce_dlogits(logits, targets, lse, *, ct, vt, v_splits, total_tokens):
   count = vt // v_splits
   out = output(logits.shape, BF16)
   x, y = (v.tiled(ct, v_splits, count, 1) for v in (logits, out))
-  for job in jobs(ct * v_splits):
-    t, vs = job // v_splits, job % v_splits
+  for t, vs in shard(ct, v_splits):
     labels, m = D(copy(targets[t:t+1])), D(copy(lse[t:t+1]))
     for i in loop(count):
       p = D(exp(D(copy(x[t, vs, i])) - m))
@@ -497,7 +485,7 @@ def optimizer(nc=WORKERS, chunk=None):
     if bf16: pb = bf16[0].tiled(count, sub, blk, rows=rows)
     schedule = copy(opt)
     lr, step, correction = schedule[2], schedule[5], schedule[4]
-    for i in (loop((count+nc-1)//nc) if chunk else jobs(count)):
+    for i in (loop((count+nc-1)//nc) if chunk else shard(count)):
       index = i * nc + core.id if chunk else i
       j = index.min(count - 1) if chunk else index
       local = copy(g[j], d=2)

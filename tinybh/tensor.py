@@ -9,7 +9,7 @@ import numpy as np
 from tinybh.card import Card, Cluster, Mem
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
-from tinybh.kernel.dsl import ArgSpec, D, axis, copy, empty, grid, kernel, loop, output, pack
+from tinybh.kernel.dsl import ArgSpec, D, copy, empty, grid, kernel, output, pack, shard
 from tinybh.kernel.view import Layout, ROW_MAJOR, TILED, check_range, dimensions
 from tinybh.queue import CommandGraph, _capture
 
@@ -82,15 +82,13 @@ def _blocks(x):
 def _zero(dst):
   blocks = _blocks(dst)
   zero = pack(empty(blocks.shape[1:], dst.dtype))
-  start, count = axis(blocks.shape[0], "core")
-  for i in loop(start, start+count): copy(zero, blocks[i])
+  for i in shard(blocks.shape[0]): copy(zero, blocks[i])
 
 @kernel(cores=grid().workers)
 def _cast(src, *, dtype):
   out = output(src.shape, dtype)
   x, y = _blocks(src), _blocks(out)
-  start, count = axis(x.shape[0], "core")
-  for i in loop(start, start+count): copy(pack(D(copy(x[i])), dtype=dtype), y[i])
+  for i in shard(x.shape[0]): copy(pack(D(copy(x[i])), dtype=dtype), y[i])
   return out
 
 class Tensor:

@@ -13,7 +13,7 @@ import torch
 from safetensors import safe_open
 from tinybh import (A, B, D, BF16, F32, I32, CommandGraph, Gather, Param, Send, Tensor, all_cores, axis, coord, copy,
                     core, dtypes, empty, exp, fabs, kernel, l1, lane, loop, mm, on, pack, recip, rect, rsqrt, scalar,
-                    sigmoid, stored_rows, tanh)
+                    shard, sigmoid, stored_rows, tanh)
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import L1_END
 from tinybh.viz import profile_marker
@@ -165,9 +165,7 @@ def prepared_all(src, gamma, query, n_s, rows):
 def qkv_project(src, gamma, W, y, query=None, *, n, x_map, n_s):
   rows = len({r for _, r in x_map})
   xs = prepared_all(src, gamma, query, n_s, rows)
-  base, cnt = axis(n, "core", skew=ROW_271 if n == 271 else ROW_269)
-  for step in loop(cnt):
-    job = base + step
+  for job in shard(n, skew=ROW_271 if n == 271 else ROW_269):
     copy(pack(gemv(W[job], xs[select(job, x_map)] if rows > 1 else xs[0])), y[job])
 
 @kernel(cores=CORES)
@@ -253,9 +251,7 @@ def attn_out_l1(attn_l1, W_l1, ring, w, streams, pos, row, *, boundary):
 
 @kernel(cores=CORES)
 def attn_out(attn_l1, W, ring, w, streams, pos, row, *, boundary):
-  base, cnt = axis(144, "core", skew=ROW_144)
-  for step in loop(cnt):
-    job = base + step
+  for job in shard(144, skew=ROW_144):
     residual(gemv(W[job], attn_l1), ring[job], w[job], streams[row.clamp(0, 8), job], pos, boundary)
 
 @kernel(cores=128)
@@ -326,9 +322,7 @@ def moe_up(hn_l1, W, ids_l1, wts_l1, act_l1, *, gate_cap=4., up_cap=25.):
 
 @kernel(cores=CORES)
 def moe_down(act_l1, W, ids_l1, y):
-  base, cnt = axis(288, "core", skew=ROW_288)
-  for step in loop(cnt):
-    e, nb = (base + step) // 36, (base + step) % 36
+  for e, nb in shard(8, 36, skew=ROW_288):
     expert = scalar(ids_l1.reshape(-1)[e]).clamp(0, W.shape[0]-1)
     copy(pack(gemv(W[expert, nb], act_l1[e], d=3, p=3)), y[e, nb])
 
