@@ -167,3 +167,35 @@ class Lowering(unittest.TestCase):
       def bad(x):
         for i in shard(): pass
       bad.trace(ArgSpec((16, 16), BF16))
+
+  def test_large_dram_verify_no_cliff(self):
+    # >2M total (core, t, i) iterations (e.g. ct=256, vt=8016 1-tile CE) must coalesce instead of falling back to Python.
+    @kernel(cores=138)
+    def huge_ce(x):
+      ct, vt = x.shape[0], x.shape[1]
+      out = output(x.shape, BF16)
+      for t in shard(ct):
+        for i in loop(vt):
+          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, i])
+      return out
+    huge_ce.compile(ArgSpec((256, 8016, 16, 16), F32))
+    @kernel(cores=138)
+    def huge_gap(x):
+      ct, vt = x.shape[0], x.shape[1]
+      out = output(x.shape, BF16)
+      for t in shard(ct):
+        for i in loop(vt - 1):
+          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, i])
+      return out
+    with self.assertRaisesRegex(CompileError, "incomplete output coverage"):
+      huge_gap.compile(ArgSpec((256, 8016, 16, 16), F32))
+    @kernel(cores=138)
+    def huge_overlap(x):
+      ct, vt = x.shape[0], x.shape[1]
+      out = output(x.shape, BF16)
+      for t in shard(ct):
+        for i in loop(vt):
+          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, 0])
+      return out
+    with self.assertRaisesRegex(CompileError, "overlapping output stores"):
+      huge_overlap.compile(ArgSpec((256, 8016, 16, 16), F32))
