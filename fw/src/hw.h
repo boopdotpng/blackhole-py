@@ -37,25 +37,28 @@
 #define LIB_END          0x3A00
 #define FLAG_STAGE       (LIB_END - 0x200) // lib.c flag_line: 3 rings of 8 x 16 B
 #define SEND_STAGE       (LIB_END - 0x80)   // lib.c fw_send: a 16 B flag line per transfer of NCRISC's queue
-#define FW_DMA           (LIB_BASE + 0x00)  // (buf_ptr, off, local, size, post_addr, post_val): async 1D
-#define FW_DMA2D         (LIB_BASE + 0x04)  // (buf_ptr, off, local, desc[4], post_addr, post_val [, rect]): async 2D
-#define FW_WAIT          (LIB_BASE + 0x08)  // (addr_or_cred, target [, npos_skip]): 0 drains; bit31=1 waits npos cred lines != skip
+#define FW_ATOMIC        (LIB_BASE + 0x04)  // (addr, delta, response_line): acknowledged 32-bit NoC increment
+#define FW_WAIT          (LIB_BASE + 0x08)  // (addr, target): wait for *addr >= target, or drain when addr == 0
 #define FW_BCAST         (LIB_BASE + 0x0C)  // (addr, size, rect_niu [, sent, val]): size==0 -> atomic_inc; bit25 -> all active workers
 #define RECT_ALL         (1u << 25)         // rect_niu flag: multicast to all active workers of the launch (bit 24 picks NIU)
 #define FW_SEND          (LIB_BASE + 0x10)  // (coord, dst, src, size, flag, val, post_addr, post_val): NCRISC: L1 -> tile coord's L1, then *flag = val there
-#define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: FW_DMA, then FW_BCAST once it lands
-#define FW_STREAM        (LIB_BASE + 0x18)  // (const Stream *): a whole loop of FW_DMA / FW_SHARE over a ring in one call
+#define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: read, then FW_BCAST once it lands
+#define FW_STREAM        (LIB_BASE + 0x18)  // (const Stream *, u32 n): N concurrent 1D/2D/N-D DMA / Share streams in one call
 #define FW_EXCHANGE      (LIB_BASE + 0x1C)  // (src, dst, size, workers, desc): multi-link worker L1 exchange over ERISC1
 #define FW_PMC           (LIB_BASE + 0x20)  // BRISC: start (0) or stop and save (dispatch slot)
-// FW_STREAM's argument (words, anywhere the RISC can load from): `total` slots of `size` bytes, slot i at `off` + i * `step` of the
-// buffer and at local + ((first + i) % depth) * size in L1.
-//   BRISC reads slot i once *in >= first + i + 1 - depth (the consumer has freed it) and sets *out = first + i + 1 when it is in.
-//   NCRISC writes slot i once *in >= first + i + 1 (the producer has filled it) and sets *out = first + i + 1 when it is out.
-//   rect: slots are then multicast like FW_SHARE's; slot i is read only once every peer's credit line (cred + 16 * p for p < peers,
-//   p != self) is >= i + 1 - depth too.
-// It returns once every slot is issued: the last ones complete under later calls, as FW_DMA's do (FW_WAIT(0) drains).
-#define STREAM_FIELDS u32 buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, self;
-// A u64 buffer address naming a tile's L1 (high word): FW_DMA / FW_DMA2D then read (BRISC) or write (NCRISC) that tile, `off` its L1 address
+// FW_STREAM's argument (20 u32s = 80 B per stream, array of `n` streams in L1):
+//   `total` slots, advancing in L1 by `slot_step` (0 => rows>1 ? rows*l1_stride : size) over a ring of `depth` slots.
+//   1D (rows <= 1): `size` bytes at `off` + odometer(dims_ptr, ndims = 1 + ((flags>>8)&7)); 1D uses `step` directly.
+//   2D (rows > 1): `rows` rows of `size` bytes, `pitch` apart in DRAM and `l1_stride` apart in L1.
+//   in == 0: always ready; else BRISC waits *in >= first + i + 1 - depth, NCRISC waits *in >= first + i + 1.
+//   rect: multicast leader (bcast slot then *out = first + i + 1); each of depth slots gets one atomic counter at cred + 16*slot.
+//   flags & STREAM_PEER: Share peer mode (no DMA; waits *in >= first + i + 1 and credits slot (first + i) % depth on tile rect).
+#define STREAM_MAX_DIMS    6
+#define STREAM_MAX_STREAMS 8
+#define STREAM_PEER        (1u << 0)
+#define STREAM_FIELDS u32 buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, reserved, \
+                          rows, pitch, l1_stride, slot_step, flags, dims_ptr;
+// A u64 buffer address naming a tile's L1 (high word): FW_STREAM then reads (BRISC) or write (NCRISC) that tile, `off` its L1 address
 #define TILE_ADDR(coord) (1u << 30 | (coord))
 // Resident worker firmware (one image for all 5 RISCs) occupies [WORKER_FW_BASE..WORKER_FW_END).
 #define WORKER_FW_BASE   LIB_END
@@ -85,11 +88,10 @@
 #define PMC_ROW          0x5E00
 #define PMC_BYTES        448
 #define PERF_DEBUG       0xFFB12000
-// Two worker code arenas, each large enough for any single program.
+// Scratch grows from DATA_BASE. The CP places code between scratch and persistent L1.
 #define PROG_SLOT0       0x6000
-#define PROG_SLOT_BYTES  0xC000
-#define KERNEL_DATA      (PROG_SLOT0 + 2 * PROG_SLOT_BYTES)  // 0x1E000: CB rings up to L1_SIZE
-// Program header: u32 entry[5] offsets, ctrl bytes, active workers (0 for all), flags. Position independent code follows.
+#define DATA_BASE        PROG_SLOT0
+// Program header: u32 entry[5] offsets, ctrl bytes, active workers (0 for all), flags, exchange size/rounds, scratch end.
 #define PROG_DMA_ONLY    1        // no TRISC work or Tensix state changes
 #define PROG_READ_PORTS  4        // the launch reads DRAM more than it writes: endpoint 2 of each bank goes to NoC0 (noc.c)
 #define SLOT_NEW_CODE    2        // force invalidation even across a code generation wrap
@@ -102,6 +104,7 @@
 #define CP_WORK_DONE     0x4080   // atomic-inc target (a 16 B line): columns of workers done, since boot
 #define CP_PROG_COUNT    0x4090   // programs the CP has loaded into the cache (for the host to read)
 #define CP_CODE_GEN      0x4094   // worker code broadcasts
+#define CP_CODE_DRAINS   0x4098   // worker code loads that required waiting before broadcast
 #define CP_GO_STAGE      0x40A0   // 2 x 16 B: STEP_EPOCH's next value, by parity
 #define CP_PMC_DONE      0x40C0   // workers with frozen counters (atomic-inc target)
 #define CP_PMC_RELEASE   0x40D0   // constant 1 for PMC_RELEASE multicast
@@ -121,6 +124,7 @@
 #define QUEUE_RPTR       0x84     // latest retired ring entry
 #define QUEUE_READY      0xA0     // 1 once the queue runs
 #define CP_PMC_ABI       0xA8     // PMC ABI version and maximum record size
+#define CP_DATA_BASE     0xB0     // host verifies the scratch placement ABI before dispatch
 #define CP_INLINE_ARGS   0xA4     // CP advertises inline EXEC capacity in bytes here (zero on older firmware)
 #define QUEUE_DEPTH      64
 #define QUEUE_ENTRY_BYTES 32
@@ -134,6 +138,7 @@
 #define DMA_LINK_ABI     0xAC
 #define PKT_EXEC         1        // CP: p[2..3] program, p[4] its bytes, p[5..6] its id, p[1] inline bytes from p[8], continuing in whole packets
                                   // p[1] == 0: p[7..8] kernargs, p[9] their bytes
+                                  // exclusive worker L1 ceiling in p[1] ? p[7] : p[10] (zero means L1_SIZE)
 
 #define INLINE_BYTES     128
 

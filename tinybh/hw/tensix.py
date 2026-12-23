@@ -477,16 +477,3 @@ def replay_record(insns:list[Tensix]|tuple[Tensix, ...], start:int=0, execute:bo
 
 def replay_exec(length:int, start:int=0) -> Tensix: return REPLAY(start=start, length=length, execute=0, record=0)
 
-def mop_repeat_words(n:int, body:list[Tensix]|tuple[Tensix, ...], replay_start:int=0) -> tuple[tuple[int, ...]|None, list[Tensix], list[Tensix]]:
-  """Lower `n` repetitions of constant Tensix words `body` to `(mop_cfg9, replay_setup, exec_words)`.
-  Inserts SFPU NOPs (including loop backedge) automatically. Falls back to inline unroll when MOP doesn't fit or doesn't save words."""
-  if not body or n <= 0: return None, [], []
-  fixed = insert_sfp_nops(body, cyclic=n > 1) if any(w.is_sfpu for w in body) else list(body)
-  if n == 1 or len(fixed) * n < 4 or n > MOP_MAX or len(fixed) > REPLAY_LEN + 1 or any(w.op in BAD_MOP_OPS for w in fixed):
-    return None, [], fixed * n
-  if len(fixed) == 1: return mop_cfg_t1(1, n, int(fixed[0])), [], [MOP(template=1)]
-  if len(fixed) == 2: return mop_cfg_t1(1, n, int(fixed[0]), loop1=int(fixed[1])), [], [MOP(template=1)]
-  rec = fixed[:-1]
-  cfg9 = mop_cfg_t1(n, 1, int(fixed[-1]), start=int(replay_exec(len(rec), replay_start)))
-  return cfg9, replay_record(rec, start=replay_start), [MOP(template=1)]
-

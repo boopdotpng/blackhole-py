@@ -1,156 +1,72 @@
-# tinybh
+# blackhole-py (`tinybh`)
 
-Standalone Tenstorrent Blackhole kernel compiler, tracing DSL (`@tinybh.kernel`), RISC-V firmware, Python command queues + `TinyJit`, VIZ/PMC profiler, and Lean 4 precision verifier.
+Standalone Tenstorrent Blackhole kernel compiler, memory SSA kernel DSL (`@kernel`), 5-RISC firmware, Python command queues, and VIZ/PMC profiler. Zero `tinygrad` / `UOp` dependency, zero AST rewriting.
+
+## Architecture
+
+The [kernel spec](SPEC.md) has ten effects and two control forms. Tensor slices determine L1 staging. The kernel chooses SrcA/B contents, Dst regions and read formats. The compiler versions each write and schedules the five RISCs.
 
 ## Layout
 
-- `tinybh/` — Python package (`pip install -e .`, zero collision with `tinygrad`)
-  - `tinybh/dsl.py` — `@tinybh.kernel`: kernels as plain Python, traced to one UOp a statement, in the order written
-  - `tinybh/ir/` — UOp IR, `UPat` pattern matcher, symbolic simplifier, text UIR
-  - `tinybh/hw/` — Blackhole Tensix ISA, config registers, firmware ABI/loader, disassembler, PMC
-  - `tinybh/compiler/` — tile lowering (`tile`), placement (`place`), synchronization (`sync`), five RISC streams (`lower`), Tensix and RV32 code generation
-  - `tinybh/runtime/` — Blackhole KMD/PCIe device (`tt.py`), compute and DMA queues, staged transfers, TT-link, and replay
-  - `tinybh/jit.py`, `tinybh/tensor.py` — `TinyJit` & slim buffer-backed `Tensor`
-  - `tinybh/io.py` — mmapped safetensors, BF16/BFP4/BFP8 packing (numpy only)
-  - `tinybh/viz/` — kernel rewrites, timeline and counters, as a web page and CLI ([README](tinybh/viz/README.md))
-- `fw/` — Resident Blackhole RISC-V firmware (`make` builds `fw/build/*.bin`)
-- `lean/` — [Lean 4 workload and precision checks](lean/README.md) (`lake -d lean build`)
-- `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `gemv.py`, `matmul.py` (92% of peak 2D multicast BF16), `bench_matmul.py`
-- `tests/` — Unit, DSL, profile/VIZ, and on-card Blackhole tests
+- `tinybh/kernel/` — Zero-UOp Blackhole compiler (`sym.py`, `view.py`, `ir.py`, `verify.py`, `padding.py`, `place.py`, `sync.py`, `lregs.py`, `tensix.py`, `asm.py`, `emit.py`, `dsl.py`)
+- `tinybh/hw/` — Blackhole Tensix ISA (`tensix.py`), config fields (`cfg.py`), program layout (`program.py`), disassembler (`disasm.py`), PMC (`pmc.py`), hang diagnostics (`debug.py`)
+- `tinybh/` — `card.py` (KMD/PCIe + multi-card `Cluster`), `queue.py` (`CommandGraph`/`CompiledGraph`), `tensor.py` (typed tiled `Tensor`), `dtype.py`, `viz.py`
+- `fw/` — Resident Blackhole RISC-V firmware (`CCACHE_DISABLE=1 make -C fw` -> `fw/build/*.bin`)
+- `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `train_llama3.py` (Llama 3.2 1B forward/backward/Adam + 2-card DDP), `d4drc.py` (D4-equivariant DRC), `bench_link.py`, `bench_exchange.py`
+- `lean/` — Lean 4 precision and kernel proofs
 
-## Quick start
+## Quick Start
 
 ```bash
-make                 # build RISC-V firmware -> fw/build/*.bin
-python3 -m unittest discover -s tests -v  # card tests skip when no card is visible
+# Build resident 5-RISC firmware
+CCACHE_DISABLE=1 make -C fw
+
+# Offline schedule checks and Lean projections
+PYTHONPATH=. python3 tests/test_schedule.py
 lake -d lean build
-python3 -m examples.train_mnist --check
+PYTHONPATH=. python3 lean/check.py
+
+# Offline compile checks (no hardware required)
+python3 -m examples.inkling --check
+python3 -m examples.d4drc --offline
+python3 -m examples.train_llama3 --offline
+
+# Live Blackhole silicon verification
+flock /tmp/tt-device.lock env PYTHONPATH=. python3 tests/check_dst.py
+python3 -m examples.inkling --golden --tokens 31
+python3 -m examples.d4drc --check
 python3 -m examples.train_llama3 --check
-python3 -m examples.inkling --golden
-python3 examples/inkling.py --prompt "The capital of France is"
 ```
 
-Tensors default to `TT` (the first visible card). Use `device="TT:1"` for the second or `TT_DEVICES=1,0` to reorder the visible cards.
-Creating a tensor or building its graph does not allocate card memory. Realizing a transfer or kernel opens the card.
-`tinybh.grid()` queries the default card when present and otherwise uses the full Blackhole grid.
-Set `TT_GRID=12,8` or use `Context(TT_GRID="12,8")` to compile offline for 12 columns and 8 DRAM banks.
-Kernels run on all workers unless you say otherwise.
+### Two projections sharing SrcB
 
 ```python
-import numpy as np
-from tinybh import Tensor, dst, dtypes, empty_like, grid_jobs, kernel
+from tinybh import A, B, D, BF16, ArgSpec, copy, empty, kernel, loop, mm, output, pack, silu
 
-@kernel(out=empty_like)
-def square(x, y):
-  for i in grid_jobs(x.shape[0]):
-    a = dst(x[i], dtype=dtypes.float32)
-    a *= a
-    y[i] = a
+@kernel(cores=1)
+def gate_up(x, w):
+  shape = (4, 16, 16)
+  g, u = empty(shape), empty(shape)
+  for i in loop(x.shape[0]):
+    b = B(copy(x[i]))
+    g = mm(g, A(copy(w[0, i], d=4)), b)
+    u = mm(u, A(copy(w[1, i], d=4)), b)
+  y = output(shape, BF16)
+  copy(pack(D(silu(g) * u), dtype=BF16), y)
+  return y
 
-x = Tensor(np.arange(1024, dtype=np.float32).reshape(4, 16, 16), dtype=dtypes.bfloat16)
-print(square(x).numpy())
+gate_up.compile(ArgSpec((12, 1, 16, 16), BF16), ArgSpec((2, 12, 4, 16, 16), BF16))
 ```
 
-An output factory receives the input tensors and specialization keywords. It returns a tensor or tuple of tensors.
-Use `l1_like` for per-worker results. The kernel gets these outputs after the inputs. Pass `out=existing` at the call site to reuse storage.
-Omit the decorator's `out=` for in-place updates.
-Tile axes, dtype and device travel with the tensor. `dst(DRAM)` and stores back to DRAM stage through L1 at depth two in loops.
-Use explicit `l1(..., depth=...)` to control storage or prefetch earlier.
-NumPy inputs converted to BF16 use round-to-nearest-even. A tiled FP32 tensor on TT can use `.cast(dtypes.bfloat16)`,
-which uses the hardware packer and rounds halfway cases up in magnitude.
+The second `mm` is the last use of `b`, so the compiler releases SrcB there. Bind each updated accumulator to carry it into the next iteration. Use `loop` for hardware loops. Python `range` unrolls at trace time.
 
-`grid_jobs(n, blk=k)` distributes *n* blocks and yields their starting offsets in elements.
-Use `row_balanced=True` for row multicast so each worker in a row takes the same number of trips.
-For fixed-size groups of workers, `all_reduce(x)` sums tiled L1 values in place, `bcast(x)` copies core zero's
-value to the others, and `all_gather(x)` returns an L1 tensor with a leading source-core axis.
+Worker scratch starts at `0x6000`. Code is cached above scratch and below live L1 tensors. Rebuild the firmware when changing this ABI. Run `python3 fw/bench.py --only launch` to check cache reuse on hardware.
 
-`@TinyJit` captures launches in Python order per model instance. Use `with launch_batch():` for one-shot execution
-with the same memory planning. Keep weight and cache tensors on the model. Local temporaries can share DRAM and L1
-after their last use. Outside a batch, `realize()` or reading a result runs the lazy graph.
+### Profiling & Multi-Card TT-Link
 
-See [MNIST](examples/train_mnist.py) for per-core convolution and collectives, [Llama](examples/train_llama3.py)
-for strided multicast and two-card training, and [Inkling](examples/inkling.py) for fused decode kernels.
-The DSL emits ordered `LINEAR` UOps. Raw graph kernels still use the DAG linearizer and `kernel_5risc` accepts explicit streams.
-
-`DEBUG=2` prints every launch, `PMC=1` counts what the hardware did, `VIZ=1` shows how each kernel was compiled. See [VIZ](tinybh/viz/README.md).
-
-## Two cards over TT-link
-
-Set `TT_LINK` to a trained Ethernet channel wired straight across between the first two visible cards.
-With the variable unset, KMD keeps its host staging path. With it set, opening both cards checks the
-link and peer board IDs, then starts ERISC1 on each end. One channel is used at a time.
-
-```bash
-make
-TT_LINK=11 python3 -m unittest tests.test_link -v
-TT_LINK=11 python3 -m examples.bench_link
-TT_LINK=11 python3 -m examples.bench_exchange
-TT_LINK=11 python3 -m examples.train_llama3 --check-ddp
-TT_LINK=11 python3 -m examples.train_llama3 --ddp --bs 16 --seq 512 --steps 5
-```
-
-Use ordinary tensor copies, including inside `TinyJit`. For example, given a realized tensor `x` on `TT`,
-`x.to("TT:1").realize()` copies it to the second card and `x.shard(("TT", "TT:1"), axis=0).realize()`
-splits it along its leading axis. See [the two-card sum test](tests/test_link.py) for a graph with
-both copies and compute. `DEBUG=2` shows the paired `tt_send` and `tt_recv` calls.
-
-The [benchmark](examples/bench_link.py) times each direction separately, including host submission
-and destination synchronization. Two P150As on one 400 Gb/s channel reached 48.7 GB/s in each
-direction with 128 MiB buffers. Small copies pay a larger fraction of their time in submission.
-
-### Exchanging tiles inside a kernel
-
-`other = l1(exchange(a))` sends this worker's L1 view to the same worker on the other card and
-returns that worker's view. Both directions stream at once. ERISC1 splits the transfer into
-16 KiB packets and reuses eight slots per direction. The only size limit on a worker's view is
-what fits alongside its other buffers in Tensix L1. Loop over views for larger tensors.
-
-For example, sum two partial results and keep the sum on both cards. Here `partials` is a realized
-float32 tensor with shape `(2, 9*32*4*256)` on `TT`.
-
-```python
-from tinybh import Tensor, cores, dst, exchange, kernel, l1, loop, tiles
-
-@kernel
-def sum_pair(x, y):
-  c = cores(32)
-  for i in loop(9):
-    a = l1(tiles(x, 9, 32, 4)[i,c], depth=2)
-    other = l1(exchange(a), depth=2)
-    d = dst(a, at=0)
-    d[:] = d + dst(other, at=4)
-    tiles(y, 9, 32, 4)[i,c] = l1(d)
-
-devs = ("TT", "TT:1")
-x = partials.shard(devs, axis=0).realize()
-y = Tensor.empty(partials.shape[1], dtype=x.dtype, device=devs)
-sum_pair(x, y)
-y.realize()
-```
-
-The runtime launches both lanes of a sharded call together. For separate calls, realize both outputs
-together with `a.realize(b)`. Use the same fixed worker count, bytes per worker and number of
-exchanges on both cards. Each kernel uses one exchange size, contiguous 64-byte aligned L1
-views in multiples of 64 bytes, and fixed loop counts. Every worker must participate.
-
-[bench_exchange](examples/bench_exchange.py) loads each worker's source once, repeatedly exchanges
-in place with `a[:] = exchange(a)` and stores the last result. Each round sends the previous
-round's output. Timing includes those loads and stores, submission and both synchronizations.
-On two P150As with 64 workers and 65 rounds, one 400 Gb/s channel
-carried the following payload rates simultaneously in both directions.
-
-| KiB per worker per round | GB/s each way | GB/s combined |
-| ---: | ---: | ---: |
-| 16 | 38.44 | 76.89 |
-| 64 | 46.50 | 93.00 |
-| 256 | 48.34 | 96.68 |
-| 544 | 48.58 | 97.16 |
-| 1024 | 48.69 | 97.38 |
-
-Use `--kib`, `--workers`, `--rounds` and `--reps` to reproduce other sizes. The
-[streaming tests](tests/test_link.py) also check distinct data on every round, including short
-final packets and transitions between worker exchanges and ordinary peer copies.
+- `VIZ=1` records IR, L1/Dst placement, and hardware timings; `VIZ=2` adds Tensix PMC counters. Inspect with `python3 -m tinybh.viz [kernel] [--asm] [--workers] [--json]`.
+- `TT_LINK=auto` enables multi-link striped 400G Ethernet between linked cards (`examples/bench_link.py`, `examples/bench_exchange.py`, `examples/train_llama3.py --check-ddp`).
 
 ## License & Credits
 
-MIT License — Copyright (c) 2026 boop. See [LICENSE](LICENSE) and [NOTICE](NOTICE) (credits [tinygrad](https://github.com/tinygrad/tinygrad), MIT License).
+MIT License — Copyright (c) 2026 boop. See [LICENSE](LICENSE).

@@ -26,7 +26,7 @@ TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS = 72, 0x2
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
 GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, LIB_BASE, WORKER_FW_BASE, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x3a00, 0x1c0
 STATE, STATE_SIZE, WPTR, READY, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x80, 0x100, 0x80, 0xa0, 0x200, 0x4000, 0x9000, 0x5000
-CP_INLINE_ARGS, CP_PMC_ABI, DMA_LINK_ABI = 0xa4, 0xa8, 0xac
+CP_INLINE_ARGS, CP_PMC_ABI, DMA_LINK_ABI, CP_DATA_BASE = 0xa4, 0xa8, 0xac, 0xb0
 RING_DEPTH, RING_ENTRY = 64, 8
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK = 64, 1, 3, 4, 5, 7, 8
 LINK_ASYNC = 2  # PKT_LINK p[1] flag: issue without blocking so multiple Ethernet channels run concurrently
@@ -66,14 +66,28 @@ class Mem:
   host: MMIOInterface|None = None
   _heap: TLSFAllocator|None = None
   _freed: bool = False
+  _parent: Mem|None = None
+  _contract: tuple|None = None
+
+  @property
+  def root(self): return self if self._parent is None else self._parent
+
+  def check(self, *, write=False):
+    if self.root._freed: raise ValueError("use of freed device memory")
+    if self.space == "pending": raise ValueError("temporary belongs to a different or uncompiled graph")
+    if write and self.root._contract: raise ValueError("cannot write a tensor with verified padding or value_range")
+
+  def __del__(self):
+    if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
 
   def view(self, offset:int, nbytes:int) -> Mem:
     if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes: raise ValueError(f"slice [{offset}:{offset+nbytes}] out of {self.nbytes}")
     return Mem(self.card, self.addr + offset, nbytes, self.space,
-               self.host.view(offset, nbytes) if self.host is not None else None, None)
+               self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
 
   def free(self):
-    if self._freed or self._heap is None: return
+    if self.space == "pending": raise ValueError("graph temporaries expire automatically")
+    if self._freed or (self._heap is None and id(self) not in self.card.l1_allocs): return
     self._freed = True
     self.card._free_mem(self)
 
@@ -179,12 +193,12 @@ class Card:
     self.all_tiles = (x0, y0, *self.dma)
     self.rects = [(x0, y0, tile(cols - 2, 0)[0], self.dma[1]), (self.dma[0], y0, *self.workers[-1])]
     self.bcast = [self.window(r)[1] for r in self.rects]
+    self.exchange_peer:Card|None = None
     self.eriscs:dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
     self._boot()
     self.inline_args = self.read32(self.cp, CP_INLINE_ARGS)
     self.dram_heap = TLSFAllocator(banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=banks * DRAM_PAGE)
-    self.l1_heap = TLSFAllocator(L1_END - DATA_BASE, base=0, block_size=64)
-    self.l1_allocs:dict[int, tuple[int, int]] = {}
+    self.l1_allocs:dict[int, tuple[int, int, int]] = {}
     self.host_arenas:dict[TLSFAllocator, tuple[int, int, int, MMIOInterface]] = {}
     self.deferred:collections.deque[tuple[int, Mem]] = collections.deque()
     self.compute = RingQueue(self, self.cp, CP_RING)
@@ -260,6 +274,7 @@ class Card:
       self.write32(core, 0, _jal(QUEUE_FW_BASE))
       self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
       self._wait_for(core, READY)
+    if self.read32(self.cp, CP_DATA_BASE) != DATA_BASE: raise RuntimeError("CP firmware mismatch: run make -C fw")
     self._boot_workers()
 
   def _boot_workers(self):
@@ -288,9 +303,7 @@ class Card:
 
   def start_eth(self, ch:int, *, set_worker_link:bool=False):
     if ch in self.eriscs:
-      if set_worker_link:
-        core = self.eriscs[ch][0]
-        for r in self.rects: self.write32(r, cfg.LINK_NOC, 1 << 30 | core[1] << 6 | core[0])
+      if set_worker_link: self.configure_exchange([ch])
       return
     if not (self.eth_enabled & (1 << ch)): raise RuntimeError(f"{self.name}: Ethernet channel {ch} is harvested/disabled")
     core = (ETH_X[ch], 1)
@@ -314,6 +327,7 @@ class Card:
 
   def configure_exchange(self, channels:list[int]|tuple[int, ...]):
     """Assign workers round-robin across `channels` for multi-link striped FW_EXCHANGE (cid % k -> lane, cid // k -> slot)."""
+    self.exchange_peer = None
     k = len(channels)
     if k == 0: return
     nocs = [1 << 30 | (1 << 6) | ETH_X[ch] for ch in channels]
@@ -328,6 +342,7 @@ class Card:
         self.at(w, cfg.LINK_RANK, "B")[0:12] = struct.pack("<3I", slot, lane, k)
 
   def stop_eth(self):
+    self.exchange_peer = None
     if not self.eriscs: return
     for _, (core, held) in list(self.eriscs.items()):
       with contextlib.suppress(OSError): self.write32(core, SOFT_RESET, held)
@@ -337,25 +352,31 @@ class Card:
   # ---- Memory & Sync ----
 
   @property
-  def l1_floor(self) -> int: return min(self.l1_allocs, default=L1_END)
+  def l1_limits(self) -> tuple[int, ...]:
+    return tuple(min((a for a, _, m in self.l1_allocs.values() if m >> i & 1), default=L1_END) for i in range(len(self.workers)))
 
-  def check_l1(self, l1_end:int, name:str=""):
-    if l1_end <= self.l1_floor: return
+  def check_l1(self, ends, name="", *, span=0, ceiling=L1_END):
+    """Code is broadcast at one common address. Reservations are per worker."""
     self._reap()
-    if l1_end > self.l1_floor and self.deferred:
+    if not 0 < len(ends) <= len(self.workers): raise ValueError(f"{name}: invalid active worker count")
+    limits = self.l1_limits[:len(ends)]
+    top = min(ceiling, min(limits)) & ~63
+    fits = max(ends)+span <= top if span else all(e <= l for e,l in zip(ends,limits))
+    if fits: return top
+    if self.deferred:
       self.sync()
-      self._reap()
-    if l1_end > self.l1_floor:
-      raise L1Overflow(f"{self.name} L1: {name} scratch ends at {l1_end:#x}, overlapping persistent L1 down to {self.l1_floor:#x}")
+      return self.check_l1(ends, name, span=span, ceiling=ceiling)
+    if span:
+      raise L1Overflow(f"{self.name}: {name} scratch {max(ends):#x} + code {span:#x} exceeds L1 ceiling {top:#x}")
+    i = next(i for i,(e,l) in enumerate(zip(ends,limits)) if e > l)
+    raise L1Overflow(f"{self.name}: {name} reserves through {ends[i]:#x} on core {i}, persistent L1 starts at {limits[i]:#x}")
 
   def _reap(self):
     if not self.deferred: return
     done = self.tl[0]
     while self.deferred and self.deferred[0][0] <= done:
       _, m = self.deferred.popleft()
-      if m._heap is self.l1_heap:
-        off, _ = self.l1_allocs.pop(m.addr)
-        self.l1_heap.free(off)
+      if m.space == "l1": del self.l1_allocs[id(m)]
       elif m._heap is not None:
         m._heap.free(m.addr)
         if m._heap in self.host_arenas and len(m._heap.blocks) == 1:
@@ -376,16 +397,21 @@ class Card:
       addr = self.dram_heap.alloc(sz)
     return Mem(self, addr, nbytes, "dram", None, self.dram_heap)
 
-  def alloc_l1(self, nbytes:int) -> Mem:
+  def alloc_l1(self, nbytes:int, cores:int|None=None) -> Mem:
     self._reap()
-    sz = round_up(max(64, nbytes), 64)
-    try: off = self.l1_heap.alloc(sz)
-    except MemoryError:
-      self.sync(); self._reap()
-      off = self.l1_heap.alloc(sz)
-    addr = L1_END - off - sz
-    self.l1_allocs[addr] = (off, sz)
-    return Mem(self, addr, nbytes, "l1", None, self.l1_heap)
+    mask = (1 << len(self.workers))-1 if cores is None else cores
+    if not 0 < mask < (1 << len(self.workers)): raise ValueError("invalid L1 worker mask")
+    size = round_up(max(64, nbytes), 64)
+    addr = L1_END - size
+    for lo, hi, used in sorted(self.l1_allocs.values(), reverse=True):
+      if mask & used and addr < hi and lo < addr + size: addr = lo - size
+    if addr < DATA_BASE:
+      if not self.deferred: raise L1Overflow(f"cannot allocate {nbytes} bytes of persistent L1")
+      self.sync()
+      return self.alloc_l1(nbytes, mask)
+    m = Mem(self, addr, nbytes, "l1")
+    self.l1_allocs[id(m)] = (addr, addr+size, mask)
+    return m
 
   def alloc_host(self, nbytes:int) -> Mem:
     self._reap()
@@ -482,6 +508,7 @@ class Cluster:
     for (a, b), ls in self.links.items():
       if a not in configured and ls:
         a.configure_exchange([l.src_ch for l in ls])
+        a.exchange_peer = b
         configured.add(a)
 
   def shared_ring(self, src:Card, dst:Card, *, slots:int=4, slot_bytes:int=1 << 20) -> SharedRing:

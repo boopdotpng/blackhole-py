@@ -10,3 +10,8 @@ import Blackhole.Normalization
 import Blackhole.Spec.Tensor
 import Blackhole.Spec.TensorLaws
 import Blackhole.Verify.TensorBridge
+import Blackhole.Verify.Banks
+import Blackhole.Verify.Sync
+import Blackhole.Verify.Dst
+import Blackhole.Verify.Qkv
+import Blackhole.Verify.Moe

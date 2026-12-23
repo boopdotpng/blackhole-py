@@ -4,6 +4,7 @@ Replaces UOp-encoded RV32 instruction selection & regalloc with plain @dataclass
 and integer virtual registers — ~10x faster to compile, zero UOp allocation, and clean text assembly."""
 from __future__ import annotations
 import struct
+from contextlib import contextmanager
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -129,8 +130,7 @@ class RV32Builder:
     self.var_resolver = var_resolver
     self._v = 0
     self._l = 0
-    self._var_reg: dict[Var, Reg] = {}
-    self._expr_cache: dict[Sym, Reg] = {}
+    self._blocks: list[tuple[Var|None, list[RInst], dict[Sym, Reg]]] = [(None, self.insts, {})]
 
   def vreg(self) -> VReg:
     r = VReg(self._v); self._v += 1; return r
@@ -171,114 +171,129 @@ class RV32Builder:
   def eval_sym(self, s:Sym|int) -> Reg:
     if isinstance(s, int): return self.li(s)
     if isinstance(s, Const): return self.li(int(s.val))
+    # A pure expression belongs in the outermost dominating block that
+    # defines all its indices. Never move L1 reads or visit counters.
+    deps = s.vars()
+    if any(v.kind not in ("loop", "param", "special") for v in deps): return self._compute(s)
+    for _, _, cache in reversed(self._blocks):
+      if s in cache: return cache[s]
+    var, code, cache = next(b for b in reversed(self._blocks) if b[0] is None or b[0] in deps)
+    current, self.insts = self.insts, code
+    try: cache[s] = self._compute(s)
+    finally: self.insts = current
+    return cache[s]
+
+  def _compute(self, s:Sym) -> Reg:
     if isinstance(s, Var):
-      if s in self._var_reg: return self._var_reg[s]
-      if s.kind == "special" and s.name in self.special:
-        r = self.ld(ZERO, self.special[s.name])
-        self._var_reg[s] = r
-        return r
-      if s.kind == "param" and s.slot in self.kernargs:
-        r = self.ld(S0, self.kernargs[s.slot])
-        self._var_reg[s] = r
-        return r
-      if self.var_resolver is not None:
-        return self.var_resolver(self, s)
+      if s.kind == "special" and s.name in self.special: return self.ld(ZERO, self.special[s.name])
+      if s.kind == "param" and s.slot in self.kernargs: return self.ld(S0, self.kernargs[s.slot])
+      if self.var_resolver is not None: return self.var_resolver(self, s)
       raise KeyError(f"unbound RV32 Var {s}")
-    if isinstance(s, Where):
-      c, t, f = self.eval_sym(s.cond), self.eval_sym(s.t), self.eval_sym(s.f)
-      # branchless select: f ^ ((t ^ f) & -c)
-      d = self.vreg(); self.insts.append(RInst("xor", rd=d, rs1=t, rs2=f))
-      m = self.vreg(); self.insts.append(RInst("sub", rd=m, rs1=ZERO, rs2=c))
-      a = self.vreg(); self.insts.append(RInst("and", rd=a, rs1=d, rs2=m))
-      rd = self.vreg(); self.insts.append(RInst("xor", rd=rd, rs1=f, rs2=a))
+    def op(name, a, b=None, imm=0):
+      rd = self.vreg()
+      self.insts.append(RInst(name, rd=rd, rs1=a, rs2=b, imm=imm))
       return rd
+    if isinstance(s, Where):
+      if isinstance(s.t, Const) and isinstance(s.f, Const) and s.t.val == s.f.val + 1:
+        return self.eval_sym(s.cond + s.f.val)
+      # Visit the deeper arm first so a chain needs only one running value.
+      if isinstance(s.t, Where): t, f = self.eval_sym(s.t), self.eval_sym(s.f)
+      else: f, t = self.eval_sym(s.f), self.eval_sym(s.t)
+      c = self.eval_sym(s.cond)
+      if t == ZERO: return op("and", f, op("addi", c, imm=-1))
+      mask = op("sub", ZERO, c)
+      if f == ZERO: return op("and", t, mask)
+      return op("xor", f, op("and", op("xor", t, f), mask))
     assert isinstance(s, Bin)
+    # Addition and multiplication preserve low bits. Ordering, division
+    # and right shift must see the actual operands, including their sign.
+    unsigned = min(s.a.vmin,s.b.vmin) >= 0
+    if s.op in ("<","==","!=","min","max","//","%",">>") and (
+        min(s.a.vmin,s.b.vmin) < -2**31 or max(s.a.vmax,s.b.vmax) >= 1 << (32 if unsigned else 31)):
+      raise ValueError(f"index expression overflows RV32 before {s.op}: {s.render()}")
+    lt = "sltu" if unsigned else "slt"
     # Fast immediate & power-of-2 specializations
     ra: Reg|None = None
     if isinstance(s.b, Const):
       c = int(s.b.val)
       ra = self.eval_sym(s.a)
       if s.op == "+" and _fits12(c):
-        rd = self.vreg(); self.insts.append(RInst("addi", rd=rd, rs1=ra, imm=c)); return rd
+        return op("addi", ra, imm=c)
       if s.op == "-" and _fits12(-c):
-        rd = self.vreg(); self.insts.append(RInst("addi", rd=rd, rs1=ra, imm=-c)); return rd
+        return op("addi", ra, imm=-c)
       if s.op == "*" and c > 0 and (c & (c - 1)) == 0:
-        rd = self.vreg(); self.insts.append(RInst("slli", rd=rd, rs1=ra, imm=c.bit_length() - 1)); return rd
+        return op("slli", ra, imm=c.bit_length() - 1)
       if s.op == "//" and c > 0 and (c & (c - 1)) == 0 and s.a.vmin >= 0:
-        rd = self.vreg(); self.insts.append(RInst("srli", rd=rd, rs1=ra, imm=c.bit_length() - 1)); return rd
+        return op("srli", ra, imm=c.bit_length() - 1)
       if s.op == "%" and c > 0 and (c & (c - 1)) == 0 and s.a.vmin >= 0 and _fits12(c - 1):
-        rd = self.vreg(); self.insts.append(RInst("andi", rd=rd, rs1=ra, imm=c - 1)); return rd
+        return op("andi", ra, imm=c - 1)
       if s.op in ("&", "|", "^") and _fits12(c):
         iop = {"&": "andi", "|": "ori", "^": "xori"}[s.op]
-        rd = self.vreg(); self.insts.append(RInst(iop, rd=rd, rs1=ra, imm=c)); return rd
+        return op(iop, ra, imm=c)
       if s.op in ("<<", ">>"):
         shop = "slli" if s.op == "<<" else ("srli" if s.a.vmin >= 0 else "srai")
-        rd = self.vreg(); self.insts.append(RInst(shop, rd=rd, rs1=ra, imm=c & 31)); return rd
+        return op(shop, ra, imm=c & 31)
       if s.op == "<" and _fits12(c):
-        rd = self.vreg(); self.insts.append(RInst("slti", rd=rd, rs1=ra, imm=c)); return rd
+        return op("sltiu" if unsigned else "slti", ra, imm=c)
       if s.op in ("==", "!=") and c == 0:
-        rd = self.vreg(); self.insts.append(RInst("sltiu" if s.op == "==" else "sltu", rd=rd, rs1=ra if s.op == "==" else ZERO, rs2=ra if s.op == "!=" else None, imm=1 if s.op == "==" else 0)); return rd
+        return op("sltiu", ra, imm=1) if s.op == "==" else op("sltu", ZERO, ra)
     if ra is None: ra = self.eval_sym(s.a)
     rb = self.eval_sym(s.b)
-    if s.op in ("+", "-", "*", "&", "|", "^", "<<", ">>", "<", "cdiv", "cmod"):
+    if s.op in ("+", "-", "*", "&", "|", "^", "<<", ">>", "<"):
       rop = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "or", "^": "xor", "<<": "sll",
-             ">>": "srl" if s.a.vmin >= 0 else "sra", "<": "slt", "cdiv": "div", "cmod": "rem"}[s.op]
-      rd = self.vreg(); self.insts.append(RInst(rop, rd=rd, rs1=ra, rs2=rb)); return rd
+             ">>": "srl" if s.a.vmin >= 0 else "sra", "<": lt}[s.op]
+      return op(rop, ra, rb)
     if s.op in ("//", "%"):
       if s.a.vmin >= 0 and s.b.vmin > 0:
-        rd = self.vreg(); self.insts.append(RInst("divu" if s.op == "//" else "remu", rd=rd, rs1=ra, rs2=rb)); return rd
+        return op("divu" if s.op == "//" else "remu", ra, rb)
       # Signed floor div/mod from truncating RV32 div/rem
-      q = self.vreg(); self.insts.append(RInst("div", rd=q, rs1=ra, rs2=rb))
-      r = self.vreg(); self.insts.append(RInst("rem", rd=r, rs1=ra, rs2=rb))
-      # adj = (r != 0) & ((r ^ b) < 0)
-      nz = self.vreg(); self.insts.append(RInst("sltu", rd=nz, rs1=ZERO, rs2=r))
-      xr = self.vreg(); self.insts.append(RInst("xor", rd=xr, rs1=r, rs2=rb))
-      neg = self.vreg(); self.insts.append(RInst("slt", rd=neg, rs1=xr, rs2=ZERO))
-      adj = self.vreg(); self.insts.append(RInst("and", rd=adj, rs1=nz, rs2=neg))
-      if s.op == "//":
-        rd = self.vreg(); self.insts.append(RInst("sub", rd=rd, rs1=q, rs2=adj)); return rd
-      m = self.vreg(); self.insts.append(RInst("sub", rd=m, rs1=ZERO, rs2=adj))
-      addb = self.vreg(); self.insts.append(RInst("and", rd=addb, rs1=rb, rs2=m))
-      rd = self.vreg(); self.insts.append(RInst("add", rd=rd, rs1=r, rs2=addb)); return rd
+      r = op("rem", ra, rb)
+      neg = op("slt", op("xor", r, rb), ZERO)
+      adj = op("and", op("sltu", ZERO, r), neg)
+      if s.op == "//": return op("sub", op("div", ra, rb), adj)
+      return op("add", r, op("and", rb, op("sub", ZERO, adj)))
     if s.op in ("==", "!="):
-      df = self.vreg(); self.insts.append(RInst("xor", rd=df, rs1=ra, rs2=rb))
-      rd = self.vreg()
-      if s.op == "==": self.insts.append(RInst("sltiu", rd=rd, rs1=df, imm=1))
-      else: self.insts.append(RInst("sltu", rd=rd, rs1=ZERO, rs2=df))
-      return rd
+      df = op("xor", ra, rb)
+      return op("sltiu", df, imm=1) if s.op == "==" else op("sltu", ZERO, df)
     if s.op in ("min", "max"):
-      cond = self.vreg(); self.insts.append(RInst("slt", rd=cond, rs1=ra if s.op == "min" else rb, rs2=rb if s.op == "min" else ra))
-      d = self.vreg(); self.insts.append(RInst("xor", rd=d, rs1=ra, rs2=rb))
-      m = self.vreg(); self.insts.append(RInst("sub", rd=m, rs1=ZERO, rs2=cond))
-      a = self.vreg(); self.insts.append(RInst("and", rd=a, rs1=d, rs2=m))
-      rd = self.vreg(); self.insts.append(RInst("xor", rd=rd, rs1=rb, rs2=a))
-      return rd
+      cond = op(lt, ra, rb) if s.op == "min" else op(lt, rb, ra)
+      return op("xor", rb, op("and", op("xor", ra, rb), op("sub", ZERO, cond)))
     raise NotImplementedError(f"RV32Builder.eval_sym: {s.op}")
 
+  @contextmanager
+  def _scope(self, var=None, reg=None):
+    outer, self.insts = self.insts, []
+    self._blocks.append((var, self.insts, {} if var is None else {var:reg}))
+    try: yield
+    finally:
+      self._blocks.pop()
+      outer.extend(self.insts)
+      self.insts = outer
+
   def loop(self, var:Var, bound:Sym|int, body_fn:Callable[[Reg], None]):
-    """Emit a structured counted loop: var = 0; while var < bound: body; var += 1."""
-    breg = self.eval_sym(bound)
-    iv = self.vreg()
-    self.insts.append(RInst("addi", rd=iv, rs1=ZERO, imm=0))
-    l_top, l_end = self.label("loop_"), self.label("end_")
-    self.insts.append(RInst("label", label=l_top))
-    self.insts.append(RInst("bge", rs1=iv, rs2=breg, label=l_end))
-    prev_vars = dict(self._var_reg)
-    self._var_reg[var] = iv
-    body_fn(iv)
-    self._var_reg = prev_vars
-    self.insts.append(RInst("addi", rd=iv, rs1=iv, imm=1))
-    self.insts.append(RInst("j", label=l_top))
-    self.insts.append(RInst("label", label=l_end))
+    if isinstance(bound, (int, Const)) and int(bound) <= 1:
+      if int(bound) == 1:
+        with self._scope(var, ZERO): body_fn(ZERO)
+      return
+    breg, iv = self.eval_sym(bound), self.vreg()
+    top, end = self.label("loop_"), self.label("end_")
+    with self._scope(var, iv):
+      self.emit(RInst("addi", rd=iv, rs1=ZERO))
+      self.emit(RInst("label", label=top))
+      self.emit(RInst("bge", rs1=iv, rs2=breg, label=end))
+      body_fn(iv)
+      self.emit(RInst("addi", rd=iv, rs1=iv, imm=1))
+      self.emit(RInst("j", label=top))
+      self.emit(RInst("label", label=end))
 
   def gate(self, cond:Sym, body_fn:Callable[[], None]):
-    creg = self.eval_sym(cond)
-    l_end = self.label("endif_")
-    self.insts.append(RInst("beq", rs1=creg, rs2=ZERO, label=l_end))
-    prev_vars = dict(self._var_reg)
-    body_fn()
-    self._var_reg = prev_vars
-    self.insts.append(RInst("label", label=l_end))
+    if isinstance(cond, Const):
+      if cond.val: body_fn()
+      return
+    end = self.label("endif_")
+    self.emit(RInst("beq", rs1=self.eval_sym(cond), rs2=ZERO, label=end))
+    with self._scope(): body_fn()
+    self.emit(RInst("label", label=end))
 
 # ---- Linear-Scan Register Allocation + Prologue/Epilogue + Relax + Encode ----
 

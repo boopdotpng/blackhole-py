@@ -1,12 +1,12 @@
-"""blackhole-py: minimal, zero-UOp Blackhole kernel compiler, runtime, and @kernel DSL."""
-from tinybh.card import Card, Cluster, EthLink, Mem, SharedRing
-from tinybh.queue import CommandGraph, CompiledGraph, Param, Program
-from tinybh.tensor import Tensor, get_card, get_cluster
+"""blackhole-py: minimal, 1-way, zero-UOp Blackhole kernel compiler & runtime."""
+from tinybh.card import Card, Cluster, Mem
+from tinybh.queue import CommandGraph, CompiledGraph, GraphLaunch, Param, Program, jit
+from tinybh.tensor import Tensor, get_card, get_cluster, l1_scope
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Context, getenv
-from tinybh.kernel import (ArgSpec, BRISC, Broadcast, Kernel, MATH, NCRISC, PACK, UNPACK, addr, assemble_tile_kernel,
-                           bcast_all, compile_tile_kernel, coord, core_id, core_x, core_y, cores, dst, dst_bcast, elwadd,
-                           elwmul, elwsub, exchange, exp, exp2, gather, gelu, gemv, gemv_add, grid, grid_jobs, kernel, l1,
-                           log2, loop, mcast, mcast_all, mcast_col, mcast_row, mcast_rows, mvmul, pack, recip, reduce_max,
-                           reduce_sum, relu, render_asm, render_kernel, ring_shift, rsqrt, scalar, send, sfpu, share,
-                           sigmoid, silu, sqrt, tanh, tileize, tiles, transpose, when)
+from tinybh.kernel import (A, B, D, BF16, F16, F32, I32, ArgSpec, Atomic, Broadcast, Gather, LINK, MATH, PACK, ROW_MAJOR,
+                           TILED, Send, SfpSeq, all_cores, arecip, at, axis, barrier, coord, copy, core, elw, empty, exexp,
+                           exman, exp, exp2, exp2_fast, exp_fast, fabs, gelu, gelu_fast, gmpool, grid, grid_2d,
+                           kernel, l1, lane, log2, loop, lut6, mm, on, output, pack, recip, recip_fast, rect,
+                           render_kernel, ror8, rsqrt, rsqrt_fast, scalar, setexp, sfpmacro, sigmoid, sigmoid_fast,
+                           silu, silu_fast, sqrt, stored_rows, tanh, tanh_fast, tiled_shape, transpose4)

@@ -80,7 +80,7 @@ typedef struct {
 typedef struct {
   u32 pushed[2][4];     // requests this RISC has pushed on each initiator (wraps)
   u32 limit[2][4];      // pushed[niu][buf] at which this RISC knows of no free FIFO entry
-  u32 issued, retired;  // async transfer queue (lib.c fw_dma): transfer n is e[n % QN] on tid QTID + (n % QN)
+  u32 issued, retired;  // async transfer queue (lib.c q_push): transfer n is e[n % QN] on tid QTID + (n % QN)
   u32 initiated;        // pushes on the queue's initiator known to be in the NIU's counters
   u32 niu;              // BRISC 0 (reads), NCRISC 1 (writes)
   // where the queue's initiator (NoC0's READ_BUF or NoC1's WRITE_BUF) and its state are, set at boot
@@ -152,7 +152,9 @@ void noc_atomic_inc(u32 niu, u32 remote, u32 coord);
 void queue_packet(const u32 *p, u32 scratch);
 NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p), void (*idle)(void));
 
-// Ordered NoC0 multicasts to the first `workers` workers, on a single static VC.
-typedef struct { u32 n, coord[3], ctrl[3]; } Rects;
-void worker_rects(Rects *r, u32 workers);
+// Single ordered multicast (or unicast for 1 worker) to the first `workers` workers on a single static VC,
+// spanning opted-out columns 8..9 and masking any unused bottom-right tiles (e.g. CP/DMA) via BRCST_EXCLUDE.
+typedef struct { u32 coord, ctrl, excl; } WorkerRect;
+void worker_rect(WorkerRect *r, u32 workers, u32 niu, u32 vc);
+void broadcast_rect(const WorkerRect *r, u32 addr, u32 local, u32 size);
 void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers);

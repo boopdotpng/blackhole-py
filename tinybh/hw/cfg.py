@@ -31,7 +31,7 @@ GRID_Y = 0x24                 # logical worker rows (10)
 NUM_WORKERS = 0x28            # active participants (cores 0..N-1)
 
 # Resident NoC library jump table in worker L1 (fw hw.h FW_*, lib.c)
-FW_DMA, FW_DMA2D, FW_WAIT, FW_BCAST = 0x200, 0x204, 0x208, 0x20C
+FW_ATOMIC, FW_WAIT, FW_BCAST = 0x204, 0x208, 0x20C
 FW_SEND, FW_SHARE, FW_STREAM, FW_EXCHANGE = 0x210, 0x214, 0x218, 0x21C
 RECT_ALL = 1 << 25            # FW_BCAST/FW_SHARE rect_niu flag: all active workers of the launch
 
@@ -324,6 +324,7 @@ class PackerCfg:
   l1_z_stride: Field
   l1_w_stride: Field
   edge_mode: Field
+  reads_per_plane: Field
   row_set_select: Field
   face_set_select: Field
   face_set_en: Field
@@ -348,6 +349,7 @@ PACK = PackerCfg(
   l1_z_stride=_c(15, 0, 16, "pack.l1_z_stride", 2, W.PACK0),
   l1_w_stride=_c(15, 16, 16, "pack.l1_w_stride", 2, W.PACK0),
   edge_mode=_c(24, 16, 1, "pack.edge_mode", 2, W.PACK0),
+  reads_per_plane=_c(28, 8, 8, "pack.reads_per_plane", 2, W.PACK0),
   row_set_select=_c(24, 17, 8, "pack.row_set_select", 2, W.PACK0),
   face_set_select=_c(19, 0, 8, "pack.face_set_select", 2, W.PACK0),
   face_set_en=_c(19, 8, 1, "pack.face_set_en", 2, W.PACK0),
@@ -400,7 +402,7 @@ def pack_write_bytes(n:int, val_name:str, out_name:str, *, accumulates:bool=Fals
   if of.bfp_face_bytes: return bfp_bytes(n, out_name)
   n = _round_up(n, 16) if n > 16 else n
   dst_32b = vf.itemsize == 4
-  early_narrow = dst_32b and out_name in ("bfloat16", "fp8e4m3") and not accumulates
+  early_narrow = dst_32b and out_name in ("bfloat16", "fp8e4m3", "char", "uchar") and not accumulates
   if dst_32b and of.itemsize == 2 and not early_narrow: return _round_up(n * 2, 64)
   if dst_32b and not early_narrow: return _round_up(n * 4, 32)
   return _round_up(n * of.itemsize, 32 if (dst_32b and out_name == "fp8e4m3") else 16)

@@ -4,23 +4,22 @@ Run: TT_LINK=auto /usr/bin/python3 -m examples.bench_exchange
 """
 import argparse, time
 import numpy as np
-from tinybh import ArgSpec, Cluster, CommandGraph, cores, dtypes, exchange, kernel, l1, loop, tiles
-
-@kernel
-def swap(x, y, *, workers, count, rounds):
-  c = cores(workers)
-  a = l1(tiles(x, workers, count)[c])
-  for _ in loop(rounds): a[:] = exchange(a)
-  tiles(y, workers, count)[c] = a
+from tinybh import (ArgSpec, Cluster, CommandGraph, LINK, copy, core, dtypes, kernel, loop)
 
 def bench(workers:int, count:int, rounds:int, reps:int):
+  @kernel(cores=workers)
+  def swap(x, y):
+    a = copy(x[core.id])
+    for _ in loop(rounds): copy(a, a, LINK)
+    copy(a, y[core.id])
+
   cl = Cluster()
   try:
     c0, c1 = cl.cards[0], cl.cards[1]
-    n = workers * count * 256
-    spec = ArgSpec((n,), dtypes.float32)
-    prog = swap.compile(spec, spec, workers=workers, count=count, rounds=rounds)
-    data = np.random.default_rng(42).integers(2**32, size=(2, n), dtype=np.uint32).view(np.float32)
+    shp = (workers, count, 16, 16)
+    spec = ArgSpec(shp, dtypes.float32)
+    prog = swap.compile(spec, spec)
+    data = np.random.default_rng(42).integers(2**32, size=(2, workers * count * 256), dtype=np.uint32).view(np.float32)
     x0, y0 = c0.alloc_dram(data[0].nbytes), c0.alloc_dram(data[0].nbytes)
     x1, y1 = c1.alloc_dram(data[1].nbytes), c1.alloc_dram(data[1].nbytes)
     g_in = CommandGraph(cl); g_in.copy(x0, memoryview(data[0])); g_in.copy(x1, memoryview(data[1])); g_in.compile().run(wait=True)
@@ -37,7 +36,7 @@ def bench(workers:int, count:int, rounds:int, reps:int):
     g_out = CommandGraph(cl); g_out.copy(memoryview(out0), y0); g_out.copy(memoryview(out1), y1); g_out.compile().run(wait=True)
     np.testing.assert_array_equal(out0, data[rounds & 1])
     np.testing.assert_array_equal(out1, data[1 ^ (rounds & 1)])
-    size = 2 * rounds * n * 4
+    size = 2 * rounds * data[0].nbytes
     print(f"exchange {workers}w x {count}t x {rounds}r  {size / 2**20:g} MiB duplex  {seconds * 1e6:.1f} us  {size / seconds / 1e9:.2f} GB/s")
   finally:
     cl.close()

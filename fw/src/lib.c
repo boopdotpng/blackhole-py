@@ -8,8 +8,8 @@
 #include "link.h"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
-        "j fw_dma\n"      // FW_DMA      (0x200)
-        "j fw_dma2d\n"    // FW_DMA2D    (0x204)
+        ".org 4\n"
+        "j fw_atomic\n"   // FW_ATOMIC   (0x204)
         "j fw_wait\n"     // FW_WAIT     (0x208)
         "j fw_bcast\n"    // FW_BCAST    (0x20C)
         "j fw_send\n"     // FW_SEND     (0x210)
@@ -25,7 +25,7 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         " lw t6, 24(sp)\n addi sp, sp, 32\n ret\n"
         ".endm\n"
         "SAVED fw_stream, stream\n"
-        "SAVED fw_dma2d, dma2d\n");
+        "SAVED fw_share, share\n");
 
 // A flag is multicast from a 16 B line of its own, so the next one can be written right away. Each initiator's lines are a ring in
 // FLAG_STAGE of two halves of 4, on tids 3 and 4: starting a half, wait until the flags last sent from it have left L1.
@@ -40,33 +40,13 @@ static u32 flag_line(u32 niu, u32 buf, u32 *tid) {
   return FLAG_STAGE + (niu + Q->niu) * 128 + idx * 16;  // BRISC on NoC0, BRISC on NoC1, NCRISC on NoC1
 }
 
-// Broadcast [addr, addr + size) and optional *sent = val to all active workers of this launch (1..3 rectangles around CP/DMA),
-// using NIU `niu` (NoC0 on BRISC, NoC1 on NCRISC) on static VC 5.
-static COLD void bcast_all_workers(u32 addr, u32 size, u32 niu, u32 sent, u32 val) {
-  u32 active = read32(read32(THIS_SLOT) + SLOT_ACTIVE);
-  if (active <= 1) { if (sent) write32(sent, val); return; }
-  Rects r;
-  worker_rects(&r, active);
-  for (u32 i = 0; i < r.n; i++) {
-    u32 lo = (r.coord[i] >> 12) & 0xFFFu, hi = r.coord[i] & 0xFFFu;
-    if (!(r.ctrl[i] & CTRL_BRCST_PACKET)) lo = hi;
-    fw_bcast(addr, size, lo | (hi << 12) | (niu << 24), sent, val);
-  }
-}
-
-// size == 0: a peer's credit, *addr += 1 on tile `rect_niu`'s low bits.
-// rect_niu & RECT_ALL: broadcast to all active workers of this launch on NIU (rect_niu >> 24) & 1.
-// Else a posted multicast on static VC 5 (a unicast if the rectangle is one tile) of [addr, addr + size) to the same address on every
-// other tile of the rectangle: rect_niu = lo | (hi << 12) | (niu << 24). It returns before the data has left L1, except that up to
-// 16 aligned bytes are staged. Then, sent != 0: *sent = val here and, behind the data, on those tiles.
-__attribute__((noinline)) void fw_bcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val) {
-  if (!size) { noc_atomic_inc((rect_niu >> 24) & 1, addr, rect_niu & 0xFFFu); return; }
-  if (rect_niu & RECT_ALL) { bcast_all_workers(addr, size, (rect_niu >> 24) & 1, sent, val); return; }
-  u32 niu = (rect_niu >> 24) & 1, lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
+static void bcast_send(u32 addr, u32 size, u32 niu, u32 coord, u32 ctrl, u32 excl, u32 sent, u32 val) {
   u32 buf = mcast_buf(niu), pushed = Q->pushed[niu][buf], tid;
   volatile u32 *c = CMD_BUF(niu, buf);
-  c[RET_COORD] = lo == hi ? lo : niu ? hi << 12 | lo : lo << 12 | hi;
-  c[CTRL] = CTRL_WRITE | STATIC_VC(5) | (lo == hi ? 0 : CTRL_BRCST_PACKET);
+  c[RET_COORD] = coord;
+  c[CTRL] = ctrl;
+  if (__builtin_expect(excl != 0, 0)) c[BRCST_EXCLUDE] = excl;
+  if (!size) goto flag;
   if (__builtin_expect(size <= 16 && !(addr & 15), 0)) {
     u32 line = flag_line(niu, buf, &tid);
     #pragma clang loop unroll(disable)
@@ -89,6 +69,7 @@ __attribute__((noinline)) void fw_bcast(u32 addr, u32 size, u32 rect_niu, u32 se
     }
     Q->pushed[niu][buf] = pushed;
   }
+flag:
   if (sent) {
     write32(sent, val);
     u32 at = flag_line(niu, buf, &tid) + (sent & 15);
@@ -99,6 +80,43 @@ __attribute__((noinline)) void fw_bcast(u32 addr, u32 size, u32 rect_niu, u32 se
     c[PACKET_TAG] = tid << 10;
     c[AT_LEN_BE] = 4;
     noc_push(niu, buf, &Q->pushed[niu][buf], &Q->limit[niu][buf]);
+  }
+  if (__builtin_expect(excl != 0, 0)) c[BRCST_EXCLUDE] = 0;
+}
+
+// Broadcast [addr, addr + size) and optional *sent = val to all active workers of this launch in a single multicast
+// (spanning opted-out cols 8..9 and excluding unused bottom-right tiles via NOC_BRCST_EXCLUDE) on static VC 5.
+static COLD void bcast_all_workers(u32 addr, u32 size, u32 niu, u32 sent, u32 val) {
+  u32 active = read32(read32(THIS_SLOT) + SLOT_ACTIVE);
+  if (active <= 1) { if (sent) write32(sent, val); return; }
+  WorkerRect r;
+  worker_rect(&r, active, niu, 5);
+  bcast_send(addr, size, niu, r.coord, r.ctrl, r.excl, sent, val);
+}
+
+// size == 0 with a sent flag: barrier release. Without a flag: a peer's credit, *addr += 1 on tile `rect_niu`'s low bits.
+// rect_niu & RECT_ALL: broadcast to all active workers of this launch on NIU (rect_niu >> 24) & 1.
+// Else a posted multicast on static VC 5 (local completion for one tile) of [addr, addr + size) to the same address on every
+// other tile of the rectangle: rect_niu = lo | (hi << 12) | (niu << 24). It returns before the data has left L1, except that up to
+// 16 aligned bytes are staged. Then, sent != 0: *sent = val here and, behind the data, on those tiles.
+static __attribute__((noinline)) void broadcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val) {
+  if (!size && !sent) { noc_atomic_inc((rect_niu >> 24) & 1, addr, rect_niu & 0xFFFu); return; }
+  if (rect_niu & RECT_ALL) { bcast_all_workers(addr, size, (rect_niu >> 24) & 1, sent, val); return; }
+  u32 niu = (rect_niu >> 24) & 1, lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
+  if (lo == hi) { if (sent) write32(sent, val); return; }
+  u32 coord = niu ? hi << 12 | lo : lo << 12 | hi;
+  u32 ctrl = CTRL_WRITE | STATIC_VC(5) | CTRL_BRCST_PACKET;
+  bcast_send(addr, size, niu, coord, ctrl, 0, sent, val);
+}
+
+// A stand-alone L1 producer can overwrite the source immediately after
+// returning. Streaming DRAM reads instead protect each slot with credits.
+void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
+  broadcast(addr, size, rect, sent, val);
+  if (size > 16 || (size && (addr & 15))) {
+    u32 niu = (rect >> 24) & 1;
+    noc_drain(niu, mcast_buf(niu));
+    wait_zero(OUTGOING(niu, 2));
   }
 }
 
@@ -120,7 +138,7 @@ __attribute__((noinline)) void q_retire(void) {
       continue;
     }
     Q->retired = ++r;
-    if (t->rect) fw_bcast(t->local, t->size, t->rect, t->addr, t->val);
+    if (t->rect) broadcast(t->local, t->size, t->rect, t->addr, t->val);
     else if (t->addr) { write32(t->addr, t->val); fence(); }
   }
 }
@@ -208,58 +226,6 @@ COLD void q_move(u32 niu, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
 COLD void drain(void) { while (Q->retired != Q->issued) q_retire(); fence(); }
 COLD void q_wait_slot(void) { while (Q->issued - Q->retired == QN) q_retire(); }
 
-static COLD void dma_slow(u32 lo, u32 hi, u32 local, u32 size, u32 post_addr, u32 post_val, u32 rect) {
-  u32 niu = Q->niu;
-  if (!size && Q->issued == Q->retired) {
-    if (post_addr) { write32(post_addr, post_val); fence(); }
-    return;
-  }
-  q_wait_slot();
-  q_move(niu, QTID + Q->issued % QN, lo, hi, size, local);
-  q_finish(post_addr, post_val, rect, local, size);
-}
-
-// 1D async DMA of `size` bytes between DRAM (or a tile's L1, or pinned host memory) at the u64 address in L1 at `buf_ptr`, plus
-// `off`, and L1 `local`: a read on BRISC, a write on NCRISC. Once it completes, *post_addr = post_val (post_addr 0: no post). A
-// transfer of 0 bytes with nothing queued posts at once.
-// BRISC, fw_share: rect_niu != 0. Once the read lands, multicast it to the rest of the rectangle followed by *sent = val, as
-// fw_bcast would: a leader keeps its whole ring in flight instead of waiting for each slot before sending it on.
-void fw_share(u32 buf_ptr, u32 off, u32 local, u32 size, u32 sent, u32 val, u32 rect_niu) {
-  u32 lo = read32(buf_ptr), hi = read32(buf_ptr + 4), n = Q->issued;
-  lo += off;
-  hi += lo < off;
-  if (__builtin_expect((int)hi >= 0 || size - 1 >= 128 * 4096 || ((local ^ lo) & Q->align), 0)) {
-    dma_slow(lo, hi, local, size, sent, val, rect_niu);
-    return;
-  }
-  if (__builtin_expect(n - Q->retired == QN, 0)) q_wait_slot();
-  if (size <= 16) readback((local + size - 1) & ~3u);  // MemoryOrdering.md: drain L1 store before NIU reads it
-  Transfer *t = &Q->e[n % QN];
-  if ((t->rect = rect_niu)) { t->local = local; t->size = size; }
-  u32 cmd = Q->cmd, remote = Q->remote, loc = Q->local, pushed = Q->count[0], limit = Q->count[8], banks = Q->banks;
-  u32 page = (lo >> 12) | (hi << 20), within = lo & 4095;
-  write32(cmd + 4 * PACKET_TAG, (QTID + n % QN) << 10);
-  for (;;) {
-    u32 k = MIN(size, 4096 - within), poff, bank;
-    dram_page(page, banks, &poff, &bank);
-    write32(remote, poff + within);
-    write32(remote + 8, DRAM_COORD(bank, page));
-    write32(loc, local);
-    write32(cmd + 4 * AT_LEN_BE, k);
-    own_push(cmd, &pushed, &limit);
-    if (!(size -= k)) break;
-    local += k;
-    page++;
-    within = 0;
-  }
-  Q->count[0] = pushed;
-  Q->count[8] = limit;
-  q_push(n, pushed, sent, val);
-}
-void fw_dma(u32 buf_ptr, u32 off, u32 local, u32 size, u32 post_addr, u32 post_val) {
-  fw_share(buf_ptr, off, local, size, post_addr, post_val, 0);
-}
-
 // NCRISC: write [src, src + size) to L1 `dst` of tile `coord`, then *flag = val there (flag 0: none), and once the tile has
 // both *post_addr = post_val here. The flag follows the data on the same NoC, initiator and static VC. src and dst agree mod 16.
 void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val, u32 post_addr, u32 post_val) {
@@ -291,17 +257,28 @@ void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val, u32 post_
   q_push(n, pushed, post_addr, post_val);
 }
 
-// addr == 0: drain all queued transfers.
-// bit 31 == 0: spin until *addr >= target while retiring queued transfers.
-// bit 31 == 1: spin until *(base + 16*p) >= target for all p in [0, npos_skip&0xFFFF) except p == (npos_skip>>16).
-static COLD void wait_multi(u32 base, u32 target, u32 n, u32 skip) {
-  for (u32 p = 0; p < n; p++)
-    while (p != skip && (int)(read32(base + (p << 4)) - target) < 0) { q_retire(); fence(); }
-  fence();
+// An acknowledged NoC increment of a local L1 word. The NIU performs all arithmetic.
+// Restore the posted +1 credit configuration after the request has entered the FIFO.
+void fw_atomic(u32 addr, u32 delta, u32 response) {
+  volatile u32 *c = CMD_BUF(1, ATOMIC_BUF);
+  u32 self = noc_coord(1);
+  c[TARG_LO] = addr; c[TARG_COORD] = self;
+  c[RET_LO] = response + (addr & 15); c[RET_MID] = 0; c[RET_COORD] = self;
+  c[CTRL] = 1 | STATIC_VC(1) | CTRL_RESP_MARKED;
+  c[AT_LEN_BE] = (1 << 12) | (31 << 2) | ((addr >> 2) & 3);
+  c[AT_DATA] = delta;
+  noc_issue(1, ATOMIC_BUF);
+  c[CTRL] = 1 | STATIC_VC(1);
+  c[AT_LEN_BE] = (1 << 12) | (31 << 2);
+  c[AT_DATA] = 1;
+  noc_drain(1, ATOMIC_BUF);
+  wait_zero(OUTSTANDING(1, 1));
 }
-void fw_wait(u32 addr, u32 target, u32 npos_skip) {
+
+// addr == 0: drain all queued transfers.
+// Otherwise spin until *addr >= target while retiring transfers.
+void fw_wait(u32 addr, u32 target) {
   if (!addr) { drain(); return; }
-  if (addr >> 31) { wait_multi(addr & 0x7FFFFFFFu, target, npos_skip & 0xFFFFu, npos_skip >> 16); return; }
   // counters only grow, so a stale (L0 cached) value can only be too small
   while (__builtin_expect((int)(read32(addr) - target) < 0, 0)) {
     q_poll();

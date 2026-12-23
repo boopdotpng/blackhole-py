@@ -199,29 +199,50 @@ NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p),
   }
 }
 
-// The first `workers` workers as multicast rectangles. CORE_ID is column-major: complete columns, split around the NoC gap, then any
-// partial column (one tile is a unicast). CP code, dispatch slots and go
-// words must stay ordered. Use VC4 for every CP multicast so a cache fill
-// overlapping the preceding kernel never competes with worker VC5 broadcasts.
-void worker_rects(Rects *r, u32 workers) {
-  u32 cols = workers / GRID_ROWS, rows = workers % GRID_ROWS, n = 0, x = noc_x(cols);
-  #pragma clang loop unroll(full)
-  for (u32 i = 0; i < 3; i++) r->ctrl[i] = CTRL_WRITE | CTRL_BRCST_PACKET | STATIC_VC(4);
-  if (cols) r->coord[n++] = ((2 * 64 + 1) << 12) | (11 * 64 + MIN(cols, 7));
-  if (cols > 7) r->coord[n++] = ((2 * 64 + 10) << 12) | (11 * 64 + noc_x(cols - 1));
-  if (rows == 1) { r->ctrl[n] = CTRL_WRITE | STATIC_VC(0); r->coord[n++] = 2 * 64 + x; }
-  else if (rows) r->coord[n++] = ((2 * 64 + x) << 12) | ((1 + rows) * 64 + x);
-  r->n = n;
+// Translate a virtual X or Y coordinate (0..31) to raw NoC coordinate using the NIU's own translation table.
+// Hardware does not translate NOC_BRCST_EXCLUDE, so we translate the exclude corner once here (works on harvested grids too).
+static u32 noc_raw_coord(u32 niu, u32 tab_off, u32 v) {
+  return (read32(NOC_REGS(niu) + tab_off + (v / 6) * 4) >> ((v % 6) * 5)) & 31;
 }
 
-void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers) {
+// Single multicast (or unicast for 1 worker) covering the first `workers` column-major workers.
+// Routers in cols 8..9 and harvested cols are opted out via ROUTER_CFG_1 and forward packets cleanly;
+// any partial trailing column uses NOC_BRCST_EXCLUDE to mask out the unused bottom-right tiles (e.g. CP and DMA).
+void worker_rect(WorkerRect *r, u32 workers, u32 niu, u32 vc) {
+  u32 cols = workers / GRID_ROWS, rows = workers % GRID_ROWS;
+  u32 lo = (2u << 6) | 1u;
+  if (!cols && rows <= 1) {
+    r->coord = lo;
+    r->ctrl = CTRL_WRITE | STATIC_VC(0);
+    r->excl = 0;
+    return;
+  }
+  u32 hi_x = noc_x(rows ? cols : cols - 1);
+  u32 hi_y = cols ? 11u : (1u + rows);
+  u32 hi = (hi_y << 6) | hi_x;
+  r->coord = niu ? (hi << 12) | lo : (lo << 12) | hi;
+  r->ctrl = CTRL_WRITE | CTRL_BRCST_PACKET | STATIC_VC(vc);
+  if (cols && rows) {
+    u32 rx = noc_raw_coord(niu, 0x118, hi_x), ry = noc_raw_coord(niu, 0x130, 2u + rows);
+    u32 dir = niu ? 0u : 3u;  // NoC0 excludes >= (rx, ry); NoC1 excludes <= (rx, ry)
+    r->excl = (rx << 8) | (ry << 14) | (dir << 20) | (1u << 22);
+  } else r->excl = 0;
+}
+
+void broadcast_rect(const WorkerRect *r, u32 addr, u32 local, u32 size) {
   volatile u32 *c = CMD_BUF(0, MCAST_BUF);
-  Rects r;
-  worker_rects(&r, workers);
   c[PACKET_TAG] = 2 << 10;
   c[TARG_LO] = local;
   c[RET_LO] = addr;
   c[AT_LEN_BE] = size;
-  #pragma clang loop unroll(disable)
-  for (u32 i = 0; i < r.n; i++) { c[RET_COORD] = r.coord[i]; c[CTRL] = r.ctrl[i]; noc_issue(0, MCAST_BUF); }
+  c[RET_COORD] = r->coord;
+  c[CTRL] = r->ctrl;
+  c[BRCST_EXCLUDE] = r->excl;
+  noc_issue(0, MCAST_BUF);
+}
+
+void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers) {
+  WorkerRect r;
+  worker_rect(&r, workers, 0, 4);
+  broadcast_rect(&r, addr, local, size);
 }

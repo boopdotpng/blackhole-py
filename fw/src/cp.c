@@ -9,12 +9,11 @@ static u32 seq, target, workers, pmc_lo, pmc_hi, pmc_active;
 // Until every column of every launch so far has reported (worker.c COL_DONE).
 static void drain(void) { while ((int)(read32(CP_WORK_DONE) - target) < 0) fence(); fence(); }
 
-typedef struct {
-  unsigned long long generation;
-  u32 used;
-} Arena;
-static Arena arenas[2];
-static u32 current, running, code_gen;
+// Cached worker code grows downward. Scratch and graph allocations can
+// invalidate either end of the current generation, even on a cache hit.
+static unsigned long long cache_gen;
+static u32 cursor, valid_lo, valid_hi, code_gen;
+static u32 run_lo, run_hi, run_scratch, run_ceil;
 
 // Cache complete images in CP L1. Use the reserved part of each image's 64-byte header for the hash chain
 // and FIFO eviction metadata. A miss reads directly into the cache, a hit never accesses the backing buffer.
@@ -22,7 +21,7 @@ typedef struct Program {
   u32 entry[5], ctrl, active, flags;
   u32 id_lo, id_hi, span;
   struct Program *next;
-  u32 bank, base;
+  u32 l1_end, base;
   unsigned long long generation;
 } Program;
 _Static_assert(sizeof(Program) <= PROG_HDR_BYTES, "program header overflow");
@@ -52,7 +51,8 @@ static Program *program(const u32 *p) {
 
   u32 span = (p[4] + 63) & ~63u;
   u32 pad = tail + span > L1_SIZE ? L1_SIZE - tail : 0;
-  while (used + span + pad > L1_SIZE - CP_CACHE) evict();
+  while (used && used + span + pad > L1_SIZE - CP_CACHE) evict();
+  if (!used) { head = tail = CP_CACHE; pad = 0; }
   if (pad) {
     ((Program *)tail)->span = 0;
     used += pad;
@@ -60,6 +60,7 @@ static Program *program(const u32 *p) {
   }
   Program *e = (Program *)tail;
   noc_read(p[2], p[3], 0, p[4], tail);
+  e->l1_end = e->span;  // incoming header word 10, before replacing words 8..10
   e->id_lo = p[5], e->id_hi = p[6], e->span = span;
   e->base = 0;
   e->next = *chain;
@@ -71,35 +72,54 @@ static Program *program(const u32 *p) {
   return e;
 }
 
-// Active is part of the hashed image, so a hit covers exactly the workers that received the code.
-// Append without disturbing the running image. Recycle only the other arena, invalidating its entries in O(1).
-static void load_code(Program *e, u32 active) {
-  if (arenas[current].used + e->span > PROG_SLOT_BYTES) {
-    current = running ^ 1;
-    if (arenas[current].used + e->span > PROG_SLOT_BYTES) {
-      arenas[current].generation++;
-      arenas[current].used = 0;
+// Find space in [lo, hi) without touching the currently executing image.
+// Test capacity before subtraction so disjoint bands cannot wrap around.
+static u32 fit(u32 lo, u32 hi, u32 span) {
+  if (hi >= MAX(lo, run_hi) + span) return hi - span;
+  hi = MIN(hi, run_lo);
+  return hi >= lo + span ? hi - span : 0;
+}
+
+static u32 place_code(Program *e, u32 active, u32 ceil) {
+  u32 scratch = e->l1_end, span = e->span;
+  valid_lo = MAX(valid_lo, scratch);
+  valid_hi = MIN(valid_hi, ceil);
+  // Active is part of the image hash. A hit covers exactly these workers.
+  if (e->base && e->generation == cache_gen && e->base >= valid_lo && e->base + span <= valid_hi)
+    return 0;
+
+  u32 lo = MAX(run_scratch, scratch), hi = MIN(run_ceil, ceil);
+  u32 base = cursor <= valid_hi ? fit(valid_lo, cursor, span) : 0;
+  if (!base) {
+    cache_gen++;
+    valid_lo = scratch;
+    valid_hi = ceil;
+    base = fit(lo, hi, span);
+    if (!base) {
+      drain();
+      write32(CP_CODE_DRAINS, read32(CP_CODE_DRAINS) + 1);
+      base = ceil - span;  // checked by the host for every launch and replay
     }
   }
-  Arena *a = &arenas[current];
-  e->bank = current;
-  e->generation = a->generation;
-  e->base = PROG_SLOT0 + current * PROG_SLOT_BYTES + a->used;
-  a->used += e->span;
+  e->base = cursor = base;
+  e->generation = cache_gen;
   for (u32 off = 0; off < e->span; off += NOC_MAX_BURST)
     broadcast_workers(e->base + off, (u32)e + off, MIN(NOC_MAX_BURST, e->span - off), active);
   write32(CP_CODE_GEN, ++code_gen);
+  return SLOT_NEW_CODE;
 }
 
 static void exec(const u32 *p) {
   Program *e = program(p);
   u32 parity = ++seq & 1, flags = e->flags & (PROG_DMA_ONLY | PROG_READ_PORTS);
   u32 active = e->active && e->active < workers ? e->active : workers;
-  if (!e->base || e->generation != arenas[e->bank].generation) {
-    load_code(e, active);
-    flags |= SLOT_NEW_CODE;
-  }
-  running = e->bank;
+  u32 ceil = p[1] ? p[7] : p[10];
+  if (!ceil) ceil = L1_SIZE;
+  flags |= place_code(e, active, ceil);
+  run_lo = e->base;
+  run_hi = run_lo + e->span;
+  run_scratch = e->l1_end;
+  run_ceil = ceil;
   // This stage and go word were last used two launches ago, so they have left L1: the launch after that one has completed.
   u32 base = e->base, args = p[1] ? (p[1] + 31) & ~31u : MIN(p[9], ARG_BYTES), stage = CP_SLOT_STAGE + parity * DISPATCH_SLOT_BYTES;
   if (p[1]) {
@@ -122,22 +142,18 @@ static void exec(const u32 *p) {
   u32 go = CP_GO_STAGE + parity * 16 + (STEP_EPOCH & 15);
   write32(go, 0x80000000u | seq << 1 | parity);
   readback(go);
-  broadcast_workers(DISPATCH_SLOT0 + parity * DISPATCH_SLOT_BYTES, stage, SLOT_ARGS + args, active);
-  // Arm the go: everything but the pushes is done while the launch before still runs. It follows the slot on the same static VC.
-  Rects r;
-  worker_rects(&r, active);
+  WorkerRect r;
+  worker_rect(&r, active, 0, 4);
+  broadcast_rect(&r, DISPATCH_SLOT0 + parity * DISPATCH_SLOT_BYTES, stage, SLOT_ARGS + args);
+  // Arm the go: RET_COORD, CTRL, BRCST_EXCLUDE and PACKET_TAG are already set on MCAST_BUF from the slot push above.
   volatile u32 *c = CMD_BUF(0, MCAST_BUF);
   c[TARG_LO] = go;
   c[RET_LO] = STEP_EPOCH;
   c[AT_LEN_BE] = 4;
-  c[RET_COORD] = r.coord[0];
-  c[CTRL] = r.ctrl[0];
-  noc_room(0, MCAST_BUF, 3);
+  noc_room(0, MCAST_BUF, 1);
   drain();
   c[CMD_CTRL] = 1;
-  #pragma clang loop unroll(disable)
-  for (u32 i = 1; i < r.n; i++) { c[RET_COORD] = r.coord[i]; c[CTRL] = r.ctrl[i]; c[CMD_CTRL] = 1; }
-  Q->limit[0][MCAST_BUF] = Q->pushed[0][MCAST_BUF] += r.n;  // pushed by hand: read CMD_BUF_AVAIL before the next one
+  Q->limit[0][MCAST_BUF] = ++Q->pushed[0][MCAST_BUF];  // pushed by hand: read CMD_BUF_AVAIL before the next one
   target += (active + GRID_ROWS - 1) / GRID_ROWS;
   write32(STEP_EPOCH, read32(go));  // for the host: the last launch sent
 }
@@ -168,7 +184,11 @@ NORETURN cp_main(void) {
   noc_init(0);
   u32 right = noc_coord(0) & 63;
   workers = (right - 2) * GRID_ROWS - 2;
-  seq = target = used = 0;
+  seq = target = used = code_gen = 0;
+  cache_gen = 0;
+  run_lo = run_hi = 0;
+  run_scratch = valid_lo = DATA_BASE;
+  run_ceil = valid_hi = cursor = L1_SIZE;
   head = tail = CP_CACHE;
   for (u32 i = 0; i < CP_BUCKET_COUNT; i++) write32((u32)bucket(i), 0);
   pmc_lo = pmc_hi = pmc_active = 0;
@@ -176,6 +196,8 @@ NORETURN cp_main(void) {
   write32(CP_PMC_RELEASE, 1);
   write32(CP_PMC_ABI, (1u << 16) | PMC_BYTES);
   write32(CP_INLINE_ARGS, INLINE_BYTES);
+  write32(CP_DATA_BASE, DATA_BASE);
+  write32(CP_CODE_DRAINS, 0);
   write32(CP_CODE_GEN, 0);
   write32(CP_PROG_COUNT, 0);
   write32(CP_WORK_DONE, 0);

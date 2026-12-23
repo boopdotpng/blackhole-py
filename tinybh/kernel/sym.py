@@ -1,25 +1,12 @@
-"""Symbolic integer & boolean index expressions with eager affine/divmod folding and interval bounds.
-
-Replaces tinygrad's UOp + symbolic.py + divandmod.py + _min_max for Blackhole kernel index math,
-loop bounds, stride extraction, and when() predicates — with zero UOp or PatternMatcher overhead."""
+"""Integer and boolean expressions for RV32 control flow and addresses."""
 from __future__ import annotations
-import functools, math
 from dataclasses import dataclass
 from typing import Any, Iterator
-from tinybh.helpers import cdiv, cmod, floordiv, floormod
-
-_SYM_OPS = {"+": "+", "-": "-", "*": "*", "//": "//", "%": "%", "cdiv": "cdiv", "cmod": "cmod",
-            "&": "&", "|": "|", "^": "^", "<<": "<<", ">>": ">>", "<": "<", "==": "==", "!=": "!=",
-            "min": "min", "max": "max"}
 
 def sym(x:int|bool|Sym) -> Sym:
   if isinstance(x, Sym): return x
-  if isinstance(x, bool): return Const(x)
   if isinstance(x, int): return Const(x)
   raise TypeError(f"expected int, bool, or Sym, got {type(x).__name__}")
-
-def _as_int(x:int|bool|Sym) -> int|None:
-  return int(x.val) if isinstance(x, Const) else int(x) if isinstance(x, (int, bool)) else None
 
 class Sym:
   """Base class for immutable integer/boolean symbolic expressions."""
@@ -56,8 +43,6 @@ class Sym:
   def __rfloordiv__(self, o) -> Sym: return _divmod("//", sym(o), self)
   def __mod__(self, o) -> Sym: return _divmod("%", self, sym(o))
   def __rmod__(self, o) -> Sym: return _divmod("%", sym(o), self)
-  def cdiv(self, o) -> Sym: return _bin("cdiv", self, sym(o))
-  def cmod(self, o) -> Sym: return _bin("cmod", self, sym(o))
   def __and__(self, o) -> Sym: return _bin("&", self, sym(o))
   def __rand__(self, o) -> Sym: return _bin("&", sym(o), self)
   def __or__(self, o) -> Sym: return _bin("|", self, sym(o))
@@ -68,7 +53,10 @@ class Sym:
   def __rlshift__(self, o) -> Sym: return _bin("<<", sym(o), self)
   def __rshift__(self, o) -> Sym: return _bin(">>", self, sym(o))
   def __rrshift__(self, o) -> Sym: return _bin(">>", sym(o), self)
-  def __invert__(self) -> Sym: return _bin("==", self, Const(False)) if self.is_bool else _bin("^", self, Const(-1))
+  def __invert__(self) -> Sym:
+    if isinstance(self, Bin) and self.op == "==": return _cmp("!=", self.a, self.b)
+    if isinstance(self, Bin) and self.op == "!=": return _cmp("==", self.a, self.b)
+    return _bin("==", self, Const(False)) if self.is_bool else _bin("^", self, Const(-1))
 
   # Comparisons & conditionals (return Sym, never Python bool; use `is` for object identity)
   def __lt__(self, o) -> Sym: return _cmp("<", self, sym(o))
@@ -79,11 +67,16 @@ class Sym:
   def ne(self, o) -> Sym: return _cmp("!=", self, sym(o))
   def min(self, o) -> Sym: return _bin("min", self, sym(o))
   def max(self, o) -> Sym: return _bin("max", self, sym(o))
-  def where(self, t, f) -> Sym: return _where(self, sym(t), sym(f))
+  def clamp(self, lo:int, hi:int) -> Sym:
+    if lo > hi: raise ValueError("invalid clamp interval")
+    return self.max(lo).min(hi)
+  def where(self, t, f):
+    if not self.is_bool: raise TypeError("where requires a symbolic predicate")
+    if hasattr(t, "_as_lane") or hasattr(f, "_as_lane") or isinstance(t, float) or isinstance(f, float):
+      from tinybh.kernel.ir import LConst
+      return LConst(0.0)._wrap(self).where(t, f)
+    return _where(self, sym(t), sym(f))
 
-  def affine(self) -> tuple[int, dict[Var, int]]|None:
-    """Return (const, {var: stride}) if this expression is an exact affine combination of Vars, else None."""
-    return None
   def vars(self) -> frozenset[Var]: raise NotImplementedError
   def substitute(self, env:dict[Var, Sym|int]) -> Sym: raise NotImplementedError
   def eval(self, env:dict[str|Var, int]) -> int|bool: raise NotImplementedError
@@ -99,7 +92,6 @@ class Const(Sym):
   def bounds(self) -> tuple[int, int]:
     v = int(self.val)
     return (v, v)
-  def affine(self) -> tuple[int, dict[Var, int]]: return (int(self.val), {})
   def vars(self) -> frozenset[Var]: return frozenset()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym: return self
   def eval(self, env:dict[str|Var, int]) -> int|bool: return self.val
@@ -118,7 +110,6 @@ class Var(Sym):
   def is_bool(self) -> bool: return False
   @property
   def bounds(self) -> tuple[int, int]: return (self.lo, self.hi)
-  def affine(self) -> tuple[int, dict[Var, int]]: return (0, {self: 1})
   def vars(self) -> frozenset[Var]: return frozenset((self,))
   def substitute(self, env:dict[Var, Sym|int]) -> Sym: return sym(env[self]) if self in env else self
   def eval(self, env:dict[str|Var, int]) -> int:
@@ -138,25 +129,6 @@ class Bin(Sym):
     return self.op in ("<", "==", "!=") or (self.op in ("&", "|", "^") and self.a.is_bool and self.b.is_bool)
   @property
   def bounds(self) -> tuple[int, int]: return self._bounds
-  def affine(self) -> tuple[int, dict[Var, int]]|None:
-    if self.op in ("+", "-"):
-      aa, ba = self.a.affine(), self.b.affine()
-      if aa is None or ba is None: return None
-      s = 1 if self.op == "+" else -1
-      d = dict(aa[1])
-      for k, v in ba[1].items():
-        nv = d.get(k, 0) + s * v
-        if nv: d[k] = nv
-        else: d.pop(k, None)
-      return (aa[0] + s * ba[0], d)
-    if self.op == "*":
-      if isinstance(self.b, Const) and (aa := self.a.affine()) is not None:
-        c = int(self.b.val)
-        return (aa[0] * c, {k: v * c for k, v in aa[1].items()} if c else {})
-      if isinstance(self.a, Const) and (ba := self.b.affine()) is not None:
-        c = int(self.a.val)
-        return (ba[0] * c, {k: v * c for k, v in ba[1].items()} if c else {})
-    return None
   def vars(self) -> frozenset[Var]: return self.a.vars() | self.b.vars()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym:
     na, nb = self.a.substitute(env), self.b.substitute(env)
@@ -170,8 +142,8 @@ class Bin(Sym):
   def eval(self, env:dict[str|Var, int]) -> int|bool:
     return _eval_bin(self.op, self.a.eval(env), self.b.eval(env), self.is_bool)
   def render(self) -> str:
-    if self.op in ("min", "max", "cdiv", "cmod"): return f"{self.op}({self.a.render()}, {self.b.render()})"
-    if self.op == "==" and self.b.is_bool and self.b.val is False and self.a.is_bool: return f"!({self.a.render()})"
+    if self.op in ("min", "max"): return f"{self.op}({self.a.render()}, {self.b.render()})"
+    if self.op == "==" and isinstance(self.b, Const) and self.b.is_bool and self.b.val is False and self.a.is_bool: return f"!({self.a.render()})"
     return f"({self.a.render()} {self.op} {self.b.render()})"
 
 @dataclass(frozen=True, slots=True)
@@ -198,10 +170,8 @@ def _eval_bin(op:str, a:int|bool, b:int|bool, is_bool:bool=False) -> int|bool:
     case "+": return int(a) + int(b)
     case "-": return int(a) - int(b)
     case "*": return int(a) * int(b)
-    case "//": return floordiv(int(a), int(b))
-    case "%": return floormod(int(a), int(b))
-    case "cdiv": return cdiv(int(a), int(b))
-    case "cmod": return cmod(int(a), int(b))
+    case "//": return int(a) // int(b)
+    case "%": return int(a) % int(b)
     case "&": return bool(a and b) if is_bool else int(a) & int(b)
     case "|": return bool(a or b) if is_bool else int(a) | int(b)
     case "^": return bool(a) != bool(b) if is_bool else int(a) ^ int(b)
@@ -226,22 +196,12 @@ def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
     case "//":
       if a0 > a1: return (0, 0)
       if b0 * b1 > 0:
-        qs = (floordiv(a0, b0), floordiv(a0, b1), floordiv(a1, b0), floordiv(a1, b1))
+        qs = (a0//b0, a0//b1, a1//b0, a1//b1)
         return (min(qs), max(qs))
     case "%":
       if a0 > a1: return (0, 0)
       if b0 == b1 > 0: return (a0 % b0, a1 % b0) if a0 // b0 == a1 // b0 else (0, b0 - 1)
       if b0 > 0: return (0, b1 - 1)
-    case "cdiv":
-      if b0 * b1 > 0:
-        qs = (cdiv(a0, b0), cdiv(a0, b1), cdiv(a1, b0), cdiv(a1, b1))
-        return (min(qs), max(qs))
-    case "cmod":
-      if b0 == b1 > 0:
-        lo = 0 if a0 > 0 else a0 if 0 >= a0 > -b0 else -(b0 - 1)
-        hi = 0 if a1 < 0 else a1 if 0 <= a1 < b0 else b0 - 1
-        return (lo, hi)
-      if b0 > 0: return (0, b1 - 1) if a0 >= 0 else (-(b1 - 1), b1 - 1)
     case "<<" if b0 == b1 >= 0: return (a0 << b0, a1 << b0)
     case ">>" if b0 == b1 >= 0: return (a0 >> b0, a1 >> b0)
     case "&":
@@ -324,10 +284,10 @@ def affine_mul(a:Sym, b:Sym|int) -> Sym:
   return Const(lo) if lo == hi else Bin("*", a, b, (lo, hi))
 
 def _divmod(op:str, a:Sym, b:Sym) -> Sym:
+  if b.vmin <= 0 <= b.vmax: raise ZeroDivisionError(f"cannot rule out {op} by zero in {a.render()}")
   if isinstance(b, Const):
     d = int(b.val)
-    if d == 0: raise ZeroDivisionError(f"{op} by zero in {a.render()}")
-    if isinstance(a, Const): return Const(floordiv(int(a.val), d) if op == "//" else floormod(int(a.val), d))
+    if isinstance(a, Const): return Const(int(a.val)//d if op == "//" else int(a.val)%d)
     if d == 1: return a if op == "//" else Const(0)
     if d == -1 and op == "//": return -a
     if d > 0:
@@ -368,30 +328,32 @@ def _cmp(op:str, a:Sym, b:Sym) -> Sym:
   if isinstance(a, Const) and isinstance(b, Const): return Const(bool(_eval_bin(op, a.val, b.val, True)))
   if op == "==" and a == b: return Const(True)
   if op in ("<", "!=") and a == b: return Const(False)
-  if op == "==" and a.is_bool and b.is_bool and b.val is True: return a
-  if op == "!=" and a.is_bool and b.is_bool and b.val is False: return a
-  if op == "!=" and a.is_bool and b.is_bool and b.val is True: return ~a
-  if op == "==" and b.is_bool and b.val is False and isinstance(a, Bin) and a.op == "==" and a.b.is_bool and a.b.val is False and a.a.is_bool:
+  if op == "==" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is True: return a
+  if op == "!=" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is False: return a
+  if op == "!=" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is True: return ~a
+  if op == "==" and isinstance(b, Const) and b.is_bool and b.val is False and isinstance(a, Bin) and a.op == "==" and isinstance(a.b, Const) and a.b.val is False and a.a.is_bool:
     return a.a  # !!x -> x
   lo, hi = _bin_bounds(op, a, b)
   if lo == hi: return Const(bool(lo))
   return Bin(op, a, b, (lo, hi))
 
 def _bin(op:str, a:Sym, b:Sym) -> Sym:
+  if op in ("<<",">>"):
+    if not 0 <= b.vmin <= b.vmax < 32: raise ValueError("RV32 shifts require a count in 0..31")
+    if b == Const(0): return a
   is_bool = op in ("<", "==", "!=") or (op in ("&", "|", "^") and a.is_bool and b.is_bool)
   if isinstance(a, Const) and isinstance(b, Const): return Const(_eval_bin(op, a.val, b.val, is_bool))
   if op in ("&", "|", "min", "max") and a == b: return a
   if op == "^" and a == b: return Const(False if is_bool else 0)
   if op == "&":
     if (isinstance(b, Const) and int(b.val) == 0) or (isinstance(a, Const) and int(a.val) == 0): return Const(False if is_bool else 0)
-    if b.is_bool and isinstance(b, Const) and b.val is True: return a
-    if a.is_bool and isinstance(a, Const) and a.val is True: return b
+    if isinstance(b, Const) and (int(b.val) == -1 or 0 <= a.vmin <= a.vmax <= b.val and b.val & (b.val + 1) == 0): return a
+    if is_bool and isinstance(a, Const) and a.val: return b
   if op == "|":
-    if b.is_bool and isinstance(b, Const) and b.val is True: return Const(True)
-    if a.is_bool and isinstance(a, Const) and a.val is True: return Const(True)
+    if is_bool and (isinstance(a, Const) and a.val or isinstance(b, Const) and b.val): return Const(True)
     if (isinstance(b, Const) and int(b.val) == 0): return a
     if (isinstance(a, Const) and int(a.val) == 0): return b
-  if op in ("<<", ">>") and b == Const(0): return a
+
   if op == "min":
     if a.vmax <= b.vmin: return a
     if b.vmax <= a.vmin: return b
@@ -404,6 +366,8 @@ def _bin(op:str, a:Sym, b:Sym) -> Sym:
 
 def _where(c:Sym, t:Sym, f:Sym) -> Sym:
   if isinstance(c, Const): return t if c.val else f
+  if isinstance(t, Where) and t.cond == c: t = t.t
+  if isinstance(f, Where) and f.cond == c: f = f.f
   if t == f: return t
   if t.is_bool and isinstance(t, Const) and t.val is True and f.is_bool and isinstance(f, Const) and f.val is False: return c
   if t.is_bool and isinstance(t, Const) and t.val is False and f.is_bool and isinstance(f, Const) and f.val is True: return ~c
@@ -418,3 +382,39 @@ def sided(cond:Sym) -> tuple[Sym, bool]:
   while isinstance(cond, Bin) and cond.op in ("==", "!=") and cond.a.is_bool and isinstance(cond.b, Const):
     cond, side = cond.a, side is (bool(cond.b.val) is (cond.op == "=="))
   return cond, side
+
+_CORE_VARS = frozenset(("core_id", "core_x", "core_y"))
+
+def is_core_only(s:Sym) -> bool:
+  """True iff `s` depends solely on static core coordinates (core_id, core_x, core_y)."""
+  return all(v.kind == "special" and v.name in _CORE_VARS for v in s.vars())
+
+def eval_core_mask(cond:Sym, cores:int, grid_rows:int=10) -> int|None:
+  """Exact bitmask of cores in 0..cores-1 satisfying `cond`, or None if `cond` depends on non-core vars."""
+  if not is_core_only(cond): return None
+  mask = 0
+  for cid in range(cores):
+    cx, cy = divmod(cid, grid_rows)
+    if cond.eval({"core_id": cid, "core_x": cx, "core_y": cy}): mask |= 1 << cid
+  return mask
+
+def core_mask_upper(cond:Sym, cores:int, grid_rows:int=10) -> int:
+  """Upper-bound bitmask of cores that can satisfy `cond` (exact for core-only, intersects `&` core conjuncts)."""
+  if (m := eval_core_mask(cond, cores, grid_rows)) is not None: return m
+  if isinstance(cond, Bin) and cond.op == "&":
+    return core_mask_upper(cond.a, cores, grid_rows) & core_mask_upper(cond.b, cores, grid_rows)
+  return (1 << cores) - 1
+
+def fmt_core_mask(mask:int, cores:int, grid_rows:int=10) -> str:
+  all_m = (1 << cores) - 1
+  if (mask & all_m) == all_m: return f"all {cores}c"
+  ids = [i for i in range(cores) if (mask >> i) & 1]
+  if not ids: return "0c"
+  if len(ids) == 1: cx, cy = divmod(ids[0], grid_rows); return f"core({cx},{cy})"
+  cxs = {i // grid_rows for i in ids}
+  cys = {i % grid_rows for i in ids}
+  if len(cxs) == 1 and len(ids) == sum(1 for i in range(cores) if i // grid_rows == next(iter(cxs))):
+    return f"cx=={next(iter(cxs))} ({len(ids)}c)"
+  if len(cys) == 1 and len(ids) == sum(1 for i in range(cores) if i % grid_rows == next(iter(cys))):
+    return f"cy=={next(iter(cys))} ({len(ids)}c)"
+  return f"{len(ids)}/{cores}c"

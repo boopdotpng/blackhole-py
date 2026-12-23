@@ -1,8 +1,0 @@
-tinybh
-======
-
-Portions of `tinybh` (specifically the UOp graph IR, PatternMatcher, symbolic
-simplification, UIR parser/printer, linearizer, linear-scan register allocator,
-HCQ2 command-queue runtime, TinyJit, multi-device lowering, and VIZ profiler UI)
-are derived from tinygrad (https://github.com/tinygrad/tinygrad), licensed under
-the MIT License.

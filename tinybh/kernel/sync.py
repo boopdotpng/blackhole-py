@@ -1,40 +1,25 @@
-"""Zero-UOp inter-RISC sync edges, Dst write-port arbitration, semaphore grouping, and 5-RISC static deadlock verifier."""
+"""Zero-UOp inter-RISC sync edges, Dst write-port arbitration, and 5-RISC static deadlock verifier."""
 from __future__ import annotations
-import itertools
+from collections import defaultdict
+from heapq import heappop, heappush
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
-from tinybh.dtype import dtypes
 from tinybh.helpers import prod
-from tinybh.kernel.ir import (BRISC, DstBcast, Elw, Loop, MATH, Mvmul, NCRISC, Node, PACK, RawTensix, Stmt, UNPACK,
-                              UnpackToDst, When, ZeroDst, iter_stmts)
-from tinybh.kernel.place import CompileError, PlacedBuf, around, check, interleaved, may_skip, max_trips, node_trips, stmt_bufs
-from tinybh.kernel.sym import Sym, sided
+from tinybh.kernel.ir import Loop, Node, SfpMacro, Sfpu, Stmt, When, ZeroDst, effect, iter_stmts
+from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, interleaved, may_skip,
+                                 node_trips, stmt_bufs, touched, write_ports)
+from tinybh.kernel.sym import Const, core_mask_upper, is_core_only
 from tinybh.kernel.view import Buf
 
 RISC_NAMES = ("TRISC0 unpack", "TRISC1 math", "TRISC2 pack", "BRISC", "NCRISC")
 
-def _unpack_uses_math(s:UnpackToDst) -> bool:
-  return s.dst.dtype is dtypes.float32 and s.src.dtype is not dtypes.float32
-
 def stmt_riscs(s:Stmt) -> tuple[int, ...]:
   """RISCs that execute for statement `s`."""
-  if isinstance(s, (Mvmul, Elw, DstBcast)): return (UNPACK, MATH)
-  if isinstance(s, UnpackToDst) and _unpack_uses_math(s): return (UNPACK, MATH)
-  return (s.risc,)
+  return effect(s).riscs
 
 def stmt_buf_riscs(s:Stmt, b:Buf) -> list[int]:
   """RISCs that touch buffer `b` inside statement `s`, in execution order."""
-  if isinstance(s, (Mvmul, Elw)):
-    out = []
-    if b.l1 and any(v.buf is b for v in (s.a, s.b)): out.append(UNPACK)
-    if b.dst and (b in s.reads or b in s.writes): out.append(MATH)
-    return out
-  if isinstance(s, UnpackToDst) and _unpack_uses_math(s):
-    out = []
-    if b is s.src.buf: out.append(UNPACK)
-    if b is s.dst.buf: out.append(MATH)
-    return out
   return [s.risc] if b in stmt_bufs(s) else []
 
 @dataclass(frozen=True, eq=False)
@@ -100,7 +85,7 @@ def compute_edges(root:Loop, bufs:dict[Buf, PlacedBuf]) -> list[Edge]:
   for j, y in enumerate(bs):
     for x in reversed(bs[:j]):
       if not x.overlaps(y): continue
-      transitive = any(a is x and any(c is z and d is y for c, d in seen) for a, z in seen)
+      transitive = not x.l1 and any(a is x and any(c is z and d is y for c, d in seen) for a, z in seen)
       path = around(root, x.buf, y.buf)
       if interleaved(root, x.buf, y.buf):
         if transitive: continue
@@ -140,175 +125,235 @@ def compute_edges(root:Loop, bufs:dict[Buf, PlacedBuf]) -> list[Edge]:
 def implied(e:Edge, o:Edge) -> bool:
   return (o.p, o.c) == (e.p, e.c) and o.path[-1] is e.path[-1] and o.at_p >= e.at_p and (o.lag < e.lag or o.lag == e.lag and o.at_c <= e.at_c)
 
-def write_port_edges(root:Loop, es:list[Edge]) -> list[Edge]:
-  """Arbitrate Dst's shared write port between UNPACK->Dst and FPU/MATH writes."""
+def ordered(e, edges):
+  """Prove a handoff through other edges in the same structured scope."""
+  scope = [o for o in edges if o.path == e.path and o is not e]
+  if any(implied(e,o) for o in scope): return True
+  if e.lag: return False
+  earliest = {e.p:e.at_p}
+  for o in sorted(scope, key=lambda x:x.at_p):
+    if not o.lag and o.p < 3 and o.c < 3 and earliest.get(o.p,e.at_c) <= o.at_p < o.at_c <= e.at_c:
+      earliest[o.c] = min(earliest.get(o.c,e.at_c),o.at_c)
+  return e.c in earliest
+
+def reduce_edges(es):
+  # DMA counters also encode which staging slot can be filled. Only
+  # remove redundant Tensix handoffs, retaining the ring protocol.
+  keep = es.copy()
+  for e in es:
+    # A scalar L1 load runs on RV32 ahead of its queued Tensix words.
+    # It must retain its own RV32 wait, even if a SEMWAIT orders the math.
+    if e.p < 3 and e.c < 3 and (e.ring is None or not e.ring.l1) and ordered(e,keep): keep.remove(e)
+  return keep
+
+def _resource_edges(root, es, name, users) -> list[Edge]:
+  """Order successive clients at their common scope, including loop backedges."""
   ret: list[Edge] = []
-  def user(s:Stmt) -> int|None:
-    if isinstance(s, (Mvmul, Elw, ZeroDst, DstBcast)): return MATH
-    if isinstance(s, UnpackToDst): return MATH if _unpack_uses_math(s) else UNPACK
-    return None
   def go(l:Loop|When, path:tuple[Loop|When, ...]) -> tuple[int, int]|None:
     uses: list[Use] = []
     for i, x in enumerate(l.body):
-      u = go(x, (*path, x)) if isinstance(x, (Loop, When)) else None if (r := user(x)) is None else (r, r)
+      u = go(x, (*path, x)) if isinstance(x, (Loop, When)) else (x.risc, x.risc) if x in users else None
       if u is not None: uses.append(Use(((u[0], i),), ((u[1], i),), through=u[0] != u[1] and may_skip(x)))
     for p, c, at_p, at_c, nxt in pass_on(uses, node_trips(l) > 1):
-      e = Edge("Dst write port", p, c, at_p, at_c, path, int(nxt), True)
-      if not any(implied(e, o) for o in (*es, *ret)): ret.append(e)
+      e = Edge(name, p, c, at_p, at_c, path, int(nxt), True)
+      if not ordered(e, (*es, *ret)): ret.append(e)
     return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else None
   go(root, (root,))
   return ret
 
-def assign_semaphores(root:Loop, es:list[Edge]) -> list[list[Edge]]:
-  """Coalesce semaphore edges to <=8 hardware semaphores without merging unequal-count lag>0 loops."""
-  if len(es) <= 8: return [[e] for e in es]
-  for e in list(es):
-    if any(implied(e, o) for o in es if o is not e): es.remove(e)
-  def at(e:Edge, post:bool) -> tuple[float, ...]:
-    return (*(p.body.index(l) for p, l in zip(e.path, e.path[1:])), e.at_p + .5 if post else e.at_c - .5)
-  def events(r:int, l:Loop|When) -> list[tuple[Edge, bool]]:
-    once = [ev for i, x in enumerate(l.body) for ev in (
-      *((e, False) for e in es if e.c == r and e.path[-1] is l and e.at_c == i),
-      *(events(r, x) if isinstance(x, (Loop, When)) else ()),
-      *((e, True) for e in es if e.p == r and e.path[-1] is l and e.at_p == i))]
-    return once * min(node_trips(l), 3)
-  held: dict[Edge, list[int]] = {}
-  for p, c in {(e.p, e.c) for e in es}:
-    ahead, behind, x = events(p, root), events(c, root), 0
-    posted, waited, held_ = dict.fromkeys(es, 0), dict.fromkeys(es, 0), {e: [0] for e in es if (e.p, e.c) == (p, c)}
-    for y in range(len(behind) + 1):
-      while x < len(ahead) and (ahead[x][1] or ahead[x][0].p != c or waited[ahead[x][0]] - ahead[x][0].lag < posted[ahead[x][0]]):
-        if (e := ahead[x][0]) in held_ and ahead[x][1]: held_[e][-1] += 1
-        elif not ahead[x][1]: waited[e] += 1
-        x += 1
-      if y == len(behind): break
-      e, post = behind[y]
-      for v in held_.values(): v.append(v[-1])
-      if post: posted[e] += 1
-      elif e in held_: held_[e][-1] -= 1
-    held.update(held_)
+def _sfpu_users(root):
+  return {s for s in iter_stmts(root.body) if isinstance(s, (Sfpu,SfpMacro))}
+
+def write_port_edges(root:Loop, es:list[Edge], bufs=None) -> list[Edge]:
+  port = defaultdict(set)
+  for s in iter_stmts(root.body):
+    for v in s.write_views:
+      if not v.buf.dst: continue
+      mask = ALL_PORTS if bufs is None or isinstance(s,ZeroDst) else write_ports(touched(bufs[v.buf],v,effect(s).rows))
+      for i in range(mask.bit_length()):
+        if mask >> i & 1: port[i].add(s)
+  ret = []
+  for users in dict.fromkeys(map(frozenset,port.values())):
+    if len({s.risc for s in users}) > 1: ret.extend(_resource_edges(root, es + ret, "Dst write port", users))
+  return ret + _resource_edges(root, es + ret, "shared SFPU", _sfpu_users(root))
+
+def semaphore_limits(es:list[Edge]) -> dict[Edge, int]:
+  """Prove a bound on posts minus waits in *every prefix*, including loop wrap.
+
+  Each arc a -> b of weight w means count(b) <= count(a) + w. Events on
+  one RISC happen in order, with one extra credit to enter the next visit.
+  A handoff adds the same inequality with its lag. A return path from wait
+  to post bounds the unconsumed messages. No path? Use the full trip bound.
+  """
+  scopes = defaultdict(list)
+  # FW_STREAM may complete independent DMA descriptors out of issue
+  # order. Only serial TRISC events establish a credit bound here.
+  for e in es:
+    if e.p < 3 and e.c < 3: scopes[e.path].append(e)
+  limits = {}
+  for path, edges in scopes.items():
+    if not any(e.sem for e in edges): continue
+    trips = prod(node_trips(x) for x in path)
+    arcs, events, points = defaultdict(list), defaultdict(list), {}
+    for j,e in enumerate(edges):
+      # At an instruction, all waits precede posts. Semaphore posts precede
+      # counter stores, including stores coalesced at the same instruction.
+      w, p = (e.c, e.at_c, 0, j), (e.p, e.at_p, 1 if e.sem else 2, j)
+      events[e.p].append(p)
+      events[e.c].append(w)
+      arcs[p].append((w, e.lag))
+      points[e] = w,p
+    for seq in events.values():
+      seq.sort()
+      for a,b in zip(seq, seq[1:]): arcs[a].append((b,0))
+      arcs[seq[-1]].append((seq[0],1))
+    def distance(a, b):
+      todo, seen = [(0,a)], set()
+      while todo:
+        n,x = heappop(todo)
+        if x == b: return n
+        if x in seen: continue
+        seen.add(x)
+        for y,w in arcs[x]: heappush(todo, (n+w,y))
+      return trips
+    for e,(w,p) in points.items():
+      if not e.sem: continue
+      # SEMINIT runs on the consumer. Before the first credited post there
+      # must be a causal path from that RISC or a late init could erase it.
+      init = not e.lag or not distance(events[e.c][0], p)
+      limits[e] = e.lag + min(trips, distance(w,p)) if init else 16
+  return limits
+
+def assign_semaphores(root:Loop, es:list[Edge], limits=None) -> list[list[Edge]]:
+  """A FIFO can multiplex edges with the same iteration domain, order and lag."""
+  if limits is None: limits = semaphore_limits(es)
   groups: list[list[Edge]] = []
-  for e in sorted(es, key=lambda e: (at(e, True), at(e, False))):
+  for e in sorted(es, key=lambda e:(e.at_p, e.at_c)):
     for g in groups:
-      if (g[0].p, g[0].c, g[0].lag) == (e.p, e.c, e.lag) and g[0].path[-1] is e.path[-1] and \
-         all(at(o, False) <= at(e, False) for o in g) and max(map(sum, zip(*(held[o] for o in (*g, e))))) + e.lag * (len(g) + 1) <= 15:
-        g.append(e); break
+      prev = g[-1]
+      if ((prev.p,prev.c,prev.path,prev.lag) == (e.p,e.c,e.path,e.lag) and prev.at_c <= e.at_c
+          and sum(limits[x] for x in g) + limits[e] <= 15):
+        g.append(e)
+        break
     else: groups.append([e])
-  if len(groups) <= 8: return groups
-  merged: list[tuple[list[Edge], int]] = []
-  for g in groups:
-    k = len(g)
-    for m, mk in merged:
-      if (m[0].p, m[0].c, m[0].lag) != (g[0].p, g[0].c, g[0].lag): continue
-      if g[0].lag > 0 and mk != k: continue
-      if any(a.path[-1] in b.path or b.path[-1] in a.path for a in m for b in g): continue
-      if not all(at(a, True) <= at(b, True) and at(a, False) <= at(b, False) for a in m for b in g): continue
-      if max(map(sum, zip(*(held[o] for o in (*m, *g))))) + g[0].lag * mk <= 15:
-        m.extend(g); break
-    else: merged.append((list(g), k))
-  return [m for m, _ in merged]
+  return groups
+
+@dataclass(frozen=True)
+class Channel:
+  """A balanced, ordered producer/consumer stream, before physical coloring."""
+  edges: tuple[Edge, ...]
+  mask: int
+  guard: Any
+  peak: int
+  @property
+  def init(self): return sum(e.lag for e in self.edges)
+  @property
+  def traffic(self): return len(self.edges)*prod(node_trips(l) for l in self.edges[0].path)
+
+def _channel(edges, cores, limits):
+  guard = Const(True)
+  for l in edges[0].path:
+    if isinstance(l, When) and is_core_only(l.cond): guard &= l.cond
+  return Channel(tuple(edges), core_mask_upper(guard, cores), guard, sum(limits[e] for e in edges))
+
+def _position(e, post):
+  # Waits precede the entire child, posts follow it, even when the child skips.
+  return (*(3*a.body.index(b)+1 for a,b in zip(e.path,e.path[1:])), 3*(e.at_p if post else e.at_c)+2*post)
+
+def _compatible(a, b):
+  if not a.mask & b.mask: return True
+  x,y = a.edges[0],b.edges[0]
+  if (x.p,x.c,a.init) != (y.p,y.c,b.init) or x.path == y.path: return False
+  # Projecting the same FIFO order onto either channel cannot increase
+  # the consumer's lead. Credited phases must also be serial in the
+  # sequential schedule, so one initial credit suffices across the boundary.
+  if a.init:
+    def interval(g):
+      pts = [_position(e,p) for e in g.edges for p in (True,False)]
+      return min(pts),max(pts)
+    (lo,hi),(l,r) = interval(a),interval(b)
+    return hi < l or r < lo
+  return all((_position(e,True) < _position(f,True)) == (_position(e,False) < _position(f,False))
+             for e in a.edges for f in b.edges)
+
+def _fits(slot, g):
+  return (all(_compatible(g, h) for h in slot)
+          and g.peak + sum(h.peak-h.init for h in slot if h.mask & g.mask) <= 15)
+
+def _initializers(slots):
+  result = {}
+  for i,slot in enumerate(slots):
+    guards = {}
+    for g in sorted(slot, key=lambda g:g.mask):
+      key = g.edges[0].c, g.init
+      guards[key] = guards.get(key, Const(False)) | g.guard
+    for (t,n), guard in guards.items():
+      if n: result[i,t,n] = Const(True) if len(guards) == 1 else guard
+  return result
+
+def color_semaphores(root, es, cores):
+  limits = semaphore_limits(es)
+  groups = assign_semaphores(root, [e for e in es if e.sem and limits[e] <= 15], limits)
+  channels = [_channel(g,cores,limits) for g in groups]
+  slots = [[] for _ in range(8)]
+  for g in sorted(channels, key=lambda g:-g.traffic):
+    for slot in slots:
+      if _fits(slot, g):
+        slot.append(g)
+        break
+  sem = {e:i for i,slot in enumerate(slots) for g in slot for e in g.edges}
+  return sem, _initializers(slots)
+
+def edge_table(es):
+  """Stable scope and endpoint indices for the Lean schedule checker."""
+  scopes = {}
+  return tuple((scopes.setdefault(e.path, len(scopes)), e.p, e.c, e.at_p, e.at_c, e.lag) for e in es)
 
 def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, int],
-                progress:dict[Edge, tuple[int, int]], sem_init:dict[int, int], name:str=""):
-  """Static 5-RISC deadlock, 4-bit semaphore overflow, and credit-balance verifier."""
-  if not es: return
-  max_lag = max((e.lag for e in es), default=0)
-  by_wait: dict[tuple[Loop|When, int, int], list[Edge]] = {}
-  by_post: dict[tuple[Loop|When, int, int], list[Edge]] = {}
+                progress:dict[Edge, tuple[int, int]], sem_init:dict, name:str="", cores:int=1):
+  """Each wait targets an earlier event in the sequential schedule or an initial credit.
+
+  Both endpoints belong to the same structured region, so they execute the
+  same number of times, even across a skipped branch or a zero-trip loop.
+  """
+  groups, counters, ranks = defaultdict(list), {}, defaultdict(set)
   for e in es:
-    by_wait.setdefault((e.path[-1], e.at_c, e.c), []).append(e)
-    by_post.setdefault((e.path[-1], e.at_p, e.p), []).append(e)
-  conds: list[Sym] = []
-  dyn_zero: list[Loop] = []
-  def scan(l:Loop|When):
-    for x in l.body:
-      if isinstance(x, When):
-        if not isinstance(x.cond, Const):
-          bc, _ = sided(x.cond)
-          if bc not in conds: conds.append(bc)
-        scan(x)
-      elif isinstance(x, Loop):
-        if not isinstance(x.n, int) and x.n.vmin == 0: dyn_zero.append(x)
-        scan(x)
-  scan(root)
-  scenarios: list[tuple[str, dict[Sym, bool], set[Loop]]] = []
-  if not conds: scenarios.append(("all loops active", {}, set()))
-  elif len(conds) <= 4:
-    for bits in itertools.product((True, False), repeat=len(conds)):
-      asgn = dict(zip(conds, bits))
-      scenarios.append((", ".join(f"{c.render()}={v}" for c, v in asgn.items()), asgn, set()))
-  else:
-    scenarios.append(("all when=True", {c: True for c in conds}, set()))
-    scenarios.append(("all when=False", {c: False for c in conds}, set()))
-    for c in conds: scenarios.append((f"{c.render()}=False", {k: k is not c for k in conds}, set()))
-  if dyn_zero: scenarios.append(("0-trip dynamic loops", {c: True for c in conds}, set(dyn_zero)))
+    scope = e.path[-1]
+    check(e.path[0] is root and all(b in a.body for a,b in zip(e.path,e.path[1:])), "invalid sync scope")
+    check(e.p != e.c and (e.lag > 0 or e.lag == 0 and e.at_p < e.at_c), f"backward wait without credit: {e.name}")
+    for r,i in ((e.p,e.at_p),(e.c,e.at_c)):
+      check(0 <= i < len(scope.body) and any(r in stmt_riscs(s) for s in _node_stmts(scope.body[i])), "missing sync endpoint")
+    check((e in sem) == e.sem and (e in ctr) != e.sem, "unassigned or multiply assigned edge")
+    if e.sem:
+      check(e.p < 3 and e.c < 3, "hardware semaphore needs Tensix endpoints")
+      groups[sem[e],e.p,e.c,e.path,e.lag].append(e)
+    else:
+      step, rank = progress.get(e,(1,1))
+      check(1 <= rank <= step and step*prod(node_trips(x) for x in e.path) < 2**31, "L1 counter overflow")
+      key = (e.p, e.path, step)
+      check(counters.setdefault(ctr[e], key) == key, "aliased progress counters")
+      ranks[ctr[e]].add((e.at_p,rank))
+  for addr, events in ranks.items():
+    check([r for _,r in sorted(events)] == list(range(1,counters[addr][2]+1)), "nonmonotonic producer ranks")
+  limits = semaphore_limits(es)
+  slots = [[] for _ in range(8)]
+  for (i,*_),g in groups.items():
+    g.sort(key=lambda e:(e.at_p,e.at_c))
+    check(0 <= i < 8 and all(a.at_c <= b.at_c for a,b in zip(g,g[1:])), "incompatible semaphore order")
+    channel = _channel(g,cores,limits)
+    check(all(_compatible(channel, other) for other in slots[i]), f"{name}: sem{i} incompatible users")
+    slots[i].append(channel)
+  for i,slot in enumerate(slots):
+    for c in range(cores):
+      active = [g for g in slot if g.mask >> c & 1]
+      if active: check(active[0].init + sum(g.peak-g.init for g in active) <= 15, f"{name}: sem{i} may overflow")
+  def masks(inits):
+    check(all(is_core_only(cond) for cond in inits.values()), "dynamic semaphore initializer")
+    return {k:core_mask_upper(cond, cores) for k,cond in inits.items()}
+  check(masks(sem_init) == masks(_initializers(slots)), "invalid initial semaphore credits")
 
-  def trips_for(x:Loop|When, asgn:dict[Sym, bool], zset:set[Loop]) -> int:
-    if isinstance(x, When):
-      if isinstance(x.cond, Const): return 1 if x.cond.val else 0
-      bc, pol = sided(x.cond)
-      return 1 if asgn.get(bc, True) is pol else 0
-    if isinstance(x.n, int): return min(x.n, max_lag + 2)
-    return 0 if x in zset else min(max_trips(x.n), max_lag + 2)
-
-  has_r: dict[tuple[int, int], bool] = {}
-  def risc_in(t:int, x:Node) -> bool:
-    k = (t, id(x))
-    if k not in has_r: has_r[k] = any(t in stmt_riscs(s) for s in _node_stmts(x))
-    return has_r[k]
-
-  for label, asgn, zset in scenarios:
-    streams: list[list[tuple[str, str, int, int, Edge]]] = [[] for _ in range(5)]
-    for t in range(5):
-      ev, loop_done = streams[t], {}
-      def walk(l:Loop|When, ep:int):
-        for i, x in enumerate(l.body):
-          if not risc_in(t, x): continue
-          for e in by_wait.get((l, i, t), ()):
-            if e in sem: ev.append(("w", "s", sem[e], 1, e))
-            elif e in progress:
-              st_, rk = progress[e]; ev.append(("w", "c", ctr[e], ep * st_ + rk, e))
-            else: ev.append(("w", "c", ctr[e], ep + 1 - e.lag, e))
-          if isinstance(x, (Loop, When)):
-            n = trips_for(x, asgn, zset)
-            bep = loop_done.get(x, 0)
-            for it in range(n): walk(x, bep + it)
-            loop_done[x] = bep + n
-          seen_c: set[int] = set()
-          for e in by_post.get((l, i, t), ()):
-            if e in sem: ev.append(("p", "s", sem[e], 1, e))
-            elif (addr := ctr[e]) not in seen_c:
-              seen_c.add(addr)
-              if e in progress:
-                st_, rk = progress[e]; ev.append(("p", "c", addr, ep * st_ + rk, e))
-              else: ev.append(("p", "c", addr, ep + 1, e))
-      walk(root, 0)
-
-    sem_v = {s: sem_init.get(s, 0) for s in set(sem.values())}
-    ctr_v: dict[int, int] = {}
-    pc = [0] * 5
-    while True:
-      progressed = False
-      for t in range(5):
-        st = streams[t]
-        while pc[t] < len(st):
-          kind, res, rid, val, e = st[pc[t]]
-          if kind == "p":
-            if res == "s":
-              sem_v[rid] = sem_v.get(rid, 0) + 1
-              if sem_v[rid] > 15: raise CompileError(f"TT sync overflow in {name} ({label}): sem{rid} > 15 on {e.name}")
-            else: ctr_v[rid] = max(ctr_v.get(rid, 0), val)
-            pc[t] += 1; progressed = True
-          else:
-            ready = sem_v.get(rid, 0) >= val if res == "s" else ctr_v.get(rid, 0) >= val
-            if not ready: break
-            if res == "s": sem_v[rid] -= val
-            pc[t] += 1; progressed = True
-      if not progressed: break
-    if any(pc[t] < len(streams[t]) for t in range(5)):
-      stuck = [f"  {RISC_NAMES[t]} blocked on {'sem'+str(rid) if res=='s' else hex(rid)} from {RISC_NAMES[e.p]} ({e.name}, lag={e.lag})"
-               for t in range(5) if pc[t] < len(streams[t]) for _, res, rid, _, e in (streams[t][pc[t]],)]
-      raise CompileError(f"TT sync deadlock in {name} ({label}):\n" + "\n".join(stuck))
-    for s, v in sem_v.items():
-      if v != sem_init.get(s, 0):
-        raise CompileError(f"TT sync semaphore imbalance in {name} ({label}): sem{s} ended at {v}, expected {sem_init.get(s, 0)}")
+def verify_sfpu_overlap(root:Loop, es:list[Edge], name:str=""):
+  """Every handoff, including the backedge, must survive edge coalescing."""
+  if missing := _resource_edges(root, es, "shared SFPU", _sfpu_users(root)):
+    e = missing[0]
+    raise CompileError(f"TT SFPU ({name}): unordered {RISC_NAMES[e.p]} -> {RISC_NAMES[e.c]} (lag={e.lag})")

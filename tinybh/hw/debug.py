@@ -1,36 +1,5 @@
-"""Blackhole diagnostics. DEBUG accepts cumulative levels and individual topics, e.g. DEBUG=3,asm DEBUG_KERNEL=moe_up."""
+"""Blackhole crash diagnostics (pre-reset hang snapshot)."""
 from __future__ import annotations
-import functools, os, re
-from tinybh.helpers import DEBUG
-
-_LEVELS = (("device", "jit", "mem"), ("launch",), ("place", "sync", "warn"), ("sizes", "uir"), ("passes",), ("asm",), ("alloc",))
-
-@functools.lru_cache(maxsize=32)
-def _topics(value:int|str) -> frozenset[str]:
-  enabled:set[str] = set()
-  for part in str(value).lower().split(","):
-    part = part.strip()
-    if part.isdecimal():
-      for level in _LEVELS[:int(part)]: enabled.update(level)
-    elif part: enabled.add(part)
-  return frozenset(enabled)
-
-def debug_enabled(topic:str, kernel:str|None=None) -> bool:
-  """Use the current Context. Global messages without a kernel aren't filtered."""
-  if not (value:=DEBUG.value) or topic not in _topics(value): return False
-  return kernel is None or not (pattern:=os.getenv("DEBUG_KERNEL", "")) or re.search(pattern, kernel, re.IGNORECASE) is not None
-
-def format_launch_line(device:str, index:int, name:str, *, cores:int|None=None, elapsed_s:float|None=None, total_s:float=0.,
-                       ops:int=0, dram_bytes:int=0, l1_bytes:int=0) -> str:
-  """index and total_s are the running launch number and device time through this kernel, including within a batch."""
-  line = f"*** {device} {index:4d}  {name}" + (f"  {cores}c" if cores else "")
-  if elapsed_s is None: return line
-  duration = f"{elapsed_s*1e6:.2f}us" if elapsed_s < 1e-3 else f"{elapsed_s*1e3:.2f}ms"
-  line += f"  {duration}  total {total_s*1e3:.2f}ms"
-  if elapsed_s <= 0: return line
-  rate = 1e-9 / elapsed_s
-  flops = f"{ops*rate:.2f} GFLOPS" if ops*rate < 1000 else f"{ops*rate/1000:.2f} TFLOPS"
-  return f"{line}  {flops}  DRAM {dram_bytes*rate:.2f} GB/s  L1 {l1_bytes*rate:.2f} GB/s"
 
 def collect_hang_report(iface, *, max_workers:int=8) -> str:
   """Read a best-effort snapshot before reset. A failed read is '?' and never counts as evidence of an idle worker."""

@@ -30,4 +30,3 @@ void q_wait_slot(void);
 void q_move(u32 niu, u32 tid, u32 lo, u32 hi, u32 size, u32 local);
 void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size);
 void fw_bcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val);
-void fw_share(u32 buf_ptr, u32 off, u32 local, u32 size, u32 sent, u32 val, u32 rect_niu);

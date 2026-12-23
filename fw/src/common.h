@@ -7,6 +7,7 @@ typedef unsigned int u32;
 #define INLINE static inline __attribute__((always_inline))
 #define NORETURN __attribute__((noreturn)) void
 #define COLD __attribute__((noinline, minsize))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 INLINE void fence(void) { __asm__ volatile("fence" ::: "memory"); }

@@ -1,6 +1,6 @@
-# tt-tinygrad-firmware
+# Blackhole firmware
 
-Minimal resident RISC-V (RV32IM) firmware for tinygrad's Tenstorrent Blackhole backend (`DEV=TT`).
+Resident RISC-V (RV32IM) firmware for the tinybh Blackhole runtime.
 
 ## Images
 
@@ -11,7 +11,7 @@ Minimal resident RISC-V (RV32IM) firmware for tinygrad's Tenstorrent Blackhole b
 | `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x8000` | Optional TT-link DRAM and worker L1 streaming |
 | `dma1.bin` | DMA core NCRISC | `0x4000` | `0x4000` | Parallel DRAM/PCIe DMA engine (engine 1) |
 | `lib.bin` | Tensix workers | `0x0200` | `0x3800` | The NoC library kernels call through its jump table (below) |
-| `worker.bin` | Tensix workers (all 5 RISCs) | `0x3A00` | `0x1000` | Tensix and NoC reset, two execution slots and direct completion signals |
+| `worker.bin` | Tensix workers (all 5 RISCs) | `0x3A00` | `0x1000` | Tensix and NoC reset, two dispatch records and direct completion signals |
 
 ## TT-link copy protocol
 
@@ -61,19 +61,24 @@ On first use it reads a program from the address in the EXEC packet. Later launc
 the oldest images only when it needs space. The CP uses reserved bytes after the first seven words
 in the program header for its index. The counter at `0x4090` counts cache fills.
 
-Each worker has two 48 KiB execution slots at `0x5A00` and `0x11A00`. Kernel data starts at `0x1DA00`.
-The CP sends code and arguments to the inactive slot while the other slot runs, and arms the go signal
-on the same ordered NoC channel. It sends it once every column of workers has reported done. A zero worker count in the image header selects the whole grid. A positive count selects
-that many workers in column-major order.
+Worker scratch grows from `0x6000`. Program header word 10 holds its exclusive end.
+The host sends the lowest address reserved by persistent tensors and live graph temporaries
+across active workers in EXEC word 7 for inline arguments or word 10 for indirect arguments.
+Zero means `0x180000`. The CP caches code downward from this ceiling in 64-byte spans.
+
+A hit reuses the image. On a miss, the CP can load above or below the running image while
+respecting both launches’ scratch and tensor reservations. If neither interval fits, it waits
+for completion before loading. Counters at `0x4094` and `0x4098` count code broadcasts and
+waits required for code placement. A zero worker count selects the whole grid. A positive
+count selects a prefix in column-major order.
 
 The barrier between launches is a tree: workers count into their column's leader, whose NCRISC counts the
 column into the CP. Leaders and NoCs are chosen for short routes to the CP (`worker.c` `set_column`). From the
 last kernel's exit to the next one's entry takes about 0.55 us on 138 workers.
 
-The firmware manages slot selection and resets. Each routine receives its arguments in a0 and
-the program base in a1. EXEC packets can carry up to 32 bytes of arguments inline. Larger argument
-lists use a separate buffer. Use matching CP and worker images and rebuild kernels that place data
-at fixed L1 addresses below `0x1DA00`.
+The firmware double-buffers dispatch records. Each routine receives its arguments in a0 and
+the program base in a1. EXEC packets carry up to 128 bytes inline. Larger argument lists
+use a separate buffer. The host checks the scratch base at `CP_DATA_BASE` during boot.
 
 ## Optional performance counters
 
@@ -81,11 +86,11 @@ The same CP, worker and library images handle both modes. The CP advertises the 
 Words 4 and 5 of a compute queue timestamp carry an optional pinned host destination for the next EXEC.
 The CP copies it into `SLOT_PMC` and consumes it once. Zero disables collection.
 
-For profiling, tinygrad reserves the top 1 KiB of the low L1 control region. It writes the selector table at
-`0x5600` once at boot. Each BRISC starts the five counter blocks before launching the other RISCs and freezes
+For profiling, tinybh reserves the top 1 KiB of the low L1 control region. It writes the selector table at
+`0x5C00` once at boot. Each BRISC starts the five counter blocks before launching the other RISCs and freezes
 them after completion, before reset. Workers increment `CP_PMC_DONE`. Once every worker has finished,
 the CP writes the end timestamp and multicasts `PMC_RELEASE`. Only then does `FW_PMC` read the counters,
-stage a record at `0x5800` and write it to the host at `destination + CORE_ID * stride`. The normal
+stage a record at `0x5E00` and write it to the host at `destination + CORE_ID * stride`. The normal
 completion barrier still waits for every write before signalling the host or launching another kernel.
 
 The stride is the selected words plus one word, rounded up to 64 bytes (default 64, maximum 448).
@@ -93,8 +98,8 @@ The last word carries the launched worker count, or zero on a selector error. Th
 table order. The next start command resets the counters. Readout costs time between launches.
 
 The CP uses NoC0 multicast VC4 for code, dispatch slots and go words. Worker
-broadcasts use VC5. Keeping those channels separate lets the CP fill the next
-code slot while workers multicast tiles from the preceding launch.
+broadcasts use VC5. Keeping those channels separate lets the CP load the next
+program while workers multicast tiles from the preceding launch.
 
 ## NoC library
 
@@ -104,12 +109,11 @@ to L1 counters in order.
 
 | Call | |
 |---|---|
-| `STREAM` | a whole loop over a ring of slots in one call: waits for room, issues, publishes. Optionally multicasts each slot, or takes offsets from a table. The fastest: use it when nothing else happens in the loop |
-| `OPEN`, `NEXT` | the same a slot at a time. The channel is a struct in the RISC's private RAM, so a kernel only stores the fields that change |
-| `DMA`, `DMA2D`, `INDEXED` | one transfer, rows with a pitch, gather / scatter |
-| `SHARE`, `BCAST` | a read that is multicast once it lands; a multicast, or a credit |
-| `SEND` | NCRISC: write to another tile's L1 and set a flag there. `DMA` with a `TILE_ADDR` buffer address reads (BRISC) or writes one |
-| `WAIT` | until a counter reaches a value, or everything queued is done |
+| `STREAM` | One or more ring transfers, including pitched rows, multidimensional offsets and multicast. Each multicast slot has its own 16-byte credit line. |
+| `SHARE`, `BCAST` | One-shot read and multicast, L1 broadcast or credit |
+| `SEND`, `EXCHANGE` | Peer L1 write and flag, or worker exchange over TT-Link |
+| `ATOMIC` | Acknowledged 32-bit NoC increment |
+| `WAIT` | Wait for a counter or drain pending requests |
 
 - **DRAM ports.** Both NoCs must not use one DRAM endpoint at a high rate (SYS-1419, which tt-metal can reproduce), so each belongs to
   one NoC. By default writes get two of a bank's three (138 cores: reads 425 GB/s, writes 440). A program with `PROG_READ_PORTS` in its
@@ -118,12 +122,9 @@ to L1 counters in order.
   circles the torus: 138 cores sending 4 KiB one tile the wrong way got 375 GB/s, the right way 1995.
 - **Sizes.** Slots may straddle 4 KiB DRAM pages (0.6-3% slower). Reads under 512 B are limited by DRAM requests.
 
-`bench/noc.py` measures the calls and checks the data, `bench/paths.py` checks the less common paths and `bench/barrier.py` that no
-worker starts a launch before all have finished the last:
-
-```bash
-DEV=:1+TT PYTHONPATH=/path/to/tinygrad python3 bench/noc.py --node 1 read_stream --cores 138 --sizes 2048 --depths 8 --read-ports
-```
+Run `python3 fw/bench.py --only launch` from the repository root to exercise large code images,
+cache hits and inline and indirect arguments. Use `--only dram`, `--only noc` or `--only dma`
+for transfer benchmarks.
 
 ## Build
 

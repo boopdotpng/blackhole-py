@@ -57,6 +57,27 @@ def make_prog(brisc:list[int], ncrisc:list[int]|None=None, *, cores:int=0, ctrl:
 
 def bench_launch(card:Card):
   print("\n=== 1. Launch Latency (warm back-to-back empty kernel gap) ===")
+  # Echo the argument and relocated base from beyond the old 16 KiB limit.
+  g = CommandGraph()
+  spans = []
+  for i, kb in enumerate((20, 24)):
+    code = [addi(ZERO, ZERO, 0)] * (kb*256 - 25)
+    code += [lw(T0, A0, 0), *li(A0, DATA_BASE + 16*i), sw(T0, A0, 0), sw(A1, A0, 4), fence(), ret()]
+    prog = make_prog(code, cores=4, l1_end=DATA_BASE + 64)
+    spans.append(prog.span)
+    g.exec(card, prog, struct.pack("<I", 123+i).ljust(400 if i else 16, b"\0"))
+  cg = g.compile()
+  def stats(): return tuple(card.read32(card.cp, a) for a in (0x4094, 0x4098))
+  loads, drains = stats()
+  for _ in range(2):
+    cg.run(wait=True)
+    assert stats() == (loads+2, drains)
+    end = min(card.l1_limits[:4])
+    for i, span in enumerate(spans):
+      end -= span
+      assert card.read32(card.workers[0], DATA_BASE + 16*i) == 123+i
+      assert card.read32(card.workers[0], DATA_BASE + 16*i + 4) == end
+  print("  20 + 24 KiB code cache: 2 broadcasts, 0 drains, 2 replay hits")
   reps = 500
   nw = len(card.workers)
   for label, flags in (("DMA-only (no Tensix reset)", PROG_DMA_ONLY), ("Full worker (with Tensix reset)", 0)):
@@ -88,7 +109,7 @@ def bench_launch(card:Card):
 # ---- 2. DRAM NoC Stream Bandwidth & Per-Row Curve ----
 
 def _stream_prog(write:bool, slot_bytes:int, depth:int, total:int, cores:int, read_ports:bool) -> Program:
-  # Stream struct at KERNEL_CTRL + 64 (14 u32 words: buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, self)
+  # Stream struct at KERNEL_CTRL + 64 (20 u32 words, see hw.h)
   # kernargs a0: [0]=dram_buf(u64), [8]=per_core_stride(u32)
   # Consumer/producer counter at KERNEL_CTRL+16 is pre-set to `total` so stream runs unthrottled at pure NoC/DRAM speed!
   s_addr, c_in, c_out = KERNEL_CTRL + 64, KERNEL_CTRL + 16, KERNEL_CTRL + 32
@@ -107,8 +128,9 @@ def _stream_prog(write:bool, slot_bytes:int, depth:int, total:int, cores:int, re
     *li(T0, c_in), sw(T0, S4, 28),                               # in
     *li(T0, c_out), sw(T0, S4, 32),                              # out
     sw(ZERO, S4, 36), sw(ZERO, S4, 40), sw(ZERO, S4, 44), sw(ZERO, S4, 48), sw(ZERO, S4, 52),
+    sw(ZERO, S4, 56), sw(ZERO, S4, 60), sw(ZERO, S4, 64), sw(ZERO, S4, 68), sw(ZERO, S4, 72), sw(ZERO, S4, 76),
     fence(),
-    addi(A0, S4, 0), jalr(RA, 0, cfg.FW_STREAM),
+    addi(A0, S4, 0), addi(A1, ZERO, 1), jalr(RA, 0, cfg.FW_STREAM),
     addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
     addi(RA, S2, 0), ret(),
   ]
@@ -151,9 +173,10 @@ def bench_dram(card:Card):
     *li(T0, slot_bytes), sw(T0, S4, 16), *li(T0, depth), sw(T0, S4, 20), *li(T0, total), sw(T0, S4, 24),
     *li(T0, c_in), sw(T0, S4, 28), *li(T0, c_out), sw(T0, S4, 32),
     sw(ZERO, S4, 36), sw(ZERO, S4, 40), sw(ZERO, S4, 44), sw(ZERO, S4, 48), sw(ZERO, S4, 52),
+    sw(ZERO, S4, 56), sw(ZERO, S4, 60), sw(ZERO, S4, 64), sw(ZERO, S4, 68), sw(ZERO, S4, 72), sw(ZERO, S4, 76),
     fence(),
     *li(T0, 0xffb121f0), lw(S3, T0, 0),  # start wall_clock_l
-    addi(A0, S4, 0), jalr(RA, 0, cfg.FW_STREAM),
+    addi(A0, S4, 0), addi(A1, ZERO, 1), jalr(RA, 0, cfg.FW_STREAM),
     addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
     *li(T0, 0xffb121f0), lw(T0, T0, 0), sub(S3, T0, S3),  # elapsed cycles
     *li(T0, DATA_BASE + depth * slot_bytes), sw(S3, T0, 0), fence(),
@@ -166,7 +189,10 @@ def bench_dram(card:Card):
     *li(A0, KERNEL_CTRL + 48), addi(A1, ZERO, 1), jalr(RA, 0, cfg.FW_WAIT),
     addi(A0, S1, 8), lw(A1, ZERO, cfg.CORE_ID), slli(A1, A1, 6),
     *li(A2, DATA_BASE + depth * slot_bytes), addi(A3, ZERO, 16), addi(A4, ZERO, 0), addi(A5, ZERO, 0),
-    jalr(RA, 0, cfg.FW_DMA),
+    # BRISC finished the descriptor before setting the timing flag.
+    *li(S4, s_addr), sw(A0, S4, 0), sw(A1, S4, 4), sw(A2, S4, 12), sw(A3, S4, 16),
+    addi(A1, ZERO, 1), sw(A1, S4, 20), sw(A1, S4, 24), sw(ZERO, S4, 28), fence(),
+    addi(A0, S4, 0), jalr(RA, 0, cfg.FW_STREAM),
     addi(A0, ZERO, 0), addi(A1, ZERO, 0), jalr(RA, 0, cfg.FW_WAIT),
     addi(RA, S2, 0), ret(),
   ]
