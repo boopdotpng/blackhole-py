@@ -18,4 +18,7 @@ def worker_image() -> bytes: return load_fw("worker.bin")
 
 # the NoC library every worker keeps in L1 from boot (fw lib.c): kernel services behind a jump table at LIB_BASE
 @functools.cache
-def lib_image() -> bytes: return load_fw("lib.bin")
+def lib_image() -> bytes:
+  data = load_fw("lib.bin")
+  if int.from_bytes(data[:4], "little") != 0x42480002: raise RuntimeError("NoC firmware mismatch: run make -C fw")
+  return data

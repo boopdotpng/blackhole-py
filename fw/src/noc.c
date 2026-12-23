@@ -45,7 +45,7 @@ COLD void noc_init(u32 niu) {
   volatile u32 *r = CMD_BUF(niu, READ_BUF), *w = CMD_BUF(niu, WRITE_BUF);
   volatile u32 *a = CMD_BUF(niu, ATOMIC_BUF), *m = CMD_BUF(niu, MCAST_BUF);
   u32 self = noc_coord(niu);
-  r[TARG_MID] = 0; r[TARG_COORD] = self;  // NoC1's READ_BUF doubles as BRISC's multicast initiator (noc.h mcast_buf)
+  r[TARG_MID] = 0; r[TARG_COORD] = self;
   r[RET_MID] = 0; r[RET_COORD] = self; r[CTRL] = CTRL_RESP_MARKED | STATIC_VC(1);
   w[TARG_MID] = w[RET_MID] = 0; w[TARG_COORD] = self; w[CTRL] = CTRL_WRITE | CTRL_RESP_MARKED | STATIC_VC(1);
   r[AT_LEN_BE_1] = w[AT_LEN_BE_1] = 0;
@@ -72,9 +72,14 @@ COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32
     if (is_tile(hi)) { mid = 0; coord = hi & 0xFFF; }
     if (dram) {
       u32 page = (lo >> 12) | ((hi & 0xFF) << 20), within = lo & 4095, off, bank;
+#ifdef WORKER_LIB
+      dram_page(page, Q->banks, &off, &bank);
+      coord = DRAM_COORD(bank, page);
+#else
       dram_page(page, dram_banks, &off, &bank);
-      remote = off + within;
       coord = dram_port(niu, bank);
+#endif
+      remote = off + within;
       chunk = MIN(size, 4096 - within);
     }
     if (cap) {

@@ -10,13 +10,14 @@ static u32 init_odometer(const Stream *s, u32 *dim, u32 *idx, int *delta, u32 *s
     return 1;
   }
   const u32 *dp = (const u32 *)s->dims_ptr;
-  u32 prev_dim = 0, sor = 0;
+  u32 prev_dim = 0, sor = 0, phase = s->phase;
   int prev_step = 0;
   for (u32 d = 0; d < ndims; d++) {
     u32 dm = dp[2 * d];
     int stp = (int)dp[2 * d + 1];
     dim[d] = dm;
-    idx[d] = 0;
+    idx[d] = phase % dm;
+    phase /= dm;
     delta[d] = d == 0 ? stp : stp - (int)(prev_dim * (u32)prev_step);
     __asm__ volatile("" ::: "memory");
     sor |= (u32)stp;
@@ -148,7 +149,9 @@ static void issue_1d(u32 tid, u32 lo, u32 hi, u32 local, u32 size) {
 void share(u32 buf_ptr, u32 off, u32 local, u32 size, u32 sent, u32 val, u32 rect) {
   u32 base = read32(buf_ptr), lo = base + off, hi = read32(buf_ptr + 4) + (lo < base);
   q_wait_slot();
-  issue_1d(QTID + Q->issued % QN, lo, hi, local, size);
+  u32 tid = QTID + Q->issued % QN;
+  if (rect && Q->niu) q_move(0, tid, lo, hi, size, local);
+  else issue_1d(tid, lo, hi, local, size);
   q_finish(sent, val, rect, local, size);
 }
 
@@ -285,9 +288,9 @@ static COLD void stream_multi(const Stream *args, u32 n) {
     st->bcast_bytes = rows > 1 ? rows * st->s.size : st->s.size;
     st->at = st->s.local + (st->s.depth > 1 ? st->s.first % st->s.depth * st->slot_step : 0);
     st->wrap = st->s.local + st->s.depth * st->slot_step;
-    st->room = Q->niu ? 0 : st->s.depth;
+    st->room = Q->niu && !st->s.rect ? 0 : st->s.depth;
     st->ndims = init_odometer(&st->s, st->dim, st->idx, st->delta, 0);
-    st->rem0 = st->ndims > 1 ? st->dim[0] : 0;
+    st->rem0 = st->ndims > 1 ? st->dim[0] - st->idx[0] : 0;
   }
   while (active) {
     q_retire();
@@ -322,7 +325,15 @@ static COLD void stream_multi(const Stream *args, u32 n) {
       }
       u32 tid = QTID + Q->issued % QN;
       u32 lo = st->base_lo + st->off, hi = st->base_hi + (lo < st->base_lo);
-      if (st->s.rows > 1)
+      if (Q->niu && st->s.rect) {
+        u32 at = st->at;
+        for (u32 r = 0; r < (st->s.rows ? st->s.rows : 1); r++) {
+          q_move(0, tid, lo, hi, st->s.size, at);
+          lo += st->s.pitch;
+          hi += lo < st->s.pitch;
+          at += st->s.l1_stride;
+        }
+      } else if (st->s.rows > 1)
         issue_2d(tid, lo, hi, st->s.size, st->s.rows, st->s.pitch, st->at, st->s.l1_stride);
       else
         issue_1d(tid, lo, hi, st->at, st->s.size);
@@ -358,7 +369,7 @@ COLD void stream(const Stream *arg, u32 n) {
       share(s.buf_ptr, s.off, at, s.size, s.out, s.first + 1, s.rect);
       return;
     }
-    if (!(s.flags & STREAM_PEER) && s.rows <= 1 && !s.rect && Q->banks == 8) {
+    if (!(s.flags & STREAM_PEER) && s.rows <= 1 && !s.rect && !s.phase && Q->banks == 8) {
       u32 room = Q->niu ? 0 : s.depth;
       u32 base = read32(s.buf_ptr), lo = base + s.off, hi = read32(s.buf_ptr + 4) + (lo < base);
       u32 slot_step = s.slot_step ? s.slot_step : (s.depth > 1 ? s.size : 0);

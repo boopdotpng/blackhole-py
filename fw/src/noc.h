@@ -64,8 +64,7 @@ extern u32 dram_banks;   // 7 on p100a, 8 on p150 (set from boot config)
 // The NIU request FIFOs are always on: each initiator queues up to 16 requests, and a request captures the initiator's
 // fields when CMD_CTRL is written, so the fields can be reprogrammed right away. Each RISC counts the requests it has pushed
 // on each initiator, and the count its last CMD_BUF_AVAIL read lets it reach without overflowing the FIFO, in its private
-// LOCAL_MEM. Within a launch each initiator belongs to one RISC (BRISC: all of NoC0, and NoC1's READ_BUF for multicasts;
-// NCRISC: NoC1's WRITE_BUF, MCAST_BUF and ATOMIC_BUF). A kernel may also use the initiators behind the library's back, so
+// LOCAL_MEM. BRISC owns NoC0 and NCRISC owns NoC1. A kernel may also use the initiators behind the library's back, so
 // the worker calls noc_forget() after each launch. A CMD_BUF_AVAIL load can pass the CMD_CTRL store before it, hence the fences.
 // The rest of Queue is the NoC library's (lib.c) per-RISC state: the worker sets `niu` at boot and resets the transfer queue
 // at each launch (q_reset).
@@ -82,7 +81,7 @@ typedef struct {
   u32 limit[2][4];      // pushed[niu][buf] at which this RISC knows of no free FIFO entry
   u32 issued, retired;  // async transfer queue (lib.c q_push): transfer n is e[n % QN] on tid QTID + (n % QN)
   u32 initiated;        // pushes on the queue's initiator known to be in the NIU's counters
-  u32 niu;              // BRISC 0 (reads), NCRISC 1 (writes)
+  u32 niu;              // BRISC 0, NCRISC 1
   // where the queue's initiator (NoC0's READ_BUF or NoC1's WRITE_BUF) and its state are, set at boot
   u32 cmd, remote, local;  // the initiator, and its TARG or RET fields for the remote and the L1 address
   u32 *count;           // &pushed[niu][buf]; its limit is count[8]
@@ -120,9 +119,6 @@ INLINE void noc_room(u32 niu, u32 buf, u32 n) {
   while (noc_free(niu, buf) < n) {}
 }
 INLINE void noc_issue(u32 niu, u32 buf) { noc_push(niu, buf, &Q->pushed[niu][buf], &Q->limit[niu][buf]); }
-// bcast's initiator: NCRISC owns NoC1's MCAST_BUF, so BRISC's NoC1 multicasts (matmul column groups) use NoC1's READ_BUF,
-// which nothing else touches (BRISC reads on NoC0, NCRISC only writes).
-INLINE u32 mcast_buf(u32 niu) { return niu > Q->niu ? READ_BUF : MCAST_BUF; }
 // A request on `buf` is counted (OUTSTANDING / OUTGOING) only once it has left the FIFO and CMD_CTRL bit 0 has cleared: the bit
 // is set while requests that have left are still being initiated. So read CMD_BUF_AVAIL first, then CMD_CTRL (separate
 // statements fix the order), after a fence, and read a counter only after testing both.

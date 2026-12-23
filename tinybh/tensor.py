@@ -1,4 +1,4 @@
-"""Thin zero-UOp Tensor over Blackhole Card, Cluster, Mem, and CommandGraph."""
+"""Thin Tensor over Blackhole Card, Cluster, Mem, and CommandGraph."""
 from __future__ import annotations
 import atexit
 from contextlib import contextmanager
@@ -9,7 +9,7 @@ import numpy as np
 from tinybh.card import Card, Cluster, Mem
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
-from tinybh.kernel.dsl import ArgSpec
+from tinybh.kernel.dsl import ArgSpec, D, axis, copy, empty, grid, kernel, loop, output, pack
 from tinybh.kernel.view import Layout, ROW_MAJOR, TILED, check_range, dimensions
 from tinybh.queue import CommandGraph, _capture
 
@@ -72,6 +72,26 @@ def l1_scope():
   finally:
     _scope.reset(token)
     for mem in local: mem.free()
+
+def _blocks(x):
+  rows = 16 if x.numel % 256 == 0 else 1
+  width = next(n for n in (4,2,1) if x.numel % (n*rows*16) == 0)
+  return x.tiled(-1, width, rows=rows)
+
+@kernel(cores=grid().workers)
+def _zero(dst):
+  blocks = _blocks(dst)
+  zero = pack(empty(blocks.shape[1:], dst.dtype))
+  start, count = axis(blocks.shape[0], "core")
+  for i in loop(start, start+count): copy(zero, blocks[i])
+
+@kernel(cores=grid().workers)
+def _cast(src, *, dtype):
+  out = output(src.shape, dtype)
+  x, y = _blocks(src), _blocks(out)
+  start, count = axis(x.shape[0], "core")
+  for i in loop(start, start+count): copy(pack(D(copy(x[i])), dtype=dtype), y[i])
+  return out
 
 class Tensor:
   """Handle to a Blackhole DRAM/persistent-L1 allocation (`Mem`), or an abstract offline tensor (`mem=None`)."""
@@ -151,7 +171,7 @@ class Tensor:
     return view
 
   def tiled(self, *n:int, rows:int=16, dtype:DType|None=None) -> Tensor:
-    """Zero-copy tiled view `(*n, stored_rows(rows, dt), 16)` on the host side (no `tiles()` inside kernels)."""
+    """Zero-copy tiled view `(*n, stored_rows(rows, dt), 16)` on the host and in kernels."""
     from tinybh.kernel.view import stored_rows
     dt = self.dtype if dtype is None else dtype
     return self.view(*n, stored_rows(rows, dt), 16, dtype=dt)
@@ -215,7 +235,21 @@ class Tensor:
   @classmethod
   def zeros(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, device:int|str|Card=0, *, layout=TILED) -> Tensor:
     shp = (shape,) if isinstance(shape, int) else tuple(shape)
+    physical, pad = dimensions(shp, layout)
+    if layout is TILED and not pad and dtype in (dtypes.f32, dtypes.bf16, dtypes.f16) and prod(physical) % 16 == 0:
+      dst = cls.empty(shp, dtype, device)
+      _zero(dst)
+      return dst
     return cls.from_numpy(np.zeros(shp, dtype=_DT_TO_NP[dtype]), shape=shp, dtype=dtype, device=device, layout=layout)
+
+  def cast(self, dtype:DType) -> Tensor:
+    """Convert dense tiled floats using Blackhole pack rounding."""
+    if dtype is self.dtype: return self
+    floats = (dtypes.f32, dtypes.bf16)
+    if (self.space is not AddrSpace.GLOBAL or self.layout is not TILED or self.pad or self.numel % 16
+        or self.dtype not in floats or dtype not in floats):
+      raise ValueError("cast requires dense tiled FP32/BF16 DRAM and complete rows")
+    return _cast(self, dtype=dtype)
 
   def numpy(self) -> np.ndarray:
     if self.space is not AddrSpace.GLOBAL: raise ValueError("cannot read L1 Tensor directly; copy to DRAM first")

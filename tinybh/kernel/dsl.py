@@ -86,7 +86,7 @@ class _Trace:
     self.body, self.bufs, self.outputs = [], [], []
     self.live, self.banks = {}, {}
     self.thread, self.level, self.counter = MATH, 0, 0
-    self.aborted = False
+    self.aborted = self.probing = False
 
   def alloc(self, space, shape, dtype, d=1, at=None, layout=TILED, value_range=None, output=False, pad=None):
     shape, pad = dimensions(shape, layout, pad)
@@ -157,14 +157,19 @@ def loop(start, stop=None, step=1):
   tr = _trace()
   v = Var(f"i{tr.counter}", 0, max(0, count.vmax - 1), "loop")
   tr.counter += 1
-  # First pass leaves only versions of outer places. Python's loop variables
-  # carry the returned handles into pass two, so forgotten assignments fail.
-  mark, serial = len(tr.bufs), tr.counter
-  with tr.block() as first: yield start + v * step
-  del tr.bufs[mark:]
-  tr.counter = serial
+  # Replay once to test carried handles. A probe only needs the final
+  # versions of its outer places, so nested loops validate on the real pass.
+  mark, serial, first = len(tr.bufs), tr.counter, None
+  if not tr.probing:
+    tr.probing = True
+    try:
+      with tr.block() as first: yield start + v * step
+    finally: tr.probing = False
+    del tr.bufs[mark:]
+    tr.counter = serial
   with tr.block() as body: yield start + v * step
-  if not body or [type(x) for x in first] != [type(x) for x in body]: raise SyntaxError("empty or inconsistent loop body")
+  if not body or first is not None and list(map(type, first)) != list(map(type, body)):
+    raise SyntaxError("empty or inconsistent loop body")
   tr.body.append(Loop(v, int(count) if count.is_const else count, body, tuple(tr.bufs[mark:])))
 
 @contextmanager

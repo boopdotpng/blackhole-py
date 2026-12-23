@@ -1,4 +1,4 @@
-"""Stage B for the TRISCs (zero UOp): Tensix instruction streams -> config diffs, stalls, MOP/REPLAY, RV32IM.
+"""Lower TRISC streams to configuration changes, stalls, MOP/REPLAY and RV32IM.
 
 In order:
   hoist: a TxConfig/TxConfigDyn with one loop-invariant value moves before its enclosing loop
@@ -8,7 +8,7 @@ In order:
                 dynamic word pushes, and RV32 control flow into an RV32Builder."""
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, cast
+from typing import Any, Iterable, cast
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, _fits12, _i, _s32

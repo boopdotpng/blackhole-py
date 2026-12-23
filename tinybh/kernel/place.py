@@ -1,4 +1,4 @@
-"""Zero-UOp physical Dst row tracking and l1_floor-aware L1/Dst ring placement for TileIR."""
+"""Physical Dst row tracking and l1_floor-aware L1/Dst ring placement for TileIR."""
 from __future__ import annotations
 from dataclasses import dataclass, replace
 import functools
@@ -42,6 +42,7 @@ def physical(at:int, tiles:int, rows:int, dtype:DType) -> frozenset[int]:
 
 # Two writers can only update separate groups of 256 rows or separate lanes
 # modulo eight. ZEROACC excludes every other writer, even on the other half.
+PORT_SHIFT = 2 * 1024  # one bit per Dst data row and per validity bit
 ALL_PORTS = (1<<32)-1
 
 @functools.lru_cache(maxsize=1024)
@@ -58,20 +59,29 @@ class DstState:
     self.fail = fail
   def held(self, r:int) -> Held: return self.rows.get(r, UNWRITTEN)
   def write(self, rows:frozenset[int], what:Any, by:Buf):
-    for r in rows: self.rows[r] = frozenset({((what, by), frozenset())})
+    value = frozenset({((what, by), frozenset())})
+    self.rows.update(dict.fromkeys(rows, value))
   def assume(self, cond:Sym):
     cond, side = sided(cond)
-    self.rows = {r: frozenset(x for x in hs if (cond, not side) not in x[1]) or UNWRITTEN for r, hs in self.rows.items()}
+    @functools.cache
+    def select(hs): return frozenset(x for x in hs if (cond, not side) not in x[1]) or UNWRITTEN
+    self.rows = {r:select(hs) for r,hs in self.rows.items()}
   def either(self, cond:Sym, before:dict[int, Held]):
+    @functools.cache
     def tag(hs:Held, taken:bool) -> Held: return frozenset((h, c | {(cond, taken)}) for h, c in hs if (cond, not taken) not in c)
     cond, side = sided(cond)
     self.rows = {**before, **{r: tag(hs, side) | tag(before.get(r, UNWRITTEN), not side) for r, hs in self.rows.items()
                               if {h for h, _ in hs} != {h for h, _ in before.get(r, UNWRITTEN)}}}
-  def join(self, o:dict[int, Held]): self.rows = {r: self.held(r) | o.get(r, UNWRITTEN) for r in {**self.rows, **o}}
+  def join(self, o:dict[int, Held]):
+    @functools.cache
+    def merge(a,b): return a if a == b else a | b
+    self.rows = {r:merge(self.held(r), o.get(r, UNWRITTEN)) for r in self.rows.keys() | o.keys()}
   def forget(self, var:Var):
-    self.rows = {r: frozenset((h, frozenset(x for x in c if var not in x[0].vars())) for h, c in hs) for r, hs in self.rows.items()}
+    @functools.cache
+    def strip(hs): return frozenset((h, frozenset(x for x in c if var not in x[0].vars())) for h,c in hs)
+    self.rows = {r:strip(hs) for r,hs in self.rows.items()}
   def read(self, rows:frozenset[int], dtype:DType, what:str, bitcast:bool=False) -> tuple[set[Any], set[Buf]]:
-    all_held = {h for r in rows for h, _ in self.held(r)}
+    all_held = {h for hs in set(map(self.held, rows)) for h,_ in hs}
     held = {h for h, _ in all_held}
     maybe = ", if the loop or when() that writes them doesn't run" if len(held) > 1 else ""
     for h in (h for h in held if isinstance(h, DType)):
@@ -299,7 +309,7 @@ def place_dst(root:Loop, bufs:dict[Buf, PlacedBuf]):
   def place_fixed():
     for p in fixed:
       at, dt = int(p.buf.at), p.buf.dtype
-      n, rows, limit = int(prod(p.buf.shape[:-2])), p.buf.shape[-2], 2 * tiles_per_half(dt) // p.depth
+      n, limit = int(prod(p.buf.shape[:-2])), 2 * tiles_per_half(dt) // p.depth
       check(0 <= at and at + n <= limit, f"{p.buf.label} in slots {at}..{at+n-1}, {limit} fit at depth {p.depth}")
       p.at, p.phys = 16 * at, footprint(p, at, n)
   place_fixed()
@@ -367,7 +377,11 @@ def touched(p:PlacedBuf, v:View, granularity:int):
   rows = view_phys(p,v,granularity)
   return rows if p.depth == 1 else rows | {r+HALF for r in rows}
 
-def seed_dst_validity(root:Loop) -> frozenset[Sfpu]:
+class _ValiditySeed(Sfpu):
+  """A compiler-generated padding write, never a definition of the user's value."""
+  __slots__ = ()
+
+def seed_dst_validity(root:Loop) -> frozenset[Buf]:
   """Wide writers set only one valid bit per row pair. Seed both before first use.
 
   Do this before placement and synchronization so the write gets a real lifetime
@@ -383,26 +397,26 @@ def seed_dst_validity(root:Loop) -> frozenset[Sfpu]:
       s = body[i]
       if isinstance(s, (Loop,When)): pad(s.body)
       elif isinstance(s, (Unpack,Mov)) and effect(s).rows < 4 and any(b in short for b in s.writes):
-        seed = Sfpu(s.dst, LConst(0.,s.dst.dtype))
+        seed = _ValiditySeed(s.dst, LConst(0.,s.dst.dtype))
         body.insert(i, seed)
-        seeds.add(seed)
+        seeds.add(seed.dst.buf)
   if short: pad(root.body)
   for b in dict.fromkeys(v.buf for s in prog for v in s.read_views
                          if v.buf.dst and wide(v.buf.dtype) and not wide(v.dtype)):
     check(b.numel % 1024 == 0, "narrow Dst read escapes backing storage. Allocate a multiple of four wide faces")
     view = View(b, (b.numel // 128, 16, 16), Const(0), (256, 16, 1), dtypes.bfloat16)
-    seed = Sfpu(view, LConst(0., dtypes.bfloat16))
+    seed = _ValiditySeed(view, LConst(0., dtypes.bfloat16))
     scope = around(root, b)[-1]
     scope.body.insert(items_in(scope, b)[0], seed)
-    seeds.add(seed)
+    seeds.add(seed.dst.buf)
   return frozenset(seeds)
 
-def check_dst(root:Loop, bufs:dict[Buf, PlacedBuf], seeds:frozenset[Sfpu]=frozenset()) -> set[ZeroDst]:
+def check_dst(root:Loop, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   """Verify physical Dst rows are written before read with matching format; returns ZeroDsts read by SFPU."""
   def fail(msg): raise CompileError(f"TT: {msg}")
   st, unseen = DstState(fail), set[ZeroDst]()
   def visit(s:Stmt):
-    if s in seeds:
+    if isinstance(s, _ValiditySeed):
       v, b = s.dst, s.dst.buf
       # The seed may establish spare valid bits and vector padding only.
       rows = view_phys(bufs[b], v, 4)
@@ -469,6 +483,27 @@ def _fmt_l1_table(items:list[PlacedBuf], cores:int) -> str:
                  f"[{fmt_core_mask(p.core_mask, cores, GRID_ROWS)}; {_scope_tag(p)}]{at_s}")
   return "\n".join(lines)
 
+def _happens_before(root:Loop) -> list[int]:
+  """Guaranteed predecessors in iter_stmts order, for L1 lifetime reuse.
+
+  A conditional producer may order operations inside its own block. It
+  cannot establish ordering after a skipped branch or zero-trip loop.
+  """
+  hb = []
+  def walk(body, risc, writes):
+    for s in body:
+      if isinstance(s, (Loop,When)):
+        if may_skip(s): walk(s.body, risc.copy(), writes.copy())
+        else: walk(s.body, risc, writes)
+        continue
+      before = risc.get(s.risc, 0)
+      for b in s.reads: before |= writes.get(b, 0)
+      risc[s.risc] = before | (1 << len(hb))
+      hb.append(before)
+      for b in s.writes: writes[b] = writes.get(b, 0) | risc[s.risc]
+  walk(root.body, {}, {})
+  return hb
+
 def place_l1(root:Loop, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l1_limit:int=L1_END, cores:int=1) -> int:
   """Core-mask-aware, deterministic L1 allocator from `data_base` up to `l1_limit` with `d=auto` (depth==0) cranking."""
   bs = [p for p in bufs.values() if p.l1 and not p.is_param]
@@ -484,17 +519,11 @@ def place_l1(root:Loop, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l
   riscs = {p: {s.risc for s in prog if p.buf in stmt_bufs(s)} for p in bs}
   writers = {p: {s.risc for s in prog if p.buf in s.writes} for p in bs}
   has_tensix = {p: any(r in (UNPACK, PACK) for r in riscs[p]) for p in bs}
-  hb, last_risc, last_writes = [0] * len(prog), {}, {}
-  for i, s in enumerate(prog):
-    m = 0
-    if (prev := last_risc.get(s.risc)) is not None: m |= hb[prev] | (1 << prev)
-    for b in s.reads: m |= last_writes.get(b, 0)
-    hb[i] = m; last_risc[s.risc] = i
-    for b in s.writes: last_writes[b] = last_writes.get(b, 0) | m | (1 << i)
+  hb = _happens_before(root)
   use_idxs = {p: [i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)] for p in bs}
   write_idxs = {p: [i for i, s in enumerate(prog) if p.buf in s.writes] for p in bs}
 
-  # Successive multicast waves can be ordered by an UNPACK -> BRISC
+  # Successive multicast waves can be ordered by an UNPACK -> DMA
   # handoff on each worker, followed by a one-time group rendezvous.
   waves = {p for p in bs if not carries[p] and len(write_idxs[p]) == 1
            and isinstance((op := prog[write_idxs[p][0]]), Copy) and op.src.buf.dram and isinstance(op.route, Group)

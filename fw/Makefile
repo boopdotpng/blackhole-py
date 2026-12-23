@@ -50,7 +50,7 @@ $(OUT)/worker.bin: src/worker.c src/noc.c src/link.ld.in $(HEADERS)
 $(OUT)/lib.bin: src/lib.c src/loops.c src/noc.c src/link.ld.in $(HEADERS)
 	@mkdir -p $(OUT)
 	$(CC) $(filter-out -flto -nostdlib -fuse-ld=lld -Wl%,$(CFLAGS)) -O2 -c src/loops.c -o $(OUT)/loops.o
-	$(call BUILD_FW,lib,0x200,0x3600,$(WORKER_ABI) -O2,lib.c $(OUT)/loops.o)
+	$(call BUILD_FW,lib,0x200,0x3600,$(WORKER_ABI) -DWORKER_LIB -O2,lib.c $(OUT)/loops.o)
 
 hashes: $(BINS)
 	@python3 -c 'import hashlib, pathlib; print({n: hashlib.sha256(pathlib.Path("$(OUT)", n).read_bytes()).hexdigest() for n in ("erisc.bin", "dma0.bin", "dma1.bin", "cp.bin", "worker.bin", "lib.bin")})'

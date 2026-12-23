@@ -1,4 +1,4 @@
-"""Zero-UOp SFPU LaneExpr -> Tensix instruction selector, LReg allocator, and elementary math library.
+"""SFPU LaneExpr -> Tensix instruction selector, LReg allocator, and elementary math library.
 
 Never spills LRegs (raises SFPUError naming the live values if >8 are live). Keeps 0, 1, -1 in hardware
 constant LRegs 9..11, up to 3 more constants in LRegs 12..14, and remaining constants in free LRegs 0..7."""

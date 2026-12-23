@@ -8,7 +8,7 @@
 #include "link.h"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
-        ".org 4\n"
+        ".word 0x42480002\n"
         "j fw_atomic\n"   // FW_ATOMIC   (0x204)
         "j fw_wait\n"     // FW_WAIT     (0x208)
         "j fw_bcast\n"    // FW_BCAST    (0x20C)
@@ -37,11 +37,11 @@ static u32 flag_line(u32 niu, u32 buf, u32 *tid) {
     wait_zero(OUTGOING(niu, 3 + half));
   }
   Q->flag_end[niu][half] = Q->pushed[niu][buf] + 1;
-  return FLAG_STAGE + (niu + Q->niu) * 128 + idx * 16;  // BRISC on NoC0, BRISC on NoC1, NCRISC on NoC1
+  return FLAG_STAGE + niu * 128 + idx * 16;
 }
 
 static void bcast_send(u32 addr, u32 size, u32 niu, u32 coord, u32 ctrl, u32 excl, u32 sent, u32 val) {
-  u32 buf = mcast_buf(niu), pushed = Q->pushed[niu][buf], tid;
+  u32 buf = MCAST_BUF, pushed = Q->pushed[niu][buf], tid;
   volatile u32 *c = CMD_BUF(niu, buf);
   c[RET_COORD] = coord;
   c[CTRL] = ctrl;
@@ -115,12 +115,12 @@ void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
   broadcast(addr, size, rect, sent, val);
   if (size > 16 || (size && (addr & 15))) {
     u32 niu = (rect >> 24) & 1;
-    noc_drain(niu, mcast_buf(niu));
+    noc_drain(niu, MCAST_BUF);
     wait_zero(OUTGOING(niu, 2));
   }
 }
 
-// The async NoC transfer queue (noc.h Queue): BRISC reads on NoC0, NCRISC writes on NoC1. Transfer n has completed once every
+// The async NoC transfer queue (noc.h Queue): BRISC reads on NoC0, NCRISC reads and writes on NoC1. Transfer n has completed once every
 // request it pushed is in the NIU's counters (Q->initiated) and, read after that, its tid has none outstanding. Reads always
 // respond and NCRISC's writes are non-posted, so that also means the data is in memory.
 
@@ -129,7 +129,14 @@ __attribute__((noinline)) void q_retire(void) {
   u32 niu = Q->niu, r = Q->retired;
   while (r != Q->issued && !TBUSY(r)) {
     Transfer *t = &Q->e[r % QN];
-    if ((int)(Q->initiated - t->end) < 0) {  // the counter may have been read before the requests got there
+    // A NoC1 multicast starts on the read initiator. Its FIFO sequence
+    // is independent of writes. Re-read the tid after confirming initiation.
+    if (niu && t->rect) {
+      fence();
+      if (!noc_initiated(1, READ_BUF, t->end)) break;
+      fence();
+      if (TBUSY(r)) break;
+    } else if ((int)(Q->initiated - t->end) < 0) {
       fence();
       u32 left = noc_left(niu, niu ? WRITE_BUF : READ_BUF);
       if (noc_ctrl_busy(niu, niu ? WRITE_BUF : READ_BUF) || (int)(left - t->end) < 0) break;
@@ -166,7 +173,7 @@ INLINE void q_push(u32 n, u32 end, u32 post_addr, u32 post_val) {
 COLD void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size) {
   Transfer *t = &Q->e[Q->issued % QN];
   t->rect = rect; t->local = local; t->size = size;
-  q_push(Q->issued, *Q->count, post_addr, post_val);
+  q_push(Q->issued, rect ? Q->pushed[Q->niu][READ_BUF] : *Q->count, post_addr, post_val);
 }
 
 // A NoC write reads L1 from the local address's offset in a 16-byte word and lands at that same offset of the remote's
@@ -189,17 +196,21 @@ COLD void wait_stage(void) {
   wait_zero(OUTGOING(1, Q->stage_tid));
 }
 
-COLD void q_move(u32 niu, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
+COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
+  u32 niu = Q->niu;
   // at most 128 requests in flight on a tid: its counter has 8 bits
-  if (!((local ^ lo) & (niu || is_tile(hi) ? 15 : 63))) { noc_move_tid(niu, niu, tid, 128, lo, hi, size, local); return; }
+  if (!((local ^ lo) & (write || is_tile(hi) ? 15 : 63))) { noc_move_tid(niu, write, tid, 128, lo, hi, size, local); return; }
   // A read whose source and destination differ mod 64 reads whole 64-byte words into READ_STAGE, waits and copies: synchronous, but
   // only a buffer view at an odd offset takes it.
-  if (!niu) {
+  if (!write) {
+    // Each RISC owns its own staging area. Serialize reuse with short writes.
+    u32 stage = niu ? WRITE_STAGE : READ_STAGE;
+    if (niu) wait_stage();
     while (size) {
       u32 sub = lo & 63, n = MIN(size, READ_STAGE_SIZE - sub);
-      noc_move_tid(0, 0, tid, 0, lo - sub, hi, sub + n, READ_STAGE);
-      noc_wait(0, tid, 1);
-      copy_l1(local, READ_STAGE + sub, n);
+      noc_move_tid(niu, 0, tid, 0, lo - sub, hi, sub + n, stage);
+      noc_wait(niu, tid, 1);
+      copy_l1(local, stage + sub, n);
       local += n;
       size -= n;
       lo += n;

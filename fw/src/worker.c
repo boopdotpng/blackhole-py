@@ -182,7 +182,6 @@ NORETURN brisc_done(void) {
   u32 slot = read32(THIS_SLOT), tensix = !(read32(slot + SLOT_FLAGS) & PROG_DMA_ONLY), ctrl = read32(slot + SLOT_CTRL);
   u32 leader = read32(COL_LEADER);
   posted_drain(0, MCAST_BUF);
-  posted_drain(1, READ_BUF);
   if (tensix) {
     fence();
     for (u32 i = 0; i < 3; i++) readback(PCBUF(i));

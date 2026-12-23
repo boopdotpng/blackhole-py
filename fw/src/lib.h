@@ -27,6 +27,6 @@ void drain(void);
 void wait_stage(void);
 void copy_l1(u32 dst, u32 src, u32 n);
 void q_wait_slot(void);
-void q_move(u32 niu, u32 tid, u32 lo, u32 hi, u32 size, u32 local);
+void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local);
 void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size);
 void fw_bcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val);

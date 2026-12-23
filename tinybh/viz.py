@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse, atexit, collections, json, os, pickle, statistics, sys
 from dataclasses import dataclass
 from pathlib import Path
+from functools import lru_cache
+import numpy as np
 from tinybh.helpers import VIZ
 from tinybh.hw import pmc
 from tinybh.hw.disasm import disassemble
@@ -131,28 +133,31 @@ def reset():
   _GRAPHS.clear()
   _LEVEL = 0
 
+@lru_cache(maxsize=256)
+def _worker_mask(active, n): return np.fromiter((active >> i & 1 for i in range(n)), dtype=bool)
+
 def _pmc_metrics(ev:VizEvent, vk:VizKernel|None=None) -> dict:
   if not ev.pmc_rows: return {}
-  p = pmc.ProfileTTCounters(ev.device, ev.name, b"", ev.pmc_names, ev.pmc_rows)
-  cols, stride = p.columns(), pmc.row_bytes(p.names)
-  clock = cols[pmc.clock_column(cols)]
-  # The final word is set to zero by the firmware on a failed selector readback.
-  active = vk.active if vk else -1
-  ids = [i for i,n in enumerate(clock) if n and active >> i & 1 and int.from_bytes(p.rows[(i+1)*stride-4:(i+1)*stride],"little")]
-  if not ids: return {}
-  cycles = {i:clock[i] for i in ids}
-  low, high = min(cycles.values()), max(cycles.values())
-  out = dict(cyc_min=low, cyc_med=int(statistics.median(cycles.values())), cyc_max=high,
-             skew=round(high / low, 2), cycles=cycles)
-  def total(k): return sum(cols[k][i] for i in ids)
+  cols = {name:i for i,name in enumerate(ev.pmc_names)}
+  rows = np.frombuffer(ev.pmc_rows, dtype="<u4").reshape(-1, pmc.row_bytes(ev.pmc_names)//4)
+  clock = rows[:,cols[pmc.clock_column(cols)]]
+  # Firmware zeros the final word on failed selector readback.
+  ids = np.flatnonzero(_worker_mask(vk.active if vk else -1,len(rows)) & (clock != 0) & (rows[:,-1] != 0))
+  if not ids.size: return {}
+  ticks = clock[ids].tolist()
+  low, high = min(ticks), max(ticks)
+  out = dict(cyc_min=low, cyc_med=int(statistics.median(ticks)), cyc_max=high,
+             skew=round(high / low, 2), cycles=dict(zip(ids.tolist(),ticks)))
+  totals = rows[ids].sum(axis=0, dtype=np.uint64).tolist()
   for raw,short in pmc.SHORT.items():
-    if raw in cols and (ref := pmc.reference(raw)) in cols and (denom := total(ref)):
-      out[short] = round(100 * total(raw) / denom, 1)
+    if raw in cols and (ref := pmc.reference(raw)) in cols and (denom := totals[cols[ref]]):
+      out[short] = round(100 * totals[cols[raw]] / denom, 1)
   return out
 
 def _load_trace(path, interval=None, exec_only=False):
   with open(path, "rb") as f: data = pickle.load(f)
   events = data["events"]
+  data["offline"] = not events and not interval
   if interval:
     marks = iter(data.get("markers", ()))
     try: a,b = [next(i for name,i in marks if name == key) for key in interval]
@@ -161,39 +166,46 @@ def _load_trace(path, interval=None, exec_only=False):
   data["events"] = [e for e in events if not exec_only or e.kind == "exec"]
   return data
 
-def _group_rows(data, merge=False):
+def _group_rows(data, merge=False, target=None, counters=True):
   kernels = data["kernels"]
   groups = collections.defaultdict(list)
   for e in data["events"]: groups[e.kind, e.name, None if merge else e.pid].append(e)
+  if data.get("offline"):
+    for vk in kernels.values(): groups["exec",vk.name,None if merge else vk.pid].append(vk)
   rows = []
-  for (kind,name,_),events in groups.items():
-    pids = {e.pid for e in events}
+  for (kind,name,_),group in groups.items():
+    events = [] if data.get("offline") else group
+    pids = {e.pid for e in group}
     vk = max((kernels[i] for i in pids if i in kernels), key=lambda k:len(k.image), default=None)
     times = [e.elapsed_us for e in events]
-    samples, cycles = [], {}
-    for e in events:
-      if m := _pmc_metrics(e,kernels.get(e.pid)):
-        if not vk or e.pid == vk.pid: cycles = m["cycles"]
-        samples.append(m)
-    metrics = {}
-    for k in pmc.SHORT.values():
-      if vals := [m[k] for m in samples if k in m]: metrics[k] = round(statistics.mean(vals), 1)
-    if samples:
+    rows.append(dict(kind=kind, pid=vk.pid if vk else group[0].pid, variants=len(pids), name=name, runs=len(events),
+                     cores=vk.cores if vk else group[0].cores, active=vk.active.bit_count() if vk and vk.active >= 0 else group[0].cores,
+                     min_us=min(times, default=None), max_us=max(times, default=None), avg_us=sum(times)/len(times) if times else None,
+                     tot_us=sum(times) if times else None, pmc={}, cycles={},
+                     binary=len(vk.image) if vk else 0, l1_kib=round((vk.l1_end-DATA_BASE)/1024, 1) if vk else 0,
+                     warns=len(vk.warnings) if vk else 0, stats=vk.stats if vk else None, vk=vk, events=events))
+  rows.sort(key=lambda r:-(r["tot_us"] or 0))
+  if target:
+    rows = rows[int(target):int(target)+1] if target.isdecimal() else [r for r in rows if target.lower() in r["name"].lower()]
+  if counters:
+    for row in rows:
+      samples, metrics = [], row["pmc"]
+      for e in row["events"]:
+        if m := _pmc_metrics(e,kernels.get(e.pid)):
+          if not row["vk"] or e.pid == row["pid"]: row["cycles"] = m["cycles"]
+          samples.append(m)
+      if not samples: continue
+      for k in pmc.SHORT.values():
+        if vals := [m[k] for m in samples if k in m]: metrics[k] = round(statistics.mean(vals), 1)
       for k,fn in (("cyc_min",min), ("cyc_max",max), ("cyc_med",statistics.median), ("skew",max)):
         metrics[k] = fn(m[k] for m in samples)
-    rows.append(dict(kind=kind, pid=vk.pid if vk else events[0].pid, variants=len(pids), name=name, runs=len(events),
-                     cores=vk.cores if vk else events[0].cores, active=vk.active.bit_count() if vk and vk.active >= 0 else events[0].cores,
-                     min_us=min(times), max_us=max(times), avg_us=sum(times)/len(times), tot_us=sum(times), pmc=metrics,
-                     binary=len(vk.image) if vk else 0, l1_kib=round((vk.l1_end-DATA_BASE)/1024, 1) if vk else 0,
-                     warns=len(vk.warnings) if vk else 0, stats=vk.stats if vk else None, vk=vk, events=events,
-                     cycles=cycles))
-  return sorted(rows, key=lambda r:-r["tot_us"])
+  return rows
 
-def _time(us): return f"{us:.1f}us" if us < 1000 else f"{us/1000:.2f}ms"
+def _time(us): return "-" if us is None else f"{us:.1f}us" if us < 1000 else f"{us/1000:.2f}ms"
 
 def render_overview(rows):
   if not rows: return "VIZ trace is empty"
-  tot = sum(r["tot_us"] for r in rows) or 1
+  tot = sum(r["tot_us"] or 0 for r in rows) or 1
   cols = [k for k in (*pmc.SHORT.values(),"skew") if any(k in r["pmc"] for r in rows)]
   width = max(6, min(32, max(len(r["name"]) for r in rows)))
   out = [f" #  {'kernel':{width}}    pid runs   c      avg      tot     %    L1  bytes  spill W" +
@@ -202,16 +214,18 @@ def render_overview(rows):
     tag = f"{r['pid'] & 0xfffff:05x}" if r["variants"] == 1 else f"x{r['variants']}"
     code = f"{r['binary']:6}{'!' if r['binary'] > PROG_WARN_BYTES else ' '}"
     spill = sum((r["stats"] or {}).get("spills",{}).values())
+    pct = f"{100*r['tot_us']/tot:5.1f}" if r["runs"] else "    -"
     out.append(f"{i:2}  {r['name'][:width]:{width}}  {tag:>5} {r['runs']:4} {r['active']:3} {_time(r['avg_us']):>8} {_time(r['tot_us']):>8} "
-               f"{100*r['tot_us']/tot:5.1f} {r['l1_kib']:4.0f}K {code} {spill:4} {r['warns']}" +
+               f"{pct} {r['l1_kib']:4.0f}K {code} {spill:4} {r['warns']}" +
                "".join(f" {r['pmc'].get(k, '-'):>6}" for k in cols))
+  if not rows[0]["runs"]: out.insert(0, "Offline build · no timing samples")
   if "waitA" in cols or "waitB" in cols: out.append("waitA/B count explicit source-valid waits. mathQ counts available math instructions (cycles %).")
   if any(r["variants"] > 1 for r in rows): out.append("Variant groups show code and memory for the largest binary.")
   return "\n".join(out)
 
 def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_workers=False, grid=False):
   v, m, cycles = row["vk"], row["pmc"], row["cycles"]
-  out = [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}"]
+  out = [f"{row['name']}  offline build"] if not row["runs"] else [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}"]
   if v:
     if row["variants"] > 1: out.append(f"{row['variants']} variants, showing the largest binary")
     out.append(f"{row['active']}/{v.cores} workers  binary {len(v.image)} B  ctrl {v.ctrl} B  L1 peak {row['l1_kib']} KiB")
@@ -263,11 +277,11 @@ def render_graph(graphs):
   return "\n".join(out) or "No graph temporaries recorded"
 
 def compare(old,new):
-  a,b = ({(r["kind"],r["name"]): r for r in _group_rows(d,True)} for d in (old,new))
+  a,b = ({(r["kind"],r["name"]): r for r in _group_rows(d,True,counters=False)} for d in (old,new))
   out = ["operation                         old avg   new avg   change   old B   new B"]
   for k in sorted(a.keys() | b.keys()):
     x,y = (d.get(k,{}) for d in (a,b))
-    delta = f"{y['avg_us']/x['avg_us']-1:+.1%}" if x.get("avg_us") and y else "-"
+    delta = f"{y['avg_us']/x['avg_us']-1:+.1%}" if x.get("avg_us") and y.get("avg_us") else "-"
     out.append(f"{k[1]:32} {_time(x.get('avg_us',0)):>8}  {_time(y.get('avg_us',0)):>8}  {delta:>7}  {x.get('binary','-'):>6}  {y.get('binary','-'):>6}")
   return "\n".join(out)
 
@@ -286,11 +300,8 @@ def main(argv=None):
     data = load(args.file)
   except (OSError,ValueError) as err: p.error(str(err))
   if args.graph: return print(render_graph(data.get("graphs",[])))
-  rows = _group_rows(data,args.merge)
-  if args.target:
-    t = args.target
-    rows = rows[int(t):int(t)+1] if t.isdecimal() else [r for r in rows if t.lower() in r["name"].lower()]
-    if not rows: p.error(f"no kernel matching {t!r}")
+  rows = _group_rows(data,args.merge,args.target)
+  if args.target and not rows: p.error(f"no kernel matching {args.target!r}")
   if args.json:
     return print(json.dumps([{k:v for k,v in r.items() if k not in ("vk","events")} |
                              ({"warnings":r["vk"].warnings,"ir":r["vk"].ir} if r["vk"] else {}) for r in rows], indent=2))

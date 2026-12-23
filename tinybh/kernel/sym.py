@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterator
+from functools import lru_cache
 
 def sym(x:int|bool|Sym) -> Sym:
   if isinstance(x, Sym): return x
@@ -389,6 +390,7 @@ def is_core_only(s:Sym) -> bool:
   """True iff `s` depends solely on static core coordinates (core_id, core_x, core_y)."""
   return all(v.kind == "special" and v.name in _CORE_VARS for v in s.vars())
 
+@lru_cache(maxsize=512)
 def eval_core_mask(cond:Sym, cores:int, grid_rows:int=10) -> int|None:
   """Exact bitmask of cores in 0..cores-1 satisfying `cond`, or None if `cond` depends on non-core vars."""
   if not is_core_only(cond): return None

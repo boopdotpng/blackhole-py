@@ -1,14 +1,12 @@
-"""Standalone zero-UOp RV32IM instruction IR, Sym->RV32 selector, linear-scan regalloc, relaxer & encoder.
-
-Replaces UOp-encoded RV32 instruction selection & regalloc with plain @dataclass(slots=True) instructions
-and integer virtual registers — ~10x faster to compile, zero UOp allocation, and clean text assembly."""
+"""RV32IM instruction selection, linear scan register allocation, branch relaxation and encoding."""
 from __future__ import annotations
 import struct
 from contextlib import contextmanager
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from tinybh.helpers import round_up
+from tinybh.hw.cfg import CORE_ID, CORE_X, CORE_Y
 from tinybh.kernel.sym import Bin, Const, Sym, Var, Where
 
 # ---- RV32IM bit encoders ----
@@ -118,7 +116,7 @@ class RInst:
 def render_asm(insts:list[RInst]) -> str:
   return "\n".join(i.render() if i.op == "label" else "  " + i.render() for i in insts)
 
-# ---- Direct Sym -> RV32 Builder (zero UOp / PatternMatcher) ----
+# ---- Direct Sym -> RV32 Builder ----
 
 class RV32Builder:
   """Emits flat RInsts directly from Sym expressions, loops, gates, loads/stores, and firmware calls."""
@@ -335,15 +333,14 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
     j = bisect_right(call_starts, e)
     return j > 0 and call_spans[j - 1][1] >= s
 
-  def run_alloc(exclude:set[PReg]) -> tuple[dict[VReg, PReg], dict[VReg, int], int]:
+  def run_alloc(exclude:set[PReg]) -> tuple[dict[VReg, PReg], set[VReg]]:
     pool_all = tuple(r for r in ((*CALL_SAFE, *ARGS) if call_spans else ALLOC_GPR) if r not in exclude)
     pool_safe = tuple(r for r in CALL_SAFE if r not in exclude)
     safe_set = set(pool_safe)
     active: list[tuple[int, VReg, PReg]] = []
     free: set[PReg] = set(pool_all)
     assigned: dict[VReg, PReg] = {}
-    spills: dict[VReg, int] = {}
-    stk = 0
+    spills: set[VReg] = set()
     for v in sorted(first_def, key=lambda v: (first_def[v], -last_use[v])):
       s, e = first_def[v], last_use[v]
       still = []
@@ -361,19 +358,35 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
         if cands and max(cands, key=lambda t: t[0])[0] > e:
           ve, vv, vr = max(cands, key=lambda t: t[0])
           active.remove((ve, vv, vr))
-          spills[vv] = stk; stk += 4
+          spills.add(vv)
           assigned.pop(vv); assigned[v] = vr; active.append((e, v, vr))
         else:
-          spills[v] = stk; stk += 4
-    return assigned, spills, stk
+          spills.add(v)
+    return assigned, spills
 
-  assigned, spills, stack_size = run_alloc(set())
+  assigned, spills = run_alloc(set())
   if spills:
     # Reserve T1, T2 exclusively as spill/reload scratch registers.
-    assigned, spills, stack_size = run_alloc({T1, T2})
+    assigned, spills = run_alloc({T1, T2})
 
-  # Rewrite VRegs -> PRegs, using T0 / S11 (reserved scratch if spilling) for spilled operands
-  # If any spills exist, keep T1, T2 as reload/store scratch if needed; T0 is reserved by encoder.
+  # A worker coordinate is immutable for the whole launch. Reissue its
+  # single load at each spilled use instead of copying it through the stack.
+  remat = {}
+  if spills:
+    for i,ins in enumerate(expanded):
+      if ins.rd not in spills: continue
+      if i != first_def[ins.rd]: remat.pop(ins.rd, None)
+      elif ins.op == "li" or (ins.op == "lw" and ins.rs1 == ZERO and ins.imm in (CORE_ID,CORE_X,CORE_Y)):
+        remat[ins.rd] = ins
+  stack = {v:4*i for i,v in enumerate(v for v in first_def if v in spills and v not in remat)}
+  stack_size = 4 * len(stack)
+
+  def reload(v, tmp):
+    if v in remat:
+      ins = remat[v]
+      return RInst(ins.op, rd=tmp, rs1=ins.rs1, imm=ins.imm)
+    return RInst("lw", rd=tmp, rs1=SP, imm=stack[v])
+
   def map_r(r:Reg|None) -> PReg|None:
     if r is None or isinstance(r, PReg): return r
     return assigned[r]
@@ -384,6 +397,7 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
     if not spills:
       out.append(RInst(ins.op, map_r(ins.rd), map_r(ins.rs1), map_r(ins.rs2), ins.imm, ins.label, ins.words, ins.data))
       continue
+    if ins.rd in remat: continue
     pre, post = [], []
     rs1, rs2, rd = ins.rs1, ins.rs2, ins.rd
     sc_i = 0
@@ -391,19 +405,19 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
       if rs1 in assigned: rs1 = assigned[rs1]
       else:
         tmp = scratch[sc_i]; sc_i += 1
-        pre.append(RInst("lw", rd=tmp, rs1=SP, imm=spills[rs1]))
+        pre.append(reload(rs1, tmp))
         rs1 = tmp
     if isinstance(rs2, VReg):
       if rs2 in assigned: rs2 = assigned[rs2]
       else:
         tmp = scratch[sc_i]; sc_i += 1
-        pre.append(RInst("lw", rd=tmp, rs1=SP, imm=spills[rs2]))
+        pre.append(reload(rs2, tmp))
         rs2 = tmp
     if isinstance(rd, VReg):
       if rd in assigned: rd = assigned[rd]
       else:
         tmp = scratch[0]
-        post.append(RInst("sw", rs1=SP, rs2=tmp, imm=spills[rd]))
+        post.append(RInst("sw", rs1=SP, rs2=tmp, imm=stack[rd]))
         rd = tmp
     out.extend(pre)
     out.append(RInst(ins.op, rd, rs1, rs2, ins.imm, ins.label, ins.words, ins.data))

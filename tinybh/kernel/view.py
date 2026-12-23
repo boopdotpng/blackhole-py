@@ -199,6 +199,10 @@ class View:
     self._check_tail(shape,strides)
     return replace(self, shape=shape, strides=strides)
 
+  def tiled(self, *axes:int, rows:int=16) -> View:
+    """Regroup physical faces without changing the storage order."""
+    return self.reshape(*axes, stored_rows(rows, self.dtype), 16)
+
   def reshape(self, *shape) -> View:
     target = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
     if target.count(-1) > 1 or any(isinstance(d, int) and (d < -1 or d == 0) for d in target):

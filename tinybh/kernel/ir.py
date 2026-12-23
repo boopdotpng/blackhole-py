@@ -239,7 +239,6 @@ class Copy(StmtBase):
   dst: View
   src: View
   route: Route = None
-  line: str = ""
 
   def __post_init__(self):
     d, s, r = self.dst, self.src, self.route
@@ -330,7 +329,7 @@ class Elw(StmtBase):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Sfpu(StmtBase):
-  dst: View; expr: LaneExpr; args: tuple[View|Sym, ...] = (); thread: int = MATH; span: int = 1; line: str = ""
+  dst: View; expr: LaneExpr; args: tuple[View|Sym, ...] = (); thread: int = MATH; span: int = 1
   reduce: str = ""; axis: tuple[int, ...] = ()
 
 @dataclass(frozen=True, slots=True)
@@ -345,7 +344,7 @@ class SfpSeq:
 class SfpMacro(StmtBase):
   dst: View; args: tuple[View, ...]; words: tuple[int, ...]; templates: tuple[int, ...] = ()
   seqs: tuple[Any, ...] = (); setup: tuple[int, ...] = (); store_format: int = 0; thread: int = MATH; span: int = 1
-  expr: LaneExpr|None = None; line: str = ""
+  expr: LaneExpr|None = None
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Pack(StmtBase):
@@ -389,7 +388,7 @@ def effect(s:Stmt) -> Effect:
   match s:
     case Barrier(): return Effect(NCRISC, fence=True)
     case Copy(d, x, route):
-      brisc = x.buf.dram or route is LINK or isinstance(route, Group) and route.noc == 0
+      brisc = route.noc == 0 if isinstance(route, Group) else x.buf.dram or route is LINK
       e = Effect(BRISC if brisc else NCRISC, (x,d) if isinstance(route, Atomic) else (x,), (d,))
       match route:
         case Group(n, me, lead, coord, rect): refs = (n, me, lead, coord, rect)
@@ -449,7 +448,7 @@ class Kernel:
   bufs: tuple[Buf, ...]
   outputs: tuple[Buf, ...] = ()
 
-  def schedule(self) -> list[Node]:
+  def schedule(self, *, arrivals:dict[Copy, Sym]|None=None) -> list[Node]:
     """Erase version numbers only after checking their physical realization."""
     def erase(block):
       return [replace(b.op, body=erase(b.body)) if isinstance(b.op, (Loop, When)) else b.op for b in block]
@@ -461,7 +460,7 @@ class Kernel:
         verify(a.body, e.body)
     verify(self.body, bind_ssa(nodes))
     from tinybh.kernel.verify import verify_memory
-    verify_memory(self, nodes)
+    verify_memory(self, nodes, arrivals=arrivals)
     return nodes
 
 def bind_ssa(nodes:list[Node]) -> tuple[Binding, ...]:
@@ -585,6 +584,8 @@ def resolve_precision(name:str, nodes:list[Node]) -> list[Node]:
                      src_a_fmt=fa.src_fmt.name, src_b_fmt=fb.src_fmt.name, dst_acc=s.dst.dtype.name)
     if isinstance(s, Pack):
       if s.dst.buf.value_range: raise ValueError("cannot pack into a contracted index buffer")
+      if s.src.dtype is dtypes.bf16 and s.dst.dtype is dtypes.f16:
+        raise ValueError("direct BF16 to FP16 pack reinterprets exponent bits. Widen to F32 first")
       acc = s.l1_acc is not False
       intermediate = s.src.dtype
       if s.dst.dtype is dtypes.fp8e4m3: intermediate = dtypes.f16  # e4m3 late conversion consumes FP16

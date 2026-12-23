@@ -27,6 +27,10 @@ A minimal, typed SSA compute-schedule language for Tenstorrent Blackhole. Kernel
 
 ## 1b. NoC Multicast, Barriers & Group Uniformity
 
+BRISC handles ordinary reads and NoC0 multicast. NCRISC handles ordinary writes and NoC1 multicast. Each RISC owns the read, credit and multicast initiators on its network. The firmware tracks NoC1 read and write completion separately.
+
+`FW_STREAM` uses mixed-radix counters for affine loop nests and flattened jobs with compatible division and remainder periods. A worker may start partway through a period. The initial byte offset includes the shard origin and the initial counter phase controls the first carry. Incompatible periods or indirect addresses fall back to a shorter stream or a single transfer.
+
 - **All-worker multicast (`all_cores()`):** Single-operation broadcast to all active workers of a launch (`1..138` / `1..120`), usable for both DRAM → L1 and L1 → L1.
 - **One-time vs streaming multicast:**
   - *One-time DRAM → all cores / rect:* `w = copy(gamma, route=all_cores())` (`FW_SHARE` for one contiguous transfer to a fresh slot, `FW_STREAM` for pitched reads).
@@ -218,22 +222,25 @@ def moe_up(hn_l1, W, ids_l1, wts_l1, act_l1, *, gate_cap=4., up_cap=25.):
   copy(act_l1, act_l1, all_cores())
 ```
 
-### Max-TFLOPS 2D-Multicast GEMM (`gemm_2d`: `grid_2d`, `loop(0, kt, slab)`, `d=2` Dst, `add=k0 > 0`)
+### 2D multicast GEMM with native activation layout
+
+The activation input groups faces as `[mb, 4, kt, 16, 16]` and the weight input as `[nb, kt, 4, 16, 16]`. Each activation transfer reads four rows with a DRAM pitch of `kt` faces. `B(la[:, k])` unpacks a column of four faces with a pitch of `slab` faces. A regular tiled `A` or `B` view can span up to four complete uncompressed faces at a pitch of 1 to 255 faces. Only Unpacker 0 supports transposition on unpack.
+
 ```python
 @kernel(cores=(13, 10))
 def gemm_2d(A_dram, B_dram, *, rm=4, rn=4, slab=8, p=3):
-  mb, nb, kt = A_dram.shape[0], B_dram.shape[0], A_dram.shape[1]
+  mb, nb, kt = A_dram.shape[0], B_dram.shape[0], A_dram.shape[2]
   C = output((mb, nb, 4, 4, 16, 16), BF16)
   for m, n, row_g, col_g in grid_2d(mb, nb, step=(rm, rn)):
     c_l1 = l1((rm, rn, 4, 4, 16, 16), C.dtype)            # matches C.dtype (BF16); for F32 slab acc, unpack+pack(BF16) before copy
     for k0 in loop(0, kt, slab):
       lb = copy(B_dram[n:n+rn, k0:k0+slab], route=col_g, d=2)
       for r in loop(rm):
-        la = copy(A_dram[m+r, k0:k0+slab], route=row_g, d=4)
+        la = copy(A_dram[m+r, :, k0:k0+slab], route=row_g, d=4)
         for j in loop(rn):
           acc = empty((4, 4, 16, 16), F32, at=0, d=2)
           for k in loop(slab):
-            acc = mm(acc, A(lb[j, k]), B(la[k]), p=p)
+            acc = mm(acc, A(lb[j, k]), B(la[:, k]), p=p)
           pack(acc, c_l1[r, j], add=k0 > 0)
     copy(c_l1, C[m:m+rm, n:n+rn])
   return C

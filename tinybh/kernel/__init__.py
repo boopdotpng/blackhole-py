@@ -1,4 +1,4 @@
-"""Standalone zero-UOp Blackhole kernel compiler, memory SSA, SFPU, RV32IM assembler, and @kernel DSL."""
+"""Blackhole kernel compiler, memory SSA, SFPU, RV32IM assembler, and @kernel DSL."""
 from tinybh.kernel.sym import (Bin, Const, Sym, Var, Where, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only,
                                sided, sym)
 from tinybh.kernel.view import Buf, View, stored_rows, tiled_shape

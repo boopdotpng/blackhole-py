@@ -62,6 +62,18 @@ The second `mm` is the last use of `b`, so the compiler releases SrcB there. Bin
 
 Worker scratch starts at `0x6000`. Code is cached above scratch and below live L1 tensors. Rebuild the firmware when changing this ABI. Run `python3 fw/bench.py --only launch` to check cache reuse on hardware.
 
+### Inspect a full training step offline
+
+```sh
+VIZ=1 python3 -m examples.train_llama3 --offline-1b --bs 16 --seq 512
+python3 -m tinybh.viz
+python3 -m tinybh.viz gemm_4x4 --asm NCRISC
+```
+
+The offline trace lists compiled binaries, static active workers, L1 usage, spills and warnings. Timings and counters require a run on silicon. Rebuild with `CCACHE_DISABLE=1 make -C fw` before running on a card. The loader checks the NoC library ABI because NCRISC now performs multicast reads as well as writes.
+
+A kernel can use `x.tiled(mb, 4, kt)` to group existing faces without moving them. `Tensor.zeros` fills dense tiled float buffers on the device. `Tensor.cast` converts between dense tiled FP32 and BF16 buffers using the packer.
+
 ### Profiling & Multi-Card TT-Link
 
 - `VIZ=1` records IR, L1/Dst placement, and hardware timings; `VIZ=2` adds Tensix PMC counters. Inspect with `python3 -m tinybh.viz [kernel] [--asm] [--workers] [--json]`.

@@ -1,4 +1,4 @@
-"""Zero-UOp inter-RISC sync edges, Dst write-port arbitration, and 5-RISC static deadlock verifier."""
+"""Inter-RISC sync edges, Dst write-port arbitration, and 5-RISC static deadlock verifier."""
 from __future__ import annotations
 from collections import defaultdict
 from heapq import heappop, heappush

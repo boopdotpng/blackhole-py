@@ -311,7 +311,7 @@ def _noc_note(img:bytes, role:str, call:int, regs:_Regs) -> str|None:
       parts = [x for x in (sym(0), f"post {c}={value(4)}" if c else None) if x]
       return f"multicast {value(1)} B from L1" + (f" ({', '.join(parts)})" if parts else "")
   if role not in ("BRISC", "NCRISC"): return None
-  direction = "DRAM -> L1" if role == "BRISC" else "L1 -> DRAM"
+  direction = "DRAM -> L1" if role == "BRISC" else "L1 -> DRAM or NoC1 multicast read"
   post = f", post {c}={value(5)}" if (c := ctrl(4)) else ""
   if call == cfg.FW_STREAM: return f"NoC stream {direction}, {value(1)} stream(s) @ {ctrl(0) or 'a0'}"
   if call == cfg.FW_SHARE: return f"DRAM -> L1 multicast, {value(3)} B{post}"

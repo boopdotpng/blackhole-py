@@ -35,28 +35,29 @@
 // `jalr ra, FW_*(zero)` with the standard calling convention (they preserve t1..t6).
 #define LIB_BASE         0x200
 #define LIB_END          0x3A00
-#define FLAG_STAGE       (LIB_END - 0x200) // lib.c flag_line: 3 rings of 8 x 16 B
+#define FLAG_STAGE       (LIB_END - 0x200) // lib.c flag_line: 2 rings of 8 x 16 B
 #define SEND_STAGE       (LIB_END - 0x80)   // lib.c fw_send: a 16 B flag line per transfer of NCRISC's queue
 #define FW_ATOMIC        (LIB_BASE + 0x04)  // (addr, delta, response_line): acknowledged 32-bit NoC increment
 #define FW_WAIT          (LIB_BASE + 0x08)  // (addr, target): wait for *addr >= target, or drain when addr == 0
 #define FW_BCAST         (LIB_BASE + 0x0C)  // (addr, size, rect_niu [, sent, val]): size==0 -> atomic_inc; bit25 -> all active workers
 #define RECT_ALL         (1u << 25)         // rect_niu flag: multicast to all active workers of the launch (bit 24 picks NIU)
 #define FW_SEND          (LIB_BASE + 0x10)  // (coord, dst, src, size, flag, val, post_addr, post_val): NCRISC: L1 -> tile coord's L1, then *flag = val there
-#define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): BRISC: read, then FW_BCAST once it lands
+#define FW_SHARE         (LIB_BASE + 0x14)  // (buf_ptr, off, local, size, sent, val, rect_niu): read on the selected NoC, then FW_BCAST once it lands
 #define FW_STREAM        (LIB_BASE + 0x18)  // (const Stream *, u32 n): N concurrent 1D/2D/N-D DMA / Share streams in one call
 #define FW_EXCHANGE      (LIB_BASE + 0x1C)  // (src, dst, size, workers, desc): multi-link worker L1 exchange over ERISC1
 #define FW_PMC           (LIB_BASE + 0x20)  // BRISC: start (0) or stop and save (dispatch slot)
 // FW_STREAM's argument (20 u32s = 80 B per stream, array of `n` streams in L1):
 //   `total` slots, advancing in L1 by `slot_step` (0 => rows>1 ? rows*l1_stride : size) over a ring of `depth` slots.
 //   1D (rows <= 1): `size` bytes at `off` + odometer(dims_ptr, ndims = 1 + ((flags>>8)&7)); 1D uses `step` directly.
+//   phase initializes the mixed-radix indices. off already addresses the first transfer of the shard.
 //   2D (rows > 1): `rows` rows of `size` bytes, `pitch` apart in DRAM and `l1_stride` apart in L1.
-//   in == 0: always ready; else BRISC waits *in >= first + i + 1 - depth, NCRISC waits *in >= first + i + 1.
+//   in == 0: always ready; else reads wait *in >= first + i + 1 - depth, writes wait *in >= first + i + 1.
 //   rect: multicast leader (bcast slot then *out = first + i + 1); each of depth slots gets one atomic counter at cred + 16*slot.
 //   flags & STREAM_PEER: Share peer mode (no DMA; waits *in >= first + i + 1 and credits slot (first + i) % depth on tile rect).
 #define STREAM_MAX_DIMS    6
 #define STREAM_MAX_STREAMS 8
 #define STREAM_PEER        (1u << 0)
-#define STREAM_FIELDS u32 buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, reserved, \
+#define STREAM_FIELDS u32 buf_ptr, off, step, local, size, depth, total, in, out, first, rect, cred, peers, phase, \
                           rows, pitch, l1_stride, slot_step, flags, dims_ptr;
 // A u64 buffer address naming a tile's L1 (high word): FW_STREAM then reads (BRISC) or write (NCRISC) that tile, `off` its L1 address
 #define TILE_ADDR(coord) (1u << 30 | (coord))
