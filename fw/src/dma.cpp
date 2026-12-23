@@ -21,7 +21,8 @@ void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
   u32 chunks = (size - first + stride - 1) / stride;
   auto at = [](u32 i) { return first + i * stride; };
   auto issue_read = [&](u32 i) {
-    noc_move(NIU, 0, rd_tid(i % DMA_SLOTS), DMA_CAP, src_lo, src_hi, at(i), min_v(size - at(i), DMA_BATCH), staging(base + i % DMA_SLOTS));
+    u32 s = i % DMA_SLOTS;
+    noc_move(NIU, 0, rd_tid(s), DMA_CAP, src_lo, src_hi, at(i), min_v(size - at(i), DMA_BATCH), staging(base + s));
   };
   for (u32 i = 0; i < DMA_SLOTS - 1 && i < chunks; i++) issue_read(i);
   for (u32 i = 0; i < chunks; i++) {
@@ -42,16 +43,17 @@ void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
   u32 chunks = (size + DMA_BATCH - 1) / DMA_BATCH;
   if constexpr (NIU == 0) {
     auto issue = [&](u32 j) {
-      noc_move(0, 0, src_tid(j & 3), DMA_CAP, src_lo, src_hi, j * DMA_BATCH, min_v(size - j * DMA_BATCH, DMA_BATCH), staging(j & 3));
+      u32 s = j % DMA_SLOTS, at = j * DMA_BATCH;
+      noc_move(0, 0, src_tid(s), DMA_CAP, src_lo, src_hi, at, min_v(size - at, DMA_BATCH), staging(s));
     };
     u32 issued = 0;
     for (u32 i = 0; i < chunks; i++) {
       if (issued == i) {
-        WAIT_SLOW(i - read32(DMA_PIPE_CONS) < 4);
+        WAIT_SLOW(i - read32(DMA_PIPE_CONS) < DMA_SLOTS);
         issue(issued++);
       }
-      while (issued < chunks && issued < i + 4 && issued - read32(DMA_PIPE_CONS) < 4) issue(issued++);
-      noc_wait(0, src_tid(i & 3), 1);
+      while (issued < chunks && issued < i + DMA_SLOTS && issued - read32(DMA_PIPE_CONS) < DMA_SLOTS) issue(issued++);
+      noc_wait(0, src_tid(i % DMA_SLOTS), 1);
       write32(DMA_PIPE_PROD, i + 1);
       fence();
     }
@@ -59,7 +61,7 @@ void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
     for (u32 i = 0; i < chunks; i++) {
       WAIT_SLOW(read32(DMA_PIPE_PROD) > i);
       u32 at = i * DMA_BATCH, n = min_v(size - at, DMA_BATCH);
-      noc_move(1, 1, 3, DMA_CAP, dst_lo, dst_hi, at, n, staging(i & 3));
+      noc_move(1, 1, 3, DMA_CAP, dst_lo, dst_hi, at, n, staging(i % DMA_SLOTS));
       noc_wait(1, 3, 0);
       write32(DMA_PIPE_CONS, i + 1);
       fence();
@@ -107,50 +109,47 @@ void drain_links() {
   link_n = 0;
 }
 
-void hcq_copy(const u32 *p) {
-  u32 seq = ++copies;
+u32 start_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   write32(DMA_PIPE_PROD, 0);
   write32(DMA_PIPE_CONS, 0);
-  for (u32 i = 0; i < 5; i++) write32(DMA_COPY_DESC + 4 * i, p[2 + i]);
+  write_words(DMA_COPY_DESC, dst_lo, dst_hi, src_lo, src_hi, size);
   fence();
-  write32(DMA_COPY_GO, seq);
+  write32(DMA_COPY_GO, ++copies);
+  return copies;
+}
+
+void hcq_copy(const u32 *p) {
+  u32 seq = start_copy(p[2], p[3], p[4], p[5], p[6]);
   dma_copy(p[2], p[3], p[4], p[5], p[6]);
   WAIT_SLOW(read32(DMA_COPY_DONE) == seq);
 }
 
-constexpr u32 push_slot(u32 s) { return DMA_STAGING + (s & 7u) * 0x5000; }
+void start_link(u32 eth, u32 flags, u32 lo, u32 hi, u32 size) {
+  write_words(DMA_SCRATCH, flags, lo, hi, size);
+  fence();
+  noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
+  write32(DMA_SCRATCH, ++link_seq);
+  noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
+  link_pend[link_n++] = {eth, link_seq};
+}
+
+constexpr u32 push_slot(u32 s) { return DMA_STAGING + s * 0x5000; }
 
 // NCRISC (NoC1, dram_port 2): stream 16 KiB DRAM slots into push_slot(0..7) for dma0's NoC0 ERISC push.
 [[maybe_unused]] void dma_pull_for_link(u32 lo, u32 hi, u32 size) {
-  u32 slots = (size + LINK_BYTES - 1) / LINK_BYTES;
+  u32 slots = link_count(size);
   u32 base_page = (lo >> 12) | ((hi & 255u) << 20);
-  auto *rc = cmd_buf(1, READ_BUF);
-  u32 issued = 0, rd_end[8] = {};
+  u32 issued = 0, rd_end[LINK_SLOTS] = {};
   for (u32 i = 0; i < slots; i++) {
-    if (issued == i) WAIT_FAST(i - read32(DMA_PIPE_CONS) < 8);
-    while (issued < slots && issued < i + 4 && issued - read32(DMA_PIPE_CONS) < 8) {
-      u32 s = issued & 7u, at = issued * LINK_BYTES, n = min_v(size - at, LINK_BYTES), loc = push_slot(s);
-      if (n == LINK_BYTES) {
-        u32 page = base_page + (at >> 12);
-        noc_room(1, READ_BUF, 4);
-        rc->packet_tag = (8u + s) << 10;
-        rc->at_len_be = 4096;
-        #pragma clang loop unroll(full)
-        for (u32 k = 0; k < 4; k++) {
-          rc->targ_lo = dram_offset8(page + k);
-          rc->targ_coord = dram_ports[dram_bank8(page + k)][2];
-          rc->ret_lo = loc + 4096 * k;
-          rc->cmd_ctrl = 1;
-        }
-        Q->pushed[1][READ_BUF] += 4;
-        Q->limit[1][READ_BUF] = Q->pushed[1][READ_BUF];
-      } else {
-        noc_move(1, 0, 8u + s, 0, lo, hi, at, n, loc);
-      }
-      rd_end[s] = Q->pushed[1][READ_BUF];
+    if (issued == i) WAIT_FAST(i - read32(DMA_PIPE_CONS) < LINK_SLOTS);
+    while (issued < slots && issued < i + 4 && issued - read32(DMA_PIPE_CONS) < LINK_SLOTS) {
+      u32 s = link_slot(issued), at = issued * LINK_BYTES, n = min_v(size - at, LINK_BYTES), loc = push_slot(s);
+      if (n == LINK_BYTES) move_link_pages<READ_BUF, 2>(8u + s, base_page + (at >> 12), loc);
+      else noc_move(1, 0, 8u + s, 0, lo, hi, at, n, loc);
+      rd_end[s] = Q->fifo[1][READ_BUF].pushed;
       issued++;
     }
-    u32 s = i & 7u;
+    u32 s = link_slot(i);
     fence();
     while (!noc_initiated(1, READ_BUF, rd_end[s])) {}
     fence();
@@ -166,36 +165,16 @@ void dma_push_link(u32 eth_coord, u32 lo, u32 hi, u32 size) {
   noc_read(LINK_BOX, eth, 0, 16, DMA_SCRATCH);
   u32 first = read32(DMA_SCRATCH + 12);
   write32(DMA_LINK_CRED, 0);
-  write32(DMA_PIPE_PROD, 0);
-  write32(DMA_PIPE_CONS, 0);
-  // Start NCRISC (dma1) pulling from DRAM on NoC1 (dram_port 2, row y=11).
-  u32 copy_seq = ++copies;
-  write32(DMA_COPY_DESC + 0, 0);
-  write32(DMA_COPY_DESC + 4, 0);  // dst == 0 signals dma_pull_for_link
-  write32(DMA_COPY_DESC + 8, lo);
-  write32(DMA_COPY_DESC + 12, hi);
-  write32(DMA_COPY_DESC + 16, size);
-  fence();
-  write32(DMA_COPY_GO, copy_seq);
+  // A zero destination tells NCRISC to feed the link instead of copying to memory.
+  u32 copy_seq = start_copy(0, 0, lo, hi, size);
+  start_link(eth, LINK_TX | LINK_PUSHED, noc_coord(1), 0, size);
 
-  // Start ERISC1 in pushed TX mode.
-  u32 req = ++link_seq;
-  write32(DMA_SCRATCH + 0, 1u | (1u << 2));  // tx | pushed
-  write32(DMA_SCRATCH + 4, noc_coord(1));
-  write32(DMA_SCRATCH + 8, 0);
-  write32(DMA_SCRATCH + 12, size);
-  fence();
-  noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
-  write32(DMA_SCRATCH, req);
-  noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
-  link_pend[link_n++] = {eth, req};
-
-  u32 slots = (size + LINK_BYTES - 1) / LINK_BYTES;
+  u32 slots = link_count(size);
   auto *wc = cmd_buf(0, WRITE_BUF);
-  u32 cons = 0, sent = 0, wr_end[8] = {};
+  u32 cons = 0, sent = 0, wr_end[LINK_SLOTS] = {};
   auto retire_writes = [&]() {
     while (cons < sent) {
-      u32 ws = cons & 7u;
+      u32 ws = link_slot(cons);
       fence();
       if (!noc_initiated(0, WRITE_BUF, wr_end[ws])) break;
       fence();
@@ -207,57 +186,43 @@ void dma_push_link(u32 eth_coord, u32 lo, u32 hi, u32 size) {
   for (u32 i = 0; i < slots; i++) {
     while (read32(DMA_PIPE_PROD) <= i) { retire_writes(); fence(); }
     while (read32(DMA_LINK_CRED) <= i) { retire_writes(); fence(); }
-    u32 s = i & 7u, seq = first + i, es = link_slot(seq), n = min_v(size - i * LINK_BYTES, LINK_BYTES);
+    u32 s = link_slot(i), seq = first + i, es = link_slot(seq), n = min_v(size - i * LINK_BYTES, LINK_BYTES);
     u32 loc = push_slot(s);
-    write32(loc + LINK_BYTES + 0,  seq);
-    write32(loc + LINK_BYTES + 4,  n);
+    write_words(loc + LINK_BYTES, seq, n);
     write32(loc + LINK_BYTES + 16, seq);
     write32(loc + LINK_BYTES + 32, seq);
     write32(loc + LINK_BYTES + 48, seq);
     readback(loc + LINK_BYTES + 48);
     noc_room(0, WRITE_BUF, 2);
     wc->packet_tag = (8u + s) << 10;
-    wc->ret_coord = eth_coord;
-    wc->targ_lo = loc;
-    wc->ret_lo = link_tx(es);
-    wc->at_len_be = n;
+    wc->ret.coord = eth_coord;
+    wc->set_range(loc, link_tx(es), n);
     wc->cmd_ctrl = 1;
-    wc->targ_lo = loc + LINK_BYTES;
-    wc->ret_lo = link_ready(es);
-    wc->at_len_be = 64;
+    wc->set_range(loc + LINK_BYTES, link_ready(es), 64);
     wc->cmd_ctrl = 1;
-    Q->pushed[0][WRITE_BUF] += 2;
-    Q->limit[0][WRITE_BUF] = Q->pushed[0][WRITE_BUF];
-    wr_end[s] = Q->pushed[0][WRITE_BUF];
+    Q->fifo[0][WRITE_BUF].commit(2);
+    wr_end[s] = Q->fifo[0][WRITE_BUF].pushed;
     sent = i + 1;
     retire_writes();
   }
   while (cons < slots) { retire_writes(); fence(); }
-  for (u32 s = 0; s < 8; s++) noc_wait(0, 8u + s, 1);
+  for (u32 s = 0; s < LINK_SLOTS; s++) noc_wait(0, 8u + s, 1);
   WAIT_FAST(read32(DMA_COPY_DONE) == copy_seq);
 }
 
 void hcq_link(const u32 *p) {
-  if (p[4]) {
-    u32 eth = tile_addr(p[5]);
+  u32 flags = p[1], lo = p[2], hi = p[3], size = p[4], coord = p[5];
+  if (size) {
+    u32 eth = tile_addr(coord);
     if (link_n == MAX_LINK_PEND) drain_links();
     for (u32 i = 0; i < link_n; i++) if (link_pend[i].eth == eth) { drain_links(); break; }
-    // On a multi-link transmit wave, push the final link over NoC0 from DMA core so two ERISC1s
-    // on row y=1 don't share the single NoC1 horizontal link (85 GB/s ceiling -> ~97 GB/s).
-    if (link_n && (p[1] & 1u) && !(p[1] & 2u) && dram_banks == 8 && (p[3] >> 31) && !(p[2] & 4095u) && p[4] >= LINK_BYTES) {
-      dma_push_link(p[5], p[2], p[3], p[4]);
-      drain_links();
-      return;
-    }
-    u32 seq = ++link_seq;
-    for (u32 i = 0; i < 4; i++) write32(DMA_SCRATCH + i * 4, p[i + 1]);
-    fence();
-    noc_write(LINK_DESC, eth, DMA_SCRATCH, 16);
-    write32(DMA_SCRATCH, seq);
-    noc_write(LINK_REQ, eth, DMA_SCRATCH, 4);
-    link_pend[link_n++] = {eth, seq};
+    // Push the last TX over NoC0 so two ERISCs on row 1 don't share one NoC1 wire.
+    bool last_tx = link_n && (flags & LINK_TX) && !(flags & LINK_ASYNC);
+    if (last_tx && dram_banks == 8 && (hi >> 31) && !(lo & 4095u) && size >= LINK_BYTES)
+      dma_push_link(coord, lo, hi, size);
+    else start_link(eth, flags, lo, hi, size);
   }
-  if (!(p[1] & 2u)) drain_links();
+  if (!(flags & LINK_ASYNC)) drain_links();
 }
 
 [[maybe_unused]] void packet(const u32 *p) {
@@ -272,8 +237,7 @@ void hcq_link(const u32 *p) {
 extern "C" NORETURN _dma_boot() {
   configure_csr(0);
   if constexpr (NIU == 0) invalidate_icache();
-  u32 b = read32(DRAM_BANKS_ADDR);
-  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
+  dram_banks = bank_count();
   noc_init(NIU);
   if constexpr (NIU == 1) {
     write32(DMA_NCRISC_SYNC, 2);
@@ -282,10 +246,10 @@ extern "C" NORETURN _dma_boot() {
       u32 go;
       WAIT_SLOW((go = read32(DMA_COPY_GO)) != seq);
       seq = go;
-      u32 d0 = read32(DMA_COPY_DESC + 0), d1 = read32(DMA_COPY_DESC + 4), d2 = read32(DMA_COPY_DESC + 8),
-          d3 = read32(DMA_COPY_DESC + 12), d4 = read32(DMA_COPY_DESC + 16);
-      if (!(d0 | d1)) dma_pull_for_link(d2, d3, d4);
-      else if (!((d0 | d2) & 63u)) dma_copy(d0, d1, d2, d3, d4);
+      u32 dst_lo = read32(DMA_COPY_DESC), dst_hi = read32(DMA_COPY_DESC + 4);
+      u32 src_lo = read32(DMA_COPY_DESC + 8), src_hi = read32(DMA_COPY_DESC + 12), size = read32(DMA_COPY_DESC + 16);
+      if (!(dst_lo | dst_hi)) dma_pull_for_link(src_lo, src_hi, size);
+      else if (!((dst_lo | src_lo) & 63u)) dma_copy(dst_lo, dst_hi, src_lo, src_hi, size);
       fence();
       write32(DMA_COPY_DONE, seq);
     }

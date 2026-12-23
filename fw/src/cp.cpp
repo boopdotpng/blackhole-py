@@ -32,7 +32,7 @@ bool slot_valid[PROG_SLOTS];
 u32 running_slot;
 
 void drain() {
-  WAIT_FAST(static_cast<s32>(read32(CP_WORK_DONE) - target) >= 0);
+  WAIT_FAST(!before(read32(CP_WORK_DONE), target));
 }
 
 void evict() {
@@ -96,7 +96,10 @@ u32 place_code(const CacheEntry &e, u32 active, u32 &flags) {
   return base;
 }
 
-void exec(const ExecPkt &ep) {
+void exec(const u32 *packet) {
+  const auto &ep = *reinterpret_cast<const ExecPkt *>(packet);
+  // Inline arguments may extend past the first packet's eight payload words.
+  const auto *payload = packet + offsetof(ExecPkt, payload) / sizeof(u32);
   const auto &e = lookup_or_fetch(ep);
   const auto *hdr = reinterpret_cast<const ProgramHdr *>(e.addr);
   u32 parity = ++seq & 1u;
@@ -110,11 +113,11 @@ void exec(const ExecPkt &ep) {
     u32 rounded = (args + 31u) & ~31u;
     for (u32 off = 0; off < rounded; off += 32) {
       #pragma clang loop unroll(full)
-      for (u32 i = 0; i < 8; i++) stage->args[off / 4 + i] = ep.payload[off / 4 + i];
+      for (u32 i = 0; i < 8; i++) stage->args[off / 4 + i] = payload[off / 4 + i];
     }
     args = rounded;
   } else if (args) {
-    noc_read(ep.payload[0], ep.payload[1], 0, args, reinterpret_cast<u32>(stage->args));
+    noc_read(payload[0], payload[1], 0, args, reinterpret_cast<u32>(stage->args));
   }
 
   #pragma clang loop unroll(full)
@@ -132,19 +135,15 @@ void exec(const ExecPkt &ep) {
   write32(go, 0x80000000u | (seq << 1) | parity);
   readback(go);
 
-  WorkerRect r;
-  worker_rect(r, active, 0, 4);
-  broadcast_rect(r, DISPATCH_SLOT0 + parity * DISPATCH_SLOT_BYTES, reinterpret_cast<u32>(stage), SLOT_ARGS + args);
+  broadcast_workers(DISPATCH_SLOT0 + parity * DISPATCH_SLOT_BYTES, reinterpret_cast<u32>(stage), SLOT_ARGS + args, active);
 
   // Arm STEP_EPOCH on MCAST_BUF (RET_COORD, CTRL, BRCST_EXCLUDE, PACKET_TAG stay set from slot push).
   auto *c = cmd_buf(0, MCAST_BUF);
-  c->targ_lo = go;
-  c->ret_lo = STEP_EPOCH;
-  c->at_len_be = 4;
+  c->set_range(go, STEP_EPOCH, 4);
   noc_room(0, MCAST_BUF, 1);
   drain();
   c->cmd_ctrl = 1;
-  Q->limit[0][MCAST_BUF] = ++Q->pushed[0][MCAST_BUF];
+  Q->fifo[0][MCAST_BUF].commit(1);
   target += (active + GRID_ROWS - 1) / GRID_ROWS;
   write32(STEP_EPOCH, read32(go));
 }
@@ -159,7 +158,7 @@ void packet(const u32 *p) {
     pmc_active = 0;
     if (p[0] == PKT_TIMESTAMP) return;
   }
-  if (p[0] == PKT_EXEC) return exec(*reinterpret_cast<const ExecPkt *>(p));
+  if (p[0] == PKT_EXEC) return exec(p);
   if (p[0] != PKT_WAIT) drain();
   if (p[0] == PKT_TIMESTAMP) { pmc_lo = p[4]; pmc_hi = p[5]; }
   queue_packet(p, CP_SCRATCH);
@@ -170,8 +169,7 @@ void packet(const u32 *p) {
 extern "C" NORETURN cp_main() {
   configure_csr(0);
   invalidate_icache();
-  u32 b = read32(DRAM_BANKS_ADDR);
-  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
+  dram_banks = bank_count();
   noc_init(0);
   u32 right = noc_coord(0) & 63u;
   workers = (right - 2) * GRID_ROWS - 2;

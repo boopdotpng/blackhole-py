@@ -2,13 +2,9 @@
 #pragma once
 #include "mmio.hpp"
 
+struct NocAddr { volatile u32 lo, mid, coord; };
 struct NocCmdBuf {
-  volatile u32 targ_lo;        // 0x00
-  volatile u32 targ_mid;       // 0x04
-  volatile u32 targ_coord;     // 0x08
-  volatile u32 ret_lo;         // 0x0C
-  volatile u32 ret_mid;        // 0x10
-  volatile u32 ret_coord;      // 0x14
+  NocAddr targ, ret;           // 0x00, 0x0C
   volatile u32 packet_tag;     // 0x18
   volatile u32 ctrl;           // 0x1C
   volatile u32 at_len_be;      // 0x20
@@ -17,14 +13,12 @@ struct NocCmdBuf {
   volatile u32 brcst_exclude;  // 0x2C
   volatile u32 pad[4];         // 0x30..0x3C
   volatile u32 cmd_ctrl;       // 0x40
+
+  void set_range(u32 src, u32 dst, u32 bytes) { targ.lo = src; ret.lo = dst; at_len_be = bytes; }
 };
 static_assert(offsetof(NocCmdBuf, cmd_ctrl) == 0x40);
 
 enum CmdBufIdx : u32 { MCAST_BUF = 0, READ_BUF = 1, WRITE_BUF = 2, ATOMIC_BUF = 3 };
-enum CmdWord : u32 {
-  TARG_LO = 0, TARG_MID = 1, TARG_COORD = 2, RET_LO = 3, RET_MID = 4, RET_COORD = 5,
-  PACKET_TAG = 6, CTRL = 7, AT_LEN_BE = 8, AT_LEN_BE_1 = 9, AT_DATA = 10, BRCST_EXCLUDE = 11, CMD_CTRL = 16,
-};
 
 constexpr u32 noc_regs(u32 niu) { return NOC0_REGS + niu * NOC_INSTANCE_OFFSET; }
 INLINE NocCmdBuf *cmd_buf(u32 niu, u32 buf) {
@@ -38,6 +32,10 @@ constexpr bool is_tile(u32 hi) { return (hi >> 30) == 1; }
 
 extern const u16 dram_ports[DRAM_BANKS][3];
 extern u32 dram_banks;
+INLINE u32 bank_count(u32 addr = DRAM_BANKS_ADDR) {
+  u32 banks = read32(addr);
+  return (banks == 7 || banks == 8) ? banks : DRAM_BANKS;
+}
 
 // 4 KiB DRAM page striping with optional bank swizzle (8 banks on p150, 7 on p100a)
 INLINE u32 dram_bank8(u32 page) {
@@ -51,22 +49,19 @@ INLINE u32 div7(u32 p) {
   u32 q = static_cast<u32>((static_cast<u64>(p) * 0x24924925ull) >> 32);
   return (((p - q) >> 1) + q) >> 2;
 }
-INLINE void dram_page(u32 page, u32 banks, u32 &off, u32 &bank) {
-  if (__builtin_expect(banks == 8, 1)) {
-    off = (page >> 3) << 12;
-    bank = dram_bank8(page);
-  } else {
-    u32 q = div7(page), r = page - q * 7;
-    off = q << 12;
-#ifdef TT_DRAM_SWIZZLE
-    r += q & 3u;
-    if (r >= 7) r -= 7;
-#endif
-    bank = r;
-  }
-}
 INLINE u32 dram_offset8(u32 page) { return (page >> 3) << 12; }
-INLINE u32 dram_port(u32 niu, u32 bank) { return dram_ports[bank][niu]; }
+INLINE u32 dram_port(u32 port, u32 bank) { return dram_ports[bank][port]; }
+
+struct DramPage { u32 offset, bank; };
+INLINE DramPage dram_page(u32 page, u32 banks) {
+  if (banks == 8) [[likely]] return {dram_offset8(page), dram_bank8(page)};
+  u32 q = div7(page), r = page - q * 7;
+#ifdef TT_DRAM_SWIZZLE
+  r += q & 3u;
+  if (r >= 7) r -= 7;
+#endif
+  return {q << 12, r};
+}
 
 // Per-RISC NIU FIFO + async transfer queue state in private LOCAL_MEM.
 inline constexpr u32 QN   = 8;
@@ -79,57 +74,77 @@ struct Transfer {
   u32 pad[2];
 };
 
+struct Fifo {
+  u32 pushed, limit;
+
+  // Direct commands bypass the cached free-space check. Refresh it on the next push.
+  void forget() { limit = pushed; }
+  void commit(u32 n) { pushed += n; forget(); }
+};
+
+struct StreamPort {
+  NocCmdBuf *cmd;
+  NocAddr *remote, *local;
+
+  void address(u32 page, u32 within, u32 at, u32 banks) const;
+};
+
 struct Queue {
-  u32 pushed[2][4];
-  u32 limit[2][4];
-  u32 issued, retired;
-  u32 initiated;
-  u32 niu;
-  u32 cmd, remote, local;
-  u32 *count;
-  u32 outstanding;
-  u32 avail_shift, align;
+  Fifo fifo[2][4];
+  u32 issued, retired, initiated, niu;
+  StreamPort stream;
+  Fifo *own;
+  u32 outstanding, avail_shift, align;
   Transfer e[QN];
   u16 port[16];
-  u32 reads;
-  u32 banks;
-  u32 stage_tid;
+  u32 reads, banks, stage_tid;
   u32 flag_end[2][2], flag_idx[2];
 
-  inline __attribute__((always_inline)) u16 dram_coord(u32 bank, u32 page) const { return port[bank | (page & 8u)]; }
+  u16 dram_coord(u32 bank, u32 page) const { return port[bank | (page & 8u)]; }
 };
 #define Q (reinterpret_cast<Queue *>(LOCAL_MEM))
+
+inline void StreamPort::address(u32 page, u32 within, u32 at, u32 banks) const {
+  auto [off, bank] = dram_page(page, banks);
+  remote->lo = off + within;
+  remote->coord = Q->dram_coord(bank, page);
+  local->lo = at;
+}
 
 INLINE void wait_zero(u32 counter) { while (read32(counter)) {} fence(); }
 INLINE u32 noc_coord(u32 niu) { return read32(node_id_reg(niu)) & 0xFFFu; }
 INLINE u32 noc_free(u32 niu, u32 buf) { return (read32(noc_regs(niu) + NOC_CMD_BUF_AVAIL) >> (8 * buf)) & 0xFFu; }
 INLINE u32 noc_ctrl_busy(u32 niu, u32 buf) { return cmd_buf(niu, buf)->cmd_ctrl & 1u; }
-INLINE u32 noc_left(u32 niu, u32 buf) { return Q->pushed[niu][buf] - (16u - noc_free(niu, buf)); }
+INLINE u32 noc_left(u32 niu, u32 buf) { return Q->fifo[niu][buf].pushed - (16u - noc_free(niu, buf)); }
 INLINE bool noc_initiated(u32 niu, u32 buf, u32 end) {
   u32 left = noc_left(niu, buf);
-  return !noc_ctrl_busy(niu, buf) && static_cast<s32>(left - end) >= 0;
+  return !noc_ctrl_busy(niu, buf) && !before(left, end);
 }
 
-INLINE void noc_push(u32 niu, u32 buf, u32 &pushed, u32 &limit) {
-  if (__builtin_expect(pushed == limit, 0)) {
+INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
+  if (fifo.pushed == fifo.limit) [[unlikely]] {
     fence();
-    u32 m;
-    while (!(m = noc_free(niu, buf))) {}
-    limit = pushed + m;
+    u32 n;
+    while (!(n = free_slots())) {}
+    fifo.limit = fifo.pushed + n;
   }
-  ++pushed;
-  cmd_buf(niu, buf)->cmd_ctrl = 1;
+  ++fifo.pushed;
+  cmd->cmd_ctrl = 1;
 }
-INLINE void noc_issue(u32 niu, u32 buf) { noc_push(niu, buf, Q->pushed[niu][buf], Q->limit[niu][buf]); }
+INLINE void noc_push(u32 niu, u32 buf, Fifo &fifo) {
+  push_cmd(cmd_buf(niu, buf), fifo, [=] { return noc_free(niu, buf); });
+}
+INLINE void noc_issue(u32 niu, u32 buf) { noc_push(niu, buf, Q->fifo[niu][buf]); }
 INLINE void noc_room(u32 niu, u32 buf, u32 n) { fence(); while (noc_free(niu, buf) < n) {} }
 INLINE void noc_drain(u32 niu, u32 buf) {
   fence();
   while (noc_free(niu, buf) != 16 || noc_ctrl_busy(niu, buf)) {}
-  Q->limit[niu][buf] = Q->pushed[niu][buf] + 16;
+  auto &fifo = Q->fifo[niu][buf];
+  fifo.limit = fifo.pushed + 16;
 }
 INLINE void q_reset(u32 niu) {
   Q->issued = Q->retired = 0;
-  Q->initiated = Q->pushed[niu][niu ? WRITE_BUF : READ_BUF];
+  Q->initiated = Q->fifo[niu][niu ? WRITE_BUF : READ_BUF].pushed;
   Q->stage_tid = QTID;
 }
 
@@ -148,25 +163,20 @@ void queue_packet(const u32 *p, u32 scratch);
 NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p));
 
 struct WorkerRect { u32 coord, ctrl, excl; };
-void worker_rect(WorkerRect &r, u32 workers, u32 niu, u32 vc);
-void broadcast_rect(const WorkerRect &r, u32 addr, u32 local, u32 size);
+WorkerRect worker_rect(u32 workers, u32 niu, u32 vc);
 void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers);
 
 // Shared between worker.cpp and loops.cpp
 INLINE u32 tbusy(u32 n) { return read32(Q->outstanding + (n % QN) * 4); }
-INLINE void own_push(u32 cmd, u32 &pushed, u32 &limit) {
-  if (__builtin_expect(pushed == limit, 0)) {
-    fence();
-    u32 m;
-    while (!(m = (read32(cmd + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu)) {}
-    limit = pushed + m;
-  }
-  ++pushed;
-  write32(cmd + 4 * CMD_CTRL, 1);
+INLINE u32 own_free(NocCmdBuf *cmd) {
+  return (read32(reinterpret_cast<u32>(cmd) + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu;
 }
+INLINE void own_push(NocCmdBuf *cmd, Fifo &fifo) { push_cmd(cmd, fifo, [=] { return own_free(cmd); }); }
 INLINE u32 unit_offset(u32 a) { return ((a >> 11) << 12) + ((a & 255u) << 4); }
-INLINE u32 unit_coord(u32 ports, u32 a) {
-  return *reinterpret_cast<const u16 *>(ports + ((dram_bank8(a >> 8) << 1) | ((a >> 7) & 16u)));
+INLINE u32 unit_coord(const u16 *ports, u32 a) {
+  // In 16-byte units, alternate ports at 512 B and 64 KiB without changing banks.
+  u32 half = ((a >> 2) ^ (a >> 9)) & 8u;
+  return ports[dram_bank8(a >> 8) | half];
 }
 
 void q_retire();

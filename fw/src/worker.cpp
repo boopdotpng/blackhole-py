@@ -48,38 +48,38 @@ static u32 flag_line(u32 niu, u32 buf, u32 &tid) {
     do fence(); while (!noc_initiated(niu, buf, Q->flag_end[niu][half]));
     wait_zero(outgoing_reg(niu, 3 + half));
   }
-  Q->flag_end[niu][half] = Q->pushed[niu][buf] + 1;
+  Q->flag_end[niu][half] = Q->fifo[niu][buf].pushed + 1;
   return FLAG_STAGE + niu * 128 + idx * 16;
 }
 
-static void bcast_send(u32 addr, u32 size, u32 niu, u32 coord, u32 ctrl, u32 excl, u32 sent, u32 val) {
-  u32 buf = MCAST_BUF, pushed = Q->pushed[niu][buf], tid;
+static void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sent, u32 val) {
+  u32 buf = MCAST_BUF, tid;
   auto *c = cmd_buf(niu, buf);
-  c->ret_coord = coord;
-  c->ctrl = ctrl;
-  if (__builtin_expect(excl != 0, 0)) c->brcst_exclude = excl;
+  c->ret.coord = r.coord;
+  c->ctrl = r.ctrl;
+  if (r.excl) [[unlikely]] c->brcst_exclude = r.excl;
   if (size) {
-    if (__builtin_expect(size <= 16 && !(addr & 15u), 0)) {
+    if (size <= 16 && !(addr & 15u)) [[unlikely]] {
       u32 line = flag_line(niu, buf, tid);
       #pragma clang loop unroll(disable)
       for (u32 i = 0; i < size; i += 4) write32(line + i, read32(addr + i));
       readback(line + ((size - 1) & ~3u));
-      c->targ_lo = line;
-      c->ret_lo = addr;
+      c->targ.lo = line;
+      c->ret.lo = addr;
       c->packet_tag = tid << 10;
       c->at_len_be = size;
       noc_issue(niu, buf);
     } else {
+      auto fifo = Q->fifo[niu][buf];
       c->packet_tag = 2u << 10;
       for (;;) {
         u32 n = min_v(size, NOC_MAX_BURST);
-        c->targ_lo = addr; c->ret_lo = addr;
-        c->at_len_be = n;
-        noc_push(niu, buf, pushed, Q->limit[niu][buf]);
+        c->set_range(addr, addr, n);
+        noc_push(niu, buf, fifo);
         if (!(size -= n)) break;
         addr += n;
       }
-      Q->pushed[niu][buf] = pushed;
+      Q->fifo[niu][buf] = fifo;
     }
   }
   if (sent) {
@@ -87,21 +87,19 @@ static void bcast_send(u32 addr, u32 size, u32 niu, u32 coord, u32 ctrl, u32 exc
     u32 at = flag_line(niu, buf, tid) + (sent & 15u);
     write32(at, val);
     readback(at);
-    c->targ_lo = at;
-    c->ret_lo = sent;
+    c->targ.lo = at;
+    c->ret.lo = sent;
     c->packet_tag = tid << 10;
     c->at_len_be = 4;
     noc_issue(niu, buf);
   }
-  if (__builtin_expect(excl != 0, 0)) c->brcst_exclude = 0;
+  if (r.excl) [[unlikely]] c->brcst_exclude = 0;
 }
 
 static COLD void bcast_all_workers(u32 addr, u32 size, u32 niu, u32 sent, u32 val) {
   u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;
   if (active <= 1) { if (sent) write32(sent, val); return; }
-  WorkerRect r;
-  worker_rect(r, active, niu, 5);
-  bcast_send(addr, size, niu, r.coord, r.ctrl, r.excl, sent, val);
+  bcast_send(addr, size, niu, worker_rect(active, niu, 5), sent, val);
 }
 
 static __attribute__((noinline)) void broadcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val) {
@@ -110,7 +108,7 @@ static __attribute__((noinline)) void broadcast(u32 addr, u32 size, u32 rect_niu
   u32 lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
   if (lo == hi) { if (sent) write32(sent, val); return; }
   u32 coord = niu ? ((hi << 12) | lo) : ((lo << 12) | hi);
-  bcast_send(addr, size, niu, coord, CTRL_WRITE | static_vc(5) | CTRL_BRCST_PACKET, 0, sent, val);
+  bcast_send(addr, size, niu, {coord, CTRL_WRITE | static_vc(5) | CTRL_BRCST_PACKET, 0}, sent, val);
 }
 
 __attribute__((noinline)) void q_retire() {
@@ -122,11 +120,11 @@ __attribute__((noinline)) void q_retire() {
       if (!noc_initiated(1, READ_BUF, t.end)) break;
       fence();
       if (tbusy(r)) break;
-    } else if (static_cast<s32>(Q->initiated - t.end) < 0) {
+    } else if (before(Q->initiated, t.end)) {
       fence();
       u32 buf = niu ? WRITE_BUF : READ_BUF;
       u32 left = noc_left(niu, buf);
-      if (noc_ctrl_busy(niu, buf) || static_cast<s32>(left - t.end) < 0) break;
+      if (noc_ctrl_busy(niu, buf) || before(left, t.end)) break;
       Q->initiated = left;
       fence();
       continue;
@@ -141,7 +139,7 @@ INLINE void q_poll() {
   u32 r = Q->retired;
   if (r == Q->issued || tbusy(r)) return;
   Transfer &t = Q->e[r % QN];
-  if (__builtin_expect(static_cast<s32>(Q->initiated - t.end) < 0 || t.rect, 0)) { q_retire(); return; }
+  if (before(Q->initiated, t.end) || t.rect) [[unlikely]] { q_retire(); return; }
   Q->retired = r + 1;
   if (t.addr) write32(t.addr, t.val);
 }
@@ -156,7 +154,7 @@ INLINE void q_push(u32 n, u32 end, u32 post_addr, u32 post_val) {
 COLD void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size) {
   Transfer &t = Q->e[Q->issued % QN];
   t.rect = rect; t.local = local; t.size = size;
-  q_push(Q->issued, rect ? Q->pushed[Q->niu][READ_BUF] : *Q->count, post_addr, post_val);
+  q_push(Q->issued, rect ? Q->fifo[Q->niu][READ_BUF].pushed : Q->own->pushed, post_addr, post_val);
 }
 
 COLD void copy_l1(u32 dst, u32 src, u32 n) {
@@ -213,7 +211,7 @@ extern "C" {
 
 void fw_wait(u32 addr, u32 target) {
   if (!addr) { drain(); return; }
-  while (__builtin_expect(static_cast<s32>(read32(addr) - target) < 0, 0)) {
+  while (before(read32(addr), target)) [[unlikely]] {
     q_poll();
     fence();
   }
@@ -227,8 +225,8 @@ void fw_inc(u32 addr, u32 coord_niu) {
 void fw_atomic(u32 addr, u32 delta, u32 response) {
   auto *c = cmd_buf(1, ATOMIC_BUF);
   u32 self = noc_coord(1);
-  c->targ_lo = addr; c->targ_coord = self;
-  c->ret_lo = response + (addr & 15u); c->ret_mid = 0; c->ret_coord = self;
+  c->targ.lo = addr; c->targ.coord = self;
+  c->ret.lo = response + (addr & 15u); c->ret.mid = 0; c->ret.coord = self;
   c->ctrl = 1u | static_vc(1) | CTRL_RESP_MARKED;
   c->at_len_be = (1u << 12) | (31u << 2) | ((addr >> 2) & 3u);
   c->at_data = delta;
@@ -250,28 +248,28 @@ void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
 }
 
 void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
-  if (__builtin_expect(Q->issued - Q->retired == QN, 0)) q_wait_slot();
-  u32 n = Q->issued, pushed = Q->pushed[1][WRITE_BUF], limit = Q->limit[1][WRITE_BUF];
+  if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
+  u32 n = Q->issued;
+  auto fifo = Q->fifo[1][WRITE_BUF];
   auto *c = cmd_buf(1, WRITE_BUF);
   u32 stage = SEND_STAGE + (n % QN) * 16 + (flag & 15u);
   if (flag) write32(stage, val);
   c->packet_tag = (QTID + n % QN) << 10;
-  c->ret_coord = coord;
+  c->ret.coord = coord;
   while (size) {
     u32 k = min_v(size, NOC_MAX_BURST);
-    c->targ_lo = src; c->ret_lo = dst; c->at_len_be = k;
-    noc_push(1, WRITE_BUF, pushed, limit);
+    c->set_range(src, dst, k);
+    noc_push(1, WRITE_BUF, fifo);
     size -= k; src += k; dst += k;
   }
   if (flag) {
     readback(stage);
-    c->targ_lo = stage; c->ret_lo = flag; c->at_len_be = 4;
-    noc_push(1, WRITE_BUF, pushed, limit);
+    c->set_range(stage, flag, 4);
+    noc_push(1, WRITE_BUF, fifo);
   }
-  Q->pushed[1][WRITE_BUF] = pushed;
-  Q->limit[1][WRITE_BUF] = limit;
+  Q->fifo[1][WRITE_BUF] = fifo;
   Q->e[n % QN].rect = 0;
-  q_push(n, pushed, 0, 0);
+  q_push(n, fifo.pushed, 0, 0);
 }
 
 COLD void fw_exchange(u32 src, u32 dst, u32 size, u32 workers, u32 desc) {
@@ -286,10 +284,7 @@ COLD void fw_exchange(u32 src, u32 dst, u32 size, u32 workers, u32 desc) {
     count = (workers + links - 1 - lane) / links;
   }
   write32(desc + 16, 0);
-  write32(desc + 0, src);
-  write32(desc + 4, dst | (read32(CORE_NOC) << 21));
-  write32(desc + 8, size);
-  write32(desc + 12, (count << 16) | (desc + 16));
+  write_words(desc, src, dst | (read32(CORE_NOC) << 21), size, (count << 16) | (desc + 16));
   fence();
   noc_write(link_work(slot), read32(LINK_NOC), desc, 16);
   WAIT_FAST(read32(desc + 16) >= 1);
@@ -355,14 +350,9 @@ __attribute__((noinline)) void reset_shared() {
   write32(TENSIX_CFG + 1 * 4, tensix_defaults::MATH_WORD1);
   #pragma clang loop unroll(full)
   for (const auto &c : tensix_defaults::SHARED_CFG) write32(TENSIX_CFG + u32(c.word) * 4, c.value);
-  TT(tt_op::CLEARDVALID_RESET);
-  TT(tt_op::ZEROSRC_ALL);
-  TT(tt_op::ZEROACC_ALL);
-  TT(tt_op::SFPENCC_RESET);
-  TT(tt_op::NOP);
-  TT(tt_op::SFPLOADI_MINUS1);
-  TT(tt_op::SFPCONFIG_L11);
-  TT(tt_op::SEMINIT_ALL);
+  using namespace tt_op;
+  emit<CLEARDVALID_RESET, ZEROSRC_ALL, ZEROACC_ALL, SFPENCC_RESET,
+       NOP, SFPLOADI_MINUS1, SFPCONFIG_L11, SEMINIT_ALL>();
 }
 
 __attribute__((noinline)) void reset_tensix() {
@@ -375,19 +365,16 @@ __attribute__((noinline)) void reset_tensix() {
 
 void release_srcs() {
   WAIT_FAST(read32(TRISC_BOOT) == 1);
-  TT(tt_op::CLEARDVALID_RESET);
-  TT(tt_op::STALL_UNP_MATH);
-  TT(tt_op::UNP_GIVE_SRCA);
-  TT(tt_op::UNP_GIVE_SRCB);
+  using namespace tt_op;
+  emit<CLEARDVALID_RESET, STALL_UNP_MATH, UNP_GIVE_SRCA, UNP_GIVE_SRCB>();
 }
 
 void boot_subordinates() {
   write32(NCRISC_GO, ~0u);
   write32(NCRISC_RESET_PC, reinterpret_cast<u32>(ncrisc_entry));
   write32(NCRISC_RESET_PC_OVERRIDE, 1);
-  write32(TRISC0_RESET_PC + 0, reinterpret_cast<u32>(trisc0_entry));
-  write32(TRISC0_RESET_PC + 4, reinterpret_cast<u32>(trisc1_entry));
-  write32(TRISC0_RESET_PC + 8, reinterpret_cast<u32>(trisc2_entry));
+  write_words(TRISC0_RESET_PC, reinterpret_cast<u32>(trisc0_entry), reinterpret_cast<u32>(trisc1_entry),
+              reinterpret_cast<u32>(trisc2_entry));
   write32(TRISC_RESET_PC_OVERRIDE, 7);
   fence();
   write32(SOFT_RESET, 0);
@@ -398,7 +385,7 @@ void boot_subordinates() {
 
 void zero_ctrl(u32 bytes) {
   for (u32 a = KERNEL_CTRL; a < KERNEL_CTRL + bytes; a += 16) {
-    write32(a, 0); write32(a + 4, 0); write32(a + 8, 0); write32(a + 12, 0);
+    write_words(a, 0, 0, 0, 0);
   }
   fence();
 }
@@ -427,8 +414,8 @@ INLINE volatile u32 *arm(u32 remote, u32 coord) {
   auto *c = cmd_buf(niu, ATOMIC_BUF);
   fence();
   while (!noc_free(niu, ATOMIC_BUF)) {}
-  c->targ_lo = remote;
-  c->targ_coord = coord;
+  c->targ.lo = remote;
+  c->targ.coord = coord;
   return &c->cmd_ctrl;
 }
 
@@ -479,15 +466,17 @@ void release_semaphores() {
   write32(TRISC_BOOT, 1);
 }
 
+template <u32 I = 0> INLINE void clear_thread_config() {
+  if constexpr (I != THD_CFG_TTSYNC) tt_op::emit<tt_op::setc16(I)>();
+  if constexpr (I + 1 < THD_CFG_RESET) clear_thread_config<I + 1>();
+}
+
 __attribute__((noinline)) void trisc_reset(u32 id) {
   #pragma clang loop unroll(full)
   for (u32 i = 0; i < 64; i++) write32(REGFILE + 4 * i, 0);
-  #pragma clang loop unroll(full)
-  for (u32 i = 0; i < THD_CFG_RESET; i++)
-    if (i != THD_CFG_TTSYNC) TT(tt_op::setc16(i));
-  TT(tt_op::SETRWC_ZERO);
-  TT(tt_op::SETADCXY_ZERO);
-  TT(tt_op::SETADCZW_ZERO);
+  using namespace tt_op;
+  clear_thread_config();
+  emit<SETRWC_ZERO, SETADCXY_ZERO, SETADCZW_ZERO>();
   if (id == 1) write32(INSTRN_BUF, tt_op::setc16(35, tensix_defaults::TRISC1_ADDR_MOD7_DST));
   else if (id == 2) {
     write32(INSTRN_BUF, tt_op::setc16(38, tensix_defaults::TRISC2_PACK_ADDR_MOD1));

@@ -9,6 +9,9 @@
 template <typename T> constexpr T min_v(T a, T b) { return a < b ? a : b; }
 template <typename T> constexpr T max_v(T a, T b) { return a > b ? a : b; }
 
+// Sequence numbers wrap. Live counters stay less than half a cycle apart.
+constexpr bool before(u32 a, u32 b) { return static_cast<s32>(a - b) < 0; }
+
 INLINE void fence() { __asm__ volatile("fence" ::: "memory"); }
 INLINE u32 read32(u32 a) { return *reinterpret_cast<volatile u32 *>(a); }
 INLINE u16 read16(u32 a) { return *reinterpret_cast<volatile u16 *>(a); }
@@ -16,6 +19,9 @@ INLINE u8  read8(u32 a)  { return *reinterpret_cast<volatile u8 *>(a); }
 INLINE void write32(u32 a, u32 v) { *reinterpret_cast<volatile u32 *>(a) = v; }
 INLINE void write16(u32 a, u16 v) { *reinterpret_cast<volatile u16 *>(a) = v; }
 INLINE void write8(u32 a, u8 v)   { *reinterpret_cast<volatile u8 *>(a) = v; }
+INLINE void write_words(u32 addr, auto... words) {
+  ((write32(addr, words), addr += 4), ...);
+}
 INLINE void readback(u32 a) { u32 v = read32(a); __asm__ volatile("andi %0, %0, 0" : "+r"(v)); }
 
 INLINE void spin(u32 n) { __asm__ volatile("1: addi %0, %0, -1\n bnez %0, 1b" : "+r"(n)); }
@@ -83,9 +89,13 @@ inline constexpr u32 SETRWC_ZERO       = 0x3700000F;
 inline constexpr u32 SETADCXY_ZERO     = 0x51E0000F;
 inline constexpr u32 SETADCZW_ZERO     = 0x54E0000F;
 constexpr u32 setc16(u32 reg, u16 val = 0) { return 0xB2000000u | (reg << 16) | val; }
-}  // namespace tt_op
 
-#define TT(w) __asm__ volatile(".word %0" :: "i"((u32)(w) << 2 | (u32)(w) >> 30) : "memory")
+// Each opcode must be an immediate. Rotate its high two bits into the RV32 instruction tag.
+template <u32 Word> INLINE void emit_one() {
+  __asm__ volatile(".word %0" :: "i"((Word << 2) | (Word >> 30)) : "memory");
+}
+template <u32... Words> INLINE void emit() { (emit_one<Words>(), ...); }
+}  // namespace tt_op
 
 // ---- NoC NIU registers & DRAM topology ----
 inline constexpr u32 NOC0_REGS             = 0xFFB20000;
@@ -106,17 +116,12 @@ inline constexpr u32 CTRL_VC_STATIC        = 1u << 7;
 constexpr u32 static_vc(u32 vc) { return CTRL_VC_STATIC | (vc << 13); }
 
 inline constexpr u32 PCIE_COORD = (1u << 24) | (24u << 6) | 19u;
-inline constexpr u16 DRAM_PORT_TABLE[DRAM_BANKS][3] = {
-  {0x391, 0x351, 0x311}, {0x3D1, 0x411, 0x451}, {0x491, 0x4D1, 0x511}, {0x551, 0x591, 0x5D1},
-  {0x392, 0x352, 0x312}, {0x452, 0x412, 0x3D2}, {0x512, 0x4D2, 0x492}, {0x5D2, 0x592, 0x552},
-};
 
 // ---- Common CPU helpers ----
 INLINE void timestamp(u32 addr) {
   u32 hi, lo;
   do { hi = read32(WALL_CLOCK_H); lo = read32(WALL_CLOCK_L); } while (hi != read32(WALL_CLOCK_H));
-  write32(addr, lo);
-  write32(addr + 4, hi);
+  write_words(addr, lo, hi);
 }
 
 static __attribute__((noinline, unused)) void configure_csr(u32 fuse) {

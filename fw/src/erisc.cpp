@@ -32,26 +32,14 @@ void shift(u32 to, u32 from, u32 n) {
   fence();
 }
 
-INLINE void move_slot(u32 wr, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
+template <CmdBufIdx Buf>
+INLINE void move_slot(u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
   if (dram_banks != 8 || (lo & 4095u) || n != LINK_BYTES || !(hi >> 31)) {
-    noc_move(1, wr, tid_of(s), 0, lo, hi, at, n, local);
+    noc_move(1, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
     return;
   }
   u32 page = ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12);
-  u32 buf = wr ? WRITE_BUF : READ_BUF;
-  auto *c = cmd_buf(1, buf);
-  noc_room(1, buf, 4);
-  c->packet_tag = tid_of(s) << 10;
-  c->at_len_be = 4096;
-  #pragma clang loop unroll(full)
-  for (u32 i = 0; i < 4; i++) {
-    u32 off = dram_offset8(page + i), coord = dram_port(1, dram_bank8(page + i));
-    if (wr) { c->ret_lo = off; c->ret_coord = coord; c->targ_lo = local + 4096 * i; }
-    else    { c->targ_lo = off; c->targ_coord = coord; c->ret_lo = local + 4096 * i; }
-    c->cmd_ctrl = 1;
-  }
-  Q->pushed[1][buf] += 4;
-  Q->limit[1][buf] = Q->pushed[1][buf];
+  move_link_pages<Buf, 1>(tid_of(s), page, local);
 }
 
 INLINE void send_slot(u32 s, u32 n) {
@@ -62,27 +50,38 @@ INLINE void send_slot(u32 s, u32 n) {
   }
 }
 
-void transmit(u32 lo, u32 hi, u32 size, u32 first) {
+// A misaligned transfer shares TEMP and must retire before the next issue.
+template <CmdBufIdx Buf>
+void transfer(u32 lo, u32 hi, u32 size, u32 first) {
+  constexpr bool tx = Buf == READ_BUF;
+  u32 skew = lo & (tx ? 63u : 15u), ahead = skew ? 1u : (tx ? 3u : 2u);
   u32 end[LINK_SLOTS], issued = 0;
   for (u32 at = 0; at < size; at += LINK_BYTES) {
-    while (issued < size && issued - at < ((lo & 63u) ? 1u : 3u) * LINK_BYTES) {
+    while (issued < size && issued - at < ahead * LINK_BYTES) {
       u32 seq = first + issued / LINK_BYTES, s = link_slot(seq), n = min_v(size - issued, LINK_BYTES);
-      WAIT_FAST(read32(link_credit(s)) == seq - LINK_SLOTS);
-      move_slot(0, s, lo, hi, issued, n, (lo & 63u) ? TEMP + (lo & 63u) : link_tx(s));
-      end[s] = Q->pushed[1][READ_BUF];
-      write32(link_ready(s), seq);
-      write32(link_ready(s) + 4, n);
+      if constexpr (tx) WAIT_FAST(read32(link_credit(s)) == seq - LINK_SLOTS);
+      else {
+        WAIT_FAST(read32(link_flag(s)) == seq && read32(link_flag(s) + 4) == n);
+        if (skew) shift(TEMP + skew, link_rx(s), n);
+      }
+      u32 local = skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s));
+      move_slot<Buf>(s, lo, hi, issued, n, local);
+      end[s] = Q->fifo[1][Buf].pushed;
+      if constexpr (tx) write_words(link_ready(s), seq, n);
       issued += LINK_BYTES;
     }
-    u32 s = link_slot(first + at / LINK_BYTES), n = min_v(size - at, LINK_BYTES);
-    finish(READ_BUF, tid_of(s), end[s]);
-    if (lo & 63u) shift(link_tx(s), TEMP + (lo & 63u), n);
-    send_slot(s, n);
+    u32 s = link_slot(first + at / LINK_BYTES);
+    finish(Buf, tid_of(s), end[s]);
+    if constexpr (tx) {
+      u32 n = min_v(size - at, LINK_BYTES);
+      if (skew) shift(link_tx(s), TEMP + skew, n);
+      send_slot(s, n);
+    } else send(link_flag(s), link_credit(s), 16);
   }
 }
 
 void transmit_pushed(u32 dma_coord, u32 size, u32 first) {
-  u32 slots = (size + LINK_BYTES - 1) / LINK_BYTES, avail = 0;
+  u32 slots = link_count(size), avail = 0;
   auto push_credits = [&](u32 base) {
     while (avail < slots && avail - base < LINK_SLOTS) {
       u32 aseq = first + avail, as = link_slot(aseq);
@@ -104,38 +103,21 @@ void transmit_pushed(u32 dma_coord, u32 size, u32 first) {
   noc_drain(1, ATOMIC_BUF);
 }
 
-void receive(u32 lo, u32 hi, u32 size, u32 first) {
-  u32 end[LINK_SLOTS], issued = 0;
-  for (u32 at = 0; at < size; at += LINK_BYTES) {
-    while (issued < size && issued - at < ((lo & 15u) ? 1u : 2u) * LINK_BYTES) {
-      u32 seq = first + issued / LINK_BYTES, s = link_slot(seq), n = min_v(size - issued, LINK_BYTES);
-      WAIT_FAST(read32(link_flag(s)) == seq && read32(link_flag(s) + 4) == n);
-      if (lo & 15u) shift(TEMP + (lo & 15u), link_rx(s), n);
-      move_slot(1, s, lo, hi, issued, n, (lo & 15u) ? TEMP + (lo & 15u) : link_rx(s));
-      end[s] = Q->pushed[1][WRITE_BUF];
-      issued += LINK_BYTES;
-    }
-    u32 s = link_slot(first + at / LINK_BYTES);
-    finish(WRITE_BUF, tid_of(s), end[s]);
-    send(link_flag(s), link_credit(s), 16);
-  }
-}
-
 INLINE void worker_move(u32 wr, u32 tid, u32 remote, u32 coord, u32 local, u32 size) {
   u32 buf = wr ? WRITE_BUF : READ_BUF;
   auto *c = cmd_buf(1, buf);
   c->packet_tag = tid << 10;
-  if (wr) { c->ret_coord = coord; c->targ_lo = local; c->ret_lo = remote; }
-  else    { c->targ_coord = coord; c->targ_lo = remote; c->ret_lo = local; }
+  if (wr) { c->ret.coord = coord; c->targ.lo = local; c->ret.lo = remote; }
+  else    { c->targ.coord = coord; c->targ.lo = remote; c->ret.lo = local; }
   c->at_len_be = size;
   c->cmd_ctrl = 1;
-  Q->pushed[1][buf]++;
+  Q->fifo[1][buf].pushed++;
 }
 
 static_assert(LINK_SLOTS == 8, "exchange relies on the eight-slot pipeline");
 void exchange(u32 (&next)[2]) {
   u32 workers = read32(link_work(0) + 12) >> 16, size = read32(link_work(0) + 8);
-  u32 total = workers * ((size + LINK_BYTES - 1) / LINK_BYTES);
+  u32 total = workers * link_count(size);
   u32 reads[LINK_SLOTS], writes[LINK_SLOTS], src = 0, dst = 0, at = 0, desc = link_work(0);
   struct Packet { u32 dst, n, last; } packet[LINK_SLOTS];
   for (u32 j = 0; j < total + 6; j++) {
@@ -143,7 +125,7 @@ void exchange(u32 (&next)[2]) {
       if (!at) { WAIT_FAST(read32(desc)); src = read32(desc); dst = read32(desc + 4); }
       u32 seq = next[1] + j, s = link_slot(seq), n = min_v(size - at, LINK_BYTES);
       worker_move(0, tid_of(s), src + at, dst >> 21, link_tx(s), n);
-      reads[s] = Q->pushed[1][READ_BUF];
+      reads[s] = Q->fifo[1][READ_BUF].pushed;
       write32(link_ready(s), seq);
       packet[link_slot(j)] = {dst + at, n, at + n == size ? desc : 0u};
       if ((at += n) == size) { at = 0; desc += 16; }
@@ -165,7 +147,7 @@ void exchange(u32 (&next)[2]) {
         fence();
         worker_move(1, s, done, coord, LINK_BOX, 4);
       }
-      writes[s] = Q->pushed[1][WRITE_BUF];
+      writes[s] = Q->fifo[1][WRITE_BUF].pushed;
     }
     if (j - 6 < total) {
       u32 s = link_slot(next[0] + j - 6);
@@ -181,8 +163,7 @@ void exchange(u32 (&next)[2]) {
 }  // namespace
 
 extern "C" NORETURN _link_boot() {
-  u32 b = read32(LINK_BOX + 8);
-  dram_banks = (b == 7 || b == 8) ? b : DRAM_BANKS;
+  dram_banks = bank_count(LINK_BOX + 8);
   noc_init(1);
   for (u32 i = 1; i <= LINK_SLOTS; i++) {
     write32(link_credit(link_slot(i)), i - LINK_SLOTS);
@@ -201,12 +182,12 @@ extern "C" NORETURN _link_boot() {
     }
     req = next_req;
     fence();
-    u32 d0 = read32(LINK_DESC), tx = d0 & 1u, pushed = (d0 >> 2) & 1u;
+    u32 flags = read32(LINK_DESC), tx = flags & LINK_TX;
     u32 lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
-    if (pushed) transmit_pushed(lo, size, next[1]);
-    else if (tx) transmit(lo, hi, size, next[1]);
-    else         receive(lo, hi, size, next[0]);
-    next[tx] += (size + LINK_BYTES - 1) / LINK_BYTES;
+    if (flags & LINK_PUSHED) transmit_pushed(lo, size, next[1]);
+    else if (tx) transfer<READ_BUF>(lo, hi, size, next[1]);
+    else         transfer<WRITE_BUF>(lo, hi, size, next[0]);
+    next[tx] += link_count(size);
     if (tx) write32(LINK_BOX + 12, next[1]);
     fence();
     write32(LINK_DONE, req);
