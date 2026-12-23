@@ -252,9 +252,10 @@ def stall_for(w:tt.Tensix, busy:int, busy_tiles:dict[int, int], dst_mask:int=-1)
 def finish(b:list[TxItem], st:State) -> list[TxItem]:
   out: list[TxItem] = []
   def write_dyn(f:Field, v:Sym) -> list[TxItem]:
-    if f.space is cfg.Space.THREAD: return [tx_dyn(tt.SETC16(word=f.word), v)]
     wait = f.reader & st.cfg.dirty_readers
     stall = tx(tt.STALLWAIT(stall=S.CFG, wait=wait)) if wait else []
+    st.cfg.dirty_readers &= ~wait
+    if f.space is cfg.Space.THREAD: return [*stall, tx_dyn(tt.SETC16(word=f.word), v)]
     if f.width == 32:
       gpr = 4 + f.word // 48
       return [tx_dyn(tt.SETDMAREG(half_reg=2 * gpr), (v & 0xffff) << 8),

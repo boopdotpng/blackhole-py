@@ -13,9 +13,6 @@ class Layout(Enum):
 TILED, ROW_MAJOR = Layout
 Range = tuple[int, int]  # half-open [lo, hi)
 
-class Tile(int):
-  """A logical extent, padded to one physical face dimension on allocation."""
-
 @dataclass(frozen=True, slots=True)
 class Pad:
   rows: int
@@ -25,18 +22,6 @@ class Pad:
   def logical(self, shape, layout=TILED):
     if layout is ROW_MAJOR and len(shape) >= 4: return (*shape[:-4], self.rows, *shape[-3:-1], self.cols)
     return (*shape[:-2], self.rows, self.cols)
-
-def dimensions(shape, layout=TILED, pad=None):
-  shape = tuple(shape)
-  if not any(isinstance(d,Tile) for d in shape): return shape, pad
-  physical = tuple(16 if isinstance(d,Tile) else d for d in shape)
-  row = -4 if layout is ROW_MAJOR and len(shape) >= 4 else -2
-  if len(shape) < 2 or physical[-1] != 16 or not 1 <= physical[row] <= 16:
-    raise ValueError("tile axes require one face of at most 16 rows and 16 columns")
-  valid = Pad(int(shape[row]),int(shape[-1]))
-  if valid.logical(physical,layout) != shape: raise ValueError("tile axes belong on face rows and columns")
-  return physical, valid if physical != shape else None
-
 
 def check_range(dtype:DType, bounds:Range|None):
   if bounds is not None:
@@ -199,10 +184,6 @@ class View:
     self._check_tail(shape,strides)
     return replace(self, shape=shape, strides=strides)
 
-  def tiled(self, *axes:int, rows:int=16) -> View:
-    """Regroup physical faces without changing the storage order."""
-    return self.reshape(*axes, stored_rows(rows, self.dtype), 16)
-
   def reshape(self, *shape) -> View:
     target = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
     if target.count(-1) > 1 or any(isinstance(d, int) and (d < -1 or d == 0) for d in target):
@@ -279,7 +260,3 @@ class View:
     if self.offset == Const(0) and self.shape == self.buf.shape and self.dtype is self.buf.dtype: return name
     off = "" if self.offset == Const(0) else f"+{self.offset.render()}"
     return f"{name}{off}:{self.dtype.name}[{'x'.join(str(d) for d in self.shape)}]"
-
-def tiled_shape(*n:int, rows:int=16, dtype:DType=dtypes.float32) -> tuple[int, ...]:
-  """Return Blackhole tile shape `(*n, stored_rows(rows, dtype), 16)`."""
-  return (*map(int, n), stored_rows(rows, dtype), 16)

@@ -199,6 +199,7 @@ class Card:
     self.inline_args = self.read32(self.cp, CP_INLINE_ARGS)
     self.dram_heap = TLSFAllocator(banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=banks * DRAM_PAGE)
     self.l1_allocs:dict[int, tuple[int, int, int]] = {}
+    self._l1_limits:tuple[int, ...]|None = None
     self.host_arenas:dict[TLSFAllocator, tuple[int, int, int, MMIOInterface]] = {}
     self.deferred:collections.deque[tuple[int, Mem]] = collections.deque()
     self.compute = RingQueue(self, self.cp, CP_RING)
@@ -353,7 +354,10 @@ class Card:
 
   @property
   def l1_limits(self) -> tuple[int, ...]:
-    return tuple(min((a for a, _, m in self.l1_allocs.values() if m >> i & 1), default=L1_END) for i in range(len(self.workers)))
+    # Graph replay checks the same persistent reservations for every launch.
+    if self._l1_limits is None:
+      self._l1_limits = tuple(min((a for a, _, m in self.l1_allocs.values() if m >> i & 1), default=L1_END) for i in range(len(self.workers)))
+    return self._l1_limits
 
   def check_l1(self, ends, name="", *, span=0, ceiling=L1_END):
     """Code is broadcast at one common address. Reservations are per worker."""
@@ -376,7 +380,9 @@ class Card:
     done = self.tl[0]
     while self.deferred and self.deferred[0][0] <= done:
       _, m = self.deferred.popleft()
-      if m.space == "l1": del self.l1_allocs[id(m)]
+      if m.space == "l1":
+        del self.l1_allocs[id(m)]
+        self._l1_limits = None
       elif m._heap is not None:
         m._heap.free(m.addr)
         if m._heap in self.host_arenas and len(m._heap.blocks) == 1:
@@ -411,6 +417,7 @@ class Card:
       return self.alloc_l1(nbytes, mask)
     m = Mem(self, addr, nbytes, "l1")
     self.l1_allocs[id(m)] = (addr, addr+size, mask)
+    self._l1_limits = None
     return m
 
   def alloc_host(self, nbytes:int) -> Mem:

@@ -1,7 +1,7 @@
 """Offline checks for stream lowering, address proofs and the Llama layouts."""
 import unittest
 from dataclasses import replace
-from tinybh import A, B, D, BF16, F16, F32, ArgSpec, Tensor, all_cores, copy, core, empty, kernel, l1, loop, mm, output, pack, shard
+from tinybh import Tensor, Tile, all_cores, bf16, core, f16, f32, full, kernel, load, loop, mm, output, pack, reg, shard, sram
 from tinybh.hw import cfg, tensix as tt
 from tinybh.kernel import BRISC, NCRISC, CompileError, Loop, Pack, TileEmitter, TxConfigDyn, TxWord, Var
 from tinybh.kernel.place import _happens_before
@@ -35,13 +35,13 @@ class Lowering(unittest.TestCase):
 
   def test_static_coverage(self):
     @kernel(cores=3)
-    def scatter(x, *, count, pitch):
-      y = output((count,16,16))
+    def scatter(x:Tile[f32,111], *, count, pitch):
+      y = output(Tile[f32,count])
       for i in loop(37):
         j = core.id*37 + i
-        copy(copy(x[j]), y[(j%3)*pitch + j//3])
+        y[(j%3)*pitch + j//3] = load(x[j])
       return y
-    x = ArgSpec((111,16,16))
+    x = Tile[f32,111]
     e = TileEmitter(scatter.trace(x, count=111, pitch=37))
     self.assertTrue(any(s.phase.vmax for (_,t),ss in e.streams.items() if t == NCRISC for s in ss))
     for n,p,err in ((111,36,"overlap"), (112,37,"incomplete"), (110,37,"bounds")):
@@ -50,16 +50,17 @@ class Lowering(unittest.TestCase):
   def test_nested_carries(self):
     visits = []
     @kernel(cores=1)
-    def nested(x, *, stale):
-      a, d = copy(x), empty((1,16,16))
+    def nested(x:Tile[bf16,1], *, stale):
+      a, d = load(x), full(Tile[f32,1],0.)
       for _ in loop(2):
         for _ in loop(3):
           for _ in loop(4):
             visits.append(None)
-            updated = mm(d,A(a),B(a))
-            if not stale: d = updated
+            before = d + 1
+            d += mm(a,a)
+            if stale: pack(before)
       pack(d)
-    x = ArgSpec((1,16,16),BF16)
+    x = Tile[bf16,1]
     nested.compile(x,stale=False)
     self.assertEqual(len(visits),4)  # one validation per nesting level and one final body
     with self.assertRaisesRegex(ValueError, "stale"): nested.compile(x,stale=True)
@@ -69,11 +70,11 @@ class Lowering(unittest.TestCase):
     # read, but only if that intermediate write is guaranteed to run.
     from tinybh.kernel.ir import When
     @kernel(cores=2)
-    def transfer(x, y):
-      b, a = copy(x), copy(x)
-      copy(a,y)
-      copy(b,y)
-    x = ArgSpec((1,16,16))
+    def transfer(x:Tile[f32,1], y:Tile[f32,1]):
+      b, a = load(x), load(x)
+      y[...] = a
+      y[...] = b
+    x = Tile[f32,1]
     init, read, handoff, write = transfer.trace(x,x).schedule()
     iv = Var("i",0,0,"loop")
     root = Loop(iv,1,[init,read,handoff,write])
@@ -84,46 +85,46 @@ class Lowering(unittest.TestCase):
 
   def test_scope_and_first_write(self):
     @kernel(cores=1)
-    def bad(x):
-      for i in loop(4): copy(x[i])
-      copy(x[i])
-    with self.assertRaisesRegex((ValueError, CompileError), "escaped"): bad.compile(ArgSpec((4,16,16)))
+    def bad(x:Tile[f32,4]):
+      for i in loop(4): load(x[i])
+      load(x[i])
+    with self.assertRaisesRegex((ValueError, CompileError), "escaped"): bad.compile(Tile[f32,4])
     @kernel(cores=1)
     def accum(*, add_first):
-      buf = l1((1,16,16))
-      for i in loop(8192): pack(empty(buf.shape), buf, add=i.eq(0) if add_first else i > 0)
+      buf = sram(Tile[f32,1])
+      for i in loop(8192): pack(full(buf.spec,0.), buf, add=i == 0 if add_first else i > 0)
     accum.compile(add_first=False)
     with self.assertRaisesRegex(CompileError, "uninitialized"): accum.compile(add_first=True)
 
   def test_multicast(self):
     @kernel(cores=4)
-    def stage(x, *, noc, wrong=False):
+    def stage(x:Tile[f32,16,1], *, noc, wrong=False):
       g = all_cores(noc)
       for i in loop(16):
-        pack(D(copy(x[i], route=replace(g,noc=1-noc) if wrong else g)))
-    x = ArgSpec((16,1,16,16))
+        pack(reg(load(x[i], route=replace(g,noc=1-noc) if wrong else g)))
+    x = Tile[f32,16,1]
     for noc,t in enumerate((BRISC,NCRISC)):
       e = TileEmitter(stage.trace(x,noc=noc))
-      self.assertEqual({s.risc for s in e.credits}, {t})
+      self.assertEqual({s.risc for s in e.shares}, {t})
       self.assertEqual({r for _,r in e.streams}, {t})
       e.compile()
     with self.assertRaisesRegex(CompileError,"multicast NoC"): stage.compile(x,noc=0,wrong=True)
 
   def test_strided_faces(self):
     @kernel(cores=1)
-    def product(x):
-      slab = copy(x, d=1)
-      d = empty((4,4,16,16))
-      for i in loop(4): d = mm(d,A(slab[:,i], T=True), B(slab[:,i]))
+    def product(x:Tile[bf16,4,'n']):
+      slab = load(x, stages=1)
+      d = full(Tile[f32,4,4],0.)
+      for i in loop(4): d += mm(slab[:,i],slab[:,i].T)
       pack(d)
-    product.compile(ArgSpec((4,16,16,16),BF16))
-    with self.assertRaisesRegex(CompileError, "face stride"): product.compile(ArgSpec((4,256,16,16),BF16))
+    product.compile(n=16)
+    with self.assertRaisesRegex(CompileError, "face stride"): product.compile(n=256)
 
   def test_pack_boundary(self):
     @kernel(cores=1)
     def store(*, count):
-      buf = l1((count,4,4,16,16))
-      for i in loop(count): pack(empty((4,4,16,16)),buf[i])
+      buf = sram(Tile[f32,count,4,4])
+      for i in loop(count): buf[i] = full(Tile[f32,4,4],0.)
     for n in (16,17):
       e = TileEmitter(store.trace(count=n))
       e.compile()
@@ -133,11 +134,11 @@ class Lowering(unittest.TestCase):
       self.assertEqual((dynamic_base,dynamic_w),(n>16,n==16))
 
   def test_cast(self):
-    x = Tensor.abstract((32,16,16), F32)
-    self.assertEqual(x.cast(BF16).cast(F32).shape, x.shape)
+    x = Tensor.abstract((32,16,16), f32)
+    self.assertEqual(x.cast(bf16).cast(f32).shape, x.shape)
     @kernel(cores=1)
-    def unsupported(x): pack(D(copy(x)), dtype=F16)
-    with self.assertRaisesRegex(ValueError,"Widen"): unsupported.compile(ArgSpec((1,16,16),BF16))
+    def unsupported(x:Tile[bf16,1]): pack(reg(load(x)), dtype=f16)
+    with self.assertRaisesRegex(ValueError,"Widen"): unsupported.compile(Tile[bf16,1])
 
   def test_offline_viz(self):
     k = VizKernel(1,"demo",4,0x6000,0,b"","",(),())
@@ -149,53 +150,53 @@ class Lowering(unittest.TestCase):
 
   def test_shard(self):
     @kernel(cores=20)
-    def copy_3d(x):
-      y = output(x.shape, x.dtype)
-      for a, b, c in shard(*x.shape[:3]):
-        copy(copy(x[a, b, c]), y[a, b, c])
+    def copy_3d(x:Tile[bf16,'a','b','c']):
+      y = output(x.spec)
+      for a, b, c in shard(*x.tiles):
+        y[a, b, c] = load(x[a, b, c])
       return y
     @kernel(cores=20)
-    def copy_skew(x):
-      y = output(x.shape, x.dtype)
+    def copy_skew(x:Tile[bf16,'n']):
+      y = output(x.spec)
       for i in shard(x.shape[0], skew=(2,)*10):
-        copy(copy(x[i]), y[i])
+        y[i] = load(x[i])
       return y
-    copy_3d.compile(ArgSpec((2, 3, 5, 16, 16), BF16))
-    copy_skew.compile(ArgSpec((20, 16, 16), BF16))
+    copy_3d.compile(a=2, b=3, c=5)
+    copy_skew.compile(n=20)
     with self.assertRaises(ValueError):
       @kernel(cores=20)
-      def bad(x):
+      def bad(x:Tile[bf16]):
         for i in shard(): pass
-      bad.trace(ArgSpec((16, 16), BF16))
+      bad.trace()
 
   def test_large_dram_verify_no_cliff(self):
     # >2M total (core, t, i) iterations (e.g. ct=256, vt=8016 1-tile CE) must coalesce instead of falling back to Python.
     @kernel(cores=138)
-    def huge_ce(x):
-      ct, vt = x.shape[0], x.shape[1]
-      out = output(x.shape, BF16)
+    def huge_ce(x:Tile[f32,'ct','vt']):
+      ct, vt = x.tiles
+      out = output(Tile[bf16,ct,vt])
       for t in shard(ct):
         for i in loop(vt):
-          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, i])
+          out[t, i] = reg(load(x[t, i]))
       return out
-    huge_ce.compile(ArgSpec((256, 8016, 16, 16), F32))
+    huge_ce.compile(ct=256, vt=8016)
     @kernel(cores=138)
-    def huge_gap(x):
-      ct, vt = x.shape[0], x.shape[1]
-      out = output(x.shape, BF16)
+    def huge_gap(x:Tile[f32,'ct','vt']):
+      ct, vt = x.tiles
+      out = output(Tile[bf16,ct,vt])
       for t in shard(ct):
         for i in loop(vt - 1):
-          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, i])
+          out[t, i] = reg(load(x[t, i]))
       return out
     with self.assertRaisesRegex(CompileError, "incomplete output coverage"):
-      huge_gap.compile(ArgSpec((256, 8016, 16, 16), F32))
+      huge_gap.compile(ct=256, vt=8016)
     @kernel(cores=138)
-    def huge_overlap(x):
-      ct, vt = x.shape[0], x.shape[1]
-      out = output(x.shape, BF16)
+    def huge_overlap(x:Tile[f32,'ct','vt']):
+      ct, vt = x.tiles
+      out = output(Tile[bf16,ct,vt])
       for t in shard(ct):
         for i in loop(vt):
-          copy(pack(D(copy(x[t, i])), dtype=BF16), out[t, 0])
+          out[t, 0] = reg(load(x[t, i]))
       return out
     with self.assertRaisesRegex(CompileError, "overlapping output stores"):
-      huge_overlap.compile(ArgSpec((256, 8016, 16, 16), F32))
+      huge_overlap.compile(ct=256, vt=8016)

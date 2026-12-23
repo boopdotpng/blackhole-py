@@ -5,6 +5,7 @@ from typing import Any, Iterator
 from functools import lru_cache
 
 def sym(x:int|bool|Sym) -> Sym:
+  if isinstance(x, Index): return x.expr
   if isinstance(x, Sym): return x
   if isinstance(x, int): return Const(x)
   raise TypeError(f"expected int, bool, or Sym, got {type(x).__name__}")
@@ -74,8 +75,8 @@ class Sym:
   def where(self, t, f):
     if not self.is_bool: raise TypeError("where requires a symbolic predicate")
     if hasattr(t, "_as_lane") or hasattr(f, "_as_lane") or isinstance(t, float) or isinstance(f, float):
-      from tinybh.kernel.ir import LConst
-      return LConst(0.0)._wrap(self).where(t, f)
+      from tinybh.kernel.ir import where
+      return where(Index(self),t,f)
     return _where(self, sym(t), sym(f))
 
   def vars(self) -> frozenset[Var]: raise NotImplementedError
@@ -420,3 +421,43 @@ def fmt_core_mask(mask:int, cores:int, grid_rows:int=10) -> str:
   if len(cys) == 1 and len(ids) == sum(1 for i in range(cores) if i % grid_rows == next(iter(cys))):
     return f"cy=={next(iter(cys))} ({len(ids)}c)"
   return f"{len(ids)}/{cores}c"
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Index:
+  """A kernel coordinate. Only this boundary overloads equality. Sym stays a structural key."""
+  expr: Sym
+  __hash__ = None
+
+  def __bool__(self): raise TypeError("a runtime index has no Python truth value. Use on(), where() or loop()")
+  def __neg__(self): return Index(-self.expr)
+  def __invert__(self): return Index(~self.expr)
+  def clamp(self, lo, hi): return Index(self.expr.clamp(lo,hi))
+  def _bin(self, fn, other):
+    if not isinstance(other,(int,Index,Sym)): return NotImplemented
+    return Index(fn(self.expr,sym(other)))
+  def __eq__(self,x): return self._bin(Sym.eq,x)
+  def __ne__(self,x): return self._bin(Sym.ne,x)
+  def __lt__(self,x): return self._bin(Sym.__lt__,x)
+  def __le__(self,x): return self._bin(Sym.__le__,x)
+  def __gt__(self,x): return self._bin(Sym.__gt__,x)
+  def __ge__(self,x): return self._bin(Sym.__ge__,x)
+  def __add__(self,x): return self._bin(Sym.__add__,x)
+  def __radd__(self,x): return self._bin(Sym.__radd__,x)
+  def __sub__(self,x): return self._bin(Sym.__sub__,x)
+  def __rsub__(self,x): return self._bin(Sym.__rsub__,x)
+  def __mul__(self,x): return self._bin(Sym.__mul__,x)
+  def __rmul__(self,x): return self._bin(Sym.__rmul__,x)
+  def __floordiv__(self,x): return self._bin(Sym.__floordiv__,x)
+  def __rfloordiv__(self,x): return self._bin(Sym.__rfloordiv__,x)
+  def __mod__(self,x): return self._bin(Sym.__mod__,x)
+  def __rmod__(self,x): return self._bin(Sym.__rmod__,x)
+  def __and__(self,x): return self._bin(Sym.__and__,x)
+  def __rand__(self,x): return self._bin(Sym.__rand__,x)
+  def __or__(self,x): return self._bin(Sym.__or__,x)
+  def __ror__(self,x): return self._bin(Sym.__ror__,x)
+  def __xor__(self,x): return self._bin(Sym.__xor__,x)
+  def __rxor__(self,x): return self._bin(Sym.__rxor__,x)
+  def __lshift__(self,x): return self._bin(Sym.__lshift__,x)
+  def __rshift__(self,x): return self._bin(Sym.__rshift__,x)
+  def __rlshift__(self,x): return self._bin(Sym.__rlshift__,x)
+  def __rrshift__(self,x): return self._bin(Sym.__rrshift__,x)

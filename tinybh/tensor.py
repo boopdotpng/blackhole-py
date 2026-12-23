@@ -9,8 +9,9 @@ import numpy as np
 from tinybh.card import Card, Cluster, Mem
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
-from tinybh.kernel.dsl import ArgSpec, D, copy, empty, grid, kernel, output, pack, shard
-from tinybh.kernel.view import Layout, ROW_MAJOR, TILED, check_range, dimensions
+from tinybh.kernel.dsl import full, grid, kernel, load, output, pack, reg, shard
+from tinybh.kernel.spec import Row, Spec, Tile
+from tinybh.kernel.view import Layout, ROW_MAJOR, TILED, check_range
 from tinybh.queue import CommandGraph, _capture
 
 _NP_TO_DT: dict[Any, DType] = {
@@ -76,27 +77,39 @@ def l1_scope():
 def _blocks(x):
   rows = 16 if x.numel % 256 == 0 else 1
   width = next(n for n in (4,2,1) if x.numel % (n*rows*16) == 0)
-  return x.tiled(-1, width, rows=rows)
+  return x.reshape((Tile if rows == 16 else Row)[x.dtype, -1, width])
 
 @kernel(cores=grid().workers)
-def _zero(dst):
+def _zero(dst:Spec):
   blocks = _blocks(dst)
-  zero = pack(empty(blocks.shape[1:], dst.dtype))
-  for i in shard(blocks.shape[0]): copy(zero, blocks[i])
+  zero = pack(full(blocks[0].spec, 0))
+  for i in shard(blocks.tiles[0]): blocks[i] = zero
 
 @kernel(cores=grid().workers)
-def _cast(src, *, dtype):
-  out = output(src.shape, dtype)
+def _cast(src:Spec, *, dtype):
+  out = output(replace(src.spec, dtype=dtype))
   x, y = _blocks(src), _blocks(out)
-  for i in shard(x.shape[0]): copy(pack(D(copy(x[i])), dtype=dtype), y[i])
+  for i in shard(x.tiles[0]): y[i] = reg(load(x[i]))
   return out
+
+Shape = tuple[int,...] | int | Spec
+
+def _storage(shape:Shape, dtype=None, layout=None, space=None) -> Spec:
+  """Host allocations and kernel arguments share one physical shape contract."""
+  if isinstance(shape,Spec):
+    if dtype is not None and dtype is not shape.dtype or layout is not None and layout is not shape.layout:
+      raise ValueError("dtype or layout conflicts with the tensor spec")
+    if space is AddrSpace.GLOBAL and shape.space is AddrSpace.LOCAL: raise ValueError("expected a DRAM tensor spec")
+    return replace(shape,space=space or shape.space).concrete({})
+  dims = (shape,) if isinstance(shape,int) else tuple(shape)
+  return Spec(dims,dtype or dtypes.f32,space or AddrSpace.GLOBAL,layout=layout or TILED).concrete({})
 
 class Tensor:
   """Handle to a Blackhole DRAM/persistent-L1 allocation (`Mem`), or an abstract offline tensor (`mem=None`)."""
   __slots__ = ("mem", "shape", "dtype", "space", "name", "storage", "layout", "_value_range", "core_mask", "pad")
   def __init__(self, mem:Mem|None, shape:tuple[int, ...], dtype:DType=dtypes.float32,
                space:AddrSpace=AddrSpace.GLOBAL, name:str="", *, layout=TILED, value_range=None, cores=None, pad=None):
-    shape,self.pad = dimensions(shape,layout,pad)
+    self.pad = pad
     check_range(dtype, value_range)
     if not shape or any(type(n) is not int or n <= 0 for n in shape): raise ValueError(f"invalid tensor shape {shape}")
     if not isinstance(layout, Layout): raise TypeError("expected TILED or ROW_MAJOR")
@@ -144,9 +157,9 @@ class Tensor:
   @property
   def nbytes(self) -> int: return self.numel * self.dtype.itemsize
 
-  def arg_spec(self, name:str="") -> ArgSpec:
+  def arg_spec(self, name:str="") -> Spec:
     self._check_contract()
-    return ArgSpec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.value_range, self.core_mask, self.pad)
+    return Spec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.value_range, self.core_mask, self.pad)
 
   def view(self, *shape:int, dtype:DType|None=None) -> Tensor:
     """Zero-copy typed/tiled metadata view over the same DRAM/L1 allocation."""
@@ -168,37 +181,31 @@ class Tensor:
     view.storage = self.storage
     return view
 
-  def tiled(self, *n:int, rows:int=16, dtype:DType|None=None) -> Tensor:
-    """Zero-copy tiled view `(*n, stored_rows(rows, dt), 16)` on the host and in kernels."""
-    from tinybh.kernel.view import stored_rows
-    dt = self.dtype if dtype is None else dtype
-    return self.view(*n, stored_rows(rows, dt), 16, dtype=dt)
+  @classmethod
+  def abstract(cls, shape:Shape, dtype:DType|None=None, *, space=None, name:str="", layout=None, **meta) -> Tensor:
+    s = _storage(shape,dtype,layout,space)
+    meta.setdefault("pad",s.pad)
+    meta.setdefault("cores",s.core_mask)
+    meta.setdefault("value_range",s.value_range)
+    return cls(None,s.shape,s.dtype,s.space,name or s.name,layout=s.layout,**meta)
 
   @classmethod
-  def abstract(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, *,
-               space:AddrSpace=AddrSpace.GLOBAL, name:str="", **meta) -> Tensor:
-    shp = (shape,) if isinstance(shape, int) else tuple(shape)
-    return cls(None, shp, dtype, space, name, **meta)
-
-  @classmethod
-  def abstract_l1(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, *, name:str="", **meta) -> Tensor:
+  def abstract_l1(cls, shape:Shape, dtype:DType|None=None, *, name:str="", **meta) -> Tensor:
     return cls.abstract(shape, dtype, space=AddrSpace.LOCAL, name=name, **meta)
 
   @classmethod
-  def empty(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, device:int|str|Card=0, *, layout=TILED) -> Tensor:
-    shp = (shape,) if isinstance(shape, int) else tuple(shape)
-    c = get_card(device)
-    physical,pad = dimensions(shp,layout)
-    return cls(c.alloc_dram(int(prod(physical))*dtype.itemsize), physical, dtype, layout=layout, pad=replace(pad,fill=None) if pad else None)
+  def empty(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
+    s = _storage(shape,dtype,layout,AddrSpace.GLOBAL)
+    mem = get_card(device).alloc_dram(prod(s.shape)*s.dtype.itemsize)
+    return cls(mem,s.shape,s.dtype,layout=s.layout,pad=replace(s.pad,fill=None) if s.pad else None)
 
   @classmethod
-  def l1(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, device:int|str|Card=0, *, layout=TILED, cores=None) -> Tensor:
-    shp = (shape,) if isinstance(shape, int) else tuple(shape)
-    c = get_card(device)
-    shp,pad = dimensions(shp,layout)
-    mem = c.alloc_l1(int(prod(shp)) * dtype.itemsize, cores)
+  def l1(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None, cores=None) -> Tensor:
+    s = _storage(shape,dtype,layout,AddrSpace.LOCAL)
+    if cores is None: cores = s.core_mask
+    mem = get_card(device).alloc_l1(prod(s.shape)*s.dtype.itemsize, cores)
     if (scope := _scope.get()) is not None: scope.append(mem)
-    return cls(mem, shp, dtype, AddrSpace.LOCAL, layout=layout, cores=cores, pad=replace(pad,fill=None) if pad else None)
+    return cls(mem,s.shape,s.dtype,s.space,layout=s.layout,cores=cores,pad=replace(s.pad,fill=None) if s.pad else None)
 
   def free(self):
     if _capture.get() is not None: raise ValueError("cannot free a tensor during graph capture")
@@ -206,24 +213,27 @@ class Tensor:
 
   @classmethod
   def from_numpy(cls, arr:np.ndarray, dtype:DType|None=None, device:int|str|Card=0, *,
-                 shape:tuple[int, ...]|None=None, layout=TILED, value_range=None) -> Tensor:
+                 shape:Shape|None=None, layout=None, value_range=None) -> Tensor:
     arr = np.ascontiguousarray(arr)
-    dt = dtype or _NP_TO_DT.get(arr.dtype.type)
-    if dt is None: raise TypeError(f"unsupported numpy dtype {arr.dtype}")
-    shp = arr.shape if shape is None else tuple(shape)
-    physical,pad = dimensions(shp,layout)
+    if dtype is None and not isinstance(shape,Spec):
+      dtype = _NP_TO_DT.get(arr.dtype.type)
+      if dtype is None: raise TypeError(f"unsupported numpy dtype {arr.dtype}")
+    s = _storage(arr.shape if shape is None else shape,dtype,layout,AddrSpace.GLOBAL)
+    physical,dt,pad = s.shape,s.dtype,s.pad
+    if value_range is None: value_range = s.value_range
     if pad:
-      logical = pad.logical(physical,layout)
+      logical = s.logical_shape
       if arr.shape != logical: raise ValueError(f"expected a logical array of shape {logical}")
+      if pad.fill != 0: raise ValueError("host uploads require zero padding")
       arr = np.pad(arr,[(0,n-m) for m,n in zip(logical,physical)])
     if int(prod(physical)) * dt.itemsize != arr.nbytes:
-      raise ValueError(f"from_numpy: array has {arr.nbytes} B, shape {shp} {dt.name} needs {int(prod(physical)) * dt.itemsize} B")
+      raise ValueError(f"from_numpy: array has {arr.nbytes} B, shape {physical} {dt.name} needs {int(prod(physical)) * dt.itemsize} B")
     check_range(dt, value_range)
     if value_range is not None:
       lo, hi = value_range
       values = arr.view(_DT_TO_NP[dt])
       if values.min() < lo or values.max() >= hi: raise ValueError(f"host data outside value_range {value_range}")
-    t = cls.empty(shp, dt, device=device, layout=layout)
+    t = cls.empty(s,device=device)
     g = CommandGraph()
     g.copy(t.mem, memoryview(arr))
     g.compile().run(wait=True)
@@ -231,14 +241,13 @@ class Tensor:
     return t
 
   @classmethod
-  def zeros(cls, shape:tuple[int, ...]|int, dtype:DType=dtypes.float32, device:int|str|Card=0, *, layout=TILED) -> Tensor:
-    shp = (shape,) if isinstance(shape, int) else tuple(shape)
-    physical, pad = dimensions(shp, layout)
-    if layout is TILED and not pad and dtype in (dtypes.f32, dtypes.bf16, dtypes.f16) and prod(physical) % 16 == 0:
-      dst = cls.empty(shp, dtype, device)
+  def zeros(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
+    s = _storage(shape,dtype,layout,AddrSpace.GLOBAL)
+    if s.layout is TILED and not s.pad and s.dtype in (dtypes.f32, dtypes.bf16, dtypes.f16) and prod(s.shape) % 16 == 0:
+      dst = cls.empty(s,device=device)
       _zero(dst)
       return dst
-    return cls.from_numpy(np.zeros(shp, dtype=_DT_TO_NP[dtype]), shape=shp, dtype=dtype, device=device, layout=layout)
+    return cls.from_numpy(np.zeros(s.logical_shape,dtype=_DT_TO_NP[s.dtype]),shape=s,device=device)
 
   def cast(self, dtype:DType) -> Tensor:
     """Convert dense tiled floats using Blackhole pack rounding."""

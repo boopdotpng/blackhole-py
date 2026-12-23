@@ -1,16 +1,15 @@
 """Offline contract tests. Use check_dst.py for the corresponding silicon checks."""
 from dataclasses import replace
 import unittest
-from tinybh import (A, B, D, BF16, I32, PACK, ROW_MAJOR, ArgSpec, CommandGraph, Gather, Send, Tensor,
-                    all_cores, coord, copy, core, empty, gmpool, kernel, l1, loop, mm, on, output, pack, sfpmacro)
+from tinybh import (PACK, CommandGraph, Gather, Row, RowMajor, Send, Tensor, Tile, all_cores, bf16, coord, copy, core,
+                    f32, full, gmpool, i32, kernel, load, loop, mm, on, output, pack, reg, sfpmacro, src_a, src_b, sram)
 from tinybh.hw import tensix as tt
 from tinybh.hw.disasm import disassemble
 from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow
-from tinybh.kernel import CompileError, TileEmitter, verify_sfpu_overlap, write_port_edges
+from tinybh.kernel import CompileError, TileEmitter, verify_order, write_port_edges
 from tinybh.kernel.ir import SRCA, BOTH, effect
 
-FACE, ROW = (1, 16, 16), (1, 1, 16)
-X = ArgSpec(FACE)
+X = Tile[f32,1]
 
 def assembly(k, *args, **kw):
   return '\n'.join(tab['src'] for tab in disassemble(k.compile(*args, **kw).image))
@@ -18,10 +17,10 @@ def assembly(k, *args, **kw):
 class Schedule(unittest.TestCase):
   def test_worker_code(self):
     @kernel(cores=2)
-    def stage(x):
-      with on(core.id.eq(0)):
-        for i in loop(8): pack(D(copy(x[i])))
-    x = ArgSpec((8, *FACE))
+    def stage(x:Tile[f32,8,1]):
+      with on(core.id == 0):
+        for i in loop(8): pack(reg(load(x[i])))
+    x = Tile[f32,8,1]
     full = stage.compile(x)
     # Worker 1 pins data above its floor. Both workers need code at the same address.
     tight = stage.compile(x, l1_limit=(L1_END, full.l1_end))
@@ -31,10 +30,10 @@ class Schedule(unittest.TestCase):
 
   def test_code_warnings(self):
     @kernel(cores=1)
-    def unrolled(x):
-      b = l1(x.shape)
-      for _ in range(12): copy(x, b)
-      sfpmacro(D(b), [tt.SFPLOAD(), *(tt.SFPLOADI(lreg=1, imm=i) for i in range(8260)), tt.SFPSTORE()])
+    def unrolled(x:X):
+      b = sram(x.spec)
+      for _ in range(12): b[...] = x
+      sfpmacro(reg(b), [tt.SFPLOAD(), *(tt.SFPLOADI(lreg=1, imm=i) for i in range(8260)), tt.SFPSTORE()])
     e = TileEmitter(unrolled.trace(X))
     e.compile()
     self.assertTrue(any('12+ times' in w for w in e.warnings))
@@ -42,8 +41,8 @@ class Schedule(unittest.TestCase):
 
   def test_gemm_tails(self):
     from examples.train_llama3 import gemm_4x4
-    a = ArgSpec((128, 128, 4, 16, 16), BF16)
-    c = ArgSpec((128, 4, 128, 4, 16, 16))
+    a = Tile[bf16,128,128,4]
+    c = Tile[f32,128,4,128,4]
     ir = gemm_4x4.trace(a, a, c, mb=128, nb=128, kt=128, rm=4, rn=4, slab=16,
                         add_out=False, tilized_out=False, phases=3)
     e = TileEmitter(ir)
@@ -53,16 +52,15 @@ class Schedule(unittest.TestCase):
 
   def test_versions_and_releases(self):
     @kernel(cores=1)
-    def reuse(x):
-      y, d = output(FACE), empty(FACE)
-      for i in loop(x.shape[0]):
-        tile = copy(x[i], d=3)
-        b = B(tile)
-        d = mm(d, A(tile), b)
-        d = mm(d, A(tile), b)
-      copy(pack(d), y)
+    def reuse(x:Tile[bf16,2,1]):
+      y, d = output(X), full(X,0.)
+      for i in loop(x.tiles[0]):
+        tile = load(x[i], stages=3)
+        d += mm(tile, tile)
+        d += mm(tile, tile)
+      y[...] = d
       return y
-    k, _ = reuse.build(ArgSpec((2,*FACE), BF16))
+    k, _ = reuse.build()
     _, region, packed, store = k.body
     stage, b, _, first, _, second = region.body
     self.assertEqual((first.op.release, second.op.release), (SRCA, BOTH))
@@ -78,40 +76,43 @@ class Schedule(unittest.TestCase):
 
   def test_scope(self):
     @kernel(cores=2)
-    def bad(x, *, mode):
-      tile, d = copy(x), empty(FACE)
+    def bad(x:X, *, mode):
+      tile, d = load(x), full(X,0.)
       if mode == 'stale':
-        old = d
-        d = mm(d, A(tile), B(tile))
+        old = d + 1
+        d += mm(tile, tile)
         pack(old)
       if mode == 'carry':
-        for _ in loop(2): mm(d, A(tile), B(tile))
+        old = d + 1
+        for _ in loop(2):
+          pack(old)
+          d += mm(tile, tile)
       if mode == 'local':
-        for _ in loop(2): t = D(tile)
+        for _ in loop(2): t = reg(tile)
         pack(t)
       if mode == 'mask':
-        with on(core.id.eq(0)): pack(d)
+        with on(core.id == 0): pack(d)
       if mode == 'bank':
-        b = B(tile)
-        B(tile)
-        D(b)
-      if mode == 'bool': copy(x, where=True)
+        b = src_b(tile)
+        src_b(tile)
+        reg(b)
+      if mode == 'bool': copy(x, tile, where=True)
     for m in ('stale', 'carry', 'local', 'mask', 'bank', 'bool'):
       with self.subTest(m), self.assertRaisesRegex((ValueError, TypeError), 'stale|block-local|predicate'):
         bad.compile(X, mode=m)
 
   def test_instructions(self):
     @kernel(cores=1)
-    def ops(x):
-      v = copy(x)
-      pack(D(B(v)))
-      b = B(v).T()
-      p = gmpool(empty(ROW), A(b), b)
-      pack(D(p.stoch_round(BF16)))
-      pack(mm(empty((1, 4, 16)), A(v), B(v[:, :4])))
-      pack(mm(empty(ROW), A(v), B(v[:, :1]), bcast=True))
-      b = B(v)
-      for _ in loop(2): pack(D(b))
+    def ops(x:X):
+      v = load(x)
+      pack(reg(src_b(v)))
+      b = src_b(v).T
+      p = gmpool(src_a(b), b)
+      pack(p.stoch_round(bf16))
+      pack(mm(v[:, :4], v))
+      pack(mm(v[:, :1], v, bcast=True))
+      b = src_b(v)
+      for _ in loop(2): pack(reg(b))
     asm = assembly(ops, X)
     for word in ('MOVB2D', 'MOVB2A', 'TRNSPSRCB', 'GMPOOL', 'GAPOOL', 'SFP_STOCH_RND', 'single_row=1', 'CLEARDVALID'):
       self.assertIn(word, asm)
@@ -121,25 +122,25 @@ class Schedule(unittest.TestCase):
 
   def test_pack_mask(self):
     @kernel(cores=1)
-    def edge(x, *, r, c=16): pack(D(copy(x)), mask=(r, c))
+    def edge(x:X, *, r, c=16): pack(reg(load(x)), mask=(r, c))
     self.assertNotEqual(edge.compile(X, r=1).image, edge.compile(X, r=16).image)
     for r,c in [(0,16),(17,1),(2,-1),(16,17)]:
       with self.assertRaisesRegex(ValueError, 'mask'): edge.compile(X, r=r, c=c)
 
   def test_memory(self):
     @kernel(cores=2)
-    def bad(x, *, mode):
-      s, y = l1(FACE), output((2,*FACE))
-      if mode == 'view': x.reshape(2,*FACE)
-      if mode == 'layout': copy(x, l1(FACE, layout=ROW_MAJOR))
-      if mode == 'extent': copy(x, l1((2,*FACE)))
-      if mode == 'bounds': copy(copy(x), y[core.id+1])
+    def bad(x:X, *, mode):
+      s, y = sram(X), output(Tile[f32,2,1])
+      if mode == 'view': x.reshape(Tile[f32,2,1])
+      if mode == 'layout': sram(RowMajor[f32,1,16,16])[...] = x
+      if mode == 'extent': sram(Tile[f32,2,1])[...] = x
+      if mode == 'bounds': y[core.id+1] = load(x)
       if mode == 'partial':
-        with on(core.id.eq(0)): copy(x, s)
+        with on(core.id == 0): s[...] = x
       elif mode == 'zero':
-        for _ in loop(3,1): copy(x, s)
-      else: copy(x,s)
-      if mode != 'missing': copy(s, y[0 if mode == 'overlap' else core.id])
+        for _ in loop(3,1): s[...] = x
+      else: s[...] = x
+      if mode != 'missing': y[0 if mode == 'overlap' else core.id] = s
       return y
     for mode, pattern in [('view','element count'), ('layout','layout'), ('extent','size mismatch'), ('bounds','bounds'),
                           ('partial','uninitialized'), ('zero','uninitialized'), ('missing','incomplete'), ('overlap','overlap')]:
@@ -148,19 +149,19 @@ class Schedule(unittest.TestCase):
 
   def test_indirection(self):
     @kernel(cores=1)
-    def lookup(x, i): pack(D(copy(x[copy(i)[0]])))
-    x = ArgSpec((7,*FACE))
-    lookup.compile(x, ArgSpec((16,), I32, value_range=(0,7)))
-    with self.assertRaisesRegex(CompileError, 'bounds'): lookup.compile(x, ArgSpec((16,), I32))
+    def lookup(x:Tile[f32,7,1], i:Row[i32]): pack(reg(load(x[load(i)[0,0]])))
+    x = Tile[f32,7,1]
+    lookup.compile(x, replace(Row[i32], value_range=(0,7)))
+    with self.assertRaisesRegex(CompileError, 'bounds'): lookup.compile(x, Row[i32])
 
   def test_collectives(self):
     @kernel(cores=2)
-    def exchange(x, *, mode):
-      a, b = copy(x), l1((2,*FACE))
-      if mode == 'send': copy(a, b[0], Send(coord(0,1), coord(0,0)))
+    def exchange(x:X, *, mode):
+      a, b = load(x), sram(Tile[f32,2,1])
+      if mode == 'send': copy(a, b[0], route=Send(coord(0,1), coord(0,0)))
       elif mode == 'group':
-        for _ in loop(core.id+1): copy(x, route=all_cores())
-      else: copy(a, b[0 if mode == 'overlap' else core.id], Gather(coord(0,0)))
+        for _ in loop(core.id+1): load(x, route=all_cores())
+      else: copy(a, b[0 if mode == 'overlap' else core.id], route=Gather(coord(0,0)))
     count, = TileEmitter(exchange.trace(X, mode='ok')).arrivals.values()
     self.assertEqual([count.eval(dict(core_id=c)) for c in range(2)], [2,0])
     for m, pat in [('send','unmatched'), ('group','group|leader'), ('overlap','overlap')]:
@@ -169,33 +170,34 @@ class Schedule(unittest.TestCase):
   def test_dst(self):
     @kernel(cores=1)
     def bad(*, mode):
-      if mode == 'zero': D(empty(FACE)+1.)
-      a = D(1., FACE, at=0)
+      a = full(X,1.,at=0)
       if mode == 'overlap':
-        D(2., FACE, BF16, at=2)
+        pack(full(Tile[bf16,1],2.,at=2))
         pack(a)
-      if mode == 'read': pack(a.read(BF16)[:1])
+      if mode == 'read': pack(a.read(bf16)[:1])
       if mode == 'escape': sfpmacro(a, [tt.SFPLOAD(addr=16), tt.SFPSTORE()])
       if mode == 'control': sfpmacro(a, [tt.SEMGET(sems=1), tt.SFPSTORE()])
-    for m, pat in [('zero','ZEROACC'), ('overlap','overlap'), ('escape','escapes'), ('control','SFPU'), ('read','escapes')]:
+    for m, pat in [('overlap','overlap'), ('escape','escapes'), ('control','SFPU'), ('read','escapes')]:
       with self.subTest(m), self.assertRaisesRegex(CompileError, pat): bad.compile(mode=m)
 
   def test_sfpu_backedge(self):
     @kernel(cores=1)
     def shared():
       for _ in loop(2):
-        D(1., FACE)
-        with on(PACK): D(2., FACE)
-    root = TileEmitter(shared.trace()).root
-    es = write_port_edges(root, [])
-    verify_sfpu_overlap(root, es)
-    with self.assertRaisesRegex(CompileError, 'unordered'): verify_sfpu_overlap(root, [e for e in es if not e.lag])
+        a = full(X,1.)
+        with on(PACK): b = full(X,2.)
+        pack(a)
+        pack(b)
+    k = TileEmitter(shared.trace())
+    es = write_port_edges(k.root, [], k.bufs)
+    verify_order(k.root, k.bufs, es)
+    with self.assertRaisesRegex(CompileError, 'race'): verify_order(k.root, k.bufs, [e for e in es if not e.lag])
 
   def test_launch_alias(self):
     @kernel(cores=1)
-    def update(x): copy(pack(D(1., FACE)), x)
-    g, t = CommandGraph(), Tensor.abstract(FACE)
-    a, b = g.launch(update, t), g.launch(update, t.view(*FACE))
+    def update(x:X): x[...] = full(X,1.)
+    g, t = CommandGraph(), Tensor.abstract(X.shape)
+    a, b = g.launch(update, t), g.launch(update, t.view(*X.shape))
     self.assertEqual(a.outputs, b.inputs)
     self.assertEqual(b.outputs[0].version, 2)
 

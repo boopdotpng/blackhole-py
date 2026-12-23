@@ -1,12 +1,13 @@
 """Physical Dst row tracking and l1_floor-aware L1/Dst ring placement for TileIR."""
 from __future__ import annotations
 from dataclasses import dataclass, replace
-import functools
+import functools, math
 from typing import Any, Callable
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, L1Overflow
-from tinybh.kernel.ir import (Copy, Gather, Group, LConst, Mov, SfpMacro, Loop, Node, PACK, Pack, Sfpu, Stmt, UNPACK, Unpack, When, ZeroDst, bind_lane, effect, iter_stmts)
+from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Loop, Node, PACK, Pack, Sfpu, Stmt,
+                              UNPACK, Unpack, When, ZeroDst, bind_lane, effect, iter_stmts, scalar_views)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only, sided
 from tinybh.kernel.view import Buf, View
 
@@ -162,7 +163,7 @@ def normalize_core_whens(nodes:list[Node], cores:int, mask:int|None=None) -> lis
       else:
         out.append(When(x.cond, nb))
     elif isinstance(x, Loop):
-      nb = normalize_core_whens(x.body, cores, mask)
+      nb = normalize_core_whens(x.body, cores, mask) if max_trips(x.n) else []
       if not nb: continue
       if all(isinstance(z, When) and is_core_only(z.cond) for z in nb):
         ws = [z for z in nb if isinstance(z, When)]
@@ -173,9 +174,9 @@ def normalize_core_whens(nodes:list[Node], cores:int, mask:int|None=None) -> lis
           if seen & m: disjoint = False; break
           seen |= m
         if disjoint:
-          for z in ws: out.append(When(z.cond, [Loop(x.var, x.n, z.body)]))
+          for z in ws: out.append(When(z.cond, [replace(x, body=z.body)]))
           continue
-      out.append(Loop(x.var, x.n, nb))
+      out.append(replace(x, body=nb))
     else:
       out.append(x)
   return out
@@ -204,7 +205,10 @@ def reuse_dst(body:list[Node]) -> list[Node]:
         if first[dst] is s and not s.reduce and not s.args and dst.shape == s.dst.shape:
           for v in s.read_views:
             b = aliases.get(v.buf, v.buf)
+            # A broadcast from a slice may still need the first face after
+            # this operation has written it. Only reuse a pointwise operand.
             if (v.buf in local and last[v.buf] is s and v.shape == b.shape == dst.shape and v.dtype is b.dtype is dst.dtype
+                and all(u.buf is not v.buf or u == v for u in s.read_views)
                 and dst.depth in (None, b.depth) and dst.at in (None, b.at)):
               aliases[dst] = b
               break
@@ -222,7 +226,13 @@ def collect_bufs(root:Loop, cores:int=1) -> dict[Buf, PlacedBuf]:
   def walk(l:Loop|When, mask:int):
     for x in l.body:
       if isinstance(x, When): walk(x, mask & core_mask_upper(x.cond, cores, GRID_ROWS))
-      elif isinstance(x, Loop): walk(x, mask)
+      elif isinstance(x, Loop):
+        if isinstance(x.n, Sym):
+          for v in scalar_views(x.n):
+            b = v.buf
+            check(b.core_mask is None or not mask & ~b.core_mask, "loop count unavailable on some workers")
+            bufs.setdefault(b, PlacedBuf(b, (root,), depth=1, core_mask=mask)).core_mask |= mask
+        walk(x, mask)
       else:
         for b in stmt_bufs(x):
           if b not in bufs:
@@ -411,6 +421,73 @@ def seed_dst_validity(root:Loop) -> frozenset[Buf]:
     seeds.add(seed.dst.buf)
   return frozenset(seeds)
 
+def _walk_dst(root:Loop, st:DstState, visit):
+  """Join skipped branches and loop backedges in both logical and physical row analyses."""
+  def walk(l:Loop|When):
+    for x in l.body:
+      if isinstance(x, When):
+        if isinstance(x.cond, Const):
+          if x.cond.val: walk(x)
+          continue
+        before = dict(st.rows)
+        st.assume(x.cond)
+        walk(x)
+        st.either(x.cond, before)
+      elif isinstance(x, Loop):
+        mt = max_trips(x.n)
+        if mt <= 0: continue
+        before = dict(st.rows)
+        while True:
+          top = dict(st.rows)
+          walk(x)
+          end = dict(st.rows)
+          if mt < 2: break
+          st.forget(x.var)
+          st.join(top)
+          if st.rows == top: break
+        st.rows = end
+        if not isinstance(x.n, int) and x.n.vmin < 1: st.join(before)
+      else: visit(x)
+  walk(root)
+
+def lower_fills(root:Loop):
+  """A fill stays virtual until a read observes it. ZEROACC means zero for
+  arithmetic and packing, minus infinity for GMPOOL, and is invalid for SFPU.
+  Decide this on logical rows before allocating space for the chosen writer.
+  """
+  fills = {s.dst.buf for s in iter_stmts(root.body) if isinstance(s,Fill)}
+  if not fills: return
+  st, used, materialize = DstState(None), set(), set()
+  def rows(v):
+    check(isinstance(v.offset, Const), f"Dst offset must be constant: {v.render()}")
+    if v.dtype is not v.buf.dtype: return ((v.buf,i) for i in range(v.buf.numel//16))
+    start = int(v.offset)//16
+    return ((v.buf,i) for i in range(start,start+v.numel//16))
+  def visit(s):
+    for v in s.read_views:
+      if v.buf not in fills: continue
+      for held in set(map(st.held,rows(v))):
+        for (f,_),_ in held:
+          if not isinstance(f,Fill): continue
+          used.add(f)
+          pool = isinstance(s,Mvmul) and s.pool
+          identity = f.value == -math.inf if pool else f.value == 0 and math.copysign(1,f.value) > 0
+          if (not identity or f.thread != MATH or v.dtype is not v.buf.dtype or
+              not isinstance(s,(Mvmul,Elw,Pack)) or f.dst.shape[-2] != v.buf.shape[-2]):
+            materialize.add(f)
+    for v in s.write_views:
+      if v.buf in fills: st.write(rows(v), s if isinstance(s,Fill) else v.dtype, v.buf)
+  _walk_dst(root,st,visit)
+  def lower(body):
+    for s in body:
+      if isinstance(s,(Loop,When)):
+        inner = list(lower(s.body))
+        if inner: yield replace(s,body=inner)
+      elif not isinstance(s,Fill): yield s
+      elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread)
+      elif s in used: yield ZeroDst(s.dst)
+  root.body[:] = lower(root.body)
+
 def check_dst(root:Loop, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   """Verify physical Dst rows are written before read with matching format; returns ZeroDsts read by SFPU."""
   def fail(msg): raise CompileError(f"TT: {msg}")
@@ -438,32 +515,7 @@ def check_dst(root:Loop, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
         check(v.dtype is b.dtype, "a reinterpreted Dst view is read-only")
         check(v.shape[-2] == b.shape[-2] or v.shape[-2] % effect(s).rows == 0, "Dst write would overwrite adjacent rows")
         st.write(view_phys(bufs[b], v, effect(s).rows), s if isinstance(s, ZeroDst) else v.dtype, b)
-  def walk(l:Loop|When):
-    for x in l.body:
-      if isinstance(x, When):
-        if isinstance(x.cond, Const):
-          if x.cond.val: walk(x)
-          continue
-        before = dict(st.rows)
-        st.assume(x.cond)
-        walk(x)
-        st.either(x.cond, before)
-      elif isinstance(x, Loop):
-        mt = max_trips(x.n)
-        if mt <= 0: continue
-        before = dict(st.rows)
-        while True:
-          top = dict(st.rows)
-          walk(x)
-          end = dict(st.rows)
-          if mt < 2: break
-          st.forget(x.var)
-          st.join(top)
-          if st.rows == top: break
-        st.rows = end
-        if not isinstance(x.n, int) and x.n.vmin < 1: st.join(before)
-      else: visit(x)
-  walk(root)
+  _walk_dst(root,st,visit)
   return unseen
 
 def _buf_tag(p:PlacedBuf) -> str:

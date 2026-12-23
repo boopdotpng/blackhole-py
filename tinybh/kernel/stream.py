@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from tinybh.helpers import prod
-from tinybh.kernel.ir import Copy, Group, Loop, When, RISC_NAMES
-from tinybh.kernel.sync import Edge
+from tinybh.kernel.ir import Copy, Group, Loop, When, RISC_NAMES, scalar_views
+from tinybh.kernel.sync import Counter
 from tinybh.kernel.place import PlacedBuf, check, node_trips
 from tinybh.kernel.sym import Bin, Const, Sym, Var, _split_add, _term_coeff, sym
 from tinybh.kernel.view import View
@@ -106,13 +106,25 @@ def stream_steps(offset:Sym, nest:tuple[Loop,...]):
   return offset, dims or [(Const(1),0)], Const(0)
 
 @dataclass(frozen=True, slots=True)
+class Share:
+  """A group owns one credit line per slot and one completion flag."""
+  credits: int
+  publish: int|None
+  reused: bool
+  ready: int|None
+  rendezvous: bool
+
+  @property
+  def flag(self): return self.publish or self.credits + 4
+
+@dataclass(frozen=True, slots=True)
 class Stream:
   s: Copy
   dram: View
   pb: PlacedBuf
   rem: Sym
   phase: Sym
-  merged: list[tuple[Sym, int]]
+  merged: tuple[tuple[Sym, int], ...]
   total: Sym
   first: Sym
   l1_addr: Sym
@@ -122,15 +134,26 @@ class Stream:
   row_bytes: int
   pitch: int
   l1_stride: int
-  wait: Edge|None
-  post: Edge|None
+  wait: Counter|None
+  post: Counter|None
   outer_path: tuple[Loop|When, ...]
+  share: Share|None
 
-def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Edge|None, post:Edge|None,
+  @property
+  def repeats(self): return any(isinstance(l,Loop) for l in self.outer_path[1:])
+
+  @property
+  def peer_steps(self):
+    if self.wait is None: return Const(0)
+    if self.repeats: return self.total
+    return (self.total - self.pb.depth).max(0)
+
+def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Counter|None, post:Counter|None,
                    t:int, outer_before:tuple[Loop|When, ...]) -> tuple[Stream|None, str|None]:
   is_read = s.src.buf.dram
   local, dram = (s.dst, s.src) if is_read else (s.src, s.dst)
   pb, sz, n = plan.bufs[local.buf], local.dtype.itemsize, int(local.nbytes)
+  share = plan.shares.get(s)
   sides = (_inner_runs(dram), _inner_runs(local))
   row = min(sd[0][0] for sd in sides)
   rows = n // sz // row
@@ -144,10 +167,15 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Edge|Non
     if isinstance(s.route, Group) and l1_stride != row_bytes: return None, "2D Share with strided L1"
 
   if nest:
-    if wait and wait.lag != (pb.depth if is_read else 0): return None, "non-ring wait"
-    if any(v.kind == "scalar" and any(l.var in v.ref.offset.vars() for l in nest) for v in dram.offset.vars()):
+    epoch = plan.epoch(plan.path[s],t)
+    if wait and wait.target != epoch + (1 - (pb.depth if is_read else 0)): return None, "non-ring wait"
+    if post and post.target != epoch + 1: return None, "non-unit progress"
+    if any(l.var in v.offset.vars() for v in scalar_views(dram.offset) for l in nest):
       return None, "indirect index varies within the stream"
-    if isinstance(s.route, Group) and s not in plan.ready and plan.prior[s]: return None, "reused multicast destination"
+    if share:
+      if share.reused and share.ready is None: return None, "reused multicast destination"
+      # A stream can publish each arrival on one counter only.
+      if post and share.publish != post.addr: return None, "multicast arrival also awaited by another buffer"
   steps = stream_steps(dram.offset * dram.dtype.itemsize, nest)
   if steps is None: return None, "non-linear DRAM offset"
   rem, merged, phase = steps
@@ -157,8 +185,7 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Edge|Non
   for l in nest: total = total * sym(l.n)
 
   if not nest:
-    path = plan.path[s] if isinstance(s.route, Group) else post.path if post else ()
-    first, outer_path = plan.epoch(path, t), ()
+    first, outer_path = plan.epoch(plan.path[s], t) if share or post else Const(0), ()
     l1_addr, depth_sym, slot_step = plan.l1_addr(local, t), Const(1), 0
   elif pb.path[-len(nest):] == nest and n * pb.depth == pb.size:
     outer_path = pb.path[:len(pb.path) - len(nest)]
@@ -188,17 +215,16 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Edge|Non
   else:
     return None, "partial/outer-scoped L1 buffer"
 
-  return Stream(s, dram, pb, rem, phase, merged, total, first, l1_addr, depth_sym, slot_step,
-                rows_out, row_bytes, pitch, l1_stride, wait, post, outer_path), None
+  return Stream(s, dram, pb, rem, phase, tuple(merged), total, first, l1_addr, depth_sym, slot_step,
+                rows_out, row_bytes, pitch, l1_stride, wait, post, outer_path, share), None
 
-def loop_streams(plan:KernelPlan, loop:Loop, t:int, path:tuple[Loop|When,...]) -> list[Stream]|None:
+def loop_streams(plan:KernelPlan, loop:Loop, t:int, path:tuple[Loop|When,...], points) -> tuple[Stream,...]|None:
   """Fuse the maximal perfect nest on this RISC without crossing any sync edge."""
   nest = [loop]
   while True:
     inner = nest[-1]
     body = [s for s in inner.body if t in plan.riscs[s]]
-    edges = [e for e in plan.es if e.path[-1] is inner and t in (e.c,e.p)]
-    if edges or len(body) != 1 or not isinstance(body[0], Loop) or body[0] in plan.counts: break
+    if len(body) != 1 or not isinstance(body[0], Loop) or body[0] in plan.counts or (body[0],t) in points: break
     nest.append(body[0])
   if not all(isinstance(s, Copy) and s.dma for s in body): return None
   dmas = cast(list[Copy], body)
@@ -209,10 +235,14 @@ def loop_streams(plan:KernelPlan, loop:Loop, t:int, path:tuple[Loop|When,...]) -
   if len({s.local.buf for s in dmas}) != len(dmas): return miss("multiple DMAs share one L1 buffer")
   streams = []
   for s in dmas:
-    waits = [e for e in edges if e.c == t and inner.body[e.at_c] is s]
-    posts = [e for e in edges if e.p == t and inner.body[e.at_p] is s]
-    if len(waits) > 1 or len({plan.ctr[e] for e in posts}) > 1: return miss("multiple sync edges")
+    waits, posts = points.get((s,t), ((),()))
+    if len(waits) > 1 or len(posts) > 1: return miss("multiple sync edges")
+    # Two stores can reuse a packed slab. The earlier DMA must retire before
+    # the packer can overwrite it, and the later DMA waits for that pack.
+    for other in streams:
+      if plan.bufs[s.local.buf].overlaps(other.pb) and not (s.dst.buf.dram and other.s.dst.buf.dram and waits and other.post):
+        return miss("aliased stream slots")
     spec, err = analyze_stream(plan, s, tuple(nest), next(iter(waits), None), next(iter(posts), None), t, path)
     if spec is None: return miss(err)
     streams.append(spec)
-  return streams
+  return tuple(streams)

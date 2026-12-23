@@ -12,9 +12,10 @@ from __future__ import annotations
 import argparse, functools, math, time
 from dataclasses import dataclass
 import numpy as np
-from tinybh import (A, B, D, BF16, F32, I32, Broadcast, CommandGraph, LINK, Tensor, copy, core, empty, exp,
-                    get_cluster, grid, grid_2d, kernel, l1, lane, log2, loop, mm, output, pack, recip, rsqrt, scalar,
-                    shard, sigmoid, silu, sqrt)
+from tinybh import (CommandGraph, LINK, Row, Spec, Tensor, Tile, bf16, copy, core, exp, f32, full, get_cluster,
+                    grid, grid_2d, i32, kernel, lane, load, log, loop, maximum, minimum, mm, on, output, pack, rect,
+                    reg, rsqrt, scalar, shard, sigmoid, silu, sqrt, sram, tile_idx, where)
+from tinybh.hw.program import GRID_ROWS, L1Overflow
 
 def chunk(x, count, i, *shape):
   size = x.nbytes // count
@@ -72,6 +73,7 @@ class LlamaConfig:
   def gqa_group(self) -> int: return self.num_attention_heads // self.num_key_value_heads
 
 LLAMA3_1B = LlamaConfig()
+DEFAULT_CHUNK_TILES = 256
 LLAMA3_TINY = LlamaConfig(vocab_size=256, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
                           num_attention_heads=4, num_key_value_heads=2, head_dim=32, rope_scaling=False)
 
@@ -96,22 +98,29 @@ def pick_ddp_plan(n_tiles:int, *, max_nc:int=64, max_chunk:int=64, min_blk:int=4
   nc = min(max_nc, grid().workers, max(1, n_tiles // ch))
   return nc, ch
 
-def pick_gemm_plan(mb:int, nb:int, kt:int, c_bf16:bool) -> tuple[int, int, int]|None:
-  """Pick (rm, rn, slab) for 13x10 2D-multicast 4x4-MVMUL GEMM, or None for tiny shapes."""
-  cols = grid().cols - 1
-  if cols < 1 or mb < 1 or nb < 1 or kt < 4: return None
-  # Prefer larger rm x rn (up to 4x4 = 256x256 outputs/core) while keeping all 10x13 cores busy
-  rm = next((r for r in (4, 2, 1) if r <= mb and mb % r == 0 and (mb // r >= 10 or r == 1)), 1)
-  rn = next((r for r in (4, 2, 1) if r <= nb and nb % r == 0 and (nb // r >= cols or r == 1)), 1)
-  slab = next((s for s in (16, 8, 4) if s <= kt and kt % s == 0), 0)
-  if not slab: return None
-  c_bytes = 16 * (512 if c_bf16 else 1024)
-  while rm * rn * c_bytes + (2 * rn * slab * 4 + 4 * slab * 4) * 512 > 950_000:
-    if slab > 4: slab //= 2
-    elif rn > 1: rn //= 2
-    elif rm > 1: rm //= 2
-    else: break
-  return rm, rn, slab
+@functools.cache
+def gemm_plans(mb:int, nb:int, kt:int, cols:int):
+  """Rank complete blocks by work on the busiest worker, favoring reuse within each wave."""
+  def waves(m, n): return math.ceil(m / GRID_ROWS) * math.ceil(n / (cols-1))
+  plans = []
+  for rm in (1, 2, 4, 8):
+    for rn in (1, 2, 4):
+      if mb % rm or nb % rn: continue
+      m, n = mb // rm, nb // rn
+      count, folded = waves(m, n), False
+      if cols == 14 and m >= 16 and n >= 8:
+        # The two rectangles run concurrently. Their tails use the regular grid.
+        full = (m // 16) * (n // 8)
+        split = full + waves(m % 16, n) + waves(m - m % 16, n % 8)
+        if split <= count: count, folded = split, True
+      for slab in (32, 16, 8, 4):
+        if kt % slab: continue
+        # Keep the two weight slots in the unpacker's 18-bit address window.
+        if 2 * rn * slab * 4 * 512 > 1 << 18: continue
+        work = count * rm * rn
+        score = work * (1 + 1/slab + .25/rm + .25/rn)
+        plans.append((score, rm, rn, slab, folded))
+  return tuple(plan[1:] for plan in sorted(plans))
 
 def precompute_rope(seq_len:int, head_dim:int, theta:float=500000.0, scaling:bool=True) -> tuple[np.ndarray, np.ndarray]:
   """Precompute half-split RoPE cos/sin tables tiled as [ST, head_dim//32, 16_s, 16_d] FP32."""
@@ -141,375 +150,535 @@ def precompute_rope(seq_len:int, head_dim:int, theta:float=500000.0, scaling:boo
 # Tilized tied embed/lm_head weight: [DB, VT, 4_d, 16_v, 16_d] (same storage as [DB, VB, 4_v, 4_d, 16_v, 16_d]).
 # Norm weights: [DT, 1, 16] FP32.
 
-WORKERS, FACE = grid().workers, (1, 16, 16)
+WORKERS = grid().workers
 
 # ***** 2D multicast GEMM *****
 
 def gemm_rhs(b, kt, nb, T_b, tilized_out):
-  if T_b: return b.tiled(kt//4, nb, 4, 4)  # W for dX
-  if tilized_out: return b.tiled(kt, nb, 4)  # dY for dW
-  return b.tiled(nb, kt, 4)  # W for X @ W
+  if T_b: return b.reshape(Tile[bf16, kt//4, nb, 4, 4])  # W for dX
+  if tilized_out: return b.reshape(Tile[bf16, kt, nb, 4])  # dY for dW
+  return b.reshape(Tile[bf16, nb, kt, 4])  # W for X @ W
 
-@kernel(cores=(grid().cols - 1, 10))
-def gemm_4x4(a, b, c, *residual, mb, nb, kt, rm, rn, slab, add_out, tilized_out, phases, T_b=False):
+def gemm_grid(mb, nb, rm, rn, folded):
+  if not folded:
+    yield from grid_2d(mb, nb, step=(rm, rn))
+    return
+  # Fit 16 logical rows by 8 columns onto the P150. Rotate the last six rows
+  # so their workers fit alongside the first ten, clear of the CP and DMA.
+  rows, cols = mb // (16*rm), nb // (8*rn)
+  with on(core.x < 8):
+    row = rect(0, core.y, 8, 1, core.y % 8, core.y, 0)
+    col = rect(core.x, 0, 1, 10, core.x, core.x+1, 1)
+    for i in loop(rows):
+      for j in loop(cols): yield (16*i + core.y)*rm, (8*j + core.x)*rn, row, col
+  with on((core.x >= 8) & (core.y < 8)):
+    row = rect(core.x, 0, 1, 8, core.x, core.x-8, 0)
+    col = rect(8, core.y, 6, 1, 8 + (core.y+1) % 6, core.y, 1)
+    for i in loop(rows):
+      for j in loop(cols): yield (16*i + 10 + core.x-8)*rm, (8*j + core.y)*rn, row, col
+  m0, n0 = rows*16*rm, cols*8*rn
+  if m0 < mb:
+    for m, n, row, col in grid_2d(mb-m0, nb, step=(rm, rn)): yield m0+m, n, row, col
+  if n0 < nb:
+    for m, n, row, col in grid_2d(m0, nb-n0, step=(rm, rn)): yield m, n0+n, row, col
+
+@kernel(cores=WORKERS)
+def gemm_4x4(a:Tile[bf16,"a_tiles"], b:Tile[bf16,"b_tiles"], c:Spec, *residual:Spec,
+             mb, nb, kt, rm, rn, slab, add_out, tilized_out, phases, T_b=False, folded=False, transposed_faces=False):
   """Rows share A on NoC0, columns share B on NoC1. Shrink both groups on the final wave."""
-  # X, W and dY stay in their native layouts. Only the output of X.T @ dY is weight-tiled.
-  x = a.tiled(kt, mb, 4) if tilized_out else a.tiled(mb, 4, kt)
+  # X and dY keep their native tile order. Only X.T @ dY has weight-tiled output.
+  x = a.reshape(Tile[bf16, kt, mb, 4] if tilized_out else Tile[bf16, mb, 4, kt])
   w = gemm_rhs(b, kt, nb, T_b, tilized_out)
   def block(t, m, n):
-    if tilized_out: return t.tiled(nb, mb, 4, 4)[n, m]
-    return t.tiled(mb, 4, nb, 4)[m, :, n]
-  for m, n, row, col in grid_2d(mb, nb, step=(rm, rn)):
-    buf = l1((rm, rn, 4, 4, 16, 16), c.dtype)
+    if tilized_out: return t.reshape(Tile[t.dtype, nb, mb, 4, 4])[n, m]
+    return t.reshape(Tile[t.dtype, mb, 4, nb, 4])[m, :, n]
+  for m, n, row, col in gemm_grid(mb, nb, rm, rn, folded):
+    buf = sram(Tile[c.dtype, rm, rn, 4, 4])
     if add_out or residual:
       for r in loop(rm):
-        for j in loop(rn): copy(block(residual[0] if residual else c, m+r, n+j), buf[r, j])
+        for j in loop(rn): buf[r, j] = block(residual[0] if residual else c, m+r, n+j)
     for k0 in loop(0, kt, slab):
       if T_b: weights = w[k0//4:(k0+slab)//4, n:n+rn]
       elif tilized_out: weights = w[k0:k0+slab, n:n+rn]
       else: weights = w[n:n+rn, k0:k0+slab]
-      lb = copy(weights, route=col, d=2)
+      lb = load(weights, route=col, stages=2)
       for r in loop(rm):
-        la = copy(x[k0:k0+slab, m+r] if tilized_out else x[m+r, :, k0:k0+slab], route=row, d=4)
+        left = load(x[k0:k0+slab, m+r] if tilized_out else x[m+r, :, k0:k0+slab], route=row, stages=4)
+        # Unpacker A can transpose four faces together. Reuse them across all
+        # rn products instead of transposing a single face at a time in SrcB.
+        if tilized_out and not transposed_faces:
+          la = sram(left.spec, stages=2)
+          for k in loop(slab): la[k] = left[k].T
+        else: la = left
         for j in loop(rn):
-          acc = empty((4, 4, 16, 16), at=0, d=2)
+          acc = full(Tile[f32,4,4], 0., at=0, stages=2)
           for k in loop(slab):
-            if tilized_out:
-              # TRNSPSRCB transposes one face. Reuse all four dY faces across the four rows.
-              grad = A(lb[k, j])
-              for i in range(4): acc = mm(acc[i], grad, B(la[k, i], T=True), p=phases)
+            if tilized_out: acc += mm(la[k], lb[k, j], phases=phases)
             else:
-              weight = A(lb[k//4, j, :, k%4], T=True) if T_b else A(lb[j, k])
-              acc = mm(acc, weight, B(la[:, k]), p=phases)
+              weight = lb[k//4, j, :, k%4].T if T_b else lb[j, k]
+              acc += mm(la[:, k], weight, phases=phases)
           pack(acc, buf[r, j], add=True if add_out or residual else k0 > 0)
     for r in loop(rm):
-      for j in loop(rn): copy(buf[r, j], block(c, m+r, n+j))
+      for j in loop(rn): block(c, m+r, n+j)[...] = buf[r, j]
 
 @kernel(cores=WORKERS)
-def gemm_small(a, b, c, *residual, mt, kt, nb, add_out=False, T_b=False, tilized_out=False, phases=3):
-  x = a.tiled(kt, mt) if tilized_out else a.tiled(mt, kt)
+def gemm_small(a:Tile[bf16,"a_tiles"], b:Tile[bf16,"b_tiles"], c:Spec, *residual:Spec,
+               mt, kt, nb, add_out=False, T_b=False, tilized_out=False, phases=3, transposed_faces=False):
+  x = a.reshape(Tile[bf16, kt, mt] if tilized_out else Tile[bf16, mt, kt])
   w = gemm_rhs(b, kt, nb, T_b, tilized_out)
-  out = c.tiled(nb, mt, 4) if tilized_out else c.tiled(mt, nb, 4)
+  out = c.reshape(Tile[c.dtype, nb, mt, 4] if tilized_out else Tile[c.dtype, mt, nb, 4])
   for m, n in shard(mt, nb):
     dst = out[n, m] if tilized_out else out[m, n]
     if add_out or residual:
-      src = copy(residual[0].tiled(mt, nb, 4)[m, n] if residual else dst)
-      acc = D(A(src), dtype=F32) if src.dtype is BF16 else D(src)
-    else: acc = empty((4, 16, 16))
+      src = residual[0].reshape(Tile[f32, mt, nb, 4])[m, n] if residual else dst
+      acc = reg(load(src), dtype=f32)
+    else: acc = full(Tile[f32,4], 0.)
     for k in loop(kt):
       weight = w[k//4, n, :, k%4] if T_b else w[k, n] if tilized_out else w[n, k]
-      acc = mm(acc, A(copy(weight, d=4), T=T_b), B(copy(x[k, m] if tilized_out else x[m, k], d=4), T=tilized_out), p=phases)
-    copy(pack(acc, dtype=c.dtype), dst)
+      left = load(x[k, m] if tilized_out else x[m, k], stages=4)
+      right = load(weight, stages=4)
+      acc += mm(left.T if tilized_out and not transposed_faces else left, right.T if T_b else right, phases=phases)
+    dst[...] = acc
 
 # ***** RMSNorm *****
 
-def gamma_rows(g):
-  return D(B(D(copy(g))), (g.shape[0], 16, 16), bcast=Broadcast.ROW)
+Act = Tile[f32, "mt", "groups", 4]
+Gamma = Row[f32, "groups", 4]
 
 @kernel(cores=WORKERS)
-def rmsnorm_fwd(x, gamma, *, mt, dt, eps):
-  out, scales = output(x.shape, BF16), output((mt, 16, 16))
-  blk = pick_blk(dt)
-  x, y = (t.tiled(mt, -1, blk) for t in (x, out))
-  g = gamma.tiled(-1, blk, rows=1)
+def rmsnorm_fwd(x:Act, gamma:Gamma, *, eps, save_transpose=False):
+  mt, groups, _ = x.tiles
+  y, scales = output(Tile[bf16, *x.tiles]), output(Tile[f32, mt])
+  if save_transpose: saved = output(y.spec)
+  g = load(gamma)
   for m in shard(mt):
-    acc = D(0., FACE)
-    for j in loop(dt // blk):
-      block = copy(x[m, j])
-      for t in range(blk):
-        v = D(block[t:t+1])
-        acc = D(acc + v * v, to=acc)
-    rstd = D(rsqrt(acc.sum(2) / (dt * 16) + eps))
-    copy(pack(rstd), scales[m])
-    for j in loop(dt // blk):
-      v = D(D(copy(x[m, j])) * rstd * gamma_rows(g[j]))
-      copy(pack(v, dtype=BF16), y[m, j])
-  return out, scales
+    act = load(x[m])
+    acc = full(Tile[f32, 4], 0.)
+    for j in loop(groups): acc += act[j] * act[j]
+    rstd = reg(rsqrt(acc.sum((0, -1)) / (groups * 64) + eps))
+    scales[m] = rstd
+    for j in loop(groups):
+      tile = pack(act[j] * rstd * g[j], dtype=bf16)
+      y[m, j] = tile
+      if save_transpose: saved[m, j] = tile.T
+  return (y, scales, saved) if save_transpose else (y, scales)
 
 @kernel(cores=WORKERS)
-def rmsnorm_bwd_dx(dy, x, scales, gamma, dx, *, mt, dt, add_out, for_gemm=True):
-  if for_gemm: grad_bf16 = output(dx.shape, BF16)
-  blk = pick_blk(dt)
-  dy, x, dx = (t.tiled(mt, -1, blk) for t in (dy, x, dx))
-  g = gamma.tiled(-1, blk, rows=1)
+def rmsnorm_bwd_dx(dy:Act, x:Act, scales:Tile[f32,"mt"], gamma:Gamma, dx:Act, *, add_out, for_gemm=True):
+  mt, groups, _ = x.tiles
+  if for_gemm: grad_bf16 = output(Tile[bf16, *x.tiles])
+  partial = output(Row[f32, *x.tiles])
+  g = load(gamma)
   for m in shard(mt):
-    rstd = D(copy(scales[m:m+1]))
-    dot = D(0., FACE)
-    for j in loop(dt // blk):
-      w, grad, inp = gamma_rows(g[j]), copy(dy[m, j]), copy(x[m, j])
-      for t in range(blk):
-        dot = D(dot + D(grad[t:t+1]) * w[t:t+1] * D(inp[t:t+1]) * rstd, to=dot)
-    dot = D(dot.sum(2) / (dt * 16))
-    for j in loop(dt // blk):
-      w, grad, inp = gamma_rows(g[j]), D(copy(dy[m, j])), D(copy(x[m, j]))
-      v = rstd * (grad * w - inp * rstd * dot)
-      result = D(v + D(copy(dx[m, j])) if add_out else v)
-      copy(pack(result), dx[m, j])
-      if for_gemm: copy(pack(result, dtype=BF16), grad_bf16.tiled(mt, -1, blk)[m, j])
-  if for_gemm: return grad_bf16
+    rstd = reg(load(scales[m]))
+    grads, acts = load(dy[m]), load(x[m])
+    dot = full(Tile[f32, 4], 0.)
+    for j in loop(groups):
+      # Reuse dy * normalized(x) for both gradients. Only the row sums leave L1.
+      prod = reg(grads[j] * acts[j] * rstd)
+      partial[m, j] = prod.sum(-2)
+      dot += prod * g[j]
+    mean = reg(dot.sum((0, -1)) / (groups * 64))
+    for j in loop(groups):
+      v = rstd * (grads[j] * g[j] - acts[j] * rstd * mean)
+      result = reg(v + load(dx[m, j]) if add_out else v)
+      dx[m, j] = result
+      if for_gemm: grad_bf16[m, j] = result
+  return (partial, grad_bf16) if for_gemm else partial
 
 @kernel(cores=WORKERS)
-def rmsnorm_bwd_dg(dy, x, scales, dgamma, *, mt, dt):
+def rmsnorm_bwd_dg(partial:Row[f32,"mt","dt"], dgamma:Row[f32,"dt"]):
+  mt, dt = partial.tiles
+  rows = math.gcd(mt, 16)
   for d in shard(dt):
-    acc = D(0., FACE)
-    for m in loop(mt):
-      grad, inp, rstd = D(copy(dy[m, d:d+1])), D(copy(x[m, d:d+1])), D(copy(scales[m:m+1]))
-      acc = D(acc + grad * inp * rstd, to=acc)
-    copy(pack(acc.sum(1)), dgamma.tiled(dt, rows=1)[d])
+    v = load(partial[:, d]).reshape(mt // rows, rows, 16)
+    acc = full(v[0].spec, 0.)
+    for m in loop(mt // rows): acc += v[m]
+    dgamma[d] = acc.sum(-2)
+
+RopeAxes = ("bs", "st", "h", 2, "half")
+RopeTable = Tile[f32, "st", "half"]
+
+def rotate(x, cos_tab, sin_tab, *, inverse):
+  y = output(Tile[bf16, *x.tiles])
+  for b, s, h in shard(*x.tiles[:3]):
+    a, z = (reg(load(x[b, s, h, i]), dtype=f32) for i in range(2))
+    cos, sin = reg(load(cos_tab[s])), reg(load(sin_tab[s]))
+    if inverse: sin = -sin
+    y[b, s, h, 0] = a * cos - z * sin
+    y[b, s, h, 1] = z * cos + a * sin
+  return y
 
 @kernel(cores=WORKERS)
-def rope_apply(x, cos_tab, sin_tab, *, bs, st, n_heads, hdt, inverse=False):
-  out = output(x.shape, BF16)
-  x, y = (v.tiled(bs, st, n_heads, 2, hdt//2) for v in (x, out))
-  for b, s, h in shard(bs, st, n_heads):
-    lo, hi = (copy(x[b, s, h, i]) for i in range(2))
-    a, z = (D(A(v), dtype=F32) if x.dtype is BF16 else D(v) for v in (lo, hi))
-    cos, sin = D(copy(cos_tab[s])), D(copy(sin_tab[s]))
-    if inverse: sin = -sin
-    copy(pack(D(a * cos - z * sin), dtype=BF16), y[b, s, h, 0])
-    copy(pack(D(z * cos + a * sin), dtype=BF16), y[b, s, h, 1])
-  return out
+def rope_apply(x:Tile[bf16, *RopeAxes], cos:RopeTable, sin:RopeTable):
+  return rotate(x, cos, sin, inverse=False)
+
+@kernel(cores=WORKERS)
+def rope_grad(dy:Tile[f32, *RopeAxes], cos:RopeTable, sin:RopeTable):
+  return rotate(dy, cos, sin, inverse=True)
+
 
 # ***** Causal grouped-query attention *****
 
-def heads(t, bs, st, h):
-  return t.tiled(bs, st, h, -1)
+Query = Tile[bf16, "bs", "st", "hq", "hdt"]
+KV = Tile[bf16, "bs", "st", "hkv", "hdt"]
+LogSum = Tile[f32, "bs", "hq", "st"]
 
+
+def block_dot(q, k):
+  acc = full(Tile[f32, q.tiles[0]], 0.)
+  for i in range(q.tiles[1]): acc += mm(q[:, i], k[i].T)
+  return acc
+
+def causal_offsets(blk):
+  # Position of each query relative to each key, before adding the tile origins.
+  row, col = tile_idx()
+  diff = full(Tile[i32, blk], 0)
+  for i in range(blk): diff[i] = row - col + 16*i
+  return diff
+
+@kernel(cores=WORKERS)
+def attn_fwd_blocked(q:Query, k:KV, v:KV):
+  """Keep K/V resident for a head. Only one block of query rows needs score storage."""
+  bs, st, hq, hdt = q.tiles
+  blk, grp = pick_blk(st), hq // k.tiles[2]
+  y, lse = output(q.spec), output(Tile[f32, bs, hq, st])
+  for b, h in shard(bs, hq):
+    hk = h // grp
+    keys, vals = (load(t[b, :, hk]) for t in (k, v))
+    for qt in loop(0, st, blk):
+      query = load(q[b, qt:qt+blk, h])
+      offsets = causal_offsets(blk)
+      # Fold over key tiles first, reducing the 16 columns only once per row.
+      mx = full(Tile[f32, blk], -1e30)
+      scores = sram(Tile[f32, st, blk])
+      for kt in loop(qt+blk):
+        s = block_dot(query, keys[kt])
+        s[...] = where(offsets < (kt-qt)*16, -1e30, s / math.sqrt(hdt * 16))
+        mx[...] = maximum(mx, s)
+        scores[kt] = s
+      peak = mx.max(-1)
+      probs = sram(Tile[bf16, st, blk])
+      total = full(Tile[f32, blk], 0.)
+      for kt in loop(qt+blk):
+        p = reg(where(offsets < (kt-qt)*16, 0., exp(scores[kt] - peak)))
+        total += p
+        probs[kt] = p
+      denom = total.sum(-1)
+      lse[b, h, qt:qt+blk] = peak + log(denom)
+      inv = reg(1 / denom)
+      acc = full(Tile[f32, blk, hdt], 0.)
+      for kt in loop(qt+blk): acc += mm(probs[kt], vals[kt])
+      for i in range(blk): acc[i] *= inv[i]
+      result = pack(acc, dtype=bf16)
+      for i in loop(blk): y[b, qt+i, h] = result[i]
+  return y, lse
+
+@kernel(cores=WORKERS)
+def attn_bwd_blocked(q:Query, k:KV, v:KV, o:Query, do:Query, lse:LogSum):
+  """One worker owns a KV head and accumulates dK and dV over its group in FP32."""
+  bs, st, hkv, hdt = k.tiles
+  hq = q.tiles[2]
+  blk, grp, scale = pick_blk(st), hq // hkv, (hdt * 16)**-0.5
+  out_q, out_k = output(Tile[f32, bs*st, hq*hdt]), output(Tile[f32, bs*st, hkv*hdt])
+  dq = out_q.reshape(Tile[f32, *q.tiles])
+  dk = out_k.reshape(Tile[f32, *k.tiles])
+  dv = output(v.spec)
+  for b, hk in shard(bs, hkv):
+    keys, vals = (load(t[b, :, hk], stages=1) for t in (k, v))
+    ak, av = (sram(Tile[f32, st, hdt], stages=1) for _ in range(2))
+    for kt in loop(st):
+      zero = full(Tile[f32, hdt], 0.)
+      ak[kt] = zero
+      av[kt] = zero
+    for g in loop(grp):
+      h = hk * grp + g
+      for qt in loop(0, st, blk):
+        query, grad, act = (load(t[b, qt:qt+blk, h]) for t in (q, do, o))
+        logsum = reg(load(lse[b, h, qt:qt+blk]))
+        offsets = causal_offsets(blk)
+        delta = full(Tile[f32, blk], 0.)
+        for i in range(blk): delta[i] = (grad[i] * act[i]).sum((0, -1))
+        # Recompute softmax once and reuse dS for both dQ and dK.
+        ps, ds = (sram(Tile[bf16, st, blk]) for _ in range(2))
+        for kt in loop(qt+blk):
+          s = block_dot(query, keys[kt])
+          p = reg(where(offsets < (kt-qt)*16, 0., exp(s * scale - logsum)))
+          ps[kt] = p
+          dp = block_dot(grad, vals[kt])
+          ds[kt] = p * (dp - delta) * scale
+        for kt in loop(qt+blk):
+          for a, pr, dst in ((grad, ps, av), (query, ds, ak)):
+            acc = full(Tile[f32, hdt], 0.)
+            for i in range(blk): acc += mm(pr[kt, i].T, a[i])
+            pack(acc, dst[kt], add=True)
+        acc = full(Tile[f32, blk, hdt], 0.)
+        for kt in loop(qt+blk): acc += mm(ds[kt], keys[kt])
+        result = pack(acc)
+        for i in loop(blk): dq[b, qt+i, h] = result[i]
+    for kt in loop(st): dk[b, kt, hk] = ak[kt]
+    for kt in loop(st): dv[b, kt, hk] = reg(av[kt])
+  return out_q, out_k, dv
+
+# With few heads, or when the head doesn't fit in L1, distribute individual tiles.
 def dot(x, y):
-  acc = empty(FACE)
-  for i in range(x.shape[0]): acc = mm(acc, A(y[i], T=True), B(x[i]))
+  acc = full(Tile[f32], 0.)
+  for i in range(x.tiles[0]): acc += mm(x[i], y[i].T)
   return acc
 
 def causal(qt, kt):
-  return ((lane() & 15) > (lane() >> 4)) & qt.eq(kt)
+  row, col = tile_idx()
+  return (col > row) & (qt == kt)
 
 def attention_grad(q, k, v, do, lse, delta, scale, mask):
-  p = D(mask.where(0., exp(dot(q, k) * scale - lse)))
-  ds = D(p * (dot(do, v) - delta) * scale)
+  p = reg(where(mask, 0., exp(dot(q, k) * scale - lse)))
+  ds = reg(p * (dot(do, v) - delta) * scale)
   return p, ds
 
 @kernel(cores=WORKERS)
-def attn_fwd(q, k, v, *, bs, st, hq, hkv, hdt):
-  out, lse = output(q.shape, q.dtype), output((bs, hq, st, 16, 16))
-  q, y = (heads(t, bs, st, hq) for t in (q, out))
-  k, v = (heads(t, bs, st, hkv) for t in (k, v))
+def attn_fwd(q:Query, k:KV, v:KV):
+  bs, st, hq, hdt = q.tiles
+  grp = hq // k.tiles[2]
+  y, lse = output(q.spec), output(Tile[f32, bs, hq, st])
   for b, h, qt in shard(bs, hq, st):
-    hk, query = h // (hq // hkv), copy(q[b, qt, h])
-    o, m, total = D(0., (hdt, 16, 16)), D(-1e30, FACE), D(0., FACE)
+    hk, query = h // grp, load(q[b, qt, h])
+    o, m, total = full(Tile[f32, hdt], 0.), full(Tile[f32], -1e30), full(Tile[f32], 0.)
     for kt in loop(qt + 1):
-      key, val = copy(k[b, kt, hk]), copy(v[b, kt, hk])
+      key, val = load(k[b, kt, hk]), load(v[b, kt, hk])
       mask = causal(qt, kt)
-      s = D(mask.where(-1e30, dot(query, key) / math.sqrt(hdt * 16)))
-      new = D(m.maximum(s.max(2)))
-      alpha, p = D(exp(m - new)), D(mask.where(0., exp(s - new)))
-      total = D(total * alpha + p.sum(2), to=total)
-      o = D(o * alpha, to=o)
-      m = D(new, to=m)
-      o = mm(o, A(val), B(pack(p, dtype=BF16)))
-    copy(pack(D(o * recip(total)), dtype=BF16), y[b, qt, h])
-    copy(pack(D(m + log2(total) * math.log(2))), lse[b, h, qt])
-  return out, lse
+      s = reg(where(mask, -1e30, dot(query, key) / math.sqrt(hdt * 16)))
+      new = reg(maximum(m, s.max(-1)))
+      alpha, p = reg(exp(m - new)), reg(where(mask, 0., exp(s - new)))
+      total[...] = total * alpha + p.sum(-1)
+      o *= alpha
+      m[...] = new
+      o += mm(pack(p, dtype=bf16), val)
+    y[b, qt, h] = o / total
+    lse[b, h, qt] = m + log(total)
+  return y, lse
 
 @kernel(cores=WORKERS)
-def attn_bwd_dq(q, k, v, o, do, lse, *, bs, st, hq, hkv, hdt):
-  delta, out = output(lse.shape), output(q.shape)
-  q, o, do, dq = (heads(t, bs, st, hq) for t in (q, o, do, out))
-  k, v = (heads(t, bs, st, hkv) for t in (k, v))
+def attn_bwd_dq(q:Query, k:KV, v:KV, o:Query, do:Query, lse:LogSum):
+  bs, st, hq, hdt = q.tiles
+  grp = hq // k.tiles[2]
+  delta, out = output(lse.spec), output(Tile[f32, bs*st, hq*hdt])
+  dq = out.reshape(Tile[f32, *q.tiles])
   for b, h, qt in shard(bs, hq, st):
-    hk = h // (hq // hkv)
-    query, grad, act = (copy(t[b, qt, h]) for t in (q, do, o))
-    logsum = D(copy(lse[b, h, qt:qt+1]))
-    prod = D(A(grad), dtype=F32) * D(A(act), dtype=F32)
-    d = prod.sum((0, 2))
-    copy(pack(d), delta[b, h, qt])
-    acc = D(0., (hdt, 16, 16))
+    hk = h // grp
+    query, grad, act = (load(t[b, qt, h]) for t in (q, do, o))
+    logsum = reg(load(lse[b, h, qt]))
+    d = (grad * act).sum((0, -1))
+    delta[b, h, qt] = d
+    acc = full(Tile[f32, hdt], 0.)
     for kt in loop(qt + 1):
-      key, val = copy(k[b, kt, hk]), copy(v[b, kt, hk])
+      key, val = load(k[b, kt, hk]), load(v[b, kt, hk])
       _, ds = attention_grad(query, key, val, grad, logsum, d, (hdt * 16)**-0.5, causal(qt, kt))
-      acc = mm(acc, A(key), B(pack(ds, dtype=BF16)))
-    copy(pack(acc), dq[b, qt, h])
+      acc += mm(pack(ds, dtype=bf16), key)
+    dq[b, qt, h] = acc
   return delta, out
 
 @kernel(cores=WORKERS)
-def attn_bwd_dkv(q, k, v, do, lse, delta, *, bs, st, hq, hkv, hdt):
-  out_k, out_v = output(k.shape), output(v.shape, BF16)
-  q, do = (heads(t, bs, st, hq) for t in (q, do))
-  k, v, dk, dv = (heads(t, bs, st, hkv) for t in (k, v, out_k, out_v))
-  grp = hq // hkv
+def attn_bwd_dkv(q:Query, k:KV, v:KV, do:Query, lse:LogSum, delta:LogSum):
+  bs, st, hkv, hdt = k.tiles
+  grp = q.tiles[2] // hkv
+  out_k, dv = output(Tile[f32, bs*st, hkv*hdt]), output(v.spec)
+  dk = out_k.reshape(Tile[f32, *k.tiles])
   for b, hk, kt in shard(bs, hkv, st):
-    key, val = copy(k[b, kt, hk]), copy(v[b, kt, hk])
-    ak, av = D(0., (hdt, 16, 16)), D(0., (hdt, 16, 16))
+    key, val = load(k[b, kt, hk]), load(v[b, kt, hk])
+    ak, av = full(Tile[f32, hdt], 0.), full(Tile[f32, hdt], 0.)
     for g in loop(grp):
       h = hk * grp + g
       for qt in loop(kt, st):
-        query, grad = copy(q[b, qt, h]), copy(do[b, qt, h])
-        logsum, d = (D(copy(t[b, h, qt:qt+1])) for t in (lse, delta))
+        query, grad = load(q[b, qt, h]), load(do[b, qt, h])
+        logsum, d = (reg(load(t[b, h, qt])) for t in (lse, delta))
         p, ds = attention_grad(query, key, val, grad, logsum, d, (hdt * 16)**-0.5, causal(qt, kt))
-        av = mm(av, A(grad), B(pack(p, dtype=BF16)).T())
-        ak = mm(ak, A(query), B(pack(ds, dtype=BF16)).T())
-    copy(pack(ak), dk[b, kt, hk])
-    copy(pack(av, dtype=BF16), dv[b, kt, hk])
-  return out_k, out_v
+        av += mm(pack(p, dtype=bf16).T, grad)
+        ak += mm(pack(ds, dtype=bf16).T, query)
+    dk[b, kt, hk] = ak
+    dv[b, kt, hk] = av
+  return out_k, dv
+
 
 @kernel(cores=WORKERS)
-def swiglu_fwd(gate, up):
-  out = output(gate.shape, BF16)
-  gate, up, act = (t.tiled(-1, 4) for t in (gate, up, out))
-  for j in shard(gate.shape[0]):
-    g, u = (D(A(copy(t[j])), dtype=F32) for t in (gate, up))
-    copy(pack(D(silu(g) * u), dtype=BF16), act[j])
+def swiglu_fwd(gate:Tile[bf16,"mt","g",4], up:Tile[bf16,"mt","g",4]):
+  out = output(gate.spec)
+  for m, j in shard(*gate.tiles[:2]):
+    g, u = load(gate[m, j]), load(up[m, j])
+    out[m, j] = silu(g) * u
   return out
 
 @kernel(cores=WORKERS)
-def swiglu_bwd(grad, gate, up):
-  dg, du = output(gate.shape, BF16), output(up.shape, BF16)
-  grad, gate, up, dgate, dup = (t.tiled(-1, 4) for t in (grad, gate, up, dg, du))
-  for j in shard(gate.shape[0]):
-    da = D(copy(grad[j]))
-    g, u = (D(A(copy(t[j])), dtype=F32) for t in (gate, up))
-    s = D(sigmoid(g))
-    copy(pack(D(da * g * s), dtype=BF16), dup[j])
-    copy(pack(D(da * u * s * (1. + g * (1. - s))), dtype=BF16), dgate[j])
-  return dg, du
+def swiglu_bwd(grad:Tile[f32,"mt","g",4], gate:Tile[bf16,"mt","g",4], up:Tile[bf16,"mt","g",4]):
+  dg, du, act_t = (output(gate.spec) for _ in range(3))
+  for m, j in shard(*gate.tiles[:2]):
+    da = reg(load(grad[m, j]))
+    g, u = (reg(load(t[m, j]), dtype=f32) for t in (gate, up))
+    s = reg(sigmoid(g))
+    du[m, j] = da * g * s
+    dg[m, j] = da * u * s * (1. + g * (1. - s))
+    # Reuse the sigmoid for the down projection's weight gradient.
+    act_t[m, j] = pack(g * s * u, dtype=bf16).T
+  return dg, du, act_t
 
 # ***** Tied embedding *****
 
 @kernel(cores=WORKERS)
-def embed_fwd(w, tokens, *, mt, db):
-  out = output((mt, db * 4, 16, 16))
-  y = out.tiled(mt, db, 4)
+def embed_fwd(w:Tile[f32,"db","vt",4], tokens:Row[i32,"mt"]):
+  mt, db = tokens.tiles[0], w.tiles[0]
+  out = output(Tile[f32, mt, db, 4])
   for m, d in shard(mt, db):
-    ids, block = copy(tokens[m]), l1((4, 16, 16))
+    ids, block = load(tokens[m]), sram(Tile[f32, 4])
     # Both sides are tiled. DMA each token directly into the matching row of four faces.
     for r in loop(16):
-      tok = scalar(ids[r]).clamp(0, 16*w.shape[1]-1)
-      copy(w[d, tok // 16, :, tok % 16], block[:, r])
-    copy(block, y[m, d])
+      tok = scalar(ids[0, r]).clamp(0, 16*w.tiles[1]-1)
+      block[:, r] = w[d, tok // 16, :, tok % 16]
+    out[m, d] = block
   return out
 
 @kernel(cores=WORKERS)
-def embed_bwd(dh, tokens, dw, *, mt, db):
-  dh = dh.tiled(mt, db * 4, 16, rows=1)
-  dw = dw.tiled(db, -1, 4, 16, rows=1)
+def embed_bwd(dh:Tile[f32,"mt","db",4], tokens:Row[i32,"mt"], dw:Tile[f32,"db","vt",4]):
+  mt, db, _ = dh.tiles
+  dh = dh.reshape(Row[f32, mt, db * 4, 16])
+  dw = dw.reshape(Row[f32, db, -1, 4, 16])
   for d in shard(db * 4):
     for m in loop(mt):
-      ids, grad = copy(tokens[m]), copy(dh[m, d])
+      ids, grad = load(tokens[m]), load(dh[m, d])
       for r in loop(16):
-        tok = scalar(ids[r]).clamp(0, 16*dw.shape[1]-1)
+        tok = scalar(ids[0, r]).clamp(0, 16*dw.tiles[1]-1)
         row = dw[d // 4, tok // 16, d % 4, tok % 16]
-        buf = copy(row, d=1)
-        pack(D(D(buf) + D(grad[r])), buf)
-        copy(buf, row)
+        buf = load(row, stages=1)
+        buf[...] = buf + grad[r]
+        row[...] = buf
 
 # ***** Parallel chunked cross-entropy *****
 
-@kernel(cores=WORKERS)
-def ce_stats_part(logits, targets, *, ct, vt, v_splits):
-  count = vt // v_splits
-  x = logits.tiled(ct, v_splits, count, 1)
-  out = tuple(output((ct, v_splits, 16, 16)) for _ in range(3))
-  for t, vs in shard(ct, v_splits):
-    labels = D(copy(targets[t:t+1]))
-    mx, total, target = D(-1e30, FACE), D(0., FACE), D(0., FACE)
-    for i in loop(count):
-      v = D(copy(x[t, vs, i]))
-      match = ((lane() & 15) + (vs * count + i) * 16).eq(labels)
-      target = D(match.where(v, target), to=target)
-      new = D(mx.maximum(v.max(2)))
-      total = D(total * exp(mx - new) + exp(v - new).sum(2), to=total)
-      mx = D(new, to=mx)
-    for value, dst in zip((mx, total, target.sum(2)), out): copy(pack(value), dst[t, vs])
-  return out
+def label_offsets(targets, blk):
+  # Compare one block base per iteration. Each lane accounts for its own vocabulary offset.
+  _, col = tile_idx()
+  base = reg(load(targets) - col)
+  labels = full(Tile[i32, blk], 0)
+  for j in range(blk): labels[j] = base - j*16
+  return labels
 
 @kernel(cores=WORKERS)
-def ce_stats_merge(max_part, sum_part, tgt_part, loss_part, *, ct, v_splits):
-  out = output((ct, 16, 16))
+def ce_stats_part(logits:Tile[f32,"ct","vt"], targets:Tile[i32,"ct"], *, v_splits):
+  ct, vt = logits.tiles
+  count = vt // v_splits
+  blk = pick_blk(count)
+  x = logits.reshape(Tile[f32, ct, v_splits, count//blk, blk])
+  out = tuple(output(Tile[f32, ct, v_splits]) for _ in range(3))
+  for t, vs in shard(ct, v_splits):
+    labels = label_offsets(targets[t], blk)
+    mx, total, target = (full(Tile[f32, blk], value) for value in (-1e30, 0., 0.))
+    for i in loop(count//blk):
+      v = reg(load(x[t, vs, i]))
+      match = labels == (vs*count + i*blk)*16
+      target[...] = where(match, v, target)
+      # Maintain one stable online sum per column. Only the smaller term needs rescaling.
+      p = reg(exp(-abs(v - mx)))
+      total[...] = where(v > mx, total*p + 1., total + p)
+      mx[...] = maximum(mx, v)
+    m = mx.max((0, -1))
+    s = (total * exp(mx - m)).sum((0, -1))
+    for value, dst in zip((m, s, target.sum((0, -1))), out): dst[t, vs] = value
+  return out
+
+Stats = Tile[f32, "ct", "v_splits"]
+
+@kernel(cores=WORKERS)
+def ce_stats_merge(max_part:Stats, sum_part:Stats, tgt_part:Stats, loss_part:Row[f32,"ct"]):
+  ct, v_splits = max_part.tiles
+  out = output(Tile[f32, ct])
   for t in shard(ct):
-    mx, total, target = D(-1e30, FACE), D(0., FACE), D(0., FACE)
+    mx, total, target = (full(Tile[f32], v) for v in (-1e30, 0., 0.))
     for vs in loop(v_splits):
-      m, s, v = (D(copy(x[t, vs:vs+1])) for x in (max_part, sum_part, tgt_part))
-      new = D(mx.maximum(m))
-      total = D(total * exp(mx - new) + s * exp(m - new), to=total)
-      mx = D(new, to=mx)
-      target = D(target + v, to=target)
-    lse = D(mx + log2(total) * math.log(2))
-    copy(pack(lse), out[t])
-    loss = (lse - target).sum(1)
-    copy(pack(loss), loss_part[t])
+      m, s, v = (reg(load(x[t, vs])) for x in (max_part, sum_part, tgt_part))
+      new = reg(maximum(mx, m))
+      total[...] = total * exp(mx - new) + s * exp(m - new)
+      mx[...] = new
+      target += v
+    lse = reg(mx + log(total))
+    out[t] = lse
+    loss_part[t] = (lse - target).sum(-2)
   return out
 
 @kernel(cores=WORKERS)
-def ce_dlogits(logits, targets, lse, *, ct, vt, v_splits, total_tokens):
+def ce_dlogits(logits:Tile[f32,"ct","vt"], targets:Tile[i32,"ct"], lse:Tile[f32,"ct"], *, v_splits, total_tokens):
+  ct, vt = logits.tiles
   count = vt // v_splits
-  out = output(logits.shape, BF16)
-  x, y = (v.tiled(ct, v_splits, count, 1) for v in (logits, out))
+  blk = pick_blk(count)
+  out = output(Tile[bf16, ct, vt])
+  x, y = (v.reshape(Tile[v.dtype, ct, v_splits, count//blk, blk]) for v in (logits, out))
   for t, vs in shard(ct, v_splits):
-    labels, m = D(copy(targets[t:t+1])), D(copy(lse[t:t+1]))
-    for i in loop(count):
-      p = D(exp(D(copy(x[t, vs, i])) - m))
-      match = ((lane() & 15) + (vs * count + i) * 16).eq(labels)
-      copy(pack(D(match.where(p - 1., p) / total_tokens), dtype=BF16), y[t, vs, i])
+    labels = label_offsets(targets[t], blk)
+    m = reg(load(lse[t]))
+    for i in loop(count//blk):
+      p = reg(exp(load(x[t, vs, i]) - m))
+      match = labels == (vs*count + i*blk)*16
+      y[t, vs, i] = where(match, p - 1., p) / total_tokens
   return out
 
 @kernel(cores=1)
-def sum_loss(parts, *, mt):
-  out = output((16,))
-  x = copy(parts.tiled(mt, 1, rows=1))
-  total = D(0., (1, 1, 16))
-  for i in loop(mt): total = D(total + D(x[i]), to=total)
-  copy(pack(D(total / (mt * 16))), out)
+def sum_loss(parts:Row[f32,"mt"]):
+  mt, = parts.tiles
+  out = output(Row[f32])
+  x = load(parts)
+  total = full(Row[f32], 0.)
+  for i in loop(mt): total += x[i]
+  out[...] = total / (mt * 16)
   return out
 
 # ***** Adam / AdamW *****
 
 @kernel(cores=1)
-def adam_schedule(opt, *, b1, b2):
-  x, row = copy(opt), (1, 1, 16)
-  db1, db2, lr = D(x[0] * b1, row), D(x[1] * b2, row), D(x[2], row)
-  bc1, bc2 = D(recip(1. - db1)), D(recip(1. - db2))
+def adam_schedule(opt:Row[f32], *, b1, b2):
+  x = load(opt)
+  db1, db2, lr = reg(x[0,0] * b1), reg(x[0,1] * b2), reg(x[0,2])
+  bc1, bc2 = reg(1 / (1. - db1)), reg(1 / (1. - db2))
   i = lane()
-  y = D(i.eq(0).where(db1, i.eq(1).where(db2, i.eq(2).where(lr, 0.))))
-  y = D(i.eq(3).where(bc1, i.eq(4).where(bc2, i.eq(5).where(lr * bc1, y))))
-  copy(pack(y), opt)
+  y = reg(where(i == 0, db1, where(i == 1, db2, where(i == 2, lr, 0.))))
+  opt[...] = where(i == 3, bc1, where(i == 4, bc2, where(i == 5, lr * bc1, y)))
 
 @functools.cache
 def optimizer(nc=WORKERS, chunk=None):
   """The same weight update handles norms, matrices and optional two-card gradient exchange."""
   @kernel(cores=nc)
-  def adam_step(param, grad, m, v, opt, *bf16, n_tiles, b1, b2, eps, wd=0., bf16_exch=False):
-    rows = 16 if bf16 else 1
+  def adam_step(param:Spec, grad:Spec, m:Spec, v:Spec, opt:Row[f32], *shadow:Tile[bf16,"n_tiles"],
+                n_tiles, b1, b2, eps, wd=0., bf16_exch=False):
+    layout = Tile if shadow else Row
     width = chunk or pick_blk(n_tiles)
     blk, count = pick_blk(width), n_tiles // width
     sub = width // blk
-    p, g, m, v = (x.tiled(count, sub, blk, rows=rows) for x in (param, grad, m, v))
-    if bf16: pb = bf16[0].tiled(count, sub, blk, rows=rows)
-    schedule = copy(opt)
-    lr, step, correction = schedule[2], schedule[5], schedule[4]
+    p, g, m, v = (x.reshape(layout[f32, count, sub, blk]) for x in (param, grad, m, v))
+    if shadow: pb = shadow[0].reshape(Tile[bf16, count, sub, blk])
+    schedule = load(opt)
+    lr, step, correction = schedule[0,2], schedule[0,5], schedule[0,4]
     for i in (loop((count+nc-1)//nc) if chunk else shard(count)):
       index = i * nc + core.id if chunk else i
-      j = index.min(count - 1) if chunk else index
-      local = copy(g[j], d=2)
+      j = minimum(index, count - 1) if chunk else index
+      local = load(g[j], stages=2)
       if chunk:
-        peer = l1(local.shape, BF16 if bf16_exch else F32, d=2)
+        peer = sram(layout[bf16 if bf16_exch else f32, sub, blk], stages=2)
         send = local
         if bf16_exch:
-          send = l1(local.shape, BF16, d=2)
-          for s in loop(sub): pack(D(local[s]), send[s])
-        copy(send, peer, LINK)
+          send = sram(peer.spec, stages=2)
+          for s in loop(sub): send[s] = reg(local[s])
+        copy(send, peer, route=LINK)
       for s in loop(sub):
-        w, mu, var = (D(copy(t[j, s], d=2)) for t in (p, m, v))
-        dg = D(local[s])
-        if chunk:
-          remote = D(A(peer[s]), dtype=F32) if bf16_exch else D(peer[s])
-          dg = D((dg + remote) * .5)
-        mu = D(mu * b1 + dg * (1. - b1))
-        var = D(var * b2 + dg * dg * (1. - b2))
-        if wd: w = D(w * (1. - lr * wd))
-        w = D(w - mu * step * recip(sqrt(var * correction) + eps))
-        valid = index < count if chunk and count % nc else None
-        for val, dst in ((w, p), (mu, m), (var, v)): copy(pack(val), dst[j, s], where=valid)
-        if bf16: copy(pack(w, dtype=BF16), pb[j, s], where=valid)
+        w, mu, var = (reg(load(t[j, s], stages=2)) for t in (p, m, v))
+        dg = reg(local[s])
+        if chunk: dg = reg((dg + peer[s]) * .5)
+        mu = reg(mu * b1 + dg * (1. - b1))
+        var = reg(var * b2 + dg * dg * (1. - b2))
+        if wd: w *= 1. - lr * wd
+        w -= mu * step / (sqrt(var * correction) + eps)
+        updates = [(w, p), (mu, m), (var, v)]
+        if shadow: updates.append((w, pb))
+        for value, dst in updates:
+          if chunk and count % nc: copy(pack(value, dtype=dst.dtype), dst[j, s], where=index < count)
+          else: dst[j, s] = value
   return adam_step
+
 
 def tile_weight(a:np.ndarray) -> np.ndarray:
   """[K, N] -> tilized [N//64, K//16, 4_n, 16_k, 16_n]."""
@@ -528,20 +697,20 @@ def tt_f32(a:np.ndarray, device:str|None=None) -> Tensor:
 def tt_i32(a:np.ndarray, device:str|None=None) -> Tensor:
   return Tensor.from_numpy(np.ascontiguousarray(a, np.int32), device=device or 0)
 def empty_f32(*shape:int, device:str|None=None, offline:bool=False) -> Tensor:
-  return Tensor.abstract(shape, F32) if offline else Tensor.empty(shape, dtype=F32, device=device or 0)
+  return Tensor.abstract(shape, f32) if offline else Tensor.empty(shape, dtype=f32, device=device or 0)
 def zeros_f32(*shape:int, device:str|None=None, offline:bool=False) -> Tensor:
-  if offline: return Tensor.abstract(shape, F32)
-  return Tensor.zeros(shape, F32, device=device or 0)
+  if offline: return Tensor.abstract(shape, f32)
+  return Tensor.zeros(shape, f32, device=device or 0)
 
 class MatrixParam:
-  """A 2D tilized parameter [nb, kt, 4_n, 16_k, 16_n] with FP32 master, BF16 compute copy, and optional own dw."""
+  """A 2D tilized parameter [nb, kt, 4_n, 16_k, 16_n] with FP32 master, bf16 compute copy, and optional own dw."""
   def __init__(self, k:int, n:int, init:np.ndarray|None, shared_dw:Tensor|None=None,
                device:str|None=None, copy_from:MatrixParam|None=None, offline:bool=False):
     self.k, self.n, self.kt, self.nt, self.kb, self.nb = k, n, k // 16, n // 16, k // 64, n // 64
     self.n_tiles = self.kt * self.nt
     wshape = (self.nb, self.kt, 4, 16, 16)
     if offline:
-      self.w_f32, self.w_bf16 = Tensor.abstract(wshape, F32), Tensor.abstract(wshape, BF16)
+      self.w_f32, self.w_bf16 = Tensor.abstract(wshape, f32), Tensor.abstract(wshape, bf16)
     elif copy_from is not None:
       assert device is not None
       self.w_f32 = copy_from.w_f32.to(device)
@@ -549,7 +718,7 @@ class MatrixParam:
     else:
       assert init is not None
       self.w_f32 = tt_f32(tile_weight(init.astype(np.float32, copy=False)), device=device or 0)
-      self.w_bf16 = self.w_f32.cast(BF16)
+      self.w_bf16 = self.w_f32.cast(bf16)
     self.dw = empty_f32(*wshape, device=device or 0, offline=offline) if shared_dw is None else shared_dw
     self.m = zeros_f32(*wshape, device=device or 0, offline=offline)
     self.v = zeros_f32(*wshape, device=device or 0, offline=offline)
@@ -562,7 +731,7 @@ class NormParam:
                device:str|None=None, copy_from:NormParam|None=None, offline:bool=False):
     self.d, self.n_tiles = d, d // 16
     if offline:
-      self.w = Tensor.abstract((d,), F32)
+      self.w = Tensor.abstract((d,), f32)
     elif copy_from is not None:
       assert device is not None
       self.w = copy_from.w.to(device)
@@ -583,11 +752,10 @@ class SavedLayer:
   attn: Tensor
   lse: Tensor
   mid: Tensor
-  x_norm2: Tensor
+  x_norm2_t: Tensor
   rstd2: Tensor
   gate: Tensor
   up: Tensor
-  act: Tensor|None
 
 class LlamaLayer:
   def __init__(self, cfg:LlamaConfig, rng:np.random.Generator|None,
@@ -631,7 +799,7 @@ class Llama3Trainer:
   """Full Llama 3 trainer (forward, backward, Adam/AdamW) on Blackhole."""
   def __init__(self, cfg:LlamaConfig=LLAMA3_1B, bs:int=1, seq_len:int=128, lr:float=3e-4,
                b1:float=0.9, b2:float=0.95, eps:float=1e-8, wd:float=0.0,
-               chunk_tiles:int=32, fused_opt:bool=True, phases:int=3, seed:int=0,
+               chunk_tiles:int=DEFAULT_CHUNK_TILES, fused_opt:bool=True, phases:int=3, seed:int=0,
                device:str|None=None, ddp:bool=False, ddp_bf16:bool=False, copy_from:Llama3Trainer|None=None,
                offline:bool=False):
     assert seq_len % 16 == 0, f"seq_len must be a multiple of 16, got {seq_len}"
@@ -640,6 +808,8 @@ class Llama3Trainer:
     self.fused_opt, self.phases, self.ddp, self.ddp_bf16 = fused_opt, phases, ddp, ddp_bf16
     self.st, self.mt = seq_len // 16, (bs * seq_len) // 16
     self.attention = dict(bs=bs, st=self.st, hq=cfg.num_attention_heads, hkv=cfg.num_key_value_heads, hdt=cfg.hdt)
+    self.block_fwd = bs * cfg.num_attention_heads * 4 >= WORKERS
+    self.block_bwd = bs * cfg.num_key_value_heads * 4 >= WORKERS
     self.ct = min(chunk_tiles, self.mt)
     while self.mt % self.ct != 0: self.ct -= 1
     self.v_splits = max(s for s in range(1, min(cfg.vt, max(1, 128 // self.ct)) + 1) if cfg.vt % s == 0)
@@ -666,9 +836,9 @@ class Llama3Trainer:
 
     # Adam schedule state & precomputed RoPE tables
     if offline:
-      self.opt_state = Tensor.abstract((16,), F32)
-      self.cos_tab = Tensor.abstract((self.st, cfg.hdt // 2, 16, 16), F32)
-      self.sin_tab = Tensor.abstract((self.st, cfg.hdt // 2, 16, 16), F32)
+      self.opt_state = Tensor.abstract((16,), f32)
+      self.cos_tab = Tensor.abstract((self.st, cfg.hdt // 2, 16, 16), f32)
+      self.sin_tab = Tensor.abstract((self.st, cfg.hdt // 2, 16, 16), f32)
     else:
       opt_state = np.zeros(16, np.float32)
       opt_state[0], opt_state[1], opt_state[2] = 1.0, 1.0, lr
@@ -681,27 +851,27 @@ class Llama3Trainer:
     norms = [*(p for l in self.layers for p in l.norm_params()), self.final_norm]
     return sum(p.k * p.n for p in mats) + sum(p.d for p in norms)
 
-  def _gemm(self, a, b, c, mt, kt, nt, *, add_out=False, tilized_out=False, residual=None, T_b=False):
+  def _gemm(self, a, b, c, mt, kt, nt, *, add_out=False, tilized_out=False, residual=None, T_b=False, transposed_faces=False):
     mb, nb = mt // 4, nt // 4
-    plan = pick_gemm_plan(mb, nb, kt, c.dtype is BF16) if mt % 4 == 0 and nt % 4 == 0 else None
     args = (a, b, c) if residual is None else (a, b, c, residual)
-    config = dict(add_out=add_out, tilized_out=tilized_out, phases=self.phases, T_b=T_b)
-    if plan is not None:
-      rm, rn, slab = plan
-      self.graph(gemm_4x4, *args, mb=mb, nb=nb, kt=kt, rm=rm, rn=rn, slab=slab, **config)
-    else:
-      self.graph(gemm_small, *args, mt=mt, kt=kt, nb=nb, **config)
+    config = dict(add_out=add_out, tilized_out=tilized_out, phases=self.phases, T_b=T_b, transposed_faces=transposed_faces)
+    if mt % 4 == 0 and nt % 4 == 0 and grid().cols > 1:
+      for rm, rn, slab, folded in gemm_plans(mb, nb, kt, grid().cols):
+        try:
+          return self.graph(gemm_4x4, *args, mb=mb, nb=nb, kt=kt, rm=rm, rn=rn, slab=slab, folded=folded, **config)
+        except L1Overflow: continue  # Placement includes rings, tails, code and live L1 reservations.
+    self.graph(gemm_small, *args, mt=mt, kt=kt, nb=nb, **config)
 
   def linear(self, x:Tensor, w:MatrixParam, residual:Tensor|None=None) -> Tensor:
-    y = self.graph.empty_like(x, shape=(self.mt, w.nt, 16, 16), dtype=BF16 if residual is None else F32)
+    y = self.graph.empty_like(x, shape=(self.mt, w.nt, 16, 16), dtype=bf16 if residual is None else f32)
     self._gemm(x, w.w_bf16, y, self.mt, w.kt, w.nt, residual=residual)
     return y
 
   def _mm_linear_bwd_x(self, dy:Tensor, w:MatrixParam, dx:Tensor, mt:int, *, add_out:bool=False):
     self._gemm(dy, w.w_bf16, dx, mt, w.nt, w.kt, T_b=True, add_out=add_out)
 
-  def _mm_linear_bwd_w(self, x:Tensor, dy:Tensor, dw:Tensor, mt:int, kt:int, nt:int, *, add_out:bool=False):
-    self._gemm(x, dy, dw, kt, mt, nt, add_out=add_out, tilized_out=True)
+  def _mm_linear_bwd_w(self, x:Tensor, dy:Tensor, dw:Tensor, mt:int, kt:int, nt:int, *, add_out:bool=False, transposed_faces=False):
+    self._gemm(x, dy, dw, kt, mt, nt, add_out=add_out, tilized_out=True, transposed_faces=transposed_faces)
 
   def _update(self, p):
     matrix = isinstance(p, MatrixParam)
@@ -710,25 +880,40 @@ class Llama3Trainer:
     self.graph(optimizer(*plan) if self.ddp else optimizer(), *args, n_tiles=p.n_tiles, b1=self.b1, b2=self.b2,
                eps=self.eps, wd=self.wd if matrix else 0., bf16_exch=matrix and self.ddp_bf16)
 
-  def rope(self, x:Tensor, heads:int, inverse:bool=False):
-    return self.graph(rope_apply, x, self.cos_tab, self.sin_tab, bs=self.bs, st=self.st, n_heads=heads, hdt=self.cfg.hdt, inverse=inverse)
+  def rope(self, x:Tensor, inverse:bool=False):
+    # The input folds (batch, sequence) and (head, 2, half) into two axes.
+    return self.graph(rope_grad if inverse else rope_apply, x, self.cos_tab, self.sin_tab, bs=self.bs)
+
+  def _attn_fwd(self, q, k, v):
+    if self.block_fwd:
+      try: return self.graph(attn_fwd_blocked, q, k, v, **self.attention)
+      except L1Overflow: self.block_fwd = False
+    return self.graph(attn_fwd, q, k, v, **self.attention)
+
+  def _attn_bwd(self, a, do):
+    if self.block_bwd:
+      try: return self.graph(attn_bwd_blocked, a.q, a.k, a.v, a.attn, do, a.lse, **self.attention)
+      except L1Overflow: self.block_bwd = False
+    d, dq = self.graph(attn_bwd_dq, a.q, a.k, a.v, a.attn, do, a.lse, **self.attention)
+    dk, dv = self.graph(attn_bwd_dkv, a.q, a.k, a.v, do, a.lse, d, **self.attention)
+    return dq, dk, dv
 
   def forward(self, tokens:Tensor):
     cfg, mt = self.cfg, self.mt
-    norm = dict(mt=mt, dt=cfg.dt, eps=cfg.rms_norm_eps)
-    h = self.graph(embed_fwd, self.embed.w_f32, tokens, mt=mt, db=cfg.db)
+    norm = dict(eps=cfg.rms_norm_eps)
+    h = self.graph(embed_fwd, self.embed.w_f32, tokens)
     saved = []
     for layer in self.layers:
       x, r1 = self.graph(rmsnorm_fwd, h, layer.norm1.w, **norm)
-      q = self.rope(self.linear(x, layer.wq), cfg.num_attention_heads)
-      k = self.rope(self.linear(x, layer.wk), cfg.num_key_value_heads)
+      q = self.rope(self.linear(x, layer.wq))
+      k = self.rope(self.linear(x, layer.wk))
       v = self.linear(x, layer.wv)
-      attn, lse = self.graph(attn_fwd, q, k, v, **self.attention)
+      attn, lse = self._attn_fwd(q, k, v)
       mid = self.linear(attn, layer.wo, h)
-      y, r2 = self.graph(rmsnorm_fwd, mid, layer.norm2.w, **norm)
+      y, r2, y_t = self.graph(rmsnorm_fwd, mid, layer.norm2.w, **norm, save_transpose=True)
       gate, up = self.linear(y, layer.w_gate), self.linear(y, layer.w_up)
       act = self.graph(swiglu_fwd, gate, up)
-      saved.append(SavedLayer(h, x, r1, q, k, v, attn, lse, mid, y, r2, gate, up, None if self.fused_opt else act))
+      saved.append(SavedLayer(h, x, r1, q, k, v, attn, lse, mid, y_t, r2, gate, up))
       h = self.linear(act, layer.w_down, mid)
     return h, saved
 
@@ -736,9 +921,9 @@ class Llama3Trainer:
     """Chunk the tied LM head so only one chunk of logits is live."""
     mt, dt, vt, ct = self.mt, self.cfg.dt, self.cfg.vt, self.ct
     chunks = mt // ct
-    grad = self.graph.empty_like(h, dtype=F32)
+    grad = self.graph.empty_like(h, dtype=f32)
     parts = self.graph.empty_like(grad, shape=(chunks, ct, 16))
-    config = dict(ct=ct, vt=vt, v_splits=self.v_splits)
+    config = dict(v_splits=self.v_splits)
     for i in range(chunks):
       x = chunk(h, chunks, i, ct, dt, 16, 16)
       t = chunk(targets, chunks, i, ct, 16, 16)
@@ -746,44 +931,46 @@ class Llama3Trainer:
       logits = self.graph.empty_like(grad, shape=(ct, vt, 16, 16))
       self._gemm(x, self.embed.w_bf16, logits, ct, dt, vt, T_b=True)
       stats = self.graph(ce_stats_part, logits, t, **config)
-      lse = self.graph(ce_stats_merge, *stats, chunk(parts, chunks, i, ct, 16), ct=ct, v_splits=self.v_splits)
+      lse = self.graph(ce_stats_merge, *stats, chunk(parts, chunks, i, ct, 16))
       dy = self.graph(ce_dlogits, logits, t, lse, total_tokens=mt*16, **config)
       self._gemm(dy, self.embed.w_bf16, dx, ct, vt, dt)
       self._mm_linear_bwd_w(dy, x, self.embed.dw, ct, vt, dt, add_out=i>0)
-    return self.graph(sum_loss, parts, mt=mt), grad
+    return self.graph(sum_loss, parts.view(mt,1,16)), grad
 
   def backward_and_opt(self, tokens:Tensor, saved:list[SavedLayer], h:Tensor, rstd:Tensor, dh_norm:Tensor):
     cfg, mt, dt, ft, kvt = self.cfg, self.mt, self.cfg.dt, self.cfg.ft, self.cfg.kvt
     dh = self.graph.empty_like(h)
     if self.fused_opt: self.graph(adam_schedule, self.opt_state, b1=self.b1, b2=self.b2)
 
+    def norm_bwd(x, scales, norm, *, add_out=True, for_gemm=True):
+      result = self.graph(rmsnorm_bwd_dx, dh_norm, x, scales, norm.w, dh, add_out=add_out, for_gemm=for_gemm)
+      partial, grad = result if for_gemm else (result, None)
+      self.graph(rmsnorm_bwd_dg, partial, norm.dw)
+      if self.fused_opt: self._update(norm)
+      return grad
+
     # 1. Final RMSNorm backward
-    dh_bf16 = self.graph(rmsnorm_bwd_dx, dh_norm, h, rstd, self.final_norm.w, dh, mt=mt, dt=dt, add_out=False)
-    self.graph(rmsnorm_bwd_dg, dh_norm, h, rstd, self.final_norm.dw, mt=mt, dt=dt)
-    if self.fused_opt: self._update(self.final_norm)
+    dh_bf16 = norm_bwd(h, rstd, self.final_norm, add_out=False)
 
     # 2. Transformer layers in reverse
     for l in reversed(self.layers):
       a = saved.pop()
       # --- MLP backward ---
-      dact = self.graph.empty_like(a.gate, dtype=F32)
+      dact = self.graph.empty_like(a.gate, dtype=f32)
       self._mm_linear_bwd_x(dh_bf16, l.w_down, dact, mt)
-      act_buf = a.act if a.act is not None else self.graph(swiglu_fwd, a.gate, a.up)
-      self._mm_linear_bwd_w(act_buf, dh_bf16, l.w_down.dw, mt, ft, dt)
+      dgate, dup, act_t = self.graph(swiglu_bwd, dact, a.gate, a.up)
+      self._mm_linear_bwd_w(act_t, dh_bf16, l.w_down.dw, mt, ft, dt, transposed_faces=True)
       if self.fused_opt: self._update(l.w_down)
 
-      dgate, dup = self.graph(swiglu_bwd, dact, a.gate, a.up)
       self._mm_linear_bwd_x(dgate, l.w_gate, dh_norm, mt, add_out=False)
       self._mm_linear_bwd_x(dup, l.w_up, dh_norm, mt, add_out=True)
 
-      self._mm_linear_bwd_w(a.x_norm2, dgate, l.w_gate.dw, mt, dt, ft)
+      self._mm_linear_bwd_w(a.x_norm2_t, dgate, l.w_gate.dw, mt, dt, ft, transposed_faces=True)
       if self.fused_opt: self._update(l.w_gate)
-      self._mm_linear_bwd_w(a.x_norm2, dup, l.w_up.dw, mt, dt, ft)
+      self._mm_linear_bwd_w(a.x_norm2_t, dup, l.w_up.dw, mt, dt, ft, transposed_faces=True)
       if self.fused_opt: self._update(l.w_up)
 
-      dh_bf16 = self.graph(rmsnorm_bwd_dx, dh_norm, a.mid, a.rstd2, l.norm2.w, dh, mt=mt, dt=dt, add_out=True)
-      self.graph(rmsnorm_bwd_dg, dh_norm, a.mid, a.rstd2, l.norm2.dw, mt=mt, dt=dt)
-      if self.fused_opt: self._update(l.norm2)
+      dh_bf16 = norm_bwd(a.mid, a.rstd2, l.norm2)
 
       # --- Attention backward ---
       do = self.graph.empty_like(a.attn)
@@ -791,10 +978,9 @@ class Llama3Trainer:
       self._mm_linear_bwd_w(a.attn, dh_bf16, l.wo.dw, mt, dt, dt)
       if self.fused_opt: self._update(l.wo)
 
-      d, dq = self.graph(attn_bwd_dq, a.q, a.k, a.v, a.attn, do, a.lse, **self.attention)
-      dk, dv = self.graph(attn_bwd_dkv, a.q, a.k, a.v, do, a.lse, d, **self.attention)
-      dq_bf16 = self.rope(dq, cfg.num_attention_heads, inverse=True)
-      dk_bf16 = self.rope(dk, cfg.num_key_value_heads, inverse=True)
+      dq, dk, dv = self._attn_bwd(a, do)
+      dq_bf16 = self.rope(dq, inverse=True)
+      dk_bf16 = self.rope(dk, inverse=True)
 
       self._mm_linear_bwd_x(dq_bf16, l.wq, dh_norm, mt, add_out=False)
       self._mm_linear_bwd_x(dk_bf16, l.wk, dh_norm, mt, add_out=True)
@@ -807,12 +993,10 @@ class Llama3Trainer:
       self._mm_linear_bwd_w(a.x_norm1, dv, l.wv.dw, mt, dt, kvt)
       if self.fused_opt: self._update(l.wv)
 
-      dh_bf16 = self.graph(rmsnorm_bwd_dx, dh_norm, a.x, a.rstd1, l.norm1.w, dh, mt=mt, dt=dt, add_out=True, for_gemm=bool(saved))
-      self.graph(rmsnorm_bwd_dg, dh_norm, a.x, a.rstd1, l.norm1.dw, mt=mt, dt=dt)
-      if self.fused_opt: self._update(l.norm1)
+      dh_bf16 = norm_bwd(a.x, a.rstd1, l.norm1, for_gemm=bool(saved))
 
     # 3. Tied embedding backward + optimizer step
-    self.graph(embed_bwd, dh, tokens, self.embed.dw, mt=mt, db=cfg.db)
+    self.graph(embed_bwd, dh, tokens, self.embed.dw)
     if self.fused_opt:
       self._update(self.embed)
     else:
@@ -825,14 +1009,14 @@ class Llama3Trainer:
 
   def step(self, tokens:Tensor, targets:Tensor):
     h, saved = self.forward(tokens)
-    x, rstd = self.graph(rmsnorm_fwd, h, self.final_norm.w, mt=self.mt, dt=self.cfg.dt, eps=self.cfg.rms_norm_eps)
+    x, rstd = self.graph(rmsnorm_fwd, h, self.final_norm.w, eps=self.cfg.rms_norm_eps)
     loss, grad = self.loss_and_grad(x, targets)
     self.backward_and_opt(tokens, saved, h, rstd, grad)
     return loss
 
   def trace_offline(self) -> CommandGraph:
     self.graph = CommandGraph(temporary=True)
-    self.step(Tensor.abstract((self.mt, 16), I32), Tensor.abstract((self.mt, 16, 16), I32))
+    self.step(Tensor.abstract((self.mt, 16), i32), Tensor.abstract((self.mt, 16, 16), i32))
     return self.graph
 
   def make_batch(self, token_ids:np.ndarray, target_ids:np.ndarray) -> tuple[Tensor, Tensor]:
@@ -842,12 +1026,12 @@ class Llama3Trainer:
 
   def train_step(self, tokens:Tensor, targets:Tensor, use_jit:bool=True) -> float:
     out, = run_step(self, [(self, tokens, targets)], use_jit)
-    return float(out.numpy()[0])
+    return float(out.numpy().flat[0])
 
 class Llama3DDP:
   """2-card Data-Parallel Llama 3 trainer over TT-link (TT and TT:1) with fused exchange()+Adam."""
   def __init__(self, cfg:LlamaConfig=LLAMA3_1B, bs_per_card:int=16, seq_len:int=512, lr:float=3e-4,
-               b1:float=0.9, b2:float=0.95, eps:float=1e-8, wd:float=0.0, chunk_tiles:int=32,
+               b1:float=0.9, b2:float=0.95, eps:float=1e-8, wd:float=0.0, chunk_tiles:int=DEFAULT_CHUNK_TILES,
                fused_opt:bool=True, phases:int=3, ddp_bf16:bool=False, seed:int=0):
     cluster = get_cluster()
     if len(cluster.cards) < 2 or not cluster.links[cluster.cards[0], cluster.cards[1]]:
@@ -868,7 +1052,7 @@ class Llama3DDP:
 
   def train_step(self, tok0:Tensor, tgt0:Tensor, tok1:Tensor, tgt1:Tensor, use_jit:bool=True) -> float:
     l0, l1_ = run_step(self, [(self.r0, tok0, tgt0), (self.r1, tok1, tgt1)], use_jit)
-    return 0.5 * (float(l0.numpy()[0]) + float(l1_.numpy()[0]))
+    return 0.5 * (float(l0.numpy().flat[0]) + float(l1_.numpy().flat[0]))
 
 # =============================================================================
 # Numerical verification against PyTorch FP64 reference
@@ -988,7 +1172,7 @@ def run_overfit(steps:int=30, use_jit:bool=True):
   assert losses[-1] < losses[0] * 0.25, f"loss did not drop enough: {losses[0]} -> {losses[-1]}"
 
 def run_train_1b(bs:int=16, seq_len:int=512, steps:int=5, lr:float=3e-4, wd:float=0.0,
-                 chunk_tiles:int=32, phases:int=3, use_jit:bool=True):
+                 chunk_tiles:int=DEFAULT_CHUNK_TILES, phases:int=3, use_jit:bool=True):
   print(f"Initializing Llama 3.2 1B (bs={bs}, seq={seq_len}, T={bs*seq_len}, ct={chunk_tiles}, phases={phases}, lr={lr}, wd={wd})...", flush=True)
   t0 = time.perf_counter()
   trainer = Llama3Trainer(cfg=LLAMA3_1B, bs=bs, seq_len=seq_len, lr=lr, wd=wd,
@@ -1051,7 +1235,7 @@ def check_ddp():
   print("2-CARD DDP NUMERICAL & BIT-EXACT SYNC CHECK PASSED!")
 
 def run_train_1b_ddp(bs_per:int=16, seq_len:int=512, steps:int=5, lr:float=3e-4, wd:float=0.0,
-                     chunk_tiles:int=32, phases:int=3, ddp_bf16:bool=False, use_jit:bool=True):
+                     chunk_tiles:int=DEFAULT_CHUNK_TILES, phases:int=3, ddp_bf16:bool=False, use_jit:bool=True):
   total_tok = 2 * bs_per * seq_len
   print(f"Initializing 2-card DDP Llama 3.2 1B (bs={bs_per}/card x2, seq={seq_len}, T={total_tok}, ct={chunk_tiles}, phases={phases}, bf16_exch={ddp_bf16})...", flush=True)
   t0 = time.perf_counter()
@@ -1092,14 +1276,14 @@ def main():
   ap.add_argument("--check", action="store_true", help="verify forward, backward gradients, 2D GEMM, fused opt, and Adam vs PyTorch FP64")
   ap.add_argument("--check-ddp", action="store_true", help="verify 2-card DDP matches 1-card (2x batch) and stays bit-synced (requires linked cards)")
   ap.add_argument("--ddp", action="store_true", help="run 2-card DDP Llama 3.2 1B training over TT-link")
-  ap.add_argument("--ddp-bf16", action="store_true", help="exchange gradients in BF16 instead of FP32 in DDP")
+  ap.add_argument("--ddp-bf16", action="store_true", help="exchange gradients in bf16 instead of FP32 in DDP")
   ap.add_argument("--overfit", action="store_true", help="overfit a synthetic batch with mini Llama 3")
   ap.add_argument("--bs", type=int, default=16, help="batch size per card")
   ap.add_argument("--seq", type=int, default=512)
   ap.add_argument("--steps", type=int, default=5)
   ap.add_argument("--lr", type=float, default=3e-4)
   ap.add_argument("--wd", type=float, default=0.0)
-  ap.add_argument("--chunk-tiles", type=int, default=32)
+  ap.add_argument("--chunk-tiles", type=int, default=DEFAULT_CHUNK_TILES, help="maximum number of 16-token tiles per LM head chunk")
   ap.add_argument("--phases", type=int, default=3, choices=(2, 3))
   ap.add_argument("--no-jit", action="store_true")
   args = ap.parse_args()

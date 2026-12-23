@@ -1,6 +1,6 @@
 """Trace Blackhole kernels at VIZ=1, add per-worker counters at VIZ=2. Inspect with python3 -m tinybh.viz."""
 from __future__ import annotations
-import argparse, atexit, collections, json, os, pickle, statistics, sys
+import argparse, atexit, collections, difflib, json, os, pickle, statistics, sys
 from dataclasses import dataclass
 from pathlib import Path
 from functools import lru_cache
@@ -29,6 +29,11 @@ class VizBuf:
   value_range: tuple|None = None
 
 @dataclass(frozen=True)
+class VizStage:
+  name: str
+  text: str
+
+@dataclass(frozen=True)
 class VizKernel:
   pid: int
   name: str
@@ -42,6 +47,7 @@ class VizKernel:
   active: int = -1
   limits: tuple = ()
   stats: dict|None = None
+  stages: tuple[VizStage, ...] = ()
 
 @dataclass(frozen=True)
 class VizEvent:
@@ -97,8 +103,9 @@ def record_graph(graph):
 def record_kernel(prog, e, asms):
   from tinybh.hw import cfg, tensix as tt
   from tinybh.kernel.asm import SP, T1, T2
-  from tinybh.kernel.ir import RISC_NAMES, When, render_kernel
+  from tinybh.kernel.ir import RISC_NAMES, When, _fmt_stmt, render_kernel
   from tinybh.kernel.place import _scope_tag
+  from tinybh.spec.lift import audit_kernel
   _ensure_hook()
   bufs = tuple(VizBuf(b.name or f"b{b.id}", b.origin, "L1" if p.l1 else "Dst", b.dtype.name, b.shape, p.depth, p.at,
                       p.size, p.core_mask, _scope_tag(p), b.layout.name if p.l1 else "", b.value_range)
@@ -116,8 +123,27 @@ def record_kernel(prog, e, asms):
             for t,code in asms.items()}
   stats = dict(sems=len(set(e.sem.values())), counters=len(set(e.ctr.values())), demoted=e.demoted, spills=spills,
                MOP=ops[tt.TensixOp.MOP], REPLAY=ops[tt.TensixOp.REPLAY], FW_STREAM=sum(i.op == "call" and i.imm == cfg.FW_STREAM for i in ins))
-  _KERNELS[prog.pid] = VizKernel(prog.pid, e.name, e.cores, e.l1_end, prog.ctrl, prog.image, render_kernel(e.kernel),
-                                 bufs, tuple(e.warnings), active, tuple(limits), stats)
+  traced_ir = render_kernel(e.kernel)
+  def _render_nodes(nodes, ind=0):
+    lines = []
+    for n in nodes:
+      pad = "  " * ind
+      if hasattr(n, "body"):
+        head = f"for {n.var.name} in 0..{n.n}:" if hasattr(n, "var") else f"on {n.cond.render()}:"
+        lines.append(pad + head)
+        lines.extend(_render_nodes(n.body, ind + 1))
+      else: lines.append(pad + _fmt_stmt(n, e.resolved))
+    return lines
+  lowered_ir = "\n".join(_render_nodes(e.root.body))
+  prec = audit_kernel(e.kernel, nodes=e.root.body, resolved=e.resolved)
+  prec_lines = [f"error budget: {prec.err_units} / 2^24 (~{prec.rel_bound:.2e})"] + [f"  WARN [{w.kind}] {w.op}: {w.detail}" for w in prec.warnings]
+  stages = (
+    VizStage("1_trace", traced_ir),
+    VizStage("2_lowered", lowered_ir),
+    VizStage("3_precision", "\n".join(prec_lines)),
+  )
+  _KERNELS[prog.pid] = VizKernel(prog.pid, e.name, e.cores, e.l1_end, prog.ctrl, prog.image, traced_ir,
+                                 bufs, tuple(e.warnings), active, tuple(limits), stats, stages)
 
 def record_event(device:str, kind:str, name:str, pid:int, cores:int, elapsed_us:float,
                  pmc_names:tuple[str, ...]=(), pmc_rows:bytes=b""):
@@ -223,7 +249,7 @@ def render_overview(rows):
   if any(r["variants"] > 1 for r in rows): out.append("Variant groups show code and memory for the largest binary.")
   return "\n".join(out)
 
-def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_workers=False, grid=False):
+def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_workers=False, grid=False, show_stages=False, diff_stage=False):
   v, m, cycles = row["vk"], row["pmc"], row["cycles"]
   out = [f"{row['name']}  offline build"] if not row["runs"] else [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}"]
   if v:
@@ -256,6 +282,13 @@ def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_wor
       extra = f" value_range={b.value_range}" if b.value_range else ""
       out.append(f"  {pos:21} {tag:20} {b.dtype}{b.shape} {b.layout}{extra} d={b.depth} [{fmt_core_mask(b.core_mask,v.cores)}, {b.scope}]")
   if v and show_ir: out.extend(("\n[TileIR]",v.ir))
+  if v and show_stages and v.stages:
+    for i, st in enumerate(v.stages):
+      out.append(f"\n[Stage {st.name}]")
+      if diff_stage and i == 1:
+        out.extend(difflib.unified_diff(v.stages[0].text.splitlines(), st.text.splitlines(),
+                                        fromfile=v.stages[0].name, tofile=st.name, lineterm=""))
+      else: out.append(st.text)
   if v and asm_filter is not None:
     for tab in disassemble(v.image):
       if asm_filter.lower() in tab["name"].lower(): out.extend((f"\n[{tab['name']}]",tab["src"]))
@@ -292,7 +325,7 @@ def main(argv=None):
   p.add_argument("--asm", nargs="?", const="", metavar="RISC")
   p.add_argument("--interval", nargs=2, metavar=("START","END"), help="select events between profile markers")
   p.add_argument("--compare", nargs=2, metavar=("OLD","NEW"), help="compare average times and binary sizes by name")
-  for flag in ("ir","mem","workers","grid","graph","exec-only","merge","json"): p.add_argument("--"+flag,action="store_true")
+  for flag in ("ir","mem","workers","grid","graph","exec-only","merge","json","stages","diff"): p.add_argument("--"+flag,action="store_true")
   args = p.parse_args(argv)
   def load(path): return _load_trace(path,args.interval,args.exec_only)
   try:
@@ -306,8 +339,8 @@ def main(argv=None):
     return print(json.dumps([{k:v for k,v in r.items() if k not in ("vk","events")} |
                              ({"warnings":r["vk"].warnings,"ir":r["vk"].ir} if r["vk"] else {}) for r in rows], indent=2))
   if not args.target: return print(render_overview(rows))
-  default = not (args.ir or args.mem or args.workers or args.grid or args.asm is not None)
+  default = not (args.ir or args.mem or args.workers or args.grid or args.stages or args.asm is not None)
   for row in rows:
-    print(render_detail(row,show_ir=args.ir or default,show_mem=args.mem or default,asm_filter=args.asm,show_workers=args.workers,grid=args.grid))
+    print(render_detail(row,show_ir=args.ir or default,show_mem=args.mem or default,asm_filter=args.asm,show_workers=args.workers,grid=args.grid,show_stages=args.stages or args.diff,diff_stage=args.diff))
 
 if __name__ == "__main__": main()

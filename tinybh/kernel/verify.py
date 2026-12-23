@@ -8,7 +8,7 @@ import operator
 import numpy as np
 from tinybh.hw.cfg import RECT_ALL
 from tinybh.hw.program import GRID_ROWS, worker_x
-from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Loop, Pack, Send, When, iter_stmts
+from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Loop, Pack, Send, When, effect, iter_stmts
 from tinybh.kernel.place import check
 from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, _split_add, _term_coeff, is_core_only, sym
 
@@ -104,9 +104,12 @@ def _dram(kernel, nodes) -> bool:
         check_vars = frozenset().union(*(c.vars() for c in v.checks)) if v.checks else frozenset()
         guards, p = [], path
         if b.output:
-          if not v.is_contiguous(): raise _OrderedOnly
-          base, span = v.offset * elem, sym(int(v.nbytes))
-          while p and isinstance(node := p[-1], Loop):
+          # A strided view is a set of rows, each covered like a contiguous store.
+          runs = v.runs()
+          base, span = v.offset * elem, sym(int((runs.pop()[0] if runs and runs[-1][1] == 1 else 1) * elem))
+          rows = np.zeros(1, dtype=np.int64)
+          for count,stride in runs: rows = (rows[:,None] + np.arange(count)*stride*elem).ravel()
+          while len(rows) == 1 and p and isinstance(node := p[-1], Loop):
             var, n = node.var, sym(node.n)
             if (n.vmin < 0 or not isinstance(span, Const) or var in route_vars or var in check_vars
                 or any(var in g.vars() for g in guards)): break
@@ -142,6 +145,9 @@ def _dram(kernel, nodes) -> bool:
         if b.output:
           starts = np.broadcast_to(_indices(base, env), env["core_id"].shape)
           ends = starts + np.broadcast_to(_indices(span, env), env["core_id"].shape)
+          if len(rows) > 1:
+            if len(rows) * len(starts) > 16_000_000: raise _OrderedOnly
+            starts, ends = ((x[:,None] + rows).ravel() for x in (starts, ends))
           if starts.min() < 0 or int(ends.max()) > limit: raise _OrderedOnly
           stores[b].append((starts, ends))
         else:
@@ -173,15 +179,20 @@ def _fan_in(counts):
     start = stop
   return count
 
-def _check_scope(body, scope=frozenset(), once=True):
+def _check_scope(body, domains, scope=frozenset(), controls=(), once=True, visits=1):
   for s in body:
     if isinstance(s, (Loop, When)):
       expr = sym(s.n) if isinstance(s, Loop) else s.cond
-      _check_scope(s.body, scope | {s.var} if isinstance(s, Loop) else scope,
-                   once and (expr == Const(1) if isinstance(s, Loop) else is_core_only(expr)))
+      trips = visits * expr.vmax
+      check(0 <= expr.vmin and trips < 2**31, "loop progress counter overflow")
+      _check_scope(s.body, domains, scope | {s.var} if isinstance(s, Loop) else scope, (*controls,expr),
+                   once and (expr == Const(1) if isinstance(s, Loop) else is_core_only(expr)), trips)
       exprs = [expr]
     else:
       exprs = [e for v in (*s.read_views, *s.write_views) for e in (v.offset, *v.checks)]
+      exprs.extend(effect(s).indices)
+      if isinstance(s, (Copy, Barrier)) and isinstance(s.route, (Send, Group)):
+        domains[s] = controls
       if isinstance(s, Copy) and isinstance(s.route, Gather):
         check(once and all(is_core_only(x) for x in (s.route.to, s.src.offset, s.dst.offset)),
               "Gather requires one static transfer per participating core")
@@ -189,15 +200,76 @@ def _check_scope(body, scope=frozenset(), once=True):
       for var in expr.vars():
         if var.kind == "loop" and var not in scope: check(False, f"loop index {var} escaped its block")
 
+def _alike(kernel, nodes, bulk):
+  """Group workers that take the same branches, trip counts and L1 addresses. One of each is enough to check.
+
+  Returns worker -> representative. Evaluating every core-only part of those expressions once, over all workers,
+  replaces walking the kernel once per worker.
+  """
+  env = dict(core_id=np.arange(kernel.cores), core_x=np.arange(kernel.cores)//GRID_ROWS, core_y=np.arange(kernel.cores)%GRID_ROWS)
+  parts, columns, inbound = {}, [], []
+  def split(x):
+    """The core-only pieces that decide the value of `x` once the loop indices are fixed."""
+    if is_core_only(x):
+      if not isinstance(x, Const): yield x
+    elif isinstance(x, Bin) and x.op == "+":
+      terms = list(_split_add(x))
+      own = [t for t in terms if is_core_only(t)]
+      if any(not isinstance(t, Const) for t in own): yield sum(own, Const(0))
+      for t in terms:
+        if not is_core_only(t): yield from split(t)
+    elif isinstance(x, Bin): yield from (*split(x.a), *split(x.b))
+    elif isinstance(x, Where): yield from (*split(x.cond), *split(x.t), *split(x.f))
+    elif isinstance(x, Var) and x.kind == "scalar": yield from split(x.ref.offset)
+  def column(x):
+    if x not in parts: parts[x] = np.broadcast_to(_indices(x, env), (kernel.cores,))
+    return parts[x]
+  def visit(body):
+    for s in body:
+      if isinstance(s, (Loop, When)):
+        columns.extend(map(column, split(sym(s.n) if isinstance(s, Loop) else s.cond)))
+        visit(s.body)
+        continue
+      for v in (*s.read_views, *s.write_views):
+        if v.buf.l1 or not bulk: columns.extend(column(p) for e in (v.offset, *v.checks) for p in split(e))
+        if v.buf.core_mask is not None: columns.append(np.array([v.buf.core_mask >> c & 1 for c in range(kernel.cores)]))
+      if isinstance(s, Pack) and isinstance(s.l1_acc, Sym): columns.extend(map(column, split(s.l1_acc)))
+      if not isinstance(s, (Barrier, Copy)) or s.route in (None, LINK): continue
+      if isinstance(s.route, (Send, Gather)):
+        # The sender chooses where data lands here.
+        ends = (s.route.to, s.route.frm) if isinstance(s.route, Send) else (s.route.to,)
+        if not all(map(is_core_only, ends)): raise _OrderedOnly
+        to = column(ends[0])
+        columns.append(to != 0)
+        inbound.append((to, [column(p) for p in split(s.dst.offset)]))
+  try: visit(nodes)
+  except (_OrderedOnly, KeyError): return list(range(kernel.cores))
+  rows = list(zip(*(np.asarray(c).tolist() for c in columns))) if columns else [()]*kernel.cores
+  while True:
+    first = {}
+    like = [first.setdefault(row, c) for c,row in enumerate(rows)]
+    # Workers are only alike if their senders are.
+    arrive = [defaultdict(list) for _ in inbound]
+    for got,(to,at) in zip(arrive, inbound):
+      for c in range(kernel.cores):
+        if to[c]: got[int(to[c])].append((like[c], *(int(p[c]) for p in at)))
+    rows = [(like[c], *(tuple(sorted(got.get(_coord(c), ()))) for got in arrive)) for c in range(kernel.cores)]
+    if len(set(rows)) == len(first): return like
+
 def verify_memory(kernel, nodes, local=(), *, arrivals=None):
-  _check_scope(nodes)
+  domains = {}
+  _check_scope(nodes, domains)
   # Only memory effects matter. Execute the finite grid in lockstep at each
   # collective, keeping separate definite-write intervals for each worker.
   bulk = _dram(kernel, nodes)
   cores = range(kernel.cores)
+  like = _alike(kernel, nodes, bulk)
+  if not bulk and kernel.outputs: like = list(cores)  # every worker's own stores count towards output coverage
+  everyone = cache(lambda active: frozenset(c for c in cores if like[c] in active))
+  place = [dict(core_id=c, core_x=c//GRID_ROWS, core_y=c%GRID_ROWS) for c in cores]
   workers = {_coord(c):c for c in cores}
   initialized = defaultdict(list)
-  env = [dict(core_id=c, core_x=c//GRID_ROWS, core_y=c%GRID_ROWS) for c in cores]
+  env = [p.copy() for p in place]
   @cache
   def variables(x): return x.vars()
   fixed = cache(_bounded)
@@ -231,7 +303,7 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
   def value(x, c):
     if isinstance(x, int): return Const(x)
     if isinstance(x, Const): return x
-    local = env[c]
+    local = env[c] if like[c] == c else {**{k:v for k,v in env[like[c]].items() if getattr(k,"kind",None) == "loop"}, **place[c]}
     static = True
     for v in variables(x):
       if v.kind == "special": local[v] = local[v.name]
@@ -271,7 +343,16 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
         if not any(a <= lo and hi + hi0-lo0 <= z for a,z in spans):
           check(False, f"uninitialized L1 read of {v.render()} on core {owner}")
 
+  @cache
+  def on_core(x, c): return int(x.eval(place[c]))
+  @cache
+  def domain(s, c):
+    # Equal enclosing trip counts and predicates give equal visit numbers,
+    # including visits before this pair met. A reciprocal address alone is
+    # insufficient when peers change and credits are indexed by round.
+    return tuple(x.substitute({v:place[c][v.name] for v in variables(x) if v.kind == "special"}) for x in domains[s])
   def static(x, c):
+    if is_core_only(x): return on_core(x, c)
     expr = value(x, c)
     check(expr.vmin == expr.vmax, "peer route must be statically known")
     return expr.vmin
@@ -287,7 +368,9 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
     for (n, lead, rect), ranks in groups.items():
       check(g.noc in (0,1) and rect >> 24 == (g.noc | (RECT_ALL >> 24 if g.kind == "all" else 0)), "invalid multicast NoC")
       check(lead in workers and workers[lead] in ranks, "multicast leader outside group")
-      if g.kind == "all": members = set(cores)
+      if g.kind == "all":
+        check(rect == RECT_ALL | (g.noc << 24), "invalid all-worker multicast")
+        members = set(cores)
       else:
         lo, hi = rect & 4095, (rect >> 12) & 4095
         check(lo in workers and hi in workers, "multicast rectangle outside live worker grid")
@@ -335,13 +418,33 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
   def accesses(s):
     return tuple(tuple(v for v in vs if ordered(v)) for vs in (s.read_views, s.write_views))
 
+  @cache
+  def deliveries(s, active):
+    """(sender, receiver) pairs for the receivers that are checked, and who sends."""
+    pairs = list(route(s, everyone(active)))
+    if s in domains:
+      check(all(domain(s,c) == domain(s,d) for c,d in pairs), "nonuniform peer group visit counts across loops or predicates")
+    if isinstance(s.route, (Send, Gather)):
+      senders = {c for c,_ in pairs}
+      for c,d in pairs:
+        check(value(((s.src.offset-s.dst.offset)*s.src.dtype.itemsize) % 16,c).bounds == (0,0),
+              "peer source and destination must agree modulo 16 bytes")
+        if s.src.buf is s.dst.buf and d in senders:
+          delta = (value(s.dst.offset,c) - value(s.src.offset,d)) * s.src.dtype.itemsize
+          check(delta.vmin >= s.src.nbytes or delta.vmax <= -s.src.nbytes, "incoming peer write overlaps outgoing data")
+    return [(c, peer) for c,peer in pairs if like[peer] == peer], {like[c] for c,_ in pairs}
+  def is_fixed(s):
+    g = s.route
+    return isinstance(g, Group) and isinstance(s.dst.offset, Const) or isinstance(g, (Send, Gather)) and all(
+      map(is_core_only, (s.src.offset, s.dst.offset, g.to, *((g.frm,) if isinstance(g, Send) else ()))))
+
   def walk(body, active, definite=True):
     if not active: return
     for s in body:
       if isinstance(s, When):
         cond = {c:value(s.cond, c) for c in active}
-        certain = {c for c,x in cond.items() if x.vmin}
-        maybe = {c for c,x in cond.items() if not x.vmin and x.vmax}
+        certain = frozenset(c for c,x in cond.items() if x.vmin)
+        maybe = frozenset(c for c,x in cond.items() if not x.vmin and x.vmax)
         walk(s.body, certain, definite)
         if maybe:
           check(not any(isinstance(x, (Barrier, Copy)) and x.route is not None for x in iter_stmts(s.body)), "unproven peer predicate")
@@ -365,16 +468,16 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
           # overwrite separately, then require initialization for every
           # possible accumulation in the tail.
           for i in range(trips if expand else min(1 + peel, trips)):
-            here = {c for c,n in counts.items() if i < n.vmax}
+            here = active if all(i < n.vmax for n in counts.values()) else frozenset(c for c,n in counts.items() if i < n.vmax)
             for c in here:
               env[c][s.var] = i if expand or peel and not i else replace(s.var, lo=i, hi=counts[c].vmax-1)
               for b in s.locals: initialized.pop((b,c), None)
             walk(s.body, here, definite)
         for c in active: env[c].pop(s.var, None)
-      elif isinstance(s, Barrier): list(route(s, active))
+      elif isinstance(s, Barrier): deliveries(s, active)
       elif isinstance(s, Copy) and s.route is not None:
-        pairs = list(route(s, active))
-        for c, _ in pairs:
+        pairs, senders = (deliveries if is_fixed(s) else deliveries.__wrapped__)(s, active)
+        for c in senders:
           for v in s.read_views: access(v, c)
         for c, peer in pairs: access(s.dst, c, True, peer, definite)
       else:
@@ -385,14 +488,14 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
             if isinstance(s, Pack) and v is s.dst and not value(s.l1_acc, c).vmax: continue
             access(v, c)
           for v in writes: access(v, c, True, definite=definite)
-  walk(nodes, set(cores))
+  walk(nodes, frozenset(like))
   masks = {}
   for b in kernel.outputs:
     if b.dram:
       if not bulk: check(initialized[b,-1] == [(0,b.slot_bytes)], f"incomplete output coverage for {b.label}")
     else:
-      mask = sum(1 << c for c in cores if initialized[b,c] == [(0,b.slot_bytes)])
+      mask = sum(1 << c for c in cores if initialized[b,like[c]] == [(0,b.slot_bytes)])
       check(mask and (b in local or b.core_mask in (None, mask)), "incomplete L1 output coverage")
-      check(all(not initialized[b,c] or mask >> c & 1 for c in cores), "partially initialized L1 output")
+      check(all(not initialized[b,like[c]] or mask >> c & 1 for c in cores), "partially initialized L1 output")
       masks[b] = mask
   return masks

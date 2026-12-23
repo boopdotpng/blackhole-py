@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Sequence
 from tinybh.dtype import DType, dtypes
 from tinybh.hw import tensix as tt
-from tinybh.kernel.ir import LBinary, LCast, LConst, LParam, LRef, LSf, LUnary, LWhere, LaneExpr, MATH, SfpMacro, SfpSeq
+from tinybh.kernel.ir import LBinary, LCast, LConst, LParam, LRef, LSf, LUnary, LWhere, LaneExpr, MATH, SfpMacro, SfpSeq, maximum, minimum
 from tinybh.kernel.view import View
 
 class SFPUError(NotImplementedError): pass
@@ -36,7 +36,7 @@ def at(x:LaneExpr, tile:int=0, row:int=0, odd:bool=False) -> LaneExpr:
 def ror8(x:LaneExpr) -> LaneExpr: lx = x._as_lane(); return LSf("ror8", (lx,), lx.dtype)
 
 def _bin_op(op:str, a:LaneExpr, b:LaneExpr) -> LaneExpr:
-  return a + b if op == "add" else a.maximum(b) if op == "max" else LBinary(op, a, b, a.dtype)
+  return a + b if op == "add" else maximum(a,b) if op == "max" else LBinary(op, a, b, a.dtype)
 
 def fold_cols(x:LaneExpr, op:str) -> LaneExpr:
   for n in (1, 2, 4): x = _bin_op(op, x, functools.reduce(lambda y, _: ror8(y), range(n), x))
@@ -54,6 +54,10 @@ def lreg(n:int, dtype:DType=dtypes.float32) -> LaneExpr:
   return LSf("lreg", (LConst(n, dtypes.int32),), dtype)
 
 def lane() -> LaneExpr: return LSf("lane", (), dtypes.int32)
+
+def tile_idx():
+  i = lane()
+  return i >> 4, i & 15
 
 def iter_lane(root:LaneExpr) -> list[LaneExpr]:
   seen: set[LaneExpr] = set()
@@ -129,7 +133,7 @@ def recip_fast(x:LaneExpr) -> LaneExpr:
   return y * (1.0 - x * y) + y
 
 def exp2(x:LaneExpr) -> LaneExpr:
-  x = x.maximum(-127.0).minimum(128.0)
+  x = minimum(maximum(x,-127.0),128.0)
   t = x + BIG
   f = x - (t - BIG)
   return scale2(poly(f, 0.00132644537, 0.00967172533, 0.0555073619, 0.240222394, 0.693147004, 1.0), t)
@@ -139,7 +143,7 @@ def exp2_fast(x:LaneExpr) -> LaneExpr:
   return scale2(poly(x - (t - BIG), 0.0551703423, 0.242620587, 0.693261921, 0.999927521), t)
 
 def exp(x:LaneExpr) -> LaneExpr:
-  x = x.maximum(-88.0).minimum(88.72)
+  x = minimum(maximum(x,-88.0),88.72)
   t = x * LOG2E + BIG
   r = x - (t - BIG) * math.log(2)
   return scale2(poly(r, 0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), t)
@@ -177,7 +181,7 @@ def gelu(x:LaneExpr) -> LaneExpr:
   return x * sigmoid((x * x * (0.044715 * k) + k) * x)
 
 def tanh(x:LaneExpr) -> LaneExpr:
-  u = (x * -2.0).maximum(-20.0).minimum(20.0)
+  u = minimum(maximum(x * -2.0,-20.0),20.0)
   t = u * LOG2E + BIG
   r = u - (t - BIG) * math.log(2)
   s = scale2(LConst(1.0, dtypes.float32), t)
@@ -286,6 +290,17 @@ def _nonneg_int(u:LaneExpr) -> bool:
   if isinstance(u, LSf) and u.op == "lane": return True
   return False
 
+def _zeros(a:LaneExpr, b:LaneExpr) -> tuple[LaneExpr, LaneExpr]:
+  """SFPGT orders bits, so it finds -0.0 < 0.0. Only that one pair is wrong. Rule it out."""
+  u, v = _const_val(a), _const_val(b)
+  if u is None and v is None:
+    # Adding a nonzero constant never gives -0.0, and a magnitude has no sign.
+    plus = isinstance(a, LBinary) and a.op in ("add","sub") and any(_const_val(x) for x in (a.a, a.b)) or isinstance(a, LSf) and a.op == "abs"
+    return (a if plus else a + 0.0), b
+  if u == 0: a = LConst(0.0, a.dtype)
+  if v == 0: b = LConst(-0.0, b.dtype)
+  return a, b
+
 class Select:
   def __init__(self, addrs:Sequence[int], formats:Sequence[tt.SfpuFormat]):
     self.addrs, self.formats = addrs, formats
@@ -326,13 +341,14 @@ class Select:
     if isinstance(c, LBinary) and c.op in ("ne", "eq", "xor") and c.a.dtype is dtypes.bool:
       same = (c.op == "eq") != neg
       return [p + q for n in (False, True) for p in self.cond(c.a, n) for q in self.cond(c.b, n if same else not n)]
-    if isinstance(c, LCast) and c.x.dtype is not dtypes.bool: return self.cond(c.x.ne(0), neg)
+    if isinstance(c, LCast) and c.x.dtype is not dtypes.bool: return self.cond(c.x != 0, neg)
     if not (isinstance(c, LBinary) and c.op in ("ne", "eq", "lt")): raise SFPUError(f"no SFPU condition for {c}")
     return [[(c, neg)]]
 
   def test(self, c:LBinary, neg:bool) -> tuple[Callable[..., tt.Tensix], list[Val], int|None]:
     a, b = c.a, c.b
     if c.op == "lt":
+      if dtypes.is_float(a.dtype): a, b = _zeros(a, b)
       x, y = (self(a), self(b)) if dtypes.is_float(a.dtype) else self.ordered(a, b)[:2]
       return (lambda x, y: (tt.SFPLE if neg else tt.SFPGT)(src=x, dest=y, mode=1)), [x, y], 1
     x, y, flt = self(a), self(b), dtypes.is_float(a.dtype)

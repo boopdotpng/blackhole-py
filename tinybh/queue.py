@@ -451,6 +451,8 @@ class CommandGraph:
   def launch(self, fn:Any, *args:Any, timed:bool=False, name:str="", **config:Any) -> GraphLaunch:
     """Record a @kernel launch with its resolved Kernel IR; compiles & enqueues live if Tensors have Mem, else offline."""
     from tinybh.tensor import Tensor
+    if any(not isinstance(x,(Tensor,Param)) and type(x) is not int for x in args):
+      raise TypeError("launch expects tensors and integer parameters. Use kernel.compile() for specs")
     tensors = [x for x in args if isinstance(x, Tensor)]
     live = [x for x in tensors if not x.is_abstract]
     if live and len(live) != len(tensors):
@@ -468,6 +470,7 @@ class CommandGraph:
       ir, prog = fn.build(*specs, l1_limit=limit, **config)
     else: ir, prog = fn.trace(*specs, **config), None
     n_inputs = len(args)
+    if n_inputs != len(ir.params)-len(ir.outputs): raise TypeError(f"{ir.name}: missing kernel arguments")
     for b in ir.params[n_inputs:]:
       args += (self._output(tensors[0] if tensors else None, b),)
     if live:

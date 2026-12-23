@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from math import inf
 from tinybh.dtype import dtypes
-from tinybh.kernel.ir import (Copy, Elw, LBinary, LCast, LConst, LRef, LSf, LUnary, LWhere, Loop, Mov, Mvmul,
+from tinybh.kernel.ir import (Copy, Elw, Fill, LBinary, LCast, LConst, LRef, LSf, LUnary, LWhere, Loop, Mov, Mvmul,
                               Pack, SRCA, SRCB, Sfpu, SfpMacro, Transpose, Unpack, When, ZeroDst, iter_stmts)
 from tinybh.kernel.view import ROW_MAJOR, View
 
@@ -62,7 +62,8 @@ def resolve_padding(nodes, outputs):
   def same(dst, shape):
     if _extent(dst) != shape: raise ValueError(f"expected logical tile {shape} for {dst.render()}")
   def visit(s):
-    if isinstance(s,ZeroDst): write(s.dst,0.)
+    if isinstance(s,Fill): write(s.dst,s.value)
+    elif isinstance(s,ZeroDst): write(s.dst,0.)
     elif isinstance(s,Pack):
       if s.dst.buf.pad:
         same(s.dst,(min(s.rows,s.src.shape[-2]),s.cols))
@@ -108,7 +109,7 @@ def resolve_padding(nodes, outputs):
     elif isinstance(s,Sfpu):
       if s.reduce:
         x, = s.read_views
-        if x.buf.pad and any(i in s.axis and m < n for i,m,n in zip((1,2),_extent(x),x.shape[-2:])):
+        if x.buf.pad and any(i in s.axis and m < n for i,m,n in zip((x.ndim-2,x.ndim-1),_extent(x),x.shape[-2:])):
           need(read(x), 0. if s.reduce == "add" else -inf)
         write(s.dst,None)
       elif p := s.dst.buf.pad:

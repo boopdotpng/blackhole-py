@@ -2,14 +2,15 @@
 from __future__ import annotations
 from collections import defaultdict
 from heapq import heappop, heappush
-from collections.abc import Iterator
-from dataclasses import dataclass
+from itertools import product
+from dataclasses import dataclass, field, replace
 from typing import Any
 from tinybh.helpers import prod
-from tinybh.kernel.ir import Loop, Node, SfpMacro, Sfpu, Stmt, When, ZeroDst, effect, iter_stmts
+from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL
+from tinybh.kernel.ir import BRISC, Copy, Loop, Node, SfpMacro, Sfpu, Stmt, When, ZeroDst, effect, iter_stmts
 from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, interleaved, may_skip,
                                  node_trips, stmt_bufs, touched, write_ports)
-from tinybh.kernel.sym import Const, core_mask_upper, is_core_only
+from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, is_core_only
 from tinybh.kernel.view import Buf
 
 RISC_NAMES = ("TRISC0 unpack", "TRISC1 math", "TRISC2 pack", "BRISC", "NCRISC")
@@ -17,10 +18,6 @@ RISC_NAMES = ("TRISC0 unpack", "TRISC1 math", "TRISC2 pack", "BRISC", "NCRISC")
 def stmt_riscs(s:Stmt) -> tuple[int, ...]:
   """RISCs that execute for statement `s`."""
   return effect(s).riscs
-
-def stmt_buf_riscs(s:Stmt, b:Buf) -> list[int]:
-  """RISCs that touch buffer `b` inside statement `s`, in execution order."""
-  return [s.risc] if b in stmt_bufs(s) else []
 
 @dataclass(frozen=True, eq=False)
 class Edge:
@@ -34,93 +31,182 @@ class Edge:
   sem: bool = False
   ring: PlacedBuf|None = None
 
-@dataclass(frozen=True)
-class Use:
-  first: tuple[tuple[int, int], ...]
-  last: tuple[tuple[int, int], ...]
-  whose: tuple[Any, Any] = (None, None)
-  through: bool = False
+@dataclass(frozen=True, slots=True)
+class Counter:
+  addr: int
+  target: Sym
 
-def pass_on(uses:list[Use], again:bool) -> Iterator[tuple[int, int, int, int, bool]]:
-  for n, a in enumerate(uses):
-    for m, z in enumerate(uses[n+1:] + (uses[:n+1] if again else [])):
-      if a.whose[1] is None or a.whose[1] is not z.whose[0]:
-        yield from ((p, c, at_p, at_c, n+1+m >= len(uses)) for p, at_p in a.last for c, at_c in z.first if p != c)
-      if not z.through: break
+@dataclass(frozen=True, slots=True)
+class Semaphore:
+  slot: int
+
+Signal = Counter | Semaphore
 
 def _node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]
+
+@dataclass(eq=False, slots=True)
+class Touch:
+  """One RISC using some storage or unit at body index `at`. `write` means it conflicts with every other use.
+
+  `knows` lists the RISCs that have waited for this use, and the index where they did. NoC transfers are issued in order
+  but land later, so a data mover knows about its own transfer only once it has waited. Its next post still covers
+  the transfer, because posts retire in order. The exception is `remote` data, which another core sends.
+  """
+  who: Any
+  risc: int
+  write: bool
+  at: int
+  stmt: Stmt
+  knows: dict[int, int] = field(default_factory=dict)
+  told: set[int] = field(default_factory=set)  # waits placed in this very block, which run even if a child block doesn't
+  maybe: bool = False            # in a child block that can be skipped
+
+  @property
+  def late(self) -> bool:
+    return isinstance(self.stmt, Copy) and self.stmt.asynchronous(getattr(self.who, "buf", self.who))
+  @property
+  def remote(self) -> bool:
+    return isinstance(self.stmt, Copy) and self.stmt.remote_write(getattr(self.who, "buf", self.who))
+  def moved(self, i:int, maybe:bool=False) -> Touch:
+    return Touch(self.who, self.risc, self.write, i, self.stmt, {r:i for r in self.knows}, maybe=self.maybe or maybe)
+  def sliced(self, b:Touch) -> bool:
+    """The two may touch different slices, so waiting for one says nothing about who overlaps the other."""
+    return isinstance(self.who, Buf) or self.risc == b.risc and self.late and b.late
+  def reaches(self, b:Touch) -> bool:
+    """Whoever waits for `b` is also behind this use."""
+    return b.risc == self.risc and b.at >= self.at and not self.remote or self.knows.get(b.risc, b.at+1) <= b.at
+
+def _apart(a:Stmt, c:Stmt, loop:Loop|When|None, buf:Buf|None=None) -> bool:
+  """Whether two transfers never share a byte of `buf`, within an iteration or between any two of `loop`."""
+  ends = [(v,w) for v in (*a.read_views, *a.write_views) for w in (*c.read_views, *c.write_views)
+          if v.buf is w.buf and (v.buf is buf if buf else not v.buf.dram)]
+  if loop is not None:
+    if not isinstance(loop, Loop): return False
+    step = loop.var + Var("later", 1, max(1, node_trips(loop)-1), "loop")
+  for v,w in ends:
+    if v.dtype.itemsize != w.dtype.itemsize: return False
+    there = w.offset
+    if loop is not None:
+      # Inner indices are unrelated between the two iterations.
+      there = there.substitute({x:replace(x, name=x.name+"'") for x in there.vars() if x.kind == "loop" and x != loop.var and x in _inner(loop)} | {loop.var:step})
+    gap, size = there - v.offset, v.dtype.itemsize
+    if gap.vmin * size >= v.extent_bytes() or gap.vmax * size <= -w.extent_bytes(): continue
+    # Interleaved columns share an extent but no bytes. Try each distance if there are only a few.
+    free = sorted(gap.vars(), key=str)
+    if any(x.kind != "loop" for x in free) or prod(x.hi-x.lo+1 for x in free) > 64: return False
+    def rows(v):
+      runs = v.runs()
+      n = runs.pop()[0] if runs and runs[-1][1] == 1 else 1
+      return {sum(i)+j for i in product(*(range(0, c*s, s) for c,s in runs)) for j in range(0, n, 16)}, n
+    (a,n), (b,m) = rows(v), rows(w)
+    if n % 16 or m % 16 or len(a)*len(b) > 1 << 16: return False
+    for pick in product(*(range(x.lo, x.hi+1) for x in free)):
+      g = gap.eval(dict(zip(free, pick)))
+      if g % 16 or any(i+g in a for i in b): return False
+  return True
+
+def _inner(l:Loop|When) -> set[Var]:
+  return {v for x in l.body if isinstance(x, (Loop,When)) for v in (_inner(x) | ({x.var} if isinstance(x, Loop) else set()))}
+
+def handoffs(path:tuple[Loop|When, ...], touches, edge, *, lag:int=1, settled=lambda a,c: False) -> list[Edge]:
+  """Every wait needed to order conflicting uses in `path[-1]`, for any trip count and any skipped block.
+
+  touches(stmt) yields (who, write). Waits precede a child block and posts follow it whether or not it runs, so a wait
+  at this level always holds. What a child learned internally only counts for the uses inside that child.
+  settled(a, c) marks pairs that another call already orders.
+  """
+  ret: list[Edge] = []
+  def link(old:list[Touch], c:Touch, i:int, path, lag:int, wrap:Loop|When|None=None):
+    """Let `c` wait for each earlier rival, unless a wait on a later one already implies it."""
+    against = sorted((a for a in old if (a.write or c.write) and c.risc not in a.knows
+                      and not (a.who is c.who and a.sliced(c)
+                               and _apart(a.stmt, c.stmt, wrap, a.who if isinstance(a.who, Buf) else None))), key=lambda a:-a.at)
+    for a in against:
+      if settled(a.who, c.who): a.told.add(c.risc)
+      elif not any(b is not a and c.risc in b.told and a.reaches(b) for b in against):
+        ret.append(edge(a, c, i, path, lag))
+        a.told.add(c.risc)
+      a.knows[c.risc] = i
+  def block(l:Loop|When, path, lag:int, again:bool):
+    first, last = [], []         # uses exposed to whatever runs before and after this block
+    heard: dict[Touch, dict[int, int]] = {}
+    must = set()                 # storage certainly rewritten by one pass over the body
+    for i,x in enumerate(l.body):
+      if isinstance(x, (Loop, When)):
+        early, final, sure = block(x, (*path, x), 1, node_trips(x) > 1)
+        if may_skip(x): sure = set()
+      else:
+        early = [Touch(w, x.risc, wr, i, x) for w,wr in touches(x)]
+        for t in early:
+          if not t.late: t.knows[t.risc] = i
+        final, sure = early, {t.who for t in early if t.write}
+      for c in early:
+        link(last, c, i, path, 0)
+        for a in last:
+          if c.risc not in a.told: continue
+          for h in heard.values():
+            if h.get(a.risc, i+1) <= a.at: h.setdefault(c.risc, i)
+        if not any(e.who is c.who and (e.write or not c.write) and c.risc in h and not e.sliced(c) for e,h in heard.items()):
+          first.append(e := c.moved(i))
+          heard[e] = {c.risc:i}
+      new, old = [z.moved(i, may_skip(x)) for z in final], last
+      last = []
+      for a in old:
+        if a.who in sure and not a.late: continue
+        if (z := next((z for z in new if z.who is a.who and (z.write or not a.write) and a.reaches(z) and not a.sliced(z)), None)) is None: last.append(a)
+        # The later use now stands for both. If it can be skipped, seeing it is no proof of having seen this one.
+        elif z.maybe: z.knows = {r:j for r,j in z.knows.items() if r in a.knows}
+      last += new
+      must |= sure
+    if again:
+      # The last iteration has no successor, so nothing learned here leaves the loop.
+      done = [replace(a, knows=dict(a.knows), told=set(a.told)) for a in last]
+      for c in first: link(done, c, c.at, path, lag, l)
+    return first, last, must
+  block(path[-1], path, lag, prod(node_trips(x) for x in path) > lag)
+  # Two uses in one child can need the same wait.
+  return list({(e.p,e.c,e.at_p,e.at_c,e.path,e.lag):e for e in ret}.values())
+
+def _uses(b:PlacedBuf):
+  """A Dst handoff also passes its valid bits, so even two readers take turns."""
+  return lambda s: [(b, exclusive(b.buf, s))] if b.buf in stmt_bufs(s) else []
+
+def exclusive(buf:Buf, s:Stmt) -> bool:
+  return buf.dst or any(v.buf is buf for v in s.write_views)
 
 def compute_edges(root:Loop, bufs:dict[Buf, PlacedBuf]) -> list[Edge]:
   ret: list[Edge] = []
   for u, b in bufs.items():
-    scope = b.path[-1]
-    def chain(l:Loop|When, path:tuple[Loop|When, ...], lag:int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-      uses, r_first, r_last = list[Use](), dict[int, int](), dict[int, int]()
-      def flush_reads():
-        if r_first:
-          uses.append(Use(tuple(r_first.items()), tuple(r_last.items())))
-          r_first.clear(); r_last.clear()
-      for i, x in enumerate(l.body):
-        riscs = list(dict.fromkeys(r for s in _node_stmts(x) for r in stmt_buf_riscs(s, u)))
-        if not riscs: continue
-        if b.l1 and not any(u in s.writes for s in _node_stmts(x)):
-          for r in riscs:
-            r_first.setdefault(r, i); r_last[r] = i
-          continue
-        flush_reads()
-        if len(riscs) == 1: first, last = (riscs[0],), (riscs[0],)
-        elif isinstance(x, (Loop, When)): first, last = chain(x, (*path, x), 1)
-        else: first, last = (riscs[0],), (riscs[-1],)
-        uses.append(Use(tuple((r, i) for r in first), tuple((r, i) for r in last), through=first != last and may_skip(x)))
-      flush_reads()
-      again = node_trips(l) > 1 if l is not scope else prod(node_trips(x) for x in b.path) > b.depth
-      ret.extend(Edge(u.label, p, c, at_p, at_c, path, lag if nxt else 0, not b.l1, b) for p, c, at_p, at_c, nxt in pass_on(uses, again))
-      return (tuple(dict.fromkeys(r for r, _ in uses[0].first)), tuple(dict.fromkeys(r for r, _ in uses[-1].last))) if uses else ((), ())
-    chain(scope, b.path, b.depth)
+    ret += handoffs(b.path, _uses(b), lambda a,c,i,path,lag: Edge(u.label, a.risc, c.risc, a.at, i, path, lag, not b.l1, b), lag=b.depth)
 
   # Overlapping buffers (reused L1 or Dst storage)
   prog = iter_stmts(root.body)
-  seen: list[tuple[PlacedBuf, PlacedBuf]] = []
-  bs = sorted(bufs.values(), key=lambda p: min(i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)))
+  start = {b:i for i,s in reversed(list(enumerate(prog))) for b in stmt_bufs(s)}
+  bs = sorted((p for p in bufs.values() if not p.is_param), key=lambda p: start[p.buf])
   for j, y in enumerate(bs):
     for x in reversed(bs[:j]):
       if not x.overlaps(y): continue
-      transitive = not x.l1 and any(a is x and any(c is z and d is y for c, d in seen) for a, z in seen)
       path = around(root, x.buf, y.buf)
-      if interleaved(root, x.buf, y.buf):
-        if transitive: continue
+      same = x.path == y.path == path and x.depth == y.depth
+      mixed = interleaved(root, x.buf, y.buf)
+      if mixed:
         slots = [min(p.depth, prod(node_trips(l) for l in p.path)) for p in (x, y)]
         check(not x.l1 and (slots == [1, 1] or x.path == y.path and x.depth == y.depth),
               f"{x.buf.label} and {y.buf.label} overlap while interleaved")
-        def turns(l:Loop|When, path:tuple[Loop|When, ...], x:PlacedBuf=x, y:PlacedBuf=y) -> Use:
-          uses: list[Use] = []
-          for i, z in enumerate(l.body):
-            mine = [(p.buf, r) for s in _node_stmts(z) for p in (x, y) for r in stmt_buf_riscs(s, p.buf)]
-            if not mine: continue
-            if len({b for b, _ in mine}) > 1 and isinstance(z, (Loop, When)):
-              inner = turns(z, (*path, z))
-              uses.append(Use(((inner.first[0][0], i),), ((inner.last[0][0], i),), inner.whose, may_skip(z)))
-            else: uses.append(Use(((mine[0][1], i),), ((mine[-1][1], i),), (mine[0][0], mine[-1][0])))
-          lag = x.depth if x.path == y.path == path else 1
-          ret.extend(Edge(f"{x.buf.label} / {y.buf.label}", p, c, at_p, at_c, path, lag if nxt else 0, True)
-                     for p, c, at_p, at_c, nxt in pass_on(uses, prod(node_trips(q) for q in (path if lag > 1 else path[-1:])) > lag))
-          return Use(uses[0].first, uses[-1].last, (uses[0].whose[0], uses[-1].whose[1]))
-        turns(path[-1], path)
-        continue
-      if not transitive: seen.append((x, y))
-      def ends(p:PlacedBuf, last:bool) -> list[tuple[int, int]]:
-        acc = [(i, r, p.buf in s.writes) for i, z in enumerate(path[-1].body) for s in _node_stmts(z) for r in stmt_buf_riscs(s, p.buf)]
-        if last: acc.reverse()
-        written = next((n for n, (_, _, w) in enumerate(acc) if w), len(acc))
-        end_uses = sorted({r for _, r, _ in acc[:written]}) if p.l1 and written else [r for _, r, _ in acc][:1]
-        return [(r, next(i for i, rr, _ in acc if rr == r)) for r in dict.fromkeys(end_uses)]
-      same = x.path == y.path == path and x.depth == y.depth
-      pairs = ((y, x, x.depth if same else 1),) if transitive else ((x, y, 0), (y, x, x.depth if same else 1))
-      for a, z, lag in pairs:
-        if prod(node_trips(l) for l in path) <= lag: continue
-        ret += [Edge(f"{x.buf.label} / {y.buf.label}", p, c, at_p, at_c, path, lag, same and not x.l1)
-                for p, at_p in ends(a, True) for c, at_c in ends(z, False) if p != c]
+      ux, uy = _uses(x), _uses(y)
+      ret += handoffs(path, lambda s: ux(s)+uy(s),
+                      lambda a,c,i,path,lag: Edge(f"{x.buf.label} / {y.buf.label}", a.risc, c.risc, a.at, i, path, lag, not x.l1 and (same or mixed)),
+                      lag=x.depth if same else 1, settled=lambda a,c: a is c)
+
+  # DRAM that a kernel updates in place. Reads and writes use different movers, and one stream may reorder two stores.
+  for u in updated_dram(prog):
+    ret += handoffs((root,), lambda s: [(u, exclusive(u,s))] if any(v.buf is u for v in (*s.read_views, *s.write_views)) else [],
+                    lambda a,c,i,path,lag: Edge(u.label, a.risc, c.risc, a.at, i, path, lag))
   return ret
+
+def updated_dram(prog:list[Stmt]) -> list[Buf]:
+  uses = [(v.buf, s) for s in prog if isinstance(s, Copy) for v in (s.src, s.dst) if v.buf.dram]
+  return [b for b in dict.fromkeys(s.dst.buf for _,s in uses if s.dst.buf.dram) if not b.output]
 
 def implied(e:Edge, o:Edge) -> bool:
   return (o.p, o.c) == (e.p, e.c) and o.path[-1] is e.path[-1] and o.at_p >= e.at_p and (o.lag < e.lag or o.lag == e.lag and o.at_c <= e.at_c)
@@ -147,29 +233,31 @@ def reduce_edges(es):
   return keep
 
 def _resource_edges(root, es, name, users) -> list[Edge]:
-  """Order successive clients at their common scope, including loop backedges."""
+  """Order successive clients of one execution unit or port, including loop backedges."""
   ret: list[Edge] = []
-  def go(l:Loop|When, path:tuple[Loop|When, ...]) -> tuple[int, int]|None:
-    uses: list[Use] = []
-    for i, x in enumerate(l.body):
-      u = go(x, (*path, x)) if isinstance(x, (Loop, When)) else (x.risc, x.risc) if x in users else None
-      if u is not None: uses.append(Use(((u[0], i),), ((u[1], i),), through=u[0] != u[1] and may_skip(x)))
-    for p, c, at_p, at_c, nxt in pass_on(uses, node_trips(l) > 1):
-      e = Edge(name, p, c, at_p, at_c, path, int(nxt), True)
-      if not ordered(e, (*es, *ret)): ret.append(e)
-    return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else None
-  go(root, (root,))
+  for e in handoffs((root,), lambda s: [(name, True)] if s in users else [],
+                    lambda a,c,i,path,lag: Edge(name, a.risc, c.risc, a.at, i, path, lag, True)):
+    if not ordered(e, (*es, *ret)): ret.append(e)
   return ret
 
 def _sfpu_users(root):
   return {s for s in iter_stmts(root.body) if isinstance(s, (Sfpu,SfpMacro))}
+
+def dst_ports(s:Stmt, v, bufs=None) -> int:
+  """What a Dst write occupies. Writers on two threads may overlap only if these are disjoint.
+
+  Bits 0..31 are valid-bit ports. Bit 32 is the data path shared by the FPU and unpacks to Dst: if both write in one
+  cycle, even to different halves, the card ORs their row numbers and their data. The SFPU has a path of its own.
+  """
+  if bufs is None or isinstance(s, ZeroDst): return ALL_PORTS | 1 << 32
+  return write_ports(touched(bufs[v.buf], v, effect(s).rows)) | (not isinstance(s, (Sfpu, SfpMacro))) << 32
 
 def write_port_edges(root:Loop, es:list[Edge], bufs=None) -> list[Edge]:
   port = defaultdict(set)
   for s in iter_stmts(root.body):
     for v in s.write_views:
       if not v.buf.dst: continue
-      mask = ALL_PORTS if bufs is None or isinstance(s,ZeroDst) else write_ports(touched(bufs[v.buf],v,effect(s).rows))
+      mask = dst_ports(s, v, bufs)
       for i in range(mask.bit_length()):
         if mask >> i & 1: port[i].add(s)
   ret = []
@@ -312,10 +400,13 @@ def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, in
   same number of times, even across a skipped branch or a zero-trip loop.
   """
   groups, counters, ranks = defaultdict(list), {}, defaultdict(set)
+  check(set(sem).isdisjoint(ctr) and set(sem) | set(ctr) == set(es) and progress.keys() <= ctr.keys(), "invalid channel assignment")
   for e in es:
+    check(bool(e.path) and 0 <= e.p < 5 and 0 <= e.c < 5, "invalid sync endpoint")
     scope = e.path[-1]
     check(e.path[0] is root and all(b in a.body for a,b in zip(e.path,e.path[1:])), "invalid sync scope")
-    check(e.p != e.c and (e.lag > 0 or e.lag == 0 and e.at_p < e.at_c), f"backward wait without credit: {e.name}")
+    check(type(e.lag) is int and 0 <= e.lag <= 8, "invalid initial credit")
+    check((e.p != e.c or e.p >= BRISC) and (e.lag > 0 or e.at_p < e.at_c), f"backward wait without credit: {e.name}")
     for r,i in ((e.p,e.at_p),(e.c,e.at_c)):
       check(0 <= i < len(scope.body) and any(r in stmt_riscs(s) for s in _node_stmts(scope.body[i])), "missing sync endpoint")
     check((e in sem) == e.sem and (e in ctr) != e.sem, "unassigned or multiply assigned edge")
@@ -324,12 +415,15 @@ def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, in
       groups[sem[e],e.p,e.c,e.path,e.lag].append(e)
     else:
       step, rank = progress.get(e,(1,1))
+      check(KERNEL_CTRL <= ctr[e] < KERNEL_CTRL + CTRL_MAX and ctr[e] % 16 == 0, "invalid counter address")
+      check(not e.lag or e not in progress, "a credit cannot share a ranked progress counter")
       check(1 <= rank <= step and step*prod(node_trips(x) for x in e.path) < 2**31, "L1 counter overflow")
       key = (e.p, e.path, step)
       check(counters.setdefault(ctr[e], key) == key, "aliased progress counters")
       ranks[ctr[e]].add((e.at_p,rank))
   for addr, events in ranks.items():
-    check([r for _,r in sorted(events)] == list(range(1,counters[addr][2]+1)), "nonmonotonic producer ranks")
+    check(len(dict(events)) == len(events) == counters[addr][2] and
+          all(rank == i for i,(_,rank) in enumerate(sorted(events),1)), "nonmonotonic producer ranks")
   limits = semaphore_limits(es)
   slots = [[] for _ in range(8)]
   for (i,*_),g in groups.items():
@@ -346,9 +440,3 @@ def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, in
     check(all(is_core_only(cond) for cond in inits.values()), "dynamic semaphore initializer")
     return {k:core_mask_upper(cond, cores) for k,cond in inits.items()}
   check(masks(sem_init) == masks(_initializers(slots)), "invalid initial semaphore credits")
-
-def verify_sfpu_overlap(root:Loop, es:list[Edge], name:str=""):
-  """Every handoff, including the backedge, must survive edge coalescing."""
-  if missing := _resource_edges(root, es, "shared SFPU", _sfpu_users(root)):
-    e = missing[0]
-    raise CompileError(f"TT SFPU ({name}): unordered {RISC_NAMES[e.p]} -> {RISC_NAMES[e.c]} (lag={e.lag})")

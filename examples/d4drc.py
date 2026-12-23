@@ -1,7 +1,7 @@
 """FT1 (D4DRC) Sokoban actor-critic in tinybh.kernel, 100% weight- & state-resident in Blackhole distributed L1 SRA
 
 Why distributed L1 SRAM?
-  D4DRC has 527,329 compact D4-equivariant parameters, which expand to ~8.25 MiB of dense BF16
+  D4DRC has 527,329 compact D4-equivariant parameters, which expand to ~8.25 MiB of dense bf16
   Conv2d/Linear weights (~1.94 MiB per ConvLSTM cell alone — larger than one Tensix core's 1.38 MiB
   usable L1 SRAM, yet tiny compared to Blackhole's ~190 MiB aggregate L1 across 138 workers).
 
@@ -36,9 +36,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tinybh import (A, B, D, BF16, F32, I32, Broadcast, CommandGraph, CompiledGraph, Gather, Send, Tensor, coord,
-                    copy, core, dtypes, empty, exp2_fast, kernel, l1, loop, mm, on, pack, recip, rect, rsqrt, sigmoid,
-                    silu, tanh)
+from tinybh import (Broadcast, CommandGraph, CompiledGraph, Gather, Row, SRAM, Send, Spec, Tensor, Tile, bf16, coord,
+                    copy, core, dtypes, exp2_fast, f32, full, kernel, load, loop, maximum, minimum, mm, on, pack, rect,
+                    reg, rsqrt, sigmoid, silu, sram, tanh, where)
 from tinybh.hw.program import DATA_BASE, L1_END
 
 def to_bf16(a:np.ndarray) -> np.ndarray:
@@ -292,7 +292,13 @@ def schedule(iteration):
 # Blackhole DSL Helpers & Kernels (12x10 = 120 cores, 100% L1-resident model)
 # =============================================================================
 
-FACE = (1, 16, 16)
+FACE = Tile[f32, 1]
+Planes = Tile[bf16, NR, "H", "W"]
+Board = SRAM[Tile[bf16, "H", "W"]]
+State = SRAM[Tile[bf16, 4, "H", "W"]]
+Context = SRAM[Tile[bf16, 1]]
+Gates = SRAM[Tile[bf16, "H", "W", 2]]
+BoardMask = Tile[bf16, NR, 1]
 
 def row_group(): return rect(0, core.y, NC_X, 1, core.y, core.y)
 
@@ -302,217 +308,215 @@ def rotate():
 def chunks(width):
   for x in range(0, width, 4): yield x, min(x + 4, width)
 
-def bias(v):
-  return D(B(D(v)), FACE, bcast=Broadcast.ROW)
-
 def padded(H, W, count=1):
-  buf = l1((count, H + 2, W, 16, 16), BF16)
-  z = empty((W, 16, 16), BF16)
+  buf = sram(Tile[bf16, count, H + 2, W])
+  z = full(Tile[bf16, W], 0.)
   for i in range(count):
-    pack(z, buf[i,0])
-    pack(z, buf[i,H+1])
+    buf[i,0] = z
+    buf[i,H+1] = z
   return buf[0] if count == 1 else buf
 
 def convolve(planes, H, W, phases):
   """Vertical halo rows are zero. Crop the left and right stencil to valid columns."""
-  channels = planes[0][1].shape[2]
+  channels = planes[0][1].tiles[2]
   for y in loop(H):
     for lo, hi in chunks(W):
-      acc = empty((hi-lo, channels, 16, 16))
+      acc = full(Tile[f32, hi-lo, channels], 0.)
       for ky in loop(3):
         for src, weights in planes:
           for offset in (-1, 0, 1):
             left, right = max(lo, -offset), min(hi, W-offset)
             if left < right:
-              a = A(weights[ky, offset+1])
-              b = B(src[y+ky, left+offset:right+offset])
-              acc = mm(acc[left-lo:right-lo], a, b, p=phases)
+              x = src[y+ky, left+offset:right+offset]
+              acc[left-lo:right-lo] += mm(x, weights[ky, offset+1], phases=phases)
       yield y, slice(lo, hi), acc
 
 @kernel(cores=NC)
-def load_weights_l1(*weights):
+def load_weights_l1(*weights:Spec):
   """Column-multicast the sharded weights and replicate the shared head parameters."""
   col = rect(core.x, 0, 1, NR, core.x, (core.x + 1) % NR, 1)
   half = len(weights) // 2
   for src, dst in zip(weights[:half], weights[half:]):
-    copy(src if src.shape == dst.shape else src[core.x], dst, col)
+    copy(src if src.shape == dst.shape else src[core.x], dst, route=col)
 
 @kernel(cores=NC)
-def reset_state(state, keep_d):
-  keep = D(A(copy(keep_d[core.y], route=row_group())), dtype=F32)
-  st = state.reshape(-1, 4, 16, 16)
-  for i in loop(st.shape[0]):
-    x = D(A(st[i]), dtype=F32)
-    pack(D(x * keep), st[i])
+def reset_state(state:State, keep_d:BoardMask):
+  keep = reg(load(keep_d[core.y], route=row_group()), dtype=f32)
+  st = state.reshape(Tile[bf16, -1, 4])
+  for i in loop(st.tiles[0]): st[i] = st[i] * keep
 
 @kernel(cores=NC)
-def encode_l1(planes_d, w1, b1, w2, b2, board, acc_l1, *, H, W, phases):
+def encode_l1(planes_d:Planes, w1:SRAM[Tile[bf16,3,3,1]], b1:SRAM[Row[f32,1]],
+              w2:SRAM[Tile[bf16,3,3,6]], b2:SRAM[Row[f32,1]], board:Board, scratch:Gates, *, phases):
   """Two D4 convolutions on odd columns. Pass the hidden planes around a six-core ring."""
+  H, W = board.tiles
   pl = padded(H, W)
-  copy(planes_d[core.y], pl[1:H+1], row_group())
-  with on((core.x & 1).eq(1)):
+  copy(planes_d[core.y], pl[1:H+1], route=row_group())
+  with on((core.x & 1) == 1):
     planes = padded(H, W, 2)
-    acc = acc_l1.reshape(2, H, W, 16, 16)[0]
-    first = bias(b1)
+    acc = scratch.reshape(Tile[bf16, 2, H, W])[0]
+    first = reg(b1, bcast=Broadcast.ROW)
     for y, cols, d in convolve(((pl, w1),), H, W, phases):
-      x = d.reshape(-1, 16, 16)
-      pack(D(silu(x + first)), planes[0, y+1, cols])
+      planes[0, y+1, cols] = silu(d + first)
     for step in loop(6):
       cur, nxt = planes[step % 2], planes[(step+1) % 2]
       k = (core.x // 2 + step) % 6
       for y, cols, d in convolve(((cur, w2[:, :, k:k+1]),), H, W, phases):
-        pack(d.reshape(-1, 16, 16), acc[y, cols], add=step > 0)
-      copy(cur[1:H+1], nxt[1:H+1], rotate())
-    second = bias(b2)
+        pack(d, acc[y, cols], add=step > 0)
+      copy(cur[1:H+1], nxt[1:H+1], route=rotate())
+    second = reg(b2, bcast=Broadcast.ROW)
     for r in loop(H):
       for lo, hi in chunks(W):
-        x = D(A(acc[r, lo:hi]), dtype=F32)
-        pack(D(silu(x + second)), board[r, lo:hi])
+        board[r, lo:hi] = silu(acc[r, lo:hi] + second)
 
 def pool(state, H, W, planes=None):
   """Spatial max and mean, and optionally the features at the player's cell."""
-  top = D(A(state[0, :1]), dtype=F32)
-  total = D(0., FACE)
-  if planes is not None: player = D(0., FACE)
+  top = reg(state[0, :1], dtype=f32)
+  total = full(FACE, 0.)
+  if planes is not None: player = full(FACE, 0.)
   for r in loop(H):
     for c in loop(W):
-      t = D(A(state[r, c:c+1]), dtype=F32)
+      t = reg(state[r, c:c+1], dtype=f32)
       if planes is not None:
-        mask = D(B(D(A(planes[r, c:c+1]), dtype=F32)), bcast=Broadcast.COLUMN)
-        player = D(player + t * mask, to=player)
-      top = D(top.maximum(t), to=top)
-      total = D(total + t, to=total)
-  mean = D(total / (H * W))
+        mask = reg(reg(planes[r, c:c+1], dtype=f32), bcast=Broadcast.COLUMN)
+        player += t * mask
+      top[...] = maximum(top, t)
+      total += t
+  mean = reg(total / (H * W))
   return (top, mean) if planes is None else (player, top, mean)
 
 @kernel(cores=NC)
-def convlstm_inject_l1(w_inj, b_inj, state, ctx, j, *, H, W, phases):
+def convlstm_inject_l1(w_inj:SRAM[Tile[bf16,4,12]], b_inj:SRAM[Row[f32,4]], state:State, ctx:Context, j:int, *, phases):
+  _, H, W = state.tiles
   j = j % 4
-  with on((core.x & 1).eq(1)):
-    a, b = l1((2, 16, 16), BF16), l1((2, 16, 16), BF16)
-    features = l1((12, 16, 16), BF16)
+  with on((core.x & 1) == 1):
+    a, b = sram(Tile[bf16, 2]), sram(Tile[bf16, 2])
+    features = sram(Tile[bf16, 12])
     top, mean = pool(state[j], H, W)
-    pack(top, a[:1])
-    pack(mean, a[1:])
+    a[:1] = top
+    a[1:] = mean
     for half in loop(3):
       for p, (cur, nxt) in enumerate(((a, b), (b, a))):
         k = (core.x // 2 + half * 2 + p) % 6
-        pack(D(cur[:1]), features[k:k+1])
-        pack(D(cur[1:]), features[6+k:7+k])
-        copy(cur, nxt, rotate())
-    acc = empty(FACE)
-    for i in loop(12): acc = mm(acc, A(w_inj[j, i]), B(features[i]), p=phases)
-    pack(D(acc + bias(b_inj[j:j+1])), ctx)
+        features[k] = cur[0]
+        features[6+k] = cur[1]
+        copy(cur, nxt, route=rotate())
+    acc = full(FACE, 0.)
+    for i in loop(12): acc += mm(features[i], w_inj[j, i], phases=phases)
+    ctx[...] = acc + b_inj[j]
 
 @kernel(cores=NC)
-def convlstm_gates_l1(w, board, state, ctx, acc, j, *, H, W, phases):
+def convlstm_gates_l1(w:SRAM[Tile[bf16,4,3,3,18,2]], board:Board, state:State, ctx:Context, acc:Gates, j:int, *, phases):
   """Convolve board, lower layer and recurrent state in pairs of channel tiles."""
   j = j % 4
+  H, W = board.tiles
   a, b = padded(H, W), padded(H, W)
-  odd = (core.x & 1).eq(1)
-  left = Send(odd.where(coord(core.x-1, core.y), 0), (~odd).where(coord(core.x+1, core.y), 0))
+  odd = (core.x & 1) == 1
+  left = Send(where(odd, coord(core.x-1, core.y), 0), where(~odd, coord(core.x+1, core.y), 0))
   for g in loop(3):
     with on(odd):
       for i, src in enumerate((board, state[(j+3)%4], state[j])):
-        for _ in loop(g.eq(i)):
-          if i == 2: v = D(A(ctx), dtype=F32)
+        for _ in loop(g == i):
+          if i == 2: v = reg(ctx, dtype=f32)
           for y in loop(H):
             for lo, hi in chunks(W):
               x = src[y, lo:hi]
-              pack(D(D(A(x), dtype=F32) + v) if i == 2 else D(x), a[y+1, lo:hi])
-    copy(a[1:H+1], a[1:H+1], left)
+              a[y+1, lo:hi] = x + v if i == 2 else x
+    copy(a[1:H+1], a[1:H+1], route=left)
     for half in loop(3):
-      copy(a[1:H+1], b[1:H+1], rotate())
+      copy(a[1:H+1], b[1:H+1], route=rotate())
       def weights(p): return w[j, :, :, g * 6 + (core.x // 2 + half * 2 + p) % 6]
       for y, cols, d in convolve(((a, weights(0)), (b, weights(1))), H, W, phases):
         pack(d, acc[y, cols], add=(g > 0) | (half > 0))
-      copy(b[1:H+1], a[1:H+1], rotate())
+      copy(b[1:H+1], a[1:H+1], route=rotate())
 
 def board_slices(hw):
   for i in loop(hw // 4): yield slice(i * 4, i * 4 + 4)
   if hw % 4: yield slice(hw - hw % 4, hw)
 
 @kernel(cores=NC)
-def convlstm_lstm_l1(biases, acc, state, mask_d, j, *, H, W, masked, fast_sfpu):
+def convlstm_lstm_l1(biases:SRAM[Row[f32,4,2]], acc:Gates, state:State, mask_d:BoardMask, j:int, *, masked, fast_sfpu):
   """Even columns update c from the four gates. Odd columns receive and update h."""
   def gate(x):
     if not fast_sfpu: return sigmoid(x)
     # The LUT error near zero compounds over 32 recurrent steps.
-    return recip(1. + exp2_fast((-math.log2(math.e) * x).maximum(-32.).minimum(32.)))
+    return 1 / (1. + exp2_fast(minimum(maximum(-math.log2(math.e) * x, -32.), 32.)))
   def update(x, old):
     if not masked: return x
-    mask = D(A(updates), dtype=F32)
-    return D(mask * x + (1. - mask) * old)
+    mask = reg(updates, dtype=f32)
+    return mask * x + (1. - mask) * old
 
-  j, hw = j % 4, H * W
-  acc, st = acc.reshape(hw, 2, 16, 16), state.reshape(4, hw, 16, 16)[j]
-  if masked: updates = copy(mask_d[core.y], route=row_group())
-  even = (core.x & 1).eq(0)
-  left = (~even).where(coord(core.x-1, core.y), 0)
-  right = even.where(coord(core.x+1, core.y), 0)
-  si, sf, so, tg, h_send, h_recv = (l1((hw, 16, 16), BF16) for _ in range(6))
-  b0, b1 = bias(biases[j, :1]), bias(biases[j, 1:])
+  j, hw = j % 4, math.prod(state.tiles[1:])
+  acc, st = acc.reshape(Tile[bf16, hw, 2]), state.reshape(Tile[bf16, 4, hw])[j]
+  if masked: updates = load(mask_d[core.y], route=row_group())
+  even = (core.x & 1) == 0
+  left = where(~even, coord(core.x-1, core.y), 0)
+  right = where(even, coord(core.x+1, core.y), 0)
+  si, sf, so, tg, h_send, h_recv = (sram(Tile[bf16, hw]) for _ in range(6))
+  b0, b1 = (reg(biases[j,i], bcast=Broadcast.ROW) for i in range(2))
   for p in loop(hw):
-    x, y = D(A(acc[p, :1]), dtype=F32), D(A(acc[p, 1:]), dtype=F32)
-    u = D(gate(x + b0))
-    v = D(gate((y + b1) * even.where(1., 2.)))
-    pack(u, si[p:p+1])
-    pack(D(even.where(v, v * 2. - 1.)), sf[p:p+1])
-  copy(si, so, Send(left, right))
-  copy(sf, tg, Send(left, right))
+    u = reg(gate(acc[p, 0] + b0))
+    v = reg(gate((acc[p, 1] + b1) * where(even, 1., 2.)))
+    si[p] = u
+    sf[p] = where(even, v, v * 2. - 1.)
+  copy(si, so, route=Send(left, right))
+  copy(sf, tg, route=Send(left, right))
   with on(even):
     for sl in board_slices(hw):
-      i, f, o, g, old = (D(A(x[sl]), dtype=F32) for x in (si, sf, so, tg, st))
-      c = D(f * old + i * g)
-      h = D(o * (2. * gate(2. * c) - 1. if fast_sfpu else tanh(c)))
-      pack(update(c, old), st[sl])
-      pack(h, h_send[sl])
-  copy(h_send, h_recv, Send(right, left))
+      i, f, o, g, old = (reg(x[sl], dtype=f32) for x in (si, sf, so, tg, st))
+      c = reg(f * old + i * g)
+      h = reg(o * (2. * gate(2. * c) - 1. if fast_sfpu else tanh(c)))
+      st[sl] = update(c, old)
+      h_send[sl] = h
+  copy(h_send, h_recv, route=Send(right, left))
   with on(~even):
     for sl in board_slices(hw):
-      h = D(A(h_recv[sl]), dtype=F32)
-      if masked: h = update(h, D(A(st[sl]), dtype=F32))
-      pack(h, st[sl])
+      h = reg(h_recv[sl], dtype=f32)
+      st[sl] = update(h, st[sl])
 
 @kernel(cores=NC)
-def head_l1(planes_d, gamma, beta, w_head, b_head, w_pv, b_pv, state, out, *, H, W, phases):
+def head_l1(planes_d:Planes, gamma:SRAM[Row[f32,18]], beta:SRAM[Row[f32,18]], w_head:SRAM[Tile[bf16,18,2]],
+            b_head:SRAM[Row[f32,2]], w_pv:SRAM[Tile[bf16,16]], b_pv:SRAM[Row[f32,1]], state:State,
+            out:Tile[f32,NR,1], *, phases):
   """Concatenate player, max and mean features, normalize, then project policy and value."""
-  planes = copy(planes_d[core.y], route=row_group())
-  leader, odd = coord(0, core.y), (core.x & 1).eq(1)
-  features = l1((3, 6, 16, 16))
+  _, H, W = state.tiles
+  planes = load(planes_d[core.y], route=row_group())
+  leader, odd = coord(0, core.y), (core.x & 1) == 1
+  features = sram(Tile[f32, 3, 6])
   with on(odd):
     player, top, mean = (pack(v) for v in pool(state[3], H, W, planes))
   for i, src in enumerate((player, top, mean)):
-    copy(src, features[i, core.x // 2], Gather(leader, where=odd))
-  copy(features, features, rect(0, core.y, NC_X, 1, 0, core.y, 1))
-  x = features.reshape(18, 16, 16)
-  total = D(0., FACE)
-  for i in loop(18): total = D(total + D(x[i:i+1]), to=total)
-  mean = D(total.sum(2) / 288)
-  var = D(0., FACE)
+    copy(src, features[i, core.x // 2], route=Gather(leader), where=odd)
+  copy(features, features, route=rect(0, core.y, NC_X, 1, 0, core.y, 1))
+  x = features.reshape(Tile[f32, 18])
+  total = full(FACE, 0.)
+  for i in loop(18): total += x[i]
+  mean = reg(total.sum(-1) / 288)
+  var = full(FACE, 0.)
   for i in loop(18):
-    delta = D(D(x[i:i+1]) - mean)
-    var = D(var + delta * delta, to=var)
-  inv = D(rsqrt(var.sum(2) / 288 + 1e-5))
-  normed = l1((18, 16, 16), BF16)
+    delta = reg(x[i] - mean)
+    var += delta * delta
+  inv = reg(rsqrt(var.sum(-1) / 288 + 1e-5))
+  normed = sram(Tile[bf16, 18])
   for i in loop(18):
-    xhat = (D(x[i:i+1]) - mean) * inv
-    pack(D(xhat * bias(gamma[i:i+1]) + bias(beta[i:i+1])), normed[i:i+1])
+    xhat = (x[i] - mean) * inv
+    normed[i] = xhat * gamma[i] + beta[i]
 
-  z = l1((2, 16, 16), BF16)
+  z = sram(Tile[bf16, 2])
   with on(core.x < 8):
-    acc = empty((2, 16, 16))
-    for i in loop(18): acc = mm(acc, A(w_head[i]), B(normed[i]), p=phases)
-    for i in range(2): pack(D(silu(acc[i:i+1] + bias(b_head[i:i+1]))), z[i:i+1])
-  hidden = l1((8, 2, 16, 16), BF16)
-  copy(z, hidden[core.x], Gather(leader, where=core.x < 8))
-  with on(core.x.eq(0)):
-    acc = empty(FACE)
-    for i in loop(16): acc = mm(acc, A(w_pv[i]), B(hidden.reshape(16, 16, 16)[i]), p=phases)
-    copy(pack(D(acc + bias(b_pv))), out[core.y])
+    acc = full(Tile[f32, 2], 0.)
+    for i in loop(18): acc += mm(normed[i], w_head[i], phases=phases)
+    for i in range(2): z[i] = silu(acc[i] + b_head[i])
+  hidden = sram(Tile[bf16, 8, 2])
+  copy(z, hidden[core.x], route=Gather(leader), where=core.x < 8)
+  with on(core.x == 0):
+    acc = full(FACE, 0.)
+    for i in loop(16): acc += mm(hidden.reshape(Tile[bf16, 16])[i], w_pv[i], phases=phases)
+    out[core.y] = acc + b_pv
+
 
 def tt_buf(a:np.ndarray, dtype=None) -> Tensor:
-  return Tensor.from_numpy(to_bf16(a) if dtype == BF16 else a, dtype=dtype)
+  return Tensor.from_numpy(to_bf16(a) if dtype == bf16 else a, dtype=dtype)
 
 def pack_obs_planes(obs_u8:np.ndarray) -> np.ndarray:
   """Convert [B, H, W] uint8 boards (B <= 160) -> [NR, H, W, 16, 16] float32 with col 0=player, 1=wall, 2=goal, 3=box."""
@@ -628,10 +632,10 @@ def shard_weights_from_pytorch(pt_model:D4DRC) -> dict[str, np.ndarray]:
 
 
 @kernel(cores=NC)
-def clear_state(state):
-  z = empty((4, 16, 16), BF16)
-  out = state.reshape(-1, 4, 16, 16)
-  for i in loop(out.shape[0]): pack(z, out[i])
+def clear_state(state:State):
+  z = full(Tile[bf16, 4], 0.)
+  out = state.reshape(Tile[bf16, -1, 4])
+  for i in loop(out.tiles[0]): out[i] = z
 
 class D4DRCBlackhole:
   """100% L1-SRAM-resident D4DRC on Blackhole (120 cores, 160 boards in parallel)."""
@@ -650,30 +654,30 @@ class D4DRCBlackhole:
       return tt_buf(arr, dtype)
 
     # Allocate persistent per-core L1 tensors (with exact tiled shapes — zero tiles() in kernels!)
-    self.w_enc1_l1  = _l1((3, 3, 1, 16, 16), BF16, "w_enc1_l1")
-    self.b_enc1_l1  = _l1((1, 1, 16), F32, "b_enc1_l1")
-    self.w_enc2_l1  = _l1((3, 3, 6, 16, 16), BF16, "w_enc2_l1")
-    self.b_enc2_l1  = _l1((1, 1, 16), F32, "b_enc2_l1")
-    self.w_inj_l1   = _l1((4, 12, 16, 16), BF16, "w_inj_l1")
-    self.b_inj_l1   = _l1((4, 1, 16), F32, "b_inj_l1")
-    self.w_gates_l1 = _l1((4, 3, 3, 18, 2, 16, 16), BF16, "w_gates_l1")
-    self.b_gates_l1 = _l1((4, 2, 1, 16), F32, "b_gates_l1")
-    self.hn_w_l1    = _l1((18, 1, 16), F32, "hn_w_l1")
-    self.hn_b_l1    = _l1((18, 1, 16), F32, "hn_b_l1")
-    self.w_head_l1  = _l1((18, 2, 16, 16), BF16, "w_head_l1")
-    self.b_head_l1  = _l1((2, 1, 16), F32, "b_head_l1")
-    self.w_pv_l1    = _l1((16, 16, 16), BF16, "w_pv_l1")
-    self.b_pv_l1    = _l1((1, 1, 16), F32, "b_pv_l1")
+    self.w_enc1_l1  = _l1((3, 3, 1, 16, 16), bf16, "w_enc1_l1")
+    self.b_enc1_l1  = _l1((1, 1, 16), f32, "b_enc1_l1")
+    self.w_enc2_l1  = _l1((3, 3, 6, 16, 16), bf16, "w_enc2_l1")
+    self.b_enc2_l1  = _l1((1, 1, 16), f32, "b_enc2_l1")
+    self.w_inj_l1   = _l1((4, 12, 16, 16), bf16, "w_inj_l1")
+    self.b_inj_l1   = _l1((4, 1, 16), f32, "b_inj_l1")
+    self.w_gates_l1 = _l1((4, 3, 3, 18, 2, 16, 16), bf16, "w_gates_l1")
+    self.b_gates_l1 = _l1((4, 2, 1, 16), f32, "b_gates_l1")
+    self.hn_w_l1    = _l1((18, 1, 16), f32, "hn_w_l1")
+    self.hn_b_l1    = _l1((18, 1, 16), f32, "hn_b_l1")
+    self.w_head_l1  = _l1((18, 2, 16, 16), bf16, "w_head_l1")
+    self.b_head_l1  = _l1((2, 1, 16), f32, "b_head_l1")
+    self.w_pv_l1    = _l1((16, 16, 16), bf16, "w_pv_l1")
+    self.b_pv_l1    = _l1((1, 1, 16), f32, "b_pv_l1")
 
-    self.board_l1 = _l1((H, W, 16, 16), BF16, "board_l1")
-    self.state_l1 = _l1((4, H, W, 16, 16), BF16, "state_l1")
-    self.ctx_l1   = _l1((1, 16, 16), BF16, "ctx_l1")
-    self.acc_l1   = _l1((H, W, 2, 16, 16), BF16, "acc_l1")
+    self.board_l1 = _l1((H, W, 16, 16), bf16, "board_l1")
+    self.state_l1 = _l1((4, H, W, 16, 16), bf16, "state_l1")
+    self.ctx_l1   = _l1((1, 16, 16), bf16, "ctx_l1")
+    self.acc_l1   = _l1((H, W, 2, 16, 16), bf16, "acc_l1")
 
-    self.planes_d = _dr((NR, H, W, B_ROW, 16), BF16, "planes_d")
-    self.keep_d   = _dr((NR, 1, B_ROW, 16), BF16, "keep_d", ones=True)
-    self.mask_d   = _dr((NR, 1, B_ROW, 16), BF16, "mask_d")
-    self.out_d    = _dr((NR, 1, B_ROW, 16), F32, "out_d")
+    self.planes_d = _dr((NR, H, W, B_ROW, 16), bf16, "planes_d")
+    self.keep_d   = _dr((NR, 1, B_ROW, 16), bf16, "keep_d", ones=True)
+    self.mask_d   = _dr((NR, 1, B_ROW, 16), bf16, "mask_d")
+    self.out_d    = _dr((NR, 1, B_ROW, 16), f32, "out_d")
 
     self._graphs: dict[tuple[int, bool, int], CompiledGraph] = {}
     if not offline:
@@ -711,13 +715,13 @@ class D4DRCBlackhole:
   def sync_weights(self, pt_model:D4DRC):
     sh = shard_weights_from_pytorch(pt_model)
     w_dram = [
-      tt_buf(sh["w_enc1"], BF16), tt_buf(sh["b_enc1"].reshape(NC_X, 1, 1, 16), F32),
-      tt_buf(sh["w_enc2"], BF16), tt_buf(sh["b_enc2"].reshape(NC_X, 1, 1, 16), F32),
-      tt_buf(sh["w_inj"], BF16),  tt_buf(sh["b_inj"].reshape(NC_X, 4, 1, 16), F32),
-      tt_buf(sh["w_gates"], BF16), tt_buf(sh["b_gates"].reshape(NC_X, 4, 2, 1, 16), F32),
-      tt_buf(sh["hn_w"].reshape(18, 1, 16), F32), tt_buf(sh["hn_b"].reshape(18, 1, 16), F32),
-      tt_buf(sh["w_head"], BF16), tt_buf(sh["b_head"].reshape(NC_X, 2, 1, 16), F32),
-      tt_buf(sh["w_pv"], BF16),   tt_buf(sh["b_pv"].reshape(1, 1, 16), F32),
+      tt_buf(sh["w_enc1"], bf16), tt_buf(sh["b_enc1"].reshape(NC_X, 1, 1, 16), f32),
+      tt_buf(sh["w_enc2"], bf16), tt_buf(sh["b_enc2"].reshape(NC_X, 1, 1, 16), f32),
+      tt_buf(sh["w_inj"], bf16),  tt_buf(sh["b_inj"].reshape(NC_X, 4, 1, 16), f32),
+      tt_buf(sh["w_gates"], bf16), tt_buf(sh["b_gates"].reshape(NC_X, 4, 2, 1, 16), f32),
+      tt_buf(sh["hn_w"].reshape(18, 1, 16), f32), tt_buf(sh["hn_b"].reshape(18, 1, 16), f32),
+      tt_buf(sh["w_head"], bf16), tt_buf(sh["b_head"].reshape(NC_X, 2, 1, 16), f32),
+      tt_buf(sh["w_pv"], bf16),   tt_buf(sh["b_pv"].reshape(1, 1, 16), f32),
     ]
     load_weights_l1(
       *w_dram,
@@ -1011,7 +1015,7 @@ def main():
   ap.add_argument("--demo", action="store_true", help="run 160-env Sokoban rollout demo on Blackhole")
   ap.add_argument("--checkpoint", type=Path, default=None, help="optional FT1 model.pt")
   ap.add_argument("--iteration", type=int, default=1300)
-  ap.add_argument("--phases", type=int, default=2, help="FPU math fidelity phases (2=HiFi2 BF16-exact, 3=HiFi3, 4=HiFi4)")
+  ap.add_argument("--phases", type=int, default=2, help="FPU math fidelity phases (2=HiFi2 bf16-exact, 3=HiFi3, 4=HiFi4)")
   ap.add_argument("--fast-sfpu", action="store_true", help="use cubic exp2 for recurrent sigmoid/tanh")
   ap.add_argument("--reps", type=int, default=20, help="benchmark timed iterations")
   args = ap.parse_args()

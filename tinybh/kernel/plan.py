@@ -1,19 +1,20 @@
 """Placement, synchronization and firmware control storage shared by the five RISCs."""
 from __future__ import annotations
-from collections import Counter
+from collections import Counter as Counts
 from dataclasses import replace
 from typing import Any, cast
-from tinybh.dtype import AddrSpace
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL, L1_END
 from tinybh.kernel.ir import (Atomic, Barrier, BRISC, Copy, Gather, Group, Kernel, LINK, Loop, MATH, NCRISC, PACK,
-                              Pack, Send, SfpMacro, Sfpu, Stmt, UNPACK, Unpack, When)
+                              Pack, Send, SfpMacro, Sfpu, Stmt, UNPACK, Unpack, When, bind_ssa, resolve_lowering)
 from tinybh.kernel.lregs import lregs_of
-from tinybh.kernel.place import (CompileError, PlacedBuf, around, check, check_dst, collect_bufs, node_trips, normalize_core_whens,
+from tinybh.kernel.place import (CompileError, PlacedBuf, around, check, check_dst, collect_bufs, lower_fills, node_trips, normalize_core_whens,
                                  place_dst, place_l1, reuse_dst, seed_dst_validity)
-from tinybh.kernel.stream import STREAM_BYTES, STREAM_MAX_DIMS, Stream, loop_streams
+from tinybh.kernel.order import verify_order
+from tinybh.kernel.protocol import SendPlan, lower_schedule, verify_lowering
+from tinybh.kernel.stream import STREAM_BYTES, STREAM_MAX_DIMS, Share
 from tinybh.kernel.sym import Const, Sym, Var, sym
-from tinybh.kernel.sync import (Edge, color_semaphores, compute_edges, reduce_edges, stmt_riscs, verify_sfpu_overlap, verify_sync,
+from tinybh.kernel.sync import (Counter, Edge, color_semaphores, compute_edges, reduce_edges, stmt_riscs, verify_sync,
                                 write_port_edges)
 from tinybh.kernel.view import Buf, View
 
@@ -41,12 +42,17 @@ class KernelPlan:
     self.root = Loop(Var("__kernel__", 0, 0, "loop"), 1, reuse_dst(nodes))
 
     # ZEROACC invalidates rows. Only materialized rows can feed the SFPU.
+    lower_fills(self.root)
     self.seeded = seed_dst_validity(self.root)
+    self.resolved = resolve_lowering(self.name, self.root.body)
+    # Aliasing and synthesized writes change the SSA graph. Project this
+    # graph onto the five programs so every step retains its exact values.
+    self.bindings = bind_ssa(self.root.body, retain_regions=True)
     self.bufs = collect_bufs(self.root, self.cores)
     place_dst(self.root, self.bufs)
     if bad_zeros := check_dst(self.root, self.bufs):
       z = next(iter(bad_zeros))
-      raise CompileError(f"TT: empty({z.dst.render()}) is ZEROACC. Materialize it with D(0.0, ...) before SFPU use")
+      raise CompileError(f"TT: SFPU reads unmaterialized ZEROACC rows in {z.dst.render()}")
     self.l1_limit = l1_limit
     self._index_schedule()
     self._place(l1_limit)
@@ -62,7 +68,9 @@ class KernelPlan:
           if any(v.kind == "loop" for v in expr.vars()):
             visits = prod(node_trips(p) for p in path)
             check(visits * node_trips(x) < 2**31, "loop progress counter overflow")
-            self.count_bounds[x] = max(0, visits-1) * node_trips(x)
+            # Remote completion and credit retirement also read this word
+            # *after* its final increment, including on zero-trip exits.
+            self.count_bounds[x] = visits * node_trips(x)
           walk(x, (*path, x))
         else:
           self.path[x] = path
@@ -94,14 +102,15 @@ class KernelPlan:
     self.l1_end = place_l1(self.root, self.bufs, l1_limit=l1_limit, cores=self.cores)
     for pb in self.bufs.values():
       if pb.l1 and not pb.is_param and pb.depth == 1 and pb.buf.depth is not None and (trips := prod(node_trips(l) for l in pb.path)) > 1:
-        self._warn(f"{pb.buf.label} has d=1 inside {trips}-trip loop (serializes DMA and Tensix). Omit d or use d=2..8")
+        self._warn(f"{pb.buf.label} has stages=1 inside {trips}-trip loop (serializes DMA and Tensix). Omit stages or use stages=2..8")
 
     at = self._sync()
     at = self._collectives(at)
-    at = self._streams(at)
-    self._exchange(at)
     verify_sync(self.root, self.es, self.sem, self.ctr, self.progress, self.sem_init, self.name, self.cores)
-    verify_sfpu_overlap(self.root, self.es, self.name)
+    self.schedules = lower_schedule(self)
+    verify_lowering(self, self.schedules)
+    verify_order(self.root, self.bufs, self.es, self.name)
+    self._exchange(self._streams(at))
 
   def _sync(self):
     # Sync edges & semaphore allocation
@@ -135,67 +144,62 @@ class KernelPlan:
     return at
 
   def _collectives(self, at):
-    self.credits: dict[Stmt, int] = {}
-    self.prior = {}
-    self.ready: dict[Copy, int] = {}
-    self.posts_itself: set[Stmt] = set()
+    self.shares: dict[Copy, Share] = {}
+    self.sends: dict[Copy, SendPlan] = {}
     self.sent: dict[Stmt, int] = {}
-    self.sync_send: set[Stmt] = set()
-    self.round_credits: set[Stmt] = set()
-    writers = Counter(b for s in self.path for b in s.writes)
-    def publishes(s, b):
-      return self.path[s] == b.path and writers[b.buf] == 1 and any(
-        e.ring is b and e.p == s.risc and e.path[-1].body[e.at_p] is s for e in self.ctr)
+    self.publish: dict[Copy, int] = {}
+    writers = Counts(b for s in self.path for b in s.writes)
+    for e,addr in self.ctr.items():
+      s = e.path[-1].body[e.at_p]
+      if isinstance(s,Copy) and e.ring is self.bufs[s.local.buf if s.dma else s.dst.buf] and e not in self.progress:
+        if s.route is None or self.path[s] == e.ring.path and writers[s.dst.buf] == 1:
+          self.publish[s] = addr
 
     for s, path in self.path.items():
-      if isinstance(s, Copy) and isinstance(s.route, Group) and s.src.space is AddrSpace.GLOBAL:
+      if not isinstance(s,(Copy,Barrier)): continue
+      trips = prod(node_trips(l) for l in path)
+      if isinstance(s,Copy) and isinstance(s.route,Group) and s.src.buf.dram:
         b = self.bufs[s.dst.buf]
-        if publishes(s, b): self.posts_itself.add(s)
-        # Word 0 of each 16-byte line is a remote atomic counter. Word 1
-        # of line 0 is the completion flag when no consumer counter is available.
-        self.credits[s], at = at, at + 16*b.depth
-        prior = self.prior[s] = self._prior(s)
+        check(trips < 2**31 and ((trips+b.depth-1)//b.depth) * (s.route.n.vmax-1) < 2**31, "multicast credit overflow")
+        prior = self._prior(s)
+        credits, at = at, at + 16*b.depth
+        ready = None
         if prior and all(u is not b.buf and prod(node_trips(l) for l in around(self.root, u, b.buf)) == 1 for u in prior):
-          self.ready[s], at = at, at + 16
-        check(((prod(node_trips(l) for l in path)+b.depth-1)//b.depth) * (s.route.n.vmax-1) < 2**31, "multicast credit overflow")
-
-    for s, path in self.path.items():
-      if isinstance(s, Barrier) or isinstance(s, Copy) and isinstance(s.route, Group) and s.src.buf.l1:
-        check(prod(node_trips(l) for l in path) * max(1, s.route.n.vmax-1) < 2**31, "group counter overflow")
-        self.sent[s], at = at, at + (48 if isinstance(s, Barrier) else 32)
-      elif isinstance(s, Copy) and isinstance(s.route, Gather):
+          ready, at = at, at + 16
+        self.shares[s] = Share(credits, self.publish.get(s), bool(prior), ready, trips > 1 or bool(prior))
+      elif isinstance(s.route,Group):
+        check(trips * max(1, s.route.n.vmax-1) < 2**31, "group counter overflow")
+        self.sent[s], at = at, at + (48 if isinstance(s,Barrier) else 32)
+      elif isinstance(s.route,Gather):
         self.sent[s], at = at, at + 16
-      elif isinstance(s, Copy) and isinstance(s.route, Send):
-        b = self.bufs[s.dst.buf]
-        rounds = 1
-        if any(vr.kind == "loop" for vr in (s.route.to.vars() | s.route.frm.vars())):
-          self.round_credits.add(s)
-          rounds = prod(node_trips(l) for l in path)
-        overlaps = any(x is not b and x.overlaps(b) for x in self.bufs.values())
-        if not publishes(s, b) or overlaps or s in self.round_credits: self.sync_send.add(s)
-        self.sent[s], at = at, at + 16 * (rounds + int(s in self.sync_send))
-
+      elif isinstance(s.route,Send):
+        check(trips < 2**31, "Send counter overflow")
+        b, epoch = self.bufs[s.dst.buf], self.epoch(path,NCRISC)
+        varying = any(v.kind == "loop" for v in (s.route.to.vars() | s.route.frm.vars()))
+        publish = s in self.publish and not varying and not any(x is not b and x.overlaps(b) for x in self.bufs.values())
+        if publish: arrival = self.publish[s]
+        else: arrival, at = at, at + 16
+        # A changing peer may have missed earlier rounds. Give each round a fresh line.
+        self.sends[s] = SendPlan(Counter(arrival,epoch+1), at, varying, publish)
+        at += 16 * (trips if varying else 1)
     return at
 
   def _streams(self, at):
-    # Size the control area from the same stream descriptors that will be emitted.
-    self.streams: dict[tuple[Loop, int], list[Stream]] = {}
-    self.stream_args, self.stream_dims = {}, {}
-    for t in (BRISC, NCRISC):
-      def scan(body, path):
-        for x in body:
-          if t not in self.riscs[x]: continue
-          if isinstance(x, Loop) and (streams := loop_streams(self, x, t, path)):
-            self.streams[x,t] = streams
-            yield len(streams), any(len(s.merged) > 1 and any(not isinstance(n, Const) for n,_ in s.merged) for s in streams)
-          elif isinstance(x, (Loop,When)): yield from scan(x.body, (*path,x))
-          elif isinstance(x, Copy) and x.dma: yield 1, False
-      sizes = list(scan(self.root.body, (self.root,)))
-      if not sizes: continue
-      n = max(count for count,_ in sizes)
+    # Allocate exactly the largest descriptor array on each mover.
+    self.streams, self.stream_args, self.stream_dims = {}, {}, {}
+    def batches(steps):
+      for k in steps:
+        if k.streams:
+          if isinstance(k.node,Loop): self.streams[k.node,t] = k.streams
+          yield k.streams
+        yield from batches(k.body)
+    for t in (BRISC,NCRISC):
+      arrays = list(batches(self.schedules[t].body))
+      if not arrays: continue
+      n = max(map(len,arrays))
       self.stream_args[t] = round_up(at,16)
       at = self.stream_args[t] + n * STREAM_BYTES
-      if any(dynamic for _,dynamic in sizes):
+      if any(len(s.merged) > 1 and any(not isinstance(d,Const) for d,_ in s.merged) for a in arrays for s in a):
         self.stream_dims[t] = at
         at += n * STREAM_MAX_DIMS * 8
     return at
@@ -210,6 +214,7 @@ class KernelPlan:
         check(n > 0 and n % 64 == 0 and self.exchange_bytes in (0, n), "exchange needs one 64B-multiple size per kernel")
         self.exchange_bytes = n
         self.rounds += prod(int(cast(Loop, l).n) for l in path)
+        check(self.rounds < 2**31, "exchange round counter overflow")
     self.exchange_ctrl = round_up(at, 16)
     self.ctrl = self.exchange_ctrl + (32 if self.exchange_bytes else 0) - KERNEL_CTRL
     check(self.ctrl <= CTRL_MAX, f"too many L1 hand-overs: {self.ctrl}/{CTRL_MAX} bytes")
@@ -253,25 +258,6 @@ class KernelPlan:
   def l1_addr(self, v:View, t:int) -> Sym:
     b = self.bufs[v.buf]
     return self.l1_base(b) + self.l1_rel(v, t)
-
-  def _ctr_target(self, e:Edge, t:int, wait:bool=False) -> Sym:
-    ep = self.epoch(e.path, t)
-    if e in self.progress:
-      st_, rk = self.progress[e]
-      return ep * st_ + rk
-    return ep + (1 - (e.lag if wait else 0))
-
-  def _sync_at(self, scope, i, t):
-    # A monotonic producer counter subsumes earlier ranks at the same wait.
-    waits, posts = {}, []
-    for e in self.es:
-      if e.path[-1] is not scope: continue
-      if e.p == t and e.at_p == i: posts.append(e)
-      if e.c != t or e.at_c != i: continue
-      key = self.ctr.get(e, e)
-      rank = self.progress.get(e, (1, 1))[1] - e.lag
-      if key not in waits or rank > waits[key][0]: waits[key] = rank, e
-    return [e for _, e in waits.values()], posts
 
   def _prior(self, s:Copy):
     buf = self.bufs[s.dst.buf]
