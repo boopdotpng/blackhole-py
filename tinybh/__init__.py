@@ -1,7 +1,6 @@
 """blackhole-py: minimal, 1-way, zero-UOp Blackhole kernel compiler & runtime."""
 from tinybh.card import Card, Cluster, Mem
 from tinybh.queue import CommandGraph, CompiledGraph, GraphLaunch, Param, Program, jit
-from tinybh.tensor import Tensor, get_card, get_cluster, l1_scope
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Context, getenv
 from tinybh.kernel import (Atomic, Broadcast, Gather, Index, LINK, MATH, PACK, ROW_MAJOR, Reg, Row, RowMajor, SRAM,
@@ -14,3 +13,14 @@ from tinybh.kernel import (Atomic, Broadcast, Gather, Index, LINK, MATH, PACK, R
 
 f32, bf16, f16, i32 = dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.i32
 bfp4, bfp8, fp8e4m3, fp8e5m2 = dtypes.bfp4, dtypes.bfp8, dtypes.fp8e4m3, dtypes.fp8e5m2
+
+# Card tools run with the standard library alone. Load NumPy only for the tensor API.
+_tensor_exports = ("Tensor", "get_card", "get_cluster", "l1_scope")
+__all__ = [name for name in globals() if not name.startswith("_")] + ["tensor", *_tensor_exports]
+
+def __getattr__(name):
+  if name == "tensor" or name in _tensor_exports:
+    from importlib import import_module
+    tensor = import_module("tinybh.tensor")
+    return tensor if name == "tensor" else getattr(tensor, name)
+  raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

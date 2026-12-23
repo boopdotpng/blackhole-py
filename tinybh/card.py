@@ -4,6 +4,7 @@ Zero dependency on tinybh.ir or tinygrad's runtime/device layers."""
 from __future__ import annotations
 import atexit, collections, contextlib, glob, mmap, os, struct, sys, time
 from dataclasses import dataclass
+from functools import cached_property
 from tinybh import hw as fw
 from tinybh.hw import cfg, pmc
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, Grid, L1Overflow
@@ -12,8 +13,8 @@ from tinybh.helpers import getenv, round_up
 
 # tt-kmd ioctl numbers (ioctl.h)
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
-SET_NOC_CLEANUP = 14
-RESET_PCIE_LINK, RESET_ASIC, RESET_POST = 1, 4, 6
+SET_NOC_CLEANUP, NOC_READ = 14, 18
+RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST = 1, 4, 5, 6
 TLB_SIZE = 2 << 20
 CARDS, FW_BANKS = ("p100a", "p150a", "p150b", "p150c"), (7, 8)
 
@@ -160,6 +161,11 @@ class SharedRing:
 
 class Card:
   """Standalone Tenstorrent Blackhole card (supports 8-bank P150 and 7-bank P100A)."""
+  @staticmethod
+  def attach(node:int, *, allow_reset:bool=False) -> Card:
+    """Monitor a physical /dev/tenstorrent node without claiming it, voting power or booting firmware."""
+    return _AttachedCard(node, allow_reset=allow_reset)
+
   def __init__(self, index:int=0, *, reset:bool|None=None, timeout_ms:float=TT_TIMEOUT_MS):
     cards = visible_cards()
     if index >= len(cards): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
@@ -219,8 +225,8 @@ class Card:
     bdf = FileIOInterface.readlink(f"/sys/class/tenstorrent/tenstorrent!{node}/device").rsplit("/", 1)[-1]
     self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC)
     with contextlib.suppress(OSError):
-      if self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2: raise RuntimeError(f"{self.name} is in use by another process")
-    for flag in (RESET_PCIE_LINK, RESET_ASIC): self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)
+      if self.in_use(): raise RuntimeError(f"{self.name} is in use by another process")
+    for flag in (RESET_PCIE_LINK, RESET_ASIC): self.reset_device(flag)
     def find() -> str|None:
       nodes = [p.rsplit("!", 1)[1] for p in glob.glob(f"/sys/bus/pci/devices/{bdf}/tenstorrent/tenstorrent!*")]
       return next((n for n in nodes if FileIOInterface.exists(f"/dev/tenstorrent/{n}")), None)
@@ -228,12 +234,14 @@ class Card:
     node = int(until(f"{self.name} reset", find))
     self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC)
     until(f"{self.name} config ready", lambda: not FileIOInterface(f"/sys/bus/pci/devices/{bdf}/config").read(5, binary=True)[4] & 0x40)
-    self.ioctl(RESET_DEVICE, "IIII", 8, RESET_POST, 0, 0)
+    self.reset_device(RESET_POST)
     return node
 
   def ioctl(self, nr:int, fmt:str, *args:int) -> tuple[int, ...]:
     self.fd.ioctl(0xfa00 | nr, data := bytearray(struct.pack("<" + fmt, *args)))
     return struct.unpack("<" + fmt, data)
+  def in_use(self) -> bool: return bool(self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2)
+  def reset_device(self, flag:int) -> bool: return self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)[-1] == 0
   def set_power(self, on:bool): self.ioctl(SET_POWER_STATE, "IIBBH28x", 40, 0, 0, 15, 7 if on else 0)
   def pin(self, va:int, size:int) -> int: return self.ioctl(PIN_PAGES, "IIQQQQ", 16, 2, va, size, 0, 0)[-1]
   def unpin(self, va:int, size:int): self.ioctl(UNPIN_PAGES, "QQQ", va, size, 0)
@@ -255,12 +263,18 @@ class Card:
   def read32(self, core:tuple[int, ...], addr:int) -> int: return self.at(core, addr, "I")[0]
   def write32(self, core:tuple[int, ...], addr:int, val:int): self.at(core, addr, "I")[0] = val
 
-  def telemetry(self, tag:int) -> int:
+  @cached_property
+  def telemetry_table(self) -> dict[int, int]:
     table, data = self.read32(ARC, TELEMETRY_PTR), self.read32(ARC, TELEMETRY_DATA)
-    for i in range(self.read32(ARC, table + 4)):
-      entry = self.read32(ARC, table + 8 + 4 * i)
-      if (entry & 0xffff) == tag: return self.read32(ARC, data + 4 * (entry >> 16))
-    raise RuntimeError(f"ARC has no telemetry tag {tag}")
+    if not table or not data or (self.read32(ARC, table) >> 16) & 0xff > 1: raise OSError("bad ARC telemetry table")
+    count = self.read32(ARC, table + 4)
+    if not 0 < count <= 256: raise OSError(f"invalid ARC telemetry count {count}")
+    entries = (self.read32(ARC, table + 8 + 4 * i) for i in range(count))
+    return {entry & 0xffff: data + 4 * (entry >> 16) for entry in entries}
+
+  def telemetry(self, tag:int) -> int:
+    if tag not in self.telemetry_table: raise RuntimeError(f"ARC has no telemetry tag {tag}")
+    return self.read32(ARC, self.telemetry_table[tag])
 
   # ---- Firmware boot & Ethernet ----
 
@@ -478,6 +492,23 @@ class Card:
         with contextlib.suppress(OSError): FileIOInterface.munmap(va, TLB_SIZE)
     self._tlb_mmaps.clear()
     with contextlib.suppress(OSError): self.fd.close()
+
+class _AttachedCard(Card):
+  """Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process."""
+  def __init__(self, node:int, *, allow_reset:bool):
+    self.node, self.allow_reset = node, allow_reset
+    flags = os.O_RDWR if allow_reset else os.O_RDONLY
+    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", flags | os.O_CLOEXEC | os.O_APPEND | os.O_NONBLOCK)
+
+  def ioctl(self, nr:int, fmt:str, *args:int) -> tuple[int, ...]:
+    if nr != NOC_READ and not (nr == LOCK_CTL and args[1] == 2):
+      if not self.allow_reset or nr not in (RESET_DEVICE, SET_POWER_STATE): raise PermissionError("read-only card attachment")
+    return super().ioctl(nr, fmt, *args)
+
+  def read32(self, core:tuple[int, ...], addr:int) -> int:
+    return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
+
+  def close(self): self.fd.close()
 
 class Cluster:
   """Heterogeneous multi-card cluster (e.g. 2x P150 over multi-link Ethernet + 1x P100A over PCIe).

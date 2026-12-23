@@ -17,6 +17,15 @@ The [kernel spec](SPEC.md) has ten effects and two control forms. Tensor slices 
 
 ## Quick Start
 
+Run `./smi.py` for live power, temperature, clock, PCIe and Ethernet status. Press `q` to quit. It uses Python's standard library and Linux tt-kmd, so you can monitor a running workload without installing NumPy or building firmware.
+
+```bash
+./smi.py -c 1                    # One snapshot of all cards
+./smi.py -d 0 --csv -n 2 -c 10   # Ten samples of /dev/tenstorrent/0, two seconds apart
+```
+
+Device numbers are physical and ignore `TT_DEVICES`. The separate `./smi.py --reset` command resets **all cards** together and refuses to proceed if the driver reports a card in use, unless you pass `--force`.
+
 ```bash
 # Build resident 5-RISC firmware
 CCACHE_DISABLE=1 make -C fw
