@@ -1,4 +1,4 @@
-"""Trace pure Python control flow and the ten hardware effects into memory SSA."""
+"""Trace pure Python control flow and semantic hardware effects into Choreography IR."""
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,9 +11,9 @@ from tinybh.helpers import TT_GRID, VIZ
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import GRID_ROWS, Grid, L1_END
 from tinybh.kernel.emit import assemble_tile_kernel, compile_tile_kernel
-from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, Kernel, LConst, LRef, LaneExpr, Loop, MATH, Mov, Mvmul, PACK,
-                              Pack, SRCA, SRCB, Send, SfpMacro, Sfpu, Transpose, Unpack, When, as_faces, bind_lane, bind_ssa,
-                              face_shape, lane_refs, resolve_precision)
+from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, Kernel, LConst, LRef, LaneExpr, MATH, Mov, Mvmul, PACK,
+                              Pack, SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Transpose, Unpack, as_faces, bind_lane,
+                              face_shape, lane_refs, resolve_choreography)
 from tinybh.kernel.sym import Const, Index, Sym, Var, is_core_only, sym
 from tinybh.kernel.spec import Signature, Spec
 from tinybh.kernel.view import Buf, Pad, ROW_MAJOR, TILED, View
@@ -159,7 +159,7 @@ class _Trace:
 
   def emit(self, op, where=None):
     for v in (*op.read_views, *op.write_views): self.check(v)
-    self.body.append(op if where is None else When(_predicate(where), [op]))
+    self.body.append(op if where is None else Scope.guard(_predicate(where), (op,)))
     if op.write_views:
       v, = op.write_views
       self.live[v.buf] += 1
@@ -203,7 +203,7 @@ def loop(start, stop=None, step=1):
   if stop is None: start, stop = 0, start
   if type(step) is not int or step == 0: raise ValueError("loop step must be a nonzero constant integer")
   start, stop = sym(start), sym(stop)
-  # bind_ssa verifies that any scalar trip count is stable across all five RISCs.
+  # verify_memory checks that any scalar trip count is a fixed, read-only L1 input word.
   delta = stop - start if step > 0 else start - stop
   count = (delta.max(0) + abs(step) - 1) // abs(step)
   if count.vmax >= 2**31: raise ValueError("loop trip count must fit a signed RV32 word")
@@ -223,7 +223,7 @@ def loop(start, stop=None, step=1):
   with tr.block() as body: yield Index(start + v * step)
   if not body or first is not None and list(map(type, first)) != list(map(type, body)):
     raise SyntaxError("empty or inconsistent loop body")
-  tr.body.append(Loop(v, int(count) if count.is_const else count, body, tuple(tr.bufs[mark:])))
+  tr.body.append(Scope.loop(v, int(count) if count.is_const else count, body, tuple(tr.bufs[mark:])))
 
 @contextmanager
 def on(target):
@@ -236,7 +236,7 @@ def on(target):
     target = _predicate(target)
     if not is_core_only(target): raise ValueError("on(mask) depends only on core coordinates")
     with tr.block(isolate=True) as body: yield
-    if body: tr.body.append(When(target, body))
+    if body: tr.body.append(Scope.guard(target, body))
 
 def grid():
   if not TT_GRID: return Grid()
@@ -695,7 +695,7 @@ class KernelDef:
     try:
       result = self.fxn(*args, **config)
       if tr.level or tr.aborted: raise SyntaxError("cannot break or return from a traced loop")
-      if w > 1 and h < GRID_ROWS: tr.body = [When(sym(core.y < h), tr.body)]
+      if w > 1 and h < GRID_ROWS: tr.body = [Scope.guard(sym(core.y < h), tr.body)]
     finally: _current.reset(token)
     returned = () if result is None else result if isinstance(result, tuple) else (result,)
     if any(not isinstance(x,TileView) or x._view != x._view.buf.view() or x._view.buf not in tr.live for x in returned):
@@ -706,12 +706,12 @@ class KernelDef:
       raise ValueError("return each output allocation exactly once")
     if not tr.body: raise SyntaxError("empty kernel")
     name = self.fxn.__name__
-    body = resolve_precision(name, tr.body)
+    body = resolve_choreography(name, tr.body)
     pads = {}
     if any(isinstance(b,Buf) and b.pad for b in (*params,*tr.bufs)):
       from tinybh.kernel.padding import resolve_padding
       body, pads = resolve_padding(body, outputs)
-    ir = Kernel(name, tuple(params + tr.outputs), n, bind_ssa(body), tuple(tr.bufs), outputs)
+    ir = Kernel(name, tuple(params + tr.outputs), n, body, tuple(tr.bufs), outputs)
     if local or pads: ir = _bind_outputs(ir,local,body,pads)
     self._ir_cache[key] = ir
     return ir

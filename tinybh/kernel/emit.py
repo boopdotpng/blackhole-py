@@ -1,4 +1,4 @@
-"""Emit Tensix instructions and link the five RISC programs into a worker image."""
+"""Emit Tensix and NoC RV32 instructions from a verified StreamProgram into a 5-entry worker image."""
 from __future__ import annotations
 import functools, itertools, struct, sys
 from typing import Any, Callable, cast
@@ -7,13 +7,13 @@ from tinybh.helpers import VIZ, getenv, prod, round_up
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import (DATA_BASE, Image, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS)
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, assemble_rv32
-from tinybh.kernel.ir import (Barrier, BRISC, Copy, Elw, Group, Kernel, LParam, LUnary, Loop, MATH, Mov, Mvmul,
-                              NCRISC, PACK, Pack, Release, SRCA, SRCB, SfpMacro, Sfpu, Stmt, Transpose, UNPACK, Unpack, When, ZeroDst,
-                              bind_lane, dtype_fmt_name as _fmt_name, effect, iter_stmts, maximum)
+from tinybh.kernel.ir import (Barrier, BRISC, Copy, Elw, Group, Kernel, LParam, LUnary, MATH, Mov, Mvmul,
+                              NCRISC, PACK, Pack, Release, SRCA, SRCB, Scope, SfpMacro, Sfpu, Stmt, Transpose, UNPACK,
+                              Unpack, ZeroDst, bind_lane, dtype_fmt_name as _fmt_name, effect, iter_stmts, maximum)
 from tinybh.kernel.lregs import (Compiled, FMT as SFPU_FMT, SFPUError, SFPU_MACRO_OPS, at as lreg_at, compile_sfpu,
                                  fold_cols, fold_rows, interleave2, iter_lane, lreg, lregs_of, sfpu_macro_for, subst_lane)
 from tinybh.kernel.place import (CompileError, check, dst_row, half_rows,
-                                 node_trips, tiles_per_half, touched, wide, write_ports, ALL_PORTS, PORT_SHIFT)
+                                 tiles_per_half, touched, wide, write_ports, ALL_PORTS, PORT_SHIFT)
 from tinybh.kernel.sym import Const, Sym, Var, sym
 from tinybh.kernel.stream import _inner_runs, _linear_coeff, _exact_div
 from tinybh.kernel.sync import Counter, Semaphore, Signal
@@ -22,7 +22,7 @@ from tinybh.kernel.tensix import (TxItem, TxLoop, TxSettle, TxSfpuDrain, TxSfpuS
 from tinybh.kernel.view import View
 from tinybh.queue import Program
 
-from tinybh.kernel.plan import KernelPlan, NAMES
+from tinybh.kernel.streams import NAMES, StreamProgram, lower_kernel
 from tinybh.kernel.noc import emit_noc
 
 S = tt.Stall
@@ -97,7 +97,11 @@ def _macro(s:SfpMacro, row:int, offsets:list[int]) -> tuple[list[tt.Tensix], lis
   body = [w.replace(addr=w.addr + row) if isinstance(w, tt.SfpuMem) else cast(tt.Tensix, w) for w in ws]
   return setup, body, (late + 2 if s.seqs else 0)
 
-class TileEmitter(KernelPlan):
+class ProgramEmitter:
+  """Pure backend codegen from a verified Layer 2 StreamProgram to a 5-RISC binary image."""
+  def __init__(self, prog:StreamProgram):
+    self.prog = prog
+
   def _warn_unrolled(self, block):
     # Distinguish lane arithmetic from reductions. A softmax chain can
     # contain twelve different operations, all represented by Sfpu nodes.
@@ -111,28 +115,28 @@ class TileEmitter(KernelPlan):
         run = run+1 if kinds[i] == kinds[i-period] else 0
         if run == period*11:
           motif = ", ".join(kinds[i-period+1:i+1])
-          self._warn(f"repeated {motif} (12+ times). Use loop(...) for a hardware loop instead of Python range(...)")
+          self.prog._warn(f"repeated {motif} (12+ times). Use loop(...) for a hardware loop instead of Python range(...)")
           break
       else: continue
       break
     for x in block:
-      if isinstance(x,(Loop,When)): self._warn_unrolled(x.body)
+      if isinstance(x, Scope): self._warn_unrolled(x.body)
 
   def dst_row(self, v:View) -> int:
-    return dst_row(self.bufs[v.buf], v)
+    return dst_row(self.prog.bufs[v.buf], v)
 
   def _dst_mask(self, *views:View, granularity:int=1, write=True) -> int:
     """Data, valid bits and the first operand's valid-bit write ports."""
     mask = 0
     for i,v in enumerate(views):
-      rows = touched(self.bufs[v.buf], v, granularity)
+      rows = touched(self.prog.bufs[v.buf], v, granularity)
       mask |= sum(1 << row for row in rows)
       if not i and write: mask |= write_ports(rows) << PORT_SHIFT
     return mask
 
   def dst_bank(self, v:View, t:int) -> TxItem:
-    b = self.bufs[v.buf]
-    return tx_config_dyn(cfg.THREAD.dst_offset, self.slot(b, t) * half_rows(v.dtype))
+    b = self.prog.bufs[v.buf]
+    return tx_config_dyn(cfg.THREAD.dst_offset, self.prog.slot(b, t) * half_rows(v.dtype))
 
   def _tx_loop(self, n:int, body_fn:Callable[[Var], list[TxItem]]) -> list[TxItem]:
     if n <= 0: return []
@@ -142,9 +146,10 @@ class TileEmitter(KernelPlan):
   # **** TRISC emitters (return list[TxItem]) ****
 
   def _emit_unpack(self, v:View, unit:int, *, to_dst:View|None=None, transposed:bool=False,
-                   by_row:bool=False, base:int=0, loop:Loop|When|None=None) -> tuple[list[TxItem], list[TxItem]]:
+                   by_row:bool=False, base:int=0, loop:Scope|None=None) -> tuple[list[TxItem], list[TxItem]]:
+    p = self.prog
     fmt = _fmt_name(v.dtype)
-    f, size, b, up = cfg.DTYPE_FMT[fmt], int(v.nbytes), self.bufs[v.buf], cfg.UNPACK[unit]
+    f, size, b, up = cfg.DTYPE_FMT[fmt], int(v.nbytes), p.bufs[v.buf], cfg.UNPACK[unit]
     n = size // f.bfp_face_bytes * 256 if f.bfp_face_bytes else size // f.itemsize
     rows = int(v.shape[0] if by_row else to_dst.shape[-2] if to_dst is not None else 16 if f.bfp_face_bytes else v.shape[-2])
     tiles, short = divmod(n, rows * 16)
@@ -175,13 +180,13 @@ class TileEmitter(KernelPlan):
             f"direct unpack cannot convert {v.dtype} {v.shape} to {to_dst.dtype} {to_dst.shape}; use unpack(SRCA, ...) + mov(..., SRCA) for widening")
       src_fmt, out_sz = f.l1_fmt, f.itemsize
 
-    rel = self.l1_rel(v, UNPACK)
+    rel = p.l1_rel(v, UNPACK)
     check(_exact_div(rel, 16) is not None, f"unaligned unpack: {v.render()}")
     # UNPACR increments Z once. YDim scales this increment in units of
     # XDim, so a column of interleaved faces still fits a fixed-word MOP.
     step, stride = 0, pitch // 256 if strided else 1
     span = size * stride
-    if isinstance(loop, Loop) and isinstance(loop.n, int) and 1 < loop.n <= 255 and to_dst is None and not (f.bfp_face_bytes or by_row) and (pieces == 1 or strided):
+    if isinstance(loop, Scope) and loop.is_loop and isinstance(loop.n, int) and 1 < loop.n <= 255 and to_dst is None and not (f.bfp_face_bytes or by_row) and (pieces == 1 or strided):
       ops = [z for z in iter_stmts(loop.body) if isinstance(z, Unpack) and z.unit == unit]
       lc = _linear_coeff(rel, loop.var)
       if len(ops) == 1 and lc:
@@ -191,7 +196,7 @@ class TileEmitter(KernelPlan):
           step, stride, span, rel = 1, lc[0]//size, lc[0]*loop.n, lc[1]
     cfgs = [up.in_fmt(f.l1_fmt), up.out_fmt(src_fmt), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](src_fmt),
             up.lf8_e4m3(f.lf8_e4m3), up.x_dim(n), up.y_dim(pitch // 16 if by_row else stride),
-            up.z_dim(int(cast(Loop, loop).n) if step == 1 else rows if by_row else pieces), up.w_dim(0),
+            up.z_dim(int(loop.n) if step == 1 else rows if by_row else pieces), up.w_dim(0),
             up.transpose(int(transposed)), up.row_stride(16 * out_sz),
             up.face_stride((256 if by_row else n if pieces == 1 else at_once * 256) * out_sz),
             up.unpack_to_dst[0](int(to_dst is not None))]
@@ -206,7 +211,7 @@ class TileEmitter(KernelPlan):
     w = _exact_div(rel, span)
     near = w is not None and not f.bfp_face_bytes and w.vmax < 256 and (w.vmax + 1) * span <= (1 << 18)
     if b.is_param:
-      base16 = self.l1_base(b) >> 4
+      base16 = p.l1_base(b) >> 4
       if isinstance(rel, Const): pre.append(tx_config_dyn(base_word, base16 + (int(rel.val) // 16 - 1)))
       elif near:
         pre.append(tx_config_dyn(base_word, base16 - 1))
@@ -220,7 +225,7 @@ class TileEmitter(KernelPlan):
     else:
       pre.append(tx_config_dyn(base_word, _exact_div(rel + (b.at - 16), 16)))
     if to_dst is not None:
-      zw.append(tx_dyn(tt.SETADC(counters=adc, channel=1, dim=3), self.slot(self.bufs[to_dst.buf], UNPACK)))
+      zw.append(tx_dyn(tt.SETADC(counters=adc, channel=1, dim=3), p.slot(p.bufs[to_dst.buf], UNPACK)))
     pre += [tx_config(*cfgs), *zw, *tx(tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=n - 1))]
     word: list[TxItem] = [*self._tx_loop(pieces - 1, lambda _: tx(tt.UNPACR(unpacker=unit, steps=0x11, per_ctx=1, last=1))),
                           *tx(tt.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(to_dst is None), last=1))]
@@ -250,27 +255,29 @@ class TileEmitter(KernelPlan):
 
   def _phases(self, s:Mvmul|Elw, body:list[tt.Tensix], last:tt.Tensix, dm:int) -> list[TxItem]:
     phases = s.phases
-    if self.resolved[s].base: body = [tt.INCRWC(cr=2, srcb=8)] * 2 + body
+    if self.prog.resolved[s].base: body = [tt.INCRWC(cr=2, srcb=8)] * 2 + body
     if len(body) * phases <= tt.REPLAY_LEN + 1: return tx(*(body * phases)[:-1], last, dst_mask=dm)
     return [*self._tx_loop(phases - 1, lambda _: tx(*body, dst_mask=dm)), *tx(*body[:-1], last, dst_mask=dm)]
 
   def _emit_zero_dst(self, dst:View) -> list[TxItem]:
-    b = self.bufs[dst.buf]
+    p = self.prog
+    b = p.bufs[dst.buf]
     row, tiles, w = self.dst_row(dst), int(prod(dst.shape[:-2])), wide(b.buf.dtype)
     dm = self._dst_mask(dst, granularity=16) | (ALL_PORTS << PORT_SHIFT)
-    if row == 0 and tiles == tiles_per_half(b.buf.dtype) and b.buf not in self.seeded:
-      return [tx_dyn(tt.ZEROACC(mode=2, fp32=int(w)), self.slot(b, MATH), dst_mask=dm)]
+    if row == 0 and tiles == tiles_per_half(b.buf.dtype) and b.buf not in p.seeded:
+      return [tx_dyn(tt.ZEROACC(mode=2, fp32=int(w)), p.slot(b, MATH), dst_mask=dm)]
     return [self.dst_bank(dst, MATH), *tx(*(tt.ZEROACC(mode=1, fp32=int(w), where=row // 16 + t_i) for t_i in range(tiles)), dst_mask=dm)]
 
   def _emit_mvmul(self, s:Mvmul) -> list[TxItem]:
+    p = self.prog
     acc, row, dm = s.dst, self.dst_row(s.dst), self._dst_mask(s.dst, granularity=effect(s).rows)
-    res = self.resolved[s]
+    res = p.resolved[s]
     m, n, r = res.nb, res.na, int(acc.shape[-2])
     check(m <= 4 and n <= 4 and (r == 16 or r <= 8), f"MVMUL takes up to 4x4 faces of 16 or <=8 rows, not {acc.shape}")
     phases, incr, halves = s.phases, res.fidelity_incr, (2 if r > 8 else 1)
     blocks = m * n * halves
-    if blocks < 6 and (phases > 1 or prod(node_trips(l) for l in self.path.get(s, ())) > 1):
-      self._warn(f"mvmul({acc.render()}) uses {blocks} 8x16 Dst blocks (<6 stalls 5-cycle FPU Dst writeback; use >=3 full tiles)")
+    if blocks < 6 and (phases > 1 or prod(l.trips for l in p.path.get(s, ())) > 1):
+      p._warn(f"mvmul({acc.render()}) uses {blocks} 8x16 Dst blocks (<6 stalls 5-cycle FPU Dst writeback; use >=3 full tiles)")
     # GAPOOL is a four-row multiply. GMPOOL writes four rows but only row zero holds the maximum.
     def word(am, rel=0):
       if s.pool or (r == 4 and not s.bcast):
@@ -287,7 +294,7 @@ class TileEmitter(KernelPlan):
     n, r = prod(shp[:-2]), int(shp[-2])
     row = self.dst_row(s.dst)
     check(r == 16 and n <= 4, f"ELW takes 1..4 whole 16x16 tiles, got {shp}")
-    phases, incr = s.phases, self.resolved[s].fidelity_incr
+    phases, incr = s.phases, self.prog.resolved[s].fidelity_incr
     word = {"add": tt.ELWADD, "sub": tt.ELWSUB, "mul": tt.ELWMUL}[s.op]
     B, bc = tt.Broadcast, tt.Broadcast(s.bcast)
     def make(am:int, rel:int=0) -> tt.Tensix:
@@ -298,7 +305,7 @@ class TileEmitter(KernelPlan):
             *self._phases(s, [make(1)] * (2 * n - 1) + [make(6)], make(2, s.release), dm)]
 
   def _emit_from_bank(self, s:Mov) -> list[TxItem]:
-    res = self.resolved[s]
+    res = self.prog.resolved[s]
     dst, nt, rows = s.dst, *res.shape[:2]
     tail = tx(tt.SETRWC(release=s.release), dst_mask=0) if s.release else []
     if dst == SRCA:
@@ -373,13 +380,14 @@ class TileEmitter(KernelPlan):
     return [tx_config(*cfg.addr_mod_sets(7, dst_incr=step)), *stream, *drain, *tx(tt.SETRWC(mask=4), dst_mask=0)]
 
   def _emit_sfpu(self, s:Sfpu, slots=None) -> list[TxItem]:
+    p = self.prog
     t, dst = s.thread, s.dst
     n, r = int(prod(dst.shape[:-2])), int(dst.shape[-2])
     runs, stores = self._sfpu_runs(dst, s.span)
     expr, args = bind_lane(s.expr, s.args)
     # A shared offset is free. For different rotations specialize just the
     # affected issue stream and put the selected halves in SFPLOAD/STORE.
-    halves = {a:self.slot(self.bufs[a.buf], t) for a in (*args, dst) if isinstance(a, View)}
+    halves = {a:p.slot(p.bufs[a.buf], t) for a in (*args, dst) if isinstance(a, View)}
     mixed = len({v * half_rows(a.dtype) for a, v in halves.items()}) > 1
     if mixed:
       slots = slots or {}
@@ -389,7 +397,7 @@ class TileEmitter(KernelPlan):
     def row(a): return self.dst_row(a) + (slots.get(halves[a], 0) * half_rows(a.dtype) if mixed else 0)
     out_row = row(dst)
     used_lregs = lregs_of(expr)
-    avoid = frozenset(self._pinned_lregs.get(t, set()) - used_lregs)
+    avoid = frozenset(p._pinned_lregs.get(t, set()) - used_lregs)
 
     # Fast path: standalone in-place *_fast unary op -> relocatable 100%-roofline SFPLOADMACRO
     if isinstance(expr, LUnary) and isinstance(expr.x, LParam) and expr.x.slot == 0 and len(args) == 1 and s.span == 1:
@@ -397,7 +405,7 @@ class TileEmitter(KernelPlan):
         if (mac := sfpu_macro_for(expr.op, dst, avoid, t)) is not None:
           return self._emit_sfpmacro(mac)
       elif expr.op in SFPU_MACRO_OPS and dst.dtype is dtypes.float32:
-        self._warn(f"out-of-place {expr.op}({args[0].render()} -> {dst.render()}) misses 1-3c/32 SFPLOADMACRO (run in-place for roofline)")
+        p._warn(f"out-of-place {expr.op}({args[0].render()} -> {dst.render()}) misses 1-3c/32 SFPLOADMACRO (run in-place for roofline)")
 
     param_dts = {u.slot: u.dtype for u in iter_lane(expr) if isinstance(u, LParam)}
     scalar_args: dict[int, tuple[Sym, int, DType]] = {}
@@ -498,8 +506,9 @@ class TileEmitter(KernelPlan):
     return [self.dst_bank(dst, t), *su, *stream]
 
   def _emit_pack(self, s:Pack) -> list[TxItem]:
+    p = self.prog
     val, out = s.src, s.dst
-    b, d, dm = self.bufs[out.buf], self.bufs[val.buf], self._dst_mask(val, write=False)
+    b, d, dm = p.bufs[out.buf], p.bufs[val.buf], self._dst_mask(val, write=False)
     pk, pc, A = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
     n, r, w, src_dt, to_dt = int(prod(val.shape[:-2])), int(val.shape[-2]), wide(val.dtype), val.dtype, out.dtype
     bfp = to_dt in dtypes.bfps
@@ -512,10 +521,10 @@ class TileEmitter(KernelPlan):
           or src_dt is dtypes.i32 and to_dt in (dtypes.i8, dtypes.u8), f"packer can't convert {src_dt} -> {to_dt}")
     check(to_dt is not dtypes.fp8e4m3 or src_dt is dtypes.f16, "FP8 needs an FP16 source")
     check(not acc_on or (s.dst.dtype in (dtypes.bf16, dtypes.f16, dtypes.f32) and not s.fill), "invalid L1 accumulation format")
-    res = self.resolved[s]
+    res = p.resolved[s]
     in_fmt, out_fmt = cfg.DataFormat[res.in_fmt], cfg.DataFormat[res.out_fmt]
     ds = 4 if in_fmt in (cfg.DataFormat.FLOAT32, cfg.DataFormat.INT32) else 1 if in_fmt == cfg.DataFormat.INT8 else 2
-    row, rel, flat = self.dst_row(val), self.l1_rel(out, PACK), _inner_runs(out)
+    row, rel, flat = self.dst_row(val), p.l1_rel(out, PACK), _inner_runs(out)
     check(out.is_contiguous() or s.untileize and len(flat) == 2 and flat[0] == (n*16, 1), f"invalid pack strides: {out.render()}")
     pitch = flat[1][1] * to_dt.itemsize if (s.untileize and len(flat) == 2) else 0
     if s.untileize:
@@ -529,13 +538,13 @@ class TileEmitter(KernelPlan):
             and size < 1 << 16 and (w_slot.vmax + 1) * size <= 1 << 18)
     slot_sym: Sym = w_slot if near and w_slot is not None else Const(0)
     dest_dyn: list[TxItem] = []
-    if b.is_param and near: dest_dyn = [tx_config_dyn(pc.l1_dest_addr, (self.l1_base(b) >> 4) - 1)]
+    if b.is_param and near: dest_dyn = [tx_config_dyn(pc.l1_dest_addr, (p.l1_base(b) >> 4) - 1)]
     elif not near:
       at16 = _exact_div(rel if b.is_param else rel + (b.at - 16), 16)
       check(at16 is not None, "pack requires 16-byte aligned L1 destination")
       if not b.is_param and b.size > (1 << 18):
-        self._warn(f"pack({out.render()}) L1 ring {b.size // 1024} KiB > 256 KiB falls off fast SETADC into dynamic WRCFG")
-      dest_dyn = [tx_config_dyn(pc.l1_dest_addr, ((self.l1_base(b) >> 4) + at16 - 1) if b.is_param else at16)]
+        p._warn(f"pack({out.render()}) L1 ring {b.size // 1024} KiB > 256 KiB falls off fast SETADC into dynamic WRCFG")
+      dest_dyn = [tx_config_dyn(pc.l1_dest_addr, ((p.l1_base(b) >> 4) + at16 - 1) if b.is_param else at16)]
     cols, rows = s.cols, s.rows
     sel = int(cols < 16 or rows < r)
     check(s.fill in (0.0, float("-inf")) and 1 <= min(cols, rows) <= max(cols, rows) <= 16, "invalid pack mask or fill")
@@ -546,10 +555,10 @@ class TileEmitter(KernelPlan):
       mode = 2 if kind == "min" else 3
       threshold = struct.unpack("<H", struct.pack("<e" if src_dt is dtypes.f16 else "<f", threshold or 0.)[-2:])[0]
     else: mode, threshold = int(s.relu), 0
-    filled = r >= 4 or s not in self.short_unpacks
+    filled = r >= 4 or s not in p.short_unpacks
     strided = filled and (row % 64 == 0 or (s.untileize and row // 16 % 4 + n <= 4)) and (s.untileize or (r == 1 and n <= 4))
     if r == 1 and n <= 4 and filled and not strided:
-      self._warn(f"pack({val.render()}) at Dst slot {row // 16} (not 4-tile aligned) misses 1-insn strided PACR")
+      p._warn(f"pack({val.render()}) at Dst slot {row // 16} (not 4-tile aligned) misses 1-insn strided PACR")
     # The position generator advances once per group of 16 datums. In
     # row-major order Y walks columns of faces, so use Z for the row mask.
     faces = s.untileize and rows < r and not pitch and n <= 16
@@ -569,7 +578,7 @@ class TileEmitter(KernelPlan):
             pk.w_stride(1024 * ds), cfg.MATH.relu_mode(mode), cfg.MATH.relu_threshold(threshold), pk.l1_z_stride(pitch),
             *([pk.l1_w_stride(size), *([] if b.is_param else [pc.l1_dest_addr(b.at // 16 - 1)])] if near else []),
             cfg.PACK_ADDR_MOD[0].ysrc_incr(1 if strided else 4), cfg.PACK_ADDR_MOD[0].ydst_incr(4)]
-    half = self.slot(d, PACK) * (half_rows(src_dt) // 64) + (row // 64)
+    half = p.slot(d, PACK) * (half_rows(src_dt) // 64) + (row // 64)
     def step_cfg(i:int, **kw:int) -> list[cfg.Set]:
       return [getattr(cfg.PACK_ADDR_MOD[i], fn)(kw.get(fn, 0)) for fn in ("ysrc_incr", "ysrc_clear", "zsrc_incr", "zsrc_clear", "zdst_incr")]
     gaps = r < 16 and not strided and not s.untileize and n > 1
@@ -597,21 +606,22 @@ class TileEmitter(KernelPlan):
     return [*out_, *(self._tx_loop(n - 1, lambda _: tx(*tile_w, tt.PACR(rows=few, addr_mod=2), dst_mask=dm)) if gaps else []),
             *tx(*tile_w, tt.PACR(rows=few, addr_mod=1, last=1), dst_mask=dm)]
 
-  def _emit_trisc_stmt(self, s:Stmt, t:int, loop:Loop|When) -> tuple[list[TxItem], list[TxItem]]:
+  def _emit_trisc_stmt(self, s:Stmt, t:int, loop:Scope) -> tuple[list[TxItem], list[TxItem]]:
+    p = self.prog
     if isinstance(s, Barrier):
-      target, line = self.epoch(self.path[s], t)+1, self.sent[s]
+      target, line = p.epoch(p.path[s], t)+1, p.sent[s]
       return [], [TxSettle(), TxStoreCtr(line+32+4*t, target), TxWaitCtr(line, target)]
     if isinstance(s, Unpack):
-      return self._emit_unpack(s.src, s.unit, to_dst=s.dst, transposed=s.transpose, by_row=s.tileize, base=self.resolved[s].base, loop=loop)
+      return self._emit_unpack(s.src, s.unit, to_dst=s.dst, transposed=s.transpose, by_row=s.tileize, base=p.resolved[s].base, loop=loop)
     if isinstance(s, Transpose): return [], tx(tt.TRNSPSRCB(), dst_mask=0)
     if isinstance(s, Release):
       # The loop may have skipped every read. CLEARDVALID by itself doesn't wait for UNPACK.
       return [], tx(tt.STALLWAIT(stall=S.MATH, wait=s.release * tt.Wait.SRCA_VLD), tt.CLEARDVALID(release=s.release), dst_mask=0)
     if isinstance(s, Mov):
-      if isinstance(s.src, int): return [], self._emit_fill_bank(0, self.resolved[s].dtype) if t == UNPACK else self._emit_from_bank(s)
+      if isinstance(s.src, int): return [], self._emit_fill_bank(0, p.resolved[s].dtype) if t == UNPACK else self._emit_from_bank(s)
       unit = int(s.dst == SRCB or bool(s.bcast))
       if t == UNPACK: return [], self._emit_fill_bank(unit, s.src.dtype)
-      return [], self._emit_bcast(s) if s.bcast else self._emit_movd2(s.src, unit, self.resolved[s].base)
+      return [], self._emit_bcast(s) if s.bcast else self._emit_movd2(s.src, unit, p.resolved[s].base)
     if isinstance(s, Mvmul): return [], self._emit_mvmul(s)
     if isinstance(s, Elw): return [], self._emit_elw(s)
     if isinstance(s, ZeroDst): return [], self._emit_zero_dst(s.dst)
@@ -634,22 +644,24 @@ class TileEmitter(KernelPlan):
     return out
 
   def _build_trisc(self, t:int) -> list[TxItem]:
-    def walk(l, steps) -> tuple[list[TxItem], list[TxItem]]:
+    p = self.prog
+    st = p.streams[t]
+    def walk(l:Scope, steps) -> tuple[list[TxItem], list[TxItem]]:
       pre, out = list[TxItem](), list[TxItem]()
       for k in steps:
-        x = k.node
+        x = k.op
         for e in k.waits: out.extend(self._tx_wait(e))
-        if isinstance(x, Loop):
+        if isinstance(x, Scope) and x.is_loop:
           p_, b_ = walk(x, k.body)
           out.extend(p_)
           out.append(TxLoop(x.var, x.n, b_))
-          if x in self.counts:
-            caddr = self.counts[x] + 4 * t
-            out.append(TxStoreCtr(caddr, self._count_var(x, t) + sym(x.n)))
-        elif isinstance(x, When):
+          if x in p.counts:
+            caddr = p.counts[x] + 4 * t
+            out.append(TxStoreCtr(caddr, p._count_var(x, t) + sym(x.n)))
+        elif isinstance(x, Scope):
           p_, b_ = walk(x, k.body)
           out.extend(p_)
-          if x in self.counts: b_.append(TxStoreCtr(self.counts[x]+4*t, self._count_var(x, t)+1))
+          if x in p.counts: b_.append(TxStoreCtr(p.counts[x]+4*t, p._count_var(x, t)+1))
           out.append(TxWhen(x.cond, b_))
         else:
           p_, b_ = self._emit_trisc_stmt(x, t, l)
@@ -657,61 +669,61 @@ class TileEmitter(KernelPlan):
           # Shared LRegs and macro configuration may change at every handoff.
           # Keep setup inside the wait/post pair and disable per-thread reuse.
           for item in b_:
-            if self.shared_sfpu and isinstance(item, TxSfpuSetup): out.extend(tx(*item.words, dst_mask=0))
+            if p.shared_sfpu and isinstance(item, TxSfpuSetup): out.extend(tx(*item.words, dst_mask=0))
             else: out.append(item)
         out.extend(self._tx_post(k.posts))
       return pre, out
-    pre, out = walk(self.root, self.schedules[t].body)
-    start = [TxWhen(cond, tx(tt.SEMINIT(max=15, init=n, sems=1 << i), dst_mask=0))
-             for (i,c,n),cond in self.sem_init.items() if c == t]
+    pre, out = walk(p.lowered, st.body)
+    start = [TxWhen(cond, tx(tt.SEMINIT(max=15, init=n, sems=1 << i), dst_mask=0)) for i, n, cond in st.sem_inits]
     work = [*start, *pre, *out]
-    if not isinstance(self.cores_sym, Const) and work:
-      cid = Var("core_id", 0, max(0, self.cores - 1), "special")
-      work = [TxWhen(cid < self.cores_sym, work)]
+    if not isinstance(p.cores_sym, Const) and work:
+      cid = Var("core_id", 0, max(0, p.cores - 1), "special")
+      work = [TxWhen(cid < p.cores_sym, work)]
     return work
 
   def _var_resolver(self, t:int) -> Callable[[RV32Builder, Var], Any]:
+    p = self.prog
     def resolve(b:RV32Builder, v:Var):
       if v.kind == "count": return b.ld(ZERO, int(v.ref))
-      if v.kind == "scalar": return b.ld(b.eval_sym(self.l1_addr(v.ref, t)), 0)
-      if v.kind == "addr": return b.eval_sym(self.l1_addr(v.ref, t))
+      if v.kind == "scalar": return b.ld(b.eval_sym(p.l1_addr(v.ref, t)), 0)
+      if v.kind == "addr": return b.eval_sym(p.l1_addr(v.ref, t))
       raise KeyError(f"unbound Var {v} on {NAMES[t]}")
     return resolve
 
   def _reads_more(self) -> bool:
-    # The third DRAM endpoint goes to NoC0 or NoC1. Only multicast leaders
-    # read DRAM, and a NoC1 multicast competes with stores for that endpoint.
+    p = self.prog
     moved = [0, 0]
-    def go(l:Loop|When, n:int):
+    def go(l:Scope, n:int):
       for x in l.body:
-        if isinstance(x, (Loop, When)): go(x, n * node_trips(x))
+        if isinstance(x, Scope): go(x, n * x.trips)
         elif isinstance(x, Copy) and x.src.buf.dram:
-          size = n * int(x.dst.nbytes) * self.bufs[x.dst.buf].core_mask.bit_count()
+          size = n * int(x.dst.nbytes) * p.bufs[x.dst.buf].core_mask.bit_count()
           if isinstance(x.route, Group): moved[x.route.noc] += size // max(1, x.route.n.vmax)
           else: moved[0] += size
         elif isinstance(x, Copy) and x.dst.buf.dram:
-          moved[1] += 2 * n * int(x.src.nbytes) * self.bufs[x.src.buf].core_mask.bit_count()
-    go(self.root, 1)
+          moved[1] += 2 * n * int(x.src.nbytes) * p.bufs[x.src.buf].core_mask.bit_count()
+    go(p.lowered, 1)
     return moved[0] > moved[1]
 
   def _assemble(self):
+    p = self.prog
     self._lid = itertools.count(1 << 20)
     special = {"core_id": cfg.CORE_ID, "core_x": cfg.CORE_X, "core_y": cfg.CORE_Y}
     img, sizes = Image(), {}
-    img.active = self.cores
+    img.active = p.cores
     img.flags = PROG_READ_PORTS if self._reads_more() else 0
-    if self.exchange_bytes:
+    if p.exchange_bytes:
       img.flags |= PROG_EXCHANGE
-      img.exchange = (self.exchange_bytes, self.rounds)
-    img.bss = (KERNEL_CTRL, KERNEL_CTRL + self.ctrl)
+      img.exchange = (p.exchange_bytes, p.rounds)
+    img.bss = (KERNEL_CTRL, KERNEL_CTRL + p.ctrl)
     entries: dict[int, int] = {}
     asms: dict[int, list[RInst]] = {}
     for t in (BRISC, NCRISC, UNPACK, MATH, PACK):
-      b = RV32Builder(special=special, kernargs=self.kernargs, var_resolver=self._var_resolver(t))
+      b = RV32Builder(special=special, kernargs=p.kernargs, var_resolver=self._var_resolver(t))
       if t < BRISC:
         stream = self._build_trisc(t)
-        if stream: lower_trisc(stream, t, b, name=self.name, warnings=self.warnings)
-      else: emit_noc(self, t, b)
+        if stream: lower_trisc(stream, t, b, name=p.name, warnings=p.warnings)
+      else: emit_noc(p, t, b)
       code, alloc = assemble_rv32(b.insts, base=lambda sz: img.location(sz), gp_base=img.gp_base(),
                                   tp_base=cfg.INSTRN_BUF, put_rodata=img.put_rodata)
       sizes[t] = len(code)
@@ -721,20 +733,24 @@ class TileEmitter(KernelPlan):
     return binary, asms, sizes
 
   def compile(self) -> tuple[Program, dict[int, list[RInst]]]:
+    p = self.prog
     binary, asms, _ = self._assemble()
-    self._warn_unrolled(self.root.body)
-    if self.warnings and not getenv("TT_QUIET", 0):
-      for w in self.warnings: _warn_once(w)
-    scratch = tuple(max((p.at+p.size for p in self.bufs.values() if p.l1 and not p.is_param and p.core_mask >> c & 1),
-                        default=DATA_BASE) for c in range(self.cores))
-    prog = Program(binary, self.name, scratch)
+    self._warn_unrolled(p.lowered.body)
+    if p.warnings and not getenv("TT_QUIET", 0):
+      for w in p.warnings: _warn_once(w)
+    scratch = tuple(max((pb.at+pb.size for pb in p.bufs.values() if pb.l1 and not pb.is_param and pb.core_mask >> c & 1),
+                        default=DATA_BASE) for c in range(p.cores))
+    prog = Program(binary, p.name, scratch)
     if VIZ:
       from tinybh.viz import record_kernel
-      record_kernel(prog, self, asms)
+      record_kernel(prog, p, asms)
     return prog, asms
 
-def assemble_tile_kernel(k:Kernel, *, l1_limit:int=L1_END) -> tuple[Program, dict[int, list[RInst]]]:
-  return TileEmitter(k, l1_limit=l1_limit).compile()
+def emit_program(prog:StreamProgram) -> tuple[Program, dict[int, list[RInst]]]:
+  return ProgramEmitter(prog).compile()
 
-def compile_tile_kernel(k:Kernel, *, l1_limit:int=L1_END) -> Program:
-  return TileEmitter(k, l1_limit=l1_limit).compile()[0]
+def assemble_tile_kernel(k:Kernel, *, l1_limit:int|tuple[int,...]=L1_END) -> tuple[Program, dict[int, list[RInst]]]:
+  return emit_program(lower_kernel(k, l1_limit=l1_limit))
+
+def compile_tile_kernel(k:Kernel, *, l1_limit:int|tuple[int,...]=L1_END) -> Program:
+  return emit_program(lower_kernel(k, l1_limit=l1_limit))[0]

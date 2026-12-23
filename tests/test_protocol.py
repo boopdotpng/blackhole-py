@@ -3,8 +3,7 @@ from dataclasses import replace
 import unittest
 from tinybh import (SRAM, Gather, Row, Send, Tile, all_cores, barrier, bf16, coord, copy, core, f32, full, kernel,
                     load, loop, pack, reg, sram, where)
-from tinybh.kernel import BRISC, NCRISC, PACK, CompileError, TileEmitter
-from tinybh.kernel.protocol import verify_lowering
+from tinybh.kernel import BRISC, NCRISC, PACK, CompileError, CounterTransport, emit_program, lower_kernel, verify_streams
 from tinybh.kernel.sym import Const
 from tinybh.kernel.sync import Counter, verify_sync
 
@@ -17,13 +16,13 @@ def waves(x:Tile[bf16,2,6], *, varying=False):
 
 class Protocol(unittest.TestCase):
   def reject(self, plan, t, program):
-    programs = list(plan.schedules)
+    programs = list(plan.streams)
     programs[t] = program
-    with self.assertRaises(CompileError): verify_lowering(plan, tuple(programs))
+    with self.assertRaises(CompileError): verify_streams(plan, tuple(programs))
 
   def test_firmware_must_implement_the_same_ring(self):
-    e = TileEmitter(waves.trace())
-    p = e.schedules[BRISC]
+    e = lower_kernel(waves.trace())
+    p = e.streams[BRISC]
     outer, = p.body
     inner, fence = outer.body
     sp, = inner.streams
@@ -37,42 +36,43 @@ class Protocol(unittest.TestCase):
     self.reject(e,BRISC,replace(p,body=(replace(outer,body=(fence,inner)),)))
     self.reject(e,BRISC,replace(p,exit=()))
     self.reject(e,BRISC,replace(p,retire=p.retire[:-1]))
-    with self.assertRaises(CompileError): verify_lowering(e,e.schedules[:-1])
+    with self.assertRaises(CompileError): verify_streams(e,e.streams[:-1])
 
   def test_final_partial_wave_uses_completed_visit_count(self):
-    e = TileEmitter(waves.trace(varying=True))
-    p = e.schedules[BRISC]
+    e = lower_kernel(waves.trace(varying=True))
+    p = e.streams[BRISC]
     count = p.exit[0].counter.target
     self.assertGreaterEqual(count.vmax, 3)
     for n in range(4):
       self.assertEqual([w.counter.target.eval({count:n}) for w in p.retire], [(n+1)//2,n//2])
-    e.compile()
+    emit_program(e)
 
   def test_unpublished_remote_data_must_land(self):
     @kernel(cores=2)
     def once(x:Tile[f32]): load(x,route=all_cores(0))
-    e = TileEmitter(once.trace())
-    p = e.schedules[BRISC]
+    e = lower_kernel(once.trace())
+    p = e.streams[BRISC]
     step, = p.body
     self.assertEqual(step.landed[0].counter, Counter(step.streams[0].share.flag,Const(1)))
     self.reject(e,BRISC,replace(p,body=(replace(step,landed=()),)))
 
   def test_physical_handoffs(self):
-    e = TileEmitter(waves.trace())
-    p = e.schedules[PACK]
+    e = lower_kernel(waves.trace())
+    p = e.streams[PACK]
     outer, = p.body
     inner, fence = outer.body
     packer, = inner.body
     self.assertTrue(packer.waits and packer.posts)
-    self.assertIs(inner.binding.body[-1], packer.binding)
-    self.assertIn(inner.binding.body[-2].outputs[0], packer.binding.inputs)
+    self.assertIs(inner.op.body[-1], packer.op)
+    self.assertIn(e.provenance.writes[inner.op.body[-2]][0], e.provenance.reads[packer.op])
     for step in (replace(packer,waits=()), replace(packer,posts=()), replace(packer,waits=packer.waits*2)):
       self.reject(e,PACK,replace(p,body=(replace(outer,body=(replace(inner,body=(step,)),fence)),)))
     with self.assertRaisesRegex(CompileError, "initial semaphore"):
-      verify_sync(e.root,e.es,e.sem,e.ctr,e.progress,{},cores=e.cores)
-    edge = next(iter(e.ctr))
+      verify_sync(e.lowered, list(e.channels), {}, cores=e.cores)
+    idx = next(i for i, ch in enumerate(e.channels) if isinstance(ch.transport, CounterTransport))
+    bad = [replace(ch, transport=replace(ch.transport, addr=0)) if i == idx else ch for i, ch in enumerate(e.channels)]
     with self.assertRaisesRegex(CompileError, "counter address"):
-      verify_sync(e.root,e.es,e.sem,{**e.ctr,edge:0},e.progress,e.sem_init,cores=e.cores)
+      verify_sync(e.lowered, bad, e.sem_init, cores=e.cores)
 
   def test_changing_peers_require_matching_history(self):
     @kernel(cores=2)
@@ -84,11 +84,11 @@ class Protocol(unittest.TestCase):
           peer = where(i == 0,0,coord(0,1-core.id))
           copy(x,y,route=Send(peer,peer))
     with self.assertRaisesRegex(CompileError, "visit counts"): swap.compile(skew=True)
-    e = TileEmitter(swap.trace(skew=False))
+    e = lower_kernel(swap.trace(skew=False))
     send, = e.sends.values()
     self.assertTrue(send.varying)
     self.assertEqual(send.credit_addr.bounds, (send.credits,send.credits+16))
-    p = e.schedules[NCRISC]
+    p = e.streams[NCRISC]
     outer, = p.body
     inner, = outer.body
     step, = inner.body
@@ -104,7 +104,7 @@ class Protocol(unittest.TestCase):
       else: copy(x,sram(Row[f32]),route=Gather(coord(0,0)),where=core.id == 1)
     for mode,error in [('race','overlaps'), ('alignment','modulo 16')]:
       with self.assertRaisesRegex(CompileError,error): peer.compile(mode=mode)
-    count, = TileEmitter(peer.trace(mode='gather')).arrivals.values()
+    count, = lower_kernel(peer.trace(mode='gather')).arrivals.values()
     self.assertEqual([count.eval(dict(core_id=c)) for c in range(2)], [1,0])
 
   def test_index_escape_and_counter_overflow(self):

@@ -1,19 +1,18 @@
-"""Emit BRISC and NCRISC programs from the verified schedule."""
+"""Emit BRISC and NCRISC RV32 programs from a verified StreamProgram."""
 from __future__ import annotations
 import struct
 from typing import cast
 from tinybh.hw import cfg
 from tinybh.kernel.asm import RInst, RV32Builder, S0, ZERO, _s32
-from tinybh.kernel.ir import Atomic, Barrier, BRISC, Copy, Gather, Group, LINK, Loop, NCRISC, Send, When
+from tinybh.kernel.ir import Atomic, Barrier, BRISC, Copy, Gather, Group, LINK, NCRISC, Scope, Send
 from tinybh.kernel.place import CompileError
 from tinybh.kernel.sym import Const, Sym, Var, sym
 from tinybh.kernel.stream import STREAM_BYTES, STREAM_MAX_DIMS, STREAM_PEER, Stream
-from tinybh.kernel.protocol import SendPlan
+from tinybh.kernel.streams import NAMES, SendPlan, StreamProgram
 from tinybh.kernel.sync import Counter
 from tinybh.kernel.view import Buf
-from tinybh.kernel.plan import KernelPlan, NAMES
 
-def _noc_ptr(plan:KernelPlan, b:RV32Builder, buf:Buf):
+def _noc_ptr(plan:StreamProgram, b:RV32Builder, buf:Buf):
   rd = b.vreg()
   b.emit(RInst("addi", rd=rd, rs1=S0, imm=plan.kernargs[buf.slot]))
   return rd
@@ -28,7 +27,7 @@ def _post(b:RV32Builder, counters):
   for c in counters: b.st(ZERO, b.eval_sym(c.target), c.addr)
   b.emit(RInst("fence"))
 
-def _share(plan:KernelPlan, b:RV32Builder, spec:Stream, t:int):
+def _share(plan:StreamProgram, b:RV32Builder, spec:Stream, t:int):
   s, g, share = spec.s, spec.s.route, spec.share
   first, depth = spec.first, spec.pb.depth
   if share.rendezvous:
@@ -39,7 +38,7 @@ def _share(plan:KernelPlan, b:RV32Builder, spec:Stream, t:int):
     _emit_stream_multi(plan, b, (spec,), t)
   b.gate(g.me.eq(g.lead), lead)
 
-def _emit_stream_multi(plan:KernelPlan, b:RV32Builder, specs:tuple[Stream,...], t:int) -> None:
+def _emit_stream_multi(plan:StreamProgram, b:RV32Builder, specs:tuple[Stream,...], t:int) -> None:
   args_base = plan.stream_args[t]
   for k, sp in enumerate(specs):
     s, dram, pb = sp.s, sp.dram, sp.pb
@@ -92,7 +91,7 @@ def _emit_stream_multi(plan:KernelPlan, b:RV32Builder, specs:tuple[Stream,...], 
   b.emit(RInst("fence"))
   b.call(cfg.FW_STREAM, b.li(args_base), b.li(len(specs)))
 
-def _emit_send(plan:KernelPlan, b:RV32Builder, s:Copy, send:SendPlan):
+def _emit_send(plan:StreamProgram, b:RV32Builder, s:Copy, send:SendPlan):
   # The receiver lends a slot to the sender. The flag travels behind the
   # payload on the same virtual channel, so it can also publish the result.
   g, arrival = s.route, send.arrival
@@ -107,7 +106,7 @@ def _emit_send(plan:KernelPlan, b:RV32Builder, s:Copy, send:SendPlan):
     b.call(cfg.FW_WAIT, ZERO, ZERO)
     b.gate(g.frm.ne(0), lambda: _wait(b,arrival))
 
-def _emit_gather(plan:KernelPlan, b:RV32Builder, s:Copy):
+def _emit_gather(plan:StreamProgram, b:RV32Builder, s:Copy):
   arrival, noc1 = plan.sent[s], 1 << 24
   b.gate(s.route.to.ne(0), lambda: (
     b.call(cfg.FW_SEND, b.eval_sym(s.route.to), b.eval_sym(plan.l1_addr(s.dst, NCRISC)),
@@ -116,7 +115,7 @@ def _emit_gather(plan:KernelPlan, b:RV32Builder, s:Copy):
     b.call(cfg.FW_INC, b.li(arrival), b.eval_sym(s.route.to + noc1))))
   b.gate(plan.arrivals[s].ne(0), lambda: b.call(cfg.FW_WAIT, b.li(arrival), b.eval_sym(plan.arrivals[s])))
 
-def _emit_bcast_l1(plan:KernelPlan, b:RV32Builder, s:Copy|Barrier, t:int):
+def _emit_bcast_l1(plan:StreamProgram, b:RV32Builder, s:Copy|Barrier, t:int):
   # Rendezvous on the local worker first, then the group's leader. Every
   # arrival and release is monotonic, including repeated barriers in loops.
   g, line, target = s.route, plan.sent[s], plan.epoch(plan.path[s], t)+1
@@ -138,13 +137,13 @@ def _emit_bcast_l1(plan:KernelPlan, b:RV32Builder, s:Copy|Barrier, t:int):
     b.call(cfg.FW_WAIT, b.li(line), b.eval_sym(target))))
   b.gate(g.me.eq(g.lead), leader)
 
-def _emit_exchange(plan:KernelPlan, b:RV32Builder, s:Copy):
+def _emit_exchange(plan:StreamProgram, b:RV32Builder, s:Copy):
   b.call(cfg.FW_EXCHANGE, b.eval_sym(plan.l1_addr(s.src, BRISC)), b.eval_sym(plan.l1_addr(s.dst, BRISC)),
          b.li(int(s.src.nbytes)), b.li(plan.cores), b.li(plan.exchange_ctrl))
   b.emit(RInst("fence"))
 
-def emit_noc(plan:KernelPlan, t:int, b:RV32Builder):
-  program = plan.schedules[t]
+def emit_noc(plan:StreamProgram, t:int, b:RV32Builder):
+  program = plan.streams[t]
   def finish(waits, drain=False):
     if waits and drain: b.call(cfg.FW_WAIT, ZERO, ZERO)
     for w in waits: b.gate(w.cond, lambda: _wait(b,w.counter))
@@ -154,21 +153,21 @@ def emit_noc(plan:KernelPlan, t:int, b:RV32Builder):
       b.emit(RInst("fence"))
   def walk(steps):
     for k in steps:
-      x = k.node
+      x = k.op
       for c in k.waits: _wait(b,c)
       if k.streams:
         if isinstance(x,Copy) and k.streams[0].share: _share(plan,b,k.streams[0],t)
         else: _emit_stream_multi(plan,b,k.streams,t)
         finish(k.retire,drain=True)
-        if isinstance(x,Loop): advance(x,sym(x.n))
-      elif isinstance(x, Loop):
+        if isinstance(x, Scope) and x.is_loop: advance(x, sym(x.n))
+      elif isinstance(x, Scope) and x.is_loop:
         b.loop(x.var, x.n, lambda _: walk(k.body))
-        advance(x,sym(x.n))
-      elif isinstance(x, When):
+        advance(x, sym(x.n))
+      elif isinstance(x, Scope):
         def gated():
           walk(k.body)
-          advance(x,1)
-        b.gate(x.cond,gated)
+          advance(x, 1)
+        b.gate(x.cond, gated)
       elif isinstance(x, Barrier) or isinstance(x.route, Group): _emit_bcast_l1(plan,b,x,t)
       elif isinstance(x.route, Atomic):
         b.call(cfg.FW_WAIT, ZERO, ZERO)

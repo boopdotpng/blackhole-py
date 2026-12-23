@@ -1,13 +1,15 @@
-"""Physical Dst row tracking and l1_floor-aware L1/Dst ring placement for TileIR."""
+"""Physical Dst row tracking and l1_floor-aware L1/Dst ring placement."""
 from __future__ import annotations
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 import functools, math
 from typing import Any, Callable
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, L1Overflow
-from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Loop, Node, PACK, Pack, Sfpu, Stmt,
-                              UNPACK, Unpack, When, ZeroDst, bind_lane, effect, iter_stmts, node_stmts, scalar_views)
+from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Node, PACK, Pack,
+                              Scope, Sfpu, Stmt, UNPACK, Unpack, ZeroDst, bind_lane, effect, iter_stmts, node_stmts,
+                              scalar_views)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only, sided
 from tinybh.kernel.view import Buf, View
 
@@ -54,7 +56,7 @@ Held = frozenset[tuple[tuple[Any, Buf|None], frozenset[tuple[Sym, bool]]]]
 UNWRITTEN: Held = frozenset({((None, None), frozenset())})
 
 class DstState:
-  """Tracks what each physical Dst row holds across Loop/When control flow."""
+  """Tracks what each physical Dst row holds across Scope control flow."""
   def __init__(self, fail:Callable[[str], None]):
     self.rows: dict[int, Held] = {}
     self.fail = fail
@@ -96,7 +98,7 @@ class DstState:
 @dataclass(eq=False)
 class PlacedBuf:
   buf: Buf
-  path: tuple[Loop|When, ...]    # enclosing Loop/When chain (root sentinel first)
+  path: tuple[Scope, ...]        # enclosing Scope chain (root sentinel first)
   depth: int = 1
   at: int = -1                   # L1 byte address or Dst logical row (16 * tile_slot)
   phys: frozenset[int] = frozenset()
@@ -111,13 +113,6 @@ class PlacedBuf:
     if (self.core_mask & o.core_mask) == 0: return False
     return self.at < o.at + o.size and o.at < self.at + self.size if self.l1 else bool(self.all_phys & o.all_phys)
 
-def max_trips(n:int|Sym) -> int: return n if isinstance(n, int) else max(0, int(n.vmax))
-def node_trips(x:Loop|When) -> int: return max_trips(x.n) if isinstance(x, Loop) else 1
-def may_skip(x:Node) -> bool:
-  if isinstance(x, When): return not (isinstance(x.cond, Const) and bool(x.cond.val))
-  if isinstance(x, Loop): return (x.n if isinstance(x.n, int) else x.n.vmin) < 1
-  return False
-
 @functools.lru_cache(maxsize=4096)
 def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
   out: list[Buf] = []
@@ -125,59 +120,60 @@ def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
     if b not in out and not b.dram: out.append(b)
   return tuple(out)
 
-def around(root:Loop, *bufs:Buf) -> tuple[Loop|When, ...]:
-  path: list[Loop|When] = [root]
+def around(root:Scope, *bufs:Buf) -> tuple[Scope, ...]:
+  path: list[Scope] = [root]
   want = set(bufs)
-  while len(c:=[x for x in path[-1].body if any(b in want for s in node_stmts(x) for b in stmt_bufs(s))]) == 1 and isinstance(c[0], (Loop, When)):
+  while len(c:=[x for x in path[-1].body if any(b in want for s in node_stmts(x) for b in stmt_bufs(s))]) == 1 and isinstance(c[0], Scope):
     path.append(c[0])
   return tuple(path)
 
-def items_in(scope:Loop|When, b:Buf) -> list[int]:
+def items_in(scope:Scope, b:Buf) -> list[int]:
   return [i for i, x in enumerate(scope.body) if any(b in stmt_bufs(s) for s in node_stmts(x))]
 
-def interleaved(root:Loop, x:Buf, y:Buf) -> bool:
+def interleaved(root:Scope, x:Buf, y:Buf) -> bool:
   scope = around(root, x, y)[-1]
   ix, iy = items_in(scope, x), items_in(scope, y)
   return not (max(ix) < min(iy) or max(iy) < min(ix))
 
 # **** Core-guard normalization & auto-placement for Dst & L1 ****
 
-def normalize_core_whens(nodes:list[Node], cores:int, mask:int|None=None) -> list[Node]:
-  """Eliminate dead/tautological core-only Whens and hoist disjoint core-only Whens out of Loops."""
+def normalize_core_scopes(nodes:Iterable[Node], cores:int, mask:int|None=None) -> tuple[Node, ...]:
+  """Eliminate dead/tautological core-only guards and hoist disjoint core-only guards out of loops."""
   if mask is None: mask = (1 << max(1, cores)) - 1
   out: list[Node] = []
   for x in nodes:
-    if isinstance(x, When):
+    if isinstance(x, Scope) and x.is_guard:
       sub = mask & core_mask_upper(x.cond, cores, GRID_ROWS)
       if sub == 0: continue
-      nb = normalize_core_whens(x.body, cores, sub)
+      nb = normalize_core_scopes(x.body, cores, sub)
       if not nb: continue
       exact = eval_core_mask(x.cond, cores, GRID_ROWS)
       if exact is not None and (mask & exact) == mask:
         out.extend(nb)
       else:
-        out.append(When(x.cond, nb))
-    elif isinstance(x, Loop):
-      nb = normalize_core_whens(x.body, cores, mask) if max_trips(x.n) else []
+        out.append(Scope.guard(x.cond, nb))
+    elif isinstance(x, Scope):
+      nb = normalize_core_scopes(x.body, cores, mask) if x.trips else ()
       if not nb: continue
-      ws = [z for z in nb if isinstance(z, When) and is_core_only(z.cond)]
+      ws = [z for z in nb if isinstance(z, Scope) and z.is_guard and is_core_only(z.cond)]
       if len(ws) == len(nb):
         ms = [mask & core_mask_upper(z.cond, cores, GRID_ROWS) for z in ws]
         if sum(m.bit_count() for m in ms) == functools.reduce(int.__or__, ms, 0).bit_count():
-          out.extend(When(z.cond, [replace(x, body=z.body)]) for z in ws)
+          out.extend(Scope.guard(z.cond, (x.with_body(z.body),)) for z in ws)
           continue
-      out.append(replace(x, body=nb))
+      out.append(x.with_body(nb))
     else:
       out.append(x)
-  return out
+  return tuple(out)
 
-def reuse_dst(body:list[Node]) -> list[Node]:
+def reuse_dst(body:Iterable[Node]) -> tuple[Node, ...]:
   """A pointwise operation can overwrite a dying, equally shaped operand.
   Only merge whole allocations defined in the same block. In particular, the
   last textual use of an outer value in a loop is not its last dynamic use.
   """
+  seq = tuple(body)
   first, last, aliases = {}, {}, {}
-  for s in iter_stmts(body):
+  for s in iter_stmts(seq):
     for b in stmt_bufs(s):
       first.setdefault(b, s)
       last[b] = s
@@ -186,8 +182,8 @@ def reuse_dst(body:list[Node]) -> list[Node]:
   def walk(nodes):
     local = set()
     for s in nodes:
-      if isinstance(s, (Loop, When)):
-        yield replace(s, body=list(walk(s.body)))
+      if isinstance(s, Scope):
+        yield s.with_body(walk(s.body))
         continue
       if isinstance(s, Sfpu):
         dst = s.dst.buf
@@ -208,15 +204,16 @@ def reuse_dst(body:list[Node]) -> list[Node]:
         updates = {k:remap(v) for k in ('src','dst') if isinstance(v:=getattr(s,k,None), View) and v.buf.dst}
         yield replace(s, **updates) if updates else s
       local.update(b for b in s.writes if b.dst and first[b] is s)
-  return list(walk(body))
+  return tuple(walk(seq))
 
-def collect_bufs(root:Loop, cores:int=1) -> dict[Buf, PlacedBuf]:
+def collect_bufs(root:Scope, cores:int=1) -> dict[Buf, PlacedBuf]:
   bufs: dict[Buf, PlacedBuf] = {}
   all_mask = (1 << max(1, cores)) - 1
-  def walk(l:Loop|When, mask:int):
+  def walk(l:Scope, mask:int):
     for x in l.body:
-      if isinstance(x, When): walk(x, mask & core_mask_upper(x.cond, cores, GRID_ROWS))
-      elif isinstance(x, Loop):
+      if isinstance(x, Scope) and x.is_guard:
+        walk(x, mask & core_mask_upper(x.cond, cores, GRID_ROWS))
+      elif isinstance(x, Scope):
         if isinstance(x.n, Sym):
           for v in scalar_views(x.n):
             b = v.buf
@@ -232,7 +229,7 @@ def collect_bufs(root:Loop, cores:int=1) -> dict[Buf, PlacedBuf]:
   walk(root, all_mask)
   return bufs
 
-def place_dst(root:Loop, bufs:dict[Buf, PlacedBuf]):
+def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
   bs = [p for p in bufs.values() if not p.l1]
   if not bs: return
   prog = iter_stmts(root.body)
@@ -279,7 +276,7 @@ def place_dst(root:Loop, bufs:dict[Buf, PlacedBuf]):
       for p in comp:
         if p.depth == 0: p.depth = d
       continue
-    loops = len({p.path for p in comp}) == 1 and prod(node_trips(l) for l in comp[0].path) > 1
+    loops = len({p.path for p in comp}) == 1 and prod(l.trips for l in comp[0].path) > 1
     not_acc = all(p.buf not in next(s for s in prog if p.buf in stmt_bufs(s)).reads for p in comp)
     handoff = any(len({s.risc for s in prog if p.buf in stmt_bufs(s)}) > 1 for p in comp)
     slots32 = sum(int(prod(p.buf.shape[:-2])) * (2 if wide(p.buf.dtype) else 1) for p in comp)
@@ -288,19 +285,19 @@ def place_dst(root:Loop, bufs:dict[Buf, PlacedBuf]):
     if d == 2: auto_comps.append(comp)
 
   # Live intervals extended across loops
-  loop_spans: list[tuple[Loop, int, int]] = []
-  def walk_spans(l:Loop|When):
+  loop_spans: list[tuple[Scope, int, int]] = []
+  def walk_spans(l:Scope):
     lo_ops = iter_stmts(l.body)
-    if isinstance(l, Loop) and lo_ops: loop_spans.append((l, idx_of[lo_ops[0]], idx_of[lo_ops[-1]]))
+    if l.is_loop and lo_ops: loop_spans.append((l, idx_of[lo_ops[0]], idx_of[lo_ops[-1]]))
     for x in l.body:
-      if isinstance(x, (Loop, When)): walk_spans(x)
+      if isinstance(x, Scope): walk_spans(x)
   walk_spans(root)
   lives: dict[PlacedBuf, tuple[int, int]] = {}
   for p in bs:
     idxs = [i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)]
     lo, hi = min(idxs), max(idxs)
     for l, llo, lhi in loop_spans:
-      if max_trips(l.n) > 1 and any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
+      if l.trips > 1 and any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
         lo, hi = min(lo, llo), max(hi, lhi)
     lives[p] = (lo, hi)
 
@@ -381,7 +378,7 @@ class _ValiditySeed(Sfpu):
   """A compiler-generated padding write, never a definition of the user's value."""
   __slots__ = ()
 
-def seed_dst_validity(root:Loop) -> frozenset[Buf]:
+def seed_dst_validity(root:Scope) -> tuple[Scope, frozenset[Buf]]:
   """Wide writers set only one valid bit per row pair. Seed both before first use.
 
   Do this before placement and synchronization so the write gets a real lifetime
@@ -393,29 +390,36 @@ def seed_dst_validity(root:Loop) -> frozenset[Buf]:
   prog = iter_stmts(root.body)
   short = {v.buf for s in prog if effect(s).live for v in s.read_views if v.buf.dst and v.buf.shape[-2] < 4}
   def pad(body):
-    for i in reversed(range(len(body))):
-      s = body[i]
-      if isinstance(s, (Loop,When)): pad(s.body)
-      elif isinstance(s, (Unpack,Mov)) and effect(s).rows < 4 and any(b in short for b in s.writes):
-        seed = _ValiditySeed(s.dst, LConst(0.,s.dst.dtype))
-        body.insert(i, seed)
-        seeds.add(seed.dst.buf)
-  if short: pad(root.body)
+    out = []
+    for s in body:
+      if isinstance(s, Scope): out.append(s.with_body(pad(s.body)))
+      else:
+        if isinstance(s, (Unpack, Mov)) and effect(s).rows < 4 and any(b in short for b in s.writes):
+          seed = _ValiditySeed(s.dst, LConst(0., s.dst.dtype))
+          out.append(seed)
+          seeds.add(seed.dst.buf)
+        out.append(s)
+    return tuple(out)
+  if short: root = root.with_body(pad(root.body))
   for b in dict.fromkeys(v.buf for s in prog for v in s.read_views
                          if v.buf.dst and wide(v.buf.dtype) and not wide(v.dtype)):
     check(b.numel % 1024 == 0, "narrow Dst read escapes backing storage. Allocate a multiple of four wide faces")
     view = View(b, (b.numel // 128, 16, 16), Const(0), (256, 16, 1), dtypes.bfloat16)
     seed = _ValiditySeed(view, LConst(0., dtypes.bfloat16))
-    scope = around(root, b)[-1]
-    scope.body.insert(items_in(scope, b)[0], seed)
+    target = around(root, b)[-1]
+    pos = items_in(target, b)[0]
+    def insert_in(sc:Scope) -> Scope:
+      if sc is target: return sc.with_body((*sc.body[:pos], seed, *sc.body[pos:]))
+      return sc.with_body(insert_in(x) if isinstance(x, Scope) else x for x in sc.body)
+    root = insert_in(root)
     seeds.add(seed.dst.buf)
-  return frozenset(seeds)
+  return root, frozenset(seeds)
 
-def _walk_dst(root:Loop, st:DstState, visit):
+def _walk_dst(root:Scope, st:DstState, visit):
   """Join skipped branches and loop backedges in both logical and physical row analyses."""
-  def walk(l:Loop|When):
+  def walk(l:Scope):
     for x in l.body:
-      if isinstance(x, When):
+      if isinstance(x, Scope) and x.is_guard:
         if isinstance(x.cond, Const):
           if x.cond.val: walk(x)
           continue
@@ -423,8 +427,8 @@ def _walk_dst(root:Loop, st:DstState, visit):
         st.assume(x.cond)
         walk(x)
         st.either(x.cond, before)
-      elif isinstance(x, Loop):
-        mt = max_trips(x.n)
+      elif isinstance(x, Scope):
+        mt = x.trips
         if mt <= 0: continue
         before = dict(st.rows)
         while True:
@@ -436,17 +440,17 @@ def _walk_dst(root:Loop, st:DstState, visit):
           st.join(top)
           if st.rows == top: break
         st.rows = end
-        if not isinstance(x.n, int) and x.n.vmin < 1: st.join(before)
+        if x.may_skip: st.join(before)
       else: visit(x)
   walk(root)
 
-def lower_fills(root:Loop):
+def lower_fills(root:Scope) -> Scope:
   """A fill stays virtual until a read observes it. ZEROACC means zero for
   arithmetic and packing, minus infinity for GMPOOL, and is invalid for SFPU.
   Decide this on logical rows before allocating space for the chosen writer.
   """
   fills = {s.dst.buf for s in iter_stmts(root.body) if isinstance(s,Fill)}
-  if not fills: return
+  if not fills: return root
   st, used, materialize = DstState(None), set(), set()
   def rows(v):
     check(isinstance(v.offset, Const), f"Dst offset must be constant: {v.render()}")
@@ -470,15 +474,15 @@ def lower_fills(root:Loop):
   _walk_dst(root,st,visit)
   def lower(body):
     for s in body:
-      if isinstance(s,(Loop,When)):
-        inner = list(lower(s.body))
-        if inner: yield replace(s,body=inner)
+      if isinstance(s, Scope):
+        inner = tuple(lower(s.body))
+        if inner: yield s.with_body(inner)
       elif not isinstance(s,Fill): yield s
       elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread)
       elif s in used: yield ZeroDst(s.dst)
-  root.body[:] = lower(root.body)
+  return root.with_body(lower(root.body))
 
-def check_dst(root:Loop, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
+def check_dst(root:Scope, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   """Verify physical Dst rows are written before read with matching format; returns ZeroDsts read by SFPU."""
   def fail(msg): raise CompileError(f"TT: {msg}")
   st, unseen = DstState(fail), set[ZeroDst]()
@@ -513,7 +517,7 @@ def _buf_tag(p:PlacedBuf) -> str:
   return f"{nm} ({p.buf.origin})" if p.buf.origin else nm
 
 def _scope_tag(p:PlacedBuf) -> str:
-  parts = [f"loop {n.var.name}" if isinstance(n, Loop) else f"if {n.cond.render()}" for n in p.path[1:]]
+  parts = [f"loop {n.var.name}" if n.is_loop else f"if {n.cond.render()}" for n in p.path[1:]]
   return " / ".join(parts) if parts else "kernel"
 
 def _fmt_l1_table(items:list[PlacedBuf], cores:int) -> str:
@@ -525,7 +529,7 @@ def _fmt_l1_table(items:list[PlacedBuf], cores:int) -> str:
                  f"[{fmt_core_mask(p.core_mask, cores, GRID_ROWS)}; {_scope_tag(p)}]{at_s}")
   return "\n".join(lines)
 
-def _happens_before(root:Loop) -> list[int]:
+def _happens_before(root:Scope) -> list[int]:
   """Guaranteed predecessors in iter_stmts order, for L1 lifetime reuse.
 
   A conditional producer may order operations inside its own block. It
@@ -534,8 +538,8 @@ def _happens_before(root:Loop) -> list[int]:
   hb = []
   def walk(body, risc, writes):
     for s in body:
-      if isinstance(s, (Loop,When)):
-        if may_skip(s): walk(s.body, risc.copy(), writes.copy())
+      if isinstance(s, Scope):
+        if s.may_skip: walk(s.body, risc.copy(), writes.copy())
         else: walk(s.body, risc, writes)
         continue
       before = risc.get(s.risc, 0)
@@ -546,7 +550,7 @@ def _happens_before(root:Loop) -> list[int]:
   walk(root.body, {}, {})
   return hb
 
-def place_l1(root:Loop, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l1_limit:int=L1_END, cores:int=1) -> int:
+def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l1_limit:int=L1_END, cores:int=1) -> int:
   """Core-mask-aware, deterministic L1 allocator from `data_base` up to `l1_limit` with `d=auto` (depth==0) cranking."""
   bs = [p for p in bufs.values() if p.l1 and not p.is_param]
   limits = (l1_limit,)*cores if isinstance(l1_limit, int) else tuple(l1_limit)
@@ -584,7 +588,7 @@ def place_l1(root:Loop, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l
     limit = ends[p]
     budget = limit - data_base
     if p.buf.depth is None:
-      trips = prod(node_trips(l) for l in p.path)
+      trips = prod(l.trips for l in p.path)
       if trips > 1 and len(riscs[p]) > 1 and not carries[p] and p.buf not in incoming:
         cap = (1 << 18) if has_tensix[p] else budget
         max_d = max(1, min(trips, 8, budget // max(1, p.slot_bytes), max(2, cap // max(1, p.slot_bytes))))
@@ -615,9 +619,9 @@ def place_l1(root:Loop, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l
     earlier, later = (o, b) if io[-1] < ib[0] else (b, o)
     if later.buf in incoming: return True
     if earlier in slabs and later in slabs and earlier.depth == later.depth == 1: return False
-    if earlier in waves and later in waves and prod(node_trips(l) for l in path) == 1: return False
+    if earlier in waves and later in waves and prod(l.trips for l in path) == 1: return False
     if not all((hb[w] >> u) & 1 for u in use_idxs[earlier] for w in write_idxs[later]): return True
-    if scope is not root and node_trips(scope) > 1 and not (riscs[later] <= writers[earlier]): return True
+    if scope is not root and scope.trips > 1 and not (riscs[later] <= writers[earlier]): return True
     if scope is root: return False
     if carries[o] or carries[b]: return True
     if (o.depth > 1 and o.path[-1] is scope) or (b.depth > 1 and b.path[-1] is scope): return True

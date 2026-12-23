@@ -477,11 +477,10 @@ class CommandGraph:
       self.ops.append(_Op("launch", card, "compute", timed, name or ir.name, len(self._launches)))
     # One graph value per storage, even if multiple argument views refer to it.
     # The launch list keeps the backing objects alive for the whole trace.
-    from tinybh.kernel.view import Buf
+    from tinybh.kernel.ir import iter_stmts
     slots = {i:id(x.storage) for i,x in enumerate(args) if isinstance(x, Tensor)}
     inputs = tuple(self._versions.setdefault(k, TensorVersion(len(self._versions), 0)) for i,k in slots.items() if i < n_inputs)
-    writes = dict.fromkeys(slots[v.place.slot] for b in ir.body for v in b.outputs
-                           if isinstance(v.place, Buf) and v.place.is_param)
+    writes = dict.fromkeys(slots[v.buf.slot] for s in iter_stmts(ir.body) for v in s.write_views if v.buf.is_param)
     for i,k in slots.items():
       if k in self._temps: self._temps[k].last = len(self._launches)
       if k not in writes: continue

@@ -1,14 +1,13 @@
 """Lower tile addresses to the firmware's nested DMA counters."""
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import Any, cast
 from tinybh.helpers import prod
-from tinybh.kernel.ir import Copy, Group, Loop, When, RISC_NAMES, scalar_views
+from tinybh.kernel.ir import Copy, Group, RISC_NAMES, Scope, scalar_views
 from tinybh.kernel.sync import Counter
-from tinybh.kernel.place import PlacedBuf, check, node_trips
+from tinybh.kernel.place import PlacedBuf, check
 from tinybh.kernel.sym import Bin, Const, Sym, Var, _split_add, _term_coeff, sym
 from tinybh.kernel.view import View
-if TYPE_CHECKING: from tinybh.kernel.plan import KernelPlan
 
 STREAM_MAX_DIMS, STREAM_MAX_STREAMS, STREAM_PEER, STREAM_BYTES = 6, 8, 1, 80
 
@@ -91,7 +90,7 @@ def _periodic(offset:Sym, v:Var):
   # the stream, including partial first and last rows of a worker shard.
   return offset.substitute({v:0}), [*dims,(Const(1),step)], start % period
 
-def stream_steps(offset:Sym, nest:tuple[Loop,...]):
+def stream_steps(offset:Sym, nest:tuple[Scope,...]):
   """Return starting byte offset, inner-first (count, step) pairs and initial phase."""
   dims = []
   for l in reversed(nest):
@@ -136,11 +135,11 @@ class Stream:
   l1_stride: int
   wait: Counter|None
   post: Counter|None
-  outer_path: tuple[Loop|When, ...]
+  outer_path: tuple[Scope, ...]
   share: Share|None
 
   @property
-  def repeats(self): return any(isinstance(l,Loop) for l in self.outer_path[1:])
+  def repeats(self): return any(l.is_loop for l in self.outer_path[1:])
 
   @property
   def peer_steps(self):
@@ -148,8 +147,8 @@ class Stream:
     if self.repeats: return self.total
     return (self.total - self.pb.depth).max(0)
 
-def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Counter|None, post:Counter|None,
-                   t:int, outer_before:tuple[Loop|When, ...]) -> tuple[Stream|None, str|None]:
+def analyze_stream(plan:Any, s:Copy, nest:tuple[Scope, ...], wait:Counter|None, post:Counter|None,
+                   t:int, outer_before:tuple[Scope, ...]) -> tuple[Stream|None, str|None]:
   is_read = s.src.buf.dram
   local, dram = (s.dst, s.src) if is_read else (s.src, s.dst)
   pb, sz, n = plan.bufs[local.buf], local.dtype.itemsize, int(local.nbytes)
@@ -189,7 +188,7 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Counter|
     l1_addr, depth_sym, slot_step = plan.l1_addr(local, t), Const(1), 0
   elif pb.path[-len(nest):] == nest and n * pb.depth == pb.size:
     outer_path = pb.path[:len(pb.path) - len(nest)]
-    if wait is None and (not is_read or prod(node_trips(l) for l in pb.path) > pb.depth):
+    if wait is None and (not is_read or prod(l.trips for l in pb.path) > pb.depth):
       return None, "missing back-pressure edge"
     if nest[0] in plan.counts:
       inner_prod: Sym = Const(1)
@@ -198,7 +197,7 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Counter|
     else: first = plan.epoch(outer_path, t) * total
     l1_addr, depth_sym, slot_step = plan.l1_base(pb), cast(Sym, Const(pb.depth)), pb.slot_bytes
   elif not isinstance(s.route, Group) and pb.path == outer_before and wait is None and post is None:
-    l1_rem, l1_coeffs = local.offset * sz, dict[Loop, int]()
+    l1_rem, l1_coeffs = local.offset * sz, dict[Scope, int]()
     for l in reversed(nest):
       lc = _linear_coeff(l1_rem, l.var)
       if lc is None: return None, "partial/outer-scoped L1 buffer"
@@ -218,18 +217,18 @@ def analyze_stream(plan:KernelPlan, s:Copy, nest:tuple[Loop, ...], wait:Counter|
   return Stream(s, dram, pb, rem, phase, tuple(merged), total, first, l1_addr, depth_sym, slot_step,
                 rows_out, row_bytes, pitch, l1_stride, wait, post, outer_path, share), None
 
-def loop_streams(plan:KernelPlan, loop:Loop, t:int, path:tuple[Loop|When,...], points) -> tuple[Stream,...]|None:
+def loop_streams(plan:Any, loop:Scope, t:int, path:tuple[Scope,...], points) -> tuple[Stream,...]|None:
   """Fuse the maximal perfect nest on this RISC without crossing any sync edge."""
   nest = [loop]
   while True:
     inner = nest[-1]
     body = [s for s in inner.body if t in plan.riscs[s]]
-    if len(body) != 1 or not isinstance(body[0], Loop) or body[0] in plan.counts or (body[0],t) in points: break
+    if len(body) != 1 or not isinstance(body[0], Scope) or not body[0].is_loop or body[0] in plan.counts or (body[0],t) in points: break
     nest.append(body[0])
   if not all(isinstance(s, Copy) and s.dma for s in body): return None
   dmas = cast(list[Copy], body)
   def miss(why):
-    if len(nest) == 1 and node_trips(loop) > 1:
+    if len(nest) == 1 and loop.trips > 1:
       plan._warn(f"{RISC_NAMES[t]} loop missed FW_STREAM ({why}). Using one stream per iteration")
   if len(dmas) > STREAM_MAX_STREAMS: return miss(f">{STREAM_MAX_STREAMS} concurrent DMAs")
   if len({s.local.buf for s in dmas}) != len(dmas): return miss("multiple DMAs share one L1 buffer")

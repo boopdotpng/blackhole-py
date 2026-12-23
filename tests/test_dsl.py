@@ -5,7 +5,8 @@ import tinybh
 from tinybh import (CommandGraph, Row, RowMajor, SRAM, Tensor, Tile, bf16, bfp4, bfp8, copy, core, exp, f32, fpu,
                     full, gmpool, i32, kernel, load, log, loop, maximum, minimum, mm, on, output, pack, reg, shard,
                     sram, tile_idx, where)
-from tinybh.kernel import (CompileError, Fill, LConst, Mov, Pack, Sfpu, TileEmitter, Unpack, ZeroDst, iter_stmts)
+from tinybh.kernel import (CompileError, Fill, LConst, Mov, Pack, Sfpu, Unpack, ZeroDst, emit_program, iter_stmts,
+                           lower_kernel)
 
 class Language(unittest.TestCase):
   def test_annotation_unification(self):
@@ -67,12 +68,12 @@ class Language(unittest.TestCase):
       pack(z)
     for mode,zero,values in [('pack',1,[]), ('mm',1,[]), ('pool',1,[]), ('lane',0,[0.]), ('dead',0,[3.]), ('skip',0,[0.,1.])]:
       with self.subTest(mode):
-        e = TileEmitter(init.trace(mode=mode))
-        ops = iter_stmts(e.root.body)
+        e = lower_kernel(init.trace(mode=mode))
+        ops = iter_stmts(e.lowered.body)
         self.assertFalse(any(isinstance(s,Fill) for s in ops))
         self.assertEqual(sum(isinstance(s,ZeroDst) for s in ops),zero)
         self.assertEqual([s.expr.val for s in ops if isinstance(s,Sfpu) and isinstance(s.expr,LConst)],values)
-        e.compile()
+        emit_program(e)
 
   def test_layout_and_broadcast(self):
     @kernel(cores=1)
@@ -80,7 +81,7 @@ class Language(unittest.TestCase):
       y = output(x.spec)
       y[...] = load(x) + load(bias)
       return y
-    ops = calibrate.trace().schedule()
+    ops = calibrate.trace().verify()
     self.assertTrue(any(isinstance(s,Unpack) and s.tileize for s in ops))
     self.assertTrue(any(isinstance(s,Mov) and s.bcast for s in ops))
     self.assertTrue(any(isinstance(s,Pack) and s.untileize for s in ops))

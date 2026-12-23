@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from math import inf
 from tinybh.dtype import dtypes
-from tinybh.kernel.ir import (Copy, Elw, Fill, LBinary, LCast, LConst, LRef, LSf, LUnary, LWhere, Loop, Mov, Mvmul,
-                              Pack, SRCA, SRCB, Sfpu, SfpMacro, Transpose, Unpack, When, ZeroDst, iter_stmts)
+from tinybh.kernel.ir import (Copy, Elw, Fill, LBinary, LCast, LConst, LRef, LSf, LUnary, LWhere, Mov, Mvmul,
+                              Pack, SRCA, SRCB, Scope, Sfpu, SfpMacro, Transpose, Unpack, ZeroDst, iter_stmts)
 from tinybh.kernel.view import ROW_MAJOR, View
 
 def _extent(v):
@@ -126,7 +126,7 @@ def resolve_padding(nodes, outputs):
     if values == before: break
   def finish(body):
     for s in body:
-      if isinstance(s,(Loop,When)): yield replace(s,body=list(finish(s.body)))
-      elif isinstance(s,Pack) and s.fill is None: yield replace(s,fill=known(s))
+      if isinstance(s, Scope): yield s.with_body(finish(s.body))
+      elif isinstance(s, Pack) and s.fill is None: yield replace(s, fill=known(s))
       else: yield s
-  return list(finish(nodes)), {b:replace(b.pad,fill=known(values.get(b))) for b in outputs if b.pad}
+  return tuple(finish(nodes)), {b:replace(b.pad,fill=known(values.get(b))) for b in outputs if b.pad}

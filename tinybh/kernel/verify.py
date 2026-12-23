@@ -6,9 +6,10 @@ from functools import cache
 from dataclasses import replace
 import operator
 import numpy as np
+from tinybh.dtype import dtypes
 from tinybh.hw.cfg import RECT_ALL
 from tinybh.hw.program import GRID_ROWS, worker_x
-from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Loop, Pack, Send, When, effect, iter_stmts
+from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Pack, Scope, Send, effect, iter_stmts, scalar_views
 from tinybh.kernel.place import check
 from tinybh.kernel.stream import _linear_coeff
 from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, _split_add, is_core_only, sym
@@ -70,7 +71,7 @@ def _dram(kernel, nodes) -> bool:
       c = np.arange(kernel.cores, dtype=np.int64)
       return dict(core_id=c, core_x=c//GRID_ROWS, core_y=c%GRID_ROWS)
     env, node = domain(path[:-1]), path[-1]
-    if isinstance(node, When):
+    if node.is_guard:
       mask = np.broadcast_to(_indices(node.cond, env), env['core_id'].shape).astype(bool)
       return {k:v[mask] for k,v in env.items()}
     counts = np.broadcast_to(_indices(sym(node.n), env), env['core_id'].shape)
@@ -82,7 +83,7 @@ def _dram(kernel, nodes) -> bool:
 
   def visit(body, path):
     for s in body:
-      if isinstance(s, (Loop, When)):
+      if isinstance(s, Scope):
         visit(s.body, (*path,s))
       elif isinstance(s, Copy) and s.dma:
         v = s.dst if s.dst.buf.dram else s.src
@@ -99,7 +100,7 @@ def _dram(kernel, nodes) -> bool:
           base, span = v.offset * elem, sym(int((runs.pop()[0] if runs and runs[-1][1] == 1 else 1) * elem))
           rows = np.zeros(1, dtype=np.int64)
           for count,stride in runs: rows = (rows[:,None] + np.arange(count)*stride*elem).ravel()
-          while len(rows) == 1 and p and isinstance(node := p[-1], Loop):
+          while len(rows) == 1 and p and (node := p[-1]).is_loop:
             var, n = node.var, sym(node.n)
             if (n.vmin < 0 or not isinstance(span, Const) or var in route_vars or var in check_vars
                 or any(var in g.vars() for g in guards)): break
@@ -112,7 +113,7 @@ def _dram(kernel, nodes) -> bool:
             p = p[:-1]
         else:
           lo_off, hi_off = v.offset, v.offset
-          while p and isinstance(node := p[-1], Loop):
+          while p and (node := p[-1]).is_loop:
             var, n = node.var, sym(node.n)
             if n.vmin < 0 or var in route_vars or var in check_vars or any(var in g.vars() for g in guards): break
             l_lo, l_hi = _linear_coeff(lo_off, var), _linear_coeff(hi_off, var)
@@ -169,14 +170,22 @@ def _fan_in(counts):
     start = stop
   return count
 
-def _check_scope(body, domains, scope=frozenset(), controls=(), once=True, visits=1):
+def _check_scope(body, domains, all_ops, scope=frozenset(), controls=(), once=True, visits=1):
   for s in body:
-    if isinstance(s, (Loop, When)):
-      expr = sym(s.n) if isinstance(s, Loop) else s.cond
+    if isinstance(s, Scope):
+      expr = s.control
+      # A previous launch may publish a work count in persistent L1. Each RISC
+      # reads the same word independently. No in-kernel producer is allowed.
+      for v in scalar_views(expr):
+        if (not s.is_loop or not v.buf.is_param or not v.buf.l1 or v.buf.output or
+            not isinstance(v.offset, Const) or v.checks or v.offset.vmin < 0 or v.offset.vmax >= v.buf.numel or
+            v.dtype != v.buf.dtype or v.numel != 1 or v.dtype not in (dtypes.i32, dtypes.u32) or
+            any(v.buf in op.writes for op in all_ops)):
+          raise ValueError("L1-dependent loop bound requires a fixed, read-only L1 input word")
       trips = visits * expr.vmax
       check(0 <= expr.vmin and trips < 2**31, "loop progress counter overflow")
-      _check_scope(s.body, domains, scope | {s.var} if isinstance(s, Loop) else scope, (*controls,expr),
-                   once and (expr == Const(1) if isinstance(s, Loop) else is_core_only(expr)), trips)
+      _check_scope(s.body, domains, all_ops, scope | {s.var} if s.is_loop else scope, (*controls,expr),
+                   once and (expr == Const(1) if s.is_loop else is_core_only(expr)), trips)
       exprs = [expr]
     else:
       exprs = [e for v in (*s.read_views, *s.write_views) for e in (v.offset, *v.checks)]
@@ -216,8 +225,8 @@ def _alike(kernel, nodes, bulk):
     return parts[x]
   def visit(body):
     for s in body:
-      if isinstance(s, (Loop, When)):
-        columns.extend(map(column, split(sym(s.n) if isinstance(s, Loop) else s.cond)))
+      if isinstance(s, Scope):
+        columns.extend(map(column, split(s.control)))
         visit(s.body)
         continue
       for v in (*s.read_views, *s.write_views):
@@ -248,7 +257,7 @@ def _alike(kernel, nodes, bulk):
 
 def verify_memory(kernel, nodes, local=(), *, arrivals=None):
   domains = {}
-  _check_scope(nodes, domains)
+  _check_scope(nodes, domains, iter_stmts(nodes))
   # Only memory effects matter. Execute the finite grid in lockstep at each
   # collective, keeping separate definite-write intervals for each worker.
   bulk = _dram(kernel, nodes)
@@ -272,11 +281,11 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
     # membership don't vary. Reads must be initialized over the entire interval.
     def depends(body):
       for s in body:
-        if isinstance(s, (Loop, When)):
+        if isinstance(s, Scope):
           # A variable-length inner loop can initialize a different L1 prefix on
           # each iteration. Prove those writes and their consumers together.
-          if isinstance(s, When) or peer or not bulk or body_info(s)[1]:
-            if loop.var in sym(s.n if isinstance(s, Loop) else s.cond).vars(): return True
+          if s.is_guard or peer or not bulk or body_info(s)[1]:
+            if loop.var in s.control.vars(): return True
           if depends(s.body): return True
         elif isinstance(s, Copy) and s.route is not None:
           if isinstance(s.route, Send) and loop.var in (s.route.to.vars() | s.route.frm.vars()): return True
@@ -431,7 +440,7 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
   def walk(body, active, definite=True):
     if not active: return
     for s in body:
-      if isinstance(s, When):
+      if isinstance(s, Scope) and s.is_guard:
         cond = {c:value(s.cond, c) for c in active}
         certain = frozenset(c for c,x in cond.items() if x.vmin)
         maybe = frozenset(c for c,x in cond.items() if not x.vmin and x.vmax)
@@ -439,7 +448,7 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
         if maybe:
           check(not any(isinstance(x, (Barrier, Copy)) and x.route is not None for x in iter_stmts(s.body)), "unproven peer predicate")
           walk(s.body, maybe, False)
-      elif isinstance(s, Loop):
+      elif isinstance(s, Scope):
         memory, expand, peer, peel = body_info(s)
         if not memory: continue
         counts = {c:value(s.n, c) for c in active}

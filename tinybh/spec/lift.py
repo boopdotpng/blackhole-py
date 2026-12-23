@@ -2,7 +2,8 @@
 from __future__ import annotations
 from math import prod
 from tinybh.kernel.ir import (Copy, Elw, Fill, Kernel, LBinary, LCast, LConst, LRef, LSf, LUnary, LWhere, LaneExpr,
-                              Loop, Mov, Mvmul, Pack, SRCA, SRCB, Sfpu, Unpack, When, ZeroDst, resolve_lowering)
+                              Mov, Mvmul, Pack, SRCA, SRCB, Scope, Sfpu, Transpose, Unpack, ZeroDst, infer_releases,
+                              resolve_lowering)
 from tinybh.kernel.sym import Const
 from tinybh.spec.precision import EdgeStep, PrecisionReport, audit_steps
 from tinybh.spec.uop import UOp, const, param, where
@@ -28,17 +29,16 @@ def _sfpu_ops(expr: LaneExpr) -> list[str]:
   return ops or ["exact"]
 
 def kernel_steps(kernel: Kernel, nodes=None, resolved=None) -> tuple[EdgeStep, ...]:
-  """Project a compiled or traced `Kernel` onto `Blackhole.Precision.GraphStep` hops."""
-  if nodes is None: nodes = kernel.schedule()
-  if resolved is None: resolved = resolve_lowering(kernel.name, nodes)
+  """Project a Choreography or lowered `Kernel` onto `Blackhole.Precision.GraphStep` hops."""
+  if nodes is None: nodes = kernel.verify()
+  if resolved is None: resolved = resolve_lowering(kernel.name, infer_releases(nodes))
 
   def walk(block) -> tuple[EdgeStep, ...]:
     out: list[EdgeStep] = []
     for s in block:
-      if isinstance(s, Loop):
-        trips = int(s.n.vmax) if not isinstance(s.n, int) else s.n
-        out.append(EdgeStep("loop", trips=max(1, trips), body=walk(s.body), label=s.var.name))
-      elif isinstance(s, When):
+      if isinstance(s, Scope) and s.is_loop:
+        out.append(EdgeStep("loop", trips=max(1, s.trips), body=walk(s.body), label=s.var.name))
+      elif isinstance(s, Scope):
         out.extend(walk(s.body))
       elif isinstance(s, Unpack):
         if s.dst is None:
@@ -128,41 +128,53 @@ def _lift_lane(expr: LaneExpr, env: dict, loop_env: dict[str, int], target_shape
     f = _lift_lane(expr.f, env, loop_env, target_shape)
     return where(c, t, f)
   if isinstance(expr, LCast):
+    if expr.bitcast: raise NotImplementedError("lift_kernel does not lift bitcast")
     return _lift_lane(expr.x, env, loop_env, target_shape).cast(expr.dtype.name)
   raise NotImplementedError(f"unsupported LaneExpr in lifter: {type(expr).__name__}")
 
 def lift_kernel(kernel: Kernel, param_uops: dict[str, UOp] | None = None) -> tuple[UOp, ...]:
-  """Lift a traced single-core tiled `Kernel` directly into `tinybh.spec.UOp`s."""
-  nodes = kernel.schedule()
+  """Lift a single-core Choreography `Kernel` directly into `tinybh.spec.UOp`s (fail-closed)."""
+  nodes = kernel.verify()
   env: dict = {}
   param_uops = param_uops or {}
   for p in kernel.params:
     if hasattr(p, "shape") and not p.output:
       env[p] = param_uops[p.name] if p.name in param_uops else param(p.name or f"p{p.slot}", p.shape, p.dtype.name)
 
+  def write_full(dst, val: UOp):
+    if dst.shape != dst.buf.shape or dst.offset != Const(0):
+      raise NotImplementedError(f"lift_kernel does not yet lift partial write {dst.render()}")
+    env[dst.buf] = val
+
   def run(block, loop_env: dict[str, int]):
     for s in block:
-      if isinstance(s, Loop):
+      if isinstance(s, Scope):
+        if s.is_guard: raise NotImplementedError(f"lift_kernel does not yet lift guard {s.cond.render()}")
         trips = _eval_sym(s.n, loop_env)
         for i in range(trips):
           run(s.body, {**loop_env, s.var.name: i})
       elif isinstance(s, Copy):
-        env[s.dst.buf] = _view_uop(s.src, env, loop_env)
+        if s.route is not None: raise NotImplementedError(f"lift_kernel does not yet lift routed Copy ({s.route})")
+        write_full(s.dst, _view_uop(s.src, env, loop_env))
       elif isinstance(s, Unpack):
+        if s.tileize: raise NotImplementedError("lift_kernel does not yet lift tileize Unpack")
         v = _view_uop(s.src, env, loop_env)
         if s.transpose: v = v.T
-        if s.dst is not None: env[s.dst.buf] = v
+        if s.dst is not None: write_full(s.dst, v)
         else: env[SRCB if s.unit else SRCA] = v
+      elif isinstance(s, Transpose):
+        env[SRCB] = env[SRCB].T
       elif isinstance(s, Mov):
+        if s.bcast: raise NotImplementedError("lift_kernel does not yet lift broadcast Mov")
         v = env[s.src] if isinstance(s.src, int) else _view_uop(s.src, env, loop_env)
         if isinstance(s.dst, int): env[s.dst] = v
-        else: env[s.dst.buf] = v
+        else: write_full(s.dst, v)
       elif isinstance(s, ZeroDst):
-        env[s.dst.buf] = const(0.0, s.dst.shape, s.dst.dtype.name)
+        write_full(s.dst, const(0.0, s.dst.shape, s.dst.dtype.name))
       elif isinstance(s, Fill):
-        env[s.dst.buf] = const(s.value, s.dst.shape, s.dst.dtype.name)
+        write_full(s.dst, const(s.value, s.dst.shape, s.dst.dtype.name))
       elif isinstance(s, Mvmul):
-        if s.pool: raise NotImplementedError("lift_kernel does not yet lift GMPOOL")
+        if s.pool or s.bcast: raise NotImplementedError("lift_kernel does not yet lift GMPOOL or Mvmul bcast")
         # Hardware MVMUL computes SrcB @ SrcA (lhs=SrcB, rhs=SrcA)
         a, b = env[SRCA], env[SRCB]  # a: (na, 16, 16), b: (nb, r, 16)
         na, nb, r = int(prod(a.shape[:-2])), int(prod(b.shape[:-2])), int(b.shape[-2])
@@ -170,19 +182,28 @@ def lift_kernel(kernel: Kernel, param_uops: dict[str, UOp] | None = None) -> tup
         a2 = a.reshape(na, 16, 16)
         # Broadcast batched matmul: (nb, 1, r, 16) @ (1, na, 16, 16) -> (nb, na, r, 16) -> s.dst.shape
         prod_u = (b2.reshape(nb, 1, r, 16) @ a2.reshape(1, na, 16, 16)).reshape(s.dst.shape)
-        env[s.dst.buf] = env[s.dst.buf] + prod_u
+        write_full(s.dst, _view_uop(s.dst, env, loop_env) + prod_u)
+      elif isinstance(s, Elw):
+        if s.bcast: raise NotImplementedError("lift_kernel does not yet lift broadcast Elw")
+        a, b = env[SRCA], env[SRCB]
+        res = {"add": a + b, "sub": a - b, "mul": a * b}[s.op].reshape(s.dst.shape)
+        write_full(s.dst, (_view_uop(s.dst, env, loop_env) + res) if s.acc else res)
       elif isinstance(s, Sfpu):
         if s.reduce:
           x = _lift_lane(s.expr, env, loop_env, s.dst.shape)
           res = x.sum(s.axis, keepdim=True) if s.reduce == "add" else x.max(s.axis, keepdim=True)
-          env[s.dst.buf] = res.expand(*s.dst.shape)
+          write_full(s.dst, res.expand(*s.dst.shape))
         else:
-          env[s.dst.buf] = _lift_lane(s.expr, env, loop_env, s.dst.shape)
+          write_full(s.dst, _lift_lane(s.expr, env, loop_env, s.dst.shape))
       elif isinstance(s, Pack):
+        if s.untileize or s.cols != 16 or s.rows != 16 or (s.relu not in (False, True)) or not isinstance(s.l1_acc, bool):
+          raise NotImplementedError(f"lift_kernel does not yet lift Pack options on {s.dst.render()}")
         v = _view_uop(s.src, env, loop_env)
         if s.relu is True: v = v.relu()
         v = v.cast(s.dst.dtype.name)
-        env[s.dst.buf] = (env[s.dst.buf] + v) if s.l1_acc is True else v
+        write_full(s.dst, (_view_uop(s.dst, env, loop_env) + v) if s.l1_acc else v)
+      else:
+        raise NotImplementedError(f"lift_kernel: unsupported statement {type(s).__name__}")
 
   run(nodes, {})
   return tuple(env[b] for b in kernel.outputs)

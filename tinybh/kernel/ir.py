@@ -1,6 +1,7 @@
-"""Blackhole memory SSA, typed bank transitions and SFPU lane expressions."""
+"""Blackhole Choreography IR (Layer 1): unified Scopes, semantic tile ops, and SFPU LaneExpr."""
 from __future__ import annotations
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 import functools
 from enum import Enum
 from typing import Any, NamedTuple
@@ -228,20 +229,42 @@ def bind_lane(root:LaneExpr, base_args:tuple[View|Sym, ...]=(), *, transform=Non
     return LParam(amap[u.ref], u.dtype)
   return map_lane(root, fn), tuple(args)
 
-# **** Structured TileIR Statements & Control Flow ****
+# **** Structured Choreography Control Flow & Statements ****
 
 @dataclass(frozen=True, slots=True)
 class Group:
   n: Sym; me: Sym; lead: Sym; coord: Sym; rect: Sym; kind: str = "rect"; noc: int = 0
 
 @dataclass(frozen=True, slots=True, eq=False)
-class Loop:
-  var: Var; n: int|Sym; body: list[Node] = field(default_factory=list)
+class Scope:
+  """Unified control scope: counted loop (var is set) or predicated guard (var is None)."""
+  body: tuple[Node, ...] = ()
+  var: Var | None = None
+  n: int | Sym = 1
+  cond: Sym = Const(True)
   locals: tuple[Buf, ...] = ()
 
-@dataclass(frozen=True, slots=True, eq=False)
-class When:
-  cond: Sym; body: list[Node] = field(default_factory=list)
+  @staticmethod
+  def loop(var: Var, n: int | Sym, body: Iterable[Node] = (), locals: tuple[Buf, ...] = ()) -> Scope:
+    return Scope(tuple(body), var=var, n=n, locals=tuple(locals))
+
+  @staticmethod
+  def guard(cond: Sym, body: Iterable[Node] = ()) -> Scope:
+    return Scope(tuple(body), cond=cond)
+
+  @property
+  def is_loop(self) -> bool: return self.var is not None
+  @property
+  def is_guard(self) -> bool: return self.var is None
+  @property
+  def trips(self) -> int: return self.n if isinstance(self.n, int) else max(0, int(self.n.vmax))
+  @property
+  def may_skip(self) -> bool:
+    if self.is_guard: return not (isinstance(self.cond, Const) and bool(self.cond.val))
+    return (self.n if isinstance(self.n, int) else self.n.vmin) < 1
+  @property
+  def control(self) -> Sym: return sym(self.n) if self.is_loop else self.cond
+  def with_body(self, body: Iterable[Node]) -> Scope: return replace(self, body=tuple(body))
 
 def scalar_views(expr:Sym):
   for var in expr.vars():
@@ -427,8 +450,10 @@ class Pack(StmtBase):
   @property
   def untileize(self) -> bool: return is_tileize(self.dst)
 
-Stmt = Copy | Barrier | Unpack | Mov | Transpose | Release | Fill | ZeroDst | Mvmul | Elw | Sfpu | SfpMacro | Pack
-Node = Loop | When | Stmt
+# Semantic choreography statements (11) plus lowered-only hardware ops (Release, ZeroDst).
+SemanticStmt = Copy | Barrier | Unpack | Mov | Transpose | Fill | Mvmul | Elw | Sfpu | SfpMacro | Pack
+Stmt = SemanticStmt | Release | ZeroDst
+Node = Scope | Stmt
 
 class Effect(NamedTuple):
   risc: int
@@ -486,52 +511,23 @@ def effect(s:Stmt) -> Effect:
   if extra: e = e._replace(reads=tuple(dict.fromkeys((*e.reads, *extra))))
   return e._replace(indices=refs) if refs else e
 
-# Memory SSA. Allocation descriptors are places. Values name immutable versions
-# of a place, including the empty/live state of the two source banks.
-Place = Buf | int
-
-@dataclass(frozen=True, slots=True)
-class Value:
-  place: Place
-  version: int
-
-  def __str__(self):
-    b = self.place
-    name = ("A" if b == SRCA else "B") if isinstance(b, int) else (f"p{b.slot}" if b.is_param else f"b{b.id}")
-    return f"{name}.{self.version}"
-
-@dataclass(frozen=True, slots=True)
-class Binding:
-  op: Node
-  inputs: tuple[Value, ...]
-  outputs: tuple[Value, ...]
-  params: tuple[Value, ...] = ()
-  body: tuple[Binding, ...] = ()
-  yields: tuple[Value, ...] = ()
+# **** Layer 1: Choreography Kernel ****
 
 @dataclass(frozen=True, slots=True)
 class Kernel:
+  """Sequential single-thread choreography over logical tiles, buffers, and Scopes."""
   name: str
   params: tuple[Buf|Var, ...]
   cores: int|Sym
-  body: tuple[Binding, ...]
+  body: tuple[Node, ...]
   bufs: tuple[Buf, ...]
   outputs: tuple[Buf, ...] = ()
 
-  def schedule(self, *, arrivals:dict[Copy, Sym]|None=None) -> list[Node]:
-    """Erase version numbers only after checking their physical realization."""
-    def erase(block):
-      return [replace(b.op, body=erase(b.body)) if isinstance(b.op, (Loop, When)) else b.op for b in block]
-    nodes = erase(self.body)
-    def verify(actual, expected):
-      for a, e in zip(actual, expected, strict=True):
-        if (a.inputs, a.outputs, a.params, a.yields) != (e.inputs, e.outputs, e.params, e.yields):
-          raise ValueError(f"{self.name}: stale or undefined value in {type(a.op).__name__}")
-        verify(a.body, e.body)
-    verify(self.body, bind_ssa(nodes))
+  def verify(self, *, arrivals:dict[Copy, Sym]|None=None) -> tuple[Node, ...]:
+    """Prove bounds, initialization, output coverage, and collective participation."""
     from tinybh.kernel.verify import verify_memory
-    verify_memory(self, nodes, arrivals=arrivals)
-    return nodes
+    verify_memory(self, self.body, arrivals=arrivals)
+    return self.body
 
 def _bank_step(s:Stmt, live:int) -> int:
   """A bank has one owner between its give and its last use."""
@@ -541,54 +537,6 @@ def _bank_step(s:Stmt, live:int) -> int:
   if (e.gives | temporary) & live: raise ValueError("source bank already live")
   if e.uses & ~live or e.release & ~e.uses: raise ValueError("invalid bank use or release")
   return (live | e.gives) & ~e.release
-
-def bind_ssa(nodes:list[Node], *, retain_regions=False) -> tuple[Binding, ...]:
-  """Bind the traced program or its placed form, including writes introduced by lowering."""
-  versions: dict[Place, int] = {}
-  def fresh(p:Place) -> Value:
-    versions[p] = versions.get(p, 0) + 1
-    return Value(p, versions[p])
-  def writes(s:Stmt):
-    yield from (v.buf for v in s.write_views)
-    yield from (b for b in (SRCA, SRCB) if effect(s).banks[1] & b or isinstance(s, Transpose) and b == SRCB)
-  def block(nodes, env:dict[Place, Value], entry=NONE):
-    def read(p): return env.setdefault(p, Value(p, 0))
-    live = entry
-    for s in nodes:
-      if isinstance(s, (Loop, When)):
-        # A region returns the incoming versions when skipped. Its yields
-        # feed the next iteration's parameters, or the region results.
-        changed = tuple(dict.fromkeys(p for op in iter_stmts(s.body) for p in writes(op) if not isinstance(s, Loop) or p not in s.locals))
-        control = s.n if isinstance(s, Loop) else s.cond
-        deps = tuple(scalar_views(control)) if isinstance(control, Sym) else ()
-        # A previous launch may publish a work count in persistent L1. Each RISC
-        # reads the same word independently. No in-kernel producer is allowed.
-        for v in deps:
-          if (not isinstance(s, Loop) or not v.buf.is_param or not v.buf.l1 or v.buf.output or
-              not isinstance(v.offset, Const) or v.checks or v.offset.vmin < 0 or v.offset.vmax >= v.buf.numel or
-              v.dtype != v.buf.dtype or v.numel != 1 or v.dtype not in (dtypes.i32, dtypes.u32) or
-              any(v.buf in op.writes for op in iter_stmts(nodes_all))):
-            raise ValueError("L1-dependent loop bound requires a fixed, read-only L1 input word")
-        ins = tuple(map(read, changed))
-        params = tuple(map(fresh, changed))
-        inner = {**env, **dict(zip(changed, params))}
-        body = tuple(block(s.body, inner, live))
-        outs = tuple(map(fresh, changed))
-        controls = tuple(read(p) for p in sorted({v.buf for v in deps}, key=lambda b:b.slot))
-        yield Binding(s if retain_regions else replace(s, body=()), ins + controls, outs, params, body, tuple(inner[p] for p in changed))
-      else:
-        live = _bank_step(s, live)
-        changed = tuple(writes(s))
-        banks = (b for b in (SRCA, SRCB) if effect(s).banks[0] & b)
-        # Slices update a whole storage version, preserving the untouched bytes.
-        deps = dict.fromkeys((*(v.buf for v in s.read_views), *s.reads, *banks, *changed))
-        ins = tuple(map(read, deps))
-        outs = tuple(map(fresh, changed))
-        yield Binding(s, ins, outs)
-      env.update(zip(changed, outs))
-    if live != entry: raise ValueError("unbalanced source banks across block")
-  nodes_all = nodes
-  return tuple(block(nodes, {}))
 
 def as_faces(v:View) -> View:
   """Expose the 16-column groups of a plain row-major matrix to the tileizer."""
@@ -611,22 +559,22 @@ def face_shape(v:View) -> tuple[int, ...]:
     return v.shape[1], v.shape[0], 16
   return v.shape
 
-def _transpose_bases(nodes:list[Node]) -> dict[Stmt, int]:
+def _transpose_bases(nodes:Iterable[Node]) -> dict[Stmt, int]:
   """Find each SrcB producer that must stage at base=16 for a same-block Transpose."""
   bases: dict[Stmt, int] = {}
   def block(body):
     transpose = False
     for s in reversed(body):
-      if isinstance(s, (Loop, When)): block(s.body); continue
+      if isinstance(s, Scope): block(s.body); continue
       if isinstance(s, Transpose): transpose = True
       elif effect(s).gives == SRCB and transpose:
         bases[s] = 16; transpose = False
     if transpose: raise ValueError("b.T() must be in the block that loads SrcB")
-  block(nodes)
+  block(tuple(nodes))
   return bases
 
-def infer_releases(nodes:list[Node]) -> list[Node]:
-  """Walk backwards. A bank borrowed by a loop stays live until after its last iteration."""
+def infer_releases(nodes:Iterable[Node]) -> tuple[Node, ...]:
+  """Walk backwards. A bank borrowed by a scope stays live until after its last visit."""
   def borrowed(body):
     used = defined = NONE
     for s in iter_stmts(body):
@@ -637,10 +585,10 @@ def infer_releases(nodes:list[Node]) -> list[Node]:
   def block(body, live):
     out = []
     for s in reversed(body):
-      if isinstance(s, (Loop, When)):
+      if isinstance(s, Scope):
         keep = borrowed(s.body)
         if rel := keep & ~live: out.append(Release(rel))
-        out.append(replace(s, body=block(s.body, keep)))
+        out.append(s.with_body(block(s.body, keep)))
         live |= keep
         continue
       e = effect(s)
@@ -649,13 +597,14 @@ def infer_releases(nodes:list[Node]) -> list[Node]:
       if isinstance(s, (Mov, Mvmul, Elw)): s = replace(s, release=e.uses & ~live)
       live = (live & ~e.gives) | e.uses
       out.append(s)
-    return list(reversed(out))
-  return block(nodes, NONE)
+    return tuple(reversed(out))
+  return block(tuple(nodes), NONE)
 
-def _walk_banks(name:str, nodes:list[Node], *, rewrite:bool) -> tuple[list[Node], dict[Stmt, Resolved]]:
+def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[Node, ...], dict[Stmt, Resolved]]:
   """Check affine bank ownership, optionally rewrite default phases / Dst->Dst bcast, and compute Resolved metadata."""
   from math import prod
-  bases = _transpose_bases(nodes)
+  seq = tuple(nodes)
+  bases = _transpose_bases(seq)
   bank: dict[int, tuple[DType, int, int, int]] = {}
   resolved: dict[Stmt, Resolved] = {}
   def stage(key, dt, shape, base):
@@ -712,11 +661,11 @@ def _walk_banks(name:str, nodes:list[Node], *, rewrite:bool) -> tuple[list[Node]
   def walk(body):
     out = []
     for s in body:
-      if isinstance(s, (Loop, When)):
+      if isinstance(s, Scope):
         before = bank.copy()
         sub = walk(s.body)
         if bank != before: raise ValueError(f"{name}: unbalanced source banks across block")
-        if rewrite: out.append(replace(s, body=sub))
+        if rewrite: out.append(s.with_body(sub))
         continue
       e = effect(s)
       _bank_step(s, sum(bank))
@@ -729,16 +678,27 @@ def _walk_banks(name:str, nodes:list[Node], *, rewrite:bool) -> tuple[list[Node]
         out.append(inst)
       for b in (SRCA, SRCB):
         if e.release & b: del bank[b]
-    return out
-  out = walk(nodes)
+    return tuple(out)
+  out = walk(seq)
   if bank: raise ValueError(f"{name}: unreleased source banks")
   return out, resolved
 
-def resolve_lowering(name:str, nodes:list[Node]) -> dict[Stmt, Resolved]:
-  return _walk_banks(name, nodes, rewrite=False)[1]
+def _strip_releases(nodes:tuple[Node, ...]) -> tuple[Node, ...]:
+  out = []
+  for s in nodes:
+    if isinstance(s, Scope): out.append(s.with_body(_strip_releases(s.body)))
+    elif isinstance(s, Release): continue
+    elif isinstance(s, (Mov, Mvmul, Elw)) and s.release: out.append(replace(s, release=NONE))
+    else: out.append(s)
+  return tuple(out)
 
-def resolve_precision(name:str, nodes:list[Node]) -> list[Node]:
-  return _walk_banks(name, infer_releases(nodes), rewrite=True)[0]
+def resolve_choreography(name:str, nodes:Iterable[Node]) -> tuple[Node, ...]:
+  """Validate bank ownership and fill default phases, returning pure semantic Choreography."""
+  checked, _ = _walk_banks(name, infer_releases(nodes), rewrite=True)
+  return _strip_releases(checked)
+
+def resolve_lowering(name:str, nodes:Iterable[Node]) -> dict[Stmt, Resolved]:
+  return _walk_banks(name, nodes, rewrite=False)[1]
 
 # **** Compact, LLM-readable Tile UIR renderer ****
 
@@ -771,12 +731,14 @@ def _fmt_stmt(s:Stmt, resolved:dict[Stmt, Resolved]|None=None) -> str:
     case Fill(dst, value): return f"full({dst.render()}, {value!r})"
     case ZeroDst(dst): return f"zeroacc({dst.render()})"
     case Mvmul(dst, ph, rel):
+      rl = f", rel={_REL_NAMES[rel]}" if rel else ""
       pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{r.dst_acc} phases={ph}]" if r and r.src_a_fmt else (f" phases={ph}" if ph else "")
-      return f"{'gmpool' if s.pool else 'mm'}({dst.render()}, rel={_REL_NAMES[rel]}){pr}"
+      return f"{'gmpool' if s.pool else 'mm'}({dst.render()}{rl}){pr}"
     case Elw(op, dst, acc, bc, ph, rel):
+      rl = f", rel={_REL_NAMES[rel]}" if rel else ""
       fl = (" acc" if acc else "") + (f" bcast={bc}" if bc else "")
       pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{r.dst_acc} phases={ph}]" if r and r.src_a_fmt else ""
-      return f"fpu.{op}({dst.render()}, rel={_REL_NAMES[rel]}){fl}{pr}"
+      return f"fpu.{op}({dst.render()}{rl}){fl}{pr}"
     case Sfpu(dst, expr, args, th, reduce=op, axis=ax):
       body = f"{expr.render()} | {', '.join(a.render() for a in args)}" if args else expr.render()
       if op: body += f", reduce={op}, axis={ax}"
@@ -804,22 +766,18 @@ def render_kernel(k:Kernel) -> str:
       dep = f" stages={b.depth}" if b.depth is not None else " stages=auto"
       at_s = "" if b.at is None else f" at={b.at:#x}" if b.l1 else f" at={b.at}"
       lines.append(f"  {'l1' if b.l1 else 'dst'} {b.name or f'b{b.id}'}: {storage(b)}{dep}{at_s}")
-  def names(vs): return ", ".join(map(str, vs))
-  def emit(block:tuple[Binding,...], ind:int):
+  def emit(block:tuple[Node,...], ind:int):
     pad = "  " * ind
-    for b in block:
-      n = b.op
-      lhs = names(b.outputs) + " = " if b.outputs else ""
-      if isinstance(n, (Loop, When)):
-        head = f"for {n.var.name} in 0..{n.n}" if isinstance(n, Loop) else f"on {n.cond.render()}"
-        lines.append(f"{pad}{lhs}{head} ({names(b.params)} <- {names(b.inputs)}):")
-        emit(b.body, ind + 1)
-        lines.append(f"{pad}  yield {names(b.yields)}")
-      else: lines.append(f"{pad}{lhs}{_fmt_stmt(n)} [{names(b.inputs)}]")
+    for n in block:
+      if isinstance(n, Scope):
+        head = f"for {n.var.name} in 0..{n.n}:" if n.is_loop else f"on {n.cond.render()}:"
+        lines.append(f"{pad}{head}")
+        emit(n.body, ind + 1)
+      else: lines.append(f"{pad}{_fmt_stmt(n)}")
   emit(k.body, 1)
   return "\n".join(lines)
 
-def iter_stmts(nodes):
-  return [s for op in nodes for s in (iter_stmts(op.body) if isinstance(op, (Loop, When)) else (op,))]
+def iter_stmts(nodes:Iterable[Node]) -> list[Stmt]:
+  return [s for op in nodes for s in (iter_stmts(op.body) if isinstance(op, Scope) else (op,))]
 
-def node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]
+def node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, Scope) else [x]

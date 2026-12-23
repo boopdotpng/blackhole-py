@@ -1,6 +1,6 @@
 """Static edge-precision auditor matching `lean/Blackhole/Precision.lean` bit-for-bit.
 
-Walks any Blackhole kernel's SSA `Binding` graph (or flat `Node` list) to:
+Walks any Blackhole kernel's Choreography (or lowered `Scope` tree) to:
   1. Accumulate first-order error budgets in fixed-point units of `2^-24`.
   2. Flag concrete Blackhole hardware precision hazards (silent `f32 -> TF32`
      SrcA/B truncation, split `bf16` `l1_acc` drift, wasted `phases=4` on

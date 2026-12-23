@@ -140,5 +140,29 @@ class TestSpecUOp(unittest.TestCase):
     want = (g_ref / (1.0 + np.exp(-g_ref))) * u_ref
     np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
 
+  def test_lifter_supports_elw_and_fails_closed(self):
+    from tinybh import bf16, core, f32, fpu, Tile, full, kernel, load, on, output
+    from tinybh.spec import lift_kernel
+
+    @kernel(cores=1)
+    def double(x: Tile[bf16, 1]):
+      y, a, d = output(Tile[f32, 1]), load(x), full(Tile[f32, 1], 0.)
+      d += fpu("add", a, a)
+      y[...] = d
+      return y
+
+    (lifted,) = lift_kernel(double.trace())
+    x_np = np.ones((1, 16, 16)) * 3.0
+    np.testing.assert_allclose(eval_np(lifted, {"p0": x_np}), 2.0 * x_np, rtol=1e-12, atol=1e-12)
+
+    @kernel(cores=2)
+    def guarded(x: Tile[bf16, 1]):
+      y = output(Tile[bf16, 1])
+      with on(core.id == 0): y[...] = load(x)
+      return y
+
+    with self.assertRaises(NotImplementedError):
+      lift_kernel(guarded.trace())
+
 if __name__ == "__main__":
   unittest.main()

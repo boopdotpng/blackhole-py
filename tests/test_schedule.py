@@ -6,7 +6,7 @@ from tinybh import (PACK, CommandGraph, Gather, Row, RowMajor, Send, Tensor, Til
 from tinybh.hw import tensix as tt
 from tinybh.hw.disasm import disassemble
 from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow
-from tinybh.kernel import CompileError, TileEmitter, verify_order, write_port_edges
+from tinybh.kernel import CompileError, emit_program, lower_kernel, verify_order, write_port_edges
 from tinybh.kernel.ir import SRCA, BOTH, effect
 
 X = Tile[f32,1]
@@ -33,8 +33,8 @@ class Schedule(unittest.TestCase):
     def unrolled(x:X):
       b = sram(x.spec)
       for _ in range(12): b[...] = x
-    e = TileEmitter(unrolled.trace(X))
-    e.compile()
+    e = lower_kernel(unrolled.trace(X))
+    emit_program(e)
     self.assertTrue(any('12+ times' in w for w in e.warnings))
 
     @kernel(cores=1)
@@ -49,12 +49,12 @@ class Schedule(unittest.TestCase):
     c = Tile[f32,128,4,128,4]
     ir = gemm_4x4.trace(a, a, c, mb=128, nb=128, kt=128, rm=4, rn=4, slab=16,
                         add_out=False, tilized_out=False, phases=3)
-    e = TileEmitter(ir)
+    e = lower_kernel(ir)
     slabs = [p.at for p in e.bufs.values() if p.l1 and not p.is_param and p.buf.dtype is c.dtype]
     self.assertEqual(len(slabs), 4)
     self.assertEqual(len(set(slabs)), 1)
 
-  def test_versions_and_releases(self):
+  def test_provenance_and_releases(self):
     @kernel(cores=1)
     def reuse(x:Tile[bf16,2,1]):
       y, d = output(X), full(X,0.)
@@ -64,19 +64,16 @@ class Schedule(unittest.TestCase):
         d += mm(tile, tile)
       y[...] = d
       return y
-    k, _ = reuse.build()
-    _, region, packed, store = k.body
+    prog = lower_kernel(reuse.trace())
+    _, region, packed, store = prog.lowered.body
     stage, b, _, first, _, second = region.body
-    self.assertEqual((first.op.release, second.op.release), (SRCA, BOTH))
-    self.assertIn(b.outputs[0], first.inputs)
-    self.assertIn(b.outputs[0], second.inputs)
-    self.assertIn(stage.outputs[0], b.inputs)
-    self.assertIn(first.outputs[0], second.inputs)
-    self.assertIn(second.outputs[0], region.yields)
-    self.assertTrue(set(region.outputs).intersection(packed.inputs))
-    self.assertIn(packed.outputs[0], store.inputs)
-    with self.assertRaisesRegex(ValueError, 'stale'):
-      replace(k, body=(*k.body[:-1], replace(store, inputs=()))).schedule()
+    self.assertEqual((first.release, second.release), (SRCA, BOTH))
+    prov = prog.provenance
+    self.assertIn(prov.writes[b][0], prov.reads[first])
+    self.assertIn(prov.writes[b][0], prov.reads[second])
+    self.assertIn(prov.writes[stage][0], prov.reads[b])
+    self.assertIn(prov.writes[first][0], prov.reads[second])
+    self.assertIn(prov.writes[packed][0], prov.reads[store])
 
   def test_scope(self):
     @kernel(cores=2)
@@ -121,7 +118,7 @@ class Schedule(unittest.TestCase):
     for word in ('MOVB2D', 'MOVB2A', 'TRNSPSRCB', 'GMPOOL', 'GAPOOL', 'SFP_STOCH_RND', 'single_row=1', 'CLEARDVALID'):
       self.assertIn(word, asm)
     self.assertNotIn('MOVA2D', asm)
-    pool = next(b.op for b in ops.trace(X).body if getattr(b.op, 'pool', False))
+    pool = next(op for op in ops.trace(X).body if getattr(op, 'pool', False))
     self.assertEqual(effect(pool).rows, 4)
 
   def test_pack_mask(self):
@@ -166,7 +163,7 @@ class Schedule(unittest.TestCase):
       elif mode == 'group':
         for _ in loop(core.id+1): load(x, route=all_cores())
       else: copy(a, b[0 if mode == 'overlap' else core.id], route=Gather(coord(0,0)))
-    count, = TileEmitter(exchange.trace(X, mode='ok')).arrivals.values()
+    count, = lower_kernel(exchange.trace(X, mode='ok')).arrivals.values()
     self.assertEqual([count.eval(dict(core_id=c)) for c in range(2)], [2,0])
     for m, pat in [('send','unmatched'), ('group','group|leader'), ('overlap','overlap')]:
       with self.subTest(m), self.assertRaisesRegex(CompileError, pat): exchange.compile(X, mode=m)
@@ -192,10 +189,10 @@ class Schedule(unittest.TestCase):
         with on(PACK): b = full(X,2.)
         pack(a)
         pack(b)
-    k = TileEmitter(shared.trace())
-    es = write_port_edges(k.root, [], k.bufs)
-    verify_order(k.root, k.bufs, es)
-    with self.assertRaisesRegex(CompileError, 'race'): verify_order(k.root, k.bufs, [e for e in es if not e.lag])
+    k = lower_kernel(shared.trace())
+    es = write_port_edges(k.lowered, [], k.bufs)
+    verify_order(k.lowered, k.bufs, es)
+    with self.assertRaisesRegex(CompileError, 'race'): verify_order(k.lowered, k.bufs, [e for e in es if not e.lag])
 
   def test_launch_alias(self):
     @kernel(cores=1)

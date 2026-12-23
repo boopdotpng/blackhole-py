@@ -10,18 +10,19 @@ Together with verify_sync (every wait has an earlier post or a credit) this rule
 from __future__ import annotations
 from collections import defaultdict
 from functools import cache
-from tinybh.kernel.ir import BRISC, Copy, Loop, RISC_NAMES, SfpMacro, Sfpu, When, iter_stmts
-from tinybh.kernel.place import CompileError, PlacedBuf, max_trips, may_skip, stmt_bufs
-from tinybh.kernel.sync import Edge, _apart, dst_ports, exclusive, updated_dram
+from tinybh.kernel.ir import BRISC, Copy, RISC_NAMES, Scope, SfpMacro, Sfpu, iter_stmts
+from tinybh.kernel.place import CompileError, PlacedBuf, stmt_bufs
+from tinybh.kernel.sync import BankTransport, Channel, _apart, dst_ports, exclusive, updated_dram
 
-def verify_order(root:Loop, bufs:dict, es:list[Edge], name:str=""):
+def verify_order(root:Scope, bufs:dict, channels:list[Channel], name:str=""):
+  es = [ch for ch in channels if not isinstance(ch.transport, BankTransport)]
   prog = iter_stmts(root.body)
   items = [p for p in bufs.values() if any(p.buf in stmt_bufs(s) for s in prog)] + [PlacedBuf(b, (root,)) for b in updated_dram(prog)]
   touches = {s:[p for p in items if p.buf in stmt_bufs(s) or p.buf.dram and isinstance(s, Copy) and p.buf in (s.src.buf, s.dst.buf)] for s in prog}
   loops:dict = {}
   def nest(body, path):
     for s in body:
-      if isinstance(s, (Loop, When)): nest(s.body, (*path, s) if isinstance(s, Loop) and max_trips(s.n) > 1 else path)
+      if isinstance(s, Scope): nest(s.body, (*path, s) if s.is_loop and s.trips > 1 else path)
       else: loops[s] = path if isinstance(s, Copy) and s.dma else ()
   nest(root.body, ())
 
@@ -105,7 +106,7 @@ def verify_order(root:Loop, bufs:dict, es:list[Edge], name:str=""):
       st = st & ~whole | old << size & whole | (old >> size*p.depth & first) << size
     for i,x in enumerate(l.body):
       for e in waits.get((l,i), ()): st &= ~((FULL & ~get(st, field[e]+max(0, e.lag-1))) << W*e.c)
-      if isinstance(x, (Loop, When)): st = block(x, st, (*path, x))
+      if isinstance(x, Scope): st = block(x, st, (*path, x))
       else:
         for p in touches[x]:
           if bad := get(st, x.risc) & must[p,x]:
@@ -126,9 +127,9 @@ def verify_order(root:Loop, bufs:dict, es:list[Edge], name:str=""):
     for m in masks: out |= m
     return out
 
-  def block(l, st, path):
-    total = 1 if isinstance(l, When) else max_trips(l.n)
-    least = 0 if may_skip(l) else 1 if isinstance(l, When) or not isinstance(l.n, int) else l.n
+  def block(l:Scope, st, path):
+    total = l.trips
+    least = 0 if l.may_skip else 1 if l.is_guard or not isinstance(l.n, int) else l.n
     done, seen = 0 if least else st, st
     for n in range(1, total+1):
       before = st
