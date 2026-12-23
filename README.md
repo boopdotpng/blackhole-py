@@ -24,6 +24,8 @@ Run `./smi.py` for live power, temperature, clock, PCIe and Ethernet status. Pre
 ./smi.py -d 0 --csv -n 2 -c 10   # Ten samples of /dev/tenstorrent/0, two seconds apart
 ```
 
+The `limit` field shows what constrained the AI clock. `avg power` means the firmware capped the clock based on average board input power, so a single wattage reading can be below the limit. `thermal` and `GDDR thermal` identify temperature limits. CSV includes the decoded `throttle` field (empty when uncapped) and raw `ppm_info` ([firmware tag 69](https://docs.tenstorrent.com/tt-system-firmware/doxygen/group__telemetry__tags.html)). Older firmware without this tag uses an estimate from the clock ceiling.
+
 Device numbers are physical and ignore `TT_DEVICES`. The separate `./smi.py --reset` command resets **all cards** together and refuses to proceed if the driver reports a card in use, unless you pass `--force`.
 
 ```bash

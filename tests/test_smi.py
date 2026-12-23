@@ -6,6 +6,26 @@ import smi
 from tinybh.card import ARC, NOC_READ, RESET_ASIC, RESET_PCIE_LINK, RESET_POST, TELEMETRY_DATA, TELEMETRY_PTR, Card
 
 class TestSmi(unittest.TestCase):
+  @patch("smi.cards", return_value=[])
+  @patch("smi.rd", return_value=None)
+  @patch.object(Card, "attach")
+  def test_clock_limit(self, attach, *_):
+    # Doppler can own the ceiling even when idle or running at full clock.
+    values = {14:800, 54:92, 63:1350, 65:1 << 16 | 800, 66:8 << 16 | 1350, 69:1}
+    card = attach.return_value
+    card.telemetry_table = values
+    card.telemetry.side_effect = values.__getitem__
+    m = smi.Mon(0)
+    for clock, request, info, state, limit in (
+        (800, 800, 1, "idle", ""), (1350, 1350, 1, "awake", ""),
+        (1060, 1350, 0x10008, "awake", "avg power"), (1000, 1350, 0x10004, "awake", "thermal"),
+        (1000, 1350, 0x10007, "awake", "GDDR thermal"), (1000, 1350, 0x100ff, "awake", "#255")):
+      values.update({14:clock, 65:1 << 16 | request, 69:info})
+      s = m.sample()
+      self.assertEqual((s["state"], s["throttle"], s["ppm_info"]), (state, limit, info))
+      self.assertIn("limit " + (limit or "none"), smi.ANSI.sub("", smi.render_card(m, s, 100)[0]))
+    self.assertIn("ppm_info", smi.CSV)
+
   def test_no_site_packages(self):
     script = Path(__file__).resolve().parents[1] / "smi.py"
     result = subprocess.run([sys.executable, "-S", script, "--help"], capture_output=True, text=True, check=True)

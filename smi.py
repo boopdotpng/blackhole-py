@@ -10,9 +10,9 @@ SYS = "/sys/class/tenstorrent"
 
 TAGS = dict(vcore_mv=6, core_w=7, asic_raw=11, aiclk=14, l2cpuclk=17, eth_live=TAG_ETH_LIVE_STATUS, hb=TAG_HEARTBEAT,
             eth_on=TAG_ENABLED_ETH, fan_rpm=41, gddr_ue=50, gddr_c=51, board_limit_w=53, board_w=54, throttle_c=56,
-            trips=60, aiclk_max=63, arb_min=65, arb_max=66)
+            trips=60, aiclk_max=63, arb_min=65, arb_max=66, ppm_info=69)
 ARB_MAX = ["fmax", "TDP", "fast TDC", "TDC", "thermal", "board power", "voltage", "GDDR thermal",
-           "di/dt slow", "di/dt critical", "host fmax"]
+           "avg power", "peak power", "host fmax"]
 PCIE_GEN = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
 
 BOOT_RESULTS = 0x7CC00
@@ -29,6 +29,21 @@ def ports(mask): return ",".join(str(i) for i in range(16) if mask >> i & 1) or 
 
 def telemetry(card):
   return {k: card.telemetry(tag) if tag in card.telemetry_table else None for k, tag in TAGS.items()}
+
+def clock_limit(s):
+  # TAG_AICLK_PPM_INFO packs the decision above the arbiter ID. The ceiling alone
+  # can name Doppler even at idle, when the requested clock wins.
+  info = s["ppm_info"]
+  if info is not None:
+    reason, arb = info >> 16, info & 0xffff
+    if reason != 1: return {0:"", 2:"floor", 3:"sweep", 4:"forced"}.get(reason, f"reason #{reason}")
+  else:
+    # Retain the ceiling-based estimate for firmware without tag 69.
+    ceiling = s["arb_max"]
+    if ceiling is None or not s["aiclk_max"]: return None
+    if s["state"] != "awake" or (ceiling & 0xffff) >= s["aiclk_max"]: return ""
+    arb = ceiling >> 16
+  return ARB_MAX[arb] if arb < len(ARB_MAX) else f"#{arb}"
 
 def eth(card, on, live):
   # ERISC boot_results_t: port status, logical port, trained speed and remote chip_info_t.
@@ -81,13 +96,12 @@ class Mon:
     if self.card is None: return s
     a = s.pop("asic_raw")
     s["asic_c"] = None if a is None else round((a - (1 << 32) if a & 0x80000000 else a) / 65536, 1)
-    s["state"] = "awake" if (s["aiclk"] or 0) > ((s["arb_min"] or 0) & 0xFFFF) else "boot" if s["l2cpuclk"] else "idle"
+    request = (s["arb_min"] or 0) & 0xffff
+    awake = (s["aiclk"] or 0) > request or (request > 0 and request == s["aiclk_max"])
+    s["state"] = "awake" if awake else "boot" if s["l2cpuclk"] else "idle"
     s["alive"] = None if self.prev_hb is None or s["hb"] is None else s["hb"] != self.prev_hb
     self.prev_hb = s["hb"]
-    arb = s["arb_max"]
-    s["throttle"] = ""
-    if arb is not None and s["state"] == "awake" and (arb & 0xFFFF) < (s["aiclk_max"] or 0):
-      s["throttle"] = ARB_MAX[arb >> 16] if (arb >> 16) < len(ARB_MAX) else f"#{arb >> 16}"
+    s["throttle"] = clock_limit(s)
     if s["board_w"] is not None: self.hist.append(s["board_w"])
     return s
 
@@ -138,13 +152,14 @@ def render_card(m, s, width):
   head = f" {dot} {BOLD}{m.idx}{RST} {DIM}{m.type} {m.bdf}{RST}  {link}  {state}"
   if s.get("board_w") is None:
     return [head, f"     {DIM}telemetry unavailable: {m.err or '?'}{RST}", ""]
+  limit = s["throttle"]
+  head += f"  {DIM}limit {WARN if limit else DIM}{'?' if limit is None else limit or 'none'}{RST}"
   bw = max(12, min(30, width - 70))
   line1 = (f"     {BOLD}{s['board_w']:3d} W{RST} {DIM}board{RST} {bar(s['board_w'], s['board_limit_w'], bw)} "
            f"{spark(m.hist, max(8, width - bw - 44))}  {DIM}core{RST} {s['core_w']} W")
   line2 = (f"     {DIM}asic{RST} {temp(s['asic_c'], s['throttle_c'])}  {DIM}gddr{RST} {temp(s['gddr_c'], 85)}  "
            f"{DIM}fan{RST} {s['fan_rpm']} rpm  {DIM}aiclk{RST} {s['aiclk']} MHz  {DIM}vcore{RST} {s['vcore_mv']} mV")
   alerts = []
-  if s["throttle"]: alerts.append(f"aiclk capped at {s['arb_max'] & 0xFFFF} MHz by {s['throttle']}")
   if s["state"] == "boot": alerts.append("never parked: ./smi.py -r")
   if s.get("alive") is False: alerts.append("heartbeat stalled")
   if s["trips"]: alerts.append(f"{s['trips']} thermal trips")
@@ -236,7 +251,7 @@ def reset(idxs, sbr=True, dmc=False, force=False):
   if failed: sys.exit(1)
 
 CSV = ["time", "card", "state", "board_w", "core_w", "asic_c", "gddr_c", "fan_rpm", "aiclk", "vcore_mv",
-       "pcie_gen", "pcie_width", "pcie_max_gen", "pcie_max_width", "throttle", "gddr_ue", "trips", "eth_links"]
+       "pcie_gen", "pcie_width", "pcie_max_gen", "pcie_max_width", "throttle", "gddr_ue", "trips", "eth_links", "ppm_info"]
 
 def watch(mons, args):
   live = sys.stdout.isatty() and not args.csv and args.count != 1
