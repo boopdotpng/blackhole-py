@@ -12,7 +12,7 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "j fw_send\n"                // 0x214: FW_SEND
         "j fw_stream\n"              // 0x218: FW_STREAM
         "j fw_exchange\n"            // 0x21C: FW_EXCHANGE
-        ".word 0x42480003\n"         // 0x220: FW_ABI_VERSION (WORKER_ABI_OFF)
+        ".word 0x42480004\n"         // 0x220: FW_ABI_VERSION (WORKER_ABI_OFF)
         "_brisc_boot:  " SET_SP(STACK_TOP)       "j brisc_main\n"
         "brisc_ret:    " SET_SP(STACK_TOP)       "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP)       "j ncrisc_main\n"

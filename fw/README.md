@@ -17,7 +17,9 @@ All images validate against a single `FW_ABI_VERSION` (`src/abi.hpp`) at load/bo
 
 ## Worker L1 layout & compute queue
 
-- `0x0000..0x0200`: boot jump, core info (`CORE_*`, `GRID_*`, `LINK_*`), handshakes, `READ_STAGE`
+- `0x0000..0x0200`: boot jump, core info (`CORE_*`, `GRID_*`, `LINK_*`), handshakes, `READ_STAGE`.
+  Reserve `0x10` on every Tensix for the [ARC throttle counter](https://github.com/tenstorrent/tt-system-firmware/blob/v19.17.1/lib/tenstorrent/bh_arc/throttler.c#L158-L175).
+  ARC can overwrite this word during a kernel when board power stays high at minimum clock.
 - `0x0200..0x4A00`: unified `worker.bin` (`0x200..0x4800`) + flag/send staging (`0x4800..0x4A00`)
 - `0x4A00..0x4E00`: 2 × 512 B double-buffered `DispatchSlot`s (`a0` = kernargs)
 - `0x4E00..0x5000`: `WRITE_STAGE` (512 B)
@@ -77,3 +79,4 @@ CCACHE_DISABLE=1 make -C fw
 
 Artifacts are written to `fw/build/{erisc,dma0,dma1,cp,worker}.bin` along with SHA-256 digests.
 Run `python3 fw/bench.py --only launch` (or `dram`, `noc`, `dma`) from the repo root to benchmark on hardware.
+Run `PYTHONPATH=. python3 tests/check_gemm.py` to check worker columns and bitwise GEMM replay across a throttle event.

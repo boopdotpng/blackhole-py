@@ -4,7 +4,7 @@ from tinybh.helpers import getenv
 
 # Build fw/ with `make -C fw`, or point TT_LOCAL_FW at another build.
 DEFAULT_LOCAL_FW = str(Path(__file__).resolve().parents[2] / "fw" / "build")
-FW_ABI_VERSION = 0x42480003
+FW_ABI_VERSION = 0x42480004
 WORKER_ABI_OFF = 0x20
 
 def load_fw(name:str) -> bytes: return (Path(getenv("TT_LOCAL_FW", DEFAULT_LOCAL_FW)) / name).read_bytes()

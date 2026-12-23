@@ -300,7 +300,10 @@ class Card:
     struct.pack_into("<I", low, CP_NOC, self.cp[1] << 6 | self.cp[0])
     struct.pack_into("<I", low, cfg.DRAM_BANKS_ADDR, self.grid.banks)
     blob = bytes(low) + fw.worker_image()
-    for w in self.bcast: w.mv[:len(blob)] = blob
+    for w in self.bcast:
+      w.mv[:4] = blob[:4]
+      # Leave the ARC throttle word at 0x10 intact. BRISC initializes 0x14..0x1f.
+      w.mv[GRID_X:len(blob)] = blob[GRID_X:]
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
     for w in self.workers: self._wait_for(w, WORK_READY)
 

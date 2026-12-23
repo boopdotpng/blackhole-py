@@ -10,15 +10,16 @@ using u64 = uint64_t;
 using s16 = int16_t;
 using s32 = int32_t;
 
-inline constexpr u32 FW_ABI_VERSION = 0x42480003u;  // "BH" v3
+inline constexpr u32 FW_ABI_VERSION = 0x42480004u;  // "BH" v4
 
 // ---- Grid & worker L1 memory map ----
 inline constexpr u32 L1_SIZE         = 0x180000;
 inline constexpr u32 GRID_ROWS       = 10;
 inline constexpr u32 DRAM_BANKS      = 8;           // 8 on p150, 7 on p100a
 
-// Core info & handshakes (0x0000 holds `jal WORKER_BASE`)
-inline constexpr u32 CORE_X          = 0x10;        // logical worker column
+// Core info & handshakes (0x0000 holds `jal WORKER_BASE`).
+// ARC broadcasts the Doppler throttle counter to 0x10 on every Tensix, including DMA.
+inline constexpr u32 CORE_X          = 0x74;        // logical worker column
 inline constexpr u32 CORE_Y          = 0x14;        // logical worker row
 inline constexpr u32 CORE_ID         = 0x18;        // CORE_X * GRID_ROWS + CORE_Y
 inline constexpr u32 CORE_NOC        = 0x1C;        // translated NoC0 coord (y << 6 | x)
@@ -171,7 +172,7 @@ inline constexpr u32 CP_CACHE_META     = 0xA000;  // CP program cache metadata (
 inline constexpr u32 CP_CACHE          = 0xC000;  // variable-size FIFO program store [0xC000..0x180000)
 
 // DMA core L1 layout (core (right, 11))
-inline constexpr u32 DMA_NCRISC_SYNC   = 0x10;
+inline constexpr u32 DMA_NCRISC_SYNC   = 0x70;
 inline constexpr u32 DMA_COPY_GO       = 0x20;
 inline constexpr u32 DMA_COPY_DONE     = 0x30;
 inline constexpr u32 DMA_PIPE_PROD     = 0x40;
