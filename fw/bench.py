@@ -50,34 +50,29 @@ def make_prog(brisc:list[int], ncrisc:list[int]|None=None, *, cores:int=0, ctrl:
   n_off = b_off + len(brisc) * 4
   stub = n_off + len(nc) * 4
   code = b"".join(struct.pack("<I", w) for w in (*brisc, *nc, ret()))
-  hdr = struct.pack("<11I", b_off, n_off, stub, stub, stub, ctrl, cores, flags, 0, 0, l1_end).ljust(PROG_HDR_BYTES, b"\0")
-  return Program(hdr + code, name=name)
+  hdr = struct.pack("<8I", b_off, n_off, stub, stub, stub, ctrl, cores, flags).ljust(PROG_HDR_BYTES, b"\0")
+  scratch = (l1_end,) * cores if cores else ()
+  return Program(hdr + code, name=name, scratch=scratch)
 
 # ---- 1. Launch latency & barrier ----
 
 def bench_launch(card:Card):
   print("\n=== 1. Launch Latency (warm back-to-back empty kernel gap) ===")
-  # Echo the argument and relocated base from beyond the old 16 KiB limit.
+  # Verify 2 x 32 KiB static ping-pong slots with inline and indirect arguments.
   g = CommandGraph()
-  spans = []
   for i, kb in enumerate((20, 24)):
     code = [addi(ZERO, ZERO, 0)] * (kb*256 - 25)
-    code += [lw(T0, A0, 0), *li(A0, DATA_BASE + 16*i), sw(T0, A0, 0), sw(A1, A0, 4), fence(), ret()]
+    code += [lw(T0, A0, 0), *li(A0, DATA_BASE + 16*i), sw(T0, A0, 0), fence(), ret()]
     prog = make_prog(code, cores=4, l1_end=DATA_BASE + 64)
-    spans.append(prog.span)
     g.exec(card, prog, struct.pack("<I", 123+i).ljust(400 if i else 16, b"\0"))
   cg = g.compile()
-  def stats(): return tuple(card.read32(card.cp, a) for a in (0x4094, 0x4098))
-  loads, drains = stats()
+  loads = card.read32(card.cp, 0x4094)
   for _ in range(2):
     cg.run(wait=True)
-    assert stats() == (loads+2, drains)
-    end = min(card.l1_limits[:4])
-    for i, span in enumerate(spans):
-      end -= span
-      assert card.read32(card.workers[0], DATA_BASE + 16*i) == 123+i
-      assert card.read32(card.workers[0], DATA_BASE + 16*i + 4) == end
-  print("  20 + 24 KiB code cache: 2 broadcasts, 0 drains, 2 replay hits")
+    assert card.read32(card.cp, 0x4094) == loads + 2
+    for i in range(2):
+      assert card.read32(card.workers[0], DATA_BASE + 16*i) == 123 + i
+  print("  20 + 24 KiB 2x32 KiB ping-pong slots: 2 broadcasts, 2 replay hits")
   reps = 500
   nw = len(card.workers)
   for label, flags in (("DMA-only (no Tensix reset)", PROG_DMA_ONLY), ("Full worker (with Tensix reset)", 0)):
@@ -229,15 +224,6 @@ def bench_noc(card:Card):
     # Worker != 0: send atomic-inc credit to (1,2) cred, wait arrival >= i+1
     # Worker == 0: wait cred >= (i+1)*(nw-1), FW_BCAST(DATA_BASE, sz, RECT_ALL|(1<<24), arrival, i+1)
     coord0 = (2 << 6) | 1  # worker (0,0) = translated (1,2)
-    peer_loop = [
-      *li(S3, 0), *li(S4, reps),
-      # loop:
-      *li(A0, cred), addi(A1, ZERO, 0), *li(A2, coord0 | (1 << 24)), addi(A3, ZERO, 0), addi(A4, ZERO, 0),
-      jalr(RA, 0, cfg.FW_BCAST),
-      addi(S3, S3, 1),
-      *li(A0, arrival), addi(A1, S3, 0), jalr(RA, 0, cfg.FW_WAIT),
-      bne(S3, S4, -44),  # back 11 insns? computed cleanly below
-    ]
     # Assemble with exact branch offsets
     def _bcast_ncrisc():
       w = [addi(S2, RA, 0), lw(T0, ZERO, cfg.CORE_ID)]
@@ -257,8 +243,7 @@ def bench_noc(card:Card):
       w[branch_to_peer_idx] = bne(T0, ZERO, (p_entry - branch_to_peer_idx) * 4)
       w += [addi(S3, ZERO, 0)]
       p_start = len(w)
-      w += [*li(A0, cred), addi(A1, ZERO, 0), *li(A2, coord0 | (1 << 24)), addi(A3, ZERO, 0), addi(A4, ZERO, 0),
-            jalr(RA, 0, cfg.FW_BCAST),
+      w += [*li(A0, cred), *li(A1, coord0 | (1 << 24)), jalr(RA, 0, cfg.FW_INC),
             addi(S3, S3, 1),
             *li(A0, arrival), addi(A1, S3, 0), jalr(RA, 0, cfg.FW_WAIT),
             *li(T0, reps)]

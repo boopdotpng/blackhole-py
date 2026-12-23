@@ -1,151 +1,73 @@
 # Blackhole firmware
 
-Resident RISC-V (RV32IM) firmware for the tinybh Blackhole runtime.
+Freestanding C++23 RV32IM firmware for the `tinybh` Blackhole runtime.
+The full host/compiler/firmware contract lives in [`src/abi.hpp`](src/abi.hpp).
 
 ## Images
 
 | Binary | Core / RISC | L1 Base | Max Size | Purpose |
 |---|---|---:|---:|---|
-| `cp.bin` | CP BRISC, (right, 10) | `0x0200` | `0x3E00` | HCQ2 compute queue, program cache and multicast dispatch |
+| `cp.bin` | CP BRISC, (right, 10) | `0x0200` | `0x3E00` | HCQ2 compute queue, FIFO program cache, static 2×32 KiB worker slots |
 | `dma0.bin` | DMA core BRISC, (right, 11) | `0x0200` | `0x3E00` | HCQ2 copy queue (engine 0) |
-| `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x8000` | Optional TT-link DRAM and worker L1 streaming |
 | `dma1.bin` | DMA core NCRISC | `0x4000` | `0x4000` | Parallel DRAM/PCIe DMA engine (engine 1) |
-| `lib.bin` | Tensix workers | `0x0200` | `0x3800` | The NoC library kernels call through its jump table (below) |
-| `worker.bin` | Tensix workers (all 5 RISCs) | `0x3A00` | `0x1000` | Tensix and NoC reset, two dispatch records and direct completion signals |
+| `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x8000` | Optional TT-link DRAM and worker L1 streaming |
+| `worker.bin` | Tensix workers (all 5 RISCs) | `0x0200` | `0x4600` | Unified worker runtime, Tensix reset, PMC, and NoC library jump table |
 
-## TT-link copy protocol
+All images validate against a single `FW_ABI_VERSION` (`src/abi.hpp`) at load/boot time.
 
-HCQ pairs a send on the source DMA queue with a receive on the destination DMA queue, in the
-same order on both sides. Each `PKT_LINK` has a direction, local DRAM address, byte count and
-local Ethernet coordinate. The DMA BRISC writes a descriptor and then a doorbell on NoC0.
-It waits for ERISC1 to finish accessing the local buffer before retiring the packet. This
-lets the regular HCQ dependency tracker order compute and copies on each card.
+## Worker L1 layout & compute queue
 
-ERISC1 uses NoC1 for DRAM and TX queue 2 for TT-link. ERISC0 keeps running the vendor firmware.
-[link.h](src/link.h) places two circular buffers of eight 16 KiB slots below the vendor region.
-The send and receive sequence numbers start at 1 and persist across packets and JIT replays.
+- `0x0000..0x0200`: boot jump, core info (`CORE_*`, `GRID_*`, `LINK_*`), handshakes, `READ_STAGE`
+- `0x0200..0x4A00`: unified `worker.bin` (`0x200..0x4800`) + flag/send staging (`0x4800..0x4A00`)
+- `0x4A00..0x4E00`: 2 × 512 B double-buffered `DispatchSlot`s (`a0` = kernargs)
+- `0x4E00..0x5000`: `WRITE_STAGE` (512 B)
+- `0x5000..0x5C00`: `KERNEL_CTRL` (3 KiB CB counters, zeroed per launch up to `hdr.ctrl`)
+- `0x5C00..0x6000`: PMC selector table and row staging (1 KiB)
+- `0x6000..0x16000`: static **2 × 32 KiB** ping-pong worker program slots (`PROG_SLOT0`, `PROG_SLOT1`)
+- `0x16000..0x180000`: scratch grows upward from `DATA_BASE = 0x16000`; persistent L1 grows downward from `0x180000`
 
-1. To send sequence `n`, wait for credit `n - 8` in slot `n % 8`. The first eight credits are
-   initialized at boot. Read up to three slots ahead directly from striped DRAM.
-2. After the NoC reads complete, send a slot with a 16-byte trailer containing the sequence
-   and valid byte count. A short tail sends the trailer separately on the same ordered queue.
-3. The receiver checks the trailer, issues up to two DRAM writes concurrently and sends the
-   trailer back as credit only after the corresponding writes are acknowledged.
+The CP keeps programs in a variable-size FIFO ring in its own L1 (`0xC000..0x180000`, metadata at `0xA000..0xC000`).
+On a worker slot hit, the CP reuses the loaded image; on a miss, it broadcasts into the inactive 32 KiB slot on
+NoC0 VC4 while the active slot executes, with zero drains. Inline `PKT_EXEC` carries up to 128 B of kernargs;
+larger argument lists (up to 448 B) set `EXEC_INDIRECT`.
 
-A sender can reuse its source DRAM once the reads finish. The receiver's timeline covers delivery.
-The host installs a KMD cleanup action to return ERISC1 to reset when the device file closes.
+The completion barrier is a column tree: workers count into their column's leader, whose NCRISC counts the
+column into the CP (~0.55 us on 138 workers).
 
-### Worker exchanges
+## NoC library (`FW_*` jump table at `0x204..0x21C`)
 
-HCQ checks the worker count, bytes and round count in each paired program header before submission.
-It puts DRAM link copies in separate batches so they cannot race the kernels for the rings.
+Kernels call entries via `jalr ra, FW_*(zero)`. All calls preserve `t1..t6` (`WORKER_ABI` in `Makefile`).
+BRISC reads on NoC0, NCRISC writes on NoC1; calls queue requests through NIU request FIFOs and retire
+completions in order.
 
-Each BRISC drains earlier reads and uses `FW_WRITE` on NoC0 to publish one aligned 16-byte request at
-`LINK_WORK(CORE_ID)`. Its words hold the source address, destination address with the local NoC coordinate
-in bits 31..21, byte count, and worker count above the 16-bit completion address. ERISC1 visits workers in
-order, using NoC1 to read the source directly into TX slots and write RX slots into the destination. It
-clears the request and writes a 1 behind the last payload on the same static VC. BRISC waits for that
-word before releasing the source or posting the destination to a consumer.
+| Entry | Signature | Purpose |
+|---|---|---|
+| `FW_WAIT` | `(addr, target)` | Wait for `*addr >= target` while retiring transfers, or drain all if `addr == 0` |
+| `FW_INC` | `(addr, coord_niu)` | Posted remote 32-bit atomic `+1` (credits/arrivals) |
+| `FW_ATOMIC` | `(addr, delta, resp)` | Acknowledged local 32-bit NoC increment |
+| `FW_BCAST` | `(addr, size, rect_niu, sent, val)` | L1 multicast (`RECT_ALL` or rect) or barrier release (`size == 0`) |
+| `FW_SEND` | `(coord, dst, src, size, flag, val)` | NCRISC peer L1 write + optional ordered flag |
+| `FW_STREAM` | `(const StreamDesc *, n)` | N concurrent 1D/2D/N-D DRAM/L1/Share/Peer streams |
+| `FW_EXCHANGE` | `(src, dst, size, workers, desc)` | Multi-link worker L1 exchange over ERISC1 |
 
-The duplex loop issues a read at step `j`, sends packet `j-2`, receives `j-4` and retires write `j-6`.
-Before sending packet `k+8`, the peer has received our packet `k+5`, which we could send only after
-retiring our receive of `k`. The eight slots therefore provide backpressure without a return message on
-every packet. The first use of each slot waits for its previous credit and the last use returns one.
-This also works when the two directions start at different sequence numbers after a one-way copy.
+- **DRAM ports (SYS-1419).** Each DRAM bank endpoint belongs to one NoC; default gives writes 2 of 3 ports
+  (reads 425 GB/s, writes 440 GB/s). Setting `PROG_READ_PORTS` gives reads 2 of 3 (reads 500 GB/s, writes 300 GB/s).
+- **Direction.** NoC0 moves right/down, NoC1 left/up.
 
-## Compute queue
+## TT-link protocol
 
-The command processor (CP) keeps programs in its own L1 from `0xA000` to `0x180000` (1,496 KiB).
-On first use it reads a program from the address in the EXEC packet. Later launches look up the
-64-bit program ID in a hash table at `0x5800`. The cache allocates 64-byte-aligned spans and evicts
-the oldest images only when it needs space. The CP uses reserved bytes after the first seven words
-in the program header for its index. The counter at `0x4090` counts cache fills.
+`dma0.bin` pairs `PKT_LINK` send/receive operations across cards via `erisc.bin` (ERISC1 on NoC1 + TXQ2;
+ERISC0 keeps vendor firmware). [`src/link.hpp`](src/link.hpp) places two 8 × 16 KiB circular rings below `0x70000`.
+Worker exchanges post aligned 16 B descriptors at `link_work(slot)` and stream full-duplex with implicit
+8-slot pipeline backpressure.
 
-Worker scratch grows from `0x6000`. Program header word 10 holds its exclusive end.
-The host sends the lowest address reserved by persistent tensors and live graph temporaries
-across active workers in EXEC word 7 for inline arguments or word 10 for indirect arguments.
-Zero means `0x180000`. The CP caches code downward from this ceiling in 64-byte spans.
+## Build & benchmark
 
-A hit reuses the image. On a miss, the CP can load above or below the running image while
-respecting both launches’ scratch and tensor reservations. If neither interval fits, it waits
-for completion before loading. Counters at `0x4094` and `0x4098` count code broadcasts and
-waits required for code placement. A zero worker count selects the whole grid. A positive
-count selects a prefix in column-major order.
-
-The barrier between launches is a tree: workers count into their column's leader, whose NCRISC counts the
-column into the CP. Leaders and NoCs are chosen for short routes to the CP (`worker.c` `set_column`). From the
-last kernel's exit to the next one's entry takes about 0.55 us on 138 workers.
-
-The firmware double-buffers dispatch records. Each routine receives its arguments in a0 and
-the program base in a1. EXEC packets carry up to 128 bytes inline. Larger argument lists
-use a separate buffer. The host checks the scratch base at `CP_DATA_BASE` during boot.
-
-## Optional performance counters
-
-The same CP, worker and library images handle both modes. The CP advertises the ABI version and maximum record size at `CP_PMC_ABI` (0xA8).
-Words 4 and 5 of a compute queue timestamp carry an optional pinned host destination for the next EXEC.
-The CP copies it into `SLOT_PMC` and consumes it once. Zero disables collection.
-
-For profiling, tinybh reserves the top 1 KiB of the low L1 control region. It writes the selector table at
-`0x5C00` once at boot. Each BRISC starts the five counter blocks before launching the other RISCs and freezes
-them after completion, before reset. Workers increment `CP_PMC_DONE`. Once every worker has finished,
-the CP writes the end timestamp and multicasts `PMC_RELEASE`. Only then does `FW_PMC` read the counters,
-stage a record at `0x5E00` and write it to the host at `destination + CORE_ID * stride`. The normal
-completion barrier still waits for every write before signalling the host or launching another kernel.
-
-The stride is the selected words plus one word, rounded up to 64 bytes (default 64, maximum 448).
-The last word carries the launched worker count, or zero on a selector error. The counter words follow
-table order. The next start command resets the counters. Readout costs time between launches.
-
-The CP uses NoC0 multicast VC4 for code, dispatch slots and go words. Worker
-broadcasts use VC5. Keeping those channels separate lets the CP load the next
-program while workers multicast tiles from the preceding launch.
-
-## NoC library
-
-Kernels call it at fixed addresses (`FW_*` in `src/hw.h`, which has each call's arguments). BRISC reads on NoC0, NCRISC writes on
-NoC1, and every request goes through the NIU request FIFOs. Calls return once their requests are queued. Completions are published
-to L1 counters in order.
-
-| Call | |
-|---|---|
-| `STREAM` | One or more ring transfers, including pitched rows, multidimensional offsets and multicast. Each multicast slot has its own 16-byte credit line. |
-| `SHARE`, `BCAST` | One-shot read and multicast, L1 broadcast or credit |
-| `SEND`, `EXCHANGE` | Peer L1 write and flag, or worker exchange over TT-Link |
-| `ATOMIC` | Acknowledged 32-bit NoC increment |
-| `WAIT` | Wait for a counter or drain pending requests |
-
-- **DRAM ports.** Both NoCs must not use one DRAM endpoint at a high rate (SYS-1419, which tt-metal can reproduce), so each belongs to
-  one NoC. By default writes get two of a bank's three (138 cores: reads 425 GB/s, writes 440). A program with `PROG_READ_PORTS` in its
-  header flags gives reads two (reads 500, writes 300).
-- **Direction.** NoC0 moves data right and down, NoC1 left and up. Pull from the tile above or to the left, send to it. The other way
-  circles the torus: 138 cores sending 4 KiB one tile the wrong way got 375 GB/s, the right way 1995.
-- **Sizes.** Slots may straddle 4 KiB DRAM pages (0.6-3% slower). Reads under 512 B are limited by DRAM requests.
-
-Run `python3 fw/bench.py --only launch` from the repository root to exercise large code images,
-cache hits and inline and indirect arguments. Use `--only dram`, `--only noc` or `--only dma`
-for transfer benchmarks.
-
-## Build
-
-Requires `clang` (with RISC-V target), `lld`, and `llvm-objcopy`:
+Requires `clang++` (RISC-V target, C++23), `lld`, and `llvm-objcopy`:
 
 ```bash
-make
+CCACHE_DISABLE=1 make -C fw
 ```
 
-Artifacts are written to `build/{erisc,dma0,dma1,cp,worker,lib}.bin` along with their SHA-256 digests.
-
-## Local Development with tinygrad
-
-Point `TT_LOCAL_FW` at the build directory (skips remote fetch and SHA-256 checks):
-
-```bash
-TT_LOCAL_FW=/path/to/tt-tinygrad-firmware/build DEV=TT python3 ...
-```
-
-To measure warm launch gaps on card 1, run from the matching tinygrad checkout.
-
-```bash
-DEV=:1+TT TT_LOCAL_FW=/path/to/tt-tinygrad-firmware/build python3 -m extra.tt.bench_launch
-```
+Artifacts are written to `fw/build/{erisc,dma0,dma1,cp,worker}.bin` along with SHA-256 digests.
+Run `python3 fw/bench.py --only launch` (or `dram`, `noc`, `dma`) from the repo root to benchmark on hardware.
