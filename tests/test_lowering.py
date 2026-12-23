@@ -1,7 +1,8 @@
 """Offline checks for stream lowering, address proofs and the Llama layouts."""
 import unittest
 from dataclasses import replace
-from tinybh import A, B, D, BF16, F16, F32, ArgSpec, Tensor, all_cores, copy, core, empty, kernel, l1, loop, mm, output, pack, shard
+from tinybh import (A, B, D, BF16, F16, F32, MATH, PACK, ArgSpec, Tensor, all_cores, copy, core, empty, kernel, l1, loop, mm, on,
+                    output, pack, shard)
 from tinybh.hw import cfg, tensix as tt
 from tinybh.kernel import BRISC, NCRISC, CompileError, Loop, Pack, TileEmitter, TxConfigDyn, TxWord, Var
 from tinybh.kernel.place import _happens_before
@@ -81,6 +82,53 @@ class Lowering(unittest.TestCase):
     for optional in (When(Var("core_id",0,1,"special").eq(0), [handoff]), Loop(iv,0,[handoff])):
       root.body[2] = optional
       self.assertFalse(_happens_before(root)[-1] & (1 << 1))
+
+  def test_skipped_loop_handoff(self):
+    # If the inner loop runs zero times, whatever surrounds it must still be ordered.
+    def nest(a, b, *, where, trips, inner=1):
+      a()
+      for i in loop(2):
+        if where == "last": a()
+        for _ in loop(inner):
+          for _ in loop(trips(i)):
+            a()
+            b()
+        if where == "first": b()
+      if where == "last": b()
+    @kernel(cores=1)
+    def buffer(x, y, **kw):
+      s = l1(x.shape)
+      nest(lambda: copy(x, s), lambda: copy(s, y), **kw)
+    @kernel(cores=1)
+    def sfpu(x, y, **kw):
+      def on_pack():
+        with on(PACK): D(2., x.shape)
+      nest(lambda: D(1., x.shape), on_pack, **kw)
+    x = ArgSpec((1,16,16))
+    for k, p, c in ((buffer,BRISC,NCRISC), (sfpu,MATH,PACK)):
+      for where, skips, runs in (("first", lambda i: i, lambda i: i+1), ("last", lambda i: 1-i, lambda i: 2-i)):
+        for inner in (1,2):
+          with self.subTest(kernel=k.fxn.__name__, where=where, inner=inner):
+            def handoff(trips):
+              es = TileEmitter(k.trace(x,x,where=where,trips=trips,inner=inner)).es
+              return any((e.p,e.c,e.lag,len(e.path)) == (p,c,0,1) for e in es)
+            self.assertTrue(handoff(skips))
+            self.assertFalse(handoff(runs))  # the inner loop already orders them
+    @kernel(cores=1)
+    def around(x, y, *, relay):
+      s = l1(x.shape)
+      for i in loop(3):
+        copy(x, s)
+        for j in loop(i):
+          for _ in loop(j):
+            copy(x, s)
+            copy(s, y)
+          if relay: copy(s, y)
+        copy(s, y)
+    # NCRISC waits at the skippable loop only if it is sure to hand over from there.
+    for relay, at in ((False,2), (True,1)):
+      es = TileEmitter(around.trace(x,x,relay=relay)).es
+      self.assertEqual([e.at_c for e in es if (e.p,e.c,e.at_p,len(e.path)) == (BRISC,NCRISC,0,2)], [at])
 
   def test_scope_and_first_write(self):
     @kernel(cores=1)

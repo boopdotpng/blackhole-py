@@ -48,13 +48,28 @@ def pass_on(uses:list[Use], again:bool) -> Iterator[tuple[int, int, int, int, bo
         yield from ((p, c, at_p, at_c, n+1+m >= len(uses)) for p, at_p in a.last for c, at_c in z.first if p != c)
       if not z.through: break
 
+def child_use(i:int, first:tuple[int, ...], last:tuple[int, ...], skip:bool) -> Use:
+  # Waits and posts surround the whole child, so a RISC in both first and last
+  # still hands over when the child is skipped. Otherwise its neighbors must.
+  return Use(tuple((r, i) for r in first), tuple((r, i) for r in last), through=skip and not set(first) & set(last))
+
+def region_ends(uses:list[Use]) -> tuple[tuple[int, ...], tuple[int, ...], bool]:
+  """RISCs that can be first and last in a region, and whether all of its uses can be skipped."""
+  def reach(us:list[Use], side:str) -> tuple[int, ...]:
+    ret:dict[int, None] = {}
+    for u in us:
+      ret.update((r, None) for r, _ in getattr(u, side))
+      if not u.through: break
+    return tuple(ret)
+  return reach(uses, "first"), reach(uses[::-1], "last"), all(u.through for u in uses)
+
 def _node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, (Loop, When)) else [x]
 
 def compute_edges(root:Loop, bufs:dict[Buf, PlacedBuf]) -> list[Edge]:
   ret: list[Edge] = []
   for u, b in bufs.items():
     scope = b.path[-1]
-    def chain(l:Loop|When, path:tuple[Loop|When, ...], lag:int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    def chain(l:Loop|When, path:tuple[Loop|When, ...], lag:int) -> tuple[tuple[int, ...], tuple[int, ...], bool]:
       uses, r_first, r_last = list[Use](), dict[int, int](), dict[int, int]()
       def flush_reads():
         if r_first:
@@ -68,14 +83,15 @@ def compute_edges(root:Loop, bufs:dict[Buf, PlacedBuf]) -> list[Edge]:
             r_first.setdefault(r, i); r_last[r] = i
           continue
         flush_reads()
+        skip = False
         if len(riscs) == 1: first, last = (riscs[0],), (riscs[0],)
-        elif isinstance(x, (Loop, When)): first, last = chain(x, (*path, x), 1)
+        elif isinstance(x, (Loop, When)): first, last, skip = chain(x, (*path, x), 1)
         else: first, last = (riscs[0],), (riscs[-1],)
-        uses.append(Use(tuple((r, i) for r in first), tuple((r, i) for r in last), through=first != last and may_skip(x)))
+        uses.append(child_use(i, first, last, skip or may_skip(x)))
       flush_reads()
       again = node_trips(l) > 1 if l is not scope else prod(node_trips(x) for x in b.path) > b.depth
       ret.extend(Edge(u.label, p, c, at_p, at_c, path, lag if nxt else 0, not b.l1, b) for p, c, at_p, at_c, nxt in pass_on(uses, again))
-      return (tuple(dict.fromkeys(r for r, _ in uses[0].first)), tuple(dict.fromkeys(r for r, _ in uses[-1].last))) if uses else ((), ())
+      return region_ends(uses)
     chain(scope, b.path, b.depth)
 
   # Overlapping buffers (reused L1 or Dst storage)
@@ -149,15 +165,15 @@ def reduce_edges(es):
 def _resource_edges(root, es, name, users) -> list[Edge]:
   """Order successive clients at their common scope, including loop backedges."""
   ret: list[Edge] = []
-  def go(l:Loop|When, path:tuple[Loop|When, ...]) -> tuple[int, int]|None:
+  def go(l:Loop|When, path:tuple[Loop|When, ...]) -> tuple[tuple[int, ...], tuple[int, ...], bool]|None:
     uses: list[Use] = []
     for i, x in enumerate(l.body):
-      u = go(x, (*path, x)) if isinstance(x, (Loop, When)) else (x.risc, x.risc) if x in users else None
-      if u is not None: uses.append(Use(((u[0], i),), ((u[1], i),), through=u[0] != u[1] and may_skip(x)))
+      u = go(x, (*path, x)) if isinstance(x, (Loop, When)) else ((x.risc,), (x.risc,), False) if x in users else None
+      if u is not None: uses.append(child_use(i, u[0], u[1], u[2] or may_skip(x)))
     for p, c, at_p, at_c, nxt in pass_on(uses, node_trips(l) > 1):
       e = Edge(name, p, c, at_p, at_c, path, int(nxt), True)
       if not ordered(e, (*es, *ret)): ret.append(e)
-    return (uses[0].first[0][0], uses[-1].last[0][0]) if uses else None
+    return region_ends(uses) if uses else None
   go(root, (root,))
   return ret
 
