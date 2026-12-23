@@ -1,22 +1,3 @@
-# Checking Blackhole kernels
-
-Run from the repository root with the project Python environment and Lean installed.
-
-```sh
-lake -d lean build Blackhole.Verify.Banks Blackhole.Verify.Qkv
-PYTHONPATH=. python3 lean/check.py
-```
-
-[Banks](Blackhole/Verify/Banks.lean) proves the occupancy checker sound for all finite traces of the exported program. Loops and guards allow arbitrary finite repetition. The check accepts keeping B across a loop and rejects releasing it before a second use.
-
-[Qkv](Blackhole/Verify/Qkv.lean) checks that the emitted list of aligned destination blocks covers exactly the live range once per launch. Duplicating one destination fails the check.
-
-Python is trusted for projection, shapes, address evaluation, loop bounds and grid mapping. The theorems cover logical ownership and write destinations. Value identity, numerical results, hardware timing, instruction selection and firmware remain outside these proofs.
-
-## Historical UOp experiments
-
-The following notes describe the former frontend. Its commands and imports are obsolete.
-
 # Checking a workload against UOps
 
 Run from the repository root with Lean installed.

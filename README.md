@@ -21,10 +21,9 @@ The [kernel spec](SPEC.md) has ten effects and two control forms. Tensor slices 
 # Build resident 5-RISC firmware
 CCACHE_DISABLE=1 make -C fw
 
-# Offline schedule checks and Lean projections
-PYTHONPATH=. python3 tests/test_schedule.py
+# Offline schedule and lowering checks
+PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
 lake -d lean build
-PYTHONPATH=. python3 lean/check.py
 
 # Offline compile checks (no hardware required)
 python3 -m examples.inkling --check

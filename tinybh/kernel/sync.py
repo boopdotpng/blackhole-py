@@ -304,11 +304,6 @@ def color_semaphores(root, es, cores):
   sem = {e:i for i,slot in enumerate(slots) for g in slot for e in g.edges}
   return sem, _initializers(slots)
 
-def edge_table(es):
-  """Stable scope and endpoint indices for the Lean schedule checker."""
-  scopes = {}
-  return tuple((scopes.setdefault(e.path, len(scopes)), e.p, e.c, e.at_p, e.at_c, e.lag) for e in es)
-
 def verify_sync(root:Loop, es:list[Edge], sem:dict[Edge, int], ctr:dict[Edge, int],
                 progress:dict[Edge, tuple[int, int]], sem_init:dict, name:str="", cores:int=1):
   """Each wait targets an earlier event in the sequential schedule or an initial credit.
