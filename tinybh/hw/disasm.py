@@ -12,8 +12,8 @@ ABI = _asm.REG_NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
-FW_CALLS = {cfg.FW_ATOMIC + 4 * i: "FW_" + name for i, name in enumerate(
-  ("ATOMIC", "WAIT", "BCAST", "SEND", "SHARE", "STREAM", "EXCHANGE", "PMC"))}
+FW_CALLS = {cfg.FW_WAIT + 4 * i: "FW_" + name for i, name in enumerate(
+  ("WAIT", "INC", "ATOMIC", "BCAST", "SEND", "STREAM", "EXCHANGE"))}
 _LOADS = set(_asm._LD_TBL)
 _R = {v: k for k, v in _asm._R_TBL.items()}
 _SHIFT = {v: k for k, v in _asm._SH_TBL.items()}
@@ -304,17 +304,17 @@ def _noc_note(img:bytes, role:str, call:int, regs:_Regs) -> str|None:
   if call == cfg.FW_WAIT:
     if arg(0) == 0: return "drain NoC"
     return f"wait {c} >= {value(1)}" if (c := ctrl(0)) is not None else None
+  if call == cfg.FW_INC:
+    return f"atomic inc {c}" if (c := ctrl(0)) else "atomic inc"
   if call == cfg.FW_BCAST:
-    if arg(1) == 0: return f"multicast credit (atomic increment {c})" if (c := ctrl(0)) else "multicast credit (atomic increment)"
+    c = ctrl(3)
+    if arg(1) == 0: return f"barrier release ({c}={value(4)})" if c else "barrier release"
     if arg(1) is not None:
-      c = ctrl(3)
       parts = [x for x in (sym(0), f"post {c}={value(4)}" if c else None) if x]
       return f"multicast {value(1)} B from L1" + (f" ({', '.join(parts)})" if parts else "")
   if role not in ("BRISC", "NCRISC"): return None
   direction = "DRAM -> L1" if role == "BRISC" else "L1 -> DRAM or NoC1 multicast read"
-  post = f", post {c}={value(5)}" if (c := ctrl(4)) else ""
   if call == cfg.FW_STREAM: return f"NoC stream {direction}, {value(1)} stream(s) @ {ctrl(0) or 'a0'}"
-  if call == cfg.FW_SHARE: return f"DRAM -> L1 multicast, {value(3)} B{post}"
   if call == cfg.FW_SEND: return f"NoC send {value(3)} B to tile {value(0)}"
   if call == cfg.FW_EXCHANGE: return f"ERISC exchange {value(2)} B ({value(3)} workers)"
 

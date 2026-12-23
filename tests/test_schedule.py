@@ -22,22 +22,26 @@ class Schedule(unittest.TestCase):
         for i in loop(8): pack(reg(load(x[i])))
     x = Tile[f32,8,1]
     full = stage.compile(x)
-    # Worker 1 pins data above its floor. Both workers need code at the same address.
-    tight = stage.compile(x, l1_limit=(L1_END, full.l1_end))
+    # Code occupies static 2x32 KiB slots below DATA_BASE, so per-worker scratch only checks its own limit.
+    tight = stage.compile(x, l1_limit=(L1_END, DATA_BASE))
     self.assertEqual(tight.scratch[1], DATA_BASE)
-    self.assertLessEqual(max(tight.scratch) + tight.span, full.l1_end)
-    with self.assertRaises(L1Overflow): stage.compile(x, l1_limit=(L1_END, DATA_BASE + full.span))
+    self.assertEqual(tight.scratch[0], full.scratch[0])
+    with self.assertRaises(L1Overflow): stage.compile(x, l1_limit=(DATA_BASE + 64, L1_END))
 
   def test_code_warnings(self):
     @kernel(cores=1)
     def unrolled(x:X):
       b = sram(x.spec)
       for _ in range(12): b[...] = x
-      sfpmacro(reg(b), [tt.SFPLOAD(), *(tt.SFPLOADI(lreg=1, imm=i) for i in range(8260)), tt.SFPSTORE()])
     e = TileEmitter(unrolled.trace(X))
     e.compile()
     self.assertTrue(any('12+ times' in w for w in e.warnings))
-    self.assertTrue(any('exceeds 32 KiB' in w and 'TRISC1' in w for w in e.warnings))
+
+    @kernel(cores=1)
+    def oversized(x:X):
+      b = load(x)
+      sfpmacro(reg(b), [tt.SFPLOAD(), *(tt.SFPLOADI(lreg=1, imm=i) for i in range(8260)), tt.SFPSTORE()])
+    with self.assertRaisesRegex(L1Overflow, '32 KiB'): oversized.compile(X)
 
   def test_gemm_tails(self):
     from examples.train_llama3 import gemm_4x4

@@ -9,19 +9,19 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any, Sequence
-from tinybh.card import (ARG_BYTES, Card, Cluster, EthLink, LINK_ASYNC, MAX_COPY, Mem, PKT_COPY, PKT_EXEC, PKT_LINK,
-                         PKT_SIGNAL, PKT_SIZE, PKT_TIMESTAMP, PKT_WAIT, STAGE_CHUNK, STAGE_SLOTS, SharedRing, WALL_CLOCK_HZ)
+from tinybh.card import (ARG_BYTES, Card, Cluster, EXEC_INDIRECT, EthLink, INLINE_BYTES, LINK_ASYNC, MAX_COPY, Mem,
+                         PKT_COPY, PKT_EXEC, PKT_LINK, PKT_SIGNAL, PKT_SIZE, PKT_TIMESTAMP, PKT_WAIT, STAGE_CHUNK,
+                         STAGE_SLOTS, SharedRing, WALL_CLOCK_HZ)
 from tinybh.hw import pmc
 from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow, PROG_EXCHANGE, PROG_HDR_BYTES, PROG_MAX_BYTES
 from tinybh.helpers import VIZ, round_up
 
 @dataclass(frozen=True)
 class Program:
-  """Compiled position-independent Blackhole kernel binary (64-byte header + RV32/Tensix image)."""
+  """Compiled position-independent Blackhole kernel binary (64-byte header + RV32/Tensix image, <= 32 KiB)."""
   image: bytes
   name: str = ""
   scratch: tuple[int, ...] = ()
-  ceiling: int = L1_END
   reserved: tuple[int, ...] = ()  # graph temporaries, including live values on idle workers
   entries: tuple[int, int, int, int, int] = field(init=False)
   ctrl: int = field(init=False)
@@ -32,15 +32,17 @@ class Program:
   pid: int = field(init=False)
 
   @property
-  def span(self): return round_up(len(self.image),64)
+  def span(self): return round_up(len(self.image), 64)
 
   def __post_init__(self):
-    if not PROG_HDR_BYTES <= len(self.image) <= PROG_MAX_BYTES: raise ValueError(f"invalid TT program size {len(self.image)}")
-    e0, e1, e2, e3, e4, ctrl, cores, flags, ex_sz, ex_r, l1_end = struct.unpack_from("<11I", self.image, 0)
-    if not DATA_BASE <= l1_end <= L1_END or l1_end+self.span > min(self.ceiling,L1_END):
-      raise L1Overflow(f"{self.name}: scratch {l1_end:#x} and {self.span} B of code exceed worker L1")
-    if self.scratch and (len(self.scratch) != cores or max(self.scratch) != l1_end):
-      raise ValueError("worker scratch does not match program header")
+    if not PROG_HDR_BYTES <= len(self.image) <= PROG_MAX_BYTES:
+      raise L1Overflow(f"{self.name or 'program'}: invalid TT program size {len(self.image)} B (limit {PROG_MAX_BYTES} B)")
+    e0, e1, e2, e3, e4, ctrl, cores, flags, ex_sz, ex_r = struct.unpack_from("<10I", self.image, 0)
+    l1_end = max(self.scratch, default=DATA_BASE)
+    if not DATA_BASE <= l1_end <= L1_END:
+      raise L1Overflow(f"{self.name}: scratch {l1_end:#x} out of worker L1 range [{DATA_BASE:#x}..{L1_END:#x}]")
+    if self.scratch and cores and len(self.scratch) != cores:
+      raise ValueError("worker scratch length does not match active cores")
     object.__setattr__(self, "entries", (e0, e1, e2, e3, e4))
     object.__setattr__(self, "ctrl", ctrl)
     object.__setattr__(self, "cores", cores)
@@ -125,11 +127,9 @@ class _Stream:
     active = prog.cores or len(self.card.workers)
     if active > len(self.card.workers): raise ValueError(f"{prog.name} needs {active} cores, {self.card.name} has {len(self.card.workers)}")
     ends = prog.scratch or (prog.l1_end,)*active
-    ceiling = self.card.check_l1(ends, prog.name, span=prog.span, ceiling=prog.ceiling)
-    # Replay must preserve both the transmitted ceiling and any temporary
-    # lying above it. A change on an unrelated worker is harmless.
-    for i in range(active): self.l1_ends[i] = max(self.l1_ends[i], ceiling)
-    for i,end in enumerate(prog.reserved): self.l1_ends[i] = max(end,self.l1_ends[i])
+    self.card.check_l1(ends, prog.name)
+    for i in range(active): self.l1_ends[i] = max(self.l1_ends[i], ends[i])
+    for i, end in enumerate(prog.reserved): self.l1_ends[i] = max(end, self.l1_ends[i])
     if (key := (self.card, prog.pid)) not in programs:
       lib = self.card.alloc_host(len(prog.image))
       lib.host[:] = prog.image
@@ -137,12 +137,12 @@ class _Stream:
     lib = programs[key]
     arg_bytes, rel_patches = _pack_args(args)
     if len(arg_bytes) > ARG_BYTES: raise ValueError(f"{prog.name} kernargs {len(arg_bytes)} B > {ARG_BYTES} B")
-    if len(arg_bytes) <= self.card.inline_args:
-      start = self.pkt("IIQIQI", PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), prog.pid, ceiling, size=32 + len(arg_bytes)) + 32
+    if len(arg_bytes) <= INLINE_BYTES:
+      start = self.pkt("IIQIIQ", PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), 0, prog.pid, size=32 + len(arg_bytes)) + 32
       self.blob[start:start + len(arg_bytes)] = arg_bytes
       for off, name, fmt, aoff in rel_patches: self.patches.append((start + off, name, fmt, aoff))
     else:
-      ptr = self.pkt("IIQIQQII", PKT_EXEC, 0, lib.addr, len(prog.image), prog.pid, 0, len(arg_bytes), ceiling) + 28
+      ptr = self.pkt("IIQIIQQ", PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), EXEC_INDIRECT, prog.pid, 0) + 32
       self.indirect.append((ptr, arg_bytes, rel_patches))
 
   def add_copy_local(self, dst_addr:int, src_addr:int, nbytes:int):
@@ -616,10 +616,9 @@ class CommandGraph:
             if t.tensor.core_mask >> c & 1:
               limits[c] = min(limits[c], t.addr)
               ends[c] = max(ends[c], t.addr+round_up(t.tensor.nbytes,64))
-        ceiling = min(limits[:prog.cores]) & ~63
-        if prog.l1_end + prog.span > ceiling:
+        if prog.scratch and any(e > l for e, l in zip(prog.scratch, limits)):
           prog = compile_tile_kernel(rec.kernel, l1_limit=tuple(limits))
-        prog = replace(prog, ceiling=ceiling, reserved=tuple(ends))
+        prog = replace(prog, reserved=tuple(ends))
         self._launches[i] = replace(rec, prog=prog)
     self._planned = len(self._launches)
     if VIZ:

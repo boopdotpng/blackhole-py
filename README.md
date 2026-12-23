@@ -59,7 +59,7 @@ gate_up.compile(ArgSpec((12, 1, 16, 16), BF16), ArgSpec((2, 12, 4, 16, 16), BF16
 
 The second `mm` is the last use of `b`, so the compiler releases SrcB there. Bind each updated accumulator to carry it into the next iteration. Use `loop` for hardware loops. Python `range` unrolls at trace time.
 
-Worker scratch starts at `0x6000`. Code is cached above scratch and below live L1 tensors. Rebuild the firmware when changing this ABI. Run `python3 fw/bench.py --only launch` to check cache reuse on hardware.
+Worker code lives in static 2×32 KiB ping-pong slots (`0x6000..0x16000`); scratch starts at `0x16000` and persistent L1 grows down from `0x180000`. Rebuild the firmware with `CCACHE_DISABLE=1 make -C fw` when changing `fw/src/abi.hpp`. Run `python3 fw/bench.py --only launch` to check launch latency on hardware.
 
 ### Inspect a full training step offline
 

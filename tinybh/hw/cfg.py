@@ -30,10 +30,10 @@ GRID_X = 0x20                 # logical worker columns
 GRID_Y = 0x24                 # logical worker rows (10)
 NUM_WORKERS = 0x28            # active participants (cores 0..N-1)
 
-# Resident NoC library jump table in worker L1 (fw hw.h FW_*, lib.c)
-FW_ATOMIC, FW_WAIT, FW_BCAST = 0x204, 0x208, 0x20C
-FW_SEND, FW_SHARE, FW_STREAM, FW_EXCHANGE = 0x210, 0x214, 0x218, 0x21C
-RECT_ALL = 1 << 25            # FW_BCAST/FW_SHARE rect_niu flag: all active workers of the launch
+# Resident NoC library jump table in worker L1 (fw/src/abi.hpp FW_*, worker.cpp)
+FW_WAIT, FW_INC, FW_ATOMIC, FW_BCAST = 0x204, 0x208, 0x20C, 0x210
+FW_SEND, FW_STREAM, FW_EXCHANGE = 0x214, 0x218, 0x21C
+RECT_ALL = 1 << 25            # FW_BCAST/FW_STREAM rect_niu flag: all active workers of the launch
 
 # ---- Register spaces & fields ----
 

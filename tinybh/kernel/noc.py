@@ -33,13 +33,10 @@ def _share(plan:KernelPlan, b:RV32Builder, spec:Stream, t:int):
   first, depth = spec.first, spec.pb.depth
   if share.rendezvous:
     line = b.eval_sym(share.credits + (first % depth)*16)
-    b.gate(g.me.ne(g.lead), lambda: b.call(cfg.FW_BCAST, line, ZERO, b.eval_sym(g.coord + (g.noc << 24)), ZERO, ZERO))
+    b.gate(g.me.ne(g.lead), lambda: b.call(cfg.FW_INC, line, b.eval_sym(g.coord + (g.noc << 24))))
   def lead():
     if share.rendezvous: b.call(cfg.FW_WAIT, line, b.eval_sym((first // depth + 1) * (g.n-1)))
-    if spec.rows == 1:
-      b.call(cfg.FW_SHARE, _noc_ptr(plan, b, spec.dram.buf), b.eval_sym(spec.rem), b.eval_sym(spec.l1_addr),
-             b.li(spec.row_bytes), b.li(share.flag), b.eval_sym(first+1), b.eval_sym(g.rect))
-    else: _emit_stream_multi(plan, b, (spec,), t)
+    _emit_stream_multi(plan, b, (spec,), t)
   b.gate(g.me.eq(g.lead), lead)
 
 def _emit_stream_multi(plan:KernelPlan, b:RV32Builder, specs:tuple[Stream,...], t:int) -> None:
@@ -80,19 +77,15 @@ def _emit_stream_multi(plan:KernelPlan, b:RV32Builder, specs:tuple[Stream,...], 
       def ready():
         line = b.li(share.ready)
         b.call(cfg.FW_WAIT, ZERO, ZERO)
-        b.gate(g.me.ne(g.lead), lambda: b.call(cfg.FW_BCAST, line, ZERO, b.eval_sym(g.coord + (g.noc << 24)), ZERO, ZERO))
+        b.gate(g.me.ne(g.lead), lambda: b.call(cfg.FW_INC, line, b.eval_sym(g.coord + (g.noc << 24))))
         b.gate(g.me.eq(g.lead), lambda: b.call(cfg.FW_WAIT, line, b.eval_sym(g.n-1)))
       b.gate(first.eq(0) & (total > 0), ready)
     def fill_lead(): fill_dma(g.rect, share.credits, g.n-1 if wait else Const(0), out_addr=out_addr)
     def fill_peer():
-      ptot = sp.peer_steps
       base = b.li(desc_addr)
-      b.st(base, b.eval_sym(ptot), 4 * 6); b.st(base, ZERO if wait is None else b.li(wait.addr), 4 * 7)
-      b.st(base, b.eval_sym(first), 4 * 9); b.st(base, b.eval_sym(g.coord + (g.noc << 24)), 4 * 10)
-      b.st(base, b.li(pb.depth), 4 * 5)
-      b.st(base, b.li(share.credits), 4 * 11)
-      b.st(base, b.li(1), 4 * 12)
-      b.st(base, b.li(STREAM_PEER), 4 * 18)
+      for idx, val in ((5, pb.depth), (6, sp.peer_steps), (7, wait.addr if wait else 0), (9, first),
+                       (10, g.coord + (g.noc << 24)), (11, share.credits), (12, 1), (18, STREAM_PEER)):
+        b.st(base, b.eval_sym(val), 4 * idx)
     b.gate(g.me.eq(g.lead), fill_lead)
     b.gate(g.me.ne(g.lead), fill_peer)
 
@@ -103,12 +96,11 @@ def _emit_send(plan:KernelPlan, b:RV32Builder, s:Copy, send:SendPlan):
   # The receiver lends a slot to the sender. The flag travels behind the
   # payload on the same virtual channel, so it can also publish the result.
   g, arrival = s.route, send.arrival
-  b.gate(g.frm.ne(0), lambda: b.call(cfg.FW_BCAST, b.eval_sym(send.credit_addr), ZERO,
-                                     b.eval_sym(g.frm + (1 << 24)), ZERO, ZERO))
+  b.gate(g.frm.ne(0), lambda: b.call(cfg.FW_INC, b.eval_sym(send.credit_addr), b.eval_sym(g.frm + (1 << 24))))
   def transfer():
     b.call(cfg.FW_WAIT, b.eval_sym(send.credit_addr), b.eval_sym(send.credit))
     b.call(cfg.FW_SEND, b.eval_sym(g.to), b.eval_sym(plan.l1_addr(s.dst,NCRISC)), b.eval_sym(plan.l1_addr(s.src,NCRISC)),
-           b.li(int(s.src.nbytes)), b.li(arrival.addr), b.eval_sym(arrival.target), ZERO, ZERO)
+           b.li(int(s.src.nbytes)), b.li(arrival.addr), b.eval_sym(arrival.target))
   b.gate(g.to.ne(0), transfer)
   if send.publish: b.gate(g.frm.eq(0), lambda: _post(b,(arrival,)))
   else:
@@ -119,9 +111,9 @@ def _emit_gather(plan:KernelPlan, b:RV32Builder, s:Copy):
   arrival, noc1 = plan.sent[s], 1 << 24
   b.gate(s.route.to.ne(0), lambda: (
     b.call(cfg.FW_SEND, b.eval_sym(s.route.to), b.eval_sym(plan.l1_addr(s.dst, NCRISC)),
-           b.eval_sym(plan.l1_addr(s.src, NCRISC)), b.li(int(s.src.nbytes)), ZERO, ZERO, ZERO, ZERO),
+           b.eval_sym(plan.l1_addr(s.src, NCRISC)), b.li(int(s.src.nbytes)), ZERO, ZERO),
     b.call(cfg.FW_WAIT, ZERO, ZERO),
-    b.call(cfg.FW_BCAST, b.li(arrival), ZERO, b.eval_sym(s.route.to + noc1), ZERO, ZERO)))
+    b.call(cfg.FW_INC, b.li(arrival), b.eval_sym(s.route.to + noc1))))
   b.gate(plan.arrivals[s].ne(0), lambda: b.call(cfg.FW_WAIT, b.li(arrival), b.eval_sym(plan.arrivals[s])))
 
 def _emit_bcast_l1(plan:KernelPlan, b:RV32Builder, s:Copy|Barrier, t:int):
@@ -142,7 +134,7 @@ def _emit_bcast_l1(plan:KernelPlan, b:RV32Builder, s:Copy|Barrier, t:int):
     b.call(cfg.FW_BCAST, addr, size, b.eval_sym(g.rect | noc), b.li(line), b.eval_sym(target))
   noc = int(t == NCRISC) << 24
   b.gate(g.me.ne(g.lead), lambda: (
-    b.call(cfg.FW_BCAST, b.li(line+16), ZERO, b.eval_sym(g.coord + noc), ZERO, ZERO),
+    b.call(cfg.FW_INC, b.li(line+16), b.eval_sym(g.coord + noc)),
     b.call(cfg.FW_WAIT, b.li(line), b.eval_sym(target))))
   b.gate(g.me.eq(g.lead), leader)
 

@@ -1,13 +1,14 @@
-"""Blackhole program binary layout, topology Grid, and PIC linker (matches fw/src/hw.h)."""
+"""Blackhole program binary layout, topology Grid, and PIC linker (matches fw/src/abi.hpp)."""
 from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from tinybh.helpers import round_up
 
-KERNEL_CTRL, CTRL_MAX, PROG_SLOT0, L1_END = 0x5000, 0xC00, 0x6000, 0x180000
-DATA_BASE = PROG_SLOT0  # Scratch grows up, worker code is cached from the top down.
-PROG_WARN_BYTES = 32 << 10
-PROG_MAX_BYTES = 0x100000  # 1 MiB ceiling (fits inside 1.46 MiB CP_CACHE and worker L1)
+KERNEL_CTRL, CTRL_MAX = 0x5000, 0xC00
+PROG_SLOT0, PROG_SLOT_BYTES, PROG_SLOTS = 0x6000, 0x8000, 2
+DATA_BASE = PROG_SLOT0 + PROG_SLOTS * PROG_SLOT_BYTES  # 0x16000 (above static 2x32 KiB ping-pong code slots)
+L1_END = 0x180000
+PROG_MAX_BYTES = PROG_SLOT_BYTES
 PROG_HDR_BYTES = 64
 PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
 LINK_BASE = 0x1000000  # PIC link base (calls < 0x800 are absolute firmware entry points)
@@ -27,10 +28,9 @@ class Grid:
 class L1Overflow(ValueError): pass
 
 class Image:
-  """One kernel's position-independent binary linker (64B header + code + rodata)."""
+  """One kernel's position-independent binary linker (64B header + code + rodata, max 32 KiB)."""
   def __init__(self):
     self.active = self.flags = 0
-    self.l1_end = DATA_BASE
     self.exchange: tuple[int, int] = (0, 0)
     self.low, self.high = LINK_BASE + PROG_HDR_BYTES, L1_END
     self.segments: list[tuple[int, bytes]] = []
@@ -60,6 +60,5 @@ class Image:
       off = addr - LINK_BASE
       out += bytes(off - len(out))
       out += data
-    if len(out) > PROG_MAX_BYTES: raise L1Overflow(f"TT program {len(out)} bytes > {PROG_MAX_BYTES} byte limit")
-    struct.pack_into("<I", out, 40, self.l1_end)
+    if len(out) > PROG_MAX_BYTES: raise L1Overflow(f"TT program {len(out)} bytes exceeds 32 KiB slot ({PROG_MAX_BYTES} B)")
     return bytes(out)

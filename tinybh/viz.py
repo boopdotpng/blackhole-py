@@ -8,7 +8,7 @@ import numpy as np
 from tinybh.helpers import VIZ
 from tinybh.hw import pmc
 from tinybh.hw.disasm import disassemble
-from tinybh.hw.program import DATA_BASE, GRID_ROWS, PROG_WARN_BYTES, Grid
+from tinybh.hw.program import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES, Grid
 from tinybh.kernel.sym import core_mask_upper, fmt_core_mask, sym
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
@@ -238,7 +238,7 @@ def render_overview(rows):
          "".join(f" {k:>6}" for k in cols)]
   for i,r in enumerate(rows):
     tag = f"{r['pid'] & 0xfffff:05x}" if r["variants"] == 1 else f"x{r['variants']}"
-    code = f"{r['binary']:6}{'!' if r['binary'] > PROG_WARN_BYTES else ' '}"
+    code = f"{r['binary']:6}{'!' if r['binary'] > PROG_MAX_BYTES else ' '}"
     spill = sum((r["stats"] or {}).get("spills",{}).values())
     pct = f"{100*r['tot_us']/tot:5.1f}" if r["runs"] else "    -"
     out.append(f"{i:2}  {r['name'][:width]:{width}}  {tag:>5} {r['runs']:4} {r['active']:3} {_time(r['avg_us']):>8} {_time(r['tot_us']):>8} "

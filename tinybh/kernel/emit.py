@@ -5,8 +5,7 @@ from typing import Any, Callable, cast
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import VIZ, getenv, prod, round_up
 from tinybh.hw import cfg, tensix as tt
-from tinybh.hw.program import (DATA_BASE, Image, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS,
-                               L1Overflow, PROG_WARN_BYTES)
+from tinybh.hw.program import (DATA_BASE, Image, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS)
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, assemble_rv32
 from tinybh.kernel.ir import (Barrier, BRISC, Copy, Elw, Group, Kernel, LParam, LUnary, Loop, MATH, Mov, Mvmul,
                               NCRISC, PACK, Pack, Release, SRCA, SRCB, SfpMacro, Sfpu, Stmt, Transpose, UNPACK, Unpack, When, ZeroDst,
@@ -205,25 +204,21 @@ class TileEmitter(KernelPlan):
       if to_dst is not None: cfgs.append(up.w_stride(16 * half_rows(to_dst.dtype) * out_sz))
     zw: list[TxItem] = tx(tt.SETADCZW(counters=adc, mask=15, ch1_z=base // 16))
     w = _exact_div(rel, span)
+    near = w is not None and not f.bfp_face_bytes and w.vmax < 256 and (w.vmax + 1) * span <= (1 << 18)
     if b.is_param:
       base16 = self.l1_base(b) >> 4
       if isinstance(rel, Const): pre.append(tx_config_dyn(base_word, base16 + (int(rel.val) // 16 - 1)))
-      elif w is not None and not f.bfp_face_bytes and w.vmax < 256 and (w.vmax + 1) * span <= (1 << 18):
+      elif near:
         pre.append(tx_config_dyn(base_word, base16 - 1))
         zw.append(tx_dyn(tt.SETADC(counters=adc, channel=0, dim=3), w))
-      else:
-        v16 = _exact_div(rel, 16)
-        check(v16 is not None, f"unpacked tile must start on 16-byte boundary: {v.render()}")
-        pre.append(tx_config_dyn(base_word, base16 + v16 - 1))
+      else: pre.append(tx_config_dyn(base_word, base16 + _exact_div(rel, 16) - 1))
     elif isinstance(rel, Const):
       cfgs.append(base_word((b.at + int(rel.val)) // 16 - 1))
-    elif w is not None and not f.bfp_face_bytes and w.vmax < 256 and (w.vmax + 1) * span <= (1 << 18):
+    elif near:
       cfgs.append(base_word(b.at // 16 - 1))
       zw.append(tx_dyn(tt.SETADC(counters=adc, channel=0, dim=3), w))
     else:
-      v16 = _exact_div(rel + (b.at - 16), 16)
-      check(v16 is not None, f"unpacked tile must start on 16-byte boundary: {v.render()}")
-      pre.append(tx_config_dyn(base_word, v16))
+      pre.append(tx_config_dyn(base_word, _exact_div(rel + (b.at - 16), 16)))
     if to_dst is not None:
       zw.append(tx_dyn(tt.SETADC(counters=adc, channel=1, dim=3), self.slot(self.bufs[to_dst.buf], UNPACK)))
     pre += [tx_config(*cfgs), *zw, *tx(tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=n - 1))]
@@ -534,18 +529,13 @@ class TileEmitter(KernelPlan):
             and size < 1 << 16 and (w_slot.vmax + 1) * size <= 1 << 18)
     slot_sym: Sym = w_slot if near and w_slot is not None else Const(0)
     dest_dyn: list[TxItem] = []
-    if b.is_param:
-      base16 = self.l1_base(b) >> 4
-      if near: dest_dyn = [tx_config_dyn(pc.l1_dest_addr, base16 - 1)]
-      else:
-        at16 = _exact_div(rel, 16)
-        check(at16 is not None, "pack requires 16-byte aligned L1 destination")
-        dest_dyn = [tx_config_dyn(pc.l1_dest_addr, base16 + at16 - 1)]
+    if b.is_param and near: dest_dyn = [tx_config_dyn(pc.l1_dest_addr, (self.l1_base(b) >> 4) - 1)]
     elif not near:
-      at16 = _exact_div(rel + (b.at - 16), 16)
+      at16 = _exact_div(rel if b.is_param else rel + (b.at - 16), 16)
       check(at16 is not None, "pack requires 16-byte aligned L1 destination")
-      if b.size > (1 << 18): self._warn(f"pack({out.render()}) L1 ring {b.size // 1024} KiB > 256 KiB falls off fast SETADC into dynamic WRCFG")
-      dest_dyn = [tx_config_dyn(pc.l1_dest_addr, at16)]
+      if not b.is_param and b.size > (1 << 18):
+        self._warn(f"pack({out.render()}) L1 ring {b.size // 1024} KiB > 256 KiB falls off fast SETADC into dynamic WRCFG")
+      dest_dyn = [tx_config_dyn(pc.l1_dest_addr, ((self.l1_base(b) >> 4) + at16 - 1) if b.is_param else at16)]
     cols, rows = s.cols, s.rows
     sel = int(cols < 16 or rows < r)
     check(s.fill in (0.0, float("-inf")) and 1 <= min(cols, rows) <= max(cols, rows) <= 16, "invalid pack mask or fill")
@@ -572,7 +562,7 @@ class TileEmitter(KernelPlan):
                pk.reads_per_plane(n if faces else r), pk.row_set_mapping[1](prefix if s.untileize else mapping)]
       if s.untileize: cfgs.append(pk.row_set_mapping[2](zero))
       if faces: cfgs += [pk.face_set_select(1), pk.face_set_mapping[1](mapping)]
-    cfgs += [pc.in_fmt(in_fmt), pc.out_fmt(out_fmt), pk.lf8_e4m3(int(to_dt is dtypes.fp8e4m3)), pk.round_10b(res.round_10b),
+    cfgs += [pc.in_fmt(in_fmt), pc.out_fmt(out_fmt), pk.lf8_e4m3(int(to_dt is dtypes.fp8e4m3)), pk.round_10b(0),
             pk.read_unsigned(int(to_dt is dtypes.u8)), pc.exp_section_size(n if bfp else 0), pc.disable_pack_zero_flags(int(acc_on)),
             pk.read_32b(int(w)), pk.y_stride(16 * ds),
             pk.z_stride(256 * ds * (n if (strided and not s.untileize) else 4 if (strided and n > 4) else 1)),
@@ -710,7 +700,6 @@ class TileEmitter(KernelPlan):
     img, sizes = Image(), {}
     img.active = self.cores
     img.flags = PROG_READ_PORTS if self._reads_more() else 0
-    img.l1_end = self.l1_end
     if self.exchange_bytes:
       img.flags |= PROG_EXCHANGE
       img.exchange = (self.exchange_bytes, self.rounds)
@@ -732,25 +721,13 @@ class TileEmitter(KernelPlan):
     return binary, asms, sizes
 
   def compile(self) -> tuple[Program, dict[int, list[RInst]]]:
-    limits = self.l1_limit
-    ceiling = (limits if isinstance(limits,int) else min(limits[:self.cores])) & ~63
-    binary, asms, sizes = self._assemble()
-    # A single multicast code address has to fit every worker. Re-place
-    # only if the measured image needs a smaller scratch budget. Each retry
-    # strictly lowers the budget, even when changing depth changes code size.
-    while self.l1_end + (span := round_up(len(binary),64)) > ceiling:
-      if ceiling - span < DATA_BASE: raise L1Overflow(f"{self.name} code exceeds free worker L1")
-      self._place(ceiling-span)
-      binary, asms, sizes = self._assemble()
+    binary, asms, _ = self._assemble()
     self._warn_unrolled(self.root.body)
-    if len(binary) > PROG_WARN_BYTES:
-      detail = ", ".join(f"{NAMES[t]} {size} B" for t,size in sizes.items())
-      self._warn(f"image {len(binary)} B exceeds 32 KiB ({detail}). Use loop(...) for unrolled code")
     if self.warnings and not getenv("TT_QUIET", 0):
       for w in self.warnings: _warn_once(w)
     scratch = tuple(max((p.at+p.size for p in self.bufs.values() if p.l1 and not p.is_param and p.core_mask >> c & 1),
                         default=DATA_BASE) for c in range(self.cores))
-    prog = Program(binary, self.name, scratch, ceiling)
+    prog = Program(binary, self.name, scratch)
     if VIZ:
       from tinybh.viz import record_kernel
       record_kernel(prog, self, asms)

@@ -127,7 +127,7 @@ def lower_schedule(plan:KernelPlan) -> tuple[Schedule,...]:
         if isinstance(x, (Loop,When)):
           if not streams: body = tuple(walk(binding.body, (*path,x)))
         elif isinstance(x, Copy) and x.dma:
-          # FW_STREAM / FW_SHARE can publish one unit-stride counter.
+          # FW_STREAM can publish one unit-stride counter.
           addr = plan.publish.get(x)
           post = next((p for p in posts if p.addr == addr), None)
           sp, error = analyze_stream(plan, x, (), None, post, t, ())

@@ -22,13 +22,13 @@ ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR = (8, 0), 0x80030408, 0x8003
 TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, TAG_TENSIX_COLS, TAG_ENABLED_ETH, TAG_GDDR_BANKS = 21, 32, 34, 35, 36
 TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS = 72, 0x2
 
-# Core reset & boot layout (fw/src/hw.h)
+# Core reset & boot layout (fw/src/abi.hpp)
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
-GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, LIB_BASE, WORKER_FW_BASE, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x3a00, 0x1c0
-STATE, STATE_SIZE, WPTR, READY, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x80, 0x100, 0x80, 0xa0, 0x200, 0x4000, 0x9000, 0x5000
-CP_INLINE_ARGS, CP_PMC_ABI, DMA_LINK_ABI, CP_DATA_BASE = 0xa4, 0xa8, 0xac, 0xb0
+GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, WORKER_BASE, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x1c0
+STATE, STATE_SIZE, WPTR, READY, QUEUE_ABI, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x80, 0x100, 0x80, 0xa0, 0xa4, 0x200, 0x4000, 0x9000, 0x5000
 RING_DEPTH, RING_ENTRY = 64, 8
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK = 64, 1, 3, 4, 5, 7, 8
+INLINE_BYTES, EXEC_INDIRECT = 128, 1
 LINK_ASYNC = 2  # PKT_LINK p[1] flag: issue without blocking so multiple Ethernet channels run concurrently
 
 # Ethernet channel -> NoC0 X at Y=1 (ERISC0 runs vendor firmware; ERISC1 runs fw/src/erisc.c)
@@ -196,7 +196,7 @@ class Card:
     self.exchange_peer:Card|None = None
     self.eriscs:dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
     self._boot()
-    self.inline_args = self.read32(self.cp, CP_INLINE_ARGS)
+    self.inline_args = INLINE_BYTES
     self.dram_heap = TLSFAllocator(banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=banks * DRAM_PAGE)
     self.l1_allocs:dict[int, tuple[int, int, int]] = {}
     self._l1_limits:tuple[int, ...]|None = None
@@ -275,17 +275,17 @@ class Card:
       self.write32(core, 0, _jal(QUEUE_FW_BASE))
       self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
       self._wait_for(core, READY)
-    if self.read32(self.cp, CP_DATA_BASE) != DATA_BASE: raise RuntimeError("CP firmware mismatch: run make -C fw")
+      if self.read32(core, QUEUE_ABI) != fw.FW_ABI_VERSION: raise RuntimeError("firmware ABI mismatch: run make -C fw")
     self._boot_workers()
 
   def _boot_workers(self):
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL | RESET_HOLD)
-    low = bytearray(LIB_BASE)
-    struct.pack_into("<I", low, 0, _jal(WORKER_FW_BASE))
+    low = bytearray(WORKER_BASE)
+    struct.pack_into("<I", low, 0, _jal(WORKER_BASE))
     struct.pack_into("<3I", low, GRID_X, self.grid.cols, 0, len(self.workers))
     struct.pack_into("<I", low, CP_NOC, self.cp[1] << 6 | self.cp[0])
     struct.pack_into("<I", low, cfg.DRAM_BANKS_ADDR, self.grid.banks)
-    blob = bytes(low) + fw.lib_image().ljust(WORKER_FW_BASE - LIB_BASE, b"\0") + fw.worker_image()
+    blob = bytes(low) + fw.worker_image()
     for w in self.bcast: w.mv[:len(blob)] = blob
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
     for w in self.workers: self._wait_for(w, WORK_READY)
@@ -310,7 +310,6 @@ class Card:
     core = (ETH_X[ch], 1)
     held = self.read32(core, SOFT_RESET)
     if (held & RESET_BRISC) or not (held & ERISC_RESET): raise RuntimeError(f"cannot claim ERISC1 on {self.name} {core} ({held:#x})")
-    if self.read32(self.dma, DMA_LINK_ABI) != 1: raise RuntimeError("DMA firmware mismatch: run make -C fw")
     img = fw.load_fw("erisc.bin")
     if not 0 < len(img) <= 0x8000: raise ValueError("invalid ERISC image size")
     self.at(core, LINK_BOX)[:0x2000] = bytes(0x2000)
@@ -323,7 +322,7 @@ class Card:
     self.eriscs[ch] = (core, held)
     self.write32(core, SOFT_RESET, held & ~ERISC_RESET)
     self._wait_for(core, LINK_BOX)
-    if self.read32(core, LINK_BOX + 4) != 1: raise RuntimeError("ERISC firmware mismatch: run make -C fw")
+    if self.read32(core, LINK_BOX + 4) != fw.FW_ABI_VERSION: raise RuntimeError("ERISC firmware ABI mismatch: run make -C fw")
     if set_worker_link or len(self.eriscs) == 1: self.configure_exchange([ch])
 
   def configure_exchange(self, channels:list[int]|tuple[int, ...]):
@@ -359,20 +358,16 @@ class Card:
       self._l1_limits = tuple(min((a for a, _, m in self.l1_allocs.values() if m >> i & 1), default=L1_END) for i in range(len(self.workers)))
     return self._l1_limits
 
-  def check_l1(self, ends, name="", *, span=0, ceiling=L1_END):
-    """Code is broadcast at one common address. Reservations are per worker."""
+  def check_l1(self, ends, name=""):
+    """Verify per-worker scratch + temporary reservations fit below persistent L1."""
     self._reap()
     if not 0 < len(ends) <= len(self.workers): raise ValueError(f"{name}: invalid active worker count")
     limits = self.l1_limits[:len(ends)]
-    top = min(ceiling, min(limits)) & ~63
-    fits = max(ends)+span <= top if span else all(e <= l for e,l in zip(ends,limits))
-    if fits: return top
+    if all(e <= l for e, l in zip(ends, limits)): return
     if self.deferred:
       self.sync()
-      return self.check_l1(ends, name, span=span, ceiling=ceiling)
-    if span:
-      raise L1Overflow(f"{self.name}: {name} scratch {max(ends):#x} + code {span:#x} exceeds L1 ceiling {top:#x}")
-    i = next(i for i,(e,l) in enumerate(zip(ends,limits)) if e > l)
+      return self.check_l1(ends, name)
+    i = next(i for i, (e, l) in enumerate(zip(ends, limits)) if e > l)
     raise L1Overflow(f"{self.name}: {name} reserves through {ends[i]:#x} on core {i}, persistent L1 starts at {limits[i]:#x}")
 
   def _reap(self):
