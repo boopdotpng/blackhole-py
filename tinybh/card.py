@@ -266,7 +266,8 @@ class Card:
   @cached_property
   def telemetry_table(self) -> dict[int, int]:
     table, data = self.read32(ARC, TELEMETRY_PTR), self.read32(ARC, TELEMETRY_DATA)
-    if not table or not data or (self.read32(ARC, table) >> 16) & 0xff > 1: raise OSError("bad ARC telemetry table")
+    if table in (0, 0xffffffff) or data in (0, 0xffffffff) or (self.read32(ARC, table) >> 16) & 0xff > 1:
+      raise OSError("bad ARC telemetry table")
     count = self.read32(ARC, table + 4)
     if not 0 < count <= 256: raise OSError(f"invalid ARC telemetry count {count}")
     entries = (self.read32(ARC, table + 8 + 4 * i) for i in range(count))
@@ -509,6 +510,10 @@ class _AttachedCard(Card):
     return super().ioctl(nr, fmt, *args)
 
   def read32(self, core:tuple[int, ...], addr:int) -> int:
+    # Passive monitors hold no power vote. A read from a clock-gated Tensix can hang PCIe.
+    x, y = core
+    if 1 <= x <= 16 and 2 <= y < 2 + GRID_ROWS:
+      raise PermissionError("worker reads require a powered Card, not Card.attach()")
     return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
 
   def close(self): self.fd.close()

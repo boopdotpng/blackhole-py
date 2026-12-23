@@ -28,7 +28,11 @@ def cards(): return sorted(int(p.rsplit("!", 1)[1]) for p in glob.glob(f"{SYS}/t
 def ports(mask): return ",".join(str(i) for i in range(16) if mask >> i & 1) or "none"
 
 def telemetry(card):
-  return {k: card.telemetry(tag) if tag in card.telemetry_table else None for k, tag in TAGS.items()}
+  values = {k: card.telemetry(tag) if tag in card.telemetry_table else None for k, tag in TAGS.items()}
+  # Ignore a failed PCIe read before decoding link masks, alarms or power history.
+  if 0xffffffff in (values["aiclk"], values["board_w"], values["ppm_info"]):
+    raise OSError("invalid ARC telemetry (0xffffffff)")
+  return values
 
 def clock_limit(s):
   # TAG_AICLK_PPM_INFO packs the decision above the arbiter ID. The ceiling alone

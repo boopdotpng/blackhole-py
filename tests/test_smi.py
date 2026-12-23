@@ -47,6 +47,7 @@ class TestSmi(unittest.TestCase):
       words.clear()
       words[0x20c] = 105
       self.assertEqual(card.telemetry(54), 105)
+      with self.assertRaises(PermissionError): card.read32((1, 2), 0x10)
       with self.assertRaises(PermissionError): card.set_power(False)
       with self.assertRaises(PermissionError): card.reset_device(RESET_ASIC)
     device.return_value.close.assert_called_once()
@@ -64,13 +65,17 @@ class TestSmi(unittest.TestCase):
     self.assertEqual((s["board_w"], s["asic_c"], s["state"], s["throttle"]), (93, -1.5, "awake", "thermal"))
     values[32] += 1
     self.assertTrue(m.sample()["alive"])
-    card.telemetry.side_effect = OSError("device reset")
+    values[14] = values[54] = 0xffffffff
     self.assertNotIn("board_w", m.sample())
+    self.assertIn("invalid ARC telemetry", m.err)
+    self.assertFalse(m.hist)
     card.close.assert_called_once()
     m.retry_at = 0
-    card.telemetry.side_effect = values.__getitem__
+    values[14], values[54] = 1100, 93
     self.assertIsNone(m.sample()["alive"])
     self.assertEqual(attach.call_args_list, [call(3), call(3)])
+    card.telemetry.side_effect = OSError("device reset")
+    self.assertNotIn("board_w", m.sample())
     m.close()
 
   @patch.object(Card, "attach")
