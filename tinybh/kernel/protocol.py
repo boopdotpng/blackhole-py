@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from tinybh.kernel.ir import BRISC, Binding, Copy, Loop, Node, Send, When, iter_stmts
 from tinybh.kernel.place import CompileError, check
 from tinybh.kernel.stream import STREAM_MAX_STREAMS, Stream, analyze_stream, loop_streams
-from tinybh.kernel.sym import Const, Sym, sym
+from tinybh.kernel.sym import Bin, Const, Sym, sym
 from tinybh.kernel.sync import Counter, Semaphore, Signal
 if TYPE_CHECKING: from tinybh.kernel.plan import KernelPlan
 
@@ -175,6 +175,18 @@ def _verify_endpoints(plan, points):
       else: check(wait and (counters[key]-target).vmin > 0, "incorrect physical counter target")
   check(not any(sems.values()) and counters.keys() == justified, "unmatched physical wait or post")
 
+def _expand(x:Sym) -> Counts[tuple[Sym,...]]:
+  """Multiply out sums and products, so regrouped trip counts compare equal."""
+  if x.vmin == x.vmax: return Counts({(): x.vmin})
+  if not isinstance(x, Bin) or x.op not in ("+","*"): return Counts({(x,): 1})
+  a, b, out = _expand(x.a), _expand(x.b), Counts()
+  if x.op == "+":
+    for terms in (a,b): out.update(terms)
+  else:
+    for f,j in a.items():
+      for g,k in b.items(): out[f+g] += j*k
+  return out
+
 def verify_lowering(plan:KernelPlan, schedules:tuple[Schedule,...]):
   """Recover the logical iteration domain of each instruction and firmware endpoint."""
   check(len(schedules) == 5, "expected one program per RISC")
@@ -206,7 +218,7 @@ def verify_lowering(plan:KernelPlan, schedules:tuple[Schedule,...]):
       if nest:
         if sp.wait or sp.post or sp.share:
           first = plan.epoch(plan.path[s],t).substitute({l.var:0 for l in nest})
-          check((sp.first-first).bounds == (0,0) and sp.outer_path == path, f"{plan.name}: firmware starts at {sp.first}, expected {first}")
+          check(_expand(sp.first) == _expand(first) and sp.outer_path == path, f"{plan.name}: firmware starts at {sp.first}, expected {first}")
         record(s,t,(sp.wait,) if sp.wait else (),(sp.post,) if sp.post else ())
       elif sp.post:
         check(sp.post == Counter(plan.publish.get(s),sp.first+1), "incorrect standalone DMA publication")

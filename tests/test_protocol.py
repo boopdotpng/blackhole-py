@@ -1,11 +1,13 @@
 """Offline rejection tests. Deliberately broken schedules never reach the card."""
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 from tinybh import (SRAM, Gather, Row, Send, Tile, all_cores, barrier, bf16, coord, copy, core, f32, full, kernel,
-                    load, loop, pack, reg, sram, where)
+                    load, loop, pack, reg, shard, sram, where)
 from tinybh.kernel import BRISC, NCRISC, PACK, CompileError, TileEmitter
-from tinybh.kernel.protocol import verify_lowering
-from tinybh.kernel.sym import Const
+from tinybh.kernel.protocol import _expand, verify_lowering
+from tinybh.kernel.stream import analyze_stream
+from tinybh.kernel.sym import Const, Var
 from tinybh.kernel.sync import Counter, verify_sync
 
 @kernel(cores=2)
@@ -14,6 +16,21 @@ def waves(x:Tile[bf16,2,6], *, varying=False):
     for j in loop(i+1 if varying else 6):
       pack(reg(load(x[i,j], route=all_cores(0), stages=2)))
     barrier(all_cores())
+
+@kernel(cores=3)
+def uneven(x:Tile[f32,8], y:Tile[f32,8], *, mode):
+  # Four rows on three cores: core 0 takes two of them, the others one.
+  def rows():
+    for i in shard(4):
+      for j in loop(2): y[i*2+j] = load(x[i*2+j])
+  for e in loop(2):
+    if mode == 'fixed': rows()
+    elif mode == 'counted':
+      for _ in loop(e+1): rows()
+    elif mode == 'split':
+      for _ in loop(3):
+        for j in loop(2):
+          for i in shard(4): y[i*2+j] = load(x[i*2+j])
 
 class Protocol(unittest.TestCase):
   def reject(self, plan, t, program):
@@ -47,6 +64,42 @@ class Protocol(unittest.TestCase):
     for n in range(4):
       self.assertEqual([w.counter.target.eval({count:n}) for w in p.retire], [(n+1)//2,n//2])
     e.compile()
+
+  def test_uneven_shards_start_where_they_stopped(self):
+    for mode in ('fixed','counted','split'):
+      with self.subTest(mode): uneven.compile(mode=mode)
+    outer, = TileEmitter(uneven.trace(mode='fixed')).schedules[NCRISC].body
+    sp, = outer.body[0].streams
+    starts = [[sp.first.eval({outer.node.var:e,'core_id':c}) for c in range(3)] for e in range(2)]
+    self.assertEqual(starts, [[0,0,0],[4,2,2]])
+
+  def test_single_trip_index_is_zero(self):
+    @kernel(cores=3)
+    def once(x:Tile[f32,4], y:Tile[f32,6]):
+      for _ in loop(1):
+        for i in shard(3): y[i] = load(x[i])
+        y[3+core.id] = load(x[3])
+    once.compile()
+
+  def test_wrong_stream_start_is_rejected(self):
+    # Corrupt the analysis itself. A corrupt descriptor alone fails an earlier check.
+    # The last change is right on cores 1 and 2, and wrong only on core 0.
+    for name,change in dict(zero=lambda first,e: Const(0), shifted=lambda first,e: first+1,
+                            doubled=lambda first,e: first*2, even_split=lambda first,e: e*2).items():
+      def corrupt(plan, s, nest, wait, post, t, path):
+        sp, error = analyze_stream(plan, s, nest, wait, post, t, path)
+        return (replace(sp,first=change(sp.first,path[-1].var)) if sp and nest and t == NCRISC else sp), error
+      with (self.subTest(name), patch('tinybh.kernel.stream.analyze_stream',corrupt),
+            patch('tinybh.kernel.protocol.analyze_stream',corrupt), self.assertRaisesRegex(CompileError,'firmware starts')):
+        TileEmitter(uneven.trace(mode='fixed'))
+
+  def test_regrouped_products(self):
+    a, b, c = (Var(n,0,9,"loop") for n in 'abc')
+    for x,y in (((a*b)*c,a*(b*c)), ((a+b)*c,a*c+b*c), ((a*b)*c+a*(b*c),(a*b)*(c*2)), ((a*b)*c-a*(b*c),Const(0)),
+                ((a+a*b)*(b*c+c),a*c+a*(b*c)*2+(a*b)*(b*c))):
+      self.assertEqual(_expand(x), _expand(y))
+    for x,y in ((a*b,a*c), (a*b,a*b*2), (a*b,a*b+1), (a*b,a+b), ((a+b)*c,a*c+b)):
+      self.assertNotEqual(_expand(x), _expand(y))
 
   def test_unpublished_remote_data_must_land(self):
     @kernel(cores=2)
