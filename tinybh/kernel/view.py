@@ -1,6 +1,8 @@
-"""Immutable physical storage descriptors and strided views."""
+"""Kernel signatures, storage descriptors and strided views."""
 from __future__ import annotations
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from inspect import Parameter, signature
+from itertools import combinations
 from enum import Enum
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
@@ -67,26 +69,19 @@ class Buf:
     if not isinstance(self.layout, Layout): raise TypeError("expected TILED or ROW_MAJOR")
     check_range(self.dtype, self.value_range)
 
-  @property
-  def is_param(self) -> bool: return self.slot >= 0
-  @property
-  def l1(self) -> bool: return self.space is AddrSpace.LOCAL
-  @property
-  def dst(self) -> bool: return self.space is AddrSpace.REG
-  @property
-  def dram(self) -> bool: return self.space is AddrSpace.GLOBAL
-  @property
-  def numel(self) -> int: return int(prod(self.shape))
-  @property
-  def slot_bytes(self) -> int: return self.numel * self.dtype.itemsize
-  @property
-  def total_bytes(self) -> int: return (self.depth or 1) * self.slot_bytes
+  tag = property(lambda self: self.name or (f"p{self.slot}" if self.is_param else f"b{self.id}"))
+  is_param = property(lambda self: self.slot >= 0)
+  l1 = property(lambda self: self.space is AddrSpace.LOCAL)
+  dst = property(lambda self: self.space is AddrSpace.REG)
+  dram = property(lambda self: self.space is AddrSpace.GLOBAL)
+  numel = property(lambda self: int(prod(self.shape)))
+  slot_bytes = property(lambda self: self.numel * self.dtype.itemsize)
+  total_bytes = property(lambda self: (self.depth or 1) * self.slot_bytes)
   @property
   def label(self) -> str:
     if self.is_param: return f"{'L1' if self.l1 else 'DRAM'} p{self.slot}" + (f"({self.name})" if self.name else "")
     kind = "L1" if self.l1 else "Dst"
-    tag = self.name or f"b{self.id}"
-    return f"{kind} {tag} ({self.dtype.name} {self.shape}" + (f" x{self.depth})" if (self.depth or 1) > 1 else ")")
+    return f"{kind} {self.tag} ({self.dtype.name} {self.shape}" + (f" x{self.depth})" if (self.depth or 1) > 1 else ")")
 
   def view(self) -> View:
     return View(self, self.shape, Const(0), _contiguous_strides(self.shape), self.dtype)
@@ -103,8 +98,7 @@ class View:
   stamp: int = 0
   checks: tuple[Sym, ...] = ()
 
-  @property
-  def layout(self) -> Layout: return self.buf.layout
+  layout = property(lambda self: self.buf.layout)
   @property
   def logical_shape(self):
     return self.buf.pad.logical(self.shape, self.layout) if self.buf.pad else self.shape
@@ -118,14 +112,10 @@ class View:
       raise ValueError(f"expected a 32-bit L1 scalar, got {self.render()}")
     lo, hi = (self.buf.value_range if self.dtype == self.buf.dtype else None) or (-2**31, 2**31)
     return Var(f"sc_{self.buf.id}", lo, hi - 1, "scalar", ref=self)
-  @property
-  def ndim(self) -> int: return len(self.shape)
-  @property
-  def space(self) -> AddrSpace: return self.buf.space
-  @property
-  def numel(self) -> int|Sym: return prod(self.shape) if self.shape else 1
-  @property
-  def nbytes(self) -> int|Sym: return self.numel * self.dtype.itemsize
+  ndim = property(lambda self: len(self.shape))
+  space = property(lambda self: self.buf.space)
+  numel = property(lambda self: prod(self.shape) if self.shape else 1)
+  nbytes = property(lambda self: self.numel * self.dtype.itemsize)
 
   def __getitem__(self, idx) -> View:
     idxs = idx if isinstance(idx, tuple) else (idx,)
@@ -200,22 +190,16 @@ class View:
     if not runs or len(runs) == 1 and runs[0][1] == 1:
       return replace(self, shape=target, strides=_contiguous_strides(target))
     # General strided reshape: match runs from innermost outward
-    new_strides: list[int|Sym] = [0] * len(target)
-    ri, r_rem, r_stride = len(runs) - 1, runs[-1][0], runs[-1][1]
-    for ti in range(len(target) - 1, -1, -1):
-      d = target[ti]
-      if d == 1:
-        new_strides[ti] = r_stride
-        continue
-      if isinstance(r_rem, int) and isinstance(d, int) and r_rem >= d and r_rem % d == 0:
-        new_strides[ti] = r_stride
-        r_stride = r_stride * d
-        r_rem //= d
-        if r_rem == 1 and ri > 0:
-          ri -= 1; r_rem, r_stride = runs[ri]
-      else:
+    strides = []
+    remaining, stride = runs.pop()
+    for d in reversed(target):
+      strides.append(stride)
+      if d == 1: continue
+      if not (isinstance(remaining,int) and isinstance(d,int) and remaining >= d and remaining % d == 0):
         raise ValueError(f"cannot reshape non-contiguous view {self.shape} (strides {self.strides}) to {target}")
-    return replace(self, shape=target, strides=tuple(new_strides))
+      remaining, stride = remaining//d, stride*d
+      if remaining == 1 and runs: remaining, stride = runs.pop()
+    return replace(self, shape=target, strides=tuple(reversed(strides)))
 
   def bitcast(self, dtype:DType) -> View:
     if dtype is self.dtype: return self
@@ -249,14 +233,158 @@ class View:
 
   def extent_bytes(self) -> int|Sym:
     """Byte span from first accessed element to one past last accessed element."""
-    if not self.shape: return self.dtype.itemsize
-    span: int|Sym = 1
-    for dim, stride in zip(self.shape, self.strides):
-      if dim != 1: span = span + (dim - 1) * stride
-    return span * self.dtype.itemsize
+    return (1 + sum((d-1)*s for d,s in zip(self.shape,self.strides) if d!=1))*self.dtype.itemsize
 
   def render(self) -> str:
-    name = self.buf.name or f"b{self.buf.id}"
+    name = self.buf.tag
     if self.offset == Const(0) and self.shape == self.buf.shape and self.dtype is self.buf.dtype: return name
     off = "" if self.offset == Const(0) else f"+{self.offset.render()}"
     return f"{name}{off}:{self.dtype.name}[{'x'.join(str(d) for d in self.shape)}]"
+
+# **** Kernel parameter contracts ****
+
+@dataclass(frozen=True, slots=True)
+class Spec:
+  shape: tuple[int|str,...]
+  dtype: DType
+  space: AddrSpace = AddrSpace.GLOBAL
+  name: str = field(default="", compare=False)
+  layout: Layout = TILED
+  value_range: Range|None = None
+  core_mask: int|None = None
+  pad: Pad|None = None
+
+  def __post_init__(self):
+    if not isinstance(self.dtype,DType): raise TypeError("expected a storage dtype")
+    if self.space not in (AddrSpace.GLOBAL, AddrSpace.LOCAL): raise ValueError("expected DRAM or SRAM storage")
+    if not isinstance(self.layout,Layout): raise TypeError("expected TILED or ROW_MAJOR")
+    if not self.shape or any(not (type(d) is int and (d > 0 or d == -1) or isinstance(d,str) and d.isidentifier()) for d in self.shape):
+      raise ValueError(f"invalid dimensions {self.shape}")
+
+  tiles = property(lambda self: self.shape[:-2] if self.layout is TILED else self.shape)
+
+  logical_shape = property(lambda self: self.pad.logical(self.shape,self.layout) if self.pad else self.shape)
+
+  def __call__(self, *, rows=None, pad=None):
+    """Python subscriptions cannot contain keyword arguments. Attach face options to the spec."""
+    if self.layout is not TILED or self.shape[-2:] != (16,16) or self.pad or rows is pad is None:
+      raise ValueError("face options require a full Tile spec")
+    if rows is not None and (type(rows) is not int or rows not in (2,4,8)): raise ValueError("partial Tile rows must be 2, 4 or 8")
+    shape = (*self.tiles,rows or 16,16)
+    if pad is not None:
+      if len(pad) != 2 or any(type(x) is not int or not 1 <= x <= d for x,d in zip(pad,shape[-2:])):
+        raise ValueError(f"invalid padding extents {pad}")
+      pad = Pad(*pad)
+    return replace(self,shape=shape,pad=pad)
+
+  def concrete(self, dims):
+    shape = tuple(dims.get(d,d) for d in self.shape)
+    if any(type(d) is not int or d < 1 for d in shape): raise ValueError(f"unbound or invalid dimension in {shape}")
+    return replace(self,shape=shape)
+
+class _Layout:
+  def __init__(self, rows): self.rows = rows
+
+  def __getitem__(self, key):
+    dtype, *dims = key if isinstance(key,tuple) else (key,)
+    if self.rows is None: return Spec(tuple(dims),dtype,layout=ROW_MAJOR)
+    if self.rows == 1 and dtype in dtypes.bfps: raise ValueError("BFP requires full tiles")
+    return Spec((*dims,stored_rows(self.rows,dtype),16),dtype)
+
+Tile, Row, RowMajor = _Layout(16), _Layout(1), _Layout(None)
+
+class SRAM:
+  def __class_getitem__(cls, spec):
+    if not isinstance(spec,Spec) or spec.space is not AddrSpace.GLOBAL: raise TypeError("SRAM expects a tensor spec")
+    return replace(spec,space=AddrSpace.LOCAL)
+
+def _groups(pattern, shape):
+  """Preserve axis order. One stored axis can be a product of adjacent logical axes or vice versa."""
+  if len(pattern) == len(shape):
+    yield tuple(((d,),n) for d,n in zip(pattern,shape))
+    return
+  split = len(pattern) > len(shape)
+  longer, shorter = (pattern,shape) if split else (shape,pattern)
+  for cuts in combinations(range(1,len(longer)),len(shorter)-1):
+    chunks = (longer[a:b] for a,b in zip((0,*cuts),(*cuts,len(longer))))
+    yield tuple((chunk,n) if split else ((n,),prod(chunk)) for chunk,n in zip(chunks,shorter))
+
+def _solve(group, known):
+  dims = known.copy()
+  for terms,total in group:
+    missing = [d for d in terms if isinstance(d,str) and d not in dims]
+    scale = prod(dims.get(d,d) for d in terms if d not in missing)
+    if total % scale: return None
+    size = total // scale
+    if not missing and size != 1: return None
+    if len(missing) == 1: dims[missing[0]] = size
+    elif size == 1: dims.update(dict.fromkeys(missing,1))
+  return dims
+
+def _unify(pairs, dims):
+  # Solve the obvious dimensions first. A second argument can disambiguate
+  # a grouping of the first, so argument order must never select a layout.
+  while True:
+    before = len(dims)
+    for name,spec,arg in pairs:
+      candidates = [d for g in _groups(spec.shape,arg.shape) if (d := _solve(g,dims)) is not None]
+      if not candidates: raise ValueError(f"{name}: shape {arg.shape} does not match {spec.shape} with {dims}")
+      dims.update(set.intersection(*(set(d.items()) for d in candidates)))
+    if len(dims) == before: break
+  for name,spec,arg in pairs:
+    missing = set(d for d in spec.shape if isinstance(d,str)) - dims.keys()
+    if missing: raise ValueError(f"{name}: under-constrained dimensions {', '.join(sorted(missing))}")
+    if prod(spec.concrete(dims).shape) != prod(arg.shape): raise ValueError(f"{name}: grouped shape changes element count")
+
+class Signature:
+  def __init__(self, fn):
+    sig = signature(fn,eval_str=True)
+    self.args = []
+    self.rest = None
+    self.dims = set()
+    self.keywords = set()
+    for p in sig.parameters.values():
+      if p.kind is Parameter.KEYWORD_ONLY:
+        self.keywords.add(p.name)
+        continue
+      if p.kind is Parameter.VAR_KEYWORD: raise TypeError("@kernel expects explicit configuration keywords")
+      a = p.annotation
+      if not isinstance(a,Spec) and a is not int and a is not Spec:
+        raise TypeError(f"{fn.__name__}: annotate {p.name} with a tensor spec or int")
+      if p.default is not Parameter.empty and (p.default is not None or a is int):
+        raise TypeError("only optional tensors may default to None. Put configuration after *")
+      if isinstance(a,Spec):
+        if -1 in a.shape: raise ValueError("-1 is only for reshape. Name the dimension in a kernel signature")
+        self.dims.update(d for d in a.shape if isinstance(d,str))
+      if p.kind is Parameter.VAR_POSITIONAL: self.rest = p
+      else: self.args.append(p)
+    self.required = sum(p.default is Parameter.empty for p in self.args)
+
+  def bind(self, args, config):
+    dims = {k:config[k] for k in self.dims if k in config}
+    for name,value in dims.items():
+      if type(value) is not int or value < 1: raise ValueError(f"invalid dimension {name}={value!r}")
+      if name not in self.keywords: del config[name]
+    if not args:
+      params = self.args[:self.required]
+      if any(p.annotation is Spec for p in params): raise TypeError("expected concrete tensor arguments")
+      return tuple(0 if p.annotation is int else p.annotation.concrete(dims) for p in params)
+    extra = len(args)-len(self.args)
+    if len(args) < self.required or extra > 0 and self.rest is None:
+      raise TypeError(f"expected {len(self.args)} kernel arguments, got {len(args)}")
+    params = self.args + [self.rest]*extra
+    pairs = []
+    for p,arg in zip(params,args):
+      a = p.annotation
+      if a is int:
+        if type(arg) is not int or not -2**31 <= arg < 2**31: raise TypeError(f"{p.name}: expected a signed 32-bit integer")
+        continue
+      if not isinstance(arg,Spec): raise TypeError(f"{p.name}: expected a tensor")
+      arg.concrete({})
+      if a is Spec: continue  # Storage-polymorphic kernels specialize on the caller's full spec.
+      for attr in ("dtype","layout","space"):
+        if getattr(a,attr) is not getattr(arg,attr): raise TypeError(f"{p.name}: expected {attr} {getattr(a,attr)}, got {getattr(arg,attr)}")
+      if a.pad != arg.pad: raise ValueError(f"{p.name}: mismatched padding")
+      pairs.append((p.name,a,arg))
+    _unify(pairs,dims)
+    return tuple(replace(x,shape=p.annotation.concrete(dims).shape) if isinstance(p.annotation,Spec) else x for p,x in zip(params,args))

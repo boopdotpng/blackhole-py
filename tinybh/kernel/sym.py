@@ -1,5 +1,6 @@
 """Integer and boolean expressions for RV32 control flow and addresses."""
 from __future__ import annotations
+import operator
 from dataclasses import dataclass
 from typing import Any, Iterator
 from functools import lru_cache
@@ -10,19 +11,18 @@ def sym(x:int|bool|Sym) -> Sym:
   if isinstance(x, int): return Const(x)
   raise TypeError(f"expected int, bool, or Sym, got {type(x).__name__}")
 
+def _pair(op):
+  return (lambda self,x: _binary(op,self,sym(x))), (lambda self,x: _binary(op,sym(x),self))
+
 class Sym:
   """Base class for immutable integer/boolean symbolic expressions."""
   __slots__ = ()
   @property
   def bounds(self) -> tuple[int, int]: raise NotImplementedError
-  @property
-  def vmin(self) -> int: return self.bounds[0]
-  @property
-  def vmax(self) -> int: return self.bounds[1]
-  @property
-  def is_bool(self) -> bool: return False
-  @property
-  def is_const(self) -> bool: return isinstance(self, Const)
+  vmin = property(lambda self: self.bounds[0])
+  vmax = property(lambda self: self.bounds[1])
+  is_bool = property(lambda self: False)
+  is_const = property(lambda self: isinstance(self, Const))
   def __bool__(self) -> bool:
     lo, hi = self.bounds
     if lo == hi: return bool(lo)
@@ -33,28 +33,17 @@ class Sym:
     raise ValueError(f"cannot convert symbolic expression {self.render()} to int (bounds [{lo}, {hi}])")
   def __index__(self) -> int: return int(self)
 
-  # Arithmetic & bitwise
-  def __add__(self, o) -> Sym: return affine_add(self, sym(o))
-  def __radd__(self, o) -> Sym: return affine_add(sym(o), self)
-  def __sub__(self, o) -> Sym: return affine_add(self, affine_mul(sym(o), -1))
-  def __rsub__(self, o) -> Sym: return affine_add(sym(o), affine_mul(self, -1))
-  def __neg__(self) -> Sym: return affine_mul(self, -1)
-  def __mul__(self, o) -> Sym: return affine_mul(self, sym(o))
-  def __rmul__(self, o) -> Sym: return affine_mul(sym(o), self)
-  def __floordiv__(self, o) -> Sym: return _divmod("//", self, sym(o))
-  def __rfloordiv__(self, o) -> Sym: return _divmod("//", sym(o), self)
-  def __mod__(self, o) -> Sym: return _divmod("%", self, sym(o))
-  def __rmod__(self, o) -> Sym: return _divmod("%", sym(o), self)
-  def __and__(self, o) -> Sym: return _bin("&", self, sym(o))
-  def __rand__(self, o) -> Sym: return _bin("&", sym(o), self)
-  def __or__(self, o) -> Sym: return _bin("|", self, sym(o))
-  def __ror__(self, o) -> Sym: return _bin("|", sym(o), self)
-  def __xor__(self, o) -> Sym: return _bin("^", self, sym(o))
-  def __rxor__(self, o) -> Sym: return _bin("^", sym(o), self)
-  def __lshift__(self, o) -> Sym: return _bin("<<", self, sym(o))
-  def __rlshift__(self, o) -> Sym: return _bin("<<", sym(o), self)
-  def __rshift__(self, o) -> Sym: return _bin(">>", self, sym(o))
-  def __rrshift__(self, o) -> Sym: return _bin(">>", sym(o), self)
+  __add__, __radd__ = _pair("+")
+  __sub__, __rsub__ = _pair("-")
+  __mul__, __rmul__ = _pair("*")
+  __floordiv__, __rfloordiv__ = _pair("//")
+  __mod__, __rmod__ = _pair("%")
+  __and__, __rand__ = _pair("&")
+  __or__, __ror__ = _pair("|")
+  __xor__, __rxor__ = _pair("^")
+  __lshift__, __rlshift__ = _pair("<<")
+  __rshift__, __rrshift__ = _pair(">>")
+  def __neg__(self): return affine_mul(self,-1)
   def __invert__(self) -> Sym:
     if isinstance(self, Bin) and self.op == "==": return _cmp("!=", self.a, self.b)
     if isinstance(self, Bin) and self.op == "!=": return _cmp("==", self.a, self.b)
@@ -88,8 +77,7 @@ class Sym:
 @dataclass(frozen=True, slots=True)
 class Const(Sym):
   val: int|bool
-  @property
-  def is_bool(self) -> bool: return isinstance(self.val, bool)
+  is_bool = property(lambda self: isinstance(self.val, bool))
   @property
   def bounds(self) -> tuple[int, int]:
     v = int(self.val)
@@ -108,10 +96,7 @@ class Var(Sym):
   kind: str = "var"
   slot: int = -1
   ref: Any = None
-  @property
-  def is_bool(self) -> bool: return False
-  @property
-  def bounds(self) -> tuple[int, int]: return (self.lo, self.hi)
+  bounds = property(lambda self: (self.lo, self.hi))
   def vars(self) -> frozenset[Var]: return frozenset((self,))
   def substitute(self, env:dict[Var, Sym|int]) -> Sym: return sym(env[self]) if self in env else self
   def eval(self, env:dict[str|Var, int]) -> int:
@@ -129,18 +114,12 @@ class Bin(Sym):
   @property
   def is_bool(self) -> bool:
     return self.op in ("<", "==", "!=") or (self.op in ("&", "|", "^") and self.a.is_bool and self.b.is_bool)
-  @property
-  def bounds(self) -> tuple[int, int]: return self._bounds
+  bounds = property(lambda self: self._bounds)
   def vars(self) -> frozenset[Var]: return self.a.vars() | self.b.vars()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym:
     na, nb = self.a.substitute(env), self.b.substitute(env)
     if na is self.a and nb is self.b: return self
-    if self.op == "+": return affine_add(na, nb)
-    if self.op == "-": return affine_add(na, affine_mul(nb, -1))
-    if self.op == "*": return affine_mul(na, nb)
-    if self.op in ("//", "%"): return _divmod(self.op, na, nb)
-    if self.op in ("<", "==", "!="): return _cmp(self.op, na, nb)
-    return _bin(self.op, na, nb)
+    return _binary(self.op, na, nb)
   def eval(self, env:dict[str|Var, int]) -> int|bool:
     return _eval_bin(self.op, self.a.eval(env), self.b.eval(env), self.is_bool)
   def render(self) -> str:
@@ -154,10 +133,8 @@ class Where(Sym):
   t: Sym
   f: Sym
   _bounds: tuple[int, int]
-  @property
-  def is_bool(self) -> bool: return self.t.is_bool and self.f.is_bool
-  @property
-  def bounds(self) -> tuple[int, int]: return self._bounds
+  is_bool = property(lambda self: self.t.is_bool and self.f.is_bool)
+  bounds = property(lambda self: self._bounds)
   def vars(self) -> frozenset[Var]: return self.cond.vars() | self.t.vars() | self.f.vars()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym:
     nc, nt, nf = self.cond.substitute(env), self.t.substitute(env), self.f.substitute(env)
@@ -167,24 +144,22 @@ class Where(Sym):
 
 # **** Eager smart constructors & algebraic simplification ****
 
-def _eval_bin(op:str, a:int|bool, b:int|bool, is_bool:bool=False) -> int|bool:
-  match op:
-    case "+": return int(a) + int(b)
-    case "-": return int(a) - int(b)
-    case "*": return int(a) * int(b)
-    case "//": return int(a) // int(b)
-    case "%": return int(a) % int(b)
-    case "&": return bool(a and b) if is_bool else int(a) & int(b)
-    case "|": return bool(a or b) if is_bool else int(a) | int(b)
-    case "^": return bool(a) != bool(b) if is_bool else int(a) ^ int(b)
-    case "<<": return int(a) << int(b)
-    case ">>": return int(a) >> int(b)
-    case "<": return int(a) < int(b)
-    case "==": return int(a) == int(b)
-    case "!=": return int(a) != int(b)
-    case "min": return min(int(a), int(b))
-    case "max": return max(int(a), int(b))
-  raise ValueError(f"unknown op {op!r}")
+def _binary(op, a, b):
+  if op == "+": return affine_add(a,b)
+  if op == "-": return affine_add(a,-b)
+  if op == "*": return affine_mul(a,b)
+  if op in ("//","%"): return _divmod(op,a,b)
+  if op in ("<","==","!="): return _cmp(op,a,b)
+  return _bin(op,a,b)
+
+OPS = {"+":operator.add, "-":operator.sub, "*":operator.mul, "//":operator.floordiv, "%":operator.mod,
+       "<":operator.lt, "==":operator.eq, "!=":operator.ne, "&":operator.and_, "|":operator.or_, "^":operator.xor,
+       "<<":operator.lshift, ">>":operator.rshift, "min":min, "max":max}
+
+def _eval_bin(op, a, b, is_bool=False):
+  if op not in OPS: raise ValueError(f"unknown op {op!r}")
+  cast = bool if is_bool and op in ("&","|","^") else int
+  return OPS[op](cast(a),cast(b))
 
 def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
   a0, a1 = a.bounds
@@ -259,14 +234,29 @@ def affine_add(a:Sym, b:Sym) -> Sym:
   if isinstance(a, Const) and isinstance(b, Const): return Const(int(a.val) + int(b.val))
   if a == Const(0): return b
   if b == Const(0): return a
-  const = 0
-  terms: dict[Sym, int] = {}
-  for s in (*_split_add(a), *_split_add(b)):
-    if isinstance(s, Const): const += int(s.val)
-    else:
-      t, k = _term_coeff(s)
-      terms[t] = terms.get(t, 0) + k
-  return _rebuild_sum(const, terms)
+  return _rebuild_sum(*_terms(a,b))
+
+def _terms(*exprs):
+  const, terms = 0, {}
+  for x in exprs:
+    for s in _split_add(x):
+      if isinstance(s,Const): const += int(s.val)
+      else:
+        t,k = _term_coeff(s)
+        terms[t] = terms.get(t,0) + k
+  return const, terms
+
+def _exact_div(s:Sym, d:int) -> Sym|None:
+  if d == 1: return s
+  const, terms = _terms(s)
+  if const % d or any(k % d for k in terms.values()): return None
+  return sum((t*(k//d) for t,k in terms.items() if k),Const(const//d))
+
+def _linear_coeff(s:Sym, v:Var) -> tuple[int, Sym]|None:
+  const, terms = _terms(s)
+  coeff = terms.pop(v,0)
+  if any(v in t.vars() for t in terms): return None
+  return coeff, sum((t*k for t,k in terms.items()),Const(0)) + const
 
 def affine_mul(a:Sym, b:Sym|int) -> Sym:
   b = sym(b)
@@ -280,8 +270,6 @@ def affine_mul(a:Sym, b:Sym|int) -> Sym:
       return affine_add(affine_mul(a.a, c), affine_mul(a.b, c))
     if isinstance(a, Bin) and a.op == "*" and isinstance(a.b, Const):
       return affine_mul(a.a, int(a.b.val) * c)
-    lo, hi = _bin_bounds("*", a, b)
-    return Const(lo) if lo == hi else Bin("*", a, b, (lo, hi))
   lo, hi = _bin_bounds("*", a, b)
   return Const(lo) if lo == hi else Bin("*", a, b, (lo, hi))
 
@@ -435,29 +423,16 @@ class Index:
   def _bin(self, fn, other):
     if not isinstance(other,(int,Index,Sym)): return NotImplemented
     return Index(fn(self.expr,sym(other)))
-  def __eq__(self,x): return self._bin(Sym.eq,x)
-  def __ne__(self,x): return self._bin(Sym.ne,x)
-  def __lt__(self,x): return self._bin(Sym.__lt__,x)
-  def __le__(self,x): return self._bin(Sym.__le__,x)
-  def __gt__(self,x): return self._bin(Sym.__gt__,x)
-  def __ge__(self,x): return self._bin(Sym.__ge__,x)
-  def __add__(self,x): return self._bin(Sym.__add__,x)
-  def __radd__(self,x): return self._bin(Sym.__radd__,x)
-  def __sub__(self,x): return self._bin(Sym.__sub__,x)
-  def __rsub__(self,x): return self._bin(Sym.__rsub__,x)
-  def __mul__(self,x): return self._bin(Sym.__mul__,x)
-  def __rmul__(self,x): return self._bin(Sym.__rmul__,x)
-  def __floordiv__(self,x): return self._bin(Sym.__floordiv__,x)
-  def __rfloordiv__(self,x): return self._bin(Sym.__rfloordiv__,x)
-  def __mod__(self,x): return self._bin(Sym.__mod__,x)
-  def __rmod__(self,x): return self._bin(Sym.__rmod__,x)
-  def __and__(self,x): return self._bin(Sym.__and__,x)
-  def __rand__(self,x): return self._bin(Sym.__rand__,x)
-  def __or__(self,x): return self._bin(Sym.__or__,x)
-  def __ror__(self,x): return self._bin(Sym.__ror__,x)
-  def __xor__(self,x): return self._bin(Sym.__xor__,x)
-  def __rxor__(self,x): return self._bin(Sym.__rxor__,x)
-  def __lshift__(self,x): return self._bin(Sym.__lshift__,x)
-  def __rshift__(self,x): return self._bin(Sym.__rshift__,x)
-  def __rlshift__(self,x): return self._bin(Sym.__rlshift__,x)
-  def __rrshift__(self,x): return self._bin(Sym.__rrshift__,x)
+  def _ops(*ops): return tuple(lambda self,x,fn=fn: self._bin(fn,x) for fn in ops)
+  __eq__, __ne__ = _ops(Sym.eq,Sym.ne)
+  __lt__, __le__, __gt__, __ge__ = _ops(Sym.__lt__,Sym.__le__,Sym.__gt__,Sym.__ge__)
+  __add__, __radd__ = _ops(Sym.__add__,Sym.__radd__)
+  __sub__, __rsub__ = _ops(Sym.__sub__,Sym.__rsub__)
+  __mul__, __rmul__ = _ops(Sym.__mul__,Sym.__rmul__)
+  __floordiv__, __rfloordiv__ = _ops(Sym.__floordiv__,Sym.__rfloordiv__)
+  __mod__, __rmod__ = _ops(Sym.__mod__,Sym.__rmod__)
+  __and__, __rand__ = _ops(Sym.__and__,Sym.__rand__)
+  __or__, __ror__ = _ops(Sym.__or__,Sym.__ror__)
+  __xor__, __rxor__ = _ops(Sym.__xor__,Sym.__rxor__)
+  __lshift__, __rlshift__ = _ops(Sym.__lshift__,Sym.__rlshift__)
+  __rshift__, __rrshift__ = _ops(Sym.__rshift__,Sym.__rrshift__)

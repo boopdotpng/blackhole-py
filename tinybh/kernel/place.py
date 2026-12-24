@@ -9,8 +9,8 @@ from tinybh.helpers import prod, round_up
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, L1Overflow
 from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Node, PACK, Pack,
                               Scope, Sfpu, Stmt, UNPACK, Unpack, ZeroDst, bind_lane, effect, iter_stmts, node_stmts,
-                              scalar_views)
-from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only, sided
+                              rewrite, scalar_views, walk_nodes)
+from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, fmt_core_mask, is_core_only, sided
 from tinybh.kernel.view import Buf, View
 
 class CompileError(NotImplementedError): pass
@@ -115,10 +115,7 @@ class PlacedBuf:
 
 @functools.lru_cache(maxsize=4096)
 def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
-  out: list[Buf] = []
-  for b in (*s.reads, *s.writes):
-    if b not in out and not b.dram: out.append(b)
-  return tuple(out)
+  return tuple(dict.fromkeys((*s.reads, *s.writes)))
 
 def around(root:Scope, *bufs:Buf) -> tuple[Scope, ...]:
   path: list[Scope] = [root]
@@ -140,30 +137,21 @@ def interleaved(root:Scope, x:Buf, y:Buf) -> bool:
 def normalize_core_scopes(nodes:Iterable[Node], cores:int, mask:int|None=None) -> tuple[Node, ...]:
   """Eliminate dead/tautological core-only guards and hoist disjoint core-only guards out of loops."""
   if mask is None: mask = (1 << max(1, cores)) - 1
-  out: list[Node] = []
+  out = []
   for x in nodes:
-    if isinstance(x, Scope) and x.is_guard:
-      sub = mask & core_mask_upper(x.cond, cores, GRID_ROWS)
-      if sub == 0: continue
-      nb = normalize_core_scopes(x.body, cores, sub)
-      if not nb: continue
-      exact = eval_core_mask(x.cond, cores, GRID_ROWS)
-      if exact is not None and (mask & exact) == mask:
-        out.extend(nb)
-      else:
-        out.append(Scope.guard(x.cond, nb))
-    elif isinstance(x, Scope):
-      nb = normalize_core_scopes(x.body, cores, mask) if x.trips else ()
-      if not nb: continue
-      ws = [z for z in nb if isinstance(z, Scope) and z.is_guard and is_core_only(z.cond)]
-      if len(ws) == len(nb):
-        ms = [mask & core_mask_upper(z.cond, cores, GRID_ROWS) for z in ws]
-        if sum(m.bit_count() for m in ms) == functools.reduce(int.__or__, ms, 0).bit_count():
-          out.extend(Scope.guard(z.cond, (x.with_body(z.body),)) for z in ws)
-          continue
-      out.append(x.with_body(nb))
-    else:
+    if not isinstance(x,Scope):
       out.append(x)
+      continue
+    sub = mask & core_mask_upper(x.cond, cores, GRID_ROWS) if x.is_guard else mask
+    if not sub or not x.trips or not (body := normalize_core_scopes(x.body, cores, sub)): continue
+    if x.is_guard and sub == mask and is_core_only(x.cond):
+      out.extend(body)
+    elif x.is_loop and all(isinstance(g,Scope) and g.is_guard and is_core_only(g.cond) for g in body):
+      masks = [mask & core_mask_upper(g.cond, cores, GRID_ROWS) for g in body]
+      if sum(m.bit_count() for m in masks) == functools.reduce(int.__or__, masks).bit_count():
+        out.extend(g.with_body((x.with_body(g.body),)) for g in body)
+      else: out.append(x.with_body(body))
+    else: out.append(x.with_body(body))
   return tuple(out)
 
 def reuse_dst(body:Iterable[Node]) -> tuple[Node, ...]:
@@ -208,25 +196,20 @@ def reuse_dst(body:Iterable[Node]) -> tuple[Node, ...]:
 
 def collect_bufs(root:Scope, cores:int=1) -> dict[Buf, PlacedBuf]:
   bufs: dict[Buf, PlacedBuf] = {}
-  all_mask = (1 << max(1, cores)) - 1
-  def walk(l:Scope, mask:int):
-    for x in l.body:
-      if isinstance(x, Scope) and x.is_guard:
-        walk(x, mask & core_mask_upper(x.cond, cores, GRID_ROWS))
-      elif isinstance(x, Scope):
-        if isinstance(x.n, Sym):
-          for v in scalar_views(x.n):
-            b = v.buf
-            check(b.core_mask is None or not mask & ~b.core_mask, "loop count unavailable on some workers")
-            bufs.setdefault(b, PlacedBuf(b, (root,), depth=1, core_mask=mask)).core_mask |= mask
-        walk(x, mask)
-      else:
-        for b in stmt_bufs(x):
-          if b not in bufs:
-            bufs[b] = PlacedBuf(b, around(root, b), depth=1 if b.is_param else (b.depth or 0), core_mask=mask)
-          else:
-            bufs[b].core_mask |= mask
-  walk(root, all_mask)
+  masks = {root:(1 << max(1,cores))-1}
+  for x,path in walk_nodes(root.body,(root,)):
+    mask = masks[path[-1]]
+    if isinstance(x, Scope):
+      masks[x] = mask & core_mask_upper(x.cond, cores, GRID_ROWS) if x.is_guard else mask
+      if x.is_loop and isinstance(x.n, Sym):
+        for v in scalar_views(x.n):
+          b = v.buf
+          check(b.core_mask is None or not mask & ~b.core_mask, "loop count unavailable on some workers")
+          bufs.setdefault(b, PlacedBuf(b, (root,), core_mask=mask)).core_mask |= mask
+    else:
+      for b in stmt_bufs(x):
+        if b not in bufs: bufs[b] = PlacedBuf(b, around(root,b), depth=1 if b.is_param else b.depth or 0, core_mask=mask)
+        else: bufs[b].core_mask |= mask
   return bufs
 
 def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
@@ -285,19 +268,14 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
     if d == 2: auto_comps.append(comp)
 
   # Live intervals extended across loops
-  loop_spans: list[tuple[Scope, int, int]] = []
-  def walk_spans(l:Scope):
-    lo_ops = iter_stmts(l.body)
-    if l.is_loop and lo_ops: loop_spans.append((l, idx_of[lo_ops[0]], idx_of[lo_ops[-1]]))
-    for x in l.body:
-      if isinstance(x, Scope): walk_spans(x)
-  walk_spans(root)
+  loop_spans = [(idx_of[ops[0]],idx_of[ops[-1]]) for l,_ in walk_nodes((root,))
+                if isinstance(l,Scope) and l.is_loop and l.trips > 1 and (ops := iter_stmts(l.body))]
   lives: dict[PlacedBuf, tuple[int, int]] = {}
   for p in bs:
     idxs = [i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)]
     lo, hi = min(idxs), max(idxs)
-    for l, llo, lhi in loop_spans:
-      if l.trips > 1 and any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
+    for llo, lhi in loop_spans:
+      if any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
         lo, hi = min(lo, llo), max(hi, lhi)
     lives[p] = (lo, hi)
 
@@ -389,18 +367,12 @@ def seed_dst_validity(root:Scope) -> tuple[Scope, frozenset[Buf]]:
   # A direct short unpack or MOVB2D does not initialize the inactive lanes.
   prog = iter_stmts(root.body)
   short = {v.buf for s in prog if effect(s).live for v in s.read_views if v.buf.dst and v.buf.shape[-2] < 4}
-  def pad(body):
-    out = []
-    for s in body:
-      if isinstance(s, Scope): out.append(s.with_body(pad(s.body)))
-      else:
-        if isinstance(s, (Unpack, Mov)) and effect(s).rows < 4 and any(b in short for b in s.writes):
-          seed = _ValiditySeed(s.dst, LConst(0., s.dst.dtype))
-          out.append(seed)
-          seeds.add(seed.dst.buf)
-        out.append(s)
-    return tuple(out)
-  if short: root = root.with_body(pad(root.body))
+  def pad(s):
+    if isinstance(s,(Unpack,Mov)) and effect(s).rows < 4 and short.intersection(s.writes):
+      seeds.add(s.dst.buf)
+      yield _ValiditySeed(s.dst, LConst(0.,s.dst.dtype))
+    yield s
+  if short: root = root.with_body(rewrite(root.body,pad))
   for b in dict.fromkeys(v.buf for s in prog for v in s.read_views
                          if v.buf.dst and wide(v.buf.dtype) and not wide(v.dtype)):
     check(b.numel % 1024 == 0, "narrow Dst read escapes backing storage. Allocate a multiple of four wide faces")
@@ -472,15 +444,11 @@ def lower_fills(root:Scope) -> Scope:
     for v in s.write_views:
       if v.buf in fills: st.write(rows(v), s if isinstance(s,Fill) else v.dtype, v.buf)
   _walk_dst(root,st,visit)
-  def lower(body):
-    for s in body:
-      if isinstance(s, Scope):
-        inner = tuple(lower(s.body))
-        if inner: yield s.with_body(inner)
-      elif not isinstance(s,Fill): yield s
-      elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread)
-      elif s in used: yield ZeroDst(s.dst)
-  return root.with_body(lower(root.body))
+  def lower(s):
+    if not isinstance(s,Fill): yield s
+    elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread)
+    elif s in used: yield ZeroDst(s.dst)
+  return root.with_body(rewrite(root.body,lower))
 
 def check_dst(root:Scope, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   """Verify physical Dst rows are written before read with matching format; returns ZeroDsts read by SFPU."""

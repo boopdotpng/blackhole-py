@@ -1,25 +1,19 @@
-"""Layer 2 IR: Five concurrent RISC streams joined by typed Channels.
-
-Lowers a verified single-thread Choreography (`Kernel`) into five per-RISC
-structured instruction streams (`TRISC0`, `TRISC1`, `TRISC2`, `BRISC`, `NCRISC`)
-synchronized via `Channel`s, plus derived logical value `Provenance`.
-"""
+"""Project one choreography onto five concurrent RISC streams and verify their handoffs."""
 from __future__ import annotations
 from collections import Counter as Counts, defaultdict
 from dataclasses import dataclass
-from tinybh.helpers import prod, round_up
+from tinybh.helpers import VIZ, prod, round_up
 from tinybh.hw.program import CTRL_MAX, DATA_BASE, KERNEL_CTRL, L1_END
 from tinybh.kernel.ir import (Atomic, Barrier, BRISC, Copy, Gather, Group, Kernel, LINK, MATH, NCRISC, Node, PACK, Pack,
                               SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Stmt, Transpose, UNPACK, Unpack, Resolved,
-                              _fmt_stmt, effect, infer_releases, iter_stmts, resolve_lowering)
+                              _fmt_stmt, effect, infer_releases, iter_stmts, resolve_lowering, walk_nodes)
 from tinybh.kernel.lregs import lregs_of
-from tinybh.kernel.order import verify_order
 from tinybh.kernel.place import (CompileError, PlacedBuf, around, check, check_dst, collect_bufs, lower_fills,
                                  normalize_core_scopes, place_dst, place_l1, reuse_dst, seed_dst_validity)
-from tinybh.kernel.stream import STREAM_BYTES, STREAM_MAX_DIMS, STREAM_MAX_STREAMS, Share, Stream, analyze_stream, loop_streams
+from tinybh.kernel.noc import STREAM_BYTES, STREAM_MAX_DIMS, STREAM_MAX_STREAMS, Share, Stream, analyze_stream, loop_streams
 from tinybh.kernel.sym import Const, Sym, Var, sym
 from tinybh.kernel.sync import (BankTransport, Channel, Counter, CounterTransport, SemTransport, Semaphore, Signal,
-                                allocate_channels, compute_edges, reduce_edges, stmt_riscs, verify_sync, write_port_edges)
+                                allocate_channels, compute_edges, reduce_edges, stmt_riscs, verify_order, verify_sync, write_port_edges)
 from tinybh.kernel.view import Buf, View
 
 NAMES = {UNPACK: "TRISC0 unpack", MATH: "TRISC1 math", PACK: "TRISC2 pack", BRISC: "BRISC", NCRISC: "NCRISC"}
@@ -32,21 +26,18 @@ class Dep:
   place: Place; version: int; producer: Stmt | None = None
   def __str__(self) -> str:
     p = self.place
-    tag = ("SrcA" if p == SRCA else "SrcB") if isinstance(p, int) else (f"p{p.slot}" if p.is_param else f"b{p.id}")
+    tag = ("SrcA" if p == SRCA else "SrcB") if isinstance(p, int) else p.tag
     return f"{tag}.{self.version}"
 
 @dataclass(frozen=True, slots=True)
 class Provenance:
-  reads: dict[Stmt, tuple[Dep, ...]]
-  writes: dict[Stmt, tuple[Dep, ...]]
+  reads: dict[Stmt, tuple[Dep, ...]]; writes: dict[Stmt, tuple[Dep, ...]]
 
 def trace_provenance(root:Scope) -> Provenance:
   """Derive logical def-use provenance over the lowered Choreography."""
-  versions: dict[Place, int] = {}
-  reads: dict[Stmt, tuple[Dep, ...]] = {}
-  writes: dict[Stmt, tuple[Dep, ...]] = {}
+  versions, reads, writes = Counts(), {}, {}
   def fresh(p:Place, producer:Stmt|None=None) -> Dep:
-    versions[p] = versions.get(p, 0) + 1
+    versions[p] += 1
     return Dep(p, versions[p], producer)
   def stmt_writes(s:Stmt):
     yield from (v.buf for v in s.write_views)
@@ -61,7 +52,7 @@ def trace_provenance(root:Scope) -> Provenance:
       else:
         changed = tuple(stmt_writes(n))
         banks = (b for b in (SRCA, SRCB) if effect(n).banks[0] & b)
-        reads[n] = tuple(map(read, dict.fromkeys((*(v.buf for v in n.read_views), *n.reads, *banks, *changed))))
+        reads[n] = tuple(map(read, dict.fromkeys((*(v.buf for v in n.read_views), *banks, *changed))))
         writes[n] = outs = tuple(fresh(p, n) for p in changed)
         env.update(zip(changed, outs))
   walk(root.body, {})
@@ -74,8 +65,7 @@ class SendPlan:
   arrival: Counter; credits: int; varying: bool; publish: bool
   @property
   def credit_addr(self): return self.credits + 16*(self.arrival.target-1) if self.varying else Const(self.credits)
-  @property
-  def credit(self): return Const(1) if self.varying else self.arrival.target
+  credit = property(lambda self: Const(1) if self.varying else self.arrival.target)
 
 @dataclass(frozen=True, slots=True)
 class Wait: cond: Sym; counter: Counter
@@ -119,11 +109,19 @@ class StreamProgram:
     self.warnings: list[str] = []
     self.arrivals: dict[Copy, Sym] = {}
 
-    # 1. Verify Choreography & lower for hardware
-    nodes = normalize_core_scopes(kernel.verify(arrivals=self.arrivals), self.cores)
-    root = lower_fills(Scope.loop(Var("__kernel__", 0, 0, "loop"), 1, reuse_dst(nodes)))
+    # Keep the immutable pass outputs for VIZ only. Never rerun a pass to draw it.
+    self.stages = {}
+    def stage(name, body):
+      if VIZ: self.stages[name] = body
+      return body
+    nodes = stage("choreography", kernel.verify(arrivals=self.arrivals))
+    nodes = stage("normalize_core_scopes", normalize_core_scopes(nodes, self.cores))
+    nodes = stage("reuse_dst", reuse_dst(nodes))
+    root = lower_fills(Scope.loop(Var("__kernel__",0,0,"loop"), 1, nodes))
+    stage("lower_fills", root.body)
     root, self.seeded = seed_dst_validity(root)
-    self.lowered = root.with_body(infer_releases(root.body))
+    stage("seed_dst_validity", root.body)
+    self.lowered = root.with_body(stage("infer_releases", infer_releases(root.body)))
     self.resolved: dict[Stmt, Resolved] = resolve_lowering(self.name, self.lowered.body)
     self.provenance: Provenance = trace_provenance(self.lowered)
 
@@ -135,40 +133,6 @@ class StreamProgram:
 
     self.l1_limit = l1_limit
     self._index()
-    self._lower(l1_limit)
-
-  def _index(self):
-    self.path: dict[Stmt, tuple[Scope, ...]] = {}
-    self.count_bounds: dict[Scope, int] = {}
-    self.riscs: dict[Node, set[int]] = {}
-    def walk(sc:Scope, path:tuple[Scope, ...]):
-      for x in sc.body:
-        if isinstance(x, Scope):
-          if any(v.kind == "loop" for v in x.control.vars()):
-            visits = prod(p.trips for p in path)
-            check(visits * x.trips < 2**31, "loop progress counter overflow")
-            self.count_bounds[x] = visits * x.trips
-          walk(x, (*path, x))
-        else:
-          self.path[x], self.riscs[x] = path, set(stmt_riscs(x))
-      self.riscs[sc] = set().union(*(self.riscs[x] for x in sc.body))
-    walk(self.lowered, (self.lowered,))
-    self.counts = {sc: KERNEL_CTRL + 32*i for i, sc in enumerate(self.count_bounds)}
-    self.count_vars: dict[tuple[Scope, int], Var] = {}
-
-    self.shared_sfpu = len({s.risc for s in self.path if isinstance(s, (Sfpu, SfpMacro))}) > 1
-    self._pinned_lregs: dict[int, set[int]] = {}
-    last, self.short_unpacks = {}, set[Pack]()
-    for s in self.path:
-      if isinstance(s, Sfpu) and (ls := lregs_of(s.expr)):
-        check(not self.shared_sfpu, "explicit LRegs cannot survive an SFPU thread handoff")
-        self._pinned_lregs.setdefault(s.thread, set()).update(ls)
-      if isinstance(s, Pack) and isinstance(last.get(s.src.buf), Unpack): self.short_unpacks.add(s)
-      for b in s.writes: last[b] = s
-
-  def _lower(self, l1_limit):
-    for p in self.bufs.values():
-      if p.l1 and not p.is_param: p.at, p.depth = -1, p.buf.depth or 0
     self.l1_end = place_l1(self.lowered, self.bufs, l1_limit=l1_limit, cores=self.cores)
     for pb in self.bufs.values():
       if pb.l1 and not pb.is_param and pb.depth == 1 and pb.buf.depth is not None and (trips := prod(l.trips for l in pb.path)) > 1:
@@ -181,20 +145,7 @@ class StreamProgram:
     self.zero, at = at, at + 16
     self.atomic = None
     if any(isinstance(s, Copy) and isinstance(s.route, Atomic) for s in self.path): self.atomic, at = at, at + 16
-    # Append implicit hardware SrcA/SrcB valid-bit channels from provenance
-    seen_banks: set[tuple[int, int, int, tuple[Scope, ...]]] = set()
-    banks: list[Channel] = []
-    for s, deps in self.provenance.reads.items():
-      c_risc = effect(s).risc
-      for d in deps:
-        if isinstance(d.place, int) and d.producer is not None and (p_risc := effect(d.producer).risc) != c_risc:
-          key = (p_risc, c_risc, d.place, self.path[s])
-          if key not in seen_banks:
-            seen_banks.add(key)
-            banks.append(Channel("SrcA" if d.place == SRCA else "SrcB", p_risc, c_risc, -1, -1,
-                                 self.path[s], 0, False, d.place, BankTransport(d.place)))
-    self.channels: tuple[Channel, ...] = (*bound, *banks)
-
+    self.channels = (*bound, *self._banks())
     # 4. Collectives, verification, 5-stream projection, and race check
     at = self._collectives(at)
     verify_sync(self.lowered, list(self.channels), self.sem_init, self.name, self.cores)
@@ -202,6 +153,36 @@ class StreamProgram:
     verify_streams(self, self.streams)
     verify_order(self.lowered, self.bufs, list(self.channels), self.name)
     self._exchange(self._dma_descriptors(at))
+
+  def _banks(self):
+    # Keep concrete endpoints, including repeated handoffs in the same loop.
+    for dst,deps in self.provenance.reads.items():
+      for d in deps:
+        if isinstance(d.place,int) and (src := d.producer) and src.risc != dst.risc:
+          yield Channel("SrcA" if d.place == SRCA else "SrcB", src.risc, dst.risc, -1, -1, self.path[dst],
+                        ring=d.place, transport=BankTransport(d.place,src,dst))
+
+  def _index(self):
+    self.path, self.counts, self.riscs = {}, {}, defaultdict(set)
+    for x,path in walk_nodes(self.lowered.body,(self.lowered,)):
+      if isinstance(x,Scope):
+        if any(v.kind == "loop" for v in x.control.vars()):
+          visits = prod(l.trips for l in path)*x.trips
+          check(visits < 2**31, "loop progress counter overflow")
+          at = KERNEL_CTRL + 32*len(self.counts)
+          self.counts[x] = tuple(Var(f"visit{len(self.counts)}_{t}",0,visits,"count",ref=at+4*t) for t in range(5))
+      else:
+        self.path[x] = path
+        for n in (*path,x): self.riscs[n].update(stmt_riscs(x))
+    self.shared_sfpu = len({s.risc for s in self.path if isinstance(s, (Sfpu, SfpMacro))}) > 1
+    self._pinned_lregs: dict[int, set[int]] = {}
+    last, self.short_unpacks = {}, set[Pack]()
+    for s in self.path:
+      if isinstance(s, Sfpu) and (ls := lregs_of(s.expr)):
+        check(not self.shared_sfpu, "explicit LRegs cannot survive an SFPU thread handoff")
+        self._pinned_lregs.setdefault(s.thread, set()).update(ls)
+      if isinstance(s, Pack) and isinstance(last.get(s.src.buf), Unpack): self.short_unpacks.add(s)
+      for b in s.writes: last[b] = s
 
   def _collectives(self, at:int) -> int:
     self.shares: dict[Copy, Share] = {}
@@ -279,16 +260,11 @@ class StreamProgram:
   def _warn(self, msg:str):
     if (full := f"WARN {self.name}: {msg}") not in self.warnings: self.warnings.append(full)
 
-  def _count_var(self, l:Scope, t:int) -> Var:
-    if (key := (l, t)) not in self.count_vars:
-      self.count_vars[key] = Var(f"__cnt_{id(l)}_{t}", 0, self.count_bounds[l], "count", ref=self.counts[l] + 4 * t)
-    return self.count_vars[key]
-
   def epoch(self, path:tuple[Scope, ...], t:int) -> Sym:
     n: Sym = Const(0)
     for l in path[1:]:
-      if l.is_loop: n = (self._count_var(l, t) + l.var) if l in self.counts else (n * sym(l.n) + l.var)
-      elif l in self.counts: n = self._count_var(l, t)
+      if l.is_loop: n = (self.counts[l][t] + l.var) if l in self.counts else (n * sym(l.n) + l.var)
+      elif l in self.counts: n = self.counts[l][t]
     return n
 
   def slot(self, b:PlacedBuf, t:int) -> Sym:
@@ -323,8 +299,9 @@ def _project_endpoints(prog:StreamProgram):
   points = defaultdict(lambda: ({}, {}))
   for ch in prog.channels:
     if isinstance(ch.transport, BankTransport): continue
-    for wait, t, i in ((False, ch.p, ch.at_p), (True, ch.c, ch.at_c)):
-      events = points[ch.path[-1].body[i], t][0 if wait else 1]
+    src,dst = ch.nodes
+    for wait, t, node in ((False,ch.p,src), (True,ch.c,dst)):
+      events = points[node,t][0 if wait else 1]
       if isinstance(ch.transport, SemTransport):
         events[ch] = (0, Semaphore(ch.transport.slot))
       elif isinstance(ch.transport, CounterTransport):
@@ -337,7 +314,7 @@ def _project_endpoints(prog:StreamProgram):
 def _completion(prog:StreamProgram, s:Stmt, path:tuple[Scope, ...], addr:int, cond:Sym=Const(True)) -> Wait:
   target = prog.epoch(path, s.risc) + 1
   for l in prog.path[s][len(path):]:
-    if l in prog.counts: target = prog._count_var(l, s.risc)
+    if l in prog.counts: target = prog.counts[l][s.risc]
     elif l.is_guard: cond = cond & l.cond
     else: target = target * sym(l.n)
   return Wait(cond, Counter(addr, target))
@@ -434,7 +411,7 @@ def verify_streams(prog:StreamProgram, streams:tuple[RiscStream, ...]):
     check((s, t) not in points, "duplicate RISC step")
     points[s, t] = waits, posts
   def check_dma(k:Step, path:tuple[Scope, ...], t:int):
-    x, nest, expected = k.op, (), [k.op]
+    nest, expected = (), [k.op]
     while len(expected) == 1 and isinstance(expected[0], Scope) and expected[0].is_loop:
       loop = expected[0]
       check(not nest or loop not in prog.counts, "fused loop skips an inner visit counter")
@@ -473,6 +450,8 @@ def verify_streams(prog:StreamProgram, streams:tuple[RiscStream, ...]):
             "incorrect remote completion or slot retirement")
       record(s, t, k.waits, posts)
   for t, program in enumerate(streams):
+    check(program.risc == t, "incorrect RISC identity")
+    check(program.sem_inits == tuple((i,n,c) for (i,r,n),c in prog.sem_init.items() if r == t), "incorrect semaphore initialization")
     incoming, final = dict(_incoming(prog, t)), []
     walk(prog.lowered.body, program.body, (prog.lowered,), t)
     check(program.exit == _exits(prog, incoming) and program.retire == tuple(final), "incorrect remote exit waits")
@@ -488,34 +467,38 @@ def render_streams(prog:StreamProgram) -> str:
   lines = [f"streams {prog.name} (cores={prog.cores}, L1={(prog.l1_end - DATA_BASE)/1024:.1f} KiB, ctrl={prog.ctrl}B):"]
   if prog.channels:
     lines += ["  channels:", *(f"    {ch.fmt()}" for ch in prog.channels)]
-  def emit(steps:tuple[Step, ...], ind:int):
-    pad = "  " * ind
+  def signals(op, events):
+    return f"{op}({', '.join(map(_fmt_sig,events))})" if events else ""
+  def waits(pad, op, items):
+    for w in items: lines.append(pad + signals(op,[w.counter]) + ("" if w.cond == Const(True) else f" on {w.cond}"))
+  def emit(steps, pad):
     for k in steps:
-      w = f"wait({', '.join(map(_fmt_sig, k.waits))}) " if k.waits else ""
-      p = f"post({', '.join(map(_fmt_sig, k.posts))})" if k.posts else ""
-      if isinstance(k.op, Scope):
-        head = f"for {k.op.var.name} in 0..{k.op.n}" if k.op.is_loop else f"on {k.op.cond.render()}"
-        if k.streams:
-          lines.append(f"{pad}{w}{head}: [{len(k.streams)} DMA stream{'s' if len(k.streams) > 1 else ''}]")
-          for sp in k.streams:
-            sw = f" wait={sp.wait.addr:#x}" if sp.wait else ""
-            spost = f" post={sp.post.addr:#x}" if sp.post else ""
-            lines.append(f"{pad}  {_fmt_stmt(sp.s, prog.resolved)} (x{sp.pb.depth}{sw}{spost})")
-        else:
-          lines.append(f"{pad}{w}{head}:")
-          emit(k.body, ind + 1)
-        if p: lines.append(f"{pad}{p}")
-      else:
-        lines.append(f"{pad}{w}{_fmt_stmt(k.op, prog.resolved)}" + (f" {p}" if p else ""))
+      head = k.op.render()+":" if isinstance(k.op,Scope) else _fmt_stmt(k.op,prog.resolved)
+      if k.streams: head += f" [FW_STREAM · {len(k.streams)} DMA stream{'s' if len(k.streams)>1 else ''}]"
+      lines.append(pad + " ".join(filter(None,(signals("wait",k.waits), head))))
+      inner = pad+"  "
+      if k.streams and isinstance(k.op,Scope):
+        path = prog.path[k.streams[0].s]
+        for loop in path[path.index(k.op)+1:]:
+          lines.append(inner + loop.render()+":")
+          inner += "  "
+      for sp in k.streams:
+        desc = _fmt_stmt(sp.s,prog.resolved)+" " if isinstance(k.op,Scope) else ""
+        sync = " ".join(f"{op}({_fmt_sig(sig)})" for op,sig in (("wait",sp.wait),("post",sp.post)) if sig)
+        lines.append(f"{inner}{desc}×{sp.total} depth={sp.pb.depth} {sync}".rstrip())
+      emit(k.body, pad+"  ")
+      waits(pad,"retire",k.retire)
+      waits(pad,"landed",k.landed)
+      if k.posts: lines.append(pad + signals("post",k.posts))
   for t in (BRISC, UNPACK, MATH, PACK, NCRISC):
     st = prog.streams[t]
     lines.append(f"  stream {NAMES[t]}:")
-    for slot, n, cond in st.sem_inits:
-      lines.append(f"    sem_init(sem{slot}={n})" + ("" if isinstance(cond, Const) and cond.val else f" on {cond.render()}"))
+    for slot,n,cond in st.sem_inits:
+      lines.append(f"    sem_init(sem{slot}={n})" + ("" if cond == Const(True) else f" on {cond}"))
     if not st.body: lines.append("    (idle)")
-    else: emit(st.body, 2)
-    if st.exit: lines.append(f"    exit({', '.join(f'{w.counter.addr:#x}={w.counter.target.render()}' for w in st.exit)})")
-    if st.retire: lines.append(f"    retire({', '.join(f'{w.counter.addr:#x}={w.counter.target.render()}' for w in st.retire)})")
+    emit(st.body,"    ")
+    waits("    ","exit",st.exit)
+    waits("    ","retire",st.retire)
   return "\n".join(lines)
 
 def lower_kernel(kernel:Kernel, *, l1_limit:int|tuple[int,...]=L1_END) -> StreamProgram:

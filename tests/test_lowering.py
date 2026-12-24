@@ -6,10 +6,54 @@ from tinybh.hw import cfg, tensix as tt
 from tinybh.kernel import (BRISC, NCRISC, CompileError, Pack, ProgramEmitter, Scope, TxConfigDyn, TxWord, Var,
                            emit_program, lower_kernel)
 from tinybh.kernel.place import _happens_before
-from tinybh.kernel.stream import stream_steps
+from tinybh.kernel.noc import stream_steps
 from tinybh.viz import VizKernel, _group_rows, render_overview
 
 class Lowering(unittest.TestCase):
+  def test_counted_branches(self):
+    from tinybh.kernel import RV32Builder
+    n = Var("n",0,4,"param",slot=0)
+    for bound,expected in [(0,[]),(1,[]),(4,["blt"]),(n,["bge","blt"])]:
+      b = RV32Builder(kernargs={0:0})
+      b.loop(Var("i",0,3,"loop"),bound,lambda i: b.call(0x200,i))
+      self.assertEqual([i.op for i in b.insts if i.label and i.op != "label"],expected)
+      self.assertEqual(sum(i.op=="call" for i in b.insts),int(bound != 0))
+    b = RV32Builder(kernargs={0:0})
+    b.gate(n.eq(0),lambda: b.call(0x200))
+    self.assertEqual([i.op for i in b.insts],["lw","bne","call","label"])
+
+  def test_literal_reuse(self):
+    from tinybh.kernel import RInst, RV32Builder, ZERO, assemble_rv32
+    b = RV32Builder()
+    b.st(ZERO,b.li(42),4)
+    b.st(ZERO,b.li(42),8)
+    mutable = b.li(42)
+    b.emit(RInst("addi",mutable,mutable,imm=1))
+    b.call(0x200,mutable)
+    b.st(ZERO,b.li(42),12)
+    _,code = assemble_rv32(b.insts)
+    # A call ends a basic block, and a register that is reassigned cannot alias a literal.
+    self.assertEqual(sum(i.op=="li" and i.imm==42 for i in code),3)
+
+  def test_descriptor_reuse_and_return_drain(self):
+    from tinybh.kernel import ZERO
+    @kernel(cores=1)
+    def twice(x:Tile[f32,2]):
+      load(x[1])
+      load(x[0])
+    e = lower_kernel(twice.trace())
+    code = emit_program(e)[1][BRISC]
+    # The second launch must clear the first offset. The stride stays zero throughout.
+    base = e.stream_args[BRISC]
+    stores = [i.rs2 for i in code if i.op=="sw" and i.imm==base+4]
+    self.assertEqual(len(stores),2)
+    self.assertNotEqual(stores[0],ZERO)
+    self.assertEqual(stores[1],ZERO)
+    self.assertFalse(any(i.op=="sw" and i.imm==base+8 for i in code))
+    calls = [i.imm for i in code if i.op=="call"]
+    self.assertIn(cfg.FW_WAIT,calls)
+    self.assertEqual(calls[-1],cfg.FW_STREAM)
+
   def test_odometer(self):
     v, base = Var("i",0,99,"loop"), Var("start",0,100,"param")
     job = v + base

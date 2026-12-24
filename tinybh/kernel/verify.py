@@ -4,15 +4,18 @@ from collections import defaultdict
 from itertools import groupby, product
 from functools import cache
 from dataclasses import replace
-import operator
+from math import inf
 import numpy as np
 from tinybh.dtype import dtypes
+from tinybh.helpers import prod
 from tinybh.hw.cfg import RECT_ALL
 from tinybh.hw.program import GRID_ROWS, worker_x
-from tinybh.kernel.ir import Barrier, Copy, Gather, Group, LINK, Pack, Scope, Send, effect, iter_stmts, scalar_views
+from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, LBinary, LCast, LConst, LINK, LRef, LSf, LUnary, LWhere,
+                              Mov, Mvmul, Pack, SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Transpose, Unpack, ZeroDst,
+                              effect, iter_stmts, rewrite, scalar_views, walk_nodes)
+from tinybh.kernel.view import ROW_MAJOR, View
 from tinybh.kernel.place import check
-from tinybh.kernel.stream import _linear_coeff
-from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, _split_add, is_core_only, sym
+from tinybh.kernel.sym import OPS, Bin, Const, Sym, Var, Where, _linear_coeff, _split_add, is_core_only, sym
 
 def _coord(cid):
   x, y = divmod(cid, GRID_ROWS)
@@ -41,9 +44,7 @@ def _bounded(v):
 
 # Batch only static integer address expressions. Unsupported operations, indirect
 # addresses and large domains stay on the ordered interval checker below.
-_OPS = {"+":operator.add, "-":operator.sub, "*":operator.mul, "//":operator.floordiv, "%":operator.mod,
-        "<":operator.lt, "==":operator.eq, "!=":operator.ne, "&":operator.and_, "|":operator.or_, "^":operator.xor,
-        "min":np.minimum, "max":np.maximum}
+_OPS = {**OPS, "min":np.minimum, "max":np.maximum}
 
 class _OrderedOnly(Exception): pass
 
@@ -54,7 +55,7 @@ def _indices(x, env):
     case Var(name, kind=kind): return env[name if kind == "special" else x]
     case Where(c,t,f): return np.where(_indices(c,env), _indices(t,env), _indices(f,env))
     case Bin(op,a,b):
-      if op in ("//","%") and b.vmin <= 0: raise _OrderedOnly
+      if op in ("<<",">>") or op in ("//","%") and b.vmin <= 0: raise _OrderedOnly
       return _OPS[op](_indices(a,env), _indices(b,env)).astype(np.int64)
   raise _OrderedOnly
 
@@ -81,11 +82,10 @@ def _dram(kernel, nodes) -> bool:
     index = np.arange(counts.sum()) - np.repeat(starts, counts)
     return {**{k:np.repeat(v,counts) for k,v in env.items()}, node.var:index}
 
-  def visit(body, path):
-    for s in body:
-      if isinstance(s, Scope):
-        visit(s.body, (*path,s))
-      elif isinstance(s, Copy) and s.dma:
+  try:
+    for s,path in walk_nodes(nodes):
+      if isinstance(s, Scope): continue
+      if isinstance(s, Copy) and s.dma:
         v = s.dst if s.dst.buf.dram else s.src
         b = v.buf
         if b.core_mask is not None or b.output and v is s.src or v is s.dst and b.value_range: raise _OrderedOnly
@@ -100,28 +100,22 @@ def _dram(kernel, nodes) -> bool:
           base, span = v.offset * elem, sym(int((runs.pop()[0] if runs and runs[-1][1] == 1 else 1) * elem))
           rows = np.zeros(1, dtype=np.int64)
           for count,stride in runs: rows = (rows[:,None] + np.arange(count)*stride*elem).ravel()
-          while len(rows) == 1 and p and (node := p[-1]).is_loop:
-            var, n = node.var, sym(node.n)
-            if (n.vmin < 0 or not isinstance(span, Const) or var in route_vars or var in check_vars
-                or any(var in g.vars() for g in guards)): break
-            lc = _linear_coeff(base, var)
-            if lc is None or abs(lc[0]) != int(span.val): break
+        else: lo_off = hi_off = v.offset
+        # Fold trailing affine loops. Stores must tile one interval exactly,
+        # reads only need a bound over all reachable bytes.
+        while p and (node := p[-1]).is_loop:
+          var, n = node.var, sym(node.n)
+          if n.vmin < 0 or var in route_vars or var in check_vars or any(var in g.vars() for g in guards): break
+          if b.output:
+            if len(rows)!=1 or not isinstance(span,Const) or (lc := _linear_coeff(base,var)) is None or abs(lc[0]) != span.val: break
             step, rest = lc
-            base = rest if step > 0 else rest + (n - 1) * step
-            span = span * n
-            if n.vmin == 0: guards.append(n > 0)
-            p = p[:-1]
-        else:
-          lo_off, hi_off = v.offset, v.offset
-          while p and (node := p[-1]).is_loop:
-            var, n = node.var, sym(node.n)
-            if n.vmin < 0 or var in route_vars or var in check_vars or any(var in g.vars() for g in guards): break
-            l_lo, l_hi = _linear_coeff(lo_off, var), _linear_coeff(hi_off, var)
-            if l_lo is None or l_hi is None: break
-            lo_off = l_lo[1] + (l_lo[0] * (n - 1) if l_lo[0] < 0 else 0)
-            hi_off = l_hi[1] + (l_hi[0] * (n - 1) if l_hi[0] > 0 else 0)
-            if n.vmin == 0: guards.append(n > 0)
-            p = p[:-1]
+            base, span = rest + (n-1)*min(0,step), span*n
+          else:
+            low, high = _linear_coeff(lo_off,var), _linear_coeff(hi_off,var)
+            if low is None or high is None: break
+            lo_off, hi_off = low[1]+min(0,low[0])*(n-1), high[1]+max(0,high[0])*(n-1)
+          if n.vmin == 0: guards.append(n > 0)
+          p = p[:-1]
         env = domain(p)
         if isinstance(g := s.route, Group):
           leaders = np.broadcast_to(_indices(g.me,env) == _indices(g.lead,env), env["core_id"].shape)
@@ -146,7 +140,6 @@ def _dram(kernel, nodes) -> bool:
           hi = np.broadcast_to(_indices(hi_off, env), env["core_id"].shape)
           if lo.min() < 0 or int(hi.max()) * elem + ext > limit: raise _OrderedOnly
       elif any(v.buf.dram for v in (*s.read_views, *s.write_views)): raise _OrderedOnly
-  try: visit(nodes, ())
   except (_OrderedOnly, KeyError): return False
   for b in kernel.outputs:
     if not b.dram: continue
@@ -170,8 +163,10 @@ def _fan_in(counts):
     start = stop
   return count
 
-def _check_scope(body, domains, all_ops, scope=frozenset(), controls=(), once=True, visits=1):
-  for s in body:
+def _check_scope(nodes):
+  domains = {}
+  written = {b for op in iter_stmts(nodes) for b in op.writes}
+  for s,path in walk_nodes(nodes):
     if isinstance(s, Scope):
       expr = s.control
       # A previous launch may publish a work count in persistent L1. Each RISC
@@ -180,24 +175,23 @@ def _check_scope(body, domains, all_ops, scope=frozenset(), controls=(), once=Tr
         if (not s.is_loop or not v.buf.is_param or not v.buf.l1 or v.buf.output or
             not isinstance(v.offset, Const) or v.checks or v.offset.vmin < 0 or v.offset.vmax >= v.buf.numel or
             v.dtype != v.buf.dtype or v.numel != 1 or v.dtype not in (dtypes.i32, dtypes.u32) or
-            any(v.buf in op.writes for op in all_ops)):
+            v.buf in written):
           raise ValueError("L1-dependent loop bound requires a fixed, read-only L1 input word")
-      trips = visits * expr.vmax
-      check(0 <= expr.vmin and trips < 2**31, "loop progress counter overflow")
-      _check_scope(s.body, domains, all_ops, scope | {s.var} if s.is_loop else scope, (*controls,expr),
-                   once and (expr == Const(1) if s.is_loop else is_core_only(expr)), trips)
+      check(0 <= expr.vmin and prod(l.control.vmax for l in (*path,s)) < 2**31, "loop progress counter overflow")
       exprs = [expr]
     else:
       exprs = [e for v in (*s.read_views, *s.write_views) for e in (v.offset, *v.checks)]
       exprs.extend(effect(s).indices)
       if isinstance(s, (Copy, Barrier)) and isinstance(s.route, (Send, Group)):
-        domains[s] = controls
+        domains[s] = tuple(l.control for l in path)
       if isinstance(s, Copy) and isinstance(s.route, Gather):
+        once = all(l.control == Const(1) if l.is_loop else is_core_only(l.cond) for l in path)
         check(once and all(is_core_only(x) for x in (s.route.to, s.src.offset, s.dst.offset)),
               "Gather requires one static transfer per participating core")
     for expr in exprs:
       for var in expr.vars():
-        if var.kind == "loop" and var not in scope: check(False, f"loop index {var} escaped its block")
+        if var.kind == "loop": check(any(l.var == var for l in path), f"loop index {var} escaped its block")
+  return domains
 
 def _alike(kernel, nodes, bulk):
   """Group workers that take the same branches, trip counts and L1 addresses. One of each is enough to check.
@@ -224,10 +218,9 @@ def _alike(kernel, nodes, bulk):
     if x not in parts: parts[x] = np.broadcast_to(_indices(x, env), (kernel.cores,))
     return parts[x]
   def visit(body):
-    for s in body:
+    for s,_ in walk_nodes(body):
       if isinstance(s, Scope):
         columns.extend(map(column, split(s.control)))
-        visit(s.body)
         continue
       for v in (*s.read_views, *s.write_views):
         if v.buf.l1 or not bulk: columns.extend(column(p) for e in (v.offset, *v.checks) for p in split(e))
@@ -256,8 +249,7 @@ def _alike(kernel, nodes, bulk):
     if len(set(rows)) == len(first): return like
 
 def verify_memory(kernel, nodes, local=(), *, arrivals=None):
-  domains = {}
-  _check_scope(nodes, domains, iter_stmts(nodes))
+  domains = _check_scope(nodes)
   # Only memory effects matter. Execute the finite grid in lockstep at each
   # collective, keeping separate definite-write intervals for each worker.
   bulk = _dram(kernel, nodes)
@@ -269,33 +261,23 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
   workers = {_coord(c):c for c in cores}
   initialized = defaultdict(list)
   env = [p.copy() for p in place]
-  @cache
-  def variables(x): return x.vars()
-  fixed = cache(_bounded)
+  variables, fixed, extent = cache(lambda x:x.vars()), cache(_bounded), cache(View.extent_bytes)
   def ordered(v): return v.buf.l1 or not bulk and v.buf.dram
-  @cache
-  def extent(v): return v.extent_bytes()
   @cache
   def body_info(loop):
     # One symbolic iteration suffices if writes, branch choices and collective
     # membership don't vary. Reads must be initialized over the entire interval.
-    def depends(body):
-      for s in body:
-        if isinstance(s, Scope):
-          # A variable-length inner loop can initialize a different L1 prefix on
-          # each iteration. Prove those writes and their consumers together.
-          if s.is_guard or peer or not bulk or body_info(s)[1]:
-            if loop.var in s.control.vars(): return True
-          if depends(s.body): return True
-        elif isinstance(s, Copy) and s.route is not None:
-          if isinstance(s.route, Send) and loop.var in (s.route.to.vars() | s.route.frm.vars()): return True
-      return False
+    def depends(s):
+      if isinstance(s,Scope):
+        # An inner loop can initialize a different prefix on each iteration.
+        return loop.var in s.control.vars() and (s.is_guard or peer or not bulk or body_info(s)[1])
+      return isinstance(s,Copy) and isinstance(s.route,Send) and loop.var in s.route.to.vars() | s.route.frm.vars()
     ops = iter_stmts(loop.body)
     writes = [v for op in ops for v in op.write_views if ordered(v)]
     views = writes + [v for op in ops for v in op.read_views if ordered(v)]
     expand = any(v.buf.output or (v.buf.l1 and loop.var in v.offset.vars()) for v in writes)
     peer = any(isinstance(x, (Barrier, Copy)) and x.route is not None for x in ops)
-    expand |= any(loop.var in cond.vars() for v in views for cond in v.checks) or depends(loop.body)
+    expand |= any(loop.var in cond.vars() for v in views for cond in v.checks) or any(depends(s) for s,_ in walk_nodes(loop.body))
     peel = any(isinstance(x, Pack) and isinstance(x.l1_acc, Sym) and loop.var in x.l1_acc.vars() for x in ops)
     return bool(views) or peer, expand, peer, peel
 
@@ -309,9 +291,6 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
       if v.kind == "loop" and v not in local: check(False, f"loop index {v} escaped its block")
       static &= isinstance(local.get(v), int)
     return Const(x.eval(local)) if static else x.substitute(local)
-
-  @cache
-  def size(b): return b.slot_bytes
 
   def access(v, c, write=False, owner=None, definite=True):
     if not ordered(v): return
@@ -330,7 +309,7 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
       check(write and definite, "output requires unconditional write coverage")
       owner = -1
     spans = initialized[b, owner]
-    if not b.output and spans == [(0,size(b))]: return
+    if not b.output and spans == [(0,b.slot_bytes)]: return
     offset = value(v.offset, c)
     lo0, hi0 = (i * v.dtype.itemsize for i in offset.bounds)
     if write:
@@ -498,3 +477,125 @@ def verify_memory(kernel, nodes, local=(), *, arrivals=None):
       check(all(not initialized[b,like[c]] or mask >> c & 1 for c in cores), "partially initialized L1 output")
       masks[b] = mask
   return masks
+
+# **** Prove identities in inactive lanes before folding ****
+
+def _extent(v):
+  if p := v.buf.pad: return p.rows,p.cols
+  if v.dtype in dtypes.bfps: return 16,16
+  return (v.shape[0] if v.layout is ROW_MAJOR and len(v.shape) == 4 else v.shape[-2]), 16
+
+def _evaluate(expr, get, lane):
+  """Conservative transfer on known pad constants. None denotes an unknown value."""
+  def f(x): return _evaluate(x,get,lane)
+  match expr:
+    case LConst(x): return x
+    case LRef(View() as v): return get(v)
+    case LSf("lane"): return lane
+    case LWhere(c,t,e):
+      choice = f(c)
+      if choice is not None: return f(t if choice else e)
+    case LCast(x,_,False): return 0 if f(x) == 0 else None
+    case LUnary(op,x):
+      a = f(x)
+      if op == "neg" and a is not None: return -a
+      if op in ("exp","exp2") and a == 0: return 1.
+      if op in ("trunc","stoch_round") and a == 0: return 0.
+    case LBinary(op,x,y):
+      a,b = f(x),f(y)
+      if a is None or b is None: return None
+      if op == "lt": return a < b
+      if op == "eq": return a == b
+      if op == "ne": return a != b
+      if op == "max": return max(a,b)
+      if op == "min": return min(a,b)
+      if op == "add" and (a == 0 or b == 0): return a+b
+      if op == "sub" and (a == 0 or b == 0): return a-b
+      if op == "mul" and (a == 0 or b == 0): return a*b
+  return None
+
+def resolve_padding(nodes, outputs):
+  """Propagate pad values through banks. Delay an implicit pack fill until its first consumer."""
+  values, fills, banks = {}, {}, {}
+  def known(v, default=0.):
+    return fills.setdefault(v,default) if isinstance(v,Pack) else v
+  def need(v, identity):
+    if known(v,identity) != identity:
+      raise ValueError(f"unsafe padding for reduction, mask with fill={identity} before folding")
+  def read(v):
+    return values.get(v.buf, v.buf.pad.fill if v.buf.is_param and v.buf.pad else None)
+  def write(dst, v):
+    b = dst.buf
+    if not b.pad: return
+    if b.is_param and not b.output and b.pad.fill is not None and known(v) != b.pad.fill: raise ValueError("write changes the parameter's padding")
+    # A loop carry or a partial overwrite must satisfy the same invariant on
+    # every visit. A later explicit pack can restore an unknown pad value.
+    old = values.get(b,v)
+    values[b] = v if old == v else None
+  def same(dst, shape):
+    if _extent(dst) != shape: raise ValueError(f"expected logical tile {shape} for {dst.render()}")
+  def visit(s):
+    if isinstance(s,Fill): write(s.dst,s.value)
+    elif isinstance(s,ZeroDst): write(s.dst,0.)
+    elif isinstance(s,Pack):
+      if s.dst.buf.pad:
+        same(s.dst,(min(s.rows,s.src.shape[-2]),s.cols))
+        if s.l1_acc is not False: need(read(s.dst),0.)
+        write(s.dst, s if s.fill is None else s.fill)
+    elif isinstance(s,Copy):
+      if s.dst.buf.pad:
+        same(s.dst,_extent(s.src))
+        if not s.src.buf.pad: raise ValueError("copy to a padded face requires matching tile axes")
+        write(s.dst,read(s.src))
+    elif isinstance(s,Unpack):
+      shape, v = _extent(s.src), read(s.src)
+      if s.dst is None: banks[1<<s.unit] = (shape[::-1] if s.transpose else shape),v
+      elif s.dst.buf.pad or s.src.buf.pad:
+        same(s.dst,shape)
+        write(s.dst,v)
+    elif isinstance(s,Transpose):
+      shape,v = banks[SRCB]
+      banks[SRCB] = shape[::-1],v
+    elif isinstance(s,Mov):
+      shape,v = banks[s.src] if isinstance(s.src,int) else (_extent(s.src),read(s.src))
+      if isinstance(s.dst,int): banks[s.dst] = shape,v
+      elif s.dst.buf.pad:
+        same(s.dst,shape)
+        write(s.dst,v)
+    elif isinstance(s,(Elw,Mvmul)):
+      ((ar,ac),a), ((br,bc),b) = banks[SRCA], banks[SRCB]
+      if isinstance(s,Elw):
+        if s.dst.buf.pad:
+          same(s.dst,(ar,ac))
+          if s.bcast or (br,bc) != (ar,ac): raise ValueError("padded elw requires matching tiles")
+          write(s.dst,0. if known(a) == known(b) == 0 and (not s.acc or read(s.dst) == 0) else None)
+      elif s.pool:
+        if ar < 16: need(a,-inf)
+        if ac < 16 or s.dst.buf.pad: same(s.dst,(1,ac))
+        write(s.dst,None)
+      else:
+        if ar != bc: raise ValueError("GEMM logical K extents differ")
+        if ar < 16: need(a,0.); need(b,0.)
+        same(s.dst,(br,ac))
+        write(s.dst,0. if (ac == 16 or known(a) == 0) and (br == s.dst.shape[-2] or known(b) == 0) and read(s.dst) == 0 else None)
+    elif isinstance(s,SfpMacro): write(s.dst,None)
+    elif isinstance(s,Sfpu):
+      if s.reduce:
+        x, = s.read_views
+        if x.buf.pad and any(i in s.axis and m < n for i,m,n in zip((x.ndim-2,x.ndim-1),_extent(x),x.shape[-2:])):
+          need(read(x), 0. if s.reduce == "add" else -inf)
+        write(s.dst,None)
+      elif p := s.dst.buf.pad:
+        for x in s.read_views:
+          if x.buf.pad: same(x,(p.rows,p.cols))
+        def get(v): return known(read(v))
+        lanes = (r*16+c for r in range(s.dst.shape[-2]) for c in range(16) if r >= p.rows or c >= p.cols)
+        vals = {_evaluate(s.expr,get,i) for i in lanes}
+        write(s.dst,vals.pop() if len(vals) == 1 else None)
+  ops = iter_stmts(nodes)
+  while True:
+    before = values.copy()
+    for s in ops: visit(s)
+    if values == before: break
+  def finish(s): yield replace(s, fill=known(s)) if isinstance(s, Pack) and s.fill is None else s
+  return rewrite(nodes,finish), {b:replace(b.pad,fill=known(values.get(b))) for b in outputs if b.pad}

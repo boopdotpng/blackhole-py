@@ -7,7 +7,7 @@ In order:
   emit_to_rv32: encodes inline Tensix words (with RV32 NOP padding around REPLAY records per PushTensixInstruction.md),
                 dynamic word pushes, and RV32 control flow into an RV32Builder."""
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, cast
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set
@@ -29,13 +29,11 @@ class TxWord:
   dst_mask: int = -1   # bitmask of physical Dst rows touched (-1 = conservative all slots)
 
 @dataclass(slots=True)
-class TxConfig:
-  sets: tuple[Set, ...]
+class TxConfig: sets: tuple[Set, ...]
 
 @dataclass(slots=True)
 class TxConfigDyn:
-  field: Field
-  val: Sym
+  field: Field; val: Sym
 
 @dataclass(slots=True)
 class TxSfpuSetup:
@@ -54,37 +52,29 @@ class TxSettle:
 
 @dataclass(slots=True)
 class TxRecord:
-  at: int
-  words: tuple[int, ...]
+  at: int; words: tuple[int, ...]
 
 @dataclass(slots=True)
-class TxDrain:
-  reg: int = 4
+class TxDrain: reg: int = 4
 
 @dataclass(slots=True)
-class TxMopLoad:
-  words: tuple[int, ...]
+class TxMopLoad: words: tuple[int, ...]
 
 @dataclass(slots=True)
 class TxWaitCtr:
-  addr: int
-  target: Sym
+  addr: int; target: Sym
 
 @dataclass(slots=True)
 class TxStoreCtr:
-  addr: int
-  val: Sym
+  addr: int; val: Sym
 
 @dataclass(slots=True)
 class TxLoop:
-  var: Var
-  n: int|Sym
-  body: list[TxItem] = field(default_factory=list)
+  var: Var; n: int|Sym; body: list[TxItem] = field(default_factory=list)
 
 @dataclass(slots=True)
 class TxWhen:
-  cond: Sym
-  body: list[TxItem] = field(default_factory=list)
+  cond: Sym; body: list[TxItem] = field(default_factory=list)
 
 TxItem = (TxWord | TxConfig | TxConfigDyn | TxSfpuSetup | TxSfpuDrain | TxSettle | TxRecord | TxDrain | TxMopLoad |
           TxWaitCtr | TxStoreCtr | TxLoop | TxWhen)
@@ -117,18 +107,8 @@ def _may_skip(x:TxLoop|TxWhen) -> bool:
 
 def _iter_items(b:list[TxItem]) -> Iterable[TxItem]:
   for x in b:
-    if isinstance(x, (TxLoop, TxWhen)): yield from _iter_items(x.body)
-    else: yield x
-
-def _inner_vars(b:list[TxItem]) -> set[Var]:
-  out: set[Var] = set()
-  for x in b:
-    if isinstance(x, TxLoop):
-      out.add(x.var)
-      out |= _inner_vars(x.body)
-    elif isinstance(x, TxWhen):
-      out |= _inner_vars(x.body)
-  return out
+    yield x
+    if isinstance(x,(TxLoop,TxWhen)): yield from _iter_items(x.body)
 
 def _wants(b:list[TxItem]) -> list[dict[Field, Sym|int]]:
   return [w for x in _iter_items(b) if (w := _config_want(x))]
@@ -155,8 +135,7 @@ def _sfpu_body_clobbers(b:list[TxItem]) -> tuple[int, bool]:
 def _map_tx(b:list[TxItem], fn) -> list[TxItem]:
   out: list[TxItem] = []
   for x in b:
-    if isinstance(x, TxLoop): out.append(TxLoop(x.var, x.n, _map_tx(x.body, fn)))
-    elif isinstance(x, TxWhen): out.append(TxWhen(x.cond, _map_tx(x.body, fn)))
+    if isinstance(x,(TxLoop,TxWhen)): out.append(replace(x,body=_map_tx(x.body,fn)))
     else: out.extend(fn(x))
   return out
 
@@ -167,12 +146,11 @@ def hoist(b:list[TxItem]) -> list[TxItem]:
   for x in b:
     if isinstance(x, (TxLoop, TxWhen)):
       body = hoist(x.body)
-      inside = _inner_vars(body)
-      if isinstance(x, TxLoop): inside.add(x.var)
-      vals: dict[Field, dict[Any, Sym|int]] = {}
+      inside = {l.var for l in _iter_items([x]) if isinstance(l,TxLoop)}
+      vals = {}
       for d in _wants(body):
-        for f, v in d.items(): vals.setdefault(f, {})[v] = v
-      up = {f: v for f, vs in vals.items() if len(vs) == 1 for v in vs.values()
+        for f, v in d.items(): vals.setdefault(f, set()).add(v)
+      up = {f: v for f, vs in vals.items() if len(vs) == 1 for v in vs
             if not (isinstance(v, Sym) and (v.vars() & inside or _loads_mem(v)))}
       if up:
         out.extend(tx_configs(up))
@@ -186,7 +164,7 @@ def hoist(b:list[TxItem]) -> list[TxItem]:
           if not cfg_w and not any((wmask >> r) & 1 for r in su.keeps):
             out.append(su)
             body = _map_tx(body, lambda z: [] if isinstance(z, TxSfpuSetup) and tuple(map(int, z.words)) == key else [z])
-      out.append(TxLoop(x.var, x.n, body) if isinstance(x, TxLoop) else TxWhen(x.cond, body))
+      out.append(replace(x,body=body))
     else:
       out.append(x)
   return out
@@ -259,19 +237,26 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
     if static: out.extend(tx(*st.cfg.diff(static)))
 
   def flush_drain():
-    if st.sfpu_drain > 0:
-      for _ in range(st.sfpu_drain):
-        out.append(TxWord(tt.SFPNOP()))
-        st.sfpu = tt.SFPNOP()
+    if st.sfpu_drain:
+      st.sfpu = tt.SFPNOP()
+      out.extend(tx(*([st.sfpu]*st.sfpu_drain)))
       st.sfpu_drain = 0
 
-  def ran(w:tt.Tensix, dst_mask:int=-1):
-    if w.op is O.STALLWAIT:
-      wait_m = int(cast(tt.StallWait, w).wait)
-      st.busy &= ~wait_m
-      for u in (int(W.MATH), int(W.SFPU), int(W.PACK0)):
-        if wait_m & u: st.busy_tiles[u] = 0
-      if wait_m & int(W.SFPU): st.sfpu_drain = 0  # hardware STALLWAIT(wait=SFPU) drains SFPLOADMACRO!
+  def clear(units):
+    st.busy &= ~units
+    for u in st.busy_tiles:
+      if units & u: st.busy_tiles[u] = 0
+    if units & W.SFPU: st.sfpu_drain = 0
+
+  def issue(item:TxWord):
+    w, dst_mask = item.word, item.dst_mask
+    units, cls = stall_for(w, st.busy, st.busy_tiles, dst_mask)
+    if units:
+      out.extend(tx(tt.STALLWAIT(stall=cls, wait=units)))
+      clear(units)
+    if w.is_sfpu and st.sfpu is not None and tt.needs_sfp_nop(st.sfpu,w): out.extend(tx(tt.SFPNOP(),dst_mask=dst_mask))
+    out.append(item)
+    if w.op is O.STALLWAIT: clear(int(w.wait))
     u = int(w.unit) & UNITS
     st.busy |= u
     if u in st.busy_tiles: st.busy_tiles[u] |= dst_mask
@@ -283,16 +268,6 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
       if w.op is O.SFPNOP and st.sfpu_drain > 0: st.sfpu_drain -= 1
     elif st.sfpu_drain > 0 and not (int(w.unit) & _MSP):
       st.sfpu_drain -= 1
-
-  def before(ws:Iterable[tt.Tensix], dst_mask:int=-1):
-    for w in ws:
-      units, cls = stall_for(w, st.busy, st.busy_tiles, dst_mask)
-      if units:
-        out.extend(tx(tt.STALLWAIT(stall=cls, wait=units)))
-        st.busy &= ~units
-        for u in (int(W.MATH), int(W.SFPU), int(W.PACK0)):
-          if units & u: st.busy_tiles[u] = 0
-        if units & int(W.SFPU): st.sfpu_drain = 0
 
   for x in b:
     if isinstance(x, (TxLoop, TxWhen)):
@@ -322,7 +297,7 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
           if st.sfpu and (st.sfpu.sfpu_post_nop or st.sfpu.lreg_late_writes): body.extend(tx(tt.SFPNOP()))
           st.sfpu = entry.sfpu
       st.held = {f:v for f,v in st.held.items() if not (entry and f in inner or loop and isinstance(v, Sym) and x.var in v.vars())}
-      out.append(TxLoop(x.var, x.n, body) if loop else TxWhen(x.cond, body))
+      out.append(replace(x,body=body))
       continue
     if isinstance(x, (TxConfig, TxConfigDyn)): write(_config_want(x))
     elif isinstance(x, TxSfpuDrain):
@@ -331,27 +306,16 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
       key = tuple(map(int, x.words))
       if key and st.sfpu_setup != key:
         flush_drain()
-        for w in x.words:
-          before([w], 0)
-          if w.is_sfpu and st.sfpu is not None and tt.needs_sfp_nop(st.sfpu, w): out.extend(tx(tt.SFPNOP(), dst_mask=0))
-          ran(w, 0)
-          out.append(TxWord(w, dst_mask=0))
+        for w in x.words: issue(TxWord(w,dst_mask=0))
         st.sfpu_setup, st.sfpu_keeps = key, x.keeps
     elif isinstance(x, TxSettle):
-      if st.busy:
-        out.extend(tx(tt.STALLWAIT(stall=S.SYNC, wait=st.busy)))
-        if st.busy & int(W.SFPU): st.sfpu_drain = 0
-      out.append(TxDrain(4))
-      st.busy = 0
-      for u in st.busy_tiles: st.busy_tiles[u] = 0
+      if st.busy: out.extend(tx(tt.STALLWAIT(stall=S.SYNC, wait=st.busy)))
+      clear(st.busy)
+      out.append(TxDrain())
     elif isinstance(x, TxWord):
       if x.word.is_sfpu and x.word.op is not O.SFPNOP: flush_drain()
-      before([x.word], x.dst_mask)
-      if x.word.is_sfpu and st.sfpu is not None and tt.needs_sfp_nop(st.sfpu, x.word): out.extend(tx(tt.SFPNOP()))
-      ran(x.word, x.dst_mask)
-      out.append(x)
-    else:
-      out.append(x)
+      issue(x)
+    else: out.append(x)
   return out
 
 # **** Pass 3: MOP & 32-slot REPLAY compression ****
@@ -408,13 +372,7 @@ def form_mops(b:list[TxItem], rep:Replay, risc:int, name:str|None=None, warnings
   loaded: tuple[int, ...]|None = None
   mopped = False
   def templates(items:list[TxItem]) -> set[tuple[int, ...]]:
-    out: set[tuple[int, ...]] = set()
-    for x in items:
-      if isinstance(x, TxLoop):
-        if id(x) in mops: out.add(mops[id(x)][0])
-        else: out |= templates(x.body)
-      elif isinstance(x, TxWhen): out |= templates(x.body)
-    return out
+    return {mops[id(x)][0] for x in _iter_items(items) if id(x) in mops}
   def is_mop(x:TxItem) -> bool: return isinstance(x, TxWord) and x.word.op is O.MOP
   def load(ts:set[tuple[int, ...]]) -> list[TxItem]:
     nonlocal loaded, mopped
@@ -433,13 +391,6 @@ def form_mops(b:list[TxItem], rep:Replay, risc:int, name:str|None=None, warnings
     pre = [TxDrain(8)] if mopped else []
     mopped = False
     return [*pre, TxRecord(at, ws)]
-  def has_inner_dyn(items:list[TxItem]) -> bool:
-    for x in items:
-      if isinstance(x, TxLoop):
-        if id(x) in mops and mops[id(x)][2] is not None: return True
-        if has_inner_dyn(x.body): return True
-      elif isinstance(x, TxWhen) and has_inner_dyn(x.body): return True
-    return False
   def form(items:list[TxItem]) -> list[TxItem]:
     nonlocal mopped, loaded
     out: list[TxItem] = []
@@ -460,19 +411,20 @@ def form_mops(b:list[TxItem], rep:Replay, risc:int, name:str|None=None, warnings
           mopped = True
         else:
           was = loaded
-          if isinstance(x, TxLoop) and (bool(ts) or any(is_mop(u) for u in _iter_items(x.body))):
+          fires = bool(ts) or any(is_mop(u) for u in _iter_items(x.body))
+          if isinstance(x, TxLoop) and fires:
             mopped = True  # back-edge of an outer loop enters body after a prior iteration's MOP
-          if has_dyn and isinstance(x, TxLoop) and has_inner_dyn(x.body):
+          if has_dyn and isinstance(x, TxLoop) and any(id(u) in mops and mops[id(u)][2] for u in _iter_items(x.body)):
             # Inside an outer loop that dynamically re-records REPLAY, clear live cache so each iter re-records safely
             live_rec.clear()
           was_live = dict(live_rec) if has_dyn else None
           nb = form(x.body)
-          out.append(TxLoop(x.var, x.n, nb) if isinstance(x, TxLoop) else TxWhen(x.cond, nb))
+          out.append(replace(x,body=nb))
           if _may_skip(x) and loaded != was: loaded = None
           if has_dyn and was_live is not None and live_rec != was_live:
             for k in list(live_rec):
               if was_live.get(k) != live_rec.get(k): del live_rec[k]
-          mopped |= bool(ts) or any(is_mop(u) for u in _iter_items(x.body))
+          mopped |= fires
       else:
         mopped |= is_mop(x)
         out.append(x)
@@ -502,11 +454,8 @@ def emit_to_rv32(items:list[TxItem], b:RV32Builder):
           flush()
           v = b.eval_sym(x.dyn)
           cw = _s32(int(x.word))
-          if _fits12(cw):
-            rd = b.vreg(); b.emit(RInst("ori", rd=rd, rs1=v, imm=cw))
-          else:
-            cr = b.li(cw)
-            rd = b.vreg(); b.emit(RInst("or", rd=rd, rs1=v, rs2=cr))
+          rd = b.vreg()
+          b.emit(RInst("ori",rd,v,imm=cw) if _fits12(cw) else RInst("or",rd,v,b.li(cw)))
           b.emit(RInst("push_word", rs1=rd))
       elif isinstance(x, TxDrain):
         flush()
@@ -517,10 +466,8 @@ def emit_to_rv32(items:list[TxItem], b:RV32Builder):
         b.emit(RInst("fence"))
       elif isinstance(x, TxMopLoad):
         flush()
-        base, regs = b.li(cfg.MOP_CFG), {}
-        for i, w in enumerate(x.words):
-          if w not in regs: regs[w] = b.li(_s32(w))
-          b.st(base, regs[w], 4*i)
+        base = b.li(cfg.MOP_CFG)
+        for i,w in enumerate(x.words): b.st(base, b.li(_s32(w)), 4*i)
         b.emit(RInst("fence"))
       elif isinstance(x, TxWaitCtr):
         flush()

@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from tinybh.dtype import DType, dtypes
 from tinybh.hw import cfg
 from tinybh.kernel.sym import Const, Index, Sym, Var, sym
-from tinybh.kernel.view import Buf, View
+from tinybh.kernel.view import Buf, ROW_MAJOR, View
 
 _FORMATS = dict(zip((*dtypes.sints[:3], *dtypes.uints[:3], dtypes.f16, dtypes.bf16, dtypes.f32),
                     ("char", "short", "int", "uchar", "ushort", "uint", "half", "bfloat16", "float")))
@@ -39,11 +39,11 @@ class LaneExpr:
     if isinstance(x, float): return LConst(x, dtypes.float32 if not dtypes.is_float(dt) else dt)
     raise TypeError(f"unsupported LaneExpr operand {type(x).__name__}")
 
-  def _bin(self, op:str, o, *, flip:bool=False, to:DType|None=None) -> LaneExpr:
+  def _bin(self, op:str, o, *, flip:bool=False) -> LaneExpr:
     a = self._as_lane()
     a, b = _common(a, self._wrap(o, a.dtype))
     if flip: a, b = b, a
-    return LBinary(op, a, b, to or a.dtype)
+    return LBinary(op, a, b, dtypes.bool if op in ("lt","eq","ne") else a.dtype)
 
   __hash__ = object.__hash__  # Lane DAGs are memoized by identity.
   def __bool__(self): raise TypeError("a lane expression has no Python truth value. Use where()")
@@ -67,26 +67,21 @@ class LaneExpr:
     return LUnary("stoch_round", self._as_lane(), dtype)
   def __neg__(self) -> LaneExpr: a = self._as_lane(); return LUnary("neg", a, a.dtype)
   def __invert__(self) -> LaneExpr: a = self._as_lane(); return LUnary("not", a, a.dtype)
-  def __add__(self, o) -> LaneExpr: return self._bin("add", o)
-  def __radd__(self, o) -> LaneExpr: return self._bin("add", o, flip=True)
-  def __sub__(self, o) -> LaneExpr: return self._bin("sub", o)
-  def __rsub__(self, o) -> LaneExpr: return self._bin("sub", o, flip=True)
-  def __mul__(self, o) -> LaneExpr: return self._bin("mul", o)
-  def __rmul__(self, o) -> LaneExpr: return self._bin("mul", o, flip=True)
-  def __and__(self, o) -> LaneExpr: return self._bin("and", o)
-  def __or__(self, o) -> LaneExpr: return self._bin("or", o)
-  def __xor__(self, o) -> LaneExpr: return self._bin("xor", o)
-  def __lshift__(self, o) -> LaneExpr: return self._bin("shl", o)
-  def __rshift__(self, o) -> LaneExpr: return self._bin("shr", o)
-  def __lt__(self, o) -> LaneExpr: return self._bin("lt", o, to=dtypes.bool)
-  def __gt__(self, o) -> LaneExpr: return self._bin("lt", o, flip=True, to=dtypes.bool)
-  def __le__(self, o) -> LaneExpr: return ~self._bin("lt", o, flip=True, to=dtypes.bool)
-  def __ge__(self, o) -> LaneExpr: return ~self._bin("lt", o, to=dtypes.bool)
-  def __eq__(self, o) -> LaneExpr: return self._bin("eq", o, to=dtypes.bool)
-  def __ne__(self, o) -> LaneExpr: return self._bin("ne", o, to=dtypes.bool)
-  def __rand__(self, o) -> LaneExpr: return self._bin("and", o, flip=True)
-  def __ror__(self, o) -> LaneExpr: return self._bin("or", o, flip=True)
-  def __rxor__(self, o) -> LaneExpr: return self._bin("xor", o, flip=True)
+  def _pair(op):
+    return (lambda self,x: self._bin(op,x)), (lambda self,x: self._bin(op,x,flip=True))
+  __add__, __radd__ = _pair("add")
+  __sub__, __rsub__ = _pair("sub")
+  __mul__, __rmul__ = _pair("mul")
+  __and__, __rand__ = _pair("and")
+  __or__, __ror__ = _pair("or")
+  __xor__, __rxor__ = _pair("xor")
+  __lt__, __gt__ = _pair("lt")
+  def __le__(self,x): return ~self.__gt__(x)
+  def __ge__(self,x): return ~self.__lt__(x)
+  def __eq__(self,x): return self._bin("eq",x)
+  def __ne__(self,x): return self._bin("ne",x)
+  def __lshift__(self,x): return self._bin("shl",x)
+  def __rshift__(self,x): return self._bin("shr",x)
   def cast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return a if a.dtype is dtype else LCast(a, dtype, False)
   def bitcast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return a if a.dtype is dtype else LCast(a, dtype, True)
   def trunc(self) -> LaneExpr: a = self._as_lane(); return LUnary("trunc", a, a.dtype)
@@ -159,15 +154,16 @@ def _unary(op:str):
   fn.__name__ = op
   return fn
 
-exp, exp_fast = _unary("exp"), _unary("exp_fast")
-exp2, exp2_fast = _unary("exp2"), _unary("exp2_fast")
+def _variants(name): return _unary(name), _unary(name+"_fast")
+exp, exp_fast = _variants("exp")
+exp2, exp2_fast = _variants("exp2")
 log2, sqrt = _unary("log2"), _unary("sqrt")
-rsqrt, rsqrt_fast = _unary("rsqrt"), _unary("rsqrt_fast")
-_recip, recip_fast = _unary("recip"), _unary("recip_fast")
-sigmoid, sigmoid_fast = _unary("sigmoid"), _unary("sigmoid_fast")
-tanh, tanh_fast = _unary("tanh"), _unary("tanh_fast")
-silu, silu_fast = _unary("silu"), _unary("silu_fast")
-gelu, gelu_fast = _unary("gelu"), _unary("gelu_fast")
+rsqrt, rsqrt_fast = _variants("rsqrt")
+_recip, recip_fast = _variants("recip")
+sigmoid, sigmoid_fast = _variants("sigmoid")
+tanh, tanh_fast = _variants("tanh")
+silu, silu_fast = _variants("silu")
+gelu, gelu_fast = _variants("gelu")
 
 def log(x): return log2(x) * 0.6931471805599453
 
@@ -201,20 +197,17 @@ def iter_lane(root:LaneExpr) -> list[LaneExpr]:
   return order
 
 def map_lane(root:LaneExpr, fn) -> LaneExpr:
-  memo: dict[LaneExpr, LaneExpr] = {}
+  @functools.cache
   def go(u:LaneExpr) -> LaneExpr:
-    if u not in memo:
-      old = u.children()
-      kids = tuple(go(c) for c in old)
-      rebuilt = u
-      if any(a is not b for a, b in zip(kids, old)):
-        if isinstance(u, LUnary): rebuilt = LUnary(u.op, kids[0], u.dtype)
-        elif isinstance(u, LBinary): rebuilt = LBinary(u.op, kids[0], kids[1], u.dtype)
-        elif isinstance(u, LWhere): rebuilt = LWhere(kids[0], kids[1], kids[2], u.dtype)
-        elif isinstance(u, LCast): rebuilt = LCast(kids[0], u.dtype, u.bitcast)
-        elif isinstance(u, LSf): rebuilt = LSf(u.op, kids, u.dtype)
-      memo[u] = fn(rebuilt, go)
-    return memo[u]
+    kids = tuple(map(go, u.children()))
+    if any(a is not b for a,b in zip(kids,u.children())):
+      match u:
+        case LUnary(op): u = LUnary(op,*kids,u.dtype)
+        case LBinary(op): u = LBinary(op,*kids,u.dtype)
+        case LWhere(): u = LWhere(*kids,u.dtype)
+        case LCast(): u = LCast(*kids,u.dtype,u.bitcast)
+        case LSf(op): u = LSf(op,kids,u.dtype)
+    return fn(u,go)
   return go(root)
 
 def lane_refs(root:LaneExpr) -> tuple[View|Sym, ...]:
@@ -232,8 +225,7 @@ def bind_lane(root:LaneExpr, base_args:tuple[View|Sym, ...]=(), *, transform=Non
 # **** Structured Choreography Control Flow & Statements ****
 
 @dataclass(frozen=True, slots=True)
-class Group:
-  n: Sym; me: Sym; lead: Sym; coord: Sym; rect: Sym; kind: str = "rect"; noc: int = 0
+class Group: n: Sym; me: Sym; lead: Sym; coord: Sym; rect: Sym; kind: str = "rect"; noc: int = 0
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Scope:
@@ -252,18 +244,15 @@ class Scope:
   def guard(cond: Sym, body: Iterable[Node] = ()) -> Scope:
     return Scope(tuple(body), cond=cond)
 
-  @property
-  def is_loop(self) -> bool: return self.var is not None
-  @property
-  def is_guard(self) -> bool: return self.var is None
-  @property
-  def trips(self) -> int: return self.n if isinstance(self.n, int) else max(0, int(self.n.vmax))
+  is_loop = property(lambda self: self.var is not None)
+  is_guard = property(lambda self: self.var is None)
+  trips = property(lambda self: self.n if isinstance(self.n, int) else max(0, int(self.n.vmax)))
   @property
   def may_skip(self) -> bool:
     if self.is_guard: return not (isinstance(self.cond, Const) and bool(self.cond.val))
     return (self.n if isinstance(self.n, int) else self.n.vmin) < 1
-  @property
-  def control(self) -> Sym: return sym(self.n) if self.is_loop else self.cond
+  control = property(lambda self: sym(self.n) if self.is_loop else self.cond)
+  def render(self): return f"for {self.var.name} in 0..{self.n}" if self.is_loop else f"on {self.cond.render()}"
   def with_body(self, body: Iterable[Node]) -> Scope: return replace(self, body=tuple(body))
 
 def scalar_views(expr:Sym):
@@ -274,47 +263,36 @@ def scalar_views(expr:Sym):
 
 class StmtBase:
   __slots__ = ()
-  @property
-  def risc(self): return effect(self).risc
-  @property
-  def read_views(self): return effect(self).reads
-  @property
-  def write_views(self): return effect(self).writes
-  @property
-  def reads(self): return tuple(dict.fromkeys(v.buf for v in self.read_views if not v.buf.dram))
-  @property
-  def writes(self): return tuple(v.buf for v in self.write_views if not v.buf.dram)
+  risc = property(lambda self: effect(self).risc)
+  read_views = property(lambda self: effect(self).reads)
+  write_views = property(lambda self: effect(self).writes)
+  reads = property(lambda self: tuple(dict.fromkeys(v.buf for v in self.read_views if not v.buf.dram)))
+  writes = property(lambda self: tuple(v.buf for v in self.write_views if not v.buf.dram))
 
 # -- NoC ops (BRISC / NCRISC) --
 
 @dataclass(frozen=True, slots=True)
 class Send:
-  to: Sym
-  frm: Sym
+  to: Sym; frm: Sym
 
 @dataclass(frozen=True, slots=True)
-class Gather:
-  to: Sym
+class Gather: to: Sym
 
 class Link(Enum):
   LINK = "link"
 
 LINK = Link.LINK
 @dataclass(frozen=True, slots=True)
-class Atomic:
-  op: str
+class Atomic: op: str
 
 @dataclass(frozen=True, slots=True, eq=False)
-class Barrier(StmtBase):
-  route: Group
+class Barrier(StmtBase): route: Group
 
 Route = Group | Send | Gather | Atomic | Link | None
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Copy(StmtBase):
-  dst: View
-  src: View
-  route: Route = None
+  dst: View; src: View; route: Route = None
 
   def __post_init__(self):
     d, s, r = self.dst, self.src, self.route
@@ -334,10 +312,8 @@ class Copy(StmtBase):
     if (isinstance(r, (Send, Gather, Link)) or isinstance(r, Group) and s.buf.l1) and not (s.is_contiguous() and d.is_contiguous()):
       raise ValueError("peer transfers require contiguous views")
 
-  @property
-  def dma(self) -> bool: return self.src.buf.dram or self.dst.buf.dram
-  @property
-  def local(self) -> View: return self.dst if self.src.buf.dram else self.src
+  dma = property(lambda self: self.src.buf.dram or self.dst.buf.dram)
+  local = property(lambda self: self.dst if self.src.buf.dram else self.src)
 
   def asynchronous(self, buf:Buf) -> bool:
     # Address operands are read synchronously, even on a queued transfer.
@@ -347,7 +323,6 @@ class Copy(StmtBase):
     return buf is self.dst.buf and (self.src.buf.dram and isinstance(self.route, Group) or isinstance(self.route, Send))
 
 def is_tileize(v:View) -> bool:
-  from tinybh.kernel.view import ROW_MAJOR
   return v.layout is ROW_MAJOR and len(v.shape) == 4 and v.shape[-2] == 1 and v.shape[0] > 1
 
 @dataclass(frozen=True, slots=True)
@@ -358,13 +333,11 @@ class Resolved:
   fidelity_incr: int = 0
   src_a_fmt: str = ""
   src_b_fmt: str = ""
-  dst_acc: str = ""
   na: int = 1
   nb: int = 1
   base: int = 0
   shape: tuple[int, ...] = ()
   dtype: DType|None = None
-  acc_dtype: str = ""
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Unpack(StmtBase):
@@ -372,50 +345,32 @@ class Unpack(StmtBase):
   src: View
   dst: View|None = None
   transpose: bool = False
-  @property
-  def tileize(self) -> bool: return is_tileize(self.src)
+  tileize = property(lambda self: is_tileize(self.src))
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Mov(StmtBase):
-  dst: View|int
-  src: View|int
-  release: int = NONE
-  bcast: int = 0
-  row: int = 0
+  dst: View|int; src: View|int; release: int = NONE; bcast: int = 0; row: int = 0
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Transpose(StmtBase): pass
 
 @dataclass(frozen=True, slots=True, eq=False)
-class Release(StmtBase):
-  release: int
+class Release(StmtBase): release: int
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Fill(StmtBase):
-  dst: View
-  value: int|float
-  thread: int = MATH
+  dst: View; value: int|float; thread: int = MATH
 
 @dataclass(frozen=True, slots=True, eq=False)
-class ZeroDst(StmtBase):
-  dst: View
+class ZeroDst(StmtBase): dst: View
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Mvmul(StmtBase):
-  dst: View
-  phases: int = 0
-  release: int = NONE
-  bcast: bool = False
-  pool: bool = False
+  dst: View; phases: int = 0; release: int = NONE; bcast: bool = False; pool: bool = False
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Elw(StmtBase):
-  op: str
-  dst: View
-  acc: bool = False
-  bcast: int = 0
-  phases: int = 0
-  release: int = NONE
+  op: str; dst: View; acc: bool = False; bcast: int = 0; phases: int = 0; release: int = NONE
 
 # -- SFPU on MATH or PACK --
 
@@ -447,8 +402,7 @@ class Pack(StmtBase):
   cols: int = 16
   fill: float|None = 0.0
   rows: int = 16
-  @property
-  def untileize(self) -> bool: return is_tileize(self.dst)
+  untileize = property(lambda self: is_tileize(self.dst))
 
 # Semantic choreography statements (11) plus lowered-only hardware ops (Release, ZeroDst).
 SemanticStmt = Copy | Barrier | Unpack | Mov | Transpose | Fill | Mvmul | Elw | Sfpu | SfpMacro | Pack
@@ -470,8 +424,7 @@ class Effect(NamedTuple):
 
   @property
   def riscs(self): return tuple(range(5)) if self.fence else (UNPACK, MATH) if self.fill else (self.risc,)
-  @property
-  def banks(self): return self.uses | self.gives, self.gives | self.release
+  banks = property(lambda self: (self.uses | self.gives, self.gives | self.release))
 
 @functools.lru_cache(maxsize=4096)
 def effect(s:Stmt) -> Effect:
@@ -540,14 +493,12 @@ def _bank_step(s:Stmt, live:int) -> int:
 
 def as_faces(v:View) -> View:
   """Expose the 16-column groups of a plain row-major matrix to the tileizer."""
-  from tinybh.kernel.view import ROW_MAJOR
   if v.layout is ROW_MAJOR and len(v.shape) == 2 and v.shape[1] % 16 == 0:
     return v.reshape(v.shape[0],v.shape[1]//16,1,16)
   return v
 
 def face_shape(v:View) -> tuple[int, ...]:
   """Logical compute shape of a physical L1 view."""
-  from tinybh.kernel.view import ROW_MAJOR
   v = as_faces(v)
   if len(v.shape) < 2 or v.shape[-1] != 16: raise ValueError(f"expected 16 columns in {v.render()}")
   if v.dtype in dtypes.bfps:
@@ -645,7 +596,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       if isinstance(s, Elw) and s.op != "mul" or isinstance(s, Mvmul) and s.pool: auto, inc = 1, 0
       if rewrite and not s.phases: s = replace(s, phases=auto)
       resolved[s] = Resolved(fidelity_incr=1 if s.phases and s.phases != auto else inc, base=base, na=na, nb=nb,
-                             src_a_fmt=fa.src_fmt.name, src_b_fmt=fb.src_fmt.name, dst_acc=s.dst.dtype.name)
+                             src_a_fmt=fa.src_fmt.name, src_b_fmt=fb.src_fmt.name)
     elif isinstance(s, Pack):
       if s.dst.buf.value_range: raise ValueError("cannot pack into a contracted index buffer")
       if s.src.dtype is dtypes.bf16 and s.dst.dtype is dtypes.f16:
@@ -655,8 +606,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
                       dtypes.bf16 if s.dst.dtype is dtypes.bf16 and s.src.dtype is dtypes.f32 and not acc else
                       s.dst.dtype if dtypes.is_int(s.dst.dtype) else s.src.dtype)
       inf = cfg.DTYPE_FMT[dtype_fmt_name(intermediate)].l1_fmt
-      resolved[s] = Resolved(in_fmt=inf.name, out_fmt=cfg.DTYPE_FMT[dtype_fmt_name(s.dst.dtype)].l1_fmt.name,
-                             acc_dtype=s.dst.dtype.name if acc else "")
+      resolved[s] = Resolved(in_fmt=inf.name, out_fmt=cfg.DTYPE_FMT[dtype_fmt_name(s.dst.dtype)].l1_fmt.name)
     return s
   def walk(body):
     out = []
@@ -670,12 +620,12 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       e = effect(s)
       _bank_step(s, sum(bank))
       inst = check_stmt(s)
-      if rewrite:
+      if rewrite and not isinstance(inst, Release):
         if (isinstance(inst, Mov) and inst.bcast and inst.src == SRCB and inst.release == SRCB and out
             and isinstance(out[-1], Mov) and out[-1].dst == SRCB):
           # Preserve both FP32 halves for a Dst -> B -> Dst broadcast.
           inst = replace(inst, src=out.pop().src, release=NONE)
-        out.append(inst)
+        out.append(replace(inst, release=NONE) if isinstance(inst,(Mov,Mvmul,Elw)) and inst.release else inst)
       for b in (SRCA, SRCB):
         if e.release & b: del bank[b]
     return tuple(out)
@@ -683,24 +633,14 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
   if bank: raise ValueError(f"{name}: unreleased source banks")
   return out, resolved
 
-def _strip_releases(nodes:tuple[Node, ...]) -> tuple[Node, ...]:
-  out = []
-  for s in nodes:
-    if isinstance(s, Scope): out.append(s.with_body(_strip_releases(s.body)))
-    elif isinstance(s, Release): continue
-    elif isinstance(s, (Mov, Mvmul, Elw)) and s.release: out.append(replace(s, release=NONE))
-    else: out.append(s)
-  return tuple(out)
-
 def resolve_choreography(name:str, nodes:Iterable[Node]) -> tuple[Node, ...]:
-  """Validate bank ownership and fill default phases, returning pure semantic Choreography."""
-  checked, _ = _walk_banks(name, infer_releases(nodes), rewrite=True)
-  return _strip_releases(checked)
+  """Validate ownership using inferred releases, retaining only semantic operations."""
+  return _walk_banks(name, infer_releases(nodes), rewrite=True)[0]
 
 def resolve_lowering(name:str, nodes:Iterable[Node]) -> dict[Stmt, Resolved]:
   return _walk_banks(name, nodes, rewrite=False)[1]
 
-# **** Compact, LLM-readable Tile UIR renderer ****
+# **** Choreography renderer ****
 
 _REL_NAMES = {NONE: "none", SRCA: "a", SRCB: "b", BOTH: "ab"}
 
@@ -732,12 +672,12 @@ def _fmt_stmt(s:Stmt, resolved:dict[Stmt, Resolved]|None=None) -> str:
     case ZeroDst(dst): return f"zeroacc({dst.render()})"
     case Mvmul(dst, ph, rel):
       rl = f", rel={_REL_NAMES[rel]}" if rel else ""
-      pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{r.dst_acc} phases={ph}]" if r and r.src_a_fmt else (f" phases={ph}" if ph else "")
+      pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{dst.dtype.name} phases={ph}]" if r and r.src_a_fmt else (f" phases={ph}" if ph else "")
       return f"{'gmpool' if s.pool else 'mm'}({dst.render()}{rl}){pr}"
     case Elw(op, dst, acc, bc, ph, rel):
       rl = f", rel={_REL_NAMES[rel]}" if rel else ""
       fl = (" acc" if acc else "") + (f" bcast={bc}" if bc else "")
-      pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{r.dst_acc} phases={ph}]" if r and r.src_a_fmt else ""
+      pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{dst.dtype.name} phases={ph}]" if r and r.src_a_fmt else ""
       return f"fpu.{op}({dst.render()}{rl}){fl}{pr}"
     case Sfpu(dst, expr, args, th, reduce=op, axis=ax):
       body = f"{expr.render()} | {', '.join(a.render() for a in args)}" if args else expr.render()
@@ -753,31 +693,38 @@ def _fmt_stmt(s:Stmt, resolved:dict[Stmt, Resolved]|None=None) -> str:
       return f"pack({src.render()}, {dst.render()}){fl}{pr}"
   return repr(s)
 
-def render_kernel(k:Kernel) -> str:
+def render_kernel(k:Kernel, body=None, resolved=None) -> str:
   def storage(b):
     layout = "" if b.dst else " " + b.layout.name
     limits = "" if b.value_range is None else f" value_range={b.value_range}"
     logical = f" logical={b.pad.logical(b.shape,b.layout)} fill={b.pad.fill}" if b.pad else ""
     return f"{b.dtype.name}[{'x'.join(map(str,b.shape))}]{layout}{limits}{logical}"
-  p_str = ", ".join(f"{p.name or f'p{p.slot}'}:{storage(p)}" if isinstance(p, Buf) else f"p{p.slot}:{p.name}" for p in k.params)
+  p_str = ", ".join(f"{p.tag}:{storage(p)}" if isinstance(p, Buf) else f"p{p.slot}:{p.name}" for p in k.params)
   lines = [f"kernel {k.name}({p_str}) cores={k.cores}:"]
   for b in k.bufs:
     if not b.is_param:
       dep = f" stages={b.depth}" if b.depth is not None else " stages=auto"
       at_s = "" if b.at is None else f" at={b.at:#x}" if b.l1 else f" at={b.at}"
-      lines.append(f"  {'l1' if b.l1 else 'dst'} {b.name or f'b{b.id}'}: {storage(b)}{dep}{at_s}")
-  def emit(block:tuple[Node,...], ind:int):
-    pad = "  " * ind
-    for n in block:
-      if isinstance(n, Scope):
-        head = f"for {n.var.name} in 0..{n.n}:" if n.is_loop else f"on {n.cond.render()}:"
-        lines.append(f"{pad}{head}")
-        emit(n.body, ind + 1)
-      else: lines.append(f"{pad}{_fmt_stmt(n)}")
-  emit(k.body, 1)
+      lines.append(f"  {'l1' if b.l1 else 'dst'} {b.tag}: {storage(b)}{dep}{at_s}")
+  for n,path in walk_nodes(k.body if body is None else body):
+    lines.append("  "*(len(path)+1) + (n.render()+":" if isinstance(n,Scope) else _fmt_stmt(n,resolved)))
   return "\n".join(lines)
 
+def walk_nodes(nodes:Iterable[Node], path:tuple[Scope,...]=()):
+  """Preorder, preserving the exact enclosing guards and loops."""
+  for n in nodes:
+    yield n, path
+    if isinstance(n,Scope): yield from walk_nodes(n.body, (*path,n))
+
+def rewrite(nodes, fn):
+  """Replace each statement by zero or more statements, pruning empty scopes."""
+  def visit(body):
+    for n in body:
+      if not isinstance(n,Scope): yield from fn(n)
+      elif inner := tuple(visit(n.body)): yield n.with_body(inner)
+  return tuple(visit(nodes))
+
 def iter_stmts(nodes:Iterable[Node]) -> list[Stmt]:
-  return [s for op in nodes for s in (iter_stmts(op.body) if isinstance(op, Scope) else (op,))]
+  return [s for s,_ in walk_nodes(nodes) if not isinstance(s,Scope)]
 
 def node_stmts(x:Node) -> list[Stmt]: return iter_stmts(x.body) if isinstance(x, Scope) else [x]

@@ -1,13 +1,14 @@
 """Inter-RISC sync edges, Dst write-port arbitration, and 5-RISC static deadlock verifier."""
 from __future__ import annotations
 from collections import defaultdict
+from functools import cache, reduce
 from heapq import heappop, heappush
 from itertools import product
 from dataclasses import dataclass, field, replace
 from typing import Any
 from tinybh.helpers import prod
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL
-from tinybh.kernel.ir import BRISC, Copy, Node, RISC_NAMES, SRCA, Scope, SfpMacro, Sfpu, Stmt, ZeroDst, effect, iter_stmts, node_stmts
+from tinybh.kernel.ir import BRISC, Copy, RISC_NAMES, Scope, SfpMacro, Sfpu, Stmt, ZeroDst, effect, iter_stmts, node_stmts, walk_nodes
 from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, interleaved,
                                  stmt_bufs, touched, write_ports)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, is_core_only
@@ -26,7 +27,8 @@ class SemTransport: slot: int
 class CounterTransport: addr: int; progress: tuple[int, int] | None = None
 
 @dataclass(frozen=True, slots=True)
-class BankTransport: bank: int
+class BankTransport:
+  bank: int; source: Stmt|None = None; target: Stmt|None = None
 
 Transport = SemTransport | CounterTransport | BankTransport
 
@@ -48,6 +50,12 @@ class Channel:
   consumer = property(lambda self: self.c)
   scope = property(lambda self: self.path)
   storage = property(lambda self: self.ring)
+
+  @property
+  def nodes(self):
+    if isinstance(self.transport,BankTransport): return self.transport.source, self.transport.target
+    body = self.path[-1].body
+    return body[self.at_p], body[self.at_c]
 
   @property
   def kind(self) -> str:
@@ -346,10 +354,8 @@ class _SemGroup:
   mask: int
   guard: Any
   peak: int
-  @property
-  def init(self): return sum(e.lag for e in self.edges)
-  @property
-  def traffic(self): return len(self.edges)*prod(l.trips for l in self.edges[0].path)
+  init = property(lambda self: sum(e.lag for e in self.edges))
+  traffic = property(lambda self: len(self.edges)*prod(l.trips for l in self.edges[0].path))
 
 def _sem_group(edges, cores, limits):
   guard = Const(True)
@@ -406,22 +412,22 @@ def allocate_channels(root:Scope, es:list[Channel], cores:int, at:int) -> tuple[
   sem, sem_init = color_semaphores(root, es, cores)
   demoted = sum(e.sem and e not in sem for e in es)
   es = [replace(e, sem=False) if e.sem and e not in sem else e for e in es]
-  prog_groups: dict[tuple, list[Channel]] = {}
+  groups = defaultdict(list)
   for e in es:
     if not e.sem and e.p < BRISC and not e.lag and e.path[-1].is_loop and (len(e.path) == 1 or e.c < BRISC):
-      prog_groups.setdefault((e.p, e.path), []).append(e)
-  progress: dict[Channel, tuple[int, int]] = {}
-  for grp in prog_groups.values():
-    ranks = {at_p: r + 1 for r, at_p in enumerate(sorted({e.at_p for e in grp}))}
-    for e in grp: progress[e] = (len(ranks), ranks[e.at_p])
+      groups[e.p,e.path].append(e)
+  progress = {}
+  for edges in groups.values():
+    ranks = {pos:i for i,pos in enumerate(sorted({e.at_p for e in edges}),1)}
+    progress.update((e,(len(ranks),ranks[e.at_p])) for e in edges)
   counters, bound = {}, []
   for e in es:
-    if e.sem:
-      bound.append(replace(e, transport=SemTransport(sem[e])))
+    if e.sem: via = SemTransport(sem[e])
     else:
-      key = (e.p, e.path) if e in progress else ((e.ring, e.p, e.at_p, e.path[-1]) if e.ring is not None else e)
-      if key not in counters: counters[key], at = at, at + 16
-      bound.append(replace(e, transport=CounterTransport(counters[key], progress.get(e))))
+      key = (e.p,e.path) if e in progress else (e.ring,e.p,e.at_p,e.path[-1]) if e.ring is not None else e
+      via = CounterTransport(counters.setdefault(key, at+16*len(counters)), progress.get(e))
+    bound.append(replace(e, transport=via))
+  at += 16*len(counters)
   return bound, sem_init, at, demoted
 
 def verify_sync(root:Scope, channels:list[Channel], sem_init:dict, name:str="", cores:int=1):
@@ -470,3 +476,134 @@ def verify_sync(root:Scope, channels:list[Channel], sem_init:dict, name:str="", 
     check(all(is_core_only(cond) for cond in inits.values()), "dynamic semaphore initializer")
     return {k:core_mask_upper(cond, cores) for k,cond in inits.items()}
   check(masks(sem_init) == masks(_initializers(slots)), "invalid initial semaphore credits")
+
+# **** Independent race check ****
+
+def verify_order(root:Scope, bufs:dict, channels:list[Channel], name:str=""):
+  """Prove that no two RISCs can race. Independent of how we chose its waits.
+
+  The schedule is executed abstractly, in program order. Each use of some storage becomes a token. For every RISC we keep
+  the tokens it cannot be sure have finished. A post carries its sender's view, and a wait removes what the matching post
+  had seen. Touching storage with an unseen conflicting token is a race, whatever the timing on the card.
+
+  Loops repeat until the state stops changing, which covers every trip count. Skippable blocks join both outcomes.
+  Together with verify_sync (every wait has an earlier post or a credit) this rules out stale data and deadlock on a core.
+  """
+  es = [ch for ch in channels if not isinstance(ch.transport, BankTransport)]
+  prog = iter_stmts(root.body)
+  items = [p for p in bufs.values() if any(p.buf in stmt_bufs(s) for s in prog)] + [PlacedBuf(b, (root,)) for b in updated_dram(prog)]
+  touches = {s:[p for p in items if p.buf in stmt_bufs(s) or p.buf.dram and isinstance(s, Copy) and p.buf in (s.src.buf, s.dst.buf)] for s in prog}
+  loops = {s:tuple(l for l in path if l.is_loop and l.trips > 1) if isinstance(s,Copy) and s.dma else ()
+           for s,path in walk_nodes(root.body) if not isinstance(s,Scope)}
+
+  # One token per (storage, ring age, statement, level). A ring slot comes back after `depth` steps, so ages run
+  # 0..depth. For a NoC transfer the level is the outermost enclosing loop that has moved on since, or the last level if
+  # none has. It tells which slices the transfer can still touch.
+  tokens, at, ring = [], {}, {}
+  for p in items:
+    start, ages = len(tokens), p.depth+1 if p.depth > 1 else 1
+    for age in range(ages):
+      for s in prog:
+        if p not in touches[s]: continue
+        at[p,s,age] = len(tokens)
+        tokens += [(p,s,age,level) for level in range(len(loops[s])+1)]
+    ring[p] = start, (len(tokens)-start) // ages
+  def bits(pred): return sum(1 << i for i,t in enumerate(tokens) if pred(*t[:2]))
+
+  # NoC transfers finish on their own time. Data sent by another core isn't covered by this core's queue.
+  def remote(p, s): return isinstance(s, Copy) and s.remote_write(p.buf)
+  # A post covers the sender's own transfers, since they retire in order.
+  own = [bits(lambda p,s: s.risc == r and not remote(p, s)) for r in range(5)]
+
+  # Which tokens must each use have seen?
+  ports = {s:sum(dst_ports(s, v, bufs) for v in s.write_views if v.buf.dst) | isinstance(s, (Sfpu, SfpMacro)) << 33 for s in prog}
+  overlap = cache(lambda p,o: o is p or not p.buf.dram and not o.buf.dram and p.overlaps(o))
+  @cache
+  def separate(u, s, p, l):
+    """Same buffer, but provably different bytes, within an iteration of `l` or between two."""
+    return l is None and u is s or _apart(u, s, l, p.buf if p.buf.dram else None)
+  def rivals(p, s):
+    for (o,u,age),i in at.items():
+      if u.risc == s.risc < BRISC: continue
+      width = len(loops[u])+1
+      if p.buf.dst and o.buf.dst and ports[s] & ports[u] and s.risc != u.risc: yield (1 << width)-1 << i
+      if not (exclusive(p.buf, s) or exclusive(o.buf, u)) or not overlap(p, o): continue
+      if age not in (0, o.depth) and (o is p or o.path == p.path and o.depth == p.depth): continue
+      sliced = o is p and isinstance(u, Copy) and u.dma and isinstance(s, Copy) and s.dma and (u.risc == s.risc or p.buf.dram)
+      for level,l in enumerate((*loops[u], None)):
+        # A loop around only one of the two varies its slices freely.
+        if not (sliced and separate(u, s, p, l if l in loops[s] else None)): yield 1 << i+level
+  must = {}
+  for s in prog:
+    for p in touches[s]:
+      must[p,s] = 0
+      for m in rivals(p, s): must[p,s] |= m
+
+  # The whole state is one integer: a field of tokens per RISC, then the views in flight on each edge, newest first.
+  W, field, n = len(tokens), {}, 5
+  for e in es:
+    field[e] = n
+    n += max(1, e.lag)
+  FULL, EVERY = (1 << W)-1, sum(1 << W*i for i in range(n))
+  def get(st, i): return st >> W*i & FULL
+  waits, posts = defaultdict(list), defaultdict(list)
+  for e in es:
+    waits[e.path[-1], e.at_c].append(e)
+    posts[e.path[-1], e.at_p].append(e)
+  # A mover waits for remote data itself before it posts a statement that received any.
+  landed = {(l,i):bits(lambda p,s: remote(p, s) and s in body) for l,i in posts for body in [set(iter_stmts([l.body[i]]))]}
+  new = {(p,s):(1 << at[p,s,0]+len(loops[s])) for s in prog for p in touches[s]}
+
+  @cache
+  def advance(l):
+    """Marks for transfers that `l` leaves behind: (clear, target, distance), one per nesting depth."""
+    groups = defaultdict(int)
+    for (p,s,age),i in at.items():
+      if l in loops[s]: groups[len(loops[s])-loops[s].index(l)] |= 1 << i+loops[s].index(l)
+    return [(~(sum(to << d for d in range(1, far+1))*EVERY), to*EVERY, far) for far,to in groups.items()]
+  turning = defaultdict(list)
+  for p in items:
+    if p.depth > 1: turning[p.path[-1]].append(p)
+
+  def visit(l, st):
+    for keep,to,far in advance(l):
+      st = st & keep | reduce(int.__or__, (st >> d & to for d in range(1, far+1)), 0)
+    for p in turning[l]:
+      # The next iteration moves on to another slot.
+      start, size = ring[p]
+      whole, first = ((1 << size*(p.depth+1))-1 << start)*EVERY, ((1 << size)-1 << start)*EVERY
+      old = st & whole
+      st = st & ~whole | old << size & whole | (old >> size*p.depth & first) << size
+    for i,x in enumerate(l.body):
+      for e in waits.get((l,i), ()): st &= ~((FULL & ~get(st, field[e]+max(0, e.lag-1))) << W*e.c)
+      if isinstance(x, Scope): st = block(x, st)
+      else:
+        for p in touches[x]:
+          if bad := get(st, x.risc) & must[p,x]:
+            o, u, *_ = tokens[bad.bit_length()-1]
+            raise CompileError(f"TT race ({name}): {RISC_NAMES[x.risc]} {type(x).__name__} uses {p.buf.label} "
+                               f"while {RISC_NAMES[u.risc]} {type(u).__name__} may still be using {o.buf.label}")
+        for p in touches[x]:
+          st |= new[p,x]*EVERY
+          if not isinstance(x, Copy) or not x.asynchronous(p.buf): st &= ~(new[p,x] << W*x.risc)
+      for e in posts.get((l,i), ()):
+        queue = (1 << W*max(1, e.lag))-1
+        view = get(st, e.p) & ~own[e.p] & ~landed[l,i]
+        st = st & ~(queue << W*field[e]) | ((st >> W*field[e] & queue) << W & queue | view) << W*field[e]
+    return st
+
+  def block(l:Scope, st):
+    total = l.trips
+    least = 0 if l.may_skip else 1 if l.is_guard or not isinstance(l.n, int) else l.n
+    done, seen = 0 if least else st, st
+    for n in range(1, total+1):
+      before = st
+      if n > 40: st |= seen  # iterations settle quickly. If not, widen until they must
+      seen = st
+      st = visit(l, st)
+      if n >= least or st == before: done |= st
+      if st == before: break
+    return done
+
+  # An initial credit is a post from before anything happened.
+  visit(root, 0)

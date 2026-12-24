@@ -1,14 +1,14 @@
 # blackhole-py (`tinybh`)
 
-Standalone Tenstorrent Blackhole kernel compiler, memory SSA kernel DSL (`@kernel`), 5-RISC firmware, Python command queues, and VIZ/PMC profiler. Zero `tinygrad` / `UOp` dependency, zero AST rewriting.
+Standalone Blackhole kernel compiler, five-RISC firmware, Python command queues and VIZ/PMC profiler. The Python DSL traces directly into a kernel without AST rewriting or a tinygrad dependency.
 
 ## Architecture
 
-The [kernel spec](SPEC.md) has ten effects and two control forms. Tensor slices determine L1 staging. The kernel chooses SrcA/B contents, Dst regions and read formats. The compiler versions each write and schedules the five RISCs.
+An `@kernel` traces one **choreography** of copies, compute, loops and guards. The compiler checks the views, places L1 and Dst storage, and derives channels for the handoffs. It projects the same scopes onto BRISC, unpack, math, pack and NCRISC. Each lane advances independently. The compiler checks the projected waits, posts and DMA descriptors against the choreography before emitting RV32 and Tensix instructions.
 
 ## Layout
 
-- `tinybh/kernel/` — Zero-UOp Blackhole compiler (`sym.py`, `view.py`, `ir.py`, `verify.py`, `padding.py`, `place.py`, `sync.py`, `lregs.py`, `tensix.py`, `asm.py`, `emit.py`, `dsl.py`)
+- `tinybh/kernel/` — tracing and IR (`dsl.py`, `sym.py`, `view.py`, `ir.py`), verification and scheduling (`verify.py`, `place.py`, `sync.py`, `streams.py`), code generation (`emit.py`, `noc.py`, `lregs.py`, `tensix.py`, `asm.py`)
 - `tinybh/hw/` — Blackhole Tensix ISA (`tensix.py`), config fields (`cfg.py`), program layout (`program.py`), disassembler (`disasm.py`), PMC (`pmc.py`), hang diagnostics (`debug.py`)
 - `tinybh/` — `card.py` (KMD/PCIe + multi-card `Cluster`), `queue.py` (`CommandGraph`/`CompiledGraph`), `tensor.py` (typed tiled `Tensor`), `dtype.py`, `viz.py`
 - `fw/` — Resident Blackhole RISC-V firmware (`CCACHE_DISABLE=1 make -C fw` -> `fw/build/*.bin`)
@@ -51,26 +51,37 @@ python3 -m examples.train_llama3 --check
 ### Two projections sharing SrcB
 
 ```python
-from tinybh import A, B, D, BF16, ArgSpec, copy, empty, kernel, loop, mm, output, pack, silu
+from tinybh import Tile, bf16, f32, full, kernel, load, loop, mm, output, silu, src_b
 
 @kernel(cores=1)
-def gate_up(x, w):
-  shape = (4, 16, 16)
-  g, u = empty(shape), empty(shape)
-  for i in loop(x.shape[0]):
-    b = B(copy(x[i]))
-    g = mm(g, A(copy(w[0, i], d=4)), b)
-    u = mm(u, A(copy(w[1, i], d=4)), b)
-  y = output(shape, BF16)
-  copy(pack(D(silu(g) * u), dtype=BF16), y)
+def gate_up(x:Tile[bf16,12,1], w:Tile[bf16,2,12,4]):
+  shape = Tile[f32,1,4]
+  g, u = full(shape,0.), full(shape,0.)
+  for i in loop(12):
+    b = src_b(load(x[i]))
+    g += mm(b, load(w[0,i], stages=4))
+    u += mm(b, load(w[1,i], stages=4))
+  y = output(Tile[bf16,1,4])
+  y[...] = silu(g) * u
   return y
 
-gate_up.compile(ArgSpec((12, 1, 16, 16), BF16), ArgSpec((2, 12, 4, 16, 16), BF16))
+gate_up.compile()
 ```
 
 The second `mm` is the last use of `b`, so the compiler releases SrcB there. Bind each updated accumulator to carry it into the next iteration. Use `loop` for hardware loops. Python `range` unrolls at trace time.
 
 Worker code lives in static 2×32 KiB ping-pong slots (`0x6000..0x16000`); scratch starts at `0x16000` and persistent L1 grows down from `0x180000`. Rebuild the firmware with `CCACHE_DISABLE=1 make -C fw` when changing `fw/src/abi.hpp`. Run `python3 fw/bench.py --only launch` to check launch latency on hardware.
+
+### Inspect a kernel
+
+```sh
+VIZ=1 python3 -m examples.inkling --check
+python3 -m tinybh.viz --html /tmp/tinybh.html
+python3 -m tinybh.viz moe_down --diff
+python3 -m tinybh.viz --svg /tmp/kernels
+```
+
+Open the HTML locally and pick a kernel variant. **Schedule** shows loop and guard scopes across the five lanes. Hover over an arrow for its channel. Dashed arrows return credits for a later visit, dotted arrows show SrcA/B validity, and `FW_STREAM` marks DMA loops executed by firmware. **Passes** shows each transformation and its diff. Use **Streams** to see the exact waits and posts or **Assembly** to inspect the corresponding worker instructions.
 
 ### Inspect a full training step offline
 

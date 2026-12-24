@@ -11,12 +11,11 @@ from tinybh.helpers import TT_GRID, VIZ
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import GRID_ROWS, Grid, L1_END
 from tinybh.kernel.emit import assemble_tile_kernel, compile_tile_kernel
-from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, Kernel, LConst, LRef, LaneExpr, MATH, Mov, Mvmul, PACK,
+from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, Kernel, LRef, LaneExpr, MATH, Mov, Mvmul, PACK,
                               Pack, SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Transpose, Unpack, as_faces, bind_lane,
                               face_shape, lane_refs, resolve_choreography)
 from tinybh.kernel.sym import Const, Index, Sym, Var, is_core_only, sym
-from tinybh.kernel.spec import Signature, Spec
-from tinybh.kernel.view import Buf, Pad, ROW_MAJOR, TILED, View
+from tinybh.kernel.view import Buf, Pad, ROW_MAJOR, Signature, Spec, TILED, View
 
 Broadcast = tt.Broadcast
 F32, BF16, F16, I32 = dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.i32
@@ -709,7 +708,7 @@ class KernelDef:
     body = resolve_choreography(name, tr.body)
     pads = {}
     if any(isinstance(b,Buf) and b.pad for b in (*params,*tr.bufs)):
-      from tinybh.kernel.padding import resolve_padding
+      from tinybh.kernel.verify import resolve_padding
       body, pads = resolve_padding(body, outputs)
     ir = Kernel(name, tuple(params + tr.outputs), n, body, tuple(tr.bufs), outputs)
     if local or pads: ir = _bind_outputs(ir,local,body,pads)

@@ -10,8 +10,7 @@ from tinybh.card import Card, Cluster, Mem
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
 from tinybh.kernel.dsl import full, grid, kernel, load, output, pack, reg, shard
-from tinybh.kernel.spec import Row, Spec, Tile
-from tinybh.kernel.view import Layout, ROW_MAJOR, TILED, check_range
+from tinybh.kernel.view import Layout, ROW_MAJOR, Row, Spec, TILED, Tile, check_range
 from tinybh.queue import CommandGraph, _capture
 
 _NP_TO_DT: dict[Any, DType] = {

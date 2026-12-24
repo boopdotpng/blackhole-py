@@ -33,6 +33,9 @@ class VizStage:
   name: str
   text: str
 
+  def diff(self, prev):
+    return "\n".join(difflib.unified_diff(prev.text.splitlines(),self.text.splitlines(),prev.name,self.name,lineterm="")) or "  (unchanged)"
+
 @dataclass(frozen=True)
 class VizKernel:
   pid: int
@@ -102,203 +105,148 @@ def record_graph(graph):
   _GRAPHS.append([describe(t) for t in graph._temps.values()])
 
 def render_swimlane_svg(prog) -> str:
-  """Render a self-contained 5-swimlane SVG (BRISC | UNPACK | MATH | PACK | NCRISC) with Channel arrows."""
+  """Align the streams by choreography order. Only arrows and barriers synchronize lanes."""
   from html import escape
-  from textwrap import shorten
-  from tinybh.kernel.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Scope, _fmt_stmt, effect
-  from tinybh.kernel.sync import BankTransport, CounterTransport, SemTransport
+  from tinybh.kernel.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Copy, Elw, Mvmul, Pack, Scope, Unpack, _fmt_stmt
+  from tinybh.kernel.streams import NAMES
+  from tinybh.kernel.sync import BankTransport, SemTransport
 
-  cols = (BRISC, UNPACK, MATH, PACK, NCRISC)
-  col_idx = {r: i for i, r in enumerate(cols)}
-  titles = ("BRISC", "TRISC0 UNPACK", "TRISC1 MATH", "TRISC2 PACK", "NCRISC")
-  colors = ("#0d7c66", "#2563eb", "#7c3aed", "#c2410c", "#be123c")
-  bg_tints = ("#ecfdf5", "#eff6ff", "#f5f3ff", "#fff7ed", "#fff1f2")
-
-  margin_x, col_w, col_gap = 28, 210, 86
-  width = margin_x * 2 + 5 * col_w + 4 * col_gap
-  cx = [margin_x + i * (col_w + col_gap) + col_w / 2 for i in range(5)]
-  left_x = [margin_x + i * (col_w + col_gap) for i in range(5)]
-  right_x = [x + col_w for x in left_x]
-
-  # Collect which scopes are fused into FW_STREAM on BRISC/NCRISC
-  fused_scopes = {sc for sc, _ in prog.dma_streams}
-
-  # Lay out lowered Choreography top-to-bottom across the 5 RISC lanes
-  y = 92
-  row_h, row_gap = 44, 12
-  stmt_box: dict[object, tuple[int, int, float, float]] = {}  # node -> (c0, c1, y_top, y_bot)
-  scope_boxes: list[tuple[Scope, int, int, float, float, int]] = []
-  stmt_items: list[tuple[object, int, int, float, float]] = []
-
-  def layout(nodes, depth=0):
+  roles = BRISC, UNPACK, MATH, PACK, NCRISC
+  colors = "#087766", "#215fae", "#6c3bba", "#b64c12", "#b22255"
+  # Leave an outside gutter for a DMA lane waiting on its own prior transfer.
+  width = 1640 if any(ch.p == ch.c for ch in prog.channels) else 1496
+  pitch, card = 308, 214
+  center = [width//2 + (i-2)*pitch for i in range(5)]
+  boxes, frames, ops = {}, [], []
+  y = 128
+  def layout(body, depth=0):
     nonlocal y
-    for n in nodes:
-      if isinstance(n, Scope):
-        riscs = prog.riscs.get(n, set())
-        if not riscs: continue
-        c0, c1 = min(col_idx[r] for r in riscs), max(col_idx[r] for r in riscs)
-        y0 = y
-        y += 28
-        layout(n.body, depth + 1)
-        y1 = y + 6
-        scope_boxes.append((n, c0, c1, y0, y1, depth))
-        stmt_box[n] = (c0, c1, y0, y1)
-        y = y1 + 12
+    for n in body:
+      lanes = [i for i,t in enumerate(roles) if t in prog.riscs[n]]
+      if not lanes: continue
+      top = y
+      if isinstance(n,Scope):
+        frames.append((n,depth))
+        y += 36
+        layout(n.body, depth+1)
+        y += 10
       else:
-        roles = effect(n).riscs
-        c0, c1 = min(col_idx[r] for r in roles), max(col_idx[r] for r in roles)
-        y0, y1 = y, y + row_h
-        stmt_box[n] = (c0, c1, y0, y1)
-        stmt_items.append((n, c0, c1, y0, y1))
-        y = y1 + row_gap
-
+        ops.append(n)
+        y += 48
+      boxes[n] = lanes[0], lanes[-1], top, y
+      y += 16
   layout(prog.lowered.body)
-  height = max(240, int(y + 52))
+  height = y+30
+  svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
+         '<style>text{font-family:DejaVu Sans Mono,monospace}.bold{font-family:DejaVu Sans,sans-serif;font-weight:700}</style>',
+         f'<rect width="{width}" height="{height}" fill="#f8fafc"/>']
+  def text(x,y,label,color="#35465e",size=12,anchor="start",bold=False):
+    svg.append(f'<text x="{x}" y="{y}" fill="{color}" font-size="{size}" text-anchor="{anchor}" '
+               f'class="{"bold" if bold else "mono"}">{escape(label)}</text>')
+  def rect(x,y,w,h,color,fill="white",extra=""):
+    svg.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" stroke="{color}" fill="{fill}" {extra}/>')
+  def clip(s,n): return s if len(s)<=n else s[:n-1]+"…"
+  def title(s): svg.append(f'<g><title>{escape(s)}</title>')
+  text(25,32,prog.name,"#13283f",21,bold=True)
+  text(25,54,f"{prog.cores} core{'s' if prog.cores!=1 else ''}   ·   {(prog.l1_end-DATA_BASE)/1024:.1f} KiB L1   ·   {prog.ctrl} B control   ·   {len(prog.channels)} channels")
+  text(width-25,32,"──▶ handoff     ···▶ bank valid     - -▶ credit (+lag)",anchor="end")
+  text(width-25,54,"Read down each lane independently. Loop boundaries do not synchronize workers.",anchor="end")
+  for i,t in enumerate(roles):
+    x, color = center[i], colors[i]
+    svg.append(f'<marker id="arr{i}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">'
+               f'<path d="M0 1 L10 5 L0 9 Z" fill="{color}"/></marker>')
+    svg.append(f'<path d="M{x} 98 V{height-34}" stroke="#bac7d6" stroke-dasharray="4 4"/>')
+    rect(x-card//2,72,card,30,color,color)
+    text(x,92,NAMES[t].upper(),"white",14,"middle",True)
+    if not prog.streams[t].body: text(x,119,"idle","#687b93",11,"middle")
 
-  l1_kib = (prog.l1_end - DATA_BASE) / 1024
-  n_sems = len({ch.transport.slot for ch in prog.channels if isinstance(ch.transport, SemTransport)})
-  n_ctrs = len({ch.transport.addr for ch in prog.channels if isinstance(ch.transport, CounterTransport)})
-  subtitle = f"cores={prog.cores}  ·  L1={l1_kib:.1f} KiB  ·  ctrl={prog.ctrl} B  ·  {n_sems} sem  ·  {n_ctrs} ctr  ·  {len(prog.channels)} channels"
+  for sc,depth in frames:
+    a,b,top,bot = boxes[sc]
+    pad = max(5,16-3*depth)
+    x,w = center[a]-card//2-pad, center[b]-center[a]+card+2*pad
+    color = "#677b92" if sc.is_loop else "#036890"
+    rect(x,top,w,bot-top,color,"#e8eef6" if sc.is_loop else "#dcf4fd",'fill-opacity=".45" stroke-dasharray="6 4"')
+    fw = [NAMES[t] for t in roles if (sc,t) in prog.dma_streams]
+    head = sc.render() + ("    FW_STREAM · "+", ".join(fw) if fw else "")
+    title(head)
+    text(x+12,top+21,clip(head,(w-24)//8),color,13)
+    svg.append('</g>')
 
-  svg = [
-    f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-    '<defs>',
-    '<style>',
-    '  text { font-family: "DejaVu Sans", "Inter", system-ui, sans-serif; }',
-    '  .mono { font-family: "DejaVu Sans Mono", ui-monospace, monospace; }',
-    '</style>',
-    *(f'<marker id="arr{i}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
-      f'<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="{colors[i]}"/></marker>' for i in range(5)),
-    '</defs>',
-    f'<rect width="{width}" height="{height}" fill="#f8fafc" rx="10"/>',
-    f'<text x="{margin_x}" y="28" font-size="16" font-weight="700" fill="#0f172a">{escape(prog.name)} — Five Streams &amp; Channels</text>',
-    f'<text x="{margin_x}" y="46" font-size="11" fill="#475569" class="mono">{escape(subtitle)}</text>',
-  ]
-
-  # Vertical swimlane rails + column headers
-  for i in range(5):
-    svg.append(f'<line x1="{cx[i]}" y1="84" x2="{cx[i]}" y2="{height - 34}" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="4,4"/>')
-    svg.append(f'<rect x="{left_x[i]}" y="58" width="{col_w}" height="24" rx="6" fill="{bg_tints[i]}" stroke="{colors[i]}" stroke-width="1.2"/>')
-    svg.append(f'<text x="{cx[i]}" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="{colors[i]}">{titles[i]}</text>')
-
-  # Scope frames (outermost first)
-  for sc, c0, c1, y0, y1, depth in reversed(scope_boxes):
-    pad = max(4, 12 - depth * 3)
-    sx, sw = left_x[c0] - pad, (right_x[c1] - left_x[c0]) + 2 * pad
-    head = f"for {sc.var.name} in 0..{sc.n}" if sc.is_loop else f"on {sc.cond.render()}"
-    if sc in fused_scopes: head += "  [FW_STREAM]"
-    stroke = "#64748b" if sc.is_loop else "#0284c7"
-    fill = "#f1f5f9" if sc.is_loop else "#f0f9ff"
-    svg.append(f'<rect x="{sx}" y="{y0}" width="{sw}" height="{y1 - y0}" rx="8" fill="{fill}" fill-opacity="0.55" stroke="{stroke}" stroke-width="1.2" stroke-dasharray="6,3"/>')
-    pill_w = max(92, len(head) * 6.8 + 16)
-    svg.append(f'<rect x="{sx + 8}" y="{y0 - 9}" width="{pill_w:.0f}" height="18" rx="9" fill="white" stroke="{stroke}" stroke-width="1"/>')
-    svg.append(f'<text x="{sx + 16}" y="{y0 + 3}" font-size="10" font-weight="600" fill="{stroke}" class="mono">{escape(head)}</text>')
-
-  # Statement cards
-  for n, c0, c1, y0, y1 in stmt_items:
-    bx, bw = left_x[c0] + 4, (right_x[c1] - left_x[c0]) - 8
-    col = colors[c0]
-    info = _fmt_stmt(n, prog.resolved)
-    title = type(n).__name__
-    detail = shorten(info, width=max(26, int(bw / 6.3)), placeholder="…")
-    places = [prog.bufs[b] for b in n.writes if not b.is_param and b in prog.bufs]
-    sub = ""
-    if places:
-      pb = places[0]
-      loc = f"L1 {pb.at:#x}" if pb.l1 else f"Dst {pb.at}"
-      sub = f"{pb.buf.dtype.name} {loc}" + (f" ×{pb.depth}" if pb.depth > 1 else "")
-    svg.append(f'<rect x="{bx}" y="{y0}" width="{bw}" height="{y1 - y0}" rx="7" fill="white" stroke="{col}" stroke-width="1.4"/>')
-    svg.append(f'<rect x="{bx}" y="{y0}" width="5" height="{y1 - y0}" rx="2" fill="{col}"/>')
-    svg.append(f'<text x="{bx + 12}" y="{y0 + 16}" font-size="10.5" font-weight="700" fill="{col}">{escape(title)}</text>')
-    if sub:
-      svg.append(f'<text x="{bx + bw - 8}" y="{y0 + 16}" text-anchor="end" font-size="9.5" fill="#64748b" class="mono">{escape(sub)}</text>')
-    svg.append(f'<text x="{bx + 12}" y="{y0 + 33}" font-size="9.5" fill="#1e293b" class="mono">{escape(detail)}</text>')
-
-  # Resolve concrete (producer_node, consumer_node) for every Channel
-  bank_pairs: dict[tuple[int, int, int, tuple], tuple[object, object]] = {}
-  for s, deps in prog.provenance.reads.items():
-    c_risc = effect(s).risc
-    for d in deps:
-      if isinstance(d.place, int) and d.producer is not None:
-        p_risc = effect(d.producer).risc
-        if p_risc != c_risc:
-          bank_pairs.setdefault((p_risc, c_risc, d.place, prog.path[s]), (d.producer, s))
-
-  grouped: dict[tuple, list[str]] = collections.defaultdict(list)
+  # A wait on a scope runs before entry. A post runs after its last iteration.
+  edges = collections.defaultdict(list)
   for ch in prog.channels:
-    if isinstance(ch.transport, (SemTransport, CounterTransport)):
-      sc = ch.scope[-1]
-      pn, cn = sc.body[ch.at_p], sc.body[ch.at_c]
-    elif isinstance(ch.storage, int):
-      pair = bank_pairs.get((ch.producer, ch.consumer, ch.storage, ch.scope))
-      if not pair: continue
-      pn, cn = pair
-    else: continue
-    if pn not in stmt_box or cn not in stmt_box: continue
-    match ch.transport:
-      case SemTransport(slot): lbl = f"sem{slot}"
-      case CounterTransport(addr): lbl = f"{addr:#x}"
-      case BankTransport(): lbl = ch.name
-      case _: lbl = ch.name
-    if ch.lag: lbl = f"{lbl} (lag {ch.lag})"
-    grouped[ch.producer, ch.consumer, pn, cn, ch.lag > 0, ch.kind == "bank"].append(lbl)
+    edges[roles.index(ch.p),roles.index(ch.c),*ch.nodes,ch.lag,ch.kind=="bank"].append(ch)
+  labels, occupied = [], []
+  for (a,b,src,dst,lag,bank),chs in edges.items():
+    def label(ch):
+      match ch.transport:
+        case SemTransport(slot): return f"sem{slot}"
+        case BankTransport(): return ch.name
+        case ctr: return f"{ctr.addr:#x}"
+    names = list(dict.fromkeys(map(label,chs)))
+    if lag: names = [f"{name} +{lag}" for name in names]
+    tip = "\n".join(ch.fmt() for ch in chs)
+    _,_,y0,y1 = boxes[src]
+    _,_,z0,z1 = boxes[dst]
+    yp = y1-9 if isinstance(src,Scope) else y0+(35 if lag else 14)
+    yc = z0+29 if isinstance(dst,Scope) else z0+(35 if bank and names==["SrcA"] else 14 if bank or lag else 35)
+    side = 1 if b>a or a==b==4 else -1
+    x1,x2 = center[a]+side*card//2, center[b]-side*card//2 if a!=b else center[b]+side*card//2
+    mid = (x1+x2)//2 + (13 if lag else -13) if a!=b else x1+side*64
+    dash = "2 4" if bank else "6 4" if lag else "none"
+    title(tip)
+    svg.append(f'<path id="edge{len(labels)}" d="M{x1} {yp} C{mid} {yp} {mid} {yc} {x2} {yc}" stroke="{colors[a]}" fill="none" '
+               f'stroke-width="2" stroke-dasharray="{dash}" marker-end="url(#arr{a})"/></g>')
+    # Labels stay in the gutter even for long-range dependencies.
+    lx = x1+side*(pitch-card)//2
+    ly = (yp+yc)//2 if bank or a==b else round(yp+(yc-yp)*(.31 if lag else .39))
+    if abs(b-a)>1: ly = yp
+    h = 14*len(names)+6
+    while any(ox==lx and abs(oy-ly)<(oh+h)//2+3 for ox,oy,oh in occupied): ly += 16
+    occupied.append((lx,ly,h))
+    labels.append((lx,ly,h,names,colors[a],tip))
 
-  # Draw Channel arrows (scope waits attach at scope entry, scope posts attach at scope exit)
-  slot_offset: dict[tuple[object, int], int] = collections.defaultdict(int)
-  placed_labels: list[tuple[float, float, float]] = []
-  for (p_r, c_r, pn, cn, is_back, is_bank), labels in grouped.items():
-    pc, cc = col_idx[p_r], col_idx[c_r]
-    _, _, py0, py1 = stmt_box[pn]
-    _, _, cy0, cy1 = stmt_box[cn]
-    k_p = slot_offset[pn, 1 if cc >= pc else -1]; slot_offset[pn, 1 if cc >= pc else -1] += 1
-    k_c = slot_offset[cn, -1 if cc >= pc else 1]; slot_offset[cn, -1 if cc >= pc else 1] += 1
-    if isinstance(pn, Scope): py = py1 - 12 - k_p * 10
-    else: py = (py0 + py1) / 2 + (-8 if is_back else 6) + (k_p * 7 if not is_back else -k_p * 7)
-    if isinstance(cn, Scope): cy = cy0 + 12 + k_c * 10
-    else: cy = (cy0 + cy1) / 2 + (8 if is_back else -6) + (k_c * 7 if not is_back else -k_c * 7)
-    if cc > pc:
-      x1, x2 = right_x[pc] - 4, left_x[cc] + 4
-    elif cc < pc:
-      x1, x2 = left_x[pc] + 4, right_x[cc] - 4
-    else:
-      x1 = x2 = right_x[pc] - 4
-    col = colors[pc]
-    dash = ' stroke-dasharray="2,3"' if is_bank else (' stroke-dasharray="5,3"' if is_back else '')
-    if cc == pc:
-      mx = x1 + 34
-      d_path = f"M {x1:.1f} {py:.1f} C {mx:.1f} {py:.1f}, {mx:.1f} {cy:.1f}, {x2:.1f} {cy:.1f}"
-      lx, ly = mx + 6, (py + cy) / 2
-    else:
-      mid_x = (x1 + x2) / 2 + (12 if is_back else -12)
-      d_path = f"M {x1:.1f} {py:.1f} C {mid_x:.1f} {py:.1f}, {mid_x:.1f} {cy:.1f}, {x2:.1f} {cy:.1f}"
-      lx = (x1 + x2) / 2
-      ly = py + (cy - py) * (0.28 if is_back else 0.72)
-    text = ", ".join(dict.fromkeys(labels))
-    tw = len(text) * 5.6 + 10
-    # Nudge vertically if another label pill sits nearby in the same gap
-    while any(abs(lx - ox) < (tw + ow) / 2 + 4 and abs(ly - oy) < 17 for ox, oy, ow in placed_labels):
-      ly += 18 if not is_back else -18
-    placed_labels.append((lx, ly, tw))
-    svg.append(f'<path d="{d_path}" fill="none" stroke="{col}" stroke-width="1.5"{dash} marker-end="url(#arr{pc})"/>')
-    svg.append(f'<rect x="{lx - tw/2:.1f}" y="{ly - 8:.1f}" width="{tw:.1f}" height="15" rx="4" fill="white" fill-opacity="0.94" stroke="{col}" stroke-width="0.75"/>')
-    svg.append(f'<text x="{lx:.1f}" y="{ly + 2.5:.1f}" text-anchor="middle" font-size="9" font-weight="600" fill="{col}" class="mono">{escape(text)}</text>')
-
-  # Footer legend
-  ly = height - 14
-  svg.append(f'<text x="{margin_x}" y="{ly}" font-size="10" fill="#64748b">Channels:  ─── forward handoff (counter / semaphore)    ··· hardware SrcA/B valid    - - - lagged credit / backpressure</text>')
-  svg.append('</svg>')
-  return "\n".join(svg)
+  for n in ops:
+    a,b,top,bot = boxes[n]
+    x,w,color = center[a]-card//2,center[b]-center[a]+card,colors[a]
+    info = _fmt_stmt(n,prog.resolved)
+    title(info)
+    rect(x,top,w,bot-top,color)
+    name = type(n).__name__
+    if isinstance(n,Copy) and n.dma: name = "Load" if n.src.buf.dram else "Store"
+    text(x+11,top+19,name,color,13,bold=True)
+    if p := next((prog.bufs[v] for v in n.writes if not v.is_param and v in prog.bufs),None):
+      place = f"L1 {p.at:#x}" if p.l1 else f"Dst {p.at}"
+      text(x+w-10,top+18,f"{p.buf.dtype.name} {place}"+(f" ×{p.depth}" if p.depth>1 else ""),"#516580",11,"end")
+    if isinstance(n,Copy):
+      detail = f"{n.src.buf.tag} → {n.dst.buf.tag}" + (f" · {type(n.route).__name__}" if n.route else "")
+    elif isinstance(n,Unpack):
+      dest = n.dst.buf.tag if n.dst is not None else ("SrcB" if n.unit else "SrcA")
+      detail = f"{n.src.buf.tag} → {dest}" + (" · transpose" if n.transpose else "")
+    elif isinstance(n,Pack): detail = f"{n.src.buf.tag} → {n.dst.buf.tag}" + (" · add" if n.l1_acc is not False else "")
+    elif isinstance(n,(Elw,Mvmul)): detail = info.split(" [")[0]+f" · {n.phases} phases"
+    else: detail = info
+    text(x+11,top+38,clip(detail,(w-22)//7),size=11)
+    svg.append('</g>')
+  for i,(x,y,h,names,color,tip) in enumerate(labels):
+    svg.append(f'<g data-edge="edge{i}"><title>{escape(tip)}</title>')
+    rect(x-37,y-h//2,74,h,color)
+    for j,name in enumerate(names): text(x,y-h//2+14+j*14,name,color,11,"middle")
+    svg.append('</g>')
+  inits = [f"sem{i} = {n}" + ("" if cond == sym(True) else f" on {cond}") for t in prog.streams for i,n,cond in t.sem_inits]
+  text(25,height-12,clip("Initial credits   "+(", ".join(inits) or "none"),190))
+  return "\n".join((*svg,"</svg>"))
 
 def record_kernel(prog, e, asms):
   from tinybh.hw import cfg, tensix as tt
   from tinybh.kernel.asm import SP, T1, T2
-  from tinybh.kernel.ir import RISC_NAMES, Scope, _fmt_stmt, render_kernel
+  from tinybh.kernel.ir import RISC_NAMES, render_kernel
   from tinybh.kernel.place import _scope_tag
   from tinybh.kernel.streams import render_streams
   from tinybh.kernel.sync import CounterTransport, SemTransport
   from tinybh.spec.lift import audit_kernel
   _ensure_hook()
-  bufs = tuple(VizBuf(b.name or f"b{b.id}", b.origin, "L1" if p.l1 else "Dst", b.dtype.name, b.shape, p.depth, p.at,
+  bufs = tuple(VizBuf(b.tag, b.origin, "L1" if p.l1 else "Dst", b.dtype.name, b.shape, p.depth, p.at,
                       p.size, p.core_mask, _scope_tag(p), b.layout.name if p.l1 else "", b.value_range)
                for b,p in e.bufs.items() if not p.is_param)
   active = 0
@@ -316,27 +264,15 @@ def record_kernel(prog, e, asms):
   ctrs = len({ch.transport.addr for ch in e.channels if isinstance(ch.transport, CounterTransport)})
   stats = dict(sems=sems, counters=ctrs, demoted=e.demoted, spills=spills,
                MOP=ops[tt.TensixOp.MOP], REPLAY=ops[tt.TensixOp.REPLAY], FW_STREAM=sum(i.op == "call" and i.imm == cfg.FW_STREAM for i in ins))
-  traced_ir = render_kernel(e.kernel)
-  def _render_nodes(nodes, ind=0):
-    lines = []
-    for n in nodes:
-      pad = "  " * ind
-      if isinstance(n, Scope):
-        head = f"for {n.var.name} in 0..{n.n}:" if n.is_loop else f"on {n.cond.render()}:"
-        lines.append(pad + head)
-        lines.extend(_render_nodes(n.body, ind + 1))
-      else: lines.append(pad + _fmt_stmt(n, e.resolved))
-    return lines
-  lowered_ir = "\n".join(_render_nodes(e.lowered.body))
-  streams_ir = render_streams(e)
+  snapshots = e.stages or {"choreography":e.kernel.body}
+  stages = [VizStage(name,render_kernel(e.kernel,body)) for name,body in snapshots.items()]
+  stages.append(VizStage("lowered",render_kernel(e.kernel,e.lowered.body,e.resolved)))
+  stages.append(VizStage("streams",render_streams(e)))
   prec = audit_kernel(e.kernel, nodes=e.lowered.body, resolved=e.resolved)
   prec_lines = [f"error budget: {prec.err_units} / 2^24 (~{prec.rel_bound:.2e})"] + [f"  WARN [{w.kind}] {w.op}: {w.detail}" for w in prec.warnings]
-  stages = (
-    VizStage("1_choreography", traced_ir),
-    VizStage("2_lowered", lowered_ir),
-    VizStage("3_streams", streams_ir),
-    VizStage("4_precision", "\n".join(prec_lines)),
-  )
+  stages.append(VizStage("precision","\n".join(prec_lines)))
+  stages = tuple(VizStage(f"{i}_{st.name}",st.text) for i,st in enumerate(stages,1))
+  traced_ir = stages[0].text
   _KERNELS[prog.pid] = VizKernel(prog.pid, e.name, e.cores, e.l1_end, prog.ctrl, prog.image, traced_ir,
                                  bufs, tuple(e.warnings), active, tuple(limits), stats, stages, render_swimlane_svg(e))
 
@@ -484,9 +420,8 @@ def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_wor
   if v and show_stages and v.stages:
     for i, st in enumerate(v.stages):
       out.append(f"\n[Stage {st.name}]")
-      if diff_stage and i == 1:
-        out.extend(difflib.unified_diff(v.stages[0].text.splitlines(), st.text.splitlines(),
-                                        fromfile=v.stages[0].name, tofile=st.name, lineterm=""))
+      if diff_stage and i and not st.name.endswith(("streams","precision")):
+        out.append(st.diff(v.stages[i-1]))
       else: out.append(st.text)
   if v and asm_filter is not None:
     for tab in disassemble(v.image):
@@ -517,11 +452,80 @@ def compare(old,new):
     out.append(f"{k[1]:32} {_time(x.get('avg_us',0)):>8}  {_time(y.get('avg_us',0)):>8}  {delta:>7}  {x.get('binary','-'):>6}  {y.get('binary','-'):>6}")
   return "\n".join(out)
 
+def render_html(rows):
+  """One portable inspector for the selected kernels. Only mount the active view."""
+  kernels = []
+  for row in rows:
+    if not (v := row["vk"]): continue
+    stages = [s for s in v.stages if not s.name.endswith(("streams","precision"))]
+    views = {"Schedule":v.svg, "Streams":next((s.text for s in v.stages if s.name.endswith("streams")),""),
+             "Placement":render_detail(row,show_ir=False), "Precision":next((s.text for s in v.stages if s.name.endswith("precision")),"")}
+    views.update((tab["name"],tab["src"]) for tab in disassemble(v.image))
+    passes = {}
+    for i,s in enumerate(stages):
+      passes[s.name.replace("_"," ")] = [s.text,s.diff(stages[i-1]) if i else s.text]
+    kernels.append([f"{v.name}  ·  {v.pid & 0xffffffff:08x}  ·  {len(v.image):,} B",views,passes])
+  return """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>tinybh · Kernel inspector</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f8fafc;color:#13283f;font:14px system-ui}
+header,nav{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 2%}
+header{background:#13283f;color:white;position:sticky;top:0;z-index:1}strong{font-size:18px;margin-right:14px}
+button,select{font:inherit;border:1px solid #bbcbd9;background:white;color:#17324d;padding:6px 10px;border-radius:6px;cursor:pointer;max-width:100%}
+button[aria-pressed=true]{background:#087766;border-color:#087766;color:white}nav{border-bottom:1px solid #ccd8e4}
+main{overflow:auto}svg{display:block;width:100%;min-width:1100px;height:auto}pre{padding:0 2%;font:13px/1.6 monospace}
+.add{color:#07664c;background:#def8e8}.del{color:#a21b3a;background:#ffe6e9}label{margin-left:auto}select{font-family:monospace}
+</style><header><strong>tinybh</strong><select id="kernel" aria-label="Kernel variant"></select>
+<button data-view="Schedule">Schedule</button><button data-view="Passes">Passes</button><button data-view="Streams">Streams</button>
+<button data-view="Placement">Placement</button><button data-view="Precision">Precision</button><button data-view="Assembly">Assembly</button>
+</header><nav></nav><main></main><script>
+const kernels=DATA, select=document.querySelector("select"), nav=document.querySelector("nav"), main=document.querySelector("main");
+kernels.forEach(([name],i)=>select.add(new Option(name,i)));
+let view="Schedule", step=0, asm=0, diff=true;
+function draw(){
+  const [,views,passes]=kernels[select.selectedIndex], isPass=view==="Passes", isAsm=view==="Assembly";
+  const keys=isPass?Object.keys(passes):isAsm?Object.keys(views).slice(4):[];
+  nav.replaceChildren(); main.replaceChildren(); nav.style.display=keys.length?"flex":"none";
+  const index=Math.min(isPass?step:asm,keys.length-1);
+  keys.forEach((key,i)=>{
+    const b=document.createElement("button"); b.textContent=key; b.ariaPressed=i===index;
+    b.onclick=()=>{if(isPass)step=i;else asm=i;draw()}; nav.append(b);
+  });
+  if(isPass){
+    const label=document.createElement("label"), toggle=document.createElement("input");
+    toggle.type="checkbox";toggle.checked=diff;toggle.onchange=()=>{diff=toggle.checked;draw()};
+    label.append(toggle," Changes only");nav.append(label);
+  }
+  document.querySelectorAll("header button").forEach(b=>b.ariaPressed=b.dataset.view===view);
+  const val=isPass?passes[keys[index]]?.[+diff]:views[isAsm?keys[index]:view];
+  if(view==="Schedule" && val){
+    main.innerHTML=val;
+    for(const label of main.querySelectorAll("[data-edge]")){
+      const edge=document.getElementById(label.dataset.edge);
+      label.onmouseenter=()=>edge.style.strokeWidth=5;
+      label.onmouseleave=()=>edge.style.strokeWidth="";
+    }
+  }
+  else{
+    const pre=document.createElement("pre"); main.append(pre);
+    for(const line of (val||"Not recorded in this trace").split("\\n")){
+      const span=document.createElement("span");span.textContent=line+"\\n";
+      if(isPass && diff)span.className=({"+":"add","-":"del"})[line[0]]||"";
+      pre.append(span);
+    }
+  }
+  window.scrollTo(0,0);main.scrollLeft=0;
+}
+select.onchange=draw;
+document.querySelectorAll("header button").forEach(b=>b.onclick=()=>{view=b.dataset.view;draw()});
+draw();
+</script></html>""".replace("DATA",json.dumps(kernels).replace("<","\\u003c"),1)
+
 def main(argv=None):
   p = argparse.ArgumentParser(description="Inspect a trusted Blackhole VIZ trace")
   p.add_argument("target", nargs="?", help="kernel index or name substring")
   p.add_argument("-f","--file", default=viz_path())
   p.add_argument("--asm", nargs="?", const="", metavar="RISC")
+  p.add_argument("--html", nargs="?", const="/tmp/tinybh.html", metavar="PATH", help="write a standalone kernel inspector")
   p.add_argument("--svg", nargs="?", const="", metavar="PATH", help="write 5-swimlane SVG diagram(s) to PATH or /tmp/<name>.svg")
   p.add_argument("--interval", nargs=2, metavar=("START","END"), help="select events between profile markers")
   p.add_argument("--compare", nargs=2, metavar=("OLD","NEW"), help="compare average times and binary sizes by name")
@@ -538,13 +542,21 @@ def main(argv=None):
   if args.json:
     return print(json.dumps([{k:v for k,v in r.items() if k not in ("vk","events")} |
                              ({"warnings":r["vk"].warnings,"ir":r["vk"].ir} if r["vk"] else {}) for r in rows], indent=2))
+  if args.html:
+    if not any(r["vk"] for r in rows): p.error("no matching kernels to inspect")
+    dest = Path(args.html)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(render_html(rows))
+    return print(dest)
   if args.svg is not None:
     if not rows: p.error("no matching kernels to draw")
     base = Path(args.svg) if args.svg else Path("/tmp")
+    names = collections.Counter(r["vk"].name for r in rows if r["vk"])
     for row in rows:
       vk = row["vk"]
       if not vk or not vk.svg: continue
-      dest = base if (len(rows) == 1 and args.svg and base.suffix == ".svg") else (base / f"{vk.name}.svg")
+      name = vk.name if names[vk.name] == 1 else f"{vk.name}-{vk.pid:x}"
+      dest = base if len(rows)==1 and base.suffix==".svg" else base / f"{name}.svg"
       dest.parent.mkdir(parents=True, exist_ok=True)
       dest.write_text(vk.svg)
       print(dest)

@@ -1,13 +1,14 @@
 """RV32IM instruction selection, linear scan register allocation, branch relaxation and encoding."""
 from __future__ import annotations
 import struct
+from collections import Counter
 from contextlib import contextmanager
 from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from tinybh.helpers import round_up
 from tinybh.hw.cfg import CORE_ID, CORE_X, CORE_Y
-from tinybh.kernel.sym import Bin, Const, Sym, Var, Where
+from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, sym
 
 # ---- RV32IM bit encoders ----
 
@@ -90,11 +91,7 @@ class RInst:
   args: tuple[Reg, ...] = ()   # for fw call (clobbers a0..a7)
 
   def uses(self) -> tuple[Reg, ...]:
-    out = []
-    if self.rs1 is not None: out.append(self.rs1)
-    if self.rs2 is not None: out.append(self.rs2)
-    if self.args: out.extend(self.args)
-    return tuple(out)
+    return tuple(r for r in (self.rs1, self.rs2, *self.args) if r is not None)
 
   def render(self) -> str:
     if self.op == "label": return f"{self.label}:"
@@ -210,32 +207,17 @@ class RV32Builder:
         min(s.a.vmin,s.b.vmin) < -2**31 or max(s.a.vmax,s.b.vmax) >= 1 << (32 if unsigned else 31)):
       raise ValueError(f"index expression overflows RV32 before {s.op}: {s.render()}")
     lt = "sltu" if unsigned else "slt"
-    # Fast immediate & power-of-2 specializations
-    ra: Reg|None = None
+    ra = self.eval_sym(s.a)
     if isinstance(s.b, Const):
       c = int(s.b.val)
-      ra = self.eval_sym(s.a)
-      if s.op == "+" and _fits12(c):
-        return op("addi", ra, imm=c)
-      if s.op == "-" and _fits12(-c):
-        return op("addi", ra, imm=-c)
-      if s.op == "*" and c > 0 and (c & (c - 1)) == 0:
-        return op("slli", ra, imm=c.bit_length() - 1)
-      if s.op == "//" and c > 0 and (c & (c - 1)) == 0 and s.a.vmin >= 0:
-        return op("srli", ra, imm=c.bit_length() - 1)
-      if s.op == "%" and c > 0 and (c & (c - 1)) == 0 and s.a.vmin >= 0 and _fits12(c - 1):
-        return op("andi", ra, imm=c - 1)
-      if s.op in ("&", "|", "^") and _fits12(c):
-        iop = {"&": "andi", "|": "ori", "^": "xori"}[s.op]
-        return op(iop, ra, imm=c)
-      if s.op in ("<<", ">>"):
-        shop = "slli" if s.op == "<<" else ("srli" if s.a.vmin >= 0 else "srai")
-        return op(shop, ra, imm=c & 31)
-      if s.op == "<" and _fits12(c):
-        return op("sltiu" if unsigned else "slti", ra, imm=c)
-      if s.op in ("==", "!=") and c == 0:
-        return op("sltiu", ra, imm=1) if s.op == "==" else op("sltu", ZERO, ra)
-    if ra is None: ra = self.eval_sym(s.a)
+      imm = {"+":"addi", "-":"addi", "&":"andi", "|":"ori", "^":"xori", "<":"sltiu" if unsigned else "slti"}
+      if s.op in imm and _fits12(k := -c if s.op == "-" else c): return op(imm[s.op], ra, imm=k)
+      if s.op in ("<<", ">>"): return op("slli" if s.op == "<<" else "srli" if s.a.vmin >= 0 else "srai", ra, imm=c)
+      if c > 0 and c & (c-1) == 0:
+        if s.op == "*": return op("slli", ra, imm=c.bit_length()-1)
+        if s.op == "//" and s.a.vmin >= 0: return op("srli", ra, imm=c.bit_length()-1)
+        if s.op == "%" and s.a.vmin >= 0 and _fits12(c-1): return op("andi", ra, imm=c-1)
+      if s.op in ("==", "!=") and c == 0: return op("sltiu", ra, imm=1) if s.op == "==" else op("sltu", ZERO, ra)
     rb = self.eval_sym(s.b)
     if s.op in ("+", "-", "*", "&", "|", "^", "<<", ">>", "<"):
       rop = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "or", "^": "xor", "<<": "sll",
@@ -277,36 +259,59 @@ class RV32Builder:
     top, end = self.label("loop_"), self.label("end_")
     with self._scope(var, iv):
       self.emit(RInst("addi", rd=iv, rs1=ZERO))
+      may_skip = sym(bound).vmin <= 0
+      if may_skip: self.emit(RInst("bge", rs1=iv, rs2=breg, label=end))
       self.emit(RInst("label", label=top))
-      self.emit(RInst("bge", rs1=iv, rs2=breg, label=end))
       body_fn(iv)
       self.emit(RInst("addi", rd=iv, rs1=iv, imm=1))
-      self.emit(RInst("j", label=top))
-      self.emit(RInst("label", label=end))
+      self.emit(RInst("blt", rs1=iv, rs2=breg, label=top))
+      if may_skip: self.emit(RInst("label", label=end))
 
   def gate(self, cond:Sym, body_fn:Callable[[], None]):
     if isinstance(cond, Const):
       if cond.val: body_fn()
       return
     end = self.label("endif_")
-    self.emit(RInst("beq", rs1=self.eval_sym(cond), rs2=ZERO, label=end))
+    if isinstance(cond,Bin) and cond.op in ("==","!=") and cond.b == Const(0) and -2**31 <= cond.a.vmin and cond.a.vmax < 2**31:
+      op, val = ("bne" if cond.op == "==" else "beq"), cond.a
+    else: op, val = "beq", cond
+    self.emit(RInst(op, rs1=self.eval_sym(val), rs2=ZERO, label=end))
     with self._scope(): body_fn()
     self.emit(RInst("label", label=end))
 
 # ---- Linear-Scan Register Allocation + Prologue/Epilogue + Relax + Encode ----
 
 def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -> list[RInst]:
-  # Lower call arguments into a0..a7 moves right before each call
-  expanded: list[RInst] = []
-  call_spans: list[tuple[int, int]] = []  # (first arg-move index, call index)
+  # Share nearby literals in a basic block. Only immutable registers may alias.
+  defs = Counter(i.rd for i in insts)
+  def reuse():
+    recent, aliases = {}, {}
+    for i in insts:
+      if i.op == "li" and isinstance(i.rd,VReg) and defs[i.rd] == 1:
+        if i.imm in recent:
+          aliases[i.rd] = recent[i.imm]
+          continue
+        recent[i.imm] = i.rd
+      if i.op in ("label","call","j") or i.op in _BR_TBL: recent.clear()
+      if any(r in aliases for r in i.uses()):
+        i = replace(i, rs1=aliases.get(i.rs1,i.rs1), rs2=aliases.get(i.rs2,i.rs2), args=tuple(aliases.get(r,r) for r in i.args))
+      yield i
+  insts = list(reuse())
+  # Load single-use constants straight into the firmware argument registers.
+  uses = Counter(r for ins in insts for r in ins.uses())
+  literals = {i.rd:i.imm for i in insts if i.op == "li" and isinstance(i.rd,VReg) and defs[i.rd] == uses[i.rd] == 1}
+  args = {r for i in insts if i.op == "call" for r in i.args if r in literals}
+  expanded, call_spans = [], []
   for ins in insts:
-    if ins.op == "call":
-      start = len(expanded)
-      for i, a in enumerate(ins.args): expanded.append(RInst("mv", rd=GPR[10 + i], rs1=a))
-      expanded.append(RInst("call", imm=ins.imm))
-      call_spans.append((start, len(expanded) - 1))
-    else:
+    if ins.rd in args: continue
+    if ins.op != "call":
       expanded.append(ins)
+      continue
+    start = len(expanded)
+    for rd, a in zip(ARGS, ins.args):
+      expanded.append(RInst("li", rd, imm=literals[a]) if a in args else RInst("mv", rd, a))
+    call_spans.append((start, len(expanded)))
+    expanded.append(RInst("call", imm=ins.imm))
 
   # Compute exact liveness intervals (extending across backedges!)
   label_pos = {ins.label: i for i, ins in enumerate(expanded) if ins.op == "label"}
@@ -319,10 +324,10 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
   for i, ins in enumerate(expanded):
     if isinstance(ins.rd, VReg):
       first_def.setdefault(ins.rd, i)
-      last_use[ins.rd] = max(last_use.get(ins.rd, i), i)
+      last_use[ins.rd] = i
     for u in ins.uses():
       if isinstance(u, VReg):
-        last_use[u] = max(last_use.get(u, i), i)
+        last_use[u] = i
   for lo, hi in backedges:
     for v, d in first_def.items():
       if d < lo and last_use[v] > lo:
@@ -333,95 +338,48 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
     j = bisect_right(call_starts, e)
     return j > 0 and call_spans[j - 1][1] >= s
 
+  # A literal or immutable worker coordinate can be reissued without stack traffic.
+  remat = {i.rd:i for i in expanded if isinstance(i.rd,VReg) and defs[i.rd] == 1 and
+           (i.op == "li" or i.op == "lw" and i.rs1 == ZERO and i.imm in (CORE_ID,CORE_X,CORE_Y))}
+  def cost(v): return v in remat, last_use[v]
+
   def run_alloc(exclude:set[PReg]) -> tuple[dict[VReg, PReg], set[VReg]]:
     pool_all = tuple(r for r in ((*CALL_SAFE, *ARGS) if call_spans else ALLOC_GPR) if r not in exclude)
     pool_safe = tuple(r for r in CALL_SAFE if r not in exclude)
-    safe_set = set(pool_safe)
-    active: list[tuple[int, VReg, PReg]] = []
-    free: set[PReg] = set(pool_all)
-    assigned: dict[VReg, PReg] = {}
-    spills: set[VReg] = set()
-    for v in sorted(first_def, key=lambda v: (first_def[v], -last_use[v])):
-      s, e = first_def[v], last_use[v]
-      still = []
-      for ae, av, ar in active:
-        if ae < s: free.add(ar)
-        else: still.append((ae, av, ar))
-      active = still
-      need_safe = crosses_call(s, e)
-      pool = pool_safe if need_safe else pool_all
-      cand = next((r for r in pool if r in free), None)
-      if cand is not None:
-        free.discard(cand); assigned[v] = cand; active.append((e, v, cand))
+    active, assigned = {}, {}
+    for v,s in first_def.items():
+      active = {u:r for u,r in active.items() if last_use[u] > s}
+      pool = pool_safe if crosses_call(s,last_use[v]) else pool_all
+      free = set(pool) - set(active.values())
+      if free: reg = next(r for r in pool if r in free)
       else:
-        cands = [(ae, av, ar) for ae, av, ar in active if not need_safe or ar in safe_set]
-        if cands and max(cands, key=lambda t: t[0])[0] > e:
-          ve, vv, vr = max(cands, key=lambda t: t[0])
-          active.remove((ve, vv, vr))
-          spills.add(vv)
-          assigned.pop(vv); assigned[v] = vr; active.append((e, v, vr))
-        else:
-          spills.add(v)
-    return assigned, spills
+        # Prefer rematerialization, then the interval ending last.
+        victim = max((u for u,r in active.items() if r in pool), key=cost, default=v)
+        if cost(victim) <= cost(v): continue
+        reg = active.pop(victim)
+        del assigned[victim]
+      assigned[v] = active[v] = reg
+    return assigned, first_def.keys() - assigned.keys()
 
   assigned, spills = run_alloc(set())
   if spills:
     # Reserve T1, T2 exclusively as spill/reload scratch registers.
     assigned, spills = run_alloc({T1, T2})
 
-  # A worker coordinate is immutable for the whole launch. Reissue its
-  # single load at each spilled use instead of copying it through the stack.
-  remat = {}
-  if spills:
-    for i,ins in enumerate(expanded):
-      if ins.rd not in spills: continue
-      if i != first_def[ins.rd]: remat.pop(ins.rd, None)
-      elif ins.op == "li" or (ins.op == "lw" and ins.rs1 == ZERO and ins.imm in (CORE_ID,CORE_X,CORE_Y)):
-        remat[ins.rd] = ins
   stack = {v:4*i for i,v in enumerate(v for v in first_def if v in spills and v not in remat)}
   stack_size = 4 * len(stack)
 
-  def reload(v, tmp):
-    if v in remat:
-      ins = remat[v]
-      return RInst(ins.op, rd=tmp, rs1=ins.rs1, imm=ins.imm)
-    return RInst("lw", rd=tmp, rs1=SP, imm=stack[v])
-
-  def map_r(r:Reg|None) -> PReg|None:
-    if r is None or isinstance(r, PReg): return r
-    return assigned[r]
-
   out: list[RInst] = []
-  scratch = (T1, T2)
+  def source(r, tmp):
+    if r not in spills: return assigned.get(r,r)
+    out.append(replace(remat[r],rd=tmp) if r in remat else RInst("lw", tmp, SP, imm=stack[r]))
+    return tmp
+
   for ins in expanded:
-    if not spills:
-      out.append(RInst(ins.op, map_r(ins.rd), map_r(ins.rs1), map_r(ins.rs2), ins.imm, ins.label, ins.words, ins.data))
-      continue
-    if ins.rd in remat: continue
-    pre, post = [], []
-    rs1, rs2, rd = ins.rs1, ins.rs2, ins.rd
-    sc_i = 0
-    if isinstance(rs1, VReg):
-      if rs1 in assigned: rs1 = assigned[rs1]
-      else:
-        tmp = scratch[sc_i]; sc_i += 1
-        pre.append(reload(rs1, tmp))
-        rs1 = tmp
-    if isinstance(rs2, VReg):
-      if rs2 in assigned: rs2 = assigned[rs2]
-      else:
-        tmp = scratch[sc_i]; sc_i += 1
-        pre.append(reload(rs2, tmp))
-        rs2 = tmp
-    if isinstance(rd, VReg):
-      if rd in assigned: rd = assigned[rd]
-      else:
-        tmp = scratch[0]
-        post.append(RInst("sw", rs1=SP, rs2=tmp, imm=stack[rd]))
-        rd = tmp
-    out.extend(pre)
-    out.append(RInst(ins.op, rd, rs1, rs2, ins.imm, ins.label, ins.words, ins.data))
-    out.extend(post)
+    if ins.rd in spills and ins.rd in remat: continue
+    rd = T1 if ins.rd in spills else assigned.get(ins.rd,ins.rd)
+    out.append(RInst(ins.op, rd, source(ins.rs1,T1), source(ins.rs2,T2), ins.imm, ins.label, ins.words, ins.data))
+    if ins.rd in spills: out.append(RInst("sw", rs1=SP, rs2=rd, imm=stack[ins.rd]))
 
   # Prologue & epilogue (save RA, callee-saved regs used, S0 if used, init GP/TP if needed)
   used_p = {r for ins in out for r in (ins.rd, ins.rs1, ins.rs2) if isinstance(r, PReg)}
@@ -431,15 +389,15 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
   uses_gp = gp_base is not None and any(
     (ins.op in _LD_TBL or ins.op in _ST_TBL) and ins.rs1 is ZERO and gp_base - 0x800 <= ins.imm < gp_base + 0x800 for ins in out)
   save = ([RA] if has_call else []) + [r for r in SAVED if r in used_p] + ([S0] if uses_s0 else [])
-  save_slots = []
-  for r in save:
-    save_slots.append((r, stack_size)); stack_size += 4
-  frame = round_up(stack_size, 16) if stack_size else 0
+  save_slots = [(r, stack_size+4*i) for i,r in enumerate(save)]
+  frame = round_up(stack_size+4*len(save), 16)
   pro, epi = [], []
   if frame: pro.append(RInst("addi", rd=SP, rs1=SP, imm=-frame))
   for r, off in save_slots: pro.append(RInst("sw", rs1=SP, rs2=r, imm=off))
   if uses_s0: pro.append(RInst("mv", rd=S0, rs1=A0))
-  if uses_gp and gp_base is not None: pro.append(RInst("li", rd=GP, imm=gp_base))
+  if uses_gp:
+    pro.append(RInst("li", rd=GP, imm=gp_base))
+    out = [RInst("addi", i.rd, GP, imm=i.imm-gp_base) if i.op == "li" and -2048 <= i.imm-gp_base < 2048 else i for i in out]
   if uses_tp and tp_base is not None: pro.append(RInst("li", rd=TP, imm=tp_base))
   for r, off in reversed(save_slots): epi.append(RInst("lw", rd=r, rs1=SP, imm=off))
   if frame: epi.append(RInst("addi", rd=SP, rs1=SP, imm=frame))

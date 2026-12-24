@@ -56,6 +56,12 @@ class Protocol(unittest.TestCase):
     self.assertEqual(step.landed[0].counter, Counter(step.streams[0].share.flag,Const(1)))
     self.reject(e,BRISC,replace(p,body=(replace(step,landed=()),)))
 
+  def test_stream_identity_and_initial_credits(self):
+    plan = lower_kernel(waves.trace())
+    p = next(s for s in plan.streams if s.sem_inits)
+    self.reject(plan,p.risc,replace(p,sem_inits=()))
+    self.reject(plan,p.risc,replace(p,risc=(p.risc+1)%5))
+
   def test_physical_handoffs(self):
     e = lower_kernel(waves.trace())
     p = e.streams[PACK]

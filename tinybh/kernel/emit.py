@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools, itertools, struct, sys
 from typing import Any, Callable, cast
 from tinybh.dtype import DType, dtypes
-from tinybh.helpers import VIZ, getenv, prod, round_up
+from tinybh.helpers import VIZ, getenv, prod
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import (DATA_BASE, Image, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS)
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, assemble_rv32
@@ -14,8 +14,8 @@ from tinybh.kernel.lregs import (Compiled, FMT as SFPU_FMT, SFPUError, SFPU_MACR
                                  fold_cols, fold_rows, interleave2, iter_lane, lreg, lregs_of, sfpu_macro_for, subst_lane)
 from tinybh.kernel.place import (CompileError, check, dst_row, half_rows,
                                  tiles_per_half, touched, wide, write_ports, ALL_PORTS, PORT_SHIFT)
-from tinybh.kernel.sym import Const, Sym, Var, sym
-from tinybh.kernel.stream import _inner_runs, _linear_coeff, _exact_div
+from tinybh.kernel.sym import Const, Sym, Var, _exact_div, _linear_coeff, sym
+from tinybh.kernel.noc import emit_noc, _inner_runs
 from tinybh.kernel.sync import Counter, Semaphore, Signal
 from tinybh.kernel.tensix import (TxItem, TxLoop, TxSettle, TxSfpuDrain, TxSfpuSetup, TxStoreCtr, TxWaitCtr, TxWhen,
                                   lower_trisc, tx, tx_config, tx_config_dyn, tx_dyn)
@@ -23,7 +23,6 @@ from tinybh.kernel.view import View
 from tinybh.queue import Program
 
 from tinybh.kernel.streams import NAMES, StreamProgram, lower_kernel
-from tinybh.kernel.noc import emit_noc
 
 S = tt.Stall
 
@@ -651,18 +650,14 @@ class ProgramEmitter:
       for k in steps:
         x = k.op
         for e in k.waits: out.extend(self._tx_wait(e))
-        if isinstance(x, Scope) and x.is_loop:
-          p_, b_ = walk(x, k.body)
-          out.extend(p_)
-          out.append(TxLoop(x.var, x.n, b_))
+        if isinstance(x, Scope):
+          setup, body = walk(x, k.body)
+          out.extend(setup)
+          if x.is_loop: out.append(TxLoop(x.var, x.n, body))
+          else: out.append(TxWhen(x.cond, body))
           if x in p.counts:
-            caddr = p.counts[x] + 4 * t
-            out.append(TxStoreCtr(caddr, p._count_var(x, t) + sym(x.n)))
-        elif isinstance(x, Scope):
-          p_, b_ = walk(x, k.body)
-          out.extend(p_)
-          if x in p.counts: b_.append(TxStoreCtr(p.counts[x]+4*t, p._count_var(x, t)+1))
-          out.append(TxWhen(x.cond, b_))
+            count = p.counts[x][t]
+            (out if x.is_loop else body).append(TxStoreCtr(count.ref, count+sym(x.n)))
         else:
           p_, b_ = self._emit_trisc_stmt(x, t, l)
           pre.extend(p_)
@@ -691,33 +686,27 @@ class ProgramEmitter:
     return resolve
 
   def _reads_more(self) -> bool:
-    p = self.prog
-    moved = [0, 0]
-    def go(l:Scope, n:int):
-      for x in l.body:
-        if isinstance(x, Scope): go(x, n * x.trips)
-        elif isinstance(x, Copy) and x.src.buf.dram:
-          size = n * int(x.dst.nbytes) * p.bufs[x.dst.buf].core_mask.bit_count()
-          if isinstance(x.route, Group): moved[x.route.noc] += size // max(1, x.route.n.vmax)
-          else: moved[0] += size
-        elif isinstance(x, Copy) and x.dst.buf.dram:
-          moved[1] += 2 * n * int(x.src.nbytes) * p.bufs[x.src.buf].core_mask.bit_count()
-    go(p.lowered, 1)
+    p, moved = self.prog, [0,0]
+    for x,path in p.path.items():
+      if not isinstance(x,Copy) or not x.dma: continue
+      size = prod(l.trips for l in path) * int(x.local.nbytes) * p.bufs[x.local.buf].core_mask.bit_count()
+      if isinstance(x.route,Group): moved[x.route.noc] += size // max(1,x.route.n.vmax)
+      elif x.src.buf.dram: moved[0] += size
+      else: moved[1] += 2*size
     return moved[0] > moved[1]
 
   def _assemble(self):
     p = self.prog
     self._lid = itertools.count(1 << 20)
     special = {"core_id": cfg.CORE_ID, "core_x": cfg.CORE_X, "core_y": cfg.CORE_Y}
-    img, sizes = Image(), {}
+    img = Image()
     img.active = p.cores
     img.flags = PROG_READ_PORTS if self._reads_more() else 0
     if p.exchange_bytes:
       img.flags |= PROG_EXCHANGE
       img.exchange = (p.exchange_bytes, p.rounds)
     img.bss = (KERNEL_CTRL, KERNEL_CTRL + p.ctrl)
-    entries: dict[int, int] = {}
-    asms: dict[int, list[RInst]] = {}
+    entries, asms = [], {}
     for t in (BRISC, NCRISC, UNPACK, MATH, PACK):
       b = RV32Builder(special=special, kernargs=p.kernargs, var_resolver=self._var_resolver(t))
       if t < BRISC:
@@ -726,15 +715,13 @@ class ProgramEmitter:
       else: emit_noc(p, t, b)
       code, alloc = assemble_rv32(b.insts, base=lambda sz: img.location(sz), gp_base=img.gp_base(),
                                   tp_base=cfg.INSTRN_BUF, put_rodata=img.put_rodata)
-      sizes[t] = len(code)
-      entries[t] = img.put(code)
+      entries.append(img.put(code))
       asms[t] = alloc
-    binary = img.binary((entries[BRISC], entries[NCRISC], entries[UNPACK], entries[MATH], entries[PACK]))
-    return binary, asms, sizes
+    return img.binary(tuple(entries)), asms
 
   def compile(self) -> tuple[Program, dict[int, list[RInst]]]:
     p = self.prog
-    binary, asms, _ = self._assemble()
+    binary, asms = self._assemble()
     self._warn_unrolled(p.lowered.body)
     if p.warnings and not getenv("TT_QUIET", 0):
       for w in p.warnings: _warn_once(w)
@@ -753,4 +740,4 @@ def assemble_tile_kernel(k:Kernel, *, l1_limit:int|tuple[int,...]=L1_END) -> tup
   return emit_program(lower_kernel(k, l1_limit=l1_limit))
 
 def compile_tile_kernel(k:Kernel, *, l1_limit:int|tuple[int,...]=L1_END) -> Program:
-  return emit_program(lower_kernel(k, l1_limit=l1_limit))[0]
+  return assemble_tile_kernel(k, l1_limit=l1_limit)[0]

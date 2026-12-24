@@ -62,6 +62,32 @@ class TestStreamsIR(unittest.TestCase):
     self.assertIn("sem0", svg)
     self.assertIn("FW_STREAM", svg)
 
+  def test_inspector(self):
+    from dataclasses import replace
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from xml.etree import ElementTree
+    from tinybh import viz
+    from tinybh.helpers import Context
+    with Context(VIZ=1), patch.object(viz,"_ensure_hook"), patch.object(viz,"_KERNELS",{}):
+      image = emit_program(lower_kernel(matmul.trace()))[0]
+      v = viz._KERNELS[image.pid]
+    stages = {s.name.split("_",1)[1]:s for s in v.stages}
+    self.assertIn("full(",v.ir)
+    self.assertIn("zeroacc(",stages["lower_fills"].text)
+    self.assertIn("rel=ab",stages["infer_releases"].diff(stages["seed_dst_validity"]))
+    self.assertIn(", p2)",v.ir)
+    self.assertIn("for i0", "".join(ElementTree.fromstring(v.svg).itertext()))
+    data = dict(events=[],offline=True,kernels={v.pid:v, 1:replace(v,pid=1)})
+    with TemporaryDirectory() as tmp, patch.object(viz,"_load_trace",return_value=data), patch("builtins.print"):
+      viz.main(["--svg",tmp])
+      self.assertEqual(len(list(Path(tmp).glob("*.svg"))),2)
+      dest = Path(tmp)/"test.html"
+      viz.main(["--html",str(dest)])
+      html = dest.read_text()
+      for part in ("Changes only","infer releases","FW_STREAM","TRISC1 math"): self.assertIn(part,html)
+
   def test_varying_nested_scope(self):
     @kernel(cores=1)
     def varying(x:Tile[bf16,1]):
