@@ -98,7 +98,7 @@ class Protocol(unittest.TestCase):
     for x,y in (((a*b)*c,a*(b*c)), ((a+b)*c,a*c+b*c), ((a*b)*c+a*(b*c),(a*b)*(c*2)), ((a*b)*c-a*(b*c),Const(0)),
                 ((a+a*b)*(b*c+c),a*c+a*(b*c)*2+(a*b)*(b*c))):
       self.assertEqual(_expand(x), _expand(y))
-    for x,y in ((a*b,a*c), (a*b,a*b*2), (a*b,a*b+1), (a*b,a+b), ((a+b)*c,a*c+b)):
+    for x,y in (((a//2)*b,a*b*2), (a*b,a*c), (a*b,a*b*2), (a*b,a*b+1), (a*b,a+b), ((a+b)*c,a*c+b)):
       self.assertNotEqual(_expand(x), _expand(y))
 
   def test_unpublished_remote_data_must_land(self):
