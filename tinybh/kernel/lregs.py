@@ -4,7 +4,8 @@ Never spills LRegs (raises SFPUError naming the live values if >8 are live). Kee
 constant LRegs 9..11, up to 3 more constants in LRegs 12..14, and remaining constants in free LRegs 0..7."""
 from __future__ import annotations
 import functools, math, struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from collections import Counter
 from typing import Callable, Sequence
 from tinybh.dtype import DType, dtypes
 from tinybh.hw import tensix as tt
@@ -363,10 +364,11 @@ class Select:
 
   def select(self, u:LaneExpr) -> Val:
     flt = dtypes.is_float(u.dtype)
-    if isinstance(u, LConst): return self.const(bits(u.val, u.dtype))
-    if isinstance(u, LParam):
-      self.loads.add((u.slot, 0))
-      return self.add(f"x{u.slot}", lambda d, slot=u.slot: [tt.SFPLOAD(lreg=d, format=self.formats[slot], addr=self.addrs[slot])])
+    if isinstance(u,LConst): return self.const(bits(u.val,u.dtype))
+    if isinstance(u,LParam) or isinstance(u,LSf) and u.op == "at":
+      slot,off = (u.slot,0) if isinstance(u,LParam) else (u.args[0].slot,int(u.args[1].val))
+      self.loads.add((slot,off))
+      return self.add(f"x{slot}", lambda d: [tt.SFPLOAD(lreg=d,format=self.formats[slot],addr=self.addrs[slot]+off)])
     if isinstance(u, LCast):
       if u.bitcast: return self(u.x)
       if isinstance(u.x, LConst): return self.const(bits(u.x.val, u.dtype))
@@ -435,11 +437,6 @@ class Select:
       raise SFPUError(f"no SFPU binary op {u.op} of {u.dtype}")
     if isinstance(u, LSf):
       s = u.args
-      if u.op == "at":
-        p, on = s[0], int(s[1].val)
-        assert isinstance(p, LParam)
-        self.loads.add((p.slot, on))
-        return self.add(f"x{p.slot}", lambda d, slot=p.slot, on=on: [tt.SFPLOAD(lreg=d, format=self.formats[slot], addr=self.addrs[slot] + on)])
       if u.op == "lreg":
         n = int(s[0].val)
         return self.held.setdefault(n, Val(f"lreg({n})", reg=n))
@@ -469,31 +466,30 @@ class Select:
 
   def run(self, body:LaneExpr) -> Val:
     body = expand_lane(body)
-    self.uses.clear(); self.groups.clear()
-    for u in iter_lane(body):
-      for c in u.children(): self.uses[c] = self.uses.get(c, 0) + 1
+    self.groups.clear()
+    self.uses = Counter(c for u in iter_lane(body) for c in u.children())
     return self(body)
 
-# **** Linear-scan LReg allocator (exact parity with compiler/lregs.py) ****
+# **** Linear-scan LReg allocator ****
 
 def allocate(code:list[Ins], resident:list[Val], base:dict[Val, int]) -> tuple[list[tt.Tensix], list[int]]|None:
-  last: dict[Val, int] = {}
-  for i, ins in enumerate(code):
-    for v in ins.src: last[v] = i
+  last = {v:i for i,ins in enumerate(code) for v in ins.src}
   born = {v: i for i, ins in enumerate(code) for v in ins.outs}
   avoid: dict[Val, set[int]] = {v: set() for v in born}
   want: dict[Val, int] = {}
-  for i, ins in enumerate(code):
-    for p, v in zip(ins.pins or (), ins.src): want.setdefault(v, p)
-    if ins.tied and ins.outs[0] in want and last.get(ins.src[0]) == i: want.setdefault(ins.src[0], want[ins.outs[0]])
-    if ins.pins:
-      for v, b in born.items():
-        if b < i < last.get(v, b): avoid[v] |= ins.clobbers | set(ins.pins)
-  reg, free = dict(base), set(range(8)) - set(base.values())
-  for v in resident:
-    apart = sorted(free - {r for ins in code if ins.pins for r in (*ins.pins, *ins.clobbers)}, reverse=True)
-    if not apart: return None
-    reg[v] = apart[0]; free.discard(apart[0])
+  pinned = set()
+  for i,ins in enumerate(code):
+    if not ins.pins: continue
+    for p,v in zip(ins.pins,ins.src): want.setdefault(v,p)
+    clobbers = ins.clobbers | set(ins.pins)
+    pinned.update(clobbers)
+    for v,b in born.items():
+      if b < i < last.get(v,b): avoid[v].update(clobbers)
+  free = set(range(8)) - set(base.values())
+  apart = sorted(free-pinned,reverse=True)[:len(resident)]
+  if len(apart) < len(resident): return None
+  reg = base | dict(zip(resident,apart))
+  free.difference_update(apart)
   out: list[tt.Tensix] = []
   for i, ins in enumerate(code):
     dying = {v for v in ins.src if last[v] == i and v not in resident and v not in base}
@@ -514,16 +510,14 @@ def allocate(code:list[Ins], resident:list[Val], base:dict[Val, int]) -> tuple[l
       out += ins.emit()
     else:
       srcs = [reg[v] for v in ins.src]
-      pick = None
-      if ins.tied and ins.src[0] in dying and reg[ins.src[0]] not in avoid[ins.outs[0]] and ins.src.count(ins.src[0]) == 1:
-        pick = srcs[0]
-      for v in dying: free.add(reg[v])
+      free.update(reg[v] for v in dying)
       if ins.outs:
-        d, early = ins.outs[0], set(srcs) if len(ins.outs) > 1 else set()
+        d, early = ins.outs[0], set(srcs) if len(ins.outs)>1 else set()
         ok = free - avoid[d] - (set(srcs[1:]) if ins.tied else early)
-        if pick is None:
-          if not ok: return None
-          pick = want[d] if want.get(d) in ok else min(ok, key=lambda r: (r in want.values(), r))
+        if not ok: return None
+        if ins.tied and srcs[0] in ok: pick = srcs[0]
+        elif want.get(d) in ok: pick = want[d]
+        else: pick = min(ok,key=lambda r:(r in want.values(),r))
         if ins.tied: out += mov(pick, srcs[0])
         reg[d] = pick; free.discard(pick)
         if len(ins.outs) - 1 > len(tmp := sorted(free - early)): return None
@@ -533,7 +527,7 @@ def allocate(code:list[Ins], resident:list[Val], base:dict[Val, int]) -> tuple[l
       else: out += ins.emit(*srcs)
     for v in ins.outs:
       if v not in last: free.add(reg[v])
-  return out, [reg[v] for v in resident]
+  return out, apart
 
 @dataclass
 class Compiled:
@@ -558,8 +552,8 @@ def compile_sfpu(body:LaneExpr, addrs:Sequence[int], formats:Sequence[tt.SfpuFor
   if lost := sorted(reserved & set(sel.table)):
     raise SFPUError(f"a lut6 table needs LReg {lost[0]}, which this kernel holds live")
   code = [*sel.code, Ins(lambda a: [tt.SFPSTORE(lreg=a, format=out_format, addr=x) for x in out_addrs], [], [res])]
-  count = {v: sum(ins.src.count(v) for ins in code) for v in sel.consts.values()}
-  consts = sorted((v for v, n in count.items() if n and v.reg is None), key=lambda v: (v is res, -count[v]))
+  count = Counter(v for ins in code for v in ins.src)
+  consts = sorted((v for v in sel.consts.values() if count[v] and v.reg is None), key=lambda v: (v is res, -count[v]))
   free_c = [] if 0 in reserved else [r for r in (12, 13, 14) if r not in reserved]
   cregs = dict(zip((v for v in consts if v is not res and not any(ins.src[i] is v for ins in code for i in ins.vd)), free_c))
   base = ({v: v.reg for v in sel.consts.values() if v.reg is not None} | cregs | held |
@@ -583,26 +577,22 @@ def compile_sfpu(body:LaneExpr, addrs:Sequence[int], formats:Sequence[tt.SfpuFor
     for ins in code:
       sub = {v: Val(v.name) for v in rest[k:] if v in ins.src}
       code_k += [Ins(lambda d, c=v.const: loadi(d, c or 0), [n], []) for v, n in sub.items()]
-      code_k.append(Ins(ins.emit, ins.outs, [sub.get(v, v) for v in ins.src], ins.tied, ins.pins, ins.clobbers, ins.swap))
+      code_k.append(replace(ins,src=[sub.get(v,v) for v in ins.src]) if sub else ins)
     lane_ = [] if sel.lane is None else [sel.lane]
     if (fit := allocate(code_k, [*lane_, *rest[:k]], base)) is None: return None
     words, regs = fit
     return Compiled([*setup, *(w for r, v in zip(regs[len(lane_):], rest[:k]) for w in loadi(r, v.const or 0))],
                     words, regs[0] if lane_ else None, sel.loads, frozenset(regs[len(lane_):]))
 
-  best_1way: Compiled|None = None
-  for k in range(len(rest), -1, -1):
-    if (best_1way := _compile_k(k)) is not None: break
-  if best_1way is not None:
-    if prefer_interleave and sel.lane is None and not sel.table:
-      if interleave2(best_1way, avoid=avoid | frozenset(held.values())) is not None: return best_1way
-      c1 = _est_1way(best_1way.body)
-      open_n = 8 - len(reserved & set(range(8)))
-      for k in range(min(len(rest) - 1, max(0, open_n - 4)), -1, -1):
-        if (cand := _compile_k(k)) is not None and (ilv := interleave2(cand, avoid=avoid | frozenset(held.values()))) is not None:
-          if len(ilv) // 2 < c1: return cand
-          break
-    return best_1way
+  for k in range(len(rest),-1,-1):
+    if (best := _compile_k(k)) is None: continue
+    if not prefer_interleave or sel.lane or sel.table or interleave2(best,avoid=reserved): return best
+    # Trade resident constants for a second issue stream only if it saves cycles.
+    limit = max(0,4-len(reserved & set(range(8))))
+    for j in range(min(k-1,limit),-1,-1):
+      if (cand := _compile_k(j)) and (pair := interleave2(cand,avoid=reserved)):
+        return cand if len(pair)//2 < _est_1way(best.body) else best
+    return best
   live, peak = set[Val](), list[str]()
   for ins in reversed(code):
     live = (live - set(ins.outs)) | {v for v in ins.src if v not in base}
@@ -618,31 +608,24 @@ _NO_INTERLEAVE = frozenset({
   tt.TensixOp.SFPTRANSP, tt.TensixOp.SFPLOADMACRO, tt.TensixOp.SFPCONFIG,
 })
 
-def _word_lregs(w:tt.Tensix) -> set[int]:
-  rs: set[int] = set()
-  if isinstance(w, (tt.SfpuMem, tt.SfpuLoadImm)): rs.add(int(w.lreg))
-  elif isinstance(w, tt.SfpuMad): rs.update((int(w.a), int(w.b), int(w.c), int(w.dest)))
-  elif isinstance(w, tt.SfpuImm16): rs.add(int(w.dest))
-  elif isinstance(w, tt.SfpuAlu):
-    rs.update((int(w.src), int(w.dest)))
-    if w.op in (tt.TensixOp.SFPAND, tt.TensixOp.SFPOR, tt.TensixOp.SFPARECIP) and (w.mode & 1): rs.add(w.imm & 15)
-  elif isinstance(w, tt.SfpuCast): rs.update((int(w.src), int(w.dest)))
-  elif isinstance(w, tt.SfpuStochRnd): rs.update((int(w.b), int(w.src), int(w.dest)))
-  return {r for r in rs if r < 8}
+# Register discovery and renaming must agree, including the operand packed in imm[3:0].
+_REG_FIELDS = {tt.SfpuMem:("lreg",), tt.SfpuLoadImm:("lreg",), tt.SfpuMad:("a","b","c","dest"), tt.SfpuImm16:("dest",),
+               tt.SfpuAlu:("src","dest"), tt.SfpuCast:("src","dest"), tt.SfpuStochRnd:("b","src","dest")}
 
-def _remap_word(w:tt.Tensix, rmap:dict[int, int], d_addr:int) -> tt.Tensix|None:
-  m = lambda r: rmap.get(int(r), int(r))
+def _operands(w):
+  regs = {key:int(getattr(w,key)) for key in _REG_FIELDS.get(type(w),())}
+  if w.op in (tt.TensixOp.SFPAND,tt.TensixOp.SFPOR,tt.TensixOp.SFPARECIP) and w.mode & 1: regs["imm"] = w.imm & 15
+  return regs
+
+def _word_lregs(w): return {r for r in _operands(w).values() if r < 8}
+
+def _remap_word(w,rmap,d_addr):
   if w.op is tt.TensixOp.SFPNOP: return w
-  if isinstance(w, tt.SfpuMem): return w.replace(lreg=m(w.lreg), addr=(w.addr + d_addr) & 1023)
-  if isinstance(w, tt.SfpuLoadImm): return w.replace(lreg=m(w.lreg))
-  if isinstance(w, tt.SfpuMad): return w.replace(a=m(w.a), b=m(w.b), c=m(w.c), dest=m(w.dest))
-  if isinstance(w, tt.SfpuImm16): return w.replace(dest=m(w.dest))
-  if isinstance(w, tt.SfpuAlu):
-    imm = (w.imm & ~15) | m(w.imm & 15) if w.op in (tt.TensixOp.SFPAND, tt.TensixOp.SFPOR, tt.TensixOp.SFPARECIP) and (w.mode & 1) else w.imm
-    return w.replace(imm=imm, src=m(w.src), dest=m(w.dest))
-  if isinstance(w, tt.SfpuCast): return w.replace(src=m(w.src), dest=m(w.dest))
-  if isinstance(w, tt.SfpuStochRnd): return w.replace(b=m(w.b), src=m(w.src), dest=m(w.dest))
-  return None
+  if not (regs := _operands(w)): return None
+  fields = {k:rmap.get(r,r) for k,r in regs.items()}
+  if "imm" in fields: fields["imm"] |= w.imm & ~15
+  if isinstance(w,tt.SfpuMem): fields["addr"] = (w.addr+d_addr) & 1023
+  return w.replace(**fields)
 
 def interleave2(sf:Compiled, *, avoid:frozenset[int]=frozenset(), d_addr:int=2) -> list[tt.Tensix]|None:
   """2-way LReg interleave `sf.body` when <=4 LRegs are used and disjoint partner LRegs exist outside `avoid`."""

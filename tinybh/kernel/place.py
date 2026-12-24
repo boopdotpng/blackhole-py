@@ -1,6 +1,7 @@
 """Physical Dst row tracking and l1_floor-aware L1/Dst ring placement."""
 from __future__ import annotations
 from collections.abc import Iterable
+from collections import defaultdict
 from dataclasses import dataclass, replace
 import functools, math
 from typing import Any, Callable
@@ -103,6 +104,9 @@ class PlacedBuf:
   at: int = -1                   # L1 byte address or Dst logical row (16 * tile_slot)
   phys: frozenset[int] = frozenset()
   core_mask: int = 1             # bitmask of active cores (0..cores-1) that ever touch this buffer
+  trips = property(lambda self: prod(l.trips for l in self.path))
+  faces = property(lambda self: prod(self.buf.shape[:-2]))
+  slots = property(lambda self: self.faces * (2 if wide(self.buf.dtype) else 1))
   l1 = property(lambda self: self.buf.l1)
   is_param = property(lambda self: self.buf.is_param)
   slot_bytes = property(lambda self: self.buf.slot_bytes)
@@ -118,19 +122,29 @@ def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
   return tuple(dict.fromkeys((*s.reads, *s.writes)))
 
 def around(root:Scope, *bufs:Buf) -> tuple[Scope, ...]:
-  path: list[Scope] = [root]
-  want = set(bufs)
-  while len(c:=[x for x in path[-1].body if any(b in want for s in node_stmts(x) for b in stmt_bufs(s))]) == 1 and isinstance(c[0], Scope):
-    path.append(c[0])
+  path = [root]
+  while len(ids := items_in(path[-1], *bufs)) == 1:
+    if not isinstance(child := path[-1].body[ids[0]], Scope): break
+    path.append(child)
   return tuple(path)
 
-def items_in(scope:Scope, b:Buf) -> list[int]:
-  return [i for i, x in enumerate(scope.body) if any(b in stmt_bufs(s) for s in node_stmts(x))]
+def items_in(scope:Scope, *bufs:Buf) -> list[int]:
+  want = set(bufs)
+  return [i for i,x in enumerate(scope.body) if any(want.intersection(stmt_bufs(s)) for s in node_stmts(x))]
 
-def interleaved(root:Scope, x:Buf, y:Buf) -> bool:
-  scope = around(root, x, y)[-1]
-  ix, iy = items_in(scope, x), items_in(scope, y)
-  return not (max(ix) < min(iy) or max(iy) < min(ix))
+def ordered_buffers(scope:Scope, a:PlacedBuf, b:PlacedBuf):
+  """Return the lifetime order of two buffers, or None if they interleave."""
+  x,y = items_in(scope,a.buf), items_in(scope,b.buf)
+  if x[-1] < y[0]: return a,b
+  if y[-1] < x[0]: return b,a
+
+def _uses(prog, bufs):
+  # One ordered index for both allocators. Keep statement positions for happens-before.
+  uses = defaultdict(dict)
+  for i,s in enumerate(prog):
+    for b in stmt_bufs(s):
+      if b in bufs: uses[bufs[b]][i] = s
+  return uses
 
 # **** Core-guard normalization & auto-placement for Dst & L1 ****
 
@@ -216,7 +230,8 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
   bs = [p for p in bufs.values() if not p.l1]
   if not bs: return
   prog = iter_stmts(root.body)
-  idx_of = {s: i for i, s in enumerate(prog)}
+  uses = _uses(prog, bufs)
+  idx_of = {s:i for i,s in enumerate(prog)}
   for p in bs:
     check(p.buf.dtype in FORMATS, f"Dst doesn't hold {p.buf.dtype}: {p.buf.label}")
     check(p.depth in (0, 1, 2), f"Dst has two halves (depth 1 or 2): {p.buf.label}")
@@ -251,28 +266,24 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
       for x in ds[1:]: parent[find(x)] = find(ds[0])
   comps: dict[PlacedBuf, list[PlacedBuf]] = {}
   for p in bs: comps.setdefault(find(p), []).append(p)
-  auto_comps: list[list[PlacedBuf]] = []
+  auto = []
   for comp in comps.values():
-    exp = {p.depth for p in comp if p.depth > 0}
-    if exp:
-      d = next(iter(exp)) if len(exp) == 1 else 1
-      for p in comp:
-        if p.depth == 0: p.depth = d
-      continue
-    loops = len({p.path for p in comp}) == 1 and prod(l.trips for l in comp[0].path) > 1
-    not_acc = all(p.buf not in next(s for s in prog if p.buf in stmt_bufs(s)).reads for p in comp)
-    handoff = any(len({s.risc for s in prog if p.buf in stmt_bufs(s)}) > 1 for p in comp)
-    slots32 = sum(int(prod(p.buf.shape[:-2])) * (2 if wide(p.buf.dtype) else 1) for p in comp)
-    d = 2 if loops and not_acc and handoff and slots32 <= 32 else 1
-    for p in comp: p.depth = d
-    if d == 2: auto_comps.append(comp)
+    explicit = {p.depth for p in comp if p.depth}
+    if explicit: depth = min(explicit)
+    else:
+      loop = len({p.path for p in comp}) == 1 and comp[0].trips > 1
+      carried = any(p.buf in prog[min(uses[p])].reads for p in comp)
+      handoff = any(len({s.risc for s in uses[p].values()}) > 1 for p in comp)
+      depth = 2 if loop and not carried and handoff and sum(p.slots for p in comp) <= 32 else 1
+      if depth == 2: auto.extend(comp)
+    for p in comp: p.depth = p.depth or depth
 
   # Live intervals extended across loops
   loop_spans = [(idx_of[ops[0]],idx_of[ops[-1]]) for l,_ in walk_nodes((root,))
                 if isinstance(l,Scope) and l.is_loop and l.trips > 1 and (ops := iter_stmts(l.body))]
   lives: dict[PlacedBuf, tuple[int, int]] = {}
   for p in bs:
-    idxs = [i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)]
+    idxs = uses[p]
     lo, hi = min(idxs), max(idxs)
     for llo, lhi in loop_spans:
       if any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
@@ -281,17 +292,14 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
 
   fixed = [p for p in bs if p.buf.at is not None]
   todo = [p for p in bs if p.buf.at is None]
-  def place_fixed():
-    for p in fixed:
-      at, dt = int(p.buf.at), p.buf.dtype
-      n, limit = int(prod(p.buf.shape[:-2])), 2 * tiles_per_half(dt) // p.depth
-      check(0 <= at and at + n <= limit, f"{p.buf.label} in slots {at}..{at+n-1}, {limit} fit at depth {p.depth}")
-      p.at, p.phys = 16 * at, footprint(p, at, n)
-  place_fixed()
-  order = sorted(todo, key=lambda p: (-int(prod(p.buf.shape[:-2])) * (2 if wide(p.buf.dtype) else 1), lives[p][0]))
+  for p in fixed:
+    at, limit = p.buf.at, 2 * tiles_per_half(p.buf.dtype) // p.depth
+    check(0 <= at and at+p.faces <= limit, f"{p.buf.label} in slots {at}..{at+p.faces-1}, {limit} fit at depth {p.depth}")
+    p.at, p.phys = 16*at, footprint(p, at, p.faces)
+  order = sorted(todo, key=lambda p: (-p.slots, lives[p][0]))
   def interferes(a:PlacedBuf, b:PlacedBuf) -> bool:
     if (a.core_mask & b.core_mask) == 0: return False
-    return (lives[a][0] <= lives[b][1] and lives[b][0] <= lives[a][1]) or interleaved(root, a.buf, b.buf)
+    return (lives[a][0] <= lives[b][1] and lives[b][0] <= lives[a][1]) or not ordered_buffers(around(root,a.buf,b.buf)[-1],a,b)
   for i, a in enumerate(fixed):
     for b in fixed[:i]:
       check(not (a.overlaps(b) and interferes(a, b)), f"overlapping live Dst allocations: {a.buf.label} and {b.buf.label}")
@@ -300,20 +308,14 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
   def try_place(sharing:bool) -> bool:
     placed = list(fixed)
     for p in order:
-      dt, n, rows = p.buf.dtype, int(prod(p.buf.shape[:-2])), p.buf.shape[-2]
-      limit = 2 * tiles_per_half(dt) // p.depth
-      avoid: set[int] = set()
-      for o in placed:
-        if (o.core_mask & p.core_mask) == 0: continue
-        if not sharing or interferes(o, p): avoid |= o.all_phys
-      cands = list(range(0, limit - n + 1))
-      if p.buf in mixed: cands = [a for a in cands if a % (4 if wide(dt) else 8) == 0]
-      if rows == 1 and n <= 4: cands = [a for a in cands if a % 4 == 0] + [a for a in cands if a % 4 != 0]
+      dt, n = p.buf.dtype, p.faces
+      avoid = set().union(*(o.all_phys for o in placed if o.core_mask & p.core_mask and (not sharing or interferes(o,p))))
+      align = (4 if wide(dt) else 8) if p.buf in mixed else 1
+      cands = range(0, 2 * tiles_per_half(dt) // p.depth - n + 1, align)
+      if p.buf.shape[-2] == 1 and n <= 4: cands = sorted(cands,key=lambda a: a%4 != 0)
       for at in cands:
-        phys = footprint(p, at, n)
-        all_p = phys if p.depth == 1 else phys | {r + HALF for r in phys}
-        if not (all_p & avoid):
-          p.at, p.phys = 16 * at, phys
+        p.at, p.phys = 16*at, footprint(p,at,n)
+        if p.all_phys.isdisjoint(avoid):
           placed.append(p)
           break
       else: return False
@@ -321,10 +323,8 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
 
   for demote in (False, True):
     if demote:
-      if not auto_comps: break
-      for comp in auto_comps:
-        for p in comp: p.depth = 1
-      place_fixed()
+      if not auto: break
+      for p in auto: p.depth = 1
     if try_place(False) or try_place(True): return
   raise CompileError("TT Dst: buffers don't fit in 32 f32 / 64 bf16 tiles")
 
@@ -481,7 +481,7 @@ def check_dst(root:Scope, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   return unseen
 
 def _buf_tag(p:PlacedBuf) -> str:
-  nm = p.buf.name or f"b{p.buf.id}"
+  nm = p.buf.tag
   return f"{nm} ({p.buf.origin})" if p.buf.origin else nm
 
 def _scope_tag(p:PlacedBuf) -> str:
@@ -519,7 +519,7 @@ def _happens_before(root:Scope) -> list[int]:
   return hb
 
 def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, l1_limit:int=L1_END, cores:int=1) -> int:
-  """Core-mask-aware, deterministic L1 allocator from `data_base` up to `l1_limit` with `d=auto` (depth==0) cranking."""
+  """Place scratch rings per core, shrinking auto depth under L1 pressure."""
   bs = [p for p in bufs.values() if p.l1 and not p.is_param]
   limits = (l1_limit,)*cores if isinstance(l1_limit, int) else tuple(l1_limit)
   if len(limits) < cores or not all(DATA_BASE <= x <= L1_END for x in limits): raise ValueError("invalid per-core L1 limits")
@@ -529,41 +529,33 @@ def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, 
   prog = iter_stmts(root.body)
   # A Gather can arrive before the receiving worker reaches this statement.
   incoming = {s.dst.buf for s in prog if isinstance(s, Copy) and isinstance(s.route, Gather)}
-  carries = {p: (p.buf in next(s for s in prog if p.buf in stmt_bufs(s)).reads) for p in bs}
-  riscs = {p: {s.risc for s in prog if p.buf in stmt_bufs(s)} for p in bs}
-  writers = {p: {s.risc for s in prog if p.buf in s.writes} for p in bs}
-  has_tensix = {p: any(r in (UNPACK, PACK) for r in riscs[p]) for p in bs}
+  uses = _uses(prog,bufs)
+  writes = {p:[i for i,s in uses[p].items() if p.buf in s.writes] for p in bs}
+  carries = {p for p in bs if p.buf in prog[min(uses[p])].reads}
+  riscs = {p:{s.risc for s in uses[p].values()} for p in bs}
+  tensix = {p for p in bs if riscs[p] & {UNPACK,PACK}}
   hb = _happens_before(root)
-  use_idxs = {p: [i for i, s in enumerate(prog) if p.buf in stmt_bufs(s)] for p in bs}
-  write_idxs = {p: [i for i, s in enumerate(prog) if p.buf in s.writes] for p in bs}
 
   # Successive multicast waves can be ordered by an UNPACK -> DMA
   # handoff on each worker, followed by a one-time group rendezvous.
-  waves = {p for p in bs if not carries[p] and len(write_idxs[p]) == 1
-           and isinstance((op := prog[write_idxs[p][0]]), Copy) and op.src.buf.dram and isinstance(op.route, Group)
-           and all(z.risc == UNPACK for z in prog if p.buf in z.reads)}
+  waves = {p for p in bs if p not in carries and len(writes[p]) == 1
+           and isinstance((op := prog[writes[p][0]]), Copy) and op.src.buf.dram and isinstance(op.route, Group)
+           and all(z.risc == UNPACK for z in uses[p].values() if p.buf in z.reads)}
 
   # Packed slabs are local to a wave. An add on later K slices is a
   # dependence inside the wave. The final store releases the entire slab
   # before the next wave's first write, including the outer loop backedge.
-  slabs = {p for p in bs if any(isinstance(prog[i], Pack) for i in write_idxs[p])
-           and all(isinstance(prog[i], Pack) or isinstance(prog[i], Copy) and prog[i].route is None for i in use_idxs[p])
-           and isinstance(prog[use_idxs[p][-1]], Copy) and prog[use_idxs[p][-1]].dst.buf.dram}
+  slabs = {p for p in bs if any(isinstance(prog[i], Pack) for i in writes[p])
+           and all(isinstance(prog[i], Pack) or isinstance(prog[i], Copy) and prog[i].route is None for i in uses[p])
+           and isinstance(prog[max(uses[p])], Copy) and prog[max(uses[p])].dst.buf.dram}
 
-  # Initialize flexible `depth=None` (buf.depth is None) rings up to depth=8, capped to fit budget & <256 KiB Tensix zone
-  auto_bufs: set[PlacedBuf] = set()
+  # Start with the deepest useful pipeline. Prefer the 256 KiB Tensix window.
   for p in bs:
-    limit = ends[p]
-    budget = limit - data_base
+    limit, budget = ends[p], ends[p]-data_base
     if p.buf.depth is None:
-      trips = prod(l.trips for l in p.path)
-      if trips > 1 and len(riscs[p]) > 1 and not carries[p] and p.buf not in incoming:
-        cap = (1 << 18) if has_tensix[p] else budget
-        max_d = max(1, min(trips, 8, budget // max(1, p.slot_bytes), max(2, cap // max(1, p.slot_bytes))))
-        p.depth = max_d
-        if max_d > 1: auto_bufs.add(p)
-      else:
-        p.depth = 1
+      cap = (1 << 18) if p in tensix else budget
+      pipeline = len(riscs[p]) > 1 and p not in carries and p.buf not in incoming
+      p.depth = max(1,min(p.trips,8,budget//p.slot_bytes,max(2,cap//p.slot_bytes))) if pipeline else 1
     if p.size > budget:
       raise L1Overflow(f"TT L1: single buffer exceeds {budget / 1024:.0f} KiB budget ({data_base:#x}..{limit:#x}):\n"
                        + _fmt_l1_table([p], cores))
@@ -573,86 +565,62 @@ def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, 
             f"{_buf_tag(p)} at {at:#x}: L1 scratch range is {data_base:#x}..{limit:#x} (64B aligned)")
       p.at = at
 
-  fixed = [p for p in bs if p.at >= 0]
+  fixed = [p for p in bs if p.buf.at is not None]
   for i,p in enumerate(fixed):
     check(not any(p.overlaps(o) for o in fixed[:i]), f"overlapping fixed L1 allocation {p.buf.label}")
 
   def interferes(o:PlacedBuf, b:PlacedBuf) -> bool:
     if (o.core_mask & b.core_mask) == 0: return False
     if o.buf.at is not None or b.buf.at is not None: return True
-    path = around(root, o.buf, b.buf)
+    path = around(root,o.buf,b.buf)
     scope = path[-1]
-    io, ib = items_in(scope, o.buf), items_in(scope, b.buf)
-    if io[0] <= ib[-1] and ib[0] <= io[-1]: return True
-    earlier, later = (o, b) if io[-1] < ib[0] else (b, o)
+    if not (order := ordered_buffers(scope,o,b)): return True
+    earlier,later = order
     if later.buf in incoming: return True
     if earlier in slabs and later in slabs and earlier.depth == later.depth == 1: return False
     if earlier in waves and later in waves and prod(l.trips for l in path) == 1: return False
-    if not all((hb[w] >> u) & 1 for u in use_idxs[earlier] for w in write_idxs[later]): return True
-    if scope is not root and scope.trips > 1 and not (riscs[later] <= writers[earlier]): return True
+    if not all((hb[w] >> u) & 1 for u in uses[earlier] for w in writes[later]): return True
     if scope is root: return False
-    if carries[o] or carries[b]: return True
-    if (o.depth > 1 and o.path[-1] is scope) or (b.depth > 1 and b.path[-1] is scope): return True
-    return False
+    if scope.trips > 1 and not riscs[later] <= {prog[i].risc for i in writes[earlier]}: return True
+    return any(p in carries or p.depth > 1 and p.path[-1] is scope for p in (o,b))
 
-  def shrink_one(cands:list[PlacedBuf]) -> bool:
-    flex = [x for x in cands if x in auto_bufs and x.depth > 1]
-    if not flex: return False
-    # Shrink above-2 first so double-buffering stays intact as long as possible, preferring largest total size
-    above2 = [x for x in flex if x.depth > 2]
-    pick = max(above2 or flex, key=lambda x: (x.size, x.depth))
+  def shrink(cands):
+    # Preserve double buffering as long as possible, then shrink the largest ring.
+    flex = (p for p in cands if p.buf.depth is None and p.depth > 1)
+    if not (pick := max(flex,key=lambda p:(p.depth>2,p.size,p.depth),default=None)): return False
     pick.depth -= 1
     return True
 
+  # Workers with identical budgets and buffers have identical live sets.
+  seen = set()
+  for cid,limit in enumerate(limits[:cores]):
+    active = tuple(p for p in bs if p.core_mask >> cid & 1)
+    if (limit,active) in seen: continue
+    seen.add((limit,active))
+    budget = limit-data_base
+    spans = {p:(0,len(prog)) if p in carries or p.buf.at is not None or p.buf in incoming else (min(uses[p]),max(uses[p])) for p in active}
+    for i in sorted({lo for lo,_ in spans.values()}):
+      live = [p for p,(lo,hi) in spans.items() if lo <= i <= hi]
+      while (size := sum(p.size for p in live)) > budget:
+        if shrink(live): continue
+        cx,cy = divmod(cid,GRID_ROWS)
+        raise L1Overflow(f"TT L1: core({cx},{cy}) needs {size/1024:.1f} KiB > {budget/1024:.0f} KiB budget "
+                         f"({data_base:#x}..{limit:#x}):\n" + _fmt_l1_table(live,cores))
+
+  todo = [p for p in bs if p.buf.at is None]
   while True:
-    for p in bs:
-      if p.buf.at is None: p.at = -1
-    todo = [p for p in bs if p.at < 0]
-    if not todo: return max((p.at + p.size for p in bs), default=data_base)
-
-    # Early fail-fast per-core peak-liveness check (shrinks flexible d=auto rings before raising L1Overflow)
-    seen_sets: set[frozenset[int]] = set()
-    retried = False
-    for cid in range(max(1, cores)):
-      active = [p for p in bs if (p.core_mask >> cid) & 1]
-      if not active: continue
-      limit = limits[cid]
-      budget = limit - data_base
-      key = frozenset([limit, *(p.buf.id for p in active)])
-      if key in seen_sets: continue
-      seen_sets.add(key)
-      spans = {p: (min(use_idxs[p]), max(use_idxs[p])) for p in active}
-      for i in range(len(prog)):
-        live = [p for p in active if spans[p][0] <= i <= spans[p][1] or carries[p] or p.buf.at is not None or p.buf in incoming]
-        live_sz = sum(p.size for p in live)
-        if live_sz > budget:
-          if shrink_one(live): retried = True; break
-          cx, cy = divmod(cid, GRID_ROWS)
-          raise L1Overflow(
-            f"TT L1: core({cx},{cy}) needs {live_sz / 1024:.1f} KiB > {budget / 1024:.0f} KiB budget "
-            f"({data_base:#x}..{limit:#x}):\n" + _fmt_l1_table(live, cores))
-      if retried: break
-    if retried: continue
-
-    # Deterministic single-pass first-fit: prioritize <=256 KiB Tensix-accessed buffers into the fast static-config zone
-    ordered = sorted(todo, key=lambda p: (p.size > (1 << 18), not has_tensix[p], -p.size))
-    placed = [p for p in bs if p.at >= 0]
-    for p in ordered:
-      limit = ends[p]
-      budget = limit - data_base
-      others = sorted((o for o in placed if interferes(o, p)), key=lambda o: o.at)
-      at = data_base
-      for o in others:
-        if at + p.size <= o.at: break
-        at = max(at, round_up(o.at + o.size, 64))
-      p.at = at
+    placed = fixed.copy()
+    for p in sorted(todo, key=lambda p: (p.size > (1 << 18), p not in tensix, -p.size)):
+      others = [o for o in placed if interferes(o,p)]
+      p.at = data_base
+      for o in sorted(others,key=lambda o:o.at):
+        if p.at+p.size <= o.at: break
+        p.at = max(p.at, round_up(o.at+o.size,64))
+      if p.at+p.size > ends[p]:
+        clash = [*others,p]
+        if shrink(clash): break
+        raise L1Overflow(f"TT L1: placement of {_buf_tag(p)} reaches {p.at+p.size:#x} > {ends[p]:#x} "
+                         f"(budget {(ends[p]-data_base)/1024:.0f} KiB; interfering set = {sum(x.size for x in clash)/1024:.1f} KiB):\n"
+                         + _fmt_l1_table(clash,cores))
       placed.append(p)
-      if p.at + p.size > limit:
-        clash = [o for o in placed if o is p or interferes(o, p)]
-        if shrink_one(clash): retried = True; break
-        raise L1Overflow(
-          f"TT L1: placement of {_buf_tag(p)} reaches {p.at + p.size:#x} > {limit:#x} "
-          f"(budget {budget / 1024:.0f} KiB; interfering set = {sum(x.size for x in clash) / 1024:.1f} KiB):\n"
-          + _fmt_l1_table(clash, cores))
-    if not retried:
-      return max(p.at + p.size for p in bs)
+    else: return max(p.at+p.size for p in placed)

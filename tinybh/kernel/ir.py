@@ -187,10 +187,9 @@ def maximum(a,b): return _extreme("max",a,b)
 def minimum(a,b): return _extreme("min",a,b)
 
 def iter_lane(root:LaneExpr) -> list[LaneExpr]:
-  seen, order = set[LaneExpr](), list[LaneExpr]()
+  order = []
+  @functools.cache
   def walk(u:LaneExpr):
-    if u in seen: return
-    seen.add(u)
     for c in u.children(): walk(c)
     order.append(u)
   walk(root)
@@ -510,20 +509,6 @@ def face_shape(v:View) -> tuple[int, ...]:
     return v.shape[1], v.shape[0], 16
   return v.shape
 
-def _transpose_bases(nodes:Iterable[Node]) -> dict[Stmt, int]:
-  """Find each SrcB producer that must stage at base=16 for a same-block Transpose."""
-  bases: dict[Stmt, int] = {}
-  def block(body):
-    transpose = False
-    for s in reversed(body):
-      if isinstance(s, Scope): block(s.body); continue
-      if isinstance(s, Transpose): transpose = True
-      elif effect(s).gives == SRCB and transpose:
-        bases[s] = 16; transpose = False
-    if transpose: raise ValueError("b.T() must be in the block that loads SrcB")
-  block(tuple(nodes))
-  return bases
-
 def infer_releases(nodes:Iterable[Node]) -> tuple[Node, ...]:
   """Walk backwards. A bank borrowed by a scope stays live until after its last visit."""
   def borrowed(body):
@@ -554,23 +539,19 @@ def infer_releases(nodes:Iterable[Node]) -> tuple[Node, ...]:
 def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[Node, ...], dict[Stmt, Resolved]]:
   """Check affine bank ownership, optionally rewrite default phases / Dst->Dst bcast, and compute Resolved metadata."""
   from math import prod
-  seq = tuple(nodes)
-  bases = _transpose_bases(seq)
   bank: dict[int, tuple[DType, int, int, int]] = {}
   resolved: dict[Stmt, Resolved] = {}
   def stage(key, dt, shape, base):
     tiles, rows = prod(shape[:-2]), shape[-2]
     if rows not in (1, 2, 4, 8, 16) or tiles * rows > 64 or tiles > 4: raise ValueError(f"{name}: source bank shape {shape}")
     bank[key] = (dt, tiles, rows, base)
-  def check_stmt(s):
+  def check_stmt(s, base):
     if isinstance(s, Unpack):
       f = cfg.DTYPE_FMT[dtype_fmt_name(s.src.dtype)]
-      base = bases.get(s, 0)
       if s.dst is None: stage(1 << s.unit, s.src.dtype, face_shape(s.src), base)
       resolved[s] = Resolved(in_fmt=f.l1_fmt.name, out_fmt=(f.l1_fmt if s.dst is not None else f.src_fmt).name, base=base)
     elif isinstance(s, Mov):
       if isinstance(s.src, View):
-        base = bases.get(s, 0)
         if not s.bcast: stage(s.dst, s.src.dtype, s.src.shape, base)
         resolved[s] = Resolved(base=base)
       else:
@@ -584,7 +565,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       x, y = dtype_fmt_name(a), dtype_fmt_name(b)
       fa, fb = cfg.DTYPE_FMT[x], cfg.DTYPE_FMT[y]
       if fa.exp_bits != fb.exp_bits: raise ValueError(f"{name}: SrcA and SrcB have different exponent widths")
-      nt, rows = prod(s.dst.shape[:-2]), s.dst.shape[-2]
+      nt, rows = s.dst.faces, s.dst.rows
       if isinstance(s, Mvmul):
         if ra != 16 or (nt, rows) != (na * nb, 1 if s.pool else rb):
           raise ValueError(f"{name}: incompatible matrix shapes A({na},{ra}) B({nb},{rb}) Dst{ s.dst.shape }")
@@ -609,6 +590,14 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       resolved[s] = Resolved(in_fmt=inf.name, out_fmt=cfg.DTYPE_FMT[dtype_fmt_name(s.dst.dtype)].l1_fmt.name)
     return s
   def walk(body):
+    # Transpose needs its SrcB producer at base 16 in this same block.
+    transposed, src_b = set(), None
+    for s in body:
+      if isinstance(s,Scope): continue
+      if effect(s).gives == SRCB: src_b = s
+      if isinstance(s,Transpose):
+        if src_b is None: raise ValueError("b.T() must be in the block that loads SrcB")
+        transposed.add(src_b)
     out = []
     for s in body:
       if isinstance(s, Scope):
@@ -619,7 +608,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
         continue
       e = effect(s)
       _bank_step(s, sum(bank))
-      inst = check_stmt(s)
+      inst = check_stmt(s, 16 if s in transposed else 0)
       if rewrite and not isinstance(inst, Release):
         if (isinstance(inst, Mov) and inst.bcast and inst.src == SRCB and inst.release == SRCB and out
             and isinstance(out[-1], Mov) and out[-1].dst == SRCB):
@@ -629,7 +618,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       for b in (SRCA, SRCB):
         if e.release & b: del bank[b]
     return tuple(out)
-  out = walk(seq)
+  out = walk(tuple(nodes))
   if bank: raise ValueError(f"{name}: unreleased source banks")
   return out, resolved
 

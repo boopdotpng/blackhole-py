@@ -8,7 +8,7 @@ In order:
                 dynamic word pushes, and RV32 control flow into an RV32Builder."""
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, cast
+from typing import Iterable, cast
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.cfg import Field, Set
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, _fits12, _i, _s32
@@ -113,24 +113,12 @@ def _iter_items(b:list[TxItem]) -> Iterable[TxItem]:
 def _wants(b:list[TxItem]) -> list[dict[Field, Sym|int]]:
   return [w for x in _iter_items(b) if (w := _config_want(x))]
 
-def _sfpu_word_writes(w:tt.Tensix) -> tuple[int, bool]:
-  """Return (bitmask of LReg 0..7 written by `w`, True if `w` mutates SFPCONFIG / LoadMacroConfig / L12..L14)."""
-  if not w.is_sfpu: return 0, False
-  if w.op is O.SFPCONFIG: return 0, True
-  if w.op is O.SFPLOADMACRO:
-    vd = (int(cast(tt.SfpuMem, w).lreg) & 3) | ((cast(tt.SfpuMem, w).addr & 1) << 2)
-    return 1 << vd, False
-  if hasattr(w, "dest") and int(cast(Any, w).dest) >= 12: return 0, True
-  return w.lreg_writes & 0xFF, False
-
-def _sfpu_body_clobbers(b:list[TxItem]) -> tuple[int, bool]:
-  mask, cfg_w = 0, False
-  for x in _iter_items(b):
-    if isinstance(x, TxWord):
-      if x.dyn is not None and x.word.is_sfpu: cfg_w = True
-      m, c = _sfpu_word_writes(x.word)
-      mask |= m; cfg_w |= c
-  return mask, cfg_w
+def _clobbers(w:tt.Tensix, setup:TxSfpuSetup) -> bool:
+  """A macro writes the lane selected by the low lreg bits and the address parity."""
+  if not w.is_sfpu: return False
+  if w.op is O.SFPCONFIG or getattr(w,"dest",0) >= 12: return True
+  mask = 1 << ((w.lreg & 3) | ((w.addr & 1) << 2)) if w.op is O.SFPLOADMACRO else w.lreg_writes & 255
+  return any(mask >> r & 1 for r in setup.keeps)
 
 def _map_tx(b:list[TxItem], fn) -> list[TxItem]:
   out: list[TxItem] = []
@@ -155,15 +143,13 @@ def hoist(b:list[TxItem]) -> list[TxItem]:
       if up:
         out.extend(tx_configs(up))
         body = _map_tx(body, lambda z: tx_configs({f: v for f, v in w.items() if f not in up}) if (w := _config_want(z)) else [z])
-      # Hoist unique loop-invariant SFPU setup (LoadMacroConfig, LUT tables, L12..L14 consts) out of loops
       if isinstance(x, TxLoop):
-        keys = {tuple(map(int, s.words)): s for s in _iter_items(body) if isinstance(s, TxSfpuSetup)}
-        if len(keys) == 1:
-          key, su = next(iter(keys.items()))
-          wmask, cfg_w = _sfpu_body_clobbers(body)
-          if not cfg_w and not any((wmask >> r) & 1 for r in su.keeps):
+        setups = {(u.words,u.keeps):u for u in _iter_items(body) if isinstance(u,TxSfpuSetup)}
+        if len(setups) == 1:
+          su, = setups.values()
+          if not any(_clobbers(u.word,su) or u.dyn is not None and u.word.is_sfpu for u in _iter_items(body) if isinstance(u,TxWord)):
             out.append(su)
-            body = _map_tx(body, lambda z: [] if isinstance(z, TxSfpuSetup) and tuple(map(int, z.words)) == key else [z])
+            body = _map_tx(body,lambda u: [] if isinstance(u,TxSfpuSetup) else [u])
       out.append(replace(x,body=body))
     else:
       out.append(x)
@@ -176,22 +162,21 @@ class State:
   cfg: cfg.ConfigState
   held: dict[Field, Sym|int] = field(default_factory=dict)
   busy: int = 0
-  busy_tiles: dict[int, int] = field(default_factory=lambda: {int(W.MATH): 0, int(W.SFPU): 0, int(W.PACK0): 0})
+  busy_tiles: dict[int, int] = field(default_factory=lambda: dict.fromkeys(_STALL_FOR,0))
   sfpu: tt.Tensix|None = None
-  sfpu_setup: tuple[int, ...]|None = None
-  sfpu_keeps: frozenset[int] = frozenset()
+  setup: TxSfpuSetup|None = None
   sfpu_drain: int = 0
   def merge(self, other:State):
     self.busy |= other.busy
     for u in self.busy_tiles: self.busy_tiles[u] |= other.busy_tiles[u]
     self.cfg.dirty_readers |= other.cfg.dirty_readers
     self.sfpu_drain = max(self.sfpu_drain, other.sfpu_drain)
-    if self.sfpu_setup != other.sfpu_setup: self.sfpu_setup, self.sfpu_keeps = None, frozenset()
+    if self.setup != other.setup: self.setup = None
   def copy(self) -> State:
-    return State(self.cfg.copy(), dict(self.held), self.busy, dict(self.busy_tiles), self.sfpu, self.sfpu_setup, self.sfpu_keeps, self.sfpu_drain)
+    return replace(self,cfg=self.cfg.copy(),held=self.held.copy(),busy_tiles=self.busy_tiles.copy())
 
 def stall_for(w:tt.Tensix, busy:int, busy_tiles:dict[int, int], dst_mask:int=-1) -> tuple[int, int]:
-  """Units `w` must wait for, and the STALLWAIT stall class (physical Dst row tracking allows disjoint FPU+SFPU overlap!)."""
+  """Disjoint Dst rows allow FPU and SFPU to overlap."""
   if w.op is O.SEMPOST: return busy, _SYNC_STALL
   if w.op is O.ZEROACC:
     # Dst.md: ZEROACC in the same cycle as SFPSTORE drops DstRowValid even on the other half
@@ -199,10 +184,7 @@ def stall_for(w:tt.Tensix, busy:int, busy_tiles:dict[int, int], dst_mask:int=-1)
     return wait, int(S.MATH) if wait else 0
   unit = int(w.unit)
   if not (unit & _MSP): return 0, 0
-  wait = 0
-  for other in (int(W.MATH), int(W.SFPU), int(W.PACK0)):
-    if other != unit and (busy & other) and (busy_tiles.get(other, -1) & dst_mask):
-      wait |= other
+  wait = sum(u for u in _STALL_FOR if u != unit and busy & u and busy_tiles.get(u,-1) & dst_mask)
   return wait, _STALL_FOR[unit] if wait else 0
 
 def finish(b:list[TxItem], st:State) -> list[TxItem]:
@@ -263,8 +245,7 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
     st.cfg.mark_ran(int(w.unit))
     if w.is_sfpu:
       st.sfpu = w
-      wm, wc = _sfpu_word_writes(w)
-      if wc or any((wm >> r) & 1 for r in st.sfpu_keeps): st.sfpu_setup = None; st.sfpu_keeps = frozenset()
+      if st.setup and _clobbers(w,st.setup): st.setup = None
       if w.op is O.SFPNOP and st.sfpu_drain > 0: st.sfpu_drain -= 1
     elif st.sfpu_drain > 0 and not (int(w.unit) & _MSP):
       st.sfpu_drain -= 1
@@ -303,11 +284,10 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
     elif isinstance(x, TxSfpuDrain):
       st.sfpu_drain = max(st.sfpu_drain, x.cycles)
     elif isinstance(x, TxSfpuSetup):
-      key = tuple(map(int, x.words))
-      if key and st.sfpu_setup != key:
+      if x.words and st.setup != x:
         flush_drain()
         for w in x.words: issue(TxWord(w,dst_mask=0))
-        st.sfpu_setup, st.sfpu_keeps = key, x.keeps
+        st.setup = x
     elif isinstance(x, TxSettle):
       if st.busy: out.extend(tx(tt.STALLWAIT(stall=S.SYNC, wait=st.busy)))
       clear(st.busy)
@@ -434,67 +414,41 @@ def form_mops(b:list[TxItem], rep:Replay, risc:int, name:str|None=None, warnings
 # **** Pass 4: encode into RV32Builder ****
 
 def emit_to_rv32(items:list[TxItem], b:RV32Builder):
-  nop = _i(0x13, 0)
-  run: list[int] = []
-  def flush():
-    if run:
-      b.words(*run)
-      run.clear()
-  def go(seq:list[TxItem]):
-    for x in seq:
-      if isinstance(x, TxRecord):
-        # Fused inline pushes corrupt sync unit's in-flight instruction count (PushTensixInstruction.md): pad with RV32 NOPs.
-        run.append(nop)
-        for w in tt.replay_record([cast(tt.Tensix, tt.decode(v)) for v in x.words], x.at):
-          run.extend((tt.inline(int(w)), nop))
-      elif isinstance(x, TxWord):
-        if x.dyn is None:
-          run.append(tt.inline(int(x.word)))
-        else:
-          flush()
-          v = b.eval_sym(x.dyn)
-          cw = _s32(int(x.word))
-          rd = b.vreg()
-          b.emit(RInst("ori",rd,v,imm=cw) if _fits12(cw) else RInst("or",rd,v,b.li(cw)))
-          b.emit(RInst("push_word", rs1=rd))
-      elif isinstance(x, TxDrain):
-        flush()
+  nop, run = _i(0x13,0), []
+  for x in items:
+    if isinstance(x,TxRecord):
+      # Fused inline pushes corrupt the sync unit's in-flight count. Pad REPLAY with RV32 NOPs.
+      run.append(nop)
+      for w in tt.replay_record([tt.decode(v) for v in x.words],x.at): run.extend((tt.inline(int(w)),nop))
+      continue
+    if isinstance(x,TxWord) and x.dyn is None:
+      run.append(tt.inline(int(x.word)))
+      continue
+    b.words(*run)
+    run.clear()
+    if isinstance(x,TxLoop): b.loop(x.var,x.n,lambda _: emit_to_rv32(x.body,b))
+    elif isinstance(x,TxWhen): b.gate(x.cond,lambda: emit_to_rv32(x.body,b))
+    elif isinstance(x,TxWord):
+      v,cw = b.eval_sym(x.dyn), _s32(int(x.word))
+      rd = b.op("ori",v,imm=cw) if _fits12(cw) else b.op("or",v,b.li(cw))
+      b.emit(RInst("push_word",rs1=rd))
+    else:
+      if isinstance(x,TxDrain):
         base = b.li(cfg.PC_BUF)
-        b.st(base, ZERO, x.reg)
-        v = b.ld(base, x.reg)
-        b.emit(RInst("andi", rd=b.vreg(), rs1=v, imm=0))
-        b.emit(RInst("fence"))
-      elif isinstance(x, TxMopLoad):
-        flush()
+        b.st(base,ZERO,x.reg)
+        b.op("andi",b.ld(base,x.reg),imm=0)
+      elif isinstance(x,TxMopLoad):
         base = b.li(cfg.MOP_CFG)
-        for i,w in enumerate(x.words): b.st(base, b.li(_s32(w)), 4*i)
+        for i,w in enumerate(x.words): b.st(base,b.li(_s32(w)),4*i)
+      elif isinstance(x,TxWaitCtr):
+        target, top = b.eval_sym(x.target), b.label("wait_")
+        b.emit(RInst("label",label=top))
         b.emit(RInst("fence"))
-      elif isinstance(x, TxWaitCtr):
-        flush()
-        treg = b.eval_sym(x.target)
-        l_top = b.label("wait_")
-        b.emit(RInst("label", label=l_top))
-        b.emit(RInst("fence"))
-        v = b.ld(ZERO, x.addr)
-        b.emit(RInst("blt", rs1=v, rs2=treg, label=l_top))
-        b.emit(RInst("fence"))
-      elif isinstance(x, TxStoreCtr):
-        flush()
-        b.st(ZERO, b.eval_sym(x.val), x.addr)
-        b.emit(RInst("fence"))
-      elif isinstance(x, TxLoop):
-        flush()
-        def body(_=None):
-          go(x.body)
-          flush()
-        b.loop(x.var, x.n, body)
-      elif isinstance(x, TxWhen):
-        flush()
-        b.gate(x.cond, lambda: (go(x.body), flush()))
-      else:
-        raise TypeError(f"unlowered TRISC item {type(x).__name__}")
-  go(items)
-  flush()
+        b.emit(RInst("blt",rs1=b.ld(ZERO,x.addr),rs2=target,label=top))
+      elif isinstance(x,TxStoreCtr): b.st(ZERO,b.eval_sym(x.val),x.addr)
+      else: raise TypeError(f"unlowered TRISC item {type(x).__name__}")
+      b.emit(RInst("fence"))
+  b.words(*run)
 
 def lower_trisc(stream:list[TxItem], risc:int, b:RV32Builder, reserved:int=0, *, name:str|None=None,
                 warnings:list[str]|None=None) -> list[TxItem]:

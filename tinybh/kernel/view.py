@@ -2,7 +2,8 @@
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from inspect import Parameter, signature
-from itertools import combinations
+from itertools import accumulate, combinations
+from operator import mul
 from enum import Enum
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
@@ -32,13 +33,7 @@ def check_range(dtype:DType, bounds:Range|None):
       raise ValueError("value_range requires a nonempty 32-bit integer interval [lo, hi)")
 
 def _contiguous_strides(shape:tuple[int|Sym, ...]) -> tuple[int|Sym, ...]:
-  if not shape: return ()
-  out: list[int|Sym] = [1] * len(shape)
-  acc: int|Sym = 1
-  for i in range(len(shape) - 1, -1, -1):
-    out[i] = acc
-    acc = acc * shape[i]
-  return tuple(out)
+  return tuple(accumulate(shape[:0:-1], mul, initial=1))[::-1] if shape else ()
 
 def stored_rows(rows:int, dtype:DType) -> int:
   if dtype is dtypes.bfp8: return rows * 17 // 16
@@ -112,6 +107,8 @@ class View:
       raise ValueError(f"expected a 32-bit L1 scalar, got {self.render()}")
     lo, hi = (self.buf.value_range if self.dtype == self.buf.dtype else None) or (-2**31, 2**31)
     return Var(f"sc_{self.buf.id}", lo, hi - 1, "scalar", ref=self)
+  faces = property(lambda self: int(prod(self.shape[:-2])))
+  rows = property(lambda self: int(self.shape[-2]))
   ndim = property(lambda self: len(self.shape))
   space = property(lambda self: self.buf.space)
   numel = property(lambda self: prod(self.shape) if self.shape else 1)
@@ -119,54 +116,45 @@ class View:
 
   def __getitem__(self, idx) -> View:
     idxs = idx if isinstance(idx, tuple) else (idx,)
-    # Expand Ellipsis
     if any(x is Ellipsis for x in idxs):
       pos = idxs.index(Ellipsis)
-      fill = self.ndim - (len(idxs) - 1)
-      if fill < 0: raise IndexError(f"too many indices for shape {self.shape}")
-      idxs = idxs[:pos] + (slice(None),) * fill + idxs[pos + 1:]
+      idxs = idxs[:pos] + (slice(None),) * (self.ndim+1-len(idxs)) + idxs[pos+1:]
     if len(idxs) > self.ndim: raise IndexError(f"too many indices ({len(idxs)}) for shape {self.shape}")
-    idxs = idxs + (slice(None),) * (self.ndim - len(idxs))
-    new_shape: list[int|Sym] = []
-    new_strides: list[int|Sym] = []
-    off = self.offset
-    checks = list(self.checks)
-    def require(cond:Sym):
-      if not cond.vmin: checks.append(cond)
+    idxs += (slice(None),) * (self.ndim-len(idxs))
+    shape, strides, off, checks = [], [], self.offset, list(self.checks)
+    def require(*conds): checks.extend(c for c in conds if not c.vmin)
+    def bound(dim, x, default, name):
+      if x is None: return default
+      val = dim+x if isinstance(x,int) and x<0 else x
+      if isinstance(dim,int) and isinstance(val,int) and not 0 <= val <= dim:
+        raise IndexError(f"slice {name} {x} out of bounds for dim {dim} in {self.render()}")
+      return val
     for dim, stride, ix in zip(self.shape, self.strides, idxs):
       if isinstance(ix, slice):
         step = 1 if ix.step is None else ix.step
         if not isinstance(step, int) or step <= 0: raise ValueError(f"only positive integer slice steps supported, got {step}")
-        start = 0 if ix.start is None else (dim + ix.start if isinstance(ix.start, int) and ix.start < 0 else ix.start)
-        stop = dim if ix.stop is None else (dim + ix.stop if isinstance(ix.stop, int) and ix.stop < 0 else ix.stop)
-        if isinstance(dim, int):
-          if isinstance(start, int) and not (0 <= start <= dim): raise IndexError(f"slice start {ix.start} out of bounds for dim {dim} in {self.render()}")
-          if isinstance(stop, int) and not (0 <= stop <= dim): raise IndexError(f"slice stop {ix.stop} out of bounds for dim {dim} in {self.render()}")
-        require(sym(start) >= 0)
-        require(sym(stop) <= dim)
-        length = (stop - start + (step - 1)) // step if step > 1 else stop - start
-        if isinstance(length, Const): length = int(length.val)
-        if isinstance(length, int) and length < 0: raise IndexError(f"empty/negative slice {ix} for dim {dim} in {self.render()}")
-        off = off + sym(start) * sym(stride)
-        new_shape.append(length)
-        ns = stride * step
-        new_strides.append(int(ns.val) if isinstance(ns, Const) else ns)
+        start, stop = bound(dim,ix.start,0,"start"), bound(dim,ix.stop,dim,"stop")
+        require(sym(start) >= 0, sym(stop) <= dim)
+        length = (stop-start+(step-1))//step if step>1 else stop-start
+        if isinstance(length,Const): length = int(length)
+        if isinstance(length,int) and length<0: raise IndexError(f"empty/negative slice {ix} for dim {dim} in {self.render()}")
+        shape.append(length)
+        ns = stride*step
+        strides.append(int(ns) if isinstance(ns,Const) else ns)
+        ix = start
       else:
         if isinstance(ix, View):
           if not dtypes.is_int(ix.dtype): raise TypeError("indirect indexing requires an integer")
           ix = ix._scalar()
-        orig_ix = ix
-        if isinstance(ix, int) and ix < 0: ix = dim + ix
-        if isinstance(dim, int):
-          if isinstance(ix, int) and not (0 <= ix < dim): raise IndexError(f"index {orig_ix} out of bounds for dim {dim} in {self.render()}")
-          if isinstance(ix, Const) and not (0 <= int(ix.val) < dim): raise IndexError(f"index {ix.val} out of bounds for dim {dim} in {self.render()}")
-          if isinstance(ix, Sym) and (ix.vmax < 0 or ix.vmin >= dim):
-            raise IndexError(f"index {ix.render()} (bounds [{ix.vmin}, {ix.vmax}]) out of bounds for dim {dim} in {self.render()}")
-        require(sym(ix) >= 0)
-        require(sym(ix) < dim)
-        off = off + sym(ix) * sym(stride)
-    self._check_tail(tuple(new_shape),tuple(new_strides))
-    return replace(self, shape=tuple(new_shape), offset=off, strides=tuple(new_strides), checks=tuple(checks))
+        orig = ix
+        ix = sym(dim+ix if isinstance(ix,int) and ix<0 else ix)
+        if isinstance(dim,int) and (ix.vmax<0 or ix.vmin>=dim):
+          desc = str(orig) if isinstance(ix,Const) else f"{ix} (bounds [{ix.vmin}, {ix.vmax}])"
+          raise IndexError(f"index {desc} out of bounds for dim {dim} in {self.render()}")
+        require(ix >= 0, ix < dim)
+      off += sym(ix) * stride
+    self._check_tail(tuple(shape),tuple(strides))
+    return replace(self, shape=tuple(shape), offset=off, strides=tuple(strides), checks=tuple(checks))
 
   def permute(self, order:tuple[int, ...]) -> View:
     if sorted(order) != list(range(self.ndim)): raise ValueError(f"invalid permute {order} for ndim {self.ndim}")
@@ -184,11 +172,12 @@ class View:
       target = tuple(rem if d == -1 else d for d in target)
     if int(prod(target)) != int(self.numel): raise ValueError(f"reshape changes element count: {self.shape} -> {target}")
     if target == self.shape: return self
-    self._check_tail(target, _contiguous_strides(target))
+    contiguous = _contiguous_strides(target)
+    self._check_tail(target, contiguous)
     # Coalesce contiguous runs of the current view, then split them across target dims.
     runs = self.runs()
     if not runs or len(runs) == 1 and runs[0][1] == 1:
-      return replace(self, shape=target, strides=_contiguous_strides(target))
+      return replace(self, shape=target, strides=contiguous)
     # General strided reshape: match runs from innermost outward
     strides = []
     remaining, stride = runs.pop()
@@ -227,9 +216,13 @@ class View:
         out.append((dim, stride))
     return out
 
-  def is_contiguous(self) -> bool:
-    r = self.runs()
-    return not r or (len(r) == 1 and r[0][1] == 1)
+  def row_runs(self):
+    """Strided outer dimensions and the number of contiguous elements per row."""
+    runs = self.runs()
+    width = runs.pop()[0] if runs and runs[-1][1] == 1 else 1
+    return runs, width
+
+  def is_contiguous(self) -> bool: return not self.row_runs()[0]
 
   def extent_bytes(self) -> int|Sym:
     """Byte span from first accessed element to one past last accessed element."""

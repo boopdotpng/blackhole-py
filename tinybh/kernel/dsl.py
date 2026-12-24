@@ -15,7 +15,7 @@ from tinybh.kernel.ir import (Barrier, Copy, Elw, Fill, Gather, Group, Kernel, L
                               Pack, SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Transpose, Unpack, as_faces, bind_lane,
                               face_shape, lane_refs, resolve_choreography)
 from tinybh.kernel.sym import Const, Index, Sym, Var, is_core_only, sym
-from tinybh.kernel.view import Buf, Pad, ROW_MAJOR, Signature, Spec, TILED, View
+from tinybh.kernel.view import Buf, Pad, ROW_MAJOR, Signature, Spec, TILED, View, _contiguous_strides
 
 Broadcast = tt.Broadcast
 F32, BF16, F16, I32 = dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.i32
@@ -305,12 +305,8 @@ def shard(*dims, skew=None):
     idx = base + step
     if len(dims) == 1: yield idx
     else:
-      stride, out = prod(dims), []
-      for d in dims:
-        stride //= d
-        q = idx // stride if stride > 1 else idx
-        out.append(q % d if out else q)
-      yield tuple(out)
+      strides = _contiguous_strides(dims)
+      yield (idx//strides[0], *(idx//s % d for s,d in zip(strides[1:],dims[1:])))
 
 def grid_2d(mb, nb, *, step=(1, 1)):
   rm, rn = step

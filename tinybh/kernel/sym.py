@@ -3,7 +3,7 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass
 from typing import Any, Iterator
-from functools import lru_cache
+from functools import lru_cache, reduce
 
 def sym(x:int|bool|Sym) -> Sym:
   if isinstance(x, Index): return x.expr
@@ -17,21 +17,18 @@ def _pair(op):
 class Sym:
   """Base class for immutable integer/boolean symbolic expressions."""
   __slots__ = ()
-  @property
-  def bounds(self) -> tuple[int, int]: raise NotImplementedError
+  _bounds: tuple[int,int]
+  bounds = property(lambda self: self._bounds)
   vmin = property(lambda self: self.bounds[0])
   vmax = property(lambda self: self.bounds[1])
   is_bool = property(lambda self: False)
   is_const = property(lambda self: isinstance(self, Const))
-  def __bool__(self) -> bool:
-    lo, hi = self.bounds
-    if lo == hi: return bool(lo)
-    raise ValueError(f"cannot determine truth value of symbolic expression {self.render()} (bounds [{lo}, {hi}])")
   def __int__(self) -> int:
-    lo, hi = self.bounds
-    if lo == hi: return int(lo)
-    raise ValueError(f"cannot convert symbolic expression {self.render()} to int (bounds [{lo}, {hi}])")
-  def __index__(self) -> int: return int(self)
+    lo,hi = self.bounds
+    if lo != hi: raise ValueError(f"expected a constant, got {self} (bounds [{lo}, {hi}])")
+    return int(lo)
+  __index__ = __int__
+  def __bool__(self): return bool(int(self))
 
   __add__, __radd__ = _pair("+")
   __sub__, __rsub__ = _pair("-")
@@ -78,14 +75,11 @@ class Sym:
 class Const(Sym):
   val: int|bool
   is_bool = property(lambda self: isinstance(self.val, bool))
-  @property
-  def bounds(self) -> tuple[int, int]:
-    v = int(self.val)
-    return (v, v)
+  bounds = property(lambda self: (int(self.val),)*2)
   def vars(self) -> frozenset[Var]: return frozenset()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym: return self
   def eval(self, env:dict[str|Var, int]) -> int|bool: return self.val
-  def render(self) -> str: return "true" if self.val is True else "false" if self.val is False else str(self.val)
+  def render(self) -> str: return str(self.val).lower()
 
 @dataclass(frozen=True, slots=True)
 class Var(Sym):
@@ -114,7 +108,6 @@ class Bin(Sym):
   @property
   def is_bool(self) -> bool:
     return self.op in ("<", "==", "!=") or (self.op in ("&", "|", "^") and self.a.is_bool and self.b.is_bool)
-  bounds = property(lambda self: self._bounds)
   def vars(self) -> frozenset[Var]: return self.a.vars() | self.b.vars()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym:
     na, nb = self.a.substitute(env), self.b.substitute(env)
@@ -134,7 +127,6 @@ class Where(Sym):
   f: Sym
   _bounds: tuple[int, int]
   is_bool = property(lambda self: self.t.is_bool and self.f.is_bool)
-  bounds = property(lambda self: self._bounds)
   def vars(self) -> frozenset[Var]: return self.cond.vars() | self.t.vars() | self.f.vars()
   def substitute(self, env:dict[Var, Sym|int]) -> Sym:
     nc, nt, nf = self.cond.substitute(env), self.t.substitute(env), self.f.substitute(env)
@@ -165,16 +157,12 @@ def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
   a0, a1 = a.bounds
   b0, b1 = b.bounds
   match op:
-    case "+": return (a0 + b0, a1 + b1)
-    case "-": return (a0 - b1, a1 - b0)
-    case "*":
-      ps = (a0 * b0, a0 * b1, a1 * b0, a1 * b1)
-      return (min(ps), max(ps))
-    case "//":
-      if a0 > a1: return (0, 0)
-      if b0 * b1 > 0:
-        qs = (a0//b0, a0//b1, a1//b0, a1//b1)
-        return (min(qs), max(qs))
+    case "+" | "min" | "max": return OPS[op](a0,b0), OPS[op](a1,b1)
+    case "-": return a0-b1, a1-b0
+    case "//" if a0 > a1: return 0,0
+    case "*" | "//" if op == "*" or b0*b1 > 0:
+      ends = [OPS[op](x,y) for x in (a0,a1) for y in (b0,b1)]
+      return min(ends),max(ends)
     case "%":
       if a0 > a1: return (0, 0)
       if b0 == b1 > 0: return (a0 % b0, a1 % b0) if a0 // b0 == a1 // b0 else (0, b0 - 1)
@@ -194,8 +182,6 @@ def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
     case "<": return (int(a1 < b0), int(a0 < b1))
     case "==": return (int(a0 == a1 == b0 == b1), int(not (a1 < b0 or b1 < a0)))
     case "!=": return (int(a1 < b0 or b1 < a0), int(not (a0 == a1 == b0 == b1)))
-    case "min": return (min(a0, b0), min(a1, b1))
-    case "max": return (max(a0, b0), max(a1, b1))
   return (-(1 << 31), (1 << 31) - 1)
 
 def _split_add(x:Sym) -> Iterator[Sym]:
@@ -210,25 +196,19 @@ def _term_coeff(t:Sym) -> tuple[Sym, int]:
 
 def _rebuild_sum(const:int, terms:dict[Sym, int]) -> Sym:
   # Recombine (x % d) * k + (x // d) * (k * d) -> x * k
-  items = [(t, k) for t, k in terms.items() if k]
-  for i, (m, k) in enumerate(items):
-    if isinstance(m, Bin) and m.op == "%" and isinstance(m.b, Const) and int(m.b.val) > 0:
-      d = int(m.b.val)
-      for j, (q, qk) in enumerate(items):
-        if i != j and qk == k * d and isinstance(q, Bin) and q.op == "//" and q.a == m.a and q.b == m.b:
-          nt = {t: c for idx, (t, c) in enumerate(items) if idx not in (i, j)}
-          bt, bk = _term_coeff(m.a)
-          nt[bt] = nt.get(bt, 0) + k * bk
-          return _rebuild_sum(const, nt)
-  parts: list[Sym] = []
-  for t, k in sorted(items, key=lambda kv: kv[0].render()):
-    parts.append(t if k == 1 else Bin("*", t, Const(k), _bin_bounds("*", t, Const(k))))
+  terms = {t:k for t,k in terms.items() if k}
+  quotients = {(t.a,t.b):t for t in terms if isinstance(t,Bin) and t.op == "//"}
+  for m,k in terms.items():
+    if not (isinstance(m,Bin) and m.op == "%" and isinstance(m.b,Const) and m.b.val>0): continue
+    q = quotients.get((m.a,m.b))
+    if q is None or terms[q] != k*m.b.val: continue
+    rest = {t:c for t,c in terms.items() if t not in (m,q)}
+    t,c = _term_coeff(m.a)
+    rest[t] = rest.get(t,0) + k*c
+    return _rebuild_sum(const,rest)
+  parts = [t if k == 1 else Bin("*",t,Const(k),_bin_bounds("*",t,Const(k))) for t,k in sorted(terms.items(),key=lambda kv:str(kv[0]))]
   if const or not parts: parts.append(Const(const))
-  acc = parts[0]
-  for p in parts[1:]:
-    lo, hi = _bin_bounds("+", acc, p)
-    acc = Const(lo) if lo == hi else Bin("+", acc, p, (lo, hi))
-  return acc
+  return reduce(lambda a,b:_bin("+",a,b),parts)
 
 def affine_add(a:Sym, b:Sym) -> Sym:
   if isinstance(a, Const) and isinstance(b, Const): return Const(int(a.val) + int(b.val))
@@ -291,22 +271,11 @@ def _divmod(op:str, a:Sym, b:Sym) -> Sym:
           c = int(inner.b.val)
           return _divmod("//", affine_add(inner.a, Const(const * c)), Const(c * d))
       # Split exact multiples of d out of an additive sum
-      const, q_terms, r_terms = 0, {}, {}
-      split = False
-      for s in _split_add(a):
-        if isinstance(s, Const):
-          v = int(s.val)
-          if v // d != 0: split = True
-          const += v
-        else:
-          t, k = _term_coeff(s)
-          q, r = divmod(k, d)
-          if q: split = True; q_terms[t] = q_terms.get(t, 0) + q
-          if r: r_terms[t] = r_terms.get(t, 0) + r
-      if split:
-        rem = _rebuild_sum(const % d, r_terms)
-        if op == "%": return _divmod("%", rem, b)
-        return affine_add(_rebuild_sum(const // d, q_terms), _divmod("//", rem, b))
+      const, terms = _terms(a)
+      if const//d or any(k//d for k in terms.values()):
+        rem = _rebuild_sum(const%d, {t:k%d for t,k in terms.items()})
+        if op == "%": return rem % d
+        return _rebuild_sum(const//d, {t:k//d for t,k in terms.items()}) + rem//d
       # (x % (k*d)) // d -> (x // d) % k; (x % (k*d)) % d -> x % d
       if isinstance(a, Bin) and a.op == "%" and isinstance(a.b, Const) and int(a.b.val) > 0 and int(a.b.val) % d == 0:
         k = int(a.b.val) // d
@@ -315,17 +284,12 @@ def _divmod(op:str, a:Sym, b:Sym) -> Sym:
   return _bin(op, a, b)
 
 def _cmp(op:str, a:Sym, b:Sym) -> Sym:
-  if isinstance(a, Const) and isinstance(b, Const): return Const(bool(_eval_bin(op, a.val, b.val, True)))
-  if op == "==" and a == b: return Const(True)
-  if op in ("<", "!=") and a == b: return Const(False)
-  if op == "==" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is True: return a
-  if op == "!=" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is False: return a
-  if op == "!=" and a.is_bool and isinstance(b, Const) and b.is_bool and b.val is True: return ~a
-  if op == "==" and isinstance(b, Const) and b.is_bool and b.val is False and isinstance(a, Bin) and a.op == "==" and isinstance(a.b, Const) and a.b.val is False and a.a.is_bool:
-    return a.a  # !!x -> x
-  lo, hi = _bin_bounds(op, a, b)
-  if lo == hi: return Const(bool(lo))
-  return Bin(op, a, b, (lo, hi))
+  if a == b: return Const(op == "==")
+  if op in ("==","!=") and a.is_bool and isinstance(b,Const) and b.is_bool:
+    if b.val == (op == "=="): return a
+    if op == "!=": return ~a
+    if isinstance(a,Bin) and a.op == "==" and isinstance(a.b,Const) and a.b.val is False and a.a.is_bool: return a.a
+  return _bin(op,a,b)
 
 def _bin(op:str, a:Sym, b:Sym) -> Sym:
   if op in ("<<",">>"):
@@ -359,10 +323,9 @@ def _where(c:Sym, t:Sym, f:Sym) -> Sym:
   if isinstance(t, Where) and t.cond == c: t = t.t
   if isinstance(f, Where) and f.cond == c: f = f.f
   if t == f: return t
-  if t.is_bool and isinstance(t, Const) and t.val is True and f.is_bool and isinstance(f, Const) and f.val is False: return c
-  if t.is_bool and isinstance(t, Const) and t.val is False and f.is_bool and isinstance(f, Const) and f.val is True: return ~c
+  if isinstance(t,Const) and isinstance(f,Const) and t.is_bool and f.is_bool: return c if t.val else ~c
   # (~c).where(t, f) -> c.where(f, t)
-  if isinstance(c, Bin) and c.op == "==" and c.b.is_bool and isinstance(c.b, Const) and c.b.val is False and c.a.is_bool: return Where(c.a, f, t, (min(t.vmin, f.vmin), max(t.vmax, f.vmax)))
+  if isinstance(c,Bin) and c.op == "==" and isinstance(c.b,Const) and c.b.val is False and c.a.is_bool: c,t,f = c.a,f,t
   lo, hi = min(t.vmin, f.vmin), max(t.vmax, f.vmax)
   return Const(bool(lo) if (t.is_bool and f.is_bool) else lo) if lo == hi else Where(c, t, f, (lo, hi))
 
@@ -397,18 +360,15 @@ def core_mask_upper(cond:Sym, cores:int, grid_rows:int=10) -> int:
   return (1 << cores) - 1
 
 def fmt_core_mask(mask:int, cores:int, grid_rows:int=10) -> str:
-  all_m = (1 << cores) - 1
-  if (mask & all_m) == all_m: return f"all {cores}c"
-  ids = [i for i in range(cores) if (mask >> i) & 1]
-  if not ids: return "0c"
-  if len(ids) == 1: cx, cy = divmod(ids[0], grid_rows); return f"core({cx},{cy})"
-  cxs = {i // grid_rows for i in ids}
-  cys = {i % grid_rows for i in ids}
-  if len(cxs) == 1 and len(ids) == sum(1 for i in range(cores) if i // grid_rows == next(iter(cxs))):
-    return f"cx=={next(iter(cxs))} ({len(ids)}c)"
-  if len(cys) == 1 and len(ids) == sum(1 for i in range(cores) if i % grid_rows == next(iter(cys))):
-    return f"cy=={next(iter(cys))} ({len(ids)}c)"
-  return f"{len(ids)}/{cores}c"
+  ids = [i for i in range(cores) if mask >> i & 1]
+  n = len(ids)
+  if n == cores: return f"all {cores}c"
+  if not n: return "0c"
+  x,y = divmod(ids[0],grid_rows)
+  if n == 1: return f"core({x},{y})"
+  if ids == list(range(x*grid_rows,min(cores,(x+1)*grid_rows))): return f"cx=={x} ({n}c)"
+  if ids == list(range(y,cores,grid_rows)): return f"cy=={y} ({n}c)"
+  return f"{n}/{cores}c"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Index:

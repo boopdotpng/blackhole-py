@@ -65,12 +65,12 @@ def _periodic(offset:Sym, v:Var):
   # the stream, including partial first and last rows of a worker shard.
   return offset.substitute({v:0}), [*dims,(Const(1),step)], start % period
 
-def stream_steps(offset:Sym, nest:tuple[Scope,...]):
+def stream_steps(offset:Sym, nest:tuple[Scope,...], *, periodic=True):
   """Return starting byte offset, inner-first (count, step) pairs and initial phase."""
   dims = []
   for l in reversed(nest):
     lc = _linear_coeff(offset, l.var)
-    if lc is None: return _periodic(offset,l.var) if len(nest) == 1 else None
+    if lc is None: return _periodic(offset,l.var) if periodic and len(nest) == 1 else None
     step, offset = lc
     n = sym(l.n)
     if n == Const(1): continue
@@ -159,28 +159,21 @@ def analyze_stream(plan:StreamProgram, s:Copy, nest:tuple[Scope, ...], wait:Coun
     first, outer_path = plan.epoch(plan.path[s], t) if share or post else Const(0), ()
     l1_addr, depth_sym, slot_step = plan.l1_addr(local, t), Const(1), 0
   elif pb.path[-len(nest):] == nest and n * pb.depth == pb.size:
-    outer_path = pb.path[:len(pb.path) - len(nest)]
-    if wait is None and (not is_read or prod(l.trips for l in pb.path) > pb.depth):
+    outer_path = pb.path[:-len(nest)]
+    if wait is None and (not is_read or pb.trips > pb.depth):
       return None, "missing back-pressure edge"
     if nest[0] in plan.counts:
       first = plan.counts[nest[0]][t] * prod(sym(l.n) for l in nest[1:])
     else: first = plan.epoch(outer_path, t) * total
-    l1_addr, depth_sym, slot_step = plan.l1_base(pb), cast(Sym, Const(pb.depth)), pb.slot_bytes
+    l1_addr, depth_sym, slot_step = plan.l1_base(pb), Const(pb.depth), pb.slot_bytes
   elif not isinstance(s.route, Group) and pb.path == outer_before and wait is None and post is None:
-    l1_rem, l1_coeffs = local.offset * sz, dict[Scope, int]()
-    for l in reversed(nest):
-      lc = _linear_coeff(l1_rem, l.var)
-      if lc is None: return None, "partial/outer-scoped L1 buffer"
-      l1_coeffs[l], l1_rem = lc
-    nz = [l for l in nest if not (isinstance(l.n, int) and l.n == 1)]
-    l1_step = l1_coeffs[nz[-1]] if nz else 0
-    if not (l1_step >= 0 and all(isinstance(x.n, int) for x in nz[1:]) and all(
-        l1_coeffs[l] == l1_step * prod(int(x.n) for x in nz[i + 1:]) for i, l in enumerate(nz))):
-      return None, "partial/outer-scoped L1 buffer"
-    outer_path = outer_before
-    l1_addr = plan.l1_base(pb) + plan.slot(pb, t) * pb.slot_bytes + l1_rem
-    depth_sym = Const(1) if l1_step == 0 else total
-    slot_step, first = l1_step, Const(0)
+    # Unlike DRAM, the L1 ring descriptor only has a single forward stride.
+    match stream_steps(local.offset * sz, nest, periodic=False):
+      case l1_rem, [(_,slot_step)], _ if slot_step >= 0:
+        outer_path, first = outer_before, Const(0)
+        l1_addr = plan.l1_base(pb) + plan.slot(pb, t) * pb.slot_bytes + l1_rem
+        depth_sym = total if slot_step else Const(1)
+      case _: return None, "partial/outer-scoped L1 buffer"
   else:
     return None, "partial/outer-scoped L1 buffer"
 
@@ -219,8 +212,7 @@ def loop_streams(plan:StreamProgram, loop:Scope, t:int, path:tuple[Scope,...], p
 # **** Emit the two NoC programs ****
 
 def _noc_ptr(plan:StreamProgram, b:RV32Builder, buf:Buf):
-  if not (off := plan.kernargs[buf.slot]): return S0
-  return b.emit(RInst("addi", rd=b.vreg(), rs1=S0, imm=off))
+  return b.op("addi", S0, imm=off) if (off := plan.kernargs[buf.slot]) else S0
 
 def _wait(b:RV32Builder, c:Counter):
   b.call(cfg.FW_WAIT, b.li(c.addr), b.eval_sym(c.target))
@@ -254,7 +246,7 @@ def _emit_stream_multi(plan:StreamProgram, b:RV32Builder, specs:tuple[Stream,...
       step0 = merged[0][1]
       if ndims == 1: dims_ptr = ZERO
       elif all(isinstance(dm, Const) for dm, _ in merged):
-        dims_ptr = b.rodata(struct.pack(f"<{ndims * 2}I", *(v for dm, stp in merged for v in (int(cast(Const, dm).val), stp & 0xffffffff))))
+        dims_ptr = b.rodata(struct.pack(f"<{ndims * 2}I", *(v for dm, stp in merged for v in (int(dm), stp & 0xffffffff))))
       else:
         db = b.li(plan.stream_dims[t] + k * STREAM_MAX_DIMS * 8)
         for d_i, (dm, stp) in enumerate(merged):

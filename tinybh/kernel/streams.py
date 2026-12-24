@@ -135,8 +135,8 @@ class StreamProgram:
     self._index()
     self.l1_end = place_l1(self.lowered, self.bufs, l1_limit=l1_limit, cores=self.cores)
     for pb in self.bufs.values():
-      if pb.l1 and not pb.is_param and pb.depth == 1 and pb.buf.depth is not None and (trips := prod(l.trips for l in pb.path)) > 1:
-        self._warn(f"{pb.buf.label} has stages=1 inside {trips}-trip loop (serializes DMA and Tensix). Omit stages or use stages=2..8")
+      if pb.l1 and not pb.is_param and pb.depth == 1 and pb.buf.depth is not None and pb.trips > 1:
+        self._warn(f"{pb.buf.label} has stages=1 inside {pb.trips}-trip loop (serializes DMA and Tensix). Omit stages or use stages=2..8")
 
     # 3. Allocate Channels & physical transports (semaphores, L1 counters, hw SrcA/B valid bits)
     es = compute_edges(self.lowered, self.bufs)

@@ -23,11 +23,10 @@ def _coord(cid):
 
 def _spans(v, start):
   """Coalesce contiguous dimensions before expanding strided rows, in bytes."""
-  runs, size = v.runs(), v.dtype.itemsize
-  if runs and runs[-1][1] == 1: size *= runs.pop()[0]
+  runs, width = v.row_runs()
   for offsets in product(*(range(0, n*s, s) for n, s in runs)):
     lo = start + sum(offsets)*v.dtype.itemsize
-    yield lo, lo + size
+    yield lo, lo + width*v.dtype.itemsize
 
 def _cover(spans, lo, hi, unique):
   i = 0
@@ -96,8 +95,8 @@ def _dram(kernel, nodes) -> bool:
         guards, p = [], path
         if b.output:
           # A strided view is a set of rows, each covered like a contiguous store.
-          runs = v.runs()
-          base, span = v.offset * elem, sym(int((runs.pop()[0] if runs and runs[-1][1] == 1 else 1) * elem))
+          runs, width = v.row_runs()
+          base, span = v.offset * elem, sym(int(width * elem))
           rows = np.zeros(1, dtype=np.int64)
           for count,stride in runs: rows = (rows[:,None] + np.arange(count)*stride*elem).ravel()
         else: lo_off = hi_off = v.offset

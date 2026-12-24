@@ -9,7 +9,7 @@ from typing import Any
 from tinybh.helpers import prod
 from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL
 from tinybh.kernel.ir import BRISC, Copy, RISC_NAMES, Scope, SfpMacro, Sfpu, Stmt, ZeroDst, effect, iter_stmts, node_stmts, walk_nodes
-from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, interleaved,
+from tinybh.kernel.place import (ALL_PORTS, CompileError, PlacedBuf, around, check, ordered_buffers,
                                  stmt_bufs, touched, write_ports)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, is_core_only
 from tinybh.kernel.view import Buf
@@ -119,20 +119,20 @@ def _apart(a:Stmt, c:Stmt, loop:Scope|None, buf:Buf|None=None) -> bool:
   if loop is not None:
     if not loop.is_loop: return False
     step = loop.var + Var("later", 1, max(1, loop.trips-1), "loop")
+    inner = {x.var for x,_ in walk_nodes(loop.body) if isinstance(x,Scope) and x.is_loop}
   for v,w in ends:
     if v.dtype.itemsize != w.dtype.itemsize: return False
     there = w.offset
     if loop is not None:
       # Inner indices are unrelated between the two iterations.
-      there = there.substitute({x:replace(x, name=x.name+"'") for x in there.vars() if x.kind == "loop" and x != loop.var and x in _inner(loop)} | {loop.var:step})
+      there = there.substitute({x:replace(x, name=x.name+"'") for x in there.vars() & inner} | {loop.var:step})
     gap, size = there - v.offset, v.dtype.itemsize
     if gap.vmin * size >= v.extent_bytes() or gap.vmax * size <= -w.extent_bytes(): continue
     # Interleaved columns share an extent but no bytes. Try each distance if there are only a few.
     free = sorted(gap.vars(), key=str)
     if any(x.kind != "loop" for x in free) or prod(x.hi-x.lo+1 for x in free) > 64: return False
     def rows(v):
-      runs = v.runs()
-      n = runs.pop()[0] if runs and runs[-1][1] == 1 else 1
+      runs, n = v.row_runs()
       return {sum(i)+j for i in product(*(range(0, c*s, s) for c,s in runs)) for j in range(0, n, 16)}, n
     (a,n), (b,m) = rows(v), rows(w)
     if n % 16 or m % 16 or len(a)*len(b) > 1 << 16: return False
@@ -141,10 +141,7 @@ def _apart(a:Stmt, c:Stmt, loop:Scope|None, buf:Buf|None=None) -> bool:
       if g % 16 or any(i+g in a for i in b): return False
   return True
 
-def _inner(l:Scope) -> set[Var]:
-  return {v for x in l.body if isinstance(x, Scope) for v in (_inner(x) | ({x.var} if x.is_loop else set()))}
-
-def handoffs(path:tuple[Scope, ...], touches, edge, *, lag:int=1, settled=lambda a,c: False) -> list[Channel]:
+def handoffs(path:tuple[Scope,...], touches, name:str, *, lag=1, sem=False, ring=None, settled=lambda a,c: False) -> list[Channel]:
   """Every wait needed to order conflicting uses in `path[-1]`, for any trip count and any skipped block.
 
   touches(stmt) yields (who, write). Waits precede a child block and posts follow it whether or not it runs, so a wait
@@ -160,7 +157,7 @@ def handoffs(path:tuple[Scope, ...], touches, edge, *, lag:int=1, settled=lambda
     for a in against:
       if settled(a.who, c.who): a.told.add(c.risc)
       elif not any(b is not a and c.risc in b.told and a.reaches(b) for b in against):
-        ret.append(edge(a, c, i, path, lag))
+        ret.append(Channel(name, a.risc, c.risc, a.at, i, path, lag, sem, ring))
         a.told.add(c.risc)
       a.knows[c.risc] = i
   def block(l:Scope, path, lag:int, again:bool):
@@ -203,9 +200,9 @@ def handoffs(path:tuple[Scope, ...], touches, edge, *, lag:int=1, settled=lambda
   # Two uses in one child can need the same wait.
   return list({(e.p,e.c,e.at_p,e.at_c,e.path,e.lag):e for e in ret}.values())
 
-def _uses(b:PlacedBuf):
+def _uses(*bufs:PlacedBuf):
   """A Dst handoff also passes its valid bits, so even two readers take turns."""
-  return lambda s: [(b, exclusive(b.buf, s))] if b.buf in stmt_bufs(s) else []
+  return lambda s: [(b,exclusive(b.buf,s)) for b in bufs if b.buf in stmt_bufs(s)]
 
 def exclusive(buf:Buf, s:Stmt) -> bool:
   return buf.dst or any(v.buf is buf for v in s.write_views)
@@ -213,7 +210,7 @@ def exclusive(buf:Buf, s:Stmt) -> bool:
 def compute_edges(root:Scope, bufs:dict[Buf, PlacedBuf]) -> list[Channel]:
   ret: list[Channel] = []
   for u, b in bufs.items():
-    ret += handoffs(b.path, _uses(b), lambda a,c,i,path,lag: Channel(u.label, a.risc, c.risc, a.at, i, path, lag, not b.l1, b), lag=b.depth)
+    ret += handoffs(b.path, _uses(b), u.label, lag=b.depth, sem=not b.l1, ring=b)
 
   # Overlapping buffers (reused L1 or Dst storage)
   prog = iter_stmts(root.body)
@@ -224,25 +221,21 @@ def compute_edges(root:Scope, bufs:dict[Buf, PlacedBuf]) -> list[Channel]:
       if not x.overlaps(y): continue
       path = around(root, x.buf, y.buf)
       same = x.path == y.path == path and x.depth == y.depth
-      mixed = interleaved(root, x.buf, y.buf)
+      mixed = not ordered_buffers(path[-1],x,y)
       if mixed:
-        slots = [min(p.depth, prod(l.trips for l in p.path)) for p in (x, y)]
+        slots = [min(p.depth,p.trips) for p in (x, y)]
         check(not x.l1 and (slots == [1, 1] or x.path == y.path and x.depth == y.depth),
               f"{x.buf.label} and {y.buf.label} overlap while interleaved")
-      ux, uy = _uses(x), _uses(y)
-      ret += handoffs(path, lambda s: ux(s)+uy(s),
-                      lambda a,c,i,path,lag: Channel(f"{x.buf.label} / {y.buf.label}", a.risc, c.risc, a.at, i, path, lag, not x.l1 and (same or mixed)),
-                      lag=x.depth if same else 1, settled=lambda a,c: a is c)
+      ret += handoffs(path, _uses(x,y), f"{x.buf.label} / {y.buf.label}", lag=x.depth if same else 1,
+                      sem=not x.l1 and (same or mixed), settled=lambda a,c: a is c)
 
   # DRAM that a kernel updates in place. Reads and writes use different movers, and one stream may reorder two stores.
   for u in updated_dram(prog):
-    ret += handoffs((root,), lambda s: [(u, exclusive(u,s))] if any(v.buf is u for v in (*s.read_views, *s.write_views)) else [],
-                    lambda a,c,i,path,lag: Channel(u.label, a.risc, c.risc, a.at, i, path, lag))
+    ret += handoffs((root,), lambda s: [(u,exclusive(u,s))] if any(v.buf is u for v in (*s.read_views,*s.write_views)) else [], u.label)
   return ret
 
 def updated_dram(prog:list[Stmt]) -> list[Buf]:
-  uses = [(v.buf, s) for s in prog if isinstance(s, Copy) for v in (s.src, s.dst) if v.buf.dram]
-  return [b for b in dict.fromkeys(s.dst.buf for _,s in uses if s.dst.buf.dram) if not b.output]
+  return list(dict.fromkeys(s.dst.buf for s in prog if isinstance(s,Copy) and s.dst.buf.dram and not s.dst.buf.output))
 
 def implied(e:Channel, o:Channel) -> bool:
   return (o.p, o.c) == (e.p, e.c) and o.path[-1] is e.path[-1] and o.at_p >= e.at_p and (o.lag < e.lag or o.lag == e.lag and o.at_c <= e.at_c)
@@ -271,8 +264,7 @@ def reduce_edges(es):
 def _resource_edges(root, es, name, users) -> list[Channel]:
   """Order successive clients of one execution unit or port, including loop backedges."""
   ret: list[Channel] = []
-  for e in handoffs((root,), lambda s: [(name, True)] if s in users else [],
-                    lambda a,c,i,path,lag: Channel(name, a.risc, c.risc, a.at, i, path, lag, True)):
+  for e in handoffs((root,), lambda s: [(name,True)] if s in users else [], name, sem=True):
     if not ordered(e, (*es, *ret)): ret.append(e)
   return ret
 

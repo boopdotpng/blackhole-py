@@ -22,6 +22,20 @@ class Lowering(unittest.TestCase):
     b.gate(n.eq(0),lambda: b.call(0x200))
     self.assertEqual([i.op for i in b.insts],["lw","bne","call","label"])
 
+  def test_relaxation(self):
+    from struct import unpack
+    from tinybh.kernel import asm as rv
+    R, z, t = rv.RInst, rv.ZERO, rv.T1
+    code = [R("label",label="top"), R("beq",rs1=z,rs2=z,label="end"), R("words",words=(0x13,)*1024),
+            R("blt",rs1=z,rs2=z,label="top"), R("label",label="end"), R("rodata",t,data=b"abc")]
+    # Expanding both branches moves the image base. Relocate against the final PC.
+    data = []
+    blob,_ = rv.assemble_rv32(code, base=lambda size: 0x10000-size, put_rodata=lambda b: data.append(b) or 0x10000)
+    self.assertEqual(data,[b"abc"])
+    self.assertEqual(unpack("<2I",blob[:8]),(rv._b(1,0,0,8),rv.jal(0,4108)))
+    self.assertEqual(unpack("<5I",blob[-20:]),(rv._b(5,0,0,8),rv.jal(0,-4108),rv.auipc(t.idx),
+                                              rv._i(0x13,0,t.idx,t.idx,12),rv.jalr(0,rv.RA.idx)))
+
   def test_literal_reuse(self):
     from tinybh.kernel import RInst, RV32Builder, ZERO, assemble_rv32
     b = RV32Builder()
