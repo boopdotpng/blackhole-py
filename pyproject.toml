@@ -1,10 +1,10 @@
 [project]
 name = "tinybh"
 version = "0.3.0"
-description = "Minimal zero-UOp Tenstorrent Blackhole kernel compiler, TileIR, @kernel DSL, firmware, and runtime"
+description = "Tenstorrent Blackhole ISA, firmware, tensor runtime, and profiling tools"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["numpy"]
+dependencies = ["numpy", "ml-dtypes", "safetensors>=0.7"]
 
 [build-system]
 requires = ["setuptools"]

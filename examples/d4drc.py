@@ -36,10 +36,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tinybh import (Broadcast, CommandGraph, CompiledGraph, L1, Mut, Row, Spec, Tensor, Tile, bf16, blocks, cols, coord,
-                    core, dst, exp2_fast, f32, fpu, kernel, l1, loop, maximum, minimum, noc, on, pack, rect,
+from tinybh import (Broadcast, CommandGraph, CompiledGraph, Grid, L1, Mut, P150, Row, Tensor, Tile, bf16, blocks, cols, coord,
+                    core, dst, exp2_fast, f32, fpu, get_card, kernel, l1, loop, maximum, minimum, noc, on, pack, rect,
                     rsqrt, sfpu, sigmoid, silu, tanh, unpack, where)
-from tinybh.hw.program import DATA_BASE, L1_END
+from tinybh.runtime.abi import DATA_BASE, L1_END
 
 def to_bf16(a:np.ndarray) -> np.ndarray:
   u = np.ascontiguousarray(a, np.float32).view(np.uint32)
@@ -329,14 +329,6 @@ def convolve(planes, H, W, phases):
       yield y, slice(lo, hi), acc
 
 @kernel(cores=NC)
-def load_weights_l1(w1:Spec, b1:Spec, w2:Spec, b2:Spec, wi:Spec, bi:Spec, wg:Spec, bg:Spec, gamma:Spec, beta:Spec,
-                    wh:Spec, bh:Spec, wp:Spec, bp:Spec, *local:Mut[Spec]):
-  """Column-multicast the sharded weights and replicate the shared head parameters."""
-  col = rect(core.x, 0, 1, NR, root=coord(core.x, (core.x + 1) % NR), noc=1)
-  for src, target in zip((w1,b1,w2,b2,wi,bi,wg,bg,gamma,beta,wh,bh,wp,bp), local, strict=True):
-    noc.read(src if src.shape == target.shape else src[core.x], to=target, multicast=col)
-
-@kernel(cores=NC)
 def reset_state(state:Mut[State], keep_d:BoardMask):
   keep = unpack.dst(noc.read(keep_d[core.y], multicast=row_group()))
   st = state.flatten().chunk(4)
@@ -514,8 +506,11 @@ def head_l1(planes_d:Planes, gamma:L1[Row[f32,18]], beta:L1[Row[f32,18]], w_head
     noc.write(pack(acc + unpack.dst(b_pv)), to=out[core.y])
 
 
-def tt_buf(a:np.ndarray, dtype=None) -> Tensor:
-  return Tensor.from_numpy(to_bf16(a) if dtype == bf16 else a, dtype=dtype)
+@kernel(cores=NC)
+def clear_state(state:Mut[State]):
+  z = dst.alloc(Tile[bf16, 4])
+  out = state.flatten().chunk(4)
+  for i in loop(out.tiles[0]): pack(z, to=out[i])
 
 def pack_obs_planes(obs_u8:np.ndarray) -> np.ndarray:
   """Convert [B, H, W] uint8 boards (B <= 160) -> [NR, H, W, 16, 16] float32 with col 0=player, 1=wall, 2=goal, 3=box."""
@@ -630,11 +625,40 @@ def shard_weights_from_pytorch(pt_model:D4DRC) -> dict[str, np.ndarray]:
   )
 
 
-@kernel(cores=NC)
-def clear_state(state:Mut[State]):
-  z = dst.alloc(Tile[bf16, 4])
-  out = state.flatten().chunk(4)
-  for i in loop(out.tiles[0]): pack(z, to=out[i])
+def load_weights_l1(pt_model:D4DRC|None, device) -> dict[str, Tensor]:
+  """Upload all weights in one graph, or describe placement on an offline Grid."""
+  offline = isinstance(device, Grid)
+  grid = device if offline else device.grid
+  if grid.rows != NR or grid.workers < NC: raise ValueError("D4DRC requires 12 full columns of workers")
+  packed = {} if offline else shard_weights_from_pytorch(pt_model)
+  g, weights = CommandGraph(grid=grid), {}
+  def columns(r,x,y): return x if x < NC_X else None
+  def odd(r,x,y): return x if x < NC_X and x%2 else None
+  def head(r,x,y): return x if x < 8 else None
+  def shared(r,x,y): return () if x < NC_X else None
+  def leader(r,x,y): return () if x == 0 else None
+  def load(name, dims, select, dtype):
+    face = (16,16) if dtype == bf16 else (1,16)
+    shape = (() if select in (shared,leader) else (NC_X,)) + dims + face
+    src = Tensor.abstract(shape, dtype) if offline else packed[name].reshape(shape)
+    t, = g.shard_l1(src, [device], select, dtype=dtype)
+    weights[name] = t
+  load("w_gates", (4,3,3,18,2), columns, bf16)
+  load("b_gates", (4,2), columns, f32)
+  load("hn_w", (18,), shared, f32)
+  load("hn_b", (18,), shared, f32)
+  load("w_head", (18,2), head, bf16)
+  load("b_head", (2,), head, f32)
+  load("w_enc1", (3,3,1), odd, bf16)
+  load("b_enc1", (1,), odd, f32)
+  load("w_enc2", (3,3,6), odd, bf16)
+  load("b_enc2", (1,), odd, f32)
+  load("w_inj", (4,12), odd, bf16)
+  load("b_inj", (4,), odd, f32)
+  load("w_pv", (16,), leader, bf16)
+  load("b_pv", (1,), leader, f32)
+  if not offline: g.compile(outputs=weights).run(wait=True)
+  return weights
 
 class D4DRCBlackhole:
   """100% L1-SRAM-resident D4DRC on Blackhole (120 cores, 160 boards in parallel)."""
@@ -642,31 +666,18 @@ class D4DRCBlackhole:
     self.H, self.W, self.phases, self.fast_sfpu, self.offline = H, W, phases, fast_sfpu, offline
     self.init_ticks = pt_model.init_ticks if pt_model is not None else 4
     self.ticks = pt_model.ticks if pt_model is not None else 2
-    self.l1_floor = L1_END
+    self.device = P150 if offline else get_card()
+    self._graphs: dict[tuple[int, bool, int], CompiledGraph] = {}
+    self.weights = {}
+    self.sync_weights(pt_model)
     def _l1(shape, dtype, name=""):
-      if not offline: return Tensor.l1(shape, dtype=dtype)
-      self.l1_floor -= ((math.prod(shape) * dtype.itemsize + 63) // 64) * 64
-      return Tensor.abstract_l1(shape, dtype=dtype, name=name)
+      mask = (1 << NC) - 1
+      if offline: return Tensor.abstract_l1(shape, dtype=dtype, name=name, cores=mask)
+      return Tensor.l1(shape, dtype, self.device, cores=mask)
     def _dr(shape, dtype, name="", ones=False):
       if offline: return Tensor.abstract(shape, dtype=dtype, name=name)
       arr = np.ones(shape, np.float32) if ones else np.zeros(shape, np.float32)
-      return tt_buf(arr, dtype)
-
-    # Allocate persistent per-core L1 tensors (with exact tiled shapes — zero tiles() in kernels!)
-    self.w_enc1_l1  = _l1((3, 3, 1, 16, 16), bf16, "w_enc1_l1")
-    self.b_enc1_l1  = _l1((1, 1, 16), f32, "b_enc1_l1")
-    self.w_enc2_l1  = _l1((3, 3, 6, 16, 16), bf16, "w_enc2_l1")
-    self.b_enc2_l1  = _l1((1, 1, 16), f32, "b_enc2_l1")
-    self.w_inj_l1   = _l1((4, 12, 16, 16), bf16, "w_inj_l1")
-    self.b_inj_l1   = _l1((4, 1, 16), f32, "b_inj_l1")
-    self.w_gates_l1 = _l1((4, 3, 3, 18, 2, 16, 16), bf16, "w_gates_l1")
-    self.b_gates_l1 = _l1((4, 2, 1, 16), f32, "b_gates_l1")
-    self.hn_w_l1    = _l1((18, 1, 16), f32, "hn_w_l1")
-    self.hn_b_l1    = _l1((18, 1, 16), f32, "hn_b_l1")
-    self.w_head_l1  = _l1((18, 2, 16, 16), bf16, "w_head_l1")
-    self.b_head_l1  = _l1((2, 1, 16), f32, "b_head_l1")
-    self.w_pv_l1    = _l1((16, 16, 16), bf16, "w_pv_l1")
-    self.b_pv_l1    = _l1((1, 1, 16), f32, "b_pv_l1")
+      return Tensor.from_numpy(arr, dtype, self.device)
 
     self.board_l1 = _l1((H, W, 16, 16), bf16, "board_l1")
     self.state_l1 = _l1((4, H, W, 16, 16), bf16, "state_l1")
@@ -678,65 +689,42 @@ class D4DRCBlackhole:
     self.mask_d   = _dr((NR, 1, B_ROW, 16), bf16, "mask_d")
     self.out_d    = _dr((NR, 1, B_ROW, 16), f32, "out_d")
 
-    self._graphs: dict[tuple[int, bool, int], CompiledGraph] = {}
-    if not offline:
-      self.reset_all_state()
-      assert pt_model is not None
-      self.sync_weights(pt_model)
+    if not offline: self.reset_all_state()
 
   @classmethod
   def trace_offline(cls, H:int=10, W:int=10, phases:int=2, fast_sfpu:bool=False) -> CommandGraph:
     m = cls(None, H=H, W=W, phases=phases, fast_sfpu=fast_sfpu, offline=True)
-    g = CommandGraph(l1_limit=m.l1_floor)
+    g = CommandGraph(grid=P150, l1_limit=L1_END - m.l1_usage_bytes()[0])
     g.launch(clear_state, m.state_l1)
     g.launch(reset_state, m.state_l1, m.keep_d)
-    g.launch(encode_l1, m.planes_d, m.w_enc1_l1, m.b_enc1_l1, m.w_enc2_l1, m.b_enc2_l1, m.board_l1, m.acc_l1, H=H, W=W, phases=phases)
+    g.launch(encode_l1, m.planes_d, m.weights["w_enc1"], m.weights["b_enc1"], m.weights["w_enc2"], m.weights["b_enc2"], m.board_l1, m.acc_l1, H=H, W=W, phases=phases)
     m._emit_think(g, 1, m.mask_d, False)
     m._emit_think(g, 1, m.mask_d, True)
-    g.launch(head_l1, m.planes_d, m.hn_w_l1, m.hn_b_l1, m.w_head_l1, m.b_head_l1, m.w_pv_l1, m.b_pv_l1, m.state_l1, m.out_d, H=H, W=W, phases=phases)
+    g.launch(head_l1, m.planes_d, m.weights["hn_w"], m.weights["hn_b"], m.weights["w_head"], m.weights["b_head"], m.weights["w_pv"], m.weights["b_pv"], m.state_l1, m.out_d, H=H, W=W, phases=phases)
     return g
 
   def l1_usage_bytes(self) -> tuple[int, int]:
     """Return (resident_bytes_per_core, total_usable_bytes_per_core)."""
-    l1_tensors = [
-      self.w_enc1_l1, self.b_enc1_l1, self.w_enc2_l1, self.b_enc2_l1,
-      self.w_inj_l1, self.b_inj_l1, self.w_gates_l1, self.b_gates_l1,
-      self.hn_w_l1, self.hn_b_l1, self.w_head_l1, self.b_head_l1,
-      self.w_pv_l1, self.b_pv_l1, self.board_l1, self.state_l1,
-      self.ctx_l1, self.acc_l1,
-    ]
-    used = sum(((t.numel * t.dtype.itemsize + 63) // 64) * 64 for t in l1_tensors)
+    # Offline upper bound assumes no reuse across disjoint worker masks.
+    local = (*self.weights.values(), self.board_l1, self.state_l1, self.ctx_l1, self.acc_l1)
+    used = sum((t.nbytes + 63) // 64 * 64 for t in local) if self.offline else L1_END - min(self.device.l1_limits)
     return used, L1_END - DATA_BASE
 
   def reset_all_state(self):
     clear_state(self.state_l1)
 
-  def sync_weights(self, pt_model:D4DRC):
-    sh = shard_weights_from_pytorch(pt_model)
-    w_dram = [
-      tt_buf(sh["w_enc1"], bf16), tt_buf(sh["b_enc1"].reshape(NC_X, 1, 1, 16), f32),
-      tt_buf(sh["w_enc2"], bf16), tt_buf(sh["b_enc2"].reshape(NC_X, 1, 1, 16), f32),
-      tt_buf(sh["w_inj"], bf16),  tt_buf(sh["b_inj"].reshape(NC_X, 4, 1, 16), f32),
-      tt_buf(sh["w_gates"], bf16), tt_buf(sh["b_gates"].reshape(NC_X, 4, 2, 1, 16), f32),
-      tt_buf(sh["hn_w"].reshape(18, 1, 16), f32), tt_buf(sh["hn_b"].reshape(18, 1, 16), f32),
-      tt_buf(sh["w_head"], bf16), tt_buf(sh["b_head"].reshape(NC_X, 2, 1, 16), f32),
-      tt_buf(sh["w_pv"], bf16),   tt_buf(sh["b_pv"].reshape(1, 1, 16), f32),
-    ]
-    load_weights_l1(
-      *w_dram,
-      self.w_enc1_l1, self.b_enc1_l1, self.w_enc2_l1, self.b_enc2_l1,
-      self.w_inj_l1, self.b_inj_l1, self.w_gates_l1, self.b_gates_l1,
-      self.hn_w_l1, self.hn_b_l1, self.w_head_l1, self.b_head_l1, self.w_pv_l1, self.b_pv_l1,
-    )
-    for t in w_dram: t.mem.free()
+  def sync_weights(self, pt_model:D4DRC|None):
+    self._graphs.clear()
+    for t in self.weights.values(): t.free()
+    self.weights = load_weights_l1(pt_model, self.device)
 
   def _emit_think(self, graph:CommandGraph, n_ticks:int, mask_d:Tensor, masked:bool):
     H, W, ph = self.H, self.W, self.phases
     for _ in range(n_ticks):
       for j in range(4):
-        graph.launch(convlstm_inject_l1, self.w_inj_l1, self.b_inj_l1, self.state_l1, self.ctx_l1, j, H=H, W=W, phases=ph)
-        graph.launch(convlstm_gates_l1, self.w_gates_l1, self.board_l1, self.state_l1, self.ctx_l1, self.acc_l1, j, H=H, W=W, phases=ph)
-        graph.launch(convlstm_lstm_l1, self.b_gates_l1, self.acc_l1, self.state_l1, mask_d, j, H=H, W=W, masked=masked, fast_sfpu=self.fast_sfpu)
+        graph.launch(convlstm_inject_l1, self.weights["w_inj"], self.weights["b_inj"], self.state_l1, self.ctx_l1, j, H=H, W=W, phases=ph)
+        graph.launch(convlstm_gates_l1, self.weights["w_gates"], self.board_l1, self.state_l1, self.ctx_l1, self.acc_l1, j, H=H, W=W, phases=ph)
+        graph.launch(convlstm_lstm_l1, self.weights["b_gates"], self.acc_l1, self.state_l1, mask_d, j, H=H, W=W, masked=masked, fast_sfpu=self.fast_sfpu)
 
   def _step_graph(self, n_ticks:int, do_reset:bool, extra_ticks:int) -> CompiledGraph:
     key = (n_ticks, do_reset, extra_ticks)
@@ -745,12 +733,12 @@ class D4DRCBlackhole:
       graph = CommandGraph()
       if do_reset: graph.launch(reset_state, self.state_l1, self.keep_d)
       graph.launch(encode_l1, self.planes_d,
-                   self.w_enc1_l1, self.b_enc1_l1, self.w_enc2_l1, self.b_enc2_l1,
+                   self.weights["w_enc1"], self.weights["b_enc1"], self.weights["w_enc2"], self.weights["b_enc2"],
                    self.board_l1, self.acc_l1, H=H, W=W, phases=ph)
       self._emit_think(graph, n_ticks, self.mask_d, False)
       if extra_ticks: self._emit_think(graph, extra_ticks, self.mask_d, True)
-      graph.launch(head_l1, self.planes_d, self.hn_w_l1, self.hn_b_l1, self.w_head_l1, self.b_head_l1,
-                   self.w_pv_l1, self.b_pv_l1, self.state_l1, self.out_d, H=H, W=W, phases=ph)
+      graph.launch(head_l1, self.planes_d, self.weights["hn_w"], self.weights["hn_b"], self.weights["w_head"], self.weights["b_head"],
+                   self.weights["w_pv"], self.weights["b_pv"], self.state_l1, self.out_d, H=H, W=W, phases=ph)
       self._graphs[key] = graph.compile()
     return self._graphs[key]
 
@@ -772,11 +760,8 @@ class D4DRCBlackhole:
   def free(self):
     """Release CompiledGraph closures and persistent L1 allocations."""
     self._graphs.clear()
-    for name in ("w_enc1_l1", "b_enc1_l1", "w_enc2_l1", "b_enc2_l1", "w_inj_l1", "b_inj_l1",
-                 "w_gates_l1", "b_gates_l1", "hn_w_l1", "hn_b_l1", "w_head_l1", "b_head_l1",
-                 "w_pv_l1", "b_pv_l1", "board_l1", "state_l1", "ctx_l1", "acc_l1"):
-      getattr(self, name).free()
-      setattr(self, name, None)
+    for t in (*self.weights.values(), self.board_l1, self.state_l1, self.ctx_l1, self.acc_l1): t.free()
+    self.weights.clear()
     gc.collect()
 
   def read_top_h(self, B:int) -> np.ndarray:
@@ -785,7 +770,7 @@ class D4DRCBlackhole:
     for y in range(NR):
       for k in range(6):
         core = (2 * k + 1) * NR + y
-        st = from_bf16(np.frombuffer(self.state_l1.card.at(self.state_l1.card.workers[core], self.state_l1.mem.addr).mv, np.uint16, self.state_l1.numel)).reshape(4, self.H, self.W, B_ROW, 16)[3]
+        st = from_bf16(self.state_l1.numpy(worker=core)).reshape(4, self.H, self.W, B_ROW, 16)[3]
         out[y, :, k*16:(k+1)*16, :, :] = st.transpose(2, 3, 0, 1)
     return out.reshape(B_TOTAL, 96, self.H, self.W)[:B]
 

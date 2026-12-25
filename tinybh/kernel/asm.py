@@ -8,8 +8,8 @@ from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from tinybh.autogen.rv32 import (BR_TBL as _BR_TBL, I_TBL as _I_TBL, LD_TBL as _LD_TBL, R_TBL as _R_TBL, REG_NAMES,
-                                 SH_TBL as _SH_TBL, ST_TBL as _ST_TBL, auipc, enc_b as _b, enc_i as _i, enc_r as _r,
-                                 enc_s as _s, enc_u as _u, fence, fits12 as _fits12, jal, jalr, li_words as _li_words,
+                                 SH_TBL as _SH_TBL, ST_TBL as _ST_TBL, enc_b as _b, enc_i as _i, enc_r as _r,
+                                 enc_s as _s, fence, fits12 as _fits12, jal, jalr, li_words as _li_words,
                                  lui, s32 as _s32, split_addr as _split_addr)
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import CORE_ID, CORE_X, CORE_Y
@@ -41,7 +41,7 @@ ALLOC_GPR = (T1, T2, *GPR[28:32], *ARGS, *SAVED)
 
 @dataclass(slots=True)
 class RInst:
-  """One plain RV32IM instruction (or label / inline Tensix words / rodata load)."""
+  """One plain RV32IM instruction (or label / inline Tensix words)."""
   op: str
   rd: Reg|None = None
   rs1: Reg|None = None
@@ -49,7 +49,6 @@ class RInst:
   imm: int = 0
   label: str = ""
   words: tuple[int, ...] = ()
-  data: bytes = b""
   args: tuple[Reg, ...] = ()   # for fw call (clobbers a0..a7)
 
   def uses(self) -> tuple[Reg, ...]:
@@ -58,7 +57,6 @@ class RInst:
   def render(self) -> str:
     if self.op == "label": return f"{self.label}:"
     if self.op == "words": return f".word {', '.join(f'{w:#010x}' for w in self.words)}"
-    if self.op == "rodata": return f"la {self.rd}, rodata[{len(self.data)}B]"
     if self.op == "li": return f"li {self.rd}, {self.imm}"
     if self.op == "mv": return f"mv {self.rd}, {self.rs1}"
     if self.op in ("fence", "ret"): return self.op
@@ -97,13 +95,12 @@ class RV32Builder:
     self.insts.append(inst)
     return inst.rd
 
-  def op(self, name:str, a:Reg|None=None, b:Reg|None=None, imm:int=0, data:bytes=b"") -> VReg:
+  def op(self, name:str, a:Reg|None=None, b:Reg|None=None, imm:int=0) -> VReg:
     rd = self.vreg()
-    self.emit(RInst(name,rd,a,b,imm,data=data))
+    self.emit(RInst(name,rd,a,b,imm))
     return rd
 
   def li(self, val:int) -> Reg: return self.op("li",imm=val) if val else ZERO
-  def rodata(self, data:bytes) -> Reg: return self.op("rodata",data=data)
   def ld(self, base:Reg, off:int, op:str="lw") -> Reg: return self.op(op,base,imm=off)
   def st(self, base:Reg, val:Reg, off:int, op:str="sw"): self.emit(RInst(op,rs1=base,rs2=val,imm=off))
 
@@ -324,7 +321,7 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
   for ins in expanded:
     if ins.rd in spills and ins.rd in remat: continue
     rd = T1 if ins.rd in spills else assigned.get(ins.rd,ins.rd)
-    out.append(RInst(ins.op, rd, source(ins.rs1,T1), source(ins.rs2,T2), ins.imm, ins.label, ins.words, ins.data))
+    out.append(RInst(ins.op, rd, source(ins.rs1,T1), source(ins.rs2,T2), ins.imm, ins.label, ins.words))
     if ins.rd in spills: out.append(RInst("sw", rs1=SP, rs2=rd, imm=stack[ins.rd]))
 
   # Drop redundant `li` into a physical register already holding that immediate
@@ -368,9 +365,8 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
   epi.append(RInst("ret"))
   return pro + out + epi
 
-def _encode_and_relax(insts:list[RInst], *, base:int|Callable[[int], int]=0, gp_base:int|None=None,
-                      put_rodata:Callable[[bytes], int]|None=None) -> bytes:
-  # Encode fixed instructions once. Only branches and far calls can grow.
+def _encode_and_relax(insts:list[RInst], *, gp_base:int|None=None) -> bytes:
+  # Encode fixed instructions once. Only branches can grow on relaxation.
   labels, fixups, chunks = {}, {}, []
   def encode(i):
     op, imm = i.op, i.imm
@@ -378,12 +374,11 @@ def _encode_and_relax(insts:list[RInst], *, base:int|Callable[[int], int]=0, gp_
       labels[i.label] = len(chunks)
       return ()
     if op == "words": return i.words
-    if op == "rodata":
-      if put_rodata is None: raise RuntimeError("rodata requires put_rodata callback")
-      fixups[len(chunks)] = replace(i,imm=put_rodata(i.data))
-      return (0,0)
-    if op == "call" and _abs_call(imm): return (jalr(RA.idx,0,imm),)
-    if op in ("j","call") or op in _BR_TBL:
+    if op == "call":
+      if _abs_call(imm): return (jalr(RA.idx,0,imm),)
+      hi, lo = _split_addr(imm)
+      return (lui(RA.idx,hi), jalr(RA.idx,RA.idx,lo))
+    if op == "j" or op in _BR_TBL:
       fixups[len(chunks)] = i
       return (0,)
     if op == "li": return _li_words(i.rd.idx,imm)
@@ -408,28 +403,18 @@ def _encode_and_relax(insts:list[RInst], *, base:int|Callable[[int], int]=0, gp_
   for i in insts: chunks.append(encode(i))
   while True:
     pc = list(accumulate((4*len(c) for c in chunks),initial=0))
-    origin = base(pc[-1]) if callable(base) else base
     grew = False
     for k,i in fixups.items():
       far = len(chunks[k]) == 2
-      if i.op == "rodata":
-        hi,lo = _split_addr(i.imm-origin-pc[k])
-        chunks[k] = auipc(i.rd.idx,hi), _i(0x13,0,i.rd.idx,i.rd.idx,lo)
-      elif i.op == "call":
-        rel = i.imm-origin-pc[k]
-        hi,lo = _split_addr(i.imm)
-        chunks[k] = (jal(RA.idx,rel),) if not far and -2**20 <= rel < 2**20 else (lui(RA.idx,hi),jalr(RA.idx,RA.idx,lo))
+      rel = pc[labels[i.label]]-pc[k]
+      if i.op == "j": chunks[k] = (jal(0,rel),)
       else:
-        rel = pc[labels[i.label]]-pc[k]
-        if i.op == "j": chunks[k] = (jal(0,rel),)
-        else:
-          f,a,b = _BR_TBL[i.op],i.rs1.idx,i.rs2.idx
-          chunks[k] = (_b(f,a,b,rel),) if not far and -4096 <= rel <= 4094 else (_b(f^1,a,b,8),jal(0,rel-4))
+        f,a,b = _BR_TBL[i.op],i.rs1.idx,i.rs2.idx
+        chunks[k] = (_b(f,a,b,rel),) if not far and -4096 <= rel <= 4094 else (_b(f^1,a,b,8),jal(0,rel-4))
       grew |= not far and len(chunks[k]) == 2
     if not grew: return struct.pack(f"<{pc[-1]//4}I", *(w for chunk in chunks for w in chunk))
 
-def assemble_rv32(insts:list[RInst], *, base:int|Callable[[int], int]=0, gp_base:int|None=None, tp_base:int|None=None,
-                  put_rodata:Callable[[bytes], int]|None=None) -> tuple[bytes, list[RInst]]:
-  """Allocate registers, add prologue/epilogue, relax branches, and encode RV32IM machine code."""
+def assemble_rv32(insts:list[RInst], *, gp_base:int|None=None, tp_base:int|None=None) -> tuple[bytes, list[RInst]]:
+  """Allocate registers, add prologue/epilogue, relax branches, and encode PIC RV32IM machine code."""
   alloc = _regalloc(insts, gp_base=gp_base, tp_base=tp_base)
-  return _encode_and_relax(alloc, base=base, gp_base=gp_base, put_rodata=put_rodata), alloc
+  return _encode_and_relax(alloc, gp_base=gp_base), alloc

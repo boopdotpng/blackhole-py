@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from tinybh.autogen import cfg, rv32, tensix
 from tinybh.autogen.rv32 import rv_decode
 from tinybh.runtime import abi
-from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
+from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, PROG_HDR_BYTES
 
 ABI = rv32.REG_NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
@@ -51,7 +51,6 @@ def addr_name(a:int, value:int|None=None) -> str|None:
     return f"noc{noc}+{off:#x}"
   if a in _L1_NAMES: return _L1_NAMES[a]
   if KERNEL_CTRL <= a < KERNEL_CTRL + CTRL_MAX: return f"cb_ctrl+{a - KERNEL_CTRL:#x}"
-  if LINK_BASE <= a < LINK_BASE + 0x10000: return f"prog+{a - LINK_BASE:#x}"
   return None
 
 # ** formatting
@@ -167,7 +166,7 @@ class _Regs:
     if (rd := getattr(i, "rd", None)) is None or rd == 0: return
     v: int|None = None; t: int|None = None; s: str|None = None
     if name == "lui": v = i.imm << 12
-    elif name == "auipc": v = pc + LINK_BASE + (i.imm << 12)
+    elif name == "auipc": v = pc + (i.imm << 12)
     elif name == "addi":
       if i.imm == 0:
         v, t, s = self.get(i.rs1), self.tmpl.get(i.rs1), self.sym.get(i.rs1)
@@ -238,7 +237,7 @@ def fmt_rv(name:str, i, pc:int, regs:_Regs, role:str, replay:_Replay) -> tuple[s
   if name in rv32.SH_TBL: return f"{name} {r(i.rd)}, {r(i.rs1)}, {i.shamt}", None
   if name in ("sb", "sh", "sw"): return f"{name} {r(i.rs2)}, {i.imm}({r(i.rs1)})", _mem_note(i, regs, role, True, replay)
   if name in _CMP: return f"{name} {r(i.rs1)}, {r(i.rs2)}, {_target(pc + i.imm)}", _branch_note(name, i, regs)
-  if name in ("lui", "auipc"): return f"{name} {r(i.rd)}, {i.imm:#x}", _named((i.imm << 12) + (pc + LINK_BASE if name == "auipc" else 0))
+  if name in ("lui", "auipc"): return f"{name} {r(i.rd)}, {i.imm:#x}", _named((i.imm << 12) + (pc if name == "auipc" else 0))
   if name == "jal":
     t = pc + i.imm
     if i.rd == 0: return f"j {_target(t)}", None

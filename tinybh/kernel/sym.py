@@ -60,9 +60,6 @@ class Sym:
     return self.max(lo).min(hi)
   def where(self, t, f):
     if not self.is_bool: raise TypeError("where requires a symbolic predicate")
-    if hasattr(t, "_as_lane") or hasattr(f, "_as_lane") or isinstance(t, float) or isinstance(f, float):
-      from tinybh.kernel.ir import where
-      return where(Index(self),t,f)
     return _where(self, sym(t), sym(f))
 
   def vars(self) -> frozenset[Var]: raise NotImplementedError

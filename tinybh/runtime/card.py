@@ -8,9 +8,10 @@ from tinybh.helpers import getenv, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.abi import (ARENA_MIN, CP_NOC, CP_RING, DATA_BASE, DMA_NCRISC_BASE, DMA_RING, DRAM_BANKS_ADDR,
                                 DRAM_BASE, DRAM_PAGE, ERISC_CODE, ERISC_PC, ERISC_RESET, ETH_X, FW_ABI_VERSION,
-                                FW_SUPPORTED_BANKS, GRID_X, INLINE_BYTES, L1_END, L1Overflow, LINK_BOX, LINK_LINKS,
-                                LINK_NOC, LINK_RANK, QUEUE_ABI, QUEUE_FW_BASE, READY, RING_DEPTH, RING_ENTRY,
-                                STAGE_CHUNK, STAGE_SLOTS, STATE, STATE_SIZE, WORKER_BASE, WORK_READY, WPTR)
+                                FW_SUPPORTED_BANKS, GRID_X, L1_END, L1Overflow, LINK_BOX, LINK_LINKS, LINK_NOC,
+                                LINK_RANK, PKT_COPY, PKT_SIGNAL, PKT_SIZE, PKT_WAIT, QUEUE_ABI, QUEUE_FW_BASE, READY,
+                                RING_DEPTH, RING_ENTRY, STAGE_CHUNK, STAGE_SLOTS, STATE, STATE_SIZE, WORKER_BASE,
+                                WORK_READY, WPTR)
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
 from tinybh.runtime.sys import FileIOInterface, MMIOInterface, TLSFAllocator, probe_sysfs, visible_cards
 
@@ -45,15 +46,13 @@ class Mem:
   _heap: TLSFAllocator | None = None
   _freed: bool = False
   _parent: Mem | None = None
-  _contract: tuple | None = None
 
   @property
   def root(self) -> Mem: return self if self._parent is None else self._parent
 
-  def check(self, *, write:bool=False):
+  def check(self):
     if self.root._freed: raise ValueError("use of freed device memory")
     if self.space == "pending": raise ValueError("temporary belongs to a different or uncompiled graph")
-    if write and self.root._contract: raise ValueError("cannot write a tensor with verified value_range")
 
   def __del__(self):
     if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
@@ -71,24 +70,18 @@ class Mem:
 
 class RingQueue:
   """One firmware command ring (CP compute queue or DMA copy queue) in uncached L1."""
-  def __init__(self, card_or_dev, core:tuple[int, int], offset:int):
-    self.card = getattr(card_or_dev, "iface", card_or_dev)
-    self._owner = card_or_dev
-    self.put = 0
-    _, l1 = self.card.window(core)
+  def __init__(self, card:Card, core:tuple[int, int], offset:int):
+    self.card, self.put = card, 0
+    _, l1 = card.window(core)
     self.ring = l1.view(offset, RING_DEPTH * RING_ENTRY * 4, fmt="I").mv
     self.ptrs = l1.view(WPTR, 8, fmt="I").mv
 
-  def submit(self, cmd_addr_or_buf, nbytes:int|None=None):
-    if nbytes is None: cmd_addr, nbytes = cmd_addr_or_buf._buf, cmd_addr_or_buf.nbytes
-    else: cmd_addr = cmd_addr_or_buf
+  def submit(self, cmd_addr:int, nbytes:int):
     seq = (self.put + 1) & 0xffffffff
     if (seq - self.ptrs[1]) & 0xffffffff > RING_DEPTH:
       st = time.perf_counter()
-      timeout_s = getattr(self.card, "timeout_s", TT_TIMEOUT_MS / 1000.0)
       while (seq - self.ptrs[1]) & 0xffffffff > RING_DEPTH:
-        if time.perf_counter() - st > timeout_s:
-          (getattr(self._owner, "on_device_hang", None) or self.card.on_hang)()
+        if time.perf_counter() - st > self.card.timeout_s: self.card.on_hang()
     at = (seq % RING_DEPTH) * RING_ENTRY
     self.ring[at], self.ring[at + 1], self.ring[at + 2] = cmd_addr & 0xffffffff, cmd_addr >> 32, nbytes
     self.ptrs[0] = self.put = seq
@@ -137,7 +130,6 @@ class Card:
     self.exchange_peer: Card | None = None
     self.eriscs: dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
     self._boot()
-    self.inline_args = INLINE_BYTES
     self.dram_heap = TLSFAllocator(self.grid.banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=self.grid.banks * DRAM_PAGE)
     self.l1_allocs: dict[int, tuple[int, int, int]] = {}
     self._l1_limits: tuple[int, ...] | None = None
@@ -150,6 +142,7 @@ class Card:
     self.tl[0] = self.tl[1] = 0
     self.stage = self.alloc_host(STAGE_SLOTS * STAGE_CHUNK)
     self.stagectl = self.alloc_host(32)
+    self._dma_cmd = self.alloc_host(4096)
     self.reset_stage()
     self._closed = False
     atexit.register(self.close)
@@ -385,6 +378,28 @@ class Card:
     return Mem(self, addr, nbytes, "host", mmio.view(addr - base, nbytes), heap)
 
   def reset_stage(self): self.stagectl.host[0:24] = struct.pack("<3Q", *[STAGE_SLOTS] * 3)
+
+  def _dma_copy(self, dst:int, src:int, nbytes:int):
+    mv, seq = self._dma_cmd.host.mv, int(self.tl[1])
+    mv[:3 * PKT_SIZE] = bytes(3 * PKT_SIZE)
+    struct.pack_into("<IIQQ", mv, 0, PKT_WAIT, 0, self.timeline.addr, seq)
+    struct.pack_into("<IIQQI", mv, PKT_SIZE, PKT_COPY, 0, dst, src, nbytes)
+    struct.pack_into("<IIQQ", mv, 2 * PKT_SIZE, PKT_SIGNAL, 0, self.timeline.addr, seq + 1)
+    self.copy_q.submit(self._dma_cmd.addr, 3 * PKT_SIZE)
+    self.tl[1] = seq + 1
+    self.sync()
+
+  def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
+    """Synchronous host <-> DRAM copy reusing Card.stage (no throwaway CommandGraph allocation)."""
+    mv = memoryview(raw).cast("B")
+    nb = mv.nbytes if nbytes is None else nbytes
+    stage, cap = self.stage.host.mv, self.stage.nbytes
+    self.sync()
+    for off in range(0, nb, cap):
+      take = min(cap, nb - off)
+      if cin: stage[:take] = mv[off:off + take]
+      self._dma_copy(addr + off if cin else self.stage.addr, self.stage.addr if cin else addr + off, take)
+      if not cin: mv[off:off + take] = stage[:take]
 
   def wait_signal(self, mv, value:int, idx:int=0):
     if mv[idx] >= value: return

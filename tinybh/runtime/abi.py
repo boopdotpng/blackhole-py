@@ -53,7 +53,6 @@ DATA_BASE = PROG_SLOT0 + PROG_SLOTS * PROG_SLOT_BYTES  # 0x16000
 PROG_MAX_BYTES = PROG_SLOT_BYTES
 PROG_HDR_BYTES = 64
 PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
-LINK_BASE = 0x1000000  # PIC link base (calls < 0x800 are absolute firmware entry points)
 
 # ---- CP / DMA command queue & Ethernet ABI ----
 
@@ -74,54 +73,13 @@ ARENA_MIN = 32 << 20
 STAGE_SLOTS, STAGE_CHUNK = 4, 1 << 20
 WALL_CLOCK_HZ = 1350.0
 
-# ---- Exceptions, PIC Linker, and Compiled Program ----
+# ---- Exceptions and Compiled Program ----
 
 class L1Overflow(ValueError): pass
 
-class Image:
-  """One kernel's position-independent binary linker (64B header + code + rodata, max 32 KiB)."""
-  def __init__(self):
-    self.active = self.flags = 0
-    self.exchange: tuple[int, int] = (0, 0)
-    self.low, self.high = LINK_BASE + PROG_HDR_BYTES, L1_END
-    self.segments: list[tuple[int, bytes]] = []
-    self.bss: tuple[int, int] = (0, 0)
-    self.rodata: dict[bytes, int] = {}
-
-  def location(self, size:int=0, align:int=16) -> int: return round_up(self.low, align)
-
-  def put(self, data:bytes, align:int=16) -> int:
-    addr = self.location(len(data), align)
-    self.low = addr + len(data)
-    self.segments.append((addr, data))
-    return addr
-
-  def put_rodata(self, data:bytes, align:int=4) -> int:
-    if (addr := self.rodata.get(data)) is None: addr = self.rodata[data] = self.put(data, align)
-    return addr
-
-  def gp_base(self) -> int | None: return self.bss[0] + 0x800 if self.bss[1] else None
-
-  def binary(self, entries:tuple[int, int, int, int, int]) -> bytes:
-    ctrl = self.bss[1] - self.bss[0] if self.bss[1] else 0
-    if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
-    out = bytearray(struct.pack("<8I", *(e - LINK_BASE for e in entries), round_up(ctrl, 16), self.active, self.flags).ljust(PROG_HDR_BYTES, b"\0"))
-    if self.flags & PROG_EXCHANGE: struct.pack_into("<II", out, 32, *self.exchange)
-    for addr, data in self.segments:
-      off = addr - LINK_BASE
-      out += bytes(off - len(out))
-      out += data
-    if len(out) > PROG_MAX_BYTES:
-      sizes = {addr: len(data) for addr, data in self.segments}
-      code = dict(zip(("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"), (sizes[addr] for addr in entries)))
-      breakdown = ", ".join(f"{name} {n} B" for name, n in code.items())
-      raise L1Overflow(f"TT program {len(out)} bytes exceeds 32 KiB slot ({PROG_MAX_BYTES} B). "
-                       f"{breakdown}, header/data/alignment {len(out) - sum(code.values())} B")
-    return bytes(out)
-
 @dataclass(frozen=True)
 class Program:
-  """Compiled position-independent Blackhole kernel binary (64-byte header + RV32/Tensix image, <= 32 KiB)."""
+  """Compiled position-independent Blackhole kernel binary (64-byte header + 5 RV32/Tensix segments, <= 32 KiB)."""
   image: bytes
   name: str = ""
   scratch: tuple[int, ...] = ()
@@ -136,6 +94,27 @@ class Program:
 
   @property
   def span(self) -> int: return round_up(len(self.image), 64)
+
+  @classmethod
+  def pack(cls, codes:tuple[bytes, bytes, bytes, bytes, bytes], *, ctrl:int=0, active:int=0, flags:int=0,
+           exchange:tuple[int, int]=(0, 0), name:str="", scratch:tuple[int, ...]=()) -> Program:
+    """Pack 5 PIC role binaries (BRISC, NCRISC, TRISC0..2) into a 64B-headed Program, deduplicating identical stubs."""
+    if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
+    out = bytearray(PROG_HDR_BYTES)
+    entries, seen = [], {}
+    for code in codes:
+      if (off := seen.get(code)) is None:
+        pad = round_up(len(out), 16) - len(out)
+        if pad: out += bytes(pad)
+        off = seen[code] = len(out)
+        out += code
+      entries.append(off)
+    struct.pack_into("<8I", out, 0, *entries, round_up(ctrl, 16), active, flags)
+    if flags & PROG_EXCHANGE: struct.pack_into("<II", out, 32, *exchange)
+    if len(out) > PROG_MAX_BYTES:
+      breakdown = ", ".join(f"{r} {len(c)} B" for r, c in zip(("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"), codes))
+      raise L1Overflow(f"TT program {len(out)} bytes exceeds {PROG_MAX_BYTES} B slot ({breakdown})")
+    return cls(bytes(out), name, scratch)
 
   def __post_init__(self):
     if not PROG_HDR_BYTES <= len(self.image) <= PROG_MAX_BYTES:

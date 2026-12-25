@@ -1,18 +1,45 @@
 # blackhole-py (`tinybh`)
 
-Standalone Blackhole kernel compiler, five-RISC firmware, Python command queues and VIZ/PMC profiler. The [Python DSL](ramp/3-dsl.md) traces directly into a kernel without AST rewriting or a tinygrad dependency. See [SPEC.md](SPEC.md) for the authoring contract and worked kernels.
+Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The kernel compiler is being rebuilt. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
 
-## Architecture
+## Weights
 
-An `@kernel` traces one **choreography** of copies, compute, loops and guards. The compiler checks the views, places L1 and Dst storage, and derives channels for the handoffs. It projects the same scopes onto BRISC, unpack, math, pack and NCRISC. Each lane advances independently. The compiler checks the projected waits, posts and DMA descriptors against the choreography before emitting RV32 and Tensix instructions.
+```python
+import numpy as np
+from tinybh import Tensor, ROW_MAJOR, TILED, bf16
 
-## Layout
+w = np.arange(12*19*37, dtype=np.float32).reshape(12, 19, 37)
+rows = Tensor.from_numpy(w, layout=ROW_MAJOR)
+tiles = Tensor.from_numpy(w, bf16, tilize=True)
+faces = Tensor.from_numpy(tiles.numpy(raw=True), bf16, layout=TILED)
+```
 
-- `tinybh/kernel/` — the [DSL](tinybh/kernel/dsl.py), [tracer](tinybh/kernel/trace.py), [views](tinybh/kernel/values.py), [topology](tinybh/kernel/topology.py), [IR](tinybh/kernel/ir.py), and [SFPU fusion](tinybh/kernel/fusion.py), verification and scheduling (`verify.py`, `place.py`, `sync.py`, `streams.py`), code generation (`emit.py`, `noc.py`, `lregs.py`, `tensix.py`, `asm.py`)
-- `tinybh/hw/` — Blackhole Tensix ISA (`tensix.py`), config fields (`cfg.py`), program layout (`program.py`), disassembler (`disasm.py`), PMC (`pmc.py`), hang diagnostics (`debug.py`)
-- `tinybh/` — `card.py` (KMD/PCIe + multi-card `Cluster`), `queue.py` (`CommandGraph`/`CompiledGraph`), `tensor.py` (typed tiled `Tensor`), `dtype.py`, `viz.py`
-- `fw/` — Resident Blackhole RISC-V firmware (`CCACHE_DISABLE=1 make -C fw` -> `fw/build/*.bin`)
-- `examples/` — `inkling.py` (full Inkling 2 Mini looped MoE transformer), `train_llama3.py` (Llama 3.2 1B forward/backward/Adam + 2-card DDP), `d4drc.py` (D4-equivariant DRC), [gdn.py](examples/gdn.py) (native SFPU FP32 recurrent step), `bench_link.py`, `bench_exchange.py`
+- `layout=ROW_MAJOR` stores contiguous rows.
+- `tilize=True` zero-pads the last two axes and packs 16×16 faces with NumPy. For this example the storage shape is `(12, 2, 3, 16, 16)`. Readback with `.numpy()` restores the logical shape. Use `.numpy(raw=True)` for physical storage.
+- `layout=TILED` (the default) takes already packed storage. BF16 uploads accept floats, native BF16, or raw uint16 bits. Readback returns BF16 bits as uint16.
+
+`Tensor.from_safetensors("model.safetensors", "w", index=0, tilize=True)` uploads a slice to DRAM. Omit `index` for the whole weight. For offline checks, `raw, spec = Tensor.pack_numpy(w, tilize=True)` and `spec.unpack(raw)` run without a card.
+
+## Sharding across worker SRAMs
+
+```python
+from safetensors import safe_open
+from tinybh import CommandGraph, get_card
+
+cards = [get_card(0), get_card(1)]
+g = CommandGraph()
+with safe_open("model.safetensors", framework="np") as f:
+  # For weights shaped [2, 12, H, W], replicate each column's matrix across its rows.
+  parts = g.shard_l1(f.get_slice("w"), cards, lambda rank,x,y: (rank,x) if x < 12 else None, tilize=True)
+g.compile(outputs=parts).run(wait=True)
+first = parts[0].numpy(worker=0)
+```
+
+The selector receives the card's position in the list and logical worker coordinates. Return leading source indices, `()` for a full replica, or `None` to skip a worker. Each card gets one masked L1 tensor with equal-sized shards, or `None` if skipped. A worker ID is `x * grid.rows + y`. Use grids such as `P150` and `P100A` instead of cards to inspect placement offline.
+
+`Tensor.shard_l1(w, cards, select)` uploads immediately outside `@jit`. Host inputs are snapshotted once per distinct shard per card and copied by DMA to each selected worker. An existing DRAM tensor can be sharded on its own card in its current layout.
+
+In a graph, uploads and kernels share storage versions and last-use tracking. `g.from_numpy` and `g.shard_l1` return temporaries. Pass persistent values to `compile(outputs=...)` or return them from `@jit`. Temporary L1 storage can overlap on disjoint worker masks or after the last reader. Each card has its own capacity and addresses.
 
 ## Quick Start
 
@@ -31,75 +58,12 @@ Device numbers are physical and ignore `TT_DEVICES`. The separate `./smi.py --re
 # Build resident 5-RISC firmware
 CCACHE_DISABLE=1 make -C fw
 
-# Offline schedule and lowering checks
-PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
-
-# Offline compile checks (no hardware required)
-python3 -m examples.inkling --check
-python3 -m examples.d4drc --offline
-python3 -m examples.train_llama3 --offline
-python3 -m examples.gdn
-
-# Live Blackhole silicon verification
-flock /tmp/tt-device.lock env PYTHONPATH=. python3 tests/check_dst.py
-flock /tmp/tt-device.lock env PYTHONPATH=. python3 tests/check_validity.py
-flock /tmp/tt-device.lock python3 -m examples.inkling --golden --tokens 31
-flock /tmp/tt-device.lock python3 -m examples.d4drc --check
-flock /tmp/tt-device.lock python3 -m examples.gdn --check
-flock /tmp/tt-device.lock python3 -m examples.train_llama3 --check
+# Unit tests and optional replay tests (set TT_TEST_DEVICE=2 to include two cards)
+python3 -m unittest discover -s tests
+flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m unittest discover -s tests
 ```
 
-### Two projections sharing SrcB
-
-```python
-from tinybh import Tile, bf16, dram, dst, f32, fpu, kernel, loop, noc, pack, silu, unpack
-
-@kernel(cores=1)
-def gate_up(x:Tile[bf16,12,1], w:Tile[bf16,2,12,4]):
-  g, u = dst.alloc(Tile[f32,1,4]), dst.alloc(Tile[f32,1,4])
-  for i in loop(12):
-    b = unpack.b(noc.read(x[i]))
-    fpu.mvmul(g, b, unpack.a(noc.read(w[0,i], stages=4)))
-    fpu.mvmul(u, b, unpack.a(noc.read(w[1,i], stages=4)))
-  y = dram.alloc(Tile[bf16,1,4])
-  noc.write(pack(silu(g) * u, dtype=bf16), to=y)
-  return y
-
-gate_up.compile()
-gate_up.explain()
-```
-
-Both multiplies share the same SrcB value. The compiler releases SrcB after the second multiply. Each Dst accumulator starts at zero and keeps its value across iterations. Use `loop` for a hardware loop and Python `range` to unroll at trace time.
-
-Worker code lives in static 2×32 KiB ping-pong slots (`0x6000..0x16000`); scratch starts at `0x16000` and persistent L1 grows down from `0x180000`. Rebuild the firmware with `CCACHE_DISABLE=1 make -C fw` when changing `fw/src/abi.hpp`. Run `python3 fw/bench.py --only launch` to check launch latency on hardware.
-
-### Inspect a kernel
-
-```sh
-VIZ=1 python3 -m examples.inkling --check
-python3 -m tinybh.viz --html /tmp/tinybh.html
-python3 -m tinybh.viz moe_down --diff
-python3 -m tinybh.viz --svg /tmp/kernels
-```
-
-Open the HTML locally and pick a kernel variant. **Schedule** shows loop and guard scopes across the five lanes. Hover over an arrow for its channel. Dashed arrows return credits for a later visit, dotted arrows show SrcA/B validity, and `FW_STREAM` marks DMA loops executed by firmware. **Hardware** ties source lines to transfers, fidelity, live storage, and register use. **Passes** shows each transformation and its diff. Use **Streams** to see the exact waits and posts or **Assembly** to inspect the corresponding worker instructions.
-
-### Inspect a full training step offline
-
-```sh
-VIZ=1 python3 -m examples.train_llama3 --offline-1b --bs 16 --seq 512
-python3 -m tinybh.viz
-python3 -m tinybh.viz gemm_4x4 --asm NCRISC
-```
-
-The offline trace lists compiled binaries, static active workers, L1 usage, spills and warnings. Timings and counters require a run on silicon. Rebuild with `CCACHE_DISABLE=1 make -C fw` before running on a card. The loader checks the NoC library ABI because NCRISC now performs multicast reads as well as writes.
-
-A kernel can use `x.axes(mb, 4, kt)` to group existing faces without moving them. `Tensor.zeros` fills dense tiled float buffers on the device. `Tensor.cast` converts between dense tiled FP32 and BF16 buffers using the packer.
-
-### Profiling & Multi-Card TT-Link
-
-- `VIZ=1` records IR, L1/Dst placement, and hardware timings; `VIZ=2` adds Tensix PMC counters. Inspect with `python3 -m tinybh.viz [kernel] [--asm] [--workers] [--json]`.
-- `TT_LINK=auto` enables multi-link striped 400G Ethernet between linked cards (`examples/bench_link.py`, `examples/bench_exchange.py`, `examples/train_llama3.py --check-ddp`).
+Set `VIZ=1` during capture, then run `python3 -m tinybh.tools.viz --graph` to inspect graph lifetimes, card-local addresses and worker masks.
 
 ## License & Credits
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-contained Blackhole firmware, NoC, and queue microbenchmark suite.
 
-Runs directly on tinybh.card + tinybh.queue with zero tinybh.ir / tinygrad dependencies.
+Uses the runtime and shared RV32 encoders directly.
 Usage:
   python3 fw/bench.py                  # run all benchmarks
   python3 fw/bench.py --only launch    # launch gap & barrier stress
@@ -12,36 +12,18 @@ Usage:
 from __future__ import annotations
 import argparse, pathlib, struct, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from tinybh.card import Card, Cluster, WALL_CLOCK_HZ
-from tinybh.hw import cfg
-from tinybh.hw.program import DATA_BASE, GRID_ROWS, KERNEL_CTRL, PROG_DMA_ONLY, PROG_HDR_BYTES, PROG_READ_PORTS
-from tinybh.queue import CommandGraph, Program
+from functools import partial
+from tinybh.arch import GRID_ROWS
+from tinybh.autogen.rv32 import enc_b, enc_i, enc_r, enc_s, fence, jalr, li_words as li
+from tinybh.runtime import Card, Cluster, CommandGraph, Program, abi as cfg
+from tinybh.runtime.abi import DATA_BASE, INLINE_BYTES, KERNEL_CTRL, PROG_DMA_ONLY, PROG_HDR_BYTES, PROG_READ_PORTS, WALL_CLOCK_HZ
 
-# ---- Tiny RV32IM assembler (zero compiler/IR dependency) ----
 ZERO, RA, SP, S0, S1, S2, S3, S4, A0, A1, A2, A3, A4, A5, A6, A7, T0 = 0, 1, 2, 8, 9, 18, 19, 20, 10, 11, 12, 13, 14, 15, 16, 17, 5
-def addi(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
-def slli(rd, rs1, sh): return ((sh & 31) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x13
-def lui(rd, imm): return (imm & 0xfffff000) | (rd << 7) | 0x37
-def add(rd, rs1, rs2): return (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-def sub(rd, rs1, rs2): return (0x20 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-def mul(rd, rs1, rs2): return (1 << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | 0x33
-def lw(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03
-def sw(rs2, rs1, imm): return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((imm & 0x1f) << 7) | 0x23
-def bne(rs1, rs2, off):
-  o = off & 0x1fff
-  return (((o >> 12) & 1) << 31) | (((o >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | (((o >> 1) & 0xf) << 8) | (((o >> 11) & 1) << 7) | 0x63
-def beq(rs1, rs2, off):
-  o = off & 0x1fff
-  return (((o >> 12) & 1) << 31) | (((o >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (((o >> 1) & 0xf) << 8) | (((o >> 11) & 1) << 7) | 0x63
-def jalr(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x67
-def fence(): return 0x0ff0000f
+addi, slli, lw = partial(enc_i, 0x13, 0), partial(enc_i, 0x13, 1), partial(enc_i, 3, 2)
+add, sub, mul = (partial(enc_r, 0x33, 0, f7) for f7 in (0, 0x20, 1))
+bne = partial(enc_b, 1)
+def sw(rs2, rs1, imm): return enc_s(2, rs1, rs2, imm)
 def ret(): return jalr(0, RA, 0)
-def li(rd, val):
-  val &= 0xffffffff
-  lo = val & 0xfff
-  if lo >= 0x800: lo -= 0x1000
-  hi = (val - lo) & 0xffffffff
-  return [lui(rd, hi), addi(rd, rd, lo)] if hi else [addi(rd, 0, lo)]
 
 def make_prog(brisc:list[int], ncrisc:list[int]|None=None, *, cores:int=0, ctrl:int=256,
               flags:int=PROG_DMA_ONLY, l1_end:int=DATA_BASE + 0x10000, name:str="bench") -> Program:
@@ -99,7 +81,7 @@ def bench_launch(card:Card):
     cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
     mv = cg.slots[card].host.view(fmt="Q").mv
     hw_us = (int(mv[4 + 3]) - int(mv[4 + 0])) / WALL_CLOCK_HZ / reps
-    print(f"    cores={nw:3d}  kernargs={argsz:3d} B ({'inline' if argsz <= card.inline_args else 'indirect':8s})  hw={hw_us:5.2f} us/launch")
+    print(f"    cores={nw:3d}  kernargs={argsz:3d} B ({'inline' if argsz <= INLINE_BYTES else 'indirect':8s})  hw={hw_us:5.2f} us/launch")
 
 # ---- 2. DRAM NoC Stream Bandwidth & Per-Row Curve ----
 
