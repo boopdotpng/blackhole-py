@@ -45,6 +45,7 @@ class DTypes:
   fp8e5m2: Final[DType] = DType(8, "fp8e5m2")
   f16: Final[DType] = DType(16, "f16", "e")
   bf16: Final[DType] = DType(16, "bf16")
+  tf32: Final[DType] = DType(32, "tf32")
   f32: Final[DType] = DType(32, "f32", "f")
   f64: Final[DType] = DType(64, "f64", "d")
   bfp8: Final[DType] = DType(8, "bfp8", "B")
@@ -56,7 +57,7 @@ class DTypes:
 
   fp8s = (fp8e4m3, fp8e5m2)
   bfps = (bfp8, bfp4)
-  floats = fp8s + (f16, bf16, f32, f64)
+  floats = bfps + fp8s + (f16, bf16, tf32, f32, f64)
   uints = (u8, u16, u32, u64)
   sints = (i8, i16, i32, i64)
   ints = uints + sints
