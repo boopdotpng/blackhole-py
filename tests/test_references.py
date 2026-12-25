@@ -15,7 +15,7 @@ class TestReferences(unittest.TestCase):
       self.assertNotIn(u.src[1], u.ranges)
 
   def test_standalone_contraction(self):
-    x, w = Buffer((32, 64)).to_tensor(0), Buffer((48, 64)).to_tensor(1)
+    x, w = Buffer((2, 4)).to_tensor(0), Buffer((3, 4)).to_tensor(1)
     ref = lower_spec(x @ w.T)
     # The compiler can hand off the indexed expression directly, without a Tensor trace or a JIT.
     m, n = UOp.range(32, 0, AxisType.LOOP), UOp.range(48, 1, AxisType.LOOP)

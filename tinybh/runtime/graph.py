@@ -309,7 +309,7 @@ def jit(f=None, *, dynamic:Sequence[str|int]=()):
           seen_roots[rid] = (alias, slot)
           mem_slots[id(val.mem)] = root_slots[rid] = (slot, val.mem.addr)
           patches[slot] = val.mem
-        key_parts.append((pname, "T", val.shape, val.dtype, val.space, val.layout, val.core_mask, val.valid, val.card, alias, off))
+        key_parts.append((pname, "T", val.key, val.card, alias, off))
         ret_map[id(val)] = pname
       elif (pname in dyn or idx in dyn) and type(val) is int:
         key_parts.append((pname, "I"))
@@ -381,7 +381,7 @@ class CommandGraph:
     self.ops.append(_Op("ring", src.card, "copy", timed, name or "pcie_ring_send", (True, src, nb, ring), (_span(src),), ()))
     self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv", (False, dst, nb, ring), (), (_span(dst),)))
 
-  def shard_l1(self, src, cards, select, *, dtype=None, layout=None, tilize=False):
+  def shard_l1(self, src, cards, select, *, dtype=None, layout=None, face=None, tilize=False):
     """Scatter host array / safetensors slice / DRAM Buffer into persistent worker L1 across cards."""
     from tinybh.dtype import AddrSpace, dtypes
     from tinybh.runtime.buffer import Buffer, ShardPlan
@@ -389,7 +389,7 @@ class CommandGraph:
     cards = tuple(get_card(c) for c in cards)
     if not cards or len(set(cards)) != len(cards): raise ValueError("expected distinct cards")
     if isinstance(src, Buffer):
-      if tilize or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
+      if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
         raise ValueError("expected a dense DRAM buffer with matching dtype and layout")
       if cards != (src.card,): raise ValueError("use a local DRAM source per card")
       src.mem.check()
@@ -403,7 +403,7 @@ class CommandGraph:
       local = plan.local_shape(shape)
       groups, r_spans = [], []
       if isinstance(src, Buffer):
-        if src.valid and len(local) < len(src.valid) + 2: raise ValueError("cannot split a padded matrix")
+        if src.valid and len(local) < 2: raise ValueError("cannot split a padded matrix")
         dst = Buffer.l1(src.replace(shape=local, mem=None), device=card, cores=plan.mask)
         for key, ids in plan.groups:
           off = 0
@@ -413,7 +413,7 @@ class CommandGraph:
       else:
         bufs = []
         for key, ids in plan.groups:
-          a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, tilize=tilize)
+          a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize)
           if spec.logical_shape != local: raise ValueError("unexpected shard shape")
           buf = card.alloc_host(a.nbytes); buf.host[:] = memoryview(a).cast("B")
           self._refs[id(buf.root)] = buf.root; r_spans.append(_span(buf)); bufs.append((buf, ids))

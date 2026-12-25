@@ -87,13 +87,23 @@ class TestWeights(unittest.TestCase):
     row, spec = Buffer.pack_numpy(a, layout=ROW_MAJOR)
     self.assertEqual((spec.layout, row.tobytes()), (ROW_MAJOR, a.tobytes()))
     faces, spec = Buffer.pack_numpy(a, tilize=True)
-    self.assertEqual((spec.layout, faces.shape), (TILED, (2, 2, 3, 16, 16)))
+    self.assertEqual((spec.layout, spec.shape, spec.face, spec.valid, faces.shape), (TILED, (2, 2, 3), (16, 16), (19, 37), (2, 2, 3, 16, 16)))
     padded = np.pad(a, ((0, 0), (0, 13), (0, 11)))
     for i, j in np.ndindex(2, 3):
       np.testing.assert_array_equal(faces[:, i, j], padded[:, 16 * i:16 * i + 16, 16 * j:16 * j + 16])
     np.testing.assert_array_equal(spec.unpack(faces), a)
     np.testing.assert_array_equal(Buffer.pack_numpy(faces, layout=TILED)[0], faces)
+    # Custom face heights (1, 8, 16) and unpadded exact-multiple untiling
+    f8, s8 = Buffer.pack_numpy(a, tilize=True, face=8)
+    self.assertEqual((s8.shape, s8.face, s8.valid, f8.shape), ((2, 3, 3), (8, 16), (19, 37), (2, 3, 3, 8, 16)))
+    np.testing.assert_array_equal(s8.unpack(f8), a)
+    exact = np.arange(32 * 48, dtype=np.float32).reshape(32, 48)
+    f_ex, s_ex = Buffer.pack_numpy(exact, tilize=True)
+    self.assertEqual((s_ex.shape, s_ex.valid, s_ex.logical_shape), ((2, 3), None, (32, 48)))
+    np.testing.assert_array_equal(s_ex.unpack(f_ex), exact)
     with self.assertRaises(ValueError): Buffer.pack_numpy(a, layout=ROW_MAJOR, tilize=True)
+    with self.assertRaises(ValueError): Buffer((2, 2), dtypes.bfp8, face=8)
+    with self.assertRaises(ValueError): Buffer((2, 2), dtypes.bf16, face=3)
     with self.assertRaises(TypeError): Buffer.pack_numpy(a, dtypes.i32)
 
   def test_safetensors_and_shard_plan(self):
@@ -166,7 +176,7 @@ class TestWeights(unittest.TestCase):
     prog = Program.pack((entry, ret, ret, ret, ret), active=1, flags=PROG_DMA_ONLY, name="copy_word")
     card, g = tinybh.get_card(), CommandGraph()
     with tinybh.l1_scope():
-      out = [Buffer.l1((1, 16), tinybh.i32, card, cores=1) for _ in range(2)]
+      out = [Buffer.l1((1, 16), tinybh.i32, card, layout=ROW_MAJOR, cores=1) for _ in range(2)]
       for i in range(2):
         src, = g.shard_l1(np.full((1, 16), 12345 + i, np.int32), [card], lambda r, x, y: () if x == y == 0 else None)
         g.exec(card, prog, [src.mem, out[i].mem], reads=[src.mem], writes=[out[i].mem])
@@ -185,10 +195,15 @@ class TestRuntimeAndTools(unittest.TestCase):
     self.assertTrue(heap.empty)
     self.assertEqual(heap.free_blocks, [(0, 4096)])
 
-    s = Buffer((4, 16, 16), dtypes.bf16)
-    self.assertEqual(s.nbytes, 4 * 256 * 2)
-    self.assertEqual(s.view(2, 2, 16, 16).shape, (2, 2, 16, 16))
-    self.assertEqual(s.to_tensor(0).shape, (4, 16, 16))
+    s = Buffer((4,), dtypes.bf16)
+    self.assertEqual((s.face, s.nbytes, s.storage_shape), ((16, 16), 4 * 256 * 2, (4, 16, 16)))
+    self.assertEqual(s.view(2, 2).shape, (2, 2))
+    self.assertEqual(s.view(2, 2).logical_shape, (32, 32))
+    self.assertEqual(s.view(2, 2).to_tensor(0).shape, (32, 32))
+    v1 = Buffer((1, 8), dtypes.f32, face=1)
+    self.assertEqual((v1.face, v1.logical_shape, v1.nbytes), ((1, 16), (1, 128), 128 * 4))
+    b8 = Buffer((2, 3), dtypes.bfp8)
+    self.assertEqual((b8.storage_shape, b8.nbytes), ((2, 3, 17, 16), 6 * 272))
 
   def test_image_assemble_and_disasm(self):
     codes = []
@@ -244,8 +259,8 @@ class TestRuntimeAndTools(unittest.TestCase):
       traces += 1
       _capture.get().exec(card, prog, [x.mem, pos])
       return x
-    t1 = Buffer((1, 16, 16), dtypes.bf16, mem=Mem(card, 0x100000, 512, "dram"))
-    t2 = Buffer((1, 16, 16), dtypes.bf16, mem=Mem(card, 0x200000, 512, "dram"))
+    t1 = Buffer((1,), dtypes.bf16, mem=Mem(card, 0x100000, 512, "dram"))
+    t2 = Buffer((1,), dtypes.bf16, mem=Mem(card, 0x200000, 512, "dram"))
     self.assertIs(step(t1, 10), t1)
     stream = step.compiled.streams[card, "compute"]
     self.assertEqual(struct.unpack_from("<Qi", stream.mv, 96), (0x100000, 10))
