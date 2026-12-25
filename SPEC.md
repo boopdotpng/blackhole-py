@@ -1,6 +1,6 @@
 # TinyBH v4 Compiler & Formal Spec Architecture
 
-> Status: **Draft v4 design** — built on the cleaned runtime baseline (`6f5504d`).
+> Status: **v4 architecture** — slim `tinygrad/` spec frontend, `bfp8`/`bfp4`/`tf32`, `SpecGraph.check()`, and offline `inkling`/`gdn` model references landed; compiler rewrite (`tinybh/kernel/`) starts at M0.
 
 ---
 
@@ -12,10 +12,10 @@ TinyBH is a kernel-authoring, compilation, and verification library for Tenstorr
    Take any high-level `@kernel`, expand a single op (`impl=`), inspect or edit `SYNC` placement, override a post-split semaphore/stall (`exact=True`), or write raw 5-RISC RV32 + Tensix assembly — all inside **one** compiler and **one** IR.
 2. **Guaranteed non-hanging compilation by construction.**
    Cross-RISC synchronization is represented as a first-class **`SYNC` op in the single ordered stream before the 5-RISC split**, so every signal and wait are emitted as a matched pair and races/deadlocks are checked directly on the ordered IR — never by trying to prove synchronization properties back out of compiled RV32 binaries.
-3. **Verify full models, backward passes, and Blackhole precision without running on CPU.**
-   Write a clean reference Tensor Spec (forward model + loss; backward passes derived symbolically via reverse-mode AD) plus a Blackhole `PrecisionPolicy`. Lift the Blackhole kernel graph from the compiler's own IR and check mathematical equivalence + precision contracts in seconds, pinpointing exact mismatches via structural DAG diffing before ever touching silicon.
+3. **Functional everywhere; verify standalone kernels through full models without running on CPU.**
+   Every `@kernel`, multi-kernel `@jit` function, and `tinybh.Tensor` reference shares the same functional signature `(*inputs) -> outputs` (including stateful steps like GDN, KV caches, and optimizer updates). Lift Blackhole kernel graphs from Stage 2 IR and check mathematical equivalence + best-case Blackhole precision at any granularity in milliseconds before touching silicon.
 4. **Fast incremental iteration & hardware decoupling.**
-   The compiler and spec checker depend only on `Buffer` (`mem=None`), `Grid`, `autogen/`, and `runtime/abi.py` (zero `/dev/tenstorrent` or NumPy execution required). Hardware runs are only needed for real silicon timing and `VIZ` roofline/PMC profiling.
+   The compiler and verifier depend only on `Buffer` (`mem=None`), `Grid`, `autogen/`, and `runtime/abi.py` (zero `/dev/tenstorrent` or NumPy execution required). Hardware runs are only needed for real silicon timing, `VIZ` roofline/PMC profiling, and optional numerical budget checks.
 
 ---
 
@@ -111,7 +111,7 @@ PACK     l1_out <- dst                           # TRISC2
   [2] Select & Expand          (select.py)   Composite moves, explicit truncation hops, SFPU fusion
                │                             + LReg/macro plan, fidelity, bank lifetimes, `impl=`
                │    ▲
-               │    └──── Formal Spec Lifter & PrecisionPolicy Checker hook in here!
+               │    └──── Formal Spec Lifter & Best-Case Precision Checker hook in here!
                ▼
   [3] Place & Insert SYNC      (place.py)    L1 offsets/rings + Dst halves/rows (honoring pins)
                │                             → insert `SYNC` ops (dataflow + credits + aliases)
@@ -126,7 +126,11 @@ PACK     l1_out <- dst                           # TRISC2
 ```
 
 ### Key per-stage invariants
-- **Stage 1 (`dsl.py`)**: Keeps the Ramp-3 / `d4drc.py` authoring ergonomics (`@kernel`, `loop`, `on`, `l1.alloc`, `dst.alloc`, `noc.*`, `unpack.*`, `fpu.*`, `sfpu.*`, `pack`). Preserves explicit SrcA/SrcB handles (`b = unpack.b(x)` → `fpu.mvmul(acc, b, a)`). Requires explicit `.clamp(0, N - 1)` on data-dependent indirect indices so bounds are always provable via `Val` intervals.
+- **Stage 1 (`dsl.py`) — Functional / SSA-first DSL**:
+  - **Inputs are strictly immutable everywhere** (across `@jit` and inside `@kernel`): every `@kernel` returns its output `Buffer`(s) (`c = matmul(a, b)`, `state, out = gdn(state, q, k, v, gates)`), matching `tinybh.Tensor` references 1-to-1. Physical in-place overwrite on silicon (GDN state, KV caches, AdamW weights/moments, persistent L1) is purely a runtime/allocator storage reuse (`alias=state` / liveness donation), never an observable mutation in the math IR.
+  - **Values inside `@kernel` are SSA handles** (`tile = noc.read(...)`, `b = unpack.b(tile)`, `y = sfpu.silu(x)`, `p = pack(y)`), eliminating manual ring-slot mutation and letting Stage 3 (`place.py`) choose ring depths and L1/Dst reuse automatically (with explicit `pin=` when overriding placement).
+  - **Only two structured writes exist inside `@kernel`**: (1) loop reductions (`acc` across a `RANGE`, or `pack(..., add=True)`), which lift directly to `REDUCE`, and (2) write-once output tile construction into a fresh returned `Buffer` (`out[m, n] = ...`, provably disjoint per coordinate, no read-after-write aliasing).
+  - Preserves explicit SrcA/SrcB handles (`b = unpack.b(x)` → `fpu.mvmul(acc, b, a)`) and requires explicit `.clamp(0, N - 1)` on data-dependent indirect indices so bounds are always provable via `Val` intervals.
 - **Stage 2 (`select.py`)**: Every op's **exact mathematical and numerical meaning** is now explicit in the IR (fidelity, accumulator dtype, `f32 → tf32_src` hops, SFPU approximation formula, valid-lane masking, user `impl=` expansions). This is the exact boundary where the **Formal Spec Checker** (Section 6) lifts and checks kernels!
 - **Stage 3 (`place.py`)**: Assigns L1 byte offsets, ring depths, and Dst ping-pong halves/rows (preferring reuse that already satisfies existing ordering to avoid extra alias `SYNC`s). Inserts `SYNC` ops into the single ordered list, then runs the independent race/credit check.
 - **Stage 4 (`split.py`)**: Projects each `RANGE`/`IF` onto the streams that participate in it and lowers each `SYNC` into `DValid`, hardware semaphore `0..7`, `KERNEL_CTRL` L1 counter, or eligible `FW_STREAM` descriptors.
@@ -134,72 +138,91 @@ PACK     l1_out <- dst                           # TRISC2
 
 ---
 
-## 6. Formalizing Models, Backward Passes & Precision (`tinybh/verify/`)
+## 6. Verification, Tracing & Comparison (`tinybh/verify/`)
 
-Instead of formalizing the compiler itself (which changes often) or scanning RV32 binaries, formalization sits **between a `tinygrad.Tensor` mathematical reference spec and the compiler's Stage 2 IR** — checking **what a kernel graph computes** and **at what precision**, in seconds, without running the model on CPU.
+Instead of formalizing the compiler itself (which changes often) or scanning packed RV32 binaries, verification sits **between a `tinybh.Tensor` mathematical reference and the compiler's Stage 2 IR** — checking **what a standalone kernel or full model computes** and **how close it is to best-case Blackhole precision**, at any granularity, in milliseconds.
 
-### 6.1 `tinygrad.Tensor` as the Mathematical Spec (Forward + Automatic Backward AD)
+### 6.1 `tinybh.Tensor` References (Forward, AD & `@function` Deduplication)
 
-Users write the reference model and loss once using ordinary **`tinygrad.Tensor`** (`UOp.param` inputs, zero kernels executed — `tinybh.Buffer` owns physical Blackhole DRAM/L1 storage, while `tinygrad.Tensor` owns pure math):
+References are plain functional Python using **`from tinybh import Tensor, function, param`** (backed by the slimmed, flattened `tinygrad/` submodule with first-class `bfp8`, `bfp4`, and `tf32` dtypes — zero execution backend, zero `Device`):
 
 ```python
-from tinygrad import Tensor, UOp, dtypes
+from tinybh import Tensor, function
 
+@function
 def mlp_block(x: Tensor, w1: Tensor, w2: Tensor) -> Tensor:
   return (x @ w1).silu() @ w2
 
-def train_step(x, y, w1, w2, m, v, lr):
+def train_step(x: Tensor, y: Tensor, w1: Tensor, w2: Tensor):
   loss = mlp_block(x, w1, w2).sparse_categorical_crossentropy(y)
-  dw1, dw2 = loss.gradient(w1, w2)         # symbolic reverse-mode AD on tinygrad's UOp DAG
-  ...
+  dw1, dw2 = loss.gradient(w1, w2)         # symbolic reverse-mode AD on UOp DAG
+  return loss, dw1, dw2
 ```
 
-Why `tinygrad.Tensor` + `rangeify` solves **models, backward passes, and movement ops** cleanly:
-- **Zero custom Tensor frontend or autograd**: `tinygrad.Tensor` gives us broadcasting, matmul, grouped conv2d, softmax, attention, losses, tied embeddings, and symbolic `.gradient(...)` for free.
-- **Matmul & conv meet at `REDUCE`**: Rather than matching WMMA/conv primitives, `tinygrad`'s `rangeify` pushes indices through movement ops so `x @ w` becomes `REDUCE(ADD, k, MUL(INDEX(A), INDEX(B)))`. Lifting Blackhole's `fpu.mvmul` loop produces the exact same `REDUCE` form.
-- **Compositional checking**: Check layer-by-layer / block-by-block at DRAM `Buffer` boundaries (once layer `l` matches, treat its output as a fresh `UOp.param` for layer `l+1`) so 30+ layer models verify in milliseconds without UOp blowup.
-- **Isolated dependency**: All `tinygrad` imports live behind one thin adapter (`tinybh/verify/tg.py`, never imported by `tinybh/runtime/` or `smi.py`), pinned to our fork so we can modify or later extract only the needed frontend/lowering slice.
+- **Pre-split `f(idx) -> val` lowering ([tg.py](tinybh/verify/tg.py))**: pushes output coordinates (`AxisType.LOOP`) and internal reduction axes (`AxisType.WEAK`) through all movement ops without splitting into kernels, producing a `SpecGraph(outputs, stages, calls, shapes)`.
+- **`@function` deduplication**: repeated blocks lower their body **once** into `SpecGraph.calls` while the outer graph verifies every call site, argument wiring, and skip connection (e.g., 48-visit Inkling 2 Mini prefill in `examples/models/inkling.py` lowers to 242 `CALL`s backed by 17 unique bodies and compares structurally in ~27 ms).
+- **Functional state**: stateful references like `examples/models/gdn.py` return `(state_new, out)` so corrupting state while producing valid output fails verification automatically.
+- **High-level ops**: operations that decompose into huge networks (e.g. bitonic `topk` in MoE) are candidates to retain as semantic ops during verification.
+- **Isolated dependency**: `tinybh.verify` is lazily imported from `tinybh/__init__.py` and never imported by `tinybh.runtime` or `smi.py` (enforced by stdlib-only `python3 -S` tests).
 
-### 6.2 Lifting Blackhole Kernel Graphs & Equivalence Checking
+### 6.2 Unified Functional API: `trace`, `check`, `compare`
 
-Given a Blackhole implementation (a single `@kernel` or an entire multi-kernel / multi-card training graph with `COPY`s and `shard_l1`s):
-
-1. **Lift from Stage 2 IR (no CPU run, no hardware needed)**:
-   - `SYNC` doesn't exist yet at Stage 2; `COPY`, `MOVE`, `PACK`, and `shard_l1` reduce to pure index-remapping maps (undoing 16×16 tiling, padded faces, `core_x`/`core_y` sharding, and multi-card splits).
-   - Substitute each `LOAD(buf[idx])` with the last expression stored at `(buf, idx)`, across kernels in graph order.
-   - Fold `RANGE` accumulations (`acc += ...`) into canonical `SUM`/`MAX` reductions over symbolic index domains.
-   - Any user `impl=` or raw `TX`/`RV` block must be lifted from `autogen/tensix.py` instruction semantics (or else is marked **opaque** — preventing an LLM from cheating the checker!).
-2. **Canonicalize & structurally diff**:
-   - Normalize index maps, undo tiling/sharding bijections, merge split reductions (`SUM(tile, SUM(lane, ...))` → `SUM(k, ...)`), and apply exact algebraic rules (associativity/commutativity of sum/product, linearity, transpose).
-   - Compare every output/gradient/weight update bottom-up against the spec DAG.
-   - **Strict 3-valued verdict**:
-     - `EQUAL` — mathematically equivalent for all inputs of the declared shape.
-     - `DIFFERENT` — pinpoint the first diverging sub-expression, coordinate slice, and source kernel (e.g., `MISMATCH in dw1_kernel (mlp.py:42) [rows 16..31]: reads h1[k+1], spec expects h1[k]`).
-     - `UNKNOWN` — **never counts as a pass**. Only for localized `UNKNOWN` sub-expressions (e.g., an unrecognized algebraic identity), fall back to fast randomized f64/rational micro-evaluation on *just that tiny sub-expression* (milliseconds, not a full CPU model run).
-
-### 6.3 First-Class Blackhole Precision Contracts (`PrecisionPolicy`)
-
-Exact symbolic equivalence proves the math is right in exact real arithmetic (stripping intermediate dtype casts on both sides before comparing), **not** that Blackhole's finite-precision quirks won't destroy model accuracy. Precision is checked **separately and statically directly on the unstripped Stage 2 IR**, against a declarative `PrecisionPolicy` (global or scoped via `with precision(...):`; weight quantization like `bfp8`/`bfp4` lives directly on the weight's `Buffer.dtype`):
+Because every `@kernel`, `@jit` graph, and `Tensor` reference has the exact same functional signature `(*inputs) -> outputs`, one small API works identically from a single kernel up to a full multi-card training step:
 
 ```python
-policy = PrecisionPolicy(
-  matmul_fidelity={bf16: 3, f16: 4},        # minimum FPU HiFi phases
-  accum_dtype=f32,                          # matmul & reduction Dst accumulators must be FP32
-  forbid_f32_to_src_trunc=True,             # catch silent 19-bit TF32 truncation via SrcA/SrcB
-  sfpu_max_ulp={"exp": 4, "rsqrt": 2, "sigmoid": 2, "tanh": 2},
-  mask_padded_lanes=True,                   # nonlinear ops before reductions must mask padded faces
-  grad_accum_dtype=f32,                     # backward reductions & master weights stay FP32
-)
+from tinybh import Buffer, Grid, bf16, trace, check, compare
+
+# 1. Offline trace at any lowering stage ("select" | "place" | "streams" | "emit")
+tr = trace(my_mlp, X, W1, W2, grid=Grid.P150, to="select")
+tr.math        # lifted SpecGraph (f(idx) -> val)
+tr.precision   # deviations from best-case Blackhole precision
+tr.summary()   # kernels, SYNCs, L1/Dst footprint, per-RISC code sizes
+
+# 2. Check standalone @kernel or multi-kernel function against a Tensor reference
+check(my_mlp, mlp_block, X, W1, W2).assert_ok()                 # exact math + best-case Blackhole precision
+check(my_mlp, mlp_block, X, W1, W2, fidelity=2).assert_ok()     # allow HiFi2 matmuls (e.g. inference)
+check(my_step, train_step, X, Y, W1, W2, tol=1e-3, data=batch)  # budgeted drift vs best-case Blackhole
+
+# 3. Compare two implementations directly (hillclimbing / refactoring / impl= / exact=True)
+cmp = compare(matmul_v1, matmul_v2, A, B)                       # offline: math EQUAL + precision diff + static delta
+cmp = compare(matmul_v1, matmul_v2, A, B, card=card, tol=1e-3)  # + silicon error vs v1 & cycle speedup
 ```
 
-What the **Precision Checker** catches statically in milliseconds:
-- **FPU HiFi truncation**: rejects `fidelity=1` (LoFi ~7-bit mantissa) when the policy requires HiFi3/HiFi4.
-- **Silent SrcA/SrcB 19-bit truncation**: flags any Stage 2 `MOVE` that routes an `f32` tensor through `SrcA`/`SrcB` instead of direct `L1 → Dst` unless explicitly allowed.
-- **Accumulator precision loss**: catches `bf16` Dst accumulation on matmuls, LayerNorm/RMSNorm sums, softmax denominators, or backward gradient sums.
-- **SFPU approximation error**: checks each `MAP`'s explicit `approx` tag (`exp2_fast` LUT vs polynomial, `rcp` NR0/NR1/NR2, `rsqrt` NR steps) against hardware-measured ULP tables and `sfpu_max_ulp` (e.g., preventing `exp2_fast` LUT drift across 32 recurrent steps).
-- **Padded-lane contamination**: verifies that `valid` masks are applied *after* nonlinear maps (`exp`, `rcp`) and *before* reductions (`sum_exp`, `max`).
-- **Numerical stability lints**: flags unstabilized `exp(x)` without `max` subtraction or naive `E[x^2] - E[x]^2` variance in low precision.
-- **Training / backward precision**: enforces FP32 master weights, FP32 gradient accumulation across microbatches/cards, and explicit loss scaling when training in `bf16`.
+Convenience hooks integrate the same engine into authoring and runtime capture:
+- `@kernel(reference=fn)` / `@jit(reference=fn)` + `VERIFY=1`: captures the semantic Stage 2 launch graph *before* packing `Program`s into the command queue, verifies once per specialization, and caches across replays.
+- `SpecGraph.check(actual)`: low-level structural check directly on lowered `SpecGraph` / `Tensor` outputs (already implemented in [tg.py](tinybh/verify/tg.py)).
+
+### 6.3 Lifting Blackhole Kernels & 3-Valued Equivalence
+
+Both a standalone `@kernel` and a multi-kernel `@jit` launch graph converge on the same `SpecGraph` comparison:
+
+1. **Lift from Stage 2 IR (no CPU run, no hardware needed)**:
+   - `SYNC` does not exist yet at Stage 2; `COPY`, `MOVE`, `PACK`, and `shard_l1` reduce to pure index-remapping maps (undoing 16×16 tiling, padded faces, `core_x`/`core_y` sharding, and multi-card splits).
+   - Composing multiple kernels substitutes each read of an intermediate `Buffer` with its producer's lifted `STAGE` expression in launch order.
+   - Fold `RANGE` accumulations (`acc += ...`) into canonical `REDUCE(ADD/MAX, ...)` over `AxisType.WEAK` index domains, preserving `AxisType.LOOP` output coordinates.
+   - Padded-lane masking after nonlinear ops and before reductions is part of exact math lifting (an unmasked padded face produces a mismatch, not a precision warning).
+   - Any user `impl=` or raw `TX`/`RV` block must be lifted from `autogen/tensix.py` semantics or is marked **opaque** (`UNKNOWN`) so lower-level overrides can never bypass checking.
+2. **Canonicalize & compare (strict 3-valued verdict)**:
+   - Strip float casts on both sides, canonicalize internal `WEAK` ranges and `@function`-local slots, shrink padded gated reductions, and compare structurally.
+   - `EQUAL` — mathematically equivalent for all inputs of the declared shape.
+   - `DIFFERENT` — pinpoints the diverging output/stage, coordinate slice, source kernel, and expected vs. actual UOp.
+   - `UNKNOWN` — **never counts as a pass**. Optional localized micro-probing (`probe=True`) evaluates *only* an unresolved sub-expression in f64/rational arithmetic (`PROBED_OK` vs. `COUNTEREXAMPLE`, never falsely claiming `EQUAL`).
+
+### 6.4 Best-Case Blackhole Precision (No Policy Boilerplate)
+
+Rather than writing verbose precision policy objects per kernel, TinyBH enforces **one hardware rule**:
+
+> **Default: run at the highest precision Blackhole can physically execute for the declared `Buffer.dtype`s.**
+
+- **What is part of the baseline (not an error)**: input/weight quantization declared on `Buffer.dtype` (`bfp8`, `bfp4`, `bf16`, `fp8`) and unavoidable Blackhole hardware behavior (such as FP8 `2^-7 -> 0` flush).
+- **What Best-Case Blackhole requires by default**:
+  - FP32 Dst accumulation on matmuls, reductions, and backward gradient sums.
+  - No silent `f32 -> SrcA/SrcB` 19-bit TF32 truncation when `f32` can remain in Dst/SFPU.
+  - Full-accuracy SFPU implementations (no unrequested low-ULP LUT shortcuts).
+  - Max matmul fidelity for the input dtypes (e.g., `HiFi3` for `bf16` training, `HiFi4` for `f16`/`tf32`).
+- **Opting into lower precision**:
+  - **Matmul fidelity (`fidelity=2`)**: the one common static knob (e.g., `HiFi2` for inference) — still statically rejects accidental `bf16` accumulators, `LoFi`, or silent `f32 -> SrcB` truncation.
+  - **Loss / error budget (`tol=`)**: define how much extra loss or error **beyond best-case Blackhole** you are willing to incur for a single kernel or one model step (measured against the best-case Blackhole reference using `data=` or on silicon `card=`). Any static downgrade from best-case Blackhole is reported cleanly as a precision diff with source locations.
 
 ---
 
@@ -233,11 +256,10 @@ tinybh/
                   emit.py      Stage 5: relocs, ConfigState diff/hoist, STALLWAIT/SFPNOP, REPLAY/MOP
                   verify.py    Stage 5: Tensix machine-hazard checker (O(ops) loop summaries)
                   asm.py       RV32IM builder, linear-scan regalloc, branch relax, encode (existing)
-  verify/       Formal verification against tinygrad.Tensor reference models:
-                  tg.py        Isolated adapter to pinned tinygrad fork (Tensor, UOp, gradient, rangeify)
-                  lift.py      Stage 2 IR & kernel-graph lifter (undoes tiling/sharding/copies -> REDUCE)
-                  compare.py   3-valued equivalence checker (strip casts + structural DAG diff)
-                  precision.py Static PrecisionPolicy checker on unstripped Stage 2 IR
+  verify/       Verification, tracing & comparison against tinybh.Tensor references:
+                  tg.py        Isolated bridge to slim tinygrad/ (Tensor, UOp, AD, pre-split lowering, SpecGraph)
+                  lift.py      trace() + Stage 2 IR & launch-graph lifter -> SpecGraph + best-case precision diff
+                  compare.py   check() & compare() (3-valued equivalence, fidelity/tol precision budget, static/silicon delta)
   tools/        disasm.py, pmc.py, viz.py (to be rebuilt on top of pre-split SYNC + 5-stream IR)
 ```
 
@@ -250,5 +272,5 @@ tinybh/
 | **M0 — Spine** | `uop.py`, `split.py`, `emit.py`, `verify.py` (Tensix hazard checker), raw 5-stream builder | Hand-written 5-RISC `add` and `two_products` assemble, pass hazard checker, disassemble cleanly, and match silicon. |
 | **M1 — Bank Borrowing & `impl=`** | `dsl.py`, `select.py` (FPU + SrcA/B borrow/release + `impl=`), `place.py` (`SYNC` + independent race check) | `two_products` compiles from `@kernel`; `impl=four_faces` round-trips byte-for-byte; releasing `B` early fails pointing to the second `mvmul`; deleting a `SYNC` fails the independent race check. |
 | **M2 — Full Protocols & SFPU** | Ring credits, alias `SYNC`s, SFPU fusion + LReg + `REPLAY`/`MOP`, post-split `exact=True` override | `activate(n=11)` emits all 4 `SYNC`s (DMA→UNPACK, ring credit, bias/out alias, MATH→PACK); pinning output away from bias removes the alias `SYNC`; `sum_exp` masks partial faces after `exp`. |
-| **M3 — Spec, AD & Precision** | `tinybh/verify/` (`tg.py`, `lift.py`, `compare.py`, `precision.py`) | `relu(W @ x)` passes as both 1 fused kernel and 2 split kernels; wrong tile index pinpoints the failing kernel & coordinate; backward pass `dW, dx` verified symbolically against `tinygrad.Tensor` forward spec; `fidelity=1`, `bf16` accum, and `f32→SrcB` truncation caught statically by `PrecisionPolicy`. |
+| **M3 — Spec, AD & Precision** | `tinybh/verify/` (`lift.py`, `compare.py`) + `@jit` semantic capture (`VERIFY=1`) | `relu(W @ x)` passes as both 1 fused kernel and 2 split kernels; wrong tile index pinpoints the failing kernel & coordinate; backward pass `dW, dx` verified symbolically against `tinybh.Tensor` forward spec; GDN state corruption fails; `HiFi1`, `bf16` accum, and `f32→SrcB` truncation flagged as deviations from best-case Blackhole (unless budgeted via `fidelity=`/`tol=`). |
 | **M4 — Collectives, Perf & Workloads** | Multicast, `send`/`gather`, `FW_EXCHANGE`, `FW_STREAM`, `SFPLOADMACRO`, `d4drc`/`inkling`/`qwen38`, VIZ v2 | `waves` passes; `matmul_peak` & `gdn_step` hit < 25 ms compile and match silicon roofline; end-to-end workloads verified against `spec/` before running on silicon. |

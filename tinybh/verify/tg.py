@@ -2,8 +2,8 @@
 Never imported by tinybh.runtime or smi.py."""
 from __future__ import annotations
 import itertools
-from dataclasses import dataclass
-from tinygrad import Context, Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, function, graph_rewrite
+from dataclasses import dataclass, replace
+from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, function as function, graph_rewrite
 from tinygrad.indexing import apply_movement_op
 from tinygrad.simplify import pm_flatten_range, pm_load_collapse, pm_reduce_simplify, pm_simplify_ranges
 from tinygrad.uop.movement import mop_cleanup
@@ -112,7 +112,7 @@ def _shrink_gated_reduce(red:UOp, cond:UOp, body:UOp, zero:UOp) -> UOp|None:
     r_new = r.replace(src=(r.const_like(new_bound),))
     rem = [c for c in clauses if not (c.op is Ops.CMPLT and c.src[0] is r and c.src[1].op is Ops.CONST and c.src[1].val >= new_bound)]
     new_body = body.substitute({r: r_new})
-    if rem: new_body = UOp.const(tg_dtypes.bool, True).uand(*[c.substitute({r: r_new}) for c in rem]).where(new_body, zero)
+    if rem: new_body = UOp.const(True).uand(*[c.substitute({r: r_new}) for c in rem]).where(new_body, zero)
     return graph_rewrite(new_body.reduce(*(red.src[1:1 + i] + (r_new,) + red.src[2 + i:]), arg=red.arg), symbolic)
   return None
 
@@ -125,23 +125,42 @@ def _mark_shared_stages(sink:UOp) -> dict[UOp, UOp]:
   """Insert pure value STAGE nodes at multi-use intermediates (prevents exponential blowup without splitting kernels)."""
   uses: dict[UOp, UOp] = {sink: sink}
   stages: dict[UOp, UOp] = {}
-  for x in reversed(sink.toposort(gate=lambda u: u.op is not Ops.CALL)):
+  for x in reversed(sink.toposort()):
+    if x.op is Ops.CALL:
+      # Indexing stops at CALL. Give computed arguments their own coordinate domain
+      # before simplifying reductions, even when the argument has only one use.
+      for arg in x.src_without_body:
+        if uses.setdefault(arg, x) is not x: uses[arg] = SENTINEL
+        if arg.base.op not in GroupOp.Defines | {Ops.AFTER, Ops.CONST} and arg.ndim:
+          stages[arg] = arg.stage(arg=StageOpts(device="NULL", removable=True))
+      continue
     if (use := uses[x]) is SENTINEL and x.op in GroupOp.Elementwise | {Ops.REDUCE, Ops.SHRINK} and not x.is_virtual:
       stages.setdefault(x, x.stage(arg=StageOpts(device="NULL", removable=True)))
-    if x in stages or x.op in GroupOp.Defines | {Ops.CALL} or (x.op in GroupOp.Movement | {Ops.REDUCE} and use is not SENTINEL): use = x
+    if x in stages or x.op in GroupOp.Defines or (x.op in GroupOp.Movement | {Ops.REDUCE} and use is not SENTINEL): use = x
     for s in x.src:
       src_use = SENTINEL if x.op in GroupOp.Broadcastable | {Ops.EXPAND} and x.max_numel() >= 2 * s.max_numel() else use
       if uses.setdefault(s, src_use) is not src_use: uses[s] = SENTINEL
   return {k: v for k, v in stages.items() if k.ndim > 0}
 
 pm_insert_stages = PatternMatcher([
-  (UPat(GroupOp.All - {Ops.STAGE, Ops.CALL}, name="x"), lambda ctx, x: x.replace(src=tuple(ctx.get(s, s) for s in x.src))),
+  (UPat(GroupOp.All - {Ops.STAGE}, name="x"), lambda ctx, x: x.replace(src=tuple(ctx.get(s, s) for s in x.src))),
 ])
 
 def canonicalize_ranges(u:UOp) -> UOp:
-  """Rename RANGE axis ids deterministically by topological encounter order for structural comparison."""
-  rngs = [x for x in u.toposort() if x.op is Ops.RANGE]
-  return u.substitute({r: r.replace(arg=(AxisType.LOOP, i)) for i, r in enumerate(rngs)})
+  """Only internal axes are alpha-renamable. LOOP ids identify ordered output coordinates."""
+  rngs = [x for x in u.toposort() if x.op is Ops.RANGE and x.axis_type is AxisType.WEAK]
+  return u.substitute({r: r.replace(arg=(AxisType.WEAK, i)) for i, r in enumerate(rngs)}, walk=True)
+
+def _structural_key(u:UOp) -> UOp:
+  # @function allocates fresh slots on each trace. Only rename its local results,
+  # preserving input slots, call arguments, body and alias relationships.
+  slots = {}
+  for node in u.toposort():
+    if node.op is Ops.AFTER and len(node.src) == 2 and node.src[1].op is Ops.CALL:
+      buf = node.src[0].base
+      if buf.op is Ops.ALLOC and buf not in slots:
+        slots[buf] = buf.replace(arg=replace(buf.arg, slot=-1-len(slots)))
+  return canonicalize_ranges(u.substitute(slots, walk=True))
 
 def _lower_expr_sink(sink:UOp, *, stage_shared:bool, strip_casts:bool) -> UOp:
   cleaned = graph_rewrite(sink, pm_strip_meta + mop_cleanup)
@@ -167,6 +186,24 @@ class SpecGraph:
   outputs: tuple[UOp, ...]
   stages: tuple[UOp, ...]
   calls: dict[bytes, SpecGraph]
+  shapes: tuple[tuple[int, ...], ...]
+
+  def check(self, actual:SpecGraph|Tensor|tuple[Tensor, ...]) -> None:
+    """Require an indexed structural match, for one kernel or a whole symbolic graph.
+    A non-match is inconclusive. This does not validate precision or emitted instructions.
+    """
+    if isinstance(actual, Tensor) or isinstance(actual, tuple) and all(isinstance(t, Tensor) for t in actual):
+      actual = lower_spec(actual)
+    if not isinstance(actual, SpecGraph):
+      raise TypeError("expected symbolic outputs or a lifted SpecGraph, cannot check a packed program")
+    if not self.outputs or self.shapes != actual.shapes:
+      raise ValueError(f"expected output shapes {self.shapes}, got {actual.shapes}")
+    for i, (want, got) in enumerate(zip(self.outputs, actual.outputs, strict=True)):
+      if want.dtype != got.dtype: raise ValueError(f"output {i} expected {want.dtype}, got {got.dtype}")
+      if _structural_key(want) is _structural_key(got): continue
+      # Local staging and range splitting can differ. Never flatten an entire call graph.
+      if not self.calls and not actual.calls and self.inline_output(i) is actual.inline_output(i): continue
+      raise ValueError(f"UNKNOWN at output {i} {self.shapes[i]}: indexed expressions do not match")
 
   def inline_output(self, idx:int=0, *, strip_casts:bool=False) -> UOp:
     """Inline all local STAGEs inside output[idx] into a single flat f(idx)->val UOp."""
@@ -192,15 +229,17 @@ def lower_spec(outputs:Tensor|tuple[Tensor, ...], *, strip_casts:bool=False, _se
   """Lower a full model / training graph BEFORE kernel splitting into pure f(idx)->val functions.
   Deduplicates repeated @function Ops.CALL bodies so an N-layer model lowers its layer body only once."""
   outs = (outputs,) if isinstance(outputs, Tensor) else tuple(outputs)
-  calls: dict[bytes, SpecGraph] = {} if _seen is None else _seen
+  seen = {} if _seen is None else _seen
+  calls: dict[bytes, SpecGraph] = {}
   sink = graph_rewrite(UOp.sink(*[t.uop for t in outs]), pm_strip_meta)
   # Collect & lower every unique @function Ops.CALL body once (ignoring outer arguments!)
   for u in sink.toposort():
     if u.op is Ops.CALL:
       body_outs = _unwrap_call_body(u.body)
       key = UOp.sink(*body_outs).key
-      if key not in calls:
-        calls[key] = lower_spec(tuple(Tensor(b) for b in body_outs), strip_casts=strip_casts, _seen=calls)
+      if key not in seen:
+        seen[key] = lower_spec(tuple(Tensor(b) for b in body_outs), strip_casts=strip_casts, _seen=seen)
+      calls[key] = seen[key]
   lowered = _lower_expr_sink(sink, stage_shared=True, strip_casts=strip_casts)
-  stages = tuple(x for x in lowered.toposort(gate=lambda u: u.op is not Ops.CALL) if x.op is Ops.STAGE)
-  return SpecGraph(lowered.src, stages, calls)
+  stages = tuple(x for x in lowered.toposort() if x.op is Ops.STAGE)
+  return SpecGraph(lowered.src, stages, calls, tuple(t.shape for t in outs))
