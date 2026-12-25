@@ -432,20 +432,21 @@ class CommandGraph:
     """An unbound graph-local value, assigned storage after its final use is known."""
     from tinybh.tensor import Tensor
     from tinybh.dtype import AddrSpace
-    from math import prod
+    from tinybh.kernel.view import storage_bytes
     shape, dtype = shape or x.shape, dtype or x.dtype
-    mem = None if x.is_abstract else Mem(x.card, 0, prod(shape)*dtype.itemsize, "pending")
+    mem = None if x.is_abstract else Mem(x.card, 0, storage_bytes(shape,dtype), "pending")
     t = Tensor(mem, shape, dtype, AddrSpace.LOCAL if cores else AddrSpace.GLOBAL, layout=layout or x.layout, cores=cores)
     self._temps[id(t.storage)] = _Temp(t, len(self._launches), len(self._launches))
     return t
 
   def _output(self, owner, b):
     from tinybh.tensor import Tensor
+    result = b.result or b
     if owner is not None and (b.l1 or self._temporary):
-      t = self.empty_like(owner, shape=b.shape, dtype=b.dtype, layout=b.layout, cores=b.core_mask)
-    elif owner is None or owner.is_abstract: t = Tensor.abstract(b.shape, b.dtype, space=b.space, layout=b.layout, cores=b.core_mask)
-    else: t = Tensor.empty(b.shape, b.dtype, owner.card, layout=b.layout)
-    t._certify(b.value_range,b.pad)
+      t = self.empty_like(owner, shape=b.public_shape, dtype=b.dtype, layout=result.layout, cores=b.core_mask)
+    elif owner is None or owner.is_abstract: t = Tensor.abstract(b.public_shape, b.dtype, space=b.space, layout=result.layout, cores=b.core_mask)
+    else: t = Tensor.empty(b.public_shape, b.dtype, owner.card, layout=result.layout)
+    t._certify(b.value_range,result.valid)
     return t
 
   def launch(self, fn:Any, *args:Any, timed:bool=False, name:str="", **config:Any) -> GraphLaunch:
@@ -477,7 +478,11 @@ class CommandGraph:
       self.ops.append(_Op("launch", card, "compute", timed, name or ir.name, len(self._launches)))
     # One graph value per storage, even if multiple argument views refer to it.
     # The launch list keeps the backing objects alive for the whole trace.
-    from tinybh.kernel.ir import iter_stmts
+    from tinybh.kernel.ir import Copy, iter_stmts
+    if live:
+      for op in iter_stmts(ir.body):
+        if isinstance(op,Copy) and op.device is not None and (card.exchange_peer is None or card.exchange_peer.index != op.device):
+          raise ValueError(f"core.remote device {op.device} is not the configured Ethernet peer of {card.name}")
     slots = {i:id(x.storage) for i,x in enumerate(args) if isinstance(x, Tensor)}
     inputs = tuple(self._versions.setdefault(k, TensorVersion(len(self._versions), 0)) for i,k in slots.items() if i < n_inputs)
     writes = dict.fromkeys(slots[v.buf.slot] for s in iter_stmts(ir.body) for v in s.write_views if v.buf.is_param)
@@ -567,7 +572,7 @@ class CommandGraph:
   def _plan(self, outputs=()):
     """Color inclusive launch intervals. L1 interference also requires a common worker."""
     from tinybh.kernel.emit import compile_tile_kernel
-    from tinybh.kernel.dsl import grid
+    from tinybh.kernel.trace import grid
     from tinybh.tensor import Tensor
     pinned = {id(x.storage) for x in _tensors(outputs)}
     pool, local = collections.defaultdict(list), []
@@ -643,6 +648,141 @@ class CommandGraph:
       if x.mem is not None and x.mem.space == "pending":
         x.mem = resolve(x)
         x.storage = x.mem.root
-        x._certify(x.value_range,x.pad)
+        x._certify(x.value_range,x.valid)
     compiled = CompiledGraph(built.ops, self.cluster, (*self._refs.values(), *built._refs.values()))
     return compiled
+
+class DMACopier:
+  """Zero-recompilation reusable DMA queue channel for fast pinned-host <-> DRAM transfers."""
+  def __init__(self, card:Card, *, bounce_bytes:int=64 << 20, max_pkts:int=1024):
+    self.card = card
+    self.max_pkts = max(16, max_pkts)
+    self.cmd = card.alloc_host(self.max_pkts * PKT_SIZE)
+    self.bounce = card.alloc_host(round_up(max(4096, bounce_bytes), 4096))
+    self._last = 0
+
+  def close(self):
+    self.cmd.free()
+    self.bounce.free()
+
+  def submit_copies(self, transfers:Sequence[tuple[int, int, int]], *, wait:bool=True):
+    """Submit a batch of (dst_addr, src_addr, nbytes) PKT_COPY commands on card.copy_q."""
+    ops:list[tuple[int, int, int]] = []
+    for dst, src, nbytes in transfers:
+      for off in range(0, nbytes, MAX_COPY):
+        ops.append((dst + off, src + off, min(MAX_COPY, nbytes - off)))
+    if not ops: return
+    cap = self.max_pkts - 2
+    mv = self.cmd.host.mv
+    for start in range(0, len(ops), cap):
+      batch = ops[start:start + cap]
+      last_batch = (start + cap >= len(ops))
+      self.card.wait_signal(self.card.tl, self._last, 0)
+      seq = int(self.card.tl[1])
+      n_pkts = len(batch) + 2
+      mv[:n_pkts * PKT_SIZE] = bytes(n_pkts * PKT_SIZE)
+      struct.pack_into("<IIQQ", mv, 0, PKT_WAIT, 0, self.card.timeline.addr, seq)
+      for idx, (dst, src, nb) in enumerate(batch, 1):
+        struct.pack_into("<IIQQI", mv, idx * PKT_SIZE, PKT_COPY, 0, dst, src, nb)
+      struct.pack_into("<IIQQ", mv, (len(batch) + 1) * PKT_SIZE, PKT_SIGNAL, 0, self.card.timeline.addr, seq + 1)
+      self.card.copy_q.submit(self.cmd.addr, n_pkts * PKT_SIZE)
+      self._last = self.card.tl[1] = seq + 1
+      if wait or not last_batch: self.card.sync()
+
+  def _pack_waves(self, slices:Sequence[tuple[Mem, int, int]]):
+    """Split (dram_mem, dram_off, nbytes) into 64B-aligned bounce-buffer waves."""
+    cap = self.bounce.nbytes
+    wave:list[tuple[int, int, int, int]] = []  # (dram_addr, bounce_off, host_off, nbytes)
+    boff = hoff = 0
+    for mem, doff, nbytes in slices:
+      mem.check()
+      if doff < 0 or nbytes < 0 or doff + nbytes > mem.nbytes:
+        raise ValueError(f"DMA slice [{doff}:{doff+nbytes}] out of {mem.nbytes}")
+      rem, cur = nbytes, doff
+      while rem > 0:
+        if boff >= cap:
+          yield wave
+          wave, boff = [], 0
+        take = min(rem, cap - boff)
+        wave.append((mem.addr + cur, boff, hoff, take))
+        boff = round_up(boff + take, 64)
+        hoff += take
+        cur += take
+        rem -= take
+    if wave: yield wave
+
+  def h2d(self, dst:Mem, src:bytes|bytearray|memoryview, *, offset:int=0, wait:bool=True):
+    mv = memoryview(src).cast("B")
+    self.scatter_h2d([(dst, offset, mv.nbytes)], mv, wait=wait)
+
+  def d2h(self, src:Mem, dst:bytearray|memoryview, *, offset:int=0, nbytes:int|None=None):
+    mv = memoryview(dst).cast("B")
+    nb = mv.nbytes if nbytes is None else nbytes
+    self.gather_d2h([(src, offset, nb)], mv[:nb])
+
+  def scatter_h2d(self, slices:Sequence[tuple[Mem, int, int]], src:bytes|bytearray|memoryview, *, wait:bool=True):
+    """Copy packed host bytes into multiple DRAM slices using batched zero-CPU PKT_COPY waves."""
+    src_mv = memoryview(src).cast("B")
+    bmv = self.bounce.host.mv
+    waves = list(self._pack_waves(slices))
+    for i, wave in enumerate(waves):
+      self.card.wait_signal(self.card.tl, self._last, 0)
+      xfers = []
+      for daddr, boff, hoff, nb in wave:
+        bmv[boff:boff + nb] = src_mv[hoff:hoff + nb]
+        xfers.append((daddr, self.bounce.addr + boff, nb))
+      self.submit_copies(xfers, wait=wait or (i + 1 < len(waves)))
+
+  def gather_d2h(self, slices:Sequence[tuple[Mem, int, int]], dst:bytearray|memoryview):
+    """Copy multiple DRAM slices into a packed host buffer using batched zero-CPU PKT_COPY waves."""
+    dst_mv = memoryview(dst).cast("B")
+    bmv = self.bounce.host.mv
+    for wave in self._pack_waves(slices):
+      xfers = [(self.bounce.addr + boff, daddr, nb) for daddr, boff, _, nb in wave]
+      self.submit_copies(xfers, wait=True)
+      for _, boff, hoff, nb in wave:
+        dst_mv[hoff:hoff + nb] = bmv[boff:boff + nb]
+
+  @staticmethod
+  def gather_d2h_multi(copiers:Sequence[DMACopier], per_card_slices:Sequence[Sequence[tuple[Mem, int, int]]],
+                       per_card_dst:Sequence[bytearray|memoryview]):
+    """Run batched D2H gathers across multiple cards in parallel (e.g. TP=2)."""
+    wave_iters = [list(c._pack_waves(sl)) for c, sl in zip(copiers, per_card_slices)]
+    max_w = max((len(w) for w in wave_iters), default=0)
+    dst_mvs = [memoryview(d).cast("B") for d in per_card_dst]
+    for wi in range(max_w):
+      active = []
+      for idx, (c, waves) in enumerate(zip(copiers, wave_iters)):
+        if wi >= len(waves): continue
+        wave = waves[wi]
+        xfers = [(c.bounce.addr + boff, daddr, nb) for daddr, boff, _, nb in wave]
+        c.submit_copies(xfers, wait=False)
+        active.append((idx, c, wave))
+      for idx, c, wave in active:
+        c.card.sync()
+        bmv, dmv = c.bounce.host.mv, dst_mvs[idx]
+        for _, boff, hoff, nb in wave: dmv[hoff:hoff + nb] = bmv[boff:boff + nb]
+
+  @staticmethod
+  def scatter_h2d_multi(copiers:Sequence[DMACopier], per_card_slices:Sequence[Sequence[tuple[Mem, int, int]]],
+                        per_card_src:Sequence[bytes|bytearray|memoryview], *, wait:bool=True):
+    """Run batched H2D scatters across multiple cards in parallel (e.g. TP=2)."""
+    wave_iters = [list(c._pack_waves(sl)) for c, sl in zip(copiers, per_card_slices)]
+    max_w = max((len(w) for w in wave_iters), default=0)
+    src_mvs = [memoryview(s).cast("B") for s in per_card_src]
+    for wi in range(max_w):
+      last_w = (wi + 1 == max_w)
+      active = []
+      for idx, (c, waves) in enumerate(zip(copiers, wave_iters)):
+        if wi >= len(waves): continue
+        wave = waves[wi]
+        c.card.wait_signal(c.card.tl, c._last, 0)
+        bmv, smv = c.bounce.host.mv, src_mvs[idx]
+        xfers = []
+        for daddr, boff, hoff, nb in wave:
+          bmv[boff:boff + nb] = smv[hoff:hoff + nb]
+          xfers.append((daddr, c.bounce.addr + boff, nb))
+        c.submit_copies(xfers, wait=False)
+        active.append(c)
+      if wait or not last_w:
+        for c in active: c.card.sync()

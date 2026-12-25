@@ -28,8 +28,4 @@ This repo breaks down into a few distinct areas:
 - `fw/` blackhole firmware implementing command queues, a DMA engine, data movement primitives, multi-device communication over ethernet, etc. 
 - `tinybh/` host runtime (`card.py`, `queue.py`, `tensor.py`) and `VIZ=1/2` profiler (`viz.py`).
 - `tinybh/kernel` the DSL and compiler that lowers kernels from python DSL to code for the 5 risc-v cores. 
-- `tinybh/spec/` a wip `UOp` frontend that will eventually be used as the baseline for writing reference models to compare your blackhole models against. 
-- `lean/` a wip formalization of precision, tensor methods, and blackhole hardware quirks
 - `examples/` end-to-end workloads (`inkling.py`, `train_llama3.py`, `d4drc.py`).
-
-Next: [1-blackhole-hardware.md](1-blackhole-hardware.md) (or jump to [2-firmware-and-runtime.md](2-firmware-and-runtime.md) if you already know the chip).

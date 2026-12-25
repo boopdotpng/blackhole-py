@@ -1,8 +1,7 @@
 """Offline rejection tests. Deliberately broken schedules never reach the card."""
 from dataclasses import replace
 import unittest
-from tinybh import (SRAM, Gather, Row, Send, Tile, all_cores, barrier, bf16, coord, copy, core, f32, full, kernel,
-                    load, loop, pack, reg, sram, where)
+from tinybh import L1, Mut, Row, Tile, all_cores, bf16, coord, core, dst, f32, kernel, l1, loop, noc, pack, shard, unpack, where
 from tinybh.kernel import BRISC, NCRISC, PACK, CompileError, CounterTransport, emit_program, lower_kernel, verify_streams
 from tinybh.kernel.sym import Const
 from tinybh.kernel.sync import Counter, verify_sync
@@ -11,8 +10,8 @@ from tinybh.kernel.sync import Counter, verify_sync
 def waves(x:Tile[bf16,2,6], *, varying=False):
   for i in loop(2):
     for j in loop(i+1 if varying else 6):
-      pack(reg(load(x[i,j], route=all_cores(0), stages=2)))
-    barrier(all_cores())
+      pack(unpack.dst(noc.read(x[i,j], multicast=all_cores(0), stages=2)))
+    noc.barrier(all_cores())
 
 class Protocol(unittest.TestCase):
   def reject(self, plan, t, program):
@@ -38,6 +37,22 @@ class Protocol(unittest.TestCase):
     self.reject(e,BRISC,replace(p,retire=p.retire[:-1]))
     with self.assertRaises(CompileError): verify_streams(e,e.streams[:-1])
 
+  def test_uneven_shard_in_repeated_epoch(self):
+    @kernel(cores=3)
+    def uneven(x:Tile[bf16,3,8,2]):
+      for e in loop(3):
+        for k in shard(8):
+          for i in loop(2): pack(unpack.dst(noc.read(x[e,k,i])))
+        noc.barrier(all_cores())
+    plan = lower_kernel(uneven.trace())
+    emit_program(plan)
+    p = plan.streams[BRISC]
+    outer, = p.body
+    inner, fence = outer.body
+    sp, = inner.streams
+    bad = replace(inner,streams=(replace(sp,first=sp.first+1),))
+    self.reject(plan,BRISC,replace(p,body=(replace(outer,body=(bad,fence)),)))
+
   def test_final_partial_wave_uses_completed_visit_count(self):
     e = lower_kernel(waves.trace(varying=True))
     p = e.streams[BRISC]
@@ -49,7 +64,7 @@ class Protocol(unittest.TestCase):
 
   def test_unpublished_remote_data_must_land(self):
     @kernel(cores=2)
-    def once(x:Tile[f32]): load(x,route=all_cores(0))
+    def once(x:Tile[f32]): noc.read(x,multicast=all_cores(0))
     e = lower_kernel(once.trace())
     p = e.streams[BRISC]
     step, = p.body
@@ -82,13 +97,12 @@ class Protocol(unittest.TestCase):
 
   def test_changing_peers_require_matching_history(self):
     @kernel(cores=2)
-    def swap(x:SRAM[Row[f32]], y:SRAM[Row[f32]], *, skew):
+    def swap(x:L1[Row[f32]], y:Mut[L1[Row[f32]]], *, skew):
       for i in loop(2):
         # On the second visit both workers name each other, but one
         # can have skipped the first round and use a different credit.
         for _ in loop(where(i == 0,core.id,1) if skew else 1):
-          peer = where(i == 0,0,coord(0,1-core.id))
-          copy(x,y,route=Send(peer,peer))
+          noc.send(x,to=y,peer=coord(0,1-core.id),where=i != 0)
     with self.assertRaisesRegex(CompileError, "visit counts"): swap.compile(skew=True)
     e = lower_kernel(swap.trace(skew=False))
     send, = e.sends.values()
@@ -103,11 +117,11 @@ class Protocol(unittest.TestCase):
 
   def test_peer_storage_and_predicated_gather(self):
     @kernel(cores=2)
-    def peer(x:SRAM[Row[f32]], *, mode):
+    def peer(x:Mut[L1[Row[f32]]], *, mode):
       other = coord(0,1-core.id)
-      if mode == 'race': copy(x,x,route=Send(other,other))
-      elif mode == 'alignment': copy(x[0,:2],x[0,3:5],route=Send(other,other))
-      else: copy(x,sram(Row[f32]),route=Gather(coord(0,0)),where=core.id == 1)
+      if mode == 'race': noc.send(x,to=x,peer=other)
+      elif mode == 'alignment': noc.send(x.elem[:2],to=x.elem[3:5],peer=other)
+      else: noc.gather(x,to=l1.alloc(Row[f32]),root=coord(0,0),where=core.id == 1)
     for mode,error in [('race','overlaps'), ('alignment','modulo 16')]:
       with self.assertRaisesRegex(CompileError,error): peer.compile(mode=mode)
     count, = lower_kernel(peer.trace(mode='gather')).arrivals.values()
@@ -116,14 +130,14 @@ class Protocol(unittest.TestCase):
   def test_index_escape_and_counter_overflow(self):
     @kernel(cores=2)
     def bad(*, mode):
-      for i in loop(2): pack(full(Tile[f32],1.))
-      if mode == 'lane': pack(full(Tile[f32],1.)+i)
+      for i in loop(2): pack(dst.alloc(Tile[f32],1.))
+      if mode == 'lane': pack(dst.alloc(Tile[f32],1.)+i)
       elif mode == 'route':
-        x = pack(full(Tile[f32],1.))
-        copy(x,sram(x.spec),route=Send(coord(0,i),coord(0,i)))
+        x = pack(dst.alloc(Tile[f32],1.))
+        noc.send(x,to=l1.alloc(x.spec),peer=coord(0,1-core.id),where=i == 0)
       else:
         for _ in loop(65536):
-          for _ in loop(65536): pack(full(Tile[f32],1.))
+          for _ in loop(65536): pack(dst.alloc(Tile[f32],1.))
     for mode in ('lane','route','overflow'):
       with self.subTest(mode), self.assertRaisesRegex(CompileError,'escaped|overflow'): bad.compile(mode=mode)
 

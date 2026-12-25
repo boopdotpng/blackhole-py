@@ -133,140 +133,20 @@ def _apart(a:Stmt, c:Stmt, loop:Scope|None, buf:Buf|None=None) -> bool:
     if any(x.kind != "loop" for x in free) or prod(x.hi-x.lo+1 for x in free) > 64: return False
     def rows(v):
       runs, n = v.row_runs()
+      if n % 16 or any(s % 16 for _, s in runs): return None, n
       return {sum(i)+j for i in product(*(range(0, c*s, s) for c,s in runs)) for j in range(0, n, 16)}, n
     (a,n), (b,m) = rows(v), rows(w)
-    if n % 16 or m % 16 or len(a)*len(b) > 1 << 16: return False
+    if a is None or b is None or len(a)*len(b) > 1 << 16: return False
     for pick in product(*(range(x.lo, x.hi+1) for x in free)):
       g = gap.eval(dict(zip(free, pick)))
       if g % 16 or any(i+g in a for i in b): return False
   return True
 
-def handoffs(path:tuple[Scope,...], touches, name:str, *, lag=1, sem=False, ring=None, settled=lambda a,c: False) -> list[Channel]:
-  """Every wait needed to order conflicting uses in `path[-1]`, for any trip count and any skipped block.
-
-  touches(stmt) yields (who, write). Waits precede a child block and posts follow it whether or not it runs, so a wait
-  at this level always holds. What a child learned internally only counts for the uses inside that child.
-  settled(a, c) marks pairs that another call already orders.
-  """
-  ret: list[Channel] = []
-  def link(old:list[Touch], c:Touch, i:int, path, lag:int, wrap:Scope|None=None):
-    """Let `c` wait for each earlier rival, unless a wait on a later one already implies it."""
-    against = sorted((a for a in old if (a.write or c.write) and c.risc not in a.knows
-                      and not (a.who is c.who and a.sliced(c)
-                               and _apart(a.stmt, c.stmt, wrap, a.who if isinstance(a.who, Buf) else None))), key=lambda a:-a.at)
-    for a in against:
-      if settled(a.who, c.who): a.told.add(c.risc)
-      elif not any(b is not a and c.risc in b.told and a.reaches(b) for b in against):
-        ret.append(Channel(name, a.risc, c.risc, a.at, i, path, lag, sem, ring))
-        a.told.add(c.risc)
-      a.knows[c.risc] = i
-  def block(l:Scope, path, lag:int, again:bool):
-    first, last = [], []         # uses exposed to whatever runs before and after this block
-    heard: dict[Touch, dict[int, int]] = {}
-    must = set()                 # storage certainly rewritten by one pass over the body
-    for i,x in enumerate(l.body):
-      if isinstance(x, Scope):
-        early, final, sure = block(x, (*path, x), 1, x.trips > 1)
-        if x.may_skip: sure = set()
-      else:
-        early = [Touch(w, x.risc, wr, i, x) for w,wr in touches(x)]
-        for t in early:
-          if not t.late: t.knows[t.risc] = i
-        final, sure = early, {t.who for t in early if t.write}
-      for c in early:
-        link(last, c, i, path, 0)
-        for a in last:
-          if c.risc not in a.told: continue
-          for h in heard.values():
-            if h.get(a.risc, i+1) <= a.at: h.setdefault(c.risc, i)
-        if not any(e.who is c.who and (e.write or not c.write) and c.risc in h and not e.sliced(c) for e,h in heard.items()):
-          first.append(e := c.moved(i))
-          heard[e] = {c.risc:i}
-      new, old = [z.moved(i, isinstance(x, Scope) and x.may_skip) for z in final], last
-      last = []
-      for a in old:
-        if a.who in sure and not a.late: continue
-        if (z := next((z for z in new if z.who is a.who and (z.write or not a.write) and a.reaches(z) and not a.sliced(z)), None)) is None: last.append(a)
-        # The later use now stands for both. If it can be skipped, seeing it is no proof of having seen this one.
-        elif z.maybe: z.knows = {r:j for r,j in z.knows.items() if r in a.knows}
-      last += new
-      must |= sure
-    if again:
-      # The last iteration has no successor, so nothing learned here leaves the loop.
-      done = [replace(a, knows=dict(a.knows), told=set(a.told)) for a in last]
-      for c in first: link(done, c, c.at, path, lag, l)
-    return first, last, must
-  block(path[-1], path, lag, prod(x.trips for x in path) > lag)
-  # Two uses in one child can need the same wait.
-  return list({(e.p,e.c,e.at_p,e.at_c,e.path,e.lag):e for e in ret}.values())
-
-def _uses(*bufs:PlacedBuf):
-  """A Dst handoff also passes its valid bits, so even two readers take turns."""
-  return lambda s: [(b,exclusive(b.buf,s)) for b in bufs if b.buf in stmt_bufs(s)]
-
 def exclusive(buf:Buf, s:Stmt) -> bool:
   return buf.dst or any(v.buf is buf for v in s.write_views)
 
-def compute_edges(root:Scope, bufs:dict[Buf, PlacedBuf]) -> list[Channel]:
-  ret: list[Channel] = []
-  for u, b in bufs.items():
-    ret += handoffs(b.path, _uses(b), u.label, lag=b.depth, sem=not b.l1, ring=b)
-
-  # Overlapping buffers (reused L1 or Dst storage)
-  prog = iter_stmts(root.body)
-  start = {b:i for i,s in reversed(list(enumerate(prog))) for b in stmt_bufs(s)}
-  bs = sorted((p for p in bufs.values() if not p.is_param), key=lambda p: start[p.buf])
-  for j, y in enumerate(bs):
-    for x in reversed(bs[:j]):
-      if not x.overlaps(y): continue
-      path = around(root, x.buf, y.buf)
-      same = x.path == y.path == path and x.depth == y.depth
-      mixed = not ordered_buffers(path[-1],x,y)
-      if mixed:
-        slots = [min(p.depth,p.trips) for p in (x, y)]
-        check(not x.l1 and (slots == [1, 1] or x.path == y.path and x.depth == y.depth),
-              f"{x.buf.label} and {y.buf.label} overlap while interleaved")
-      ret += handoffs(path, _uses(x,y), f"{x.buf.label} / {y.buf.label}", lag=x.depth if same else 1,
-                      sem=not x.l1 and (same or mixed), settled=lambda a,c: a is c)
-
-  # DRAM that a kernel updates in place. Reads and writes use different movers, and one stream may reorder two stores.
-  for u in updated_dram(prog):
-    ret += handoffs((root,), lambda s: [(u,exclusive(u,s))] if any(v.buf is u for v in (*s.read_views,*s.write_views)) else [], u.label)
-  return ret
-
 def updated_dram(prog:list[Stmt]) -> list[Buf]:
   return list(dict.fromkeys(s.dst.buf for s in prog if isinstance(s,Copy) and s.dst.buf.dram and not s.dst.buf.output))
-
-def implied(e:Channel, o:Channel) -> bool:
-  return (o.p, o.c) == (e.p, e.c) and o.path[-1] is e.path[-1] and o.at_p >= e.at_p and (o.lag < e.lag or o.lag == e.lag and o.at_c <= e.at_c)
-
-def ordered(e, edges):
-  """Prove a handoff through other edges in the same structured scope."""
-  scope = [o for o in edges if o.path == e.path and o is not e]
-  if any(implied(e,o) for o in scope): return True
-  if e.lag: return False
-  earliest = {e.p:e.at_p}
-  for o in sorted(scope, key=lambda x:x.at_p):
-    if not o.lag and o.p < 3 and o.c < 3 and earliest.get(o.p,e.at_c) <= o.at_p < o.at_c <= e.at_c:
-      earliest[o.c] = min(earliest.get(o.c,e.at_c),o.at_c)
-  return e.c in earliest
-
-def reduce_edges(es):
-  # DMA counters also encode which staging slot can be filled. Only
-  # remove redundant Tensix handoffs, retaining the ring protocol.
-  keep = es.copy()
-  for e in es:
-    # A scalar L1 load runs on RV32 ahead of its queued Tensix words.
-    # It must retain its own RV32 wait, even if a SEMWAIT orders the math.
-    if e.p < 3 and e.c < 3 and (e.ring is None or not e.ring.l1) and ordered(e,keep): keep.remove(e)
-  return keep
-
-def _resource_edges(root, es, name, users) -> list[Channel]:
-  """Order successive clients of one execution unit or port, including loop backedges."""
-  ret: list[Channel] = []
-  for e in handoffs((root,), lambda s: [(name,True)] if s in users else [], name, sem=True):
-    if not ordered(e, (*es, *ret)): ret.append(e)
-  return ret
 
 def dst_ports(s:Stmt, v, bufs=None) -> int:
   """What a Dst write occupies. Writers on two threads may overlap only if these are disjoint.
@@ -277,19 +157,127 @@ def dst_ports(s:Stmt, v, bufs=None) -> int:
   if bufs is None or isinstance(s, ZeroDst): return ALL_PORTS | 1 << 32
   return write_ports(touched(bufs[v.buf], v, effect(s).rows)) | (not isinstance(s, (Sfpu, SfpMacro))) << 32
 
-def write_port_edges(root:Scope, es:list[Channel], bufs=None) -> list[Channel]:
-  port = defaultdict(set)
+def handoffs(root:Scope, bufs:dict[Buf,PlacedBuf]) -> list[Channel]:
+  """Walk the choreography once for storage, aliases, write ports and the shared SFPU.
+
+  Each resource has a scope whose successive visits rotate its slots. A
+  conflict in a deeper loop reuses the same slot on the very next iteration.
+  Expose first and last uses to parents, retaining optional predecessors.
+  """
   prog = iter_stmts(root.body)
+  resources, units = {}, defaultdict(set)
+  for p in bufs.values(): resources[p,p] = p.path,p.depth,p.buf.label,not p.l1,p
+  dram = set(updated_dram(prog))
+  for b in dram: resources[b,b] = (root,),1,b.label,False,None
+  placed = [p for p in bufs.values() if not p.is_param]
+  for i,x in enumerate(placed):
+    for y in placed[:i]:
+      if not x.overlaps(y): continue
+      path = around(root,x.buf,y.buf)
+      same = x.path == y.path == path and x.depth == y.depth
+      mixed = not ordered_buffers(path[-1],x,y)
+      if mixed:
+        check(not x.l1 and (same or all(min(p.depth,p.trips) == 1 for p in (x,y))),
+              f"{x.buf.label} and {y.buf.label} overlap while interleaved")
+      resources[x,y] = resources[y,x] = path,x.depth if same else 1,f"{y.buf.label} / {x.buf.label}",not x.l1 and (same or mixed),None
+
+  # Bits with identical clients are the same mutex.
   for s in prog:
+    if isinstance(s,(Sfpu,SfpMacro)): units[33].add(s)
     for v in s.write_views:
       if not v.buf.dst: continue
-      mask = dst_ports(s, v, bufs)
-      for i in range(mask.bit_length()):
-        if mask >> i & 1: port[i].add(s)
-  ret = []
-  for users in dict.fromkeys(map(frozenset,port.values())):
-    if len({s.risc for s in users}) > 1: ret.extend(_resource_edges(root, es + ret, "Dst write port", users))
-  return ret + _resource_edges(root, es + ret, "shared SFPU", {s for s in prog if isinstance(s, (Sfpu, SfpMacro))})
+      mask = dst_ports(s,v,bufs)
+      while mask:
+        bit = mask & -mask
+        units[bit.bit_length()-1].add(s)
+        mask -= bit
+  clients = defaultdict(list)
+  for key in dict.fromkeys(map(frozenset,units.values())):
+    if len({s.risc for s in key}) <= 1: continue
+    name = "shared SFPU" if key == units[33] else "Dst write port"
+    resources[key,key] = (root,),1,name,True,None
+    for s in key: clients[s].append(key)
+
+  def touches(s):
+    for b in stmt_bufs(s): yield bufs[b],exclusive(b,s)
+    if isinstance(s,Copy):
+      for v in (s.src,s.dst):
+        if v.buf in dram: yield v.buf,v is s.dst
+    for unit in clients[s]: yield unit,True
+
+  edges = {}
+  def block(l,path):
+    first,last,must,heard = [],[],set(),{}
+    # Each Tensix queue carries the latest known position of the other
+    # queues. A semaphore cannot stand in for an RV32/DMA wait.
+    clock = [[-1]*3 for _ in range(3)]
+    history, credits = [], defaultdict(list)
+    def link(old,c,i,wrap=False):
+      waited = []
+      for a in reversed(old):
+        if not (a.write or c.write) or c.risc in a.knows: continue
+        info = resources.get((a.who,c.who))
+        if info is None: continue
+        home,depth,name,sem,ring = info
+        lag = 0
+        if wrap:
+          if len(path) < len(home): continue
+          if path == home:
+            if prod(x.trips for x in path) <= depth: continue
+            lag = depth
+          elif l.trips > 1: lag = 1
+          else: continue
+        if a.who is c.who and a.sliced(c) and _apart(a.stmt,c.stmt,l if wrap else None,a.who if isinstance(a.who,Buf) else None): continue
+        p,t = a.risc,c.risc
+        # A credit returned by the last reader covers the earlier DMA that
+        # supplied it. Requiring both waits would defeat FW_STREAM batching.
+        if any(a.who is b.who and a.reaches(b) for b in waited): continue
+        waited.append(a)
+        if sem:
+          if lag:
+            if any(k <= lag and j >= a.at for k,j in credits[p,t]): continue
+          elif clock[t][p] >= a.at: continue
+          else: clock[t] = list(map(max,clock[t],history[a.at][p]))
+          credits[p,t].append((lag,a.at))
+        key = (p,t,a.at,i,path,lag,sem)
+        edges.setdefault(key,Channel(name,p,t,a.at,i,path,lag,sem,ring))
+        if not wrap:
+          a.knows[t] = i
+          a.told.add(t)
+    for i,x in enumerate(l.body):
+      if isinstance(x,Scope):
+        early,final,sure = block(x,(*path,x))
+        if x.may_skip: sure = set()
+      else:
+        early = [Touch(w,x.risc,wr,i,x) for w,wr in touches(x)]
+        for t in early:
+          if not t.late: t.knows[t.risc] = i
+        final,sure = early,{t.who for t in early if t.write}
+      for c in early:
+        link(last,c,i)
+        for a in last:
+          if c.risc not in a.told: continue
+          for h in heard.values():
+            if h.get(a.risc,i+1) <= a.at: h.setdefault(c.risc,i)
+        if not any(e.who is c.who and (e.write or not c.write) and c.risc in h and not e.sliced(c) for e,h in heard.items()):
+          first.append(e := c.moved(i))
+          heard[e] = {c.risc:i}
+      for t in range(3): clock[t][t] = i
+      history.append([v.copy() for v in clock])
+      new,old = [z.moved(i,isinstance(x,Scope) and x.may_skip) for z in final],last
+      last = []
+      for a in old:
+        if a.who in sure and not a.late: continue
+        z = next((z for z in new if z.who is a.who and (z.write or not a.write) and a.reaches(z) and not a.sliced(z)),None)
+        if z is None: last.append(a)
+        elif z.maybe: z.knows = {r:j for r,j in z.knows.items() if r in a.knows}
+      last += new
+      must |= sure
+    if any(x.trips > 1 for x in path):
+      for c in first: link(last,c,c.at,True)
+    return first,last,must
+  block(root,(root,))
+  return list(edges.values())
 
 def semaphore_limits(es:list[Channel]) -> dict[Channel, int]:
   """Prove a bound on posts minus waits in *every prefix*, including loop wrap."""

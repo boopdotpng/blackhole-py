@@ -5,11 +5,12 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 import functools, math
 from typing import Any, Callable
+from tinybh.arch import DST_BF16_FACES, DST_F32_FACES, FACE_COLS
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import prod, round_up
 from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, L1Overflow
-from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, Group, LConst, MATH, Mov, Mvmul, SfpMacro, Node, PACK, Pack,
-                              Scope, Sfpu, Stmt, UNPACK, Unpack, ZeroDst, bind_lane, effect, iter_stmts, node_stmts,
+from tinybh.kernel.ir import (Copy, Elw, Fill, Gather, LConst, MATH, Mov, Mvmul, SfpMacro, Node, PACK, Pack,
+                              Scope, Sfpu, Stmt, UNPACK, Unpack, ZeroDst, bind_lane, effect, iter_stmts,
                               rewrite, scalar_views, walk_nodes)
 from tinybh.kernel.sym import Const, Sym, Var, core_mask_upper, fmt_core_mask, is_core_only, sided
 from tinybh.kernel.view import Buf, View
@@ -20,7 +21,7 @@ def check(cond, msg:str):
 
 # **** Physical Dst rows (1024 x 16 x 16-bit swizzled memory, 2 halves of 512 rows) ****
 
-HALF = 512
+HALF = DST_BF16_FACES * FACE_COLS
 FORMATS = (dtypes.float32, dtypes.bfloat16, dtypes.float16, dtypes.int32, dtypes.i16, dtypes.u16)
 
 def adj16(r:int) -> int: return (r & 0x3c7) ^ ((r & 0x30) >> 1) ^ ((r & 8) << 2)
@@ -33,13 +34,13 @@ def adj32(r:int) -> int:
   return ((r & 0x1f8) << 1) | (r & 0x207)
 
 def wide(dtype:DType) -> bool: return dtype.itemsize == 4
-def tiles_per_half(dtype:DType) -> int: return 16 if wide(dtype) else 32
+def tiles_per_half(dtype:DType) -> int: return DST_F32_FACES if wide(dtype) else DST_BF16_FACES
 def half_rows(dtype:DType) -> int: return 16 * tiles_per_half(dtype)
 
 @functools.lru_cache(maxsize=1024)
-def physical(at:int, tiles:int, rows:int, dtype:DType) -> frozenset[int]:
+def physical(at:int, tiles:int, rows:int, dtype:DType, start:int=0) -> frozenset[int]:
   """0..1023 name data rows. 1024..2047 name independently addressed DstRowValid bits."""
-  logical = (16*t + r for t in range(at, at+tiles) for r in range(rows))
+  logical = (16*t + start + r for t in range(at, at+tiles) for r in range(rows))
   if wide(dtype):
     return frozenset(p for r in logical for p in (adj32(r), adj32(r)+8, 1024+adj32_noswizzle(r)))
   return frozenset(p for r in logical for p in (adj16(r), 1024+adj16(r)))
@@ -87,7 +88,7 @@ class DstState:
   def read(self, rows:frozenset[int], dtype:DType, what:str, bitcast:bool=False) -> tuple[set[Any], set[Buf]]:
     all_held = {h for hs in set(map(self.held, rows)) for h,_ in hs}
     held = {h for h, _ in all_held}
-    maybe = ", if the loop or when() that writes them doesn't run" if len(held) > 1 else ""
+    maybe = ", if the loop or on() that writes them doesn't run" if len(held) > 1 else ""
     for h in (h for h in held if isinstance(h, DType)):
       if wide(h) != wide(dtype): self.fail(f"{what} reads {dtype} from Dst rows that hold {h}: widths have different layouts")
       if h is not dtype and not bitcast: self.fail(f"{what} reads {dtype} from Dst rows that hold {h}")
@@ -103,6 +104,7 @@ class PlacedBuf:
   depth: int = 1
   at: int = -1                   # L1 byte address or Dst logical row (16 * tile_slot)
   phys: frozenset[int] = frozenset()
+  live: tuple[int, int] = (0,0)  # first / last lowered Dst use, including loop carries
   core_mask: int = 1             # bitmask of active cores (0..cores-1) that ever touch this buffer
   trips = property(lambda self: prod(l.trips for l in self.path))
   faces = property(lambda self: prod(self.buf.shape[:-2]))
@@ -121,22 +123,30 @@ class PlacedBuf:
 def stmt_bufs(s:Stmt) -> tuple[Buf, ...]:
   return tuple(dict.fromkeys((*s.reads, *s.writes)))
 
+@functools.lru_cache(maxsize=128)
+def _positions(scope:Scope):
+  """First and last immediate child touching each buffer, including nested uses."""
+  spans = {}
+  for i,x in enumerate(scope.body):
+    for b in _positions(x) if isinstance(x,Scope) else stmt_bufs(x):
+      spans[b] = (spans[b][0] if b in spans else i, i)
+  return spans
+
 def around(root:Scope, *bufs:Buf) -> tuple[Scope, ...]:
   path = [root]
-  while len(ids := items_in(path[-1], *bufs)) == 1:
-    if not isinstance(child := path[-1].body[ids[0]], Scope): break
+  while True:
+    positions = _positions(path[-1])
+    i = positions[bufs[0]][0]
+    child = path[-1].body[i]
+    if not isinstance(child,Scope) or any(positions[b] != (i,i) for b in bufs): return tuple(path)
     path.append(child)
-  return tuple(path)
-
-def items_in(scope:Scope, *bufs:Buf) -> list[int]:
-  want = set(bufs)
-  return [i for i,x in enumerate(scope.body) if any(want.intersection(stmt_bufs(s)) for s in node_stmts(x))]
 
 def ordered_buffers(scope:Scope, a:PlacedBuf, b:PlacedBuf):
   """Return the lifetime order of two buffers, or None if they interleave."""
-  x,y = items_in(scope,a.buf), items_in(scope,b.buf)
-  if x[-1] < y[0]: return a,b
-  if y[-1] < x[0]: return b,a
+  pos = _positions(scope)
+  x,y = pos[a.buf],pos[b.buf]
+  if x[1] < y[0]: return a,b
+  if y[1] < x[0]: return b,a
 
 def _uses(prog, bufs):
   # One ordered index for both allocators. Keep statement positions for happens-before.
@@ -226,6 +236,26 @@ def collect_bufs(root:Scope, cores:int=1) -> dict[Buf, PlacedBuf]:
         else: bufs[b].core_mask |= mask
   return bufs
 
+def peak_dst(places, focus=None):
+  """Maximum simultaneously live FP32 equivalents on one worker, optionally during one lifetime."""
+  bs = [p for p in places if not p.l1]
+  mask = focus.core_mask if focus else (1 << max((p.core_mask.bit_length() for p in bs),default=0))-1
+  groups = {tuple(p for p in bs if p.core_mask >> i & 1) for i in range(mask.bit_length()) if mask >> i & 1}
+  peak, at, live = 0,0,()
+  for group in groups:
+    events = defaultdict(int)
+    for p in group:
+      start,end = p.live
+      if focus: start,end = max(start,focus.live[0]),min(end,focus.live[1])
+      if start > end: continue
+      events[start] += p.slots*p.depth
+      events[end+1] -= p.slots*p.depth
+    demand = 0
+    for i in sorted(events):
+      demand += events[i]
+      if demand > peak: peak,at,live = demand,i,group
+  return peak/2, at, [p for p in live if p.live[0] <= at <= p.live[1]]
+
 def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
   bs = [p for p in bufs.values() if not p.l1]
   if not bs: return
@@ -241,7 +271,7 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
   heights = {p.buf:p.buf.shape[-2] for p in bs}
   for s in prog:
     for v in (*s.write_views, *s.read_views):
-      if v.buf.dst and v.dtype is v.buf.dtype:
+      if v.buf.dst and v.dtype is v.buf.dtype and not v.regrouped:
         heights[v.buf] = max(heights[v.buf], round_up(v.shape[-2], effect(s).rows))
 
   # A change of width preserves a full swizzle group at aligned boundaries.
@@ -288,7 +318,7 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
     for llo, lhi in loop_spans:
       if any(llo <= i <= lhi for i in idxs) and (lo < llo or hi > lhi):
         lo, hi = min(lo, llo), max(hi, lhi)
-    lives[p] = (lo, hi)
+    lives[p] = p.live = (lo, hi)
 
   fixed = [p for p in bs if p.buf.at is not None]
   todo = [p for p in bs if p.buf.at is None]
@@ -305,7 +335,9 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
       check(not (a.overlaps(b) and interferes(a, b)), f"overlapping live Dst allocations: {a.buf.label} and {b.buf.label}")
   if not todo: return
 
+  failed = None
   def try_place(sharing:bool) -> bool:
+    nonlocal failed
     placed = list(fixed)
     for p in order:
       dt, n = p.buf.dtype, p.faces
@@ -318,7 +350,9 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
         if p.all_phys.isdisjoint(avoid):
           placed.append(p)
           break
-      else: return False
+      else:
+        failed = p
+        return False
     return True
 
   for demote in (False, True):
@@ -326,7 +360,10 @@ def place_dst(root:Scope, bufs:dict[Buf, PlacedBuf]):
       if not auto: break
       for p in auto: p.depth = 1
     if try_place(False) or try_place(True): return
-  raise CompileError("TT Dst: buffers don't fit in 32 f32 / 64 bf16 tiles")
+  peak,at,active = peak_dst(bs,failed)
+  sizes = ", ".join(f"{_buf_tag(p)} [{p.faces} {p.buf.dtype.name} tile{'s' if p.faces != 1 else ''}, depth {p.depth}]" for p in active)
+  raise CompileError(f"TT Dst: buffers don't fit in {2*DST_F32_FACES} f32 / {2*DST_BF16_FACES} bf16 tiles at {_buf_tag(failed)}. "
+                     f"Peak pressure {peak:g} FP32-equivalent tiles at {prog[at].origin or f'statement {at}'}. Live values: {sizes}")
 
 def dst_row(p:PlacedBuf, v:View) -> int:
   check(isinstance(v.offset, Const), f"Dst offset must be constant: {v.render()}")
@@ -343,8 +380,16 @@ def dst_row(p:PlacedBuf, v:View) -> int:
   check(not rem and not misaligned and base % 16 == 0, f"unaligned Dst tile: {v.render()}")
   return base + 16 * off
 
+def dst_rows(p:PlacedBuf, v:View):
+  check(v.dtype is p.buf.dtype, "cannot regroup a reinterpreted Dst view")
+  height = p.buf.shape[-2]
+  return [p.at + 16*(i//height) + i%height for i in v.dst_rows()]
+
 def view_phys(p:PlacedBuf, v:View, granularity:int=1) -> frozenset[int]:
-  rows = physical(dst_row(p, v) // 16, int(prod(v.shape[:-2])), round_up(v.shape[-2], granularity), v.dtype)
+  if v.regrouped:
+    check(granularity == 1, "regrouped Dst rows require a row move")
+    rows = frozenset().union(*(physical(r//16,1,1,v.dtype,r%16) for r in dst_rows(p,v)))
+  else: rows = physical(dst_row(p, v) // 16, int(prod(v.shape[:-2])), round_up(v.shape[-2], granularity), v.dtype)
   check(rows <= p.phys, f"Dst view escapes physical allocation: {v.render()}")
   return rows
 
@@ -367,19 +412,24 @@ def seed_dst_validity(root:Scope) -> tuple[Scope, frozenset[Buf]]:
   # A direct short unpack or MOVB2D does not initialize the inactive lanes.
   prog = iter_stmts(root.body)
   short = {v.buf for s in prog if effect(s).live for v in s.read_views if v.buf.dst and v.buf.shape[-2] < 4}
+  # A seed on each strided row update would clobber neighboring user data.
+  # For these allocations initialize spare lanes once before the first writer.
+  partial = dict.fromkeys(s.dst.buf for s in prog if isinstance(s,Mov) and s.regroup and s.dst.regrouped and s.dst.buf in short)
   def pad(s):
-    if isinstance(s,(Unpack,Mov)) and effect(s).rows < 4 and short.intersection(s.writes):
+    if isinstance(s,(Unpack,Mov)) and effect(s).rows < 4 and short.intersection(s.writes) and s.dst.buf not in partial:
       seeds.add(s.dst.buf)
-      yield _ValiditySeed(s.dst, LConst(0.,s.dst.dtype))
+      yield _ValiditySeed(s.dst, LConst(0.,s.dst.dtype),origin=s.origin)
     yield s
   if short: root = root.with_body(rewrite(root.body,pad))
-  for b in dict.fromkeys(v.buf for s in prog for v in s.read_views
-                         if v.buf.dst and wide(v.buf.dtype) and not wide(v.dtype)):
-    check(b.numel % 1024 == 0, "narrow Dst read escapes backing storage. Allocate a multiple of four wide faces")
-    view = View(b, (b.numel // 128, 16, 16), Const(0), (256, 16, 1), dtypes.bfloat16)
-    seed = _ValiditySeed(view, LConst(0., dtypes.bfloat16))
+  narrow = dict.fromkeys(v.buf for s in prog for v in s.read_views if v.buf.dst and wide(v.buf.dtype) and not wide(v.dtype))
+  for b in partial | narrow:
+    view = b.view()
+    if b in narrow:
+      check(b.numel % 1024 == 0, "narrow Dst read escapes backing storage. Allocate a multiple of four wide faces")
+      view = View(b, (b.numel // 128, 16, 16), Const(0), (256, 16, 1), dtypes.bfloat16)
+    seed = _ValiditySeed(view, LConst(0.,view.dtype),origin=b.origin)
     target = around(root, b)[-1]
-    pos = items_in(target, b)[0]
+    pos = _positions(target)[b][0]
     def insert_in(sc:Scope) -> Scope:
       if sc is target: return sc.with_body((*sc.body[:pos], seed, *sc.body[pos:]))
       return sc.with_body(insert_in(x) if isinstance(x, Scope) else x for x in sc.body)
@@ -427,8 +477,7 @@ def lower_fills(root:Scope) -> Scope:
   def rows(v):
     check(isinstance(v.offset, Const), f"Dst offset must be constant: {v.render()}")
     if v.dtype is not v.buf.dtype: return ((v.buf,i) for i in range(v.buf.numel//16))
-    start = int(v.offset)//16
-    return ((v.buf,i) for i in range(start,start+v.numel//16))
+    return ((v.buf,i) for i in v.dst_rows())
   def visit(s):
     for v in s.read_views:
       if v.buf not in fills: continue
@@ -446,8 +495,8 @@ def lower_fills(root:Scope) -> Scope:
   _walk_dst(root,st,visit)
   def lower(s):
     if not isinstance(s,Fill): yield s
-    elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread)
-    elif s in used: yield ZeroDst(s.dst)
+    elif s in materialize: yield Sfpu(s.dst,LConst(s.value,s.dst.dtype),thread=s.thread,origin=s.origin)
+    elif s in used: yield ZeroDst(s.dst,origin=s.origin)
   return root.with_body(rewrite(root.body,lower))
 
 def check_dst(root:Scope, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
@@ -481,8 +530,7 @@ def check_dst(root:Scope, bufs:dict[Buf, PlacedBuf]) -> set[ZeroDst]:
   return unseen
 
 def _buf_tag(p:PlacedBuf) -> str:
-  nm = p.buf.tag
-  return f"{nm} ({p.buf.origin})" if p.buf.origin else nm
+  return p.buf.diagnostic
 
 def _scope_tag(p:PlacedBuf) -> str:
   parts = [f"loop {n.var.name}" if n.is_loop else f"if {n.cond.render()}" for n in p.path[1:]]
@@ -536,18 +584,14 @@ def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, 
   tensix = {p for p in bs if riscs[p] & {UNPACK,PACK}}
   hb = _happens_before(root)
 
-  # Successive multicast waves can be ordered by an UNPACK -> DMA
-  # handoff on each worker, followed by a one-time group rendezvous.
-  waves = {p for p in bs if p not in carries and len(writes[p]) == 1
-           and isinstance((op := prog[writes[p][0]]), Copy) and op.src.buf.dram and isinstance(op.route, Group)
-           and all(z.risc == UNPACK for z in uses[p].values() if p.buf in z.reads)}
-
-  # Packed slabs are local to a wave. An add on later K slices is a
-  # dependence inside the wave. The final store releases the entire slab
-  # before the next wave's first write, including the outer loop backedge.
-  slabs = {p for p in bs if any(isinstance(prog[i], Pack) for i in writes[p])
-           and all(isinstance(prog[i], Pack) or isinstance(prog[i], Copy) and prog[i].route is None for i in uses[p])
-           and isinstance(prog[max(uses[p])], Copy) and prog[max(uses[p])].dst.buf.dram}
+  # A scratch value declared inside a loop cannot survive its backedge.
+  # verify_memory checks initialization afresh on every such visit.
+  local_to = {l:set(l.locals) for l,_ in walk_nodes((root,)) if isinstance(l,Scope) and l.is_loop and l.trips > 1}
+  paths = {s:path for s,path in walk_nodes(root.body,(root,)) if not isinstance(s,Scope)}
+  def private(p, path):
+    return all(p.buf in local_to[l] for l in path if l in local_to)
+  def ordered_after(p,q):
+    return all((hb[w] >> u) & 1 for u in uses[p] for w in writes[q])
 
   # Start with the deepest useful pipeline. Prefer the 256 KiB Tensix window.
   for p in bs:
@@ -577,12 +621,18 @@ def place_l1(root:Scope, bufs:dict[Buf, PlacedBuf], *, data_base:int=DATA_BASE, 
     if not (order := ordered_buffers(scope,o,b)): return True
     earlier,later = order
     if later.buf in incoming: return True
-    if earlier in slabs and later in slabs and earlier.depth == later.depth == 1: return False
-    if earlier in waves and later in waves and prod(l.trips for l in path) == 1: return False
-    if not all((hb[w] >> u) & 1 for u in uses[earlier] for w in writes[later]): return True
-    if scope is root: return False
-    if scope.trips > 1 and not riscs[later] <= {prog[i].risc for i in writes[earlier]}: return True
-    return any(p in carries or p.depth > 1 and p.path[-1] is scope for p in (o,b))
+    # A loop-carried allocation remains live even if its textual uses
+    # fit into one side of the loop. Separate half-open nested lifetimes
+    # can be serialized by the alias handoff, including their backedge.
+    if not (private(earlier,path) and private(later,path)): return True
+    # A rotating slot is still in flight past the end of its iteration.
+    # Only reuse complete rings outside their owning loop.
+    if any(p.depth > 1 and p.path == path for p in order): return True
+    if ordered_after(earlier,later): return False
+    end,start = paths[prog[max(uses[earlier])]],paths[prog[min(uses[later])]]
+    # Preserve independent pipelines inside a block. Distinct sequential
+    # child scopes can share storage, with an explicit wait at the boundary.
+    return len(end) <= len(path) or len(start) <= len(path)
 
   def shrink(cands):
     # Preserve double buffering as long as possible, then shrink the largest ring.

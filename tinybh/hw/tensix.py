@@ -238,26 +238,27 @@ class Xmov(Tensix): block: int = bits[23:23]; last: int = bits[22:0]
 # FPU (matrix unit)
 class MvMul(Tensix):
   release: int = bits[23:22]; single_row: int = bits[21:19]; addr_mod: int = bits[18:14]; dst: int = bits[13:0]
-  def check_hw(self) -> str | None: return f"MVMUL dst={self.dst} out of [0, 256)" if self.dst >= 256 else None
+  def check_hw(self) -> str | None: return f"MVMUL dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 class Elw(Tensix):
   release: int = bits[23:22]; accumulate: int = bits[21:21]; broadcast: Broadcast | int = bits[20:19]; addr_mod: int = bits[18:14]
   dst: int = bits[13:0]
-  def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 256)" if self.dst >= 256 else None
+  def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 class Pool(Tensix):
   release: int = bits[23:22]; mode: int = bits[21:19]; addr_mod: int = bits[18:15]; index: int = bits[14:14]; dst: int = bits[13:0]
-  def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 256)" if self.dst >= 256 else None
+  def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 class MovSrcDst(Tensix):
   lo16: int = bits[23:23]; src: int = bits[22:17]; addr_mod: int = bits[16:14]; rows: int = bits[13:12]; dst: int = bits[11:0]
   def check_hw(self) -> str | None:
-    return f"{self.name} dst={self.dst} out of [0, 256)" if self.op is TensixOp.MOVA2D and self.dst >= 256 else None
+    return f"{self.name} dst={self.dst} out of [0, 1024)" if self.op is TensixOp.MOVA2D and self.dst >= 1024 else None
 class MovB2D(Tensix):
   lo16: int = bits[23:23]; src: int = bits[22:17]; addr_mod: int = bits[16:14]; mode: int = bits[13:11]; dst: int = bits[10:0]
-  def check_hw(self) -> str | None: return f"MOVB2D dst={self.dst} out of [0, 256)" if self.dst >= 256 else None
+  def check_hw(self) -> str | None: return f"MOVB2D dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 class MovB2A(Tensix): srca: int = bits[23:17]; addr_mod: int = bits[16:14]; rows: int = bits[13:12]; srcb: int = bits[11:0]
 class ZeroAcc(Tensix):
   mode: int = bits[23:19]; fp32: int = bits[18:18]; set_defined: int = bits[17:17]; addr_mod: int = bits[16:14]; where: int = bits[13:0]
   def check_hw(self) -> str | None:
-    return f"ZEROACC face={self.where} out of [0, 16)" if self.mode == 1 and self.where >= 16 else None
+    limit = 32 if self.fp32 else 64
+    return f"ZEROACC face={self.where} out of [0, {limit})" if self.mode == 1 and self.where >= limit else None
 class ZeroSrc(Tensix): neg_inf: int = bits[23:4]; math_bank: int = bits[3:3]; both_banks: int = bits[2:2]; srcs: int = bits[1:0]
 class ClearDvalid(Tensix): release: int = bits[23:22]; reset: int = bits[21:0]
 class SetRwc(Tensix):

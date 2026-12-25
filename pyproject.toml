@@ -11,4 +11,4 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["tinybh*"]
+include = ["tinybh*", "infserver*"]

@@ -116,6 +116,8 @@ def render_asm(insts:list[RInst]) -> str:
 
 # ---- Direct Sym -> RV32 Builder ----
 
+_ROOT = object()
+
 class RV32Builder:
   """Emits flat RInsts directly from Sym expressions, loops, gates, loads/stores, and firmware calls."""
   def __init__(self, *, special:dict[str, int]|None=None, kernargs:dict[int, int]|None=None,
@@ -125,7 +127,7 @@ class RV32Builder:
     self.kernargs = kernargs or {}
     self.var_resolver = var_resolver
     self._v, self._l = count(), count()
-    self._blocks: list[tuple[Var|None, list[RInst], dict[Sym, Reg]]] = [(None, self.insts, {})]
+    self._blocks: list[tuple[Any, list[RInst], dict[Sym, Reg]]] = [(_ROOT, self.insts, {})]
 
   def vreg(self) -> VReg: return VReg(next(self._v))
   def label(self, prefix:str="L") -> str: return f"{prefix}{next(self._l)}"
@@ -160,7 +162,7 @@ class RV32Builder:
     if any(v.kind not in ("loop", "param", "special") for v in deps): return self._compute(s)
     for _, _, cache in reversed(self._blocks):
       if s in cache: return cache[s]
-    _, code, cache = next(b for b in reversed(self._blocks) if b[0] is None or b[0] in deps)
+    _, code, cache = next(b for b in reversed(self._blocks) if b[0] is _ROOT or b[0] in deps)
     current, self.insts = self.insts, code
     try: cache[s] = self._compute(s)
     finally: self.insts = current
@@ -185,12 +187,17 @@ class RV32Builder:
       if f == ZERO: return op("and", t, mask)
       return op("xor", f, op("and", op("xor", t, f), mask))
     assert isinstance(s, Bin)
+    if s.op == "+" and isinstance(s.b, Const) and int(s.b.val) == 0: return self.eval_sym(s.a)
     # Addition and multiplication preserve low bits. Ordering, division
     # and right shift must see the actual operands, including their sign.
     unsigned = min(s.a.vmin,s.b.vmin) >= 0
     if s.op in ("<","==","!=","min","max","//","%",">>") and (
         min(s.a.vmin,s.b.vmin) < -2**31 or max(s.a.vmax,s.b.vmax) >= 1 << (32 if unsigned else 31)):
-      raise ValueError(f"index expression overflows RV32 before {s.op}: {s.render()}")
+      hint = ""
+      if (s.op == "max" and s.b == Const(0) and isinstance(s.a,Bin) and
+          s.a.op == "+" and s.a.b == Const(-1) and s.a.vmin < -2**31):
+        hint = f". Clamp before subtracting. Use {s.a.a.render()}.clamp(1, hi + 1) - 1 for an upper bound of hi"
+      raise ValueError(f"index expression overflows RV32 before {s.op}: {s.render()}{hint}")
     lt = "sltu" if unsigned else "slt"
     ra = self.eval_sym(s.a)
     if isinstance(s.b, Const):
@@ -258,9 +265,11 @@ class RV32Builder:
     if isinstance(cond,Bin) and cond.op in ("==","!=") and cond.b == Const(0) and -2**31 <= cond.a.vmin and cond.a.vmax < 2**31:
       op, val = ("bne" if cond.op == "==" else "beq"), cond.a
     else: op, val = "beq", cond
-    self.emit(RInst(op, rs1=self.eval_sym(val), rs2=ZERO, label=end))
-    with self._scope(): body_fn()
-    self.emit(RInst("label", label=end))
+    cond_reg = self.eval_sym(val)
+    with self._scope():
+      self.emit(RInst(op, rs1=cond_reg, rs2=ZERO, label=end))
+      body_fn()
+      self.emit(RInst("label", label=end))
 
 # ---- Linear-Scan Register Allocation + Prologue/Epilogue + Relax + Encode ----
 
@@ -356,6 +365,24 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
     rd = T1 if ins.rd in spills else assigned.get(ins.rd,ins.rd)
     out.append(RInst(ins.op, rd, source(ins.rs1,T1), source(ins.rs2,T2), ins.imm, ins.label, ins.words, ins.data))
     if ins.rd in spills: out.append(RInst("sw", rs1=SP, rs2=rd, imm=stack[ins.rd]))
+
+  # Drop redundant `li` into a physical register already holding that immediate
+  # (firmware calls preserve CALL_SAFE registers, clobbering only RA, T0, ARGS).
+  clobbered = {RA, T0, *ARGS}
+  known_imm: dict[PReg, int] = {}
+  deduped: list[RInst] = []
+  for ins in out:
+    if ins.op == "li" and isinstance(ins.rd, PReg) and ins.rd != ZERO:
+      if known_imm.get(ins.rd) == ins.imm: continue
+      known_imm[ins.rd] = ins.imm
+    elif ins.op == "call":
+      for r in clobbered: known_imm.pop(r, None)
+    elif ins.op in ("label", "j") or ins.op in _BR_TBL:
+      known_imm.clear()
+    elif isinstance(ins.rd, PReg):
+      known_imm.pop(ins.rd, None)
+    deduped.append(ins)
+  out = deduped
 
   # Prologue & epilogue (save RA, callee-saved regs used, S0 if used, init GP/TP if needed)
   used_p = {r for ins in out for r in (ins.rd, ins.rs1, ins.rs2) if isinstance(r, PReg)}

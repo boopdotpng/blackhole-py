@@ -153,6 +153,10 @@ def _eval_bin(op, a, b, is_bool=False):
   cast = bool if is_bool and op in ("&","|","^") else int
   return OPS[op](cast(a),cast(b))
 
+def _as_int(x:Sym) -> Sym:
+  if not x.is_bool: return x
+  return Const(int(x.val)) if isinstance(x, Const) else Bin("+", x, Const(0), x.bounds)
+
 def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
   a0, a1 = a.bounds
   b0, b1 = b.bounds
@@ -167,22 +171,31 @@ def _bin_bounds(op:str, a:Sym, b:Sym) -> tuple[int, int]:
       if a0 > a1: return (0, 0)
       if b0 == b1 > 0: return (a0 % b0, a1 % b0) if a0 // b0 == a1 // b0 else (0, b0 - 1)
       if b0 > 0: return (0, b1 - 1)
-    case "<<" if b0 == b1 >= 0: return (a0 << b0, a1 << b0)
-    case ">>" if b0 == b1 >= 0: return (a0 >> b0, a1 >> b0)
+      if b1 < 0: return (0, 0) if b0 == b1 == -1 else (b0 + 1, 0)
+    case "<<" | ">>" if b0 >= 0:
+      ends = [OPS[op](x, y) for x in (a0, a1) for y in (b0, b1)]
+      return min(ends), max(ends)
     case "&":
       if a.is_bool and b.is_bool: return (int(bool(a0 and b0)), int(bool(a1 and b1)))
       if b0 == b1 >= 0: return (0, b1 if a0 < 0 else min(a1, b1 & ((1 << max(a1, 0).bit_length()) - 1)))
+      w = max(abs(a0), abs(a1), abs(b0), abs(b1), 1).bit_length()
+      return (-(1 << w), (1 << w) - 1)
     case "|":
       if a.is_bool and b.is_bool: return (int(bool(a0 or b0)), int(bool(a1 or b1)))
       if a0 >= 0 and b0 >= 0: return (0, (1 << max(a1, b1, 0).bit_length()) - 1)
+      w = max(abs(a0), abs(a1), abs(b0), abs(b1), 1).bit_length()
+      return (-(1 << w), (1 << w) - 1)
     case "^":
       if a.is_bool and b.is_bool: return (0, 1)
       if b0 == b1 == -1: return (~a1, ~a0)
       if a0 >= 0 and b0 >= 0: return (0, (1 << max(a1, b1, 0).bit_length()) - 1)
+      w = max(abs(a0), abs(a1), abs(b0), abs(b1), 1).bit_length()
+      return (-(1 << w), (1 << w) - 1)
     case "<": return (int(a1 < b0), int(a0 < b1))
     case "==": return (int(a0 == a1 == b0 == b1), int(not (a1 < b0 or b1 < a0)))
     case "!=": return (int(a1 < b0 or b1 < a0), int(not (a0 == a1 == b0 == b1)))
-  return (-(1 << 31), (1 << 31) - 1)
+  w = max(abs(a0), abs(a1), abs(b0), abs(b1), 1).bit_length()
+  return (-(1 << w), (1 << w) - 1)
 
 def _split_add(x:Sym) -> Iterator[Sym]:
   if isinstance(x, Bin) and x.op == "+":
@@ -203,17 +216,18 @@ def _rebuild_sum(const:int, terms:dict[Sym, int]) -> Sym:
     q = quotients.get((m.a,m.b))
     if q is None or terms[q] != k*m.b.val: continue
     rest = {t:c for t,c in terms.items() if t not in (m,q)}
-    t,c = _term_coeff(m.a)
-    rest[t] = rest.get(t,0) + k*c
-    return _rebuild_sum(const,rest)
+    mc, mterms = _terms(m.a)
+    for mt, mk in mterms.items(): rest[mt] = rest.get(mt,0) + k*mk
+    return _rebuild_sum(const + k*mc, rest)
   parts = [t if k == 1 else Bin("*",t,Const(k),_bin_bounds("*",t,Const(k))) for t,k in sorted(terms.items(),key=lambda kv:str(kv[0]))]
   if const or not parts: parts.append(Const(const))
-  return reduce(lambda a,b:_bin("+",a,b),parts)
+  res = reduce(lambda a,b:_bin("+",a,b),parts)
+  return _as_int(res)
 
 def affine_add(a:Sym, b:Sym) -> Sym:
   if isinstance(a, Const) and isinstance(b, Const): return Const(int(a.val) + int(b.val))
-  if a == Const(0): return b
-  if b == Const(0): return a
+  if a == Const(0): return _as_int(b)
+  if b == Const(0): return _as_int(a)
   return _rebuild_sum(*_terms(a,b))
 
 def _terms(*exprs):
@@ -245,7 +259,7 @@ def affine_mul(a:Sym, b:Sym|int) -> Sym:
   if isinstance(b, Const):
     c = int(b.val)
     if c == 0: return Const(0)
-    if c == 1: return a
+    if c == 1: return _as_int(a)
     if isinstance(a, Bin) and a.op == "+":
       return affine_add(affine_mul(a.a, c), affine_mul(a.b, c))
     if isinstance(a, Bin) and a.op == "*" and isinstance(a.b, Const):
@@ -258,10 +272,10 @@ def _divmod(op:str, a:Sym, b:Sym) -> Sym:
   if isinstance(b, Const):
     d = int(b.val)
     if isinstance(a, Const): return Const(int(a.val)//d if op == "//" else int(a.val)%d)
-    if d == 1: return a if op == "//" else Const(0)
+    if d == 1: return _as_int(a) if op == "//" else Const(0)
     if d == -1 and op == "//": return -a
     if d > 0:
-      if 0 <= a.vmin and a.vmax < d: return Const(0) if op == "//" else a
+      if 0 <= a.vmin and a.vmax < d: return Const(0) if op == "//" else _as_int(a)
       # ((x // c) + k) // d -> (x + k*c) // (c*d)
       if op == "//":
         const = 0
@@ -294,40 +308,44 @@ def _cmp(op:str, a:Sym, b:Sym) -> Sym:
 def _bin(op:str, a:Sym, b:Sym) -> Sym:
   if op in ("<<",">>"):
     if not 0 <= b.vmin <= b.vmax < 32: raise ValueError("RV32 shifts require a count in 0..31")
-    if b == Const(0): return a
+    if b == Const(0): return _as_int(a)
   is_bool = op in ("<", "==", "!=") or (op in ("&", "|", "^") and a.is_bool and b.is_bool)
   if isinstance(a, Const) and isinstance(b, Const): return Const(_eval_bin(op, a.val, b.val, is_bool))
-  if op in ("&", "|", "min", "max") and a == b: return a
+  if op in ("&", "|", "min", "max") and a == b: return a if is_bool else _as_int(a)
   if op == "^" and a == b: return Const(False if is_bool else 0)
   if op == "&":
     if (isinstance(b, Const) and int(b.val) == 0) or (isinstance(a, Const) and int(a.val) == 0): return Const(False if is_bool else 0)
-    if isinstance(b, Const) and (int(b.val) == -1 or 0 <= a.vmin <= a.vmax <= b.val and b.val & (b.val + 1) == 0): return a
+    if isinstance(b, Const) and (int(b.val) == -1 or 0 <= a.vmin <= a.vmax <= b.val and b.val & (b.val + 1) == 0):
+      return a if is_bool else _as_int(a)
     if is_bool and isinstance(a, Const) and a.val: return b
   if op == "|":
     if is_bool and (isinstance(a, Const) and a.val or isinstance(b, Const) and b.val): return Const(True)
-    if (isinstance(b, Const) and int(b.val) == 0): return a
-    if (isinstance(a, Const) and int(a.val) == 0): return b
+    if (isinstance(b, Const) and int(b.val) == 0): return a if is_bool else _as_int(a)
+    if (isinstance(a, Const) and int(a.val) == 0): return b if is_bool else _as_int(b)
 
   if op == "min":
-    if a.vmax <= b.vmin: return a
-    if b.vmax <= a.vmin: return b
+    if a.vmax <= b.vmin: return _as_int(a)
+    if b.vmax <= a.vmin: return _as_int(b)
   if op == "max":
-    if a.vmin >= b.vmax: return a
-    if b.vmin >= a.vmax: return b
+    if a.vmin >= b.vmax: return _as_int(a)
+    if b.vmin >= a.vmax: return _as_int(b)
   lo, hi = _bin_bounds(op, a, b)
   if lo == hi: return Const(bool(lo) if is_bool else lo)
   return Bin(op, a, b, (lo, hi))
 
 def _where(c:Sym, t:Sym, f:Sym) -> Sym:
-  if isinstance(c, Const): return t if c.val else f
+  keep_bool = t.is_bool and f.is_bool
+  if isinstance(c, Const):
+    chosen = t if c.val else f
+    return chosen if keep_bool else _as_int(chosen)
   if isinstance(t, Where) and t.cond == c: t = t.t
   if isinstance(f, Where) and f.cond == c: f = f.f
-  if t == f: return t
-  if isinstance(t,Const) and isinstance(f,Const) and t.is_bool and f.is_bool: return c if t.val else ~c
+  if t == f: return t if keep_bool else _as_int(t)
+  if isinstance(t,Const) and isinstance(f,Const) and keep_bool: return c if t.val else ~c
   # (~c).where(t, f) -> c.where(f, t)
   if isinstance(c,Bin) and c.op == "==" and isinstance(c.b,Const) and c.b.val is False and c.a.is_bool: c,t,f = c.a,f,t
   lo, hi = min(t.vmin, f.vmin), max(t.vmax, f.vmax)
-  return Const(bool(lo) if (t.is_bool and f.is_bool) else lo) if lo == hi else Where(c, t, f, (lo, hi))
+  return Const(bool(lo) if keep_bool else lo) if lo == hi else Where(c, t, f, (lo, hi))
 
 def sided(cond:Sym) -> tuple[Sym, bool]:
   """Strip outer boolean negations, returning (base_cond, polarity)."""

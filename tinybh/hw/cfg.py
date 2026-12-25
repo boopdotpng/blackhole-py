@@ -335,6 +335,7 @@ class PackerCfg:
 
 SWIZZLE_32B = _c(220, 0, 1, "dest_access.swizzle_32b", 1, W.MATH | W.SFPU | W.PACK0)
 REMAP_ADDRS = _c(220, 1, 1, "dest_access.remap_addrs", 1, W.MATH | W.SFPU | W.PACK0)
+SCRATCH = tuple(_c(209 + i, 0, 32, f"global.scratch[{i}]", 0, 0) for i in range(3))
 
 PACK = PackerCfg(
   lf8_e4m3=_c(71, 23, 1, "pack.lf8_e4m3", 2, W.PACK0),
@@ -474,6 +475,9 @@ class ConfigState:
     if self.mop_cfg != other.mop_cfg: self.mop_cfg = None
     self.cregs = {k: v for k, v in self.cregs.items() if other.cregs.get(k) == v}
     self.dirty_readers |= other.dirty_readers
+
+  def invalidate_word(self, word:int):
+    self.cfg_known.pop(word, None)
 
 
 

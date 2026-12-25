@@ -2,7 +2,7 @@
 import unittest
 
 from examples.inspect_ir import choreography_dot, guarded, matmul, streams_dot
-from tinybh import Tile, bf16, f32, full, kernel, load, loop, mm, output
+from tinybh import Tile, bf16, f32, dram, dst, fpu, kernel, loop, noc, pack, unpack
 from tinybh.kernel import (BRISC, MATH, PACK, UNPACK, BankTransport, CounterTransport, Release, Scope, SemTransport,
                            ZeroDst, emit_program, iter_stmts, lower_kernel, render_kernel, render_streams)
 
@@ -74,7 +74,9 @@ class TestStreamsIR(unittest.TestCase):
       image = emit_program(lower_kernel(matmul.trace()))[0]
       v = viz._KERNELS[image.pid]
     stages = {s.name.split("_",1)[1]:s for s in v.stages}
-    self.assertIn("full(",v.ir)
+    self.assertIn("fill(",v.ir)
+    for text in ("Peak L1 scratch","Peak Dst","ring ×2","4 bf16 faces × 512 B","2 phases","releases A,B","inspect_ir.py:"):
+      self.assertIn(text,v.explanation)
     self.assertIn("zeroacc(",stages["lower_fills"].text)
     self.assertIn("rel=ab",stages["infer_releases"].diff(stages["seed_dst_validity"]))
     self.assertIn(", p2)",v.ir)
@@ -86,15 +88,15 @@ class TestStreamsIR(unittest.TestCase):
       dest = Path(tmp)/"test.html"
       viz.main(["--html",str(dest)])
       html = dest.read_text()
-      for part in ("Changes only","infer releases","FW_STREAM","TRISC1 math"): self.assertIn(part,html)
+      for part in ("Changes only","infer releases","FW_STREAM","TRISC1 math","Hardware","Peak Dst"): self.assertIn(part,html)
 
   def test_varying_nested_scope(self):
     @kernel(cores=1)
     def varying(x:Tile[bf16,1]):
-      a, d, y = load(x), full(Tile[f32,1], 0.), output(Tile[f32,1])
+      a, d, y = noc.read(x), dst.alloc(Tile[f32,1], 0.), dram.alloc(Tile[f32,1])
       for i in loop(3):
-        for _ in loop(i): d += mm(a, a)
-      y[...] = d
+        for _ in loop(i): fpu.mvmul(d, unpack.b(a), unpack.a(a))
+      noc.write(pack(d), to=y)
       return y
     prog = lower_kernel(varying.trace())
     self.assertEqual(emit_program(prog)[0], varying.compile())

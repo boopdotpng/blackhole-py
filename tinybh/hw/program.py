@@ -2,6 +2,7 @@
 from __future__ import annotations
 import struct
 from dataclasses import dataclass
+from tinybh.arch import GRID_COLS, GRID_ROWS
 from tinybh.helpers import round_up
 
 KERNEL_CTRL, CTRL_MAX = 0x5000, 0xC00
@@ -13,14 +14,13 @@ PROG_HDR_BYTES = 64
 PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
 LINK_BASE = 0x1000000  # PIC link base (calls < 0x800 are absolute firmware entry points)
 
-GRID_ROWS = 10
 def worker_x(x:int) -> int: return x + (1 if x < 7 else 3)
 def worker_y(y:int) -> int: return y + 2
 
 @dataclass(frozen=True)
 class Grid:
   """Harvested Blackhole grid: columns of GRID_ROWS Tensix tiles and DRAM banks (last 2 tiles run CP & DMA)."""
-  cols: int = 14
+  cols: int = GRID_COLS
   banks: int = 8
   @property
   def workers(self) -> int: return self.cols * GRID_ROWS - 2
@@ -60,5 +60,10 @@ class Image:
       off = addr - LINK_BASE
       out += bytes(off - len(out))
       out += data
-    if len(out) > PROG_MAX_BYTES: raise L1Overflow(f"TT program {len(out)} bytes exceeds 32 KiB slot ({PROG_MAX_BYTES} B)")
+    if len(out) > PROG_MAX_BYTES:
+      sizes = {addr:len(data) for addr,data in self.segments}
+      code = dict(zip(("BRISC","NCRISC","TRISC0","TRISC1","TRISC2"),(sizes[addr] for addr in entries)))
+      breakdown = ", ".join(f"{name} {n} B" for name,n in code.items())
+      raise L1Overflow(f"TT program {len(out)} bytes exceeds 32 KiB slot ({PROG_MAX_BYTES} B). "
+                       f"{breakdown}, header/data/alignment {len(out)-sum(code.values())} B")
     return bytes(out)

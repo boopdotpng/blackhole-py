@@ -1,10 +1,11 @@
 """Lower DMA descriptors and emit BRISC / NCRISC programs."""
 from __future__ import annotations
+from collections import Counter as _Counter
 from dataclasses import dataclass
 import struct
 from typing import TYPE_CHECKING, cast
 from tinybh.hw import cfg
-from tinybh.kernel.asm import RInst, RV32Builder, S0, ZERO, _s32
+from tinybh.kernel.asm import RInst, RV32Builder, S0, VReg, ZERO, _BR_TBL, _s32
 from tinybh.helpers import prod
 from tinybh.kernel.ir import Atomic, Barrier, BRISC, Copy, Gather, Group, LINK, NCRISC, RISC_NAMES, Scope, Send, scalar_views
 from tinybh.kernel.sync import Counter
@@ -87,8 +88,10 @@ class Share:
   reused: bool
   ready: int|None
   rendezvous: bool
+  ready_scope: tuple[Scope, ...] = ()
 
   flag = property(lambda self: self.publish or self.credits + 4)
+  ready_repeats = property(lambda self: prod(l.trips for l in self.ready_scope) > 1)
 
 @dataclass(frozen=True, slots=True)
 class Stream:
@@ -177,6 +180,10 @@ def analyze_stream(plan:StreamProgram, s:Copy, nest:tuple[Scope, ...], wait:Coun
   else:
     return None, "partial/outer-scoped L1 buffer"
 
+  if share and nest and share.ready is not None and share.ready_repeats:
+    outer_vars = {l.var for l in outer_path if l.is_loop}
+    if len(share.ready_scope) > len(outer_path) or (s.route.lead.vars() & outer_vars):
+      return None, "reused multicast destination"
   return Stream(s, dram, pb, rem, phase, tuple(merged), total, first, l1_addr, depth_sym, slot_step,
                 rows_out, row_bytes, pitch, l1_stride, wait, post, outer_path, share), None
 
@@ -267,14 +274,17 @@ def _emit_stream_multi(plan:StreamProgram, b:RV32Builder, specs:tuple[Stream,...
       fill_dma(g.rect, out_addr=out_addr)
       continue
     if share.ready is not None:
-      # The local alias edge protects this core. Before slot zero, prove
-      # all other cores have also retired their previous consumers.
+      # The local alias edge protects this core. Before slot zero (or each outer
+      # visit when the alias repeats inside an enclosing loop), prove all other
+      # cores have also retired their previous consumers.
       def ready():
         line = b.li(share.ready)
         b.call(cfg.FW_WAIT, ZERO, ZERO)
         b.gate(g.me.ne(g.lead), lambda: b.call(cfg.FW_INC, line, b.eval_sym(g.coord + (g.noc << 24))))
-        b.gate(g.me.eq(g.lead), lambda: b.call(cfg.FW_WAIT, line, b.eval_sym(g.n-1)))
-      b.gate(first.eq(0) & (total > 0), ready)
+        target = (plan.epoch(outer_path, t) + 1) * (g.n - 1) if share.ready_repeats else (g.n - 1)
+        b.gate(g.me.eq(g.lead), lambda: b.call(cfg.FW_WAIT, line, b.eval_sym(target)))
+      if share.ready_repeats: ready()
+      else: b.gate(first.eq(0) & (total > 0), ready)
     def fill_lead(): fill_dma(g.rect, share.credits, g.n-1 if wait else Const(0), out_addr=out_addr)
     def fill_peer():
       for idx, val in ((5, pb.depth), (6, sp.peer_steps), (7, wait.addr if wait else 0), (9, first),
@@ -382,9 +392,41 @@ def emit_noc(plan:StreamProgram, t:int, b:RV32Builder):
   if not isinstance(plan.cores_sym, Const):
     b.gate(Var("core_id", 0, max(0, plan.cores - 1), "special") < plan.cores_sym, run_all)
   else: run_all()
-  # Firmware clears the control region and only reads descriptors. Omit zero
-  # stores only for words that stay zero across ALL launches of this descriptor.
+  # Firmware clears the control region and only reads descriptors. Elide stores
+  # that rewrite the same value already known in that descriptor slot.
   if t in plan.stream_args:
     def descriptor(i): return i.op == "sw" and i.rs1 == ZERO and plan.stream_args[t] <= i.imm < plan.exchange_ctrl
-    dirty = {i.imm for i in b.insts if descriptor(i) and i.rs2 != ZERO}
-    b.insts[:] = [i for i in b.insts if not descriptor(i) or i.imm in dirty]
+    defs = _Counter(i.rd for i in b.insts if isinstance(i.rd, VReg))
+    def_inst = {i.rd: i for i in b.insts if isinstance(i.rd, VReg) and defs[i.rd] == 1}
+    def canon(r):
+      if r == ZERO: return ("const", 0)
+      if r == S0: return ("s0", 0)
+      if isinstance(r, VReg) and (di := def_inst.get(r)) is not None:
+        if di.op == "li": return ("const", di.imm)
+        if di.op == "addi" and di.rs1 == S0: return ("s0", di.imm)
+        return ("vreg", r)
+      return None
+    all_vals: dict[int, set] = {}
+    for i in b.insts:
+      if descriptor(i):
+        v = canon(i.rs2)
+        all_vals.setdefault(i.imm, set()).add(v if v is not None else object())
+    known = {a: ("const", 0) for a in all_vals}
+    entry_known: dict[int, object] | None = None
+    kept: list[RInst] = []
+    for i in b.insts:
+      if i.op in ("label", "j") or i.op in _BR_TBL:
+        if entry_known is None: entry_known = dict(known)
+        if i.op == "label": known = {a: v for a, v in entry_known.items() if all_vals[a] <= {v}}
+        kept.append(i)
+      elif descriptor(i):
+        v = canon(i.rs2)
+        if v is not None and known.get(i.imm) == v: continue
+        if v is not None: known[i.imm] = v
+        else: known.pop(i.imm, None)
+        kept.append(i)
+      else:
+        kept.append(i)
+    used = {r for i in kept for r in i.uses() if isinstance(r, VReg)}
+    b.insts[:] = [i for i in kept if not (isinstance(i.rd, VReg) and i.rd not in used and
+                                          (i.op == "li" or (i.op == "addi" and i.rs1 == S0)))]

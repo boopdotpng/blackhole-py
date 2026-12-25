@@ -11,7 +11,7 @@ from pathlib import Path
 from subprocess import run
 from textwrap import shorten
 
-from tinybh import Tile, bf16, core, f32, full, kernel, load, loop, mm, on, output
+from tinybh import Tile, bf16, core, f32, dram, dst, fpu, kernel, loop, noc, on, pack, unpack
 from tinybh.kernel import (BankTransport, CounterTransport, Kernel, Scope, SemTransport, StreamProgram, lower_kernel,
                            render_kernel, render_streams)
 from tinybh.kernel.ir import _fmt_stmt, effect
@@ -113,20 +113,20 @@ def inspect_kernel(ir:Kernel, directory:Path):
 
 @kernel(cores=1)
 def matmul(x: Tile[bf16, 8, 4], w: Tile[bf16, 8, 4]):
-  acc = full(Tile[f32, 4, 4], 0.)
+  acc = dst.alloc(Tile[f32, 4, 4], 0.)
   for k in loop(8):
-    left = load(x[k], stages=2)
-    right = load(w[k], stages=2)
-    acc += mm(left, right, phases=2)
-  y = output(Tile[bf16, 4, 4])
-  y[...] = acc
+    left = noc.read(x[k], stages=2)
+    right = noc.read(w[k], stages=2)
+    fpu.mvmul(acc, unpack.b(left), unpack.a(right), fidelity=2)
+  y = dram.alloc(Tile[bf16, 4, 4])
+  noc.write(pack(acc, dtype=bf16), to=y)
   return y
 
 @kernel(cores=2)
 def guarded(x: Tile[bf16, 4, 1]):
-  y = output(Tile[bf16, 4, 1])
+  y = dram.alloc(Tile[bf16, 4, 1])
   for i in loop(4):
-    with on(core.id == 0): y[i] = load(x[i])
+    with on(core.id == 0): noc.write(noc.read(x[i]), to=y[i])
   return y
 
 if __name__ == "__main__":

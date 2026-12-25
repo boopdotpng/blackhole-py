@@ -36,9 +36,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tinybh import (Broadcast, CommandGraph, CompiledGraph, Gather, Row, SRAM, Send, Spec, Tensor, Tile, bf16, coord,
-                    copy, core, dtypes, exp2_fast, f32, full, kernel, load, loop, maximum, minimum, mm, on, pack, rect,
-                    reg, rsqrt, sigmoid, silu, sram, tanh, where)
+from tinybh import (Broadcast, CommandGraph, CompiledGraph, L1, Mut, Row, Spec, Tensor, Tile, bf16, blocks, cols, coord,
+                    core, dst, exp2_fast, f32, fpu, kernel, l1, loop, maximum, minimum, noc, on, pack, rect,
+                    rsqrt, sfpu, sigmoid, silu, tanh, unpack, where)
 from tinybh.hw.program import DATA_BASE, L1_END
 
 def to_bf16(a:np.ndarray) -> np.ndarray:
@@ -294,26 +294,23 @@ def schedule(iteration):
 
 FACE = Tile[f32, 1]
 Planes = Tile[bf16, NR, "H", "W"]
-Board = SRAM[Tile[bf16, "H", "W"]]
-State = SRAM[Tile[bf16, 4, "H", "W"]]
-Context = SRAM[Tile[bf16, 1]]
-Gates = SRAM[Tile[bf16, "H", "W", 2]]
+Board = L1[Tile[bf16, "H", "W"]]
+State = L1[Tile[bf16, 4, "H", "W"]]
+Context = L1[Tile[bf16, 1]]
+Gates = L1[Tile[bf16, "H", "W", 2]]
 BoardMask = Tile[bf16, NR, 1]
 
-def row_group(): return rect(0, core.y, NC_X, 1, core.y, core.y)
-
-def rotate():
-  return Send(coord((core.x + NC_X - 2) % NC_X, core.y), coord((core.x + 2) % NC_X, core.y))
+def row_group(): return rect(0, core.y, NC_X, 1, root=coord(core.y, core.y))
 
 def chunks(width):
   for x in range(0, width, 4): yield x, min(x + 4, width)
 
 def padded(H, W, count=1):
-  buf = sram(Tile[bf16, count, H + 2, W])
-  z = full(Tile[bf16, W], 0.)
+  buf = l1.alloc(Tile[bf16, count, H + 2, W])
+  z = dst.alloc(Tile[bf16, W], 0.)
   for i in range(count):
-    buf[i,0] = z
-    buf[i,H+1] = z
+    pack(z, to=buf[i,0])
+    pack(z, to=buf[i,H+1])
   return buf[0] if count == 1 else buf
 
 def convolve(planes, H, W, phases):
@@ -321,121 +318,118 @@ def convolve(planes, H, W, phases):
   channels = planes[0][1].tiles[2]
   for y in loop(H):
     for lo, hi in chunks(W):
-      acc = full(Tile[f32, hi-lo, channels], 0.)
+      acc = dst.alloc(Tile[f32, hi-lo, channels], 0.)
       for ky in loop(3):
         for src, weights in planes:
           for offset in (-1, 0, 1):
             left, right = max(lo, -offset), min(hi, W-offset)
             if left < right:
               x = src[y+ky, left+offset:right+offset]
-              acc[left-lo:right-lo] += mm(x, weights[ky, offset+1], phases=phases)
+              fpu.mvmul(acc[left-lo:right-lo], unpack.b(x), unpack.a(weights[ky, offset+1]), fidelity=phases)
       yield y, slice(lo, hi), acc
 
 @kernel(cores=NC)
-def load_weights_l1(*weights:Spec):
+def load_weights_l1(w1:Spec, b1:Spec, w2:Spec, b2:Spec, wi:Spec, bi:Spec, wg:Spec, bg:Spec, gamma:Spec, beta:Spec,
+                    wh:Spec, bh:Spec, wp:Spec, bp:Spec, *local:Mut[Spec]):
   """Column-multicast the sharded weights and replicate the shared head parameters."""
-  col = rect(core.x, 0, 1, NR, core.x, (core.x + 1) % NR, 1)
-  half = len(weights) // 2
-  for src, dst in zip(weights[:half], weights[half:]):
-    copy(src if src.shape == dst.shape else src[core.x], dst, route=col)
+  col = rect(core.x, 0, 1, NR, root=coord(core.x, (core.x + 1) % NR), noc=1)
+  for src, target in zip((w1,b1,w2,b2,wi,bi,wg,bg,gamma,beta,wh,bh,wp,bp), local, strict=True):
+    noc.read(src if src.shape == target.shape else src[core.x], to=target, multicast=col)
 
 @kernel(cores=NC)
-def reset_state(state:State, keep_d:BoardMask):
-  keep = reg(load(keep_d[core.y], route=row_group()), dtype=f32)
-  st = state.reshape(Tile[bf16, -1, 4])
-  for i in loop(st.tiles[0]): st[i] = st[i] * keep
+def reset_state(state:Mut[State], keep_d:BoardMask):
+  keep = unpack.dst(noc.read(keep_d[core.y], multicast=row_group()))
+  st = state.flatten().chunk(4)
+  for i in loop(st.tiles[0]): pack(unpack.dst(st[i]) * keep, to=st[i])
 
 @kernel(cores=NC)
-def encode_l1(planes_d:Planes, w1:SRAM[Tile[bf16,3,3,1]], b1:SRAM[Row[f32,1]],
-              w2:SRAM[Tile[bf16,3,3,6]], b2:SRAM[Row[f32,1]], board:Board, scratch:Gates, *, phases):
+def encode_l1(planes_d:Planes, w1:L1[Tile[bf16,3,3,1]], b1:L1[Row[f32,1]],
+              w2:L1[Tile[bf16,3,3,6]], b2:L1[Row[f32,1]], board:Mut[Board], scratch:Mut[Gates], *, phases):
   """Two D4 convolutions on odd columns. Pass the hidden planes around a six-core ring."""
   H, W = board.tiles
   pl = padded(H, W)
-  copy(planes_d[core.y], pl[1:H+1], route=row_group())
+  noc.read(planes_d[core.y], to=pl[1:H+1], multicast=row_group())
   with on((core.x & 1) == 1):
     planes = padded(H, W, 2)
-    acc = scratch.reshape(Tile[bf16, 2, H, W])[0]
-    first = reg(b1, bcast=Broadcast.ROW)
-    for y, cols, d in convolve(((pl, w1),), H, W, phases):
-      planes[0, y+1, cols] = silu(d + first)
+    acc = scratch.axes(-1,H,W)[0]
+    first = unpack.dst(b1, bcast=Broadcast.ROW)
+    for y, span, d in convolve(((pl, w1),), H, W, phases):
+      pack(silu(d + first), to=planes[0, y+1, span])
     for step in loop(6):
       cur, nxt = planes[step % 2], planes[(step+1) % 2]
       k = (core.x // 2 + step) % 6
-      for y, cols, d in convolve(((cur, w2[:, :, k:k+1]),), H, W, phases):
-        pack(d, acc[y, cols], add=step > 0)
-      copy(cur[1:H+1], nxt[1:H+1], route=rotate())
-    second = reg(b2, bcast=Broadcast.ROW)
+      for y, span, d in convolve(((cur, w2[:, :, k:k+1]),), H, W, phases):
+        pack(d, to=acc[y, span], add=step > 0)
+      noc.send(cur[1:H+1], to=nxt[1:H+1], peer=core.offset(dx=-2, wrap=True))
+    second = unpack.dst(b2, bcast=Broadcast.ROW)
     for r in loop(H):
       for lo, hi in chunks(W):
-        board[r, lo:hi] = silu(acc[r, lo:hi] + second)
+        pack(silu(unpack.dst(acc[r, lo:hi]) + second), to=board[r, lo:hi])
 
 def pool(state, H, W, planes=None):
   """Spatial max and mean, and optionally the features at the player's cell."""
-  top = reg(state[0, :1], dtype=f32)
-  total = full(FACE, 0.)
-  if planes is not None: player = full(FACE, 0.)
+  top = dst.alloc(FACE, unpack.dst(state[0, :1]))
+  total = dst.alloc(FACE, 0.)
+  if planes is not None: player = dst.alloc(FACE, 0.)
   for r in loop(H):
     for c in loop(W):
-      t = reg(state[r, c:c+1], dtype=f32)
+      t = unpack.dst(state[r, c:c+1])
       if planes is not None:
-        mask = reg(reg(planes[r, c:c+1], dtype=f32), bcast=Broadcast.COLUMN)
+        mask = unpack.dst(planes[r, c:c+1], bcast=Broadcast.COLUMN)
         player += t * mask
-      top[...] = maximum(top, t)
+      top.set(maximum(top, t))
       total += t
-  mean = reg(total / (H * W))
+  mean = total / (H * W)
   return (top, mean) if planes is None else (player, top, mean)
 
 @kernel(cores=NC)
-def convlstm_inject_l1(w_inj:SRAM[Tile[bf16,4,12]], b_inj:SRAM[Row[f32,4]], state:State, ctx:Context, j:int, *, phases):
+def convlstm_inject_l1(w_inj:L1[Tile[bf16,4,12]], b_inj:L1[Row[f32,4]], state:State, ctx:Mut[Context], j:int, *, phases):
   _, H, W = state.tiles
   j = j % 4
   with on((core.x & 1) == 1):
-    a, b = sram(Tile[bf16, 2]), sram(Tile[bf16, 2])
-    features = sram(Tile[bf16, 12])
+    a, b = l1.alloc(Tile[bf16, 2]), l1.alloc(Tile[bf16, 2])
+    features = l1.alloc(Tile[bf16, 12])
     top, mean = pool(state[j], H, W)
-    a[:1] = top
-    a[1:] = mean
+    pack(top, to=a[:1])
+    pack(mean, to=a[1:])
     for half in loop(3):
       for p, (cur, nxt) in enumerate(((a, b), (b, a))):
         k = (core.x // 2 + half * 2 + p) % 6
-        features[k] = cur[0]
-        features[6+k] = cur[1]
-        copy(cur, nxt, route=rotate())
-    acc = full(FACE, 0.)
-    for i in loop(12): acc += mm(features[i], w_inj[j, i], phases=phases)
-    ctx[...] = acc + b_inj[j]
+        pack(unpack.dst(cur[0]), to=features[k])
+        pack(unpack.dst(cur[1]), to=features[6+k])
+        noc.send(cur, to=nxt, peer=core.offset(dx=-2, wrap=True))
+    acc = dst.alloc(FACE, 0.)
+    for i in loop(12): fpu.mvmul(acc, unpack.b(features[i]), unpack.a(w_inj[j, i]), fidelity=phases)
+    pack(acc + unpack.dst(b_inj[j], bcast=Broadcast.ROW), to=ctx)
 
 @kernel(cores=NC)
-def convlstm_gates_l1(w:SRAM[Tile[bf16,4,3,3,18,2]], board:Board, state:State, ctx:Context, acc:Gates, j:int, *, phases):
+def convlstm_gates_l1(w:L1[Tile[bf16,4,3,3,18,2]], board:Board, state:State, ctx:Context, acc:Mut[Gates], j:int, *, phases):
   """Convolve board, lower layer and recurrent state in pairs of channel tiles."""
   j = j % 4
   H, W = board.tiles
   a, b = padded(H, W), padded(H, W)
   odd = (core.x & 1) == 1
-  left = Send(where(odd, coord(core.x-1, core.y), 0), where(~odd, coord(core.x+1, core.y), 0))
   for g in loop(3):
     with on(odd):
       for i, src in enumerate((board, state[(j+3)%4], state[j])):
         for _ in loop(g == i):
-          if i == 2: v = reg(ctx, dtype=f32)
+          if i == 2: v = unpack.dst(ctx)
           for y in loop(H):
             for lo, hi in chunks(W):
-              x = src[y, lo:hi]
-              a[y+1, lo:hi] = x + v if i == 2 else x
-    copy(a[1:H+1], a[1:H+1], route=left)
+              x = unpack.dst(src[y, lo:hi])
+              pack(x + v if i == 2 else x, to=a[y+1, lo:hi])
+    noc.send(a[1:H+1], to=a[1:H+1], peer=core.offset(dx=-1), where=odd)
     for half in loop(3):
-      copy(a[1:H+1], b[1:H+1], route=rotate())
+      noc.send(a[1:H+1], to=b[1:H+1], peer=core.offset(dx=-2, wrap=True))
       def weights(p): return w[j, :, :, g * 6 + (core.x // 2 + half * 2 + p) % 6]
-      for y, cols, d in convolve(((a, weights(0)), (b, weights(1))), H, W, phases):
-        pack(d, acc[y, cols], add=(g > 0) | (half > 0))
-      copy(b[1:H+1], a[1:H+1], route=rotate())
-
-def board_slices(hw):
-  for i in loop(hw // 4): yield slice(i * 4, i * 4 + 4)
-  if hw % 4: yield slice(hw - hw % 4, hw)
+      for y, span, d in convolve(((a, weights(0)), (b, weights(1))), H, W, phases):
+        pack(d, to=acc[y, span], add=(g > 0) | (half > 0))
+      noc.send(b[1:H+1], to=a[1:H+1], peer=core.offset(dx=-2, wrap=True))
 
 @kernel(cores=NC)
-def convlstm_lstm_l1(biases:SRAM[Row[f32,4,2]], acc:Gates, state:State, mask_d:BoardMask, j:int, *, masked, fast_sfpu):
+def convlstm_lstm_l1(biases: L1[Row[f32, 4, 2]], acc: L1[Tile[bf16, "H", "W", 2]],
+                     state: Mut[L1[Tile[bf16, 4, "H", "W"]]], mask_d: Tile[bf16, NR, 1],
+                     j: int, *, masked, fast_sfpu):
   """Even columns update c from the four gates. Odd columns receive and update h."""
   def gate(x):
     if not fast_sfpu: return sigmoid(x)
@@ -443,76 +437,81 @@ def convlstm_lstm_l1(biases:SRAM[Row[f32,4,2]], acc:Gates, state:State, mask_d:B
     return 1 / (1. + exp2_fast(minimum(maximum(-math.log2(math.e) * x, -32.), 32.)))
   def update(x, old):
     if not masked: return x
-    mask = reg(updates, dtype=f32)
+    mask = unpack.dst(updates)
     return mask * x + (1. - mask) * old
 
   j, hw = j % 4, math.prod(state.tiles[1:])
-  acc, st = acc.reshape(Tile[bf16, hw, 2]), state.reshape(Tile[bf16, 4, hw])[j]
-  if masked: updates = load(mask_d[core.y], route=row_group())
+  acc_flat, st = acc.flatten(0, 1), state[j].flatten(0, 1)
+  if masked: updates = noc.read(mask_d[core.y], multicast=row_group())
   even = (core.x & 1) == 0
-  left = where(~even, coord(core.x-1, core.y), 0)
-  right = where(even, coord(core.x+1, core.y), 0)
-  si, sf, so, tg, h_send, h_recv = (sram(Tile[bf16, hw]) for _ in range(6))
-  b0, b1 = (reg(biases[j,i], bcast=Broadcast.ROW) for i in range(2))
+  si, sf, so, tg, h_send, h_recv = (l1.alloc(Tile[bf16, hw]) for _ in range(6))
+  b0 = unpack.dst(biases[j, 0], bcast=Broadcast.ROW)
+  b1 = unpack.dst(biases[j, 1], bcast=Broadcast.ROW)
+
   for p in loop(hw):
-    u = reg(gate(acc[p, 0] + b0))
-    v = reg(gate((acc[p, 1] + b1) * where(even, 1., 2.)))
-    si[p] = u
-    sf[p] = where(even, v, v * 2. - 1.)
-  copy(si, so, route=Send(left, right))
-  copy(sf, tg, route=Send(left, right))
+    u = gate(unpack.dst(acc_flat[p, 0]) + b0)
+    v = gate((unpack.dst(acc_flat[p, 1]) + b1) * where(even, 1., 2.))
+    pack(u, to=si[p])
+    pack(where(even, v, v * 2. - 1.), to=sf[p])
+
+  noc.send(si, to=so, peer=core.offset(dx=-1), where=~even)
+  noc.send(sf, to=tg, peer=core.offset(dx=-1), where=~even)
+
   with on(even):
-    for sl in board_slices(hw):
-      i, f, o, g, old = (reg(x[sl], dtype=f32) for x in (si, sf, so, tg, st))
-      c = reg(f * old + i * g)
-      h = reg(o * (2. * gate(2. * c) - 1. if fast_sfpu else tanh(c)))
-      st[sl] = update(c, old)
-      h_send[sl] = h
-  copy(h_send, h_recv, route=Send(right, left))
+    for span in blocks(hw, 4):
+      i, f, o, g, old = (unpack.dst(buf[span]) for buf in (si, sf, so, tg, st))
+      c = f * old + i * g
+      h = o * (2. * gate(2. * c) - 1. if fast_sfpu else tanh(c))
+      pack(update(c, old), to=st[span])
+      pack(h, to=h_send[span])
+
+  noc.send(h_send, to=h_recv, peer=core.offset(dx=1), where=even)
+
   with on(~even):
-    for sl in board_slices(hw):
-      h = reg(h_recv[sl], dtype=f32)
-      st[sl] = update(h, st[sl])
+    for span in blocks(hw, 4):
+      h = unpack.dst(h_recv[span])
+      pack(update(h, unpack.dst(st[span])), to=st[span])
 
 @kernel(cores=NC)
-def head_l1(planes_d:Planes, gamma:SRAM[Row[f32,18]], beta:SRAM[Row[f32,18]], w_head:SRAM[Tile[bf16,18,2]],
-            b_head:SRAM[Row[f32,2]], w_pv:SRAM[Tile[bf16,16]], b_pv:SRAM[Row[f32,1]], state:State,
-            out:Tile[f32,NR,1], *, phases):
+def head_l1(planes_d:Planes, gamma:L1[Row[f32,18]], beta:L1[Row[f32,18]], w_head:L1[Tile[bf16,18,2]],
+            b_head:L1[Row[f32,2]], w_pv:L1[Tile[bf16,16]], b_pv:L1[Row[f32,1]], state:State,
+            out:Mut[Tile[f32,NR,1]], *, phases):
   """Concatenate player, max and mean features, normalize, then project policy and value."""
   _, H, W = state.tiles
-  planes = load(planes_d[core.y], route=row_group())
+  planes = noc.read(planes_d[core.y], multicast=row_group())
   leader, odd = coord(0, core.y), (core.x & 1) == 1
-  features = sram(Tile[f32, 3, 6])
+  features = l1.alloc(Tile[f32, 3, 6])
+  pooled = [l1.alloc(FACE) for _ in range(3)]
   with on(odd):
-    player, top, mean = (pack(v) for v in pool(state[3], H, W, planes))
-  for i, src in enumerate((player, top, mean)):
-    copy(src, features[i, core.x // 2], route=Gather(leader), where=odd)
-  copy(features, features, route=rect(0, core.y, NC_X, 1, 0, core.y, 1))
-  x = features.reshape(Tile[f32, 18])
-  total = full(FACE, 0.)
-  for i in loop(18): total += x[i]
-  mean = reg(total.sum(-1) / 288)
-  var = full(FACE, 0.)
+    for v, buf in zip(pool(state[3], H, W, planes), pooled): pack(v, to=buf)
+  for i, src in enumerate(pooled):
+    noc.gather(src, to=features[i, core.x // 2], root=leader, where=odd)
+  noc.broadcast(features, group=rect(0, core.y, NC_X, 1, root=leader, noc=1))
+  x = features.flatten()
+  total = dst.alloc(FACE)
+  for i in loop(18): total += unpack.dst(x[i])
+  mean = sfpu.sum(total, over=cols) / 288
+  var = dst.alloc(FACE)
   for i in loop(18):
-    delta = reg(x[i] - mean)
+    delta = unpack.dst(x[i]) - mean
     var += delta * delta
-  inv = reg(rsqrt(var.sum(-1) / 288 + 1e-5))
-  normed = sram(Tile[bf16, 18])
+  inv = rsqrt(sfpu.sum(var, over=cols) / 288 + 1e-5)
+  normed = l1.alloc(Tile[bf16, 18])
   for i in loop(18):
-    xhat = (x[i] - mean) * inv
-    normed[i] = xhat * gamma[i] + beta[i]
+    xhat = (unpack.dst(x[i]) - mean) * inv
+    pack(xhat * unpack.dst(gamma[i]) + unpack.dst(beta[i]), to=normed[i])
 
-  z = sram(Tile[bf16, 2])
+  z = l1.alloc(Tile[bf16, 2])
   with on(core.x < 8):
-    acc = full(Tile[f32, 2], 0.)
-    for i in loop(18): acc += mm(normed[i], w_head[i], phases=phases)
-    for i in range(2): z[i] = silu(acc[i] + b_head[i])
-  hidden = sram(Tile[bf16, 8, 2])
-  copy(z, hidden[core.x], route=Gather(leader), where=core.x < 8)
+    acc = dst.alloc(Tile[f32, 2])
+    for i in loop(18): fpu.mvmul(acc, unpack.b(normed[i]), unpack.a(w_head[i]), fidelity=phases)
+    for i in range(2): pack(silu(acc[i] + unpack.dst(b_head[i])), to=z[i])
+  hidden = l1.alloc(Tile[bf16, 8, 2])
+  noc.gather(z, to=hidden[core.x], root=leader, where=core.x < 8)
   with on(core.x == 0):
-    acc = full(FACE, 0.)
-    for i in loop(16): acc += mm(hidden.reshape(Tile[bf16, 16])[i], w_pv[i], phases=phases)
-    out[core.y] = acc + b_pv
+    acc = dst.alloc(FACE)
+    for i in loop(16): fpu.mvmul(acc, unpack.b(hidden.flatten()[i]), unpack.a(w_pv[i]), fidelity=phases)
+    noc.write(pack(acc + unpack.dst(b_pv)), to=out[core.y])
 
 
 def tt_buf(a:np.ndarray, dtype=None) -> Tensor:
@@ -632,10 +631,10 @@ def shard_weights_from_pytorch(pt_model:D4DRC) -> dict[str, np.ndarray]:
 
 
 @kernel(cores=NC)
-def clear_state(state:State):
-  z = full(Tile[bf16, 4], 0.)
-  out = state.reshape(Tile[bf16, -1, 4])
-  for i in loop(out.tiles[0]): out[i] = z
+def clear_state(state:Mut[State]):
+  z = dst.alloc(Tile[bf16, 4])
+  out = state.flatten().chunk(4)
+  for i in loop(out.tiles[0]): pack(z, to=out[i])
 
 class D4DRCBlackhole:
   """100% L1-SRAM-resident D4DRC on Blackhole (120 cores, 160 boards in parallel)."""

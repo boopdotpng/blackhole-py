@@ -52,6 +52,7 @@ class VizKernel:
   stats: dict|None = None
   stages: tuple[VizStage, ...] = ()
   svg: str = ""
+  explanation: str = ""
 
 @dataclass(frozen=True)
 class VizEvent:
@@ -240,11 +241,11 @@ def render_swimlane_svg(prog) -> str:
 def record_kernel(prog, e, asms):
   from tinybh.hw import cfg, tensix as tt
   from tinybh.kernel.asm import SP, T1, T2
+  from tinybh.kernel.explain import render_explanation, stats as hardware_stats
   from tinybh.kernel.ir import RISC_NAMES, render_kernel
   from tinybh.kernel.place import _scope_tag
   from tinybh.kernel.streams import render_streams
   from tinybh.kernel.sync import CounterTransport, SemTransport
-  from tinybh.spec.lift import audit_kernel
   _ensure_hook()
   bufs = tuple(VizBuf(b.tag, b.origin, "L1" if p.l1 else "Dst", b.dtype.name, b.shape, p.depth, p.at,
                       p.size, p.core_mask, _scope_tag(p), b.layout.name if p.l1 else "", b.value_range)
@@ -262,19 +263,16 @@ def record_kernel(prog, e, asms):
             for t,code in asms.items()}
   sems = len({ch.transport.slot for ch in e.channels if isinstance(ch.transport, SemTransport)})
   ctrs = len({ch.transport.addr for ch in e.channels if isinstance(ch.transport, CounterTransport)})
-  stats = dict(sems=sems, counters=ctrs, demoted=e.demoted, spills=spills,
+  stats = dict(**hardware_stats(e), sems=sems, counters=ctrs, demoted=e.demoted, spills=spills,
                MOP=ops[tt.TensixOp.MOP], REPLAY=ops[tt.TensixOp.REPLAY], FW_STREAM=sum(i.op == "call" and i.imm == cfg.FW_STREAM for i in ins))
   snapshots = e.stages or {"choreography":e.kernel.body}
   stages = [VizStage(name,render_kernel(e.kernel,body)) for name,body in snapshots.items()]
   stages.append(VizStage("lowered",render_kernel(e.kernel,e.lowered.body,e.resolved)))
   stages.append(VizStage("streams",render_streams(e)))
-  prec = audit_kernel(e.kernel, nodes=e.lowered.body, resolved=e.resolved)
-  prec_lines = [f"error budget: {prec.err_units} / 2^24 (~{prec.rel_bound:.2e})"] + [f"  WARN [{w.kind}] {w.op}: {w.detail}" for w in prec.warnings]
-  stages.append(VizStage("precision","\n".join(prec_lines)))
   stages = tuple(VizStage(f"{i}_{st.name}",st.text) for i,st in enumerate(stages,1))
   traced_ir = stages[0].text
   _KERNELS[prog.pid] = VizKernel(prog.pid, e.name, e.cores, e.l1_end, prog.ctrl, prog.image, traced_ir,
-                                 bufs, tuple(e.warnings), active, tuple(limits), stats, stages, render_swimlane_svg(e))
+                                 bufs, tuple(e.warnings), active, tuple(limits), stats, stages, render_swimlane_svg(e), render_explanation(e))
 
 def record_event(device:str, kind:str, name:str, pid:int, cores:int, elapsed_us:float,
                  pmc_names:tuple[str, ...]=(), pmc_rows:bytes=b""):
@@ -413,14 +411,16 @@ def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_wor
       tag = f"{b.name} ({b.origin})" if b.origin else b.name
       extra = f" value_range={b.value_range}" if b.value_range else ""
       out.append(f"  {pos:21} {tag:20} {b.dtype}{b.shape} {b.layout}{extra} d={b.depth} [{fmt_core_mask(b.core_mask,v.cores)}, {b.scope}]")
-  if v and show_ir: out.extend(("\n[Choreography]",v.ir))
+  if v and show_ir:
+    if v.explanation: out.extend(("\n[Hardware]",v.explanation))
+    out.extend(("\n[Choreography]",v.ir))
   if v and show_streams and v.stages:
     st = next((s for s in v.stages if s.name.endswith("streams")), None)
     if st: out.extend(("\n[Streams & Channels]", st.text))
   if v and show_stages and v.stages:
     for i, st in enumerate(v.stages):
       out.append(f"\n[Stage {st.name}]")
-      if diff_stage and i and not st.name.endswith(("streams","precision")):
+      if diff_stage and i and not st.name.endswith("streams"):
         out.append(st.diff(v.stages[i-1]))
       else: out.append(st.text)
   if v and asm_filter is not None:
@@ -457,9 +457,9 @@ def render_html(rows):
   kernels = []
   for row in rows:
     if not (v := row["vk"]): continue
-    stages = [s for s in v.stages if not s.name.endswith(("streams","precision"))]
-    views = {"Schedule":v.svg, "Streams":next((s.text for s in v.stages if s.name.endswith("streams")),""),
-             "Placement":render_detail(row,show_ir=False), "Precision":next((s.text for s in v.stages if s.name.endswith("precision")),"")}
+    stages = [s for s in v.stages if not s.name.endswith("streams")]
+    views = {"Schedule":v.svg, "Hardware":v.explanation, "Streams":next((s.text for s in v.stages if s.name.endswith("streams")),""),
+             "Placement":render_detail(row,show_ir=False)}
     views.update((tab["name"],tab["src"]) for tab in disassemble(v.image))
     passes = {}
     for i,s in enumerate(stages):
@@ -476,7 +476,7 @@ main{overflow:auto}svg{display:block;width:100%;min-width:1100px;height:auto}pre
 .add{color:#07664c;background:#def8e8}.del{color:#a21b3a;background:#ffe6e9}label{margin-left:auto}select{font-family:monospace}
 </style><header><strong>tinybh</strong><select id="kernel" aria-label="Kernel variant"></select>
 <button data-view="Schedule">Schedule</button><button data-view="Passes">Passes</button><button data-view="Streams">Streams</button>
-<button data-view="Placement">Placement</button><button data-view="Precision">Precision</button><button data-view="Assembly">Assembly</button>
+<button data-view="Placement">Placement</button><button data-view="Hardware">Hardware</button><button data-view="Assembly">Assembly</button>
 </header><nav></nav><main></main><script>
 const kernels=DATA, select=document.querySelector("select"), nav=document.querySelector("nav"), main=document.querySelector("main");
 kernels.forEach(([name],i)=>select.add(new Option(name,i)));
@@ -541,7 +541,7 @@ def main(argv=None):
   if args.target and not rows: p.error(f"no kernel matching {args.target!r}")
   if args.json:
     return print(json.dumps([{k:v for k,v in r.items() if k not in ("vk","events")} |
-                             ({"warnings":r["vk"].warnings,"ir":r["vk"].ir} if r["vk"] else {}) for r in rows], indent=2))
+                             ({"warnings":r["vk"].warnings,"ir":r["vk"].ir,"hardware":r["vk"].explanation} if r["vk"] else {}) for r in rows], indent=2))
   if args.html:
     if not any(r["vk"] for r in rows): p.error("no matching kernels to inspect")
     dest = Path(args.html)

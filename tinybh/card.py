@@ -76,7 +76,7 @@ class Mem:
   def check(self, *, write=False):
     if self.root._freed: raise ValueError("use of freed device memory")
     if self.space == "pending": raise ValueError("temporary belongs to a different or uncompiled graph")
-    if write and self.root._contract: raise ValueError("cannot write a tensor with verified padding or value_range")
+    if write and self.root._contract: raise ValueError("cannot write a tensor with verified value_range")
 
   def __del__(self):
     if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()

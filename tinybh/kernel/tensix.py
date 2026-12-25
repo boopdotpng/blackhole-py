@@ -135,11 +135,13 @@ def hoist(b:list[TxItem]) -> list[TxItem]:
     if isinstance(x, (TxLoop, TxWhen)):
       body = hoist(x.body)
       inside = {l.var for l in _iter_items([x]) if isinstance(l,TxLoop)}
+      mutated = {u.word.word for u in _iter_items(body) if isinstance(u, TxWord) and u.word.op is O.CFGSHIFTMASK}
       vals = {}
       for d in _wants(body):
         for f, v in d.items(): vals.setdefault(f, set()).add(v)
       up = {f: v for f, vs in vals.items() if len(vs) == 1 for v in vs
-            if not (isinstance(v, Sym) and (v.vars() & inside or _loads_mem(v)))}
+            if not (f.space is cfg.Space.CONFIG and f.word in mutated)
+            and not (isinstance(v, Sym) and (v.vars() & inside or _loads_mem(v)))}
       if up:
         out.extend(tx_configs(up))
         body = _map_tx(body, lambda z: tx_configs({f: v for f, v in w.items() if f not in up}) if (w := _config_want(z)) else [z])
@@ -239,6 +241,9 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
     if w.is_sfpu and st.sfpu is not None and tt.needs_sfp_nop(st.sfpu,w): out.extend(tx(tt.SFPNOP(),dst_mask=dst_mask))
     out.append(item)
     if w.op is O.STALLWAIT: clear(int(w.wait))
+    if w.op is O.CFGSHIFTMASK:
+      st.cfg.invalidate_word(w.word)
+      st.held = {f: v for f, v in st.held.items() if not (f.space is cfg.Space.CONFIG and f.word == w.word)}
     u = int(w.unit) & UNITS
     st.busy |= u
     if u in st.busy_tiles: st.busy_tiles[u] |= dst_mask
@@ -255,13 +260,15 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
       # Conditional siblings can overlap. Merge both incoming states at
       # each exit, including busy rows that a skipped body did not drain.
       inner = {f for d in _wants(x.body) for f in d}
+      mutated = {it.word.word for it in _iter_items(x.body) if isinstance(it, TxWord) and it.word.op is O.CFGSHIFTMASK}
       loop = isinstance(x, TxLoop)
       multi = loop and sym(x.n).vmax > 1
       if any(isinstance(it, TxWord) and it.word.is_sfpu for it in _iter_items(x.body)): flush_drain()
       entry = st.copy() if _may_skip(x) else None
       if multi:
         st.cfg.invalidate(inner)
-        st.held = {f:v for f,v in st.held.items() if f not in inner}
+        for mw in mutated: st.cfg.invalidate_word(mw)
+        st.held = {f:v for f,v in st.held.items() if f not in inner and not (f.space is cfg.Space.CONFIG and f.word in mutated)}
         trial = st.copy()
         finish(x.body, trial)
         st.merge(trial)
@@ -273,11 +280,14 @@ def finish(b:list[TxItem], st:State) -> list[TxItem]:
         st.sfpu_drain = 0
       if entry:
         st.cfg.invalidate(inner)
+        for mw in mutated: st.cfg.invalidate_word(mw)
         st.merge(entry)
         if st.sfpu != entry.sfpu:
           if st.sfpu and (st.sfpu.sfpu_post_nop or st.sfpu.lreg_late_writes): body.extend(tx(tt.SFPNOP()))
           st.sfpu = entry.sfpu
-      st.held = {f:v for f,v in st.held.items() if not (entry and f in inner or loop and isinstance(v, Sym) and x.var in v.vars())}
+      st.held = {f:v for f,v in st.held.items()
+                 if not (entry and (f in inner or f.space is cfg.Space.CONFIG and f.word in mutated)
+                         or loop and isinstance(v, Sym) and x.var in v.vars())}
       out.append(replace(x,body=body))
       continue
     if isinstance(x, (TxConfig, TxConfigDyn)): write(_config_want(x))

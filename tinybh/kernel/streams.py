@@ -5,15 +5,16 @@ from dataclasses import dataclass
 from tinybh.helpers import VIZ, prod, round_up
 from tinybh.hw.program import CTRL_MAX, DATA_BASE, KERNEL_CTRL, L1_END
 from tinybh.kernel.ir import (Atomic, Barrier, BRISC, Copy, Gather, Group, Kernel, LINK, MATH, NCRISC, Node, PACK, Pack,
-                              SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Stmt, Transpose, UNPACK, Unpack, Resolved,
-                              _fmt_stmt, effect, infer_releases, iter_stmts, resolve_lowering, walk_nodes)
+                              SRCA, SRCB, Scope, Send, SfpMacro, Sfpu, Stmt, Transpose, UNPACK, Unpack,
+                              _fmt_stmt, effect, iter_stmts, resolve_lowering, walk_nodes)
+from tinybh.kernel.fusion import fuse_sfpu
 from tinybh.kernel.lregs import lregs_of
 from tinybh.kernel.place import (CompileError, PlacedBuf, around, check, check_dst, collect_bufs, lower_fills,
                                  normalize_core_scopes, place_dst, place_l1, reuse_dst, seed_dst_validity)
-from tinybh.kernel.noc import STREAM_BYTES, STREAM_MAX_DIMS, STREAM_MAX_STREAMS, Share, Stream, analyze_stream, loop_streams
-from tinybh.kernel.sym import Const, Sym, Var, sym
+from tinybh.kernel.noc import STREAM_BYTES, STREAM_MAX_DIMS, STREAM_MAX_STREAMS, Share, Stream, analyze_stream, loop_streams, stream_steps
+from tinybh.kernel.sym import Bin, Const, Sym, Var, sym
 from tinybh.kernel.sync import (BankTransport, Channel, Counter, CounterTransport, SemTransport, Semaphore, Signal,
-                                allocate_channels, compute_edges, reduce_edges, stmt_riscs, verify_order, verify_sync, write_port_edges)
+                                allocate_channels, handoffs, stmt_riscs, verify_order, verify_sync)
 from tinybh.kernel.view import Buf, View
 
 NAMES = {UNPACK: "TRISC0 unpack", MATH: "TRISC1 math", PACK: "TRISC2 pack", BRISC: "BRISC", NCRISC: "NCRISC"}
@@ -116,13 +117,15 @@ class StreamProgram:
       return body
     nodes = stage("choreography", kernel.verify(arrivals=self.arrivals))
     nodes = stage("normalize_core_scopes", normalize_core_scopes(nodes, self.cores))
+    self.splits, self.sfpu_stats = [], {}
+    nodes = stage("fuse_sfpu", fuse_sfpu(nodes, self.splits))
     nodes = stage("reuse_dst", reuse_dst(nodes))
     root = lower_fills(Scope.loop(Var("__kernel__",0,0,"loop"), 1, nodes))
     stage("lower_fills", root.body)
     root, self.seeded = seed_dst_validity(root)
     stage("seed_dst_validity", root.body)
-    self.lowered = root.with_body(stage("infer_releases", infer_releases(root.body)))
-    self.resolved: dict[Stmt, Resolved] = resolve_lowering(self.name, self.lowered.body)
+    body, self.resolved = resolve_lowering(self.name, root.body)
+    self.lowered = root.with_body(stage("infer_releases", body))
     self.provenance: Provenance = trace_provenance(self.lowered)
 
     # 2. Place Dst & index scopes
@@ -139,8 +142,7 @@ class StreamProgram:
         self._warn(f"{pb.buf.label} has stages=1 inside {pb.trips}-trip loop (serializes DMA and Tensix). Omit stages or use stages=2..8")
 
     # 3. Allocate Channels & physical transports (semaphores, L1 counters, hw SrcA/B valid bits)
-    es = compute_edges(self.lowered, self.bufs)
-    es = reduce_edges(es + write_port_edges(self.lowered, es, self.bufs))
+    es = handoffs(self.lowered, self.bufs)
     bound, self.sem_init, at, self.demoted = allocate_channels(self.lowered, es, self.cores, KERNEL_CTRL + 32*len(self.counts))
     self.zero, at = at, at + 16
     self.atomic = None
@@ -204,10 +206,12 @@ class StreamProgram:
         check(trips < 2**31 and ((trips+b.depth-1)//b.depth) * (s.route.n.vmax-1) < 2**31, "multicast credit overflow")
         prior = self._prior(s)
         credits, at = at, at + 16*b.depth
-        ready = None
-        if prior and all(u is not b.buf and prod(l.trips for l in around(self.lowered, u, b.buf)) == 1 for u in prior):
-          ready, at = at, at + 16
-        self.shares[s] = Share(credits, self.publish.get(s), bool(prior), ready, trips > 1 or bool(prior))
+        ready, ready_scope = None, ()
+        if prior and all(u is not b.buf for u in prior):
+          deepest = max((around(self.lowered, u, b.buf) for u in prior), key=len)
+          if prod(l.trips for l in deepest) == 1 or len(deepest) < len(b.path):
+            ready, ready_scope, at = at, deepest, at + 16
+        self.shares[s] = Share(credits, self.publish.get(s), bool(prior), ready, trips > 1 or bool(prior), ready_scope)
       elif isinstance(s.route, Group):
         check(trips * max(1, s.route.n.vmax-1) < 2**31, "group counter overflow")
         self.sent[s], at = at, at + (48 if isinstance(s, Barrier) else 32)
@@ -285,10 +289,16 @@ class StreamProgram:
     return self.l1_base(b) + self.l1_rel(v, t)
 
   def _prior(self, s:Copy):
-    buf, prior = self.bufs[s.dst.buf], set()
+    buf, prior, seen = self.bufs[s.dst.buf], set(), False
     for op in self.path:
-      if op is s: break
-      prior.update(u for u in (*op.reads, *op.writes) if u is buf.buf or u.l1 and buf.overlaps(self.bufs[u]))
+      if op is s:
+        seen = True
+        continue
+      for u in (*op.reads, *op.writes):
+        if not seen:
+          if u is buf.buf or u.l1 and buf.overlaps(self.bufs[u]): prior.add(u)
+        elif (u is buf.buf and u in op.writes) or (u is not buf.buf and u.l1 and buf.overlaps(self.bufs[u])):
+          if prod(l.trips for l in around(self.lowered, u, buf.buf)) > 1: prior.add(u)
     return prior
 
   def render(self) -> str: return render_streams(self)
@@ -344,9 +354,6 @@ def _retirement(prog:StreamProgram, incoming, path, x, posts, streams, final):
       if s in incoming: landed.append(_completion(prog, s, path, *incoming[s]))
   return tuple(landed), tuple(retire)
 
-def _exits(prog:StreamProgram, incoming) -> tuple[Wait, ...]:
-  return tuple(_completion(prog, s, (prog.lowered,), *p) for s, p in incoming.items())
-
 def project_streams(prog:StreamProgram) -> tuple[RiscStream, ...]:
   """Project the lowered Choreography and Channels onto five independent RISC streams."""
   points = _project_endpoints(prog)
@@ -372,7 +379,8 @@ def project_streams(prog:StreamProgram) -> tuple[RiscStream, ...]:
     incoming, final_credits = dict(_incoming(prog, t)), []
     body = tuple(walk(prog.lowered.body, (prog.lowered,)))
     inits = tuple((i, n, cond) for (i, c, n), cond in prog.sem_init.items() if c == t)
-    return RiscStream(t, body, inits, _exits(prog, incoming), tuple(final_credits))
+    exits = tuple(_completion(prog,s,(prog.lowered,),*v) for s,v in incoming.items())
+    return RiscStream(t,body,inits,exits,tuple(final_credits))
   return tuple(project(t) for t in range(5))
 
 # **** Independent Projection Verification ****
@@ -403,6 +411,20 @@ def _verify_endpoints(prog:StreamProgram, points):
       else: check(wait and (counters[key]-target).vmin > 0, "incorrect physical counter target")
   check(not any(sems.values()) and counters.keys() == justified, "unmatched physical wait or post")
 
+def _expand(x:Sym):
+  """Canonical polynomial for checking grouped, per-core DMA loop epochs."""
+  if isinstance(x,Const): return {():int(x.val)} if x.val else {}
+  if not isinstance(x,Bin) or x.op not in ("+","*"): return {(x,):1}
+  a,b = _expand(x.a),_expand(x.b)
+  terms = Counts()
+  if x.op == "+":
+    terms.update(a)
+    terms.update(b)
+  else:
+    for f,i in a.items():
+      for g,j in b.items(): terms[tuple(sorted(f+g,key=str))] += i*j
+  return {f:i for f,i in terms.items() if i}
+
 def verify_streams(prog:StreamProgram, streams:tuple[RiscStream, ...]):
   """Prove that the five projected streams preserve Choreography order, endpoints, and firmware contracts."""
   check(len(streams) == 5, "expected one program per RISC")
@@ -424,11 +446,38 @@ def verify_streams(prog:StreamProgram, streams:tuple[RiscStream, ...]):
       s = sp.s
       check(prog.path[s] == (*path, *nest) and sp.pb is prog.bufs[s.local.buf], "incorrect stream storage or scope")
       check(nest or sp.wait is None, "standalone DMA must wait before launch")
-      check(sp == analyze_stream(prog, s, nest, sp.wait, sp.post, t, path)[0], "incorrect firmware descriptor")
+      # Match the hardware iteration count, byte traversal and slot geometry
+      # directly against the two original views, independent of batching.
+      local,dram = s.local,s.src if s.src.buf.dram else s.dst
+      total = sym(prod(sym(l.n) for l in nest))
+      check(sp.dram == dram and sp.total == total and sp.share == prog.shares.get(s),"incorrect firmware transfer")
+      check((sp.rem,list(sp.merged),sp.phase) == stream_steps(dram.offset*dram.dtype.itemsize,nest),
+            "incorrect DRAM traversal")
+      check(sp.rows*sp.row_bytes == local.nbytes and sp.rows > 0 and sp.row_bytes > 0,"incorrect DMA size")
+      for v,stride in ((dram,sp.pitch),(local,sp.l1_stride)):
+        r,width = v.row_runs()
+        if r:
+          check(len(r) == 1 and r[0][0] == sp.rows and width*v.dtype.itemsize == sp.row_bytes and
+                stride == r[0][1]*v.dtype.itemsize,"incorrect DMA pitch")
+        else: check(stride == (sp.row_bytes if sp.rows > 1 else 0),"incorrect contiguous DMA stride")
+      pb = sp.pb
+      if nest and pb.path[-len(nest):] == nest:
+        check(sp.depth_sym == Const(pb.depth) and sp.slot_step == pb.slot_bytes == local.nbytes and
+              sp.l1_addr == prog.l1_base(pb),"incorrect firmware ring")
+      elif nest:
+        first = prog.l1_addr(local,t).substitute({l.var:0 for l in nest})
+        check(sp.depth_sym == (total if sp.slot_step else Const(1)) and sp.l1_addr == first,"incorrect linear L1 traversal")
+        index = Const(0)
+        for l in nest: index = index*sym(l.n)+l.var
+        check((prog.l1_addr(local,t)-first-index*sp.slot_step).bounds == (0,0),"incorrect L1 slot stride")
+      else:
+        check(sp.depth_sym == Const(1) and not sp.slot_step and sp.l1_addr == prog.l1_addr(local,t),"incorrect standalone L1 address")
+        check(sp.first == (prog.epoch(path,t) if sp.share or sp.post else Const(0)),"incorrect standalone DMA epoch")
       if nest:
         if sp.wait or sp.post or sp.share:
           first = prog.epoch(prog.path[s], t).substitute({l.var: 0 for l in nest})
-          check((sp.first-first).bounds == (0, 0) and sp.outer_path == path, f"{prog.name}: firmware starts at {sp.first}, expected {first}")
+          check(sp.outer_path == path and ((sp.first-first).bounds == (0,0) or _expand(sp.first) == _expand(first)),
+                f"{prog.name}: firmware starts at {sp.first}, expected {first}")
         record(s, t, (sp.wait,) if sp.wait else (), (sp.post,) if sp.post else ())
       elif sp.post:
         check(sp.post == Counter(prog.publish.get(s), sp.first+1), "incorrect standalone DMA publication")
@@ -446,15 +495,29 @@ def verify_streams(prog:StreamProgram, streams:tuple[RiscStream, ...]):
         check(not isinstance(s, Copy) or not s.dma, "missing DMA descriptor")
       check(k.send == prog.sends.get(s), "incorrect Send protocol")
       if k.send and k.send.publish: posts = (*posts, k.send.arrival)
-      check((k.landed, k.retire) == _retirement(prog, incoming, path, s, k.posts, k.streams, final),
-            "incorrect remote completion or slot retirement")
+      # Every incoming transfer must be observed before an enclosing post.
+      # Unpublished multicast arrivals have no later consumer to do this.
+      landed,retire = Counts(k.landed),Counts(k.retire)
+      if k.posts:
+        for op in iter_stmts((s,)):
+          if op in incoming: landed[_completion(prog,op,path,*incoming[op])] -= 1
+      for sp in k.streams:
+        if not sp.share: continue
+        if not sp.share.publish: landed[Wait(Const(True),Counter(sp.share.flag,sp.first+sp.total))] -= 1
+        if sp.repeats and sp.wait:
+          guarded = any(l.is_guard for l in sp.outer_path)
+          visits = sp.first+sp.total if guarded else _completion(prog,sp.s,(prog.lowered,),sp.share.flag).counter.target
+          (retire if guarded else final).subtract(_credits(sp,visits))
+      check(not any(landed.values()) and not any(retire.values()), "incorrect remote completion or slot retirement")
       record(s, t, k.waits, posts)
   for t, program in enumerate(streams):
     check(program.risc == t, "incorrect RISC identity")
     check(program.sem_inits == tuple((i,n,c) for (i,r,n),c in prog.sem_init.items() if r == t), "incorrect semaphore initialization")
-    incoming, final = dict(_incoming(prog, t)), []
+    incoming, final = dict(_incoming(prog,t)), Counts(program.retire)
     walk(prog.lowered.body, program.body, (prog.lowered,), t)
-    check(program.exit == _exits(prog, incoming) and program.retire == tuple(final), "incorrect remote exit waits")
+    exits = Counts(program.exit)
+    for s,p in incoming.items(): exits[_completion(prog,s,(prog.lowered,),*p)] -= 1
+    check(not any(exits.values()) and not any(final.values()), "incorrect remote exit waits")
   _verify_endpoints(prog, points)
 
 # **** Pretty 5-Stream + Channel Renderer ****

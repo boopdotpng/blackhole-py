@@ -1,10 +1,12 @@
 """Blackhole Choreography IR (Layer 1): unified Scopes, semantic tile ops, and SFPU LaneExpr."""
 from __future__ import annotations
 from collections.abc import Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import functools
 from enum import Enum
 from typing import Any, NamedTuple
+from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import DType, dtypes
 from tinybh.hw import cfg
 from tinybh.kernel.sym import Const, Index, Sym, Var, sym
@@ -21,6 +23,14 @@ NONE, SRCA, SRCB, BOTH = 0, 1, 2, 3  # SrcA / SrcB bank release bitmasks
 
 # **** SFPU LaneExpr AST (single expression AST for both TileView & TRISC1/TRISC2 SFPU lanes) ****
 
+# Only a live authoring trace installs this hook. Instruction selection and
+# algebraic rewrites use the very same operators to build plain LaneExpr DAGs.
+lane_builder = ContextVar("lane_builder", default=None)
+
+def _finish(expr):
+  build = lane_builder.get()
+  return expr if build is None else build(expr)
+
 class LaneExpr:
   """Typed expression over a 32-lane SFPU LReg (float32 / int32 / bool)."""
   __slots__ = ()
@@ -33,7 +43,7 @@ class LaneExpr:
     if isinstance(x, Index): x = x.expr
     if isinstance(x, Sym):
       if isinstance(x, Const): return LConst(x.val, dtypes.bool if x.is_bool else dtypes.int32)
-      return (LRef(x, dtypes.int32) != 0) if x.is_bool else LRef(x, dtypes.int32)
+      return LBinary("ne", LRef(x,dtypes.i32), LConst(0,dtypes.i32), dtypes.bool) if x.is_bool else LRef(x,dtypes.i32)
     if isinstance(x, bool): return LConst(x, dtypes.bool)
     if isinstance(x, int): return LConst(x, dtypes.int32 if dtypes.is_int(dt) else dt)
     if isinstance(x, float): return LConst(x, dtypes.float32 if not dtypes.is_float(dt) else dt)
@@ -43,11 +53,11 @@ class LaneExpr:
     a = self._as_lane()
     a, b = _common(a, self._wrap(o, a.dtype))
     if flip: a, b = b, a
-    return LBinary(op, a, b, dtypes.bool if op in ("lt","eq","ne") else a.dtype)
+    return _finish(LBinary(op, a, b, dtypes.bool if op in ("lt","eq","ne") else a.dtype))
 
   __hash__ = object.__hash__  # Lane DAGs are memoized by identity.
   def __bool__(self): raise TypeError("a lane expression has no Python truth value. Use where()")
-  def __abs__(self): return LSf("abs", (self._as_lane(),), dtypes.float32)
+  def __abs__(self): return _finish(LSf("abs", (self._as_lane(),), dtypes.float32))
   def __truediv__(self, other):
     x = self._as_lane()
     if not dtypes.is_float(x.dtype): raise TypeError("SFPU division requires a floating value")
@@ -56,17 +66,11 @@ class LaneExpr:
   def __rtruediv__(self, other):
     inv = _recip(self._as_lane().cast(dtypes.f32))
     return inv if type(other) in (int,float) and other == 1 else other * inv
-  def sum(self, axis=None):
-    from tinybh.kernel.dsl import _reduce
-    return _reduce("add", self, axis)
-  def max(self, axis=None):
-    from tinybh.kernel.dsl import _reduce
-    return _reduce("max", self, axis)
   def stoch_round(self, dtype:DType) -> LaneExpr:
     if self.dtype is not dtypes.f32 or dtype not in (dtypes.f16, dtypes.bf16): raise TypeError("stoch_round requires F32 to F16 or BF16")
-    return LUnary("stoch_round", self._as_lane(), dtype)
-  def __neg__(self) -> LaneExpr: a = self._as_lane(); return LUnary("neg", a, a.dtype)
-  def __invert__(self) -> LaneExpr: a = self._as_lane(); return LUnary("not", a, a.dtype)
+    return _finish(LUnary("stoch_round", self._as_lane(), dtype))
+  def __neg__(self) -> LaneExpr: a = self._as_lane(); return _finish(LUnary("neg", a, a.dtype))
+  def __invert__(self) -> LaneExpr: a = self._as_lane(); return _finish(LUnary("not", a, a.dtype))
   def _pair(op):
     return (lambda self,x: self._bin(op,x)), (lambda self,x: self._bin(op,x,flip=True))
   __add__, __radd__ = _pair("add")
@@ -82,9 +86,9 @@ class LaneExpr:
   def __ne__(self,x): return self._bin("ne",x)
   def __lshift__(self,x): return self._bin("shl",x)
   def __rshift__(self,x): return self._bin("shr",x)
-  def cast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return a if a.dtype is dtype else LCast(a, dtype, False)
-  def bitcast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return a if a.dtype is dtype else LCast(a, dtype, True)
-  def trunc(self) -> LaneExpr: a = self._as_lane(); return LUnary("trunc", a, a.dtype)
+  def cast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return self if a.dtype is dtype else _finish(LCast(a, dtype, False))
+  def bitcast(self, dtype:DType) -> LaneExpr: a = self._as_lane(); return self if a.dtype is dtype else _finish(LCast(a, dtype, True))
+  def trunc(self) -> LaneExpr: a = self._as_lane(); return _finish(LUnary("trunc", a, a.dtype))
   def render(self) -> str: raise NotImplementedError
 
 def _common(a:LaneExpr, b:LaneExpr) -> tuple[LaneExpr, LaneExpr]:
@@ -96,7 +100,7 @@ def _common(a:LaneExpr, b:LaneExpr) -> tuple[LaneExpr, LaneExpr]:
   floats = [x.dtype for x in (a, b) if dtypes.is_float(x.dtype)]
   if len(floats) == 2: to = dtypes.f32
   else: to = floats[0] if floats else next(x.dtype for x in (a, b) if x.dtype is not dtypes.bool)
-  return a.cast(to), b.cast(to)
+  return tuple(x if x.dtype is to else LCast(x,to) for x in (a,b))
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LConst(LaneExpr):
@@ -150,7 +154,7 @@ class LSf(LaneExpr):
 def _unary(op:str):
   def fn(x:LaneExpr) -> LaneExpr:
     if not isinstance(x, LaneExpr): raise TypeError(f"{op}() expects a Dst TileView or LaneExpr, got {type(x).__name__}")
-    return LUnary(op, x._as_lane(), dtypes.float32)
+    return _finish(LUnary(op, x._as_lane(), dtypes.float32))
   fn.__name__ = op
   return fn
 
@@ -173,9 +177,9 @@ def where(cond, t, f):
     if all(isinstance(v,(int,Index)) for v in (t,f)): return Index(cond.expr.where(sym(t),sym(f)))
     cond = LConst(0.)._wrap(cond.expr)
   if not isinstance(cond,LaneExpr) or cond.dtype is not dtypes.bool: raise TypeError("where requires a lane or index predicate")
-  hint = next((v.dtype for v in (t,f) if isinstance(v,LaneExpr)), dtypes.f32)
+  hint = next((v.dtype for v in (t,f) if isinstance(v,LaneExpr)), dtypes.f32 if any(type(v) is float for v in (t,f)) else dtypes.i32)
   a,b = _common(cond._wrap(t,hint),cond._wrap(f,hint))
-  return LWhere(cond._as_lane(),a,b,a.dtype)
+  return _finish(LWhere(cond._as_lane(),a,b,a.dtype))
 
 def _extreme(op,a,b):
   if isinstance(a,LaneExpr): return a._bin(op,b)
@@ -195,6 +199,19 @@ def iter_lane(root:LaneExpr) -> list[LaneExpr]:
   walk(root)
   return order
 
+def lane_key(root:LaneExpr):
+  """Structural key including DAG sharing, cast mode and the sign of float zero."""
+  ids, keys = {}, []
+  for u in iter_lane(root):
+    if isinstance(u,LRef): arg = u.ref
+    elif isinstance(u,LConst): arg = repr(u.val)
+    elif isinstance(u,LParam): arg = u.slot
+    elif isinstance(u,LCast): arg = u.bitcast
+    else: arg = getattr(u,"op",None)
+    ids[u] = len(keys)
+    keys.append((type(u),u.dtype,arg,tuple(ids[c] for c in u.children())))
+  return tuple(keys)
+
 def map_lane(root:LaneExpr, fn) -> LaneExpr:
   @functools.cache
   def go(u:LaneExpr) -> LaneExpr:
@@ -213,13 +230,20 @@ def lane_refs(root:LaneExpr) -> tuple[View|Sym, ...]:
   return tuple(dict.fromkeys(u.ref for u in iter_lane(root) if isinstance(u, LRef)))
 
 def bind_lane(root:LaneExpr, base_args:tuple[View|Sym, ...]=(), *, transform=None) -> tuple[LaneExpr, tuple[View|Sym, ...]]:
-  args, amap = list(base_args), dict[Any, int]()
+  args, amap, params = list(base_args), dict[Any, int](), {}
   def fn(u:LaneExpr, _go) -> LaneExpr:
     if not isinstance(u, LRef): return u
     if transform is not None: return transform(u)
     if u.ref not in amap: amap[u.ref] = len(args); args.append(u.ref)
-    return LParam(amap[u.ref], u.dtype)
-  return map_lane(root, fn), tuple(args)
+    slot = amap[u.ref]
+    if u.dtype is dtypes.bool:
+      bit = params.setdefault((slot,dtypes.i32),LParam(slot,dtypes.i32))
+      return LBinary("ne",bit,LConst(0,dtypes.i32),dtypes.bool)
+    return params.setdefault((slot,u.dtype),LParam(slot,u.dtype))
+  bound = map_lane(root,fn)
+  if transform is None and bound.dtype is dtypes.bool:
+    bound = LWhere(bound,LConst(1,dtypes.i32),LConst(0,dtypes.i32),dtypes.i32)
+  return bound, tuple(args)
 
 # **** Structured Choreography Control Flow & Statements ****
 
@@ -234,6 +258,7 @@ class Scope:
   n: int | Sym = 1
   cond: Sym = Const(True)
   locals: tuple[Buf, ...] = ()
+  origin: str = ""
 
   @staticmethod
   def loop(var: Var, n: int | Sym, body: Iterable[Node] = (), locals: tuple[Buf, ...] = ()) -> Scope:
@@ -260,8 +285,9 @@ def scalar_views(expr:Sym):
       yield var.ref
       yield from scalar_views(var.ref.offset)
 
+@dataclass(frozen=True, slots=True, eq=False, kw_only=True)
 class StmtBase:
-  __slots__ = ()
+  origin: str = ""
   risc = property(lambda self: effect(self).risc)
   read_views = property(lambda self: effect(self).reads)
   write_views = property(lambda self: effect(self).writes)
@@ -292,6 +318,7 @@ Route = Group | Send | Gather | Atomic | Link | None
 @dataclass(frozen=True, slots=True, eq=False)
 class Copy(StmtBase):
   dst: View; src: View; route: Route = None
+  device: int|None = None
 
   def __post_init__(self):
     d, s, r = self.dst, self.src, self.route
@@ -350,6 +377,8 @@ class Unpack(StmtBase):
 class Mov(StmtBase):
   dst: View|int; src: View|int; release: int = NONE; bcast: int = 0; row: int = 0
 
+  regroup = property(lambda self: not self.bcast and isinstance(self.dst,View) and isinstance(self.src,View))
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Transpose(StmtBase): pass
 
@@ -377,6 +406,7 @@ class Elw(StmtBase):
 class Sfpu(StmtBase):
   dst: View; expr: LaneExpr; args: tuple[View|Sym, ...] = (); thread: int = MATH; span: int = 1
   reduce: str = ""; axis: tuple[int, ...] = ()
+  virtual: bool = False
 
 @dataclass(frozen=True, slots=True)
 class SfpSeq:
@@ -444,7 +474,7 @@ def effect(s:Stmt) -> Effect:
     case Mov(d, x, rel):
       e = Effect(MATH, (x,) if isinstance(x, View) else (), (d,) if isinstance(d, View) else (),
                  x if isinstance(x, int) else NONE, d if isinstance(d, int) else NONE, rel, fill=isinstance(d, int) or isinstance(x, View),
-                 rows=8 if x == SRCA or s.bcast & 2 else 4 if isinstance(x, View) else 1)
+                 rows=1 if s.regroup else 8 if x == SRCA or s.bcast & 2 else 4 if isinstance(x, View) else 1)
     case Release(rel): return Effect(MATH, uses=rel, release=rel)
     case Transpose(): return Effect(MATH, uses=SRCB)
     case Fill(d, _, t): return Effect(t, writes=(d,), rows=4)
@@ -484,7 +514,7 @@ class Kernel:
 def _bank_step(s:Stmt, live:int) -> int:
   """A bank has one owner between its give and its last use."""
   e = effect(s)
-  # A fused Dst -> SrcB -> Dst broadcast borrows the bank for one op.
+  # A fused Dst -> SrcB -> Dst move borrows the bank for one op.
   temporary = SRCB if e.fill and not (e.uses or e.gives) else NONE
   if (e.gives | temporary) & live: raise ValueError("source bank already live")
   if e.uses & ~live or e.release & ~e.uses: raise ValueError("invalid bank use or release")
@@ -492,6 +522,8 @@ def _bank_step(s:Stmt, live:int) -> int:
 
 def as_faces(v:View) -> View:
   """Expose the 16-column groups of a plain row-major matrix to the tileizer."""
+  if v.layout is ROW_MAJOR and len(v.shape) == 1 and v.shape[0] % 16 == 0:
+    return v.reshape(v.shape[0]//16,1,16)
   if v.layout is ROW_MAJOR and len(v.shape) == 2 and v.shape[1] % 16 == 0:
     return v.reshape(v.shape[0],v.shape[1]//16,1,16)
   return v
@@ -523,7 +555,7 @@ def infer_releases(nodes:Iterable[Node]) -> tuple[Node, ...]:
     for s in reversed(body):
       if isinstance(s, Scope):
         keep = borrowed(s.body)
-        if rel := keep & ~live: out.append(Release(rel))
+        if rel := keep & ~live: out.append(Release(rel, origin=s.origin))
         out.append(s.with_body(block(s.body, keep)))
         live |= keep
         continue
@@ -536,14 +568,15 @@ def infer_releases(nodes:Iterable[Node]) -> tuple[Node, ...]:
     return tuple(reversed(out))
   return block(tuple(nodes), NONE)
 
-def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[Node, ...], dict[Stmt, Resolved]]:
-  """Check affine bank ownership, optionally rewrite default phases / Dst->Dst bcast, and compute Resolved metadata."""
+def resolve_lowering(name:str, nodes:Iterable[Node]) -> tuple[tuple[Node, ...], dict[Stmt, Resolved]]:
+  """Infer last-use releases, then resolve bank ownership and fidelity once."""
   from math import prod
   bank: dict[int, tuple[DType, int, int, int]] = {}
   resolved: dict[Stmt, Resolved] = {}
   def stage(key, dt, shape, base):
     tiles, rows = prod(shape[:-2]), shape[-2]
-    if rows not in (1, 2, 4, 8, 16) or tiles * rows > 64 or tiles > 4: raise ValueError(f"{name}: source bank shape {shape}")
+    limit = SRCA_MAX_FACES if key == SRCA else SRCB_MAX_FACES
+    if rows not in FACE_ROWS or not 1 <= tiles <= limit: raise ValueError(f"{name}: source bank shape {shape}")
     bank[key] = (dt, tiles, rows, base)
   def check_stmt(s, base):
     if isinstance(s, Unpack):
@@ -552,7 +585,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
       resolved[s] = Resolved(in_fmt=f.l1_fmt.name, out_fmt=(f.l1_fmt if s.dst is not None else f.src_fmt).name, base=base)
     elif isinstance(s, Mov):
       if isinstance(s.src, View):
-        if not s.bcast: stage(s.dst, s.src.dtype, s.src.shape, base)
+        if isinstance(s.dst,int): stage(s.dst, s.src.dtype, s.src.shape, base)
         resolved[s] = Resolved(base=base)
       else:
         dt, n, r, base = bank[s.src]
@@ -575,7 +608,7 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
         raise ValueError(f"{name}: incompatible elementwise shapes")
       auto, inc = cfg.fidelity_plan(x, y, exact=isinstance(s, Elw))
       if isinstance(s, Elw) and s.op != "mul" or isinstance(s, Mvmul) and s.pool: auto, inc = 1, 0
-      if rewrite and not s.phases: s = replace(s, phases=auto)
+      if not s.phases: s = replace(s, phases=auto)
       resolved[s] = Resolved(fidelity_incr=1 if s.phases and s.phases != auto else inc, base=base, na=na, nb=nb,
                              src_a_fmt=fa.src_fmt.name, src_b_fmt=fb.src_fmt.name)
     elif isinstance(s, Pack):
@@ -604,30 +637,18 @@ def _walk_banks(name:str, nodes:Iterable[Node], *, rewrite:bool) -> tuple[tuple[
         before = bank.copy()
         sub = walk(s.body)
         if bank != before: raise ValueError(f"{name}: unbalanced source banks across block")
-        if rewrite: out.append(s.with_body(sub))
+        out.append(s.with_body(sub))
         continue
       e = effect(s)
       _bank_step(s, sum(bank))
       inst = check_stmt(s, 16 if s in transposed else 0)
-      if rewrite and not isinstance(inst, Release):
-        if (isinstance(inst, Mov) and inst.bcast and inst.src == SRCB and inst.release == SRCB and out
-            and isinstance(out[-1], Mov) and out[-1].dst == SRCB):
-          # Preserve both FP32 halves for a Dst -> B -> Dst broadcast.
-          inst = replace(inst, src=out.pop().src, release=NONE)
-        out.append(replace(inst, release=NONE) if isinstance(inst,(Mov,Mvmul,Elw)) and inst.release else inst)
+      out.append(inst)
       for b in (SRCA, SRCB):
         if e.release & b: del bank[b]
     return tuple(out)
-  out = walk(tuple(nodes))
+  out = walk(infer_releases(nodes))
   if bank: raise ValueError(f"{name}: unreleased source banks")
   return out, resolved
-
-def resolve_choreography(name:str, nodes:Iterable[Node]) -> tuple[Node, ...]:
-  """Validate ownership using inferred releases, retaining only semantic operations."""
-  return _walk_banks(name, infer_releases(nodes), rewrite=True)[0]
-
-def resolve_lowering(name:str, nodes:Iterable[Node]) -> dict[Stmt, Resolved]:
-  return _walk_banks(name, nodes, rewrite=False)[1]
 
 # **** Choreography renderer ****
 
@@ -657,12 +678,12 @@ def _fmt_stmt(s:Stmt, resolved:dict[Stmt, Resolved]|None=None) -> str:
       return f"mov({end(dst)}, {end(src)}{fl})"
     case Release(rel): return f"release({_REL_NAMES[rel]})"
     case Transpose(): return "src_b.T"
-    case Fill(dst, value): return f"full({dst.render()}, {value!r})"
+    case Fill(dst, value): return f"fill({dst.render()}, {value!r})"
     case ZeroDst(dst): return f"zeroacc({dst.render()})"
     case Mvmul(dst, ph, rel):
       rl = f", rel={_REL_NAMES[rel]}" if rel else ""
       pr = f" [{r.src_a_fmt}x{r.src_b_fmt}->{dst.dtype.name} phases={ph}]" if r and r.src_a_fmt else (f" phases={ph}" if ph else "")
-      return f"{'gmpool' if s.pool else 'mm'}({dst.render()}{rl}){pr}"
+      return f"{'gmpool' if s.pool else 'mvmul'}({dst.render()}{rl}){pr}"
     case Elw(op, dst, acc, bc, ph, rel):
       rl = f", rel={_REL_NAMES[rel]}" if rel else ""
       fl = (" acc" if acc else "") + (f" bcast={bc}" if bc else "")
@@ -686,7 +707,7 @@ def render_kernel(k:Kernel, body=None, resolved=None) -> str:
   def storage(b):
     layout = "" if b.dst else " " + b.layout.name
     limits = "" if b.value_range is None else f" value_range={b.value_range}"
-    logical = f" logical={b.pad.logical(b.shape,b.layout)} fill={b.pad.fill}" if b.pad else ""
+    logical = f" logical={b.valid.extent or (b.valid.rows,b.valid.cols)}" if b.valid else ""
     return f"{b.dtype.name}[{'x'.join(map(str,b.shape))}]{layout}{limits}{logical}"
   p_str = ", ".join(f"{p.tag}:{storage(p)}" if isinstance(p, Buf) else f"p{p.slot}:{p.name}" for p in k.params)
   lines = [f"kernel {k.name}({p_str}) cores={k.cores}:"]

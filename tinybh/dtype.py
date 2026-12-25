@@ -17,6 +17,19 @@ class DType:
   @property
   def itemsize(self) -> int: return (self.bitsize + 7) // 8
   def __repr__(self) -> str: return f"dtypes.{self.name}"
+  def __or__(self, other:DType):
+    if not isinstance(other,DType): return NotImplemented
+    return DTypeUnion(frozenset((self,other)))
+
+@dataclass(frozen=True, slots=True)
+class DTypeUnion:
+  """An annotation constraint, specialized to a concrete dtype before tracing."""
+  choices: frozenset[DType]
+  def __or__(self, other:DType):
+    if not isinstance(other,DType): return NotImplemented
+    return DTypeUnion(self.choices | {other})
+  def __repr__(self): return " | ".join(sorted(dt.name for dt in self.choices))
+
 
 class DTypes:
   bool: Final[DType] = DType(1, "bool", "?")

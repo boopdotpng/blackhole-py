@@ -1,25 +1,27 @@
 """Emit Tensix and NoC RV32 instructions from a verified StreamProgram into a 5-entry worker image."""
 from __future__ import annotations
 import functools, itertools, struct, sys
+from dataclasses import replace
 from typing import Any, Callable, cast
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import VIZ, getenv, prod
 from tinybh.hw import cfg, tensix as tt
 from tinybh.hw.program import (DATA_BASE, Image, KERNEL_CTRL, L1_END, PROG_EXCHANGE, PROG_READ_PORTS)
 from tinybh.kernel.asm import RInst, RV32Builder, ZERO, assemble_rv32
+from tinybh.kernel.fusion import order_key, prepare_lane
 from tinybh.kernel.ir import (Barrier, BRISC, Copy, Elw, Group, Kernel, LParam, LUnary, MATH, Mov, Mvmul,
                               NCRISC, PACK, Pack, Release, SRCA, SRCB, Scope, SfpMacro, Sfpu, Stmt, Transpose, UNPACK,
                               Unpack, ZeroDst, bind_lane, dtype_fmt_name as _fmt_name, effect, iter_stmts, maximum)
 from tinybh.kernel.lregs import (Compiled, FMT as SFPU_FMT, SFPUError, SFPU_MACRO_OPS, at as lreg_at, compile_sfpu,
-                                 fold_cols, fold_rows, interleave2, iter_lane, loadi, lreg, lregs_of, sfpu_macro_for, subst_lane)
-from tinybh.kernel.place import (CompileError, check, dst_row, half_rows,
+                                 fold_cols, fold_rows, interleave2, loadi, lregs_of, sfpu_macro_for, _word_lregs)
+from tinybh.kernel.place import (CompileError, check, dst_row, dst_rows, half_rows,
                                  tiles_per_half, touched, wide, write_ports, ALL_PORTS, PORT_SHIFT)
 from tinybh.kernel.sym import Const, Sym, Var, _exact_div, _linear_coeff, sym
 from tinybh.kernel.noc import emit_noc, _inner_runs
 from tinybh.kernel.sync import Counter, Semaphore, Signal
 from tinybh.kernel.tensix import (TxItem, TxLoop, TxSettle, TxSfpuDrain, TxSfpuSetup, TxStoreCtr, TxWaitCtr, TxWhen,
                                   lower_trisc, tx, tx_config, tx_config_dyn, tx_dyn)
-from tinybh.kernel.view import View
+from tinybh.kernel.view import View, source_line
 from tinybh.queue import Program
 
 from tinybh.kernel.streams import NAMES, StreamProgram, lower_kernel
@@ -107,6 +109,12 @@ class ProgramEmitter:
       for i in range(period, len(kinds)):
         run = run+1 if kinds[i] == kinds[i-period] else 0
         if run == period*11:
+          # SFPLOAD and SFPSTORE have static Dst offsets. In that case
+          # replacing a Python loop by a hardware loop is not legal.
+          if any(v.buf.dst and v.nbytes < v.buf.slot_bytes for s in iter_stmts(block[i-period+1:i+1])
+                 for v in (*s.read_views,*s.write_views)):
+            run = 0
+            continue
           motif = ", ".join(kinds[i-period+1:i+1])
           self.prog._warn(f"repeated {motif} (12+ times). Use loop(...) for a hardware loop instead of Python range(...)")
           break
@@ -173,13 +181,17 @@ class ProgramEmitter:
     check(_exact_div(rel, 16) is not None, f"unaligned unpack: {v.render()}")
     # UNPACR increments Z once. YDim scales this increment in units of
     # XDim, so a column of interleaved faces still fits a fixed-word MOP.
-    step, stride = 0, pitch // 256 if strided else 1
+    # For BFP, Z-stepping doesn't advance per-tile exponents; step base_addr in-stream with CFGSHIFTMASK.
+    step, bfp_step, stride = 0, 0, pitch // 256 if strided else 1
     span = size * stride
-    if isinstance(loop, Scope) and loop.is_loop and isinstance(loop.n, int) and 1 < loop.n <= 255 and to_dst is None and not (f.bfp_face_bytes or by_row) and (pieces == 1 or strided):
+    if isinstance(loop, Scope) and loop.is_loop and isinstance(loop.n, int) and 1 < loop.n <= 255 and to_dst is None and not by_row and (pieces == 1 or strided):
       ops = [z for z in iter_stmts(loop.body) if isinstance(z, Unpack) and z.unit == unit]
       lc = _linear_coeff(rel, loop.var)
       if len(ops) == 1 and lc:
-        if strided and lc[0] == n*f.itemsize and loop.n <= stride:
+        if f.bfp_face_bytes:
+          if not strided and 0 < lc[0] < DATA_BASE and lc[0] % 16 == 0:
+            bfp_step, rel = lc[0] // 16, lc[1]
+        elif strided and lc[0] == n*f.itemsize and loop.n <= stride:
           step, rel = 4, lc[1]  # Y indexes the column. Reset both Z counters per iteration.
         elif not strided and 0 < lc[0] <= min(255*size, (1 << 18)//loop.n) and lc[0] % size == 0:
           step, stride, span, rel = 1, lc[0]//size, lc[0]*loop.n, lc[1]
@@ -188,7 +200,8 @@ class ProgramEmitter:
             up.z_dim(int(loop.n) if step == 1 else rows if by_row else pieces), up.w_dim(0),
             up.transpose(int(s.transpose)), up.row_stride(16 * out_sz),
             up.face_stride((256 if by_row else n if pieces == 1 else at_once * 256) * out_sz),
-            up.unpack_to_dst[0](int(to_dst is not None))]
+            up.unpack_to_dst[0](int(to_dst is not None)),
+            *([cfg.SCRATCH[unit](bfp_step)] if bfp_step else [])]
     adc, base_word = (tt.Adc.UNPACK0, tt.Adc.UNPACK1)[unit], up.base_addr[0]
     pre: list[TxItem] = []
     if unit == 0:
@@ -202,6 +215,8 @@ class ProgramEmitter:
     use_w = near and not isinstance(rel,Const)
     addr = (p.l1_base(b) >> 4) - 1
     if not use_w: addr += _exact_div(rel,16)
+    if bfp_step:
+      addr = addr - bfp_step
     if not b.is_param and (use_w or isinstance(rel,Const)): cfgs.append(base_word(int(addr)))
     else: pre.append(tx_config_dyn(base_word,addr))
     if use_w: zw.append(tx_dyn(tt.SETADC(counters=adc,channel=0,dim=3),w))
@@ -217,6 +232,12 @@ class ProgramEmitter:
         pre += self._tx_loop(rows-1,unpack(0x41)) + unpack(0x41,i==tiles-1)
       return pre
     word = self._tx_loop(pieces-1,unpack(0x11)) + unpack(step,True)
+    if bfp_step:
+      setup.extend(pre)
+      wait = (tt.Wait.UNPACK0, tt.Wait.UNPACK1)[unit]
+      return [*tx(tt.STALLWAIT(stall=S.CFG, wait=wait),
+                  tt.CFGSHIFTMASK(keep_old=1, operation=3, mask_width=31, rotate=0, scratch=unit, word=base_word.word),
+                  tt.NOP(), dst_mask=0), *word]
     if not step: return pre + word
     setup.extend(pre)
     return tx(tt.SETADCZW(counters=adc,mask=5)) + word if step == 4 else word
@@ -290,20 +311,32 @@ class ProgramEmitter:
     return [self.dst_bank(dst, MATH), tx_config(cfg.MATH.fp32_dst_acc(int(wide(dst.dtype))), *cfg.addr_mod_sets(0)),
             *tx(*(move(t, i) for t in range(n) for i in range(0, r, step)), dst_mask=self._dst_mask(dst, granularity=effect(s).rows)), *tail]
 
-  def _emit_bcast(self, s:Mov) -> list[TxItem]:
+  def _emit_dst_move(self, s:Mov) -> list[TxItem]:
     x, out, B, M, T = s.src, s.dst, tt.Broadcast, cfg.MATH, cfg.THREAD
     kind = B(s.bcast)
     w, dm = wide(out.dtype), self._dst_mask(out, x, granularity=effect(s).rows)
     (nx, rx), (n, r) = (x.faces, x.rows), (out.faces, out.rows)
-    check(nx in (1, n) and nx <= 4 and x.dtype is out.dtype and kind is not B.NONE and s.row < rx,
-          f"invalid DstBcast {kind.name} row={s.row} of {x.shape} -> {out.shape}")
-    rows = [(16 * t_i + i, 2) for t_i in range(nx) for i in range(0, rx, 4)] if kind is B.COLUMN else [(16 * t_i + s.row, 0) for t_i in range(nx)]
-    to = [(16 * t_i + i, 16 * (t_i % nx) + (i if kind is B.COLUMN else s.row))
-          for t_i in range(n) for i in range(0, r, 4 if kind is B.COLUMN else 8)]
-    def move(lo:int) -> list[TxItem]:
-      return [self.dst_bank(x, MATH), *tx(*(tt.MOVD2B(lo16=lo, src=sr, rows=m, dst=self.dst_row(x) + sr) for sr, m in rows), dst_mask=dm),
-              self.dst_bank(out, MATH),
-              *tx(*(tt.MOVB2D(lo16=lo, src=sr, mode=int(kind) | (4 * (kind is B.COLUMN)), dst=self.dst_row(out) + dr) for dr, sr in to), dst_mask=dm)]
+    check(x.dtype is out.dtype, "a Dst move cannot convert data formats")
+    if s.regroup:
+      src,dest = (dst_rows(self.prog.bufs[v.buf],v) for v in (x,out))
+      check(len(src) == len(dest), "Dst row move changes element count")
+      # A temporary SrcB holds at most 64 rows. Match arbitrary row strides
+      # in either direction, including writes through a sliced row handle.
+      batches = [([(a,j,0) for j,a in enumerate(src[i:i+64])],[(b,j,0) for j,b in enumerate(dest[i:i+64])])
+                 for i in range(0,len(src),64)]
+    else:
+      check(nx in (1,n) and nx <= 4 and s.row < rx, f"invalid Dst broadcast {kind.name} row={s.row} of {x.shape} -> {out.shape}")
+      col = kind is B.COLUMN
+      load = [(self.dst_row(x)+16*t+i,16*t+i,2 if col else 0) for t in range(nx) for i in (range(0,rx,4) if col else (s.row,))]
+      store = [(self.dst_row(out)+16*t+i,16*(t%nx)+(i if col else s.row),int(kind) | (4*col))
+               for t in range(n) for i in range(0,r,4 if col else 8)]
+      batches = [(load,store)]
+    def move(lo):
+      words = []
+      for load,store in batches:
+        words += [self.dst_bank(x,MATH), *tx(*(tt.MOVD2B(lo16=lo,src=sr,rows=m,dst=d) for d,sr,m in load),dst_mask=dm),
+                  self.dst_bank(out,MATH), *tx(*(tt.MOVB2D(lo16=lo,src=sr,mode=m,dst=d) for d,sr,m in store),dst_mask=dm)]
+      return words
     pre = [tx_config(*cfg.addr_mod_sets(0)), *tx(tt.STALLWAIT(stall=S.MATH, wait=tt.Wait.SRCB_VLD), dst_mask=0)]
     post = tx(tt.SETRWC(release=2), dst_mask=0)
     if not w: return [tx_config(M.fp32_dst_acc(0)), *pre, *move(0), *post]
@@ -348,7 +381,8 @@ class ProgramEmitter:
     stream = repeat(count) if face is None else self._tx_loop(n,face)
     return [tx_config(*cfg.addr_mod_sets(7, dst_incr=step)), *stream, *drain, *tx(tt.SETRWC(mask=4), dst_mask=0)]
 
-  def _emit_sfpu(self, s:Sfpu, slots=None) -> list[TxItem]:
+  def _emit_sfpu(self, s:Sfpu, slots=None, owner=None) -> list[TxItem]:
+    owner = owner or s
     p = self.prog
     t, dst = s.thread, s.dst
     n, r = dst.faces, dst.rows
@@ -362,7 +396,7 @@ class ProgramEmitter:
       slots = slots or {}
       for v in halves.values():
         if not isinstance(v, Const) and v not in slots:
-          return [TxWhen(v.eq(i), self._emit_sfpu(s, {**slots, v:i})) for i in range(2)]
+          return [TxWhen(v.eq(i), self._emit_sfpu(s, {**slots, v:i}, owner)) for i in range(2)]
     def row(a): return self.dst_row(a) + (slots.get(halves[a], 0) * half_rows(a.dtype) if mixed else 0)
     out_row = row(dst)
     used_lregs = lregs_of(expr)
@@ -372,7 +406,7 @@ class ProgramEmitter:
     if isinstance(expr, LUnary) and isinstance(expr.x, LParam) and expr.x.slot == 0 and len(args) == 1 and s.span == 1:
       if args[0] == dst and not used_lregs:
         if (mac := sfpu_macro_for(expr.op, dst, avoid, t)) is not None:
-          return self._emit_sfpmacro(mac)
+          return self._emit_sfpmacro(replace(mac,origin=s.origin),owner)
       elif expr.op in SFPU_MACRO_OPS and dst.dtype is dtypes.float32:
         p._warn(f"out-of-place {expr.op}({args[0].render()} -> {dst.render()}) misses 1-3c/32 SFPLOADMACRO (run in-place for roofline)")
 
@@ -382,21 +416,21 @@ class ProgramEmitter:
         check(n == 1 or a.faces in (1,n), "incompatible SFPU face counts")
         check(a.rows >= r, "incompatible SFPU row counts")
     dm = self._dst_mask(dst,*views,granularity=4)
-    scalars = {i:a for i,a in enumerate(args) if isinstance(a,Sym)}
-    free = sorted(set(range(8)) - avoid - used_lregs, reverse=True)
-    check(len(scalars) <= len(free), "too many scalar args for SFPU LRegs")
-    regs = dict(zip(scalars,free))
-    param_dts = {u.slot:u.dtype for u in iter_lane(expr) if isinstance(u,LParam)}
-    expr = subst_lane(expr,{i:lreg(rg,param_dts.get(i,dtypes.int32)) for i,rg in regs.items()})
-    load_items = [it for i,rg in regs.items() for it in _load_lreg(rg,scalars[i])]
+    def fail(err):
+      names = ", ".join(a.buf.diagnostic if isinstance(a,View) else a.render() for a in args)
+      loc = s.origin or dst.buf.origin
+      issue = str(err).split(". Nothing")[0]
+      raise CompileError(f"TT: {loc}  {source_line(loc)}: {issue} (inputs: {names})") from err
+    try: expr,fmts,regs,avoid = prepare_lane(expr,args,p._pinned_lregs.get(t,set()))
+    except SFPUError as err: fail(err)
+    load_items = [it for i,rg in regs.items() for it in _load_lreg(rg,args[i])]
     again = {i for i,a in enumerate(args) if n > 1 and len(runs)>1 and isinstance(a,View) and a.faces == 1}
     can_ilv = len(runs)>1 and (len(runs)//n)%2 == 0 and not again and s.span == 1
-    fmts = [tt.SfpuFormat.INT32 if i in scalars else SFPU_FMT[a.dtype] for i,a in enumerate(args)]
     def comp(tile:int=0) -> Compiled:
-      addrs = [-1 if i in scalars else (row(a) - 16 * tile * (i in again)) & 1023 for i, a in enumerate(args)]
+      addrs = [-1 if i in regs else (row(a) - 16 * tile * (i in again)) & 1023 for i, a in enumerate(args)]
       try: return compile_sfpu(expr, addrs, fmts, [out_row + d for d in stores], SFPU_FMT[dst.dtype],
                                avoid=avoid, prefer_interleave=can_ilv)
-      except SFPUError as e: raise CompileError(f"TT: {e}") from e
+      except SFPUError as e: fail(e)
 
     sf = comp(0)
     for i,off in sf.loads:
@@ -410,6 +444,7 @@ class ProgramEmitter:
           check(a.dtype is dst.dtype and row(a)+addr not in written, "in-place SFPU would overwrite a later load")
           written.update(out_row+start+d for d in stores)
     setup, body, ln = sf.setup, sf.body, sf.lane
+    ilv = None
     if again:
       per = len(runs) // n
       bodies = [body, *(comp(i).body for i in range(1,n))]
@@ -428,6 +463,9 @@ class ProgramEmitter:
     else:
       ilv = interleave2(sf, avoid=avoid | used_lregs, d_addr=runs[1]) if can_ilv else None
       stream = self._sfpu_repeat(body, runs, n, r, dm, ln, ilv)
+    active = set().union(*(_word_lregs(w) for w in (ilv or body)))
+    prev = p.sfpu_stats.get(owner,(0,False,False))
+    p.sfpu_stats[owner] = (max(prev[0],len(active)),prev[1] or bool(ilv),False)
     bank = tx_config(cfg.THREAD.dst_offset(0)) if mixed else self.dst_bank(dst,t)
     return [bank,*load_items,*self._setup(setup,body,sf.resident),*stream]
 
@@ -442,14 +480,17 @@ class ProgramEmitter:
     shape, rows = src.shape[:-2], src.rows
     row, col = src.ndim-2 in s.axis, src.ndim-1 in s.axis
     v = LParam(0, src.dtype, "x")
+    signed_max = s.reduce == "max" and src.dtype is dtypes.i32
     def combine(a, b): return a + b if s.reduce == "add" else maximum(a,b)
     def fold(dst, tiles):
-      y = functools.reduce(combine, (lreg_at(v,t,r,bool(h)) for t in tiles
-                                     for r in range(0,rows if row else 1,4) for h in range(1+col)))
+      inputs = (lreg_at(v,t,r,bool(h)) for t in tiles for r in range(0,rows if row else 1,4) for h in range(1+col))
+      if signed_max: inputs = (order_key(x).bitcast(dtypes.f32) for x in inputs)
+      y = functools.reduce(combine, inputs)
       if row: y = fold_rows(y,s.reduce,min(4,rows))
       if col: y = fold_cols(y,s.reduce)
+      if signed_max: y = order_key(y.bitcast(dtypes.i32))
       span = 2 if col else 1
-      return self._emit_sfpu(Sfpu(dst,y,(src,),s.thread,span))
+      return self._emit_sfpu(Sfpu(dst,y,(src,),s.thread,span,origin=s.origin),owner=s)
 
     # Untouched tile axes use the hardware repeat. When only some tile
     # axes are folded, each output selects a different set of source faces.
@@ -461,11 +502,12 @@ class ProgramEmitter:
     dst = s.dst.reshape(-1,*s.dst.shape[-2:])
     return [word for i,tiles in enumerate(groups.values()) for word in fold(dst[i],tiles)]
 
-  def _emit_sfpmacro(self, s:SfpMacro) -> list[TxItem]:
+  def _emit_sfpmacro(self, s:SfpMacro, owner=None) -> list[TxItem]:
     dst, t, dm = s.dst, s.thread, self._dst_mask(s.dst, *s.args, granularity=4)
     n, r = dst.faces, dst.rows
     runs, offsets = self._sfpu_runs(dst, s.span)
     setup, body, drain = _macro(s, self.dst_row(dst), offsets)
+    self.prog.sfpu_stats[owner or s] = (len(set().union(*map(_word_lregs,body))),False,bool(s.seqs))
     dr = [TxSfpuDrain(drain)] if drain else []
     stream = self._sfpu_repeat(body, runs, n, r, dm, drain=dr)
     return [self.dst_bank(dst,t), *self._setup(setup,body), *stream]
@@ -582,9 +624,9 @@ class ProgramEmitter:
       return tx(tt.STALLWAIT(stall=S.MATH, wait=s.release * tt.Wait.SRCA_VLD), tt.CLEARDVALID(release=s.release), dst_mask=0)
     if isinstance(s, Mov):
       if isinstance(s.src, int): return self._emit_fill_bank(0, p.resolved[s].dtype) if t == UNPACK else self._emit_from_bank(s)
-      unit = int(s.dst == SRCB or bool(s.bcast))
+      unit = int(s.dst == SRCB or isinstance(s.dst,View))
       if t == UNPACK: return self._emit_fill_bank(unit, s.src.dtype)
-      return self._emit_bcast(s) if s.bcast else self._emit_movd2(s.src, unit, p.resolved[s].base)
+      return self._emit_dst_move(s) if isinstance(s.dst,View) else self._emit_movd2(s.src, unit, p.resolved[s].base)
     if isinstance(s,(Mvmul,Elw)): return self._emit_fpu(s)
     if isinstance(s, ZeroDst): return self._emit_zero_dst(s.dst)
     if isinstance(s, Sfpu): return self._emit_dst_reduce(s) if s.reduce else self._emit_sfpu(s)

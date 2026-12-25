@@ -4,13 +4,16 @@ import atexit
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from itertools import groupby
 from typing import Any
 import numpy as np
 from tinybh.card import Card, Cluster, Mem
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
-from tinybh.kernel.dsl import full, grid, kernel, load, output, pack, reg, shard
-from tinybh.kernel.view import Layout, ROW_MAJOR, Row, Spec, TILED, Tile, check_range
+from tinybh.kernel.dsl import dram, dst, noc, pack, unpack
+from tinybh.kernel.trace import grid, kernel, loop, on
+from tinybh.kernel.topology import core, shard
+from tinybh.kernel.view import Layout, Mut, Spec, TILED, check_range, storage_bytes, storage_shape
 from tinybh.queue import CommandGraph, _capture
 
 _NP_TO_DT: dict[Any, DType] = {
@@ -74,21 +77,31 @@ def l1_scope():
     for mem in local: mem.free()
 
 def _blocks(x):
-  rows = 16 if x.numel % 256 == 0 else 1
-  width = next(n for n in (4,2,1) if x.numel % (n*rows*16) == 0)
-  return x.reshape((Tile if rows == 16 else Row)[x.dtype, -1, width])
+  height = 16 if x.numel % 256 == 0 else 1
+  width = next(n for n in (4,2,1) if x.numel % (n*height*16) == 0)
+  return x.flatten().as_faces(rows=height).chunk(width)
 
 @kernel(cores=grid().workers)
-def _zero(dst:Spec):
-  blocks = _blocks(dst)
-  zero = pack(full(blocks[0].spec, 0))
-  for i in shard(blocks.tiles[0]): blocks[i] = zero
+def _zero(out:Mut[Spec], *, owners=None):
+  tiles = _blocks(out)
+  if owners is None:
+    zero = pack(dst.alloc(tiles[0].spec))
+    for i in shard(tiles.tiles[0]): noc.write(zero,to=tiles[i])
+  else:
+    active = core.id < 0
+    for used,ids in groupby(range(grid().workers),lambda i: owners >> i & 1):
+      if used:
+        ids = list(ids)
+        active |= (core.id >= ids[0]) & (core.id <= ids[-1])
+    with on(active):
+      zero = dst.alloc(tiles[0].spec)
+      for i in loop(tiles.tiles[0]): pack(zero,to=tiles[i])
 
 @kernel(cores=grid().workers)
 def _cast(src:Spec, *, dtype):
-  out = output(replace(src.spec, dtype=dtype))
+  out = dram.alloc(replace(src.spec,dtype=dtype))
   x, y = _blocks(src), _blocks(out)
-  for i in shard(x.tiles[0]): y[i] = reg(load(x[i]))
+  for i in shard(x.tiles[0]): noc.write(pack(unpack.dst(noc.read(x[i])),dtype=dtype),to=y[i])
   return out
 
 Shape = tuple[int,...] | int | Spec
@@ -105,10 +118,10 @@ def _storage(shape:Shape, dtype=None, layout=None, space=None) -> Spec:
 
 class Tensor:
   """Handle to a Blackhole DRAM/persistent-L1 allocation (`Mem`), or an abstract offline tensor (`mem=None`)."""
-  __slots__ = ("mem", "shape", "dtype", "space", "name", "storage", "layout", "_value_range", "core_mask", "pad")
+  __slots__ = ("mem", "shape", "dtype", "space", "name", "storage", "layout", "_value_range", "core_mask", "valid")
   def __init__(self, mem:Mem|None, shape:tuple[int, ...], dtype:DType=dtypes.float32,
-               space:AddrSpace=AddrSpace.GLOBAL, name:str="", *, layout=TILED, value_range=None, cores=None, pad=None):
-    self.pad = pad
+               space:AddrSpace=AddrSpace.GLOBAL, name:str="", *, layout=TILED, value_range=None, cores=None, valid=None):
+    self.valid = valid
     check_range(dtype, value_range)
     if not shape or any(type(n) is not int or n <= 0 for n in shape): raise ValueError(f"invalid tensor shape {shape}")
     if not isinstance(layout, Layout): raise TypeError("expected TILED or ROW_MAJOR")
@@ -126,23 +139,20 @@ class Tensor:
   @property
   def value_range(self): return self._value_range
   @property
-  def logical_shape(self): return self.pad.logical(self.shape,self.layout) if self.pad else self.shape
+  def logical_shape(self): return self.valid.logical(self.shape) if self.valid else self.shape
 
   def _contract(self):
-    if self.pad and self.pad.fill is not None:
-      tail = self.shape[-4:] if self.layout is ROW_MAJOR else self.shape[-2:]
-      return self.dtype, self.value_range, self.layout, tail, self.pad
     if self.value_range: return self.dtype, self.value_range
 
   def _check_contract(self):
     if self.mem is not None and self.mem.space != "pending" and (contract := self._contract()):
       root = self.mem.root
-      stride = self.dtype.itemsize * (prod(contract[3]) if len(contract)>2 else 1)
+      stride = self.dtype.itemsize
       if root._contract != contract or (self.mem.addr-root.addr) % stride:
-        raise ValueError("value_range or padding must be verified on upload or by the producing kernel")
+        raise ValueError("value_range must be verified on upload or by the producing kernel")
 
-  def _certify(self, bounds, pad):
-    self._value_range, self.pad = bounds, pad
+  def _certify(self, bounds, valid):
+    self._value_range, self.valid = bounds, valid
     if self.mem is not None: self.mem.root._contract = self._contract()
 
   @property
@@ -154,11 +164,13 @@ class Tensor:
   @property
   def numel(self) -> int: return int(prod(self.shape))
   @property
-  def nbytes(self) -> int: return self.numel * self.dtype.itemsize
+  def nbytes(self) -> int: return storage_bytes(self.shape,self.dtype)
+  tiles = property(lambda self: self.arg_spec().tiles)
+  face = property(lambda self: self.arg_spec().face)
 
   def arg_spec(self, name:str="") -> Spec:
     self._check_contract()
-    return Spec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.value_range, self.core_mask, self.pad)
+    return Spec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.value_range, self.core_mask, self.valid)
 
   def view(self, *shape:int, dtype:DType|None=None) -> Tensor:
     """Zero-copy typed/tiled metadata view over the same DRAM/L1 allocation."""
@@ -166,16 +178,15 @@ class Tensor:
     shp = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
     if shp.count(-1) > 1 or any(d == 0 or d < -1 for d in shp): raise ValueError(f"invalid shape {shp}")
     if -1 in shp:
-      known = int(prod([d for d in shp if d != -1])) * dt.itemsize
+      known = storage_bytes(tuple(1 if d == -1 else d for d in shp),dt)
       if self.nbytes % known != 0: raise ValueError(f"cannot view {self.nbytes} B as {shp} {dt.name}")
       shp = tuple(self.nbytes // known if d == -1 else int(d) for d in shp)
     else:
       shp = tuple(int(d) for d in shp)
-    if int(prod(shp)) * dt.itemsize != self.nbytes:
+    if storage_bytes(shp,dt) != self.nbytes:
       raise ValueError(f"cannot view {self.shape} {self.dtype.name} ({self.nbytes} B) as {shp} {dt.name}")
-    n = 4 if self.layout is ROW_MAJOR and len(self.shape) >= 4 else 2
-    if self.pad and (dt is not self.dtype or self.shape[-n:] != shp[-n:]): raise ValueError("view changes a padded face")
-    view = Tensor(self.mem, shp, dt, self.space, self.name, layout=self.layout, cores=self.core_mask, pad=self.pad,
+    if self.valid and (dt is not self.dtype or self.shape != shp): raise ValueError("view changes a padded face")
+    view = Tensor(self.mem, shp, dt, self.space, self.name, layout=self.layout, cores=self.core_mask, valid=self.valid,
                   value_range=self.value_range if dt == self.dtype else None)
     view.storage = self.storage
     return view
@@ -183,7 +194,7 @@ class Tensor:
   @classmethod
   def abstract(cls, shape:Shape, dtype:DType|None=None, *, space=None, name:str="", layout=None, **meta) -> Tensor:
     s = _storage(shape,dtype,layout,space)
-    meta.setdefault("pad",s.pad)
+    meta.setdefault("valid",s.valid)
     meta.setdefault("cores",s.core_mask)
     meta.setdefault("value_range",s.value_range)
     return cls(None,s.shape,s.dtype,s.space,name or s.name,layout=s.layout,**meta)
@@ -195,16 +206,16 @@ class Tensor:
   @classmethod
   def empty(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
     s = _storage(shape,dtype,layout,AddrSpace.GLOBAL)
-    mem = get_card(device).alloc_dram(prod(s.shape)*s.dtype.itemsize)
-    return cls(mem,s.shape,s.dtype,layout=s.layout,pad=replace(s.pad,fill=None) if s.pad else None)
+    mem = get_card(device).alloc_dram(s.nbytes)
+    return cls(mem,s.shape,s.dtype,layout=s.layout,valid=s.valid)
 
   @classmethod
   def l1(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None, cores=None) -> Tensor:
     s = _storage(shape,dtype,layout,AddrSpace.LOCAL)
     if cores is None: cores = s.core_mask
-    mem = get_card(device).alloc_l1(prod(s.shape)*s.dtype.itemsize, cores)
+    mem = get_card(device).alloc_l1(s.nbytes, cores)
     if (scope := _scope.get()) is not None: scope.append(mem)
-    return cls(mem,s.shape,s.dtype,s.space,layout=s.layout,cores=cores,pad=replace(s.pad,fill=None) if s.pad else None)
+    return cls(mem,s.shape,s.dtype,s.space,layout=s.layout,cores=cores,valid=s.valid)
 
   def free(self):
     if _capture.get() is not None: raise ValueError("cannot free a tensor during graph capture")
@@ -218,13 +229,20 @@ class Tensor:
       dtype = _NP_TO_DT.get(arr.dtype.type)
       if dtype is None: raise TypeError(f"unsupported numpy dtype {arr.dtype}")
     s = _storage(arr.shape if shape is None else shape,dtype,layout,AddrSpace.GLOBAL)
-    physical,dt,pad = s.shape,s.dtype,s.pad
+    physical,dt,valid = storage_shape(s.shape,s.dtype),s.dtype,s.valid
     if value_range is None: value_range = s.value_range
-    if pad:
+    if valid and dt not in dtypes.bfps:
       logical = s.logical_shape
       if arr.shape != logical: raise ValueError(f"expected a logical array of shape {logical}")
-      if pad.fill != 0: raise ValueError("host uploads require zero padding")
-      arr = np.pad(arr,[(0,n-m) for m,n in zip(logical,physical)])
+      rank = len(valid.extent)
+      if rank == 1:
+        arr = np.pad(arr,[(0,0)]*(arr.ndim-1)+[(0,prod(physical[-3:])-logical[-1])])
+      else:
+        nr,nc = valid.grid(physical)
+        h,w = physical[-2:]
+        arr = np.pad(arr,[(0,0)]*(arr.ndim-2)+[(0,nr*h-logical[-2]),(0,nc*w-logical[-1])])
+        arr = arr.reshape(*logical[:-2],nr,h,nc,w).swapaxes(-3,-2)
+      arr = np.ascontiguousarray(arr.reshape(physical))
     if int(prod(physical)) * dt.itemsize != arr.nbytes:
       raise ValueError(f"from_numpy: array has {arr.nbytes} B, shape {physical} {dt.name} needs {int(prod(physical)) * dt.itemsize} B")
     check_range(dt, value_range)
@@ -236,34 +254,57 @@ class Tensor:
     g = CommandGraph()
     g.copy(t.mem, memoryview(arr))
     g.compile().run(wait=True)
-    t._certify(value_range,pad)
+    t._certify(value_range,valid)
     return t
 
   @classmethod
   def zeros(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
     s = _storage(shape,dtype,layout,AddrSpace.GLOBAL)
-    if s.layout is TILED and not s.pad and s.dtype in (dtypes.f32, dtypes.bf16, dtypes.f16) and prod(s.shape) % 16 == 0:
-      dst = cls.empty(s,device=device)
-      _zero(dst)
-      return dst
-    return cls.from_numpy(np.zeros(s.logical_shape,dtype=_DT_TO_NP[s.dtype]),shape=s,device=device)
+    if s.value_range is not None:
+      return cls.from_numpy(np.zeros(s.logical_shape,dtype=_DT_TO_NP[s.dtype]),shape=s,device=device)
+    return cls.empty(s,device=device).zero_()
+
+  def zero_(self) -> Tensor:
+    """Clear this storage, preserving its address, aliases and compiled graph bindings."""
+    if self.value_range is not None: raise ValueError("cannot zero a tensor with verified value_range")
+    local = self.space is AddrSpace.LOCAL
+    if self.nbytes % 32:
+      if local: raise ValueError("zero_ for L1 requires a whole number of 32-byte rows")
+      if not self.is_abstract:
+        graph = _capture.get() or CommandGraph()
+        graph.copy(self.mem,bytearray(self.nbytes),nbytes=self.nbytes)
+        if _capture.get() is None: graph.compile().run(wait=True)
+      return self
+    # Positive zero has the same all-zero bits in every storage format. A
+    # raw row view clears inactive lanes and packed exponent bytes too.
+    dt = dtypes.f32 if self.nbytes % 64 == 0 else dtypes.bf16
+    raw = Tensor(self.mem,(self.nbytes//(16*dt.itemsize),1,16),dt,self.space,cores=self.core_mask)
+    raw.storage = self.storage
+    owners = self.core_mask if self.core_mask is not None else (1 << grid().workers)-1
+    _zero(raw,owners=owners if local else None)
+    return self
 
   def cast(self, dtype:DType) -> Tensor:
     """Convert dense tiled floats using Blackhole pack rounding."""
     if dtype is self.dtype: return self
     floats = (dtypes.f32, dtypes.bf16)
-    if (self.space is not AddrSpace.GLOBAL or self.layout is not TILED or self.pad or self.numel % 16
+    if (self.space is not AddrSpace.GLOBAL or self.layout is not TILED or self.valid or self.numel % 16
         or self.dtype not in floats or dtype not in floats):
       raise ValueError("cast requires dense tiled FP32/BF16 DRAM and complete rows")
-    return _cast(self, dtype=dtype)
+    return _cast(self.view(-1,1,16), dtype=dtype).view(self.shape)
 
   def numpy(self) -> np.ndarray:
     if self.space is not AddrSpace.GLOBAL: raise ValueError("cannot read L1 Tensor directly; copy to DRAM first")
-    out = np.empty(self.shape, dtype=_DT_TO_NP[self.dtype])
+    out = np.empty(storage_shape(self.shape,self.dtype), dtype=_DT_TO_NP[self.dtype])
     g = CommandGraph()
     g.copy(memoryview(out), self.mem)
     g.compile().run(wait=True)
-    return out[tuple(slice(n) for n in self.logical_shape)] if self.pad else out
+    if not self.valid or self.dtype in dtypes.bfps: return out
+    if len(self.valid.extent) == 1: return out.reshape(*self.logical_shape[:-1],-1)[...,:self.logical_shape[-1]]
+    nr,nc = self.valid.grid(self.shape)
+    h,w = self.shape[-2:]
+    dense = out.reshape(*self.logical_shape[:-2],nr,nc,h,w).swapaxes(-3,-2).reshape(*self.logical_shape[:-2],nr*h,nc*w)
+    return dense[...,:self.logical_shape[-2],:self.logical_shape[-1]]
 
   def to(self, device:int|str|Card, *, via:str|None=None) -> Tensor:
     dst = Tensor.empty(self.shape, self.dtype, device=device, layout=self.layout)
@@ -271,7 +312,7 @@ class Tensor:
     g = CommandGraph(cl)
     g.copy(dst.mem, self.mem, via=via)
     g.compile().run(wait=True)
-    dst._certify(self.value_range,self.pad)
+    dst._certify(self.value_range,self.valid)
     return dst
 
   def __repr__(self) -> str:
