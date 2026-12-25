@@ -8,10 +8,10 @@ from tinybh.helpers import getenv, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.abi import (ARENA_MIN, CP_NOC, CP_RING, DATA_BASE, DMA_NCRISC_BASE, DMA_RING, DRAM_BANKS_ADDR,
                                 DRAM_BASE, DRAM_PAGE, ERISC_CODE, ERISC_PC, ERISC_RESET, ETH_X, FW_ABI_VERSION,
-                                FW_SUPPORTED_BANKS, GRID_X, L1_END, L1Overflow, LINK_BOX, LINK_LINKS, LINK_NOC,
-                                LINK_RANK, PKT_COPY, PKT_SIGNAL, PKT_SIZE, PKT_WAIT, QUEUE_ABI, QUEUE_FW_BASE, READY,
-                                RING_DEPTH, RING_ENTRY, STAGE_CHUNK, STAGE_SLOTS, STATE, STATE_SIZE, WORKER_BASE,
-                                WORK_READY, WPTR)
+                                FW_SUPPORTED_BANKS, GRID_X, KERNEL_CTRL, L1_END, L1Overflow, LINK_BOX, LINK_LINKS,
+                                LINK_NOC, LINK_RANK, NCRISC_GO, PKT_COPY, PKT_SIGNAL, PKT_SIZE, PKT_WAIT, QUEUE_ABI,
+                                QUEUE_FW_BASE, READY, RING_DEPTH, RING_ENTRY, STAGE_CHUNK, STAGE_SLOTS, STATE,
+                                STATE_SIZE, STEP_EPOCH, TRISC_BOOT, WORKER_BASE, WORK_READY, WPTR)
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
 from tinybh.runtime.sys import Allocator, FileIOInterface, MMIOInterface, probe_sysfs, visible_cards
 
@@ -385,10 +385,40 @@ class Card:
 
   def sync(self): self.wait_signal(self.tl, int(self.tl[1]), 0)
 
+  def hang_report(self, *, max_workers:int=8) -> str:
+    """Best-effort CP, DMA, and worker status snapshot read over PCIe/NoC on timeout."""
+    errors = 0
+    def read(core, addr:int) -> int|None:
+      nonlocal errors
+      try: return int(self.read32(core, addr))
+      except Exception: errors += 1; return None
+    fmt = lambda v: "?" if v is None else str(v) if v < 10 else hex(v)
+    fields = lambda st: " ".join(f"{k}={fmt(v)}" for k, v in st.items())
+    lines = ["Blackhole hang snapshot"]
+    for name, core in (("CP", self.cp), ("DMA", self.dma)):
+      lines.append(f"  {name} {core} {fields({k: read(core, a) for k, a in (('WPTR', WPTR), ('RPTR', WPTR + 4), ('READY', READY))})}")
+    status = (("WORK_READY", WORK_READY), ("STEP_EPOCH", STEP_EPOCH), ("NCRISC_GO", NCRISC_GO), ("TRISC_BOOT", TRISC_BOOT), ("SOFT_RESET", SOFT_RESET))
+    idle, stuck, unknown = 0, [], []
+    for core in self.workers:
+      st = {k: read(core, a) for k, a in status}
+      if st["WORK_READY"] == 0 or st["STEP_EPOCH"] or st["NCRISC_GO"] or st["TRISC_BOOT"] == 0 or st["SOFT_RESET"]: stuck.append((core, st))
+      elif None in st.values(): unknown.append(core)
+      else: idle += 1
+    lines.append(f"  workers: {idle} idle, {len(stuck)} stuck, {len(unknown)} unknown")
+    if unknown: lines.append("  unreadable: " + ", ".join(map(str, unknown)))
+    for core, st in stuck[:max(0, max_workers)]:
+      lines.append(f"  {core} {fields(st)}")
+      before = errors
+      counters = [f"{a:#x}={fmt(v)}" for a in range(KERNEL_CTRL, KERNEL_CTRL + 0x100, 4) if (v := read(core, a))]
+      if errors > before: counters.append(f"{errors - before} unreadable")
+      lines.append("    CB: " + (" ".join(counters) or "all zero"))
+    if len(stuck) > max_workers: lines.append("  other stuck: " + ", ".join(str(c) for c, _ in stuck[max_workers:]))
+    if errors: lines.append(f"  {errors} read errors (?)")
+    return "\n".join(lines)
+
   def on_hang(self):
-    from tinybh.tools.debug import collect_hang_report
     msg = f"{self.name} hang detected (timeout {self.timeout_s * 1000:.0f} ms)"
-    try: msg += f"\n{self.name}: {collect_hang_report(self)}"
+    try: msg += f"\n{self.name}: {self.hang_report()}"
     except Exception as e: msg += f"\n{self.name} hang snapshot failed: {e!r}"
     raise RuntimeError(msg)
 

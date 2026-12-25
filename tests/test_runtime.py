@@ -10,12 +10,12 @@ import tinybh
 from tinybh.autogen import cfg, rv32, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.kernel.asm import A0, RInst, RV32Builder, assemble_rv32
-from tinybh.runtime import (Allocator, CommandGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300, Program, tile,
+from tinybh.runtime import (Allocator, Card, CommandGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300, Program, tile,
                             worker_x, worker_y)
 from tinybh.runtime.abi import FW_WAIT, KERNEL_CTRL, L1_END, PROG_DMA_ONLY
 from tinybh.runtime.graph import _capture
 from tinybh.runtime.tensor import ROW_MAJOR, TILED, ShardPlan, Tensor, TensorSpec
-from tinybh.tools import debug, disasm, pmc, viz
+from tinybh.tools import disasm, pmc, viz
 
 class TestAutogen(unittest.TestCase):
   def test_tensix_roundtrip_and_effects(self):
@@ -209,7 +209,7 @@ class TestRuntimeAndTools(unittest.TestCase):
     class MockIface:
       cp = (14, 10); dma = (14, 11); workers = [(1, 2)]
       def read32(self, core, addr): return {0x34: 1, 0x3c: 1, 0xa0: 1}.get(addr, 0)
-    self.assertIn("1 idle, 0 stuck", debug.collect_hang_report(MockIface()))
+    self.assertIn("1 idle, 0 stuck", Card.hang_report(MockIface()))
     self.assertEqual(viz.render_overview([]), "VIZ trace is empty")
 
   def test_jit_auto_param_patching(self):
