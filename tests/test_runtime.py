@@ -9,7 +9,7 @@ from safetensors.numpy import save_file
 import tinybh
 from tinybh.autogen import cfg, rv32, tensix as tt
 from tinybh.dtype import dtypes
-from tinybh.kernel.asm import A0, RInst, RV32Builder, assemble_rv32
+from tinybh.asm import A0, RInst, RV32Builder, assemble_rv32
 from tinybh.runtime import (Allocator, Card, CommandGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300, Program, tile,
                             worker_x, worker_y)
 from tinybh.runtime.abi import KERNEL_CTRL, L1_END, PROG_DMA_ONLY

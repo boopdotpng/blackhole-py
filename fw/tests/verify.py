@@ -1,7 +1,7 @@
 """Cross-check the Python wire contract with RV32 layout and linked images."""
 import argparse, pathlib, struct, subprocess
 from tinybh.arch import GRID_ROWS
-from tinybh.kernel.firmware import SERVICES
+from tinybh.asm import SERVICES
 from tinybh.autogen.rv32 import jal
 from tinybh.runtime import abi
 

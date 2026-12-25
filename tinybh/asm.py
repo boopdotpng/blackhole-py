@@ -1,17 +1,48 @@
-"""RV32IM builder, linear-scan register allocation, branch relaxation, and encoding."""
+"""RV32IM builder, worker firmware calls, linear-scan register allocation, branch relaxation, and encoding."""
 from __future__ import annotations
 import struct
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, replace
+from enum import Flag, auto
 from itertools import accumulate, count
 from tinybh.autogen.rv32 import (BR_TBL as _BR_TBL, I_TBL as _I_TBL, LD_TBL as _LD_TBL, R_TBL as _R_TBL, REG_NAMES,
                                  SH_TBL as _SH_TBL, ST_TBL as _ST_TBL, enc_b as _b, enc_i as _i, enc_r as _r,
                                  enc_s as _s, fence, fits12 as _fits12, jal, jalr, li_words as _li_words,
                                  lui, split_addr as _split_addr)
 from tinybh.helpers import round_up
-from tinybh.kernel.firmware import FirmwareCalls, SERVICES, Service
+from tinybh.runtime import abi
 from tinybh.runtime.abi import CORE_ID, CORE_X, CORE_Y, FW_WAIT
+
+# ---- Worker jump-table services ----
+
+class Effect(Flag):
+  """Conservative effects, including work performed when retiring queued transfers."""
+  READ_L1 = auto()
+  WRITE_L1 = auto()
+  NOC = auto()
+  LINK = auto()
+  POST = auto()
+  WAIT = auto()
+
+@dataclass(frozen=True, slots=True)
+class Service:
+  name: str
+  argc: int
+  effects: Effect
+
+_L1 = Effect.READ_L1 | Effect.WRITE_L1
+_QUEUE = _L1 | Effect.NOC
+SERVICES = {
+  abi.FW_WAIT:     Service("FW_WAIT", 2, _QUEUE | Effect.WAIT),
+  abi.FW_ATOMIC:   Service("FW_ATOMIC", 4, _QUEUE | Effect.POST | Effect.WAIT),
+  abi.FW_BCAST:    Service("FW_BCAST", 5, _QUEUE | Effect.POST | Effect.WAIT),
+  abi.FW_SEND:     Service("FW_SEND", 6, _QUEUE | Effect.POST),
+  abi.FW_STREAM:   Service("FW_STREAM", 2, _QUEUE | Effect.POST | Effect.WAIT),
+  abi.FW_EXCHANGE: Service("FW_EXCHANGE", 5, _QUEUE | Effect.LINK | Effect.WAIT),
+}
+
+# ---- Registers & instructions ----
 
 @dataclass(frozen=True, slots=True)
 class PReg:
@@ -74,8 +105,27 @@ class RInst:
 def render_asm(insts:list[RInst]) -> str:
   return "\n".join(i.render() if i.op == "label" else "  " + i.render() for i in insts)
 
+class _FirmwareCalls:
+  """Worker jump-table intrinsics bound to an RV32Builder (`b.fw.*`)."""
+  __slots__ = ("_b",)
+  def __init__(self, b:RV32Builder): self._b = b
+  def wait(self, addr:Reg|int, target:Reg|int): self._b._fw_call(abi.FW_WAIT, addr, target)
+  def drain(self): self.wait(0, 0)
+  def atomic(self, addr:Reg|int, coord_niu:Reg|int, delta:Reg|int=1, response:Reg|int=0):
+    if isinstance(coord_niu, int) and coord_niu & ~0x01000FFF: raise ValueError("expected a 12-bit coordinate and NIU bit 24")
+    if isinstance(addr, int) and addr & 3: raise ValueError("atomic address must be word aligned")
+    if isinstance(response, int) and response & 15: raise ValueError("atomic response must be 16-byte aligned")
+    self._b._fw_call(abi.FW_ATOMIC, addr, coord_niu, delta, response)
+  def bcast(self, addr:Reg|int, size:Reg|int, rect_niu:Reg|int, sent:Reg|int=0, value:Reg|int=0):
+    self._b._fw_call(abi.FW_BCAST, addr, size, rect_niu, sent, value)
+  def send(self, coord:Reg|int, dst:Reg|int, src:Reg|int, size:Reg|int, flag:Reg|int=0, value:Reg|int=0):
+    self._b._fw_call(abi.FW_SEND, coord, dst, src, size, flag, value)
+  def stream(self, descriptors:Reg|int, count:Reg|int=1): self._b._fw_call(abi.FW_STREAM, descriptors, count)
+  def exchange(self, src:Reg|int, dst:Reg|int, size:Reg|int, workers:Reg|int, desc:Reg|int):
+    self._b._fw_call(abi.FW_EXCHANGE, src, dst, size, workers, desc)
+
 class RV32Builder:
-  """Flat RV32IM instruction emitter."""
+  """Flat RV32IM + worker firmware instruction emitter."""
   def __init__(self):
     self.insts: list[RInst] = []
     self._v, self._l = count(), count()
@@ -97,7 +147,7 @@ class RV32Builder:
   def st(self, base:Reg, val:Reg, off:int, op:str="sw"): self.insts.append(RInst(op, rs1=base, rs2=val, imm=off))
 
   @property
-  def fw(self) -> FirmwareCalls: return FirmwareCalls(self)
+  def fw(self) -> _FirmwareCalls: return _FirmwareCalls(self)
 
   def _fw_call(self, addr:int, *args:Reg|int):
     if not all(isinstance(a, (int, PReg, VReg)) for a in args): raise TypeError("expected a register or integer")

@@ -96,7 +96,7 @@ shown below. A drain only sets `a0` to zero because the firmware ignores the tar
 case. The service table records argument counts and conservative side effects.
 
 ```python
-from tinybh.kernel import RV32Builder, assemble_rv32
+from tinybh.asm import RV32Builder, assemble_rv32
 from tinybh.runtime import abi
 
 def build_worker(peer_coord):

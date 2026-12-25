@@ -6,8 +6,7 @@ from enum import Enum
 from types import SimpleNamespace
 from tinybh.autogen import cfg, rv32, tensix
 from tinybh.autogen.rv32 import rv_decode
-from tinybh.kernel.asm import CALL_CLOBBERS
-from tinybh.kernel.firmware import SERVICES
+from tinybh.asm import CALL_CLOBBERS, SERVICES
 from tinybh.runtime import abi
 from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, PROG_HDR_BYTES
 

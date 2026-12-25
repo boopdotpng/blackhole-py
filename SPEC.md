@@ -1,6 +1,6 @@
 # TinyBH v4 Compiler & Formal Spec Architecture
 
-> Status: **v4 architecture** — slim `tinygrad/` spec frontend, `bfp8`/`bfp4`/`tf32`, `SpecGraph.check()`, and offline `inkling`/`gdn` model references landed; compiler rewrite (`tinybh/kernel/`) starts at M0.
+> Status: **v4 architecture** — slim `tinygrad/` spec frontend, `bfp8`/`bfp4`/`tf32`, `SpecGraph.check()`, and offline `inkling`/`gdn` model references landed; compiler rewrite (`tinybh/compiler/`) starts at M0.
 
 ---
 
@@ -42,7 +42,7 @@ Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM a
 
 ---
 
-## 3. Unified UOp IR (`tinybh/kernel/uop.py`)
+## 3. Unified UOp IR (`tinybh/compiler/uop.py`)
 
 One shared representation runs from high-level `@kernel` tracing all the way down to machine emission and formal lifting:
 
@@ -65,7 +65,7 @@ One shared representation runs from high-level `@kernel` tracing all the way dow
 | **Writeback** | `PACK(dst, src, mode)` | Format conversion, rounding, valid lanes, ReLU, and conditional L1 accumulation (`add=pred`). |
 | **Sync (pre-split)** | `SYNC(src, dst, kind, credits, reason)` | First-class ordering op kept in the single ordered stream until the 5-RISC split (Section 4). |
 | **Protocol (post-split)** | `WAIT(chan)`, `SIGNAL(chan)`, `DRAIN(unit)` | Emitted by splitting `SYNC` across streams (or authored directly in `exact=True` overrides). |
-| **Machine** | `CFG(field, val)`, `TX(inst, relocs)`, `FW(call, args)`, `RV(inst)` | Hardware instructions from `autogen/tensix.py`, `autogen/cfg.py`, and `kernel/asm.py`. Symbolic `relocs` (`row`, `release`, `addr_mod`, `slot`) stay unbound until emission. |
+| **Machine** | `CFG(field, val)`, `TX(inst, relocs)`, `FW(call, args)`, `RV(inst)` | Hardware instructions from `autogen/tensix.py`, `autogen/cfg.py`, and `tinybh/asm.py`. Symbolic `relocs` (`row`, `release`, `addr_mod`, `slot`) stay unbound until emission. |
 
 ---
 
@@ -140,7 +140,7 @@ PACK     l1_out <- dst                           # TRISC2
 - **Stage 2 (`select.py`)**: Every op's **exact mathematical and numerical meaning** is now explicit in the IR (fidelity, accumulator dtype, `f32 → tf32_src` hops, SFPU approximation formula, valid-lane masking, user `impl=` expansions). This is the exact boundary where the **Formal Spec Checker** (Section 6) lifts and checks kernels!
 - **Stage 3 (`place.py`)**: Assigns L1 byte offsets, ring depths, and Dst ping-pong halves/rows (preferring reuse that already satisfies existing ordering to avoid extra alias `SYNC`s). Inserts `SYNC` ops into the single ordered list, then runs the independent race/credit check.
 - **Stage 4 (`split.py`)**: Projects each `RANGE`/`IF` onto the streams that participate in it and lowers each `SYNC` into `DValid`, hardware semaphore `0..7`, `KERNEL_CTRL` L1 counter, or eligible `FW_STREAM` descriptors.
-- **Stage 5 (`emit.py`, `hazard.py`, `asm.py`)**: Binds symbolic relocations (`row`, `release`, `addr_mod`, L1 addresses, semaphore/counter slots), diffs & hoists `CFG` writes (never across `exact=True`), inserts `STALLWAIT`/`SFPNOP` via single-pass cached loop transfer summaries, compresses eligible runs to `REPLAY`/`MOP`, verifies Tensix hardware hazards using `autogen/tensix.py` metadata (`bank_effects`, `lreg_reads`/`lreg_writes`, `sem_mask`, `writes_cfg`, `check_hw()`), lowers RV32 via [asm.py](tinybh/kernel/asm.py), validates ABI limits (`ARG_BYTES`, `CTRL_MAX`, `PROG_MAX_BYTES`, L1 scratch budget), and packs the PIC binary with `Program.pack()`.
+- **Stage 5 (`emit.py`, `hazard.py`, `asm.py`)**: Binds symbolic relocations (`row`, `release`, `addr_mod`, L1 addresses, semaphore/counter slots), diffs & hoists `CFG` writes (never across `exact=True`), inserts `STALLWAIT`/`SFPNOP` via single-pass cached loop transfer summaries, compresses eligible runs to `REPLAY`/`MOP`, verifies Tensix hardware hazards using `autogen/tensix.py` metadata (`bank_effects`, `lreg_reads`/`lreg_writes`, `sem_mask`, `writes_cfg`, `check_hw()`), lowers RV32 via [asm.py](tinybh/asm.py), validates ABI limits (`ARG_BYTES`, `CTRL_MAX`, `PROG_MAX_BYTES`, L1 scratch budget), and packs the PIC binary with `Program.pack()`.
 
 ---
 
@@ -185,9 +185,14 @@ tr.precision   # deviations from best-case Blackhole precision
 tr.summary()   # kernels, SYNCs, L1/Dst footprint, per-RISC code sizes
 
 # 2. Check standalone @kernel or multi-kernel function against a Tensor reference
-check(my_mlp, mlp_block, X, W1, W2).assert_ok()                 # exact math + best-case Blackhole precision
-check(my_mlp, mlp_block, X, W1, W2, fidelity=2).assert_ok()     # allow HiFi2 matmuls (e.g. inference)
+#    (raises on math mismatch or best-case precision deviation; returns CheckResult on pass)
+check(my_mlp, mlp_block, X, W1, W2)                             # exact math + best-case Blackhole precision
+check(my_mlp, mlp_block, X, W1, W2, fidelity=2)                 # allow HiFi2 matmuls (e.g. inference)
 check(my_step, train_step, X, Y, W1, W2, tol=1e-3, data=batch)  # budgeted drift vs best-case Blackhole
+
+#    Or construct the Tensor SpecGraph explicitly:
+ref = lower_spec(mlp_block(X.to_tensor(0), W1.to_tensor(1), W2.to_tensor(2)))
+ref.check(trace(my_mlp, X, W1, W2).math)
 
 # 3. Compare two implementations directly (hillclimbing / refactoring / impl= / exact=True)
 cmp = compare(matmul_v1, matmul_v2, A, B)                       # offline: math EQUAL + precision diff + static delta
@@ -251,17 +256,17 @@ Every lowering stage produces an inspectable, editable `KernelProgram` that feed
 ```
 tinybh/
   autogen/      Hardware ISA tables: tensix.py, cfg.py, rv32.py
+  asm.py        Standalone RV32IM builder, FW_* calls, regalloc, branch relax, encode
   runtime/      Silicon runtime: card.py, graph.py (@jit + 64B CP/DMA), buffer.py (Buffer/ShardPlan),
                 cluster.py (ETH + PCIe rings), grid.py (SKU/harvesting), abi.py, sys.py
-  kernel/       v4 compiler:
-                  uop.py       Pure Val DAG (interval bounds) + ordered Op list + printer
-                  dsl.py       @kernel frontend, KernelProgram staged API, Stage 1 checks
-                  select.py    Stage 2: move expansion, SFPU fusion/LReg/macro, fidelity, impl=
-                  place.py     Stage 3: L1/Dst placement, SYNC insertion, independent race/credit check
-                  split.py     Stage 4: 5-stream projection, SYNC -> SIGNAL/WAIT/DValid/FW_STREAM
-                  emit.py      Stage 5: relocs, ConfigState diff/hoist, STALLWAIT/SFPNOP, REPLAY/MOP
+  compiler/     v4 compiler (1 file per lowering pass):
+                  uop.py       Pure Val DAG (interval bounds) + ordered Op list + MemRef + printer
+                  dsl.py       Pass 1: @kernel frontend, KernelProgram staged API, Stage 1 checks
+                  select.py    Pass 2: move expansion, SFPU fusion/LReg/macro, fidelity, release_a/b, impl=
+                  place.py     Pass 3: L1/Dst placement, SYNC insertion, pre-split race/credit/coverage check
+                  split.py     Pass 4: 5-stream projection, SYNC -> SIGNAL/WAIT/DValid/FW_STREAM
+                  emit.py      Pass 5: relocs, ConfigState diff/hoist, STALLWAIT/SFPNOP, REPLAY/MOP, RV32 emit
                   hazard.py    Stage 5: Tensix machine-hazard checker (O(ops) loop summaries)
-                  asm.py       RV32IM builder, linear-scan regalloc, branch relax, encode (existing)
   verify/       Verification, tracing & comparison against tinybh.Tensor references:
                   tg.py        Isolated bridge to slim tinygrad/ (Tensor, UOp, AD, pre-split lowering, SpecGraph)
                   lift.py      trace() + Stage 2 IR & launch-graph lifter -> SpecGraph + best-case precision diff

@@ -1,7 +1,6 @@
 import struct, unittest
 from tinybh.autogen.rv32 import jalr
-from tinybh.kernel.asm import A0, A1, ARGS, RA, RInst, RV32Builder, S0, SAVED, SP, T1, ZERO, assemble_rv32
-from tinybh.kernel.firmware import Effect, SERVICES
+from tinybh.asm import A0, A1, ARGS, Effect, RA, RInst, RV32Builder, S0, SAVED, SERVICES, SP, T1, ZERO, assemble_rv32
 from tinybh.runtime import Program, abi
 from tinybh.tools.disasm import disassemble
 

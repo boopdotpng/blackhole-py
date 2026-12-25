@@ -1,7 +1,7 @@
 """Boot fresh queue firmware per test. Run on idle cards through make -C fw test-hw."""
 import random, struct, unittest
 from tinybh.autogen.rv32 import enc_i, enc_s, fence, jalr
-from tinybh.kernel import RV32Builder, assemble_rv32
+from tinybh.asm import RV32Builder, assemble_rv32
 from tinybh.runtime import Card, Cluster, CommandGraph, Program, abi
 from tinybh.runtime.card import until
 from tinybh.runtime.sys import visible_cards
