@@ -5,10 +5,17 @@ from tinybh.autogen import tensix as tt
 
 W, S, O = tt.Wait, tt.Stall, tt.TensixOp
 ENGINES = W.UNPACK0 | W.UNPACK1 | W.MATH | W.SFPU | W.PACK0
+_MATH, _SFPU, _ENGINES, _SYNC = int(W.MATH), int(W.SFPU), int(ENGINES), int(S.SYNC)
+_STALL_THREAD, _STALL_SYNC, _STALL_CFG = S.THREAD, S.SYNC, S.CFG
+_OP_STALL, _OP_SEMPOST = O.STALLWAIT, O.SEMPOST
 
 
 def validate(word):
-  if not isinstance(word, tt.Tensix) or tt.decode(int(word)) is None:
+  if not isinstance(word, tt.Tensix):
+    raise ValueError(f"invalid TX {word!r}")
+  w = int(word)
+  cls = tt.TENSIX.get(w >> 24)
+  if cls is None or (w & ~cls._valid_mask & 0xFFFFFFFF):
     raise ValueError(f"invalid TX {word!r}")
   if error := word.check_hw():
     raise ValueError(error)
@@ -25,11 +32,12 @@ def check_words(words):
       if prev is not None and tt.needs_sfp_nop(prev, w):
         raise ValueError(f"missing SFPNOP before {w}")
       prev = w
-    if w.op == O.STALLWAIT and w.stall & S.SYNC:
-      busy &= ~w.wait
-    if w.op == O.SEMPOST and busy:
+    op = w.op
+    if op is _OP_STALL and (int(w.stall) & _SYNC):
+      busy &= ~int(w.wait)
+    if op is _OP_SEMPOST and busy:
       raise ValueError("SEMPOST before completion")
-    busy |= int(w.unit & ENGINES)
+    busy |= int(w.unit) & _ENGINES
 
 
 class Scoreboard:
@@ -41,11 +49,17 @@ class Scoreboard:
     if wait:
       self.write(tt.STALLWAIT(stall=stall, wait=wait))
 
-  def boundary(self):
-    self.stall(S.THREAD, self.busy)
+  def boundary(self, forget=None):
+    self.stall(_STALL_THREAD, self.busy)
     if self.prev is not None and (self.prev.sfpu_post_nop or self.prev.lreg_late_writes):
       self.write(tt.SFPNOP())
-    self.busy, self.prev, self.known = 0, None, {}
+    self.busy, self.prev = 0, None
+    if forget is None:
+      self.known = {}
+    else:
+      for f in forget:
+        self.known.pop(f, None)
+        self.known.pop((f.space, f.word), None)
 
   def tx(self, *words):
     for w in words:
@@ -53,24 +67,25 @@ class Scoreboard:
         if self.prev is not None and tt.needs_sfp_nop(self.prev, w):
           self.write(tt.SFPNOP())
         self.prev = w
-      if w.unit & W.MATH and self.busy & W.SFPU or w.unit & W.SFPU and self.busy & W.MATH:
-        self.stall(S.THREAD, self.busy)
+      u = int(w.unit)
+      if ((u & _MATH) and (self.busy & _SFPU)) or ((u & _SFPU) and (self.busy & _MATH)):
+        self.stall(_STALL_THREAD, self.busy)
         self.busy = 0
-      if w.op == O.SEMPOST:
-        self.stall(S.SYNC, self.busy)
+      if w.op is _OP_SEMPOST:
+        self.stall(_STALL_SYNC, self.busy)
       self.write(w)
-      self.busy |= int(w.unit & ENGINES)
+      self.busy |= u & _ENGINES
 
   def configure(self, *settings):
     """Combine fields per thread word or shared byte, respecting shared ownership."""
     changes, wait = {}, 0
     for f, v in settings:
-      if f.space == cfg.C and f.owner not in (-1, self.role - 2):
+      if f.space is cfg.C and f.owner not in (-1, self.role - 2):
         raise ValueError(f"wrong owner for {f.name}")
       key = f.space, f.word
       old = self.known.get(key, 0)
       bits = v << f.shift
-      if not f.volatile and key in self.known and old & f.mask == bits and f.space == cfg.T:
+      if not f.volatile and key in self.known and old & f.mask == bits and f.space is cfg.T:
         continue
       if not f.volatile and self.known.get(f) == v:
         continue
@@ -78,11 +93,11 @@ class Scoreboard:
       self.known[key] = old & ~f.mask | bits
       changes[key] = changes.get(key, 0) | f.mask
       wait |= f.reader
-    self.stall(S.CFG, self.busy & wait)
+    self.stall(_STALL_CFG, self.busy & wait)
     for key, mask in changes.items():
       space, word = key
       bits = self.known[key]
-      if space == cfg.T:
+      if space is cfg.T:
         self.write(tt.SETC16(word=word, value=bits))
       else:
         for byte, rmw in enumerate(cfg.RMW_OPS):

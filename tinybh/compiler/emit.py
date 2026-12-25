@@ -59,6 +59,12 @@ class Emitter(Stream):
     self.p = p
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
     self.indices, self.control = {}, []
+    self.dma_dirty, self.region_dirty, self.region_forget = False, [], []
+
+  def _drain_dma(self):
+    if self.dma_dirty:
+      self.fw.drain()
+      self.dma_dirty = False
 
   def scalar(self, v):
     if isinstance(v, int):
@@ -74,6 +80,28 @@ class Emitter(Stream):
       from .dsl import where
 
       return self.scalar(where(x < lo, lo, where(x > hi, hi, x)))
+    if v.op == "mul":
+      a, b = v.src
+      if b.op == "const" and b.arg > 0 and (b.arg & (b.arg - 1)) == 0:
+        return self.op("slli", self.scalar(a), imm=b.arg.bit_length() - 1)
+      if a.op == "const" and a.arg > 0 and (a.arg & (a.arg - 1)) == 0:
+        return self.op("slli", self.scalar(b), imm=a.arg.bit_length() - 1)
+    elif v.op == "rem":
+      a, b = v.src
+      if b.op == "const" and b.arg > 0 and (b.arg & (b.arg - 1)) == 0:
+        return self.op("andi", self.scalar(a), imm=b.arg - 1) if b.arg <= 2048 else self.op("and", self.scalar(a), self.li(b.arg - 1))
+    elif v.op == "div":
+      a, b = v.src
+      if b.op == "const" and b.arg > 0 and (b.arg & (b.arg - 1)) == 0:
+        return self.op("srli", self.scalar(a), imm=b.arg.bit_length() - 1)
+    elif v.op in ("sll", "sra") and v.src[1].op == "const":
+      return self.op(v.op + "i", self.scalar(v.src[0]), imm=v.src[1].arg)
+    elif v.op in ("add", "and", "or", "xor", "slt") and v.src[1].op == "const" and -2048 <= v.src[1].arg <= 2047:
+      return self.op({"add": "addi", "and": "andi", "or": "ori", "xor": "xori", "slt": "slti"}[v.op], self.scalar(v.src[0]), imm=v.src[1].arg)
+    elif v.op == "add" and v.src[0].op == "const" and -2048 <= v.src[0].arg <= 2047:
+      return self.op("addi", self.scalar(v.src[1]), imm=v.src[0].arg)
+    elif v.op == "sub" and v.src[1].op == "const" and -2047 <= v.src[1].arg <= 2048:
+      return self.op("addi", self.scalar(v.src[0]), imm=-v.src[1].arg)
     a, b, *rest = map(self.scalar, v.src)
     if v.op == "select":
       (c,) = rest
@@ -84,10 +112,88 @@ class Emitter(Stream):
       return self.op("sltu", ZERO, self.op("xor", a, b))
     return self.op(v.op, a, b)
 
-  def region(self, o):
-    self.score.boundary()
+  def _op_cfg(self, o):
+    """Static CFG sets and dynamically-WRCFG'd fields for a TRISC op (for loop-invariant CFG hoisting)."""
+    if o.kind == "MOVE":
+      x, y = o.src[0], o.dst[0]
+      if o.arg.transform == "widen":
+        return (cfg.MATH.fp32_dst_acc(1), cfg.THREAD.dst_offset(0), *cfg.addr_mod_sets(0)), ()
+      unit, direct = int(y.space == "B"), y.space == "Dst"
+      up = cfg.UNPACK[unit]
+      f = cfg.DTYPE_FMT[fmt(o.arg.source)]
+      count = 1 if (x.pitch != 1 or x.rows != 16) else max(i for i in range(1, 5) if x.faces % i == 0)
+      n, pieces = count * x.rows * 16, x.faces // count
+      target = cfg.DF.TF32 if o.arg.target is dtypes.tf32 else cfg.DTYPE_FMT[fmt(o.arg.target)].l1_fmt
+      size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
+      sets = [
+        up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target),
+        up.lf8_e4m3(f.lf8_e4m3), up.x_dim(n), up.y_dim(x.pitch), up.z_dim(pieces), up.w_dim(0),
+        up.transpose(int(o.arg.transform == "transpose")), up.row_stride(16 * size),
+        up.face_stride((n if pieces == 1 else count * 256) * size), up.unpack_to_dst[0](direct),
+      ]
+      if unit == 0:
+        sets += [
+          up.tile_x_dim[0](n), up.tileize_mode(0), up.tileize_row_pitch(0),
+          up.dst_addr[0](64 + (16 * self.row(y) if direct else 0)), cfg.THREAD.srca_override_addr(not direct),
+        ]
+        if direct:
+          sets.append(up.w_stride(16 * 256 * size))
+      dyn = () if (x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const") else (up.base_addr[0],)
+      if not dyn:
+        sets.append(up.base_addr[0]((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
+      return tuple(sets), dyn
+    if o.kind == "PACK":
+      x, y = o.src[0], o.dst[0]
+      if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16):
+        return (), ()
+      pk, pc = cfg.PACK, cfg.PACK.ctx[0]
+      of = cfg.DTYPE_FMT[fmt(y.dtype)]
+      sets = (
+        pk.row_set_select(0), pk.face_set_en(0), pc.in_fmt(cfg.DF.FLOAT32), pc.out_fmt(of.l1_fmt),
+        pk.lf8_e4m3(0), pk.round_10b(0), pk.read_unsigned(0), pc.exp_section_size(0), pc.disable_pack_zero_flags(0),
+        pk.read_32b(1), pk.y_stride(64), pk.z_stride(1024), pk.w_stride(4096), cfg.MATH.relu_mode(o.arg),
+        cfg.MATH.relu_threshold(0), pk.l1_z_stride(0), pc.l1_acc(0), cfg.PACK_ADDR_MOD[0].ysrc_incr(4),
+        cfg.PACK_ADDR_MOD[0].ydst_incr(4), cfg.PACK_ADDR_MOD[2].ysrc_clear(1), cfg.PACK_ADDR_MOD[2].zsrc_incr(1),
+      )
+      dyn = () if (y.id not in self.args and (self.p.placement[y.id].index is None or self.p.placement[y.id].depth == 1) and y.offset.op == "const") else (pc.l1_dest_addr,)
+      if not dyn:
+        sets = (*sets, pc.l1_dest_addr((self.p.placement[y.id].at + y.stride * y.offset.arg) // 16 - 1))
+      return sets, dyn
+    if o.kind == "FPU":
+      return (cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1), *o.arg.config), ()
+    if o.kind in ("MAP", "REDUCE"):
+      sets = [cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1)]
+      if o.kind == "MAP" and not isinstance(o.arg, str):
+        (x,) = o.dst
+        if x.rows == 16 and o.arg.lane is None and len(o.arg.words) * x.faces * 16 // o.arg.stride >= 48 and len(o.arg.words) > 1:
+          sets.extend(cfg.addr_mod_sets(7, dst_incr=o.arg.stride))
+      return tuple(sets), ()
+    return (), ()
+
+  def region(self, o, body_ops=()):
     r = o.arg
     if o.kind in ("RANGE", "IF"):
+      hoist, forget = [], set()
+      if self.role >= UNPACK and body_ops:
+        seen, varying = {}, set()
+        for b in body_ops:
+          sets, dyn = self._op_cfg(b)
+          varying.update(dyn)
+          for s in sets:
+            f = s.field
+            if f.volatile or (f in seen and seen[f] != s.value):
+              varying.add(f)
+            else:
+              seen[f] = s.value
+        if o.kind == "RANGE":
+          hoist = [f(v) for f, v in seen.items() if f not in varying]
+          forget = varying
+        else:
+          forget = set(seen) | varying
+      if hoist:
+        self.score.configure(*hoist)
+      self.score.boundary(forget=forget)
+      self.region_forget.append(forget)
       n, start, end = self.scalar(r.bound), self.label(), self.label()
       if r.index is not None:
         i = self.indices[r.opener] = self.vreg()
@@ -95,13 +201,27 @@ class Emitter(Stream):
       self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
       self.emit(RInst("label", label=start))
       self.control.append((n, start, end))
+      self.region_dirty.append([self.dma_dirty, False])
+      if o.kind == "RANGE" and r.bound.vmax > 1 and any(b.kind == "COPY" for b in body_ops):
+        # Conservative on loop backedge if any COPY is not followed by a SIGNAL in the body.
+        last_dma = max(i for i, b in enumerate(body_ops) if b.kind == "COPY")
+        if not any(b.kind == "SIGNAL" for b in body_ops[last_dma + 1 :]):
+          self.dma_dirty = True
     elif o.kind == "ELSE":
+      self.score.boundary(forget=self.region_forget[-1])
+      entry_dirty, _ = self.region_dirty[-1]
+      self.region_dirty[-1][1] |= self.dma_dirty
+      self.dma_dirty = entry_dirty
       n, start, end = self.control.pop()
       done = self.label()
       self.emit(RInst("j", label=done))
       self.emit(RInst("label", label=end))
       self.control.append((n, start, done))
     else:
+      forget = self.region_forget.pop()
+      self.score.boundary(forget=forget)
+      entry_dirty, branch_dirty = self.region_dirty.pop()
+      self.dma_dirty = self.dma_dirty or branch_dirty or (entry_dirty and r.bound.vmin == 0)
       n, start, end = self.control.pop()
       if r.index is not None:
         i = self.indices.pop(r.opener)
@@ -116,12 +236,12 @@ class Emitter(Stream):
       return
     if signal:
       if self.role >= UNPACK:
-        self.score.boundary()
+        self.score.boundary(forget=())
         pc = self.li(cfg.PC_BUF)
         self.st(pc, ZERO, 4)
         self.op("andi", self.ld(pc, 4), imm=0)
       else:
-        self.fw.drain()
+        self._drain_dma()
     addr = c.slot if signal else c.slot + 4
     seq = self.op("addi", self.ld(ZERO, addr), imm=1)
     self.st(ZERO, seq, addr)
@@ -167,10 +287,11 @@ class Emitter(Stream):
       self.st(ZERO, v, desc + i * 4)
     self.emit(RInst("fence"))
     self.fw.stream(desc)
+    self.dma_dirty = True
 
   def base(self, field, x):
     # UNPACR and PACR address 16-byte units, biased by one unit.
-    if x.id not in self.args and self.p.placement[x.id].index is None and x.offset.op == "const":
+    if x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const":
       self.score.configure(field((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
       return
     v = self.op("addi", self.op("srli", self.address(x), imm=4), imm=-1)
@@ -287,7 +408,7 @@ class Emitter(Stream):
   def repeat(self, body, n):
     """Use a fixed SFPU address step and replay a checked vector body."""
     check_words(body)
-    self.score.boundary()
+    self.score.boundary(forget=())
     if len(body) <= tt.REPLAY_LEN + 1:
       # Record with RV32 padding so inline pushes cannot fuse. Wait for the
       # previous expander before replacing either the record or the template.
@@ -372,8 +493,11 @@ class Emitter(Stream):
     if len(lanes) == 1 and lanes[0].scope and getattr(lanes[0].arg, "setup", ()):
       self.score.tx(*lanes[0].arg.setup)
       self.hoisted.add(lanes[0].id)
-    for o in stream:
-      if o.kind in ("RANGE", "IF", "ELSE", "END"):
+    ends = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "END"}
+    for idx, o in enumerate(stream):
+      if o.kind in ("RANGE", "IF"):
+        self.region(o, stream[idx + 1 : ends[o.id]])
+      elif o.kind in ("ELSE", "END"):
         self.region(o)
       elif o.kind in ("SIGNAL", "WAIT"):
         self.channel(o)
@@ -388,7 +512,7 @@ class Emitter(Stream):
       else:
         raise ValueError(f"unhandled {o.kind}")
     if stream and self.role < UNPACK:
-      self.fw.drain()
+      self._drain_dma()
     return self.assemble()
 
 

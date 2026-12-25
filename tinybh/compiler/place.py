@@ -220,9 +220,62 @@ def place(p):
     elif o.role is not None:
       sent = {s for s in sent if s[0] != o.role}
     ordered.append(o)
-  p = replace(p, ops=tuple(ordered))
+  # Prune transitively implied same-scope SYNCs (verified by the independent KPN prover).
+  p = _prune_syncs(replace(p, ops=tuple(ordered)))
   check_schedule(p)
   return p
+
+
+def _prune_syncs(p):
+  ops = list(p.ops)
+  sync_idxs = [i for i, o in enumerate(ops) if o.kind == "SYNC"]
+  if len(sync_idxs) <= 1:
+    return p
+  positions = {o.id: i for i, o in enumerate(ops)}
+  loops = {o.id: o.arg.bound.vmax for o in ops if o.kind == "RANGE"}
+  ends = {o.arg.opener: positions[o.id] for o in ops if o.kind == "END"}
+  events = defaultdict(list)
+  for i in sync_idxs:
+    events[ops[i].scope].append((i, ops[i].arg))
+  # Precompute all KPN happens-before obligations once so pruning is O(obligations * syncs_in_scope).
+  obligations, prior = [], []
+  for b in _accesses(p):
+    for a in prior:
+      if not _conflict(a, b):
+        continue
+      scope, opposite = _common(a.op.scope, b.op.scope)
+      pa, pb, ra, rb = positions[a.op.id], positions[b.op.id], a.op.role, b.op.role
+      if not opposite:
+        obligations.append((pa, ra, rb, scope, pb, 1))
+      for l in scope:
+        if loops.get(l, 0) > 1:
+          sc = scope[: scope.index(l) + 1]
+          if opposite:
+            obligations.append((pa, ra, rb, sc, ends[l], 1))
+          obligations.append((pb, rb, ra, sc, ends[l], _distance(p, a, b, l)))
+    prior.append(b)
+  by_scope = defaultdict(list)
+  for ob in obligations:
+    by_scope[ob[3]].append(ob)
+
+  def holds(scope, skip):
+    evs = [e for e in events[scope] if e[0] != skip]
+    for start, src, dst, _, stop, dist in by_scope[scope]:
+      lag = {src: 0}
+      for idx, s in evs:
+        if start < idx < stop and s.src in lag:
+          lag[s.dst] = min(lag.get(s.dst, dist), lag[s.src] + s.credits)
+      if lag.get(dst, dist) >= dist:
+        return False
+    return True
+
+  dropped = set()
+  for i in reversed(sync_idxs):
+    sc = ops[i].scope
+    if holds(sc, i):
+      dropped.add(i)
+      events[sc] = [e for e in events[sc] if e[0] != i]
+  return replace(p, ops=tuple(o for i, o in enumerate(ops) if i not in dropped)) if dropped else p
 
 
 def check_schedule(p):

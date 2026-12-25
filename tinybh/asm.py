@@ -44,15 +44,19 @@ SERVICES = {
 
 # ---- Registers & instructions ----
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class PReg:
   idx: int
   def __str__(self) -> str: return REG_NAMES[self.idx]
+  def __hash__(self) -> int: return self.idx
+  def __eq__(self, o) -> bool: return self is o or (type(o) is PReg and self.idx == o.idx)
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class VReg:
   idx: int
   def __str__(self) -> str: return f"v{self.idx}"
+  def __hash__(self) -> int: return ~self.idx
+  def __eq__(self, o) -> bool: return self is o or (type(o) is VReg and self.idx == o.idx)
 
 Reg = PReg | VReg
 
@@ -154,7 +158,9 @@ class RV32Builder:
     self.emit(RInst("call", imm=addr, args=tuple(self.li(a) if isinstance(a, int) else a for a in args)))
 
   def words(self, *ws:int):
-    if ws: self.insts.append(RInst("words", words=ws))
+    if ws:
+      if self.insts and self.insts[-1].op == "words": self.insts[-1].words += ws
+      else: self.insts.append(RInst("words", words=ws))
 
 def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -> list[RInst]:
   defs = Counter(i.rd for i in insts)
