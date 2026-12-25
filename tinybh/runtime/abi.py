@@ -83,7 +83,6 @@ class Program:
   image: bytes
   name: str = ""
   scratch: tuple[int, ...] = ()
-  reserved: tuple[int, ...] = ()  # graph temporaries, including live values on idle workers
   entries: tuple[int, int, int, int, int] = field(init=False)
   ctrl: int = field(init=False)
   cores: int = field(init=False)

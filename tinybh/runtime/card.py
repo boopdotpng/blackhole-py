@@ -13,7 +13,7 @@ from tinybh.runtime.abi import (ARENA_MIN, CP_NOC, CP_RING, DATA_BASE, DMA_NCRIS
                                 RING_DEPTH, RING_ENTRY, STAGE_CHUNK, STAGE_SLOTS, STATE, STATE_SIZE, WORKER_BASE,
                                 WORK_READY, WPTR)
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
-from tinybh.runtime.sys import FileIOInterface, MMIOInterface, TLSFAllocator, probe_sysfs, visible_cards
+from tinybh.runtime.sys import Allocator, FileIOInterface, MMIOInterface, probe_sysfs, visible_cards
 
 # tt-kmd ioctl numbers (ioctl.h)
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
@@ -41,9 +41,9 @@ class Mem:
   card: Card
   addr: int
   nbytes: int
-  space: str                 # "dram" | "l1" | "host" | "pending"
+  space: str                 # "dram" | "l1" | "host"
   host: MMIOInterface | None = None
-  _heap: TLSFAllocator | None = None
+  _heap: Allocator | None = None
   _freed: bool = False
   _parent: Mem | None = None
 
@@ -52,10 +52,9 @@ class Mem:
 
   def check(self):
     if self.root._freed: raise ValueError("use of freed device memory")
-    if self.space == "pending": raise ValueError("temporary belongs to a different or uncompiled graph")
 
   def __del__(self):
-    if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
+    if self._parent is None and not getattr(self.card, "_closed", True): self.free()
 
   def view(self, offset:int, nbytes:int) -> Mem:
     if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes: raise ValueError(f"slice [{offset}:{offset+nbytes}] out of {self.nbytes}")
@@ -63,7 +62,6 @@ class Mem:
                self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
 
   def free(self):
-    if self.space == "pending": raise ValueError("graph temporaries expire automatically")
     if self._freed or (self._heap is None and id(self) not in self.card.l1_allocs): return
     self._freed = True
     self.card._free_mem(self)
@@ -130,10 +128,10 @@ class Card:
     self.exchange_peer: Card | None = None
     self.eriscs: dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
     self._boot()
-    self.dram_heap = TLSFAllocator(self.grid.banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=self.grid.banks * DRAM_PAGE)
+    self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=self.grid.banks * DRAM_PAGE)
     self.l1_allocs: dict[int, tuple[int, int, int]] = {}
     self._l1_limits: tuple[int, ...] | None = None
-    self.host_arenas: dict[TLSFAllocator, tuple[int, int, int, MMIOInterface]] = {}
+    self.host_arenas: dict[Allocator, tuple[int, int, int, MMIOInterface]] = {}
     self.deferred: collections.deque[tuple[int, Mem]] = collections.deque()
     self.compute = RingQueue(self, self.cp, CP_RING)
     self.copy_q = RingQueue(self, self.dma, DMA_RING)
@@ -325,7 +323,7 @@ class Card:
         self._l1_limits = None
       elif m._heap is not None:
         m._heap.free(m.addr)
-        if m._heap in self.host_arenas and len(m._heap.blocks) == 1:
+        if m._heap in self.host_arenas and m._heap.empty:
           va, sz, _, _ = self.host_arenas.pop(m._heap)
           self.unpin(va, sz)
           FileIOInterface.munmap(va, sz)
@@ -372,7 +370,7 @@ class Card:
     va = FileIOInterface.anon_mmap(0, cap, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, 0)
     base = self.pin(va, cap)
     mmio = MMIOInterface(va, cap)
-    heap = TLSFAllocator(cap, base=base, block_size=64)
+    heap = Allocator(cap, base=base, block_size=64)
     self.host_arenas[heap] = (va, cap, base, mmio)
     addr = heap.alloc(sz)
     return Mem(self, addr, nbytes, "host", mmio.view(addr - base, nbytes), heap)
@@ -414,16 +412,6 @@ class Card:
     msg = f"{self.name} hang detected (timeout {self.timeout_s * 1000:.0f} ms)"
     try: msg += f"\n{self.name}: {collect_hang_report(self)}"
     except Exception as e: msg += f"\n{self.name} hang snapshot failed: {e!r}"
-    try:
-      chs = list(self.eriscs)
-      self.stop_eth()
-      self._boot()
-      self.compute.put = self.copy_q.put = 0
-      self.reset_stage()
-      self.tl[0] = self.tl[1]
-      for ch in chs: self.start_eth(ch)
-      if chs: self.configure_exchange(chs)
-    except Exception as e: msg += f"\nrecovery failed: {e!r}"
     raise RuntimeError(msg)
 
   def close(self):
