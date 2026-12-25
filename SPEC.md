@@ -25,8 +25,8 @@ Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM a
 
 | Core | Role | Primary Hardware / Firmware Surface |
 |---|---|---|
-| `BRISC` | DMA & control (default NoC0; **can drive both NoC0 & NoC1** for dual-NoC mcast) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_INC`/`FW_ATOMIC`, `FW_EXCHANGE` |
-| `NCRISC` | DMA & collectives (default NoC1; **dual read+mcast port** with `PROG_READ_PORTS`) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_INC`/`FW_ATOMIC`, `FW_EXCHANGE` |
+| `BRISC` | DMA & control (default NoC0; **can drive both NoC0 & NoC1** for dual-NoC mcast) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_ATOMIC`, `FW_EXCHANGE` |
+| `NCRISC` | DMA & collectives (default NoC1; **dual read+mcast port** with `PROG_READ_PORTS`) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_ATOMIC`, `FW_EXCHANGE` |
 | `TRISC0` | Unpack | `UNPACR`, `SETADC*`, `SETC16`, `WRCFG`, `RMWCIB*`, `STALLWAIT`, `SEM*`, `REPLAY`/`MOP` |
 | `TRISC1` | Math (FPU + SFPU) | `MVMUL`, `ELWADD/SUB/MUL`, `ZEROACC`, `MOV*`, `TRNSPSRC*`, `CLEARDVALID`, `SFP*`, `SFPLOADMACRO` |
 | `TRISC2` | Pack (+ optional SFPU) | `PACR`, `SETADC*`, `SETC16`, `WRCFG`, `STALLWAIT`, `SEM*`, `SFP*`, `REPLAY`/`MOP` |

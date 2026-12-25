@@ -25,7 +25,7 @@ BINS    := $(OUT)/erisc.bin $(OUT)/dma0.bin $(OUT)/dma1.bin $(OUT)/cp.bin $(OUT)
 IMAGES := $(BINS) $(BINS:.bin=.elf)
 RUN := env PYTHONPATH=.. TT_LOCAL_FW=$(abspath $(OUT)) $(PYTHON)
 
-.PHONY: all hashes clean test test-hw size asm bench compare
+.PHONY: all hashes clean test test-hw size asm bench bench-calls compare
 
 all: $(BINS)
 	@sha256sum $(BINS)
@@ -72,6 +72,7 @@ $(OUT)/unit: tests/unit.cpp $(HEADERS) Makefile
 test: $(IMAGES) $(OUT)/unit
 	ASAN_OPTIONS=$${ASAN_OPTIONS:-detect_leaks=0} $(OUT)/unit
 	$(RUN) tests/verify.py $(OUT) --cxx $(CXX)
+	$(RUN) -m unittest discover -s ../tests -p test_kernel_abi.py
 
 size: $(IMAGES)
 	$(RUN) tests/verify.py $(OUT)
@@ -83,6 +84,9 @@ asm: $(IMAGES)
 
 test-hw: $(BINS)
 	flock $(LOCK) $(RUN) tests/hardware.py
+
+bench-calls: $(BINS)
+	flock $(LOCK) $(RUN) bench_calls.py $(ARGS)
 
 bench: $(BINS)
 	flock $(LOCK) $(RUN) bench.py $(ARGS)

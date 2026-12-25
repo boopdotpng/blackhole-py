@@ -51,8 +51,11 @@ COLD void noc_init(u32 niu) {
   r->at_len_be_1 = 0; w->at_len_be_1 = 0;
   r->at_data = 0; w->at_data = 0;
   r->brcst_exclude = 0; w->brcst_exclude = 0;
-  a->targ.mid = 0; a->packet_tag = 1u << 10; a->ctrl = 1u | static_vc(1);
-  a->at_len_be = (1u << 12) | (31u << 2); a->at_len_be_1 = 0; a->at_data = 1; a->brcst_exclude = 0;
+#ifdef WORKER_FW
+  a->ret.mid = 0; a->ret.coord = self;
+#endif
+  a->targ.mid = 0; a->packet_tag = 1u << 10; a->ctrl = ATOMIC_CTRL;
+  a->at_len_be = ATOMIC_ADD; a->at_len_be_1 = 0; a->at_data = 1; a->brcst_exclude = 0;
   m->targ.mid = 0; m->ret.mid = 0; m->at_len_be_1 = 0; m->at_data = 0; m->brcst_exclude = 0;
   m->targ.coord = self;
   write32(noc_regs(niu) + NOC_NIU_CFG_0, read32(noc_regs(niu) + NOC_NIU_CFG_0) | NIU_CFG_FIFO_EN);
@@ -123,10 +126,7 @@ COLD void noc_write(u32 lo, u32 hi, u32 local, u32 size) {
 }
 
 void noc_atomic_inc(u32 niu, u32 remote, u32 coord) {
-  auto *c = cmd_buf(niu, ATOMIC_BUF);
-  c->targ.lo = remote;
-  c->targ.coord = coord;
-  noc_issue(niu, ATOMIC_BUF);
+  noc_issue_atomic(niu, remote, coord);
 }
 
 static u32 noc_raw_coord(u32 niu, u32 tab_off, u32 v) {

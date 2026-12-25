@@ -168,10 +168,34 @@ COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
 COLD void drain() { while (Q->retired != Q->issued) q_retire(); fence(); }
 COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
 
+// The NIU starts in posted +1 mode, also used by dispatch and stream credits.
+// Restore that configuration immediately after enqueueing any other operation.
+template<u32 niu> static __attribute__((noinline)) void atomic_custom(u32 addr, u32 coord_niu, u32 delta, u32 response) {
+  auto *c = cmd_buf(niu, ATOMIC_BUF);
+  if (response) {
+    c->ret.lo = response + (addr & 15u);
+    c->ctrl = ATOMIC_CTRL | CTRL_RESP_MARKED;
+  }
+  c->at_len_be = ATOMIC_ADD | ((addr >> 2) & 3u);
+  c->at_data = delta;
+  noc_issue_atomic(niu, addr, coord_niu & 0xFFFu);
+  c->at_len_be = ATOMIC_ADD;
+  c->at_data = 1;
+  if (response) {
+    c->ctrl = ATOMIC_CTRL;
+    noc_drain(niu, ATOMIC_BUF);
+    wait_zero(outstanding_reg(niu, 1));
+  }
+}
+
 extern "C" {
 
 void fw_wait(u32 addr, u32 target) {
-  if (!addr) { drain(); return; }
+  if (!addr) {
+    if (Q->retired != Q->issued) return drain();
+    fence();
+    return;
+  }
   while (before(read32(addr), target)) [[unlikely]] {
     q_poll();
     fence();
@@ -179,24 +203,15 @@ void fw_wait(u32 addr, u32 target) {
   fence();
 }
 
-void fw_inc(u32 addr, u32 coord_niu) {
-  noc_atomic_inc((coord_niu >> 24) & 1u, addr, coord_niu & 0xFFFu);
-}
-
-void fw_atomic(u32 addr, u32 delta, u32 response) {
-  auto *c = cmd_buf(1, ATOMIC_BUF);
-  u32 self = noc_coord(1);
-  c->targ.lo = addr; c->targ.coord = self;
-  c->ret.lo = response + (addr & 15u); c->ret.mid = 0; c->ret.coord = self;
-  c->ctrl = 1u | static_vc(1) | CTRL_RESP_MARKED;
-  c->at_len_be = (1u << 12) | (31u << 2) | ((addr >> 2) & 3u);
-  c->at_data = delta;
-  noc_issue(1, ATOMIC_BUF);
-  c->ctrl = 1u | static_vc(1);
-  c->at_len_be = (1u << 12) | (31u << 2);
-  c->at_data = 1;
-  noc_drain(1, ATOMIC_BUF);
-  wait_zero(outstanding_reg(1, 1));
+void fw_atomic(u32 addr, u32 coord_niu, u32 delta, u32 response) {
+  if (response || delta != 1 || (addr & 15u)) [[unlikely]] {
+    if (coord_niu >> 24) return atomic_custom<1>(addr, coord_niu, delta, response);
+    return atomic_custom<0>(addr, coord_niu, delta, response);
+  }
+  // Each NIU gets direct MMIO offsets. For NoC0 the packed argument already
+  // equals the coordinate (only bits 0..11 and 24 are defined).
+  if (coord_niu >> 24) noc_issue_atomic(1, addr, coord_niu & 0xFFFu);
+  else noc_issue_atomic(0, addr, coord_niu);
 }
 
 void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {

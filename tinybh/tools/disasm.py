@@ -6,6 +6,8 @@ from enum import Enum
 from types import SimpleNamespace
 from tinybh.autogen import cfg, rv32, tensix
 from tinybh.autogen.rv32 import rv_decode
+from tinybh.kernel.asm import CALL_CLOBBERS
+from tinybh.kernel.firmware import SERVICES
 from tinybh.runtime import abi
 from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, PROG_HDR_BYTES
 
@@ -13,8 +15,8 @@ ABI = rv32.REG_NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
-FW_CALLS = {abi.FW_WAIT + 4 * i: "FW_" + name for i, name in enumerate(
-  ("WAIT", "INC", "ATOMIC", "BCAST", "SEND", "STREAM", "EXCHANGE"))}
+FW_CALLS = {addr: service.name for addr, service in SERVICES.items()}
+_CALL_WRITES = {r.idx for r in CALL_CLOBBERS}
 _LOADS = set(rv32.LD_TBL)
 
 _L1_NAMES = {abi.CORE_X: "CORE_X", abi.CORE_Y: "CORE_Y", abi.CORE_ID: "CORE_ID", abi.CORE_NOC: "CORE_NOC",
@@ -245,7 +247,8 @@ def fmt_rv(name:str, i, pc:int, regs:_Regs, role:str, replay:_Replay) -> tuple[s
   if name in _LOADS: return f"{name} {r(i.rd)}, {i.imm}({r(i.rs1)})", _mem_note(i, regs, role, False, replay)
   if name == "jalr":
     if i.rd == 0 and i.imm == 0 and i.rs1 in (_RA, _T0): return "ret" if i.rs1 == _RA else "ret.tt", None
-    if i.rs1 == 0 and i.imm in FW_CALLS: return f"call {FW_CALLS[i.imm]}", None
+    if i.rs1 == 0 and i.imm in FW_CALLS: return f"{'tail' if i.rd == 0 else 'call'} {FW_CALLS[i.imm]}", None
+    if i.rd == 0 and i.imm == 0: return f"jr {r(i.rs1)}", None
     t = None if (b := regs.get(i.rs1)) is None else b + i.imm
     return f"jalr {r(i.rd)}, {i.imm}({r(i.rs1)})", None if t is None else hex(t)
   if name == "fence": return "fence", None
@@ -269,8 +272,9 @@ def _noc_note(img:bytes, role:str, call:int, regs:_Regs) -> str|None:
   if call == abi.FW_WAIT:
     if arg(0) == 0: return "drain NoC"
     return f"wait {c} >= {value(1)}" if (c := ctrl(0)) is not None else None
-  if call == abi.FW_INC:
-    return f"atomic inc {c}" if (c := ctrl(0)) else "atomic inc"
+  if call == abi.FW_ATOMIC:
+    mode = "posted add" if arg(3) == 0 else "fetch-add" if arg(3) is not None else "atomic add"
+    return f"{mode} {value(2)} to {ctrl(0) or 'a0'} (coord_niu={value(1)})"
   if call == abi.FW_BCAST:
     c = ctrl(3)
     if arg(1) == 0: return f"barrier release ({c}={value(4)})" if c else "barrier release"
@@ -328,8 +332,8 @@ def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
     if w & 3 != 3 or (d := rv_decode(w)) is None: continue
     name, i = d
     if name in _CMP or name == "jal": preds.setdefault(pc + i.imm, []).append(pc)
-    writes[pc] = {1, 5, *range(10, 18)} if name == "jalr" else {i.rd}
-    if w == rv32.jalr(0, _RA): break
+    writes[pc] = _CALL_WRITES if name == "jalr" else {i.rd}
+    if name == "jalr" and i.rd == 0 and not any(img[pc + 4:end]): break
   loops = [(t, p) for t, ps in preds.items() for p in ps if t <= p]
   lines = [f"# {role}    entry +0x{entry:04x}", "#    pc    encoding  instruction"]
   mop: dict[int, int] = {}

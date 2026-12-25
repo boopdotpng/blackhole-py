@@ -1,6 +1,7 @@
 """Boot fresh queue firmware per test. Run on idle cards through make -C fw test-hw."""
 import random, struct, unittest
 from tinybh.autogen.rv32 import enc_i, enc_s, fence, jalr
+from tinybh.kernel import RV32Builder, assemble_rv32
 from tinybh.runtime import Card, Cluster, CommandGraph, Program, abi
 from tinybh.runtime.card import until
 from tinybh.runtime.sys import visible_cards
@@ -79,6 +80,71 @@ class Hardware(unittest.TestCase):
         g.copy(dst, buf)
         g.compile().run(wait=True)
         self.assertEqual(bytes(dst.host.mv[:size]), source[:size])
+
+  def test_atomic(self):
+    c, base = self.card, abi.DATA_BASE
+    for niu in (0, 1):
+      for target in (0, 1):
+        with self.subTest(niu=niu, target=target):
+          coord = c.grid.core_noc(target) | (niu << 24)
+          peer, local = c.workers[target], c.workers[0]
+          for off in range(0, 16, 4):
+            c.write32(peer, base + off, 10 + off)
+            c.write32(local, base + 16 + off, 0)
+          b = RV32Builder()
+          for off in range(0, 16, 4):
+            b.fw.atomic(base + off, coord, 5, response=base + 16)
+          # Issue another posted +1 after changing lane, delta and response mode.
+          b.fw.atomic(base, coord)
+          b.fw.atomic(base + 4, coord, 7)
+          b.fw.atomic(base, coord)
+          code = assemble_rv32(b.insts)[0]
+          roles = (RET, code) if niu else (code, RET)
+          prog = Program.pack((*roles, RET, RET, RET), active=1, flags=abi.PROG_DMA_ONLY, scratch=(base + 32,))
+          g = CommandGraph()
+          g.exec(c, prog)
+          g.compile().run(wait=True)
+          for off, extra in zip(range(0, 16, 4), (2, 7, 0, 0)):
+            self.assertEqual(c.read32(local, base + 16 + off), 10 + off)
+            self.assertEqual(c.read32(peer, base + off), 15 + off + extra)
+
+  def test_send(self):
+    c, base = self.card, abi.DATA_BASE
+    c.write32(c.workers[0], base, 0x12345678)
+    c.write32(c.workers[1], base, 0)
+    c.write32(c.workers[1], base + 16, 0)
+    b = RV32Builder()
+    b.fw.send(c.grid.core_noc(1), base, base, 16, flag=base + 16, value=42)
+    prog = Program.pack((RET, assemble_rv32(b.insts)[0], RET, RET, RET), active=1,
+                        flags=abi.PROG_DMA_ONLY, scratch=(base + 32,))
+    g = CommandGraph()
+    g.exec(c, prog)
+    g.compile().run(wait=True)
+    self.assertEqual(c.read32(c.workers[1], base), 0x12345678)
+    self.assertEqual(c.read32(c.workers[1], base + 16), 42)
+
+  def test_exchange(self):
+    if len(visible_cards()) < 2: self.skipTest("requires two cards")
+    a, b = self.card, Card(1, timeout_ms=5000)
+    self.addCleanup(b.close)
+    cluster = Cluster([a, b])
+    self.addCleanup(cluster.close)
+    if not cluster.links.get((a, b)): self.skipTest("requires trained Ethernet links")
+    workers, base = 2 * len(cluster.links[a, b]), abi.DATA_BASE
+    br = RV32Builder()
+    br.fw.exchange(base, base + 64, 64, workers, abi.KERNEL_CTRL)
+    prog = Program.pack((assemble_rv32(br.insts)[0], RET, RET, RET, RET), active=workers, ctrl=32,
+                        flags=abi.PROG_DMA_ONLY | abi.PROG_EXCHANGE, exchange=(64, 1), scratch=(base + 128,) * workers)
+    g = CommandGraph(cluster)
+    for i, c in enumerate((a, b)):
+      for j, worker in enumerate(c.workers[:workers]):
+        c.write32(worker, base, 100 * (i + 1) + j)
+        c.write32(worker, base + 64, 0)
+      g.exec(c, prog)
+    g.compile().run(wait=True)
+    for i, c in enumerate((a, b)):
+      for j, worker in enumerate(c.workers[:workers]):
+        self.assertEqual(c.read32(worker, base + 64), 100 * (2 - i) + j)
 
   def test_transport(self):
     if len(visible_cards()) < 2: self.skipTest("requires two cards")

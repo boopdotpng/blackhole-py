@@ -3,17 +3,16 @@
 #include "tensix_defaults.hpp"
 #include "link.hpp"
 
-// Jump table at 0x200 (each `j` is 4 bytes in rv32im); ABI version word at +0x20.
+// Jump table at 0x200 (each `j` is 4 bytes in rv32im); ABI version word at +0x1C.
 __asm__(".section .entry, \"ax\", @progbits\n"
         "j _brisc_boot\n"            // 0x200: boot
         "j fw_wait\n"                // 0x204: FW_WAIT
-        "j fw_inc\n"                 // 0x208: FW_INC
-        "j fw_atomic\n"              // 0x20C: FW_ATOMIC
-        "j fw_bcast\n"               // 0x210: FW_BCAST
-        "j fw_send\n"                // 0x214: FW_SEND
-        "j fw_stream\n"              // 0x218: FW_STREAM
-        "j fw_exchange\n"            // 0x21C: FW_EXCHANGE
-        ".word " STR(FW_ABI_WORD) "\n"         // 0x220: FW_ABI_VERSION (WORKER_ABI_OFF)
+        "j fw_atomic\n"              // 0x208: FW_ATOMIC
+        "j fw_bcast\n"               // 0x20C: FW_BCAST
+        "j fw_send\n"                // 0x210: FW_SEND
+        "j fw_stream\n"              // 0x214: FW_STREAM
+        "j fw_exchange\n"            // 0x218: FW_EXCHANGE
+        ".word " STR(FW_ABI_WORD) "\n"         // 0x21C: FW_ABI_VERSION (WORKER_ABI_OFF)
         "_brisc_boot:  " SET_SP(STACK_TOP)       "j brisc_main\n"
         "brisc_ret:    " SET_SP(STACK_TOP)       "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP)       "j ncrisc_main\n"

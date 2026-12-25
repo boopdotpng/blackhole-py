@@ -8,8 +8,8 @@ from tinybh.helpers import getenv, round_up
 # ---- Firmware ABI & binary loader ----
 
 DEFAULT_LOCAL_FW = str(Path(__file__).resolve().parents[2] / "fw" / "build")
-FW_ABI_VERSION = 0x42480004
-WORKER_ABI_OFF = 0x20
+FW_ABI_VERSION = 0x42480005
+WORKER_ABI_OFF = 0x1C
 FW_SUPPORTED_BANKS = (7, 8)
 
 def load_fw(name:str) -> bytes: return (Path(getenv("TT_LOCAL_FW", DEFAULT_LOCAL_FW)) / name).read_bytes()
@@ -40,8 +40,8 @@ LINK_NOC, DRAM_BANKS_ADDR, LINK_RANK, LINK_LANE, LINK_LINKS = 0x60, 0x64, 0x68, 
 LINK_WORK = 0x2C100
 
 WORKER_BASE = 0x200
-FW_WAIT, FW_INC, FW_ATOMIC, FW_BCAST = 0x204, 0x208, 0x20C, 0x210
-FW_SEND, FW_STREAM, FW_EXCHANGE = 0x214, 0x218, 0x21C
+FW_WAIT, FW_ATOMIC, FW_BCAST = 0x204, 0x208, 0x20C
+FW_SEND, FW_STREAM, FW_EXCHANGE = 0x210, 0x214, 0x218
 RECT_ALL = 1 << 25
 
 DISPATCH_SLOT_BYTES, SLOT_ARGS = 0x200, 0x40

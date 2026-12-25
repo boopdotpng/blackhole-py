@@ -38,13 +38,12 @@ inline constexpr u32 FLAG_STAGE      = 0x4800;      // 2 NIUs x 8 x 16B flag sta
 inline constexpr u32 SEND_STAGE      = 0x4900;      // 8 x 16B NCRISC send flag staging
 
 inline constexpr u32 FW_WAIT         = WORKER_BASE + 0x04;  // (addr, target): wait *addr >= target, or drain if addr == 0
-inline constexpr u32 FW_INC          = WORKER_BASE + 0x08;  // (addr, coord_niu): posted remote *addr += 1 (bit24 = NIU)
-inline constexpr u32 FW_ATOMIC       = WORKER_BASE + 0x0C;  // (addr, delta, response): acknowledged local L1 *addr += delta
-inline constexpr u32 FW_BCAST        = WORKER_BASE + 0x10;  // (addr, size, rect_niu, sent, val): L1 multicast or barrier release
-inline constexpr u32 FW_SEND         = WORKER_BASE + 0x14;  // (coord, dst, src, size, flag, val): NCRISC L1 -> peer L1
-inline constexpr u32 FW_STREAM       = WORKER_BASE + 0x18;  // (const StreamDesc *, u32 n): N concurrent 1D/2D/N-D streams
-inline constexpr u32 FW_EXCHANGE     = WORKER_BASE + 0x1C;  // (src, dst, size, workers, desc): multi-link ERISC1 exchange
-inline constexpr u32 WORKER_ABI_OFF  = 0x20;                // FW_ABI_VERSION word embedded in worker.bin
+inline constexpr u32 FW_ATOMIC       = WORKER_BASE + 0x08;  // (addr, coord_niu, delta, response): post, or fetch-add if response != 0
+inline constexpr u32 FW_BCAST        = WORKER_BASE + 0x0C;  // (addr, size, rect_niu, sent, val): L1 multicast or barrier release
+inline constexpr u32 FW_SEND         = WORKER_BASE + 0x10;  // (coord, dst, src, size, flag, val): NCRISC L1 -> peer L1
+inline constexpr u32 FW_STREAM       = WORKER_BASE + 0x14;  // (const StreamDesc *, u32 n): N concurrent 1D/2D/N-D streams
+inline constexpr u32 FW_EXCHANGE     = WORKER_BASE + 0x18;  // (src, dst, size, workers, desc): multi-link ERISC1 exchange
+inline constexpr u32 WORKER_ABI_OFF  = 0x1C;                // FW_ABI_VERSION word embedded in worker.bin
 
 // ---- Queue cores (CP & DMA) ----
 inline constexpr u32 QUEUE_STATE       = 0x80;

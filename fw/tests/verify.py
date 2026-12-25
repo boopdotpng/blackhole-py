@@ -1,6 +1,7 @@
 """Cross-check the Python wire contract with RV32 layout and linked images."""
 import argparse, pathlib, struct, subprocess
 from tinybh.arch import GRID_ROWS
+from tinybh.kernel.firmware import SERVICES
 from tinybh.autogen.rv32 import jal
 from tinybh.runtime import abi
 
@@ -47,8 +48,9 @@ def check_images(out):
     print(f"{name:8} {len(data):5} / {addr['__image_budget']:5} bytes")
     if name == "worker":
       assert struct.unpack_from("<I", data, abi.WORKER_ABI_OFF)[0] == abi.FW_ABI_VERSION
-      for entry in ("_brisc_boot", "fw_wait", "fw_inc", "fw_atomic", "fw_bcast", "fw_send", "fw_stream", "fw_exchange"):
-        pc = base if entry == "_brisc_boot" else getattr(abi, entry.upper())
+      assert sorted(SERVICES) == list(range(base + 4, base + abi.WORKER_ABI_OFF, 4))
+      entries = {base: "_brisc_boot", **{pc: service.name.lower() for pc, service in SERVICES.items()}}
+      for pc, entry in entries.items():
         assert struct.unpack_from("<I", data, pc - base)[0] == jal(0, addr[entry] - pc), entry
 
 if __name__ == "__main__":

@@ -24,6 +24,9 @@ struct NocCmdBuf {
 };
 static_assert(offsetof(NocCmdBuf, cmd_ctrl) == 0x40);
 
+inline constexpr u32 ATOMIC_CTRL = 1u | static_vc(1);
+inline constexpr u32 ATOMIC_ADD = (1u << 12) | (31u << 2);  // 32-bit increment, word 0
+
 enum CmdBufIdx : u32 { MCAST_BUF = 0, READ_BUF = 1, WRITE_BUF = 2, ATOMIC_BUF = 3 };
 
 constexpr u32 noc_regs(u32 niu) { return NOC0_REGS + niu * NOC_INSTANCE_OFFSET; }
@@ -142,6 +145,13 @@ void noc_move(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 off, u32
 void noc_wait(u32 niu, u32 tid, u32 acked);
 void noc_read(u32 lo, u32 hi, u32 offset, u32 size, u32 local);
 void noc_write(u32 lo, u32 hi, u32 local, u32 size);
+// The default command is a posted +1. Callers overriding it restore the defaults.
+INLINE void noc_issue_atomic(u32 niu, u32 remote, u32 coord) {
+  auto *c = cmd_buf(niu, ATOMIC_BUF);
+  c->targ.lo = remote;
+  c->targ.coord = coord;
+  noc_issue(niu, ATOMIC_BUF);
+}
 void noc_atomic_inc(u32 niu, u32 remote, u32 coord);
 
 WorkerRect worker_rect(u32 workers, u32 niu, u32 vc);

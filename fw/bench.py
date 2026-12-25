@@ -244,7 +244,7 @@ def bench_noc(card:Card, metrics:dict):
       w[branch_to_peer_idx] = bne(T0, ZERO, (p_entry - branch_to_peer_idx) * 4)
       w += [addi(S3, ZERO, 0)]
       p_start = len(w)
-      w += [*li(A0, cred), *li(A1, coord0 | (1 << 24)), jalr(RA, 0, cfg.FW_INC),
+      w += [*li(A0, cred), *li(A1, coord0 | (1 << 24)), addi(A2, ZERO, 1), addi(A3, ZERO, 0), jalr(RA, 0, cfg.FW_ATOMIC),
             addi(S3, S3, 1),
             *li(A0, arrival), addi(A1, S3, 0), jalr(RA, 0, cfg.FW_WAIT),
             *li(T0, reps)]

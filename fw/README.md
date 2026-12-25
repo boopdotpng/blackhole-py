@@ -83,21 +83,58 @@ larger argument lists (up to 448 B) set `EXEC_INDIRECT`.
 The completion barrier is a column tree: workers count into their column's leader, whose NCRISC counts the
 column into the CP (~0.55 us on 138 workers).
 
-## NoC library (`FW_*` jump table at `0x204..0x21C`)
+## Worker calls (ABI v5)
 
-Kernels call entries via `jalr ra, FW_*(zero)`. All calls preserve `t1..t6` (`WORKER_ABI` in `Makefile`).
-BRISC reads on NoC0, NCRISC writes on NoC1; calls queue requests through NIU request FIFOs and retire
-completions in order.
+The firmware jumps to each role's entry with the dispatch argument pointer in `a0` and a
+return trampoline in `ra`. The trampoline resets the stack and resumes dispatch. A kernel
+can use `s0..s11` without saving their incoming values. Referencing `S0` in the assembler
+requests a copy of the original argument pointer.
+
+Use [the typed builder](../tinybh/kernel/firmware.py) for firmware calls. Each argument
+accepts a register or an integer. The assembler puts the arguments in `a0..a7` in the order
+shown below. A drain only sets `a0` to zero because the firmware ignores the target in this
+case. The service table records argument counts and conservative side effects.
+
+```python
+from tinybh.kernel import RV32Builder, assemble_rv32
+from tinybh.runtime import abi
+
+def build_worker(peer_coord):
+    b = RV32Builder()
+    b.fw.atomic(abi.KERNEL_CTRL, peer_coord)  # post one credit on NoC0
+    b.fw.wait(abi.KERNEL_CTRL + 16, 1)       # wait for a local arrival
+    return assemble_rv32(b.insts)
+```
+
+Services preserve `s0..s11`, `sp`, `gp`, `tp` and `t1..t6`. Calls can overwrite `ra`,
+`t0` and `a0..a7`. A normal call uses `jalr ra, offset(zero)`. The assembler keeps the
+trampoline address in an unused saved register or a 16-byte-aligned stack frame. A final
+call uses `jalr zero, offset(zero)` with the trampoline address in `ra`, so the service
+returns directly to dispatch.
+
+The six jump slots occupy `0x204..0x218`. The ABI version word is at `0x21C`.
+Rebuild firmware and reassemble kernels together when changing this table.
 
 | Entry | Signature | Purpose |
 |---|---|---|
 | `FW_WAIT` | `(addr, target)` | Wait for `*addr >= target` while retiring transfers, or drain all if `addr == 0` |
-| `FW_INC` | `(addr, coord_niu)` | Posted remote 32-bit atomic `+1` (credits/arrivals) |
-| `FW_ATOMIC` | `(addr, delta, resp)` | Acknowledged local 32-bit NoC increment |
+| `FW_ATOMIC` | `(addr, coord_niu, delta, response)` | Post a 32-bit add or wait for the old value in local L1 |
 | `FW_BCAST` | `(addr, size, rect_niu, sent, val)` | L1 multicast (`RECT_ALL` or rect) or barrier release (`size == 0`) |
-| `FW_SEND` | `(coord, dst, src, size, flag, val)` | NCRISC peer L1 write + optional ordered flag |
+| `FW_SEND` | `(coord, dst, src, size, flag, val)` | Queue a same-card NoC1 write with an optional ordered flag |
 | `FW_STREAM` | `(const StreamDesc *, n)` | N concurrent 1D/2D/N-D DRAM/L1/Share/Peer streams |
-| `FW_EXCHANGE` | `(src, dst, size, workers, desc)` | Multi-link worker L1 exchange over ERISC1 |
+| `FW_EXCHANGE` | `(src, dst, size, workers, desc)` | Exchange worker L1 data with another card through ERISC and wait for completion |
+
+For `atomic`, pack the destination tile into bits 0..11 of `coord_niu` and the NoC
+index into bit 24. Clear all other bits. Use a word-aligned address. The defaults
+`delta=1, response=0` post a credit without waiting for a reply. Counters at the start
+of a 16-byte line use the fastest path. A nonzero `response` names a 16-byte-aligned
+line on the caller. The old value is available at `response + (addr & 15)` on return.
+Use the local tile coordinate for a local fetch-add.
+
+`send` queues a one-way transfer. Keep its source live until the queue drains.
+`exchange` requires matching worker counts, sizes and rounds on both cards with
+`PROG_EXCHANGE` set. Each caller needs 20 writable descriptor bytes in low L1.
+Give each NoC command buffer a single issuing RISC at a time.
 
 - **DRAM ports (SYS-1419).** Each bank endpoint belongs to one NoC. Writes get two of three ports by
   default. Setting `PROG_READ_PORTS` gives the second port to reads instead.
@@ -131,14 +168,22 @@ make -C fw size            # linked bytes and headroom
 make -C fw asm             # write build/*.asm with demangled symbols
 make -C fw test-hw         # fresh device boot for each integration test
 make -C fw bench           # or ARGS="--only launch" (launch, dram, noc, dma)
+make -C fw bench-calls     # generated worker kernels, one worker and full grid
 ```
 
 [Native tests](tests/unit.cpp) exercise the production decoder, FIFO, code slots, DMA
 splitting, bank striping and multicast geometry. [ABI checks](tests/verify.py) compile
 the Python constants and field offsets against RV32 headers and check ELF entry points,
 binary lengths, undefined symbols and each worker jump target. [Hardware tests](tests/hardware.py)
-cover replay, wrapping, eviction, DMA boundary cases, fault reporting and inter-card transfers.
+cover replay, wrapping, eviction, DMA boundaries, fault reporting, local and remote
+atomics on both NoCs, peer sends and inter-card transfers.
 The latter require two visible cards. Ethernet is exercised when links are trained.
+
+[Call benchmarks](bench_calls.py) time batches of 256 warm launches, including dispatch,
+and check output on each active worker. Use `ARGS="--save build/calls.json"` to keep code
+bytes and samples. For compiler or ABI changes, use `--only calls --baseline-scripts /path/to/old/fw`
+in the comparison arguments so each image runs with its own assembler and runtime. Both
+source directories must contain the same benchmark cases.
 
 Hardware targets acquire `/tmp/tt-device.lock` and load images from `OUT`. Use a separate
 output directory for each set of compiler flags. To compare a change, first save an

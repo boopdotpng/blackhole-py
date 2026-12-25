@@ -12,7 +12,7 @@ from tinybh.dtype import dtypes
 from tinybh.kernel.asm import A0, RInst, RV32Builder, assemble_rv32
 from tinybh.runtime import (Allocator, Card, CommandGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300, Program, tile,
                             worker_x, worker_y)
-from tinybh.runtime.abi import FW_WAIT, KERNEL_CTRL, L1_END, PROG_DMA_ONLY
+from tinybh.runtime.abi import KERNEL_CTRL, L1_END, PROG_DMA_ONLY
 from tinybh.runtime.graph import _capture
 from tinybh.runtime.buffer import Buffer, ROW_MAJOR, ShardPlan, TILED
 from tinybh.tools import disasm, pmc, viz
@@ -194,7 +194,7 @@ class TestRuntimeAndTools(unittest.TestCase):
     codes = []
     for role in range(5):
       b = RV32Builder()
-      if role == 0: b.call(FW_WAIT, b.li(KERNEL_CTRL), b.li(1))
+      if role == 0: b.fw.wait(KERNEL_CTRL, 1)
       elif role == 3: b.words(tt.inline(int(tt.MVMUL(dst=0, addr_mod=2, release=3))))
       codes.append(assemble_rv32(b.insts, gp_base=KERNEL_CTRL + 0x800)[0])
     prog = Program.pack(tuple(codes), ctrl=64, active=118, name="smoke")
