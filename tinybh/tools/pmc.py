@@ -1,7 +1,6 @@
 """Blackhole hardware performance counters (matches fw/src/lib.c fw_pmc and tt-llk perf_counters/blackhole.h)."""
 from __future__ import annotations
 import functools, struct
-from dataclasses import dataclass
 from tinybh.helpers import getenv, round_up
 
 BASE, TABLE, MAX_BYTES = 0xffb12000, 0x5c00, 448
@@ -74,17 +73,6 @@ def configure(iface) -> tuple[str, ...]:
       regs[mode // 4 - 1] = 0xffffffff
       regs[mode // 4] = regs[mode // 4 + 1] = 0
   return names
-
-@dataclass(frozen=True)
-class ProfileTTCounters:
-  device: str
-  name: str
-  profile_key: bytes
-  names: tuple[str, ...]
-  rows: bytes
-  def columns(self) -> dict[str, tuple[int, ...]]:
-    n = len(self.names)
-    return dict(zip(self.names, zip(*(struct.unpack_from(f"<{n}I", self.rows, i) for i in range(0, len(self.rows), row_bytes(self.names))))))
 
 @functools.cache
 def reference(name:str) -> str:

@@ -1,6 +1,6 @@
 """Single Blackhole card interface: KMD/PCIe, ARC telemetry, harvested grid boot, memory arenas, and queues."""
 from __future__ import annotations
-import atexit, collections, contextlib, glob, mmap, os, struct, sys, time
+import atexit, collections, contextlib, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from functools import cached_property
 from tinybh.autogen.rv32 import jal as _jal
@@ -91,21 +91,15 @@ class Card:
     """Monitor a physical /dev/tenstorrent node without claiming it, voting power or booting firmware."""
     return _AttachedCard(node, allow_reset=allow_reset)
 
-  def __init__(self, index:int=0, *, reset:bool|None=None, timeout_ms:float=TT_TIMEOUT_MS):
+  def __init__(self, index:int=0, *, timeout_ms:float=TT_TIMEOUT_MS):
     cards = visible_cards()
     if index >= len(cards): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
-    self.index, self.name, self.timeout_s = index, f"TT:{index}" if index else "TT", timeout_ms / 1000.0
-    do_reset = (getenv("TT_RESET", 0) == 1) if reset is None else reset
-    node = self._reset(cards[index]) if do_reset else cards[index]
-    self.node = node
-    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC | os.O_APPEND)
+    self.index, self.name, self.timeout_s, self.node = index, f"TT:{index}" if index else "TT", timeout_ms / 1000.0, cards[index]
+    self.fd = FileIOInterface(f"/dev/tenstorrent/{self.node}", os.O_RDWR | os.O_CLOEXEC | os.O_APPEND)
     if not self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 0, 20, 0)[-1]: raise RuntimeError(f"{self.name} is in use by another process")
     self._tlb_mmaps: list[int] = []
     (self.tlb, self.win), self.target = self.window(), None
-    if do_reset:
-      until(f"{self.name} ARC boot", lambda: self.read32(ARC, ARC_BOOT_STATUS) & 1)
-      until(f"{self.name} ARC telemetry", lambda: self.telemetry(TAG_HEARTBEAT))
-    info = probe_sysfs(node)
+    info = probe_sysfs(self.node)
     if not info.iommu_dma: raise RuntimeError("Blackhole requires IOMMU enabled for pinned host memory")
     self.card = info.card_type or "blackhole"
     self.asic_id = info.asic_id
@@ -146,22 +140,6 @@ class Card:
     atexit.register(self.close)
 
   # ---- KMD / MMIO ----
-
-  def _reset(self, node:int) -> int:
-    bdf = FileIOInterface.readlink(f"/sys/class/tenstorrent/tenstorrent!{node}/device").rsplit("/", 1)[-1]
-    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC)
-    with contextlib.suppress(OSError):
-      if self.in_use(): raise RuntimeError(f"{self.name} is in use by another process")
-    for flag in (RESET_PCIE_LINK, RESET_ASIC): self.reset_device(flag)
-    def find() -> str | None:
-      nodes = [p.rsplit("!", 1)[1] for p in glob.glob(f"/sys/bus/pci/devices/{bdf}/tenstorrent/tenstorrent!*")]
-      return next((n for n in nodes if FileIOInterface.exists(f"/dev/tenstorrent/{n}")), None)
-    time.sleep(2)
-    node = int(until(f"{self.name} reset", find))
-    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC)
-    until(f"{self.name} config ready", lambda: not FileIOInterface(f"/sys/bus/pci/devices/{bdf}/config").read(5, binary=True)[4] & 0x40)
-    self.reset_device(RESET_POST)
-    return node
 
   def ioctl(self, nr:int, fmt:str, *args:int) -> tuple[int, ...]:
     self.fd.ioctl(0xfa00 | nr, data := bytearray(struct.pack("<" + fmt, *args)))
