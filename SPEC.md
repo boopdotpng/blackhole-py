@@ -21,7 +21,7 @@ TinyBH is a kernel-authoring, compilation, and verification library for Tenstorr
 
 ## 2. Target Machine & Firmware Contract
 
-Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM and the Tensix coprocessor, managed by resident firmware in `fw/` (single ABI source of truth: [tinybh/runtime/abi.py](tinybh/runtime/abi.py)):
+Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM and the Tensix coprocessor, managed by resident firmware in [`fw/`](fw/README.md). The [firmware ABI](fw/include/abi) is checked against the [Python bindings](tinybh/runtime/abi.py) by `make -C fw test`.
 
 | Core | Role | Primary Hardware / Firmware Surface |
 |---|---|---|

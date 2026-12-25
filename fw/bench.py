@@ -10,7 +10,7 @@ Usage:
   python3 fw/bench.py --only dma       # DMA queue + 1-link/2-link ETH + zero-CPU PCIe ring
 """
 from __future__ import annotations
-import argparse, pathlib, struct, sys, time
+import argparse, json, pathlib, struct, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from functools import partial
 from tinybh.arch import GRID_ROWS
@@ -38,7 +38,7 @@ def make_prog(brisc:list[int], ncrisc:list[int]|None=None, *, cores:int=0, ctrl:
 
 # ---- 1. Launch latency & barrier ----
 
-def bench_launch(card:Card):
+def bench_launch(card:Card, metrics:dict):
   print("\n=== 1. Launch Latency (warm back-to-back empty kernel gap) ===")
   # Verify 2 x 32 KiB static ping-pong slots with inline and indirect arguments.
   g = CommandGraph()
@@ -48,10 +48,10 @@ def bench_launch(card:Card):
     prog = make_prog(code, cores=4, l1_end=DATA_BASE + 64)
     g.exec(card, prog, struct.pack("<I", 123+i).ljust(400 if i else 16, b"\0"))
   cg = g.compile()
-  loads = card.read32(card.cp, 0x4094)
+  loads = card.read32(card.cp, cfg.CP_CODE_GEN)
   for _ in range(2):
     cg.run(wait=True)
-    assert card.read32(card.cp, 0x4094) == loads + 2
+    assert card.read32(card.cp, cfg.CP_CODE_GEN) == loads + 2
     for i in range(2):
       assert card.read32(card.workers[0], DATA_BASE + 16*i) == 123 + i
   print("  20 + 24 KiB 2x32 KiB ping-pong slots: 2 broadcasts, 2 replay hits")
@@ -59,7 +59,7 @@ def bench_launch(card:Card):
   nw = len(card.workers)
   for label, flags in (("DMA-only (no Tensix reset)", PROG_DMA_ONLY), ("Full worker (with Tensix reset)", 0)):
     print(f"  [{label}]")
-    for cores in (1, 10, 70, min(118, nw), nw):
+    for cores in dict.fromkeys((1, 10, min(70, nw), min(118, nw), nw)):
       prog = make_prog([ret()], [ret()], cores=cores, ctrl=0, flags=flags, l1_end=DATA_BASE, name=f"noop_{cores}")
       g = CommandGraph()
       for i in range(reps): g.exec(card, prog, b"\0" * 16, timed=(i == 0 or i == reps - 1))
@@ -71,9 +71,10 @@ def bench_launch(card:Card):
       # Use wall clock between first start and last end in the same batch
       mv = cg.slots[card].host.view(fmt="Q").mv
       hw_us = (int(mv[4 + 3]) - int(mv[4 + 0])) / WALL_CLOCK_HZ / reps
+      metrics[f"launch/{'dma' if flags else 'full'}/{cores}/us"] = hw_us
       print(f"    cores={cores:3d}  hw={hw_us:5.2f} us/launch  wall={wall_us:5.2f} us/launch")
 
-  # Inline (32B) vs out-of-line (256B) kernargs on full grid
+  # Inline vs out-of-line kernargs on full grid
   for argsz in (16, 128, 256):
     prog = make_prog([ret()], [ret()], cores=nw, ctrl=0, flags=PROG_DMA_ONLY, l1_end=DATA_BASE, name=f"args_{argsz}")
     g = CommandGraph()
@@ -81,12 +82,29 @@ def bench_launch(card:Card):
     cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
     mv = cg.slots[card].host.view(fmt="Q").mv
     hw_us = (int(mv[4 + 3]) - int(mv[4 + 0])) / WALL_CLOCK_HZ / reps
+    metrics[f"args/{argsz}/us"] = hw_us
     print(f"    cores={nw:3d}  kernargs={argsz:3d} B ({'inline' if argsz <= INLINE_BYTES else 'indirect':8s})  hw={hw_us:5.2f} us/launch")
+
+  # Two resident images, repeated worker misses, then FIFO eviction on every launch.
+  for count in (2, 3, 257):
+    programs = [make_prog([addi(T0, ZERO, i), ret()], cores=nw, ctrl=0, l1_end=DATA_BASE) for i in range(count)]
+    g = CommandGraph()
+    launches = 2 * 257
+    for i in range(launches): g.exec(card, programs[i % count], timed=i in (0, launches - 1))
+    cg = g.compile()
+    cg.run(wait=True)
+    fills = card.read32(card.cp, cfg.CP_PROG_COUNT)
+    cg.run(wait=True)
+    mv = cg.slots[card].host.view(fmt="Q").mv
+    hw_us = (int(mv[7]) - int(mv[4])) / WALL_CLOCK_HZ / launches
+    assert card.read32(card.cp, cfg.CP_PROG_COUNT) - fills == (launches if count == 257 else 0)
+    metrics[f"programs/{count}/us"] = hw_us
+    print(f"    programs={count:3d}  hw={hw_us:5.2f} us/launch")
 
 # ---- 2. DRAM NoC Stream Bandwidth & Per-Row Curve ----
 
 def _stream_prog(write:bool, slot_bytes:int, depth:int, total:int, cores:int, read_ports:bool) -> Program:
-  # Stream struct at KERNEL_CTRL + 64 (20 u32 words, see hw.h)
+  # Stream struct at KERNEL_CTRL + 64 (20 u32 words, see include/abi/dispatch.hpp)
   # kernargs a0: [0]=dram_buf(u64), [8]=per_core_stride(u32)
   # Consumer/producer counter at KERNEL_CTRL+16 is pre-set to `total` so stream runs unthrottled at pure NoC/DRAM speed!
   s_addr, c_in, c_out = KERNEL_CTRL + 64, KERNEL_CTRL + 16, KERNEL_CTRL + 32
@@ -115,7 +133,7 @@ def _stream_prog(write:bool, slot_bytes:int, depth:int, total:int, cores:int, re
   return make_prog([ret()] if write else body, body if write else [ret()], cores=cores, ctrl=256,
                    flags=flags, l1_end=DATA_BASE + depth * slot_bytes, name=f"stream_{'w' if write else 'r'}_{slot_bytes}")
 
-def bench_dram(card:Card):
+def bench_dram(card:Card, metrics:dict):
   print("\n=== 2. DRAM NoC Stream Bandwidth (FW_STREAM, all workers) ===")
   nw = len(card.workers)
   per_core = 1 << 20  # 1 MiB per worker -> 138 MiB total
@@ -131,6 +149,7 @@ def bench_dram(card:Card):
       cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
       us = cg.timings_us()[0][1]
       gbps = (nw * per_core) / 1e9 / (us / 1e6)
+      metrics[f"dram/{tag}/{sz}/GBps"] = gbps
       row.append(f"{sz:4d}B(d={depth}): {gbps:5.1f} GB/s")
     print(f"  {tag}  |  " + "  |  ".join(row))
 
@@ -195,7 +214,7 @@ def bench_dram(card:Card):
 
 # ---- 3. On-chip L1 Collectives (FW_BCAST RECT_ALL & FW_SEND) ----
 
-def bench_noc(card:Card):
+def bench_noc(card:Card, metrics:dict):
   print("\n=== 3. On-chip L1 Collectives (FW_BCAST RECT_ALL & FW_SEND) ===")
   nw = len(card.workers)
   reps = 100
@@ -237,11 +256,12 @@ def bench_noc(card:Card):
     g = CommandGraph(); g.exec(card, prog, timed=True)
     cg = g.compile(); cg.run(wait=True); cg.run(wait=True)
     us = cg.timings_us()[0][1] / reps
+    metrics[f"bcast/{sz}/us"] = us
     print(f"  FW_BCAST RECT_ALL ({nw} cores) {sz:5d} B: {us:5.2f} us/bcast  (agg delivery {sz*(nw-1)/1e9/(us/1e6):6.1f} GB/s)")
 
 # ---- 4. DMA Queue & Multi-Device Transport ----
 
-def bench_dma(cluster:Cluster):
+def bench_dma(cluster:Cluster, metrics:dict):
   print("\n=== 4. DMA Queue & Multi-Device Transport ===")
   c0 = cluster.cards[0]
   n = 64 << 20
@@ -253,7 +273,19 @@ def bench_dma(cluster:Cluster):
     for _ in range(5): cg.run(wait=True)
     dt = (time.perf_counter() - t0) / 5
     hw_us = cg.timings_us()[0][1]
+    metrics[f"dma/{label}/us"] = hw_us
     print(f"  {label:32s}: wall={dt*1e3:6.2f} ms ({n/1e9/dt:5.2f} GB/s)  hw={hw_us/1e3:6.2f} ms")
+  # Small packets expose queue overhead hidden by large bandwidth tests.
+  for size in (64, 4096):
+    g = CommandGraph(cluster)
+    for i in range(256): g.copy(m0, h0, nbytes=size, timed=i in (0, 255))
+    cg = g.compile()
+    cg.run(wait=True)
+    cg.run(wait=True)
+    mv = cg.slots[c0].host.view(fmt="Q").mv
+    hw_us = (int(mv[7]) - int(mv[4])) / WALL_CLOCK_HZ / 256
+    metrics[f"dma/h2d/{size}/us"] = hw_us
+    print(f"  H2D {size:4d} B: {hw_us:6.3f} us/copy")
   m0b.free(); h0.free()
 
   if len(cluster.cards) < 2:
@@ -276,21 +308,25 @@ def bench_dma(cluster:Cluster):
       t0 = time.perf_counter()
       for _ in range(reps): cg.run(wait=True)
       dt = (time.perf_counter() - t0) / reps
+      metrics[f"transport/{label}/{sz >> 20}MiB/GBps"] = sz/1e9/dt
       print(f"  {label:28s} {sz>>20:2d} MiB: wall={dt*1e3:6.2f} ms ({sz/1e9/dt:5.2f} GB/s)")
   m0.free(); m1.free()
 
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--only", choices=("launch", "dram", "noc", "dma"))
+  ap.add_argument("--json", type=pathlib.Path, help="also save unrounded measurements")
   args = ap.parse_args()
+  metrics = {}
   cl = Cluster()
   try:
     c0 = cl.cards[0]
     print(f"Blackhole fw/bench: {[f'{c.name}={c.card}({c.grid.cols}x10,{c.grid.banks}b)' for c in cl.cards]}")
-    if args.only in (None, "launch"): bench_launch(c0)
-    if args.only in (None, "dram"): bench_dram(c0)
-    if args.only in (None, "noc"): bench_noc(c0)
-    if args.only in (None, "dma"): bench_dma(cl)
+    if args.only in (None, "launch"): bench_launch(c0, metrics)
+    if args.only in (None, "dram"): bench_dram(c0, metrics)
+    if args.only in (None, "noc"): bench_noc(c0, metrics)
+    if args.only in (None, "dma"): bench_dma(cl, metrics)
+    if args.json: args.json.write_text(json.dumps(metrics, indent=2) + "\n")
   finally:
     cl.close()
     for c in cl.cards: c.close()

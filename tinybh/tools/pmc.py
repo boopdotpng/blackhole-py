@@ -1,4 +1,4 @@
-"""Blackhole hardware performance counters (matches fw/src/lib.c fw_pmc and tt-llk perf_counters/blackhole.h)."""
+"""Blackhole hardware performance counters (matches fw/src/worker/main.cpp pmc_run and tt-llk perf_counters/blackhole.h)."""
 from __future__ import annotations
 import functools, struct
 from tinybh.helpers import getenv, round_up

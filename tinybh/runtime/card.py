@@ -395,8 +395,20 @@ class Card:
     fmt = lambda v: "?" if v is None else str(v) if v < 10 else hex(v)
     fields = lambda st: " ".join(f"{k}={fmt(v)}" for k, v in st.items())
     lines = ["Blackhole hang snapshot"]
-    for name, core in (("CP", self.cp), ("DMA", self.dma)):
-      lines.append(f"  {name} {core} {fields({k: read(core, a) for k, a in (('WPTR', WPTR), ('RPTR', WPTR + 4), ('READY', READY))})}")
+    progress = (("CP", self.cp, ("CP_WORK_DONE", "CP_PROG_COUNT", "CP_CODE_GEN", "CP_PMC_DONE")),
+                ("DMA", self.dma, ("DMA_COPY_GO", "DMA_COPY_DONE", "DMA_PIPE_PROD", "DMA_PIPE_CONS")))
+    for name, core, counters in progress:
+      state = {k: read(core, a) for k, a in (("WPTR", WPTR), ("RPTR", WPTR + 4), ("READY", READY))}
+      lines.append(f"  {name} {core} {fields(state)}")
+      lines.append("    " + fields({key: read(core, getattr(abi, key)) for key in counters}))
+      code = read(core, abi.QUEUE_FAULT)
+      if code:
+        fault = abi.QUEUE_FAULT_NAMES[code] if code < len(abi.QUEUE_FAULT_NAMES) else fmt(code)
+        detail = {key: read(core, abi.QUEUE_FAULT + i * 4)
+                  for i, key in enumerate(("seq", "offset", "opcode", "expected", "remaining"), 1)}
+        lines.append(f"    fault={fault} {fields(detail)}")
+      elif opcode := read(core, abi.QUEUE_DEBUG):
+        lines.append(f"    last_opcode={fmt(opcode)} offset={fmt(read(core, abi.QUEUE_DEBUG + 4))}")
     status = (("WORK_READY", WORK_READY), ("STEP_EPOCH", STEP_EPOCH), ("NCRISC_GO", NCRISC_GO), ("TRISC_BOOT", TRISC_BOOT), ("SOFT_RESET", SOFT_RESET))
     idle, stuck, unknown = 0, [], []
     for core in self.workers:

@@ -1,5 +1,6 @@
 OUTPUT_ARCH(riscv)
 _start = @BASE@;
+__image_budget = @SIZE@;
 SECTIONS
 {
   . = @BASE@;
@@ -12,6 +13,7 @@ SECTIONS
     *(.data .data.* .sdata .sdata.*)
     *(.bss .bss.* .sbss .sbss.* COMMON)
   }
-  ASSERT(. <= @BASE@ + @SIZE@, "image exceeds its slot")
+  __image_end = .;
+  ASSERT(__image_end - _start <= __image_budget, "firmware exceeds image budget")
   /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) }
 }

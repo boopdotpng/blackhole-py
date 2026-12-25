@@ -1,4 +1,4 @@
-// FW_STREAM hot paths (compiled without -ffixed-* for full RV32 register file; worker.cpp saves/restores t1..t6).
+// FW_STREAM hot paths (compiled without -ffixed-* for full RV32 register file; worker main saves/restores t1..t6).
 #include "noc.hpp"
 
 namespace {

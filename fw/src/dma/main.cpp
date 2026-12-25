@@ -1,6 +1,8 @@
 // Dual-engine DMA core (engine 0 = BRISC on NoC0, engine 1 = NCRISC on NoC1).
 #include "noc.hpp"
 #include "link.hpp"
+#include "common/queue.hpp"
+#include "copy.hpp"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
@@ -16,10 +18,10 @@ constexpr u32 wr_tid(u32 s)     { return 8 + DMA_SLOTS + s; }
 constexpr u32 src_tid(u32 s)    { return 1 + s; }
 
 void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
-  constexpr u32 stride = 2 * DMA_BATCH, first = NIU * DMA_BATCH, base = NIU * DMA_SLOTS;
-  if (first >= size) return;
-  u32 chunks = (size - first + stride - 1) / stride;
-  auto at = [](u32 i) { return first + i * stride; };
+  constexpr u32 base = NIU * DMA_SLOTS;
+  if (parallel_offset(NIU, 0) >= size) return;
+  const u32 chunks = parallel_chunks(NIU, size);
+  auto at = [](u32 i) { return parallel_offset(NIU, i); };
   auto issue_read = [&](u32 i) {
     u32 s = i % DMA_SLOTS;
     noc_move(NIU, 0, rd_tid(s), DMA_CAP, src_lo, src_hi, at(i), min_v(size - at(i), DMA_BATCH), staging(base + s));
@@ -70,7 +72,7 @@ void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
   }
 }
 
-void dma_copy_bytes(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
+[[maybe_unused]] void dma_copy_bytes(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   if constexpr (NIU == 0) {
     for (u32 at = 0; at < size;) {
       u32 n = min_v(size - at, DMA_BATCH - 64), rd = staging(0) + ((src_lo + at) & 63u), wr = staging(1) + ((dst_lo + at) & 15u);
@@ -92,9 +94,8 @@ void dma_copy_bytes(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
 
 void dma_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   if (!size) return;
-  if ((dst_lo | src_lo) & 63u) dma_copy_bytes(dst_lo, dst_hi, src_lo, src_hi, size);
-  else if (src_hi >> 31)       dma_copy_dram_src(dst_lo, dst_hi, src_lo, src_hi, size);
-  else                         dma_copy_parallel(dst_lo, dst_hi, src_lo, src_hi, size);
+  if (src_hi >> 31) dma_copy_dram_src(dst_lo, dst_hi, src_lo, src_hi, size);
+  else dma_copy_parallel(dst_lo, dst_hi, src_lo, src_hi, size);
 }
 
 inline constexpr u32 MAX_LINK_PEND = 8;
@@ -118,9 +119,13 @@ u32 start_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   return copies;
 }
 
-void hcq_copy(const u32 *p) {
-  u32 seq = start_copy(p[2], p[3], p[4], p[5], p[6]);
-  dma_copy(p[2], p[3], p[4], p[5], p[6]);
+void hcq_copy(const CopyPkt &p) {
+  // The second engine has no work for unaligned copies or a single
+  // host batch. Skip its mailbox and the waits for unused transaction IDs.
+  if (single_engine(p.dst_lo, p.src_lo, p.src_hi, p.bytes))
+    return dma_copy_bytes(p.dst_lo, p.dst_hi, p.src_lo, p.src_hi, p.bytes);
+  u32 seq = start_copy(p.dst_lo, p.dst_hi, p.src_lo, p.src_hi, p.bytes);
+  dma_copy(p.dst_lo, p.dst_hi, p.src_lo, p.src_hi, p.bytes);
   WAIT_SLOW(read32(DMA_COPY_DONE) == seq);
 }
 
@@ -210,8 +215,8 @@ void dma_push_link(u32 eth_coord, u32 lo, u32 hi, u32 size) {
   WAIT_FAST(read32(DMA_COPY_DONE) == copy_seq);
 }
 
-void hcq_link(const u32 *p) {
-  u32 flags = p[1], lo = p[2], hi = p[3], size = p[4], coord = p[5];
+void hcq_link(const LinkPkt &p) {
+  const u32 flags = p.flags, lo = p.addr_lo, hi = p.addr_hi, size = p.bytes, coord = p.coord;
   if (size) {
     u32 eth = tile_addr(coord);
     if (link_n == MAX_LINK_PEND) drain_links();
@@ -225,11 +230,11 @@ void hcq_link(const u32 *p) {
   if (!(flags & LINK_ASYNC)) drain_links();
 }
 
-[[maybe_unused]] void packet(const u32 *p) {
-  if (link_n && p[0] != PKT_LINK) drain_links();
-  if (p[0] == PKT_COPY)      hcq_copy(p);
-  else if (p[0] == PKT_LINK) hcq_link(p);
-  else                       queue_packet(p, DMA_SCRATCH);
+[[maybe_unused]] void packet(PacketView p) {
+  if (link_n && p.opcode() != PKT_LINK) drain_links();
+  if (p.opcode() == PKT_COPY)      hcq_copy(p.as<CopyPkt>());
+  else if (p.opcode() == PKT_LINK) hcq_link(p.as<LinkPkt>());
+  else                       queue_packet(p.as<SyncPkt>(), DMA_SCRATCH);
 }
 
 }  // namespace
@@ -249,7 +254,7 @@ extern "C" NORETURN _dma_boot() {
       u32 dst_lo = read32(DMA_COPY_DESC), dst_hi = read32(DMA_COPY_DESC + 4);
       u32 src_lo = read32(DMA_COPY_DESC + 8), src_hi = read32(DMA_COPY_DESC + 12), size = read32(DMA_COPY_DESC + 16);
       if (!(dst_lo | dst_hi)) dma_pull_for_link(src_lo, src_hi, size);
-      else if (!((dst_lo | src_lo) & 63u)) dma_copy(dst_lo, dst_hi, src_lo, src_hi, size);
+      else if (!copy_unaligned(dst_lo, src_lo)) dma_copy(dst_lo, dst_hi, src_lo, src_hi, size);
       fence();
       write32(DMA_COPY_DONE, seq);
     }
@@ -262,7 +267,6 @@ extern "C" NORETURN _dma_boot() {
     fence();
     write32(SOFT_RESET, RESET_ALL & ~(RESET_BRISC | RESET_NCRISC));
     WAIT_FAST(read32(DMA_NCRISC_SYNC) == 2);
-    write32(QUEUE_ABI, FW_ABI_VERSION);
-    queue_run(DMA_RING, DMA_CMDBUF_STAGE, DMA_CMDBUF_CHUNK, packet);
+    queue_run<Engine::Copy>(packet);
   }
 }

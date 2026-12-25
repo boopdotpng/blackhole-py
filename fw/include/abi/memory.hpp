@@ -1,16 +1,5 @@
-// Shared host / compiler / firmware ABI contract (mirrored in tinybh/hw/ & tinybh/{card,queue}.py).
 #pragma once
-#include <stddef.h>
-#include <stdint.h>
-
-using u8  = uint8_t;
-using u16 = uint16_t;
-using u32 = uint32_t;
-using u64 = uint64_t;
-using s16 = int16_t;
-using s32 = int32_t;
-
-inline constexpr u32 FW_ABI_VERSION = 0x42480004u;  // "BH" v4
+#include "abi/types.hpp"
 
 // ---- Grid & worker L1 memory map ----
 inline constexpr u32 L1_SIZE         = 0x180000;
@@ -57,103 +46,19 @@ inline constexpr u32 FW_STREAM       = WORKER_BASE + 0x18;  // (const StreamDesc
 inline constexpr u32 FW_EXCHANGE     = WORKER_BASE + 0x1C;  // (src, dst, size, workers, desc): multi-link ERISC1 exchange
 inline constexpr u32 WORKER_ABI_OFF  = 0x20;                // FW_ABI_VERSION word embedded in worker.bin
 
-inline constexpr u32 RECT_ALL        = 1u << 25;    // FW_BCAST/FW_STREAM rect_niu: multicast to all active workers
-inline constexpr u32 STREAM_MAX_DIMS = 6;
-inline constexpr u32 STREAM_MAX_N    = 8;
-inline constexpr u32 STREAM_PEER     = 1u << 0;
-constexpr u32 tile_addr(u32 coord) { return (1u << 30) | coord; }
-
-struct StreamDesc {
-  u32 buf_ptr, off, step, local, size, depth, total, in, out, first;
-  u32 rect, cred, peers, phase, rows, pitch, l1_stride, slot_step, flags, dims_ptr;
-};
-static_assert(sizeof(StreamDesc) == 80);
-
-// Double-buffered dispatch slots, write staging, CB control counters, PMC buffer
-inline constexpr u32 DISPATCH_SLOT0      = 0x4A00;
-inline constexpr u32 DISPATCH_SLOT_BYTES = 0x200;
-inline constexpr u32 SLOT_ARGS           = 0x40;
-inline constexpr u32 ARG_BYTES           = DISPATCH_SLOT_BYTES - SLOT_ARGS;
-
-struct DispatchSlot {
-  u32 pc[5];      // L1 entry PC of each role (brisc, ncrisc, trisc0..2)
-  u32 ctrl;       // bytes of KERNEL_CTRL to zero after launch
-  u32 flags;      // PROG_DMA_ONLY | PROG_READ_PORTS | SLOT_NEW_CODE
-  u32 code_gen;   // latest worker code broadcast generation
-  u32 active;     // active workers
-  u32 pmc_lo;     // optional 64-bit pinned host destination (0 = disabled)
-  u32 pmc_hi;
-  u32 pad[5];
-  u32 args[ARG_BYTES / 4];
-};
-static_assert(offsetof(DispatchSlot, args) == SLOT_ARGS);
-static_assert(sizeof(DispatchSlot) == DISPATCH_SLOT_BYTES);
-
-inline constexpr u32 WRITE_STAGE      = 0x4E00;
-inline constexpr u32 WRITE_STAGE_SIZE = 0x200;
-inline constexpr u32 KERNEL_CTRL      = 0x5000;
-inline constexpr u32 CTRL_MAX         = 0xC00;
-inline constexpr u32 PMC_TABLE        = 0x5C00;
-inline constexpr u32 PMC_RELEASE      = 0x5DF0;
-inline constexpr u32 PMC_ROW          = 0x5E00;
-inline constexpr u32 PMC_BYTES        = 448;
-
-// Static 2 x 32 KiB ping-pong worker program slots; scratch grows up from DATA_BASE.
-inline constexpr u32 PROG_SLOT0       = 0x6000;
-inline constexpr u32 PROG_SLOT_BYTES  = 0x8000;
-inline constexpr u32 PROG_SLOTS       = 2;
-inline constexpr u32 DATA_BASE        = PROG_SLOT0 + PROG_SLOTS * PROG_SLOT_BYTES;  // 0x16000
-inline constexpr u32 PROG_HDR_BYTES   = 64;
-
-inline constexpr u32 PROG_DMA_ONLY    = 1u << 0;
-inline constexpr u32 SLOT_NEW_CODE    = 1u << 1;
-inline constexpr u32 PROG_READ_PORTS  = 1u << 2;
-inline constexpr u32 PROG_EXCHANGE    = 1u << 3;
-
-struct ProgramHdr {
-  u32 entry[5];
-  u32 ctrl;
-  u32 active;
-  u32 flags;
-  u32 exchange[2];  // host-only: (bytes_per_worker, rounds)
-  u32 reserved[6];
-};
-static_assert(sizeof(ProgramHdr) == PROG_HDR_BYTES);
-
 // ---- Queue cores (CP & DMA) ----
 inline constexpr u32 QUEUE_STATE       = 0x80;
 inline constexpr u32 QUEUE_STATE_SIZE  = 0x100;
 inline constexpr u32 QUEUE_WPTR        = 0x80;
 inline constexpr u32 QUEUE_RPTR        = 0x84;
+inline constexpr u32 QUEUE_FAULT       = 0x88;  // FaultRecord
 inline constexpr u32 QUEUE_READY       = 0xA0;
 inline constexpr u32 QUEUE_ABI         = 0xA4;  // firmware writes FW_ABI_VERSION here at boot
+inline constexpr u32 QUEUE_DEBUG       = 0xA8;  // optional current opcode and byte offset
 inline constexpr u32 QUEUE_DEPTH       = 64;
 inline constexpr u32 QUEUE_ENTRY_BYTES = 32;
 inline constexpr u32 PKT_BYTES         = 64;
 inline constexpr u32 INLINE_BYTES      = 128;
-
-// HCQ2 packet opcodes (64-byte aligned packets)
-inline constexpr u32 PKT_EXEC          = 1;
-inline constexpr u32 PKT_WAIT          = 3;
-inline constexpr u32 PKT_SIGNAL        = 4;
-inline constexpr u32 PKT_TIMESTAMP     = 5;
-inline constexpr u32 PKT_COPY          = 7;
-inline constexpr u32 PKT_LINK          = 8;
-inline constexpr u32 EXEC_INDIRECT     = 1u << 0;
-
-struct ExecPkt {
-  u32 opcode;      // PKT_EXEC
-  u32 arg_bytes;   // 0..ARG_BYTES
-  u32 prog_lo;     // program address lo
-  u32 prog_hi;     // program address hi
-  u32 prog_bytes;  // <= PROG_SLOT_BYTES
-  u32 flags;       // 0: inline args at payload[0..], EXEC_INDIRECT: u64 args_addr at payload[0..1]
-  u32 id_lo;       // 64-bit program ID
-  u32 id_hi;
-  u32 payload[8];  // byte offset 32 (32B aligned); inline args may span following packets
-};
-static_assert(offsetof(ExecPkt, payload) == 32);
-static_assert(sizeof(ExecPkt) == PKT_BYTES);
 
 // CP L1 layout (core (right, 10))
 inline constexpr u32 CP_BRISC_BASE     = 0x200;
@@ -188,29 +93,3 @@ inline constexpr u32 DMA_CMDBUF_CHUNK  = 0x4000;
 inline constexpr u32 DMA_STAGING       = 0x10000;
 inline constexpr u32 DMA_BATCH         = 0x20000;
 inline constexpr u32 DMA_SLOTS         = 4;
-
-// ---- Compiler-invariant Tensix reset defaults (kept in worker.cpp to save ~200B/kernel) ----
-namespace tensix_defaults {
-struct CfgInit { u16 word, value; };
-
-// Config word 1: fp32_dst_acc(29) | sfpu_fp32_acc(30) | dst_fmt=F32(25) | srca_unsigned(15) | srcb_unsigned(16)
-inline constexpr u32 MATH_WORD1 = (1u << 30) | (1u << 29) | (0u << 25) | (1u << 16) | (1u << 15);
-inline constexpr u32 DEST_ACCESS_WORD220 = (1u << 0) | (1u << 1);  // SWIZZLE_32B | REMAP_ADDRS
-
-inline constexpr CfgInit SHARED_CFG[] = {
-  { 24, 0xffffu},  // PACK.edge_mask[0] = all 16 datums
-  { 28, 16u << 8}, // PACK.reads_per_plane = 16
-  { 50, 1u << 8},  // UNPACK[0].add_dst_addr_cntr = 1
-  { 70, 1u << 0},  // PACK.ctx[0].disable_zero_compress = 1
-  { 71, 0xffffu},  // PACK.ctx[0].downsample_mask = all 16
-  { 72, 1u << 14}, // UNPACK[0].override_fmt = 1
-  { 73, 1u << 0},  // UNPACK[0].disable_zero_compress[0] = 1
-  {120, 1u << 14}, // UNPACK[1].override_fmt = 1
-  {121, 1u << 0},  // UNPACK[1].disable_zero_compress[0] = 1
-};
-
-// Per-TRISC ThreadConfig defaults (SETC16):
-inline constexpr u16 TRISC1_ADDR_MOD7_DST   = 2u;                                    // word 35: dst_incr=2
-inline constexpr u16 TRISC2_PACK_ADDR_MOD1  = (1u << 5) | (1u << 11) | (1u << 13);   // word 38: ysrc_clr|ydst_clr|zsrc_clr
-inline constexpr u16 TRISC2_PACK_ADDR_MOD2  = (1u << 5) | (1u << 12);                // word 39: ysrc_clr|zsrc_incr
-}  // namespace tensix_defaults

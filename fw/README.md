@@ -1,19 +1,66 @@
 # Blackhole firmware
 
 Freestanding C++23 RV32IM firmware for the `tinybh` Blackhole runtime.
-The full host/compiler/firmware contract lives in [`src/abi.hpp`](src/abi.hpp).
+The host submits command buffers to two independent rings. The command processor (CP)
+launches programs on Tensix workers. The copy engine (DMA) moves data between host memory,
+DRAM, worker L1 and other cards. Both queues use the [same decoder](src/common/queue.hpp).
+
+[`include/abi/`](include/abi) defines the wire format. [`include/hw/`](include/hw) contains
+the register interface and address calculations. Each engine boots from its own
+`src/<engine>/main.cpp`. Shared transport and queue code lives in [`src/common/`](src/common).
 
 ## Images
 
-| Binary | Core / RISC | L1 Base | Max Size | Purpose |
+| Binary | Core / RISC | L1 Base | Link budget | Purpose |
 |---|---|---:|---:|---|
-| `cp.bin` | CP BRISC, (right, 10) | `0x0200` | `0x3E00` | HCQ2 compute queue, FIFO program cache, static 2×32 KiB worker slots |
-| `dma0.bin` | DMA core BRISC, (right, 11) | `0x0200` | `0x3E00` | HCQ2 copy queue (engine 0) |
-| `dma1.bin` | DMA core NCRISC | `0x4000` | `0x4000` | Parallel DRAM/PCIe DMA engine (engine 1) |
-| `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x8000` | Optional TT-link DRAM and worker L1 streaming |
-| `worker.bin` | Tensix workers (all 5 RISCs) | `0x0200` | `0x4600` | Unified worker runtime, Tensix reset, PMC, and NoC library jump table |
+| `cp.bin` | CP BRISC, (right, 10) | `0x0200` | `0x1400` | HCQ2 compute queue, FIFO program cache, static 2×32 KiB worker slots |
+| `dma0.bin` | DMA core BRISC, (right, 11) | `0x0200` | `0x1600` | HCQ2 copy queue (engine 0) |
+| `dma1.bin` | DMA core NCRISC | `0x4000` | `0x0C00` | Parallel DRAM/PCIe DMA engine (engine 1) |
+| `erisc.bin` | Ethernet ERISC1 | `0x20000` | `0x1800` | Optional TT-link DRAM and worker L1 streaming |
+| `worker.bin` | Tensix workers (all 5 RISCs) | `0x0200` | `0x4200` | Unified worker runtime, Tensix reset, PMC, and NoC library jump table |
 
-All images validate against a single `FW_ABI_VERSION` (`src/abi.hpp`) at load/boot time.
+The [linker](linker/image.ld.in) enforces a per-image growth limit within each existing L1 reservation.
+The host checks the worker version word before upload and the CP, DMA0 and ERISC versions
+at boot. Build and deploy the DMA pair together. DMA1 boots through DMA0's private handshake.
+
+## Submission and completion
+
+1. The host writes the command address and length to entry `sequence % 64`, then publishes
+   `WPTR`. Entries are 32 bytes. Sequence numbers start at one and wrap modulo 2³².
+2. Firmware stages up to 16 KiB at a time. [Packets](include/abi/packets.hpp) start on
+   64-byte boundaries. An inline EXEC spanning two windows is fetched again from its
+   first byte. A packet extending beyond the submitted length faults the queue.
+3. CP accepts EXEC, DMA accepts COPY and LINK. Both accept WAIT, SIGNAL and TIMESTAMP.
+   WAIT polls a 64-bit value for equality or a lower bound. It can overlap a running kernel.
+   A CP SIGNAL waits for all active worker columns. DMA completes outstanding link operations
+   before a non-LINK command.
+4. Firmware advances `RPTR` after consuming the whole buffer. Use a timeline SIGNAL to
+   establish completion of work. Keep programs, indirect arguments and data alive until then.
+
+The CP owns the NoC0 multicast command buffer and reuses its route until the active worker
+count changes. It can stage the next dispatch before the previous kernel finishes. The
+STEP_EPOCH write that starts execution waits for the previous column barrier.
+
+DMA0 handles unaligned copies and short host reads alone. For larger aligned host reads,
+the two engines alternate 128 KiB batches. For aligned DRAM reads, DMA0 produces staging
+slots and DMA1 consumes them in order. A slot may be reused once its outgoing data has
+left the NIU. Completion requires acknowledgements for all outstanding writes.
+
+## Diagnosing a stalled queue
+
+`Card.hang_report()` reports queue pointers, CP column completions, cache fills, code
+broadcasts, PMC arrivals and the DMA mailbox and pipeline counters. On a decode error the
+engine records the submission sequence, byte offset, opcode, expected packet size and
+remaining bytes in [`FaultRecord`](include/abi/packets.hpp) at `0x88`. Expected size is zero
+when no valid size exists. The fault code is published last. The engine stops until reboot
+and leaves `RPTR` at the last complete submission. Earlier commands may have executed.
+Close and reopen the card before resubmitting corrected work.
+
+The decoder checks framing, engine, flags and sizes. The runtime still owns buffer lifetimes,
+valid device addresses, executable program contents and dependency ordering. An unsatisfied
+WAIT can still time out without a decode fault. To see the last opcode and byte offset
+in the hang report, build with `OUT=build/debug EXTRA=-DFW_QUEUE_DEBUG` and run the host
+with `TT_LOCAL_FW=$PWD/fw/build/debug` from the repo root. The release path omits these writes.
 
 ## Worker L1 layout & compute queue
 
@@ -65,18 +112,48 @@ These are separate single-direction runs of the stream benchmark.
 ## TT-link protocol
 
 `dma0.bin` pairs `PKT_LINK` send/receive operations across cards via `erisc.bin` (ERISC1 on NoC1 + TXQ2;
-ERISC0 keeps vendor firmware). [`src/link.hpp`](src/link.hpp) places two 8 × 16 KiB circular rings below `0x70000`.
+ERISC0 keeps vendor firmware). [`include/abi/link.hpp`](include/abi/link.hpp) places two 8 × 16 KiB circular rings below `0x70000`.
 Worker exchanges post aligned 16 B descriptors at `link_work(slot)` and stream full-duplex with implicit
 8-slot pipeline backpressure.
 
-## Build & benchmark
+## Build and verification
 
-Requires `clang++` (RISC-V target, C++23), `lld`, and `llvm-objcopy`:
+Run these commands from the repository root with the Python environment active. Building
+requires GNU Make 4.3+, Clang with RV32 and C++23 support, LLD and llvm-objcopy.
+The host tests also use Clang's ASan and UBSan runtimes, llvm-nm and the Python runtime.
+Disassembly uses llvm-objdump.
 
 ```bash
-CCACHE_DISABLE=1 make -C fw
+export CCACHE_DISABLE=1
+make -C fw -j5             # build all images and print SHA-256 digests
+make -C fw test            # native unit tests, RV32 ABI checks and image verification
+make -C fw size            # linked bytes and headroom
+make -C fw asm             # write build/*.asm with demangled symbols
+make -C fw test-hw         # fresh device boot for each integration test
+make -C fw bench           # or ARGS="--only launch" (launch, dram, noc, dma)
 ```
 
-Artifacts are written to `fw/build/{erisc,dma0,dma1,cp,worker}.bin` along with SHA-256 digests.
-Run `python3 fw/bench.py --only launch` (or `dram`, `noc`, `dma`) from the repo root to benchmark on hardware.
-Run `PYTHONPATH=. python3 tests/check_gemm.py` to check worker columns and bitwise GEMM replay across a throttle event.
+[Native tests](tests/unit.cpp) exercise the production decoder, FIFO, code slots, DMA
+splitting, bank striping and multicast geometry. [ABI checks](tests/verify.py) compile
+the Python constants and field offsets against RV32 headers and check ELF entry points,
+binary lengths, undefined symbols and each worker jump target. [Hardware tests](tests/hardware.py)
+cover replay, wrapping, eviction, DMA boundary cases, fault reporting and inter-card transfers.
+The latter require two visible cards. Ethernet is exercised when links are trained.
+
+Hardware targets acquire `/tmp/tt-device.lock` and load images from `OUT`. Use a separate
+output directory for each set of compiler flags. To compare a change, first save an
+unchanged build, then build the candidate and run both on the same cards.
+
+```bash
+# Before editing
+make -C fw OUT=build/baseline
+
+# After editing
+make -C fw test test-hw
+make -C fw compare BASELINE=build/baseline ARGS="--pairs 15 --limit 2 --save build/comparison.json"
+```
+
+[`compare.py`](compare.py) alternates run order and reports medians of unrounded samples.
+It exits unsuccessfully if a median latency or inverse throughput increases beyond the
+selected percentage (default 3%). The optional JSON contains baseline and candidate samples,
+in that order. Inspect small differences across repeated runs before drawing conclusions.

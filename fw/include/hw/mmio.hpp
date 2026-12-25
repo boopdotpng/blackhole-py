@@ -1,6 +1,6 @@
 // Hardware MMIO registers, Tensix reset opcodes, NoC definitions, and low-level helpers.
 #pragma once
-#include "abi.hpp"
+#include "abi/dispatch.hpp"
 
 #define INLINE   static inline __attribute__((always_inline))
 #define NORETURN [[noreturn]] void
@@ -109,12 +109,6 @@ inline constexpr u32 NOC_ID_LOGICAL        = 0x148;
 inline constexpr u32 NOC_OUTSTANDING       = 0x240;
 inline constexpr u32 NOC_OUTGOING          = 0x280;
 inline constexpr u32 NIU_CFG_FIFO_EN       = 1u << 16;
-inline constexpr u32 CTRL_WRITE            = 1u << 1;
-inline constexpr u32 CTRL_RESP_MARKED      = 1u << 4;
-inline constexpr u32 CTRL_BRCST_PACKET     = 1u << 5;
-inline constexpr u32 CTRL_VC_STATIC        = 1u << 7;
-constexpr u32 static_vc(u32 vc) { return CTRL_VC_STATIC | (vc << 13); }
-
 inline constexpr u32 PCIE_COORD = (1u << 24) | (24u << 6) | 19u;
 
 // ---- Common CPU helpers ----

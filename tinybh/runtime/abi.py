@@ -1,4 +1,4 @@
-"""Shared host / compiler / firmware ABI contract (single source of truth mirroring fw/src/abi.hpp)."""
+"""Shared host / compiler / firmware ABI contract (checked against fw/include/abi by make -C fw test)."""
 from __future__ import annotations
 import functools, hashlib, struct
 from dataclasses import dataclass, field
@@ -30,7 +30,7 @@ def worker_image() -> bytes:
     raise RuntimeError("worker firmware ABI mismatch: run make -C fw")
   return data
 
-# ---- Worker L1 memory map & jump table (fw/src/abi.hpp) ----
+# ---- Worker L1 memory map & jump table (fw/include/abi/memory.hpp) ----
 
 L1_END = 0x180000
 CORE_X, CORE_Y, CORE_ID, CORE_NOC = 0x74, 0x14, 0x18, 0x1C
@@ -57,6 +57,11 @@ PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
 # ---- CP / DMA command queue & Ethernet ABI ----
 
 STATE, STATE_SIZE, WPTR, READY, QUEUE_ABI = 0x80, 0x100, 0x80, 0xA0, 0xA4
+QUEUE_FAULT, QUEUE_DEBUG = 0x88, 0xA8
+QUEUE_FAULT_NAMES = ("None", "InvalidOpcode", "InvalidEngine", "InvalidLength", "InvalidProgram",
+                     "InvalidArguments", "InvalidFlags", "InvalidCopy")
+CP_WORK_DONE, CP_PROG_COUNT, CP_CODE_GEN, CP_PMC_DONE = 0x4080, 0x4090, 0x4094, 0x40C0
+DMA_COPY_GO, DMA_COPY_DONE, DMA_PIPE_PROD, DMA_PIPE_CONS = 0x20, 0x30, 0x40, 0x50
 QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x200, 0x4000, 0x9000, 0x5000
 RING_DEPTH, RING_ENTRY = 64, 8
 

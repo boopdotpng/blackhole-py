@@ -55,13 +55,16 @@ The `limit` field shows what constrained the AI clock. `avg power` means the fir
 Device numbers are physical and ignore `TT_DEVICES`. The separate `./smi.py --reset` command resets **all cards** together and refuses to proceed if the driver reports a card in use, unless you pass `--force`.
 
 ```bash
-# Build resident 5-RISC firmware
-CCACHE_DISABLE=1 make -C fw
+# Build and verify resident firmware
+CCACHE_DISABLE=1 make -C fw test
+make -C fw test-hw  # optional, acquires the device lock
 
 # Unit tests and optional replay tests (set TT_TEST_DEVICE=2 to include two cards)
 python3 -m unittest discover -s tests
 flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m unittest discover -s tests
 ```
+
+See the [firmware guide](fw/README.md) for queue diagnostics and paired performance comparisons.
 
 Set `VIZ=1` during capture, then run `python3 -m tinybh.tools.viz --graph` to inspect graph lifetimes, card-local addresses and worker masks.
 

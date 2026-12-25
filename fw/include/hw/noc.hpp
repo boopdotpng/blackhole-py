@@ -1,6 +1,7 @@
 // NoC NIU command-buffer helpers, DRAM page striping, per-RISC async Queue, and worker multicast.
 #pragma once
 #include "mmio.hpp"
+#include "topology.hpp"
 
 // Separate NoC1 writes by destination column so a stalled column doesn't block both.
 // Translated X is 17 for banks 0..3 and 18 for banks 4..7.
@@ -32,9 +33,6 @@ INLINE NocCmdBuf *cmd_buf(u32 niu, u32 buf) {
 constexpr u32 node_id_reg(u32 niu) { return noc_regs(niu) + NOC_ID_LOGICAL; }
 constexpr u32 outstanding_reg(u32 niu, u32 tid) { return noc_regs(niu) + NOC_OUTSTANDING + tid * 4; }
 constexpr u32 outgoing_reg(u32 niu, u32 tid)    { return noc_regs(niu) + NOC_OUTGOING + tid * 4; }
-constexpr u32 noc_x(u32 lx) { return lx + (lx >= 7 ? 3u : 1u); }
-constexpr bool is_tile(u32 hi) { return (hi >> 30) == 1; }
-
 extern const u16 dram_ports[DRAM_BANKS][3];
 extern u32 dram_banks;
 INLINE u32 bank_count(u32 addr = DRAM_BANKS_ADDR) {
@@ -42,31 +40,7 @@ INLINE u32 bank_count(u32 addr = DRAM_BANKS_ADDR) {
   return (banks == 7 || banks == 8) ? banks : DRAM_BANKS;
 }
 
-// 4 KiB DRAM page striping with optional bank swizzle (8 banks on p150, 7 on p100a)
-INLINE u32 dram_bank8(u32 page) {
-#ifdef TT_DRAM_SWIZZLE
-  return (page ^ (page >> 5) ^ (page >> 9)) & 7u;
-#else
-  return page & 7u;
-#endif
-}
-INLINE u32 div7(u32 p) {
-  u32 q = static_cast<u32>((static_cast<u64>(p) * 0x24924925ull) >> 32);
-  return (((p - q) >> 1) + q) >> 2;
-}
-INLINE u32 dram_offset8(u32 page) { return (page >> 3) << 12; }
 INLINE u32 dram_port(u32 port, u32 bank) { return dram_ports[bank][port]; }
-
-struct DramPage { u32 offset, bank; };
-INLINE DramPage dram_page(u32 page, u32 banks) {
-  if (banks == 8) [[likely]] return {dram_offset8(page), dram_bank8(page)};
-  u32 q = div7(page), r = page - q * 7;
-#ifdef TT_DRAM_SWIZZLE
-  r += q & 3u;
-  if (r >= 7) r -= 7;
-#endif
-  return {q << 12, r};
-}
 
 // Per-RISC NIU FIFO + async transfer queue state in private LOCAL_MEM.
 inline constexpr u32 QN   = 8;
@@ -170,14 +144,9 @@ void noc_read(u32 lo, u32 hi, u32 offset, u32 size, u32 local);
 void noc_write(u32 lo, u32 hi, u32 local, u32 size);
 void noc_atomic_inc(u32 niu, u32 remote, u32 coord);
 
-void queue_packet(const u32 *p, u32 scratch);
-NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p));
-
-struct WorkerRect { u32 coord, ctrl, excl; };
 WorkerRect worker_rect(u32 workers, u32 niu, u32 vc);
-void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers);
 
-// Shared between worker.cpp and loops.cpp
+// Shared between worker main and loops.cpp
 INLINE u32 tbusy(u32 n) { return read32(Q->outstanding + (n % QN) * 4); }
 INLINE u32 own_free(NocCmdBuf *cmd) {
   return (read32(reinterpret_cast<u32>(cmd) + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu;

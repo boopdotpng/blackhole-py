@@ -6,25 +6,6 @@ const u16 dram_ports[DRAM_BANKS][3] = {
 };
 u32 dram_banks = DRAM_BANKS;
 
-extern "C" {
-COLD void *memcpy(void *dst, const void *src, size_t n) {
-  auto *d = static_cast<u8 *>(dst);
-  const auto *s = static_cast<const u8 *>(src);
-  if (!((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & 3u)) {
-    while (n && (reinterpret_cast<uintptr_t>(d) & 3u)) { *d++ = *s++; --n; __asm__ volatile("" ::: "memory"); }
-    while (n >= 4) { *reinterpret_cast<u32 *>(d) = *reinterpret_cast<const u32 *>(s); d += 4; s += 4; n -= 4; __asm__ volatile("" ::: "memory"); }
-  }
-  while (n--) { *d++ = *s++; __asm__ volatile("" ::: "memory"); }
-  return dst;
-}
-COLD void *memset(void *dst, int v, size_t n) {
-  auto *d = static_cast<u8 *>(dst);
-  u8 b = static_cast<u8>(v);
-  while (n--) { *d++ = b; __asm__ volatile("" ::: "memory"); }
-  return dst;
-}
-}  // extern "C"
-
 COLD void noc_forget() {
   #pragma clang loop unroll(full)
   for (u32 niu = 0; niu < 2; niu++)
@@ -148,82 +129,10 @@ void noc_atomic_inc(u32 niu, u32 remote, u32 coord) {
   noc_issue(niu, ATOMIC_BUF);
 }
 
-void queue_packet(const u32 *p, u32 scratch) {
-  u32 lo = p[2], hi = p[3];
-  if (p[0] == PKT_WAIT) {
-    u32 stage = scratch + (lo & 63u);
-    for (;;) {
-      noc_read(lo, hi, 0, 8, stage);
-      u32 vlo = read32(stage), vhi = read32(stage + 4);
-      if ((p[1] & 1u) ? (vlo == p[4] && vhi == p[5]) : (vhi > p[5] || (vhi == p[5] && vlo >= p[4]))) return;
-      spin(POLL_BACKOFF);
-    }
-  }
-  if (p[0] == PKT_SIGNAL || p[0] == PKT_TIMESTAMP) {
-    u32 stage = scratch + 64 + (lo & 15u);
-    if (p[0] == PKT_TIMESTAMP) timestamp(stage);
-    else write_words(stage, p[4], p[5]);
-    fence();
-    noc_write(lo, hi, stage, 8);
-  }
-}
-
-NORETURN queue_run(u32 ring, u32 stage, u32 chunk, void (*packet)(const u32 *p)) {
-  write32(QUEUE_RPTR, 0);
-  fence();
-  write32(QUEUE_READY, 1);
-  fence();
-  for (u32 retired = 0;;) {
-    WAIT_FAST(read32(QUEUE_WPTR) != retired);
-    u32 seq = ++retired, entry = ring + (seq % QUEUE_DEPTH) * QUEUE_ENTRY_BYTES;
-    u32 lo = read32(entry), hi = read32(entry + 4), bytes = read32(entry + 8);
-    for (u32 off = 0; off < bytes;) {
-      u32 n = min_v(bytes - off, chunk);
-      noc_read(lo, hi, off, n, stage);
-      for (u32 at = 0; at < n;) {
-        const auto *p = reinterpret_cast<const u32 *>(stage + at);
-        u32 len = (p[0] == PKT_EXEC && !(p[5] & EXEC_INDIRECT) && p[1] > 32)
-                  ? ((32u + p[1] + PKT_BYTES - 1) & -PKT_BYTES) : PKT_BYTES;
-        if (at + len > n) break;
-        packet(p);
-        at += len;
-        off += len;
-      }
-    }
-    fence();
-    write32(QUEUE_RPTR, seq);
-    fence();
-  }
-}
-
 static u32 noc_raw_coord(u32 niu, u32 tab_off, u32 v) {
   return (read32(noc_regs(niu) + tab_off + (v / 6) * 4) >> ((v % 6) * 5)) & 31u;
 }
 
 WorkerRect worker_rect(u32 workers, u32 niu, u32 vc) {
-  u32 cols = workers / GRID_ROWS, rows = workers % GRID_ROWS;
-  u32 lo = (2u << 6) | 1u;
-  if (workers <= 1) return {lo, CTRL_WRITE | static_vc(0), 0};
-  u32 hi_x = noc_x(rows ? cols : cols - 1);
-  u32 hi_y = cols ? 11u : (1u + rows);
-  u32 hi = (hi_y << 6) | hi_x;
-  u32 coord = niu ? ((hi << 12) | lo) : ((lo << 12) | hi);
-  u32 excl = 0;
-  if (cols && rows) {
-    u32 rx = noc_raw_coord(niu, 0x118, hi_x), ry = noc_raw_coord(niu, 0x130, 2u + rows);
-    u32 dir = niu ? 0u : 3u;
-    excl = (rx << 8) | (ry << 14) | (dir << 20) | (1u << 22);
-  }
-  return {coord, CTRL_WRITE | CTRL_BRCST_PACKET | static_vc(vc), excl};
-}
-
-void broadcast_workers(u32 addr, u32 local, u32 size, u32 workers) {
-  auto r = worker_rect(workers, 0, 4);
-  auto *c = cmd_buf(0, MCAST_BUF);
-  c->packet_tag = 2u << 10;
-  c->set_range(local, addr, size);
-  c->ret.coord = r.coord;
-  c->ctrl = r.ctrl;
-  c->brcst_exclude = r.excl;
-  noc_issue(0, MCAST_BUF);
+  return multicast_rect<noc_raw_coord>(workers, niu, vc);
 }
