@@ -1,6 +1,6 @@
 # TinyBH v4 Compiler & Formal Spec Architecture
 
-> Status: **v4 architecture** — slim `tinygrad/` spec frontend, `bfp8`/`bfp4`/`tf32`, `SpecGraph.check()`, and offline `inkling`/`gdn` model references landed; compiler rewrite (`tinybh/compiler/`) starts at M0.
+> This document describes the v4 target. The [DSL](ramp/3-dsl.md) and [five compiler passes](ramp/4-compiler.md) support the first single-worker and sharded kernels, including structured recurrences. The `tinygrad/` spec frontend, `SpecGraph.check()` and offline model references exist separately. Kernel lifting, precision comparison and inter-worker collectives remain planned.
 
 ---
 
@@ -53,11 +53,11 @@ One shared representation runs from high-level `@kernel` tracing all the way dow
    - `ALU(op, srcs)` — integer/bitwise/compare (`+`, `-`, `*`, `//`, `%`, `&`, `|`, `^`, `<<`, `>>`, `<`, `==`, `!=`, `min`, `max`) and float/vector (`fadd`, `fmul`, `fma`, `exp2`, `rcp`, `rsqrt`, `lut`, …)
    - `SELECT(cond, t, f)` — branchless conditional (RV32 mask or SFPU `SFPSETCC`)
    - `CAST(src, dtype)` / `BITCAST(src, dtype)` / `SPLAT(scalar)`
-2. **Ordered Effectful Program (`list[Op]`)** — flat, uniquely-ID'd ops with source spans and matched control regions (`RANGE`/`IF`/`END`). Before the 5-RISC split, its sequential semantics are simply *execute top to bottom*. Buffer slices (`MemRef(buf, offset, shape, valid)`) live directly on op operands — there is **no `VIEW` or `LOAD` op** in the IR.
+2. **Ordered Effectful Program (`list[Op]`)** — flat, uniquely-ID'd ops with source spans and matched control regions (`RANGE`/`IF`/`ELSE`/`YIELD`/`END`). Before the 5-RISC split, its sequential semantics are simply *execute top to bottom*. Buffer slices (`MemRef(buf, offset, shape, valid)`) live directly on op operands — there is **no `VIEW` or `LOAD` op** in the IR.
 
 | Family | Ops | Semantics |
 |---|---|---|
-| **Control** | `r = RANGE(n)`, `IF(cond)`, `END(opener)` | `r` is the loop index `Val` (`[0, n-1]`). `n` and `cond` must be **worker-uniform** (identical across a worker's 5 RISCs) and **may vary across workers** (uneven per-core shards, including `n == 0`, and per-core branches). |
+| **Control** | `r, args = RANGE(n, init)`, `IF(cond)`, `ELSE`, `YIELD(values)`, `results = END(opener)` | `r` is the loop index. Carried arguments start at `init` and take the preceding iteration’s `YIELD` values. Zero trips return `init`. An IF result comes from the selected arm. `n` and `cond` must be **worker-uniform** (identical across a worker's 5 RISCs) and **may vary across workers** (uneven per-core shards, including `n == 0`, and per-core branches). |
 | **Communication** | `COPY(dst, src, route, noc, core)`, `ATOMIC(kind, dst, val, peer)`, `BARRIER(group)` | Typed routes (`dram_read`, `dram_write`, `send`, `mcast`, `gather`, `exchange`) with optional `noc=0\|1` and `core=BRISC\|NCRISC`. `mcast` carries explicit `(root, group)` so sender/receiver roles lower symmetrically. |
 | **Register Path** | `MOVE(dst, src, transform)` | Unpack to `SrcA`/`SrcB`, direct `L1→Dst`, `Dst↔SrcA/B`, `SrcB→SrcA`, transpose, or broadcast (`ROW`/`COL`/`SCALAR`). Explicit format/truncation hops (`f32 → tf32_src` is visible!). |
 | **Matrix Unit** | `FPU(kind, dst, b, a, mode, release_a, release_b)` | `MMA`, `ELW`, `MAXPOOL`. **Keeps explicit `SrcA`/`SrcB` operand handles** and explicit `release_a`/`release_b` flags (derived from SSA last-use for bank borrowing, overridable via `impl=`), `fidelity` (1..4), and accumulator `dtype`. |
@@ -111,8 +111,8 @@ PACK     l1_out <- dst                           # TRISC2
   Python @kernel / Stream Builder
                │
                ▼
-  [1] Trace & Semantic Check   (dsl.py)      Ordered UOp list (symbolic loops, LOAD snapshots,
-               │                             explicit SrcA/B handles, bounds & collective checks)
+  [1] Trace & Semantic Check   (dsl.py)      Ordered SSA ops (loop arguments, yields, views,
+               │                             explicit SrcA/B handles, bounds & output coverage)
                ▼
   [2] Select & Expand          (select.py)   Composite moves, explicit truncation hops, SFPU fusion
                │                             + LReg/macro plan, fidelity, bank lifetimes, `impl=`
@@ -135,7 +135,7 @@ PACK     l1_out <- dst                           # TRISC2
 - **Stage 1 (`dsl.py`) — Functional / SSA-first DSL**:
   - **Inputs are strictly immutable everywhere** (across `@jit` and inside `@kernel`): every `@kernel` returns its output `Buffer`(s) (`c = matmul(a, b)`, `state, out = gdn(state, q, k, v, gates)`), matching `tinybh.Tensor` references 1-to-1. Physical in-place overwrite on silicon (GDN state, KV caches, AdamW weights/moments, persistent L1) is purely a runtime/allocator storage reuse (`alias=state` / liveness donation), never an observable mutation in the math IR.
   - **Values inside `@kernel` are SSA handles** (`tile = noc.read(...)`, `b = unpack.b(tile)`, `y = sfpu.silu(x)`, `p = pack(y)`), eliminating manual ring-slot mutation and letting Stage 3 (`place.py`) choose ring depths and L1/Dst reuse automatically (with explicit `pin=` when overriding placement).
-  - **Only two structured writes exist inside `@kernel`**: (1) loop reductions (`acc` across a `RANGE`, or `pack(..., add=True)`), which lift directly to `REDUCE`, and (2) write-once output tile construction into a fresh returned `Buffer` (`out[m, n] = ...`, provably disjoint per coordinate, no read-after-write aliasing).
+  - **Loop-carried state is explicit**. `fold(n, init, fn)` calls `fn(i, *args)` once with fresh SSA arguments and emits a structured `YIELD`. `cond(pred, then_fn, else_fn)` uses the same yield contract. A fresh output accepts disjoint writes (`out[m, n] = ...`) and must be completely initialized on return.
   - Preserves explicit SrcA/SrcB handles (`b = unpack.b(x)` → `fpu.mvmul(acc, b, a)`) and requires explicit `.clamp(0, N - 1)` on data-dependent indirect indices so bounds are always provable via `Val` intervals.
 - **Stage 2 (`select.py`)**: Every op's **exact mathematical and numerical meaning** is now explicit in the IR (fidelity, accumulator dtype, `f32 → tf32_src` hops, SFPU approximation formula, valid-lane masking, user `impl=` expansions). This is the exact boundary where the **Formal Spec Checker** (Section 6) lifts and checks kernels!
 - **Stage 3 (`place.py`)**: Assigns L1 byte offsets, ring depths, and Dst ping-pong halves/rows (preferring reuse that already satisfies existing ordering to avoid extra alias `SYNC`s). Inserts `SYNC` ops into the single ordered list, then runs the independent race/credit check.
@@ -210,7 +210,7 @@ Both a standalone `@kernel` and a multi-kernel `@jit` launch graph converge on t
 1. **Lift from Stage 2 IR (no CPU run, no hardware needed)**:
    - `SYNC` does not exist yet at Stage 2; `COPY`, `MOVE`, `PACK`, and `shard_l1` reduce to pure index-remapping maps (undoing 16×16 tiling, padded faces, `core_x`/`core_y` sharding, and multi-card splits).
    - Composing multiple kernels substitutes each read of an intermediate `Buffer` with its producer's lifted `STAGE` expression in launch order.
-   - Fold `RANGE` accumulations (`acc += ...`) into canonical `REDUCE(ADD/MAX, ...)` over `AxisType.WEAK` index domains, preserving `AxisType.LOOP` output coordinates.
+   - Lift associative `fold` accumulations into canonical `REDUCE(ADD/MAX, ...)` over `AxisType.WEAK` index domains, preserving `AxisType.LOOP` output coordinates. Keep coupled or order-sensitive recurrences structured.
    - Padded-lane masking after nonlinear ops and before reductions is part of exact math lifting (an unmasked padded face produces a mismatch, not a precision warning).
    - Any user `impl=` or raw `TX`/`RV` block must be lifted from `autogen/tensix.py` semantics or is marked **opaque** (`UNKNOWN`) so lower-level overrides can never bypass checking.
 2. **Canonicalize & compare (strict 3-valued verdict)**:
@@ -246,7 +246,7 @@ Every lowering stage produces an inspectable, editable `KernelProgram` that feed
 | **0. Choreography DSL** | `@kernel` (`noc.*`, `unpack.*`, `fpu.*`, `sfpu.*`, `pack`) | Everything (select, place, `SYNC`, split, stalls, MOP, RV32, checks) |
 | **1. Single-op `impl=`** | `fpu.mvmul(acc, b, a, fidelity=3, impl=four_faces)` | Placement, `SYNC`, `p.row`/`p.release`/`p.addr_mod` relocs, full checks |
 | **2. Pre-split `SYNC` edit** | Inspect/pin buffers or edit `SYNC`s on the single ordered stream | Independent race/credit check, 5-stream split, emission, hazard check |
-| **3. Post-split stream edit** | `prog = k.lower(to="streams"); with prog.replace(chan.wait, exact=True): ...` | All other streams, regalloc, link, Tensix machine-hazard check |
+| **3. Post-split stream edit** | `edited = prog.replace(wait, *words, exact=True)` | All other streams, regalloc, link, Tensix machine-hazard check |
 | **4. Raw 5-RISC asm** | `RV32Builder` + `assemble_rv32` + `Program.pack` directly | Assembly & PIC packing only (explicit unchecked escape hatch) |
 
 ---
@@ -263,6 +263,7 @@ tinybh/
                   uop.py       Pure Val DAG (interval bounds) + ordered Op list + MemRef + printer
                   dsl.py       Pass 1: @kernel frontend, KernelProgram staged API, Stage 1 checks
                   select.py    Pass 2: move expansion, SFPU fusion/LReg/macro, fidelity, release_a/b, impl=
+                  lregs.py     SFPU lane expressions, LReg allocation and elementary math
                   place.py     Pass 3: L1/Dst placement, SYNC insertion, pre-split race/credit/coverage check
                   split.py     Pass 4: 5-stream projection, SYNC -> SIGNAL/WAIT/DValid/FW_STREAM
                   emit.py      Pass 5: relocs, ConfigState diff/hoist, STALLWAIT/SFPNOP, REPLAY/MOP, RV32 emit

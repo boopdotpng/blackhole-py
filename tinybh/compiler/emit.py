@@ -1,0 +1,405 @@
+"""Bind physical addresses and instruction fields, then link five PIC entries."""
+
+from dataclasses import replace
+
+from tinybh.asm import S0, ZERO, RInst, RV32Builder, assemble_rv32
+from tinybh.autogen import cfg
+from tinybh.autogen import tensix as tt
+from tinybh.dtype import dtypes
+from tinybh.runtime import abi
+
+from .hazard import Scoreboard, check_words
+from .select import fmt
+from .split import COUNTERS, check_streams, semaphore
+from .uop import BRISC, UNPACK
+
+
+class Stream(RV32Builder):
+  """One physical entry. RV32Builder supplies RV and firmware operations."""
+
+  def __init__(self, role):
+    super().__init__()
+    self.role = role
+    self.score = Scoreboard(role, self.word)
+    self.audit = []
+
+  def word(self, w):
+    if self.role < UNPACK:
+      raise ValueError("only TRISCs can issue TX")
+    self.audit.append(w)
+    self.words(tt.inline(int(w)))
+
+  def tx(self, *words):
+    self.score.tx(*words)
+
+  def cfg(self, *settings):
+    self.score.configure(*settings)
+
+  def assemble(self):
+    check_words(self.audit)
+    return assemble_rv32(self.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)
+
+
+class FiveStreams:
+  """Manual physical programs have local instruction checks only. The author owns protocols."""
+
+  def __init__(self):
+    self.brisc, self.ncrisc, self.unpack, self.math, self.pack = (Stream(i) for i in range(5))
+
+  def compile(self, *, cores, name="", ctrl=0, scratch=()):
+    streams = self.brisc, self.ncrisc, self.unpack, self.math, self.pack
+    if not 1 <= cores <= 140 or not 0 <= ctrl <= abi.CTRL_MAX:
+      raise ValueError("invalid cores or control size")
+    return abi.Program.pack(tuple(s.assemble()[0] for s in streams), active=cores, name=name, ctrl=ctrl, scratch=scratch)
+
+
+class Emitter(Stream):
+  def __init__(self, p, role):
+    super().__init__(role)
+    self.p = p
+    self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
+    self.indices, self.control = {}, []
+
+  def scalar(self, v):
+    if isinstance(v, int):
+      return self.li(v)
+    if v.op == "const":
+      return self.li(v.arg)
+    if v.op == "special":
+      return self.ld(ZERO, abi.CORE_ID)
+    if v.op == "index":
+      return self.indices[v.arg]
+    if v.op == "clamp":
+      x, lo, hi = v.src
+      from .dsl import where
+
+      return self.scalar(where(x < lo, lo, where(x > hi, hi, x)))
+    a, b, *rest = map(self.scalar, v.src)
+    if v.op == "select":
+      (c,) = rest
+      return self.op("xor", c, self.op("and", self.op("sub", ZERO, self.op("sltu", ZERO, a)), self.op("xor", b, c)))
+    if v.op == "eq":
+      return self.op("sltiu", self.op("xor", a, b), imm=1)
+    if v.op == "ne":
+      return self.op("sltu", ZERO, self.op("xor", a, b))
+    return self.op(v.op, a, b)
+
+  def region(self, o):
+    self.score.boundary()
+    r = o.arg
+    if o.kind in ("RANGE", "IF"):
+      n, start, end = self.scalar(r.bound), self.label(), self.label()
+      if r.index is not None:
+        i = self.indices[r.opener] = self.vreg()
+        self.emit(RInst("li", i, imm=0))
+      self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
+      self.emit(RInst("label", label=start))
+      self.control.append((n, start, end))
+    elif o.kind == "ELSE":
+      n, start, end = self.control.pop()
+      done = self.label()
+      self.emit(RInst("j", label=done))
+      self.emit(RInst("label", label=end))
+      self.control.append((n, start, done))
+    else:
+      n, start, end = self.control.pop()
+      if r.index is not None:
+        i = self.indices.pop(r.opener)
+        self.emit(RInst("addi", i, i, imm=1))
+        self.emit(RInst("blt", rs1=i, rs2=n, label=start))
+      self.emit(RInst("label", label=end))
+
+  def channel(self, o):
+    c, signal = o.arg, o.kind == "SIGNAL"
+    if c.kind == "sem":
+      self.score.tx(*(semaphore(o) if o.exact is None else o.exact))
+      return
+    if signal:
+      if self.role >= UNPACK:
+        self.score.boundary()
+        pc = self.li(cfg.PC_BUF)
+        self.st(pc, ZERO, 4)
+        self.op("andi", self.ld(pc, 4), imm=0)
+      else:
+        self.fw.drain()
+    addr = c.slot if signal else c.slot + 4
+    seq = self.op("addi", self.ld(ZERO, addr), imm=1)
+    self.st(ZERO, seq, addr)
+    self.emit(RInst("fence"))
+    if not signal:
+      target = self.op("sub", seq, self.li(c.credits)) if c.credits else seq
+      top = self.label()
+      self.emit(RInst("label", label=top))
+      self.emit(RInst("fence"))
+      self.emit(RInst("blt", rs1=self.ld(ZERO, c.slot), rs2=target, label=top))
+      self.emit(RInst("fence"))
+
+  def address(self, x):
+    offset = x.offset * x.stride
+    if x.id in self.args:
+      return self.op("add", self.ld(S0, self.args[x.id]), self.scalar(offset))
+    s = self.p.placement[x.id]
+    if s.index is not None:
+      offset += (s.index % s.depth) * (s.size // s.depth)
+    return self.scalar(offset + s.at)
+
+  def row(self, x):
+    if x.offset.op != "const":
+      raise ValueError("dynamic Dst indexing")
+    return self.p.placement[x.id].at + x.offset.arg * 16
+
+  def dma(self, o):
+    src, dst = o.src[0], o.dst[0]
+    remote, local = (src, dst) if self.role == BRISC else (dst, src)
+    desc = abi.KERNEL_CTRL + 80 * self.role
+    # Firmware snapshots StreamDesc before returning. Unused fields start zeroed.
+    for i, v in enumerate(
+      (
+        self.op("addi", S0, imm=self.args[remote.id]),
+        self.scalar(remote.offset * remote.stride),
+        ZERO,
+        self.address(local),
+        self.li(local.nbytes),
+        self.li(1),
+        self.li(1),
+      )
+    ):
+      self.st(ZERO, v, desc + i * 4)
+    self.emit(RInst("fence"))
+    self.fw.stream(desc)
+
+  def base(self, field, x):
+    # UNPACR and PACR address 16-byte units, biased by one unit.
+    if x.id not in self.args and self.p.placement[x.id].index is None and x.offset.op == "const":
+      self.score.configure(field((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
+      return
+    v = self.op("addi", self.op("srli", self.address(x), imm=4), imm=-1)
+    reg = 4 + field.word // 48
+    for i in range(2):
+      half = self.op("slli", v, imm=16) if not i else v
+      bits = self.op("slli", self.op("srli", half, imm=16), imm=8)
+      self.emit(RInst("push_word", rs1=self.op("or", bits, self.li(int(tt.SETDMAREG(half_reg=2 * reg + i))))))
+    self.score.tx(
+      tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader | tt.Wait.THCON), tt.WRCFG(gpr=reg, word=field.word), tt.NOP(), tt.NOP()
+    )
+
+  def unpack(self, o):
+    x, y = o.src[0], o.dst[0]
+    if o.arg.transform == "widen":
+      self.score.configure(cfg.MATH.fp32_dst_acc(1), cfg.THREAD.dst_offset(0), *cfg.addr_mod_sets(0))
+      for i in range(x.faces):
+        for j in range(0, x.rows, 8):
+          self.score.tx(tt.MOVA2D(src=16 * i + j, rows=2, dst=self.row(y) + 16 * i + j))
+      self.score.tx(tt.SETRWC(release=1))
+      return
+    unit, direct = int(y.space == "B"), y.space == "Dst"
+    up, adc = cfg.UNPACK[unit], (tt.Adc.UNPACK0, tt.Adc.UNPACK1)[unit]
+    f = cfg.DTYPE_FMT[fmt(o.arg.source)]
+    count = max(i for i in range(1, 5) if x.faces % i == 0) if x.rows == 16 else 1
+    if x.pitch != 1:
+      if direct or f.bfp_face_bytes or x.rows != 16 or x.pitch > 255:
+        raise ValueError("unsupported unpack stride")
+      count = 1
+    n, pieces = count * x.rows * 16, x.faces // count
+    if f.bfp_face_bytes and pieces > 1:
+      raise ValueError("BFP unpack requires one group")
+    target = cfg.DF.TF32 if o.arg.target is dtypes.tf32 else cfg.DTYPE_FMT[fmt(o.arg.target)].l1_fmt
+    size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
+    sets = [
+      up.in_fmt(f.l1_fmt),
+      up.out_fmt(target),
+      up.context_in_fmt[0](f.l1_fmt),
+      up.context_out_fmt[0](target),
+      up.lf8_e4m3(f.lf8_e4m3),
+      up.x_dim(n),
+      up.y_dim(x.pitch),
+      up.z_dim(pieces),
+      up.w_dim(0),
+      up.transpose(int(o.arg.transform == "transpose")),
+      up.row_stride(16 * size),
+      up.face_stride((n if pieces == 1 else count * 256) * size),
+      up.unpack_to_dst[0](direct),
+    ]
+    if unit == 0:
+      sets += [
+        up.tile_x_dim[0](n),
+        up.tileize_mode(0),
+        up.tileize_row_pitch(0),
+        up.dst_addr[0](64 + (16 * self.row(y) if direct else 0)),
+        cfg.THREAD.srca_override_addr(not direct),
+      ]
+      if direct:
+        sets.append(up.w_stride(16 * 256 * size))
+    self.score.configure(*sets)
+    self.base(up.base_addr[0], x)
+    self.score.tx(tt.SETADCZW(counters=adc, mask=15), tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=n - 1))
+    for i in range(pieces):
+      last = i == pieces - 1
+      self.score.tx(tt.UNPACR(unpacker=unit, steps=0 if last else 0x11, per_ctx=1, set_dvalid=int(last and not direct), last=1))
+
+  def pack(self, o):
+    x, y = o.src[0], o.dst[0]
+    pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
+    row, n, r = self.row(x), x.faces, x.rows
+    if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16):
+      raise TypeError("unsupported pack format")
+    if cfg.pack_write_bytes(n * r * 16, fmt(x.dtype), fmt(y.dtype)) > y.nbytes:
+      raise ValueError("pack overrun")
+    of = cfg.DTYPE_FMT[fmt(y.dtype)]
+    self.score.configure(
+      pk.row_set_select(0),
+      pk.face_set_en(0),
+      pc.in_fmt(cfg.DF.FLOAT32),
+      pc.out_fmt(of.l1_fmt),
+      pk.lf8_e4m3(0),
+      pk.round_10b(0),
+      pk.read_unsigned(0),
+      pc.exp_section_size(0),
+      pc.disable_pack_zero_flags(0),
+      pk.read_32b(1),
+      pk.y_stride(64),
+      pk.z_stride(1024),
+      pk.w_stride(4096),
+      cfg.MATH.relu_mode(o.arg),
+      cfg.MATH.relu_threshold(0),
+      pk.l1_z_stride(0),
+      pc.l1_acc(0),
+      cfg.PACK_ADDR_MOD[0].ysrc_incr(4),
+      cfg.PACK_ADDR_MOD[0].ydst_incr(4),
+      cfg.PACK_ADDR_MOD[2].ysrc_clear(1),
+      cfg.PACK_ADDR_MOD[2].zsrc_incr(1),
+    )
+    self.base(pc.l1_dest_addr, y)
+    self.score.tx(
+      tt.SETADCXX(counters=adc, x_end=15),
+      tt.SETADCXY(counters=adc, mask=11),
+      tt.SETADCZW(counters=adc, mask=5, ch0_z=row // 16 % 4),
+      tt.SETADC(counters=adc, channel=0, dim=3, value=row // 64),
+      tt.SETADC(counters=adc, channel=1, dim=3),
+    )
+    for i in range(n):
+      for j in range(0, r, 4):
+        last = i == n - 1 and j + 4 >= r
+        self.score.tx(
+          tt.PACR(rows=(1 << min(r, 4)) - 1, addr_mod=1 if last else 2 if r < 16 and j + 4 >= r else 0, last=int(last))
+        )
+
+  def repeat(self, body, n):
+    """Use a fixed SFPU address step and replay a checked vector body."""
+    check_words(body)
+    self.score.boundary()
+    if len(body) <= tt.REPLAY_LEN + 1:
+      # Record with RV32 padding so inline pushes cannot fuse. Wait for the
+      # previous expander before replacing either the record or the template.
+      pc = self.li(cfg.PC_BUF)
+      self.st(pc, ZERO, 8)
+      self.op("andi", self.ld(pc, 8), imm=0)
+      self.emit(RInst("fence"))
+      self.words(0x13)
+      for w in tt.replay_record(body[:-1]):
+        self.words(tt.inline(int(w)), 0x13)
+      base = self.li(cfg.MOP_CFG)
+      for i, w in enumerate(tt.mop_cfg_t1(n, 1, body[-1], start=tt.replay_exec(len(body) - 1))):
+        self.st(base, self.li(w), 4 * i)
+      self.emit(RInst("fence"))
+      self.word(tt.MOP(template=1))
+    else:
+      left, top = self.li(n), self.label()
+      self.emit(RInst("label", label=top))
+      self.score.tx(*body)
+      self.emit(RInst("addi", left, left, imm=-1))
+      self.emit(RInst("bne", rs1=left, rs2=ZERO, label=top))
+    self.score.busy |= int(tt.Wait.SFPU)
+    self.score.tx(tt.SETRWC(mask=4))
+
+  def compute(self, o):
+    (x,) = o.dst
+    row = self.row(x)
+    self.score.configure(cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1))
+    if o.kind == "FPU":
+      self.score.configure(*o.arg.config)
+      self.score.tx(*(w.replace(dst=row) if hasattr(w, "dst") else w for w in o.arg.words))
+    elif o.arg == "zeroacc":
+      self.score.tx(*(tt.ZEROACC(mode=1, fp32=1, where=row // 16 + i) for i in range(x.faces)))
+    elif o.kind == "REDUCE":
+      for i in range(x.faces):
+        for j in range(0, x.rows, 4):
+          off = 16 * i + j
+          self.score.tx(
+            *(w.replace(addr=self.row(o.src[0]) + off + w.addr) if isinstance(w, tt.SfpuMem) else w for w in o.arg.words)
+          )
+          for h in (0, 2):
+            self.score.tx(tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=row + off + h))
+    elif o.arg == "copy":
+      for i in range(x.faces):
+        for j in range(0, max(x.rows, 4), 2):
+          off = i * 16 + j
+          self.score.tx(
+            tt.SFPLOAD(lreg=0, format=tt.SfpuFormat.FP32, addr=self.row(o.src[0]) + off),
+            tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=row + off),
+          )
+    else:
+      plan = o.arg
+      if o.id not in self.hoisted:
+        self.score.tx(*plan.setup)
+      body = []
+      for w in plan.words:
+        if isinstance(w, tt.SfpuMem):
+          slot, delta = divmod(w.addr, 16)
+          base = self.row(o.src[slot]) if w.op == tt.TensixOp.SFPLOAD else row
+          w = w.replace(addr=base + delta)
+        body.append(w)
+      if plan.drain and self.row(o.src[0]) != row:
+        raise ValueError("macro requires an in-place destination")
+      if x.rows == 16 and plan.lane is None and len(body) * x.faces * 16 // plan.stride >= 48 and len(body) > 1:
+        self.score.configure(*cfg.addr_mod_sets(7, dst_incr=plan.stride))
+        last = max(i for i, w in enumerate(body) if isinstance(w, tt.SfpuMem))
+        body[last] = body[last].replace(addr_mod=7)
+        self.repeat(body, x.faces * 16 // plan.stride)
+      else:
+        for i in range(x.faces):
+          for j in range(0, max(x.rows, 4), plan.stride):
+            if plan.lane is not None:
+              self.score.tx(tt.SFPIADD(imm=j // 2 % 2, src=15, dest=plan.lane, mode=5))
+            self.score.tx(*(w.replace(addr=w.addr + 16 * i + j) if isinstance(w, tt.SfpuMem) else w for w in body))
+      self.score.tx(*([tt.SFPNOP()] * plan.drain))
+
+  def run(self, stream):
+    # A single SFPU body owns all LRegs. Its constants and macro templates
+    # survive every trip, including skipped branches and intervening FPU work.
+    self.hoisted = set()
+    lanes = [o for o in stream if o.kind in ("MAP", "REDUCE") and o.arg != "zeroacc"]
+    if len(lanes) == 1 and lanes[0].scope and getattr(lanes[0].arg, "setup", ()):
+      self.score.tx(*lanes[0].arg.setup)
+      self.hoisted.add(lanes[0].id)
+    for o in stream:
+      if o.kind in ("RANGE", "IF", "ELSE", "END"):
+        self.region(o)
+      elif o.kind in ("SIGNAL", "WAIT"):
+        self.channel(o)
+      elif o.kind == "COPY":
+        self.dma(o)
+      elif o.kind == "MOVE":
+        self.unpack(o)
+      elif o.kind == "PACK":
+        self.pack(o)
+      elif o.kind in ("MAP", "FPU", "REDUCE"):
+        self.compute(o)
+      else:
+        raise ValueError(f"unhandled {o.kind}")
+    if stream and self.role < UNPACK:
+      self.fw.drain()
+    return self.assemble()
+
+
+def emit(p):
+  check_streams(p)
+  if 8 * (len(p.inputs) + len(p.outputs)) > abi.ARG_BYTES:
+    raise ValueError("too many kernel arguments")
+  code, asm = zip(*(Emitter(p, i).run(s) for i, s in enumerate(p.streams)))
+  ctrl = max((o.arg.slot + 8 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
+  end = max((s.end for s in p.placement.values()), default=abi.DATA_BASE)
+  binary = abi.Program.pack(
+    code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL, scratch=(max(abi.DATA_BASE, end),) * p.cores
+  )
+  return replace(p, stage="emit", binary=binary, assembly=asm)

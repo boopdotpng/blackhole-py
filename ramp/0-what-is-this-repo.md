@@ -27,5 +27,5 @@ This repo breaks down into a few distinct areas:
 
 - `fw/` blackhole firmware implementing command queues, a DMA engine, data movement primitives, multi-device communication over ethernet, etc. 
 - `tinybh/` host runtime (`card.py`, `queue.py`, `tensor.py`) and `VIZ=1/2` profiler (`viz.py`).
-- `tinybh/kernel` the DSL and compiler that lowers kernels from python DSL to code for the 5 risc-v cores. 
-- `examples/` end-to-end workloads (`inkling.py`, `train_llama3.py`, `d4drc.py`).
+- [`tinybh/compiler`](4-compiler.md) lowers the [Python DSL](3-dsl.md) into programs for the five RISC-V cores.
+- `examples/` end-to-end workloads and [small kernels](../examples/two_products.py). The old workloads are available at `compiler-v3-baseline`.

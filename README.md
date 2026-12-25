@@ -1,6 +1,6 @@
 # blackhole-py (`tinybh`)
 
-Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The kernel compiler is being rebuilt. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
+Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The [kernel DSL](ramp/3-dsl.md) traces Python once and [lowers the result](ramp/4-compiler.md) to five worker programs. Run `python3 -m examples.two_products` to inspect a kernel without a card. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
 
 ## Weights
 

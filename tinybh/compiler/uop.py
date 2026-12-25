@@ -1,0 +1,355 @@
+"""Pure, interned scalar expressions and the ordered SSA program shared by all passes."""
+
+from __future__ import annotations
+
+import operator
+from dataclasses import dataclass, field, replace
+from math import prod
+from weakref import WeakValueDictionary
+
+from tinybh.dtype import DType, dtypes
+
+BRISC, NCRISC, UNPACK, MATH, PACK = range(5)
+ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
+ALU = dict(
+  add=operator.add,
+  sub=operator.sub,
+  mul=operator.mul,
+  div=operator.floordiv,
+  rem=operator.mod,
+  slt=operator.lt,
+  eq=operator.eq,
+  ne=operator.ne,
+  sll=operator.lshift,
+  sra=operator.rshift,
+  xor=operator.xor,
+  select=lambda p, t, f: t if p else f,
+  **{"and": operator.and_, "or": operator.or_},
+)
+
+
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
+class Val:
+  op: str
+  src: tuple[Val, ...]
+  arg: int | str | None
+  vmin: int
+  vmax: int
+  dtype: DType = dtypes.i32
+
+  __hash__ = None
+
+  def __bool__(self):
+    raise TypeError("symbolic condition: use on(), cond() or where()")
+
+  def __add__(self, y):
+    return alu("add", self, y)
+
+  def __sub__(self, y):
+    return alu("sub", self, y)
+
+  def __rsub__(self, y):
+    return alu("sub", y, self)
+
+  def __mul__(self, y):
+    return alu("mul", self, y)
+
+  def __floordiv__(self, y):
+    return alu("div", self, y)
+
+  def __mod__(self, y):
+    return alu("rem", self, y)
+
+  def __lshift__(self, y):
+    return alu("sll", self, y)
+
+  def __rshift__(self, y):
+    return alu("sra", self, y)
+
+  def __and__(self, y):
+    return alu("and", self, y)
+
+  def __or__(self, y):
+    return alu("or", self, y)
+
+  def __xor__(self, y):
+    return alu("xor", self, y)
+
+  def __lt__(self, y):
+    return alu("slt", self, y)
+
+  def __gt__(self, y):
+    return alu("slt", y, self)
+
+  def __le__(self, y):
+    return (self > y) ^ 1
+
+  def __ge__(self, y):
+    return (self < y) ^ 1
+
+  def __eq__(self, y):
+    return alu("eq", self, y)
+
+  def __ne__(self, y):
+    return alu("ne", self, y)
+
+  __radd__, __rmul__, __rand__, __ror__, __rxor__ = __add__, __mul__, __and__, __or__, __xor__
+
+  def clamp(self, lo, hi):
+    if lo > hi:
+      raise ValueError("empty clamp")
+    return node("clamp", (self, val(lo), val(hi)), None, lo, hi)
+
+  def evaluate(self, env):
+    if not self.src:
+      return self.arg if self.op == "const" else env[self.op, self.arg]
+    return int(ALU[self.op](*(s.evaluate(env) for s in self.src)))
+
+  def __repr__(self):
+    if not self.src:
+      return str(self.arg) if self.op != "index" else f"i{self.arg}"
+    return f"{self.op}({', '.join(map(str, self.src))})"
+
+
+ALU["clamp"] = lambda x, lo, hi: min(max(x, lo), hi)
+# Symbolic equality builds an expression. Intern by operand identity, never by ==.
+_nodes = WeakValueDictionary()
+
+
+def node(op, src, arg, lo, hi):
+  key = op, tuple(map(id, src)), arg, lo, hi
+  if (v := _nodes.get(key)) is None:
+    v = _nodes[key] = Val(op, src, arg, lo, hi)
+  return v
+
+
+def val(x):
+  if isinstance(x, Val):
+    return x
+  if not isinstance(x, int) or not -(1 << 31) <= x < 1 << 31:
+    raise TypeError(f"expected signed RV32 integer, got {x!r}")
+  return node("const", (), int(x), int(x), int(x))
+
+
+def alu(op, *args):
+  src = tuple(map(val, args))
+  a, b = src[:2]
+  if op == "select" and a.vmin == a.vmax:
+    return b if a.vmin else src[2]
+  if op == "slt" and (a.vmax < b.vmin or a.vmin >= b.vmax):
+    return val(a.vmax < b.vmin)
+  if op == "add" and a.op == "const" and not a.arg:
+    return b
+  if op == "sub" and a is b:
+    return val(0)
+  if op == "sub" and a.op == "add" and a.src[0] is b:
+    return a.src[1]
+  if all(x.op == "const" for x in src):
+    return val(int(ALU[op](*(x.arg for x in src))))
+  if op == "select":
+    lo, hi = min(x.vmin for x in src[1:]), max(x.vmax for x in src[1:])
+  elif op in ("slt", "eq", "ne"):
+    lo, hi = 0, 1
+  elif op in ("and", "or", "xor"):
+    if min(a.vmin, b.vmin) < 0:
+      lo, hi = -(1 << 31), (1 << 31) - 1
+    else:
+      lo, hi = 0, min(a.vmax, b.vmax) if op == "and" else (1 << max(a.vmax, b.vmax).bit_length()) - 1
+  else:
+    if op in ("div", "rem") and (b.vmin <= 0 or a.vmin < 0):
+      raise ValueError("require nonnegative dividend and positive divisor")
+    if op in ("sll", "sra") and not 0 <= b.vmin <= b.vmax < 32:
+      raise ValueError("invalid shift")
+    bounds = [ALU[op](x, y) for x in (a.vmin, a.vmax) for y in (b.vmin, b.vmax)]
+    lo, hi = (0, min(a.vmax, b.vmax - 1)) if op == "rem" else (min(bounds), max(bounds))
+  if lo < -(1 << 31) or hi >= 1 << 31:
+    raise OverflowError(f"RV32 {op} may overflow")
+  if lo == hi:
+    return val(lo)
+  if b.op == "const" and (op in ("add", "sub") and b.arg == 0 or op in ("mul", "div") and b.arg == 1):
+    return a
+  return node(op, src, None, lo, hi)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class MemRef:
+  id: int
+  space: str
+  shape: tuple[int, ...]
+  dtype: DType
+  rows: int = 16
+  offset: Val = field(default_factory=lambda: val(0))  # faces relative to the defining value
+  valid: tuple[int, int] | None = None
+  pin: int | None = None
+  stages: int = 1
+  owner: object = None
+  scope: tuple[int, ...] = ()  # lexical scope of the definition, preserved by slicing
+  pitch: int = 1  # distance in faces between consecutive tiles
+
+  @property
+  def tiles(self):
+    return self.shape
+
+  @property
+  def face(self):
+    return self.rows, 16
+
+  @property
+  def faces(self):
+    return prod(self.shape)
+
+  @property
+  def stride(self):
+    return 144 if self.dtype is dtypes.bfp4 else 272 if self.dtype is dtypes.bfp8 else self.rows * 16 * self.dtype.itemsize
+
+  @property
+  def nbytes(self):
+    return self.faces * self.stride
+
+  @property
+  def signature(self):
+    return self.space, self.shape, self.dtype, self.rows, self.valid
+
+  def __repr__(self):
+    return f"%{self.id}" + (f"[{self.offset}]" if self.offset is not val(0) else "")
+
+  def __getitem__(self, key):
+    keys = key if isinstance(key, tuple) else (key,)
+    if len(keys) > len(self.shape):
+      raise IndexError("too many tile indices")
+    off, shape, strides = self.offset, [], []
+    for i, n in enumerate(self.shape):
+      x = keys[i] if i < len(keys) else slice(None)
+      if isinstance(x, slice):
+        if x.step not in (None, 1):
+          raise ValueError("expected contiguous slice")
+        x, stop = 0 if x.start is None else x.start, n if x.stop is None else x.stop
+        size = val(stop - x)
+        if size.vmin != size.vmax or size.vmin <= 0:
+          raise ValueError("expected fixed positive slice size")
+        size = size.vmin
+        shape.append(size)
+        strides.append(self.pitch * prod(self.shape[i + 1 :]))
+      else:
+        size = 1
+      x = val(x)
+      if x.vmin < 0 or x.vmax + size > n:
+        raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
+      off += x * (self.pitch * prod(self.shape[i + 1 :]))
+    pitch = next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
+    if any(n > 1 and strides[i] != pitch * prod(shape[i + 1 :]) for i, n in enumerate(shape)):
+      raise ValueError("expected a uniform face stride")
+    if pitch != 1 and self.space != "L1":
+      raise ValueError("non-contiguous slice requires L1")
+    if self.valid and tuple(shape) != self.shape:
+      raise ValueError("cannot slice padded axes")
+    return replace(self, shape=tuple(shape), offset=off, pitch=pitch)
+
+  def __setitem__(self, key, x):
+    from .dsl import noc
+
+    noc.write(x, to=self[key])
+
+  def _map(self, op, *args):
+    from .dsl import lane_map
+
+    return lane_map(op, self, *args)
+
+  def __add__(self, x):
+    return self._map("add", x)
+
+  def __sub__(self, x):
+    return self._map("sub", x)
+
+  def __mul__(self, x):
+    return self._map("mul", x)
+
+  __radd__, __rmul__ = __add__, __mul__
+
+
+@dataclass(frozen=True, slots=True)
+class Region:
+  opener: int
+  bound: Val
+  index: Val | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Op:
+  id: int
+  kind: str
+  src: tuple[MemRef, ...] = ()
+  dst: tuple[MemRef, ...] = ()
+  arg: object = None
+  role: int | None = None
+  origin: str = ""
+  scope: tuple[int, ...] = ()
+  exact: tuple | None = None
+
+  def __repr__(self):
+    lhs = ", ".join(map(str, self.dst))
+    args = ", ".join(map(str, self.src))
+    arg = "" if self.arg is None else f" {self.arg}"
+    if isinstance(self.arg, Region):
+      arg = ""
+      if self.kind in ("RANGE", "IF"):
+        args = ", ".join(filter(None, (str(self.arg.bound), args)))
+        if self.kind == "RANGE":
+          lhs = ", ".join(filter(None, (str(self.arg.index), lhs)))
+      elif self.kind != "YIELD":
+        args = f"#{self.arg.opener}"
+    return f"{self.id:3} {'  ' * len(self.scope)}{lhs + ' = ' if lhs else ''}{self.kind}({args}){arg}"
+
+
+@dataclass(frozen=True, slots=True)
+class KernelProgram:
+  name: str
+  grid: object
+  cores: int
+  inputs: tuple[MemRef, ...]
+  outputs: tuple[MemRef, ...]
+  ops: tuple[Op, ...]
+  stage: str = "trace"
+  placement: dict | None = None
+  streams: tuple | None = None
+  binary: object = None
+  assembly: tuple | None = None
+
+  def lower(self, to="emit"):
+    from .emit import emit
+    from .place import place
+    from .select import select
+    from .split import split
+
+    stages = ("trace", "select", "place", "streams", "emit")
+    start, stop = stages.index(self.stage), stages.index(to)
+    if stop < start:
+      raise ValueError("cannot undo lowering")
+    p = self
+    for step in (select, place, split, emit)[start:stop]:
+      p = step(p)
+    return p
+
+  def replace(self, target, *words, exact=True):
+    """Return a new stream program with one explicit protocol implementation."""
+    if self.stage != "streams" or not exact or target.kind not in ("WAIT", "SIGNAL"):
+      raise ValueError("replace an exact WAIT or SIGNAL at the streams stage")
+    if not any(o is target for stream in self.streams for o in stream):
+      raise ValueError("unknown endpoint")
+    streams = tuple(tuple(replace(o, exact=words) if o is target else o for o in stream) for stream in self.streams)
+    return replace(self, streams=streams)
+
+  def check(self):
+    from .place import check_schedule
+    from .split import check_streams
+
+    if self.placement is not None:
+      check_schedule(self)
+    if self.streams is not None:
+      check_streams(self)
+
+  def summary(self):
+    lines = [f"{self.name} ({self.cores} workers, {self.stage})", *map(str, self.ops)]
+    if self.binary:
+      lines.append(f"{len(self.binary.image)} B image, {self.binary.ctrl} B control, L1 through {self.binary.l1_end:#x}")
+    return "\n".join(lines)
