@@ -25,17 +25,19 @@ Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM a
 
 | Core | Role | Primary Hardware / Firmware Surface |
 |---|---|---|
-| `BRISC` | Read DMA & control | NoC0 (`FW_STREAM`, `FW_SEND`, `FW_WAIT`, `FW_INC`, `FW_BCAST`, `FW_EXCHANGE`), L1 control |
-| `NCRISC` | Write DMA & collectives | NoC1 (`FW_STREAM`, `FW_SEND`, `FW_WAIT`, `FW_INC`, `FW_BCAST`, `FW_ATOMIC`), L1 control |
+| `BRISC` | DMA & control (default NoC0; **can drive both NoC0 & NoC1** for dual-NoC mcast) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_INC`/`FW_ATOMIC`, `FW_EXCHANGE` |
+| `NCRISC` | DMA & collectives (default NoC1; **dual read+mcast port** with `PROG_READ_PORTS`) | `FW_STREAM`, `FW_BCAST` (`niu=0\|1`), `FW_SEND`, `FW_WAIT`, `FW_INC`/`FW_ATOMIC`, `FW_EXCHANGE` |
 | `TRISC0` | Unpack | `UNPACR`, `SETADC*`, `SETC16`, `WRCFG`, `RMWCIB*`, `STALLWAIT`, `SEM*`, `REPLAY`/`MOP` |
 | `TRISC1` | Math (FPU + SFPU) | `MVMUL`, `ELWADD/SUB/MUL`, `ZEROACC`, `MOV*`, `TRNSPSRC*`, `CLEARDVALID`, `SFP*`, `SFPLOADMACRO` |
 | `TRISC2` | Pack (+ optional SFPU) | `PACR`, `SETADC*`, `SETC16`, `WRCFG`, `STALLWAIT`, `SEM*`, `SFP*`, `REPLAY`/`MOP` |
 
-**Fixed worker L1 map (100% PIC via `Program.pack()`, no `rodata`, no `LINK_BASE`):**
+**Fixed worker L1 map & ABI limits (100% PIC via `Program.pack()`, no `rodata`, no `LINK_BASE`):**
 - `0x00000 .. 0x05000`: Firmware, worker coordinates (`CORE_ID`, `CORE_X`, `CORE_Y`), jump table (`FW_*`), dispatch ring, stacks.
-- `0x05000 .. 0x05C00` (`KERNEL_CTRL`, 3 KiB): Circular-buffer & sync counters (zeroed by firmware between steps).
-- `0x06000 .. 0x16000` (`2 × 32 KiB`): Ping-pong `Program` slots (64B header + deduplicated 16B-aligned PIC segments).
+- `0x05000 .. 0x05C00` (`KERNEL_CTRL`, `CTRL_MAX = 3 KiB`): Circular-buffer & sync counters (zeroed by firmware between steps).
+- `0x06000 .. 0x16000` (`2 × 32 KiB`, `PROG_MAX_BYTES = 32 KiB`): Ping-pong `Program` slots (64B header + deduplicated 16B-aligned PIC segments).
 - `0x16000 .. 0x180000` (`DATA_BASE .. L1_END`, 1,448 KiB): Kernel scratch grows bottom-up from `DATA_BASE`; persistent worker L1 (`Buffer.l1`) grows top-down from `L1_END`.
+- **Kernargs**: max `ARG_BYTES = 0x1C0` (448 bytes per dispatch slot), validated at Stage 5.
+- **NoC port & RISC orthogonality**: DMA RISC (`BRISC` vs `NCRISC`) and NoC port (`niu=0` vs `niu=1`) are independent — matmuls can drive both NoC0 and NoC1 from `BRISC` (e.g., overlapping reads on NoC0 with opposite-direction multicast on NoC1) or use `BRISC` + `NCRISC` as dual read/mcast ports (`PROG_READ_PORTS`). Stage 3/5 verifies no unsynchronized contention on the same `(niu, cmd_buf)`.
 - **Harvested grids**: `Grid` (`P150` 140/138 8-bank, `P100A` 120/118 7-bank, `P100`/`P300`, or arbitrary ARC-harvested columns/banks) is an explicit compile target.
 
 ---
@@ -44,22 +46,21 @@ Each Blackhole worker tile runs 5 BabyRISCV cores sharing 1,536 KiB of L1 SRAM a
 
 One shared representation runs from high-level `@kernel` tracing all the way down to machine emission and formal lifting:
 
-1. **Pure Value DAG (`Val`)** — hash-consed, immutable, typed (`DType` + integer interval bounds `[vmin, vmax]`). Unifies scalar RV32 index/address math (replacing old `sym.py`) and 32-lane SFPU vector expressions, while keeping scalar vs. lane overflow/rounding rules distinct:
+1. **Standalone Pure Value DAG (`Val`)** — completely independent of `tinygrad.UOp` (zero coupling to `tinybh/verify/`), hash-consed, immutable, typed (`DType` + integer interval bounds `[vmin, vmax]`). Unifies scalar RV32 index/address math (replacing old `sym.py`) and 32-lane SFPU vector expressions, while keeping scalar vs. lane overflow/rounding rules distinct:
    - `CONST(val, dtype)`
    - `PARAM(slot, name, dtype, bounds)` — runtime kernarg scalar (`s32`/`u32`/`f32`)
    - `SPECIAL(kind, bounds)` — `core_id`, `core_x`, `core_y`
    - `ALU(op, srcs)` — integer/bitwise/compare (`+`, `-`, `*`, `//`, `%`, `&`, `|`, `^`, `<<`, `>>`, `<`, `==`, `!=`, `min`, `max`) and float/vector (`fadd`, `fmul`, `fma`, `exp2`, `rcp`, `rsqrt`, `lut`, …)
    - `SELECT(cond, t, f)` — branchless conditional (RV32 mask or SFPU `SFPSETCC`)
    - `CAST(src, dtype)` / `BITCAST(src, dtype)` / `SPLAT(scalar)`
-2. **Ordered Effectful Program (`list[Op]`)** — flat, uniquely-ID'd ops with source spans and matched control regions (`RANGE`/`IF`/`END`). Before the 5-RISC split, its sequential semantics are simply *execute top to bottom*.
+2. **Ordered Effectful Program (`list[Op]`)** — flat, uniquely-ID'd ops with source spans and matched control regions (`RANGE`/`IF`/`END`). Before the 5-RISC split, its sequential semantics are simply *execute top to bottom*. Buffer slices (`MemRef(buf, offset, shape, valid)`) live directly on op operands — there is **no `VIEW` or `LOAD` op** in the IR.
 
 | Family | Ops | Semantics |
 |---|---|---|
-| **Control** | `r = RANGE(n)`, `IF(cond)`, `END(opener)` | `r` is the loop index `Val` (`[0, n-1]`). Local allocations bind to their owning region. |
-| **Storage** | `BUFFER(space, dtype, shape, layout, pin, ring)`, `VIEW(buf, offset, shape, strides, valid)`, `LOAD(ref)` | `VIEW` is zero-cost. `LOAD` snapshots a value at program order so later aliasing writes cannot alter it. |
-| **Communication** | `COPY(dst, src, route)`, `ATOMIC(kind, dst, val, peer)`, `BARRIER(group)` | Typed routes (`dram_read`, `dram_write`, `send`, `mcast`, `gather`, `exchange`) with explicit completion rules; bytes preserved verbatim. |
+| **Control** | `r = RANGE(n)`, `IF(cond)`, `END(opener)` | `r` is the loop index `Val` (`[0, n-1]`). `n` and `cond` must be **worker-uniform** (identical across a worker's 5 RISCs) and **may vary across workers** (uneven per-core shards, including `n == 0`, and per-core branches). |
+| **Communication** | `COPY(dst, src, route, noc, core)`, `ATOMIC(kind, dst, val, peer)`, `BARRIER(group)` | Typed routes (`dram_read`, `dram_write`, `send`, `mcast`, `gather`, `exchange`) with optional `noc=0\|1` and `core=BRISC\|NCRISC`. `mcast` carries explicit `(root, group)` so sender/receiver roles lower symmetrically. |
 | **Register Path** | `MOVE(dst, src, transform)` | Unpack to `SrcA`/`SrcB`, direct `L1→Dst`, `Dst↔SrcA/B`, `SrcB→SrcA`, transpose, or broadcast (`ROW`/`COL`/`SCALAR`). Explicit format/truncation hops (`f32 → tf32_src` is visible!). |
-| **Matrix Unit** | `FPU(kind, dst, b, a, mode)` | `MMA`, `ELW`, `MAXPOOL`. **Keeps explicit `SrcA`/`SrcB` operand handles** (borrow vs. final release), `fidelity` (1..4), and accumulator `dtype`. |
+| **Matrix Unit** | `FPU(kind, dst, b, a, mode, release_a, release_b)` | `MMA`, `ELW`, `MAXPOOL`. **Keeps explicit `SrcA`/`SrcB` operand handles** and explicit `release_a`/`release_b` flags (derived from SSA last-use for bank borrowing, overridable via `impl=`), `fidelity` (1..4), and accumulator `dtype`. |
 | **Vector Unit** | `MAP(dst, expr, approx, issuer)`, `REDUCE(dst, op, src, axes, issuer)` | `expr` is a pure lane `Val` DAG; constants are `MAP`s (lowered to `ZEROACC` only when legal). Tracks approximation accuracy (`exp2_lut` vs `exp2_exact`), reduction identity, and valid-lane mask. |
 | **Writeback** | `PACK(dst, src, mode)` | Format conversion, rounding, valid lanes, ReLU, and conditional L1 accumulation (`add=pred`). |
 | **Sync (pre-split)** | `SYNC(src, dst, kind, credits, reason)` | First-class ordering op kept in the single ordered stream until the 5-RISC split (Section 4). |
@@ -85,11 +86,16 @@ PACK     l1_out <- dst                           # TRISC2
 ```
 
 ### Why keeping `SYNC` until late works so well
-- **Paired by construction**: The split pass turns each `SYNC(src → dst, kind, slot, credits)` into a `SIGNAL` on `src`'s stream and a `WAIT` on `dst`'s stream inside the exact same `RANGE`/`IF` nest. Both sides automatically execute the same number of times under the same predicate — eliminating unmatched waits/signals by construction.
-- **Independent race check directly on the ordered IR**: After `SYNC` insertion (and after any user edit to `SYNC`s), a small independent pass walks the ordered list using storage footprints (DRAM, L1 byte ranges, Dst halves/rows, SrcA/SrcB banks) — *not* trusting the scheduler's edge reasons:
-  - **No races**: Whenever two ops on different streams access overlapping storage and at least one writes (within the same iteration or across a loop backedge), there must be a transitive chain of `SYNC` ops ordering them (and for ring buffers of depth `d`, `credits < d`).
-  - **No intra-worker deadlock**: All streams follow the ordered list, every `SYNC` runs symmetrically on its producer and consumer under matching `IF`/`RANGE` scopes, and semaphore credits cannot exceed hardware semaphore capacity (`max=15`).
-  - **Cross-worker collectives**: Every `send`/`gather`/`mcast`/`exchange` verifies matching participant sets and round counts across workers (and across cards for `FW_EXCHANGE`).
+- **Paired by construction**: The split pass turns each `SYNC(src → dst, kind, slot, credits)` into a `SIGNAL` on `src`'s stream and a `WAIT` on `dst`'s stream inside the exact same `RANGE`/`IF` nest. Because `RANGE` bounds and `IF` predicates are **worker-uniform** (functions of `CONST`, `PARAM`, `SPECIAL`, outer `RANGE`s, or a `SYNC`-broadcast L1 scalar), every participating RISC of that worker executes the exact same trip count and branch — eliminating unmatched waits/signals by construction.
+- **Per-core conditionals & uneven per-core shards work natively**:
+  - Because `core_id`, `core_x`, and `core_y` are identical across all 5 RISCs of one worker, **`IF(core_x == 0)`** and **per-core variable `RANGE(count)`** (e.g., uneven sharding `start, count = shard(N, core_id, W)` where trailing cores run `k` or even `0` iterations while leading cores run `k+1`) are 100% legal without unrolling!
+  - Outer `RANGE(count)` compiles to a guarded RV32 loop (`blez count, done`); `REPLAY`/`MOP` compression only requires constant inner tile/face counts, never a constant outer loop bound; ring slot indexing (`r % depth`) works dynamically; and `SYNC`s stay inside the loop so a core with `count == 0` skips cleanly without hanging.
+  - **Asymmetric collectives** (e.g., `core_x == 0` reads DRAM and multicasts to its row) use structured collective primitives (`mcast(tile, root=(core_x == 0), group=row)`) so sender/receiver roles stay matched by construction. Only loops containing a **cross-worker collective** require their trip count to be **group-uniform** across that collective's participants.
+- **Independent race & coverage check directly on the ordered IR**: After `SYNC` insertion (and after any user edit to `SYNC`s), a small independent pass walks the ordered list using storage footprints (DRAM, L1 byte ranges, Dst halves/rows, SrcA/SrcB banks) — *not* trusting the scheduler's edge reasons:
+  - **No intra-worker races**: Whenever two ops on different streams access overlapping storage and at least one writes (within the same iteration or across a loop backedge), there must be a transitive chain of `SYNC` ops ordering them (and for ring buffers of depth `d`, `credits < d`).
+  - **No intra-worker deadlock**: All streams follow the ordered list, every `SYNC` runs symmetrically on its producer and consumer under matching worker-uniform `IF`/`RANGE` scopes, and semaphore credits cannot exceed hardware semaphore capacity (`max=15`).
+  - **No inter-worker output races or gaps**: Across the active `Grid` worker domain, writes to each returned output `Buffer` are checked to be pairwise disjoint (no two workers racing on the same DRAM tile) and complete (no unwritten output tiles).
+  - **Cross-worker collectives**: Every `send`/`gather`/`mcast`/`exchange` verifies matching participant sets and group-uniform round counts across workers (and across cards for `FW_EXCHANGE`).
 - **Four reasons a `SYNC` gets inserted**:
   1. Logical producer → consumer dataflow (`DMA → UNPACK`, `MATH → PACK`).
   2. Ring reverse credits (`UNPACK done → DMA overwrite` `depth` iterations later, counting participating visits under `IF` guards).
@@ -121,8 +127,8 @@ PACK     l1_out <- dst                           # TRISC2
                │                             rewrite `SYNC` -> (SIGNAL, WAIT) / DValid / FW_STREAM
                ▼
   [5] Emit, Compress & Check   (emit.py +    Bind relocs, CFG hoist/diff, STALLWAIT/SFPNOP via O(ops)
-                                verify.py +  loop summaries, REPLAY/MOP, Tensix hazard check,
-                                asm.py)      RV32 regalloc & encode, Program.pack()
+                                hazard.py +  loop summaries, REPLAY/MOP, Tensix hazard check,
+                                asm.py)      RV32 regalloc & encode, ABI/L1 checks, Program.pack()
 ```
 
 ### Key per-stage invariants
@@ -134,7 +140,7 @@ PACK     l1_out <- dst                           # TRISC2
 - **Stage 2 (`select.py`)**: Every op's **exact mathematical and numerical meaning** is now explicit in the IR (fidelity, accumulator dtype, `f32 → tf32_src` hops, SFPU approximation formula, valid-lane masking, user `impl=` expansions). This is the exact boundary where the **Formal Spec Checker** (Section 6) lifts and checks kernels!
 - **Stage 3 (`place.py`)**: Assigns L1 byte offsets, ring depths, and Dst ping-pong halves/rows (preferring reuse that already satisfies existing ordering to avoid extra alias `SYNC`s). Inserts `SYNC` ops into the single ordered list, then runs the independent race/credit check.
 - **Stage 4 (`split.py`)**: Projects each `RANGE`/`IF` onto the streams that participate in it and lowers each `SYNC` into `DValid`, hardware semaphore `0..7`, `KERNEL_CTRL` L1 counter, or eligible `FW_STREAM` descriptors.
-- **Stage 5 (`emit.py`, `verify.py`, `asm.py`)**: Binds symbolic relocations (`row`, `release`, `addr_mod`, L1 addresses, semaphore/counter slots), diffs & hoists `CFG` writes (never across `exact=True`), inserts `STALLWAIT`/`SFPNOP` via single-pass cached loop transfer summaries, compresses eligible runs to `REPLAY`/`MOP`, verifies Tensix hardware hazards using `autogen/tensix.py` metadata (`bank_effects`, `lreg_reads`/`lreg_writes`, `sem_mask`, `writes_cfg`, `check_hw()`), lowers RV32 via [asm.py](tinybh/kernel/asm.py), and packs the PIC binary with `Program.pack()`.
+- **Stage 5 (`emit.py`, `hazard.py`, `asm.py`)**: Binds symbolic relocations (`row`, `release`, `addr_mod`, L1 addresses, semaphore/counter slots), diffs & hoists `CFG` writes (never across `exact=True`), inserts `STALLWAIT`/`SFPNOP` via single-pass cached loop transfer summaries, compresses eligible runs to `REPLAY`/`MOP`, verifies Tensix hardware hazards using `autogen/tensix.py` metadata (`bank_effects`, `lreg_reads`/`lreg_writes`, `sem_mask`, `writes_cfg`, `check_hw()`), lowers RV32 via [asm.py](tinybh/kernel/asm.py), validates ABI limits (`ARG_BYTES`, `CTRL_MAX`, `PROG_MAX_BYTES`, L1 scratch budget), and packs the PIC binary with `Program.pack()`.
 
 ---
 
@@ -254,7 +260,7 @@ tinybh/
                   place.py     Stage 3: L1/Dst placement, SYNC insertion, independent race/credit check
                   split.py     Stage 4: 5-stream projection, SYNC -> SIGNAL/WAIT/DValid/FW_STREAM
                   emit.py      Stage 5: relocs, ConfigState diff/hoist, STALLWAIT/SFPNOP, REPLAY/MOP
-                  verify.py    Stage 5: Tensix machine-hazard checker (O(ops) loop summaries)
+                  hazard.py    Stage 5: Tensix machine-hazard checker (O(ops) loop summaries)
                   asm.py       RV32IM builder, linear-scan regalloc, branch relax, encode (existing)
   verify/       Verification, tracing & comparison against tinybh.Tensor references:
                   tg.py        Isolated bridge to slim tinygrad/ (Tensor, UOp, AD, pre-split lowering, SpecGraph)
@@ -269,7 +275,7 @@ tinybh/
 
 | Milestone | Scope | Acceptance Criteria |
 |---|---|---|
-| **M0 — Spine** | `uop.py`, `split.py`, `emit.py`, `verify.py` (Tensix hazard checker), raw 5-stream builder | Hand-written 5-RISC `add` and `two_products` assemble, pass hazard checker, disassemble cleanly, and match silicon. |
+| **M0 — Spine** | `uop.py`, `split.py`, `emit.py`, `hazard.py` (Tensix hazard checker), raw 5-stream builder | Hand-written 5-RISC `add` and `two_products` assemble, pass hazard checker, disassemble cleanly, and match silicon. |
 | **M1 — Bank Borrowing & `impl=`** | `dsl.py`, `select.py` (FPU + SrcA/B borrow/release + `impl=`), `place.py` (`SYNC` + independent race check) | `two_products` compiles from `@kernel`; `impl=four_faces` round-trips byte-for-byte; releasing `B` early fails pointing to the second `mvmul`; deleting a `SYNC` fails the independent race check. |
 | **M2 — Full Protocols & SFPU** | Ring credits, alias `SYNC`s, SFPU fusion + LReg + `REPLAY`/`MOP`, post-split `exact=True` override | `activate(n=11)` emits all 4 `SYNC`s (DMA→UNPACK, ring credit, bias/out alias, MATH→PACK); pinning output away from bias removes the alias `SYNC`; `sum_exp` masks partial faces after `exp`. |
 | **M3 — Spec, AD & Precision** | `tinybh/verify/` (`lift.py`, `compare.py`) + `@jit` semantic capture (`VERIFY=1`) | `relu(W @ x)` passes as both 1 fused kernel and 2 split kernels; wrong tile index pinpoints the failing kernel & coordinate; backward pass `dW, dx` verified symbolically against `tinybh.Tensor` forward spec; GDN state corruption fails; `HiFi1`, `bf16` accum, and `f32→SrcB` truncation flagged as deviations from best-case Blackhole (unless budgeted via `fidelity=`/`tol=`). |
