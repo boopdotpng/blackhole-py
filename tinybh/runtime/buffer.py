@@ -1,4 +1,4 @@
-"""Thin Tensor over Blackhole Card, Mem, ShardPlan, and CommandGraph."""
+"""Physical Blackhole DRAM/L1 Buffer, BufferSpec, ShardPlan, and host packing."""
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -29,8 +29,8 @@ def storage_bytes(shape:tuple[int, ...], dtype:DType) -> int:
   return int(prod(storage_shape(shape, dtype))) * dtype.itemsize
 
 @dataclass(frozen=True, slots=True)
-class TensorSpec:
-  """Minimal storage specification shared between Tensor and kernel signatures."""
+class BufferSpec:
+  """Minimal storage specification shared between Buffer and kernel signatures."""
   shape: tuple[int|str, ...]
   dtype: DType | DTypeUnion
   space: AddrSpace = AddrSpace.GLOBAL
@@ -55,7 +55,7 @@ class TensorSpec:
     dense = raw.reshape(*self.shape[:-4], nr, nc, h, w).swapaxes(-3, -2).reshape(*self.shape[:-4], nr * h, nc * w)
     return dense[..., :self.valid[0], :self.valid[1]]
 
-  def concrete(self, dims:dict[str, int]) -> TensorSpec:
+  def concrete(self, dims:dict[str, int]) -> BufferSpec:
     if isinstance(self.dtype, DTypeUnion): raise TypeError(f"provide a concrete tensor to specialize {self.dtype}")
     shape = tuple(dims.get(d, d) for d in self.shape)
     if any(type(d) is not int or d < 1 for d in shape): raise ValueError(f"unbound or invalid dimension in {shape}")
@@ -118,16 +118,16 @@ def l1_scope():
     _scope.reset(token)
     for mem in local: mem.free()
 
-Shape = tuple[int, ...] | int | TensorSpec
+Shape = tuple[int, ...] | int | BufferSpec
 
-def _storage(shape:Shape, dtype=None, layout=None, space=None) -> TensorSpec:
-  if isinstance(shape, TensorSpec):
+def _storage(shape:Shape, dtype=None, layout=None, space=None) -> BufferSpec:
+  if isinstance(shape, BufferSpec):
     if dtype not in (None, shape.dtype) or layout not in (None, shape.layout): raise ValueError("dtype or layout conflicts with spec")
-    if space is AddrSpace.GLOBAL and shape.space is AddrSpace.LOCAL: raise ValueError("expected a DRAM tensor spec")
+    if space is AddrSpace.GLOBAL and shape.space is AddrSpace.LOCAL: raise ValueError("expected a DRAM buffer spec")
     return replace(shape, space=space or shape.space).concrete({})
-  return TensorSpec((shape,) if isinstance(shape, int) else tuple(shape), dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED).concrete({})
+  return BufferSpec((shape,) if isinstance(shape, int) else tuple(shape), dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED).concrete({})
 
-class Tensor:
+class Buffer:
   """Handle to a Blackhole DRAM or persistent worker-L1 allocation (`Mem`)."""
   __slots__ = ("mem", "shape", "dtype", "space", "name", "layout", "core_mask", "valid")
 
@@ -157,10 +157,10 @@ class Tensor:
   @property
   def logical_shape(self) -> tuple[int, ...]: return (*self.shape[:-4], *self.valid) if self.valid else self.shape
 
-  def arg_spec(self, name:str="") -> TensorSpec:
-    return TensorSpec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.core_mask, self.valid)
+  def arg_spec(self, name:str="") -> BufferSpec:
+    return BufferSpec(self.shape, self.dtype, self.space, name or self.name, self.layout, self.core_mask, self.valid)
 
-  def view(self, *shape:int, dtype:DType|None=None) -> Tensor:
+  def view(self, *shape:int, dtype:DType|None=None) -> Buffer:
     dt = self.dtype if dtype is None else dtype
     shp = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
     if shp.count(-1) > 1 or any(d == 0 or d < -1 for d in shp): raise ValueError(f"invalid shape {shp}")
@@ -171,15 +171,15 @@ class Tensor:
     else: shp = tuple(int(d) for d in shp)
     if storage_bytes(shp, dt) != self.nbytes: raise ValueError(f"cannot view {self.shape} {self.dtype.name} as {shp} {dt.name}")
     if self.valid and (dt is not self.dtype or self.shape != shp): raise ValueError("view changes a padded face")
-    return Tensor(self.mem, shp, dt, self.space, self.name, layout=self.layout, cores=self.core_mask, valid=self.valid)
+    return Buffer(self.mem, shp, dt, self.space, self.name, layout=self.layout, cores=self.core_mask, valid=self.valid)
 
   @classmethod
-  def empty(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
+  def empty(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Buffer:
     s = _storage(shape, dtype, layout, AddrSpace.GLOBAL)
     return cls(get_card(device).alloc_dram(s.nbytes), s.shape, s.dtype, layout=s.layout, valid=s.valid)  # type: ignore[arg-type]
 
   @classmethod
-  def l1(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None, cores=None) -> Tensor:
+  def l1(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None, cores=None) -> Buffer:
     s = _storage(shape, dtype, layout, AddrSpace.LOCAL)
     cores = s.core_mask if cores is None else cores
     mem = get_card(device).alloc_l1(s.nbytes, cores)
@@ -211,7 +211,7 @@ class Tensor:
 
   @classmethod
   def from_numpy(cls, arr:np.ndarray, dtype:DType|None=None, device:int|str|Card=0, *,
-                 shape:Shape|None=None, layout=None, tilize:bool=False) -> Tensor:
+                 shape:Shape|None=None, layout=None, tilize:bool=False) -> Buffer:
     arr, s = cls.pack_numpy(arr, dtype, shape=shape, layout=layout, tilize=tilize)
     t = cls.empty(s, device=device)
     if graph := _capture.get(): graph.copy(t.mem, memoryview(arr.tobytes()))
@@ -219,7 +219,7 @@ class Tensor:
     return t
 
   @classmethod
-  def from_safetensors(cls, file, name:str, *, index=(), **kwargs) -> Tensor:
+  def from_safetensors(cls, file, name:str, *, index=(), **kwargs) -> Buffer:
     if not hasattr(file, "get_slice"):
       from safetensors import safe_open
       with safe_open(str(file), framework="np") as f: return cls.from_safetensors(f, name, index=index, **kwargs)
@@ -233,10 +233,10 @@ class Tensor:
     return out
 
   @classmethod
-  def zeros(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Tensor:
+  def zeros(cls, shape:Shape, dtype:DType|None=None, device:int|str|Card=0, *, layout=None) -> Buffer:
     return cls.empty(_storage(shape, dtype, layout, AddrSpace.GLOBAL), device=device).zero_()
 
-  def zero_(self) -> Tensor:
+  def zero_(self) -> Buffer:
     if self.space is AddrSpace.LOCAL: raise NotImplementedError("L1 zero_ requires the v4 kernel compiler")
     if graph := _capture.get(): graph.copy(self.mem, bytearray(self.nbytes), nbytes=self.nbytes)
     else: self.card.copy_host(True, self.mem.addr, bytearray(self.nbytes), self.nbytes)
@@ -248,7 +248,7 @@ class Tensor:
     out = np.empty(storage_shape(self.shape, self.dtype), dtype=_DT_TO_NP[self.dtype])
     if self.space is AddrSpace.LOCAL:
       if type(worker) is not int or not 0 <= worker < len(self.card.workers) or (self.core_mask is not None and not (self.core_mask >> worker & 1)):
-        raise ValueError("select a worker that owns this L1 tensor")
+        raise ValueError("select a worker that owns this L1 buffer")
       self.card.sync()
       memoryview(out).cast("B")[:] = self.card.at(self.card.workers[worker], self.mem.addr).mv[:self.nbytes]
     else:
@@ -256,8 +256,8 @@ class Tensor:
       self.card.copy_host(False, self.mem.addr, out)
     return out if raw else self.arg_spec().unpack(out)
 
-  def to(self, device:int|str|Card, *, via:str|None=None) -> Tensor:
-    dst = Tensor.empty(self.shape, self.dtype, device=device, layout=self.layout)
+  def to(self, device:int|str|Card, *, via:str|None=None) -> Buffer:
+    dst = Buffer.empty(self.shape, self.dtype, device=device, layout=self.layout)
     dst.valid = self.valid
     cl = cluster._cluster
     graph = _capture.get() or CommandGraph(cl if cl and self.card in cl.cards and dst.card in cl.cards else None)
@@ -267,4 +267,4 @@ class Tensor:
 
   def __repr__(self) -> str:
     tag = f", {self.name!r}" if self.name else ""
-    return f"Tensor({self.shape}, {self.dtype.name}, {self.space.name}, {self.card.name}{tag})"
+    return f"Buffer({self.shape}, {self.dtype.name}, {self.space.name}, {self.card.name}{tag})"

@@ -6,19 +6,19 @@ Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling 
 
 ```python
 import numpy as np
-from tinybh import Tensor, ROW_MAJOR, TILED, bf16
+from tinybh import Buffer, ROW_MAJOR, TILED, bf16
 
 w = np.arange(12*19*37, dtype=np.float32).reshape(12, 19, 37)
-rows = Tensor.from_numpy(w, layout=ROW_MAJOR)
-tiles = Tensor.from_numpy(w, bf16, tilize=True)
-faces = Tensor.from_numpy(tiles.numpy(raw=True), bf16, layout=TILED)
+rows = Buffer.from_numpy(w, layout=ROW_MAJOR)
+tiles = Buffer.from_numpy(w, bf16, tilize=True)
+faces = Buffer.from_numpy(tiles.numpy(raw=True), bf16, layout=TILED)
 ```
 
 - `layout=ROW_MAJOR` stores contiguous rows.
 - `tilize=True` zero-pads the last two axes and packs 16×16 faces with NumPy. For this example the storage shape is `(12, 2, 3, 16, 16)`. Readback with `.numpy()` restores the logical shape. Use `.numpy(raw=True)` for physical storage.
 - `layout=TILED` (the default) takes already packed storage. BF16 uploads accept floats, native BF16, or raw uint16 bits. Readback returns BF16 bits as uint16.
 
-`Tensor.from_safetensors("model.safetensors", "w", index=0, tilize=True)` uploads a slice to DRAM. Omit `index` for the whole weight. For offline checks, `raw, spec = Tensor.pack_numpy(w, tilize=True)` and `spec.unpack(raw)` run without a card.
+`Buffer.from_safetensors("model.safetensors", "w", index=0, tilize=True)` uploads a slice to DRAM. Omit `index` for the whole weight. For offline checks, `raw, spec = Buffer.pack_numpy(w, tilize=True)` and `spec.unpack(raw)` run without a card.
 
 ## Sharding across worker SRAMs
 
@@ -37,7 +37,7 @@ first = parts[0].numpy(worker=0)
 
 The selector receives the card's position in the list and logical worker coordinates. Return leading source indices, `()` for a full replica, or `None` to skip a worker. Each card gets one masked L1 tensor with equal-sized shards, or `None` if skipped. A worker ID is `x * grid.rows + y`. Use grids such as `P150` and `P100A` instead of cards to inspect placement offline.
 
-`Tensor.shard_l1(w, cards, select)` uploads immediately outside `@jit`. Host inputs are snapshotted once per distinct shard per card and copied by DMA to each selected worker. An existing DRAM tensor can be sharded on its own card in its current layout.
+`Buffer.shard_l1(w, cards, select)` uploads immediately outside `@jit`. Host inputs are snapshotted once per distinct shard per card and copied by DMA to each selected worker. An existing DRAM buffer can be sharded on its own card in its current layout.
 
 In a graph, uploads and kernels share storage versions and last-use tracking. `g.from_numpy` and `g.shard_l1` return temporaries. Pass persistent values to `compile(outputs=...)` or return them from `@jit`. Temporary L1 storage can overlap on disjoint worker masks or after the last reader. Each card has its own capacity and addresses.
 

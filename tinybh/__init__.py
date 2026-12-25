@@ -10,10 +10,10 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, u32 = (
   dtypes.fp8e4m3, dtypes.fp8e5m2, dtypes.i32, dtypes.u32,
 )
 
-_tensor_exports = ("Layout", "ROW_MAJOR", "TILED", "Tensor", "TensorSpec", "ShardPlan", "l1_scope")
+_buffer_exports = ("Buffer", "BufferSpec", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
 
 def __getattr__(name:str):
-  if name in _tensor_exports:
-    from tinybh.runtime import tensor
-    return getattr(tensor, name)
+  if name in _buffer_exports:
+    from tinybh.runtime import buffer
+    return getattr(buffer, name)
   raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

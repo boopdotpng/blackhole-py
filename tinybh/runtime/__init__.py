@@ -1,4 +1,4 @@
-"""Blackhole hardware runtime: card, SKU/grid detection, ABI, cluster, command graph, and Tensor."""
+"""Blackhole hardware runtime: card, SKU/grid detection, ABI, cluster, command graph, and Buffer."""
 from tinybh.runtime import abi
 from tinybh.runtime.abi import (DATA_BASE, FW_ABI_VERSION, L1_END, L1Overflow, PROG_MAX_BYTES, Program)
 from tinybh.runtime.card import Card, Mem, RingQueue

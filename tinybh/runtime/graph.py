@@ -285,19 +285,19 @@ _capture = ContextVar("command_graph", default=None)
 
 def jit(f=None, *, dynamic:Sequence[str|int]=()):
   """Capture a step on first use and replay patched command buffers without recompiling.
-  Tensor args are auto-patched by address; `dynamic` names/indices bind runtime s32 Params."""
+  Buffer args are auto-patched by address; `dynamic` names/indices bind runtime s32 Params."""
   if f is None: return lambda fn: jit(fn, dynamic=dynamic)
   sig, dyn, cache = inspect.signature(f), set(dynamic), {}
 
   @wraps(f)
   def call(*args, **kwargs):
     if _capture.get() is not None: return f(*args, **kwargs)
-    from tinybh.runtime.tensor import Tensor
+    from tinybh.runtime.buffer import Buffer
     bound = sig.bind(*args, **kwargs); bound.apply_defaults()
     key_parts, patches, seen_roots, mem_slots, root_slots, ret_map = [], {}, {}, {}, {}, {}
     orig_args = dict(bound.arguments)
     for idx, (pname, val) in enumerate(orig_args.items()):
-      if isinstance(val, Tensor):
+      if isinstance(val, Buffer):
         val.mem.check()
         rid = id(val.mem.root)
         if rid in seen_roots:
@@ -382,15 +382,15 @@ class CommandGraph:
     self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv", (False, dst, nb, ring), (), (_span(dst),)))
 
   def shard_l1(self, src, cards, select, *, dtype=None, layout=None, tilize=False):
-    """Scatter host array / safetensors slice / DRAM Tensor into persistent worker L1 across cards."""
+    """Scatter host array / safetensors slice / DRAM Buffer into persistent worker L1 across cards."""
     from tinybh.dtype import AddrSpace, dtypes
+    from tinybh.runtime.buffer import Buffer, ShardPlan
     from tinybh.runtime.cluster import get_card
-    from tinybh.runtime.tensor import ShardPlan, Tensor
     cards = tuple(get_card(c) for c in cards)
     if not cards or len(set(cards)) != len(cards): raise ValueError("expected distinct cards")
-    if isinstance(src, Tensor):
+    if isinstance(src, Buffer):
       if tilize or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
-        raise ValueError("expected a dense DRAM tensor with matching dtype and layout")
+        raise ValueError("expected a dense DRAM buffer with matching dtype and layout")
       if cards != (src.card,): raise ValueError("use a local DRAM source per card")
       src.mem.check()
       shape, dtype, layout = src.shape, src.dtype, src.layout
@@ -402,10 +402,10 @@ class CommandGraph:
       if not plan.groups: out.append(None); continue
       local = plan.local_shape(shape)
       groups, r_spans = [], []
-      if isinstance(src, Tensor):
+      if isinstance(src, Buffer):
         if src.valid and len(local) < len(src.valid) + 2: raise ValueError("cannot split a padded matrix")
         spec = replace(src.arg_spec(), shape=local)
-        dst = Tensor.l1(spec, device=card, cores=plan.mask)
+        dst = Buffer.l1(spec, device=card, cores=plan.mask)
         for key, ids in plan.groups:
           off = 0
           for n, idx in zip(src.shape, key): off = off * n + idx
@@ -414,11 +414,11 @@ class CommandGraph:
       else:
         bufs = []
         for key, ids in plan.groups:
-          a, spec = Tensor.pack_numpy(src[key], dtype, layout=layout, tilize=tilize)
+          a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, tilize=tilize)
           if spec.logical_shape != local: raise ValueError("unexpected shard shape")
           buf = card.alloc_host(a.nbytes); buf.host[:] = memoryview(a).cast("B")
           self._refs[id(buf.root)] = buf.root; r_spans.append(_span(buf)); bufs.append((buf, ids))
-        dst = Tensor.l1(spec, device=card, cores=plan.mask)
+        dst = Buffer.l1(spec, device=card, cores=plan.mask)
         groups = bufs
       self._refs[id(dst.mem.root)] = dst.mem.root
       self.ops.append(_Op("shard", card, "copy", False, "shard_l1", (dst.mem, groups), tuple(r_spans), (_span(dst.mem),)))
