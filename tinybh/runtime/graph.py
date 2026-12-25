@@ -297,7 +297,7 @@ def jit(f=None, *, dynamic:Sequence[str|int]=()):
     key_parts, patches, seen_roots, mem_slots, root_slots, ret_map = [], {}, {}, {}, {}, {}
     orig_args = dict(bound.arguments)
     for idx, (pname, val) in enumerate(orig_args.items()):
-      if isinstance(val, Buffer):
+      if isinstance(val, Buffer) and val.mem is not None:
         val.mem.check()
         rid = id(val.mem.root)
         if rid in seen_roots:
@@ -404,8 +404,7 @@ class CommandGraph:
       groups, r_spans = [], []
       if isinstance(src, Buffer):
         if src.valid and len(local) < len(src.valid) + 2: raise ValueError("cannot split a padded matrix")
-        spec = replace(src.arg_spec(), shape=local)
-        dst = Buffer.l1(spec, device=card, cores=plan.mask)
+        dst = Buffer.l1(src.replace(shape=local, mem=None), device=card, cores=plan.mask)
         for key, ids in plan.groups:
           off = 0
           for n, idx in zip(src.shape, key): off = off * n + idx

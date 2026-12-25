@@ -29,9 +29,9 @@ def param(slot:int, shape:tuple[int, ...], dtype:DType=bh_dtypes.f32) -> Tensor:
   """Create a pure symbolic input Tensor backed by UOp.param (zero allocation, zero execution)."""
   return Tensor(UOp.param(slot, to_tg_dtype(dtype), shape, device="NULL"))
 
-def from_spec(spec, slot:int) -> Tensor:
-  """Create a symbolic tinygrad.Tensor from a tinybh BufferSpec using its logical shape."""
-  return param(slot, spec.logical_shape, spec.dtype)
+def from_spec(buf, slot:int) -> Tensor:
+  """Create a symbolic tinygrad.Tensor from a tinybh Buffer using its logical shape."""
+  return param(slot, buf.logical_shape, buf.dtype)
 
 # ---- Custom pre-split f(idx) -> val lowering passes (no kernel splitting, no Device/ALLOC/STORE) ----
 

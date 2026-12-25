@@ -15,7 +15,7 @@ TinyBH is a kernel-authoring, compilation, and verification library for Tenstorr
 3. **Verify full models, backward passes, and Blackhole precision without running on CPU.**
    Write a clean reference Tensor Spec (forward model + loss; backward passes derived symbolically via reverse-mode AD) plus a Blackhole `PrecisionPolicy`. Lift the Blackhole kernel graph from the compiler's own IR and check mathematical equivalence + precision contracts in seconds, pinpointing exact mismatches via structural DAG diffing before ever touching silicon.
 4. **Fast incremental iteration & hardware decoupling.**
-   The compiler and spec checker depend only on `BufferSpec`, `Grid`, `autogen/`, and `runtime/abi.py` (zero `/dev/tenstorrent` or NumPy execution required). Hardware runs are only needed for real silicon timing and `VIZ` roofline/PMC profiling.
+   The compiler and spec checker depend only on `Buffer` (`mem=None`), `Grid`, `autogen/`, and `runtime/abi.py` (zero `/dev/tenstorrent` or NumPy execution required). Hardware runs are only needed for real silicon timing and `VIZ` roofline/PMC profiling.
 
 ---
 
@@ -179,7 +179,7 @@ Given a Blackhole implementation (a single `@kernel` or an entire multi-kernel /
 
 ### 6.3 First-Class Blackhole Precision Contracts (`PrecisionPolicy`)
 
-Exact symbolic equivalence proves the math is right in exact real arithmetic (stripping intermediate dtype casts on both sides before comparing), **not** that Blackhole's finite-precision quirks won't destroy model accuracy. Precision is checked **separately and statically directly on the unstripped Stage 2 IR**, against a declarative `PrecisionPolicy` (global or scoped via `with precision(...):`; weight quantization like `bfp8`/`bfp4` lives directly on the weight's `BufferSpec.dtype`):
+Exact symbolic equivalence proves the math is right in exact real arithmetic (stripping intermediate dtype casts on both sides before comparing), **not** that Blackhole's finite-precision quirks won't destroy model accuracy. Precision is checked **separately and statically directly on the unstripped Stage 2 IR**, against a declarative `PrecisionPolicy` (global or scoped via `with precision(...):`; weight quantization like `bfp8`/`bfp4` lives directly on the weight's `Buffer.dtype`):
 
 ```python
 policy = PrecisionPolicy(

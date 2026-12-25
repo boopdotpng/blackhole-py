@@ -14,7 +14,7 @@ from tinybh.runtime import (Allocator, Card, CommandGraph, Grid, L1Overflow, Mem
                             worker_x, worker_y)
 from tinybh.runtime.abi import FW_WAIT, KERNEL_CTRL, L1_END, PROG_DMA_ONLY
 from tinybh.runtime.graph import _capture
-from tinybh.runtime.buffer import Buffer, BufferSpec, ROW_MAJOR, ShardPlan, TILED
+from tinybh.runtime.buffer import Buffer, ROW_MAJOR, ShardPlan, TILED
 from tinybh.tools import disasm, pmc, viz
 
 class TestAutogen(unittest.TestCase):
@@ -130,7 +130,7 @@ class TestWeights(unittest.TestCase):
       copies = []
       for i in range(6):
         src = Buffer.from_numpy(a[0, i], device=cards[0], layout=ROW_MAJOR)
-        dst = Buffer.empty(src.arg_spec(), device=cards[1])
+        dst = Buffer.empty(src, device=cards[1])
         g.copy(dst.mem, src.mem, via="pcie")
         copies.append(dst)
       cg = g.compile()
@@ -185,8 +185,10 @@ class TestRuntimeAndTools(unittest.TestCase):
     self.assertTrue(heap.empty)
     self.assertEqual(heap.free_blocks, [(0, 4096)])
 
-    s = BufferSpec((4, 16, 16), dtypes.bf16)
+    s = Buffer((4, 16, 16), dtypes.bf16)
     self.assertEqual(s.nbytes, 4 * 256 * 2)
+    self.assertEqual(s.view(2, 2, 16, 16).shape, (2, 2, 16, 16))
+    self.assertEqual(s.to_tensor(0).shape, (4, 16, 16))
 
   def test_image_assemble_and_disasm(self):
     codes = []
@@ -242,8 +244,8 @@ class TestRuntimeAndTools(unittest.TestCase):
       traces += 1
       _capture.get().exec(card, prog, [x.mem, pos])
       return x
-    t1 = Buffer(Mem(card, 0x100000, 512, "dram"), (1, 16, 16), dtypes.bf16)
-    t2 = Buffer(Mem(card, 0x200000, 512, "dram"), (1, 16, 16), dtypes.bf16)
+    t1 = Buffer((1, 16, 16), dtypes.bf16, mem=Mem(card, 0x100000, 512, "dram"))
+    t2 = Buffer((1, 16, 16), dtypes.bf16, mem=Mem(card, 0x200000, 512, "dram"))
     self.assertIs(step(t1, 10), t1)
     stream = step.compiled.streams[card, "compute"]
     self.assertEqual(struct.unpack_from("<Qi", stream.mv, 96), (0x100000, 10))

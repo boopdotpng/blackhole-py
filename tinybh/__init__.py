@@ -10,7 +10,7 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
   dtypes.fp8e4m3, dtypes.fp8e5m2, dtypes.i32, dtypes.tf32, dtypes.u32,
 )
 
-_buffer_exports = ("Buffer", "BufferSpec", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
+_buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
 _verify_exports = ("SpecGraph", "Tensor", "UOp", "function", "lower_inline", "lower_spec", "param")
 
 def __getattr__(name:str):
