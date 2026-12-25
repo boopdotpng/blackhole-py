@@ -3,7 +3,7 @@ import contextlib, io, os, struct, subprocess, sys, unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 import smi
-from tinybh.card import ARC, NOC_READ, RESET_ASIC, RESET_PCIE_LINK, RESET_POST, TELEMETRY_DATA, TELEMETRY_PTR, Card
+from tinybh.runtime.card import ARC, NOC_READ, RESET_ASIC, RESET_PCIE_LINK, RESET_POST, TELEMETRY_DATA, TELEMETRY_PTR, Card
 
 class TestSmi(unittest.TestCase):
   @patch("smi.cards", return_value=[])
@@ -31,7 +31,7 @@ class TestSmi(unittest.TestCase):
     result = subprocess.run([sys.executable, "-S", script, "--help"], capture_output=True, text=True, check=True)
     self.assertIn("--csv", result.stdout)
 
-  @patch("tinybh.card.FileIOInterface")
+  @patch("tinybh.runtime.card.FileIOInterface")
   def test_passive_attach(self, device):
     # One tag. Cache its address, but read the current value every time.
     words = {TELEMETRY_PTR:0x100, TELEMETRY_DATA:0x200, 0x100:0, 0x104:1, 0x108:3 << 16 | 54, 0x20c:91}

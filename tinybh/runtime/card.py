@@ -1,55 +1,32 @@
-"""Standalone Tenstorrent Blackhole hardware interface, memory allocators, Ethernet discovery, and cross-card PCIe rings.
-
-Zero dependency on tinybh.ir or tinygrad's runtime/device layers."""
+"""Single Blackhole card interface: KMD/PCIe, ARC telemetry, harvested grid boot, memory arenas, and queues."""
 from __future__ import annotations
 import atexit, collections, contextlib, glob, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from functools import cached_property
-from tinybh import hw as fw
-from tinybh.hw import cfg, pmc
-from tinybh.hw.program import DATA_BASE, GRID_ROWS, L1_END, Grid, L1Overflow
-from tinybh.sys import FileIOInterface, MMIOInterface, TLSFAllocator, visible_cards
+from tinybh.autogen.rv32 import jal as _jal
 from tinybh.helpers import getenv, round_up
+from tinybh.runtime import abi
+from tinybh.runtime.abi import (ARENA_MIN, CP_NOC, CP_RING, DATA_BASE, DMA_NCRISC_BASE, DMA_RING, DRAM_BANKS_ADDR,
+                                DRAM_BASE, DRAM_PAGE, ERISC_CODE, ERISC_PC, ERISC_RESET, ETH_X, FW_ABI_VERSION,
+                                FW_SUPPORTED_BANKS, GRID_X, INLINE_BYTES, L1_END, L1Overflow, LINK_BOX, LINK_LINKS,
+                                LINK_NOC, LINK_RANK, QUEUE_ABI, QUEUE_FW_BASE, READY, RING_DEPTH, RING_ENTRY,
+                                STAGE_CHUNK, STAGE_SLOTS, STATE, STATE_SIZE, WORKER_BASE, WORK_READY, WPTR)
+from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
+from tinybh.runtime.sys import FileIOInterface, MMIOInterface, TLSFAllocator, probe_sysfs, visible_cards
 
 # tt-kmd ioctl numbers (ioctl.h)
 RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
 SET_NOC_CLEANUP, NOC_READ = 14, 18
 RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST = 1, 4, 5, 6
 TLB_SIZE = 2 << 20
-CARDS, FW_BANKS = ("p100a", "p150a", "p150b", "p150c"), (7, 8)
 
 # ARC & telemetry tags (tt-system-firmware telemetry_bh.c)
 ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR = (8, 0), 0x80030408, 0x80030430, 0x80030434
 TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, TAG_TENSIX_COLS, TAG_ENABLED_ETH, TAG_GDDR_BANKS = 21, 32, 34, 35, 36
 TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS = 72, 0x2
 
-# Core reset & boot layout (fw/src/abi.hpp)
-SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
-GRID_X, NUM_WORKERS, CP_NOC, WORK_READY, WORKER_BASE, ARG_BYTES = 0x20, 0x28, 0x2c, 0x34, 0x200, 0x1c0
-STATE, STATE_SIZE, WPTR, READY, QUEUE_ABI, QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING = 0x80, 0x100, 0x80, 0xa0, 0xa4, 0x200, 0x4000, 0x9000, 0x5000
-RING_DEPTH, RING_ENTRY = 64, 8
-PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK = 64, 1, 3, 4, 5, 7, 8
-INLINE_BYTES, EXEC_INDIRECT = 128, 1
-LINK_ASYNC = 2  # PKT_LINK p[1] flag: issue without blocking so multiple Ethernet channels run concurrently
-
-# Ethernet channel -> NoC0 X at Y=1 (ERISC0 runs vendor firmware; ERISC1 runs fw/src/erisc.c)
-ETH_X = (1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10)
-ERISC_PC, ERISC_RESET, ERISC_CODE, LINK_BOX = 0xffb14008, 1 << 12, 0x20000, 0x2c000
-
-# DRAM virtual address space: bit 63 = DRAM, bits 56..62 = log2(4096) = 12, bits 0..55 = byte offset
-DRAM_BASE, DRAM_PAGE, DRAM_BANK_SIZE = (1 << 63) | (12 << 56), 4096, 0xff000000
-MAX_COPY = 1 << 30
-ARENA_MIN = 32 << 20
-STAGE_SLOTS, STAGE_CHUNK = 4, 1 << 20
-WALL_CLOCK_HZ = 1350.0  # ticks per microsecond
+SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xFFB121B0, 0x47800, 1 << 11, 0x180BF
 TT_TIMEOUT_MS = float(getenv("TT_TIMEOUT_MS", 30000))
-
-def tile(x:int, y:int) -> tuple[int, int]:
-  """Logical worker (x, y) -> translated NoC0 coordinates (columns 8 and 9 are non-Tensix)."""
-  return x + (1 if x < 7 else 3), y + 2
-
-def _jal(imm:int, rd:int=0) -> int:
-  return ((imm >> 20 & 1) << 31) | ((imm >> 1 & 0x3ff) << 21) | ((imm >> 11 & 1) << 20) | ((imm >> 12 & 0xff) << 12) | (rd << 7) | 0x6f
 
 def until(what:str, fn, timeout:float=30.0):
   st = time.perf_counter()
@@ -63,17 +40,17 @@ class Mem:
   card: Card
   addr: int
   nbytes: int
-  space: str                 # "dram" | "l1" | "host"
-  host: MMIOInterface|None = None
-  _heap: TLSFAllocator|None = None
+  space: str                 # "dram" | "l1" | "host" | "pending"
+  host: MMIOInterface | None = None
+  _heap: TLSFAllocator | None = None
   _freed: bool = False
-  _parent: Mem|None = None
-  _contract: tuple|None = None
+  _parent: Mem | None = None
+  _contract: tuple | None = None
 
   @property
-  def root(self): return self if self._parent is None else self._parent
+  def root(self) -> Mem: return self if self._parent is None else self._parent
 
-  def check(self, *, write=False):
+  def check(self, *, write:bool=False):
     if self.root._freed: raise ValueError("use of freed device memory")
     if self.space == "pending": raise ValueError("temporary belongs to a different or uncompiled graph")
     if write and self.root._contract: raise ValueError("cannot write a tensor with verified value_range")
@@ -116,51 +93,8 @@ class RingQueue:
     self.ring[at], self.ring[at + 1], self.ring[at + 2] = cmd_addr & 0xffffffff, cmd_addr >> 32, nbytes
     self.ptrs[0] = self.put = seq
 
-@dataclass(frozen=True)
-class EthLink:
-  """One directed Ethernet link between two cards."""
-  src: Card
-  dst: Card
-  src_ch: int
-  dst_ch: int
-  @property
-  def src_coord(self) -> int: return 64 + ETH_X[self.src_ch]
-  @property
-  def dst_coord(self) -> int: return 64 + ETH_X[self.dst_ch]
-
-class SharedRing:
-  """One pinned host ring buffer mapped via IOMMU into multiple cards simultaneously.
-  Allows autonomous card->card PCIe transfers (PKT_WAIT + PKT_COPY + PKT_SIGNAL) with zero CPU memcpy."""
-  def __init__(self, cards:tuple[Card, ...], slots:int=4, slot_bytes:int=1 << 20):
-    self.cards, self.slots, self.slot_bytes = cards, slots, slot_bytes
-    self.ctl_bytes = 4096  # keep slot payloads 4 KiB page-aligned for DRAM/PCIe DMA
-    self.nbytes = round_up(self.ctl_bytes + slots * slot_bytes, mmap.PAGESIZE)
-    self.va = FileIOInterface.anon_mmap(0, self.nbytes, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, 0)
-    self.mv = MMIOInterface(self.va, self.nbytes)
-    self.ctl = self.mv.view(0, 16, fmt="Q").mv  # [0]=prod, [1]=cons
-    self.bus:dict[Card, int] = {}
-    try:
-      for c in cards: self.bus[c] = c.pin(self.va, self.nbytes)
-    except BaseException:
-      self.close()
-      raise
-    self.reset()
-
-  def reset(self): self.ctl[0] = self.ctl[1] = 0
-  def prod_addr(self, card:Card) -> int: return self.bus[card]
-  def cons_addr(self, card:Card) -> int: return self.bus[card] + 8
-  def slot_addr(self, card:Card, slot:int) -> int: return self.bus[card] + self.ctl_bytes + (slot % self.slots) * self.slot_bytes
-
-  def close(self):
-    if self.va is None: return
-    for c in list(self.bus):
-      with contextlib.suppress(OSError): c.unpin(self.va, self.nbytes)
-    self.bus.clear()
-    FileIOInterface.munmap(self.va, self.nbytes)
-    self.va = None
-
 class Card:
-  """Standalone Tenstorrent Blackhole card (supports 8-bank P150 and 7-bank P100A)."""
+  """One Tenstorrent Blackhole ASIC (auto-detects P150 140/138, P100A 120/118, P300, or harvested grids via ARC telemetry)."""
   @staticmethod
   def attach(node:int, *, allow_reset:bool=False) -> Card:
     """Monitor a physical /dev/tenstorrent node without claiming it, voting power or booting firmware."""
@@ -175,39 +109,40 @@ class Card:
     self.node = node
     self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", os.O_RDWR | os.O_CLOEXEC | os.O_APPEND)
     if not self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 0, 20, 0)[-1]: raise RuntimeError(f"{self.name} is in use by another process")
-    self._tlb_mmaps:list[int] = []
+    self._tlb_mmaps: list[int] = []
     (self.tlb, self.win), self.target = self.window(), None
     if do_reset:
       until(f"{self.name} ARC boot", lambda: self.read32(ARC, ARC_BOOT_STATUS) & 1)
       until(f"{self.name} ARC telemetry", lambda: self.telemetry(TAG_HEARTBEAT))
-    sysfs = f"/sys/class/tenstorrent/tenstorrent!{node}"
-    if not FileIOInterface.exists(iommu := f"{sysfs}/device/iommu_group/type") or not FileIOInterface(iommu).read().startswith("DMA"):
-      raise RuntimeError("Blackhole requires IOMMU enabled for pinned host memory")
-    if (card := FileIOInterface(f"{sysfs}/tt_card_type").read().strip()) not in CARDS: raise RuntimeError(f"unsupported TT card {card}")
-    self.card = card
+    info = probe_sysfs(node)
+    if not info.iommu_dma: raise RuntimeError("Blackhole requires IOMMU enabled for pinned host memory")
+    self.card = info.card_type or "blackhole"
+    self.asic_id = info.asic_id
+    self.bdf = info.bdf
     self.set_power(True)
-    cols = (self.telemetry(TAG_TENSIX_COLS) & 0x3fff).bit_count()
-    banks = (self.telemetry(TAG_GDDR_BANKS) & 0xff).bit_count()
+    cols_mask = self.telemetry(TAG_TENSIX_COLS)
+    banks_mask = self.telemetry(TAG_GDDR_BANKS)
     self.eth_enabled = self.telemetry(TAG_ENABLED_ETH) & 0x3fff
-    self.grid = Grid(cols, banks)
-    if banks not in FW_BANKS: raise RuntimeError(f"{card} has {banks} DRAM banks, firmware supports {FW_BANKS}")
+    self.grid = Grid.from_telemetry(cols_mask, banks_mask, self.eth_enabled, sku=self.card)
+    if self.grid.banks not in FW_SUPPORTED_BANKS:
+      raise RuntimeError(f"{self.card} has {self.grid.banks} DRAM banks, firmware supports {FW_SUPPORTED_BANKS}")
     try: mrisc = self.telemetry(TAG_GDDR_MRISC_NOC2AXI_PORT)
     except RuntimeError: mrisc = MRISC_PORTS
     if mrisc != MRISC_PORTS: raise RuntimeError(f"CMFW reports MRISC DRAM ports {mrisc:#x}, expected {MRISC_PORTS:#x}")
-    *self.workers, self.cp, self.dma = [tile(x, y) for x in range(cols) for y in range(GRID_ROWS)]
-    x0, y0 = self.workers[0]
-    self.all_tiles = (x0, y0, *self.dma)
-    self.rects = [(x0, y0, tile(cols - 2, 0)[0], self.dma[1]), (self.dma[0], y0, *self.workers[-1])]
+    self.workers = list(self.grid.worker_coords())
+    self.cp, self.dma = self.grid.cp_coord, self.grid.dma_coord
+    self.all_tiles = self.grid.all_tiles_rect()
+    self.rects = list(self.grid.worker_rects())
     self.bcast = [self.window(r)[1] for r in self.rects]
-    self.exchange_peer:Card|None = None
-    self.eriscs:dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
+    self.exchange_peer: Card | None = None
+    self.eriscs: dict[int, tuple[tuple[int, int], int]] = {}  # ch -> (core, saved_soft_reset)
     self._boot()
     self.inline_args = INLINE_BYTES
-    self.dram_heap = TLSFAllocator(banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=banks * DRAM_PAGE)
-    self.l1_allocs:dict[int, tuple[int, int, int]] = {}
-    self._l1_limits:tuple[int, ...]|None = None
-    self.host_arenas:dict[TLSFAllocator, tuple[int, int, int, MMIOInterface]] = {}
-    self.deferred:collections.deque[tuple[int, Mem]] = collections.deque()
+    self.dram_heap = TLSFAllocator(self.grid.banks * DRAM_BANK_SIZE, base=DRAM_BASE, block_size=self.grid.banks * DRAM_PAGE)
+    self.l1_allocs: dict[int, tuple[int, int, int]] = {}
+    self._l1_limits: tuple[int, ...] | None = None
+    self.host_arenas: dict[TLSFAllocator, tuple[int, int, int, MMIOInterface]] = {}
+    self.deferred: collections.deque[tuple[int, Mem]] = collections.deque()
     self.compute = RingQueue(self, self.cp, CP_RING)
     self.copy_q = RingQueue(self, self.dma, DMA_RING)
     self.timeline = self.alloc_host(16)
@@ -227,7 +162,7 @@ class Card:
     with contextlib.suppress(OSError):
       if self.in_use(): raise RuntimeError(f"{self.name} is in use by another process")
     for flag in (RESET_PCIE_LINK, RESET_ASIC): self.reset_device(flag)
-    def find() -> str|None:
+    def find() -> str | None:
       nodes = [p.rsplit("!", 1)[1] for p in glob.glob(f"/sys/bus/pci/devices/{bdf}/tenstorrent/tenstorrent!*")]
       return next((n for n in nodes if FileIOInterface.exists(f"/dev/tenstorrent/{n}")), None)
     time.sleep(2)
@@ -283,24 +218,24 @@ class Card:
 
   def _boot(self):
     self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
-    for core, imgs in ((self.dma, zip((QUEUE_FW_BASE, DMA_NCRISC_BASE), fw.dma_images())), (self.cp, [(QUEUE_FW_BASE, fw.cp_image())])):
+    for core, imgs in ((self.dma, zip((QUEUE_FW_BASE, DMA_NCRISC_BASE), abi.dma_images())), (self.cp, [(QUEUE_FW_BASE, abi.cp_image())])):
       self.at(core, STATE)[:STATE_SIZE] = bytes(STATE_SIZE)
-      self.write32(core, cfg.DRAM_BANKS_ADDR, self.grid.banks)
+      self.write32(core, DRAM_BANKS_ADDR, self.grid.banks)
       for base, img in imgs: self.at(core, base)[:len(img)] = img
-      self.write32(core, 0, _jal(QUEUE_FW_BASE))
+      self.write32(core, 0, _jal(0, QUEUE_FW_BASE))
       self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
       self._wait_for(core, READY)
-      if self.read32(core, QUEUE_ABI) != fw.FW_ABI_VERSION: raise RuntimeError("firmware ABI mismatch: run make -C fw")
+      if self.read32(core, QUEUE_ABI) != FW_ABI_VERSION: raise RuntimeError("firmware ABI mismatch: run make -C fw")
     self._boot_workers()
 
   def _boot_workers(self):
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL | RESET_HOLD)
     low = bytearray(WORKER_BASE)
-    struct.pack_into("<I", low, 0, _jal(WORKER_BASE))
+    struct.pack_into("<I", low, 0, _jal(0, WORKER_BASE))
     struct.pack_into("<3I", low, GRID_X, self.grid.cols, 0, len(self.workers))
-    struct.pack_into("<I", low, CP_NOC, self.cp[1] << 6 | self.cp[0])
-    struct.pack_into("<I", low, cfg.DRAM_BANKS_ADDR, self.grid.banks)
-    blob = bytes(low) + fw.worker_image()
+    struct.pack_into("<I", low, CP_NOC, (self.cp[1] << 6) | self.cp[0])
+    struct.pack_into("<I", low, DRAM_BANKS_ADDR, self.grid.banks)
+    blob = bytes(low) + abi.worker_image()
     for w in self.bcast:
       w.mv[:4] = blob[:4]
       # Leave the ARC throttle word at 0x10 intact. BRISC initializes 0x14..0x1f.
@@ -309,8 +244,7 @@ class Card:
     for w in self.workers: self._wait_for(w, WORK_READY)
 
   def trained_eth(self) -> dict[int, tuple[tuple[int, ...], tuple[int, ...]]]:
-    """Safely inspect ONLY enabled & trained Ethernet channels (never touching harvested cores!).
-    Returns {ch: (local_id[4], remote_id[4])}."""
+    """Safely inspect ONLY enabled & trained Ethernet channels (never touching harvested cores!)."""
     live = (self.telemetry(TAG_ETH_LIVE_STATUS) >> 16) & self.eth_enabled
     out = {}
     for ch in range(len(ETH_X)):
@@ -328,7 +262,7 @@ class Card:
     core = (ETH_X[ch], 1)
     held = self.read32(core, SOFT_RESET)
     if (held & RESET_BRISC) or not (held & ERISC_RESET): raise RuntimeError(f"cannot claim ERISC1 on {self.name} {core} ({held:#x})")
-    img = fw.load_fw("erisc.bin")
+    img = abi.erisc_image()
     if not 0 < len(img) <= 0x8000: raise ValueError("invalid ERISC image size")
     self.at(core, LINK_BOX)[:0x2000] = bytes(0x2000)
     self.write32(core, LINK_BOX + 8, self.grid.banks)
@@ -340,24 +274,24 @@ class Card:
     self.eriscs[ch] = (core, held)
     self.write32(core, SOFT_RESET, held & ~ERISC_RESET)
     self._wait_for(core, LINK_BOX)
-    if self.read32(core, LINK_BOX + 4) != fw.FW_ABI_VERSION: raise RuntimeError("ERISC firmware ABI mismatch: run make -C fw")
+    if self.read32(core, LINK_BOX + 4) != FW_ABI_VERSION: raise RuntimeError("ERISC firmware ABI mismatch: run make -C fw")
     if set_worker_link or len(self.eriscs) == 1: self.configure_exchange([ch])
 
-  def configure_exchange(self, channels:list[int]|tuple[int, ...]):
-    """Assign workers round-robin across `channels` for multi-link striped FW_EXCHANGE (cid % k -> lane, cid // k -> slot)."""
+  def configure_exchange(self, channels:list[int] | tuple[int, ...]):
+    """Assign workers round-robin across `channels` for multi-link striped FW_EXCHANGE."""
     self.exchange_peer = None
     k = len(channels)
     if k == 0: return
-    nocs = [1 << 30 | (1 << 6) | ETH_X[ch] for ch in channels]
+    nocs = [(1 << 30) | (1 << 6) | ETH_X[ch] for ch in channels]
     if k == 1:
       for r in self.rects:
-        self.write32(r, cfg.LINK_NOC, nocs[0])
-        self.write32(r, cfg.LINK_LINKS, 1)
+        self.write32(r, LINK_NOC, nocs[0])
+        self.write32(r, LINK_LINKS, 1)
     else:
       for cid, w in enumerate(self.workers):
         lane, slot = cid % k, cid // k
-        self.at(w, cfg.LINK_NOC, "I")[0] = nocs[lane]
-        self.at(w, cfg.LINK_RANK, "B")[0:12] = struct.pack("<3I", slot, lane, k)
+        self.at(w, LINK_NOC, "I")[0] = nocs[lane]
+        self.at(w, LINK_RANK, "B")[0:12] = struct.pack("<3I", slot, lane, k)
 
   def stop_eth(self):
     self.exchange_peer = None
@@ -371,12 +305,12 @@ class Card:
 
   @property
   def l1_limits(self) -> tuple[int, ...]:
-    # Graph replay checks the same persistent reservations for every launch.
     if self._l1_limits is None:
-      self._l1_limits = tuple(min((a for a, _, m in self.l1_allocs.values() if m >> i & 1), default=L1_END) for i in range(len(self.workers)))
+      self._l1_limits = tuple(min((a for a, _, m in self.l1_allocs.values() if (m >> i) & 1), default=L1_END)
+                              for i in range(len(self.workers)))
     return self._l1_limits
 
-  def check_l1(self, ends, name=""):
+  def check_l1(self, ends, name:str=""):
     """Verify per-worker scratch + temporary reservations fit below persistent L1."""
     self._reap()
     if not 0 < len(ends) <= len(self.workers): raise ValueError(f"{name}: invalid active worker count")
@@ -418,7 +352,7 @@ class Card:
 
   def alloc_l1(self, nbytes:int, cores:int|None=None) -> Mem:
     self._reap()
-    mask = (1 << len(self.workers))-1 if cores is None else cores
+    mask = ((1 << len(self.workers)) - 1) if cores is None else cores
     if not 0 < mask < (1 << len(self.workers)): raise ValueError("invalid L1 worker mask")
     size = round_up(max(64, nbytes), 64)
     addr = L1_END - size
@@ -429,7 +363,7 @@ class Card:
       self.sync()
       return self.alloc_l1(nbytes, mask)
     m = Mem(self, addr, nbytes, "l1")
-    self.l1_allocs[id(m)] = (addr, addr+size, mask)
+    self.l1_allocs[id(m)] = (addr, addr + size, mask)
     self._l1_limits = None
     return m
 
@@ -461,8 +395,8 @@ class Card:
   def sync(self): self.wait_signal(self.tl, int(self.tl[1]), 0)
 
   def on_hang(self):
-    from tinybh.hw.debug import collect_hang_report
-    msg = f"{self.name} hang detected (timeout {self.timeout_s*1000:.0f} ms)"
+    from tinybh.tools.debug import collect_hang_report
+    msg = f"{self.name} hang detected (timeout {self.timeout_s * 1000:.0f} ms)"
     try: msg += f"\n{self.name}: {collect_hang_report(self)}"
     except Exception as e: msg += f"\n{self.name} hang snapshot failed: {e!r}"
     try:
@@ -490,7 +424,7 @@ class Card:
     self.host_arenas.clear()
     with contextlib.suppress(OSError): self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
     with contextlib.suppress(OSError): self.set_power(False)
-    with contextlib.suppress(OSError): self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 1, 20, 0)  # release lock
+    with contextlib.suppress(OSError): self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 1, 20, 0)
     if not sys.is_finalizing():
       for va in self._tlb_mmaps:
         with contextlib.suppress(OSError): FileIOInterface.munmap(va, TLB_SIZE)
@@ -512,65 +446,8 @@ class _AttachedCard(Card):
   def read32(self, core:tuple[int, ...], addr:int) -> int:
     # Passive monitors hold no power vote. A read from a clock-gated Tensix can hang PCIe.
     x, y = core
-    if 1 <= x <= 16 and 2 <= y < 2 + GRID_ROWS:
+    if 1 <= x <= 16 and 2 <= y < 2 + MAX_ROWS:
       raise PermissionError("worker reads require a powered Card, not Card.attach()")
     return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
 
   def close(self): self.fd.close()
-
-class Cluster:
-  """Heterogeneous multi-card cluster (e.g. 2x P150 over multi-link Ethernet + 1x P100A over PCIe).
-  Auto-discovers direct Ethernet links via safe ARC telemetry and lazily creates shared pinned host rings for PCIe pairs."""
-  def __init__(self, cards:list[Card]|None=None, *, eth:bool=True):
-    if cards is None: cards = [Card(i) for i in range(len(visible_cards()))]
-    self.cards = list(cards)
-    self.links:dict[tuple[Card, Card], list[EthLink]] = collections.defaultdict(list)
-    self.rings:dict[tuple[Card, Card], SharedRing] = {}
-    self.p2p:dict[tuple[Card, Card], int] = {}  # optional future direct PCIe P2P BAR aperture
-    if eth and len(self.cards) > 1: self._discover_eth()
-    atexit.register(self.close)
-
-  def _discover_eth(self):
-    info = {c: c.trained_eth() for c in self.cards}
-    seen_pairs:set[tuple[int, int, int, int]] = set()
-    for i, a in enumerate(self.cards):
-      for j in range(i + 1, len(self.cards)):
-        b = self.cards[j]
-        for ch_a, (loc_a, rem_a) in info[a].items():
-          for ch_b, (loc_b, rem_b) in info[b].items():
-            if rem_a == loc_b and rem_b == loc_a and (i, ch_a, j, ch_b) not in seen_pairs:
-              seen_pairs.add((i, ch_a, j, ch_b))
-              a.start_eth(ch_a, set_worker_link=not self.links[a, b])
-              b.start_eth(ch_b, set_worker_link=not self.links[b, a])
-              self.links[a, b].append(EthLink(a, b, ch_a, ch_b))
-              self.links[b, a].append(EthLink(b, a, ch_b, ch_a))
-    # Configure multi-link striped FW_EXCHANGE on every linked pair (preserving matched lane order on both cards).
-    configured:set[Card] = set()
-    for (a, b), ls in self.links.items():
-      if a not in configured and ls:
-        a.configure_exchange([l.src_ch for l in ls])
-        a.exchange_peer = b
-        configured.add(a)
-
-  def shared_ring(self, src:Card, dst:Card, *, slots:int=4, slot_bytes:int=1 << 20) -> SharedRing:
-    key = (src, dst)
-    if key not in self.rings: self.rings[key] = SharedRing((src, dst), slots=slots, slot_bytes=slot_bytes)
-    return self.rings[key]
-
-  def transport(self, src:Card, dst:Card, *, via:str|None=None) -> tuple[str, object]:
-    """Select transport between two cards: 'eth' (multi-link ERISC1), 'p2p' (direct PCIe BAR), or 'pcie' (autonomous pinned host ring)."""
-    if src is dst: return ("local", None)
-    if via == "eth" or (via is None and self.links.get((src, dst))):
-      if not (ls := self.links.get((src, dst))): raise ValueError(f"no Ethernet link between {src.name} and {dst.name}")
-      return ("eth", ls)
-    if via == "p2p" or (via is None and (src, dst) in self.p2p):
-      if (src, dst) not in self.p2p: raise ValueError(f"no PCIe P2P mapping between {src.name} and {dst.name}")
-      return ("p2p", self.p2p[src, dst])
-    return ("pcie", self.shared_ring(src, dst))
-
-  def sync(self):
-    for c in self.cards: c.sync()
-
-  def close(self):
-    for r in list(self.rings.values()): r.close()
-    self.rings.clear()

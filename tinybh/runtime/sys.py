@@ -1,12 +1,39 @@
-"""Low-level Linux mmap/ioctl, MMIO buffer views, card discovery, and TLSF allocator for tt-kmd."""
+"""Low-level Linux mmap/ioctl, MMIO views, sysfs card discovery, and TLSF allocator for tt-kmd."""
 from __future__ import annotations
 import collections, ctypes, fcntl, os, struct
 from ctypes import c_int, c_int64, c_size_t, c_uint64, c_void_p
+from dataclasses import dataclass
 from tinybh.helpers import getenv, round_up, to_mv
+
+SYSFS_ROOT = "/sys/class/tenstorrent"
 
 _libc = ctypes.CDLL(None, use_errno=True)
 _mmap = _libc.mmap; _mmap.restype = c_uint64; _mmap.argtypes = [c_void_p, c_size_t, c_int, c_int, c_int, c_int64]
 _munmap = _libc.munmap; _munmap.restype = c_int; _munmap.argtypes = [c_void_p, c_size_t]
+
+@dataclass(frozen=True, slots=True)
+class SysfsCardInfo:
+  node: int
+  card_type: str
+  asic_id: int | None
+  bdf: str
+  iommu_dma: bool
+
+def _read_sysfs(path:str) -> str:
+  try:
+    with open(path) as f: return f.read().strip()
+  except OSError: return ""
+
+def probe_sysfs(node:int) -> SysfsCardInfo:
+  """Read non-intrusive card metadata from Linux sysfs without opening /dev/tenstorrent."""
+  base = f"{SYSFS_ROOT}/tenstorrent!{node}"
+  card_type = _read_sysfs(f"{base}/tt_card_type").lower()
+  raw_id = _read_sysfs(f"{base}/tt_asic_id")
+  asic_id = int(raw_id, 16) if raw_id else None
+  try: bdf = os.path.basename(os.path.realpath(f"{base}/device"))
+  except OSError: bdf = ""
+  iommu = _read_sysfs(f"{base}/device/iommu_group/type").startswith("DMA")
+  return SysfsCardInfo(node, card_type, asic_id, bdf, iommu)
 
 def visible_cards() -> list[int]:
   try: cards = sorted(int(x) for x in os.listdir("/dev/tenstorrent") if x.isdigit())
@@ -20,7 +47,7 @@ def visible_cards() -> list[int]:
 class FileIOInterface:
   def __init__(self, path:str="", flags:int=os.O_RDONLY, fd:int|None=None):
     self.path: str = path
-    self.fd: int = fd or os.open(path, flags)
+    self.fd: int = fd if fd is not None else os.open(path, flags)
   def close(self):
     if getattr(self, "fd", -1) >= 0:
       os.close(self.fd)

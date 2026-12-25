@@ -1,5 +1,5 @@
+"""Blackhole Tensix ISA encodings, decoders, hardware errata checks, and static effect metadata."""
 # flake8: noqa: E702
-# allow semicolons to put multiple fields on one line
 from enum import Enum, IntEnum, IntFlag
 from functools import partial
 from typing import Any, dataclass_transform
@@ -7,19 +7,21 @@ from typing import Any, dataclass_transform
 # ---- Bitfield DSL: one Inst subclass per encoding, fields declared as `name: type = bits[hi:lo]` ----
 
 class BitField:
-  enum: type[Enum] | None = None
-  def __init__(self, hi:int, lo:int): self.hi, self.lo, self.mask = hi, lo, (1 << (hi - lo + 1)) - 1
+  __slots__ = ("hi", "lo", "mask", "name", "enum", "vmap")
+  def __init__(self, hi:int, lo:int):
+    self.hi, self.lo, self.mask = hi, lo, (1 << (hi - lo + 1)) - 1
+    self.name, self.enum, self.vmap = "", None, None
   def __set_name__(self, owner, name:str): self.name = name
   def encode(self, v:int) -> int:
     if not 0 <= v <= self.mask: raise ValueError(f"{self.name}={v} does not fit {self.hi - self.lo + 1} bits")
     return v << self.lo
-  def decode(self, w:int) -> int: return w >> self.lo & self.mask
+  def decode(self, w:int) -> int: return (w >> self.lo) & self.mask
   def __get__(self, obj, objtype=None):
     if obj is None: return self
-    v = int(obj) >> self.lo & self.mask
-    if (e := self.enum) is None: return v
-    if (m := e._value2member_map_.get(v)) is not None: return m
-    try: return e(v)
+    v = (int(obj) >> self.lo) & self.mask
+    if (vmap := self.vmap) is None: return v
+    if (m := vmap.get(v)) is not None: return m
+    try: return self.enum(v)
     except ValueError: return v
 
 class _Bits:
@@ -34,31 +36,53 @@ def _enum_repr(v:Enum) -> str:
 @dataclass_transform()
 class Inst(int):
   _fields: tuple[BitField, ...] = ()
+  _field_map: dict[str, BitField] = {}
+  _valid_mask: int = 0
   _hidden: tuple[str, ...] = ()
+
   def __init_subclass__(cls):
     own = [f for f in cls.__dict__.values() if isinstance(f, BitField)]
     for f in own:
       t = cls.__annotations__.get(f.name)
-      f.enum = next((a for a in getattr(t, "__args__", (t,)) if isinstance(a, type) and issubclass(a, Enum)), None)
+      e = next((a for a in getattr(t, "__args__", (t,)) if isinstance(a, type) and issubclass(a, Enum)), None)
+      f.enum = e
+      f.vmap = e._value2member_map_ if e is not None else None
     cls._fields = cls._fields + tuple(own)
+    cls._field_map = {f.name: f for f in cls._fields}
+    cls._valid_mask = sum(f.mask << f.lo for f in cls._fields)
+
   def __new__(cls, *args, **kwargs):
-    names = [f.name for f in cls._fields]
-    if len(args) > len(names): raise TypeError(f"{cls.__name__} takes at most {len(names)} fields")
-    vals = dict(zip(names, args))
-    for k, v in kwargs.items():
-      if k not in names or k in vals: raise TypeError(f"{cls.__name__}: unexpected or repeated field {k!r}")
-      vals[k] = v
-    return super().__new__(cls, sum(f.encode(int(vals.get(f.name, 0))) for f in cls._fields))
+    fields = cls._fields
+    if len(args) > len(fields): raise TypeError(f"{cls.__name__} takes at most {len(fields)} fields")
+    word = 0
+    seen = 0
+    for i, v in enumerate(args):
+      f = fields[i]
+      if v: word |= f.encode(int(v))
+      seen |= 1 << i
+    if kwargs:
+      fmap = cls._field_map
+      for k, v in kwargs.items():
+        if (f := fmap.get(k)) is None: raise TypeError(f"{cls.__name__}: unexpected field {k!r}")
+        if seen and k in {fields[i].name for i in range(len(args))}:
+          raise TypeError(f"{cls.__name__}: repeated field {k!r}")
+        if v: word |= f.encode(int(v))
+    return super().__new__(cls, word)
+
   def __getnewargs__(self): return tuple(getattr(self, f.name) for f in self._fields)
-  def replace(self, **kwargs): return type(self)(**{f.name: getattr(self, f.name) for f in self._fields} | kwargs)
+  def replace(self, **kwargs):
+    w = int(self)
+    fmap = type(self)._field_map
+    for k, v in kwargs.items():
+      if (f := fmap.get(k)) is None: raise TypeError(f"{type(self).__name__}: unexpected field {k!r}")
+      w = (w & ~(f.mask << f.lo)) | f.encode(int(v))
+    return int.__new__(type(self), w)
   def fields(self) -> dict[str, Any]: return {f.name: getattr(self, f.name) for f in self._fields}
   def __repr__(self):
     args = ", ".join(f"{k}={_enum_repr(v) if isinstance(v, Enum) else v}" for k, v in self.fields().items() if v and k not in self._hidden)
     return f"{self.name}({args})"
   @property
   def name(self) -> str: return type(self).__name__
-
-# descriptions of every instruction and field are in boop-docs isa/index.html
 
 # ---- Tensix: field values ----
 
@@ -73,7 +97,6 @@ class Wait(_NamedFlag):
   THCON, UNPACK0, UNPACK1, PACK0, MATH, SRCA_CLR, SRCB_CLR, SRCA_VLD, SRCB_VLD, XMOV, TRISC_CFG, SFPU, CFGEXU = (1 << x for x in range(13))
 
 class SemWait(_NamedEnum): STALL_ON_ZERO, STALL_ON_MAX = 1, 2
-
 class Adc(_NamedFlag): UNPACK0, UNPACK1, PACK = 1, 2, 4
 
 class LReg(_NamedEnum):
@@ -90,10 +113,8 @@ class SfpuFormat(_NamedEnum):
   LO16_ONLY, HI16_ONLY = 14, 15
 
 class LoadImm(_NamedEnum): FLOATB, FLOATA, USHORT, SHORT, UPPER, LOWER = 0, 1, 2, 4, 8, 10
-
 class Broadcast(_NamedEnum): NONE, COLUMN, ROW, SCALAR = range(4)
-
-class SfpuSubunit(_NamedEnum): LOAD, SIMPLE, MAD, ROUND, STORE = range(5)
+class SfpuSubunit(_NamedEnum): LOAD, SIMPLE, MAD, ROUND, STORE = 0, 1, 2, 3, 4
 
 class TensixOp(_NamedEnum):
   MOP, NOP, MOP_CFG, REPLAY, MOVD2A, MOVD2B, MOVB2A, ZEROACC, ZEROSRC, MOVA2D, MOVB2D = 1, 2, 3, 4, 8, 0xA, 0xB, 0x10, 0x11, 0x12, 0x13
@@ -121,6 +142,8 @@ class Tensix(Inst):
   @property
   def unit(self) -> Wait: return _UNIT_TBL[self >> 24]
   @property
+  def writes_cfg(self) -> bool: return _WRITES_CFG_TBL[self >> 24]
+  @property
   def writes_shared_cfg(self) -> bool: return _SHARED_CFG_TBL[self >> 24]
   @property
   def stall_block(self) -> Stall: return _STALL_BLOCK_TBL[self >> 24]
@@ -131,6 +154,8 @@ class Tensix(Inst):
   @property
   def lreg_writes(self) -> int: return 0
   @property
+  def lreg_reads(self) -> int: return 0
+  @property
   def lreg_late_writes(self) -> int:
     """Bitmask of LRegs written 1 cycle late (2-cycle MAD-subunit writers subject to scoreboard blind spots)."""
     return (self.lreg_writes & 0xFF) if self.sfpu_subunit is SfpuSubunit.MAD else 0
@@ -138,11 +163,18 @@ class Tensix(Inst):
   def lreg_unchecked_reads(self) -> int:
     """Bitmask of LRegs read without hardware automatic stalling (BlackholeA0 SFPMAD.md errata)."""
     return 0
+  @property
+  def bank_effects(self) -> tuple[int, int, int]:
+    """Return `(gives, uses, releases)` SrcA(1)/SrcB(2) bitmasks directly implied by this instruction."""
+    return (0, 2, 0) if self.op is TensixOp.TRNSPSRCB else (0, 0, 0)
+  @property
+  def sem_mask(self) -> int: return 0
   def check_hw(self) -> str | None:
     """Per-instruction static Blackhole hardware field validation; returns error string or None."""
     return None
 
 class NoArgs(Tensix): pass
+
 # control
 class Mop(Tensix):
   template: int = bits[23:23]; loop_count: int = bits[22:16]; mask_lo: int = bits[15:0]
@@ -158,9 +190,19 @@ class StallWait(Tensix):
     if not self.stall or not self.wait: return f"STALLWAIT with zero block/wait mask: {self}"
     if self.wait & (Wait.SRCB_CLR | Wait.XMOV): return f"STALLWAIT uses unsupported C6/C9 condition: {self}"
     return None
-class SemInit(Tensix): max: int = bits[23:20]; init: int = bits[19:16]; sems: int = bits[15:2]
-class SemOp(Tensix): sems: int = bits[23:2]
-class SemWaitInst(Tensix): stall: Stall | int = bits[23:15]; sems: int = bits[14:2]; cond: SemWait | int = bits[1:0]
+class SemInit(Tensix):
+  max: int = bits[23:20]; init: int = bits[19:16]; sems: int = bits[15:2]
+  @property
+  def sem_mask(self) -> int: return self.sems
+class SemOp(Tensix):
+  sems: int = bits[23:2]
+  @property
+  def sem_mask(self) -> int: return self.sems
+class SemWaitInst(Tensix):
+  stall: Stall | int = bits[23:15]; sems: int = bits[14:2]; cond: SemWait | int = bits[1:0]
+  @property
+  def sem_mask(self) -> int: return self.sems
+
 # configuration
 class SetC16(Tensix):
   word: int = bits[23:16]; value: int = bits[15:0]
@@ -173,6 +215,7 @@ class RdCfg(Tensix): gpr: int = bits[23:16]; word: int = bits[15:0]
 class CfgShiftMask(Tensix):
   keep_old: int = bits[23:23]; operation: int = bits[22:20]; mask_width: int = bits[19:15]; rotate: int = bits[14:10]
   scratch: int = bits[9:8]; word: int = bits[7:0]
+
 # scalar unit (the thread's 64 Tensix GPRs)
 class SetDmaReg(Tensix): imm: int = bits[23:8]; signals_mode: int = bits[7:7]; half_reg: int = bits[6:0]
 class DmaRegOp(Tensix): b_is_imm: int = bits[23:23]; dest: int = bits[22:12]; b: int = bits[11:6]; a: int = bits[5:0]
@@ -184,6 +227,7 @@ class StoreInd(Tensix):
   mmio: int = bits[23:23]; size: int = bits[22:22]; reg_size: int = bits[21:21]; offset_reg: int = bits[20:14]; inc: int = bits[13:12]
   data_reg: int = bits[11:6]; addr_reg: int = bits[5:0]
 class RegMem(Tensix): reg: int = bits[23:18]; addr: int = bits[17:0]
+
 # address counters (ADCs) of unpacker 0, unpacker 1 and the packer
 class SetAdc(Tensix): counters: Adc | int = bits[23:21]; channel: int = bits[20:20]; dim: int = bits[19:18]; value: int = bits[17:0]
 class SetAdcXX(Tensix): counters: Adc | int = bits[23:21]; x_end: int = bits[20:10]; x_start: int = bits[9:0]
@@ -197,6 +241,7 @@ class IncAdcXY(Tensix):
   counters: Adc | int = bits[23:21]; ch1_y: int = bits[20:15]; ch1_x: int = bits[14:12]; ch0_y: int = bits[11:9]; ch0_x: int = bits[8:6]
 class IncAdcZW(Tensix):
   counters: Adc | int = bits[23:21]; ch1_w: int = bits[20:15]; ch1_z: int = bits[14:12]; ch0_w: int = bits[11:9]; ch0_z: int = bits[8:6]
+
 # unpack, pack, mover
 class Unpacr(Tensix):
   unpacker: int = bits[23:23]; steps: int = bits[22:15]; ctx_inc: int = bits[14:13]; ctx: int = bits[12:10]; adc_ctx: int = bits[9:8]
@@ -206,8 +251,11 @@ class Unpacr(Tensix):
   def unit(self) -> Wait: return Wait.UNPACK1 if self.unpacker else Wait.UNPACK0
   @property
   def stall_block(self) -> Stall: return Stall.TDMA | Stall.UNPACK
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return ((1 << self.unpacker) if self.set_dvalid else 0, 0, 0)
   def check_hw(self) -> str | None:
     return f"UNPACR(unpacker=1) ctx={self.ctx} >= 2 hangs Blackhole" if self.unpacker == 1 and self.ctx >= 2 else None
+
 class UnpacrNop(Tensix):
   unpacker: int = bits[23:23]; stream: int = bits[22:16]; msg_clear: int = bits[15:12]; set_dvalid: int = bits[11:8]
   clear_fmt: int = bits[7:6]; stall_own_bank: int = bits[5:5]; bank_clear: int = bits[4:4]; fill_neg_inf: int = bits[3:2]
@@ -216,10 +264,13 @@ class UnpacrNop(Tensix):
   def unit(self) -> Wait: return Wait.UNPACK1 if self.unpacker else Wait.UNPACK0
   @property
   def stall_block(self) -> Stall: return Stall.TDMA | Stall.UNPACK
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return ((1 << self.unpacker) if self.set_dvalid else 0, 0, 0)
   def check_hw(self) -> str | None:
     if self.mode != 1: return f"UNPACR_NOP unsupported mode={self.mode}"
     if self.bank_clear: return "UNPACR_NOP bank_clear (both banks) races other unpacker"
     return None
+
 class Pacr(Tensix):
   ctx: int = bits[23:21]; row_pad: int = bits[20:18]; strided: int = bits[17:17]; addr_mod: int = bits[16:15]; adc_ctx: int = bits[14:13]
   zero: int = bits[12:12]; rows: int = bits[11:8]; override_thread: int = bits[7:7]; concat: int = bits[6:4]; ctx_ctrl: int = bits[3:2]
@@ -234,78 +285,137 @@ class Pacr(Tensix):
     if self.ctx_ctrl or self.override_thread or self.concat:
       return f"PACR uses unsupported ctx_ctrl/override_thread/concat: {self}"
     return None
+
 class Xmov(Tensix): block: int = bits[23:23]; last: int = bits[22:0]
+
 # FPU (matrix unit)
 class MvMul(Tensix):
   release: int = bits[23:22]; single_row: int = bits[21:19]; addr_mod: int = bits[18:14]; dst: int = bits[13:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
   def check_hw(self) -> str | None: return f"MVMUL dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
+
 class Elw(Tensix):
   release: int = bits[23:22]; accumulate: int = bits[21:21]; broadcast: Broadcast | int = bits[20:19]; addr_mod: int = bits[18:14]
   dst: int = bits[13:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
   def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
+
 class Pool(Tensix):
   release: int = bits[23:22]; mode: int = bits[21:19]; addr_mod: int = bits[18:15]; index: int = bits[14:14]; dst: int = bits[13:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
   def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
+
 class MovSrcDst(Tensix):
   lo16: int = bits[23:23]; src: int = bits[22:17]; addr_mod: int = bits[16:14]; rows: int = bits[13:12]; dst: int = bits[11:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]:
+    if self.op is TensixOp.MOVA2D: return (0, 1, 0)
+    if self.op is TensixOp.MOVD2A: return (1, 0, 0)
+    return (2, 0, 0)
   def check_hw(self) -> str | None:
     return f"{self.name} dst={self.dst} out of [0, 1024)" if self.op is TensixOp.MOVA2D and self.dst >= 1024 else None
+
 class MovB2D(Tensix):
   lo16: int = bits[23:23]; src: int = bits[22:17]; addr_mod: int = bits[16:14]; mode: int = bits[13:11]; dst: int = bits[10:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 2, 0)
   def check_hw(self) -> str | None: return f"MOVB2D dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
-class MovB2A(Tensix): srca: int = bits[23:17]; addr_mod: int = bits[16:14]; rows: int = bits[13:12]; srcb: int = bits[11:0]
+
+class MovB2A(Tensix):
+  srca: int = bits[23:17]; addr_mod: int = bits[16:14]; rows: int = bits[13:12]; srcb: int = bits[11:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (1, 2, 0)
+
 class ZeroAcc(Tensix):
   mode: int = bits[23:19]; fp32: int = bits[18:18]; set_defined: int = bits[17:17]; addr_mod: int = bits[16:14]; where: int = bits[13:0]
   def check_hw(self) -> str | None:
     limit = 32 if self.fp32 else 64
     return f"ZEROACC face={self.where} out of [0, {limit})" if self.mode == 1 and self.where >= limit else None
+
 class ZeroSrc(Tensix): neg_inf: int = bits[23:4]; math_bank: int = bits[3:3]; both_banks: int = bits[2:2]; srcs: int = bits[1:0]
-class ClearDvalid(Tensix): release: int = bits[23:22]; reset: int = bits[21:0]
+
+class ClearDvalid(Tensix):
+  release: int = bits[23:22]; reset: int = bits[21:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, self.release, self.release)
+
 class SetRwc(Tensix):
   release: int = bits[23:22]; cr: int = bits[21:18]; dst: int = bits[17:14]; srcb: int = bits[13:10]; srca: int = bits[9:6]; mask: int = bits[5:0]
+  @property
+  def bank_effects(self) -> tuple[int, int, int]: return (0, self.release, self.release)
+
 class IncRwc(Tensix): cr: int = bits[23:18]; dst: int = bits[17:14]; srcb: int = bits[13:10]; srca: int = bits[9:6]
+
 # SFPU (vector unit); register operands are LReg numbers
 class SfpuMem(Tensix):
   lreg: LReg | int = bits[23:20]; format: SfpuFormat | int = bits[19:16]; addr_mod: int = bits[15:13]; addr: int = bits[12:0]
   @property
-  def lreg_writes(self) -> int: return 0 if self.op is TensixOp.SFPSTORE else (1 << int(self.lreg))
+  def lreg_writes(self) -> int:
+    if self.op is TensixOp.SFPSTORE: return 0
+    if self.op is TensixOp.SFPLOADMACRO: return 1 << ((int(self.lreg) & 3) | ((self.addr & 1) << 2))
+    return 1 << int(self.lreg)
+  @property
+  def lreg_reads(self) -> int:
+    if self.op is TensixOp.SFPSTORE: return 1 << int(self.lreg)
+    return self.lreg_unchecked_reads
   @property
   def lreg_unchecked_reads(self) -> int:
     return (1 << int(self.lreg)) if self.op is TensixOp.SFPLOAD and int(self.format) in (SfpuFormat.LO16_ONLY, SfpuFormat.HI16_ONLY) else 0
   def check_hw(self) -> str | None:
-    if self.addr >= 1024: return f"{self.name} Dst addr={self.addr} out of [0, 1024)"
-    return None
+    return f"{self.name} Dst addr={self.addr} out of [0, 1024)" if self.addr >= 1024 else None
+
 class SfpuLoadImm(Tensix):
   lreg: LReg | int = bits[23:20]; mode: LoadImm | int = bits[19:16]; imm: int = bits[15:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.lreg)
   @property
+  def lreg_reads(self) -> int: return self.lreg_unchecked_reads
+  @property
   def lreg_unchecked_reads(self) -> int:
     return (1 << int(self.lreg)) if int(self.mode) in (LoadImm.UPPER, LoadImm.LOWER) else 0
+
 class SfpuConfig(Tensix):
   imm: int = bits[23:8]; target: int = bits[7:4]; mode: int = bits[3:0]
   @property
   def sfpu_post_nop(self) -> bool: return self.target <= 8 or self.target == 15
   @property
+  def lreg_reads(self) -> int: return self.lreg_unchecked_reads
+  @property
   def lreg_unchecked_reads(self) -> int: return 1 if (self.target < 4 or not (self.mode & 1)) else 0
   def check_hw(self) -> str | None:
     return f"SFPCONFIG unsupported target={self.target}" if self.target in (9, 10) else None
+
 class SfpuMad(Tensix):
   a: LReg | int = bits[23:16]; b: LReg | int = bits[15:12]; c: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
+  @property
+  def lreg_reads(self) -> int: return (1 << int(self.a)) | (1 << int(self.b)) | (1 << int(self.c))
+
 class SfpuImm16(Tensix):
   imm: int = bits[23:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
+  @property
+  def lreg_reads(self) -> int: return 1 << int(self.dest)
+
 class SfpuLut(Tensix):
   lreg: LReg | int = bits[23:20]; mode: int = bits[19:16]; addr: int = bits[15:0]
   @property
   def lreg_writes(self) -> int: return 1 << 3
+  @property
+  def lreg_reads(self) -> int: return (1 << int(self.lreg)) | 0x77
+
 class SfpuLutFp32(Tensix):
   dest: int = bits[23:4]; mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << (self.dest & 15)
+  @property
+  def lreg_reads(self) -> int: return 0x7F  # L0..L2 slopes, L3 input, L4..L6 offsets
+
 class SfpuAlu(Tensix):
   imm: int = bits[23:12]; src: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
   @property
@@ -316,6 +426,14 @@ class SfpuAlu(Tensix):
     if op is TensixOp.SFPSWAP: return (1 << int(self.src)) | (1 << int(self.dest))
     if op is TensixOp.SFPSHFT2 and self.mode in (0, 1, 2): return 0xF
     return 1 << int(self.dest)
+  @property
+  def lreg_reads(self) -> int:
+    op, s, d = self.op, int(self.src), int(self.dest)
+    if op in (TensixOp.SFPENCC, TensixOp.SFPPUSHC, TensixOp.SFPPOPC, TensixOp.SFPCOMPC): return 0
+    if op is TensixOp.SFPTRANSP: return 0xFF
+    if op is TensixOp.SFPSETCC: return 1 << s
+    mask = (1 << s) | (1 << d) if op in (TensixOp.SFPSWAP, TensixOp.SFPGT, TensixOp.SFPLE, TensixOp.SFPXOR) else (1 << s)
+    return mask | self.lreg_unchecked_reads
   @property
   def lreg_unchecked_reads(self) -> int:
     op, m, s, d, vb = self.op, self.mode, int(self.src), int(self.dest), self.imm & 15
@@ -337,15 +455,23 @@ class SfpuAlu(Tensix):
     if self.op is TensixOp.SFPSHFT2 and self.mode == 6 and int(self.dest) < 12: return "SFPSHFT2 SHFT_IMM issued directly (only valid in SFPLOADMACRO)"
     if self.op is TensixOp.SFPENCC and (self.mode & 4): return f"SFPENCC reserved mode={self.mode}"
     return None
+
 class SfpuCast(Tensix):
   src: LReg | int = bits[23:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
+  @property
+  def lreg_reads(self) -> int: return 1 << int(self.src)
+
 class SfpuStochRnd(Tensix):
   rounding: int = bits[23:21]; imm: int = bits[20:16]; b: LReg | int = bits[15:12]; src: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]
   mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
+  @property
+  def lreg_reads(self) -> int: return (1 << int(self.src)) | (1 << int(self.b))
+
+# ---- Fast opcode lookup tables ----
 
 O = TensixOp
 _MATH_UNIT_OPS = frozenset({
@@ -383,6 +509,9 @@ _STALL_BLOCK_TBL = tuple(
   (Stall.TDMA | Stall.THCON) if op in _THCON_UNIT_OPS else (Stall.TDMA | Stall.XMOV) if op is O.XMOV else
   Stall.TDMA if op in _ADC_OPS else Stall(0) for i, op in enumerate(_OP_BY_BYTE))
 _SUBUNIT_TBL = tuple(_SFPU_SUBUNIT.get(op) if op is not None else None for op in _OP_BY_BYTE)
+
+# ---- Instruction constructors ----
+
 NOP, TRNSPSRCB, SFPNOP = partial(NoArgs, O.NOP), partial(NoArgs, O.TRNSPSRCB), partial(NoArgs, O.SFPNOP)
 MOP, MOP_CFG, REPLAY = partial(Mop, O.MOP), partial(MopCfg, O.MOP_CFG), partial(Replay, O.REPLAY)
 STALLWAIT, SEMINIT, SEMWAIT = partial(StallWait, O.STALLWAIT), partial(SemInit, O.SEMINIT), partial(SemWaitInst, O.SEMWAIT)
@@ -425,30 +554,27 @@ TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).va
                                    if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
 
 def decode(w:int) -> Tensix | None:
-  # an unrotated Tensix word, or None if it isn't one we encode (unknown opcode or stray bits)
-  if (cls := TENSIX.get(w >> 24)) is None or w & ~sum(f.mask << f.lo for f in cls._fields) & 0xFFFFFFFF: return None
+  """Decode an unrotated 32-bit Tensix word, or return None for unknown opcode / stray bits."""
+  if (cls := TENSIX.get(w >> 24)) is None or w & ~cls._valid_mask & 0xFFFFFFFF: return None
   return int.__new__(cls, w)
 
-def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF  # as stored in a TRISC instruction stream
-
+def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF
 def outline(w:int) -> int: return (w >> 2 | w << 30) & 0xFFFFFFFF
 
 MOP_CFG_WORDS, MOP_MAX, REPLAY_LEN = 9, 1023, 32
 BAD_MOP_OPS = frozenset({O.MOP, O.MOP_CFG, O.REPLAY})
 _MOP_NOP = int(NOP())
 
-# ---- Pure-Python ISA templates (no UOps): SFPU hazards, MOP Template 1, REPLAY, SFPLOADMACRO ----
+# ---- Pure ISA helpers: SFPU hazards, MOP Template 1, REPLAY ----
 
 def needs_sfp_nop(prev:Tensix, curr:Tensix) -> bool:
   """True iff `curr` needs an SFPNOP after `prev` (2-cycle MAD scoreboard blind spot or post-SFPCONFIG hazard)."""
   if curr.op is O.SFPNOP: return False
   return prev.sfpu_post_nop or bool(prev.lreg_late_writes & curr.lreg_unchecked_reads)
 
-def insert_sfp_nops(insns:list[Tensix]|tuple[Tensix, ...], cyclic:bool=False) -> list[Tensix]:
-  """Insert required SFPNOPs into a straight-line (or cyclic loop/MOP) Tensix sequence."""
+def insert_sfp_nops(insns:list[Tensix] | tuple[Tensix, ...], cyclic:bool=False) -> list[Tensix]:
   out: list[Tensix] = []
-  first: Tensix|None = None
-  prev: Tensix|None = None
+  first = prev = None
   for w in insns:
     if w.is_sfpu:
       if first is None: first = w
@@ -461,7 +587,6 @@ def insert_sfp_nops(insns:list[Tensix]|tuple[Tensix, ...], cyclic:bool=False) ->
 
 def mop_cfg_t1(outer:int, inner:int, loop:int, ends:tuple[int, ...]=(), start:int|None=None,
                loop1:int|None=None, l0_last:int|None=None, l1_last:int|None=None) -> tuple[int, ...]:
-  """Build the 9-word MOP_CFG block for Blackhole MOP Template 1 (2D nested loop)."""
   if not (1 <= outer <= MOP_MAX and 1 <= inner <= MOP_MAX): raise ValueError(f"MOP counts ({outer}, {inner}) out of [1, {MOP_MAX}]")
   st = _MOP_NOP if start is None else int(start)
   l1 = _MOP_NOP if loop1 is None else int(loop1)
@@ -470,11 +595,9 @@ def mop_cfg_t1(outer:int, inner:int, loop:int, ends:tuple[int, ...]=(), start:in
   last_d = int(loop) if l1 == _MOP_NOP else l1
   return (outer, inner, st, e0, e1, int(loop), l1, last_d if l0_last is None else int(l0_last), last_d if l1_last is None else int(l1_last))
 
-def replay_record(insns:list[Tensix]|tuple[Tensix, ...], start:int=0, execute:bool=False) -> list[Tensix]:
-  """Emit REPLAY record header + body instructions into the per-thread 32-slot replay buffer."""
+def replay_record(insns:list[Tensix] | tuple[Tensix, ...], start:int=0, execute:bool=False) -> list[Tensix]:
   if not (1 <= len(insns) and start + len(insns) <= REPLAY_LEN):
     raise ValueError(f"REPLAY({start}, {len(insns)}) does not fit {REPLAY_LEN}-slot buffer")
   return [REPLAY(start=start, length=len(insns), execute=int(execute), record=1), *insns]
 
 def replay_exec(length:int, start:int=0) -> Tensix: return REPLAY(start=start, length=length, execute=0, record=0)
-

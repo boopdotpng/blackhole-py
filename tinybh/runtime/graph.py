@@ -1,55 +1,17 @@
-"""Standalone Blackhole command queue & replayable graph compiler.
-
-Zero dependency on tinybh.ir or tinygrad: builds 64-byte CP/DMA command buffers once, resolves cross-queue
-dependencies, routes multi-card copies over multi-link Ethernet, direct PCIe P2P, or autonomous zero-CPU
-shared pinned host rings (for heterogeneous P150 + P100A setups), and replays with O(patches) host overhead."""
+"""Replayable Blackhole command graphs: 64-byte CP/DMA streams, cross-queue deps, and multi-card routing."""
 from __future__ import annotations
-import collections, hashlib, struct
+import collections, struct
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import wraps
 from typing import Any, Sequence
-from tinybh.card import (ARG_BYTES, Card, Cluster, EXEC_INDIRECT, EthLink, INLINE_BYTES, LINK_ASYNC, MAX_COPY, Mem,
-                         PKT_COPY, PKT_EXEC, PKT_LINK, PKT_SIGNAL, PKT_SIZE, PKT_TIMESTAMP, PKT_WAIT, STAGE_CHUNK,
-                         STAGE_SLOTS, SharedRing, WALL_CLOCK_HZ)
-from tinybh.hw import pmc
-from tinybh.hw.program import DATA_BASE, L1_END, L1Overflow, PROG_EXCHANGE, PROG_HDR_BYTES, PROG_MAX_BYTES
 from tinybh.helpers import VIZ, round_up
-
-@dataclass(frozen=True)
-class Program:
-  """Compiled position-independent Blackhole kernel binary (64-byte header + RV32/Tensix image, <= 32 KiB)."""
-  image: bytes
-  name: str = ""
-  scratch: tuple[int, ...] = ()
-  reserved: tuple[int, ...] = ()  # graph temporaries, including live values on idle workers
-  entries: tuple[int, int, int, int, int] = field(init=False)
-  ctrl: int = field(init=False)
-  cores: int = field(init=False)
-  flags: int = field(init=False)
-  exchange: tuple[int, int] = field(init=False)  # (bytes_per_worker, rounds)
-  l1_end: int = field(init=False)
-  pid: int = field(init=False)
-
-  @property
-  def span(self): return round_up(len(self.image), 64)
-
-  def __post_init__(self):
-    if not PROG_HDR_BYTES <= len(self.image) <= PROG_MAX_BYTES:
-      raise L1Overflow(f"{self.name or 'program'}: invalid TT program size {len(self.image)} B (limit {PROG_MAX_BYTES} B)")
-    e0, e1, e2, e3, e4, ctrl, cores, flags, ex_sz, ex_r = struct.unpack_from("<10I", self.image, 0)
-    l1_end = max(self.scratch, default=DATA_BASE)
-    if not DATA_BASE <= l1_end <= L1_END:
-      raise L1Overflow(f"{self.name}: scratch {l1_end:#x} out of worker L1 range [{DATA_BASE:#x}..{L1_END:#x}]")
-    if self.scratch and cores and len(self.scratch) != cores:
-      raise ValueError("worker scratch length does not match active cores")
-    object.__setattr__(self, "entries", (e0, e1, e2, e3, e4))
-    object.__setattr__(self, "ctrl", ctrl)
-    object.__setattr__(self, "cores", cores)
-    object.__setattr__(self, "flags", flags)
-    object.__setattr__(self, "exchange", (ex_sz, ex_r) if (flags & PROG_EXCHANGE) else (0, 0))
-    object.__setattr__(self, "l1_end", l1_end)
-    object.__setattr__(self, "pid", int.from_bytes(hashlib.sha256(self.image).digest()[:8], "little"))
+from tinybh.runtime.abi import (ARG_BYTES, DATA_BASE, EXEC_INDIRECT, INLINE_BYTES, L1_END, L1Overflow, LINK_ASYNC,
+                                MAX_COPY, PKT_COPY, PKT_EXEC, PKT_LINK, PKT_SIGNAL, PKT_SIZE, PKT_TIMESTAMP, PKT_WAIT,
+                                PROG_EXCHANGE, Program, STAGE_CHUNK, STAGE_SLOTS, WALL_CLOCK_HZ)
+from tinybh.runtime.card import Card, Mem
+from tinybh.runtime.cluster import Cluster, EthLink, SharedRing
+from tinybh.runtime.grid import Grid, detect_grid
 
 @dataclass(frozen=True)
 class Param:
@@ -70,13 +32,13 @@ class GraphLaunch:
   kernel: Any
   args: tuple[Any, ...]
   config: tuple[tuple[str, Any], ...] = ()
-  prog: Program|None = None
+  prog: Program | None = None
   inputs: tuple[TensorVersion, ...] = ()
   outputs: tuple[TensorVersion, ...] = ()
 
 @dataclass(frozen=True)
 class _Op:
-  kind: str          # "exec" | "copy" | "link" | "ring_send" | "ring_recv"
+  kind: str          # "exec" | "launch" | "copy_local" | "copy_host" | "link" | "ring"
   card: Card
   queue: str         # "compute" | "copy"
   timed: bool
@@ -91,7 +53,7 @@ class _Deps:
   """Tracks overlapping byte spans per (card, space) to emit minimal cross-queue PKT_WAIT/PKT_SIGNAL."""
   def __init__(self, queues:Sequence[tuple[Card, str]]):
     self.queues = queues
-    self.ranges:dict[tuple[Card, str], list[tuple[int, int, bool, int]]] = collections.defaultdict(list)
+    self.ranges: dict[tuple[Card, str], list[tuple[int, int, bool, int]]] = collections.defaultdict(list)
 
   def access(self, card:Card, accesses:Sequence[tuple[str, int, int, bool]], tag:int) -> list[int]:
     waits = []
@@ -107,16 +69,34 @@ class _Deps:
       self.ranges[key].append((lo, hi, wr, tag))
     return list(dict.fromkeys(waits))
 
+def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[int, str, str, int]]]:
+  if isinstance(args, (bytes, bytearray, memoryview)): return bytes(args).ljust(max(8, round_up(len(args), 8)), b"\0"), []
+  buf, patches = bytearray(), []
+  for a in args:
+    if isinstance(a, Mem):
+      buf += bytes(round_up(len(buf), 8) - len(buf)) + struct.pack("<Q", a.addr)
+    elif isinstance(a, Param):
+      sz = struct.calcsize("<" + a.fmt)
+      off = round_up(len(buf), sz)
+      buf += bytes(off - len(buf) + sz)
+      patches.append((off, a.name, a.fmt, a.offset))
+    elif isinstance(a, float):
+      buf += bytes(round_up(len(buf), 4) - len(buf)) + struct.pack("<f", a)
+    elif isinstance(a, int):
+      buf += bytes(round_up(len(buf), 4) - len(buf)) + struct.pack("<i", a)
+    else: raise TypeError(f"unsupported kernarg {type(a).__name__}")
+  return bytes(buf).ljust(max(8, round_up(len(buf), 8)), b"\0"), patches
+
 class _Stream:
   """One 64-byte-packet command buffer for one (Card, queue) stream."""
   def __init__(self, card:Card):
     self.card, self.blob = card, bytearray()
-    self.patches:list[tuple[int, str, str, int]] = []  # (byte_off, param_name, fmt, addr_offset)
-    self.indirect:list[tuple[int, bytes, list[tuple[int, str, str, int]]]] = []
-    self.feeds:list[tuple[bool, memoryview, int, int]] = []
-    self.l1_ends = [0]*len(card.workers)
+    self.patches: list[tuple[int, str, str, int]] = []
+    self.indirect: list[tuple[int, bytes, list[tuple[int, str, str, int]]]] = []
+    self.feeds: list[tuple[bool, memoryview, int, int]] = []
+    self.l1_ends = [0] * len(card.workers)
     self.timeline = self.pkt("IIQQ", PKT_WAIT, 0, card.timeline.addr, 0) + 16
-    self.signal:int|None = None
+    self.signal: int | None = None
 
   def pkt(self, fmt:str, *words:int, size:int=PKT_SIZE) -> int:
     off = len(self.blob)
@@ -126,7 +106,7 @@ class _Stream:
   def add_exec(self, prog:Program, args:bytes|Sequence[Mem|int|Param], programs:dict[tuple[Card, int], Mem]):
     active = prog.cores or len(self.card.workers)
     if active > len(self.card.workers): raise ValueError(f"{prog.name} needs {active} cores, {self.card.name} has {len(self.card.workers)}")
-    ends = prog.scratch or (prog.l1_end,)*active
+    ends = prog.scratch or (prog.l1_end,) * active
     self.card.check_l1(ends, prog.name)
     for i in range(active): self.l1_ends[i] = max(self.l1_ends[i], ends[i])
     for i, end in enumerate(prog.reserved): self.l1_ends[i] = max(end, self.l1_ends[i])
@@ -160,7 +140,6 @@ class _Stream:
       self.feeds.append((cin, host_mv, off, nb))
 
   def add_link(self, send:bool, dram_addr:int, nbytes:int, eth_coords:Sequence[int]):
-    # Stripe evenly across all active Ethernet links using LINK_ASYNC on links 0..k-2 and sync on link k-1.
     k = len(eth_coords)
     if k == 1 or nbytes < 65536:
       for off in range(0, nbytes, MAX_COPY):
@@ -181,7 +160,6 @@ class _Stream:
         self.pkt("IIQII", PKT_LINK, flags, dram_addr + off, nb, ec)
 
   def add_ring(self, send:bool, dram_addr:int, nbytes:int, ring:SharedRing):
-    """Autonomous zero-CPU pipelined transfer through a SharedRing mapped into both cards."""
     chunk, slots = ring.slot_bytes, ring.slots
     n_chunks = (nbytes + chunk - 1) // chunk
     prod, cons = ring.prod_addr(self.card), ring.cons_addr(self.card)
@@ -231,26 +209,8 @@ class _Stream:
       elif fmt == "Q": v = int(v) + aoff
       struct.pack_into("<" + fmt, self.mv, at, v)
 
-def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[int, str, str, int]]]:
-  if isinstance(args, (bytes, bytearray, memoryview)): return bytes(args).ljust(max(8, round_up(len(args), 8)), b"\0"), []
-  buf, patches = bytearray(), []
-  for a in args:
-    if isinstance(a, Mem):
-      buf += bytes(round_up(len(buf), 8) - len(buf)) + struct.pack("<Q", a.addr)
-    elif isinstance(a, Param):
-      sz = struct.calcsize("<" + a.fmt)
-      off = round_up(len(buf), sz)
-      buf += bytes(off - len(buf) + sz)
-      patches.append((off, a.name, a.fmt, a.offset))
-    elif isinstance(a, float):
-      buf += bytes(round_up(len(buf), 4) - len(buf)) + struct.pack("<f", a)
-    elif isinstance(a, int):
-      buf += bytes(round_up(len(buf), 4) - len(buf)) + struct.pack("<i", a)
-    else: raise TypeError(f"unsupported kernarg {type(a).__name__}")
-  return bytes(buf).ljust(max(8, round_up(len(buf), 8)), b"\0"), patches
-
 class CompiledGraph:
-  """Replayable pinned command buffers across one or more cards."""
+  """Replayable pinned command buffers across one or more Blackhole cards."""
   def __init__(self, ops:list[_Op], cluster:Cluster|None, refs=()):
     self.ops, self.refs = ops, tuple(refs)
     self.cards = list(dict.fromkeys(op.card for op in ops))
@@ -258,24 +218,23 @@ class CompiledGraph:
     for op in ops:
       if op.kind == "exec" and (prog := op.payload[0]).flags & PROG_EXCHANGE:
         exchanges[op.card].append((prog.cores, *prog.exchange))
-    self.peers = {c:c.exchange_peer for c in exchanges}
-    for c,peer in self.peers.items():
+    self.peers = {c: c.exchange_peer for c in exchanges}
+    for c, peer in self.peers.items():
       if peer is None or self.peers.get(peer) is not c or exchanges.get(peer) != exchanges[c]:
         raise ValueError("LINK needs a matched pair of cards with identical worker counts, transfer sizes and rounds")
-    self.programs:dict[tuple[Card, int], Mem] = {}
-    self.rings:list[SharedRing] = []
+    self.programs: dict[tuple[Card, int], Mem] = {}
+    self.rings: list[SharedRing] = []
     keys = [(op.card, op.queue) for op in ops]
-    self.streams:dict[tuple[Card, str], _Stream] = {k: _Stream(k[0]) for k in dict.fromkeys(keys)}
-    self.last:dict[Card, int] = dict.fromkeys(self.cards, 0)
-    # Per-card sync slots (32 B: compute signal + copy signal) + optional 16 B timestamp pairs per timed/VIZ op
+    self.streams: dict[tuple[Card, str], _Stream] = {k: _Stream(k[0]) for k in dict.fromkeys(keys)}
+    self.last: dict[Card, int] = dict.fromkeys(self.cards, 0)
     self.viz_level = int(VIZ.value)
     timed_cnt = collections.Counter(op.card for op in ops if op.timed or self.viz_level >= 1)
     self.slots = {c: c.alloc_host(32 + 16 * timed_cnt[c]) for c in self.cards}
-    self.stamps:list[tuple[str, Card, int]] = []  # (name, card, qword_index_of_start)
-    self.viz_stamps:list[tuple[_Op, Card, int, Mem|None, int, tuple[str, ...]]] = []
+    self.stamps: list[tuple[str, Card, int]] = []
+    self.viz_stamps: list[tuple[_Op, Card, int, Mem|None, int, tuple[str, ...]]] = []
     slot_pos = dict.fromkeys(self.cards, 32)
     deps = _Deps(keys)
-    waits:list[dict[tuple[Card, str], int]] = []
+    waits: list[dict[tuple[Card, str], int]] = []
     for i, op in enumerate(ops):
       acc = [(*s, False) for s in op.reads] + [(*s, True) for s in op.writes]
       ws = deps.access(op.card, acc, i)
@@ -290,7 +249,7 @@ class CompiledGraph:
         assert peer is c
         q.pkt("IIQQ", PKT_WAIT, 0, sl.addr + (16 if other == "compute" else 0), t + 1)
       want_ts = op.timed or self.viz_level >= 1
-      pmc_buf: Mem|None = None
+      pmc_buf: Mem | None = None
       pmc_names: tuple[str, ...] = ()
       pmc_active = 0
       if want_ts:
@@ -298,6 +257,7 @@ class CompiledGraph:
         slot_pos[c] += 16
         if op.timed: self.stamps.append((op.name, c, off // 8))
         if self.viz_level >= 2 and op.kind == "exec":
+          from tinybh.tools import pmc
           if not (pmc_names := getattr(c, "_pmc_names", ())):
             pmc_names = pmc.configure(c)
             setattr(c, "_pmc_names", pmc_names)
@@ -328,7 +288,7 @@ class CompiledGraph:
     for q in self.streams.values(): q.finish()
 
   def run(self, patches:dict[str, Any]|None=None, *, wait:bool=False):
-    if any(c.exchange_peer is not peer for c,peer in self.peers.items()): raise ValueError("LINK peer changed since compilation")
+    if any(c.exchange_peer is not peer for c, peer in self.peers.items()): raise ValueError("LINK peer changed since compilation")
     for mem in self.refs:
       if mem._freed: raise ValueError("graph replay references freed device memory")
     for c in self.cards:
@@ -348,7 +308,8 @@ class CompiledGraph:
     if wait or self.viz_level >= 1:
       for c in self.cards: c.sync()
     if self.viz_level >= 1 and self.viz_stamps:
-      from tinybh.viz import record_event
+      from tinybh.tools import pmc
+      from tinybh.tools.viz import record_event
       for op, c, qidx, pbuf, n_act, pnames in self.viz_stamps:
         mv = self.slots[c].host.view(fmt="Q").mv
         us = (int(mv[qidx + 1]) - int(mv[qidx])) / WALL_CLOCK_HZ
@@ -371,11 +332,11 @@ class _Temp:
   tensor: Any
   first: int
   last: int
-  mem: Mem|None = None
+  mem: Mem | None = None
   addr: int = 0
 
 def _tensors(values):
-  from tinybh.tensor import Tensor
+  from tinybh.runtime.tensor import Tensor
   if isinstance(values, Tensor): yield values
   elif isinstance(values, (tuple, list, dict)):
     for v in (values.values() if isinstance(values, dict) else values): yield from _tensors(v)
@@ -403,16 +364,18 @@ def jit(f):
 
 class CommandGraph:
   """Direct builder for Blackhole compute & heterogeneous multi-device copy graphs (live or offline)."""
-  def __init__(self, cluster:Cluster|None=None, *, l1_limit:int=L1_END, compile_kernels:bool=True, temporary:bool=False):
+  def __init__(self, cluster:Cluster|None=None, *, l1_limit:int=L1_END, grid:Grid|None=None,
+               compile_kernels:bool=True, temporary:bool=False):
     self.cluster = cluster
     self.l1_limit = l1_limit
+    self.grid = grid or (cluster.cards[0].grid if cluster and cluster.cards else detect_grid())
     self.compile_kernels = compile_kernels
-    self.ops:list[_Op] = []
-    self._launches:list[GraphLaunch] = []
+    self.ops: list[_Op] = []
+    self._launches: list[GraphLaunch] = []
     self._planned = 0
-    self._versions:dict[int, TensorVersion] = {}
-    self._temps:dict[int, _Temp] = {}
-    self._refs:dict[int, Mem] = {}
+    self._versions: dict[int, TensorVersion] = {}
+    self._temps: dict[int, _Temp] = {}
+    self._refs: dict[int, Mem] = {}
     self._temporary = temporary
 
   @property
@@ -429,37 +392,34 @@ class CommandGraph:
     return outputs[0] if len(outputs) == 1 else outputs or None
 
   def empty_like(self, x, *, shape=None, dtype=None, layout=None, cores=None):
-    """An unbound graph-local value, assigned storage after its final use is known."""
-    from tinybh.tensor import Tensor
     from tinybh.dtype import AddrSpace
-    from tinybh.kernel.view import storage_bytes
+    from tinybh.runtime.tensor import Tensor, storage_bytes
     shape, dtype = shape or x.shape, dtype or x.dtype
-    mem = None if x.is_abstract else Mem(x.card, 0, storage_bytes(shape,dtype), "pending")
+    mem = None if x.is_abstract else Mem(x.card, 0, storage_bytes(shape, dtype), "pending")
     t = Tensor(mem, shape, dtype, AddrSpace.LOCAL if cores else AddrSpace.GLOBAL, layout=layout or x.layout, cores=cores)
     self._temps[id(t.storage)] = _Temp(t, len(self._launches), len(self._launches))
     return t
 
   def _output(self, owner, b):
-    from tinybh.tensor import Tensor
-    result = b.result or b
+    from tinybh.runtime.tensor import Tensor
+    result = getattr(b, "result", None) or b
     if owner is not None and (b.l1 or self._temporary):
       t = self.empty_like(owner, shape=b.public_shape, dtype=b.dtype, layout=result.layout, cores=b.core_mask)
     elif owner is None or owner.is_abstract: t = Tensor.abstract(b.public_shape, b.dtype, space=b.space, layout=result.layout, cores=b.core_mask)
     else: t = Tensor.empty(b.public_shape, b.dtype, owner.card, layout=result.layout)
-    t._certify(b.value_range,result.valid)
+    t._certify(getattr(b, "value_range", None), getattr(result, "valid", None))
     return t
 
   def launch(self, fn:Any, *args:Any, timed:bool=False, name:str="", **config:Any) -> GraphLaunch:
-    """Record a @kernel launch with its resolved Kernel IR; compiles & enqueues live if Tensors have Mem, else offline."""
-    from tinybh.tensor import Tensor
-    if any(not isinstance(x,(Tensor,Param)) and type(x) is not int for x in args):
+    """Record a @kernel launch; compiles & enqueues live if Tensors have Mem, else offline."""
+    from tinybh.runtime.tensor import Tensor
+    if any(not isinstance(x, (Tensor, Param)) and type(x) is not int for x in args):
       raise TypeError("launch expects tensors and integer parameters. Use kernel.compile() for specs")
     tensors = [x for x in args if isinstance(x, Tensor)]
     live = [x for x in tensors if not x.is_abstract]
-    if live and len(live) != len(tensors):
-      raise ValueError(f"{fn.fxn.__name__}: cannot mix live and abstract Tensors in one launch")
+    if live and len(live) != len(tensors): raise ValueError(f"{getattr(fn, 'name', fn)}: cannot mix live and abstract Tensors")
     if self._launches and self.is_offline == bool(live): raise ValueError("cannot mix offline and live graph launches")
-    if any(isinstance(x,Param) and (x.fmt != "i" or x.offset) for x in args):
+    if any(isinstance(x, Param) and (x.fmt != "i" or x.offset) for x in args):
       raise TypeError("kernel parameters require signed 32-bit integer slots")
     specs = tuple(x.arg_spec() if isinstance(x, Tensor) else (0 if isinstance(x, Param) else x) for x in args)
     card = live[0].card if live else None
@@ -471,29 +431,21 @@ class CommandGraph:
       ir, prog = fn.build(*specs, l1_limit=limit, **config)
     else: ir, prog = fn.trace(*specs, **config), None
     n_inputs = len(args)
-    if n_inputs != len(ir.params)-len(ir.outputs): raise TypeError(f"{ir.name}: missing kernel arguments")
-    for b in ir.params[n_inputs:]:
-      args += (self._output(tensors[0] if tensors else None, b),)
-    if live:
-      self.ops.append(_Op("launch", card, "compute", timed, name or ir.name, len(self._launches)))
-    # One graph value per storage, even if multiple argument views refer to it.
-    # The launch list keeps the backing objects alive for the whole trace.
-    from tinybh.kernel.ir import Copy, iter_stmts
-    if live:
-      for op in iter_stmts(ir.body):
-        if isinstance(op,Copy) and op.device is not None and (card.exchange_peer is None or card.exchange_peer.index != op.device):
-          raise ValueError(f"core.remote device {op.device} is not the configured Ethernet peer of {card.name}")
-    slots = {i:id(x.storage) for i,x in enumerate(args) if isinstance(x, Tensor)}
-    inputs = tuple(self._versions.setdefault(k, TensorVersion(len(self._versions), 0)) for i,k in slots.items() if i < n_inputs)
-    writes = dict.fromkeys(slots[v.buf.slot] for s in iter_stmts(ir.body) for v in s.write_views if v.buf.is_param)
-    for i,k in slots.items():
+    if n_inputs != len(ir.params) - len(ir.outputs): raise TypeError(f"{ir.name}: missing kernel arguments")
+    for b in ir.params[n_inputs:]: args += (self._output(tensors[0] if tensors else None, b),)
+    if live: self.ops.append(_Op("launch", card, "compute", timed, name or ir.name, len(self._launches)))
+    slots = {i: id(x.storage) for i, x in enumerate(args) if isinstance(x, Tensor)}
+    inputs = tuple(self._versions.setdefault(k, TensorVersion(len(self._versions), 0)) for i, k in slots.items() if i < n_inputs)
+    written_slots = getattr(ir, "written_param_slots", lambda: ())()
+    writes = dict.fromkeys(slots[s] for s in written_slots if s in slots)
+    for i, k in slots.items():
       if k in self._temps: self._temps[k].last = len(self._launches)
       if k not in writes: continue
       if live and i < n_inputs and k not in self._temps: args[i].mem.check(write=True)
       for j in range(i):
         if slots.get(j) != k: continue
         a, b = args[i].mem, args[j].mem
-        if a is None or (a.addr < b.addr+b.nbytes and b.addr < a.addr+a.nbytes):
+        if a is None or (a.addr < b.addr + b.nbytes and b.addr < a.addr + a.nbytes):
           raise ValueError("overlapping writable kernel arguments")
     for k in writes:
       value = self._versions.setdefault(k, TensorVersion(len(self._versions), 0))
@@ -527,7 +479,6 @@ class CommandGraph:
     def size(x): return x.nbytes if isinstance(x, Mem) else memoryview(x).nbytes
     count = nbytes if nbytes is not None else min(size(src), size(dst)) if isinstance(src, Mem) and isinstance(dst, Mem) else size(dst if isinstance(dst, Mem) else src)
     if not 0 < count <= min(size(src), size(dst)): raise ValueError("copy exceeds allocation")
-    # Host <-> Card DRAM
     if not isinstance(dst, Mem) or not isinstance(src, Mem):
       cin = isinstance(dst, Mem)
       mem, raw = (dst, src) if cin else (src, dst)
@@ -541,19 +492,17 @@ class CommandGraph:
                           (cin, mem.addr, mv, nb), () if cin else (_span(mem),), (_span(mem),) if cin else ()))
       return
     nb = min(dst.nbytes, src.nbytes) if nbytes is None else nbytes
-    # Same-card copy (DRAM<->DRAM or pinned-host<->DRAM)
     if dst.card is src.card:
       self.ops.append(_Op("copy_local", dst.card, "copy", timed, name or "copy_local",
                           (dst.addr, src.addr, nb), (_span(src),), (_span(dst),)))
       return
-    # Cross-card copy: multi-link Ethernet, direct PCIe P2P, or autonomous zero-CPU shared pinned host ring
     if self.cluster is None:
       ring = SharedRing((src.card, dst.card))
       mode, info = "pcie", ring
     else:
       mode, info = self.cluster.transport(src.card, dst.card, via=via)
     if mode == "eth":
-      links:list[EthLink] = info[:max_links] if max_links else info  # type: ignore[index]
+      links: list[EthLink] = info[:max_links] if max_links else info  # type: ignore[index]
       self.ops.append(_Op("link", src.card, "copy", timed, name or f"eth_send({len(links)}x)",
                           (True, src.addr, nb, [l.src_coord for l in links]), (_span(src),), ()))
       self.ops.append(_Op("link", dst.card, "copy", timed, name or f"eth_recv({len(links)}x)",
@@ -563,26 +512,22 @@ class CommandGraph:
       self.ops.append(_Op("copy_local", src.card, "copy", timed, name or "p2p_copy",
                           (peer_dst, src.addr, nb), (_span(src),), ()))
     else:
-      ring:SharedRing = info  # type: ignore[assignment]
+      ring: SharedRing = info  # type: ignore[assignment]
       self.ops.append(_Op("ring", src.card, "copy", timed, name or "pcie_ring_send",
                           (True, src.addr, nb, ring), (_span(src),), ()))
       self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv",
                           (False, dst.addr, nb, ring), (), (_span(dst),)))
 
   def _plan(self, outputs=()):
-    """Color inclusive launch intervals. L1 interference also requires a common worker."""
-    from tinybh.kernel.emit import compile_tile_kernel
-    from tinybh.kernel.trace import grid
-    from tinybh.tensor import Tensor
+    """Color inclusive launch intervals for graph-local DRAM & L1 temporaries."""
+    from tinybh.runtime.tensor import Tensor
     pinned = {id(x.storage) for x in _tensors(outputs)}
     pool, local = collections.defaultdict(list), []
-    # Bind escaping results first. Their persistent L1 reservations reduce
-    # the scratch budget of every launch, even those preceding their producer.
-    for key,t in self._temps.items():
+    for key, t in self._temps.items():
       x = t.tensor
       if key in pinned and not x.is_abstract:
         t.mem = Tensor.l1(x.shape, x.dtype, x.card, cores=x.core_mask).mem if x.core_mask else x.card.alloc_dram(x.nbytes)
-    for key,t in self._temps.items():
+    for key, t in self._temps.items():
       x = t.tensor
       card = None if x.is_abstract else x.card
       if key in pinned and card: continue
@@ -594,51 +539,51 @@ class CommandGraph:
         t.mem = prior.mem if prior else card.alloc_dram(x.nbytes)
         available.append(t)
         continue
-      limits = card.l1_limits if card else (L1_END,)*grid().workers
-      size = round_up(x.nbytes,64)
-      top = min(self.l1_limit, min(v for i,v in enumerate(limits) if x.core_mask >> i & 1))
+      limits = card.l1_limits if card else (L1_END,) * self.grid.workers
+      size = round_up(x.nbytes, 64)
+      top = min(self.l1_limit, min(v for i, v in enumerate(limits) if (x.core_mask >> i) & 1))
       for u in local:
         if not (x.core_mask & u.tensor.core_mask) or (card and card is not u.tensor.card): continue
         if u.last < t.first and key not in pinned and id(u.tensor.storage) not in pinned: continue
-        if top > u.addr and top-size < u.addr+round_up(u.tensor.nbytes,64): top = u.addr
+        if top > u.addr and top - size < u.addr + round_up(u.tensor.nbytes, 64): top = u.addr
       t.addr = top - size
       if t.addr < DATA_BASE: raise L1Overflow("graph L1 temporaries do not fit")
       if card: t.mem = Mem(card, t.addr, x.nbytes, "l1")
       local.append(t)
-      local.sort(key=lambda u:-u.addr)
+      local.sort(key=lambda u: -u.addr)
     if any(t.tensor.core_mask for t in self._temps.values()):
-      for i,rec in enumerate(self._launches):
+      for i, rec in enumerate(self._launches):
         if (prog := rec.prog) is None: continue
         x = next(_tensors(rec.args), None)
         card = x.card if x and not x.is_abstract else None
-        limits = [min(v,self.l1_limit) for v in (card.l1_limits if card else (L1_END,)*grid().workers)]
-        ends = [0]*len(limits)
+        limits = [min(v, self.l1_limit) for v in (card.l1_limits if card else (L1_END,) * self.grid.workers)]
+        ends = [0] * len(limits)
         for t in local:
           if card and card is not t.tensor.card: continue
           if not t.first <= i <= t.last and id(t.tensor.storage) not in pinned: continue
           for c in range(len(limits)):
-            if t.tensor.core_mask >> c & 1:
+            if (t.tensor.core_mask >> c) & 1:
               limits[c] = min(limits[c], t.addr)
-              ends[c] = max(ends[c], t.addr+round_up(t.tensor.nbytes,64))
+              ends[c] = max(ends[c], t.addr + round_up(t.tensor.nbytes, 64))
         if prog.scratch and any(e > l for e, l in zip(prog.scratch, limits)):
-          prog = compile_tile_kernel(rec.kernel, l1_limit=tuple(limits))
+          if hasattr(rec.kernel, "recompile"): prog = rec.kernel.recompile(l1_limit=tuple(limits))
         prog = replace(prog, reserved=tuple(ends))
         self._launches[i] = replace(rec, prog=prog)
     self._planned = len(self._launches)
     if VIZ:
-      from tinybh.viz import record_graph
+      from tinybh.tools.viz import record_graph
       record_graph(self)
 
   def compile(self, *, outputs=()) -> CompiledGraph:
     if self.is_offline: raise RuntimeError("cannot compile an offline CommandGraph for silicon; inspect graph.launches")
-    from tinybh.tensor import Tensor
+    from tinybh.runtime.tensor import Tensor
     if self._temps: self._plan(outputs)
     def resolve(x):
       if not isinstance(x, Tensor): return x
       if x.mem.space != "pending": return x.mem
       mem = self._temps[id(x.storage)].mem
       return mem if mem.nbytes == x.nbytes else mem.view(x.mem.addr, x.nbytes)
-    built = CommandGraph(self.cluster)
+    built = CommandGraph(self.cluster, grid=self.grid)
     for op in self.ops:
       if op.kind == "launch":
         rec = self._launches[op.payload]
@@ -648,141 +593,5 @@ class CommandGraph:
       if x.mem is not None and x.mem.space == "pending":
         x.mem = resolve(x)
         x.storage = x.mem.root
-        x._certify(x.value_range,x.valid)
-    compiled = CompiledGraph(built.ops, self.cluster, (*self._refs.values(), *built._refs.values()))
-    return compiled
-
-class DMACopier:
-  """Zero-recompilation reusable DMA queue channel for fast pinned-host <-> DRAM transfers."""
-  def __init__(self, card:Card, *, bounce_bytes:int=64 << 20, max_pkts:int=1024):
-    self.card = card
-    self.max_pkts = max(16, max_pkts)
-    self.cmd = card.alloc_host(self.max_pkts * PKT_SIZE)
-    self.bounce = card.alloc_host(round_up(max(4096, bounce_bytes), 4096))
-    self._last = 0
-
-  def close(self):
-    self.cmd.free()
-    self.bounce.free()
-
-  def submit_copies(self, transfers:Sequence[tuple[int, int, int]], *, wait:bool=True):
-    """Submit a batch of (dst_addr, src_addr, nbytes) PKT_COPY commands on card.copy_q."""
-    ops:list[tuple[int, int, int]] = []
-    for dst, src, nbytes in transfers:
-      for off in range(0, nbytes, MAX_COPY):
-        ops.append((dst + off, src + off, min(MAX_COPY, nbytes - off)))
-    if not ops: return
-    cap = self.max_pkts - 2
-    mv = self.cmd.host.mv
-    for start in range(0, len(ops), cap):
-      batch = ops[start:start + cap]
-      last_batch = (start + cap >= len(ops))
-      self.card.wait_signal(self.card.tl, self._last, 0)
-      seq = int(self.card.tl[1])
-      n_pkts = len(batch) + 2
-      mv[:n_pkts * PKT_SIZE] = bytes(n_pkts * PKT_SIZE)
-      struct.pack_into("<IIQQ", mv, 0, PKT_WAIT, 0, self.card.timeline.addr, seq)
-      for idx, (dst, src, nb) in enumerate(batch, 1):
-        struct.pack_into("<IIQQI", mv, idx * PKT_SIZE, PKT_COPY, 0, dst, src, nb)
-      struct.pack_into("<IIQQ", mv, (len(batch) + 1) * PKT_SIZE, PKT_SIGNAL, 0, self.card.timeline.addr, seq + 1)
-      self.card.copy_q.submit(self.cmd.addr, n_pkts * PKT_SIZE)
-      self._last = self.card.tl[1] = seq + 1
-      if wait or not last_batch: self.card.sync()
-
-  def _pack_waves(self, slices:Sequence[tuple[Mem, int, int]]):
-    """Split (dram_mem, dram_off, nbytes) into 64B-aligned bounce-buffer waves."""
-    cap = self.bounce.nbytes
-    wave:list[tuple[int, int, int, int]] = []  # (dram_addr, bounce_off, host_off, nbytes)
-    boff = hoff = 0
-    for mem, doff, nbytes in slices:
-      mem.check()
-      if doff < 0 or nbytes < 0 or doff + nbytes > mem.nbytes:
-        raise ValueError(f"DMA slice [{doff}:{doff+nbytes}] out of {mem.nbytes}")
-      rem, cur = nbytes, doff
-      while rem > 0:
-        if boff >= cap:
-          yield wave
-          wave, boff = [], 0
-        take = min(rem, cap - boff)
-        wave.append((mem.addr + cur, boff, hoff, take))
-        boff = round_up(boff + take, 64)
-        hoff += take
-        cur += take
-        rem -= take
-    if wave: yield wave
-
-  def h2d(self, dst:Mem, src:bytes|bytearray|memoryview, *, offset:int=0, wait:bool=True):
-    mv = memoryview(src).cast("B")
-    self.scatter_h2d([(dst, offset, mv.nbytes)], mv, wait=wait)
-
-  def d2h(self, src:Mem, dst:bytearray|memoryview, *, offset:int=0, nbytes:int|None=None):
-    mv = memoryview(dst).cast("B")
-    nb = mv.nbytes if nbytes is None else nbytes
-    self.gather_d2h([(src, offset, nb)], mv[:nb])
-
-  def scatter_h2d(self, slices:Sequence[tuple[Mem, int, int]], src:bytes|bytearray|memoryview, *, wait:bool=True):
-    """Copy packed host bytes into multiple DRAM slices using batched zero-CPU PKT_COPY waves."""
-    src_mv = memoryview(src).cast("B")
-    bmv = self.bounce.host.mv
-    waves = list(self._pack_waves(slices))
-    for i, wave in enumerate(waves):
-      self.card.wait_signal(self.card.tl, self._last, 0)
-      xfers = []
-      for daddr, boff, hoff, nb in wave:
-        bmv[boff:boff + nb] = src_mv[hoff:hoff + nb]
-        xfers.append((daddr, self.bounce.addr + boff, nb))
-      self.submit_copies(xfers, wait=wait or (i + 1 < len(waves)))
-
-  def gather_d2h(self, slices:Sequence[tuple[Mem, int, int]], dst:bytearray|memoryview):
-    """Copy multiple DRAM slices into a packed host buffer using batched zero-CPU PKT_COPY waves."""
-    dst_mv = memoryview(dst).cast("B")
-    bmv = self.bounce.host.mv
-    for wave in self._pack_waves(slices):
-      xfers = [(self.bounce.addr + boff, daddr, nb) for daddr, boff, _, nb in wave]
-      self.submit_copies(xfers, wait=True)
-      for _, boff, hoff, nb in wave:
-        dst_mv[hoff:hoff + nb] = bmv[boff:boff + nb]
-
-  @staticmethod
-  def gather_d2h_multi(copiers:Sequence[DMACopier], per_card_slices:Sequence[Sequence[tuple[Mem, int, int]]],
-                       per_card_dst:Sequence[bytearray|memoryview]):
-    """Run batched D2H gathers across multiple cards in parallel (e.g. TP=2)."""
-    wave_iters = [list(c._pack_waves(sl)) for c, sl in zip(copiers, per_card_slices)]
-    max_w = max((len(w) for w in wave_iters), default=0)
-    dst_mvs = [memoryview(d).cast("B") for d in per_card_dst]
-    for wi in range(max_w):
-      active = []
-      for idx, (c, waves) in enumerate(zip(copiers, wave_iters)):
-        if wi >= len(waves): continue
-        wave = waves[wi]
-        xfers = [(c.bounce.addr + boff, daddr, nb) for daddr, boff, _, nb in wave]
-        c.submit_copies(xfers, wait=False)
-        active.append((idx, c, wave))
-      for idx, c, wave in active:
-        c.card.sync()
-        bmv, dmv = c.bounce.host.mv, dst_mvs[idx]
-        for _, boff, hoff, nb in wave: dmv[hoff:hoff + nb] = bmv[boff:boff + nb]
-
-  @staticmethod
-  def scatter_h2d_multi(copiers:Sequence[DMACopier], per_card_slices:Sequence[Sequence[tuple[Mem, int, int]]],
-                        per_card_src:Sequence[bytes|bytearray|memoryview], *, wait:bool=True):
-    """Run batched H2D scatters across multiple cards in parallel (e.g. TP=2)."""
-    wave_iters = [list(c._pack_waves(sl)) for c, sl in zip(copiers, per_card_slices)]
-    max_w = max((len(w) for w in wave_iters), default=0)
-    src_mvs = [memoryview(s).cast("B") for s in per_card_src]
-    for wi in range(max_w):
-      last_w = (wi + 1 == max_w)
-      active = []
-      for idx, (c, waves) in enumerate(zip(copiers, wave_iters)):
-        if wi >= len(waves): continue
-        wave = waves[wi]
-        c.card.wait_signal(c.card.tl, c._last, 0)
-        bmv, smv = c.bounce.host.mv, src_mvs[idx]
-        xfers = []
-        for daddr, boff, hoff, nb in wave:
-          bmv[boff:boff + nb] = smv[hoff:hoff + nb]
-          xfers.append((daddr, c.bounce.addr + boff, nb))
-        c.submit_copies(xfers, wait=False)
-        active.append(c)
-      if wait or not last_w:
-        for c in active: c.card.sync()
+        x._certify(x.value_range, x.valid)
+    return CompiledGraph(built.ops, self.cluster, (*self._refs.values(), *built._refs.values()))

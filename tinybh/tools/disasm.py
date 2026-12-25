@@ -4,58 +4,24 @@ import struct
 from dataclasses import dataclass, field, fields, is_dataclass
 from enum import Enum
 from types import SimpleNamespace
-from tinybh.hw import cfg, tensix
-from tinybh.hw.program import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
-from tinybh.kernel import asm as _asm
+from tinybh.autogen import cfg, rv32, tensix
+from tinybh.autogen.rv32 import rv_decode
+from tinybh.runtime import abi
+from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, LINK_BASE, PROG_HDR_BYTES
 
-ABI = _asm.REG_NAMES
+ABI = rv32.REG_NAMES
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 _GP_VAL = KERNEL_CTRL + 0x800
 _DATA_FORMATS = {int(e): e.name for e in cfg.DataFormat}
-FW_CALLS = {cfg.FW_WAIT + 4 * i: "FW_" + name for i, name in enumerate(
+FW_CALLS = {abi.FW_WAIT + 4 * i: "FW_" + name for i, name in enumerate(
   ("WAIT", "INC", "ATOMIC", "BCAST", "SEND", "STREAM", "EXCHANGE"))}
-_LOADS = set(_asm._LD_TBL)
-_R = {v: k for k, v in _asm._R_TBL.items()}
-_SHIFT = {v: k for k, v in _asm._SH_TBL.items()}
-_IMM = {(opcode, v): k for opcode, table in ((0x03, _asm._LD_TBL), (0x13, _asm._I_TBL), (0x23, _asm._ST_TBL), (0x63, _asm._BR_TBL))
-        for k, v in table.items()}
+_LOADS = set(rv32.LD_TBL)
 
-def rv_decode(w:int) -> tuple[str, SimpleNamespace]|None:
-  op, rd, f, a, b, hi = w & 127, w >> 7 & 31, w >> 12 & 7, w >> 15 & 31, w >> 20 & 31, w >> 25
-  def signed(v:int, sign:int): return v - ((v & sign) << 1)
-  i = SimpleNamespace(rd=rd, rs1=a, rs2=b, imm=signed(w >> 20, 2048), shamt=b)
-  if op == 0x33: name = _R.get((f, hi))
-  elif op == 0x13 and f in (1, 5): name = _SHIFT.get((f, hi))
-  elif op in (0x17, 0x37): name, i.imm = ("lui" if op == 0x37 else "auipc"), w >> 12
-  elif op == 0x6f:
-    name, i.imm = "jal", signed((w & 0xff000) | (w >> 20 & 1) << 11 | (w >> 21 & 1023) << 1 | (w >> 31) << 20, 1 << 20)
-  elif op == 0x67 and f == 0: name = "jalr"
-  elif op == 0xf: name = "fence"
-  else:
-    name = _IMM.get((op, f))
-    if op == 0x23: i.rd, i.imm = 0, signed(hi << 5 | rd, 2048)
-    if op == 0x63: i.rd, i.imm = 0, signed((hi & 64) << 6 | (rd & 1) << 11 | (hi & 63) << 5 | (rd & 30), 4096)
-  return (name, i) if name else None
-
-_L1_NAMES = {cfg.CORE_X: "CORE_X", cfg.CORE_Y: "CORE_Y", cfg.CORE_ID: "CORE_ID", cfg.CORE_NOC: "CORE_NOC", cfg.GRID_X: "GRID_X",
-             cfg.GRID_Y: "GRID_Y", cfg.NUM_WORKERS: "NUM_WORKERS", 0x2C: "CP_NOC", 0x30: "NCRISC_GO", 0x34: "WORK_READY",
-             0x38: "STEP_EPOCH", 0x3C: "TRISC_BOOT"}
-_NOC_REGS, _NOC_REG_NAMES = 0xFFB20000, {0x40: "CMD_CTRL", 0x64: "CMD_BUF_AVAIL"}
-
-def _cfg_index() -> dict[tuple[cfg.Space, int], list[cfg.Field]]:
-  out: dict[tuple[cfg.Space, int], set[cfg.Field]] = {}
-  seen: set[int] = set()
-  def walk(x):
-    if id(x) in seen: return
-    seen.add(id(x))
-    if isinstance(x, cfg.Field): out.setdefault((x.space, x.word), set()).add(x)
-    elif isinstance(x, (tuple, list)):
-      for y in x: walk(y)
-    elif is_dataclass(x) and not isinstance(x, type):
-      for f in fields(x): walk(getattr(x, f.name))
-  for v in list(vars(cfg).values()): walk(v)
-  return {k: sorted(v, key=lambda f: f.shift) for k, v in out.items()}
-CFG_FIELDS = _cfg_index()
+_L1_NAMES = {abi.CORE_X: "CORE_X", abi.CORE_Y: "CORE_Y", abi.CORE_ID: "CORE_ID", abi.CORE_NOC: "CORE_NOC",
+             abi.GRID_X: "GRID_X", abi.GRID_Y: "GRID_Y", abi.NUM_WORKERS: "NUM_WORKERS", abi.CP_NOC: "CP_NOC",
+             abi.NCRISC_GO: "NCRISC_GO", abi.WORK_READY: "WORK_READY", abi.STEP_EPOCH: "STEP_EPOCH", abi.TRISC_BOOT: "TRISC_BOOT"}
+_NOC_REGS, _NOC_REG_NAMES = cfg.NOC0_REGS, {0x40: "CMD_CTRL", 0x64: "CMD_BUF_AVAIL"}
+CFG_FIELDS = cfg.CFG_FIELDS
 
 def _imm(v:int) -> str: return str(v) if -10 < v < 10 else hex(v)
 def _fmt_cfg_val(name:str, v:int) -> str: return _DATA_FORMATS[v] if "fmt" in name and v in _DATA_FORMATS else _imm(v)
@@ -265,11 +231,11 @@ def _branch_note(name:str, i, regs:_Regs) -> str|None:
 
 def fmt_rv(name:str, i, pc:int, regs:_Regs, role:str, replay:_Replay) -> tuple[str, str|None]:
   r = ABI.__getitem__
-  if name in _R.values():
+  if name in rv32.R_TBL:
     note = f"= {s1} - {s2}" if (name == "sub" and (s1 := regs.sym.get(i.rs1)) in ("CORE_X", "CORE_Y", "CORE_ID")
                                 and (s2 := regs.sym.get(i.rs2)) in ("CORE_X", "CORE_Y", "CORE_ID")) else None
     return f"{name} {r(i.rd)}, {r(i.rs1)}, {r(i.rs2)}", note
-  if name in _SHIFT.values(): return f"{name} {r(i.rd)}, {r(i.rs1)}, {i.shamt}", None
+  if name in rv32.SH_TBL: return f"{name} {r(i.rd)}, {r(i.rs1)}, {i.shamt}", None
   if name in ("sb", "sh", "sw"): return f"{name} {r(i.rs2)}, {i.imm}({r(i.rs1)})", _mem_note(i, regs, role, True, replay)
   if name in _CMP: return f"{name} {r(i.rs1)}, {r(i.rs2)}, {_target(pc + i.imm)}", _branch_note(name, i, regs)
   if name in ("lui", "auipc"): return f"{name} {r(i.rd)}, {i.imm:#x}", _named((i.imm << 12) + (pc + LINK_BASE if name == "auipc" else 0))
@@ -301,12 +267,12 @@ def _noc_note(img:bytes, role:str, call:int, regs:_Regs) -> str|None:
   def sym(n): return regs.sym.get(_A0 + n)
   def value(n): return str(v) if (v := arg(n)) is not None else f"a{n}"
   def ctrl(n): return (addr_name(v) or f"{v:#x}") if (v := arg(n)) else sym(n)
-  if call == cfg.FW_WAIT:
+  if call == abi.FW_WAIT:
     if arg(0) == 0: return "drain NoC"
     return f"wait {c} >= {value(1)}" if (c := ctrl(0)) is not None else None
-  if call == cfg.FW_INC:
+  if call == abi.FW_INC:
     return f"atomic inc {c}" if (c := ctrl(0)) else "atomic inc"
-  if call == cfg.FW_BCAST:
+  if call == abi.FW_BCAST:
     c = ctrl(3)
     if arg(1) == 0: return f"barrier release ({c}={value(4)})" if c else "barrier release"
     if arg(1) is not None:
@@ -314,9 +280,9 @@ def _noc_note(img:bytes, role:str, call:int, regs:_Regs) -> str|None:
       return f"multicast {value(1)} B from L1" + (f" ({', '.join(parts)})" if parts else "")
   if role not in ("BRISC", "NCRISC"): return None
   direction = "DRAM -> L1" if role == "BRISC" else "L1 -> DRAM or NoC1 multicast read"
-  if call == cfg.FW_STREAM: return f"NoC stream {direction}, {value(1)} stream(s) @ {ctrl(0) or 'a0'}"
-  if call == cfg.FW_SEND: return f"NoC send {value(3)} B to tile {value(0)}"
-  if call == cfg.FW_EXCHANGE: return f"ERISC exchange {value(2)} B ({value(3)} workers)"
+  if call == abi.FW_STREAM: return f"NoC stream {direction}, {value(1)} stream(s) @ {ctrl(0) or 'a0'}"
+  if call == abi.FW_SEND: return f"NoC send {value(3)} B to tile {value(0)}"
+  if call == abi.FW_EXCHANGE: return f"ERISC exchange {value(2)} B ({value(3)} workers)"
 
 @dataclass
 class _Macros:
@@ -364,7 +330,7 @@ def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
     name, i = d
     if name in _CMP or name == "jal": preds.setdefault(pc + i.imm, []).append(pc)
     writes[pc] = {1, 5, *range(10, 18)} if name == "jalr" else {i.rd}
-    if w == _asm.jalr(0, _RA): break
+    if w == rv32.jalr(0, _RA): break
   loops = [(t, p) for t, ps in preds.items() for p in ps if t <= p]
   lines = [f"# {role}    entry +0x{entry:04x}", "#    pc    encoding  instruction"]
   mop: dict[int, int] = {}

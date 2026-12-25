@@ -3,8 +3,9 @@
 import argparse, csv, glob, os, re, select, shutil, signal, sys, termios, time, tty
 from collections import deque
 from contextlib import closing
-from tinybh.card import (ARC, ARC_BOOT_STATUS, ETH_X, RESET_ASIC, RESET_ASIC_DMC, RESET_PCIE_LINK, RESET_POST,
-                         TAG_ENABLED_ETH, TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, Card)
+from tinybh.runtime.abi import ETH_X
+from tinybh.runtime.card import (ARC, ARC_BOOT_STATUS, RESET_ASIC, RESET_ASIC_DMC, RESET_PCIE_LINK, RESET_POST,
+                                 TAG_ENABLED_ETH, TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, Card)
 
 SYS = "/sys/class/tenstorrent"
 

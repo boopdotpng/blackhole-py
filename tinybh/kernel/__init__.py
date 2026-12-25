@@ -1,28 +1,11 @@
-"""Blackhole kernel compiler: Choreography IR, 5-Stream + Channel IR, SFPU, RV32IM assembler, and @kernel DSL."""
-from tinybh.kernel.sym import (Bin, Const, Index, Sym, Var, Where, core_mask_upper, eval_core_mask, fmt_core_mask, is_core_only,
-                               sided, sym)
-from tinybh.kernel.view import Buf, Layout, ROW_MAJOR, Row, RowMajor, L1, Mut, Spec, TILED, Tile, View
-from tinybh.kernel.ir import (BOTH, BRISC, Atomic, Barrier, Copy, Elw, Fill, Gather, Group, Kernel, LBinary, LCast, LConst, LINK, LParam, LRef,
-                              LSf, LUnary, LWhere, LaneExpr, MATH, Mov, Mvmul, NCRISC, NONE, Node, PACK, Pack,
-                              RISC_NAMES, Release, SRCA, SRCB, Scope, SemanticStmt, Send, SfpMacro, SfpSeq, Sfpu, Stmt,
-                              UNPACK, Unpack, ZeroDst, bind_lane, dtype_fmt_name, exp, exp2, exp2_fast, exp_fast, gelu,
-                              gelu_fast, iter_stmts, lane_refs, log, log2, maximum, minimum, recip_fast, render_kernel,
-                              rsqrt, rsqrt_fast, sigmoid, sigmoid_fast, silu, silu_fast, sqrt,
-                              tanh, tanh_fast, where)
+"""Blackhole v4 kernel compiler (clean slate; RV32IM assembler and symbolic math retained)."""
 from tinybh.kernel.asm import (A0, A1, A2, A3, A4, A5, A6, A7, GP, GPR, PReg, RA, RInst, RV32Builder, S0, S1, SP, T0, T1,
                                T2, TP, VReg, ZERO, assemble_rv32, render_asm)
-from tinybh.kernel.place import CompileError, DstState, PlacedBuf, check_dst, collect_bufs, place_dst, place_l1
-from tinybh.kernel.sync import (BankTransport, Channel, Counter, CounterTransport, SemTransport, Semaphore, Signal,
-                                Transport, allocate_channels, assign_semaphores, handoffs, stmt_riscs, verify_order, verify_sync)
-from tinybh.kernel.streams import (Dep, Provenance, RiscStream, SendPlan, Step, StreamProgram, Wait, lower_kernel,
-                                   render_streams, trace_provenance, verify_streams)
-from tinybh.kernel.tensix import (TxConfig, TxConfigDyn, TxDrain, TxItem, TxLoop, TxMopLoad, TxRecord, TxSettle,
-                                  TxStoreCtr, TxWaitCtr, TxWhen, TxWord, lower_trisc, tx, tx_config, tx_config_dyn, tx_dyn)
-from tinybh.kernel.lregs import (Compiled, SFPUError, SFPU_MACRO_OPS, compile_sfpu, expand_lane,
-                                 fold_cols, fold_rows, interleave2, lane, loadi, lreg, lregs_of, lregs_written,
-                                 lut6_regs, sfpu_macro_for, tile_idx)
-from tinybh.kernel.emit import ProgramEmitter, assemble_tile_kernel, compile_tile_kernel, emit_program
-from tinybh.kernel.trace import KernelDef, blocks, grid, kernel, loop, on, zip_tiles
-from tinybh.kernel.topology import all_cores, coord, core, grid_2d, partition, rect, shard
-from tinybh.kernel.dsl import (Broadcast, Dst, TileView, Value, arecip, at, cols, dram, dst, exexp, exman, fpu, l1, lut6,
-                               noc, pack, ror8, rows, scalar, setexp, sfpu, transpose4, unpack)
+from tinybh.kernel.sym import (Bin, Const, Index, Sym, Var, Where, core_mask_upper, eval_core_mask, fmt_core_mask,
+                               is_core_only, sided, sym)
+
+__all__ = [
+  "A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "Bin", "Const", "GP", "GPR", "Index", "PReg", "RA", "RInst",
+  "RV32Builder", "S0", "S1", "SP", "Sym", "T0", "T1", "T2", "TP", "VReg", "Var", "Where", "ZERO", "assemble_rv32",
+  "core_mask_upper", "eval_core_mask", "fmt_core_mask", "is_core_only", "render_asm", "sided", "sym",
+]

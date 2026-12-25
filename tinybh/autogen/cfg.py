@@ -1,14 +1,12 @@
-# Tensix config register fields, MMIO addresses, dtype table, ADDR_MOD presets, and ConfigState diff tracker.
-# Per-field notes: boop-docs isa/index.html. Pure ISA module (zero UOp imports).
+"""Blackhole Tensix MMIO addresses, ThreadConfig/Config register fields, dtype table, and ADDR_MOD presets."""
 from __future__ import annotations
-
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, IntEnum
 from typing import NamedTuple
-from tinybh.hw import tensix as tt
+from tinybh.autogen import tensix as tt
 
-# ---- MMIO & L1 hardware addresses (fw hw.h) ----
+# ---- Tensix core MMIO addresses (hardware fixed, independent of firmware) ----
 
 INSTRN_BUF = 0xFFE40000       # TRISC: store pushes one Tensix instruction
 PC_BUF = 0xFFE80000           # TRISC: blocking pop of the BRISC -> TRISC FIFO
@@ -16,24 +14,9 @@ PC_BUF_MOP_SYNC = 0xFFE80008  # TRISC: load returns once this thread's MOP expan
 PC_BUF_SEM = 0xFFE80020       # TRISC: SemaphoreAccess[0..7] MMIO (no back-to-back unconsumed loads)
 MOP_CFG = 0xFFB80000          # TRISC: nine write-only MOP template words
 TENSIX_CFG = 0xFFEF0000       # Shared Config bank, 4 bytes per word (BRISC/TRISC MMIO)
-CORE_X = 0x74                 # logical worker column (0x10 belongs to ARC's throttle counter)
-CORE_Y = 0x14                 # logical worker row (0..9), written by BRISC at boot
-CORE_ID = 0x18                # dense worker index 0..cores-1, written by BRISC at boot
-LINK_NOC = 0x60               # TILE_ADDR high word of this worker's ERISC1
-DRAM_BANKS_ADDR = 0x64        # host writes enabled GDDR banks (7 on p100a, 8 on p150)
-LINK_RANK = 0x68              # worker's dense slot on its ERISC1 (cid // links)
-LINK_LANE = 0x6C              # worker's ERISC1 lane (cid % links)
-LINK_LINKS = 0x70             # number of striped ERISC1 links for exchange (0 or 1 = single link)
-LINK_WORK = 0x2C100           # Ethernet L1 request array (fw link.h)
-CORE_NOC = 0x1C               # translated NoC0 coord (y << 6 | x)
-GRID_X = 0x20                 # logical worker columns
-GRID_Y = 0x24                 # logical worker rows (10)
-NUM_WORKERS = 0x28            # active participants (cores 0..N-1)
-
-# Resident NoC library jump table in worker L1 (fw/src/abi.hpp FW_*, worker.cpp)
-FW_WAIT, FW_INC, FW_ATOMIC, FW_BCAST = 0x204, 0x208, 0x20C, 0x210
-FW_SEND, FW_STREAM, FW_EXCHANGE = 0x214, 0x218, 0x21C
-RECT_ALL = 1 << 25            # FW_BCAST/FW_STREAM rect_niu flag: all active workers of the launch
+NOC0_REGS = 0xFFB20000        # NoC0 NIU register base
+NOC1_REGS = 0xFFB30000        # NoC1 NIU register base
+PERF_DEBUG = 0xFFB12000       # Debug / PMC / SoftReset register base
 
 # ---- Register spaces & fields ----
 
@@ -41,9 +24,10 @@ class Space(Enum):
   THREAD = "ThreadConfig"
   CONFIG = "Config"
   def __repr__(self) -> str: return f"Space.{self.name}"
+
 T, C = Space.THREAD, Space.CONFIG
 W = tt.Wait
-_RMW_OPS = (tt.RMWCIB0, tt.RMWCIB1, tt.RMWCIB2, tt.RMWCIB3)
+RMW_OPS = (tt.RMWCIB0, tt.RMWCIB1, tt.RMWCIB2, tt.RMWCIB3)
 
 class Field(NamedTuple):
   space: Space
@@ -80,19 +64,10 @@ def _c(word:int, shift:int, width:int, name:str, owner:int=-1, reader:int=0, vol
 
 @dataclass(frozen=True)
 class AddrMod:
-  # one of 8 math RWC address-modifier slots; ThreadConfig words 12+s and 28+s
-  srca_incr: Field
-  srca_cr: Field
-  srca_clear: Field
-  srcb_incr: Field
-  srcb_cr: Field
-  srcb_clear: Field
-  dst_incr: Field
-  dst_cr: Field
-  dst_clear: Field
-  dst_c_to_cr: Field
-  fidelity_incr: Field
-  fidelity_clear: Field
+  srca_incr: Field; srca_cr: Field; srca_clear: Field
+  srcb_incr: Field; srcb_cr: Field; srcb_clear: Field
+  dst_incr: Field; dst_cr: Field; dst_clear: Field; dst_c_to_cr: Field
+  fidelity_incr: Field; fidelity_clear: Field
 
   @staticmethod
   def slot(s:int) -> AddrMod:
@@ -108,17 +83,9 @@ class AddrMod:
 
 @dataclass(frozen=True)
 class PackAddrMod:
-  # one of 4 packer ADC address-modifier slots; ThreadConfig word 37+s
-  ysrc_incr: Field
-  ysrc_cr: Field
-  ysrc_clear: Field
-  ydst_incr: Field
-  ydst_cr: Field
-  ydst_clear: Field
-  zsrc_incr: Field
-  zsrc_clear: Field
-  zdst_incr: Field
-  zdst_clear: Field
+  ysrc_incr: Field; ysrc_cr: Field; ysrc_clear: Field
+  ydst_incr: Field; ydst_cr: Field; ydst_clear: Field
+  zsrc_incr: Field; zsrc_clear: Field; zdst_incr: Field; zdst_clear: Field
 
   @staticmethod
   def slot(s:int) -> PackAddrMod:
@@ -133,20 +100,11 @@ class PackAddrMod:
 
 @dataclass(frozen=True)
 class ThreadCfg:
-  cfg_bank: Field
-  dst_offset: Field
-  disable_implied_srca: Field
-  sfpu_dst_fmt_en: Field
-  sfpu_dst_fmt: Field
-  srca_override_addr: Field
-  disable_clr_dvalid_a: Field
-  disable_clr_dvalid_b: Field
-  fidelity_phase: Field
-  unpack_ctx_offset: tuple[Field, Field]
-  unpack_ctx_reset: tuple[Field, Field]
-  unpack_ctx_inc: tuple[Field, Field]
-  addr_mod: tuple[AddrMod, ...]
-  pack_addr_mod: tuple[PackAddrMod, ...]
+  cfg_bank: Field; dst_offset: Field; disable_implied_srca: Field
+  sfpu_dst_fmt_en: Field; sfpu_dst_fmt: Field; srca_override_addr: Field
+  disable_clr_dvalid_a: Field; disable_clr_dvalid_b: Field; fidelity_phase: Field
+  unpack_ctx_offset: tuple[Field, Field]; unpack_ctx_reset: tuple[Field, Field]; unpack_ctx_inc: tuple[Field, Field]
+  addr_mod: tuple[AddrMod, ...]; pack_addr_mod: tuple[PackAddrMod, ...]
 
 def _per_unpacker(f:Callable[[int], Field]) -> tuple[Field, Field]: return f(0), f(1)
 
@@ -172,18 +130,10 @@ ADDR_MOD, PACK_ADDR_MOD = THREAD.addr_mod, THREAD.pack_addr_mod
 
 @dataclass(frozen=True)
 class MathCfg:
-  srca_fmt: Field
-  srcb_fmt: Field
-  dst_fmt: Field
-  fp32_dst_acc: Field
-  sfpu_fp32_acc: Field
-  int8_math_enabled: Field
-  zero_flag_disabled_src: Field
-  srca_unsigned: Field
-  srcb_unsigned: Field
-  relu_mode: Field
-  relu_threshold: Field
-  state_reset: Field
+  srca_fmt: Field; srcb_fmt: Field; dst_fmt: Field
+  fp32_dst_acc: Field; sfpu_fp32_acc: Field; int8_math_enabled: Field
+  zero_flag_disabled_src: Field; srca_unsigned: Field; srcb_unsigned: Field
+  relu_mode: Field; relu_threshold: Field; state_reset: Field
 
 MATH = MathCfg(
   srca_fmt=_c(1, 17, 4, "math.srca_fmt", 1, W.MATH),
@@ -193,47 +143,26 @@ MATH = MathCfg(
   sfpu_fp32_acc=_c(1, 30, 1, "math.sfpu_fp32_acc", 1, W.SFPU),
   int8_math_enabled=_c(1, 31, 1, "math.int8_math_enabled", 1, W.MATH),
   zero_flag_disabled_src=_c(2, 0, 1, "math.zero_flag_disabled_src", 1, W.MATH),
-  srca_unsigned=_c(1, 15, 1, "math.srca_unsigned", 0, W.UNPACK0),  # read by unpacker 0: INT8 bytes unpack as 0..255
-  srcb_unsigned=_c(1, 16, 1, "math.srcb_unsigned", 0, W.UNPACK1),  # read by unpacker 1
-  relu_mode=_c(2, 2, 2, "math.relu_mode", 2, W.PACK0),             # read by packer
+  srca_unsigned=_c(1, 15, 1, "math.srca_unsigned", 0, W.UNPACK0),
+  srcb_unsigned=_c(1, 16, 1, "math.srcb_unsigned", 0, W.UNPACK1),
+  relu_mode=_c(2, 2, 2, "math.relu_mode", 2, W.PACK0),
   relu_threshold=_c(2, 6, 16, "math.relu_threshold", 2, W.PACK0),
   state_reset=_c(4, 0, 1, "math.state_reset", 1, W.MATH, volatile=True),
 )
 
-UNPACK_A_CONTEXTS, UNPACK_B_CONTEXTS = 8, 2  # unpacker 1 on contexts 2..7 hangs the card
+UNPACK_A_CONTEXTS, UNPACK_B_CONTEXTS = 8, 2  # unpacker 1 on contexts 2..7 hangs Blackhole
 
 @dataclass(frozen=True)
 class UnpackerCfg:
-  in_fmt: Field
-  uncompressed: Field
-  x_dim: Field
-  y_dim: Field
-  z_dim: Field
-  w_dim: Field
-  out_fmt: Field
-  lf8_e4m3: Field
-  transpose: Field
-  tileize_mode: Field
-  tileize_row_pitch: Field
-  override_fmt: Field
-  force_shared_exp: Field
-  shared_exp: Field
-  add_dst_addr_cntr: Field
-  row_stride: Field
-  face_stride: Field
-  w_stride: Field
-  context_count: Field
-  context_count_en: Field
-  context_reset: Field
-  disable_zero_compress: tuple[Field, ...]
-  unpack_to_dst: tuple[Field, ...]
-  context_in_fmt: tuple[Field, ...]
-  context_out_fmt: tuple[Field, ...]
-  base_addr: tuple[Field, ...]
-  offset_addr: tuple[Field, ...]
-  dst_addr: tuple[Field, ...]
-  tile_x_dim: tuple[Field, ...]
-  out_base: Field
+  in_fmt: Field; uncompressed: Field; x_dim: Field; y_dim: Field; z_dim: Field; w_dim: Field
+  out_fmt: Field; lf8_e4m3: Field; transpose: Field; tileize_mode: Field; tileize_row_pitch: Field
+  override_fmt: Field; force_shared_exp: Field; shared_exp: Field; add_dst_addr_cntr: Field
+  row_stride: Field; face_stride: Field; w_stride: Field
+  context_count: Field; context_count_en: Field; context_reset: Field
+  disable_zero_compress: tuple[Field, ...]; unpack_to_dst: tuple[Field, ...]
+  context_in_fmt: tuple[Field, ...]; context_out_fmt: tuple[Field, ...]
+  base_addr: tuple[Field, ...]; offset_addr: tuple[Field, ...]; dst_addr: tuple[Field, ...]
+  tile_x_dim: tuple[Field, ...]; out_base: Field
 
   @staticmethod
   def unit(i:int) -> UnpackerCfg:
@@ -274,23 +203,13 @@ class UnpackerCfg:
     )
 
 UNPACK = (UnpackerCfg.unit(0), UnpackerCfg.unit(1))
-
 PACK_CONTEXTS = 4
 
 @dataclass(frozen=True)
 class PackContext:
-  exp_section_size: Field
-  l1_dest_addr: Field
-  disable_zero_compress: Field
-  disable_pack_zero_flags: Field
-  out_fmt: Field
-  in_fmt: Field
-  l1_acc: Field
-  downsample_mask: Field
-  pack_per_xy_plane: Field
-  pack_reads_per_xy_plane: Field
-  pack_xys_per_tile: Field
-  dst_target_offset: Field
+  exp_section_size: Field; l1_dest_addr: Field; disable_zero_compress: Field; disable_pack_zero_flags: Field
+  out_fmt: Field; in_fmt: Field; l1_acc: Field; downsample_mask: Field
+  pack_per_xy_plane: Field; pack_reads_per_xy_plane: Field; pack_xys_per_tile: Field; dst_target_offset: Field
 
   @staticmethod
   def unit(c:int) -> PackContext:
@@ -312,26 +231,12 @@ class PackContext:
 
 @dataclass(frozen=True)
 class PackerCfg:
-  lf8_e4m3: Field
-  read_32b: Field
-  read_unsigned: Field
-  read_int8: Field
-  round_10b: Field
-  y_stride: Field
-  z_stride: Field
-  w_stride: Field
-  l1_y_stride: Field
-  l1_z_stride: Field
-  l1_w_stride: Field
-  edge_mode: Field
-  reads_per_plane: Field
-  row_set_select: Field
-  face_set_select: Field
-  face_set_en: Field
-  ctx: tuple[PackContext, ...]
-  edge_mask: tuple[Field, ...]
-  row_set_mapping: tuple[Field, ...]
-  face_set_mapping: tuple[Field, ...]
+  lf8_e4m3: Field; read_32b: Field; read_unsigned: Field; read_int8: Field; round_10b: Field
+  y_stride: Field; z_stride: Field; w_stride: Field
+  l1_y_stride: Field; l1_z_stride: Field; l1_w_stride: Field
+  edge_mode: Field; reads_per_plane: Field; row_set_select: Field; face_set_select: Field; face_set_en: Field
+  ctx: tuple[PackContext, ...]; edge_mask: tuple[Field, ...]
+  row_set_mapping: tuple[Field, ...]; face_set_mapping: tuple[Field, ...]
 
 SWIZZLE_32B = _c(220, 0, 1, "dest_access.swizzle_32b", 1, W.MATH | W.SFPU | W.PACK0)
 REMAP_ADDRS = _c(220, 1, 1, "dest_access.remap_addrs", 1, W.MATH | W.SFPU | W.PACK0)
@@ -340,7 +245,7 @@ SCRATCH = tuple(_c(209 + i, 0, 32, f"global.scratch[{i}]", 0, 0) for i in range(
 PACK = PackerCfg(
   lf8_e4m3=_c(71, 23, 1, "pack.lf8_e4m3", 2, W.PACK0),
   read_32b=_c(18, 0, 1, "pack.read_32b", 2, W.PACK0),
-  read_unsigned=_c(18, 1, 1, "pack.read_unsigned", 2, W.PACK0),  # INT8 output saturation: unsigned 255 instead of signed +-127
+  read_unsigned=_c(18, 1, 1, "pack.read_unsigned", 2, W.PACK0),
   read_int8=_c(18, 2, 1, "pack.read_int8", 2, W.PACK0),
   round_10b=_c(18, 3, 1, "pack.round_10b", 2, W.PACK0),
   y_stride=_c(12, 16, 16, "pack.y_stride", 2, W.PACK0),
@@ -360,7 +265,7 @@ PACK = PackerCfg(
   face_set_mapping=tuple(_c(36 + s, 0, 32, f"pack.face_set_mapping[{s}]", 2, W.PACK0) for s in range(4)),
 )
 
-# ---- Closed Blackhole dtype table (fp8e5m2 removed; f32 = TF32 on FPU; fp8e4m3 = LF8->LF8 with lf8_e4m3=1) ----
+# ---- Closed Blackhole dtype table ----
 
 class DTypeFmt(NamedTuple):
   l1_fmt: DataFormat
@@ -398,7 +303,7 @@ def bfp_bytes(n:int, name:str) -> int:
   return (n // 256) * f.bfp_face_bytes
 
 def pack_write_bytes(n:int, val_name:str, out_name:str, *, accumulates:bool=False) -> int:
-  """Exact L1 bytes written by Blackhole PACR including end-of-tile completion rules (GATHER.md)."""
+  """Exact L1 bytes written by Blackhole PACR including end-of-tile completion rules."""
   vf, of = DTYPE_FMT[val_name], DTYPE_FMT[out_name]
   if of.bfp_face_bytes: return bfp_bytes(n, out_name)
   n = _round_up(n, 16) if n > 16 else n
@@ -417,15 +322,13 @@ def fidelity_plan(a_name:str, b_name:str, exact:bool=False) -> tuple[int, int]:
   if ma <= 7 and mb <= 7 and not exact: return 3, 1
   return 4, 1
 
-# ---- Standard ADDR_MOD presets (pure tuples of cfg.Set) ----
+# ---- Standard ADDR_MOD presets ----
 
 _MOD_FIELDS = ("srca_incr", "srca_cr", "srca_clear", "srcb_incr", "srcb_cr", "srcb_clear",
                "dst_incr", "dst_cr", "dst_clear", "dst_c_to_cr", "fidelity_incr", "fidelity_clear")
 
 def addr_mod_sets(s:int, **kw:int) -> tuple[Set, ...]:
   return tuple(getattr(ADDR_MOD[s], n)(kw.get(n, 0)) for n in _MOD_FIELDS)
-
-
 
 def mvmul_addr_sets(phases:int, halves:int=2, f_incr:int=1) -> tuple[Set, ...]:
   dstep = 16 if halves == 1 else 8
@@ -435,95 +338,20 @@ def mvmul_addr_sets(phases:int, halves:int=2, f_incr:int=1) -> tuple[Set, ...]:
          addr_mod_sets(5, srca_incr=16, srcb_cr=1, dst_incr=dstep) + \
          addr_mod_sets(6, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=f_incr if phases > 1 else 0, fidelity_clear=int(phases == 1))
 
-# ---- Per-TRISC ConfigState diff tracker ----
+# ---- Reverse index: (Space, word) -> sorted Fields (shared by disassembler & machine verifier) ----
 
-@dataclass
-class ConfigState:
-  """Tracks known ThreadConfig, shared Config, MOP_CFG, and SFPCONFIG LReg[12..14] state for one TRISC."""
-  role: int|None = None  # 0=TRISC0, 1=TRISC1, 2=TRISC2 (enforces shared-config ownership when set)
-  thread_val: dict[int, int] = field(default_factory=dict)
-  thread_known: dict[int, int] = field(default_factory=dict)
-  cfg_val: dict[int, int] = field(default_factory=dict)
-  cfg_known: dict[int, int] = field(default_factory=dict)
-  mop_cfg: tuple[int, ...]|None = None
-  cregs: dict[int, int] = field(default_factory=dict)
-  dirty_readers: int = 0
+def _build_cfg_index() -> dict[tuple[Space, int], list[Field]]:
+  out: dict[tuple[Space, int], set[Field]] = {}
+  seen: set[int] = set()
+  def walk(x):
+    if id(x) in seen: return
+    seen.add(id(x))
+    if isinstance(x, Field): out.setdefault((x.space, x.word), set()).add(x)
+    elif isinstance(x, (tuple, list)):
+      for y in x: walk(y)
+    elif is_dataclass(x) and not isinstance(x, type):
+      for f in fields(x): walk(getattr(x, f.name))
+  for v in (THREAD, MATH, UNPACK, PACK, SWIZZLE_32B, REMAP_ADDRS, SCRATCH): walk(v)
+  return {k: sorted(v, key=lambda f: f.shift) for k, v in out.items()}
 
-  def copy(self) -> ConfigState:
-    return ConfigState(self.role, dict(self.thread_val), dict(self.thread_known), dict(self.cfg_val),
-                       dict(self.cfg_known), self.mop_cfg, dict(self.cregs), self.dirty_readers)
-
-  def mark_ran(self, wait_mask:int) -> None: self.dirty_readers |= int(wait_mask)
-
-  def invalidate(self, fields:Iterable[Field]|None=None) -> None:
-    if fields is None:
-      self.thread_known.clear(); self.cfg_known.clear(); self.mop_cfg = None; self.cregs.clear()
-      return
-    for f in fields:
-      if f.space is T: self.thread_known[f.word] = self.thread_known.get(f.word, 0) & ~f.mask
-      else: self.cfg_known[f.word] = self.cfg_known.get(f.word, 0) & ~f.mask
-
-  def join(self, other:ConfigState) -> None:
-    """Meet at control-flow merge: keep only bits known and equal on both paths."""
-    for val, known, oval, oknown in ((self.thread_val, self.thread_known, other.thread_val, other.thread_known),
-                                     (self.cfg_val, self.cfg_known, other.cfg_val, other.cfg_known)):
-      for w in list(known):
-        both = known[w] & oknown.get(w, 0)
-        same = both & ~(val.get(w, 0) ^ oval.get(w, 0))
-        if same: known[w] = same
-        else: known.pop(w, None)
-    if self.mop_cfg != other.mop_cfg: self.mop_cfg = None
-    self.cregs = {k: v for k, v in self.cregs.items() if other.cregs.get(k) == v}
-    self.dirty_readers |= other.dirty_readers
-
-  def invalidate_word(self, word:int):
-    self.cfg_known.pop(word, None)
-
-
-
-  def diff(self, sets:Sequence[Set]) -> list[tt.Tensix]:
-    """Emit minimal STALLWAIT(CFG) + SETC16 / RMWCIB writes to satisfy `sets`, updating tracked state."""
-    t_req: dict[int, tuple[int, int, bool]] = {}     # word -> (mask, val, any_volatile)
-    c_req: dict[tuple[int, int], list[int]] = {}     # (word, byte) -> [mask, data, any_volatile]
-    need_wait = 0
-    for s in sets:
-      f = s.field
-      if self.role is not None and f.space is C and f.owner != -1 and f.owner != self.role:
-        raise ValueError(f"TRISC{self.role} cannot write {f.name} (owned by TRISC{f.owner})")
-      if f.space is T:
-        if not f.volatile and (self.thread_known.get(f.word, 0) & f.mask) == f.mask and (self.thread_val.get(f.word, 0) & f.mask) == s.bits:
-          continue
-        need_wait |= f.reader & self.dirty_readers
-        pm, pv, pvol = t_req.get(f.word, (0, 0, False))
-        t_req[f.word] = (pm | f.mask, (pv & ~f.mask) | s.bits, pvol or f.volatile)
-      else:
-        for b in range(4):
-          bm = (f.mask >> (8 * b)) & 0xFF
-          if not bm: continue
-          bd = (s.bits >> (8 * b)) & 0xFF
-          sh = 8 * b
-          if not f.volatile and ((self.cfg_known.get(f.word, 0) >> sh) & bm) == bm and ((self.cfg_val.get(f.word, 0) >> sh) & bm) == bd:
-            continue
-          need_wait |= f.reader & self.dirty_readers
-          e = c_req.setdefault((f.word, b), [0, 0, 0])
-          e[0] |= bm; e[1] = (e[1] & ~bm) | bd; e[2] |= int(f.volatile)
-
-    out: list[tt.Tensix] = []
-    if need_wait:
-      out.append(tt.STALLWAIT(stall=tt.Stall.CFG, wait=need_wait))
-      self.dirty_readers &= ~need_wait
-    for (w, b), (bm, bd, vol) in sorted(c_req.items()):
-      out.append(_RMW_OPS[b](mask=bm, data=bd, word=w))
-      sh = 8 * b
-      if vol: self.cfg_known[w] = self.cfg_known.get(w, 0) & ~(bm << sh)
-      else:
-        self.cfg_val[w] = (self.cfg_val.get(w, 0) & ~(bm << sh)) | (bd << sh)
-        self.cfg_known[w] = self.cfg_known.get(w, 0) | (bm << sh)
-    for w, (m, v, vol) in sorted(t_req.items()):
-      full_v = (self.thread_val.get(w, 0) & self.thread_known.get(w, 0) & ~m) | v
-      out.append(tt.SETC16(word=w, value=full_v & 0xFFFF))
-      if vol: self.thread_known[w] = self.thread_known.get(w, 0) & ~m
-      else:
-        self.thread_val[w] = full_v & 0xFFFF
-        self.thread_known[w] = (self.thread_known.get(w, 0) | m) & 0xFFFF
-    return out
+CFG_FIELDS: dict[tuple[Space, int], list[Field]] = _build_cfg_index()

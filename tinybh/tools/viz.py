@@ -1,15 +1,19 @@
-"""Trace Blackhole kernels at VIZ=1, add per-worker counters at VIZ=2. Inspect with python3 -m tinybh.viz."""
+"""Trace Blackhole kernels at VIZ=1, add per-worker counters at VIZ=2. Inspect with python3 -m tinybh.tools.viz."""
 from __future__ import annotations
 import argparse, atexit, collections, difflib, json, os, pickle, statistics, sys
 from dataclasses import dataclass
 from pathlib import Path
 from functools import lru_cache
 import numpy as np
+from tinybh.arch import GRID_ROWS
 from tinybh.helpers import VIZ
-from tinybh.hw import pmc
-from tinybh.hw.disasm import disassemble
-from tinybh.hw.program import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES, Grid
-from tinybh.kernel.sym import core_mask_upper, fmt_core_mask, sym
+from tinybh.runtime.abi import DATA_BASE, PROG_MAX_BYTES
+from tinybh.runtime.grid import Grid, detect_grid
+from tinybh.tools import pmc
+from tinybh.tools.disasm import disassemble
+
+def _fmt_mask(mask:int, cores:int) -> str:
+  return Grid(cols=max(1, (cores + GRID_ROWS - 1) // GRID_ROWS), rows=GRID_ROWS, reserved=0).fmt_mask(mask)
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
 
@@ -85,7 +89,7 @@ def _flush():
   tot_s = f"{tot_us:.1f} us" if tot_us < 1000 else f"{tot_us / 1000:.2f} ms"
   execs = sum(1 for e in _EVENTS if e.kind == "exec")
   print(f"VIZ={lvl}: {execs} kernel launch(es) ({len(_EVENTS)} ops, {tot_s}) -> {path}  "
-        f"(inspect: python3 -m tinybh.viz)", file=sys.stderr)
+        f"(inspect: python3 -m tinybh.tools.viz)", file=sys.stderr)
 
 def _ensure_hook():
   global _REGISTERED, _LEVEL
@@ -239,7 +243,7 @@ def render_swimlane_svg(prog) -> str:
   return "\n".join((*svg,"</svg>"))
 
 def record_kernel(prog, e, asms):
-  from tinybh.hw import cfg, tensix as tt
+  from tinybh.autogen import cfg, tensix as tt
   from tinybh.kernel.asm import SP, T1, T2
   from tinybh.kernel.explain import render_explanation, stats as hardware_stats
   from tinybh.kernel.ir import RISC_NAMES, render_kernel
@@ -394,8 +398,9 @@ def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_wor
     out.append(f"cycles  min {m['cyc_min']:,}  median {m['cyc_med']:,}  max {m['cyc_max']:,}  skew {m['skew']}x")
     if grid:
       out.append("Last sample in cycles (y down, x across, . idle or unavailable)")
+      ncols = max((i // GRID_ROWS for i in cycles), default=detect_grid().cols - 1) + 1
       for y in range(GRID_ROWS):
-        out.append("".join(f"{cycles.get(x * GRID_ROWS + y, '.'):>8}" for x in range(Grid().cols)))
+        out.append("".join(f"{cycles.get(x * GRID_ROWS + y, '.'):>8}" for x in range(ncols)))
     elif cycles:
       order = sorted(cycles, key=cycles.get, reverse=True)
       if show_workers:
@@ -405,12 +410,12 @@ def render_detail(row, *, show_ir=True, show_mem=True, asm_filter=None, show_wor
     out.append("\n[L1 & Dst]")
     limits = collections.defaultdict(int)
     for i,end in enumerate(v.limits): limits[end] |= 1 << i
-    for end,mask in limits.items(): out.append(f"  L1 limit {end:#08x} on {fmt_core_mask(mask,v.cores)}")
+    for end,mask in limits.items(): out.append(f"  L1 limit {end:#08x} on {_fmt_mask(mask,v.cores)}")
     for b in sorted(v.bufs, key=lambda x:(x.space, x.at)):
       pos = f"L1 {b.at:#08x}..{b.at+b.size:#08x}" if b.space == "L1" else f"Dst row {b.at}"
       tag = f"{b.name} ({b.origin})" if b.origin else b.name
       extra = f" value_range={b.value_range}" if b.value_range else ""
-      out.append(f"  {pos:21} {tag:20} {b.dtype}{b.shape} {b.layout}{extra} d={b.depth} [{fmt_core_mask(b.core_mask,v.cores)}, {b.scope}]")
+      out.append(f"  {pos:21} {tag:20} {b.dtype}{b.shape} {b.layout}{extra} d={b.depth} [{_fmt_mask(b.core_mask,v.cores)}, {b.scope}]")
   if v and show_ir:
     if v.explanation: out.extend(("\n[Hardware]",v.explanation))
     out.extend(("\n[Choreography]",v.ir))
@@ -438,7 +443,7 @@ def render_graph(graphs):
       key = t["card"],space,t["addr"]
       addr = f"{t['addr']:#x}" if t["addr"] else "unassigned"
       reuse = " shared" if t["addr"] and key in seen else ""
-      mask = f" on {fmt_core_mask(t['mask'],Grid().workers)}" if t["mask"] else ""
+      mask = f" on {detect_grid().fmt_mask(t['mask'])}" if t["mask"] else ""
       out.append(f"  {t['first']:4}..{t['last']:<4} {t['card']} {space} {addr:>12} {t['size']:8} {t['dtype']} {t['name']}{mask}{reuse}")
       seen.add(key)
   return "\n".join(out) or "No graph temporaries recorded"

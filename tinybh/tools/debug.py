@@ -3,8 +3,8 @@ from __future__ import annotations
 
 def collect_hang_report(iface, *, max_workers:int=8) -> str:
   """Read a best-effort snapshot before reset. A failed read is '?' and never counts as evidence of an idle worker."""
-  from tinybh.hw import cfg
-  from tinybh.hw.program import KERNEL_CTRL
+  from tinybh.autogen import cfg
+  from tinybh.runtime.abi import KERNEL_CTRL
   errors = 0
   def read(core, addr:int, *, trisc:bool=False) -> int|None:
     nonlocal errors

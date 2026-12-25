@@ -7,47 +7,17 @@ from contextlib import contextmanager
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from tinybh.autogen.rv32 import (BR_TBL as _BR_TBL, I_TBL as _I_TBL, LD_TBL as _LD_TBL, R_TBL as _R_TBL, REG_NAMES,
+                                 SH_TBL as _SH_TBL, ST_TBL as _ST_TBL, auipc, enc_b as _b, enc_i as _i, enc_r as _r,
+                                 enc_s as _s, enc_u as _u, fence, fits12 as _fits12, jal, jalr, li_words as _li_words,
+                                 lui, s32 as _s32, split_addr as _split_addr)
 from tinybh.helpers import round_up
-from tinybh.hw.cfg import CORE_ID, CORE_X, CORE_Y
+from tinybh.runtime.abi import CORE_ID, CORE_X, CORE_Y
 from tinybh.kernel.sym import Bin, Const, Sym, Var, Where, sym
 
-# ---- RV32IM bit encoders ----
-
-def _r(op:int, f3:int, f7:int, rd:int=0, rs1:int=0, rs2:int=0) -> int:
-  return op | (rd << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (f7 << 25)
-def _i(op:int, f3:int, rd:int=0, rs1:int=0, imm:int=0) -> int:
-  return op | (rd << 7) | (f3 << 12) | (rs1 << 15) | ((imm & 0xFFF) << 20)
-def _s(f3:int, rs1:int=0, rs2:int=0, imm:int=0) -> int:
-  return 0x23 | ((imm & 0x1F) << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (((imm >> 5) & 0x7F) << 25)
-def _b(f3:int, rs1:int=0, rs2:int=0, imm:int=0) -> int:
-  return 0x63 | (((imm >> 11) & 1) << 7) | (((imm >> 1) & 0xF) << 8) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | \
-         (((imm >> 5) & 0x3F) << 25) | (((imm >> 12) & 1) << 31)
-def _u(op:int, rd:int=0, imm:int=0) -> int: return op | (rd << 7) | ((imm & 0xFFFFF) << 12)
-def jal(rd:int=0, imm:int=0) -> int:
-  return 0x6F | (rd << 7) | (((imm >> 12) & 0xFF) << 12) | (((imm >> 11) & 1) << 20) | (((imm >> 1) & 0x3FF) << 21) | (((imm >> 20) & 1) << 31)
-def jalr(rd:int=0, rs1:int=0, imm:int=0) -> int: return _i(0x67, 0, rd, rs1, imm)
-def lui(rd:int=0, imm:int=0) -> int: return _u(0x37, rd, imm)
-def auipc(rd:int=0, imm:int=0) -> int: return _u(0x17, rd, imm)
-def fence(imm:int=0xFF) -> int: return _i(0x0F, 0, 0, 0, imm)
-
-def _s32(v:int) -> int: return ((v + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
-def _fits12(v:int) -> bool: return -2048 <= _s32(v) <= 2047
-def _split_addr(v:int) -> tuple[int, int]:
-  s = _s32(v)
-  lo = ((s + 2048) & 4095) - 2048
-  return ((s - lo) >> 12) & 0xFFFFF, lo
-def _li_words(rd:int, val:int) -> list[int]:
-  if rd == 0: return []
-  v = _s32(val)
-  if -2048 <= v <= 2047: return [_i(0x13, 0, rd, 0, v)]
-  hi, lo = _split_addr(v)
-  return [lui(rd, hi)] + ([_i(0x13, 0, rd, rd, lo)] if lo else [])
 def _abs_call(tgt:int) -> bool: return 0 <= tgt < 2048
 
 # ---- Physical & Virtual Registers ----
-
-REG_NAMES = ("zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
-             *(f"a{i}" for i in range(8)), *(f"s{i}" for i in range(2, 12)), *(f"t{i}" for i in range(3, 7)))
 
 @dataclass(frozen=True, slots=True)
 class PReg:
@@ -68,15 +38,6 @@ SAVED = (S1, *GPR[18:28])
 ARGS = (A0, A1, A2, A3, A4, A5, A6, A7)
 CALL_SAFE = (T1, T2, *GPR[28:32], *SAVED)
 ALLOC_GPR = (T1, T2, *GPR[28:32], *ARGS, *SAVED)
-
-_R_TBL = {"add": (0, 0), "sub": (0, 0x20), "sll": (1, 0), "slt": (2, 0), "sltu": (3, 0), "xor": (4, 0),
-          "srl": (5, 0), "sra": (5, 0x20), "or": (6, 0), "and": (7, 0),
-          "mul": (0, 1), "mulhu": (3, 1), "div": (4, 1), "divu": (5, 1), "rem": (6, 1), "remu": (7, 1)}
-_I_TBL = {"addi": 0, "slti": 2, "sltiu": 3, "xori": 4, "ori": 6, "andi": 7}
-_SH_TBL = {"slli": (1, 0), "srli": (5, 0), "srai": (5, 0x20)}
-_LD_TBL = {"lb": 0, "lh": 1, "lw": 2, "lbu": 4, "lhu": 5}
-_ST_TBL = {"sb": 0, "sh": 1, "sw": 2}
-_BR_TBL = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}
 
 @dataclass(slots=True)
 class RInst:
