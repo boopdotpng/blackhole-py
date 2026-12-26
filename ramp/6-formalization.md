@@ -47,6 +47,19 @@ By default, `check()` enforces one hardware rule: run at the highest precision B
 - **`approx=True`**: allow `_fast` approximate SFPU ops (e.g. `sfpu.silu_fast`).
 - **`narrow=True`**: allow intermediate `f32 -> bf16/f16` L1 packing (e.g. `matmul_peak`'s BF16 `Pack_L1_Acc` between K-slabs). Final packs to a declared lower-precision output buffer are informational (`severity="info"`) and allowed by default.
 
+## Automatic differentiation (`.backward()`)
+
+`tinybh.Tensor.backward()` works symbolically on `param(...)` tensors with zero execution. Use `grad_spec(fwd_fn)` or `vjp_spec(fwd_fn)` to verify backward kernels against forward-only references without writing backward math by hand:
+
+```python
+from tinybh import check, vjp_spec
+
+# Forward kernel saves intermediates (e.g. rstd, gate, up, act); backward consumes them.
+# trace() keeps kernel outputs as Ops.STAGE boundaries and proves the composed train step
+# matches tinygrad's automatic .backward() whether intermediates are saved or recomputed.
+res = check(rmsnorm_fwd_bwd, vjp_spec(rmsnorm_spec, return_out=True), bdy, bx, bg, probe=True)
+```
+
 ## Isolation invariant
 
 `tinybh.verify` (and its slim `tinygrad/` frontend) is lazily imported from `tinybh/__init__.py` and never imported by `tinybh.runtime`, `tinybh.compiler`, or `smi.py`.

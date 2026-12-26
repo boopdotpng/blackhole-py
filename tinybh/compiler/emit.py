@@ -323,6 +323,13 @@ class Emitter(Stream):
       return self.ld(ZERO, {"id": abi.CORE_ID, "x": abi.CORE_X, "y": abi.CORE_Y}[v.arg])
     if v.op == "param":
       return self.ld(S0, self.param_offs[v.arg[0]])
+    if v.op == "load_l1":
+      x, (idx,) = v.arg, v.src
+      self._drain_dma()
+      addr = self.address(x)
+      if idx.op == "const" and -2048 <= idx.arg * 4 <= 2047:
+        return self.ld(addr, idx.arg * 4)
+      return self.ld(self.op("add", addr, self.op("slli", self.scalar(idx), imm=2)), 0)
     if v.op == "clamp":
       x, lo, hi = v.src
       xv = self.scalar(x)

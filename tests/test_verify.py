@@ -309,6 +309,81 @@ class TestSoundness(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "DIFFERENT: expected output shapes"):
       check(activate, lambda x, b: (x.cast(f32) + b).silu()[:5], n=11)
 
+  def test_redteam_bad_l1_acc_predicate_blocked(self):
+    # Bug: s > 1 instead of s > 0 causes step 1 to overwrite step 0 -> must NOT prove EQUAL to sum(0..3)
+    @kernel(cores=1)
+    def bad_l1_acc(x: Tile[bf16, 4]):
+      out = fold(4, pack(dst.zeros(())), lambda s, prev: pack(unpack.dst(noc.read(x[s])), add=(prev, s > 1)))
+      return noc.write(out)
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(bad_l1_acc, lambda x: x.cast(f32).sum(0).reshape(1, 16, 16), probe=True)
+    res_true = check(bad_l1_acc, lambda x: x.cast(f32)[1:].sum(0).reshape(1, 16, 16), probe=True)
+    self.assertEqual(res_true.verdict, PROBED_OK)
+
+  def test_redteam_guarded_writes_honored(self):
+    @kernel(cores=4)
+    def guarded(x: Tile[f32, 4]):
+      out = dram.alloc(x)
+      with bh.on(core.id < 2):
+        out[core.id] = pack(unpack.dst(noc.read(x[core.id])))
+      with bh.on(core.id >= 2):
+        out[core.id] = pack(unpack.dst(noc.read(x[core.id])) * 2.0)
+      return out
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(guarded, lambda x: x, probe=True)
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(guarded, lambda x: x * 2.0, probe=True)
+    res_true = check(guarded, lambda x: Tensor.cat(x[:2], x[2:] * 2.0, dim=0), probe=True)
+    self.assertEqual(res_true.verdict, PROBED_OK)
+
+  def test_redteam_coupled_swap_fold_blocked(self):
+    @kernel(cores=1)
+    def swap_fold(x: Tile[f32, 4]):
+      def step(k, a, b):
+        v = unpack.dst(noc.read(x[k]))
+        return b + v, a + v * 2.0
+      a, _ = fold(4, (dst.zeros(()), dst.zeros(())), step)
+      return noc.write(pack(a))
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(swap_fold, lambda x: x.sum(0).reshape(1, 16, 16), probe=True)
+    res_true = check(swap_fold, lambda x: (x[0] * 2.0 + x[1] + x[2] * 2.0 + x[3]).reshape(1, 16, 16))
+    self.assertEqual(res_true.verdict, EQUAL)
+
+  def test_redteam_threshold_bug_caught_by_prober(self):
+    @kernel(cores=1)
+    def bad_softplus(z: Tile[f32]):
+      v = unpack.dst(noc.read(z))
+      return noc.write(pack(where(v > 20.0, -999.0, log(1.0 + exp(v)))))
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(bad_softplus, lambda z: z.softplus(), probe=True)
+
+  def test_redteam_lane_rows4_is_64_lanes(self):
+    from tinybh.compiler import lregs as lr
+
+    @kernel(cores=1)
+    def add_lane(x):
+      return noc.write(pack(sfpu.map(lambda a: a + lr.lane().cast(f32), unpack.dst(noc.read(x)))))
+
+    b4 = Buffer((1,), f32, face=4)
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(add_lane, lambda x: x + Tensor.arange(16).cast(f32).reshape(1, 1, 16).expand(1, 4, 16), b4, probe=True)
+    res_true = check(add_lane, lambda x: x + Tensor.arange(64).cast(f32).reshape(1, 4, 16), b4)
+    self.assertEqual(res_true.verdict, EQUAL)
+
+  def test_redteam_overwrite_fold_uses_last_iter(self):
+    @kernel(cores=1)
+    def overwrite_fold(x: Tile[f32, 4]):
+      return noc.write(pack(fold(4, dst.zeros(()), lambda k, acc: unpack.dst(noc.read(x[k])))))
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
+      check(overwrite_fold, lambda x: x[0:1], probe=True)
+    res_true = check(overwrite_fold, lambda x: x[3:4])
+    self.assertEqual(res_true.verdict, EQUAL)
+
   def test_runtime_stays_stdlib_only(self):
     proc = subprocess.run(
       [

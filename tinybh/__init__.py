@@ -11,12 +11,12 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
 )
 
 _compiler_exports = ("kernel", "raw_kernel", "rows", "cols", "Broadcast", "Tile", "Row", "L1", "core", "loop", "fold", "cond", "on", "where", "shard",
-                     "dram", "noc", "coord", "rect", "all_cores", "dst", "unpack", "fpu", "pack", "sfpu", "log")
+                     "scalar", "lane", "dram", "noc", "coord", "rect", "all_cores", "dst", "unpack", "fpu", "pack", "sfpu", "log")
 _math_exports = ("exp", "exp2", "log2", "recip", "sqrt", "rsqrt", "sigmoid", "silu", "tanh", "gelu",
                  "recip_fast", "exp_fast", "exp2_fast", "rsqrt_fast", "sigmoid_fast", "silu_fast", "tanh_fast", "gelu_fast")
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
 _verify_exports = ("SpecGraph", "Tensor", "UOp", "function", "lower_inline", "lower_spec", "param",
-                   "trace", "check", "compare", "EQUAL", "DIFFERENT", "UNKNOWN", "PROBED_OK")
+                   "trace", "check", "compare", "grad_spec", "vjp_spec", "EQUAL", "DIFFERENT", "UNKNOWN", "PROBED_OK")
 
 def __getattr__(name:str):
   if name in _math_exports:

@@ -113,6 +113,8 @@ class Val:
     return int(ALU[self.op](*(s.evaluate(env) for s in self.src)))
 
   def __repr__(self):
+    if self.op == "load_l1":
+      return f"scalar({self.arg}, {self.src[0]})"
     if not self.src:
       if self.op == "param":
         return str(self.arg[1])
@@ -125,7 +127,31 @@ def param(slot, name, lo=-(1 << 31), hi=(1 << 31) - 1):
 
 
 def has_param(v):
-  return v.op == "param" or any(has_param(s) for s in v.src)
+  return v.op in ("param", "load_l1") or any(has_param(s) for s in v.src)
+
+
+def load_refs(v):
+  if not isinstance(v, Val):
+    return ()
+  out = [v.arg] if v.op == "load_l1" else []
+  for s in v.src:
+    out.extend(load_refs(s))
+  return tuple(out)
+
+
+def op_load_refs(o):
+  refs = []
+  for x in (*o.src, *o.dst):
+    refs.extend(load_refs(x.offset))
+  arg = o.arg
+  if isinstance(arg, Region):
+    refs.extend(load_refs(arg.bound))
+  elif isinstance(arg, Multicast):
+    for f in (arg.leader, arg.target, arg.rect, arg.peers):
+      refs.extend(load_refs(f))
+  elif hasattr(arg, "accumulate") and isinstance(arg.accumulate, Val):
+    refs.extend(load_refs(arg.accumulate))
+  return tuple(refs)
 
 
 ALU["clamp"] = lambda x, lo, hi: min(max(x, lo), hi)
@@ -134,7 +160,7 @@ _nodes = WeakValueDictionary()
 
 
 def node(op, src, arg, lo, hi):
-  key = op, tuple(map(id, src)), arg, lo, hi
+  key = op, tuple(map(id, src)), id(arg) if op == "load_l1" else arg, lo, hi
   if (v := _nodes.get(key)) is None:
     v = _nodes[key] = Val(op, src, arg, lo, hi)
   return v

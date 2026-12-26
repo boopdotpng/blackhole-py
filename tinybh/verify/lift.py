@@ -12,7 +12,7 @@ from math import prod
 
 from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, graph_rewrite
 from tinygrad.simplify import pm_flatten_range, pm_load_collapse, pm_reduce_simplify, pm_simplify_ranges
-from tinygrad.uop.ops import AxisType
+from tinygrad.uop.ops import AxisType, StageOpts
 from tinygrad.uop.symbolic import symbolic
 
 from tinybh.autogen import cfg
@@ -273,12 +273,17 @@ def _logical_to_face(x: MemRef, loop_ranges: tuple[UOp, ...]) -> tuple[UOp, UOp,
 # ---- Val -> UOp lifting ----
 
 def _val_key(v: Val):
-  return (v.op, v.arg, tuple(_val_key(s) for s in v.src))
+  return (v.op, id(v.arg) if v.op == "load_l1" else v.arg, tuple(_val_key(s) for s in v.src))
 
 
-def _lift_val(v: Val, venv: dict) -> UOp:
+def _lift_val(v: Val, venv: dict, load_fn=None) -> UOp:
   if (hit := venv.get(("val", _val_key(v)))) is not None:
     return hit
+  if v.op == "load_l1":
+    if load_fn is None:
+      raise ValueError(f"cannot lift L1 scalar load {v!r} outside IR evaluator")
+    idx_u = _lift_val(v.src[0], venv, load_fn)
+    return load_fn(v.arg, idx_u)
   if not v.src:
     if v.op == "const":
       return _ic(v.arg)
@@ -287,7 +292,7 @@ def _lift_val(v: Val, venv: dict) -> UOp:
     if v.op == "param":
       return UOp.variable(v.arg[1], v.vmin, v.vmax)
     raise ValueError(f"unbound scalar {v!r}")
-  s = [_lift_val(x, venv) for x in v.src]
+  s = [_lift_val(x, venv, load_fn) for x in v.src]
   op = v.op
   if op == "add": return _uop_simplify(s[0] + s[1])
   if op == "sub": return _uop_simplify(s[0] - s[1])
@@ -333,7 +338,7 @@ def _tensor_unary(name: str, u: UOp) -> UOp:
   raise NotImplementedError(f"cannot lift LaneExpr unary {name!r}")
 
 
-def _lift_lane(expr: lr.LaneExpr, arg_uops: list[UOp], c: UOp) -> UOp:
+def _lift_lane(expr: lr.LaneExpr, arg_uops: list[UOp], r: UOp, c: UOp) -> UOp:
   memo: dict[int, UOp] = {}
 
   def go(u: lr.LaneExpr) -> UOp:
@@ -371,7 +376,7 @@ def _lift_lane(expr: lr.LaneExpr, arg_uops: list[UOp], c: UOp) -> UOp:
         ux, tgt = go(x), to_tg_dtype(dt)
         res = ux.bitcast(tgt) if bitcast else ux.cast(tgt)
       case lr.LSf(op, args):
-        if op == "lane": res = c
+        if op == "lane": res = _uop_simplify((r % _ic(4)) * _ic(16) + c)
         elif op == "abs": res = Tensor(go(args[0])).abs().uop
         else: raise NotImplementedError(f"cannot lift LaneExpr special {op!r}")
       case _:
@@ -413,8 +418,14 @@ def _split_regions(ops: tuple[Op, ...] | list[Op]):
 
 # ---- Additive / Max recurrence closed-form detection ----
 
-def _extract_recurrence(expr: UOp, sentinel: UOp):
-  """Recognize `sentinel + delta`, `(cond).where(sentinel + delta, delta)`, or `max(sentinel, delta)`."""
+def _extract_recurrence(expr: UOp, sentinel: UOp, all_sentinels: tuple[UOp, ...] = ()):
+  """Recognize `sentinel + delta`, `(cond).where(sentinel + delta, delta)`, or `max(sentinel, delta)`.
+  Rejects immediately if any OTHER carried sentinel leaks into `expr` (coupled cross-slot fold)."""
+  others_sent = tuple(s for s in all_sentinels if s is not sentinel)
+  nodes = expr.toposort()
+  if others_sent and any(x is s for x in nodes for s in others_sent):
+    return None
+
   def has_sent(u: UOp) -> bool:
     return any(x is sentinel for x in u.toposort())
 
@@ -450,31 +461,82 @@ def _extract_recurrence(expr: UOp, sentinel: UOp):
   return None
 
 
-def _apply_closed(form, init_val: UOp, kk: UOp, bound_u: UOp) -> UOp:
+def _eval_const_int(u: UOp) -> int | bool | None:
+  if u.op is Ops.CONST:
+    return u.arg
+  if u.op is Ops.CAST:
+    v = _eval_const_int(u.src[0])
+    return None if v is None else (bool(v) if u.dtype == tg_dtypes.bool else int(v))
+  if len(u.src) == 2:
+    a, b = _eval_const_int(u.src[0]), _eval_const_int(u.src[1])
+    if a is None or b is None:
+      return None
+    if u.op is Ops.CMPLT: return a < b
+    if u.op is Ops.CMPEQ: return a == b
+    if u.op is Ops.CMPNE: return a != b
+    if u.op is Ops.AND: return (a and b) if isinstance(a, bool) and isinstance(b, bool) else (int(a) & int(b))
+    if u.op is Ops.OR: return (a or b) if isinstance(a, bool) and isinstance(b, bool) else (int(a) | int(b))
+    if u.op is Ops.XOR: return (a ^ b) if isinstance(a, bool) and isinstance(b, bool) else (int(a) ^ int(b))
+    if u.op is Ops.ADD: return a + b
+    if u.op is Ops.SUB: return a - b
+    if u.op is Ops.MUL: return a * b
+    if u.op is Ops.MOD: return a % b
+    if u.op is Ops.DIV: return a // b
+  return None
+
+
+def _cond_is_k_gt_0(cond: UOp, kk: UOp, bound_u: UOp) -> bool | None:
+  """Check if `cond` is strictly `(k > 0)`: False at k=0 and True for every k in 1..bound-1.
+  Returns True if strictly k>0, False if always True (all k>=0), or None if unsupported (must unroll/reject)."""
+  c0 = _eval_const_int(_uop_simplify(cond.substitute({kk: _ic(0)})))
+  if c0 is None:
+    return None
+  if c0:
+    if bound_u.op is Ops.CONST and bound_u.arg <= 256:
+      for ki in range(1, bound_u.arg):
+        if not _eval_const_int(_uop_simplify(cond.substitute({kk: _ic(ki)}))):
+          return None
+      return False
+    return False if not any(x is kk for x in cond.toposort()) else None
+  if bound_u.op is Ops.CONST and bound_u.arg <= 256:
+    for ki in range(1, bound_u.arg):
+      if not _eval_const_int(_uop_simplify(cond.substitute({kk: _ic(ki)}))):
+        return None
+    return True
+  k_pos = _ic(1) + _fresh_weak(_uop_simplify(bound_u - _ic(1)))
+  c_pos = _eval_const_int(_uop_simplify(cond.substitute({kk: k_pos})))
+  return True if c_pos else None
+
+
+def _apply_closed(form, init_val: UOp, kk: UOp, bound_u: UOp) -> UOp | None:
   kind, payload = form
   if kind == "add":
     return _uop_simplify(init_val + _merge_reduce(payload, kk, Ops.ADD))
   if kind == "add_cond":
     cond, delta = payload
-    if bound_u.op is Ops.CONST and bound_u.arg > 0:
-      c0 = _uop_simplify(cond.substitute({kk: _ic(0)}))
-      if c0.op is Ops.CONST and not c0.arg:
-        return _uop_simplify(_merge_reduce(delta, kk, Ops.ADD))
-    return _uop_simplify(init_val + _merge_reduce(delta, kk, Ops.ADD))
+    mode = _cond_is_k_gt_0(cond, kk, bound_u)
+    if mode is True:
+      return _uop_simplify(_merge_reduce(delta, kk, Ops.ADD))
+    if mode is False:
+      return _uop_simplify(init_val + _merge_reduce(delta, kk, Ops.ADD))
+    return None
   if kind == "max":
     return _uop_simplify(init_val.maximum(_merge_reduce(payload, kk, Ops.MAX)))
-  return payload
+  if kind == "overwrite":
+    return _uop_simplify(payload.substitute({kk: _uop_simplify(bound_u - _ic(1))}))
+  return None
 
 
 # ---- Write-offset inversion for multi-core & looped outputs ----
 
 @dataclass(frozen=True)
 class _WriteRecord:
+  op_id: int
   out: MemRef
   offset: Val
   faces: int
   loops: tuple[tuple[int, Val], ...]
-  guards: tuple[Val, ...]
+  guards: tuple[tuple[Val, bool], ...]  # (pred, want_true)
 
 
 def _is_affine_val(v: Val) -> bool:
@@ -591,7 +653,15 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
 
   def slice_fn(x: MemRef, cur_venv: dict, cur_env: dict):
     base_fn = cur_env[x.id]
-    off_u = _lift_val(x.offset, cur_venv)
+    def _load_l1(ref: MemRef, idx_u: UOp) -> UOp:
+      fn = slice_fn(ref, cur_venv, cur_env)
+      epf = ref.rows * 16
+      f_i = _uop_simplify(idx_u // _ic(epf)) if ref.faces > 1 else _ic(0)
+      rem = _uop_simplify(idx_u % _ic(epf)) if ref.faces > 1 else idx_u
+      r_i = _uop_simplify(rem // _ic(16)) if ref.rows > 1 else _ic(0)
+      c_i = _uop_simplify(rem % _ic(16))
+      return fn(f_i, r_i, c_i).cast(tg_dtypes.weakint)
+    off_u = _lift_val(x.offset, cur_venv, _load_l1)
     if x.row_pitch:
       strip = prod(x.shape[1:])
       return lambda f, r, c, _fn=base_fn, _o=off_u, _st=strip, _rp=x.row_pitch: _fn(
@@ -635,7 +705,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
         if it[0] == "OP" and it[1].kind == "COPY" and it[1].arg == "write":
           (src,), (wout,) = it[1].src, it[1].dst
           full_loops = cur_loops + ((rop.arg.opener, rop.arg.bound),) + tuple((r_in.arg.opener, r_in.arg.bound) for r_in, _ in inner_loops)
-          writes[wout.id].append(_WriteRecord(wout, wout.offset, src.faces, full_loops, cur_guards))
+          writes[wout.id].append(_WriteRecord(it[1].id, wout, wout.offset, src.faces, full_loops, cur_guards))
 
     init_fn, y_faces = init_fns[0], y_ref.faces
 
@@ -662,16 +732,20 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
       cur_env[out_ref.id] = lambda f, r, c: eval_inner(_ic(0), init_fn, f, r, c)
       return True
     sent = UOp.variable("__sent_l1", 0, 1).cast(tg_dtypes.float32)
-    sample = _uop_simplify(eval_inner(_fresh_weak(bound_u), lambda ff, rr, cc: sent, _fresh_weak(out_ref.faces), _fresh_weak(16), _fresh_weak(16)))
-    if _extract_recurrence(sample, sent) is None:
+    k_p = _fresh_weak(bound_u)
+    sample = _uop_simplify(eval_inner(k_p, lambda ff, rr, cc: sent, _fresh_weak(out_ref.faces), _fresh_weak(16), _fresh_weak(16)))
+    fm_p = _extract_recurrence(sample, sent, (sent,))
+    if fm_p is None or (fm_p[0] == "add_cond" and _cond_is_k_gt_0(fm_p[1][0], k_p, bound_u) is None):
       return False
 
     def closed_l1(f: UOp, r: UOp, c: UOp) -> UOp:
       kk = _fresh_weak(bound_u)
       s_u = UOp.variable("__sent_l1", 0, 1).cast(tg_dtypes.float32)
-      fm = _extract_recurrence(_uop_simplify(eval_inner(kk, lambda ff, rr, cc: s_u, f, r, c)), s_u)
+      fm = _extract_recurrence(_uop_simplify(eval_inner(kk, lambda ff, rr, cc: s_u, f, r, c)), s_u, (s_u,))
       assert fm is not None
-      return _apply_closed(fm, init_fn(f, r, c), kk, bound_u)
+      res = _apply_closed(fm, init_fn(f, r, c), kk, bound_u)
+      assert res is not None
+      return res
 
     cur_env[out_ref.id] = _memo_fn(closed_l1)
     return True
@@ -689,8 +763,8 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           if o.arg == "write":
             (src,), (wout,) = o.src, o.dst
             if capture_write is None:
-              writes[wout.id].append(_WriteRecord(wout, wout.offset, src.faces, cur_loops, cur_guards))
-            elif wout.id == capture_write.out.id and wout.offset is capture_write.offset and src.faces == capture_write.faces:
+              writes[wout.id].append(_WriteRecord(o.id, wout, wout.offset, src.faces, cur_loops, cur_guards))
+            elif o.id == capture_write.op_id:
               captured.append(slice_fn(src, cur_venv, cur_env))
           else:
             (src,), (dst,) = o.src, o.dst
@@ -741,7 +815,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           elif plan.expr is not None:
             sfns, expr, dfaces = [(x, slice_fn(x, cur_venv, cur_env)) for x in o.src], plan.expr, dst.faces
             cur_env[dst.id] = _memo_fn(lambda f, r, c, _sfns=sfns, _expr=expr, _df=dfaces: _lift_lane(
-              _expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], c
+              _expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], r, c
             ))
           elif capture_write is None:
             opaque.append(f"{o.origin}: MAP without LaneExpr ({plan.kind})")
@@ -823,12 +897,12 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
 
           k_probe = _fresh_weak(bound_u)
           pf, pr, pc = _fresh_weak(1000000), _fresh_weak(16), _fresh_weak(16)
-          sentinels = [UOp.variable(f"__sent_{idx}", 0, 1).cast(tg_dtypes.float32) for idx in range(len(rop.dst))]
+          sentinels = tuple(UOp.variable(f"__sent_{idx}", 0, 1).cast(tg_dtypes.float32) for idx in range(len(rop.dst)))
           y_probe = run_once(k_probe, [lambda f, rr, cc, _s=s: _s for s in sentinels])
           closed = []
           for (_, yfn), init_fn, sent in zip(y_probe, init_fns, sentinels):
-            form = _extract_recurrence(_uop_simplify(yfn(pf, pr, pc)), sent)
-            if form is None:
+            form = _extract_recurrence(_uop_simplify(yfn(pf, pr, pc)), sent, sentinels)
+            if form is None or (form[0] == "add_cond" and _cond_is_k_gt_0(form[1][0], k_probe, bound_u) is None):
               closed = None
               break
             closed.append(init_fn)
@@ -837,11 +911,13 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
               def make_closed(_idx=idx, _init=init_fn, _b=bound_u, _run=run_once, _n=len(rop.dst)):
                 def fn(f, rr, cc):
                   kk = _fresh_weak(_b)
-                  s_u = UOp.variable(f"__sent_{_idx}", 0, 1).cast(tg_dtypes.float32)
-                  y = _run(kk, [lambda ff, r0, c0, _s=s_u: _s for _ in range(_n)])
-                  fm = _extract_recurrence(_uop_simplify(y[_idx][1](f, rr, cc)), s_u)
+                  s_all = tuple(UOp.variable(f"__sent_{j}", 0, 1).cast(tg_dtypes.float32) for j in range(_n))
+                  y = _run(kk, [lambda ff, r0, c0, _s=s: _s for s in s_all])
+                  fm = _extract_recurrence(_uop_simplify(y[_idx][1](f, rr, cc)), s_all[_idx], s_all)
                   assert fm is not None
-                  return _apply_closed(fm, _init(f, rr, cc), kk, _b)
+                  res = _apply_closed(fm, _init(f, rr, cc), kk, _b)
+                  assert res is not None
+                  return res
                 return fn
               cur_env[out_ref.id] = _memo_fn(make_closed())
           elif bound_u.op is Ops.CONST and bound_u.arg <= 64:
@@ -864,14 +940,14 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
         pred_u = _lift_val(iop.arg.bound, cur_venv)
         pcond = pred_u.ne(_ic(0)) if pred_u.dtype != tg_dtypes.bool else pred_u
         if end_op.dst:
-          yt = run(then_b, cur_venv, cur_loops, cur_guards + (iop.arg.bound,), dict(cur_env))
-          ye = run(else_b, cur_venv, cur_loops, cur_guards, dict(cur_env))
+          yt = run(then_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, True),), dict(cur_env))
+          ye = run(else_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, False),), dict(cur_env))
           for out_ref, (_, tfn), (_, efn) in zip(end_op.dst, yt, ye):
-            cur_env[out_ref.id] = lambda f, r, c, _p=pcond, _t=tfn, _e=efn: _p.where(_t(f, r, c), _e(f, r, c))
+            cur_env[out_ref.id] = _memo_fn(lambda f, r, c, _p=pcond, _t=tfn, _e=efn: _p.where(_t(f, r, c), _e(f, r, c)))
         else:
-          run(then_b, cur_venv, cur_loops, cur_guards + (iop.arg.bound,), dict(cur_env))
+          run(then_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, True),), dict(cur_env))
           if else_b:
-            run(else_b, cur_venv, cur_loops, cur_guards, dict(cur_env))
+            run(else_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, False),), dict(cur_env))
     return yielded
 
   run(tree, root_venv, (), (), env)
@@ -917,6 +993,12 @@ def lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKerne
         opaque.append(f"could not invert output write offset {rec.offset} for {out}")
         continue
       solved_venv, local_f, cond = inv
+      for g_val, want_true in rec.guards:
+        gu = _lift_val(g_val, solved_venv)
+        gc = gu.ne(_ic(0)) if gu.dtype != tg_dtypes.bool else gu
+        if not want_true:
+          gc = gc.logical_not()
+        cond = _uop_simplify(cond & gc)
       _, _, captured = _eval_ir(p, tree, solved_venv, input_fns, opaque, capture_write=rec)
       if not captured:
         opaque.append(f"failed to capture write source for {out}")
@@ -961,19 +1043,22 @@ class TraceResult:
 def _output_to_face_fn(lk: LiftedKernel, idx: int):
   out_ref, out_uop, lshape = lk.program.outputs[idx], lk.outputs[idx], lk.shapes[idx]
   loop_ranges = tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(lshape))
+  # Wrap each kernel output as a pure Ops.STAGE boundary: inline_output flattens it for exact EQUAL,
+  # while probe=True memoizes each kernel's output once in O(sum kernel sizes) instead of O(product)!
+  fresh = tuple(_fresh_weak(sz) for sz in lshape)
+  stage_uop = out_uop.substitute(dict(zip(loop_ranges, fresh))).stage(*fresh, arg=StageOpts(device="NULL", removable=True))
 
   def fn(face: UOp, r: UOp, c: UOp) -> UOp:
     if out_ref.row_major:
-      subs = {loop_ranges[0]: r, loop_ranges[1]: _uop_simplify(face * _ic(16) + c)}
+      coords = (r, _uop_simplify(face * _ic(16) + c))
     elif len(out_ref.shape) >= 2:
       tc = _decode_face(face, out_ref.shape)
       coords = (*tc[:-2], _uop_simplify(tc[-2] * _ic(out_ref.rows) + r), _uop_simplify(tc[-1] * _ic(16) + c))
-      subs = dict(zip(loop_ranges, coords))
     else:
-      subs = {loop_ranges[0]: face, loop_ranges[1]: r, loop_ranges[2]: c}
-    return _uop_simplify(out_uop.substitute(subs))
+      coords = (face, r, c)
+    return stage_uop.index(*coords)
 
-  return fn
+  return _memo_fn(fn)
 
 
 def _symbolic_buf_for(x: MemRef) -> Buffer:
@@ -1051,9 +1136,13 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
     final_shapes.append(lshape)
     loop_ranges = tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(lshape))
     f, r, c = _logical_to_face(_ref_for(b, 0), loop_ranges)
-    final_uops.append(_finalize_uop(buf_exprs[id(b)](f, r, c), strip_casts=True))
+    # Keep kernel-output STAGE boundaries intact for O(N) staged probing; inline_output flattens them for EQUAL!
+    u = graph_rewrite(buf_exprs[id(b)](f, r, c), pm_push_ranges, bottom_up=True)
+    u = graph_rewrite(u, pm_strip_float_casts + symbolic)
+    final_uops.append(u)
 
-  spec = SpecGraph(tuple(final_uops), (), {}, tuple(final_shapes))
+  stages = tuple(dict.fromkeys(x for u in final_uops for x in u.toposort() if x.op is Ops.STAGE))
+  spec = SpecGraph(tuple(final_uops), stages, {}, tuple(final_shapes))
   return TraceResult(
     tuple(kernels),
     spec,

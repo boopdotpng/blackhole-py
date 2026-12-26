@@ -202,6 +202,25 @@ def where(p, x, y):
   return alu("select", p, x, y)
 
 
+def lane():
+  return lr.lane()
+
+
+def scalar(x, index=0, *, clamp=None):
+  """Read one int32/uint32 element from an L1 tile into an RV32 scalar Val (with optional bounds clamp)."""
+  if not isinstance(x, MemRef) or x.space != "L1" or x.dtype not in (dtypes.i32, dtypes.u32):
+    raise TypeError("scalar expects an i32/u32 L1 tile")
+  idx = val(index)
+  t = _current.get()
+  t.use(x)
+  t.scalar(idx)
+  limit = x.faces * x.rows * 16
+  if idx.vmin < 0 or idx.vmax >= limit:
+    raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
+  v = node("load_l1", (idx,), x, -(1 << 31), (1 << 31) - 1)
+  return v.clamp(*clamp) if clamp is not None else v
+
+
 class _Core:
   @property
   def id(self):

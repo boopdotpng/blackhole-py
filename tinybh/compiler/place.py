@@ -9,7 +9,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 
 from .select import InstPlan, copy_plan, pack_plan
-from .uop import MATH, PACK, ROLES, TX, DstCoord, Op, Row, Val, val
+from .uop import MATH, PACK, ROLES, TX, DstCoord, Op, Row, Val, op_load_refs, val
 
 
 @dataclass(frozen=True)
@@ -142,7 +142,7 @@ def _allocate(p, ops, groups):
   outputs = {groups[x.id]: x.id for x in p.outputs if x.id in groups}
   spans, values = {}, {}
   for i, o in enumerate(ops):
-    for x in (*o.dst, *o.src):
+    for x in (*o.dst, *o.src, *op_load_refs(o)):
       if x.space not in ("L1", "Dst") or x.id in args:
         continue
       k = groups.get(x.id, x.id)
@@ -217,7 +217,7 @@ def _accesses(p):
   for op in p.ops:
     if op.role is None:
       continue
-    for write, refs in enumerate((op.src, op.dst)):
+    for write, refs in enumerate(((*op.src, *op_load_refs(op)), op.dst)):
       for x in refs:
         if (s := p.placement.get(x.id)) is None:
           continue

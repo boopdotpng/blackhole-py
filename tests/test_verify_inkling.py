@@ -11,6 +11,7 @@ from tinybh import (
   EQUAL,
   PROBED_OK,
   Buffer,
+  Param,
   Row,
   Tensor,
   Tile,
@@ -26,12 +27,15 @@ from tinybh import (
   f32,
   fold,
   fpu,
+  i32,
   jit,
   kernel,
+  loop,
   noc,
   pack,
   rows,
   rsqrt,
+  scalar,
   sfpu,
   shard,
   sigmoid,
@@ -414,6 +418,60 @@ class TestInklingTP1ProjectionsAndMoE(unittest.TestCase):
 
     res = check(k_unembed, ref_unembed, narrow=True)
     self.assertEqual(res.verdict, EQUAL)
+
+  def test_embed_and_indirect_moe_with_scalar_clamp(self):
+    import numpy as np
+
+    @kernel(cores=1)
+    def k_embed(table: Tile[bf16, 64, 3, 3], tokens: Row[i32, 8], gamma: Tile[f32, 3, 3], pos: i32):
+      tok = scalar(noc.read(tokens[pos.clamp(0, 7)]), 0, clamp=(0, 63))
+      row = noc.read(table[tok])
+      def ss_step(r, acc):
+        vr = unpack.dst(row[r])
+        return acc + sfpu.sum(vr * vr)
+      inv = rsqrt(fold(3, dst.zeros((), face=1), ss_step) * (1.0 / WIDTH) + 1e-6).bcast(rows)
+      out = dram.alloc((3, 3), f32)
+      for r in loop(3):
+        out[r] = pack(unpack.dst(row[r]) * inv * unpack.dst(noc.read(gamma[r])))
+      return out
+
+    self.assertGreater(len(k_embed.compile().image), 0)
+    rng = np.random.default_rng(7)
+    pos_val = 4
+    res_emb = check(
+      k_embed,
+      lambda tbl, toks, g: ref_ink.rms(tbl.cast(f32)[toks[pos_val, 0, 0].clip(0, 63)].reshape(WIDTH)).reshape(48, 48) * g,
+      probe=True,
+      data={
+        0: rng.standard_normal((64, 48, 48)).astype(np.float32),
+        1: rng.integers(-5, 80, size=(8, 1, 16), dtype=np.int32),
+        2: rng.standard_normal((48, 48)).astype(np.float32),
+        "pos": pos_val,
+      },
+    )
+    self.assertEqual(res_emb.verdict, PROBED_OK)
+
+    @kernel(cores=8)
+    def k_moe_indirect(x: Row[bf16, 144], W: Tile[bfp4, 128, 144, 2], ids: Row[i32]):
+      out = dram.alloc((8, 2), f32, face=1)
+      e = core.id
+      expert = scalar(noc.read(ids), e, clamp=(0, 127))
+      out[e] = pack(
+        fold(144, dst.zeros((2,), face=1), lambda k, a: fpu.mvmul(a, unpack.b(noc.read(x[k])), unpack.a(noc.read(W[expert, k]), T=True), fidelity=1))
+      )
+      return out
+
+    self.assertGreater(len(k_moe_indirect.compile().image), 0)
+    res_ind = check(
+      k_moe_indirect,
+      lambda x, W, ids: (
+        x.cast(f32).reshape(1, 1, WIDTH)
+        @ W.cast(f32).reshape(128, 144, 16, 2, 16).permute(0, 1, 4, 3, 2).reshape(128, WIDTH, 32)[ids[0, 0, :8].clip(0, 127)]
+      ).reshape(8, 32),
+      probe=True,
+      samples=4,
+    )
+    self.assertEqual(res_ind.verdict, PROBED_OK)
 
 
 class TestInklingTP2AllReduceEquivalence(unittest.TestCase):

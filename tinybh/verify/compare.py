@@ -15,7 +15,7 @@ from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes
 
 from tinybh.runtime.buffer import Buffer
 from tinybh.runtime.grid import P150
-from tinybh.verify.lift import PrecisionNote, TraceResult, _logical_shape, trace
+from tinybh.verify.lift import PrecisionNote, TraceResult, _logical_shape, _pm_canonicalize_reduces, trace
 from tinybh.verify.tg import SpecGraph, _structural_key, lower_spec, param
 
 EQUAL = "EQUAL"
@@ -68,16 +68,18 @@ class CompareResult:
 
 # ---- Localized float64 UOp micro-prober (only used when probe=True) ----
 
-def _collect_params(uops: tuple[UOp, ...]) -> tuple[dict[int, int], dict[str, tuple[int, int]]]:
-  """Map buffer param slot -> flat element count, and scalar variable name -> (vmin, vmax)."""
-  params: dict[int, int] = {}
+def _collect_params(uops: tuple[UOp, ...]) -> tuple[dict[int, tuple[int, bool]], dict[str, tuple[int, int]]]:
+  """Map buffer param slot -> (flat element count, is_int), and scalar variable name -> (vmin, vmax)."""
+  params: dict[int, tuple[int, bool]] = {}
   scalars: dict[str, tuple[int, int]] = {}
   for root in uops:
     for u in root.toposort():
       if u.op is Ops.PARAM:
         if u.arg.slot >= 0:
           sz = int(u.src[0].arg) if u.src and u.src[0].op is Ops.CONST else 1
-          params[u.arg.slot] = max(params.get(u.arg.slot, 0), sz)
+          is_int = tg_dtypes.is_int(u.arg.dtype)
+          prev_sz = params[u.arg.slot][0] if u.arg.slot in params else 0
+          params[u.arg.slot] = (max(prev_sz, sz), is_int)
         elif u.arg.name is not None and u.arg.vmin_vmax is not None:
           scalars[u.arg.name] = u.arg.vmin_vmax
   return params, scalars
@@ -96,6 +98,9 @@ def _eval_uop_f64(
     for n in u.toposort():
       if n.op is Ops.RANGE:
         _free[n] = (n,)
+      elif n.op is Ops.STAGE:
+        bound = set(n.src[1:])
+        free[n] = tuple(r for r in free[n.src[0]] if r not in bound)
       elif n.op is Ops.REDUCE:
         bound = set(n.src[1:])
         _free[n] = tuple(r for r in _free[n.src[0]] if r not in bound)
@@ -121,9 +126,18 @@ def _eval_uop_f64(
     elif op is Ops.PARAM:
       res = arrays[node.arg.slot] if node.arg.slot >= 0 else scalars[node.arg.name]
     elif op is Ops.INDEX:
-      arr = go(node.src[0], e)
-      idx = int(go(node.src[1], e))
-      res = float(arr[idx])
+      base = node.src[0]
+      if base.op is Ops.STAGE:
+        # Evaluate staged intermediate at the requested coordinates (memoized by (stage, coords)!)
+        st_rngs = base.src[1:]
+        st_coords = [int(go(a, e)) for a in node.src[1:]]
+        sub_e = {**e, **dict(zip(st_rngs, st_coords))}
+        res = go(base.src[0], sub_e)
+      else:
+        arr = go(base, e)
+        idx = int(go(node.src[1], e))
+        v = arr[idx]
+        res = float(v) if tg_dtypes.is_float(node.dtype) else int(v)
     elif op is Ops.CAST:
       v = go(node.src[0], e)
       if tg_dtypes.is_float(node.dtype):
@@ -164,9 +178,11 @@ def _eval_uop_f64(
       x = float(go(node.src[0], e))
       res = 0.0 if x < -1022.0 else (float("inf") if x > 1023.0 else 2.0**x)
     elif op is Ops.LOG2:
-      res = math.log2(float(go(node.src[0], e)))
+      x = float(go(node.src[0], e))
+      res = float("-inf") if x == 0.0 else (float("nan") if x < 0.0 else math.log2(x))
     elif op is Ops.SQRT:
-      res = math.sqrt(float(go(node.src[0], e)))
+      x = float(go(node.src[0], e))
+      res = float("nan") if x < 0.0 else math.sqrt(x)
     elif op is Ops.MAX:
       res = max(go(node.src[0], e), go(node.src[1], e))
     elif op is Ops.CMPLT:
@@ -255,6 +271,9 @@ def _probe_pair(
     for n in root.toposort():
       if n.op is Ops.RANGE:
         free[n] = (n,)
+      elif n.op is Ops.STAGE:
+        bound = set(n.src[1:])
+        free[n] = tuple(r for r in free[n.src[0]] if r not in bound)
       elif n.op is Ops.REDUCE:
         bound = set(n.src[1:])
         free[n] = tuple(r for r in free[n.src[0]] if r not in bound)
@@ -266,11 +285,41 @@ def _probe_pair(
         free[n] = tuple(seen)
     return free
 
+  # Collect finite float thresholds from comparisons in both UOps so branch sides are always exercised.
+  thresh_vals: list[float] = []
+  for root in (want, got):
+    for n in root.toposort():
+      if n.op in (Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE):
+        for s in n.src:
+          if s.op is Ops.CONST and isinstance(s.arg, float) and math.isfinite(s.arg) and abs(s.arg) < 1e6:
+            c = float(s.arg)
+            thresh_vals.extend((c + 1.0, c - 1.0))
+
+  def _draw_inputs(trial: int):
+    if flat_data is not None:
+      return flat_data, scalar_data
+    if trial == 0:
+      arrs = {
+        slot: ([rng.randint(0, 127) for _ in range(sz)] if is_int else [rng.uniform(-1.5, 1.5) for _ in range(sz)])
+        for slot, (sz, is_int) in p_sizes.items()
+      }
+    else:
+      pool = thresh_vals or [-25.0, 25.0]
+      arrs = {
+        slot: (
+          [rng.randint(-5, 200) for _ in range(sz)] if is_int
+          else [pool[j % len(pool)] if (j % 2 == 0) else rng.uniform(-3.0, 3.0) for j in range(sz)]
+        )
+        for slot, (sz, is_int) in p_sizes.items()
+      }
+    scs = {name: rng.randint(lo, hi) for name, (lo, hi) in s_bounds.items()}
+    return arrs, scs
+
   w_free, g_free = _build_free(want), _build_free(got)
   max_err = 0.0
+  finite_ok = 0
   for trial in range(run_trials):
-    arrays = flat_data if flat_data is not None else {slot: [rng.uniform(-1.5, 1.5) for _ in range(sz)] for slot, sz in p_sizes.items()}
-    sc_vals = scalar_data if scalar_data is not None else {name: rng.randint(lo, hi) for name, (lo, hi) in s_bounds.items()}
+    arrays, sc_vals = _draw_inputs(trial)
     w_memo, g_memo = {}, {}
     for coord in coords:
       w_env = {want_loops[i]: coord[i] for i in range(len(coord)) if i in want_loops}
@@ -280,23 +329,26 @@ def _probe_pair(
       if math.isnan(wv) != math.isnan(gv) or math.isinf(wv) != math.isinf(gv):
         return False, f"COUNTEREXAMPLE at coord={coord} trial={trial}: want={wv!r}, got={gv!r}"
       if not math.isnan(wv) and not math.isinf(wv):
+        finite_ok += 1
         err = abs(wv - gv)
         scale = max(1.0, abs(wv), abs(gv))
         max_err = max(max_err, err / scale)
         if err > tol * scale:
           return False, f"COUNTEREXAMPLE at coord={coord} trial={trial}: want={wv:.8g}, got={gv:.8g} (rel_err={err/scale:.2e} > tol={tol:.1e})"
+  if finite_ok == 0:
+    return False, "COUNTEREXAMPLE: all probed values were non-finite (NaN/Inf)"
   return True, f"max_rel_err={max_err:.2e} across {run_trials}x{len(coords)} probes"
 
 
 # ---- SpecGraph equivalence & precision checking ----
 
 def _f32_const(c: UOp) -> UOp | None:
-  if tg_dtypes.is_float(c.dtype) and isinstance(c.arg, float) and math.isfinite(c.arg):
+  if tg_dtypes.is_float(c.dtype) and isinstance(c.arg, float) and math.isfinite(c.arg) and c.arg != 0.0:
     try:
       r = struct.unpack("<f", struct.pack("<f", c.arg))[0]
     except OverflowError:
       return None
-    if r != c.arg:
+    if r != 0.0 and r != c.arg:
       return UOp.const(r, c.dtype)
   return None
 
@@ -318,7 +370,7 @@ def _compare_specs(
   probed_notes = []
   for i in range(len(want_spec.outputs)):
     w = graph_rewrite(want_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
-    g = graph_rewrite(got_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
+    g = graph_rewrite(got_spec.inline_output(i, strip_casts=True), _pm_canonicalize_reduces + _pm_f32_consts)
     if _structural_key(w) is _structural_key(g):
       continue
     if not probe:
@@ -326,7 +378,7 @@ def _compare_specs(
         f"{UNKNOWN} at output {i} {want_spec.shapes[i]}: indexed expressions do not match "
         "(pass probe=True for localized float64 micro-probing)"
       )
-    ok, msg = _probe_pair(w, g, want_spec.shapes[i], tol=tol, samples=samples, data=data)
+    ok, msg = _probe_pair(want_spec.outputs[i], got_spec.outputs[i], want_spec.shapes[i], tol=tol, samples=samples, data=data)
     if not ok:
       raise ValueError(f"{DIFFERENT} at output {i} {want_spec.shapes[i]}: {msg}")
     probed_notes.append(f"out[{i}]: {msg}")
@@ -377,6 +429,34 @@ def _build_ref_spec(ref, tr: TraceResult, args: tuple) -> SpecGraph:
     out = ref(*sym_args)
     return out if isinstance(out, SpecGraph) else lower_spec(out, strip_casts=True)
   raise TypeError(f"unsupported reference type {type(ref).__name__}")
+
+
+def grad_spec(fwd_fn, *, wrt: tuple[int, ...] | None = None, return_loss: bool = True):
+  """Turn a forward-only `Tensor` function `(*inputs) -> scalar_loss` into a reference using `loss.backward()`."""
+  def ref(*sym_args: Tensor):
+    targets = tuple(sym_args[i] for i in (range(len(sym_args)) if wrt is None else wrt))
+    for t in targets:
+      t.requires_grad = True
+    loss = fwd_fn(*sym_args)
+    loss.backward()
+    grads = tuple(t.grad for t in targets)
+    return (loss, *grads) if return_loss else (grads[0] if len(grads) == 1 else grads)
+  return ref
+
+
+def vjp_spec(fwd_fn, *, wrt: tuple[int, ...] | None = None, return_out: bool = False):
+  """Turn a forward-only `Tensor` function `(*inputs) -> out` into a VJP reference `(dout, *inputs) -> grads` via `.backward()`."""
+  def ref(dout: Tensor, *sym_args: Tensor):
+    targets = tuple(sym_args[i] for i in (range(len(sym_args)) if wrt is None else wrt))
+    for t in targets:
+      t.requires_grad = True
+    out = fwd_fn(*sym_args)
+    (out * dout).sum().backward()
+    grads = tuple(t.grad for t in targets)
+    if return_out:
+      return (out, *grads)
+    return grads[0] if len(grads) == 1 else grads
+  return ref
 
 
 def check(
