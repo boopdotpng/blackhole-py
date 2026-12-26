@@ -33,8 +33,10 @@ class TestViz(unittest.TestCase):
     self.assertTrue(len(vk.slots) > 0)
     self.assertTrue(len(vk.channels) > 0)
     self.assertEqual(len(vk.streams), 5)
-    # Attention unpacks f32 probabilities to SrcB -> TF32 truncation note must be captured!
-    self.assertTrue(any(n["kind"] == "truncation" for n in vk.stats["precisions"]))
+    # Attention unpacks f32 probabilities to SrcB for MVMUL -> HW TF32 info note (not a truncation warning).
+    self.assertTrue(any(n["kind"] == "info" and "tf32" in n["msg"] for n in vk.stats["precisions"]))
+    # Loop-scoped TRISC<->TRISC channels now use HW semaphores instead of L1 spin-poll counters!
+    self.assertTrue(any(c["transport"] == "sem" and c["scope"] for c in vk.channels))
 
     data = {"version": 3, "level": 1, "kernels": dict(viz._KERNELS), "events": [], "markers": []}
     rows = viz._group_rows(data)

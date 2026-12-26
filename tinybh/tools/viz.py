@@ -191,11 +191,22 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
     return []
   from tinybh.autogen import cfg
   from tinybh.compiler.select import LanePlan, MatrixPlan, MovePlan, fmt
+  from tinybh.dtype import dtypes
+
+  users: dict[int, list] = {}
+  for o in p_select.ops:
+    for x in o.src:
+      users.setdefault(x.id, []).append(o)
 
   notes = []
   for o in p_select.ops:
     if o.kind == "MOVE" and isinstance(o.arg, MovePlan) and o.arg.source is not o.arg.target:
-      notes.append(dict(op=o.id, kind="truncation", msg=f"{o.arg.source.name} -> {o.arg.target.name} ({o.arg.transform})", origin=_short_origin(o.origin)))
+      # Only flag narrowing/truncation (never widening like bf16 -> f32).
+      if o.arg.source is dtypes.f32 and o.arg.target is dtypes.tf32:
+        mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))
+        kind = "info" if mma_only else "truncation"
+        msg = f"f32 -> tf32 (Src{o.dst[0].space} 19b HW format)" if mma_only else f"{o.arg.source.name} -> {o.arg.target.name} ({o.arg.transform})"
+        notes.append(dict(op=o.id, kind=kind, msg=msg, origin=_short_origin(o.origin)))
     elif o.kind == "FPU" and isinstance(o.arg, MatrixPlan) and o.arg.kind == "mma":
       b, a = o.src[-2:]
       best, _ = cfg.fidelity_plan(fmt(a.dtype), fmt(b.dtype))

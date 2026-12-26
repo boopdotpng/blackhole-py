@@ -169,11 +169,11 @@ class _Core:
 
   @property
   def x(self):
-    return self.id // _current.get().grid.rows
+    return node("special", (), "x", 0, _current.get().grid.cols - 1)
 
   @property
   def y(self):
-    return self.id % _current.get().grid.rows
+    return node("special", (), "y", 0, _current.get().grid.rows - 1)
 
 
 core = _Core()
@@ -533,7 +533,7 @@ def _coverage(p):
     (out,) = op.dst
     runs = written[out.id]
     for cid in range(p.cores):
-      env = {("special", "id"): cid}
+      env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
       visit(op.scope)
   for x in p.outputs:
     cursor = 0

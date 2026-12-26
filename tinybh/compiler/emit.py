@@ -11,7 +11,7 @@ from tinybh.runtime import abi
 from .hazard import Scoreboard, check_words
 from .select import fmt
 from .split import COUNTERS, check_streams, semaphore
-from .uop import BRISC, UNPACK
+from .uop import BRISC, MATH, UNPACK
 
 
 class Stream(RV32Builder):
@@ -67,6 +67,7 @@ class Emitter(Stream):
     self.p = p
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
     self.indices, self.control = {}, []
+    self.scalar_stack = [{}]
     self.dma_dirty, self.region_dirty, self.region_forget = False, [], []
 
   def _drain_dma(self):
@@ -79,15 +80,31 @@ class Emitter(Stream):
       return self.li(v)
     if v.op == "const":
       return self.li(v.arg)
-    if v.op == "special":
-      return self.ld(ZERO, abi.CORE_ID)
     if v.op == "index":
       return self.indices[v.arg]
+    key = id(v)
+    for scope in reversed(self.scalar_stack):
+      if (hit := scope.get(key)) is not None and hit[0] is v:
+        return hit[1]
+    res = self._scalar(v)
+    self.scalar_stack[-1][key] = (v, res)
+    return res
+
+  def _scalar(self, v):
+    if v.op == "special":
+      return self.ld(ZERO, {"id": abi.CORE_ID, "x": abi.CORE_X, "y": abi.CORE_Y}[v.arg])
     if v.op == "clamp":
       x, lo, hi = v.src
-      from .dsl import where
-
-      return self.scalar(where(x < lo, lo, where(x > hi, hi, x)))
+      xv = self.scalar(x)
+      if x.vmin < lo.arg:
+        lov = self.scalar(lo)
+        m = self.op("sub", ZERO, self.op("slt", xv, lov))
+        xv = self.op("xor", xv, self.op("and", m, self.op("xor", lov, xv)))
+      if x.vmax > hi.arg:
+        hiv = self.scalar(hi)
+        m = self.op("sub", ZERO, self.op("slt", hiv, xv))
+        xv = self.op("xor", xv, self.op("and", m, self.op("xor", hiv, xv)))
+      return xv
     if v.op == "mul":
       a, b = v.src
       if b.op == "const" and b.arg > 0 and (b.arg & (b.arg - 1)) == 0:
@@ -125,7 +142,7 @@ class Emitter(Stream):
     if o.kind == "MOVE":
       x, y = o.src[0], o.dst[0]
       if o.arg.transform == "widen":
-        return (cfg.MATH.fp32_dst_acc(1), cfg.THREAD.dst_offset(0), *cfg.addr_mod_sets(0)), ()
+        return (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0)), ()
       unit, direct = int(y.space == "B"), y.space == "Dst"
       up = cfg.UNPACK[unit]
       f = cfg.DTYPE_FMT[fmt(o.arg.source)]
@@ -168,15 +185,25 @@ class Emitter(Stream):
         sets = (*sets, pc.l1_dest_addr((self.p.placement[y.id].at + y.stride * y.offset.arg) // 16 - 1))
       return sets, dyn
     if o.kind == "FPU":
-      return (cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1), *o.arg.config), ()
+      return (cfg.MATH.fp32_dst_acc(1), *o.arg.config), ()
     if o.kind in ("MAP", "REDUCE"):
-      sets = [cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1)]
+      sets = [cfg.MATH.fp32_dst_acc(1)]
       if o.kind == "MAP" and not isinstance(o.arg, str):
         (x,) = o.dst
         if x.rows == 16 and o.arg.lane is None and len(o.arg.words) * x.faces * 16 // o.arg.stride >= 48 and len(o.arg.words) > 1:
           sets.extend(cfg.addr_mod_sets(7, dst_incr=o.arg.stride))
       return tuple(sets), ()
     return (), ()
+
+  def _loop_needs_drain(self, body_ops, forget):
+    if forget or self.score.prev is not None:
+      return True
+    # Pure single-engine FPU/UNPACK/PACK loops with no CFG writes or counter signals need no boundary drain.
+    if self.role == MATH:
+      return any(b.kind in ("MAP", "REDUCE") and b.arg != "zeroacc" for b in body_ops) or any(
+        b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter" for b in body_ops
+      )
+    return True
 
   def region(self, o, body_ops=()):
     r = o.arg
@@ -200,14 +227,17 @@ class Emitter(Stream):
           forget = set(seen) | varying
       if hoist:
         self.score.configure(*hoist)
-      self.score.boundary(forget=forget)
-      self.region_forget.append(forget)
+      drain = o.kind == "IF" or self._loop_needs_drain(body_ops, forget)
+      if drain:
+        self.score.boundary(forget=forget)
+      self.region_forget.append((forget, drain))
       n, start, end = self.scalar(r.bound), self.label(), self.label()
       if r.index is not None:
         i = self.indices[r.opener] = self.vreg()
         self.emit(RInst("li", i, imm=0))
       self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
       self.emit(RInst("label", label=start))
+      self.scalar_stack.append({})
       self.control.append((n, start, end))
       self.region_dirty.append([self.dma_dirty, False])
       if o.kind == "RANGE" and r.bound.vmax > 1 and any(b.kind == "COPY" for b in body_ops):
@@ -216,7 +246,10 @@ class Emitter(Stream):
         if not any(b.kind == "SIGNAL" for b in body_ops[last_dma + 1 :]):
           self.dma_dirty = True
     elif o.kind == "ELSE":
-      self.score.boundary(forget=self.region_forget[-1])
+      forget, drain = self.region_forget[-1]
+      if drain:
+        self.score.boundary(forget=forget)
+      self.scalar_stack[-1] = {}
       entry_dirty, _ = self.region_dirty[-1]
       self.region_dirty[-1][1] |= self.dma_dirty
       self.dma_dirty = entry_dirty
@@ -226,8 +259,10 @@ class Emitter(Stream):
       self.emit(RInst("label", label=end))
       self.control.append((n, start, done))
     else:
-      forget = self.region_forget.pop()
-      self.score.boundary(forget=forget)
+      forget, drain = self.region_forget.pop()
+      if drain:
+        self.score.boundary(forget=forget)
+      self.scalar_stack.pop()
       entry_dirty, branch_dirty = self.region_dirty.pop()
       self.dma_dirty = self.dma_dirty or branch_dirty or (entry_dirty and r.bound.vmin == 0)
       n, start, end = self.control.pop()
@@ -315,7 +350,7 @@ class Emitter(Stream):
   def unpack(self, o):
     x, y = o.src[0], o.dst[0]
     if o.arg.transform == "widen":
-      self.score.configure(cfg.MATH.fp32_dst_acc(1), cfg.THREAD.dst_offset(0), *cfg.addr_mod_sets(0))
+      self.score.configure(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0))
       for i in range(x.faces):
         for j in range(0, x.rows, 8):
           self.score.tx(tt.MOVA2D(src=16 * i + j, rows=2, dst=self.row(y) + 16 * i + j))
@@ -444,7 +479,7 @@ class Emitter(Stream):
   def compute(self, o):
     (x,) = o.dst
     row = self.row(x)
-    self.score.configure(cfg.THREAD.dst_offset(0), cfg.MATH.fp32_dst_acc(1))
+    self.score.configure(cfg.MATH.fp32_dst_acc(1))
     if o.kind == "FPU":
       self.score.configure(*o.arg.config)
       self.score.tx(*(w.replace(dst=row) if hasattr(w, "dst") else w for w in o.arg.words))
@@ -494,6 +529,9 @@ class Emitter(Stream):
       self.score.tx(*([tt.SFPNOP()] * plan.drain))
 
   def run(self, stream):
+    # Initialize MATH dst_offset once (never mutated by current single-half Dst lowering).
+    if self.role == MATH and any(o.kind in ("FPU", "MAP", "REDUCE") or (o.kind == "MOVE" and o.arg.transform == "widen") for o in stream):
+      self.score.configure(cfg.THREAD.dst_offset(0))
     # A single SFPU body owns all LRegs. Its constants and macro templates
     # survive every trip, including skipped branches and intervening FPU work.
     self.hoisted = set()

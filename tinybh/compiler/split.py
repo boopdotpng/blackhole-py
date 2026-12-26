@@ -1,13 +1,14 @@
 """Project matched regions and split each ordered SYNC into two endpoints."""
 
 from dataclasses import dataclass, replace
+from math import prod
 
 from tinybh.autogen import tensix as tt
 from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, L1Overflow
 
 from .hazard import check_words
 from .place import check_schedule
-from .uop import ROLES, UNPACK
+from .uop import MATH, ROLES, UNPACK
 
 # Two private StreamDesc records followed by pairs of producer/consumer counters.
 COUNTERS = KERNEL_CTRL + 160
@@ -18,6 +19,36 @@ class Channel:
   kind: str
   slot: int
   credits: int = 0
+
+
+def _sem_bound(p, target):
+  """Upper bound on (posts - waits) for a TRISC<->TRISC SYNC so 4-bit HW semaphores (max=15) never overflow."""
+  s = target.arg
+  if min(s.src, s.dst) < UNPACK or s.credits:
+    return 16
+  if not target.scope:
+    return 1
+  loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+  trips = prod(loops[k] for k in target.scope if k in loops)
+  if trips <= 15:
+    return trips
+  # Check for a reverse happens-before cycle dst -> src in the same scope (including HW DValid).
+  edges = []
+  for o in p.ops:
+    if o.scope != target.scope:
+      continue
+    if o.kind == "SYNC":
+      edges.append((o.arg.src, o.arg.dst, o.arg.credits))
+    elif o.kind == "MOVE" and o.dst and o.dst[0].space in ("A", "B"):
+      edges.append((UNPACK, MATH, 0))
+      edges.append((MATH, UNPACK, 1))
+  dist = {s.dst: 0}
+  for _ in range(5):
+    for u, v, w in edges:
+      if u in dist and dist[u] + w < dist.get(v, 16):
+        dist[v] = dist[u] + w
+  rev = dist.get(s.src, 16)
+  return min(trips, s.credits + rev + 1)
 
 
 def split(p):
@@ -31,7 +62,7 @@ def split(p):
     if o.kind == "SYNC":
       s = o.arg
       roles = s.src, s.dst
-      if min(roles) >= UNPACK and not o.scope and sem < 8 and not s.credits:
+      if min(roles) >= UNPACK and sem < 8 and not s.credits and _sem_bound(p, o) <= 15:
         channels[o.id] = Channel("sem", sem)
         sem += 1
       else:
@@ -110,7 +141,7 @@ def check_streams(p):
       continue
     ch = links[o.id]
     if ch.kind == "sem":
-      if ch.credits or o.scope or min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8:
+      if ch.credits or min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8 or _sem_bound(p, o) > 15:
         raise ValueError("invalid semaphore")
     elif ch.kind != "counter" or not COUNTERS <= ch.slot <= KERNEL_CTRL + CTRL_MAX - 8 or ch.slot % 8:
       raise ValueError("invalid counter")

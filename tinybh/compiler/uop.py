@@ -100,7 +100,9 @@ class Val:
   def clamp(self, lo, hi):
     if lo > hi:
       raise ValueError("empty clamp")
-    return node("clamp", (self, val(lo), val(hi)), None, lo, hi)
+    if self.vmin >= lo and self.vmax <= hi:
+      return self
+    return node("clamp", (self, val(lo), val(hi)), None, max(lo, self.vmin), min(hi, self.vmax))
 
   def evaluate(self, env):
     if not self.src:
