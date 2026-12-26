@@ -20,20 +20,14 @@ from tinybh.runtime.graph import Param, _capture
 
 from .uop import (
   BRISC,
-  CFG,
   MATH,
   NCRISC,
   PACK,
-  RELEASE,
-  TX,
   UNPACK,
-  Base,
-  DstCoord,
   KernelProgram,
   MemRef,
   Op,
   Region,
-  Row as DstRow,
   alu,
   has_param,
   node,
@@ -269,13 +263,6 @@ class dst:
     return t.emit("MAP", dst=(t.new("Dst", _tuple(shape), dtype, face),), arg="zero", role=MATH)
 
 
-@dataclass(frozen=True)
-class Block:
-  kind: str
-  body: tuple
-  inplace: bool = False
-
-
 def _move(space, x, T=False):
   t = _current.get()
   if x.space != "L1":
@@ -409,99 +396,6 @@ def pack(x, *, dtype=None, stages=1, relu=False):
   if dtype is dtypes.bf16 and x.dtype is dtypes.f32:
     x = lane_map("round_bf16", x)
   return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, stages=stages),), relu, PACK)
-
-
-class TxBlock:
-  """Inline relocatable Tensix instruction block inside a functional SSA @kernel."""
-
-  def __init__(self, trace, role, kind, srcs, out, inplace=False):
-    self._trace, self._role, self._kind = trace, role, kind
-    self._srcs, self.out, self._inplace = srcs, out, inplace
-    self._allowed = {out.id, *(x.id for x in srcs)}
-    self.body = []
-    self.release = RELEASE
-    self.unit = int(out.space == "B")
-
-  def row(self, ref=None):
-    x = self.out if ref is None else ref
-    if not isinstance(x, MemRef) or x.space != "Dst" or x.id not in self._allowed:
-      raise ValueError(f"{x} is not a declared Dst operand of this tx block")
-    return DstRow(x, 0)
-
-  def dst_z(self, ref):
-    return DstCoord(self.row(ref).ref, "z")
-
-  def dst_w(self, ref):
-    return DstCoord(self.row(ref).ref, "w")
-
-  def cfg(self, *settings):
-    self.body.append(CFG(settings))
-
-  def base(self, field, ref=None):
-    x = (self._srcs[0] if self._role == UNPACK else self.out) if ref is None else ref
-    if not isinstance(x, MemRef) or x.space != "L1" or x.id not in self._allowed:
-      raise ValueError(f"{x} is not a declared L1 operand of this tx block")
-    self.body.append(Base(field, x))
-
-  def emit(self, ctor, **kw):
-    self.body.append(TX(ctor, tuple(kw.items())))
-
-  def tx(self, *words):
-    for w in words:
-      self.body.append(TX(lambda _w=w: _w))
-
-  def __enter__(self):
-    return self
-
-  def __exit__(self, exc_type, *_):
-    if exc_type is None:
-      self._trace.emit("TX", self._srcs, (self.out,), Block(self._kind, tuple(self.body), self._inplace), self._role)
-
-
-class tx:
-  """Inline raw Tensix blocks inside @kernel: compiler owns placement, KPN SYNCs, and missing hazards."""
-
-  @staticmethod
-  def unpack(x, *, out=None, space="A", dtype=None, shape=None, rows=None):
-    if x.space != "L1":
-      raise TypeError("tx.unpack requires an L1 input")
-    if space not in ("A", "B", "Dst"):
-      raise ValueError("tx.unpack space must be 'A', 'B', or 'Dst'")
-    t = _current.get()
-    if isinstance(out, Buffer):
-      out_ref = t.new(space, out.shape, out.dtype, out.face[0], valid=out.valid)
-    else:
-      out_ref = t.new(space, _tuple(shape) if shape is not None else x.shape, dtype or x.dtype, rows or x.rows, valid=x.valid)
-    return TxBlock(t, UNPACK, "unpack", (x,), out_ref)
-
-  @staticmethod
-  def math(*inputs, out=None, update=None, space="Dst", dtype=dtypes.f32, shape=None, rows=None):
-    t = _current.get()
-    srcs = ((update,) if update is not None else ()) + inputs
-    if any(not isinstance(x, MemRef) or x.space not in ("Dst", "A", "B") for x in srcs):
-      raise TypeError("tx.math inputs must be Dst, SrcA, or SrcB values")
-    if update is not None and update.space != "Dst":
-      raise TypeError("tx.math update= requires a Dst value")
-    if update is not None:
-      out_ref = t.like(update)
-    elif isinstance(out, Buffer):
-      out_ref = t.new(space, out.shape, out.dtype, out.face[0], valid=out.valid)
-    elif out is not None:
-      out_ref = t.new(space, _tuple(out), dtype, rows or 16)
-    elif srcs:
-      out_ref = t.new(space, _tuple(shape) if shape is not None else srcs[0].shape, dtype, rows or srcs[0].rows, valid=srcs[0].valid)
-    else:
-      out_ref = t.new(space, _tuple(shape) if shape is not None else (), dtype, rows or 16)
-    return TxBlock(t, MATH, "math", srcs, out_ref, inplace=update is not None)
-
-  @staticmethod
-  def pack(x, *, dtype=None, stages=1):
-    if x.space != "Dst":
-      raise TypeError("tx.pack expects Dst")
-    if type(stages) is not int or stages < 1:
-      raise ValueError("invalid ring depth")
-    t = _current.get()
-    return TxBlock(t, PACK, "pack", (x,), t.like(x, "L1", dtype=dtype or x.dtype, stages=stages))
 
 
 class Kernel:

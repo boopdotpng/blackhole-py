@@ -1,5 +1,6 @@
 """Bind physical addresses and symbolic TX operands, then link five PIC entries."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 
 from tinybh.asm import S0, ZERO, RInst, RV32Builder, assemble_rv32
@@ -10,11 +11,11 @@ from tinybh.runtime import abi
 from .hazard import Scoreboard, check_words
 from .select import InstPlan
 from .split import COUNTERS, check_streams, semaphore
-from .uop import BRISC, CFG, MATH, TX, UNPACK, Base, Row
+from .uop import BRISC, MATH, TX, UNPACK, Base
 
 
 class Stream(RV32Builder):
-  """One physical entry. RV32Builder supplies RV and firmware operations."""
+  """One physical core stream: Tensix (.ten/.cfg) on TRISCs, NoC (.read/.write) on BRISC/NCRISC, no RV32 required."""
 
   def __init__(self, role):
     super().__init__()
@@ -24,15 +25,77 @@ class Stream(RV32Builder):
 
   def word(self, w):
     if self.role < UNPACK:
-      raise ValueError("only TRISCs can issue TX")
+      raise ValueError("only TRISCs can issue Tensix instructions")
     self.audit.append(w)
     self.words(tt.inline(int(w)))
 
-  def tx(self, *words):
+  def ten(self, *words):
     self.score.tx(*words)
 
   def cfg(self, *settings):
     self.score.configure(*settings)
+
+  def _noc_stream(self, arg, local, nbytes, off=0, post_addr=0, post_val=0):
+    if self.role >= UNPACK:
+      raise ValueError("only BRISC/NCRISC can issue NoC transfers")
+    desc = abi.KERNEL_CTRL + 80 * self.role
+    for i, v in enumerate(
+      (
+        self.op("addi", S0, imm=8 * arg),
+        self.li(off),
+        ZERO,
+        self.li(local),
+        self.li(nbytes),
+        self.li(1),
+        self.li(1),
+        ZERO,
+        self.li(post_addr),
+        self.li(post_val),
+      )
+    ):
+      self.st(ZERO, v, desc + i * 4)
+    self.emit(RInst("fence"))
+    self.fw.stream(desc)
+
+  def read(self, arg, to, nbytes, *, off=0, post_addr=0, post_val=0):
+    self._noc_stream(arg, to, nbytes, off, post_addr, post_val)
+
+  def write(self, src, arg, nbytes, *, off=0, post_addr=0, post_val=0):
+    self._noc_stream(arg, src, nbytes, off, post_addr, post_val)
+
+  def signal(self, addr, value=1):
+    if self.role >= UNPACK:
+      self.score.boundary(forget=())
+      pc = self.li(cfg.PC_BUF)
+      self.st(pc, ZERO, 4)
+      self.op("andi", self.ld(pc, 4), imm=0)
+    else:
+      self.fw.drain()
+    self.st(ZERO, self.li(value), addr)
+    self.emit(RInst("fence"))
+
+  def wait(self, addr, target=1):
+    if self.role < UNPACK:
+      self.fw.wait(addr, target)
+    else:
+      top, tgt = self.label(), self.li(target)
+      self.emit(RInst("label", label=top))
+      self.emit(RInst("fence"))
+      self.emit(RInst("blt", rs1=self.ld(ZERO, addr), rs2=tgt, label=top))
+      self.emit(RInst("fence"))
+
+  @contextmanager
+  def loop(self, n):
+    i, lim, top, end = self.vreg(), self.li(n), self.label(), self.label()
+    self.emit(RInst("li", i, imm=0))
+    self.emit(RInst("beq", rs1=lim, rs2=ZERO, label=end))
+    self.emit(RInst("label", label=top))
+    yield i
+    if self.role >= UNPACK:
+      self.score.boundary()
+    self.emit(RInst("addi", i, i, imm=1))
+    self.emit(RInst("blt", rs1=i, rs2=lim, label=top))
+    self.emit(RInst("label", label=end))
 
   def assemble(self):
     check_words(self.audit)
@@ -146,9 +209,9 @@ class Emitter(Stream):
 
   def _op_cfg(self, o):
     """Static CFG sets and dynamic fields directly from the selected InstPlan."""
-    if o.exact is not None or not isinstance(o.arg, InstPlan):
+    if not isinstance(o.arg, InstPlan):
       return (), ()
-    sets, dyn = list(o.arg.cfg), list(o.arg.dyn_cfg)
+    sets, dyn = list(o.arg.cfg), []
     for item in o.arg.body:
       if isinstance(item, Base):
         if item.ref.space == "Dst":
@@ -247,7 +310,7 @@ class Emitter(Stream):
   def channel(self, o):
     c, signal = o.arg, o.kind == "SIGNAL"
     if c.kind == "sem":
-      self.score.tx(*(semaphore(o) if o.exact is None else o.exact))
+      self.score.tx(*semaphore(o))
       return
     if signal:
       if self.role >= UNPACK:
@@ -335,10 +398,10 @@ class Emitter(Stream):
 
   def _bind_body(self, plan, *, add_off=0):
     row_of = (lambda ref: self.row(ref) + add_off) if add_off else self.row
-    return [it.bind(row_of, plan.release) if isinstance(it, TX) else it for it in plan.body]
+    return [it.bind(row_of) if isinstance(it, TX) else it for it in plan.body]
 
   def _repeat_spec(self, o):
-    if o.exact is not None or not isinstance(o.arg, InstPlan) or o.arg.repeat is None:
+    if not isinstance(o.arg, InstPlan) or o.arg.repeat is None:
       return None
     (x,) = o.dst
     stride, _, lane = o.arg.repeat
@@ -395,10 +458,7 @@ class Emitter(Stream):
     self.score.tx(tt.SETRWC(mask=4))
 
   def emit_plan(self, o):
-    """Unified TRISC emitter for MOVE, FPU, MAP, REDUCE, PACK, and inline TX blocks."""
-    if o.exact is not None:
-      self.score.tx(*o.exact)
-      return
+    """Unified TRISC emitter for MOVE, FPU, MAP, REDUCE, and PACK."""
     plan = o.arg
     if plan.cfg:
       self.score.configure(*plan.cfg)
@@ -421,12 +481,10 @@ class Emitter(Stream):
         self.score.tx(*([tt.SFPNOP()] * drain))
       return
     for item in plan.body:
-      if isinstance(item, CFG):
-        self.score.configure(*item.settings)
-      elif isinstance(item, Base):
+      if isinstance(item, Base):
         self.base(item.field, item.ref)
       elif isinstance(item, TX):
-        self.score.tx(item.bind(self.row, plan.release))
+        self.score.tx(item.bind(self.row))
       else:
         self.score.tx(item)
 

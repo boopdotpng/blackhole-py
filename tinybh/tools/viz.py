@@ -168,7 +168,6 @@ def _op_dict(o) -> dict[str, Any]:
     arg=arg,
     text=str(o),
     origin=_short_origin(o.origin),
-    exact=o.exact is not None,
   )
 
 
@@ -202,9 +201,7 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
     plan = o.arg
     if not isinstance(plan, InstPlan):
       continue
-    if plan.custom:
-      notes.append(dict(op=o.id, kind="info", msg=f"{plan} (custom Tensix)", origin=_short_origin(o.origin)))
-    elif o.kind == "MOVE" and plan.source is dtypes.f32 and plan.target is dtypes.tf32:
+    if o.kind == "MOVE" and plan.source is dtypes.f32 and plan.target is dtypes.tf32:
       mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))
       kind = "info" if mma_only else "truncation"
       msg = f"f32 -> tf32 (Src{o.dst[0].space} 19b HW format)" if mma_only else f"f32 -> tf32 ({plan.kind})"

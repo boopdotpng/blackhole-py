@@ -66,7 +66,7 @@ class TestViz(unittest.TestCase):
   def test_raw_five_streams_capture(self):
     viz.reset()
     s = FiveStreams()
-    s.math.tx(tt.NOP())
+    s.math.ten(tt.NOP())
     with Context(VIZ=1):
       prog = s.compile(cores=2, name="raw_nop")
     self.assertIn(prog.pid, viz._KERNELS)

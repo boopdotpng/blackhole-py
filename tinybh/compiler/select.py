@@ -8,8 +8,7 @@ from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 
 from . import lregs as lr
-from .hazard import validate
-from .uop import CFG, MATH, PACK, RELEASE, TX, UNPACK, Base, DstCoord, Row
+from .uop import MATH, TX, Base, DstCoord, Row
 
 
 def fmt(dt):
@@ -18,16 +17,14 @@ def fmt(dt):
 
 @dataclass(frozen=True)
 class InstPlan:
-  """Unified TRISC instruction plan produced by select (both compiler-generated and inline tx.*)."""
+  """Unified TRISC instruction plan produced by select."""
 
   kind: str
   cfg: tuple = ()
-  dyn_cfg: tuple = ()
   setup: tuple = ()
   body: tuple = ()
   release: int = 0
   inplace: bool = False
-  custom: bool = False
   uses_sfpu: bool = False
   # Semantic metadata preserved for VIZ and Stage 2 formal lifting:
   fidelity: int | None = None
@@ -40,9 +37,6 @@ class InstPlan:
   repeat: tuple[int, int, int | None] | None = None
 
   def __repr__(self):
-    if self.custom:
-      rel = f" release={('-', 'A', 'B', 'AB')[self.release]}" if self.release else ""
-      return f"tx.{self.kind}{rel} ({len(self.body)} items)"
     if self.fidelity is not None:
       return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}"
     if self.source is not None and self.target is not None:
@@ -223,106 +217,12 @@ def _matrix_plan(op, release):
   return InstPlan(op.arg.kind, cfg=sets, body=tuple(body), release=release, inplace=op.arg.kind == "mma", fidelity=phases)
 
 
-def _validate_tx(op, release, following):
-  """Validate an inline with tx.* block ONCE at Stage 2; Scoreboard handles missing hazards at Stage 5."""
-  block = op.arg
-  (out,) = op.dst
-  role = op.role
-  resolved, dyn_cfg, released, non_nops, sets_dvalid, uses_sfpu = [], [], 0, 0, False, False
-  # Extract leading CFG items as hoistable static cfg when there's only one CFG per field.
-  for item in block.body:
-    if isinstance(item, CFG):
-      for f, _ in item.settings:
-        if f.space is cfg.C and f.owner not in (-1, role - 2):
-          raise ValueError(f"{op.origin}: wrong owner for {f.name}")
-        dyn_cfg.append(f)
-      resolved.append(item)
-    elif isinstance(item, Base):
-      f = item.field
-      if f.space is cfg.C and f.owner not in (-1, role - 2):
-        raise ValueError(f"{op.origin}: wrong owner for {f.name}")
-      dyn_cfg.append(f)
-      resolved.append(item)
-    elif isinstance(item, TX):
-      # Validate symbolic Row offsets against each operand's allocated face count!
-      new_kw = []
-      for k, v in item.kw:
-        if v is RELEASE:
-          v = release
-        elif isinstance(v, Row):
-          max_off = v.ref.faces * 16
-          if not 0 <= v.off < max_off:
-            raise ValueError(f"{op.origin}: dst offset {v.off} outside [0, {max_off}) for {v.ref}")
-        new_kw.append((k, v))
-      item = TX(item.ctor, tuple(new_kw))
-      word = item.bind(lambda _ref: 0, release)
-      validate(word)
-      if word.is_sfpu:
-        uses_sfpu = True
-      if word != tt.NOP():
-        non_nops += 1
-        if getattr(word, "set_dvalid", 0):
-          sets_dvalid = True
-        w_rel = getattr(word, "release", 0)
-        if role == MATH:
-          if extra := w_rel & ~release:
-            nxt = following["B" if extra & 2 else "A"]
-            raise ValueError(f"{op.origin}: early release before #{nxt.id} at {nxt.origin}")
-          if released & w_rel:
-            raise ValueError(f"{op.origin}: duplicate bank release in tx block")
-          released |= w_rel
-      resolved.append(item)
-    else:
-      raise TypeError(f"{op.origin}: unexpected item {item!r} in tx block")
-  if not non_nops:
-    raise ValueError(f"{op.origin}: empty tx block")
-  if role == MATH and released != release:
-    raise ValueError(f"{op.origin}: bank release mismatch (got {released}, expected {release})")
-  if role == UNPACK and out.space in ("A", "B") and not sets_dvalid:
-    raise ValueError(f"{op.origin}: raw unpack into Src{out.space} must set DValid")
-  # If a block starts with CFG items and no later CFG overwrites them, hoist them cleanly.
-  static_cfg, rest = [], list(resolved)
-  while rest and isinstance(rest[0], CFG):
-    static_cfg.extend(rest.pop(0).settings)
-  later = {f for it in rest if isinstance(it, CFG) for f, _ in it.settings} | {it.field for it in rest if isinstance(it, Base)}
-  hoistable = tuple(s for s in static_cfg if s.field not in later)
-  if len(hoistable) < len(static_cfg):
-    rest = [CFG(tuple(s for s in static_cfg if s.field in later)), *rest]
-  dyn = tuple(dict.fromkeys(later))
-  return InstPlan(
-    block.kind,
-    cfg=hoistable,
-    dyn_cfg=dyn,
-    body=tuple(rest),
-    release=release,
-    inplace=block.inplace,
-    custom=True,
-    uses_sfpu=uses_sfpu,
-  )
-
-
-def _block_uses_sfpu(block):
-  for it in block.body:
-    if isinstance(it, TX):
-      w = it.bind(lambda _r: 0, 0)
-      if w.is_sfpu:
-        return True
-  return False
-
-
 def select(p):
   selected = {}
   users = {}
   for o in p.ops:
     for x in o.src:
       users.setdefault(x.id, []).append(o)
-
-  def _is_fpu_accum(op, acc):
-    if op.kind == "FPU":
-      return op.arg.kind == "mma" and op.src[0] is acc
-    if op.kind == "TX":
-      return op.arg.inplace and op.src[0] is acc and not _block_uses_sfpu(op.arg)
-    return False
 
   def virtual_zero(x):
     # ZEROACC clears validity bits. SFPU loads bypass those bits and would read stale data.
@@ -331,40 +231,18 @@ def select(p):
     (user,) = users[x.id]
     if user.scope != x.scope or x not in user.src:
       return False
-    if _is_fpu_accum(user, x):
-      return True
+    if user.kind == "FPU":
+      return user.arg.kind == "mma" and user.src[0] is x
     if user.kind == "RANGE" and user.arg.bound.vmin > 0:
       a = user.dst[user.src.index(x)]
       if len(users.get(a.id, ())) != 1:
         return False
       (body,) = users[a.id]
-      return _is_fpu_accum(body, a) and body.scope == user.scope + (user.id,)
+      return body.kind == "FPU" and body.arg.kind == "mma" and body.src[0] is a and body.scope == user.scope + (user.id,)
     return False
 
   following = {(op.id, key): nxt for key, uses in users.items() for op, nxt in itertools.pairwise(uses)}
   banks, ops = {}, []
-
-  def consume_banks(op):
-    release, borrowed = 0, {}
-    for x in op.src:
-      if x.space in ("A", "B"):
-        bit = 2 if x.space == "B" else 1
-        if x.space not in banks or banks[x.space].dst[0] is not x:
-          raise ValueError(f"{op.origin}: expected current Src{x.space} handle")
-        if (op.id, x.id) in following:
-          borrowed[x.space] = following[op.id, x.id]
-        else:
-          release |= bit
-          del banks[x.space]
-    return release, borrowed
-
-  def produce_bank(op, x):
-    if x.space in ("A", "B"):
-      if x.space in banks:
-        raise ValueError(f"{op.origin}: overwriting live Src{x.space}")
-      if x.id not in users:
-        raise ValueError(f"{op.origin}: unused Src{x.space} would leave DValid set")
-      banks[x.space] = op
 
   for op in p.ops:
     if op.kind == "MOVE" and op.arg == "widen":
@@ -373,7 +251,13 @@ def select(p):
         raise ValueError("expected current SrcA")
       selected[op.id] = _widen_plan(op, selected[src.id].target or src.dst[0].dtype)
     elif op.kind == "MOVE":
-      produce_bank(op, op.dst[0])
+      (x,) = op.dst
+      if x.space in ("A", "B"):
+        if x.space in banks:
+          raise ValueError(f"{op.origin}: overwriting live Src{x.space}")
+        if x.id not in users:
+          raise ValueError(f"{op.origin}: unused Src{x.space} would leave DValid set")
+        banks[x.space] = op
       selected[op.id] = _unpack_plan(op)
     elif op.kind == "PACK":
       selected[op.id] = _pack_plan(op)
@@ -383,20 +267,21 @@ def select(p):
     elif op.kind == "REDUCE":
       selected[op.id] = _reduce_plan(op)
     elif op.kind == "FPU":
-      release, _ = consume_banks(op)
+      release = 0
+      for x, bit in zip(op.src[-2:], (2, 1)):
+        if x.space not in banks or banks[x.space].dst[0] is not x:
+          raise ValueError(f"{op.origin}: expected current Src{x.space} handle")
+        if (op.id, x.id) not in following:
+          release |= bit
+          del banks[x.space]
       selected[op.id] = _matrix_plan(op, release)
-    elif op.kind == "TX":
-      release, borrowed = consume_banks(op) if op.role == MATH else (0, {})
-      produce_bank(op, op.dst[0])
-      selected[op.id] = _validate_tx(op, release, borrowed)
     elif banks and op.kind in ("RANGE", "IF", "END", "ELSE"):
       raise ValueError(f"{op.origin}: bank lifetime crosses control boundary")
     if op.role == MATH or op.kind in ("MOVE", "PACK"):
-      is_custom = op.kind == "TX"
       for x in (*op.src, *op.dst):
-        if not is_custom and x.space == "Dst" and x.dtype is not dtypes.f32:
+        if x.space == "Dst" and x.dtype is not dtypes.f32:
           raise TypeError("current Dst path requires f32")
-        if not is_custom and x.valid and op.kind in ("FPU", "PACK"):
+        if x.valid and op.kind in ("FPU", "PACK"):
           raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)
   return replace(p, stage="select", ops=tuple(_fuse(ops, users)))

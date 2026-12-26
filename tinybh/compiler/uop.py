@@ -321,40 +321,23 @@ class Base:
   ref: MemRef
 
 
-class _Release:
-  def __repr__(self):
-    return "RELEASE"
-
-
-RELEASE = _Release()
-
-
 @dataclass(frozen=True, slots=True)
 class TX:
-  """Deferred Tensix instruction with symbolic Row/DstCoord/RELEASE operands."""
+  """Deferred Tensix instruction with symbolic Row/DstCoord operands."""
 
   ctor: object
   kw: tuple[tuple[str, object], ...] = ()
 
-  def bind(self, row_of, release=0):
+  def bind(self, row_of):
     bound = {}
     for k, v in self.kw:
-      if v is RELEASE:
-        v = release
-      elif isinstance(v, Row):
+      if isinstance(v, Row):
         v = row_of(v.ref) + v.off
       elif isinstance(v, DstCoord):
         r = row_of(v.ref)
         v = (r // 16 % 4) if v.dim == "z" else (r // 64) if v.dim == "w" else (r // 16 + v.off)
       bound[k] = v
     return self.ctor(**bound)
-
-
-@dataclass(frozen=True, slots=True)
-class CFG:
-  """One or more Tensix CFG/THREAD register field writes."""
-
-  settings: tuple
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,7 +357,6 @@ class Op:
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
-  exact: tuple | None = None
 
   def __repr__(self):
     lhs = ", ".join(map(str, self.dst))
@@ -434,17 +416,6 @@ class KernelProgram:
 
     record_program(snaps, timings)
     return p
-
-  def replace(self, target, *words):
-    """Return a new stream program with raw Tensix words for a WAIT, SIGNAL, or TRISC op."""
-    if self.stage != "streams":
-      raise ValueError("replace an endpoint or TRISC op at the streams stage")
-    if target.kind not in ("WAIT", "SIGNAL") and (target.role is None or target.role < UNPACK):
-      raise ValueError("replace requires a WAIT, SIGNAL, or TRISC op")
-    if not any(o is target for stream in self.streams for o in stream):
-      raise ValueError("unknown endpoint")
-    streams = tuple(tuple(replace(o, exact=words) if o is target else o for o in stream) for stream in self.streams)
-    return replace(self, streams=streams)
 
   def check(self):
     from .place import check_schedule

@@ -2,7 +2,7 @@ import os
 import unittest
 from dataclasses import replace
 
-from examples.two_products import four_faces, two_products
+from examples.two_products import two_products
 from tinybh import (
   Buffer,
   Tile,
@@ -49,30 +49,11 @@ class TestCompiler(unittest.TestCase):
   def test_products(self):
     p = two_products.lower()
     p.check()
-    self.assertEqual(p.binary.image, two_products.compile(mm=four_faces).image)
     self.assertEqual([o.arg.release for o in p.ops if o.kind == "FPU"], [1, 3])
     self.assertEqual(len(p.binary.entries), 5)
     text = "\n".join(s["src"] for s in disassemble(p.binary.image))
     for name in ("MVMUL", "UNPACR", "PACR", "FW_STREAM"):
       self.assertIn(name, text)
-
-  def test_bad_tx(self):
-    from tinybh import tx
-
-    def early(acc, b, a):
-      with tx.math(b, a, update=acc) as t:
-        t.emit(tt.MVMUL, dst=t.row(t.out), addr_mod=2, release=3)
-      return t.out
-
-    def empty(acc, b, a):
-      with tx.math(b, a, update=acc) as t:
-        pass
-      return t.out
-
-    with self.assertRaisesRegex(ValueError, "early release"):
-      two_products.compile(mm=early)
-    with self.assertRaisesRegex(ValueError, "empty tx block"):
-      two_products.compile(mm=empty)
 
   def test_sync(self):
     p = two_products.lower(to="place")
@@ -162,16 +143,6 @@ class TestCompiler(unittest.TestCase):
       check_words([tt.PACR(flush=1)])
     with self.assertRaisesRegex(ValueError, "SFPNOP"):
       check_words([tt.SFPMAD(dest=1), tt.SFPSHFT2(src=1, dest=2, mode=3)])
-
-  def test_exact(self):
-    from tinybh.compiler.split import semaphore
-
-    p = two_products.lower(to="streams")
-    wait = next(o for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "sem")
-    words = semaphore(wait)
-    self.assertEqual(p.lower().binary.image, p.replace(wait, *words).lower().binary.image)
-    with self.assertRaisesRegex(ValueError, "exact WAIT"):
-      p.replace(wait, words[0]).check()
 
   def test_guarded_ring(self):
     from tinybh import on
@@ -272,19 +243,43 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual((x % 3).vmax, 2)
     self.assertNotIn("select", add.lower(n=12, to="trace").summary())
 
-  def test_raw(self):
-    from tinybh.compiler import FiveStreams
+  def test_raw_five_streams_ten_and_noc(self):
+    from tinybh import FiveStreams
+    from tinybh.autogen import cfg
 
     s = FiveStreams()
-    s.brisc.fw.drain()
-    s.math.tx(tt.ZEROACC(mode=1, fp32=1), tt.SEMPOST(sems=1))
-    s.pack.tx(tt.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=1))
-    program = s.compile(cores=1, name="raw")
-    text = "\n".join(x["src"] for x in disassemble(program.image))
-    self.assertIn("STALLWAIT", text)
-    self.assertIn("SEMGET", text)
+    s.brisc.read(arg=0, to=0x16000, nbytes=512)
+    s.brisc.signal(0x50A0, 1)
+    s.unpack.wait(0x50A0, 1)
+    s.unpack.cfg(cfg.UNPACK[0].base_addr[0](0x16000 // 16 - 1))
+    s.unpack.ten(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15), tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1))
+    with s.math.loop(2):
+      # Explicit STALLWAIT must not duplicate; omitted SFPNOP is inserted automatically by Scoreboard.
+      s.math.ten(
+        tt.ZEROACC(mode=1, fp32=1),
+        tt.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.MATH),
+        tt.SFPMAD(a=0, b=0, c=9, dest=0, mode=0),
+        tt.SFPSHFT2(src=0, dest=1, mode=3),
+      )
+    s.math.ten(tt.SEMPOST(sems=1))
+    s.pack.ten(tt.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=1))
+    s.pack.signal(0x50A8, 1)
+    s.ncrisc.wait(0x50A8, 1)
+    s.ncrisc.write(src=0x16200, arg=1, nbytes=512)
+    program = s.compile(cores=1, name="raw", ctrl=0xB0)
+    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(program.image)}
+    self.assertIn("FW_STREAM", tabs["BRISC"])
+    self.assertIn("FW_WAIT", tabs["NCRISC"])
+    self.assertIn("UNPACR", tabs["TRISC0"])
+    self.assertIn("SFPNOP", tabs["TRISC1"])
+    self.assertIn("SEMGET", tabs["TRISC2"])
+    # Explicit STALLWAIT must not produce two identical consecutive STALLWAITs!
+    stalls = [l.strip() for l in tabs["TRISC1"].splitlines() if "STALLWAIT" in l]
+    self.assertFalse(any(a == b for a, b in zip(stalls, stalls[1:])))
     with self.assertRaisesRegex(ValueError, "only TRISCs"):
-      s.brisc.tx(tt.NOP())
+      s.brisc.ten(tt.NOP())
+    with self.assertRaisesRegex(ValueError, "only BRISC/NCRISC"):
+      s.math.read(arg=0, to=0x16000, nbytes=512)
 
   def test_lanes(self):
     from tinybh import sfpu
@@ -298,126 +293,6 @@ class TestCompiler(unittest.TestCase):
 
     p = custom.lower()
     self.assertIsNotNone(next(o.arg.repeat[2] for o in p.ops if o.kind == "MAP"))
-
-  def test_custom_tx_and_stream_replace(self):
-    from tinybh import tx
-    from tinybh.autogen import cfg
-
-    def custom_lofi(acc, b, a):
-      with tx.math(b, a, update=acc) as t:
-        t.cfg(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
-        for k in range(4):
-          t.emit(tt.MVMUL, dst=t.row(t.out) + 16 * k, addr_mod=2, release=t.release if k == 3 else 0)
-      return t.out
-
-    p = two_products.lower(mm=custom_lofi)
-    p.check()
-    self.assertTrue(all(o.arg.custom for o in p.ops if o.kind == "TX"))
-
-    # Out-of-bounds t.row(t.out) + 64 on a 4-face alloc must fail (for both MVMUL and SFPU!).
-    def oob_mvmul(acc, b, a):
-      with tx.math(b, a, update=acc) as t:
-        t.emit(tt.MVMUL, dst=t.row(t.out) + 64, addr_mod=2, release=t.release)
-      return t.out
-
-    with self.assertRaisesRegex(ValueError, "outside"):
-      two_products.compile(mm=oob_mvmul)
-
-    @kernel(cores=1)
-    def oob_sfpu(x: Tile[f32, 1]):
-      v = unpack.dst(noc.read(x[0]))
-      with tx.math(v, out=Tile[f32]) as t:
-        t.emit(tt.SFPSTORE, lreg=0, format=tt.SfpuFormat.FP32, addr=t.row(t.out) + 16)
-      out = dram.alloc(x)
-      out[0] = pack(t.out)
-      return out
-
-    with self.assertRaisesRegex(ValueError, "outside"):
-      oob_sfpu.lower()
-
-    # Post-split streams.replace on a TRISC compute op.
-    s = two_products.lower(to="streams")
-    fpu_op = next(o for o in s.streams[3] if o.kind == "FPU")
-    edited = s.replace(fpu_op, tt.MVMUL(dst=0, addr_mod=2, release=1))
-    edited.check()
-    self.assertIn("tt.MVMUL", disassemble(edited.lower().binary.image)[4]["src"])
-
-  def test_tx_dsl_all_three_triscs_and_hazards(self):
-    from tinybh import tx
-    from tinybh.autogen import cfg
-
-    @kernel(cores=1)
-    def all_raw(x: Tile[f32, 1], w: Tile[bf16, 1]):
-      d = unpack.dst(noc.read(x[0]))
-      # Raw SFPU omitting SFPNOP: Scoreboard inserts it automatically without failing Stage 2!
-      with tx.math(d, out=Tile[f32]) as t:
-        t.emit(tt.SFPLOAD, lreg=0, format=tt.SfpuFormat.FP32, addr=t.row(d))
-        t.emit(tt.SFPMAD, a=0, b=0, c=9, dest=0, mode=0)
-        t.emit(tt.SFPSHFT2, src=0, dest=1, mode=3)
-        t.emit(tt.SFPSTORE, lreg=1, format=tt.SfpuFormat.FP32, addr=t.row(t.out))
-      d2 = t.out
-      # Raw MOVD2B (Dst -> SrcB, zero L1 round-trip!) + explicit STALLWAIT (no duplicate STALLWAIT!).
-      with tx.math(d2, out=Tile[bf16], space="B") as t:
-        t.emit(tt.STALLWAIT, stall=tt.Stall.THREAD, wait=tt.Wait.SFPU)
-        t.emit(tt.MOVD2B, src=t.row(d2), dst=0)
-      b = t.out
-      # Raw unpack into SrcA.
-      wl = noc.read(w[0])
-      with tx.unpack(wl, space="A") as t:
-        up = cfg.UNPACK[t.unit]
-        t.cfg(up.x_dim(256), up.z_dim(1))
-        t.base(up.base_addr[0], wl)
-        t.emit(tt.SETADCZW, counters=tt.Adc.UNPACK0, mask=15)
-        t.emit(tt.UNPACR, unpacker=t.unit, per_ctx=1, set_dvalid=1, last=1)
-      a = t.out
-      res = fpu.mvmul(dst.zeros(()), b, a)
-      out = dram.alloc(Tile[f32, 1])
-      with tx.pack(res, dtype=f32) as t:
-        pc = cfg.PACK.ctx[0]
-        t.cfg(pc.out_fmt(cfg.DF.FLOAT32))
-        t.base(pc.l1_dest_addr, t.out)
-        t.emit(tt.SETADCZW, counters=tt.Adc.PACK, mask=5, ch0_z=t.dst_z(res))
-        t.emit(tt.PACR, rows=15, addr_mod=1, last=1)
-      out[0] = t.out
-      return out
-
-    prog = all_raw.lower()
-    prog.check()
-    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(prog.binary.image)}
-    self.assertIn("UNPACR", tabs["TRISC0"])
-    self.assertIn("MOVD2B", tabs["TRISC1"])
-    self.assertIn("SFPNOP", tabs["TRISC1"])
-    self.assertIn("MVMUL", tabs["TRISC1"])
-    self.assertIn("PACR", tabs["TRISC2"])
-    # Explicit STALLWAIT must not produce two identical consecutive STALLWAITs!
-    trisc1_lines = [l.strip() for l in tabs["TRISC1"].splitlines() if "STALLWAIT" in l]
-    self.assertFalse(any(a == b for a, b in zip(trisc1_lines, trisc1_lines[1:])))
-
-    # Safety checks still catch wrong CFG owner and missing DValid on raw unpack!
-    @kernel(cores=1)
-    def bad_owner(x: Tile[f32, 1]):
-      d = unpack.dst(noc.read(x[0]))
-      with tx.math(d, out=Tile[f32]) as t:
-        t.cfg(cfg.PACK.read_32b(1))
-        t.emit(tt.ZEROACC, mode=1, fp32=1)
-      out = dram.alloc(x)
-      out[0] = pack(t.out)
-      return out
-
-    with self.assertRaisesRegex(ValueError, "wrong owner"):
-      bad_owner.lower()
-
-    @kernel(cores=1)
-    def missing_dvalid(x: Tile[bf16, 1]):
-      xl = noc.read(x[0])
-      with tx.unpack(xl, space="A") as t:
-        t.emit(tt.UNPACR, unpacker=0, per_ctx=1, set_dvalid=0, last=1)
-      out = dram.alloc(Tile[f32, 1])
-      out[0] = pack(fpu.mvmul(dst.zeros(()), unpack.b(xl), t.out))
-      return out
-
-    with self.assertRaisesRegex(ValueError, "DValid"):
-      missing_dvalid.lower()
 
   def test_correctness_regressions(self):
     from tinybh import i32, on
