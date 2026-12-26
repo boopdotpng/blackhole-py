@@ -1005,7 +1005,11 @@ def _eval_ir(
               _c.where(_p((fl := _l(f)), r, c) + (sv := _s(fl, r, c)), sv)
             )
           else:
-            cur_env[dst.id] = lambda f, r, c, _s=sfn, _l=loc: _s(_l(f), r, c)
+            if dst.dtype in (bh_dtypes.i32, bh_dtypes.u32):
+              tg_dt = to_tg_dtype(dst.dtype)
+              cur_env[dst.id] = lambda f, r, c, _s=sfn, _l=loc, _dt=tg_dt: _s(_l(f), r, c).cast(_dt)
+            else:
+              cur_env[dst.id] = lambda f, r, c, _s=sfn, _l=loc: _s(_l(f), r, c)
         elif o.kind == "YIELD":
           yielded = tuple((x, slice_fn(x, cur_venv, cur_env)) for x in o.src)
         elif o.kind in ("SYNC", "SIGNAL", "WAIT"):

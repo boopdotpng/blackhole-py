@@ -549,7 +549,7 @@ class unpack:
       return unpack.dst(x).bcast(bcast, row)
     if row:
       raise ValueError("row requires a broadcast")
-    if x.space == "L1" and x.dtype is dtypes.f32:
+    if x.space == "L1" and x.dtype in (dtypes.f32, dtypes.i32, dtypes.u32):
       return _move("Dst", x)
     if x.space == "L1":
       x = unpack.a(x)
@@ -751,6 +751,10 @@ def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
   # Block accumulators use the hardware BF16 conversion at the L1 adder.
   if dtype is dtypes.bf16 and x.dtype is dtypes.f32 and not blocked:
     x = lane_map("round_bf16", x)
+  elif dtype in (dtypes.i32, dtypes.u32) and x.dtype is dtypes.f32:
+    x = sfpu.map(lambda v: v.cast(dtypes.i32), x)
+  elif x.dtype in (dtypes.i32, dtypes.u32) and dtype is not None and dtype not in (dtypes.i32, dtypes.u32):
+    raise TypeError("cast integer Dst to f32 before packing as float")
   out = t.like(x, "L1", dtype=dtype or x.dtype, stages=stages, row_major=layout is ROW_MAJOR)
   if blocked:
     out = replace(out, offset=add.offset)

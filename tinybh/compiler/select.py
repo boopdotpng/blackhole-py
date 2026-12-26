@@ -12,7 +12,7 @@ from .uop import MATH, TX, Base, DstCoord, Row, Val
 
 
 def fmt(dt):
-  return {dtypes.f32: "float", dtypes.tf32: "float", dtypes.bf16: "bfloat16", dtypes.f16: "half"}.get(dt, dt.name)
+  return {dtypes.f32: "float", dtypes.tf32: "float", dtypes.bf16: "bfloat16", dtypes.f16: "half", dtypes.i32: "int", dtypes.u32: "uint"}.get(dt, dt.name)
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class InstPlan:
 
 
 def _dst_format(x):
-  return tt.SfpuFormat.INT32 if x.dtype in (dtypes.i32, dtypes.bool) else tt.SfpuFormat.FP32
+  return tt.SfpuFormat.INT32 if x.dtype in (dtypes.i32, dtypes.u32, dtypes.bool) else tt.SfpuFormat.FP32
 
 
 def _mem(op, reg, x, off):
@@ -205,8 +205,11 @@ def _unpack_plan(op):
 
 
 def pack_plan(x, y, relu, accumulate=None, *, start=0):
-  if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, *dtypes.bfps):
+  if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, dtypes.i32, dtypes.u32, *dtypes.bfps):
     raise TypeError("unsupported pack format")
+  is_int = y.dtype in (dtypes.i32, dtypes.u32)
+  if is_int and (x.dtype not in (dtypes.i32, dtypes.u32) or relu or accumulate is not None):
+    raise TypeError("integer pack requires i32/u32 Dst without relu or L1 accumulation")
   if y.dtype in dtypes.bfps and (y.row_major or x.rows != 16 or x.faces > 4):
     raise ValueError("BFP pack needs one group of up to four full tiled faces")
   if cfg.pack_write_bytes(x.faces * x.rows * 16, fmt(x.dtype), fmt(y.dtype), accumulates=accumulate is not None) > y.nbytes:
@@ -219,7 +222,7 @@ def pack_plan(x, y, relu, accumulate=None, *, start=0):
   sets = (
     pk.row_set_select(0),
     pk.face_set_en(0),
-    pc.in_fmt(cfg.DF.FLOAT16 if of.lf8_e4m3 else cfg.DF.FLOAT32),
+    pc.in_fmt(cfg.DF.INT32 if is_int else cfg.DF.FLOAT16 if of.lf8_e4m3 else cfg.DF.FLOAT32),
     pc.out_fmt(of.l1_fmt),
     pk.lf8_e4m3(of.lf8_e4m3),
     pk.round_10b(int(y.dtype in (dtypes.f16, dtypes.fp8e4m3))),
@@ -374,8 +377,11 @@ def select(p):
       raise ValueError(f"{op.origin}: bank lifetime crosses control boundary")
     if op.role == MATH or op.kind in ("MOVE", "PACK"):
       for x in (*op.src, *op.dst):
-        if x.space == "Dst" and x.dtype is not dtypes.f32 and op.kind not in ("MAP", "STACK"):
-          raise TypeError("current Dst path requires f32")
+        if x.space == "Dst" and x.dtype is not dtypes.f32:
+          if op.kind in ("MOVE", "PACK") and x.dtype in (dtypes.i32, dtypes.u32):
+            continue
+          if op.kind not in ("MAP", "STACK"):
+            raise TypeError("current Dst path requires f32")
         if x.valid and op.kind in ("FPU", "PACK"):
           raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)

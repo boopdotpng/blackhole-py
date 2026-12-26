@@ -723,3 +723,31 @@ class TestSilicon(unittest.TestCase):
     p = np.roll(xt, 1, axis=1)
     want = (p + p.sum(axis=1, keepdims=True)).transpose(0, 2, 1, 3).reshape(64, 160)
     np.testing.assert_array_equal(got, want)
+
+  def test_i32_pack_unpack_scalar(self):
+    import numpy as np
+
+    from tinybh import Row, i32, scalar, sfpu
+
+    @kernel(cores=1)
+    def k_i32_add(x: Row[i32]):
+      out = dram.alloc((1,), i32, face=1)
+      out[0] = pack(sfpu.map(lambda a: a + 7, unpack.dst(noc.read(x))), dtype=i32)
+      return out
+
+    vals = np.array([-100000, -42, -7, -1, 0, 1, 7, 127, 99999, -99999, 123456, -123456, 3, -3, 15, -15], dtype=np.int32).reshape(1, 16)
+    got = k_i32_add(Buffer.from_numpy(vals, i32, shape=Row[i32])).numpy(raw=True).reshape(1, 16)
+    np.testing.assert_array_equal(got, vals + 7)
+
+    @kernel(cores=1)
+    def k_lookup(x: Row[f32], table: Row[f32, 8]):
+      out = dram.alloc((1,), f32, face=1)
+      idx = scalar(pack(unpack.dst(noc.read(x)), dtype=i32), 0, clamp=(0, 7))
+      out[0] = noc.read(table[idx])
+      return out
+
+    tab = np.arange(8 * 16, dtype=np.float32).reshape(8, 1, 16)
+    for idx_f in (0.0, 3.7, 7.0, -2.0, 99.0):
+      xf = np.full((1, 16), idx_f, dtype=np.float32)
+      got2 = k_lookup(Buffer.from_numpy(xf, f32, shape=Row[f32]), Buffer.from_numpy(tab, f32, shape=Row[f32, 8])).numpy(raw=True)
+      np.testing.assert_array_equal(got2.reshape(1, 16), tab[min(max(int(idx_f), 0), 7)])

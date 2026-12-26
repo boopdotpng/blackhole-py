@@ -23,6 +23,7 @@ from tinybh import (
   bf16,
   bfp4,
   check,
+  i32,
   cols,
   compare,
   core,
@@ -514,6 +515,30 @@ class TestCollectivesVerify(unittest.TestCase):
 
     with self.assertRaisesRegex(ValueError, "duplicate gather slot"):
       k_bad_gather_dup.lower(Buffer((10, 1), f32), to="trace")
+
+  def test_i32_pack_unpack_and_scalar(self):
+    from tinybh import Row, dram, i32, kernel, noc, pack, scalar, sfpu, unpack
+
+    @kernel(cores=1)
+    def k_i32_add(x: Row[i32]):
+      out = dram.alloc((1,), i32, face=1)
+      out[0] = pack(sfpu.map(lambda a: a + 7, unpack.dst(noc.read(x))), dtype=i32)
+      return out
+
+    @kernel(cores=1)
+    def k_f32_to_i32_lookup(x: Row[f32], table: Row[f32, 8]):
+      out = dram.alloc((1,), f32, face=1)
+      idx = scalar(pack(unpack.dst(noc.read(x)), dtype=i32), 0, clamp=(0, 7))
+      out[0] = noc.read(table[idx])
+      return out
+
+    self.assertEqual(check(k_i32_add, lambda x: x + 7).verdict, EQUAL)
+    k_i32_add.lower(to="emit")
+    self.assertEqual(
+      check(k_f32_to_i32_lookup, lambda x, tab: tab[x[0, 0, 0].cast(i32).clip(0, 7)].unsqueeze(0), probe=True).verdict,
+      PROBED_OK,
+    )
+    k_f32_to_i32_lookup.lower(to="emit")
 
 
 if __name__ == "__main__":
