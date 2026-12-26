@@ -1,17 +1,16 @@
-"""Bind physical addresses and instruction fields, then link five PIC entries."""
+"""Bind physical addresses and symbolic TX operands, then link five PIC entries."""
 
 from dataclasses import replace
 
 from tinybh.asm import S0, ZERO, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg
 from tinybh.autogen import tensix as tt
-from tinybh.dtype import dtypes
 from tinybh.runtime import abi
 
 from .hazard import Scoreboard, check_words
-from .select import RawPlan, TxBuilder, fmt
+from .select import InstPlan
 from .split import COUNTERS, check_streams, semaphore
-from .uop import BRISC, MATH, UNPACK
+from .uop import BRISC, CFG, MATH, TX, UNPACK, Base, Row
 
 
 class Stream(RV32Builder):
@@ -142,76 +141,32 @@ class Emitter(Stream):
       return self.op("sltu", ZERO, self.op("xor", a, b))
     return self.op(v.op, a, b)
 
+  def _is_static_l1(self, x):
+    return x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const"
+
   def _op_cfg(self, o):
-    """Static CFG sets and dynamically-WRCFG'd fields for a TRISC op (for loop-invariant CFG hoisting)."""
-    if o.exact is not None:
+    """Static CFG sets and dynamic fields directly from the selected InstPlan."""
+    if o.exact is not None or not isinstance(o.arg, InstPlan):
       return (), ()
-    if isinstance(o.arg, RawPlan):
-      return o.arg.config, o.arg.cfg_fields
-    if o.kind == "MOVE":
-      x, y = o.src[0], o.dst[0]
-      if o.arg.transform == "widen":
-        return (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0)), ()
-      unit, direct = int(y.space == "B"), y.space == "Dst"
-      up = cfg.UNPACK[unit]
-      f = cfg.DTYPE_FMT[fmt(o.arg.source)]
-      count = 1 if (x.pitch != 1 or x.rows != 16) else max(i for i in range(1, 5) if x.faces % i == 0)
-      n, pieces = count * x.rows * 16, x.faces // count
-      target = cfg.DF.TF32 if o.arg.target is dtypes.tf32 else cfg.DTYPE_FMT[fmt(o.arg.target)].l1_fmt
-      size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
-      sets = [
-        up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target),
-        up.lf8_e4m3(f.lf8_e4m3), up.x_dim(n), up.y_dim(x.pitch), up.z_dim(pieces), up.w_dim(0),
-        up.transpose(int(o.arg.transform == "transpose")), up.row_stride(16 * size),
-        up.face_stride((n if pieces == 1 else count * 256) * size), up.unpack_to_dst[0](direct),
-      ]
-      if unit == 0:
-        sets += [
-          up.tile_x_dim[0](n), up.tileize_mode(0), up.tileize_row_pitch(0),
-          up.dst_addr[0](64 + (16 * self.row(y) if direct else 0)), cfg.THREAD.srca_override_addr(not direct),
-        ]
-        if direct:
-          sets.append(up.w_stride(16 * 256 * size))
-      dyn = () if (x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const") else (up.base_addr[0],)
-      if not dyn:
-        sets.append(up.base_addr[0]((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
-      return tuple(sets), dyn
-    if o.kind == "PACK":
-      x, y = o.src[0], o.dst[0]
-      if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16):
-        return (), ()
-      pk, pc = cfg.PACK, cfg.PACK.ctx[0]
-      of = cfg.DTYPE_FMT[fmt(y.dtype)]
-      sets = (
-        pk.row_set_select(0), pk.face_set_en(0), pc.in_fmt(cfg.DF.FLOAT32), pc.out_fmt(of.l1_fmt),
-        pk.lf8_e4m3(0), pk.round_10b(0), pk.read_unsigned(0), pc.exp_section_size(0), pc.disable_pack_zero_flags(0),
-        pk.read_32b(1), pk.y_stride(64), pk.z_stride(1024), pk.w_stride(4096), cfg.MATH.relu_mode(o.arg),
-        cfg.MATH.relu_threshold(0), pk.l1_z_stride(0), pc.l1_acc(0), cfg.PACK_ADDR_MOD[0].ysrc_incr(4),
-        cfg.PACK_ADDR_MOD[0].ydst_incr(4), cfg.PACK_ADDR_MOD[2].ysrc_clear(1), cfg.PACK_ADDR_MOD[2].zsrc_incr(1),
-      )
-      dyn = () if (y.id not in self.args and (self.p.placement[y.id].index is None or self.p.placement[y.id].depth == 1) and y.offset.op == "const") else (pc.l1_dest_addr,)
-      if not dyn:
-        sets = (*sets, pc.l1_dest_addr((self.p.placement[y.id].at + y.stride * y.offset.arg) // 16 - 1))
-      return sets, dyn
-    if o.kind == "FPU":
-      return (cfg.MATH.fp32_dst_acc(1), *o.arg.config), ()
-    if o.kind in ("MAP", "REDUCE"):
-      sets = [cfg.MATH.fp32_dst_acc(1)]
-      if o.kind == "MAP" and not isinstance(o.arg, str):
-        (x,) = o.dst
-        if x.rows == 16 and o.arg.lane is None and len(o.arg.words) * x.faces * 16 // o.arg.stride >= 48 and len(o.arg.words) > 1:
-          sets.extend(cfg.addr_mod_sets(7, dst_incr=o.arg.stride))
-      return tuple(sets), ()
-    return (), ()
+    sets, dyn = list(o.arg.cfg), list(o.arg.dyn_cfg)
+    for item in o.arg.body:
+      if isinstance(item, Base):
+        if item.ref.space == "Dst":
+          sets.append(item.field(64 + 16 * self.row(item.ref)))
+        elif self._is_static_l1(item.ref):
+          sets.append(item.field((self.p.placement[item.ref.id].at + item.ref.stride * item.ref.offset.arg) // 16 - 1))
+        else:
+          dyn.append(item.field)
+    return tuple(sets), tuple(dyn)
 
   def _loop_needs_drain(self, body_ops, forget):
     if forget or self.score.prev is not None:
       return True
-    # Pure single-engine FPU/UNPACK/PACK loops with no CFG writes or counter signals need no boundary drain.
     if self.role == MATH:
       return any(
-        (b.kind in ("MAP", "REDUCE") and b.arg != "zeroacc") or b.kind == "RAW_TX" for b in body_ops
-      ) or any(b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter" for b in body_ops)
+        (isinstance(b.arg, InstPlan) and b.arg.uses_sfpu) or (b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter")
+        for b in body_ops
+      )
     return True
 
   def region(self, o, body_ops=()):
@@ -236,17 +191,15 @@ class Emitter(Stream):
           forget = set(seen) | varying
       if hoist:
         self.score.configure(*hoist)
-      # Hoist single-body REPLAY/MOP recording before RANGE; invalidate across multi-body loops or branches.
-      if self.role == MATH and body_ops:
-        rep_specs = [s for b in body_ops if (s := self._repeat_spec(b)) is not None]
-        if o.kind == "RANGE" and len(rep_specs) == 1 and not any(b.kind == "IF" for b in body_ops):
-          self._prepare_replay(*rep_specs[0])
-        elif rep_specs:
-          self.replay_body = self.mop_cfg = None
+      rep_specs = [s for b in body_ops if (s := self._repeat_spec(b)) is not None] if self.role == MATH and body_ops else []
+      if o.kind == "RANGE" and len(rep_specs) == 1 and not any(b.kind == "IF" for b in body_ops):
+        self._prepare_replay(*rep_specs[0])
+      elif rep_specs:
+        self.replay_body = self.mop_cfg = None
       drain = o.kind == "IF" or self._loop_needs_drain(body_ops, forget)
       if drain:
         self.score.boundary(forget=forget)
-      self.region_forget.append((forget, drain, bool(self.role == MATH and body_ops and any(self._repeat_spec(b) for b in body_ops))))
+      self.region_forget.append((forget, drain, bool(rep_specs)))
       n, start, end = self.scalar(r.bound), self.label(), self.label()
       if r.index is not None:
         i = self.indices[r.opener] = self.vreg()
@@ -257,7 +210,6 @@ class Emitter(Stream):
       self.control.append((n, start, end))
       self.region_dirty.append([self.dma_dirty, False])
       if o.kind == "RANGE" and r.bound.vmax > 1 and any(b.kind == "COPY" for b in body_ops):
-        # Conservative on loop backedge if any COPY is not followed by a SIGNAL in the body.
         last_dma = max(i for i, b in enumerate(body_ops) if b.kind == "COPY")
         if not any(b.kind == "SIGNAL" for b in body_ops[last_dma + 1 :]):
           self.dma_dirty = True
@@ -312,7 +264,6 @@ class Emitter(Stream):
     if not signal:
       target = self.op("addi", seq, imm=-c.credits) if c.credits else seq
       if self.role < UNPACK:
-        # FW_WAIT pumps q_poll() so in-flight async FW_STREAM posts retire while waiting.
         self.fw.wait(c.slot, target)
       else:
         top = self.label()
@@ -340,13 +291,11 @@ class Emitter(Stream):
     remote, local = (src, dst) if self.role == BRISC else (dst, src)
     desc = abi.KERNEL_CTRL + 80 * self.role
     if post is not None:
-      # Let FW_STREAM post *post.slot = seq + 1 asynchronously on retirement (no blocking FW_WAIT!).
       seq = self.ld(ZERO, post.slot + 8)
       self.st(ZERO, self.op("addi", seq, imm=1), post.slot + 8)
       out_addr, first_val = self.li(post.slot), seq
     else:
       out_addr, first_val = ZERO, ZERO
-    # Firmware snapshots StreamDesc before returning. Words 0..9 cover buf..first.
     for i, v in enumerate(
       (
         self.op("addi", S0, imm=self.args[remote.id]),
@@ -367,8 +316,11 @@ class Emitter(Stream):
     self.dma_dirty = True
 
   def base(self, field, x):
+    if x.space == "Dst":
+      self.score.configure(field(64 + 16 * self.row(x)))
+      return
     # UNPACR and PACR address 16-byte units, biased by one unit.
-    if x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const":
+    if self._is_static_l1(x):
       self.score.configure(field((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
       return
     v = self.op("addi", self.op("srli", self.address(x), imm=4), imm=-1)
@@ -381,156 +333,23 @@ class Emitter(Stream):
       tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader | tt.Wait.THCON), tt.WRCFG(gpr=reg, word=field.word), tt.NOP(), tt.NOP()
     )
 
-  def _emit_raw(self, o, plan):
-    if plan.config:
-      self.score.configure(*plan.config)
-    (out,) = o.dst
-    row = self.row(out) if out.space == "Dst" else 0
-    src_rows = tuple(self.row(x) for x in o.src if x.space == "Dst")
-    b = TxBuilder(self.role, row=row, src_rows=src_rows, release=plan.release, faces=out.faces, rows=out.rows, unit=int(out.space == "B"))
-    plan.fn(b)
-    for act in b.actions:
-      if act[0] == "cfg":
-        self.score.configure(*act[1])
-      elif act[0] == "base":
-        target = o.src[act[2]] if self.role == UNPACK else out
-        self.base(act[1], target)
-      else:
-        self.score.tx(*act[1])
-
-  def unpack(self, o):
-    if o.exact is not None:
-      self.score.tx(*o.exact)
-      return
-    if isinstance(o.arg, RawPlan):
-      self._emit_raw(o, o.arg)
-      return
-    x, y = o.src[0], o.dst[0]
-    if o.arg.transform == "widen":
-      self.score.configure(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0))
-      for i in range(x.faces):
-        for j in range(0, x.rows, 8):
-          self.score.tx(tt.MOVA2D(src=16 * i + j, rows=2, dst=self.row(y) + 16 * i + j))
-      self.score.tx(tt.SETRWC(release=1))
-      return
-    unit, direct = int(y.space == "B"), y.space == "Dst"
-    up, adc = cfg.UNPACK[unit], (tt.Adc.UNPACK0, tt.Adc.UNPACK1)[unit]
-    f = cfg.DTYPE_FMT[fmt(o.arg.source)]
-    count = max(i for i in range(1, 5) if x.faces % i == 0) if x.rows == 16 else 1
-    if x.pitch != 1:
-      if direct or f.bfp_face_bytes or x.rows != 16 or x.pitch > 255:
-        raise ValueError("unsupported unpack stride")
-      count = 1
-    n, pieces = count * x.rows * 16, x.faces // count
-    if f.bfp_face_bytes and pieces > 1:
-      raise ValueError("BFP unpack requires one group")
-    target = cfg.DF.TF32 if o.arg.target is dtypes.tf32 else cfg.DTYPE_FMT[fmt(o.arg.target)].l1_fmt
-    size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
-    sets = [
-      up.in_fmt(f.l1_fmt),
-      up.out_fmt(target),
-      up.context_in_fmt[0](f.l1_fmt),
-      up.context_out_fmt[0](target),
-      up.lf8_e4m3(f.lf8_e4m3),
-      up.x_dim(n),
-      up.y_dim(x.pitch),
-      up.z_dim(pieces),
-      up.w_dim(0),
-      up.transpose(int(o.arg.transform == "transpose")),
-      up.row_stride(16 * size),
-      up.face_stride((n if pieces == 1 else count * 256) * size),
-      up.unpack_to_dst[0](direct),
-    ]
-    if unit == 0:
-      sets += [
-        up.tile_x_dim[0](n),
-        up.tileize_mode(0),
-        up.tileize_row_pitch(0),
-        up.dst_addr[0](64 + (16 * self.row(y) if direct else 0)),
-        cfg.THREAD.srca_override_addr(not direct),
-      ]
-      if direct:
-        sets.append(up.w_stride(16 * 256 * size))
-    self.score.configure(*sets)
-    self.base(up.base_addr[0], x)
-    self.score.tx(tt.SETADCZW(counters=adc, mask=15), tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=n - 1))
-    for i in range(pieces):
-      last = i == pieces - 1
-      self.score.tx(tt.UNPACR(unpacker=unit, steps=0 if last else 0x11, per_ctx=1, set_dvalid=int(last and not direct), last=1))
-
-  def pack(self, o):
-    if o.exact is not None:
-      self.score.tx(*o.exact)
-      return
-    if isinstance(o.arg, RawPlan):
-      self._emit_raw(o, o.arg)
-      return
-    x, y = o.src[0], o.dst[0]
-    pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
-    row, n, r = self.row(x), x.faces, x.rows
-    if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16):
-      raise TypeError("unsupported pack format")
-    if cfg.pack_write_bytes(n * r * 16, fmt(x.dtype), fmt(y.dtype)) > y.nbytes:
-      raise ValueError("pack overrun")
-    of = cfg.DTYPE_FMT[fmt(y.dtype)]
-    self.score.configure(
-      pk.row_set_select(0),
-      pk.face_set_en(0),
-      pc.in_fmt(cfg.DF.FLOAT32),
-      pc.out_fmt(of.l1_fmt),
-      pk.lf8_e4m3(0),
-      pk.round_10b(0),
-      pk.read_unsigned(0),
-      pc.exp_section_size(0),
-      pc.disable_pack_zero_flags(0),
-      pk.read_32b(1),
-      pk.y_stride(64),
-      pk.z_stride(1024),
-      pk.w_stride(4096),
-      cfg.MATH.relu_mode(o.arg),
-      cfg.MATH.relu_threshold(0),
-      pk.l1_z_stride(0),
-      pc.l1_acc(0),
-      cfg.PACK_ADDR_MOD[0].ysrc_incr(4),
-      cfg.PACK_ADDR_MOD[0].ydst_incr(4),
-      cfg.PACK_ADDR_MOD[2].ysrc_clear(1),
-      cfg.PACK_ADDR_MOD[2].zsrc_incr(1),
-    )
-    self.base(pc.l1_dest_addr, y)
-    self.score.tx(
-      tt.SETADCXX(counters=adc, x_end=15),
-      tt.SETADCXY(counters=adc, mask=11),
-      tt.SETADCZW(counters=adc, mask=5, ch0_z=row // 16 % 4),
-      tt.SETADC(counters=adc, channel=0, dim=3, value=row // 64),
-      tt.SETADC(counters=adc, channel=1, dim=3),
-    )
-    for i in range(n):
-      for j in range(0, r, 4):
-        last = i == n - 1 and j + 4 >= r
-        self.score.tx(
-          tt.PACR(rows=(1 << min(r, 4)) - 1, addr_mod=1 if last else 2 if r < 16 and j + 4 >= r else 0, last=int(last))
-        )
+  def _bind_body(self, plan, *, add_off=0):
+    row_of = (lambda ref: self.row(ref) + add_off) if add_off else self.row
+    return [it.bind(row_of, plan.release) if isinstance(it, TX) else it for it in plan.body]
 
   def _repeat_spec(self, o):
-    if o.kind != "MAP" or isinstance(o.arg, str) or o.exact is not None:
+    if o.exact is not None or not isinstance(o.arg, InstPlan) or o.arg.repeat is None:
       return None
     (x,) = o.dst
-    plan = o.arg
-    if not (x.rows == 16 and plan.lane is None and len(plan.words) * x.faces * 16 // plan.stride >= 48 and len(plan.words) > 1):
+    stride, _, lane = o.arg.repeat
+    if not (x.rows == 16 and lane is None and len(o.arg.body) * x.faces * 16 // stride >= 48 and len(o.arg.body) > 1):
       return None
-    if len(plan.words) > tt.REPLAY_LEN + 1:
+    if len(o.arg.body) > tt.REPLAY_LEN + 1:
       return None
-    row = self.row(x)
-    body = []
-    for w in plan.words:
-      if isinstance(w, tt.SfpuMem):
-        slot, delta = divmod(w.addr, 16)
-        base = self.row(o.src[slot]) if w.op == tt.TensixOp.SFPLOAD else row
-        w = w.replace(addr=base + delta)
-      body.append(w)
+    body = self._bind_body(o.arg)
     last = max(i for i, w in enumerate(body) if isinstance(w, tt.SfpuMem))
     body[last] = body[last].replace(addr_mod=7)
-    return tuple(body), x.faces * 16 // plan.stride
+    return tuple(body), x.faces * 16 // stride
 
   def _prepare_replay(self, body, n):
     """Record slots 0..len-1 and MOP_CFG only when the body/config changed (safe re-recording)."""
@@ -540,7 +359,6 @@ class Emitter(Stream):
       return
     check_words(body)
     self.score.boundary(forget=())
-    # Wait for any previous MOP expansion before overwriting replay slots or MOP_CFG.
     pc = self.li(cfg.PC_BUF)
     self.st(pc, ZERO, 8)
     self.op("andi", self.ld(pc, 8), imm=0)
@@ -576,73 +394,48 @@ class Emitter(Stream):
     self.score.busy |= int(tt.Wait.SFPU)
     self.score.tx(tt.SETRWC(mask=4))
 
-  def compute(self, o):
+  def emit_plan(self, o):
+    """Unified TRISC emitter for MOVE, FPU, MAP, REDUCE, PACK, and inline TX blocks."""
     if o.exact is not None:
       self.score.tx(*o.exact)
       return
-    if isinstance(o.arg, RawPlan):
-      self._emit_raw(o, o.arg)
-      return
-    (x,) = o.dst
-    row = self.row(x)
-    self.score.configure(cfg.MATH.fp32_dst_acc(1))
-    if o.kind == "FPU":
-      self.score.configure(*o.arg.config)
-      self.score.tx(*(w.replace(dst=row + w.dst) if hasattr(w, "dst") else w for w in o.arg.words))
-    elif o.arg == "zeroacc":
-      self.score.tx(*(tt.ZEROACC(mode=1, fp32=1, where=row // 16 + i) for i in range(x.faces)))
-    elif o.kind == "REDUCE":
-      for i in range(x.faces):
-        for j in range(0, x.rows, 4):
-          off = 16 * i + j
-          self.score.tx(
-            *(w.replace(addr=self.row(o.src[0]) + off + w.addr) if isinstance(w, tt.SfpuMem) else w for w in o.arg.words)
-          )
-          for h in (0, 2):
-            self.score.tx(tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=row + off + h))
-    elif o.arg == "copy":
-      for i in range(x.faces):
-        for j in range(0, max(x.rows, 4), 2):
-          off = i * 16 + j
-          self.score.tx(
-            tt.SFPLOAD(lreg=0, format=tt.SfpuFormat.FP32, addr=self.row(o.src[0]) + off),
-            tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=row + off),
-          )
-    else:
-      plan = o.arg
-      if o.id not in self.hoisted:
-        self.score.tx(*plan.setup)
-      body = []
-      for w in plan.words:
-        if isinstance(w, tt.SfpuMem):
-          slot, delta = divmod(w.addr, 16)
-          base = self.row(o.src[slot]) if w.op == tt.TensixOp.SFPLOAD else row
-          w = w.replace(addr=base + delta)
-        body.append(w)
-      if plan.drain and self.row(o.src[0]) != row:
+    plan = o.arg
+    if plan.cfg:
+      self.score.configure(*plan.cfg)
+    if plan.setup and o.id not in self.hoisted:
+      self.score.tx(*plan.setup)
+    if plan.repeat is not None:
+      (x,) = o.dst
+      stride, drain, lane = plan.repeat
+      if drain and self.row(o.src[0]) != self.row(x):
         raise ValueError("macro requires an in-place destination")
-      if x.rows == 16 and plan.lane is None and len(body) * x.faces * 16 // plan.stride >= 48 and len(body) > 1:
-        self.score.configure(*cfg.addr_mod_sets(7, dst_incr=plan.stride))
-        last = max(i for i, w in enumerate(body) if isinstance(w, tt.SfpuMem))
-        body[last] = body[last].replace(addr_mod=7)
-        self.repeat(body, x.faces * 16 // plan.stride)
+      if (spec := self._repeat_spec(o)) is not None:
+        self.repeat(*spec)
       else:
         for i in range(x.faces):
-          for j in range(0, max(x.rows, 4), plan.stride):
-            if plan.lane is not None:
-              self.score.tx(tt.SFPIADD(imm=j // 2 % 2, src=15, dest=plan.lane, mode=5))
-            self.score.tx(*(w.replace(addr=w.addr + 16 * i + j) if isinstance(w, tt.SfpuMem) else w for w in body))
-      self.score.tx(*([tt.SFPNOP()] * plan.drain))
+          for j in range(0, max(x.rows, 4), stride):
+            if lane is not None:
+              self.score.tx(tt.SFPIADD(imm=j // 2 % 2, src=15, dest=lane, mode=5))
+            self.score.tx(*self._bind_body(plan, add_off=16 * i + j))
+      if drain:
+        self.score.tx(*([tt.SFPNOP()] * drain))
+      return
+    for item in plan.body:
+      if isinstance(item, CFG):
+        self.score.configure(*item.settings)
+      elif isinstance(item, Base):
+        self.base(item.field, item.ref)
+      elif isinstance(item, TX):
+        self.score.tx(item.bind(self.row, plan.release))
+      else:
+        self.score.tx(item)
 
   def run(self, stream):
-    # Initialize MATH dst_offset once (never mutated by current single-half Dst lowering).
-    if self.role == MATH and any(o.kind in ("FPU", "MAP", "REDUCE", "RAW_TX") or (o.kind == "MOVE" and o.arg.transform == "widen") for o in stream):
+    if self.role == MATH and any(isinstance(o.arg, InstPlan) for o in stream):
       self.score.configure(cfg.THREAD.dst_offset(0))
-    # A single SFPU body owns all LRegs. Its constants and macro templates
-    # survive every trip, including skipped branches and intervening FPU work.
     self.hoisted = set()
-    lanes = [o for o in stream if o.kind in ("MAP", "REDUCE") and o.arg != "zeroacc"]
-    if len(lanes) == 1 and lanes[0].scope and getattr(lanes[0].arg, "setup", ()):
+    lanes = [o for o in stream if isinstance(o.arg, InstPlan) and o.arg.repeat is not None]
+    if len(lanes) == 1 and lanes[0].scope and lanes[0].arg.setup:
       self.score.tx(*lanes[0].arg.setup)
       self.hoisted.add(lanes[0].id)
     ends = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "END"}
@@ -663,12 +456,8 @@ class Emitter(Stream):
           skip.add(idx + 1)
         else:
           self.dma(o)
-      elif o.kind == "MOVE":
-        self.unpack(o)
-      elif o.kind == "PACK":
-        self.pack(o)
-      elif o.kind in ("MAP", "FPU", "REDUCE", "RAW_TX"):
-        self.compute(o)
+      elif isinstance(o.arg, InstPlan):
+        self.emit_plan(o)
       else:
         raise ValueError(f"unhandled {o.kind}")
     if stream and self.role < UNPACK:

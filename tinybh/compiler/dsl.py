@@ -20,14 +20,20 @@ from tinybh.runtime.graph import Param, _capture
 
 from .uop import (
   BRISC,
+  CFG,
   MATH,
   NCRISC,
   PACK,
+  RELEASE,
+  TX,
   UNPACK,
+  Base,
+  DstCoord,
   KernelProgram,
   MemRef,
   Op,
   Region,
+  Row as DstRow,
   alu,
   has_param,
   node,
@@ -264,13 +270,13 @@ class dst:
 
 
 @dataclass(frozen=True)
-class RawOp:
+class Block:
   kind: str
-  fn: object
+  body: tuple
   inplace: bool = False
 
 
-def _move(space, x, T=False, impl=None):
+def _move(space, x, T=False):
   t = _current.get()
   if x.space != "L1":
     raise TypeError("unpack requires L1")
@@ -278,23 +284,22 @@ def _move(space, x, T=False, impl=None):
     raise ValueError("transpose requires full SrcA faces")
   if space in ("A", "B") and x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES):
     raise ValueError(f"too many faces for Src{space}")
-  arg = RawOp("unpack", impl) if impl is not None else ("transpose" if T else "unpack")
-  return t.emit("MOVE", (x,), (t.like(x, space),), arg, UNPACK)
+  return t.emit("MOVE", (x,), (t.like(x, space),), "transpose" if T else "unpack", UNPACK)
 
 
 class unpack:
   @staticmethod
-  def a(x, T=False, *, impl=None):
-    return _move("A", x, T, impl)
+  def a(x, T=False):
+    return _move("A", x, T)
 
   @staticmethod
-  def b(x, *, impl=None):
-    return _move("B", x, False, impl)
+  def b(x):
+    return _move("B", x)
 
   @staticmethod
-  def dst(x, *, impl=None):
-    if x.space == "L1" and (x.dtype is dtypes.f32 or impl is not None):
-      return _move("Dst", x, False, impl)
+  def dst(x):
+    if x.space == "L1" and x.dtype is dtypes.f32:
+      return _move("Dst", x)
     if x.space == "L1":
       x = unpack.a(x)
     if x.space != "A":
@@ -307,25 +312,24 @@ class unpack:
 class Matrix:
   kind: str
   fidelity: int | None
-  impl: object = None
 
 
 class fpu:
   @staticmethod
-  def mvmul(acc, b, a, *, fidelity=None, impl=None):
+  def mvmul(acc, b, a, *, fidelity=None):
     if (acc.space, b.space, a.space) != ("Dst", "B", "A"):
       raise TypeError("mvmul expects Dst, SrcB, SrcA")
     if acc.faces != b.faces * a.faces or acc.rows != b.rows or a.rows != 16:
       raise ValueError("mvmul shape mismatch")
     t = _current.get()
-    return t.emit("FPU", (acc, b, a), (t.like(acc),), Matrix("mma", fidelity, impl), MATH)
+    return t.emit("FPU", (acc, b, a), (t.like(acc),), Matrix("mma", fidelity), MATH)
 
   @staticmethod
-  def add(b, a, *, impl=None):
+  def add(b, a):
     if (b.space, a.space) != ("B", "A") or b.shape != a.shape or b.rows != a.rows or a.rows != 16:
       raise TypeError("expected matching full B,A faces")
     t = _current.get()
-    return t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1, impl), MATH)
+    return t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1), MATH)
 
 
 def lane_map(kind, *xs):
@@ -357,9 +361,7 @@ class sfpu:
   sigmoid_fast, silu_fast, tanh_fast, gelu_fast = map(_unary, ("sigmoid_fast", "silu_fast", "tanh_fast", "gelu_fast"))
 
   @staticmethod
-  def map(fn, *xs, impl=None):
-    if impl is not None:
-      return tx.math(xs, impl, inplace=bool(xs and xs[0].space == "Dst"))
+  def map(fn, *xs):
     from . import lregs as lr
 
     expr = fn(*(lr.LParam(i, x.dtype) for i, x in enumerate(xs)))
@@ -398,38 +400,91 @@ def log(x):
   return sfpu.log2(x) * 0.6931471805599453
 
 
-def pack(x, *, dtype=None, stages=1, relu=False, impl=None):
+def pack(x, *, dtype=None, stages=1, relu=False):
   if x.space != "Dst":
     raise TypeError("pack expects Dst")
   if type(stages) is not int or stages < 1:
     raise ValueError("invalid ring depth")
   t = _current.get()
-  if impl is None and dtype is dtypes.bf16 and x.dtype is dtypes.f32:
+  if dtype is dtypes.bf16 and x.dtype is dtypes.f32:
     x = lane_map("round_bf16", x)
-  arg = RawOp("pack", impl) if impl is not None else relu
-  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, stages=stages),), arg, PACK)
+  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, stages=stages),), relu, PACK)
+
+
+class TxBlock:
+  """Inline relocatable Tensix instruction block inside a functional SSA @kernel."""
+
+  def __init__(self, trace, role, kind, srcs, out, inplace=False):
+    self._trace, self._role, self._kind = trace, role, kind
+    self._srcs, self.out, self._inplace = srcs, out, inplace
+    self._allowed = {out.id, *(x.id for x in srcs)}
+    self.body = []
+    self.release = RELEASE
+    self.unit = int(out.space == "B")
+
+  def row(self, ref=None):
+    x = self.out if ref is None else ref
+    if not isinstance(x, MemRef) or x.space != "Dst" or x.id not in self._allowed:
+      raise ValueError(f"{x} is not a declared Dst operand of this tx block")
+    return DstRow(x, 0)
+
+  def dst_z(self, ref):
+    return DstCoord(self.row(ref).ref, "z")
+
+  def dst_w(self, ref):
+    return DstCoord(self.row(ref).ref, "w")
+
+  def cfg(self, *settings):
+    self.body.append(CFG(settings))
+
+  def base(self, field, ref=None):
+    x = (self._srcs[0] if self._role == UNPACK else self.out) if ref is None else ref
+    if not isinstance(x, MemRef) or x.space != "L1" or x.id not in self._allowed:
+      raise ValueError(f"{x} is not a declared L1 operand of this tx block")
+    self.body.append(Base(field, x))
+
+  def emit(self, ctor, **kw):
+    self.body.append(TX(ctor, tuple(kw.items())))
+
+  def tx(self, *words):
+    for w in words:
+      self.body.append(TX(lambda _w=w: _w))
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, *_):
+    if exc_type is None:
+      self._trace.emit("TX", self._srcs, (self.out,), Block(self._kind, tuple(self.body), self._inplace), self._role)
 
 
 class tx:
-  """Raw Tensix instruction blocks inside a functional SSA @kernel (100% ISA access with compiler SYNC/placement)."""
+  """Inline raw Tensix blocks inside @kernel: compiler owns placement, KPN SYNCs, and missing hazards."""
 
   @staticmethod
-  def unpack(x, fn, *, space="A", dtype=None, shape=None, rows=None):
+  def unpack(x, *, out=None, space="A", dtype=None, shape=None, rows=None):
     if x.space != "L1":
       raise TypeError("tx.unpack requires an L1 input")
     if space not in ("A", "B", "Dst"):
       raise ValueError("tx.unpack space must be 'A', 'B', or 'Dst'")
     t = _current.get()
-    out = t.new(space, _tuple(shape) if shape is not None else x.shape, dtype or x.dtype, rows or x.rows, valid=x.valid)
-    return t.emit("MOVE", (x,), (out,), RawOp("unpack", fn), UNPACK)
+    if isinstance(out, Buffer):
+      out_ref = t.new(space, out.shape, out.dtype, out.face[0], valid=out.valid)
+    else:
+      out_ref = t.new(space, _tuple(shape) if shape is not None else x.shape, dtype or x.dtype, rows or x.rows, valid=x.valid)
+    return TxBlock(t, UNPACK, "unpack", (x,), out_ref)
 
   @staticmethod
-  def math(inputs, fn, *, out=None, space="Dst", dtype=dtypes.f32, shape=None, rows=None, inplace=False):
+  def math(*inputs, out=None, update=None, space="Dst", dtype=dtypes.f32, shape=None, rows=None):
     t = _current.get()
-    srcs = _tuple(inputs) if inputs is not None else ()
+    srcs = ((update,) if update is not None else ()) + inputs
     if any(not isinstance(x, MemRef) or x.space not in ("Dst", "A", "B") for x in srcs):
       raise TypeError("tx.math inputs must be Dst, SrcA, or SrcB values")
-    if isinstance(out, Buffer):
+    if update is not None and update.space != "Dst":
+      raise TypeError("tx.math update= requires a Dst value")
+    if update is not None:
+      out_ref = t.like(update)
+    elif isinstance(out, Buffer):
       out_ref = t.new(space, out.shape, out.dtype, out.face[0], valid=out.valid)
     elif out is not None:
       out_ref = t.new(space, _tuple(out), dtype, rows or 16)
@@ -437,11 +492,16 @@ class tx:
       out_ref = t.new(space, _tuple(shape) if shape is not None else srcs[0].shape, dtype, rows or srcs[0].rows, valid=srcs[0].valid)
     else:
       out_ref = t.new(space, _tuple(shape) if shape is not None else (), dtype, rows or 16)
-    return t.emit("RAW_TX", srcs, (out_ref,), RawOp("math", fn, inplace=inplace), MATH)
+    return TxBlock(t, MATH, "math", srcs, out_ref, inplace=update is not None)
 
   @staticmethod
-  def pack(x, fn, *, dtype=None, stages=1):
-    return pack(x, dtype=dtype, stages=stages, impl=fn)
+  def pack(x, *, dtype=None, stages=1):
+    if x.space != "Dst":
+      raise TypeError("tx.pack expects Dst")
+    if type(stages) is not int or stages < 1:
+      raise ValueError("invalid ring depth")
+    t = _current.get()
+    return TxBlock(t, PACK, "pack", (x,), t.like(x, "L1", dtype=dtype or x.dtype, stages=stages))
 
 
 class Kernel:
@@ -599,7 +659,8 @@ def _prove_bounds(v, lo, hi):
       return True if bool(n) != (key >= 0) else check_scope(rest, env)
     if n <= 0:
       return True
-    pts = (0, n - 1) if _step(v, r.index) is not None else range(n) if n <= 256 else None
+    has_cond = any(bounds[k if k >= 0 else ~k].index is None for k in rest)
+    pts = (0, n - 1) if (not has_cond and _step(v, r.index) is not None) else range(n) if n <= 256 else None
     if pts is None:
       return False
     for i in pts:
@@ -644,21 +705,17 @@ def _coverage(p):
         env["index", key] = i
         visit(rest)
 
-  dynamic_outputs = set()
   for op in p.ops:
     if op.kind != "COPY" or op.arg != "write":
       continue
     (out,) = op.dst
     if has_param(out.offset) or any(has_param(bounds[k if k >= 0 else ~k].bound) for k in op.scope):
-      dynamic_outputs.add(out.id)
-      continue
+      raise ValueError(f"{op.origin}: dynamic output write cannot prove complete coverage of fresh output")
     runs = written[out.id]
     for cid in range(p.cores):
       env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
       visit(op.scope)
   for x in p.outputs:
-    if x.id in dynamic_outputs:
-      continue
     cursor = 0
     for start, end, origin in sorted(written[x.id]):
       if start < cursor:

@@ -74,6 +74,11 @@ class Scoreboard:
       if w.op is _OP_SEMPOST:
         self.stall(_STALL_SYNC, self.busy)
       self.write(w)
+      if w.op is _OP_STALL:
+        if int(w.stall) & (_SYNC | int(_STALL_THREAD)):
+          self.busy &= ~int(w.wait)
+        if int(w.wait) & _SFPU:
+          self.prev = None
       self.busy |= u & _ENGINES
 
   def configure(self, *settings):

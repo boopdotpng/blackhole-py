@@ -49,22 +49,30 @@ class TestCompiler(unittest.TestCase):
   def test_products(self):
     p = two_products.lower()
     p.check()
-    self.assertEqual(p.binary.image, two_products.compile(impl=four_faces).image)
+    self.assertEqual(p.binary.image, two_products.compile(mm=four_faces).image)
     self.assertEqual([o.arg.release for o in p.ops if o.kind == "FPU"], [1, 3])
     self.assertEqual(len(p.binary.entries), 5)
     text = "\n".join(s["src"] for s in disassemble(p.binary.image))
     for name in ("MVMUL", "UNPACR", "PACR", "FW_STREAM"):
       self.assertIn(name, text)
 
-  def test_bad_impl(self):
-    def early(p):
-      p.release = 3
-      four_faces(p)
+  def test_bad_tx(self):
+    from tinybh import tx
 
-    with self.assertRaisesRegex(ValueError, "early release before mvmul"):
-      two_products.compile(impl=early)
-    with self.assertRaisesRegex(ValueError, "fidelity phases"):
-      two_products.compile(impl=lambda p: None)
+    def early(acc, b, a):
+      with tx.math(b, a, update=acc) as t:
+        t.emit(tt.MVMUL, dst=t.row(t.out), addr_mod=2, release=3)
+      return t.out
+
+    def empty(acc, b, a):
+      with tx.math(b, a, update=acc) as t:
+        pass
+      return t.out
+
+    with self.assertRaisesRegex(ValueError, "early release"):
+      two_products.compile(mm=early)
+    with self.assertRaisesRegex(ValueError, "empty tx block"):
+      two_products.compile(mm=empty)
 
   def test_sync(self):
     p = two_products.lower(to="place")
@@ -123,7 +131,7 @@ class TestCompiler(unittest.TestCase):
       return out
 
     p = captured.lower()
-    self.assertNotIn("zeroacc", [o.arg for o in p.ops if o.kind == "MAP"])
+    self.assertNotIn("zeroacc", [o.arg.kind for o in p.ops if o.kind == "MAP"])
 
   def test_invalid_fold(self):
     @kernel(cores=1)
@@ -250,7 +258,9 @@ class TestCompiler(unittest.TestCase):
     p = fast.lower()
     plan = next(o.arg for o in p.ops if o.kind == "MAP")
     self.assertEqual(plan.approx, ("silu_fast",))
-    self.assertTrue(any(w.op == tt.TensixOp.SFPLOADMACRO for w in plan.words))
+    from tinybh.compiler.uop import TX
+
+    self.assertTrue(any(isinstance(w, TX) and w.bind(lambda _: 0).op == tt.TensixOp.SFPLOADMACRO for w in plan.body))
 
   def test_expression(self):
     from tinybh.compiler.uop import alu, node, val
@@ -287,30 +297,159 @@ class TestCompiler(unittest.TestCase):
       return out
 
     p = custom.lower()
-    self.assertIsNotNone(next(o.arg.lane for o in p.ops if o.kind == "MAP"))
+    self.assertIsNotNone(next(o.arg.repeat[2] for o in p.ops if o.kind == "MAP"))
 
-  def test_custom_impl_and_exact_trisc(self):
+  def test_custom_tx_and_stream_replace(self):
+    from tinybh import tx
     from tinybh.autogen import cfg
 
-    def custom_lofi(p):
-      # Custom 1-phase MVMUL with explicit cfg + offset check (different from compiler's HiFi3!).
-      p.cfg(*cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
-      for k in range(4):
-        p.tx(tt.MVMUL(dst=p.row + 16 * k, addr_mod=2, release=p.release if k == 3 else 0))
+    def custom_lofi(acc, b, a):
+      with tx.math(b, a, update=acc) as t:
+        t.cfg(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
+        for k in range(4):
+          t.emit(tt.MVMUL, dst=t.row(t.out) + 16 * k, addr_mod=2, release=t.release if k == 3 else 0)
+      return t.out
 
-    p = two_products.lower(impl=custom_lofi)
+    p = two_products.lower(mm=custom_lofi)
     p.check()
-    self.assertTrue(all(o.arg.custom for o in p.ops if o.kind == "FPU"))
-    # Out-of-bounds p.row + offset must fail.
-    with self.assertRaisesRegex(ValueError, "outside"):
-      two_products.compile(impl=lambda p: p.tx(tt.MVMUL(dst=p.row + 64, addr_mod=2, release=p.release)))
+    self.assertTrue(all(o.arg.custom for o in p.ops if o.kind == "TX"))
 
-    # Post-split exact=True replacement of a TRISC compute op.
+    # Out-of-bounds t.row(t.out) + 64 on a 4-face alloc must fail (for both MVMUL and SFPU!).
+    def oob_mvmul(acc, b, a):
+      with tx.math(b, a, update=acc) as t:
+        t.emit(tt.MVMUL, dst=t.row(t.out) + 64, addr_mod=2, release=t.release)
+      return t.out
+
+    with self.assertRaisesRegex(ValueError, "outside"):
+      two_products.compile(mm=oob_mvmul)
+
+    @kernel(cores=1)
+    def oob_sfpu(x: Tile[f32, 1]):
+      v = unpack.dst(noc.read(x[0]))
+      with tx.math(v, out=Tile[f32]) as t:
+        t.emit(tt.SFPSTORE, lreg=0, format=tt.SfpuFormat.FP32, addr=t.row(t.out) + 16)
+      out = dram.alloc(x)
+      out[0] = pack(t.out)
+      return out
+
+    with self.assertRaisesRegex(ValueError, "outside"):
+      oob_sfpu.lower()
+
+    # Post-split streams.replace on a TRISC compute op.
     s = two_products.lower(to="streams")
     fpu_op = next(o for o in s.streams[3] if o.kind == "FPU")
-    edited = s.replace(fpu_op, tt.MVMUL(dst=0, addr_mod=2, release=1), exact=True)
+    edited = s.replace(fpu_op, tt.MVMUL(dst=0, addr_mod=2, release=1))
     edited.check()
     self.assertIn("tt.MVMUL", disassemble(edited.lower().binary.image)[4]["src"])
+
+  def test_tx_dsl_all_three_triscs_and_hazards(self):
+    from tinybh import tx
+    from tinybh.autogen import cfg
+
+    @kernel(cores=1)
+    def all_raw(x: Tile[f32, 1], w: Tile[bf16, 1]):
+      d = unpack.dst(noc.read(x[0]))
+      # Raw SFPU omitting SFPNOP: Scoreboard inserts it automatically without failing Stage 2!
+      with tx.math(d, out=Tile[f32]) as t:
+        t.emit(tt.SFPLOAD, lreg=0, format=tt.SfpuFormat.FP32, addr=t.row(d))
+        t.emit(tt.SFPMAD, a=0, b=0, c=9, dest=0, mode=0)
+        t.emit(tt.SFPSHFT2, src=0, dest=1, mode=3)
+        t.emit(tt.SFPSTORE, lreg=1, format=tt.SfpuFormat.FP32, addr=t.row(t.out))
+      d2 = t.out
+      # Raw MOVD2B (Dst -> SrcB, zero L1 round-trip!) + explicit STALLWAIT (no duplicate STALLWAIT!).
+      with tx.math(d2, out=Tile[bf16], space="B") as t:
+        t.emit(tt.STALLWAIT, stall=tt.Stall.THREAD, wait=tt.Wait.SFPU)
+        t.emit(tt.MOVD2B, src=t.row(d2), dst=0)
+      b = t.out
+      # Raw unpack into SrcA.
+      wl = noc.read(w[0])
+      with tx.unpack(wl, space="A") as t:
+        up = cfg.UNPACK[t.unit]
+        t.cfg(up.x_dim(256), up.z_dim(1))
+        t.base(up.base_addr[0], wl)
+        t.emit(tt.SETADCZW, counters=tt.Adc.UNPACK0, mask=15)
+        t.emit(tt.UNPACR, unpacker=t.unit, per_ctx=1, set_dvalid=1, last=1)
+      a = t.out
+      res = fpu.mvmul(dst.zeros(()), b, a)
+      out = dram.alloc(Tile[f32, 1])
+      with tx.pack(res, dtype=f32) as t:
+        pc = cfg.PACK.ctx[0]
+        t.cfg(pc.out_fmt(cfg.DF.FLOAT32))
+        t.base(pc.l1_dest_addr, t.out)
+        t.emit(tt.SETADCZW, counters=tt.Adc.PACK, mask=5, ch0_z=t.dst_z(res))
+        t.emit(tt.PACR, rows=15, addr_mod=1, last=1)
+      out[0] = t.out
+      return out
+
+    prog = all_raw.lower()
+    prog.check()
+    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(prog.binary.image)}
+    self.assertIn("UNPACR", tabs["TRISC0"])
+    self.assertIn("MOVD2B", tabs["TRISC1"])
+    self.assertIn("SFPNOP", tabs["TRISC1"])
+    self.assertIn("MVMUL", tabs["TRISC1"])
+    self.assertIn("PACR", tabs["TRISC2"])
+    # Explicit STALLWAIT must not produce two identical consecutive STALLWAITs!
+    trisc1_lines = [l.strip() for l in tabs["TRISC1"].splitlines() if "STALLWAIT" in l]
+    self.assertFalse(any(a == b for a, b in zip(trisc1_lines, trisc1_lines[1:])))
+
+    # Safety checks still catch wrong CFG owner and missing DValid on raw unpack!
+    @kernel(cores=1)
+    def bad_owner(x: Tile[f32, 1]):
+      d = unpack.dst(noc.read(x[0]))
+      with tx.math(d, out=Tile[f32]) as t:
+        t.cfg(cfg.PACK.read_32b(1))
+        t.emit(tt.ZEROACC, mode=1, fp32=1)
+      out = dram.alloc(x)
+      out[0] = pack(t.out)
+      return out
+
+    with self.assertRaisesRegex(ValueError, "wrong owner"):
+      bad_owner.lower()
+
+    @kernel(cores=1)
+    def missing_dvalid(x: Tile[bf16, 1]):
+      xl = noc.read(x[0])
+      with tx.unpack(xl, space="A") as t:
+        t.emit(tt.UNPACR, unpacker=0, per_ctx=1, set_dvalid=0, last=1)
+      out = dram.alloc(Tile[f32, 1])
+      out[0] = pack(fpu.mvmul(dst.zeros(()), unpack.b(xl), t.out))
+      return out
+
+    with self.assertRaisesRegex(ValueError, "DValid"):
+      missing_dvalid.lower()
+
+  def test_correctness_regressions(self):
+    from tinybh import i32, on
+    from tinybh.compiler.uop import node
+
+    # 1. clamp on disjoint range [5, 9] -> [0, 3] must collapse to const 3, never inverted [5, 3].
+    v = node("special", (), "id", 5, 9)
+    c = v.clamp(0, 3)
+    self.assertEqual((c.vmin, c.vmax), (3, 3))
+
+    # 2. _prove_bounds must NOT skip middle iteration i == 1 under an IF conditional.
+    @kernel(cores=1)
+    def bad_cond_loop(x: Tile[f32, 2]):
+      out = dram.alloc(Tile[f32, 1])
+      for i in loop(3):
+        with on(i == 1):
+          noc.read(x[i + 1])  # i=1 -> x[2] is OOB!
+      out[0] = pack(unpack.dst(noc.read(x[0])))
+      return out
+
+    with self.assertRaisesRegex(IndexError, "axis 0"):
+      bad_cond_loop.lower()
+
+    # 3. Dynamic runtime Param write into a fresh 2-tile output must NOT pass coverage.
+    @kernel(cores=1)
+    def bad_dyn_out(x: Tile[f32, 1], pos: i32[0:2]):
+      out = dram.alloc(Tile[f32, 2])
+      out[pos] = pack(unpack.dst(noc.read(x[0])))
+      return out
+
+    with self.assertRaisesRegex(ValueError, "dynamic output write"):
+      bad_dyn_out.lower()
 
   def test_param_and_core_coords(self):
     from tinybh import Param, i32
@@ -379,75 +518,6 @@ class TestCompiler(unittest.TestCase):
     p_soft = online_softmax.lower(n=8)
     p_soft.check()
     self.assertGreaterEqual(disassemble(p_soft.binary.image)[4]["src"].count("tt.MOP"), 2)
-
-  def test_tx_dsl_all_three_triscs(self):
-    from tinybh import tx
-    from tinybh.autogen import cfg
-
-    def raw_unpack_a(p):
-      up = cfg.UNPACK[p.unit]
-      p.cfg(up.x_dim(256), up.z_dim(1))
-      p.base(up.base_addr[0])
-      p.tx(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15), tt.UNPACR(unpacker=p.unit, per_ctx=1, set_dvalid=1, last=1))
-
-    def raw_movd2b(p):
-      # Move Dst directly to SrcB via MOVD2B (zero L1 round-trip!).
-      p.tx(tt.MOVD2B(src=p.src(0), dst=0), tt.SETRWC(release=p.release))
-
-    def raw_sfpu_scale(p):
-      p.tx(
-        tt.SFPLOAD(lreg=0, format=tt.SfpuFormat.FP32, addr=p.src(0)),
-        tt.SFPMAD(a=10, b=0, c=0, dest=0, mode=0),
-        tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=p.row),
-      )
-
-    def raw_pack(p):
-      pc = cfg.PACK.ctx[0]
-      p.cfg(pc.out_fmt(cfg.DF.FLOAT32))
-      p.base(pc.l1_dest_addr)
-      p.tx(tt.SETADCZW(counters=tt.Adc.PACK, mask=5, ch0_z=p.row // 16 % 4), tt.PACR(rows=15, addr_mod=1, last=1))
-
-    @kernel(cores=1)
-    def all_raw(x: Tile[f32, 1], w: Tile[bf16, 1]):
-      d = unpack.dst(noc.read(x[0]))
-      d2 = tx.math(d, raw_sfpu_scale)
-      b = tx.math(d2, raw_movd2b, space="B", dtype=bf16)
-      a = tx.unpack(noc.read(w[0]), raw_unpack_a, space="A")
-      res = fpu.mvmul(dst.zeros(()), b, a)
-      out = dram.alloc(Tile[f32, 1])
-      out[0] = tx.pack(res, raw_pack, dtype=f32)
-      return out
-
-    prog = all_raw.lower()
-    prog.check()
-    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(prog.binary.image)}
-    self.assertIn("UNPACR", tabs["TRISC0"])
-    self.assertIn("MOVD2B", tabs["TRISC1"])
-    self.assertIn("SFPMAD", tabs["TRISC1"])
-    self.assertIn("MVMUL", tabs["TRISC1"])
-    self.assertIn("PACR", tabs["TRISC2"])
-
-    # Safety checks still catch wrong CFG owner and missing DValid on raw unpack!
-    @kernel(cores=1)
-    def bad_owner(x: Tile[f32, 1]):
-      d = tx.math(unpack.dst(noc.read(x[0])), lambda p: (p.cfg(cfg.PACK.read_32b(1)), p.tx(tt.ZEROACC(mode=1, fp32=1))))
-      out = dram.alloc(x)
-      out[0] = pack(d)
-      return out
-
-    with self.assertRaisesRegex(ValueError, "wrong owner"):
-      bad_owner.lower()
-
-    @kernel(cores=1)
-    def missing_dvalid(x: Tile[bf16, 1]):
-      a = tx.unpack(noc.read(x[0]), lambda p: p.tx(tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=0, last=1)), space="A")
-      b = unpack.b(noc.read(x[0]))
-      out = dram.alloc(Tile[f32, 1])
-      out[0] = pack(fpu.mvmul(dst.zeros(()), b, a))
-      return out
-
-    with self.assertRaisesRegex(ValueError, "DValid"):
-      missing_dvalid.lower()
 
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")

@@ -189,7 +189,7 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
   if p_select is None:
     return []
   from tinybh.autogen import cfg
-  from tinybh.compiler.select import LanePlan, MatrixPlan, MovePlan, RawPlan, fmt
+  from tinybh.compiler.select import InstPlan, fmt
   from tinybh.dtype import dtypes
 
   users: dict[int, list] = {}
@@ -199,22 +199,23 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
 
   notes = []
   for o in p_select.ops:
-    if isinstance(o.arg, RawPlan):
-      notes.append(dict(op=o.id, kind="info", msg=f"{o.arg} (custom Tensix)", origin=_short_origin(o.origin)))
-    elif o.kind == "MOVE" and isinstance(o.arg, MovePlan) and o.arg.source is not o.arg.target:
-      # Only flag narrowing/truncation (never widening like bf16 -> f32).
-      if o.arg.source is dtypes.f32 and o.arg.target is dtypes.tf32:
-        mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))
-        kind = "info" if mma_only else "truncation"
-        msg = f"f32 -> tf32 (Src{o.dst[0].space} 19b HW format)" if mma_only else f"{o.arg.source.name} -> {o.arg.target.name} ({o.arg.transform})"
-        notes.append(dict(op=o.id, kind=kind, msg=msg, origin=_short_origin(o.origin)))
-    elif o.kind == "FPU" and isinstance(o.arg, MatrixPlan) and o.arg.kind == "mma":
+    plan = o.arg
+    if not isinstance(plan, InstPlan):
+      continue
+    if plan.custom:
+      notes.append(dict(op=o.id, kind="info", msg=f"{plan} (custom Tensix)", origin=_short_origin(o.origin)))
+    elif o.kind == "MOVE" and plan.source is dtypes.f32 and plan.target is dtypes.tf32:
+      mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))
+      kind = "info" if mma_only else "truncation"
+      msg = f"f32 -> tf32 (Src{o.dst[0].space} 19b HW format)" if mma_only else f"f32 -> tf32 ({plan.kind})"
+      notes.append(dict(op=o.id, kind=kind, msg=msg, origin=_short_origin(o.origin)))
+    elif o.kind == "FPU" and plan.kind == "mma":
       b, a = o.src[-2:]
       best, _ = cfg.fidelity_plan(fmt(a.dtype), fmt(b.dtype))
-      if o.arg.fidelity < best:
-        notes.append(dict(op=o.id, kind="fidelity", msg=f"HiFi{o.arg.fidelity} < best HiFi{best} ({b.dtype.name}x{a.dtype.name})", origin=_short_origin(o.origin)))
-    elif o.kind == "MAP" and isinstance(o.arg, LanePlan) and o.arg.approx:
-      notes.append(dict(op=o.id, kind="approx", msg=", ".join(o.arg.approx), origin=_short_origin(o.origin)))
+      if plan.fidelity is not None and plan.fidelity < best:
+        notes.append(dict(op=o.id, kind="fidelity", msg=f"HiFi{plan.fidelity} < best HiFi{best} ({b.dtype.name}x{a.dtype.name})", origin=_short_origin(o.origin)))
+    elif plan.approx:
+      notes.append(dict(op=o.id, kind="approx", msg=", ".join(plan.approx), origin=_short_origin(o.origin)))
   return notes
 
 

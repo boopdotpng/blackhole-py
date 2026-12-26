@@ -102,7 +102,10 @@ class Val:
       raise ValueError("empty clamp")
     if self.vmin >= lo and self.vmax <= hi:
       return self
-    return node("clamp", (self, val(lo), val(hi)), None, max(lo, self.vmin), min(hi, self.vmax))
+    vmin, vmax = min(max(self.vmin, lo), hi), min(max(self.vmax, lo), hi)
+    if vmin == vmax:
+      return val(vmin)
+    return node("clamp", (self, val(lo), val(hi)), None, vmin, vmax)
 
   def evaluate(self, env):
     if not self.src:
@@ -284,6 +287,77 @@ class MemRef:
 
 
 @dataclass(frozen=True, slots=True)
+class Row:
+  """Symbolic Dst row reference (resolved at emit to allocated row + off)."""
+
+  ref: MemRef
+  off: int = 0
+
+  def __add__(self, k: int):
+    if not isinstance(k, int):
+      return NotImplemented
+    return Row(self.ref, self.off + k)
+
+  def __sub__(self, k: int):
+    if not isinstance(k, int):
+      return NotImplemented
+    return Row(self.ref, self.off - k)
+
+
+@dataclass(frozen=True, slots=True)
+class DstCoord:
+  """Symbolic Dst coordinate derived from allocated row (z=row//16%4, w=row//64, face=row//16+off)."""
+
+  ref: MemRef
+  dim: str  # "z" | "w" | "face"
+  off: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Base:
+  """Deferred L1/Dst base-address config write (static RMWCIB or dynamic SETDMAREG+WRCFG)."""
+
+  field: object
+  ref: MemRef
+
+
+class _Release:
+  def __repr__(self):
+    return "RELEASE"
+
+
+RELEASE = _Release()
+
+
+@dataclass(frozen=True, slots=True)
+class TX:
+  """Deferred Tensix instruction with symbolic Row/DstCoord/RELEASE operands."""
+
+  ctor: object
+  kw: tuple[tuple[str, object], ...] = ()
+
+  def bind(self, row_of, release=0):
+    bound = {}
+    for k, v in self.kw:
+      if v is RELEASE:
+        v = release
+      elif isinstance(v, Row):
+        v = row_of(v.ref) + v.off
+      elif isinstance(v, DstCoord):
+        r = row_of(v.ref)
+        v = (r // 16 % 4) if v.dim == "z" else (r // 64) if v.dim == "w" else (r // 16 + v.off)
+      bound[k] = v
+    return self.ctor(**bound)
+
+
+@dataclass(frozen=True, slots=True)
+class CFG:
+  """One or more Tensix CFG/THREAD register field writes."""
+
+  settings: tuple
+
+
+@dataclass(frozen=True, slots=True)
 class Region:
   opener: int
   bound: Val
@@ -361,12 +435,12 @@ class KernelProgram:
     record_program(snaps, timings)
     return p
 
-  def replace(self, target, *words, exact=True):
+  def replace(self, target, *words):
     """Return a new stream program with raw Tensix words for a WAIT, SIGNAL, or TRISC op."""
-    if self.stage != "streams" or not exact:
-      raise ValueError("replace an exact endpoint or TRISC op at the streams stage")
+    if self.stage != "streams":
+      raise ValueError("replace an endpoint or TRISC op at the streams stage")
     if target.kind not in ("WAIT", "SIGNAL") and (target.role is None or target.role < UNPACK):
-      raise ValueError("exact replace requires a WAIT, SIGNAL, or TRISC op")
+      raise ValueError("replace requires a WAIT, SIGNAL, or TRISC op")
     if not any(o is target for stream in self.streams for o in stream):
       raise ValueError("unknown endpoint")
     streams = tuple(tuple(replace(o, exact=words) if o is target else o for o in stream) for stream in self.streams)

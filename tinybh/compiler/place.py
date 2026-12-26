@@ -8,7 +8,8 @@ from tinybh.arch import DST_F32_FACES
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 
-from .uop import MATH, ROLES, Op, Val, val
+from .select import InstPlan, copy_plan
+from .uop import MATH, ROLES, TX, DstCoord, Op, Row, Val, val
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,22 @@ def _coalesce(p):
     y = replace(x, id=i, offset=val(0), scope=o.scope)
     if into is not None:
       groups[i] = group(into)
-    ops.append(Op(i, "MAP", (x,), (y,), "copy", MATH, o.origin, o.scope))
+    ops.append(Op(i, "MAP", (x,), (y,), copy_plan(x, y), MATH, o.origin, o.scope))
     return y
+
+  def remap_plan(plan, old_ref, new_ref):
+    if not isinstance(plan, InstPlan) or old_ref is new_ref:
+      return plan
+
+    def sub(v):
+      if isinstance(v, Row) and v.ref is old_ref:
+        return Row(new_ref, v.off)
+      if isinstance(v, DstCoord) and v.ref is old_ref:
+        return DstCoord(new_ref, v.dim, v.off)
+      return v
+
+    body = tuple(TX(it.ctor, tuple((k, sub(v)) for k, v in it.kw)) if isinstance(it, TX) else it for it in plan.body)
+    return replace(plan, body=body)
 
   def dies(x):
     return last[x.id] == o.id and x.scope == o.scope and x.offset is val(0)
@@ -70,11 +85,11 @@ def _coalesce(p):
       changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
       saved = [copy(x) if group(x) in changed else x for x in o.src]
       o = replace(o, src=tuple(copy(x, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
-    elif (o.kind == "FPU" and o.arg.kind == "mma") or (o.kind == "RAW_TX" and o.arg.inplace and o.src and o.src[0].space == "Dst"):
+    elif isinstance(o.arg, InstPlan) and o.arg.inplace and o.src and o.src[0].space == "Dst":
       x, *rest = o.src
       acc = x if dies(x) else copy(x)
       groups[o.dst[0].id] = group(acc)
-      o = replace(o, src=(acc, *rest))
+      o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
     elif o.kind == "MAP" and o.src and dies(o.src[0]):
       groups[o.dst[0].id] = group(o.src[0])
     ops.append(o)
@@ -168,12 +183,31 @@ def _distance(p, a, b, loop):
   return 1
 
 
+def _obligations(p):
+  """Yield (a, b, scope, opposite, loop_or_none, dist) for every cross-stream storage conflict."""
+  loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+  prior = []
+  for b in _accesses(p):
+    for a in prior:
+      if not _conflict(a, b):
+        continue
+      scope, opposite = _common(a.op.scope, b.op.scope)
+      if not opposite:
+        yield a, b, scope, False, None, 1
+      for l in scope:
+        if loops.get(l, 0) > 1:
+          sc = scope[: scope.index(l) + 1]
+          if opposite:
+            yield a, b, sc, True, l, 1
+          yield b, a, sc, False, l, _distance(p, a, b, l)
+    prior.append(b)
+
+
 def place(p):
   ops, groups = _coalesce(p)
   p = replace(p, stage="place", ops=tuple(ops), placement=_allocate(p, ops, groups))
-  loops = {o.id: o for o in ops if o.kind == "RANGE"}
   ends = {o.arg.opener: o.id for o in ops if o.kind == "END"}
-  pending, prior = defaultdict(dict), []
+  pending = defaultdict(dict)
 
   def order(before, src, dst, why, credits=0):
     edges = pending[before]
@@ -181,23 +215,17 @@ def place(p):
     if key not in edges or credits < edges[key].credits:
       edges[key] = Sync(src, dst, why, credits)
 
-  for b in _accesses(p):
-    for a in prior:
-      if not _conflict(a, b):
-        continue
-      scope, opposite = _common(a.op.scope, b.op.scope)
-      src, dst = a.op.role, b.op.role
+  for a, b, scope, opposite, loop, dist in _obligations(p):
+    src, dst = a.op.role, b.op.role
+    if loop is None:
       before = b.op.id if scope == b.op.scope else max(b.op.scope[len(scope)], ~b.op.scope[len(scope)])
       reason = "dataflow" if a.value == b.value else "alias" if b.space == "L1" else "Dst"
-      if not opposite:
-        order(before, src, dst, reason)
-      for l in scope:
-        if l in loops and loops[l].arg.bound.vmax > 1:
-          if opposite:
-            order(ends[l], src, dst, "branch reuse")
-          d = _distance(p, a, b, l)
-          order(ends[l], dst, src, "ring_credit" if b.space == "L1" else "Dst release", d - 1)
-    prior.append(b)
+      order(before, src, dst, reason)
+    elif opposite:
+      order(ends[loop], src, dst, "branch reuse")
+    else:
+      order(ends[loop], src, dst, "ring_credit" if b.space == "L1" else "Dst release", dist - 1)
+
   ordered, serial = [], count(min(o.id for o in ops) - 1, -1)
   # A stream which has issued no more work since its last handoff needs no new signal.
   sent = set()
@@ -227,35 +255,18 @@ def _prune_syncs(p):
   if len(sync_idxs) <= 1:
     return p
   positions = {o.id: i for i, o in enumerate(ops)}
-  loops = {o.id: o.arg.bound.vmax for o in ops if o.kind == "RANGE"}
   ends = {o.arg.opener: positions[o.id] for o in ops if o.kind == "END"}
   events = defaultdict(list)
   for i in sync_idxs:
     events[ops[i].scope].append((i, ops[i].arg))
-  # Precompute all KPN happens-before obligations once so pruning is O(obligations * syncs_in_scope).
-  obligations, prior = [], []
-  for b in _accesses(p):
-    for a in prior:
-      if not _conflict(a, b):
-        continue
-      scope, opposite = _common(a.op.scope, b.op.scope)
-      pa, pb, ra, rb = positions[a.op.id], positions[b.op.id], a.op.role, b.op.role
-      if not opposite:
-        obligations.append((pa, ra, rb, scope, pb, 1))
-      for l in scope:
-        if loops.get(l, 0) > 1:
-          sc = scope[: scope.index(l) + 1]
-          if opposite:
-            obligations.append((pa, ra, rb, sc, ends[l], 1))
-          obligations.append((pb, rb, ra, sc, ends[l], _distance(p, a, b, l)))
-    prior.append(b)
   by_scope = defaultdict(list)
-  for ob in obligations:
-    by_scope[ob[3]].append(ob)
+  for a, b, scope, _, loop, dist in _obligations(p):
+    stop = positions[b.op.id] if loop is None else ends[loop]
+    by_scope[scope].append((positions[a.op.id], a.op.role, b.op.role, stop, dist))
 
   def holds(scope, skip):
     evs = [e for e in events[scope] if e[0] != skip]
-    for start, src, dst, _, stop, dist in by_scope[scope]:
+    for start, src, dst, stop, dist in by_scope[scope]:
       lag = {src: 0}
       for idx, s in evs:
         if start < idx < stop and s.src in lag:
@@ -275,7 +286,7 @@ def _prune_syncs(p):
 
 def check_schedule(p):
   """Prove happens-before from the actual timeline, including edits. Ignore SYNC reasons."""
-  events, prior = defaultdict(list), []
+  events = defaultdict(list)
   positions = {o.id: i for i, o in enumerate(p.ops)}
   loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   scope = ()
@@ -302,28 +313,14 @@ def check_schedule(p):
   if scope:
     raise ValueError("unclosed region")
 
-  def prove(a, b, scope, stop, distance=1):
-    # At a cut, each reachable role has witnessed the source event at most 'lag' iterations ago.
+  ends = {o.arg.opener: positions[o.id] for o in p.ops if o.kind == "END"}
+  for a, b, scope, _, loop, dist in _obligations(p):
+    stop = positions[b.op.id] if loop is None else ends[loop]
     lag = {a.op.role: 0}
     for i, s in events[scope]:
       if positions[a.op.id] < i < stop and s.src in lag:
-        lag[s.dst] = min(lag.get(s.dst, distance), lag[s.src] + s.credits)
-    if lag.get(b.op.role, distance) >= distance:
+        lag[s.dst] = min(lag.get(s.dst, dist), lag[s.src] + s.credits)
+    if lag.get(b.op.role, dist) >= dist:
       raise ValueError(
         f"missing SYNC {ROLES[a.op.role]} -> {ROLES[b.op.role]} on {a.space} between #{a.op.id} and #{b.op.id} at {b.op.origin}"
       )
-
-  ends = {o.arg.opener: positions[o.id] for o in p.ops if o.kind == "END"}
-  for b in _accesses(p):
-    for a in prior:
-      if not _conflict(a, b):
-        continue
-      scope, opposite = _common(a.op.scope, b.op.scope)
-      if not opposite:
-        prove(a, b, scope, positions[b.op.id])
-      for l in scope:
-        if loops.get(l, 0) > 1:
-          if opposite:
-            prove(a, b, scope[: scope.index(l) + 1], ends[l])
-          prove(b, a, scope[: scope.index(l) + 1], ends[l], _distance(p, a, b, l))
-    prior.append(b)
