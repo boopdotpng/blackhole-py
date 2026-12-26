@@ -693,7 +693,7 @@ function renderMemTab(k) {
       svg += `<text x="${left - 8}" y="${y + 14}" fill="#94a3b8" font-family="var(--mono)" font-size="10.5" text-anchor="end">${esc(lbl.slice(0, 29))}</text>`;
       svg += `<line x1="${left}" y1="${y + 10}" x2="${w - 14}" y2="${y + 10}" stroke="#172033"/>`;
       svg += `<rect x="${x0.toFixed(1)}" y="${y + 2}" width="${Math.max(8, x1 - x0).toFixed(1)}" height="16" rx="3" fill="${color}" opacity="0.82"/>`;
-      svg += `<text x="${(x0 + 4).toFixed(1)}" y="${y + 14}" fill="#fff" font-family="var(--mono)" font-size="9.5">${esc(s.dtype)}[${s.shape.join(",")}]${s.depth > 1 ? ` ×${s.depth}` : ""}${s.pin != null ? " PIN" : ""}</text>`;
+      svg += `<text x="${(x0 + 4).toFixed(1)}" y="${y + 14}" fill="#fff" font-family="var(--mono)" font-size="9.5">${esc(s.dtype)}[${s.shape.join(",")}]${s.depth > 1 ? ` ×${s.depth}` : ""}</text>`;
     });
     svg += "</svg>";
     return `<div style="overflow-x:auto">${svg}</div>`;
@@ -706,7 +706,6 @@ function renderMemTab(k) {
     <td>${s.space === "L1" ? `${fmtInt(s.size)} B` : `${s.size} rows`}</td>
     <td>${s.dtype}[${s.shape.join(",")}] (${s.rows}×16)</td>
     <td>${s.depth}</td>
-    <td>${s.pin != null ? fmtHex(s.pin) : "-"}</td>
     <td>${s.first_op}..${s.last_op}</td>
     <td style="color:var(--dim)">${esc(s.origin)}</td>
   </tr>`).join("");
@@ -738,7 +737,7 @@ function renderMemTab(k) {
     </div>
     <div class="card" style="margin-top:12px">
       <div class="card-title"><span>All Physical Allocations (${k.slots.length})</span></div>
-      <table class="tbl"><thead><tr><th>Space</th><th>SSA IDs</th><th>Range</th><th>Size</th><th>Type</th><th>Stages</th><th>Pin</th><th>Ops</th><th>Origin</th></tr></thead><tbody>${slotRows || '<tr><td colspan="9" class="empty">No allocations</td></tr>'}</tbody></table>
+      <table class="tbl"><thead><tr><th>Space</th><th>SSA IDs</th><th>Range</th><th>Size</th><th>Type</th><th>Stages</th><th>Ops</th><th>Origin</th></tr></thead><tbody>${slotRows || '<tr><td colspan="8" class="empty">No allocations</td></tr>'}</tbody></table>
     </div>`;
 }
 

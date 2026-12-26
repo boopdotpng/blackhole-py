@@ -194,7 +194,6 @@ class MemRef:
   rows: int = 16
   offset: Val = field(default_factory=lambda: val(0))  # faces relative to the defining value
   valid: tuple[int, int] | None = None
-  pin: int | None = None
   stages: int = 1
   owner: object = None
   scope: tuple[int, ...] = ()  # lexical scope of the definition, preserved by slicing
@@ -248,7 +247,10 @@ class MemRef:
         size = 1
       x = val(x)
       if x.vmin < 0 or x.vmax + size > n:
-        raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
+        from .dsl import _prove_bounds
+
+        if not _prove_bounds(x, 0, n - size):
+          raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
       off += x * (self.pitch * prod(self.shape[i + 1 :]))
     pitch = next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
     if any(n > 1 and strides[i] != pitch * prod(shape[i + 1 :]) for i, n in enumerate(shape)):

@@ -18,6 +18,7 @@ class Param:
   name: str
   fmt: str = "Q"  # "Q" for 64-bit buffer address (Mem or int), "i"/"I"/"f" for scalars
   offset: int = 0
+  bounds: tuple[int, int] | None = None  # optional inclusive host-checked [lo, hi]
 
 @dataclass(frozen=True, slots=True)
 class _Op:
@@ -50,7 +51,7 @@ class _Deps:
       self.ranges[key].append((lo, hi, wr, tag))
     return list(dict.fromkeys(waits))
 
-def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[int, str, str, int]]]:
+def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[int, str, str, int, tuple[int, int]|None]]]:
   if isinstance(args, (bytes, bytearray, memoryview)): return bytes(args).ljust(max(8, round_up(len(args), 8)), b"\0"), []
   buf, patches = bytearray(), []
   for a in args:
@@ -59,7 +60,7 @@ def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[in
       sz = struct.calcsize("<" + a.fmt)
       off = round_up(len(buf), sz)
       buf += bytes(off - len(buf) + sz)
-      patches.append((off, a.name, a.fmt, a.offset))
+      patches.append((off, a.name, a.fmt, a.offset, a.bounds))
     elif isinstance(a, (float, int)):
       buf += bytes(round_up(len(buf), 4) - len(buf)) + struct.pack("<f" if isinstance(a, float) else "<i", a)
     else: raise TypeError(f"unsupported kernarg {type(a).__name__}")
@@ -69,8 +70,8 @@ class _Stream:
   """One 64-byte-packet command buffer for one (Card, queue) stream."""
   def __init__(self, card:Card):
     self.card, self.blob = card, bytearray()
-    self.patches: list[tuple[int, str, str, int]] = []
-    self.indirect: list[tuple[int, bytes, list[tuple[int, str, str, int]]]] = []
+    self.patches: list[tuple[int, str, str, int, tuple[int, int]|None]] = []
+    self.indirect: list[tuple[int, bytes, list[tuple[int, str, str, int, tuple[int, int]|None]]]] = []
     self.ring_pos, self.feeds = collections.Counter(), []
     self.l1_ends = [0] * len(card.workers)
     self.timeline = self.pkt("IIQQ", PKT_WAIT, 0, card.timeline.addr, 0) + 16
@@ -83,7 +84,7 @@ class _Stream:
 
   def _addr(self, a:int|Param, off:int, pkt_off:int, field_off:int) -> int:
     if isinstance(a, Param):
-      self.patches.append((pkt_off + field_off, a.name, "Q", a.offset + off))
+      self.patches.append((pkt_off + field_off, a.name, "Q", a.offset + off, a.bounds))
       return 0
     return a + off
 
@@ -101,7 +102,7 @@ class _Stream:
     if len(arg_bytes) <= INLINE_BYTES:
       start = self.pkt("IIQIIQ", PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), 0, prog.pid, size=32 + len(arg_bytes)) + 32
       self.blob[start:start + len(arg_bytes)] = arg_bytes
-      self.patches.extend((start + off, n, fmt, aoff) for off, n, fmt, aoff in rel)
+      self.patches.extend((start + off, n, fmt, aoff, bnd) for off, n, fmt, aoff, bnd in rel)
     else:
       ptr = self.pkt("IIQIIQQ", PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), EXEC_INDIRECT, prog.pid, 0) + 32
       self.indirect.append((ptr, arg_bytes, rel))
@@ -162,7 +163,7 @@ class _Stream:
     for ptr, data, rel in self.indirect:
       start = round_up(len(self.blob), 64)
       self.blob += bytes(start - len(self.blob)) + data
-      self.patches.extend((start + off, n, fmt, aoff) for off, n, fmt, aoff in rel)
+      self.patches.extend((start + off, n, fmt, aoff, bnd) for off, n, fmt, aoff, bnd in rel)
       ptrs.append((ptr, start))
     self.mem = self.card.alloc_host(len(self.blob))
     for ptr, start in ptrs: struct.pack_into("<Q", self.blob, ptr, self.mem.addr + start)
@@ -174,10 +175,12 @@ class _Stream:
     struct.pack_into("<Q", self.mv, self.timeline, seq)
     if self.signal is not None: struct.pack_into("<Q", self.mv, self.signal, seq + 1)
     if not values: return
-    for at, name, fmt, aoff in self.patches:
+    for at, name, fmt, aoff, bounds in self.patches:
       v = values[name]
       if isinstance(v, Mem): v.check(); v = v.addr + aoff
       elif fmt == "Q": v = int(v) + aoff
+      if bounds is not None and not bounds[0] <= v <= bounds[1]:
+        raise ValueError(f"param {name}={v} outside [{bounds[0]}, {bounds[1]}]")
       struct.pack_into("<" + fmt, self.mv, at, v)
 
 class CompiledGraph:

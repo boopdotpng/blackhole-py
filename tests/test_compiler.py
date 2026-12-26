@@ -215,16 +215,28 @@ class TestCompiler(unittest.TestCase):
 
   def test_alias(self):
     from examples.activate import activate
-    from tinybh.compiler.uop import PACK, UNPACK
 
-    for pin in (None, 0x16800):
-      p = activate.lower(n=11, pin=pin, to="place")
-      syncs = [o.arg for o in p.ops if o.kind == "SYNC"]
-      self.assertEqual(any(s.reason == "alias" and (s.src, s.dst) == (UNPACK, PACK) for s in syncs), pin is None)
-      self.assertTrue(any(s.credits == 1 for s in syncs))
-      maps = [o for o in p.ops if o.kind == "MAP"]
-      self.assertEqual(len(maps), 1)
-      self.assertEqual(len(maps[0].arg.origins), 3)
+    # Bump-first L1 placement keeps bias, input ring, and output disjoint -> zero alias SYNCs!
+    p = activate.lower(n=11, to="place")
+    syncs = [o.arg for o in p.ops if o.kind == "SYNC"]
+    self.assertFalse(any(s.reason == "alias" for s in syncs))
+    self.assertTrue(any(s.credits == 1 for s in syncs))
+    # Uneven shard(11) proves exact per-core bounds statically -> zero runtime clamp ops!
+    self.assertNotIn("clamp", p.summary())
+    maps = [o for o in p.ops if o.kind == "MAP"]
+    self.assertEqual(len(maps), 1)
+    self.assertEqual(len(maps[0].arg.origins), 3)
+
+    # Off-by-one shard access must still fail statically at trace time.
+    @kernel(cores=4)
+    def bad_shard(x: Tile[f32, 11]):
+      out = dram.alloc(x)
+      for i in shard(11):
+        out[i] = pack(unpack.dst(noc.read(x[i + 1])))
+      return out
+
+    with self.assertRaisesRegex(IndexError, "axis 0"):
+      bad_shard.lower()
 
   def test_approximation(self):
     from tinybh import sfpu
@@ -304,22 +316,48 @@ class TestCompiler(unittest.TestCase):
     from tinybh import Param, i32
 
     @kernel(cores=4)
-    def indexed(x: Tile[f32, 16], pos: i32):
-      idx = (pos.clamp(0, 15) + core.x + core.y).clamp(0, 15)
+    def indexed(x: Tile[f32, "n"], pos: i32[0:"n"]):  # noqa: F821
       out = dram.alloc(Tile[f32, 4])
-      out[core.id] = pack(unpack.dst(noc.read(x[idx])))
+      out[core.id] = pack(unpack.dst(noc.read(x[pos])))
       return out
 
-    p1 = indexed.lower()
-    p2 = indexed.lower(pos=Param("pos", "i"))
-    p3 = indexed.lower(pos=7)
+    p1 = indexed.lower(n=16)
+    p2 = indexed.lower(n=16, pos=Param("pos", "i"))
+    p3 = indexed.lower(n=16, pos=7)
     self.assertEqual(p1.binary.image, p2.binary.image)
     self.assertEqual(p1.binary.image, p3.binary.image)
-    self.assertEqual([n for n, _, _ in p1.params], ["pos"])
+    self.assertEqual(p1.params, (("pos", 0, 15),))
+    # Bounded Param needs zero device-side clamp!
+    self.assertNotIn("clamp", p1.summary())
     brisc_src = disassemble(p1.binary.image)[1]["src"]
-    self.assertIn("CORE_X", brisc_src)
-    self.assertIn("CORE_Y", brisc_src)
     self.assertIn("16(s0)", brisc_src)  # 2 buffers (16 B) -> pos at +16(s0)
+
+    # Also verify core.x / core.y load directly from firmware CORE_X / CORE_Y.
+    @kernel(cores=4)
+    def coords(x: Tile[f32, 24]):
+      out = dram.alloc(Tile[f32, 4])
+      out[core.id] = pack(unpack.dst(noc.read(x[core.x + core.y])))
+      return out
+
+    c_src = disassemble(coords.lower().binary.image)[1]["src"]
+    self.assertIn("CORE_X", c_src)
+    self.assertIn("CORE_Y", c_src)
+
+    # Verify host-side Param bounds check in _Stream.patch().
+    from tinybh.runtime.graph import _Stream
+
+    class DummyCard:
+      workers = [(1, 2)]
+      timeline = type("M", (), {"addr": 0})()
+
+    st = _Stream(DummyCard())
+    st.mv = memoryview(bytearray(64))
+    st.patches.append((32, "pos", "i", 0, (0, 15)))
+    st.patch(1, {"pos": 15})
+    with self.assertRaisesRegex(ValueError, "outside"):
+      st.patch(1, {"pos": 16})
+    with self.assertRaisesRegex(ValueError, "outside"):
+      st.patch(1, {"pos": -1})
 
   def test_async_dma_and_hoisted_replay(self):
     from examples.activate import activate
@@ -463,11 +501,10 @@ class TestSilicon(unittest.TestCase):
     b = np.random.default_rng(3).normal(size=(1, 16, 16)).astype(np.float32)
     x = Buffer.from_numpy(a, shape=Tile[bf16, 11])
     bias = Buffer.from_numpy(b, shape=Tile[f32])
-    for pin in (None, 0x16800):
-      got = activate(x, bias, pin=pin).numpy(raw=True)
-      np.testing.assert_allclose(
-        (got.astype(np.uint32) << 16).view(np.float32), (a + b) / (1 + np.exp(-a - b)), rtol=0.005, atol=1e-6
-      )
+    got = activate(x, bias).numpy(raw=True)
+    np.testing.assert_allclose(
+      (got.astype(np.uint32) << 16).view(np.float32), (a + b) / (1 + np.exp(-a - b)), rtol=0.005, atol=1e-6
+    )
 
   def test_sum_exp(self):
     import numpy as np

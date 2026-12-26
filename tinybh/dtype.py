@@ -10,6 +10,14 @@ class AddrSpace(IntEnum):
   def __repr__(self): return f"{self.__class__.__name__}.{self.name}"
 
 @dataclass(frozen=True, slots=True)
+class BoundedDType:
+  """Integer scalar dtype with half-open host-checked bounds [lo, hi) (ints or symbolic dim names)."""
+  dtype: DType
+  lo: int | str
+  hi: int | str
+  def __repr__(self) -> str: return f"{self.dtype.name}[{self.lo}:{self.hi}]"
+
+@dataclass(frozen=True, slots=True)
 class DType:
   bitsize: int
   name: str
@@ -17,6 +25,10 @@ class DType:
   @property
   def itemsize(self) -> int: return (self.bitsize + 7) // 8
   def __repr__(self) -> str: return f"dtypes.{self.name}"
+  def __getitem__(self, key:slice) -> BoundedDType:
+    if not isinstance(key, slice) or key.step is not None or key.stop is None or self.name not in ("i32", "u32"):
+      raise TypeError("bounded scalar syntax is i32[lo:hi] or u32[lo:hi]")
+    return BoundedDType(self, 0 if key.start is None else key.start, key.stop)
   def __or__(self, other:DType):
     if not isinstance(other,DType): return NotImplemented
     return DTypeUnion(frozenset((self,other)))

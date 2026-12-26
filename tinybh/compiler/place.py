@@ -96,6 +96,7 @@ def _allocate(p, ops, groups):
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(ends[l] for l in o.scope if l in loops and l not in a[3]))
   slots, active = {}, []
+  l1_high = DATA_BASE
   for k, (i, end, x, scope) in spans.items():
     # Keep independent DMA rings disjoint for the whole loop if space allows.
     owner = next((l for l in reversed(scope) if l in loops), None)
@@ -104,28 +105,22 @@ def _allocate(p, ops, groups):
     active = [a for a in active if a[0] >= i]
     busy = sorted((s.at, s.end) for _, space, s in active if space == x.space)
     if x.space == "Dst":
-      base, size, idx = 0, x.faces * 16, None
+      at, size, idx = 0, x.faces * 16, None
     else:
       idx = loops.get(owner)
-      base, size = DATA_BASE, x.nbytes * (x.stages if idx is not None else 1)
-    if x.space == "L1" and x.stages > 1 and x.pin is None:
-      # Prefer fresh space for a pipelined read. Leave earlier scratch available for pack.
-      high = max((s.end for s in slots.values()), default=base)
-      if high + size <= L1_END:
-        base = max(base, high)
-    at = x.pin if x.pin is not None else base
-    if at < base or at % 16:
-      raise ValueError(f"bad {x.space} pin {at:#x}")
+      size = x.nbytes * (x.stages if idx is not None else 1)
+      # Bump-allocate disjoint L1 first to eliminate alias SYNCs; recycle dead L1 only when bump hits L1_END.
+      at = l1_high if l1_high + size <= L1_END else DATA_BASE
     for lo, hi in busy:
       if at < hi and lo < at + size:
-        if x.pin is not None:
-          raise ValueError(f"pin overlaps live {x.space} storage")
         at = round_up(hi, 16)
     if x.space == "Dst" and at + size > DST_F32_FACES * 16:
       raise ValueError("Dst half exhausted")
     if x.space == "L1" and at + size > L1_END:
       raise L1Overflow("L1 scratch exhausted")
     slots[k] = Slot(at, size, idx, x.stages if idx is not None else 1)
+    if x.space == "L1":
+      l1_high = max(l1_high, round_up(at + size, 16))
     active.append((end, x.space, slots[k]))
   return {i: slots[k] for i, k in values.items()}
 

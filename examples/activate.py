@@ -17,12 +17,12 @@ from tinybh import (
 
 
 @kernel(cores=4)
-def activate(x: Tile[bf16, "n"], bias: Tile[f32], *, pin=None):  # noqa: F821
+def activate(x: Tile[bf16, "n"], bias: Tile[f32]):  # noqa: F821
   out = dram.alloc(x)
   b = unpack.dst(noc.read(bias[0]))
   for i in shard(x.tiles[0]):
     v = unpack.dst(noc.read(x[i], stages=2))
-    out[i] = pack(silu(v + b), dtype=bf16, pin=pin)
+    out[i] = pack(silu(v + b), dtype=bf16)
   return out
 
 

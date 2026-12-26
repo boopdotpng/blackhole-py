@@ -142,7 +142,6 @@ def _fmt_ref(x) -> dict[str, Any]:
     rows=x.rows,
     nbytes=x.nbytes,
     stages=x.stages,
-    pin=x.pin,
   )
 
 
@@ -241,7 +240,6 @@ def _extract_slots(p_place) -> tuple[dict[str, Any], ...]:
           dtype=x.dtype.name,
           shape=tuple(x.shape),
           rows=x.rows,
-          pin=x.pin,
           first_op=idx,
           last_op=idx,
           origin=_short_origin(o.origin),
@@ -250,8 +248,6 @@ def _extract_slots(p_place) -> tuple[dict[str, Any], ...]:
         if x.id not in rec["ids"]:
           rec["ids"].append(x.id)
         rec["last_op"] = max(rec["last_op"], idx)
-        if x.pin is not None:
-          rec["pin"] = x.pin
   for rec in by_slot.values():
     rec["ids"] = tuple(sorted(rec["ids"]))
   return tuple(sorted(by_slot.values(), key=lambda r: (r["space"], r["at"], r["first_op"])))
@@ -677,8 +673,7 @@ def render_detail(
     for s in v.slots:
       loc = f"L1 {s['at']:#08x}..{s['end']:#08x} ({s['size']} B)" if s["space"] == "L1" else f"Dst rows {s['at']:3}..{s['end']:3}"
       ids = ",".join(f"%{i}" for i in s["ids"])
-      pin = f" pin={s['pin']:#x}" if s["pin"] is not None else ""
-      out.append(f"  {loc:32} {ids:12} {s['dtype']}{s['shape']} x{s['depth']} ops {s['first_op']}..{s['last_op']}{pin}  {s['origin']}")
+      out.append(f"  {loc:32} {ids:12} {s['dtype']}{s['shape']} x{s['depth']} ops {s['first_op']}..{s['last_op']}  {s['origin']}")
   if v and show_kpn and v.channels:
     out.append("\n[5-RISC KPN Channels]")
     for c in v.channels:

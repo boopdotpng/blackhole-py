@@ -7,12 +7,12 @@ import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import update_wrapper
 from itertools import count
 
 from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
-from tinybh.dtype import AddrSpace, DTypeUnion, dtypes
+from tinybh.dtype import AddrSpace, BoundedDType, DTypeUnion, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime import P150, CommandGraph
 from tinybh.runtime.buffer import TILED, Buffer
@@ -191,7 +191,7 @@ def shard(n):
     return
   start = core.id * q + where(core.id < r, core.id, r)
   for i in loop(q + (core.id < r)):
-    yield (start + i).clamp(0, n - 1)
+    yield start + i
 
 
 class _Spec:
@@ -232,14 +232,14 @@ class dram:
 
 class noc:
   @staticmethod
-  def read(x, *, stages=None, pin=None):
+  def read(x, *, stages=None):
     t = _current.get()
     if x.space != "DRAM" or any(o.id == x.id for o in t.outputs):
       raise ValueError("expected immutable DRAM input")
     depth = stages if stages is not None else (2 if t.scope else 1)
     if type(depth) is not int or depth < 1:
       raise ValueError("invalid ring depth")
-    return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth, pin=pin),), "read", BRISC)
+    return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth),), "read", BRISC)
 
   @staticmethod
   def write(x, *, to):
@@ -398,7 +398,7 @@ def log(x):
   return sfpu.log2(x) * 0.6931471805599453
 
 
-def pack(x, *, dtype=None, pin=None, stages=1, relu=False, impl=None):
+def pack(x, *, dtype=None, stages=1, relu=False, impl=None):
   if x.space != "Dst":
     raise TypeError("pack expects Dst")
   if type(stages) is not int or stages < 1:
@@ -407,7 +407,7 @@ def pack(x, *, dtype=None, pin=None, stages=1, relu=False, impl=None):
   if impl is None and dtype is dtypes.bf16 and x.dtype is dtypes.f32:
     x = lane_map("round_bf16", x)
   arg = RawOp("pack", impl) if impl is not None else relu
-  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, pin=pin, stages=stages),), arg, PACK)
+  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, stages=stages),), arg, PACK)
 
 
 class tx:
@@ -440,8 +440,8 @@ class tx:
     return t.emit("RAW_TX", srcs, (out_ref,), RawOp("math", fn, inplace=inplace), MATH)
 
   @staticmethod
-  def pack(x, fn, *, dtype=None, pin=None, stages=1):
-    return pack(x, dtype=dtype, pin=pin, stages=stages, impl=fn)
+  def pack(x, fn, *, dtype=None, stages=1):
+    return pack(x, dtype=dtype, stages=stages, impl=fn)
 
 
 class Kernel:
@@ -458,6 +458,12 @@ class Kernel:
       if isinstance(p.annotation, Buffer)
       for d in p.annotation.shape
       if isinstance(d, str)
+    } | {
+      d
+      for p in self.sig.parameters.values()
+      if isinstance(p.annotation, BoundedDType)
+      for d in (p.annotation.lo, p.annotation.hi)
+      if isinstance(d, str)
     }
     dims = {k: kw.pop(k) for k in list(kw) if k in symbolic and k not in self.sig.parameters}
     bound = self.sig.bind_partial(*args, **kw)
@@ -466,14 +472,12 @@ class Kernel:
     if type(cores) is not int or not 1 <= cores <= grid.workers:
       raise ValueError("invalid worker count")
     t = Trace(grid, cores)
+    scalar_params = []
     for name, p in self.sig.parameters.items():
       ann = p.annotation
       s = bound.arguments.get(name, ann)
-      if ann in (dtypes.i32, dtypes.u32, Param) or isinstance(s, Param):
-        lo, hi = (0, (1 << 31) - 1) if ann is dtypes.u32 else (-(1 << 31), (1 << 31) - 1)
-        slot = len(t.params)
-        t.params.append((name, lo, hi))
-        bound.arguments[name] = param(slot, name, lo, hi)
+      if isinstance(ann, BoundedDType) or ann in (dtypes.i32, dtypes.u32, Param) or isinstance(s, Param):
+        scalar_params.append((name, ann, s))
         continue
       if not isinstance(s, Buffer):
         continue
@@ -493,6 +497,21 @@ class Kernel:
       x = t.new("L1" if s.space == AddrSpace.LOCAL else "DRAM", s.shape, s.dtype, s.face[0], valid=s.valid)
       t.inputs.append(x)
       bound.arguments[name] = x
+    for name, ann, s in scalar_params:
+      if isinstance(ann, BoundedDType):
+        lo = dims[ann.lo] if isinstance(ann.lo, str) else ann.lo
+        hi = (dims[ann.hi] if isinstance(ann.hi, str) else ann.hi) - 1
+      elif isinstance(s, Param) and s.bounds is not None:
+        lo, hi = s.bounds
+      else:
+        lo, hi = (0, (1 << 31) - 1) if ann is dtypes.u32 else (-(1 << 31), (1 << 31) - 1)
+      if isinstance(s, Param) and s.bounds is not None:
+        lo, hi = max(lo, s.bounds[0]), min(hi, s.bounds[1])
+      if lo > hi:
+        raise ValueError(f"{name}: empty param bounds [{lo}, {hi}]")
+      slot = len(t.params)
+      t.params.append((name, lo, hi))
+      bound.arguments[name] = param(slot, name, lo, hi)
     token = _current.set(t)
     try:
       result = _tuple(self.fn(*bound.args, **bound.kwargs))
@@ -522,7 +541,15 @@ class Kernel:
     p = self.lower(*args, grid=card.grid, **kwargs)
     out = tuple(Buffer.empty(_buffer(x), device=card) for x in p.outputs)
     reads, writes = [x.mem for x in ins], [x.mem for x in out]
-    scalars = [bound.arguments[name] for name, _, _ in p.params]
+    scalars = []
+    for name, lo, hi in p.params:
+      v = bound.arguments[name]
+      if isinstance(v, Param):
+        scalars.append(replace(v, bounds=(lo, hi)))
+      else:
+        if not lo <= v <= hi:
+          raise ValueError(f"param {name}={v} outside [{lo}, {hi}]")
+        scalars.append(v)
     graph = _capture.get()
     g = graph or CommandGraph()
     g.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes)
@@ -551,6 +578,41 @@ def _step(v, index):
   if v.op == "clamp":
     return steps[0]
   return None
+
+
+def _prove_bounds(v, lo, hi):
+  """Exact per-core + loop-endpoint bounds check when independent [vmin, vmax] over-approximates."""
+  t = _current.get(None)
+  if t is None or has_param(v):
+    return False
+  bounds = {o.id: o.arg for o in t.ops if o.kind in ("RANGE", "IF")}
+  if any(has_param(bounds[k if k >= 0 else ~k].bound) for k in t.scope):
+    return False
+
+  def check_scope(scope, env):
+    if not scope:
+      return lo <= v.evaluate(env) <= hi
+    key, *rest = scope
+    r = bounds[key if key >= 0 else ~key]
+    n = r.bound.evaluate(env)
+    if r.index is None:
+      return True if bool(n) != (key >= 0) else check_scope(rest, env)
+    if n <= 0:
+      return True
+    pts = (0, n - 1) if _step(v, r.index) is not None else range(n) if n <= 256 else None
+    if pts is None:
+      return False
+    for i in pts:
+      env["index", key] = i
+      if not check_scope(rest, env):
+        return False
+    return True
+
+  for cid in range(t.cores):
+    env = {("special", "id"): cid, ("special", "x"): cid // t.grid.rows, ("special", "y"): cid % t.grid.rows}
+    if not check_scope(t.scope, env):
+      return False
+  return True
 
 
 def _coverage(p):
