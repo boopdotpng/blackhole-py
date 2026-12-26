@@ -222,7 +222,7 @@ def _extract_slots(p_place) -> tuple[dict[str, Any], ...]:
   by_slot: dict[tuple[str, int, int, int], dict[str, Any]] = {}
   for idx, o in enumerate(p_place.ops):
     for x in (*o.dst, *o.src):
-      if (s := p_place.placement.get(x.id)) is None:
+      if (s := p_place.placement.get(x.id)) is None or s.output is not None:
         continue
       key = (x.space, s.at, s.size, s.depth)
       rec = by_slot.get(key)

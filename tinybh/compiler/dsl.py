@@ -14,10 +14,11 @@ from itertools import count
 from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import AddrSpace, BoundedDType, DTypeUnion, dtypes
 from tinybh.helpers import VIZ
-from tinybh.runtime import P150, CommandGraph
-from tinybh.runtime.buffer import TILED, Buffer
+from tinybh.runtime import P150, CommandGraph, get_card
+from tinybh.runtime.buffer import ROW_MAJOR, TILED, Buffer
 from tinybh.runtime.graph import Param, _capture
 
+from . import lregs as lr
 from .uop import (
   BRISC,
   MATH,
@@ -115,8 +116,8 @@ def _yield(r, xs, expected):
 
 def fold(n, init, fn):
   t, initial = _current.get(), _tuple(init)
-  if not initial or any(not isinstance(x, MemRef) or x.space != "Dst" for x in initial):
-    raise TypeError("fold expects Dst values")
+  if not initial or any(not isinstance(x, MemRef) or x.space not in ("Dst", "L1") or x.row_major for x in initial):
+    raise TypeError("fold expects Dst values or tiled L1 accumulators")
   r, args = t.begin("RANGE", n, initial)
   result = fn(r.index, *args)
   if isinstance(result, tuple) != isinstance(init, tuple):
@@ -161,6 +162,10 @@ def cond(pred, then_fn, else_fn):
 
 
 def where(p, x, y):
+  if isinstance(p, MemRef):
+    return sfpu.map(lr.where, p, x, y)
+  if isinstance(p, lr.LaneExpr):
+    return lr.where(p, x, y)
   return alu("select", p, x, y)
 
 
@@ -215,7 +220,9 @@ L1 = _L1()
 
 
 def _buffer(x):
-  return Buffer(x.shape, x.dtype, face=x.rows, valid=x.valid, space=AddrSpace.LOCAL if x.space == "L1" else AddrSpace.GLOBAL)
+  if x.row_major:
+    return Buffer((x.rows, 16 * x.faces), x.dtype, layout=ROW_MAJOR, space=AddrSpace.LOCAL)
+  return Buffer(x.shape or (1,), x.dtype, face=x.rows, valid=x.valid, space=AddrSpace.LOCAL if x.space == "L1" else AddrSpace.GLOBAL)
 
 
 class dram:
@@ -242,19 +249,31 @@ class noc:
     return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth),), "read", BRISC)
 
   @staticmethod
-  def write(x, *, to):
+  def write(x, *, to=None):
     t = _current.get()
+    if to is None:
+      to = dram.alloc(x)
     t.use(to)
     if not any(o.id == to.id for o in t.outputs):
       raise ValueError("inputs are immutable")
+    if x.row_major:
+      raise ValueError("cannot write row-major data to tiled DRAM")
     if x.pitch != 1:
       raise ValueError("expected contiguous DMA source")
     if x.space != "L1" or (x.faces, x.rows, x.dtype) != (to.faces, to.rows, to.dtype):
       raise TypeError("write shape or dtype mismatch")
-    t.emit("COPY", (x,), (to,), "write", NCRISC)
+    return t.emit("COPY", (x,), (to,), "write", NCRISC)
 
 
 class dst:
+  @staticmethod
+  def stack(values):
+    t, xs = _current.get(), tuple(values)
+    if not xs or xs[0].space != "Dst" or xs[0].valid or any(x.signature != xs[0].signature for x in xs):
+      raise ValueError("stack needs matching unpadded Dst values")
+    x = xs[0]
+    return t.emit("STACK", xs, (t.new("Dst", (len(xs), *x.shape), x.dtype, x.rows),), role=MATH)
+
   @staticmethod
   def zeros(shape, dtype=dtypes.f32, *, face=16):
     t = _current.get()
@@ -265,8 +284,8 @@ class dst:
 
 def _move(space, x, T=False):
   t = _current.get()
-  if x.space != "L1":
-    raise TypeError("unpack requires L1")
+  if x.space != "L1" or x.row_major:
+    raise TypeError("unpack requires tiled L1")
   if T and (space != "A" or x.rows != 16):
     raise ValueError("transpose requires full SrcA faces")
   if space in ("A", "B") and x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES):
@@ -284,7 +303,13 @@ class unpack:
     return _move("B", x)
 
   @staticmethod
-  def dst(x):
+  def dst(x, *, T=False, bcast=None, row=0):
+    if T:
+      x = unpack.a(x, T=True)
+    if bcast is not None:
+      return unpack.dst(x).bcast(bcast, row)
+    if row:
+      raise ValueError("row requires a broadcast")
     if x.space == "L1" and x.dtype is dtypes.f32:
       return _move("Dst", x)
     if x.space == "L1":
@@ -292,7 +317,10 @@ class unpack:
     if x.space != "A":
       raise TypeError("expected L1 or SrcA")
     t = _current.get()
-    return t.emit("MOVE", (x,), (t.like(x, "Dst", dtype=dtypes.f32),), "widen", MATH)
+    v = t.emit("MOVE", (x,), (t.like(x, "Dst", dtype=dtypes.f32),), "widen", MATH)
+    # MOVA2D copies the FP16 exponent field without changing its bias.
+    # LF8 also reaches SrcA in FP16 representation. Fuse the correction with the next map.
+    return v * (2.0 ** (127 - 15)) if x.dtype in (dtypes.f16, dtypes.fp8e4m3) else v
 
 
 @dataclass(frozen=True)
@@ -319,14 +347,52 @@ class fpu:
     return t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1), MATH)
 
 
-def lane_map(kind, *xs):
+rows, cols = "rows", "cols"
+
+
+class Broadcast:
+  ROW, COL, SCALAR = rows, cols, "scalar"
+  COLUMN = COL
+
+
+def _broadcast(x, mode, row):
+  if x.space != "Dst" or x.dtype is not dtypes.f32 or x.valid:
+    raise TypeError("broadcast requires an unpadded FP32 Dst value")
+  if type(row) is not int or not 0 <= row < x.rows:
+    raise IndexError("broadcast row outside face")
+  if mode == Broadcast.ROW:
+    return _splat(x, row, None)
+  if mode == Broadcast.SCALAR:
+    return _splat(x, row, 0)
+  if mode == Broadcast.COL and not row:
+    return _splat(x, None, 0)
+  raise ValueError("expected ROW, COL or SCALAR broadcast")
+
+
+def _splat(x, row, col):
   t = _current.get()
-  x = xs[0]
-  if any(type(y) in (float, int) for y in xs):
-    return sfpu.map(lambda a: a._bin(kind, xs[1]), x)
-  if any(y.space != "Dst" or y.signature != x.signature for y in xs):
-    raise TypeError("expected matching Dst values")
-  return t.emit("MAP", xs, (t.like(x),), kind, MATH)
+  out = t.new("Dst", x.shape, x.dtype, x.rows if row is None else 16)
+  return t.emit("BCAST", (x,), (out,), (row, col), MATH)
+
+
+@dataclass(frozen=True)
+class _Elements:
+  x: MemRef
+
+  def __getitem__(self, index):
+    x = self.x
+    if x.space not in ("L1", "Dst") or x.rows != 1 or x.faces != 1 or x.valid:
+      raise TypeError("elem requires a single unpadded L1 or Dst row")
+    if type(index) is not int or not 0 <= index < 16:
+      raise IndexError("expected a static column in [0, 16)")
+    return _splat(unpack.dst(x) if x.space == "L1" else x, None, index)
+
+
+def lane_map(kind, x):
+  if x.space != "Dst" or x.dtype is not dtypes.f32:
+    raise TypeError("expected FP32 Dst")
+  t = _current.get()
+  return t.emit("MAP", (x,), (t.like(x),), kind, MATH)
 
 
 def _unary(name):
@@ -349,53 +415,101 @@ class sfpu:
 
   @staticmethod
   def map(fn, *xs):
-    from . import lregs as lr
-
-    expr = fn(*(lr.LParam(i, x.dtype) for i, x in enumerate(xs)))
-    if not isinstance(expr, lr.LaneExpr) or expr.dtype is not dtypes.f32:
-      raise TypeError("expected a float32 lane expression")
-    return lane_map(expr, *xs)
+    t = _current.get()
+    refs = [x for x in xs if isinstance(x, MemRef)]
+    if not refs or any(x.space != "Dst" for x in refs):
+      raise TypeError("expected Dst operands")
+    like = max(refs, key=lambda x: x.faces)
+    inputs, args = [], []
+    for x in xs:
+      if isinstance(x, (int, float)):
+        args.append(x)
+        continue
+      if not isinstance(x, MemRef):
+        raise TypeError("expected a Dst operand or scalar constant")
+      if (x.faces != 1 and x.shape != like.shape) or (x.rows, x.valid) != (like.rows, like.valid):
+        raise TypeError("expected matching Dst shapes")
+      args.append(lr.LParam(len(inputs), x.dtype))
+      inputs.append(x)
+    expr = fn(*args)
+    if not isinstance(expr, lr.LaneExpr) or expr.dtype not in (dtypes.f32, dtypes.i32, dtypes.bool):
+      raise TypeError("expected an FP32, int32 or predicate lane expression")
+    return t.emit("MAP", inputs, (t.like(like, dtype=expr.dtype),), expr, MATH)
 
   @staticmethod
   def maximum(x, y):
-    return lane_map("maximum", x, y)
+    return sfpu.map(lr.maximum, x, y)
 
   @staticmethod
-  def row_sum(x):
-    return _reduce(x, "row_sum")
-
-  @staticmethod
-  def row_max(x):
-    return _reduce(x, "row_max")
+  def minimum(x, y):
+    return sfpu.map(lr.minimum, x, y)
 
   @staticmethod
   def sum(x, *, over=all):
-    if over is not all:
-      raise ValueError("use row_sum for a row reduction")
-    return _reduce(x, "sum_all")
+    return _reduce(x, "sum", over)
+
+  @staticmethod
+  def max(x, *, over=all):
+    return _reduce(x, "max", over)
+
+  @staticmethod
+  def row_sum(x):
+    return sfpu.sum(x, over=cols)
+
+  @staticmethod
+  def row_max(x):
+    return sfpu.max(x, over=cols)
 
 
-def _reduce(x, kind):
-  if x.space != "Dst":
-    raise TypeError("reduction requires Dst")
+def _reduce(x, kind, over):
+  if x.space != "Dst" or x.dtype is not dtypes.f32:
+    raise TypeError("reduction requires FP32 Dst")
   t = _current.get()
-  out = t.new("Dst", (), x.dtype, 1) if kind == "sum_all" else t.like(x)
-  return t.emit("REDUCE", (x,), (out,), kind, MATH)
+  if over is all:
+    if x.rows != 1:
+      x = _reduce(x, kind, rows)
+    out, name = t.new("Dst", (), x.dtype, 1), kind + "_all"
+  elif over == cols:
+    out, name = t.like(x), "row_" + kind
+  elif over == rows and not x.valid:
+    if x.rows == 1:
+      return x
+    out, name = t.new("Dst", x.shape, x.dtype, 1), "col_" + kind
+  else:
+    raise ValueError("expected cols, rows or all on supported faces")
+  return t.emit("REDUCE", (x,), (out,), name, MATH)
 
 
 def log(x):
   return sfpu.log2(x) * 0.6931471805599453
 
 
-def pack(x, *, dtype=None, stages=1, relu=False):
+def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
   if x.space != "Dst":
     raise TypeError("pack expects Dst")
   if type(stages) is not int or stages < 1:
     raise ValueError("invalid ring depth")
   t = _current.get()
+  if layout not in (TILED, ROW_MAJOR):
+    raise TypeError("expected TILED or ROW_MAJOR")
+  if layout is ROW_MAJOR and len(x.shape) > 1 and x.faces != x.shape[-1]:
+    raise ValueError("row-major pack expects a horizontal strip of faces")
+  accumulate = None
+  if add is not None:
+    add, pred = add if isinstance(add, tuple) else (add, True)
+    accumulate = val(pred)
+    t.scalar(accumulate)
+    if accumulate.vmin < 0 or accumulate.vmax > 1:
+      raise ValueError("expected an accumulation predicate")
+    if not isinstance(add, MemRef) or add.space != "L1" or add.row_major or layout is not TILED or stages != 1:
+      raise TypeError("pack(add=...) expects a tiled L1 accumulator")
+    dtype = dtype or add.dtype
+    if dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16) or (x.shape, x.rows, dtype) != (add.shape, add.rows, add.dtype):
+      raise TypeError("L1 accumulation requires matching FP32, BF16 or FP16 tiles")
   if dtype is dtypes.bf16 and x.dtype is dtypes.f32:
     x = lane_map("round_bf16", x)
-  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, stages=stages),), relu, PACK)
+  out = t.like(x, "L1", dtype=dtype or x.dtype, stages=stages, row_major=layout is ROW_MAJOR)
+  return t.emit("PACK", (x,) if add is None else (x, add), (out,), (relu, accumulate), PACK)
 
 
 class Kernel:
@@ -473,8 +587,16 @@ class Kernel:
       _current.reset(token)
     if t.scope:
       raise ValueError("unclosed loop")
-    if not t.outputs or len(result) != len(t.outputs) or set(result) != set(t.outputs):
+    # Terminal packs and their fold results can write directly to persistent L1.
+    returned, allocated = set(map(id, result)), set(map(id, t.outputs))
+    if not result or len(returned) != len(result) or not allocated <= returned:
       raise ValueError("return each fresh output once")
+    if local := returned - allocated:
+      used = {x.id for o in t.ops for x in o.src}
+      packs = {id(x) for o in t.ops if o.kind in ("PACK", "END") and not o.scope
+               for x in o.dst if x.space == "L1" and x.id not in used}
+      if not local <= packs:
+        raise ValueError("return each fresh output once (L1 outputs must be whole terminal packs)")
     program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params))
     _coverage(program)
     return program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
@@ -486,14 +608,30 @@ class Kernel:
     print(self.lower(*args, **kwargs).summary())
 
   def __call__(self, *args, **kwargs):
+    graph = _capture.get()
+    if graph is not None:
+      return self._enqueue(graph, args, kwargs, False)
+    graph = CommandGraph()
+    result = self._enqueue(graph, args, kwargs, False)
+    graph.compile().run(wait=True)
+    return result
+
+  def enqueue(self, graph, /, *args, timed=False, **kwargs):
+    """Append a kernel launch to a CommandGraph and return its output buffers."""
+    return self._enqueue(graph, args, kwargs, timed)
+
+  def _enqueue(self, graph, args, kwargs, timed):
     bound = self.sig.bind(*args, **kwargs)
     bound.apply_defaults()
     ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
-    card = ins[0].card
+    card = ins[0].card if ins else get_card()
     if any(s.card is not card for s in ins):
       raise ValueError("kernel inputs must share a card")
     p = self.lower(*args, grid=card.grid, **kwargs)
-    out = tuple(Buffer.empty(_buffer(x), device=card) for x in p.outputs)
+    out = tuple(
+      Buffer.l1(_buffer(x), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else Buffer.empty(_buffer(x), device=card)
+      for x in p.outputs
+    )
     reads, writes = [x.mem for x in ins], [x.mem for x in out]
     scalars = []
     for name, lo, hi in p.params:
@@ -504,11 +642,7 @@ class Kernel:
         if not lo <= v <= hi:
           raise ValueError(f"param {name}={v} outside [{lo}, {hi}]")
         scalars.append(v)
-    graph = _capture.get()
-    g = graph or CommandGraph()
-    g.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes)
-    if graph is None:
-      g.compile().run(wait=True)
+    graph.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes, timed=timed)
     return out[0] if len(out) == 1 else out
 
 
@@ -553,8 +687,8 @@ def _prove_bounds(v, lo, hi):
       return True if bool(n) != (key >= 0) else check_scope(rest, env)
     if n <= 0:
       return True
-    has_cond = any(bounds[k if k >= 0 else ~k].index is None for k in rest)
-    pts = (0, n - 1) if (not has_cond and _step(v, r.index) is not None) else range(n) if n <= 256 else None
+    dependent = any(_step(bounds[max(k, ~k)].bound, r.index) != 0 for k in rest)
+    pts = (0, n - 1) if (not dependent and _step(v, r.index) is not None) else range(n) if n <= 256 else None
     if pts is None:
       return False
     for i in pts:
@@ -610,6 +744,8 @@ def _coverage(p):
       env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
       visit(op.scope)
   for x in p.outputs:
+    if x.space == "L1":
+      continue
     cursor = 0
     for start, end, origin in sorted(written[x.id]):
       if start < cursor:

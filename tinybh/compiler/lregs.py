@@ -1240,7 +1240,7 @@ def sfpu_macro_for(op: str, rows: int, avoid: frozenset[int] = frozenset()) -> S
     )
 
   if op in ("exp_fast", "exp2_fast") and rows == 16:
-    # Clamped Schraudolph (3c/32, safe down to -inf!) when full 16-row tiles (span=8) and L0 is free for SFPCONFIG
+    # Clamped Schraudolph (19 cycles per 256 elements) when full 16-row tiles (span=8) and L0 is free for SFPCONFIG
     regs = free[:4]
     A = (256.0 / math.log(2.0)) if op == "exp_fast" else 256.0
     B_C = 127.0 * 256.0 - 11.181640625
@@ -1257,10 +1257,9 @@ def sfpu_macro_for(op: str, rows: int, avoid: frozenset[int] = frozenset()) -> S
         tt.SFPNOP(),
       ]
     )
-    ws = tuple(
-      [w for i in range(8) for w in (_lm(1, regs[i % 4], 2 * i), int(tt.SFPNOP()))]
-      + [_lm(0, regs[i % 4], 2 * i) for i in range(8)]
-    )
+    # The last transform still owns the simple unit three cycles later.
+    # Leave that slot free at the face boundary before issuing the next clamps.
+    ws = (int(tt.SFPNOP()),) * 3 + tuple(_lm(seq, regs[i % 4], 2 * i) for seq in (1, 0) for i in range(8))
     tmpls = (
       int(tt.SFPSWAP(imm=0, src=0, dest=14, mode=1)),
       int(tt.SFPMAD(a=12, b=0, c=13, dest=0, mode=0)),

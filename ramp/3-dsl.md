@@ -10,7 +10,7 @@ from tinybh import Tile, bf16, dram, f32, kernel, noc, pack, shard, silu, unpack
 @kernel(cores=4)
 def activate(x: Tile[bf16, "n"], bias: Tile[f32]):
   out = dram.alloc(x)
-  b = unpack.dst(noc.read(bias[0]))
+  b = unpack.dst(noc.read(bias))
   for i in shard(x.tiles[0]):
     v = unpack.dst(noc.read(x[i], stages=2))
     out[i] = pack(silu(v + b), dtype=bf16)
@@ -23,6 +23,8 @@ activate.explain(n=11)
 2. Each worker reads the bias once into L1 and unpacks it into Dst. With 11 tiles, the four workers process 3, 3, 3 and 2 tiles. The two-slot input ring lets DMA run one tile ahead.
 3. The SFPU adds the bias, applies SiLU and rounds to BF16. Selection can fuse all three into one instruction sequence.
 4. `pack` writes L1. Assignment to `out[i]` emits `noc.write(..., to=out[i])`. Return every allocated output once.
+
+For a single worker writing a whole result, `return noc.write(pack(v))` allocates the matching DRAM output. For a separate L1 result on each worker, use `return pack(v)`. Read a worker's shard with `result.numpy(worker=0)`. A tuple can return several buffers.
 
 In `Tile[f32, 2, 3]`, `x.tiles == (2, 3)` and `x.face == (16, 16)`. Indexing selects whole faces. `Row[bf16, 8]` has eight 1×16 faces. `L1[Row[bf16, 8]]` describes data already resident on each participating worker. A BF16 16×16 face takes 512 bytes.
 
@@ -42,11 +44,8 @@ def two_products(x: L1[Row[bf16, 8]], w: Tile[bf16, 2, 8, 4]):
       fpu.mvmul(b, left, unpack.a(noc.read(w[1, k]))),
     )
 
-  a, b = fold(8, (dst.zeros(Row[f32, 4]), dst.zeros(Row[f32, 4])), step)
-  out = dram.alloc(Row[f32, 2, 4])
-  out[0] = pack(a)
-  out[1] = pack(b)
-  return out
+  products = fold(8, (dst.zeros(Row[f32, 4]), dst.zeros(Row[f32, 4])), step)
+  return noc.write(pack(dst.stack(products)))
 
 two_products.compile()
 ```
@@ -59,9 +58,38 @@ two_products.compile()
 
 The two multiplies share SrcB. Selection releases SrcA after each multiply and SrcB after the second. Each bank holds up to four faces. Finish using a bank within its control region. Use L1 indexing for dynamic selection, including a strided column such as `left[:, k]` in [matmul](../examples/fold_matmul.py). Dst offsets must be static.
 
+## Work with Dst values
+
+Arithmetic, comparisons and `where` operate lane by lane. For example, `where(v < 0., -v, v)` computes `abs(v)`. Use `v.cast(i32)` to truncate toward zero and `.cast(f32)` before packing. The compiler can keep the expression in SFPU registers or store intermediate predicates and integers in Dst.
+
+Indexing a strip selects a face. Python `sum(strip)` adds faces at corresponding positions along the first tile axis. `dst.stack(values)` adds a leading tile axis. Arithmetic can reuse a single face across a strip of matching face height. Both `strip[0]` and `strip[:1]` work, so a `Tile[f32]` bias needs no extra indexing.
+
+| Operation | Result |
+|---|---|
+| `sfpu.sum(x, over=cols)` | One sum per row, repeated across its 16 columns |
+| `sfpu.sum(x, over=rows)` | One 1×16 row per face |
+| `sfpu.sum(x)` | One 1×16 row containing the total in every lane |
+| `x.bcast(rows, row=3)` | Row 3 of each face repeated across 16 rows |
+| `x.bcast(cols)` | Column zero repeated across each row |
+| `x.bcast(Broadcast.SCALAR, row=3)` | Element (3, 0) repeated across each face |
+| `x.elem[3]` | Lane 3 of one L1 or Dst row, repeated across a row |
+
+`sfpu.max` accepts the same axes. The row and element indices are static. [Gated DeltaNet](../examples/gdn.py) combines these operations to compute a fresh state and output. Run `flock /tmp/tt-device.lock python3 -m examples.gdn --check` to compare three decode steps against NumPy and check that each input state is unchanged.
+
+## Accumulate in L1
+
+A fold can carry a private tiled pack. For example, given a positive static `n` and L1 blocks `x`, this returns their sum in L1.
+
+```python
+first = pack(unpack.dst(x[0]))
+return fold(n - 1, first, lambda i, prev: pack(unpack.dst(x[i + 1]), add=prev))
+```
+
+The packer adds in the accumulator's format (FP32, BF16 or FP16). With `add=(prev, pred)` it overwrites on false and adds on true. The compiler reuses the whole L1 slot at the previous value's last use. Inputs, slices, staged rings and values still needed elsewhere cannot serve as accumulators.
+
 ## Precision and tails
 
-FP32 L1 tiles can unpack directly to Dst. Passing through SrcA or SrcB truncates FP32 to TF32 precision. The matrix path selects fidelity from the input formats. Pointwise SFPU functions use the full implementation by default. Request a faster approximation explicitly, for example `sfpu.exp2(v, approx="fast")`. Use `sfpu.map(lambda x: x * x + 1., v)` for a custom lane expression.
+FP32 L1 tiles can unpack directly to Dst. Passing through SrcA or SrcB truncates FP32 to TF32 precision. This includes `unpack.dst(x, T=True)`, which transposes full faces through SrcA. `pack` supports FP32, BF16, FP16 and FP8 E4M3, plus BFP4 and BFP8 in groups of one to four full tiled faces. Use `pack(v, layout=ROW_MAJOR)` for a contiguous horizontal strip in L1. The matrix path selects fidelity from the input formats. Pointwise SFPU functions use the full implementation by default. Request a faster approximation explicitly, for example `sfpu.exp2(v, approx="fast")`. Use `sfpu.map(lambda x: x * x + 1., v)` for a custom lane expression.
 
 `sfpu.row_max` and `sfpu.row_sum` broadcast a reduction across the 16 columns of each face. [Online softmax](../examples/online_softmax.py) carries a running maximum, normalizer and weighted sum. The attention kernel in the same file computes both matrix products and keeps the normalizer in FP32 while SrcB receives TF32 probabilities.
 

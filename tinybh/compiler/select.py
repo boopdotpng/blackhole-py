@@ -8,7 +8,7 @@ from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 
 from . import lregs as lr
-from .uop import MATH, TX, Base, DstCoord, Row
+from .uop import MATH, TX, Base, DstCoord, Row, Val
 
 
 def fmt(dt):
@@ -33,6 +33,8 @@ class InstPlan:
   expr: lr.LaneExpr | None = None
   origins: tuple = ()
   approx: tuple = ()
+  relu: bool = False
+  accumulate: Val | None = None
   # Optional SFPU vector loop parameters: (stride, drain, lane_lreg)
   repeat: tuple[int, int, int | None] | None = None
 
@@ -46,15 +48,79 @@ class InstPlan:
     return self.kind
 
 
+def _dst_format(x):
+  return tt.SfpuFormat.INT32 if x.dtype in (dtypes.i32, dtypes.bool) else tt.SfpuFormat.FP32
+
+
+def _mem(op, reg, x, off):
+  return TX(op, (("lreg", reg), ("format", _dst_format(x)), ("addr", Row(x, off))))
+
+
+def _vector_plan(kind, body):
+  return InstPlan(kind, cfg=(cfg.MATH.fp32_dst_acc(1),), body=tuple(body), uses_sfpu=True)
+
+
 def copy_plan(src, dst):
-  """Dst-to-Dst copy plan inserted by place._coalesce for live inputs or parallel yields."""
+  return _stack_plan((src,), dst)
+
+
+def _stack_plan(xs, out):
   body = []
-  for i in range(dst.faces):
-    for j in range(0, max(dst.rows, 4), 2):
-      off = i * 16 + j
-      body.append(TX(tt.SFPLOAD, (("lreg", 0), ("format", tt.SfpuFormat.FP32), ("addr", Row(src, off)))))
-      body.append(TX(tt.SFPSTORE, (("lreg", 0), ("format", tt.SfpuFormat.FP32), ("addr", Row(dst, off)))))
-  return InstPlan("copy", cfg=(cfg.MATH.fp32_dst_acc(1),), body=tuple(body), uses_sfpu=True)
+  for k, x in enumerate(xs):
+    for i in range(x.faces):
+      for j in range(0, max(x.rows, 4), 2):
+        off = i * 16 + j
+        body.append(_mem(tt.SFPLOAD, 0, x, off))
+        body.append(_mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off))
+  return _vector_plan("copy" if len(xs) == 1 else "stack", body)
+
+
+def _fold_lanes(combine):
+  # Fold eight lanes at a time into LReg 0, rotating through LReg 1.
+  for n in (1, 2, 4):
+    for i in range(n):
+      yield tt.SFPSHFT2(src=int(i != 0), dest=1, mode=3)
+    yield combine
+
+
+def _broadcast_plan(op):
+  (x,), (out,), (row, col) = op.src, op.dst, op.arg
+  body = []
+  for i in range(x.faces):
+    start = 16 * i
+    if col is not None:
+      # Only load the even or odd half containing the requested column.
+      # Zero other lanes, then duplicate its bits within each eight-lane row.
+      # L15 holds twice the lane number. Match modulo 16 for each row.
+      body += [
+        tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5),
+        tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14),
+        tt.SFPAND(src=3, dest=2),
+      ]
+      groups = range(0, x.rows, 4) if row is None else (row & ~3,)
+      for j in groups:
+        body += [
+          _mem(tt.SFPLOAD, 0, x, start + j + 2 * (col % 2)),
+          tt.SFPENCC(imm=1, mode=2),
+          tt.SFPSETCC(src=2, mode=2),
+          tt.SFPMOV(src=9, dest=0),
+          tt.SFPENCC(imm=0, mode=2),
+        ]
+        body.extend(_fold_lanes(tt.SFPOR(src=1, dest=0)))
+        if row is None:
+          body.extend(_mem(tt.SFPSTORE, 0, out, start + j + h) for h in (0, 2))
+      if row is None:
+        continue
+    # Transposing four copies of each half duplicates the chosen row.
+    for base in ((0, 4) if col is None else (0,)):
+      if col is None:
+        body.append(_mem(tt.SFPLOAD, base, x, start + (row & ~3) + base // 2))
+      body.extend(tt.SFPMOV(src=base, dest=base + k) for k in (1, 2, 3))
+    body.append(tt.SFPTRANSP())
+    for j in range(0, 16, 2):
+      reg = row % 4 + (2 * (j % 4) if col is None else 0)
+      body.append(_mem(tt.SFPSTORE, reg, out, start + j))
+  return _vector_plan(f"broadcast row={row} col={col}", body)
 
 
 def _zeroacc_plan(out):
@@ -138,52 +204,77 @@ def _unpack_plan(op):
   return InstPlan(op.arg, cfg=tuple(sets), body=tuple(body), source=x.dtype, target=target_dt)
 
 
-def _pack_plan(op):
-  x, y = op.src[0], op.dst[0]
-  if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16):
+def pack_plan(x, y, relu, accumulate=None, *, start=0):
+  if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, *dtypes.bfps):
     raise TypeError("unsupported pack format")
-  if cfg.pack_write_bytes(x.faces * x.rows * 16, fmt(x.dtype), fmt(y.dtype)) > y.nbytes:
+  if y.dtype in dtypes.bfps and (y.row_major or x.rows != 16 or x.faces > 4):
+    raise ValueError("BFP pack needs one group of up to four full tiled faces")
+  if cfg.pack_write_bytes(x.faces * x.rows * 16, fmt(x.dtype), fmt(y.dtype), accumulates=accumulate is not None) > y.nbytes:
     raise ValueError("pack overrun")
   pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
   of = cfg.DTYPE_FMT[fmt(y.dtype)]
+  # E4M3 is a late conversion from FP16. Narrow the FP32 exponent
+  # in the packer and index Dst in units of the intermediate format.
+  width = 2 if of.lf8_e4m3 else 4
   sets = (
     pk.row_set_select(0),
     pk.face_set_en(0),
-    pc.in_fmt(cfg.DF.FLOAT32),
+    pc.in_fmt(cfg.DF.FLOAT16 if of.lf8_e4m3 else cfg.DF.FLOAT32),
     pc.out_fmt(of.l1_fmt),
-    pk.lf8_e4m3(0),
-    pk.round_10b(0),
+    pk.lf8_e4m3(of.lf8_e4m3),
+    pk.round_10b(int(y.dtype in (dtypes.f16, dtypes.fp8e4m3))),
     pk.read_unsigned(0),
-    pc.exp_section_size(0),
-    pc.disable_pack_zero_flags(0),
+    pc.exp_section_size(x.faces if of.bfp_face_bytes else 0),
+    pc.disable_pack_zero_flags(int(accumulate is not None)),
     pk.read_32b(1),
-    pk.y_stride(64),
-    pk.z_stride(1024),
-    pk.w_stride(4096),
-    cfg.MATH.relu_mode(op.arg),
+    pk.y_stride(16 * width),
+    # For a strip, W selects its first face and Z steps by groups of four.
+    pk.z_stride(width * (1024 if y.row_major else 256)),
+    pk.w_stride(width * (256 if y.row_major else 1024)),
+    cfg.MATH.relu_mode(relu),
     cfg.MATH.relu_threshold(0),
     pk.l1_z_stride(0),
-    pc.l1_acc(0),
-    cfg.PACK_ADDR_MOD[0].ysrc_incr(4),
-    cfg.PACK_ADDR_MOD[0].ydst_incr(4),
-    cfg.PACK_ADDR_MOD[2].ysrc_clear(1),
-    cfg.PACK_ADDR_MOD[2].zsrc_incr(1),
+    cfg.PACK_ADDR_MOD[0].ysrc_incr(0 if y.row_major else 4),
+    cfg.PACK_ADDR_MOD[0].ydst_incr(0 if y.row_major else 4),
+    cfg.PACK_ADDR_MOD[2].ysrc_clear(int(not y.row_major)),
+    cfg.PACK_ADDR_MOD[2].ysrc_incr(int(y.row_major)),
+    cfg.PACK_ADDR_MOD[2].zsrc_incr(int(not y.row_major)),
+    cfg.PACK_ADDR_MOD[2].zsrc_clear(int(y.row_major and x.faces > 4)),
   )
+  if accumulate is None or accumulate.op == "const":
+    sets += (pc.l1_acc(0 if accumulate is None else accumulate.arg),)
   body = [
     Base(pc.l1_dest_addr, y),
     tt.SETADCXX(counters=adc, x_end=15),
     tt.SETADCXY(counters=adc, mask=11),
-    TX(tt.SETADCZW, (("counters", adc), ("mask", 5), ("ch0_z", DstCoord(x, "z")))),
-    TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "w")))),
+    TX(tt.SETADCZW, (("counters", adc), ("mask", 5), ("ch0_z", 0 if y.row_major else DstCoord(x, "z")))),
+    TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face" if y.row_major else "w")))),
     tt.SETADC(counters=adc, channel=1, dim=3),
   ]
+  if y.row_major:
+    # A strided PACR cannot cross an aligned group of four Dst faces.
+    # Peel the first partial group, then let Z walk the full groups.
+    first = 4 - start
+    if x.faces > first:
+      sets += (cfg.PACK_ADDR_MOD[3].zsrc_incr(1),)
+    for row in range(x.rows):
+      if start and x.faces > first:
+        body.append(tt.PACR(strided=1, rows=(1 << first) - 1, addr_mod=0))
+        body.append(TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face", first)))))
+      for i in range(first if start and x.faces > first else 0, x.faces, 4):
+        end = i + 4 >= x.faces
+        last = end and row + 1 == x.rows
+        body.append(tt.PACR(strided=1, rows=(1 << min(4, x.faces - i)) - 1, addr_mod=1 if last else 2 if end else 3, last=int(last)))
+      if start and x.faces > first and row + 1 < x.rows:
+        body.append(TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face")))))
+    return InstPlan("pack", cfg=sets, body=tuple(body), source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate)
   for i in range(x.faces):
     for j in range(0, x.rows, 4):
       last = i == x.faces - 1 and j + 4 >= x.rows
       body.append(
         tt.PACR(rows=(1 << min(x.rows, 4)) - 1, addr_mod=1 if last else 2 if x.rows < 16 and j + 4 >= x.rows else 0, last=int(last))
       )
-  return InstPlan("pack", cfg=sets, body=tuple(body), source=x.dtype, target=y.dtype)
+  return InstPlan("pack", cfg=sets, body=tuple(body), source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate)
 
 
 def _matrix_plan(op, release):
@@ -229,12 +320,12 @@ def select(p):
     if len(users.get(x.id, ())) != 1:
       return False
     (user,) = users[x.id]
-    if user.scope != x.scope or x not in user.src:
+    if user.scope != x.scope or not any(a is x for a in user.src):
       return False
     if user.kind == "FPU":
       return user.arg.kind == "mma" and user.src[0] is x
     if user.kind == "RANGE" and user.arg.bound.vmin > 0:
-      a = user.dst[user.src.index(x)]
+      a = next(a for v, a in zip(user.src, user.dst) if v is x)
       if len(users.get(a.id, ())) != 1:
         return False
       (body,) = users[a.id]
@@ -260,10 +351,14 @@ def select(p):
         banks[x.space] = op
       selected[op.id] = _unpack_plan(op)
     elif op.kind == "PACK":
-      selected[op.id] = _pack_plan(op)
+      selected[op.id] = pack_plan(op.src[0], op.dst[0], *op.arg)
     elif op.kind == "MAP":
       if isinstance(op.arg, str) and op.arg == "zero" and virtual_zero(op.dst[0]):
         selected[op.id] = _zeroacc_plan(op.dst[0])
+    elif op.kind == "BCAST":
+      selected[op.id] = _broadcast_plan(op)
+    elif op.kind == "STACK":
+      selected[op.id] = _stack_plan(op.src, op.dst[0])
     elif op.kind == "REDUCE":
       selected[op.id] = _reduce_plan(op)
     elif op.kind == "FPU":
@@ -279,7 +374,7 @@ def select(p):
       raise ValueError(f"{op.origin}: bank lifetime crosses control boundary")
     if op.role == MATH or op.kind in ("MOVE", "PACK"):
       for x in (*op.src, *op.dst):
-        if x.space == "Dst" and x.dtype is not dtypes.f32:
+        if x.space == "Dst" and x.dtype is not dtypes.f32 and op.kind not in ("MAP", "STACK"):
           raise TypeError("current Dst path requires f32")
         if x.valid and op.kind in ("FPU", "PACK"):
           raise NotImplementedError("mask padded faces before FPU or PACK")
@@ -292,10 +387,6 @@ def _expr(kind, args):
     return lr.map_lane(kind, lambda u, _: args[u.slot] if isinstance(u, lr.LParam) else u)
   if kind == "zero":
     return lr.LConst(0.0)
-  if kind == "maximum":
-    return lr.maximum(*args)
-  if len(args) == 2:
-    return lr.LBinary(kind, *args, dtypes.f32)
   return lr.LUnary(kind, args[0], dtypes.f32)
 
 
@@ -317,10 +408,11 @@ def _lane_group(group, inplace):
   sources, env = [], {}
   for o in group:
     for x in o.src:
-      if x not in env:
-        env[x] = lr.LParam(len(sources), x.dtype)
+      if id(x) not in env:
+        # Materialized predicates are stored as zero/one words between maps.
+        env[id(x)] = lr.LParam(len(sources), dtypes.i32) != 0 if x.dtype is dtypes.bool else lr.LParam(len(sources), x.dtype)
         sources.append(x)
-    expr = env[o.dst[0]] = _expr(o.arg, [env[x] for x in o.src])
+    expr = env[id(o.dst[0])] = _expr(o.arg, [env[id(x)] for x in o.src])
   names = tuple(o.arg if isinstance(o.arg, str) else "custom" for o in group)
   name = " -> ".join(names)
   approx = tuple(u.op for u in lr.iter_lane(expr) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
@@ -329,15 +421,20 @@ def _lane_group(group, inplace):
     setup, raw_words, drain = lr.macro_words(macro)
     stride, lane = 2 * macro.span, None
   else:
-    fmt_fp = tt.SfpuFormat.FP32
-    compiled = lr.compile_sfpu(expr, [i * 16 for i in range(len(sources))], [fmt_fp] * len(sources), [0], fmt_fp)
+    stored = lr.where(expr, 1, 0) if expr.dtype is dtypes.bool else expr
+    # INT32_ALL loads the same 32 bits but ignores whole-face Dst counter
+    # increments. The compiler never uses the SFPU stack (Sp stays zero).
+    formats = [tt.SfpuFormat.INT32_ALL if x.faces != dst.faces else _dst_format(x) for x in sources]
+    compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], formats, [0], _dst_format(dst))
     pair = lr.interleave2(compiled) if len(sources) < 64 and compiled.lane is None else None
     raw_words = tuple(tt.insert_sfp_nops(pair or compiled.body, cyclic=True))
     setup = tuple(tt.insert_sfp_nops(compiled.setup))
     stride, drain, lane = (4 if pair else 2), 0, compiled.lane
   body = _to_symbolic_sfpu(raw_words, sources, dst)
   sets = [cfg.MATH.fp32_dst_acc(1)]
-  if dst.rows == 16 and lane is None and len(body) * dst.faces * 16 // stride >= 48 and len(body) > 1:
+  if any(x.faces != dst.faces for x in sources):
+    sets.extend(cfg.addr_mod_sets(7, dst_incr=16))
+  elif dst.rows == 16 and lane is None and len(body) * dst.faces * 16 // stride >= 48 and len(body) > 1:
     sets.extend(cfg.addr_mod_sets(7, dst_incr=stride))
   plan = InstPlan(
     name,
@@ -372,9 +469,12 @@ def _fuse(ops, users):
   group = []
   for o in ops:
     candidate = o.kind == "MAP" and not isinstance(o.arg, InstPlan)
-    if group and (not candidate or len(users[group[-1].dst[0].id]) != 1 or group[-1].dst[0] not in o.src):
-      yield from compile_group(group)
-      group = []
+    if group:
+      prev = group[-1].dst[0]
+      # Compute a shared face once, outside the loop that broadcasts it.
+      if not candidate or prev.faces != o.dst[0].faces or len(users[prev.id]) != 1 or not any(x is prev for x in o.src):
+        yield from compile_group(group)
+        group = []
     if candidate:
       group.append(o)
     else:
@@ -387,17 +487,39 @@ def _mad(d, a, b, c, mode=0):
   return tt.SFPMAD(a=a, b=b, c=c, dest=d, mode=mode)
 
 
+def _col_plan(x, out, maximum):
+  # Reduce equal lanes across four-row groups. Transposing four copies of
+  # that vector then puts the remaining rows in separate registers.
+  def combine(reg):
+    return tt.SFPSWAP(src=reg, dest=0, mode=9) if maximum else _mad(0, 10, 0, reg)
+
+  body = []
+  for i in range(x.faces):
+    for h in (0, 2):
+      off = 16 * i + h
+      body.append(_mem(tt.SFPLOAD, 0, x, off))
+      for row in range(4, x.rows, 4):
+        body.extend((_mem(tt.SFPLOAD, 1, x, off + row), combine(1)))
+      body.extend(tt.SFPMOV(src=0, dest=k) for k in (1, 2, 3))
+      body.append(tt.SFPTRANSP())
+      body.extend(combine(k) for k in range(1, min(x.rows, 4)))
+      body.append(_mem(tt.SFPSTORE, 0, out, off))
+  return _vector_plan("col_max" if maximum else "col_sum", body)
+
+
 def _reduce_plan(op):
   """Reduce each 16-column row, or an entire vector of 1x16 faces."""
   (x,), (out,), kind = op.src, op.dst, op.arg
-  full = kind == "sum_all"
+  if kind in ("col_sum", "col_max"):
+    return _col_plan(x, out, kind == "col_max")
+  full = kind in ("sum_all", "max_all")
   if full and x.rows != 1:
     raise ValueError("sum(over=all) expects row faces")
   if x.valid and (not full or len(x.shape) != 2 or x.valid[0] != 1):
     raise ValueError("partial reduction requires a single logical row")
 
   def combine():
-    return tt.SFPSWAP(src=1, dest=0, mode=9) if kind == "row_max" else _mad(0, 10, 0, 1)
+    return tt.SFPSWAP(src=1, dest=0, mode=9) if kind in ("row_max", "max_all") else _mad(0, 10, 0, 1)
 
   raw = []
   for i in range(x.faces if full else 1):
@@ -415,14 +537,12 @@ def _reduce_plan(op):
           tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=live),
           tt.SFPENCC(imm=1, mode=2),
           tt.SFPLE(src=2, dest=3, mode=1),
-          tt.SFPMOV(src=9, dest=reg),
+          tt.SFPLOADI(lreg=reg, mode=tt.LoadImm.FLOATB, imm=0xFF80) if kind == "max_all" else tt.SFPMOV(src=9, dest=reg),
           tt.SFPENCC(imm=0, mode=2),
         ]
       if reg:
         raw.append(combine())
-  for n in (1, 2, 4):
-    raw.extend(tt.SFPSHFT2(src=int(i != 0), dest=1, mode=3) for i in range(n))
-    raw.append(combine())
+  raw.extend(_fold_lanes(combine()))
   per_chunk = tt.insert_sfp_nops(raw, cyclic=True)
   body = []
   for i in range(out.faces):
@@ -436,4 +556,4 @@ def _reduce_plan(op):
           body.append(w)
       for h in (0, 2):
         body.append(TX(tt.SFPSTORE, (("lreg", 0), ("format", tt.SfpuFormat.FP32), ("addr", Row(out, off + h)))))
-  return InstPlan(kind, cfg=(cfg.MATH.fp32_dst_acc(1),), body=tuple(body), uses_sfpu=True)
+  return _vector_plan(kind, body)

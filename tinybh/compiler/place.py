@@ -8,7 +8,7 @@ from tinybh.arch import DST_F32_FACES
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 
-from .select import InstPlan, copy_plan
+from .select import InstPlan, copy_plan, pack_plan
 from .uop import MATH, ROLES, TX, DstCoord, Op, Row, Val, val
 
 
@@ -18,6 +18,7 @@ class Slot:
   size: int
   index: Val | None = None
   depth: int = 1
+  output: int | None = None
 
   @property
   def end(self):
@@ -69,11 +70,27 @@ def _coalesce(p):
   def dies(x):
     return last[x.id] == o.id and x.scope == o.scope and x.offset is val(0)
 
+  # A destructive L1 update is legal only on a whole private pack at
+  # last use. Never donate an input, a slice, a live value or a staged ring.
+  packed = {o.dst[0].id: o.dst[0] for o in p.ops if o.kind == "PACK"}
+
+  def accumulator(x):
+    root = packed.get(group(x))
+    if root is None or root.stages != 1 or root.signature != x.signature or not dies(x):
+      raise ValueError("L1 accumulation requires a dead, whole, private pack")
+    return x
+
   for o in p.ops:
     if o.kind == "RANGE":
       args = []
       for x, a, y in zip(o.src, o.dst, ends[o.id].dst):
-        init = x if dies(x) and sum(y.id == x.id for y in o.src) == 1 else copy(x)
+        unique = sum(v.id == x.id for v in o.src) == 1
+        if x.space == "L1":
+          if not unique:
+            raise ValueError("cannot carry the same L1 accumulator twice")
+          init = accumulator(x)
+        else:
+          init = x if dies(x) and unique else copy(x)
         groups[a.id] = groups[y.id] = group(init)
         args.append(init)
       headers[o.id] = o.dst
@@ -82,16 +99,25 @@ def _coalesce(p):
       headers[o.id] = ends[o.id].dst
     elif o.kind == "YIELD":
       targets = headers[o.arg.opener]
+      if any(x.space == "L1" and (group(x) != group(y) or x.offset is not val(0)) for x, y in zip(o.src, targets)):
+        raise ValueError("yield the matching L1 accumulator updated by pack(add=...)")
       changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
       saved = [copy(x) if group(x) in changed else x for x in o.src]
       o = replace(o, src=tuple(copy(x, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
+    elif o.kind == "PACK" and len(o.src) == 2:
+      groups[o.dst[0].id] = group(accumulator(o.src[1]))
     elif isinstance(o.arg, InstPlan) and o.arg.inplace and o.src and o.src[0].space == "Dst":
       x, *rest = o.src
       acc = x if dies(x) else copy(x)
       groups[o.dst[0].id] = group(acc)
       o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
-    elif o.kind == "MAP" and o.src and dies(o.src[0]):
-      groups[o.dst[0].id] = group(o.src[0])
+    elif o.kind in ("MAP", "BCAST") or (o.kind == "REDUCE" and not o.arg.kind.endswith("_all")):
+      out = o.dst[0]
+      for x in o.src:
+        # In v * v[0] the first face must survive all later stores.
+        if dies(x) and all(v.faces == out.faces for v in o.src if v.id == x.id):
+          groups[out.id] = group(x)
+          break
     ops.append(o)
   return ops, groups
 
@@ -100,7 +126,8 @@ def _allocate(p, ops, groups):
   """Lifetimes of captured values extend through the enclosing loop backedge."""
   ends = {o.arg.opener: i for i, o in enumerate(ops) if o.kind == "END"}
   loops = {o.id: o.arg.index for o in ops if o.kind == "RANGE"}
-  args = {x.id for x in p.inputs + p.outputs}
+  args = {x.id for x in p.inputs + p.outputs if x.id not in groups}
+  outputs = {groups[x.id]: x.id for x in p.outputs if x.id in groups}
   spans, values = {}, {}
   for i, o in enumerate(ops):
     for x in (*o.dst, *o.src):
@@ -113,6 +140,9 @@ def _allocate(p, ops, groups):
   slots, active = {}, []
   l1_high = DATA_BASE
   for k, (i, end, x, scope) in spans.items():
+    if k in outputs:
+      slots[k] = Slot(0, x.nbytes, output=outputs[k])
+      continue
     # Keep independent DMA rings disjoint for the whole loop if space allows.
     owner = next((l for l in reversed(scope) if l in loops), None)
     if x.space == "L1" and x.stages > 1 and owner is not None:
@@ -158,7 +188,7 @@ def _accesses(p):
       for x in refs:
         if (s := p.placement.get(x.id)) is None:
           continue
-        yield Access(op, x.space, s.at, s.end, bool(write), x.id)
+        yield Access(op, x.space if s.output is None else f"output {s.output}", s.at, s.end, bool(write), x.id)
         if write and x.space == "Dst":
           yield Access(op, "Dst ports", 0, 1, True, x.id)
 
@@ -205,7 +235,16 @@ def _obligations(p):
 
 def place(p):
   ops, groups = _coalesce(p)
-  p = replace(p, stage="place", ops=tuple(ops), placement=_allocate(p, ops, groups))
+  slots = _allocate(p, ops, groups)
+  for i, o in enumerate(ops):
+    if o.kind == "PACK" and o.dst[0].row_major:
+      x = o.src[0]
+      if x.offset.op != "const":
+        raise ValueError("dynamic Dst indexing")
+      start = (slots[x.id].at // 16 + x.offset.arg) % 4
+      if start and start + x.faces > 4:
+        ops[i] = replace(o, arg=pack_plan(x, o.dst[0], o.arg.relu, start=start))
+  p = replace(p, stage="place", ops=tuple(ops), placement=slots)
   ends = {o.arg.opener: o.id for o in ops if o.kind == "END"}
   pending = defaultdict(dict)
 

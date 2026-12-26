@@ -201,6 +201,7 @@ class MemRef:
   owner: object = None
   scope: tuple[int, ...] = ()  # lexical scope of the definition, preserved by slicing
   pitch: int = 1  # distance in faces between consecutive tiles
+  row_major: bool = False  # packed horizontal strip in L1
 
   @property
   def tiles(self):
@@ -229,7 +230,14 @@ class MemRef:
   def __repr__(self):
     return f"%{self.id}" + (f"[{self.offset}]" if self.offset is not val(0) else "")
 
+  def __iter__(self):
+    if not self.shape:
+      raise TypeError("cannot iterate a single face")
+    return (self[i] for i in range(self.shape[0]))
+
   def __getitem__(self, key):
+    if self.row_major:
+      raise ValueError("cannot slice a row-major strip by face")
     keys = key if isinstance(key, tuple) else (key,)
     if len(keys) > len(self.shape):
       raise IndexError("too many tile indices")
@@ -252,7 +260,7 @@ class MemRef:
       if x.vmin < 0 or x.vmax + size > n:
         from .dsl import _prove_bounds
 
-        if not _prove_bounds(x, 0, n - size):
+        if x.op == "const" or not _prove_bounds(x, 0, n - size):
           raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
       off += x * (self.pitch * prod(self.shape[i + 1 :]))
     pitch = next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
@@ -269,21 +277,44 @@ class MemRef:
 
     noc.write(x, to=self[key])
 
-  def _map(self, op, *args):
-    from .dsl import lane_map
+  # Equality builds a lane predicate. Key compiler tables by identity.
+  __hash__ = None
 
-    return lane_map(op, self, *args)
+  def __bool__(self):
+    raise TypeError("symbolic tile: use where() for a lane predicate")
 
-  def __add__(self, x):
-    return self._map("add", x)
+  def _apply(fn):
+    def apply(self, *args):
+      from .dsl import sfpu
 
-  def __sub__(self, x):
-    return self._map("sub", x)
+      return sfpu.map(fn, self, *args)
+    return apply
 
-  def __mul__(self, x):
-    return self._map("mul", x)
+  __add__, __sub__, __mul__, __truediv__ = map(_apply, (operator.add, operator.sub, operator.mul, operator.truediv))
+  __rmul__ = __mul__
 
-  __radd__, __rmul__ = __add__, __mul__
+  def __radd__(self, x):
+    return self if type(x) is int and x == 0 else self + x
+
+  __rsub__, __rtruediv__ = _apply(lambda a, b: b - a), _apply(lambda a, b: b / a)
+  __neg__, __abs__ = _apply(operator.neg), _apply(abs)
+  __lt__, __le__, __gt__, __ge__, __eq__, __ne__ = map(_apply, (operator.lt, operator.le, operator.gt, operator.ge, operator.eq, operator.ne))
+
+  def cast(self, dtype):
+    from .dsl import sfpu
+
+    return self if dtype is self.dtype else sfpu.map(lambda x: x.cast(dtype), self)
+
+  def bcast(self, mode, row=0):
+    from .dsl import _broadcast
+
+    return _broadcast(self, mode, row)
+
+  @property
+  def elem(self):
+    from .dsl import _Elements
+
+    return _Elements(self)
 
 
 @dataclass(frozen=True, slots=True)

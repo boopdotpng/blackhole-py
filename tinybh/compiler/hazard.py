@@ -57,9 +57,12 @@ class Scoreboard:
     if forget is None:
       self.known = {}
     else:
-      for f in forget:
-        self.known.pop(f, None)
-        self.known.pop((f.space, f.word), None)
+      self.forget(forget)
+
+  def forget(self, fields):
+    for f in fields:
+      self.known.pop(f, None)
+      self.known.pop((f.space, f.word), None)
 
   def tx(self, *words):
     for w in words:
@@ -74,9 +77,9 @@ class Scoreboard:
       if w.op is _OP_SEMPOST:
         self.stall(_STALL_SYNC, self.busy)
       self.write(w)
-      if w.op is _OP_STALL:
-        if int(w.stall) & (_SYNC | int(_STALL_THREAD)):
-          self.busy &= ~int(w.wait)
+      # A CFG-only wait leaves other consumers free to run.
+      if w.op is _OP_STALL and w.stall == _STALL_THREAD:
+        self.busy &= ~int(w.wait)
         if int(w.wait) & _SFPU:
           self.prev = None
       self.busy |= u & _ENGINES

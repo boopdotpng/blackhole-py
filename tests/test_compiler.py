@@ -425,6 +425,13 @@ class TestCompiler(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):
+  def test_gdn(self):
+    from examples.gdn import check
+
+    for device in range(int(os.environ["TT_TEST_DEVICE"])):
+      with self.subTest(device=device):
+        check(device)
+
   def test_add(self):
     import numpy as np
 

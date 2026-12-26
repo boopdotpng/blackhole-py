@@ -64,6 +64,8 @@ python3 -m unittest discover -s tests
 flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m unittest discover -s tests
 ```
 
+For L1-only compiler timings and per-worker result checks, see the [on-card roofline suite](ramp/7-roofline.md).
+
 See the [firmware guide](fw/README.md) for queue diagnostics and paired performance comparisons.
 
 Set `VIZ=1` during capture, then run `python3 -m tinybh.tools.viz --graph` to inspect graph lifetimes, card-local addresses and worker masks.
