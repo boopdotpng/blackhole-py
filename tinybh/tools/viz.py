@@ -434,7 +434,7 @@ def record_raw_program(prog, *, grid=None, assembly=None, if_missing: bool = Fal
     l1_end=prog.l1_end,
     ctrl=prog.ctrl,
     image=prog.image,
-    ir="(raw FiveStreams / binary program)",
+    ir="(raw_kernel / binary program)",
     active=(1 << prog.cores) - 1 if prog.cores > 0 else -1,
     grid_cols=g.cols,
     grid_rows=g.rows,

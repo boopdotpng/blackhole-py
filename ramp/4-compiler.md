@@ -21,31 +21,40 @@ Each call returns a new `KernelProgram`. Keep an earlier result to try several l
 
 ## Manual 5-stream hardware programming (teaching / bring-up)
 
-For teaching how Blackhole's five cores interact — or running raw ISA experiments without writing RV32 assembly — `FiveStreams()` exposes `brisc`, `ncrisc`, `unpack`, `math`, and `pack`:
+For teaching how Blackhole's five cores interact — or running raw ISA experiments without writing RV32 assembly — `@raw_kernel` puts all five core streams (`brisc`, `ncrisc`, `unpack`, `math`, `pack`), every Tensix instruction, config registers, and NoC/loop helpers directly in scope:
 
 ```python
-from tinybh import FiveStreams
-from tinybh.autogen import cfg, tensix as tt
+from tinybh import raw_kernel
 
-s = FiveStreams()
-s.brisc.read(arg=0, to=0x16000, nbytes=512)
-s.brisc.signal(0x50a0, 1)
+@raw_kernel(cores=1)
+def manual_example(iters=2):
+  with brisc:
+    read(arg=0, to=0x16000, nbytes=512)
+    signal(0x50a0, 1)
 
-s.unpack.wait(0x50a0, 1)
-s.unpack.cfg(cfg.UNPACK[0].base_addr[0](0x16000 // 16 - 1))
-s.unpack.ten(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15),
-             tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1))
+  with unpack:
+    wait(0x50a0, 1)
+    cfg(UNPACK[0].base_addr[0](0x16000 // 16 - 1))
+    SETADCZW(counters="UNPACK0", mask=15)
+    UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1)
 
-s.math.ten(tt.ZEROACC(mode=1, fp32=1), tt.SEMPOST(sems=1))
+  with math:
+    for _ in loop(iters):
+      ZEROACC(mode=1, fp32=1)
+      SFPMAD(a=0, b=0, c=9, dest=0, mode=0)
+      SFPSHFT2(src=0, dest=1, mode=3)
+    SEMPOST(sems=1)
 
-s.pack.ten(tt.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO),
-           tt.SEMGET(sems=1))
-s.pack.signal(0x50a8, 1)
+  with pack:
+    SEMWAIT(stall="THREAD", sems=1, cond="STALL_ON_ZERO")
+    SEMGET(sems=1)
+    signal(0x50a8, 1)
 
-s.ncrisc.wait(0x50a8, 1)
-s.ncrisc.write(src=0x16200, arg=1, nbytes=512)
+  with ncrisc:
+    wait(0x50a8, 1)
+    write(src=0x16200, arg=1, nbytes=512)
 
-prog = s.compile(cores=1, name="manual_example")
+prog = manual_example.compile()
 ```
 
-`.ten(*words)` and `.cfg(*settings)` emit Tensix instructions and config writes through `Scoreboard` + `check_words()`; `.read()`/`.write()`/`.signal()`/`.wait()`/`.loop(n)` emit the RV32 and firmware calls automatically. Raw `FiveStreams` programs get local instruction checks only — their author owns synchronization and memory safety.
+Tensix calls and `cfg(...)` go through `Scoreboard` + `check_words()` automatically; `read()`/`write()`/`signal()`/`wait()`/`loop(n)` emit the RV32, firmware calls, and control-region sizing. `@raw_kernel` programs get local instruction checks only — their author owns synchronization and memory safety.

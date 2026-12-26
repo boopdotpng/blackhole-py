@@ -243,30 +243,43 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual((x % 3).vmax, 2)
     self.assertNotIn("select", add.lower(n=12, to="trace").summary())
 
-  def test_raw_five_streams_ten_and_noc(self):
-    from tinybh import FiveStreams
-    from tinybh.autogen import cfg
+  def test_raw_kernel_ten_and_noc(self):
+    from tinybh import raw_kernel
 
-    s = FiveStreams()
-    s.brisc.read(arg=0, to=0x16000, nbytes=512)
-    s.brisc.signal(0x50A0, 1)
-    s.unpack.wait(0x50A0, 1)
-    s.unpack.cfg(cfg.UNPACK[0].base_addr[0](0x16000 // 16 - 1))
-    s.unpack.ten(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15), tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1))
-    with s.math.loop(2):
-      # Explicit STALLWAIT must not duplicate; omitted SFPNOP is inserted automatically by Scoreboard.
-      s.math.ten(
-        tt.ZEROACC(mode=1, fp32=1),
-        tt.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.MATH),
-        tt.SFPMAD(a=0, b=0, c=9, dest=0, mode=0),
-        tt.SFPSHFT2(src=0, dest=1, mode=3),
-      )
-    s.math.ten(tt.SEMPOST(sems=1))
-    s.pack.ten(tt.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=1))
-    s.pack.signal(0x50A8, 1)
-    s.ncrisc.wait(0x50A8, 1)
-    s.ncrisc.write(src=0x16200, arg=1, nbytes=512)
-    program = s.compile(cores=1, name="raw", ctrl=0xB0)
+    @raw_kernel(cores=1)
+    def manual_demo(iters=2):
+      with brisc:
+        read(arg=0, to=0x16000, nbytes=512)
+        signal(0x50A0, 1)
+
+      with unpack:
+        wait(0x50A0, 1)
+        cfg(UNPACK[0].base_addr[0](0x16000 // 16 - 1))
+        SETADCZW(counters="UNPACK0", mask=15)
+        UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1)
+
+      with math:
+        for _ in loop(iters):
+          # Explicit STALLWAIT must not duplicate; omitted SFPNOP is inserted automatically by Scoreboard.
+          ZEROACC(mode=1, fp32=1)
+          STALLWAIT(stall="THREAD", wait="MATH")
+          SFPMAD(a=0, b=0, c=9, dest=0, mode=0)
+          SFPSHFT2(src=0, dest=1, mode=3)
+        SEMPOST(sems=1)
+
+      with pack:
+        SEMWAIT(stall=Stall.THREAD, sems=1, cond=SemWait.STALL_ON_ZERO)
+        SEMGET(sems=1)
+        signal(0x50A8, 1)
+
+      with ncrisc:
+        wait(0x50A8, 1)
+        write(src=0x16200, arg=1, nbytes=512)
+
+    program = manual_demo.compile()
+    self.assertEqual(program.name, "manual_demo")
+    self.assertEqual(program.cores, 1)
+    self.assertEqual(program.ctrl, 0xB0)
     tabs = {t["name"].split()[0]: t["src"] for t in disassemble(program.image)}
     self.assertIn("FW_STREAM", tabs["BRISC"])
     self.assertIn("FW_WAIT", tabs["NCRISC"])
@@ -276,10 +289,25 @@ class TestCompiler(unittest.TestCase):
     # Explicit STALLWAIT must not produce two identical consecutive STALLWAITs!
     stalls = [l.strip() for l in tabs["TRISC1"].splitlines() if "STALLWAIT" in l]
     self.assertFalse(any(a == b for a, b in zip(stalls, stalls[1:])))
+
+    @raw_kernel(cores=1)
+    def bad_brisc_ten():
+      brisc.NOP()
+
+    @raw_kernel(cores=1)
+    def bad_math_read():
+      math.read(arg=0, to=0x16000, nbytes=512)
+
+    @raw_kernel(cores=1)
+    def bad_outside_with():
+      NOP()
+
     with self.assertRaisesRegex(ValueError, "only TRISCs"):
-      s.brisc.ten(tt.NOP())
+      bad_brisc_ten.compile()
     with self.assertRaisesRegex(ValueError, "only BRISC/NCRISC"):
-      s.math.read(arg=0, to=0x16000, nbytes=512)
+      bad_math_read.compile()
+    with self.assertRaisesRegex(RuntimeError, "with brisc"):
+      bad_outside_with.compile()
 
   def test_lanes(self):
     from tinybh import sfpu

@@ -7,9 +7,7 @@ from pathlib import Path
 from examples.activate import activate
 from examples.online_softmax import attention
 from examples.two_products import two_products
-from tinybh import Context
-from tinybh.autogen import tensix as tt
-from tinybh.compiler import FiveStreams
+from tinybh import Context, raw_kernel
 from tinybh.tools import pmc, viz
 
 
@@ -63,12 +61,15 @@ class TestViz(unittest.TestCase):
     parsed = json.loads(html[start:end])
     self.assertEqual(parsed["meta"]["kernel_count"], 3)
 
-  def test_raw_five_streams_capture(self):
+  def test_raw_kernel_capture(self):
     viz.reset()
-    s = FiveStreams()
-    s.math.ten(tt.NOP())
+
+    @raw_kernel(cores=2)
+    def raw_nop():
+      math.NOP()
+
     with Context(VIZ=1):
-      prog = s.compile(cores=2, name="raw_nop")
+      prog = raw_nop.compile()
     self.assertIn(prog.pid, viz._KERNELS)
     vk = viz._KERNELS[prog.pid]
     self.assertEqual(vk.name, "raw_nop")

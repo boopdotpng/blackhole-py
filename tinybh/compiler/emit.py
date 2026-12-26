@@ -1,27 +1,134 @@
 """Bind physical addresses and symbolic TX operands, then link five PIC entries."""
 
-from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
+from enum import Enum
+from functools import partial, update_wrapper
+from types import FunctionType
 
 from tinybh.asm import S0, ZERO, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg
 from tinybh.autogen import tensix as tt
-from tinybh.runtime import abi
+from tinybh.runtime import P150, abi
 
 from .hazard import Scoreboard, check_words
 from .select import InstPlan
 from .split import COUNTERS, check_streams, semaphore
 from .uop import BRISC, MATH, TX, UNPACK, Base
 
+_raw_stream: ContextVar["Stream | None"] = ContextVar("_raw_stream", default=None)
+_TENSIX_OPS = {
+  k: v for k, v in vars(tt).items() if isinstance(v, partial) and isinstance(v.func, type) and issubclass(v.func, tt.Inst)
+}
+_TENSIX_ENUMS = {
+  k: v for k, v in vars(tt).items() if isinstance(v, type) and issubclass(v, Enum) and not k.startswith("_") and k not in ("Enum", "IntEnum", "IntFlag", "O")
+}
+_CFG_EXPORTS = {
+  k: getattr(cfg, k)
+  for k in ("THREAD", "ADDR_MOD", "PACK_ADDR_MOD", "MATH", "UNPACK", "PACK", "SWIZZLE_32B", "REMAP_ADDRS", "SCRATCH", "DataFormat")
+}
+
+
+def _coerce_enum(enum, v):
+  if enum is None or not isinstance(v, str):
+    return v
+  out = 0
+  for part in v.split("|"):
+    out |= enum[part.strip().upper()]
+  return out
+
+
+def _build_ten(op, *args, **kwargs):
+  cls, off = op.func, len(op.args)
+  args = tuple(_coerce_enum(cls._fields[off + i].enum, v) if off + i < len(cls._fields) else v for i, v in enumerate(args))
+  if kwargs:
+    fmap = cls._field_map
+    kwargs = {k: _coerce_enum(fmap[k].enum, v) if k in fmap else v for k, v in kwargs.items()}
+  return op(*args, **kwargs)
+
+
+class _RawLoop:
+  """Hardware RV32 loop supporting both `for i in loop(n):` and `with loop(n):`."""
+
+  def __init__(self, stream, n):
+    self.s, self.n = stream, n
+
+  def __enter__(self):
+    s = self.s
+    self.i, self.lim, self.top, self.end = s.vreg(), s.li(self.n), s.label(), s.label()
+    s.emit(RInst("li", self.i, imm=0))
+    s.emit(RInst("beq", rs1=self.lim, rs2=ZERO, label=self.end))
+    s.emit(RInst("label", label=self.top))
+    return self.i
+
+  def __exit__(self, exc_type, *_):
+    if exc_type is not None:
+      return
+    s = self.s
+    if s.role >= UNPACK:
+      s.score.boundary()
+    s.emit(RInst("addi", self.i, self.i, imm=1))
+    s.emit(RInst("blt", rs1=self.i, rs2=self.lim, label=self.top))
+    s.emit(RInst("label", label=self.end))
+
+  def __iter__(self):
+    with self as i:
+      yield i
+
+
+class _CfgProxy:
+  def __call__(self, *settings):
+    _cur_stream().cfg(*settings)
+
+  def __getattr__(self, name):
+    return getattr(cfg, name)
+
+
+def _cur_stream():
+  if (s := _raw_stream.get()) is None:
+    raise RuntimeError("call inside `with brisc/ncrisc/unpack/math/pack:`")
+  return s
+
+
+_RAW_NS = {
+  **_TENSIX_ENUMS,
+  **_CFG_EXPORTS,
+  **{name: (lambda *a, _op=op, **kw: _cur_stream().ten(_build_ten(_op, *a, **kw))) for name, op in _TENSIX_OPS.items()},
+  "cfg": _CfgProxy(),
+  "read": lambda *a, **kw: _cur_stream().read(*a, **kw),
+  "write": lambda *a, **kw: _cur_stream().write(*a, **kw),
+  "signal": lambda *a, **kw: _cur_stream().signal(*a, **kw),
+  "wait": lambda *a, **kw: _cur_stream().wait(*a, **kw),
+  "loop": lambda n: _cur_stream().loop(n),
+}
+
 
 class Stream(RV32Builder):
-  """One physical core stream: Tensix (.ten/.cfg) on TRISCs, NoC (.read/.write) on BRISC/NCRISC, no RV32 required."""
+  """One physical core stream: Tensix instructions on TRISCs, NoC transfers on BRISC/NCRISC, no RV32 required."""
 
   def __init__(self, role):
     super().__init__()
     self.role = role
     self.score = Scoreboard(role, self.word)
     self.audit = []
+    self.ctrl_end = 0
+    self._tokens = []
+
+  def __enter__(self):
+    self._tokens.append(_raw_stream.set(self))
+    return self
+
+  def __exit__(self, *_):
+    _raw_stream.reset(self._tokens.pop())
+
+  def __getattr__(self, name):
+    if (op := _TENSIX_OPS.get(name) or _TENSIX_OPS.get(name.upper())) is not None:
+      return lambda *a, _op=op, **kw: self.ten(_build_ten(_op, *a, **kw))
+    raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
+
+  def _touch_ctrl(self, addr, size=4):
+    if abi.KERNEL_CTRL <= addr < abi.KERNEL_CTRL + abi.CTRL_MAX:
+      self.ctrl_end = max(self.ctrl_end, addr + size - abi.KERNEL_CTRL)
 
   def word(self, w):
     if self.role < UNPACK:
@@ -39,6 +146,9 @@ class Stream(RV32Builder):
     if self.role >= UNPACK:
       raise ValueError("only BRISC/NCRISC can issue NoC transfers")
     desc = abi.KERNEL_CTRL + 80 * self.role
+    self._touch_ctrl(desc, 40)
+    if post_addr:
+      self._touch_ctrl(post_addr, 4)
     for i, v in enumerate(
       (
         self.op("addi", S0, imm=8 * arg),
@@ -64,6 +174,7 @@ class Stream(RV32Builder):
     self._noc_stream(arg, src, nbytes, off, post_addr, post_val)
 
   def signal(self, addr, value=1):
+    self._touch_ctrl(addr, 4)
     if self.role >= UNPACK:
       self.score.boundary(forget=())
       pc = self.li(cfg.PC_BUF)
@@ -75,6 +186,7 @@ class Stream(RV32Builder):
     self.emit(RInst("fence"))
 
   def wait(self, addr, target=1):
+    self._touch_ctrl(addr, 4)
     if self.role < UNPACK:
       self.fw.wait(addr, target)
     else:
@@ -84,34 +196,25 @@ class Stream(RV32Builder):
       self.emit(RInst("blt", rs1=self.ld(ZERO, addr), rs2=tgt, label=top))
       self.emit(RInst("fence"))
 
-  @contextmanager
   def loop(self, n):
-    i, lim, top, end = self.vreg(), self.li(n), self.label(), self.label()
-    self.emit(RInst("li", i, imm=0))
-    self.emit(RInst("beq", rs1=lim, rs2=ZERO, label=end))
-    self.emit(RInst("label", label=top))
-    yield i
-    if self.role >= UNPACK:
-      self.score.boundary()
-    self.emit(RInst("addi", i, i, imm=1))
-    self.emit(RInst("blt", rs1=i, rs2=lim, label=top))
-    self.emit(RInst("label", label=end))
+    return _RawLoop(self, n)
 
   def assemble(self):
     check_words(self.audit)
     return assemble_rv32(self.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)
 
 
-class FiveStreams:
-  """Manual physical programs have local instruction checks only. The author owns protocols."""
+class RawStreams:
+  """Manual 5-core stream builder (BRISC, NCRISC, UNPACK, MATH, PACK); local instruction checks only."""
 
   def __init__(self):
     self.brisc, self.ncrisc, self.unpack, self.math, self.pack = (Stream(i) for i in range(5))
 
-  def compile(self, *, cores, name="", ctrl=0, scratch=()):
+  def compile(self, *, cores, name="", ctrl=None, scratch=(), grid=None):
     from tinybh.helpers import VIZ
 
     streams = self.brisc, self.ncrisc, self.unpack, self.math, self.pack
+    ctrl = max(s.ctrl_end for s in streams) if ctrl is None else ctrl
     if not 1 <= cores <= 140 or not 0 <= ctrl <= abi.CTRL_MAX:
       raise ValueError("invalid cores or control size")
     built = tuple(s.assemble() for s in streams)
@@ -119,8 +222,55 @@ class FiveStreams:
     if VIZ:
       from tinybh.tools.viz import record_raw_program
 
-      record_raw_program(prog, assembly=tuple(b[1] for b in built))
+      record_raw_program(prog, grid=grid, assembly=tuple(b[1] for b in built))
     return prog
+
+
+class RawKernel:
+  """Function-wrapped manual 5-core Blackhole program (local instruction checks only; author owns protocols)."""
+
+  def __init__(self, fn, *, cores=None, ctrl=None, scratch=()):
+    update_wrapper(self, fn)
+    self.fn, self.cores, self.ctrl, self.scratch = fn, cores, ctrl, scratch
+
+  def compile(self, *args, grid=P150, cores=None, ctrl=None, scratch=None, **kwargs):
+    s = RawStreams()
+    env = {
+      **self.fn.__globals__,
+      **_RAW_NS,
+      "brisc": s.brisc,
+      "ncrisc": s.ncrisc,
+      "unpack": s.unpack,
+      "math": s.math,
+      "pack": s.pack,
+    }
+    bound = FunctionType(self.fn.__code__, env, self.fn.__name__, self.fn.__defaults__, self.fn.__closure__)
+    bound.__kwdefaults__ = self.fn.__kwdefaults__
+    bound(*args, **kwargs)
+    n = (grid.workers if self.cores is None else self.cores) if cores is None else cores
+    if type(n) is not int or not 1 <= n <= grid.workers:
+      raise ValueError("invalid worker count")
+    return s.compile(
+      cores=n,
+      name=self.fn.__name__,
+      ctrl=self.ctrl if ctrl is None else ctrl,
+      scratch=self.scratch if scratch is None else scratch,
+      grid=grid,
+    )
+
+  def explain(self, *args, **kwargs):
+    from tinybh.tools.disasm import disassemble
+
+    prog = self.compile(*args, **kwargs)
+    print(f"{prog.name}: {prog.cores} core(s), {len(prog.image)} B, ctrl={prog.ctrl:#x}")
+    for tab in disassemble(prog.image):
+      print(f"\n[{tab['name']}]\n{tab['src']}")
+
+
+def raw_kernel(fn=None, *, cores=None, ctrl=None, scratch=()):
+  if fn is None:
+    return lambda f: RawKernel(f, cores=cores, ctrl=ctrl, scratch=scratch)
+  return RawKernel(fn, cores=cores, ctrl=ctrl, scratch=scratch)
 
 
 class Emitter(Stream):
