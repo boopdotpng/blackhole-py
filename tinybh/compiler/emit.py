@@ -730,8 +730,10 @@ class Emitter(Stream):
       self.emit(RInst("label", label=root_lbl))
       self.scalar_stack.append({})
       self.fw.wait(self.li(credit), self.op("mul", seq, self.scalar(g.peers)))
-      if (self.p.placement[src.id].at != self.p.placement[dst.id].at or src.offset is not val(0)
-          or self.p.placement[src.id].depth > 1):
+      same_slot = (src.id in self.p.placement and dst.id in self.p.placement
+                   and self.p.placement[src.id].at == self.p.placement[dst.id].at
+                   and src.offset is val(0) and self.p.placement[src.id].depth == 1)
+      if not same_slot:
         self._copy_l1_words(self.address(dst), self.address(src), dst.nbytes)
       self.fw.bcast(self.address(dst), self.li(dst.nbytes), self.scalar(g.rect), self.li(flag), seq)
       self.scalar_stack.pop()
@@ -798,6 +800,8 @@ class Emitter(Stream):
       self.fw.wait(self.li(flag), self.op("mul", seq, self.li(g.count)))
       self.scalar_stack.pop()
       self.emit(RInst("label", label=skip_r))
+    elif o.kind == "EXCHANGE":
+      self.fw.exchange(self.address(src), self.address(dst), self.li(src.nbytes), self.li(self.p.cores), self.li(flag))
 
   def base(self, field, x, bias=0):
     if x.space == "Dst":
@@ -1069,7 +1073,7 @@ class Emitter(Stream):
           skip.add(idx + 1)
         else:
           self.dma(o)
-      elif o.kind in ("BCAST_L1", "SEND", "GATHER"):
+      elif o.kind in ("BCAST_L1", "SEND", "GATHER", "EXCHANGE"):
         self.collective(o)
       elif isinstance(o.arg, InstPlan):
         self.emit_plan(o)
@@ -1086,11 +1090,18 @@ def emit(p):
     raise ValueError("too many kernel arguments")
   ctrl = max((o.arg.slot + 16 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
   credits, traffic = {}, [0, 0]
+  ex_size, ex_rounds = 0, 0
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
-    if o.kind in ("BCAST_L1", "SEND", "GATHER"):
+    if o.kind in ("BCAST_L1", "SEND", "GATHER", "EXCHANGE"):
       credits[o.id] = ctrl
       ctrl += 32
+      if o.kind == "EXCHANGE":
+        sz = o.src[0].nbytes
+        if ex_size and ex_size != sz:
+          raise ValueError("all noc.exchange ops in a kernel must have the same byte size")
+        ex_size = sz
+        ex_rounds += prod(trips.get(i, 1) for i in o.scope)
       continue
     if o.kind != "COPY":
       continue
@@ -1105,8 +1116,9 @@ def emit(p):
     raise abi.L1Overflow("multicast credits exceed control region")
   code, asm = zip(*(Emitter(p, i, credits).run(s) for i, s in enumerate(p.streams)))
   end = max((s.end for s in p.placement.values() if s.output is None), default=abi.DATA_BASE)
+  flags = (abi.PROG_READ_PORTS if credits and traffic[0] > traffic[1] else 0) | (abi.PROG_EXCHANGE if ex_rounds else 0)
   binary = abi.Program.pack(
     code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL,
-    flags=abi.PROG_READ_PORTS if credits and traffic[0] > traffic[1] else 0, scratch=(max(abi.DATA_BASE, end),) * p.cores
+    flags=flags, exchange=(ex_size, ex_rounds), scratch=(max(abi.DATA_BASE, end),) * p.cores
   )
   return replace(p, stage="emit", binary=binary, assembly=asm)

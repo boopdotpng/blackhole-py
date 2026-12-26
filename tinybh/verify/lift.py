@@ -18,7 +18,7 @@ from tinygrad.uop.symbolic import symbolic
 from tinybh.autogen import cfg
 from tinybh.compiler import lregs as lr
 from tinybh.compiler.select import InstPlan, fmt
-from tinybh.compiler.uop import KernelProgram, MemRef, Op, Val
+from tinybh.compiler.uop import KernelProgram, MemRef, Op, Val, has_param
 from tinybh.dtype import AddrSpace, DType, dtypes as bh_dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, Buffer
 from tinybh.runtime.grid import P150
@@ -557,7 +557,7 @@ def _eval_core_only(v: Val, cid: int, rows: int) -> int:
   return v.evaluate({("special", "id"): cid, ("special", "x"): cid // rows, ("special", "y"): cid % rows})
 
 
-def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid) -> tuple[dict, UOp, UOp] | None:
+def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid, *, is_update: bool = False) -> tuple[dict, UOp, UOp] | None:
   off, lf_size = rec.offset, rec.faces
   base_f = _uop_simplify(out_face // _ic(lf_size)) if lf_size > 1 else out_face
   local_f = _uop_simplify(out_face % _ic(lf_size)) if lf_size > 1 else _ic(0)
@@ -637,6 +637,11 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
       ev = {("special", "id"): cid, ("special", "x"): cid // grid.rows, ("special", "y"): cid % grid.rows}
       for lid, _ in rec.loops:
         ev[("index", lid)] = vals.get(("index", lid), 0)
+      if is_update:
+        def _collect_params(v):
+          if v.op == "param": ev[("param", v.arg)] = 0
+          for s in v.src: _collect_params(s)
+        _collect_params(off)
       return off.evaluate(ev)
 
     base = eval_at({})
@@ -652,10 +657,13 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
         break
       exp_s *= b
     if radix_ok and exp_s == prod(b for _, b, _ in active) * lf_size:
-      rel = _uop_simplify(out_face - _ic(base))
+      rel = _uop_simplify(out_face - _ic(base)) if not is_update else out_face
       solved = {k: _uop_simplify((rel // _ic(s)) % _ic(b)) for k, b, s in active}
       cid_u = _uop_simplify(_ic(c0) + _ic(step) * solved[("_core_k",)]) if ("_core_k",) in solved else _ic(c0)
       venv = with_grid(cid_u, {lid: solved.get(("index", lid), _ic(0)) for lid, _ in rec.loops})
+      if is_update and has_param(off):
+        got = _lift_val(off, venv)
+        return venv, local_f, _uop_simplify(got.eq(target_off))
       if _is_affine_val(off) or verify(venv):
         venv[("val", _val_key(off))] = target_off
         cond = UOp.const(True) if base == 0 and exp_s == full_out.faces else (out_face >= _ic(base)) & (out_face < _ic(base + exp_s))
@@ -1130,8 +1138,9 @@ def lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKerne
   }
   base_env, write_map, _ = _eval_ir(p, tree, dummy_venv, input_fns, opaque)
 
+  update_map = dict(p.updates)
   out_uops, out_shapes, out_dtypes = [], [], []
-  for out in p.outputs:
+  for out_idx, out in enumerate(p.outputs):
     lshape = _logical_shape(out)
     out_shapes.append(lshape)
     out_dtypes.append(out.dtype)
@@ -1142,15 +1151,19 @@ def lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKerne
       out_uops.append(_uop_simplify(base_env[out.id](out_face, out_r, out_c)))
       continue
 
+    base_in_idx = update_map.get(out_idx)
     recs = write_map[out.id]
     if not recs:
+      if base_in_idx is not None:
+        out_uops.append(_uop_simplify(base_env[p.inputs[base_in_idx].id](out_face, out_r, out_c)))
+        continue
       opaque.append(f"output {out} has no writes")
       out_uops.append(_fc(0.0))
       continue
 
     pieces: list[tuple[UOp, UOp]] = []
     for rec in recs:
-      inv = _invert_write(rec, out, out_face, p.cores, p.grid)
+      inv = _invert_write(rec, out, out_face, p.cores, p.grid, is_update=base_in_idx is not None)
       if inv is None:
         opaque.append(f"could not invert output write offset {rec.offset} for {out}")
         continue
@@ -1168,13 +1181,18 @@ def lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKerne
       pieces.append((cond, captured[-1](local_f, out_r, out_c)))
 
     if not pieces:
-      out_uops.append(_fc(0.0))
+      out_uops.append(_uop_simplify(base_env[p.inputs[base_in_idx].id](out_face, out_r, out_c)) if base_in_idx is not None else _fc(0.0))
     elif len(pieces) == 1 and pieces[0][0].op is Ops.CONST and pieces[0][0].arg is True:
       out_uops.append(_uop_simplify(pieces[0][1]))
     else:
-      acc = pieces[-1][1]
-      for cond, val_u in reversed(pieces[:-1]):
-        acc = cond.where(val_u, acc)
+      if base_in_idx is not None:
+        acc = base_env[p.inputs[base_in_idx].id](out_face, out_r, out_c)
+        for cond, val_u in reversed(pieces):
+          acc = cond.where(val_u, acc)
+      else:
+        acc = pieces[-1][1]
+        for cond, val_u in reversed(pieces[:-1]):
+          acc = cond.where(val_u, acc)
       out_uops.append(_uop_simplify(acc))
 
   return LiftedKernel(p.name, p, tuple(out_uops), tuple(out_shapes), tuple(out_dtypes), precision, tuple(opaque))

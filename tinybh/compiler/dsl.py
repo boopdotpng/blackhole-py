@@ -61,7 +61,7 @@ class Trace:
     self.ops, self.scope = [], ()
     self.ids, self.owner = count(), object()
     self.inputs, self.outputs, self.params = [], [], []
-    self.zero_init = {}
+    self.zero_init, self.updates = {}, {}
 
   def new(self, space, shape, dtype, rows=16, **kw):
     if rows not in FACE_ROWS or any(type(n) is not int or n <= 0 for n in shape):
@@ -290,6 +290,19 @@ class dram:
     t.outputs.append(x)
     return x
 
+  @staticmethod
+  def update(base):
+    """Functional sparse/in-place DRAM state update: unwritten tiles retain `base`."""
+    t = _current.get()
+    if t.scope:
+      raise ValueError("allocate outputs outside control flow")
+    if not isinstance(base, MemRef) or base.space != "DRAM" or base.offset is not val(0) or not any(i.id == base.id for i in t.inputs):
+      raise ValueError("dram.update requires a whole DRAM kernel input")
+    x = t.new("DRAM", base.shape, base.dtype, base.rows, valid=base.valid)
+    t.outputs.append(x)
+    t.updates[x.id] = base.id
+    return x
+
 
 def coord(x, y):
   return val(x), val(y)
@@ -502,6 +515,14 @@ class noc:
       is_root = base_root if rw is None else (base_root & rw)
     out = t.new("L1", (count, *x.shape), x.dtype, x.rows, valid=x.valid)
     return t.emit("GATHER", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
+
+  @staticmethod
+  def exchange(x):
+    """Symmetric 2x400G Ethernet peer-card L1 exchange (TP=2 / DDP)."""
+    t = _current.get()
+    if x.space != "L1" or x.row_major or x.pitch != 1:
+      raise TypeError("exchange requires contiguous tiled L1")
+    return t.emit("EXCHANGE", (x,), (t.like(x, "L1", stages=1),), "exchange", NCRISC)
 
 
 class dst:
@@ -842,11 +863,15 @@ class Kernel:
       raise ValueError("return each fresh output once")
     if local := returned - allocated:
       used = {x.id for o in t.ops for x in o.src}
-      packs = {id(x) for o in t.ops if o.kind in ("PACK", "END") and not o.scope
+      packs = {id(x) for o in t.ops if o.kind in ("PACK", "END", "BCAST_L1", "SEND", "GATHER", "EXCHANGE") and not o.scope
                for x in o.dst if x.space == "L1" and x.id not in used}
       if not local <= packs:
-        raise ValueError("return each fresh output once (L1 outputs must be whole terminal packs)")
-    program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params))
+        raise ValueError("return each fresh output once (L1 outputs must be whole terminal packs/collectives)")
+    in_slot = {x.id: i for i, x in enumerate(t.inputs)}
+    updates = tuple((oi, in_slot[t.updates[o.id]]) for oi, o in enumerate(result) if o.id in t.updates)
+    program = KernelProgram(
+      self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params), updates=updates
+    )
     _coverage(program)
     return program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
 
@@ -879,9 +904,12 @@ class Kernel:
     if any(s.card is not card for s in ins):
       raise ValueError("kernel inputs must share a card")
     p = self.lower(*args, grid=card.grid, **kwargs)
+    upd = dict(p.updates)
     out = tuple(
-      Buffer.l1(_buffer(x), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else Buffer.empty(_buffer(x), device=card)
-      for x in p.outputs
+      ins[upd[i]] if i in upd else (
+        Buffer.l1(_buffer(x), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else Buffer.empty(_buffer(x), device=card)
+      )
+      for i, x in enumerate(p.outputs)
     )
     reads, writes = [x.mem for x in ins], [x.mem for x in out]
     scalars = []
@@ -958,6 +986,7 @@ def _prove_bounds(v, lo, hi):
 def _coverage(p):
   """Verify write domains only. Combine dense inner loops into one interval per worker."""
   bounds = {o.id: o.arg for o in p.ops if o.kind in ("RANGE", "IF")}
+  updated_ids = {p.outputs[oi].id for oi, _ in p.updates}
   written = {x.id: [] for x in p.outputs}
 
   def visit(scope):
@@ -988,6 +1017,8 @@ def _coverage(p):
     if op.kind != "COPY" or op.arg != "write":
       continue
     (out,) = op.dst
+    if out.id in updated_ids:
+      continue
     if has_param(out.offset) or any(has_param(bounds[k if k >= 0 else ~k].bound) for k in op.scope):
       raise ValueError(f"{op.origin}: dynamic output write cannot prove complete coverage of fresh output")
     runs = written[out.id]
@@ -995,7 +1026,7 @@ def _coverage(p):
       env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
       visit(op.scope)
   for x in p.outputs:
-    if x.space == "L1":
+    if x.space == "L1" or x.id in updated_ids:
       continue
     cursor = 0
     for start, end, origin in sorted(written[x.id]):

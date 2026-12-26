@@ -493,6 +493,7 @@ class KernelProgram:
   ops: tuple[Op, ...]
   stage: str = "trace"
   params: tuple[tuple[str, int, int], ...] = ()
+  updates: tuple[tuple[int, int], ...] = ()
   placement: dict | None = None
   streams: tuple | None = None
   binary: object = None
