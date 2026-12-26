@@ -4,10 +4,10 @@ import time
 from collections import Counter
 from tinybh import UOp, lower_spec
 from tinygrad import Ops
-from examples.models import gdn, inkling
+from examples.models import gdn, inkling, llama3, qwen
 
 def main():
-  models = {"inkling": inkling.reference, "gdn": gdn.reference}
+  models = {"inkling": inkling.reference, "gdn": gdn.reference, "qwen": qwen.reference, "llama3": llama3.reference}
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("model", choices=models)
   parser.add_argument("--dump", type=int, help="print the indexed UOps for a numbered body (0 is the outer graph)")

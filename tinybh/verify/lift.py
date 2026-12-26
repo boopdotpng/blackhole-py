@@ -595,19 +595,19 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
     lo, hi = off.arg, off.arg + lf_size
     return with_grid(_ic(c0), {}), _uop_simplify(out_face - _ic(lo)), (out_face >= _ic(lo)) & (out_face < _ic(hi))
 
-  if len(rec.loops) == 1 and lf_size == 1 and c0 == 0 and step == 1 and n_c == cores:
+  if len(rec.loops) == 1 and full_out.faces % lf_size == 0 and c0 == 0 and step == 1 and n_c == cores:
     lid, _ = rec.loops[0]
-    n_tot = full_out.faces
+    n_tot = full_out.faces // lf_size
     q, rem = divmod(n_tot, cores)
     if rem > 0:
       if q == 0:
-        cid, iv = out_face, _ic(0)
+        cid, iv = base_f, _ic(0)
         eval_c = lambda f: (f, 0)
       else:
         split = rem * (q + 1)
-        in_head = out_face < _ic(split)
-        cid = _uop_simplify(in_head.where(out_face // _ic(q + 1), _ic(rem) + (out_face - _ic(split)) // _ic(q)))
-        iv = _uop_simplify(in_head.where(out_face % _ic(q + 1), (out_face - _ic(split)) % _ic(q)))
+        in_head = base_f < _ic(split)
+        cid = _uop_simplify(in_head.where(base_f // _ic(q + 1), _ic(rem) + (base_f - _ic(split)) // _ic(q)))
+        iv = _uop_simplify(in_head.where(base_f % _ic(q + 1), (base_f - _ic(split)) % _ic(q)))
         eval_c = lambda f: (f // (q + 1), f % (q + 1)) if f < split else (rem + (f - split) // q, (f - split) % q)
       venv = with_grid(cid, {lid: iv})
       if verify(venv) or (
@@ -617,12 +617,12 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
             ("special", "x"): ci[0] // grid.rows,
             ("special", "y"): ci[0] % grid.rows,
             ("index", lid): ci[1],
-          }) == f
+          }) == f * lf_size
           for f in range(n_tot)
         )
       ):
         venv[("val", _val_key(off))] = target_off
-        return venv, _ic(0), UOp.const(True)
+        return venv, local_f, UOp.const(True)
 
   if all(b.op == "const" for _, b in rec.loops):
     dims: list[tuple[tuple, int]] = []
@@ -700,8 +700,7 @@ def _eval_ir(
     peer_cache[ck] = fn
     return fn
 
-  def slice_fn(x: MemRef, cur_venv: dict, cur_env: dict):
-    base_fn = cur_env[x.id]
+  def make_load_l1(cur_venv: dict, cur_env: dict):
     def _load_l1(ref: MemRef, idx_u: UOp) -> UOp:
       fn = slice_fn(ref, cur_venv, cur_env)
       epf = ref.rows * 16
@@ -710,7 +709,11 @@ def _eval_ir(
       r_i = _uop_simplify(rem // _ic(16)) if ref.rows > 1 else _ic(0)
       c_i = _uop_simplify(rem % _ic(16))
       return fn(f_i, r_i, c_i).cast(tg_dtypes.weakint)
-    off_u = _lift_val(x.offset, cur_venv, _load_l1)
+    return _load_l1
+
+  def slice_fn(x: MemRef, cur_venv: dict, cur_env: dict):
+    base_fn = cur_env[x.id]
+    off_u = _lift_val(x.offset, cur_venv, make_load_l1(cur_venv, cur_env))
     if x.row_pitch:
       strip = prod(x.shape[1:])
       return lambda f, r, c, _fn=base_fn, _o=off_u, _st=strip, _rp=x.row_pitch: _fn(
@@ -1073,13 +1076,16 @@ def _eval_ir(
               state_fns = [fn for _, fn in run_once(_ic(step_i), state_fns)]
             for out_ref, fn in zip(end_op.dst, state_fns):
               cur_env[out_ref.id] = fn
-          elif capture_write is None:
-            opaque.append(f"{rop.origin}: non-associative fold with dynamic/large bound {r.bound}")
+          else:
+            if capture_write is None:
+              opaque.append(f"{rop.origin}: non-associative fold with dynamic/large bound {r.bound}")
+            for out_ref in end_op.dst:
+              cur_env[out_ref.id] = lambda f, r, c: _fc(0.0)
         else:
           if capture_write is not None and ("index", r.opener) in cur_venv:
             run(body, cur_venv, cur_loops + ((r.opener, r.bound),), cur_guards, dict(cur_env))
           else:
-            sv = {**cur_venv, ("index", r.opener): _fresh_weak(_lift_val(r.bound, cur_venv))}
+            sv = {**cur_venv, ("index", r.opener): _fresh_weak(_lift_val(r.bound, cur_venv, make_load_l1(cur_venv, cur_env)))}
             run(body, sv, cur_loops + ((r.opener, r.bound),), cur_guards, dict(cur_env))
 
       elif tag == "IF":
@@ -1088,7 +1094,7 @@ def _eval_ir(
           branch = then_b if iop.id in stop_scope else else_b
           run(branch, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, iop.id in stop_scope),), dict(cur_env))
           break
-        pred_u = _lift_val(iop.arg.bound, cur_venv)
+        pred_u = _lift_val(iop.arg.bound, cur_venv, make_load_l1(cur_venv, cur_env))
         pcond = pred_u.ne(_ic(0)) if pred_u.dtype != tg_dtypes.bool else pred_u
         if end_op.dst:
           yt = run(then_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, True),), dict(cur_env))

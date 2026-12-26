@@ -472,7 +472,7 @@ def _fuse(ops, users):
     if group:
       prev = group[-1].dst[0]
       # Compute a shared face once, outside the loop that broadcasts it.
-      if not candidate or prev.faces != o.dst[0].faces or len(users[prev.id]) != 1 or not any(x is prev for x in o.src):
+      if not candidate or prev.faces != o.dst[0].faces or len(users.get(prev.id, ())) != 1 or not any(x is prev for x in o.src):
         yield from compile_group(group)
         group = []
     if candidate:

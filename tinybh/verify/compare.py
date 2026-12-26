@@ -368,11 +368,13 @@ def _compare_specs(
   if want_spec.shapes != got_spec.shapes:
     raise ValueError(f"{DIFFERENT}: expected output shapes {want_spec.shapes}, got {got_spec.shapes}")
   probed_notes = []
+  deep = probe and (len(want_spec.stages) > 12 or len(got_spec.stages) > 12)
   for i in range(len(want_spec.outputs)):
-    w = graph_rewrite(want_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
-    g = graph_rewrite(got_spec.inline_output(i, strip_casts=True), _pm_canonicalize_reduces + _pm_f32_consts)
-    if _structural_key(w) is _structural_key(g):
-      continue
+    if not deep:
+      w = graph_rewrite(want_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
+      g = graph_rewrite(got_spec.inline_output(i, strip_casts=True), _pm_canonicalize_reduces + _pm_f32_consts)
+      if _structural_key(w) is _structural_key(g):
+        continue
     if not probe:
       raise ValueError(
         f"{UNKNOWN} at output {i} {want_spec.shapes[i]}: indexed expressions do not match "
