@@ -23,14 +23,16 @@ class SamplingParams:
   seed: int | None = None
   stop: list[str] = field(default_factory=list)
   stop_token_ids: list[int] = field(default_factory=list)
+  logit_bias: dict[int, float] = field(default_factory=dict)
 
   @property
   def is_greedy(self) -> bool:
     return (
-      self.temperature <= 0.0
+      (self.temperature <= 0.0 or self.top_k == 1 or self.top_p <= 0.0)
       and self.repetition_penalty == 1.0
       and self.presence_penalty == 0.0
       and self.frequency_penalty == 0.0
+      and not self.logit_bias
     )
 
 

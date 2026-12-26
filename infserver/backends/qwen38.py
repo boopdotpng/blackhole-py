@@ -249,7 +249,9 @@ class Qwen38Backend(ModelBackend):
       if self.model.tp == 1:
         out[s] = int(self._out_i_np[0][0, s, 0])
       else:
-        if self._out_v_np[0][0, s, 0] >= self._out_v_np[1][0, s, 0]:
+        v0 = float(self._out_v_np[0][0, s, 0])
+        v1 = float(self._out_v_np[1][0, s, 0])
+        if np.isnan(v1) or (not np.isnan(v0) and v0 >= v1):
           out[s] = int(self._out_i_np[0][0, s, 0])
         else:
           out[s] = int(self._out_i_np[1][0, s, 0]) + half
@@ -269,7 +271,10 @@ class Qwen38Backend(ModelBackend):
         r1 = (per_rank[1][s].astype(np.uint32) << 16).view(np.float32)
         row_f32 = np.concatenate((r0, r1))[:VOCAB]
       logits_map[s] = row_f32
-      argmax_map[s] = int(np.argmax(row_f32))
+      am = int(np.argmax(row_f32))
+      if np.isnan(row_f32[am]):
+        am = int(np.argmax(np.where(np.isnan(row_f32), -np.inf, row_f32)))
+      argmax_map[s] = am
     return argmax_map, logits_map
 
   def clear_slot(self, slot: int) -> None:

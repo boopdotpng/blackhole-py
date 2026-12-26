@@ -74,6 +74,10 @@ class Scoreboard:
       if ((u & _MATH) and (self.busy & _SFPU)) or ((u & _SFPU) and (self.busy & _MATH)):
         self.stall(_STALL_THREAD, self.busy)
         self.busy = 0
+      elif w.op is O.SETRWC and (self.busy & _SFPU):
+        self.stall(_STALL_THREAD, _SFPU)
+        self.busy &= ~_SFPU
+        self.prev = None
       if w.op is _OP_SEMPOST:
         self.stall(_STALL_SYNC, self.busy)
       self.write(w)

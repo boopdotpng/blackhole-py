@@ -450,6 +450,8 @@ def _extract_recurrence(expr: UOp, sentinel: UOp, all_sentinels: tuple[UOp, ...]
   collect_add(expr)
   if sum(1 for t in terms if t is sentinel) == 1 and all(t is sentinel or not has_sent(t) for t in terms):
     others = [t for t in terms if t is not sentinel]
+    if not others:
+      return None
     delta = others[0]
     for t in others[1:]:
       delta = delta + t

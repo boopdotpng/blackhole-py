@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator
 import numpy as np
 from infserver.backend import ModelBackend, SamplingParams, StreamParser, TokenDelta
 from infserver.kvcache import TieredStateCache
-from infserver.sampler import sample_token
+from infserver.sampler import make_rng, sample_token, validate_sampling_params
 
 
 @dataclass
@@ -34,6 +34,7 @@ class _Request:
   last_checkpoint: int = 0
   pending_token: int | None = None
   generated_ids: list[int] = field(default_factory=list)
+  history_ids: list[int] = field(default_factory=list)
   decode_anchor: int = 0
   emitted_from_anchor: str = ""
   stop_hold: str = ""
@@ -127,6 +128,9 @@ class Engine:
       raise ValueError("Prompt must contain at least 1 token")
     if len(prompt_ids) >= self.backend.max_ctx:
       raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.backend.max_ctx}")
+    if params.max_tokens < 1:
+      raise ValueError(f"max_tokens must be >= 1, got {params.max_tokens}")
+    validate_sampling_params(params)
     max_new = max(1, min(params.max_tokens, self.backend.max_ctx - len(prompt_ids)))
     eff_params = SamplingParams(
       max_tokens=max_new,
@@ -140,17 +144,20 @@ class Engine:
       seed=params.seed,
       stop=[s for s in params.stop if s],
       stop_token_ids=list(params.stop_token_ids),
+      logit_bias=dict(params.logit_bias),
     )
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[TokenDelta | Exception | None] = asyncio.Queue()
+    prompt_copy = list(prompt_ids)
     req = _Request(
       req_id=req_id,
-      prompt_ids=list(prompt_ids),
+      prompt_ids=prompt_copy,
       params=eff_params,
       loop=loop,
       out_q=q,
       parser=parser if parser is not None else self.backend.make_stream_parser(enable_thinking=False),
-      rng=np.random.default_rng(eff_params.seed),
+      rng=make_rng(eff_params.seed),
+      history_ids=list(prompt_copy),
       stop_ids=set(self.backend.eos_token_ids) | set(eff_params.stop_token_ids),
       max_stop_len=max((len(s) for s in eff_params.stop), default=0),
     )
@@ -338,7 +345,7 @@ class Engine:
 
     need_logits = not req.params.is_greedy
     argmax_tok, logits = self.backend.head_step(slot, need_logits=need_logits)
-    tok = sample_token(logits, req.params, req.prompt_ids, req.rng) if (need_logits and logits is not None) else argmax_tok
+    tok = sample_token(logits, req.params, req.history_ids, req.rng) if (need_logits and logits is not None) else argmax_tok
     self._on_sampled_token(req, tok)
 
   def _step_decode(self, reqs: list[_Request]):
@@ -385,13 +392,13 @@ class Engine:
           self._maybe_save_slot(r.slot)
           r.last_checkpoint = r.pos
         if not r.params.is_greedy and logits_map is not None and r.slot in logits_map:
-          tok = sample_token(logits_map[r.slot], r.params, r.prompt_ids, r.rng)
+          tok = sample_token(logits_map[r.slot], r.params, r.history_ids, r.rng)
         else:
           tok = argmax_map[r.slot]
         self._on_sampled_token(r, tok)
       else:
         if not r.params.is_greedy and logits_map is not None and r.slot in logits_map:
-          tok = sample_token(logits_map[r.slot], r.params, r.generated_ids, r.rng)
+          tok = sample_token(logits_map[r.slot], r.params, r.history_ids, r.rng)
         else:
           tok = argmax_map[r.slot]
         self._on_sampled_token(r, tok)
@@ -420,6 +427,7 @@ class Engine:
       return
 
     req.generated_ids.append(tok)
+    req.history_ids.append(tok)
     req.pending_token = tok
     req.phase = "decode"
 

@@ -183,7 +183,9 @@ def _allocate(p, ops, groups):
         idx = loops[owner].index
     else:
       idx = loops[owner].index if owner is not None else None
-      size = x.nbytes * (x.stages if idx is not None else 1)
+      # Blackhole PACR(FLOAT32->BF16/F16) writes 64-byte L1 beats; pad each stage to 64B so odd rows never spill into adjacent slots.
+      stage_bytes = round_up(x.nbytes, 64) if x.nbytes % 64 else x.nbytes
+      size = stage_bytes * (x.stages if idx is not None else 1)
       # Bump-allocate disjoint L1 first to eliminate alias SYNCs; recycle dead L1 only when bump hits L1_END.
       at = l1_high if l1_high + size <= L1_END else DATA_BASE
     for lo, hi in busy:

@@ -166,7 +166,10 @@ class InklingBackend(ModelBackend):
     if need_logits:
       self._copier.d2h(self.model.s.logits.mem, memoryview(self._logits_np))
       logits = self._logits_np.ravel()[:self.unpadded_vocab].copy()
-      return int(np.argmax(logits)), logits
+      am = int(np.argmax(logits))
+      if np.isnan(logits[am]):
+        am = int(np.argmax(np.where(np.isnan(logits), -np.inf, logits)))
+      return am, logits
     self._copier.d2h(self.model.s.out.mem, memoryview(self._out_np))
     return int(self._out_np.ravel()[0]), None
 

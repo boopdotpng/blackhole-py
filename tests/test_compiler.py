@@ -751,3 +751,26 @@ class TestSilicon(unittest.TestCase):
       xf = np.full((1, 16), idx_f, dtype=np.float32)
       got2 = k_lookup(Buffer.from_numpy(xf, f32, shape=Row[f32]), Buffer.from_numpy(tab, f32, shape=Row[f32, 8])).numpy(raw=True)
       np.testing.assert_array_equal(got2.reshape(1, 16), tab[min(max(int(idx_f), 0), 7)])
+
+  def test_pacr_odd_bf16_row_no_l1_spill(self):
+    import numpy as np
+
+    from tinybh import Row
+
+    # Regression test: Blackhole PACR(f32->bf16) writes 64-byte L1 beats; odd Row[bf16] must not clobber adjacent L1 slots.
+    for nf in (1, 3):
+      @kernel(cores=1)
+      def k_spill(a: Row[f32, nf], sentinel: Tile[bf16, 2]):
+        out_a = dram.alloc((nf,), bf16, face=1)
+        out_s = dram.alloc((2,), bf16)
+        a_l1 = pack(unpack.dst(noc.read(a)), dtype=bf16)
+        s_l1 = noc.read(sentinel)
+        out_a[:] = a_l1
+        out_s[:] = s_l1
+        return out_a, out_s
+
+      ba = Buffer.from_numpy(np.ones((nf, 1, 16), np.float32) * 3.0, f32, shape=Row[f32, nf])
+      bs = Buffer.from_numpy(np.ones((2, 16, 16), np.float32) * 7.0, bf16, shape=Tile[bf16, 2])
+      _, os = k_spill(ba, bs)
+      got = (os.numpy(raw=True).astype(np.uint32) << 16).view(np.float32)
+      np.testing.assert_array_equal(got, np.full((2, 16, 16), 7.0, np.float32))

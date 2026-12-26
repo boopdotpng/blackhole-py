@@ -5,10 +5,11 @@ SSE streaming connections, chunked requests, CORS, client-disconnect cancellatio
 (`reasoning_content`), and tool calls.
 """
 from __future__ import annotations
-import asyncio, json, time, uuid
+import asyncio, json, math, time, uuid
 from typing import Any
 from infserver.backend import SamplingParams
 from infserver.engine import Engine
+from infserver.sampler import validate_sampling_params
 
 _STATUS_TEXT = {
   200: "OK",
@@ -28,27 +29,88 @@ _CORS_HEADERS = (
 )
 
 
+def _parse_int(name: str, val: Any) -> int:
+  if isinstance(val, bool) or not isinstance(val, int):
+    raise ValueError(f"`{name}` must be an integer")
+  return int(val)
+
+
+def _parse_float(name: str, val: Any) -> float:
+  if isinstance(val, bool) or not isinstance(val, (int, float)):
+    raise ValueError(f"`{name}` must be a number")
+  f = float(val)
+  if not math.isfinite(f):
+    raise ValueError(f"`{name}` must be finite")
+  return f
+
+
 def _parse_sampling(body: dict[str, Any]) -> SamplingParams:
   raw_stop = body.get("stop")
-  if isinstance(raw_stop, str): stop = [raw_stop]
-  elif isinstance(raw_stop, list): stop = [str(s) for s in raw_stop if s]
-  else: stop = []
-  max_toks = body.get("max_completion_tokens")
-  if max_toks is None: max_toks = body.get("max_tokens", 2048)
-  stop_ids = body.get("stop_token_ids") or []
-  return SamplingParams(
-    max_tokens=max(1, int(max_toks)),
-    temperature=float(body.get("temperature", 0.0) or 0.0),
-    top_p=float(body.get("top_p", 1.0) if body.get("top_p") is not None else 1.0),
-    top_k=int(body.get("top_k", 0) or 0),
-    min_p=float(body.get("min_p", 0.0) or 0.0),
-    repetition_penalty=float(body.get("repetition_penalty", 1.0) or 1.0),
-    presence_penalty=float(body.get("presence_penalty", 0.0) or 0.0),
-    frequency_penalty=float(body.get("frequency_penalty", 0.0) or 0.0),
-    seed=int(body["seed"]) if body.get("seed") is not None else None,
+  if raw_stop is None:
+    stop: list[str] = []
+  elif isinstance(raw_stop, str):
+    stop = [raw_stop] if raw_stop else []
+  elif isinstance(raw_stop, list):
+    if not all(isinstance(s, str) for s in raw_stop):
+      raise ValueError("`stop` list elements must be strings")
+    stop = [s for s in raw_stop if s]
+  else:
+    raise ValueError("`stop` must be a string or list of strings")
+
+  raw_max = body.get("max_completion_tokens")
+  if raw_max is None:
+    raw_max = body.get("max_tokens")
+  max_toks = 2048 if raw_max is None else _parse_int("max_tokens", raw_max)
+  if max_toks < 1:
+    raise ValueError("`max_tokens` must be >= 1")
+
+  raw_stop_ids = body.get("stop_token_ids")
+  if raw_stop_ids is None:
+    stop_ids: list[int] = []
+  elif isinstance(raw_stop_ids, list):
+    stop_ids = [_parse_int("stop_token_ids[]", i) for i in raw_stop_ids]
+  else:
+    raise ValueError("`stop_token_ids` must be a list of integers")
+
+  raw_bias = body.get("logit_bias")
+  logit_bias: dict[int, float] = {}
+  if raw_bias is not None:
+    if not isinstance(raw_bias, dict):
+      raise ValueError("`logit_bias` must be a JSON object mapping token IDs to biases")
+    for k, v in raw_bias.items():
+      if isinstance(k, bool):
+        raise ValueError("`logit_bias` keys must be integer token IDs")
+      try:
+        tid = int(k)
+      except (TypeError, ValueError) as exc:
+        raise ValueError(f"`logit_bias` key {k!r} is not a valid integer token ID") from exc
+      logit_bias[tid] = _parse_float(f"logit_bias[{k}]", v)
+
+  temperature = 0.0 if body.get("temperature") is None else _parse_float("temperature", body["temperature"])
+  top_p = 1.0 if body.get("top_p") is None else _parse_float("top_p", body["top_p"])
+  top_k = 0 if body.get("top_k") is None else _parse_int("top_k", body["top_k"])
+  min_p = 0.0 if body.get("min_p") is None else _parse_float("min_p", body["min_p"])
+  rep_pen = 1.0 if body.get("repetition_penalty") is None else _parse_float("repetition_penalty", body["repetition_penalty"])
+  pres_pen = 0.0 if body.get("presence_penalty") is None else _parse_float("presence_penalty", body["presence_penalty"])
+  freq_pen = 0.0 if body.get("frequency_penalty") is None else _parse_float("frequency_penalty", body["frequency_penalty"])
+  seed = None if body.get("seed") is None else _parse_int("seed", body["seed"])
+
+  params = SamplingParams(
+    max_tokens=max_toks,
+    temperature=temperature,
+    top_p=top_p,
+    top_k=top_k,
+    min_p=min_p,
+    repetition_penalty=rep_pen,
+    presence_penalty=pres_pen,
+    frequency_penalty=freq_pen,
+    seed=seed,
     stop=stop,
-    stop_token_ids=[int(i) for i in stop_ids],
+    stop_token_ids=stop_ids,
+    logit_bias=logit_bias,
   )
+  validate_sampling_params(params)
+  return params
 
 
 def _usage_obj(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> dict[str, Any]:
@@ -233,6 +295,8 @@ class OpenAIServer:
   # ---- /v1/chat/completions ----
 
   async def _handle_chat(self, writer: asyncio.StreamWriter, body: dict[str, Any]):
+    if not isinstance(body, dict):
+      raise ValueError("Request body must be a JSON object")
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
       raise ValueError("`messages` must be a non-empty list")
@@ -318,6 +382,8 @@ class OpenAIServer:
   # ---- /v1/completions ----
 
   async def _handle_completions(self, writer: asyncio.StreamWriter, body: dict[str, Any]):
+    if not isinstance(body, dict):
+      raise ValueError("Request body must be a JSON object")
     raw_prompt = body.get("prompt", "")
     if isinstance(raw_prompt, list) and raw_prompt and isinstance(raw_prompt[0], int):
       prompt_ids = [int(t) for t in raw_prompt]
