@@ -787,6 +787,7 @@ class Kernel:
     update_wrapper(self, fn)
     self.fn, self.cores = fn, cores
     self.sig = inspect.signature(fn, eval_str=True)
+    self._cache: dict[tuple, KernelProgram] = {}
 
   def lower(self, *args, grid=P150, to="emit", **kw):
     t0 = time.perf_counter() if VIZ else 0.0
@@ -850,6 +851,18 @@ class Kernel:
       slot = len(t.params)
       t.params.append((name, lo, hi))
       bound.arguments[name] = param(slot, name, lo, hi)
+    cache_key = None
+    try:
+      scalar_names = {name for name, _, _ in scalar_params}
+      static_args = tuple(
+        (k, v) for k, v in bound.arguments.items() if not isinstance(v, MemRef) and k not in scalar_names
+      )
+      in_sig = tuple((x.space, x.shape, x.dtype, x.rows, x.valid) for x in t.inputs)
+      cache_key = (grid, cores, to, bool(VIZ), in_sig, tuple(t.params), static_args)
+      if (hit := self._cache.get(cache_key)) is not None:
+        return hit
+    except TypeError:
+      cache_key = None
     token = _current.set(t)
     try:
       result = _tuple(self.fn(*bound.args, **bound.kwargs))
@@ -873,7 +886,10 @@ class Kernel:
       self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params), updates=updates
     )
     _coverage(program)
-    return program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
+    lowered = program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
+    if cache_key is not None:
+      self._cache[cache_key] = lowered
+    return lowered
 
   def compile(self, *args, **kwargs):
     return self.lower(*args, **kwargs).binary
@@ -907,7 +923,7 @@ class Kernel:
     upd = dict(p.updates)
     out = tuple(
       ins[upd[i]] if i in upd else (
-        Buffer.l1(_buffer(x), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else Buffer.empty(_buffer(x), device=card)
+        Buffer.l1(_buffer(x), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else graph.empty(_buffer(x), device=card)
       )
       for i, x in enumerate(p.outputs)
     )

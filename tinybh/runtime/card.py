@@ -37,31 +37,38 @@ def until(what:str, fn, timeout:float=30.0):
 
 @dataclass
 class Mem:
-  """One allocation (or view) in DRAM, persistent worker L1, or IOMMU-pinned host memory."""
+  """One allocation (or view) in DRAM, persistent worker L1, IOMMU-pinned host memory, or a pending graph temp."""
   card: Card
   addr: int
   nbytes: int
-  space: str                 # "dram" | "l1" | "host"
+  space: str                 # "dram" | "l1" | "host" | "pending"
   host: MMIOInterface | None = None
   _heap: Allocator | None = None
   _freed: bool = False
   _parent: Mem | None = None
+  _graph: Any = None
+  _views: list[Mem] | None = None
 
   @property
   def root(self) -> Mem: return self if self._parent is None else self._parent
 
-  def check(self):
+  def check(self, graph:Any=None):
     if self.root._freed: raise ValueError("use of freed device memory")
+    if self.space == "pending" and (graph is None or self.root._graph is not graph):
+      raise ValueError("temporary belongs to an uncompiled or different CommandGraph")
 
   def __del__(self):
-    if self._parent is None and not getattr(self.card, "_closed", True): self.free()
+    if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
 
   def view(self, offset:int, nbytes:int) -> Mem:
     if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes: raise ValueError(f"slice [{offset}:{offset+nbytes}] out of {self.nbytes}")
-    return Mem(self.card, self.addr + offset, nbytes, self.space,
-               self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
+    v = Mem(self.card, self.addr + offset, nbytes, self.space,
+            self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
+    if self.space == "pending" and self.root._views is not None: self.root._views.append(v)
+    return v
 
   def free(self):
+    if self.space == "pending": raise ValueError("cannot free an uncompiled graph temporary")
     if self._freed or (self._heap is None and id(self) not in self.card.l1_allocs): return
     self._freed = True
     self.card._free_mem(self)

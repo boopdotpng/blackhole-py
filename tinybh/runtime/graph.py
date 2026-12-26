@@ -28,8 +28,8 @@ class _Op:
   timed: bool
   name: str
   payload: Any
-  reads: tuple[tuple[str, int, int], ...] = ()
-  writes: tuple[tuple[str, int, int], ...] = ()
+  reads: tuple[Mem, ...] = ()
+  writes: tuple[Mem, ...] = ()
 
 def _span(m:Mem) -> tuple[str, int, int]: return (m.space, m.addr, m.addr + m.nbytes)
 
@@ -185,8 +185,8 @@ class _Stream:
 
 class CompiledGraph:
   """Replayable pinned command buffers across one or more Blackhole cards."""
-  def __init__(self, ops:list[_Op], refs=()):
-    self.ops, self.refs = ops, tuple(refs)
+  def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None):
+    self.ops, self.refs, self.arena_bytes = ops, tuple(refs), dict(arena_bytes or {})
     self.cards = list(dict.fromkeys(op.card for op in ops))
     exchanges = collections.defaultdict(list)
     for op in ops:
@@ -205,7 +205,12 @@ class CompiledGraph:
     self.slots = {c: c.alloc_host(32 + 16 * timed_cnt[c]) for c in self.cards}
     self.stamps, self.viz_stamps, slot_pos = [], [], dict.fromkeys(self.cards, 32)
     deps = _Deps(keys)
-    waits = [{keys[t]: t for t in sorted(deps.access(op.card, [(*s, False) for s in op.reads] + [(*s, True) for s in op.writes], i))
+    def _accesses(op:_Op):
+      r = [(*_span(m), False) for m in op.reads]
+      w = [(*_span(m), True) for m in op.writes]
+      if op.kind == "exec" and op.payload[0].l1_end > DATA_BASE: w.append(("l1", DATA_BASE, op.payload[0].l1_end, True))
+      return r + w
+    waits = [{keys[t]: t for t in sorted(deps.access(op.card, _accesses(op), i))
               if keys[t] != keys[i]} for i, op in enumerate(ops)]
     ends = {k: i for i, k in enumerate(keys)}
     signals = {t for w in waits for t in w.values()} | {ends[c, "copy"] for c in self.cards if (c, "compute") in ends and (c, "copy") in ends}
@@ -282,6 +287,13 @@ class CompiledGraph:
     for c in self.cards: c.sync()
     return [(n, (int((mv := self.slots[c].host.view(fmt="Q").mv)[q + 1]) - int(mv[q])) / WALL_CLOCK_HZ) for n, c, q in self.stamps]
 
+def _buffers(v):
+  from tinybh.runtime.buffer import Buffer
+  if isinstance(v, Buffer): yield v
+  elif isinstance(v, Mem): yield v
+  elif isinstance(v, (tuple, list, dict)):
+    for x in (v.values() if isinstance(v, dict) else v): yield from _buffers(x)
+
 def _swap(v, m:dict[int, Any]):
   if id(v) in m: return m[id(v)]
   if isinstance(v, tuple): return tuple(_swap(x, m) for x in v)
@@ -328,7 +340,7 @@ def jit(f=None, *, dynamic:Sequence[str|int]=()):
       token = _capture.set(graph)
       try: out = f(*bound.args, **bound.kwargs)
       finally: _capture.reset(token)
-      cache[key] = (graph, graph.compile(_inputs=(mem_slots, root_slots)), out, ret_map)
+      cache[key] = (graph, graph.compile(outputs=out, _inputs=(mem_slots, root_slots)), out, ret_map)
     graph, compiled, out, orig_ret = cache[key]
     call.graph, call.compiled, call.result = graph, compiled, out
     compiled.run(patches or None, wait=True)
@@ -338,27 +350,42 @@ def jit(f=None, *, dynamic:Sequence[str|int]=()):
   return call
 
 class CommandGraph:
-  """Direct builder for Blackhole compute & multi-device copy graphs."""
+  """Direct builder for Blackhole compute & multi-device copy graphs with liveness-based DRAM temp reuse."""
   def __init__(self, cluster:Cluster|None=None):
     self.cluster = cluster
     self.ops: list[_Op] = []
     self._refs: dict[int, Mem] = {}
+    self._temps: dict[int, Mem] = {}
+
+  def alloc_dram(self, card:Card, nbytes:int) -> Mem:
+    """Create a pending graph-local DRAM allocation planned by liveness at compile() time."""
+    m = Mem(card, 0, nbytes, "pending", _graph=self, _views=[])
+    self._temps[id(m)] = m
+    return m
+
+  def empty(self, shape, dtype=None, device=0, *, layout=None, face=None):
+    """Allocate a graph-local temporary DRAM Buffer reused automatically after its last consumer."""
+    from tinybh.dtype import AddrSpace
+    from tinybh.runtime.buffer import _resolve_spec
+    from tinybh.runtime.cluster import get_card
+    s = _resolve_spec(shape, dtype, layout, face, AddrSpace.GLOBAL)
+    card = get_card(device) if isinstance(device, (int, str)) else device
+    return s.replace(mem=self.alloc_dram(card, s.nbytes))
 
   def exec(self, card:Card, prog:Program, args:bytes|Sequence[Mem|int|Param]=b"", *,
            reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str=""):
     for m in (*reads, *writes, *args):
-      if isinstance(m, Mem): m.check(); self._refs[id(m.root)] = m.root
+      if isinstance(m, Mem): m.check(self); self._refs[id(m.root)] = m.root
     if not reads and not writes and not isinstance(args, (bytes, bytearray)):
-      r_spans = w_spans = tuple(_span(m) for m in args if isinstance(m, Mem))
-    else: r_spans, w_spans = tuple(_span(m) for m in reads), tuple(_span(m) for m in writes)
-    if prog.l1_end > DATA_BASE: w_spans += (("l1", DATA_BASE, prog.l1_end),)
-    self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args), r_spans, w_spans))
+      r_mems = w_mems = tuple(m for m in args if isinstance(m, Mem))
+    else: r_mems, w_mems = tuple(reads), tuple(writes)
+    self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args), r_mems, w_mems))
 
   def copy(self, dst:Mem|memoryview|bytearray, src:Mem|memoryview|bytearray, *,
            nbytes:int|None=None, via:str|None=None, max_links:int|None=None, timed:bool=False, name:str=""):
     for m in (dst, src):
       if isinstance(m, Mem):
-        m.check()
+        m.check(self)
         if m.space == "l1": raise ValueError("use shard_l1 for worker L1 uploads")
         self._refs[id(m.root)] = m.root
     if not isinstance(dst, Mem) and not isinstance(src, Mem): raise TypeError("copy requires a device allocation")
@@ -373,20 +400,20 @@ class CommandGraph:
         else: mv[:nb] = mem.host[:nb]
         return
       self.ops.append(_Op("copy_host", mem.card, "copy", timed, name or f"copy_{'h2d' if cin else 'd2h'}",
-                          (cin, mem, mv, nb), () if cin else (_span(mem),), (_span(mem),) if cin else ()))
+                          (cin, mem, mv, nb), () if cin else (mem,), (mem,) if cin else ()))
       return
     if dst.card is src.card:
-      self.ops.append(_Op("copy_local", dst.card, "copy", timed, name or "copy_local", (dst, src, nb), (_span(src),), (_span(dst),)))
+      self.ops.append(_Op("copy_local", dst.card, "copy", timed, name or "copy_local", (dst, src, nb), (src,), (dst,)))
       return
     mode, info = (self.cluster or pcie_pair(src.card, dst.card)).transport(src.card, dst.card, via=via)
     if mode == "eth":
       links: list[EthLink] = info[:max_links] if max_links else info  # type: ignore[index]
-      self.ops.append(_Op("link", src.card, "copy", timed, name or f"eth_send({len(links)}x)", (True, src, nb, [l.src_coord for l in links]), (_span(src),), ()))
-      self.ops.append(_Op("link", dst.card, "copy", timed, name or f"eth_recv({len(links)}x)", (False, dst, nb, [l.dst_coord for l in links]), (), (_span(dst),)))
+      self.ops.append(_Op("link", src.card, "copy", timed, name or f"eth_send({len(links)}x)", (True, src, nb, [l.src_coord for l in links]), (src,), ()))
+      self.ops.append(_Op("link", dst.card, "copy", timed, name or f"eth_recv({len(links)}x)", (False, dst, nb, [l.dst_coord for l in links]), (), (dst,)))
       return
     ring: SharedRing = info  # type: ignore[assignment]
-    self.ops.append(_Op("ring", src.card, "copy", timed, name or "pcie_ring_send", (True, src, nb, ring), (_span(src),), ()))
-    self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv", (False, dst, nb, ring), (), (_span(dst),)))
+    self.ops.append(_Op("ring", src.card, "copy", timed, name or "pcie_ring_send", (True, src, nb, ring), (src,), ()))
+    self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv", (False, dst, nb, ring), (), (dst,)))
 
   def shard_l1(self, src, cards, select, *, dtype=None, layout=None, face=None, tilize=False):
     """Scatter host array / safetensors slice / DRAM Buffer into persistent worker L1 across cards."""
@@ -399,7 +426,7 @@ class CommandGraph:
       if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
         raise ValueError("expected a dense DRAM buffer with matching dtype and layout")
       if cards != (src.card,): raise ValueError("use a local DRAM source per card")
-      src.mem.check()
+      src.mem.check(self)
       shape, dtype, layout = src.shape, src.dtype, src.layout
     else: shape = tuple(src.get_shape()) if hasattr(src, "get_shape") else src.shape
     if dtype in dtypes.bfps: raise ValueError("shard packed BFP as explicit storage bytes")
@@ -408,7 +435,7 @@ class CommandGraph:
       plan = ShardPlan.build(card.grid, rank, select)
       if not plan.groups: out.append(None); continue
       local = plan.local_shape(shape)
-      groups, r_spans = [], []
+      groups, r_mems = [], []
       if isinstance(src, Buffer):
         if src.valid and len(local) < 2: raise ValueError("cannot split a padded matrix")
         dst = Buffer.l1(src.replace(shape=local, mem=None), device=card, cores=plan.mask)
@@ -416,22 +443,88 @@ class CommandGraph:
           off = 0
           for n, idx in zip(src.shape, key): off = off * n + idx
           buf = src.mem.view(off * dst.nbytes, dst.nbytes)
-          self._refs[id(buf.root)] = buf.root; r_spans.append(_span(buf)); groups.append((buf, ids))
+          self._refs[id(buf.root)] = buf.root; r_mems.append(buf); groups.append((buf, ids))
       else:
         bufs = []
         for key, ids in plan.groups:
           a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize)
           if spec.logical_shape != local: raise ValueError("unexpected shard shape")
           buf = card.alloc_host(a.nbytes); buf.host[:] = memoryview(a).cast("B")
-          self._refs[id(buf.root)] = buf.root; r_spans.append(_span(buf)); bufs.append((buf, ids))
+          self._refs[id(buf.root)] = buf.root; r_mems.append(buf); bufs.append((buf, ids))
         dst = Buffer.l1(spec, device=card, cores=plan.mask)
         groups = bufs
       self._refs[id(dst.mem.root)] = dst.mem.root
-      self.ops.append(_Op("shard", card, "copy", False, "shard_l1", (dst.mem, groups), tuple(r_spans), (_span(dst.mem),)))
+      self.ops.append(_Op("shard", card, "copy", False, "shard_l1", (dst.mem, groups), tuple(r_mems), (dst.mem,)))
       out.append(dst)
     return tuple(out)
 
-  def compile(self, *, _inputs=None) -> CompiledGraph:
+  def _plan_temps(self, outputs=None) -> tuple[list[Mem], dict[Card, int]]:
+    """Pack graph-local pending DRAM temporaries into per-card arenas using inclusive op liveness."""
+    if not self._temps: return [], {}
+    first: dict[int, int] = {}
+    last: dict[int, int] = {}
+    consumed: set[int] = set()
+    for i, op in enumerate(self.ops):
+      w_roots = {id(m.root) for m in op.writes}
+      for m in (*op.reads, *op.writes):
+        rid = id(m.root)
+        if rid in self._temps:
+          if rid not in first: first[rid] = i
+          last[rid] = i
+      for m in op.reads:
+        rid = id(m.root)
+        if rid in self._temps and rid not in w_roots: consumed.add(rid)
+    if outputs is not None:
+      pinned = {id(x.mem.root if hasattr(x, "mem") else x.root) for x in _buffers(outputs) if (x.mem if hasattr(x, "mem") else x) is not None}
+    else:
+      pinned = {rid for rid in self._temps if rid not in consumed}
+
+    def _bind(r:Mem, base:int, *, parent:Mem|None=None, heap=None):
+      r.addr, r.space, r._parent, r._heap, r._graph = base, "dram", parent, heap, None
+      for v in r._views or ():
+        v.addr += base; v.space = "dram"; v._parent = parent or r
+      r._views = None
+
+    by_card: dict[Card, list[tuple[int, int, int, Mem]]] = collections.defaultdict(list)
+    for rid, r in self._temps.items():
+      if rid in pinned:
+        backing = r.card.alloc_dram(r.nbytes)
+        heap = backing._heap; backing._heap = None
+        _bind(r, backing.addr, heap=heap)
+      elif rid in first:
+        align = getattr(getattr(r.card, "dram_heap", None), "block_size", 4096)
+        sz = round_up(max(1, r.nbytes), align)
+        by_card[r.card].append((first[rid], last[rid], sz, r))
+      else:
+        # Unreferenced dead temp when outputs was explicitly provided; give it a minimal harmless marker.
+        r._graph = None; r._views = None
+
+    arenas: list[Mem] = []
+    arena_bytes: dict[Card, int] = {}
+    for card, items in by_card.items():
+      # Descending-size first-fit strip packing minimizes peak DRAM across mixed tensor shapes.
+      items.sort(key=lambda x: (-x[2], x[0]))
+      placed: list[tuple[int, int, int, int]] = []  # (first, last, off, end)
+      offsets: list[tuple[Mem, int]] = []
+      peak = 0
+      for f, l, sz, r in items:
+        busy = sorted((po, pe) for pf, pl, po, pe in placed if pf <= l and f <= pl)
+        off = 0
+        for bo, be in busy:
+          if off + sz <= bo: break
+          if be > off: off = be
+        placed.append((f, l, off, off + sz))
+        offsets.append((r, off))
+        if off + sz > peak: peak = off + sz
+      arena = card.alloc_dram(peak)
+      arenas.append(arena)
+      arena_bytes[card] = peak
+      for r, off in offsets: _bind(r, arena.addr + off, parent=arena)
+    self._temps.clear()
+    return arenas, arena_bytes
+
+  def compile(self, *, outputs=None, _inputs=None) -> CompiledGraph:
+    arenas, arena_bytes = self._plan_temps(outputs)
     mem_slots, root_slots = _inputs or ({}, {})
     def patchable(m:Mem):
       return Param(hit[0], "Q", m.addr - hit[1]) if (hit := mem_slots.get(id(m)) or root_slots.get(id(m.root))) else m
@@ -445,4 +538,8 @@ class CommandGraph:
         dst, groups = op.payload
         out_ops.append(replace(op, payload=(dst, [(to_addr(b), ids) for b, ids in groups])))
       else: out_ops.append(replace(op, payload=tuple(to_addr(x) for x in op.payload)))
-    return CompiledGraph(out_ops, [m for k, m in self._refs.items() if k not in root_slots])
+    refs: dict[int, Mem] = {id(a): a for a in arenas}
+    for m in self._refs.values():
+      r = m.root
+      if id(r) not in root_slots and r.space != "pending": refs[id(r)] = r
+    return CompiledGraph(out_ops, refs.values(), arena_bytes=arena_bytes)

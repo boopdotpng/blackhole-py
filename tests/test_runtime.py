@@ -272,5 +272,78 @@ class TestRuntimeAndTools(unittest.TestCase):
     self.assertEqual(struct.unpack_from("<Qi", stream.mv, 96), (0x100000, 7))
     with self.assertRaises(ValueError): step(t2, 9)
 
+  def test_liveness_dram_reuse(self):
+    class FakeHost:
+      def __init__(self, n): self.buf = bytearray(n); self.mv = memoryview(self.buf)
+      def __setitem__(self, k, v): self.buf[k] = v
+      def view(self, off=0, sz=None, fmt="B"):
+        v = FakeHost(0); v.mv = self.mv[off:None if sz is None else off + sz].cast(fmt); return v
+    class FakeQ:
+      def submit(self, addr, nbytes): pass
+    class FakeCard:
+      name, grid, workers, l1_limits, l1_allocs = "TT", P150, P150.worker_coords(), (L1_END,) * 138, {}
+      exchange_peer, _closed = None, False
+      def __init__(self):
+        self.tl = [0, 0]
+        self.timeline = Mem(self, 0x9000, 16, "host", FakeHost(16))
+        self.compute, self.copy_q = FakeQ(), FakeQ()
+        self.dram_heap = Allocator(1 << 24, base=0x1000000, block_size=4096)
+        self._next = 0x10000
+        self.dram_allocs: list[int] = []
+      def alloc_host(self, n):
+        addr = self._next; self._next += (n + 63) & ~63
+        return Mem(self, addr, n, "host", FakeHost(n))
+      def alloc_dram(self, n):
+        self.dram_allocs.append(n)
+        return Mem(self, self.dram_heap.alloc(n), n, "dram", None, self.dram_heap)
+      def _free_mem(self, m):
+        if m._heap is not None: m._heap.free(m.addr)
+      def check_l1(self, ends, name=""): pass
+      def wait_signal(self, mv, val, idx=0): pass
+      def sync(self): self.tl[0] = self.tl[1]
+
+    card, prog = FakeCard(), Program(bytes(64), "dummy")
+    g = CommandGraph()
+    x_in = Buffer((16,), dtypes.f32, mem=card.alloc_dram(16 * 1024))
+    # Chain: x_in -> a (16 KiB) -> b (32 KiB) -> c (16 KiB, can reuse a!) -> d (16 KiB, leaf output)
+    # Also e (16 KiB) lives alongside b and dies at op 2, then f (16 KiB) uses a view of c.
+    a = g.empty((16,), dtypes.f32, device=card)
+    b = g.empty((32,), dtypes.f32, device=card)
+    c = g.empty((16,), dtypes.f32, device=card)
+    c_hi = c.mem.view(8192, 8192)
+    d = g.empty((16,), dtypes.f32, device=card)
+    self.assertEqual(a.mem.space, "pending")
+    with self.assertRaises(ValueError): a.mem.check()
+    with self.assertRaises(ValueError): CommandGraph().exec(card, prog, [a.mem])
+
+    g.exec(card, prog, [x_in.mem, a.mem], reads=[x_in.mem], writes=[a.mem])
+    g.exec(card, prog, [a.mem, b.mem], reads=[a.mem], writes=[b.mem])
+    g.exec(card, prog, [b.mem, c.mem], reads=[b.mem], writes=[c.mem])
+    g.exec(card, prog, [c_hi, d.mem], reads=[c_hi], writes=[d.mem])
+    cg = g.compile()  # outputs=None: d is unread leaf -> auto-pinned; a, b, c recycled in one arena!
+
+    self.assertEqual(a.mem.space, "dram")
+    self.assertEqual(b.mem.space, "dram")
+    self.assertEqual(c.mem.space, "dram")
+    self.assertEqual(d.mem.space, "dram")
+    self.assertEqual(c_hi.space, "dram")
+    self.assertEqual(c_hi.addr, c.mem.addr + 8192)
+    # Peak simultaneous live recycled temps is max(a+b=48KiB, b+c=48KiB) = 48 KiB (not 64 KiB!)
+    self.assertEqual(cg.arena_bytes[card], 48 * 1024)
+    # a and c have disjoint lifetimes ([0,1] vs [2,3]), so they share the exact same address!
+    self.assertEqual(a.mem.addr, c.mem.addr)
+    # Overlapping pairs must never alias
+    self.assertTrue(a.mem.addr + a.nbytes <= b.mem.addr or b.mem.addr + b.nbytes <= a.mem.addr)
+    self.assertTrue(b.mem.addr + b.nbytes <= c.mem.addr or c.mem.addr + c.nbytes <= b.mem.addr)
+    # d is pinned outside the shared arena
+    self.assertIsNot(d.mem.root, a.mem.root)
+    self.assertIs(a.mem.root, b.mem.root)
+    self.assertIs(b.mem.root, c.mem.root)
+    # Freeing an arena-backed temp is a safe no-op; freeing pinned d works cleanly
+    a.free()
+    self.assertFalse(a.mem.root._freed)
+    d.free()
+    self.assertTrue(d.mem._freed)
+
 if __name__ == "__main__":
   unittest.main()

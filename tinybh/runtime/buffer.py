@@ -136,7 +136,7 @@ class Buffer:
     if mem is not None:
       if any(type(n) is not int for n in shp) or isinstance(dtype, DTypeUnion):
         raise ValueError("live Buffer requires concrete shape and dtype")
-      if mem.nbytes < self.nbytes or mem.space != ("l1" if space is AddrSpace.LOCAL else "dram"):
+      if mem.nbytes < self.nbytes or (mem.space != "l1" if space is AddrSpace.LOCAL else mem.space not in ("dram", "pending")):
         raise ValueError("buffer exceeds its backing allocation or uses the wrong address space")
       if mem.space == "l1" and (region := mem.card.l1_allocs.get(id(mem.root))):
         mask = ((1 << len(mem.card.workers)) - 1) if cores is None else cores
@@ -206,7 +206,9 @@ class Buffer:
   @classmethod
   def empty(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None, face=None) -> Buffer:
     s = _resolve_spec(shape, dtype, layout, face, AddrSpace.GLOBAL)
-    return s.replace(mem=get_card(device).alloc_dram(s.nbytes))
+    card = get_card(device)
+    if (graph := _capture.get()) is not None: return s.replace(mem=graph.alloc_dram(card, s.nbytes))
+    return s.replace(mem=card.alloc_dram(s.nbytes))
 
   @classmethod
   def l1(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None, face=None, cores=None) -> Buffer:

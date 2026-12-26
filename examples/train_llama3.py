@@ -1570,6 +1570,7 @@ def _run_step(owner, batches, reuse: bool):
     patches[f"tok_{i}"] = x.mem
     patches[f"tgt_{i}"] = y.mem
   if not reuse or getattr(owner, "_step_sig", None) != sig:
+    owner._compiled = None
     if hasattr(owner, "_temps"):
       for b in owner._temps:
         b.free()
@@ -1583,7 +1584,7 @@ def _run_step(owner, batches, reuse: bool):
       mem_slots[id(y.mem)] = root_slots[id(y.mem.root)] = (f"tgt_{i}", y.mem.addr)
     owner._losses = [trainer.step(x, y) for trainer, x, y in batches]
     owner._step_graph = graph
-    owner._compiled = graph.compile(_inputs=(mem_slots, root_slots))
+    owner._compiled = graph.compile(outputs=owner._losses, _inputs=(mem_slots, root_slots))
     owner._temps = temps
     owner._step_sig = sig
   owner._compiled.run(patches, wait=True)
@@ -1958,9 +1959,7 @@ class Llama3Trainer:
     nc_merge = min(self.workers, ct)
 
     dev = self.card if self.card is not None else 0
-    grad_full = _empty_buf((mt, dt), f32, device=dev, offline=self.offline)
-    if not self.offline:
-      self._temps.append(grad_full)
+    grad_full = Buffer((mt, dt), f32) if self.offline else self.graph.empty((mt, dt), f32, device=dev)
     loss_parts_all = None
     embed_dw = self.embed.dw
 
@@ -1974,9 +1973,7 @@ class Llama3Trainer:
         loss_parts_all = lpart
       else:
         if loss_parts_all is None:
-          loss_parts_all = _empty_buf((chunks, ct), f32, device=dev, face=1, offline=self.offline)
-          if not self.offline:
-            self._temps.append(loss_parts_all)
+          loss_parts_all = Buffer((chunks, ct), f32, face=1) if self.offline else self.graph.empty((chunks, ct), f32, device=dev, face=1)
         loss_parts_all = self._call(copy_loss_chunk, lpart, loss_parts_all, chunk_idx=i)
       dy = self._call(make_ce_dlogits(nc_ce), logits, t, lse, self.ce_split_offs, self.ce_k_offs, total_tokens=mt * 16).view(ct, vt)
       if chunks == 1:
@@ -2132,7 +2129,7 @@ class Llama3DDP:
     seed: int = 0,
   ):
     self.cluster = get_cluster()
-    if len(self.cluster.cards) < 2 or not self.cluster.eth_links(self.cluster.cards[0], self.cluster.cards[1]):
+    if len(self.cluster.cards) < 2 or not self.cluster.links.get((self.cluster.cards[0], self.cluster.cards[1])):
       raise RuntimeError("DDP requires two Blackhole cards connected by TT-link")
     c0, c1 = self.cluster.cards[0], self.cluster.cards[1]
     self.r0 = Llama3Trainer(
