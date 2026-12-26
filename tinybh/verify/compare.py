@@ -7,10 +7,11 @@ and Best-Case Blackhole Precision enforcement (SPEC.md §6.2–6.4).
 from __future__ import annotations
 
 import math
+import struct
 from dataclasses import dataclass
 from typing import Any
 
-from tinygrad import Ops, Tensor, UOp, dtypes as tg_dtypes
+from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, graph_rewrite
 
 from tinybh.runtime.buffer import Buffer
 from tinybh.runtime.grid import P150
@@ -67,18 +68,29 @@ class CompareResult:
 
 # ---- Localized float64 UOp micro-prober (only used when probe=True) ----
 
-def _collect_params(uops: tuple[UOp, ...]) -> dict[int, int]:
-  """Map param slot -> flat element count across a set of UOps."""
+def _collect_params(uops: tuple[UOp, ...]) -> tuple[dict[int, int], dict[str, tuple[int, int]]]:
+  """Map buffer param slot -> flat element count, and scalar variable name -> (vmin, vmax)."""
   params: dict[int, int] = {}
+  scalars: dict[str, tuple[int, int]] = {}
   for root in uops:
     for u in root.toposort():
-      if u.op is Ops.PARAM and u.arg.slot >= 0:
-        sz = int(u.src[0].arg) if u.src and u.src[0].op is Ops.CONST else 1
-        params[u.arg.slot] = max(params.get(u.arg.slot, 0), sz)
-  return params
+      if u.op is Ops.PARAM:
+        if u.arg.slot >= 0:
+          sz = int(u.src[0].arg) if u.src and u.src[0].op is Ops.CONST else 1
+          params[u.arg.slot] = max(params.get(u.arg.slot, 0), sz)
+        elif u.arg.name is not None and u.arg.vmin_vmax is not None:
+          scalars[u.arg.name] = u.arg.vmin_vmax
+  return params, scalars
 
 
-def _eval_uop_f64(u: UOp, arrays: dict[int, Any], env: dict[UOp, int | float | bool], _free: dict[UOp, tuple[UOp, ...]] | None = None, _memo: dict | None = None):
+def _eval_uop_f64(
+  u: UOp,
+  arrays: dict[int, Any],
+  env: dict[UOp, int | float | bool],
+  _free: dict[UOp, tuple[UOp, ...]] | None = None,
+  _memo: dict | None = None,
+  scalars: dict[str, int] | None = None,
+):
   if _free is None:
     _free = {}
     for n in u.toposort():
@@ -107,7 +119,7 @@ def _eval_uop_f64(u: UOp, arrays: dict[int, Any], env: dict[UOp, int | float | b
     elif op is Ops.RANGE:
       res = e[node]
     elif op is Ops.PARAM:
-      res = arrays[node.arg.slot]
+      res = arrays[node.arg.slot] if node.arg.slot >= 0 else scalars[node.arg.name]
     elif op is Ops.INDEX:
       arr = go(node.src[0], e)
       idx = int(go(node.src[1], e))
@@ -208,7 +220,7 @@ def _probe_pair(
   """Compare two indexed f(LOOP...)->val UOps in float64 on deterministic randomized (or user-supplied) inputs."""
   import random
   rng = random.Random(0)
-  p_sizes = _collect_params((want, got))
+  p_sizes, s_bounds = _collect_params((want, got))
   want_loops = {x.arg[1]: x for x in want.toposort() if x.op is Ops.RANGE and x.arg[0].name == "LOOP"}
   got_loops = {x.arg[1]: x for x in got.toposort() if x.op is Ops.RANGE and x.arg[0].name == "LOOP"}
 
@@ -230,10 +242,12 @@ def _probe_pair(
 
   if data is not None:
     arr_map = data if isinstance(data, dict) else {i: v for i, v in enumerate(data)}
-    flat_data = {slot: (arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)) for slot, arr in arr_map.items()}
+    flat_data = {slot: (arr.ravel().tolist() if hasattr(arr, "ravel") else list(arr)) for slot, arr in arr_map.items() if isinstance(slot, int)}
+    scalar_data = {k: int(v) for k, v in arr_map.items() if isinstance(k, str)}
     run_trials = 1
   else:
     flat_data = None
+    scalar_data = None
     run_trials = trials
 
   def _build_free(root: UOp) -> dict[UOp, tuple[UOp, ...]]:
@@ -256,12 +270,13 @@ def _probe_pair(
   max_err = 0.0
   for trial in range(run_trials):
     arrays = flat_data if flat_data is not None else {slot: [rng.uniform(-1.5, 1.5) for _ in range(sz)] for slot, sz in p_sizes.items()}
+    sc_vals = scalar_data if scalar_data is not None else {name: rng.randint(lo, hi) for name, (lo, hi) in s_bounds.items()}
     w_memo, g_memo = {}, {}
     for coord in coords:
       w_env = {want_loops[i]: coord[i] for i in range(len(coord)) if i in want_loops}
       g_env = {got_loops[i]: coord[i] for i in range(len(coord)) if i in got_loops}
-      wv = float(_eval_uop_f64(want, arrays, w_env, w_free, w_memo))
-      gv = float(_eval_uop_f64(got, arrays, g_env, g_free, g_memo))
+      wv = float(_eval_uop_f64(want, arrays, w_env, w_free, w_memo, scalars=sc_vals))
+      gv = float(_eval_uop_f64(got, arrays, g_env, g_free, g_memo, scalars=sc_vals))
       if math.isnan(wv) != math.isnan(gv) or math.isinf(wv) != math.isinf(gv):
         return False, f"COUNTEREXAMPLE at coord={coord} trial={trial}: want={wv!r}, got={gv!r}"
       if not math.isnan(wv) and not math.isinf(wv):
@@ -274,6 +289,20 @@ def _probe_pair(
 
 
 # ---- SpecGraph equivalence & precision checking ----
+
+def _f32_const(c: UOp) -> UOp | None:
+  if tg_dtypes.is_float(c.dtype) and isinstance(c.arg, float) and math.isfinite(c.arg):
+    try:
+      r = struct.unpack("<f", struct.pack("<f", c.arg))[0]
+    except OverflowError:
+      return None
+    if r != c.arg:
+      return UOp.const(r, c.dtype)
+  return None
+
+
+_pm_f32_consts = PatternMatcher([(UPat(Ops.CONST, name="c"), _f32_const)])
+
 
 def _compare_specs(
   want_spec: SpecGraph,
@@ -288,8 +317,8 @@ def _compare_specs(
     raise ValueError(f"{DIFFERENT}: expected output shapes {want_spec.shapes}, got {got_spec.shapes}")
   probed_notes = []
   for i in range(len(want_spec.outputs)):
-    w = want_spec.inline_output(i, strip_casts=True)
-    g = got_spec.inline_output(i, strip_casts=True)
+    w = graph_rewrite(want_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
+    g = graph_rewrite(got_spec.inline_output(i, strip_casts=True), _pm_f32_consts)
     if _structural_key(w) is _structural_key(g):
       continue
     if not probe:

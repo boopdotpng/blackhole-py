@@ -47,14 +47,25 @@ def _fresh_weak(bound: int | UOp) -> UOp:
   return UOp.range(bound if isinstance(bound, UOp) else int(bound), -next(_rid), AxisType.WEAK)
 
 
+def _memo_fn(fn):
+  cache: dict[tuple[UOp, UOp, UOp], UOp] = {}
+  def wrapped(f: UOp, r: UOp, c: UOp) -> UOp:
+    key = (f, r, c)
+    if (hit := cache.get(key)) is None:
+      hit = cache[key] = fn(f, r, c)
+    return hit
+  return wrapped
+
+
 def _uop_simplify(u: UOp) -> UOp:
   return graph_rewrite(u, symbolic)
 
 
-def _merge_reduce(u: UOp, kk: UOp, rop: Ops) -> UOp:
+def _merge_reduce(u: UOp, kk: UOp | tuple[UOp, ...], rop: Ops) -> UOp:
+  rngs = kk if isinstance(kk, tuple) else (kk,)
   if u.op is Ops.REDUCE and u.arg == (rop, 0):
-    return u.src[0].reduce(kk, *u.src[1:], arg=(rop, 0))
-  return u.reduce(kk, arg=(rop, 0))
+    return u.src[0].reduce(*rngs, *u.src[1:], arg=(rop, 0))
+  return u.reduce(*rngs, arg=(rop, 0))
 
 
 def _merge_contiguous_reduces(u: UOp) -> UOp | None:
@@ -662,7 +673,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
       assert fm is not None
       return _apply_closed(fm, init_fn(f, r, c), kk, bound_u)
 
-    cur_env[out_ref.id] = closed_l1
+    cur_env[out_ref.id] = _memo_fn(closed_l1)
     return True
 
   def run(nodes, cur_venv: dict, cur_loops: tuple, cur_guards: tuple, cur_env: dict):
@@ -697,7 +708,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
             col = None if parts["col"] == "None" else int(parts["col"])
           else:
             row, col = o.arg
-          cur_env[dst.id] = lambda f, r, c, _fn=sfn, _rw=row, _cl=col: _fn(f, _ic(_rw) if _rw is not None else r, _ic(_cl) if _cl is not None else c)
+          cur_env[dst.id] = _memo_fn(lambda f, r, c, _fn=sfn, _rw=row, _cl=col: _fn(f, _ic(_rw) if _rw is not None else r, _ic(_cl) if _cl is not None else c))
         elif o.kind == "STACK":
           srcs, f_each = [slice_fn(x, cur_venv, cur_env) for x in o.src], o.src[0].faces
           cur_env[o.dst[0].id] = lambda f, r, c, _ss=srcs, _fe=f_each: _stack_select(
@@ -729,9 +740,9 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
             cur_env[dst.id] = lambda f, r, c: _fc(0.0)
           elif plan.expr is not None:
             sfns, expr, dfaces = [(x, slice_fn(x, cur_venv, cur_env)) for x in o.src], plan.expr, dst.faces
-            cur_env[dst.id] = lambda f, r, c, _sfns=sfns, _expr=expr, _df=dfaces: _lift_lane(
+            cur_env[dst.id] = _memo_fn(lambda f, r, c, _sfns=sfns, _expr=expr, _df=dfaces: _lift_lane(
               _expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], c
-            )
+            ))
           elif capture_write is None:
             opaque.append(f"{o.origin}: MAP without LaneExpr ({plan.kind})")
         elif o.kind == "REDUCE":
@@ -740,9 +751,9 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           sfn, kind = slice_fn(src, cur_venv, cur_env), plan.kind
           rop = Ops.MAX if "max" in kind else Ops.ADD
           if kind in ("row_sum", "row_max"):
-            cur_env[dst.id] = lambda f, r, c, _s=sfn, _rop=rop: _s(f, r, (kc := _fresh_weak(16))).reduce(kc, arg=(_rop, 0))
+            cur_env[dst.id] = _memo_fn(lambda f, r, c, _s=sfn, _rop=rop: _merge_reduce(_s(f, r, (kc := _fresh_weak(16))), kc, _rop))
           elif kind in ("col_sum", "col_max"):
-            cur_env[dst.id] = lambda f, r, c, _s=sfn, _rop=rop, _sr=src.rows: _s(f, (kr := _fresh_weak(_sr)), c).reduce(kr, arg=(_rop, 0))
+            cur_env[dst.id] = _memo_fn(lambda f, r, c, _s=sfn, _rop=rop, _sr=src.rows: _merge_reduce(_s(f, (kr := _fresh_weak(_sr)), c), kr, _rop))
           elif kind in ("sum_all", "max_all"):
             id_val = _fc(float("-inf")) if rop is Ops.MAX else _fc(0.0)
             def all_fn(f, r, c, _s=sfn, _rop=rop, _sf=src.faces, _v=src.valid, _id=id_val):
@@ -750,8 +761,13 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
               val = _s(kf, _ic(0), kc)
               if _v is not None:
                 val = ((kf * _ic(16) + kc) < _ic(_v[1])).where(val, _id)
-              return val.reduce(kf, kc, arg=(_rop, 0))
-            cur_env[dst.id] = all_fn
+              return _merge_reduce(val, (kf, kc), _rop)
+            cached: list[UOp] = []
+            def all_once(f, r, c, _a=all_fn, _c=cached):
+              if not _c:
+                _c.append(_a(_ic(0), _ic(0), _ic(0)))
+              return _c[0]
+            cur_env[dst.id] = all_once
           elif capture_write is None:
             opaque.append(f"{o.origin}: unsupported REDUCE {kind}")
         elif o.kind == "PACK":
@@ -786,12 +802,13 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           bound_u = _lift_val(r.bound, cur_venv)
           init_fns = [slice_fn(x, cur_venv, cur_env) for x in rop.src]
 
-          def run_once(k_uop: UOp, arg_fns: list):
-            sv = {**cur_venv, ("index", r.opener): k_uop}
-            se = dict(cur_env)
-            for a, fn in zip(rop.dst, arg_fns):
+          snap_env, snap_venv = dict(cur_env), dict(cur_venv)
+          def run_once(k_uop: UOp, arg_fns: list, _body=body, _rop=rop, _r=r, _se=snap_env, _sv=snap_venv, _cl=cur_loops, _cg=cur_guards):
+            sv = {**_sv, ("index", _r.opener): k_uop}
+            se = dict(_se)
+            for a, fn in zip(_rop.dst, arg_fns):
               se[a.id] = fn
-            return run(body, sv, cur_loops + ((r.opener, r.bound),), cur_guards, se)
+            return run(_body, sv, _cl + ((_r.opener, _r.bound),), _cg, se)
 
           if bound_u.op is Ops.CONST and bound_u.arg == 0:
             for out_ref, fn in zip(end_op.dst, init_fns):
@@ -826,7 +843,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
                   assert fm is not None
                   return _apply_closed(fm, _init(f, rr, cc), kk, _b)
                 return fn
-              cur_env[out_ref.id] = make_closed()
+              cur_env[out_ref.id] = _memo_fn(make_closed())
           elif bound_u.op is Ops.CONST and bound_u.arg <= 64:
             state_fns = list(init_fns)
             for step_i in range(bound_u.arg):
