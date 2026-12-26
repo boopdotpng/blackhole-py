@@ -147,7 +147,13 @@ def op_load_refs(o):
   if isinstance(arg, Region):
     refs.extend(load_refs(arg.bound))
   elif isinstance(arg, Multicast):
-    for f in (arg.leader, arg.target, arg.rect, arg.peers):
+    for f in (arg.leader, arg.target, arg.rect, arg.peers, *arg.root_xy):
+      refs.extend(load_refs(f))
+  elif isinstance(arg, Send):
+    for f in (arg.peer, arg.from_peer, *arg.peer_xy, *arg.from_xy, arg.send_pred, arg.recv_pred):
+      refs.extend(load_refs(f))
+  elif isinstance(arg, Gather):
+    for f in (arg.root, *arg.root_xy, arg.at, arg.pred, arg.is_root):
       refs.extend(load_refs(f))
   elif hasattr(arg, "accumulate") and isinstance(arg.accumulate, Val):
     refs.extend(load_refs(arg.accumulate))
@@ -221,10 +227,38 @@ class Multicast:
   rect: Val
   peers: Val
   noc: int
+  root_xy: tuple[Val, Val] = ()
 
   def __repr__(self):
     p = self.peers.arg if self.peers.op == "const" else f"{self.peers.vmin}..{self.peers.vmax}"
     return f"mcast(noc={self.noc}, peers={p})"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Send:
+  peer: Val
+  from_peer: Val
+  peer_xy: tuple[Val, Val]
+  from_xy: tuple[Val, Val]
+  send_pred: Val
+  recv_pred: Val
+
+  def __repr__(self):
+    return f"send(peer={self.peer_xy})"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Gather:
+  root: Val
+  root_xy: tuple[Val, Val]
+  at: Val
+  count: int
+  pred: Val
+  is_root: Val
+  single_root: bool = True
+
+  def __repr__(self):
+    return f"gather(count={self.count}, at={self.at}, root={self.root_xy})"
 
 
 @dataclass(frozen=True, slots=True, eq=False)

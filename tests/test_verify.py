@@ -400,5 +400,121 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class TestCollectivesVerify(unittest.TestCase):
+  def test_bcast_live_equal(self):
+    from tinybh import all_cores, core, dram, kernel, noc, pack, unpack
+
+    @kernel(cores=16)
+    def k_bcast(X: Tile[f32, "N", "M"]):
+      Y = dram.alloc(X)
+      x = noc.read(X[core.id])
+      b = noc.broadcast(x, group=all_cores(root=(0, 0)))
+      noc.write(pack(unpack.dst(x) + unpack.dst(b)), to=Y[core.id])
+      return Y
+
+    def ref(X: Tensor):
+      x = X.reshape(16, 16, 16)
+      return (x + x[:1]).reshape(256, 16)
+
+    res = check(k_bcast, ref, Buffer((16, 1), f32))
+    self.assertEqual(res.verdict, EQUAL)
+
+  def test_send_partner_swap(self):
+    from tinybh import core, dram, kernel, noc, pack, unpack
+
+    @kernel(cores=20)
+    def k_swap(X: Tile[f32, "N", "M"]):
+      Y = dram.alloc(X)
+      x = noc.read(X[core.id])
+      p = noc.send(x, peer=((core.x + 1) % 2, core.y))
+      noc.write(pack(unpack.dst(x) - unpack.dst(p)), to=Y[core.id])
+      return Y
+
+    def ref(X: Tensor):
+      x2 = X.reshape(2, 10, 16, 16)
+      return (x2 - Tensor.cat(x2[1:2], x2[0:1], dim=0)).reshape(320, 16)
+
+    res = check(k_swap, ref, Buffer((20, 1), f32), probe=True)
+    self.assertEqual(res.verdict, PROBED_OK)
+
+  def test_gather_ksplit_80_cores_equal(self):
+    from tinybh import core, dram, dst, fold, fpu, kernel, noc, on, pack, unpack
+
+    @kernel(cores=80)
+    def k_ksplit(X: Tile[bf16, "M", "K"], W: Tile[bf16, "K", "N"]):
+      Y = dram.alloc((1, 10), f32)
+      a, b = noc.read(X[0, core.x]), noc.read(W[core.x, core.y])
+      part = pack(fpu.mvmul(dst.zeros((), f32), unpack.b(a), unpack.a(b)))
+      g = noc.gather(part, root=(0, core.y), at=core.x, count=8)
+      with on(core.x == 0):
+        tot = fold(8, dst.zeros((), f32), lambda k, acc: acc + unpack.dst(g[k]))
+        noc.write(pack(tot), to=Y[0, core.y])
+      return Y
+
+    res = check(k_ksplit, lambda X, W: X.float() @ W.float(), Buffer((1, 8), bf16), Buffer((8, 10), bf16))
+    self.assertEqual(res.verdict, EQUAL)
+
+  def test_looped_send_gather_broadcast(self):
+    from tinybh import all_cores, core, dram, dst, fold, kernel, loop, noc, pack, unpack
+
+    @kernel(cores=10)
+    def k_loop(X: Tile[f32, "T", "C"]):
+      Y = dram.alloc(X)
+      for t in loop(4):
+        x = noc.read(X[t, core.id])
+        p = noc.send(x, peer=(0, (core.y + 1) % 10), from_peer=(0, (core.y + 9) % 10))
+        g = noc.gather(p, root=(0, 0), at=core.y, count=10)
+        tot = pack(fold(10, dst.zeros((), f32), lambda k, acc: acc + unpack.dst(g[k])))
+        b = noc.broadcast(tot, group=all_cores(root=(0, 0)))
+        noc.write(pack(unpack.dst(p) + unpack.dst(b)), to=Y[t, core.id])
+      return Y
+
+    def ref(X: Tensor):
+      x = X.reshape(4, 16, 10, 16).permute(0, 2, 1, 3)
+      p = Tensor.cat(x[:, 9:10], x[:, :9], dim=1)
+      return (p + p.sum(axis=1, keepdim=True)).permute(0, 2, 1, 3).reshape(64, 160)
+
+    res = check(k_loop, ref, Buffer((4, 10), f32), probe=True)
+    self.assertEqual(res.verdict, PROBED_OK)
+
+  def test_gather_wrong_slot_counterexample(self):
+    from tinybh import core, dram, kernel, noc, on
+
+    @kernel(cores=10)
+    def k_bad(X: Tile[f32, "C", "M"]):
+      Y = dram.alloc((1, 1), f32)
+      g = noc.gather(noc.read(X[core.id, 0]), root=(0, 0), at=9 - core.id, count=10)
+      with on(core.id == 0):
+        noc.write(g[0], to=Y[0, 0])
+      return Y
+
+    with self.assertRaisesRegex(ValueError, "DIFFERENT"):
+      check(k_bad, lambda X: X[:16, :16], Buffer((10, 1), f32), probe=True)
+
+  def test_collectives_static_validation(self):
+    from tinybh import core, dram, kernel, noc
+
+    @kernel(cores=10)
+    def k_bad_send(X: Tile[f32, "C", "M"]):
+      Y = dram.alloc(X)
+      # Asymmetric peer without from_peer must be rejected at trace time.
+      p = noc.send(noc.read(X[core.id, 0]), peer=(0, (core.y + 1) % 10))
+      noc.write(p, to=Y[core.id, 0])
+      return Y
+
+    with self.assertRaisesRegex(ValueError, "from_peer"):
+      k_bad_send.lower(Buffer((10, 1), f32), to="trace")
+
+    @kernel(cores=10)
+    def k_bad_gather_dup(X: Tile[f32, "C", "M"]):
+      Y = dram.alloc((1, 1), f32)
+      g = noc.gather(noc.read(X[core.id, 0]), root=(0, 0), at=core.id % 5, count=10)
+      noc.write(g[0], to=Y[0, 0])
+      return Y
+
+    with self.assertRaisesRegex(ValueError, "duplicate gather slot"):
+      k_bad_gather_dup.lower(Buffer((10, 1), f32), to="trace")
+
+
 if __name__ == "__main__":
   unittest.main()

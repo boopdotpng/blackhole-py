@@ -26,11 +26,13 @@ from .uop import (
   NCRISC,
   PACK,
   UNPACK,
+  Gather,
   KernelProgram,
   MemRef,
   Multicast,
   Op,
   Region,
+  Send,
   alu,
   has_param,
   node,
@@ -358,7 +360,11 @@ class _Group:
     else:
       route, peers = val(RECT_ALL), val(t.cores-1)
     niu = self.noc << 24
-    return Multicast((core.x == rx) & (core.y == ry), _physical(rx, ry) | niu, route | niu, peers, self.noc)
+    return Multicast((core.x == rx) & (core.y == ry), _physical(rx, ry) | niu, route | niu, peers, self.noc, (rx, ry))
+
+
+def _core_only(v):
+  return v.op in ("const", "special") or (bool(v.src) and all(_core_only(s) for s in v.src))
 
 
 class noc:
@@ -390,6 +396,112 @@ class noc:
     if x.space != "L1" or (x.faces, x.rows, x.dtype) != (to.faces, to.rows, to.dtype):
       raise TypeError("write shape or dtype mismatch")
     return t.emit("COPY", (x,), (to,), "write", NCRISC)
+
+  @staticmethod
+  def broadcast(x, *, group):
+    t = _current.get()
+    if x.space != "L1" or x.row_major or x.pitch != 1:
+      raise TypeError("broadcast requires contiguous tiled L1")
+    if not isinstance(group, _Group):
+      raise TypeError("expected rect(...) or all_cores(...)")
+    route = group.route(t, x)
+    return t.emit("BCAST_L1", (x,), (t.like(x, "L1", stages=1),), route, route.noc)
+
+  @staticmethod
+  def send(x, *, peer, from_peer=None, where=None, recv_where=None):
+    t = _current.get()
+    if x.space != "L1" or x.row_major or x.pitch != 1:
+      raise TypeError("send requires contiguous tiled L1")
+    px, py = val(peer[0]), val(peer[1])
+    sp = val(1) if where is None else val(where)
+    rp = sp if recv_where is None else val(recv_where)
+    if from_peer is None:
+      fx, fy = px, py
+    else:
+      fx, fy = val(from_peer[0]), val(from_peer[1])
+    # Validate static core-only routing to catch mismatched pairs or deadlocks at trace time.
+    vals = (px, py, fx, fy, sp, rp)
+    if all(_core_only(v) for v in vals):
+      sent_map, recv_map = {}, {}
+      for cid in range(t.cores):
+        cx, cy = divmod(cid, t.grid.rows)
+        env = {("special", "id"): cid, ("special", "x"): cx, ("special", "y"): cy}
+        if sp.evaluate(env):
+          tx, ty = px.evaluate(env), py.evaluate(env)
+          if not (0 <= tx < t.grid.cols and 0 <= ty < t.grid.rows and tx * t.grid.rows + ty < t.cores):
+            raise ValueError(f"send peer ({tx}, {ty}) outside active grid")
+          if (tx, ty) in sent_map:
+            raise ValueError(f"multiple senders target ({tx}, {ty}); use noc.gather instead")
+          sent_map[(tx, ty)] = (cx, cy)
+        if rp.evaluate(env):
+          sx, sy = fx.evaluate(env), fy.evaluate(env)
+          if not (0 <= sx < t.grid.cols and 0 <= sy < t.grid.rows and sx * t.grid.rows + sy < t.cores):
+            raise ValueError(f"send from_peer ({sx}, {sy}) outside active grid")
+          recv_map[(cx, cy)] = (sx, sy)
+      if sent_map != recv_map:
+        raise ValueError("send peer and from_peer do not match across active workers (pass from_peer=...)")
+    elif from_peer is None:
+      raise ValueError("pass from_peer=(fx, fy) when send routing is dynamic")
+    return t.emit("SEND", (x,), (t.like(x, "L1", stages=1),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC)
+
+  @staticmethod
+  def gather(x, *, root, at, count, where=None, root_where=None):
+    t = _current.get()
+    if x.space != "L1" or x.row_major or x.pitch != 1:
+      raise TypeError("gather requires contiguous tiled L1")
+    if type(count) is not int or count < 1:
+      raise ValueError("gather count must be a positive int")
+    rx, ry = val(root[0]), val(root[1])
+    at_v = val(at)
+    pred = val(1) if where is None else val(where)
+    base_root = (core.x == rx) & (core.y == ry)
+    rw = None if root_where is None else val(root_where)
+    single_root = rx.op == "const" and ry.op == "const"
+    if not single_root and any(t.ops[max(k, ~k)].kind == "RANGE" and t.ops[max(k, ~k)].arg.bound.vmax > 1 for k in t.scope):
+      raise ValueError("multi-root gather inside a loop is not yet supported")
+    if all(_core_only(v) for v in (rx, ry, at_v, pred) + (() if rw is None else (rw,))):
+      targets = {}
+      for cid in range(t.cores):
+        cx, cy = divmod(cid, t.grid.rows)
+        env = {("special", "id"): cid, ("special", "x"): cx, ("special", "y"): cy}
+        if pred.evaluate(env):
+          tx, ty = rx.evaluate(env), ry.evaluate(env)
+          if not (0 <= tx < t.grid.cols and 0 <= ty < t.grid.rows and tx * t.grid.rows + ty < t.cores):
+            raise ValueError(f"gather root ({tx}, {ty}) outside active grid")
+          slot = at_v.evaluate(env)
+          if not 0 <= slot < count:
+            raise ValueError(f"gather slot {slot} outside [0, {count - 1}]")
+          slots = targets.setdefault((tx, ty), set())
+          if slot in slots:
+            raise ValueError(f"duplicate gather slot {slot} at root ({tx}, {ty})")
+          slots.add(slot)
+      for tgt, slots in targets.items():
+        if len(slots) != count:
+          raise ValueError(f"gather root {tgt} received {len(slots)} slots, expected {count}")
+      def _matches(expr):
+        got = set()
+        for cid in range(t.cores):
+          cx, cy = divmod(cid, t.grid.rows)
+          if expr.evaluate({("special", "id"): cid, ("special", "x"): cx, ("special", "y"): cy}):
+            got.add((cx, cy))
+        return got == set(targets)
+      if rw is not None:
+        is_root = base_root & rw
+        if not _matches(is_root):
+          raise ValueError("gather root_where does not match active target roots")
+      elif _matches(base_root):
+        is_root = base_root
+      elif _matches(base_root & pred):
+        is_root = base_root & pred
+      else:
+        raise ValueError("gather roots do not match active senders; pass root_where=...")
+    else:
+      if at_v.vmin < 0 or at_v.vmax >= count:
+        if at_v.op == "const" or not _prove_bounds(at_v, 0, count - 1):
+          raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
+      is_root = base_root if rw is None else (base_root & rw)
+    out = t.new("L1", (count, *x.shape), x.dtype, x.rows, valid=x.valid)
+    return t.emit("GATHER", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
 
 
 class dst:

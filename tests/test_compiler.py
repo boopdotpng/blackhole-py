@@ -646,3 +646,80 @@ class TestSilicon(unittest.TestCase):
     x = np.arange(512, dtype=np.float32).reshape(2, 16, 16)
     got = swap(Buffer.from_numpy(x, shape=Tile[f32, 2])).numpy(raw=True)
     np.testing.assert_array_equal(got, x[[1, 0, 0, 1]])
+
+  def test_collectives_bcast_send_gather(self):
+    import numpy as np
+
+    from tinybh import all_cores, on
+
+    rng = np.random.default_rng(101)
+
+    @kernel(cores=16)
+    def k_bcast_live(X: Tile[f32, "N", "M"]):
+      Y = dram.alloc(X)
+      x = noc.read(X[core.id])
+      b = noc.broadcast(x, group=all_cores(root=(0, 0)))
+      noc.write(pack(unpack.dst(x) + unpack.dst(b)), to=Y[core.id])
+      return Y
+
+    x1 = rng.standard_normal((256, 16)).astype(np.float32)
+    y1 = k_bcast_live(Buffer.from_numpy(x1, f32, tilize=True)).numpy()
+    e1 = (x1.reshape(16, 16, 16) + x1[:16].reshape(1, 16, 16)).reshape(256, 16)
+    np.testing.assert_array_equal(y1, e1)
+
+    @kernel(cores=20)
+    def k_send_swap(X: Tile[f32, "N", "M"]):
+      Y = dram.alloc(X)
+      x = noc.read(X[core.id])
+      p = noc.send(x, peer=((core.x + 1) % 2, core.y))
+      noc.write(pack(unpack.dst(x) - unpack.dst(p)), to=Y[core.id])
+      return Y
+
+    x2 = rng.standard_normal((320, 16)).astype(np.float32)
+    y2 = k_send_swap(Buffer.from_numpy(x2, f32, tilize=True)).numpy()
+    x2r = x2.reshape(2, 10, 16, 16)
+    e2 = (x2r - np.concatenate([x2r[1:2], x2r[0:1]], axis=0)).reshape(320, 16)
+    np.testing.assert_array_equal(y2, e2)
+
+    @kernel(cores=80)
+    def k_gather_ksplit(X: Tile[bf16, "M", "K"], W: Tile[bf16, "K", "N"]):
+      Y = dram.alloc((1, 10), f32)
+      a, b = noc.read(X[0, core.x]), noc.read(W[core.x, core.y])
+      part = pack(fpu.mvmul(dst.zeros((), f32), unpack.b(a), unpack.a(b)))
+      g = noc.gather(part, root=(0, core.y), at=core.x, count=8)
+      with on(core.x == 0):
+        tot = fold(8, dst.zeros((), f32), lambda k, acc: acc + unpack.dst(g[k]))
+        noc.write(pack(tot), to=Y[0, core.y])
+      return Y
+
+    xa = rng.standard_normal((16, 128)).astype(np.float32)
+    wb = rng.standard_normal((128, 160)).astype(np.float32)
+    ba, bb = Buffer.from_numpy(xa, bf16, tilize=True), Buffer.from_numpy(wb, bf16, tilize=True)
+    y3 = k_gather_ksplit(ba, bb).numpy()
+    bf16_f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
+    e3 = bf16_f32(ba.numpy()) @ bf16_f32(bb.numpy())
+    self.assertLess(float(np.linalg.norm(y3 - e3) / np.linalg.norm(e3)), 1e-3)
+
+  def test_collectives_looped(self):
+    import numpy as np
+
+    from tinybh import all_cores
+
+    @kernel(cores=10)
+    def k_loop(X: Tile[f32, "T", "C"]):
+      Y = dram.alloc(X)
+      for t in loop(4):
+        x = noc.read(X[t, core.id])
+        p = noc.send(x, peer=(0, (core.y + 1) % 10), from_peer=(0, (core.y + 9) % 10))
+        g = noc.gather(p, root=(0, 0), at=core.y, count=10)
+        tot = pack(fold(10, dst.zeros((), f32), lambda k, acc: acc + unpack.dst(g[k])))
+        b = noc.broadcast(tot, group=all_cores(root=(0, 0)))
+        noc.write(pack(unpack.dst(p) + unpack.dst(b)), to=Y[t, core.id])
+      return Y
+
+    x = np.random.default_rng(102).standard_normal((64, 160)).astype(np.float32)
+    got = k_loop(Buffer.from_numpy(x, f32, tilize=True)).numpy()
+    xt = x.reshape(4, 16, 10, 16).transpose(0, 2, 1, 3)
+    p = np.roll(xt, 1, axis=1)
+    want = (p + p.sum(axis=1, keepdims=True)).transpose(0, 2, 1, 3).reshape(64, 160)
+    np.testing.assert_array_equal(got, want)

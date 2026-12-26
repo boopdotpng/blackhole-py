@@ -123,6 +123,12 @@ def _coalesce(p):
       acc = x if dies(x) else copy(x)
       groups[o.dst[0].id] = group(acc)
       o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
+    elif o.kind == "BCAST_L1":
+      # fw_bcast writes into the identical L1 offset on every worker in the group.
+      # Coalesce only when src is dead here so non-leader cores never lose a live value.
+      x = o.src[0]
+      if dies(x) and x.stages == 1 and x.pitch == 1:
+        groups[o.dst[0].id] = group(x)
     elif o.kind in ("MAP", "BCAST") or (o.kind == "REDUCE" and not o.arg.kind.endswith("_all")):
       out = o.dst[0]
       for x in o.src:

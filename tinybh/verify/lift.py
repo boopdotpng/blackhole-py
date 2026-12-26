@@ -549,6 +549,14 @@ def _is_affine_val(v: Val) -> bool:
   return False
 
 
+def _is_core_only_val(v: Val) -> bool:
+  return v.op in ("const", "special") or (bool(v.src) and all(_is_core_only_val(s) for s in v.src))
+
+
+def _eval_core_only(v: Val, cid: int, rows: int) -> int:
+  return v.evaluate({("special", "id"): cid, ("special", "x"): cid // rows, ("special", "y"): cid % rows})
+
+
 def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid) -> tuple[dict, UOp, UOp] | None:
   off, lf_size = rec.offset, rec.faces
   base_f = _uop_simplify(out_face // _ic(lf_size)) if lf_size > 1 else out_face
@@ -570,11 +578,24 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
       venv[("index", lid)] = lv
     return venv
 
-  if off.op == "const" and cores == 1 and not rec.loops:
-    lo, hi = off.arg, off.arg + lf_size
-    return with_grid(_ic(0), {}), _uop_simplify(out_face - _ic(lo)), (out_face >= _ic(lo)) & (out_face < _ic(hi))
+  core_guards = [(g, w) for g, w in rec.guards if _is_core_only_val(g)]
+  c0, step, n_c = 0, 1, cores
+  if core_guards:
+    valid_cids = [cid for cid in range(cores) if all(bool(_eval_core_only(g, cid, grid.rows)) == w for g, w in core_guards)]
+    if not valid_cids:
+      return with_grid(_ic(0), {}), _ic(0), UOp.const(False)
+    if len(valid_cids) == 1:
+      c0, step, n_c = valid_cids[0], 0, 1
+    else:
+      st = valid_cids[1] - valid_cids[0]
+      if all(valid_cids[i] == valid_cids[0] + i * st for i in range(len(valid_cids))):
+        c0, step, n_c = valid_cids[0], st, len(valid_cids)
 
-  if len(rec.loops) == 1 and lf_size == 1:
+  if off.op == "const" and n_c == 1 and not rec.loops:
+    lo, hi = off.arg, off.arg + lf_size
+    return with_grid(_ic(c0), {}), _uop_simplify(out_face - _ic(lo)), (out_face >= _ic(lo)) & (out_face < _ic(hi))
+
+  if len(rec.loops) == 1 and lf_size == 1 and c0 == 0 and step == 1 and n_c == cores:
     lid, _ = rec.loops[0]
     n_tot = full_out.faces
     q, rem = divmod(n_tot, cores)
@@ -605,14 +626,14 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
 
   if all(b.op == "const" for _, b in rec.loops):
     dims: list[tuple[tuple, int]] = []
-    if cores > 1:
-      dims.append((("special", "id"), cores))
+    if n_c > 1:
+      dims.append((("_core_k",), n_c))
     for lid, b in rec.loops:
       if b.arg > 1:
         dims.append((("index", lid), b.arg))
 
     def eval_at(vals: dict[tuple, int]) -> int:
-      cid = vals.get(("special", "id"), 0)
+      cid = c0 + step * vals.get(("_core_k",), 0)
       ev = {("special", "id"): cid, ("special", "x"): cid // grid.rows, ("special", "y"): cid % grid.rows}
       for lid, _ in rec.loops:
         ev[("index", lid)] = vals.get(("index", lid), 0)
@@ -633,7 +654,8 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
     if radix_ok and exp_s == prod(b for _, b, _ in active) * lf_size:
       rel = _uop_simplify(out_face - _ic(base))
       solved = {k: _uop_simplify((rel // _ic(s)) % _ic(b)) for k, b, s in active}
-      venv = with_grid(solved.get(("special", "id"), _ic(0)), {lid: solved.get(("index", lid), _ic(0)) for lid, _ in rec.loops})
+      cid_u = _uop_simplify(_ic(c0) + _ic(step) * solved[("_core_k",)]) if ("_core_k",) in solved else _ic(c0)
+      venv = with_grid(cid_u, {lid: solved.get(("index", lid), _ic(0)) for lid, _ in rec.loops})
       if _is_affine_val(off) or verify(venv):
         venv[("val", _val_key(off))] = target_off
         cond = UOp.const(True) if base == 0 and exp_s == full_out.faces else (out_face >= _ic(base)) & (out_face < _ic(base + exp_s))
@@ -643,13 +665,40 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
 
 # ---- Unified Stage 2 symbolic evaluator ----
 
-def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[str], *, capture_write: _WriteRecord | None = None):
+def _eval_ir(
+  p: KernelProgram,
+  tree,
+  root_venv: dict,
+  input_fns,
+  opaque: list[str],
+  *,
+  capture_write: _WriteRecord | None = None,
+  stop_at: int | None = None,
+  stop_scope: tuple[int, ...] = (),
+  stop_ref: MemRef | None = None,
+  peer_cache: dict | None = None,
+):
   env: dict[int, object] = {
     x.id: _make_input_fn(x, slot, input_fns[slot] if input_fns is not None else None)
     for slot, x in enumerate(p.inputs)
   }
   writes: dict[int, list[_WriteRecord]] = {x.id: [] for x in p.outputs}
   captured: list = []
+  stopping = [stop_at is not None]
+  if peer_cache is None:
+    peer_cache = {}
+
+  def eval_ref_at(op: Op, ref: MemRef, target_venv: dict):
+    tv = {k: v for k, v in target_venv.items() if k[0] != "val"}
+    ck = (op.id, ref.id, _val_key(ref.offset), ref.pitch, ref.row_pitch, tuple(sorted(tv.items(), key=lambda kv: str(kv[0]))))
+    if (hit := peer_cache.get(ck)) is not None:
+      return hit
+    _, _, cap = _eval_ir(
+      p, tree, tv, input_fns, opaque, stop_at=op.id, stop_scope=op.scope, stop_ref=ref, peer_cache=peer_cache
+    )
+    fn = cap[-1] if cap else (lambda f, r, c: _fc(0.0))
+    peer_cache[ck] = fn
+    return fn
 
   def slice_fn(x: MemRef, cur_venv: dict, cur_env: dict):
     base_fn = cur_env[x.id]
@@ -753,22 +802,114 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
   def run(nodes, cur_venv: dict, cur_loops: tuple, cur_guards: tuple, cur_env: dict):
     yielded = None
     for item in nodes:
+      if stopping[0] and captured:
+        break
       tag = item[0]
       if tag == "OP":
         o: Op = item[1]
+        if stopping[0] and o.id == stop_at:
+          captured.append(slice_fn(stop_ref, cur_venv, cur_env))
+          stopping[0] = False
+          break
         if o.kind == "INIT":
           dt = to_tg_dtype(o.dst[0].dtype)
           cur_env[o.dst[0].id] = lambda f, r, c, _dt=dt: UOp.const(0, tg_dtypes.float32 if tg_dtypes.is_float(_dt) else _dt)
         elif o.kind == "COPY":
           if o.arg == "write":
             (src,), (wout,) = o.src, o.dst
-            if capture_write is None:
+            if capture_write is None and stop_at is None:
               writes[wout.id].append(_WriteRecord(o.id, wout, wout.offset, src.faces, cur_loops, cur_guards))
-            elif o.id == capture_write.op_id:
+            elif capture_write is not None and o.id == capture_write.op_id:
               captured.append(slice_fn(src, cur_venv, cur_env))
           else:
             (src,), (dst,) = o.src, o.dst
             cur_env[dst.id] = slice_fn(src, cur_venv, cur_env)
+        elif o.kind == "BCAST_L1":
+          g = o.arg
+          (src,), (dst,) = o.src, o.dst
+          rx = _uop_simplify(_lift_val(g.root_xy[0], cur_venv))
+          ry = _uop_simplify(_lift_val(g.root_xy[1], cur_venv))
+          rid = _uop_simplify(rx * _ic(p.grid.rows) + ry)
+          lv = {**cur_venv, ("special", "x"): rx, ("special", "y"): ry, ("special", "id"): rid}
+          box: list = []
+          def bcast_fn(f, r, c, _o=o, _src=src, _lv=lv, _box=box):
+            if not _box:
+              _box.append(eval_ref_at(_o, _src, _lv))
+            return _box[0](f, r, c)
+          cur_env[dst.id] = _memo_fn(bcast_fn)
+        elif o.kind == "SEND":
+          s = o.arg
+          (src,), (dst,) = o.src, o.dst
+          fx = _uop_simplify(_lift_val(s.from_xy[0], cur_venv))
+          fy = _uop_simplify(_lift_val(s.from_xy[1], cur_venv))
+          fid = _uop_simplify(fx * _ic(p.grid.rows) + fy)
+          sv = {**cur_venv, ("special", "x"): fx, ("special", "y"): fy, ("special", "id"): fid}
+          box_s: list = []
+          def send_fn(f, r, c, _o=o, _src=src, _sv=sv, _box=box_s):
+            if not _box:
+              _box.append(eval_ref_at(_o, _src, _sv))
+            return _box[0](f, r, c)
+          cur_env[dst.id] = _memo_fn(send_fn)
+        elif o.kind == "GATHER":
+          g = o.arg
+          (src,), (dst,) = o.src, o.dst
+          cur_rx, cur_ry = cur_venv[("special", "x")], cur_venv[("special", "y")]
+          if all(_is_core_only_val(v) for v in (*g.root_xy, g.at, g.pred)):
+            by_root: dict[tuple[int, int], dict[int, int]] = {}
+            for cid in range(p.cores):
+              if _eval_core_only(g.pred, cid, p.grid.rows):
+                tx = _eval_core_only(g.root_xy[0], cid, p.grid.rows)
+                ty = _eval_core_only(g.root_xy[1], cid, p.grid.rows)
+                sl = _eval_core_only(g.at, cid, p.grid.rows)
+                by_root.setdefault((tx, ty), {})[sl] = cid
+            roots = sorted(by_root)
+            r0 = roots[0]
+            s0 = by_root[r0][0]
+            cs = (by_root[r0][1] - s0) if g.count > 1 else 0
+            cx = next(((by_root[(tx, r0[1])][0] - s0) // (tx - r0[0]) for tx, ty in roots if ty == r0[1] and tx != r0[0]), 0)
+            cy = next(((by_root[(r0[0], ty)][0] - s0) // (ty - r0[1]) for tx, ty in roots if tx == r0[0] and ty != r0[1]), 0)
+            c0 = s0 - cx * r0[0] - cy * r0[1]
+            affine_ok = all(
+              by_root[(tx, ty)].get(sl) == c0 + cx * tx + cy * ty + cs * sl
+              for tx, ty in roots for sl in range(g.count)
+            )
+            sf = src.faces
+            if affine_ok:
+              box_g: list = []
+              def gather_affine(f, r, c, _o=o, _src=src, _cv=cur_venv, _rx=cur_rx, _ry=cur_ry, _c0=c0, _cx=cx, _cy=cy, _cs=cs, _cnt=g.count, _sf=sf, _box=box_g):
+                if not _box:
+                  svar = _fresh_weak(_cnt)
+                  scid = _uop_simplify(_ic(_c0) + _ic(_cx) * _rx + _ic(_cy) * _ry + _ic(_cs) * svar)
+                  sx, sy = _uop_simplify(scid // _ic(p.grid.rows)), _uop_simplify(scid % _ic(p.grid.rows))
+                  sv = {**_cv, ("special", "id"): scid, ("special", "x"): sx, ("special", "y"): sy}
+                  _box.append((svar, eval_ref_at(_o, _src, sv)))
+                svar, sfn_sym = _box[0]
+                sl = _uop_simplify(f // _ic(_sf)) if _sf > 1 else f
+                lf = _uop_simplify(f % _ic(_sf)) if _sf > 1 else _ic(0)
+                return _uop_simplify(sfn_sym(lf, r, c).substitute({svar: sl}))
+              cur_env[dst.id] = _memo_fn(gather_affine)
+            else:
+              box_lut: list = []
+              def gather_lut(f, r, c, _o=o, _src=src, _cv=cur_venv, _rx=cur_rx, _ry=cur_ry, _roots=roots, _br=by_root, _cnt=g.count, _sf=sf, _box=box_lut):
+                if not _box:
+                  _box.append([
+                    (tx, ty, [
+                      eval_ref_at(_o, _src, {**_cv, ("special", "id"): _ic(cid), ("special", "x"): _ic(cid // p.grid.rows), ("special", "y"): _ic(cid % p.grid.rows)})
+                      for cid in (_br[(tx, ty)][sl] for sl in range(_cnt))
+                    ])
+                    for tx, ty in _roots
+                  ])
+                rfns = _box[0]
+                sl = _uop_simplify(f // _ic(_sf)) if _sf > 1 else f
+                lf = _uop_simplify(f % _ic(_sf)) if _sf > 1 else _ic(0)
+                acc = _stack_select(sl, [fn(lf, r, c) for fn in rfns[-1][2]])
+                for tx, ty, sfns in reversed(rfns[:-1]):
+                  cond = _rx.eq(_ic(tx)) & _ry.eq(_ic(ty))
+                  acc = cond.where(_stack_select(sl, [fn(lf, r, c) for fn in sfns]), acc)
+                return _uop_simplify(acc)
+              cur_env[dst.id] = _memo_fn(gather_lut)
+          elif capture_write is None and stop_at is None:
+            opaque.append(f"{o.origin}: dynamic GATHER routing not yet lifted")
         elif o.kind == "MOVE":
           (src,), (dst,) = o.src, o.dst
           sfn = slice_fn(src, cur_venv, cur_env)
@@ -872,6 +1013,12 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
       elif tag == "RANGE":
         _, rop, body, end_op = item
         r = rop.arg
+        if stopping[0] and rop.id in stop_scope:
+          if rop.src:
+            opaque.append(f"{rop.origin}: collective inside loop-carried fold not yet lifted")
+            break
+          run(body, cur_venv, cur_loops + ((r.opener, r.bound),), cur_guards, dict(cur_env))
+          break
         if rop.src:
           bound_u = _lift_val(r.bound, cur_venv)
           init_fns = [slice_fn(x, cur_venv, cur_env) for x in rop.src]
@@ -937,6 +1084,10 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
 
       elif tag == "IF":
         _, iop, then_b, else_b, end_op = item
+        if stopping[0] and (iop.id in stop_scope or ~iop.id in stop_scope):
+          branch = then_b if iop.id in stop_scope else else_b
+          run(branch, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, iop.id in stop_scope),), dict(cur_env))
+          break
         pred_u = _lift_val(iop.arg.bound, cur_venv)
         pcond = pred_u.ne(_ic(0)) if pred_u.dtype != tg_dtypes.bool else pred_u
         if end_op.dst:
@@ -951,6 +1102,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
     return yielded
 
   run(tree, root_venv, (), (), env)
+  stopping[0] = False
   return env, writes, captured
 
 

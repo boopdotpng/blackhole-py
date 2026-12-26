@@ -16,7 +16,7 @@ from tinybh.runtime import P150, abi
 from .hazard import Scoreboard, check_words
 from .select import InstPlan
 from .split import COUNTERS, check_streams, semaphore
-from .uop import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Multicast, val
+from .uop import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, val
 
 _raw_stream: ContextVar["Stream | None"] = ContextVar("_raw_stream", default=None)
 _TENSIX_OPS = {
@@ -694,6 +694,111 @@ class Emitter(Stream):
         self.fw.wait(flag, seq)
     self.dma_dirty = True
 
+  def _copy_l1_words(self, dst_reg, src_reg, nbytes):
+    if nbytes <= 0:
+      return
+    d, s, left, top = self.vreg(), self.vreg(), self.vreg(), self.label()
+    self.emit(RInst("addi", d, dst_reg, imm=0))
+    self.emit(RInst("addi", s, src_reg, imm=0))
+    self.emit(RInst("li", left, imm=nbytes))
+    self.emit(RInst("label", label=top))
+    w = self.ld(s, 0)
+    self.st(d, w, 0)
+    self.emit(RInst("addi", s, s, imm=4))
+    self.emit(RInst("addi", d, d, imm=4))
+    self.emit(RInst("addi", left, left, imm=-4))
+    self.emit(RInst("bne", rs1=left, rs2=ZERO, label=top))
+    self.emit(RInst("fence"))
+
+  def collective(self, o):
+    self._drain_dma()
+    flag = self.credits[o.id]
+    credit = flag + 16
+    first = self.ld(ZERO, flag + 8)
+    seq = self.op("addi", first, imm=1)
+    self.st(ZERO, seq, flag + 8)
+    src, dst = o.src[0], o.dst[0]
+    if o.kind == "BCAST_L1":
+      g = o.arg
+      leader, root_lbl, done_lbl = self.scalar(g.leader), self.label(), self.label()
+      self.emit(RInst("bne", rs1=leader, rs2=ZERO, label=root_lbl))
+      self.scalar_stack.append({})
+      self.fw.atomic(self.li(credit), self.scalar(g.target))
+      self.fw.wait(self.li(flag), seq)
+      self.scalar_stack.pop()
+      self.emit(RInst("j", label=done_lbl))
+      self.emit(RInst("label", label=root_lbl))
+      self.scalar_stack.append({})
+      self.fw.wait(self.li(credit), self.op("mul", seq, self.scalar(g.peers)))
+      if (self.p.placement[src.id].at != self.p.placement[dst.id].at or src.offset is not val(0)
+          or self.p.placement[src.id].depth > 1):
+        self._copy_l1_words(self.address(dst), self.address(src), dst.nbytes)
+      self.fw.bcast(self.address(dst), self.li(dst.nbytes), self.scalar(g.rect), self.li(flag), seq)
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=done_lbl))
+    elif o.kind == "SEND":
+      s = o.arg
+      sp, rp = self.scalar(s.send_pred), self.scalar(s.recv_pred)
+      skip1, skip2, skip3, skip4 = self.label(), self.label(), self.label(), self.label()
+      # 1) Receiver grants credit to its sender so loops never overwrite unread dst.
+      self.emit(RInst("beq", rs1=rp, rs2=ZERO, label=skip1))
+      self.scalar_stack.append({})
+      self.fw.atomic(self.li(credit), self.scalar(s.from_peer | (1 << 24)))
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip1))
+      # 2) Sender waits for peer credit, then sends src -> peer's dst + flag=seq.
+      self.emit(RInst("beq", rs1=sp, rs2=ZERO, label=skip2))
+      self.scalar_stack.append({})
+      self.fw.wait(self.li(credit), seq)
+      self.fw.send(self.scalar(s.peer), self.address(dst), self.address(src), self.li(src.nbytes), self.li(flag), seq)
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip2))
+      # 3) Receiver waits for incoming payload flag.
+      self.emit(RInst("beq", rs1=rp, rs2=ZERO, label=skip3))
+      self.scalar_stack.append({})
+      self.fw.wait(self.li(flag), seq)
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip3))
+      # 4) Sender drains so src is safe to reuse on subsequent iterations.
+      self.emit(RInst("beq", rs1=sp, rs2=ZERO, label=skip4))
+      self.scalar_stack.append({})
+      self.fw.drain()
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip4))
+    elif o.kind == "GATHER":
+      g = o.arg
+      loops = {op.id: op.arg.bound.vmax for op in self.p.ops if op.kind == "RANGE"}
+      in_loop = any(loops.get(k, 1) > 1 for k in o.scope)
+      pred, is_root = self.scalar(g.pred), self.scalar(g.is_root)
+      if in_loop:
+        # On iterations after the first, root broadcasts ready once its previous consumer finishes.
+        no_wait = self.label()
+        self.emit(RInst("beq", rs1=first, rs2=ZERO, label=no_wait))
+        self.scalar_stack.append({})
+        r_skip, s_skip = self.label(), self.label()
+        self.emit(RInst("beq", rs1=is_root, rs2=ZERO, label=r_skip))
+        self.fw.bcast(ZERO, ZERO, self.li(abi.RECT_ALL | (1 << 24)), self.li(credit), first)
+        self.emit(RInst("label", label=r_skip))
+        self.emit(RInst("beq", rs1=pred, rs2=ZERO, label=s_skip))
+        self.fw.wait(self.li(credit), first)
+        self.emit(RInst("label", label=s_skip))
+        self.scalar_stack.pop()
+        self.emit(RInst("label", label=no_wait))
+      skip_s, skip_r = self.label(), self.label()
+      self.emit(RInst("beq", rs1=pred, rs2=ZERO, label=skip_s))
+      self.scalar_stack.append({})
+      dst_addr = self.op("add", self.address(dst), self.scalar(g.at * src.nbytes))
+      self.fw.send(self.scalar(g.root), dst_addr, self.address(src), self.li(src.nbytes), ZERO, ZERO)
+      self.fw.drain()
+      self.fw.atomic(self.li(flag), self.scalar(g.root | (1 << 24)))
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip_s))
+      self.emit(RInst("beq", rs1=is_root, rs2=ZERO, label=skip_r))
+      self.scalar_stack.append({})
+      self.fw.wait(self.li(flag), self.op("mul", seq, self.li(g.count)))
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=skip_r))
+
   def base(self, field, x, bias=0):
     if x.space == "Dst":
       self.score.configure(field(64 + 16 * self.row(x)))
@@ -964,6 +1069,8 @@ class Emitter(Stream):
           skip.add(idx + 1)
         else:
           self.dma(o)
+      elif o.kind in ("BCAST_L1", "SEND", "GATHER"):
+        self.collective(o)
       elif isinstance(o.arg, InstPlan):
         self.emit_plan(o)
       else:
@@ -981,6 +1088,10 @@ def emit(p):
   credits, traffic = {}, [0, 0]
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
+    if o.kind in ("BCAST_L1", "SEND", "GATHER"):
+      credits[o.id] = ctrl
+      ctrl += 32
+      continue
     if o.kind != "COPY":
       continue
     size = o.src[0].nbytes * prod(trips.get(i, 1) for i in o.scope)
