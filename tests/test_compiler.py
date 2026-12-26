@@ -342,6 +342,75 @@ class TestCompiler(unittest.TestCase):
     p_soft.check()
     self.assertGreaterEqual(disassemble(p_soft.binary.image)[4]["src"].count("tt.MOP"), 2)
 
+  def test_tx_dsl_all_three_triscs(self):
+    from tinybh import tx
+    from tinybh.autogen import cfg
+
+    def raw_unpack_a(p):
+      up = cfg.UNPACK[p.unit]
+      p.cfg(up.x_dim(256), up.z_dim(1))
+      p.base(up.base_addr[0])
+      p.tx(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15), tt.UNPACR(unpacker=p.unit, per_ctx=1, set_dvalid=1, last=1))
+
+    def raw_movd2b(p):
+      # Move Dst directly to SrcB via MOVD2B (zero L1 round-trip!).
+      p.tx(tt.MOVD2B(src=p.src(0), dst=0), tt.SETRWC(release=p.release))
+
+    def raw_sfpu_scale(p):
+      p.tx(
+        tt.SFPLOAD(lreg=0, format=tt.SfpuFormat.FP32, addr=p.src(0)),
+        tt.SFPMAD(a=10, b=0, c=0, dest=0, mode=0),
+        tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=p.row),
+      )
+
+    def raw_pack(p):
+      pc = cfg.PACK.ctx[0]
+      p.cfg(pc.out_fmt(cfg.DF.FLOAT32))
+      p.base(pc.l1_dest_addr)
+      p.tx(tt.SETADCZW(counters=tt.Adc.PACK, mask=5, ch0_z=p.row // 16 % 4), tt.PACR(rows=15, addr_mod=1, last=1))
+
+    @kernel(cores=1)
+    def all_raw(x: Tile[f32, 1], w: Tile[bf16, 1]):
+      d = unpack.dst(noc.read(x[0]))
+      d2 = tx.math(d, raw_sfpu_scale)
+      b = tx.math(d2, raw_movd2b, space="B", dtype=bf16)
+      a = tx.unpack(noc.read(w[0]), raw_unpack_a, space="A")
+      res = fpu.mvmul(dst.zeros(()), b, a)
+      out = dram.alloc(Tile[f32, 1])
+      out[0] = tx.pack(res, raw_pack, dtype=f32)
+      return out
+
+    prog = all_raw.lower()
+    prog.check()
+    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(prog.binary.image)}
+    self.assertIn("UNPACR", tabs["TRISC0"])
+    self.assertIn("MOVD2B", tabs["TRISC1"])
+    self.assertIn("SFPMAD", tabs["TRISC1"])
+    self.assertIn("MVMUL", tabs["TRISC1"])
+    self.assertIn("PACR", tabs["TRISC2"])
+
+    # Safety checks still catch wrong CFG owner and missing DValid on raw unpack!
+    @kernel(cores=1)
+    def bad_owner(x: Tile[f32, 1]):
+      d = tx.math(unpack.dst(noc.read(x[0])), lambda p: (p.cfg(cfg.PACK.read_32b(1)), p.tx(tt.ZEROACC(mode=1, fp32=1))))
+      out = dram.alloc(x)
+      out[0] = pack(d)
+      return out
+
+    with self.assertRaisesRegex(ValueError, "wrong owner"):
+      bad_owner.lower()
+
+    @kernel(cores=1)
+    def missing_dvalid(x: Tile[bf16, 1]):
+      a = tx.unpack(noc.read(x[0]), lambda p: p.tx(tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=0, last=1)), space="A")
+      b = unpack.b(noc.read(x[0]))
+      out = dram.alloc(Tile[f32, 1])
+      out[0] = pack(fpu.mvmul(dst.zeros(()), b, a))
+      return out
+
+    with self.assertRaisesRegex(ValueError, "DValid"):
+      missing_dvalid.lower()
+
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):

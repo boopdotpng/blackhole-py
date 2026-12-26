@@ -190,7 +190,7 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
   if p_select is None:
     return []
   from tinybh.autogen import cfg
-  from tinybh.compiler.select import LanePlan, MatrixPlan, MovePlan, fmt
+  from tinybh.compiler.select import LanePlan, MatrixPlan, MovePlan, RawPlan, fmt
   from tinybh.dtype import dtypes
 
   users: dict[int, list] = {}
@@ -200,7 +200,9 @@ def _extract_precisions(p_select) -> list[dict[str, Any]]:
 
   notes = []
   for o in p_select.ops:
-    if o.kind == "MOVE" and isinstance(o.arg, MovePlan) and o.arg.source is not o.arg.target:
+    if isinstance(o.arg, RawPlan):
+      notes.append(dict(op=o.id, kind="info", msg=f"{o.arg} (custom Tensix)", origin=_short_origin(o.origin)))
+    elif o.kind == "MOVE" and isinstance(o.arg, MovePlan) and o.arg.source is not o.arg.target:
       # Only flag narrowing/truncation (never widening like bf16 -> f32).
       if o.arg.source is dtypes.f32 and o.arg.target is dtypes.tf32:
         mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))

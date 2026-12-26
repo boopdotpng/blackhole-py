@@ -8,8 +8,9 @@ from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 
 from . import lregs as lr
+from .dsl import RawOp
 from .hazard import check_words
-from .uop import MATH
+from .uop import MATH, PACK, UNPACK
 
 
 def fmt(dt):
@@ -30,20 +31,86 @@ class MatrixPlan:
     return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}{tag}"
 
 
-class Expansion:
-  """Raw Tensix builder for impl= overrides. p.row is relocated to the allocated Dst row."""
+class TxBuilder:
+  """Raw Tensix + CFG builder for tx.* and impl= overrides across TRISC0/1/2."""
 
-  row = 1024
+  def __init__(self, role, *, row=0, src_rows=(), release=0, faces=1, rows=16, fidelity=1, unit=0):
+    self.role, self.row, self._src_rows = role, row, src_rows
+    self.release, self.faces, self.rows, self.fidelity, self.unit = release, faces, rows, fidelity, unit
+    self.actions = []
 
-  def __init__(self, release, *, faces=1, rows=16, fidelity=1):
-    self.release, self.faces, self.rows, self.fidelity = release, faces, rows, fidelity
-    self.words, self.cfgs = [], []
-
-  def tx(self, *words):
-    self.words.extend(words)
+  def src(self, i=0):
+    return self._src_rows[i]
 
   def cfg(self, *settings):
-    self.cfgs.extend(settings)
+    self.actions.append(("cfg", settings))
+
+  def base(self, field, src_idx=0):
+    self.actions.append(("base", field, src_idx))
+
+  def tx(self, *words):
+    self.actions.append(("tx", words))
+
+
+@dataclass(frozen=True)
+class RawPlan:
+  kind: str
+  fn: object
+  release: int = 0
+  inplace: bool = False
+  config: tuple = ()
+  cfg_fields: tuple = ()
+  custom: bool = True
+
+  def __repr__(self):
+    rel = f" release={('-', 'A', 'B', 'AB')[self.release]}" if self.release else ""
+    return f"raw {self.kind}{rel}"
+
+
+def _check_raw(op, fn, role, *, release=0, following=None, fidelity=1, base_config=(), inplace=False, kind="raw"):
+  (out,) = op.dst
+  following = following or {}
+  src_dsts = sum(x.space == "Dst" for x in op.src)
+  b = TxBuilder(role, row=0, src_rows=(0,) * src_dsts, release=release, faces=out.faces, rows=out.rows, fidelity=fidelity, unit=int(out.space == "B"))
+  fn(b)
+  words, cfg_fields, released, non_nops, sets_dvalid = [], [], 0, 0, False
+  max_off = out.faces * 16
+  for act in b.actions:
+    if act[0] == "cfg":
+      for f, _ in act[1]:
+        if f.space is cfg.C and f.owner not in (-1, role - 2):
+          raise ValueError(f"{op.origin}: wrong owner for {f.name}")
+        cfg_fields.append(f)
+    elif act[0] == "base":
+      cfg_fields.append(act[1])
+    else:
+      for word in act[1]:
+        if not isinstance(word, tt.Tensix):
+          raise ValueError(f"{op.origin}: invalid TX {word!r}")
+        words.append(word)
+        if word == tt.NOP():
+          continue
+        non_nops += 1
+        if getattr(word, "set_dvalid", 0):
+          sets_dvalid = True
+        w_rel = getattr(word, "release", 0)
+        if role == MATH:
+          if extra := w_rel & ~release:
+            nxt = following["B" if extra & 2 else "A"]
+            raise ValueError(f"{op.origin}: early release before mvmul #{nxt.id} at {nxt.origin}")
+          if released & w_rel:
+            raise ValueError(f"{op.origin}: duplicate bank release in impl")
+          released |= w_rel
+          if out.space == "Dst" and hasattr(word, "dst") and not 0 <= word.dst < max_off:
+            raise ValueError(f"{op.origin}: dst {word.dst} outside [p.row, p.row+{max_off})")
+  if not non_nops:
+    raise ValueError(f"{op.origin}: impl changes fidelity phases, address modifiers or bank release")
+  if role == MATH and released != release:
+    raise ValueError(f"{op.origin}: impl changes fidelity phases, address modifiers or bank release")
+  if role == UNPACK and out.space in ("A", "B") and not sets_dvalid:
+    raise ValueError(f"{op.origin}: raw unpack into Src{out.space} must set DValid")
+  check_words(words)
+  return RawPlan(kind, fn, release=release, inplace=inplace, config=base_config, cfg_fields=tuple(cfg_fields))
 
 
 def matrix(op, release, following):
@@ -69,42 +136,9 @@ def matrix(op, release, following):
       tt.MVMUL(addr_mod=4 if i % half else 5 if i % (half * a.faces) else 3 if i < blocks else 6) for i in range(1, blocks + 1)
     ] * phases
   body[-1] = body[-1].replace(addr_mod=2, release=release)
-  custom = False
   if op.arg.impl:
-    p = Expansion(release, faces=out.faces, rows=out.rows, fidelity=phases)
-    op.arg.impl(p)
-    released, relocated, non_nops = 0, [], 0
-    max_off = out.faces * 16
-    for word in p.words:
-      if not isinstance(word, tt.Tensix):
-        raise ValueError(f"{op.origin}: invalid TX {word!r}")
-      if word == tt.NOP():
-        relocated.append(word)
-        continue
-      non_nops += 1
-      w_rel = getattr(word, "release", 0)
-      if extra := w_rel & ~release:
-        nxt = following["B" if extra & 2 else "A"]
-        raise ValueError(f"{op.origin}: early release before mvmul #{nxt.id} at {nxt.origin}")
-      if released & w_rel:
-        raise ValueError(f"{op.origin}: duplicate bank release in impl")
-      released |= w_rel
-      if hasattr(word, "dst"):
-        if not p.row <= word.dst < p.row + max_off:
-          raise ValueError(f"{op.origin}: dst {word.dst} outside [p.row, p.row+{max_off})")
-        word = word.replace(dst=word.dst - p.row)
-      elif isinstance(word, tt.SfpuMem) and word.addr >= p.row:
-        if word.addr >= p.row + max_off:
-          raise ValueError(f"{op.origin}: sfpu addr {word.addr} outside [p.row, p.row+{max_off})")
-        word = word.replace(addr=word.addr - p.row)
-      relocated.append(word)
-    if not non_nops or released != release:
-      raise ValueError(f"{op.origin}: impl changes fidelity phases, address modifiers or bank release")
-    check_words(relocated)
-    config = (*config, *p.cfgs)
-    body = relocated
-    custom = True
-  return MatrixPlan(op.arg.kind, phases, release, config, tuple(body), custom=custom)
+    return _check_raw(op, op.arg.impl, MATH, release=release, following=following, fidelity=phases, base_config=config, inplace=op.arg.kind == "mma", kind=op.arg.kind)
+  return MatrixPlan(op.arg.kind, phases, release, config, tuple(body))
 
 
 @dataclass(frozen=True)
@@ -160,10 +194,35 @@ def select(p):
         if x.id not in users:
           raise ValueError(f"{op.origin}: unused Src{x.space} would leave DValid set")
         banks[x.space] = op
-      if fmt(x.dtype) not in cfg.DTYPE_FMT:
-        raise TypeError(f"unsupported unpack format {x.dtype}")
-      target = dtypes.tf32 if x.space != "Dst" and x.dtype is dtypes.f32 else x.dtype
-      selected[op.id] = MovePlan(op.arg, x.dtype, target)
+      if isinstance(op.arg, RawOp):
+        selected[op.id] = _check_raw(op, op.arg.fn, UNPACK, kind="unpack")
+      else:
+        if fmt(x.dtype) not in cfg.DTYPE_FMT:
+          raise TypeError(f"unsupported unpack format {x.dtype}")
+        target = dtypes.tf32 if x.space != "Dst" and x.dtype is dtypes.f32 else x.dtype
+        selected[op.id] = MovePlan(op.arg, x.dtype, target)
+    elif op.kind == "PACK" and isinstance(op.arg, RawOp):
+      selected[op.id] = _check_raw(op, op.arg.fn, PACK, kind="pack")
+    elif op.kind == "RAW_TX":
+      release, borrowed = 0, {}
+      for x in op.src:
+        if x.space in ("A", "B"):
+          bit = 2 if x.space == "B" else 1
+          if x.space not in banks or banks[x.space].dst[0] is not x:
+            raise ValueError(f"{op.origin}: expected current Src{x.space} handle")
+          if (op.id, x.id) in following:
+            borrowed[x.space] = following[op.id, x.id]
+          else:
+            release |= bit
+            del banks[x.space]
+      (out,) = op.dst
+      if out.space in ("A", "B"):
+        if out.space in banks:
+          raise ValueError(f"{op.origin}: overwriting live Src{out.space}")
+        if out.id not in users:
+          raise ValueError(f"{op.origin}: unused Src{out.space} would leave DValid set")
+        banks[out.space] = op
+      selected[op.id] = _check_raw(op, op.arg.fn, MATH, release=release, following=borrowed, inplace=op.arg.inplace, kind="math")
     elif op.kind == "FPU":
       release, borrowed = 0, {}
       for x, bit in zip(op.src[-2:], (2, 1)):
@@ -178,10 +237,11 @@ def select(p):
     elif banks and op.kind in ("RANGE", "IF", "END", "ELSE"):
       raise ValueError(f"{op.origin}: bank lifetime crosses control boundary")
     if op.role == MATH or op.kind in ("MOVE", "PACK"):
+      is_raw = isinstance(selected.get(op.id), RawPlan)
       for x in (*op.src, *op.dst):
-        if x.space == "Dst" and x.dtype is not dtypes.f32:
+        if not is_raw and x.space == "Dst" and x.dtype is not dtypes.f32:
           raise TypeError("current Dst path requires f32")
-        if x.valid and op.kind in ("FPU", "PACK"):
+        if not is_raw and x.valid and op.kind in ("FPU", "PACK"):
           raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)
   return replace(p, stage="select", ops=tuple(_fuse(ops, users)))

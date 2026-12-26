@@ -70,11 +70,11 @@ def _coalesce(p):
       changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
       saved = [copy(x) if group(x) in changed else x for x in o.src]
       o = replace(o, src=tuple(copy(x, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
-    elif o.kind == "FPU" and o.arg.kind == "mma":
-      x, *banks = o.src
+    elif (o.kind == "FPU" and o.arg.kind == "mma") or (o.kind == "RAW_TX" and o.arg.inplace and o.src and o.src[0].space == "Dst"):
+      x, *rest = o.src
       acc = x if dies(x) else copy(x)
       groups[o.dst[0].id] = group(acc)
-      o = replace(o, src=(acc, *banks))
+      o = replace(o, src=(acc, *rest))
     elif o.kind == "MAP" and o.src and dies(o.src[0]):
       groups[o.dst[0].id] = group(o.src[0])
     ops.append(o)

@@ -9,7 +9,7 @@ from tinybh.dtype import dtypes
 from tinybh.runtime import abi
 
 from .hazard import Scoreboard, check_words
-from .select import fmt
+from .select import RawPlan, TxBuilder, fmt
 from .split import COUNTERS, check_streams, semaphore
 from .uop import BRISC, MATH, UNPACK
 
@@ -146,6 +146,8 @@ class Emitter(Stream):
     """Static CFG sets and dynamically-WRCFG'd fields for a TRISC op (for loop-invariant CFG hoisting)."""
     if o.exact is not None:
       return (), ()
+    if isinstance(o.arg, RawPlan):
+      return o.arg.config, o.arg.cfg_fields
     if o.kind == "MOVE":
       x, y = o.src[0], o.dst[0]
       if o.arg.transform == "widen":
@@ -207,9 +209,9 @@ class Emitter(Stream):
       return True
     # Pure single-engine FPU/UNPACK/PACK loops with no CFG writes or counter signals need no boundary drain.
     if self.role == MATH:
-      return any(b.kind in ("MAP", "REDUCE") and b.arg != "zeroacc" for b in body_ops) or any(
-        b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter" for b in body_ops
-      )
+      return any(
+        (b.kind in ("MAP", "REDUCE") and b.arg != "zeroacc") or b.kind == "RAW_TX" for b in body_ops
+      ) or any(b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter" for b in body_ops)
     return True
 
   def region(self, o, body_ops=()):
@@ -379,9 +381,29 @@ class Emitter(Stream):
       tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader | tt.Wait.THCON), tt.WRCFG(gpr=reg, word=field.word), tt.NOP(), tt.NOP()
     )
 
+  def _emit_raw(self, o, plan):
+    if plan.config:
+      self.score.configure(*plan.config)
+    (out,) = o.dst
+    row = self.row(out) if out.space == "Dst" else 0
+    src_rows = tuple(self.row(x) for x in o.src if x.space == "Dst")
+    b = TxBuilder(self.role, row=row, src_rows=src_rows, release=plan.release, faces=out.faces, rows=out.rows, unit=int(out.space == "B"))
+    plan.fn(b)
+    for act in b.actions:
+      if act[0] == "cfg":
+        self.score.configure(*act[1])
+      elif act[0] == "base":
+        target = o.src[act[2]] if self.role == UNPACK else out
+        self.base(act[1], target)
+      else:
+        self.score.tx(*act[1])
+
   def unpack(self, o):
     if o.exact is not None:
       self.score.tx(*o.exact)
+      return
+    if isinstance(o.arg, RawPlan):
+      self._emit_raw(o, o.arg)
       return
     x, y = o.src[0], o.dst[0]
     if o.arg.transform == "widen":
@@ -439,6 +461,9 @@ class Emitter(Stream):
   def pack(self, o):
     if o.exact is not None:
       self.score.tx(*o.exact)
+      return
+    if isinstance(o.arg, RawPlan):
+      self._emit_raw(o, o.arg)
       return
     x, y = o.src[0], o.dst[0]
     pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
@@ -555,21 +580,15 @@ class Emitter(Stream):
     if o.exact is not None:
       self.score.tx(*o.exact)
       return
+    if isinstance(o.arg, RawPlan):
+      self._emit_raw(o, o.arg)
+      return
     (x,) = o.dst
     row = self.row(x)
     self.score.configure(cfg.MATH.fp32_dst_acc(1))
     if o.kind == "FPU":
       self.score.configure(*o.arg.config)
-      self.score.tx(
-        *(
-          w.replace(dst=row + w.dst)
-          if hasattr(w, "dst")
-          else w.replace(addr=row + w.addr)
-          if isinstance(w, tt.SfpuMem) and o.arg.custom
-          else w
-          for w in o.arg.words
-        )
-      )
+      self.score.tx(*(w.replace(dst=row + w.dst) if hasattr(w, "dst") else w for w in o.arg.words))
     elif o.arg == "zeroacc":
       self.score.tx(*(tt.ZEROACC(mode=1, fp32=1, where=row // 16 + i) for i in range(x.faces)))
     elif o.kind == "REDUCE":
@@ -617,7 +636,7 @@ class Emitter(Stream):
 
   def run(self, stream):
     # Initialize MATH dst_offset once (never mutated by current single-half Dst lowering).
-    if self.role == MATH and any(o.kind in ("FPU", "MAP", "REDUCE") or (o.kind == "MOVE" and o.arg.transform == "widen") for o in stream):
+    if self.role == MATH and any(o.kind in ("FPU", "MAP", "REDUCE", "RAW_TX") or (o.kind == "MOVE" and o.arg.transform == "widen") for o in stream):
       self.score.configure(cfg.THREAD.dst_offset(0))
     # A single SFPU body owns all LRegs. Its constants and macro templates
     # survive every trip, including skipped branches and intervening FPU work.
@@ -648,7 +667,7 @@ class Emitter(Stream):
         self.unpack(o)
       elif o.kind == "PACK":
         self.pack(o)
-      elif o.kind in ("MAP", "FPU", "REDUCE"):
+      elif o.kind in ("MAP", "FPU", "REDUCE", "RAW_TX"):
         self.compute(o)
       else:
         raise ValueError(f"unhandled {o.kind}")

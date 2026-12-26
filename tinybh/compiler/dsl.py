@@ -263,7 +263,14 @@ class dst:
     return t.emit("MAP", dst=(t.new("Dst", _tuple(shape), dtype, face),), arg="zero", role=MATH)
 
 
-def _move(space, x, T=False):
+@dataclass(frozen=True)
+class RawOp:
+  kind: str
+  fn: object
+  inplace: bool = False
+
+
+def _move(space, x, T=False, impl=None):
   t = _current.get()
   if x.space != "L1":
     raise TypeError("unpack requires L1")
@@ -271,22 +278,23 @@ def _move(space, x, T=False):
     raise ValueError("transpose requires full SrcA faces")
   if space in ("A", "B") and x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES):
     raise ValueError(f"too many faces for Src{space}")
-  return t.emit("MOVE", (x,), (t.like(x, space),), "transpose" if T else "unpack", UNPACK)
+  arg = RawOp("unpack", impl) if impl is not None else ("transpose" if T else "unpack")
+  return t.emit("MOVE", (x,), (t.like(x, space),), arg, UNPACK)
 
 
 class unpack:
   @staticmethod
-  def a(x, T=False):
-    return _move("A", x, T)
+  def a(x, T=False, *, impl=None):
+    return _move("A", x, T, impl)
 
   @staticmethod
-  def b(x):
-    return _move("B", x)
+  def b(x, *, impl=None):
+    return _move("B", x, False, impl)
 
   @staticmethod
-  def dst(x):
-    if x.space == "L1" and x.dtype is dtypes.f32:
-      return _move("Dst", x)
+  def dst(x, *, impl=None):
+    if x.space == "L1" and (x.dtype is dtypes.f32 or impl is not None):
+      return _move("Dst", x, False, impl)
     if x.space == "L1":
       x = unpack.a(x)
     if x.space != "A":
@@ -349,7 +357,9 @@ class sfpu:
   sigmoid_fast, silu_fast, tanh_fast, gelu_fast = map(_unary, ("sigmoid_fast", "silu_fast", "tanh_fast", "gelu_fast"))
 
   @staticmethod
-  def map(fn, *xs):
+  def map(fn, *xs, impl=None):
+    if impl is not None:
+      return tx.math(xs, impl, inplace=bool(xs and xs[0].space == "Dst"))
     from . import lregs as lr
 
     expr = fn(*(lr.LParam(i, x.dtype) for i, x in enumerate(xs)))
@@ -388,15 +398,50 @@ def log(x):
   return sfpu.log2(x) * 0.6931471805599453
 
 
-def pack(x, *, dtype=None, pin=None, stages=1, relu=False):
+def pack(x, *, dtype=None, pin=None, stages=1, relu=False, impl=None):
   if x.space != "Dst":
     raise TypeError("pack expects Dst")
   if type(stages) is not int or stages < 1:
     raise ValueError("invalid ring depth")
   t = _current.get()
-  if dtype is dtypes.bf16 and x.dtype is dtypes.f32:
+  if impl is None and dtype is dtypes.bf16 and x.dtype is dtypes.f32:
     x = lane_map("round_bf16", x)
-  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, pin=pin, stages=stages),), relu, PACK)
+  arg = RawOp("pack", impl) if impl is not None else relu
+  return t.emit("PACK", (x,), (t.like(x, "L1", dtype=dtype or x.dtype, pin=pin, stages=stages),), arg, PACK)
+
+
+class tx:
+  """Raw Tensix instruction blocks inside a functional SSA @kernel (100% ISA access with compiler SYNC/placement)."""
+
+  @staticmethod
+  def unpack(x, fn, *, space="A", dtype=None, shape=None, rows=None):
+    if x.space != "L1":
+      raise TypeError("tx.unpack requires an L1 input")
+    if space not in ("A", "B", "Dst"):
+      raise ValueError("tx.unpack space must be 'A', 'B', or 'Dst'")
+    t = _current.get()
+    out = t.new(space, _tuple(shape) if shape is not None else x.shape, dtype or x.dtype, rows or x.rows, valid=x.valid)
+    return t.emit("MOVE", (x,), (out,), RawOp("unpack", fn), UNPACK)
+
+  @staticmethod
+  def math(inputs, fn, *, out=None, space="Dst", dtype=dtypes.f32, shape=None, rows=None, inplace=False):
+    t = _current.get()
+    srcs = _tuple(inputs) if inputs is not None else ()
+    if any(not isinstance(x, MemRef) or x.space not in ("Dst", "A", "B") for x in srcs):
+      raise TypeError("tx.math inputs must be Dst, SrcA, or SrcB values")
+    if isinstance(out, Buffer):
+      out_ref = t.new(space, out.shape, out.dtype, out.face[0], valid=out.valid)
+    elif out is not None:
+      out_ref = t.new(space, _tuple(out), dtype, rows or 16)
+    elif srcs:
+      out_ref = t.new(space, _tuple(shape) if shape is not None else srcs[0].shape, dtype, rows or srcs[0].rows, valid=srcs[0].valid)
+    else:
+      out_ref = t.new(space, _tuple(shape) if shape is not None else (), dtype, rows or 16)
+    return t.emit("RAW_TX", srcs, (out_ref,), RawOp("math", fn, inplace=inplace), MATH)
+
+  @staticmethod
+  def pack(x, fn, *, dtype=None, pin=None, stages=1):
+    return pack(x, dtype=dtype, pin=pin, stages=stages, impl=fn)
 
 
 class Kernel:
