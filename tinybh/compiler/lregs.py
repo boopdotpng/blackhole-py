@@ -61,10 +61,10 @@ class LaneExpr:
       raise TypeError("SFPU division requires a floating value")
     if type(other) in (int, float):
       return x * (1.0 / other)
-    return x * recip(self._wrap(other, x.dtype).cast(dtypes.f32))
+    return x * LUnary("recip", self._wrap(other, x.dtype).cast(dtypes.f32), dtypes.f32)
 
   def __rtruediv__(self, other):
-    inv = recip(self._as_lane().cast(dtypes.f32))
+    inv = LUnary("recip", self._as_lane().cast(dtypes.f32), dtypes.f32)
     return inv if type(other) in (int, float) and other == 1 else other * inv
 
   def stoch_round(self, dtype: DType) -> LaneExpr:

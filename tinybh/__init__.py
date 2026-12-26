@@ -15,7 +15,8 @@ _compiler_exports = ("kernel", "raw_kernel", "rows", "cols", "Broadcast", "Tile"
 _math_exports = ("exp", "exp2", "log2", "recip", "sqrt", "rsqrt", "sigmoid", "silu", "tanh", "gelu",
                  "recip_fast", "exp_fast", "exp2_fast", "rsqrt_fast", "sigmoid_fast", "silu_fast", "tanh_fast", "gelu_fast")
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
-_verify_exports = ("SpecGraph", "Tensor", "UOp", "function", "lower_inline", "lower_spec", "param")
+_verify_exports = ("SpecGraph", "Tensor", "UOp", "function", "lower_inline", "lower_spec", "param",
+                   "trace", "check", "compare", "EQUAL", "DIFFERENT", "UNKNOWN", "PROBED_OK")
 
 def __getattr__(name:str):
   if name in _math_exports:

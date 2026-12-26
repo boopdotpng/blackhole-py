@@ -39,6 +39,7 @@ from .uop import (
 )
 
 _current = ContextVar("kernel_trace")
+_trace_hook = ContextVar("kernel_trace_hook", default=None)
 
 
 def _origin():
@@ -721,6 +722,8 @@ class Kernel:
     print(self.lower(*args, **kwargs).summary())
 
   def __call__(self, *args, **kwargs):
+    if (hook := _trace_hook.get()) is not None:
+      return hook(self, args, kwargs)
     graph = _capture.get()
     if graph is not None:
       return self._enqueue(graph, args, kwargs, False)
