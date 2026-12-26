@@ -15,6 +15,7 @@ from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import AddrSpace, BoundedDType, DTypeUnion, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime import P150, CommandGraph, get_card
+from tinybh.runtime.abi import RECT_ALL
 from tinybh.runtime.buffer import ROW_MAJOR, TILED, Buffer
 from tinybh.runtime.graph import Param, _capture
 
@@ -27,6 +28,7 @@ from .uop import (
   UNPACK,
   KernelProgram,
   MemRef,
+  Multicast,
   Op,
   Region,
   alu,
@@ -56,6 +58,7 @@ class Trace:
     self.ops, self.scope = [], ()
     self.ids, self.owner = count(), object()
     self.inputs, self.outputs, self.params = [], [], []
+    self.zero_init = {}
 
   def new(self, space, shape, dtype, rows=16, **kw):
     if rows not in FACE_ROWS or any(type(n) is not int or n <= 0 for n in shape):
@@ -114,12 +117,41 @@ def _yield(r, xs, expected):
   _current.get().emit("YIELD", xs, arg=r)
 
 
+def _blocks(t, r, prev, body):
+  """A single symbolic yield must cover each block of the carry exactly once."""
+  block = next(body, None)
+  uses = [o for o in t.ops[r.opener + 1:] if any(x.id == prev.id for x in o.src)]
+  if len(uses) != 1 or uses[0].kind != "PACK" or uses[0].dst[0] is not block or uses[0].scope != t.scope:
+    raise ValueError("yield the matching pack(add=prev[...]) once")
+  region = [t.ops[i] for i in t.scope[len(prev.scope):]]
+  if any(o.kind != "RANGE" or o.arg.bound.op != "const" for o in region):
+    raise ValueError("block yields require static loops")
+  if prev.shape != (*[o.arg.bound.arg for o in region], *block.shape) or prev[tuple(o.arg.index for o in region)].offset is not block.offset:
+    raise ValueError("yield each L1 block once in dense loop order")
+  t.emit("YIELD", (block,), arg=r)
+  done = object()
+  if next(body, done) is not done or t.scope != prev.scope or any(x.id == prev.id for o in t.ops[uses[0].id + 1:] for x in o.src):
+    raise ValueError("expected one symbolic block yield and no reuse of the carry")
+
+
 def fold(n, init, fn):
   t, initial = _current.get(), _tuple(init)
+  zero = isinstance(init, Buffer) and init.space == AddrSpace.LOCAL
+  if zero:
+    if val(n).vmin < 1 or init.layout != TILED or init.valid or init.mem is not None:
+      raise ValueError("zero-initialized L1 fold needs a nonempty range and a tiled descriptor")
+    initial = (t.emit("INIT", dst=(t.new("L1", init.shape, init.dtype, init.face[0]),)),)
   if not initial or any(not isinstance(x, MemRef) or x.space not in ("Dst", "L1") or x.row_major for x in initial):
     raise TypeError("fold expects Dst values or tiled L1 accumulators")
   r, args = t.begin("RANGE", n, initial)
+  if zero:
+    t.zero_init[args[0].id] = r.index
   result = fn(r.index, *args)
+  if inspect.isgenerator(result) and not isinstance(init, tuple) and args[0].space == "L1":
+    _blocks(t, r, args[0], result)
+    return t.end(r, initial)[0]
+  if zero:
+    raise TypeError("a zero-initialized L1 fold must yield its packed blocks")
   if isinstance(result, tuple) != isinstance(init, tuple):
     raise TypeError("fold body must preserve tuple structure")
   _yield(r, _tuple(result), initial)
@@ -237,16 +269,91 @@ class dram:
     return x
 
 
+def coord(x, y):
+  return val(x), val(y)
+
+
+def _physical(x, y):
+  return ((y + 2) << 6) + x + where(x < 7, 1, 3)
+
+
+def rect(x, y, w, h, *, root, noc=0):
+  return _Group(coord(*root), noc, tuple(map(val, (x, y, w, h))))
+
+
+def all_cores(noc=1, *, root=(0, 0)):
+  return _Group(coord(*root), noc, ())
+
+
+@dataclass(frozen=True)
+class _Group:
+  root: tuple
+  noc: int
+  bounds: tuple
+
+  def route(self, t, source):
+    if type(self.noc) is not int or self.noc not in (0, 1):
+      raise ValueError("expected NoC 0 or 1")
+    # Specialize only the worker coordinates. Index and Param expressions
+    # must then be identical across the group, including the trip counts.
+    def local(v):
+      if v.op == "special":
+        return val(env[v.arg])
+      if not v.src:
+        return v
+      if v.op == "clamp":
+        return local(v.src[0]).clamp(v.src[1].arg, v.src[2].arg)
+      return alu(v.op, *map(local, v.src))
+
+    groups = {}
+    for i in range(t.cores):
+      cx, cy = divmod(i, t.grid.rows)
+      env = {"id": i, "x": cx, "y": cy}
+      coords = [local(v) for v in (*self.root, *self.bounds)]
+      if any(v.op != "const" for v in coords):
+        raise ValueError("multicast topology must be fixed per worker")
+      rx, ry, *bounds = [v.arg for v in coords]
+      if bounds:
+        x, y, w, h = bounds
+        if not (0 <= x <= rx < x+w <= t.grid.cols and 0 <= y <= ry < y+h <= t.grid.rows
+                and x <= cx < x+w and y <= cy < y+h and (x+w-1)*t.grid.rows + y+h <= t.cores):
+          raise ValueError("multicast rectangle must contain the caller, root and only active workers")
+      key = rx, ry
+      spec = (bounds, local(source.offset), *(local(t.ops[max(k, ~k)].arg.bound) for k in t.scope))
+      if key in groups:
+        expected, members = groups[key]
+        if bounds != expected[0] or any(a is not b for a,b in zip(spec[1:], expected[1:])):
+          raise ValueError("multicast members disagree on source, shape or control flow")
+        members.add((cx, cy))
+      else:
+        groups[key] = spec, {(cx, cy)}
+    for (rx, ry), (spec, members) in groups.items():
+      if (rx, ry) not in members or len(members) != (spec[0][2] * spec[0][3] if self.bounds else t.cores):
+        raise ValueError("incomplete multicast group")
+    rx, ry = self.root
+    if self.bounds:
+      x, y, w, h = self.bounds
+      route = _physical(x, y) | (_physical(x+w-1, y+h-1) << 12)
+      peers = w*h - 1
+    else:
+      route, peers = val(RECT_ALL), val(t.cores-1)
+    niu = self.noc << 24
+    return Multicast((core.x == rx) & (core.y == ry), _physical(rx, ry) | niu, route | niu, peers, self.noc)
+
+
 class noc:
   @staticmethod
-  def read(x, *, stages=None):
+  def read(x, *, stages=None, multicast=None):
     t = _current.get()
     if x.space != "DRAM" or any(o.id == x.id for o in t.outputs):
       raise ValueError("expected immutable DRAM input")
     depth = stages if stages is not None else (2 if t.scope else 1)
     if type(depth) is not int or depth < 1:
       raise ValueError("invalid ring depth")
-    return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth),), "read", BRISC)
+    if multicast is not None and not isinstance(multicast, _Group):
+      raise TypeError("expected rect(...) or all_cores(...)")
+    route = multicast.route(t, x) if multicast is not None else None
+    return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth),), route or "read", route.noc if route else BRISC)
 
   @staticmethod
   def write(x, *, to=None):
@@ -258,7 +365,7 @@ class noc:
       raise ValueError("inputs are immutable")
     if x.row_major:
       raise ValueError("cannot write row-major data to tiled DRAM")
-    if x.pitch != 1:
+    if x.pitch != 1 or to.row_pitch:
       raise ValueError("expected contiguous DMA source")
     if x.space != "L1" or (x.faces, x.rows, x.dtype) != (to.faces, to.rows, to.dtype):
       raise TypeError("write shape or dtype mismatch")
@@ -494,7 +601,7 @@ def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
     raise TypeError("expected TILED or ROW_MAJOR")
   if layout is ROW_MAJOR and len(x.shape) > 1 and x.faces != x.shape[-1]:
     raise ValueError("row-major pack expects a horizontal strip of faces")
-  accumulate = None
+  accumulate, blocked = None, False
   if add is not None:
     add, pred = add if isinstance(add, tuple) else (add, True)
     accumulate = val(pred)
@@ -503,12 +610,18 @@ def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
       raise ValueError("expected an accumulation predicate")
     if not isinstance(add, MemRef) or add.space != "L1" or add.row_major or layout is not TILED or stages != 1:
       raise TypeError("pack(add=...) expects a tiled L1 accumulator")
+    blocked = add.scope != t.scope or add.id in t.zero_init
+    if add.id in t.zero_init:
+      accumulate = accumulate & (t.zero_init[add.id] > 0)
     dtype = dtype or add.dtype
     if dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16) or (x.shape, x.rows, dtype) != (add.shape, add.rows, add.dtype):
       raise TypeError("L1 accumulation requires matching FP32, BF16 or FP16 tiles")
-  if dtype is dtypes.bf16 and x.dtype is dtypes.f32:
+  # Block accumulators use the hardware BF16 conversion at the L1 adder.
+  if dtype is dtypes.bf16 and x.dtype is dtypes.f32 and not blocked:
     x = lane_map("round_bf16", x)
   out = t.like(x, "L1", dtype=dtype or x.dtype, stages=stages, row_major=layout is ROW_MAJOR)
+  if blocked:
+    out = replace(out, offset=add.offset)
   return t.emit("PACK", (x,) if add is None else (x, add), (out,), (relu, accumulate), PACK)
 
 

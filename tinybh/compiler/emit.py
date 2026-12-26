@@ -4,17 +4,19 @@ from contextvars import ContextVar
 from dataclasses import replace
 from enum import Enum
 from functools import partial, update_wrapper
+from math import prod
 from types import FunctionType
 
 from tinybh.asm import S0, ZERO, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg
 from tinybh.autogen import tensix as tt
+from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 
 from .hazard import Scoreboard, check_words
 from .select import InstPlan
 from .split import COUNTERS, check_streams, semaphore
-from .uop import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base
+from .uop import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Multicast, val
 
 _raw_stream: ContextVar["Stream | None"] = ContextVar("_raw_stream", default=None)
 _TENSIX_OPS = {
@@ -275,9 +277,14 @@ def raw_kernel(fn=None, *, cores=None, ctrl=None, scratch=()):
   return RawKernel(fn, cores=cores, ctrl=ctrl, scratch=scratch)
 
 
+def _depends(v, index):
+  return v is index or any(_depends(s, index) for s in v.src)
+
+
 class Emitter(Stream):
-  def __init__(self, p, role):
+  def __init__(self, p, role, credits):
     super().__init__(role)
+    self.credits = credits
     self.p = p
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
     self.args.update({i: self.args[s.output] for i, s in p.placement.items() if s.output is not None})
@@ -288,6 +295,7 @@ class Emitter(Stream):
     self.dma_dirty, self.region_dirty, self.region_forget = False, [], []
     self.replay_body, self.mop_cfg = None, None
     self.hoisted_bases = set()
+    self.stepped = {}
     self.branches = {o.id for o in p.ops if o.kind == "IF"}
 
   def _drain_dma(self):
@@ -362,6 +370,75 @@ class Emitter(Stream):
   def _is_static_l1(self, x):
     return x.id not in self.args and (self.p.placement[x.id].index is None or self.p.placement[x.id].depth == 1) and x.offset.op == "const"
 
+  def _step_unpack(self, r, ops):
+    """Set up both operands once, then let DValid pace the K loop."""
+    if (self.role != UNPACK or r.index is None or r.bound.op != "const" or r.bound.arg < 2
+        or len(ops) != 2 or any(o.kind != "MOVE" for o in ops) or {o.dst[0].space for o in ops} != {"A", "B"}):
+      return False
+    walks = []
+    for o in ops:
+      x = o.src[0]
+      if x.rows != 16:
+        return False
+      if x.pitch == 1 and not _depends(x.offset, r.index):
+        walks.append((x, None))
+        continue
+      start, step = x.offset.src if x.offset.op == "add" else (val(0), x.offset)
+      stride = x.faces if x.pitch == 1 else 1
+      k = step.src[0] if step.op == "mul" and step.src[1] is val(stride) else step
+      cycle = k.op == "rem" and k.src[0] is r.index and k.src[1].op == "const"
+      n = k.src[1].arg if cycle else r.bound.arg
+      if (x.nbytes * n > 1 << 18 or n > 255 or step is not k * stride or _depends(start, r.index)
+          or (x.pitch != 1 and x.pitch != n)
+          or not (cycle or k is r.index) or (cycle and x.dtype in dtypes.bfps)):
+        return False
+      walks.append((replace(x, offset=start), k))
+
+    counters, reads = [], []
+    both = tt.Adc.UNPACK0 | tt.Adc.UNPACK1
+    self.score.tx(tt.SETADCZW(counters=both, mask=15), tt.SETADCXY(counters=both, mask=11))
+    for o, (x, k) in zip(ops, walks):
+      self.score.configure(*o.arg.cfg)
+      base, zw, _, xx, *unpacks = o.arg.body
+      read = unpacks[-1]
+      unit = read.unpacker
+      up = cfg.UNPACK[unit]
+      bfp = k is not None and x.dtype in dtypes.bfps
+      self.base(base.field, x, bias=x.nbytes // 16 if bfp else 0)
+      self.score.tx(xx)
+      setup = ()
+      if x.pitch != 1:
+        # Y selects the K column. The four UNPACRs walk the rows via Z.
+        counters.extend((zw.replace(mask=5), (tt.SETADC(counters=xx.counters, channel=0, dim=1), k)))
+        reads.append(tuple(unpacks))
+        continue
+      if bfp:
+        # Exponent sections advance with the base, not the Z counter.
+        self.score.configure(cfg.SCRATCH[unit](x.nbytes // 16))
+        setup = (tt.STALLWAIT(stall=tt.Stall.CFG, wait=base.field.reader),
+                 tt.CFGSHIFTMASK(keep_old=1, operation=3, mask_width=31, scratch=unit, word=base.field.word), tt.NOP())
+      elif k is r.index:
+        self.score.configure(up.z_dim(r.bound.arg))
+        read = read.replace(steps=1)
+      elif k is not None:
+        n = k.src[1].arg
+        if n > len(up.base_addr):
+          counters.append((tt.SETADC(counters=xx.counters, channel=0, dim=3), k))
+        else:
+          # Context selection is bounded by the unit's actual base register count.
+          for i in range(1, n):
+            self.base(up.base_addr[i], replace(x, offset=x.offset + i * x.faces))
+            self.score.configure(up.disable_zero_compress[i](1), up.unpack_to_dst[i](0), up.offset_addr[i % 4](0),
+                                 up.context_in_fmt[i](self.score.known[up.context_in_fmt[0]]),
+                                 up.context_out_fmt[i](self.score.known[up.context_out_fmt[0]]))
+            if not unit:
+              self.score.configure(up.tile_x_dim[i % 4](x.faces * 256), up.dst_addr[i % 4](64))
+          read = (read, k << 10)
+      reads.append((*setup, read))
+    self.stepped[ops[0].id] = (*counters, *reads[0])
+    self.stepped[ops[1].id] = reads[1]
+    return True
+
   def _resident_moves(self, ops):
     # Unique, invariant SrcA/B bases need programming only once. DValid
     # provides backpressure on these banks without draining each iteration.
@@ -425,7 +502,8 @@ class Emitter(Stream):
       if optional or not loop:
         self.score.boundary(forget=())
       n, start, end = self.scalar(r.bound), self.label(), self.label()
-      self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
+      if not loop or optional:
+        self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
       hoist, forget, seen = [], set(), {}
       if self.role >= UNPACK and body_ops:
         varying = set()
@@ -445,12 +523,13 @@ class Emitter(Stream):
           forget = set(seen) | varying
       if hoist:
         self.score.configure(*hoist)
-      rep_specs = [s for b in body_ops if (s := self._repeat_spec(b)) is not None] if self.role == MATH and body_ops else []
+      rep_specs = [s for b in body_ops if (s := self._repeat_spec(b)) is not None] if self.role in (MATH, PACK) and body_ops else []
       if loop and len(rep_specs) == 1 and not any(b.kind == "IF" for b in body_ops):
         self._prepare_replay(*rep_specs[0])
       elif rep_specs:
         self.replay_body = self.mop_cfg = None
-      drain = not loop or (not self._resident_moves(body_ops) and self._loop_needs_drain(body_ops, forget))
+      resident = loop and (self._step_unpack(r, body_ops) or self._resident_moves(body_ops))
+      drain = not loop or (not resident and self._loop_needs_drain(body_ops, forget))
       if drain:
         self.score.boundary(forget=forget)
       if optional:
@@ -496,8 +575,9 @@ class Emitter(Stream):
       n, start, end = self.control.pop()
       if r.index is not None:
         i = self.indices.pop(r.opener)
-        self.emit(RInst("addi", i, i, imm=1))
-        self.emit(RInst("blt", rs1=i, rs2=n, label=start))
+        if r.bound.vmax > 1:
+          self.emit(RInst("addi", i, i, imm=1))
+          self.emit(RInst("blt", rs1=i, rs2=n, label=start))
       self.emit(RInst("label", label=end))
 
   def channel(self, o):
@@ -528,63 +608,109 @@ class Emitter(Stream):
         self.emit(RInst("blt", rs1=self.ld(ZERO, c.slot), rs2=target, label=top))
         self.emit(RInst("fence"))
 
-  def address(self, x):
-    offset = x.offset * x.stride
-    if x.id in self.args:
-      return self.op("add", self.ld(S0, self.args[x.id]), self.scalar(offset))
+  def _local(self, x, unit=1):
     s = self.p.placement[x.id]
-    if s.index is not None:
-      offset += (s.index % s.depth) * (s.size // s.depth)
-    return self.scalar(offset + s.at)
+    offset = x.offset * (x.stride // unit)
+    if s.depth > 1:
+      offset += (s.index % s.depth) * (s.size // s.depth // unit)
+    return offset + s.at // unit
+
+  def address(self, x):
+    if x.id in self.args:
+      return self.op("add", self.ld(S0, self.args[x.id]), self.scalar(x.offset * x.stride))
+    return self.scalar(self._local(x))
 
   def row(self, x):
     if x.offset.op != "const":
       raise ValueError("dynamic Dst indexing")
     return self.p.placement[x.id].at + x.offset.arg * 16
 
+  def _multicast(self, o, first):
+    """Only the leader fills StreamDesc. Peers lend a slot before its reuse."""
+    group = o.arg
+    slot = self.p.placement[o.dst[0].id]
+    depth = slot.depth
+    fresh = (depth == 1 or slot.ring == o.scope) and all(
+      s is slot or slot.end <= s.at or s.end <= slot.at for s in self.p.placement.values() if s.output is None)
+    leader, done = self.scalar(group.leader), self.label()
+    self.scalar_stack.append({})
+    if not fresh or o.scope != slot.ring or (slot.index is not None and slot.index.vmax >= depth):
+      root, issue = self.label(), self.label()
+      if fresh:
+        self.emit(RInst("blt", rs1=first, rs2=self.li(depth), label=issue))
+      # A fast peer cannot spend its next credit on behalf of a slow peer.
+      credit = self.li(self.credits[o.id] + 16)
+      if depth > 1:
+        offset = self.op("rem", first, self.li(depth))
+        credit = self.op("add", credit, self.op("slli", offset, imm=4))
+      visit = self.op("div", first, self.li(depth)) if depth > 1 else first
+      target = self.op("mul", visit if fresh else self.op("addi", visit, imm=1), self.scalar(group.peers))
+      dest = self.scalar(group.target)
+      self.emit(RInst("bne", rs1=leader, rs2=ZERO, label=root))
+      self.fw.atomic(credit, dest)
+      self.emit(RInst("j", label=done))
+      self.emit(RInst("label", label=root))
+      self.fw.wait(credit, target)
+      self.emit(RInst("label", label=issue))
+      self.scalar_stack[-1].clear()
+    self.emit(RInst("beq", rs1=leader, rs2=ZERO, label=done))
+    return done
+
   def dma(self, o, post=None):
     src, dst = o.src[0], o.dst[0]
-    remote, local = (src, dst) if self.role == BRISC else (dst, src)
+    remote, local = (src, dst) if src.space == "DRAM" else (dst, src)
     desc = abi.KERNEL_CTRL + 80 * self.role
-    if post is not None:
-      seq = self.ld(ZERO, post.slot + 8)
-      self.st(ZERO, self.op("addi", seq, imm=1), post.slot + 8)
-      out_addr, first_val = self.li(post.slot), seq
-    else:
-      out_addr, first_val = ZERO, ZERO
-    for i, v in enumerate(
-      (
-        self.op("addi", S0, imm=self.args[remote.id]),
-        self.scalar(remote.offset * remote.stride),
-        ZERO,
-        self.address(local),
-        self.li(local.nbytes),
-        self.li(1),
-        self.li(1),
-        ZERO,
-        out_addr,
-        first_val,
-      )
-    ):
+    group = o.arg if isinstance(o.arg, Multicast) else None
+    # A broadcast publishes the same sequence to the unpacker on every worker.
+    # Without an adjacent handoff, wait locally before issuing subsequent work.
+    flag = post.slot if post else self.credits[o.id] if group else 0
+    first = self.ld(ZERO, flag + 8) if flag else ZERO
+    if flag:
+      seq = self.op("addi", first, imm=1)
+      self.st(ZERO, seq, flag + 8)
+    if group:
+      done = self._multicast(o, first)
+    rows = remote.shape[0] if remote.row_pitch else 1
+    size = local.nbytes // rows
+    fields = (self.op("addi", S0, imm=self.args[remote.id]), self.scalar(remote.offset * remote.stride),
+              ZERO, self.address(local), self.li(size), self.li(1), self.li(1), ZERO, self.li(flag), first,
+              self.scalar(group.rect) if group else ZERO, ZERO, ZERO, ZERO, self.li(rows if rows > 1 else 0),
+              self.li(remote.row_pitch * remote.stride), self.li(size if rows > 1 else 0))
+    for i, v in enumerate(fields):
       self.st(ZERO, v, desc + i * 4)
     self.emit(RInst("fence"))
     self.fw.stream(desc)
+    if group:
+      self.scalar_stack.pop()
+      self.emit(RInst("label", label=done))
+      if not post:
+        self.fw.wait(flag, seq)
     self.dma_dirty = True
 
-  def base(self, field, x):
+  def base(self, field, x, bias=0):
     if x.space == "Dst":
       self.score.configure(field(64 + 16 * self.row(x)))
       return
     # UNPACR and PACR address 16-byte units, biased by one unit.
     if self._is_static_l1(x):
-      self.score.configure(field((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1))
+      self.score.configure(field((self.p.placement[x.id].at + x.stride * x.offset.arg) // 16 - 1 - bias))
       return
-    v = self.op("addi", self.op("srli", self.address(x), imm=4), imm=-1)
     reg = 4 + field.word // 48
-    for i in range(2):
-      half = self.op("slli", v, imm=16) if not i else v
-      bits = self.op("slli", self.op("srli", half, imm=16), imm=8)
-      self.emit(RInst("push_word", rs1=self.op("or", bits, self.li(int(tt.SETDMAREG(half_reg=2 * reg + i))))))
+    if x.id not in self.args:
+      # Calculate in the hardware's 16-byte units. Constant halfwords can go inline.
+      addr = self._local(x, 16) - (1 + bias)
+      for i, bits in enumerate((addr if addr.vmax <= 65535 else addr & 65535, addr >> 16)):
+        word = tt.SETDMAREG(half_reg=2 * reg + i)
+        if bits.vmin == bits.vmax:
+          self.score.tx(word.replace(imm=bits.vmin))
+        else:
+          self._push(word, bits << 8)
+    else:
+      v = self.op("addi", self.op("srli", self.address(x), imm=4), imm=-1 - bias)
+      for i in range(2):
+        half = self.op("slli", v, imm=16) if not i else v
+        bits = self.op("slli", self.op("srli", half, imm=16), imm=8)
+        self.emit(RInst("push_word", rs1=self.op("or", bits, self.li(int(tt.SETDMAREG(half_reg=2 * reg + i))))))
     self.score.tx(
       tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader | tt.Wait.THCON), tt.WRCFG(gpr=reg, word=field.word), tt.NOP(), tt.NOP()
     )
@@ -599,6 +725,10 @@ class Emitter(Stream):
     body[last] = body[last].replace(addr_mod=7)
 
   def _repeat_spec(self, o, passes=1):
+    if o.kind == "PACK" and not o.dst[0].row_major and o.src[0].faces == 16 and o.src[0].rows == 16:
+      return o.arg.body[-64:], 64
+    if o.id in self.matrix_loops:
+      return tuple(self._bind_body(o.arg)), self.matrix_loops[o.id]
     if not isinstance(o.arg, InstPlan) or o.arg.repeat is None:
       return None
     (x,) = o.dst
@@ -623,7 +753,10 @@ class Emitter(Stream):
 
   def _prepare_replay(self, body, n, passes=1):
     """Record slots 0..len-1 and MOP_CFG only when the body/config changed (safe re-recording)."""
-    if len(body) == 1:
+    if body[0].op is tt.TensixOp.PACR:
+      record = ()
+      cfg_words = tt.mop_cfg_t1(1, n, body[0], l0_last=body[-1], l1_last=body[-1])
+    elif len(body) == 1:
       # Reset the Dst counter on the final load macro without a bubble.
       record = ()
       last = body[0].replace(addr_mod=2)
@@ -666,11 +799,29 @@ class Emitter(Stream):
     if passes == 1:
       self.score.tx(tt.SETRWC(mask=4))
 
+  def _push(self, word, bits):
+    self.emit(RInst("push_word", rs1=self.op("or", self.li(int(word)), self.scalar(bits))))
+
   def emit_plan(self, o):
     """Unified TRISC emitter for MOVE, FPU, MAP, REDUCE, and PACK."""
     plan = o.arg
+    if o.id in self.stepped:
+      for ins in self.stepped[o.id]:
+        if isinstance(ins, tuple):
+          self._push(*ins)
+          self.score.busy |= int(ins[0].unit)
+        else:
+          self.score.tx(ins)
+      return
     if plan.cfg:
       self.score.configure(*plan.cfg)
+    if plan.kind == "zeroacc" and (slot := self.p.placement[o.dst[0].id]).depth == 2:
+      bank = slot.index % 2
+      self.score.stall(tt.Stall.CFG, self.score.busy & int(tt.Wait.MATH))
+      self._push(tt.SETC16(word=cfg.THREAD.dst_offset.word), bank << 8)
+      self._push(tt.ZEROACC(mode=2, fp32=1), bank)
+      self.score.busy |= int(tt.Wait.MATH)
+      return
     if plan.accumulate is not None and plan.accumulate.op != "const":
       # RMWCIB writes a single bit without disturbing the pack format.
       field = cfg.PACK.ctx[0].l1_acc
@@ -715,18 +866,33 @@ class Emitter(Stream):
       if drain:
         self.score.tx(*([tt.SFPNOP()] * drain))
       return
-    for item in plan.body:
+    pacr = self._repeat_spec(o) if o.kind == "PACK" else None
+    for item in plan.body[:-pacr[1]] if pacr else plan.body:
       if isinstance(item, Base):
         if o.id not in self.hoisted_bases:
           self.base(item.field, item.ref)
       elif isinstance(item, TX):
-        self.score.tx(item.bind(self.row))
+        word = item.bind(self.row)
+        if (o.kind == "PACK" and item.ctor is tt.SETADC and (slot := self.p.placement[o.src[0].id]).depth == 2):
+          self._push(word, (slot.index % 2) << 2)
+        else:
+          self.score.tx(word)
       else:
         self.score.tx(item)
+    if pacr:
+      self._prepare_replay(*pacr)
+      self.word(tt.MOP(template=1))
+      self.score.busy |= int(tt.Wait.PACK0)
 
   def _map_loop(self, loop, op):
     # A single Dst recurrence fits both loops of MOP template 1.
     n = loop.arg.bound
+    if op.id in self.matrix_loops:
+      self.score.configure(*op.arg.cfg)
+      self._prepare_replay(*self._repeat_spec(op))
+      self.word(tt.MOP(template=1))
+      self.score.busy |= int(tt.Wait.MATH)
+      return True
     if (loop.scope or op.kind != "MAP" or len(op.src) != 1 or len(loop.dst) != 1 or op.src[0] is not loop.dst[0] or n.op != "const"
         or not 1 < n.arg <= tt.MOP_MAX or self.row(op.src[0]) != self.row(op.dst[0])):
       return False
@@ -745,12 +911,28 @@ class Emitter(Stream):
   def run(self, stream):
     if self.role == MATH and any(isinstance(o.arg, InstPlan) for o in stream):
       self.score.configure(cfg.THREAD.dst_offset(0))
+    # Initial free slots belong to the producer, before its first release.
+    for o in stream:
+      if o.kind == "SIGNAL" and o.arg.kind == "sem":
+        for _ in range(o.arg.credits):
+          self.score.tx(tt.SEMPOST(sems=1 << o.arg.slot))
+    staged = {o.scope[-1] for o in stream if o.kind == "MAP" and self.p.placement[o.dst[0].id].depth == 2}
     self.hoisted = set()
     lanes = [o for o in stream if isinstance(o.arg, InstPlan) and o.arg.uses_sfpu]
     if len(lanes) == 1 and lanes[0].scope and lanes[0].arg.setup:
       self.score.tx(*lanes[0].arg.setup)
       self.hoisted.add(lanes[0].id)
     ends = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "END"}
+    # A complete 4x4 LoFi product fits a single REPLAY plus the releasing MVMUL.
+    self.matrix_loops = {}
+    for idx, op in enumerate(stream):
+      if op.kind == "RANGE" and ends[op.id] == idx + 2 and op.arg.bound.op == "const":
+        body = stream[idx + 1]
+        if body.kind == "FPU" and body.arg.kind == "mma" and len(body.arg.body) == 32 and 1 < op.arg.bound.arg <= tt.MOP_MAX:
+          self.matrix_loops[body.id] = op.arg.bound.arg
+    # A forwarded NoC1 read is consumed on the very same RISC. It must
+    # wait for the broadcast locally even if TRISC0 also receives a signal.
+    forwarded = {o.src[0].id for o in stream if o.kind == "COPY" and o.arg == "write"}
     skip = set()
     for idx, o in enumerate(stream):
       if idx in skip:
@@ -763,11 +945,14 @@ class Emitter(Stream):
           self.region(o, body)
       elif o.kind in ("ELSE", "END"):
         self.region(o)
+        if o.arg.opener in staged:
+          self.score.configure(cfg.THREAD.dst_offset(0))
       elif o.kind in ("SIGNAL", "WAIT"):
         self.channel(o)
       elif o.kind == "COPY":
         nxt = stream[idx + 1] if idx + 1 < len(stream) else None
-        if nxt is not None and nxt.kind == "SIGNAL" and nxt.scope == o.scope and nxt.arg.kind == "counter" and not nxt.arg.credits:
+        if (o.dst[0].id not in forwarded and nxt is not None and nxt.kind == "SIGNAL" and nxt.scope == o.scope
+            and nxt.arg.kind == "counter" and not nxt.arg.credits):
           self.dma(o, post=nxt.arg)
           skip.add(idx + 1)
         else:
@@ -785,10 +970,25 @@ def emit(p):
   check_streams(p)
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES:
     raise ValueError("too many kernel arguments")
-  code, asm = zip(*(Emitter(p, i).run(s) for i, s in enumerate(p.streams)))
   ctrl = max((o.arg.slot + 16 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
+  credits, traffic = {}, [0, 0]
+  trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+  for o in p.ops:
+    if o.kind != "COPY":
+      continue
+    size = o.src[0].nbytes * prod(trips.get(i, 1) for i in o.scope)
+    if isinstance(o.arg, Multicast):
+      credits[o.id] = ctrl
+      ctrl += 16 * (1 + p.placement[o.dst[0].id].depth)
+      traffic[o.role] += size // (1 + o.arg.peers.vmax)
+    else:
+      traffic[o.role] += size * (2 if o.role == NCRISC else 1)
+  if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX:
+    raise abi.L1Overflow("multicast credits exceed control region")
+  code, asm = zip(*(Emitter(p, i, credits).run(s) for i, s in enumerate(p.streams)))
   end = max((s.end for s in p.placement.values() if s.output is None), default=abi.DATA_BASE)
   binary = abi.Program.pack(
-    code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL, scratch=(max(abi.DATA_BASE, end),) * p.cores
+    code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL,
+    flags=abi.PROG_READ_PORTS if credits and traffic[0] > traffic[1] else 0, scratch=(max(abi.DATA_BASE, end),) * p.cores
   )
   return replace(p, stage="emit", binary=binary, assembly=asm)

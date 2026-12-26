@@ -58,6 +58,23 @@ two_products.compile()
 
 The two multiplies share SrcB. Selection releases SrcA after each multiply and SrcB after the second. Each bank holds up to four faces. Finish using a bank within its control region. Use L1 indexing for dynamic selection, including a strided column such as `left[:, k]` in [matmul](../examples/fold_matmul.py). Dst offsets must be static.
 
+## Share inputs and carry L1 blocks
+
+Use `noc.read(x, multicast=all_cores())` for one shared DRAM read. For independent row or column groups, pass `rect(x, y, width, height, root=coord(rx, ry), noc=0)` or select NoC1. Every member must agree on the group, root, input slice and loop bounds. A 2D DRAM slice with a gap between contiguous rows, such as `b[core.x, :, start:start + size]`, is consumed directly by `noc.read`.
+
+A large result can stay in L1 across K slabs. In [peak matmul](../examples/matmul_peak.py), the fold body traces a generator once. Each trip through its nested loops produces one block.
+
+```python
+def blocks(s, prev):
+  for r in loop(rm):
+    for j in loop(rn):
+      yield pack(product(s, r, j), add=prev[r, j])
+
+partial = fold(slabs, L1[Tile[bf16, rm, rn, 4, 4]], blocks)
+```
+
+The descriptor represents a zero start and requires at least one slab. The first pack overwrites its block. Later packs accumulate in L1 using the hardware BF16 conversion. The nested loop sizes and indices must match the leading axes of the carry in order. Only the corresponding pack may consume the previous value. A private 16-face Dst product can alternate halves automatically so math and packing overlap.
+
 ## Work with Dst values
 
 Arithmetic, comparisons and `where` operate lane by lane. For example, `where(v < 0., -v, v)` computes `abs(v)`. Use `v.cast(i32)` to truncate toward zero and `.cast(f32)` before packing. The compiler can keep the expression in SFPU registers or store intermediate predicates and integers in Dst.

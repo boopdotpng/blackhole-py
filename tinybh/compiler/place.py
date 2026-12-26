@@ -9,7 +9,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 
 from .select import InstPlan, copy_plan, pack_plan
-from .uop import MATH, ROLES, TX, DstCoord, Op, Row, Val, val
+from .uop import MATH, PACK, ROLES, TX, DstCoord, Op, Row, Val, val
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,7 @@ class Slot:
   index: Val | None = None
   depth: int = 1
   output: int | None = None
+  ring: tuple[int, ...] = ()
 
   @property
   def end(self):
@@ -34,6 +35,13 @@ class Sync:
 
   def __repr__(self):
     return f"{ROLES[self.src]} -> {ROLES[self.dst]} {self.reason} credits={self.credits}"
+
+
+def _block_loops(p):
+  """The tracer proves disjointness below the carrying fold for each block yield."""
+  return {x.id: o.scope[o.scope.index(o.arg.opener) + 1:] for o in p.ops
+          if o.kind == "YIELD" and o.arg.opener in o.scope and o.scope[-1] != o.arg.opener
+          for x in o.src if x.space == "L1"}
 
 
 def _coalesce(p):
@@ -70,9 +78,11 @@ def _coalesce(p):
   def dies(x):
     return last[x.id] == o.id and x.scope == o.scope and x.offset is val(0)
 
-  # A destructive L1 update is legal only on a whole private pack at
-  # last use. Never donate an input, a slice, a live value or a staged ring.
-  packed = {o.dst[0].id: o.dst[0] for o in p.ops if o.kind == "PACK"}
+  # An L1 carry owns a whole dead private pack or a virtual zero. Only
+  # dense block yields may update disjoint slices of that private carry.
+  packed = {o.dst[0].id: o.dst[0] for o in p.ops if o.kind in ("PACK", "INIT")}
+
+  blocks = _block_loops(p)
 
   def accumulator(x):
     root = packed.get(group(x))
@@ -99,13 +109,15 @@ def _coalesce(p):
       headers[o.id] = ends[o.id].dst
     elif o.kind == "YIELD":
       targets = headers[o.arg.opener]
-      if any(x.space == "L1" and (group(x) != group(y) or x.offset is not val(0)) for x, y in zip(o.src, targets)):
+      if any(x.space == "L1" and (group(x) != group(y) or (x.id not in blocks and x.offset is not val(0))) for x, y in zip(o.src, targets)):
         raise ValueError("yield the matching L1 accumulator updated by pack(add=...)")
       changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
       saved = [copy(x) if group(x) in changed else x for x in o.src]
       o = replace(o, src=tuple(copy(x, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
     elif o.kind == "PACK" and len(o.src) == 2:
-      groups[o.dst[0].id] = group(accumulator(o.src[1]))
+      # Dense block yields already proved a bijection and exclusive use of the carry.
+      prev = o.src[1]
+      groups[o.dst[0].id] = group(prev if o.dst[0].id in blocks else accumulator(prev))
     elif isinstance(o.arg, InstPlan) and o.arg.inplace and o.src and o.src[0].space == "Dst":
       x, *rest = o.src
       acc = x if dies(x) else copy(x)
@@ -125,7 +137,7 @@ def _coalesce(p):
 def _allocate(p, ops, groups):
   """Lifetimes of captured values extend through the enclosing loop backedge."""
   ends = {o.arg.opener: i for i, o in enumerate(ops) if o.kind == "END"}
-  loops = {o.id: o.arg.index for o in ops if o.kind == "RANGE"}
+  loops = {o.id: o.arg for o in ops if o.kind == "RANGE"}
   args = {x.id for x in p.inputs + p.outputs if x.id not in groups}
   outputs = {groups[x.id]: x.id for x in p.outputs if x.id in groups}
   spans, values = {}, {}
@@ -137,6 +149,13 @@ def _allocate(p, ops, groups):
       values[x.id] = k
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(ends[l] for l in o.scope if l in loops and l not in a[3]))
+  # Only rotate entire halves with a private ZEROACC -> MMA -> PACK lifetime.
+  # Everything else (including SFPU and overlapping views) stays in half zero.
+  users = defaultdict(list)
+  for o in ops:
+    if o.role is not None:
+      for k in {values[x.id] for x in (*o.src, *o.dst) if x.space == "Dst"}:
+        users[k].append(o)
   slots, active = {}, []
   l1_high = DATA_BASE
   for k, (i, end, x, scope) in spans.items():
@@ -151,8 +170,13 @@ def _allocate(p, ops, groups):
     busy = sorted((s.at, s.end) for _, space, s in active if space == x.space)
     if x.space == "Dst":
       at, size, idx = 0, x.faces * 16, None
+      uses = users[k]
+      if (owner is not None and scope[-1] == owner and x.faces == DST_F32_FACES and len(uses) >= 3
+          and uses[0].arg.kind == "zeroacc" and uses[-1].kind == "PACK" and uses[-1].scope == scope
+          and not uses[-1].dst[0].row_major and all(u.arg.kind == "mma" for u in uses[1:-1])):
+        idx = loops[owner].index
     else:
-      idx = loops.get(owner)
+      idx = loops[owner].index if owner is not None else None
       size = x.nbytes * (x.stages if idx is not None else 1)
       # Bump-allocate disjoint L1 first to eliminate alias SYNCs; recycle dead L1 only when bump hits L1_END.
       at = l1_high if l1_high + size <= L1_END else DATA_BASE
@@ -163,7 +187,16 @@ def _allocate(p, ops, groups):
       raise ValueError("Dst half exhausted")
     if x.space == "L1" and at + size > L1_END:
       raise L1Overflow("L1 scratch exhausted")
-    slots[k] = Slot(at, size, idx, x.stages if idx is not None else 1)
+    depth = 2 if x.space == "Dst" else x.stages
+    ring = ()
+    if idx is not None and depth > 1:
+      ring = (owner,)
+      # One stream of credits and one physical rotation across a static nest.
+      if scope[-1] == owner and idx.vmax and all(l in loops and loops[l].bound.op == "const" for l in scope):
+        ring, idx = scope, val(0)
+        for l in ring:
+          idx = idx * loops[l].bound.arg + loops[l].index
+    slots[k] = Slot(at, size, idx, depth if idx is not None else 1, ring=ring)
     if x.space == "L1":
       l1_high = max(l1_high, round_up(at + size, 16))
     active.append((end, x.space, slots[k]))
@@ -206,30 +239,40 @@ def _common(a, b):
   return a[:i], opposite
 
 
-def _distance(p, a, b, loop):
-  slot = p.placement[a.value]
-  if a.space == "L1" and a.value == b.value and slot.index is not None and slot.index.arg == loop:
-    return slot.depth
-  return 1
-
-
 def _obligations(p):
   """Yield (a, b, scope, opposite, loop_or_none, dist) for every cross-stream storage conflict."""
   loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+  packed = {o.dst[0].id: o for o in p.ops if o.kind == "PACK"}
+  blocks = _block_loops(p)
   prior = []
   for b in _accesses(p):
     for a in prior:
       if not _conflict(a, b):
         continue
       scope, opposite = _common(a.op.scope, b.op.scope)
+      # The producer of a whole block already follows all earlier PACKs
+      # on its stream. Its own handoff to the writer orders them as well.
+      producer = packed.get(b.value)
+      if (not b.write and b.op.kind == "COPY" and a.op.role == PACK and producer is not None
+          and producer.scope == b.op.scope and a.op.id < producer.id and len(scope) < len(b.op.scope)
+          and not any(loops.get(l, 0) > 1 for l in scope)):
+        continue
       if not opposite:
         yield a, b, scope, False, None, 1
       for l in scope:
         if loops.get(l, 0) > 1:
+          if a.value == b.value and l in blocks.get(a.value, ()):
+            continue
+          slot = p.placement[a.value]
+          ring = slot.ring if slot is p.placement[b.value] and not opposite else ()
+          # One handoff covers the whole flattened ring. No release is needed
+          # when every iteration owns a distinct slot.
+          if l in ring and (l != ring[-1] or slot.index.vmax < slot.depth):
+            continue
           sc = scope[: scope.index(l) + 1]
           if opposite:
             yield a, b, sc, True, l, 1
-          yield b, a, sc, False, l, _distance(p, a, b, l)
+          yield b, a, sc, False, l, slot.depth if l in ring else 1
     prior.append(b)
 
 

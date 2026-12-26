@@ -68,7 +68,7 @@ Keep storage placement and destructive updates inside the compiler.
 ### 3.4 Compute & Packing
 - `unpack.a(x, T=False)`, `unpack.b(x)`, `unpack.dst(x, T=False, bcast=None)` — auto-sets `tileize_mode=1` when `x.row_major` is True; `bcast` in `Broadcast.ROW | COL | SCALAR`.
 - `fpu.mvmul(acc, b, a, *, fidelity=None)`, `fpu.add(b, a)` (4-row `MVMUL` lowers via `GAPOOL`).
-- `dst.zeros(shape, dtype=f32, *, face=16, stages=1)` — `stages=2` enables Dst double-buffering (ping-pong) across TRISC1/TRISC2.
+- `dst.zeros(shape, dtype=f32, *, face=16)` creates a zero accumulator. Placement automatically alternates Dst halves for a private 16-face matrix accumulator packed inside a loop.
 - `dst.stack(vals)` — assemble a tuple of `Dst` faces into one multi-face `Dst` value.
 - `Dst` elementwise ops (all backed by existing `lregs.py` DAGs): `+`, `-`, `*`, `/`, unary `-`, `abs`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `where(cond, a, b)`, `sfpu.minimum`, `sfpu.maximum`, `x.cast(dtype)`, `x.bcast(Broadcast.ROW | COL | SCALAR, row=0)`.
 - SFPU math library: `exp`, `exp2`, `log2`, `log`, `recip`, `sqrt`, `rsqrt`, `sigmoid`, `silu`, `tanh`, `gelu` (+ `_fast` variants) and custom `sfpu.map(fn, *xs)` with `lane()`, `row()`, `col()`.
@@ -81,21 +81,21 @@ Keep storage placement and destructive updates inside the compiler.
 
 ### Verified on two cards
 
-The 125 L1 cases per card cover 5 peak targets, 55 issue budgets and 65 measured baselines. The GDN check separately verifies three recurrent steps and input immutability.
-- Examples: `examples/gdn.py`, `examples/activate.py`, `examples/fold_matmul.py`, `examples/online_softmax.py`, `examples/two_products.py`.
+The 131 L1 cases per card cover 11 peak targets, 55 issue budgets and 65 measured baselines. The GDN check separately verifies three recurrent steps and input immutability.
+- Examples: `examples/matmul_peak.py`, `examples/gdn.py`, `examples/activate.py`, `examples/fold_matmul.py`, `examples/online_softmax.py`, `examples/two_products.py`.
 - Compiler: `fpu.mvmul(fidelity=1..4)`, `fpu.add`, `unpack.a(T=True)`/`b`/`dst` (incl. FP16/FP8 bias), `pack(dtype=f32|bf16|f16, layout=TILED|ROW_MAJOR, relu=...)`, direct L1 returns, full SFPU math library (+ `_fast`), `sfpu.maximum`, `sfpu.row_sum`, `sfpu.row_max`, `sfpu.sum(over=all)`, `sfpu.map`, `fold` (Dst), `loop`, `cond`, `on`, `shard`, bounded `Param`, multiple outputs, `@raw_kernel`.
 
 ### Tier 1 complete — Gated DeltaNet
 
 [GDN](examples/gdn.py) returns fresh `(next_state, out)`. The compiler supports Dst arithmetic, comparisons, `where`, extrema, FP32 and int32 casts, reductions over rows, columns or all elements, broadcasts, static `.elem[i]` on a single row, face iteration and `dst.stack`. Single-worker kernels can use `return noc.write(pack(x))` for a fresh DRAM output.
 
-### Tier 2 in progress — peak matmul
+### Tier 2 complete — peak matmul
 
-- [x] `fold` can carry whole private L1 packs. `pack(x, add=prev)` accumulates and `add=(prev, pred)` can reset. Accumulation into a slice of a larger slab still needs a functional update rule.
-- [x] Low-precision packing supports `bfp8`, `bfp4` and `fp8e4m3`. BFP packs one group of up to four full tiled faces.
-- [ ] 2D NoC0/NoC1 multicast with `rect`, `coord`, `all_cores` and `noc.read(..., multicast=group, stages=N)`.
-- [ ] Double-buffer Dst across TRISC1 `MVMUL` and TRISC2 `PACR`.
-- [ ] Port `examples/matmul_peak.py` and verify its end-to-end performance separately from the L1 tests.
+[Peak matmul](examples/matmul_peak.py) shares A across each row on NoC0 and B down each column on NoC1. The compiler validates group membership, source offsets and control flow, then assigns the ring buffers. The example uses no pinned addresses.
+
+- `fold` accepts a whole private L1 pack or a zero-initialized `L1[Tile[...]]` descriptor. A generator body yields `pack(acc, add=prev[r, j])` in dense loop order. The compiler proves coverage and disables accumulation on the first pass over a virtual zero.
+- Placement overlaps TRISC1 matrix math with TRISC2 packing. Sequential K walks use address counters or BFP base increments. Small cyclic operands can use up to eight contexts on Unpacker 0 and two on Unpacker 1.
+- BFP packing handles one group of up to four full faces. The example checks FP16, BF16, BFP8, FP8 E4M3 and BFP4 with full DRAM transfers. The separate [roofline suite](ramp/7-roofline.md) times only L1 kernels.
 
 ### Tier 3 — Unlocks `examples/d4drc.py`
 1. **Functional inter-core NoC collectives**: `noc.send`, `noc.gather`, `noc.broadcast` returning `L1` `MemRef`s, plus `core.offset(dx, dy, wrap)` and `core.remote(...)`.

@@ -8,18 +8,20 @@ targets independent of the compiler under test. See ramp/7-roofline.md.
 
 import operator
 import os
-from statistics import median
 import unittest
+from statistics import median
 
 import ml_dtypes
 import numpy as np
 
 from tinybh import (
+  L1,
+  ROW_MAJOR,
+  TILED,
   Broadcast,
   Buffer,
   CommandGraph,
-  ROW_MAJOR,
-  TILED,
+  Tile,
   bf16,
   bfp4,
   bfp8,
@@ -57,6 +59,31 @@ def matmul(a, b, *, trips, fidelity=None):
     return fpu.mvmul(acc, unpack.b(a), unpack.a(b), fidelity=fidelity)
 
   return pack(fold(trips, dst.zeros((4, 4), face=a.rows), step))
+
+
+@kernel(cores=WORKERS)
+def stepping(a, b, *, trips, fidelity, cyclic=False, strided=False):
+  def step(k, acc):
+    left = a[:, k % a.shape[1]] if strided else a[k % a.shape[0]] if cyclic else a[k]
+    right = b[k % b.shape[0]] if cyclic else b[k]
+    return fpu.mvmul(acc, unpack.b(left), unpack.a(right), fidelity=fidelity)
+
+  init = dst.zeros((4, 4))
+  if cyclic:
+    return pack(fold(trips, init, step))
+  return pack(fold(trips, init, lambda _, acc: fold(a.shape[0], acc, step)))
+
+
+@kernel(cores=WORKERS)
+def overlapped(a, b, *, trips, k):
+  def block(i, prev):
+    left = a[i % 2]
+    def step(_, acc):
+      return fpu.mvmul(acc, unpack.b(left), unpack.a(b))
+
+    yield pack(fold(k, dst.zeros((4, 4)), step), add=prev)
+
+  return fold(trips, L1[Tile[f32, 4, 4]], block)
 
 
 @kernel(cores=WORKERS)
@@ -142,7 +169,7 @@ def shard(card, x, dtype, valid):
   if dtype in (bfp4, bfp8):
     # A group of four faces shares one 64-byte exponent section.
     raw = Buffer.shard_l1(x, [card], worker)[0]
-    return raw.replace(shape=(4,), dtype=dtype, layout=TILED, face=16)
+    return raw.replace(shape=(*x.shape[1:-1], 4), dtype=dtype, layout=TILED, face=16)
   src = Buffer.from_numpy(x.astype(np.float16) if dtype is f16 else x, dtype, layout=TILED, device=card)
   return Buffer.shard_l1(src, [card], worker)[0].replace(valid=valid)
 
@@ -185,7 +212,7 @@ class TestRoofline(unittest.TestCase):
         check(result, reference(trips), rtol if accumulated_rtol is None else accumulated_rtol, atol)
         goal = trips * cycles / WALL_CLOCK_HZ
         elapsed = median(samples)
-        target = "peak" if op in (matmul, two_products) else "issue" if op is vector and args[0].face[0] == 16 else "baseline"
+        target = "peak" if op in (matmul, two_products, overlapped, stepping) else "issue" if op is vector and args[0].face[0] == 16 else "baseline"
         print(f"card {device} {target:8s} {name:20s} {elapsed:9.3f} us vs {goal:9.3f} us  {elapsed / goal - 1:+.2%}", flush=True)
         self.assertGreater(min(samples), 0)
         self.assertAlmostEqual(elapsed, goal, delta=goal * 0.02, msg=f"{name}: {samples}")
@@ -209,6 +236,46 @@ class TestRoofline(unittest.TestCase):
       )
 
     self.profile("shared SrcB", two_products, bf16, (a, b), lambda n: (product[:, :, :2] * n, product[:, :, 2:] * n), 4096, 32 * 3)
+
+  def test_k_stepping(self):
+    rng = np.random.default_rng(29)
+    def values(n):
+      return rng.integers(-1, 2, (WORKERS, n, 4, 16, 16)).astype(np.float32)
+
+    for m, n in ((64, 64), (2, 8)):
+      a, b = values(m), values(n)
+      products = np.einsum("wkmij,wknjl->wkmnil", a[:, np.arange(n) % m], b)
+      def ref(trips, products=products):
+        q, r = divmod(trips, products.shape[1])
+        return products.sum(1) * q + products[:, :r].sum(1)
+      self.profile(f"LoFi K {m}x{n}", stepping, bf16, (a, b), ref, 8191, 32, fidelity=1, cyclic=True)
+
+      if m == n:
+        self.profile("LoFi strided K", stepping, bf16, (a.swapaxes(1, 2), b), ref, 8191, 32, fidelity=1, cyclic=True, strided=True)
+
+    # A header per four faces. Vary the row exponent across K and both banks.
+    def encode(x, dtype):
+      scale = rng.integers(0, 2, (*x.shape[:-1], 1))
+      mantissa = np.where(x < 0, 12, x * 4).astype(np.uint8)
+      data = mantissa << 4 if dtype is bfp8 else mantissa[..., ::2] | (mantissa[..., 1::2] << 4)
+      return np.concatenate(((scale + 127).astype(np.uint8).reshape(*x.shape[:2], -1),
+                             data.reshape(*x.shape[:2], -1)), axis=-1), np.ldexp(x, scale)
+
+    for dt, phases in ((bfp4, 1), (bfp8, 2)):
+      a, x = encode(values(128), dt)
+      b, y = encode(values(128), dt)
+      product = np.einsum("wkmij,wknjl->wmnil", x, y)
+      self.profile(f"{dt.name} K walk", stepping, dt, (a, b), lambda n, product=product: n * product, 127, 128 * 32 * phases, fidelity=phases)
+
+  def test_overlap(self):
+    a, b = np.random.default_rng(42).integers(-1, 2, (2, WORKERS, 4, 16, 16)).astype(np.float32)
+    product = np.einsum("wmik,wnkj->wmnij", a, b)
+    k = 16
+    second = np.einsum("wmik,wnkj->wmnij", b, b)
+    inputs = (np.stack([a, b], axis=1), b)
+    def ref(n):
+      return k * (product * ((n + 1) // 2) + second * (n // 2))
+    self.profile("MVMUL + PACR", overlapped, f16, inputs, ref, 513, 32 * 4 * k, k=k)
 
   def test_control(self):
     x = np.random.default_rng(27).integers(-8, 9, (WORKERS, 8, 16, 16)).astype(np.float32)

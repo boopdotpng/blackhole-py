@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import operator
+import time
 from dataclasses import dataclass, field, replace
 from math import prod
-import time
 from weakref import WeakValueDictionary
 
 from tinybh.dtype import DType, dtypes
@@ -189,6 +189,19 @@ def alu(op, *args):
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class Multicast:
+  leader: Val
+  target: Val
+  rect: Val
+  peers: Val
+  noc: int
+
+  def __repr__(self):
+    p = self.peers.arg if self.peers.op == "const" else f"{self.peers.vmin}..{self.peers.vmax}"
+    return f"mcast(noc={self.noc}, peers={p})"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class MemRef:
   id: int
   space: str
@@ -201,6 +214,7 @@ class MemRef:
   owner: object = None
   scope: tuple[int, ...] = ()  # lexical scope of the definition, preserved by slicing
   pitch: int = 1  # distance in faces between consecutive tiles
+  row_pitch: int = 0  # DRAM faces between contiguous rows of a 2D read
   row_major: bool = False  # packed horizontal strip in L1
 
   @property
@@ -236,6 +250,8 @@ class MemRef:
     return (self[i] for i in range(self.shape[0]))
 
   def __getitem__(self, key):
+    if self.row_pitch:
+      raise ValueError("consume a pitched DRAM view directly with noc.read")
     if self.row_major:
       raise ValueError("cannot slice a row-major strip by face")
     keys = key if isinstance(key, tuple) else (key,)
@@ -263,8 +279,11 @@ class MemRef:
         if x.op == "const" or not _prove_bounds(x, 0, n - size):
           raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
       off += x * (self.pitch * prod(self.shape[i + 1 :]))
-    pitch = next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
-    if any(n > 1 and strides[i] != pitch * prod(shape[i + 1 :]) for i, n in enumerate(shape)):
+    pitch = 1 if self.space == "DRAM" else next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
+    breaks = [i for i, n in enumerate(shape) if n > 1 and strides[i] != pitch * prod(shape[i + 1 :])]
+    if self.space == "DRAM" and breaks == [0] and pitch == 1 and not self.valid:
+      return replace(self, shape=tuple(shape), offset=off, row_pitch=strides[0])
+    if breaks:
       raise ValueError("expected a uniform face stride")
     if pitch != 1 and self.space != "L1":
       raise ValueError("non-contiguous slice requires L1")

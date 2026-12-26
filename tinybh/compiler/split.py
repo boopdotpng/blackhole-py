@@ -23,12 +23,13 @@ class Channel:
 def _sem_bound(p, target):
   """Upper bound on (posts - waits) for a TRISC<->TRISC SYNC so 4-bit HW semaphores (max=15) never overflow."""
   s = target.arg
-  if min(s.src, s.dst) < UNPACK or s.credits:
+  if min(s.src, s.dst) < UNPACK:
     return 16
   if not target.scope:
     return 1
   loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   trips = prod(loops[k] for k in target.scope if k in loops)
+  trips += s.credits
   if trips <= 15:
     return trips
   # Check for a reverse happens-before cycle dst -> src in the same scope (including HW DValid).
@@ -61,8 +62,8 @@ def split(p):
     if o.kind == "SYNC":
       s = o.arg
       roles = s.src, s.dst
-      if min(roles) >= UNPACK and sem < 8 and not s.credits and _sem_bound(p, o) <= 15:
-        channels[o.id] = Channel("sem", sem)
+      if min(roles) >= UNPACK and sem < 8 and _sem_bound(p, o) <= 15:
+        channels[o.id] = Channel("sem", sem, s.credits)
         sem += 1
       else:
         channels[o.id] = Channel("counter", addr, s.credits)
@@ -136,7 +137,7 @@ def check_streams(p):
       continue
     ch = links[o.id]
     if ch.kind == "sem":
-      if ch.credits or min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8 or _sem_bound(p, o) > 15:
+      if min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8 or _sem_bound(p, o) > 15:
         raise ValueError("invalid semaphore")
     elif ch.kind != "counter" or not COUNTERS <= ch.slot <= KERNEL_CTRL + CTRL_MAX - 16 or ch.slot % 16:
       raise ValueError("invalid counter")

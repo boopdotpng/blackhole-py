@@ -413,7 +413,7 @@ class TestCompiler(unittest.TestCase):
     self.assertIn("tt.MOP", loop_body)
     self.assertNotIn("record=1", loop_body)
     # BRISC issues async FW_STREAM inside the loop without blocking FW_WAIT(0) (drain is after loop exit).
-    brisc_loop = tabs["BRISC"].split("                      L_")[1].split("                    L_")[0]
+    brisc_loop = tabs["BRISC"].split("                      L_")[1].split("# loop while")[0]
     self.assertIn("call FW_STREAM", brisc_loop)
     self.assertIn("# wait cb_ctrl", brisc_loop)
     self.assertNotIn("# drain NoC", brisc_loop)
@@ -425,6 +425,27 @@ class TestCompiler(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):
+  def test_multicast(self):
+    import numpy as np
+
+    from tinybh import TILED, all_cores, coord, rect
+
+    @kernel(cores=20)
+    def read(x):
+      group = rect(0, core.y, 2, 1, root=coord(1, core.y))
+      bias = noc.read(x[0, 0, :2], multicast=all_cores())
+      out = dram.alloc((20, 5, 2))
+      for i in loop(5):
+        a = noc.read(x[core.y, :, i], multicast=group, stages=3)
+        out[core.id, i] = pack(unpack.dst(a) + unpack.dst(bias))
+      return out
+
+    data = np.arange(10*2*5*256, dtype=np.float32).reshape(10, 2, 5, 16, 16)
+    for device in range(int(os.environ["TT_TEST_DEVICE"])):
+      with self.subTest(device=device):
+        result = read(Buffer.from_numpy(data, layout=TILED, device=device))
+        np.testing.assert_array_equal(result.numpy(raw=True), np.tile(data.swapaxes(1, 2) + data[0, 0, :2], (2, 1, 1, 1, 1)))
+
   def test_gdn(self):
     from examples.gdn import check
 
