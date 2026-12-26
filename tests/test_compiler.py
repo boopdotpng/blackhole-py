@@ -277,6 +277,71 @@ class TestCompiler(unittest.TestCase):
     p = custom.lower()
     self.assertIsNotNone(next(o.arg.lane for o in p.ops if o.kind == "MAP"))
 
+  def test_custom_impl_and_exact_trisc(self):
+    from tinybh.autogen import cfg
+
+    def custom_lofi(p):
+      # Custom 1-phase MVMUL with explicit cfg + offset check (different from compiler's HiFi3!).
+      p.cfg(*cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
+      for k in range(4):
+        p.tx(tt.MVMUL(dst=p.row + 16 * k, addr_mod=2, release=p.release if k == 3 else 0))
+
+    p = two_products.lower(impl=custom_lofi)
+    p.check()
+    self.assertTrue(all(o.arg.custom for o in p.ops if o.kind == "FPU"))
+    # Out-of-bounds p.row + offset must fail.
+    with self.assertRaisesRegex(ValueError, "outside"):
+      two_products.compile(impl=lambda p: p.tx(tt.MVMUL(dst=p.row + 64, addr_mod=2, release=p.release)))
+
+    # Post-split exact=True replacement of a TRISC compute op.
+    s = two_products.lower(to="streams")
+    fpu_op = next(o for o in s.streams[3] if o.kind == "FPU")
+    edited = s.replace(fpu_op, tt.MVMUL(dst=0, addr_mod=2, release=1), exact=True)
+    edited.check()
+    self.assertIn("tt.MVMUL", disassemble(edited.lower().binary.image)[4]["src"])
+
+  def test_param_and_core_coords(self):
+    from tinybh import Param, i32
+
+    @kernel(cores=4)
+    def indexed(x: Tile[f32, 16], pos: i32):
+      idx = (pos.clamp(0, 15) + core.x + core.y).clamp(0, 15)
+      out = dram.alloc(Tile[f32, 4])
+      out[core.id] = pack(unpack.dst(noc.read(x[idx])))
+      return out
+
+    p1 = indexed.lower()
+    p2 = indexed.lower(pos=Param("pos", "i"))
+    p3 = indexed.lower(pos=7)
+    self.assertEqual(p1.binary.image, p2.binary.image)
+    self.assertEqual(p1.binary.image, p3.binary.image)
+    self.assertEqual([n for n, _, _ in p1.params], ["pos"])
+    brisc_src = disassemble(p1.binary.image)[1]["src"]
+    self.assertIn("CORE_X", brisc_src)
+    self.assertIn("CORE_Y", brisc_src)
+    self.assertIn("16(s0)", brisc_src)  # 2 buffers (16 B) -> pos at +16(s0)
+
+  def test_async_dma_and_hoisted_replay(self):
+    from examples.activate import activate
+    from examples.online_softmax import online_softmax
+
+    p = activate.lower(n=11)
+    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(p.binary.image)}
+    # TRISC1 hoists REPLAY recording before the loop and emits MOP inside the loop.
+    trisc1 = tabs["TRISC1"]
+    loop_body = trisc1.split("                      L_")[1]
+    self.assertIn("tt.MOP", loop_body)
+    self.assertNotIn("record=1", loop_body)
+    # BRISC issues async FW_STREAM inside the loop without blocking FW_WAIT(0) (drain is after loop exit).
+    brisc_loop = tabs["BRISC"].split("                      L_")[1].split("                    L_")[0]
+    self.assertIn("call FW_STREAM", brisc_loop)
+    self.assertIn("# wait cb_ctrl", brisc_loop)
+    self.assertNotIn("# drain NoC", brisc_loop)
+    # Multi-SFPU kernel safely re-records replay buffer without exhausting slots.
+    p_soft = online_softmax.lower(n=8)
+    p_soft.check()
+    self.assertGreaterEqual(disassemble(p_soft.binary.image)[4]["src"].count("tt.MOP"), 2)
+
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):

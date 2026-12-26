@@ -16,7 +16,7 @@ from tinybh.dtype import AddrSpace, DTypeUnion, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime import P150, CommandGraph
 from tinybh.runtime.buffer import TILED, Buffer
-from tinybh.runtime.graph import _capture
+from tinybh.runtime.graph import Param, _capture
 
 from .uop import (
   BRISC,
@@ -29,7 +29,9 @@ from .uop import (
   Op,
   Region,
   alu,
+  has_param,
   node,
+  param,
   val,
 )
 
@@ -52,7 +54,7 @@ class Trace:
     self.grid, self.cores = grid, cores
     self.ops, self.scope = [], ()
     self.ids, self.owner = count(), object()
-    self.inputs, self.outputs = [], []
+    self.inputs, self.outputs, self.params = [], [], []
 
   def new(self, space, shape, dtype, rows=16, **kw):
     if rows not in FACE_ROWS or any(type(n) is not int or n <= 0 for n in shape):
@@ -311,11 +313,11 @@ class fpu:
     return t.emit("FPU", (acc, b, a), (t.like(acc),), Matrix("mma", fidelity, impl), MATH)
 
   @staticmethod
-  def add(b, a):
+  def add(b, a, *, impl=None):
     if (b.space, a.space) != ("B", "A") or b.shape != a.shape or b.rows != a.rows or a.rows != 16:
       raise TypeError("expected matching full B,A faces")
     t = _current.get()
-    return t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1), MATH)
+    return t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1, impl), MATH)
 
 
 def lane_map(kind, *xs):
@@ -422,6 +424,12 @@ class Kernel:
     for name, p in self.sig.parameters.items():
       ann = p.annotation
       s = bound.arguments.get(name, ann)
+      if ann in (dtypes.i32, dtypes.u32, Param) or isinstance(s, Param):
+        lo, hi = (0, (1 << 31) - 1) if ann is dtypes.u32 else (-(1 << 31), (1 << 31) - 1)
+        slot = len(t.params)
+        t.params.append((name, lo, hi))
+        bound.arguments[name] = param(slot, name, lo, hi)
+        continue
       if not isinstance(s, Buffer):
         continue
       if s is not ann and isinstance(ann, Buffer):
@@ -449,7 +457,7 @@ class Kernel:
       raise ValueError("unclosed loop")
     if not t.outputs or len(result) != len(t.outputs) or set(result) != set(t.outputs):
       raise ValueError("return each fresh output once")
-    program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops))
+    program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params))
     _coverage(program)
     return program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
 
@@ -461,6 +469,7 @@ class Kernel:
 
   def __call__(self, *args, **kwargs):
     bound = self.sig.bind(*args, **kwargs)
+    bound.apply_defaults()
     ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
     card = ins[0].card
     if any(s.card is not card for s in ins):
@@ -468,9 +477,10 @@ class Kernel:
     p = self.lower(*args, grid=card.grid, **kwargs)
     out = tuple(Buffer.empty(_buffer(x), device=card) for x in p.outputs)
     reads, writes = [x.mem for x in ins], [x.mem for x in out]
+    scalars = [bound.arguments[name] for name, _, _ in p.params]
     graph = _capture.get()
     g = graph or CommandGraph()
-    g.exec(card, p.binary, reads + writes, reads=reads, writes=writes)
+    g.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes)
     if graph is None:
       g.compile().run(wait=True)
     return out[0] if len(out) == 1 else out
@@ -527,15 +537,21 @@ def _coverage(p):
         env["index", key] = i
         visit(rest)
 
+  dynamic_outputs = set()
   for op in p.ops:
     if op.kind != "COPY" or op.arg != "write":
       continue
     (out,) = op.dst
+    if has_param(out.offset) or any(has_param(bounds[k if k >= 0 else ~k].bound) for k in op.scope):
+      dynamic_outputs.add(out.id)
+      continue
     runs = written[out.id]
     for cid in range(p.cores):
       env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
       visit(op.scope)
   for x in p.outputs:
+    if x.id in dynamic_outputs:
+      continue
     cursor = 0
     for start, end, origin in sorted(written[x.id]):
       if start < cursor:

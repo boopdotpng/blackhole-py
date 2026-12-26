@@ -66,9 +66,12 @@ class Emitter(Stream):
     super().__init__(role)
     self.p = p
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
+    base = 8 * (len(p.inputs) + len(p.outputs))
+    self.param_offs = {i: base + 4 * i for i in range(len(p.params))}
     self.indices, self.control = {}, []
     self.scalar_stack = [{}]
     self.dma_dirty, self.region_dirty, self.region_forget = False, [], []
+    self.replay_body, self.mop_cfg = None, None
 
   def _drain_dma(self):
     if self.dma_dirty:
@@ -93,6 +96,8 @@ class Emitter(Stream):
   def _scalar(self, v):
     if v.op == "special":
       return self.ld(ZERO, {"id": abi.CORE_ID, "x": abi.CORE_X, "y": abi.CORE_Y}[v.arg])
+    if v.op == "param":
+      return self.ld(S0, self.param_offs[v.arg[0]])
     if v.op == "clamp":
       x, lo, hi = v.src
       xv = self.scalar(x)
@@ -139,6 +144,8 @@ class Emitter(Stream):
 
   def _op_cfg(self, o):
     """Static CFG sets and dynamically-WRCFG'd fields for a TRISC op (for loop-invariant CFG hoisting)."""
+    if o.exact is not None:
+      return (), ()
     if o.kind == "MOVE":
       x, y = o.src[0], o.dst[0]
       if o.arg.transform == "widen":
@@ -227,10 +234,17 @@ class Emitter(Stream):
           forget = set(seen) | varying
       if hoist:
         self.score.configure(*hoist)
+      # Hoist single-body REPLAY/MOP recording before RANGE; invalidate across multi-body loops or branches.
+      if self.role == MATH and body_ops:
+        rep_specs = [s for b in body_ops if (s := self._repeat_spec(b)) is not None]
+        if o.kind == "RANGE" and len(rep_specs) == 1 and not any(b.kind == "IF" for b in body_ops):
+          self._prepare_replay(*rep_specs[0])
+        elif rep_specs:
+          self.replay_body = self.mop_cfg = None
       drain = o.kind == "IF" or self._loop_needs_drain(body_ops, forget)
       if drain:
         self.score.boundary(forget=forget)
-      self.region_forget.append((forget, drain))
+      self.region_forget.append((forget, drain, bool(self.role == MATH and body_ops and any(self._repeat_spec(b) for b in body_ops))))
       n, start, end = self.scalar(r.bound), self.label(), self.label()
       if r.index is not None:
         i = self.indices[r.opener] = self.vreg()
@@ -246,9 +260,11 @@ class Emitter(Stream):
         if not any(b.kind == "SIGNAL" for b in body_ops[last_dma + 1 :]):
           self.dma_dirty = True
     elif o.kind == "ELSE":
-      forget, drain = self.region_forget[-1]
+      forget, drain, has_rep = self.region_forget[-1]
       if drain:
         self.score.boundary(forget=forget)
+      if has_rep:
+        self.replay_body = self.mop_cfg = None
       self.scalar_stack[-1] = {}
       entry_dirty, _ = self.region_dirty[-1]
       self.region_dirty[-1][1] |= self.dma_dirty
@@ -259,9 +275,11 @@ class Emitter(Stream):
       self.emit(RInst("label", label=end))
       self.control.append((n, start, done))
     else:
-      forget, drain = self.region_forget.pop()
+      forget, drain, has_rep = self.region_forget.pop()
       if drain:
         self.score.boundary(forget=forget)
+      if has_rep and r.index is None:
+        self.replay_body = self.mop_cfg = None
       self.scalar_stack.pop()
       entry_dirty, branch_dirty = self.region_dirty.pop()
       self.dma_dirty = self.dma_dirty or branch_dirty or (entry_dirty and r.bound.vmin == 0)
@@ -290,12 +308,16 @@ class Emitter(Stream):
     self.st(ZERO, seq, addr)
     self.emit(RInst("fence"))
     if not signal:
-      target = self.op("sub", seq, self.li(c.credits)) if c.credits else seq
-      top = self.label()
-      self.emit(RInst("label", label=top))
-      self.emit(RInst("fence"))
-      self.emit(RInst("blt", rs1=self.ld(ZERO, c.slot), rs2=target, label=top))
-      self.emit(RInst("fence"))
+      target = self.op("addi", seq, imm=-c.credits) if c.credits else seq
+      if self.role < UNPACK:
+        # FW_WAIT pumps q_poll() so in-flight async FW_STREAM posts retire while waiting.
+        self.fw.wait(c.slot, target)
+      else:
+        top = self.label()
+        self.emit(RInst("label", label=top))
+        self.emit(RInst("fence"))
+        self.emit(RInst("blt", rs1=self.ld(ZERO, c.slot), rs2=target, label=top))
+        self.emit(RInst("fence"))
 
   def address(self, x):
     offset = x.offset * x.stride
@@ -311,11 +333,18 @@ class Emitter(Stream):
       raise ValueError("dynamic Dst indexing")
     return self.p.placement[x.id].at + x.offset.arg * 16
 
-  def dma(self, o):
+  def dma(self, o, post=None):
     src, dst = o.src[0], o.dst[0]
     remote, local = (src, dst) if self.role == BRISC else (dst, src)
     desc = abi.KERNEL_CTRL + 80 * self.role
-    # Firmware snapshots StreamDesc before returning. Unused fields start zeroed.
+    if post is not None:
+      # Let FW_STREAM post *post.slot = seq + 1 asynchronously on retirement (no blocking FW_WAIT!).
+      seq = self.ld(ZERO, post.slot + 8)
+      self.st(ZERO, self.op("addi", seq, imm=1), post.slot + 8)
+      out_addr, first_val = self.li(post.slot), seq
+    else:
+      out_addr, first_val = ZERO, ZERO
+    # Firmware snapshots StreamDesc before returning. Words 0..9 cover buf..first.
     for i, v in enumerate(
       (
         self.op("addi", S0, imm=self.args[remote.id]),
@@ -325,6 +354,9 @@ class Emitter(Stream):
         self.li(local.nbytes),
         self.li(1),
         self.li(1),
+        ZERO,
+        out_addr,
+        first_val,
       )
     ):
       self.st(ZERO, v, desc + i * 4)
@@ -348,6 +380,9 @@ class Emitter(Stream):
     )
 
   def unpack(self, o):
+    if o.exact is not None:
+      self.score.tx(*o.exact)
+      return
     x, y = o.src[0], o.dst[0]
     if o.arg.transform == "widen":
       self.score.configure(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0))
@@ -402,6 +437,9 @@ class Emitter(Stream):
       self.score.tx(tt.UNPACR(unpacker=unit, steps=0 if last else 0x11, per_ctx=1, set_dvalid=int(last and not direct), last=1))
 
   def pack(self, o):
+    if o.exact is not None:
+      self.score.tx(*o.exact)
+      return
     x, y = o.src[0], o.dst[0]
     pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
     row, n, r = self.row(x), x.faces, x.rows
@@ -448,26 +486,63 @@ class Emitter(Stream):
           tt.PACR(rows=(1 << min(r, 4)) - 1, addr_mod=1 if last else 2 if r < 16 and j + 4 >= r else 0, last=int(last))
         )
 
-  def repeat(self, body, n):
-    """Use a fixed SFPU address step and replay a checked vector body."""
+  def _repeat_spec(self, o):
+    if o.kind != "MAP" or isinstance(o.arg, str) or o.exact is not None:
+      return None
+    (x,) = o.dst
+    plan = o.arg
+    if not (x.rows == 16 and plan.lane is None and len(plan.words) * x.faces * 16 // plan.stride >= 48 and len(plan.words) > 1):
+      return None
+    if len(plan.words) > tt.REPLAY_LEN + 1:
+      return None
+    row = self.row(x)
+    body = []
+    for w in plan.words:
+      if isinstance(w, tt.SfpuMem):
+        slot, delta = divmod(w.addr, 16)
+        base = self.row(o.src[slot]) if w.op == tt.TensixOp.SFPLOAD else row
+        w = w.replace(addr=base + delta)
+      body.append(w)
+    last = max(i for i, w in enumerate(body) if isinstance(w, tt.SfpuMem))
+    body[last] = body[last].replace(addr_mod=7)
+    return tuple(body), x.faces * 16 // plan.stride
+
+  def _prepare_replay(self, body, n):
+    """Record slots 0..len-1 and MOP_CFG only when the body/config changed (safe re-recording)."""
+    rec_key = tuple(int(w) for w in body[:-1])
+    cfg_words = tt.mop_cfg_t1(n, 1, body[-1], start=tt.replay_exec(len(body) - 1))
+    if self.replay_body == rec_key and self.mop_cfg == cfg_words:
+      return
     check_words(body)
     self.score.boundary(forget=())
-    if len(body) <= tt.REPLAY_LEN + 1:
-      # Record with RV32 padding so inline pushes cannot fuse. Wait for the
-      # previous expander before replacing either the record or the template.
-      pc = self.li(cfg.PC_BUF)
-      self.st(pc, ZERO, 8)
-      self.op("andi", self.ld(pc, 8), imm=0)
-      self.emit(RInst("fence"))
+    # Wait for any previous MOP expansion before overwriting replay slots or MOP_CFG.
+    pc = self.li(cfg.PC_BUF)
+    self.st(pc, ZERO, 8)
+    self.op("andi", self.ld(pc, 8), imm=0)
+    self.emit(RInst("fence"))
+    if self.replay_body != rec_key:
       self.words(0x13)
       for w in tt.replay_record(body[:-1]):
         self.words(tt.inline(int(w)), 0x13)
+      self.replay_body = rec_key
+    if self.mop_cfg != cfg_words:
       base = self.li(cfg.MOP_CFG)
-      for i, w in enumerate(tt.mop_cfg_t1(n, 1, body[-1], start=tt.replay_exec(len(body) - 1))):
+      for i, w in enumerate(cfg_words):
         self.st(base, self.li(w), 4 * i)
       self.emit(RInst("fence"))
+      self.mop_cfg = cfg_words
+
+  def repeat(self, body, n):
+    """Use a fixed SFPU address step and replay a checked vector body."""
+    if len(body) <= tt.REPLAY_LEN + 1:
+      self._prepare_replay(body, n)
+      if self.score.busy & int(tt.Wait.MATH):
+        self.score.stall(tt.Stall.THREAD, int(tt.Wait.MATH))
+        self.score.busy &= ~int(tt.Wait.MATH)
       self.word(tt.MOP(template=1))
     else:
+      check_words(body)
+      self.score.boundary(forget=())
       left, top = self.li(n), self.label()
       self.emit(RInst("label", label=top))
       self.score.tx(*body)
@@ -477,12 +552,24 @@ class Emitter(Stream):
     self.score.tx(tt.SETRWC(mask=4))
 
   def compute(self, o):
+    if o.exact is not None:
+      self.score.tx(*o.exact)
+      return
     (x,) = o.dst
     row = self.row(x)
     self.score.configure(cfg.MATH.fp32_dst_acc(1))
     if o.kind == "FPU":
       self.score.configure(*o.arg.config)
-      self.score.tx(*(w.replace(dst=row) if hasattr(w, "dst") else w for w in o.arg.words))
+      self.score.tx(
+        *(
+          w.replace(dst=row + w.dst)
+          if hasattr(w, "dst")
+          else w.replace(addr=row + w.addr)
+          if isinstance(w, tt.SfpuMem) and o.arg.custom
+          else w
+          for w in o.arg.words
+        )
+      )
     elif o.arg == "zeroacc":
       self.score.tx(*(tt.ZEROACC(mode=1, fp32=1, where=row // 16 + i) for i in range(x.faces)))
     elif o.kind == "REDUCE":
@@ -540,7 +627,10 @@ class Emitter(Stream):
       self.score.tx(*lanes[0].arg.setup)
       self.hoisted.add(lanes[0].id)
     ends = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "END"}
+    skip = set()
     for idx, o in enumerate(stream):
+      if idx in skip:
+        continue
       if o.kind in ("RANGE", "IF"):
         self.region(o, stream[idx + 1 : ends[o.id]])
       elif o.kind in ("ELSE", "END"):
@@ -548,7 +638,12 @@ class Emitter(Stream):
       elif o.kind in ("SIGNAL", "WAIT"):
         self.channel(o)
       elif o.kind == "COPY":
-        self.dma(o)
+        nxt = stream[idx + 1] if idx + 1 < len(stream) else None
+        if nxt is not None and nxt.kind == "SIGNAL" and nxt.scope == o.scope and nxt.arg.kind == "counter" and not nxt.arg.credits:
+          self.dma(o, post=nxt.arg)
+          skip.add(idx + 1)
+        else:
+          self.dma(o)
       elif o.kind == "MOVE":
         self.unpack(o)
       elif o.kind == "PACK":
@@ -564,10 +659,10 @@ class Emitter(Stream):
 
 def emit(p):
   check_streams(p)
-  if 8 * (len(p.inputs) + len(p.outputs)) > abi.ARG_BYTES:
+  if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES:
     raise ValueError("too many kernel arguments")
   code, asm = zip(*(Emitter(p, i).run(s) for i, s in enumerate(p.streams)))
-  ctrl = max((o.arg.slot + 8 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
+  ctrl = max((o.arg.slot + 16 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
   end = max((s.end for s in p.placement.values()), default=abi.DATA_BASE)
   binary = abi.Program.pack(
     code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL, scratch=(max(abi.DATA_BASE, end),) * p.cores

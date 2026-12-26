@@ -67,7 +67,7 @@ def split(p):
         sem += 1
       else:
         channels[o.id] = Channel("counter", addr, s.credits)
-        addr += 8
+        addr += 16
     for key in o.scope:
       active[max(key, ~key)].update(roles)
   if addr > KERNEL_CTRL + CTRL_MAX:
@@ -102,8 +102,18 @@ def check_streams(p):
   for role, stream in enumerate(p.streams):
     scope, order = (), []
     for o in stream:
-      if o.kind not in ("SIGNAL", "WAIT") and original.get(o.id) is not o:
-        raise ValueError("unexpected stream edit")
+      if o.kind not in ("SIGNAL", "WAIT"):
+        orig = original.get(o.id)
+        same = orig is o or (
+          o.exact is not None
+          and role >= UNPACK
+          and orig is not None
+          and (o.kind, o.src, o.dst, o.arg, o.role, o.scope) == (orig.kind, orig.src, orig.dst, orig.arg, orig.role, orig.scope)
+        )
+        if not same:
+          raise ValueError("unexpected stream edit")
+        if o.exact is not None:
+          check_words(o.exact)
       if o.kind in ("END", "ELSE"):
         if not scope or max(scope[-1], ~scope[-1]) != o.arg.opener:
           raise ValueError("unmatched control boundary")
@@ -119,8 +129,21 @@ def check_streams(p):
           raise ValueError("moved endpoint across control boundary")
         if o.exact is not None:
           check_words(o.exact)
-          if o.arg.kind != "sem" or tuple(w for w in o.exact if w != tt.NOP()) != semaphore(o):
-            raise ValueError(f"exact {o.kind} must implement the selected semaphore protocol")
+          mask = 1 << o.arg.slot
+          if o.arg.kind != "sem":
+            raise ValueError(f"exact {o.kind} requires a hardware semaphore channel")
+          sem_ops = [w for w in o.exact if w.sem_mask]
+          if o.kind == "SIGNAL":
+            if len(sem_ops) != 1 or sem_ops[0].op is not tt.TensixOp.SEMPOST or sem_ops[0].sem_mask != mask:
+              raise ValueError("exact SIGNAL must SEMPOST the selected semaphore")
+          elif (
+            len(sem_ops) != 2
+            or sem_ops[0].op is not tt.TensixOp.SEMWAIT
+            or sem_ops[1].op is not tt.TensixOp.SEMGET
+            or sem_ops[0].sem_mask != mask
+            or sem_ops[1].sem_mask != mask
+          ):
+            raise ValueError("exact WAIT must SEMWAIT then SEMGET the selected semaphore")
         if links.setdefault(o.id, o.arg) != o.arg:
           raise ValueError("channel mismatch")
         order.append((o.id, o.kind, o.arg.credits))
@@ -143,7 +166,7 @@ def check_streams(p):
     if ch.kind == "sem":
       if ch.credits or min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8 or _sem_bound(p, o) > 15:
         raise ValueError("invalid semaphore")
-    elif ch.kind != "counter" or not COUNTERS <= ch.slot <= KERNEL_CTRL + CTRL_MAX - 8 or ch.slot % 8:
+    elif ch.kind != "counter" or not COUNTERS <= ch.slot <= KERNEL_CTRL + CTRL_MAX - 16 or ch.slot % 16:
       raise ValueError("invalid counter")
     key = ch.kind, ch.slot
     if key in used:

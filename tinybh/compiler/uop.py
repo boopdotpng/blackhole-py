@@ -111,8 +111,18 @@ class Val:
 
   def __repr__(self):
     if not self.src:
+      if self.op == "param":
+        return str(self.arg[1])
       return str(self.arg) if self.op != "index" else f"i{self.arg}"
     return f"{self.op}({', '.join(map(str, self.src))})"
+
+
+def param(slot, name, lo=-(1 << 31), hi=(1 << 31) - 1):
+  return node("param", (), (slot, name), lo, hi)
+
+
+def has_param(v):
+  return v.op == "param" or any(has_param(s) for s in v.src)
 
 
 ALU["clamp"] = lambda x, lo, hi: min(max(x, lo), hi)
@@ -314,6 +324,7 @@ class KernelProgram:
   outputs: tuple[MemRef, ...]
   ops: tuple[Op, ...]
   stage: str = "trace"
+  params: tuple[tuple[str, int, int], ...] = ()
   placement: dict | None = None
   streams: tuple | None = None
   binary: object = None
@@ -349,9 +360,11 @@ class KernelProgram:
     return p
 
   def replace(self, target, *words, exact=True):
-    """Return a new stream program with one explicit protocol implementation."""
-    if self.stage != "streams" or not exact or target.kind not in ("WAIT", "SIGNAL"):
-      raise ValueError("replace an exact WAIT or SIGNAL at the streams stage")
+    """Return a new stream program with raw Tensix words for a WAIT, SIGNAL, or TRISC op."""
+    if self.stage != "streams" or not exact:
+      raise ValueError("replace an exact endpoint or TRISC op at the streams stage")
+    if target.kind not in ("WAIT", "SIGNAL") and (target.role is None or target.role < UNPACK):
+      raise ValueError("exact replace requires a WAIT, SIGNAL, or TRISC op")
     if not any(o is target for stream in self.streams for o in stream):
       raise ValueError("unknown endpoint")
     streams = tuple(tuple(replace(o, exact=words) if o is target else o for o in stream) for stream in self.streams)

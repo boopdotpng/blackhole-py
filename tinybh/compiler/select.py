@@ -8,6 +8,7 @@ from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 
 from . import lregs as lr
+from .hazard import check_words
 from .uop import MATH
 
 
@@ -22,21 +23,27 @@ class MatrixPlan:
   release: int
   config: tuple
   words: tuple
+  custom: bool = False
 
   def __repr__(self):
-    return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}"
+    tag = " custom" if self.custom else ""
+    return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}{tag}"
 
 
 class Expansion:
-  """Use an out-of-range Dst address as a relocation until the actual row is assigned."""
+  """Raw Tensix builder for impl= overrides. p.row is relocated to the allocated Dst row."""
 
   row = 1024
 
-  def __init__(self, release):
-    self.release, self.words = release, []
+  def __init__(self, release, *, faces=1, rows=16, fidelity=1):
+    self.release, self.faces, self.rows, self.fidelity = release, faces, rows, fidelity
+    self.words, self.cfgs = [], []
 
   def tx(self, *words):
     self.words.extend(words)
+
+  def cfg(self, *settings):
+    self.cfgs.extend(settings)
 
 
 def matrix(op, release, following):
@@ -55,30 +62,49 @@ def matrix(op, release, following):
     config += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8)
     body = [tt.ELWADD(addr_mod=1)] * (2 * out.faces)
   else:
-    if out.rows == 4:
+    if out.rows == 4 and not op.arg.impl:
       raise NotImplementedError("4-row matrix multiply requires GAPOOL")
     blocks = out.faces * half
     body = [
       tt.MVMUL(addr_mod=4 if i % half else 5 if i % (half * a.faces) else 3 if i < blocks else 6) for i in range(1, blocks + 1)
     ] * phases
   body[-1] = body[-1].replace(addr_mod=2, release=release)
+  custom = False
   if op.arg.impl:
-    p = Expansion(release)
+    p = Expansion(release, faces=out.faces, rows=out.rows, fidelity=phases)
     op.arg.impl(p)
-    actual = []
+    released, relocated, non_nops = 0, [], 0
+    max_off = out.faces * 16
     for word in p.words:
+      if not isinstance(word, tt.Tensix):
+        raise ValueError(f"{op.origin}: invalid TX {word!r}")
       if word == tt.NOP():
+        relocated.append(word)
         continue
-      if not isinstance(word, tt.MvMul) or word.dst != p.row:
-        raise ValueError(f"{op.origin}: expected MVMUL at p.row")
-      if extra := word.release & ~release:
+      non_nops += 1
+      w_rel = getattr(word, "release", 0)
+      if extra := w_rel & ~release:
         nxt = following["B" if extra & 2 else "A"]
         raise ValueError(f"{op.origin}: early release before mvmul #{nxt.id} at {nxt.origin}")
-      actual.append(word.replace(dst=0))
-    if actual != body:
+      if released & w_rel:
+        raise ValueError(f"{op.origin}: duplicate bank release in impl")
+      released |= w_rel
+      if hasattr(word, "dst"):
+        if not p.row <= word.dst < p.row + max_off:
+          raise ValueError(f"{op.origin}: dst {word.dst} outside [p.row, p.row+{max_off})")
+        word = word.replace(dst=word.dst - p.row)
+      elif isinstance(word, tt.SfpuMem) and word.addr >= p.row:
+        if word.addr >= p.row + max_off:
+          raise ValueError(f"{op.origin}: sfpu addr {word.addr} outside [p.row, p.row+{max_off})")
+        word = word.replace(addr=word.addr - p.row)
+      relocated.append(word)
+    if not non_nops or released != release:
       raise ValueError(f"{op.origin}: impl changes fidelity phases, address modifiers or bank release")
-    body = [w if w == tt.NOP() else w.replace(dst=0) for w in p.words]
-  return MatrixPlan(op.arg.kind, phases, release, config, tuple(body))
+    check_words(relocated)
+    config = (*config, *p.cfgs)
+    body = relocated
+    custom = True
+  return MatrixPlan(op.arg.kind, phases, release, config, tuple(body), custom=custom)
 
 
 @dataclass(frozen=True)
