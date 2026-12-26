@@ -47,10 +47,18 @@ class FiveStreams:
     self.brisc, self.ncrisc, self.unpack, self.math, self.pack = (Stream(i) for i in range(5))
 
   def compile(self, *, cores, name="", ctrl=0, scratch=()):
+    from tinybh.helpers import VIZ
+
     streams = self.brisc, self.ncrisc, self.unpack, self.math, self.pack
     if not 1 <= cores <= 140 or not 0 <= ctrl <= abi.CTRL_MAX:
       raise ValueError("invalid cores or control size")
-    return abi.Program.pack(tuple(s.assemble()[0] for s in streams), active=cores, name=name, ctrl=ctrl, scratch=scratch)
+    built = tuple(s.assemble() for s in streams)
+    prog = abi.Program.pack(tuple(b[0] for b in built), active=cores, name=name, ctrl=ctrl, scratch=scratch)
+    if VIZ:
+      from tinybh.tools.viz import record_raw_program
+
+      record_raw_program(prog, assembly=tuple(b[1] for b in built))
+    return prog
 
 
 class Emitter(Stream):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from itertools import count
 
 from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import AddrSpace, DTypeUnion, dtypes
+from tinybh.helpers import VIZ
 from tinybh.runtime import P150, CommandGraph
 from tinybh.runtime.buffer import TILED, Buffer
 from tinybh.runtime.graph import _capture
@@ -402,6 +404,7 @@ class Kernel:
     self.sig = inspect.signature(fn, eval_str=True)
 
   def lower(self, *args, grid=P150, to="emit", **kw):
+    t0 = time.perf_counter() if VIZ else 0.0
     symbolic = {
       d
       for p in self.sig.parameters.values()
@@ -448,7 +451,7 @@ class Kernel:
       raise ValueError("return each fresh output once")
     program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops))
     _coverage(program)
-    return program.lower(to)
+    return program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
 
   def compile(self, *args, **kwargs):
     return self.lower(*args, **kwargs).binary

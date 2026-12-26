@@ -5,9 +5,11 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass, field, replace
 from math import prod
+import time
 from weakref import WeakValueDictionary
 
 from tinybh.dtype import DType, dtypes
+from tinybh.helpers import VIZ
 
 BRISC, NCRISC, UNPACK, MATH, PACK = range(5)
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
@@ -315,7 +317,7 @@ class KernelProgram:
   binary: object = None
   assembly: tuple | None = None
 
-  def lower(self, to="emit"):
+  def lower(self, to="emit", *, _trace_ms=None):
     from .emit import emit
     from .place import place
     from .select import select
@@ -326,8 +328,22 @@ class KernelProgram:
     if stop < start:
       raise ValueError("cannot undo lowering")
     p = self
-    for step in (select, place, split, emit)[start:stop]:
+    steps = (select, place, split, emit)[start:stop]
+    if not VIZ:
+      for step in steps:
+        p = step(p)
+      return p
+    snaps, timings = [p], {}
+    if _trace_ms is not None:
+      timings["trace"] = _trace_ms
+    for name, step in zip(stages[start + 1 : stop + 1], steps):
+      t0 = time.perf_counter()
       p = step(p)
+      timings[name] = (time.perf_counter() - t0) * 1000.0
+      snaps.append(p)
+    from tinybh.tools.viz import record_program
+
+    record_program(snaps, timings)
     return p
 
   def replace(self, target, *words, exact=True):

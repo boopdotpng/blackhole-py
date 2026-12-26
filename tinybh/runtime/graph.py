@@ -263,13 +263,17 @@ class CompiledGraph:
       for c in self.cards: c.sync()
     if self.viz_level >= 1 and self.viz_stamps:
       from tinybh.tools import pmc
-      from tinybh.tools.viz import record_event
+      from tinybh.tools.viz import record_event, record_raw_program
       for op, c, qidx, pbuf, n_act, pnames in self.viz_stamps:
         mv = self.slots[c].host.view(fmt="Q").mv
-        us = (int(mv[qidx + 1]) - int(mv[qidx])) / WALL_CLOCK_HZ
+        t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
+        us = (t1 - t0) / WALL_CLOCK_HZ
         prog = op.payload[0] if op.kind == "exec" else None
+        if prog is not None:
+          record_raw_program(prog, grid=c.grid, if_missing=True)
         prows = bytes(pbuf.host[:n_act * pmc.row_bytes(pnames)]) if pbuf is not None else b""
-        record_event(c.name, op.kind, op.name, prog.pid if prog else 0, (prog.cores or len(c.workers)) if prog else 0, us, pnames, prows)
+        record_event(c.name, op.kind, op.name, prog.pid if prog else 0, (prog.cores or len(c.workers)) if prog else 0, us,
+                     pnames, prows, start_us=t0 / WALL_CLOCK_HZ, queue=op.queue)
 
   def timings_us(self) -> list[tuple[str, float]]:
     for c in self.cards: c.sync()
