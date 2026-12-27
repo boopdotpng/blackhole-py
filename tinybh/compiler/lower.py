@@ -971,15 +971,36 @@ def _coalesce(p):
           args.append(init)
         headers[o.id] = o.dst
         o = replace(o, src=tuple(args))
-      case "IF": headers[o.id] = idx.end_ops[o.id].dst
+      case "IF":
+        end = idx.end_ops[o.id]
+        headers[o.id] = end.dst
+        # A conditional that returns the entire loop carry can join both arms in the carry's own slot.
+        if len(end.dst) == 1 and idx.ends[o.id] + 1 < len(p.ops):
+          after = p.ops[idx.ends[o.id] + 1]
+          if after.kind == "END" and after.arg.opener in idx.loops and after.src == end.dst:
+            groups[end.dst[0].id] = group(headers[after.arg.opener][0])
       case "ELSE" | "END" if o.src:
         opener, targets = o.arg.opener, headers[o.arg.opener]
         arm = replace(o, scope=o.scope + (opener if o.kind == "ELSE" or opener in idx.loops else ~opener,))
-        if len(targets) == 1 and targets[0].space == "Dst" and ops[-1].kind == "UNPACK" and ops[-1].dst[0] is o.src[0] and ops[-1].scope == arm.scope:
-          groups[o.src[0].id] = group(targets[0])
-        changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
-        saved = [copy(x, arm) if group(x) in changed else x for x in o.src]
-        o = replace(o, src=tuple(copy(x, arm, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
+        prev = ops[-1]
+        if len(targets) == 1 and targets[0].space == "Dst" and prev.dst == o.src and prev.scope == arm.scope:
+          # A single-output lane pass can store directly to the join if it reads each aliased row first.
+          target, out = group(targets[0]), o.src[0]
+          if prev.kind == "UNPACK" or (isinstance(prev.arg, SfpuPlan) and prev.arg.exprs and not prev.arg.inplace and all(
+              group(x) != target or (x.faces == out.faces and x.offset is val(0) and _reads_first(prev.arg, x, out)) for x in prev.src)):
+            groups[out.id] = target
+        # Write destinations whose old values are dead first. Each cycle (including a swap) needs one temporary.
+        values = list(o.src)
+        moves = {i: group(y) for i, (x, y) in enumerate(zip(values, targets)) if group(x) != group(y)}
+        while moves:
+          live = {group(values[i]) for i in moves}
+          if (i := next((k for k, dest in moves.items() if dest not in live), None)) is None:
+            i = next(iter(moves))
+            values[i] = copy(values[i], arm)
+          else:
+            values[i] = copy(values[i], arm, targets[i])
+            del moves[i]
+        o = replace(o, src=tuple(values))
       case _ if isinstance(o.arg, InstPlan) and o.arg.inplace and o.src and o.src[0].space == "Dst":
         x, *rest = o.src
         acc = x if dies(x, o) else copy(x, o)

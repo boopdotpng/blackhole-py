@@ -856,10 +856,11 @@ class TestRoofline(unittest.TestCase):
 
   def test_control(self):
     x = np.random.default_rng(27).integers(-8, 9, (WORKERS, 8, 16, 16)).astype(np.float32)
-    self.profile("parallel copies", swap, dtypes.f32, (x,), lambda n: (x[:, 4:], x[:, :4]) if n % 2 else (x[:, :4], x[:, 4:]), 4097, 262)
+    # A four-face swap needs three 64-instruction moves and loop control.
+    self.profile("parallel copies", swap, dtypes.f32, (x,), lambda n: (x[:, 4:], x[:, :4]) if n % 2 else (x[:, :4], x[:, 4:]), 4097, 198.5)
     # Negate, add one, negate, add one is the identity after four trips.
     self.profile(
-      "cond", branch, dtypes.f32, (x[:, :4],), lambda n: (-x[:, :4], 1 - x[:, :4], x[:, :4] - 1, x[:, :4])[(n - 1) % 4], 4099, 241
+      "cond", branch, dtypes.f32, (x[:, :4],), lambda n: (-x[:, :4], 1 - x[:, :4], x[:, :4] - 1, x[:, :4])[(n - 1) % 4], 4099, 111
     )
 
   def test_accumulate(self):
@@ -1553,9 +1554,13 @@ class TestRooflineCodegen(unittest.TestCase):
 
     # Alternating short branches should not reprogram MOP_CFG or the
     # replay buffer each time the other arm executes.
-    code = lower(branch, bh.l1((4, 16, 16), dtypes.f32), trips=4099).assembly[MATH]
+    p = lower(branch, bh.l1((4, 16, 16), dtypes.f32), trips=4099)
+    self.assertFalse(any(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops))
+    code = p.assembly[MATH]
     self.assertFalse(any(i.op == "sw" for i in inner_loop(code)))
     self.assertFalse(any(w.op == O.REPLAY for w in tx(inner_loop(code))))
+    p = lower(swap, bh.l1((8, 16, 16)), trips=4097)
+    self.assertEqual(sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops), 3)
 
   def test_feedback_and_accumulation(self):
     for faces in (1, 4, 8):
