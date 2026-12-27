@@ -18,7 +18,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
 from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import load_refs, op_load_refs, opener_of, val
+from .ir import Shuffle, load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -236,6 +236,75 @@ def _fold_lanes(combine):
   for n in (1, 2, 4):
     for i in range(n): yield tt.SFPSHFT2(src=int(i != 0), dest=1, mode=3)
     yield combine
+
+def _shuffle_plan(op):
+  """An LReg holds four rows of either even or odd columns. Load both parities before overwriting either."""
+  (x,), a = op.src, op.arg
+  raw, fmt_, stride = [], _dst_format(x), 4
+  def shift(reg, n, mode=3):
+    for _ in range(n): raw.extend((tt.SFPSHFT2(src=reg, dest=reg, mode=mode), tt.SFPNOP()))
+  def masked(mask, mode, *words, bias=0):
+    raw.extend((tt.SFPLOADI(lreg=6, mode=tt.LoadImm.USHORT, imm=mask), tt.SFPAND(src=tt.LReg.LANE_X2, dest=6)))
+    if bias: raw.append(tt.SFPIADD(src=6, dest=6, imm=bias & 0xfff, mode=5))
+    raw.extend((tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=6, mode=mode), *words, tt.SFPENCC(imm=0, mode=2)))
+  def load(r, off): raw.append(tt.SFPLOAD(lreg=r, addr=off, format=fmt_))
+  def store(r, off): raw.append(tt.SFPSTORE(lreg=r, addr=off, format=fmt_))
+  if a.kind == "shift_rows":
+    # TRANSPOSE puts the four rows of a subvector in L0..3. Chained COPY4 moves
+    # all 16 rows up by one, with zero at the end. Reverse the walk to move down.
+    stride = 16
+    blocks, tail = divmod(abs(a.by), 4)
+    order = (3, 2, 1, 0) if a.by > 0 else (0, 1, 2, 3)
+    swap = (tt.SFPSWAP(src=0, dest=3), tt.SFPSWAP(src=1, dest=2)) if a.by > 0 else ()
+    for h in (0, 2):
+      for reg, group in enumerate(order):
+        row = 4 * (group + (-blocks if a.by > 0 else blocks))
+        if 0 <= row < x.rows: load(reg, row + h)
+        else: raw.append(tt.SFPMOV(src=tt.LReg.ZERO, dest=reg))
+      if tail:
+        raw.append(tt.SFPTRANSP())
+        raw.extend(tt.SFPMOV(src=tt.LReg.ZERO, dest=r) for r in range(x.rows, 4))
+        raw.extend((*swap, *([tt.SFPSHFT2(mode=1)] * tail), *swap, tt.SFPTRANSP()))
+      for reg, group in enumerate(order):
+        if 4 * group < x.rows: store(reg, 4 * group + h)
+  else:
+    load(0, 0)
+    load(1, 2)
+    if a.kind == "shift_cols":
+      for p in (0, 1):
+        q, r = divmod(p - a.by, 2)
+        if abs(q) >= 8: store(tt.LReg.ZERO, 2 * p)
+        else:
+          # Right shifts zero fill on Blackhole. A left shift rotates and masks the wrapped lanes.
+          if q <= 0: shift(r, -q, 4)
+          else:
+            shift(r, 8 - q)
+            masked(14, 4, tt.SFPMOV(src=tt.LReg.ZERO, dest=r), bias=2 * (q - 8))
+          store(r, 2 * p)
+    else:
+      if a.kind == "sort_step":
+        d = a.by
+        # For d>1, compare in the high lane of each pair, then rotate the
+        # low result back to its own lane. The size bit alternates runs.
+        pairs = ((0, 1),) if d == 1 else ((0, 2), (1, 3))
+        mode = 1 if (d == 1) != a.descending else 9
+        for lo, hi in pairs:
+          if d > 1:
+            raw.append(tt.SFPMOV(src=lo, dest=hi))
+            shift(hi, d // 2)
+          raw.append(tt.SFPSWAP(src=hi, dest=lo, mode=mode))
+        if a.size < 16: masked(a.size, 2, *(tt.SFPSWAP(src=j, dest=i) for i, j in pairs))
+        if d > 1:
+          for _, j in pairs: shift(j, 8 - d // 2)
+          masked(d, 6, *(tt.SFPMOV(src=j, dest=i) for i, j in pairs))
+      else:
+        raw.append(tt.SFPSWAP(src=1, dest=0))
+        if a.kind == "rotate_pairs": raw.append(tt.SFPMOV(src=0, dest=0, mode=1))
+      store(0, 0)
+      store(1, 2)
+  body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), op.src, op.dst)
+  sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=stride))
+  return SfpuPlan(a.kind, cfg=sets, body=body, uses_sfpu=True, repeat=(stride, 0, None))
 
 def _broadcast_plan(op) -> SfpuPlan:
   (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col
@@ -722,6 +791,7 @@ def select(p):
       case "SFPU" if isinstance(op.arg, Bcast): selected[op.id] = _broadcast_plan(op)
       case "SFPU" if isinstance(op.arg, Scalar): selected[op.id] = _scalar_plan(op.dst[0], op.arg.val)
       case "SFPU" if isinstance(op.arg, Stack): selected[op.id] = _stack_plan(op.src, op.dst[0])
+      case "SFPU" if isinstance(op.arg, Shuffle): selected[op.id] = _shuffle_plan(op)
       case "SFPU" if isinstance(op.arg, Reduce): selected[op.id] = _reduce_plan(op)
       case "FPU":
         release = 0

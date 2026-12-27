@@ -35,6 +35,14 @@ def nested(g, data):
   return data[s.index].read()
 
 
+@bh.kernel(cores=1)
+def shuffle(g, data, *, op, args=()): return getattr(data.read(), op)(*args).pack()
+
+
+@bh.kernel(cores=1)
+def rotary(g, data, cos, sin): return data.read().rope(cos.read(), sin.read()).pack()
+
+
 class TestPrimitives(unittest.TestCase):
   def check(self, kernel, *specs):
     p = kernel.lower(*specs, to="trace")
@@ -48,6 +56,14 @@ class TestPrimitives(unittest.TestCase):
     self.check(prefix, bh.Buffer((16, 16), dtypes.i32))
     self.check(traverse, bh.Buffer((9, 16, 16)), bh.Buffer((5, 16, 16), dtypes.i32))
     self.check(nested, bh.Buffer((40, 16, 16)))
+
+  def test_shuffles(self):
+    x = bh.Buffer((3, 16, 16))
+    for op, args in (("shift_rows", (3,)), ("shift_cols", (-7,)), ("sort", ()), ("swap_adjacent", ())):
+      self.check(shuffle.specialize(op=op, args=args), x)
+    self.check(rotary, x, x, x)
+    with self.assertRaises(ValueError): shuffle.specialize(op="sort_step", args=(8, 4)).lower(x)
+    with self.assertRaises(TypeError): shuffle.specialize(op="sort").lower(bh.Buffer(x.shape, dtypes.i32))
 
   def test_rv32_guards(self):
     g = bh.Graph("bad", cores=1)
@@ -95,3 +111,27 @@ class TestSilicon(unittest.TestCase):
     for n in (0, 1, 3, 5, 8):
       np.testing.assert_array_equal(self.keep(traverse(x, steps, n=n)).numpy(worker=0), data[:n:2].sum(axis=0))
       np.testing.assert_array_equal(self.keep(nested(x, n=n)).numpy(worker=0), data[n * (n + 1) // 2])
+
+  def test_shifts_and_bitonic_sort(self):
+    rng = np.random.default_rng(4)
+    for rows in (1, 8, 16):
+      x = rng.standard_normal((3, rows, 16), dtype=np.float32)
+      data = self.upload(x)
+      def apply(op, *args): return self.keep(shuffle.specialize(op=op, args=args)(data)).numpy(worker=0)
+      np.testing.assert_array_equal(apply("swap_adjacent"), x[..., np.arange(16) ^ 1])
+      np.testing.assert_array_equal(apply("sort"), np.sort(x))
+      for axis, op in ((1, "shift_rows"), (2, "shift_cols")):
+        for k in (-15, -6, -1, 0, 1, 3, 4, 9, 16):
+          ref = np.roll(x, k, axis=axis)
+          ref.swapaxes(axis, 0)[slice(k) if k >= 0 else slice(k, None)] = 0
+          np.testing.assert_array_equal(apply(op, k), ref)
+
+  def test_rotary(self):
+    rng = np.random.default_rng(31)
+    x = rng.standard_normal((3, 16, 16), dtype=np.float32)
+    angles = rng.standard_normal((3, 16, 8), dtype=np.float32).repeat(2, axis=-1)
+    c, s = np.cos(angles), np.sin(angles)
+    out = self.keep(rotary(*map(self.upload, (x, c, s))))
+    ref = x[..., np.arange(16) ^ 1] * s
+    ref[..., ::2] *= -1
+    np.testing.assert_allclose(out.numpy(worker=0), x * c + ref, rtol=1e-5, atol=1e-6)

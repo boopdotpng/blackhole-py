@@ -31,7 +31,7 @@ from .emit import launch_config
 from .uir import const_name
 from .ir import (
   MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs, node,
-  Store, has_state, opener_of, param, state as register, val,
+  Shuffle, Store, has_state, opener_of, param, state as register, val,
 )
 
 rows, cols = "rows", "cols"
@@ -240,6 +240,37 @@ class MathOps(Value):
   def where(self, x, y): return _lane("where", self, x, y)
   def sum(self, over=None): return _reduce("sum", self, over)
   def max(self, over=None): return _reduce("max", self, over)
+
+  def _shuffle(self, kind, *args):
+    if self.valid: raise ValueError("shuffle expects unpadded faces")
+    if kind in ("sort_step", "rotate_pairs") and _dtype(self) is not dtypes.f32: raise TypeError(f"{kind} expects floating-point data")
+    return _math("shuffle", (self,), self.shape, _dtype(self), shuffle=Shuffle(kind, *args))
+
+  def swap_adjacent(self): return self._shuffle("swap_adjacent")
+  def shift_cols(self, by=1):
+    """Shift right inside each face, filling with zero. Negative distances shift left."""
+    return self._shuffle("shift_cols", by)
+  def shift_rows(self, by=1):
+    """Shift down inside each face, filling with zero. Negative distances shift up."""
+    return self._shuffle("shift_rows", by)
+
+  def rope(self, cos, sin):
+    """Interleaved rotary embedding. Repeat each cosine and sine on columns 2k and 2k+1."""
+    return self * cos + self._shuffle("rotate_pairs") * sin
+
+  def sort_step(self, distance, size=16, *, descending=False):
+    """One row-wise bitonic stage. Compare column j with j ^ distance, reversing direction every size columns."""
+    return self._shuffle("sort_step", distance, size, descending)
+
+  def sort(self, *, descending=False):
+    """Sort each 16-column face row using ten bitonic compare-exchange stages."""
+    x = self
+    for size in (2, 4, 8, 16):
+      distance = size // 2
+      while distance:
+        x = x.sort_step(distance, size, descending=descending)
+        distance //= 2
+    return x
 
   def bcast(self, *, row=None, col=None):
     shape = self.shape if row is None else (*self.shape[:-2], max(self.shape[-2], 16), self.shape[-1])
@@ -645,7 +676,7 @@ class Graph:
     if isinstance(x, dict): return tuple((k, self._key(v)) for k, v in x.items())
     if isinstance(x, Val): return Val, id(x), tuple(self._version[r.id] for r in load_refs(x))
     if isinstance(x, float): return float, x.hex()
-    if x is None or isinstance(x, (int, str, DType)): return type(x), x
+    if x is None or isinstance(x, (int, str, DType, Shuffle)): return type(x), x
     if isinstance(x, sfpu.LaneExpr): return type(x), tuple(self._key(getattr(x, f.name)) for f in fields(x))
     return type(x), id(x)  # kept alive by the node that holds it
 
@@ -1271,6 +1302,7 @@ class _Lower:
       case "mma" | "elwmul": return self.mma(e, following=following)
       case "fold": return self.fold(e)
       case "reduce": return t.reduce(self.math(src[0]), **kw)
+      case "shuffle": return t.emit("SFPU", (self.math(src[0]),), (t.like(out, "Dst"),), kw["shuffle"], MATH)
       case "bcast": return t.broadcast(self.math(src[0]), out, **kw)
       case "lane":
         xs = tuple(map(self.math, src))

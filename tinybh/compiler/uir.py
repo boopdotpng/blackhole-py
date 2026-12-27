@@ -10,7 +10,7 @@ from tinybh.runtime.abi import L1_END
 from tinybh.runtime.grid import Grid, SKUS
 from .ir import (
   ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op,
-  Reduce, Region, Scalar, Send, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
+  Reduce, Region, Scalar, Send, Shuffle, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
 )
 from .sfpu import LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, LaneExpr, iter_lane
 
@@ -21,9 +21,10 @@ _LANE = {**_SCALAR, "<": "lt", "<<": "shl", ">>": "shr"}
 del _LANE["//"], _LANE["%"]
 _SOP, _LOP = ({v: k for k, v in ops.items()} for ops in (_SCALAR, _LANE))
 _ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather}
+_SHUFFLES = ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs", "sort_step")
 _KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
           "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "mul": "FPU", "add": "FPU", "sub": "FPU", "widen": "FPU",
-          "lanes": "SFPU", "splat": "SFPU", "reduce": "SFPU", "bcast": "SFPU", "stack": "SFPU", "pack": "PACK"}
+          "lanes": "SFPU", "splat": "SFPU", "reduce": "SFPU", "bcast": "SFPU", "stack": "SFPU", "pack": "PACK", **dict.fromkeys(_SHUFFLES, "SFPU")}
 _ROLES = {"COPY": NCRISC, "UNPACK": UNPACK, "FPU": MATH, "SFPU": MATH, "PACK": PACK}
 _DTYPES = {x.name: x for x in vars(type(dtypes)).values() if isinstance(x, DType)}
 
@@ -189,6 +190,10 @@ class _Printer:
       case Bcast(row, col): rhs = f"bcast{src} row={row} col={col}"
       case Scalar(v): rhs = f"splat({self.scalar(v)})"
       case Stack(): rhs = "stack" + src
+      case Shuffle(kind, by, size, descending):
+        rhs = kind + src
+        if kind.startswith("shift"): rhs += f" {by}"
+        if kind == "sort_step": rhs += f" {by} {size}" + (" descending" if descending else "")
       case (relu, add):
         rhs = "pack" + src + (" to=" + self.ref(dst) if target else "") + (" relu" if relu else "")
         if add is not None: rhs += " add=" + self.scalar(add)
@@ -498,6 +503,8 @@ class _Parser:
         arg = replace(arg, group=int(self.pop()))
     elif fn == "reduce": arg = Reduce(self.pop())
     elif fn == "stack": arg = Stack()
+    elif fn == "sort_step": arg = Shuffle(fn, self.integer(), self.integer(), self.take("descending"))
+    elif fn in _SHUFFLES: arg = Shuffle(fn, self.integer() if fn.startswith("shift") else 1)
     elif fn == "bcast":
       self.key("row")
       row = self.optional()

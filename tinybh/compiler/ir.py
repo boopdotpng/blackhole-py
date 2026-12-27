@@ -285,6 +285,21 @@ class Stack:
   """An SFPU op that lays its operands end to end as one value."""
   def __repr__(self) -> str: return "stack"
 
+@dataclass(frozen=True, slots=True)
+class Shuffle:
+  kind: str
+  by: int = 1
+  size: int = 16
+  descending: bool = False
+
+  def __post_init__(self):
+    if type(self.by) is not int: raise TypeError("shuffle distance must be a static integer")
+    if self.kind == "sort_step":
+      if type(self.size) is not int or self.size not in (2, 4, 8, 16) or self.by not in (1, 2, 4, 8) or self.by >= self.size:
+        raise ValueError("bitonic step needs powers of two with 1 <= distance < size <= 16")
+      if type(self.descending) is not bool: raise TypeError("descending must be a bool")
+    elif self.kind not in ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs"): raise ValueError("unknown shuffle")
+
 @dataclass(frozen=True, slots=True, eq=False)
 class MemRef:
   id: int
@@ -401,7 +416,8 @@ class Op:
   kind: str
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
-  arg: str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Multicast | Send | Gather | Store | tuple | InstPlan | Sync | None = None
+  arg: (str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Shuffle | Multicast | Send | Gather | Store |
+        tuple | InstPlan | Sync | None) = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
