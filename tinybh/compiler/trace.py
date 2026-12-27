@@ -284,7 +284,7 @@ class Trace:
             raise ValueError("l1_copy source and destination may overlap")
           self.use(to, write=True)
           self.written_l1.add(to.id)
-        return self.emit("COPY", (x,), (to,), arg, BRISC)
+        return self.emit("COPY", (x,), (to,), arg, NCRISC if kind == "l1_copy" else BRISC)
       if kind == "route":
         m, bounds = self.group(kw["group"])
         peer, valid = self.peer(kw["to_core"], bounds)

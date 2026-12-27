@@ -850,7 +850,10 @@ class TestSilicon(unittest.TestCase):
     np.testing.assert_array_equal(x.numpy(), data + 1)
 
   def test_gdn(self):
-    data = _gdn_probe_data()
+    rng = np.random.default_rng(19)
+    def normal(*shape): return rng.standard_normal(shape).astype(np.float32)
+    data = (normal(16, 4, 4, 16, 16) / 8, normal(16, 4, 1, 16), normal(16, 4, 1, 16),
+            np.repeat(normal(16, 4, 16, 1), 16, axis=3), normal(16, 1, 16))
     args = [self.upload(x, layout=bh.TILED) for x in data]
     kernel = bh.build_kernel(gdn.gdn_step_sfpu, *args, grid=bh.device(0).grid, cores=gdn.CORES)
     ns, out = kernel(*args)

@@ -93,7 +93,7 @@ def _specials(grid, cores):
 
 def _role(kind, arg):
   if isinstance(arg, Multicast): return arg.noc
-  return BRISC if arg in ("read", "l1_copy") or isinstance(arg, (Store, RemoteRead, Pop)) else _ROLES.get(kind)
+  return BRISC if arg == "read" or isinstance(arg, (Store, RemoteRead, Pop)) else _ROLES.get(kind)
 
 def _attrs(x, base=None):
   if base is None: base = MemRef(-1, "", (), x.dtype, block=x.face)

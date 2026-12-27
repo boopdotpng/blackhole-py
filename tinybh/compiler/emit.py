@@ -386,6 +386,7 @@ class Emitter(Stream):
     # Regions that rotate Dst halves leave the offset register moved, so they put it back on the way out.
     self.staged = {o.scope[-1] for o in stream if o.kind == "SFPU" and self.p.placement[o.dst[0].id].depth == 2}
     self.forwarded = {o.src[0].id for o in stream if o.kind == "COPY" and o.arg == "write"}
+    self.l1_written = {o.dst[0].id for o in stream if o.kind == "COPY" and o.arg == "l1_copy" and o.dst}
     for idx, op in enumerate(stream):
       if op.kind == "RANGE" and isinstance(trips := self._mop_trips(op, stream[idx + 1:self.ends[op.id]]), int):
         self.math_loops[stream[idx + 1].id] = trips
@@ -421,10 +422,28 @@ class Emitter(Stream):
           addr, offset = self.word_addr(o.dst[0], o.arg.index)
           self.st(addr, self.scalar(o.arg.value), offset)
           self.emit(RInst("fence"))
-        case "COPY" if o.arg == "l1_copy" or isinstance(o.arg, RemoteRead):
-          self._drain_dma()
-          peer = self.ld(ZERO, abi.CORE_NOC) if o.arg == "l1_copy" else self.scalar(o.arg.peer)
-          _pull(self, peer, self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes)
+        case "COPY" if o.arg == "l1_copy":
+          if o.src[0].id in self.l1_written: self._drain_dma()
+          nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
+          if (o.dst[0].id not in self.forwarded and nxt is not None and self.signals(nxt) and nxt.scope == o.scope
+              and nxt.arg.via == "counter" and not nxt.arg.credits):
+            flag = nxt.arg.slot
+            seq = self.op("addi", self.ld(ZERO, flag + 8), imm=1)
+            self.st(ZERO, seq, flag + 8)
+            self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), self.li(o.src[0].nbytes), self.li(flag), seq)
+            idx += 1
+          else:
+            self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), self.li(o.src[0].nbytes), ZERO, ZERO)
+          self.dma_dirty = True
+        case "COPY" if isinstance(o.arg, RemoteRead):
+          peer = self.scalar(o.arg.peer)
+          nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
+          if (o.dst[0].id not in self.forwarded and nxt is not None and self.signals(nxt) and nxt.scope == o.scope
+              and nxt.arg.via == "counter" and not nxt.arg.credits):
+            _pull(self, peer, self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes, post=nxt.arg)
+            idx += 1
+          else:
+            _pull(self, peer, self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes)
         case "COPY" if isinstance(o.arg, Barrier):
           self._drain_dma()
           if isinstance(o.arg, Route): _route(self, o)
@@ -432,6 +451,7 @@ class Emitter(Stream):
         case "COPY" if isinstance(o.arg, Port): _port(self, o)
         case "COPY" if not o.dma: emit_collective(self, o)
         case "COPY":
+          if o.arg == "write" and o.src[0].id in self.l1_written: self._drain_dma()
           nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
           if (o.dst[0].id not in self.forwarded and nxt is not None and self.signals(nxt) and nxt.scope == o.scope
               and nxt.arg.via == "counter" and not nxt.arg.credits):
@@ -483,9 +503,9 @@ class Emitter(Stream):
       self.emit(RInst("li", i, imm=0))
     self.emit(RInst("label", label=start))
     entry_dirty, branch_dirty = self.dma_dirty, False
-    if is_loop and r.bound.vmax > 1 and any(b.dma for b in body):
-      last_dma = max(k for k, b in enumerate(body) if b.dma)
-      if not any(self.signals(b) for b in body[last_dma + 1:]): self.dma_dirty = True
+    async_ops = [k for k, b in enumerate(body) if b.dma or b.arg == "l1_copy" or isinstance(b.arg, (RemoteRead, Push))]
+    if is_loop and r.bound.vmax > 1 and async_ops:
+      if not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
     restore_dst = o.id in self.staged
     split = self.elses.get(o.id, hi)
     with self.scoped_scalars():
@@ -1026,22 +1046,25 @@ def _transfer(e, ptr, offset, local, size, *, flag=0, first=ZERO, rect=ZERO, row
   e.fw.stream(desc)
   e.dma_dirty = True
 
-def _pull(e, peer, src, dst, size):
+def _pull(e, peer, src, dst, size, *, post=None, drain=False):
   # The last two words of StreamDesc are flags and dims_ptr. Keep the tile address separate.
   ptr = e.credit_slots["pull"]
   e.st(ZERO, src, ptr)
   e.st(ZERO, e.op("or", peer, e.li(1 << 30)), ptr + 4)
-  _transfer(e, e.li(ptr), ZERO, dst, size)
-  e._drain_dma()
+  flag = post.slot if post else 0
+  first = e.ld(ZERO, flag + 8) if flag else ZERO
+  if flag: e.st(ZERO, e.op("addi", first, imm=1), flag + 8)
+  _transfer(e, e.li(ptr), ZERO, dst, size, flag=flag, first=first)
+  if drain: e._drain_dma()
 
 def _port(e, o):
   """Each source/target pair has a private FIFO. Senders track (freed, sent), receivers (ready, popped)."""
   from .trace import Core, _physical, worker_rank
   a, base = o.arg, e.credit_slots[o.id]
   ring, item = a.buffers(o)
-  e._drain_dma()
   cid, peer = Core(e.p.cores, e.p.grid).id, a.peer.clamp(0, e.p.cores - 1)
   push = isinstance(a, Push)
+  if push and item.id in e.l1_written: e._drain_dma()
   src = worker_rank(cid if push else peer, a.sources)
   dst = worker_rank(peer if push else cid, a.targets)
   free, ready = e.scalar(base + dst * 16), e.scalar(base + src * 16 + 8)
@@ -1056,9 +1079,9 @@ def _port(e, o):
     slot = e.op("add", slot, e.op("mul", e.op("remu", index, e.li(a.depth)), e.li(item.nbytes)))
   if push:
     e.fw.send(target, slot, e.address(item), item.nbytes, ready, seq)
-    e.fw.drain()
+    e.dma_dirty = True
   else:
-    _pull(e, e.ld(ZERO, abi.CORE_NOC), slot, e.address(item), item.nbytes)
+    _pull(e, e.ld(ZERO, abi.CORE_NOC), slot, e.address(item), item.nbytes, drain=True)
     e.fw.atomic(free, target)
 
 def emit_dma(e, o, post=None):
@@ -1154,7 +1177,12 @@ def emit_collective(e, o):
         same_slot = (src.id in e.p.placement and dst.id in e.p.placement
                      and e.p.placement[src.id].at == e.p.placement[dst.id].at
                      and src.offset is val(0) and e.p.placement[src.id].depth == 1)
-        if not same_slot: _copy_l1_words(e, e.address(dst), e.address(src), dst.nbytes)
+        if not same_slot:
+          if dst.nbytes > 128:
+            e.fw.send(e.ld(ZERO, abi.CORE_NOC), e.address(dst), e.address(src), e.li(dst.nbytes), ZERO, ZERO)
+            e.fw.drain()
+          else:
+            _copy_l1_words(e, e.address(dst), e.address(src), dst.nbytes)
         e.fw.bcast(e.address(dst), e.li(dst.nbytes), e.scalar(g.rect), e.li(flag), seq)
       e.emit(RInst("label", label=done_lbl))
     case Send() as s:
@@ -1187,7 +1215,7 @@ def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
   ctrl = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=COUNTERS)
   credit_slots, traffic = {}, [0, 0]
-  if any(isinstance(o.arg, (Port, RemoteRead)) or o.arg == "l1_copy" for o in p.ops):
+  if any(isinstance(o.arg, (Port, RemoteRead)) for o in p.ops):
     credit_slots["pull"] = ctrl
     ctrl += 16
   ex_size, ex_rounds = 0, 0

@@ -309,6 +309,35 @@ def _shuffle_plan(op):
 
 def _broadcast_plan(op) -> SfpuPlan:
   (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col
+  fmt_ = _dst_format(x)
+  if col is not None and row is None:
+    setup = tuple(tt.insert_sfp_nops([
+      tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5),
+      tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14),
+      tt.SFPAND(src=3, dest=2),
+    ]))
+    if out.rows == 16 and x.faces == out.faces:
+      raw = [
+        tt.SFPLOAD(lreg=0, format=fmt_, addr=2 * (col % 2)),
+        tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
+        *_fold_lanes(tt.SFPOR(src=1, dest=0)),
+        tt.SFPSTORE(lreg=0, format=fmt_, addr=0),
+        tt.SFPSTORE(lreg=0, format=fmt_, addr=2),
+      ]
+      body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), (x,), (out,))
+      sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=4))
+      return SfpuPlan(f"broadcast row={row} col={col}", cfg=sets, setup=setup, body=body, uses_sfpu=True, repeat=(4, 0, None))
+    body = []
+    for i in range(x.faces):
+      start = 16 * i
+      for j in range(0, x.rows, 4):
+        body += [
+          _mem(tt.SFPLOAD, 0, x, start + j + 2 * (col % 2)),
+          tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
+        ]
+        body.extend(_fold_lanes(tt.SFPOR(src=1, dest=0)))
+        body.extend(_mem(tt.SFPSTORE, 0, out, start + j + h) for h in (0, 2))
+    return replace(_vector_plan(f"broadcast row={row} col={col}", body), setup=setup)
   body = []
   for i in range(x.faces):
     start = 16 * i
@@ -317,14 +346,12 @@ def _broadcast_plan(op) -> SfpuPlan:
         tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5),
         tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14), tt.SFPAND(src=3, dest=2),
       ]
-      for j in (range(0, x.rows, 4) if row is None else (row & ~3,)):
+      for j in (row & ~3,):
         body += [
           _mem(tt.SFPLOAD, 0, x, start + j + 2 * (col % 2)),
           tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
         ]
         body.extend(_fold_lanes(tt.SFPOR(src=1, dest=0)))
-        if row is None: body.extend(_mem(tt.SFPSTORE, 0, out, start + j + h) for h in (0, 2))
-      if row is None: continue
     for base in ((0, 4) if col is None else (0,)):
       if col is None: body.append(_mem(tt.SFPLOAD, base, x, start + (row & ~3) + base // 2))
       body.extend(tt.SFPMOV(src=base, dest=base + k) for k in (1, 2, 3))

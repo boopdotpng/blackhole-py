@@ -1032,12 +1032,12 @@ class TestRoofline(unittest.TestCase):
     for name, data, fn, ref, cost in [
       ("row", x, lambda a: a.bcast(row=15), x[:, :, 15:], 130.5),
       ("expand row", r, lambda a: a.bcast(row=0), r, 105.5),
-      ("column", x, lambda a: a.bcast(col=0), x[..., :1], 461),
+      ("column", x, lambda a: a.bcast(col=0), x[..., :1], 447),
       ("scalar", x, lambda a: a.bcast(row=6, col=0), x[:, :, 6:7, :1], 209.5),
     ]:
       self.profile(name, reload, dtypes.f32, (data,), np.broadcast_to(ref, x.shape), 4096, cost, op=fn)
     y = np.broadcast_to(r[:, 0, :, 11:12], (WORKERS, 1, 16))
-    self.profile("elem", reload, dtypes.f32, (r,), y, 4096, 57.4, load=lambda a: a[0], op=lambda a: a.bcast(col=11))
+    self.profile("elem", reload, dtypes.f32, (r,), y, 4096, 54.4, load=lambda a: a[0], op=lambda a: a.bcast(col=11))
 
     self.profile("scale", reload, dtypes.f32, (r,), r * r.sum((1, 3), keepdims=True), 4096, 108.5, op=lambda v: v * v.sum())
 
@@ -1254,6 +1254,211 @@ class TestRoofline(unittest.TestCase):
       rot[..., ::2] *= -1
       return x4 * cn + rot * sn
     self.profile("rope", rope_loop, dtypes.f32, (x4, c, s), rope_ref, TRIPS, 380, rtol=1e-4, atol=1e-4)
+
+  def _steady(self, name, device, run_n, hi, lo, floor, limit, verify_fn=None):
+    def sample(n):
+      cg, res = run_n(n)
+      cg.run(wait=True)
+      ts = []
+      for _ in range(9):
+        cg.run(wait=True)
+        ts.append(max(t for _, t in cg.timings_us()))
+      if verify_fn is not None:
+        verify_fn(res, n)
+      return median(ts)
+
+    elapsed = sample(hi) - sample(lo)
+    actual = elapsed * WALL_CLOCK_HZ / (hi - lo)
+    print(f"card {device} bound     {name:20s} {actual:8.3f} cycles vs {floor:8.3f} floor  limit {limit:.2f}  {floor / actual:.1%} utilization", flush=True)
+    self.assertGreaterEqual(actual, floor * 0.98, name)
+    self.assertLessEqual(actual, limit * 1.02, name)
+
+  def test_dram(self):
+    @bh.kernel(cores=138)
+    def dram_read(g, x, *, trips):
+      for i in g.loop(trips): x[g.core.id, i % 8].read()
+      return x[g.core.id, 0].read()
+
+    @bh.kernel(cores=138)
+    def dram_write(g, x, *, trips):
+      out = g.dram((138, 8, 4, 16, 16), dtypes.f32)
+      for i in g.loop(trips): out[g.core.id, i % 8] = x
+      return out
+
+    @bh.kernel(cores=138)
+    def dram_read_2d(g, x, *, trips):
+      for i in g.loop(trips): x[g.core.id, i % 4, :, :4].read()
+      return x[g.core.id, 0, :, :4].read()
+
+    @bh.kernel(cores=138)
+    def dram_mcast_row(g, x, *, trips):
+      for i, s in g.loop(trips, carry=dict(acc=bh.zeros((4, 16, 16)))):
+        s.next(acc=s.acc + x[g.core.y, i % 8].mcast(to=g.core.row))
+      return s.acc.pack()
+
+    for device in range(int(os.environ["TT_TEST_DEVICE"])):
+      card = bh.device(device)
+      if card.grid.workers < 138: continue
+      xall = np.arange(138, dtype=np.float32)[:, None, None, None, None] * np.ones((1, 8, 4, 16, 16), np.float32)
+      x2d = np.arange(138, dtype=np.float32)[:, None, None, None, None, None] * np.ones((1, 4, 2, 8, 16, 16), np.float32)
+      xrow = np.arange(10, dtype=np.float32)[:, None, None, None, None] * np.ones((1, 8, 4, 16, 16), np.float32)
+      b_all = bh.Buffer.from_numpy(xall, layout=bh.TILED, device=card)
+      b_2d = bh.Buffer.from_numpy(x2d, layout=bh.TILED, device=card)
+      b_row = bh.Buffer.from_numpy(xrow, layout=bh.TILED, device=card)
+      try:
+        with self.subTest(device=device, kernel="DRAM read 138c"), bh.l1_scope():
+          def run_r(n, b=b_all):
+            g = bh.CommandGraph(); y = dram_read.specialize(trips=n).enqueue(g, b, timed=True); return g.compile(), y
+          self._steady("DRAM read 138c", device, run_r, 256, 64, 138 * 4096 / 360, 2150,
+                       lambda y, _: np.testing.assert_array_equal(y.numpy(worker=137, raw=True), xall[137, 0]))
+        with self.subTest(device=device, kernel="DRAM write 138c"), bh.l1_scope():
+          l1_in = bh.Buffer.from_numpy(np.full((4, 16, 16), 3.0, np.float32), layout=bh.TILED, device=card, l1=True)
+          def run_w(n, src=l1_in):
+            g = bh.CommandGraph(); y = dram_write.specialize(trips=n).enqueue(g, src, timed=True); return g.compile(outputs=y), y
+          self._steady("DRAM write 138c", device, run_w, 256, 64, 138 * 4096 / 320, 2750,
+                       lambda y, _: (np.testing.assert_array_equal(y.numpy(raw=True)[137, 0], np.full((4, 16, 16), 3.0, np.float32)), y.free()))
+        with self.subTest(device=device, kernel="DRAM 2D read 138c"), bh.l1_scope():
+          def run_2d(n, b=b_2d):
+            g = bh.CommandGraph(); y = dram_read_2d.specialize(trips=n).enqueue(g, b, timed=True); return g.compile(), y
+          self._steady("DRAM 2D read 138c", device, run_2d, 128, 32, 138 * 8192 / 360, 4200,
+                       lambda y, _: np.testing.assert_array_equal(y.numpy(worker=137, raw=True), x2d[137, 0, :, :4]))
+        with self.subTest(device=device, kernel="DRAM mcast row"), bh.l1_scope():
+          def run_mc(n, b=b_row):
+            g = bh.CommandGraph(); y = dram_mcast_row.specialize(trips=n).enqueue(g, b, timed=True); return g.compile(), y
+          self._steady("DRAM mcast row", device, run_mc, 256, 64, 138 * 4096 / 680, 1200,
+                       lambda y, n: np.testing.assert_array_equal(y.numpy(worker=17, raw=True), np.full((4, 16, 16), 7.0 * n, np.float32)))
+      finally:
+        b_all.free(); b_2d.free(); b_row.free()
+
+  def test_collectives_and_noc(self):
+    @bh.kernel(cores=4)
+    def k_l1_copy(g, x, *, trips):
+      dst = g.l1(x)
+      for _ in g.loop(trips): x.l1_copy(to=dst)
+      return dst
+
+    @bh.kernel(cores=10)
+    def k_mcast_col(g, x, *, trips):
+      for _ in g.loop(trips): x.mcast(to=g.core.col)
+      return x.mcast(to=g.core.col)
+
+    @bh.kernel(cores=10)
+    def k_send_ring(g, x, *, trips):
+      for _ in g.loop(trips): x.send(to=(0, (g.core.y + 1) % 10), source=(0, (g.core.y + 9) % 10))
+      return x.send(to=(0, (g.core.y + 1) % 10), source=(0, (g.core.y + 9) % 10))
+
+    @bh.kernel(cores=10)
+    def k_gather_col(g, x, *, trips):
+      for _ in g.loop(trips): x.gather(root=(0, 0), at=g.core.y, count=10)
+      return x.gather(root=(0, 0), at=g.core.y, count=10)
+
+    @bh.kernel(cores=10)
+    def k_barrier_col(g, x, *, trips):
+      for _ in g.loop(trips): g.barrier(g.core.col)
+      return x.l1_copy()
+
+    @bh.kernel(cores=10)
+    def k_remote_read(g, x, *, trips):
+      w = g.l1(x, shared=True)
+      w[...] = x
+      g.barrier(g.core.col)
+      for _ in g.loop(trips): w.from_core(0, 0).read()
+      return w.from_core(0, 0).read()
+
+    @bh.kernel(cores=2)
+    def k_channel(g, x, *, trips):
+      out = g.dram((1, *x.shape), x.dtype)
+      ch = g.channel(x.shape, x.dtype, depth=4, src=0, dst=1)
+      with g.role(0):
+        for _ in g.loop(trips): ch.push(x)
+      with g.role(1):
+        for _, s in g.loop(trips, carry=dict(acc=bh.zeros(x.shape))):
+          s.next(acc=s.acc + ch.pop())
+        out[0] = s.acc
+      return out
+
+    @bh.kernel(cores=10)
+    def k_route(g, x, ids, *, trips):
+      out = g.l1((1, 16), dtypes.i32)
+      for _ in g.loop(trips):
+        inbox, n = x.route(to_core=ids.scalar(0), capacity=10, group=g.core.col)
+        out.store_l1(0, n)
+      return out
+
+    for device in range(int(os.environ["TT_TEST_DEVICE"])):
+      card = bh.device(device)
+      vals = np.arange(1, 11, dtype=np.float32)[:, None, None, None] * np.ones((1, 4, 16, 16), np.float32)
+      ids_np = ((np.arange(10, dtype=np.int32) + 1) % 10)[:, None, None] * np.ones((1, 1, 16), np.int32)
+      with bh.l1_scope():
+        t4 = bh.Buffer.shard_l1(vals, card, layout=bh.TILED)
+        t1 = bh.Buffer.shard_l1(vals[:, :1].copy(), card, layout=bh.TILED)
+        ids = bh.Buffer.shard_l1(ids_np, card, layout=bh.TILED)
+
+        def run_k(k, args, hi, lo, name, floor, limit, check_fn, outputs=False):
+          with self.subTest(device=device, kernel=name):
+            def run_n(n):
+              g = bh.CommandGraph()
+              y = k.specialize(trips=n).enqueue(g, *args, timed=True)
+              return g.compile(outputs=y if outputs else None), y
+            self._steady(name, device, run_n, hi, lo, floor, limit, check_fn)
+
+        run_k(k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", 64, 260,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=3, raw=True), vals[3]))
+        run_k(k_mcast_col, (t4,), 512, 128, "L1 mcast col 4f", 160 + 4096 / 64, 950,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=9, raw=True), vals[0]))
+        run_k(k_send_ring, (t4,), 512, 128, "L1 send ring 4f", 160 + 4096 / 64, 1250,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=0, raw=True), vals[9]))
+        run_k(k_gather_col, (t4,), 512, 128, "L1 gather 10x 4f", 10 * 4096 / 64, 1750,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=0, raw=True), vals))
+        run_k(k_barrier_col, (t1,), 512, 128, "L1 barrier 10c", 120, 600,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=5, raw=True), vals[5, :1]))
+        run_k(k_remote_read, (t4,), 512, 128, "L1 remote_read 4f", 10 * 4096 / 64, 850,
+              lambda y, _: np.testing.assert_array_equal(y.numpy(worker=9, raw=True), vals[0]))
+        run_k(k_channel, (t4,), 256, 64, "L1 channel d4 4f", 160 + 4096 / 64, 1200,
+              lambda y, n: (np.testing.assert_array_equal(y.numpy(raw=True)[0], vals[0] * n), y.free()), outputs=True)
+        run_k(k_route, (t1, ids), 256, 64, "L1 route 10c 1f", 240, 2200,
+              lambda y, _: self.assertEqual(int(y.numpy(worker=0, raw=True)[0, 0]), 1))
+
+  def test_rv32_control(self):
+    @bh.kernel(cores=1)
+    def while_store(g, counts, *, trips):
+      out = g.l1((1, 16), dtypes.i32)
+      for i, s in g.while_loop(lambda i, s: s.total < 1000000, max_trips=trips, carry=dict(total=0)):
+        out.store_l1(i % 16, s.total)
+        s.next(total=s.total + counts.scalar(i % 16))
+      out.store_l1(0, s.total)
+      return out
+
+    for device in range(int(os.environ["TT_TEST_DEVICE"])):
+      card = bh.device(device)
+      with self.subTest(device=device), bh.l1_scope():
+        cnt = bh.Buffer.from_numpy(np.ones((1, 16), np.int32), layout=bh.TILED, device=card, l1=True, cores=1)
+        def run_n(n, c=cnt):
+          g = bh.CommandGraph(); y = while_store.specialize(trips=n).enqueue(g, c, timed=True); return g.compile(), y
+        self._steady("RV32 while+store", device, run_n, 2048, 512, 16, 60,
+                     lambda y, n: self.assertEqual(int(y.numpy(worker=0, raw=True)[0, 0]), n))
+
+  @unittest.skipUnless(os.getenv("TT_TEST_DEVICE") == "2", "requires two Blackhole cards")
+  def test_ethernet(self):
+    @bh.kernel(cores=138)
+    def eth_exchange(g, x, *, trips):
+      for _ in g.loop(trips): x.exchange()
+      return x.exchange()
+
+    cl = bh.get_cluster()
+    c0, c1 = cl.cards[:2]
+    with bh.l1_scope():
+      e0 = bh.Buffer.from_numpy(np.full((4, 16, 16), 1.0, np.float32), layout=bh.TILED, device=c0, l1=True)
+      e1 = bh.Buffer.from_numpy(np.full((4, 16, 16), 2.0, np.float32), layout=bh.TILED, device=c1, l1=True)
+      def run_n(n):
+        g = bh.CommandGraph(cl)
+        y0 = eth_exchange.specialize(trips=n).enqueue(g, e0, timed=True)
+        y1 = eth_exchange.specialize(trips=n).enqueue(g, e1, timed=True)
+        return g.compile(), (y0, y1)
+      def check_ex(ys, _):
+        np.testing.assert_array_equal(ys[0].numpy(worker=137, raw=True), np.full((4, 16, 16), 2.0, np.float32))
+        np.testing.assert_array_equal(ys[1].numpy(worker=137, raw=True), np.full((4, 16, 16), 1.0, np.float32))
+      self._steady("ETH exch 138c 4f", "0+1", run_n, 32, 8, 138 * 4096 / 40, 30000, check_ex)
 
 
 def tx(code):
@@ -1738,6 +1943,7 @@ class TestRooflineCodegen(unittest.TestCase):
 
     p = copy_only.lower(bh.l1((4, 16, 16), dtypes.bfp8))
     self.assertTrue(all(o.kind == "COPY" for o in p.ops))
+    self.assertTrue(any(i.op == "call" and i.imm == bh.runtime.abi.FW_SEND for i in p.assembly[1]))
     for role in (UNPACK, MATH, PACK):
       self.assertFalse(tx(p.assembly[role]))
 
@@ -1754,3 +1960,16 @@ class TestRooflineCodegen(unittest.TestCase):
     p = fifo.lower(bh.Buffer((16, 16, 16), dtypes.f32))
     self.assertTrue(any(o.kind == "COPY" and getattr(o.arg, "depth", 0) == 2 for o in p.ops))
     self.assertTrue(p.binary.image)
+
+    # Large L1 multicast must copy root via NoC FW_SEND, never a scalar RV32 word loop.
+    @bh.kernel(cores=10)
+    def l1_mc(g, x):
+      return x.mcast(to=g.core.col)
+
+    mc_code = l1_mc.lower(bh.l1((4, 16, 16), dtypes.f32)).assembly[1]
+    self.assertTrue(any(i.op == "call" and i.imm == bh.runtime.abi.FW_SEND for i in mc_code))
+
+    # Column broadcast must hoist column mask setup outside the loop and replay via MOP.
+    bc_code = lower(reload, bh.l1((4, 16, 16), dtypes.f32), trips=64, op=lambda a: a.bcast(col=0)).assembly[MATH]
+    self.assertIn(tt.MOP(template=1), tx(inner_loop(bc_code)))
+    self.assertFalse(any(w.op == O.SFPIADD for w in tx(inner_loop(bc_code))))
