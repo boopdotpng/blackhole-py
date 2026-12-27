@@ -104,6 +104,11 @@ def _common(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
 class LConst(LaneExpr):
   val: float | int | bool
   dtype: DType = dtypes.float32
+  name: str = ""  # the author's name for it, which UIR prints in place of the value
+
+  def __post_init__(self):
+    # The SFPU holds a float constant as FP32, so that is its value: 1/127 and its nearest FP32 are one constant.
+    if type(self.val) is float and math.isfinite(self.val): object.__setattr__(self, "val", struct.unpack("<f", struct.pack("<f", self.val))[0])
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LParam(LaneExpr):

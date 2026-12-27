@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json, math, re, struct
 from collections import Counter
+from fractions import Fraction
 from dataclasses import fields, replace
 
 from tinybh.dtype import DType, dtypes
@@ -35,9 +36,29 @@ def _infix(symbol, a, b, outer, fmt):
 
 def _lane_type(op, a): return dtypes.bool if op in ("eq", "lt", "ne") else a.dtype
 
+def _f32(x): return struct.unpack("<f", struct.pack("<f", x))[0]
+
 def _literal(x):
-  if type(x) is float and not math.isfinite(x): return f"bits(0x{struct.pack('>d', x).hex()})"
-  return repr(x)
+  """A constant as the shortest text that reads back to the same FP32: 0.1 for 0.10000000149011612, 1/127 for 0.007874016."""
+  if type(x) is not float: return repr(x)
+  if not math.isfinite(x): return f"bits(0x{struct.pack('>d', x).hex()})"
+  try: short = next(s for n in range(1, 10) if _f32(float(s := f"{x:.{n}g}")) == _f32(x))
+  except (StopIteration, OverflowError): return repr(x)
+  if "e" not in short and "." not in short: short += ".0"
+  ratio = Fraction(x).limit_denominator(4096)
+  # A long decimal that is a small fraction reads better as the fraction. Only small numerators: 100/81 says less than 1.2345679.
+  if (len(short.lstrip("-0.").replace(".", "")) > 6 and ratio.denominator > 1 and abs(ratio.numerator) <= 16
+      and _f32(ratio.numerator / ratio.denominator) == _f32(x)):
+    return f"{ratio.numerator}/{ratio.denominator}"
+  return short
+
+_RESERVED = re.compile(r"[xt]\d+|unary|binary|sf|where|cast|bitcast|let|bits|True|False")
+
+def const_name(name: str) -> str:
+  """Check a constant's name: an identifier that UIR does not already read as something else."""
+  if not isinstance(name, str) or not name.isidentifier() or _RESERVED.fullmatch(name) or name in _DTYPES:
+    raise ValueError(f"{name!r} cannot name a constant")
+  return name
 
 def _lanes(root, uses, names):
   # Duplicating a shared product changes instruction selection. Bind repeated nodes in dependency order.
@@ -86,8 +107,15 @@ class _Printer:
     self.refs, self.aliases, self.files = {}, {}, {}
     self.uses = Counter(id(x) for o in p.ops for x in (*o.src, *o.dst, *op_load_refs(o)))
     roots = [o.arg.fn for o in p.ops if isinstance(o.arg, Lanes) and isinstance(o.arg.fn, LaneExpr)]
-    self.lane_names, self.lane_uses = {}, Counter(roots)
+    self.lane_names, self.lane_uses, self.consts = {}, Counter(roots), {}
     for u in {u for root in roots for u in iter_lane(root)}: self.lane_uses.update(u.children())
+    # A named constant prints as its name, and once in the header with its value.
+    for root in roots:
+      for u in iter_lane(root):
+        if isinstance(u, LConst) and u.name:
+          text = f"{u.dtype.name}({_literal(u.val)})"
+          if self.consts.setdefault(const_name(u.name), text) != text: raise ValueError(f"two constants are named {u.name}")
+          self.lane_names[u] = u.name
     for o in p.ops:
       if o.kind == "PACK": self.uses.update(id(x) for x in load_refs(o.arg[1]))
       if o.kind == "RANGE": self.values[f"i{o.id}"] = node("index", (), o.id, 0, max(0, o.arg.bound.vmax - 1))
@@ -188,6 +216,7 @@ def print_uir(p: KernelProgram, *, origins: bool = True) -> str:
   for key, xs, prefix in (("inputs", p.inputs, "in"), ("scratch", p.scratch, "buf"), ("outputs", p.outputs, "out")):
     lines.append(key + " " + _tuple(fmt.define(x, prefix=prefix) for x in xs))
   lines.append("updates " + _tuple(_tuple(pair) for pair in p.updates))
+  if fmt.consts: lines.append("consts " + _tuple(f"{k} = {v}" for k, v in fmt.consts.items()))
   body = list(fmt.body(p.ops, origins))
   return "\n".join([*lines, *("source " + json.dumps(f) for f in fmt.files), "", *body, ""])
 
@@ -319,6 +348,7 @@ class _Parser:
       n, = self.items(self.integer)
       return struct.unpack(">d", n.to_bytes(8, "big"))[0]
     s = ("-" if self.take("-") else "") + self.pop()
+    if self.take("/"): return int(s) / self.integer()
     return float(s) if any(c in s for c in ".eE") else int(s)
 
   def lane_atom(self):
@@ -551,6 +581,15 @@ class _Parser:
       out, inp = self.items(self.integer)
       return out, inp
     updates = header("updates", update)
+    if self.tok == "consts":
+      def const():
+        name = const_name(self.pop())
+        if name in self.temps: raise ValueError(f"duplicate constant {name}")
+        self.need("=")
+        dt = self.dtype()
+        x, = self.items(self.literal)
+        self.temps[name] = LConst(x, dt, name)
+      header("consts", const)
     while self.take("source"):
       self.files.append(self.string())
       self.finish()

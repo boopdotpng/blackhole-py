@@ -145,7 +145,7 @@ class TestUIR(unittest.TestCase):
       return bh.where(bh.lane() < 8, b.bitcast(dtypes.f32), z.trunc()).pack()
 
     text = self.check(transform)
-    for s in (" eval", "sf.lut", "sf.lane", "where.", "bitcast.", "-0.0", "1.234567891234567"): self.assertIn(s, text)
+    for s in (" eval", "sf.lut", "sf.lane", "where.", "bitcast.", "-0.0", "f32(1.2345679)"): self.assertIn(s, text)
 
   def test_face_coordinates_and_splat(self):
     @dsl.kernel(cores=1)

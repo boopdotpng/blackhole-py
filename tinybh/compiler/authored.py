@@ -26,6 +26,7 @@ from tinybh.runtime.graph import Param, _capture
 from tinybh.runtime.grid import Grid
 from . import TT_KERNEL_CACHE, cached_emit, dsl, lower, sfpu
 from .emit import launch_config
+from .uir import const_name
 from .ir import (PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, load_refs, node, opener_of,
                  param, val)
 
@@ -448,6 +449,12 @@ def stack(*values):
   x = values[0]
   if any(v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values): raise ValueError("stack needs matching values")
   return _math("stack", values, (len(values), *x.shape), _dtype(x))
+
+
+def const(value, name: str, dtype: DType = dtypes.f32):
+  """A constant with a name. Math reads it as the plain value; UIR shows the name, and the value once in its `consts` header."""
+  if type(value) not in (int, float, bool): raise TypeError("const expects a Python number")
+  return Lane(sfpu.LConst(float(value) if dtypes.is_float(dtype) else value, dtype, const_name(name)))
 
 
 def lane(): return dsl.lane() if _old() else Lane(sfpu.lane())

@@ -12,7 +12,7 @@ _compiler_exports = (
   "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
   "DRAM", "L1", "SrcA", "SrcB", "Dst", "Acc", "Int",
   "loop", "blocks", "shard", "when", "otherwise",
-  "dram", "l1", "zeros", "full", "splat", "var", "where", "stack", "elwadd", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols",
+  "dram", "l1", "zeros", "full", "splat", "var", "where", "stack", "elwadd", "const", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols",
   "core", "rect",
 )
 _math_exports = ("recip", "exp", "exp2", "rsqrt", "sigmoid", "silu", "tanh", "gelu", "log2", "sqrt", "log", "maximum", "minimum")
@@ -41,7 +41,7 @@ def _resolve(name:str):
       from tinybh.compiler import uir
       return getattr(uir, name)
     # Shared with the old DSL: inside a @dsl.kernel trace these keep their old meaning, in a graph kernel they build pure math.
-    if name in ("Graph", "build_kernel", "kernel", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "where", "sfpu",
+    if name in ("Graph", "build_kernel", "kernel", "zeros", "full", "splat", "stack", "const", "lane", "lane_row", "lane_col", "where", "sfpu",
                 *_math_exports):
       from tinybh.compiler import authored
       return authored.sfpu_ops if name == "sfpu" else getattr(authored, name)

@@ -2,6 +2,7 @@
 import io
 import os
 import unittest
+from dataclasses import replace
 from contextlib import redirect_stdout
 
 import ml_dtypes
@@ -435,6 +436,26 @@ class TestAuthored(unittest.TestCase):
     with self.assertRaisesRegex(TypeError, "pred.where"): bh.where(x > 0., x, 0.)
     with self.assertRaisesRegex(TypeError, "matmul multiplies L1"): (x + 1.0) @ x
     with self.assertRaisesRegex(TypeError, "in no graph"): one.pack()
+
+  def test_constants(self):
+    # A constant prints as the shortest text that reads back to the same FP32, and a named one by its name.
+    def scaled(g, x):
+      inv = bh.const(1 / 127, "inv_scale")
+      return ((x * inv + 0.1) * inv * 0.3333333333333333 + 1.234567891234567).maximum(1e-8).pack()
+    kernel = bh.build_kernel(scaled, bh.l1((16, 16)), cores=1)
+    text = self.roundtrip(kernel)
+    self.assertIn("consts (inv_scale = f32(1/127))", text)
+    self.assertEqual(text.count("x0:f32 * inv_scale"), 2)
+    for literal in ("f32(0.1)", "f32(1/3)", "f32(1.2345679)", "f32(1e-08)"): self.assertIn(literal, text)
+    self.assertNotIn("0.0078", text)
+    # The name changes nothing but the text.
+    def plain(g, x): return ((x * (1 / 127) + 0.1) * (1 / 127) * 0.3333333333333333 + 1.234567891234567).maximum(1e-8).pack()
+    self.assertEqual(replace(bh.build_kernel(plain, bh.l1((16, 16)), cores=1).lower().binary, name="scaled"), kernel.lower().binary)
+    self.assertEqual(bh.check(kernel, lambda x: ((x * (1 / 127) + 0.1) * (1 / 127) * (1 / 3) + 1.234567891234567).maximum(1e-8)).verdict, bh.EQUAL)
+    def clash(g, x): return (x * bh.const(2.0, "k") + bh.const(3.0, "k")).pack()
+    with self.assertRaisesRegex(ValueError, "two constants are named k"): bh.print_uir(bh.build_kernel(clash, bh.l1((16, 16)), cores=1).lower(to="trace"))
+    for name in ("x0", "t3", "f32", "where", "not a name"):
+      with self.assertRaisesRegex(ValueError, "cannot name a constant"): bh.const(1.0, name)
 
   def test_fpu_elementwise(self):
     # The FPU adds, subtracts and multiplies L1 values elementwise. Only SrcA reads transposed: a difference reads its left operand
