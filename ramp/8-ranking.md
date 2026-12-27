@@ -5,32 +5,33 @@ Use [tinybh.sim](../tinybh/sim/) to predict P150 cycles (`predict_cycles`) or ra
 ## Learned C++ cycle predictor (`BHGRAPH5`)
 
 ```python
+from tests.kernels import activate, activation_args
 from tinybh.sim import predict_cycles
 
-cycles = predict_cycles(kernel.lower(*args, to="place"))
-# For kernels with runtime scalar parameters (e.g. KV cache position):
-cycles = predict_cycles(attend.lower(*args, to="place"), params={"pos": 256})
+cycles = predict_cycles(activate.lower(*activation_args(7), to="place"))
+print(cycles)
 ```
 
 - **Zero extra eval cost & zero PyTorch dependency at inference**: takes only the normal placed IR (`to="place"`), encodes it (including explicit `SYNC` nodes/edges, hardware instruction histograms, exact per-worker loop/guard counts, static NoC/bank/alignment geometry, and analytical `boop-docs` isolated per-op cycle priors), and runs a 3-seed geometric-mean ensemble of 267k-parameter 4-layer bidirectional GNNs in C++ ([predict.cpp](../tinybh/sim/predict.cpp)) in **~1.06 ms median** (`~20–29 ms` for a complete 10-kernel transformer layer; `0.4–0.7%` error on unseen 64-layer Qwen 3.8 27B TP=1 & TP=2 Ethernet `tok/s`).
 - Weights live in [tinybh/sim/data/p150_bhgraph5.bin](../tinybh/sim/data/p150_bhgraph5.bin) (`_s2.bin`, `_s3.bin`), trained on **16,606 P150 hardware timings** (including 2,571 `VIZ=2` per-unit PMC-supervised runs and 2-card 2×400G Ethernet `exchange` collectives) across both good and pathological/bad schedules covering streaming, NoC routing, GEMM/FPU/BFP8/BFP4, 2D folded slab GEMMs, wide-K GEMV, multi-pass reductions, collectives/control-flow, serial recurrences, chunked online softmax, runtime `param`/`scalar` kernels, and isolated 1-op calibration anchors.
 - Re-train, validate, collect hardware sweeps, or benchmark whole-model `tok/s` with `python3 -m tinybh.sim.{train,validate,varied,universal,calibrate,active1,active2,bench_model_tps}`.
 
+These measurements describe the existing model and its training distribution. Validate a new schedule on hardware. The model has not been retrained for the new RV32 loops, shuffles and inter-worker transfers.
+
 ## Analytical heuristic ranker (`simulate` / `rank`)
 
 ```python
 import tinybh as bh
-from tinybh.compiler import dsl
 from tinybh.sim import rank, simulate
 
-@dsl.kernel
-def gamma(x, *, net):
+@bh.kernel
+def gamma(g, x, *, net):
   local = x.read() if net is None else x.multicast(noc=net)
-  return local.unpack_dst().pack()
+  return local.pack()
 
 x = bh.Buffer((4, 16, 16))
 options = {"direct": None, "noc0": 0, "noc1": 1}
-results = {name: simulate(gamma.lower(x, net=net, to="place")) for name, net in options.items()}
+results = {name: simulate(gamma.specialize(net=net).lower(x, to="place")) for name, net in options.items()}
 for tier in rank(results):
   for name in tier:
     r = results[name]

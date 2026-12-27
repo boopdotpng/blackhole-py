@@ -1,24 +1,29 @@
 # blackhole-py (`tinybh`)
 
-Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The [kernel DSL](ramp/3-dsl.md) traces Python once and [lowers the result](ramp/4-compiler.md) to five worker programs. Run `python3 -m examples.gdn` to inspect a kernel without a card. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
+Write a [worker kernel](ramp/3-dsl.md) in Python, inspect its [editable trace](ramp/5-uir.md) offline and run it on Tenstorrent Blackhole. You choose fusion, sharding, transfers and block sizes. The [compiler](ramp/4-compiler.md) allocates registers and L1, schedules the five RISCs on each worker and emits the worker image. The [runtime](ramp/2-firmware-and-runtime.md) queues transfers and launches across cards.
 
 ## Kernels
 
 ```python
 import tinybh as bh
-from tinybh.compiler import dsl
+from tinybh import dtypes
 
-dev = bh.device(0)
-
-@dsl.kernel(cores=dev.all)
-def activate(x):
-  out = bh.dram.empty(x)
-  for i in bh.shard(x.shape[0]):
-    out[i] = x[i].read().unpack_dst().silu().pack(x.dtype)
+@bh.kernel
+def activate(g, x):
+  out = g.dram(x)
+  for i in g.shard(x.shape[0]):
+    out[i] = x[i].read().silu()
   return out
+
+spec = bh.Buffer((256, 16, 16), dtypes.bf16)
+trace = activate.lower(spec, to="trace")
+print(bh.print_uir(trace))
+print(trace.lower().summary())
 ```
 
-`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@dsl.kernel` to select all workers on the input device. Use `bh.l1.empty` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
+This example runs without a card. Call `activate(x)` with a live tiled buffer to launch. By default all available workers participate. Use `@bh.kernel(cores=4)` for the first four or `cores=bh.device(0).all` to bind a device. `g.l1(shape, dtype)` allocates separate storage on each worker.
+
+Run `python3 -m examples.gdn` to inspect [Gated DeltaNet](examples/gdn.py) or `python3 -m examples.matmul_peak --offline --explain` for [multicast GEMM](examples/matmul_peak.py). The [Llama training example](examples/train_llama3.py) combines kernels into a replayable graph. The previous frontend and schedules are tagged `compiler-v3-baseline`.
 
 ## Weights
 
@@ -62,7 +67,7 @@ In a graph, uploads and kernels share storage versions and last-use tracking. `g
 
 ## Quick Start
 
-Run `./smi.py` for live power, temperature, clock, PCIe and Ethernet status. Press `q` to quit. It uses Python's standard library and Linux tt-kmd, so you can monitor a running workload without installing NumPy or building firmware.
+Install the package in a Python 3.11+ environment with `python3 -m pip install -e .`. Run `./smi.py` for live power, temperature, clock, PCIe and Ethernet status. Press `q` to quit. It uses Python's standard library and Linux tt-kmd, so you can monitor a running workload without installing NumPy or building firmware.
 
 ```bash
 ./smi.py -c 1                    # One snapshot of all cards
@@ -81,6 +86,7 @@ make -C fw test-hw  # optional, acquires the device lock
 # Unit tests and optional replay tests (set TT_TEST_DEVICE=2 to include two cards)
 python3 -m unittest discover -s tests
 flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m unittest discover -s tests
+flock /tmp/tt-device.lock env TT_TEST_DEVICE=2 python3 -m unittest discover -s tests
 ```
 
 To shortlist P150 schedules without a card, see [offline ranking](ramp/8-ranking.md).

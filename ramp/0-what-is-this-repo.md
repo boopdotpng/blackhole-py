@@ -25,7 +25,7 @@ This library attempts to solve all of these problems specifically for tenstorren
 
 This repo breaks down into a few distinct areas:
 
-- `fw/` blackhole firmware implementing command queues, a DMA engine, data movement primitives, multi-device communication over ethernet, etc. 
-- `tinybh/` host runtime (`card.py`, `queue.py`, `tensor.py`) and `VIZ=1/2` profiler (`viz.py`).
+- [Firmware and host runtime](2-firmware-and-runtime.md) handle launch queues, buffers, transfers and Ethernet.
+- [Profiling](../tinybh/tools/viz.py) shows placement, device timings and hardware counters with `VIZ=1/2`.
 - [`tinybh/compiler`](4-compiler.md) lowers the [Python DSL](3-dsl.md) into programs for the five RISC-V cores.
-- `examples/` end-to-end workloads and [small kernels](../examples/two_products.py). The old workloads are available at `compiler-v3-baseline`.
+- [Gated DeltaNet](../examples/gdn.py), [peak matmul](../examples/matmul_peak.py) and [Llama training](../examples/train_llama3.py) show different scheduling choices. See [the test kernels](../tests/kernels.py) for smaller examples.

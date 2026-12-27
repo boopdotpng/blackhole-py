@@ -11,14 +11,14 @@ flock /tmp/tt-device.lock env TT_TEST_DEVICE=2 python3 -m unittest tests.test_ro
 
 | Label | Cases per card | Target per worker | Interpretation |
 |---|---:|---|---|
-| `bandwidth` | 97 | Larger of transfer time and instruction issue time | 75 DSL schedules and 22 independent raw controls |
+| `bandwidth` | 103 | Larger of transfer time and instruction issue time | 81 graph schedules and 22 independent raw controls |
 | `control` | 35 | Hand-written loops | Isolate accumulator reuse, SrcB, synchronization, Dst and SFPU work |
 | `bound` | 284 | Hardware or reference cycles, plus an explicit regression limit | Includes the 256-case matrix sweep and combined pipelines |
 | `peak` | 22 | `2 × M × N × K × phases / 4096` cycles per product | Matrix throughput, including overlap where math dominates pack |
 | `issue` | 57 | Fixed cycles per 32 lanes × 8 groups per full face, plus matrix work for the epilogue test | SFPU loads, stores, arithmetic and dependency stalls. Some budgets come from silicon. |
 | `baseline` | 47 | Measured Blackhole cycles per trip | Regression checks for pipelines without an independent bound |
 
-The suite runs **542 timing comparisons per card**, including 57 raw controls. Each timing uses four workers with distinct L1 shards. The harness checks one DSL step, warms up once per program and takes the median of nine device timestamps. Single-target checks allow 2% in either direction. For `bound`, the lower and upper checks apply that tolerance to different values. The floor comes from the stated hardware model or raw reference. The upper limit includes measured overhead. A passing case can still have substantial room for improvement. A short run can mean missing work. Input sharding and readback happen outside the measured region. Timed kernels issue no NoC transfers.
+The suite runs **548 timing comparisons per card**, including 57 raw controls. Each timing uses four workers with distinct L1 shards. The harness checks one DSL step, warms up once per program and takes the median of nine device timestamps. Single-target checks allow 2% in either direction. For `bound`, the lower and upper checks apply that tolerance to different values. The floor comes from the stated hardware model or raw reference. The upper limit includes measured overhead. A passing case can still have substantial room for improvement. A short run can mean missing work. Input sharding and readback happen outside the measured region. Timed kernels issue no NoC transfers.
 
 The harness checks every returned buffer on every worker against NumPy in physical storage order. Checking one step catches mistakes hidden by convergence. Independent loads and stores peel the last iteration for readback. Only the final value is observable, so offline tests also check that the transfer stays in the loop. The round-trip workload feeds each pack back into the next iteration. L1 accumulation checks the sum over all iterations.
 
@@ -92,4 +92,4 @@ Fast reciprocal and tanh use one SFPLOADMACRO directly in the MOP. Sigmoid, SiLU
 
 Comparing all five assembly streams found two identical pairs in the original 131 timings. Lane truncation lowers to the FP32 → I32 → FP32 cast round trip, so only the cast timing remains. Fused fast exp used the full exp implementation. It now uses the shorter base-two polynomial and has its own budget. The original 186 timed DSL cases had distinct streams. The expanded sweep intentionally overlaps selected cases, with separate data and timing methodology. The raw controls measure matching work with independent code.
 
-When adding a case, give `TestRoofline.profile` a numerical reference and a target independent of the compiler under test. Carry dependent iterations in an accumulator (`bh.zeros`, `bh.var`). Pair a codegen check with a timing when another engine could hide a regression. Keep whole-grid and communication benchmarks such as [peak matmul](../examples/matmul_peak.py) and [GDN](../examples/gdn.py) separate.
+When adding a case, give `TestRoofline.profile` a numerical reference and a target independent of the compiler under test. Use `g.loop(n, carry=dict(acc=bh.zeros(shape)))` and `s.next(acc=...)` for dependent iterations. Pair a codegen check with a timing when another engine could hide a regression. Keep whole-grid and communication benchmarks such as [peak matmul](../examples/matmul_peak.py) and [GDN](../examples/gdn.py) separate.
