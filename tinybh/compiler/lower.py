@@ -18,7 +18,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
 from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import Barrier, Shuffle, load_refs, op_load_refs, opener_of, val
+from .ir import BRISC, NCRISC, Barrier, Gather, Port, Push, Send, Shuffle, has_param, load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -751,9 +751,76 @@ def _hoist_pack_rounding(ops):
 
 # Selection
 
+def _check_channels(p):
+  """Replay just the worker communication. Per-link counts alone miss waits on a full FIFO before another link's first send."""
+  from graphlib import CycleError, TopologicalSorter
+  from .trace import Core, _core_envs
+  core = Core(p.cores, p.grid)
+  topology, specs, code = TopologicalSorter(), {}, defaultdict(list)
+  scratch = {x.id: x for x in p.scratch}
+  events = [o for o in p.ops if isinstance(o.arg, (Port, Barrier, Multicast, Send, Gather)) or o.arg == "exchange"]
+  needed = {o.id for o in events} | {opener_of(k) for o in events for k in o.scope}
+  for o in p.ops:
+    if o.id not in needed: continue
+    code[o.scope].append(o)
+    a = o.arg
+    if isinstance(a, Region):
+      if a.test is not None or has_param(a.bound): raise ValueError("channel control flow must be static per worker")
+    if not isinstance(a, Port): continue
+    if has_param(a.peer): raise ValueError("channel peers must be static per worker and iteration")
+    ring, item = a.buffers(o)
+    if (ring is not scratch.get(ring.id) or ring.scope or ring.depth != 1 or ring.space != "L1" or item.space != "L1"
+        or ring.dtype is not item.dtype or ring.shape != (len(a.sources), a.depth, *item.shape) or item.pitch != 1 or item.row_major
+        or item.nbytes * len(a.sources) * a.depth != ring.nbytes or o.role != (NCRISC if isinstance(a, Push) else BRISC)):
+      raise TypeError("channel message does not match its declared L1 shape and dtype")
+    spec = core.workers(a.sources), core.workers(a.targets), a.depth
+    if ring.id in specs:
+      if specs[ring.id] != spec: raise ValueError("inconsistent channel declarations")
+    else:
+      specs[ring.id] = spec
+      for target in a.targets: topology.add(target, *a.sources)
+  try: topology.prepare()
+  except CycleError: raise ValueError("cyclic channel graph") from None
+
+  def program(cid, env, scope=()):
+    for o in code[scope]:
+      a = o.arg
+      if o.kind == "RANGE":
+        for i in range(a.bound.evaluate(env)):
+          env["index", o.id] = i
+          yield from program(cid, env, (*scope, o.id))
+      elif o.kind == "IF":
+        yield from program(cid, env, (*scope, o.id if a.bound.evaluate(env) else ~o.id))
+      elif isinstance(a, Port):
+        peer = a.peer.evaluate(env)
+        src, dst = (cid, peer) if isinstance(a, Push) else (peer, cid)
+        if src not in a.sources or dst not in a.targets:
+          raise ValueError(f"channel {src} -> {dst} outside the declared roles")
+        yield o, (a.buffers(o)[0].id, src, dst)
+      else: yield o, None  # conservative rendezvous for other collectives
+
+  workers = [program(cid, env) for cid, (_, _, env) in enumerate(_core_envs(p))]
+  pending, counts = [next(w, None) for w in workers], defaultdict(int)
+  while any(pending):
+    progress = False
+    if pending[0] and pending[0][1] is None and all(x == pending[0] for x in pending):
+      pending = [next(w, None) for w in workers]
+      continue
+    for cid, event in enumerate(pending):
+      if event is None or event[1] is None: continue
+      op, link = event
+      direction = 1 if isinstance(op.arg, Push) else -1
+      if 0 <= counts[link] + direction <= op.arg.depth:
+        counts[link] += direction
+        pending[cid] = next(workers[cid], None)
+        progress = True
+    if not progress: raise ValueError("unmatched push/pop or channel deadlock")
+  if any(counts.values()): raise ValueError("unmatched channel push")
+
 def select(p):
   ops_in = _hoist_pack_rounding(p.ops)
   idx = ProgramIndex(ops_in)
+  if any(isinstance(o.arg, Port) for o in ops_in): _check_channels(p)
   users = idx.users
 
   def virtual_zero(x) -> bool:
@@ -965,6 +1032,7 @@ def _allocate(p, ops, groups):
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in a[3]))
       if type(o.arg) is Barrier: a[1] = len(ops)  # peers can still be pulling after our last local use
+      if isinstance(o.arg, Port) and x is o.arg.buffers(o)[0]: a[:2] = 0, len(ops)  # the sender can run ahead
   spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
 
   users, loop_dst = defaultdict(list), defaultdict(set)
@@ -1103,6 +1171,7 @@ def _accesses(p, idx: ProgramIndex):
       continue
     for write, refs in enumerate(((*op.src, *op_load_refs(op)), op.dst)):
       for x in refs:
+        if isinstance(op.arg, Port) and x is op.arg.buffers(op)[0]: continue  # inter-worker ready/free counts own the ring
         if (s := p.placement.get(x.id)) is None: continue
         yield Access(op, x.space if s.output is None else f"output {s.output}", s.at, s.end, bool(write), x.id)
         if write and x.space == "Dst": yield Access(op, "Dst ports", 0, 1, True, x.id)

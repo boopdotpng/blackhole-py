@@ -13,7 +13,7 @@ from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
-from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Route, Send, Store, load_refs, val
+from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, Port, Push, RemoteRead, Route, Send, Store, load_refs, val
 from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 # **** Hazards: instruction checks and the scoreboard ****
@@ -390,6 +390,12 @@ class Emitter(Stream):
         self.math_loops[stream[idx + 1].id] = trips
     self.block(0, len(stream))
     if stream and self.role < UNPACK: self._drain_dma()
+    # No outstanding return credit may arrive after the firmware clears this launch's control region.
+    channels = {self.credit_slots[o.id]: len(o.arg.targets) for o in stream if isinstance(o.arg, Push)}
+    for base, n in channels.items():
+      for i in self.loop(n):
+        line = self.op("add", self.li(base), self.op("slli", i, imm=4))
+        self.fw.wait(line, self.ld(line, 4))
     return self.assemble()
 
   def block(self, lo: int, hi: int):
@@ -422,6 +428,7 @@ class Emitter(Stream):
           self._drain_dma()
           if isinstance(o.arg, Route): _route(self, o)
           else: _barrier(self, o)
+        case "COPY" if isinstance(o.arg, Port): _port(self, o)
         case "COPY" if not o.dma: emit_collective(self, o)
         case "COPY":
           nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
@@ -1024,6 +1031,33 @@ def _pull(e, peer, src, dst, size):
   _transfer(e, e.li(ptr), ZERO, dst, size)
   e._drain_dma()
 
+def _port(e, o):
+  """Each source/target pair has a private FIFO. Senders track (freed, sent), receivers (ready, popped)."""
+  from .trace import Core, _physical, worker_rank
+  a, base = o.arg, e.credit_slots[o.id]
+  ring, item = a.buffers(o)
+  e._drain_dma()
+  cid, peer = Core(e.p.cores, e.p.grid).id, a.peer.clamp(0, e.p.cores - 1)
+  push = isinstance(a, Push)
+  src = worker_rank(cid if push else peer, a.sources)
+  dst = worker_rank(peer if push else cid, a.targets)
+  free, ready = e.scalar(base + dst * 16), e.scalar(base + src * 16 + 8)
+  here = free if push else ready
+  index = e.ld(here, 4)
+  seq = e.op("addi", index, imm=1)
+  e.st(here, seq, 4)
+  e.fw.wait(here, e.op("sub", seq, e.li(a.depth)) if push else seq)
+  target = e.scalar(_physical(peer // e.p.grid.rows, peer % e.p.grid.rows))
+  slot = e.scalar(e._local(ring) + src * (a.depth * item.nbytes))
+  if a.depth > 1:
+    slot = e.op("add", slot, e.op("mul", e.op("remu", index, e.li(a.depth)), e.li(item.nbytes)))
+  if push:
+    e.fw.send(target, slot, e.address(item), item.nbytes, ready, seq)
+    e.fw.drain()
+  else:
+    _pull(e, e.ld(ZERO, abi.CORE_NOC), slot, e.address(item), item.nbytes)
+    e.fw.atomic(free, target)
+
 def emit_dma(e, o, post=None):
   src, dst = o.src[0], o.dst[0]
   remote, local = (src, dst) if src.space == "DRAM" else (dst, src)
@@ -1150,13 +1184,21 @@ def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
   ctrl = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=COUNTERS)
   credit_slots, traffic = {}, [0, 0]
-  if any(isinstance(o.arg, RemoteRead) or o.arg == "l1_copy" for o in p.ops):
+  if any(isinstance(o.arg, (Port, RemoteRead)) or o.arg == "l1_copy" for o in p.ops):
     credit_slots["pull"] = ctrl
     ctrl += 16
   ex_size, ex_rounds = 0, 0
+  ports = {}
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
     if o.kind != "COPY" or isinstance(o.arg, (Step, Store, RemoteRead)) or o.arg == "l1_copy": continue
+    if isinstance(o.arg, Port):
+      key = o.arg.buffers(o)[0].id
+      if key not in ports:
+        ports[key] = ctrl
+        ctrl += 16 * max(len(o.arg.sources), len(o.arg.targets))
+      credit_slots[o.id] = ports[key]
+      continue
     if isinstance(o.arg, Barrier):
       credit_slots[o.id] = ctrl
       ctrl += 48 if isinstance(o.arg, Route) else 32
@@ -1176,7 +1218,7 @@ def emit(p):
       traffic[o.role] += (size // (1 + o.arg.peers.vmax)) * 348
     else:
       traffic[o.role] += size * (428 if o.arg == "write" else 348)
-  if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("multicast credits exceed control region")
+  if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("communication credits exceed control region")
   emitters = [Emitter(p, i, credit_slots) for i in range(len(p.streams))]
   code, asm = zip(*(e.run(s) for e, s in zip(emitters, p.streams)))
   end = max((s.end for s in p.placement.values() if s.output is None), default=abi.DATA_BASE)

@@ -112,7 +112,7 @@ def op_load_refs(o: Op) -> tuple:
     case Region(bound=b, scalars=xs, test=test) if o.kind in ("RANGE", "IF"):
       for v in (b, test, *xs): refs.extend(load_refs(v))
     case Store(index=i, value=v): refs.extend((*load_refs(i), *load_refs(v)))
-    case RemoteRead(peer=p): refs.extend(load_refs(p))
+    case RemoteRead(peer=p) | Port(peer=p): refs.extend(load_refs(p))
     case Route(peer=p, valid=valid): refs.extend((*load_refs(p), *load_refs(valid)))
     case Multicast(leader=l, target=t, rect=r, peers=p, root_xy=rxy):
       for f in (l, t, r, p, *rxy): refs.extend(load_refs(f))
@@ -415,6 +415,20 @@ class Route(Barrier):
   capacity: int
 
 @dataclass(frozen=True, slots=True, eq=False)
+class Port:
+  peer: Val
+  sources: tuple[int, ...]
+  targets: tuple[int, ...]
+  depth: int
+
+  def buffers(self, o):
+    """The receiver's ring and one message, independent of direction."""
+    return (o.dst[0], o.src[0]) if isinstance(self, Push) else (o.src[0], o.dst[0])
+
+class Push(Port): __slots__ = ()
+class Pop(Port): __slots__ = ()
+
+@dataclass(frozen=True, slots=True, eq=False)
 class Op:
   """One step of a kernel. There are ten kinds, and `arg` says which form of the kind this is:
 
@@ -436,7 +450,7 @@ class Op:
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
   arg: (str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Shuffle | Multicast | Send | Gather | Store |
-        RemoteRead | Barrier | tuple | InstPlan | Sync | None) = None
+        RemoteRead | Barrier | Port | tuple | InstPlan | Sync | None) = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
@@ -504,7 +518,7 @@ class KernelProgram:
   stage: str = "trace"
   params: tuple[tuple[str, int, int], ...] = ()
   updates: tuple[tuple[int, int], ...] = ()
-  scratch: tuple[MemRef, ...] = ()  # the whole L1 buffers the kernel declared with `bh.l1.empty`
+  scratch: tuple[MemRef, ...] = ()  # whole L1 allocations declared with g.l1
   placement: dict | None = None
   streams: tuple | None = None
   binary: Program | None = None

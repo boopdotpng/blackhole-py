@@ -26,12 +26,12 @@ from tinybh.runtime.card import Workers
 from tinybh.runtime.graph import Param, _capture
 from tinybh.runtime.grid import Grid
 from . import TT_KERNEL_CACHE, cached_emit, lower, sfpu, specialization
-from .trace import Core, CoreGroup, Trace, rect
+from .trace import Core, CoreGroup, Trace, rect, worker_rank
 from .emit import launch_config
 from .uir import const_name
 from .ir import (
   MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs, node,
-  Barrier, RemoteRead, Shuffle, Store, has_state, opener_of, param, state as register, val,
+  BRISC, NCRISC, Barrier, Pop, Port, Push, RemoteRead, Shuffle, Store, has_state, opener_of, param, state as register, val,
 )
 
 rows, cols = "rows", "cols"
@@ -416,6 +416,34 @@ class Remote:
   def read(self, *, depth=None): return self.source.remote_read(self.peer, depth=depth)
 
 
+@dataclass(frozen=True)
+class Channel:
+  _ring: L1
+  src: tuple[int, ...]
+  dst: tuple[int, ...]
+  depth: int
+
+  def _port(self, kind, peer):
+    ids = self.dst if kind is Push else self.src
+    if peer is None:
+      if len(ids) != 1: raise ValueError("specify a peer for a channel with multiple workers")
+      peer = ids[0]
+    _explicit("channel", peer)
+    return kind(val(peer), self.src, self.dst, self.depth)
+
+  def push(self, x, *, to=None):
+    """Enqueue one contiguous L1 block, waiting for a free slot on the receiver."""
+    if not isinstance(x, L1) or x.transpose or x.pitch != 1 or x.row_major:
+      raise TypeError("push expects a contiguous L1 block")
+    _explicit("push", x)
+    self._ring.g._emit("channel", (self._ring, x), port=self._port(Push, to))
+
+  def pop(self, *, from_=None):
+    """Take the next block from this sender's FIFO and return its slot."""
+    ring, g = self._ring, self._ring.g
+    return g._emit("channel", (ring,), g._new(L1, ring.shape[2:], ring.dtype), port=self._port(Pop, from_))
+
+
 _BIG, _HALF = 1 << 40, 1 << 30
 
 
@@ -648,6 +676,25 @@ class Graph:
   def barrier(self, group=None):
     """Wait for every worker in the group and publish initialized shared L1 as read-only."""
     self._emit("barrier", (), group=group)
+
+  @contextmanager
+  def role(self, workers):
+    """Run on these logical workers. The optional context value is the worker's rank in the role."""
+    ids, cid = self.core.workers(workers), self.core.id
+    if ids == tuple(range(ids[0], ids[-1] + 1)):
+      pred = (cid >= ids[0]) & (cid <= ids[-1])
+    else:
+      pred = val(0)
+      for k in ids: pred |= cid == k
+    with self.when(pred): yield worker_rank(cid, ids)
+
+  def channel(self, shape, dtype=dtypes.f32, *, depth, src, dst):
+    """Create a depth-bounded FIFO for each source/destination worker pair."""
+    if self._depth: raise ValueError("declare channels outside control flow")
+    if type(depth) is not int or depth <= 0: raise ValueError("channel depth must be a positive integer")
+    src, dst = self.core.workers(src), self.core.workers(dst)
+    if set(src) & set(dst): raise ValueError("channel roles must be disjoint")
+    return Channel(self.l1((len(src), depth, *shape), dtype), src, dst, depth)
 
   def store_l1(self, dst, index, value):
     """Store one RV32 word into an i32/u32 tile. The index counts words in face order."""
@@ -1317,6 +1364,12 @@ class _Lower:
     match e.op:
       case "dram" | "l1": return t.allocate(out, **kw)
       case "barrier": return t.barrier(self.scalar(kw["group"]))
+      case "channel":
+        port = replace(kw["port"], peer=self.scalar(kw["port"].peer))
+        ring = self.value(src[0])
+        t.written_l1.add(ring.id)
+        if isinstance(port, Push): return t.emit("COPY", (self.value(src[1]),), (ring,), port, NCRISC)
+        return t.emit("COPY", (ring,), (t.like(out, depth=None),), port, BRISC)
       case "read" | "multicast" | "send" | "gather" | "exchange" | "remote_read" | "route" | "l1_copy":
         if isinstance(kw.get("to"), L1): self.barrier()
         return t.move(e.op, self.value(src[0]), **{k: self.value(v) for k, v in kw.items()})
@@ -1498,7 +1551,7 @@ def _renumber(p, ops):
       else: arg = ids[x.arg] if x.op == "index" else remap(x.arg)
       return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
     if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index), remap(x.scalars), remap(x.test))
-    if isinstance(x, (Scalar, Gather, Send, Multicast, Store, RemoteRead, Barrier)):
+    if isinstance(x, (Scalar, Gather, Send, Multicast, Store, RemoteRead, Barrier, Port)):
       return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
     return x
   result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))

@@ -61,6 +61,20 @@ def dispatch(g, x, ids, *, capacity, rounds):
   return out
 
 
+@bh.kernel(cores=4)
+def pipeline(g, x, *, depth):
+  out, middle = g.dram(x), g.core[1:3]
+  feed = g.channel((16, 16), x.dtype, depth=depth, src=0, dst=middle)
+  done = g.channel((16, 16), x.dtype, depth=depth, src=middle, dst=3)
+  with g.role(0):
+    for i in g.loop(x.shape[0]): feed.push(x[i].read(), to=1 + i % 2)
+  with g.role(middle) as rank:
+    for i in g.loop(x.shape[0] // 2): done.push((feed.pop() + bh.splat(rank, (16, 16)).cast(dtypes.f32)).pack())
+  with g.role(3):
+    for i in g.loop(x.shape[0]): out[i] = done.pop(from_=1 + i % 2)
+  return out
+
+
 class TestPrimitives(unittest.TestCase):
   def check(self, kernel, *specs):
     p = kernel.lower(*specs, to="trace")
@@ -100,6 +114,32 @@ class TestPrimitives(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, {"unpublished": "published", "outside": "inside"}.get(how, how)):
         bh.kernel(bad, cores=4, how=how).lower(bh.Buffer((16, 16)))
 
+  def test_channels(self):
+    self.check(pipeline.specialize(depth=3), bh.Buffer((50, 16, 16)))
+    with self.assertRaisesRegex(ValueError, "unmatched"): pipeline.specialize(depth=3).lower(bh.Buffer((51, 16, 16)))
+
+    def broken(g, x, *, how):
+      y = g.dram(x)
+      if how == "dynamic": p = g.param("p", 0, 2)
+      a = g.channel((16, 16), depth=1, src=0, dst=1)
+      b = g.channel((16, 16), depth=1, src=1 if how == "cycle" else 0, dst=0 if how == "cycle" else 1)
+      with g.role(0):
+        data = x.read()
+        a.push(data, to=0 if how == "peer" else None)
+        if how == "order": a.push(data)
+        if how == "dynamic":
+          with g.when(p): a.push(data)
+        b.push(data)
+      with g.role(1):
+        b.pop()
+        y[...] = a.pop()
+        if how == "order": a.pop()
+      return y
+
+    for how, error in (("cycle", "cyclic"), ("order", "deadlock"), ("peer", "roles"), ("dynamic", "static")):
+      with self.assertRaisesRegex(ValueError, error): bh.kernel(broken, cores=2, how=how).lower(bh.Buffer((16, 16)))
+    with self.assertRaisesRegex(TypeError, "dtype"): bh.kernel(broken, cores=2, how="dtype").lower(bh.Buffer((16, 16), dtypes.bf16))
+
   def test_rv32_guards(self):
     g = bh.Graph("bad", cores=1)
     with self.assertRaisesRegex(ValueError, "max_trips"): g.while_loop(True, max_trips=g.core.id)
@@ -128,6 +168,13 @@ class TestSilicon(unittest.TestCase):
     return x
 
   def upload(self, x): return self.keep(bh.Buffer.from_numpy(x, device=0, layout=bh.TILED))
+
+  def test_channels(self):
+    data = np.arange(80 * 256, dtype=np.float32).reshape(80, 16, 16)
+    x = self.upload(data)
+    for depth in (1, 3):
+      actual = self.keep(pipeline.specialize(depth=depth)(x)).numpy()
+      np.testing.assert_array_equal(actual, data + (np.arange(80) % 2)[:, None, None])
 
   def test_prefix(self):
     for length in (0, 5, 8):

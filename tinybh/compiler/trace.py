@@ -17,6 +17,14 @@ def _coord(x, y): return val(x), val(y)
 
 def _physical(x, y): return ((y + 2) << 6) + x + (x < 7).where(1, 3)
 
+def worker_rank(cid, ids):
+  """Dense channel slot for a logical worker in a fixed role."""
+  if ids == tuple(range(ids[0], ids[-1] + 1)):
+    return (cid - ids[0]).clamp(0, len(ids) - 1)
+  rank = val(0)
+  for i, k in enumerate(ids[1:], 1): rank = (cid == k).where(i, rank)
+  return rank
+
 def _core_only(v: Val) -> bool:
   return v.op in ("const", "special") or (v.op != "load_l1" and bool(v.src) and all(_core_only(s) for s in v.src))
 
@@ -76,6 +84,14 @@ def rect(x, y, w, h, *, root=None, noc: int = 0) -> CoreGroup:
 class Core:
   count: int
   grid: object
+
+  def __getitem__(self, key): return range(self.count)[key]
+
+  def workers(self, ids):
+    ids = (ids,) if type(ids) is int else tuple(ids)
+    if not ids or any(type(i) is not int or not 0 <= i < self.count for i in ids) or len(set(ids)) != len(ids):
+      raise ValueError("a role needs distinct active worker ids")
+    return ids
 
   @property
   def id(self): return node("special", (), "id", 0, self.count - 1)  # noqa: A003

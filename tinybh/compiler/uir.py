@@ -9,7 +9,8 @@ from tinybh.dtype import DType, dtypes
 from tinybh.runtime.abi import L1_END
 from tinybh.runtime.grid import Grid, SKUS
 from .ir import (
-  ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, RemoteRead, Route,
+  ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, Pop, Port, Push,
+  RemoteRead, Route,
   Reduce, Region, Scalar, Send, Shuffle, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
 )
 from .sfpu import LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, LaneExpr, iter_lane
@@ -20,7 +21,8 @@ _SCALAR = dict(zip(_PREC, "eq ne slt or xor and sll sra add sub mul div rem".spl
 _LANE = {**_SCALAR, "<": "lt", "<<": "shl", ">>": "shr"}
 del _LANE["//"], _LANE["%"]
 _SOP, _LOP = ({v: k for k, v in ops.items()} for ops in (_SCALAR, _LANE))
-_ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather, "remote_read": RemoteRead, "barrier": Barrier, "route": Route}
+_ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather, "remote_read": RemoteRead, "barrier": Barrier, "route": Route,
+           "push": Push, "pop": Pop}
 _SHUFFLES = ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs", "sort_step")
 _KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", "l1_copy": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
           "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "mul": "FPU", "add": "FPU", "sub": "FPU", "widen": "FPU",
@@ -91,7 +93,7 @@ def _specials(grid, cores):
 
 def _role(kind, arg):
   if isinstance(arg, Multicast): return arg.noc
-  return BRISC if arg in ("read", "l1_copy") or isinstance(arg, (Store, RemoteRead)) else _ROLES.get(kind)
+  return BRISC if arg in ("read", "l1_copy") or isinstance(arg, (Store, RemoteRead, Pop)) else _ROLES.get(kind)
 
 def _attrs(x, base=None):
   if base is None: base = MemRef(-1, "", (), x.dtype, block=x.face)
@@ -159,7 +161,7 @@ class _Printer:
     return s
 
   def route(self, v):
-    if isinstance(v, tuple): return _tuple(map(self.scalar, v))
+    if isinstance(v, tuple): return _tuple(map(self.route, v))
     return self.scalar(v) if isinstance(v, Val) else str(v)
 
   def op(self, o):
@@ -180,7 +182,7 @@ class _Printer:
     target = (o.kind == "PACK" or a == "l1_copy") and dst.id in self.refs or a == "write"
     lhs = "" if target else self.define(dst, o.scope) + " = "
     match a:
-      case Multicast() | Send() | Gather() | RemoteRead() | Route():
+      case Multicast() | Send() | Gather() | RemoteRead() | Route() | Port():
         fn = next(name for name, cls in _ROUTES.items() if type(a) is cls)
         rhs = fn + src + self.attrs(a)
         if isinstance(a, Route): rhs += " counter=" + self.ref(o.dst[1])
@@ -445,7 +447,8 @@ class _Parser:
     for f in fields(cls):
       self.key(f.name)
       if f.name.endswith("_xy"): v = self.items(self.expr)
-      elif f.name in ("count", "noc", "capacity"): v = self.integer()
+      elif f.name in ("sources", "targets"): v = self.items(self.integer)
+      elif f.name in ("count", "noc", "capacity", "depth"): v = self.integer()
       elif f.name == "single_root": v = self.boolean()
       else: v = self.expr()
       args.append(v)
