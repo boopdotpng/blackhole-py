@@ -447,6 +447,7 @@ class KernelProgram:
   l1_limit: int = L1_END
   return_count: int | None = None
   trace: KernelProgram | None = field(default=None, repr=False, compare=False)
+  lowering_notes: tuple[str, ...] = ()
 
   def result(self, buffers):
     """Hide dependency-only writes from the Python return value."""
@@ -493,6 +494,8 @@ class KernelProgram:
     """The program as `explain()` prints it: the ops, then what the compiler decided on the author's behalf."""
     def at(o: Op) -> str: return o.origin.rsplit("/", 1)[-1]
     lines = [f"{self.name} ({self.cores} workers, {self.stage})", *map(str, self.ops)]
+    if self.lowering_notes:
+      lines.extend(("authored lowering", *("  " + note for note in self.lowering_notes)))
     if self.placement:
       lines.append("rings: how many tokens of a value may wait for their consumer")
       for o in self.ops:

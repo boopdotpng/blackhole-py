@@ -58,7 +58,8 @@ class _CachedProgram(KernelProgram):
   @classmethod
   def hit(cls, trace: KernelProgram, binary: Program):
     p = object.__new__(cls)
-    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates", "scratch", "return_count", "l1_limit"):
+    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates", "scratch", "return_count", "l1_limit",
+                  "lowering_notes"):
       object.__setattr__(p, field, getattr(trace, field))
     object.__setattr__(p, "trace", trace)
     object.__setattr__(p, "_trace", trace)

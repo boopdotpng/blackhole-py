@@ -14,7 +14,7 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
 )
 
 _compiler_exports = (
-  "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
+  "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
   "DRAM", "L1", "SrcA", "SrcB", "Dst", "Acc", "Int",
   "loop", "blocks", "shard", "when", "otherwise",
   "dram", "l1", "zeros", "full", "splat", "var", "where", "stack", "elwadd", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols",
@@ -45,6 +45,9 @@ def _resolve(name:str):
     if name in ("print_uir", "parse_uir"):
       from tinybh.compiler import uir
       return getattr(uir, name)
+    if name in ("Graph", "build_kernel"):
+      from tinybh.compiler import authored
+      return getattr(authored, name)
     if name == "kernel":
       from tinybh.compiler.dsl import kernel
       return kernel
