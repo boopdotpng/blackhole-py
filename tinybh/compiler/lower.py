@@ -559,12 +559,14 @@ def fuse(p):
 
   Every lane operation gets the `group` of its pass, and the lane operations of a run are reordered so that each pass is
   contiguous and passes stand in the order they run. The result is still a trace: it prints as UIR, where `pass=` shows the
-  assignment and can be edited, and selection then compiles exactly these passes.
+  assignment and can be edited, and selection then compiles exactly these passes. A run of one operation has nothing to
+  decide and stays unmarked.
   """
   ops, users = list(p.ops), ProgramIndex(p.ops).users
   taken = {o.arg.group for o in ops if isinstance(o.arg, Lanes) and o.arg.group is not None}
   fresh = (g for g in count() if g not in taken)
   for where in _runs(ops):
+    if len(where) == 1: continue
     lanes = [ops[at] for at in where]
     try: passes = _partition(lanes, users)
     except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e

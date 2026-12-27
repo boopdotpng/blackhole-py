@@ -824,7 +824,7 @@ def _lane_passes(selected):
 def _split_pass(p, group, reason):
   """Cut a pass in two after its middle operation: the first half keeps the pass, the rest becomes a new one."""
   cut = (len(group) - 1) // 2
-  fresh = 1 + max(o.arg.group for o in p.ops if isinstance(o.arg, Lanes) and o.arg.group is not None)
+  fresh = 1 + max((o.arg.group for o in p.ops if isinstance(o.arg, Lanes) and o.arg.group is not None), default=-1)
   later = {o.id for o in group[cut + 1:]}
   ops = tuple(replace(o, arg=replace(o.arg, group=fresh)) if o.id in later else o for o in p.ops)
   cut = group[cut]

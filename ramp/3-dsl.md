@@ -179,6 +179,6 @@ Integer and bit work uses the same values with `x.cast(bh.i32)`, `x.bitcast(bh.i
 - `fast=True` lets the compiler pick the cheapest approximation. Alone in a pass, with an operand nothing reads again, a fast function runs as an SFPLOADMACRO. That form is coarser than the same function compiled into LRegs: about 3% for `exp` and `exp2`, and 9 bits for `recip`. [The precision report](6-formalization.md) names the form each one got.
 - `v.eval()` is a hint that keeps `v` out of the pass that reads it.
 
-The choice is written into the trace. Every lane operation carries the number of its pass, and UIR prints it as `pass=3`. Editing those numbers in UIR overrides the search: operations in one run that share a number become one pass.
+The choice is written into the trace. Where a run has more than one lane operation, each carries the number of its pass, and UIR prints it as `pass=3`. Editing those numbers in UIR overrides the search: operations in one run that share a number become one pass.
 
 FP32 can unpack directly to Dst. Going through SrcA or SrcB truncates to TF32 precision, including `x.unpack_dst(T=True)`. Transposition operates within full faces.
