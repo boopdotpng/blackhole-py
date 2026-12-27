@@ -814,14 +814,13 @@ def _intermediate_pack_ids(p: KernelProgram, intermediate_outputs: frozenset[int
   for o in p.ops:
     for s in o.src:
       readers.setdefault(s.id, []).append(o)
-  # Follow loop/if YIELD -> END value forwarding using the explicit Region opener (works for nested yields).
-  ends_by_opener = {o.arg.opener: o for o in p.ops if o.kind == "END" and hasattr(o.arg, "opener")}
+  # The sources of an ELSE or END are the values its arm forwards to the END's results.
+  ends_by_opener = {o.arg.opener: o for o in p.ops if o.kind == "END"}
   region_out: dict[int, list[int]] = {}
   for o in p.ops:
-    if o.kind == "YIELD" and hasattr(o.arg, "opener"):
-      if (end := ends_by_opener.get(o.arg.opener)) is not None:
-        for s, d in zip(o.src, end.dst):
-          region_out.setdefault(s.id, []).append(d.id)
+    if o.kind in ("ELSE", "END"):
+      for s, d in zip(o.src, ends_by_opener[o.arg.opener].dst):
+        region_out.setdefault(s.id, []).append(d.id)
 
   def is_consumed(val_id: int, seen: set[int]) -> bool:
     if val_id in seen:
@@ -842,10 +841,10 @@ def _intermediate_pack_ids(p: KernelProgram, intermediate_outputs: frozenset[int
             return True
         else:
           return True
-      elif r.kind == "YIELD":
+      elif r.kind in ("ELSE", "END"):
         continue
       else:
-        # Consumed by UNPACK/MOVE, L1_ACC, collective, outer loop carry, etc. -> intermediate!
+        # Consumed by an unpack, L1_ACC, collective, outer loop carry, etc. -> intermediate!
         return True
     return False
 
@@ -884,17 +883,16 @@ def _compute_kernel_report(p: KernelProgram, inter_outs: frozenset[int]) -> Kern
     plan = o.arg
     if not isinstance(plan, InstPlan):
       continue
-    if o.kind == "MOVE" and plan.kind != "widen":
+    if o.kind == "UNPACK":
       records.append(_analyze_unpack(o, plan, users))
-    elif o.kind == "FPU":
+    elif o.kind == "FPU" and plan.kind != "widen":
       records.append(_analyze_fpu(o, plan))
-    elif isinstance(plan, SfpuPlan) and o.kind == "MAP":
+    elif isinstance(plan, SfpuPlan):
       records.extend(_analyze_sfpu(o, plan))
     elif o.kind == "PACK":
       prod_op = producers.get(o.src[0].id)
       rounded_bf16 = (
         prod_op is not None
-        and prod_op.kind == "MAP"
         and isinstance(prod_op.arg, SfpuPlan)
         and prod_op.arg.expr is not None
         and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(prod_op.arg.expr))

@@ -4,7 +4,7 @@ from itertools import groupby
 from math import ceil, fsum
 
 from ..compiler.lower import InstPlan, SfpuPlan
-from ..compiler.ir import MATH, PACK, UNPACK, KernelProgram, Multicast, load_refs
+from ..compiler.ir import MATH, PACK, UNPACK, Gather, KernelProgram, Multicast, Send, load_refs
 from ..runtime.abi import DATA_BASE
 
 
@@ -180,24 +180,26 @@ def _copy(o, regions, envs, workers, bases):
 def _peer(o, regions, envs):
   a, size = o.arg, o.src[0].nbytes
   sent, received = Counter(), Counter()
-  if o.kind == "BCAST_L1":
+  group = isinstance(a, Multicast)
+  if group:
     pred, dest = a.leader, a.root_xy
-  elif o.kind == "SEND":
+  elif isinstance(a, Send):
     pred, dest = a.send_pred, a.peer_xy
   else:
     pred, dest = a.pred, a.root_xy
   for cid, env, count in _visits(o, regions, envs, (pred, *dest)):
     if pred.evaluate(env):
       sent[cid] += count
-      if o.kind == "BCAST_L1":
+      if group:
         received[cid] += count * a.peers.evaluate(env)
       else:
         received[tuple(v.evaluate(env) for v in dest)] += count
   calls = sum(sent.values())
   busiest = max(sent.values(), default=0)
-  if o.kind != "BCAST_L1":
+  if not group:
     busiest = max(busiest, max(received.values(), default=0))
-  return Transfer(o.id, o.kind.lower(), o.role, calls, calls*size, sum(received.values())*size, (), 0, 0, busiest*size/63)
+  kind = "multicast_l1" if group else type(a).__name__.lower()
+  return Transfer(o.id, kind, o.role, calls, calls*size, sum(received.values())*size, (), 0, 0, busiest*size/63)
 
 
 def _issue(o):
@@ -233,9 +235,9 @@ def simulate(p: KernelProgram, *, params=None, bases=None) -> Estimate:
     raise ValueError("bases must map DRAM input/output ids to nonnegative byte addresses")
   transfers = []
   for o in p.ops:
-    if o.kind == "COPY":
+    if o.dma:
       transfers.append(_copy(o, regions, envs, workers, bases))
-    elif o.kind in ("BCAST_L1", "SEND", "GATHER"):
+    elif o.kind == "COPY" and isinstance(o.arg, (Multicast, Send, Gather)):
       transfers.append(_peer(o, regions, envs))
     elif isinstance(o.arg, InstPlan):
       issue = _issue(o)
@@ -248,7 +250,7 @@ def simulate(p: KernelProgram, *, params=None, bases=None) -> Estimate:
           w.pack += n * issue
         elif o.role == MATH:
           w.math += n * issue
-    elif o.kind not in ("INIT", "SYNC", "RANGE", "IF", "ELSE", "END", "YIELD"):
-      raise NotImplementedError(f"unsupported operation {o.kind}")
+    elif o.kind not in ("SYNC", "RANGE", "IF", "ELSE", "END"):
+      raise NotImplementedError(f"unsupported operation {o.kind} {o.arg}")
   scratch = max((s.end for s in p.placement.values() if s.at >= DATA_BASE), default=DATA_BASE) - DATA_BASE
   return Estimate(p.name, workers, tuple(transfers), scratch)

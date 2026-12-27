@@ -122,9 +122,9 @@ class TestCompiler(unittest.TestCase):
 
     p = f.lower(to="trace")
     self.assertEqual(len(calls), 1)
-    self.assertEqual(
-      [o.kind for o in p.ops if o.kind in ("RANGE", "YIELD", "END")], ["RANGE", "RANGE", "YIELD", "END", "YIELD", "END"]
-    )
+    # Each loop carries `v`: its END takes the value the body hands back and defines the value after the loop.
+    shape = [(o.kind, len(o.src), len(o.dst)) for o in p.ops if o.kind in ("RANGE", "END")]
+    self.assertEqual(shape, [("RANGE", 1, 1), ("RANGE", 1, 1), ("END", 1, 1), ("END", 1, 1)])
     p.lower()
     self.assertEqual(len(calls), 1)
 
@@ -159,7 +159,7 @@ class TestCompiler(unittest.TestCase):
       return out
 
     p = captured.lower()
-    self.assertNotIn("zeroacc", [o.arg.kind for o in p.ops if o.kind == "MAP"])
+    self.assertNotIn("zeroacc", [o.arg.kind for o in p.ops if o.kind == "SFPU"])
 
   def test_invalid_update(self):
     @bh.kernel(cores=1)
@@ -333,7 +333,7 @@ class TestCompiler(unittest.TestCase):
     self.assertTrue(any(s.credits == 1 for s in syncs))
     # Uneven shard(11) carries its range directly, so no runtime clamp is needed.
     self.assertNotIn("clamp", p.summary())
-    maps = [o for o in p.ops if o.kind == "MAP"]
+    maps = [o for o in p.ops if o.kind == "SFPU"]
     self.assertEqual(len(maps), 1)
     self.assertEqual(len(maps[0].arg.origins), 3)
 
@@ -356,7 +356,7 @@ class TestCompiler(unittest.TestCase):
       return out
 
     p = fast.lower()
-    plan = next(o.arg for o in p.ops if o.kind == "MAP")
+    plan = next(o.arg for o in p.ops if o.kind == "SFPU")
     self.assertEqual(plan.approx, ("silu_fast",))
     from tinybh.compiler.ir import TX
 
@@ -494,7 +494,7 @@ class TestCompiler(unittest.TestCase):
     self.assertNotIn("round_bf16", p2.summary())
     self.assertGreater(len(p2.binary.image), 0)
 
-    # 3. Mutable Dst accumulator mutated inside `with when(...)` merges cleanly via IF/ELSE/YIELD
+    # 3. Mutable Dst accumulator mutated inside `with when(...)` merges cleanly via IF/ELSE/END
     @bh.kernel(cores=2)
     def cond_acc(x: bh.dram((2, 1, 16), bh.f32), out: bh.dram((2, 1, 16), bh.f32)):
       acc = bh.zeros((1, 16), bh.f32)
@@ -514,7 +514,7 @@ class TestCompiler(unittest.TestCase):
       return out
 
     p = custom.lower()
-    self.assertIsNotNone(next(o.arg.repeat[2] for o in p.ops if o.kind == "MAP"))
+    self.assertIsNotNone(next(o.arg.repeat[2] for o in p.ops if o.kind == "SFPU"))
 
   def test_correctness_regressions(self):
     from tinybh.compiler.ir import node

@@ -245,7 +245,7 @@ def _extract_channels(p_place, p_streams) -> tuple[dict[str, Any], ...]:
   if p_streams is not None and p_streams.streams is not None:
     for stream in p_streams.streams:
       for o in stream:
-        if o.kind in ("SIGNAL", "WAIT"):
+        if o.kind == "SYNC":
           ch_map[o.id] = o.arg
   out = []
   for idx, o in enumerate(p_place.ops):
@@ -262,13 +262,13 @@ def _extract_channels(p_place, p_streams) -> tuple[dict[str, Any], ...]:
           dst_name=ROLES[s.dst],
           reason=s.reason,
           credits=s.credits,
-          transport=ch.kind if ch else "sync",
+          transport=ch.via if ch else "sync",
           slot=ch.slot if ch else None,
           scope=tuple(o.scope),
           origin=_short_origin(o.origin),
         )
       )
-    elif o.kind == "MOVE" and o.dst and o.dst[0].space in ("A", "B"):
+    elif o.kind == "UNPACK" and o.dst[0].space in ("A", "B"):
       out.append(
         dict(
           id=o.id,

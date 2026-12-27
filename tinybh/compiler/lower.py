@@ -17,7 +17,8 @@ from tinybh.dtype import DType, dtypes
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
-from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, DstCoord, Op, ProgramIndex, Region, Row, Val, op_load_refs, opener_of, val
+from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Stack, Val
+from .ir import op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -195,16 +196,16 @@ def _vector_plan(kind: str, body) -> SfpuPlan:
   return SfpuPlan(kind, cfg=(cfg.MATH.fp32_dst_acc(1),), body=tuple(body), uses_sfpu=True)
 
 def copy_plan(src, dst) -> SfpuPlan:
-  return _stack_plan((src,), dst)
+  return _stack_plan((src,), dst, "copy")
 
-def _stack_plan(xs, out) -> SfpuPlan:
+def _stack_plan(xs, out, kind: str = "stack") -> SfpuPlan:
   body = []
   for k, x in enumerate(xs):
     for i in range(x.faces):
       for j in range(0, max(x.rows, 4), 2):
         off = i * 16 + j
         body.extend((_mem(tt.SFPLOAD, 0, x, off), _mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off)))
-  return _vector_plan("copy" if len(xs) == 1 else "stack", body)
+  return _vector_plan(kind, body)
 
 def _fold_lanes(combine):
   for n in (1, 2, 4):
@@ -212,7 +213,7 @@ def _fold_lanes(combine):
     yield combine
 
 def _broadcast_plan(op) -> SfpuPlan:
-  (x,), (out,), (row, col) = op.src, op.dst, op.arg
+  (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col
   body = []
   for i in range(x.faces):
     start = 16 * i
@@ -255,7 +256,7 @@ def _col_plan(x, out, maximum: bool) -> SfpuPlan:
   return _vector_plan("col_max" if maximum else "col_sum", body)
 
 def _reduce_plan(op) -> SfpuPlan:
-  (x,), (out,), kind = op.src, op.dst, op.arg
+  (x,), (out,), kind = op.src, op.dst, op.arg.kind
   if kind in ("col_sum", "col_max"): return _col_plan(x, out, kind == "col_max")
   full = kind in ("sum_all", "max_all")
   if full and x.rows != 1: raise ValueError("sum(over=all) expects row faces")
@@ -334,8 +335,8 @@ def _lane_group(group, inplace: bool):
       if id(x) not in env:
         env[id(x)] = lr.LParam(len(sources), dtypes.i32) != 0 if x.dtype is dtypes.bool else lr.LParam(len(sources), x.dtype)
         sources.append(x)
-    expr = env[id(o.dst[0])] = _expr(o.arg, [env[id(x)] for x in o.src])
-  name = " -> ".join(o.arg if isinstance(o.arg, str) else "custom" for o in group)
+    expr = env[id(o.dst[0])] = _expr(o.arg.fn, [env[id(x)] for x in o.src])
+  name = " -> ".join(o.arg.fn if isinstance(o.arg.fn, str) else "custom" for o in group)
   dst = o.dst[0]
   if simple := _simple_map(expr, sources, dst):
     body, stride = simple
@@ -363,7 +364,7 @@ def _lane_group(group, inplace: bool):
   )
   return replace(o, src=tuple(sources), arg=plan)
 
-def _fuse(ops, users, pinned):
+def _fuse(ops, users):
   """Fuse each run of lane operations into SFPU passes.
 
   A run ends at anything else that touches Dst, so fusing never moves a pass across an unpack, a reduction or a pack.
@@ -372,7 +373,7 @@ def _fuse(ops, users, pinned):
   """
   run, run_of = 0, {}
   for o in ops:
-    if o.kind == "MAP" and not isinstance(o.arg, InstPlan): run_of[o.id] = run
+    if isinstance(o.arg, Lanes): run_of[o.id] = run
     elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
   lanes = {o.id: o for o in ops if o.id in run_of}
   root: dict[int, int] = {}
@@ -380,7 +381,7 @@ def _fuse(ops, users, pinned):
     x = o.dst[0]
     readers = {root[u.id] if run_of.get(u.id) == run_of[o.id] else None for u in users.get(x.id, ())}
     r = readers.pop() if len(readers) == 1 else None
-    root[o.id] = r if r is not None and x.id not in pinned and x.faces == lanes[r].dst[0].faces else o.id
+    root[o.id] = r if r is not None and not o.arg.pinned and x.faces == lanes[r].dst[0].faces else o.id
   passes = defaultdict(list)
   for o in lanes.values(): passes[root[o.id]].append(o)
   for o in ops:
@@ -452,12 +453,16 @@ def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0
     l1_base=l1_base, xx=xx, xy=xy, zw=zw, src_w=src_w, dst_w=dst_w, packs=tuple(packs),
   )
 
+def _named(o, fn: str) -> bool:
+  """Whether `o` is the lane function called `fn`."""
+  return isinstance(o.arg, Lanes) and isinstance(o.arg.fn, str) and o.arg.fn == fn
+
 def _hoist_pack_rounding(ops):
   ops = list(ops)
   for i, loop in enumerate(ops):
     if loop.kind != "RANGE" or loop.arg.bound.vmin == 0 or i + 2 >= len(ops): continue
     op, pack = ops[i + 1 : i + 3]
-    if (op.kind != "MAP" or not isinstance(op.arg, str) or op.arg != "round_bf16" or pack.kind != "PACK"
+    if (not _named(op, "round_bf16") or pack.kind != "PACK"
         or pack.src[0] is not op.dst[0] or op.src[0].scope == op.scope or op.src[0].offset.op != "const"):
       continue
     rounded = replace(op.dst[0], scope=loop.scope)
@@ -467,8 +472,7 @@ def _hoist_pack_rounding(ops):
 # Selection
 
 def select(p):
-  pinned = {o.src[0].id for o in p.ops if o.kind == "EVAL"}
-  ops_in = _hoist_pack_rounding(o for o in p.ops if o.kind != "EVAL")
+  ops_in = _hoist_pack_rounding(p.ops)
   idx = ProgramIndex(ops_in)
   users = idx.users
 
@@ -488,12 +492,12 @@ def select(p):
   selected, banks, ops = {}, {}, []
   for op in ops_in:
     match op.kind:
-      case "MOVE" if op.arg == "widen":
+      case "FPU" if op.arg.kind == "widen":
         src = banks.pop("A", None)
         if src is None or src.dst[0] is not op.src[0]:
           raise ValueError(f"{op.origin}: widen() needs the SrcA token unpacked last, and SrcA no longer holds it")
         selected[op.id] = _widen_plan(op, selected[src.id].target or src.dst[0].dtype)
-      case "MOVE":
+      case "UNPACK":
         (x,) = op.dst
         if x.space in ("A", "B"):
           if x.space in banks:
@@ -503,10 +507,10 @@ def select(p):
           banks[x.space] = op
         selected[op.id] = _unpack_plan(op)
       case "PACK": selected[op.id] = pack_plan(op.src[0], op.dst[0], *op.arg)
-      case "MAP" if isinstance(op.arg, str) and op.arg == "zero" and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
-      case "BCAST": selected[op.id] = _broadcast_plan(op)
-      case "STACK": selected[op.id] = _stack_plan(op.src, op.dst[0])
-      case "REDUCE": selected[op.id] = _reduce_plan(op)
+      case "SFPU" if _named(op, "zero") and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
+      case "SFPU" if isinstance(op.arg, Bcast): selected[op.id] = _broadcast_plan(op)
+      case "SFPU" if isinstance(op.arg, Stack): selected[op.id] = _stack_plan(op.src, op.dst[0])
+      case "SFPU" if isinstance(op.arg, Reduce): selected[op.id] = _reduce_plan(op)
       case "FPU":
         release = 0
         for x, bit in zip(op.src[-2:], (2, 1)):
@@ -519,14 +523,15 @@ def select(p):
       case "RANGE" | "IF" | "END" | "ELSE" if banks:
         held = " and ".join(f"Src{k}" for k in sorted(banks))
         raise ValueError(f"{op.origin}: {held} still holds a token where a loop or branch begins or ends. Unpack and consume it on one side")
-    if op.role == MATH or op.kind in ("MOVE", "PACK"):
+    if op.role == MATH or op.kind in ("UNPACK", "PACK"):
       for x in (*op.src, *op.dst):
         if x.space == "Dst" and x.dtype is not dtypes.f32:
-          if op.kind in ("MOVE", "PACK") and x.dtype in (dtypes.i32, dtypes.u32): continue
-          if op.kind not in ("MAP", "STACK"): raise TypeError("current Dst path requires f32")
-        if x.valid and op.kind in ("FPU", "PACK"): raise NotImplementedError("mask padded faces before FPU or PACK")
+          if op.kind in ("UNPACK", "PACK") and x.dtype in (dtypes.i32, dtypes.u32): continue
+          if op.kind != "SFPU": raise TypeError("current Dst path requires f32")
+        if x.valid and (op.kind == "PACK" or isinstance(selected.get(op.id), MatrixPlan)):
+          raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)
-  return replace(p, stage="select", ops=tuple(_fuse(ops, users, pinned)))
+  return replace(p, stage="select", ops=tuple(_fuse(ops, users)))
 
 # **** Placement: coalescing and storage ****
 
@@ -548,7 +553,7 @@ def _can_rotate_dst(k: int, owner: int | None, scope: tuple[int, ...], busy: lis
   """
   if owner is None or scope[-1] != owner or busy or loop_dst[owner] != {k} or len(uses) < 3: return False
   compute = uses[1:-1]
-  if compute and isinstance(compute[-1].arg, SfpuPlan) and compute[-1].kind == "MAP":
+  if compute and isinstance(compute[-1].arg, SfpuPlan):
     ep = compute[-1]
     if ep.scope == scope and len(ep.src) == 1 and ep.arg.repeat is not None and ep.arg.repeat[1:] == (0, None) and not ep.arg.setup:
       compute = compute[:-1]
@@ -561,7 +566,8 @@ def _coalesce(p):
   """Decide which values share storage. A result takes over an operand that dies at its op; an operand that lives on is copied first.
 
   Returns the ops with those copies inserted, and `groups`, which maps a value id to the id whose storage it reuses.
-  A loop's carried value, its body argument and its yielded value form one group, so an accumulator stays in place across trips.
+  A loop's carried value, its body argument and the value its END hands back form one group, so an accumulator stays in place across trips.
+  The sources of an ELSE or END are what the arm it closes hands to the join, so their copies go at the end of that arm.
   """
   idx = ProgramIndex(p.ops)
   last = {x.id: o.id for o in p.ops for x in o.src}
@@ -573,7 +579,7 @@ def _coalesce(p):
     i = next(ids)
     y = replace(x, id=i, offset=val(0), scope=o.scope)
     if into is not None: groups[i] = group(into)
-    ops.append(Op(i, "MAP", (x,), (y,), copy_plan(x, y), MATH, o.origin, o.scope))
+    ops.append(Op(i, "SFPU", (x,), (y,), copy_plan(x, y), MATH, o.origin, o.scope))
     return y
 
   def remap_plan(plan, old_ref, new_ref):
@@ -599,23 +605,23 @@ def _coalesce(p):
         headers[o.id] = o.dst
         o = replace(o, src=tuple(args))
       case "IF": headers[o.id] = idx.end_ops[o.id].dst
-      case "YIELD":
-        targets = headers[o.arg.opener]
-        if (len(targets) == 1 and targets[0].space == "Dst" and ops[-1].kind == "MOVE"
-            and ops[-1].role == UNPACK and ops[-1].dst[0] is o.src[0] and ops[-1].scope == o.scope):
+      case "ELSE" | "END" if o.src:
+        opener, targets = o.arg.opener, headers[o.arg.opener]
+        arm = replace(o, scope=o.scope + (opener if o.kind == "ELSE" or opener in idx.loops else ~opener,))
+        if len(targets) == 1 and targets[0].space == "Dst" and ops[-1].kind == "UNPACK" and ops[-1].dst[0] is o.src[0] and ops[-1].scope == arm.scope:
           groups[o.src[0].id] = group(targets[0])
         changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
-        saved = [copy(x, o) if group(x) in changed else x for x in o.src]
-        o = replace(o, src=tuple(copy(x, o, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
+        saved = [copy(x, arm) if group(x) in changed else x for x in o.src]
+        o = replace(o, src=tuple(copy(x, arm, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
       case _ if isinstance(o.arg, InstPlan) and o.arg.inplace and o.src and o.src[0].space == "Dst":
         x, *rest = o.src
         acc = x if dies(x, o) else copy(x, o)
         groups[o.dst[0].id] = group(acc)
         o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
-      case "BCAST_L1":
+      case "COPY" if isinstance(o.arg, Multicast) and not o.dma:
         x = o.src[0]
         if dies(x, o) and x.depth == 1 and x.pitch == 1: groups[o.dst[0].id] = group(x)
-      case "MAP" | "BCAST" | "REDUCE" if not (o.kind == "REDUCE" and o.arg.kind.endswith("_all")):
+      case "SFPU" if o.arg.kind != "stack" and not o.arg.kind.endswith("_all"):
         out = o.dst[0]
         for x in o.src:
           if dies(x, o) and all(v.faces == out.faces for v in o.src if v.id == x.id):
@@ -635,14 +641,20 @@ def _allocate(p, ops, groups):
   idx = ProgramIndex(ops)
   args = {x.id for x in p.inputs}
   outputs = {groups.get(x.id, x.id): x for x in p.outputs if x.space == "L1"}
+  scratch = {x.id: x for x in p.scratch}
   spans, values = {}, {}
   for i, o in enumerate(ops):
     for x in (*o.dst, *o.src, *op_load_refs(o)):
       if x.space not in ("L1", "Dst") or x.id in args: continue
       k = groups.get(x.id, x.id)
       values[x.id] = k
+      if k not in spans and (whole := scratch.get(k)) is not None:
+        # A scratch buffer first packed inside a region must outlive every trip: it is live from the outermost region it did not declare.
+        inner = o.scope[len(whole.scope):]
+        spans[k] = [idx.pos[opener_of(inner[0])] if inner else i, i, whole, whole.scope]
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in a[3]))
+  spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
 
   users, loop_dst = defaultdict(list), defaultdict(set)
   for o in ops:
@@ -676,7 +688,8 @@ def _allocate(p, ops, groups):
   return placement
 
 def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
-  """First-fit over live ranges, in order of first use: each group gets the lowest offset clear of the groups still live."""
+  """Place each group clear of the groups still live, in order of first use. Dst takes the lowest free rows. L1 goes above
+  everything placed so far while that fits under `limit`, and reuses the lowest free gap only once it does not."""
   slots, active, l1_high = {}, [], DATA_BASE
   for k, (i, end, x, scope) in spans.items():
     if k in outputs:
@@ -718,17 +731,22 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
 
 @dataclass(frozen=True)
 class Sync:
-  """`dst` may not pass this point until `src` has reached it. With `credits`, `dst` may run that many trips ahead."""
+  """`dst` may not pass this point until `src` has reached it. With `credits`, `dst` may run that many trips ahead.
+
+  `split` picks the channel: `via` is "sem" for hardware semaphore `slot`, or "counter" for the pair of L1 counters at address `slot`.
+  """
   src: int
   dst: int
   reason: str
   credits: int = 0
+  via: str | None = None
+  slot: int = 0
   def __repr__(self) -> str: return f"{ROLES[self.src]} -> {ROLES[self.dst]} {self.reason} credits={self.credits}"
 
 def _block_loops(p) -> dict[int, set[int]]:
   """Find loops that pack disjoint slices of an L1 scratch allocation."""
   out = defaultdict(set)
-  inits = {o.dst[0].id: o.dst[0] for o in p.ops if o.kind == "INIT"}
+  inits = {x.id: x for x in p.scratch}
   loops = {o.id: o.arg for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
     if o.kind != "PACK" or not o.dst or o.dst[0].id not in inits: continue
@@ -839,7 +857,7 @@ def _channels(p):
       a = sources[k]
       scope, opposite = _common(a.op.scope, b.op.scope)
       producer = packed.get(b.value)
-      if (not b.write and b.op.kind == "COPY" and a.op.role == PACK and producer is not None
+      if (not b.write and b.op.dma and a.op.role == PACK and producer is not None
           and producer.scope == b.op.scope and a.op.id < producer.id and len(scope) < len(b.op.scope) and loops.isdisjoint(scope)):
         continue
       if not opposite:
@@ -916,12 +934,6 @@ def place(p):
 # Two private StreamDesc records followed by pairs of producer/consumer counters.
 COUNTERS = KERNEL_CTRL + 160
 
-@dataclass(frozen=True, slots=True)
-class Channel:
-  kind: str
-  slot: int
-  credits: int = 0
-
 def _sem_bound(p, target, idx: ProgramIndex | None = None) -> int:
   """An upper bound on how far a sync's posts can run ahead of its waits. A hardware semaphore holds 15, so anything above uses an L1 counter."""
   s = target.arg
@@ -935,7 +947,7 @@ def _sem_bound(p, target, idx: ProgramIndex | None = None) -> int:
     if o.scope != target.scope: continue
     match o.kind:
       case "SYNC": edges.append((o.arg.src, o.arg.dst, o.arg.credits))
-      case "MOVE" if o.dst and o.dst[0].space in ("A", "B"):
+      case "UNPACK" if o.dst[0].space in ("A", "B"):
         edges.extend(((UNPACK, MATH, 0), (MATH, UNPACK, 1)))
   dist = {s.dst: 0}
   for _ in range(5):
@@ -944,37 +956,37 @@ def _sem_bound(p, target, idx: ProgramIndex | None = None) -> int:
   return min(trips, s.credits + dist.get(s.src, 16) + 1)
 
 def split(p):
-  """Give each process its own op list. A region appears in every process that has work inside it, and each `SYNC` becomes a
-  `SIGNAL` in the sender and a `WAIT` in the receiver over a hardware semaphore (TRISC to TRISC, while eight last) or an L1 counter."""
+  """Give each process its own op list. A region appears in every process that has work inside it. Each `SYNC` gets its channel,
+  a hardware semaphore (TRISC to TRISC, while eight last) or an L1 counter, and appears in both of its processes."""
   idx = ProgramIndex(p.ops)
   streams = [[] for _ in ROLES]
   sem, addr = 0, COUNTERS
   active = {o.id: set() for o in p.ops if o.kind in ("RANGE", "IF")}
-  channels = {}
+  ops = []
   for o in p.ops:
     roles = () if o.role is None else (o.role,)
     if o.kind == "SYNC":
       s = o.arg
       roles = s.src, s.dst
       if min(roles) >= UNPACK and sem < 8 and _sem_bound(p, o, idx) <= 15:
-        channels[o.id] = Channel("sem", sem, s.credits)
+        o = replace(o, arg=replace(s, via="sem", slot=sem))
         sem += 1
       else:
-        channels[o.id] = Channel("counter", addr, s.credits)
+        o = replace(o, arg=replace(s, via="counter", slot=addr))
         addr += 16
     for key in o.scope: active[opener_of(key)].update(roles)
+    ops.append(o)
   if addr > KERNEL_CTRL + CTRL_MAX: raise L1Overflow("SYNC counters exceed control region")
-  for o in p.ops:
+  for o in ops:
     match o.kind:
       case "SYNC":
-        for role, kind in ((o.arg.src, "SIGNAL"), (o.arg.dst, "WAIT")):
-          streams[role].append(replace(o, role=role, kind=kind, arg=channels[o.id]))
+        for role in (o.arg.src, o.arg.dst): streams[role].append(replace(o, role=role))
       case "RANGE" | "IF" | "ELSE" | "END":
         for role in active[o.arg.opener]: streams[role].append(o)
       case _ if o.role is not None: streams[o.role].append(o)
-  return replace(p, stage="streams", streams=tuple(map(tuple, streams)))
+  return replace(p, stage="streams", ops=tuple(ops), streams=tuple(map(tuple, streams)))
 
 def semaphore(o) -> tuple:
   mask = 1 << o.arg.slot
-  if o.kind == "SIGNAL": return (tt.SEMPOST(sems=mask),)
+  if o.role == o.arg.src: return (tt.SEMPOST(sems=mask),)
   return (tt.SEMWAIT(stall=tt.Stall.THREAD, sems=mask, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=mask))

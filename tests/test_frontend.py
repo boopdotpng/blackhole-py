@@ -1,12 +1,14 @@
 """Regression checks for tracing, placement and scheduling."""
 import os
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
 
 import tinybh as bh
 from tinybh.compiler.ir import NCRISC, PACK
+from tinybh.runtime.abi import DATA_BASE, L1Overflow
 
 
 class TestFrontend(unittest.TestCase):
@@ -49,7 +51,7 @@ class TestFrontend(unittest.TestCase):
 
     p = add.lower(to="trace")
     # The first add inside the loop must consume the initial zero, not the loop carry.
-    old_plus_one = next(o for o in p.ops if o.kind == "MAP" and o.scope)
+    old_plus_one = next(o for o in p.ops if o.kind == "SFPU" and o.scope)
     self.assertTrue(old_plus_one.src[0].scope == (), p.ops)
 
   def test_accumulated_mvmul_zeroes_and_double_buffers(self):
@@ -63,7 +65,7 @@ class TestFrontend(unittest.TestCase):
       return out
 
     p = mm.lower(to="place")
-    init = next(o for o in p.ops if o.kind == "MAP")
+    init = next(o for o in p.ops if o.kind == "SFPU")
     product = next(o for o in p.ops if o.kind == "FPU")
     self.assertEqual((init.arg.kind, p.placement[product.dst[0].id].depth), ("zeroacc", 2))
 
@@ -83,8 +85,9 @@ class TestFrontend(unittest.TestCase):
       out[...] = v.pack()
       return out
 
-    def shape(style): return [o.kind for o in pick.lower(style=style, to="trace").ops if o.kind in ("IF", "YIELD", "ELSE", "END")]
-    for style in ("var", "else", "when"): self.assertEqual(shape(style), ["IF", "YIELD", "ELSE", "YIELD", "END"], style)
+    # ELSE takes what the taken branch hands on, END what the other branch does, and END defines the merged value.
+    def shape(style): return [(o.kind, len(o.src), len(o.dst)) for o in pick.lower(style=style, to="trace").ops if o.kind in ("IF", "ELSE", "END")]
+    for style in ("var", "else", "when"): self.assertEqual(shape(style), [("IF", 0, 0), ("ELSE", 1, 0), ("END", 1, 1)], style)
     for style in ("var", "else", "when"): self.assertTrue(pick.compile(style=style).image, style)
 
     @bh.kernel(cores=1)
@@ -180,6 +183,66 @@ class TestFrontend(unittest.TestCase):
       with self.assertRaises(ValueError): fill.lower(mode=mode)
     self.assertEqual(fill.lower(mode="whole").outputs[0].shape, (2, 1, 64))
 
+  def test_the_op_vocabulary_is_ten_kinds(self):
+    @bh.kernel(cores=20)
+    def k(x: bh.dram((20, 4, 16, 16), bh.bf16), n: bh.i32[0:4]):
+      out = bh.dram.empty((20, 16, 16))
+      mine = x[bh.core.id].read()
+      theirs = mine.send(to=((bh.core.x + 1) % 2, bh.core.y))
+      acc = bh.zeros((16, 16))
+      for i in bh.loop(4): acc.mvmul(mine[i].unpack_b(), theirs[i].unpack_a())
+      wide = theirs[0].unpack_a().widen()
+      v = bh.var(bh.stack(acc.value, wide)[0])
+      with bh.when(n < 2): v.set((v.value * 2.).eval() + 1.)
+      with bh.otherwise(): v.set(v.value.sum(over=bh.rows).bcast(row=0))
+      out[bh.core.id] = v.pack()
+      return out
+
+    forms = {"COPY": {"read", "write", "Send"}, "UNPACK": {"unpack"}, "FPU": {"mma", "widen"}, "SFPU": {"Lanes", "Reduce", "Bcast", "Stack"},
+             "PACK": {"tuple"}, "RANGE": {"Region"}, "IF": {"Region"}, "ELSE": {"Region"}, "END": {"Region"}}
+    trace = k.lower(to="trace")
+    seen = {}
+    for o in trace.ops:
+      form = o.arg if isinstance(o.arg, str) else o.arg.kind if o.kind == "FPU" else type(o.arg).__name__
+      seen.setdefault(o.kind, set()).add(form)
+    self.assertEqual(seen, forms)
+    # `.eval()` leaves no op of its own: it marks the lane op that made the value.
+    self.assertEqual([o.arg.pinned for o in trace.ops if o.kind == "SFPU" and type(o.arg).__name__ == "Lanes"], [False, True, False])
+    # The loop body and each arm of the branch hand their value to the join through the op that ends them.
+    closers = [(o.kind, len(o.src), len(o.dst)) for o in trace.ops if o.kind in ("ELSE", "END")]
+    self.assertEqual(closers, [("END", 1, 1), ("ELSE", 1, 0), ("END", 1, 1)])
+    # Placement adds the tenth kind, and every process sees its own side of each SYNC.
+    from tinybh.compiler.ir import KINDS
+    placed = k.lower(to="streams")
+    self.assertEqual({o.kind for o in placed.ops}, set(KINDS))
+    for role, stream in enumerate(placed.streams):
+      self.assertLessEqual({o.kind for o in stream}, set(KINDS))
+      self.assertTrue(all(role in (o.arg.src, o.arg.dst) and o.arg.via for o in stream if o.kind == "SYNC"))
+    self.assertTrue(k.lower().binary.image)
+
+  def test_scratch_packed_in_a_loop_outlives_every_trip(self):
+    @bh.kernel(cores=1)
+    def k(x: bh.dram((4, 16, 16), bh.f32)):
+      out = bh.dram.empty((4, 16, 16))
+      buf = bh.l1.empty((4, 16, 16))
+      for i in bh.loop(4):
+        tile = x[i].read(depth=1)  # dead after the unpack, before the first pack into `buf`
+        (tile.unpack_dst() + 1.).pack(to=buf[i])
+      out[...] = buf
+      return out
+
+    # The buffer is a declaration on the program, not an op. It is live from the loop that first packs into it, so the tile
+    # read by a later trip can never land on it: with room for only one of the two, placement refuses the kernel.
+    trace = k.lower(to="trace")
+    self.assertEqual([x.shape for x in trace.scratch], [(4, 16, 16)])
+    need = DATA_BASE + 4 * 1024 + 1024
+    p = replace(trace, l1_limit=need).lower(to="place")
+    buf = p.placement[trace.scratch[0].id]
+    tile = p.placement[next(o.dst[0].id for o in p.ops if o.kind == "COPY" and o.arg == "read")]
+    self.assertEqual((buf.size, tile.size), (4096, 1024))
+    self.assertFalse(buf.at < tile.end and tile.at < buf.end, (buf, tile))
+    with self.assertRaises(L1Overflow): replace(trace, l1_limit=need - 64).lower(to="place")
+
   def test_consecutive_lane_ops_are_one_pass(self):
     def passes(fn, **kw):
       @bh.kernel(cores=1)
@@ -187,7 +250,7 @@ class TestFrontend(unittest.TestCase):
         out = bh.dram.empty((16, 16))
         out[...] = fn(x.read()).pack()
         return out
-      return [o for o in k.lower(to="select", **kw).ops if o.kind == "MAP"]
+      return [o for o in k.lower(to="select", **kw).ops if o.kind == "SFPU"]
 
     # A whole expression over values already in Dst is one pass.
     def tree(l):
@@ -231,7 +294,7 @@ class TestFrontend(unittest.TestCase):
       return out
 
     p = k.lower(to="select")
-    self.assertEqual(sum(o.kind == "MAP" for o in p.ops), 1, p.summary())
+    self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 1, p.summary())
     with self.assertRaisesRegex(TypeError, "Dst value"): bh.kernel(lambda: bh.var((16, 16)), cores=1).lower()
 
   def test_explain_shows_rings_handshakes_and_loop_paths(self):

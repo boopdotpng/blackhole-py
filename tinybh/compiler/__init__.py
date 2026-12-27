@@ -49,7 +49,7 @@ def _version() -> bytes:
 
 def _key(p: KernelProgram) -> bytes:
   ops = [(o.id, o.kind, o.src, o.dst, o.arg, o.role, o.scope) for o in p.ops]
-  body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.l1_limit, ops)
+  body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.scratch, p.l1_limit, ops)
   return hashlib.sha256(_version() + pickle.dumps(body, protocol=5)).digest()
 
 class _CachedProgram(KernelProgram):
@@ -58,7 +58,7 @@ class _CachedProgram(KernelProgram):
   @classmethod
   def hit(cls, trace: KernelProgram, binary: Program):
     p = object.__new__(cls)
-    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates", "return_count", "l1_limit"):
+    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates", "scratch", "return_count", "l1_limit"):
       object.__setattr__(p, field, getattr(trace, field))
     object.__setattr__(p, "trace", trace)
     object.__setattr__(p, "_trace", trace)

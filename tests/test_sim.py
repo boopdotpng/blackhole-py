@@ -86,7 +86,7 @@ class TestSim(unittest.TestCase):
       return v.pack()
     x = bh.l1((1, 16, 16), bh.f32)
     a, b = (simulate(local.lower(x, trips=n, to="place")) for n in (1, 1000000))
-    self.assertEqual(b.workers[0].ops["MAP"], 1000000)
+    self.assertEqual(b.workers[0].ops["SFPU"], 1000000)
     self.assertEqual(b.workers[0].math, a.workers[0].math*1000000)
     self.assertEqual(b.transfers, ())
     self.assertEqual(b.scratch, 0)

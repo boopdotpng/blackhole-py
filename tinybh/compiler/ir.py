@@ -12,11 +12,12 @@ from tinybh.runtime.abi import L1_END, Program
 
 if TYPE_CHECKING:
   from .sfpu import LaneExpr
-  from .lower import Channel, InstPlan, Sync
+  from .lower import InstPlan, Sync
   from tinybh.runtime.grid import Grid
 
 BRISC, NCRISC, UNPACK, MATH, PACK = range(5)
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
+KINDS = ("COPY", "UNPACK", "FPU", "SFPU", "PACK", "RANGE", "IF", "ELSE", "END", "SYNC")
 ALU = {
   "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.floordiv, "rem": operator.mod,
   "slt": operator.lt, "eq": operator.eq, "ne": operator.ne, "sll": operator.lshift, "sra": operator.rshift,
@@ -189,9 +190,40 @@ class Gather:
 
 @dataclass(frozen=True)
 class Matrix:
-  """An FPU op: `mma` accumulates SrcB @ SrcA into Dst, `add` writes SrcB + SrcA."""
+  """An FPU op: `mma` accumulates SrcB @ SrcA into Dst, `add` writes SrcB + SrcA, `widen` moves SrcA to Dst as FP32."""
   kind: str
   fidelity: int | None
+
+@dataclass(frozen=True, eq=False)
+class Lanes:
+  """An SFPU op that computes each lane from the same lane of its operands: a named function or a lane expression.
+
+  Consecutive ones fuse into one pass. `pinned` keeps this one out of the pass that reads it.
+  """
+  fn: str | LaneExpr
+  pinned: bool = False
+
+  def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}"
+
+@dataclass(frozen=True)
+class Reduce:
+  """An SFPU op that sums or maximizes: `row_*` along each row, `col_*` down each column, `*_all` over the whole value."""
+  kind: str
+
+  def __repr__(self) -> str: return self.kind
+
+@dataclass(frozen=True)
+class Bcast:
+  """An SFPU op that repeats one row, one column or one element across each face."""
+  row: int | None
+  col: int | None
+
+  def __repr__(self) -> str: return f"bcast row={self.row} col={self.col}"
+
+@dataclass(frozen=True)
+class Stack:
+  """An SFPU op that lays its operands end to end as one value."""
+  def __repr__(self) -> str: return "stack"
 
 @dataclass(frozen=True, slots=True, eq=False)
 class MemRef:
@@ -280,14 +312,34 @@ class Region:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Op:
+  """One step of a kernel. There are ten kinds, and `arg` says which form of the kind this is:
+
+  COPY    BRISC, NCRISC  DRAM -> L1 ("read" or a Multicast), L1 -> DRAM ("write"), or L1 -> L1 between workers (Multicast, Send, Gather, "exchange")
+  UNPACK  TRISC0         L1 -> SrcA, SrcB or Dst ("unpack" or "transpose")
+  FPU     TRISC1         a Matrix: mma, add or widen
+  SFPU    TRISC1         Lanes, Reduce, Bcast or Stack
+  PACK    TRISC2         Dst -> L1, with `(relu, accumulate)`
+  RANGE                  opens a loop: `src` are the carried values on entry, `dst` the same values as the body sees them
+  IF                     opens a branch
+  ELSE                   ends the taken branch: `src` are the values it hands to the join
+  END                    closes a region: `src` are the values its last arm hands to the join, `dst` the values after it
+  SYNC                   added by placement: its Sync says which process waits for which
+
+  A region op carries its Region. After selection the `arg` of a TRISC op is its instruction plan.
+  """
   id: int
   kind: str
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
-  arg: str | Region | Matrix | LaneExpr | Multicast | Send | Gather | tuple | InstPlan | Sync | Channel | None = None
+  arg: str | Region | Matrix | Lanes | Reduce | Bcast | Stack | Multicast | Send | Gather | tuple | InstPlan | Sync | None = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
+
+  @property
+  def dma(self) -> bool:
+    """Whether this is a COPY between DRAM and L1. The other copies move an L1 block between workers."""
+    return self.kind == "COPY" and "DRAM" in (self.src[0].space, self.dst[0].space)
 
   def __repr__(self) -> str:
     lhs, args = ", ".join(map(str, self.dst)), ", ".join(map(str, self.src))
@@ -299,8 +351,7 @@ class Op:
           args = ", ".join(filter(None, (str(self.arg.bound), args)))
           lhs = ", ".join(filter(None, (str(self.arg.index), lhs)))
         case "IF": args = ", ".join(filter(None, (str(self.arg.bound), args)))
-        case "YIELD": pass
-        case _: args = f"#{self.arg.opener}"
+        case _: args = ", ".join(filter(None, (f"#{self.arg.opener}", args)))
     return f"{self.id:3} {'  ' * len(self.scope)}{lhs + ' = ' if lhs else ''}{self.kind}({args}){arg}"
 
 class ProgramIndex:
@@ -348,6 +399,7 @@ class KernelProgram:
   stage: str = "trace"
   params: tuple[tuple[str, int, int], ...] = ()
   updates: tuple[tuple[int, int], ...] = ()
+  scratch: tuple[MemRef, ...] = ()  # the whole L1 buffers the kernel declared with `bh.l1.empty`
   placement: dict | None = None
   streams: tuple | None = None
   binary: Program | None = None
@@ -407,18 +459,17 @@ class KernelProgram:
       lines.append("rings: how many tokens of a value may wait for their consumer")
       for o in self.ops:
         if o.role is None or not o.dst or (slot := self.placement.get(o.dst[0].id)) is None: continue
-        if (o.kind == "COPY" and o.dst[0].space == "L1") or slot.depth > 1:
+        if (o.dma and o.dst[0].space == "L1") or slot.depth > 1:
           lines.append(f"  {at(o)} {o.dst[0]} {o.dst[0].space} from {ROLES[o.role]}: depth {slot.depth}")
     if self.streams:
-      channels = {o.id: o.arg for s in self.streams for o in s if o.kind == "SIGNAL"}
       lines.append("handshakes: the receiver waits at this point for the sender")
       for o in self.ops:
-        if o.kind == "MOVE" and o.dst[0].space in "AB": lines.append(f"  {at(o)} TRISC0 -> TRISC1 Src{o.dst[0].space} token, by DValid")
+        if o.kind == "UNPACK" and o.dst[0].space in "AB": lines.append(f"  {at(o)} TRISC0 -> TRISC1 Src{o.dst[0].space} token, by DValid")
         if o.kind != "SYNC": continue
-        c = channels[o.id]
-        how = f"hardware semaphore {c.slot}" if c.kind == "sem" else "L1 counter"
-        ahead = f", {c.credits} trips ahead allowed" if c.credits else ""
-        lines.append(f"  {at(o)} {ROLES[o.arg.src]} -> {ROLES[o.arg.dst]} {o.arg.reason}, by {how}{ahead}")
+        s = o.arg
+        how = f"hardware semaphore {s.slot}" if s.via == "sem" else "L1 counter"
+        ahead = f", {s.credits} trips ahead allowed" if s.credits else ""
+        lines.append(f"  {at(o)} {ROLES[s.src]} -> {ROLES[s.dst]} {s.reason}, by {how}{ahead}")
     if self.notes:
       lines.append("loops: the fast path each process gave a loop")
       for o in self.ops:

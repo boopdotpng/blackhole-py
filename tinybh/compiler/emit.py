@@ -13,7 +13,7 @@ from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
-from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Multicast, val
+from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, val
 from .lower import COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 # **** Hazards: instruction checks and the scoreboard ****
@@ -373,13 +373,13 @@ class Emitter(Stream):
     if self.role == MATH and any(isinstance(o.arg, InstPlan) for o in stream):
       self.score.configure(cfg.THREAD.dst_offset(0))
     for o in stream:
-      if o.kind == "SIGNAL" and o.arg.kind == "sem":
+      if self.signals(o) and o.arg.via == "sem":
         for _ in range(o.arg.credits): self.score.tx(tt.SEMPOST(sems=1 << o.arg.slot))
     self.stream = stream
     self.ends = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "END"}
     self.elses = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "ELSE"}
     # Regions that rotate Dst halves leave the offset register moved, so they put it back on the way out.
-    self.staged = {o.scope[-1] for o in stream if o.kind == "MAP" and self.p.placement[o.dst[0].id].depth == 2}
+    self.staged = {o.scope[-1] for o in stream if o.kind == "SFPU" and self.p.placement[o.dst[0].id].depth == 2}
     self.forwarded = {o.src[0].id for o in stream if o.kind == "COPY" and o.arg == "write"}
     for idx, op in enumerate(stream):
       if op.kind == "RANGE" and isinstance(trips := self._mop_trips(op, stream[idx + 1:self.ends[op.id]]), int):
@@ -397,15 +397,15 @@ class Emitter(Stream):
         case "RANGE" | "IF":
           self.region(o, idx + 1, self.ends[o.id])
           idx = self.ends[o.id]
-        case "SIGNAL" | "WAIT": self.channel(o)
+        case "SYNC": self.channel(o)
+        case "COPY" if not o.dma: emit_collective(self, o)
         case "COPY":
           nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
-          if (o.dst[0].id not in self.forwarded and nxt is not None and nxt.kind == "SIGNAL" and nxt.scope == o.scope
-              and nxt.arg.kind == "counter" and not nxt.arg.credits):
+          if (o.dst[0].id not in self.forwarded and nxt is not None and self.signals(nxt) and nxt.scope == o.scope
+              and nxt.arg.via == "counter" and not nxt.arg.credits):
             emit_dma(self, o, post=nxt.arg)
             idx += 1
           else: emit_dma(self, o)
-        case "BCAST_L1" | "SEND" | "GATHER" | "EXCHANGE": emit_collective(self, o)
         case _ if isinstance(o.arg, InstPlan): self.emit_plan(o)
         case _: raise ValueError(f"unhandled {o.kind}")
       idx += 1
@@ -438,9 +438,9 @@ class Emitter(Stream):
       self.emit(RInst("li", i, imm=0))
     self.emit(RInst("label", label=start))
     entry_dirty, branch_dirty = self.dma_dirty, False
-    if is_loop and r.bound.vmax > 1 and any(b.kind == "COPY" for b in body):
-      last_dma = max(k for k, b in enumerate(body) if b.kind == "COPY")
-      if not any(b.kind == "SIGNAL" for b in body[last_dma + 1:]): self.dma_dirty = True
+    if is_loop and r.bound.vmax > 1 and any(b.dma for b in body):
+      last_dma = max(k for k, b in enumerate(body) if b.dma)
+      if not any(self.signals(b) for b in body[last_dma + 1:]): self.dma_dirty = True
     restore_dst = o.id in self.staged
     split = self.elses.get(o.id, hi)
     with self.scoped_scalars(): self.block(lo, split)
@@ -497,12 +497,16 @@ class Emitter(Stream):
   def _loop_needs_drain(self, body, forget) -> bool:
     if forget or self.score.prev is not None: return True
     if self.role == MATH:
-      return any((isinstance(b.arg, InstPlan) and b.arg.uses_sfpu) or (b.kind in ("SIGNAL", "WAIT") and b.arg.kind == "counter") for b in body)
+      return any((isinstance(b.arg, InstPlan) and b.arg.uses_sfpu) or (b.kind == "SYNC" and b.arg.via == "counter") for b in body)
     return True
 
+  def signals(self, o) -> bool:
+    """Whether `o` is a `SYNC` this process is the sender of."""
+    return o.kind == "SYNC" and o.arg.src == self.role
+
   def channel(self, o):
-    c, is_sig = o.arg, o.kind == "SIGNAL"
-    if c.kind == "sem":
+    c, is_sig = o.arg, self.signals(o)
+    if c.via == "sem":
       self.score.tx(*semaphore(o))
       return
     if is_sig:
@@ -548,7 +552,7 @@ class Emitter(Stream):
       self.notes[loop.id] = [f"one MOP runs all {n.arg} trips"]
       return True
     if (loop.scope or not ops or len(ops) != len(loop.dst) or n.op != "const" or not 1 < n.arg <= tt.MOP_MAX
-        or any(o.kind != "MAP" or len(o.src) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0]) for o, x in zip(ops, loop.dst))):
+        or any(o.kind != "SFPU" or len(o.src) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0]) for o, x in zip(ops, loop.dst))):
       return False
     op = ops[0]
     if (spec := self._repeat_spec(op, n.arg)) is None: return False
@@ -655,7 +659,7 @@ class Emitter(Stream):
     return True
 
   def _resident_moves(self, ops) -> bool:
-    ops = [o for o in ops if o.kind not in ("SIGNAL", "WAIT") or o.arg.kind != "sem"]
+    ops = [o for o in ops if o.kind != "SYNC" or o.arg.via != "sem"]
     if self.role == PACK and len(ops) == 1 and isinstance(ops[0].arg, PackPlan):
       o = ops[0]
       x, y, plan = o.src[0], o.dst[0], o.arg
@@ -987,9 +991,8 @@ def emit_collective(e, o):
   seq = e.op("addi", first, imm=1)
   e.st(ZERO, seq, flag + 8)
   src, dst = o.src[0], o.dst[0]
-  match o.kind:
-    case "BCAST_L1":
-      g = o.arg
+  match o.arg:
+    case Multicast() as g:
       leader, root_lbl, done_lbl = e.scalar(g.leader), e.label(), e.label()
       e.emit(RInst("bne", rs1=leader, rs2=ZERO, label=root_lbl))
       with e.scoped_scalars():
@@ -1005,8 +1008,7 @@ def emit_collective(e, o):
         if not same_slot: _copy_l1_words(e, e.address(dst), e.address(src), dst.nbytes)
         e.fw.bcast(e.address(dst), e.li(dst.nbytes), e.scalar(g.rect), e.li(flag), seq)
       e.emit(RInst("label", label=done_lbl))
-    case "SEND":
-      s = o.arg
+    case Send() as s:
       sp, rp = e.scalar(s.send_pred), e.scalar(s.recv_pred)
       with e.when(rp): e.fw.atomic(e.li(credit), e.scalar(s.from_peer | (1 << 24)))
       with e.when(sp):
@@ -1014,8 +1016,7 @@ def emit_collective(e, o):
         e.fw.send(e.scalar(s.peer), e.address(dst), e.address(src), e.li(src.nbytes), e.li(flag), seq)
       with e.when(rp): e.fw.wait(e.li(flag), seq)
       with e.when(sp): e.fw.drain()
-    case "GATHER":
-      g = o.arg
+    case Gather() as g:
       loops = {op.id: op.arg.bound.vmax for op in e.p.ops if op.kind == "RANGE"}
       pred, is_root = e.scalar(g.pred), e.scalar(g.is_root)
       if any(loops.get(k, 1) > 1 for k in o.scope):
@@ -1028,35 +1029,34 @@ def emit_collective(e, o):
         e.fw.drain()
         e.fw.atomic(e.li(flag), e.scalar(g.root | (1 << 24)))
       with e.when(is_root): e.fw.wait(e.li(flag), e.op("mul", seq, e.li(g.count)))
-    case "EXCHANGE":
+    case _:
       e.fw.exchange(e.address(src), e.address(dst), e.li(src.nbytes), e.li(e.p.cores), e.li(flag))
 
 # **** Program assembly ****
 
 def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
-  ctrl = max((o.arg.slot + 16 for s in p.streams for o in s if o.kind == "WAIT" and o.arg.kind == "counter"), default=COUNTERS)
+  ctrl = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=COUNTERS)
   credit_slots, traffic = {}, [0, 0]
   ex_size, ex_rounds = 0, 0
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
-    match o.kind:
-      case "BCAST_L1" | "SEND" | "GATHER" | "EXCHANGE":
-        credit_slots[o.id] = ctrl
-        ctrl += 32
-        if o.kind == "EXCHANGE":
-          sz = o.src[0].nbytes
-          if ex_size and ex_size != sz: raise ValueError("all noc.exchange ops in a kernel must have the same byte size")
-          ex_size = sz
-          ex_rounds += prod(trips.get(i, 1) for i in o.scope)
-      case "COPY":
-        size = o.src[0].nbytes * prod(trips.get(i, 1) for i in o.scope)
-        if isinstance(o.arg, Multicast):
-          credit_slots[o.id] = ctrl
-          ctrl += 16 * (1 + p.placement[o.dst[0].id].depth)
-          traffic[o.role] += (size // (1 + o.arg.peers.vmax)) * 348
-        else:
-          traffic[o.role] += size * (428 if o.arg == "write" else 348)
+    if o.kind != "COPY": continue
+    calls = prod(trips.get(i, 1) for i in o.scope)
+    size = o.src[0].nbytes * calls
+    if not o.dma:
+      credit_slots[o.id] = ctrl
+      ctrl += 32
+      if o.arg == "exchange":
+        if ex_size and ex_size != o.src[0].nbytes: raise ValueError("all exchanges in a kernel must have the same byte size")
+        ex_size = o.src[0].nbytes
+        ex_rounds += calls
+    elif isinstance(o.arg, Multicast):
+      credit_slots[o.id] = ctrl
+      ctrl += 16 * (1 + p.placement[o.dst[0].id].depth)
+      traffic[o.role] += (size // (1 + o.arg.peers.vmax)) * 348
+    else:
+      traffic[o.role] += size * (428 if o.arg == "write" else 348)
   if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("multicast credits exceed control region")
   emitters = [Emitter(p, i, credit_slots) for i in range(len(p.streams))]
   code, asm = zip(*(e.run(s) for e, s in zip(emitters, p.streams)))

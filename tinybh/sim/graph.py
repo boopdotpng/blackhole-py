@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import count
 from math import ceil, log2
 import numpy as np
 
-from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, _sem_bound
+from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, WidenPlan, _sem_bound
 from ..compiler.ir import (
   MATH,
   PACK,
@@ -40,6 +42,34 @@ KINDS = (
   "YIELD",
 )
 KIND_IDX = {k: i for i, k in enumerate(KINDS)}
+
+def model_ops(p) -> list:
+  """The ops as the model was trained to see them: each arm of a region hands its values to the join through a `YIELD` node of its own."""
+  ids, loops, elses, out = count(min(o.id for o in p.ops) - 1, -1), set(), set(), []
+  for o in p.ops:
+    if o.kind == "RANGE": loops.add(o.id)
+    if o.kind == "ELSE" or (o.kind == "END" and (o.src or o.arg.opener in elses)):
+      opener = o.arg.opener
+      arm = opener if o.kind == "ELSE" or opener in loops else ~opener
+      out.append(replace(o, id=next(ids), kind="YIELD", scope=o.scope + (arm,)))
+      if o.kind == "ELSE": elses.add(opener)
+      o = replace(o, src=())
+    out.append(o)
+  return out
+
+def node_kind(o) -> str:
+  """The model's name for an op. Its vocabulary is finer than the IR's op kinds, because the weights were trained on the finer one."""
+  match o.kind:
+    case "UNPACK": return "MOVE"
+    case "FPU" if isinstance(o.arg, WidenPlan): return "MOVE"
+    case "SFPU":
+      name = o.arg.kind
+      if name == "stack": return "STACK"
+      if name.startswith("broadcast"): return "BCAST"
+      return "REDUCE" if name[:4] in ("row_", "col_") or name.endswith("_all") else "MAP"
+    case "COPY" if not o.dma:
+      return {Multicast: "BCAST_L1", Send: "SEND", Gather: "GATHER"}.get(type(o.arg), "EXCHANGE")
+  return o.kind
 SPACES = ("DRAM", "L1", "Dst", "A", "B")
 SPACE_IDX = {s: i for i, s in enumerate(SPACES)}
 SYNC_REASONS = ("dataflow", "ring_credit", "Dst", "Dst release", "alias", "branch reuse")
@@ -449,7 +479,7 @@ def _src_features(o, placement: dict) -> list[float]:
 
 def _noc_features(o, p, active_mask: np.ndarray, param_env: dict[int, int]) -> tuple[list[float], float, float, float]:
   n_cores, rows = p.cores, p.grid.rows
-  kind = o.kind
+  kind = node_kind(o)
   if kind not in ("COPY", "BCAST_L1", "SEND", "GATHER", "EXCHANGE"):
     return [0.0] * 19, 0.0, 0.0, 0.0
 
@@ -638,7 +668,7 @@ def encode(p, *, params: dict[str, int] | None = None):
   if p.grid.banks != 8 or p.grid.workers != 138:
     raise ValueError("P150 only")
 
-  ops = [o for o in p.ops if o.kind != "INIT"]
+  ops = model_ops(p)
   if not ops:
     raise ValueError("empty graph")
 
@@ -727,13 +757,13 @@ def encode(p, *, params: dict[str, int] | None = None):
       prior_eng[node_roles[i]] += p_loc_tot
     prior_eng[5] += p_noc0_tot
     prior_eng[6] += p_noc1_tot
-    if o.kind == "EXCHANGE" and o.src:
+    if node_kind(o) == "EXCHANGE":
       ex_rounds += trips_max
       ex_bytes_core += o.src[0].nbytes * trips_max
       ex_bytes_total += o.src[0].nbytes * trips_mean * p.cores
     if not has_l1_scalar and (any(load_refs(x.offset) for x in (*o.src, *o.dst)) or (o.kind in ("RANGE", "IF") and load_refs(o.arg.bound))):
       has_l1_scalar = 1.0
-    if o.kind == "COPY":
+    if o.dma:
       is_read = o.src[0].space == "DRAM"
       remote = o.src[0] if is_read else o.dst[0]
       if isinstance(o.arg, Multicast):
@@ -748,8 +778,7 @@ def encode(p, *, params: dict[str, int] | None = None):
         total_dram_write += dram_bytes
 
     kind_oh = [0.0] * len(KINDS)
-    if o.kind in KIND_IDX:
-      kind_oh[KIND_IDX[o.kind]] = 1.0
+    kind_oh[KIND_IDX[node_kind(o)]] = 1.0
     role_oh = [0.0] * len(ROLES)
     if o.role is not None:
       role_oh[o.role] = 1.0

@@ -28,7 +28,7 @@ from . import TT_KERNEL_CACHE, cached_emit, specialization
 from . import sfpu as lr
 from .emit import launch_config
 from .ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Gather, KernelProgram, Matrix, MemRef, Multicast, Op, Region, Send, Val,
+  BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region, Send, Stack, Val,
   alu, has_param, node, opener_of, param, val,
 )
 
@@ -87,11 +87,10 @@ class Branch:
   """A closed `when` block, kept until the next op so that `otherwise` can still attach its else branch."""
   region: Region
   scope: tuple[int, ...]
-  cut: int                 # ops before the implicit else and END
+  cut: int                 # ops before the implicit ELSE and END
   end: int                 # ops after END
   ids: tuple[int, int]     # the id counter before and after the implicit END
   taken: list              # (accumulator, value before, value in the taken branch)
-  yielded: int | None      # position of the taken branch's YIELD
 
 class Trace:
   def __init__(self, grid, cores: int):
@@ -138,6 +137,15 @@ class Trace:
   def scalar(self, v: Val):
     if v.op == "index" and v.arg not in self.scope: raise ValueError(f"{v} escapes its loop")
     for s in v.src: self.scalar(s)
+
+  def pin(self, x: MemRef):
+    """Keep the lane op that made `x` out of the pass that reads it."""
+    self.use(x)
+    for i in range(len(self.ops) - 1, -1, -1):
+      o = self.ops[i]
+      if any(y.id == x.id for y in o.dst):
+        if isinstance(o.arg, Lanes): self.ops[i] = replace(o, arg=replace(o.arg, pinned=True))
+        return
 
   def emit(self, kind: str, src=(), dst=(), arg=None, role: int | None = None):
     src = tuple(map(_ref, src))
@@ -242,37 +250,36 @@ class Trace:
       for c in written: c.acc._value = resolve(c.acc._value)
     return written
 
-  def _merge(self, r: Region, accs, values):
-    """Close a region: END defines one fresh value per carried accumulator."""
+  def _close(self, kind: str, r: Region, yielded=(), accs=(), like=()):
+    """Leave the arm of `r` that ends here. The ELSE or END sits in the enclosing scope, and its sources are the values this arm
+    hands to the join. END defines the join: one fresh value per carried accumulator."""
+    for x in yielded: self.use(x)
     self.scope = self.scope[:-1]
-    out = tuple(self.like(x) for x in values)
-    self.emit("END", dst=out, arg=r)
+    out = tuple(self.like(x) for x in like)
+    self.ops.append(Op(len(self.ops), kind, tuple(yielded), out, r, None, _origin(), self.scope))
     for acc, y in zip(accs, out): acc._value = y
 
   def end_loop(self, r: Region):
     written = self._settle(r)
     if written:
-      self.emit("YIELD", [c.acc._value for c in written], arg=r)
       self.ops[r.opener] = replace(self.ops[r.opener], src=tuple(c.initial for c in written), dst=tuple(c.argument for c in written))
-    self._merge(r, [c.acc for c in written], [c.initial for c in written])
+    self._close("END", r, [c.acc._value for c in written], [c.acc for c in written], [c.initial for c in written])
 
   def end_when(self, r: Region):
     """Close a `when` as if it had no else: accumulators keep their old value when the predicate is false."""
     outer = self.scope[:-1]
     taken = [(c.acc, c.initial, c.acc._value) for c in self._settle(r)]
     carried = [t for t in taken if t[1] is not None]
-    if carried: self.emit("YIELD", [value for _, _, value in carried], arg=r)
+    befores = [before for _, before, _ in carried]
     cut, before_end = len(self.ops), self.next_id
     if carried:
-      self.scope = outer
-      self.emit("ELSE", arg=r)
+      self._close("ELSE", r, [value for _, _, value in carried])
       self.scope = outer + (~r.opener,)
-      self.emit("YIELD", [before for _, before, _ in carried], arg=r)
-    self._merge(r, [acc for acc, _, _ in carried], [before for _, before, _ in carried])
+    self._close("END", r, befores, [acc for acc, _, _ in carried], befores)
     # A variable that had no value before is set only on this branch. It stays unset unless `otherwise` sets it too.
     for acc, before, _ in taken:
       if before is None: acc._value = None
-    self.branch = Branch(r, outer, cut, len(self.ops), (before_end, self.next_id), taken, cut - 1 if carried else None)
+    self.branch = Branch(r, outer, cut, len(self.ops), (before_end, self.next_id), taken)
 
   def begin_otherwise(self) -> Branch:
     b = self.branch
@@ -282,12 +289,8 @@ class Trace:
     del self.ops[b.cut:]
     self.next_id = b.ids[0]
     for acc, before, _ in b.taken: acc._value = before
-    if b.yielded is None:
-      self.scope = b.scope + (r.opener,)
-      self.emit("YIELD", arg=r)
-      b.yielded = len(self.ops) - 1
-    self.scope = b.scope
-    self.emit("ELSE", arg=r)
+    self.scope = b.scope + (r.opener,)
+    self._close("ELSE", r)  # `end_otherwise` knows what the taken branch hands on, and fills in the sources
     self.scope = b.scope + (~r.opener,)
     self.acc_frames.append({})
     self.bounds_stack.append(_constraints(~r.bound))
@@ -304,9 +307,8 @@ class Trace:
       yes.append(then[key][2] if key in then else before)
       no.append(other[key][2] if key in other else before)
     if any(x is None for x in (*yes, *no)): raise ValueError("a bh.var() variable must be set in both the bh.when block and its bh.otherwise")
-    self.ops[b.yielded] = replace(self.ops[b.yielded], src=tuple(yes))
-    self.emit("YIELD", no, arg=r)
-    self._merge(r, accs, yes)
+    self.ops[b.cut] = replace(self.ops[b.cut], src=tuple(yes))
+    self._close("END", r, no, accs, yes)
 
 # **** Stores: a value is a token in one of five stores ****
 
@@ -420,7 +422,7 @@ class L1(Blocks):
     t, x = _current.get(), self.ref
     _contiguous(x, "broadcast")
     route = _group(to, root, noc).route(t)
-    return L1(t.emit("BCAST_L1", (x,), (t.like(x, "L1"),), route, route.noc))
+    return L1(t.emit("COPY", (x,), (t.like(x, "L1"),), route, route.noc))
 
   def send(self, *, to, source=None, when=None, recv_when=None) -> L1:
     """NCRISC: point-to-point L1 -> L1 to the worker at `to=(x, y)`. `source` is who each receiver hears from, needed when routing is dynamic."""
@@ -445,7 +447,7 @@ class L1(Blocks):
       if sent_map != recv_map: raise ValueError("send `to` and `source` do not match across active workers (pass source=...)")
     elif source is None:
       raise ValueError("pass source=(fx, fy) when send routing is dynamic")
-    return L1(t.emit("SEND", (x,), (t.like(x, "L1"),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC))
+    return L1(t.emit("COPY", (x,), (t.like(x, "L1"),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC))
 
   def gather(self, *, root, at, count: int, when=None, root_when=None) -> L1:
     """NCRISC: many workers send their block into slot `at` of a `count`-slot buffer on `root=(x, y)`."""
@@ -484,13 +486,13 @@ class L1(Blocks):
       if at_v.vmin < 0 or at_v.vmax >= count: raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
       is_root = base_root if rw is None else (base_root & rw)
     out = t.new("L1", (count, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block)
-    return L1(t.emit("GATHER", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC))
+    return L1(t.emit("COPY", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC))
 
   def exchange(self) -> L1:
     """NCRISC: swap an L1 block with the same worker on the peer card over Ethernet."""
     t, x = _current.get(), self.ref
     _contiguous(x, "exchange")
-    return L1(t.emit("EXCHANGE", (x,), (t.like(x, "L1"),), "exchange", NCRISC))
+    return L1(t.emit("COPY", (x,), (t.like(x, "L1"),), "exchange", NCRISC))
 
 class SrcA(Value):
   """The right operand register. It holds one token, which the FPU consumes."""
@@ -499,7 +501,7 @@ class SrcA(Value):
   def widen(self) -> Dst:
     """TRISC1: SrcA -> Dst as FP32."""
     t, x = _current.get(), self.ref
-    v = Dst(t.emit("MOVE", (x,), (t.like(x, "Dst", dtype=dtypes.f32),), "widen", MATH))
+    v = Dst(t.emit("FPU", (x,), (t.like(x, "Dst", dtype=dtypes.f32),), Matrix("widen", None), MATH))
     return v * (2.0 ** (127 - 15)) if x.dtype in (dtypes.f16, dtypes.fp8e4m3) else v
 
 class SrcB(Value):
@@ -537,8 +539,7 @@ class Dst(Blocks):
 
   def eval(self) -> Dst:  # noqa: A003
     """Finish this value in an SFPU pass of its own, where it would otherwise fuse into the expression that uses it."""
-    t = _current.get()
-    t.emit("EVAL", (self.ref,))
+    _current.get().pin(self.ref)
     return Dst(self.ref)
 
   def sum(self, *, over=None) -> Dst:
@@ -562,7 +563,7 @@ class Dst(Blocks):
     if col and (row is not None or x.rows != 1 or x.faces != 1): raise TypeError("a column other than 0 requires a single unpadded row")
     t = _current.get()
     block = x.block if row is None else (max(16, x.shape[-2]), x.shape[-1])
-    return Dst(t.emit("BCAST", (x,), (t.new("Dst", x.tiles, x.dtype, x.rows if row is None else 16, block=block),), (row, col), MATH))
+    return Dst(t.emit("SFPU", (x,), (t.new("Dst", x.tiles, x.dtype, x.rows if row is None else 16, block=block),), Bcast(row, col), MATH))
 
   def pack(self, dtype: DType | None = None, *, to: L1 | None = None, add=None, round: bool | None = None,  # noqa: A002
            relu: bool = False, layout=TILED, depth: int = 1) -> L1:
@@ -683,7 +684,7 @@ def _unpack(space: str, x: MemRef, T: bool = False):
   if T and (space != "A" or x.rows != 16): raise ValueError("transpose requires full SrcA faces")
   if space in ("A", "B") and x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES):
     raise ValueError(f"too many faces for Src{space}")
-  return _wrap(t.emit("MOVE", (x,), (t.like(x, space),), "transpose" if T else "unpack", UNPACK))
+  return _wrap(t.emit("UNPACK", (x,), (t.like(x, space),), "transpose" if T else "unpack", UNPACK))
 
 def _mvmul(acc: MemRef, b: MemRef, a: MemRef, fidelity: int | None) -> MemRef:
   if (acc.space, b.space, a.space) != ("Dst", "B", "A"): raise TypeError("mvmul expects a Dst accumulator, then SrcB, then SrcA")
@@ -713,13 +714,13 @@ def _map(fn, *xs) -> Dst:
   expr = fn(*args)
   if not isinstance(expr, lr.LaneExpr) or expr.dtype not in (dtypes.f32, dtypes.i32, dtypes.bool):
     raise TypeError("expected an FP32, int32 or predicate lane expression")
-  return Dst(t.emit("MAP", inputs, (t.like(like, dtype=expr.dtype),), expr, MATH))
+  return Dst(t.emit("SFPU", inputs, (t.like(like, dtype=expr.dtype),), Lanes(expr), MATH))
 
 def _lane(kind: str, x) -> Dst:
   x = _ref(x)
   if x.space != "Dst" or x.dtype is not dtypes.f32: raise TypeError("expected FP32 Dst")
   t = _current.get()
-  return Dst(t.emit("MAP", (x,), (t.like(x),), kind, MATH))
+  return Dst(t.emit("SFPU", (x,), (t.like(x),), Lanes(kind), MATH))
 
 def _reduce(x: MemRef, kind: str, over) -> Dst:
   if x.dtype is not dtypes.f32: raise TypeError("reduction requires FP32 Dst")
@@ -732,7 +733,7 @@ def _reduce(x: MemRef, kind: str, over) -> Dst:
     if x.rows == 1: return Dst(x)
     out, name = t.new("Dst", x.tiles, x.dtype, 1, block=(1, x.shape[-1])), "col_" + kind
   else: raise ValueError("expected over=bh.cols, over=bh.rows or no axis on supported faces")
-  return Dst(t.emit("REDUCE", (x,), (out,), name, MATH))
+  return Dst(t.emit("SFPU", (x,), (out,), Reduce(name), MATH))
 
 # **** Control flow ****
 
@@ -905,7 +906,7 @@ class L1Space:
   def empty(shape, dtype: DType | None = None) -> L1:
     """Uninitialized worker scratch. `shape` may be another value to copy its layout. Returning the whole buffer makes it persistent."""
     t, s = _current.get(), _allocation(shape, dtype)
-    x = t.emit("INIT", dst=(t.new("L1", s.tiles, s.dtype, s.face[0], valid=s.valid, block=s.block),))
+    x = t.new("L1", s.tiles, s.dtype, s.face[0], valid=s.valid, block=s.block)
     t.scratch_l1[x.id] = x
     return L1(x)
 
@@ -930,7 +931,7 @@ def zeros(shape, dtype: DType = dtypes.f32) -> Acc:
   """A zeroed accumulator. Feeding `mvmul` it costs one ZEROACC."""
   t = _current.get()
   shp, r, block = split_shape(shape)
-  x = t.emit("MAP", dst=(t.new("Dst", shp, dtype, r, block=block),), arg="zero", role=MATH)
+  x = t.emit("SFPU", dst=(t.new("Dst", shp, dtype, r, block=block),), arg=Lanes("zero"), role=MATH)
   return Acc(x, x.signature, t)
 
 def full(shape, value: float, dtype: DType = dtypes.f32) -> Acc:
@@ -959,7 +960,7 @@ def stack(*values) -> Dst:
   if not xs or xs[0].space != "Dst" or xs[0].valid or any(x.signature != xs[0].signature for x in xs):
     raise ValueError("stack needs matching unpadded Dst values")
   x = xs[0]
-  return Dst(t.emit("STACK", xs, (t.new("Dst", (len(xs), *x.tiles), x.dtype, x.rows, block=x.block),), role=MATH))
+  return Dst(t.emit("SFPU", xs, (t.new("Dst", (len(xs), *x.tiles), x.dtype, x.rows, block=x.block),), Stack(), MATH))
 
 def elwadd(b: SrcB, a: SrcA) -> Dst:
   """TRISC1 FPU: the elementwise sum SrcB + SrcA as a fresh Dst value."""
@@ -1066,7 +1067,7 @@ class Kernel:
       raise ValueError(f"unwritten {space} output")
     used = {x.id for o in t.ops for x in o.src}
     terminal = {x.id: x for o in t.ops if not o.scope for x in o.dst if x.space == "L1" and x.id not in used}
-    # INIT defines storage, only a pack defines its contents. A slice never becomes the whole result.
+    # `bh.l1.empty` declares storage, only a pack defines its contents. A slice never becomes the whole result.
     for k, scratch in t.scratch_l1.items():
       terminal.pop(k, None)
       if k in returned and k not in t.written_l1: raise ValueError("unwritten L1 output")
@@ -1098,8 +1099,8 @@ class Kernel:
     finally: _current.reset(token)
     if t.scope: raise ValueError("unclosed loop")
     outputs, updates = self._validate_outputs(t, raw_result)
-    program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), outputs, tuple(t.ops), params=tuple(t.params),
-                            updates=updates, l1_limit=limit, return_count=0 if raw_result is None else len(_tuple(raw_result)))
+    program = KernelProgram(self.fn.__name__, grid, cores, tuple(t.inputs), outputs, tuple(t.ops), params=tuple(t.params), updates=updates,
+                            scratch=tuple(t.scratch_l1.values()), l1_limit=limit, return_count=0 if raw_result is None else len(_tuple(raw_result)))
     if TT_KERNEL_CACHE and to == "emit" and not VIZ: lowered = cached_emit(program)
     else: lowered = program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
     if cache_key is not None: self._cache[cache_key] = lowered

@@ -1405,7 +1405,7 @@ class TestRooflineCodegen(unittest.TestCase):
     for fn in (fast(bh.recip), fast(bh.exp), fast(bh.exp2), fast(bh.silu), fast(bh.sigmoid), fast(bh.gelu), fast(bh.tanh)):
       with self.subTest(fn=fn.__name__):
         p = saved.lower(bh.l1((8, 16, 16), bh.f32), fn=fn)
-        op, = (o for o in p.ops if o.kind == "MAP")
+        op, = (o for o in p.ops if o.kind == "SFPU")
         self.assertNotEqual(p.placement[op.src[0].id].at, p.placement[op.dst[0].id].at)
         self.assertFalse(any(w.op == O.SFPLOADMACRO for w in tx(p.assembly[MATH])))
         self.assertEqual(tt.decode(mop_config(p.assembly[MATH])[5]).op, O.SFPSTORE)
@@ -1454,7 +1454,7 @@ class TestRooflineCodegen(unittest.TestCase):
       products = [o for o in p.ops if o.kind == "FPU"]
       self.assertEqual([o.arg.release for o in products], [2 if share_a else 1, 3])
       self.assertEqual({p.placement[o.dst[0].id].at for o in products}, {0, 128})
-      self.assertFalse(any(o.kind == "MAP" and o.arg.kind == "copy" for o in p.ops))
+      self.assertFalse(any(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops))
 
   def test_resident_transfers(self):
     for n in (1, 2, 3, 4, 8, 16):
@@ -1477,7 +1477,7 @@ class TestRooflineCodegen(unittest.TestCase):
     p = store.lower(bh.l1((8, 16, 16), bh.f32), trips=8192, start=2)
     self.assertEqual(tx(inner_loop(p.assembly[PACK]))[0], tt.SETADCZW(counters=tt.Adc.PACK, mask=5, ch0_z=2))
     p = store.lower(bh.l1((8, 16, 16), bh.f32), trips=8192, dtype=bh.bf16)
-    self.assertFalse(any(o.kind == "MAP" and o.scope for o in p.ops))
+    self.assertFalse(any(o.kind == "SFPU" and o.scope for o in p.ops))
     self.assertTrue(all(w.op == O.PACR for w in tx(inner_loop(p.assembly[PACK]))))
 
     # A conversion of a carried value must still execute on every trip.
@@ -1490,7 +1490,7 @@ class TestRooflineCodegen(unittest.TestCase):
       return v.pack()
 
     p = changing.lower(bh.l1((8, 16, 16), bh.f32), trips=17)
-    self.assertTrue(any(o.kind == "MAP" and o.arg.kind == "round_bf16" and o.scope for o in p.ops))
+    self.assertTrue(any(o.kind == "SFPU" and o.arg.kind == "round_bf16" and o.scope for o in p.ops))
 
   def test_long_and_competing_replay(self):
     tile = bh.l1((16, 16, 16), bh.f32)
@@ -1521,7 +1521,7 @@ class TestRooflineCodegen(unittest.TestCase):
       self.assertTrue(any(w.op == O.UNPACR for w in tx(inner_loop(p.assembly[UNPACK]))))
       self.assertTrue(any(w.op in (O.PACR, O.MOP) for w in tx(inner_loop(p.assembly[PACK]))))
     p = changing_store.lower(bh.l1((4, 16, 16), bh.f32), trips=4097, stages=2, dtype=bh.bf16)
-    self.assertTrue(any(o.kind == "MAP" and o.scope and o.arg.kind == "round_bf16" for o in p.ops))
+    self.assertTrue(any(o.kind == "SFPU" and o.scope and o.arg.kind == "round_bf16" for o in p.ops))
 
   def test_local_composition(self):
     p = residual_mma.lower(bh.l1((2, 2, 16, 16), bh.f16), bh.l1((4, 16, 16), bh.f16), bh.l1((2, 4, 16, 16), bh.f32), trips=513)
@@ -1546,7 +1546,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual([o.arg.credits for o in p.ops if o.kind == "SYNC" and o.arg.src == PACK], [1])
 
     p = overlapped.lower(bh.l1((2, 4, 16, 16), bh.f16), tile, trips=513, k=16, negate=True)
-    epilogue = next(o for o in p.ops if o.kind == "MAP" and o.arg.uses_sfpu)
+    epilogue = next(o for o in p.ops if o.kind == "SFPU" and o.arg.uses_sfpu)
     self.assertEqual(p.placement[epilogue.dst[0].id].depth, 2)
     body = inner_loop(p.assembly[MATH])
     self.assertFalse(any(i.op == "sw" for i in body))
