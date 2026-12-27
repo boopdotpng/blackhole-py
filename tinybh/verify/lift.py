@@ -17,7 +17,7 @@ from tinygrad.uop.symbolic import symbolic
 from tinybh.autogen import cfg
 from tinybh.compiler import sfpu as lr
 from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, fmt
-from tinybh.compiler.ir import Gather, KernelProgram, MemRef, Multicast, Op, ProgramIndex, Send, Val, has_param
+from tinybh.compiler.ir import Gather, KernelProgram, MemRef, Multicast, Op, ProgramIndex, Send, Val, has_param, load_refs
 from tinybh.precision import _intermediate_pack_ids
 from tinybh.dtype import AddrSpace, DType, dtypes as bh_dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, Buffer
@@ -275,7 +275,7 @@ def _lift_val(v: Val, venv: dict, load_fn=None) -> UOp:
     return hit
   if v.op == "load_l1":
     if load_fn is None:
-      raise ValueError(f"cannot lift L1 scalar load {v!r} outside IR evaluator")
+      raise NotImplementedError(f"cannot lift L1 scalar load {v!r} outside IR evaluator")
     idx_u = _lift_val(v.src[0], venv, load_fn)
     return load_fn(v.arg, idx_u)
   if not v.src:
@@ -546,7 +546,7 @@ def _is_affine_val(v: Val) -> bool:
 
 
 def _is_core_only_val(v: Val) -> bool:
-  return v.op in ("const", "special") or (bool(v.src) and all(_is_core_only_val(s) for s in v.src))
+  return v.op in ("const", "special") or (v.op != "load_l1" and bool(v.src) and all(_is_core_only_val(s) for s in v.src))
 
 
 def _eval_core_only(v: Val, cid: int, rows: int) -> int:
@@ -555,6 +555,9 @@ def _eval_core_only(v: Val, cid: int, rows: int) -> int:
 
 def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid, *, is_update: bool = False) -> tuple[dict, UOp, UOp] | None:
   off, lf_size = rec.offset, rec.faces
+  # A scatter can hit the same face repeatedly. Its inverse depends on the loaded data.
+  if load_refs(off):
+    raise NotImplementedError(f"cannot invert load_l1-dependent write offset for {full_out}")
   base_f = _uop_simplify(out_face // _ic(lf_size)) if lf_size > 1 else out_face
   local_f = _uop_simplify(out_face % _ic(lf_size)) if lf_size > 1 else _ic(0)
   target_off = _uop_simplify(base_f * _ic(lf_size)) if lf_size > 1 else out_face

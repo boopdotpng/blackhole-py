@@ -165,20 +165,20 @@ class _Printer:
       case _: raise ValueError(f"unsupported trace op {o.kind}")
     return lhs + rhs
 
-  def body(self, ops):
+  def body(self, ops, origins):
     for o in ops:
       indent = "  " * len(o.scope)
       s = self.op(o)
       if o.role != _role(o.kind, o.arg): s += " role=" + (ROLES[o.role] if o.role is not None else "None")
-      if o.origin:
+      if origins and o.origin:
         path, _, line = o.origin.rpartition(":")
         if line.isdecimal() and path: s += f" @{self.files.setdefault(path, len(self.files))}:{line}"
         else: s += " @" + json.dumps(o.origin)
       yield indent + ("  " if o.kind in ("ELSE", "END") else "") + s
       if o.kind == "ELSE": yield indent + "else"
 
-def print_uir(p: KernelProgram) -> str:
-  """Print a trace, including its specialization, source locations and control flow."""
+def print_uir(p: KernelProgram, *, origins: bool = True) -> str:
+  """Print a trace. Set origins=False to omit source paths and locations for hashing."""
   if p.stage != "trace": raise ValueError(f"UIR requires stage='trace', got {p.stage!r}")
   fmt, g = _Printer(p), p.grid
   grid = g.sku if SKUS.get(g.sku) == g else "grid" + _tuple((g.cols, g.rows, g.banks, g.reserved, hex(g.eth_mask), json.dumps(g.sku)))
@@ -188,7 +188,7 @@ def print_uir(p: KernelProgram) -> str:
   for key, xs, prefix in (("inputs", p.inputs, "in"), ("scratch", p.scratch, "buf"), ("outputs", p.outputs, "out")):
     lines.append(key + " " + _tuple(fmt.define(x, prefix=prefix) for x in xs))
   lines.append("updates " + _tuple(_tuple(pair) for pair in p.updates))
-  body = list(fmt.body(p.ops))
+  body = list(fmt.body(p.ops, origins))
   return "\n".join([*lines, *("source " + json.dumps(f) for f in fmt.files), "", *body, ""])
 
 # One statement per line. Keep the match positions so diagnostics point into the original text.

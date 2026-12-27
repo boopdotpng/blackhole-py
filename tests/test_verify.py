@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 import tinybh as bh
+from examples import train_llama3 as llama
 from examples.gdn import gdn_step_sfpu
 from examples.matmul_peak import KT, RM, RN, convert, matmul_peak
 from examples.models import gdn as gdn_model
@@ -58,6 +59,29 @@ class TestExamplesVerify(unittest.TestCase):
         o = o * scale + p @ v[k]
       return o / l
     self.assertEqual(check(attention, ref, n=4, tf32=True, probe=True).verdict, PROBED_OK)
+
+  def test_llama3_attn_fwd(self):
+    def ref(q, k, v):
+      bs, st, hq, hdt, _, _ = q.shape
+      seq, hd, group = st * 16, hdt * 16, hq // k.shape[2]
+      def heads(x): return x.permute(0, 2, 1, 4, 3, 5).reshape(bs, x.shape[2], seq, hd)
+      k, v = (heads(x).repeat_interleave(group, dim=1) for x in (k, v))
+      scores = (heads(q) @ k.transpose(-1, -2)) * hd**-0.5
+      pos = Tensor.arange(seq)
+      scores = (pos[:, None] >= pos).where(scores, -float("inf"))
+      out = (scores.softmax(-1) @ v).reshape(bs, hq, st, 16, hdt, 16).permute(0, 2, 1, 4, 3, 5)
+      lse = scores.logsumexp(-1).reshape(bs, hq, st, 16, 1).transpose(1, 2).expand(bs, st, hq, 16, 16)
+      return out, lse
+    c = llama.LLAMA3_TINY
+    res = check(llama.make_attn_fwd(c.num_attention_heads, phases=3), ref, bs=1, st=2, hq=c.num_attention_heads,
+                hkv=c.num_key_value_heads, hdt=c.hdt, fidelity=3, narrow=True, probe=True)
+    self.assertEqual(res.verdict, PROBED_OK)
+
+  def test_llama3_embed_bwd_sparse(self):
+    c = llama.LLAMA3_TINY
+    tr = trace(llama.make_embed_bwd_sparse(c.db), mt=8, db=c.db, vt=c.vt)
+    self.assertEqual(tr.math.shapes, ((c.db, c.vt, 4, 16, 1, 16),))
+    self.assertIn("cannot invert load_l1-dependent write offset", tr.opaque[0])
 
   def test_convert_uneven_shard(self):
     for n in (11, 293):

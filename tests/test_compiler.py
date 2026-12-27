@@ -646,6 +646,66 @@ class TestCompiler(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):
+  def test_face_coordinates(self):
+    @bh.kernel(cores=1)
+    def coords(faces, rows):
+      z = bh.zeros((faces, rows, 16), bh.i32)
+      return (z + bh.lane_row()).pack(), (z + bh.lane_col()).pack()
+
+    # The column-only pass repeats both parities across four-row groups and faces.
+    self.assertIn("tt.REPLAY", disassemble(coords.compile(2, 16).image)[4]["src"])
+    for faces in (1, 2):
+      for rows in (1, 2, 4, 8, 16):
+        with self.subTest(faces=faces, rows=rows):
+          row, col = coords(faces, rows)
+          shape = (faces, rows, 16)
+          np.testing.assert_array_equal(row.numpy(worker=0, raw=True), np.broadcast_to(np.arange(rows)[:, None], shape))
+          np.testing.assert_array_equal(col.numpy(worker=0, raw=True), np.broadcast_to(np.arange(16), shape))
+
+  def test_splat(self):
+    @bh.kernel(cores=1)
+    def constant():
+      return bh.splat(-123456, (2, 16, 16)).pack()
+
+    @bh.kernel(cores=1)
+    def narrow(v: bh.i32[0:65536]):
+      return bh.splat(v).pack()
+
+    @bh.kernel(cores=1)
+    def signed(v: bh.i32):
+      return bh.splat(v).pack()
+
+    @bh.kernel(cores=1)
+    def looped(v: bh.i32[0:65536]):
+      out = bh.dram.empty((4, 1, 16), bh.i32)
+      for i in bh.loop(4): out[i] = bh.splat(i + v).pack()
+      return out
+
+    np.testing.assert_array_equal(constant().numpy(worker=0, raw=True), -123456)
+    for v in (0, 32768, 65535):
+      with self.subTest(narrow=v): np.testing.assert_array_equal(narrow(v).numpy(worker=0, raw=True), v)
+    for v in (-2**31, -0x1234567, -1, 0, 65536, 2**31 - 1):
+      with self.subTest(signed=v): np.testing.assert_array_equal(signed(v).numpy(worker=0, raw=True), v)
+    np.testing.assert_array_equal(looped(65534).numpy(raw=True), np.broadcast_to(np.arange(65534, 65538)[:, None, None], (4, 1, 16)))
+
+  def test_lane_masks(self):
+    @bh.kernel(cores=1)
+    def triangle(x: bh.dram((2, 16, 16))):
+      return bh.where(bh.lane_row() >= bh.lane_col(), x.read().unpack_dst(), -1e30).pack()
+
+    @bh.kernel(cores=1)
+    def mask(x: bh.dram((1, 16)), rem: bh.i32[0:17]):
+      return bh.where(bh.lane_col() < bh.splat(rem), x.read().unpack_dst(), 0.).pack()
+
+    data = np.arange(1, 513, dtype=np.float32).reshape(2, 16, 16)
+    got = triangle(bh.Buffer.from_numpy(data, layout=bh.TILED)).numpy(worker=0, raw=True)
+    np.testing.assert_array_equal(got, np.where(np.tri(16, dtype=bool), data, -1e30))
+    row = data[0, :1]
+    x = bh.Buffer.from_numpy(row, layout=bh.TILED)
+    for rem in (0, 1, 7, 15, 16):
+      with self.subTest(rem=rem):
+        np.testing.assert_array_equal(mask(x, rem).numpy(worker=0, raw=True), np.where(np.arange(16) < rem, row, 0.))
+
   def test_multicast(self):
     @bh.kernel(cores=20)
     def read(x):
@@ -777,7 +837,7 @@ class TestSilicon(unittest.TestCase):
 
     x = np.linspace(0.125, 3, 256, dtype=np.float32).reshape(1, 16, 16)
     buf = bh.Buffer.from_numpy(x, shape=bh.Buffer((1, 16, 16), bh.f32))
-    sig = lambda x: 1 / (1 + np.exp(-x))
+    def sig(x): return 1 / (1 + np.exp(-x))
     for name, ref in {
       "exp": np.exp,
       "exp2": np.exp2,
@@ -874,7 +934,7 @@ class TestSilicon(unittest.TestCase):
     wb = rng.standard_normal((128, 160)).astype(np.float32)
     ba, bb = bh.Buffer.from_numpy(xa, bh.bf16, tilize=True), bh.Buffer.from_numpy(wb, bh.bf16, tilize=True)
     y3 = k_gather_ksplit(ba.view(1, 8, 16, 16), bb.view(8, 10, 16, 16)).view(16, 160).numpy()
-    bf16_f32 = lambda u: (u.astype(np.uint32) << 16).view(np.float32)
+    def bf16_f32(u): return (u.astype(np.uint32) << 16).view(np.float32)
     e3 = bf16_f32(ba.numpy()) @ bf16_f32(bb.numpy())
     self.assertLess(float(np.linalg.norm(y3 - e3) / np.linalg.norm(e3)), 1e-3)
 
@@ -918,9 +978,10 @@ class TestSilicon(unittest.TestCase):
       return out
 
     tab = np.arange(8 * 16, dtype=np.float32).reshape(8, 1, 16)
+    table = bh.Buffer.from_numpy(tab, bh.f32, shape=bh.Buffer((8, 1, 16), bh.f32))
     for idx_f in (0.0, 3.7, 7.0, -2.0, 99.0):
       xf = np.full((1, 16), idx_f, dtype=np.float32)
-      got2 = k_lookup(bh.Buffer.from_numpy(xf, bh.f32, shape=bh.Buffer((1, 1, 16), bh.f32)), bh.Buffer.from_numpy(tab, bh.f32, shape=bh.Buffer((8, 1, 16), bh.f32))).numpy(raw=True)
+      got2 = k_lookup(bh.Buffer.from_numpy(xf, bh.f32, shape=bh.Buffer((1, 1, 16), bh.f32)), table).numpy(raw=True)
       np.testing.assert_array_equal(got2.reshape(1, 16), tab[min(max(int(idx_f), 0), 7)])
 
   def test_pacr_odd_bf16_row_no_l1_spill(self):

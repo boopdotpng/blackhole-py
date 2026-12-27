@@ -14,6 +14,8 @@ assert print_uir(restored) == text
 assert restored.lower().binary == trace.lower().binary
 ```
 
+For a path-independent cache key, hash `print_uir(trace, origins=False).encode()`. This omits the `source` lines and all `@` location suffixes. Parsing the result and lowering it still produces the same binary. Keep the default `origins=True` when you want diagnostics to point back to Python source.
+
 Here is a complete trace that adds the first `$n` faces of an L1 input. Paste the text into `parse_uir` and call `.lower()` on the result.
 
 ```text

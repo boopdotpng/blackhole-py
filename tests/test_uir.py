@@ -55,6 +55,18 @@ class TestUIR(unittest.TestCase):
                       slab=8, slab_last=8, grid=bh.P150)
     for s in ("mcast(", "row_pitch=", "add=0 < i", "pitch=", "to=%buf", " carry (", "next ("): self.assertIn(s, text)
 
+  def test_without_origins(self):
+    p = kernels.activate.lower(n=7, to="trace")
+    moved = replace(p, ops=tuple(replace(o, origin="/other/kernel.py:42" if o.id else "generated") for o in p.ops))
+    self.assertNotEqual(print_uir(p), print_uir(moved))
+    text = print_uir(p, origins=False)
+    self.assertEqual(text, print_uir(moved, origins=False))
+    self.assertNotIn("source ", text)
+    self.assertNotIn("@", text)
+    restored = parse_uir(text)
+    self.assertEqual(print_uir(restored), text)
+    self.assertEqual(restored.lower().binary, p.lower().binary)
+
   def test_llama3_tiny(self):
     c = llama.LLAMA3_TINY
     gemm = llama.make_gemm_4x4(2, out_dtype=bh.bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False)
