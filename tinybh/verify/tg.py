@@ -287,6 +287,10 @@ def _check_specs(want:SpecGraph, got:SpecGraph, call_cache:set[tuple[bytes, byte
     if _match_uop(wi, gi, want.calls, got.calls, alloc_i, rev_i, {}, (), call_cache, memo_i):
       alloc_map, rev_alloc_map = alloc_i, rev_i
       continue
+    if not any(n.op in (Ops.CALL, Ops.ALLOC) for n in (*wi.toposort(), *gi.toposort())):
+      from tinybh.verify.egraph import prove_equal
+      if prove_equal(wi, gi):
+        continue
     raise ValueError(f"UNKNOWN at output {i} {want.shapes[i]}: indexed expressions do not match")
 
 @dataclass(frozen=True)

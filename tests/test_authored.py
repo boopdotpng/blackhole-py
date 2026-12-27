@@ -17,7 +17,7 @@ from infserver.models.inkling import kernels as inkling
 from infserver.models.qwen3_8_27b import kernels as qwen
 from tinybh.verify import Tensor
 from tests.test_roofline import inner_loop, two_products, tx
-from tests.test_verify import _gdn_probe_data, _ref_gdn, _ref_matmul_peak
+from tests.test_verify import _GDN_ASSUME, _ref_gdn, _ref_matmul_peak
 from tinybh.autogen import tensix as tt
 from tinybh.compiler import authored as authored_ir
 from tinybh.compiler.authored import lower_authored
@@ -405,7 +405,7 @@ class TestAuthored(unittest.TestCase):
     def ref(x):
       upper = (Tensor.arange(16)[:, None] < Tensor.arange(16)[None, :]).where(x * 2.0, 1.0)
       return Tensor.stack(upper, upper * 0.0 + 1.0)
-    self.assertEqual(bh.check(kernel, ref, probe=True).verdict, bh.PROBED_OK)
+    self.assertEqual(bh.check(kernel, ref).verdict, bh.EQUAL)
     # One spelling each. Movement, allocation and regions stay on g, math is methods.
     for name in ("where", "mma", "elwadd", "elwsub", "elwmul", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
       self.assertFalse(hasattr(g, name), name)
@@ -459,7 +459,7 @@ class TestAuthored(unittest.TestCase):
     self.assertIn("fidelity=2", text)
     self.assertNotIn("zero", text)
     self.assertEqual(text.count("lanes("), 1)
-    self.assertEqual(bh.check(acc, lambda a, b, c: c * 2.0 + a * b.transpose(-1, -2)).verdict, bh.EQUAL)
+    self.assertEqual(bh.check(acc, lambda a, b, c: c * 2.0 + a * b.transpose(-1, -2), fidelity=2).verdict, bh.EQUAL)
     # A loop of products is one MOP per trip's phases, and the precision report prices the phases as it does for MVMUL.
     report = bh.precision.analyze(bh.build_kernel(_elementwise, tile, tile, cores=1, op="elwmul", fidelity=1).lower(to="select"))
     fpu = next(o for o in report.ops if o.unit == "fpu")
@@ -524,7 +524,7 @@ class TestAuthored(unittest.TestCase):
       for x in spills:
         self.assertEqual((x.dtype, x.depth), (dtypes.f32, 1))
         self.assertTrue(any(o.kind == "UNPACK" and o.src[0] is x for o in kernel.trace.ops))
-      self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0), probe=True).verdict, bh.PROBED_OK)
+      self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0)).verdict, bh.EQUAL)
 
   def test_spill_loop_invariants(self):
     g = bh.Graph("invariants", cores=1)
@@ -535,7 +535,7 @@ class TestAuthored(unittest.TestCase):
     kernel = g.build(carry.total.pack())
     self.roundtrip(kernel)
     self.assertTrue(any(o.kind == "UNPACK" and o.scope for o in kernel.trace.ops))
-    self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0) * 4, probe=True).verdict, bh.PROBED_OK)
+    self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0) * 4).verdict, bh.EQUAL)
 
   def test_scalar_where(self):
     g = bh.Graph("arms", cores=2)
@@ -576,7 +576,7 @@ class TestAuthored(unittest.TestCase):
         # Each effect emits only the math it needs, so the scores and running sums fit Dst without spilling even at hdt=4.
         self.assertFalse([note for note in kernel.trace.lowering_notes if "auto-spilled" in note])
         if bs == 1 and hq <= 8:
-          self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True, probe=True).verdict, bh.PROBED_OK)
+          self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True).verdict, bh.EQUAL)
 
   def test_decode_slice(self):
     for name, (args, kernel) in _slice_args().items():
@@ -586,7 +586,7 @@ class TestAuthored(unittest.TestCase):
         self.assertEqual(built.trace.params, {
           "embed_token": (("tok", 0, 127),), "kv_cache_append": (("pos", 0, 63),), "inkling_embed": (("pos", 0, 7),)
         }[name])
-        self.assertEqual(bh.audit_precision(kernel, *args), bh.audit_precision(built))
+        self.assertEqual(bh.precision.analyze(kernel.lower(*args, to="select")), bh.precision.analyze(built.lower(to="select")))
         self.assertEqual(bh.lift_kernel(kernel, *args).shapes, tuple(x.shape for x in built.trace.outputs))
     args, kernel = _slice_args()["inkling_embed"]
     trace = kernel.build(*args).trace
@@ -686,9 +686,9 @@ class TestAuthored(unittest.TestCase):
     kernel = bh.build_kernel(gdn.gdn_step_sfpu, *gdn.SPECS, cores=gdn.CORES)
     self.roundtrip(kernel)
     self.assertFalse(any("spilled" in note for note in kernel.trace.lowering_notes))
-    result = bh.check(kernel, _ref_gdn, probe=True, data=_gdn_probe_data())
-    self.assertEqual(result.verdict, bh.PROBED_OK)
-    self.assertEqual(result.precision, ())
+    result = bh.check(kernel, _ref_gdn, assume=_GDN_ASSUME)
+    self.assertEqual(result.verdict, bh.EQUAL)
+    self.assertEqual(result.precision.bits_off, 0.0)
 
 
 @unittest.skipUnless(int(os.getenv("TT_TEST_DEVICE") or 0), "requires a locked Blackhole card")

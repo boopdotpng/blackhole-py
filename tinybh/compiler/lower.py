@@ -94,6 +94,7 @@ class SfpuPlan(InstPlan):
   members: tuple[int, ...] = ()  # the trace ops a compiled lane pass covers, in program order
   lane_row: bool = False
   scalar: Val | None = None
+  shuffle: Shuffle | None = None
 
   def __repr__(self) -> str: return self.kind if self.repeat is None else f"{self.kind} ({len(self.body)} SFPU instructions)"
 
@@ -304,7 +305,7 @@ def _shuffle_plan(op):
       store(1, 2)
   body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), op.src, op.dst)
   sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=stride))
-  return SfpuPlan(a.kind, cfg=sets, body=body, uses_sfpu=True, repeat=(stride, 0, None))
+  return SfpuPlan(a.kind, cfg=sets, body=body, uses_sfpu=True, repeat=(stride, 0, None), shuffle=a)
 
 def _broadcast_plan(op) -> SfpuPlan:
   (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col

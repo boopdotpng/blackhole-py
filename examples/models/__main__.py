@@ -4,7 +4,9 @@ import time
 from collections import Counter
 from tinybh import UOp, lower_spec
 from tinygrad import Ops
-from examples.models import gdn, inkling, llama3, qwen
+from examples.models import gdn, llama3
+from infserver.models.inkling import spec as inkling
+from infserver.models.qwen3_8_27b import spec as qwen
 
 def main():
   models = {"inkling": inkling.reference, "gdn": gdn.reference, "qwen": qwen.reference, "llama3": llama3.reference}

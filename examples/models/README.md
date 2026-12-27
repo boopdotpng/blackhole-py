@@ -1,5 +1,13 @@
 # Offline model references
 
+Production inference specs live alongside their kernels:
+- `infserver/models/qwen3_8_27b/spec.py` (next to `infserver/models/qwen3_8_27b/kernels.py`)
+- `infserver/models/inkling/spec.py` (next to `infserver/models/inkling/kernels.py`)
+
+Example workload specs live here alongside `examples/train_llama3.py` and `examples/gdn.py`:
+- `examples/models/llama3.py`
+- `examples/models/gdn.py`
+
 From the repository root, run `python -m examples.models llama3`, `qwen`, `inkling`, or `gdn`.
 Add `--dump 1` to inspect the first deduplicated `@function` body or `--dump 0` for the outer graph.
 

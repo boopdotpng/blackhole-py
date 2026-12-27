@@ -6,6 +6,7 @@ Associative K-loops and tiled outputs are lifted symbolically without hardware e
 from __future__ import annotations
 
 import itertools
+from collections import Counter
 from dataclasses import dataclass, replace
 from math import prod
 
@@ -14,11 +15,13 @@ from tinygrad.simplify import pm_flatten_range, pm_load_collapse, pm_reduce_simp
 from tinygrad.uop.ops import AxisType, StageOpts
 from tinygrad.uop.symbolic import symbolic
 
-from tinybh.autogen import cfg
 from tinybh.compiler import sfpu as lr
-from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, fmt
-from tinybh.compiler.ir import Gather, KernelProgram, MemRef, Multicast, Op, ProgramIndex, Send, Val, has_param, load_refs, node, val
-from tinybh.precision import _intermediate_pack_ids
+from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan
+from tinybh.compiler.ir import (
+  Barrier, Gather, KernelProgram, MemRef, Multicast, Op, Pop, Port, ProgramIndex, Push, RemoteRead, Send, Shuffle, Store,
+  Val, has_param, load_refs, node, opener_of, val,
+)
+from tinybh.precision import GraphReport, KernelReport, analyze_kernel
 from tinybh.dtype import AddrSpace, DType, dtypes as bh_dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, Buffer
 from tinybh.runtime.grid import P150
@@ -26,6 +29,8 @@ from tinybh.verify.tg import (
   SpecGraph,
   _stack_select,
   canonicalize_ranges,
+  lower_inline,
+  param,
   pm_push_ranges,
   pm_shrink_gated_reduce,
   _spec_dtype,
@@ -129,20 +134,6 @@ def _finalize_uop(u: UOp, *, strip_casts: bool = False) -> UOp:
 
 
 @dataclass(frozen=True)
-class PrecisionNote:
-  """One deviation (or notable format transition) from best-case Blackhole precision."""
-
-  kind: str  # "tf32_trunc" | "fidelity" | "approx" | "narrow_pack"
-  op_id: int
-  origin: str
-  message: str
-  fidelity: int | None = None
-  best_fidelity: int | None = None
-  approx: str | None = None
-  severity: str = "warn"  # "warn" | "info"
-
-
-@dataclass(frozen=True)
 class LiftedKernel:
   """Stage 2 symbolic lift of one compiled @kernel."""
 
@@ -151,73 +142,11 @@ class LiftedKernel:
   outputs: tuple[UOp, ...]
   shapes: tuple[tuple[int, ...], ...]
   dtypes: tuple[DType, ...]
-  precision: tuple[PrecisionNote, ...]
+  precision: KernelReport
   opaque: tuple[str, ...] = ()
 
   def spec_graph(self, *, strip_casts: bool = False) -> SpecGraph:
     return SpecGraph(tuple(_finalize_uop(u, strip_casts=strip_casts) for u in self.outputs), (), {}, self.shapes)
-
-
-# ---- Best-case Blackhole precision audit (Stage 2) ----
-
-def _uses_index(v: Val, lid: int) -> bool:
-  return (v.op == "index" and v.arg == lid) or any(_uses_index(s, lid) for s in v.src)
-
-
-def audit_precision(p, *args, intermediate_outputs: frozenset[int] = frozenset(), **kwargs) -> tuple[PrecisionNote, ...]:
-  """Audit a KernelProgram, or a kernel lowered with the given inputs and scalars."""
-  p = _program(p, args, kwargs)
-  if p.stage == "trace": p = p.lower("select")
-  notes: list[PrecisionNote] = []
-  intermediate = _intermediate_pack_ids(p, intermediate_outputs)
-  loops = ProgramIndex(p.ops).loops
-  # Different loop nests can address the same scratch storage with different index IDs.
-  # A later accumulating pack consumes the preceding pack, even across those nests.
-  last_pack = {}
-  for op in p.ops:
-    if not isinstance(op.arg, PackPlan): continue
-    dst = op.dst[0]
-    if op.arg.accumulate is not None and op.arg.accumulate.vmax:
-      if dst.id in last_pack: intermediate.add(last_pack[dst.id])
-      for lid in op.scope:
-        if lid in loops and loops[lid].bound.vmax > 1 and lid not in dst.scope and not _uses_index(dst.offset, lid):
-          intermediate.add(op.id)
-    last_pack[dst.id] = op.id
-  for o in p.ops:
-    plan = o.arg
-    if isinstance(plan, UnpackPlan) and plan.source is bh_dtypes.f32 and plan.target is bh_dtypes.tf32:
-      notes.append(
-        PrecisionNote("tf32_trunc", o.id, o.origin, f"f32 -> tf32 truncation unpacking {o.src[0]} into {o.dst[0].space}")
-      )
-    elif isinstance(plan, MatrixPlan) and plan.kind == "mma":
-      b, a = o.src[-2:]
-      best, _ = cfg.fidelity_plan(fmt(a.dtype), fmt(b.dtype), exact=False)
-      if plan.fidelity is not None and plan.fidelity < best:
-        notes.append(
-          PrecisionNote(
-            "fidelity",
-            o.id,
-            o.origin,
-            f"matmul fidelity={plan.fidelity} < best-case {best} for ({b.dtype.name}, {a.dtype.name})",
-            fidelity=plan.fidelity,
-            best_fidelity=best,
-          )
-        )
-    elif isinstance(plan, SfpuPlan) and plan.approx:
-      for name in plan.approx:
-        notes.append(PrecisionNote("approx", o.id, o.origin, f"approximate SFPU op {name!r}", approx=name))
-    elif isinstance(plan, PackPlan) and plan.source is bh_dtypes.f32 and plan.target is not bh_dtypes.f32:
-      is_output_cast = o.id not in intermediate
-      notes.append(
-        PrecisionNote(
-          "narrow_pack",
-          o.id,
-          o.origin,
-          f"pack narrows f32 -> {plan.target.name}",
-          severity="info" if is_output_cast else "warn",
-        )
-      )
-  return tuple(notes)
 
 
 # ---- Logical <-> Tiled Face coordinate conversions ----
@@ -313,7 +242,7 @@ def _lift_val(v: Val, venv: dict, load_fn=None) -> UOp:
 # ---- LaneExpr -> UOp lifting ----
 
 def _tensor_unary(name: str, u: UOp) -> UOp:
-  # Strip `_fast` suffix: mathematical semantics are the exact function (approx is tracked by audit_precision).
+  # Strip `_fast` suffix: mathematical semantics are the exact function (approx is tracked by tinybh.precision).
   base = name[:-5] if name.endswith("_fast") else name
   t = Tensor(u)
   if base == "exp": return t.exp().uop
@@ -664,21 +593,35 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
     )
     if len(active) != len(dims): return None
     exp_s = lf_size
+    gap_window: tuple[int, int] | None = None  # (outer_stride, inner_span)
     radix_ok = True
     for _, b, s in reversed(active):
-      if s != exp_s:
+      if s == exp_s:
+        exp_s *= b
+      elif gap_window is None and s > exp_s and s % lf_size == 0:
+        gap_window = (s, exp_s)
+        exp_s = s * b
+      else:
         radix_ok = False
         break
-      exp_s *= b
     if radix_ok:
       rel = _uop_simplify(out_face - _ic(base))
-      solved = {k: _uop_simplify((rel // _ic(s)) % _ic(b)) for k, b, s in active}
+      solved = {
+        k: _uop_simplify((((rel % _ic(gap_window[0])) if (gap_window and s < gap_window[0]) else rel) // _ic(s)) % _ic(b))
+        for k, b, s in active
+      }
       cid_u = _uop_simplify(_ic(c0) + _ic(step) * solved[("_core_k",)]) if ("_core_k",) in solved else _ic(c0)
       venv = with_grid(cid_u, {lid: solved.get(("index", lid), _ic(0)) for lid, _ in rec.loops})
-      if is_update and has_param(off):
+      if gap_window is not None:
+        g_stride, g_span = gap_window
+        in_window = (rel % _ic(g_stride)) < _ic(g_span)
+        range_ok = (out_face >= _ic(base)) & (out_face < _ic(base + exp_s))
+        if _is_affine_val(off):
+          return venv, _uop_simplify(rel % _ic(lf_size)), _uop_simplify(range_ok & in_window)
+      elif is_update and has_param(off):
         got = _lift_val(off, venv)
         return venv, local_f, _uop_simplify(got.eq(target_off))
-      if _is_affine_val(off) or verify(venv):
+      elif _is_affine_val(off) or verify(venv):
         venv[("val", _val_key(off))] = target_off
         cond = UOp.const(True) if base == 0 and exp_s == full_out.faces else (out_face >= _ic(base)) & (out_face < _ic(base + exp_s))
         return venv, _uop_simplify(rel % _ic(lf_size)), cond
@@ -686,6 +629,85 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
 
 
 # ---- Unified Stage 2 symbolic evaluator ----
+
+def _build_channel_map(p: KernelProgram) -> dict[int, list[tuple[int, tuple[int, ...], Op, int, tuple[tuple[int, int], ...]]]]:
+  """Pair every static channel Pop event with its matching Push event (same FIFO order as lower._check_channels)."""
+  if not any(isinstance(o.arg, Pop) for o in p.ops):
+    return {}
+  from collections import defaultdict
+  events = [o for o in p.ops if isinstance(o.arg, Port)]
+  needed = {o.id for o in events} | {opener_of(k) for o in events for k in o.scope}
+  code: dict[tuple[int, ...], list[Op]] = defaultdict(list)
+  for o in p.ops:
+    if o.id in needed:
+      code[o.scope].append(o)
+
+  pushes: dict[tuple[int, int, int], list[tuple[Op, int, tuple[tuple[int, int], ...]]]] = defaultdict(list)
+  pops: dict[tuple[int, int, int], list[tuple[Op, int, tuple[tuple[int, int], ...]]]] = defaultdict(list)
+
+  def walk(cid: int, env: dict, scope: tuple[int, ...], iters: tuple[tuple[int, int], ...]):
+    for o in code.get(scope, ()):
+      a = o.arg
+      if o.kind == "RANGE":
+        for i in range(a.bound.evaluate(env)):
+          env["index", o.id] = i
+          walk(cid, env, (*scope, o.id), (*iters, (o.id, i)))
+      elif o.kind == "IF":
+        walk(cid, env, (*scope, o.id if a.bound.evaluate(env) else ~o.id), iters)
+      elif isinstance(a, Port):
+        peer = a.peer.evaluate(env)
+        ring = a.buffers(o)[0]
+        if isinstance(a, Push):
+          pushes[(ring.id, cid, peer)].append((o, cid, iters))
+        else:
+          pops[(ring.id, peer, cid)].append((o, cid, iters))
+
+  for cid in range(p.cores):
+    cx, cy = divmod(cid, p.grid.rows)
+    walk(cid, {("special", "id"): cid, ("special", "x"): cx, ("special", "y"): cy}, (), ())
+
+  by_pop: dict[int, list[tuple[int, tuple[int, ...], Op, int, tuple[tuple[int, int], ...]]]] = defaultdict(list)
+  for link, pop_list in pops.items():
+    push_list = pushes.get(link, ())
+    if len(push_list) != len(pop_list):
+      raise NotImplementedError(f"channel link {link}: push/pop count mismatch ({len(push_list)} vs {len(pop_list)})")
+    for (pop_op, dst_cid, pop_iters), (push_op, src_cid, push_iters) in zip(pop_list, push_list):
+      by_pop[pop_op.id].append((dst_cid, tuple(v for _, v in pop_iters), push_op, src_cid, push_iters))
+  return dict(by_pop)
+
+
+def _fit_affine_int(samples: list[tuple[tuple[int, ...], int]], dim: int) -> tuple[int, tuple[int, ...]] | None:
+  """Fit y = c0 + sum_j cj * x_j over integer coordinate tuples, returning (c0, (c1, ...)) if exact for all samples."""
+  if not samples:
+    return None
+  # Check constant first.
+  y0 = samples[0][1]
+  if all(y == y0 for _, y in samples):
+    return y0, (0,) * dim
+  if dim == 0:
+    return None
+  by_x = dict(samples)
+  origin = samples[0][0]
+  # Estimate per-axis slopes from pairs that differ only in axis j.
+  coeffs = []
+  for j in range(dim):
+    slope = None
+    for x, y in samples:
+      for x2, y2 in samples:
+        if x[j] != x2[j] and all(x[k] == x2[k] for k in range(dim) if k != j):
+          dy, dx = y2 - y, x2[j] - x[j]
+          if dy % dx != 0:
+            return None
+          slope = dy // dx
+          break
+      if slope is not None:
+        break
+    coeffs.append(0 if slope is None else slope)
+  c0 = samples[0][1] - sum(c * v for c, v in zip(coeffs, origin))
+  if all(y == c0 + sum(c * v for c, v in zip(coeffs, x)) for x, y in by_x.items()):
+    return c0, tuple(coeffs)
+  return None
+
 
 def _eval_ir(
   p: KernelProgram,
@@ -699,6 +721,7 @@ def _eval_ir(
   stop_scope: tuple[int, ...] = (),
   stop_ref: MemRef | None = None,
   peer_cache: dict | None = None,
+  channel_map: dict | None = None,
 ):
   env: dict[int, object] = {
     x.id: _make_input_fn(x, slot, input_fns[slot] if input_fns is not None else None)
@@ -709,6 +732,8 @@ def _eval_ir(
   stopping = [stop_at is not None]
   if peer_cache is None:
     peer_cache = {}
+  if channel_map is None:
+    channel_map = _build_channel_map(p)
 
   def eval_ref_at(op: Op, ref: MemRef, target_venv: dict):
     tv = {k: v for k, v in target_venv.items() if k[0] != "val"}
@@ -716,7 +741,8 @@ def _eval_ir(
     if (hit := peer_cache.get(ck)) is not None:
       return hit
     _, _, cap = _eval_ir(
-      p, tree, tv, input_fns, opaque, stop_at=op.id, stop_scope=op.scope, stop_ref=ref, peer_cache=peer_cache
+      p, tree, tv, input_fns, opaque, stop_at=op.id, stop_scope=op.scope, stop_ref=ref,
+      peer_cache=peer_cache, channel_map=channel_map,
     )
     if not cap: raise NotImplementedError(f"{op.origin}: cannot lift peer value")
     fn = cap[-1]
@@ -748,14 +774,14 @@ def _eval_ir(
 
   mutable = {x.id: x for x in (*p.scratch, *p.inputs) if x.space == "L1"}
 
-  def pack_storage(op, source, venv, values, loops):
+  def pack_storage(op, source, venv, values, loops, *, accumulate=None):
     """Invert the face strides of a scratch write. An axis absent from the offset
     revisits the same faces, so Pack_L1_Acc folds that axis instead of indexing it.
     """
     dst = op.dst[0]
     whole = mutable[dst.id]
     previous = values.get(dst.id)
-    pred = op.arg.accumulate
+    pred = accumulate
     load = make_load_l1(venv, values)
     offset = _lift_val(dst.offset, venv, load)
     add = _lift_val(pred, venv, load).ne(_ic(0)) if pred is not None else UOp.const(False)
@@ -811,6 +837,174 @@ def _eval_ir(
 
     return _memo_fn(read)
 
+  def store_l1_storage(op: Op, venv: dict, values: dict, loops: tuple):
+    """Lift pointwise `store_l1(dst, index, value)` (straight-line or affine counted loop)."""
+    dst = op.dst[0]
+    whole = mutable[dst.id]
+    previous = values.get(dst.id)
+    load = make_load_l1(venv, values)
+    idx_u = _lift_val(op.arg.index, venv, load)
+    val_u = _lift_val(op.arg.value, venv, load).cast(_spec_dtype(dst.dtype))
+    off_u = _lift_val(dst.offset, venv, load)
+    epf = dst.rows * 16
+    active_loops = [(lid, bound, venv["index", lid]) for lid, bound in loops if lid not in whole.scope and ("index", lid) not in root_venv]
+    w_expr = _uop_simplify(off_u * _ic(epf) + idx_u)
+
+    if not active_loops or not any(k in w_expr.ranges or k in val_u.ranges for _, _, k in active_loops):
+      def read_single(f, r, c, _w=w_expr, _v=val_u, _epf=epf, _prev=previous, _orig=op.origin):
+        flat = _uop_simplify(f * _ic(_epf) + r * _ic(16) + c)
+        hit = _uop_simplify(flat.eq(_w))
+        if hit is UOp.const(True): return _v
+        if _prev is None: raise NotImplementedError(f"{_orig}: uninitialized L1 word read")
+        return _uop_simplify(hit.where(_v, _prev(f, r, c)))
+      return _memo_fn(read_single)
+
+    # Invert affine counted loops writing distinct words: w = base + sum_j stride_j * k_j.
+    strides = []
+    for lid, bound, k in active_loops:
+      if bound.op != "const" or not bound.arg:
+        raise NotImplementedError(f"{op.origin}: dynamic store_l1 loop")
+      if k not in w_expr.ranges:
+        raise NotImplementedError(f"{op.origin}: loop-invariant store_l1 overwrite")
+      d = _uop_simplify(w_expr.substitute({k: _ic(1)}) - w_expr.substitute({k: _ic(0)}))
+      if d.op is not Ops.CONST or d.arg <= 0:
+        raise NotImplementedError(f"{op.origin}: non-affine store_l1 index")
+      strides.append((d.arg, k, bound.arg))
+    base = _uop_simplify(w_expr.substitute({k: _ic(0) for _, k, _ in strides}))
+    strides.sort(key=lambda t: t[0])
+    # Single-loop or mixed-radix inversion (generalizes stride >= 1).
+    def read_loop(f, r, c, _base=base, _strides=tuple(strides), _v=val_u, _epf=epf, _prev=previous, _orig=op.origin):
+      flat = _uop_simplify(f * _ic(_epf) + r * _ic(16) + c)
+      rel = _uop_simplify(flat - _base)
+      rem = rel
+      subs = {}
+      hit = (_ic(-1) < rel)
+      for stride, k, n in reversed(_strides):
+        q = _uop_simplify(rem // _ic(stride))
+        rem = _uop_simplify(rem % _ic(stride))
+        hit = hit & (q < _ic(n))
+        subs[k] = q
+      hit = _uop_simplify(hit & rem.eq(_ic(0)))
+      v_at = _uop_simplify(_v.substitute(subs))
+      if hit is UOp.const(True): return v_at
+      if _prev is None: raise NotImplementedError(f"{_orig}: uninitialized L1 word read")
+      return _uop_simplify(hit.where(v_at, _prev(f, r, c)))
+    return _memo_fn(read_loop)
+
+  def lift_channel_pop(op: Op, cur_venv: dict, cur_loops: tuple):
+    """Lift static FIFO Pop by matching each (dst_cid, pop_iters) to its Push producer."""
+    entries = channel_map.get(op.id)
+    if not entries:
+      raise NotImplementedError(f"{op.origin}: no matched channel pushes for pop")
+    pop_lids = tuple(lid for lid, _ in cur_loops)
+    pop_vars = tuple(cur_venv["index", lid] for lid in pop_lids)
+    cur_cid = cur_venv[("special", "id")]
+    a: Pop = op.arg
+
+    by_dst: dict[int, list] = {}
+    for item in entries:
+      by_dst.setdefault(item[0], []).append(item)
+
+    def build_for_dst(dst_entries: list):
+      # Try periodic-affine fit on the innermost pop loop (period 1, len(sources), len(targets)).
+      periods = [1]
+      if pop_lids:
+        for cand in (len(a.sources), len(a.targets)):
+          if cand > 1 and cand not in periods:
+            periods.append(cand)
+      for P in periods:
+        rem_fns = []
+        ok = True
+        for rem in range(P):
+          bucket = [e for e in dst_entries if (e[1][-1] % P == rem if P > 1 else True)]
+          if not bucket:
+            ok = False
+            break
+          push_op = bucket[0][2]
+          if any(e[2] is not push_op for e in bucket):
+            ok = False
+            break
+          push_lids = tuple(lid for lid, _ in bucket[0][4])
+          if any(tuple(lid for lid, _ in e[4]) != push_lids for e in bucket):
+            ok = False
+            break
+          coords = [((*e[1][:-1], e[1][-1] // P) if P > 1 else e[1]) for e in bucket]
+          dim = len(pop_lids)
+          src_fit = _fit_affine_int([(c, e[3]) for c, e in zip(coords, bucket)], dim)
+          if src_fit is None:
+            ok = False
+            break
+          push_fits = []
+          for pi in range(len(push_lids)):
+            fit = _fit_affine_int([(c, e[4][pi][1]) for c, e in zip(coords, bucket)], dim)
+            if fit is None:
+              ok = False
+              break
+            push_fits.append(fit)
+          if not ok:
+            break
+
+          def eval_affine(fit, uvars):
+            c0, cs = fit
+            acc = _ic(c0)
+            for c, u in zip(cs, uvars):
+              if c != 0:
+                acc = acc + (_ic(c) * u if c != 1 else u)
+            return _uop_simplify(acc)
+
+          uvars = ((*pop_vars[:-1], _uop_simplify(pop_vars[-1] // _ic(P))) if P > 1 else pop_vars)
+          scid = eval_affine(src_fit, uvars)
+          sx, sy = _uop_simplify(scid // _ic(p.grid.rows)), _uop_simplify(scid % _ic(p.grid.rows))
+          pv = {**cur_venv, ("special", "id"): scid, ("special", "x"): sx, ("special", "y"): sy}
+          for plid, pfit in zip(push_lids, push_fits):
+            pv[("index", plid)] = eval_affine(pfit, uvars)
+          rem_fns.append((rem, push_op, pv))
+        if ok:
+          box: list = []
+          def pop_periodic(f, r, c, _rfns=tuple(rem_fns), _P=P, _pv=pop_vars, _box=box):
+            if not _box:
+              _box.append([(rem, eval_ref_at(pop_p, pop_p.src[0], pv)) for rem, pop_p, pv in _rfns])
+            fns = _box[0]
+            if _P == 1:
+              return fns[0][1](f, r, c)
+            sel = _uop_simplify(_pv[-1] % _ic(_P))
+            return _stack_select(sel, [fn(f, r, c) for _, fn in fns])
+          return _memo_fn(pop_periodic)
+
+      # Small-schedule LUT fallback.
+      if len(dst_entries) <= 64:
+        box_lut: list = []
+        def pop_lut(f, r, c, _ents=tuple(dst_entries), _pvars=pop_vars, _cv=cur_venv, _box=box_lut):
+          if not _box:
+            built = []
+            for _, piters, push_op, scid, push_iters in _ents:
+              pv = {**_cv, ("special", "id"): _ic(scid), ("special", "x"): _ic(scid // p.grid.rows),
+                    ("special", "y"): _ic(scid % p.grid.rows), **{("index", pl): _ic(pv_i) for pl, pv_i in push_iters}}
+              built.append((piters, eval_ref_at(push_op, push_op.src[0], pv)))
+            _box.append(built)
+          rows_lut = _box[0]
+          acc = rows_lut[-1][1](f, r, c)
+          for piters, fn in reversed(rows_lut[:-1]):
+            cond = UOp.const(True)
+            for u, v in zip(_pvars, piters):
+              cond = cond & u.eq(_ic(v))
+            acc = _uop_simplify(cond).where(fn(f, r, c), acc)
+          return _uop_simplify(acc)
+        return _memo_fn(pop_lut)
+
+      raise NotImplementedError(f"{op.origin}: non-affine static channel schedule ({len(dst_entries)} entries)")
+
+    dst_cids = sorted(by_dst)
+    dst_fns = [(cid, build_for_dst(by_dst[cid])) for cid in dst_cids]
+    if len(dst_fns) == 1:
+      return dst_fns[0][1]
+    def dispatch_dst(f, r, c, _dfns=tuple(dst_fns), _cid=cur_cid):
+      acc = _dfns[-1][1](f, r, c)
+      for cid, fn in reversed(_dfns[:-1]):
+        acc = _cid.eq(_ic(cid)).where(fn(f, r, c), acc)
+      return _uop_simplify(acc)
+    return _memo_fn(dispatch_dst)
+
   def run(nodes, cur_venv: dict, cur_loops: tuple, cur_guards: tuple, cur_env: dict, yields=()):
     for item in nodes:
       if stopping[0] and captured:
@@ -833,7 +1027,28 @@ def _eval_ir(
               captured.append(slice_fn(src, cur_venv, cur_env))
           else:
             (src,), (dst,) = o.src, o.dst
-            cur_env[dst.id] = slice_fn(src, cur_venv, cur_env)
+            sfn = slice_fn(src, cur_venv, cur_env)
+            if o.arg == "l1_copy" and dst.id in mutable:
+              sfn = pack_storage(o, sfn, cur_venv, cur_env, cur_loops, accumulate=None)
+            cur_env[dst.id] = sfn
+        elif isinstance(o.arg, Barrier):
+          pass
+        elif isinstance(o.arg, Push):
+          pass
+        elif isinstance(o.arg, Pop):
+          cur_env[o.dst[0].id] = lift_channel_pop(o, cur_venv, cur_loops)
+        elif isinstance(o.arg, Store):
+          cur_env[o.dst[0].id] = store_l1_storage(o, cur_venv, cur_env, cur_loops)
+        elif isinstance(o.arg, RemoteRead):
+          phys = _lift_val(o.arg.peer, cur_venv, make_load_l1(cur_venv, cur_env))
+          ry = _uop_simplify((phys // _ic(64)) - _ic(2))
+          px_raw = _uop_simplify(phys % _ic(64))
+          rx = _uop_simplify((px_raw < _ic(8)).where(px_raw - _ic(1), px_raw - _ic(3)))
+          rid = _uop_simplify(rx * _ic(p.grid.rows) + ry)
+          lv = {**cur_venv, ("special", "x"): rx, ("special", "y"): ry, ("special", "id"): rid}
+          def routed_rr(f, r, c, _o=o, _lv=lv):
+            return eval_ref_at(_o, _o.src[0], _lv)(f, r, c)
+          cur_env[o.dst[0].id] = _memo_fn(routed_rr)
         elif isinstance(o.arg, (Multicast, Send)):
           route = o.arg
           xy = route.from_xy if isinstance(route, Send) else route.root_xy
@@ -926,6 +1141,57 @@ def _eval_ir(
           def broadcast(f, r, c, _fn=sfn, _rw=row, _cl=col):
             return _fn(f, _ic(_rw) if _rw is not None else r, _ic(_cl) if _cl is not None else c)
           cur_env[dst.id] = _memo_fn(broadcast)
+        elif isinstance(o.arg, SfpuPlan) and o.arg.shuffle is not None:
+          sh = o.arg.shuffle
+          (src,), (dst,) = o.src, o.dst
+          sfn = slice_fn(src, cur_venv, cur_env)
+          zero = UOp.const(0, _spec_dtype(dst.dtype))
+          if sh.kind == "swap_adjacent":
+            def _swap(f, r, c, _s=sfn):
+              even = (c % _ic(2)) < _ic(1)
+              base = (c // _ic(2)) * _ic(2)
+              return _uop_simplify(even.where(_s(f, r, base + _ic(1)), _s(f, r, base)))
+            cur_env[dst.id] = _memo_fn(_swap)
+          elif sh.kind == "rotate_pairs":
+            def _rot(f, r, c, _s=sfn):
+              even = (c % _ic(2)) < _ic(1)
+              base = (c // _ic(2)) * _ic(2)
+              return _uop_simplify(even.where(-_s(f, r, base + _ic(1)), _s(f, r, base)))
+            cur_env[dst.id] = _memo_fn(_rot)
+          elif sh.kind == "shift_cols":
+            def _sc(f, r, c, _s=sfn, _by=sh.by, _z=zero):
+              if _by == 0: return _s(f, r, c)
+              if _by >= 16 or _by <= -16: return _z
+              if _by > 0:
+                oob = c < _ic(_by)
+                return _uop_simplify(oob.where(_z, _s(f, r, oob.where(_ic(0), c - _ic(_by)))))
+              ok = c < _ic(16 + _by)
+              return _uop_simplify(ok.where(_s(f, r, ok.where(c - _ic(_by), _ic(15))), _z))
+            cur_env[dst.id] = _memo_fn(_sc)
+          elif sh.kind == "shift_rows":
+            def _sr(f, r, c, _s=sfn, _by=sh.by, _rows=src.rows, _z=zero):
+              if _by == 0: return _s(f, r, c)
+              if _by >= _rows or _by <= -_rows: return _z
+              if _by > 0:
+                oob = r < _ic(_by)
+                return _uop_simplify(oob.where(_z, _s(f, oob.where(_ic(0), r - _ic(_by)), c)))
+              ok = r < _ic(_rows + _by)
+              return _uop_simplify(ok.where(_s(f, ok.where(r - _ic(_by), _ic(_rows - 1)), c), _z))
+            cur_env[dst.id] = _memo_fn(_sr)
+          elif sh.kind == "sort_step":
+            def _ss(f, r, c, _s=sfn, _d=sh.by, _sz=sh.size, _desc=sh.descending):
+              is_lo = ((c // _ic(_d)) % _ic(2)) < _ic(1)
+              base = (c // _ic(2 * _d)) * _ic(2 * _d) + (c % _ic(_d))
+              lo_elem, hi_elem = _s(f, r, base), _s(f, r, base + _ic(_d))
+              lo_v, hi_v = -((-lo_elem).maximum(-hi_elem)), lo_elem.maximum(hi_elem)
+              if _sz < 16:
+                rev = ((c // _ic(_sz)) % _ic(2)).eq(_ic(1))
+                want_lo = is_lo.eq(rev) if _desc else is_lo.ne(rev)
+                return _uop_simplify(want_lo.where(lo_v, hi_v))
+              return _uop_simplify(is_lo.where(hi_v, lo_v) if _desc else is_lo.where(lo_v, hi_v))
+            cur_env[dst.id] = _memo_fn(_ss)
+          elif capture_write is None:
+            opaque.append(f"{o.origin}: unsupported SHUFFLE {sh.kind}")
         elif isinstance(o.arg, SfpuPlan) and o.arg.kind == "stack":
           srcs, f_each = [slice_fn(x, cur_venv, cur_env) for x in o.src], o.src[0].faces
           cur_env[o.dst[0].id] = lambda f, r, c, _ss=srcs, _fe=f_each: _stack_select(
@@ -1000,7 +1266,7 @@ def _eval_ir(
           if o.arg.relu:
             def sfn(f, r, c, _s=sfn): return _fc(0.0).maximum(_s(f, r, c))
           if dst.id in mutable:
-            sfn = pack_storage(o, sfn, cur_venv, cur_env, cur_loops)
+            sfn = pack_storage(o, sfn, cur_venv, cur_env, cur_loops, accumulate=o.arg.accumulate)
           cur_env[dst.id] = sfn
         elif o.kind != "SYNC":
           raise NotImplementedError(f"{o.origin}: unhandled op {o.kind}")
@@ -1103,18 +1369,35 @@ def _eval_ir(
           run(branch, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, iop.id in stop_scope),), dict(cur_env))
           break
         pred_u = _lift_val(iop.arg.bound, cur_venv, make_load_l1(cur_venv, cur_env))
-        pcond = pred_u.ne(_ic(0)) if pred_u.dtype != tg_dtypes.bool else pred_u
+        pcond = _uop_simplify(pred_u.ne(_ic(0)) if pred_u.dtype != tg_dtypes.bool else pred_u)
         then_env, else_env = dict(cur_env), dict(cur_env)
-        yt = run(then_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, True),), then_env, else_op.src)
-        ye = run(else_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, False),), else_env, end_op.src)
+        yt = () if pcond is UOp.const(False) else run(then_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, True),), then_env, else_op.src)
+        ye = () if pcond is UOp.const(True) else run(else_b, cur_venv, cur_loops, cur_guards + ((iop.arg.bound, False),), else_env, end_op.src)
         def join(tfn, efn, pred=pcond):
+          if pred is UOp.const(True): return tfn
+          if pred is UOp.const(False): return efn
           return _memo_fn(lambda f, r, c: pred.where(tfn(f, r, c), efn(f, r, c)))
-        for out_ref, (_, tfn), (_, efn) in zip(end_op.dst, yt, ye, strict=True):
-          cur_env[out_ref.id] = join(tfn, efn)
+        if pcond is UOp.const(True):
+          for out_ref, (_, tfn) in zip(end_op.dst, yt, strict=True): cur_env[out_ref.id] = tfn
+        elif pcond is UOp.const(False):
+          for out_ref, (_, efn) in zip(end_op.dst, ye, strict=True): cur_env[out_ref.id] = efn
+        else:
+          for out_ref, (_, tfn), (_, efn) in zip(end_op.dst, yt, ye, strict=True):
+            cur_env[out_ref.id] = join(tfn, efn)
         for key in mutable:
           if then_env.get(key) is else_env.get(key): continue
           if key not in then_env or key not in else_env:
-            raise NotImplementedError(f"{iop.origin}: conditional scratch initialization")
+            if pcond is UOp.const(True) and key in then_env:
+              cur_env[key] = then_env[key]
+              continue
+            if pcond is UOp.const(False) and key in else_env:
+              cur_env[key] = else_env[key]
+              continue
+            # Defer failure until this scratch is actually read on an unresolved branch (e.g. root-only mcast init).
+            def _cond_uninit(f, r, c, _orig=iop.origin):
+              raise NotImplementedError(f"{_orig}: conditional scratch initialization")
+            cur_env[key] = _cond_uninit
+            continue
           cur_env[key] = join(then_env[key], else_env[key])
     return tuple((x, slice_fn(x, cur_venv, cur_env)) for x in yields)
 
@@ -1123,9 +1406,31 @@ def _eval_ir(
   return env, writes, captured
 
 
+def _make_assumed_input_fn(x: MemRef, slot: int, view_fn):
+  """Build an input face reader backed by a symbolic host-layout Tensor transform (e.g. col-broadcast)."""
+  lshape = _logical_shape(x)
+  t = view_fn(param(slot, lshape, x.dtype))
+  if t.shape != lshape:
+    raise ValueError(f"assume[{slot}] returned shape {t.shape}, expected {lshape}")
+  u = lower_inline(t)
+  loop_ranges = {n.arg[1]: n for n in u.toposort() if n.op is Ops.RANGE and n.axis_type is AxisType.LOOP}
+  dt = _spec_dtype(x.dtype)
+
+  def fn(face: UOp, r: UOp, c: UOp) -> UOp:
+    coords = _face_to_logical(x, face, r, c)
+    if x.valid is None:
+      return _uop_simplify(u.substitute({loop_ranges[i]: coords[i] for i in range(len(coords)) if i in loop_ranges}))
+    *lead, row, col = coords
+    gate = (row < _ic(x.valid[0])) & (col < _ic(x.valid[1]))
+    safe = (*lead, gate.where(row, _ic(0)), gate.where(col, _ic(0)))
+    return gate.where(_uop_simplify(u.substitute({loop_ranges[i]: safe[i] for i in range(len(safe)) if i in loop_ranges})), UOp.const(0, dt))
+
+  return fn
+
+
 def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKernel:
   """Lift a Stage 2 (`select`) KernelProgram to symbolic output UOps + precision report."""
-  precision = audit_precision(p)
+  precision = analyze_kernel(p)
   opaque: list[str] = []
   written = set()
   for op in p.ops:
@@ -1190,7 +1495,17 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
       covered = UOp.const(False)
       for cond, _ in pieces: covered = _uop_simplify(covered | cond)
       if covered is not UOp.const(True):
-        opaque.append(f"cannot prove every face of output {out} is written")
+        # Verify finite face coverage when strided writes partition out_face (e.g. out[h, 0] + out[h, 1:]).
+        all_cov = False
+        cov_rngs = [r for r in loop_ranges if r in covered.ranges]
+        tot = prod(r.src[0].arg for r in cov_rngs) if all(r.src[0].op is Ops.CONST for r in cov_rngs) else 999999
+        if tot <= 4096:
+          all_cov = all(
+            _eval_const_int(_uop_simplify(covered.substitute(dict(zip(cov_rngs, [_ic(v) for v in vals]))))) is True
+            for vals in itertools.product(*(range(r.src[0].arg) for r in cov_rngs))
+          )
+        if not all_cov:
+          opaque.append(f"cannot prove every face of output {out} is written")
       acc = _fc(0.0, _spec_dtype(out.dtype))
     for cond, val_u in pieces:
       acc = cond.where(val_u, acc)
@@ -1213,10 +1528,15 @@ def lift_kernel(p, *args, input_fns: tuple | None = None, **kwargs) -> LiftedKer
     return _lift_kernel(p, input_fns)
   except NotImplementedError as exc:
     return LiftedKernel(p.name, p, tuple(_fc(0.0) for _ in p.outputs), tuple(map(_logical_shape, p.outputs)),
-                        tuple(x.dtype for x in p.outputs), audit_precision(p), (str(exc),))
+                        tuple(x.dtype for x in p.outputs), analyze_kernel(p), (str(exc),))
 
 
 # ---- Multi-kernel offline tracing (`trace()`) ----
+
+def _graph_report(kernels: list[LiftedKernel] | tuple[LiftedKernel, ...]) -> GraphReport:
+  counts = Counter(lk.name for lk in kernels)
+  return GraphReport(tuple(lk.precision for lk in kernels), dict(counts), len(kernels), (), tuple(1 for _ in kernels))
+
 
 @dataclass(frozen=True)
 class TraceResult:
@@ -1224,15 +1544,14 @@ class TraceResult:
 
   kernels: tuple[LiftedKernel, ...]
   math: SpecGraph
-  precision: tuple[PrecisionNote, ...]
+  precision: GraphReport
   opaque: tuple[str, ...]
 
   def summary(self) -> str:
     lines = [f"TraceResult: {len(self.kernels)} kernel(s), outputs={self.math.shapes}"]
     for lk in self.kernels:
-      lines.append(f"  {lk.name}: cores={lk.program.cores}, outputs={lk.shapes}, notes={len(lk.precision)}")
-    for n in self.precision:
-      lines.append(f"  [{n.severity}] {n.kind} ({n.origin}): {n.message}")
+      lines.append(f"  {lk.name}: cores={lk.program.cores}, outputs={lk.shapes}, bits_off={lk.precision.bits_off:.2f}")
+    lines.append(f"  {self.precision.summary()}")
     for o in self.opaque:
       lines.append(f"  [OPAQUE] {o}")
     return "\n".join(lines)
@@ -1261,14 +1580,18 @@ def _program(p, args, kwargs) -> KernelProgram:
   return p if isinstance(p, KernelProgram) else p.lower(*args, to="trace", **kwargs)
 
 
-def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
+def trace(fn, *args, grid=P150, to="select", assume: dict[int, object] | None = None, **kwargs) -> TraceResult:
   """Trace a kernel, @jit function, or multi-kernel Python function offline into a SpecGraph + precision report."""
   from tinybh.compiler.authored import _trace_hook
 
   if isinstance(fn, _kernels()):
     p = fn.lower(*args, grid=grid, to=to, **kwargs)
-    lk = lift_kernel(p)
-    return TraceResult((lk,), lk.spec_graph(strip_casts=True), lk.precision, lk.opaque)
+    in_fns = None
+    if assume:
+      in_fns = tuple(_make_assumed_input_fn(x, s, assume[s]) if s in assume else _make_input_fn(x, s)
+                     for s, x in enumerate(p.inputs))
+    lk = lift_kernel(p, input_fns=in_fns)
+    return TraceResult((lk,), lk.spec_graph(strip_casts=True), _graph_report((lk,)), lk.opaque)
 
   fn = getattr(fn, "__wrapped__", fn)
   kernels: list[LiftedKernel] = []
@@ -1291,7 +1614,8 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
   slot = 0
   for a in (*args, *kwargs.values()):
     if isinstance(a, Buffer):
-      buf_exprs[a] = _make_input_fn(_ref_for(a, slot), slot)
+      ref = _ref_for(a, slot)
+      buf_exprs[a] = _make_assumed_input_fn(ref, slot, assume[slot]) if (assume and slot in assume) else _make_input_fn(ref, slot)
       slot += 1
 
   def _on_call(kernel_obj, cargs, ckwargs):
@@ -1325,7 +1649,7 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
     raise ValueError("trace() observed no @kernel launches")
 
   for ki, indices in intermediate.items():
-    kernels[ki] = replace(kernels[ki], precision=audit_precision(kernels[ki].program, intermediate_outputs=frozenset(indices)))
+    kernels[ki] = replace(kernels[ki], precision=analyze_kernel(kernels[ki].program, intermediate_outputs=frozenset(indices)))
   final_uops, final_shapes = [], []
   for b in out_bufs:
     if not isinstance(b, Buffer) or b not in buf_exprs:
@@ -1334,7 +1658,6 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
     final_shapes.append(lshape)
     loop_ranges = tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(lshape))
     f, r, c = _logical_to_face(_ref_for(b, 0), loop_ranges)
-    # Keep kernel-output STAGE boundaries intact for O(N) staged probing; inline_output flattens them for EQUAL!
     u = graph_rewrite(buf_exprs[b](f, r, c), pm_push_ranges, bottom_up=True)
     u = graph_rewrite(u, pm_strip_float_casts + symbolic)
     final_uops.append(u)
@@ -1344,6 +1667,6 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
   return TraceResult(
     tuple(kernels),
     spec,
-    tuple(n for lk in kernels for n in lk.precision),
+    _graph_report(kernels),
     tuple(o for lk in kernels for o in lk.opaque),
   )
