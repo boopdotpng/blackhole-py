@@ -18,7 +18,7 @@ def main():
   ap.add_argument(
     "--weights",
     default=DEFAULT_WEIGHTS,
-    choices=("mixed_bfp4mlp_bfp8down_bfp8attn", "mixed_bfp4mlp_bfp8attn"),
+    help="pre-packed weight directory name under weights/qwen3.8-27b/ (default: bh_packed)",
   )
   ap.add_argument("--prompt", default="The capital of France is", help="input prompt text")
   ap.add_argument("--tokens", type=int, default=32, help="new tokens to generate")

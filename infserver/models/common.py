@@ -1,9 +1,8 @@
-"""Shared v4 model utilities: weight packing, eth-aware upload, zeroing, offline tracing, and state DMA."""
+"""Shared v4 model utilities: eth-aware upload, zeroing, offline tracing, and state DMA."""
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
-import ml_dtypes
 import numpy as np
 from tinybh import (
   AddrSpace,
@@ -13,32 +12,18 @@ from tinybh import (
   TILED,
   Tile,
   bf16,
-  bfp8,
   dram,
   dst,
   f32,
   kernel,
-  noc,
   pack,
   shard,
-  unpack,
 )
 from tinybh.helpers import round_up
 
 CORES = 138
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEIGHTS_DIR = REPO_ROOT.parent / "weights"
-
-
-def faces_bf16(w_nk, n: int = 4) -> np.ndarray:
-  """[N, K] torch.Tensor or ndarray -> bf16 uint16 [N/(16*n), K/16, n, 16(k), 16(n)] for x @ W."""
-  if hasattr(w_nk, "to"):
-    import torch
-    a = w_nk.to(torch.bfloat16).view(torch.uint16).numpy()
-  else:
-    a = np.asarray(w_nk, dtype=ml_dtypes.bfloat16).view(np.uint16)
-  a = np.pad(a, ((0, -a.shape[0] % (16 * n)), (0, 0)))
-  return np.ascontiguousarray(a.reshape(-1, n, 16, a.shape[1] // 16, 16).transpose(0, 3, 1, 4, 2))
 
 
 def upload_buffer(
@@ -50,10 +35,7 @@ def upload_buffer(
   device=0,
   cluster=None,
 ) -> Buffer:
-  """Upload a NumPy array or PyTorch tensor into a tiled device Buffer (Ethernet-aware on TP=2)."""
-  if hasattr(a, "numpy"):
-    import torch
-    a = (a.view(torch.uint16) if a.dtype is torch.bfloat16 else a).numpy()
+  """Upload a pre-packed NumPy array into a tiled device Buffer (Ethernet-aware on TP=2)."""
   arr = np.ascontiguousarray(a, np.float32 if (a.dtype.kind == "f" and dtype in (None, f32)) else a.dtype)
   spec = (
     shape if isinstance(shape, Buffer)
@@ -75,21 +57,13 @@ def upload_buffer(
   return Buffer.from_numpy(arr, dtype=dtype, device=device, layout=TILED, face=face or 16)
 
 
-@kernel(cores=CORES)
-def bf16_to_bfp8(src: Tile[bf16, "n", "width"]):
-  """Hardware BF16 -> BFP8 weight packer (transposed per 16x16 face for unpack.a(T=True) in GEMV)."""
-  out = dram.alloc(src.tiles, bfp8)
-  for i in shard(src.tiles[0]):
-    out[i] = pack(unpack.dst(noc.read(src[i], stages=2), T=True), dtype=bfp8)
-  return out
-
-
-def quantize_bfp8(t: Buffer) -> Buffer:
-  """Convert a tiled BF16 weight buffer (..., width) to BFP8 on-device and free the BF16 source."""
-  width = t.shape[-1]
-  out = bf16_to_bfp8(t.view(-1, width)).view(*t.shape)
-  t.free()
-  return out
+def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np.ndarray | None = None) -> np.ndarray:
+  """Concatenate contiguous axis-0 block slices from a pre-packed safetensors tensor."""
+  sl = f.get_slice(name)
+  parts = [sl[lo:hi] for lo, hi in ranges]
+  if extra is not None:
+    parts.append(extra)
+  return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
 
 @kernel(cores=CORES)

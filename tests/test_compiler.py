@@ -84,15 +84,13 @@ class TestCompiler(unittest.TestCase):
       out = bh.L1.alloc(x)
       if mode == "alias":
         return out, bh.pack(bh.load(x), to=out[0])
-      if mode == "input":
-        x[...] = bh.load(x)
       if mode == "read":
         out[...] = bh.load(out)
       if mode == "shape":
         out[...] = bh.dst.zeros(2)
       return out
 
-    for mode, msg in (("input", "immutable"), ("read", "write-only"), ("shape", "mismatch"), ("empty", "unwritten"), ("alias", "once")):
+    for mode, msg in (("read", "write-only"), ("shape", "mismatch"), ("empty", "unwritten"), ("alias", "once")):
       with self.subTest(mode=mode), self.assertRaisesRegex((TypeError, ValueError), msg):
         bad.lower(mode=mode)
 
@@ -295,13 +293,15 @@ class TestCompiler(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "escapes"):
       leak.lower()
 
-  def test_immutable(self):
+  def test_mutable_dram_void_kernel(self):
     @bh.kernel(cores=1)
-    def bad(x: bh.Tile[bh.f32, 1]):
-      x[0] = bh.noc.read(x[0])
+    def inplace(x: bh.Tile[bh.f32, 1]):
+      x[0] = bh.read(x[0])
 
-    with self.assertRaisesRegex(ValueError, "immutable"):
-      bad.lower()
+    p = inplace.lower()
+    self.assertEqual(p.updates, ((0, 0),))
+    self.assertEqual(len(p.outputs), 1)
+    self.assertEqual(p.outputs[0].id, p.inputs[0].id)
 
   def test_bounds(self):
     @bh.kernel(cores=1)
@@ -384,35 +384,32 @@ class TestCompiler(unittest.TestCase):
     self.assertNotIn("select", add.lower(n=12, to="trace").summary())
 
   def test_raw_kernel_ten_and_noc(self):
+    from tinybh.autogen import cfg
+
     @bh.raw_kernel(cores=1)
-    def manual_demo(iters=2):
-      with brisc:
-        read(arg=0, to=0x16000, nbytes=512)
-        signal(0x50A0, 1)
+    def manual_demo(s, iters=2):
+      b, n, u, m, p = s
+      b.read(arg=0, to=0x16000, nbytes=512)
+      b.signal(0x50A0, 1)
 
-      with unpack:
-        wait(0x50A0, 1)
-        cfg(UNPACK[0].base_addr[0](0x16000 // 16 - 1))
-        SETADCZW(counters="UNPACK0", mask=15)
-        UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1)
+      u.wait(0x50A0, 1)
+      u.cfg(cfg.UNPACK[0].base_addr[0](0x16000 // 16 - 1))
+      u.tx(tt.SETADCZW(counters=tt.Adc.UNPACK0, mask=15), tt.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1))
 
-      with math:
-        for _ in loop(iters):
-          # Explicit STALLWAIT must not duplicate; omitted SFPNOP is inserted automatically by Scoreboard.
-          ZEROACC(mode=1, fp32=1)
-          STALLWAIT(stall="THREAD", wait="MATH")
-          SFPMAD(a=0, b=0, c=9, dest=0, mode=0)
-          SFPSHFT2(src=0, dest=1, mode=3)
-        SEMPOST(sems=1)
+      with m.loop(iters):
+        m.tx(
+          tt.ZEROACC(mode=1, fp32=1),
+          tt.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.MATH),
+          tt.SFPMAD(a=0, b=0, c=9, dest=0, mode=0),
+          tt.SFPSHFT2(src=0, dest=1, mode=3),
+        )
+      m.tx(tt.SEMPOST(sems=1))
 
-      with pack:
-        SEMWAIT(stall=Stall.THREAD, sems=1, cond=SemWait.STALL_ON_ZERO)
-        SEMGET(sems=1)
-        signal(0x50A8, 1)
+      p.tx(tt.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=1))
+      p.signal(0x50A8, 1)
 
-      with ncrisc:
-        wait(0x50A8, 1)
-        write(src=0x16200, arg=1, nbytes=512)
+      n.wait(0x50A8, 1)
+      n.write(src=0x16200, arg=1, nbytes=512)
 
     program = manual_demo.compile()
     self.assertEqual(program.name, "manual_demo")
@@ -424,28 +421,75 @@ class TestCompiler(unittest.TestCase):
     self.assertIn("UNPACR", tabs["TRISC0"])
     self.assertIn("SFPNOP", tabs["TRISC1"])
     self.assertIn("SEMGET", tabs["TRISC2"])
-    # Explicit STALLWAIT must not produce two identical consecutive STALLWAITs!
     stalls = [l.strip() for l in tabs["TRISC1"].splitlines() if "STALLWAIT" in l]
     self.assertFalse(any(a == b for a, b in zip(stalls, stalls[1:])))
 
     @bh.raw_kernel(cores=1)
-    def bad_brisc_ten():
-      brisc.NOP()
+    def bad_brisc_ten(s):
+      s.brisc.tx(tt.NOP())
 
     @bh.raw_kernel(cores=1)
-    def bad_math_read():
-      math.read(arg=0, to=0x16000, nbytes=512)
-
-    @bh.raw_kernel(cores=1)
-    def bad_outside_with():
-      NOP()
+    def bad_math_read(s):
+      s.math.read(arg=0, to=0x16000, nbytes=512)
 
     with self.assertRaisesRegex(ValueError, "only TRISCs"):
       bad_brisc_ten.compile()
     with self.assertRaisesRegex(ValueError, "only BRISC/NCRISC"):
       bad_math_read.compile()
-    with self.assertRaisesRegex(RuntimeError, "with brisc"):
-      bad_outside_with.compile()
+
+  def test_new_dsl_features(self):
+    # 1. Mutable Dst accumulators in nested loops/blocks + auto depth + element shapes + void DRAM mutation
+    @bh.kernel(cores=4)
+    def swiglu_new(x: bh.Row[bh.bf16, 16], w: bh.Tile[bh.bfp4, 8, 2, 16, 4], out: bh.Row[bh.bf16, 8, 4]):
+      x_l1 = bh.multicast(x, root=(0, 0), to=bh.core.all)
+      for j in bh.shard(8):
+        gate = bh.zeros((1, 64), bh.f32)
+        up = bh.zeros((1, 64), bh.f32)
+        for span in bh.blocks(16, 8):
+          wg = bh.read(w[j, 0, span.slice])
+          wu = bh.read(w[j, 1, span.slice])
+          for i in bh.loop(span.length):
+            b = bh.unpack_b(x_l1[span.start + i])
+            bh.mvmul(gate, b, bh.unpack_a(wg[i]), fidelity=1)
+            bh.mvmul(up, b, bh.unpack_a(wu[i]), fidelity=1)
+        out[j] = bh.pack(gate.silu() * up, bh.bf16)
+
+    p = swiglu_new.lower()
+    self.assertEqual(p.updates, ((0, 2),))
+    self.assertGreater(len(p.binary.image), 0)
+    self.assertIsNotNone(p.precision())
+    # Auto depth should pick >1 for pipelined reads inside the blocks loop.
+    copy_depths = [p.placement[o.dst[0].id].depth for o in p.ops if o.kind == "COPY" and o.scope and o.arg == "read"]
+    self.assertTrue(all(d >= 2 for d in copy_depths))
+
+    # 2. Bound refinement inside `with when(...)` eliminates redundant clamps, plus mutable L1.empty + l1_acc + explicit round=False
+    @bh.kernel(cores=2)
+    def embed_and_l1_acc(lo: bh.Row[bh.bf16, 16, 4], hi: bh.Row[bh.bf16, 16, 4], h: bh.Row[bh.f32, 4], tok: bh.i32[0:32]):
+      scratch = bh.L1.empty((2, 1, 64), bh.bf16)
+      with bh.when(tok < 16):
+        raw = bh.read(lo[tok])
+        bh.pack(bh.unpack_dst(raw), to=scratch[0], l1_acc=False, round=False)
+        h[:] = bh.pack(bh.unpack_dst(scratch[0]), bh.f32)
+      with bh.when(tok >= 16):
+        raw = bh.read(hi[tok - 16])
+        bh.pack(bh.unpack_dst(raw), to=scratch[1], l1_acc=False, round=False)
+        h[:] = bh.pack(bh.unpack_dst(scratch[1]), bh.f32)
+
+    p2 = embed_and_l1_acc.lower()
+    self.assertNotIn("clamp", p2.summary())
+    self.assertNotIn("round_bf16", p2.summary())
+    self.assertGreater(len(p2.binary.image), 0)
+
+    # 3. Mutable Dst accumulator mutated inside `with when(...)` merges cleanly via IF/ELSE/YIELD
+    @bh.kernel(cores=2)
+    def cond_acc(x: bh.Row[bh.f32, 2], out: bh.Row[bh.f32, 2]):
+      acc = bh.zeros((1, 16), bh.f32)
+      with bh.when(bh.core.id == 0):
+        acc += bh.unpack_dst(bh.read(x[0]))
+      out[bh.core.id] = bh.pack(acc, bh.f32)
+
+    p3 = cond_acc.lower()
+    self.assertGreater(len(p3.binary.image), 0)
 
   def test_lanes(self):
     from tinybh.compiler import lregs as lr

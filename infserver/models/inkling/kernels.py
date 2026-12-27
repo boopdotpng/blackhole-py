@@ -38,7 +38,7 @@ from tinybh import (
   where,
 )
 from tinybh.helpers import round_up
-from infserver.models.common import CORES, WEIGHTS_DIR, bf16_to_bfp8, faces_bf16, quantize_bfp8, zero_tiles
+from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
 WIDTH, NT = 2304, 9
 N_CHUNKS = 36  # 36 * 4 = 144 rows of 16 = 2304
@@ -68,14 +68,6 @@ def qkv_layout(tp: int = 1) -> SimpleNamespace:
 _L1 = qkv_layout(1)
 QKV_BLOCKS = _L1.blocks
 QKV_K_ROW, QKV_R_ROW, QKV_SINK_ROW, QKV_DYN_ROW = _L1.k_row, _L1.r_row, _L1.sink_row, _L1.dyn_row
-
-
-def rel_faces(w) -> np.ndarray:
-  """One row of 16 relative projections in ascending key order for each query alignment and block distance."""
-  import torch
-  dist = torch.arange(16)[:, None, None] + 16 * torch.arange(68)[None, :, None] - torch.arange(16)
-  a = torch.nn.functional.pad(w, (0, 1)).T[dist.masked_fill((dist < 0) | (dist >= 1024), 1024)]
-  return a.transpose(-1, -2).to(torch.bfloat16).view(torch.uint16).numpy()
 
 
 # =============================================================================
@@ -1114,7 +1106,7 @@ def next_token(
 __all__ = [
   "CORES", "WIDTH", "NT", "N_CHUNKS", "WEIGHTS", "QKV_BLOCKS",
   "QKV_K_ROW", "QKV_R_ROW", "QKV_SINK_ROW", "QKV_DYN_ROW",
-  "qkv_layout", "faces_bf16", "rel_faces", "bf16_to_bfp8", "quantize_bfp8", "zero_tiles",
+  "qkv_layout", "zero_tiles",
   "embed", "copy_rows", "mix_messages", "controller", "qkv_project",
   "kv_append_kernel", "kv_attend_kernel", "attn_out_kernel", "attn_ar_residual",
   "route_topk8_kernel", "moe_up", "moe_down", "moe_add", "moe_add_tp2", "unembed", "next_token",

@@ -1,10 +1,10 @@
 # L1 roofline tests
 
-The [compiler tests](../tests/test_roofline.py) inspect emitted code. The separate [timing suite](../benchmarks/roofline.py) measures Blackhole compute and local memory. Run the compiler checks without a card, then add silicon timings under the device lock. Set `TT_TEST_DEVICE=1` for one card or `2` for both.
+[tests/test_roofline.py](../tests/test_roofline.py) holds both the offline compiler checks (`TestRooflineCodegen`) and the silicon timing suite (`TestRoofline`). Run the compiler checks without a card, then add silicon timings under the device lock. Set `TT_TEST_DEVICE=1` for one card or `2` for both.
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_roofline.py'
-flock /tmp/tt-device.lock env TT_TEST_DEVICE=2 python3 -m unittest benchmarks.roofline
+flock /tmp/tt-device.lock env TT_TEST_DEVICE=2 python3 -m unittest tests.test_roofline
 ```
 
 ## What a pass establishes

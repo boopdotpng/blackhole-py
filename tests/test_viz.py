@@ -68,11 +68,12 @@ class TestViz(unittest.TestCase):
     self.assertEqual(parsed["meta"]["kernel_count"], 3)
 
   def test_raw_kernel_capture(self):
+    from tinybh.autogen import tensix as tt
     viz.reset()
 
     @bh.raw_kernel(cores=2)
-    def raw_nop():
-      math.NOP()
+    def raw_nop(s):
+      s.math.tx(tt.NOP())
 
     with bh.Context(VIZ=1):
       prog = raw_nop.compile()

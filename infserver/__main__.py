@@ -29,8 +29,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   ap.add_argument("--slots", type=int, default=None, help="Concurrent sequence slots (default: backend-specific)")
   ap.add_argument("--max-ctx", type=int, default=None, help="Max context length in tokens (default: backend-specific)")
   ap.add_argument("--prefill-chunk", type=int, default=16, help="Prefill chunk size in tokens (default: 16)")
-  ap.add_argument("--weights", default=None, help="Weight preset name (e.g. mixed_bfp4mlp_bfp8down_bfp8attn for qwen3.8-27b)")
-  ap.add_argument("--bfp8", action="store_true", help="Quantize dense BF16 weights to BFP8 on-device (inkling-2-mini)")
+  ap.add_argument("--weights", default=None, help="Weight preset name (e.g. bh_packed for qwen3.8-27b)")
+  ap.add_argument("--bfp8", action="store_true", help="Use pre-packed BFP8 dense weights (inkling-2-mini)")
 
   # 3-tier prefix/session cache options
   ap.add_argument("--ram-cache-gb", type=float, default=24.0, help="Host RAM KV/state LRU cache budget in GiB (default: 24)")

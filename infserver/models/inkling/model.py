@@ -25,7 +25,7 @@ from tinybh import (
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import L1_END
 from infserver.backend import SamplingParams
-from infserver.models.common import OfflineGraph, enqueue_op, faces_bf16, quantize_bfp8, upload_buffer, zero_tiles
+from infserver.models.common import OfflineGraph, enqueue_op, read_block_slices, upload_buffer, zero_tiles
 from infserver.models.inkling.kernels import (
   CORES,
   N_CHUNKS,
@@ -47,7 +47,6 @@ from infserver.models.inkling.kernels import (
   next_token,
   qkv_layout,
   qkv_project,
-  rel_faces,
   route_topk8_kernel,
   unembed,
 )
@@ -106,12 +105,37 @@ class Inkling2Mini:
     self.attn_splits = 8 if tp == 2 else 5
     self.layer_ids = list(range(self.n_layers) if layers is None else layers)
 
+    self.packed_dir = WEIGHTS / "bh_packed"
+    self.expert_bits = {i: (8 if i >= 20 else 4) for i in range(self.n_layers)}
     if offline:
       self.cluster = None
       self.devices = list(range(tp))
+      self.f = None
+      self.f_bfp8 = None
     else:
       from safetensors import safe_open
-      self.f = safe_open(str(WEIGHTS / "tt.safetensors"), framework="pt")
+      model_st = self.packed_dir / "model.safetensors"
+      if not model_st.exists():
+        raise FileNotFoundError(
+          f"Pre-packed Inkling weights not found: {model_st}. "
+          "Run `python3 -m infserver.models.pack_weights --model inkling`."
+        )
+      self.f = safe_open(str(model_st), framework="np")
+      meta = self.f.metadata() or {}
+      if meta.get("format") != "blackhole_packed_v1":
+        raise ValueError(f"Expected blackhole_packed_v1 format in {model_st}, got {meta.get('format')!r}")
+      if "expert_bits" in meta:
+        self.expert_bits = {int(k): int(v) for k, v in json.loads(meta["expert_bits"]).items()}
+      if bfp8_dense:
+        bfp8_st = self.packed_dir / "dense_bfp8.safetensors"
+        if not bfp8_st.exists():
+          raise FileNotFoundError(
+            f"Pre-packed Inkling BFP8 dense weights not found: {bfp8_st}. "
+            "Run `python3 -m infserver.models.pack_weights --model inkling`."
+          )
+        self.f_bfp8 = safe_open(str(bfp8_st), framework="np")
+      else:
+        self.f_bfp8 = None
       if tp == 2:
         self.cluster = get_cluster()
         self.devices = list(self.cluster.cards[:2])
@@ -162,20 +186,19 @@ class Inkling2Mini:
       unembed_w = _desc(Tile[dense_dt, self.vocab_blk, 18, 8, 4], "unembed") if head else None
       layers = {i: self._abstract_layer(i, _desc_l1, _desc) for i in self.layer_ids}
     else:
-      import torch
-      embed_norm = _up(self.get("embed_norm.weight"), Row[f32, N_CHUNKS, 4])
-      norm = _up(self.get("norm.weight"), Row[f32, N_CHUNKS, 4])
-      output_query = _up(self.get("attn_res.output_query"), Row[f32, N_CHUNKS, 4])
-      q, kv = (self.get(f"middle_cycle_cross_pass_{n}").reshape(-1, 2, WIDTH) for n in ("queries", "kv_queries"))
-      message_queries = _up(torch.cat([q[:, :1], kv, q[:, 1:]], 1), Row[f32, 48, N_CHUNKS, 4])
+      embed_norm = _up(self.f.get_tensor("embed_norm"), Row[f32, N_CHUNKS, 4])
+      norm = _up(self.f.get_tensor("norm"), Row[f32, N_CHUNKS, 4])
+      output_query = _up(self.f.get_tensor("output_query"), Row[f32, N_CHUNKS, 4])
+      message_queries = _up(self.f.get_tensor("message_queries"), Row[f32, 48, N_CHUNKS, 4])
       if head:
-        embed_w = _up(self.f.get_tensor("model.llm.embed.weight"), Row[bf16, cfg["vocab_size"], N_CHUNKS, 4])
-        u_all = self.f.get_tensor("model.llm.unembed.weight")[: cfg["unpadded_vocab_size"]]
-        v_per = self.vocab_blk * 64
-        u_slice = u_all[rank * v_per : (rank + 1) * v_per]
-        unembed_w = _up(faces_bf16(u_slice, 4), Tile[bf16, self.vocab_blk, 18, 8, 4])
-        if self.bfp8_dense:
-          unembed_w = quantize_bfp8(unembed_w)
+        embed_w = _up(self.f.get_tensor("embed"), Row[bf16, cfg["vocab_size"], N_CHUNKS, 4])
+        u_src = self.f_bfp8 if self.bfp8_dense else self.f
+        u_arr = (
+          u_src.get_tensor("unembed")
+          if self.tp == 1
+          else u_src.get_slice("unembed")[rank * self.vocab_blk : (rank + 1) * self.vocab_blk]
+        )
+        unembed_w = _up(u_arr, Tile[dense_dt, self.vocab_blk, 18, 8, 4])
       else:
         embed_w, unembed_w = None, None
       layers = {i: self.load_layer(i, rank, dev, cl) for i in self.layer_ids}
@@ -238,53 +261,27 @@ class Inkling2Mini:
         l[who + "_fg"] = _desc(Tile[bf16, n * 36, 2, 4, 4], f"l{i}.{who}_fg")
     return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l)
 
-  def get(self, name: str):
-    return self.f.get_tensor("model.llm." + name).float()
-
   def load_layer(self, i: int, rank: int, dev, cl) -> SimpleNamespace:
-    import torch
-
-    def get(name: str) -> torch.Tensor:
-      return self.f.get_tensor(f"model.llm.layers.{i}.{name}")
-
-    def weight_f32(name: str) -> torch.Tensor:
-      return get(name).float()
-
-    def taps(name: str) -> torch.Tensor:
-      return weight_f32(name + ".weight")[:, 0].flip(-1).T
+    f = self.f
+    f_dense = self.f_bfp8 if self.bfp8_dense else self.f
+    pre = f"layers.{i}."
 
     def _up(a, spec: Buffer) -> Buffer:
       return upload_buffer(a, dtype=spec.dtype, shape=spec, device=dev, cluster=cl)
 
-    def slice0(t: torch.Tensor) -> torch.Tensor:
-      n = t.shape[0] // self.tp
-      return t[rank * n : (rank + 1) * n]
-
     full = i not in self.cfg["local_layer_ids"]
-    proj = [faces_bf16(slice0(get(f"attn.{n}.weight")), 2) for n in ("wq_du", "gate_attn", "wk_dv", "wv_dv", "wr_du", "attn_sink_proj")]
-    if full:
-      proj += [faces_bf16(slice0(get(f"attn.{n}_sconv.weight_proj")), 2) for n in "kv"]
-    w13_raw, w2_raw = (get(f"mlp.experts.{n}_weight") for n in ("w13", "w2"))
-    bits = 8 if w13_raw.shape[-1] == 1088 else 4
+    bits = self.expert_bits[i]
     wdt = bfp8 if bits == 8 else bfp4
-    if self.tp == 2:
-      w13_s = w13_raw.reshape(128, 2, 18, 144, -1)[:, :, rank * self.inter_blk : (rank + 1) * self.inter_blk].contiguous()
-      w2_s = w2_raw[:, :, rank * self.inter_t : (rank + 1) * self.inter_t].contiguous()
-    else:
-      w13_s, w2_s = w13_raw, w2_raw
-
+    dense_dt = bfp8 if self.bfp8_dense else bf16
     o_in_l1, r_in_l1 = self._l1_policy(i)
-    wo_all = get("attn.wo_ud.weight")
-    k_cols = wo_all.shape[1] // self.tp
-    wo_s = wo_all[:, rank * k_cols : (rank + 1) * k_cols].contiguous()
     k_per = 24 // self.tp
 
-    bias_src = _up(weight_f32("mlp.gate.bias"), Row[f32, 1, 8])
+    bias_src = _up(f.get_tensor(pre + "bias"), Row[f32, 1, 8])
     (bias,) = Buffer.shard_l1(bias_src, (dev,), lambda _r, _x, _y: 0)
     bias_src.free()
 
     l1_weights: dict[str, Buffer] = dict(bias=bias)
-    router_src = _up(faces_bf16(get("mlp.gate.weight"), 1), Tile[bf16, 8, 16, 9, 1])
+    router_src = _up(f.get_tensor(pre + "router"), Tile[bf16, 8, 16, 9, 1])
     if r_in_l1:
       (router_l1,) = Buffer.shard_l1(router_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 8, ((x * 10 + y) // 8) % 16))
       router_src.free()
@@ -292,8 +289,8 @@ class Inkling2Mini:
     else:
       l1_weights["router"] = router_src
 
-    o_w = faces_bf16(wo_s, 3).reshape(16, 3, 8, k_per, 3, 16, 16).transpose(0, 2, 1, 3, 4, 5, 6)
-    o_src = _up(o_w, Tile[bf16, 16, 8, 3, k_per, 3])
+    o_arr = f.get_tensor(pre + "o") if self.tp == 1 else f.get_slice(pre + "o_tp2")[rank]
+    o_src = _up(o_arr, Tile[bf16, 16, 8, 3, k_per, 3])
     if o_in_l1:
       (o_l1,) = Buffer.shard_l1(
         o_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 16, (x * 10 + y) // 16) if x * 10 + y < 128 else None
@@ -303,45 +300,54 @@ class Inkling2Mini:
     else:
       l1_weights["o"] = o_src
 
-    attn_taps = taps("attn_sconv").reshape(4, 16, 3, 3, 16).transpose(0, 1)
-    mlp_taps = taps("mlp_sconv")
-    if self.tp == 2:
-      mc_t, mc_spec = mlp_taps.reshape(4, 16, 3, 3, 16).transpose(0, 1), Row[f32, 16, 4, 3, 3]
+    if self.tp == 1:
+      qkv_arr = f_dense.get_tensor(pre + "qkv")
+      q_scale_arr = f.get_tensor(pre + "q_scale")
+      r_scale_arr = f.get_tensor(pre + "r_scale")
+      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv"), Row[f32, 72, 4, 2]
+      kv_conv_arr = f.get_tensor(pre + "kv_conv")
+      w13_arr = f.get_tensor(pre + "w13")
+      w2_arr = f.get_tensor(pre + "w2")
     else:
-      mc_t, mc_spec = mlp_taps.reshape(4, 72, 2, 16).transpose(0, 1), Row[f32, 72, 4, 2]
-    kv_c_all = torch.stack([weight_f32(f"attn.{n}_sconv.static_w") if full else taps(f"attn.{n}_sconv") for n in "kv"], 0)
-    kv_c_s = kv_c_all.reshape(2, 4, 8, 128).transpose(1, 2)[:, rank * self.hkv : (rank + 1) * self.hkv].contiguous()
-
-    qkv_t = _up(np.concatenate(proj), Tile[bf16, self.ql.blocks[full], N_CHUNKS, 4, 2])
-    if self.bfp8_dense:
-      qkv_t = quantize_bfp8(qkv_t)
+      qkv_arr = read_block_slices(
+        f_dense,
+        pre + "qkv",
+        (
+          (rank * 48, (rank + 1) * 48),
+          (96 + rank * 48, 96 + (rank + 1) * 48),
+          (192 + rank * 16, 192 + (rank + 1) * 16),
+          (224 + rank * 16, 224 + (rank + 1) * 16),
+          (256 + rank * 6, 256 + (rank + 1) * 6),
+        ),
+        extra=f_dense.get_slice(pre + "qkv_tail_tp2")[rank],
+      )
+      q_scale_arr = f.get_slice(pre + "q_scale")[rank * self.hq : (rank + 1) * self.hq]
+      r_scale_arr = f.get_slice(pre + "r_scale")[rank * self.hq : (rank + 1) * self.hq]
+      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv_tp2"), Row[f32, 16, 4, 3, 3]
+      kv_conv_arr = f.get_slice(pre + "kv_conv")[:, rank * self.hkv : (rank + 1) * self.hkv]
+      w13_arr = f.get_slice(pre + "w13")[:, :, rank * self.inter_blk : (rank + 1) * self.inter_blk]
+      w2_arr = f.get_slice(pre + "w2")[:, :, rank * self.inter_slabs : (rank + 1) * self.inter_slabs]
 
     l: dict[str, Buffer] = dict(
-      qkv=qkv_t,
-      q_scale=_up(slice0(weight_f32("attn.q_l2_clip.scale")), Row[f32, self.hq, 2, 4]),
-      r_scale=_up(slice0(weight_f32("attn.rel_l2_clip.scale")), Row[f32, self.hq]),
-      rel=_up(rel_faces(get("attn.rel_logits_proj.proj")), Tile[bf16, 16, 68]),
-      attn_conv=_up(attn_taps, Row[f32, 16, 4, 3, 3]),
-      mlp_conv=_up(mc_t, mc_spec),
-      kv_conv=_up(kv_c_s, Row[f32, 2, self.hkv, 4, 2, 4]),
-      qkv_norms=_up(torch.stack([weight_f32(f"{n}_input_norm.weight" if full else "attn_norm.weight") for n in "qkv"]), Row[f32, 3, N_CHUNKS, 4]),
-      mlp_norm=_up(weight_f32("mlp_norm.weight"), Row[f32, 1, N_CHUNKS, 4]),
-      w13=_up(w13_s, Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4]),
-      w2=_up(w2_s, Tile[wdt, 128, 36, self.inter_slabs, 12, 4]),
-      mlp_query=_up(self.get(f"attn_res.mlp_queries.{i}"), Row[f32, 1, N_CHUNKS, 4]),
+      qkv=_up(qkv_arr, Tile[dense_dt, self.ql.blocks[full], N_CHUNKS, 4, 2]),
+      q_scale=_up(q_scale_arr, Row[f32, self.hq, 2, 4]),
+      r_scale=_up(r_scale_arr, Row[f32, self.hq]),
+      rel=_up(f.get_tensor(pre + "rel"), Tile[bf16, 16, 68]),
+      attn_conv=_up(f.get_tensor(pre + "attn_conv"), Row[f32, 16, 4, 3, 3]),
+      mlp_conv=_up(mc_arr, mc_spec),
+      kv_conv=_up(kv_conv_arr, Row[f32, 2, self.hkv, 4, 2, 4]),
+      qkv_norms=_up(f.get_tensor(pre + "qkv_norms"), Row[f32, 3, N_CHUNKS, 4]),
+      mlp_norm=_up(f.get_tensor(pre + "mlp_norm"), Row[f32, 1, N_CHUNKS, 4]),
+      w13=_up(w13_arr, Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4]),
+      w2=_up(w2_arr, Tile[wdt, 128, 36, self.inter_slabs, 12, 4]),
+      mlp_query=_up(f.get_tensor(pre + "mlp_query"), Row[f32, 1, N_CHUNKS, 4]),
     )
     if i:
-      l["attn_query"] = _up(self.get(f"attn_res.attn_queries.{i - 1}"), Row[f32, 3 if full else 1, N_CHUNKS, 4])
+      l["attn_query"] = _up(f.get_tensor(pre + "attn_query"), Row[f32, 3 if full else 1, N_CHUNKS, 4])
     if i in self.loop:
-      for who, names in (("akv", ("attn", "k", "v")), ("mlp", ("mlp",))):
-        l[who + "_down"] = _up(
-          np.concatenate([faces_bf16(get(f"controllers.{c}.down_weight"), 4).reshape(36, 8, 4, 16, 16) for c in names]),
-          Tile[bf16, len(names) * 36, 8, 4],
-        )
-        l[who + "_fg"] = _up(
-          np.concatenate([np.stack([faces_bf16(get(f"controllers.{c}.{w}_weight"), 4) for w in ("forget", "gain")], 1) for c in names]),
-          Tile[bf16, len(names) * 36, 2, 4, 4],
-        )
+      for who, n in (("akv", 3), ("mlp", 1)):
+        l[who + "_down"] = _up(f.get_tensor(pre + who + "_down"), Tile[bf16, n * 36, 8, 4])
+        l[who + "_fg"] = _up(f.get_tensor(pre + who + "_fg"), Tile[bf16, n * 36, 2, 4, 4])
     return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l1_weights, **l)
 
   def reset(self, prompt: list[int]):

@@ -35,7 +35,7 @@ from tinybh import (
   unpack,
   where,
 )
-from infserver.models.common import CORES, WEIGHTS_DIR, faces_bf16, zero_tiles
+from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
 # =============================================================================
 # Model & Hardware Constants
@@ -60,7 +60,7 @@ KD_T, VD_T, CONV_K = 8, 8, 4
 CONV_DIM, CONV_T, CONV_BLK = 2 * KH * KD + VH * VD, 640, 160  # 10240 (640 x 16 = 160 x 64)
 
 WEIGHTS_ROOT = WEIGHTS_DIR / "qwen3.8-27b"
-DEFAULT_WEIGHTS = "mixed_bfp4mlp_bfp8down_bfp8attn"
+DEFAULT_WEIGHTS = "bh_packed"
 
 
 def is_full_attn(layer_idx: int) -> bool:
@@ -72,38 +72,27 @@ def softplus(x):
 
 
 # =============================================================================
-# Weight Repacking & Lookup Tables
+# Dequantization (Reference Verification) & Lookup Tables
 # =============================================================================
 
-def repack_kn32_to_n64_k16(arr: np.ndarray) -> np.ndarray:
-  """Byte-exact repack of kn_tiles_32x32_v1 [Kt32, Nt32, 64+4*M] -> [Nt32//2, Kt32*2, 64+4*M] (4 faces of 16x16)."""
-  kt32, nt32, bsz = arr.shape
-  assert nt32 % 2 == 0, f"expected even Nt32, got {nt32}"
-  m = (bsz - 64) // 4
-  exps = arr[:, :, :64].reshape(kt32, nt32 // 2, 2, 2, 2, 16)
-  mants = arr[:, :, 64:].reshape(kt32, nt32 // 2, 2, 2, 2, m)
-  exps = exps.transpose(1, 0, 3, 2, 4, 5).reshape(nt32 // 2, kt32 * 2, 64)
-  mants = mants.transpose(1, 0, 3, 2, 4, 5).reshape(nt32 // 2, kt32 * 2, 4 * m)
-  return np.ascontiguousarray(np.concatenate([exps, mants], axis=-1))
-
-
-def dequant_kn32(arr: np.ndarray, fmt: str) -> np.ndarray:
-  """Dequantize kn_tiles_32x32_v1 [Kt32, Nt32, bsz] into float32 [K, N] matching exact chip values."""
-  kt32, nt32, _ = arr.shape
-  e = arr[:, :, :64].reshape(kt32, nt32, 2, 2, 16, 1).astype(np.int32)
-  if fmt == "bfp8_b":
-    m = arr[:, :, 64:].reshape(kt32, nt32, 2, 2, 16, 16)
+def dequant_n64_k16(arr: np.ndarray, fmt: str) -> np.ndarray:
+  """Dequantize pre-packed Blackhole BFP tiles [Nb, Kt16, 4, 17_or_9, 16] into float32 [K, N]."""
+  nb, kt16 = arr.shape[:2]
+  raw = arr.reshape(nb, kt16, -1)
+  e = raw[:, :, :64].reshape(nb, kt16, 4, 16, 1).astype(np.int32)
+  if fmt in ("bfp8", "bfp8_b"):
+    m = raw[:, :, 64:].reshape(nb, kt16, 4, 16, 16)
     sign = np.where((m & 0x80) != 0, -1.0, 1.0).astype(np.float32)
     val = sign * (m & 0x7F).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - 6)
-  elif fmt == "bfp4_b":
-    mp = arr[:, :, 64:].reshape(kt32, nt32, 2, 2, 16, 8)
-    m = np.empty((kt32, nt32, 2, 2, 16, 16), dtype=np.uint8)
+  elif fmt in ("bfp4", "bfp4_b"):
+    mp = raw[:, :, 64:].reshape(nb, kt16, 4, 16, 8)
+    m = np.empty((nb, kt16, 4, 16, 16), dtype=np.uint8)
     m[..., 0::2], m[..., 1::2] = mp & 0xF, (mp >> 4) & 0xF
     sign = np.where((m & 0x8) != 0, -1.0, 1.0).astype(np.float32)
     val = sign * (m & 0x7).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - 2)
   else:
     raise ValueError(f"unknown bfp fmt {fmt}")
-  return val.transpose(0, 2, 4, 1, 3, 5).reshape(kt32 * 32, nt32 * 32)
+  return np.ascontiguousarray(val.transpose(1, 3, 0, 2, 4).reshape(kt16 * 16, nb * 64))
 
 
 def rope_tables(max_ctx: int) -> tuple[np.ndarray, np.ndarray]:
@@ -628,7 +617,7 @@ __all__ = [
   "HALF_VOCAB", "HALF_VOCAB_BLK", "N_LAYERS", "EPS", "H_Q", "H_KV", "GQA", "HD", "HD_T",
   "ROPE_DIM", "ROPE_HALF_T", "ROPE_THETA", "MAX_MODEL_CTX", "KH", "VH", "GDN_REP", "KD", "VD",
   "KD_T", "VD_T", "CONV_K", "CONV_DIM", "CONV_T", "CONV_BLK", "WEIGHTS_ROOT", "DEFAULT_WEIGHTS",
-  "is_full_attn", "softplus", "repack_kn32_to_n64_k16", "dequant_kn32", "faces_bf16",
+  "is_full_attn", "softplus", "dequant_n64_k16",
   "rope_tables", "causal_mask_table", "row_select_table", "lane_select_table",
   "make_embed_token", "make_centered_rmsnorm", "make_gemv", "make_gemv_res", "make_ba_proj",
   "make_swiglu_gu", "make_qk_centered_partial_rope", "make_kv_cache_append", "make_gqa_gated_attend",

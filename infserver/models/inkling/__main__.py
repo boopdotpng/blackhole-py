@@ -16,7 +16,7 @@ def main():
   ap.add_argument("--check", action="store_true", help="emit-lower all v4 kernels (100%% offline)")
   ap.add_argument("--golden", action="store_true", help="check layers 0, 1, 5 and pass 1 of 6 against golden activations")
   ap.add_argument("--tp", type=int, default=1, choices=(1, 2), help="tensor parallelism (1 or 2 P150 cards)")
-  ap.add_argument("--bfp8", action="store_true", help="quantize BF16 QKV and unembed weights to BFP8 on-device")
+  ap.add_argument("--bfp8", action="store_true", help="use pre-packed BFP8 QKV and unembed weights")
   ap.add_argument("--prompt", default="The capital of France is")
   ap.add_argument("--tokens", type=int, help="to generate (default 24), or golden steps (default 31)")
   ap.add_argument("--max-ctx", type=int, default=1024)

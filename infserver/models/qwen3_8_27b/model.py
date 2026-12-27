@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 from tinybh import Buffer, CommandGraph, Param, bf16, bfp4, bfp8, f32, get_card, get_cluster
 from infserver.backend import SamplingParams
-from infserver.models.common import OfflineGraph, enqueue_op, faces_bf16, upload_buffer, zero_tiles
+from infserver.models.common import OfflineGraph, enqueue_op, read_block_slices, upload_buffer, zero_tiles
 from infserver.models.qwen3_8_27b.kernels import (
   CONV_DIM,
   D,
@@ -38,7 +38,7 @@ from infserver.models.qwen3_8_27b.kernels import (
   VOCAB,
   WEIGHTS_ROOT,
   causal_mask_table,
-  dequant_kn32,
+  dequant_n64_k16,
   is_full_attn,
   lane_select_table,
   make_ba_proj,
@@ -53,7 +53,6 @@ from infserver.models.qwen3_8_27b.kernels import (
   make_kv_cache_append,
   make_qk_centered_partial_rope,
   make_swiglu_gu,
-  repack_kn32_to_n64_k16,
   rope_tables,
   row_select_table,
 )
@@ -94,14 +93,24 @@ class Qwen3_8_27B:
 
     self.weights_dir = WEIGHTS_ROOT / weights_name
     self.safetensors_path = self.weights_dir / "model.safetensors"
-    self.bfp_formats: dict[str, str] = {}
+    self.down_dtypes: dict[int, str] = {}
     if self.safetensors_path.exists():
       with open(self.safetensors_path, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hdr_len))
-      self.bfp_formats = json.loads(hdr["__metadata__"]["blackhole.formats"])
+      meta = hdr.get("__metadata__", {})
+      if not offline and meta.get("format") != "blackhole_packed_v1":
+        raise ValueError(
+          f"Expected blackhole_packed_v1 weights at {self.safetensors_path}, got {meta.get('format')!r}. "
+          "Run `python3 -m infserver.models.pack_weights --model qwen`."
+        )
+      if "down_dtypes" in meta:
+        self.down_dtypes = {int(k): str(v) for k, v in json.loads(meta["down_dtypes"]).items()}
     elif not offline:
-      raise FileNotFoundError(f"Qwen 3.8 27B weights not found: {self.safetensors_path}")
+      raise FileNotFoundError(
+        f"Pre-packed Qwen 3.8 27B weights not found: {self.safetensors_path}. "
+        "Run `python3 -m infserver.models.pack_weights --model qwen`."
+      )
 
     t0 = time.perf_counter()
     if offline:
@@ -123,8 +132,7 @@ class Qwen3_8_27B:
       )
 
   def _down_dtype(self, i: int):
-    fmt = self.bfp_formats.get(f"model.language_model.layers.{i}.mlp.down_proj.weight", "bfp8_b")
-    return bfp8 if fmt == "bfp8_b" else bfp4
+    return bfp8 if self.down_dtypes.get(i, "bfp8") == "bfp8" else bfp4
 
   def _init_rank(self, rank: int, *, head: bool) -> SimpleNamespace:
     dev = self.devices[rank]
@@ -182,26 +190,26 @@ class Qwen3_8_27B:
     row_mask_t = up(row_select_table(), shape=(16,), face=16)
     lane_mask_t = up(lane_select_table(), shape=(16,), face=1)
 
-    f_pt = safe_open(str(self.safetensors_path), framework="pt")
-    f_np = safe_open(str(self.safetensors_path), framework="numpy")
-    final_norm = up(f_pt.get_tensor("model.language_model.norm.weight").float(), shape=(D_BLK, 4), face=1)
+    f = safe_open(str(self.safetensors_path), framework="np")
+    final_norm = up(f.get_tensor("norm"), shape=(D_BLK, 4), face=1)
     if head:
-      emb_full = f_pt.get_tensor("model.language_model.embed_tokens.weight")
-      embed_lo = up(emb_full[:HALF_VOCAB], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
-      embed_hi = up(emb_full[HALF_VOCAB:], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
-      lm_full = f_pt.get_tensor("lm_head.weight")
+      emb_sl = f.get_slice("embed")
+      embed_lo = up(emb_sl[:HALF_VOCAB], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
+      embed_hi = up(emb_sl[HALF_VOCAB:], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
+      lm_sl = f.get_slice("lm_head")
       if tp == 2:
-        lm_slice = lm_full[rank * HALF_VOCAB : (rank + 1) * HALF_VOCAB]
-        lm_head = (up(faces_bf16(lm_slice, 4), dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),)
+        lm_head = (
+          up(lm_sl[rank * HALF_VOCAB_BLK : (rank + 1) * HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
+        )
       else:
         lm_head = (
-          up(faces_bf16(lm_full[:HALF_VOCAB], 4), dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
-          up(faces_bf16(lm_full[HALF_VOCAB:], 4), dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
+          up(lm_sl[:HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
+          up(lm_sl[HALF_VOCAB_BLK:], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
         )
     else:
       embed_lo = embed_hi = lm_head = None
 
-    layers = {i: self._load_layer(i, rank, f_pt, f_np, dev, cl) for i in self.layer_ids}
+    layers = {i: self._load_layer(i, rank, f, dev, cl) for i in self.layer_ids}
     h = Buffer.zeros((D_BLK, 4), f32, device=dev, face=1)
 
     caches = {}
@@ -252,105 +260,88 @@ class Qwen3_8_27B:
       )
     return SimpleNamespace(**base)
 
-  def _load_layer(self, i: int, rank: int, f_pt, f_np, dev, cl) -> SimpleNamespace:
+  def _load_layer(self, i: int, rank: int, f, dev, cl) -> SimpleNamespace:
     tp = self.tp
-    pre = f"model.language_model.layers.{i}."
-    get_pt = lambda name: f_pt.get_tensor(pre + name)
-    get_np = lambda name: f_np.get_tensor(pre + name)
+    pre = f"layers.{i}."
     up = lambda arr, **kw: upload_buffer(arr, device=dev, cluster=cl, **kw)
 
-    wg_raw = get_np("mlp.gate_proj.weight")
-    wu_raw = get_np("mlp.up_proj.weight")
-    n32_mlp = wg_raw.shape[1] // tp
-    wg = repack_kn32_to_n64_k16(wg_raw[:, rank * n32_mlp : (rank + 1) * n32_mlp])
-    wu = repack_kn32_to_n64_k16(wu_raw[:, rank * n32_mlp : (rank + 1) * n32_mlp])
-    w_gu = np.ascontiguousarray(np.stack([wg, wu], axis=1))
-
-    wd_raw = get_np("mlp.down_proj.weight")
-    k32_mlp = wd_raw.shape[0] // tp
-    wd = repack_kn32_to_n64_k16(wd_raw[rank * k32_mlp : (rank + 1) * k32_mlp, :])
+    w_gu = f.get_tensor(pre + "w_gu") if tp == 1 else f.get_slice(pre + "w_gu")[rank * self.inter_blk : (rank + 1) * self.inter_blk]
+    w_down = f.get_tensor(pre + "w_down") if tp == 1 else f.get_slice(pre + "w_down")[:, rank * self.inter_t : (rank + 1) * self.inter_t]
     down_dt = self._down_dtype(i)
 
     base = dict(
       full=is_full_attn(i),
       down_fid=2 if down_dt is bfp8 else 1,
-      in_norm=up(get_pt("input_layernorm.weight").float(), shape=(D_BLK, 4), face=1),
-      post_norm=up(get_pt("post_attention_layernorm.weight").float(), shape=(D_BLK, 4), face=1),
+      in_norm=up(f.get_tensor(pre + "in_norm"), shape=(D_BLK, 4), face=1),
+      post_norm=up(f.get_tensor(pre + "post_norm"), shape=(D_BLK, 4), face=1),
       w_gu=up(w_gu, dtype=bfp4, shape=(self.inter_blk, 2, DT, 4), face=16),
-      w_down=up(wd, dtype=down_dt, shape=(D_BLK, self.inter_t, 4), face=16),
+      w_down=up(w_down, dtype=down_dt, shape=(D_BLK, self.inter_t, 4), face=16),
     )
 
     if is_full_attn(i):
-      q_raw = get_np("self_attn.q_proj.weight")
-      k_raw = get_np("self_attn.k_proj.weight")
-      v_raw = get_np("self_attn.v_proj.weight")
-      o_raw = get_np("self_attn.o_proj.weight")
-      q_heads = q_raw.reshape(160, H_Q, 2, 8, 1088)[:, rank * self.h_q : (rank + 1) * self.h_q]
-      q_only = q_heads[:, :, 0].reshape(160, self.h_q * 8, 1088)
-      g_only = q_heads[:, :, 1].reshape(160, self.h_q * 8, 1088)
-      kv_n32 = self.h_kv * 8
-      k_sl = k_raw[:, rank * kv_n32 : (rank + 1) * kv_n32]
-      v_sl = v_raw[:, rank * kv_n32 : (rank + 1) * kv_n32]
-      w_qkvg = np.ascontiguousarray(np.concatenate([
-        repack_kn32_to_n64_k16(q_only),
-        repack_kn32_to_n64_k16(g_only),
-        repack_kn32_to_n64_k16(k_sl),
-        repack_kn32_to_n64_k16(v_sl),
-      ], axis=0))
-      o_k32 = o_raw.shape[0] // tp
-      w_o = repack_kn32_to_n64_k16(o_raw[rank * o_k32 : (rank + 1) * o_k32, :])
+      if tp == 1:
+        w_qkvg = f.get_tensor(pre + "w_qkvg")
+        w_o = f.get_tensor(pre + "w_o")
+      else:
+        w_qkvg = read_block_slices(
+          f,
+          pre + "w_qkvg",
+          (
+            (rank * 48, (rank + 1) * 48),
+            (96 + rank * 48, 96 + (rank + 1) * 48),
+            (192 + rank * 8, 192 + (rank + 1) * 8),
+            (208 + rank * 8, 208 + (rank + 1) * 8),
+          ),
+        )
+        o_k = self.h_q * HD_T
+        w_o = f.get_slice(pre + "w_o")[:, rank * o_k : (rank + 1) * o_k]
       base |= dict(
         w_qkvg=up(w_qkvg, dtype=bfp8, shape=(self.qkvg_blk, DT, 4), face=16),
         w_o=up(w_o, dtype=bfp8, shape=(D_BLK, self.h_q * HD_T, 4), face=16),
-        q_norm=up(get_pt("self_attn.q_norm.weight").float(), shape=(HD_T,), face=1),
-        k_norm=up(get_pt("self_attn.k_norm.weight").float(), shape=(HD_T,), face=1),
+        q_norm=up(f.get_tensor(pre + "q_norm"), shape=(HD_T,), face=1),
+        k_norm=up(f.get_tensor(pre + "k_norm"), shape=(HD_T,), face=1),
       )
     else:
-      qkv_raw = get_np("linear_attn.in_proj_qkv.weight")
-      z_raw = get_np("linear_attn.in_proj_z.weight")
-      out_raw = get_np("linear_attn.out_proj.weight")
-      qk_n32 = self.kh * (KD // 32)
-      v_n32 = self.vh * (VD // 32)
-      q_sl = qkv_raw[:, rank * qk_n32 : (rank + 1) * qk_n32]
-      k_sl = qkv_raw[:, 64 + rank * qk_n32 : 64 + (rank + 1) * qk_n32]
-      v_sl = qkv_raw[:, 128 + rank * v_n32 : 128 + (rank + 1) * v_n32]
-      z_sl = z_raw[:, rank * v_n32 : (rank + 1) * v_n32]
-      w_qkvz = np.ascontiguousarray(np.concatenate([
-        repack_kn32_to_n64_k16(q_sl),
-        repack_kn32_to_n64_k16(k_sl),
-        repack_kn32_to_n64_k16(v_sl),
-        repack_kn32_to_n64_k16(z_sl),
-      ], axis=0))
-      out_k32 = out_raw.shape[0] // tp
-      w_out = repack_kn32_to_n64_k16(out_raw[rank * out_k32 : (rank + 1) * out_k32, :])
-
-      b_pt = get_pt("linear_attn.in_proj_b.weight")[rank * self.vh : (rank + 1) * self.vh]
-      a_pt = get_pt("linear_attn.in_proj_a.weight")[rank * self.vh : (rank + 1) * self.vh]
-      w_ba = np.ascontiguousarray(np.concatenate([faces_bf16(b_pt, 4), faces_bf16(a_pt, 4)], axis=0))
-
-      cw = get_pt("linear_attn.conv1d.weight").float().squeeze(1).numpy()
-      qk_ch, v_ch = self.kh * KD, self.vh * VD
-      cw_r = np.concatenate([
-        cw[rank * qk_ch : (rank + 1) * qk_ch],
-        cw[2048 + rank * qk_ch : 2048 + (rank + 1) * qk_ch],
-        cw[4096 + rank * v_ch : 4096 + (rank + 1) * v_ch],
-      ], axis=0)
-      cw_t = np.ascontiguousarray(cw_r.reshape(self.conv_blk, 4, 16, 4).transpose(0, 3, 1, 2).reshape(self.conv_blk, 4, 4, 1, 16))
-
-      a_log = get_pt("linear_attn.A_log").float().numpy()[rank * self.vh : (rank + 1) * self.vh]
-      dt_b = get_pt("linear_attn.dt_bias").float().numpy()[rank * self.vh : (rank + 1) * self.vh]
-      a_neg = np.pad(-np.exp(a_log), (0, 64 - self.vh)).reshape(4, 1, 16)
-      dt_pad = np.pad(dt_b, (0, 64 - self.vh)).reshape(4, 1, 16)
-      gnorm = get_pt("linear_attn.norm.weight").float().numpy().reshape(VD_T, 1, 16)
+      if tp == 1:
+        w_qkvz = f.get_tensor(pre + "w_qkvz")
+        w_ba = f.get_tensor(pre + "w_ba")
+        w_out = f.get_tensor(pre + "w_out")
+        conv_w = f.get_tensor(pre + "conv_w")
+        a_neg = f.get_tensor(pre + "A_neg")
+        dt_bias = f.get_tensor(pre + "dt_bias")
+      else:
+        w_qkvz = read_block_slices(
+          f,
+          pre + "w_qkvz",
+          (
+            (rank * 16, (rank + 1) * 16),
+            (32 + rank * 16, 32 + (rank + 1) * 16),
+            (64 + rank * 48, 64 + (rank + 1) * 48),
+            (160 + rank * 48, 160 + (rank + 1) * 48),
+          ),
+        )
+        w_ba = f.get_slice(pre + "w_ba_tp2")[rank]
+        w_out = f.get_slice(pre + "w_out")[:, rank * self.z_t : (rank + 1) * self.z_t]
+        conv_w = read_block_slices(
+          f,
+          pre + "conv_w",
+          (
+            (rank * 16, (rank + 1) * 16),
+            (32 + rank * 16, 32 + (rank + 1) * 16),
+            (64 + rank * 48, 64 + (rank + 1) * 48),
+          ),
+        )
+        a_neg = f.get_slice(pre + "A_neg_tp2")[rank]
+        dt_bias = f.get_slice(pre + "dt_bias_tp2")[rank]
 
       base |= dict(
         w_qkvz=up(w_qkvz, dtype=bfp8, shape=(self.qkvz_blk, DT, 4), face=16),
         w_ba=up(w_ba, dtype=bf16, shape=(2, DT, 4), face=16),
         w_out=up(w_out, dtype=bfp8, shape=(D_BLK, self.z_t, 4), face=16),
-        conv_w=up(cw_t, shape=(self.conv_blk, 4, 4), face=1),
+        conv_w=up(conv_w, shape=(self.conv_blk, 4, 4), face=1),
         A_neg=up(a_neg, shape=(4,), face=1),
-        dt_bias=up(dt_pad, shape=(4,), face=1),
-        gdn_norm=up(gnorm, shape=(VD_T,), face=1),
+        dt_bias=up(dt_bias, shape=(4,), face=1),
+        gdn_norm=up(f.get_tensor(pre + "gdn_norm"), shape=(VD_T,), face=1),
       )
     return SimpleNamespace(**base)
 
@@ -517,39 +508,47 @@ class Qwen3_8_27B:
 # =============================================================================
 
 class RefLayer:
-  """Exact PyTorch FP32 reference for one Qwen 3.8 27B layer using exact dequantized checkpoint weights."""
+  """Exact PyTorch FP32 reference for one Qwen 3.8 27B layer using pre-packed checkpoint weights."""
 
-  def __init__(self, safetensors_path: Path, bfp_formats: dict[str, str], i: int):
+  def __init__(self, safetensors_path: Path, down_dtypes: dict[int, str], i: int):
     import torch
     from safetensors import safe_open
 
     self.i, self.full = i, is_full_attn(i)
-    f_pt = safe_open(str(safetensors_path), framework="pt")
-    f_np = safe_open(str(safetensors_path), framework="numpy")
-    pre = f"model.language_model.layers.{i}."
-    dq = lambda name: torch.from_numpy(dequant_kn32(f_np.get_tensor(pre + name), bfp_formats[pre + name]))
-    self.in_norm = 1.0 + f_pt.get_tensor(pre + "input_layernorm.weight").float()
-    self.post_norm = 1.0 + f_pt.get_tensor(pre + "post_attention_layernorm.weight").float()
-    self.w_gate = dq("mlp.gate_proj.weight")
-    self.w_up = dq("mlp.up_proj.weight")
-    self.w_down = dq("mlp.down_proj.weight")
+    f = safe_open(str(safetensors_path), framework="np")
+    pre = f"layers.{i}."
+    self.in_norm = 1.0 + torch.from_numpy(f.get_tensor(pre + "in_norm").reshape(D))
+    self.post_norm = 1.0 + torch.from_numpy(f.get_tensor(pre + "post_norm").reshape(D))
+    w_gu = f.get_tensor(pre + "w_gu")
+    self.w_gate = torch.from_numpy(dequant_n64_k16(w_gu[:, 0], "bfp4"))
+    self.w_up = torch.from_numpy(dequant_n64_k16(w_gu[:, 1], "bfp4"))
+    self.w_down = torch.from_numpy(dequant_n64_k16(f.get_tensor(pre + "w_down"), down_dtypes.get(i, "bfp8")))
     if self.full:
-      self.w_q = dq("self_attn.q_proj.weight")
-      self.w_k = dq("self_attn.k_proj.weight")
-      self.w_v = dq("self_attn.v_proj.weight")
-      self.w_o = dq("self_attn.o_proj.weight")
-      self.q_norm = 1.0 + f_pt.get_tensor(pre + "self_attn.q_norm.weight").float()
-      self.k_norm = 1.0 + f_pt.get_tensor(pre + "self_attn.k_norm.weight").float()
+      w_qkvg = f.get_tensor(pre + "w_qkvg")
+      wq = torch.from_numpy(dequant_n64_k16(w_qkvg[:96], "bfp8")).reshape(D, H_Q, HD)
+      wg = torch.from_numpy(dequant_n64_k16(w_qkvg[96:192], "bfp8")).reshape(D, H_Q, HD)
+      self.w_q = torch.stack([wq, wg], dim=2).reshape(D, 2 * H_Q * HD)
+      self.w_k = torch.from_numpy(dequant_n64_k16(w_qkvg[192:208], "bfp8"))
+      self.w_v = torch.from_numpy(dequant_n64_k16(w_qkvg[208:224], "bfp8"))
+      self.w_o = torch.from_numpy(dequant_n64_k16(f.get_tensor(pre + "w_o"), "bfp8"))
+      self.q_norm = 1.0 + torch.from_numpy(f.get_tensor(pre + "q_norm").reshape(HD))
+      self.k_norm = 1.0 + torch.from_numpy(f.get_tensor(pre + "k_norm").reshape(HD))
     else:
-      self.w_qkv = dq("linear_attn.in_proj_qkv.weight")
-      self.w_z = dq("linear_attn.in_proj_z.weight")
-      self.w_b = f_pt.get_tensor(pre + "linear_attn.in_proj_b.weight").float().T
-      self.w_a = f_pt.get_tensor(pre + "linear_attn.in_proj_a.weight").float().T
-      self.w_out = dq("linear_attn.out_proj.weight")
-      self.conv_w = f_pt.get_tensor(pre + "linear_attn.conv1d.weight").float().squeeze(1)
-      self.A_neg = -torch.exp(f_pt.get_tensor(pre + "linear_attn.A_log").float())
-      self.dt_bias = f_pt.get_tensor(pre + "linear_attn.dt_bias").float()
-      self.gdn_norm = f_pt.get_tensor(pre + "linear_attn.norm.weight").float()
+      w_qkvz = f.get_tensor(pre + "w_qkvz")
+      self.w_qkv = torch.from_numpy(dequant_n64_k16(w_qkvz[:160], "bfp8"))
+      self.w_z = torch.from_numpy(dequant_n64_k16(w_qkvz[160:], "bfp8"))
+      w_ba = f.get_tensor(pre + "w_ba")
+      unpack_ba = lambda u16: torch.from_numpy(
+        ((u16.astype(np.uint32) << 16).view(np.float32)).transpose(0, 2, 1, 3).reshape(D, 64)[:, :VH].copy()
+      )
+      self.w_b = unpack_ba(w_ba[0])
+      self.w_a = unpack_ba(w_ba[1])
+      self.w_out = torch.from_numpy(dequant_n64_k16(f.get_tensor(pre + "w_out"), "bfp8"))
+      cw = f.get_tensor(pre + "conv_w").reshape(160, 4, 4, 16).transpose(0, 2, 3, 1).reshape(CONV_DIM, 4)
+      self.conv_w = torch.from_numpy(np.ascontiguousarray(cw))
+      self.A_neg = torch.from_numpy(f.get_tensor(pre + "A_neg").reshape(64)[:VH].copy())
+      self.dt_bias = torch.from_numpy(f.get_tensor(pre + "dt_bias").reshape(64)[:VH].copy())
+      self.gdn_norm = torch.from_numpy(f.get_tensor(pre + "gdn_norm").reshape(VD).copy())
 
   def forward(self, x, pos: int, state: dict, cos_np: np.ndarray, sin_np: np.ndarray):
     import torch
@@ -623,7 +622,7 @@ def verify_layers(*, tp: int = 1, weights_name: str = DEFAULT_WEIGHTS):
   max_ctx = 2048
   model = Qwen3_8_27B(tp=tp, max_ctx=max_ctx, weights_name=weights_name, layers=[0, 3], head=False)
   cos_np, sin_np = rope_tables(max_ctx)
-  refs = {i: RefLayer(model.safetensors_path, model.bfp_formats, i) for i in (0, 3)}
+  refs = {i: RefLayer(model.safetensors_path, model.down_dtypes, i) for i in (0, 3)}
   rng = np.random.default_rng(1234)
 
   model.reset_caches()
