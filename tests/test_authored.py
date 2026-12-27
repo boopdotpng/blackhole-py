@@ -371,6 +371,15 @@ class TestAuthored(unittest.TestCase):
     with self.assertRaisesRegex(SFPUError, "each need a result of another"):
       bh.parse_uir(text.replace(" pass=0", " pass=5", 2).replace(" pass=5", " pass=0", 1)).lower(to="select")
 
+  def test_random_dags(self):
+    # Any lane DAG compiles: the pass search splits what the LRegs cannot hold and the frontend spills what Dst cannot.
+    for seed in range(30):
+      faces, ops, outputs = (1, 2, 3)[seed % 3], 6 + seed, 1 + seed % 4
+      with self.subTest(seed=seed):
+        args = [bh.Buffer((faces, 16, 16), bh.f32) for _ in range(2)]
+        kernel = bh.build_kernel(_dag_kernel, *args, cores=1, seed=seed, ops=ops, outputs=outputs)
+        self.assertTrue(kernel.lower().binary.image)
+
   def test_macro_precision(self):
     # Alone before a consumer, a fast exponential is cheapest as its load macro. That form is coarser and the report says so.
     # A macro overwrites its operand, so where the operand is read again the function is compiled into LRegs.
