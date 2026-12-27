@@ -9,3 +9,4 @@ fw/build/
 lean/.lake/
 tinybh/sim/libpredict.so
 
+incorrect-sims/
