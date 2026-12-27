@@ -87,19 +87,19 @@ def attn_fwd(g, q, k, v, *, phases=3):
 def embed_token(g, embed_lo, embed_hi, h):
   half_vocab, d_blk = embed_lo.shape[:2]
   per = d_blk // g.core.count
-  tok = g.param("tok", 0, 2 * half_vocab)
+  tok = g.param("tok")
   b0 = g.core.id * per
   for table, t, hit in ((embed_lo, tok, tok < half_vocab), (embed_hi, tok - half_vocab, tok >= half_vocab)):
     with g.when(hit):
-      raw = table[t.clamp(0, half_vocab - 1), b0:b0 + per].read()
+      raw = table[t, b0:b0 + per].read()
       for i in g.loop(per): h[b0 + i] = raw[i]
   return h
 
 
-def kv_cache_append(g, k_cache, v_cache, qk_rot, qkvg, row_mask, *, h_q, max_ctx=262_144):
-  max_blk, h_kv, chunks = k_cache.shape[:3]
-  kv, pos = g.core.id, g.param("pos", 0, max_ctx)
-  blk = (pos // 16).clamp(0, max_blk - 1)
+def kv_cache_append(g, k_cache, v_cache, qk_rot, qkvg, row_mask, *, h_q):
+  h_kv, chunks = k_cache.shape[1:3]
+  kv, pos = g.core.id, g.param("pos", 0)  # pos // 16 needs pos >= 0. The cache bounds it above
+  blk = pos // 16
   m = row_mask[pos % 16].mcast(to=g.core.all)
   k_new = qk_rot[h_q + kv].read()
   v0 = (2 * h_q + h_kv + kv) * chunks
@@ -114,7 +114,7 @@ def kv_cache_append(g, k_cache, v_cache, qk_rot, qkvg, row_mask, *, h_q, max_ctx
 def inkling_embed(g, table, tokens, gamma, streams):
   chunks = table.shape[1]
   pos = g.param("pos")
-  tok = tokens[pos.clamp(0, tokens.shape[0] - 1)].read(depth=1).scalar(0, clamp=(0, table.shape[0] - 1))
+  tok = tokens[pos].read(depth=1).scalar(0)  # indexing the table clamps the loaded token
   row, c = table[tok].read(depth=1), g.range(chunks)
   inv = ((row[c] * row[c]).sum().sum(c) * (1.0 / (chunks * 64)) + 1e-6).rsqrt().pack()
   for c in g.loop(chunks): streams[0, c] = row[c] * inv * gamma[c].read(depth=1)

@@ -19,6 +19,7 @@ from tinybh.verify import Tensor
 from tests.test_roofline import inner_loop, two_products, tx
 from tests.test_verify import _gdn_probe_data, _ref_gdn, _ref_matmul_peak
 from tinybh.autogen import tensix as tt
+from tinybh.compiler import authored as authored_ir
 from tinybh.compiler.authored import lower_authored
 from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val, load_refs
 from tinybh.compiler.lower import fuse, pass_cost
@@ -102,6 +103,16 @@ def _offset(g, x):
   n = g.param("n", 0, 16)
   out = g.dram(x)
   out[...] = x.read() + bh.splat(n, x.shape).cast(dtypes.f32)
+  return out
+
+
+def _pick(g, x, ids, *, shift=0):
+  p, q, r, free = g.param("p"), g.param("q", 2, 100), g.param("r"), g.param("free")
+  out = g.dram(x[:4])
+  out[0] = x[p + shift].read()
+  out[1] = x[q].read()
+  out[2] = x[ids.read().scalar(0)].read() + bh.splat(free, x.shape[1:]).cast(dtypes.f32)
+  for i in g.loop(2): out[3] = x[2 * (i + 2) - r].read()
   return out
 
 
@@ -518,7 +529,11 @@ class TestAuthored(unittest.TestCase):
         built = kernel.build(*args)
         self.oracle(built, hand.lower(*args, to="trace"))
         self.assertTrue(built.trace.params)
-        self.assertEqual(bh.compare(hand, kernel, *args).verdict, bh.EQUAL)
+        # The hand kernels clamp their indices, the authored ones narrow their params instead: compare on the authored bounds.
+        # embed_token's hand kernel clamps outside its guard, so only probing matches it.
+        bounds = {n: bh.Param(n, "i", bounds=(lo, hi)) for n, lo, hi in built.trace.params}
+        probe = name == "embed_token"
+        self.assertEqual(bh.compare(hand, kernel, *args, probe=probe, **bounds).verdict, bh.PROBED_OK if probe else bh.EQUAL)
         self.assertEqual(bh.audit_precision(kernel, *args), bh.audit_precision(built))
         self.assertEqual(bh.lift_kernel(kernel, *args).shapes, bh.lift_kernel(hand.lower(*args, to="trace")).shapes)
     args, kernel, _ = _slice_args()["inkling_embed"]
@@ -527,6 +542,27 @@ class TestAuthored(unittest.TestCase):
     defined = {x.id: x for o in trace.ops for x in o.dst}
     self.assertTrue(refs)
     self.assertTrue(all(r.id in defined and r.owner is defined[r.id].owner for r in refs))
+
+  def test_param_bounds(self):
+    x, ids = bh.Buffer((8, 16, 16)), bh.Buffer((1, 16, 16), dtypes.i32)
+    for shift in (0, 3, -2):
+      with self.subTest(shift=shift):
+        trace = bh.build_kernel(_pick, x, ids, cores=1, shift=shift).trace
+        # Inferred from the axis, intersected with explicit bounds, or the full range for a param that indexes nothing.
+        # 2 * (i + 2) - r is in [4, 6] - r, so r is in [-1, 4].
+        self.assertEqual(trace.params, (("p", -shift, 7 - shift), ("q", 2, 7), ("r", -1, 4), ("free", -(1 << 31), (1 << 31) - 1)))
+        # Only the loaded scalar is clamped in the kernel.
+        clamps = {id(v): v for o in trace.ops for m in (*o.src, *o.dst) for v in authored_ir._walk(m.offset) if v.op == "clamp"}
+        self.assertEqual([load_refs(v) != () for v in clamps.values()], [True])
+    with self.assertRaisesRegex(IndexError, r"p needs \[0, 8\).*bh.kernel"):
+      g = bh.Graph("direct", cores=1)
+      x = g.input(bh.Buffer((8, 16, 16)))
+      out = g.dram(x[0])
+      out[...] = x[g.param("p")].read()
+      g.build(out)
+    with self.assertRaisesRegex(IndexError, "outside"):
+      g = bh.Graph("modulo", cores=1)
+      g.input(bh.Buffer((8, 16, 16)))[g.param("p", 0) % 16]
 
   def test_build_cache(self):
     tile = bh.l1((4, 16, 16), dtypes.bf16)
@@ -712,6 +748,10 @@ class TestSilicon(unittest.TestCase):
     for got, old in zip((k_out, v_out), cache):
       changed = np.argwhere((got.view(np.uint16) != old.view(np.uint16)).any(axis=(-1, -2)))
       self.assertTrue(set(map(tuple, changed[:, :1])) <= {(1,), (3,)})
+    # pos takes its bounds from the cache, and the host rejects a position past it before anything runs.
+    bufs = [self.upload(x, layout=bh.TILED) for x in data]
+    with self.assertRaisesRegex(ValueError, r"pos=64 outside \[0, 63\]"): _slice_args()["kv_cache_append"][1](*bufs, pos=64)
+    for got, old in zip((b.numpy() for b in bufs[:2]), cache): np.testing.assert_array_equal(got.view(np.uint16), old.view(np.uint16))
 
     table = rng.standard_normal((64, 36, 4, 1, 16)).astype(bf)
     tokens = rng.integers(0, 64, (8, 1, 16)).astype(np.int32)

@@ -124,7 +124,7 @@ class Value:
 
   def __getitem__(self, key):
     if key is Ellipsis: return self
-    with _using(self.g.context): ref = dsl._index(self.ref, key)
+    with _using(self.g.context): ref = dsl._index(self.ref, self.g._fit_key(self.ref, key))
     return replace(self, ref=ref, axes=self.axes | _axes(key))
 
   def __iter__(self):
@@ -270,15 +270,50 @@ class L1(MathOps, Memory):
   def gather(self, **kw): return self.g._move("gather", self, **kw)
   def exchange(self): return self.g._move("exchange", self)
 
-  def scalar(self, index=0, *, clamp=None):
-    """Load one i32/u32 element into an RV32 scalar. `clamp=(lo, hi)` gives it a usable range."""
+  def scalar(self, index=0):
+    """Load one i32/u32 element into an RV32 scalar of unknown range. Indexing a buffer axis with it clamps it to the axis."""
     _explicit("scalar", self, index)
     if self.dtype not in (dtypes.i32, dtypes.u32): raise TypeError("scalar expects an i32/u32 L1 tile")
     if self.transpose or self.row_major: raise TypeError("scalar expects a tiled L1 value")
-    idx, limit = val(index), self.faces * self.rows * 16
+    limit = self.faces * self.rows * 16
+    idx = self.g._fit(val(index), limit - 1)
     if idx.vmin < 0 or idx.vmax >= limit: raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
-    v = node("load_l1", (idx,), self, -(1 << 31), (1 << 31) - 1)
-    return v.clamp(*clamp) if clamp is not None else v
+    return node("load_l1", (idx,), self, -(1 << 31), (1 << 31) - 1)
+
+
+_BIG, _HALF = 1 << 40, 1 << 30
+
+
+def _walk(v):
+  yield v
+  for s in v.src: yield from _walk(s)
+
+
+def _has(v, p): return any(x is p for x in _walk(v))
+
+
+def _solve(ctx, x, p, lo, hi):
+  """The range of param p that keeps x in [lo, hi] for every value of the rest of x. None unless x is monotone in one p."""
+  if x is p: return max(lo, -(1 << 31)), min(hi, (1 << 31) - 1)
+  if x.op in ("add", "sub"):
+    a, b = x.src
+    if _has(a, p) == _has(b, p): return None
+    if x.op == "add":
+      y, (olo, ohi) = (a, ctx.refined_bounds(b)) if _has(a, p) else (b, ctx.refined_bounds(a))
+      return _solve(ctx, y, p, lo - olo, hi - ohi)
+    if _has(a, p):
+      olo, ohi = ctx.refined_bounds(b)
+      return _solve(ctx, a, p, lo + ohi, hi + olo)
+    olo, ohi = ctx.refined_bounds(a)
+    return _solve(ctx, b, p, ohi - hi, olo - lo)
+  if x.op == "mul":
+    a, b = x.src
+    y, c = (a, b.arg) if b.op == "const" else (b, a.arg) if a.op == "const" else (None, 0)
+    return _solve(ctx, y, p, -(-lo // c), hi // c) if c > 0 else None
+  if x.op == "div" and x.src[1].op == "const" and x.src[1].arg > 0:
+    c = x.src[1].arg
+    return _solve(ctx, x.src[0], p, lo * c, hi * c + c - 1)
+  return None
 
 
 def _dtype(x):
@@ -437,7 +472,7 @@ recip, exp, exp2, rsqrt, sigmoid, silu, tanh, gelu, log2, sqrt, log, maximum, mi
 
 class GraphBuilder:
   """Build a concrete worker program. Inputs in declaration order form the launch ABI."""
-  def __init__(self, name, *, grid=None, cores=None, bounds=None):
+  def __init__(self, name, *, grid=None, cores=None, bounds=None, exact=True):
     self.name, self.workers = name, cores
     self.grid, self.cores = launch_config(grid, cores)
     self.context = dsl.Trace(self.grid, self.cores)  # topology and index bounds only
@@ -445,6 +480,8 @@ class GraphBuilder:
     self.nodes, self.scopes, self._cons, self._version = {}, {}, {}, Counter()
     self._depth, self._scope, self._fresh, self._seq = 0, 0, 1, count()
     self._iterations, self._written, self._allocated = [], set(), {}
+    self.narrow = {}  # param name -> [lo, hi] its indices need. The build traces again with these bounds.
+    self.exact, self.provisional = exact, False
 
   @cached_property
   def core(self):
@@ -466,7 +503,8 @@ class GraphBuilder:
     return x
 
   def param(self, name, lo=-(1 << 31), hi=1 << 31):
-    """A launch scalar in [lo, hi), passed by keyword: k(*buffers, name=value)."""
+    """A launch scalar in [lo, hi), passed by keyword: k(*buffers, name=value). bh.kernel narrows the bounds to every buffer
+    axis the param indexes, and the launch checks the value on the host."""
     if self._depth: raise ValueError("declare params outside control flow")
     if not isinstance(name, str) or any(n == name for n, _, _ in self.params): raise ValueError(f"invalid or duplicate param {name!r}")
     if type(lo) is not int or type(hi) is not int or lo < -(1 << 31) or hi > 1 << 31: raise ValueError("param bounds must be RV32 integers")
@@ -474,6 +512,9 @@ class GraphBuilder:
     if (b := self._bounds.get(name)) is not None: lo, hi = max(lo, b[0]), min(hi, b[1])
     if lo > hi: raise ValueError(f"{name}: empty param bounds [{lo}, {hi}]")
     self.params.append((name, lo, hi))
+    if not self.exact and (lo < -_HALF or hi >= _HALF):
+      # While bounds are inferred, half the range lets `p + 1` trace. The last trace has the full range.
+      lo, hi, self.provisional = max(lo, -_HALF), min(hi, _HALF - 1), True
     return param(len(self.params) - 1, name, lo, hi)
 
   def dram(self, shape, dtype=None):
@@ -545,6 +586,39 @@ class GraphBuilder:
     return x
 
   rect = staticmethod(dsl.rect)
+
+  def _fit_key(self, ref, key):
+    keys = key if isinstance(key, tuple) else (key,)
+    out = []
+    for n, k in zip(ref.tiles, keys):
+      if isinstance(k, dsl.BlockSpan): k = slice(k.start, k.stop)
+      if isinstance(k, slice) and isinstance(k.start, Val) and k.step in (None, 1):
+        size = val((n if k.stop is None else k.stop) - k.start)
+        if size.vmin == size.vmax > 0 and (start := self._fit(k.start, n - size.vmin)) is not k.start: k = slice(start, start + size.vmin)
+      elif isinstance(k, Val): k = self._fit(k, n - 1)
+      out.append(k)
+    out += keys[len(out):]
+    return tuple(out) if isinstance(key, tuple) else out[0]
+
+  def _fit(self, x, hi):
+    """Keep a runtime index in [0, hi]. A loaded scalar is clamped in the kernel. A launch param instead narrows its bounds:
+    the trace goes on with a clamp, and bh.kernel traces again with the bounds and no clamp."""
+    if not isinstance(x, Val) or x.op == "const" or (x.vmin >= 0 and x.vmax <= hi): return x
+    if load_refs(x): return x.clamp(0, hi)
+    params = {id(v): v for v in _walk(x) if v.op == "param"}
+    lo_, hi_ = self.context.refined_bounds(x)
+    if (lo_ >= 0 and hi_ <= hi) or self.context.within(x, hi):
+      # In range here, but the param's own bounds may still be wide before inference: a clamp keeps the offset in RV32.
+      if self.exact or not params: return x
+      self.provisional = True
+      return x.clamp(0, hi)
+    if len(params) != 1: return x
+    p, = params.values()
+    r = _solve(self.context, x, p, 0 if lo_ < 0 else -_BIG, hi if hi_ > hi else _BIG)
+    if r is None: return x
+    name, (plo, phi) = p.arg[1], self.narrow.get(p.arg[1], (-(1 << 31), (1 << 31) - 1))
+    self.narrow[name] = max(plo, r[0]), min(phi, r[1])
+    return x.clamp(0, hi)
 
   def range(self, n):
     n = val(n)
@@ -634,6 +708,9 @@ class GraphBuilder:
   def build(self, *outputs):
     if any(not isinstance(x, Memory) or x.g is not self for x in outputs): raise ValueError("return this graph's L1 or DRAM outputs")
     if self._depth: raise ValueError("unclosed region")
+    if self.narrow:
+      raise IndexError("params index buffers beyond their bounds: " + ", ".join(f"{k} needs [{lo}, {hi + 1})" for k, (lo, hi) in self.narrow.items())
+                       + ". Pass the bounds to g.param, or build with bh.kernel, which infers them")
     if not outputs: outputs = tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram")
     ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.nodes), dict(self.scopes),
                          tuple(self.params))
@@ -1362,6 +1439,13 @@ class BuiltKernel:
     if any(not isinstance(b, Buffer) or b.mem is None for b in ins): raise TypeError("launch expects live input buffers")
     card = _card(self.cores, ins) or get_card()
     p = self.lower(*args, grid=card.grid, **scalars)
+    values = []
+    for name, lo, hi in p.params:  # checked before anything is allocated or sent
+      if name not in scalars: raise TypeError(f"{self.__name__}: missing launch scalar {name!r}")
+      v = scalars[name]
+      if isinstance(v, Param): values.append(replace(v, bounds=(lo, hi)))
+      elif type(v) is not int or not lo <= v <= hi: raise ValueError(f"param {name}={v!r} outside [{lo}, {hi}]")
+      else: values.append(v)
     upd = dict(p.updates)
     out = tuple(
       ins[upd[i]] if i in upd else (
@@ -1369,13 +1453,7 @@ class BuiltKernel:
       )
       for i, x in enumerate(p.outputs)
     )
-    reads, writes, values = [x.mem for x in ins], [x.mem for x in out], []
-    for name, lo, hi in p.params:
-      if name not in scalars: raise TypeError(f"{self.__name__}: missing launch scalar {name!r}")
-      v = scalars[name]
-      if isinstance(v, Param): values.append(replace(v, bounds=(lo, hi)))
-      elif type(v) is not int or not lo <= v <= hi: raise ValueError(f"param {name}={v!r} outside [{lo}, {hi}]")
-      else: values.append(v)
+    reads, writes = [x.mem for x in ins], [x.mem for x in out]
     graph.exec(card, p.binary, reads + writes + values, reads=reads, writes=writes, timed=timed, _kernel=p)
     return p.result(out)
 
@@ -1408,8 +1486,16 @@ class Kernel:
     grid, _ = launch_config(grid, self.cores)
     key = (*self._key, grid, tuple(map(_layout, inputs)), bounds)
     if (built := _builds.get(key) if TT_KERNEL_CACHE else None) is None:
-      g = GraphBuilder(self.fn.__name__, grid=grid, cores=self.cores, bounds=dict(bounds))
-      result = self.fn(g, *(None if s is None else g.input(s) for s in inputs), **self.options)
+      def trace(need, exact):
+        g = GraphBuilder(self.fn.__name__, grid=grid, cores=self.cores, bounds=need, exact=exact)
+        return g, self.fn(g, *(None if s is None else g.input(s) for s in inputs), **self.options)
+      # A param that indexes buffers takes the bounds its indices need. Trace until they settle, then once more without clamps.
+      need = dict(bounds)
+      for _ in range(8):
+        g, result = trace(need, False)
+        if not g.narrow: break
+        for k, (lo, hi) in g.narrow.items(): need[k] = (max(lo, need[k][0]), min(hi, need[k][1])) if k in need else (lo, hi)
+      if g.provisional: g, result = trace(need, True)
       built = g.build(*(() if result is None else dsl._tuple(result)))
       if TT_KERNEL_CACHE: _builds[key] = built
     return built
