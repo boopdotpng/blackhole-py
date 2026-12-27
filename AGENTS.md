@@ -1,0 +1,182 @@
+# writing really fast tenstorrent kernels on blackhole, a guide to llms
+
+## high level
+
+There are a few rules / guides in this repo that will make your kernel writing experience much faster and more productive, pay attention:
+
+First, the goal of this repo is to give you (the LLM) the role of "graph compiler". The instruction compiler (reading and turning your UIR into instructions) handles dst allocation, sfpu instruction fusion, config emission, synchronization between cores, noc operations, etc. Your only job is to handle kernel fusion, sharding workloads across many cores (and many devices), and coming up with the most optimal *high level schedule* to run a model and implementing it in the DSL.
+
+The DSL actually just traces Python ops into a 10-op IR (`COPY`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`). You can inspect and edit these graphs as text UIR (`kernel.uir(*specs)` / `bh.print_uir` / `bh.parse_uir`), and they round-trip back to the exact same binary. You generally never need to go below this level, unless you find a bug in the compiler, wildly inefficient lowering for a kernel, etc.
+
+There are four important tools that help with hillclimbing massively:
+
+### formalization vs tensor spec
+When you write or bring up a new model or training loop, write the spec of the model in normal Tensor language (backed by Tinygrad via `bh.Tensor` / `bh.nn` / `bh.function`). `tinybh.verify` lifts either 1 kernel or your entire model graph into symbolic expressions and proves pure-symbolic equivalence (using an e-graph — no numerical probing) against the Tensor spec to catch errors, invalid indexing, wrong masks, or precision deviations before you ever touch a card.
+
+```python
+import tinybh as bh
+from tinybh import dtypes
+
+spec = bh.Buffer((256, 16, 16), dtypes.bf16)
+res = bh.check(activate, lambda x: x.silu(), spec)  # returns CheckResult (EQUAL), raises on DIFFERENT / UNKNOWN / precision violation
+# budget intentional precision tradeoffs explicitly:
+res = bh.check(gemm, lambda a, b: a @ b, a_spec, b_spec, fidelity=2, tf32=False, approx=False, narrow=False)
+# compare two schedules directly (math equivalence + precision & op delta):
+bh.compare(sched_a, sched_b, a_spec, b_spec)
+# verify backward kernels from a forward-only Tensor spec:
+bh.check(bwd_kernel, bh.grad_spec(fwd_fn, return_loss=False), *specs)  # or bh.vjp_spec(fwd_fn)
+```
+
+For primitives not yet lifted by `tinybh.verify` (e.g. `while_loop` scalar recurrences, unordered `route`), verify on silicon against NumPy/PyTorch under `flock /tmp/tt-device.lock`.
+
+### no-device fast sim
+In `tinybh.sim`, there is a GNN that takes a kernel's placed IR and outputs predicted cycles on P150. It predicts a wide variety of kernels with 1-2% average error (and full 64-layer model tok/s within 2%, even across two cards), though it may struggle with very odd schedules or newly-added primitives (`while_loop`, `route`, `channel`, shuffles) until retrained. If you find a kernel that the simulator cannot predict cycle count for accurately, add a self-contained repro to `incorrect-sims/` so the model gets trained on it during the next training run.
+
+```python
+cyc = my_kernel.cycles(*specs)                       # or my_kernel.cycles(*specs, params={"pos": 256})
+cyc = bh.sim.predict_cycles(p_place, params=...)     # on a KernelProgram lowered to "place"
+```
+
+### precision checking (no-device)
+In `tinybh.precision`, there is a tool that audits every UNPACK, FPU, SFPU, PACK, and `Pack_L1_Acc` op in a kernel or whole model graph against the highest precision Blackhole can physically execute for the declared dtypes. It catches accumulation errors, wrong dtypes, truncation vs rounding, accidental TF32 conversion, and FP16/FP8/BFP hardware hazards. Some precision loss is acceptable if you intentionally trade speed for precision (as long as total model error is within spec).
+
+```python
+print(my_kernel.precision(*specs).summary())         # single kernel
+print(bh.precision.analyze(my_kernel, *specs).summary(verbose=True))
+print(bh.precision.trace(model_step, *specs).summary())  # whole multi-kernel model offline
+```
+
+### a quick aside
+The above three utilities run completely offline, without a card. 90%+ of model development and kernel hillclimbing should happen offline before ever loading weights onto a card. Reserve real hardware runs for final accuracy checks, sim discrepancies, and benchmarks — and always wrap hardware commands in `flock /tmp/tt-device.lock` so concurrent runs don't collide on the cards.
+
+### VIZ=1 or 2 (on-device profiling — try to avoid until needed!)
+`VIZ=1` records IR passes, L1/Dst slot lifetimes, KPN sync channels, precision, and disassembly (works offline during `.lower()` too, or with timings on-device). `VIZ=2` adds real hardware performance counters per kernel and per worker (FPU, SFPU, UNPACK, NOC, % busy, cycles) so you can see exactly why a kernel is slow on silicon.
+
+```bash
+VIZ=1 python3 my_script.py                 # writes /tmp/tinybh_viz.pkl (override with VIZ_OUT=...)
+flock /tmp/tt-device.lock env VIZ=2 python3 my_script.py
+python3 -m tinybh.tools.viz                # overview table
+python3 -m tinybh.tools.viz my_kernel --stage all --mem --kpn --precision --workers --grid
+python3 -m tinybh.tools.viz --serve        # local web UI on http://127.0.0.1:8000
+```
+
+## blackhole kernel-writing tips
+
+- **Abuse L1.** Every core has ~1.4 MB of SRAM per core. Keep weights, KV slices, and intermediates resident in L1 across kernels instead of round-tripping to DRAM. For small models/demos, load weights straight into L1 with `bh.Buffer.from_numpy(..., tilize=True, l1=True)` or `bh.Buffer.shard_l1(...)`.
+- **No real FP32 matrix path.** True FP32 arithmetic only runs on the SFPU (`+`, `-`, `*`). Moving FP32 values into the FPU's SrcA/SrcB registers (`@`, `elwadd`, `elwsub`, `elwmul`, `via_srca=True`) silently truncates them to TF32 (10-bit mantissa). Fine if intentional, otherwise a sneaky source of precision loss.
+- **Tilized (`TILED`) vs `ROW_MAJOR`.** Blackhole Tensix math works on native **16×16 faces** (or short `{1, 2, 4, 8}×16` faces), *not* tt-metal's 32×32 tiles. The last two dimensions of a `Buffer` shape are `(H, W)` in elements; earlier dimensions are block axes (so `(4, 1, 16)` is four 1×16 vectors, `(1, 64)` is one 1×64 vector of four faces, and `(32, 48)` packs into physical `(2, 3, 16, 16)` faces). `tilize=True` pads `(H, W)` to face multiples, tracks `valid=(H, W)`, and `.numpy()` strips padding back automatically. `ROW_MAJOR` is contiguous host rows — use it for host I/O or row-major output strips (`pack(..., layout=bh.ROW_MAJOR)`), never for face-indexed math. BFP8/BFP4 require full 16×16 faces (`extra/bfp.py` packs numpy arrays into `(..., 17, 16)` / `(..., 9, 16)` uint8 ready for `layout=bh.TILED`).
+- **Watch Dst pressure.** Dst holds 8 FP32 faces (16 with half-rotation). Holding too many live tiles in Dst forces the compiler to auto-spill to L1 — check `kernel.explain(*specs)` for `auto-spilled` notes.
+- **FPU vs SFPU elementwise.** `a.elwadd(b)`, `a.elwsub(b)`, `a.elwmul(b)` run on the FPU over matching full 16×16 L1 faces (`elwadd`/`elwsub` run at dual-bank ~236 B/cyc; one operand can be `.T`, only the left for `elwsub`). Regular `+`, `-`, `*` run on the SFPU at full FP32.
+- **Fidelity & L1 accumulation.** `a.matmul(b, fidelity=1..4)` (and `elwmul`) scales linearly in cost with phases (`bf16` exact=3, `f16/tf32`=4, `bfp8`=2, `bfp4`=1). Never use `Pack_L1_Acc` with FP16 (hardware NaN/underflow-saturation bug). BF16 `Pack_L1_Acc` accumulates in 7-bit BF16 per slab — accumulate in FP32 L1 scratch (`g.l1(shape, dtypes.f32)`) if you need full precision.
+- **Keep the 5 RISCs overlapped.** Use `g.loop` / `g.blocks` with default `depth=None` on `x.read()` so BRISC/NCRISC/TRISC0–2 pipeline with up to 8 ring slots (set `depth=1` only when tight on L1). Always inspect `kernel.explain(*specs)` to verify ring depths, handshakes, and MOP fast paths.
+
+## dsl reference (fast walkthrough)
+
+### 1. kernels, buffers, and launching
+```python
+import numpy as np
+import tinybh as bh
+from tinybh import dtypes
+
+@bh.kernel                          # all active workers (P150=138 offline); or cores=4 / cores=dev.all
+def activate(g, x, bias, *, fast=False):
+  out = g.dram(x)                   # DRAM output matching x's shape & dtype
+  b = g.eval(bias.read())           # materialize bias in Dst once (stays resident across loop)
+  for i in g.shard(x.shape[0]):     # split leading dim contiguously across workers
+    out[i] = (x[i].read() + b).silu(fast=fast)
+  return out
+
+# Offline descriptors (no card needed):
+x_spec = bh.Buffer((256, 16, 16), dtypes.bf16)   # DRAM descriptor
+b_spec = bh.Buffer((16, 16), dtypes.f32)         # dtype defaults to dtypes.f32
+l_spec = bh.l1((4, 16, 16), dtypes.bf16)         # per-worker L1 input descriptor
+
+# Inspect offline:
+activate.explain(x_spec, b_spec)                 # IR + rings + handshakes + MOP loops + L1 bytes
+print(activate.uir(x_spec, b_spec))              # editable text UIR (round-trips via bh.parse_uir)
+activate.cycles(x_spec, b_spec)                  # GNN cycle estimate
+activate.precision(x_spec, b_spec).summary()     # precision / quirk audit
+k_fast = activate.specialize(fast=True)          # bind static options (after `*`)
+```
+
+**Uploading & sharding data:**
+```python
+w = np.random.randn(4, 32, 48).astype(np.float32)
+buf = bh.Buffer.from_numpy(w, dtypes.bf16, tilize=True)              # DRAM, tilized + padded
+raw_rows = bh.Buffer.from_numpy(w, layout=bh.ROW_MAJOR)              # DRAM, contiguous rows
+buf.numpy()                                                          # un-tilized logical shape (raw=True for faces)
+
+# Direct to worker L1 (great for small L1-resident models / demos):
+rep = bh.Buffer.from_numpy(w[0], dtypes.bf16, tilize=True, l1=True)          # replicate to all workers
+rep4 = bh.Buffer.from_numpy(w[0], dtypes.bf16, tilize=True, cores=4)         # replicate to workers 0..3
+sh = bh.Buffer.shard_l1(w, 0, tilize=True)                                   # shard axis 0 -> worker cid (0..3)
+sh_custom = bh.Buffer.shard_l1(w, [c0, c1], lambda rank, x, y: (rank, x) if x < 4 else None, tilize=True)
+# Also works on an existing DRAM Buffer: bh.Buffer.shard_l1(dram_buf)
+# Read back one worker's L1: sh.numpy(worker=0)
+# Scoped persistent L1 cleanup: with bh.l1_scope(): ...
+
+# BFP8 / BFP4 offline packing (pure NumPy, bit-exact):
+from extra.bfp import pack_bfp8, pack_bfp4, unpack_bfp8, unpack_bfp4
+w_bfp8 = bh.Buffer.from_numpy(pack_bfp8(w, tilize=True), dtypes.bfp8, layout=bh.TILED)
+
+# Replayable multi-kernel graphs & @jit:
+g = bh.CommandGraph()
+t = g.from_numpy(w[0], dtypes.bf16, tilize=True)
+y = activate.enqueue(g, t, b_live)
+cg = g.compile(outputs=y); cg.run(wait=True)
+
+@bh.jit(dynamic=("pos",))           # captures graph once; patches runtime scalar `pos` on replay
+def step(x, pos): return decode(x, pos=pos)
+```
+
+### 2. worker coordinates, parameters, and control flow
+- **Workers:** `g.core.id` (`x * g.grid.rows + y`), `g.core.x`, `g.core.y`, `g.core.row`, `g.core.col`, `g.core.all`, `g.core[1:3]`, `bh.rect(x, y, w, h, root=..., noc=0|1)`.
+- **Launch scalars:** `pos = g.param("pos", 0, max_ctx)` — RV32 int in `[lo, hi)`, passed as keyword `k(*bufs, pos=7)`. Bounds are auto-narrowed from indexed axes and host-checked before launch.
+- **Loops:**
+  - Python `range(n)` unrolls at trace time.
+  - `for i in g.loop(n):` emits a counted device loop (handles `n == 0`).
+  - `for i, s in g.loop(n, carry=dict(acc=bh.zeros((16, 16)), idx=0)): ...; s.next(acc=..., idx=...)` carries Dst tiles and/or RV32 scalars simultaneously; read final values on `s.acc`, `s.idx` after the loop.
+  - `for i, s in g.while_loop(lambda i, s: pred, max_trips=16, carry=...):` tests pure scalar `pred` before each trip up to static `max_trips`.
+  - `for i in g.shard(m)` or `for r, c in g.shard(m, n):` contiguous per-worker sharding.
+  - `for blk in g.blocks(n, size, first=..., last=...):` yields `Span` (`blk.start`, `blk.stop`, `blk.first`, `blk.last`); index leading axes with `x[blk]`.
+  - `k = g.range(n)` creates a lazy reduction axis for inline reductions like `(a[k] @ b[k]).sum(k)` (no movement inside `k`).
+- **Branches & roles:**
+  - `with g.when(pred): ...` + optional `with g.otherwise(): ...` for conditional effects.
+  - `pred.where(a, b)` selects per-worker for a scalar `pred` (branches), or per-element for a lane `pred`.
+  - `with g.role(workers) as rank:` restricts execution to a static worker subset (e.g. producer/consumer channels).
+
+### 3. memory, packing, and communication
+- **Allocations:** `g.dram(shape, dtype)` (shared output), `g.l1(shape, dtype, shared=False)` (per-worker scratch; returning it makes it persistent; `shared=True` lets peers read after `g.barrier`). `x.view(*shape)` reinterprets contiguous leading/face grouping with zero bytes moved.
+- **DMA & packing:**
+  - `x.read(depth=None)` reads DRAM → L1 (BRISC); `out[i] = expr` packs & writes DRAM (NCRISC) or L1 (TRISC2).
+  - `buf[i] += expr` uses hardware `Pack_L1_Acc` (overwrites on first visit, accumulates after).
+  - `v.pack(dtype, to=l1_buf[i], add=pred, round=None, relu=False, layout=bh.TILED, depth=1)` gives explicit control over packing, conditional accumulation, BF16 rounding, ReLU, and `bh.ROW_MAJOR` output strips.
+  - `tile.scalar(i)` loads an RV32 `i32` word from contiguous i32/u32 L1 in face order; `tile.store_l1(i, val)` (or `g.store_l1(tile, i, val)`) stores an RV32 word.
+- **Collectives & peer transfers:**
+  - `x.mcast(to=g.core.row)` (or `g.core.col`, `g.core.all`, `bh.rect(...)`) — all participants must agree on group/root/shape.
+  - `x.send(to=(tx, ty), source=(sx, sy))` — peer-to-peer L1 exchange.
+  - `x.gather(root=(rx, ry), at=slot, count=n)` — gather `n` L1 blocks to `root`.
+  - `x.exchange()` — Ethernet swap with paired card's matching worker.
+  - `x.l1_copy(to=dst)` — bitwise local NoC copy (preserves BFP exponents & int bits).
+  - `g.barrier(group)` publishes `shared=True` L1 as read-only; peers pull with `w.remote_read(peer)` or `w.from_core(x, y).read()`.
+  - `ch = g.channel(shape, dtype, depth=2, src=0, dst=workers)` — bounded typed FIFO per `(src, dst)` pair (`ch.push(x, to=...)`, `ch.pop(from_=...)`); statically checked for deadlocks/mismatches.
+  - `inbox, n = token.route(to_core=expert, capacity=cap, group=g.core.all)` — data-dependent MoE dispatch into bounded per-worker inbox (`inbox[0:n]`).
+
+### 4. math, reductions, and shuffles (lazy DAG)
+Math is pure and lazy (hash-consed, dead math emits nothing, consecutive lane ops auto-fuse into 8-LReg SFPU passes). Use `g.eval(x)` to pin a value in Dst (or `g.eval(x, via_srca=True)` for SrcA unpack), and `x.eval()` to break a lane pass.
+- **FPU (L1 operands, result in Dst):**
+  - `a @ b` / `a.matmul(b, T=False, fidelity=None)` (`.T` allowed on right operand; `acc + a @ b` accumulates in place).
+  - `a.elwadd(b)`, `a.elwsub(b)`, `a.elwmul(b, fidelity=None)` (matching full 16×16 L1 faces; `.T` on one operand, left only for `elwsub`).
+- **SFPU lane ops:** `+`, `-`, `*`, `/`, `-x`, `abs(x)`, comparisons `< <= > >= == !=`, bitwise `& | ^ ~ << >>`, `.maximum(y)`, `.minimum(y)`, `.cast(dt)`, `.bitcast(dt)`, `.trunc()`, `.stoch_round(dt)`.
+  - Transcendentals (`fast=True` opts into cheaper LUT/poly/macro forms): `.recip()`, `.exp()`, `.exp2()`, `.rsqrt()`, `.sigmoid()`, `.silu()`, `.tanh()`, `.gelu()`, plus exact `.log()`, `.log2()`, `.sqrt()`.
+  - Pure sources & coords: `bh.zeros(shape, dt)`, `bh.full(shape, val, dt)`, `bh.splat(rv32_val, shape)`, `bh.stack(*vals)`, `bh.const(val, "name")`, `bh.lane_row()`, `bh.lane_col()`, `bh.lane()`, `bh.sfpu.*` raw intrinsics.
+- **Reductions & broadcasts:**
+  - `x.sum(over=bh.cols)` / `x.max(over=bh.cols)` — row reduce (repeated across 16 cols).
+  - `x.sum(over=bh.rows)` / `x.max(over=bh.rows)` — col reduce (1 row per face).
+  - `x.sum()` / `x.max()` — full reduce to `(1, 16)`.
+  - `x.bcast(row=0)` / `x.bcast(col=0)` / `x.bcast(row=r, col=c)`.
+- **Face shuffles & sorting (unpadded faces):**
+  - `x.shift_rows(by)`, `x.shift_cols(by)` (zero-filled; negative reverses).
+  - `x.swap_adjacent()` (swaps column pairs `2k <-> 2k+1`).
+  - `x.rope(cos, sin)` (interleaved rotary embedding; cos/sin repeated across each pair).
+  - `x.sort(descending=False)` (10-stage row-wise bitonic sort) and `x.sort_step(distance, size, descending=False)`.

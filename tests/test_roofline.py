@@ -1211,6 +1211,50 @@ class TestRoofline(unittest.TestCase):
 
     self.profile("tanh_fast", vector, dtypes.f32, (x,), reference, TRIPS, FACES * 256 // 32, op=fast("tanh"), atol=1e-6)
 
+  def test_shuffles(self):
+    x = np.random.default_rng(19).uniform(-2, 2, (WORKERS, FACES, 16, 16)).astype(np.float32)
+
+    def shift_ref(axis, k):
+      def f(v):
+        y = np.roll(v, k, axis=axis)
+        y.swapaxes(axis, 0)[slice(k) if k >= 0 else slice(k, None)] = 0
+        return y
+      return f
+
+    def sort_step_ref(d):
+      def f(v):
+        p = v[..., np.arange(16) ^ d]
+        return np.where(((np.arange(16) // d) % 2) == 0, np.minimum(v, p), np.maximum(v, p))
+      return f
+
+    for name, fn, ref, cost in [
+      ("swap_adjacent", lambda v: v.swap_adjacent(), lambda v: v[..., np.arange(16) ^ 1], 3),
+      ("shift_cols+3", lambda v: v.shift_cols(3), shift_ref(3, 3), 5),
+      ("shift_cols-5", lambda v: v.shift_cols(-5), shift_ref(3, -5), 20),
+      ("shift_rows+2", lambda v: v.shift_rows(2), shift_ref(2, 2), 5),
+      ("shift_rows-3", lambda v: v.shift_rows(-3), shift_ref(2, -3), 3.25),
+      ("sort_step_1", lambda v: v.sort_step(1, 16), sort_step_ref(1), 3),
+      ("sort_step_4", lambda v: v.sort_step(4, 16), sort_step_ref(4), 24.5),
+      ("sort", lambda v: v.sort(), np.sort, 185),
+    ]:
+      self.issue(name, x, fn, ref, cost)
+
+    def rope_loop(g, a, cos, sin, *, trips):
+      c, s = g.eval(cos), g.eval(sin)
+      for _, st in g.loop(trips, carry=dict(v=a)): st.next(v=st.v.rope(c, s))
+      return st.v.pack()
+
+    rng = np.random.default_rng(20)
+    x4 = rng.uniform(-2, 2, (WORKERS, 4, 16, 16)).astype(np.float32)
+    theta = np.broadcast_to(np.float32(0.01), x4.shape).copy()
+    c, s = np.cos(theta), np.sin(theta)
+    def rope_ref(n):
+      cn, sn = np.cos(n * theta), np.sin(n * theta)
+      rot = x4[..., np.arange(16) ^ 1]
+      rot[..., ::2] *= -1
+      return x4 * cn + rot * sn
+    self.profile("rope", rope_loop, dtypes.f32, (x4, c, s), rope_ref, TRIPS, 380, rtol=1e-4, atol=1e-4)
+
 
 def tx(code):
   return [tt.decode(tt.outline(w)) for ins in code for w in ins.words if w & 3 != 3]
@@ -1630,3 +1674,83 @@ class TestRooflineCodegen(unittest.TestCase):
     field = cfg.PACK.ctx[0].l1_acc
     bit = 1 << (field.shift % 8)
     self.assertEqual([w.data & bit for w in tx(code) if w.op == O.RMWCIB2 and w.word == field.word and w.mask & bit], [0, bit])
+
+  def test_shuffles_and_sort(self):
+    tile = bh.l1((4, 16, 16), dtypes.f32)
+    for name, fn, need_op, single_mop in [
+      ("swap_adjacent", lambda v: v.swap_adjacent(), O.SFPSWAP, True),
+      ("shift_cols_r", lambda v: v.shift_cols(3), O.SFPSHFT2, True),
+      ("shift_cols_l", lambda v: v.shift_cols(-5), O.SFPSHFT2, False),
+      ("shift_rows_d", lambda v: v.shift_rows(2), O.SFPTRANSP, True),
+      ("shift_rows_u", lambda v: v.shift_rows(-3), O.SFPTRANSP, True),
+      ("sort_step", lambda v: v.sort_step(4, 16), O.SFPSWAP, False),
+      ("sort", lambda v: v.sort(), O.SFPSWAP, False),
+    ]:
+      with self.subTest(op=name):
+        p = lower(vector, tile, trips=64, op=fn)
+        self.assertFalse([n for n in p.lowering_notes if "auto-spilled" in n])
+        code = p.assembly[MATH]
+        words = tx(code)
+        self.assertIn(need_op, [w.op for w in words])
+        if single_mop:
+          self.assertEqual(sum(w.op == O.MOP for w in words), 1)
+          self.assertFalse(any(i.op == "blt" for i in code))
+          self.assertEqual(mop_config(code)[0], 64)
+        else:
+          self.assertTrue(any(w.op == O.REPLAY and w.record for w in words))
+          self.assertFalse(any(w.writes_cfg for w in tx(inner_loop(code))))
+
+    @bh.kernel(cores=WORKERS)
+    def rope_loop(g, x, cos, sin):
+      for _, c in g.loop(64, carry=dict(v=x)): c.next(v=c.v.rope(cos, sin))
+      return c.v.pack()
+
+    p = rope_loop.lower(tile, tile, tile)
+    self.assertFalse([n for n in p.lowering_notes if "auto-spilled" in n])
+    words = tx(p.assembly[MATH])
+    self.assertIn(O.SFPSWAP, [w.op for w in words])
+    self.assertIn(tt.MOP(template=1), words)
+
+  def test_rv32_loops_and_l1_words(self):
+    @bh.kernel(cores=1)
+    def scan(g, counts):
+      limit = g.param("limit", 0, 33)
+      out = g.l1((16, 16), dtypes.i32)
+      for i, s in g.while_loop(lambda i, s: (s.total < limit) & (counts.scalar(i) != 0),
+                               max_trips=16, carry=dict(total=0)):
+        out.store_l1(i, s.total)
+        s.next(total=s.total + counts.scalar(i))
+      out.store_l1(16, s.total)
+      return out
+
+    p = scan.lower(bh.l1((16, 16), dtypes.i32))
+    self.assertFalse(tx(p.assembly[MATH]))
+    # Early-exit while_loop emits a conditional branch inside the loop body on BRISC.
+    brisc_ops = [i.op for i in p.assembly[0]]
+    self.assertTrue(any(op in ("beq", "bne", "blt", "bge") for op in brisc_ops))
+    self.assertIn("sw", brisc_ops)
+    self.assertIn("lw", brisc_ops)
+
+  def test_l1_copy_and_channels(self):
+    @bh.kernel(cores=WORKERS)
+    def copy_only(g, x):
+      return x.l1_copy()
+
+    p = copy_only.lower(bh.l1((4, 16, 16), dtypes.bfp8))
+    self.assertTrue(all(o.kind == "COPY" for o in p.ops))
+    for role in (UNPACK, MATH, PACK):
+      self.assertFalse(tx(p.assembly[role]))
+
+    @bh.kernel(cores=3)
+    def fifo(g, x):
+      out = g.dram(x)
+      ch = g.channel((16, 16), x.dtype, depth=2, src=0, dst=g.core[1:])
+      with g.role(0):
+        for i in g.loop(x.shape[0]): ch.push(x[i].read(), to=1 + i % 2)
+      with g.role(g.core[1:]) as rank:
+        for i in g.loop(x.shape[0] // 2): out[2 * i + rank] = ch.pop().silu()
+      return out
+
+    p = fifo.lower(bh.Buffer((16, 16, 16), dtypes.f32))
+    self.assertTrue(any(o.kind == "COPY" and getattr(o.arg, "depth", 0) == 2 for o in p.ops))
+    self.assertTrue(p.binary.image)

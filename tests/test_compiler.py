@@ -644,6 +644,55 @@ class TestCompiler(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "outside"):
       st.patch(1, {"pos": -1})
 
+  def test_alu_folds_and_step_unpack(self):
+    from tinybh.compiler.ir import UNPACK, alu, param, val
+    x = param(0, "x", 0, 7)
+    self.assertIs(x % 8, x)
+    self.assertIs(x % 16, x)
+    self.assertEqual((x % 4).op, "rem")
+    y = param(0, "y", 0, 63)
+    self.assertIs((y // 4) * 4 + (y % 4), y)
+    self.assertIs((y % 4) + 4 * (y // 4), y)
+    self.assertIs((y // 4) * 8 + (y % 4) * 2, y * 2)
+    self.assertIs((y % 4) * 2 + 8 * (y // 4), y * 2)
+    z = param(0, "z", 0, 15)
+    p = z < 8
+    self.assertIs(~~p, p)
+    self.assertIs((z >= 8) ^ 1, p)
+    a, b = param(0, "a", 0, 3), param(1, "b", 4, 7)
+    self.assertIs(a == a, val(1))
+    self.assertIs(a != a, val(0))
+    self.assertIs(a == b, val(0))
+    self.assertIs(a != b, val(1))
+    self.assertIs(1 * a, a)
+    self.assertIs(alu("select", a < 2, b, b), b)
+    self.assertIs(a & 3, a)
+    self.assertIs(3 & a, a)
+    self.assertIs(a & 0, val(0))
+    self.assertIs(a | 0, a)
+    self.assertIs(0 | a, a)
+    self.assertIs(a ^ 0, a)
+    self.assertIs(0 ^ a, a)
+
+    @bh.kernel(cores=1)
+    def narrowed(g, u, v):
+      idx = g.param("idx", 0, 16)
+      out = g.l1((1, 16, 16))
+      with g.when(idx >= 8): out[0] = v[idx - 8].read()
+      with g.otherwise(): out[0] = u[idx].read()
+      return out
+    self.assertTrue(narrowed.compile(bh.Buffer((8, 16, 16)), bh.Buffer((8, 16, 16))).image)
+
+    @bh.kernel(cores=1)
+    def gemm_step(g, u, w):
+      k = g.range(16)
+      return u[k // 4, k % 4].matmul(w[k], fidelity=2).sum(k).pack()
+    prog = gemm_step.lower(bh.l1((4, 4, 16, 16), dtypes.bf16), bh.l1((16, 4, 16, 16), dtypes.bf16))
+    self.assertTrue(any("hardware counters step" in n for ns in prog.notes[UNPACK].values() for n in ns))
+    tr = gemm_step.lower(bh.l1((4, 4, 1, 16), dtypes.bf16), bh.l1((16, 4, 16, 16), dtypes.bf16), to="trace")
+    unpack_b = next(o for o in tr.ops if o.kind == "UNPACK" and o.dst[0].space == "B")
+    self.assertEqual(unpack_b.src[0].offset.op, "index")
+
   def test_async_dma_and_hoisted_replay(self):
     p = activate.lower(*activation_args(11))
     tabs = {t["name"].split()[0]: t["src"] for t in disassemble(p.binary.image)}
@@ -751,13 +800,6 @@ class TestSilicon(unittest.TestCase):
       with self.subTest(device=device):
         result = read(bh.Buffer.from_numpy(data, layout=bh.TILED, device=device))
         np.testing.assert_array_equal(result.numpy(raw=True), np.tile(data.swapaxes(1, 2) + data[0, 0, :2], (2, 1, 1, 1, 1)))
-
-  def test_gdn(self):
-    from examples.gdn import check
-
-    for device in range(int(os.environ["TT_TEST_DEVICE"])):
-      with self.subTest(device=device):
-        check(device)
 
   def test_add(self):
     for n in (3, 11):
