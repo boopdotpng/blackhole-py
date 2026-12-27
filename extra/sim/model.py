@@ -5,7 +5,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_RELS
+from tinybh.sim.graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_RELS
 
 MAGIC = b"BHGRAPH5"
 DIR_RELS = 2 * NUM_RELS  # 5 forward + 5 backward

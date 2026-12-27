@@ -1,3 +1,4 @@
+"""Single-card Blackhole device interface (`Card`), resident firmware boot, DRAM/L1 heaps (`Mem`), and queue dispatch."""
 from __future__ import annotations
 import atexit, collections, contextlib, mmap, os, struct, sys, time
 from dataclasses import dataclass

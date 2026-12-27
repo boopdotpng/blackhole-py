@@ -1,3 +1,8 @@
+"""Offline and on-device Blackhole trace viewer (`VIZ=1` for IR/L1/Dst/precision/disasm; `VIZ=2` adds hardware PMCs).
+
+Run `VIZ=1 python3 ...` to record `/tmp/tinybh_viz.pkl` (override via `VIZ_OUT`), then inspect with
+`python3 -m tinybh.tools.viz [target] [--stage ...] [--mem] [--kpn] [--precision] [--asm] [--workers] [--grid] [--serve]`.
+"""
 from __future__ import annotations
 
 import argparse

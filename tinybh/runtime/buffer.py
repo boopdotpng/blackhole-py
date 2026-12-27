@@ -1,3 +1,8 @@
+"""Device memory descriptors and live buffers (`Buffer`), layouts (`TILED`, `ROW_MAJOR`), and L1 sharding (`ShardPlan`).
+
+Blackhole Tensix math operates on native 16x16 (or short {1,2,4,8}x16) faces rather than 32x32 tiles.
+A `Buffer` without backing device memory is an offline descriptor for tracing/compiling kernels.
+"""
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -290,7 +295,27 @@ class Buffer:
 
   @classmethod
   def from_numpy(cls, arr:np.ndarray, dtype:DType | None=None, device:int | str | Card=0, *,
-                 shape:Shape | None=None, layout=None, face=None, tilize:bool=False) -> Buffer:
+                 shape:Shape | None=None, layout=None, face=None, tilize:bool=False,
+                 l1:bool=False, cores=None) -> Buffer:
+    """Upload a NumPy array to device DRAM (default) or worker L1 (`l1=True` or `cores=...`).
+
+    With `tilize=True`, pads the trailing `(H, W)` axes to native 16x16 (or short) faces.
+    With `l1=True` / `cores=...`, replicates the array into each selected worker's L1 SRAM.
+    """
+    if l1 or cores is not None:
+      if shape is not None: raise ValueError("cannot combine shape override with l1=True")
+      card = cores.card if isinstance(cores, Workers) else get_card(device)
+      if cores is None:
+        sel = "replicate"
+      elif isinstance(cores, Workers):
+        if device not in (0, card): raise ValueError("workers belong to a different device")
+        mask = cores.mask
+        sel = lambda r, x, y, m=mask, rows=card.grid.rows: () if (m >> (x * rows + y) & 1) else None
+      elif type(cores) is int and 0 < cores <= len(card.workers):
+        sel = lambda r, x, y, n=cores, rows=card.grid.rows: () if x * rows + y < n else None
+      else:
+        raise ValueError(f"invalid cores selection {cores!r}")
+      return cls.shard_l1(arr, card, sel, dtype=dtype, layout=layout, face=face, tilize=tilize)
     arr, s = cls.pack_numpy(arr, dtype, shape=shape, layout=layout, face=face, tilize=tilize)
     t = cls.empty(s, device=device)
     if graph := _capture.get(): graph.copy(t.mem, memoryview(arr.tobytes()))
@@ -299,13 +324,21 @@ class Buffer:
 
   @classmethod
   def from_safetensors(cls, file, name:str, *, index=(), **kwargs) -> Buffer:
+    """Upload a safetensors tensor (or slice via `index=`) using `Buffer.from_numpy`."""
     if not hasattr(file, "get_slice"):
       from safetensors import safe_open
       with safe_open(str(file), framework="np") as f: return cls.from_safetensors(f, name, index=index, **kwargs)
     return cls.from_numpy(file.get_slice(name)[index], **kwargs)
 
   @staticmethod
-  def shard_l1(src, cards, select, *, dtype=None, layout=None, face=None, tilize=False):
+  def shard_l1(src, cards=None, select=None, *, dtype=None, layout=None, face=None, tilize=False):
+    """Scatter a NumPy array, safetensors slice, or DRAM Buffer into persistent worker L1.
+
+    - `cards`: a single card (`0`, `dev`) returns one `Buffer | None`; a sequence (`[c0, c1]`) returns a tuple.
+      Defaults to `src.card` for a DRAM `Buffer`, or `0` otherwise.
+    - `select`: `None` shards axis 0 by worker ID (`cid < shape[0]`), `"replicate"` copies the full tensor
+      to every worker, or pass `lambda rank, x, y: key | () | None`.
+    """
     graph = _capture.get() or CommandGraph()
     out = graph.shard_l1(src, cards, select, dtype=dtype, layout=layout, face=face, tilize=tilize)
     if _capture.get() is None and graph.ops: graph.compile().run(wait=True)
@@ -313,13 +346,23 @@ class Buffer:
 
   @classmethod
   def zeros(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None) -> Buffer:
+    """Allocate a zero-initialized DRAM Buffer."""
     return cls.empty(_resolve_spec(shape, dtype, layout, space=AddrSpace.GLOBAL), device=device).zero_()
 
   def zero_(self) -> Buffer:
-    if self.space is AddrSpace.LOCAL: raise NotImplementedError("L1 zero_ requires the v4 compiler")
-    if self.mem is not None:
-      if graph := _capture.get(): graph.copy(self.mem, bytearray(self.nbytes), nbytes=self.nbytes)
-      else: self.card.copy_host(True, self.mem.addr, bytearray(self.nbytes), self.nbytes)
+    """Fill this Buffer's device storage with zeros in place."""
+    if self.mem is None: return self
+    if self.space is AddrSpace.LOCAL:
+      if _capture.get() is not None: raise ValueError("cannot zero_ an L1 buffer during graph capture")
+      self.mem.check()
+      self.card.sync()
+      zeros = bytes(self.nbytes)
+      for cid, w in enumerate(self.card.workers):
+        if self.core_mask is None or (self.core_mask >> cid & 1):
+          self.card.at(w, self.mem.addr).mv[:self.nbytes] = zeros
+      return self
+    if graph := _capture.get(): graph.copy(self.mem, bytearray(self.nbytes), nbytes=self.nbytes)
+    else: self.card.copy_host(True, self.mem.addr, bytearray(self.nbytes), self.nbytes)
     return self
 
   def numpy(self, *, worker:int | None=None, raw:bool=False) -> np.ndarray:

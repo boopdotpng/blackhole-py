@@ -212,12 +212,18 @@ class Value:
 
 
 class Memory(Value):
-  def mcast(self, **kw): return self.g._move("multicast", self, **kw)
+  """A DRAM or L1 buffer handle inside a kernel graph."""
+  def mcast(self, **kw):
+    """Multicast this block from the group root across `to=` (`g.core.row`, `g.core.col`, `g.core.all`, or `bh.rect(...)`)."""
+    return self.g._move("multicast", self, **kw)
   multicast = mcast
 
 
 class DRAM(Memory):
-  def read(self, *, depth=None): return self.g._move("read", self, depth=depth)
+  """A DRAM buffer handle inside a kernel graph."""
+  def read(self, *, depth=None):
+    """Stream this DRAM slice into worker L1 (BRISC DMA). `depth=None` auto-sizes the double/ring buffer (up to 8); `depth=1` disables ring buffering."""
+    return self.g._move("read", self, depth=depth)
 
 
 def _method(name):
@@ -239,9 +245,15 @@ class MathOps(Value):
   __rand__ = __and__
   def __radd__(self, x): return self if type(x) is int and x == 0 else self + x
 
-  def where(self, x, y): return _lane("where", self, x, y)
-  def sum(self, over=None): return _reduce("sum", self, over)
-  def max(self, over=None): return _reduce("max", self, over)
+  def where(self, x, y):
+    """Elementwise select: `x` where this lane predicate is true, else `y`."""
+    return _lane("where", self, x, y)
+  def sum(self, over=None):
+    """Reduce by sum: `over=bh.cols` (row sums), `over=bh.rows` (column sums), `over=None` (scalar 1x16 total), or a `g.range(n)` axis."""
+    return _reduce("sum", self, over)
+  def max(self, over=None):
+    """Reduce by max: `over=bh.cols`, `over=bh.rows`, `over=None` (1x16 total), or a `g.range(n)` axis."""
+    return _reduce("max", self, over)
 
   def _shuffle(self, kind, *args):
     if self.valid: raise ValueError("shuffle expects unpadded faces")
@@ -275,6 +287,7 @@ class MathOps(Value):
     return x
 
   def bcast(self, *, row=None, col=None):
+    """Broadcast a row (`row=0..15`), column (`col=0..15`), or single element (`row=r, col=c`) across each face."""
     shape = self.shape if row is None else (*self.shape[:-2], max(self.shape[-2], 16), self.shape[-1])
     return _math("bcast", (self,), shape, _dtype(self), row=row, col=col)
 
@@ -310,6 +323,7 @@ class MathOps(Value):
     return self._elementwise("elwmul", other, fidelity=fidelity)
 
   def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, layout=TILED, depth=1):  # noqa: A002
+    """Pack Dst math into L1 (`to=` reuses an existing L1 slot; `add=` enables hardware Pack_L1_Acc; `relu=True` clamps <0; `layout=bh.ROW_MAJOR` packs a row strip)."""
     g = to.g if to is not None else self.g
     if g is None: raise TypeError(f"{self!r} is in no graph yet: combine it with a graph value, or pack it to a buffer")
     x = g._bind(self)
@@ -366,13 +380,22 @@ class _Accumulate:
 
 
 class L1(MathOps, Memory):
+  """A worker-local L1 SRAM buffer handle (supports both math ops and NoC/peer transfers)."""
   def __iadd__(self, x): return _Accumulate(x)
 
   @property
-  def T(self): return replace(self, transpose=not self.transpose)
-  def send(self, **kw): return self.g._move("send", self, **kw)
-  def gather(self, **kw): return self.g._move("gather", self, **kw)
-  def exchange(self): return self.g._move("exchange", self)
+  def T(self):
+    """Mark this L1 value for hardware transpose on unpack (valid on the right matmul operand or one FPU elementwise operand)."""
+    return replace(self, transpose=not self.transpose)
+  def send(self, **kw):
+    """Point-to-point NoC exchange of an L1 block with a peer (`to=(x, y)`, `source=(x, y)`)."""
+    return self.g._move("send", self, **kw)
+  def gather(self, **kw):
+    """Gather `count` L1 blocks from peers into `root=(x, y)` at slot `at=`."""
+    return self.g._move("gather", self, **kw)
+  def exchange(self):
+    """Swap this L1 block across Ethernet with the paired card's matching worker."""
+    return self.g._move("exchange", self)
   def l1_copy(self, *, to=None, depth=None):
     """Copy the bytes with the local NoC, including BFP exponents and integer bits."""
     if to is None: return self.g._move("l1_copy", self, depth=depth)
@@ -382,8 +405,12 @@ class L1(MathOps, Memory):
     self.g._emit("l1_copy", (self,), to=to)
     return to
 
-  def remote_read(self, peer, *, depth=None): return self.g._move("remote_read", self, peer=peer, depth=depth)
-  def from_core(self, x, y): return Remote(self, (x, y))
+  def remote_read(self, peer, *, depth=None):
+    """Pull a published `shared=True` L1 block from `peer` (logical worker ID or `(x, y)` coordinate) after `g.barrier(...)`."""
+    return self.g._move("remote_read", self, peer=peer, depth=depth)
+  def from_core(self, x, y):
+    """Bind a `(x, y)` peer coordinate to a published `shared=True` L1 buffer; call `.read()` to pull it."""
+    return Remote(self, (x, y))
 
   def route(self, *, to_core, capacity, group=None):
     """Send one block to a worker. Return this worker's bounded inbox and number of accepted blocks."""
@@ -582,12 +609,17 @@ class _Guard:
   def where(self, x, y): return self.scalar.where(self.lane.where(x, y), y)
 
 
-def zeros(shape, dtype: DType = dtypes.f32): return _math("zero", (), shape, dtype)
+def zeros(shape, dtype: DType = dtypes.f32):
+  """Pure zero-filled Dst tile expression of `shape` and `dtype`."""
+  return _math("zero", (), shape, dtype)
 def full(shape, value, dtype: DType = dtypes.f32):
+  """Pure constant-filled Dst tile expression of `shape` and `dtype`."""
   if type(value) not in (int, float, bool): return zeros(shape, dtype) + value
   expr = sfpu.LConst(float(value) if dtypes.is_float(dtype) else value, dtype)
   return _math("lane", (), shape, dtype, name="full", expr=expr)
-def splat(v, shape=(1, 16)): return _math("splat", (val(v),), shape, dtypes.i32)
+def splat(v, shape=(1, 16)):
+  """Broadcast an RV32 scalar integer `v` into every lane of an `i32` Dst tile."""
+  return _math("splat", (val(v),), shape, dtypes.i32)
 
 
 def stack(*values):
@@ -604,9 +636,15 @@ def const(value, name: str, dtype: DType = dtypes.f32):
   return Lane(sfpu.LConst(float(value) if dtypes.is_float(dtype) else value, dtype, const_name(name)))
 
 
-def lane(): return Lane(sfpu.lane())
-def lane_row(): return Lane(sfpu.lane_row())
-def lane_col(): return Lane(sfpu.lane_col())
+def lane():
+  """Shapeless `i32` lane index within each 4-row SFPU group (0..63)."""
+  return Lane(sfpu.lane())
+def lane_row():
+  """Shapeless `i32` zero-based row coordinate within each face (0..rows-1)."""
+  return Lane(sfpu.lane_row())
+def lane_col():
+  """Shapeless `i32` zero-based column coordinate within each 16-wide face (0..15)."""
+  return Lane(sfpu.lane_col())
 
 
 class _Sfpu:
@@ -664,10 +702,12 @@ class Graph:
     return param(len(self.params) - 1, name, lo, hi)
 
   def dram(self, shape, dtype=None):
+    """Declare a shared DRAM output buffer (same shape/dtype as a Buffer/Value or explicit `(..., H, W)`)."""
     if self._depth: raise ValueError("declare outputs outside control flow")
     return self._emit("dram", (), self._new(DRAM, shape, dtype))
 
   def l1(self, shape, dtype=None, *, shared=False):
+    """Allocate per-worker L1 scratch (`shared=True` allows peers to `remote_read` after `g.barrier`). Returning it makes it persistent."""
     if shared and self._depth: raise ValueError("declare shared L1 outside control flow")
     x = self._emit("l1", (), self._new(L1, shape, dtype), shared=shared)
     if shared: self._shared.add(x.id)
@@ -873,6 +913,7 @@ class Graph:
     return x.clamp(0, hi)
 
   def range(self, n):
+    """Create a positive lazy reduction axis for inline reductions such as `(a[k] @ b[k]).sum(k)`."""
     n = val(n)
     if n.vmin <= 0: raise ValueError("lazy reductions require a positive length")
     return Axis("axis", (), object(), 0, n.vmax - 1, dtypes.i32, length=n)
@@ -899,6 +940,7 @@ class Graph:
     return self.loop(max_trips, carry=carry, _test=cond)
 
   def loop(self, n, *, carry=None, _test=None):
+    """Emit a counted device loop for `0..n-1`. Pass `carry=dict(acc=...)` to carry Dst tiles and/or RV32 scalars across trips (update via `s.next(...)`)."""
     _explicit("loop", n, carry)
     n = val(n)
     values = (carry or {}).values()
@@ -932,6 +974,7 @@ class Graph:
       state._values = dict(zip(carry, loop.results))
 
   def shard(self, *dims):
+    """Partition `prod(dims)` work items contiguously across all active workers and emit the per-worker device loop."""
     if not dims or any(type(n) is not int or n <= 0 for n in dims): raise ValueError("shard expects positive dimensions")
     q, r = divmod(prod(dims), self.cores)
     cid = self.core.id
@@ -942,6 +985,7 @@ class Graph:
       yield flat if len(dims) == 1 else tuple(flat // prod(dims[j + 1:]) % n for j, n in enumerate(dims))
 
   def blocks(self, n, size, *, first=None, last=None):
+    """Yield `Span` slices partitioning `0..n` into optional `first`/`last` peeled blocks, a device loop of `size`-wide blocks, and any short remainder."""
     if any(type(x) is not int or x < 1 for x in (n, size, *(x for x in (first, last) if x is not None))):
       raise ValueError("blocks expects positive static lengths")
     lo, hi = first or 0, n - (last or 0)
@@ -963,6 +1007,7 @@ class Graph:
 
   @contextmanager
   def when(self, pred):
+    """Conditional effect block evaluated per worker on an RV32 scalar predicate; follow optionally with `with g.otherwise():`."""
     _explicit("when", pred)
     branch = Branch(val(pred), [], [self._open()])
     self.body.append(branch)
@@ -970,6 +1015,7 @@ class Graph:
 
   @contextmanager
   def otherwise(self):
+    """Else arm for the immediately preceding `with g.when(pred):` block."""
     if not self.body or not isinstance(b := self.body[-1], Branch) or b.other is not None:
       raise ValueError("otherwise must follow when")
     b.other = []
@@ -1677,10 +1723,27 @@ def _card(cores, buffers):
 
 
 class _Launch:
-  def compile(self, *args, **kw): return self.lower(*args, **kw).binary  # noqa: A003
-  def explain(self, *args, **kw): print(self.lower(*args, **kw).summary())
+  """Shared offline inspection and launch methods for `Kernel` and `BuiltKernel`."""
+  def compile(self, *args, **kw):
+    """Compile and return the worker binary `Program`."""
+    return self.lower(*args, **kw).binary  # noqa: A003
+  def explain(self, *args, **kw):
+    """Print the lowered IR, ring depths, handshakes, and loop fast paths."""
+    print(self.lower(*args, **kw).summary())
+  def uir(self, *args, origins=True, **kw):
+    """Return the editable text UIR of the Stage 1 trace."""
+    from .uir import print_uir
+    return print_uir(self.lower(*args, to="trace", **kw), origins=origins)
+  def precision(self, *args, **kw):
+    """Return the offline `KernelReport` auditing hardware precision and quirks."""
+    return self.lower(*args, to="select", **kw).precision()
+  def cycles(self, *args, params=None, **kw):
+    """Predict device cycles offline using the P150 GNN simulator."""
+    return self.lower(*args, to="place", **kw).cycles(params=params)
   def __call__(self, *args, **scalars): return _launch(self, args, scalars, lambda graph: self._enqueue(graph, args, scalars, False))
-  def enqueue(self, graph, /, *args, timed=False, **scalars): return self._enqueue(graph, args, scalars, timed)
+  def enqueue(self, graph, /, *args, timed=False, **scalars):
+    """Enqueue this kernel onto an explicit `CommandGraph`."""
+    return self._enqueue(graph, args, scalars, timed)
 
 
 class BuiltKernel(_Launch):

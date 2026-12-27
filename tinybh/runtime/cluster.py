@@ -1,3 +1,4 @@
+"""Multi-card topology (`Cluster`), Ethernet link discovery (`EthLink`), and PCIe shared rings (`SharedRing`)."""
 from __future__ import annotations
 import atexit, collections, contextlib, mmap
 from dataclasses import dataclass

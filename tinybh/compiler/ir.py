@@ -1,3 +1,4 @@
+"""10-op worker IR (`COPY`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`), `MemRef`, `Val`, and `KernelProgram`."""
 from __future__ import annotations
 import operator, time
 from collections import defaultdict

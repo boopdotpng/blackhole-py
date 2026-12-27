@@ -1,3 +1,4 @@
+"""Tenstorrent Blackhole kernel DSL, compiler, runtime, verifier, precision auditor, and profiler."""
 from tinybh import autogen, precision, runtime, tools
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Context, ContextVar, TT_GRID, VIZ, getenv
@@ -14,14 +15,14 @@ _compiler_exports = (
 )
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
 _verify_exports = (
-  "CheckResult", "CompareResult", "DIFFERENT", "EQUAL", "LiftedKernel", "PROBED_OK", "PrecisionNote",
+  "CheckResult", "CompareResult", "DIFFERENT", "EQUAL", "LiftedKernel",
   "SpecGraph", "Tensor", "TraceResult", "UNKNOWN", "UOp",
-  "audit_precision", "bind_params", "canonicalize_ranges", "check", "compare", "from_spec", "function",
-  "grad_spec", "lift_kernel", "lower_inline", "lower_model", "lower_spec", "nn", "param", "trace", "vjp_spec",
+  "bind_params", "canonicalize_ranges", "check", "compare", "from_spec", "function",
+  "grad_spec", "lift_kernel", "lower_inline", "lower_model", "lower_spec", "nn", "param", "prove_equal", "trace", "vjp_spec",
 )
 
 def __dir__():
-  return sorted(set(globals()).union(_compiler_exports, _buffer_exports, _verify_exports))
+  return sorted(set(globals()).union(_compiler_exports, _buffer_exports, _verify_exports, ("sim",)))
 
 def __getattr__(name:str):
   value = _resolve(name)
@@ -29,6 +30,9 @@ def __getattr__(name:str):
   return value
 
 def _resolve(name:str):
+  if name == "sim":
+    from tinybh import sim
+    return sim
   if name in _compiler_exports:
     if name in ("RawStreams", "raw_kernel"):
       from tinybh.compiler import emit

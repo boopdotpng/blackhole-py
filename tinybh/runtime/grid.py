@@ -1,3 +1,4 @@
+"""Blackhole Tensix worker grid geometries (`Grid`, `P150`, `P100A`, `P100`, `P300`) and NoC coordinate mapping."""
 from __future__ import annotations
 from dataclasses import dataclass
 from tinybh.arch import GRID_COLS, GRID_ROWS

@@ -10,8 +10,8 @@ import numpy as np
 
 import tinybh as b
 from tinybh import dtypes
-from ..runtime.abi import WALL_CLOCK_HZ
-from ..runtime.sys import visible_cards
+from tinybh.runtime.abi import WALL_CLOCK_HZ
+from tinybh.runtime.sys import visible_cards
 
 _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "f16": dtypes.f16}
 
@@ -1111,7 +1111,7 @@ if __name__ == "__main__":
   total = sum(len(g) for g in gs)
   print(f"generated {len(gs)} groups, {total} kernels across {args.suites}", flush=True)
   if args.offline:
-    from .graph import encode
+    from tinybh.sim.graph import encode
     for g in gs:
       for r in g:
         encode(lower(r))

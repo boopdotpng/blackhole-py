@@ -126,6 +126,40 @@ class TestWeights(unittest.TestCase):
     with self.assertRaises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: -1)
     with self.assertRaises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: () if y else 0).local_shape((14, 19, 37))
 
+  def test_bfp_packer_and_simplified_l1_api(self):
+    from extra.bfp import pack_bfp4, pack_bfp8, unpack_bfp4, unpack_bfp8
+
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(2, 4, 16, 16)).astype(np.float32)
+    p8 = pack_bfp8(x, group=4)
+    self.assertEqual(p8.shape, (2, 4, 17, 16))
+    np.testing.assert_allclose(unpack_bfp8(p8, group=4), x, rtol=0.05, atol=0.05)
+    raw8, spec8 = Buffer.pack_numpy(p8, dtypes.bfp8, layout=TILED)
+    self.assertEqual((raw8.shape, spec8.dtype), ((2, 4, 17, 16), dtypes.bfp8))
+
+    p4 = pack_bfp4(x, group=4)
+    self.assertEqual(p4.shape, (2, 4, 9, 16))
+    np.testing.assert_allclose(unpack_bfp4(p4, group=4), x, rtol=0.35, atol=0.35)
+    raw4, spec4 = Buffer.pack_numpy(p4, dtypes.bfp4, layout=TILED)
+    self.assertEqual((raw4.shape, spec4.dtype), ((2, 4, 9, 16), dtypes.bfp4))
+
+    # Offline mock card check for single-card shard_l1 shorthand, default axis-0 shard, replicate, and g.from_numpy
+    card = object.__new__(tinybh.Card)
+    card.grid, card.name, card.workers = P150, "mock0", tuple(range(P150.workers))
+    card.l1_allocs, card._l1_limits = {}, None
+    card.alloc_host = lambda nb: tinybh.Mem(card, 0, nb, "host", host=type("H", (), {"__setitem__": lambda self, k, v: None})())
+    card.alloc_l1 = lambda nb, mask=None: tinybh.Mem(card, 0, nb, "l1")
+    g = CommandGraph()
+    arr = np.zeros((4, 16, 16), dtype=np.float32)
+    l1_sharded = g.shard_l1(arr, card, tilize=True)
+    self.assertIsInstance(l1_sharded, Buffer)
+    self.assertEqual((l1_sharded.shape, l1_sharded.core_mask), ((16, 16), 0xF))
+    l1_rep = g.from_numpy(arr[0], tilize=True, device=card, l1=True, cores=3)
+    self.assertIsInstance(l1_rep, Buffer)
+    self.assertEqual((l1_rep.shape, l1_rep.core_mask), ((16, 16), 0x7))
+    dram_tmp = g.from_numpy(arr[0], tilize=True, device=card)
+    self.assertEqual((dram_tmp.shape, dram_tmp.mem.space), ((16, 16), "pending"))
+
   @unittest.skipUnless(os.getenv("TT_TEST_DEVICE") == "2", "requires two Blackhole cards")
   def test_two_cards(self):
     a = np.arange(2 * 12 * 19 * 37, dtype=np.float32).reshape(2, 12, 19, 37)

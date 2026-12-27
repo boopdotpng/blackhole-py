@@ -1,3 +1,4 @@
+"""Replayable command graphs (`CommandGraph`, `CompiledGraph`), runtime-patchable `Param`s, and `@jit` capture."""
 from __future__ import annotations
 import collections, inspect, struct
 from contextvars import ContextVar
@@ -372,6 +373,13 @@ class CommandGraph:
     card = get_card(device) if isinstance(device, (int, str)) else device
     return s.replace(mem=self.alloc_dram(card, s.nbytes))
 
+  def from_numpy(self, arr, dtype=None, device=0, *, shape=None, layout=None, face=None, tilize=False, l1=False, cores=None):
+    """Upload a NumPy array into this graph as a temporary DRAM Buffer (or worker L1 with `l1=True`)."""
+    from tinybh.runtime.buffer import Buffer
+    tok = _capture.set(self)
+    try: return Buffer.from_numpy(arr, dtype, device, shape=shape, layout=layout, face=face, tilize=tilize, l1=l1, cores=cores)
+    finally: _capture.reset(tok)
+
   def exec(self, card:Card, prog:Program, args:bytes|Sequence[Mem|int|Param]=b"", *,
            reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str="", _kernel:Any=None):
     for m in (*reads, *writes, *args):
@@ -416,12 +424,19 @@ class CommandGraph:
     self.ops.append(_Op("ring", src.card, "copy", timed, name or "pcie_ring_send", (True, src, nb, ring), (src,), ()))
     self.ops.append(_Op("ring", dst.card, "copy", timed, name or "pcie_ring_recv", (False, dst, nb, ring), (), (dst,)))
 
-  def shard_l1(self, src, cards, select, *, dtype=None, layout=None, face=None, tilize=False):
-    """Scatter host array / safetensors slice / DRAM Buffer into persistent worker L1 across cards."""
+  def shard_l1(self, src, cards=None, select=None, *, dtype=None, layout=None, face=None, tilize=False):
+    """Scatter host array / safetensors slice / DRAM Buffer into persistent worker L1 across one or more cards.
+
+    A single card (`0`, `card`) returns `Buffer | None`; a sequence (`[c0, c1]`) returns `tuple[Buffer | None, ...]`.
+    `select=None` shards axis 0 across workers by worker ID; `select="replicate"` copies the full tensor to every worker.
+    """
     from tinybh.dtype import AddrSpace, dtypes
     from tinybh.runtime.buffer import Buffer, ShardPlan
     from tinybh.runtime.cluster import get_card
-    cards = tuple(get_card(c) for c in cards)
+    if cards is None:
+      cards = src.card if isinstance(src, Buffer) else 0
+    single = isinstance(cards, (int, str, Card))
+    cards = (get_card(cards),) if single else tuple(get_card(c) for c in cards)
     if not cards or len(set(cards)) != len(cards): raise ValueError("expected distinct cards")
     if isinstance(src, Buffer):
       if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
@@ -431,9 +446,21 @@ class CommandGraph:
       shape, dtype, layout = src.shape, src.dtype, src.layout
     else: shape = tuple(src.get_shape()) if hasattr(src, "get_shape") else src.shape
     if dtype in dtypes.bfps: raise ValueError("shard packed BFP as explicit storage bytes")
+    if select == "replicate":
+      make_select = lambda card: (lambda r, x, y: ())
+    elif select is None:
+      min_ndim = 3 if (tilize or (isinstance(src, Buffer) and src.face is not None)) else 2
+      if len(shape) < min_ndim:
+        raise ValueError(f"default axis-0 sharding requires at least {min_ndim} dims for {shape}; use select='replicate' or Buffer.from_numpy(..., l1=True)")
+      n0 = shape[0]
+      make_select = lambda card, n=n0: (lambda r, x, y, rows=card.grid.rows: (cid,) if (cid := x * rows + y) < n else None)
+    elif callable(select):
+      make_select = lambda card: select
+    else:
+      raise TypeError(f"select must be None, 'replicate', or callable, got {select!r}")
     out = []
     for rank, card in enumerate(cards):
-      plan = ShardPlan.build(card.grid, rank, select)
+      plan = ShardPlan.build(card.grid, rank, make_select(card))
       if not plan.groups: out.append(None); continue
       local = plan.local_shape(shape)
       groups, r_mems = [], []
@@ -457,7 +484,7 @@ class CommandGraph:
       self._refs[id(dst.mem.root)] = dst.mem.root
       self.ops.append(_Op("shard", card, "copy", False, "shard_l1", (dst.mem, groups), tuple(r_mems), (dst.mem,)))
       out.append(dst)
-    return tuple(out)
+    return out[0] if single else tuple(out)
 
   def _plan_temps(self, outputs=None) -> tuple[list[Mem], dict[Card, int]]:
     if not self._temps: return [], {}

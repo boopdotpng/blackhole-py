@@ -1,3 +1,4 @@
+"""Disassembler for compiled 5-RISC Blackhole worker binary images (RV32 + inline Tensix opcodes)."""
 from __future__ import annotations
 import struct
 from dataclasses import dataclass, field, fields, is_dataclass

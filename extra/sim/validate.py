@@ -8,9 +8,9 @@ from time import perf_counter_ns
 import numpy as np
 import torch
 
-from .graph import encode
+from tinybh.sim.graph import encode
 from .model import CycleModel, pack_batch
-from .predict import EnsemblePredictor, Predictor, build_library
+from tinybh.sim.predict import EnsemblePredictor, Predictor, build_library
 from .train import lower, read_rows, report, split
 
 
@@ -81,7 +81,7 @@ def validate(rows: list[dict], weights_paths: list[str], *, zero_shot_llama: boo
 if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("models", nargs="+")
-  ap.add_argument("--data", nargs="+", default=[str(Path(__file__).with_name("data") / "card1.jsonl.gz")])
+  ap.add_argument("--data", nargs="+", default=[str(Path(__file__).resolve().parents[2] / "tinybh" / "sim" / "data" / "card1.jsonl.gz")])
   ap.add_argument("--zero-shot-llama", action="store_true")
   args = ap.parse_args()
   validate(read_rows(args.data), args.models, zero_shot_llama=args.zero_shot_llama)

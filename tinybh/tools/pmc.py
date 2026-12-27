@@ -1,3 +1,4 @@
+"""Blackhole Tensix hardware performance counter (PMC) definitions and decoders used by `VIZ=2`."""
 from __future__ import annotations
 import functools, struct
 from tinybh.helpers import getenv, round_up

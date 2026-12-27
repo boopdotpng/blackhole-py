@@ -7,8 +7,8 @@ import numpy as np
 
 import tinybh as b
 from tinybh import dtypes
-from ..runtime.abi import WALL_CLOCK_HZ
-from ..tools import viz
+from tinybh.runtime.abi import WALL_CLOCK_HZ
+from tinybh.tools import viz
 
 _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 

@@ -1,3 +1,4 @@
+"""Small stdlib utilities and environment-backed `ContextVar` flags (`TT_GRID`, `VIZ`, `CACHE_DIR`)."""
 from __future__ import annotations
 import contextlib, ctypes, functools, operator, os
 from typing import Any, ClassVar, Generic, Iterable, TypeVar, overload

@@ -7,8 +7,8 @@ import numpy as np
 
 import tinybh as b
 from tinybh import dtypes
-from ..runtime.abi import WALL_CLOCK_HZ
-from ..tools import viz
+from tinybh.runtime.abi import WALL_CLOCK_HZ
+from tinybh.tools import viz
 
 _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 
@@ -423,7 +423,7 @@ if __name__ == "__main__":
     gs.extend(pmc_sample_rows(args.pmc_from, max_per_fam=args.max_per_fam))
   print(f"generated {len(gs)} groups, {sum(len(g) for g in gs)} kernels", flush=True)
   if args.offline:
-    from .graph import encode
+    from tinybh.sim.graph import encode
     for g in gs:
       for r in g:
         encode(lower(r), params=r.get("params") or None)

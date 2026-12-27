@@ -1,3 +1,4 @@
+"""Blackhole kernel compiler package: specialization caching, disk binary cache, and IR exports."""
 from __future__ import annotations
 import hashlib, os, pickle, struct, tempfile
 from functools import cache

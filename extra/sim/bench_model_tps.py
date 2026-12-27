@@ -8,8 +8,8 @@ import numpy as np
 import tinybh as b
 from tinybh import dtypes
 from infserver.models import qwen3_8_27b as q
-from .predict import DEFAULT_WEIGHTS, EnsemblePredictor, Predictor, build_library
-from ..runtime.abi import WALL_CLOCK_HZ
+from tinybh.sim.predict import DEFAULT_WEIGHTS, EnsemblePredictor, Predictor, build_library
+from tinybh.runtime.abi import WALL_CLOCK_HZ
 
 
 def qwen38_layer_specs(*, tp: int = 1, pos: int = 256, max_blk: int = 64):

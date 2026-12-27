@@ -1,3 +1,4 @@
+"""Data types (`dtypes.f32`, `dtypes.bf16`, `dtypes.bfp8`, ...) and memory address spaces (`AddrSpace`)."""
 from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum, auto

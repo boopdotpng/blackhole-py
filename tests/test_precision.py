@@ -363,6 +363,18 @@ class TestPrecisionAnalysis(unittest.TestCase):
     )
     self.assertEqual(r.returncode, 0)
 
+  def test_kernel_convenience_methods(self):
+    @bh.kernel(cores=1)
+    def fast_silu(g, x):
+      return x.read().silu(fast=True).pack()
+
+    spec = bh.Buffer((16, 16), dtypes.f32)
+    self.assertIn("silu_fast", fast_silu.uir(spec))
+    rep1 = fast_silu.precision(spec)
+    rep2 = bh.precision.analyze(fast_silu, spec)
+    self.assertEqual(rep1.bits_off, rep2.bits_off)
+    self.assertGreater(rep1.bits_off, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

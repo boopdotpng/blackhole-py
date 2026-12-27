@@ -1,3 +1,4 @@
+"""Lightweight RV32IM + Tensix instruction stream assembler (`RV32Builder`, `RInst`) for worker images."""
 from __future__ import annotations
 import struct
 from bisect import bisect_right

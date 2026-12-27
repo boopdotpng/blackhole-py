@@ -1,3 +1,9 @@
+"""Offline hardware precision and quirk auditor for Blackhole kernels and graphs.
+
+Compares every UNPACK, FPU (MVMUL/ELW*), SFPU, PACK, and Pack_L1_Acc operation against
+the highest precision Blackhole can physically execute for the declared buffer dtypes.
+Entry points: `analyze(target, *args)`, `analyze_kernel(p)`, `analyze_graph(g)`, and `trace(fn, *args)`.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -1102,7 +1108,11 @@ def trace(fn, *args, grid=None, **kwargs) -> GraphReport:
   return GraphReport(tuple(reports), dict(launch_counts), len(launches), (), tuple(spec_counts))
 
 
-def analyze(target, *, intermediate_outputs: Iterable[int] = ()) -> KernelReport | GraphReport:
+def analyze(target, *args, grid=None, intermediate_outputs: Iterable[int] = (), **kwargs) -> KernelReport | GraphReport:
+  """Audit hardware precision for a `@bh.kernel`, `BuiltKernel`, `KernelProgram`, `CommandGraph`, `CompiledGraph`, or `@jit`."""
   if isinstance(target, KernelProgram):
     return analyze_kernel(target, intermediate_outputs=intermediate_outputs)
+  if hasattr(target, "lower") and callable(target.lower):
+    p = target.lower(*args, grid=grid, to="select", **kwargs)
+    return analyze_kernel(p, intermediate_outputs=intermediate_outputs)
   return analyze_graph(target)

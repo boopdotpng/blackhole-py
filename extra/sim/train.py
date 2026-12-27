@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from . import collect, llama, randomized
-from .graph import encode
+from tinybh.sim.graph import encode
 from .model import CycleModel, pack_batch, save_weights
 
 
