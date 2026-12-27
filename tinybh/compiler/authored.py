@@ -756,7 +756,7 @@ class Graph:
     if isinstance(x, Value):
       r = x.ref
       # An L1 value is read when its node runs. A pack into it starts a new version, so earlier reads stay distinct.
-      return type(x), r.id, id(r.offset), r.tiles, r.rows, r.block, r.pitch, r.row_pitch, x.transpose, self._version[r.id]
+      return type(x), r.id, self._key(r.offset), r.tiles, r.rows, r.block, r.pitch, r.row_pitch, x.transpose, self._version[r.id]
     if isinstance(x, (tuple, list)): return type(x), tuple(map(self._key, x))
     if isinstance(x, dict): return tuple((k, self._key(v)) for k, v in x.items())
     if isinstance(x, Val): return Val, id(x), tuple(self._version[r.id] for r in load_refs(x))
@@ -1054,7 +1054,7 @@ class _Lower:
   def reads(self, n):
     e = self.nodes[n]
     out = {x.id for x in e.src if isinstance(x, L1)}
-    out.update(r.id for x in e.src for r in load_refs(x))
+    out.update(r.id for x in e.src for r in load_refs(x.offset if isinstance(x, L1) else x))
     if e.op == "fold": out.update(b for m in self.owned(n) for b in self.reads(m))
     return out
 
@@ -1408,7 +1408,9 @@ class _Lower:
   def need(self, xs, everything=False):
     """Lower the deferred reads up to the last one these operands need, in program order."""
     def l1(x):
-      if isinstance(x, L1): yield x.id
+      if isinstance(x, L1):
+        yield x.id
+        yield from l1(x.offset)
       elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, Value))
       elif isinstance(x, (tuple, list)):
         for y in x: yield from l1(y)

@@ -359,7 +359,8 @@ class Emitter(Stream):
     base = 8 * (len(p.inputs) + len(p.outputs))
     self.param_offs = {i: base + 4 * i for i in range(len(p.params))}
     self.indices: dict = {}
-    self.mutable = {o.dst[0].id for o in p.ops if isinstance(o.arg, Store)}
+    # Explicit scratch and updated arguments can change through PACK, a NoC copy or a word store.
+    self.mutable = {x.id for x in p.scratch} | {p.inputs[i].id for _, i in p.updates if p.inputs[i].space == "L1"}
     self.scalar_stack: list[dict] = [{}]
     self.dma_dirty = False
     self.replay = ReplayCache()
@@ -941,6 +942,8 @@ class Emitter(Stream):
       case "load_l1":
         if self.role >= UNPACK: self._finish_tensix()
         else: self._drain_dma()
+        # PACK and NoC writes do not invalidate the RV32's four-line L0 cache.
+        self.emit(RInst("fence"))
         return self.ld(*self.word_addr(v.arg, v.src[0]))
       case "clamp":
         x, lo, hi = v.src

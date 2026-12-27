@@ -176,6 +176,32 @@ class TestSilicon(unittest.TestCase):
       actual = self.keep(pipeline.specialize(depth=depth)(x)).numpy()
       np.testing.assert_array_equal(actual, data + (np.arange(80) % 2)[:, None, None])
 
+  def test_overwritten_l1_words(self):
+    @bh.kernel(cores=1)
+    def reload(g, x, *, dma):
+      w, out = g.l1((16, 16), dtypes.i32), g.l1((2, 1, 16), dtypes.i32)
+      for i in range(2):
+        if dma: x[i].read().l1_copy(to=w)
+        else: w[...] = x[i].read()
+        out[i] = bh.splat(w.scalar())
+      return out
+
+    @bh.kernel(cores=1)
+    def indexed(g, x):
+      k, data = g.l1((1, 16), dtypes.i32), x.read()
+      k.store_l1(0, 1)
+      a = data[k.scalar()] + 1
+      k.store_l1(0, 0)
+      return bh.stack(a, data[k.scalar()] + 1).pack()
+
+    values = np.repeat(np.array([123, 123456], np.int32), 256).reshape(2, 16, 16)
+    x = self.upload(values)
+    for dma in (False, True):
+      out = self.keep(reload.specialize(dma=dma)(x)).numpy(worker=0)
+      np.testing.assert_array_equal(out, values[:, :1])
+    out = self.keep(indexed(self.upload(values.astype(np.float32)))).numpy(worker=0)
+    np.testing.assert_array_equal(out, values[::-1] + 1)
+
   def test_prefix(self):
     for length in (0, 5, 8):
       counts = np.full((16, 16), 2, np.int32)
