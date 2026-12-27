@@ -47,7 +47,8 @@ class Val:
   def __mod__(self, y): return alu("rem", self, y)
   def __lshift__(self, y): return alu("sll", self, y)
   def __rshift__(self, y): return alu("sra", self, y)
-  def __and__(self, y): return alu("and", self, y)
+  # Anything else, such as a lane predicate of the graph frontend, takes over through its reflected operator.
+  def __and__(self, y): return alu("and", self, y) if isinstance(y, (Val, int)) else NotImplemented
   def __or__(self, y): return alu("or", self, y)
   def __xor__(self, y): return alu("xor", self, y)
   def __invert__(self): return alu("xor", self, 1) if self.vmin >= 0 and self.vmax <= 1 else alu("xor", self, -1)
@@ -58,6 +59,12 @@ class Val:
   def __eq__(self, y): return alu("eq", self, y)  # type: ignore[override]
   def __ne__(self, y): return alu("ne", self, y)  # type: ignore[override]
   __radd__, __rmul__, __rand__, __ror__, __rxor__ = __add__, __mul__, __and__, __or__, __xor__
+
+  def where(self, x, y):
+    """Select per worker: x where this scalar predicate holds, else y. Graph math values select by branching."""
+    for v in (x, y):
+      if hasattr(type(v), "_select"): return type(v)._select(self, x, y)
+    return alu("select", self, x, y)
 
   def clamp(self, lo: int, hi: int) -> Val:
     if lo > hi: raise ValueError("empty clamp")

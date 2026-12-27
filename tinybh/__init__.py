@@ -45,9 +45,11 @@ def _resolve(name:str):
     if name in ("print_uir", "parse_uir"):
       from tinybh.compiler import uir
       return getattr(uir, name)
-    if name in ("Graph", "build_kernel", "kernel"):
+    # Shared with the old DSL: inside a @dsl.kernel trace these keep their old meaning, in a graph kernel they build pure math.
+    if name in ("Graph", "build_kernel", "kernel", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "where", "sfpu",
+                *_math_exports):
       from tinybh.compiler import authored
-      return getattr(authored, name)
+      return authored.sfpu_ops if name == "sfpu" else getattr(authored, name)
     from tinybh.compiler import dsl
     return getattr(dsl, name)
   if name in _buffer_exports:

@@ -109,7 +109,7 @@ def _explicit(op, *args):
 
 @dataclass(frozen=True, eq=False, repr=False)
 class Value:
-  g: GraphBuilder
+  g: GraphBuilder | None
   ref: MemRef
   axes: frozenset = frozenset()
   transpose: bool = False
@@ -120,7 +120,7 @@ class Value:
     if hasattr(MemRef, name): return getattr(self.ref, name)
     raise AttributeError(name)
 
-  def __bool__(self): raise TypeError("use g.when or g.where with symbolic values")
+  def __bool__(self): raise TypeError("use g.when(pred) or pred.where(a, b) with symbolic values")
 
   def __getitem__(self, key):
     if key is Ellipsis: return self
@@ -133,6 +133,7 @@ class Value:
 
   def __setitem__(self, key, x):
     dst = self[key]
+    x = _Accumulate(self.g._bind(x.value)) if isinstance(x, _Accumulate) else self.g._bind(x)
     _explicit("write", x, dst)
     if isinstance(x, _Accumulate):
       if dst.dtype is dtypes.f16:
@@ -164,33 +165,54 @@ class DRAM(Memory):
 
 
 def _method(name):
-  def call(self, *args, **kw): return self.g._lane(name, self, *args, **kw)
+  def call(self, *args, **kw): return _lane(name, self, *args, **kw)
   return call
 
 
 class MathOps(Value):
+  """Pure math, written as methods with tinygrad's names: (a + b).exp(), x.maximum(y), x.sum(over=bh.cols), x.cast(dtypes.i32),
+  pred.where(a, b), a @ b. Nothing runs where it is written. An effect that needs it emits it."""
   __add__, __sub__, __mul__, __truediv__, __rsub__, __rtruediv__ = map(
     _method, ("__add__", "__sub__", "__mul__", "__truediv__", "__rsub__", "__rtruediv__"))
   __rmul__ = __mul__
   __neg__, __abs__, __invert__ = map(_method, ("__neg__", "__abs__", "__invert__"))
   __lt__, __le__, __gt__, __ge__, __eq__, __ne__ = map(_method, ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"))
-  __and__, __or__, __xor__, __lshift__, __rshift__ = map(_method, ("__and__", "__or__", "__xor__", "__lshift__", "__rshift__"))
-  __rand__, __ror__, __rxor__ = __and__, __or__, __xor__
+  __or__, __xor__, __lshift__, __rshift__ = map(_method, ("__or__", "__xor__", "__lshift__", "__rshift__"))
+  __ror__, __rxor__ = __or__, __xor__
+  def __and__(self, x): return _Guard(x, self) if isinstance(x, Val) else _lane("__and__", self, x)
+  __rand__ = __and__
   def __radd__(self, x): return self if type(x) is int and x == 0 else self + x
 
-  def where(self, x, y): return self.g.where(self, x, y)
-  def sum(self, over=None): return self.g._reduce("sum", self, over)
-  def max(self, over=None): return self.g._reduce("max", self, over)
+  def where(self, x, y): return _lane("where", self, x, y)
+  def sum(self, over=None): return _reduce("sum", self, over)
+  def max(self, over=None): return _reduce("max", self, over)
 
   def bcast(self, *, row=None, col=None):
     shape = self.shape if row is None else (*self.shape[:-2], max(self.shape[-2], 16), self.shape[-1])
-    return self.g._math("bcast", (self,), shape, row=row, col=col)
+    return _math("bcast", (self,), shape, _dtype(self), row=row, col=col)
+
+  def matmul(self, other, *, T=False, fidelity=None):  # noqa: N803
+    """The FPU product self @ other of two L1 values, in Dst. T=True transposes other. `acc + a @ b` accumulates into acc."""
+    if not isinstance(self, L1) or not isinstance(other, L1) or self.transpose:
+      raise TypeError("matmul multiplies L1 values: pack math operands first, and transpose only the right one")
+    return _math("mma", (self, other), (self.rows * self.faces, 16 * other.faces), T=T ^ other.transpose, fidelity=fidelity)
+  def __matmul__(self, other): return self.matmul(other)
+
+  def elwadd(self, other):
+    """The FPU elementwise sum of two L1 values with full faces, in Dst. Use other.T to transpose it. Its operands pass through
+    SrcA and SrcB, so FP32 inputs are read at TF32 precision. `a + b` is the SFPU add, at FP32."""
+    if not isinstance(self, L1) or not isinstance(other, L1) or self.transpose: raise TypeError("elwadd adds L1 values: pack math operands first")
+    if self.shape != other.shape or self.rows != 16: raise ValueError("elwadd expects matching full faces")
+    return _math("elwadd", (self, other), self.shape, T=other.transpose)
 
   def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, layout=TILED, depth=1):  # noqa: A002
-    _explicit("pack", self, to, add)
-    out = to if to is not None else self.g._new(L1, self.shape, dtype or _dtype(self))
+    g = to.g if to is not None else self.g
+    if g is None: raise TypeError(f"{self!r} is in no graph yet: combine it with a graph value, or pack it to a buffer")
+    x = g._bind(self)
+    _explicit("pack", x, to, add)
+    out = to if to is not None else g._new(L1, x.shape, dtype or _dtype(x))
     if to is None: out = replace(out, ref=replace(out.ref, row_major=layout is ROW_MAJOR, depth=depth))
-    self.g._emit("pack", (self,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, layout=layout, depth=depth)
+    g._emit("pack", (x,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, layout=layout, depth=depth)
     return out
 
 
@@ -199,6 +221,39 @@ for _name in (*dsl.MATH_APPROX, *dsl.MATH_EXACT, "log", "maximum", "minimum", "c
 
 
 class Math(MathOps): pass
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class Free(MathOps):
+  """Math that touches no graph value yet, such as bh.zeros(shape). It joins the graph of the first value or effect it meets."""
+  op: str = ""
+  src: tuple = ()
+  opts: tuple = ()
+
+
+class Lane(sfpu.LaneExpr):
+  """A lane expression with no shape of its own, such as bh.lane_row(). It takes the shape of the math it meets."""
+  __slots__ = ("lane",)
+  def __init__(self, lane): self.lane = lane
+  @property
+  def dtype(self): return self.lane.dtype
+  def _as_lane(self): return self.lane
+  def __repr__(self): return f"Lane({self.lane})"
+  def where(self, x, y): return _lane("where", self, x, y)
+  def maximum(self, x): return _lane("maximum", self, x)
+  def minimum(self, x): return _lane("minimum", self, x)
+  def __and__(self, x): return _Guard(x, self) if isinstance(x, Val) else self._wrapped("__and__", x)
+  def __rand__(self, x): return _Guard(x, self) if isinstance(x, Val) else self._wrapped("__rand__", x)
+
+  def _wrapped(self, name, *args):
+    r = getattr(sfpu.LaneExpr, name)(self, *args)
+    return Lane(r) if isinstance(r, sfpu.LaneExpr) and not isinstance(r, Lane) else r
+
+
+for _name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__or__", "__ror__", "__xor__", "__rxor__", "__lt__", "__gt__",
+              "__le__", "__ge__", "__eq__", "__ne__", "__lshift__", "__rshift__", "__neg__", "__invert__", "__abs__", "__truediv__",
+              "__rtruediv__", "cast", "bitcast", "trunc", "stoch_round"):
+  setattr(Lane, _name, (lambda name: lambda self, *args: self._wrapped(name, *args))(_name))
 
 
 @dataclass(frozen=True)
@@ -245,34 +300,139 @@ class Carry:
     if self._next is not None or updates.keys() != self._values.keys():
       raise ValueError("carry.next must set each carried value exactly once")
     _explicit("carry.next", updates)
-    self._next = tuple(updates[k] for k in self._values)
+    self._next = tuple(self._g._bind(updates[k]) for k in self._values)
     # An effect: the math of the next values is emitted here, in program order.
     self._g._emit("next", self._next)
 
 
+# **** math without a builder: graph nodes where a graph value takes part, free values where none does ****
+
+def _graph(xs):
+  for x in xs:
+    if isinstance(x, Value) and x.g is not None: return x.g
+    if isinstance(x, (tuple, list)) and (g := _graph(x)) is not None: return g
+  return None
+
+
+def _math(op, src, shape, dtype=dtypes.f32, **opts):
+  if (g := _graph(src)) is not None: return g._math(op, tuple(g._bind(x, lanes=op == "lane") for x in src), shape, dtype, **opts)
+  s = dsl._allocation(shape, dtype)
+  return Free(None, MemRef(-1, "Free", s.tiles, s.dtype, s.face[0], valid=s.valid, block=s.block), op=op, src=tuple(src), opts=tuple(opts.items()))
+
+
+def _lane(name, *args, **kw):
+  xs = [x for x in args if isinstance(x, MathOps)]
+  if not xs:
+    lanes = [x.lane if isinstance(x, Lane) else x for x in args]
+    if name in ("where", "maximum", "minimum"): r = getattr(sfpu, name)(*lanes)
+    elif name.startswith("sfpu."): r = getattr(sfpu, name[5:])(*lanes, **kw)
+    else: r = getattr(lanes[0], name)(*lanes[1:], **kw)
+    return Lane(r) if isinstance(r, sfpu.LaneExpr) else r
+  if {x.rows for x in xs} == {1, 16}:
+    args = tuple(x.bcast(row=0) if isinstance(x, MathOps) and x.rows == 1 else x for x in args)
+    xs = [x for x in args if isinstance(x, MathOps)]
+  # Use the SFPU's own promotion rules, including scalar branches of where.
+  lanes = [sfpu.LParam(i, _dtype(x)) if isinstance(x, MathOps) else x.lane if isinstance(x, Lane) else x for i, x in enumerate(args)]
+  if name in ("where", "maximum", "minimum"): dtype = getattr(sfpu, name)(*lanes).dtype
+  elif name.startswith("sfpu."): dtype = getattr(sfpu, name[5:])(*lanes, **kw).dtype
+  elif name.startswith("__") or name in ("cast", "bitcast"): dtype = getattr(lanes[0], name)(*lanes[1:]).dtype
+  else: dtype = _dtype(xs[0])
+  return _math("lane", args, max(xs, key=lambda x: x.faces).shape, dtype, name=name, **kw)
+
+
+def _reduce(op, x, over):
+  if isinstance(over, Axis):
+    if over.arg not in x.axes: raise ValueError("reduction axis does not occur in the expression")
+    return x.g._math("fold", (x,), x.shape, _dtype(x), axes=x.axes - {over.arg}, axis=over, kind=op)
+  shape = x.shape
+  if over is None: shape = (1, 16)
+  elif over == dsl.rows and x.rows != 1:
+    shape = (*x.shape[:-2], *((x.shape[-2] // 16,) if x.shape[-2] > 16 else ()), 1, x.shape[-1])
+  return _math("reduce", (x,), shape, _dtype(x), kind=op, over=over)
+
+
+def _select(p, x, y):
+  """Select per worker on a scalar predicate: the graph branches, and each arm computes only its own math."""
+  if isinstance(x, (int, float)): x = full(y.shape, x)
+  if isinstance(y, (int, float)): y = full(x.shape, y)
+  if not isinstance(x, MathOps) or not isinstance(y, MathOps): raise TypeError("a scalar where selects math values or numbers")
+  if x.shape != y.shape or _dtype(x) is not _dtype(y): raise ValueError("scalar where needs matching shapes and dtypes")
+  return _math("select", (val(p), x, y), x.shape, _dtype(x))
+
+
+MathOps._select = Lane._select = staticmethod(_select)
+
+
 @dataclass(frozen=True)
 class _Guard:
+  """A scalar predicate and a lane predicate: (kt == qt) & (bh.lane_row() < bh.lane_col())."""
   scalar: Val
-  lane: sfpu.LaneExpr | MathOps
+  lane: Lane | MathOps
+
+  def where(self, x, y): return self.scalar.where(self.lane.where(x, y), y)
 
 
-class _Predicate(Val):
-  def __and__(self, other):
-    if isinstance(other, (sfpu.LaneExpr, MathOps)): return _Guard(self, other)
-    return super().__and__(other)
+# **** sources and constants. bh.zeros and the rest dispatch: inside an old DSL trace they keep their old meaning ****
+
+def _old(): return dsl._current.get(None) is not None
 
 
-def _comparison(fn):
-  def compare(self, other):
-    p = fn(self, other)
-    return _Predicate(p.op, p.src, p.arg, p.vmin, p.vmax)
-  return compare
+def zeros(shape, dtype: DType = dtypes.f32):
+  """Zeros of `shape`. In a graph kernel this is pure math. Inside a @dsl.kernel trace it is a zeroed accumulator."""
+  return dsl.zeros(shape, dtype) if _old() else _math("zero", (), shape, dtype)
 
 
-class _Index(Val):
-  # Val.__and__ only accepts RV32 integers. Keep mixed predicates in the
-  # frontend until where() separates the scalar guard and lane condition.
-  __eq__, __ne__, __lt__, __le__, __gt__, __ge__ = map(_comparison, (Val.__eq__, Val.__ne__, Val.__lt__, Val.__le__, Val.__gt__, Val.__ge__))
+def full(shape, value: float, dtype: DType = dtypes.f32):
+  return dsl.full(shape, value, dtype) if _old() else zeros(shape, dtype) + value
+
+
+def splat(v, shape=(1, 16)):
+  """An i32 value holding the RV32 scalar `v` in every lane."""
+  return dsl.splat(v, shape) if _old() else _math("splat", (val(v),), shape, dtypes.i32)
+
+
+def stack(*values):
+  """Stack matching math values along a new leading axis."""
+  if _old(): return dsl.stack(*values)
+  if not values or any(not isinstance(x, MathOps) for x in values): raise TypeError("stack expects math values")
+  x = values[0]
+  if any(v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values): raise ValueError("stack needs matching values")
+  return _math("stack", values, (len(values), *x.shape), _dtype(x))
+
+
+def lane(): return dsl.lane() if _old() else Lane(sfpu.lane())
+def lane_row(): return dsl.lane_row() if _old() else Lane(sfpu.lane_row())
+def lane_col(): return dsl.lane_col() if _old() else Lane(sfpu.lane_col())
+
+
+def where(p, x, y):
+  if not _old() and any(isinstance(v, (MathOps, Lane, _Guard)) for v in (p, x, y)): raise TypeError("in a graph kernel, write pred.where(x, y)")
+  return dsl.where(p, x, y)
+
+
+class _Sfpu:
+  """The raw SFPU intrinsics of compiler/sfpu.py: bh.sfpu.exexp(x), bh.sfpu.lut6(x, slopes, offsets)."""
+  def __getattr__(self, name):
+    fn = getattr(sfpu, name)
+    if not callable(fn) or isinstance(fn, type): return fn
+    def intrinsic(*args, **kw): return getattr(dsl.sfpu, name)(*args, **kw) if _old() else _lane(f"sfpu.{name}", *args, **kw)
+    return intrinsic
+
+
+sfpu_ops = _Sfpu()
+
+
+def _function(name):
+  old = getattr(dsl, name)
+  def fn(x, *args, **kw):
+    if not _old() and isinstance(x, (MathOps, Lane)): raise TypeError(f"in a graph kernel, write x.{name}(...)")
+    return old(x, *args, **kw)
+  fn.__name__, fn.__doc__ = name, old.__doc__
+  return fn
+
+
+recip, exp, exp2, rsqrt, sigmoid, silu, tanh, gelu, log2, sqrt, log, maximum, minimum = map(
+  _function, (*dsl.MATH_APPROX, *dsl.MATH_EXACT, "log", "maximum", "minimum"))
 
 
 class GraphBuilder:
@@ -290,8 +450,7 @@ class GraphBuilder:
   def core(self):
     with _using(self.context):
       group = _AllCores(dsl.core.all.root, dsl.core.all.noc, (), self.cores)
-      coords = (_Index(x.op, x.src, x.arg, x.vmin, x.vmax) for x in (dsl.core.id, dsl.core.x, dsl.core.y))
-      return _Core(self.cores, self.grid, *coords, dsl.core.row, dsl.core.col, group)
+      return _Core(self.cores, self.grid, dsl.core.id, dsl.core.x, dsl.core.y, dsl.core.row, dsl.core.col, group)
 
   def _new(self, cls, shape, dtype=None, axes=frozenset()):
     s = dsl._allocation(shape.ref if isinstance(shape, Value) else shape, dtype)
@@ -315,8 +474,7 @@ class GraphBuilder:
     if (b := self._bounds.get(name)) is not None: lo, hi = max(lo, b[0]), min(hi, b[1])
     if lo > hi: raise ValueError(f"{name}: empty param bounds [{lo}, {hi}]")
     self.params.append((name, lo, hi))
-    p = param(len(self.params) - 1, name, lo, hi)
-    return _Index(p.op, p.src, p.arg, p.vmin, p.vmax)
+    return param(len(self.params) - 1, name, lo, hi)
 
   def dram(self, shape, dtype=None):
     if self._depth: raise ValueError("declare outputs outside control flow")
@@ -374,68 +532,19 @@ class GraphBuilder:
     if isinstance(x, dict): return tuple((k, self._key(v)) for k, v in x.items())
     if isinstance(x, float): return float, x.hex()
     if x is None or isinstance(x, (int, str, DType)): return type(x), x
+    if isinstance(x, sfpu.LaneExpr): return type(x), tuple(self._key(getattr(x, f.name)) for f in fields(x))
     return type(x), id(x)  # kept alive by the node that holds it
 
-  def _lane(self, name, *args, **kw):
-    xs = [x for x in args if isinstance(x, MathOps)]
-    if not xs: return dsl.where(*args)
-    if {x.rows for x in xs} == {1, 16}:
-      args = tuple(x.bcast(row=0) if isinstance(x, MathOps) and x.rows == 1 else x for x in args)
-      xs = [x for x in args if isinstance(x, MathOps)]
-    # Use the SFPU's own promotion rules, including scalar branches of where.
-    lanes = [sfpu.LParam(i, _dtype(x)) if isinstance(x, MathOps) else x for i, x in enumerate(args)]
-    if name in ("where", "maximum", "minimum"): dtype = getattr(sfpu, name)(*lanes).dtype
-    elif name.startswith("sfpu."): dtype = getattr(sfpu, name[5:])(*lanes, **kw).dtype
-    elif name.startswith("__") or name in ("cast", "bitcast"): dtype = getattr(lanes[0], name)(*lanes[1:]).dtype
-    else: dtype = _dtype(xs[0])
-    return self._math("lane", args, max(xs, key=lambda x: x.faces).shape, dtype, name=name, **kw)
+  def _bind(self, x, lanes=True):
+    """Bring free math (bh.zeros, ...) into this graph. A shapeless lane expression only enters as an operand of lane math."""
+    if isinstance(x, Free): return self._math(x.op, tuple(self._bind(v, x.op == "lane") for v in x.src), x.shape, x.dtype, **dict(x.opts))
+    if isinstance(x, Lane):
+      if not lanes: raise TypeError(f"{x} takes its shape from the math it meets: combine it with a value first")
+      return x.lane
+    if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
+    return x
 
-  def _reduce(self, op, x, over):
-    if isinstance(over, Axis):
-      if over.arg not in x.axes: raise ValueError("reduction axis does not occur in the expression")
-      return self._math("fold", (x,), x.shape, _dtype(x), axes=x.axes - {over.arg}, axis=over, kind=op)
-    shape = x.shape
-    if over is None: shape = (1, 16)
-    elif over == dsl.rows and x.rows != 1:
-      shape = (*x.shape[:-2], *((x.shape[-2] // 16,) if x.shape[-2] > 16 else ()), 1, x.shape[-1])
-    return self._math("reduce", (x,), shape, kind=op, over=over)
-
-  def mma(self, *args, T=False, fidelity=None):
-    if len(args) not in (2, 3): raise TypeError("expected mma([acc,] left, right)")
-    left, right = args[-2:]
-    if not isinstance(left, L1) or not isinstance(right, L1) or left.transpose: raise TypeError("mma expects L1 left and right operands")
-    if len(args) == 3 and not isinstance(args[0], Math): raise TypeError("mma accumulator must be a Math expression")
-    shape = args[0].shape if len(args) == 3 else (left.rows * left.faces, 16 * right.faces)
-    return self._math("mma", args, shape, T=T ^ right.transpose, fidelity=fidelity)
-
-  def elwadd(self, left, right):
-    """FPU elementwise left + right of two L1 operands. Use right.T to transpose the right operand."""
-    if not isinstance(left, L1) or not isinstance(right, L1) or left.transpose: raise TypeError("elwadd expects L1 left and right operands")
-    if left.shape != right.shape or left.rows != 16: raise ValueError("elwadd expects matching full faces")
-    return self._math("elwadd", (left, right), left.shape, T=right.transpose)
-
-  def stack(self, *values):
-    """Stack matching math values along a new leading axis."""
-    if not values or any(not isinstance(x, MathOps) for x in values): raise TypeError("stack expects math values")
-    x = values[0]
-    if any(v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values): raise ValueError("stack needs matching values")
-    return self._math("stack", values, (len(values), *x.shape), _dtype(x))
-
-  @cached_property
-  def sfpu(self): return _Sfpu(self)
-
-  def zeros(self, shape, dtype=dtypes.f32): return self._math("zero", (), shape, dtype)
-  def full(self, shape, value): return self.zeros(shape) + value
-  def splat(self, v, shape=(1, 16)): return self._math("splat", (v,), shape, dtypes.i32)
-  def where(self, p, x, y):
-    if isinstance(p, _Guard): return self.where(p.scalar, self.where(p.lane, x, y), y)
-    if isinstance(p, (Val, bool)) and (isinstance(x, MathOps) or isinstance(y, MathOps)):
-      if isinstance(x, (int, float)): x = self.full(y.shape, x)
-      if isinstance(y, (int, float)): y = self.full(x.shape, y)
-      if x.shape != y.shape or _dtype(x) is not _dtype(y): raise ValueError("scalar where needs matching shapes and dtypes")
-      return self._math("select", (val(p), x, y), x.shape, _dtype(x))
-    return self._lane("where", p, x, y)
-  lane, lane_row, lane_col, rect = staticmethod(dsl.lane), staticmethod(dsl.lane_row), staticmethod(dsl.lane_col), staticmethod(dsl.rect)
+  rect = staticmethod(dsl.rect)
 
   def range(self, n):
     n = val(n)
@@ -460,10 +569,10 @@ class GraphBuilder:
   def loop(self, n, *, carry=None):
     _explicit("loop", n, carry)
     n = val(n)
-    initial = tuple((carry or {}).values())
+    initial = tuple(self._bind(x) for x in (carry or {}).values())
     if any(not isinstance(x, MathOps) or x.g is not self for x in initial): raise ValueError("carry expects this graph's local or math values")
     args = tuple(self._new(Math, x.shape, _dtype(x)) for x in initial)
-    loop = Loop(_Index("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin(), self._open())
+    loop = Loop(Val("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin(), self._open())
     self.body.append(loop)
     state = Carry(dict(zip(carry or {}, args)), self)
     self._iterations.append((loop.index, loop.index))
@@ -531,18 +640,6 @@ class GraphBuilder:
     return BuiltKernel(ap, self.workers)
 
 
-class _Sfpu:
-  """The raw SFPU intrinsics of compiler/sfpu.py on math values: g.sfpu.exexp(x), g.sfpu.lut6(x, slopes, offsets)."""
-  def __init__(self, g): self.g = g
-
-  def __getattr__(self, name):
-    fn = getattr(sfpu, name)
-    if not callable(fn) or isinstance(fn, type): return fn
-    def intrinsic(*args, **kw):
-      return self.g._lane(f"sfpu.{name}", *args, **kw) if any(isinstance(x, MathOps) for x in args) else fn(*args, **kw)
-    return intrinsic
-
-
 @dataclass(frozen=True)
 class _AllCores(dsl.CoreGroup):
   count: int
@@ -573,9 +670,23 @@ class _Lower:
     self.ap, self.t = ap, dsl.Trace(ap.grid, ap.cores)
     self.values, self.indices, self.loads, self.held, self.l1_loads = {}, {}, {}, {}, {}
     self.notes = []
-    self.nodes, self.scopes = ap.nodes, ap.scopes
-    # Liveness: a node no effect reaches is never emitted, and does not count as a user.
-    self.users, live, stack = {}, set(), [r for e in ap.body for r in self.roots(e)]
+    self.nodes, self.scopes = dict(ap.nodes), ap.scopes
+    self.liveness()
+    # acc + a @ b accumulates the product into acc on the FPU, where nothing else reads a @ b.
+    for n in list(self.users):
+      e = self.nodes.get(n)
+      if e is None or e.op != "lane" or e.opts["name"] != "__add__" or len(e.src) != 2: continue
+      for m, acc in (e.src, e.src[::-1]):
+        product = self.nodes.get(m.id) if isinstance(m, Math) else None
+        if product is None or product.op != "mma" or len(product.src) != 2 or m is not product.dst or self.users[m.id] != {n}: continue
+        if not isinstance(acc, MathOps) or (acc.faces, acc.rows, _dtype(acc)) != (m.faces, m.rows, dtypes.f32): continue
+        self.nodes[n] = Expr("mma", (acc, *product.src), e.dst, product.opts, e.origin, e.seq)
+        break
+    self.liveness()
+
+  def liveness(self):
+    """A node no effect reaches is never emitted, and does not count as a user."""
+    self.users, live, stack = {}, set(), [r for e in self.ap.body for r in self.roots(e)]
     while stack:
       n = stack.pop()
       if n in live: continue
@@ -590,7 +701,7 @@ class _Lower:
           yield from effects(e.body)
           yield e
         else: yield e
-    for e in effects(ap.body):
+    for e in effects(self.ap.body):
       for r in self.roots(e, nested=False): self.users.setdefault(r, set()).add(None)
 
   # **** the pure DAG ****

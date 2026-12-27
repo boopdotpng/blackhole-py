@@ -17,7 +17,7 @@ def matmul_peak(g, a, b, *, slab=8, slab_last=80, b_stages=5, a_stages=6, fideli
       left = a[c.y, r, span].mcast(to=c.row, root=row_root, depth=2 if span.last else a_stages)
       for j in g.loop(rn):
         k = g.range(span.length)
-        acc = g.mma(left[k], right[j, k], fidelity=fidelity).sum(k)
+        acc = left[k].matmul(right[j, k], fidelity=fidelity).sum(k)
         partial[r, j] += acc
         if span.last: out[c.id, r, j] = partial[r, j]
   return out
@@ -25,7 +25,7 @@ def matmul_peak(g, a, b, *, slab=8, slab_last=80, b_stages=5, a_stages=6, fideli
 
 def gdn_step_sfpu(g, state, q, k, v, gates):
   def normalize(x):
-    return (x * bh.rsqrt((x * x).sum() + 1e-6)).bcast(row=0).pack()
+    return (x * ((x * x).sum() + 1e-6).rsqrt()).bcast(row=0).pack()
 
   def dot(x, weights):
     return sum(x * weights).sum(over=bh.cols)
@@ -35,8 +35,8 @@ def gdn_step_sfpu(g, state, q, k, v, gates):
   q, k = normalize(q[h].read()), normalize(k[h].read())
   gate = gates[h].read()
   z, a, b = (gate.bcast(col=i) for i in range(3))
-  decay = bh.exp(-bh.exp(a) * g.where(z > 20., z, bh.log(1. + bh.exp(z)))).bcast(row=0)
-  beta = bh.sigmoid(b).bcast(row=0)
+  decay = (-a.exp() * (z > 20.).where(z, (1. + z.exp()).log())).exp().bcast(row=0)
+  beta = b.sigmoid().bcast(row=0)
   for j in g.loop(4):
     old = state[h, j].read() * decay
     pred = dot(old, k)
@@ -49,11 +49,11 @@ def gdn_step_sfpu(g, state, q, k, v, gates):
 
 def two_products(g, x, y, *, trips, share_a=False):
   shape = (2, 4, 16, 16) if share_a else (4, 2, 16, 16)
-  for _, carry in g.loop(trips, carry=dict(u=g.zeros(shape), v=g.zeros(shape))):
+  for _, carry in g.loop(trips, carry=dict(u=bh.zeros(shape), v=bh.zeros(shape))):
     if share_a:
-      carry.next(u=g.mma(carry.u, x[:2], y), v=g.mma(carry.v, x[2:], y))
+      carry.next(u=carry.u + x[:2] @ y, v=carry.v + x[2:] @ y)
     else:
-      carry.next(u=g.mma(carry.u, x, y[:2]), v=g.mma(carry.v, x, y[2:]))
+      carry.next(u=carry.u + x @ y[:2], v=carry.v + x @ y[2:])
   return carry.u.pack(), carry.v.pack()
 
 
@@ -65,21 +65,21 @@ def attn_fwd(g, q, k, v, *, phases=3):
     keys, vals = k[b, :, hk].read(), v[b, :, hk].read()
     for qt in g.loop(st):
       qv = q[b, qt, h].read(depth=2)
-      initial = dict(m=g.full((16, 16), -1e30), l=g.zeros((16, 16)), o=g.zeros((hdt, 16, 16)))
+      initial = dict(m=bh.full((16, 16), -1e30), l=bh.zeros((16, 16)), o=bh.zeros((hdt, 16, 16)))
       for kt, carry in g.loop(qt + 1, carry=initial):
         kv, d = keys[kt], g.range(hdt)
-        dot = g.mma(qv[d], kv[d], T=True, fidelity=phases).sum(d)
-        mask = (kt == qt) & (g.lane_row() < g.lane_col())
-        s = g.where(mask, -1e30, dot * (16 * hdt) ** -0.5)
+        dot = qv[d].matmul(kv[d], T=True, fidelity=phases).sum(d)
+        mask = (kt == qt) & (bh.lane_row() < bh.lane_col())
+        s = mask.where(-1e30, dot * (16 * hdt) ** -0.5)
         peak = carry.m.maximum(s.max(over=bh.cols))
-        alpha = bh.exp(carry.m - peak)
-        p = g.where(mask, 0., bh.exp(s - peak))
+        alpha = (carry.m - peak).exp()
+        p = mask.where(0., (s - peak).exp())
         total = p.sum(over=bh.cols) + carry.l * alpha
         weights = p.pack(bh.bf16)
-        o = g.mma(carry.o * alpha, weights, vals[kt], fidelity=phases)
+        o = carry.o * alpha + weights.matmul(vals[kt], fidelity=phases)
         carry.next(m=peak, l=total, o=o)
       out[b, qt, h] = carry.o / carry.l
-      lse[b, qt, h] = carry.m + bh.log(carry.l)
+      lse[b, qt, h] = carry.m + carry.l.log()
   return out, lse
 
 
@@ -115,6 +115,6 @@ def inkling_embed(g, table, tokens, gamma, streams):
   pos = g.param("pos")
   tok = tokens[pos.clamp(0, tokens.shape[0] - 1)].read(depth=1).scalar(0, clamp=(0, table.shape[0] - 1))
   row, c = table[tok].read(depth=1), g.range(chunks)
-  inv = bh.rsqrt((row[c] * row[c]).sum().sum(c) * (1.0 / (chunks * 64)) + 1e-6).pack()
+  inv = ((row[c] * row[c]).sum().sum(c) * (1.0 / (chunks * 64)) + 1e-6).rsqrt().pack()
   for c in g.loop(chunks): streams[0, c] = row[c] * inv * gamma[c].read(depth=1)
   return streams

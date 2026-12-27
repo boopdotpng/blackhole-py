@@ -54,7 +54,8 @@ def _random_dag(rng, leaves, ops, outputs, maximum, minimum, where):
 
 
 def _dag_kernel(g, a, b, *, seed, ops, outputs):
-  outs = _random_dag(np.random.default_rng(seed), [a.read(), b.read()], ops, outputs, bh.maximum, bh.minimum, g.where)
+  outs = _random_dag(np.random.default_rng(seed), [a.read(), b.read()], ops, outputs, lambda x, y: x.maximum(y), lambda x, y: x.minimum(y),
+                     lambda c, x, y: c.where(x, y))
   results = []
   for x in outs:
     out = g.dram(a)
@@ -88,7 +89,7 @@ def _maybe_bias(g, x, bias):
 
 def _persist(g, x):
   buf = g.l1(x)
-  for i in g.loop(x.shape[0]): buf[i] = x[i].read() * (g.splat(g.core.id, x.shape[1:]).cast(bh.f32) + 1.)
+  for i in g.loop(x.shape[0]): buf[i] = x[i].read() * (bh.splat(g.core.id, x.shape[1:]).cast(bh.f32) + 1.)
   return buf
 
 
@@ -99,17 +100,17 @@ def _bump(g, x):
 def _offset(g, x):
   n = g.param("n", 0, 16)
   out = g.dram(x)
-  out[...] = x.read() + g.splat(n, x.shape).cast(bh.f32)
+  out[...] = x.read() + bh.splat(n, x.shape).cast(bh.f32)
   return out
 
 
 def _intrinsics(g, x):
-  v = g.sfpu.setexp(x, 127) + (g.lane() & 1).cast(bh.f32)
-  return g.stack(g.where(g.lane() < 4, v, 0.), g.sfpu.exman(x).cast(bh.f32)).pack()
+  v = bh.sfpu.setexp(x, 127) + (bh.lane() & 1).cast(bh.f32)
+  return bh.stack((bh.lane() < 4).where(v, 0.), bh.sfpu.exman(x).cast(bh.f32)).pack()
 
 
 def _elwadd(g, a, b):
-  return g.elwadd(a, b.T).pack()
+  return a.elwadd(b.T).pack()
 
 
 def _moves(g, x, local):
@@ -191,7 +192,7 @@ class TestAuthored(unittest.TestCase):
     total = g.l1((64, 64))
     for i in g.loop(513):
       k = g.range(16)
-      g.mma(a[k], b[k]).sum(k).pack(to=total, add=i > 0)
+      (a[k] @ b[k]).sum(k).pack(to=total, add=i > 0)
     kernel = g.build(total)
     self.roundtrip(kernel)
     p = kernel.lower()
@@ -226,7 +227,7 @@ class TestAuthored(unittest.TestCase):
       with self.subTest(dtype=dtype):
         g = bh.Graph("fused", cores=1)
         a, b = (g.input(bh.l1((2, 16, 16), dtype)) for _ in range(2))
-        kernel = g.build((bh.silu(a[0]) * b[1]).pack())
+        kernel = g.build((a[0].silu() * b[1]).pack())
         self.roundtrip(kernel)
         p = kernel.lower(to="select")
         # F16 is rescaled after widening. One scale stays a two-way interleaved pass of its own: 6 cycles cheaper than fusing it.
@@ -248,8 +249,8 @@ class TestAuthored(unittest.TestCase):
 
     g = bh.Graph("mask", cores=2)
     x = g.input(bh.l1((16, 16), bh.i32))
-    worker = g.splat(g.core.id, shape=x.shape)
-    mask = ((x & 1) ^ worker) == g.lane_col()
+    worker = bh.splat(g.core.id, shape=x.shape)
+    mask = ((x & 1) ^ worker) == bh.lane_col()
     score = mask.where(1., 0.)
     self.assertIs(score.dtype, bh.f32)
     self.roundtrip(g.build((score + (x >> 1).cast(bh.f32)).pack()))
@@ -283,7 +284,7 @@ class TestAuthored(unittest.TestCase):
     out = g.dram((4, 16, 16))
     for qt in g.shard(4):
       self.assertIsInstance(qt, Val)
-      for i, carry in g.loop(qt + 1, carry=dict(m=g.zeros((16, 16)), l=g.zeros((16, 16)))):
+      for i, carry in g.loop(qt + 1, carry=dict(m=bh.zeros((16, 16)), l=bh.zeros((16, 16)))):
         x = src[qt, i % 3].read()
         carry.next(m=carry.l + x, l=carry.m.maximum(x))
       self.assertIs(carry.m, carry.result["m"])
@@ -384,6 +385,28 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual([o.kind for o in kernel.trace.ops], ["COPY", "UNPACK", "SFPU", "SFPU", "PACK", "COPY"])
     self.assertEqual(bh.check(kernel, lambda x: (x + 1) * (x + 1)).verdict, bh.EQUAL)
 
+  def test_math_api(self):
+    # Sources and constants need no builder: they join the graph of the first value or effect they meet.
+    one, row, col = bh.full((16, 16), 1.0), bh.lane_row(), bh.lane_col()
+    g = bh.Graph("api", cores=1)
+    x = g.input(bh.l1((16, 16)))
+    out = g.dram((2, 16, 16))
+    for i in g.loop(2):
+      out[i] = ((i % 2 == 0) & (row < col)).where(x * 2.0, one)  # a scalar predicate of any form, and a lane predicate
+    kernel = g.build(out)
+    self.roundtrip(kernel)
+    def ref(x):
+      upper = (Tensor.arange(16)[:, None] < Tensor.arange(16)[None, :]).where(x * 2.0, 1.0)
+      return Tensor.stack(upper, upper * 0.0 + 1.0)
+    self.assertEqual(bh.check(kernel, ref, probe=True).verdict, bh.PROBED_OK)
+    # One spelling each. Movement, allocation and regions stay on g, math is methods.
+    for name in ("where", "mma", "elwadd", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
+      self.assertFalse(hasattr(g, name), name)
+    with self.assertRaisesRegex(TypeError, "x.exp"): bh.exp(x)
+    with self.assertRaisesRegex(TypeError, "pred.where"): bh.where(x > 0., x, 0.)
+    with self.assertRaisesRegex(TypeError, "matmul multiplies L1"): (x + 1.0) @ x
+    with self.assertRaisesRegex(TypeError, "in no graph"): one.pack()
+
   def test_l1_versions(self):
     # Math reads an L1 value when it runs. A pack into that buffer runs the pending reads of it first, and math written after
     # the pack is a different node even where the expression is the same.
@@ -440,7 +463,7 @@ class TestAuthored(unittest.TestCase):
     g = bh.Graph("invariants", cores=1)
     src = g.input(bh.l1((9, 16, 16)))
     values = [(x + 1).eval() for x in src]
-    for _, carry in g.loop(4, carry=dict(total=g.zeros((16, 16)))):
+    for _, carry in g.loop(4, carry=dict(total=bh.zeros((16, 16)))):
       carry.next(total=carry.total + sum(values))
     kernel = g.build(carry.total.pack())
     self.roundtrip(kernel)
@@ -450,14 +473,14 @@ class TestAuthored(unittest.TestCase):
   def test_scalar_where(self):
     g = bh.Graph("arms", cores=2)
     x = g.input(bh.l1((16, 16)))
-    kernel = g.build(g.where(g.core.id == 0, x.exp(), x.log2()).pack())
+    kernel = g.build((g.core.id == 0).where(x.exp(), x.log2()).pack())
     self.roundtrip(kernel)
     self.assertEqual([o.kind for o in kernel.trace.ops], ["IF", "UNPACK", "SFPU", "ELSE", "UNPACK", "SFPU", "END", "PACK"])
     g = bh.Graph("diagonal", cores=1)
     x, out = g.input(bh.l1((16, 16))), g.dram((2, 16, 16))
     for i in g.loop(2):
       s = x + 1
-      out[i] = g.where(i == 0, g.where(g.lane_row() < g.lane_col(), -1e30, s), s)
+      out[i] = (i == 0).where((bh.lane_row() < bh.lane_col()).where(-1e30, s), s)
     kernel = g.build(out)
     self.roundtrip(kernel)
     self.assertEqual(sum(o.kind == "IF" for o in kernel.trace.ops), 1)
@@ -472,10 +495,10 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual(other.arg, 1)
     g = bh.Graph("peeled", cores=1)
     buf = g.l1((16, 16))
-    for _ in g.blocks(8, 2, first=2, last=2): buf[...] += g.full((16, 16), 1.)
+    for _ in g.blocks(8, 2, first=2, last=2): buf[...] += bh.full((16, 16), 1.)
     self.assertEqual([o.arg[1].arg for o in g.build(buf).trace.ops if o.kind == "PACK"], [0, 1, 1])
     buf = g.l1((16, 16), bh.f16)
-    with self.assertRaisesRegex(ValueError, "FP16 Pack_L1_Acc"): buf[...] += g.zeros((16, 16))
+    with self.assertRaisesRegex(ValueError, "FP16 Pack_L1_Acc"): buf[...] += bh.zeros((16, 16))
 
   def test_attn_fwd(self):
     for bs, hq, hkv, hdt in ((1, 4, 2, 2), (2, 4, 2, 2), (1, 8, 2, 4), (1, 32, 8, 4)):
