@@ -17,7 +17,7 @@ from tinybh.dtype import DType, dtypes
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
-from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Stack, Val
+from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
 from .ir import op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
@@ -90,6 +90,8 @@ class SfpuPlan(InstPlan):
   origins: tuple[str, ...] = ()
   approx: tuple[str, ...] = ()
   repeat: tuple[int, int, int | None] | None = None
+  lane_row: bool = False
+  scalar: Val | None = None
 
   def __repr__(self) -> str: return self.kind if self.repeat is None else f"{self.kind} ({len(self.body)} SFPU instructions)"
 
@@ -194,6 +196,16 @@ def _mem(op, reg: int, x, off: int) -> TX:
 
 def _vector_plan(kind: str, body) -> SfpuPlan:
   return SfpuPlan(kind, cfg=(cfg.MATH.fp32_dst_acc(1),), body=tuple(body), uses_sfpu=True)
+
+def _scalar_plan(out, v: Val) -> SfpuPlan:
+  if out.dtype is not dtypes.i32: raise TypeError("splat requires i32 Dst")
+  if v.op == "const": body = lr.loadi(0, v.arg)
+  else:
+    # Keep the immediate templates in the body for scheduling and instruction counts.
+    modes = (tt.LoadImm.USHORT,) if 0 <= v.vmin and v.vmax <= 65535 else (tt.LoadImm.UPPER, tt.LoadImm.LOWER)
+    body = [tt.SFPLOADI(lreg=0, mode=m) for m in modes]
+  body.extend(_mem(tt.SFPSTORE, 0, out, 16 * i + j) for i in range(out.faces) for j in range(0, max(out.rows, 4), 2))
+  return replace(_vector_plan("splat", body), scalar=v)
 
 def copy_plan(src, dst) -> SfpuPlan:
   return _stack_plan((src,), dst, "copy")
@@ -338,6 +350,7 @@ def _lane_group(group, inplace: bool):
     expr = env[id(o.dst[0])] = _expr(o.arg.fn, [env[id(x)] for x in o.src])
   name = " -> ".join(o.arg.fn if isinstance(o.arg.fn, str) else "custom" for o in group)
   dst = o.dst[0]
+  lane_row = False
   if simple := _simple_map(expr, sources, dst):
     body, stride = simple
     setup, approx, drain, lane = (), (), 0, None
@@ -349,10 +362,17 @@ def _lane_group(group, inplace: bool):
     else:
       stored = lr.where(expr, 1, 0) if expr.dtype is dtypes.bool else expr
       compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], [_load_format(x, dst) for x in sources], [0], _dst_format(dst))
+      lane_row = "lane_row" in compiled.lane_ops
       pair = lr.interleave2(compiled) if len(sources) < 64 and compiled.lane is None else None
+      if compiled.lane is not None and compiled.lane_ops == {"lane_col"}:
+        # Both column parities together repeat unchanged every four rows.
+        pair = []
+        for parity in (0, 1):
+          pair.append(tt.SFPIADD(imm=parity, src=tt.LReg.LANE_X2, dest=compiled.lane, mode=5))
+          pair.extend(w.replace(addr=w.addr + 2 * parity) if isinstance(w, tt.SfpuMem) else w for w in compiled.body)
       raw_words = tuple(tt.insert_sfp_nops(pair or compiled.body, cyclic=True))
       setup = tuple(tt.insert_sfp_nops(compiled.setup))
-      stride, drain, lane = (4 if pair else 2), 0, compiled.lane
+      stride, drain, lane = (4 if pair else 2), 0, None if pair else compiled.lane
     body = _to_symbolic_sfpu(raw_words, sources, dst)
   sets = [cfg.MATH.fp32_dst_acc(1)]
   if any(x.faces != dst.faces for x in sources): sets.extend(cfg.addr_mod_sets(7, dst_incr=16))
@@ -360,7 +380,7 @@ def _lane_group(group, inplace: bool):
     sets.extend(cfg.addr_mod_sets(7, dst_incr=stride))
   plan = SfpuPlan(
     name, cfg=tuple(sets), setup=setup, body=body, uses_sfpu=True, expr=expr,
-    origins=tuple(x.origin for x in group), approx=approx, repeat=(stride, drain, lane),
+    origins=tuple(x.origin for x in group), approx=approx, repeat=(stride, drain, lane), lane_row=lane_row,
   )
   return replace(o, src=tuple(sources), arg=plan)
 
@@ -509,6 +529,7 @@ def select(p):
       case "PACK": selected[op.id] = pack_plan(op.src[0], op.dst[0], *op.arg)
       case "SFPU" if _named(op, "zero") and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
       case "SFPU" if isinstance(op.arg, Bcast): selected[op.id] = _broadcast_plan(op)
+      case "SFPU" if isinstance(op.arg, Scalar): selected[op.id] = _scalar_plan(op.dst[0], op.arg.val)
       case "SFPU" if isinstance(op.arg, Stack): selected[op.id] = _stack_plan(op.src, op.dst[0])
       case "SFPU" if isinstance(op.arg, Reduce): selected[op.id] = _reduce_plan(op)
       case "FPU":

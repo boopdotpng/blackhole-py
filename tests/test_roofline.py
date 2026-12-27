@@ -1279,6 +1279,90 @@ def mop_config(code):
 
 
 class TestRooflineCodegen(unittest.TestCase):
+  def test_face_coordinates(self):
+    @bh.kernel(cores=1)
+    def coords(x):
+      return (x.unpack_dst() + bh.lane_row() + bh.lane_col() + bh.lane()).pack()
+
+    for rows in (1, 2, 4, 8, 16):
+      with self.subTest(rows=rows):
+        words = tx(coords.lower(bh.l1((2, rows, 16), bh.i32)).assembly[MATH])
+        self.assertFalse(any(w.op in (O.REPLAY, O.MOP) for w in words))
+        self.assertEqual([w.imm for w in words if w.op == O.SFPLOADI], [15, 63])
+        offsets = [16 * f + j for f in (0, 1) for j in range(0, max(4, rows), 2)]
+        self.assertEqual([w.addr for w in words if w.op == O.SFPSTORE], offsets)
+        adds = [w for w in words if w.op == O.SFPIADD and w.src == 15]
+        self.assertEqual(len(adds), len(offsets))
+        for addr, add in zip(offsets, adds):
+          self.assertEqual(add.mode, 5)
+          # SFPSTORE writes four rows, selecting column parity with address bit 1.
+          for i in range(32):
+            row, col = (addr & 12) + i // 8, (i % 8) * 2 + ((addr >> 1) & 1)
+            if row < rows:
+              v = 2 * i + add.imm
+              self.assertEqual((v >> 4, v & 15, v & 63), (row, col, (row % 4) * 16 + col))
+        reg = adds[0].dest
+        self.assertEqual([w for w in words if w.op == O.SFPSHFT], [tt.SFPSHFT(imm=0xFFC, src=reg, dest=1, mode=7)] * len(adds))
+        masks = [tt.SFPAND(imm=m, src=reg, dest=1, mode=1) for m in (12, 13)]
+        self.assertEqual([w for w in words if w.op == O.SFPAND], masks * len(adds))
+
+  def test_column_replay(self):
+    @bh.kernel(cores=1)
+    def cols(x: bh.l1((2, 16, 16), bh.i32)):
+      return (x.unpack_dst() + bh.lane_col()).pack()
+    code = cols.lower().assembly[MATH]
+    words = tx(code)
+    self.assertIn(tt.MOP(template=1), words)
+    self.assertIn(tt.SETC16(word=cfg.ADDR_MOD[7].dst_incr.word, value=4), words)
+    self.assertEqual([w.imm for w in words if w.op == O.SFPIADD and w.src == 15], [0, 1])
+    self.assertEqual([w.addr for w in words if w.op == O.SFPLOAD], [0, 2])
+    self.assertEqual(mop_config(code)[:2], [8, 1])
+
+  def test_splat_loads(self):
+    @bh.kernel(cores=1)
+    def constant(): return bh.splat(-0x1234567).pack()
+
+    @bh.kernel(cores=1)
+    def small(v: bh.i32[0:65536]): return bh.splat(v).pack()
+
+    @bh.kernel(cores=1)
+    def wide(v: bh.i32): return bh.splat(v, shape=(2, 8, 16)).pack()
+
+    # Evaluate the RV32 patch sequence, including sign extension, before decoding the resulting words.
+    def pushed(code, v):
+      regs, words = {}, []
+      for i in code:
+        match i.op:
+          case "li": regs[i.rd] = i.imm
+          case "lw": regs[i.rd] = v
+          case "srai": regs[i.rd] = regs[i.rs1] >> i.imm
+          case "and": regs[i.rd] = regs[i.rs1] & regs[i.rs2]
+          case "or": regs[i.rd] = regs[i.rs1] | regs[i.rs2]
+          case "push_word": words.append(regs[i.rs1])
+      return words
+
+    static = constant.lower().assembly[MATH]
+    self.assertEqual(pushed(static, 0), [])
+    self.assertEqual([int(w) for w in tx(static) if w.op == O.SFPLOADI], [0x7108FEDC, 0x710ABA99])
+    self.assertEqual([w.addr for w in tx(static) if w.op == O.SFPSTORE], [0, 2])
+    narrow = small.lower().assembly[MATH]
+    for v in (0, 32768, 65535): self.assertEqual(pushed(narrow, v), [0x71020000 | v])
+    full = wide.lower().assembly[MATH]
+    for v in (-2**31, -0x1234567, -1, 0, 65536, 2**31 - 1):
+      self.assertEqual(pushed(full, v), [0x71080000 | ((v >> 16) & 65535), 0x710A0000 | (v & 65535)])
+    stores = [tt.SFPSTORE(lreg=0, format=tt.SfpuFormat.INT32, addr=16*f+j) for f in (0, 1) for j in range(0, 8, 2)]
+    self.assertEqual([w for w in tx(full) if w.op == O.SFPSTORE], stores)
+
+  def test_splat_loop(self):
+    @bh.kernel(cores=1)
+    def accumulate(v: bh.i32[0:17]):
+      a = bh.var(bh.splat(0))
+      for i in bh.loop(10): a += bh.splat(i + v)
+      return a.pack()
+    code = inner_loop(accumulate.lower().assembly[MATH])
+    self.assertEqual(sum(i.op == "push_word" for i in code), 1)
+    self.assertFalse(any(w.op in (O.REPLAY, O.MOP) for w in tx(code)))
+
   def test_unpack_and_add(self):
     for dtype in (bh.f32, bh.i32, bh.u32, bh.bf16, bh.f16, bh.fp8e4m3, bh.bfp4, bh.bfp8):
       with self.subTest(dtype=dtype):

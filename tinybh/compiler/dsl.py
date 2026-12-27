@@ -28,8 +28,8 @@ from . import TT_KERNEL_CACHE, cached_emit, specialization
 from . import sfpu as lr
 from .emit import launch_config
 from .ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region, Send, Stack, Val,
-  alu, has_param, node, opener_of, param, val,
+  BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region, Scalar, Send, Stack, Val,
+  alu, has_param, load_refs, node, opener_of, param, val,
 )
 
 # **** Tracer ****
@@ -938,6 +938,14 @@ def full(shape, value: float, dtype: DType = dtypes.f32) -> Acc:
   """An accumulator that starts at `value` in every lane."""
   return var(zeros(shape, dtype) + value)
 
+def splat(v: int | Int, shape=(1, 16)) -> Dst:
+  """Fill an i32 Dst value with one RV32 scalar on this worker."""
+  t, v = _current.get(), val(v)
+  t.scalar(v)
+  for ref in load_refs(v): t.use(ref)
+  shp, r, block = split_shape(shape)
+  return Dst(t.emit("SFPU", dst=(t.new("Dst", shp, dtypes.i32, r, block=block),), arg=Scalar(v), role=MATH))
+
 def var(x: Dst | None = None) -> Acc:
   """A Dst variable holding the value `x`. With no value it is unset until both a `when` and its `otherwise` set it."""
   t = _current.get()
@@ -982,8 +990,16 @@ class Sfpu:
 sfpu = Sfpu()
 
 def lane():
-  """The lane's index within its face, as an integer expression that joins any Dst expression: `where(lane() < 4, x, 0.)`."""
+  """The element index within a four-row group, from 0 through 63."""
   return lr.lane()
+
+def lane_row():
+  """The zero-based row within each Dst face, as an i32 lane expression."""
+  return lr.lane_row()
+
+def lane_col():
+  """The zero-based column within each Dst face, as an i32 lane expression."""
+  return lr.lane_col()
 
 def _function(name: str):
   def fn(x, *args, **kw): return getattr(x, name)(*args, **kw)

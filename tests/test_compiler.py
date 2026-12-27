@@ -228,6 +228,40 @@ class TestCompiler(unittest.TestCase):
     before = p.ops[:next(i for i, o in enumerate(p.ops) if o.kind == "IF")]
     self.assertEqual({(o.arg.src, o.arg.dst) for o in before if o.kind == "SYNC"}, {(BRISC, UNPACK), (BRISC, MATH)})
 
+  def test_splat_l1_dependency(self):
+    from tinybh.compiler.ir import BRISC, MATH, Scalar, op_load_refs
+    from tinybh.sim.graph import encode
+
+    @bh.kernel(cores=1)
+    def load(x: bh.dram((1, 16), bh.i32)):
+      return bh.splat(x.read().scalar(3, clamp=(0, 15)) + 1, shape=(2, 8, 16)).pack()
+
+    trace = load.lower(to="trace")
+    self.assertIsInstance(trace.ops[1].arg, Scalar)
+    self.assertEqual(op_load_refs(trace.ops[1]), trace.ops[0].dst)
+    p = trace.lower()
+    self.assertEqual((p.outputs[0].dtype, p.outputs[0].shape), (bh.i32, (2, 8, 16)))
+    self.assertEqual((p.ops[1].kind, p.ops[1].arg.src, p.ops[1].arg.dst), ("SYNC", BRISC, MATH))
+    self.assertEqual(op_load_refs(p.ops[2]), p.ops[0].dst)
+    self.assertFalse(p.precision().unknowns)
+    nodes, _, _, edges, _, features = encode(p)
+    self.assertTrue(np.isfinite(nodes).all())
+    self.assertEqual(features[19], 1)  # L1 scalar present
+    self.assertIn((2, 0, 0), map(tuple, edges))
+
+  def test_splat_scope(self):
+    @bh.kernel(cores=1)
+    def escaped():
+      for i in bh.loop(3): pass
+      return bh.splat(i).pack()
+    with self.assertRaisesRegex(ValueError, "escapes its loop"): escaped.lower()
+
+    @bh.kernel(cores=1)
+    def escaped_load(x: bh.dram((1, 16), bh.i32)):
+      for _ in bh.loop(3): v = x.read().scalar()
+      return bh.splat(v).pack()
+    with self.assertRaisesRegex(ValueError, "escapes its region"): escaped_load.lower()
+
   def test_large_ring_credit(self):
     @bh.kernel(cores=1)
     def deep(x: bh.dram((2051, 1, 16), bh.bf16)):

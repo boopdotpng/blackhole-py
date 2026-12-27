@@ -17,6 +17,7 @@ from ..compiler.ir import (
   Multicast,
   Send,
   load_refs,
+  op_load_refs,
 )
 from ..dtype import dtypes
 from ..runtime.abi import DATA_BASE
@@ -761,7 +762,7 @@ def encode(p, *, params: dict[str, int] | None = None):
       ex_rounds += trips_max
       ex_bytes_core += o.src[0].nbytes * trips_max
       ex_bytes_total += o.src[0].nbytes * trips_mean * p.cores
-    if not has_l1_scalar and (any(load_refs(x.offset) for x in (*o.src, *o.dst)) or (o.kind in ("RANGE", "IF") and load_refs(o.arg.bound))):
+    if not has_l1_scalar and op_load_refs(o):
       has_l1_scalar = 1.0
     if o.dma:
       is_read = o.src[0].space == "DRAM"
@@ -896,7 +897,8 @@ def encode(p, *, params: dict[str, int] | None = None):
 
     # rel 0: SSA dataflow
     seen_prod: set[int] = set()
-    for x in o.src:
+    reads = (*o.src, *op_load_refs(o))
+    for x in reads:
       j = producers.get(x.id)
       if j is not None and j not in seen_prod:
         seen_prod.add(j)
@@ -919,7 +921,7 @@ def encode(p, *, params: dict[str, int] | None = None):
     # rel 2: Physical storage alias (Dst rows and L1 overlapping slots)
     dst_rows: set[int] = set()
     l1_spans: list[tuple[int, int]] = []
-    for x in (*o.src, *o.dst):
+    for x in (*reads, *o.dst):
       slot = p.placement.get(x.id)
       if slot is None:
         continue

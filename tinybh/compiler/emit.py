@@ -65,17 +65,20 @@ class Scoreboard:
       self.known.pop(f, None)
       self.known.pop((f.space, f.word), None)
 
+  def prepare_sfpu(self, w):
+    if self.prev is not None and tt.needs_sfp_nop(self.prev, w): self.write(tt.SFPNOP())
+    self.prev = w
+    if self.busy & _MATH:
+      self.stall(_STALL_THREAD, self.busy)
+      self.busy = 0
+    self.busy |= _SFPU
+
   def tx(self, *words):
     for w in words:
       unit = int(w.unit)
       if unit == _SFPU:
-        if self.prev is not None and tt.needs_sfp_nop(self.prev, w): self.write(tt.SFPNOP())
-        self.prev = w
-        if self.busy & _MATH:
-          self.stall(_STALL_THREAD, self.busy)
-          self.busy = 0
+        self.prepare_sfpu(w)
         self.write(w)
-        self.busy |= _SFPU
         continue
       op = w.op
       if unit & _MATH and self.busy & _SFPU:
@@ -731,6 +734,12 @@ class Emitter(Stream):
     body = self.resident_bodies.get(o.id, plan.body)
     for item in (body[:-pacr.n] if pacr else body):
       if isinstance(item, Base): self.base(item.field, item.ref)
+      elif isinstance(item, tt.SfpuLoadImm) and isinstance(plan, SfpuPlan) and plan.scalar is not None and plan.scalar.op != "const":
+        # SFPLOADI has an unshifted 16-bit immediate. Mask off sign extension after RV32 SRAI.
+        v = plan.scalar >> 16 if item.mode == tt.LoadImm.UPPER else plan.scalar
+        validate(item)
+        self.score.prepare_sfpu(item)
+        self._push(item, v & 0xFFFF)
       elif isinstance(item, TX):
         word = item.bind(self.row)
         if isinstance(plan, PackPlan) and isinstance(item.word, tt.SetAdc) and (slot := self.p.placement[o.src[0].id]).depth == 2:
@@ -759,7 +768,9 @@ class Emitter(Stream):
         self.emit(RInst("label", label=top))
       for i in range(1 if broadcast else x.faces):
         for j in range(0, max(x.rows, 4), stride):
-          if lane is not None: self.score.tx(tt.SFPIADD(imm=j // 2 % 2, src=15, dest=lane, mode=5))
+          if lane is not None:
+            base = (j & ~3) * 16 if plan.lane_row else 0
+            self.score.tx(tt.SFPIADD(imm=base + (j // 2 % 2), src=tt.LReg.LANE_X2, dest=lane, mode=5))
           body = self._bind_body(plan, add_off=16 * i + j)
           if broadcast and j + stride >= max(x.rows, 4): self._advance_dst(body)
           self.score.tx(*body)

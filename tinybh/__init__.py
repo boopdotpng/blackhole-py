@@ -14,15 +14,20 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
 )
 
 _compiler_exports = (
-  "kernel", "raw_kernel", "RawStreams",
+  "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
   "DRAM", "L1", "SrcA", "SrcB", "Dst", "Acc", "Int",
   "loop", "blocks", "shard", "when", "otherwise",
-  "dram", "l1", "zeros", "full", "var", "where", "stack", "elwadd", "lane", "sfpu", "rows", "cols",
+  "dram", "l1", "zeros", "full", "splat", "var", "where", "stack", "elwadd", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols",
   "core", "rect",
 )
 _math_exports = ("recip", "exp", "exp2", "rsqrt", "sigmoid", "silu", "tanh", "gelu", "log2", "sqrt", "log", "maximum", "minimum")
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
-_verify_exports = ("SpecGraph", "Tensor", "UOp", "bind_params", "function", "lower_inline", "lower_model", "lower_spec", "nn", "param")
+_verify_exports = (
+  "CheckResult", "CompareResult", "DIFFERENT", "EQUAL", "LiftedKernel", "PROBED_OK", "PrecisionNote",
+  "SpecGraph", "Tensor", "TraceResult", "UNKNOWN", "UOp",
+  "audit_precision", "bind_params", "canonicalize_ranges", "check", "compare", "from_spec", "function",
+  "grad_spec", "lift_kernel", "lower_inline", "lower_model", "lower_spec", "nn", "param", "trace", "vjp_spec",
+)
 
 def __dir__():
   return sorted(set(globals()).union(_compiler_exports, _math_exports, _buffer_exports, _verify_exports))
@@ -37,6 +42,9 @@ def _resolve(name:str):
     if name in ("RawStreams", "raw_kernel"):
       from tinybh.compiler import emit
       return getattr(emit, name)
+    if name in ("print_uir", "parse_uir"):
+      from tinybh.compiler import uir
+      return getattr(uir, name)
     if name == "kernel":
       from tinybh.compiler.dsl import kernel
       return kernel

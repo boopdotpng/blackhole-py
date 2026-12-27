@@ -93,6 +93,8 @@ def op_load_refs(o: Op) -> tuple:
   refs: list = []
   for x in (*o.src, *o.dst): refs.extend(load_refs(x.offset))
   match o.arg:
+    case Scalar(v): refs.extend(load_refs(v))
+    case arg if isinstance(getattr(arg, "scalar", None), Val): refs.extend(load_refs(arg.scalar))
     case Region(bound=b): refs.extend(load_refs(b))
     case Multicast(leader=l, target=t, rect=r, peers=p, root_xy=rxy):
       for f in (l, t, r, p, *rxy): refs.extend(load_refs(f))
@@ -118,15 +120,45 @@ def val(x) -> Val:
     raise TypeError(f"expected signed RV32 integer, got {x!r}")
   return node("const", (), int(x), int(x), int(x))
 
+def _divmod_recombine(a: Val, b: Val) -> Val | None:
+  """Fold `(x // c) * (c * s) + (x % c) * s` (and symmetric forms) to `x * s`."""
+  for q_term, r_term in ((a, b), (b, a)):
+    if r_term.op == "rem": r, s = r_term, 1
+    elif r_term.op == "mul" and r_term.src[1].op == "const" and r_term.src[1].arg > 0 and r_term.src[0].op == "rem":
+      r, s = r_term.src[0], r_term.src[1].arg
+    elif r_term.op == "mul" and r_term.src[0].op == "const" and r_term.src[0].arg > 0 and r_term.src[1].op == "rem":
+      r, s = r_term.src[1], r_term.src[0].arg
+    else: continue
+    x, c = r.src
+    if c.op != "const" or c.arg <= 0 or q_term.op != "mul": continue
+    cs = c.arg * s
+    for lhs, rhs in (q_term.src, (q_term.src[1], q_term.src[0])):
+      if rhs.op == "const" and rhs.arg == cs and lhs.op == "div" and lhs.src[0] is x and lhs.src[1] is c:
+        return x if s == 1 else alu("mul", x, s)
+  return None
+
 def alu(op: str, *args) -> Val:
   src = tuple(map(val, args))
   a, b = src[:2]
   match op:
     case "select" if a.vmin == a.vmax: return b if a.vmin else src[2]
+    case "select" if b is src[2]: return b
     case "slt" if a.vmax < b.vmin or a.vmin >= b.vmax: return val(a.vmax < b.vmin)
+    case "eq" | "ne" if a is b: return val(op == "eq")
+    case "eq" | "ne" if a.vmax < b.vmin or a.vmin > b.vmax: return val(op == "ne")
     case "add" if a.op == "const" and not a.arg: return b
+    case "add" if (recombined := _divmod_recombine(a, b)) is not None: return recombined
+    case "mul" if a.op == "const" and a.arg == 1: return b
     case "sub" if a is b: return val(0)
     case "sub" if a.op == "add" and a.src[0] is b: return a.src[1]
+    case "and" if (a.op == "const" and a.arg == 0) or (b.op == "const" and b.arg == 0): return val(0)
+    case "and" if b.op == "const" and b.arg >= 0 and (b.arg & (b.arg + 1)) == 0 and 0 <= a.vmin and a.vmax <= b.arg: return a
+    case "and" if a.op == "const" and a.arg >= 0 and (a.arg & (a.arg + 1)) == 0 and 0 <= b.vmin and b.vmax <= a.arg: return b
+    case "or" if a.op == "const" and a.arg == 0: return b
+    case "or" if b.op == "const" and b.arg == 0: return a
+    case "xor" if a.op == "const" and a.arg == 0: return b
+    case "xor" if b.op == "const" and b.arg == 0: return a
+    case "xor" if b.op == "const" and a.op == "xor" and a.src[1] is b: return a.src[0]
   if all(x.op == "const" for x in src): return val(int(ALU[op](*(x.arg for x in src))))
   match op:
     case "select":
@@ -144,6 +176,7 @@ def alu(op: str, *args) -> Val:
       else: lo, hi = 0, min(a.vmax, b.vmax) if op == "and" else (1 << max(a.vmax, b.vmax).bit_length()) - 1
     case _:
       if op in ("div", "rem") and (b.vmin <= 0 or a.vmin < 0): raise ValueError("require nonnegative dividend and positive divisor")
+      if op == "rem" and a.vmax < b.vmin: return a
       if op in ("sll", "sra") and not 0 <= b.vmin <= b.vmax < 32: raise ValueError("invalid shift")
       bounds = [ALU[op](x, y) for x in (a.vmin, a.vmax) for y in (b.vmin, b.vmax)]
       lo, hi = (0, min(a.vmax, b.vmax - 1)) if op == "rem" else (min(bounds), max(bounds))
@@ -204,6 +237,11 @@ class Lanes:
   pinned: bool = False
 
   def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}"
+
+@dataclass(frozen=True, eq=False)
+class Scalar:
+  """Broadcast one RV32 integer into every element of a Dst value."""
+  val: Val
 
 @dataclass(frozen=True)
 class Reduce:
@@ -317,7 +355,7 @@ class Op:
   COPY    BRISC, NCRISC  DRAM -> L1 ("read" or a Multicast), L1 -> DRAM ("write"), or L1 -> L1 between workers (Multicast, Send, Gather, "exchange")
   UNPACK  TRISC0         L1 -> SrcA, SrcB or Dst ("unpack" or "transpose")
   FPU     TRISC1         a Matrix: mma, add or widen
-  SFPU    TRISC1         Lanes, Reduce, Bcast or Stack
+  SFPU    TRISC1         Lanes, Scalar, Reduce, Bcast or Stack
   PACK    TRISC2         Dst -> L1, with `(relu, accumulate)`
   RANGE                  opens a loop: `src` are the carried values on entry, `dst` the same values as the body sees them
   IF                     opens a branch
@@ -331,7 +369,7 @@ class Op:
   kind: str
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
-  arg: str | Region | Matrix | Lanes | Reduce | Bcast | Stack | Multicast | Send | Gather | tuple | InstPlan | Sync | None = None
+  arg: str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Multicast | Send | Gather | tuple | InstPlan | Sync | None = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()

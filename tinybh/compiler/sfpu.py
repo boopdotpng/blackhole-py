@@ -224,6 +224,9 @@ def lreg(n: int, dtype: DType = dtypes.float32) -> LaneExpr:
   return LSf("lreg", (LConst(n, dtypes.int32),), dtype)
 
 def lane() -> LaneExpr: return LSf("lane", (), dtypes.int32)
+def lane_row() -> LaneExpr: return LSf("lane_row", (), dtypes.int32)
+def lane_col() -> LaneExpr: return LSf("lane_col", (), dtypes.int32)
+
 def tile_idx():
   i = lane()
   return i >> 4, i & 15
@@ -403,7 +406,7 @@ def _is_const(u: LaneExpr, v: float) -> bool:
 
 def _nonneg_int(u: LaneExpr) -> bool:
   if isinstance(u, LConst) and not isinstance(u.val, float): return int(u.val) >= 0
-  return isinstance(u, LSf) and u.op == "lane"
+  return isinstance(u, LSf) and u.op in ("lane", "lane_row", "lane_col")
 
 def _zeros(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
   # SFPGT orders bits, so it finds -0.0 < 0.0. Rule out that one pair.
@@ -432,6 +435,7 @@ class Select:
     self.consts: dict[int, VReg] = {}
     self.held: dict[int, VReg] = {}
     self.lane: VReg | None = None
+    self.lane_ops: frozenset[str] = frozenset()
     self.table: dict[int, int] = {}
     self.loads: set[tuple[int, int]] = set()
     self.uses: dict[LaneExpr, int] = {}
@@ -602,9 +606,14 @@ class Select:
           case "lreg":
             n = int(s[0].val)  # type: ignore[attr-defined]
             return self.held.setdefault(n, VReg(f"lreg({n})", reg=n))
-          case "lane":
+          case "lane" | "lane_row" | "lane_col":
+            # LReg 15 is twice the lane number. The emitter adds column parity and,
+            # for lane_row, the four-row group's base in elements. Legacy lane() wraps at 64.
             if self.lane is None: self.lane = VReg("lane")
-            return self.lane
+            if op == "lane_row":
+              return self.add(op, lambda d, a: [tt.SFPSHFT(imm=(-4 & 0xFFF), src=a, dest=d, mode=7)], self.lane)
+            if op == "lane" and "lane_row" not in self.lane_ops: return self.lane
+            return self.add(op, lambda d, a, m: [tt.SFPAND(imm=m, src=a, dest=d, mode=1)], self.lane, self.const(15 if op == "lane_col" else 63))
           case _ if (fn := _SF_UNARY.get(op)) is not None: return self.add(op, fn, self(s[0]))
           case "setexp":
             e = int(s[1].val)  # type: ignore[attr-defined]
@@ -631,7 +640,9 @@ class Select:
   def run(self, body: LaneExpr) -> VReg:
     body = expand_lane(body)
     self.groups.clear()
-    self.uses = Counter(c for u in iter_lane(body) for c in u.children())
+    nodes = iter_lane(body)
+    self.lane_ops = frozenset(u.op for u in nodes if isinstance(u, LSf) and u.op in ("lane", "lane_row", "lane_col"))
+    self.uses = Counter(c for u in nodes for c in u.children())
     return self(body)
 
 # **** LReg allocation ****
@@ -708,6 +719,7 @@ class Compiled:
   lane: int | None = None
   loads: set[tuple[int, int]] = field(default_factory=set)
   resident: frozenset[int] = frozenset()
+  lane_ops: frozenset[str] = frozenset()
 
 def compile_sfpu(
   body: LaneExpr, addrs: Sequence[int], formats: Sequence[tt.SfpuFormat],
@@ -760,7 +772,7 @@ def compile_sfpu(
     words, regs = fit
     return Compiled(
       [*setup, *(w for r, v in zip(regs[len(lane_):], rest[:k]) for w in loadi(r, v.const or 0))],
-      words, regs[0] if lane_ else None, sel.loads, frozenset(regs[len(lane_):]),
+      words, regs[0] if lane_ else None, sel.loads, frozenset(regs[len(lane_):]), sel.lane_ops,
     )
 
   for k in range(len(rest), -1, -1):

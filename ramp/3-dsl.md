@@ -163,7 +163,11 @@ Python arithmetic and comparisons operate lane by lane on Dst values. The math f
 
 `max` takes the same axes. [Gated DeltaNet](../examples/gdn.py) combines reductions, broadcasts and pointwise math.
 
-Integer and bit work uses the same values: `x.cast(bh.i32)`, `x.bitcast(bh.i32)`, `&`, `|`, `^`, `<<`, `>>`, and `~` on a predicate. `bh.lane()` is the lane's index within its face, and it joins any expression: `bh.where(bh.lane() < 4, x, 0.)`. The raw SFPU intrinsics take Dst values too: `bh.sfpu.exexp(x)`, `exman`, `setexp`, `ror8`, `lut6`.
+Integer and bit work uses the same values with `x.cast(bh.i32)`, `x.bitcast(bh.i32)`, `&`, `|`, `^`, `<<`, `>>`, and `~` on a predicate. The raw SFPU intrinsics `bh.sfpu.exexp(x)`, `exman`, `setexp`, `ror8` and `lut6` take Dst values too.
+
+`bh.lane_row()` and `bh.lane_col()` are zero-based i32 coordinates that restart at each face. For instance, `bh.where(bh.lane_row() >= bh.lane_col(), x, -1e30)` keeps the lower triangle of each face. `bh.lane()` counts elements from zero within each group of four rows.
+
+`bh.splat(rem)` copies an RV32 integer into a 1×16 i32 Dst value. Use `bh.splat(rem, shape=x.shape)` to fill a larger value. For a runtime column limit, write `bh.where(bh.lane_col() < bh.splat(rem, shape=x.shape), x, 0.)`.
 
 **SFPU passes.** One pass loads its operands from Dst into LRegs, computes, and stores one result. Consecutive lane operations fuse into one pass, so `bh.where(x > 0., x * 0.5, -x)` loads `x` once and stores once. The rule is about order, and you can read it off the source:
 

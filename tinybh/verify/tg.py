@@ -105,6 +105,8 @@ def _remove_invariant_axes(ind:UOp, st:UOp, x:UOp) -> UOp|None:
 pm_clean_indexed = PatternMatcher([
   (UPat.var("x").stage(name="st", allow_any_len=True).index(name="ind", allow_any_len=True), _remove_invariant_axes),
   (UPat(Ops.RESHAPE, src=(UPat(GroupOp.Defines, name="x"), UPat(Ops.STACK, src=()))), lambda x: x),
+  # A named RV32 variable is already a scalar, even when broadcast across a tensor.
+  (UPat(Ops.PARAM, name="x").index(), lambda x: x if x.arg.slot < 0 and x.arg.vmin_vmax is not None else None),
   (UPat.var("x").index(), lambda x: x.index(UOp.const(0)) if x.op in GroupOp.Defines else x),
 ])
 
