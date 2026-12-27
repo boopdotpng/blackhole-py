@@ -1,5 +1,3 @@
-"""Select bank lifetimes, fidelity, SFPU fusion, and unified relocatable CFG/TX instruction plans."""
-
 import itertools
 from dataclasses import dataclass, replace
 
@@ -17,8 +15,6 @@ def fmt(dt):
 
 @dataclass(frozen=True)
 class InstPlan:
-  """Unified TRISC instruction plan produced by select."""
-
   kind: str
   cfg: tuple = ()
   setup: tuple = ()
@@ -52,8 +48,13 @@ def _dst_format(x):
   return tt.SfpuFormat.INT32 if x.dtype in (dtypes.i32, dtypes.u32, dtypes.bool) else tt.SfpuFormat.FP32
 
 
+def _load_format(x, dst):
+  # INT32_ALL loads the same 32 bits but ignores whole-face Dst increments.
+  return tt.SfpuFormat.INT32_ALL if x.faces != dst.faces else _dst_format(x)
+
+
 def _mem(op, reg, x, off):
-  return TX(op, (("lreg", reg), ("format", _dst_format(x)), ("addr", Row(x, off))))
+  return TX(op(lreg=reg, format=_dst_format(x)), tt.SfpuMem.addr, Row(x, off))
 
 
 def _vector_plan(kind, body):
@@ -124,21 +125,32 @@ def _broadcast_plan(op):
 
 
 def _zeroacc_plan(out):
-  body = tuple(TX(tt.ZEROACC, (("mode", 1), ("fp32", 1), ("where", DstCoord(out, "face", i)))) for i in range(out.faces))
+  zero = tt.ZEROACC(mode=1, fp32=1)
+  body = tuple(TX(zero, tt.ZeroAcc.where, DstCoord(out, "face", i)) for i in range(out.faces))
   return InstPlan("zeroacc", cfg=(cfg.MATH.fp32_dst_acc(1),), body=body)
 
 
 def _widen_plan(op, source_dt):
   x, y = op.src[0], op.dst[0]
-  body = [
-    TX(tt.MOVA2D, (("src", 16 * i + j), ("rows", 2), ("dst", Row(y, 16 * i + j))))
-    for i in range(x.faces)
-    for j in range(0, x.rows, 8)
-  ]
+  sets = (cfg.MATH.fp32_dst_acc(1),)
+  if op.scope and x.rows == 16:
+    # Step both operands in hardware. The last move resets the counters
+    # before releasing SrcA, so a full tile fits in one MOP template.
+    sets += cfg.addr_mod_sets(1, srca_incr=8, dst_incr=8)
+    sets += cfg.addr_mod_sets(2, srca_clear=1, dst_clear=1)
+    body = [TX(tt.MOVA2D(rows=2, addr_mod=1), tt.MovSrcDst.dst, Row(y))] * (2 * x.faces - 1)
+    body.append(TX(tt.MOVA2D(rows=2, addr_mod=2), tt.MovSrcDst.dst, Row(y)))
+  else:
+    sets += cfg.addr_mod_sets(0)
+    body = [
+      TX(tt.MOVA2D(src=16 * i + j, rows=2), tt.MovSrcDst.dst, Row(y, 16 * i + j))
+      for i in range(x.faces)
+      for j in range(0, x.rows, 8)
+    ]
   body.append(tt.SETRWC(release=1))
   return InstPlan(
     "widen",
-    cfg=(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0)),
+    cfg=sets,
     body=tuple(body),
     release=1,
     source=source_dt,
@@ -246,12 +258,13 @@ def pack_plan(x, y, relu, accumulate=None, *, start=0):
   )
   if accumulate is None or accumulate.op == "const":
     sets += (pc.l1_acc(0 if accumulate is None else accumulate.arg),)
+  w_start = TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face" if y.row_major else "w"))
   body = [
     Base(pc.l1_dest_addr, y),
     tt.SETADCXX(counters=adc, x_end=15),
     tt.SETADCXY(counters=adc, mask=11),
-    TX(tt.SETADCZW, (("counters", adc), ("mask", 5), ("ch0_z", 0 if y.row_major else DstCoord(x, "z")))),
-    TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face" if y.row_major else "w")))),
+    tt.SETADCZW(counters=adc, mask=5) if y.row_major else TX(tt.SETADCZW(counters=adc, mask=5), tt.AdcZW.ch0_z, DstCoord(x, "z")),
+    w_start,
     tt.SETADC(counters=adc, channel=1, dim=3),
   ]
   if y.row_major:
@@ -263,13 +276,13 @@ def pack_plan(x, y, relu, accumulate=None, *, start=0):
     for row in range(x.rows):
       if start and x.faces > first:
         body.append(tt.PACR(strided=1, rows=(1 << first) - 1, addr_mod=0))
-        body.append(TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face", first)))))
+        body.append(TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", first)))
       for i in range(first if start and x.faces > first else 0, x.faces, 4):
         end = i + 4 >= x.faces
         last = end and row + 1 == x.rows
         body.append(tt.PACR(strided=1, rows=(1 << min(4, x.faces - i)) - 1, addr_mod=1 if last else 2 if end else 3, last=int(last)))
       if start and x.faces > first and row + 1 < x.rows:
-        body.append(TX(tt.SETADC, (("counters", adc), ("channel", 0), ("dim", 3), ("value", DstCoord(x, "face")))))
+        body.append(w_start)
     return InstPlan("pack", cfg=sets, body=tuple(body), source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate)
   for i in range(x.faces):
     for j in range(0, x.rows, 4):
@@ -291,30 +304,51 @@ def _matrix_plan(op, release):
   phases = best if op.arg.fidelity is None else op.arg.fidelity
   if type(phases) != int or not 1 <= phases <= 4:
     raise ValueError("fidelity must be 1..4")
-  sets = (cfg.MATH.fp32_dst_acc(1), *cfg.mvmul_addr_sets(max(phases, 2), half, incr))
+  sets = (cfg.MATH.fp32_dst_acc(1),)
   if op.arg.kind == "add":
     sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8)
-    body = [TX(tt.ELWADD, (("addr_mod", 1), ("dst", Row(out)))) for _ in range(2 * out.faces)]
+    sets += cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1)
+    body = [TX(tt.ELWADD(addr_mod=1), tt.Elw.dst, Row(out))] * (2 * out.faces)
   else:
     if out.rows == 4:
       raise NotImplementedError("4-row matrix multiply requires GAPOOL")
-    blocks = out.faces * half
-    body = [
-      TX(
-        tt.MVMUL,
-        (("addr_mod", 4 if i % half else 5 if i % (half * a.faces) else 3 if i < blocks else 6), ("dst", Row(out))),
-      )
-      for i in range(1, blocks + 1)
-    ] * phases
+    sets += cfg.mvmul_addr_sets(max(phases, 2), half, incr)
+    # Advance by one half, SrcA face, SrcB face or fidelity phase.
+    step = {i: TX(tt.MVMUL(addr_mod=i), tt.MvMul.dst, Row(out)) for i in (3, 4, 5, 6)}
+    row = ([step[4], step[5]] if half == 2 else [step[5]]) * a.faces
+    row[-1] = step[3]
+    body = row * b.faces
+    body[-1] = step[6]
+    body *= phases
   last = body[-1]
-  body[-1] = TX(last.ctor, (*((k, v) for k, v in last.kw if k not in ("addr_mod", "release")), ("addr_mod", 2), ("release", release)))
+  body[-1] = replace(last, word=last.word.replace(addr_mod=2, release=release))
   return InstPlan(op.arg.kind, cfg=sets, body=tuple(body), release=release, inplace=op.arg.kind == "mma", fidelity=phases)
 
 
+def _hoist_pack_rounding(ops):
+  # BF16 stores insert an explicit deterministic SFPU round. When the
+  # packed value is captured, round it once before the first store. Only
+  # move a leading conversion, so its live range crosses no other work.
+  ops = list(ops)
+  for i, loop in enumerate(ops):
+    if loop.kind != "RANGE" or loop.arg.bound.vmin == 0 or i + 2 >= len(ops):
+      continue
+    op, pack = ops[i + 1:i + 3]
+    if (op.kind != "MAP" or not isinstance(op.arg, str) or op.arg != "round_bf16" or pack.kind != "PACK"
+        or pack.src[0] is not op.dst[0] or op.src[0].scope == op.scope or op.src[0].offset.op != "const"):
+      continue
+    rounded = replace(op.dst[0], scope=loop.scope)
+    ops[i] = replace(op, scope=loop.scope, dst=(rounded,))
+    ops[i + 1] = loop
+    ops[i + 2] = replace(pack, src=(rounded, *pack.src[1:]))
+  return ops
+
+
 def select(p):
+  ops_in = _hoist_pack_rounding(p.ops)
   selected = {}
   users = {}
-  for o in p.ops:
+  for o in ops_in:
     for x in o.src:
       users.setdefault(x.id, []).append(o)
 
@@ -338,7 +372,7 @@ def select(p):
   following = {(op.id, key): nxt for key, uses in users.items() for op, nxt in itertools.pairwise(uses)}
   banks, ops = {}, []
 
-  for op in p.ops:
+  for op in ops_in:
     if op.kind == "MOVE" and op.arg == "widen":
       src = banks.pop("A", None)
       if src is None or src.dst[0] is not op.src[0]:
@@ -397,17 +431,50 @@ def _expr(kind, args):
 
 
 def _to_symbolic_sfpu(words, sources, dst):
-  """Convert lregs SfpuMem placeholders into real symbolic Row(ref, delta) TX ops."""
   out = []
   for w in words:
     if isinstance(w, tt.SfpuMem):
       slot, delta = divmod(w.addr, 16)
       ref = sources[slot] if w.op == tt.TensixOp.SFPLOAD else dst
-      kw = tuple((k, Row(ref, delta) if k == "addr" else v) for k, v in w.fields().items())
-      out.append(TX(type(w), kw))
+      out.append(TX(w, tt.SfpuMem.addr, Row(ref, delta)))
     else:
       out.append(w)
   return tuple(out)
+
+
+def _simple_map(expr, sources, dst):
+  if isinstance(expr, lr.LConst) and expr.dtype is dtypes.f32 and lr.bits(expr.val, expr.dtype) == 0:
+    return (_mem(tt.SFPSTORE, tt.LReg.ZERO, dst, 0),), 2
+  if not dtypes.is_float(expr.dtype):
+    return None
+  match expr:
+    case lr.LBinary("mul", a, b):
+      args = a, b, tt.LReg.ZERO
+    case lr.LBinary("add", lr.LBinary("mul", a, b), c) | lr.LBinary("add", c, lr.LBinary("mul", a, b)):
+      args = a, b, c
+    case lr.LBinary("add", a, b):
+      args = tt.LReg.ONE, a, b
+    case _:
+      return None
+  regs = {}
+  for x in args:
+    if isinstance(x, lr.LParam):
+      regs.setdefault(x, len(regs))
+    elif not isinstance(x, tt.LReg):
+      return None
+  # One LReg per distinct input, in first-use order. Overwrite the first
+  # input with the result, then store it after the second MAD issues.
+  body = []
+  for x, r in regs.items():
+    src = sources[x.slot]
+    fmt = _load_format(src, dst)
+    for base, off in ((0, 0), (len(regs), 2)):
+      body.append(TX(tt.SFPLOAD(lreg=base + r, format=fmt), tt.SfpuMem.addr, Row(src, off)))
+  for base in (0, len(regs)):
+    a, b, c = (base + regs[x] if isinstance(x, lr.LParam) else x for x in args)
+    body.append(tt.SFPMAD(a=a, b=b, c=c, dest=base))
+  body.extend((_mem(tt.SFPSTORE, 0, dst, 0), _mem(tt.SFPSTORE, len(regs), dst, 2)))
+  return tuple(body), 4
 
 
 def _lane_group(group, inplace):
@@ -421,22 +488,24 @@ def _lane_group(group, inplace):
     expr = env[id(o.dst[0])] = _expr(o.arg, [env[id(x)] for x in o.src])
   names = tuple(o.arg if isinstance(o.arg, str) else "custom" for o in group)
   name = " -> ".join(names)
-  approx = tuple(u.op for u in lr.iter_lane(expr) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
   dst = o.dst[0]
-  if inplace and len(group) == 1 and (macro := lr.sfpu_macro_for(name, dst.rows)):
-    setup, raw_words, drain = lr.macro_words(macro)
-    stride, lane = 2 * macro.span, None
+  if simple := _simple_map(expr, sources, dst):
+    body, stride = simple
+    setup, approx, drain, lane = (), (), 0, None
   else:
-    stored = lr.where(expr, 1, 0) if expr.dtype is dtypes.bool else expr
-    # INT32_ALL loads the same 32 bits but ignores whole-face Dst counter
-    # increments. The compiler never uses the SFPU stack (Sp stays zero).
-    formats = [tt.SfpuFormat.INT32_ALL if x.faces != dst.faces else _dst_format(x) for x in sources]
-    compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], formats, [0], _dst_format(dst))
-    pair = lr.interleave2(compiled) if len(sources) < 64 and compiled.lane is None else None
-    raw_words = tuple(tt.insert_sfp_nops(pair or compiled.body, cyclic=True))
-    setup = tuple(tt.insert_sfp_nops(compiled.setup))
-    stride, drain, lane = (4 if pair else 2), 0, compiled.lane
-  body = _to_symbolic_sfpu(raw_words, sources, dst)
+    approx = tuple(u.op for u in lr.iter_lane(expr) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
+    if inplace and len(group) == 1 and (macro := lr.sfpu_macro_for(name, dst.rows)):
+      setup, raw_words, drain = lr.macro_words(macro)
+      stride, lane = 2 * macro.span, None
+    else:
+      stored = lr.where(expr, 1, 0) if expr.dtype is dtypes.bool else expr
+      formats = [_load_format(x, dst) for x in sources]
+      compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], formats, [0], _dst_format(dst))
+      pair = lr.interleave2(compiled) if len(sources) < 64 and compiled.lane is None else None
+      raw_words = tuple(tt.insert_sfp_nops(pair or compiled.body, cyclic=True))
+      setup = tuple(tt.insert_sfp_nops(compiled.setup))
+      stride, drain, lane = (4 if pair else 2), 0, compiled.lane
+    body = _to_symbolic_sfpu(raw_words, sources, dst)
   sets = [cfg.MATH.fp32_dst_acc(1)]
   if any(x.faces != dst.faces for x in sources):
     sets.extend(cfg.addr_mod_sets(7, dst_incr=16))
@@ -514,7 +583,6 @@ def _col_plan(x, out, maximum):
 
 
 def _reduce_plan(op):
-  """Reduce each 16-column row, or an entire vector of 1x16 faces."""
   (x,), (out,), kind = op.src, op.dst, op.arg
   if kind in ("col_sum", "col_max"):
     return _col_plan(x, out, kind == "col_max")
@@ -556,10 +624,9 @@ def _reduce_plan(op):
       off = 16 * i + j
       for w in per_chunk:
         if isinstance(w, tt.SfpuMem):
-          kw = tuple((k, Row(x, off + w.addr) if k == "addr" else v) for k, v in w.fields().items())
-          body.append(TX(type(w), kw))
+          body.append(TX(w, tt.SfpuMem.addr, Row(x, off + w.addr)))
         else:
           body.append(w)
       for h in (0, 2):
-        body.append(TX(tt.SFPSTORE, (("lreg", 0), ("format", tt.SfpuFormat.FP32), ("addr", Row(out, off + h)))))
+        body.append(TX(tt.SFPSTORE(format=tt.SfpuFormat.FP32), tt.SfpuMem.addr, Row(out, off + h)))
   return _vector_plan(kind, body)

@@ -1,17 +1,34 @@
 # blackhole-py (`tinybh`)
 
-Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The [kernel DSL](ramp/3-dsl.md) traces Python once and [lowers the result](ramp/4-compiler.md) to five worker programs. Run `python3 -m examples.two_products` to inspect a kernel without a card. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
+Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling tools. The [kernel DSL](ramp/3-dsl.md) traces Python once and [lowers the result](ramp/4-compiler.md) to five worker programs. Run `python3 -m examples.gdn` to inspect a kernel without a card. The `compiler-v3-baseline` tag contains the previous DSL and the examples that depend on it.
+
+## Kernels
+
+```python
+import tinybh as bh
+
+dev = bh.device(0)
+
+@bh.kernel(cores=dev.all)
+def activate(x):
+  out = bh.dram.alloc(x)
+  for i in bh.shard(x.tiles[0]):
+    out[i] = bh.silu(bh.load(x[i]))
+  return out
+```
+
+`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@bh.kernel` to select all workers on the input device. Use `bh.L1.alloc` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
 
 ## Weights
 
 ```python
 import numpy as np
-from tinybh import Buffer, ROW_MAJOR, TILED, bf16
+import tinybh as bh
 
 w = np.arange(12*19*37, dtype=np.float32).reshape(12, 19, 37)
-rows = Buffer.from_numpy(w, layout=ROW_MAJOR)
-tiles = Buffer.from_numpy(w, bf16, tilize=True)
-faces = Buffer.from_numpy(tiles.numpy(raw=True), bf16, layout=TILED)
+rows = bh.Buffer.from_numpy(w, layout=bh.ROW_MAJOR)
+tiles = bh.Buffer.from_numpy(w, bh.bf16, tilize=True)
+faces = bh.Buffer.from_numpy(tiles.numpy(raw=True), bh.bf16, layout=bh.TILED)
 ```
 
 - `layout=ROW_MAJOR` stores contiguous rows.
@@ -24,10 +41,10 @@ faces = Buffer.from_numpy(tiles.numpy(raw=True), bf16, layout=TILED)
 
 ```python
 from safetensors import safe_open
-from tinybh import CommandGraph, get_card
+import tinybh as bh
 
-cards = [get_card(0), get_card(1)]
-g = CommandGraph()
+cards = [bh.device(0), bh.device(1)]
+g = bh.CommandGraph()
 with safe_open("model.safetensors", framework="np") as f:
   # For weights shaped [2, 12, H, W], replicate each column's matrix across its rows.
   parts = g.shard_l1(f.get_slice("w"), cards, lambda rank,x,y: (rank,x) if x < 12 else None, tilize=True)
@@ -63,6 +80,8 @@ make -C fw test-hw  # optional, acquires the device lock
 python3 -m unittest discover -s tests
 flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m unittest discover -s tests
 ```
+
+To shortlist P150 schedules without a card, see [offline ranking](ramp/8-ranking.md).
 
 For L1-only compiler timings and per-worker result checks, see the [on-card roofline suite](ramp/7-roofline.md).
 

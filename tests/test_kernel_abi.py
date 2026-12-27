@@ -62,6 +62,23 @@ class TestWorkerABI(unittest.TestCase):
     self.assertEqual(ops[-2], RInst("mv", RA, SAVED[-1]))
     self.assertEqual(ops[-1].op, "tail")
 
+  def test_loop_liveness_and_far_branch(self):
+    from tinybh.autogen.rv32 import rv_decode
+
+    b = RV32Builder()
+    carry = b.ld(S0, 0)
+    b.emit(RInst("label", label="top"))
+    b.st(S0, carry, 4)
+    tmp = b.ld(S0, 8)
+    b.words(*(0x13,) * 1024)
+    b.emit(RInst("bne", rs1=tmp, rs2=ZERO, label="top"))
+    code, ops = assemble_rv32(b.insts)
+    first, second = (i.rd for i in ops if i.op == "lw")
+    self.assertNotEqual(first, second)
+    branch, jump, _ = (rv_decode(w) for w in struct.unpack("<3I", code[-12:]))
+    self.assertEqual((branch[0], branch[1].imm), ("beq", 8))
+    self.assertEqual((jump[0], jump[1].imm), ("jal", -4 * (1024 + 3)))
+
   def test_pressure(self):
     for count in (12, 17, 24):
       b = RV32Builder()

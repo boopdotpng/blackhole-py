@@ -1,9 +1,3 @@
-"""Blackhole-native compiler & hardware profiler (VIZ=1 traces passes/timings, VIZ=2 adds per-worker PMC counters).
-
-Inspect in terminal:  python3 -m tinybh.tools.viz [kernel] [--stage all] [--asm] [--grid]
-Launch Blackhole UI:  python3 -m tinybh.tools.viz --serve [--port 8000]
-Export standalone:    python3 -m tinybh.tools.viz --html /tmp/bh_viz.html
-"""
 from __future__ import annotations
 
 import argparse
@@ -184,36 +178,29 @@ def _format_streams_text(p) -> str:
   return "\n".join(parts)
 
 
-def _extract_precisions(p_select) -> list[dict[str, Any]]:
-  if p_select is None:
-    return []
-  from tinybh.autogen import cfg
-  from tinybh.compiler.select import InstPlan, fmt
-  from tinybh.dtype import dtypes
-
-  users: dict[int, list] = {}
-  for o in p_select.ops:
-    for x in o.src:
-      users.setdefault(x.id, []).append(o)
-
+def _precision_to_viz(rep) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
+  pdict = rep.to_dict()
   notes = []
-  for o in p_select.ops:
-    plan = o.arg
-    if not isinstance(plan, InstPlan):
-      continue
-    if o.kind == "MOVE" and plan.source is dtypes.f32 and plan.target is dtypes.tf32:
-      mma_only = bool(o.dst) and all(u.kind == "FPU" and getattr(u.arg, "kind", None) == "mma" for u in users.get(o.dst[0].id, ()))
-      kind = "info" if mma_only else "truncation"
-      msg = f"f32 -> tf32 (Src{o.dst[0].space} 19b HW format)" if mma_only else f"f32 -> tf32 ({plan.kind})"
-      notes.append(dict(op=o.id, kind=kind, msg=msg, origin=_short_origin(o.origin)))
-    elif o.kind == "FPU" and plan.kind == "mma":
-      b, a = o.src[-2:]
-      best, _ = cfg.fidelity_plan(fmt(a.dtype), fmt(b.dtype))
-      if plan.fidelity is not None and plan.fidelity < best:
-        notes.append(dict(op=o.id, kind="fidelity", msg=f"HiFi{plan.fidelity} < best HiFi{best} ({b.dtype.name}x{a.dtype.name})", origin=_short_origin(o.origin)))
-    elif plan.approx:
-      notes.append(dict(op=o.id, kind="approx", msg=", ".join(plan.approx), origin=_short_origin(o.origin)))
-  return notes
+  for o in rep.ops:
+    if o.hazards:
+      qstr = ", ".join(q.code for q in o.hazards)
+      tag = f"{o.bits_off:.2f}b off: {qstr}" if o.bits_off > 0 else qstr
+      notes.append(dict(op=o.op_id, kind="hazard", msg=f"{o.kind} ({tag})", origin=o.short_origin))
+    elif o.bits_off > 0:
+      kind = "approx" if o.unit == "sfpu" else "fidelity" if o.unit == "fpu" else "truncation"
+      notes.append(dict(op=o.op_id, kind=kind, msg=f"{o.kind} ({o.bits_off:.2f}b off)", origin=o.short_origin))
+    elif any(q.code == "unpack_f32_to_tf32_trunc" for q in o.quirks):
+      notes.append(dict(op=o.op_id, kind="info", msg=f"{o.kind} (Src HW 19b format)", origin=o.short_origin))
+  return pdict, tuple(notes)
+
+
+def _extract_precision(p_select, p_trace=None, *, intermediate_outputs=()) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], ...]]:
+  if p_select is None:
+    return None, ()
+  from tinybh import precision
+
+  rep = precision.analyze_kernel(p_select, intermediate_outputs=intermediate_outputs, _cache_trace=p_trace)
+  return _precision_to_viz(rep)
 
 
 def _extract_slots(p_place) -> tuple[dict[str, Any], ...]:
@@ -385,6 +372,7 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
   l1_end = binary.l1_end if binary is not None else max((s["end"] for s in slots if s["space"] == "L1"), default=DATA_BASE)
   ctrl = binary.ctrl if binary is not None else 0
   asm_info = _asm_stats(image, final.assembly)
+  prec_dict, prec_notes = _extract_precision(p_select, by_stage.get("trace"))
   stats = dict(
     stage_ms={k: round(v, 3) for k, v in timings_ms.items()},
     compile_ms=round(sum(timings_ms.values()), 3),
@@ -395,7 +383,8 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
     dst_max_rows=DST_F32_FACES * 16,
     inputs=tuple(_fmt_ref(x) for x in final.inputs),
     outputs=tuple(_fmt_ref(x) for x in final.outputs),
-    precisions=tuple(_extract_precisions(p_select)),
+    precision=prec_dict,
+    precisions=prec_notes,
     **asm_info,
   )
   grid_cols = getattr(final.grid, "cols", 14)
@@ -450,6 +439,34 @@ def record_kernel(kernel: VizKernel):
   _KERNELS[kernel.pid] = kernel
 
 
+def record_graph_precision(graph) -> None:
+  if not VIZ or not getattr(graph, "_kernels", None):
+    return
+  from tinybh import precision
+
+  _ensure_hook()
+  inter_map = precision.graph_intermediate_outputs(graph)
+  for pid, kp in graph._kernels.items():
+    inter = inter_map.get(pid, ())
+    vk = _KERNELS.get(pid)
+    if vk is None:
+      prog = getattr(kp, "binary", None)
+      if prog is not None:
+        vk = record_raw_program(prog, grid=getattr(kp, "grid", None), if_missing=True)
+    if vk is None:
+      continue
+    if vk.stats.get("precision") is not None and not inter:
+      continue
+    rep = precision.analyze_kernel(kp, intermediate_outputs=inter)
+    pdict, pnotes = _precision_to_viz(rep)
+    if inter:
+      pdict["graph_intermediate_outputs"] = sorted(inter)
+    prev = vk.stats.get("precision")
+    if prev is None or (pdict["bits_off"], pdict["hazard_count"]) >= (prev.get("bits_off", 0.0), prev.get("hazard_count", 0)):
+      vk.stats["precision"] = pdict
+      vk.stats["precisions"] = pnotes
+
+
 def record_event(
   device: str,
   kind: str,
@@ -470,7 +487,6 @@ def record_event(
 
 
 def capture(kernel_or_prog, *args, to="emit", **kwargs) -> VizKernel:
-  """Lower and record one kernel or KernelProgram into VIZ even when VIZ=0."""
   from tinybh.helpers import Context
 
   with Context(VIZ=max(1, int(VIZ.value))):
@@ -608,6 +624,14 @@ def _group_rows(data: dict[str, Any], target: str | None = None, *, per_worker: 
   return rows
 
 
+def _fmt_prec_cell(vk: VizKernel | None) -> str:
+  p = vk.stats.get("precision") if (vk and vk.stats) else None
+  if not p:
+    return "-"
+  mark = "!" if p.get("hazard_count", 0) > 0 else ""
+  return f"{p.get('bits_off', 0.0):.1f}b{mark}"
+
+
 def render_overview(rows: list[dict[str, Any]]) -> str:
   if not rows:
     return "VIZ trace is empty"
@@ -615,15 +639,16 @@ def render_overview(rows: list[dict[str, Any]]) -> str:
   has_runs = any(r["runs"] for r in rows)
   cols = [k for k in (*pmc.SHORT.values(), "skew") if any(k in r["pmc"] for r in rows)]
   w = max(6, min(32, max(len(r["name"]) for r in rows)))
-  hdr = f" #  {'kernel':{w}}    pid runs   c    comp      avg      tot     %    L1  bytes" + "".join(f" {k:>6}" for k in cols)
+  hdr = f" #  {'kernel':{w}}    pid runs   c    comp      avg      tot     %    L1  bytes   prec" + "".join(f" {k:>6}" for k in cols)
   out = [hdr] if has_runs else ["Offline compiler trace (no silicon runs)", hdr]
   for i, r in enumerate(rows):
     code = f"{r['binary']:6}{'!' if r['binary'] > PROG_MAX_BYTES else ' '}"
     comp = f"{r['compile_ms']:5.1f}ms" if r["compile_ms"] is not None else "      -"
     pct = f"{100 * r['tot_us'] / tot:5.1f}" if r["runs"] else "    -"
+    prec = _fmt_prec_cell(r["vk"])
     out.append(
       f"{i:2}  {r['name'][:w]:{w}}  {r['pid'] & 0xfffff:05x} {r['runs']:4} {r['active']:3} {comp} "
-      f"{_time(r['avg_us']):>8} {_time(r['tot_us'] if r['runs'] else None):>8} {pct} {r['l1_kib']:4.0f}K {code}"
+      f"{_time(r['avg_us']):>8} {_time(r['tot_us'] if r['runs'] else None):>8} {pct} {r['l1_kib']:4.0f}K {code} {prec:>6}"
       + "".join(f" {r['pmc'].get(k, '-'):>6}" for k in cols)
     )
   return "\n".join(out)
@@ -636,6 +661,7 @@ def render_detail(
   diff: bool = False,
   show_mem: bool = False,
   show_kpn: bool = False,
+  show_precision: bool = False,
   asm_filter: str | None = None,
   show_workers: bool = False,
   grid: bool = False,
@@ -652,7 +678,21 @@ def render_detail(
     out.append(f"{row['active']}/{v.cores} workers  binary {len(v.image)} B  ctrl {v.ctrl} B  L1 peak {row['l1_kib']} KiB{comp}")
     if v.stats and v.stats.get("stage_ms"):
       out.append("passes  " + "  ".join(f"{k}={ms:.2f}ms" for k, ms in v.stats["stage_ms"].items()))
-    if v.stats and v.stats.get("precisions"):
+    if v.stats and (prec := v.stats.get("precision")):
+      units = " ".join(f"{u}={val:.2f}b" for u, val in prec.get("by_unit", {}).items())
+      ustr = f"  ({units})" if units else ""
+      out.append(
+        f"precision  bits_off={prec['bits_off']:.2f}b  avoidable_err={prec['avoidable_err']:.3e}  "
+        f"hazards={prec['hazard_count']}{ustr}"
+      )
+      for o in prec.get("ops", ()):
+        has_haz = any(q["severity"] == "hazard" for q in o.get("quirks", ()))
+        if show_precision or o["bits_off"] > 0 or has_haz:
+          tag = f"{o['bits_off']:.2f}b off" if o["bits_off"] > 0 else "hw-max"
+          qcodes = ", ".join(q["code"] for q in o.get("quirks", ()))
+          qstr = f" [{qcodes}]" if qcodes else ""
+          out.append(f"  #{o['op_id']:<3d} {o['unit']:<6s} {o['kind']:<34s} {tag:<10s}{qstr} @ {o.get('short_origin') or o.get('origin', '')}")
+    elif v.stats and v.stats.get("precisions"):
       out.append("precision  " + "; ".join(f"#{n['op']} {n['msg']}" for n in v.stats["precisions"]))
   if m:
     out.append("  ".join(f"{k}={m[k]}%" for k in pmc.SHORT.values() if k in m))
@@ -706,7 +746,6 @@ def render_detail(
 
 
 def build_payload(data: dict[str, Any]) -> dict[str, Any]:
-  """Build JSON payload for the Blackhole-py VIZ web HUD and standalone HTML export."""
   rows = _group_rows(data, per_worker=True)
   events = data.get("events", [])
   kernels_map = data.get("kernels", {})
@@ -769,6 +808,21 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
       )
     )
 
+  prec_bits, prec_err = 0.0, 0.0
+  prec_hazards: set[str] = set()
+  prec_by_unit: dict[str, float] = {}
+  for k in out_kernels:
+    p = k["stats"].get("precision") if k.get("stats") else None
+    if not p:
+      continue
+    prec_bits = max(prec_bits, float(p.get("bits_off", 0.0)))
+    prec_err = max(prec_err, float(p.get("avoidable_err", 0.0)))
+    for q in p.get("quirks", ()):
+      if q.get("severity") == "hazard":
+        prec_hazards.add(q["code"])
+    for u, val in p.get("by_unit", {}).items():
+      prec_by_unit[u] = max(prec_by_unit.get(u, 0.0), float(val))
+
   return dict(
     meta=dict(
       version=data.get("version", 3),
@@ -779,6 +833,13 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
       total_compile_ms=round(sum((r["compile_ms"] or 0.0) for r in rows), 3),
       kernel_count=len(out_kernels),
       event_count=len(out_events),
+      precision=dict(
+        bits_off=round(prec_bits, 2),
+        avoidable_err=prec_err,
+        hazard_count=len(prec_hazards),
+        hazards=sorted(prec_hazards),
+        by_unit={u: round(v, 2) for u, v in sorted(prec_by_unit.items())},
+      ),
       constants=dict(
         KERNEL_CTRL=KERNEL_CTRL,
         CTRL_MAX=CTRL_MAX,
@@ -851,6 +912,7 @@ def main(argv=None):
   p.add_argument("--diff", action="store_true", help="show unified diffs between consecutive stages (with --stage all)")
   p.add_argument("--mem", action="store_true", help="show L1 & Dst physical slots")
   p.add_argument("--kpn", action="store_true", help="show 5-RISC KPN channels")
+  p.add_argument("--precision", action="store_true", help="show all precision ops including hw-max/info quirks")
   p.add_argument("--asm", nargs="?", const="", metavar="RISC", help="show RV32 + Tensix disassembly")
   p.add_argument("--workers", action="store_true", help="list per-worker cycle counts (VIZ=2)")
   p.add_argument("--grid", action="store_true", help="show 14x10 worker cycle grid (VIZ=2)")
@@ -876,6 +938,7 @@ def main(argv=None):
         diff=args.diff,
         show_mem=args.mem,
         show_kpn=args.kpn,
+        show_precision=args.precision,
         asm_filter=args.asm,
         show_workers=args.workers,
         grid=args.grid,

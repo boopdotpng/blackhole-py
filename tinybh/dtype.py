@@ -1,4 +1,3 @@
-"""Minimal Blackhole storage dtypes and address spaces."""
 from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum, auto
@@ -11,7 +10,6 @@ class AddrSpace(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class BoundedDType:
-  """Integer scalar dtype with half-open host-checked bounds [lo, hi) (ints or symbolic dim names)."""
   dtype: DType
   lo: int | str
   hi: int | str
@@ -35,7 +33,6 @@ class DType:
 
 @dataclass(frozen=True, slots=True)
 class DTypeUnion:
-  """An annotation constraint, specialized to a concrete dtype before tracing."""
   choices: frozenset[DType]
   def __or__(self, other:DType):
     if not isinstance(other,DType): return NotImplemented

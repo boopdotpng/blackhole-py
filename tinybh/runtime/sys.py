@@ -1,4 +1,3 @@
-"""Low-level Linux mmap/ioctl, MMIO views, sysfs card discovery, and coalescing arena allocator."""
 from __future__ import annotations
 import ctypes, fcntl, os, struct
 from ctypes import c_int, c_int64, c_size_t, c_uint64, c_void_p
@@ -80,7 +79,6 @@ class MMIOInterface:
     return MMIOInterface(self.addr + offset, (self.nbytes - offset) if size is None else size, fmt=fmt or self.fmt)
 
 class Allocator:
-  """Coalescing free-list allocator for DRAM and pinned host arenas."""
   def __init__(self, size:int, base:int=0, block_size:int=64):
     self.size, self.base, self.block_size = size, base, block_size
     self.free_blocks: list[tuple[int, int]] = [(0, size)] if size > 0 else []

@@ -1,4 +1,3 @@
-"""Blackhole Tensix grid topology, SKU presets, harvested column/bank detection, and coordinate mapping."""
 from __future__ import annotations
 from dataclasses import dataclass
 from tinybh.arch import GRID_COLS, GRID_ROWS
@@ -13,7 +12,6 @@ def tile(x:int, y:int) -> tuple[int, int]: return worker_x(x), worker_y(y)
 
 @dataclass(frozen=True, slots=True)
 class Grid:
-  """One Blackhole ASIC's active Tensix grid and GDDR banks."""
   cols: int = MAX_COLS
   rows: int = MAX_ROWS
   banks: int = MAX_BANKS

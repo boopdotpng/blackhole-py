@@ -6,7 +6,7 @@ HTTP/SSE server can accept, stream, and cancel concurrent connections with zero 
 from __future__ import annotations
 import asyncio, collections, threading, time
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, Sequence, AsyncIterator
 import numpy as np
 from infserver.backend import ModelBackend, SamplingParams, StreamParser, TokenDelta
 from infserver.kvcache import TieredStateCache
@@ -37,6 +37,7 @@ class _Request:
   history_ids: list[int] = field(default_factory=list)
   decode_anchor: int = 0
   emitted_from_anchor: str = ""
+  utf8_hold_tokens: int = 0
   stop_hold: str = ""
   stop_ids: set[int] = field(default_factory=set)
   max_stop_len: int = 0
@@ -90,11 +91,37 @@ class Engine:
     self._thread.start()
 
   def close(self):
-    self._stop_flag = True
+    with self._pending_lock:
+      self._stop_flag = True
     self._wake.set()
     if self._thread.is_alive():
       self._thread.join(timeout=10.0)
+    self._fail_pending(RuntimeError("Engine closed"))
     self.backend.close()
+
+  def _fail_pending(self, exc: Exception):
+    with self._pending_lock:
+      waiting = list(self._waiting)
+      self._waiting.clear()
+    for r in waiting:
+      if not r.cancelled:
+        self._push(r, exc)
+    for slot, r in enumerate(list(self._slot_req)):
+      if r is not None:
+        if not r.cancelled:
+          self._push(r, exc)
+        self._slot_req[slot] = None
+
+  def validate_request(self, prompt_ids: Sequence[int], params: SamplingParams) -> None:
+    if self._stop_flag:
+      raise RuntimeError("Engine is closed")
+    if not prompt_ids:
+      raise ValueError("Prompt must contain at least 1 token")
+    if len(prompt_ids) >= self.backend.max_ctx:
+      raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.backend.max_ctx}")
+    if params.max_tokens < 1:
+      raise ValueError(f"max_tokens must be >= 1, got {params.max_tokens}")
+    validate_sampling_params(params)
 
   def stats(self) -> dict[str, Any]:
     with self._metrics_lock:
@@ -124,13 +151,7 @@ class Engine:
     *,
     parser: StreamParser | None = None,
   ) -> AsyncIterator[TokenDelta]:
-    if not prompt_ids:
-      raise ValueError("Prompt must contain at least 1 token")
-    if len(prompt_ids) >= self.backend.max_ctx:
-      raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.backend.max_ctx}")
-    if params.max_tokens < 1:
-      raise ValueError(f"max_tokens must be >= 1, got {params.max_tokens}")
-    validate_sampling_params(params)
+    self.validate_request(prompt_ids, params)
     max_new = max(1, min(params.max_tokens, self.backend.max_ctx - len(prompt_ids)))
     eff_params = SamplingParams(
       max_tokens=max_new,
@@ -162,6 +183,8 @@ class Engine:
       max_stop_len=max((len(s) for s in eff_params.stop), default=0),
     )
     with self._pending_lock:
+      if self._stop_flag:
+        raise RuntimeError("Engine is closed")
       self._waiting.append(req)
     self._wake.set()
 
@@ -184,37 +207,40 @@ class Engine:
   # ---- Worker thread main loop ----
 
   def _run_loop(self):
-    while not self._stop_flag:
-      self._reap_cancelled()
-      self._admit_waiting()
+    try:
+      while not self._stop_flag:
+        self._reap_cancelled()
+        self._admit_waiting()
 
-      active = [r for r in self._slot_req if r is not None]
-      with self._metrics_lock:
-        self._active_slots = len(active)
+        active = [r for r in self._slot_req if r is not None]
+        with self._metrics_lock:
+          self._active_slots = len(active)
 
-      if not active:
-        self._wake.wait(timeout=0.05)
-        self._wake.clear()
-        continue
+        if not active:
+          self._wake.wait(timeout=0.05)
+          self._wake.clear()
+          continue
 
-      try:
-        # 1. Run one prefill chunk (if any slot is in prefill) to keep TTFT responsive
-        prefill_reqs = [r for r in active if r.phase == "prefill"]
-        if prefill_reqs:
-          self._step_prefill(prefill_reqs[0])
+        try:
+          # 1. Run one prefill chunk (if any slot is in prefill) to keep TTFT responsive
+          prefill_reqs = [r for r in active if r.phase == "prefill"]
+          if prefill_reqs:
+            self._step_prefill(prefill_reqs[0])
 
-        # 2. Run one batched decode step across all decoding + bridging slots
-        step_reqs = [r for r in self._slot_req if r is not None and r.phase in ("decode", "bridge") and not r.cancelled]
-        if step_reqs:
-          self._step_decode(step_reqs)
-      except Exception as exc:
-        # Fail any active requests cleanly rather than crashing the worker thread
-        for slot, r in enumerate(list(self._slot_req)):
-          if r is not None:
-            self._push(r, exc)
-            self._slot_req[slot] = None
-            self._slot_tokens[slot] = []
-            self._slot_saved_len[slot] = 0
+          # 2. Run one batched decode step across all decoding + bridging slots
+          step_reqs = [r for r in self._slot_req if r is not None and r.phase in ("decode", "bridge") and not r.cancelled]
+          if step_reqs:
+            self._step_decode(step_reqs)
+        except Exception as exc:
+          # Fail any active requests cleanly rather than crashing the worker thread
+          for slot, r in enumerate(list(self._slot_req)):
+            if r is not None:
+              self._push(r, exc)
+              self._slot_req[slot] = None
+              self._slot_tokens[slot] = []
+              self._slot_saved_len[slot] = 0
+    finally:
+      self._fail_pending(RuntimeError("Engine closed"))
 
   def _reap_cancelled(self):
     for slot, r in enumerate(self._slot_req):
@@ -408,9 +434,11 @@ class Engine:
     full = self.backend.decode(tail)
     delta = full[len(req.emitted_from_anchor):]
     if not delta: return ""
-    # Wait for complete UTF-8 sequence if the last token ended mid-codepoint
-    if "\ufffd" in delta:
+    # Wait up to 3 tokens for complete UTF-8 sequence if the last token ended mid-codepoint
+    if delta.endswith("\ufffd") and req.utf8_hold_tokens < 3:
+      req.utf8_hold_tokens += 1
       return ""
+    req.utf8_hold_tokens = 0
     req.emitted_from_anchor = full
     if len(tail) >= 32:
       req.decode_anchor = len(req.generated_ids)
@@ -479,6 +507,15 @@ class Engine:
     tail_str = self.backend.decode(tail_ids)[len(req.emitted_from_anchor):] if tail_ids else ""
     pending = req.stop_hold + tail_str
     req.stop_hold = ""
+    if pending and req.max_stop_len > 0:
+      earliest = -1
+      for s in req.params.stop:
+        idx = pending.find(s)
+        if idx != -1 and (earliest == -1 or idx < earliest):
+          earliest = idx
+      if earliest != -1:
+        pending = pending[:earliest]
+        reason = "stop"
     if pending:
       c0, r0 = req.parser.feed(pending)
     else:

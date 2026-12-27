@@ -1,4 +1,3 @@
-"""Unit tests for tinybh.autogen, tinybh.runtime (grid/SKU detection, ABI, graph, tensor, @jit), and tinybh.tools."""
 from __future__ import annotations
 import os, struct, tempfile, unittest
 from unittest.mock import patch
@@ -344,6 +343,52 @@ class TestRuntimeAndTools(unittest.TestCase):
     self.assertFalse(a.mem.root._freed)
     d.free()
     self.assertTrue(d.mem._freed)
+
+  def test_liveness_dram_bank_staggering(self):
+    class FakeHost:
+      def __init__(self, n): self.buf = bytearray(n); self.mv = memoryview(self.buf)
+      def __setitem__(self, k, v): self.buf[k] = v
+      def view(self, off=0, sz=None, fmt="B"):
+        v = FakeHost(0); v.mv = self.mv[off:None if sz is None else off + sz].cast(fmt); return v
+    class FakeQ:
+      def submit(self, addr, nbytes): pass
+    class FakeCard:
+      name, grid, workers, l1_limits, l1_allocs = "TT", P150, P150.worker_coords(), (L1_END,) * 138, {}
+      exchange_peer, _closed = None, False
+      def __init__(self):
+        self.tl = [0, 0]
+        self.timeline = Mem(self, 0x9000, 16, "host", FakeHost(16))
+        self.compute, self.copy_q = FakeQ(), FakeQ()
+        self.dram_heap = Allocator(1 << 32, base=0x10000000, block_size=4096)
+        self._next = 0x10000
+      def alloc_host(self, n):
+        addr = self._next; self._next += (n + 63) & ~63
+        return Mem(self, addr, n, "host", FakeHost(n))
+      def alloc_dram(self, n):
+        return Mem(self, self.dram_heap.alloc(n), n, "dram", None, self.dram_heap)
+      def _free_mem(self, m):
+        if m._heap is not None: m._heap.free(m.addr)
+      def check_l1(self, ends, name=""): pass
+      def wait_signal(self, mv, val, idx=0): pass
+      def sync(self): self.tl[0] = self.tl[1]
+
+    def bank8(addr):
+      p = addr >> 12
+      return (p ^ (p >> 5) ^ (p >> 9)) & 7
+
+    card, prog = FakeCard(), Program(bytes(64), "dummy")
+    g = CommandGraph()
+    # Six 16 MiB power-of-2 buffers co-accessed in one op (like SwiGLU bwd); without staggering all hit bank 0.
+    bufs = [g.empty((4096,), dtypes.f32, device=card) for _ in range(6)]
+    out = g.empty((16,), dtypes.f32, device=card)
+    for b in bufs[:3]: g.exec(card, prog, [b.mem], writes=[b.mem])
+    g.exec(card, prog, [b.mem for b in bufs], reads=[b.mem for b in bufs[:3]], writes=[b.mem for b in bufs[3:]])
+    g.exec(card, prog, [b.mem for b in bufs[3:]] + [out.mem], reads=[b.mem for b in bufs[3:]], writes=[out.mem])
+    cg = g.compile()
+    banks = [bank8(b.mem.addr) for b in bufs]
+    self.assertEqual(len(set(banks)), 6)
+    # Staggering overhead should stay tiny (~1 MiB on 96 MiB total)
+    self.assertLess(cg.arena_bytes[card] - 6 * (16 << 20), 2 << 20)
 
 if __name__ == "__main__":
   unittest.main()

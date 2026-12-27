@@ -1,4 +1,3 @@
-"""Blackhole Tensix ISA encodings, decoders, hardware errata checks, and static effect metadata."""
 # flake8: noqa: E702
 from enum import Enum, IntEnum, IntFlag
 from functools import partial
@@ -7,7 +6,7 @@ from typing import Any, dataclass_transform
 # ---- Bitfield DSL: one Inst subclass per encoding, fields declared as `name: type = bits[hi:lo]` ----
 
 class BitField:
-  __slots__ = ("hi", "lo", "mask", "name", "enum", "vmap")
+  __slots__ = ("hi", "lo", "mask", "name", "enum", "vmap", "index")
   def __init__(self, hi:int, lo:int):
     self.hi, self.lo, self.mask = hi, lo, (1 << (hi - lo + 1)) - 1
     self.name, self.enum, self.vmap = "", None, None
@@ -18,7 +17,7 @@ class BitField:
   def decode(self, w:int) -> int: return (w >> self.lo) & self.mask
   def __get__(self, obj, objtype=None):
     if obj is None: return self
-    v = (int(obj) >> self.lo) & self.mask
+    v = (obj >> self.lo) & self.mask
     if (vmap := self.vmap) is None: return v
     if (m := vmap.get(v)) is not None: return m
     try: return self.enum(v)
@@ -49,25 +48,24 @@ class Inst(int):
       f.vmap = e._value2member_map_ if e is not None else None
     cls._fields = cls._fields + tuple(own)
     cls._field_map = {f.name: f for f in cls._fields}
+    for i, f in enumerate(cls._fields): f.index = i
     cls._valid_mask = sum(f.mask << f.lo for f in cls._fields)
 
   def __new__(cls, *args, **kwargs):
     fields = cls._fields
     if len(args) > len(fields): raise TypeError(f"{cls.__name__} takes at most {len(fields)} fields")
     word = 0
-    seen = 0
     for i, v in enumerate(args):
       f = fields[i]
       if v: word |= f.encode(int(v))
-      seen |= 1 << i
     if kwargs:
       fmap = cls._field_map
       for k, v in kwargs.items():
         if (f := fmap.get(k)) is None: raise TypeError(f"{cls.__name__}: unexpected field {k!r}")
-        if seen and k in {fields[i].name for i in range(len(args))}:
+        if f.index < len(args):
           raise TypeError(f"{cls.__name__}: repeated field {k!r}")
         if v: word |= f.encode(int(v))
-    return super().__new__(cls, word)
+    return int.__new__(cls, word)
 
   def __getnewargs__(self): return tuple(getattr(self, f.name) for f in self._fields)
   def replace(self, **kwargs):
@@ -157,20 +155,19 @@ class Tensix(Inst):
   def lreg_reads(self) -> int: return 0
   @property
   def lreg_late_writes(self) -> int:
-    """Bitmask of LRegs written 1 cycle late (2-cycle MAD-subunit writers subject to scoreboard blind spots)."""
+    # Bitmask of LRegs written 1 cycle late (2-cycle MAD-subunit writers subject to scoreboard blind spots).
     return (self.lreg_writes & 0xFF) if self.sfpu_subunit is SfpuSubunit.MAD else 0
   @property
   def lreg_unchecked_reads(self) -> int:
-    """Bitmask of LRegs read without hardware automatic stalling (BlackholeA0 SFPMAD.md errata)."""
+    # Bitmask of LRegs read without hardware automatic stalling (BlackholeA0 SFPMAD.md errata).
     return 0
   @property
   def bank_effects(self) -> tuple[int, int, int]:
-    """Return `(gives, uses, releases)` SrcA(1)/SrcB(2) bitmasks directly implied by this instruction."""
+    # Return `(gives, uses, releases)` SrcA(1)/SrcB(2) bitmasks directly implied by this instruction.
     return (0, 2, 0) if self.op is TensixOp.TRNSPSRCB else (0, 0, 0)
   @property
   def sem_mask(self) -> int: return 0
   def check_hw(self) -> str | None:
-    """Per-instruction static Blackhole hardware field validation; returns error string or None."""
     return None
 
 class NoArgs(Tensix): pass
@@ -554,7 +551,6 @@ TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).va
                                    if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
 
 def decode(w:int) -> Tensix | None:
-  """Decode an unrotated 32-bit Tensix word, or return None for unknown opcode / stray bits."""
   if (cls := TENSIX.get(w >> 24)) is None or w & ~cls._valid_mask & 0xFFFFFFFF: return None
   return int.__new__(cls, w)
 
@@ -568,9 +564,11 @@ _MOP_NOP = int(NOP())
 # ---- Pure ISA helpers: SFPU hazards, MOP Template 1, REPLAY ----
 
 def needs_sfp_nop(prev:Tensix, curr:Tensix) -> bool:
-  """True iff `curr` needs an SFPNOP after `prev` (2-cycle MAD scoreboard blind spot or post-SFPCONFIG hazard)."""
-  if curr.op is O.SFPNOP: return False
-  return prev.sfpu_post_nop or bool(prev.lreg_late_writes & curr.lreg_unchecked_reads)
+  # True iff `curr` needs an SFPNOP after `prev` (2-cycle MAD scoreboard blind spot or post-SFPCONFIG hazard).
+  if curr >> 24 == O.SFPNOP: return False
+  if prev.sfpu_post_nop: return True
+  late = prev.lreg_late_writes
+  return bool(late and late & curr.lreg_unchecked_reads)
 
 def insert_sfp_nops(insns:list[Tensix] | tuple[Tensix, ...], cyclic:bool=False) -> list[Tensix]:
   out: list[Tensix] = []

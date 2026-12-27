@@ -183,6 +183,12 @@ table.tbl tr:hover td { background: #151d2d; }
 .banner { padding: 8px 11px; border-radius: 6px; border: 1px solid var(--border2); background: var(--bg3); font-family: var(--mono); font-size: 11.5px; margin-bottom: 10px; }
 .banner.warn { border-color: #78350f; background: #261408; color: #fde68a; }
 .banner.ok { border-color: #14532d; background: #072213; color: #86efac; }
+.banner.danger { border-color: #7f1d1d; background: #2a0d0d; color: #fecaca; }
+.pbadge { font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border2); display: inline-block; }
+.pbadge.ok { border-color: #14532d; background: #072213; color: var(--green); }
+.pbadge.loss { border-color: #78350f; background: #261408; color: var(--amber); }
+.pbadge.hazard { border-color: #7f1d1d; background: #2a0d0d; color: var(--red); }
+.pbadge.info { border-color: #1e3a8a; background: #0f1d40; color: var(--accent); }
 .empty { color: var(--muted); font-family: var(--mono); padding: 28px; text-align: center; }
 
 /* Tooltip */
@@ -223,6 +229,7 @@ table.tbl tr:hover td { background: #151d2d; }
         <select id="sort-sel">
           <option value="time">Sort: GPU time</option>
           <option value="compile">Sort: Compile ms</option>
+          <option value="prec">Sort: Precision (bits off)</option>
           <option value="bytes">Sort: Binary B</option>
           <option value="name">Sort: Name</option>
         </select>
@@ -242,6 +249,7 @@ table.tbl tr:hover td { background: #151d2d; }
           <button class="tab" data-tab="mem">3. L1 &amp; Dst</button>
           <button class="tab" data-tab="pmc">4. Hardware / PMC</button>
           <button class="tab" data-tab="disasm">5. Disassembly</button>
+          <button class="tab" data-tab="precision">6. Precision</button>
         </div>
       </div>
       <div class="pane" id="pane"></div>
@@ -337,6 +345,12 @@ function renderTopbar() {
     bits.push(`<span>launches <b>${m.event_count}</b></span>`);
     bits.push(`<span>silicon <b>${fmtUs(m.total_us)}</b></span>`);
   }
+  if (m.precision) {
+    const p = m.precision;
+    const cls = p.hazard_count > 0 ? "hazard" : p.bits_off > 0 ? "loss" : "ok";
+    const htxt = p.hazard_count > 0 ? ` · ${p.hazard_count} haz` : "";
+    bits.push(`<span class="pbadge ${cls}">prec ${p.bits_off.toFixed(1)}b${htxt}</span>`);
+  }
   $("#top-stats").innerHTML = bits.join("");
 }
 
@@ -402,6 +416,7 @@ function sortedKernels() {
   const cmp = {
     time: (a, b) => (b.tot_us - a.tot_us) || ((b.compile_ms || 0) - (a.compile_ms || 0)),
     compile: (a, b) => ((b.compile_ms || 0) - (a.compile_ms || 0)) || (b.binary - a.binary),
+    prec: (a, b) => ((b.stats?.precision?.bits_off || 0) - (a.stats?.precision?.bits_off || 0)) || ((b.stats?.precision?.hazard_count || 0) - (a.stats?.precision?.hazard_count || 0)),
     bytes: (a, b) => b.binary - a.binary,
     name: (a, b) => a.name.localeCompare(b.name),
   }[STATE.sortBy];
@@ -421,9 +436,14 @@ function renderSidebar() {
     const pmcLine = k.pmc && Object.keys(k.pmc).length
       ? `<div class="kcard-pmc"><span>FPU <b>${k.pmc.FPU ?? "-"}%</b></span><span>SFPU <b>${k.pmc.SFPU ?? "-"}%</b></span><span>skew <b>${k.pmc.skew ?? "-"}x</b></span></div>`
       : "";
+    const kp = k.stats?.precision;
+    const precBadge = kp
+      ? `<span class="pbadge ${kp.hazard_count > 0 ? "hazard" : kp.bits_off > 0 ? "loss" : "ok"}">${kp.bits_off > 0 ? `${kp.bits_off.toFixed(1)}b` : "hw-max"}${kp.hazard_count > 0 ? ` · ${kp.hazard_count}!` : ""}</span>`
+      : "";
     return `<div class="kcard ${sel}" data-pid="${k.pid}">
       <div class="kcard-top">
         <span class="kcard-name">${esc(k.name)}</span>
+        ${precBadge}
         <span class="kcard-pid">${k.pid_short}</span>
       </div>
       <div class="kcard-meta">
@@ -457,6 +477,13 @@ function renderDetailHeader(k) {
   ];
   if (k.compile_ms != null) pills.push(`<span>compile <b>${k.compile_ms.toFixed(2)} ms</b></span>`);
   if (k.runs) pills.push(`<span>runs <b>${k.runs}</b> · avg <b>${fmtUs(k.avg_us)}</b></span>`);
+  const kp = k.stats?.precision;
+  if (kp) {
+    const cls = kp.hazard_count > 0 ? "hazard" : kp.bits_off > 0 ? "loss" : "ok";
+    const lbl = kp.bits_off > 0 ? `${kp.bits_off.toFixed(2)}b off` : "hw-max";
+    const htxt = kp.hazard_count > 0 ? ` · ${kp.hazard_count} haz` : "";
+    pills.push(`<span class="pbadge ${cls}">${lbl}${htxt}</span>`);
+  }
   $("#k-sub").innerHTML = pills.join("");
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === STATE.tab));
 }
@@ -497,9 +524,15 @@ function renderPassesTab(k) {
   const st = stages[sIdx];
 
   const prec = k.stats?.precisions || [];
-  const precHtml = prec.length
-    ? `<div class="banner warn"><b>Precision notes:</b> ${prec.map((p) => `#${p.op} ${esc(p.msg)} (${esc(p.origin)})`).join(" · ")}</div>`
-    : "";
+  const kp = k.stats?.precision;
+  const precHtml = kp && (kp.bits_off > 0 || kp.hazard_count > 0)
+    ? `<div class="banner ${kp.hazard_count > 0 ? "danger" : "warn"}" style="display:flex;align-items:center;gap:10px;justify-content:space-between">
+        <span><b>Precision:</b> ${kp.bits_off.toFixed(2)}b off HW max · ${kp.hazard_count} hazard(s) — ${prec.slice(0, 3).map((p) => `#${p.op} ${esc(p.msg)} (${esc(p.origin)})`).join(" · ")}</span>
+        <button id="open-prec-tab">Inspect Precision →</button>
+      </div>`
+    : prec.length
+      ? `<div class="banner"><b>Precision notes:</b> ${prec.map((p) => `#${p.op} ${esc(p.msg)} (${esc(p.origin)})`).join(" · ")}</div>`
+      : "";
 
   const bar = `<div class="stage-bar">
     ${stages.map((s, i) => `${i ? '<span class="stage-arrow">→</span>' : ""}<button class="stage-btn ${s.name === STATE.stage ? "active" : ""}" data-stage="${s.name}"><span>${s.name}</span><span class="ms">${s.op_count} ops · ${s.ms.toFixed(2)}ms</span></button>`).join("")}
@@ -874,8 +907,64 @@ function renderDisasmTab(k) {
   return bar + `<pre class="asm-pre">${highlightAsm(lines)}</pre>`;
 }
 
+function renderPrecisionTab(k) {
+  const p = k.stats?.precision;
+  if (!p) return `<div class="empty">No static precision report available for this binary (raw Program).</div>`;
+  const cls = p.hazard_count > 0 ? "danger" : p.bits_off > 0 ? "warn" : "ok";
+  const units = Object.entries(p.by_unit || {}).map(([u, v]) => `<span>${esc(u)} <b>${Number(v).toFixed(2)}b</b></span>`).join(" &nbsp;·&nbsp; ");
+  const graphInter = p.graph_intermediate_outputs?.length
+    ? ` &nbsp;·&nbsp; graph intermediate outputs: <b>[${p.graph_intermediate_outputs.join(", ")}]</b>`
+    : "";
+  const fmtErr = (x) => (x === 0 ? "0" : Number(x).toExponential(2));
+  const ops = [...(p.ops || [])].sort((a, b) => (b.bits_off - a.bits_off) || (b.avoidable_err - a.avoidable_err) || (a.op_id - b.op_id));
+  const opRows = ops.map((o) => {
+    const hasHaz = (o.quirks || []).some((q) => q.severity === "hazard");
+    const bCls = hasHaz ? "hazard" : o.bits_off > 0 ? "loss" : "ok";
+    const bTxt = o.bits_off > 0 ? `${o.bits_off.toFixed(2)}b` : "hw-max";
+    const qTags = (o.quirks || []).map((q) => `<span class="pbadge ${esc(q.severity)}" title="${esc(q.detail)}">${esc(q.code)}</span>`).join(" ");
+    return `<tr>
+      <td>#${o.op_id}</td>
+      <td><b>${esc(o.unit)}</b></td>
+      <td>${esc(o.kind)}</td>
+      <td><span class="pbadge ${bCls}">${bTxt}</span></td>
+      <td>${fmtErr(o.rel_err)} (${esc(o.err_kind)})</td>
+      <td>${fmtErr(o.hw_max_err)}</td>
+      <td style="color:var(--muted)" title="${esc(o.origin || "")}">${esc(o.short_origin || o.origin || "")}</td>
+      <td>${qTags || '<span style="color:var(--dim)">—</span>'}</td>
+    </tr>`;
+  }).join("");
+  const quirkRows = (p.quirks || []).map((q) => `<tr>
+    <td><span class="pbadge ${esc(q.severity)}">${esc(q.severity)}</span></td>
+    <td><b>${esc(q.code)}</b></td>
+    <td>${esc(q.detail)}</td>
+  </tr>`).join("");
+  return `
+    <div class="banner ${cls}">
+      <b>Static Precision Audit:</b> <b>${p.bits_off.toFixed(2)}b off</b> Blackhole HW max &nbsp;·&nbsp;
+      avoidable_err <b>${fmtErr(p.avoidable_err)}</b> &nbsp;·&nbsp;
+      max_err <b>${fmtErr(p.max_err)}</b> &nbsp;·&nbsp;
+      hazards <b>${p.hazard_count}</b>${graphInter}
+      ${units ? `<div style="margin-top:4px;opacity:0.9">by_unit: ${units}</div>` : ""}
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Per-Op Precision &amp; Locations (${ops.length} TRISC ops)</span><span>Advisory — perf/precision tradeoffs</span></div>
+      <table class="tbl">
+        <thead><tr><th>Op</th><th>Unit</th><th>Operation</th><th>Off HW Max</th><th>Worst Err</th><th>HW Max</th><th>Location</th><th>Quirks / Hazards</th></tr></thead>
+        <tbody>${opRows || '<tr><td colspan="8" style="color:var(--muted)">No arithmetic TRISC ops</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Blackhole Hardware Quirks &amp; Hazards (${(p.quirks || []).length})</span></div>
+      <table class="tbl">
+        <thead><tr><th>Severity</th><th>Code</th><th>Hardware Behavior</th></tr></thead>
+        <tbody>${quirkRows || '<tr><td colspan="3" style="color:var(--muted)">None triggered</td></tr>'}</tbody>
+      </table>
+    </div>`;
+}
+
 function bindPaneEvents() {
   const pane = $("#pane");
+  $("#open-prec-tab")?.addEventListener("click", () => { STATE.tab = "precision"; renderPane(); });
   pane.querySelectorAll("[data-stage]").forEach((b) => b.addEventListener("click", () => { STATE.stage = b.dataset.stage; renderPane(); }));
   $("#diff-toggle")?.addEventListener("click", () => { STATE.diffMode = !STATE.diffMode; renderPane(); });
   $("#clear-hl")?.addEventListener("click", () => { STATE.hlRef = null; renderPane(); });
@@ -902,6 +991,7 @@ function renderPane() {
     mem: () => renderMemTab(k),
     pmc: () => renderPmcTab(k),
     disasm: () => renderDisasmTab(k),
+    precision: () => renderPrecisionTab(k),
   }[STATE.tab]();
   $("#pane").innerHTML = html;
   bindPaneEvents();
@@ -930,8 +1020,8 @@ $("#tl-zoom-reset").addEventListener("click", () => { STATE.tlZoom = 1; renderTi
 window.addEventListener("keydown", (e) => {
   if (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "SELECT") return;
   if (e.key === "/") { e.preventDefault(); $("#search").focus(); return; }
-  if ("12345".includes(e.key)) {
-    STATE.tab = ["passes", "kpn", "mem", "pmc", "disasm"][Number(e.key) - 1];
+  if ("123456".includes(e.key)) {
+    STATE.tab = ["passes", "kpn", "mem", "pmc", "disasm", "precision"][Number(e.key) - 1];
     renderPane();
     return;
   }

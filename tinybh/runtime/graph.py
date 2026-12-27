@@ -1,4 +1,3 @@
-"""Replayable Blackhole command graphs: 64-byte CP/DMA streams, cross-queue deps, multi-card routing, and @jit."""
 from __future__ import annotations
 import collections, inspect, struct
 from contextvars import ContextVar
@@ -14,7 +13,6 @@ from tinybh.runtime.cluster import Cluster, EthLink, SharedRing, pcie_pair
 
 @dataclass(frozen=True, slots=True)
 class Param:
-  """Patchable argument slot for replayable CompiledGraphs."""
   name: str
   fmt: str = "Q"  # "Q" for 64-bit buffer address (Mem or int), "i"/"I"/"f" for scalars
   offset: int = 0
@@ -34,7 +32,6 @@ class _Op:
 def _span(m:Mem) -> tuple[str, int, int]: return (m.space, m.addr, m.addr + m.nbytes)
 
 class _Deps:
-  """Tracks overlapping byte spans per (card, space) to emit minimal cross-queue PKT_WAIT/PKT_SIGNAL."""
   def __init__(self, queues:Sequence[tuple[Card, str]]):
     self.queues, self.ranges = queues, collections.defaultdict(list)
 
@@ -67,7 +64,6 @@ def _pack_args(args:bytes|Sequence[Mem|int|Param]) -> tuple[bytes, list[tuple[in
   return bytes(buf).ljust(max(8, round_up(len(buf), 8)), b"\0"), patches
 
 class _Stream:
-  """One 64-byte-packet command buffer for one (Card, queue) stream."""
   def __init__(self, card:Card):
     self.card, self.blob = card, bytearray()
     self.patches: list[tuple[int, str, str, int, tuple[int, int]|None]] = []
@@ -184,9 +180,10 @@ class _Stream:
       struct.pack_into("<" + fmt, self.mv, at, v)
 
 class CompiledGraph:
-  """Replayable pinned command buffers across one or more Blackhole cards."""
-  def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None):
+  def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None,
+               kernels:dict[int, Any]|None=None):
     self.ops, self.refs, self.arena_bytes = ops, tuple(refs), dict(arena_bytes or {})
+    self._kernels: dict[int, Any] = dict(kernels or {})
     self.cards = list(dict.fromkeys(op.card for op in ops))
     exchanges = collections.defaultdict(list)
     for op in ops:
@@ -249,6 +246,9 @@ class CompiledGraph:
       if (c, "compute") in ends and (c, "copy") in ends: q.pkt("IIQQ", PKT_WAIT, 0, self.slots[c].addr, ends[c, "copy"] + 1)
       q.signal = q.pkt("IIQQ", PKT_SIGNAL, 0, c.timeline.addr, 0) + 16
     for q in self.streams.values(): q.finish()
+    if self.viz_level >= 1 and self._kernels:
+      from tinybh.tools.viz import record_graph_precision
+      record_graph_precision(self)
 
   def run(self, patches:dict[str, Any]|None=None, *, wait:bool=False):
     if any(c.exchange_peer is not peer for c, peer in self.peers.items()): raise ValueError("LINK peer changed since compilation")
@@ -350,12 +350,12 @@ def jit(f=None, *, dynamic:Sequence[str|int]=()):
   return call
 
 class CommandGraph:
-  """Direct builder for Blackhole compute & multi-device copy graphs with liveness-based DRAM temp reuse."""
   def __init__(self, cluster:Cluster|None=None):
     self.cluster = cluster
     self.ops: list[_Op] = []
     self._refs: dict[int, Mem] = {}
     self._temps: dict[int, Mem] = {}
+    self._kernels: dict[int, Any] = {}
 
   def alloc_dram(self, card:Card, nbytes:int) -> Mem:
     """Create a pending graph-local DRAM allocation planned by liveness at compile() time."""
@@ -373,12 +373,13 @@ class CommandGraph:
     return s.replace(mem=self.alloc_dram(card, s.nbytes))
 
   def exec(self, card:Card, prog:Program, args:bytes|Sequence[Mem|int|Param]=b"", *,
-           reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str=""):
+           reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str="", _kernel:Any=None):
     for m in (*reads, *writes, *args):
       if isinstance(m, Mem): m.check(self); self._refs[id(m.root)] = m.root
     if not reads and not writes and not isinstance(args, (bytes, bytearray)):
       r_mems = w_mems = tuple(m for m in args if isinstance(m, Mem))
     else: r_mems, w_mems = tuple(reads), tuple(writes)
+    if _kernel is not None: self._kernels[prog.pid] = _kernel
     self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args), r_mems, w_mems))
 
   def copy(self, dst:Mem|memoryview|bytearray, src:Mem|memoryview|bytearray, *,
@@ -459,18 +460,23 @@ class CommandGraph:
     return tuple(out)
 
   def _plan_temps(self, outputs=None) -> tuple[list[Mem], dict[Card, int]]:
-    """Pack graph-local pending DRAM temporaries into per-card arenas using inclusive op liveness."""
     if not self._temps: return [], {}
     first: dict[int, int] = {}
     last: dict[int, int] = {}
     consumed: set[int] = set()
+    co_access: dict[int, set[int]] = collections.defaultdict(set)
     for i, op in enumerate(self.ops):
       w_roots = {id(m.root) for m in op.writes}
+      touched: set[int] = set()
       for m in (*op.reads, *op.writes):
         rid = id(m.root)
         if rid in self._temps:
           if rid not in first: first[rid] = i
           last[rid] = i
+          touched.add(rid)
+      for a in touched:
+        for b in touched:
+          if a != b: co_access[a].add(b)
       for m in op.reads:
         rid = id(m.root)
         if rid in self._temps and rid not in w_roots: consumed.add(rid)
@@ -484,6 +490,17 @@ class CommandGraph:
       for v in r._views or ():
         v.addr += base; v.space = "dram"; v._parent = parent or r
       r._views = None
+
+    # Mirror fw/include/hw/topology.hpp dram_page() swizzle so co-accessed large temps
+    # land on distinct starting DRAM banks instead of colliding on power-of-2 strides.
+    def _dram_bank(off:int, banks:int) -> int:
+      page = off >> 12
+      if banks == 8: return (page ^ (page >> 5) ^ (page >> 9)) & 7
+      q, rem = divmod(page, banks)
+      return (rem + (q & 3)) % banks
+
+    stagger_min = 1 << 20  # 1 MiB: avoid bloating small scratch buffers
+    stagger_shifts = (0, 64 << 12, 128 << 12, 192 << 12, 32 << 12, 96 << 12, 160 << 12, 224 << 12)
 
     by_card: dict[Card, list[tuple[int, int, int, Mem]]] = collections.defaultdict(list)
     for rid, r in self._temps.items():
@@ -502,18 +519,28 @@ class CommandGraph:
     arenas: list[Mem] = []
     arena_bytes: dict[Card, int] = {}
     for card, items in by_card.items():
+      banks = getattr(getattr(card, "grid", None), "banks", 8)
       # Descending-size first-fit strip packing minimizes peak DRAM across mixed tensor shapes.
       items.sort(key=lambda x: (-x[2], x[0]))
       placed: list[tuple[int, int, int, int]] = []  # (first, last, off, end)
+      placed_bank: dict[int, int] = {}
       offsets: list[tuple[Mem, int]] = []
       peak = 0
       for f, l, sz, r in items:
         busy = sorted((po, pe) for pf, pl, po, pe in placed if pf <= l and f <= pl)
-        off = 0
+        off, limit = 0, None
         for bo, be in busy:
-          if off + sz <= bo: break
+          if off + sz <= bo:
+            limit = bo
+            break
           if be > off: off = be
+        if sz >= stagger_min and (peers := co_access.get(id(r))):
+          used = collections.Counter(placed_bank[p] for p in peers if p in placed_bank)
+          if used:
+            cands = [(idx, off + s) for idx, s in enumerate(stagger_shifts) if limit is None or off + s + sz <= limit]
+            off = min(cands, key=lambda c: (used[_dram_bank(c[1], banks)], c[0]))[1]
         placed.append((f, l, off, off + sz))
+        placed_bank[id(r)] = _dram_bank(off, banks)
         offsets.append((r, off))
         if off + sz > peak: peak = off + sz
       arena = card.alloc_dram(peak)
@@ -542,4 +569,4 @@ class CommandGraph:
     for m in self._refs.values():
       r = m.root
       if id(r) not in root_slots and r.space != "pending": refs[id(r)] = r
-    return CompiledGraph(out_ops, refs.values(), arena_bytes=arena_bytes)
+    return CompiledGraph(out_ops, refs.values(), arena_bytes=arena_bytes, kernels=self._kernels)

@@ -1,9 +1,12 @@
-"""tinybh: Blackhole kernel DSL, compiler, ISA, command queues and runtime."""
-from tinybh import autogen, runtime, tools
+from tinybh import autogen, precision, runtime, tools
 from tinybh.dtype import AddrSpace, DType, DTypeUnion, dtypes
 from tinybh.helpers import Context, ContextVar, TT_GRID, VIZ, getenv
 from tinybh.runtime import (Card, Cluster, CommandGraph, CompiledGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300,
-                            Param, Program, SKUS, detect_grid, get_card, get_cluster, jit)
+                            Param, Program, SKUS, get_card, get_cluster, jit)
+
+def device(index:int=0) -> Card:
+  """Open or reuse a visible card. Its .all selection excludes the dispatch and DMA cores."""
+  return get_card(index)
 
 bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
   dtypes.bf16, dtypes.fp8e5m2, dtypes.bfp4, dtypes.bfp8, dtypes.f16, dtypes.f32,
@@ -11,14 +14,21 @@ bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
 )
 
 _compiler_exports = ("kernel", "raw_kernel", "rows", "cols", "Broadcast", "Tile", "Row", "L1", "core", "loop", "fold", "cond", "on", "where", "shard",
-                     "scalar", "lane", "dram", "noc", "coord", "rect", "all_cores", "dst", "unpack", "fpu", "pack", "sfpu", "log")
+                     "scalar", "lane", "load", "dram", "noc", "coord", "rect", "all_cores", "dst", "unpack", "fpu", "pack", "sfpu", "log")
 _math_exports = ("exp", "exp2", "log2", "recip", "sqrt", "rsqrt", "sigmoid", "silu", "tanh", "gelu",
                  "recip_fast", "exp_fast", "exp2_fast", "rsqrt_fast", "sigmoid_fast", "silu_fast", "tanh_fast", "gelu_fast")
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
-_verify_exports = ("SpecGraph", "Tensor", "UOp", "function", "lower_inline", "lower_spec", "param",
-                   "trace", "check", "compare", "grad_spec", "vjp_spec", "EQUAL", "DIFFERENT", "UNKNOWN", "PROBED_OK")
+_verify_exports = ("SpecGraph", "Tensor", "UOp", "bind_params", "function", "lower_inline", "lower_model", "lower_spec", "nn", "param")
+
+def __dir__():
+  return sorted(set(globals()).union(_compiler_exports, _math_exports, _buffer_exports, _verify_exports))
 
 def __getattr__(name:str):
+  value = _resolve(name)
+  globals()[name] = value
+  return value
+
+def _resolve(name:str):
   if name in _math_exports:
     from tinybh.compiler.dsl import sfpu
     return getattr(sfpu, name)

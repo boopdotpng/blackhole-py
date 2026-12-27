@@ -16,10 +16,16 @@ COLD void noc_forget() {
 // SYS-1419: each DRAM bank endpoint belongs to one NoC (0 -> NoC0, 1 -> NoC1, 2 -> whichever needs it more).
 COLD void q_ports(u32 niu, u32 reads) {
   u32 half = (reads != 0) != niu ? 2u : niu;
+#ifdef WORKER_FW
+  u32 parity = read32(CORE_ID) & 1u;
+#else
+  u32 parity = 0u;
+#endif
   #pragma clang loop unroll(disable)
   for (u32 i = 0; i < 16; i++) {
-    // Stagger the two ports across pairs of banks.
-    bool alternate = (i >> 3) ^ ((i >> 1) & 1u);
+    // Stagger the two ports across pairs of banks and worker parity so
+    // power-of-2 aligned slices do not switch ports in lockstep.
+    bool alternate = ((i >> 3) ^ ((i >> 1) & 1u) ^ parity) & 1u;
     Q->port[i] = dram_ports[i & 7][alternate ? half : niu];
   }
   Q->reads = reads;

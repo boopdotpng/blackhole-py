@@ -1,0 +1,431 @@
+import argparse
+import json
+from functools import cache
+from random import Random
+
+import numpy as np
+
+import tinybh as b
+from ..runtime.abi import WALL_CLOCK_HZ
+from ..tools import viz
+
+_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f16, "fp8": b.fp8e4m3}
+
+
+# =============================================================================
+# Suite C1: Isolated 1-Op Calibration Anchors (FPU, SFPU, Unpack/Pack, DRAM)
+# =============================================================================
+
+
+@cache
+def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips):
+  d = _DT[dt]
+
+  if unit == "fpu":
+    @b.kernel(cores=cores)
+    def cal_fpu(a_in, b_in):
+      # L1-resident inputs: ZERO DRAM traffic inside the loop! Pure FPU + UNPACK!
+      out = b.dram.alloc((cores, faces), b.f32, face=face_rows)
+      al = b.noc.read(a_in[0])
+      bl = b.noc.read(b_in[0])
+      acc = b.fold(
+        trips,
+        b.dst.zeros((faces,), face=face_rows),
+        lambda _, s: b.fpu.mvmul(s, b.unpack.b(al), b.unpack.a(bl), fidelity=fidelity),
+      )
+      out[b.core.id] = b.pack(acc)
+      return out
+    return cal_fpu
+
+  if unit == "sfpu":
+    @b.kernel(cores=cores)
+    def cal_sfpu(x_in):
+      # L1-resident input: ZERO DRAM traffic inside the loop! Pure SFPU!
+      out = b.dram.alloc((cores, faces), b.f32, face=face_rows)
+      xl = b.noc.read(x_in[0])
+      v0 = b.unpack.dst(xl)
+
+      def step(_, v):
+        if op_name == "silu":
+          return b.silu(v)
+        if op_name == "sigmoid":
+          return b.sigmoid(v)
+        if op_name == "exp":
+          return b.exp(v * 0.125)
+        if op_name == "log":
+          return b.log(v * v + 1.0)
+        if op_name == "rsqrt":
+          return b.rsqrt(v * v + 1.0)
+        if op_name == "recip":
+          return b.recip(v * v + 1.0)
+        if op_name == "where":
+          return b.sfpu.map(lambda a: b.where(a > 0.0, a * 0.5, -a), v)
+        if op_name == "row_sum":
+          return b.sfpu.row_sum(v) * 0.0625
+        if op_name == "row_max":
+          return b.sfpu.row_max(v)
+        if op_name == "bcast":
+          return v.bcast(b.rows)
+        if op_name == "add":
+          return v + 0.125
+        return v * v + 0.125
+
+      res = b.fold(trips, v0, step)
+      out[b.core.id] = b.pack(res)
+      return out
+    return cal_sfpu
+
+  if unit == "upk":
+    # Pure UNPACR + PACR roundtrip in L1 (ZERO DRAM inside the loop!)
+    @b.kernel(cores=cores)
+    def cal_upk(x_in):
+      out = b.dram.alloc((cores, faces), d, face=face_rows)
+      xl = b.noc.read(x_in[0])
+      do_t = (op_name == "transpose") and (face_rows == 16)
+      for _ in b.loop(trips):
+        v = b.unpack.dst(xl, T=do_t)
+        p_l1 = b.pack(v, dtype=d)
+      out[b.core.id] = xl
+      return out
+    return cal_upk
+
+  # Pure DRAM bandwidth / alignment / bank-skew calibration (ZERO math!)
+  @b.kernel(cores=cores)
+  def cal_dram(x_in):
+    _, n, _ = x_in.tiles
+    out = b.dram.alloc((cores, faces), d, face=face_rows)
+    if op_name == "write_only":
+      out_big = b.dram.alloc(x_in.tiles, d, face=face_rows)
+      z = b.pack(b.dst.zeros((faces,), face=face_rows), dtype=d)
+      for i in b.loop(n):
+        out_big[b.core.id, i] = z
+      return out_big
+    grp = b.all_cores(noc=0) if (op_name == "mcast" and cores > 1) else None
+    src_c = 0 if op_name in ("shared", "mcast") else b.core.id
+    for i in b.loop(n):
+      buf = b.noc.read(x_in[src_c, i], multicast=grp, stages=2)
+    out[b.core.id] = b.pack(b.dst.zeros((faces,), face=face_rows), dtype=d)
+    return out
+  return cal_dram
+
+
+def _calib_1op_params(r):
+  k = _make_calib_1op(r["cores"], r["unit"], r["op_name"], r["dt"], r["face_rows"], r["faces"], r["fidelity"], r["trips"])
+  if r["unit"] == "fpu":
+    a = b.Buffer((1,), b.bf16, face=r["face_rows"])
+    w = b.Buffer((1, r["faces"]), _DT[r["dt"]], face=16)
+    return k, [a, w], {}
+  if r["unit"] in ("sfpu", "upk"):
+    return k, [b.Buffer((1, r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+  return k, [b.Buffer((r["cores"], r["trips"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+
+
+def calib_1op_groups(seed=701):
+  rng = Random(seed)
+  gid = 0
+  # 1. Pure FPU MVMUL anchors (bfp4, bfp8, bf16, f32 x fidelity 1..4 x face_rows 1/16 x faces 1/2/4)
+  for dt in ("bfp4", "bfp8", "bf16", "f32"):
+    for fid in ((1,) if dt == "bfp4" else (1, 2, 3, 4)):
+      for fr in (1, 16):
+        for faces in (1, 2, 4):
+          for trips in (64, 256):
+            cores = rng.choice([1, 138])
+            row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="fpu", op_name="mvmul",
+                       dt=dt, face_rows=fr, faces=faces, fidelity=fid, trips=trips, cores=cores, variant=f"{dt}_f{fid}")
+            try:
+              k, args, kw = _calib_1op_params(row)
+              k.lower(*args, **kw, to="emit")
+              gid += 1
+              row["group"] = gid
+              yield [row]
+            except Exception:
+              continue
+
+  # 2. Pure SFPU anchors (all nonlinearities, predicates, reductions, broadcasts)
+  for op_name in ("silu", "sigmoid", "exp", "log", "rsqrt", "recip", "where", "row_sum", "row_max", "bcast", "add", "sq"):
+    for fr in ((16,) if op_name in ("row_sum", "row_max", "bcast") else (1, 16)):
+      for faces in (1, 4):
+        for trips in (64, 256):
+          cores = rng.choice([1, 138])
+          row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="sfpu", op_name=op_name,
+                     dt="f32", face_rows=fr, faces=faces, fidelity=1, trips=trips, cores=cores, variant=op_name)
+          try:
+            k, args, kw = _calib_1op_params(row)
+            k.lower(*args, **kw, to="emit")
+            gid += 1
+            row["group"] = gid
+            yield [row]
+          except Exception:
+            continue
+
+  # 3. Pure UNPACR/PACR roundtrip anchors
+  for dt in ("bf16", "f32", "f16", "fp8"):
+    for op_name in ("plain", "transpose"):
+      for fr in ((16,) if op_name == "transpose" else (1, 16)):
+        for faces in (1, 4):
+          row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="upk", op_name=op_name,
+                     dt=dt, face_rows=fr, faces=faces, fidelity=1, trips=128, cores=138, variant=f"{dt}_{op_name}")
+          try:
+            k, args, kw = _calib_1op_params(row)
+            k.lower(*args, **kw, to="emit")
+            gid += 1
+            row["group"] = gid
+            yield [row]
+          except Exception:
+            continue
+
+  # 4. Pure DRAM anchors (bfp4/bfp8/bf16/f32 x disjoint/shared/mcast/write_only)
+  for dt in ("bfp4", "bfp8", "bf16", "f32"):
+    for op_name in ("disjoint", "shared", "mcast", "write_only"):
+      if op_name == "write_only" and dt in ("bfp4", "bfp8"):
+        continue
+      for faces in (1, 2, 4, 8):
+        for cores in (16, 80, 138):
+          trips = 32 if faces >= 4 else 64
+          row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="dram", op_name=op_name,
+                     dt=dt, face_rows=16, faces=faces, fidelity=1, trips=trips, cores=cores, variant=f"{dt}_{op_name}")
+          try:
+            k, args, kw = _calib_1op_params(row)
+            k.lower(*args, **kw, to="emit")
+            gid += 1
+            row["group"] = gid
+            yield [row]
+          except Exception:
+            continue
+
+
+# =============================================================================
+# Suite C2: Multi-Head Dynamic-pos GQA Decode Attention (fixes single-head bug!)
+# =============================================================================
+
+
+@cache
+def _make_dyn_gqa(h_q, h_kv, hd_t, stages, fidelity):
+  gqa = h_q // h_kv
+  n_chunks = hd_t // 4
+
+  @b.kernel(cores=h_q * n_chunks)
+  def dyn_gqa_k(q, kc, vc, pos: b.i32[0:2048]):
+    max_blk = kc.tiles[0]
+    out = b.dram.alloc((h_q * n_chunks, 4), b.bf16, face=1)
+    qh = b.core.id // n_chunks
+    dc = b.core.id % n_chunks
+    kv = qh // gqa
+    qb = b.noc.read(q[qh])
+    n_blk = (pos // 16 + 1).clamp(1, max_blk)
+
+    def step(blk, m, l, o):
+      kb = b.noc.read(kc[blk, kv], stages=stages)
+      dot = b.fold(
+        hd_t,
+        b.dst.zeros((), face=1),
+        lambda d, a: b.fpu.mvmul(a, b.unpack.b(qb[d // 4, d % 4]), b.unpack.a(kb[d // 4, d % 4], T=True), fidelity=fidelity),
+      )
+      s = dot * (hd_t * 16) ** -0.5
+      peak = b.sfpu.maximum(m, b.sfpu.max(s, over=b.cols))
+      alpha, prob = b.exp(m - peak), b.exp(s - peak)
+      l_next = l * alpha + b.sfpu.sum(prob, over=b.cols)
+      pb = b.unpack.b(b.pack(prob, dtype=b.bf16))
+      vb = b.noc.read(vc[blk, kv, dc], stages=stages)
+      o_next = b.fpu.mvmul(o * alpha, pb, b.unpack.a(vb), fidelity=fidelity)
+      return peak, l_next, o_next
+
+    _, l, o = b.fold(n_blk, (b.dst.zeros((), face=1) + (-1e30), b.dst.zeros((), face=1), b.dst.zeros((4,), face=1)), step)
+    out[b.core.id] = b.pack(o / l, dtype=b.bf16)
+    return out
+  return dyn_gqa_k
+
+
+def _dyn_gqa_params(r):
+  h_q, h_kv, hd_t = r["h_q"], r["h_kv"], r["hd_t"]
+  nc = hd_t // 4
+  k = _make_dyn_gqa(h_q, h_kv, hd_t, r["stages"], r["fidelity"])
+  args = [
+    b.Buffer((h_q, nc, 4), b.bf16, face=1),
+    b.Buffer((r["max_blk"], h_kv, nc, 4), b.bf16),
+    b.Buffer((r["max_blk"], h_kv, nc, 4), b.bf16),
+    r["params"]["pos"],
+  ]
+  return k, args, {}
+
+
+def dyn_gqa_groups(seed=711):
+  rng = Random(seed)
+  gid = 0
+  configs = [
+    (8, 2, 8), (8, 4, 8), (16, 4, 8), (16, 4, 16), (24, 4, 8),
+    (24, 8, 8), (32, 8, 8), (16, 2, 16), (12, 4, 16), (32, 4, 8),
+  ]
+  for h_q, h_kv, hd_t in configs:
+    for pos in (16, 64, 128, 256, 512, 1024):
+      gid += 1
+      rows = []
+      for st in (1, 2, 3):
+        fid = rng.choice([2, 3]) if st == 2 else 2
+        row = dict(suite="dyn_gqa", seed=seed, group=gid, h_q=h_q, h_kv=h_kv, hd_t=hd_t,
+                   max_blk=64, stages=st, fidelity=fid, params={"pos": pos}, variant=f"st{st}_f{fid}")
+        try:
+          k, args, kw = _dyn_gqa_params(row)
+          k.lower(*args, **kw, to="emit")
+          rows.append(row)
+        except Exception:
+          continue
+      if rows:
+        yield rows
+
+
+# =============================================================================
+# Suite C3: Stratified VIZ=2 PMC Sample of Existing Training Kernels
+# =============================================================================
+
+
+def pmc_sample_rows(data_files: list[str], max_per_fam: int = 35, seed: int = 721):
+  from collections import defaultdict
+  from .train import group_key, read_rows, split
+
+  rng = Random(seed)
+  rows = read_rows(data_files)
+  by_fam = defaultdict(list)
+  for r in rows:
+    if split(r) != "train" or r.get("multi_card"):
+      continue
+    fam = group_key(r)[0]
+    by_fam[fam].append(r)
+
+  out = []
+  gid = 0
+  for fam, items in sorted(by_fam.items()):
+    rng.shuffle(items)
+    for r in items[:max_per_fam]:
+      gid += 1
+      rec = dict(suite="pmc_sample", group=gid, orig=r, params=r.get("params") or {})
+      out.append([rec])
+  return out
+
+
+def params(r):
+  s = r["suite"]
+  if s == "calib_1op":
+    return _calib_1op_params(r)
+  if s == "dyn_gqa":
+    return _dyn_gqa_params(r)
+  if s == "pmc_sample":
+    orig = r["orig"]
+    if orig.get("suite") in ("gemv", "write_update", "runtime_dyn"):
+      from . import universal
+      return universal.params(orig)
+    if "suite" in orig:
+      from . import varied
+      return varied.params(orig)
+    if "tiles" in orig:
+      from . import llama
+      return llama.params(orig)
+    if orig.get("op") == "random":
+      from . import randomized
+      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"]), b.f32)], randomized.params(orig)
+    from . import collect
+    c, n, f = orig["cores"], orig["trips"], orig["faces"]
+    return collect.pipeline(c), [b.Buffer((c, n, f), b.f32)], dict(depth=orig["depth"], op=orig["op"])
+  raise ValueError(f"unknown calib suite {s}")
+
+
+def lower(r):
+  k, args, kw = params(r)
+  return k.lower(*args, **kw, to="place")
+
+
+def collect_with_pmc(out, groups_list):
+  card = b.Card(1)
+  arenas = [card.alloc_dram((512 if i == 1 else 128) << 20) for i in range(7)]
+  chunk_f = np.full(1 << 20, 0.25, dtype=np.float32)
+  chunk_i = (np.arange(1 << 20, dtype=np.int32) % 16).astype(np.int32)
+  for idx, x in enumerate(arenas):
+    for off in range(0, 16 << 20, 4 << 20):
+      card.copy_host(True, x.addr + off, chunk_f if idx < 6 else chunk_i)
+  arena_addrs = {x.addr for x in arenas}
+  # Suppress atexit pickle dump from viz
+  viz._HOOKED = True
+  total = 0
+
+  try:
+    for gi, g in enumerate(groups_list):
+      for r in g:
+        k, args, kw = params(r)
+        bound = []
+        for i, a in enumerate(args):
+          if isinstance(a, b.Buffer):
+            src = arenas[6] if a.dtype in (b.i32, b.u32) else arenas[i % 6]
+            assert a.nbytes <= src.nbytes, (r, a.nbytes)
+            bound.append(a.replace(mem=src.view(0, a.nbytes)))
+          else:
+            bound.append(a)
+
+        # 1. Clean unprofiled wall-clock cycles (exact match with inference target!)
+        cg = b.CommandGraph()
+        y = k.enqueue(cg, *bound, **kw, timed=True)
+        batch = cg.compile()
+        ts = []
+        for j in range(9):
+          batch.run(wait=True)
+          if j >= 2:
+            ts.append(round(batch.timings_us()[0][1] * WALL_CLOCK_HZ))
+        for o in (y if isinstance(y, tuple) else (y,)):
+          if o.mem is not None and o.mem.addr not in arena_addrs:
+            o.free()
+
+        # 2. One VIZ=2 run for hardware PMC unit busy counters (FPU/SFPU/unpack/pack/cyc_max)!
+        pmc_dict = {}
+        try:
+          with b.Context(VIZ=2):
+            viz._EVENTS.clear()
+            cg2 = b.CommandGraph()
+            y2 = k.enqueue(cg2, *bound, **kw, timed=True)
+            b2 = cg2.compile()
+            b2.run(wait=True)
+            if viz._EVENTS:
+              ev = viz._EVENTS[-1]
+              m = viz._pmc_metrics(ev, viz._KERNELS.get(ev.pid))
+              if m:
+                pmc_dict = {
+                  key: m[key]
+                  for key in ("cyc_min", "cyc_med", "cyc_max", "skew", "FPU", "SFPU", "unpackA", "unpackB", "pack", "waitA", "waitB")
+                  if key in m
+                }
+            for o in (y2 if isinstance(y2, tuple) else (y2,)):
+              if o.mem is not None and o.mem.addr not in arena_addrs:
+                o.free()
+        except Exception:
+          pmc_dict = {}
+
+        print(json.dumps(dict(**r, cycles=ts, pmc=pmc_dict)), file=out, flush=True)
+        total += 1
+      if (gi + 1) % 50 == 0:
+        print(f"  [calib+pmc {gi + 1}/{len(groups_list)}, runs {total}]", flush=True)
+  finally:
+    for x in arenas:
+      x.free()
+    card.close()
+  print(f"DONE calibrate+pmc: collected {total} runs", flush=True)
+
+
+if __name__ == "__main__":
+  ap = argparse.ArgumentParser()
+  ap.add_argument("output")
+  ap.add_argument("--pmc-from", nargs="*", default=[])
+  ap.add_argument("--max-per-fam", type=int, default=30)
+  ap.add_argument("--offline", action="store_true")
+  args = ap.parse_args()
+  gs = list(calib_1op_groups()) + list(dyn_gqa_groups())
+  if args.pmc_from:
+    gs.extend(pmc_sample_rows(args.pmc_from, max_per_fam=args.max_per_fam))
+  print(f"generated {len(gs)} groups, {sum(len(g) for g in gs)} kernels", flush=True)
+  if args.offline:
+    from .graph import encode
+    for g in gs:
+      for r in g:
+        encode(lower(r), params=r.get("params") or None)
+    print("OFFLINE CALIBRATE + ENCODE OK!", flush=True)
+  else:
+    assert not b.VIZ
+    with open(args.output, "x") as f:
+      collect_with_pmc(f, gs)

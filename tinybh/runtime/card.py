@@ -1,8 +1,8 @@
-"""Single Blackhole card interface: KMD/PCIe, ARC telemetry, harvested grid boot, memory arenas, and queues."""
 from __future__ import annotations
 import atexit, collections, contextlib, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from functools import cached_property
+from typing import Any
 from tinybh.autogen.rv32 import jal as _jal
 from tinybh.helpers import getenv, round_up
 from tinybh.runtime import abi
@@ -37,7 +37,6 @@ def until(what:str, fn, timeout:float=30.0):
 
 @dataclass
 class Mem:
-  """One allocation (or view) in DRAM, persistent worker L1, IOMMU-pinned host memory, or a pending graph temp."""
   card: Card
   addr: int
   nbytes: int
@@ -74,7 +73,6 @@ class Mem:
     self.card._free_mem(self)
 
 class RingQueue:
-  """One firmware command ring (CP compute queue or DMA copy queue) in uncached L1."""
   def __init__(self, card:Card, core:tuple[int, int], offset:int):
     self.card, self.put = card, 0
     _, l1 = card.window(core)
@@ -91,16 +89,27 @@ class RingQueue:
     self.ring[at], self.ring[at + 1], self.ring[at + 2] = cmd_addr & 0xffffffff, cmd_addr >> 32, nbytes
     self.ptrs[0] = self.put = seq
 
+@dataclass(frozen=True)
+class Workers:
+  card: Card
+
+  def __len__(self): return self.card.grid.workers
+
+  @property
+  def mask(self): return (1 << len(self)) - 1
+
+
 class Card:
-  """One Tenstorrent Blackhole ASIC (auto-detects P150 140/138, P100A 120/118, P300, or harvested grids via ARC telemetry)."""
+  @property
+  def all(self) -> Workers: return Workers(self)
+
   @staticmethod
   def attach(node:int, *, allow_reset:bool=False) -> Card:
-    """Monitor a physical /dev/tenstorrent node without claiming it, voting power or booting firmware."""
     return _AttachedCard(node, allow_reset=allow_reset)
 
   def __init__(self, index:int=0, *, timeout_ms:float=TT_TIMEOUT_MS):
     cards = visible_cards()
-    if index >= len(cards): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
+    if not 0 <= index < len(cards): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
     self.index, self.name, self.timeout_s, self.node = index, f"TT:{index}" if index else "TT", timeout_ms / 1000.0, cards[index]
     self.fd = FileIOInterface(f"/dev/tenstorrent/{self.node}", os.O_RDWR | os.O_CLOEXEC | os.O_APPEND)
     if not self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 0, 20, 0)[-1]: raise RuntimeError(f"{self.name} is in use by another process")
@@ -220,7 +229,6 @@ class Card:
     for w in self.workers: self._wait_for(w, WORK_READY)
 
   def trained_eth(self) -> dict[int, tuple[tuple[int, ...], tuple[int, ...]]]:
-    """Safely inspect ONLY enabled & trained Ethernet channels (never touching harvested cores!)."""
     live = (self.telemetry(TAG_ETH_LIVE_STATUS) >> 16) & self.eth_enabled
     out = {}
     for ch in range(len(ETH_X)):
@@ -254,7 +262,6 @@ class Card:
     if set_worker_link or len(self.eriscs) == 1: self.configure_exchange([ch])
 
   def configure_exchange(self, channels:list[int] | tuple[int, ...]):
-    """Assign workers round-robin across `channels` for multi-link striped FW_EXCHANGE."""
     self.exchange_peer = None
     k = len(channels)
     if k == 0: return
@@ -287,7 +294,6 @@ class Card:
     return self._l1_limits
 
   def check_l1(self, ends, name:str=""):
-    """Verify per-worker scratch + temporary reservations fit below persistent L1."""
     self._reap()
     if not 0 < len(ends) <= len(self.workers): raise ValueError(f"{name}: invalid active worker count")
     limits = self.l1_limits[:len(ends)]
@@ -373,7 +379,6 @@ class Card:
     self.sync()
 
   def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
-    """Synchronous host <-> DRAM copy reusing Card.stage (no throwaway CommandGraph allocation)."""
     mv = memoryview(raw).cast("B")
     nb = mv.nbytes if nbytes is None else nbytes
     stage, cap = self.stage.host.mv, self.stage.nbytes
@@ -393,7 +398,6 @@ class Card:
   def sync(self): self.wait_signal(self.tl, int(self.tl[1]), 0)
 
   def hang_report(self, *, max_workers:int=8) -> str:
-    """Best-effort CP, DMA, and worker status snapshot read over PCIe/NoC on timeout."""
     errors = 0
     def read(core, addr:int) -> int|None:
       nonlocal errors
@@ -462,7 +466,7 @@ class Card:
     with contextlib.suppress(OSError): self.fd.close()
 
 class _AttachedCard(Card):
-  """Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process."""
+  # Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process.
   def __init__(self, node:int, *, allow_reset:bool):
     self.node, self.allow_reset = node, allow_reset
     flags = os.O_RDWR if allow_reset else os.O_RDONLY

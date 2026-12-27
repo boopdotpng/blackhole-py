@@ -1,4 +1,3 @@
-"""Blackhole Tensix MMIO addresses, ThreadConfig/Config register fields, dtype table, and ADDR_MOD presets."""
 from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass
@@ -303,7 +302,7 @@ def bfp_bytes(n:int, name:str) -> int:
   return (n // 256) * f.bfp_face_bytes
 
 def pack_write_bytes(n:int, val_name:str, out_name:str, *, accumulates:bool=False) -> int:
-  """Exact L1 bytes written by Blackhole PACR including end-of-tile completion rules."""
+  # Exact L1 bytes written by Blackhole PACR including end-of-tile completion rules.
   vf, of = DTYPE_FMT[val_name], DTYPE_FMT[out_name]
   if of.bfp_face_bytes: return bfp_bytes(n, out_name)
   n = _round_up(n, 16) if n > 16 else n
@@ -314,7 +313,7 @@ def pack_write_bytes(n:int, val_name:str, out_name:str, *, accumulates:bool=Fals
   return _round_up(n * of.itemsize, 32 if (dst_32b and out_name == "fp8e4m3") else 16)
 
 def fidelity_plan(a_name:str, b_name:str, exact:bool=False) -> tuple[int, int]:
-  """Return `(phases, fidelity_incr)` for FPU 5b SrcA x 7b SrcB multiplier."""
+  # Return `(phases, fidelity_incr)` for FPU 5b SrcA x 7b SrcB multiplier.
   ma, mb = DTYPE_FMT[a_name].man_bits, DTYPE_FMT[b_name].man_bits
   if ma <= 4 and (mb <= 6 or (mb <= 7 and not exact)): return 1, 0
   if ma <= 4: return 2, 2

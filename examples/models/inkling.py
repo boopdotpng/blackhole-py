@@ -1,123 +1,175 @@
-"""Inkling 2 Mini text prefill from an empty history. Logical weights, single sequence, last-token logits."""
+"""Inkling 2 Mini text prefill mathematical reference (`class Model` + `nn`)."""
+
+from __future__ import annotations
+
 import math
-from tinybh import Tensor, bf16, bfp4, bfp8, f32, function, i32, param
+
+from tinybh import Tensor, bind_params, function, i32, nn, param
 
 D, H, KV, HD, REL, WINDOW = 2304, 24, 8, 128, 16, 1024
 E, K, F = 128, 8, 1152
+VOCAB = 201024
+OUT_VOCAB = 200058
 
-def rms(x):
-  return x * ((x*x).mean(-1, keepdim=True) + 1e-6).rsqrt()
 
-def clip(x, limit):
-  return x * (((x*x).sum(-1, keepdim=True) + 1e-12).rsqrt() * limit).minimum(1.)
+def clip(x: Tensor, limit: float) -> Tensor:
+  return x * (((x * x).sum(-1, keepdim=True) + 1e-12).rsqrt() * limit).minimum(1.0)
 
-def sconv(x, taps, dyn=None):
+
+def sconv(x: Tensor, taps: Tensor, dyn: Tensor | None = None) -> Tensor:
   """Causal four-tap filter. Tap zero multiplies the current sample."""
-  history = x.pad(((3, 0),) + (None,)*(x.ndim-1))
+  history = x.pad(((3, 0),) + (None,) * (x.ndim - 1))
   weights = taps if dyn is None else taps + dyn.unsqueeze(-1)
-  return (x + sum(history[3-i:3-i+x.shape[0]] * weights[..., i, :] for i in range(4))) / (math.sqrt(5) if dyn is None else 3.)
+  return (x + sum(history[3 - i : 3 - i + x.shape[0]] * weights[..., i, :] for i in range(4))) / (math.sqrt(5) if dyn is None else 3.0)
+
 
 @function
-def mix(rows, queries):
-  # [T, streams, D] -> [T, queries, D]
-  values = rms(rows)
+def mix(rows: Tensor, queries: Tensor) -> Tensor:
+  values = rows.rmsnorm(eps=1e-6)
   return ((queries @ values.transpose(-1, -2)) / math.sqrt(D)).softmax(-1) @ values
 
+
 @function
-def control(x, msg, down, fg):
-  pair = rms(x.expand(msg.shape)).cat(rms(msg), dim=-1)
+def control(x: Tensor, msg: Tensor, down: Tensor, fg: Tensor) -> Tensor:
+  pair = x.expand(msg.shape).rmsnorm(eps=1e-6).cat(msg.rmsnorm(eps=1e-6), dim=-1)
   hidden = (pair.unsqueeze(-2) @ down).squeeze(-2)
   forget, gain = (hidden.unsqueeze(-2) @ fg).squeeze(-2).tanh().chunk(2, dim=-1)
-  return (1-forget)*x + gain*msg
+  return (1 - forget) * x + gain * msg
 
-def route(x, router, bias):
-  scores = (x @ router.T).sigmoid()
-  _, ids = (scores + bias).topk(K)
-  chosen = scores.gather(1, ids)
-  return ids, chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * 8.
 
-@function
-def moe(x, norm, router, bias, w13, w2, taps):
-  x = rms(x) * norm
-  ids, weights = route(x, router, bias)
-  gate, up = (x[:, None, None, :] @ w13[ids]).squeeze(-2).chunk(2, dim=-1)
-  act = (gate/4).tanh()*4 * gate.sigmoid() * (up/25).tanh()*25
-  parts = (act.unsqueeze(-2) @ w2[ids]).squeeze(-2)
-  return sconv((parts * weights.unsqueeze(-1)).sum(1), taps)
-
-def attend(q, k, v, r, rel, sink, gate, full):
+def attend(q: Tensor, k: Tensor, v: Tensor, r: Tensor, rel: Tensor, sink: Tensor, gate: Tensor, full: bool) -> Tensor:
   t = q.shape[0]
   pos = Tensor.arange(t)
   back = pos[:, None] - pos[None, :]
   if full:
-    tau = 1 + 0.1 * ((pos+1)/8192).maximum(1.).log()
-    q, r = q*tau[:, None, None], r*tau[:, None, None]
-  # Beyond the relative table the learned bias is zero, even for global attention.
-  bias = (r.transpose(0, 1) @ rel).gather(2, back.clip(0, WINDOW-1).expand(H, t, t))
-  k, v = (a.transpose(0, 1).repeat_interleave(H//KV, dim=0) for a in (k, v))
-  scores = (q.transpose(0, 1) @ k.transpose(1, 2)) / math.sqrt(HD) + (back < WINDOW).where(bias, 0.)
+    tau = 1 + 0.1 * ((pos + 1) / 8192).maximum(1.0).log()
+    q, r = q * tau[:, None, None], r * tau[:, None, None]
+  bias = (r.transpose(0, 1) @ rel).gather(2, back.clip(0, WINDOW - 1).expand(H, t, t))
+  k, v = (a.transpose(0, 1).repeat_interleave(H // KV, dim=0) for a in (k, v))
+  scores = (q.transpose(0, 1) @ k.transpose(1, 2)) / math.sqrt(HD) + (back < WINDOW).where(bias, 0.0)
   valid = back >= 0 if full else (back >= 0) & (back < WINDOW)
   logits = valid.where(scores, -math.inf).cat(sink.T.unsqueeze(-1), dim=-1)
   return (logits.softmax(-1)[:, :, :-1] @ v).transpose(0, 1) * gate.sigmoid()
 
-@function
-def attention(x, norm, wq, wk, wv, wg, wr, ws, qs, rs, rel, kt, vt, wo, taps, dk, dv):
-  t, full = x.shape[0], dk is not None
-  h = rms(x) * norm
-  qx, kx, vx = (h[:, i if full else 0] for i in range(3))
-  q = clip((qx @ wq).reshape(t,H,HD)*qs, math.sqrt(512))
-  r = clip((qx @ wr).reshape(t,H,REL)*rs, 8.)
-  def kv(src, w, taps, dyn):
-    coeff = (src @ dyn).reshape(t,KV,4) if full else None
-    return sconv((src @ w).reshape(t,KV,HD), taps, coeff)
-  k, v = clip(kv(kx, wk, kt, dk), math.sqrt(512)), rms(kv(vx, wv, vt, dv))
-  out = attend(q, k, v, r, rel, qx @ ws, (qx @ wg).reshape(t,H,HD), full)
-  return sconv(out.reshape(t,H*HD) @ wo, taps)
 
-def prefill(tokens, weight):
-  """weight(name, shape, dtype) supplies logical tensors. Repeated passes reuse the same weights."""
-  def w(name, *shape, dtype=bf16): return weight(name, shape, dtype)
-  streams = [rms(w("embed", 201024, D)[tokens].cast(f32)) * w("embed_norm", D, dtype=f32)]
-
-  def visit(i, messages=None):
-    full = i % 6 == 5
-    def layer(name, *shape, dtype=bf16): return w(f"layers.{i}.{name}", *shape, dtype=dtype)
-    def source(name, count):
-      if i == 0 and name == "attn": return streams[0].unsqueeze(1)
-      x = mix(Tensor.stack(*streams, dim=1), layer(name+"_query", count, D, dtype=f32))
-      if messages is None: return x
-      n = 3 if name == "attn" else 1
-      start = 4*(i-6) + (0 if n == 3 else 3)
-      return control(x, messages[:, start:start+n], layer(name+"_down", n, 2*D, 64), layer(name+"_fg", n, 64, 2*D))
+class AttentionBlock:
+  def __init__(self, full: bool):
+    self.full = full
     n = 3 if full else 1
-    y = attention(source("attn", n), layer("norm", n, D, dtype=f32),
-                  *(layer(name, D, width) for name, width in zip(("q","k","v","gate","r","sink"), (H*HD,KV*HD,KV*HD,H*HD,H*REL,H))),
-                  layer("qs", H, HD, dtype=f32), layer("rs", H, REL, dtype=f32), layer("rel", REL, WINDOW),
-                  layer("kt", KV, 4, HD, dtype=f32), layer("vt", KV, 4, HD, dtype=f32), layer("o", H*HD, D),
-                  layer("attn_taps", 4, D, dtype=f32), *(layer(d, D, KV*4) if full else None for d in ("dk","dv")))
-    if i % 6 == 0: streams.append(y)
-    else: streams[-1] = streams[-1] + y
-    dt = bfp8 if i >= 20 else bfp4
-    streams[-1] = streams[-1] + moe(source("mlp", 1).squeeze(1), layer("mlp_norm", D, dtype=f32),
-      layer("router", E, D), layer("bias", E, dtype=f32), layer("w13", E, D, 2*F, dtype=dt),
-      layer("w2", E, F, D, dtype=dt), layer("mlp_taps", 4, D, dtype=f32))
+    self.norm = Tensor.empty(n, D)
+    self.wq = nn.Linear(D, H * HD, bias=False)
+    self.wk = nn.Linear(D, KV * HD, bias=False)
+    self.wv = nn.Linear(D, KV * HD, bias=False)
+    self.wgate = nn.Linear(D, H * HD, bias=False)
+    self.wr = nn.Linear(D, H * REL, bias=False)
+    self.wsink = nn.Linear(D, H, bias=False)
+    self.qs = Tensor.empty(H, HD)
+    self.rs = Tensor.empty(H, REL)
+    self.rel = Tensor.empty(REL, WINDOW)
+    self.kt = Tensor.empty(KV, 4, HD)
+    self.vt = Tensor.empty(KV, 4, HD)
+    self.wo = nn.Linear(H * HD, D, bias=False)
+    self.taps = Tensor.empty(4, D)
+    self.dk = nn.Linear(D, KV * 4, bias=False) if full else None
+    self.dv = nn.Linear(D, KV * 4, bias=False) if full else None
 
-  for i in range(6): visit(i)
-  initial = streams.copy()
-  messages = None
-  for cycle in range(3):
-    if cycle:
-      messages = mix(Tensor.stack(*streams[2:], dim=1), w("message_queries", 48, D, dtype=f32))
-      streams = initial.copy()
-    for i in range(6, 18): visit(i, messages)
-  for i in range(18, 24): visit(i)
-  out = mix(Tensor.stack(*streams, dim=1), w("output_query", 1, D, dtype=f32))[-1, 0]
-  logits = (rms(out) * w("norm", D, dtype=f32)) @ w("unembed", D, 200058)
-  return (logits / 30).tanh() * 30
+  @function
+  def __call__(self, x: Tensor) -> Tensor:
+    t = x.shape[0]
+    h = x.rmsnorm(eps=1e-6) * self.norm
+    qx, kx, vx = (h[:, i if self.full else 0] for i in range(3))
+    q = clip(self.wq(qx).reshape(t, H, HD) * self.qs, math.sqrt(512))
+    r = clip(self.wr(qx).reshape(t, H, REL) * self.rs, 8.0)
+    def kv(src, proj, taps, dyn):
+      coeff = dyn(src).reshape(t, KV, 4) if dyn is not None else None
+      return sconv(proj(src).reshape(t, KV, HD), taps, coeff)
+    k = clip(kv(kx, self.wk, self.kt, self.dk), math.sqrt(512))
+    v = kv(vx, self.wv, self.vt, self.dv).rmsnorm(eps=1e-6)
+    out = attend(q, k, v, r, self.rel, self.wsink(qx), self.wgate(qx).reshape(t, H, HD), self.full)
+    return sconv(self.wo(out.reshape(t, H * HD)), self.taps)
 
-def reference(length=32):
-  inputs = {"tokens": param(0, (length,), i32)}
-  def weight(name, shape, dtype):
-    if name not in inputs: inputs[name] = param(len(inputs), shape, dtype)
-    return inputs[name]
-  return prefill(inputs["tokens"], weight)
+
+class MoEBlock:
+  def __init__(self):
+    self.norm = nn.RMSNorm(D, eps=1e-6)
+    self.router = nn.Linear(D, E, bias=False)
+    self.bias = Tensor.empty(E)
+    self.w13 = Tensor.empty(E, D, 2 * F)
+    self.w2 = Tensor.empty(E, F, D)
+    self.taps = Tensor.empty(4, D)
+
+  @function
+  def __call__(self, x: Tensor) -> Tensor:
+    x = self.norm(x)
+    scores = self.router(x).sigmoid()
+    _, ids = (scores + self.bias).topk(K)
+    chosen = scores.gather(1, ids)
+    weights = chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * 8.0
+    gate, up = (x[:, None, None, :] @ self.w13[ids]).squeeze(-2).chunk(2, dim=-1)
+    act = (gate / 4).tanh() * 4 * gate.sigmoid() * (up / 25).tanh() * 25
+    parts = (act.unsqueeze(-2) @ self.w2[ids]).squeeze(-2)
+    return sconv((parts * weights.unsqueeze(-1)).sum(1), self.taps)
+
+
+class InklingLayer:
+  def __init__(self, idx: int):
+    self.full = idx % 6 == 5
+    n = 3 if self.full else 1
+    self.attn_query = None if idx == 0 else Tensor.empty(n, D)
+    self.mlp_query = Tensor.empty(1, D)
+    self.attn_down = Tensor.empty(n, 2 * D, 64) if 6 <= idx < 18 else None
+    self.attn_fg = Tensor.empty(n, 64, 2 * D) if 6 <= idx < 18 else None
+    self.mlp_down = Tensor.empty(1, 2 * D, 64) if 6 <= idx < 18 else None
+    self.mlp_fg = Tensor.empty(1, 64, 2 * D) if 6 <= idx < 18 else None
+    self.attn = AttentionBlock(self.full)
+    self.moe = MoEBlock()
+
+
+class Inkling:
+  def __init__(self):
+    self.embed = nn.Embedding(VOCAB, D)
+    self.embed_norm = nn.RMSNorm(D, eps=1e-6)
+    self.layers = [InklingLayer(i) for i in range(24)]
+    self.message_queries = Tensor.empty(48, D)
+    self.output_query = Tensor.empty(1, D)
+    self.norm = nn.RMSNorm(D, eps=1e-6)
+    self.unembed = nn.Linear(D, OUT_VOCAB, bias=False)
+
+  def __call__(self, tokens: Tensor) -> Tensor:
+    streams = [self.embed_norm(self.embed(tokens))]
+
+    def visit(i: int, messages: Tensor | None = None):
+      layer = self.layers[i]
+      def source(query, down, fg, is_attn: bool):
+        if query is None: return streams[0].unsqueeze(1)
+        x = mix(Tensor.stack(*streams, dim=1), query)
+        if messages is None: return x
+        n = 3 if (is_attn and layer.full) else 1
+        start = 4 * (i - 6) + (0 if is_attn else 3)
+        return control(x, messages[:, start : start + n], down, fg)
+
+      y = layer.attn(source(layer.attn_query, layer.attn_down, layer.attn_fg, True))
+      if i % 6 == 0: streams.append(y)
+      else: streams[-1] = streams[-1] + y
+      streams[-1] = streams[-1] + layer.moe(source(layer.mlp_query, layer.mlp_down, layer.mlp_fg, False).squeeze(1))
+
+    for i in range(6): visit(i)
+    initial = streams.copy()
+    messages = None
+    for cycle in range(3):
+      if cycle:
+        messages = mix(Tensor.stack(*streams[2:], dim=1), self.message_queries)
+        streams = initial.copy()
+      for i in range(6, 18): visit(i, messages)
+    for i in range(18, 24): visit(i)
+    out = mix(Tensor.stack(*streams, dim=1), self.output_query)[-1, 0]
+    logits = self.unembed(self.norm(out))
+    return (logits / 30).tanh() * 30
+
+
+def reference(length: int = 32) -> Tensor:
+  """Symbolic Inkling 2 Mini prefill reference for `length` tokens (last-token logits)."""
+  tokens = param(0, (length,), i32)
+  model = Inkling()
+  bind_params(model, start=1)
+  return model(tokens)

@@ -12,29 +12,29 @@ import numpy as np
 
 import tinybh as bh
 from tinybh import L1, Tile, bf16, bfp4, bfp8, f16, f32, fp8e4m3
-from tinybh.dtype import DType
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
-GRID = bh.detect_grid()
-COLS, ROWS, WORKERS = GRID.cols, GRID.rows, GRID.workers
 RM, RN, KT = 10, 3, 256  # 30 blocks of 64x64 per core, K = 4096
 FORMATS = f16 | bf16 | bfp8 | fp8e4m3 | bfp4
 
 
-@bh.kernel(cores=WORKERS)
-def matmul_peak(a: Tile[FORMATS, ROWS, "rm", "kt", 4], b: Tile[FORMATS, COLS, "rn", "kt", 4],  # noqa: F821
+@bh.kernel
+def matmul_peak(a: Tile[FORMATS, "rows", "rm", "kt", 4], b: Tile[FORMATS, "cols", "rn", "kt", 4],  # noqa: F821
                 *, slab=8, slab_last=80, b_stages=5, a_stages=6, fidelity=4):
   rows, rm, kt, _ = a.tiles
   cols, rn = b.tiles[:2]
+  grid = bh.core.grid
+  if (cols, rows) != grid.shape:
+    raise ValueError(f"input grid {cols}x{rows} does not match {grid.label}")
   main = kt - slab_last
   if not 0 < main < kt or slab <= 0 or main % slab:
     raise ValueError("the initial slabs must exactly cover K before the final slab")
   # The last column is short by the number of workers reserved for dispatch.
-  w = bh.where(bh.core.y < rows - GRID.reserved, cols, cols - 1)
-  h = bh.where(bh.core.x < cols - 1, rows, rows - GRID.reserved)
+  w = bh.where(bh.core.y < rows - grid.reserved, cols, cols - 1)
+  h = bh.where(bh.core.x < cols - 1, rows, rows - grid.reserved)
   row = bh.rect(0, bh.core.y, w, 1, root=bh.coord(bh.core.y % w, bh.core.y))
   col = bh.rect(bh.core.x, 0, 1, h, root=bh.coord(bh.core.x, (bh.core.x + 1) % h), noc=1)
-  out = bh.dram.alloc((WORKERS, rm, rn, 4, 4), bf16)
+  out = bh.dram.alloc((bh.core.count, rm, rn, 4, 4), bf16)
 
   def product(left, right):
     def step(k, acc):
@@ -58,18 +58,18 @@ def matmul_peak(a: Tile[FORMATS, ROWS, "rm", "kt", 4], b: Tile[FORMATS, COLS, "r
   return out
 
 
-@bh.kernel(cores=WORKERS)
+@bh.kernel
 def convert(x, *, dtype):
   out = bh.dram.alloc(x.shape, dtype)
   for i in bh.shard(x.tiles[0]):
-    out[i] = bh.pack(bh.unpack.dst(bh.noc.read(x[i])), dtype=dtype)
+    out[i] = bh.load(x[i])
   return out
 
 
 @dataclass(frozen=True)
 class RooflineConfig:
   name: str
-  in_dtype: DType
+  in_dtype: bh.DType
   fidelity: int
   slab: int
   slab_last: int
@@ -103,10 +103,11 @@ def _decode(x):
 
 
 def _reference(left, right):
-  a = _decode(left).transpose(0, 1, 3, 4, 2, 5).reshape(ROWS * RM * 64, KT * 16)
-  b = _decode(right).transpose(2, 4, 0, 1, 3, 5).reshape(KT * 16, COLS * RN * 64)
-  ref = (a @ b).reshape(ROWS, RM * 64, COLS, RN * 64)
-  x, y = divmod(np.arange(WORKERS), ROWS)
+  rows, cols = left.shape[0], right.shape[0]
+  a = _decode(left).transpose(0, 1, 3, 4, 2, 5).reshape(rows * RM * 64, KT * 16)
+  b = _decode(right).transpose(2, 4, 0, 1, 3, 5).reshape(KT * 16, cols * RN * 64)
+  ref = (a @ b).reshape(rows, RM * 64, cols, RN * 64)
+  x, y = divmod(np.arange(len(left.card.all)), rows)
   return ref[y, :, x, :]
 
 
@@ -119,28 +120,28 @@ def _verify_all(ref, out):
 
 
 def run_silicon(selected, device, reps, verify):
-  card = bh.get_card(device)
-  if (card.grid.shape, len(card.workers)) != (GRID.shape, WORKERS):
-    raise RuntimeError(f"expected {GRID.label}, got {card.grid.label}")
-  flops = WORKERS * RM * RN * KT * 2 * 64 * 64 * 16
-  peak = WORKERS * 4096 * WALL_CLOCK_HZ / 1e6
+  card = bh.device(device)
+  cols, rows = card.grid.shape
+  workers = len(card.all)
+  flops = workers * RM * RN * KT * 2 * 64 * 64 * 16
+  peak = workers * 4096 * WALL_CLOCK_HZ / 1e6
   rng = np.random.default_rng(42)
 
   def make(n):
     x = rng.standard_normal((n * KT, 4, 16, 16), dtype=np.float32) / np.float32(np.sqrt(KT * 16))
     return bh.Buffer.from_numpy(x, layout=bh.TILED, device=card)
 
-  print(f"Card {device}, {WORKERS} workers, K={KT * 16}, full DRAM read and write")
+  print(f"Card {device}, {workers} workers, K={KT * 16}, full DRAM read and write")
   print("Format             Median us   Min us    TF/s   FPU peak   Ref us   Accuracy")
   with ExitStack() as buffers:
     def keep(x):
       buffers.callback(x.free)
       return x
 
-    a, b = keep(make(ROWS * RM)), keep(make(COLS * RN))
+    a, b = keep(make(rows * RM)), keep(make(cols * RN))
     for dt in dict.fromkeys(cfg.in_dtype for cfg in selected):
-      left = keep(convert(a, dtype=dt)).view(ROWS, RM, KT, 4)
-      right = keep(convert(b, dtype=dt)).view(COLS, RN, KT, 4)
+      left = keep(convert(a, dtype=dt)).view(rows, RM, KT, 4)
+      right = keep(convert(b, dtype=dt)).view(cols, RN, KT, 4)
       if verify:
         ref = _reference(left, right)
       for cfg in selected:

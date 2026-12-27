@@ -235,19 +235,28 @@ class TieredStateCache:
       self.misses += 1
       return None
 
+  def _drop_disk_locked(self, dm: _DiskMeta):
+    if self._disk.pop(dm.key, None) is not None:
+      self._disk_used = max(0, self._disk_used - dm.nbytes)
+      self._track_len(dm.n_tokens, -1)
+    try: dm.path.unlink(missing_ok=True)
+    except OSError: pass
+    try: dm.path.with_suffix(".json").unlink(missing_ok=True)
+    except OSError: pass
+
   def _read_disk_locked(self, dm: _DiskMeta) -> StateBlob | None:
     try:
       raw = dm.path.read_bytes()
-      if len(raw) != dm.nbytes: return None
+      if len(raw) != dm.nbytes:
+        self._drop_disk_locked(dm)
+        return None
       ranks, off = [], 0
       for sz in dm.rank_sizes:
         ranks.append(raw[off:off + sz])
         off += sz
       return StateBlob(dm.model_tag, dm.n_tokens, tuple(ranks))
     except OSError:
-      self._disk.pop(dm.key, None)
-      self._disk_used = max(0, self._disk_used - dm.nbytes)
-      self._track_len(dm.n_tokens, -1)
+      self._drop_disk_locked(dm)
       return None
 
   def stats(self) -> dict:

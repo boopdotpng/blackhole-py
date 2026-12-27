@@ -1,7 +1,7 @@
 """Model backend contract and shared data types for infserver.
 
 Adding a new model to infserver only requires subclassing `ModelBackend` and
-registering it in `infserver/backends/__init__.py`.
+registering it in `infserver/models/__init__.py`.
 """
 from __future__ import annotations
 from abc import ABC, abstractmethod
@@ -13,7 +13,7 @@ import numpy as np
 @dataclass
 class SamplingParams:
   max_tokens: int = 2048
-  temperature: float = 0.0
+  temperature: float = 1.0
   top_p: float = 1.0
   top_k: int = 0
   min_p: float = 0.0

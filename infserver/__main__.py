@@ -1,9 +1,12 @@
-"""CLI entrypoint: `python3 -m infserver --model qwen38 --tp 2 --slots 4 --port 8000`."""
+"""CLI entrypoint: `python3 -m infserver --model qwen3.8-27b --tp 2 --port 8000`."""
 from __future__ import annotations
 import argparse, asyncio, signal, sys
-from infserver.backends import load_backend
 from infserver.engine import Engine
+from infserver.models import load_backend
 from infserver.server import OpenAIServer
+
+_QWEN_ALIASES = ("qwen3.8-27b", "qwen3_8_27b", "qwen3.8", "qwen38", "qwen")
+_INKLING_ALIASES = ("inkling-2-mini", "inkling", "inkling2")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -11,18 +14,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     prog="python3 -m infserver",
     description="Dirt-simple bare-stdlib Blackhole OpenAI-compatible inference server with RAM/SSD prefix cache.",
   )
-  ap.add_argument("--model", required=True, choices=("qwen38", "inkling", "mock"), help="Model backend to load")
+  ap.add_argument(
+    "--model",
+    required=True,
+    choices=("qwen3.8-27b", "inkling-2-mini", "mock", "qwen3.8", "qwen", "inkling"),
+    help="Model backend to load (qwen3.8-27b, inkling-2-mini, mock)",
+  )
   ap.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
   ap.add_argument("--port", type=int, default=8000, help="TCP port (default: 8000)")
   ap.add_argument("--api-key", default=None, help="Optional Bearer API key")
 
   # Model options
-  ap.add_argument("--tp", type=int, default=2, choices=(1, 2), help="Tensor parallel ranks for Qwen 3.8 (default: 2)")
-  ap.add_argument("--slots", type=int, default=4, help="Concurrent sequence slots for batched models (default: 4)")
-  ap.add_argument("--max-ctx", type=int, default=32768, help="Max context length in tokens (default: 32768)")
-  ap.add_argument("--buckets", default="64,256,640,1280", help="Comma-separated prefill chunk buckets")
-  ap.add_argument("--weights", default="mixed_bfp4mlp_bfp8down_bfp8attn", help="Qwen 3.8 weight preset")
-  ap.add_argument("--bounce-mb", type=int, default=64, help="Pinned DMA bounce buffer MiB per card (default: 64)")
+  ap.add_argument("--tp", type=int, default=None, choices=(1, 2), help="Tensor parallel ranks (default: 2 for qwen3.8-27b, 1 for inkling-2-mini)")
+  ap.add_argument("--slots", type=int, default=None, help="Concurrent sequence slots (default: backend-specific)")
+  ap.add_argument("--max-ctx", type=int, default=None, help="Max context length in tokens (default: backend-specific)")
+  ap.add_argument("--prefill-chunk", type=int, default=16, help="Prefill chunk size in tokens (default: 16)")
+  ap.add_argument("--weights", default=None, help="Weight preset name (e.g. mixed_bfp4mlp_bfp8down_bfp8attn for qwen3.8-27b)")
+  ap.add_argument("--bfp8", action="store_true", help="Quantize dense BF16 weights to BFP8 on-device (inkling-2-mini)")
 
   # 3-tier prefix/session cache options
   ap.add_argument("--ram-cache-gb", type=float, default=24.0, help="Host RAM KV/state LRU cache budget in GiB (default: 24)")
@@ -34,15 +42,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 async def _run(args: argparse.Namespace):
-  buckets = tuple(int(x) for x in args.buckets.split(",") if x.strip())
-  if args.model == "qwen38":
-    kw = dict(tp=args.tp, slots=args.slots, max_ctx=args.max_ctx, prefill_buckets=buckets,
-              weights_name=args.weights, bounce_mb=args.bounce_mb)
-  elif args.model == "inkling":
-    ink_chunks = tuple(b for b in buckets if b <= 256) or (64,)
-    kw = dict(max_ctx=args.max_ctx, prefill_chunks=ink_chunks, bounce_mb=args.bounce_mb)
+  kw: dict = {}
+  if args.model in _QWEN_ALIASES:
+    kw["tp"] = 2 if args.tp is None else args.tp
+    if args.max_ctx is not None: kw["max_ctx"] = args.max_ctx
+    if args.weights is not None: kw["weights_name"] = args.weights
+    kw["prefill_chunk_size"] = args.prefill_chunk
+  elif args.model in _INKLING_ALIASES:
+    kw["tp"] = 1 if args.tp is None else args.tp
+    kw["bfp8_dense"] = args.bfp8
+    if args.max_ctx is not None: kw["max_ctx"] = args.max_ctx
+    kw["prefill_chunk_size"] = args.prefill_chunk
   else:
-    kw = dict(slots=args.slots, max_ctx=args.max_ctx)
+    if args.slots is not None: kw["slots"] = args.slots
+    if args.max_ctx is not None: kw["max_ctx"] = args.max_ctx
 
   backend = load_backend(args.model, **kw)
   engine = Engine(

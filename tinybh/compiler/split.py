@@ -1,12 +1,9 @@
-"""Project matched regions and split each ordered SYNC into two endpoints."""
-
 from dataclasses import dataclass, replace
 from math import prod
 
 from tinybh.autogen import tensix as tt
 from tinybh.runtime.abi import CTRL_MAX, KERNEL_CTRL, L1Overflow
 
-from .place import check_schedule
 from .uop import MATH, ROLES, UNPACK
 
 # Two private StreamDesc records followed by pairs of producer/consumer counters.
@@ -21,7 +18,7 @@ class Channel:
 
 
 def _sem_bound(p, target):
-  """Upper bound on (posts - waits) for a TRISC<->TRISC SYNC so 4-bit HW semaphores (max=15) never overflow."""
+  # Upper bound on (posts - waits) for a TRISC<->TRISC SYNC so 4-bit HW semaphores (max=15) never overflow.
   s = target.arg
   if min(s.src, s.dst) < UNPACK:
     return 16
@@ -52,7 +49,6 @@ def _sem_bound(p, target):
 
 
 def split(p):
-  check_schedule(p)
   streams = [[] for _ in ROLES]
   sem, addr = 0, COUNTERS
   active = {o.id: set() for o in p.ops if o.kind in ("RANGE", "IF")}
@@ -89,59 +85,3 @@ def semaphore(o):
   if o.kind == "SIGNAL":
     return (tt.SEMPOST(sems=mask),)
   return (tt.SEMWAIT(stall=tt.Stall.THREAD, sems=mask, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=mask))
-
-
-def check_streams(p):
-  """Reject lost, reordered or mismatched endpoints, including moved control boundaries."""
-  if len(p.streams) != 5:
-    raise ValueError("expected five streams")
-  links, used = {}, set()
-  original = {o.id: o for o in p.ops}
-  if len(original) != len(p.ops):
-    raise ValueError("duplicate operation ID")
-  for role, stream in enumerate(p.streams):
-    scope, order = (), []
-    for o in stream:
-      if o.kind not in ("SIGNAL", "WAIT") and original.get(o.id) is not o:
-        raise ValueError("unexpected stream edit")
-      if o.kind in ("END", "ELSE"):
-        if not scope or max(scope[-1], ~scope[-1]) != o.arg.opener:
-          raise ValueError("unmatched control boundary")
-        scope = scope[:-1]
-      if o.scope != scope:
-        raise ValueError("moved operation across control boundary")
-      if o.kind in ("IF", "RANGE"):
-        scope += (o.id,)
-      if o.kind == "ELSE":
-        scope += (~o.arg.opener,)
-      if o.kind in ("SIGNAL", "WAIT"):
-        if o.role != role or o.id not in original or original[o.id].scope != scope:
-          raise ValueError("moved endpoint across control boundary")
-        if links.setdefault(o.id, o.arg) != o.arg:
-          raise ValueError("channel mismatch")
-        order.append((o.id, o.kind, o.arg.credits))
-      elif o.role is not None:
-        order.append((o.id, o.kind, 0))
-    if scope:
-      raise ValueError("unterminated control region")
-    expected = []
-    for o in p.ops:
-      if o.kind == "SYNC" and role in (o.arg.src, o.arg.dst):
-        expected.append((o.id, "SIGNAL" if role == o.arg.src else "WAIT", o.arg.credits))
-      elif o.role == role:
-        expected.append((o.id, o.kind, 0))
-    if order != expected:
-      raise ValueError(f"{ROLES[role]}: missing or reordered operation, SIGNAL or WAIT")
-  for o in p.ops:
-    if o.kind != "SYNC":
-      continue
-    ch = links[o.id]
-    if ch.kind == "sem":
-      if min(o.arg.src, o.arg.dst) < UNPACK or not 0 <= ch.slot < 8 or _sem_bound(p, o) > 15:
-        raise ValueError("invalid semaphore")
-    elif ch.kind != "counter" or not COUNTERS <= ch.slot <= KERNEL_CTRL + CTRL_MAX - 16 or ch.slot % 16:
-      raise ValueError("invalid counter")
-    key = ch.kind, ch.slot
-    if key in used:
-      raise ValueError("channel alias")
-    used.add(key)

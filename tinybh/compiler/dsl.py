@@ -1,5 +1,3 @@
-"""Trace ordinary Python once. Only RANGE and IF introduce symbolic control flow."""
-
 from __future__ import annotations
 
 import inspect
@@ -14,12 +12,15 @@ from itertools import count
 from tinybh.arch import FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import AddrSpace, BoundedDType, DTypeUnion, dtypes
 from tinybh.helpers import VIZ
-from tinybh.runtime import P150, CommandGraph, get_card
+from tinybh.runtime import CommandGraph, get_card
 from tinybh.runtime.abi import RECT_ALL
 from tinybh.runtime.buffer import ROW_MAJOR, TILED, Buffer
+from tinybh.runtime.card import Workers
 from tinybh.runtime.graph import Param, _capture
 
 from . import lregs as lr
+from . import TT_KERNEL_CACHE, cached_emit, specialization
+from .emit import launch_config
 from .uop import (
   BRISC,
   MATH,
@@ -60,8 +61,9 @@ class Trace:
     self.grid, self.cores = grid, cores
     self.ops, self.scope = [], ()
     self.ids, self.owner = count(), object()
-    self.inputs, self.outputs, self.params = [], [], []
+    self.inputs, self.outputs, self.params = [], {}, []
     self.zero_init, self.updates = {}, {}
+    self.unwritten = set()
 
   def new(self, space, shape, dtype, rows=16, **kw):
     if rows not in FACE_ROWS or any(type(n) is not int or n <= 0 for n in shape):
@@ -71,12 +73,23 @@ class Trace:
   def like(self, x, space=None, **kw):
     return self.new(space or x.space, x.shape, kw.pop("dtype", x.dtype), x.rows, valid=x.valid, **kw)
 
-  def use(self, x):
+  def use(self, x, *, write=False):
     if x.owner is not self.owner:
       raise ValueError("value belongs to another trace")
     if self.scope[: len(x.scope)] != x.scope:
       raise ValueError(f"{x} escapes its region: return it through fold or cond")
     self.scalar(x.offset)
+    if write:
+      if x.id not in self.outputs:
+        raise ValueError("inputs are immutable")
+      if x.id not in self.updates:
+        if has_param(x.offset) or any(has_param(self.ops[max(k, ~k)].arg.bound) for k in self.scope):
+          raise ValueError("dynamic output write requires dram.update")
+        if x.space == "DRAM" and not self.scope and self.cores > 1 and x.offset.op == "const":
+          raise ValueError("duplicate output write across workers")
+      self.unwritten.discard(x.id)
+    elif x.id in self.outputs:
+      raise ValueError("allocated outputs are write-only")
 
   def scalar(self, v):
     if v.op == "index" and v.arg not in self.scope:
@@ -121,7 +134,6 @@ def _yield(r, xs, expected):
 
 
 def _blocks(t, r, prev, body):
-  """A single symbolic yield must cover each block of the carry exactly once."""
   block = next(body, None)
   uses = [o for o in t.ops[r.opener + 1:] if any(x.id == prev.id for x in o.src)]
   if len(uses) != 1 or uses[0].kind != "PACK" or uses[0].dst[0] is not block or uses[0].scope != t.scope:
@@ -138,6 +150,7 @@ def _blocks(t, r, prev, body):
 
 
 def fold(n, init, fn):
+  """Trace fn(index, *carry) once and return the final loop-carried value or tuple."""
   t, initial = _current.get(), _tuple(init)
   zero = isinstance(init, Buffer) and init.space == AddrSpace.LOCAL
   if zero:
@@ -163,6 +176,7 @@ def fold(n, init, fn):
 
 
 def loop(n):
+  """Trace one symbolic iteration of a device loop with no carried state."""
   t = _current.get()
   r, _ = t.begin("RANGE", n)
   yield r.index
@@ -171,6 +185,7 @@ def loop(n):
 
 @contextmanager
 def on(pred):
+  """Run a region only on workers where the scalar predicate is true."""
   t = _current.get()
   r, _ = t.begin("IF", pred)
   yield
@@ -178,6 +193,7 @@ def on(pred):
 
 
 def cond(pred, then_fn, else_fn):
+  """Select Dst results from two branches with matching shapes and types."""
   t = _current.get()
   r, _ = t.begin("IF", pred)
   yes = then_fn()
@@ -197,6 +213,7 @@ def cond(pred, then_fn, else_fn):
 
 
 def where(p, x, y):
+  """Select between values using a worker predicate or a per-lane mask."""
   if isinstance(p, MemRef):
     return sfpu.map(lr.where, p, x, y)
   if isinstance(p, lr.LaneExpr):
@@ -225,22 +242,33 @@ def scalar(x, index=0, *, clamp=None):
 
 class _Core:
   @property
+  def count(self):
+    return _current.get().cores
+
+  @property
+  def grid(self):
+    return _current.get().grid
+
+  @property
   def id(self):
     return node("special", (), "id", 0, _current.get().cores - 1)
 
   @property
   def x(self):
-    return node("special", (), "x", 0, _current.get().grid.cols - 1)
+    t = _current.get()
+    return node("special", (), "x", 0, (t.cores - 1) // t.grid.rows)
 
   @property
   def y(self):
-    return node("special", (), "y", 0, _current.get().grid.rows - 1)
+    t = _current.get()
+    return node("special", (), "y", 0, min(t.grid.rows, t.cores) - 1)
 
 
 core = _Core()
 
 
 def shard(n):
+  """Divide n indices across the active workers, giving early workers the remainder."""
   if type(n) is not int or n < 1:
     raise ValueError("shard expects a positive static size")
   q, r = divmod(n, _current.get().cores)
@@ -250,7 +278,9 @@ def shard(n):
     return
   start = core.id * q + where(core.id < r, core.id, r)
   for i in loop(q + (core.id < r)):
-    yield start + i
+    # The shorter final shards cannot execute the extra iteration.
+    x = start + i
+    yield node(x.op, x.src, x.arg, 0, n - 1)
 
 
 class _Spec:
@@ -266,6 +296,11 @@ Tile, Row = _Spec(16), _Spec(1)
 
 
 class _L1:
+  @staticmethod
+  def alloc(shape, dtype=None, *, face=16):
+    """Declare a tiled output in each worker's L1. Assign Dst tiles and return the buffer."""
+    return _output("L1", shape, dtype, face)
+
   def __getitem__(self, spec):
     return spec.replace(space=AddrSpace.LOCAL)
 
@@ -279,16 +314,26 @@ def _buffer(x):
   return Buffer(x.shape or (1,), x.dtype, face=x.rows, valid=x.valid, space=AddrSpace.LOCAL if x.space == "L1" else AddrSpace.GLOBAL)
 
 
+def _output(space, shape, dtype, face):
+  t = _current.get()
+  if t.scope:
+    raise ValueError("allocate outputs outside control flow")
+  if isinstance(shape, MemRef):
+    shape = _buffer(shape)
+  s = shape if isinstance(shape, Buffer) else Buffer(shape, dtype or dtypes.f32, face=face)
+  if s.layout != TILED:
+    raise TypeError("expected tiled output")
+  x = t.new(space, s.shape, dtype or s.dtype, s.face[0], valid=s.valid)
+  t.outputs[x.id] = x
+  t.unwritten.add(x.id)
+  return x
+
+
 class dram:
   @staticmethod
-  def alloc(shape, dtype=dtypes.f32, *, face=16):
-    t = _current.get()
-    if t.scope:
-      raise ValueError("allocate outputs outside control flow")
-    s = _buffer(shape) if isinstance(shape, MemRef) else shape if isinstance(shape, Buffer) else Buffer(shape, dtype, face=face)
-    x = t.new("DRAM", s.shape, s.dtype, s.face[0], valid=s.valid)
-    t.outputs.append(x)
-    return x
+  def alloc(shape, dtype=None, *, face=16):
+    """Declare a shared DRAM output. Assign disjoint tiles across workers and return the buffer."""
+    return _output("DRAM", shape, dtype, face)
 
   @staticmethod
   def update(base):
@@ -296,10 +341,10 @@ class dram:
     t = _current.get()
     if t.scope:
       raise ValueError("allocate outputs outside control flow")
-    if not isinstance(base, MemRef) or base.space != "DRAM" or base.offset is not val(0) or not any(i.id == base.id for i in t.inputs):
+    if not any(base is x and x.space == "DRAM" for x in t.inputs):
       raise ValueError("dram.update requires a whole DRAM kernel input")
     x = t.new("DRAM", base.shape, base.dtype, base.rows, valid=base.valid)
-    t.outputs.append(x)
+    t.outputs[x.id] = x
     t.updates[x.id] = base.id
     return x
 
@@ -313,10 +358,12 @@ def _physical(x, y):
 
 
 def rect(x, y, w, h, *, root, noc=0):
+  """Select a logical worker rectangle for multicast from root."""
   return _Group(coord(*root), noc, tuple(map(val, (x, y, w, h))))
 
 
 def all_cores(noc=1, *, root=(0, 0)):
+  """Multicast from root to all workers participating in this launch."""
   return _Group(coord(*root), noc, ())
 
 
@@ -326,48 +373,21 @@ class _Group:
   noc: int
   bounds: tuple
 
-  def route(self, t, source):
+  def route(self, t):
     if type(self.noc) is not int or self.noc not in (0, 1):
       raise ValueError("expected NoC 0 or 1")
-    # Specialize only the worker coordinates. Index and Param expressions
-    # must then be identical across the group, including the trip counts.
-    def local(v):
-      if v.op == "special":
-        return val(env[v.arg])
-      if not v.src:
-        return v
-      if v.op == "clamp":
-        return local(v.src[0]).clamp(v.src[1].arg, v.src[2].arg)
-      return alu(v.op, *map(local, v.src))
-
-    groups = {}
-    for i in range(t.cores):
-      cx, cy = divmod(i, t.grid.rows)
-      env = {"id": i, "x": cx, "y": cy}
-      coords = [local(v) for v in (*self.root, *self.bounds)]
-      if any(v.op != "const" for v in coords):
-        raise ValueError("multicast topology must be fixed per worker")
-      rx, ry, *bounds = [v.arg for v in coords]
-      if bounds:
-        x, y, w, h = bounds
-        if not (0 <= x <= rx < x+w <= t.grid.cols and 0 <= y <= ry < y+h <= t.grid.rows
-                and x <= cx < x+w and y <= cy < y+h and (x+w-1)*t.grid.rows + y+h <= t.cores):
-          raise ValueError("multicast rectangle must contain the caller, root and only active workers")
-      key = rx, ry
-      spec = (bounds, local(source.offset), *(local(t.ops[max(k, ~k)].arg.bound) for k in t.scope))
-      if key in groups:
-        expected, members = groups[key]
-        if bounds != expected[0] or any(a is not b for a,b in zip(spec[1:], expected[1:])):
-          raise ValueError("multicast members disagree on source, shape or control flow")
-        members.add((cx, cy))
-      else:
-        groups[key] = spec, {(cx, cy)}
-    for (rx, ry), (spec, members) in groups.items():
-      if (rx, ry) not in members or len(members) != (spec[0][2] * spec[0][3] if self.bounds else t.cores):
-        raise ValueError("incomplete multicast group")
+    # Participants must agree on the source and trip count.
+    if not all(_core_only(v) for v in (*self.root, *self.bounds)):
+      raise ValueError("multicast topology must be fixed per worker")
+    if all(v.op == "const" for v in self.root):
+      x, y = (v.arg for v in self.root)
+      if x < 0 or not 0 <= y < t.grid.rows or x * t.grid.rows + y >= t.cores:
+        raise ValueError("multicast root outside active grid")
     rx, ry = self.root
     if self.bounds:
       x, y, w, h = self.bounds
+      if w.vmin < 1 or h.vmin < 1 or x.vmin < 0 or y.vmin < 0 or (x+w).vmin > t.grid.cols or (y+h).vmin > t.grid.rows:
+        raise ValueError("invalid multicast rectangle")
       route = _physical(x, y) | (_physical(x+w-1, y+h-1) << 12)
       peers = w*h - 1
     else:
@@ -377,31 +397,35 @@ class _Group:
 
 
 def _core_only(v):
-  return v.op in ("const", "special") or (bool(v.src) and all(_core_only(s) for s in v.src))
+  return v.op in ("const", "special") or (v.op != "load_l1" and bool(v.src) and all(_core_only(s) for s in v.src))
 
 
 class noc:
   @staticmethod
   def read(x, *, stages=None, multicast=None):
+    """Transfer DRAM tiles to L1. Inside a loop, the default ring holds two stages."""
     t = _current.get()
-    if x.space != "DRAM" or any(o.id == x.id for o in t.outputs):
+    if x.space != "DRAM" or x.id in t.outputs:
       raise ValueError("expected immutable DRAM input")
     depth = stages if stages is not None else (2 if t.scope else 1)
     if type(depth) is not int or depth < 1:
       raise ValueError("invalid ring depth")
     if multicast is not None and not isinstance(multicast, _Group):
       raise TypeError("expected rect(...) or all_cores(...)")
-    route = multicast.route(t, x) if multicast is not None else None
+    route = multicast.route(t) if multicast is not None else None
     return t.emit("COPY", (x,), (t.like(x, "L1", stages=depth),), route or "read", route.noc if route else BRISC)
 
   @staticmethod
   def write(x, *, to=None):
+    """Copy L1 to DRAM, packing Dst first if needed. Omit to for a whole fresh output."""
     t = _current.get()
     if to is None:
       to = dram.alloc(x)
-    t.use(to)
-    if not any(o.id == to.id for o in t.outputs):
-      raise ValueError("inputs are immutable")
+    if to.space != "DRAM":
+      raise TypeError("noc.write requires a DRAM destination")
+    t.use(to, write=True)
+    if x.space == "Dst":
+      x = pack(x, dtype=to.dtype)
     if x.row_major:
       raise ValueError("cannot write row-major data to tiled DRAM")
     if x.pitch != 1 or to.row_pitch:
@@ -412,16 +436,18 @@ class noc:
 
   @staticmethod
   def broadcast(x, *, group):
+    """Distribute the root's L1 tiles to the workers in group."""
     t = _current.get()
     if x.space != "L1" or x.row_major or x.pitch != 1:
       raise TypeError("broadcast requires contiguous tiled L1")
     if not isinstance(group, _Group):
       raise TypeError("expected rect(...) or all_cores(...)")
-    route = group.route(t, x)
+    route = group.route(t)
     return t.emit("BCAST_L1", (x,), (t.like(x, "L1", stages=1),), route, route.noc)
 
   @staticmethod
   def send(x, *, peer, from_peer=None, where=None, recv_where=None):
+    """Exchange an L1 block with a peer. Supply from_peer for asymmetric routes."""
     t = _current.get()
     if x.space != "L1" or x.row_major or x.pitch != 1:
       raise TypeError("send requires contiguous tiled L1")
@@ -459,6 +485,7 @@ class noc:
 
   @staticmethod
   def gather(x, *, root, at, count, where=None, root_where=None):
+    """Collect one L1 block per sender into the root worker’s slot indexed by at."""
     t = _current.get()
     if x.space != "L1" or x.row_major or x.pitch != 1:
       raise TypeError("gather requires contiguous tiled L1")
@@ -510,8 +537,7 @@ class noc:
         raise ValueError("gather roots do not match active senders; pass root_where=...")
     else:
       if at_v.vmin < 0 or at_v.vmax >= count:
-        if at_v.op == "const" or not _prove_bounds(at_v, 0, count - 1):
-          raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
+        raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
       is_root = base_root if rw is None else (base_root & rw)
     out = t.new("L1", (count, *x.shape), x.dtype, x.rows, valid=x.valid)
     return t.emit("GATHER", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
@@ -540,6 +566,15 @@ class dst:
     if isinstance(shape, Buffer):
       shape, dtype, face = shape.shape, shape.dtype, shape.face[0]
     return t.emit("MAP", dst=(t.new("Dst", _tuple(shape), dtype, face),), arg="zero", role=MATH)
+
+
+def load(x, *, stages=None, multicast=None, T=False):
+  """Load tiled DRAM or L1 into Dst. DRAM reads may use a ring or multicast."""
+  if x.space == "DRAM":
+    x = noc.read(x, stages=stages, multicast=multicast)
+  elif x.space != "L1" or stages is not None or multicast is not None:
+    raise TypeError("load expects DRAM or L1, with stages and multicast only for DRAM")
+  return unpack.dst(x, T=T)
 
 
 def _move(space, x, T=False):
@@ -592,6 +627,7 @@ class Matrix:
 class fpu:
   @staticmethod
   def mvmul(acc, b, a, *, fidelity=None):
+    """Accumulate the product of SrcB and SrcA faces into Dst."""
     if (acc.space, b.space, a.space) != ("Dst", "B", "A"):
       raise TypeError("mvmul expects Dst, SrcB, SrcA")
     if acc.faces != b.faces * a.faces or acc.rows != b.rows or a.rows != 16:
@@ -675,6 +711,7 @@ class sfpu:
 
   @staticmethod
   def map(fn, *xs):
+    """Apply a lane expression to Dst values and scalar constants."""
     t = _current.get()
     refs = [x for x in xs if isinstance(x, MemRef)]
     if not refs or any(x.space != "Dst" for x in refs):
@@ -744,7 +781,8 @@ def log(x):
   return sfpu.log2(x) * 0.6931471805599453
 
 
-def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
+def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None, to=None):
+  """Pack Dst into L1. Use add for accumulation or to for an explicit L1 output."""
   if x.space != "Dst":
     raise TypeError("pack expects Dst")
   if type(stages) is not int or stages < 1:
@@ -754,6 +792,13 @@ def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
     raise TypeError("expected TILED or ROW_MAJOR")
   if layout is ROW_MAJOR and len(x.shape) > 1 and x.faces != x.shape[-1]:
     raise ValueError("row-major pack expects a horizontal strip of faces")
+  if to is not None:
+    if to.space != "L1" or to.pitch != 1 or layout != TILED or stages != 1 or add is not None:
+      raise TypeError("pack destination must be a contiguous tiled L1 output")
+    t.use(to, write=True)
+    if (x.faces, x.rows) != (to.faces, to.rows) or dtype not in (None, to.dtype):
+      raise TypeError("L1 write shape or dtype mismatch")
+    dtype = to.dtype
   accumulate, blocked = None, False
   if add is not None:
     add, pred = add if isinstance(add, tuple) else (add, True)
@@ -776,7 +821,7 @@ def pack(x, *, dtype=None, stages=1, relu=False, layout=TILED, add=None):
     x = sfpu.map(lambda v: v.cast(dtypes.i32), x)
   elif x.dtype in (dtypes.i32, dtypes.u32) and dtype is not None and dtype not in (dtypes.i32, dtypes.u32):
     raise TypeError("cast integer Dst to f32 before packing as float")
-  out = t.like(x, "L1", dtype=dtype or x.dtype, stages=stages, row_major=layout is ROW_MAJOR)
+  out = to if to is not None else t.like(x, "L1", dtype=dtype or x.dtype, stages=stages, row_major=layout is ROW_MAJOR)
   if blocked:
     out = replace(out, offset=add.offset)
   return t.emit("PACK", (x,) if add is None else (x, add), (out,), (relu, accumulate), PACK)
@@ -789,7 +834,8 @@ class Kernel:
     self.sig = inspect.signature(fn, eval_str=True)
     self._cache: dict[tuple, KernelProgram] = {}
 
-  def lower(self, *args, grid=P150, to="emit", **kw):
+  def lower(self, *args, grid=None, to="emit", **kw):
+    """Compile for the input device or an offline grid, stopping at the requested stage."""
     t0 = time.perf_counter() if VIZ else 0.0
     symbolic = {
       d
@@ -807,9 +853,13 @@ class Kernel:
     dims = {k: kw.pop(k) for k in list(kw) if k in symbolic and k not in self.sig.parameters}
     bound = self.sig.bind_partial(*args, **kw)
     bound.apply_defaults()
-    cores = grid.workers if self.cores is None else self.cores
-    if type(cores) is not int or not 1 <= cores <= grid.workers:
-      raise ValueError("invalid worker count")
+    card = None
+    for arg in bound.arguments.values():
+      if isinstance(arg, Buffer) and arg.mem is not None:
+        if card is not None and card is not arg.card:
+          raise ValueError("kernel inputs and workers must share a device")
+        card = arg.card
+    grid, cores = launch_config(grid, self.cores, card)
     t = Trace(grid, cores)
     scalar_params = []
     for name, p in self.sig.parameters.items():
@@ -852,17 +902,13 @@ class Kernel:
       t.params.append((name, lo, hi))
       bound.arguments[name] = param(slot, name, lo, hi)
     cache_key = None
-    try:
+    if TT_KERNEL_CACHE:
       scalar_names = {name for name, _, _ in scalar_params}
-      static_args = tuple(
-        (k, v) for k, v in bound.arguments.items() if not isinstance(v, MemRef) and k not in scalar_names
-      )
-      in_sig = tuple((x.space, x.shape, x.dtype, x.rows, x.valid) for x in t.inputs)
-      cache_key = (grid, cores, to, bool(VIZ), in_sig, tuple(t.params), static_args)
-      if (hit := self._cache.get(cache_key)) is not None:
-        return hit
-    except TypeError:
-      cache_key = None
+      static_args = tuple((k, v) for k, v in bound.arguments.items() if not isinstance(v, MemRef) and k not in scalar_names)
+      if (static := specialization(self.fn, static_args)) is not None:
+        cache_key = (grid, cores, to, bool(VIZ), tuple(x.signature for x in t.inputs), tuple(t.params), static)
+        if (hit := self._cache.get(cache_key)) is not None:
+          return hit
     token = _current.set(t)
     try:
       result = _tuple(self.fn(*bound.args, **bound.kwargs))
@@ -870,23 +916,27 @@ class Kernel:
       _current.reset(token)
     if t.scope:
       raise ValueError("unclosed loop")
-    # Terminal packs and their fold results can write directly to persistent L1.
-    returned, allocated = set(map(id, result)), set(map(id, t.outputs))
-    if not result or len(returned) != len(result) or not allocated <= returned:
-      raise ValueError("return each fresh output once")
-    if local := returned - allocated:
+    returned = {x.id: x for x in result if isinstance(x, MemRef)}
+    if not result or len(returned) != len(result) or any(returned.get(i) is not x for i, x in t.outputs.items()):
+      raise ValueError("return each fresh output once, as a whole buffer")
+    if t.unwritten:
+      space = t.outputs[next(iter(t.unwritten))].space
+      raise ValueError(f"unwritten {space} output")
+    # A terminal L1 producer can write directly into the caller's allocation.
+    if local := returned.keys() - t.outputs.keys():
       used = {x.id for o in t.ops for x in o.src}
-      packs = {id(x) for o in t.ops if o.kind in ("PACK", "END", "BCAST_L1", "SEND", "GATHER", "EXCHANGE") and not o.scope
-               for x in o.dst if x.space == "L1" and x.id not in used}
-      if not local <= packs:
-        raise ValueError("return each fresh output once (L1 outputs must be whole terminal packs/collectives)")
+      terminal = {x.id: x for o in t.ops for x in o.dst if not x.scope and x.space == "L1" and x.id not in used}
+      if any(terminal.get(i) is not returned[i] for i in local):
+        raise ValueError("expected a whole L1 or DRAM output buffer")
     in_slot = {x.id: i for i, x in enumerate(t.inputs)}
     updates = tuple((oi, in_slot[t.updates[o.id]]) for oi, o in enumerate(result) if o.id in t.updates)
     program = KernelProgram(
       self.fn.__name__, grid, cores, tuple(t.inputs), result, tuple(t.ops), params=tuple(t.params), updates=updates
     )
-    _coverage(program)
-    lowered = program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
+    if TT_KERNEL_CACHE and to == "emit" and not VIZ:
+      lowered = cached_emit(program)
+    else:
+      lowered = program.lower(to, _trace_ms=(time.perf_counter() - t0) * 1000.0 if VIZ else None)
     if cache_key is not None:
       self._cache[cache_key] = lowered
     return lowered
@@ -916,9 +966,10 @@ class Kernel:
     bound = self.sig.bind(*args, **kwargs)
     bound.apply_defaults()
     ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
-    card = ins[0].card if ins else get_card()
-    if any(s.card is not card for s in ins):
-      raise ValueError("kernel inputs must share a card")
+    if ins:
+      card = ins[0].card
+    else:
+      card = self.cores.card if isinstance(self.cores, Workers) else get_card()
     p = self.lower(*args, grid=card.grid, **kwargs)
     upd = dict(p.updates)
     out = tuple(
@@ -937,119 +988,10 @@ class Kernel:
         if not lo <= v <= hi:
           raise ValueError(f"param {name}={v} outside [{lo}, {hi}]")
         scalars.append(v)
-    graph.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes, timed=timed)
+    graph.exec(card, p.binary, reads + writes + scalars, reads=reads, writes=writes, timed=timed, _kernel=p)
     return out[0] if len(out) == 1 else out
 
 
 def kernel(fn=None, *, cores=None):
+  """Launch on all input-device workers, a worker count, or a specific device's .all."""
   return (lambda f: Kernel(f, cores)) if fn is None else Kernel(fn, cores)
-
-
-def _step(v, index):
-  """Upper bound on forward movement in one iteration for monotone addresses."""
-  if not v.src:
-    return int(v is index)
-  steps = [_step(x, index) for x in v.src]
-  if all(s == 0 for s in steps):
-    return 0
-  if None in steps:
-    return None
-  if v.op == "add":
-    return sum(steps)
-  if v.op == "mul" and v.src[1].op == "const" and v.src[1].arg >= 0:
-    return steps[0] * v.src[1].arg
-  if v.op == "clamp":
-    return steps[0]
-  return None
-
-
-def _prove_bounds(v, lo, hi):
-  """Exact per-core + loop-endpoint bounds check when independent [vmin, vmax] over-approximates."""
-  t = _current.get(None)
-  if t is None or has_param(v):
-    return False
-  bounds = {o.id: o.arg for o in t.ops if o.kind in ("RANGE", "IF")}
-  if any(has_param(bounds[k if k >= 0 else ~k].bound) for k in t.scope):
-    return False
-
-  def check_scope(scope, env):
-    if not scope:
-      return lo <= v.evaluate(env) <= hi
-    key, *rest = scope
-    r = bounds[key if key >= 0 else ~key]
-    n = r.bound.evaluate(env)
-    if r.index is None:
-      return True if bool(n) != (key >= 0) else check_scope(rest, env)
-    if n <= 0:
-      return True
-    dependent = any(_step(bounds[max(k, ~k)].bound, r.index) != 0 for k in rest)
-    pts = (0, n - 1) if (not dependent and _step(v, r.index) is not None) else range(n) if n <= 256 else None
-    if pts is None:
-      return False
-    for i in pts:
-      env["index", key] = i
-      if not check_scope(rest, env):
-        return False
-    return True
-
-  for cid in range(t.cores):
-    env = {("special", "id"): cid, ("special", "x"): cid // t.grid.rows, ("special", "y"): cid % t.grid.rows}
-    if not check_scope(t.scope, env):
-      return False
-  return True
-
-
-def _coverage(p):
-  """Verify write domains only. Combine dense inner loops into one interval per worker."""
-  bounds = {o.id: o.arg for o in p.ops if o.kind in ("RANGE", "IF")}
-  updated_ids = {p.outputs[oi].id for oi, _ in p.updates}
-  written = {x.id: [] for x in p.outputs}
-
-  def visit(scope):
-    if not scope:
-      i = out.offset.evaluate(env)
-      runs.append((i, i + out.faces, op.origin))
-      return
-    key, *rest = scope
-    r = bounds[key if key >= 0 else ~key]
-    n = r.bound.evaluate(env)
-    if r.index is None:
-      if bool(n) == (key >= 0):
-        visit(rest)
-    elif n and not rest and _step(out.offset, r.index) == out.faces:
-      env["index", key] = 0
-      start = out.offset.evaluate(env)
-      env["index", key] = n - 1
-      end = out.offset.evaluate(env) + out.faces
-      if end - start != out.faces * n:
-        raise ValueError(f"{op.origin}: duplicate output write in loop")
-      runs.append((start, end, op.origin))
-    else:
-      for i in range(n):
-        env["index", key] = i
-        visit(rest)
-
-  for op in p.ops:
-    if op.kind != "COPY" or op.arg != "write":
-      continue
-    (out,) = op.dst
-    if out.id in updated_ids:
-      continue
-    if has_param(out.offset) or any(has_param(bounds[k if k >= 0 else ~k].bound) for k in op.scope):
-      raise ValueError(f"{op.origin}: dynamic output write cannot prove complete coverage of fresh output")
-    runs = written[out.id]
-    for cid in range(p.cores):
-      env = {("special", "id"): cid, ("special", "x"): cid // p.grid.rows, ("special", "y"): cid % p.grid.rows}
-      visit(op.scope)
-  for x in p.outputs:
-    if x.space == "L1" or x.id in updated_ids:
-      continue
-    cursor = 0
-    for start, end, origin in sorted(written[x.id]):
-      if start < cursor:
-        raise ValueError(f"{origin}: duplicate output write at tile {start}")
-      if start > cursor:
-        raise ValueError(f"{x}: unwritten output tile {cursor}")
-      cursor = end
-    if cursor != x.faces:
-      raise ValueError(f"{x}: unwritten output tile {cursor}")

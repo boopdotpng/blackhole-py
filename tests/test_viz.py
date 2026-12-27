@@ -4,10 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from examples.activate import activate
-from examples.online_softmax import attention
-from examples.two_products import two_products
-from tinybh import Context, raw_kernel
+import tinybh as bh
+from tests.kernels import activate, attention, two_products
 from tinybh.tools import pmc, viz
 
 
@@ -17,7 +15,7 @@ class TestViz(unittest.TestCase):
 
   def test_offline_compiler_passes_and_html(self):
     viz.reset()
-    with Context(VIZ=1):
+    with bh.Context(VIZ=1):
       p1 = two_products.lower()
       p2 = activate.lower(n=11)
       p3 = attention.lower(n=8)
@@ -33,6 +31,10 @@ class TestViz(unittest.TestCase):
     self.assertEqual(len(vk.streams), 5)
     # Attention unpacks f32 probabilities to SrcB for MVMUL -> HW TF32 info note (not a truncation warning).
     self.assertTrue(any(n["kind"] == "info" and "tf32" in n["msg"] for n in vk.stats["precisions"]))
+    # Full static precision report is attached by default under VIZ=1/2.
+    self.assertIsNotNone(vk.stats.get("precision"))
+    self.assertIn("bits_off", vk.stats["precision"])
+    self.assertIn("ops", vk.stats["precision"])
     # Loop-scoped TRISC<->TRISC channels now use HW semaphores instead of L1 spin-poll counters!
     self.assertTrue(any(c["transport"] == "sem" and c["scope"] for c in vk.channels))
 
@@ -41,18 +43,22 @@ class TestViz(unittest.TestCase):
     overview = viz.render_overview(rows)
     self.assertIn("Offline compiler trace", overview)
     self.assertIn("attention", overview)
+    self.assertIn("prec", overview)
 
     detail = viz.render_detail(rows[0], stage="all", diff=True, show_mem=True, show_kpn=True, asm_filter="trisc1")
     self.assertIn("[L1 & Dst Slots]", detail)
     self.assertIn("[5-RISC KPN Channels]", detail)
     self.assertIn("[Stage: place", detail)
     self.assertIn("TRISC1", detail)
+    self.assertIn("precision  bits_off=", detail)
 
     payload = viz.build_payload(data)
     self.assertTrue(payload["meta"]["offline"])
     self.assertEqual(payload["meta"]["kernel_count"], 3)
+    self.assertIn("precision", payload["meta"])
     html = viz.render_html(data)
     self.assertIn("BLACKHOLE // VIZ", html)
+    self.assertIn("6. Precision", html)
     self.assertNotIn("__TINYBH_VIZ_DATA__", html)
     # Verify embedded JSON parses cleanly.
     marker = "const EMBEDDED_DATA = "
@@ -64,11 +70,11 @@ class TestViz(unittest.TestCase):
   def test_raw_kernel_capture(self):
     viz.reset()
 
-    @raw_kernel(cores=2)
+    @bh.raw_kernel(cores=2)
     def raw_nop():
       math.NOP()
 
-    with Context(VIZ=1):
+    with bh.Context(VIZ=1):
       prog = raw_nop.compile()
     self.assertIn(prog.pid, viz._KERNELS)
     vk = viz._KERNELS[prog.pid]
@@ -77,7 +83,7 @@ class TestViz(unittest.TestCase):
 
   def test_pmc_v2_decoding_and_grid(self):
     viz.reset()
-    with Context(VIZ=2):
+    with bh.Context(VIZ=2):
       p = activate.lower(n=11)
       names, _ = pmc.selection(0, "")
       row_words = pmc.row_bytes(names) // 4
@@ -117,6 +123,41 @@ class TestViz(unittest.TestCase):
     self.assertTrue(payload["meta"]["has_pmc"])
     self.assertEqual(payload["events"][0]["queue"], "compute")
     self.assertEqual(payload["events"][0]["start_us"], 0.0)
+
+  def test_viz_graph_precision_detects_cross_kernel_intermediate(self):
+    from tinybh.runtime.card import Mem
+    from tinybh.runtime.graph import CommandGraph
+
+    class _FakeCard:
+      name = "fake0"
+      grid = bh.P150
+      workers = tuple(range(bh.P150.workers))
+
+    card = _FakeCard()
+
+    @bh.kernel(cores=1)
+    def prod(x: bh.Tile[bh.f32, 1]):
+      return bh.noc.write(bh.pack(bh.silu(bh.unpack.dst(bh.noc.read(x))), dtype=bh.bf16))
+
+    @bh.kernel(cores=1)
+    def cons(x: bh.Tile[bh.bf16, 1]):
+      return bh.noc.write(bh.pack(bh.unpack.dst(bh.noc.read(x)), dtype=bh.f32))
+
+    viz.reset()
+    with bh.Context(VIZ=1):
+      p1 = prod.lower(grid=bh.P150, to="emit")
+      p2 = cons.lower(grid=bh.P150, to="emit")
+      # Standalone prod looks like final BF16 output (0.0b off)
+      self.assertEqual(viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"], 0.0)
+      g = CommandGraph()
+      m_in = Mem(card, 0x10000, 2048, "dram")
+      m_mid = g.alloc_dram(card, 1024)
+      m_out = Mem(card, 0x20000, 2048, "dram")
+      g.exec(card, p1.binary, [m_in, m_mid], reads=[m_in], writes=[m_mid], _kernel=p1)
+      g.exec(card, p2.binary, [m_mid, m_out], reads=[m_mid], writes=[m_out], _kernel=p2)
+      viz.record_graph_precision(g)
+      self.assertAlmostEqual(viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"], 16.0, places=4)
+      self.assertEqual(viz._KERNELS[p1.binary.pid].stats["precision"]["graph_intermediate_outputs"], [0])
 
 
 if __name__ == "__main__":

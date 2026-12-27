@@ -1,4 +1,3 @@
-"""Pure RV32IM instruction tables, bit encoders, and decoder (shared by assembler and disassembler)."""
 from __future__ import annotations
 from types import SimpleNamespace
 

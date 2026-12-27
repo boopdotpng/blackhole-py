@@ -1,8 +1,3 @@
-"""SFPU LaneExpr -> Tensix instruction selector, LReg allocator, and elementary math library.
-
-Never spills LRegs (raises SFPUError naming the live values if >8 are live). Keeps 0, 1, -1 in hardware
-constant LRegs 9..11, up to 3 more constants in LRegs 12..14, and remaining constants in free LRegs 0..7."""
-
 from __future__ import annotations
 
 import functools
@@ -17,8 +12,6 @@ from tinybh.dtype import DType, dtypes
 
 
 class LaneExpr:
-  """Typed expression over a 32-lane SFPU LReg (float32 / int32 / bool)."""
-
   __slots__ = ()
   dtype: DType
 
@@ -123,10 +116,9 @@ class LaneExpr:
 
 
 def _common(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
-  """Give both operands one type, as NumPy would: integers and masks join a float, and FP32 absorbs narrower floats.
-
-  LRegs hold plain bits, so an FP32 value and an INT32 value can't meet in one instruction without a conversion.
-  """
+  # Give both operands one type, as NumPy would: integers and masks join a float, and FP32 absorbs narrower floats.
+  #
+  # LRegs hold plain bits, so an FP32 value and an INT32 value can't meet in one instruction without a conversion.
   if a.dtype is b.dtype:
     return a, b
   floats = [x.dtype for x in (a, b) if dtypes.is_float(x.dtype)]
@@ -231,8 +223,12 @@ def minimum(a, b):
 def iter_lane(root: LaneExpr) -> list[LaneExpr]:
   order = []
 
-  @functools.cache
+  seen = set()
+
   def walk(u: LaneExpr):
+    if u in seen:
+      return
+    seen.add(u)
     for c in u.children():
       walk(c)
     order.append(u)
@@ -242,10 +238,14 @@ def iter_lane(root: LaneExpr) -> list[LaneExpr]:
 
 
 def map_lane(root: LaneExpr, fn) -> LaneExpr:
-  @functools.cache
+  memo = {}
+
   def go(u: LaneExpr) -> LaneExpr:
-    kids = tuple(map(go, u.children()))
-    if any(a is not b for a, b in zip(kids, u.children())):
+    if u in memo:
+      return memo[u]
+    orig, children = u, u.children()
+    kids = tuple(map(go, children))
+    if children and any(a is not b for a, b in zip(kids, children)):
       match u:
         case LUnary(op):
           u = LUnary(op, *kids, u.dtype)
@@ -257,7 +257,8 @@ def map_lane(root: LaneExpr, fn) -> LaneExpr:
           u = LCast(*kids, u.dtype, u.bitcast)
         case LSf(op):
           u = LSf(op, kids, u.dtype)
-    return fn(u, go)
+    memo[orig] = fn(u, go)
+    return memo[orig]
 
   return go(root)
 
@@ -404,7 +405,10 @@ def exp(x: LaneExpr) -> LaneExpr:
   return scale2(poly(r, 0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), t)
 
 
-exp_fast = exp
+def exp_fast(x: LaneExpr) -> LaneExpr:
+  # Fused maps cannot use the in-place load macro. Keep exp's input
+  # bounds and use the shorter base-two polynomial for range reduction.
+  return exp2_fast(minimum(maximum(x, -88.0), 88.72) * LOG2E)
 
 
 def log2(x: LaneExpr) -> LaneExpr:
@@ -535,7 +539,6 @@ SFPU_MACRO_OPS: dict[str, tuple[int, frozenset[int]]] = {
 
 
 def expand_lane(root: LaneExpr) -> LaneExpr:
-  """Expand named elementary math LUnary ops before use-counting & SFPMAD fusion."""
   return map_lane(
     root,
     lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u,
@@ -611,7 +614,7 @@ def _nonneg_int(u: LaneExpr) -> bool:
 
 
 def _zeros(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
-  """SFPGT orders bits, so it finds -0.0 < 0.0. Only that one pair is wrong. Rule it out."""
+  # SFPGT orders bits, so it finds -0.0 < 0.0. Only that one pair is wrong. Rule it out.
   u, v = _const_val(a), _const_val(b)
   if u is None and v is None:
     # Adding a nonzero constant never gives -0.0, and a magnitude has no sign.
@@ -914,20 +917,20 @@ class Select:
 
 def allocate(code: list[Ins], resident: list[VReg], base: dict[VReg, int]) -> tuple[list[tt.Tensix], list[int]] | None:
   last = {v: i for i, ins in enumerate(code) for v in ins.src}
-  born = {v: i for i, ins in enumerate(code) for v in ins.outs}
-  avoid: dict[VReg, set[int]] = {v: set() for v in born}
+  avoid: dict[VReg, set[int]] = {}
   want: dict[VReg, int] = {}
   pinned = set()
-  for i, ins in enumerate(code):
-    if not ins.pins:
-      continue
+  pins = [(i, ins) for i, ins in enumerate(code) if ins.pins]
+  if pins:
+    born = {v: i for i, ins in enumerate(code) for v in ins.outs}
+  for i, ins in pins:
     for p, v in zip(ins.pins, ins.src):
       want.setdefault(v, p)
     clobbers = ins.clobbers | set(ins.pins)
     pinned.update(clobbers)
     for v, b in born.items():
       if b < i < last.get(v, b):
-        avoid[v].update(clobbers)
+        avoid.setdefault(v, set()).update(clobbers)
   free = set(range(8)) - set(base.values())
   apart = sorted(free - pinned, reverse=True)[: len(resident)]
   if len(apart) < len(resident):
@@ -962,12 +965,16 @@ def allocate(code: list[Ins], resident: list[VReg], base: dict[VReg, int]) -> tu
       srcs = [reg[v] for v in ins.src]
       free.update(reg[v] for v in dying)
       if ins.outs:
-        d, early = ins.outs[0], set(srcs) if len(ins.outs) > 1 else set()
-        ok = free - avoid[d] - (set(srcs[1:]) if ins.tied else early)
+        d = ins.outs[0]
+        ok = free - avoid[d] if d in avoid else free
+        if ins.tied or len(ins.outs) > 1:
+          ok = ok - set(srcs[1:] if ins.tied else srcs)
         if not ok:
           return None
         if ins.tied and srcs[0] in ok:
           pick = srcs[0]
+        elif not want:
+          pick = min(ok)
         elif want.get(d) in ok:
           pick = want[d]
         else:
@@ -976,12 +983,15 @@ def allocate(code: list[Ins], resident: list[VReg], base: dict[VReg, int]) -> tu
           out += mov(pick, srcs[0])
         reg[d] = pick
         free.discard(pick)
-        if len(ins.outs) - 1 > len(tmp := sorted(free - early)):
-          return None
-        for v, r in zip(ins.outs[1:], tmp):
-          reg[v] = r
+        if len(ins.outs) > 1:
+          tmp = sorted(free - set(srcs))
+          if len(ins.outs) - 1 > len(tmp):
+            return None
+          reg.update(zip(ins.outs[1:], tmp))
         if ins.swap and (srcs[1] >= 8 or ins.src[1] in dying):
           out.append(tt.SFPSWAP(src=srcs[1], dest=pick, mode=ins.swap))
+        elif len(ins.outs) == 1:
+          out += ins.emit(pick, *srcs)
         else:
           out += ins.emit(pick, *(reg[v] for v in ins.outs[1:]), *srcs)
       else:
@@ -1052,11 +1062,13 @@ def compile_sfpu(
     return cyc
 
   def _compile_k(k: int) -> Compiled | None:
-    code_k: list[Ins] = []
-    for ins in code:
-      sub = {v: VReg(v.name) for v in rest[k:] if v in ins.src}
-      code_k += [Ins(lambda d, c=v.const: loadi(d, c or 0), [n], []) for v, n in sub.items()]
-      code_k.append(replace(ins, src=[sub.get(v, v) for v in ins.src]) if sub else ins)
+    code_k = code
+    if k < len(rest):
+      code_k = []
+      for ins in code:
+        sub = {v: VReg(v.name) for v in rest[k:] if v in ins.src}
+        code_k += [Ins(lambda d, c=v.const: loadi(d, c or 0), [n], []) for v, n in sub.items()]
+        code_k.append(replace(ins, src=[sub.get(v, v) for v in ins.src]) if sub else ins)
     lane_ = [] if sel.lane is None else [sel.lane]
     if (fit := allocate(code_k, [*lane_, *rest[:k]], base)) is None:
       return None
@@ -1148,7 +1160,6 @@ def _remap_word(w, rmap, d_addr):
 
 
 def interleave2(sf: Compiled, *, avoid: frozenset[int] = frozenset(), d_addr: int = 2) -> list[tt.Tensix] | None:
-  """2-way LReg interleave `sf.body` when <=4 LRegs are used and disjoint partner LRegs exist outside `avoid`."""
   if sf.lane is not None or any(w.op in _NO_INTERLEAVE for w in sf.body):
     return None
   written = lregs_written(sf.body) & set(range(8))
@@ -1186,7 +1197,7 @@ def _lut_setup(lut: tuple[tuple[float, ...], tuple[float, ...]], with_half: bool
 
 @dataclass(frozen=True, slots=True)
 class SfpSeq:
-  """SFPLOADMACRO per-subunit schedule: (template_idx, delay[, flags]); store is (delay[, flags])."""
+  # SFPLOADMACRO per-subunit schedule: (template_idx, delay[, flags]); store is (delay[, flags]).
 
   simple: tuple[int, ...] | None = None
   mad: tuple[int, ...] | None = None
@@ -1204,7 +1215,6 @@ class SfpMacro:
 
 
 def sfpu_macro_for(op: str, rows: int, avoid: frozenset[int] = frozenset()) -> SfpMacro | None:
-  """Return a 100%-roofline SfpMacro for standalone in-place `sfpu(dst, op(dst))` if free LRegs permit, else None."""
   if op not in SFPU_MACRO_OPS or 0 in avoid:
     return None
   open_lregs, clobbers = SFPU_MACRO_OPS[op]
@@ -1275,7 +1285,6 @@ def sfpu_macro_for(op: str, rows: int, avoid: frozenset[int] = frozenset()) -> S
 
 
 def macro_words(macro: SfpMacro):
-  """Encode fixed templates and their per-subunit delays before Dst relocation."""
   setup, late = [], 0
   for i, v in enumerate(macro.templates):
     w = tt.decode(v)

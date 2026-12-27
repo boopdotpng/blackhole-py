@@ -7,4 +7,5 @@ __pycache__/
 *.egg-info/
 fw/build/
 lean/.lake/
+tinybh/sim/libpredict.so
 

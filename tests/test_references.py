@@ -1,8 +1,7 @@
-"""Check indexed references without a card or a runtime launch graph."""
 import unittest
 from tinybh import Buffer, Program, SpecGraph, UOp, function, lower_inline, lower_spec, param
 from tinygrad.uop.ops import AxisType, Ops
-from examples.models import gdn, inkling
+from examples.models import gdn, inkling, llama3, qwen
 
 class TestReferences(unittest.TestCase):
   def test_output_axes_are_not_bound_reduction_axes(self):
@@ -64,3 +63,11 @@ class TestReferences(unittest.TestCase):
     for body in ref.calls.values():
       self.assertFalse(body.calls)
       self.assertFalse({Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.PAD, Ops.SHRINK} & {n.op for n in body.outputs[0].toposort()})
+    ref.check(inkling.reference())
+
+  def test_llama3_and_qwen_whole_model_checks(self):
+    for mod, expected_calls, expected_bodies in ((llama3, 16, 1), (qwen, 64, 2)):
+      ref = lower_spec(mod.reference())
+      self.assertEqual(len(ref.calls), expected_bodies)
+      self.assertEqual(sum(u.op is Ops.CALL for u in ref.outputs[0].toposort()), expected_calls)
+      ref.check(mod.reference())

@@ -1,4 +1,3 @@
-"""Decode a linked Blackhole program image (program-relative RV32 + Tensix + REPLAY/MOP/SFPLOADMACRO)."""
 from __future__ import annotations
 import struct
 from dataclasses import dataclass, field, fields, is_dataclass

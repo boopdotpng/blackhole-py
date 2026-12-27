@@ -1,4 +1,3 @@
-"""Offline checks for the standalone monitor. No device access or resets."""
 import contextlib, io, os, struct, subprocess, sys, unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch

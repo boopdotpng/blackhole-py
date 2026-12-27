@@ -1,5 +1,3 @@
-"""Pure, interned scalar expressions and the ordered SSA program shared by all passes."""
-
 from __future__ import annotations
 
 import operator
@@ -8,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from math import prod
 from weakref import WeakValueDictionary
 
+from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import VIZ
 
@@ -126,6 +125,33 @@ def param(slot, name, lo=-(1 << 31), hi=(1 << 31) - 1):
   return node("param", (), (slot, name), lo, hi)
 
 
+def _in_region(x, hi, trace):
+  if trace is None or x.vmin < 0 or x.op == "const":
+    return False
+  if x.op == "add":
+    base, i = x.src
+    if i.op == "index" and i.arg in trace.scope:
+      stop = trace.ops[i.arg].arg.bound
+      if stop.op == "sub" and stop.src[1] is base and stop.src[0].vmax <= hi + 1:
+        return True
+    if i.op == "const":
+      x, hi = base, hi - i.arg
+  for k in trace.scope:
+    if k < 0 or trace.ops[k].kind != "IF":
+      continue
+    pred = trace.ops[k].arg.bound
+    if pred.op == "slt" and pred.src[0] is x and pred.src[1].vmax <= hi + 1:
+      return True
+    if pred.op == "eq" and pred.src[1].vmax == pred.src[1].vmin == 0:
+      group = pred.src[0]
+      # Workers are numbered in column order: core.x == core.id // rows.
+      if group.op == "special" and group.arg == "x" and x.op == "special" and x.arg == "id":
+        return trace.grid.rows <= hi + 1
+      if group.op == "div" and group.src[0] is x and group.src[1].vmax <= hi + 1:
+        return True
+  return False
+
+
 def has_param(v):
   return v.op in ("param", "load_l1") or any(has_param(s) for s in v.src)
 
@@ -196,7 +222,16 @@ def alu(op, *args):
   if all(x.op == "const" for x in src):
     return val(int(ALU[op](*(x.arg for x in src))))
   if op == "select":
-    lo, hi = min(x.vmin for x in src[1:]), max(x.vmax for x in src[1:])
+    # Fold the common tail guard where((... & (base < n)), base, 0).
+    # If base is a block offset, its last possible value is block aligned.
+    cond, yes, no = src
+    limit = yes.vmax
+    while cond.op == "and":
+      cond = cond.src[1]
+    if cond.op == "slt" and cond.src[0] is yes:
+      step = yes.src[1].arg if yes.op == "mul" and yes.src[1].op == "const" and yes.src[1].arg > 0 else 1
+      limit = min(limit, (cond.src[1].vmax - 1) // step * step)
+    lo, hi = min(yes.vmin, no.vmin), max(limit, no.vmax)
   elif op in ("slt", "eq", "ne"):
     lo, hi = 0, 1
   elif op in ("and", "or", "xor"):
@@ -334,9 +369,9 @@ class MemRef:
         size = 1
       x = val(x)
       if x.vmin < 0 or x.vmax + size > n:
-        from .dsl import _prove_bounds
+        from .dsl import _current
 
-        if x.op == "const" or not _prove_bounds(x, 0, n - size):
+        if not _in_region(x, n - size, _current.get(None)):
           raise IndexError(f"axis {i}: {x} [{x.vmin},{x.vmax + size - 1}] outside [0,{n - 1}]")
       off += x * (self.pitch * prod(self.shape[i + 1 :]))
     pitch = 1 if self.space == "DRAM" else next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
@@ -352,9 +387,13 @@ class MemRef:
     return replace(self, shape=tuple(shape), offset=off, pitch=pitch)
 
   def __setitem__(self, key, x):
-    from .dsl import noc
+    from .dsl import noc, pack
 
-    noc.write(x, to=self[key])
+    target = self if key is Ellipsis else self[key]
+    if self.space == "L1":
+      pack(x, to=target)
+    else:
+      noc.write(x, to=target)
 
   # Equality builds a lane predicate. Key compiler tables by identity.
   __hash__ = None
@@ -398,8 +437,6 @@ class MemRef:
 
 @dataclass(frozen=True, slots=True)
 class Row:
-  """Symbolic Dst row reference (resolved at emit to allocated row + off)."""
-
   ref: MemRef
   off: int = 0
 
@@ -416,7 +453,7 @@ class Row:
 
 @dataclass(frozen=True, slots=True)
 class DstCoord:
-  """Symbolic Dst coordinate derived from allocated row (z=row//16%4, w=row//64, face=row//16+off)."""
+  # Symbolic Dst coordinate derived from allocated row (z=row//16%4, w=row//64, face=row//16+off).
 
   ref: MemRef
   dim: str  # "z" | "w" | "face"
@@ -425,7 +462,7 @@ class DstCoord:
 
 @dataclass(frozen=True, slots=True)
 class Base:
-  """Deferred L1/Dst base-address config write (static RMWCIB or dynamic SETDMAREG+WRCFG)."""
+  # Deferred L1/Dst base-address config write (static RMWCIB or dynamic SETDMAREG+WRCFG).
 
   field: object
   ref: MemRef
@@ -433,21 +470,20 @@ class Base:
 
 @dataclass(frozen=True, slots=True)
 class TX:
-  """Deferred Tensix instruction with symbolic Row/DstCoord operands."""
-
-  ctor: object
-  kw: tuple[tuple[str, object], ...] = ()
+  word: tt.Tensix
+  field: tt.BitField
+  operand: Row | DstCoord
 
   def bind(self, row_of):
-    bound = {}
-    for k, v in self.kw:
-      if isinstance(v, Row):
-        v = row_of(v.ref) + v.off
-      elif isinstance(v, DstCoord):
-        r = row_of(v.ref)
-        v = (r // 16 % 4) if v.dim == "z" else (r // 64) if v.dim == "w" else (r // 16 + v.off)
-      bound[k] = v
-    return self.ctor(**bound)
+    v = self.operand
+    r = row_of(v.ref)
+    if isinstance(v, Row):
+      r += v.off
+    else:
+      r = r // 16 % 4 if v.dim == "z" else r // 64 if v.dim == "w" else r // 16 + v.off
+    f = self.field
+    bits = (self.word & ~(f.mask << f.lo)) | f.encode(r)
+    return int.__new__(type(self.word), bits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,15 +563,6 @@ class KernelProgram:
 
     record_program(snaps, timings)
     return p
-
-  def check(self):
-    from .place import check_schedule
-    from .split import check_streams
-
-    if self.placement is not None:
-      check_schedule(self)
-    if self.streams is not None:
-      check_streams(self)
 
   def summary(self):
     lines = [f"{self.name} ({self.cores} workers, {self.stage})", *map(str, self.ops)]

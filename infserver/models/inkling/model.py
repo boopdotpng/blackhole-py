@@ -1,0 +1,641 @@
+"""Inkling 2 Mini v4 runtime driver (TP=1 & TP=2, live & offline), golden verification, and tokenizer."""
+from __future__ import annotations
+import base64
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Iterator
+import numpy as np
+from tinybh import (
+  AddrSpace,
+  Buffer,
+  CommandGraph,
+  Param,
+  Row,
+  Tile,
+  bf16,
+  bfp4,
+  bfp8,
+  f32,
+  get_card,
+  get_cluster,
+  i32,
+)
+from tinybh.helpers import round_up
+from tinybh.runtime.abi import L1_END
+from infserver.backend import SamplingParams
+from infserver.models.common import OfflineGraph, enqueue_op, faces_bf16, quantize_bfp8, upload_buffer, zero_tiles
+from infserver.models.inkling.kernels import (
+  CORES,
+  N_CHUNKS,
+  NT,
+  WEIGHTS,
+  WIDTH,
+  attn_ar_residual,
+  attn_out_kernel,
+  controller,
+  copy_rows,
+  embed,
+  kv_append_kernel,
+  kv_attend_kernel,
+  mix_messages,
+  moe_add,
+  moe_add_tp2,
+  moe_down,
+  moe_up,
+  next_token,
+  qkv_layout,
+  qkv_project,
+  rel_faces,
+  route_topk8_kernel,
+  unembed,
+)
+from infserver.sampler import make_rng, sample_token
+
+_DEFAULT_CFG = {
+  "num_hidden_layers": 24,
+  "vocab_size": 201024,
+  "unpadded_vocab_size": 200058,
+  "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+  "sliding_window_size": 1024,
+  "n_layers_per_attn_res_block": 3,
+  "route_scale": 8.0,
+  "log_scaling_n_floor": 128,
+  "log_scaling_alpha": 0.1,
+  "final_logit_softcapping": 30.0,
+  "eos_token_id": 200006,
+  "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+}
+
+
+def bf16_np(buf: Buffer) -> np.ndarray:
+  return (buf.numpy(raw=True).ravel().astype(np.uint32) << 16).view(np.float32)
+
+
+class Inkling2Mini:
+  """Inkling 2 Mini v4 runtime driver (TP=1 and TP=2 Ethernet, plus offline graph lowering)."""
+
+  def __init__(
+    self,
+    max_ctx: int = 2048,
+    layers: list[int] | None = None,
+    head: bool = True,
+    offline: bool = False,
+    tp: int = 1,
+    bfp8_dense: bool = False,
+  ):
+    assert tp in (1, 2), f"tp must be 1 or 2, got {tp}"
+    t0, self.offline, self.tp, self.bfp8_dense = time.perf_counter(), offline, tp, bfp8_dense
+    cfg_path = WEIGHTS / "nvfp4/config.json"
+    if cfg_path.exists():
+      self.cfg = json.loads(cfg_path.read_text())["text_config"]
+    elif offline:
+      self.cfg = dict(_DEFAULT_CFG)
+    else:
+      raise FileNotFoundError(f"Inkling config not found: {cfg_path}")
+
+    cfg, lc = self.cfg, self.cfg["loop_config"]
+    self.loop = range(lc["core_start"], lc["core_end"])
+    self.passes, self.n_layers, self.max_ctx = lc["num_passes"], cfg["num_hidden_layers"], max_ctx
+    self.ql = qkv_layout(tp)
+    self.hq, self.hkv = self.ql.hq, self.ql.hkv
+    self.inter_blk, self.inter_t = 18 // tp, 72 // tp
+    self.inter_slabs = self.inter_t // 12
+    self.vocab_blk = 3126 // tp
+    self.attn_splits = 8 if tp == 2 else 5
+    self.layer_ids = list(range(self.n_layers) if layers is None else layers)
+
+    if offline:
+      self.cluster = None
+      self.devices = list(range(tp))
+    else:
+      from safetensors import safe_open
+      self.f = safe_open(str(WEIGHTS / "tt.safetensors"), framework="pt")
+      if tp == 2:
+        self.cluster = get_cluster()
+        self.devices = list(self.cluster.cards[:2])
+      else:
+        self.cluster = None
+        self.devices = [get_card(0)]
+
+    self.ranks = [self._init_rank(r, head=head) for r in range(tp)]
+    self.l1_floor = min(r.l1_floor for r in self.ranks)
+    r0 = self.ranks[0]
+    self.embed_norm, self.norm, self.output_query = r0.embed_norm, r0.norm, r0.output_query
+    self.message_queries, self.tau, self.s, self.layers = r0.message_queries, r0.tau, r0.s, r0.layers
+    if head:
+      self.embed, self.unembed = r0.embed, r0.unembed
+    self.reset([])
+    if not offline:
+      print(f"Loaded {len(self.layer_ids)} layers (tp={tp}, bfp8={bfp8_dense}) in {time.perf_counter() - t0:.2f}s", flush=True)
+
+  def _l1_policy(self, i: int) -> tuple[bool, bool]:
+    """(o_in_l1, r_in_l1): keep hot loop layers in worker L1 with comfortable scratch headroom."""
+    if self.tp == 2:
+      return i < self.loop.stop, True
+    return i in range(self.loop.start, self.loop.stop - 2), i in self.loop
+
+  def _init_rank(self, rank: int, *, head: bool) -> SimpleNamespace:
+    cfg, dev, cl, ql = self.cfg, self.devices[rank], self.cluster, self.ql
+    floor = [L1_END]
+
+    def _desc_l1(spec: Buffer, cores: int = CORES, name: str = "") -> Buffer:
+      floor[0] -= round_up(max(64, spec.nbytes), 64)
+      return spec.replace(space=AddrSpace.LOCAL, cores=(1 << cores) - 1, name=f"r{rank}.{name}")
+
+    def _desc(spec: Buffer, name: str = "") -> Buffer:
+      return spec.replace(name=f"r{rank}.{name}")
+
+    def _up(a, spec: Buffer) -> Buffer:
+      return upload_buffer(a, dtype=spec.dtype, shape=spec, device=dev, cluster=cl)
+
+    mk = (lambda spec, k="": _desc(spec, k)) if self.offline else (lambda spec, k="": Buffer.zeros(spec, device=dev))
+    dense_dt = bfp8 if self.bfp8_dense else bf16
+
+    if self.offline:
+      embed_norm = _desc(Row[f32, N_CHUNKS, 4], "embed_norm")
+      norm = _desc(Row[f32, N_CHUNKS, 4], "norm")
+      output_query = _desc(Row[f32, N_CHUNKS, 4], "output_query")
+      message_queries = _desc(Row[f32, 48, N_CHUNKS, 4], "message_queries")
+      embed_w = _desc(Row[bf16, cfg["vocab_size"], N_CHUNKS, 4], "embed") if head else None
+      unembed_w = _desc(Tile[dense_dt, self.vocab_blk, 18, 8, 4], "unembed") if head else None
+      layers = {i: self._abstract_layer(i, _desc_l1, _desc) for i in self.layer_ids}
+    else:
+      import torch
+      embed_norm = _up(self.get("embed_norm.weight"), Row[f32, N_CHUNKS, 4])
+      norm = _up(self.get("norm.weight"), Row[f32, N_CHUNKS, 4])
+      output_query = _up(self.get("attn_res.output_query"), Row[f32, N_CHUNKS, 4])
+      q, kv = (self.get(f"middle_cycle_cross_pass_{n}").reshape(-1, 2, WIDTH) for n in ("queries", "kv_queries"))
+      message_queries = _up(torch.cat([q[:, :1], kv, q[:, 1:]], 1), Row[f32, 48, N_CHUNKS, 4])
+      if head:
+        embed_w = _up(self.f.get_tensor("model.llm.embed.weight"), Row[bf16, cfg["vocab_size"], N_CHUNKS, 4])
+        u_all = self.f.get_tensor("model.llm.unembed.weight")[: cfg["unpadded_vocab_size"]]
+        v_per = self.vocab_blk * 64
+        u_slice = u_all[rank * v_per : (rank + 1) * v_per]
+        unembed_w = _up(faces_bf16(u_slice, 4), Tile[bf16, self.vocab_blk, 18, 8, 4])
+        if self.bfp8_dense:
+          unembed_w = quantize_bfp8(unembed_w)
+      else:
+        embed_w, unembed_w = None, None
+      layers = {i: self.load_layer(i, rank, dev, cl) for i in self.layer_ids}
+
+    s = SimpleNamespace(
+      streams=mk(Row[f32, 9, N_CHUNKS, 4], "streams"),
+      messages=mk(Row[f32, 48, N_CHUNKS, 4], "messages"),
+      gated=mk(Row[f32, 3, N_CHUNKS, 4], "gated"),
+      qkv=mk(Row[f32, ql.buf_blocks, 2], "qkv"),
+      attn=mk(Row[bf16, self.hq, 2, 4], "attn"),
+      hn=mk(Row[bf16, N_CHUNKS, 4], "hn"),
+      router=mk(Row[f32, 8], "router"),
+      ids=mk(Row[i32], "ids"),
+      wts=mk(Row[f32], "wts"),
+      act=mk(Row[bf16, 8, self.inter_blk, 4], "act"),
+      parts=mk(Row[f32, 8, 36, 4], "parts"),
+      logits=mk(Row[f32, self.vocab_blk, 4], "logits"),
+      best_v=mk(Row[f32, CORES, 4], "best_v"),
+      best_i=mk(Row[i32, CORES, 4], "best_i"),
+      out=mk(Row[i32], "out"),
+    )
+    scale = np.maximum(np.arange(1, -(-self.max_ctx // 16) * 16 + 1) / cfg["log_scaling_n_floor"], 1.0)
+    tau_spec = Row[f32, len(scale) // 16]
+    tau = _desc(tau_spec, "tau") if self.offline else _up(1.0 + cfg["log_scaling_alpha"] * np.log(scale), tau_spec)
+    return SimpleNamespace(
+      rank=rank, dev=dev, l1_floor=floor[0], vocab_offset=rank * self.vocab_blk * 64,
+      embed_norm=embed_norm, norm=norm, output_query=output_query, message_queries=message_queries,
+      embed=embed_w, unembed=unembed_w, layers=layers, s=s, tau=tau, caches={},
+    )
+
+  def _abstract_layer(self, i: int, _l1, _desc) -> SimpleNamespace:
+    full, bits = i not in self.cfg["local_layer_ids"], (8 if i >= 20 else 4)
+    wdt = bfp8 if bits == 8 else bfp4
+    dense_dt = bfp8 if self.bfp8_dense else bf16
+    o_in_l1, r_in_l1 = self._l1_policy(i)
+    k_per = 24 // self.tp
+    mlp_conv_spec = Row[f32, 16, 4, 3, 3] if self.tp == 2 else Row[f32, 72, 4, 2]
+    l: dict[str, Buffer] = dict(
+      bias=_l1(Row[f32, 8], CORES, f"l{i}.bias"),
+      router=_l1(Tile[bf16, 9, 1], CORES, f"l{i}.router_l1") if r_in_l1 else _desc(Tile[bf16, 8, 16, 9, 1], f"l{i}.router"),
+      o=_l1(Tile[bf16, 3, k_per, 3], 128, f"l{i}.o_l1") if o_in_l1 else _desc(Tile[bf16, 16, 8, 3, k_per, 3], f"l{i}.o"),
+      qkv=_desc(Tile[dense_dt, self.ql.blocks[full], N_CHUNKS, 4, 2], f"l{i}.qkv"),
+      q_scale=_desc(Row[f32, self.hq, 2, 4], f"l{i}.q_scale"),
+      r_scale=_desc(Row[f32, self.hq], f"l{i}.r_scale"),
+      rel=_desc(Tile[bf16, 16, 68], f"l{i}.rel"),
+      attn_conv=_desc(Row[f32, 16, 4, 3, 3], f"l{i}.attn_conv"),
+      mlp_conv=_desc(mlp_conv_spec, f"l{i}.mlp_conv"),
+      kv_conv=_desc(Row[f32, 2, self.hkv, 4, 2, 4], f"l{i}.kv_conv"),
+      qkv_norms=_desc(Row[f32, 3, N_CHUNKS, 4], f"l{i}.qkv_norms"),
+      mlp_norm=_desc(Row[f32, 1, N_CHUNKS, 4], f"l{i}.mlp_norm"),
+      w13=_desc(Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4], f"l{i}.w13"),
+      w2=_desc(Tile[wdt, 128, 36, self.inter_slabs, 12, 4], f"l{i}.w2"),
+      mlp_query=_desc(Row[f32, 1, N_CHUNKS, 4], f"l{i}.mlp_query"),
+    )
+    if i:
+      l["attn_query"] = _desc(Row[f32, 3 if full else 1, N_CHUNKS, 4], f"l{i}.attn_query")
+    if i in self.loop:
+      for who, n in (("akv", 3), ("mlp", 1)):
+        l[who + "_down"] = _desc(Tile[bf16, n * 36, 8, 4], f"l{i}.{who}_down")
+        l[who + "_fg"] = _desc(Tile[bf16, n * 36, 2, 4, 4], f"l{i}.{who}_fg")
+    return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l)
+
+  def get(self, name: str):
+    return self.f.get_tensor("model.llm." + name).float()
+
+  def load_layer(self, i: int, rank: int, dev, cl) -> SimpleNamespace:
+    import torch
+
+    def get(name: str) -> torch.Tensor:
+      return self.f.get_tensor(f"model.llm.layers.{i}.{name}")
+
+    def weight_f32(name: str) -> torch.Tensor:
+      return get(name).float()
+
+    def taps(name: str) -> torch.Tensor:
+      return weight_f32(name + ".weight")[:, 0].flip(-1).T
+
+    def _up(a, spec: Buffer) -> Buffer:
+      return upload_buffer(a, dtype=spec.dtype, shape=spec, device=dev, cluster=cl)
+
+    def slice0(t: torch.Tensor) -> torch.Tensor:
+      n = t.shape[0] // self.tp
+      return t[rank * n : (rank + 1) * n]
+
+    full = i not in self.cfg["local_layer_ids"]
+    proj = [faces_bf16(slice0(get(f"attn.{n}.weight")), 2) for n in ("wq_du", "gate_attn", "wk_dv", "wv_dv", "wr_du", "attn_sink_proj")]
+    if full:
+      proj += [faces_bf16(slice0(get(f"attn.{n}_sconv.weight_proj")), 2) for n in "kv"]
+    w13_raw, w2_raw = (get(f"mlp.experts.{n}_weight") for n in ("w13", "w2"))
+    bits = 8 if w13_raw.shape[-1] == 1088 else 4
+    wdt = bfp8 if bits == 8 else bfp4
+    if self.tp == 2:
+      w13_s = w13_raw.reshape(128, 2, 18, 144, -1)[:, :, rank * self.inter_blk : (rank + 1) * self.inter_blk].contiguous()
+      w2_s = w2_raw[:, :, rank * self.inter_t : (rank + 1) * self.inter_t].contiguous()
+    else:
+      w13_s, w2_s = w13_raw, w2_raw
+
+    o_in_l1, r_in_l1 = self._l1_policy(i)
+    wo_all = get("attn.wo_ud.weight")
+    k_cols = wo_all.shape[1] // self.tp
+    wo_s = wo_all[:, rank * k_cols : (rank + 1) * k_cols].contiguous()
+    k_per = 24 // self.tp
+
+    bias_src = _up(weight_f32("mlp.gate.bias"), Row[f32, 1, 8])
+    (bias,) = Buffer.shard_l1(bias_src, (dev,), lambda _r, _x, _y: 0)
+    bias_src.free()
+
+    l1_weights: dict[str, Buffer] = dict(bias=bias)
+    router_src = _up(faces_bf16(get("mlp.gate.weight"), 1), Tile[bf16, 8, 16, 9, 1])
+    if r_in_l1:
+      (router_l1,) = Buffer.shard_l1(router_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 8, ((x * 10 + y) // 8) % 16))
+      router_src.free()
+      l1_weights["router"] = router_l1
+    else:
+      l1_weights["router"] = router_src
+
+    o_w = faces_bf16(wo_s, 3).reshape(16, 3, 8, k_per, 3, 16, 16).transpose(0, 2, 1, 3, 4, 5, 6)
+    o_src = _up(o_w, Tile[bf16, 16, 8, 3, k_per, 3])
+    if o_in_l1:
+      (o_l1,) = Buffer.shard_l1(
+        o_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 16, (x * 10 + y) // 16) if x * 10 + y < 128 else None
+      )
+      o_src.free()
+      l1_weights["o"] = o_l1
+    else:
+      l1_weights["o"] = o_src
+
+    attn_taps = taps("attn_sconv").reshape(4, 16, 3, 3, 16).transpose(0, 1)
+    mlp_taps = taps("mlp_sconv")
+    if self.tp == 2:
+      mc_t, mc_spec = mlp_taps.reshape(4, 16, 3, 3, 16).transpose(0, 1), Row[f32, 16, 4, 3, 3]
+    else:
+      mc_t, mc_spec = mlp_taps.reshape(4, 72, 2, 16).transpose(0, 1), Row[f32, 72, 4, 2]
+    kv_c_all = torch.stack([weight_f32(f"attn.{n}_sconv.static_w") if full else taps(f"attn.{n}_sconv") for n in "kv"], 0)
+    kv_c_s = kv_c_all.reshape(2, 4, 8, 128).transpose(1, 2)[:, rank * self.hkv : (rank + 1) * self.hkv].contiguous()
+
+    qkv_t = _up(np.concatenate(proj), Tile[bf16, self.ql.blocks[full], N_CHUNKS, 4, 2])
+    if self.bfp8_dense:
+      qkv_t = quantize_bfp8(qkv_t)
+
+    l: dict[str, Buffer] = dict(
+      qkv=qkv_t,
+      q_scale=_up(slice0(weight_f32("attn.q_l2_clip.scale")), Row[f32, self.hq, 2, 4]),
+      r_scale=_up(slice0(weight_f32("attn.rel_l2_clip.scale")), Row[f32, self.hq]),
+      rel=_up(rel_faces(get("attn.rel_logits_proj.proj")), Tile[bf16, 16, 68]),
+      attn_conv=_up(attn_taps, Row[f32, 16, 4, 3, 3]),
+      mlp_conv=_up(mc_t, mc_spec),
+      kv_conv=_up(kv_c_s, Row[f32, 2, self.hkv, 4, 2, 4]),
+      qkv_norms=_up(torch.stack([weight_f32(f"{n}_input_norm.weight" if full else "attn_norm.weight") for n in "qkv"]), Row[f32, 3, N_CHUNKS, 4]),
+      mlp_norm=_up(weight_f32("mlp_norm.weight"), Row[f32, 1, N_CHUNKS, 4]),
+      w13=_up(w13_s, Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4]),
+      w2=_up(w2_s, Tile[wdt, 128, 36, self.inter_slabs, 12, 4]),
+      mlp_query=_up(self.get(f"attn_res.mlp_queries.{i}"), Row[f32, 1, N_CHUNKS, 4]),
+    )
+    if i:
+      l["attn_query"] = _up(self.get(f"attn_res.attn_queries.{i - 1}"), Row[f32, 3 if full else 1, N_CHUNKS, 4])
+    if i in self.loop:
+      for who, names in (("akv", ("attn", "k", "v")), ("mlp", ("mlp",))):
+        l[who + "_down"] = _up(
+          np.concatenate([faces_bf16(get(f"controllers.{c}.down_weight"), 4).reshape(36, 8, 4, 16, 16) for c in names]),
+          Tile[bf16, len(names) * 36, 8, 4],
+        )
+        l[who + "_fg"] = _up(
+          np.concatenate([np.stack([faces_bf16(get(f"controllers.{c}.{w}_weight"), 4) for w in ("forget", "gain")], 1) for c in names]),
+          Tile[bf16, len(names) * 36, 2, 4, 4],
+        )
+    return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l1_weights, **l)
+
+  def reset(self, prompt: list[int]):
+    t_spec = Row[i32, self.max_ctx + 1]
+    arr = None if self.offline else np.array([[t] * 16 for t in prompt + [0] * (self.max_ctx + 1 - len(prompt))], np.int32)
+    for r in self.ranks:
+      r.caches = {}
+      if self.offline:
+        r.s.tokens = t_spec.replace(name=f"r{r.rank}.tokens")
+      else:
+        r.s.tokens = upload_buffer(arr, dtype=i32, shape=t_spec, device=r.dev)
+      if len(r.layers) == self.n_layers:
+        for i in r.layers:
+          for p in range(self.passes if i in self.loop else 1):
+            self.cache(i, p, r)
+    self.caches = self.ranks[0].caches
+
+  def cache(self, i: int, p: int, r: SimpleNamespace | None = None) -> SimpleNamespace:
+    if r is None:
+      r = self.ranks[0]
+    if (i, p) not in r.caches:
+      ctx = self.max_ctx if r.layers[i].full else min(self.max_ctx, self.cfg["sliding_window_size"] + 512)
+      mk = (lambda spec, nm: spec.replace(name=f"r{r.rank}.l{i}_p{p}.{nm}")) if self.offline else (lambda spec, nm: Buffer.zeros(spec, device=r.dev))
+      mr_spec = Row[f32, 4, 16, 3, 3] if self.tp == 2 else Row[f32, 4, 72, 2]
+      r.caches[i, p] = SimpleNamespace(
+        ctx=ctx,
+        kv=mk(Tile[bf16, self.hkv, -(-ctx // 16), 2, 8], "kv"),
+        kv_ring=mk(Row[f32, 4, 2, self.hkv, 2, 4], "kv_ring"),
+        attn_ring=mk(Row[f32, 4, 16, 3, 3], "attn_ring"),
+        mlp_ring=mk(mr_spec, "mlp_ring"),
+      )
+    return r.caches[i, p]
+
+  def build_reset_caches(self, g):
+    """Enqueue on-device zeroing of all KV caches and 4-tap conv rings across all stages and ranks."""
+    for r in self.ranks:
+      for p, i in self.stages():
+        if (i, p) not in r.caches: continue
+        c = r.caches[i, p]
+        enqueue_op(g, zero_tiles, c.kv.view(-1))
+        enqueue_op(g, zero_tiles, c.kv_ring.view(-1, face=16))
+        enqueue_op(g, zero_tiles, c.attn_ring.view(-1, face=16))
+        enqueue_op(g, zero_tiles, c.mlp_ring.view(-1, face=16))
+
+  def control(self, graph, r: SimpleNamespace, l: SimpleNamespace, who: str, query: Buffer, n: int, first: int, n_s: int):
+    s = r.s
+    enqueue_op(
+      graph, controller(n),
+      s.streams, query, s.messages, getattr(l, f"{who}_down"), getattr(l, f"{who}_fg"), s.gated,
+      first=first, n_s=n_s,
+    )
+
+  def attention(self, graph, i: int, row: int, pos: int | Param, p: int = 0) -> int:
+    ql = self.ql
+    boundary = i % self.cfg["n_layers_per_attn_res_block"] == 0
+    next_row = row + boundary
+    for r in self.ranks:
+      s, l, c = r.s, r.layers[i], self.cache(i, p, r)
+      if p:
+        self.control(graph, r, l, "akv", l.attn_query, 3, 4 * (i - self.loop.start), row + 1)
+        enqueue_op(
+          graph, qkv_project, s.gated, l.qkv_norms, l.qkv, s.qkv,
+          n_s=3, x_map=ql.inputs if l.full else ql.inputs[:4],
+        )
+      else:
+        enqueue_op(
+          graph, qkv_project, s.streams, l.qkv_norms, l.qkv, s.qkv, *([l.attn_query] if i else []),
+          n_s=row + 1, x_map=ql.inputs if l.full else ql.inputs[:1],
+        )
+      qkv_t8 = s.qkv.view(-1, 2, 4, face=1)
+      enqueue_op(
+        graph, kv_append_kernel(self.hkv),
+        qkv_t8, c.kv_ring, l.kv_conv, c.kv.view(self.hkv, -1, 2, 8, 16, face=1), pos,
+        full=l.full, k_t8=ql.k_t8, dyn_row=ql.dyn_row,
+      )
+      enqueue_op(
+        graph, kv_attend_kernel(self.hq, self.attn_splits),
+        qkv_t8, l.q_scale, l.r_scale, l.rel, r.tau, c.kv, s.attn, pos,
+        global_attn=l.full, r_row=ql.r_row, sink_row=ql.sink_row,
+      )
+      attn_k = s.attn.view(8, 24 // self.tp, face=1)
+      streams_16 = s.streams.view(9, 16, 3, 3, face=1)
+      if self.tp == 1:
+        enqueue_op(
+          graph, attn_out_kernel(l.o_l1, 1),
+          attn_k, l.o, c.attn_ring, l.attn_conv, streams_16, pos,
+          row=next_row, boundary=boundary,
+        )
+      else:
+        ar_l1 = enqueue_op(graph, attn_out_kernel(l.o_l1, 2), attn_k, l.o)
+        enqueue_op(
+          graph, attn_ar_residual,
+          ar_l1, c.attn_ring, l.attn_conv, streams_16, pos,
+          row=next_row, boundary=boundary,
+        )
+    return next_row
+
+  def mlp(self, graph, i: int, row: int, pos: int | Param, p: int = 0):
+    for r in self.ranks:
+      s, l, c = r.s, r.layers[i], self.cache(i, p, r)
+      if p:
+        self.control(graph, r, l, "mlp", l.mlp_query, 1, 4 * (i - self.loop.start) + 3, row + 1)
+        _, _, _, _, ids_l1, wts_l1 = enqueue_op(
+          graph, route_topk8_kernel(l.r_l1),
+          s.gated, l.mlp_norm, l.router, l.bias, s.hn, s.router, s.ids, s.wts,
+          n_s=1, scale=self.cfg["route_scale"],
+        )
+      else:
+        _, _, _, _, ids_l1, wts_l1 = enqueue_op(
+          graph, route_topk8_kernel(l.r_l1),
+          s.streams, l.mlp_norm, l.router, l.bias, s.hn, s.router, s.ids, s.wts, l.mlp_query,
+          n_s=row + 1, scale=self.cfg["route_scale"],
+        )
+      enqueue_op(graph, moe_up, s.hn.view(12, 12, face=1), l.w13, ids_l1, wts_l1, s.act.view(8 * self.inter_blk, 4, face=1))
+      enqueue_op(graph, moe_down, s.act.view(8, self.inter_slabs, 12, face=1), l.w2, ids_l1, s.parts.view(288, 4, face=1))
+      if self.tp == 2:
+        enqueue_op(
+          graph, moe_add_tp2,
+          s.parts.view(8, 16, 3, 3, face=1), c.mlp_ring, l.mlp_conv, s.streams.view(9, 16, 3, 3, face=1), pos,
+          row=row,
+        )
+      else:
+        enqueue_op(
+          graph, moe_add,
+          s.parts.view(8, 72, 2, face=1), c.mlp_ring, l.mlp_conv, s.streams.view(9, 72, 2, face=1), pos,
+          row=row,
+        )
+
+  def stages(self):
+    yield from ((0, i) for i in range(self.loop.stop))
+    yield from ((p, i) for p in range(1, self.passes) for i in self.loop)
+    yield from ((0, i) for i in range(self.loop.stop, self.n_layers))
+
+  def body(self, graph, pos: int | Param):
+    row = 0
+    for r in self.ranks:
+      enqueue_op(graph, embed, r.embed, r.s.tokens, r.embed_norm, r.s.streams, pos)
+    for p, i in self.stages():
+      if i == self.loop.start:
+        for r in self.ranks:
+          enqueue_op(graph, copy_rows, r.s.streams.view(9, NT, face=16), moves=((2, 5), (3, 6), (7, 0), (8, 1)) if p else ((0, 7), (1, 8)))
+          if p:
+            enqueue_op(graph, mix_messages, r.s.streams, r.message_queries, r.s.messages, row=5)
+        row = 1
+      row = self.attention(graph, i, row, pos, p)
+      self.mlp(graph, i, row, pos, p)
+
+  def head(self, graph, pos: int | Param):
+    for r in self.ranks:
+      s = r.s
+      enqueue_op(
+        graph, unembed,
+        s.streams, r.norm.view(1, N_CHUNKS, 4, face=1), r.output_query.view(1, N_CHUNKS, 4, face=1),
+        r.unembed, s.logits, s.best_v, s.best_i,
+        n_s=5, cap=self.cfg["final_logit_softcapping"],
+      )
+      enqueue_op(
+        graph, next_token,
+        s.best_v, s.best_i, s.tokens, s.out, pos,
+        vocab_offset=r.vocab_offset, tp=self.tp,
+      )
+
+  @classmethod
+  def trace_offline(cls, max_ctx: int = 1024, tp: int = 1, bfp8_dense: bool = False) -> tuple[OfflineGraph, OfflineGraph, Inkling2Mini]:
+    m = cls(max_ctx=max_ctx, offline=True, tp=tp, bfp8_dense=bfp8_dense)
+    pos = Param("pos", "i", bounds=(0, max_ctx - 1))
+    body_g = OfflineGraph(m.l1_floor)
+    m.body(body_g, pos)
+    head_g = OfflineGraph(body_g.l1_floor)
+    m.head(head_g, pos)
+    m.l1_floor = head_g.l1_floor
+    return body_g, head_g, m
+
+  def write_tokens_at(self, base: int, token_ids) -> None:
+    arr = np.repeat(np.asarray(token_ids, dtype=np.int32)[:, None], 16, axis=1)
+    raw = arr.tobytes()
+    off = base * 64
+    for r in self.ranks:
+      r.dev.copy_host(True, r.s.tokens.mem.addr + off, raw, len(raw))
+
+  def generate(
+    self,
+    prompt: list[int],
+    n: int,
+    *,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    seed: int | None = None,
+  ) -> Iterator[int]:
+    self.reset(prompt)
+    if not prompt or len(prompt) + n - 1 > self.max_ctx:
+      raise ValueError("invalid prompt or context length")
+    pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
+    body_g = CommandGraph(self.cluster)
+    self.body(body_g, pos_p)
+    body = body_g.compile()
+    head_g = CommandGraph(self.cluster)
+    self.head(head_g, pos_p)
+    head = head_g.compile()
+
+    params = SamplingParams(
+      max_tokens=max(1, n),
+      temperature=temperature,
+      top_k=top_k,
+      top_p=top_p,
+      min_p=min_p,
+      repetition_penalty=repetition_penalty,
+      seed=seed,
+    )
+    use_host_sample = not params.is_greedy
+    rng = make_rng(seed) if use_host_sample else None
+    history = list(prompt)
+    unpadded_v = int(self.cfg["unpadded_vocab_size"])
+
+    for i in range(len(prompt) + n - 1):
+      body.run({"pos": i}, wait=True)
+      if i < len(prompt) - 1:
+        continue
+      head.run({"pos": i}, wait=True)
+      if use_host_sample:
+        logits = np.concatenate([r.s.logits.numpy(raw=True).ravel() for r in self.ranks])[:unpadded_v]
+        tok = sample_token(logits, params, history, rng)
+        self.write_tokens_at(i + 1, (tok,))
+      else:
+        tok = int(self.s.out.numpy(raw=True).ravel()[0])
+      history.append(tok)
+      yield tok
+
+
+def check_golden(model: Inkling2Mini, layer: int, p: int, n_tokens: int):
+  g = np.load(WEIGHTS / f"golden/{layer}_{p}_decode.npz")
+  streams, ql, errs, hits = g["streams"], model.ql, dict[str, list[float]](), 0
+  n_tokens, t0 = min(n_tokens, streams.shape[1]), time.perf_counter()
+  model.reset([])
+  for i in range(n_tokens):
+    pos, was = i, np.pad(streams[:, i], ((0, 9 - len(streams)), (0, 0)))
+    msg_arr = np.pad(g["messages"][:, i], ((first := 4 * (layer - model.loop.start), 44 - first), (0, 0))) if p else None
+    for r in model.ranks:
+      r.s.streams = upload_buffer(was, shape=Row[f32, 9, N_CHUNKS, 4], device=r.dev)
+      if p:
+        r.s.messages = upload_buffer(msg_arr, shape=Row[f32, 48, N_CHUNKS, 4], device=r.dev)
+    graph = CommandGraph(model.cluster)
+    row = model.attention(graph, layer, len(streams) - 1, pos, p)
+    graph.compile().run(wait=True)
+    qkvs = [r.s.qkv.numpy(raw=True).ravel() for r in model.ranks]
+    res = model.ranks[0].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]
+    if model.tp == 2:
+      res1 = model.ranks[1].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]
+      assert np.allclose(res, res1, atol=1e-4, rtol=1e-4), f"TP=2 rank mismatch after attention at tok {i}"
+    graph = CommandGraph(model.cluster)
+    model.mlp(graph, layer, row, pos, p)
+    graph.compile().run(wait=True)
+    out = model.ranks[0].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]
+    if model.tp == 2:
+      out1 = model.ranks[1].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]
+      assert np.allclose(out, out1, atol=1e-4, rtol=1e-4), f"TP=2 rank mismatch after mlp at tok {i}"
+    sink = np.concatenate([q[ql.sink_row * 16 :][: ql.hq] for q in qkvs])
+    gate_raw = np.concatenate([q[ql.b_gate * 32 : ql.b_gate * 32 + ql.hq * 128] for q in qkvs])
+    attn_cat = np.concatenate([bf16_np(r.s.attn) for r in model.ranks])
+    moe_sum = sum(r.s.parts.numpy(raw=True).reshape(8, WIDTH).sum(0) for r in model.ranks)
+    s0 = model.ranks[0].s
+    got = dict(
+      sink=sink, gate=1 / (1 + np.exp(-gate_raw)), attn=attn_cat, a=res - was[row], hn=bf16_np(s0.hn),
+      logits=s0.router.numpy(raw=True).ravel(), weights=s0.wts.numpy(raw=True).ravel()[:8], moe=moe_sum, out=out,
+    )
+    ids = s0.ids.numpy(raw=True).ravel()[:8]
+    hits += np.isin(ids, g["ids"][i]).sum()
+    for k, v in got.items():
+      want = g[k][i].astype(np.float64)
+      if k != "weights" or np.array_equal(ids, g["ids"][i]):
+        errs.setdefault(k, []).append(np.linalg.norm(v - want) / np.linalg.norm(want))
+  print(f"\n=== Golden {layer}_{p} (tp={model.tp}): {n_tokens} tokens in {time.perf_counter() - t0:.2f}s, {hits}/{8 * n_tokens} experts the same ===")
+  for k, v in errs.items():
+    print(f"  {k:8s} mean={np.mean(v):.4e} max={np.max(v):.4e}", flush=True)
+    assert np.mean(v) < 1.5e-2, f"layer {layer}_{p}: {k} is off by {np.mean(v):.4e}"
+
+
+def load_tokenizer(tokenizer_path: str | Path | None = None):
+  """Load Inkling tokenizer: prefers HF `tokenizer.json`, falls back to tiktoken."""
+  tok_json = Path(tokenizer_path) if tokenizer_path else (WEIGHTS / "nvfp4/tokenizer.json")
+  if tok_json.exists():
+    from tokenizers import Tokenizer
+    return ("hf", Tokenizer.from_file(str(tok_json)))
+  import tiktoken
+  lines = (WEIGHTS / "nvfp4/tiktoken/tokenizer.model").read_text().split()
+  special = json.loads((WEIGHTS / "nvfp4/tokenizer_config.json").read_text())["added_tokens_decoder"]
+  pat = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
+  enc = tiktoken.Encoding(
+    name="inkling2",
+    pat_str=pat,
+    mergeable_ranks={base64.b64decode(t): int(r) for t, r in zip(lines[::2], lines[1::2])},
+    special_tokens={v["content"]: int(k) for k, v in special.items()},
+  )
+  return ("tiktoken", enc)

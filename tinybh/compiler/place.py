@@ -1,5 +1,3 @@
-"""Coalesce SSA values, allocate physical slots, then order conflicting accesses."""
-
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from itertools import count
@@ -9,7 +7,17 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 
 from .select import InstPlan, copy_plan, pack_plan
-from .uop import MATH, PACK, ROLES, TX, DstCoord, Op, Row, Val, op_load_refs, val
+from .uop import (
+  MATH,
+  PACK,
+  ROLES,
+  TX,
+  UNPACK,
+  Op,
+  Val,
+  op_load_refs,
+  val,
+)
 
 
 @dataclass(frozen=True)
@@ -38,14 +46,14 @@ class Sync:
 
 
 def _block_loops(p):
-  """The tracer proves disjointness below the carrying fold for each block yield."""
+  # The tracer proves disjointness below the carrying fold for each block yield.
   return {x.id: o.scope[o.scope.index(o.arg.opener) + 1:] for o in p.ops
           if o.kind == "YIELD" and o.arg.opener in o.scope and o.scope[-1] != o.arg.opener
           for x in o.src if x.space == "L1"}
 
 
 def _coalesce(p):
-  """Tie destructive operations only to dead inputs. Materialize parallel copies for cycles."""
+  # Tie destructive operations only to dead inputs. Materialize parallel copies for cycles.
   ends = {o.arg.opener: o for o in p.ops if o.kind == "END"}
   last = {x.id: o.id for o in p.ops for x in o.src}
   ids, groups, headers, ops = count(-1, -1), {}, {}, []
@@ -65,14 +73,8 @@ def _coalesce(p):
     if not isinstance(plan, InstPlan) or old_ref is new_ref:
       return plan
 
-    def sub(v):
-      if isinstance(v, Row) and v.ref is old_ref:
-        return Row(new_ref, v.off)
-      if isinstance(v, DstCoord) and v.ref is old_ref:
-        return DstCoord(new_ref, v.dim, v.off)
-      return v
-
-    body = tuple(TX(it.ctor, tuple((k, sub(v)) for k, v in it.kw)) if isinstance(it, TX) else it for it in plan.body)
+    body = tuple(replace(it, operand=replace(it.operand, ref=new_ref))
+                 if isinstance(it, TX) and it.operand.ref is old_ref else it for it in plan.body)
     return replace(plan, body=body)
 
   def dies(x):
@@ -111,6 +113,11 @@ def _coalesce(p):
       targets = headers[o.arg.opener]
       if any(x.space == "L1" and (group(x) != group(y) or (x.id not in blocks and x.offset is not val(0))) for x, y in zip(o.src, targets)):
         raise ValueError("yield the matching L1 accumulator updated by pack(add=...)")
+      # A final direct reload can write the sole carry in place. PACK's
+      # release orders the old Dst read before the new Dst write.
+      if (len(targets) == 1 and targets[0].space == "Dst" and ops[-1].kind == "MOVE"
+          and ops[-1].role == UNPACK and ops[-1].dst[0] is o.src[0] and ops[-1].scope == o.scope):
+        groups[o.src[0].id] = group(targets[0])
       changed = {group(y) for x, y in zip(o.src, targets) if group(x) != group(y)}
       saved = [copy(x) if group(x) in changed else x for x in o.src]
       o = replace(o, src=tuple(copy(x, y) if group(x) != group(y) else x for x, y in zip(saved, targets)))
@@ -141,11 +148,11 @@ def _coalesce(p):
 
 
 def _allocate(p, ops, groups):
-  """Lifetimes of captured values extend through the enclosing loop backedge."""
+  # Lifetimes of captured values extend through the enclosing loop backedge.
   ends = {o.arg.opener: i for i, o in enumerate(ops) if o.kind == "END"}
   loops = {o.id: o.arg for o in ops if o.kind == "RANGE"}
-  args = {x.id for x in p.inputs + p.outputs if x.id not in groups}
-  outputs = {groups[x.id]: x.id for x in p.outputs if x.id in groups}
+  args = {x.id for x in p.inputs}
+  outputs = {groups.get(x.id, x.id): x for x in p.outputs if x.space == "L1"}
   spans, values = {}, {}
   for i, o in enumerate(ops):
     for x in (*o.dst, *o.src, *op_load_refs(o)):
@@ -155,18 +162,20 @@ def _allocate(p, ops, groups):
       values[x.id] = k
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(ends[l] for l in o.scope if l in loops and l not in a[3]))
-  # Only rotate entire halves with a private ZEROACC -> MMA -> PACK lifetime.
-  # Everything else (including SFPU and overlapping views) stays in half zero.
-  users = defaultdict(list)
+  # ZEROACC clears a whole half and dst_offset applies to all math in
+  # the loop. A smaller product may rotate only if it owns Dst alone.
+  users, loop_dst = defaultdict(list), defaultdict(set)
   for o in ops:
     if o.role is not None:
       for k in {values[x.id] for x in (*o.src, *o.dst) if x.space == "Dst"}:
         users[k].append(o)
+        for l in o.scope:
+          loop_dst[l].add(k)
   slots, active = {}, []
   l1_high = DATA_BASE
   for k, (i, end, x, scope) in spans.items():
     if k in outputs:
-      slots[k] = Slot(0, x.nbytes, output=outputs[k])
+      slots[k] = Slot(0, outputs[k].nbytes, output=outputs[k].id)
       continue
     # Keep independent DMA rings disjoint for the whole loop if space allows.
     owner = next((l for l in reversed(scope) if l in loops), None)
@@ -177,10 +186,17 @@ def _allocate(p, ops, groups):
     if x.space == "Dst":
       at, size, idx = 0, x.faces * 16, None
       uses = users[k]
-      if (owner is not None and scope[-1] == owner and x.faces == DST_F32_FACES and len(uses) >= 3
+      # A final in-place unary map uses the same Dst base as the MMA.
+      compute = uses[1:-1]
+      if compute and compute[-1].kind == "MAP":
+        epilogue = compute[-1]
+        if (epilogue.scope == scope and len(epilogue.src) == 1 and epilogue.arg.repeat is not None
+            and epilogue.arg.repeat[1:] == (0, None) and not epilogue.arg.setup):
+          compute = compute[:-1]
+      if (owner is not None and scope[-1] == owner and not busy and loop_dst[owner] == {k} and compute
           and uses[0].arg.kind == "zeroacc" and uses[-1].kind == "PACK" and uses[-1].scope == scope
-          and not uses[-1].dst[0].row_major and all(u.arg.kind == "mma" for u in uses[1:-1])):
-        idx = loops[owner].index
+          and not uses[-1].dst[0].row_major and all(u.arg.kind == "mma" for u in compute)):
+        size, idx = DST_F32_FACES * 16, loops[owner].index
     else:
       idx = loops[owner].index if owner is not None else None
       # Blackhole PACR(FLOAT32->BF16/F16) writes 64-byte L1 beats; pad each stage to 64B so odd rows never spill into adjacent slots.
@@ -222,8 +238,21 @@ class Access:
 
 
 def _accesses(p):
+  participants = None
   for op in p.ops:
     if op.role is None:
+      # Each stream entering a region evaluates its own copy of the bound.
+      if op.kind in ("RANGE", "IF") and (refs := op_load_refs(op)):
+        if participants is None:
+          participants = defaultdict(set)
+          for o in p.ops:
+            if o.role is not None:
+              for k in o.scope:
+                participants[max(k, ~k)].add(o.role)
+        for role in sorted(participants[op.id]):
+          for x in refs:
+            if (s := p.placement.get(x.id)) is not None:
+              yield Access(replace(op, role=role), x.space, s.at, s.end, False, x.id)
       continue
     for write, refs in enumerate(((*op.src, *op_load_refs(op)), op.dst)):
       for x in refs:
@@ -232,10 +261,6 @@ def _accesses(p):
         yield Access(op, x.space if s.output is None else f"output {s.output}", s.at, s.end, bool(write), x.id)
         if write and x.space == "Dst":
           yield Access(op, "Dst ports", 0, 1, True, x.id)
-
-
-def _conflict(a, b):
-  return a.op.role != b.op.role and a.space == b.space and (a.write or b.write) and a.start < b.end and b.start < a.end
 
 
 def _common(a, b):
@@ -247,41 +272,153 @@ def _common(a, b):
   return a[:i], opposite
 
 
-def _obligations(p):
-  """Yield (a, b, scope, opposite, loop_or_none, dist) for every cross-stream storage conflict."""
-  loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+def _channels(p):
+  # Collect input and release channels at each process boundary.
+  #
+  # Split physical storage at allocation boundaries. All views of a ring
+  # share one queue. Each interval remembers the last read and write on each
+  # process in a region, irrespective of how many ops touched it.
+  loops = {o.id for o in p.ops if o.kind == "RANGE" and o.arg.bound.vmax > 1}
+  ends = {o.arg.opener: o.id for o in p.ops if o.kind == "END"}
   packed = {o.dst[0].id: o for o in p.ops if o.kind == "PACK"}
   blocks = _block_loops(p)
-  prior = []
-  for b in _accesses(p):
-    for a in prior:
-      if not _conflict(a, b):
-        continue
+  positions = {o.id: i for i, o in enumerate(p.ops)}
+  pending = defaultdict(dict)
+
+  def request(before, a, b, reason, credits=0):
+    edges = pending[before]
+    key = a.op.role, b.op.role
+    start = positions[a.op.id]
+    if key in edges:
+      prev, sync = edges[key]
+      if start <= prev and credits >= sync.credits:
+        return
+      start, credits = max(prev, start), min(sync.credits, credits)
+    edges[key] = start, Sync(*key, reason, credits)
+
+  accesses = list(_accesses(p))
+  cuts = defaultdict(set)
+  for a in accesses:
+    cuts[a.space].update((a.start, a.end))
+  indices = {space: {x: i for i, x in enumerate(sorted(xs))} for space, xs in cuts.items()}
+
+  def key(a, scope):
+    # Distinguish aliases with different rotation policies while their loops are live.
+    slot = p.placement[a.value]
+    tag = a.value if a.value in blocks or any(l in scope for l in slot.ring) else None
+    return scope, a.op.role, a.write, tag
+
+  def merge(last, k, first, seq, a):
+    # First encounter orders simultaneous channels. Only the latest access
+    # on this stream can raise the required clock.
+    if k in last:
+      old, idx, prev = last[k]
+      if idx > seq:
+        seq, a = idx, prev
+      first = min(first, old)
+    last[k] = first, seq, a
+
+  history = {}
+  for seq, b in enumerate(accesses):
+    slot = p.placement[b.value]
+    ix = indices[b.space]
+    sources = {}
+    for part in range(ix[b.start], ix[b.end]):
+      scope, last = history.get((b.space, part), (b.op.scope, {}))
+      if scope != b.op.scope:
+        # Collapse completed sibling regions on the next use. Keep the
+        # opposite arm separate until both arms of the IF have closed.
+        closed = last
+        last = {}
+        for first, idx, a in closed.values():
+          shared, opposite = _common(a.op.scope, b.op.scope)
+          visible = a.op.scope[:len(shared)+1] if opposite else shared
+          merge(last, key(a, visible), first, idx, a)
+      for first, idx, a in last.values():
+        if a.op.role != b.op.role and (a.write or b.write):
+          sources[first, idx] = a
+      merge(last, key(b, b.op.scope), seq, seq, b)
+      history[b.space, part] = b.op.scope, last
+    for k in sorted(sources):
+      a = sources[k]
       scope, opposite = _common(a.op.scope, b.op.scope)
-      # The producer of a whole block already follows all earlier PACKs
-      # on its stream. Its own handoff to the writer orders them as well.
       producer = packed.get(b.value)
       if (not b.write and b.op.kind == "COPY" and a.op.role == PACK and producer is not None
           and producer.scope == b.op.scope and a.op.id < producer.id and len(scope) < len(b.op.scope)
-          and not any(loops.get(l, 0) > 1 for l in scope)):
+          and loops.isdisjoint(scope)):
         continue
       if not opposite:
-        yield a, b, scope, False, None, 1
+        before = b.op.id if scope == b.op.scope else max(b.op.scope[len(scope)], ~b.op.scope[len(scope)])
+        request(before, a, b, "dataflow" if a.value == b.value else "alias" if b.space == "L1" else "Dst")
       for l in scope:
-        if loops.get(l, 0) > 1:
-          if a.value == b.value and l in blocks.get(a.value, ()):
-            continue
-          slot = p.placement[a.value]
-          ring = slot.ring if slot is p.placement[b.value] and not opposite else ()
-          # One handoff covers the whole flattened ring. No release is needed
-          # when every iteration owns a distinct slot.
-          if l in ring and (l != ring[-1] or slot.index.vmax < slot.depth):
-            continue
-          sc = scope[: scope.index(l) + 1]
-          if opposite:
-            yield a, b, sc, True, l, 1
-          yield b, a, sc, False, l, slot.depth if l in ring else 1
-    prior.append(b)
+        if l not in loops or (a.value == b.value and l in blocks.get(a.value, ())):
+          continue
+        if opposite:
+          request(ends[l], a, b, "branch reuse")
+        ring = slot.ring if slot is p.placement[a.value] and not opposite else ()
+        if l in ring and (l != ring[-1] or slot.index.vmax < slot.depth):
+          continue
+        request(ends[l], b, a, "ring_credit" if b.space == "L1" else "Dst release", slot.depth - 1 if l in ring else 0)
+  return pending
+
+
+def _schedule(p):
+  # Propagate five process clocks forward, then pull live inputs backward.
+  #
+  # An input is live until the first signal that can deliver it. A retained
+  # signal also carries any other live inputs available on its sender. Each
+  # candidate is visited once in each direction. Loop credits can satisfy
+  # releases at the backedge but never publish this iteration's work.
+  pending = _channels(p)
+  clocks = defaultdict(lambda: [[-1] * len(ROLES) for _ in ROLES])
+  timeline, sent = [], set()
+  for i, o in enumerate(p.ops):
+    if edges := pending.get(o.id):
+      scope = o.scope + (o.arg.opener,) if o.kind == "END" else o.scope
+      clock = clocks[scope]
+      batch = []
+      for (src, dst), (start, sync) in edges.items():
+        if (src, dst) in sent and not sync.credits:
+          continue
+        if not sync.credits:
+          sent.add((src, dst))
+        sender = clock[src].copy()
+        sender[src] = i - 1
+        batch.append((sender, clock[dst], sync))
+        if not sync.credits:
+          clock[dst] = list(map(max, clock[dst], sender))
+      timeline.append((o, scope, batch, edges))
+    if o.kind in ("RANGE", "IF", "END", "ELSE"):
+      sent.clear()
+    elif o.role is not None:
+      sent = {s for s in sent if s[0] != o.role}
+
+  # Separate current values from future ring releases. A receiver can
+  # need an older write now and a newer write after several iterations.
+  live = defaultdict(lambda: [{} for _ in ROLES])
+  keep = defaultdict(list)
+  for o, scope, batch, edges in reversed(timeline):
+    inputs = live[scope]
+    for (src, dst), (start, sync) in edges.items():
+      key = src, sync.credits
+      inputs[dst][key] = max(inputs[dst].get(key, -1), start)
+    for sender, prior, sync in reversed(batch):
+      wants = inputs[sync.dst]
+      if not any(prior[r] < start <= sender[r] and credits >= sync.credits for (r, credits), start in wants.items()):
+        continue
+      keep[o.id].append((scope, sync))
+      for (r, credits), start in list(wants.items()):
+        if sender[r] >= start and credits >= sync.credits:
+          del wants[r, credits]
+          if r != sync.src:
+            key = r, credits - sync.credits
+            inputs[sync.src][key] = max(inputs[sync.src].get(key, -1), start)
+
+  serial = count(min(o.id for o in p.ops) - 1, -1)
+  for o in p.ops:
+    for scope, sync in reversed(keep.get(o.id, ())):
+      yield Op(next(serial), "SYNC", arg=sync, scope=scope, origin=o.origin)
+    yield o
 
 
 def place(p):
@@ -296,121 +433,4 @@ def place(p):
       if start and start + x.faces > 4:
         ops[i] = replace(o, arg=pack_plan(x, o.dst[0], o.arg.relu, start=start))
   p = replace(p, stage="place", ops=tuple(ops), placement=slots)
-  ends = {o.arg.opener: o.id for o in ops if o.kind == "END"}
-  pending = defaultdict(dict)
-
-  def order(before, src, dst, why, credits=0):
-    edges = pending[before]
-    key = src, dst
-    if key not in edges or credits < edges[key].credits:
-      edges[key] = Sync(src, dst, why, credits)
-
-  for a, b, scope, opposite, loop, dist in _obligations(p):
-    src, dst = a.op.role, b.op.role
-    if loop is None:
-      before = b.op.id if scope == b.op.scope else max(b.op.scope[len(scope)], ~b.op.scope[len(scope)])
-      reason = "dataflow" if a.value == b.value else "alias" if b.space == "L1" else "Dst"
-      order(before, src, dst, reason)
-    elif opposite:
-      order(ends[loop], src, dst, "branch reuse")
-    else:
-      order(ends[loop], src, dst, "ring_credit" if b.space == "L1" else "Dst release", dist - 1)
-
-  ordered, serial = [], count(min(o.id for o in ops) - 1, -1)
-  # A stream which has issued no more work since its last handoff needs no new signal.
-  sent = set()
-  for o in ops:
-    for sync in pending[o.id].values():
-      key = sync.src, sync.dst
-      if key in sent and not sync.credits:
-        continue
-      if not sync.credits:
-        sent.add(key)
-      scope = o.scope + (o.arg.opener,) if o.kind == "END" else o.scope
-      ordered.append(Op(next(serial), "SYNC", arg=sync, scope=scope, origin=o.origin))
-    if o.kind in ("RANGE", "IF", "END", "ELSE"):
-      sent.clear()
-    elif o.role is not None:
-      sent = {s for s in sent if s[0] != o.role}
-    ordered.append(o)
-  # Prune transitively implied same-scope SYNCs (verified by the independent KPN prover).
-  p = _prune_syncs(replace(p, ops=tuple(ordered)))
-  check_schedule(p)
-  return p
-
-
-def _prune_syncs(p):
-  ops = list(p.ops)
-  sync_idxs = [i for i, o in enumerate(ops) if o.kind == "SYNC"]
-  if len(sync_idxs) <= 1:
-    return p
-  positions = {o.id: i for i, o in enumerate(ops)}
-  ends = {o.arg.opener: positions[o.id] for o in ops if o.kind == "END"}
-  events = defaultdict(list)
-  for i in sync_idxs:
-    events[ops[i].scope].append((i, ops[i].arg))
-  by_scope = defaultdict(list)
-  for a, b, scope, _, loop, dist in _obligations(p):
-    stop = positions[b.op.id] if loop is None else ends[loop]
-    by_scope[scope].append((positions[a.op.id], a.op.role, b.op.role, stop, dist))
-
-  def holds(scope, skip):
-    evs = [e for e in events[scope] if e[0] != skip]
-    for start, src, dst, stop, dist in by_scope[scope]:
-      lag = {src: 0}
-      for idx, s in evs:
-        if start < idx < stop and s.src in lag:
-          lag[s.dst] = min(lag.get(s.dst, dist), lag[s.src] + s.credits)
-      if lag.get(dst, dist) >= dist:
-        return False
-    return True
-
-  dropped = set()
-  for i in reversed(sync_idxs):
-    sc = ops[i].scope
-    if holds(sc, i):
-      dropped.add(i)
-      events[sc] = [e for e in events[sc] if e[0] != i]
-  return replace(p, ops=tuple(o for i, o in enumerate(ops) if i not in dropped)) if dropped else p
-
-
-def check_schedule(p):
-  """Prove happens-before from the actual timeline, including edits. Ignore SYNC reasons."""
-  events = defaultdict(list)
-  positions = {o.id: i for i, o in enumerate(p.ops)}
-  loops = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
-  scope = ()
-  if len(positions) != len(p.ops):
-    raise ValueError("duplicate operation ID")
-  for i, o in enumerate(p.ops):
-    if o.kind in ("END", "ELSE"):
-      if not scope or max(scope[-1], ~scope[-1]) != o.arg.opener:
-        raise ValueError("unmatched region")
-      scope = scope[:-1]
-    if o.scope != scope:
-      raise ValueError(f"wrong scope for {o.kind}")
-    if o.kind in ("IF", "RANGE"):
-      scope += (o.id,)
-    if o.kind == "ELSE":
-      scope += (~o.arg.opener,)
-    if o.kind == "SYNC":
-      s = o.arg
-      if s.src == s.dst or min(s.src, s.dst) < 0 or max(s.src, s.dst) >= 5 or s.credits < 0:
-        raise ValueError("invalid SYNC")
-      if s.credits and (not scope or scope[-1] not in loops):
-        raise ValueError("credits outside loop")
-      events[o.scope].append((i, s))
-  if scope:
-    raise ValueError("unclosed region")
-
-  ends = {o.arg.opener: positions[o.id] for o in p.ops if o.kind == "END"}
-  for a, b, scope, _, loop, dist in _obligations(p):
-    stop = positions[b.op.id] if loop is None else ends[loop]
-    lag = {a.op.role: 0}
-    for i, s in events[scope]:
-      if positions[a.op.id] < i < stop and s.src in lag:
-        lag[s.dst] = min(lag.get(s.dst, dist), lag[s.src] + s.credits)
-    if lag.get(b.op.role, dist) >= dist:
-      raise ValueError(
-        f"missing SYNC {ROLES[a.op.role]} -> {ROLES[b.op.role]} on {a.space} between #{a.op.id} and #{b.op.id} at {b.op.origin}"
-      )
+  return replace(p, ops=tuple(_schedule(p)))

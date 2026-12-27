@@ -1,4 +1,3 @@
-"""Shared host / compiler / firmware ABI contract (checked against fw/include/abi by make -C fw test)."""
 from __future__ import annotations
 import functools, hashlib, struct
 from dataclasses import dataclass, field
@@ -84,7 +83,6 @@ class L1Overflow(ValueError): pass
 
 @dataclass(frozen=True)
 class Program:
-  """Compiled position-independent Blackhole kernel binary (64-byte header + 5 RV32/Tensix segments, <= 32 KiB)."""
   image: bytes
   name: str = ""
   scratch: tuple[int, ...] = ()
@@ -102,7 +100,6 @@ class Program:
   @classmethod
   def pack(cls, codes:tuple[bytes, bytes, bytes, bytes, bytes], *, ctrl:int=0, active:int=0, flags:int=0,
            exchange:tuple[int, int]=(0, 0), name:str="", scratch:tuple[int, ...]=()) -> Program:
-    """Pack 5 PIC role binaries (BRISC, NCRISC, TRISC0..2) into a 64B-headed Program, deduplicating identical stubs."""
     if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
     out = bytearray(PROG_HDR_BYTES)
     entries, seen = [], {}

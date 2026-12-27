@@ -1,5 +1,3 @@
-"""Local Tensix scoreboard. Control boundaries conservatively close pending work."""
-
 from tinybh.autogen import cfg
 from tinybh.autogen import tensix as tt
 
@@ -24,7 +22,6 @@ def validate(word):
 
 
 def check_words(words):
-  """Audit static instructions independently of the emitter's insertion decisions."""
   prev, busy = None, 0
   for w in words:
     validate(w)
@@ -32,6 +29,8 @@ def check_words(words):
       if prev is not None and tt.needs_sfp_nop(prev, w):
         raise ValueError(f"missing SFPNOP before {w}")
       prev = w
+      busy |= _SFPU
+      continue
     op = w.op
     if op is _OP_STALL and (int(w.stall) & _SYNC):
       busy &= ~int(w.wait)
@@ -66,30 +65,36 @@ class Scoreboard:
 
   def tx(self, *words):
     for w in words:
-      if w.is_sfpu:
+      unit = int(w.unit)
+      if unit == _SFPU:
         if self.prev is not None and tt.needs_sfp_nop(self.prev, w):
           self.write(tt.SFPNOP())
         self.prev = w
-      u = int(w.unit)
-      if ((u & _MATH) and (self.busy & _SFPU)) or ((u & _SFPU) and (self.busy & _MATH)):
+        if self.busy & _MATH:
+          self.stall(_STALL_THREAD, self.busy)
+          self.busy = 0
+        self.write(w)
+        self.busy |= _SFPU
+        continue
+      op = w.op
+      if unit & _MATH and self.busy & _SFPU:
         self.stall(_STALL_THREAD, self.busy)
         self.busy = 0
-      elif w.op is O.SETRWC and (self.busy & _SFPU):
+      elif op is O.SETRWC and self.busy & _SFPU:
         self.stall(_STALL_THREAD, _SFPU)
         self.busy &= ~_SFPU
         self.prev = None
-      if w.op is _OP_SEMPOST:
+      if op is _OP_SEMPOST:
         self.stall(_STALL_SYNC, self.busy)
       self.write(w)
       # A CFG-only wait leaves other consumers free to run.
-      if w.op is _OP_STALL and w.stall == _STALL_THREAD:
+      if op is _OP_STALL and w.stall == _STALL_THREAD:
         self.busy &= ~int(w.wait)
         if int(w.wait) & _SFPU:
           self.prev = None
-      self.busy |= u & _ENGINES
+      self.busy |= unit & _ENGINES
 
   def configure(self, *settings):
-    """Combine fields per thread word or shared byte, respecting shared ownership."""
     changes, wait = {}, 0
     for f, v in settings:
       if f.space is cfg.C and f.owner not in (-1, self.role - 2):

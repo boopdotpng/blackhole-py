@@ -1,4 +1,3 @@
-"""Blackhole inspection, profiling, and disassembly tooling."""
 from importlib import import_module
 
 __all__ = ["disasm", "pmc", "viz"]

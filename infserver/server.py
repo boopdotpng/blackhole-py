@@ -86,7 +86,7 @@ def _parse_sampling(body: dict[str, Any]) -> SamplingParams:
         raise ValueError(f"`logit_bias` key {k!r} is not a valid integer token ID") from exc
       logit_bias[tid] = _parse_float(f"logit_bias[{k}]", v)
 
-  temperature = 0.0 if body.get("temperature") is None else _parse_float("temperature", body["temperature"])
+  temperature = 1.0 if body.get("temperature") is None else _parse_float("temperature", body["temperature"])
   top_p = 1.0 if body.get("top_p") is None else _parse_float("top_p", body["top_p"])
   top_k = 0 if body.get("top_k") is None else _parse_int("top_k", body["top_k"])
   min_p = 0.0 if body.get("min_p") is None else _parse_float("min_p", body["min_p"])
@@ -301,23 +301,48 @@ class OpenAIServer:
     if not isinstance(messages, list) or not messages:
       raise ValueError("`messages` must be a non-empty list")
 
-    ct_kw = body.get("chat_template_kwargs") or {}
-    enable_thinking = body.get("enable_thinking", ct_kw.get("enable_thinking", True))
-    reasoning_effort = body.get("reasoning_effort", ct_kw.get("reasoning_effort"))
+    raw_ct_kw = body.get("chat_template_kwargs")
+    if raw_ct_kw is None:
+      ct_kw: dict[str, Any] = {}
+    elif isinstance(raw_ct_kw, dict):
+      ct_kw = raw_ct_kw
+    else:
+      raise ValueError("`chat_template_kwargs` must be a JSON object")
+
+    raw_so = body.get("stream_options")
+    if raw_so is None:
+      stream_options: dict[str, Any] = {}
+    elif isinstance(raw_so, dict):
+      stream_options = raw_so
+    else:
+      raise ValueError("`stream_options` must be a JSON object")
+
+    raw_et = body.get("enable_thinking")
+    if raw_et is None:
+      raw_et = ct_kw.get("enable_thinking")
+    enable_thinking = True if raw_et is None else bool(raw_et)
+
+    raw_re = body.get("reasoning_effort")
+    reasoning_effort = ct_kw.get("reasoning_effort") if raw_re is None else raw_re
+
     tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+      raise ValueError("`tools` must be a list")
+
     stream = bool(body.get("stream", False))
-    include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
+    include_usage = bool(stream_options.get("include_usage", False))
     params = _parse_sampling(body)
 
     prompt_str = self.engine.backend.format_chat(
       messages,
       tools=tools,
-      enable_thinking=bool(enable_thinking),
+      enable_thinking=enable_thinking,
       reasoning_effort=reasoning_effort,
       add_generation_prompt=True,
     )
     prompt_ids = self.engine.backend.encode(prompt_str)
-    parser = self.engine.backend.make_stream_parser(enable_thinking=bool(enable_thinking))
+    self.engine.validate_request(prompt_ids, params)
+    parser = self.engine.backend.make_stream_parser(enable_thinking=enable_thinking)
 
     req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
@@ -333,22 +358,28 @@ class OpenAIServer:
       await writer.drain()
 
       last_prompt, last_cached, last_comp = len(prompt_ids), 0, 0
-      async for d in self.engine.generate(req_id, prompt_ids, params, parser=parser):
-        last_prompt, last_cached, last_comp = d.prompt_tokens, d.cached_tokens, d.completion_tokens
-        delta: dict[str, Any] = {}
-        if d.reasoning: delta["reasoning_content"] = d.reasoning
-        if d.text: delta["content"] = d.text
-        if d.tool_calls:
-          delta["tool_calls"] = [{"index": i, **tc} for i, tc in enumerate(d.tool_calls)]
-        if delta or d.finish_reason is not None:
-          chunk: dict[str, Any] = {
-            "id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_id,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": d.finish_reason}],
-          }
-          if d.finish_reason is not None and include_usage:
-            chunk["usage"] = _usage_obj(last_prompt, last_comp, last_cached)
-          writer.write(_sse_chunk(chunk))
-          await writer.drain()
+      try:
+        async for d in self.engine.generate(req_id, prompt_ids, params, parser=parser):
+          last_prompt, last_cached, last_comp = d.prompt_tokens, d.cached_tokens, d.completion_tokens
+          delta: dict[str, Any] = {}
+          if d.reasoning: delta["reasoning_content"] = d.reasoning
+          if d.text: delta["content"] = d.text
+          if d.tool_calls:
+            delta["tool_calls"] = [{"index": i, **tc} for i, tc in enumerate(d.tool_calls)]
+          if delta or d.finish_reason is not None:
+            chunk: dict[str, Any] = {
+              "id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_id,
+              "choices": [{"index": 0, "delta": delta, "finish_reason": d.finish_reason}],
+            }
+            if d.finish_reason is not None and include_usage:
+              chunk["usage"] = _usage_obj(last_prompt, last_comp, last_cached)
+            writer.write(_sse_chunk(chunk))
+            await writer.drain()
+      except (ConnectionResetError, BrokenPipeError):
+        return
+      except Exception as e:
+        writer.write(_sse_chunk({"error": {"message": str(e), "type": "server_error"}}))
+        await writer.drain()
       await self._end_sse(writer)
       return
 
@@ -385,7 +416,7 @@ class OpenAIServer:
     if not isinstance(body, dict):
       raise ValueError("Request body must be a JSON object")
     raw_prompt = body.get("prompt", "")
-    if isinstance(raw_prompt, list) and raw_prompt and isinstance(raw_prompt[0], int):
+    if isinstance(raw_prompt, list) and raw_prompt and all(type(t) is int for t in raw_prompt):
       prompt_ids = [int(t) for t in raw_prompt]
     elif isinstance(raw_prompt, str):
       prompt_ids = self.engine.backend.encode(raw_prompt)
@@ -396,19 +427,26 @@ class OpenAIServer:
 
     stream = bool(body.get("stream", False))
     params = _parse_sampling(body)
+    self.engine.validate_request(prompt_ids, params)
     req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     model_id = self.engine.backend.model_id
 
     if stream:
       await self._start_sse(writer)
-      async for d in self.engine.generate(req_id, prompt_ids, params):
-        if d.text or d.finish_reason is not None:
-          writer.write(_sse_chunk({
-            "id": req_id, "object": "text_completion", "created": created, "model": model_id,
-            "choices": [{"index": 0, "text": d.text, "finish_reason": d.finish_reason}],
-          }))
-          await writer.drain()
+      try:
+        async for d in self.engine.generate(req_id, prompt_ids, params):
+          if d.text or d.finish_reason is not None:
+            writer.write(_sse_chunk({
+              "id": req_id, "object": "text_completion", "created": created, "model": model_id,
+              "choices": [{"index": 0, "text": d.text, "finish_reason": d.finish_reason}],
+            }))
+            await writer.drain()
+      except (ConnectionResetError, BrokenPipeError):
+        return
+      except Exception as e:
+        writer.write(_sse_chunk({"error": {"message": str(e), "type": "server_error"}}))
+        await writer.drain()
       await self._end_sse(writer)
       return
 

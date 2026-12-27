@@ -1,4 +1,3 @@
-"""Minimal utilities and environment ContextVars for tinybh."""
 from __future__ import annotations
 import contextlib, ctypes, functools, operator, os
 from typing import Any, ClassVar, Generic, Iterable, TypeVar, overload
@@ -39,5 +38,6 @@ class ContextVar(Generic[T]):
   def __gt__(self, x): return self.value > x
   def __lt__(self, x): return self.value < x
 
+CACHE_DIR = os.path.join(os.getenv("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "tinybh")
 TT_GRID = ContextVar("TT_GRID", "")
 VIZ = ContextVar("VIZ", 0)  # 0=off, 1=trace (IR/layout/disasm/timings), 2=trace + FW_PMC hardware counters

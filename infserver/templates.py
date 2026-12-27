@@ -41,7 +41,7 @@ _QWEN_EFFORT = {
 }
 
 
-def format_qwen38_chat(
+def format_qwen_chat(
   messages: list[dict[str, Any]],
   *,
   tools: list[dict[str, Any]] | None = None,
@@ -229,6 +229,7 @@ def format_inkling_chat(
   reasoning_effort: str | float | None = None,
   add_generation_prompt: bool = True,
 ) -> str:
+  del add_generation_prompt  # Inkling's chat_template.jinja emits no trailing assistant header; model generates <|message_model|>.
   out: list[str] = []
 
   def emit_effort() -> str:
@@ -365,17 +366,14 @@ class InklingStreamParser(StreamParser):
         if safe == 0: break
         chunk, self._buf = self._buf[:safe], self._buf[safe:]
         if self._mode == "thinking": r_out.append(chunk)
-        elif self._mode == "text": c_out.append(chunk)
+        elif self._mode in ("text", "start"): c_out.append(chunk)
         elif self._mode == "tool_json": self._tool_buf += chunk
-        elif self._mode == "start" and "<|" not in chunk:
-          # Plain text fallback (e.g., non-chat completion)
-          c_out.append(chunk)
         break
 
       if best_pos > 0:
         chunk = self._buf[:best_pos]
         if self._mode == "thinking": r_out.append(chunk)
-        elif self._mode == "text": c_out.append(chunk)
+        elif self._mode in ("text", "start"): c_out.append(chunk)
         elif self._mode == "tool_json": self._tool_buf += chunk
 
       self._buf = self._buf[best_pos + len(best_tag):]
@@ -404,7 +402,7 @@ class InklingStreamParser(StreamParser):
     c_out, r_out = "", ""
     if self._buf:
       if self._mode == "thinking": r_out = self._buf
-      elif self._mode == "text": c_out = self._buf
+      elif self._mode in ("text", "start"): c_out = self._buf
       elif self._mode == "tool_json": self._tool_buf += self._buf
       self._buf = ""
     if self._mode == "tool_json": self._flush_tool()

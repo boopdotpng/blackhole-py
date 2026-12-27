@@ -1,4 +1,3 @@
-"""Heterogeneous multi-card Cluster, Ethernet links, and autonomous PCIe SharedRings."""
 from __future__ import annotations
 import atexit, collections, contextlib, mmap
 from dataclasses import dataclass
@@ -10,7 +9,6 @@ from tinybh.runtime.sys import FileIOInterface, MMIOInterface, visible_cards
 
 @dataclass(frozen=True)
 class EthLink:
-  """One directed Ethernet link between two Blackhole cards."""
   src: Card
   dst: Card
   src_ch: int
@@ -21,7 +19,6 @@ class EthLink:
   def dst_coord(self) -> int: return 64 + ETH_X[self.dst_ch]
 
 class SharedRing:
-  """One pinned host ring buffer mapped via IOMMU into multiple cards for autonomous card->card PCIe transfers."""
   def __init__(self, cards:tuple[Card, ...], slots:int=4, slot_bytes:int=1 << 20):
     self.cards, self.slots, self.slot_bytes, self.ctl_bytes = cards, slots, slot_bytes, 4096
     self.nbytes = round_up(self.ctl_bytes + slots * slot_bytes, mmap.PAGESIZE)
@@ -52,7 +49,6 @@ class SharedRing:
     self.va = None
 
 class Cluster:
-  """Heterogeneous multi-card cluster with auto-discovered Ethernet links and lazy PCIe SharedRings."""
   def __init__(self, cards:list[Card]|None=None, *, eth:bool=True):
     self.cards = [Card(i) for i in range(len(visible_cards()))] if cards is None else list(cards)
     self.links: dict[tuple[Card, Card], list[EthLink]] = collections.defaultdict(list)
@@ -86,7 +82,6 @@ class Cluster:
     return self.rings[key]
 
   def transport(self, src:Card, dst:Card, *, via:str|None=None) -> tuple[str, object]:
-    """Select transport between two cards: 'eth' (multi-link ERISC1) or 'pcie' (pinned host ring)."""
     if via not in (None, "eth", "pcie"): raise ValueError(f"unknown transport {via!r}")
     if src is dst: return ("local", None)
     if via == "eth" or (via is None and self.links.get((src, dst))):

@@ -1,4 +1,3 @@
-"""Blackhole storage descriptor and live DRAM/L1 Buffer, ShardPlan, and host packing."""
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,7 +10,7 @@ from tinybh.arch import FACE_COLS, FACE_ROWS
 from tinybh.dtype import AddrSpace, DType, DTypeUnion, dtypes
 from tinybh.helpers import prod
 from tinybh.runtime import cluster
-from tinybh.runtime.card import Card, Mem
+from tinybh.runtime.card import Card, Mem, Workers
 from tinybh.runtime.cluster import get_card
 from tinybh.runtime.graph import CommandGraph, _capture
 
@@ -63,7 +62,6 @@ def _host_array(a, dtype=None):
 
 @dataclass(frozen=True, slots=True)
 class ShardPlan:
-  """Source indices and logical workers on one card, independent of addresses and DMA."""
   rank: int
   groups: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
 
@@ -113,8 +111,6 @@ def _resolve_spec(shape:Shape, dtype=None, layout=None, face=None, space=None) -
   return Buffer(dims, dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED, face=face).concrete({})
 
 class Buffer:
-  """Blackhole storage descriptor and live DRAM/L1 allocation.
-  TILED buffers always specify `shape` in tiles with `face=(h, 16)` (`h` in 1,2,4,8,16); ROW_MAJOR uses element shape."""
   __slots__ = ("shape", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
 
   def __init__(self, shape:tuple[int | str, ...] | int, dtype:DType | DTypeUnion=dtypes.float32,
@@ -211,10 +207,14 @@ class Buffer:
     return s.replace(mem=card.alloc_dram(s.nbytes))
 
   @classmethod
-  def l1(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None, face=None, cores=None) -> Buffer:
+  def l1(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card | None=None, *, layout=None, face=None, cores=None) -> Buffer:
     s = _resolve_spec(shape, dtype, layout, face, AddrSpace.LOCAL)
     cores = s.core_mask if cores is None else cores
-    mem = get_card(device).alloc_l1(s.nbytes, cores)
+    if isinstance(cores, Workers):
+      if device is not None and get_card(device) is not cores.card:
+        raise ValueError("workers belong to a different device")
+      device, cores = cores.card, cores.mask
+    mem = get_card(0 if device is None else device).alloc_l1(s.nbytes, cores)
     if (scope := _scope.get()) is not None: scope.append(mem)
     return s.replace(cores=cores, mem=mem)
 

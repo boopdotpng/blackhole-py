@@ -1,0 +1,184 @@
+import unittest
+from unittest.mock import patch
+
+import tinybh as bh
+from tests.kernels import activate, two_products
+from tinybh.sim import rank, simulate
+
+
+@bh.kernel
+def read(x, stride: bh.i32[0:129], *, n):
+  start = bh.core.id * stride
+  return bh.pack(bh.unpack.dst(bh.noc.read(x[start:start+n])[:1]))
+
+
+class TestSim(unittest.TestCase):
+  def test_stages(self):
+    p = two_products.lower(to="trace")
+    with patch("tinybh.compiler.emit.emit", side_effect=AssertionError("unexpected assembly")):
+      r = simulate(p)
+    self.assertEqual(r, simulate(p.lower()))
+    self.assertEqual((r.bytes_read, r.bytes_written), (32768, 512))
+    self.assertEqual(r.workers[0].ops["FPU"], 16)
+    self.assertEqual([t.calls for t in r.transfers], [8, 8, 1])
+    self.assertGreater(r.scratch, 0)
+
+  def test_shard(self):
+    for n in (2, 11):
+      r = simulate(activate.lower(n=n, to="select"))
+      self.assertEqual(r.bytes_read, 4096 + 512*n)
+      self.assertEqual(r.bytes_written, 512*n)
+      for i, w in enumerate(r.workers):
+        self.assertEqual(w.ops["PACK"], n//4 + (i < n%4))
+        self.assertEqual(w.read, w.write + 1024)
+        self.assertEqual(w.math > 0, bool(w.write))
+
+  def test_runtime_and_bank_swizzle(self):
+    p = read.lower(bh.Buffer((138*128,), bh.f32), 0, n=4, to="place")
+    with self.assertRaises(ValueError):
+      simulate(p)
+    with self.assertRaises(ValueError):
+      simulate(p, params={"stride": 129})
+    shared = simulate(p, params={"stride": 0})
+    separate = simulate(p, params={"stride": 128})
+    self.assertEqual(shared.bytes_read, separate.bytes_read)
+    self.assertEqual(shared.transfers[0].duplicate_bytes, 137*4096)
+    self.assertEqual(shared.transfers[0].banks, (138*4096,) + (0,)*7)
+    self.assertIsNone(shared.transfers[0].worker_cycles)
+    self.assertEqual(separate.transfers[0].duplicate_bytes, 0)
+    self.assertEqual(sum(separate.transfers[0].banks), 138*4096)
+    self.assertLess(max(separate.transfers[0].banks), 20*4096)
+    self.assertEqual(rank({"s": shared, "a": separate, "b": separate}), [("a", "b"), ("s",)])
+
+  def test_dense(self):
+    for n, expected in ((128, (6789, 37446.5, 58454)), (6, (1540, 2864.5, 3931)), (1, None)):
+      p = read.lower(bh.Buffer((138*128,), bh.f32), n, n=n, to="place")
+      r = simulate(p, params={"stride": n})
+      self.assertEqual(r.transfers[0].worker_cycles, expected)
+      self.assertEqual(r.bytes_read, 138*n*1024)
+
+  def test_pitched_and_crossing(self):
+    @bh.kernel(cores=1)
+    def pitched(x):
+      return bh.pack(bh.unpack.dst(bh.noc.read(x[:, :2])[0]))
+    p = pitched.lower(bh.Buffer((2, 8), bh.f32), to="place")
+    r = simulate(p, bases={p.inputs[0].id: 3072})
+    self.assertEqual(r.transfers[0].banks, (1024,)*4 + (0,)*4)
+    self.assertEqual(r.bytes_read, 4096)
+
+  def test_control_and_zero_trips(self):
+    @bh.kernel(cores=4)
+    def branch(x):
+      def step(j, acc):
+        return bh.cond(j == 0, lambda: acc + bh.unpack.dst(bh.noc.read(x[0])),
+                       lambda: acc + bh.unpack.dst(bh.noc.read(x[j])))
+      return bh.pack(bh.fold(bh.core.id, bh.dst.zeros(()), step))
+    r = simulate(branch.lower(bh.Buffer((4,), bh.f32), to="place"))
+    self.assertEqual([w.read for w in r.workers], [0, 1024, 2048, 3072])
+    self.assertEqual([t.calls for t in r.transfers], [3, 3])
+
+  def test_compute_only(self):
+    @bh.kernel(cores=1)
+    def local(x, *, trips):
+      return bh.pack(bh.fold(trips, bh.unpack.dst(x), lambda _, v: -v))
+    x = bh.L1[bh.Tile[bh.f32, 1]]
+    a, b = (simulate(local.lower(x, trips=n, to="place")) for n in (1, 1000000))
+    self.assertEqual(b.workers[0].ops["MAP"], 1000000)
+    self.assertEqual(b.workers[0].math, a.workers[0].math*1000000)
+    self.assertEqual(b.transfers, ())
+    self.assertEqual(b.scratch, 0)
+
+  def test_multicast(self):
+    @bh.kernel
+    def row(x, *, spread):
+      w = bh.where(bh.core.y < 8, 14, 13)
+      group = bh.rect(0, bh.core.y, w, 1, root=(bh.core.y if spread else 0, bh.core.y))
+      return bh.pack(bh.unpack.dst(bh.noc.read(x[bh.core.y], multicast=group)[:1]))
+    x = bh.Buffer((10, 128), bh.f32)
+    fixed, spread = (simulate(row.lower(x, spread=s, to="place")) for s in (False, True))
+    for r in (fixed, spread):
+      self.assertEqual(r.bytes_read, 10*131072)
+      self.assertEqual(r.transfers[0].calls, 10)
+      self.assertEqual(r.transfers[0].delivered, 128*131072)
+    self.assertLess(spread.score, fixed.score)
+
+  def test_collectives(self):
+    @bh.kernel(cores=4)
+    def peers(x):
+      a = bh.noc.send(x, peer=(0, bh.core.y ^ 1))
+      return bh.noc.gather(a, root=(0, 0), at=bh.core.id, count=4)
+    r = simulate(peers.lower(bh.L1[bh.Tile[bh.f32, 1]], to="place"))
+    self.assertEqual(r.bytes_read + r.bytes_written, 0)
+    self.assertEqual([(t.kind, t.payload) for t in r.transfers], [("send", 4096), ("gather", 4096)])
+
+  def test_dynamic_address(self):
+    @bh.kernel(cores=1)
+    def indirect(x, ids):
+      j = bh.scalar(ids, 0, clamp=(0, 7))
+      return bh.pack(bh.unpack.dst(bh.noc.read(x[j])))
+    with self.assertRaisesRegex(ValueError, "L1-dependent"):
+      simulate(indirect.lower(bh.Tile[bh.f32, 8], bh.L1[bh.Tile[bh.i32]], to="place"))
+
+  def test_reject_unknown_grid(self):
+    with self.assertRaisesRegex(ValueError, "P150"):
+      simulate(two_products.lower(grid=bh.P100, to="trace"))
+
+  def test_matmul(self):
+    from examples.matmul_peak import matmul_peak
+    a, b = bh.Buffer((10, 10, 256, 4), bh.bf16), bh.Buffer((14, 3, 256, 4), bh.bf16)
+    small = matmul_peak.lower(a, bh.Tile[bh.bf16, 12, 3, 256, 4], grid=bh.P100A)
+    self.assertEqual((small.binary.cores, small.outputs[0].shape[0]), (118, 118))
+    for tail, stages, reads, packs in ((80, 6, 2622, 690), (80, 2, 2622, 690), (64, 6, 2850, 750)):
+      p = matmul_peak.lower(a, b, slab_last=tail, a_stages=stages, fidelity=2, to="place")
+      r = simulate(p)
+      self.assertEqual((r.bytes_read, r.bytes_written), (74448896, 33914880))
+      self.assertEqual(sum(t.calls for t in r.transfers if t.kind == "multicast"), reads)
+      self.assertEqual(sum(t.delivered for t in r.transfers), 866123776)
+      self.assertEqual(r.workers[0].ops["FPU"], 7680)
+      self.assertEqual(r.workers[0].ops["PACK"], packs)
+
+  def test_bhgraph5_encode_includes_sync_noc_and_priors(self):
+    import numpy as np
+    from tinybh.sim import EDGE_DIM, GLOBAL_DIM, NODE_DIM, WEIGHT_DIM, encode
+    from tinybh.sim.graph import KIND_IDX
+
+    p = two_products.lower(to="place")
+    nodes, roles, weights, edges, efeats, glob = encode(p)
+    self.assertEqual(nodes.shape[1], NODE_DIM)
+    self.assertEqual(weights.shape[1], WEIGHT_DIM)
+    self.assertEqual(efeats.shape[1], EDGE_DIM)
+    self.assertEqual(glob.shape, (GLOBAL_DIM,))
+    self.assertTrue(np.isfinite(nodes).all())
+    self.assertTrue(np.isfinite(weights).all())
+    self.assertTrue(np.isfinite(glob).all())
+    # Isolated boop-docs priors must be populated (local compute + NoC traffic).
+    self.assertGreater(float(weights[:, 2].sum()), 0.0)
+    self.assertGreater(float(weights[:, 3].sum() + weights[:, 4].sum()), 0.0)
+    # SYNC ops must be present as explicit nodes and rel=3 edges.
+    n_sync_nodes = int((nodes[:, KIND_IDX["SYNC"]] == 1.0).sum())
+    n_sync_edges = int((edges[:, 1] == 3).sum()) if len(edges) else 0
+    self.assertGreater(n_sync_nodes, 0)
+    self.assertGreater(n_sync_edges, 0)
+    # Distinct DRAM read schedules (shared vs disjoint) must produce distinct NoC features.
+    p_shared = read.lower(bh.Buffer((138 * 128,), bh.f32), 0, n=4, to="place")
+    p_disjoint = read.lower(bh.Buffer((138 * 128,), bh.f32), 128, n=4, to="place")
+    n_s, *_ = encode(p_shared, params={"stride": 0})
+    n_d, *_ = encode(p_disjoint, params={"stride": 128})
+    self.assertFalse(np.allclose(n_s, n_d))
+
+  def test_bhgraph5_predict_cycles_cpp(self):
+    from tinybh.sim import DEFAULT_WEIGHTS, predict_cycles
+
+    if not DEFAULT_WEIGHTS.exists():
+      self.skipTest("no trained weights present")
+    p = two_products.lower(to="place")
+    cyc = predict_cycles(p)
+    self.assertGreater(cyc, 1000.0)
+    # Shared single-bank read should be predicted slower than disjoint contiguous read.
+    p_shared = read.lower(bh.Buffer((138 * 128,), bh.f32), 0, n=4, to="place")
+    p_disjoint = read.lower(bh.Buffer((138 * 128,), bh.f32), 128, n=4, to="place")
+    c_shared = predict_cycles(p_shared, params={"stride": 0})
+    c_disjoint = predict_cycles(p_disjoint, params={"stride": 128})
+    self.assertGreater(c_shared, c_disjoint)
+
+
