@@ -1052,13 +1052,11 @@ def analyze_graph(graph) -> GraphReport:
 
 def trace(fn, *args, grid=None, **kwargs) -> GraphReport:
   from tinybh.compiler import dsl as kernel
-  from tinybh.runtime.buffer import Buffer
+  from tinybh.compiler.authored import launch_inputs
   launches: list[tuple[KernelProgram, tuple[int, ...], tuple[int, ...]]] = []
 
   def hook(k, kargs, kkwargs):
-    bound = k.sig.bind(*kargs, **kkwargs)
-    bound.apply_defaults()
-    ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
+    ins = launch_inputs(k, kargs, kkwargs)
     p = k.lower(*kargs, grid=grid, to="trace", **kkwargs)
     upd = dict(p.updates)
     out = tuple(ins[upd[i]] if i in upd else x.buffer() for i, x in enumerate(p.outputs))

@@ -45,12 +45,9 @@ def _resolve(name:str):
     if name in ("print_uir", "parse_uir"):
       from tinybh.compiler import uir
       return getattr(uir, name)
-    if name in ("Graph", "build_kernel"):
+    if name in ("Graph", "build_kernel", "kernel"):
       from tinybh.compiler import authored
       return getattr(authored, name)
-    if name == "kernel":
-      from tinybh.compiler.dsl import kernel
-      return kernel
     from tinybh.compiler import dsl
     return getattr(dsl, name)
   if name in _buffer_exports:

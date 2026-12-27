@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import Buffer, P150, Param, bf16, dram, f32, kernel, shard, zeros
+from tinybh import Buffer, P150, Param, bf16, dram, f32, shard, zeros
+from tinybh.compiler.dsl import kernel
 from tinybh.helpers import round_up
 
 CORES = 138

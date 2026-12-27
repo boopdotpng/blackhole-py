@@ -1,7 +1,8 @@
 import tinybh as bh
+from tinybh.compiler import dsl
 
 
-@bh.kernel(cores=4)
+@dsl.kernel(cores=4)
 def activate(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((1, 16, 16), bh.f32)):
   out = bh.dram.empty(x)
   b = bias.read().unpack_dst()
@@ -10,7 +11,7 @@ def activate(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((1, 16, 16), bh.f
   return out
 
 
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def two_products(x: bh.l1((8, 1, 16), bh.bf16), w: bh.dram((2, 8, 4, 16, 16), bh.bf16)):
   a, b = bh.zeros((1, 64)), bh.zeros((1, 64))
   for k in bh.loop(8):
@@ -22,7 +23,7 @@ def two_products(x: bh.l1((8, 1, 16), bh.bf16), w: bh.dram((2, 8, 4, 16, 16), bh
   return out
 
 
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def attention(query: bh.dram((1, 16, 16), bh.bf16), keys_t: bh.dram(("n", 16, 16), bh.bf16),
               values: bh.dram(("n", 16, 16), bh.bf16), initial_max: bh.dram((1, 16, 16), bh.f32)):
   q = query[0].read()

@@ -2,6 +2,7 @@
 import unittest
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh.compiler.ir import UNPACK, alu, param, val
 
 
@@ -25,7 +26,7 @@ class TestAluFolds(unittest.TestCase):
     self.assertIs(~~p, p)
     self.assertIs((x >= 8) ^ 1, p)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def narrowed(a: bh.dram((8, 16, 16), bh.f32), b: bh.dram((8, 16, 16), bh.f32), idx: bh.i32[0:16]):
       out = bh.dram.empty((1, 16, 16), bh.f32)
       v = bh.var()
@@ -56,7 +57,7 @@ class TestAluFolds(unittest.TestCase):
     self.assertIs(0 ^ a, a)
 
   def test_step_unpack_after_divmod_recombine(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def gemm_step(x: bh.l1((4, 4, 16, 16), bh.bf16), w: bh.l1((16, 4, 16, 16), bh.bf16)):
       acc = bh.zeros((16, 64))
       for k in bh.loop(16):
@@ -69,7 +70,7 @@ class TestAluFolds(unittest.TestCase):
     self.assertTrue(any("hardware counters step" in n for ns in unpack_notes.values() for n in ns), unpack_notes)
 
     # Even for 1-row GEMV faces, the offset folds directly to the loop index with no div/rem.
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def gemv_fold(x: bh.l1((4, 4, 1, 16), bh.bf16), w: bh.l1((16, 4, 16, 16), bh.bf16)):
       acc = bh.zeros((1, 64))
       for k in bh.loop(16):

@@ -7,12 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh import compiler
 from tinybh.compiler import lower as select
 
 
 def factory(scale):
-  @bh.kernel(cores=1)
+  @dsl.kernel(cores=1)
   def scaled(x: bh.l1((1, 16, 16), bh.f32)):
     return (x.unpack_dst() * scale).pack()
 
@@ -27,7 +28,7 @@ class TestKernelCache(unittest.TestCase):
     self.enterContext(bh.Context(TT_KERNEL_CACHE=1, VIZ=0))
 
   def test_identical_trace(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def renamed(x: bh.l1((1, 16, 16), bh.f32)):
       return (x.unpack_dst() * 2.0).pack()
 
@@ -49,7 +50,7 @@ class TestKernelCache(unittest.TestCase):
     def helper(x):
       return x * factor
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def scaled(x: bh.l1((1, 16, 16), bh.f32)):
       return helper(x.unpack_dst()).pack()
 
@@ -68,7 +69,7 @@ class TestKernelCache(unittest.TestCase):
       self.assertEqual(lower.call_count, 5)
 
   def test_specialization(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def indexed(x: bh.dram((8, 16, 16), bh.f32), pos: bh.i32[0:8]):
       out = bh.dram.empty((1, 16, 16))
       out[0] = x[pos].read()
@@ -100,9 +101,10 @@ class TestKernelCache(unittest.TestCase):
   def test_new_process(self):
     code = """
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh.compiler import lower as select
 import sys
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def run(x: bh.l1((1, 16, 16), bh.f32)):
   return (x.unpack_dst() * 3.0).pack()
 if len(sys.argv) > 1:

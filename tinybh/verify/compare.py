@@ -453,8 +453,8 @@ def check(
   tr = trace(impl, *args, grid=grid, to=to, **kwargs)
   if tr.opaque:
     raise ValueError(f"{UNKNOWN}: opaque op(s) prevented verification: {tr.opaque}")
-  from tinybh.compiler.dsl import Kernel
-  ref_spec = _build_ref_spec(ref, tr, () if isinstance(impl, Kernel) else (*args, *kwargs.values()))
+  from tinybh.verify.lift import _kernels
+  ref_spec = _build_ref_spec(ref, tr, () if isinstance(impl, _kernels()) else (*args, *kwargs.values()))
   verdict, detail = _compare_specs(ref_spec, tr.math, probe=probe, tol=tol, samples=samples, data=data)
   _check_precision(tr.precision, fidelity=fidelity, approx=approx, tf32=tf32, narrow=narrow)
   return CheckResult(verdict, tr, ref_spec, tr.precision, detail)

@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from examples import train_llama3 as llama
 from examples.gdn import gdn_step_sfpu
 from examples.matmul_peak import KT, RM, RN, convert, matmul_peak
@@ -133,15 +134,15 @@ def _ref_mm(x, w):
 
 class TestCompositionAndCompare(unittest.TestCase):
   def test_two_stage_jit_vs_fused(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mm(x, w):
       return _mm(x, w).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def relu(y):
       return y.unpack_dst().pack(relu=True)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def fused(x, w):
       return _mm(x, w).pack(relu=True)
 
@@ -158,11 +159,11 @@ class TestCompositionAndCompare(unittest.TestCase):
     self.assertEqual(cmp_res.static_delta["kernels"], (2, 1))
 
   def test_fidelity_and_compare(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def hi(x: bh.dram((2, 16, 16), bh.bf16), w: bh.dram((2, 16, 16), bh.bf16)):
       return _mm(x, w, 3).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def lo(x: bh.dram((2, 16, 16), bh.bf16), w: bh.dram((2, 16, 16), bh.bf16)):
       return _mm(x, w, 2).pack()
 
@@ -177,15 +178,15 @@ class TestCompositionAndCompare(unittest.TestCase):
     self.assertEqual([(n.kind, n.fidelity, n.best_fidelity) for n in only_b], [("fidelity", 2, 3)])
 
   def test_grad_and_vjp(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def twice(x):
       return (x.read().unpack_dst() * 2.).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mul(x, y):
       return (x.read().unpack_dst() * y.read().unpack_dst()).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def backward(dy, x):
       return (dy.read().unpack_dst() * x.unpack_dst()).pack()
 
@@ -199,11 +200,11 @@ class TestCompositionAndCompare(unittest.TestCase):
     self.assertEqual(len(res.trace.kernels), 3)
 
   def test_hidden_update_propagates(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def update(x):
       x[1] = (x[1].read().unpack_dst() * 2.).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def get(x):
       return x[1].read()
 
@@ -215,7 +216,7 @@ class TestCompositionAndCompare(unittest.TestCase):
 
 class TestPrecisionAudit(unittest.TestCase):
   def test_approx_sfpu(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def fast(x: bh.dram((2, 16, 16))):
       return x.read().unpack_dst().silu(fast=True).pack()
     with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*approx"):
@@ -223,7 +224,7 @@ class TestPrecisionAudit(unittest.TestCase):
     self.assertEqual(check(fast, lambda x: x.silu(), approx=True).verdict, EQUAL)
 
   def test_tf32(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mm(x: bh.dram((2, 16, 16)), w: bh.dram((2, 16, 16))):
       return _mm(x, w).pack()
     with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*tf32_trunc"):
@@ -241,7 +242,7 @@ class TestPrecisionAudit(unittest.TestCase):
 
 class TestSoundness(unittest.TestCase):
   def test_wrong_index_and_shape(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def buggy(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((16, 16))):
       out = bh.dram.empty(x)
       b = bias.read().unpack_dst()
@@ -256,7 +257,7 @@ class TestSoundness(unittest.TestCase):
       check(buggy, lambda x, b: (x + b).silu()[:5], n=11)
 
   def test_bad_l1_acc_predicate(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad(x: bh.dram((4, 16, 16))):
       buf = bh.l1.empty((16, 16))
       for k in bh.loop(4):
@@ -267,7 +268,7 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(bad, lambda x: x[1:].sum(0), probe=True).verdict, PROBED_OK)
 
   def test_guarded_writes_and_branch_joins(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def guarded(x: bh.dram((4, 16, 16))):
       out = bh.dram.empty(x)
       v = x[bh.core.id].read().unpack_dst()
@@ -275,7 +276,7 @@ class TestSoundness(unittest.TestCase):
       with bh.otherwise(): out[bh.core.id] = (v * 2.).pack()
       return out
 
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def joined(x: bh.dram((4, 16, 16))):
       out = bh.dram.empty(x)
       v = x[bh.core.id].read().unpack_dst()
@@ -290,7 +291,7 @@ class TestSoundness(unittest.TestCase):
       check(impl, lambda x: Tensor.cat(x[:2], x[2:] * 2., dim=0), probe=True)
 
   def test_coupled_fold(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def swap(x: bh.dram((4, 16, 16))):
       a, b = bh.zeros((16, 16)), bh.zeros((16, 16))
       for k in bh.loop(4):
@@ -303,7 +304,7 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(swap, lambda x: x[0]*2 + x[1] + x[2]*2 + x[3]).verdict, EQUAL)
 
   def test_cross_row_fold_is_not_pointwise(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def cross(x: bh.dram((16, 16))):
       v = x.read().unpack_dst()
       acc = bh.var(v)
@@ -314,7 +315,7 @@ class TestSoundness(unittest.TestCase):
     check(cross, lambda x: x[:1] * 2 + x, probe=True)
 
   def test_overwrite_fold(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def last(x: bh.dram((4, 16, 16))):
       acc = bh.zeros((16, 16))
       for k in bh.loop(4): acc.set(x[k].read().unpack_dst())
@@ -322,7 +323,7 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(last, lambda x: x[-1]).verdict, EQUAL)
 
   def test_lane_rows4(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def add_lane(x: bh.dram((4, 16))):
       return (x.read().unpack_dst() + bh.lane().cast(bh.f32)).pack()
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
@@ -330,7 +331,7 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(add_lane, lambda x: x + Tensor.arange(64).float().reshape(4, 16)).verdict, EQUAL)
 
   def test_face_triangle(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def triangle(x):
       return bh.where(bh.lane_row() >= bh.lane_col(), x.read().unpack_dst(), -1e30).pack()
     def spec(x):
@@ -339,11 +340,11 @@ class TestSoundness(unittest.TestCase):
       with self.subTest(rows=rows): self.assertEqual(check(triangle, spec, bh.dram((2, rows, 16))).verdict, EQUAL)
 
   def test_dynamic_column_mask(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mask(x: bh.dram((1, 16)), rem: bh.i32[0:17]):
       return bh.where(bh.lane_col() < bh.splat(rem), x.read().unpack_dst(), 0.).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def from_l1(x: bh.dram((1, 16)), counts: bh.dram((1, 16), bh.i32)):
       return bh.where(bh.lane_col() < bh.splat(counts.read().scalar(3)), x.read().unpack_dst(), 0.).pack()
     def spec(x, rem): return (Tensor.arange(16) < rem).where(x, 0.)
@@ -351,14 +352,14 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(from_l1, lambda x, counts: spec(x, counts[0, 3])).verdict, EQUAL)
 
   def test_padded_sum(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def total(x):
       return x.read().unpack_dst().exp().sum().pack()
     buf = bh.Buffer((1, 4), bh.bf16, _face=1, valid=(1, 60))
     self.assertEqual(check(total, lambda x: x.exp().sum().reshape(1, 1).expand(1, 16), buf).verdict, EQUAL)
 
   def test_incomplete_output_is_unknown(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def partial(x: bh.dram((4, 16, 16))):
       out = bh.dram.empty(x)
       with bh.when(bh.core.id < 2): out[bh.core.id] = x[bh.core.id].read()
@@ -367,7 +368,7 @@ class TestSoundness(unittest.TestCase):
       check(partial, lambda x: x, probe=True)
 
   def test_exchange_requires_peer_inputs(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def peer(x: bh.dram((16, 16))):
       return x.read().exchange()
     self.assertIn("exchange", trace(peer).summary())
@@ -375,11 +376,11 @@ class TestSoundness(unittest.TestCase):
       compare(peer, peer, probe=True)
 
   def test_i32_and_scalar_lookup(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def add(x: bh.dram((1, 16), bh.i32)):
       return (x.read().unpack_dst() + 7).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def lookup(x: bh.dram((1, 16)), table: bh.dram((8, 1, 16))):
       idx = x.read().unpack_dst().pack(bh.i32).scalar(0, clamp=(0, 7))
       return table[idx].read()
@@ -387,7 +388,7 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(lookup, lambda x, tab: tab[x[0, 0].int().clip(0, 7)], probe=True).verdict, PROBED_OK)
 
   def test_fixed_sfpu_plans(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def stats(x: bh.dram((16, 16))):
       v = x.read().unpack_dst()
       return bh.stack(v.sum(over=bh.cols), v.max(over=bh.cols)).pack(), v.max(over=bh.rows).pack(), v.max().pack()
@@ -397,13 +398,13 @@ class TestSoundness(unittest.TestCase):
     self.assertEqual(check(stats, ref).verdict, EQUAL)
 
   def test_transpose_widen_and_row_major(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def transpose(x: bh.dram((2, 16, 16), bh.bf16)):
       return x.read().unpack_dst(T=True).pack(layout=bh.ROW_MAJOR)
     self.assertEqual(check(transpose, lambda x: x.permute(2, 0, 1).reshape(16, 32)).verdict, EQUAL)
 
   def test_threshold_bug_detected(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad_softplus(x: bh.dram((16, 16))):
       v = x.read().unpack_dst()
       return bh.where(v > 20., -999., (1. + v.exp()).log()).pack()
@@ -419,7 +420,7 @@ class TestSoundness(unittest.TestCase):
 
 class TestCollectivesVerify(unittest.TestCase):
   def test_multicast(self):
-    @bh.kernel(cores=16)
+    @dsl.kernel(cores=16)
     def broadcast(x: bh.dram((16, 16, 16))):
       out = bh.dram.empty(x)
       v = x[bh.core.id].read()
@@ -429,7 +430,7 @@ class TestCollectivesVerify(unittest.TestCase):
     self.assertEqual(check(broadcast, lambda x: x + x[:1]).verdict, EQUAL)
 
   def test_send_partner_swap(self):
-    @bh.kernel(cores=20)
+    @dsl.kernel(cores=20)
     def swap(x: bh.dram((20, 16, 16))):
       out = bh.dram.empty(x)
       v = x[bh.core.id].read()
@@ -439,7 +440,7 @@ class TestCollectivesVerify(unittest.TestCase):
     check(swap, lambda x: x - Tensor.cat(x[10:], x[:10], dim=0), probe=True)
 
   def test_gather_ksplit(self):
-    @bh.kernel(cores=80)
+    @dsl.kernel(cores=80)
     def split(x: bh.dram((8, 16, 16), bh.bf16), w: bh.dram((8, 10, 16, 16), bh.bf16)):
       out = bh.dram.empty((10, 16, 16))
       a, b = x[bh.core.x].read(), w[bh.core.x, bh.core.y].read()
@@ -455,7 +456,7 @@ class TestCollectivesVerify(unittest.TestCase):
     self.assertEqual(check(split, ref).verdict, EQUAL)
 
   def test_looped_send_gather_multicast(self):
-    @bh.kernel(cores=10)
+    @dsl.kernel(cores=10)
     def looped(x: bh.dram((4, 10, 16, 16))):
       out = bh.dram.empty(x)
       for t in bh.loop(4):
@@ -473,7 +474,7 @@ class TestCollectivesVerify(unittest.TestCase):
     self.assertEqual(check(looped, ref, probe=True).verdict, PROBED_OK)
 
   def test_gather_wrong_slot(self):
-    @bh.kernel(cores=10)
+    @dsl.kernel(cores=10)
     def bad(x: bh.dram((10, 16, 16))):
       out = bh.dram.empty((16, 16))
       g = x[bh.core.id].read().gather(root=(0, 0), at=9 - bh.core.id, count=10)

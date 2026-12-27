@@ -3,9 +3,10 @@ import functools
 import math
 from types import SimpleNamespace
 from tinybh import (
-  bf16, bfp4, bfp8, cols, core, dram, dtypes, exp, f32, full, i32, kernel, l1, lane, loop, maximum, minimum, otherwise, rsqrt, shard, sigmoid,
+  bf16, bfp4, bfp8, cols, core, dram, dtypes, exp, f32, full, i32, l1, lane, loop, maximum, minimum, otherwise, rsqrt, shard, sigmoid,
   stack, tanh, var, when, where, zeros,
 )
+from tinybh.compiler.dsl import kernel
 from tinybh.helpers import round_up
 from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 

@@ -28,8 +28,9 @@ You write the token flow. The compiler owns everything else: MOP and REPLAY prog
 
 ```python
 import tinybh as bh
+from tinybh.compiler import dsl
 
-@bh.kernel
+@dsl.kernel
 def activate(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((16, 16))):
   out = bh.dram.empty(x)
   b = bias.read().unpack_dst()
@@ -42,7 +43,7 @@ activate.explain(n=150, grid=bh.P100A)
 
 `bh.dram(shape, dtype)` describes a shared argument and `bh.l1(shape, dtype)` one that already lives on each worker. The dtype defaults to FP32. A live buffer binds `"n"` at launch. For offline compilation, pass `n=150` or a concrete descriptor such as `bh.Buffer((150, 16, 16), bh.bf16)`. Keyword-only arguments without an annotation are trace-time constants.
 
-`@bh.kernel` uses all workers on the input device. The offline default is `bh.P150`. Use `@bh.kernel(cores=4)` for the first four workers or `@bh.kernel(cores=dev.all)` to bind a particular device. Every live input must be on that device.
+`@dsl.kernel` uses all workers on the input device. The offline default is `bh.P150`. Use `@dsl.kernel(cores=4)` for the first four workers or `@dsl.kernel(cores=dev.all)` to bind a particular device. Every live input must be on that device.
 
 `bh.shard(n)` divides a range into contiguous chunks. On the 118 workers of a P100A, the first 32 workers process two of the 150 matrices each and the remaining 86 process one each. The bias read happens once per worker. Worker IDs run down columns, so `bh.core.id == bh.core.x * bh.core.grid.rows + bh.core.y`.
 
@@ -66,7 +67,7 @@ Every index is proven in range at trace time from the ranges of the scalars invo
 ## Move data and accumulate
 
 ```python
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def project(x: bh.dram(("k", 1, 16), bh.bf16), w: bh.dram(("k", 16, 64), bh.bf16)):
   acc = bh.zeros((1, 64))
   for k in bh.loop(x.shape[0]):
@@ -85,7 +86,7 @@ Use `bh.loop(n)` for a device loop and Python `range(n)` for trace-time unrollin
 A loop traces once, so state that survives an iteration lives in an accumulator. `bh.zeros(shape)` starts one at zero, `bh.full(shape, value)` at a constant, and `bh.var(value)` from a Dst value. Reading an accumulator gives its value at that moment, `acc.value` takes a snapshot that later updates do not change, and `acc.set(v)`, `+=`, `-=`, `*=` and `mvmul` replace the value. A value made inside a loop is gone after the loop.
 
 ```python
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def swap(x: bh.l1((8, 16, 16)), *, trips=5):
   u, v = bh.var(x[:4].unpack_dst()), bh.var(x[4:].unpack_dst())
   for _ in bh.loop(trips):
@@ -100,7 +101,7 @@ swap.explain()
 ## Branch
 
 ```python
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def step(x: bh.l1((4, 16, 16)), *, trips=6):
   v = bh.var(x.unpack_dst())
   for i in bh.loop(trips):
@@ -120,7 +121,7 @@ step.explain()
 `v.pack(dtype=None, *, to=None, add=None, round=None, relu=False, layout=bh.TILED, depth=1)` is the only way out of Dst, so format changes, rounding, ReLU and L1 accumulation are always visible at the call.
 
 ```python
-@bh.kernel(cores=1)
+@dsl.kernel(cores=1)
 def accumulate(x: bh.dram(("n", 1, 64))):
   total = bh.l1.empty((1, 64))
   for i in bh.loop(x.shape[0]):

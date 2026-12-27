@@ -4,6 +4,7 @@ import unittest
 from dataclasses import fields, is_dataclass, replace
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from examples import train_llama3 as llama
 from examples.gdn import gdn_step_sfpu
 from examples.matmul_peak import convert, matmul_peak
@@ -102,7 +103,7 @@ class TestUIR(unittest.TestCase):
       for s in ("send(", "gather(", "yield (", "else\n", "next ("): self.assertIn(s, text)
 
   def test_matrix_add_and_transpose(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def pair(x: bh.l1((2, 16, 16), bh.bf16)):
       return bh.elwadd(x[0].unpack_b(), x[1].unpack_a(T=True)).pack()
     p = pair.lower(to="trace", grid=Grid())
@@ -110,7 +111,7 @@ class TestUIR(unittest.TestCase):
     for s in ("transpose(", "add(", "fidelity=1"): self.assertIn(s, text)
 
   def test_layouts(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def layouts(x: bh.l1((4, 3, 16, 16), bh.bf16), padded):
       a = x[:, 2].unpack_dst().pack(layout=bh.ROW_MAJOR, relu=True, depth=2)
       b = padded.unpack_dst().sum().pack()
@@ -119,7 +120,7 @@ class TestUIR(unittest.TestCase):
     for s in ("row_major", "depth=2", "relu", "pitch=3", "valid=(1, 117)"): self.assertIn(s, text)
 
   def test_specialization_and_predicates(self):
-    @bh.kernel(cores=2)
+    @dsl.kernel(cores=2)
     def mutate(x: bh.dram((2, 16, 16)), n: bh.i32[1:8], i0: bh.i32[0:4]):
       buf = bh.l1.empty((16, 16))
       v = x[bh.core.id].read().unpack_dst()
@@ -134,7 +135,7 @@ class TestUIR(unittest.TestCase):
     for s in ("l1_limit=", "$n[1, 7]", "$i0[0, 3]", "add=", " << ", " >> ", " ^ ", " | ", " & "): self.assertIn(s, text)
 
   def test_pinned_lane_dag(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def transform(x: bh.l1((16, 16))):
       v = x.unpack_dst()
       lut = bh.sfpu.lut6(v, (1.0,) * 6, (0.0,) * 6).eval()
@@ -146,7 +147,7 @@ class TestUIR(unittest.TestCase):
     for s in (" eval", "sf.lut", "sf.lane", "where.", "bitcast.", "-0.0", "1.234567891234567"): self.assertIn(s, text)
 
   def test_face_coordinates_and_splat(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mask(x: bh.l1((2, 8, 16)), counts: bh.l1((1, 16), bh.i32), pos: bh.i32[0:16]):
       end = bh.splat(counts.scalar(pos, clamp=(0, 16)) + pos, x.shape)
       return bh.where(bh.lane_col() < end + bh.lane_row(), x.unpack_dst(), 0.).pack(), bh.splat(-123456).pack()
@@ -155,7 +156,7 @@ class TestUIR(unittest.TestCase):
       self.assertIn(s, text)
 
   def test_shared_views_and_lane_values(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def shared(x: bh.l1((4, 16, 16))):
       v = x.unpack_dst()
       a = v[0]

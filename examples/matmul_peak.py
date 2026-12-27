@@ -11,6 +11,7 @@ import ml_dtypes
 import numpy as np
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh import bf16, bfp4, bfp8, f16, f32, fp8e4m3
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
@@ -18,7 +19,7 @@ RM, RN, KT = 10, 3, 256  # 30 blocks of 64x64 per core, K = 4096
 FORMATS = f16 | bf16 | bfp8 | fp8e4m3 | bfp4
 
 
-@bh.kernel
+@dsl.kernel
 def matmul_peak(a: bh.dram(("rows", "rm", "kt", 64, 16), FORMATS), b: bh.dram(("cols", "rn", "kt", 16, 64), FORMATS),
                 *, slab=8, slab_last=80, b_stages=5, a_stages=6, fidelity=4):
   rows, rm, kt = a.shape[:-2]
@@ -53,7 +54,7 @@ def matmul_peak(a: bh.dram(("rows", "rm", "kt", 64, 16), FORMATS), b: bh.dram(("
   return out
 
 
-@bh.kernel
+@dsl.kernel
 def convert(x, *, dtype):
   out = bh.dram.empty(x.shape, dtype)
   for i in bh.shard(x.shape[0]):

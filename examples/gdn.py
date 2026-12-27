@@ -3,7 +3,8 @@ import argparse
 
 import numpy as np
 
-from tinybh import Buffer, TILED, cols, core, dram, exp, f32, kernel, log, loop, rsqrt, sigmoid, where
+from tinybh import Buffer, TILED, cols, core, dram, exp, f32, log, loop, rsqrt, sigmoid, where
+from tinybh.compiler.dsl import kernel
 
 
 def normalize(x):

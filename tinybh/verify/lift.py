@@ -164,7 +164,9 @@ def _uses_index(v: Val, lid: int) -> bool:
   return (v.op == "index" and v.arg == lid) or any(_uses_index(s, lid) for s in v.src)
 
 
-def audit_precision(p: KernelProgram, intermediate_outputs: frozenset[int] = frozenset()) -> tuple[PrecisionNote, ...]:
+def audit_precision(p, *args, intermediate_outputs: frozenset[int] = frozenset(), **kwargs) -> tuple[PrecisionNote, ...]:
+  """Audit a KernelProgram, or a kernel lowered with the given inputs and scalars."""
+  p = _program(p, args, kwargs)
   if p.stage == "trace": p = p.lower("select")
   notes: list[PrecisionNote] = []
   intermediate = _intermediate_pack_ids(p, intermediate_outputs)
@@ -1172,8 +1174,12 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
   return LiftedKernel(p.name, p, tuple(out_uops), tuple(out_shapes), tuple(out_dtypes), precision, tuple(opaque))
 
 
-def lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKernel:
-  """Lift selected math. Unsupported semantics remain opaque even with probing."""
+def lift_kernel(p, *args, input_fns: tuple | None = None, **kwargs) -> LiftedKernel:
+  """Lift selected math of a KernelProgram, or of a kernel lowered with the given inputs and scalars.
+
+  Unsupported semantics remain opaque even with probing.
+  """
+  p = _program(p, args, kwargs)
   if p.stage == "trace": p = p.lower("select")
   if p.stage != "select": raise ValueError("lift_kernel requires a trace or select program")
   try:
@@ -1219,11 +1225,22 @@ def _output_to_face_fn(lk: LiftedKernel, idx: int):
   return _memo_fn(fn)
 
 
-def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
-  """Trace a standalone @kernel, @jit function, or multi-kernel Python function offline into a SpecGraph + precision report."""
-  from tinybh.compiler.dsl import Kernel, _trace_hook
+def _kernels():
+  from tinybh.compiler.authored import BuiltKernel, Kernel
+  from tinybh.compiler.dsl import Kernel as DslKernel
+  return Kernel, BuiltKernel, DslKernel
 
-  if isinstance(fn, Kernel):
+
+def _program(p, args, kwargs) -> KernelProgram:
+  return p if isinstance(p, KernelProgram) else p.lower(*args, to="trace", **kwargs)
+
+
+def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
+  """Trace a kernel, @jit function, or multi-kernel Python function offline into a SpecGraph + precision report."""
+  from tinybh.compiler.authored import launch_inputs
+  from tinybh.compiler.dsl import _trace_hook
+
+  if isinstance(fn, _kernels()):
     p = fn.lower(*args, grid=grid, to=to, **kwargs)
     lk = lift_kernel(p)
     return TraceResult((lk,), lk.spec_graph(strip_casts=True), lk.precision, lk.opaque)
@@ -1252,11 +1269,9 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
       buf_exprs[a] = _make_input_fn(_ref_for(a, slot), slot)
       slot += 1
 
-  def _on_call(kernel_obj: Kernel, cargs, ckwargs):
+  def _on_call(kernel_obj, cargs, ckwargs):
     p = kernel_obj.lower(*cargs, grid=grid, to=to, **ckwargs)
-    bound = kernel_obj.sig.bind(*cargs, **ckwargs)
-    bound.apply_defaults()
-    ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
+    ins = launch_inputs(kernel_obj, cargs, ckwargs)
     for b in ins:
       if b in producers:
         ki, idx = producers[b]
@@ -1285,7 +1300,7 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
     raise ValueError("trace() observed no @kernel launches")
 
   for ki, indices in intermediate.items():
-    kernels[ki] = replace(kernels[ki], precision=audit_precision(kernels[ki].program, frozenset(indices)))
+    kernels[ki] = replace(kernels[ki], precision=audit_precision(kernels[ki].program, intermediate_outputs=frozenset(indices)))
   final_uops, final_shapes = [], []
   for b in out_bufs:
     if not isinstance(b, Buffer) or b not in buf_exprs:

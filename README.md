@@ -6,10 +6,11 @@ Blackhole ISA, five-RISC firmware, Python command queues, tensors and profiling 
 
 ```python
 import tinybh as bh
+from tinybh.compiler import dsl
 
 dev = bh.device(0)
 
-@bh.kernel(cores=dev.all)
+@dsl.kernel(cores=dev.all)
 def activate(x):
   out = bh.dram.empty(x)
   for i in bh.shard(x.shape[0]):
@@ -17,7 +18,7 @@ def activate(x):
   return out
 ```
 
-`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@bh.kernel` to select all workers on the input device. Use `bh.l1.empty` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
+`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@dsl.kernel` to select all workers on the input device. Use `bh.l1.empty` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
 
 ## Weights
 

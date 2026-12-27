@@ -1,4 +1,4 @@
-"""Plain builders for bh.build_kernel(fn, *buffer_specs, cores=..., **options)."""
+"""Plain builders fn(g, *inputs, **options). Launch with bh.kernel(fn, cores=..., **options)(*buffers, **scalars)."""
 import tinybh as bh
 
 
@@ -81,3 +81,40 @@ def attn_fwd(g, q, k, v, *, phases=3):
       out[b, qt, h] = carry.o / carry.l
       lse[b, qt, h] = carry.m + bh.log(carry.l)
   return out, lse
+
+
+def embed_token(g, embed_lo, embed_hi, h):
+  half_vocab, d_blk = embed_lo.shape[:2]
+  per = d_blk // g.core.count
+  tok = g.param("tok", 0, 2 * half_vocab)
+  b0 = g.core.id * per
+  for table, t, hit in ((embed_lo, tok, tok < half_vocab), (embed_hi, tok - half_vocab, tok >= half_vocab)):
+    with g.when(hit):
+      raw = table[t.clamp(0, half_vocab - 1), b0:b0 + per].read()
+      for i in g.loop(per): h[b0 + i] = raw[i]
+  return h
+
+
+def kv_cache_append(g, k_cache, v_cache, qk_rot, qkvg, row_mask, *, h_q, max_ctx=262_144):
+  max_blk, h_kv, chunks = k_cache.shape[:3]
+  kv, pos = g.core.id, g.param("pos", 0, max_ctx)
+  blk = (pos // 16).clamp(0, max_blk - 1)
+  m = row_mask[pos % 16].mcast(to=g.core.all)
+  k_new = qk_rot[h_q + kv].read()
+  v0 = (2 * h_q + h_kv + kv) * chunks
+  v_new = qkvg[v0:v0 + chunks].read()
+  for dc in g.loop(chunks):
+    keep = 1.0 - m
+    for cache, new in ((k_cache, k_new[dc]), (v_cache, v_new[dc])):
+      cache[blk, kv, dc] = cache[blk, kv, dc].read() * keep + new.bcast(row=0) * m
+  return k_cache, v_cache
+
+
+def inkling_embed(g, table, tokens, gamma, streams):
+  chunks = table.shape[1]
+  pos = g.param("pos")
+  tok = tokens[pos.clamp(0, tokens.shape[0] - 1)].read(depth=1).scalar(0, clamp=(0, table.shape[0] - 1))
+  row, c = table[tok].read(depth=1), g.range(chunks)
+  inv = bh.rsqrt((row[c] * row[c]).sum().sum(c) * (1.0 / (chunks * 64)) + 1e-6).pack()
+  for c in g.loop(chunks): streams[0, c] = row[c] * inv * gamma[c].read(depth=1)
+  return streams

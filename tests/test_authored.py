@@ -9,14 +9,17 @@ import numpy as np
 from tinygrad import Ops
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from examples import authored, gdn, matmul_peak as peak, train_llama3 as llama
 from examples.models.llama3 import causal_gqa
+from infserver.models.inkling import kernels as inkling
+from infserver.models.qwen3_8_27b import kernels as qwen
 from tinybh.verify import Tensor
 from tests.test_roofline import inner_loop, two_products, tx
 from tests.test_verify import _gdn_probe_data, _ref_gdn, _ref_matmul_peak
 from tinybh.autogen import tensix as tt
 from tinybh.compiler.authored import lower_authored
-from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val
+from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val, load_refs
 from tinybh.compiler.sfpu import SFPUError
 
 
@@ -42,6 +45,67 @@ def _spill(g, src):
   out = g.dram(total)
   out[...] = total
   return out
+
+
+def _maybe_bias(g, x, bias):
+  v = x.read() if bias is None else x.read() + bias.read()
+  out = g.dram(x)
+  out[...] = v
+  return out
+
+
+def _persist(g, x):
+  buf = g.l1(x)
+  for i in g.loop(x.shape[0]): buf[i] = x[i].read() * (g.splat(g.core.id, x.shape[1:]).cast(bh.f32) + 1.)
+  return buf
+
+
+def _bump(g, x):
+  for i in g.loop(x.shape[0]): x[i] = x[i].read() + 1.
+
+
+def _offset(g, x):
+  n = g.param("n", 0, 16)
+  out = g.dram(x)
+  out[...] = x.read() + g.splat(n, x.shape).cast(bh.f32)
+  return out
+
+
+def _intrinsics(g, x):
+  v = g.sfpu.setexp(x, 127) + (g.lane() & 1).cast(bh.f32)
+  return g.stack(g.where(g.lane() < 4, v, 0.), g.sfpu.exman(x).cast(bh.f32)).pack()
+
+
+def _elwadd(g, a, b):
+  return g.elwadd(a, b.T).pack()
+
+
+def _moves(g, x, local):
+  c = g.core
+  base = c.y // 2 * 2
+  shared = x[c.y // 2].mcast(to=g.rect(0, base, 1, 2, root=(0, base + 1), noc=1), depth=2)
+  peer = local.send(to=(0, c.y ^ 1))
+  up = local.send(to=(0, c.y + 1), source=(0, c.y - 1), when=c.y < 3, recv_when=c.y > 0)
+  everyone = local.gather(root=(0, 0), at=c.id, count=4)
+  rest = up.gather(root=(0, 0), at=c.id - 1, count=3, when=c.id > 0, root_when=c.id == 0)
+  v = (shared + peer.exchange()).eval() * up
+  a = v.pack(bh.bf16, round=False, relu=True)
+  b = v.exp(fast=True).stoch_round(bh.bf16).pack(layout=bh.ROW_MAJOR)
+  bits = (v.bitcast(bh.i32) & 0x7fffffff).bitcast(bh.f32) + v.cast(bh.i32).cast(bh.f32)
+  return a, b, bits.pack(depth=2), everyone, rest
+
+
+def _slice_args(B=bh.Buffer):
+  hq, hkv, chunks = 4, 2, 2
+  kv = [B((4, hkv, chunks, 4, 16, 16), bh.bf16)] * 2 + [B((hq + hkv, chunks, 4, 1, 16), bh.bf16),
+                                                    B(((2 * hq + 2 * hkv) * chunks, 4, 1, 16), bh.f32), B((16, 16, 16), bh.f32)]
+  return {
+    "embed_token": ([B((64, 8, 4, 1, 16), bh.bf16)] * 2 + [B((8, 4, 1, 16), bh.f32)], bh.kernel(authored.embed_token, cores=4),
+                    qwen.make_embed_token(64, 8, 4)),
+    "kv_cache_append": (kv, bh.kernel(authored.kv_cache_append, cores=hkv, h_q=hq), qwen.make_kv_cache_append(hq, hkv, 4 * chunks)),
+    "inkling_embed": ([B((64, 36, 4, 1, 16), bh.bf16), B((8, 1, 16), bh.i32), B((36, 4, 1, 16), bh.f32), B((9, 36, 4, 1, 16), bh.f32)],
+                      bh.kernel(authored.inkling_embed, cores=1), inkling.embed),
+  }
 
 
 def _ref_attn(q, k, v):
@@ -203,6 +267,11 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual([(s.length, s.first, s.last) for s in spans], [(2, True, False), (4, False, False), (9, False, True)])
     self.assertEqual((spans[0].start, spans[-1].start, spans[-1].stop), (0, 14, 23))
 
+  def twin(self, kernel, hand):
+    """The authored kernel lowers to exactly the hand-written trace, apart from its name."""
+    def body(text): return text.split("\n", 1)[1]
+    self.assertEqual(body(self.roundtrip(kernel)), body(bh.print_uir(hand.lower(to="trace"), origins=False)))
+
   def oracle(self, kernel, hand):
     text = self.roundtrip(kernel)
     p, q = kernel.lower(), hand.lower()
@@ -230,7 +299,7 @@ class TestAuthored(unittest.TestCase):
         self.assertEqual([r.src[0].arg for r in reduction.src[1:]], [4096])
 
   def test_auto_split(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def manual(x: bh.dram((16, 16), bh.f32)):
       return _pressure_expr(x.read().unpack_dst()).pack()
     with self.assertRaisesRegex(SFPUError, "LRegs"): manual.lower()
@@ -311,6 +380,108 @@ class TestAuthored(unittest.TestCase):
         if bs == 1 and hq <= 8:
           self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True, probe=True).verdict, bh.PROBED_OK)
 
+  def test_decode_slice(self):
+    for name, (args, kernel, hand) in _slice_args().items():
+      with self.subTest(name=name):
+        built = kernel.build(*args)
+        self.oracle(built, hand.lower(*args, to="trace"))
+        self.assertTrue(built.trace.params)
+        self.assertEqual(bh.compare(hand, kernel, *args).verdict, bh.EQUAL)
+        self.assertEqual(bh.audit_precision(kernel, *args), bh.audit_precision(built))
+        self.assertEqual(bh.lift_kernel(kernel, *args).shapes, bh.lift_kernel(hand.lower(*args, to="trace")).shapes)
+    args, kernel, _ = _slice_args()["inkling_embed"]
+    trace = kernel.build(*args).trace
+    refs = [r for o in trace.ops for x in o.src for r in load_refs(x.offset)]
+    defined = {x.id: x for o in trace.ops for x in o.dst}
+    self.assertTrue(refs)
+    self.assertTrue(all(r.id in defined and r.owner is defined[r.id].owner for r in refs))
+
+  def test_build_cache(self):
+    tile = bh.l1((4, 16, 16), bh.bf16)
+    a = bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile)
+    self.assertIs(bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile), a)
+    self.assertIs(bh.build_kernel(authored.two_products, tile, tile, cores=4, trips=17), a)
+    for other in (bh.kernel(authored.two_products, cores=4, trips=18).build(tile, tile),
+                  bh.kernel(authored.two_products, cores=2, trips=17).build(tile, tile),
+                  bh.kernel(authored.two_products, cores=4, trips=17).build(tile, bh.l1((4, 16, 16), bh.f32))):
+      self.assertIsNot(other, a)
+    with self.assertRaisesRegex(TypeError, "not hashable"): bh.kernel(authored.two_products, trips=[17])
+    k = bh.kernel(_offset, cores=1)
+    x = bh.Buffer((16, 16))
+    self.assertEqual(k.build(x).trace.params, (("n", 0, 15),))
+    narrowed = k.build(x, n=bh.Param("n", "i", bounds=(2, 5)))
+    self.assertEqual(narrowed.trace.params, (("n", 2, 5),))
+    self.assertIs(k.build(x, n=3), k.build(x))
+    self.assertIsNot(narrowed, k.build(x))
+
+  def test_launch_scalars(self):
+    k = bh.kernel(_offset, cores=1)
+    x = bh.Buffer((16, 16))
+    self.roundtrip(k.build(x))
+    traced = bh.trace(lambda x: k(x, n=7), x)
+    self.assertEqual(traced.kernels[0].program.params, (("n", 0, 15),))
+    report = bh.precision.trace(lambda x: k(x, n=7), x)
+    self.assertEqual(len(report.kernels), 1)
+    with self.assertRaisesRegex(ValueError, "outside control flow"):
+      g = bh.Graph("late", cores=1)
+      for _ in g.loop(2): g.param("n", 0, 4)
+    with self.assertRaisesRegex(ValueError, "empty param"): bh.Graph("empty", cores=1).param("n", 3, 3)
+
+  def test_optional_input(self):
+    k = bh.kernel(_maybe_bias, cores=1)
+    x = bh.Buffer((16, 16))
+    plain, biased = k.build(x, None), k.build(x, x)
+    self.assertEqual((len(plain.trace.inputs), len(biased.trace.inputs)), (1, 2))
+    self.assertEqual(plain.lower(x, None).binary, k.lower(x, None).binary)
+    self.assertEqual(bh.check(plain, lambda x: x).verdict, bh.EQUAL)
+    self.assertEqual(bh.check(k, lambda x, b: x + b, x, x).verdict, bh.EQUAL)
+    with self.assertRaisesRegex(TypeError, "expected 1 input"): plain.lower(x, x)
+
+  def test_persistent_and_in_place(self):
+    x = bh.Buffer((2, 16, 16))
+    persist = bh.build_kernel(_persist, x, cores=2)
+    self.roundtrip(persist)
+    self.assertEqual([o.space for o in persist.trace.outputs], ["L1"])
+    bump = bh.build_kernel(_bump, x, cores=1)
+    self.roundtrip(bump)
+    self.assertEqual((bump.trace.updates, bump.trace.return_count), (((0, 0),), 0))
+    self.assertEqual(bh.check(bump, lambda x: x + 1).verdict, bh.EQUAL)
+
+  def test_intrinsics(self):
+    @dsl.kernel(cores=1)
+    def hand(x: bh.l1((16, 16))):
+      a = x.unpack_dst()
+      v = bh.sfpu.setexp(a, 127) + (bh.lane() & 1).cast(bh.f32)
+      return bh.stack(bh.where(bh.lane() < 4, v, 0.), bh.sfpu.exman(a).cast(bh.f32)).pack()
+    self.twin(bh.build_kernel(_intrinsics, bh.l1((16, 16)), cores=1), hand)
+
+    @dsl.kernel(cores=1)
+    def add(a: bh.l1((2, 16, 16), bh.bf16), b: bh.l1((2, 16, 16), bh.bf16)):
+      return bh.elwadd(a.unpack_b(), b.unpack_a(T=True)).pack()
+    tile = bh.l1((2, 16, 16), bh.bf16)
+    kernel = bh.build_kernel(_elwadd, tile, tile, cores=1)
+    self.twin(kernel, add)
+    self.assertEqual(bh.compare(add, kernel).verdict, bh.EQUAL)
+
+  def test_movement_and_pack_options(self):
+    @dsl.kernel(cores=4)
+    def hand(x: bh.dram((2, 16, 16), bh.bf16), local: bh.l1((16, 16))):
+      c = bh.core
+      base = c.y // 2 * 2
+      shared = x[c.y // 2].multicast(to=bh.rect(0, base, 1, 2, root=(0, base + 1), noc=1), depth=2)
+      peer = local.send(to=(0, c.y ^ 1))
+      up = local.send(to=(0, c.y + 1), source=(0, c.y - 1), when=c.y < 3, recv_when=c.y > 0)
+      everyone = local.gather(root=(0, 0), at=c.id, count=4)
+      rest = up.gather(root=(0, 0), at=c.id - 1, count=3, when=c.id > 0, root_when=c.id == 0)
+      swapped = peer.exchange()
+      s, w, u = shared.unpack_dst(), swapped.unpack_dst(), up.unpack_dst()
+      v = (s + w).eval() * u
+      a = v.pack(bh.bf16, round=False, relu=True)
+      b = v.exp(fast=True).stoch_round(bh.bf16).pack(layout=bh.ROW_MAJOR)
+      bits = (v.bitcast(bh.i32) & 0x7fffffff).bitcast(bh.f32) + v.cast(bh.i32).cast(bh.f32)
+      return a, b, bits.pack(depth=2), everyone, rest
+    self.twin(bh.build_kernel(_moves, bh.Buffer((2, 16, 16), bh.bf16), bh.l1((16, 16)), cores=4), hand)
+
   def test_gdn(self):
     hand = gdn.gdn_step_sfpu.lower(to="trace")
     kernel = bh.build_kernel(authored.gdn_step_sfpu, *(x.buffer() for x in hand.inputs), cores=16)
@@ -360,6 +531,72 @@ class TestSilicon(unittest.TestCase):
         err = np.linalg.norm(got - want) / np.linalg.norm(want)
         print(f"attn_fwd hdt={hdt} {label} relative L2 {err:.6g}")
         self.assertLess(err, tol)
+
+  def twin_run(self, name, data, launches):
+    """Run the hand and authored kernels on identical inputs and require bitwise-equal buffers."""
+    _, kernel, hand = _slice_args()[name]
+    results = []
+    for k in (hand, kernel):
+      bufs = [self.upload(x, layout=bh.TILED) for x in data]
+      outs = [k(*bufs, **scalars) for scalars in launches]
+      fresh = [o for o in outs if isinstance(o, bh.Buffer) and all(o is not b for b in bufs)]
+      for o in fresh: self.addCleanup(o.free)
+      results.append([b.numpy() for b in bufs] + [o.numpy() for o in fresh])
+    for a, b in zip(*results, strict=True): np.testing.assert_array_equal(a, b)
+    return results[1]
+
+  def test_decode_slice(self):
+    rng = np.random.default_rng(7)
+    bf = ml_dtypes.bfloat16
+    lo, hi = (rng.standard_normal((64, 8, 4, 1, 16)).astype(bf) for _ in range(2))
+    h = self.twin_run("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=5)])[2]
+    np.testing.assert_array_equal(h, lo[5].astype(np.float32))
+    h = self.twin_run("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=100)])[2]
+    np.testing.assert_array_equal(h, hi[36].astype(np.float32))
+
+    cache = [rng.standard_normal((4, 2, 2, 4, 16, 16)).astype(bf) for _ in range(2)]
+    data = (*cache, rng.standard_normal((6, 2, 4, 1, 16)).astype(bf), rng.standard_normal((24, 4, 1, 16)).astype(np.float32),
+            qwen.row_select_table())
+    k_out, v_out = self.twin_run("kv_cache_append", data, [dict(pos=21), dict(pos=50)])[:2]
+    for got, old in zip((k_out, v_out), cache):
+      changed = np.argwhere((got.view(np.uint16) != old.view(np.uint16)).any(axis=(-1, -2)))
+      self.assertTrue(set(map(tuple, changed[:, :1])) <= {(1,), (3,)})
+
+    table = rng.standard_normal((64, 36, 4, 1, 16)).astype(bf)
+    tokens = rng.integers(0, 64, (8, 1, 16)).astype(np.int32)
+    gamma = rng.uniform(0.5, 1.5, (36, 4, 1, 16)).astype(np.float32)
+    streams = self.twin_run("inkling_embed", (table, tokens, gamma, np.zeros((9, 36, 4, 1, 16), np.float32)), [dict(pos=3)])[3]
+    row = table[tokens[3, 0, 0]].astype(np.float32)
+    ref = row / np.sqrt((row * row).mean() + 1e-6) * gamma
+    np.testing.assert_allclose(streams[0], ref, rtol=1e-3, atol=1e-3)
+    self.assertFalse(streams[1:].any())
+
+  def test_launch_scalars(self):
+    x = self.upload(np.arange(256, dtype=np.float32).reshape(16, 16), layout=bh.TILED)
+    k = bh.kernel(_offset, cores=1)
+    out = k(x, n=3)
+    self.addCleanup(out.free)
+    np.testing.assert_array_equal(out.numpy(), x.numpy() + 3)
+    with self.assertRaisesRegex(ValueError, "outside"): k(x, n=16)
+    with self.assertRaisesRegex(TypeError, "missing launch scalar"): k(x)
+
+    @bh.jit(dynamic=("n",))
+    def step(x, n): return k(x, n=n)
+    for n in (2, 9):
+      np.testing.assert_array_equal(step(x, n).numpy(), x.numpy() + n)
+
+  def test_persistent_and_in_place(self):
+    data = np.random.default_rng(3).standard_normal((2, 16, 16)).astype(np.float32)
+    x = self.upload(data, layout=bh.TILED)
+    out = bh.kernel(_persist, cores=2)(x)
+    self.addCleanup(out.free)
+    for w in range(2): np.testing.assert_array_equal(out.numpy(worker=w), data * (w + 1))
+    workers = bh.device(0).all
+    out = bh.kernel(_persist, cores=workers)(x)
+    self.addCleanup(out.free)
+    for w in (0, len(workers) - 1): np.testing.assert_array_equal(out.numpy(worker=w), data * (w + 1))
+    self.assertIsNone(bh.kernel(_bump, cores=1)(x))
+    np.testing.assert_array_equal(x.numpy(), data + 1)
 
   def test_gdn(self):
     data = _gdn_probe_data()

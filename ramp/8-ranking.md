@@ -20,9 +20,10 @@ cycles = predict_cycles(attend.lower(*args, to="place"), params={"pos": 256})
 
 ```python
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh.sim import rank, simulate
 
-@bh.kernel
+@dsl.kernel
 def gamma(x, *, net):
   local = x.read() if net is None else x.multicast(noc=net)
   return local.unpack_dst().pack()

@@ -2,11 +2,12 @@ import unittest
 from unittest.mock import patch
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tests.kernels import activate, two_products
 from tinybh.sim import rank, simulate
 
 
-@bh.kernel
+@dsl.kernel
 def read(x, stride: bh.i32[0:129], *, n):
   start = bh.core.id * stride
   return x[start:start+n].read()[:1].unpack_dst().pack()
@@ -58,7 +59,7 @@ class TestSim(unittest.TestCase):
       self.assertEqual(r.bytes_read, 138*n*1024)
 
   def test_pitched_and_crossing(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def pitched(x):
       return x[:, :2].read()[0].unpack_dst().pack()
     p = pitched.lower(bh.Buffer((2, 8, 16, 16), bh.f32), to="place")
@@ -67,7 +68,7 @@ class TestSim(unittest.TestCase):
     self.assertEqual(r.bytes_read, 4096)
 
   def test_control_and_zero_trips(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def branch(x):
       acc = bh.zeros((16, 16))
       for j in bh.loop(bh.core.id):
@@ -79,7 +80,7 @@ class TestSim(unittest.TestCase):
     self.assertEqual([t.calls for t in r.transfers], [3, 3])
 
   def test_compute_only(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def local(x, *, trips):
       v = bh.var(x.unpack_dst())
       for _ in bh.loop(trips): v.set(-v)
@@ -92,7 +93,7 @@ class TestSim(unittest.TestCase):
     self.assertEqual(b.scratch, 0)
 
   def test_multicast(self):
-    @bh.kernel
+    @dsl.kernel
     def row(x, *, spread):
       w = bh.where(bh.core.y < 8, 14, 13)
       group = bh.rect(0, bh.core.y, w, 1, root=(bh.core.y if spread else 0, bh.core.y))
@@ -106,7 +107,7 @@ class TestSim(unittest.TestCase):
     self.assertLess(spread.score, fixed.score)
 
   def test_collectives(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def peers(x):
       a = x.send(to=(0, bh.core.y ^ 1))
       return a.gather(root=(0, 0), at=bh.core.id, count=4)
@@ -115,7 +116,7 @@ class TestSim(unittest.TestCase):
     self.assertEqual([(t.kind, t.payload) for t in r.transfers], [("send", 4096), ("gather", 4096)])
 
   def test_dynamic_address(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def indirect(x, ids):
       j = ids.scalar(0, clamp=(0, 7))
       return x[j].read().unpack_dst().pack()

@@ -2,9 +2,10 @@
 import functools
 import numpy as np
 from tinybh import (
-  bf16, bfp4, bfp8, blocks, cols, core, dram, exp, f32, full, i32, kernel, log, loop, maximum, otherwise, rect, rows, rsqrt, shard, sigmoid, silu, stack,
+  bf16, bfp4, bfp8, blocks, cols, core, dram, exp, f32, full, i32, log, loop, maximum, otherwise, rect, rows, rsqrt, shard, sigmoid, silu, stack,
   var, when, where, zeros,
 )
+from tinybh.compiler.dsl import kernel
 from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
 # =============================================================================

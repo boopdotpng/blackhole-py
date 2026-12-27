@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tests.kernels import activate, attention, two_products
 from tinybh.tools import pmc, viz
 
@@ -136,14 +137,14 @@ class TestViz(unittest.TestCase):
 
     card = _FakeCard()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def prod(x: bh.dram((1, 16, 16), bh.f32)):
       value = bh.silu(x.read().unpack_dst()).pack(bh.bf16)
       result = bh.dram.empty(value)
       result[...] = value
       return result
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def cons(x: bh.dram((1, 16, 16), bh.bf16)):
       value = x.read().unpack_dst().pack(bh.f32)
       result = bh.dram.empty(value)

@@ -10,6 +10,7 @@ import ml_dtypes
 import numpy as np
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh.asm import RInst
 from tinybh.autogen import cfg
 from tinybh.autogen import tensix as tt
@@ -278,14 +279,14 @@ def fast(fn):
   return approx
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def matmul(a, b, *, trips, fidelity=None):
   acc = bh.zeros((a.shape[0], b.shape[0], a.rows, 16))
   for _ in bh.loop(trips): acc.mvmul(a.unpack_b(), b.unpack_a(), fidelity=fidelity)
   return acc.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def stepping(a, b, *, trips, fidelity, cyclic=False, strided=False):
   acc = bh.zeros((4, 4, 16, 16))
   def step(k):
@@ -301,7 +302,7 @@ def stepping(a, b, *, trips, fidelity, cyclic=False, strided=False):
   return acc.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def overlapped(a, b, *, trips, k, negate=False):
   shape = (a.shape[1], b.shape[0])
   total = bh.l1.empty((*shape, 16, 16), bh.f32)
@@ -312,14 +313,14 @@ def overlapped(a, b, *, trips, k, negate=False):
   return total
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def vector(x, *, trips, fn):
   v = bh.var(x.unpack_dst())
   for _ in bh.loop(trips): v.set(fn(v.value))
   return v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def two_maps(x, *, trips):
   u, v = bh.var(x[:8].unpack_dst()), bh.var(x[8:].unpack_dst())
   for _ in bh.loop(trips):
@@ -328,7 +329,7 @@ def two_maps(x, *, trips):
   return u.pack(), v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def format_switch(a, b, *, trips):
   x, y = bh.l1.empty(a.shape), bh.l1.empty(b.shape, bh.f16)
   a.unpack_dst().pack(to=x)
@@ -339,14 +340,14 @@ def format_switch(a, b, *, trips):
   return x, y
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def dynamic_k(a, b, *, trips: bh.i32[1:8193]):
   acc = bh.zeros((4, 4, 16, 16))
   for _ in bh.loop(trips): acc.mvmul(a.unpack_b(), b.unpack_a())
   return acc.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def reload(x, *, trips, fn):
   # Feed fresh inputs each time, e.g. iterating exp would overflow. Peel the
   # final iteration so we can return the result without a loop-carried copy.
@@ -355,7 +356,7 @@ def reload(x, *, trips, fn):
   return fn(x).pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def store(x, *, trips, start=0, **options):
   v = x.unpack_dst()[start:]
   for _ in bh.loop(trips - 1):
@@ -363,7 +364,7 @@ def store(x, *, trips, start=0, **options):
   return v.pack(**options)
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def accumulate(x, *, trips, dtype, reset=False, reread=False):
   v = x.unpack_dst()
   total = bh.l1.empty(v.shape, dtype)
@@ -373,7 +374,7 @@ def accumulate(x, *, trips, dtype, reset=False, reread=False):
   return total.unpack_dst().pack() if reread else total
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def reset_then_store(x, *, trips: bh.i32[1:4097]):
   # One trip skips the fold. Otherwise the final iteration leaves L1_Acc enabled.
   v = x.unpack_dst()
@@ -383,21 +384,21 @@ def reset_then_store(x, *, trips: bh.i32[1:4097]):
   return total, (v[2] - v[0]).pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def roundtrip(x, *, trips):
   v = bh.var(x.unpack_dst())
   for _ in bh.loop(trips): v.set(v.pack().unpack_dst())
   return v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def indexed_sum(x, *, trips):
   total = bh.zeros((4, 16, 16))
   for i in bh.loop(trips): total += x[i % 2].unpack_dst()
   return total.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def swap(x, *, trips):
   u, v = bh.var(x[:4].unpack_dst()), bh.var(x[4:].unpack_dst())
   for _ in bh.loop(trips):
@@ -407,7 +408,7 @@ def swap(x, *, trips):
   return u.pack(), v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def branch(x, *, trips):
   v = bh.var(x.unpack_dst())
   for i in bh.loop(trips):
@@ -416,7 +417,7 @@ def branch(x, *, trips):
   return v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def two_products(x, y, *, trips, share_a=False):
   shape = (2, 4) if share_a else (4, 2)
   u, v = bh.zeros((*shape, 16, 16)), bh.zeros((*shape, 16, 16))
@@ -432,7 +433,7 @@ def two_products(x, y, *, trips, share_a=False):
   return u.pack(), v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def nested_maps(x, *, trips: bh.i32[1:8194]):
   u, v = bh.var(x[:4].unpack_dst()), bh.var(x[4:].unpack_dst())
   for _ in bh.loop(trips):
@@ -441,7 +442,7 @@ def nested_maps(x, *, trips: bh.i32[1:8194]):
   return u.pack(), v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def residual_mma(a, b, bias, *, trips):
   residual = bias.unpack_dst()
   total = bh.l1.empty((2, 4, 16, 16), bh.f32)
@@ -452,14 +453,14 @@ def residual_mma(a, b, bias, *, trips):
   return total
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def changing_store(x, *, trips, stages, dtype):
   v = bh.var(x.unpack_dst())
   for _ in bh.loop(trips): v.set(-v.pack(dtype, depth=stages).unpack_dst())
   return v.pack()
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def changing_pack(x, *, trips, dtype):
   total = bh.l1.empty((4, 16, 16), dtype)
   for i in bh.loop(trips):
@@ -467,7 +468,7 @@ def changing_pack(x, *, trips, dtype):
   return total
 
 
-@bh.kernel(cores=WORKERS)
+@dsl.kernel(cores=WORKERS)
 def irregular(a, b, *, trips):
   acc = bh.zeros((4, 4, 16, 16))
   for i in bh.loop(trips):
@@ -1280,7 +1281,7 @@ def mop_config(code):
 
 class TestRooflineCodegen(unittest.TestCase):
   def test_face_coordinates(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def coords(x):
       return (x.unpack_dst() + bh.lane_row() + bh.lane_col() + bh.lane()).pack()
 
@@ -1307,7 +1308,7 @@ class TestRooflineCodegen(unittest.TestCase):
         self.assertEqual([w for w in words if w.op == O.SFPAND], masks * len(adds))
 
   def test_column_replay(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def cols(x: bh.l1((2, 16, 16), bh.i32)):
       return (x.unpack_dst() + bh.lane_col()).pack()
     code = cols.lower().assembly[MATH]
@@ -1319,13 +1320,13 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual(mop_config(code)[:2], [8, 1])
 
   def test_splat_loads(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def constant(): return bh.splat(-0x1234567).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def small(v: bh.i32[0:65536]): return bh.splat(v).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def wide(v: bh.i32): return bh.splat(v, shape=(2, 8, 16)).pack()
 
     # Evaluate the RV32 patch sequence, including sign extension, before decoding the resulting words.
@@ -1354,7 +1355,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual([w for w in tx(full) if w.op == O.SFPSTORE], stores)
 
   def test_splat_loop(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def accumulate(v: bh.i32[0:17]):
       a = bh.var(bh.splat(0))
       for i in bh.loop(10): a += bh.splat(i + v)
@@ -1419,7 +1420,7 @@ class TestRooflineCodegen(unittest.TestCase):
         self.assertEqual(other, last)
 
   def test_reuse_after_sfpu(self):
-    @bh.kernel(cores=WORKERS)
+    @dsl.kernel(cores=WORKERS)
     def reuse(a, b):
       product = bh.zeros((1, 1, 16, 16))
       for _ in bh.loop(11): product.mvmul(a.unpack_b(), b.unpack_a())
@@ -1480,7 +1481,7 @@ class TestRooflineCodegen(unittest.TestCase):
           self.assertEqual(sum(w.op == O.SFPLOADMACRO for w in words), loads)
 
   def test_live_macro_input(self):
-    @bh.kernel(cores=WORKERS)
+    @dsl.kernel(cores=WORKERS)
     def saved(a, *, fn):
       v = a.unpack_dst()
       y = fn(v)
@@ -1565,7 +1566,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertTrue(all(w.op == O.PACR for w in tx(inner_loop(p.assembly[PACK]))))
 
     # A conversion of a carried value must still execute on every trip.
-    @bh.kernel(cores=WORKERS)
+    @dsl.kernel(cores=WORKERS)
     def changing(x, *, trips):
       v = bh.var(x.unpack_dst())
       for _ in bh.loop(trips):
@@ -1636,7 +1637,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertFalse(any(i.op == "sw" for i in body))
     self.assertEqual(sum(w.op == O.SFPSTORE for w in tx(body)), 128)
 
-    @bh.kernel(cores=WORKERS)
+    @dsl.kernel(cores=WORKERS)
     def live(a, b):
       keep = a.unpack_dst()
       for _ in bh.loop(17):

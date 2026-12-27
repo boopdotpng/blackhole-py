@@ -24,9 +24,10 @@ import ml_dtypes
 import numpy as np
 
 from tinybh import (
-  Buffer, CommandGraph, L1Overflow, P150, bf16, cols, core, dram, exp, f32, full, get_card, get_cluster, i32, kernel, l1, lane, log, loop, maximum,
+  Buffer, CommandGraph, L1Overflow, P150, bf16, cols, core, dram, exp, f32, full, get_card, get_cluster, i32, l1, lane, log, loop, maximum,
   otherwise, rect, rows, rsqrt, shard, sigmoid, silu, sqrt, stack, var, when, where, zeros,
 )
+from tinybh.compiler.dsl import kernel
 
 # =============================================================================
 # Configuration

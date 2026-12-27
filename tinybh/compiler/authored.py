@@ -10,18 +10,22 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
-from inspect import Parameter, Signature
 from itertools import islice
 from math import prod
 
 from tinybh.arch import DST_F32_FACES
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.helpers import VIZ
-from tinybh.runtime.buffer import Buffer
+from tinybh.runtime import CommandGraph, get_card
+from tinybh.runtime.abi import L1_END
+from tinybh.runtime.buffer import ROW_MAJOR, TILED, Buffer
+from tinybh.runtime.card import Workers
+from tinybh.runtime.graph import Param, _capture
 from tinybh.runtime.grid import Grid
 from . import TT_KERNEL_CACHE, cached_emit, dsl, lower, sfpu
 from .emit import launch_config
-from .ir import PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, node, opener_of, val
+from .ir import (PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, node, opener_of,
+                 param, val)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -72,6 +76,7 @@ class AuthoredProgram:
   outputs: tuple[Memory, ...]
   body: tuple[Expr | Loop | Branch, ...]
   lazy: dict[int, Expr]
+  params: tuple[tuple[str, int, int], ...] = ()
 
 
 @contextmanager
@@ -96,12 +101,14 @@ def _explicit(op, *args):
   if _axes(args): raise ValueError(f"{op} touches a lazy axis. Use 'for i in g.loop(n)' for movement and control flow")
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, repr=False)
 class Value:
   g: GraphBuilder
   ref: MemRef
   axes: frozenset = frozenset()
   transpose: bool = False
+
+  def __repr__(self): return f"{type(self).__name__}<{self.dtype.name}>{self.shape}"
 
   def __getattr__(self, name):
     if hasattr(MemRef, name): return getattr(self.ref, name)
@@ -173,10 +180,11 @@ class MathOps(Value):
     shape = self.shape if row is None else (*self.shape[:-2], max(self.shape[-2], 16), self.shape[-1])
     return self.g._math("bcast", (self,), shape, row=row, col=col)
 
-  def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, **kw):  # noqa: A002
+  def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, layout=TILED, depth=1):  # noqa: A002
     _explicit("pack", self, to, add)
     out = to if to is not None else self.g._new(L1, self.shape, dtype or _dtype(self))
-    self.g._emit("pack", (self,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, **kw)
+    if to is None: out = replace(out, ref=replace(out.ref, row_major=layout is ROW_MAJOR, depth=depth))
+    self.g._emit("pack", (self,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, layout=layout, depth=depth)
     return out
 
 
@@ -200,6 +208,16 @@ class L1(MathOps, Memory):
   def send(self, **kw): return self.g._move("send", self, **kw)
   def gather(self, **kw): return self.g._move("gather", self, **kw)
   def exchange(self): return self.g._move("exchange", self)
+
+  def scalar(self, index=0, *, clamp=None):
+    """Load one i32/u32 element into an RV32 scalar. `clamp=(lo, hi)` gives it a usable range."""
+    _explicit("scalar", self, index)
+    if self.dtype not in (dtypes.i32, dtypes.u32): raise TypeError("scalar expects an i32/u32 L1 tile")
+    if self.transpose or self.row_major: raise TypeError("scalar expects a tiled L1 value")
+    idx, limit = val(index), self.faces * self.rows * 16
+    if idx.vmin < 0 or idx.vmax >= limit: raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
+    v = node("load_l1", (idx,), self, -(1 << 31), (1 << 31) - 1)
+    return v.clamp(*clamp) if clamp is not None else v
 
 
 def _dtype(x):
@@ -251,11 +269,11 @@ class _Index(Val):
 
 class GraphBuilder:
   """Build a concrete worker program. Inputs in declaration order form the launch ABI."""
-  def __init__(self, name, *, grid=None, cores=None):
+  def __init__(self, name, *, grid=None, cores=None, bounds=None):
     self.name, self.workers = name, cores
     self.grid, self.cores = launch_config(grid, cores)
     self.context = dsl.Trace(self.grid, self.cores)  # topology and index bounds only
-    self.inputs, self.body, self.lazy = [], [], {}
+    self.inputs, self.body, self.lazy, self.params, self._bounds = [], [], {}, [], dict(bounds or {})
     self._depth = 0
     self._iterations, self._written, self._allocated = [], set(), {}
 
@@ -278,6 +296,18 @@ class GraphBuilder:
     x = self._new(cls, spec, dtype)
     self.inputs.append(x)
     return x
+
+  def param(self, name, lo=-(1 << 31), hi=1 << 31):
+    """A launch scalar in [lo, hi), passed by keyword: k(*buffers, name=value)."""
+    if self._depth: raise ValueError("declare params outside control flow")
+    if not isinstance(name, str) or any(n == name for n, _, _ in self.params): raise ValueError(f"invalid or duplicate param {name!r}")
+    if type(lo) is not int or type(hi) is not int or lo < -(1 << 31) or hi > 1 << 31: raise ValueError("param bounds must be RV32 integers")
+    hi -= 1
+    if (b := self._bounds.get(name)) is not None: lo, hi = max(lo, b[0]), min(hi, b[1])
+    if lo > hi: raise ValueError(f"{name}: empty param bounds [{lo}, {hi}]")
+    self.params.append((name, lo, hi))
+    p = param(len(self.params) - 1, name, lo, hi)
+    return _Index(p.op, p.src, p.arg, p.vmin, p.vmax)
 
   def dram(self, shape, dtype=None):
     if self._depth: raise ValueError("declare outputs outside control flow")
@@ -328,6 +358,7 @@ class GraphBuilder:
     # Use the SFPU's own promotion rules, including scalar branches of where.
     lanes = [sfpu.LParam(i, _dtype(x)) if isinstance(x, MathOps) else x for i, x in enumerate(args)]
     if name in ("where", "maximum", "minimum"): dtype = getattr(sfpu, name)(*lanes).dtype
+    elif name.startswith("sfpu."): dtype = getattr(sfpu, name[5:])(*lanes, **kw).dtype
     elif name.startswith("__") or name in ("cast", "bitcast"): dtype = getattr(lanes[0], name)(*lanes[1:]).dtype
     else: dtype = _dtype(xs[0])
     return self._math("lane", args, max(xs, key=lambda x: x.faces).shape, dtype, name=name, **kw)
@@ -351,6 +382,22 @@ class GraphBuilder:
     shape = args[0].shape if len(args) == 3 else (left.rows * left.faces, 16 * right.faces)
     return self._math("mma", args, shape, T=T ^ right.transpose, fidelity=fidelity)
 
+  def elwadd(self, left, right):
+    """FPU elementwise left + right of two L1 operands. Use right.T to transpose the right operand."""
+    if not isinstance(left, L1) or not isinstance(right, L1) or left.transpose: raise TypeError("elwadd expects L1 left and right operands")
+    if left.shape != right.shape or left.rows != 16: raise ValueError("elwadd expects matching full faces")
+    return self._math("elwadd", (left, right), left.shape, T=right.transpose)
+
+  def stack(self, *values):
+    """Stack matching math values along a new leading axis."""
+    if not values or any(not isinstance(x, MathOps) for x in values): raise TypeError("stack expects math values")
+    x = values[0]
+    if any(v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values): raise ValueError("stack needs matching values")
+    return self._math("stack", values, (len(values), *x.shape), _dtype(x))
+
+  @cached_property
+  def sfpu(self): return _Sfpu(self)
+
   def zeros(self, shape, dtype=dtypes.f32): return self._math("zero", (), shape, dtype)
   def full(self, shape, value): return self.zeros(shape) + value
   def splat(self, v, shape=(1, 16)): return self._math("splat", (v,), shape, dtypes.i32)
@@ -362,7 +409,7 @@ class GraphBuilder:
       if x.shape != y.shape or _dtype(x) is not _dtype(y): raise ValueError("scalar where needs matching shapes and dtypes")
       return self._math("select", (val(p), x, y), x.shape, _dtype(x))
     return self._lane("where", p, x, y)
-  lane_row, lane_col, rect = staticmethod(dsl.lane_row), staticmethod(dsl.lane_col), staticmethod(dsl.rect)
+  lane, lane_row, lane_col, rect = staticmethod(dsl.lane), staticmethod(dsl.lane_row), staticmethod(dsl.lane_col), staticmethod(dsl.rect)
 
   def range(self, n):
     n = val(n)
@@ -448,8 +495,20 @@ class GraphBuilder:
     if any(not isinstance(x, Memory) or x.g is not self for x in outputs): raise ValueError("return this graph's L1 or DRAM outputs")
     if self._depth: raise ValueError("unclosed region")
     if not outputs: outputs = tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram")
-    ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.lazy))
+    ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.lazy), tuple(self.params))
     return BuiltKernel(ap, self.workers)
+
+
+class _Sfpu:
+  """The raw SFPU intrinsics of compiler/sfpu.py on math values: g.sfpu.exexp(x), g.sfpu.lut6(x, slopes, offsets)."""
+  def __init__(self, g): self.g = g
+
+  def __getattr__(self, name):
+    fn = getattr(sfpu, name)
+    if not callable(fn) or isinstance(fn, type): return fn
+    def intrinsic(*args, **kw):
+      return self.g._lane(f"sfpu.{name}", *args, **kw) if any(isinstance(x, MathOps) for x in args) else fn(*args, **kw)
+    return intrinsic
 
 
 @dataclass(frozen=True)
@@ -480,7 +539,7 @@ Graph = GraphBuilder
 class _Lower:
   def __init__(self, ap):
     self.ap, self.t = ap, dsl.Trace(ap.grid, ap.cores)
-    self.values, self.indices, self.loads, self.held = {}, {}, {}, {}
+    self.values, self.indices, self.loads, self.held, self.l1_loads = {}, {}, {}, {}, {}
     self.notes = []
     self.readers = Counter()
     def count(body):
@@ -497,10 +556,15 @@ class _Lower:
 
   def scalar(self, v):
     if isinstance(v, tuple): return tuple(map(self.scalar, v))
+    if isinstance(v, dsl.CoreGroup): return replace(v, root=self.scalar(v.root), bounds=self.scalar(v.bounds))
     if not isinstance(v, Val): return v
     if v.op in ("iter", "axis"):
       if v.arg not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
       return self.indices[v.arg]
+    # Authored loads name a builder value. Load from its lowered reference once.
+    if v.op == "load_l1" and isinstance(v.arg, Value):
+      if id(v) not in self.l1_loads: self.l1_loads[id(v)] = v, self.value(v.arg).scalar(self.scalar(v.src[0]))
+      return self.l1_loads[id(v)][1]
     return node(v.op, tuple(map(self.scalar, v.src)), v.arg, v.vmin, v.vmax)
 
   def value(self, x):
@@ -661,6 +725,10 @@ class _Lower:
         if kw["to"] is not None: self.barrier()
         return result
       case "select": return self.select(e)
+      case "stack": return dsl.stack(*map(self.math, src))
+      case "elwadd":
+        left, right = map(self.value, src)
+        return dsl.elwadd(left.unpack_b(), right.unpack_a(T=kw["T"]))
       case "zero": return dsl.zeros(out.shape, out.dtype).value
       case "splat": return dsl.splat(self.scalar(src[0]), out.shape)
       case "mma": return self.mma(e, following=following)
@@ -669,8 +737,10 @@ class _Lower:
       case "bcast": return self.math(src[0]).bcast(**kw)
       case "lane":
         args = tuple(map(self.math, src))
-        if kw["name"] == "where": return dsl.where(*args)
-        return getattr(args[0], kw["name"])(*args[1:], **{k: v for k, v in kw.items() if k != "name"})
+        name, rest = kw["name"], {k: v for k, v in kw.items() if k != "name"}
+        if name == "where": return dsl.where(*args)
+        if name.startswith("sfpu."): return getattr(dsl.sfpu, name[5:])(*args, **rest)
+        return getattr(args[0], name)(*args[1:], **rest)
       case _: raise ValueError(f"unknown authored op {e.op}")
 
   @staticmethod
@@ -727,6 +797,7 @@ class _Lower:
 
   def run(self):
     t, ap = self.t, self.ap
+    t.params = list(ap.params)
     with _using(t):
       for x in ap.inputs:
         ref = t.new(x.space, x.tiles, x.dtype, x.rows, block=x.block, valid=x.valid)
@@ -736,7 +807,7 @@ class _Lower:
       result = tuple(map(self.value, ap.outputs))
       # The existing validator needs just the completed trace and return values.
       outputs, updates = dsl.Kernel._validate_outputs(None, t, result)
-    p = KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), updates=updates,
+    p = KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), params=ap.params, updates=updates,
                       scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes))
     return _fit(p, t)
 
@@ -933,42 +1004,149 @@ def lower_authored(ap: AuthoredProgram) -> KernelProgram:
   return _Lower(ap).run()
 
 
-class BuiltKernel(dsl.Kernel):
-  """A concrete specialization. Use the existing launch, capture and verifier ABI.
+def _launch(k, args, kwargs, run):
+  if (hook := dsl._trace_hook.get()) is not None: return hook(k, args, kwargs)
+  if (graph := _capture.get()) is not None: return run(graph)
+  graph = CommandGraph()
+  result = run(graph)
+  graph.compile().run(wait=True)
+  return result
 
-  There is no Python function to re-trace or introspect. A fixed positional
-  signature lets CommandGraph and the verifier bind the actual input buffers.
+
+def _card(cores, buffers):
+  card = cores.card if isinstance(cores, Workers) else None
+  for b in buffers:
+    if isinstance(b, Buffer) and b.mem is not None:
+      if card is not None and card is not b.card: raise ValueError("kernel inputs and workers must share a device")
+      card = b.card
+  return card
+
+
+class BuiltKernel:
+  """A concrete specialization: positional input buffers, keyword launch scalars.
+
+  There is no Python function to re-trace or introspect. Pass None for an input
+  the builder received as None; it is not part of the launch ABI.
   """
   def __init__(self, ap, workers):
     self.authored, self.cores, self.__name__ = ap, workers, ap.name
-    self.sig = Signature(Parameter(f"arg{i}", Parameter.POSITIONAL_ONLY) for i in range(len(ap.inputs)))
     self.trace = lower_authored(ap)
     self._cache = {}
 
-  def lower(self, *args, grid=None, to="emit"):
+  def _inputs(self, args):
+    bufs = [b for b in args if b is not None]
+    p = self.trace
+    if len(bufs) != len(p.inputs): raise TypeError(f"{self.__name__}: expected {len(p.inputs)} input buffers, got {len(bufs)}")
+    for x, b in zip(p.inputs, bufs):
+      if not isinstance(b, Buffer): continue
+      if b.replace(cores=None).key != x.buffer().key: raise TypeError("graph input layout mismatch")
+      if b.core_mask is not None and b.core_mask & ((1 << p.cores) - 1) != (1 << p.cores) - 1: raise ValueError("missing L1 workers")
+    return bufs
+
+  def lower(self, *args, grid=None, to="emit", **scalars):
     p = self.trace
     if grid is not None and grid != p.grid: raise ValueError("grid differs from the built graph")
+    if scalars.keys() - {n for n, _, _ in p.params}: raise TypeError(f"{self.__name__}: unknown launch scalars {sorted(scalars)}")
     if args:
-      bound = self.sig.bind(*args)
-      for x, b in zip(p.inputs, args):
-        if not isinstance(b, Buffer) or b.replace(cores=None).key != x.buffer().key: raise TypeError("graph input layout mismatch")
-        if b.core_mask is not None and b.core_mask & ((1 << p.cores) - 1) != (1 << p.cores) - 1: raise ValueError("missing L1 workers")
-      _, _, limit = self._resolve_device(bound, p.grid)
-      p = replace(p, l1_limit=limit)
+      card = _card(self.cores, self._inputs(args))
+      if card is not None and card.grid != p.grid: raise ValueError("grid does not match the selected device")
+      p = replace(p, l1_limit=min(card.l1_limits[:p.cores]) if card is not None else L1_END)
     if not TT_KERNEL_CACHE or VIZ or to == "trace": return p.lower(to)
     key = to, p.l1_limit
     if key not in self._cache: self._cache[key] = cached_emit(p) if to == "emit" else p.lower(to)
     return self._cache[key]
 
+  def compile(self, *args, **kw): return self.lower(*args, **kw).binary  # noqa: A003
+  def explain(self, *args, **kw): print(self.lower(*args, **kw).summary())
+  def __call__(self, *args, **scalars): return _launch(self, args, scalars, lambda graph: self._enqueue(graph, args, scalars, False))
+  def enqueue(self, graph, /, *args, timed=False, **scalars): return self._enqueue(graph, args, scalars, timed)
 
-def build_kernel(fn, *inputs, grid=None, cores=None, **kw):
-  """Call fn(g, *handles, **static_options) once and bind its returned outputs.
+  def _enqueue(self, graph, args, scalars, timed):
+    ins = self._inputs(args)
+    if any(not isinstance(b, Buffer) or b.mem is None for b in ins): raise TypeError("launch expects live input buffers")
+    card = _card(self.cores, ins) or get_card()
+    p = self.lower(*args, grid=card.grid, **scalars)
+    upd = dict(p.updates)
+    out = tuple(
+      ins[upd[i]] if i in upd else (
+        Buffer.l1(x.buffer(), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else graph.empty(x.buffer(), device=card)
+      )
+      for i, x in enumerate(p.outputs)
+    )
+    reads, writes, values = [x.mem for x in ins], [x.mem for x in out], []
+    for name, lo, hi in p.params:
+      if name not in scalars: raise TypeError(f"{self.__name__}: missing launch scalar {name!r}")
+      v = scalars[name]
+      if isinstance(v, Param): values.append(replace(v, bounds=(lo, hi)))
+      elif type(v) is not int or not lo <= v <= hi: raise ValueError(f"param {name}={v!r} outside [{lo}, {hi}]")
+      else: values.append(v)
+    graph.exec(card, p.binary, reads + writes + values, reads=reads, writes=writes, timed=timed, _kernel=p)
+    return p.result(out)
 
-  Pass descriptors or live buffers in input order. The result can be inspected
-  offline with .lower(to="trace") or launched with kernel(*live_buffers).
+
+_builds: dict[tuple, BuiltKernel] = {}
+
+
+def _layout(s):
+  if s is None or not isinstance(s, Buffer): return s
+  return s.concrete({}).replace(cores=None).key
+
+
+class Kernel:
+  """fn(g, *inputs, **options) bound to workers and static options.
+
+  Every Kernel with the same function, workers, options, grid, input layouts
+  and Param bounds shares one build, so k = bh.kernel(fn, cores=n, x=1) is
+  cheap to write inline at a call site.
   """
-  if grid is None:
-    grid = next((s.card.grid for s in inputs if isinstance(s, Buffer) and s.mem is not None), None)
-  g = GraphBuilder(fn.__name__, grid=grid, cores=cores)
-  result = fn(g, *map(g.input, inputs), **kw)
-  return g.build(*(() if result is None else dsl._tuple(result)))
+  def __init__(self, fn, cores=None, **options):
+    self.fn, self.cores, self.options, self.__name__ = fn, cores, options, fn.__name__
+    for k, v in options.items():
+      try: hash(v)
+      except TypeError: raise TypeError(f"{fn.__name__}: option {k}={v!r} is not hashable") from None
+    self._key = fn, cores, tuple(sorted(options.items()))
+
+  def build(self, *inputs, grid=None, **scalars):
+    bounds = tuple(sorted((k, v.bounds) for k, v in scalars.items() if isinstance(v, Param) and v.bounds is not None))
+    if grid is None and (card := _card(self.cores, inputs)) is not None: grid = card.grid
+    grid, _ = launch_config(grid, self.cores)
+    key = (*self._key, grid, tuple(map(_layout, inputs)), bounds)
+    if (built := _builds.get(key) if TT_KERNEL_CACHE else None) is None:
+      g = GraphBuilder(self.fn.__name__, grid=grid, cores=self.cores, bounds=dict(bounds))
+      result = self.fn(g, *(None if s is None else g.input(s) for s in inputs), **self.options)
+      built = g.build(*(() if result is None else dsl._tuple(result)))
+      if TT_KERNEL_CACHE: _builds[key] = built
+    return built
+
+  def lower(self, *inputs, grid=None, to="emit", **scalars):
+    built = self.build(*inputs, grid=grid, **scalars)
+    live = all(s is None or isinstance(s, Buffer) for s in inputs)
+    return built.lower(*(inputs if live else ()), grid=grid, to=to, **scalars)
+
+  def compile(self, *args, **kw): return self.lower(*args, **kw).binary  # noqa: A003
+  def explain(self, *args, **kw): print(self.lower(*args, **kw).summary())
+  def __call__(self, *args, **scalars): return _launch(self, args, scalars, lambda graph: self._enqueue(graph, args, scalars, False))
+  def enqueue(self, graph, /, *args, timed=False, **scalars): return self._enqueue(graph, args, scalars, timed)
+
+  def _enqueue(self, graph, args, scalars, timed):
+    card = _card(self.cores, args) or get_card()
+    return self.build(*args, grid=card.grid, **scalars)._enqueue(graph, args, scalars, timed)
+
+
+def kernel(fn, *, cores=None, **options):
+  """Bind a builder fn(g, *inputs, **options) to workers and static options. Call it with buffers and keyword scalars."""
+  return Kernel(fn, cores, **options)
+
+
+def build_kernel(fn, *inputs, grid=None, cores=None, **options):
+  """Call fn(g, *handles, **options) once and bind its returned outputs. An input passed as None reaches fn as None."""
+  return Kernel(fn, cores, **options).build(*inputs, grid=grid)
+
+
+def launch_inputs(k, args, kwargs):
+  """The buffers one launch reads, in ABI order, for a graph kernel or an old DSL kernel."""
+  if isinstance(k, dsl.Kernel):
+    bound = k.sig.bind(*args, **kwargs)
+    bound.apply_defaults()
+    return [s for s in bound.arguments.values() if isinstance(s, Buffer)]
+  return [b for b in args if b is not None]

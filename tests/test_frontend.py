@@ -7,13 +7,14 @@ from unittest.mock import patch
 import numpy as np
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tinybh.compiler.ir import NCRISC, PACK
 from tinybh.runtime.abi import DATA_BASE, L1Overflow
 
 
 class TestFrontend(unittest.TestCase):
   def test_returned_view_cannot_shrink_dma_destination(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def copy(x: bh.dram((2, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       out[...] = x.read()
@@ -23,7 +24,7 @@ class TestFrontend(unittest.TestCase):
       copy.lower(to="trace")
 
   def test_pack_into_l1_input_precedes_dma(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def fill(x: bh.l1((1, 16, 16), bh.f32), out: bh.dram((1, 16, 16), bh.f32)):
       bh.zeros((16, 16)).pack(to=x)
       out[...] = x
@@ -32,7 +33,7 @@ class TestFrontend(unittest.TestCase):
     self.assertTrue(any(op.kind == "SYNC" and (op.arg.src, op.arg.dst) == (PACK, NCRISC) for op in p.ops), p.ops)
 
   def test_partial_column_counts_only_active_peers(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def broadcast(x: bh.dram((1, 16, 16), bh.f32)):
       return x.multicast(root=(bh.core.x, 0), to=bh.core.col)
 
@@ -41,7 +42,7 @@ class TestFrontend(unittest.TestCase):
     self.assertEqual(group.peers.evaluate({("special", "x"): 0, ("special", "y"): 0, ("special", "id"): 0}), 3)
 
   def test_snapshot_is_invariant_across_loop(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def add(out: bh.dram((1, 16, 16), bh.f32)):
       acc = bh.zeros((16, 16))
       old = acc.value
@@ -55,7 +56,7 @@ class TestFrontend(unittest.TestCase):
     self.assertTrue(old_plus_one.src[0].scope == (), p.ops)
 
   def test_accumulated_mvmul_zeroes_and_double_buffers(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mm(a: bh.l1((8, 4, 16, 16), bh.bf16), b: bh.l1((8, 4, 16, 16), bh.bf16)):
       out = bh.dram.empty((10, 4, 4, 16, 16), bh.bf16)
       for j in bh.loop(10):
@@ -70,7 +71,7 @@ class TestFrontend(unittest.TestCase):
     self.assertEqual((init.arg.kind, p.placement[product.dst[0].id].depth), ("zeroacc", 2))
 
   def test_otherwise_merges_both_branches(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def pick(x: bh.l1((2, 16, 16)), n: bh.i32[0:4], *, style):
       out = bh.dram.empty((1, 16, 16))
       if style == "var":
@@ -90,7 +91,7 @@ class TestFrontend(unittest.TestCase):
     for style in ("var", "else", "when"): self.assertEqual(shape(style), [("IF", 0, 0), ("ELSE", 1, 0), ("END", 1, 1)], style)
     for style in ("var", "else", "when"): self.assertTrue(pick.compile(style=style).image, style)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad(x: bh.l1((2, 16, 16)), n: bh.i32[0:4], *, mode):
       out = bh.dram.empty((1, 16, 16))
       v = bh.var()
@@ -119,7 +120,7 @@ class TestFrontend(unittest.TestCase):
     for shape in [(8,), (3, 16), (16, 17), (16, 0)]:
       with self.assertRaises(ValueError): bh.Buffer(shape)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def copy(x: bh.dram(("n", 1, 64))):
       result = bh.dram.empty(x.shape)
       for i in bh.loop(x.shape[0]):
@@ -132,7 +133,7 @@ class TestFrontend(unittest.TestCase):
   def test_read_depth_respects_lifetimes_and_persistent_space(self):
     from tinybh.runtime.abi import DATA_BASE, L1_END
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def stream(x: bh.dram((2, 8, 16, 16)), *, depth=None):
       scratch = bh.l1.empty((16, 16))
       for j in range(2):
@@ -170,7 +171,7 @@ class TestFrontend(unittest.TestCase):
     self.assertEqual(depths(stream.lower(x, depth=1)), [1, 1])
 
   def test_returned_scratch_is_whole_and_written(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def fill(*, mode):
       scratch = bh.l1.empty((2, 1, 64))
       if mode == "empty": return scratch
@@ -184,7 +185,7 @@ class TestFrontend(unittest.TestCase):
     self.assertEqual(fill.lower(mode="whole").outputs[0].shape, (2, 1, 64))
 
   def test_the_op_vocabulary_is_ten_kinds(self):
-    @bh.kernel(cores=20)
+    @dsl.kernel(cores=20)
     def k(x: bh.dram((20, 4, 16, 16), bh.bf16), n: bh.i32[0:4]):
       out = bh.dram.empty((20, 16, 16))
       mine = x[bh.core.id].read()
@@ -221,7 +222,7 @@ class TestFrontend(unittest.TestCase):
     self.assertTrue(k.lower().binary.image)
 
   def test_scratch_packed_in_a_loop_outlives_every_trip(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k(x: bh.dram((4, 16, 16), bh.f32)):
       out = bh.dram.empty((4, 16, 16))
       buf = bh.l1.empty((4, 16, 16))
@@ -245,7 +246,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_consecutive_lane_ops_are_one_pass(self):
     def passes(fn, **kw):
-      @bh.kernel(cores=1)
+      @dsl.kernel(cores=1)
       def k(x: bh.dram((2, 16, 16), bh.f32)):
         out = bh.dram.empty((16, 16))
         out[...] = fn(x.read()).pack()
@@ -271,7 +272,7 @@ class TestFrontend(unittest.TestCase):
     self.assertEqual(len(passes(pinned)), 2)
 
   def test_a_pass_that_needs_too_many_lregs_asks_for_eval(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k(x: bh.dram((1, 16, 16), bh.f32), *, split):
       out = bh.dram.empty((16, 16))
       a = x.read().unpack_dst()
@@ -283,7 +284,7 @@ class TestFrontend(unittest.TestCase):
     self.assertTrue(k.lower(split=True).binary.image)
 
   def test_lane_index_intrinsics_and_full(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k(x: bh.dram((1, 16, 16), bh.f32)):
       out = bh.dram.empty((16, 16))
       a = x.read().unpack_dst()
@@ -295,7 +296,7 @@ class TestFrontend(unittest.TestCase):
 
     p = k.lower(to="select")
     self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 1, p.summary())
-    with self.assertRaisesRegex(TypeError, "Dst value"): bh.kernel(lambda: bh.var((16, 16)), cores=1).lower()
+    with self.assertRaisesRegex(TypeError, "Dst value"): dsl.kernel(lambda: bh.var((16, 16)), cores=1).lower()
 
   def test_explain_shows_rings_handshakes_and_loop_paths(self):
     from tests.kernels import attention
@@ -303,7 +304,7 @@ class TestFrontend(unittest.TestCase):
     for part in ("rings:", "handshakes:", "by DValid", "by hardware semaphore", "by L1 counter", "loops:", "config writes hoisted"):
       self.assertIn(part, text)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mm(a: bh.l1((8, 4, 16, 16), bh.bf16), b: bh.l1((8, 4, 16, 16), bh.bf16), *, k):
       acc = bh.zeros((64, 64))
       for i in bh.loop(k): acc.mvmul(a[i].unpack_b(), b[i].unpack_a())
@@ -314,7 +315,7 @@ class TestFrontend(unittest.TestCase):
     self.assertIn("TRISC1: one MOP runs all 8 trips", mm.lower(k=8).summary())
 
   def test_source_registers_hold_one_token(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k(a: bh.l1((2, 16, 16), bh.bf16), *, mode):
       acc = bh.zeros((16, 16))
       b = a[0].unpack_b()
@@ -332,7 +333,7 @@ class TestFrontend(unittest.TestCase):
 
   @unittest.skipUnless(int(os.getenv("TT_TEST_DEVICE") or 0), "requires a locked device")
   def test_snapshot_and_mutable_dma_on_partial_column(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def update(x, local):
       acc = bh.zeros((16, 16))
       old = acc.value

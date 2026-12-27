@@ -5,13 +5,14 @@ from unittest.mock import patch
 import numpy as np
 
 import tinybh as bh
+from tinybh.compiler import dsl
 from tests.kernels import activate, attention, two_products
 from tinybh.autogen import tensix as tt
 from tinybh.compiler.emit import check_words
 from tinybh.tools.disasm import disassemble
 
 
-@bh.kernel(cores=4)
+@dsl.kernel(cores=4)
 def add(x: bh.dram(("n", 16, 16), bh.bf16), y: bh.dram(("n", 16, 16), bh.bf16)):
   out = bh.dram.empty(x.shape, bh.f32)
   for i in bh.shard(x.shape[0]):
@@ -21,7 +22,7 @@ def add(x: bh.dram(("n", 16, 16), bh.bf16), y: bh.dram(("n", 16, 16), bh.bf16)):
   return out
 
 
-@bh.kernel(cores=4)
+@dsl.kernel(cores=4)
 def recurrence(x: bh.dram((4, 16, 16), bh.f32)):
   a, b = bh.var(x[bh.core.id].read().unpack_dst()), bh.zeros((16, 16))
   for _ in bh.loop(bh.core.id):
@@ -47,7 +48,7 @@ class TestCompiler(unittest.TestCase):
         dev.l1_allocs, dev._l1_limits, dev.workers = {}, None, tuple(range(count))
         self.assertEqual(len(dev.all), count)
 
-        @bh.kernel(cores=dev.all)
+        @dsl.kernel(cores=dev.all)
         def identity(x: bh.dram((1, 16, 16), bh.f32)):
           return x.multicast(to=bh.core.all)
 
@@ -67,7 +68,7 @@ class TestCompiler(unittest.TestCase):
         identity.lower(grid=bh.P150)
 
   def test_buffer_results(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def pair(x: bh.dram((3, 16, 16), bh.f32)):
       local, remote = bh.l1.empty(x.shape, bh.bf16), bh.dram.empty(x)
       for i in bh.loop(3):
@@ -84,7 +85,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(sum(o.kind == "PACK" for o in p.ops), 2)
     self.assertEqual(sum(o.kind == "COPY" for o in p.ops), 2)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad(x: bh.l1((1, 16, 16), bh.f32), *, mode):
       out = bh.l1.empty(x.shape)
       if mode == "alias":
@@ -110,7 +111,7 @@ class TestCompiler(unittest.TestCase):
   def test_nested_loops(self):
     calls = []
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def f():
       v = bh.zeros((1, 16, 16))
       for i in bh.loop(0):
@@ -129,7 +130,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(len(calls), 1)
 
   def test_shared_init(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def shared(x: bh.dram((1, 16, 16), bh.f32)):
       v = x.read().unpack_dst()
       a, b = bh.var(v[0]), bh.var(v[0])
@@ -147,7 +148,7 @@ class TestCompiler(unittest.TestCase):
     p.lower()
 
   def test_captured_zero(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def captured(x: bh.dram((1, 16, 16), bh.bf16)):
       zero = bh.zeros((16, 16))
       out = bh.dram.empty((2, 16, 16))
@@ -162,7 +163,7 @@ class TestCompiler(unittest.TestCase):
     self.assertNotIn("zeroacc", [o.arg.kind for o in p.ops if o.kind == "SFPU"])
 
   def test_invalid_update(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad():
       acc = bh.zeros((1, 16, 16))
       for _ in bh.loop(3): acc.set(bh.zeros((2, 16, 16)))
@@ -174,7 +175,7 @@ class TestCompiler(unittest.TestCase):
     for n in (1, 3, 4, 11):
       add.compile(n=n)
 
-    @bh.kernel(cores=2)
+    @dsl.kernel(cores=2)
     def dup(x: bh.dram((1, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       out[0] = x[0].read()
@@ -189,7 +190,7 @@ class TestCompiler(unittest.TestCase):
   def test_symbolic_compile(self):
     from tinybh.compiler.ir import Val
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def transpose(x: bh.dram(("n", "n", 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       for i in bh.loop(x.shape[0]):
@@ -203,7 +204,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(len(small.ops), len(large.ops))
 
   def test_stream_chain(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def chain(x: bh.l1((1, 16, 16), bh.f32), steps):
       for _ in range(steps):
         x = (x.unpack_dst() + 1.).pack()
@@ -216,7 +217,7 @@ class TestCompiler(unittest.TestCase):
   def test_scalar_region_inputs(self):
     from tinybh.compiler.ir import BRISC, MATH, UNPACK
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def guarded(x: bh.dram((1, 16, 16), bh.i32), y: bh.l1((1, 16, 16), bh.f32)):
       flag = x.read()
       v = bh.var()
@@ -232,7 +233,7 @@ class TestCompiler(unittest.TestCase):
     from tinybh.compiler.ir import BRISC, MATH, Scalar, op_load_refs
     from tinybh.sim.graph import encode
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def load(x: bh.dram((1, 16), bh.i32)):
       return bh.splat(x.read().scalar(3, clamp=(0, 15)) + 1, shape=(2, 8, 16)).pack()
 
@@ -250,20 +251,20 @@ class TestCompiler(unittest.TestCase):
     self.assertIn((2, 0, 0), map(tuple, edges))
 
   def test_splat_scope(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def escaped():
       for i in bh.loop(3): pass
       return bh.splat(i).pack()
     with self.assertRaisesRegex(ValueError, "escapes its loop"): escaped.lower()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def escaped_load(x: bh.dram((1, 16), bh.i32)):
       for _ in bh.loop(3): v = x.read().scalar()
       return bh.splat(v).pack()
     with self.assertRaisesRegex(ValueError, "escapes its region"): escaped_load.lower()
 
   def test_large_ring_credit(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def deep(x: bh.dram((2051, 1, 16), bh.bf16)):
       out = bh.dram.empty(x)
       for i in bh.loop(2051):
@@ -316,7 +317,7 @@ class TestCompiler(unittest.TestCase):
       check_words([tt.SFPMAD(dest=1), tt.SFPSHFT2(src=1, dest=2, mode=3)])
 
   def test_guarded_ring(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def guarded(x: bh.dram((4, 16, 16), bh.f32)):
       out = bh.dram.empty((2, 16, 16))
       for i in bh.loop(4):
@@ -331,7 +332,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(slot.index.arg, 0)
 
   def test_scope(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def leak():
       for _ in bh.loop(4):
         v = bh.zeros((16, 16))
@@ -341,7 +342,7 @@ class TestCompiler(unittest.TestCase):
       leak.lower()
 
   def test_mutable_dram_void_kernel(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def inplace(x: bh.dram((1, 16, 16), bh.f32)):
       x[0] = x[0].read()
 
@@ -351,7 +352,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(p.outputs[0].id, p.inputs[0].id)
 
   def test_bounds(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad(x: bh.dram((1, 16, 16), bh.f32)):
       x[1].read()
 
@@ -372,7 +373,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual(len(maps[0].arg.origins), 3)
 
     # Off-by-one shard access must still fail statically at trace time.
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def bad_shard(x: bh.dram((11, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       for i in bh.shard(11):
@@ -383,7 +384,7 @@ class TestCompiler(unittest.TestCase):
       bad_shard.lower()
 
   def test_approximation(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def fast(x: bh.dram((1, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       out[:] = x.read().unpack_dst().silu(fast=True).pack()
@@ -399,17 +400,17 @@ class TestCompiler(unittest.TestCase):
   def test_dram_read_ports_flag(self):
     from tinybh.runtime.abi import PROG_READ_PORTS
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def read_only(x: bh.dram((4, 16, 16), bh.f32)):
       return x.read()[:1].unpack_dst().pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def read_heavy(a: bh.dram((4, 16, 16), bh.f32), b: bh.dram((4, 16, 16), bh.f32)):
       out = bh.dram.empty(a)
       out[:] = (a.read().unpack_dst() + b.read().unpack_dst()).pack()
       return out
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def balanced(x: bh.dram((4, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       out[:] = x.read().unpack_dst().pack()
@@ -486,7 +487,7 @@ class TestCompiler(unittest.TestCase):
 
   def test_new_dsl_features(self):
     # 1. Mutable Dst accumulators in nested loops/blocks + auto depth + element shapes + void DRAM mutation
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def swiglu_new(x: bh.dram((16, 1, 16), bh.bf16), w: bh.dram((8, 2, 16, 4, 16, 16), bh.bfp4), out: bh.dram((8, 4, 1, 16), bh.bf16)):
       x_l1 = x.multicast(root=(0, 0), to=bh.core.all)
       for j in bh.shard(8):
@@ -510,7 +511,7 @@ class TestCompiler(unittest.TestCase):
     self.assertTrue(copy_depths and all(d >= 2 for d in copy_depths))
 
     # 2. Bound refinement inside `with when(...)` eliminates redundant clamps, plus mutable L1.empty + pack(add=) + explicit round=False
-    @bh.kernel(cores=2)
+    @dsl.kernel(cores=2)
     def embed_and_l1_acc(lo: bh.dram((16, 4, 1, 16), bh.bf16), hi: bh.dram((16, 4, 1, 16), bh.bf16),
                          h: bh.dram((4, 1, 16), bh.f32), tok: bh.i32[0:32]):
       scratch = bh.l1.empty((2, 1, 64), bh.bf16)
@@ -529,7 +530,7 @@ class TestCompiler(unittest.TestCase):
     self.assertGreater(len(p2.binary.image), 0)
 
     # 3. Mutable Dst accumulator mutated inside `with when(...)` merges cleanly via IF/ELSE/END
-    @bh.kernel(cores=2)
+    @dsl.kernel(cores=2)
     def cond_acc(x: bh.dram((2, 1, 16), bh.f32), out: bh.dram((2, 1, 16), bh.f32)):
       acc = bh.zeros((1, 16), bh.f32)
       with bh.when(bh.core.id == 0):
@@ -541,7 +542,7 @@ class TestCompiler(unittest.TestCase):
 
   def test_lanes(self):
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def custom(x: bh.dram((1, 16, 16), bh.f32)):
       out = bh.dram.empty(x)
       out[:] = bh.where(bh.lane() < 4, x.read().unpack_dst(), 0.0).pack()
@@ -559,7 +560,7 @@ class TestCompiler(unittest.TestCase):
     self.assertEqual((c.vmin, c.vmax), (3, 3))
 
     # 2. The middle iteration i == 1 is out of bounds under the guard.
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad_cond_loop(x: bh.dram((2, 16, 16), bh.f32)):
       out = bh.dram.empty((1, 16, 16))
       for i in bh.loop(3):
@@ -572,7 +573,7 @@ class TestCompiler(unittest.TestCase):
       bad_cond_loop.lower()
 
     # 3. Dynamic runtime Param write into a fresh 2-tile output must NOT pass coverage.
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def bad_dyn_out(x: bh.dram((1, 16, 16), bh.f32), pos: bh.i32[0:2]):
       out = bh.dram.empty((2, 16, 16))
       out[pos] = x[0].read().unpack_dst().pack()
@@ -582,7 +583,7 @@ class TestCompiler(unittest.TestCase):
       bad_dyn_out.lower()
 
   def test_param_and_core_coords(self):
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def indexed(x: bh.dram(("n", 16, 16), bh.f32), pos: bh.i32[0:"n"]):  # noqa: F821
       out = bh.dram.empty((4, 16, 16))
       out[bh.core.id] = x[pos].read().unpack_dst().pack()
@@ -600,7 +601,7 @@ class TestCompiler(unittest.TestCase):
     self.assertIn("16(s0)", brisc_src)  # 2 buffers (16 B) -> pos at +16(s0)
 
     # Also verify core.x / core.y load directly from firmware CORE_X / CORE_Y.
-    @bh.kernel(cores=4)
+    @dsl.kernel(cores=4)
     def coords(x: bh.dram((24, 16, 16), bh.f32)):
       out = bh.dram.empty((4, 16, 16))
       out[bh.core.id] = x[bh.core.x + bh.core.y].read().unpack_dst().pack()
@@ -647,7 +648,7 @@ class TestCompiler(unittest.TestCase):
 @unittest.skipUnless(os.getenv("TT_TEST_DEVICE"), "requires a locked device")
 class TestSilicon(unittest.TestCase):
   def test_face_coordinates(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def coords(faces, rows):
       z = bh.zeros((faces, rows, 16), bh.i32)
       return (z + bh.lane_row()).pack(), (z + bh.lane_col()).pack()
@@ -663,19 +664,19 @@ class TestSilicon(unittest.TestCase):
           np.testing.assert_array_equal(col.numpy(worker=0, raw=True), np.broadcast_to(np.arange(16), shape))
 
   def test_splat(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def constant():
       return bh.splat(-123456, (2, 16, 16)).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def narrow(v: bh.i32[0:65536]):
       return bh.splat(v).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def signed(v: bh.i32):
       return bh.splat(v).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def looped(v: bh.i32[0:65536]):
       out = bh.dram.empty((4, 1, 16), bh.i32)
       for i in bh.loop(4): out[i] = bh.splat(i + v).pack()
@@ -689,11 +690,11 @@ class TestSilicon(unittest.TestCase):
     np.testing.assert_array_equal(looped(65534).numpy(raw=True), np.broadcast_to(np.arange(65534, 65538)[:, None, None], (4, 1, 16)))
 
   def test_lane_masks(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def triangle(x: bh.dram((2, 16, 16))):
       return bh.where(bh.lane_row() >= bh.lane_col(), x.read().unpack_dst(), -1e30).pack()
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def mask(x: bh.dram((1, 16)), rem: bh.i32[0:17]):
       return bh.where(bh.lane_col() < bh.splat(rem), x.read().unpack_dst(), 0.).pack()
 
@@ -707,7 +708,7 @@ class TestSilicon(unittest.TestCase):
         np.testing.assert_array_equal(mask(x, rem).numpy(worker=0, raw=True), np.where(np.arange(16) < rem, row, 0.))
 
   def test_multicast(self):
-    @bh.kernel(cores=20)
+    @dsl.kernel(cores=20)
     def read(x):
       group = bh.rect(0, bh.core.y, 2, 1, root=(1, bh.core.y))
       bias = x[0, 0, :2].multicast(to=bh.core.all)
@@ -770,7 +771,7 @@ class TestSilicon(unittest.TestCase):
     )
 
   def test_sum_exp(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def sum_exp(x):
       value = x.read().unpack_dst().exp().sum().pack()
       result = bh.dram.empty(value)
@@ -783,7 +784,7 @@ class TestSilicon(unittest.TestCase):
       np.testing.assert_allclose(got, np.exp(x).sum(), rtol=2e-5)
 
   def test_row_stats(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def stats(x):
       v = x.read().unpack_dst()
       peak = v.max(over=bh.cols)
@@ -799,7 +800,7 @@ class TestSilicon(unittest.TestCase):
     np.testing.assert_allclose(out.numpy(raw=True), np.broadcast_to(ref, data.shape), rtol=3e-6)
 
   def test_matmul(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def matmul(x: bh.dram((4, "k", 16, 16), bh.bf16), w: bh.dram(("k", 4, 16, 16), bh.bf16)):
       left, weights = x.read(), w.read()
       acc = bh.zeros((4, 4, 16, 16))
@@ -828,7 +829,7 @@ class TestSilicon(unittest.TestCase):
   def test_math(self):
     from tinybh.compiler.dsl import MATH_APPROX
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def unary(x, *, name, fast):
       v = x.read().unpack_dst()
       out = bh.dram.empty(x)
@@ -858,7 +859,7 @@ class TestSilicon(unittest.TestCase):
           np.testing.assert_allclose(got, ref(x), rtol=0.06 if fast else 1e-5, atol=0.02 if fast else 1e-6)
 
   def test_guarded_read(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def blocks(x: bh.dram((8, 16, 16), bh.f32)):
       out = bh.dram.empty((4, 16, 16))
       for i in bh.loop(8):
@@ -872,7 +873,7 @@ class TestSilicon(unittest.TestCase):
     np.testing.assert_allclose(got, x[::2] / (1 + np.exp(-x[::2])), atol=0.02, rtol=0.03)
 
   def test_swap(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def swap(x: bh.dram((2, 16, 16), bh.f32)):
       a, b = (x[i].read().unpack_dst() for i in range(2))
       u, v = bh.var(a), bh.var(b)
@@ -891,7 +892,7 @@ class TestSilicon(unittest.TestCase):
   def test_collectives_bcast_send_gather(self):
     rng = np.random.default_rng(101)
 
-    @bh.kernel(cores=16)
+    @dsl.kernel(cores=16)
     def k_bcast_live(X: bh.dram(("N", "M", 16, 16), bh.f32)):
       Y = bh.dram.empty(X)
       x = X[bh.core.id].read()
@@ -904,7 +905,7 @@ class TestSilicon(unittest.TestCase):
     e1 = (x1.reshape(16, 16, 16) + x1[:16].reshape(1, 16, 16)).reshape(256, 16)
     np.testing.assert_array_equal(y1, e1)
 
-    @bh.kernel(cores=20)
+    @dsl.kernel(cores=20)
     def k_send_swap(X: bh.dram(("N", "M", 16, 16), bh.f32)):
       Y = bh.dram.empty(X)
       x = X[bh.core.id].read()
@@ -918,7 +919,7 @@ class TestSilicon(unittest.TestCase):
     e2 = (x2r - np.concatenate([x2r[1:2], x2r[0:1]], axis=0)).reshape(320, 16)
     np.testing.assert_array_equal(y2, e2)
 
-    @bh.kernel(cores=80)
+    @dsl.kernel(cores=80)
     def k_gather_ksplit(X: bh.dram(("M", "K", 16, 16), bh.bf16), W: bh.dram(("K", "N", 16, 16), bh.bf16)):
       Y = bh.dram.empty((1, 10, 16, 16), bh.f32)
       a, b = X[0, bh.core.x].read(), W[bh.core.x, bh.core.y].read()
@@ -939,7 +940,7 @@ class TestSilicon(unittest.TestCase):
     self.assertLess(float(np.linalg.norm(y3 - e3) / np.linalg.norm(e3)), 1e-3)
 
   def test_collectives_looped(self):
-    @bh.kernel(cores=10)
+    @dsl.kernel(cores=10)
     def k_loop(X: bh.dram(("T", "C", 16, 16), bh.f32)):
       Y = bh.dram.empty(X)
       for t in bh.loop(4):
@@ -960,7 +961,7 @@ class TestSilicon(unittest.TestCase):
     np.testing.assert_array_equal(got, want)
 
   def test_i32_pack_unpack_scalar(self):
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k_i32_add(x: bh.dram((1, 1, 16), bh.i32)):
       out = bh.dram.empty((1, 1, 16), bh.i32)
       out[0] = (x.read().unpack_dst() + 7).pack(bh.i32)
@@ -970,7 +971,7 @@ class TestSilicon(unittest.TestCase):
     got = k_i32_add(bh.Buffer.from_numpy(vals, bh.i32, shape=bh.Buffer((1, 1, 16), bh.i32))).numpy(raw=True).reshape(1, 16)
     np.testing.assert_array_equal(got, vals + 7)
 
-    @bh.kernel(cores=1)
+    @dsl.kernel(cores=1)
     def k_lookup(x: bh.dram((1, 1, 16), bh.f32), table: bh.dram((8, 1, 16), bh.f32)):
       out = bh.dram.empty((1, 1, 16), bh.f32)
       idx = x.read().unpack_dst().pack(bh.i32).scalar(0, clamp=(0, 7))
@@ -987,7 +988,7 @@ class TestSilicon(unittest.TestCase):
   def test_pacr_odd_bf16_row_no_l1_spill(self):
     # Regression test: Blackhole PACR(f32->bf16) writes 64-byte L1 beats; an odd BF16 row count must not clobber adjacent L1 slots.
     for nf in (1, 3):
-      @bh.kernel(cores=1)
+      @dsl.kernel(cores=1)
       def k_spill(a: bh.dram((nf, 1, 16), bh.f32), sentinel: bh.dram((2, 16, 16), bh.bf16)):
         out_a = bh.dram.empty((nf, 1, 16), bh.bf16)
         out_s = bh.dram.empty((2, 16, 16), bh.bf16)
