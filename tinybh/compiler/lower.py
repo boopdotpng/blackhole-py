@@ -18,7 +18,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
 from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import Shuffle, load_refs, op_load_refs, opener_of, val
+from .ir import Barrier, Shuffle, load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -964,6 +964,7 @@ def _allocate(p, ops, groups):
         spans[k] = [idx.pos[opener_of(inner[0])] if inner else i, i, whole, whole.scope]
       a = spans.setdefault(k, [i, i, x, o.scope])
       a[1] = max(i, a[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in a[3]))
+      if type(o.arg) is Barrier: a[1] = len(ops)  # peers can still be pulling after our last local use
   spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
 
   users, loop_dst = defaultdict(list), defaultdict(set)
@@ -1090,6 +1091,7 @@ def _accesses(p, idx: ProgramIndex):
   """Every read and write in program order. A region whose bound loads an L1 scalar reads it in each process that runs the region."""
   participants = None
   for op in p.ops:
+    if type(op.arg) is Barrier: continue  # schedule fences every process on both sides
     if op.role is None:
       if op.kind in ("RANGE", "IF") and (refs := op_load_refs(op)):
         if participants is None: participants = idx.region_participants()
@@ -1223,9 +1225,16 @@ def schedule(p):
             key = r, cred - sync.credits
             inputs[sync.src][key] = max(inputs[sync.src].get(key, -1), start)
   serial = count(min(o.id for o in p.ops) - 1, -1)
+  roles = sorted({o.role for o in p.ops if o.role is not None})
   for o in p.ops:
     for scope, sync in reversed(keep.get(o.id, ())): yield Op(next(serial), "SYNC", arg=sync, scope=scope, origin=o.origin)
+    if type(o.arg) is Barrier:
+      for r in roles:
+        if r != o.role: yield Op(next(serial), "SYNC", arg=Sync(r, o.role, "arrive"), scope=o.scope, origin=o.origin)
     yield o
+    if type(o.arg) is Barrier:
+      for r in roles:
+        if r != o.role: yield Op(next(serial), "SYNC", arg=Sync(o.role, r, "release"), scope=o.scope, origin=o.origin)
 
 def place(p):
   """Coalesce, allocate, then schedule: after this every value has storage and every cross-process dependency is a `SYNC`."""

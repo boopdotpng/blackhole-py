@@ -13,7 +13,7 @@ from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
-from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, Store, load_refs, val
+from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Route, Send, Store, load_refs, val
 from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 # **** Hazards: instruction checks and the scoreboard ****
@@ -351,7 +351,7 @@ def _depends(v, index) -> bool:
 _IMM_OPS = {"add": "addi", "and": "andi", "or": "ori", "xor": "xori", "slt": "slti"}
 
 class Emitter(Stream):
-  def __init__(self, p, role: int, credit_slots: dict[int, int]):
+  def __init__(self, p, role: int, credit_slots: dict[int | str, int]):
     super().__init__(role, audit=False)
     self.credit_slots, self.p = credit_slots, p
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
@@ -414,6 +414,14 @@ class Emitter(Stream):
           addr, offset = self.word_addr(o.dst[0], o.arg.index)
           self.st(addr, self.scalar(o.arg.value), offset)
           self.emit(RInst("fence"))
+        case "COPY" if o.arg == "l1_copy" or isinstance(o.arg, RemoteRead):
+          self._drain_dma()
+          peer = self.ld(ZERO, abi.CORE_NOC) if o.arg == "l1_copy" else self.scalar(o.arg.peer)
+          _pull(self, peer, self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes)
+        case "COPY" if isinstance(o.arg, Barrier):
+          self._drain_dma()
+          if isinstance(o.arg, Route): _route(self, o)
+          else: _barrier(self, o)
         case "COPY" if not o.dma: emit_collective(self, o)
         case "COPY":
           nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
@@ -540,17 +548,21 @@ class Emitter(Stream):
     """Whether `o` is a `SYNC` this process is the sender of."""
     return o.kind == "SYNC" and o.arg.src == self.role
 
+  def _finish_tensix(self):
+    # A Tensix SEMWAIT can still be queued when the issuing RV32 is
+    # already reading the next loop's trip count from L1.
+    self.score.boundary(forget=())
+    pc = self.li(cfg.PC_BUF)
+    self.st(pc, ZERO, 4)
+    self.op("andi", self.ld(pc, 4), imm=0)
+
   def channel(self, o):
     c, is_sig = o.arg, self.signals(o)
     if c.via == "sem":
       self.score.tx(*semaphore(o))
       return
     if is_sig:
-      if self.role >= UNPACK:
-        self.score.boundary(forget=())
-        pc = self.li(cfg.PC_BUF)
-        self.st(pc, ZERO, 4)
-        self.op("andi", self.ld(pc, 4), imm=0)
+      if self.role >= UNPACK: self._finish_tensix()
       else: self._drain_dma()
     addr = c.slot if is_sig else c.slot + 4
     seq = self.op("addi", self.ld(ZERO, addr), imm=1)
@@ -920,7 +932,8 @@ class Emitter(Stream):
       case "special": return self.ld(ZERO, {"id": abi.CORE_ID, "x": abi.CORE_X, "y": abi.CORE_Y}[v.arg])
       case "param": return self.ld(S0, self.param_offs[v.arg[0]])
       case "load_l1":
-        self._drain_dma()
+        if self.role >= UNPACK: self._finish_tensix()
+        else: self._drain_dma()
         return self.ld(*self.word_addr(v.arg, v.src[0]))
       case "clamp":
         x, lo, hi = v.src
@@ -994,10 +1007,26 @@ def _emit_multicast(e, o, first):
   e.emit(RInst("beq", rs1=leader, rs2=ZERO, label=done))
   return done
 
+def _transfer(e, ptr, offset, local, size, *, flag=0, first=ZERO, rect=ZERO, rows=1, pitch=0):
+  desc = abi.KERNEL_CTRL + 80 * e.role
+  fields = (ptr, offset, ZERO, local, e.li(size), e.li(1), e.li(1), ZERO, e.li(flag), first, rect, ZERO, ZERO, ZERO,
+            e.li(rows if rows > 1 else 0), e.li(pitch), e.li(size if rows > 1 else 0))
+  for i, v in enumerate(fields): e.st(ZERO, v, desc + i * 4)
+  e.emit(RInst("fence"))
+  e.fw.stream(desc)
+  e.dma_dirty = True
+
+def _pull(e, peer, src, dst, size):
+  # The last two words of StreamDesc are flags and dims_ptr. Keep the tile address separate.
+  ptr = e.credit_slots["pull"]
+  e.st(ZERO, src, ptr)
+  e.st(ZERO, e.op("or", peer, e.li(1 << 30)), ptr + 4)
+  _transfer(e, e.li(ptr), ZERO, dst, size)
+  e._drain_dma()
+
 def emit_dma(e, o, post=None):
   src, dst = o.src[0], o.dst[0]
   remote, local = (src, dst) if src.space == "DRAM" else (dst, src)
-  desc = abi.KERNEL_CTRL + 80 * e.role
   group = o.arg if isinstance(o.arg, Multicast) else None
   flag = post.slot if post else e.credit_slots[o.id] if group else 0
   first = e.ld(ZERO, flag + 8) if flag else ZERO
@@ -1007,19 +1036,50 @@ def emit_dma(e, o, post=None):
   if group: done = _emit_multicast(e, o, first)
   rows = remote.tiles[0] if remote.row_pitch else 1
   size = local.nbytes // rows
-  fields = (
-    e.op("addi", S0, imm=e.args[remote.id]), e.scalar(remote.offset * remote.stride), ZERO, e.address(local),
-    e.li(size), e.li(1), e.li(1), ZERO, e.li(flag), first, e.scalar(group.rect) if group else ZERO, ZERO, ZERO, ZERO,
-    e.li(rows if rows > 1 else 0), e.li(remote.row_pitch * remote.stride), e.li(size if rows > 1 else 0),
-  )
-  for i, v in enumerate(fields): e.st(ZERO, v, desc + i * 4)
-  e.emit(RInst("fence"))
-  e.fw.stream(desc)
+  _transfer(e, e.op("addi", S0, imm=e.args[remote.id]), e.scalar(remote.offset * remote.stride), e.address(local), size,
+            flag=flag, first=first, rect=e.scalar(group.rect) if group else ZERO, rows=rows, pitch=remote.row_pitch * remote.stride)
   if group:
     e.scalar_stack.pop()
     e.emit(RInst("label", label=done))
     if not post: e.fw.wait(flag, seq)
-  e.dma_dirty = True
+
+def _barrier(e, o):
+  """Each non-root arrives once per round. Only the root releases the group."""
+  group, flag = o.arg, e.credit_slots[o.id]
+  seq = e.op("addi", e.ld(ZERO, flag + 8), imm=1)
+  e.st(ZERO, seq, flag + 8)
+  root, done = e.label(), e.label()
+  e.emit(RInst("bne", rs1=e.scalar(group.leader), rs2=ZERO, label=root))
+  with e.scoped_scalars():
+    # Under fan-in a posted arrival at the root can race a returning slot
+    # increment at that same NIU. Keep both operations non-posted for route.
+    e.fw.atomic(flag + 16, e.scalar(group.target), response=flag + 32 if isinstance(group, Route) else 0)
+    e.fw.wait(flag, seq)
+  e.emit(RInst("j", label=done))
+  e.emit(RInst("label", label=root))
+  with e.scoped_scalars():
+    e.fw.wait(flag + 16, e.op("mul", seq, e.scalar(group.peers)))
+    e.fw.bcast(0, 0, e.scalar(group.rect), flag, seq)
+  e.emit(RInst("label", label=done))
+
+def _route(e, o):
+  (src,), (inbox, count), a = o.src, o.dst, o.arg
+  response = e.credit_slots[o.id] + 32
+  counter, cap = e.address(count), e.li(a.capacity)
+  e.st(counter, ZERO, 0)
+  e.emit(RInst("fence"))
+  _barrier(e, o)
+  with e.when(e.scalar(a.valid)):
+    peer = e.scalar(a.peer)
+    e.fw.atomic(counter, e.op("or", peer, e.li(1 << 24)), response=response)
+    index = e.ld(ZERO, response)
+    with e.when(e.op("slt", index, cap)):
+      addr = e.op("add", e.address(inbox), e.op("mul", index, e.li(src.nbytes)))
+      e.fw.send(peer, addr, e.address(src), src.nbytes)
+      e.fw.drain()
+  _barrier(e, o)
+  with e.when(e.op("slt", cap, e.ld(counter, 0))): e.st(counter, cap, 0)
+  e.emit(RInst("fence"))
 
 def _copy_l1_words(e, dst_reg, src_reg, nbytes: int):
   if nbytes <= 0: return
@@ -1090,10 +1150,17 @@ def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
   ctrl = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=COUNTERS)
   credit_slots, traffic = {}, [0, 0]
+  if any(isinstance(o.arg, RemoteRead) or o.arg == "l1_copy" for o in p.ops):
+    credit_slots["pull"] = ctrl
+    ctrl += 16
   ex_size, ex_rounds = 0, 0
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
-    if o.kind != "COPY" or isinstance(o.arg, (Step, Store)): continue
+    if o.kind != "COPY" or isinstance(o.arg, (Step, Store, RemoteRead)) or o.arg == "l1_copy": continue
+    if isinstance(o.arg, Barrier):
+      credit_slots[o.id] = ctrl
+      ctrl += 48 if isinstance(o.arg, Route) else 32
+      continue
     calls = prod(trips.get(i, 1) for i in o.scope)
     size = o.src[0].nbytes * calls
     if not o.dma:

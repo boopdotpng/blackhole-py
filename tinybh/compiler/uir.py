@@ -9,7 +9,7 @@ from tinybh.dtype import DType, dtypes
 from tinybh.runtime.abi import L1_END
 from tinybh.runtime.grid import Grid, SKUS
 from .ir import (
-  ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op,
+  ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, RemoteRead, Route,
   Reduce, Region, Scalar, Send, Shuffle, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
 )
 from .sfpu import LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, LaneExpr, iter_lane
@@ -20,9 +20,9 @@ _SCALAR = dict(zip(_PREC, "eq ne slt or xor and sll sra add sub mul div rem".spl
 _LANE = {**_SCALAR, "<": "lt", "<<": "shl", ">>": "shr"}
 del _LANE["//"], _LANE["%"]
 _SOP, _LOP = ({v: k for k, v in ops.items()} for ops in (_SCALAR, _LANE))
-_ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather}
+_ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather, "remote_read": RemoteRead, "barrier": Barrier, "route": Route}
 _SHUFFLES = ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs", "sort_step")
-_KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
+_KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", "l1_copy": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
           "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "mul": "FPU", "add": "FPU", "sub": "FPU", "widen": "FPU",
           "lanes": "SFPU", "splat": "SFPU", "reduce": "SFPU", "bcast": "SFPU", "stack": "SFPU", "pack": "PACK", **dict.fromkeys(_SHUFFLES, "SFPU")}
 _ROLES = {"COPY": NCRISC, "UNPACK": UNPACK, "FPU": MATH, "SFPU": MATH, "PACK": PACK}
@@ -91,7 +91,7 @@ def _specials(grid, cores):
 
 def _role(kind, arg):
   if isinstance(arg, Multicast): return arg.noc
-  return BRISC if arg == "read" or isinstance(arg, Store) else _ROLES.get(kind)
+  return BRISC if arg in ("read", "l1_copy") or isinstance(arg, (Store, RemoteRead)) else _ROLES.get(kind)
 
 def _attrs(x, base=None):
   if base is None: base = MemRef(-1, "", (), x.dtype, block=x.face)
@@ -174,14 +174,16 @@ class _Printer:
       case "IF": return "if " + self.scalar(a.bound)
       case "ELSE": return "yield " + src
       case "END": return "next " + src + scalars + " -> " + _tuple(self.define(x, o.scope) for x in o.dst)
-    dst, = o.dst
+    if type(a) is Barrier: return "barrier" + src + self.attrs(a)
+    dst = o.dst[0]
     if isinstance(a, Store): return f"store_l1({self.scalar(a.index)}, {self.scalar(a.value)}) to={self.ref(dst)}"
-    target = o.kind == "PACK" and dst.id in self.refs or a == "write"
+    target = (o.kind == "PACK" or a == "l1_copy") and dst.id in self.refs or a == "write"
     lhs = "" if target else self.define(dst, o.scope) + " = "
     match a:
-      case Multicast() | Send() | Gather():
-        fn = next(name for name, cls in _ROUTES.items() if isinstance(a, cls))
-        rhs = fn + src + "".join(f" {f.name}={self.route(getattr(a, f.name))}" for f in fields(a))
+      case Multicast() | Send() | Gather() | RemoteRead() | Route():
+        fn = next(name for name, cls in _ROUTES.items() if type(a) is cls)
+        rhs = fn + src + self.attrs(a)
+        if isinstance(a, Route): rhs += " counter=" + self.ref(o.dst[1])
       case Matrix(kind, fidelity): rhs = kind + src + (f" fidelity={fidelity}" if fidelity is not None else "")
       case Lanes(fn, pinned, group):
         expr = fn if isinstance(fn, str) else "=> " + _lanes(fn, self.lane_uses, self.lane_names)
@@ -197,10 +199,12 @@ class _Printer:
       case (relu, add):
         rhs = "pack" + src + (" to=" + self.ref(dst) if target else "") + (" relu" if relu else "")
         if add is not None: rhs += " add=" + self.scalar(add)
-      case "write": rhs = "write" + src + " to=" + self.ref(dst)
+      case "write" | "l1_copy" if target: rhs = a + src + " to=" + self.ref(dst)
       case str(): rhs = a + src
       case _: raise ValueError(f"unsupported trace op {o.kind}")
     return lhs + rhs
+
+  def attrs(self, a): return "".join(f" {f.name}={self.route(getattr(a, f.name))}" for f in fields(a))
 
   def body(self, ops, origins):
     for o in ops:
@@ -441,7 +445,7 @@ class _Parser:
     for f in fields(cls):
       self.key(f.name)
       if f.name.endswith("_xy"): v = self.items(self.expr)
-      elif f.name in ("count", "noc"): v = self.integer()
+      elif f.name in ("count", "noc", "capacity"): v = self.integer()
       elif f.name == "single_root": v = self.boolean()
       else: v = self.expr()
       args.append(v)
@@ -477,13 +481,18 @@ class _Parser:
       v, = self.items(self.expr)
       return self.emit(scope, "SFPU", (), dst, Scalar(v))
     kind, src = _KINDS[fn], self.items(self.ref)
+    if fn == "barrier" and not dst: return self.emit(scope, kind, src, (), self.route(Barrier))
     if fn != "lanes" and (not src or (fn != "stack" and len(src) != {"mma": 3, "mul": 3, "add": 2, "sub": 2}.get(fn, 1))):
       raise ValueError(f"wrong arity for {fn}")
     if not dst:
-      if fn not in ("pack", "write"): raise ValueError(f"missing destination for {fn}")
+      if fn not in ("pack", "write", "l1_copy"): raise ValueError(f"missing destination for {fn}")
       self.key("to")
       dst = (self.ref(),)
-    if fn in _ROUTES: arg = self.route(_ROUTES[fn])
+    if fn in _ROUTES:
+      arg = self.route(_ROUTES[fn])
+      if fn == "route":
+        self.key("counter")
+        dst += (self.ref(),)
     elif kind == "FPU":
       fidelity = None
       if self.tok == "fidelity":

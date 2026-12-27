@@ -43,6 +43,24 @@ def shuffle(g, data, *, op, args=()): return getattr(data.read(), op)(*args).pac
 def rotary(g, data, cos, sin): return data.read().rope(cos.read(), sin.read()).pack()
 
 
+@bh.kernel(cores=13)
+def pull(g, x):
+  w = g.l1((16, 16), x.dtype, shared=True)
+  w[...] = x[g.core.id].read()
+  g.barrier(g.core.col)
+  return w.from_core(g.core.x, 0).read().l1_copy()
+
+
+def dispatch(g, x, ids, *, capacity, rounds):
+  token, router = x[g.core.id].read(), ids[g.core.id].read()
+  out = g.l1((rounds, 16, 16))
+  for t in g.loop(rounds):
+    inbox, n = token.route(to_core=router.scalar(t), capacity=capacity)
+    for i, s in g.loop(n, carry=dict(total=bh.zeros((16, 16)))): s.next(total=s.total + inbox[i])
+    out[t] = s.total
+  return out
+
+
 class TestPrimitives(unittest.TestCase):
   def check(self, kernel, *specs):
     p = kernel.lower(*specs, to="trace")
@@ -64,6 +82,23 @@ class TestPrimitives(unittest.TestCase):
     self.check(rotary, x, x, x)
     with self.assertRaises(ValueError): shuffle.specialize(op="sort_step", args=(8, 4)).lower(x)
     with self.assertRaises(TypeError): shuffle.specialize(op="sort").lower(bh.Buffer(x.shape, dtypes.i32))
+
+  def test_peer_transfers(self):
+    p = self.check(pull, bh.Buffer((13, 16, 16), dtypes.bfp8))
+    self.assertTrue(all(o.kind == "COPY" for o in p.ops))
+    k = bh.kernel(dispatch, cores=7, capacity=4, rounds=3)
+    self.check(k, bh.Buffer((7, 16, 16)), bh.Buffer((7, 1, 16), dtypes.i32))
+
+    def bad(g, x, *, how):
+      w = g.l1((16, 16), shared=True)
+      w[...] = x.read()
+      if how != "unpublished": g.barrier()
+      if how == "read-only": w[...] = x.read()
+      return w.remote_read(5)
+
+    for how in ("read-only", "unpublished", "outside"):
+      with self.assertRaisesRegex(ValueError, {"unpublished": "published", "outside": "inside"}.get(how, how)):
+        bh.kernel(bad, cores=4, how=how).lower(bh.Buffer((16, 16)))
 
   def test_rv32_guards(self):
     g = bh.Graph("bad", cores=1)
@@ -135,3 +170,28 @@ class TestSilicon(unittest.TestCase):
     ref = x[..., np.arange(16) ^ 1] * s
     ref[..., ::2] *= -1
     np.testing.assert_allclose(out.numpy(worker=0), x * c + ref, rtol=1e-5, atol=1e-6)
+
+  def test_peer_transfers(self):
+    data = np.arange(13 * 256, dtype=np.int32).reshape(13, 16, 16)
+    out = self.keep(pull(self.upload(data)))
+    rows = bh.device().grid.rows
+    for w in range(13): np.testing.assert_array_equal(out.numpy(worker=w), data[w // rows * rows])
+
+  def test_route(self):
+    # A busy barrier root also receives atomic slot reservations. Mix empty
+    # rounds and full fan-in to catch stale counts read by RV32 ahead of SEMWAIT.
+    n, rounds = 96, 8
+    data = np.broadcast_to(np.arange(1, n + 1, dtype=np.float32)[:, None, None], (n, 16, 16)).copy()
+    dest = np.zeros((n, 1, 16), np.int32)
+    dest[:, :, 1::2] = -1
+    dest[:, 0, 2] = np.arange(n)[::-1]
+    dest[:, 0, 4] = np.arange(n) % 3
+    x, ids = self.upload(data), self.upload(dest)
+    for cap in (1, n):
+      y = self.keep(bh.kernel(dispatch, cores=n, capacity=cap, rounds=rounds)(x, ids))
+      for w in range(n):
+        actual = y.numpy(worker=w)
+        for t in range(rounds):
+          sent = data[dest[:, 0, t] == w]
+          if len(sent) <= cap: np.testing.assert_array_equal(actual[t], sent.sum(axis=0))
+          else: self.assertIn(actual[t, 0, 0], sent[:, 0, 0])

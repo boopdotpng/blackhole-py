@@ -1,5 +1,6 @@
 """Translate a worker graph to block-scoped IR. Only MemRefs and Ops cross this boundary."""
 from __future__ import annotations
+from collections import Counter
 from dataclasses import dataclass, replace
 from tinybh.arch import SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinybh.dtype import dtypes
@@ -8,7 +9,7 @@ from tinybh.runtime.buffer import ROW_MAJOR, TILED
 from . import sfpu
 from .ir import (
   BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region, Send, Val,
-  Store, has_param, has_state, load_refs, node, opener_of, val,
+  Barrier, RemoteRead, Route, Store, has_param, has_state, load_refs, node, opener_of, val,
 )
 
 
@@ -101,6 +102,7 @@ class Trace:
     self.ops, self.scope, self.next_id, self.origin = [], (), 0, ""
     self.inputs, self.outputs, self.scratch_l1 = [], [], {}
     self.written_l1, self.unwritten, self.mutated_inputs = set(), set(), set()
+    self.shared, self.published = set(), {}
 
   def new(self, space, shape, dtype, rows=16, **kw):
     self.next_id += 1
@@ -114,6 +116,7 @@ class Trace:
       raise ValueError(f"{x} escapes its region: use a loop carry or scalar where")
     self.scalar(x.offset)
     if x.space in ("L1", "DRAM"):
+      if write and x.id in self.published: raise ValueError("published L1 is read-only")
       is_output = any(o.id == x.id for o in self.outputs)
       if is_output and not write: raise ValueError("allocated outputs are write-only")
       if not write and x.id in self.scratch_l1 and x.id not in self.written_l1:
@@ -167,8 +170,9 @@ class Trace:
     if other: self.scope += (~r.opener,)
     return out
 
-  def allocate(self, x):
+  def allocate(self, x, shared=False):
     ref = self.like(x)
+    if shared: self.shared.add(ref.id)
     if x.space == "DRAM":
       self.outputs.append(ref)
       self.unwritten.add(ref.id)
@@ -197,15 +201,82 @@ class Trace:
     if not outputs: raise ValueError("return each fresh output once or mutate an input")
     return outputs, tuple((i, in_slot[x.id]) for i, x in enumerate(outputs) if x.id in in_slot)
 
+  def group(self, group):
+    """A barrier has exactly one root per disjoint group and equal visits on every participant."""
+    def uniform(v): return v.op not in ("special", "load_l1", "state", "result") and all(map(uniform, v.src))
+    for k in self.scope:
+      r = self.ops[opener_of(k)].arg
+      if r.test is not None or not uniform(r.bound): raise ValueError("collective requires uniform control flow")
+    group = self.core.all if group is None else group
+    if not isinstance(group, CoreGroup): raise TypeError("expected a worker group")
+    m = group.with_root(group.root, 1).route(self)
+    parts = Counter()
+    for x, y, env in _core_envs(self):
+      if group.bounds:
+        left, top, w, h = (v.evaluate(env) for v in group.bounds)
+        if not (left <= x < left + w and top <= y < top + h): raise ValueError("worker outside its collective group")
+      parts[m.rect.evaluate(env), m.target.evaluate(env), m.peers.evaluate(env)] += 1
+    if any(n != peers + 1 for (_, _, peers), n in parts.items()): raise ValueError("collective groups must partition the active workers")
+    return m, group.bounds
+
+  def barrier(self, group):
+    m, bounds = self.group(group)
+    shared = tuple(self.scratch_l1[i] for i in sorted(self.shared & self.written_l1) if i not in self.published)
+    if shared and self.scope: raise ValueError("publish shared L1 outside control flow")
+    self.published.update((x.id, bounds) for x in shared)
+    self.emit("COPY", shared, (), Barrier(m.leader, m.target, m.rect, m.peers), NCRISC)
+
+  def peer(self, dest, bounds):
+    if isinstance(dest, tuple):
+      x, y = map(val, dest)
+      valid = (x >= 0) & (x < self.grid.cols) & (y >= 0) & (y < self.grid.rows)
+      x, y = x.clamp(0, self.grid.cols - 1), y.clamp(0, self.grid.rows - 1)
+      if self.cores < self.grid.cols * self.grid.rows: valid &= x * self.grid.rows + y < self.cores
+    else:
+      cid = val(dest)
+      valid = (cid >= 0) & (cid < self.cores)
+      cid = cid.clamp(0, self.cores - 1)
+      x, y = cid // self.grid.rows, cid % self.grid.rows
+    if bounds:
+      left, top, w, h = bounds
+      valid &= (x >= left) & (x < left + w) & (y >= top) & (y < top + h)
+    self.scalar(valid)
+    return _physical(x, y), valid
+
   def move(self, kind, x, *, depth=None, to=None, root=None, noc=None, **kw):
     if depth is not None and (type(depth) is not int or depth < 1): raise ValueError("invalid ring depth")
-    if kind != "read" and any(r.test is not None or has_state(r.bound) for r in (self.ops[opener_of(k)].arg for k in self.scope)):
+    if kind in ("send", "gather", "exchange", "multicast") and any(
+        r.test is not None or has_state(r.bound) for r in (self.ops[opener_of(k)].arg for k in self.scope)):
       raise ValueError("inter-worker movement needs matching trips on all workers")
     if x.space == "L1":
       if x.row_major or x.pitch != 1: raise TypeError(f"{kind} requires contiguous tiled L1")
       if kind == "send": return self.send(x, to=to, **kw)
       if kind == "gather": return self.gather(x, root=root, **kw)
       if kind == "exchange": return self.emit("COPY", (x,), (self.like(x),), "exchange", NCRISC)
+      if kind in ("l1_copy", "remote_read"):
+        arg = kind
+        if kind == "remote_read":
+          if x.id not in self.published: raise ValueError("remote_read needs shared L1 published by a barrier")
+          peer, valid = self.peer(kw["peer"], self.published[x.id])
+          if not _core_only(valid) or any(not valid.evaluate(env) for _, _, env in _core_envs(self)):
+            raise ValueError("remote peer must be inside the published group on every worker")
+          arg = RemoteRead(peer)
+        if to is None: to = self.like(x, depth=depth if self.scope else 1)
+        else:
+          if x.signature != to.signature or to.row_major or to.pitch != 1: raise TypeError("l1_copy needs matching contiguous blocks")
+          if x.id == to.id and not (x.offset.vmax + x.faces <= to.offset.vmin or to.offset.vmax + to.faces <= x.offset.vmin):
+            raise ValueError("l1_copy source and destination may overlap")
+          self.use(to, write=True)
+          self.written_l1.add(to.id)
+        return self.emit("COPY", (x,), (to,), arg, BRISC)
+      if kind == "route":
+        m, bounds = self.group(kw["group"])
+        peer, valid = self.peer(kw["to_core"], bounds)
+        cap, count = kw["capacity"], kw["counter"]
+        out = self.new("L1", (cap, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block)
+        self.written_l1.add(count.id)
+        route = Route(m.leader, m.target, m.rect, m.peers, peer, valid, cap)
+        return self.emit("COPY", (x,), (out, count), route, NCRISC)[0]
     if kw: raise TypeError(f"unexpected {kind} arguments: {', '.join(kw)}")
     route, role = "read", BRISC
     if kind == "multicast":

@@ -31,7 +31,7 @@ from .emit import launch_config
 from .uir import const_name
 from .ir import (
   MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs, node,
-  Shuffle, Store, has_state, opener_of, param, state as register, val,
+  Barrier, RemoteRead, Shuffle, Store, has_state, opener_of, param, state as register, val,
 )
 
 rows, cols = "rows", "cols"
@@ -192,7 +192,9 @@ class Value:
       if dst.dtype is dtypes.f16:
         raise ValueError("FP16 Pack_L1_Acc can produce NaNs on Blackhole. Use explicit .pack(to=..., add=...) to opt in")
       x.value.pack(to=dst, add=self.g._accumulate(dst))
-    elif isinstance(self, L1): x.pack(to=dst)
+    elif isinstance(self, L1):
+      if self.id in self.g._shared and isinstance(x, L1) and x.dtype is dst.dtype and not x.transpose: x.l1_copy(to=dst)
+      else: x.pack(to=dst)
     elif isinstance(self, DRAM):
       if isinstance(x, Math) or x.transpose or x.dtype is not dst.dtype: x = x.pack(dst.dtype)
       self.g._emit("write", (x, dst))
@@ -371,6 +373,24 @@ class L1(MathOps, Memory):
   def send(self, **kw): return self.g._move("send", self, **kw)
   def gather(self, **kw): return self.g._move("gather", self, **kw)
   def exchange(self): return self.g._move("exchange", self)
+  def l1_copy(self, *, to=None, depth=None):
+    """Copy the bytes with the local NoC, including BFP exponents and integer bits."""
+    if to is None: return self.g._move("l1_copy", self, depth=depth)
+    if not isinstance(to, L1) or self.transpose or to.transpose: raise TypeError("l1_copy expects L1 buffers")
+    if depth is not None: raise ValueError("depth applies only to fresh copies")
+    _explicit("l1_copy", self, to)
+    self.g._emit("l1_copy", (self,), to=to)
+    return to
+
+  def remote_read(self, peer, *, depth=None): return self.g._move("remote_read", self, peer=peer, depth=depth)
+  def from_core(self, x, y): return Remote(self, (x, y))
+
+  def route(self, *, to_core, capacity, group=None):
+    """Send one block to a worker. Return this worker's bounded inbox and number of accepted blocks."""
+    if type(capacity) is not int or capacity <= 0: raise ValueError("route capacity must be a positive integer")
+    count = self.g.l1((1, 16), dtypes.i32)
+    inbox = self.g._move("route", self, to_core=to_core, capacity=capacity, group=group, counter=count)
+    return inbox, node("load_l1", (val(0),), count, 0, min(capacity, self.g.cores))
 
   def _word(self, index):
     _explicit("scalar", self, index)
@@ -386,6 +406,14 @@ class L1(MathOps, Memory):
     return node("load_l1", (self._word(index),), self, -(1 << 31), (1 << 31) - 1)
 
   def store_l1(self, index, value): self.g.store_l1(self, index, value)
+
+
+@dataclass(frozen=True)
+class Remote:
+  source: L1
+  peer: tuple
+
+  def read(self, *, depth=None): return self.source.remote_read(self.peer, depth=depth)
 
 
 _BIG, _HALF = 1 << 40, 1 << 30
@@ -576,6 +604,7 @@ class Graph:
     self.nodes, self.scopes, self._cons, self._version = {}, {}, {}, Counter()
     self._depth, self._scope, self._fresh, self._seq = 0, 0, 1, count()
     self._iterations, self._written, self._allocated = [], set(), {}
+    self._shared = set()
     self.narrow = {}  # param name -> [lo, hi] its indices need. The build traces again with these bounds.
     self.exact, self.provisional = exact, False
 
@@ -610,7 +639,15 @@ class Graph:
     if self._depth: raise ValueError("declare outputs outside control flow")
     return self._emit("dram", (), self._new(DRAM, shape, dtype))
 
-  def l1(self, shape, dtype=None): return self._emit("l1", (), self._new(L1, shape, dtype))
+  def l1(self, shape, dtype=None, *, shared=False):
+    if shared and self._depth: raise ValueError("declare shared L1 outside control flow")
+    x = self._emit("l1", (), self._new(L1, shape, dtype), shared=shared)
+    if shared: self._shared.add(x.id)
+    return x
+
+  def barrier(self, group=None):
+    """Wait for every worker in the group and publish initialized shared L1 as read-only."""
+    self._emit("barrier", (), group=group)
 
   def store_l1(self, dst, index, value):
     """Store one RV32 word into an i32/u32 tile. The index counts words in face order."""
@@ -644,10 +681,10 @@ class Graph:
     for x in (*src, dst, opts.get("to")):
       if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
     if op == "l1": self._allocated[dst.id] = len(self._iterations)
-    if op in ("pack", "store_l1"):
-      target = opts["to"] if opts["to"] is not None else dst
+    if op in ("pack", "store_l1", "l1_copy"):
+      target = opts.get("to") if opts.get("to") is not None else dst
       self._written.add(target.id)
-      if opts["to"] is not None: self._version[target.id] += 1
+      if opts.get("to") is not None: self._version[target.id] += 1
     self.body.append(Expr(op, src, dst, opts, _origin(), next(self._seq)))
     return dst
 
@@ -655,6 +692,7 @@ class Graph:
     _explicit(op, x, kw)
     if x.transpose: raise ValueError("transpose is a math operation")
     shape = (kw["count"], *x.shape) if op == "gather" else x
+    if op == "route": shape = (kw["capacity"], *x.shape)
     return self._emit(op, (x,), self._new(L1, shape, x.dtype), **kw)
 
   def _math(self, op, src, shape, dtype=dtypes.f32, axes=None, **opts):
@@ -1277,9 +1315,11 @@ class _Lower:
   def expr(self, e, following):
     t, src, out, kw = self.t, e.src, e.dst, e.opts
     match e.op:
-      case "dram" | "l1": return t.allocate(out)
-      case "read" | "multicast" | "send" | "gather" | "exchange":
-        return t.move(e.op, self.value(src[0]), **{k: self.scalar(v) for k, v in kw.items()})
+      case "dram" | "l1": return t.allocate(out, **kw)
+      case "barrier": return t.barrier(self.scalar(kw["group"]))
+      case "read" | "multicast" | "send" | "gather" | "exchange" | "remote_read" | "route" | "l1_copy":
+        if isinstance(kw.get("to"), L1): self.barrier()
+        return t.move(e.op, self.value(src[0]), **{k: self.value(v) for k, v in kw.items()})
       case "write": t.write(*map(self.value, src))
       case "store_l1":
         t.store(self.value(kw["to"]), *map(self.scalar, src))
@@ -1458,7 +1498,8 @@ def _renumber(p, ops):
       else: arg = ids[x.arg] if x.op == "index" else remap(x.arg)
       return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
     if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index), remap(x.scalars), remap(x.test))
-    if isinstance(x, (Scalar, Gather, Send, Multicast, Store)): return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
+    if isinstance(x, (Scalar, Gather, Send, Multicast, Store, RemoteRead, Barrier)):
+      return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
     return x
   result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))
   return replace(p, ops=result, inputs=remap(p.inputs), outputs=remap(p.outputs), scratch=remap(p.scratch))

@@ -112,6 +112,8 @@ def op_load_refs(o: Op) -> tuple:
     case Region(bound=b, scalars=xs, test=test) if o.kind in ("RANGE", "IF"):
       for v in (b, test, *xs): refs.extend(load_refs(v))
     case Store(index=i, value=v): refs.extend((*load_refs(i), *load_refs(v)))
+    case RemoteRead(peer=p): refs.extend(load_refs(p))
+    case Route(peer=p, valid=valid): refs.extend((*load_refs(p), *load_refs(valid)))
     case Multicast(leader=l, target=t, rect=r, peers=p, root_xy=rxy):
       for f in (l, t, r, p, *rxy): refs.extend(load_refs(f))
     case Send(peer=p, from_peer=fp, peer_xy=pxy, from_xy=fxy, send_pred=sp, recv_pred=rp):
@@ -396,13 +398,30 @@ class Store:
   value: Val
 
 @dataclass(frozen=True, slots=True, eq=False)
+class RemoteRead:
+  peer: Val
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Barrier:
+  leader: Val
+  target: Val
+  rect: Val
+  peers: Val
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Route(Barrier):
+  peer: Val
+  valid: Val
+  capacity: int
+
+@dataclass(frozen=True, slots=True, eq=False)
 class Op:
   """One step of a kernel. There are ten kinds, and `arg` says which form of the kind this is:
 
-  COPY    BRISC, NCRISC  DRAM -> L1 ("read" or a Multicast), L1 -> DRAM ("write"), or L1 -> L1 between workers (Multicast, Send, Gather, "exchange")
+  COPY    BRISC, NCRISC  DMA, L1 word stores, local and peer transfers, or a collective
   UNPACK  TRISC0         L1 -> SrcA, SrcB or Dst ("unpack" or "transpose")
   FPU     TRISC1         a Matrix: mma, mul, add, sub or widen
-  SFPU    TRISC1         Lanes, Scalar, Reduce, Bcast or Stack
+  SFPU    TRISC1         Lanes, Scalar, Reduce, Bcast, Stack or Shuffle
   PACK    TRISC2         Dst -> L1, with `(relu, accumulate)`
   RANGE                  opens a loop: `src` are the carried values on entry, `dst` the same values as the body sees them
   IF                     opens a branch
@@ -417,7 +436,7 @@ class Op:
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
   arg: (str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Shuffle | Multicast | Send | Gather | Store |
-        tuple | InstPlan | Sync | None) = None
+        RemoteRead | Barrier | tuple | InstPlan | Sync | None) = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
