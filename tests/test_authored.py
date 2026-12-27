@@ -9,15 +9,52 @@ import numpy as np
 from tinygrad import Ops
 
 import tinybh as bh
-from examples import authored, gdn, matmul_peak as peak
+from examples import authored, gdn, matmul_peak as peak, train_llama3 as llama
+from examples.models.llama3 import causal_gqa
+from tinybh.verify import Tensor
 from tests.test_roofline import inner_loop, two_products, tx
 from tests.test_verify import _gdn_probe_data, _ref_gdn, _ref_matmul_peak
 from tinybh.autogen import tensix as tt
 from tinybh.compiler.authored import lower_authored
-from tinybh.compiler.ir import Bcast, MATH, Val
+from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val
+from tinybh.compiler.sfpu import SFPUError
 
 
 def total_insts(p): return sum(map(len, p.assembly))
+
+
+def _pressure_expr(x):
+  values = [x + i for i in range(8)]
+  return sum(values) * sum(reversed(values))
+
+
+def _split(g, src):
+  out = g.dram(src)
+  out[...] = _pressure_expr(src.read())
+  return out
+
+
+def _spill(g, src):
+  x = src.read()
+  values = [(v + 1).eval() for v in x]
+  total = values[0]
+  for v in values[1:]: total = (total + v).eval()
+  out = g.dram(total)
+  out[...] = total
+  return out
+
+
+def _ref_attn(q, k, v):
+  bs, st, hq, hdt, _, _ = q.shape
+  seq, hd, group = st * 16, hdt * 16, hq // k.shape[2]
+  def heads(x): return x.permute(0, 1, 4, 2, 3, 5).reshape(bs, seq, x.shape[2], hd)
+  q, k, v = map(heads, (q, k, v))
+  out = causal_gqa(q, k, v).reshape(bs, st, 16, hq, hdt, 16).permute(0, 1, 3, 4, 2, 5)
+  scores = (q.transpose(1, 2) @ k.transpose(1, 2).repeat_interleave(group, dim=1).transpose(-1, -2)) * hd**-0.5
+  pos = Tensor.arange(seq)
+  scores = (pos[:, None] >= pos).where(scores, -float("inf"))
+  lse = scores.logsumexp(-1).reshape(bs, hq, st, 16, 1).transpose(1, 2).expand(bs, st, hq, 16, 16)
+  return out, lse
 
 
 class TestAuthored(unittest.TestCase):
@@ -183,10 +220,96 @@ class TestAuthored(unittest.TestCase):
         kernel = bh.build_kernel(authored.matmul_peak, *args, grid=bh.P150, cores=138, **kw)
         hand = peak.matmul_peak.lower(*args, to="trace", **kw)
         self.assertEqual(self.oracle(kernel, hand), bh.print_uir(hand, origins=False))
+        # The dynamic config push belongs between the slab and row labels.
+        code = kernel.lower().assembly[PACK]
+        outer, row = [i for i, ins in enumerate(code) if ins.op == "label"][:2]
+        self.assertEqual(sum(ins.op == "push_word" for ins in code[outer:row]), 1)
         result = bh.check(kernel, _ref_matmul_peak, narrow=True, fidelity=cfg.fidelity)
         self.assertEqual(result.verdict, bh.EQUAL)
         reduction, = [u for u in result.trace.math.outputs[0].toposort() if u.op is Ops.REDUCE]
         self.assertEqual([r.src[0].arg for r in reduction.src[1:]], [4096])
+
+  def test_auto_split(self):
+    @bh.kernel(cores=1)
+    def manual(x: bh.dram((16, 16), bh.f32)):
+      return _pressure_expr(x.read().unpack_dst()).pack()
+    with self.assertRaisesRegex(SFPUError, "LRegs"): manual.lower()
+    kernel = bh.build_kernel(_split, bh.Buffer((16, 16), bh.f32), cores=1)
+    self.roundtrip(kernel)
+    self.assertIn("auto-split", kernel.lower().summary())
+    self.assertTrue(any(isinstance(o.arg, Lanes) and o.arg.pinned for o in kernel.trace.ops))
+    g = bh.Graph("tables", cores=1)
+    x = g.input(bh.l1((16, 16)))
+    kernel = g.build(x.tanh(fast=True).sigmoid(fast=True).pack())
+    self.roundtrip(kernel)
+    self.assertIn("two lut6 tables", kernel.lower().summary())
+
+  def test_auto_spill(self):
+    for n in (8, 9, 17):
+      kernel = bh.build_kernel(_spill, bh.Buffer((n, 16, 16), bh.f32), cores=1)
+      self.roundtrip(kernel)
+      notes = [s for s in kernel.trace.lowering_notes if "auto-spilled" in s]
+      self.assertEqual(bool(notes), n > 8)
+      spills = [o.dst[0] for o in kernel.trace.ops if o.kind == "PACK"][:-1]
+      self.assertEqual(len(notes), len(spills))
+      for x in spills:
+        self.assertEqual((x.dtype, x.depth), (bh.f32, 1))
+        self.assertTrue(any(o.kind == "UNPACK" and o.src[0] is x for o in kernel.trace.ops))
+      self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0), probe=True).verdict, bh.PROBED_OK)
+
+  def test_spill_loop_invariants(self):
+    g = bh.Graph("invariants", cores=1)
+    src = g.input(bh.l1((9, 16, 16)))
+    values = [(x + 1).eval() for x in src]
+    for _, carry in g.loop(4, carry=dict(total=g.zeros((16, 16)))):
+      carry.next(total=carry.total + sum(values))
+    kernel = g.build(carry.total.pack())
+    self.roundtrip(kernel)
+    self.assertTrue(any(o.kind == "UNPACK" and o.scope for o in kernel.trace.ops))
+    self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0) * 4, probe=True).verdict, bh.PROBED_OK)
+
+  def test_scalar_where(self):
+    g = bh.Graph("arms", cores=2)
+    x = g.input(bh.l1((16, 16)))
+    kernel = g.build(g.where(g.core.id == 0, x.exp(), x.log2()).pack())
+    self.roundtrip(kernel)
+    self.assertEqual([o.kind for o in kernel.trace.ops], ["IF", "UNPACK", "SFPU", "ELSE", "UNPACK", "SFPU", "END", "PACK"])
+    g = bh.Graph("diagonal", cores=1)
+    x, out = g.input(bh.l1((16, 16))), g.dram((2, 16, 16))
+    for i in g.loop(2):
+      s = x + 1
+      out[i] = g.where(i == 0, g.where(g.lane_row() < g.lane_col(), -1e30, s), s)
+    kernel = g.build(out)
+    self.roundtrip(kernel)
+    self.assertEqual(sum(o.kind == "IF" for o in kernel.trace.ops), 1)
+
+  def test_accumulate(self):
+    g = bh.Graph("accumulate", cores=1)
+    x, buf = g.input(bh.l1((16, 16))), g.l1((16, 16))
+    buf[...] += x
+    for _ in g.loop(3): buf[...] += x
+    first, other = [o.arg[1] for o in g.build(buf).trace.ops if o.kind == "PACK"]
+    self.assertIsNone(first)
+    self.assertEqual(other.arg, 1)
+    g = bh.Graph("peeled", cores=1)
+    buf = g.l1((16, 16))
+    for _ in g.blocks(8, 2, first=2, last=2): buf[...] += g.full((16, 16), 1.)
+    self.assertEqual([o.arg[1].arg for o in g.build(buf).trace.ops if o.kind == "PACK"], [0, 1, 1])
+    buf = g.l1((16, 16), bh.f16)
+    with self.assertRaisesRegex(ValueError, "FP16 Pack_L1_Acc"): buf[...] += g.zeros((16, 16))
+
+  def test_attn_fwd(self):
+    for bs, hq, hkv, hdt in ((1, 4, 2, 2), (2, 4, 2, 2), (1, 8, 2, 4), (1, 32, 8, 4)):
+      with self.subTest(bs=bs, hq=hq, hdt=hdt):
+        args = [bh.Buffer((bs, 4, h, hdt, 16, 16), bh.bf16) for h in (hq, hkv, hkv)]
+        kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
+        self.oracle(kernel, llama.make_attn_fwd(hq).lower(*args, to="trace"))
+        with redirect_stdout(io.StringIO()) as report: kernel.explain()
+        spills = [note for note in kernel.trace.lowering_notes if "auto-spilled" in note]
+        self.assertEqual(bool(spills), hdt == 4)
+        for note in spills: self.assertIn(note, report.getvalue())
+        if bs == 1 and hq <= 8:
+          self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True, probe=True).verdict, bh.PROBED_OK)
 
   def test_gdn(self):
     hand = gdn.gdn_step_sfpu.lower(to="trace")
@@ -203,6 +326,40 @@ class TestSilicon(unittest.TestCase):
     buf = bh.Buffer.from_numpy(x, device=0, **kw)
     self.addCleanup(buf.free)
     return buf
+
+  def test_auto_pressure(self):
+    rng = np.random.default_rng(32)
+    for fn, shape in ((_split, (16, 16)), (_spill, (17, 16, 16))):
+      data = rng.integers(-8, 9, size=shape).astype(np.float32)
+      x = self.upload(data, layout=bh.TILED)
+      out = bh.build_kernel(fn, x, cores=1)(x)
+      self.addCleanup(out.free)
+      ref = (8 * data + 28)**2 if fn is _split else (data + 1).sum(axis=0)
+      np.testing.assert_array_equal(out.numpy(), ref)
+
+  def test_attn_fwd(self):
+    rng = np.random.default_rng(12)
+    for hdt in (2, 4):
+      hq, hd = 2 * hdt, hdt * 16
+      data = [rng.standard_normal((1, 4, h, hdt, 16, 16)).astype(ml_dtypes.bfloat16) for h in (hq, 2, 2)]
+      args = [self.upload(x, layout=bh.TILED) for x in data]
+      kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
+      out, lse = kernel(*args)
+      self.addCleanup(out.free)
+      self.addCleanup(lse.free)
+      def heads(x): return x.astype(np.float32).transpose(0, 2, 1, 4, 3, 5).reshape(-1, 64, hd)
+      q, k, v = map(heads, data)
+      scores = q @ k.repeat(hq // 2, axis=0).transpose(0, 2, 1) / hd**0.5
+      scores[:, *np.triu_indices(64, 1)] = -np.inf
+      logsum = np.logaddexp.reduce(scores, axis=-1, keepdims=True)
+      ref = np.exp(scores - logsum) @ v.repeat(hq // 2, axis=0)
+      actual = heads(out.numpy().view(ml_dtypes.bfloat16))
+      sums = lse.numpy().transpose(0, 2, 1, 3, 4).reshape(hq, 64, 16)
+      for label, got, want, tol in (("out", actual, ref, 0.01), ("lse", sums, logsum, 0.001)):
+        want = np.broadcast_to(want, got.shape)
+        err = np.linalg.norm(got - want) / np.linalg.norm(want)
+        print(f"attn_fwd hdt={hdt} {label} relative L2 {err:.6g}")
+        self.assertLess(err, tol)
 
   def test_gdn(self):
     data = _gdn_probe_data()

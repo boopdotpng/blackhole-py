@@ -423,6 +423,18 @@ class Emitter(Stream):
     if not is_loop or optional: self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
     hoist, forget, seen = self._config_split(body, is_loop)
     if hoist: self.score.configure(*hoist)
+    if is_loop and self.role == PACK:
+      # Every pack writes l1_acc. A shared predicate can move only as far
+      # out as its last index, and a load from mutable L1 must stay put.
+      def invariant(v):
+        if v.op == "index": return v.arg in self.indices
+        return v.op != "load_l1" and all(map(invariant, v.src))
+      packs = [b for b in body if isinstance(b.arg, PackPlan)]
+      if packs and packs[0].id not in self.hoisted:
+        pred = packs[0].arg.accumulate
+        if pred is not None and pred.op != "const" and invariant(pred) and all(b.arg.accumulate is pred for b in packs):
+          self._l1_acc(pred)
+          self.hoisted.update(b.id for b in packs)
     if is_loop and self.role == MATH:
       lanes = [b for b in body if isinstance(b.arg, InstPlan) and b.arg.uses_sfpu]
       if len(lanes) == 1 and lanes[0].arg.setup and lanes[0].id not in self.hoisted:
@@ -697,6 +709,15 @@ class Emitter(Stream):
 
   # Instruction plans
 
+  def _l1_acc(self, pred):
+    field = cfg.PACK.ctx[0].l1_acc
+    byte, bit = divmod(field.shift, 8)
+    clear = cfg.RMW_OPS[byte](word=field.word, mask=1 << bit, data=0)
+    data = self.op("slli", self.scalar(pred), imm=8 + bit)
+    self.score.tx(tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader))
+    self.emit(RInst("push_word", rs1=self.op("or", data, self.li(int(clear)))))
+    self.score.forget((field,))
+
   def emit_plan(self, o):
     plan = o.arg
     if o.id in self.stepped:
@@ -720,14 +741,8 @@ class Emitter(Stream):
       self._push(tt.ZEROACC(mode=2, fp32=1), bank)
       self.score.busy |= int(tt.Wait.MATH)
       return
-    if isinstance(plan, PackPlan) and plan.accumulate is not None and plan.accumulate.op != "const":
-      field = cfg.PACK.ctx[0].l1_acc
-      byte, bit = divmod(field.shift, 8)
-      clear = cfg.RMW_OPS[byte](word=field.word, mask=1 << bit, data=0)
-      data = self.op("slli", self.scalar(plan.accumulate), imm=8 + bit)
-      self.score.tx(tt.STALLWAIT(stall=tt.Stall.CFG, wait=field.reader))
-      self.emit(RInst("push_word", rs1=self.op("or", data, self.li(int(clear)))))
-      self.score.forget((field,))
+    if isinstance(plan, PackPlan) and plan.accumulate is not None and plan.accumulate.op != "const" and o.id not in self.hoisted:
+      self._l1_acc(plan.accumulate)
     if plan.setup and o.id not in self.hoisted: self.score.tx(*plan.setup)
     if isinstance(plan, SfpuPlan) and plan.repeat is not None: return self._lanes(o)
     pacr = self._repeat_spec(o) if isinstance(plan, PackPlan) else None

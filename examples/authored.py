@@ -18,7 +18,7 @@ def matmul_peak(g, a, b, *, slab=8, slab_last=80, b_stages=5, a_stages=6, fideli
       for j in g.loop(rn):
         k = g.range(span.length)
         acc = g.mma(left[k], right[j, k], fidelity=fidelity).sum(k)
-        acc.pack(to=partial[r, j], add=span.start > 0)
+        partial[r, j] += acc
         if span.last: out[c.id, r, j] = partial[r, j]
   return out
 
@@ -55,3 +55,29 @@ def two_products(g, x, y, *, trips, share_a=False):
     else:
       carry.next(u=g.mma(carry.u, x, y[:2]), v=g.mma(carry.v, x, y[2:]))
   return carry.u.pack(), carry.v.pack()
+
+
+def attn_fwd(g, q, k, v, *, phases=3):
+  bs, st, hq, hdt = q.shape[:-2]
+  out, lse = g.dram(q), g.dram((bs, st, hq, 16, 16), bh.f32)
+  for b, h in g.shard(bs, hq):
+    hk = h // (hq // k.shape[2])
+    keys, vals = k[b, :, hk].read(), v[b, :, hk].read()
+    for qt in g.loop(st):
+      qv = q[b, qt, h].read(depth=2)
+      initial = dict(m=g.full((16, 16), -1e30), l=g.zeros((16, 16)), o=g.zeros((hdt, 16, 16)))
+      for kt, carry in g.loop(qt + 1, carry=initial):
+        kv, d = keys[kt], g.range(hdt)
+        dot = g.mma(qv[d], kv[d], T=True, fidelity=phases).sum(d)
+        mask = (kt == qt) & (g.lane_row() < g.lane_col())
+        s = g.where(mask, -1e30, dot * (16 * hdt) ** -0.5)
+        peak = carry.m.maximum(s.max(over=bh.cols))
+        alpha = bh.exp(carry.m - peak)
+        p = g.where(mask, 0., bh.exp(s - peak))
+        total = p.sum(over=bh.cols) + carry.l * alpha
+        weights = p.pack(bh.bf16)
+        o = g.mma(carry.o * alpha, weights, vals[kt], fidelity=phases)
+        carry.next(m=peak, l=total, o=o)
+      out[b, qt, h] = carry.o / carry.l
+      lse[b, qt, h] = carry.m + bh.log(carry.l)
+  return out, lse

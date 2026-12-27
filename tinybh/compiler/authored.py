@@ -6,19 +6,22 @@ _Lower creates register tokens, assigns trace ids and opens trace regions.
 """
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
+from functools import cached_property
 from inspect import Parameter, Signature
 from itertools import islice
 from math import prod
 
+from tinybh.arch import DST_F32_FACES
 from tinybh.dtype import AddrSpace, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime.buffer import Buffer
 from tinybh.runtime.grid import Grid
-from . import TT_KERNEL_CACHE, cached_emit, dsl, sfpu
+from . import TT_KERNEL_CACHE, cached_emit, dsl, lower, sfpu
 from .emit import launch_config
-from .ir import KernelProgram, MemRef, Val, node, val
+from .ir import PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, node, opener_of, val
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -118,7 +121,11 @@ class Value:
   def __setitem__(self, key, x):
     dst = self[key]
     _explicit("write", x, dst)
-    if isinstance(self, L1): x.pack(to=dst)
+    if isinstance(x, _Accumulate):
+      if dst.dtype is dtypes.f16:
+        raise ValueError("FP16 Pack_L1_Acc can produce NaNs on Blackhole. Use explicit .pack(to=..., add=...) to opt in")
+      x.value.pack(to=dst, add=self.g._accumulate(dst))
+    elif isinstance(self, L1): x.pack(to=dst)
     elif isinstance(self, DRAM):
       if isinstance(x, Math) or x.transpose or x.dtype is not dst.dtype: x = x.pack(dst.dtype)
       self.g._emit("write", (x, dst))
@@ -180,7 +187,14 @@ for _name in (*dsl.MATH_APPROX, *dsl.MATH_EXACT, "log", "maximum", "minimum", "c
 class Math(MathOps): pass
 
 
+@dataclass(frozen=True)
+class _Accumulate:
+  value: MathOps
+
+
 class L1(MathOps, Memory):
+  def __iadd__(self, x): return _Accumulate(x)
+
   @property
   def T(self): return replace(self, transpose=not self.transpose)
   def send(self, **kw): return self.g._move("send", self, **kw)
@@ -210,6 +224,31 @@ class Carry:
     self._next = tuple(updates[k] for k in self._values)
 
 
+@dataclass(frozen=True)
+class _Guard:
+  scalar: Val
+  lane: sfpu.LaneExpr | MathOps
+
+
+class _Predicate(Val):
+  def __and__(self, other):
+    if isinstance(other, (sfpu.LaneExpr, MathOps)): return _Guard(self, other)
+    return super().__and__(other)
+
+
+def _comparison(fn):
+  def compare(self, other):
+    p = fn(self, other)
+    return _Predicate(p.op, p.src, p.arg, p.vmin, p.vmax)
+  return compare
+
+
+class _Index(Val):
+  # Val.__and__ only accepts RV32 integers. Keep mixed predicates in the
+  # frontend until where() separates the scalar guard and lane condition.
+  __eq__, __ne__, __lt__, __le__, __gt__, __ge__ = map(_comparison, (Val.__eq__, Val.__ne__, Val.__lt__, Val.__le__, Val.__gt__, Val.__ge__))
+
+
 class GraphBuilder:
   """Build a concrete worker program. Inputs in declaration order form the launch ABI."""
   def __init__(self, name, *, grid=None, cores=None):
@@ -218,12 +257,14 @@ class GraphBuilder:
     self.context = dsl.Trace(self.grid, self.cores)  # topology and index bounds only
     self.inputs, self.body, self.lazy = [], [], {}
     self._depth = 0
+    self._iterations, self._written, self._allocated = [], set(), {}
 
-  @property
+  @cached_property
   def core(self):
     with _using(self.context):
       group = _AllCores(dsl.core.all.root, dsl.core.all.noc, (), self.cores)
-      return _Core(self.cores, self.grid, dsl.core.id, dsl.core.x, dsl.core.y, dsl.core.row, dsl.core.col, group)
+      coords = (_Index(x.op, x.src, x.arg, x.vmin, x.vmax) for x in (dsl.core.id, dsl.core.x, dsl.core.y))
+      return _Core(self.cores, self.grid, *coords, dsl.core.row, dsl.core.col, group)
 
   def _new(self, cls, shape, dtype=None, axes=frozenset()):
     s = dsl._allocation(shape.ref if isinstance(shape, Value) else shape, dtype)
@@ -244,9 +285,26 @@ class GraphBuilder:
 
   def l1(self, shape, dtype=None): return self._emit("l1", (), self._new(L1, shape, dtype))
 
+  def _accumulate(self, dst):
+    def depends(v, index):
+      return v is index or any(depends(x, index) for x in v.src)
+    if not self._iterations: return None
+    if dst.id in self._written or any(x.id == dst.id for x in self.inputs): return True
+    # Ignore dimensions enumerating distinct output slices and loops outside
+    # the allocation. Only the remaining iterations revisit the same tile.
+    add = None
+    for index, start in self._iterations[self._allocated.get(dst.id, 0):]:
+      if index is None: return start > 0
+      if not depends(dst.offset, index):
+        add = start > 0
+        if index.vmax: break
+    return add
+
   def _emit(self, op, src, dst=None, **opts):
     for x in (*src, dst, opts.get("to")):
       if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
+    if op == "l1": self._allocated[dst.id] = len(self._iterations)
+    if op == "pack": self._written.add(dst.id)
     expr = Expr(op, src, dst, opts, dsl._origin())
     if dst is not None and dst.axes: self.lazy[dst.id] = expr
     else: self.body.append(expr)
@@ -296,7 +354,14 @@ class GraphBuilder:
   def zeros(self, shape, dtype=dtypes.f32): return self._math("zero", (), shape, dtype)
   def full(self, shape, value): return self.zeros(shape) + value
   def splat(self, v, shape=(1, 16)): return self._math("splat", (v,), shape, dtypes.i32)
-  def where(self, p, x, y): return self._lane("where", p, x, y)
+  def where(self, p, x, y):
+    if isinstance(p, _Guard): return self.where(p.scalar, self.where(p.lane, x, y), y)
+    if isinstance(p, (Val, bool)) and (isinstance(x, MathOps) or isinstance(y, MathOps)):
+      if isinstance(x, (int, float)): x = self.full(y.shape, x)
+      if isinstance(y, (int, float)): y = self.full(x.shape, y)
+      if x.shape != y.shape or _dtype(x) is not _dtype(y): raise ValueError("scalar where needs matching shapes and dtypes")
+      return self._math("select", (val(p), x, y), x.shape, _dtype(x))
+    return self._lane("where", p, x, y)
   lane_row, lane_col, rect = staticmethod(dsl.lane_row), staticmethod(dsl.lane_col), staticmethod(dsl.rect)
 
   def range(self, n):
@@ -321,11 +386,13 @@ class GraphBuilder:
     initial = tuple((carry or {}).values())
     if any(not isinstance(x, MathOps) or x.g is not self for x in initial): raise ValueError("carry expects this graph's local or math values")
     args = tuple(self._new(Math, x.shape, _dtype(x)) for x in initial)
-    loop = Loop(node("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin())
+    loop = Loop(_Index("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin())
     self.body.append(loop)
     state = Carry(dict(zip(carry or {}, args)))
+    self._iterations.append((loop.index, loop.index))
     with self._block(loop.body):
-      yield loop.index if carry is None else (loop.index, state)
+      try: yield loop.index if carry is None else (loop.index, state)
+      finally: self._iterations.pop()
     if carry is not None:
       if state._next is None: raise ValueError("missing carry.next(...)")
       if any(not isinstance(x, MathOps) or x.g is not self for x in state._next): raise ValueError("invalid carry.next value")
@@ -348,15 +415,20 @@ class GraphBuilder:
       raise ValueError("blocks expects positive static lengths")
     lo, hi = first or 0, n - (last or 0)
     if lo > hi: raise ValueError("peeled blocks overlap")
-    if first: yield Span(0, 0, first, first, True, first == n)
+    def peeled(span):
+      self._iterations.append((None, span.start))
+      try: yield span
+      finally: self._iterations.pop()
+    if first: yield from peeled(Span(0, 0, first, first, True, first == n))
     count, rem = divmod(hi - lo, size)
     index = int(bool(first))
     if count:
       for i in self.loop(count):
         start = lo + i * size
+        self._iterations[-1] = i, start
         yield Span(index + i, start, start + size, size, False if first else i == 0, False if last or rem else i == count - 1)
-    if rem: yield Span(index + count, hi - rem, hi, rem, hi == rem, not last)
-    if last: yield Span(index + count + bool(rem), hi, n, last, hi == 0, True)
+    if rem: yield from peeled(Span(index + count, hi - rem, hi, rem, hi == rem, not last))
+    if last: yield from peeled(Span(index + count + bool(rem), hi, n, last, hi == 0, True))
 
   @contextmanager
   def when(self, pred):
@@ -410,6 +482,18 @@ class _Lower:
     self.ap, self.t = ap, dsl.Trace(ap.grid, ap.cores)
     self.values, self.indices, self.loads, self.held = {}, {}, {}, {}
     self.notes = []
+    self.readers = Counter()
+    def count(body):
+      for e in body:
+        if isinstance(e, Branch):
+          count(e.taken)
+          count(e.other or ())
+          continue
+        if isinstance(e, Loop): count(e.body)
+        src = (*e.initial, *e.backedge) if isinstance(e, Loop) else e.src
+        self.readers.update(x.id for x in src if isinstance(x, Math))
+    count(ap.body)
+    count(ap.lazy.values())
 
   def scalar(self, v):
     if isinstance(v, tuple): return tuple(map(self.scalar, v))
@@ -417,7 +501,6 @@ class _Lower:
     if v.op in ("iter", "axis"):
       if v.arg not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
       return self.indices[v.arg]
-    if not v.src: return v
     return node(v.op, tuple(map(self.scalar, v.src)), v.arg, v.vmin, v.vmax)
 
   def value(self, x):
@@ -497,14 +580,24 @@ class _Lower:
   def loop(self, loop):
     states = [dsl.var(self.math(x)) for x in loop.initial]
     self.barrier()
-    r = self.t.begin("RANGE", self.scalar(loop.bound))
+    bound = self.scalar(loop.bound)
+    # Short triangular folds can be lifted by the verifier as a bounded
+    # recurrence. Keep loops with explicit movement at their original trips.
+    guarded = (states and bound.op != "const" and bound.vmax <= 64
+               and all(isinstance(e, Expr) and isinstance(e.dst, MathOps) and (isinstance(e.dst, Math) or
+                       (e.op == "pack" and e.opts["to"] is None)) for e in loop.body))
+    r = self.t.begin("RANGE", bound.vmax if guarded else bound)
     self.t.ops[r.opener] = replace(self.t.ops[r.opener], origin=loop.origin)
     self.indices[loop.index.arg] = r.index
     for x, acc in zip(loop.arguments, states): self.values[x.id] = acc.value
-    self.block(loop.body)
-    # Resolve all values before mutating any state (simultaneous backedges).
-    updates = [self.math(x) for x in loop.backedge]
-    for acc, y in zip(states, updates, strict=True): acc.set(y)
+    def step():
+      self.block(loop.body)
+      # Resolve all values before mutating any state (simultaneous backedges).
+      updates = [self.math(x) for x in loop.backedge]
+      for acc, y in zip(states, updates, strict=True): acc.set(y)
+    if guarded:
+      with dsl.when(r.index < bound): step()
+    else: step()
     self.t.end_loop(r)
     self.t.ops[-1] = replace(self.t.ops[-1], origin=loop.origin)
     del self.indices[loop.index.arg]
@@ -521,6 +614,40 @@ class _Lower:
       with dsl.otherwise(): self.block(b.other)
     self.barrier()
 
+  def selections(self, body):
+    """Sink pure producers used exclusively by one arm into that arm."""
+    body = list(body)
+    for i in reversed(range(len(body))):
+      e = body[i]
+      if not isinstance(e, Expr) or e.op != "select": continue
+      arms = []
+      for x in e.src[1:]:
+        needed, arm = Counter([x.id]), []
+        for j in reversed(range(i)):
+          dep = body[j]
+          if dep is None: continue
+          if not isinstance(dep, Expr) or dep.op in ("write", "pack"): break
+          if not isinstance(dep.dst, Math) or not needed[dep.dst.id] or needed[dep.dst.id] != self.readers[dep.dst.id]: continue
+          arm.append(dep)
+          needed.update(a.id for a in dep.src if isinstance(a, Math))
+          body[j] = None
+        arms.append(tuple(reversed(arm)))
+      body[i] = replace(e, opts=dict(arms=arms))
+    return (e for e in body if e is not None)
+
+  def select(self, e):
+    pred, x, y = e.src
+    pred = self.scalar(pred)
+    def arm(i):
+      self.block(e.opts["arms"][i])
+      return self.math((x, y)[i])
+    if pred.vmin == pred.vmax: return arm(int(not pred.vmin))
+    result = dsl.var()
+    with dsl.when(pred): result.set(arm(0))
+    with dsl.otherwise(): result.set(arm(1))
+    self.barrier()
+    return result.value
+
   def expr(self, e, following):
     src, out, kw = e.src, e.dst, e.opts
     match e.op:
@@ -533,6 +660,7 @@ class _Lower:
         result = self.math(src[0]).pack(**{k: self.value(v) for k, v in kw.items()})
         if kw["to"] is not None: self.barrier()
         return result
+      case "select": return self.select(e)
       case "zero": return dsl.zeros(out.shape, out.dtype).value
       case "splat": return dsl.splat(self.scalar(src[0]), out.shape)
       case "mma": return self.mma(e, following=following)
@@ -580,7 +708,7 @@ class _Lower:
     ops[base:] = [replace(o, id=i) for i, o in enumerate(loads, base)]
 
   def block(self, body):
-    body = tuple(self.schedule(body))
+    body = tuple(self.schedule(self.selections(body)))
     self.barrier()
     for i, e in enumerate(body):
       if isinstance(e, Loop):
@@ -608,8 +736,197 @@ class _Lower:
       result = tuple(map(self.value, ap.outputs))
       # The existing validator needs just the completed trace and return values.
       outputs, updates = dsl.Kernel._validate_outputs(None, t, result)
-    return KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), updates=updates,
-                         scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes))
+    p = KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), updates=updates,
+                      scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes))
+    return _fit(p, t)
+
+
+# Probe selection and coalescing, but keep only edits to the trace. In
+# particular, never hand selected plans or placement copies to the verifier.
+def _lane_passes(ops):
+  """Reconstruct the single-consumer groups of _fuse, including pinned cuts."""
+  users = ProgramIndex(ops).users
+  roots, groups = {}, {}
+  for o in reversed(ops):
+    if not isinstance(o.arg, Lanes):
+      if isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): roots.clear()
+      continue
+    x, = o.dst
+    consumers = {roots.get(u.id) for u in users[x.id]}
+    root = consumers.pop() if len(consumers) == 1 else None
+    if not root or o.arg.pinned or root.dst[0].faces != x.faces: root = o
+    roots[o.id] = root
+    groups.setdefault(root.id, []).append(o)
+  return {k: v[::-1] for k, v in groups.items()}
+
+
+def _split_pass(p, group, reason):
+  cut = group[(len(group) - 1) // 2]
+  ops = tuple(replace(o, arg=replace(o.arg, pinned=True)) if o.id == cut.id else o for o in p.ops)
+  note = f"auto-split SFPU at {cut.dst[0]} ({reason})"
+  return replace(p, ops=ops, lowering_notes=(*p.lowering_notes, note))
+
+
+def _pressure(selected, reloads):
+  """First-fit Dst intervals, with exactly the backend's join copies and aliases."""
+  ops, groups = lower._coalesce(selected)
+  idx = ProgramIndex(ops)
+  spans, required = {}, []
+  for i, o in enumerate(ops):
+    need = set()
+    for x in (*o.dst, *o.src):
+      if x.space != "Dst": continue
+      key = groups.get(x.id, x.id)
+      need.add(key)
+      span = spans.setdefault(key, [i, i, x.faces, o.scope])
+      span[1] = max(i, span[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in span[3]))
+    # Loop arguments remain resident across backedges. An arm's parallel
+    # copies must also fit alongside the other results of that join.
+    for l in o.scope:
+      if l in idx.loops: need.update(groups[x.id] for x in idx.by_id[l].dst)
+    if o.id < 0 and o.scope and (arm := opener_of(o.scope[-1])) in idx.branches:
+      need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
+    required.append(need)
+  # The authored target is eight FP32 faces. A single wide instruction,
+  # parallel join or MMA accumulator can need the entire physical half.
+  budget = 8
+  if any(sum(spans[k][2] for k in need) > budget for need in required): budget = DST_F32_FACES
+  active = {}
+  for key, (i, end, size, _) in spans.items():
+    active = {k: slot for k, slot in active.items() if slot[2] >= i}
+    at = 0
+    for lo, hi, _ in sorted(active.values()):
+      if at < hi and lo < at + size: at = hi
+    if at + size > budget:
+      # A copy inserted by coalescing belongs to the next real instruction.
+      op = next(o for o in ops[i:] if o.id >= 0)
+      if ops[i].id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches:
+        return op, None
+      candidates, choices = {}, []
+      for o in ops[:i]:
+        for x in o.dst:
+          k = groups.get(x.id, x.id)
+          if k in active and k not in required[i] and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid:
+            candidates[k] = x
+      def reads(sequence, loop=None):
+        for user in sequence:
+          for x in user.src:
+            k = groups.get(x.id, x.id)
+            if k in candidates and candidates[k].id == x.id and loop not in x.scope:
+              choices.append(candidates.pop(k))
+      reads(ops[i:])
+      # A loop-invariant value read earlier in this trip still has its
+      # next use on the backedge, even when there is no later textual use.
+      for l in reversed(ops[i].scope):
+        if l in idx.loops: reads(ops[idx.pos[l]:i], l)
+      if choices: return op, choices[-1]
+      raise ValueError(f"{op.origin}: Dst cannot fit the simultaneous operands of {op.kind}")
+    active[key] = at, at + size, end
+
+
+def _renumber(p, ops):
+  """Inserting ops shifts region ids. Preserve reference identity for fusion and UIR."""
+  ids = {o.id: i for i, o in enumerate(ops) if o.kind in ("RANGE", "IF")}
+  refs = {}
+  def scope(s): return tuple(ids[k] if k >= 0 else ~ids[~k] for k in s)
+  def remap(x):
+    if isinstance(x, tuple): return tuple(map(remap, x))
+    if isinstance(x, MemRef):
+      if id(x) not in refs: refs[id(x)] = replace(x, scope=scope(x.scope), offset=remap(x.offset))
+      return refs[id(x)]
+    if isinstance(x, Val):
+      arg = ids[x.arg] if x.op == "index" else remap(x.arg)
+      return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
+    if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index))
+    if isinstance(x, (Scalar, Gather, Send, Multicast)): return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
+    return x
+  result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))
+  return replace(p, ops=result, inputs=remap(p.inputs), outputs=remap(p.outputs), scratch=remap(p.scratch))
+
+
+def _spill_join(p, op, t):
+  """Let both arms pack the widest result to one scratch slot before closing."""
+  idx = ProgramIndex(p.ops)
+  end = idx.end_ops[op.arg.opener]
+  slot = max(range(len(end.dst)), key=lambda i: end.dst[i].faces)
+  x = end.dst[slot]
+  buf = t.like(x, "L1", scope=end.scope)
+  def omit(xs): return xs[:slot] + xs[slot+1:]
+  ops = []
+  for o in p.ops:
+    if o.kind not in ("ELSE", "END") or o.arg.opener != end.arg.opener:
+      ops.append(o)
+      continue
+    arm = o.arg.opener if o.kind == "ELSE" else ~o.arg.opener
+    ops.append(Op(-1, "PACK", (o.src[slot],), (buf,), (False, None), PACK, o.origin, o.scope + (arm,)))
+    ops.append(replace(o, src=omit(o.src), dst=omit(o.dst)))
+    if o is end: ops.append(Op(-1, "UNPACK", (buf,), (x,), "unpack", UNPACK, o.origin, o.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf} across branch join"
+  return _renumber(replace(p, scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), ops)
+
+
+def _spill(p, x, t):
+  """Pack once and reload in the consuming arm, before its fused lane pass."""
+  buf = t.like(x, "L1", scope=x.scope)
+  idx = ProgramIndex(p.ops)
+  passes = _lane_passes(p.ops)
+  starts = {o.id: group[0].id for group in passes.values() for o in group}
+  definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
+  before, replacements = {}, {}
+  for user in idx.users[x.id]:
+    scope = user.scope
+    if user.kind in ("ELSE", "END"):
+      k = user.arg.opener
+      scope += (k if user.kind == "ELSE" or k in idx.loops else ~k,)
+    start = max(definition + 1, starts.get(user.id, user.id))
+    if start not in before: before[start] = t.like(x, scope=scope)
+    replacements[user.id] = before[start]
+  ops = []
+  for o in p.ops:
+    if o.id in before:
+      y = before[o.id]
+      ops.append(Op(-1, "UNPACK", (buf,), (y,), "unpack", UNPACK, o.origin, y.scope))
+    if o.id in replacements:
+      y = replacements[o.id]
+      def use(v):
+        if v.id != x.id: return v
+        return y if v is x else replace(v, id=y.id, scope=y.scope)
+      o = replace(o, src=tuple(map(use, o.src)))
+    ops.append(o)
+    if o.id == definition:
+      ops.append(Op(-1, "PACK", (x,), (buf,), (False, None), PACK, o.origin, x.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
+  return _renumber(replace(p, lowering_notes=(*p.lowering_notes, note)), ops)
+
+
+def _fit(p, t):
+  reloads = set()
+  while True:
+    try: selected = lower.select(p)
+    except sfpu.SFPUError:
+      for group in _lane_passes(p.ops).values():
+        if len(group) == 1: continue
+        try: lower._lane_group(group, False)
+        except sfpu.SFPUError as error:
+          p = _split_pass(p, group, str(error).split(" (")[0])
+          break
+      else: raise
+      continue
+    # A long reduction can use few LRegs yet need all its inputs resident in
+    # Dst. Split that pass before spilling, so its reloads can fit as well.
+    for op in selected.ops:
+      if op.kind == "SFPU" and len({x.id for x in op.src}) > 8:
+        group = _lane_passes(p.ops).get(op.id, ())
+        if len(group) > 1:
+          p = _split_pass(p, group, "Dst operands")
+          break
+    else:
+      overflow = _pressure(selected, reloads)
+      if overflow is None: return p
+      op, victim = overflow
+      start = t.next_id
+      p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t)
+      reloads.update(range(start, t.next_id))
 
 
 def lower_authored(ap: AuthoredProgram) -> KernelProgram:
