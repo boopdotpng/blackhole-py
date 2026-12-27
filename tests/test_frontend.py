@@ -271,7 +271,7 @@ class TestFrontend(unittest.TestCase):
       return (a * a).eval() + a
     self.assertEqual(len(passes(pinned)), 2)
 
-  def test_a_pass_that_needs_too_many_lregs_asks_for_eval(self):
+  def test_a_pass_that_needs_too_many_lregs_is_split(self):
     @dsl.kernel(cores=1)
     def k(x: bh.dram((1, 16, 16), bh.f32), *, split):
       out = bh.dram.empty((16, 16))
@@ -280,8 +280,9 @@ class TestFrontend(unittest.TestCase):
       out[...] = ((terms[0].eval() if split else terms[0]) + terms[1]).pack()
       return out
 
-    with self.assertRaisesRegex(NotImplementedError, r"test_frontend\.py:\d+.*\.eval\(\)"): k.lower(split=False)
-    self.assertTrue(k.lower(split=True).binary.image)
+    for split in (False, True):
+      p = k.lower(split=split)
+      self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 2)  # one pass per table, with or without the hint
 
   def test_lane_index_intrinsics_and_full(self):
     @dsl.kernel(cores=1)

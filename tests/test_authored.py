@@ -20,6 +20,7 @@ from tests.test_verify import _gdn_probe_data, _ref_gdn, _ref_matmul_peak
 from tinybh.autogen import tensix as tt
 from tinybh.compiler.authored import lower_authored
 from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val, load_refs
+from tinybh.compiler.lower import fuse, pass_cost
 from tinybh.compiler.sfpu import SFPUError
 
 
@@ -29,6 +30,37 @@ def total_insts(p): return sum(map(len, p.assembly))
 def _pressure_expr(x):
   values = [x + i for i in range(8)]
   return sum(values) * sum(reversed(values))
+
+
+def _random_dag(rng, leaves, ops, outputs, maximum, minimum, where):
+  """A random lane DAG whose every value is a small exact integer or half, so any correct lowering gives the same bits."""
+  vals = [(x, 8.0, 0) for x in leaves]
+  for _ in range(ops):
+    (a, ba, da), (b, bb, db) = (vals[int(rng.integers(len(vals)))] for _ in range(2))
+    c = float(rng.choice((-2.0, 0.5, 2.0, 3.0)))
+    match int(rng.integers(9)):
+      case 0: new = a + b, ba + bb
+      case 1: new = a - b, ba + bb
+      case 2: new = (a * b, ba * bb) if da == db == 0 else (a * c, ba * abs(c))
+      case 3: new = maximum(a, b), max(ba, bb)
+      case 4: new = minimum(a, b), max(ba, bb)
+      case 5: new = -a, ba
+      case 6: new = where(a < b, a, b * c), max(ba, bb * abs(c))
+      case 7: new = a * c + b, ba * abs(c) + bb
+      case _: new = a + c, ba + abs(c)
+    if new[1] < 2**20: vals.append((*new, 1 + max(da, db)))
+  made = vals[len(leaves):]
+  return [made[int(i)][0] for i in rng.choice(len(made), size=min(outputs, len(made)), replace=False)]
+
+
+def _dag_kernel(g, a, b, *, seed, ops, outputs):
+  outs = _random_dag(np.random.default_rng(seed), [a.read(), b.read()], ops, outputs, bh.maximum, bh.minimum, g.where)
+  results = []
+  for x in outs:
+    out = g.dram(a)
+    out[...] = x
+    results.append(out)
+  return tuple(results)
 
 
 def _split(g, src):
@@ -197,7 +229,8 @@ class TestAuthored(unittest.TestCase):
         kernel = g.build((bh.silu(a[0]) * b[1]).pack())
         self.roundtrip(kernel)
         p = kernel.lower(to="select")
-        self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 1)
+        # F16 is rescaled after widening. One scale stays a two-way interleaved pass of its own: 6 cycles cheaper than fusing it.
+        self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 2 if dtype is bh.f16 else 1)
         self.assertEqual(sum(o.kind == "FPU" and o.arg.kind == "widen" for o in p.ops), 0 if dtype is bh.f32 else 2)
     g = bh.Graph("broadcast", cores=1)
     row, tile = g.input(bh.l1((1, 16))), g.input(bh.l1((16, 16)))
@@ -270,7 +303,7 @@ class TestAuthored(unittest.TestCase):
   def twin(self, kernel, hand):
     """The authored kernel lowers to exactly the hand-written trace, apart from its name."""
     def body(text): return text.split("\n", 1)[1]
-    self.assertEqual(body(self.roundtrip(kernel)), body(bh.print_uir(hand.lower(to="trace"), origins=False)))
+    self.assertEqual(body(self.roundtrip(kernel)), body(bh.print_uir(fuse(hand.lower(to="trace")), origins=False)))
 
   def oracle(self, kernel, hand):
     text = self.roundtrip(kernel)
@@ -288,7 +321,7 @@ class TestAuthored(unittest.TestCase):
         kw = dict(slab=cfg.slab, slab_last=cfg.slab_last, a_stages=cfg.a_stages, b_stages=cfg.b_stages, fidelity=cfg.fidelity)
         kernel = bh.build_kernel(authored.matmul_peak, *args, grid=bh.P150, cores=138, **kw)
         hand = peak.matmul_peak.lower(*args, to="trace", **kw)
-        self.assertEqual(self.oracle(kernel, hand), bh.print_uir(hand, origins=False))
+        self.assertEqual(self.oracle(kernel, hand), bh.print_uir(fuse(hand), origins=False))
         # The dynamic config push belongs between the slab and row labels.
         code = kernel.lower().assembly[PACK]
         outer, row = [i for i, ins in enumerate(code) if ins.op == "label"][:2]
@@ -302,16 +335,54 @@ class TestAuthored(unittest.TestCase):
     @dsl.kernel(cores=1)
     def manual(x: bh.dram((16, 16), bh.f32)):
       return _pressure_expr(x.read().unpack_dst()).pack()
-    with self.assertRaisesRegex(SFPUError, "LRegs"): manual.lower()
+    self.assertGreater(sum(o.kind == "SFPU" for o in manual.lower(to="select").ops), 1)  # the pass search splits it
+    # The backend's pass search splits what the LRegs cannot hold, so the trace carries no cuts and no notes.
     kernel = bh.build_kernel(_split, bh.Buffer((16, 16), bh.f32), cores=1)
     self.roundtrip(kernel)
-    self.assertIn("auto-split", kernel.lower().summary())
-    self.assertTrue(any(isinstance(o.arg, Lanes) and o.arg.pinned for o in kernel.trace.ops))
+    self.assertFalse(any(isinstance(o.arg, Lanes) and o.arg.pinned for o in kernel.trace.ops))
+    passes = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
+    self.assertEqual(len(passes), 2)
+    self.assertGreater(len(passes[0].dst), 1)  # the first pass stores every value the second still needs
     g = bh.Graph("tables", cores=1)
     x = g.input(bh.l1((16, 16)))
     kernel = g.build(x.tanh(fast=True).sigmoid(fast=True).pack())
     self.roundtrip(kernel)
-    self.assertIn("two lut6 tables", kernel.lower().summary())
+    self.assertEqual(sum(o.kind == "SFPU" for o in kernel.lower(to="select").ops), 2)  # one lut6 table a pass
+
+  def test_pass_search(self):
+    # y is read twice. One pass computes it once in LRegs and stores both results; no pass stores y itself.
+    def shared(g, src):
+      y = src.read() * 2.0 + 1.0
+      square, shifted = y * y, y + 3.0
+      a, b = g.dram(src), g.dram(src)
+      a[...] = square
+      b[...] = shifted
+      return a, b
+    kernel = bh.build_kernel(shared, bh.Buffer((16, 16), bh.f32), cores=1)
+    text = self.roundtrip(kernel)
+    self.assertEqual(text.count(" pass=0"), 4)
+    (one,) = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
+    self.assertEqual(len(one.dst), 2)
+    # The assignment is part of the trace. Editing it in UIR changes the passes selection compiles, and costs words here.
+    edited = bh.parse_uir(text.replace(" pass=0", " pass=5", 1))
+    passes = [o for o in edited.lower(to="select").ops if o.kind == "SFPU"]
+    self.assertEqual([len(o.dst) for o in passes], [1, 2])
+    self.assertGreater(sum(map(pass_cost, passes)), pass_cost(one))
+    with self.assertRaisesRegex(SFPUError, "each need a result of another"):
+      bh.parse_uir(text.replace(" pass=0", " pass=5", 2).replace(" pass=5", " pass=0", 1)).lower(to="select")
+
+  def test_macro_precision(self):
+    # Alone before a consumer, a fast exponential is cheapest as its load macro. That form is coarser and the report says so.
+    # A macro overwrites its operand, so where the operand is read again the function is compiled into LRegs.
+    for again in (False, True):
+      g = bh.Graph("macro", cores=1)
+      x = g.input(bh.l1((16, 16)))
+      kernel = g.build((x.exp(fast=True) * (x if again else -0.25)).pack())
+      sel = kernel.lower(to="select")
+      self.assertEqual(any(o.arg.macro for o in sel.ops if o.kind == "SFPU"), not again)
+      (op,) = [o for o in kernel.lower().precision().ops if o.kind == "exp_fast"]
+      self.assertEqual([q.code for q in op.quirks], ["sfpu_exp_fast" if again else "sfpu_exp_macro"])
+      self.assertAlmostEqual(op.rel_err, 7.539586e-5 if again else 3.13e-2)
 
   def test_auto_spill(self):
     for n in (8, 9, 17):
@@ -507,6 +578,24 @@ class TestSilicon(unittest.TestCase):
       self.addCleanup(out.free)
       ref = (8 * data + 28)**2 if fn is _split else (data + 1).sum(axis=0)
       np.testing.assert_array_equal(out.numpy(), ref)
+
+  def test_pass_search(self):
+    # Random lane DAGs with shared values and several results: multi-output passes, splits and Dst reuse against NumPy.
+    rng, multi = np.random.default_rng(5), 0
+    for seed in range(24):
+      faces, ops, outputs = (1, 2, 3)[seed % 3], 6 + seed, 1 + seed % 4
+      with self.subTest(seed=seed):
+        data = [(rng.integers(-16, 17, size=(faces, 16, 16)) / 2).astype(np.float32) for _ in range(2)]
+        args = [self.upload(x, layout=bh.TILED) for x in data]
+        kernel = bh.build_kernel(_dag_kernel, *args, cores=1, seed=seed, ops=ops, outputs=outputs)
+        multi += sum(o.kind == "SFPU" and len(o.dst) > 1 for o in kernel.lower(to="select").ops)
+        got = kernel(*args)
+        got = got if isinstance(got, tuple) else (got,)
+        for out in got: self.addCleanup(out.free)
+        want = _random_dag(np.random.default_rng(seed), data, ops, outputs, np.maximum, np.minimum, np.where)
+        self.assertEqual(len(got), len(want))
+        for out, ref in zip(got, want): np.testing.assert_array_equal(out.numpy(), ref)
+    self.assertGreater(multi, 0)
 
   def test_attn_fwd(self):
     rng = np.random.default_rng(12)

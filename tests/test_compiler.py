@@ -306,7 +306,7 @@ class TestCompiler(unittest.TestCase):
       body, stride = _simple_map(expr, src, dst)
       self.assertEqual(stride, 4)
       actual = [w.bind(lambda x: 16 * x.id) if isinstance(w, TX) else w for w in body]
-      generic = lr.compile_sfpu(expr, [0, 16, 32], [fp, tt.SfpuFormat.INT32_ALL, fp], [48], fp)
+      generic = lr.compile_sfpu([expr], [0, 16, 32], [fp, tt.SfpuFormat.INT32_ALL, fp], [((48,), fp)])
       self.assertEqual(actual, lr.interleave2(generic))
     self.assertIsNone(_simple_map((a + b) * c, src, dst))
 

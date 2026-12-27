@@ -150,9 +150,9 @@ class _Printer:
         fn = next(name for name, cls in _ROUTES.items() if isinstance(a, cls))
         rhs = fn + src + "".join(f" {f.name}={self.route(getattr(a, f.name))}" for f in fields(a))
       case Matrix(kind, fidelity): rhs = kind + src + (f" fidelity={fidelity}" if fidelity is not None else "")
-      case Lanes(fn, pinned):
+      case Lanes(fn, pinned, group):
         expr = fn if isinstance(fn, str) else "=> " + _lanes(fn, self.lane_uses, self.lane_names)
-        rhs = f"lanes{src} {expr}" + (" eval" if pinned else "")
+        rhs = f"lanes{src} {expr}" + (" eval" if pinned else "") + ("" if group is None else f" pass={group}")
       case Reduce(kind): rhs = "reduce" + src + " " + kind
       case Bcast(row, col): rhs = f"bcast{src} row={row} col={col}"
       case Scalar(v): rhs = f"splat({self.scalar(v)})"
@@ -453,7 +453,11 @@ class _Parser:
         self.key("add")
         add = self.expr()
       arg = (relu, add)
-    elif fn == "lanes": arg = Lanes(self.lanes() if self.take("=>") else self.pop(), self.take("eval"))
+    elif fn == "lanes":
+      arg = Lanes(self.lanes() if self.take("=>") else self.pop(), self.take("eval"))
+      if self.tok == "pass":
+        self.key("pass")
+        arg = replace(arg, group=int(self.pop()))
     elif fn == "reduce": arg = Reduce(self.pop())
     elif fn == "stack": arg = Stack()
     elif fn == "bcast":

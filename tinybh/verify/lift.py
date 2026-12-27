@@ -940,16 +940,17 @@ def _eval_ir(
             cur_env[dst.id] = lambda f, r, c, _b=b_fn, _a=a_fn: _b(f, r, c) + _a(f, r, c)
           elif capture_write is None:
             opaque.append(f"{o.origin}: unsupported FPU kind {plan.kind}")
-        elif isinstance(o.arg, ZeroAccPlan) or isinstance(o.arg, SfpuPlan) and o.arg.expr is not None:
+        elif isinstance(o.arg, ZeroAccPlan) or isinstance(o.arg, SfpuPlan) and o.arg.exprs:
           plan = o.arg
-          (dst,) = o.dst
           if isinstance(plan, ZeroAccPlan):
+            (dst,) = o.dst
             cur_env[dst.id] = lambda f, r, c: _fc(0.0)
           else:
-            sfns, expr, dfaces = [(x, slice_fn(x, cur_venv, cur_env)) for x in o.src], plan.expr, dst.faces
-            cur_env[dst.id] = _memo_fn(lambda f, r, c, _sfns=sfns, _expr=expr, _df=dfaces: _lift_lane(
-              _expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], r, c
-            ))
+            sfns = [(x, slice_fn(x, cur_venv, cur_env)) for x in o.src]
+            for dst, expr in zip(o.dst, plan.exprs):
+              cur_env[dst.id] = _memo_fn(lambda f, r, c, _sfns=sfns, _expr=expr, _df=dst.faces: _lift_lane(
+                _expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], r, c
+              ))
         elif isinstance(o.arg, SfpuPlan):
           plan = o.arg
           (src,), (dst,) = o.src, o.dst

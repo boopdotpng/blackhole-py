@@ -527,12 +527,16 @@ def gelu(v):
   return v * sig(1.59576912 * v * (1 + 0.044715 * v * v))
 
 
-# A consumer forces register fusion instead of a standalone load macro.
-# The two budgets are replay slots per body and cycles per 32 lanes.
+# A fast function with a consumer. The pass search prices both forms: the function fused into the consumer's LReg pass, or
+# its load macro followed by the consumer's own pass. The macro form is coarser and the precision report says so.
+# Where the macro form is cheaper, the budget is cycles per 32 lanes of both passes.
+MACRO_FAST = (
+  ("exp", lambda v: bh.exp(v, fast=True) * -0.25, lambda v: np.exp(v) * -0.25, 6.3),
+  ("exp2", lambda v: bh.exp2(v, fast=True) * -0.25, lambda v: np.exp2(v) * -0.25, 6.04),
+  ("recip", lambda v: bh.recip(v, fast=True) * 1.5, lambda v: 1.5 / v, 4.2),
+)
+# Where fusion is cheaper, the two budgets are replay slots per body and cycles per 32 lanes.
 FUSED_FAST = (
-  ("exp", lambda v: bh.exp(v, fast=True) * -0.25, lambda v: np.exp(v) * -0.25, 15, 24),
-  ("exp2", lambda v: bh.exp2(v, fast=True) * -0.25, lambda v: np.exp2(v) * -0.25, 11, 17),
-  ("recip", lambda v: bh.recip(v, fast=True) * 1.5, lambda v: 1.5 / v, 12, 6),
   ("sigmoid", lambda v: bh.sigmoid(v, fast=True) * 0.5, lambda v: sig(v) * 0.5, 5, 8),
   ("silu", lambda v: bh.silu(v, fast=True) * 0.5, lambda v: v * sig(v) * 0.5, 6, 9),
   ("tanh", lambda v: bh.tanh(v, fast=True) * 0.5, lambda v: np.tanh(v) * 0.5, 4, 6),
@@ -1085,7 +1089,7 @@ class TestRoofline(unittest.TestCase):
       return bh.where(bh.stack(mask[0], mask[2]), values.cast(bh.f32), 3.)
 
     for name, fn, ref, cost in [
-      ("typed stack", typed_stack, np.where(x[:, [0, 2]] < 0., np.trunc(x[:, [2, 0]]), 3.), 923),
+      ("typed stack", typed_stack, np.where(x[:, [0, 2]] < 0., np.trunc(x[:, [2, 0]]), 3.), 891.5),
       ("slice and face", lambda v: v[:1] * v + v[2], x[:, :1] * x + x[:, 2:3], 222.5),
       ("saved mask and i32", saved, np.where(x < 0.0, abs(x), np.trunc(x)), 638.5),
       ("face reuse", lambda v: v[0] * v, x[:, :1] * x, 191),
@@ -1236,10 +1240,11 @@ class TestRoofline(unittest.TestCase):
     x = np.random.default_rng(24).uniform(0.5, 2, (WORKERS, FACES, 16, 16)).astype(np.float32)
     wide = np.random.default_rng(82).uniform(-10, 4, x.shape).astype(np.float32)
     for name, fn, ref, _, cycles in FUSED_FAST:
-      # Both fused exponentials use a polynomial with a tighter error bound.
+      self.issue(f"fused_{name}_fast", x, fn, ref, cycles, rtol=0.06, atol=0.02)
+    for name, fn, ref, cycles in MACRO_FAST:
+      # The exponential macros are piecewise linear in the fraction: 3.13% at worst.
       exp = name in ("exp", "exp2")
-      self.issue(f"fused_{name}_fast", wide if exp else x, fn, ref, cycles,
-                 rtol=0.001 if exp else 0.06, atol=1e-7 if exp else 0.02)
+      self.issue(f"macro_{name}_fast", wide if exp else x, fn, ref, cycles, rtol=0.035 if exp else 0.06, atol=1e-7 if exp else 0.02)
 
   def test_tanh_fast(self):
     # Stay in the first segment of the odd LUT. Its nonzero intercept
@@ -1508,6 +1513,13 @@ class TestRooflineCodegen(unittest.TestCase):
         groups = mop_config(p.assembly[MATH])[1]
         for op in (O.SFPLOAD, O.SFPSTORE):
           self.assertEqual(groups * sum(w.op == op for w in words), FACES * 8)
+    for name, fn, _, _ in MACRO_FAST:
+      with self.subTest(fn=name):
+        p = vector.lower(tile, trips=TRIPS, fn=fn, to="select")
+        macro, consumer = [o for o in p.ops if o.kind == "SFPU"]
+        self.assertTrue(macro.arg.macro)
+        self.assertFalse(consumer.arg.macro)
+        self.assertEqual(consumer.arg.repeat[0], 4)  # the consumer's own pass still interleaves two groups
     # Two interleaved groups hide the MAD latency without any bubbles.
     p = vector.lower(tile, trips=TRIPS, fn=lambda v: v * -1.0 + 3.0)
     words = tx(p.assembly[MATH])

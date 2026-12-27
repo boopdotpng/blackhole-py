@@ -163,17 +163,18 @@ def _extreme(op: str, a, b):
 def maximum(a, b): return _extreme("max", a, b)
 def minimum(a, b): return _extreme("min", a, b)
 
-def iter_lane(root: LaneExpr) -> list[LaneExpr]:
+def iter_lane(*roots: LaneExpr) -> list[LaneExpr]:
   order, seen = [], set()
   def walk(u: LaneExpr):
     if u in seen: return
     seen.add(u)
     for c in u.children(): walk(c)
     order.append(u)
-  walk(root)
+  for root in roots: walk(root)
   return order
 
-def map_lane(root: LaneExpr, fn) -> LaneExpr:
+def map_lanes(roots: Sequence[LaneExpr], fn) -> list[LaneExpr]:
+  """Rewrite several roots of one DAG bottom-up. A node the roots share stays shared."""
   memo: dict[LaneExpr, LaneExpr] = {}
   def go(u: LaneExpr) -> LaneExpr:
     if u in memo: return memo[u]
@@ -188,7 +189,9 @@ def map_lane(root: LaneExpr, fn) -> LaneExpr:
         case LSf(op): u = LSf(op, kids, u.dtype)
     memo[orig] = fn(u, go)
     return memo[orig]
-  return go(root)
+  return [go(root) for root in roots]
+
+def map_lane(root: LaneExpr, fn) -> LaneExpr: return map_lanes((root,), fn)[0]
 
 # **** SFPU intrinsics ****
 
@@ -352,8 +355,10 @@ _UNARY_MATH: dict[str, Callable[[LaneExpr], LaneExpr]] = {
   "tanh": tanh, "tanh_fast": tanh_fast, "silu": silu, "silu_fast": silu_fast, "gelu": gelu, "gelu_fast": gelu_fast,
 }
 
-def expand_lane(root: LaneExpr) -> LaneExpr:
-  return map_lane(root, lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u)
+def expand_lanes(roots: Sequence[LaneExpr]) -> list[LaneExpr]:
+  return map_lanes(roots, lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u)
+
+def expand_lane(root: LaneExpr) -> LaneExpr: return expand_lanes((root,))[0]
 
 # **** Immediates ****
 
@@ -637,13 +642,20 @@ class Select:
             return self.groups[key][i]
     raise SFPUError(f"no SFPU instruction for {u}")
 
-  def run(self, body: LaneExpr) -> VReg:
-    body = expand_lane(body)
+  def run(self, bodies: Sequence[LaneExpr], outs: Sequence[tuple[Sequence[int], tt.SfpuFormat]]) -> list[VReg]:
+    """Select every output of one pass. Each is stored as soon as it exists, so its LReg is free for what follows."""
+    bodies = expand_lanes(bodies)
     self.groups.clear()
-    nodes = iter_lane(body)
+    nodes = iter_lane(*bodies)
     self.lane_ops = frozenset(u.op for u in nodes if isinstance(u, LSf) and u.op in ("lane", "lane_row", "lane_col"))
-    self.uses = Counter(c for u in nodes for c in u.children())
-    return self(body)
+    self.uses = Counter(c for u in nodes for c in u.children()) + Counter(bodies)
+    results = []
+    for body, (out_addrs, out_format) in zip(bodies, outs):
+      res = self(body)
+      if res.reg is not None and res.reg >= 12 and res.const is None: res = self.copy(res)
+      self.code.append(Ins(lambda a, xs=tuple(out_addrs), f=out_format: [tt.SFPSTORE(lreg=a, format=f, addr=x) for x in xs], [], [res]))
+      results.append(res)
+    return results
 
 # **** LReg allocation ****
 
@@ -722,13 +734,13 @@ class Compiled:
   lane_ops: frozenset[str] = frozenset()
 
 def compile_sfpu(
-  body: LaneExpr, addrs: Sequence[int], formats: Sequence[tt.SfpuFormat],
-  out_addrs: Sequence[int], out_format: tt.SfpuFormat, *, avoid: frozenset[int] = frozenset(), prefer_interleave: bool = False,
+  bodies: Sequence[LaneExpr], addrs: Sequence[int], formats: Sequence[tt.SfpuFormat],
+  outs: Sequence[tuple[Sequence[int], tt.SfpuFormat]], *, avoid: frozenset[int] = frozenset(), prefer_interleave: bool = False,
 ) -> Compiled:
+  """Compile one pass: `bodies` are its outputs, which may share subexpressions, and `outs` says where each is stored."""
   sel = Select(addrs, formats)
-  res = sel.run(body)
+  results = set(sel.run(bodies, outs))
   held = {v: n for n, v in sel.held.items()}
-  if res in held and held[res] >= 12: res = sel.copy(res)
   reserved = set(held.values()) | set(avoid)
   for ins in sel.code:
     if ins.pins and (lost := sorted({*reserved, *sel.table} & {*ins.pins, *ins.clobbers})):
@@ -736,11 +748,11 @@ def compile_sfpu(
       raise SFPUError(f"a {what}, also LReg {lost[0]}, which this kernel holds live")
   if lost := sorted(reserved & set(sel.table)):
     raise SFPUError(f"a lut6 table needs LReg {lost[0]}, which this kernel holds live")
-  code = [*sel.code, Ins(lambda a: [tt.SFPSTORE(lreg=a, format=out_format, addr=x) for x in out_addrs], [], [res])]
+  code = sel.code
   count = Counter(v for ins in code for v in ins.src)
-  consts = sorted((v for v in sel.consts.values() if count[v] and v.reg is None), key=lambda v: (v is res, -count[v]))
+  consts = sorted((v for v in sel.consts.values() if count[v] and v.reg is None), key=lambda v: (v in results, -count[v]))
   free_c = [] if 0 in reserved else [r for r in (12, 13, 14) if r not in reserved]
-  cregs = dict(zip((v for v in consts if v is not res and not any(ins.src[i] is v for ins in code for i in ins.vd)), free_c))
+  cregs = dict(zip((v for v in consts if v not in results and not any(ins.src[i] is v for ins in code for i in ins.vd)), free_c))
   base = (
     {v: v.reg for v in sel.consts.values() if v.reg is not None}
     | cregs | held | {VReg(f"avoid{r}"): r for r in avoid if r < 8 and r not in held.values()}

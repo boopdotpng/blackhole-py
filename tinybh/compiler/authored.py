@@ -814,26 +814,20 @@ class _Lower:
 
 # Probe selection and coalescing, but keep only edits to the trace. In
 # particular, never hand selected plans or placement copies to the verifier.
-def _lane_passes(ops):
-  """Reconstruct the single-consumer groups of _fuse, including pinned cuts."""
-  users = ProgramIndex(ops).users
-  roots, groups = {}, {}
-  for o in reversed(ops):
-    if not isinstance(o.arg, Lanes):
-      if isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): roots.clear()
-      continue
-    x, = o.dst
-    consumers = {roots.get(u.id) for u in users[x.id]}
-    root = consumers.pop() if len(consumers) == 1 else None
-    if not root or o.arg.pinned or root.dst[0].faces != x.faces: root = o
-    roots[o.id] = root
-    groups.setdefault(root.id, []).append(o)
-  return {k: v[::-1] for k, v in groups.items()}
+def _lane_passes(selected):
+  """The trace lane ops each selected SFPU pass covers, keyed by the id of every member."""
+  by_id = {o.id: o for o in selected.trace.ops}
+  passes = [[by_id[i] for i in o.arg.members] for o in selected.ops if o.kind == "SFPU" and getattr(o.arg, "members", ())]
+  return {o.id: group for group in passes for o in group}
 
 
 def _split_pass(p, group, reason):
-  cut = group[(len(group) - 1) // 2]
-  ops = tuple(replace(o, arg=replace(o.arg, pinned=True)) if o.id == cut.id else o for o in p.ops)
+  """Cut a pass in two after its middle operation: the first half keeps the pass, the rest becomes a new one."""
+  cut = (len(group) - 1) // 2
+  fresh = 1 + max(o.arg.group for o in p.ops if isinstance(o.arg, Lanes) and o.arg.group is not None)
+  later = {o.id for o in group[cut + 1:]}
+  ops = tuple(replace(o, arg=replace(o.arg, group=fresh)) if o.id in later else o for o in p.ops)
+  cut = group[cut]
   note = f"auto-split SFPU at {cut.dst[0]} ({reason})"
   return replace(p, ops=ops, lowering_notes=(*p.lowering_notes, note))
 
@@ -936,12 +930,11 @@ def _spill_join(p, op, t):
   return _renumber(replace(p, scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), ops)
 
 
-def _spill(p, x, t):
+def _spill(p, x, t, passes):
   """Pack once and reload in the consuming arm, before its fused lane pass."""
   buf = t.like(x, "L1", scope=x.scope)
   idx = ProgramIndex(p.ops)
-  passes = _lane_passes(p.ops)
-  starts = {o.id: group[0].id for group in passes.values() for o in group}
+  starts = {i: group[0].id for i, group in passes.items()}
   definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
   before, replacements = {}, {}
   for user in idx.users[x.id]:
@@ -971,23 +964,17 @@ def _spill(p, x, t):
 
 
 def _fit(p, t):
+  # Decide the SFPU passes first and write them into the trace, each one contiguous. Spills then go between passes.
+  p = lower.fuse(p)
   reloads = set()
   while True:
-    try: selected = lower.select(p)
-    except sfpu.SFPUError:
-      for group in _lane_passes(p.ops).values():
-        if len(group) == 1: continue
-        try: lower._lane_group(group, False)
-        except sfpu.SFPUError as error:
-          p = _split_pass(p, group, str(error).split(" (")[0])
-          break
-      else: raise
-      continue
+    selected = lower.select(replace(p, trace=p))
+    passes = _lane_passes(selected)
     # A long reduction can use few LRegs yet need all its inputs resident in
     # Dst. Split that pass before spilling, so its reloads can fit as well.
     for op in selected.ops:
       if op.kind == "SFPU" and len({x.id for x in op.src}) > 8:
-        group = _lane_passes(p.ops).get(op.id, ())
+        group = passes.get(op.arg.members[-1], ()) if getattr(op.arg, "members", ()) else ()
         if len(group) > 1:
           p = _split_pass(p, group, "Dst operands")
           break
@@ -996,7 +983,7 @@ def _fit(p, t):
       if overflow is None: return p
       op, victim = overflow
       start = t.next_id
-      p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t)
+      p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t, passes)
       reloads.update(range(start, t.next_id))
 
 

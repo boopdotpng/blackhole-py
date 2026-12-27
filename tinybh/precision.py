@@ -38,6 +38,14 @@ _SFPU_FAST_TABLE: dict[str, tuple[float, float, str, str, str]] = {
   "gelu_fast":    (1.160519e-2,  1.075900e-7,  "abs", "sfpu_gelu_fast",    "6-piece FP16 LUT gelu (max abs error 0.0116)"),
 }
 
+# The same functions as SFPLOADMACRO sequences, which a fast function gets when it is alone in its pass. The LUT ones compute
+# what the LReg forms do. The reciprocal skips its Newton step and the exponentials build the float from a fixed-point product.
+_SFPU_MACRO_TABLE: dict[str, tuple[float, float, str, str, str]] = _SFPU_FAST_TABLE | {
+  "recip_fast": (2.0**-9,     FP32_EPS,     "rel", "sfpu_recip_macro", "load macro: unrefined SFPARECIP, ~9-bit (vs 1-step Newton-Raphson in LRegs)"),
+  "exp2_fast":  (3.13e-2,     1.039570e-7,  "rel", "sfpu_exp2_macro",  "load macro: piecewise-linear 2^x with 8 fraction bits (vs degree-3 polynomial in LRegs)"),
+  "exp_fast":   (3.13e-2,     1.075900e-7,  "rel", "sfpu_exp_macro",   "load macro: piecewise-linear 2^x with 8 fraction bits (vs degree-3 polynomial in LRegs)"),
+}
+
 # Format mantissa bits on normal values.
 _FMT_MAN_BITS: dict[DType, int] = {
   dtypes.f32: 23,
@@ -602,17 +610,16 @@ def _sfpu_origin(op: Op, plan: SfpuPlan) -> str:
 
 def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
   out: list[OpPrecision] = []
-  expr = plan.expr
-  if expr is None:
+  if not plan.exprs:
     return out
   origin = _sfpu_origin(op, plan)
-  nodes = tuple(lr.iter_lane(expr))
+  nodes = tuple(lr.iter_lane(*plan.exprs))
   seen_fast: set[str] = set()
   seen_lut = False
   for u in nodes:
     if isinstance(u, lr.LUnary) and u.op in _SFPU_FAST_TABLE and u.op not in seen_fast:
       seen_fast.add(u.op)
-      err, hw_max, ekind, code, detail = _SFPU_FAST_TABLE[u.op]
+      err, hw_max, ekind, code, detail = (_SFPU_MACRO_TABLE if plan.macro else _SFPU_FAST_TABLE)[u.op]
       out.append(_make_op(
         op,
         "sfpu",
@@ -894,8 +901,7 @@ def _compute_kernel_report(p: KernelProgram, inter_outs: frozenset[int]) -> Kern
       rounded_bf16 = (
         prod_op is not None
         and isinstance(prod_op.arg, SfpuPlan)
-        and prod_op.arg.expr is not None
-        and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(prod_op.arg.expr))
+        and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(*prod_op.arg.exprs))
       )
       records.append(_analyze_pack(o, plan, rounded_bf16=rounded_bf16, intermediate=o.id in inter_packs, ranges=ranges))
   return KernelReport(p.name, tuple(records), tuple(unknowns))

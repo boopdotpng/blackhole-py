@@ -6,11 +6,11 @@ place    ties values that can share storage, assigns Dst rows and L1 bytes, then
 split    projects the ops onto the five processes and gives every handshake a channel.
 """
 from __future__ import annotations
-import itertools
+import functools, itertools
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from itertools import count
-from math import prod
+from math import ceil, prod
 from tinybh.arch import DST_F32_FACES
 from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import DType, dtypes
@@ -86,10 +86,12 @@ class ZeroAccPlan(InstPlan): pass
 
 @dataclass(frozen=True, repr=False)
 class SfpuPlan(InstPlan):
-  expr: lr.LaneExpr | None = None
+  exprs: tuple[lr.LaneExpr, ...] = ()  # what a compiled lane pass computes, one expression per value it stores
   origins: tuple[str, ...] = ()
   approx: tuple[str, ...] = ()
   repeat: tuple[int, int, int | None] | None = None
+  macro: bool = False  # a load macro computes the pass: a fast function's coarser form
+  members: tuple[int, ...] = ()  # the trace ops a compiled lane pass covers, in program order
   lane_row: bool = False
   scalar: Val | None = None
 
@@ -306,12 +308,12 @@ def _expr(kind, args) -> lr.LaneExpr:
   if isinstance(kind, lr.LaneExpr): return lr.map_lane(kind, lambda u, _: args[u.slot] if isinstance(u, lr.LParam) else u)
   return lr.LConst(0.0) if kind == "zero" else lr.LUnary(kind, args[0], dtypes.f32)
 
-def _to_symbolic_sfpu(words, sources, dst) -> tuple:
+def _to_symbolic_sfpu(words, sources, dsts) -> tuple:
   out = []
   for w in words:
     if isinstance(w, tt.SfpuMem):
       slot, delta = divmod(w.addr, 16)
-      out.append(TX(w, tt.SfpuMem.addr, Row(sources[slot] if w.op == tt.TensixOp.SFPLOAD else dst, delta)))
+      out.append(TX(w, tt.SfpuMem.addr, Row((sources if w.op == tt.TensixOp.SFPLOAD else dsts)[slot], delta)))
     else: out.append(w)
   return tuple(out)
 
@@ -340,30 +342,35 @@ def _simple_map(expr, sources, dst):
   body.extend((_mem(tt.SFPSTORE, 0, dst, 0), _mem(tt.SFPSTORE, len(regs), dst, 2)))
   return tuple(body), 4
 
-def _lane_group(group, inplace: bool):
+def _lane_group(group, outs, inplace: bool):
+  """Compile the lane ops of `group`, in program order, as one SFPU pass that stores the results of `outs`."""
   sources, env = [], {}
   for o in group:
     for x in o.src:
       if id(x) not in env:
         env[id(x)] = lr.LParam(len(sources), dtypes.i32) != 0 if x.dtype is dtypes.bool else lr.LParam(len(sources), x.dtype)
         sources.append(x)
-    expr = env[id(o.dst[0])] = _expr(o.arg.fn, [env[id(x)] for x in o.src])
+    env[id(o.dst[0])] = _expr(o.arg.fn, [env[id(x)] for x in o.src])
+  dsts = [o.dst[0] for o in outs]
+  exprs = [env[id(x)] for x in dsts]
+  if len(sources) >= 64 or len(dsts) >= 64: raise lr.SFPUError("an SFPU pass addresses at most 63 Dst values")
   name = " -> ".join(o.arg.fn if isinstance(o.arg.fn, str) else "custom" for o in group)
-  dst = o.dst[0]
-  lane_row = False
-  if simple := _simple_map(expr, sources, dst):
+  dst = dsts[0]
+  lane_row = is_macro = False
+  if len(dsts) == 1 and (simple := _simple_map(exprs[0], sources, dst)):
     body, stride = simple
     setup, approx, drain, lane = (), (), 0, None
   else:
-    approx = tuple(u.op for u in lr.iter_lane(expr) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
+    approx = tuple(u.op for u in lr.iter_lane(*exprs) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
     if inplace and len(group) == 1 and (macro := lr.sfpu_macro_for(name, dst.rows)):
       setup, raw_words, drain = lr.macro_words(macro)
-      stride, lane = 2 * macro.span, None
+      stride, lane, is_macro = 2 * macro.span, None, True
     else:
-      stored = lr.where(expr, 1, 0) if expr.dtype is dtypes.bool else expr
-      compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], [_load_format(x, dst) for x in sources], [0], _dst_format(dst))
+      stored = [lr.where(e, 1, 0) if e.dtype is dtypes.bool else e for e in exprs]
+      compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], [_load_format(x, dst) for x in sources],
+                                 [((i * 16,), _dst_format(x)) for i, x in enumerate(dsts)])
       lane_row = "lane_row" in compiled.lane_ops
-      pair = lr.interleave2(compiled) if len(sources) < 64 and compiled.lane is None else None
+      pair = lr.interleave2(compiled) if compiled.lane is None else None
       if compiled.lane is not None and compiled.lane_ops == {"lane_col"}:
         # Both column parities together repeat unchanged every four rows.
         pair = []
@@ -373,48 +380,219 @@ def _lane_group(group, inplace: bool):
       raw_words = tuple(tt.insert_sfp_nops(pair or compiled.body, cyclic=True))
       setup = tuple(tt.insert_sfp_nops(compiled.setup))
       stride, drain, lane = (4 if pair else 2), 0, None if pair else compiled.lane
-    body = _to_symbolic_sfpu(raw_words, sources, dst)
+    body = _to_symbolic_sfpu(raw_words, sources, dsts)
   sets = [cfg.MATH.fp32_dst_acc(1)]
   if any(x.faces != dst.faces for x in sources): sets.extend(cfg.addr_mod_sets(7, dst_incr=16))
   elif dst.rows == 16 and lane is None and len(body) * dst.faces * 16 // stride >= 48 and len(body) > 1:
     sets.extend(cfg.addr_mod_sets(7, dst_incr=stride))
   plan = SfpuPlan(
-    name, cfg=tuple(sets), setup=setup, body=body, uses_sfpu=True, expr=expr,
-    origins=tuple(x.origin for x in group), approx=approx, repeat=(stride, drain, lane), lane_row=lane_row,
+    name, cfg=tuple(sets), setup=setup, body=body, uses_sfpu=True, exprs=tuple(exprs),
+    origins=tuple(x.origin for x in group), approx=approx, repeat=(stride, drain, lane), macro=is_macro,
+    members=tuple(x.id for x in group), lane_row=lane_row,
   )
-  return replace(o, src=tuple(sources), arg=plan)
+  return replace(group[-1], src=tuple(sources), dst=tuple(dsts), arg=plan)
+
+# What one pass costs beyond its words, in cycles: its configuration writes and the REPLAY that issues it. Measured on the card,
+# where a loop of k passes over 4 or 16 faces takes 7 cycles a trip more for each pass past the second.
+PASS_OVERHEAD = 7
+
+def pass_cost(o) -> int:
+  """Tensix words a compiled lane pass issues. Its words already hold the SFPNOPs the pipeline needs, so this tracks its cycles."""
+  plan, x = o.arg, o.dst[0]
+  stride, drain, lane = plan.repeat
+  return len(plan.setup) + (len(plan.body) + (lane is not None)) * x.faces * ceil(max(x.rows, 4) / stride) + drain + PASS_OVERHEAD
+
+def _partition(lanes, users):
+  """Split one run of lane operations into SFPU passes: the compiled pass ops, in the order they run.
+
+  The run is a DAG: an operation reads Dst values the run was given and values other operations in it made. A pass is any
+  set of operations whose results agree in faces. It loads each Dst value it reads once, keeps what its own members make in
+  LRegs, and stores every result that is read outside it. So passes are found by search, not by adjacency: starting from one
+  pass per operation, the merge that saves the most words is taken until none saves any. A merge is priced by compiling it,
+  so the eight LRegs, constant placement, SFPNOPs and two-way interleaving all count, and a merge that does not fit the LRegs
+  is simply not taken.
+
+  A fast function alone in a pass, whose operand dies there, runs as a load macro. That is cheaper and coarser than the same
+  function compiled into LRegs, so the search trades precision for words here. The plan records it for the precision report.
+
+  Operations that carry a `group` are passes already decided, by `fuse` or by hand: the search leaves them as they are.
+  """
+  n, at = len(lanes), {o.id: i for i, o in enumerate(lanes)}
+  made = {id(o.dst[0]): i for i, o in enumerate(lanes)}
+  made_id = {o.dst[0].id: i for i, o in enumerate(lanes)}
+  feeds, apart, shares = [set() for _ in range(n)], set(), defaultdict(set)
+  for j, o in enumerate(lanes):
+    for x in o.src:
+      if (i := made.get(id(x))) is not None:
+        feeds[i].add(j)
+        if lanes[i].arg.pinned: apart.add((i, j))
+      elif (i := made_id.get(x.id)) is not None: apart.add((i, j))  # reads part of the value: it must be in Dst first
+      else: shares[x.id].add(j)
+  inside = [{made_id[x.id] for x in o.src if x.id in made_id} for o in lanes]
+
+  def stored(members) -> list[int]:
+    """The members whose result something outside the pass reads, so it has to reach Dst."""
+    def leaves(i: int) -> bool:
+      readers = users.get(lanes[i].dst[0].id, ())
+      return lanes[i].arg.pinned or not readers or any(at.get(u.id) not in members for u in readers)
+    return [i for i in members if leaves(i)]
+
+  def dies_here(i: int) -> bool:
+    """Whether operation `i` is the last reader of its one operand, so a load macro could overwrite it in place."""
+    o = lanes[i]
+    if len(o.src) != 1: return False
+    x = o.src[0]
+    return x.offset.op == "const" and not x.offset.arg and x.scope == o.scope and users[x.id][-1].id == o.id
+
+  @functools.cache
+  def build(members: tuple[int, ...], macro: bool = True):
+    group = [lanes[i] for i in members]
+    outs = [lanes[i] for i in stored(members)]
+    if len({(x.dst[0].faces, x.dst[0].rows) for x in outs}) != 1: return None
+    try: return _lane_group(group, outs, macro and len(members) == 1 and dies_here(members[0]))
+    except lr.SFPUError:
+      if len(group) == 1: raise
+      return None
+
+  cluster, owner, fixed = {}, list(range(n)), set()  # the pass each operation is in, keyed by its last member
+  given = defaultdict(list)
+  for i, o in enumerate(lanes): given[i if o.arg.group is None else ("group", o.arg.group)].append(i)
+  for key, members in given.items():
+    cluster[members[-1]] = tuple(members)
+    for i in members: owner[i] = members[-1]
+    if isinstance(key, tuple): fixed.add(members[-1])
+
+  def order(extra: tuple[int, ...] = ()) -> list[int] | None:
+    """Passes in an order that runs every producer first, or None when two passes would each need the other."""
+    own = owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
+    keys = sorted(set(own))
+    needs = {k: {own[i] for j in range(n) if own[j] == k for i in inside[j]} - {k} for k in keys}
+    out, done = [], set()
+    while len(out) < len(keys):
+      k = next((k for k in keys if k not in done and needs[k] <= done), None)
+      if k is None: return None
+      out.append(k)
+      done.add(k)
+    return out
+
+  def peak(extra: tuple[int, ...] = ()) -> int | None:
+    """Most Dst faces the run holds at once under a clustering, or None when its passes cannot be ordered.
+
+    A value the run reads is there from the start. A result is there from the pass that stores it. Either one leaves after
+    its last reader, if every reader is in this run. Storage reuse is ignored, so this is an upper bound that compares.
+    """
+    if (seq := order(extra)) is None: return None
+    own = owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
+    when = {k: t for t, k in enumerate(seq)}
+    born, dies, faces = {}, {}, {}
+    for j, o in enumerate(lanes):
+      for x in o.src:
+        if (i := made_id.get(x.id)) is not None and own[i] == own[j] and made.get(id(x)) == i: continue  # stays in LRegs
+        faces[x.id] = max(faces.get(x.id, 0), x.faces if i is None else lanes[i].dst[0].faces)
+        born.setdefault(x.id, -1 if i is None else when[own[i]])
+        dies[x.id] = max(dies.get(x.id, -1), when[own[j]])
+    for i, o in enumerate(lanes):
+      x = o.dst[0]
+      readers = users.get(x.id, ())
+      if o.arg.pinned or not readers or any(u.id not in at for u in readers):
+        faces[x.id], dies[x.id] = x.faces, len(seq)
+        born.setdefault(x.id, when[own[i]])
+    for v, x in ((x.id, x) for o in lanes for x in o.src if x.id not in made_id):
+      if any(u.id not in at for u in users.get(v, ())): dies[v] = len(seq)
+    return max((sum(f for v, f in faces.items() if born[v] <= t <= dies[v]) for t in range(len(seq))), default=0)
+
+  def resident(members) -> int:
+    """Dst faces one pass needs at once: every value it loads and stores, less the results that take over an operand's rows."""
+    read = {x.id: x for i in members for x in lanes[i].src if made.get(id(x)) not in members}
+    outs = [lanes[i].dst[0] for i in stored(members)]
+    dying = sum(x.faces == outs[0].faces and all(at.get(u.id) in members for u in users.get(x.id, ())) for x in read.values()) if outs else 0
+    return sum(x.faces for x in read.values()) + sum(x.faces for x in outs[min(dying, len(outs)):])
+
+  def merged(a: int, b: int) -> tuple[int, ...] | None:
+    members = tuple(sorted((*cluster[a], *cluster[b])))
+    if len({lanes[i].dst[0].faces for i in members}) != 1 or any((i, j) in apart for i in members for j in members): return None
+    # No spill can make room inside a pass, so a merge may not need more of Dst at once than Dst holds. And it may raise
+    # what the whole run keeps there only while that stays within half of Dst.
+    if resident(members) > max(DST_F32_FACES, resident(cluster[a]), resident(cluster[b])): return None
+    if (after := peak(members)) is None or after > max(DST_F32_FACES // 2, held): return None
+    return members
+
+  for k in sorted(fixed):
+    members = cluster[k]
+    if (len({lanes[i].dst[0].faces for i in members}) != 1 or any((i, j) in apart for i in members for j in members)
+        or build(members) is None):
+      raise lr.SFPUError(f"{lanes[k].origin}: pass {lanes[k].arg.group} is not one SFPU pass: its operations differ in faces, "
+                         "read part of each other's results, or need more than the LRegs hold")
+  if order() is None: raise lr.SFPUError(f"{lanes[-1].origin}: the passes assigned here each need a result of another")
+  while True:
+    held = peak()
+    pairs = {tuple(sorted((owner[i], owner[j]))) for i in range(n) for j in feeds[i] if owner[i] != owner[j]}
+    pairs |= {tuple(sorted((owner[i], owner[j]))) for js in shares.values() for i in js for j in js if owner[i] < owner[j]}
+    best = None
+    for a, b in sorted(pairs):
+      if a in fixed or b in fixed: continue
+      if (members := merged(a, b)) is None or (o := build(members)) is None: continue
+      gain = pass_cost(build(cluster[a])) + pass_cost(build(cluster[b])) - pass_cost(o)
+      if gain > 0 and (best is None or gain > best[0]): best = gain, a, b, members
+    if best is None: break
+    _, a, b, members = best
+    del cluster[a], cluster[b]
+    cluster[members[-1]] = members
+    for i in members: owner[i] = members[-1]
+  passes = [build(cluster[k]) for k in order()]
+  for at_, o in enumerate(passes):
+    # A load macro works in place, so its operand has to die there. A later pass that still reads it rules the macro out.
+    if o.arg.macro and any(x.id == o.src[0].id for later in passes[at_ + 1:] for x in later.src):
+      passes[at_] = build(cluster[at[o.id]], False)
+  return passes
+
+def _runs(ops) -> list[list[int]]:
+  """Positions of the lane operations of each run. A run ends at anything else that touches Dst, and at a region boundary."""
+  run, runs = 0, defaultdict(list)
+  for at, o in enumerate(ops):
+    if isinstance(o.arg, Lanes): runs[run].append(at)
+    elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
+  return list(runs.values())
+
+def fuse(p):
+  """Decide the SFPU passes of a trace and write the decision into it.
+
+  Every lane operation gets the `group` of its pass, and the lane operations of a run are reordered so that each pass is
+  contiguous and passes stand in the order they run. The result is still a trace: it prints as UIR, where `pass=` shows the
+  assignment and can be edited, and selection then compiles exactly these passes.
+  """
+  ops, users = list(p.ops), ProgramIndex(p.ops).users
+  taken = {o.arg.group for o in ops if isinstance(o.arg, Lanes) and o.arg.group is not None}
+  fresh = (g for g in count() if g not in taken)
+  for where in _runs(ops):
+    lanes = [ops[at] for at in where]
+    try: passes = _partition(lanes, users)
+    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
+    by_id, group = {o.id: o for o in lanes}, {}
+    for o in passes:
+      given = by_id[o.arg.members[0]].arg.group
+      group.update(dict.fromkeys(o.arg.members, next(fresh) if given is None else given))
+    order = [by_id[i] for o in passes for i in o.arg.members]
+    for at, i, o in zip(where, sorted(by_id), order): ops[at] = replace(o, id=i, arg=replace(o.arg, group=group[o.id]))
+  return replace(p, ops=tuple(ops))
 
 def _fuse(ops, users):
-  """Fuse each run of lane operations into SFPU passes.
+  """Turn each run of lane operations into SFPU passes.
 
-  A run ends at anything else that touches Dst, so fusing never moves a pass across an unpack, a reduction or a pack.
-  Inside a run, a value that only one pass reads becomes part of that pass. A value read anywhere else, or one that
-  `.eval()` pinned, is stored to Dst by a pass of its own.
+  A run ends at anything else that touches Dst, so no pass moves across an unpack, a reduction or a pack. `_partition`
+  chooses the passes of a run. They take the places of the operations that ended them, in dependency order.
   """
-  run, run_of = 0, {}
-  for o in ops:
-    if isinstance(o.arg, Lanes): run_of[o.id] = run
-    elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
-  lanes = {o.id: o for o in ops if o.id in run_of}
-  root: dict[int, int] = {}
-  for o in reversed(lanes.values()):
-    x = o.dst[0]
-    readers = {root[u.id] if run_of.get(u.id) == run_of[o.id] else None for u in users.get(x.id, ())}
-    r = readers.pop() if len(readers) == 1 else None
-    root[o.id] = r if r is not None and not o.arg.pinned and x.faces == lanes[r].dst[0].faces else o.id
-  passes = defaultdict(list)
-  for o in lanes.values(): passes[root[o.id]].append(o)
-  for o in ops:
-    if o.id not in lanes: yield o
-    elif (group := passes.get(o.id)) is not None:
-      x = o.src[0] if len(o.src) == 1 else None
-      inplace = (len(group) == 1 and x is not None and x.offset.op == "const" and not x.offset.arg and x.scope == o.scope
-                 and users[x.id][-1].id == o.id)
-      try: yield _lane_group(group, inplace)
-      except lr.SFPUError as e:
-        if len(group) == 1: raise
-        raise lr.SFPUError(f"{o.origin}: {e}. {len(group)} lane operations fuse into this SFPU pass: "
-                           "call .eval() on a subexpression to give it a pass of its own") from e
+  placed = {}
+  for where in _runs(ops):
+    lanes = [ops[at] for at in where]
+    try: passes = _partition(lanes, users)
+    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
+    last = sorted(at for at in where if any(ops[at].id == o.arg.members[-1] for o in passes))
+    for at in where: placed[at] = None
+    for at, o in zip(last, passes): placed[at] = replace(o, id=ops[at].id)
+  for at, o in enumerate(ops):
+    if at not in placed: yield o
+    elif placed[at] is not None: yield placed[at]
 
 # TRISC2: the packer
 
@@ -583,6 +761,15 @@ def _can_rotate_dst(k: int, owner: int | None, scope: tuple[int, ...], busy: lis
     and not uses[-1].dst[0].row_major and all(isinstance(u.arg, MatrixPlan) and u.arg.kind == "mma" for u in compute)
   )
 
+def _reads_first(plan, x, out) -> bool:
+  """Whether a pass has loaded every row of `x` by the time it stores that row of `out`, so `out` may take the rows of `x`."""
+  stored = set()
+  for it in plan.body:
+    if not isinstance(it, TX) or not isinstance(it.operand, Row): continue
+    if it.operand.ref is out: stored.add(it.operand.off)
+    elif it.operand.ref is x and it.operand.off in stored: return False
+  return True
+
 def _coalesce(p):
   """Decide which values share storage. A result takes over an operand that dies at its op; an operand that lives on is copied first.
 
@@ -643,11 +830,14 @@ def _coalesce(p):
         x = o.src[0]
         if dies(x, o) and x.depth == 1 and x.pitch == 1: groups[o.dst[0].id] = group(x)
       case "SFPU" if o.arg.kind != "stack" and not o.arg.kind.endswith("_all"):
-        out = o.dst[0]
-        for x in o.src:
-          if dies(x, o) and all(v.faces == out.faces for v in o.src if v.id == x.id):
-            groups[out.id] = group(x)
-            break
+        taken = set()
+        for out in o.dst:
+          for x in o.src:
+            if (x.id not in taken and dies(x, o) and all(v.faces == out.faces for v in o.src if v.id == x.id)
+                and (len(o.dst) == 1 or _reads_first(o.arg, x, out))):
+              groups[out.id] = group(x)
+              taken.add(x.id)
+              break
     ops.append(o)
   return ops, groups
 

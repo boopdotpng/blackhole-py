@@ -231,12 +231,14 @@ class Matrix:
 class Lanes:
   """An SFPU op that computes each lane from the same lane of its operands: a named function or a lane expression.
 
-  Consecutive ones fuse into one pass. `pinned` keeps this one out of the pass that reads it.
+  The lane ops of a run compile into SFPU passes. Those that share a `group` are one pass. With no group the pass search
+  decides, and `pinned` then keeps this one out of the pass that reads it.
   """
   fn: str | LaneExpr
   pinned: bool = False
+  group: int | None = None
 
-  def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}"
+  def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}{'' if self.group is None else f' pass={self.group}'}"
 
 @dataclass(frozen=True, eq=False)
 class Scalar:

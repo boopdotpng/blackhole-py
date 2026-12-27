@@ -567,7 +567,7 @@ class Emitter(Stream):
       self.notes[loop.id] = [f"one MOP runs all {n.arg} trips"]
       return True
     if (loop.scope or not ops or len(ops) != len(loop.dst) or n.op != "const" or not 1 < n.arg <= tt.MOP_MAX
-        or any(o.kind != "SFPU" or len(o.src) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0]) for o, x in zip(ops, loop.dst))):
+        or any(o.kind != "SFPU" or len(o.src) != 1 or len(o.dst) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0]) for o, x in zip(ops, loop.dst))):
       return False
     op = ops[0]
     if (spec := self._repeat_spec(op, n.arg)) is None: return False
@@ -595,12 +595,12 @@ class Emitter(Stream):
       kind = "widen" if isinstance(o.arg, WidenPlan) else ("mma" if isinstance(o.arg, MatrixPlan) and o.arg.kind == "mma" else "sfpu")
       return ReplaySpec(kind, tuple(self._bind_body(o.arg)), self.math_loops[o.id], o.arg.fidelity if isinstance(o.arg, MatrixPlan) else 1)
     if not isinstance(o.arg, SfpuPlan) or o.arg.repeat is None: return None
-    (x,) = o.dst
+    x = o.dst[0]
     stride, drain, lane = o.arg.repeat
     if lane is not None or any(v.faces != x.faces for v in o.src): return None
     if x.rows < 16 and (passes == 1 or drain): return None
     words = len(o.arg.body) * x.faces * 16 // stride
-    if self.p.placement[x.id].depth == 2 and words <= 384: return None
+    if any(self.p.placement[v.id].depth == 2 for v in o.dst) and words <= 384: return None
     threshold = 128 if any((~k if k < 0 else k) in self.branches for k in o.scope) else 48
     if passes == 1 and (words < threshold or len(o.arg.body) == 1): return None
     step = stride if x.rows == 16 else 16
@@ -768,7 +768,7 @@ class Emitter(Stream):
 
   def _lanes(self, o):
     """A compiled lane expression: one REPLAY when it is long enough to pay, else its words once per group of rows."""
-    plan, (x,) = o.arg, o.dst
+    plan, x = o.arg, o.dst[0]
     stride, drain, lane = plan.repeat
     if drain and self.row(o.src[0]) != self.row(x): raise ValueError("macro requires an in-place destination")
     if (spec := self._repeat_spec(o)) is not None: self.replay.repeat(self, spec)

@@ -170,11 +170,15 @@ Integer and bit work uses the same values with `x.cast(bh.i32)`, `x.bitcast(bh.i
 
 `bh.splat(rem)` copies an RV32 integer into a 1×16 i32 Dst value. Use `bh.splat(rem, shape=x.shape)` to fill a larger value. For a runtime column limit, write `bh.where(bh.lane_col() < bh.splat(rem, shape=x.shape), x, 0.)`.
 
-**SFPU passes.** One pass loads its operands from Dst into LRegs, computes, and stores one result. Consecutive lane operations fuse into one pass, so `bh.where(x > 0., x * 0.5, -x)` loads `x` once and stores once. The rule is about order, and you can read it off the source:
+**SFPU passes.** One pass loads its operands from Dst into LRegs, computes, and stores its results. The compiler chooses the passes. You write the math, and what is left to you is where the Dst values come from:
 
-- Any other verb that touches Dst ends the pass: an unpack, a reduction, a broadcast, an `mvmul`, a pack. Unpack the operands first when the whole expression should be one pass.
-- A value that is read again later is stored by a pass of its own.
-- `v.eval()` ends a pass by hand.
-- A pass has eight LRegs and one `lut6` table. When an expression needs more, the compiler stops at that line and asks for an `.eval()`. It never splits a pass for you.
+- Any other verb that touches Dst ends a run of lane operations: an unpack, a reduction, a broadcast, an `mvmul`, a pack. Passes are chosen inside a run, so unpack the operands first when the whole expression should be able to become one pass.
+- Inside a run the compiler searches for the cheapest split into passes. It starts from one pass per operation and takes the merge that saves the most Tensix words until none saves any. Each candidate is compiled, so the eight LRegs, the one `lut6` table, constant placement, SFPNOPs and two-way interleaving are all priced.
+- A pass may store several results. A value that is read twice is computed once in LRegs and is stored only if something outside the pass reads it.
+- An expression that needs more than eight LRegs is split where that costs least. There is no error to fix by hand.
+- `fast=True` lets the compiler pick the cheapest approximation. Alone in a pass, with an operand nothing reads again, a fast function runs as an SFPLOADMACRO. That form is coarser than the same function compiled into LRegs: about 3% for `exp` and `exp2`, and 9 bits for `recip`. [The precision report](6-formalization.md) names the form each one got.
+- `v.eval()` is a hint that keeps `v` out of the pass that reads it.
+
+The choice is written into the trace. Every lane operation carries the number of its pass, and UIR prints it as `pass=3`. Editing those numbers in UIR overrides the search: operations in one run that share a number become one pass.
 
 FP32 can unpack directly to Dst. Going through SrcA or SrcB truncates to TF32 precision, including `x.unpack_dst(T=True)`. Transposition operates within full faces.
