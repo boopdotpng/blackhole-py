@@ -353,10 +353,9 @@ class TestAuthored(unittest.TestCase):
     # y is read twice. One pass computes it once in LRegs and stores both results; no pass stores y itself.
     def shared(g, src):
       y = src.read() * 2.0 + 1.0
-      square, shifted = y * y, y + 3.0
       a, b = g.dram(src), g.dram(src)
-      a[...] = square
-      b[...] = shifted
+      a[...] = y * y
+      b[...] = y + 3.0
       return a, b
     kernel = bh.build_kernel(shared, bh.Buffer((16, 16), bh.f32), cores=1)
     text = self.roundtrip(kernel)
@@ -370,6 +369,35 @@ class TestAuthored(unittest.TestCase):
     self.assertGreater(sum(map(pass_cost, passes)), pass_cost(one))
     with self.assertRaisesRegex(SFPUError, "each need a result of another"):
       bh.parse_uir(text.replace(" pass=0", " pass=5", 2).replace(" pass=5", " pass=0", 1)).lower(to="select")
+
+  def test_dead_math(self):
+    # Math is pure: what no effect reaches emits nothing, and identical expressions are one node.
+    def dead(g, src):
+      x = src.read()
+      _unused = (x * 3.0).exp() + x.sum(over=bh.cols).bcast(col=0)
+      out = g.dram(src)
+      out[...] = (x + 1.0) * (x + 1.0)
+      return out
+    kernel = bh.build_kernel(dead, bh.Buffer((16, 16), bh.f32), cores=1)
+    self.roundtrip(kernel)
+    # One add, shared by both factors, and one multiply. No exp, reduction or broadcast.
+    self.assertEqual([o.kind for o in kernel.trace.ops], ["COPY", "UNPACK", "SFPU", "SFPU", "PACK", "COPY"])
+    self.assertEqual(bh.check(kernel, lambda x: (x + 1) * (x + 1)).verdict, bh.EQUAL)
+
+  def test_l1_versions(self):
+    # Math reads an L1 value when it runs. A pack into that buffer runs the pending reads of it first, and math written after
+    # the pack is a different node even where the expression is the same.
+    def versions(g, x):
+      buf = g.l1(x)
+      buf[...] = x * 2.0
+      before = buf * 3.0
+      buf[...] = x + 1.0
+      out = g.dram(x)
+      out[...] = before + buf * 3.0
+      return out
+    kernel = bh.build_kernel(versions, bh.l1((16, 16)), cores=1)
+    self.roundtrip(kernel)
+    self.assertEqual(bh.check(kernel, lambda x: x * 6 + (x + 1) * 3).verdict, bh.EQUAL)
 
   def test_random_dags(self):
     # Any lane DAG compiles: the pass search splits what the LRegs cannot hold and the frontend spills what Dst cannot.
@@ -399,6 +427,8 @@ class TestAuthored(unittest.TestCase):
       self.roundtrip(kernel)
       notes = [s for s in kernel.trace.lowering_notes if "auto-spilled" in s]
       self.assertEqual(bool(notes), n > 8)
+      with redirect_stdout(io.StringIO()) as report: kernel.explain()
+      for note in notes: self.assertIn(note, report.getvalue())
       spills = [o.dst[0] for o in kernel.trace.ops if o.kind == "PACK"][:-1]
       self.assertEqual(len(notes), len(spills))
       for x in spills:
@@ -453,10 +483,8 @@ class TestAuthored(unittest.TestCase):
         args = [bh.Buffer((bs, 4, h, hdt, 16, 16), bh.bf16) for h in (hq, hkv, hkv)]
         kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
         self.oracle(kernel, llama.make_attn_fwd(hq).lower(*args, to="trace"))
-        with redirect_stdout(io.StringIO()) as report: kernel.explain()
-        spills = [note for note in kernel.trace.lowering_notes if "auto-spilled" in note]
-        self.assertEqual(bool(spills), hdt == 4)
-        for note in spills: self.assertIn(note, report.getvalue())
+        # Each effect emits only the math it needs, so the scores and running sums fit Dst without spilling even at hdt=4.
+        self.assertFalse([note for note in kernel.trace.lowering_notes if "auto-spilled" in note])
         if bs == 1 and hq <= 8:
           self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True, probe=True).verdict, bh.PROBED_OK)
 
@@ -556,10 +584,11 @@ class TestAuthored(unittest.TestCase):
       swapped = peer.exchange()
       s, w, u = shared.unpack_dst(), swapped.unpack_dst(), up.unpack_dst()
       v = (s + w).eval() * u
-      a = v.pack(bh.bf16, round=False, relu=True)
-      b = v.exp(fast=True).stoch_round(bh.bf16).pack(layout=bh.ROW_MAJOR)
+      # The graph frontend computes all three packed values in one run of lane operations, then packs.
+      rounded = v.exp(fast=True).stoch_round(bh.bf16)
       bits = (v.bitcast(bh.i32) & 0x7fffffff).bitcast(bh.f32) + v.cast(bh.i32).cast(bh.f32)
-      return a, b, bits.pack(depth=2), everyone, rest
+      a = v.pack(bh.bf16, round=False, relu=True)
+      return a, rounded.pack(layout=bh.ROW_MAJOR), bits.pack(depth=2), everyone, rest
     self.twin(bh.build_kernel(_moves, bh.Buffer((2, 16, 16), bh.bf16), bh.l1((16, 16)), cores=4), hand)
 
   def test_gdn(self):

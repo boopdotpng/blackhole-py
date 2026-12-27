@@ -1,8 +1,10 @@
 """Author movement in program order and math as expressions over local tiles.
 
-A block orders effects and provides a topological order for its pure expressions.
-Expressions with free axes stay in the DAG until a reduction binds them. Only
-_Lower creates register tokens, assigns trace ids and opens trace regions.
+A block orders effects: reads, writes, packs, collectives, regions and carry.next.
+Math is a hash-consed DAG of pure nodes that belongs to the block it was written
+in. Lowering emits, at each effect, the nodes it needs, so math nothing reaches is
+never emitted. Expressions with free axes stay in the DAG until a reduction binds
+them. Only _Lower creates register tokens, assigns trace ids and opens regions.
 """
 from __future__ import annotations
 
@@ -10,11 +12,11 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
-from itertools import islice
+from itertools import count
 from math import prod
 
 from tinybh.arch import DST_F32_FACES
-from tinybh.dtype import AddrSpace, dtypes
+from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime import CommandGraph, get_card
 from tinybh.runtime.abi import L1_END
@@ -24,7 +26,7 @@ from tinybh.runtime.graph import Param, _capture
 from tinybh.runtime.grid import Grid
 from . import TT_KERNEL_CACHE, cached_emit, dsl, lower, sfpu
 from .emit import launch_config
-from .ir import (PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, node, opener_of,
+from .ir import (PACK, UNPACK, Gather, KernelProgram, Lanes, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Val, load_refs, node, opener_of,
                  param, val)
 
 
@@ -46,6 +48,7 @@ class Expr:
   dst: Value | None
   opts: dict
   origin: str
+  seq: int = 0  # program order, across effects and pure nodes
 
 
 @dataclass(eq=False)
@@ -56,6 +59,7 @@ class Loop:
   initial: tuple[MathOps, ...]
   arguments: tuple[Math, ...]
   origin: str
+  scope: int
   backedge: tuple[MathOps, ...] = ()
   results: tuple[Math, ...] = ()
 
@@ -64,6 +68,7 @@ class Loop:
 class Branch:
   pred: Val
   taken: list[Expr | Loop | Branch]
+  scopes: list[int]
   other: list[Expr | Loop | Branch] | None = None
 
 
@@ -75,7 +80,8 @@ class AuthoredProgram:
   inputs: tuple[Memory, ...]
   outputs: tuple[Memory, ...]
   body: tuple[Expr | Loop | Branch, ...]
-  lazy: dict[int, Expr]
+  nodes: dict[int, Expr]  # pure math by result id, each with the scope of the block that wrote it
+  scopes: dict[int, int]
   params: tuple[tuple[str, int, int], ...] = ()
 
 
@@ -225,8 +231,8 @@ def _dtype(x):
 
 
 class Carry:
-  def __init__(self, values):
-    self._values, self._next = values, None
+  def __init__(self, values, g):
+    self._values, self._next, self._g = values, None, g
 
   def __getattr__(self, name):
     try: return self._values[name]
@@ -240,6 +246,8 @@ class Carry:
       raise ValueError("carry.next must set each carried value exactly once")
     _explicit("carry.next", updates)
     self._next = tuple(updates[k] for k in self._values)
+    # An effect: the math of the next values is emitted here, in program order.
+    self._g._emit("next", self._next)
 
 
 @dataclass(frozen=True)
@@ -273,8 +281,9 @@ class GraphBuilder:
     self.name, self.workers = name, cores
     self.grid, self.cores = launch_config(grid, cores)
     self.context = dsl.Trace(self.grid, self.cores)  # topology and index bounds only
-    self.inputs, self.body, self.lazy, self.params, self._bounds = [], [], {}, [], dict(bounds or {})
-    self._depth = 0
+    self.inputs, self.body, self.params, self._bounds = [], [], [], dict(bounds or {})
+    self.nodes, self.scopes, self._cons, self._version = {}, {}, {}, Counter()
+    self._depth, self._scope, self._fresh, self._seq = 0, 0, 1, count()
     self._iterations, self._written, self._allocated = [], set(), {}
 
   @cached_property
@@ -334,10 +343,10 @@ class GraphBuilder:
     for x in (*src, dst, opts.get("to")):
       if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
     if op == "l1": self._allocated[dst.id] = len(self._iterations)
-    if op == "pack": self._written.add(dst.id)
-    expr = Expr(op, src, dst, opts, dsl._origin())
-    if dst is not None and dst.axes: self.lazy[dst.id] = expr
-    else: self.body.append(expr)
+    if op == "pack":
+      self._written.add(dst.id)
+      if opts["to"] is not None: self._version[dst.id] += 1
+    self.body.append(Expr(op, src, dst, opts, dsl._origin(), next(self._seq)))
     return dst
 
   def _move(self, op, x, **kw):
@@ -346,8 +355,26 @@ class GraphBuilder:
     shape = (kw["count"], *x.shape) if op == "gather" else x.shape
     return self._emit(op, (x,), self._new(L1, shape, x.dtype), **kw)
 
-  def _math(self, op, src, shape, dtype=dtypes.f32, **opts):
-    return self._emit(op, src, self._new(Math, shape, dtype, _axes((src, opts))), **opts)
+  def _math(self, op, src, shape, dtype=dtypes.f32, axes=None, **opts):
+    """A pure node. Identical math written in the same block, over the same L1 contents, is one node."""
+    for x in src:
+      if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
+    key = self._scope, op, self._key(src), self._key(opts), self._key(shape), dtype
+    if (x := self._cons.get(key)) is None:
+      x = self._cons[key] = self._new(Math, shape, dtype, _axes((src, opts)) if axes is None else axes)
+      self.nodes[x.id], self.scopes[x.id] = Expr(op, src, x, opts, dsl._origin(), next(self._seq)), self._scope
+    return x
+
+  def _key(self, x):
+    if isinstance(x, Value):
+      r = x.ref
+      # An L1 value is read when its node runs. A pack into it starts a new version, so earlier reads stay distinct.
+      return type(x), r.id, id(r.offset), r.tiles, r.rows, r.block, r.pitch, r.row_pitch, x.transpose, self._version[r.id]
+    if isinstance(x, (tuple, list)): return type(x), tuple(map(self._key, x))
+    if isinstance(x, dict): return tuple((k, self._key(v)) for k, v in x.items())
+    if isinstance(x, float): return float, x.hex()
+    if x is None or isinstance(x, (int, str, DType)): return type(x), x
+    return type(x), id(x)  # kept alive by the node that holds it
 
   def _lane(self, name, *args, **kw):
     xs = [x for x in args if isinstance(x, MathOps)]
@@ -366,8 +393,7 @@ class GraphBuilder:
   def _reduce(self, op, x, over):
     if isinstance(over, Axis):
       if over.arg not in x.axes: raise ValueError("reduction axis does not occur in the expression")
-      dst = self._new(Math, x.shape, _dtype(x), x.axes - {over.arg})
-      return self._emit("fold", (x,), dst, axis=over, kind=op)
+      return self._math("fold", (x,), x.shape, _dtype(x), axes=x.axes - {over.arg}, axis=over, kind=op)
     shape = x.shape
     if over is None: shape = (1, 16)
     elif over == dsl.rows and x.rows != 1:
@@ -416,16 +442,20 @@ class GraphBuilder:
     if n.vmin <= 0: raise ValueError("lazy reductions require a positive length")
     return Axis("axis", (), object(), 0, n.vmax - 1, dtypes.i32, length=n)
 
+  def _open(self):
+    self._fresh += 1
+    return self._fresh - 1
+
   @contextmanager
-  def _block(self, body, pred=None):
-    outer, self.body = self.body, body
+  def _block(self, body, scope, pred=None):
+    outer, self.body, (outer_scope, self._scope) = self.body, body, (self._scope, scope)
     self._depth += 1
     if pred is not None: self.context.bounds_stack.append(dsl._constraints(pred))
     try: yield
     finally:
       if pred is not None: self.context.bounds_stack.pop()
       self._depth -= 1
-      self.body = outer
+      self.body, self._scope = outer, outer_scope
 
   def loop(self, n, *, carry=None):
     _explicit("loop", n, carry)
@@ -433,11 +463,11 @@ class GraphBuilder:
     initial = tuple((carry or {}).values())
     if any(not isinstance(x, MathOps) or x.g is not self for x in initial): raise ValueError("carry expects this graph's local or math values")
     args = tuple(self._new(Math, x.shape, _dtype(x)) for x in initial)
-    loop = Loop(_Index("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin())
+    loop = Loop(_Index("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, dsl._origin(), self._open())
     self.body.append(loop)
-    state = Carry(dict(zip(carry or {}, args)))
+    state = Carry(dict(zip(carry or {}, args)), self)
     self._iterations.append((loop.index, loop.index))
-    with self._block(loop.body):
+    with self._block(loop.body, loop.scope):
       try: yield loop.index if carry is None else (loop.index, state)
       finally: self._iterations.pop()
     if carry is not None:
@@ -480,22 +510,24 @@ class GraphBuilder:
   @contextmanager
   def when(self, pred):
     _explicit("when", pred)
-    branch = Branch(val(pred), [])
+    branch = Branch(val(pred), [], [self._open()])
     self.body.append(branch)
-    with self._block(branch.taken, branch.pred): yield
+    with self._block(branch.taken, branch.scopes[0], branch.pred): yield
 
   @contextmanager
   def otherwise(self):
     if not self.body or not isinstance(b := self.body[-1], Branch) or b.other is not None:
       raise ValueError("otherwise must follow when")
     b.other = []
-    with self._block(b.other, ~b.pred): yield
+    b.scopes.append(self._open())
+    with self._block(b.other, b.scopes[1], ~b.pred): yield
 
   def build(self, *outputs):
     if any(not isinstance(x, Memory) or x.g is not self for x in outputs): raise ValueError("return this graph's L1 or DRAM outputs")
     if self._depth: raise ValueError("unclosed region")
     if not outputs: outputs = tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram")
-    ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.lazy), tuple(self.params))
+    ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.nodes), dict(self.scopes),
+                         tuple(self.params))
     return BuiltKernel(ap, self.workers)
 
 
@@ -541,18 +573,197 @@ class _Lower:
     self.ap, self.t = ap, dsl.Trace(ap.grid, ap.cores)
     self.values, self.indices, self.loads, self.held, self.l1_loads = {}, {}, {}, {}, {}
     self.notes = []
-    self.readers = Counter()
-    def count(body):
+    self.nodes, self.scopes = ap.nodes, ap.scopes
+    # Liveness: a node no effect reaches is never emitted, and does not count as a user.
+    self.users, live, stack = {}, set(), [r for e in ap.body for r in self.roots(e)]
+    while stack:
+      n = stack.pop()
+      if n in live: continue
+      live.add(n)
+      stack.extend(self.deps(n))
+    for n in live:
+      for d in self.deps(n): self.users.setdefault(d, set()).add(n)
+    def effects(body):
       for e in body:
-        if isinstance(e, Branch):
-          count(e.taken)
-          count(e.other or ())
-          continue
-        if isinstance(e, Loop): count(e.body)
-        src = (*e.initial, *e.backedge) if isinstance(e, Loop) else e.src
-        self.readers.update(x.id for x in src if isinstance(x, Math))
-    count(ap.body)
-    count(ap.lazy.values())
+        if isinstance(e, Branch): yield from effects((*e.taken, *(e.other or ())))
+        elif isinstance(e, Loop):
+          yield from effects(e.body)
+          yield e
+        else: yield e
+    for e in effects(ap.body):
+      for r in self.roots(e, nested=False): self.users.setdefault(r, set()).add(None)
+
+  # **** the pure DAG ****
+
+  def deps(self, n):
+    return [x.id for x in self.nodes[n].src if isinstance(x, Math) and x.id in self.nodes]
+
+  def roots(self, e, nested=True):
+    """The pure nodes an effect reads. A region reads what its initial values and its body read."""
+    if isinstance(e, Branch): return [r for x in (*e.taken, *(e.other or ())) for r in self.roots(x)] if nested else []
+    if isinstance(e, Loop):
+      return [x.id for x in e.initial if x.id in self.nodes] + ([r for x in e.body for r in self.roots(x)] if nested else [])
+    xs = (*e.src, *(v for v in e.opts.values() if isinstance(v, Value)))
+    return [x.id for x in xs if isinstance(x, Math) and x.id in self.nodes]
+
+  def writes(self, e):
+    """The L1 buffers an effect packs into, each with the program position of its first write there. Math written before
+    that position reads the old contents, so it must run first."""
+    if isinstance(e, (Loop, Branch)):
+      out = {}
+      for x in (e.body if isinstance(e, Loop) else (*e.taken, *(e.other or ()))):
+        for b, at in self.writes(x).items(): out[b] = min(at, out.get(b, at))
+      return out
+    return {e.opts["to"].id: e.seq} if e.op == "pack" and e.opts["to"] is not None else {}
+
+  def reads(self, n):
+    e = self.nodes[n]
+    out = {x.id for x in e.src if isinstance(x, L1)}
+    if e.op == "fold": out.update(b for m in self.owned(n) for b in self.reads(m))
+    return out
+
+  def owned(self, n):
+    """The nodes a reduction over a lazy axis emits inside its own loop, up to nested reductions."""
+    seen, stack = set(), [x.id for x in self.nodes[n].src if isinstance(x, Math) and x.id in self.nodes]
+    while stack:
+      m = stack.pop()
+      if m in seen or not self.nodes[m].dst.axes: continue
+      seen.add(m)
+      if self.nodes[m].op != "fold": stack.extend(self.deps(m))
+    return seen
+
+  def inputs(self, n):
+    """What a node needs emitted before it. A reduction over a lazy axis emits the nodes it owns itself."""
+    if self.nodes[n].op != "fold": return self.deps(n)
+    owned = self.owned(n)
+    return {d for m in (n, *owned) for d in (self.inputs(m) if m != n else self.deps(m)) if d not in owned}
+
+  def pending(self, roots, scope):
+    """Unemitted nodes of this block that the roots need. Nodes of inner blocks are emitted there, nodes with axes by their reduction."""
+    out, seen, stack = set(), set(), list(roots)
+    while stack:
+      n = stack.pop()
+      if n in seen or n in self.values: continue
+      seen.add(n)
+      if self.scopes[n] == scope and not self.nodes[n].dst.axes: out.add(n)
+      stack.extend(self.deps(n))
+    return out
+
+  def available(self, n, writes):
+    """Whether a node can run now: every value it reads exists, and no pack it was written after is still to come."""
+    if any(b in writes and writes[b] < self.nodes[n].seq for b in self.reads(n)): return False
+    def defined(x):
+      if isinstance(x, Val): return all(defined(r) for r in load_refs(x))
+      if isinstance(x, (tuple, list)): return all(map(defined, x))
+      return not isinstance(x, Value) or x.id in self.values or x.id in self.nodes
+    return defined(self.nodes[n].src)
+
+  def operands(self, ns):
+    """The Dst faces the lane nodes of a set read from outside it: L1 loads and values made before."""
+    out = {}
+    for n in ns:
+      if self.nodes[n].op != "lane": continue
+      for x in self.nodes[n].src:
+        if isinstance(x, L1): out[_Lower.key(x, x.transpose)] = x.faces
+        elif isinstance(x, Value) and not (x.id in ns and self.nodes[x.id].op == "lane"):
+          out[x.id] = (self.nodes[x.id].dst if x.id in self.nodes else x).faces
+    return out
+
+  def companions(self, group, rest, scope):
+    """Pending lane nodes a later effect needs that extend a lane value of this group: one pass can compute both. They may
+    not need more Dst operands than eight faces hold, or the values they keep resident would be spilled instead."""
+    writes = {}
+    for e in rest:
+      for b, at in self.writes(e).items(): writes[b] = min(at, writes.get(b, at))
+    wanted = self.pending([r for e in rest[1:] for r in self.roots(e)], scope) - group
+    def lane(n): return self.nodes[n].op == "lane"
+    extra, changed = set(), True
+    while changed:
+      changed = False
+      for n in sorted(wanted - extra):
+        if not lane(n): continue
+        need = self.pending([n], scope) - group - extra
+        if not all(lane(m) and self.available(m, writes) for m in need): continue
+        if not any(d in group or d in extra for m in need for d in self.deps(m) if lane(d)): continue
+        before, after = self.operands(group | extra), self.operands(group | extra | need)
+        if after.keys() - before.keys() and sum(after.values()) > 8: continue
+        extra |= need
+        changed = True
+    return extra
+
+  def arms(self, s, group):
+    """The nodes of the group only one arm of a scalar select reads. They run inside that arm."""
+    e = self.nodes[s]
+    out = []
+    for i, x in enumerate(e.src[1:]):
+      other = e.src[2 - i]
+      mine = set()
+      if isinstance(x, Math) and x.id in group:
+        for n in sorted(self.pending([x.id], self.scopes[s]) & group, reverse=True):
+          if all(u in mine or (u == s and n == x.id and not (isinstance(other, Math) and other.id == n)) for u in self.users.get(n, ())):
+            mine.add(n)
+      group -= mine
+      out.append(mine)
+    return out
+
+  def emit(self, group):
+    """Run a set of nodes whose other inputs exist, in rounds. A round runs the non-lane nodes that are ready, then the lane
+    nodes they make ready, contiguous after their Dst loads, so each run of lane operations is as large as the DAG allows.
+    Inside a round, what reads only Dst goes first. The reads the round needs come next, then everything that unpacks L1."""
+    group, arms = set(group), {}
+    for n in sorted(group, reverse=True):
+      if n in group and self.nodes[n].op == "select": arms[n] = self.arms(n, group)
+    def ready(n): return all(d in self.values or any(d in a for a in arms.get(n, ())) for d in self.inputs(n))
+    def unpacks(n): return any(isinstance(x, L1) for x in self.nodes[n].src)
+    def lanes(made):
+      out, changed = [], True
+      while changed:
+        changed = False
+        for n in sorted(group - set(out)):
+          if self.nodes[n].op == "lane" and all(d in self.values or d in made or d in out for d in self.deps(n)):
+            out.append(n)
+            changed = True
+      return out
+    while group:
+      while early := sorted(sorted(n for n in group if self.nodes[n].op != "lane" and ready(n)), key=unpacks):
+        for i, n in enumerate(early):
+          if unpacks(n) and not (i and unpacks(early[i - 1])):
+            self.need(tuple(x for m in (*early[i:], *lanes(set(early))) for x in self.nodes[m].src))
+          group.discard(n)
+          # A reduction over a lazy axis or a scalar select opens a region: no read may sink into it.
+          self.need(self.nodes[n].src, everything=self.nodes[n].op in ("fold", "select"))
+          self.node(n, self.nodes[early[i + 1]] if i + 1 < len(early) else None, arms.get(n))
+      run = lanes(set())
+      if not run:
+        if group: raise ValueError("pure math depends on a value no effect provides")
+        return
+      group.difference_update(run)
+      self.prepare_lanes(sorted(run))
+      for n in sorted(run): self.node(n)
+
+  def prepare_lanes(self, lanes):
+    """Load L1 operands ahead of the whole run of lane operations."""
+    for n in lanes: self.need(self.nodes[n].src)
+    ops = self.t.ops
+    base = len(ops)
+    for n in lanes:
+      for x in self.nodes[n].src:
+        if isinstance(x, L1): self.math(x)
+    # unpack_dst may emit exponent correction for FP16 and E4M3. These
+    # lane ops depend only on their widen, so fuse them with the user math.
+    loads = sorted(ops[base:], key=lambda o: o.kind == "SFPU")
+    ops[base:] = [replace(o, id=i) for i, o in enumerate(loads, base)]
+    origin = self.nodes[lanes[0]].origin
+    for j in range(base, len(ops)): ops[j] = replace(ops[j], origin=origin)
+
+  def node(self, n, following=None, arms=None):
+    e = self.nodes[n]
+    if e.op != "mma": self.held.clear()
+    start = len(self.t.ops)
+    self.values[n] = self.select(e, arms) if e.op == "select" else self.expr(e, following)
+    for j in range(start, len(self.t.ops)): self.t.ops[j] = replace(self.t.ops[j], origin=e.origin)
+
+  # **** scalars and values ****
 
   def scalar(self, v):
     if isinstance(v, tuple): return tuple(map(self.scalar, v))
@@ -608,32 +819,26 @@ class _Lower:
     self.notes.append(f"{result.ref} = mma, {', '.join(decisions)}")
     return result
 
+
   def fold(self, e):
     axis, kind = e.opts["axis"], e.opts["kind"]
     x, = e.src
-    root = self.ap.lazy.get(x.id)
+    root = self.nodes.get(x.id)
     fused = kind == "sum" and root is not None and x is root.dst and root.op == "mma" and len(root.src) == 2
-    # Collect the DAG up to nested reductions, which schedule their own axes.
-    ordered = {}
-    def visit(v):
-      if not isinstance(v, Math) or v.id not in self.ap.lazy or v.id in ordered: return
-      expr = self.ap.lazy[v.id]
-      if expr.op != "fold":
-        for dep in expr.src: visit(dep)
-      ordered[v.id] = expr
-    visit(x)
-    if fused: del ordered[x.id]
+    owned = self.owned(e.dst.id)
+    if fused: owned.discard(x.id)
     acc = dsl.zeros(x.shape, _dtype(x)) if kind == "sum" else dsl.full(x.shape, float("-inf"))
     r = self.t.begin("RANGE", self.scalar(axis.length))
     self.indices[axis.arg] = r.index
-    self.block(tuple(ordered.values()))
+    self.barrier()
+    self.emit(owned)
     if fused: self.mma(root, acc)
     else:
       y = self.math(x)
       acc.set(acc.value + y if kind == "sum" else acc.value.maximum(y))
     self.t.end_loop(r)
     del self.indices[axis.arg]
-    for key in ordered: self.values.pop(key)
+    for key in owned: self.values.pop(key)
     self.barrier()
     return acc.value
 
@@ -642,20 +847,25 @@ class _Lower:
     self.held.clear()
 
   def loop(self, loop):
-    states = [dsl.var(self.math(x)) for x in loop.initial]
+    states, taken = [], set()
+    for x in loop.initial:
+      v = self.math(x)
+      # Carries that start from one hash-consed zero each get their own: a fresh zero is cheaper than the copy placement makes.
+      if v.ref.id in taken and self.nodes.get(x.id) is not None and self.nodes[x.id].op == "zero": v = dsl.zeros(x.shape, x.dtype).value
+      taken.add(v.ref.id)
+      states.append(dsl.var(v))
     self.barrier()
     bound = self.scalar(loop.bound)
     # Short triangular folds can be lifted by the verifier as a bounded
     # recurrence. Keep loops with explicit movement at their original trips.
     guarded = (states and bound.op != "const" and bound.vmax <= 64
-               and all(isinstance(e, Expr) and isinstance(e.dst, MathOps) and (isinstance(e.dst, Math) or
-                       (e.op == "pack" and e.opts["to"] is None)) for e in loop.body))
+               and all(isinstance(e, Expr) and (e.op == "next" or (e.op == "pack" and e.opts["to"] is None)) for e in loop.body))
     r = self.t.begin("RANGE", bound.vmax if guarded else bound)
     self.t.ops[r.opener] = replace(self.t.ops[r.opener], origin=loop.origin)
     self.indices[loop.index.arg] = r.index
     for x, acc in zip(loop.arguments, states): self.values[x.id] = acc.value
     def step():
-      self.block(loop.body)
+      self.block(loop.body, loop.scope)
       # Resolve all values before mutating any state (simultaneous backedges).
       updates = [self.math(x) for x in loop.backedge]
       for acc, y in zip(states, updates, strict=True): acc.set(y)
@@ -671,39 +881,20 @@ class _Lower:
   def branch(self, b):
     pred = self.scalar(b.pred)
     if pred.vmin == pred.vmax:
-      self.block(b.taken if pred.vmin else b.other or ())
+      if pred.vmin: self.block(b.taken, b.scopes[0])
+      elif b.other is not None: self.block(b.other, b.scopes[1])
       return
-    with dsl.when(pred): self.block(b.taken)
+    with dsl.when(pred): self.block(b.taken, b.scopes[0])
     if b.other is not None:
-      with dsl.otherwise(): self.block(b.other)
+      with dsl.otherwise(): self.block(b.other, b.scopes[1])
     self.barrier()
 
-  def selections(self, body):
-    """Sink pure producers used exclusively by one arm into that arm."""
-    body = list(body)
-    for i in reversed(range(len(body))):
-      e = body[i]
-      if not isinstance(e, Expr) or e.op != "select": continue
-      arms = []
-      for x in e.src[1:]:
-        needed, arm = Counter([x.id]), []
-        for j in reversed(range(i)):
-          dep = body[j]
-          if dep is None: continue
-          if not isinstance(dep, Expr) or dep.op in ("write", "pack"): break
-          if not isinstance(dep.dst, Math) or not needed[dep.dst.id] or needed[dep.dst.id] != self.readers[dep.dst.id]: continue
-          arm.append(dep)
-          needed.update(a.id for a in dep.src if isinstance(a, Math))
-          body[j] = None
-        arms.append(tuple(reversed(arm)))
-      body[i] = replace(e, opts=dict(arms=arms))
-    return (e for e in body if e is not None)
-
-  def select(self, e):
+  def select(self, e, arms):
     pred, x, y = e.src
     pred = self.scalar(pred)
     def arm(i):
-      self.block(e.opts["arms"][i])
+      self.barrier()
+      self.emit(arms[i])
       return self.math((x, y)[i])
     if pred.vmin == pred.vmax: return arm(int(not pred.vmin))
     result = dsl.var()
@@ -724,7 +915,6 @@ class _Lower:
         result = self.math(src[0]).pack(**{k: self.value(v) for k, v in kw.items()})
         if kw["to"] is not None: self.barrier()
         return result
-      case "select": return self.select(e)
       case "stack": return dsl.stack(*map(self.math, src))
       case "elwadd":
         left, right = map(self.value, src)
@@ -743,57 +933,52 @@ class _Lower:
         return getattr(args[0], name)(*args[1:], **rest)
       case _: raise ValueError(f"unknown authored op {e.op}")
 
-  @staticmethod
-  def schedule(body):
-    """Let independent reads and broadcasts precede pending lane operations.
 
-    Preserve movement order. A pack, control boundary or other consumer of
-    the deferred math always flushes it in its original scope.
-    """
-    pending = []
-    for e in body:
-      if isinstance(e, Expr):
-        if e.op == "lane":
-          pending.append(e)
-          continue
-        if e.op in ("read", "multicast", "send", "gather", "exchange") or (e.op == "bcast" and isinstance(e.src[0], L1)):
-          yield e
-          continue
-      yield from pending
-      pending.clear()
-      yield e
-    yield from pending
+  def need(self, xs, everything=False):
+    """Lower the deferred reads up to the last one these operands need, in program order."""
+    def l1(x):
+      if isinstance(x, L1): yield x.id
+      elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, Value))
+      elif isinstance(x, (tuple, list)):
+        for y in x: yield from l1(y)
+    ids = set(l1(xs))
+    last = len(self.deferred) if everything else max((i + 1 for i, e in enumerate(self.deferred) if e.dst.id in ids), default=0)
+    reads, self.deferred[:last] = self.deferred[:last], []
+    for e in reads: self.effect(e)
 
-  def prepare_lanes(self, body, start):
-    """Move independent L1 loads ahead of the entire lane expression run."""
-    ops = self.t.ops
-    base = len(ops)
-    for e in islice(body, start, None):
-      if not isinstance(e, Expr) or e.op != "lane": break
-      for x in e.src:
-        if isinstance(x, L1): self.math(x)
-    # unpack_dst may emit exponent correction for FP16 and E4M3. These
-    # lane ops depend only on their widen, so fuse them with the user math.
-    loads = sorted(ops[base:], key=lambda o: o.kind == "SFPU")
-    ops[base:] = [replace(o, id=i) for i, o in enumerate(loads, base)]
+  def effect(self, e):
+    start = len(self.t.ops)
+    result = self.expr(e, None)
+    if e.dst is not None and (e.op != "pack" or e.opts["to"] is None): self.values[e.dst.id] = result
+    for j in range(start, len(self.t.ops)):
+      self.t.ops[j] = replace(self.t.ops[j], origin=e.origin)
 
-  def block(self, body):
-    body = tuple(self.schedule(self.selections(body)))
+  def block(self, body, scope):
+    """Lower the effects of one block in order. Before each, emit the math it needs that is not emitted yet, the pending
+    reads of an L1 buffer it overwrites, and the lane math later effects need that can share a pass with that math.
+
+    A read is lowered where its value is first needed, and never after the next other effect or into a region: movement
+    keeps its order, and math that does not need the read runs before it. The backend hands a read's value to the unpacker
+    together with every read issued before it, so a read issued early would delay the math that needs only earlier ones."""
     self.barrier()
+    outer, self.deferred = getattr(self, "deferred", []), []
     for i, e in enumerate(body):
-      if isinstance(e, Loop):
-        self.loop(e)
+      if isinstance(e, Expr) and e.op == "read":
+        self.deferred.append(e)
         continue
-      if isinstance(e, Branch):
-        self.branch(e)
-        continue
-      if e.op != "mma": self.held.clear()
-      start = len(self.t.ops)
-      if e.op == "lane" and (not i or getattr(body[i-1], "op", None) != "lane"): self.prepare_lanes(body, i)
-      result = self.expr(e, body[i+1] if i+1 < len(body) else None)
-      if e.dst is not None and (e.op != "pack" or e.opts["to"] is None): self.values[e.dst.id] = result
-      for j in range(start, len(self.t.ops)):
-        self.t.ops[j] = replace(self.t.ops[j], origin=e.origin)
+      group = self.pending(self.roots(e), scope)
+      for b, at in self.writes(e).items():
+        group |= self.pending([n for n, s in self.scopes.items() if s == scope and n not in self.values and n in self.users
+                               and self.nodes[n].seq < at and b in self.reads(n)], scope)
+      if group: self.emit(group | self.companions(group, body[i:], scope))
+      self.need((), everything=True)
+      if isinstance(e, Loop): self.loop(e)
+      elif isinstance(e, Branch): self.branch(e)
+      elif e.op != "next":
+        self.held.clear()
+        self.effect(e)
+    self.need((), everything=True)
+    self.deferred = outer
 
   def run(self):
     t, ap = self.t, self.ap
@@ -803,7 +988,7 @@ class _Lower:
         ref = t.new(x.space, x.tiles, x.dtype, x.rows, block=x.block, valid=x.valid)
         t.inputs.append(ref)
         self.values[x.id] = dsl._wrap(ref)
-      self.block(ap.body)
+      self.block(ap.body, 0)
       result = tuple(map(self.value, ap.outputs))
       # The existing validator needs just the completed trace and return values.
       outputs, updates = dsl.Kernel._validate_outputs(None, t, result)
@@ -963,9 +1148,22 @@ def _spill(p, x, t, passes):
   return _renumber(replace(p, lowering_notes=(*p.lowering_notes, note)), ops)
 
 
+def _hoist(p):
+  """Once the passes are decided, move a broadcast or reduction up to the pass boundary after its last input. The passes
+  stay what they are. Only the run they were chosen in is cut where the value is already complete."""
+  ops = list(p.ops)
+  for i, o in enumerate(ops):
+    if o.kind != "SFPU" or isinstance(o.arg, Lanes) or not o.src or any(x.space != "Dst" for x in o.src): continue
+    srcs, j = {x.id for x in o.src}, i
+    while j and isinstance(ops[j-1].arg, Lanes) and ops[j-1].scope == o.scope and not srcs & {x.id for x in ops[j-1].dst}: j -= 1
+    while 0 < j < i and isinstance(ops[j-1].arg, Lanes) and ops[j-1].arg.group is not None and ops[j-1].arg.group == ops[j].arg.group: j += 1
+    if j < i: ops[j:i+1] = [replace(x, id=k) for k, x in enumerate((o, *ops[j:i]), j)]
+  return replace(p, ops=tuple(ops))
+
+
 def _fit(p, t):
   # Decide the SFPU passes first and write them into the trace, each one contiguous. Spills then go between passes.
-  p = lower.fuse(p)
+  p = _hoist(lower.fuse(p))
   reloads = set()
   while True:
     selected = lower.select(replace(p, trace=p))

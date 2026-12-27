@@ -179,6 +179,8 @@ Integer and bit work uses the same values with `x.cast(bh.i32)`, `x.bitcast(bh.i
 - `fast=True` lets the compiler pick the cheapest approximation. Alone in a pass, with an operand nothing reads again, a fast function runs as an SFPLOADMACRO. That form is coarser than the same function compiled into LRegs: about 3% for `exp` and `exp2`, and 9 bits for `recip`. [The precision report](6-formalization.md) names the form each one got.
 - `v.eval()` is a hint that keeps `v` out of the pass that reads it.
 
+In a graph kernel (`bh.kernel(fn)`, see [examples/authored.py](../examples/authored.py)) the frontend makes the runs for you. Math there is pure: identical expressions are one node, and math that no read, write, pack, collective or `carry.next` reaches is never emitted. At each such effect the compiler emits the math it needs, together with the lane math a later effect needs that extends it, as long as the extra operands fit Dst. Each group runs its reductions and broadcasts as early as their inputs allow and its lane operations contiguously, so a run is as large as the expression allows, wherever the statements stand. A read happens at its first use, in program order.
+
 The choice is written into the trace. Where a run has more than one lane operation, each carries the number of its pass, and UIR prints it as `pass=3`. Editing those numbers in UIR overrides the search: operations in one run that share a number become one pass.
 
 FP32 can unpack directly to Dst. Going through SrcA or SrcB truncates to TF32 precision, including `x.unpack_dst(T=True)`. Transposition operates within full faces.
