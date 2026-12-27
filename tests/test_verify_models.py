@@ -1,6 +1,6 @@
 from __future__ import annotations
 import collections, unittest
-from tinybh import SpecGraph, Tensor, bind_params, function, i32, lower_inline, lower_model, lower_spec, nn, param
+from tinybh import SpecGraph, Tensor, bind_params, function, dtypes, lower_inline, lower_model, lower_spec, nn, param
 from tinygrad import Ops
 
 _FORBIDDEN_MOPS = {"RESHAPE", "PERMUTE", "EXPAND", "PAD", "SHRINK", "STACK", "DETACH"}
@@ -61,7 +61,7 @@ class TestPreSplitSpecLowering(unittest.TestCase):
           x = layer(x)
         return self.head(self.norm(x))
 
-    tok = param(0, (16,), i32)
+    tok = param(0, (16,), dtypes.i32)
     ref = lower_model(Model(Block), tok)
     # 8 layers deduplicate to 1 Ops.CALL body
     self.assertEqual(len(ref.calls), 1)
@@ -80,7 +80,7 @@ class TestPreSplitSpecLowering(unittest.TestCase):
 
     # Whole-model autograd works directly with nn.state.get_parameters(model) and deduplicates fwd + bwd CALL bodies
     m_train = Model(Block, layers=4, d=32, f=64, vocab=64)
-    tgt = param(1, (16,), i32)
+    tgt = param(1, (16,), dtypes.i32)
     l = m_train(tok).sparse_categorical_crossentropy(tgt)
     grads = l.gradient(*nn.state.get_parameters(m_train))
     sg_train = lower_spec((l, *grads), params=m_train)

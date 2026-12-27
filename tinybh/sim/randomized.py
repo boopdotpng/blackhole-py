@@ -7,6 +7,7 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 from tinybh.runtime.sys import visible_cards
 
@@ -50,12 +51,12 @@ def make(cores):
       return v
 
     if fold:
-      y = b.dram.empty((cores, f, 16, 16), b.f32)
+      y = b.dram.empty((cores, f, 16, 16), dtypes.f32)
       acc = b.zeros((f, 16, 16))
       for i in b.loop(n): acc += step(i)
       y[b.core.id] = acc.pack()
     else:
-      y = b.dram.empty((cores, n, f, 16, 16), b.f32)
+      y = b.dram.empty((cores, n, f, 16, 16), dtypes.f32)
       for i in b.loop(n):
         y[b.core.id, i] = step(i).pack()
     return y
@@ -74,7 +75,7 @@ def params(r):
 
 
 def lower(r):
-  return make(r["cores"]).lower(b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), b.f32), to="place", **params(r))
+  return make(r["cores"]).lower(b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), dtypes.f32), to="place", **params(r))
 
 
 def groups(seed, count):

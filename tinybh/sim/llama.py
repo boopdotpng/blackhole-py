@@ -4,6 +4,7 @@ import json
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from examples import train_llama3 as t
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 from tinybh.runtime.sys import visible_cards
@@ -51,10 +52,10 @@ def params(r):
   n, g, op = r["tiles"], r["groups"], r["op"]
   if op == "rope":
     st = r["seq"]
-    args = [b.Buffer((n // st, st, g, 2, 2, 16, 16), b.bf16)] + [b.Buffer((st, 2, 16, 16), b.f32)] * 2
+    args = [b.Buffer((n // st, st, g, 2, 2, 16, 16), dtypes.bf16)] + [b.Buffer((st, 2, 16, 16), dtypes.f32)] * 2
     return t.make_rope(min(138, n * g), inverse=False), args, {}
   if op.startswith("rms"):
-    args = [b.Buffer((n, g, 4, 16, 16), b.f32), b.Buffer((g, 4, 1, 16), b.f32)]
+    args = [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)]
     return (
       t.make_rmsnorm_fwd(min(138, n), save_transpose=op == "rms_saved"),
       args,
@@ -63,7 +64,7 @@ def params(r):
   k = t.make_swiglu_bwd if op == "swiglu_bwd" else t.make_swiglu_fwd
   return (
     k(min(138, n * g)),
-    [b.Buffer((n, g, 4, 16, 16), b.bf16)] * (3 if op == "swiglu_bwd" else 2),
+    [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * (3 if op == "swiglu_bwd" else 2),
     {},
   )
 

@@ -12,11 +12,11 @@ import numpy as np
 
 import tinybh as bh
 from tinybh.compiler import dsl
-from tinybh import bf16, bfp4, bfp8, f16, f32, fp8e4m3
+from tinybh import dtypes
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
 RM, RN, KT = 10, 3, 256  # 30 blocks of 64x64 per core, K = 4096
-FORMATS = f16 | bf16 | bfp8 | fp8e4m3 | bfp4
+FORMATS = dtypes.f16 | dtypes.bf16 | dtypes.bfp8 | dtypes.fp8e4m3 | dtypes.bfp4
 
 
 @dsl.kernel
@@ -33,8 +33,8 @@ def matmul_peak(a: bh.dram(("rows", "rm", "kt", 64, 16), FORMATS), b: bh.dram(("
   row, col = bh.core.row, bh.core.col
   row_root = (bh.core.y % row.size, bh.core.y)
   col_root = (bh.core.x, (bh.core.x + 1) % col.size)
-  partial = bh.l1.empty((rm, rn, 64, 64), bf16)
-  out = bh.dram.empty((bh.core.count, rm, rn, 64, 64), bf16)
+  partial = bh.l1.empty((rm, rn, 64, 64), dtypes.bf16)
+  out = bh.dram.empty((bh.core.count, rm, rn, 64, 64), dtypes.bf16)
 
   def product(start, size, *, last=False):
     right = b[bh.core.x, :, start:start + size].multicast(to=col, root=col_root, depth=1 if last else b_stages)
@@ -75,23 +75,23 @@ class RooflineConfig:
 
 # Use BF16 for the 33.9 MB output. FP16 Pack_L1_Acc can turn small sums into NaNs.
 CONFIGS: tuple[RooflineConfig, ...] = (
-  RooflineConfig("fp16 HiFi4",      f16, 4,  8,  80, 5, 6, 747.1),
-  RooflineConfig("fp16 HiFi3",      f16, 3,  8,  64, 5, 8, 569.3),
-  RooflineConfig("fp16 HiFi2",      f16, 2,  8,  80, 5, 6, 393.1),
-  RooflineConfig("bf16 HiFi3",      bf16, 3,  8,  64, 5, 8, 569.8),
-  RooflineConfig("bf16 HiFi2",      bf16, 2,  8,  80, 5, 6, 394.1),
-  RooflineConfig("bfp8 (HiFi2)",    bfp8, 2, 12,  88, 6, 8, 380.2),
-  RooflineConfig("fp8_e4m3 (LoFi)", fp8e4m3, 1, 16, 160, 5, 8, 204.8),
-  RooflineConfig("bfp4 (LoFi)",     bfp4, 1, 20, 196, 3, 8, 192.3),
+  RooflineConfig("fp16 HiFi4",      dtypes.f16, 4,  8,  80, 5, 6, 747.1),
+  RooflineConfig("fp16 HiFi3",      dtypes.f16, 3,  8,  64, 5, 8, 569.3),
+  RooflineConfig("fp16 HiFi2",      dtypes.f16, 2,  8,  80, 5, 6, 393.1),
+  RooflineConfig("bf16 HiFi3",      dtypes.bf16, 3,  8,  64, 5, 8, 569.8),
+  RooflineConfig("bf16 HiFi2",      dtypes.bf16, 2,  8,  80, 5, 6, 394.1),
+  RooflineConfig("bfp8 (HiFi2)",    dtypes.bfp8, 2, 12,  88, 6, 8, 380.2),
+  RooflineConfig("fp8_e4m3 (LoFi)", dtypes.fp8e4m3, 1, 16, 160, 5, 8, 204.8),
+  RooflineConfig("bfp4 (LoFi)",     dtypes.bfp4, 1, 20, 196, 3, 8, 192.3),
 )
 
 
 def _decode(x):
-  if x.dtype is bf16:
+  if x.dtype is dtypes.bf16:
     return x.numpy(raw=True).view(ml_dtypes.bfloat16).astype(np.float32)
-  if x.dtype is f16:
+  if x.dtype is dtypes.f16:
     return x.numpy(raw=True).astype(np.float32)
-  decoded = convert(x.view(-1, 4, 16, 16), dtype=f32)
+  decoded = convert(x.view(-1, 4, 16, 16), dtype=dtypes.f32)
   try:
     return decoded.numpy(raw=True).reshape(*x.tiles, 16, 16)
   finally:

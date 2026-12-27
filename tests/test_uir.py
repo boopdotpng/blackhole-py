@@ -4,6 +4,7 @@ import unittest
 from dataclasses import fields, is_dataclass, replace
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from examples import train_llama3 as llama
 from examples.gdn import gdn_step_sfpu
@@ -51,8 +52,8 @@ class TestUIR(unittest.TestCase):
     self.check(kernels.two_products)
     self.check(kernels.attention, n=8)
     self.check(gdn_step_sfpu)
-    self.check(convert, bh.Buffer((150, 16, 16), bh.f32), dtype=bh.bf16)
-    text = self.check(matmul_peak, bh.Buffer((10, 2, 24, 64, 16), bh.bf16), bh.Buffer((14, 2, 24, 16, 64), bh.bf16),
+    self.check(convert, bh.Buffer((150, 16, 16), dtypes.f32), dtype=dtypes.bf16)
+    text = self.check(matmul_peak, bh.Buffer((10, 2, 24, 64, 16), dtypes.bf16), bh.Buffer((14, 2, 24, 16, 64), dtypes.bf16),
                       slab=8, slab_last=8, grid=bh.P150)
     for s in ("mcast(", "row_pitch=", "add=0 < i", "pitch=", "to=%buf", " carry (", "next ("): self.assertIn(s, text)
 
@@ -70,20 +71,20 @@ class TestUIR(unittest.TestCase):
 
   def test_llama3_tiny(self):
     c = llama.LLAMA3_TINY
-    gemm = llama.make_gemm_4x4(2, out_dtype=bh.bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False)
-    self.check(gemm, bh.Buffer((2, 4, c.dt, 16, 16), bh.bf16), bh.Buffer((c.db, c.dt, 4, 16, 16), bh.bf16),
+    gemm = llama.make_gemm_4x4(2, out_dtype=dtypes.bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False)
+    self.check(gemm, bh.Buffer((2, 4, c.dt, 16, 16), dtypes.bf16), bh.Buffer((c.db, c.dt, 4, 16, 16), dtypes.bf16),
                mb=2, nb=c.db, kt=c.dt, rm=1, rn=1, slab=4, folded=0, gc=1, gr=2, phases=3)
     self.check(llama.make_rmsnorm_fwd(8, save_transpose=True), mt=8, groups=c.db, eps=c.rms_norm_eps)
     self.check(llama.make_attn_fwd(8), bs=2, st=4, hq=c.num_attention_heads, hkv=c.num_key_value_heads, hdt=c.hdt)
     self.check(llama.make_swiglu_bwd(8), mt=8, g=c.fb)
     self.check(llama.make_embed_bwd_sparse(c.db), mt=8, db=c.db, vt=c.vt)
-    self.check(llama.make_ce_stats_part(8), bh.Buffer((4, c.vt, 16, 16), bh.bf16), v_splits=2, count=c.vt // 2)
+    self.check(llama.make_ce_stats_part(8), bh.Buffer((4, c.vt, 16, 16), dtypes.bf16), v_splits=2, count=c.vt // 2)
     self.check(llama.make_adamw(4, is_matrix=True), count=4, sub=4, blk=4, b1=0.9, b2=0.95, eps=1e-8)
 
   def test_qwen(self):
     self.check(qwen.make_embed_token())
     self.check(qwen.make_centered_rmsnorm())
-    weights = bh.Buffer((qwen.D_BLK, qwen.DT, 4, 16, 16), bh.bfp8)
+    weights = bh.Buffer((qwen.D_BLK, qwen.DT, 4, 16, 16), dtypes.bfp8)
     self.check(qwen.make_gemv(), W=weights, k_blk=qwen.D_BLK)
     self.assertIn("exchange(", self.check(qwen.make_gemv_res(tp=2), W=weights, k_blk=qwen.D_BLK))
     self.check(qwen.make_qk_centered_partial_rope(), max_ctx=1024)
@@ -94,7 +95,7 @@ class TestUIR(unittest.TestCase):
   def test_inkling(self):
     q = ink.qkv_layout()
     self.assertIn("load_l1(", self.check(ink.embed, ctx=128, vocab=2048))
-    self.check(ink.qkv_project, W=bh.Buffer((q.blocks[1], ink.N_CHUNKS, 4, 2, 16, 16), bh.bfp8),
+    self.check(ink.qkv_project, W=bh.Buffer((q.blocks[1], ink.N_CHUNKS, 4, 2, 16, 16), dtypes.bfp8),
                n_s=3, s_rows=3, y_n=q.buf_blocks, x_map=q.inputs)
     self.check(ink.kv_append_kernel(q.hkv), hkv=q.hkv, blocks=64, t8=q.t8, full=True, k_t8=q.k_t8, dyn_row=q.dyn_row)
     self.check(ink.kv_attend_kernel(q.hq, 4), hq=q.hq, hkv=q.hkv, blocks=64, ctx=64, rel_blk=66, t8=q.t8, global_attn=True)
@@ -104,7 +105,7 @@ class TestUIR(unittest.TestCase):
 
   def test_matrix_add_and_transpose(self):
     @dsl.kernel(cores=1)
-    def pair(x: bh.l1((2, 16, 16), bh.bf16)):
+    def pair(x: bh.l1((2, 16, 16), dtypes.bf16)):
       return bh.elwadd(x[0].unpack_b(), x[1].unpack_a(T=True)).pack()
     p = pair.lower(to="trace", grid=Grid())
     text = self.roundtrip(replace(p, return_count=None, name='matrix "sum"'))
@@ -112,7 +113,7 @@ class TestUIR(unittest.TestCase):
 
   def test_layouts(self):
     @dsl.kernel(cores=1)
-    def layouts(x: bh.l1((4, 3, 16, 16), bh.bf16), padded):
+    def layouts(x: bh.l1((4, 3, 16, 16), dtypes.bf16), padded):
       a = x[:, 2].unpack_dst().pack(layout=bh.ROW_MAJOR, relu=True, depth=2)
       b = padded.unpack_dst().sum().pack()
       return a, b
@@ -121,7 +122,7 @@ class TestUIR(unittest.TestCase):
 
   def test_specialization_and_predicates(self):
     @dsl.kernel(cores=2)
-    def mutate(x: bh.dram((2, 16, 16)), n: bh.i32[1:8], i0: bh.i32[0:4]):
+    def mutate(x: bh.dram((2, 16, 16)), n: dtypes.i32[1:8], i0: dtypes.i32[0:4]):
       buf = bh.l1.empty((16, 16))
       v = x[bh.core.id].read().unpack_dst()
       for i in bh.loop(n):
@@ -140,15 +141,15 @@ class TestUIR(unittest.TestCase):
       v = x.unpack_dst()
       lut = bh.sfpu.lut6(v, (1.0,) * 6, (0.0,) * 6).eval()
       z = (lut * -0.0 + 1.234567891234567).eval()
-      b = z.bitcast(bh.i32) ^ 0x1234
-      return bh.where(bh.lane() < 8, b.bitcast(bh.f32), z.trunc()).pack()
+      b = z.bitcast(dtypes.i32) ^ 0x1234
+      return bh.where(bh.lane() < 8, b.bitcast(dtypes.f32), z.trunc()).pack()
 
     text = self.check(transform)
     for s in (" eval", "sf.lut", "sf.lane", "where.", "bitcast.", "-0.0", "1.234567891234567"): self.assertIn(s, text)
 
   def test_face_coordinates_and_splat(self):
     @dsl.kernel(cores=1)
-    def mask(x: bh.l1((2, 8, 16)), counts: bh.l1((1, 16), bh.i32), pos: bh.i32[0:16]):
+    def mask(x: bh.l1((2, 8, 16)), counts: bh.l1((1, 16), dtypes.i32), pos: dtypes.i32[0:16]):
       end = bh.splat(counts.scalar(pos, clamp=(0, 16)) + pos, x.shape)
       return bh.where(bh.lane_col() < end + bh.lane_row(), x.unpack_dst(), 0.).pack(), bh.splat(-123456).pack()
     text = self.check(mask)
@@ -160,7 +161,7 @@ class TestUIR(unittest.TestCase):
     def shared(x: bh.l1((4, 16, 16))):
       v = x.unpack_dst()
       a = v[0]
-      i = (bh.lane() & 7).cast(bh.f32)
+      i = (bh.lane() & 7).cast(dtypes.f32)
       return ((a * i) + (a - i)).pack()
     self.assertIn(" as %s", self.check(shared))
 
@@ -171,11 +172,11 @@ class TestUIR(unittest.TestCase):
     a, b = sf.LParam(0, name='left "arg"'), sf.LParam(1)
     i = sf.lane()
     product = a * b
-    exprs = [product + product, sf.where(a != b, a, b), sf.maximum(a, b), sf.minimum(a, b), a.stoch_round(bh.bf16),
-             -a, ~i, i << 2, i >> 3, (i & 3) | (i ^ 4), (i == 0) | (i < 3), i.cast(bh.f32), i.bitcast(bh.f32),
+    exprs = [product + product, sf.where(a != b, a, b), sf.maximum(a, b), sf.minimum(a, b), a.stoch_round(dtypes.bf16),
+             -a, ~i, i << 2, i >> 3, (i & 3) | (i ^ 4), (i == 0) | (i < 3), i.cast(dtypes.f32), i.bitcast(dtypes.f32),
              a - (b - a), a / b, sf.exexp(a), sf.exman(a), sf.setexp(b, 4), sf.ror8(a), sf.lreg(7), abs(b),
-             *sf.transpose4(a, b, a, b), sf.LConst(True, bh.dtypes.bool), sf.LConst(0xFFFFFFFF, bh.u32)]
-    exprs.extend(sf.LUnary(op, a, bh.f32) for op in (*sf._UNARY_MATH, "round_bf16", "trunc"))
+             *sf.transpose4(a, b, a, b), sf.LConst(True, bh.dtypes.bool), sf.LConst(0xFFFFFFFF, dtypes.u32)]
+    exprs.extend(sf.LUnary(op, a, dtypes.f32) for op in (*sf._UNARY_MATH, "round_bf16", "trunc"))
     exprs.extend(sf.LConst(struct.unpack(">f", bits.to_bytes(4, "big"))[0])
                  for bits in (0, 1, 0x80000000, 0x3F800001, 0x7F7FFFFF, 0x7F800000, 0xFF800000, 0xFFC01234))
     for x in exprs:

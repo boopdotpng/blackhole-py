@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import Buffer, P150, Param, bf16, dram, f32, shard, zeros
+from tinybh import Buffer, P150, Param, dtypes, dram, shard, zeros
 from tinybh.compiler.dsl import kernel
 from tinybh.helpers import round_up
 
@@ -22,7 +22,7 @@ def upload_buffer(
   cluster=None,
 ) -> Buffer:
   """Upload a pre-packed NumPy array into a tiled device Buffer (Ethernet-aware on TP=2)."""
-  arr = np.ascontiguousarray(a, np.float32 if (a.dtype.kind == "f" and dtype in (None, f32)) else a.dtype)
+  arr = np.ascontiguousarray(a, np.float32 if (a.dtype.kind == "f" and dtype in (None, dtypes.f32)) else a.dtype)
   if (
     cluster is not None
     and device is not cluster.cards[0]
@@ -46,7 +46,7 @@ def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np
 
 
 @kernel(cores=CORES)
-def zero_tiles(buf: dram(("N", 16, 16), f32 | bf16)):
+def zero_tiles(buf: dram(("N", 16, 16), dtypes.f32 | dtypes.bf16)):
   """Zero any dense 16x16 tiled f32/bf16 DRAM buffer in place on-device at full DRAM bandwidth."""
   z = zeros((16, 16)).pack(dtype=buf.dtype)
   for i in shard(buf.shape[0]):

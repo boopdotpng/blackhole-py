@@ -8,11 +8,6 @@ def device(index:int=0) -> Card:
   """Open or reuse a visible card. Its .all selection excludes the dispatch and DMA cores."""
   return get_card(index)
 
-bf16, bf8, bfp4, bfp8, f16, f32, fp8e4m3, fp8e5m2, i32, tf32, u32 = (
-  dtypes.bf16, dtypes.fp8e5m2, dtypes.bfp4, dtypes.bfp8, dtypes.f16, dtypes.f32,
-  dtypes.fp8e4m3, dtypes.fp8e5m2, dtypes.i32, dtypes.tf32, dtypes.u32,
-)
-
 _compiler_exports = (
   "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
   "DRAM", "L1", "SrcA", "SrcB", "Dst", "Acc", "Int",

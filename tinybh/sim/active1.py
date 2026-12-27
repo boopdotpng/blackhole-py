@@ -6,10 +6,11 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from ..runtime.abi import WALL_CLOCK_HZ
 from ..tools import viz
 
-_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f16, "fp8": b.fp8e4m3}
+_DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 
 
 # =============================================================================
@@ -92,7 +93,7 @@ def _make_serial_recur(cores, mode, trips, inner_steps, faces, face_rows, dt, st
       gl = g_in[b.core.id, t].read(depth=stages)
       x_d = xl.unpack_dst()
       if spill_passes >= 1:
-        sq = (x_d * x_d).pack(dtype=b.f32)
+        sq = (x_d * x_d).pack(dtype=dtypes.f32)
         inv = b.rsqrt(sq.unpack_dst().sum(over=b.cols) * 0.0625 + 1e-5).bcast(row=0)
       else:
         inv = b.rsqrt((x_d * x_d).sum(over=b.cols) * 0.0625 + 1e-5).bcast(row=0)
@@ -187,9 +188,9 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
   if mode == "dec_online":
     # Generic online-softmax decode with runtime pos (short 8..512), good (hoist_q, stages>=2) vs bad (no hoist, stages=1)
     @b.kernel(cores=cores)
-    def dec_online(Q, K_cache, V_cache, pos: b.i32[1:513]):
+    def dec_online(Q, K_cache, V_cache, pos: dtypes.i32[1:513]):
       max_blk = K_cache.tiles[0]
-      out = b.dram.empty((cores, hd_tiles, 1, 16), b.f32)
+      out = b.dram.empty((cores, hd_tiles, 1, 16), dtypes.f32)
       n_blk = (pos + 15) // 16
       q_l1 = Q[b.core.id].read() if hoist_q else None
       m, l, o = b.full((1, 1, 16), -100.0), b.full((1, 1, 16), 1e-6), b.zeros((hd_tiles, 1, 16))
@@ -205,13 +206,13 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
         p = b.exp(scores - m_new.bcast(row=0))
         m.set(m_new)
         l.set(l * alpha + p.sum(over=b.cols))
-        p_l1 = p.pack(dtype=b.bf16)
+        p_l1 = p.pack(dtype=dtypes.bf16)
         o *= alpha.bcast(row=0)
         for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
       res = o * b.recip(l).bcast(row=0)
       if gated:
         res = res * b.sigmoid((q_l1 if hoist_q else Q[b.core.id].read()).unpack_dst())
-      out[b.core.id] = res.pack(dtype=b.f32)
+      out[b.core.id] = res.pack(dtype=dtypes.f32)
       return out
 
     return dec_online
@@ -221,7 +222,7 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
     @b.kernel(cores=cores)
     def prefill_attn(Q, K, V):
       kv_blks = K.tiles[0]
-      out = b.dram.empty((cores, hd_tiles, 16, 16), b.bf16)
+      out = b.dram.empty((cores, hd_tiles, 16, 16), dtypes.bf16)
       q_l1 = Q[b.core.id].read() if hoist_q else None
       m, l, o = b.full((1, 16, 16), -100.0), b.full((1, 16, 16), 1e-6), b.zeros((hd_tiles, 16, 16))
       for blk in b.loop(kv_blks):
@@ -236,10 +237,10 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
         p = b.exp(s - m_new.bcast(row=0))
         m.set(m_new)
         l.set(l * alpha + p.sum(over=b.cols))
-        p_l1 = p.pack(dtype=b.bf16)
+        p_l1 = p.pack(dtype=dtypes.bf16)
         o *= alpha.bcast(row=0)
         for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
-      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=b.bf16)
+      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=dtypes.bf16)
       return out
 
     return prefill_attn
@@ -248,8 +249,8 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
   @b.kernel(cores=cores)
   def chunk_lse(X):
     _, n_chunks, _ = X.tiles
-    out_m = b.dram.empty((cores, 1, 16, 16), b.f32)
-    out_l = b.dram.empty((cores, 1, 16, 16), b.f32)
+    out_m = b.dram.empty((cores, 1, 16, 16), dtypes.f32)
+    out_l = b.dram.empty((cores, 1, 16, 16), dtypes.f32)
     m, l = b.full((1, 16, 16), -100.0), b.full((1, 16, 16), 1e-6)
     for j in b.loop(n_chunks):
       xl = X[b.core.id, j].read(depth=stages)
@@ -259,8 +260,8 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
       alpha = b.exp(m - m_new)
       m.set(m_new)
       l.set(l * alpha + b.exp(x_d - m_new.bcast(row=0)).sum(over=b.cols))
-    out_m[b.core.id] = m.pack(dtype=b.f32)
-    out_l[b.core.id] = l.pack(dtype=b.f32)
+    out_m[b.core.id] = m.pack(dtype=dtypes.f32)
+    out_l[b.core.id] = l.pack(dtype=dtypes.f32)
     return out_m, out_l
 
   return chunk_lse
@@ -272,14 +273,14 @@ def _chunked_softmax_params(r):
   if r["mode"] == "dec_online":
     pos = r["params"]["pos"]
     return k, [
-      b.Buffer((r["cores"], r["hd_tiles"], 1, 16), b.bf16),
+      b.Buffer((r["cores"], r["hd_tiles"], 1, 16), dtypes.bf16),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       pos,
     ], {}
   if r["mode"] == "prefill_attn":
     return k, [
-      b.Buffer((r["cores"], r["hd_tiles"], 16, 16), b.bf16),
+      b.Buffer((r["cores"], r["hd_tiles"], 16, 16), dtypes.bf16),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
     ], {}
@@ -351,7 +352,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gemv_d(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
+    def gemv_d(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
       nb, _, K, _ = W.tiles
       out = b.dram.empty((nb, 4, 1, 16), dt_o)
       x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
@@ -373,7 +374,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gemv_r(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), b.f32)):
+    def gemv_r(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), dtypes.f32)):
       nb, K, _ = W.tiles
       out = res
       x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
@@ -389,7 +390,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
     return gemv_r
 
   @b.kernel(cores=cores)
-  def gemv_b(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
+  def gemv_b(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
     nb, K, _ = W.tiles
     out = b.dram.empty((nb, 4, 1, 16), dt_o)
     x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
@@ -407,11 +408,11 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
 
 def _gemv_sched_params(r):
   k = _make_gemv_sched(r["cores"], r["w_dt"], r["out_dt"], r["slab"], r["fidelity"], r["stages"], r["mode"], r["x_policy"])
-  x = b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16)
+  x = b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16)
   if r["mode"] == "dual":
     return k, [x, b.Buffer((r["nb"], 2, r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
   if r["mode"] == "res":
-    return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4, 1, 16), b.f32)], {}
+    return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4, 1, 16), dtypes.f32)], {}
   return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
 
 
@@ -552,7 +553,7 @@ def _gemm_2d_params(r):
     r["cores"], r["in_b"], r["out_dt"], r["rm"], r["rn"], r["slab"],
     r["folded"], r["phases"], r["a_st"], r["b_st"], r["route"],
   )
-  return k, [b.Buffer((r["mb"], 4, r["kt"], 16, 16), b.bf16), b.Buffer((r["nb"], r["kt"], 4, 16, 16), _DT[r["in_b"]])], {}
+  return k, [b.Buffer((r["mb"], 4, r["kt"], 16, 16), dtypes.bf16), b.Buffer((r["nb"], r["kt"], 4, 16, 16), _DT[r["in_b"]])], {}
 
 
 def gemm_2d_sched_groups(seed=831, count=75):

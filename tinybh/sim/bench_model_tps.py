@@ -6,6 +6,7 @@ from time import perf_counter
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from infserver.models import qwen3_8_27b as q
 from .predict import DEFAULT_WEIGHTS, EnsemblePredictor, Predictor, build_library
 from ..runtime.abi import WALL_CLOCK_HZ
@@ -44,43 +45,43 @@ def qwen38_layer_specs(*, tp: int = 1, pos: int = 256, max_blk: int = 64):
 
   # Common MLP block (shared by all 64 layers)
   mlp = [
-    ("post_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), b.f32), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, False),
-    ("swiglu_gu_bfp4", k_gu, [b.Buffer((d_blk, 4, 1, 16), b.bf16), b.Buffer((inter_blk, 2, dt, 4, 16, 16), b.bfp4)], {}, {}, False),
-    ("down_proj_res", k_down, [b.Buffer((inter_blk, 4, 1, 16), b.bf16), b.Buffer((d_blk, inter_t, 4, 16, 16), b.bfp8), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, tp == 2),
+    ("post_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), dtypes.f32), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, False),
+    ("swiglu_gu_bfp4", k_gu, [b.Buffer((d_blk, 4, 1, 16), dtypes.bf16), b.Buffer((inter_blk, 2, dt, 4, 16, 16), dtypes.bfp4)], {}, {}, False),
+    ("down_proj_res", k_down, [b.Buffer((inter_blk, 4, 1, 16), dtypes.bf16), b.Buffer((d_blk, inter_t, 4, 16, 16), dtypes.bfp8), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, tp == 2),
   ]
 
   gdn_layer = [
-    ("in_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), b.f32), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, False),
-    ("qkvz_gemv_bfp8", k_qkvz, [b.Buffer((d_blk, 4, 1, 16), b.bf16), b.Buffer((qkvz_blk, dt, 4, 16, 16), b.bfp8)], {}, {}, False),
-    ("ba_proj", k_ba, [b.Buffer((d_blk, 4, 1, 16), b.bf16), b.Buffer((2, dt, 4, 16, 16), b.bf16)], {}, {}, False),
-    ("gdn_conv4", k_conv, [b.Buffer((qkvz_blk, 4, 1, 16), b.f32), b.Buffer((3, conv_blk, 4, 1, 16), b.f32), b.Buffer((conv_blk, 4, 4, 1, 16), b.f32)], {}, {}, False),
+    ("in_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), dtypes.f32), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, False),
+    ("qkvz_gemv_bfp8", k_qkvz, [b.Buffer((d_blk, 4, 1, 16), dtypes.bf16), b.Buffer((qkvz_blk, dt, 4, 16, 16), dtypes.bfp8)], {}, {}, False),
+    ("ba_proj", k_ba, [b.Buffer((d_blk, 4, 1, 16), dtypes.bf16), b.Buffer((2, dt, 4, 16, 16), dtypes.bf16)], {}, {}, False),
+    ("gdn_conv4", k_conv, [b.Buffer((qkvz_blk, 4, 1, 16), dtypes.f32), b.Buffer((3, conv_blk, 4, 1, 16), dtypes.f32), b.Buffer((conv_blk, 4, 4, 1, 16), dtypes.f32)], {}, {}, False),
     ("gdn_state_dec", k_gdn, [
-      b.Buffer((vh, q.VD_T, q.KD_T, 16, 16), b.f32), b.Buffer((conv_blk, 4, 1, 16), b.f32), b.Buffer((2, 4, 1, 16), b.f32),
-      b.Buffer((4, 1, 16), b.f32), b.Buffer((4, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32),
+      b.Buffer((vh, q.VD_T, q.KD_T, 16, 16), dtypes.f32), b.Buffer((conv_blk, 4, 1, 16), dtypes.f32), b.Buffer((2, 4, 1, 16), dtypes.f32),
+      b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32),
     ], {}, {}, False),
-    ("gdn_gated_rms", k_gdn_rms, [b.Buffer((vh, q.VD_T, 1, 16), b.f32), b.Buffer((qkvz_blk, 4, 1, 16), b.f32), b.Buffer((q.VD_T, 1, 16), b.f32)], {}, {}, False),
-    ("gdn_out_res", k_out_res, [b.Buffer((vh * (q.VD_T // 4), 4, 1, 16), b.bf16), b.Buffer((d_blk, vh * q.VD_T, 4, 16, 16), b.bfp8), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, tp == 2),
+    ("gdn_gated_rms", k_gdn_rms, [b.Buffer((vh, q.VD_T, 1, 16), dtypes.f32), b.Buffer((qkvz_blk, 4, 1, 16), dtypes.f32), b.Buffer((q.VD_T, 1, 16), dtypes.f32)], {}, {}, False),
+    ("gdn_out_res", k_out_res, [b.Buffer((vh * (q.VD_T // 4), 4, 1, 16), dtypes.bf16), b.Buffer((d_blk, vh * q.VD_T, 4, 16, 16), dtypes.bfp8), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, tp == 2),
     *mlp,
   ]
 
   attn_layer = [
-    ("in_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), b.f32), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, False),
-    ("qkvg_gemv_bfp8", k_qkvg, [b.Buffer((d_blk, 4, 1, 16), b.bf16), b.Buffer((qkvg_blk, dt, 4, 16, 16), b.bfp8)], {}, {}, False),
+    ("in_norm", k_rms, [b.Buffer((d_blk, 4, 1, 16), dtypes.f32), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, False),
+    ("qkvg_gemv_bfp8", k_qkvg, [b.Buffer((d_blk, 4, 1, 16), dtypes.bf16), b.Buffer((qkvg_blk, dt, 4, 16, 16), dtypes.bfp8)], {}, {}, False),
     ("qk_partial_rope", k_qk_rope, [
-      b.Buffer((qkvg_blk, 4, 1, 16), b.f32), b.Buffer((hd_t, 1, 16), b.f32), b.Buffer((hd_t, 1, 16), b.f32),
-      b.Buffer((max_blk * 16, q.ROPE_HALF_T, 1, 16), b.f32), b.Buffer((max_blk * 16, q.ROPE_HALF_T, 1, 16), b.f32), pos,
+      b.Buffer((qkvg_blk, 4, 1, 16), dtypes.f32), b.Buffer((hd_t, 1, 16), dtypes.f32), b.Buffer((hd_t, 1, 16), dtypes.f32),
+      b.Buffer((max_blk * 16, q.ROPE_HALF_T, 1, 16), dtypes.f32), b.Buffer((max_blk * 16, q.ROPE_HALF_T, 1, 16), dtypes.f32), pos,
     ], {}, {"pos": pos}, False),
     ("kv_cache_append", k_kv_upd, [
-      b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), b.bf16), b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), b.bf16),
-      b.Buffer((nqk, n_chunks, 4, 1, 16), b.bf16), b.Buffer((qkvg_blk, 4, 1, 16), b.f32),
-      b.Buffer((16, 16, 16), b.f32), pos,
+      b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), dtypes.bf16), b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
+      b.Buffer((nqk, n_chunks, 4, 1, 16), dtypes.bf16), b.Buffer((qkvg_blk, 4, 1, 16), dtypes.f32),
+      b.Buffer((16, 16, 16), dtypes.f32), pos,
     ], {}, {"pos": pos}, False),
     ("gqa_gated_attend", k_attend, [
-      b.Buffer((nqk, n_chunks, 4, 1, 16), b.bf16), b.Buffer((qkvg_blk, 4, 1, 16), b.f32),
-      b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), b.bf16), b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), b.bf16),
-      b.Buffer((17, 1, 16), b.f32), pos,
+      b.Buffer((nqk, n_chunks, 4, 1, 16), dtypes.bf16), b.Buffer((qkvg_blk, 4, 1, 16), dtypes.f32),
+      b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), dtypes.bf16), b.Buffer((max_blk, h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
+      b.Buffer((17, 1, 16), dtypes.f32), pos,
     ], {}, {"pos": pos}, False),
-    ("attn_out_res", k_out_res, [b.Buffer((h_q * n_chunks, 4, 1, 16), b.bf16), b.Buffer((d_blk, h_q * hd_t, 4, 16, 16), b.bfp8), b.Buffer((d_blk, 4, 1, 16), b.f32)], {}, {}, tp == 2),
+    ("attn_out_res", k_out_res, [b.Buffer((h_q * n_chunks, 4, 1, 16), dtypes.bf16), b.Buffer((d_blk, h_q * hd_t, 4, 16, 16), dtypes.bfp8), b.Buffer((d_blk, 4, 1, 16), dtypes.f32)], {}, {}, tp == 2),
     *mlp,
   ]
   return gdn_layer, attn_layer

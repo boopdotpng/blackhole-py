@@ -1,5 +1,6 @@
 """Plain builders fn(g, *inputs, **options). Launch with bh.kernel(fn, cores=..., **options)(*buffers, **scalars)."""
 import tinybh as bh
+from tinybh import dtypes
 
 
 def matmul_peak(g, a, b, *, slab=8, slab_last=80, b_stages=5, a_stages=6, fidelity=4):
@@ -9,8 +10,8 @@ def matmul_peak(g, a, b, *, slab=8, slab_last=80, b_stages=5, a_stages=6, fideli
   if (cols, rows) != c.grid.shape or b.shape[2] != kt: raise ValueError("incompatible grid or K")
   row_root = (c.y % c.row.size, c.y)
   col_root = (c.x, (c.x + 1) % c.col.size)
-  partial = g.l1((rm, rn, 64, 64), bh.bf16)
-  out = g.dram((c.count, rm, rn, 64, 64), bh.bf16)
+  partial = g.l1((rm, rn, 64, 64), dtypes.bf16)
+  out = g.dram((c.count, rm, rn, 64, 64), dtypes.bf16)
   for span in g.blocks(kt, slab, last=slab_last):
     right = b[c.x, :, span].mcast(to=c.col, root=col_root, depth=1 if span.last else b_stages)
     for r in g.loop(rm):
@@ -59,7 +60,7 @@ def two_products(g, x, y, *, trips, share_a=False):
 
 def attn_fwd(g, q, k, v, *, phases=3):
   bs, st, hq, hdt = q.shape[:-2]
-  out, lse = g.dram(q), g.dram((bs, st, hq, 16, 16), bh.f32)
+  out, lse = g.dram(q), g.dram((bs, st, hq, 16, 16), dtypes.f32)
   for b, h in g.shard(bs, hq):
     hk = h // (hq // k.shape[2])
     keys, vals = k[b, :, hk].read(), v[b, :, hk].read()
@@ -75,7 +76,7 @@ def attn_fwd(g, q, k, v, *, phases=3):
         alpha = (carry.m - peak).exp()
         p = mask.where(0., (s - peak).exp())
         total = p.sum(over=bh.cols) + carry.l * alpha
-        weights = p.pack(bh.bf16)
+        weights = p.pack(dtypes.bf16)
         o = carry.o * alpha + weights.matmul(vals[kt], fidelity=phases)
         carry.next(m=peak, l=total, o=o)
       out[b, qt, h] = carry.o / carry.l

@@ -10,6 +10,7 @@ import ml_dtypes
 import numpy as np
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from tinybh.asm import RInst
 from tinybh.autogen import cfg
@@ -40,11 +41,11 @@ class Bandwidth:
     return max(self.issue, self.nbytes / (self.ports * L1_RATE))
 
 
-def pack_bound(faces, *, rows=16, dtype=bh.f32, row_major=False, start=0):
+def pack_bound(faces, *, rows=16, dtype=dtypes.f32, row_major=False, start=0):
   # One PACR reads up to four rows or four aligned faces. Last costs
   # two more cycles. E4M3 goes via the packer's 16-bit input path.
   pacrs = rows * ((start % 4 + faces + 3) // 4) if row_major else faces * ((rows + 3) // 4)
-  return Bandwidth(faces * rows * 16 * dtype.itemsize, pacrs * (1 if dtype is bh.fp8e4m3 else 2) + 2)
+  return Bandwidth(faces * rows * 16 * dtype.itemsize, pacrs * (1 if dtype is dtypes.fp8e4m3 else 2) + 2)
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,7 @@ def raw_transfer(card, graph, src, dest, faces, unpacking, trips):
   u, m, p = streams.unpack, streams.math, streams.pack
   up, pk = cfg.UNPACK[0], cfg.PACK
   size = faces * 256
-  bfp = {bh.bfp4: cfg.DF.BFP4_B, bh.bfp8: cfg.DF.BFP8_B}
+  bfp = {dtypes.bfp4: cfg.DF.BFP4_B, dtypes.bfp8: cfg.DF.BFP8_B}
   widen = src.dtype in bfp
   width = 1 if widen else 4
   u.cfg(up.x_dim(size), up.y_dim(1), up.z_dim(1), up.tile_x_dim[0](size), up.row_stride(16 * width),
@@ -305,7 +306,7 @@ def stepping(a, b, *, trips, fidelity, cyclic=False, strided=False):
 @dsl.kernel(cores=WORKERS)
 def overlapped(a, b, *, trips, k, negate=False):
   shape = (a.shape[1], b.shape[0])
-  total = bh.l1.empty((*shape, 16, 16), bh.f32)
+  total = bh.l1.empty((*shape, 16, 16), dtypes.f32)
   for i in bh.loop(trips):
     product = bh.zeros((*shape, 16, 16))
     for _ in bh.loop(k): product.mvmul(a[i % 2].unpack_b(), b.unpack_a())
@@ -331,7 +332,7 @@ def two_maps(x, *, trips):
 
 @dsl.kernel(cores=WORKERS)
 def format_switch(a, b, *, trips):
-  x, y = bh.l1.empty(a.shape), bh.l1.empty(b.shape, bh.f16)
+  x, y = bh.l1.empty(a.shape), bh.l1.empty(b.shape, dtypes.f16)
   a.unpack_dst().pack(to=x)
   b.unpack_dst().pack(to=y)
   for _ in bh.loop(trips - 1):
@@ -341,7 +342,7 @@ def format_switch(a, b, *, trips):
 
 
 @dsl.kernel(cores=WORKERS)
-def dynamic_k(a, b, *, trips: bh.i32[1:8193]):
+def dynamic_k(a, b, *, trips: dtypes.i32[1:8193]):
   acc = bh.zeros((4, 4, 16, 16))
   for _ in bh.loop(trips): acc.mvmul(a.unpack_b(), b.unpack_a())
   return acc.pack()
@@ -375,7 +376,7 @@ def accumulate(x, *, trips, dtype, reset=False, reread=False):
 
 
 @dsl.kernel(cores=WORKERS)
-def reset_then_store(x, *, trips: bh.i32[1:4097]):
+def reset_then_store(x, *, trips: dtypes.i32[1:4097]):
   # One trip skips the fold. Otherwise the final iteration leaves L1_Acc enabled.
   v = x.unpack_dst()
   total = bh.l1.empty(v.shape)
@@ -434,7 +435,7 @@ def two_products(x, y, *, trips, share_a=False):
 
 
 @dsl.kernel(cores=WORKERS)
-def nested_maps(x, *, trips: bh.i32[1:8194]):
+def nested_maps(x, *, trips: dtypes.i32[1:8194]):
   u, v = bh.var(x[:4].unpack_dst()), bh.var(x[4:].unpack_dst())
   for _ in bh.loop(trips):
     for _ in bh.loop(3): u.set(1. - u)
@@ -445,7 +446,7 @@ def nested_maps(x, *, trips: bh.i32[1:8194]):
 @dsl.kernel(cores=WORKERS)
 def residual_mma(a, b, bias, *, trips):
   residual = bias.unpack_dst()
-  total = bh.l1.empty((2, 4, 16, 16), bh.f32)
+  total = bh.l1.empty((2, 4, 16, 16), dtypes.f32)
   for i in bh.loop(trips):
     result = bh.zeros((2, 4, 16, 16))
     for _ in bh.loop(4): result.mvmul(a[i % 2].unpack_b(), b.unpack_a())
@@ -496,11 +497,11 @@ def shard(card, x, dtype, valid):
     i = col * card.grid.rows + row
     return i if i < WORKERS else None
 
-  if dtype in (bh.bfp4, bh.bfp8):
+  if dtype in (dtypes.bfp4, dtypes.bfp8):
     # Each face contributes 16 exponent bytes before the packed mantissas.
     raw = bh.Buffer.shard_l1(x, [card], worker)[0]
-    return raw.replace(shape=(*x.shape[1:-1], x.shape[-1] // (272 if dtype is bh.bfp8 else 144), 16, 16), dtype=dtype, layout=bh.TILED)
-  src = bh.Buffer.from_numpy(x.astype(np.float16) if dtype is bh.f16 else x, dtype, layout=bh.TILED, device=card)
+    return raw.replace(shape=(*x.shape[1:-1], x.shape[-1] // (272 if dtype is dtypes.bfp8 else 144), 16, 16), dtype=dtype, layout=bh.TILED)
+  src = bh.Buffer.from_numpy(x.astype(np.float16) if dtype is dtypes.f16 else x, dtype, layout=bh.TILED, device=card)
   return bh.Buffer.shard_l1(src, [card], worker)[0].replace(valid=valid)
 
 
@@ -511,7 +512,7 @@ def check(result, expected, rtol, atol):
     return
   for worker in range(WORKERS):
     actual = result.numpy(worker=worker, raw=True)
-    if result.dtype is bh.bf16:
+    if result.dtype is dtypes.bf16:
       actual = actual.view(ml_dtypes.bfloat16).astype(np.float32)
     if callable(expected):
       expected(actual, worker)
@@ -593,11 +594,11 @@ class TestRoofline(unittest.TestCase):
     def expected(n):
       return reference(n) if callable(reference) else reference
 
-    dtypes = input_dtype if isinstance(input_dtype, tuple) else (input_dtype,) * len(inputs)
+    dts = input_dtype if isinstance(input_dtype, tuple) else (input_dtype,) * len(inputs)
     for device in range(int(os.environ["TT_TEST_DEVICE"])):
       with self.subTest(device=device, kernel=name), bh.l1_scope():
         card = bh.device(device)
-        args = [shard(card, x, dt, valid) for x, dt in zip(inputs, dtypes, strict=True)]
+        args = [shard(card, x, dt, valid) for x, dt in zip(inputs, dts, strict=True)]
         # A second check at one step catches mistakes hidden by fixed points.
         check(op(*args, trips=1, **kwargs), expected(1), rtol, atol)
         def enqueue(graph, n, args=args):
@@ -611,13 +612,13 @@ class TestRoofline(unittest.TestCase):
           target = "issue"
         self.measure(name, device, enqueue, expected, trips, cycles, target, rtol if accumulated_rtol is None else accumulated_rtol, atol)
 
-  def control(self, name, x, expected, faces, read, bound, dtype=bh.f32):
+  def control(self, name, x, expected, faces, read, bound, dtype=dtypes.f32):
     for device in range(int(os.environ["TT_TEST_DEVICE"])):
       with self.subTest(device=device, kernel=name), bh.l1_scope():
         card = bh.device(device)
-        src = shard(card, x, dtype if read else bh.f32, None)
+        src = shard(card, x, dtype if read else dtypes.f32, None)
         def enqueue(graph, n, card=card, src=src):
-          dest = bh.Buffer.l1(bh.Buffer((faces, 16, 16), bh.f32 if read else dtype), device=card, cores=(1 << WORKERS) - 1)
+          dest = bh.Buffer.l1(bh.Buffer((faces, 16, 16), dtypes.f32 if read else dtype), device=card, cores=(1 << WORKERS) - 1)
           return raw_transfer(card, graph, src, dest, faces, read, n)
         self.measure(name, device, enqueue, lambda _: expected, 8192, bound, "bandwidth")
 
@@ -637,10 +638,10 @@ class TestRoofline(unittest.TestCase):
       for device in range(int(os.environ["TT_TEST_DEVICE"])):
         with self.subTest(device=device, kernel=name), bh.l1_scope():
           card = bh.device(device)
-          x = shard(card, a[:, :max(1, faces)], bh.bf16, None)
-          y = shard(card, b[:, :1], bh.bf16, None)
+          x = shard(card, a[:, :max(1, faces)], dtypes.bf16, None)
+          y = shard(card, b[:, :1], dtypes.bf16, None)
           def enqueue(graph, n, x=x, y=y, card=card, count=count, faces=faces):
-            dest = bh.Buffer.l1(bh.Buffer((count, 8, 16), bh.f32), device=card, cores=(1 << WORKERS) - 1)
+            dest = bh.Buffer.l1(bh.Buffer((count, 8, 16), dtypes.f32), device=card, cores=(1 << WORKERS) - 1)
             return raw_matrix(card, graph, x, y, dest, count, n, stream_b=bool(faces))
           self.measure(name, device, enqueue, lambda n, expected=expected: n * expected, 8192,
                        Steady(max(6, count, faces * 512 / L1_RATE)), "control")
@@ -656,9 +657,9 @@ class TestRoofline(unittest.TestCase):
       for device in range(int(os.environ["TT_TEST_DEVICE"])):
         with self.subTest(device=device, mode=mode), bh.l1_scope():
           card = bh.device(device)
-          src = shard(card, x, bh.f32, None)
+          src = shard(card, x, dtypes.f32, None)
           def enqueue(graph, n, card=card, src=src, mode=mode):
-            dest = bh.Buffer.l1(bh.Buffer((4, 16, 16), bh.f32), device=card, cores=(1 << WORKERS) - 1)
+            dest = bh.Buffer.l1(bh.Buffer((4, 16, 16), dtypes.f32), device=card, cores=(1 << WORKERS) - 1)
             return raw_pipeline(card, graph, src, dest, mode, n)
           ref = np.broadcast_to(expected, x.shape)
           self.measure(f"raw SFPU {mode}", device, enqueue, lambda _, ref=ref: ref, 4096, Steady(4 * issue + 6), "control")
@@ -674,9 +675,9 @@ class TestRoofline(unittest.TestCase):
         for device in range(int(os.environ["TT_TEST_DEVICE"])):
           with self.subTest(device=device, mode=mode, faces=faces), bh.l1_scope():
             card = bh.device(device)
-            src = shard(card, x, bh.f32, None)
+            src = shard(card, x, dtypes.f32, None)
             def enqueue(graph, trips, card=card, src=src, faces=faces, mode=mode):
-              dest = bh.Buffer.l1(bh.Buffer((faces, 16, 16), bh.f32), device=card, cores=(1 << WORKERS) - 1)
+              dest = bh.Buffer.l1(bh.Buffer((faces, 16, 16), dtypes.f32), device=card, cores=(1 << WORKERS) - 1)
               return raw_pipeline(card, graph, src, dest, mode, trips)
             self.measure(f"raw {mode} {faces}f", device, enqueue, lambda _, x=x: x, 8192, Steady(cost), "control")
 
@@ -690,7 +691,7 @@ class TestRoofline(unittest.TestCase):
     for height, m, n, phases in itertools.product((1, 2, 8, 16), range(1, 5), range(1, 5), range(1, 5)):
       product[..., 0, 0] = sum((1, 1 / 32, 1 / 128, 1 / 4096)[:phases])
       expected = product[:, :m, :n, :height]
-      self.profile(f"{m}x{n} {height}r phase {phases}", matmul, bh.bf16, (a[:, :m, :height], b[:, :n]),
+      self.profile(f"{m}x{n} {height}r phase {phases}", matmul, dtypes.bf16, (a[:, :m, :height], b[:, :n]),
                    lambda t, expected=expected: expected * t, 2048 if phases == 4 else 8192,
                    matrix_bound(m, n, height, phases), fidelity=phases)
 
@@ -702,16 +703,16 @@ class TestRoofline(unittest.TestCase):
       def ref(n, products=products):
         q, r = divmod(n, products.shape[1])
         return products.sum(1) * q + products[:, :r].sum(1)
-      self.profile(f"irregular K{k}", irregular, bh.bf16, (a, b), ref, 8191, Steady(32, 66 if k == 5 else 72))
+      self.profile(f"irregular K{k}", irregular, dtypes.bf16, (a, b), ref, 8191, Steady(32, 66 if k == 5 else 72))
 
   def test_conversion(self):
     x = np.random.default_rng(19).integers(-8, 9, (WORKERS, 4, 16, 16)).astype(np.float32) / 8
-    self.profile("single BF16", reload, bh.bf16, (x[:, :1],), x[:, :1], 8192, Steady(512 / L1_RATE, 4.5), fn=bh.L1.unpack_dst)
-    for dt in (bh.f16, bh.f32, bh.fp8e4m3):
-      data = x.astype(ml_dtypes.float8_e4m3fn).view(np.uint8) if dt is bh.fp8e4m3 else x
-      cost = Bandwidth(4096) if dt is bh.f32 else Steady(32 * 3 + 8, 118)
+    self.profile("single BF16", reload, dtypes.bf16, (x[:, :1],), x[:, :1], 8192, Steady(512 / L1_RATE, 4.5), fn=bh.L1.unpack_dst)
+    for dt in (dtypes.f16, dtypes.f32, dtypes.fp8e4m3):
+      data = x.astype(ml_dtypes.float8_e4m3fn).view(np.uint8) if dt is dtypes.fp8e4m3 else x
+      cost = Bandwidth(4096) if dt is dtypes.f32 else Steady(32 * 3 + 8, 118)
       self.profile(f"transpose {dt.name}", reload, dt, (data,), x.swapaxes(-2, -1), 8192, cost, fn=lambda v: v.unpack_dst(T=True))
-      if dt is bh.f32:
+      if dt is dtypes.f32:
         continue
       # Two eight-row moves per face. Correction uses load, multiply and store per group.
       self.profile(f"single {dt.name}", reload, dt, (data[:, :1],), x[:, :1], 8192, Steady(2 + 8 * 3, 40), fn=bh.L1.unpack_dst)
@@ -720,22 +721,22 @@ class TestRoofline(unittest.TestCase):
 
   def test_l1_rings(self):
     x = np.random.default_rng(52).normal(size=(WORKERS, 4, 16, 16)).astype(np.float32)
-    for dtype in (bh.f32, bh.bf16):
-      y = x if dtype is bh.f32 else x.astype(ml_dtypes.bfloat16).astype(np.float32)
+    for dtype in (dtypes.f32, dtypes.bf16):
+      y = x if dtype is dtypes.f32 else x.astype(ml_dtypes.bfloat16).astype(np.float32)
       # A dependent trip needs the transfer pair and 32 groups of negation.
       # Repeated BF16 rounding consumes three additional issues per group.
-      floor = pack_bound(4, dtype=dtype).cycles + 1024 * dtype.itemsize / L1_RATE + 32 * (3 if dtype is bh.f32 else 6)
+      floor = pack_bound(4, dtype=dtype).cycles + 1024 * dtype.itemsize / L1_RATE + 32 * (3 if dtype is dtypes.f32 else 6)
       for depth in (1, 2, 3):
         # The same BF16 programs have two measured timing plateaus, up to
         # 426.3/431.4/442 cycles respectively. Keep both below the limit.
-        limit = ((295, 316, 316) if dtype is bh.f32 else (427, 432, 442))[depth - 1]
-        self.profile(f"{dtype.name} ring {depth}", changing_store, bh.f32, (x,), lambda n, y=y: y * (-1) ** n,
+        limit = ((295, 316, 316) if dtype is dtypes.f32 else (427, 432, 442))[depth - 1]
+        self.profile(f"{dtype.name} ring {depth}", changing_store, dtypes.f32, (x,), lambda n, y=y: y * (-1) ** n,
                      8193, Steady(floor, limit), stages=depth, dtype=dtype)
 
   def test_changing_pack(self):
     x = np.random.default_rng(83).integers(-1, 2, (WORKERS, 2, 4, 16, 16)).astype(np.float32)
-    for dtype, trips, limit in ((bh.f32, 2047, 125), (bh.f16, 2047, 126), (bh.bf16, 251, 126)):
-      self.profile(f"changing {dtype.name}", changing_pack, bh.f32, (x,),
+    for dtype, trips, limit in ((dtypes.f32, 2047, 125), (dtypes.f16, 2047, 126), (dtypes.bf16, 251, 126)):
+      self.profile(f"changing {dtype.name}", changing_pack, dtypes.f32, (x,),
                    lambda n: x[:, 0] * ((n + 1) // 2) + x[:, 1] * (n // 2), trips,
                    Steady(4096 / L1_RATE + pack_bound(4, dtype=dtype).cycles, limit), dtype=dtype)
 
@@ -743,7 +744,7 @@ class TestRoofline(unittest.TestCase):
     rng = np.random.default_rng(201)
     a, b = rng.integers(-1, 2, (2, WORKERS, 4, 16, 16)).astype(np.float32)
     # Five maps on four faces, with independent constants and an RV loop.
-    self.profile("nested maps", nested_maps, bh.f32, (np.concatenate([a, b], axis=1),),
+    self.profile("nested maps", nested_maps, dtypes.f32, (np.concatenate([a, b], axis=1),),
                  lambda n: (1 - a if n % 2 else a, b), 2049, Steady(5 * 32 * 3, 558))
     bias = rng.integers(-1, 2, (WORKERS, 2, 4, 16, 16)).astype(np.float32)
     left = np.stack([a[:, :2], b[:, :2]], axis=1)
@@ -752,7 +753,7 @@ class TestRoofline(unittest.TestCase):
       return 4 * (products[:, 0] * ((n + 1) // 2) + products[:, 1] * (n // 2)) + n * bias
     # A live residual excludes private half rotation. Matrix work and
     # a two-input SFPU add (two loads, add, store) share Dst.
-    self.profile("MVMUL + residual", residual_mma, (bh.f16, bh.f16, bh.f32), (left, b, bias), ref, 513, Steady(4 * 64 + 64 * 4, 654))
+    self.profile("MVMUL + residual", residual_mma, (dtypes.f16, dtypes.f16, dtypes.f32), (left, b, bias), ref, 513, Steady(4 * 64 + 64 * 4, 654))
 
   def test_composition(self):
     x = np.random.default_rng(46).integers(-8, 9, (WORKERS, 4, 16, 16)).astype(np.float32) / 8
@@ -770,7 +771,7 @@ class TestRoofline(unittest.TestCase):
       ("four live faces", x, four_live, (a * b + c * d) * (a * c + b * d) + (a * d + b * c), 200),
     ):
       loose = fn is not four_live
-      self.profile(name, reload, bh.f32, (data,), expected, 2048, limit, fn=lambda v, fn=fn: fn(v.unpack_dst()),
+      self.profile(name, reload, dtypes.f32, (data,), expected, 2048, limit, fn=lambda v, fn=fn: fn(v.unpack_dst()),
                    rtol=0.06 if loose else 0, atol=0.02 if loose else 0)
 
   def test_matmul(self):
@@ -779,13 +780,13 @@ class TestRoofline(unittest.TestCase):
     product = np.einsum("wmik,wnkj->wmnij", a, b)
     # Six independent Dst addresses at both eight and sixteen rows.
     for height in (8, 16):
-      self.profile(f"2x3 six Dst {height}r", matmul, bh.bf16, (a[:, :2, :height], b[:, :3]),
+      self.profile(f"2x3 six Dst {height}r", matmul, dtypes.bf16, (a[:, :2, :height], b[:, :3]),
                    lambda n, h=height: product[:, :2, :3, :h] * n, 8192, 6 * (height // 8) * 3)
-    self.profile("shared SrcB", two_products, bh.bf16, (a, b), lambda n: (product[:, :, :2] * n, product[:, :, 2:] * n), 4096, 32 * 3)
+    self.profile("shared SrcB", two_products, dtypes.bf16, (a, b), lambda n: (product[:, :, :2] * n, product[:, :, 2:] * n), 4096, 32 * 3)
 
-    self.profile("shared SrcA", two_products, bh.bf16, (a, b), lambda n: (product[:, :2] * n, product[:, 2:] * n), 4096, 32 * 3, share_a=True)
+    self.profile("shared SrcA", two_products, dtypes.bf16, (a, b), lambda n: (product[:, :2] * n, product[:, 2:] * n), 4096, 32 * 3, share_a=True)
     bits = tuple(v.astype(ml_dtypes.float8_e4m3fn).view(np.uint8) for v in (a, b))
-    self.profile("FP8 LoFi", matmul, bh.fp8e4m3, bits, lambda n: product * n, 4096, 32)
+    self.profile("FP8 LoFi", matmul, dtypes.fp8e4m3, bits, lambda n: product * n, 4096, 32)
 
     # Reserve one element in each output face for the four mantissa
     # contributions. Ternary data alone cannot detect a wrong phase step.
@@ -793,8 +794,8 @@ class TestRoofline(unittest.TestCase):
     a[..., 0, 0], b[..., 0, 0] = 1 + 1 / 128, 1 + 1 / 32
     product = np.einsum("wmik,wnkj->wmnij", a, b)
     terms = (1, 1 / 32, 1 / 128, 1 / 4096)
-    for dtype, height, fidelity, phases in [(bh.bf16, 16, 1, 1), (bh.bf16, 16, None, 3), (bh.f16, 16, None, 4),
-                                             (bh.f32, 16, None, 4), (bh.bf16, 8, 2, 2)]:
+    for dtype, height, fidelity, phases in [(dtypes.bf16, 16, 1, 1), (dtypes.bf16, 16, None, 3), (dtypes.f16, 16, None, 4),
+                                             (dtypes.f32, 16, None, 4), (dtypes.bf16, 8, 2, 2)]:
       product[..., 0, 0] = sum(terms[:phases])
       self.profile(
         f"{dtype.name} {height}r phase {phases}",
@@ -808,17 +809,17 @@ class TestRoofline(unittest.TestCase):
       )
 
     product[..., 0, 0] = sum(terms[:3])
-    self.profile("dynamic K", dynamic_k, bh.bf16, (a, b), lambda n: product * n, 4095, 96)
+    self.profile("dynamic K", dynamic_k, dtypes.bf16, (a, b), lambda n: product * n, 4095, 96)
 
-    for left, right, phases in [(bh.f16, bh.fp8e4m3, 2), (bh.fp8e4m3, bh.f16, 2), (bh.bf16, bh.f32, 4), (bh.f32, bh.bf16, 4)]:
+    for left, right, phases in [(dtypes.f16, dtypes.fp8e4m3, 2), (dtypes.fp8e4m3, dtypes.f16, 2), (dtypes.bf16, dtypes.f32, 4), (dtypes.f32, dtypes.bf16, 4)]:
       # SrcA narrow skips phase 1. SrcB narrow skips phase 2.
       x, y = a.copy(), b.copy()
-      if left is bh.fp8e4m3:
+      if left is dtypes.fp8e4m3:
         x[..., 0, 0] = 1
-      if right is bh.fp8e4m3:
+      if right is dtypes.fp8e4m3:
         y[..., 0, 0] = 1
       product = np.einsum("wmik,wnkj->wmnij", x, y)
-      data = tuple(v.astype(ml_dtypes.float8_e4m3fn).view(np.uint8) if dt is bh.fp8e4m3 else v for dt, v in [(left, x), (right, y)])
+      data = tuple(v.astype(ml_dtypes.float8_e4m3fn).view(np.uint8) if dt is dtypes.fp8e4m3 else v for dt, v in [(left, x), (right, y)])
       self.profile(f"{left.name} x {right.name}", matmul, (left, right), data, lambda n, product=product: product * n, 2048, 32 * phases)
 
   def test_k_stepping(self):
@@ -832,21 +833,21 @@ class TestRoofline(unittest.TestCase):
       def ref(trips, products=products):
         q, r = divmod(trips, products.shape[1])
         return products.sum(1) * q + products[:, :r].sum(1)
-      self.profile(f"LoFi K {m}x{n}", stepping, bh.bf16, (a, b), ref, 8191, 32, fidelity=1, cyclic=True)
+      self.profile(f"LoFi K {m}x{n}", stepping, dtypes.bf16, (a, b), ref, 8191, 32, fidelity=1, cyclic=True)
 
       if m == n:
-        self.profile("LoFi linear K", stepping, bh.bf16, (a, b), lambda t, length=n: ref(t * length), 127, n * 32, fidelity=1)
-        self.profile("LoFi strided K", stepping, bh.bf16, (a.swapaxes(1, 2), b), ref, 8191, 32, fidelity=1, cyclic=True, strided=True)
+        self.profile("LoFi linear K", stepping, dtypes.bf16, (a, b), lambda t, length=n: ref(t * length), 127, n * 32, fidelity=1)
+        self.profile("LoFi strided K", stepping, dtypes.bf16, (a.swapaxes(1, 2), b), ref, 8191, 32, fidelity=1, cyclic=True, strided=True)
 
     # A header per four faces. Vary the row exponent across K and both banks.
     def encode(x, dtype):
       scale = rng.integers(0, 2, (*x.shape[:-1], 1))
       mantissa = np.where(x < 0, 12, x * 4).astype(np.uint8)
-      data = mantissa << 4 if dtype is bh.bfp8 else mantissa[..., ::2] | (mantissa[..., 1::2] << 4)
+      data = mantissa << 4 if dtype is dtypes.bfp8 else mantissa[..., ::2] | (mantissa[..., 1::2] << 4)
       return np.concatenate(((scale + 127).astype(np.uint8).reshape(*x.shape[:2], -1),
                              data.reshape(*x.shape[:2], -1)), axis=-1), np.ldexp(x, scale)
 
-    for dt, phases in ((bh.bfp4, 1), (bh.bfp8, 2)):
+    for dt, phases in ((dtypes.bfp4, 1), (dtypes.bfp8, 2)):
       a, x = encode(values(128), dt)
       b, y = encode(values(128), dt)
       product = np.einsum("wkmij,wknjl->wmnil", x, y)
@@ -864,60 +865,60 @@ class TestRoofline(unittest.TestCase):
       cycles = 32 * m * k
       if m == 4:
         cycles = Steady(max(cycles, pack_bound(m * 4).cycles), 167 if k == 1 else cycles + 13)
-      self.profile(f"MVMUL {m}x4 K{k} + PACR", overlapped, bh.f16, inputs, ref, 513, cycles, k=k)
+      self.profile(f"MVMUL {m}x4 K{k} + PACR", overlapped, dtypes.f16, inputs, ref, 513, cycles, k=k)
 
     # The SFPU and FPU share Dst. Charge both schedules, with pack overlapped.
-    self.profile("MVMUL + neg + PACR", overlapped, bh.f16, (np.stack([a, b], axis=1), b),
+    self.profile("MVMUL + neg + PACR", overlapped, dtypes.f16, (np.stack([a, b], axis=1), b),
                  lambda n: -16 * (product * ((n + 1) // 2) + second * (n // 2)), 513, 128 * 16 + 128 * 3, k=16, negate=True)
 
   def test_two_maps(self):
     x = np.random.default_rng(45).normal(size=(WORKERS, 16, 16, 16)).astype(np.float32)
-    self.profile("two maps", two_maps, bh.f32, (x,), lambda n: ((-1) ** n * x[:, :8], abs(x[:, 8:])), TRIPS, 16 * 8 * 3)
+    self.profile("two maps", two_maps, dtypes.f32, (x,), lambda n: ((-1) ** n * x[:, :8], abs(x[:, 8:])), TRIPS, 16 * 8 * 3)
 
   def test_format_switch(self):
     x, y = np.random.default_rng(44).integers(-1, 2, (2, WORKERS, 4, 16, 16)).astype(np.float32)
-    self.profile("format switch", format_switch, (bh.bf16, bh.f32), (x, y), lambda n: (x * n, y * n), 2048, 377.5)
+    self.profile("format switch", format_switch, (dtypes.bf16, dtypes.f32), (x, y), lambda n: (x * n, y * n), 2048, 377.5)
 
   def test_control(self):
     x = np.random.default_rng(27).integers(-8, 9, (WORKERS, 8, 16, 16)).astype(np.float32)
-    self.profile("parallel copies", swap, bh.f32, (x,), lambda n: (x[:, 4:], x[:, :4]) if n % 2 else (x[:, :4], x[:, 4:]), 4097, 262)
+    self.profile("parallel copies", swap, dtypes.f32, (x,), lambda n: (x[:, 4:], x[:, :4]) if n % 2 else (x[:, :4], x[:, 4:]), 4097, 262)
     # Negate, add one, negate, add one is the identity after four trips.
     self.profile(
-      "cond", branch, bh.f32, (x[:, :4],), lambda n: (-x[:, :4], 1 - x[:, :4], x[:, :4] - 1, x[:, :4])[(n - 1) % 4], 4099, 241
+      "cond", branch, dtypes.f32, (x[:, :4],), lambda n: (-x[:, :4], 1 - x[:, :4], x[:, :4] - 1, x[:, :4])[(n - 1) % 4], 4099, 241
     )
 
   def test_accumulate(self):
     x = np.random.default_rng(53).integers(-1, 2, (WORKERS, 4, 16, 16)).astype(np.float32)
     # Bound the number of updates so +/-1 remains exact in the accumulator.
     for name, dtype, trips, cost, options in [
-      ("pack add", bh.f32, 4096, pack_bound(4), {}),
-      ("pack add + read", bh.f32, 4096, pack_bound(4), {"reread": True}),
-      ("pack add fp16", bh.f16, 2048, pack_bound(4, dtype=bh.f16), {}),
-      ("pack reset", bh.f32, 4096, 53, {"reset": True}),
-      ("pack reset bf16", bh.bf16, 251, 61.5, {"reset": True}),
+      ("pack add", dtypes.f32, 4096, pack_bound(4), {}),
+      ("pack add + read", dtypes.f32, 4096, pack_bound(4), {"reread": True}),
+      ("pack add fp16", dtypes.f16, 2048, pack_bound(4, dtype=dtypes.f16), {}),
+      ("pack reset", dtypes.f32, 4096, 53, {"reset": True}),
+      ("pack reset bf16", dtypes.bf16, 251, 61.5, {"reset": True}),
     ]:
-      self.profile(name, accumulate, bh.f32, (x,), lambda n: x * n, trips, cost, dtype=dtype, **options)
+      self.profile(name, accumulate, dtypes.f32, (x,), lambda n: x * n, trips, cost, dtype=dtype, **options)
 
     full = np.random.default_rng(54).integers(-1, 2, (WORKERS, FACES, 16, 16)).astype(np.float32)
     # Repeated one-face updates have a different read-after-write cost
     # from a plain store. Keep a regression budget until it is modeled.
-    self.profile("pack add 1f", accumulate, bh.f32, (full[:, :1],), lambda n: full[:, :1] * n, 8192, 10.65, dtype=bh.f32)
+    self.profile("pack add 1f", accumulate, dtypes.f32, (full[:, :1],), lambda n: full[:, :1] * n, 8192, 10.65, dtype=dtypes.f32)
     for faces in (2, 3, 8, 16):
       a = full[:, :faces]
-      self.profile(f"pack add {faces}f", accumulate, bh.f32, (a,), lambda n, a=a: a * n, 8192, pack_bound(faces), dtype=bh.f32)
+      self.profile(f"pack add {faces}f", accumulate, dtypes.f32, (a,), lambda n, a=a: a * n, 8192, pack_bound(faces), dtype=dtypes.f32)
 
     self.profile(
-      "reset then store", reset_then_store, bh.f32, (x,), lambda n: (x * max(n - 1, 1), x[:, 2] - x[:, 0]), 4096, 53
+      "reset then store", reset_then_store, dtypes.f32, (x,), lambda n: (x * max(n - 1, 1), x[:, 2] - x[:, 0]), 4096, 53
     )
 
   def test_pipeline(self):
     x = np.random.default_rng(31).integers(-4, 5, (WORKERS, 8, 16, 16)).astype(np.float32)
     for faces, raw, limit in ((1, 61, 67), (4, 110.5, 117), (8, 178, 186.5)):
       a = x[:, :faces]
-      self.profile(f"feedback {faces}f", roundtrip, bh.f32, (a,), a, 4096, Steady(raw, limit))
+      self.profile(f"feedback {faces}f", roundtrip, dtypes.f32, (a,), a, 4096, Steady(raw, limit))
     blocks = x.reshape(WORKERS, 2, 4, 16, 16)
     self.profile(
-      "dynamic L1 + zero", indexed_sum, bh.f32, (blocks,), lambda n: blocks[:, 0] * ((n + 1) // 2) + blocks[:, 1] * (n // 2), 2049, 205
+      "dynamic L1 + zero", indexed_sum, dtypes.f32, (blocks,), lambda n: blocks[:, 0] * ((n + 1) // 2) + blocks[:, 1] * (n // 2), 2049, 205
     )
 
   def test_short_faces(self):
@@ -925,11 +926,11 @@ class TestRoofline(unittest.TestCase):
     for height in (1, 2, 4, 8):
       a = x[:, :, :height]
       self.profile(
-        f"short {height}r", vector, bh.f32, (a,), lambda n, a=a: -a if n % 2 else a, TRIPS, 195 if height == 8 else 99, fn=lambda v: v * -1.0
+        f"short {height}r", vector, dtypes.f32, (a,), lambda n, a=a: -a if n % 2 else a, TRIPS, 195 if height == 8 else 99, fn=lambda v: v * -1.0
       )
-      self.profile(f"pack {height}r", store, bh.f32, (a,), a, 8192, pack_bound(FACES, rows=height))
+      self.profile(f"pack {height}r", store, dtypes.f32, (a,), a, 8192, pack_bound(FACES, rows=height))
       # One UNPACR per short face plus a shared Z reset.
-      self.profile(f"unpack {height}r", reload, bh.f32, (a,), a, 8192,
+      self.profile(f"unpack {height}r", reload, dtypes.f32, (a,), a, 8192,
                    Bandwidth(FACES * height * 64, 2 * FACES + 1), fn=bh.L1.unpack_dst)
 
   def test_unpack(self):
@@ -937,35 +938,35 @@ class TestRoofline(unittest.TestCase):
     x = rng.integers(-8, 9, (WORKERS, FACES, 16, 16)).astype(np.float32) / 4
     for n in (1, 2, 3, 4, 8, 16):
       a = x[:, :n]
-      self.profile(f"direct {n}f", reload, bh.f32, (a,), a, 8192, Bandwidth(n * 1024), fn=bh.L1.unpack_dst)
+      self.profile(f"direct {n}f", reload, dtypes.f32, (a,), a, 8192, Bandwidth(n * 1024), fn=bh.L1.unpack_dst)
     for n in (2, 3, 4):
       a, b = x[:, :n], x[:, n:2 * n]
-      self.profile(f"widen {n}f", reload, bh.bf16, (a,), a, 8192, Bandwidth(n * 512), fn=bh.L1.unpack_dst)
-      self.profile(f"ELWADD {n}f", reload, bh.bf16, (x[:, :2 * n],), a + b, 8192, Bandwidth(n * 1024, ports=2),
+      self.profile(f"widen {n}f", reload, dtypes.bf16, (a,), a, 8192, Bandwidth(n * 512), fn=bh.L1.unpack_dst)
+      self.profile(f"ELWADD {n}f", reload, dtypes.bf16, (x[:, :2 * n],), a + b, 8192, Bandwidth(n * 1024, ports=2),
                    fn=lambda v, n=n: bh.elwadd(v[:n].unpack_b(), v[n:].unpack_a()))
-    for dt in (bh.f16, bh.f32, bh.fp8e4m3):
+    for dt in (dtypes.f16, dtypes.f32, dtypes.fp8e4m3):
       data = x[:, :8]
-      if dt is bh.fp8e4m3:
+      if dt is dtypes.fp8e4m3:
         data = data.astype(ml_dtypes.float8_e4m3fn).view(np.uint8)
       # A raw paired E4M3 MOP takes 17 cycles, even with independent banks.
-      bound = Bandwidth(2048 * dt.itemsize, issue=17 if dt is bh.fp8e4m3 else 0, ports=2)
+      bound = Bandwidth(2048 * dt.itemsize, issue=17 if dt is dtypes.fp8e4m3 else 0, ports=2)
       self.profile(f"ELWADD {dt.name}", reload, dt, (data,), x[:, :4] + x[:, 4:8], 8192, bound,
                    fn=lambda v: bh.elwadd(v[:4].unpack_b(), v[4:].unpack_a()))
     a = x[:, :4]
-    self.profile("half widen", reload, bh.f16, (a,), a, 8192, 118, fn=bh.L1.unpack_dst)
-    self.profile("TF32 via A", reload, bh.f32, (a,), a, 8192, Bandwidth(4096), fn=lambda v: v.unpack_a().widen())
-    self.profile("transpose", reload, bh.bf16, (a,), a.swapaxes(-2, -1), 8192, Bandwidth(2048), fn=lambda v: v.unpack_dst(T=True))
+    self.profile("half widen", reload, dtypes.f16, (a,), a, 8192, 118, fn=bh.L1.unpack_dst)
+    self.profile("TF32 via A", reload, dtypes.f32, (a,), a, 8192, Bandwidth(4096), fn=lambda v: v.unpack_a().widen())
+    self.profile("transpose", reload, dtypes.bf16, (a,), a.swapaxes(-2, -1), 8192, Bandwidth(2048), fn=lambda v: v.unpack_dst(T=True))
     for pitch in (2, 3, 4):
       a = x[:, :4 * pitch].reshape(WORKERS, 4, pitch, 16, 16)
-      self.profile(f"pitch {pitch}", reload, bh.bf16, (a,), a[:, :, -1], 8192, Bandwidth(2048),
+      self.profile(f"pitch {pitch}", reload, dtypes.bf16, (a,), a[:, :, -1], 8192, Bandwidth(2048),
                    fn=lambda v, pitch=pitch: v[:, pitch - 1].unpack_dst())
 
   def test_integer_io(self):
     bits = np.random.default_rng(415).integers(0, 2**32, (WORKERS, FACES, 16, 16), dtype=np.uint32)
     # Both types use INT32 on silicon. Exercise each API with raw sign bits.
     signed = bits.view(np.int32)
-    self.profile("unpack i32", reload, bh.i32, (signed,), signed, 8192, Bandwidth(FACES * 1024), fn=bh.L1.unpack_dst)
-    self.profile("pack u32", store, bh.u32, (bits,), bits, 8192, pack_bound(FACES))
+    self.profile("unpack i32", reload, dtypes.i32, (signed,), signed, 8192, Bandwidth(FACES * 1024), fn=bh.L1.unpack_dst)
+    self.profile("pack u32", store, dtypes.u32, (bits,), bits, 8192, pack_bound(FACES))
 
   def test_low_precision(self):
     # Exercise partial groups as well as full four-face exponent sections.
@@ -976,7 +977,7 @@ class TestRoofline(unittest.TestCase):
       scale = rng.integers(-4, 5, (*m.shape[:-1], 1))
       x = np.ldexp(m.astype(np.float32) / 4, scale)
       mag = np.where(m < 0, 8 - m, m).astype(np.uint8)
-      for dtype, data in [(bh.bfp4, mag[..., ::2] | (mag[..., 1::2] << 4)), (bh.bfp8, mag << 4)]:
+      for dtype, data in [(dtypes.bfp4, mag[..., ::2] | (mag[..., 1::2] << 4)), (dtypes.bfp8, mag << 4)]:
         bits = np.concatenate(((scale + 127).astype(np.uint8).reshape(WORKERS, -1), data.reshape(WORKERS, -1)), axis=1)
         raw = bits.reshape(WORKERS, nf, -1, 16)
         # Two MOVA2D per face plus release, or four PACRs per face plus Last and exponent output.
@@ -984,49 +985,49 @@ class TestRoofline(unittest.TestCase):
         self.control(f"raw unpack {dtype.name} {nf}f", bits, x, nf, True, read, dtype)
         self.control(f"raw pack {dtype.name} {nf}f", x, raw, nf, False, write, dtype)
         self.profile(f"{dtype.name} {nf}f", reload, dtype, (bits,), x, 8192, read, fn=bh.L1.unpack_dst)
-        self.profile(f"pack {dtype.name} {nf}f", store, bh.f32, (x,), raw, 8192, write, dtype=dtype)
+        self.profile(f"pack {dtype.name} {nf}f", store, dtypes.f32, (x,), raw, 8192, write, dtype=dtype)
     bits = x.astype(ml_dtypes.float8_e4m3fn).view(np.uint8)
-    self.profile("fp8e4m3", reload, bh.fp8e4m3, (bits,), x, 4096, 118, fn=bh.L1.unpack_dst)
-    self.profile("pack fp8e4m3", store, bh.f32, (x,), bits, 8192, pack_bound(4, dtype=bh.fp8e4m3), dtype=bh.fp8e4m3)
+    self.profile("fp8e4m3", reload, dtypes.fp8e4m3, (bits,), x, 4096, 118, fn=bh.L1.unpack_dst)
+    self.profile("pack fp8e4m3", store, dtypes.f32, (x,), bits, 8192, pack_bound(4, dtype=dtypes.fp8e4m3), dtype=dtypes.fp8e4m3)
 
   def test_pack(self):
     x = np.random.default_rng(63).uniform(-3, 3, (WORKERS, FACES, 16, 16)).astype(np.float32)
     for n in (1, 2, 3, 4, 8, 16):
       a = x[:, :n]
-      self.profile(f"tiled {n}f", store, bh.f32, (a,), a, 8192, pack_bound(n))
+      self.profile(f"tiled {n}f", store, dtypes.f32, (a,), a, 8192, pack_bound(n))
     for name, n, options in [
       ("pack_relu", 8, {"relu": True}),
-      ("pack_f16", 8, {"dtype": bh.f16}),
-      ("pack_bf16", 8, {"dtype": bh.bf16}),
+      ("pack_f16", 8, {"dtype": dtypes.f16}),
+      ("pack_bf16", 8, {"dtype": dtypes.bf16}),
       ("row_major", 16, {"layout": bh.ROW_MAJOR}),
-      ("row_major_bf16", 8, {"layout": bh.ROW_MAJOR, "dtype": bh.bf16}),
+      ("row_major_bf16", 8, {"layout": bh.ROW_MAJOR, "dtype": dtypes.bf16}),
       ("row_major_tail", 3, {"layout": bh.ROW_MAJOR}),
       *((f"slice {start}", 8, {"start": start}) for start in (1, 2, 3, 4)),
       *((f"row_major_slice {start}", 8, {"layout": bh.ROW_MAJOR, "start": start}) for start in (1, 2, 3, 4)),
     ]:
       start = options.get("start", 0)
-      dtype = options.get("dtype", bh.f32)
+      dtype = options.get("dtype", dtypes.f32)
       cost = pack_bound(n - start, dtype=dtype, row_major=options.get("layout") is bh.ROW_MAJOR, start=start)
       y = x[:, start:n]
       if options.get("relu"):
         y = np.maximum(y, 0)
-      if options.get("dtype") is bh.bf16:
+      if options.get("dtype") is dtypes.bf16:
         y = y.astype(ml_dtypes.bfloat16).astype(np.float32)
-      if options.get("dtype") is bh.f16:
+      if options.get("dtype") is dtypes.f16:
         y = y.astype(np.float16)
       if options.get("layout") is bh.ROW_MAJOR:
         y = y.swapaxes(1, 2).reshape(WORKERS, 16, -1)
-      self.profile(name, store, bh.f32, (x[:, :n],), y, 8192, cost, **options)
+      self.profile(name, store, dtypes.f32, (x[:, :n],), y, 8192, cost, **options)
 
   def test_sum(self):
     x = np.random.default_rng(77).integers(-4, 5, (WORKERS, 8, 1, 16)).astype(np.float32)
     y = np.broadcast_to(x.sum((1, 3))[:, :, None], (WORKERS, 1, 16))
-    self.profile("sum_all", reload, bh.f32, (x,), y, 4096, 99.5, fn=lambda a: a.unpack_dst().sum())
+    self.profile("sum_all", reload, dtypes.f32, (x,), y, 4096, 99.5, fn=lambda a: a.unpack_dst().sum())
 
     # Nonzero padding makes a missing final-lane mask observable.
     padded = x.reshape(WORKERS, 1, 8, 1, 16)
     y = np.broadcast_to(x.reshape(WORKERS, -1)[:, :117].sum(1)[:, None, None], (WORKERS, 1, 16))
-    self.profile("masked sum", reload, bh.f32, (padded,), y, 4096, 115.5, valid=(1, 117), fn=lambda a: a.unpack_dst().sum())
+    self.profile("masked sum", reload, dtypes.f32, (padded,), y, 4096, 115.5, valid=(1, 117), fn=lambda a: a.unpack_dst().sum())
 
   def test_reduce_axes(self):
     x = np.random.default_rng(32).integers(-18, 15, (WORKERS, 4, 16, 16)).astype(np.float32)
@@ -1040,7 +1041,7 @@ class TestRoofline(unittest.TestCase):
       self.profile(
         f"{fn.__name__} rows {n}",
         reload,
-        bh.f32,
+        dtypes.f32,
         (a,),
         ref(a, axis=2, keepdims=True),
         4096,
@@ -1049,12 +1050,12 @@ class TestRoofline(unittest.TestCase):
       )
     for fn, ref, cost in [(bh.Dst.sum, np.sum, 254), (bh.Dst.max, np.max, 274)]:
       y = np.broadcast_to(ref(x, axis=(1, 2, 3))[:, None, None], (WORKERS, 1, 16))
-      self.profile(f"{fn.__name__} full", reload, bh.f32, (x,), y, 4096, cost, fn=lambda v, fn=fn: fn(v.unpack_dst()))
+      self.profile(f"{fn.__name__} full", reload, dtypes.f32, (x,), y, 4096, cost, fn=lambda v, fn=fn: fn(v.unpack_dst()))
     # Zero would be the wrong identity for an all-negative partial max.
     a = -abs(x[:, :1, :8].reshape(WORKERS, 1, 8, 1, 16)) - 1
     a[:, :, -1, :, 5:] = 10
     y = np.broadcast_to(a.reshape(WORKERS, -1)[:, :117].max(1)[:, None, None], (WORKERS, 1, 16))
-    self.profile("masked max", reload, bh.f32, (a,), y, 4096, 129.5, valid=(1, 117), fn=lambda v: v.unpack_dst().max())
+    self.profile("masked max", reload, dtypes.f32, (a,), y, 4096, 129.5, valid=(1, 117), fn=lambda v: v.unpack_dst().max())
 
   def test_broadcast(self):
     x = np.random.default_rng(33).integers(-8, 9, (WORKERS, 4, 16, 16)).astype(np.float32)
@@ -1065,28 +1066,28 @@ class TestRoofline(unittest.TestCase):
       ("column", x, lambda a: a.unpack_dst().bcast(col=0), x[..., :1], 461),
       ("scalar", x, lambda a: a.unpack_dst().bcast(row=6, col=0), x[:, :, 6:7, :1], 209.5),
     ]:
-      self.profile(name, reload, bh.f32, (data,), np.broadcast_to(ref, x.shape), 4096, cost, fn=fn)
+      self.profile(name, reload, dtypes.f32, (data,), np.broadcast_to(ref, x.shape), 4096, cost, fn=fn)
     y = np.broadcast_to(r[:, 0, :, 11:12], (WORKERS, 1, 16))
-    self.profile("elem", reload, bh.f32, (r,), y, 4096, 57.4, fn=lambda a: a[0].unpack_dst().bcast(col=11))
+    self.profile("elem", reload, dtypes.f32, (r,), y, 4096, 57.4, fn=lambda a: a[0].unpack_dst().bcast(col=11))
 
     def scale(a):
       v = a.unpack_dst()
       return v * v.sum()
 
-    self.profile("scale", reload, bh.f32, (r,), r * r.sum((1, 3), keepdims=True), 4096, 108.5, fn=scale)
+    self.profile("scale", reload, dtypes.f32, (r,), r * r.sum((1, 3), keepdims=True), 4096, 108.5, fn=scale)
 
   def test_dst(self):
     x = np.random.default_rng(31).integers(-18, 15, (WORKERS, 4, 16, 16)).astype(np.float32) / 4
 
     def saved(v):
       mask = v < 0.0
-      i = v.cast(bh.i32)
-      return bh.where(mask, abs(v), i.cast(bh.f32))
+      i = v.cast(dtypes.i32)
+      return bh.where(mask, abs(v), i.cast(dtypes.f32))
 
     def typed_stack(v):
-      i, mask = v.cast(bh.i32), v < 0.
+      i, mask = v.cast(dtypes.i32), v < 0.
       values = bh.stack(i[2], i[0])
-      return bh.where(bh.stack(mask[0], mask[2]), values.cast(bh.f32), 3.)
+      return bh.where(bh.stack(mask[0], mask[2]), values.cast(dtypes.f32), 3.)
 
     for name, fn, ref, cost in [
       ("typed stack", typed_stack, np.where(x[:, [0, 2]] < 0., np.trunc(x[:, [2, 0]]), 3.), 891.5),
@@ -1096,7 +1097,7 @@ class TestRoofline(unittest.TestCase):
       ("sum faces", sum, x.sum(1), 126.5),
       ("stack", lambda v: bh.stack(*(v[i] for i in (2, 0, 1))), x[:, [2, 0, 1]], 110),
     ]:
-      self.profile(name, reload, bh.f32, (x,), ref, 4096, cost, fn=lambda a, fn=fn: fn(a.unpack_dst()), rtol=1e-6)
+      self.profile(name, reload, dtypes.f32, (x,), ref, 4096, cost, fn=lambda a, fn=fn: fn(a.unpack_dst()), rtol=1e-6)
 
   def issue(self, name, x, fn, ref, cost, **tolerance):
     def reference(n):
@@ -1105,7 +1106,7 @@ class TestRoofline(unittest.TestCase):
         y = ref(y)
       return y
 
-    self.profile(name, vector, bh.f32, (x,), reference, TRIPS, FACES * 8 * cost, fn=fn, **tolerance)
+    self.profile(name, vector, dtypes.f32, (x,), reference, TRIPS, FACES * 8 * cost, fn=fn, **tolerance)
 
   def test_operators(self):
     x = np.random.default_rng(31).integers(-18, 15, (WORKERS, FACES, 16, 16)).astype(np.float32) / 4
@@ -1116,7 +1117,7 @@ class TestRoofline(unittest.TestCase):
       ("div scalar", lambda v: v / 2.0, lambda v: v / 2.0, 3),
       ("div", lambda v: v / (abs(v) + 1.0), lambda v: v / (abs(v) + 1.0), 9),
       ("reverse div", lambda v: 3.0 / (abs(v) + 1.0), lambda v: 3.0 / (abs(v) + 1.0), 9),
-      ("cast", lambda v: v.cast(bh.i32).cast(bh.f32), np.trunc, 13),
+      ("cast", lambda v: v.cast(dtypes.i32).cast(dtypes.f32), np.trunc, 13),
     ]:
       self.issue(name, x, fn, ref, cost, rtol=1e-5, atol=1e-7)
     for op in (operator.lt, operator.le, operator.gt, operator.ge, operator.eq, operator.ne):
@@ -1136,7 +1137,7 @@ class TestRoofline(unittest.TestCase):
       self.profile(
         fn.__name__,
         reload,
-        bh.f32,
+        dtypes.f32,
         (data,),
         ref(data),
         1024,
@@ -1149,7 +1150,7 @@ class TestRoofline(unittest.TestCase):
   def test_stochastic_rounding(self):
     # All values are halfway between two representable neighbors. Both
     # answers must occur. Reload to avoid accumulating hardware rounding bias.
-    for dt, step in [(bh.bf16, 2.0**-7), (bh.f16, 2.0**-10)]:
+    for dt, step in [(dtypes.bf16, 2.0**-7), (dtypes.f16, 2.0**-10)]:
       lo = 1 + np.random.default_rng(23).integers(0, 120, (WORKERS, FACES, 16, 16)).astype(np.float32) * step
 
       def check_neighbors(actual, worker, lo=lo, step=step):
@@ -1158,7 +1159,7 @@ class TestRoofline(unittest.TestCase):
       self.profile(
         f"stochastic {dt.name}",
         reload,
-        bh.f32,
+        dtypes.f32,
         (lo + step / 2,),
         lambda _, check_neighbors=check_neighbors: check_neighbors,
         2048,
@@ -1178,14 +1179,14 @@ class TestRoofline(unittest.TestCase):
         12,
       ),
       ("setexp", lambda v: bh.sfpu.setexp(v, 127), lambda v: np.frexp(v)[0] * 2, 3),
-      ("mantissa", lambda v: bh.sfpu.exman(v).cast(bh.f32), lambda v: np.abs(np.frexp(v)[0]) * 2.0**24, 5),
+      ("mantissa", lambda v: bh.sfpu.exman(v).cast(dtypes.f32), lambda v: np.abs(np.frexp(v)[0]) * 2.0**24, 5),
       ("maximum", lambda v: v.maximum(0.0), lambda v: np.maximum(v, 0.0), 4),
-      ("lane", lambda v: v + (bh.lane() & 1).cast(bh.f32), lambda v: v + (np.arange(16, dtype=np.int32) & 1).astype(np.float32), 9),
-      ("shift", lambda v: ((v.cast(bh.i32) << 1) >> 1).cast(bh.f32), np.trunc, 15),
+      ("lane", lambda v: v + (bh.lane() & 1).cast(dtypes.f32), lambda v: v + (np.arange(16, dtype=np.int32) & 1).astype(np.float32), 9),
+      ("shift", lambda v: ((v.cast(dtypes.i32) << 1) >> 1).cast(dtypes.f32), np.trunc, 15),
       ("predicated", lambda v: bh.where(v < 0.0, -v, v), np.abs, 8),
       (
         "bitcast",
-        lambda v: ((v.bitcast(bh.i32) ^ 0x800000) & 0x7FFFFFFF).bitcast(bh.f32),
+        lambda v: ((v.bitcast(dtypes.i32) ^ 0x800000) & 0x7FFFFFFF).bitcast(dtypes.f32),
         lambda v: ((v.view(np.int32) ^ 0x800000) & 0x7FFFFFFF).view(np.float32),
         4,
       ),
@@ -1257,7 +1258,7 @@ class TestRoofline(unittest.TestCase):
         y = y * 0.92431640625 + np.copysign(np.float32(0.00702667236328125), y)
       return y
 
-    self.profile("tanh_fast", vector, bh.f32, (x,), reference, TRIPS, FACES * 256 // 32, fn=fast(bh.tanh), atol=1e-6)
+    self.profile("tanh_fast", vector, dtypes.f32, (x,), reference, TRIPS, FACES * 256 // 32, fn=fast(bh.tanh), atol=1e-6)
 
 
 def tx(code):
@@ -1292,7 +1293,7 @@ class TestRooflineCodegen(unittest.TestCase):
 
     for rows in (1, 2, 4, 8, 16):
       with self.subTest(rows=rows):
-        words = tx(coords.lower(bh.l1((2, rows, 16), bh.i32)).assembly[MATH])
+        words = tx(coords.lower(bh.l1((2, rows, 16), dtypes.i32)).assembly[MATH])
         self.assertFalse(any(w.op in (O.REPLAY, O.MOP) for w in words))
         self.assertEqual([w.imm for w in words if w.op == O.SFPLOADI], [15, 63])
         offsets = [16 * f + j for f in (0, 1) for j in range(0, max(4, rows), 2)]
@@ -1314,7 +1315,7 @@ class TestRooflineCodegen(unittest.TestCase):
 
   def test_column_replay(self):
     @dsl.kernel(cores=1)
-    def cols(x: bh.l1((2, 16, 16), bh.i32)):
+    def cols(x: bh.l1((2, 16, 16), dtypes.i32)):
       return (x.unpack_dst() + bh.lane_col()).pack()
     code = cols.lower().assembly[MATH]
     words = tx(code)
@@ -1329,10 +1330,10 @@ class TestRooflineCodegen(unittest.TestCase):
     def constant(): return bh.splat(-0x1234567).pack()
 
     @dsl.kernel(cores=1)
-    def small(v: bh.i32[0:65536]): return bh.splat(v).pack()
+    def small(v: dtypes.i32[0:65536]): return bh.splat(v).pack()
 
     @dsl.kernel(cores=1)
-    def wide(v: bh.i32): return bh.splat(v, shape=(2, 8, 16)).pack()
+    def wide(v: dtypes.i32): return bh.splat(v, shape=(2, 8, 16)).pack()
 
     # Evaluate the RV32 patch sequence, including sign extension, before decoding the resulting words.
     def pushed(code, v):
@@ -1361,7 +1362,7 @@ class TestRooflineCodegen(unittest.TestCase):
 
   def test_splat_loop(self):
     @dsl.kernel(cores=1)
-    def accumulate(v: bh.i32[0:17]):
+    def accumulate(v: dtypes.i32[0:17]):
       a = bh.var(bh.splat(0))
       for i in bh.loop(10): a += bh.splat(i + v)
       return a.pack()
@@ -1370,10 +1371,10 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertFalse(any(w.op in (O.REPLAY, O.MOP) for w in tx(code)))
 
   def test_unpack_and_add(self):
-    for dtype in (bh.f32, bh.i32, bh.u32, bh.bf16, bh.f16, bh.fp8e4m3, bh.bfp4, bh.bfp8):
+    for dtype in (dtypes.f32, dtypes.i32, dtypes.u32, dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, dtypes.bfp4, dtypes.bfp8):
       with self.subTest(dtype=dtype):
         p = reload.lower(bh.l1((4, 16, 16), dtype), trips=8192, fn=bh.L1.unpack_dst)
-        direct = dtype in (bh.f32, bh.i32, bh.u32)
+        direct = dtype in (dtypes.f32, dtypes.i32, dtypes.u32)
         body = tx(inner_loop(p.assembly[UNPACK]))
         self.assertFalse(any(w.writes_cfg for w in body))
         self.assertEqual([w.set_dvalid for w in body if w.op == O.UNPACR], [int(not direct)])
@@ -1382,7 +1383,7 @@ class TestRooflineCodegen(unittest.TestCase):
         else:
           code = p.assembly[MATH]
           math = tx(inner_loop(code))
-          if dtype in (bh.f16, bh.fp8e4m3):
+          if dtype in (dtypes.f16, dtypes.fp8e4m3):
             self.assertEqual([w.addr_mod for w in math if w.op == O.MOVA2D], [1] * 7 + [2])
             self.assertIn(tt.SETRWC(release=1), math)
             self.assertIn(tt.MOP(template=1), math)  # SFPU exponent correction.
@@ -1394,7 +1395,7 @@ class TestRooflineCodegen(unittest.TestCase):
             self.assertEqual(move, tt.MOVA2D(rows=2, addr_mod=1))
             self.assertEqual(last, tt.MOVA2D(rows=2, addr_mod=2))
             self.assertEqual(other, last)
-    p = reload.lower(bh.l1((8, 16, 16), bh.bf16), trips=8192, fn=lambda a: bh.elwadd(a[:4].unpack_b(), a[4:].unpack_a()))
+    p = reload.lower(bh.l1((8, 16, 16), dtypes.bf16), trips=8192, fn=lambda a: bh.elwadd(a[:4].unpack_b(), a[4:].unpack_a()))
     self.assertEqual(tx(inner_loop(p.assembly[MATH])), [tt.MOP(template=1)])
     self.assertEqual(mop_config(p.assembly[MATH])[2], tt.replay_exec(7))
     self.assertEqual(mop_config(p.assembly[MATH])[5], tt.ELWADD(addr_mod=2, release=3))
@@ -1404,7 +1405,7 @@ class TestRooflineCodegen(unittest.TestCase):
   def test_matrix_phases(self):
     for m, n, height, phases in itertools.product(range(1, 5), range(1, 5), (1, 2, 8, 16), range(1, 5)):
       with self.subTest(m=m, n=n, height=height, phases=phases):
-        p = matmul.lower(bh.l1((m, height, 16), bh.bf16), bh.l1((n, 16, 16), bh.bf16), trips=17, fidelity=phases)
+        p = matmul.lower(bh.l1((m, height, 16), dtypes.bf16), bh.l1((n, 16, 16), dtypes.bf16), trips=17, fidelity=phases)
         code = p.assembly[MATH]
         words = tx(code)
         self.assertEqual(sum(w.op == O.MOP for w in words), 1)
@@ -1434,7 +1435,7 @@ class TestRooflineCodegen(unittest.TestCase):
       return product.pack()
 
     # A one-face negate runs inline, leaving the first matrix MOP resident.
-    tile = bh.l1((1, 16, 16), bh.bf16)
+    tile = bh.l1((1, 16, 16), dtypes.bf16)
     words = tx(reuse.lower(tile, tile).assembly[MATH])
     self.assertEqual(sum(w.op == O.REPLAY and w.record for w in words), 1)
     first, second = [i for i, w in enumerate(words) if w.op == O.MOP]
@@ -1443,16 +1444,16 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertIn(tt.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.SFPU), words[store + 1:second])
 
   def test_long_k_and_stepping(self):
-    tile = bh.l1((4, 16, 16), bh.bf16)
+    tile = bh.l1((4, 16, 16), dtypes.bf16)
     code = dynamic_k.lower(tile, tile, trips=4095).assembly[MATH]
     self.assertEqual(mop_config(code)[:2], [1, 3])
     self.assertEqual(tx(inner_loop(code)), [tt.MOP(template=1)])
     for dtype, left, right, cyclic, strided, steps in [
-      (bh.bf16, (64, 4), (64, 4), False, False, [1, 1]),
-      (bh.bf16, (64, 4), (64, 4), True, False, [0, 0]),
-      (bh.bf16, (4, 64), (64, 4), True, True, [17, 17, 17, 0, 0]),
-      (bh.bf16, (2, 4), (8, 4), True, False, []),  # Both UNPACRs use dynamic contexts.
-      (bh.bfp8, (128, 4), (128, 4), False, False, [0, 0]),
+      (dtypes.bf16, (64, 4), (64, 4), False, False, [1, 1]),
+      (dtypes.bf16, (64, 4), (64, 4), True, False, [0, 0]),
+      (dtypes.bf16, (4, 64), (64, 4), True, True, [17, 17, 17, 0, 0]),
+      (dtypes.bf16, (2, 4), (8, 4), True, False, []),  # Both UNPACRs use dynamic contexts.
+      (dtypes.bfp8, (128, 4), (128, 4), False, False, [0, 0]),
     ]:
       with self.subTest(dtype=dtype, left=left, cyclic=cyclic):
         p = stepping.lower(bh.l1((*left, 16, 16), dtype), bh.l1((*right, 16, 16), dtype), trips=8191,
@@ -1461,7 +1462,7 @@ class TestRooflineCodegen(unittest.TestCase):
         words = tx(code)
         self.assertFalse(any(w.op == O.WRCFG for w in words))
         self.assertEqual([w.steps for w in words if w.op == O.UNPACR], steps)
-        self.assertEqual(sum(w.op == O.CFGSHIFTMASK for w in words), 2 if dtype is bh.bfp8 else 0)
+        self.assertEqual(sum(w.op == O.CFGSHIFTMASK for w in words), 2 if dtype is dtypes.bfp8 else 0)
         self.assertEqual(sum(i.op == "push_word" for i in code), 2 if cyclic else 0)
         math = inner_loop(p.assembly[MATH])
         self.assertFalse(any(i.op == "sw" for i in math))
@@ -1471,7 +1472,7 @@ class TestRooflineCodegen(unittest.TestCase):
     for fn, length, loads in [(fast(bh.recip), 1, 1), (fast(bh.tanh), 1, 1), (fast(bh.sigmoid), 3, 1),
                               (fast(bh.silu), 3, 1), (fast(bh.gelu), 3, 1), (fast(bh.exp), 19, 16), (fast(bh.exp2), 19, 16)]:
       with self.subTest(fn=fn.__name__):
-        code = vector.lower(bh.l1((FACES, 16, 16), bh.f32), trips=TRIPS, fn=fn).assembly[MATH]
+        code = vector.lower(bh.l1((FACES, 16, 16), dtypes.f32), trips=TRIPS, fn=fn).assembly[MATH]
         words = tx(code)
         config = mop_config(code)
         self.assertEqual(config[:2], [TRIPS, FACES if loads == 16 else FACES * 8])
@@ -1494,14 +1495,14 @@ class TestRooflineCodegen(unittest.TestCase):
 
     for fn in (fast(bh.recip), fast(bh.exp), fast(bh.exp2), fast(bh.silu), fast(bh.sigmoid), fast(bh.gelu), fast(bh.tanh)):
       with self.subTest(fn=fn.__name__):
-        p = saved.lower(bh.l1((8, 16, 16), bh.f32), fn=fn)
+        p = saved.lower(bh.l1((8, 16, 16), dtypes.f32), fn=fn)
         op, = (o for o in p.ops if o.kind == "SFPU")
         self.assertNotEqual(p.placement[op.src[0].id].at, p.placement[op.dst[0].id].at)
         self.assertFalse(any(w.op == O.SFPLOADMACRO for w in tx(p.assembly[MATH])))
         self.assertEqual(tt.decode(mop_config(p.assembly[MATH])[5]).op, O.SFPSTORE)
 
   def test_fused_replay(self):
-    tile = bh.l1((FACES, 16, 16), bh.f32)
+    tile = bh.l1((FACES, 16, 16), dtypes.f32)
     for name, fn, _, budget, _ in FUSED_FAST:
       with self.subTest(fn=name):
         p = vector.lower(tile, trips=TRIPS, fn=fn)
@@ -1527,7 +1528,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual([w.op for w in words[start:start + 6]], [O.SFPLOAD] * 2 + [O.SFPMAD] * 2 + [O.SFPSTORE] * 2)
 
   def test_peeled_setup(self):
-    p = reload.lower(bh.l1((FACES, 16, 16), bh.f32), trips=1024, fn=lambda a: bh.exp(a.unpack_dst(), fast=True))
+    p = reload.lower(bh.l1((FACES, 16, 16), dtypes.f32), trips=1024, fn=lambda a: bh.exp(a.unpack_dst(), fast=True))
     for role in (UNPACK, MATH):
       body = inner_loop(p.assembly[role])
       self.assertFalse(any(i.op in ("sw", "push_word") for i in body))
@@ -1536,7 +1537,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual(sum(w.op == O.UNPACR for w in tx(inner_loop(p.assembly[UNPACK]))), 4)
 
   def test_dst_allocation(self):
-    p = overlapped.lower(bh.l1((2, 4, 16, 16), bh.f16), bh.l1((4, 16, 16), bh.f16), trips=513, k=16)
+    p = overlapped.lower(bh.l1((2, 4, 16, 16), dtypes.f16), bh.l1((4, 16, 16), dtypes.f16), trips=513, k=16)
     mma = next(o for o in p.ops if o.kind == "FPU")
     slot = p.placement[mma.dst[0].id]
     self.assertEqual((slot.at, slot.size, slot.depth), (0, 256, 2))
@@ -1547,7 +1548,7 @@ class TestRooflineCodegen(unittest.TestCase):
       self.assertIn(tt.MOP(template=1), body)
       self.assertFalse(any(w.op in (O.REPLAY, O.WRCFG) for w in body))
     for share_a in (True, False):
-      p = two_products.lower(bh.l1((4, 16, 16), bh.bf16), bh.l1((4, 16, 16), bh.bf16), trips=17, share_a=share_a)
+      p = two_products.lower(bh.l1((4, 16, 16), dtypes.bf16), bh.l1((4, 16, 16), dtypes.bf16), trips=17, share_a=share_a)
       products = [o for o in p.ops if o.kind == "FPU"]
       self.assertEqual([o.arg.release for o in products], [2 if share_a else 1, 3])
       self.assertEqual({p.placement[o.dst[0].id].at for o in products}, {0, 128})
@@ -1555,7 +1556,7 @@ class TestRooflineCodegen(unittest.TestCase):
 
   def test_resident_transfers(self):
     for n in (1, 2, 3, 4, 8, 16):
-      tile = bh.l1((n, 16, 16), bh.f32)
+      tile = bh.l1((n, 16, 16), dtypes.f32)
       with self.subTest(faces=n):
         p = reload.lower(tile, trips=8192, fn=bh.L1.unpack_dst)
         body = tx(inner_loop(p.assembly[UNPACK]))
@@ -1567,13 +1568,13 @@ class TestRooflineCodegen(unittest.TestCase):
         else:
           self.assertEqual(body, [tt.PACR(rows=15)] * (4 * n - 1) + [tt.PACR(rows=15, addr_mod=1, last=1)])
     # A row-major strip has a fixed Z and relocates W at the group boundary.
-    p = store.lower(bh.l1((8, 16, 16), bh.f32), trips=8192, start=1, layout=bh.ROW_MAJOR)
+    p = store.lower(bh.l1((8, 16, 16), dtypes.f32), trips=8192, start=1, layout=bh.ROW_MAJOR)
     body = tx(inner_loop(p.assembly[PACK]))
     self.assertEqual([w.value for w in body if w.op == O.SETADC], [1, 4] * 16)
     # Last clears Z. An unaligned tiled view still needs to restore it.
-    p = store.lower(bh.l1((8, 16, 16), bh.f32), trips=8192, start=2)
+    p = store.lower(bh.l1((8, 16, 16), dtypes.f32), trips=8192, start=2)
     self.assertEqual(tx(inner_loop(p.assembly[PACK]))[0], tt.SETADCZW(counters=tt.Adc.PACK, mask=5, ch0_z=2))
-    p = store.lower(bh.l1((8, 16, 16), bh.f32), trips=8192, dtype=bh.bf16)
+    p = store.lower(bh.l1((8, 16, 16), dtypes.f32), trips=8192, dtype=dtypes.bf16)
     self.assertFalse(any(o.kind == "SFPU" and o.scope for o in p.ops))
     self.assertTrue(all(w.op == O.PACR for w in tx(inner_loop(p.assembly[PACK]))))
 
@@ -1582,15 +1583,15 @@ class TestRooflineCodegen(unittest.TestCase):
     def changing(x, *, trips):
       v = bh.var(x.unpack_dst())
       for _ in bh.loop(trips):
-        v.pack(bh.bf16)
+        v.pack(dtypes.bf16)
         v.set(-v)
       return v.pack()
 
-    p = changing.lower(bh.l1((8, 16, 16), bh.f32), trips=17)
+    p = changing.lower(bh.l1((8, 16, 16), dtypes.f32), trips=17)
     self.assertTrue(any(o.kind == "SFPU" and o.arg.kind == "round_bf16" and o.scope for o in p.ops))
 
   def test_long_and_competing_replay(self):
-    tile = bh.l1((16, 16, 16), bh.f32)
+    tile = bh.l1((16, 16, 16), dtypes.f32)
     for fn, tail in ((bh.tanh, 4), (bh.gelu, 8)):
       code = vector.lower(tile, trips=TRIPS, fn=fn).assembly[MATH]
       self.assertEqual([w.length for w in tx(code) if w.op == O.REPLAY and w.record], [32])
@@ -1605,28 +1606,28 @@ class TestRooflineCodegen(unittest.TestCase):
 
     # Alternating short branches should not reprogram MOP_CFG or the
     # replay buffer each time the other arm executes.
-    code = branch.lower(bh.l1((4, 16, 16), bh.f32), trips=4099).assembly[MATH]
+    code = branch.lower(bh.l1((4, 16, 16), dtypes.f32), trips=4099).assembly[MATH]
     self.assertFalse(any(i.op == "sw" for i in inner_loop(code)))
     self.assertFalse(any(w.op == O.REPLAY for w in tx(inner_loop(code))))
 
   def test_feedback_and_accumulation(self):
     for faces in (1, 4, 8):
-      p = roundtrip.lower(bh.l1((faces, 16, 16), bh.f32), trips=4096)
+      p = roundtrip.lower(bh.l1((faces, 16, 16), dtypes.f32), trips=4096)
       self.assertFalse(tx(p.assembly[MATH]))
       loop_links = [o.arg for o in p.ops if o.kind == "SYNC" and o.scope]
       self.assertEqual([(s.src, s.dst, s.credits) for s in loop_links], [(PACK, UNPACK, 0), (UNPACK, PACK, 0)])
       self.assertTrue(any(w.op == O.UNPACR for w in tx(inner_loop(p.assembly[UNPACK]))))
       self.assertTrue(any(w.op in (O.PACR, O.MOP) for w in tx(inner_loop(p.assembly[PACK]))))
-    p = changing_store.lower(bh.l1((4, 16, 16), bh.f32), trips=4097, stages=2, dtype=bh.bf16)
+    p = changing_store.lower(bh.l1((4, 16, 16), dtypes.f32), trips=4097, stages=2, dtype=dtypes.bf16)
     self.assertTrue(any(o.kind == "SFPU" and o.scope and o.arg.kind == "round_bf16" for o in p.ops))
 
   def test_local_composition(self):
-    p = residual_mma.lower(bh.l1((2, 2, 16, 16), bh.f16), bh.l1((4, 16, 16), bh.f16), bh.l1((2, 4, 16, 16), bh.f32), trips=513)
+    p = residual_mma.lower(bh.l1((2, 2, 16, 16), dtypes.f16), bh.l1((4, 16, 16), dtypes.f16), bh.l1((2, 4, 16, 16), dtypes.f32), trips=513)
     mma = next(o for o in p.ops if o.kind == "FPU")
     self.assertEqual(p.placement[mma.dst[0].id].depth, 1)
     for fn in (rms_norm, softmax, four_live):
       rows = 16 if fn is four_live else 1
-      p = reload.lower(bh.l1((4, rows, 16), bh.f32), trips=2048, fn=lambda x, fn=fn: fn(x.unpack_dst()))
+      p = reload.lower(bh.l1((4, rows, 16), dtypes.f32), trips=2048, fn=lambda x, fn=fn: fn(x.unpack_dst()))
       self.assertFalse(any(o.kind == "PACK" and o.scope for o in p.ops))
       self.assertEqual(sum(o.kind == "PACK" for o in p.ops), 1)
       # Every trip stores its result, either inline or as the loop op of the MOP that runs a fused pass.
@@ -1635,14 +1636,14 @@ class TestRooflineCodegen(unittest.TestCase):
       self.assertIn(O.SFPSTORE, stores)
 
   def test_partial_rotation(self):
-    tile = bh.l1((4, 16, 16), bh.f16)
-    p = overlapped.lower(bh.l1((2, 2, 16, 16), bh.f16), tile, trips=513, k=16)
+    tile = bh.l1((4, 16, 16), dtypes.f16)
+    p = overlapped.lower(bh.l1((2, 2, 16, 16), dtypes.f16), tile, trips=513, k=16)
     mma = next(o for o in p.ops if o.kind == "FPU")
     slot = p.placement[mma.dst[0].id]
     self.assertEqual((slot.at, slot.size, slot.depth), (0, 256, 2))
     self.assertEqual([o.arg.credits for o in p.ops if o.kind == "SYNC" and o.arg.src == PACK], [1])
 
-    p = overlapped.lower(bh.l1((2, 4, 16, 16), bh.f16), tile, trips=513, k=16, negate=True)
+    p = overlapped.lower(bh.l1((2, 4, 16, 16), dtypes.f16), tile, trips=513, k=16, negate=True)
     epilogue = next(o for o in p.ops if o.kind == "SFPU" and o.arg.uses_sfpu)
     self.assertEqual(p.placement[epilogue.dst[0].id].depth, 2)
     body = inner_loop(p.assembly[MATH])
@@ -1661,7 +1662,7 @@ class TestRooflineCodegen(unittest.TestCase):
     self.assertEqual(p.placement[mma.dst[0].id].depth, 1)
 
   def test_l1_acc(self):
-    p = accumulate.lower(bh.l1((FACES, 16, 16), bh.f32), trips=4096, dtype=bh.f32)
+    p = accumulate.lower(bh.l1((FACES, 16, 16), dtypes.f32), trips=4096, dtype=dtypes.f32)
     code = p.assembly[PACK]
     self.assertFalse(any(w.writes_cfg for w in tx(inner_loop(code))))
     self.assertIn(tt.MOP(template=1), tx(inner_loop(code)))

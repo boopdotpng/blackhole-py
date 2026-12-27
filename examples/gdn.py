@@ -3,7 +3,7 @@ import argparse
 
 import numpy as np
 
-from tinybh import Buffer, TILED, cols, core, dram, exp, f32, log, loop, rsqrt, sigmoid, where
+from tinybh import Buffer, TILED, cols, core, dram, exp, dtypes, log, loop, rsqrt, sigmoid, where
 from tinybh.compiler.dsl import kernel
 
 
@@ -18,8 +18,8 @@ def dot(state, weights):
 
 
 @kernel(cores=16)
-def gdn_step_sfpu(state: dram((16, 4, 4, 16, 16), f32), q: dram((16, 4, 1, 16), f32), k: dram((16, 4, 1, 16), f32),
-                  v: dram((16, 4, 16, 16), f32), gates: dram((16, 1, 16), f32)):
+def gdn_step_sfpu(state: dram((16, 4, 4, 16, 16), dtypes.f32), q: dram((16, 4, 1, 16), dtypes.f32), k: dram((16, 4, 1, 16), dtypes.f32),
+                  v: dram((16, 4, 16, 16), dtypes.f32), gates: dram((16, 1, 16), dtypes.f32)):
   """One head per worker. Each state block holds 16 value rows by 64 keys."""
   h = core.id
   next_state, out = dram.empty(state), dram.empty(v)

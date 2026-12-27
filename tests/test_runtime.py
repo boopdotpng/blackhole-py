@@ -174,7 +174,7 @@ class TestWeights(unittest.TestCase):
     prog = Program.pack((entry, ret, ret, ret, ret), active=1, flags=PROG_DMA_ONLY, name="copy_word")
     card, g = tinybh.get_card(), CommandGraph()
     with tinybh.l1_scope():
-      out = [Buffer.l1((1, 16), tinybh.i32, card, layout=ROW_MAJOR, cores=1) for _ in range(2)]
+      out = [Buffer.l1((1, 16), dtypes.i32, card, layout=ROW_MAJOR, cores=1) for _ in range(2)]
       for i in range(2):
         src, = g.shard_l1(np.full((1, 16), 12345 + i, np.int32), [card], lambda r, x, y: () if x == y == 0 else None)
         g.exec(card, prog, [src.mem, out[i].mem], reads=[src.mem], writes=[out[i].mem])

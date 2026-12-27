@@ -8,7 +8,7 @@ Models are written in standard tinygrad `class Model` + `nn` syntax (`nn.Linear`
 each unique layer body once and keeps the outer model as an `Ops.CALL` DAG.
 
 ```python
-from tinybh import Tensor, function, lower_model, nn, param, i32
+from tinybh import Tensor, function, lower_model, nn, param, dtypes
 
 class Block:
   def __init__(self, d, f):
@@ -33,7 +33,7 @@ class Model:
       x = layer(x)
     return self.head(self.norm(x))
 
-tok = param(0, (32,), i32)
+tok = param(0, (32,), dtypes.i32)
 ref = lower_model(Model(), tok)
 ref.check(lower_model(Model(), tok))
 ```

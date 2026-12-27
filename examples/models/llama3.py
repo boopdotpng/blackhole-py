@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from tinybh import Tensor, bind_params, function, i32, nn, param
+from tinybh import Tensor, bind_params, function, dtypes, nn, param
 
 # Llama 3.2 1B hyperparameters
 LAYERS = 16
@@ -120,8 +120,8 @@ def loss(logits: Tensor, targets: Tensor) -> Tensor:
 
 def reference(length: int = 32, *, with_loss: bool = False) -> Tensor:
   """Symbolic Llama 3 1B reference graph for whole-model offline verification."""
-  tokens = param(0, (length,), i32)
-  targets = param(1, (length,), i32) if with_loss else None
+  tokens = param(0, (length,), dtypes.i32)
+  targets = param(1, (length,), dtypes.i32) if with_loss else None
   model = Llama3()
   bind_params(model, start=2 if with_loss else 1)
   logits = model(tokens)

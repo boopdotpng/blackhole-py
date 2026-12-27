@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from tinybh import compiler
 from tinybh.compiler import lower as select
@@ -14,7 +15,7 @@ from tinybh.compiler import lower as select
 
 def factory(scale):
   @dsl.kernel(cores=1)
-  def scaled(x: bh.l1((1, 16, 16), bh.f32)):
+  def scaled(x: bh.l1((1, 16, 16), dtypes.f32)):
     return (x.unpack_dst() * scale).pack()
 
   return scaled
@@ -29,7 +30,7 @@ class TestKernelCache(unittest.TestCase):
 
   def test_identical_trace(self):
     @dsl.kernel(cores=1)
-    def renamed(x: bh.l1((1, 16, 16), bh.f32)):
+    def renamed(x: bh.l1((1, 16, 16), dtypes.f32)):
       return (x.unpack_dst() * 2.0).pack()
 
     first = factory(2.0).lower()
@@ -51,7 +52,7 @@ class TestKernelCache(unittest.TestCase):
       return x * factor
 
     @dsl.kernel(cores=1)
-    def scaled(x: bh.l1((1, 16, 16), bh.f32)):
+    def scaled(x: bh.l1((1, 16, 16), dtypes.f32)):
       return helper(x.unpack_dst()).pack()
 
     stable = factory(7.0)
@@ -70,7 +71,7 @@ class TestKernelCache(unittest.TestCase):
 
   def test_specialization(self):
     @dsl.kernel(cores=1)
-    def indexed(x: bh.dram((8, 16, 16), bh.f32), pos: bh.i32[0:8]):
+    def indexed(x: bh.dram((8, 16, 16), dtypes.f32), pos: dtypes.i32[0:8]):
       out = bh.dram.empty((1, 16, 16))
       out[0] = x[pos].read()
       return out
@@ -101,11 +102,12 @@ class TestKernelCache(unittest.TestCase):
   def test_new_process(self):
     code = """
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from tinybh.compiler import lower as select
 import sys
 @dsl.kernel(cores=1)
-def run(x: bh.l1((1, 16, 16), bh.f32)):
+def run(x: bh.l1((1, 16, 16), dtypes.f32)):
   return (x.unpack_dst() * 3.0).pack()
 if len(sys.argv) > 1:
   def miss(*args): raise AssertionError("unexpected cache miss")

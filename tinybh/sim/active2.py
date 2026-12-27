@@ -6,10 +6,11 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from ..runtime.abi import WALL_CLOCK_HZ
 from ..tools import viz
 
-_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f16, "fp8": b.fp8e4m3}
+_DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 
 
 # =============================================================================
@@ -23,7 +24,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gv_res(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), b.f32)):
+    def gv_res(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), dtypes.f32)):
       nb, K, _ = W.tiles
       out = res
       grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -40,7 +41,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gv_dual(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
+    def gv_dual(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
       nb, _, K, _ = W.tiles
       out = b.dram.empty((nb, 4, 1, 16), dt_o)
       grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -61,7 +62,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
     return gv_dual
 
   @b.kernel(cores=cores)
-  def gv_basic(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
+  def gv_basic(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
     nb, K, _ = W.tiles
     out = b.dram.empty((nb, 4, 1, 16), dt_o)
     grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -79,11 +80,11 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
 
 def _gemv_wide_k_params(r):
   k = _make_gemv_wide_k(r["cores"], r["w_dt"], r["out_dt"], r["slab"], r["fidelity"], r["stages"], r["mode"], r["hoist_mcast"])
-  x = b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16)
+  x = b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16)
   if r["mode"] == "dual":
     return k, [x, b.Buffer((r["nb"], 2, r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
   if r["mode"] == "res":
-    return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4, 1, 16), b.f32)], {}
+    return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4, 1, 16), dtypes.f32)], {}
   return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
 
 
@@ -155,12 +156,12 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
       for t in b.loop(trips):
         v = X[c, t].read(depth=stages).unpack_dst()
         s_acc += v * v
-      part = s_acc.sum(over=b.cols).pack(dtype=b.f32)
+      part = s_acc.sum(over=b.cols).pack(dtype=dtypes.f32)
       g = part.gather(root=(0, 0), at=c, count=cores)
       with b.when(c == 0):
         tot = b.zeros((faces, face_rows, 16))
         for i in b.loop(cores): tot += g[i].unpack_dst()
-        scale_l1 = b.rsqrt(tot * (1.0 / (cores * trips * 16.0)) + 1e-5).pack(dtype=b.f32)
+        scale_l1 = b.rsqrt(tot * (1.0 / (cores * trips * 16.0)) + 1e-5).pack(dtype=dtypes.f32)
       # Broadcast root scalar back to all cores!
       sc_all = scale_l1.multicast(noc=noc_id)
       for t in b.loop(trips):
@@ -179,7 +180,7 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
       c = b.core.id
       acc = b.zeros((faces, face_rows, 16))
       for t in b.loop(trips): acc.mvmul(X[c, t].read(depth=stages).unpack_b(), W[c, t].read(depth=stages).unpack_a(), fidelity=1)
-      part = acc.pack(dtype=b.f32)
+      part = acc.pack(dtype=dtypes.f32)
       g = part.gather(root=(0, 0), at=c, count=cores)
       with b.when(c == 0):
         tot = b.zeros((faces, face_rows, 16))
@@ -191,31 +192,31 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
   # mode == "gather_softmax": cross-core max + exp + sum (like CE/vocab merge across cores!)
   @b.kernel(cores=cores)
   def gb_softmax(X):
-    out_m = b.dram.empty((1, faces, face_rows, 16), b.f32)
-    out_s = b.dram.empty((1, faces, face_rows, 16), b.f32)
+    out_m = b.dram.empty((1, faces, face_rows, 16), dtypes.f32)
+    out_s = b.dram.empty((1, faces, face_rows, 16), dtypes.f32)
     c = b.core.id
     m_loc = b.full((faces, face_rows, 16), -100.0)
     for t in b.loop(trips):
       mc = X[c, t].read(depth=stages).unpack_dst().max(over=b.cols)
       m_loc.set(b.where(mc > m_loc, mc, m_loc))
-    pm = m_loc.pack(dtype=b.f32)
+    pm = m_loc.pack(dtype=dtypes.f32)
     gm = pm.gather(root=(0, 0), at=c, count=cores)
     with b.when(c == 0):
       m_all = b.full((faces, face_rows, 16), -100.0)
       for i in b.loop(cores):
         mc = gm[i].unpack_dst()
         m_all.set(b.where(mc > m_all, mc, m_all))
-      m_l1 = m_all.pack(dtype=b.f32)
+      m_l1 = m_all.pack(dtype=dtypes.f32)
       out_m[0] = m_l1
     m_bc = m_l1.multicast(noc=noc_id)
     s_loc = b.zeros((faces, face_rows, 16))
     for t in b.loop(trips): s_loc += b.exp(X[c, t].read(depth=stages).unpack_dst() - m_bc.unpack_dst().bcast(row=0)).sum(over=b.cols)
-    ps = s_loc.pack(dtype=b.f32)
+    ps = s_loc.pack(dtype=dtypes.f32)
     gs = ps.gather(root=(0, 0), at=c, count=cores)
     with b.when(c == 0):
       s_all = b.zeros((faces, face_rows, 16))
       for i in b.loop(cores): s_all += gs[i].unpack_dst()
-      out_s[0] = s_all.pack(dtype=b.f32)
+      out_s[0] = s_all.pack(dtype=dtypes.f32)
     return out_m, out_s
   return gb_softmax
 
@@ -227,7 +228,7 @@ def _gather_bcast_params(r):
   if r["mode"] == "gather_bcast_norm":
     return k, [b.Buffer((r["cores"], r["trips"], f, fr, 16), d), b.Buffer((r["cores"], r["trips"], f, fr, 16), d)], {}
   if r["mode"] == "gather_ksplit":
-    return k, [b.Buffer((r["cores"], r["trips"], 1, fr, 16), b.bf16), b.Buffer((r["cores"], r["trips"], f, 16, 16), b.bf16)], {}
+    return k, [b.Buffer((r["cores"], r["trips"], 1, fr, 16), dtypes.bf16), b.Buffer((r["cores"], r["trips"], f, 16, 16), dtypes.bf16)], {}
   return k, [b.Buffer((r["cores"], r["trips"], f, fr, 16), d)], {}
 
 
@@ -278,8 +279,8 @@ def _make_deep_chunk_attn(cores, mode, unroll_k, hd_tiles, kv_dt, stages, with_g
   if mode == "multi_chunk_dec":
     # Unrolled multi-chunk online softmax decode (creates N=150..350 nodes & 50..100 SYNCs, like kv_attend!)
     @b.kernel(cores=cores)
-    def deep_dec(Q, K_cache, V_cache, pos: b.i32[1:513]):
-      out = b.dram.empty((cores, hd_tiles, 1, 16), b.f32)
+    def deep_dec(Q, K_cache, V_cache, pos: dtypes.i32[1:513]):
+      out = b.dram.empty((cores, hd_tiles, 1, 16), dtypes.f32)
       n_steps = (pos + 16 * unroll_k - 1) // (16 * unroll_k)
       q_l1 = Q[b.core.id].read()
       m, l, o = b.full((1, 16), -100.0), b.full((1, 16), 1e-6), b.zeros((hd_tiles, 1, 16))
@@ -298,10 +299,10 @@ def _make_deep_chunk_attn(cores, mode, unroll_k, hd_tiles, kv_dt, stages, with_g
           p = b.exp(sc - m_new.bcast(row=0))
           m.set(m_new)
           l.set(l * alpha + p.sum(over=b.cols))
-          p_l1 = p.pack(dtype=b.bf16)
+          p_l1 = p.pack(dtype=dtypes.bf16)
           o *= alpha.bcast(row=0)
           for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
-      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=b.f32)
+      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=dtypes.f32)
       return out
     return deep_dec
 
@@ -309,8 +310,8 @@ def _make_deep_chunk_attn(cores, mode, unroll_k, hd_tiles, kv_dt, stages, with_g
   @b.kernel(cores=cores)
   def vocab_ce(Logits):
     n_rows, v_chunks, width = Logits.tiles
-    out_m = b.dram.empty((n_rows, 16, 16), b.f32)
-    out_l = b.dram.empty((n_rows, 16, 16), b.f32)
+    out_m = b.dram.empty((n_rows, 16, 16), dtypes.f32)
+    out_l = b.dram.empty((n_rows, 16, 16), dtypes.f32)
     for r in b.shard(n_rows):
       m, l = b.full((16, 16), -100.0), b.full((16, 16), 1e-6)
       for vc in b.loop(v_chunks):
@@ -322,8 +323,8 @@ def _make_deep_chunk_attn(cores, mode, unroll_k, hd_tiles, kv_dt, stages, with_g
           a = b.exp(m - m_n)
           m.set(m_n)
           l.set(l * a + b.exp(x_d - m_n.bcast(row=0)).sum(over=b.cols))
-      out_m[r] = m.pack(dtype=b.f32)
-      out_l[r] = l.pack(dtype=b.f32)
+      out_m[r] = m.pack(dtype=dtypes.f32)
+      out_l[r] = l.pack(dtype=dtypes.f32)
     return out_m, out_l
   return vocab_ce
 
@@ -334,7 +335,7 @@ def _deep_chunk_attn_params(r):
   if r["mode"] == "multi_chunk_dec":
     pos = r["params"]["pos"]
     return k, [
-      b.Buffer((r["cores"], r["hd_tiles"], 1, 16), b.bf16),
+      b.Buffer((r["cores"], r["hd_tiles"], 1, 16), dtypes.bf16),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       pos,
@@ -442,7 +443,7 @@ def _dtype_fpu_params(r):
   di = _DT[r["dt_in"]]
   if r["mode"] == "fpu_loop":
     n = 1 if r["do_t"] else r["trips"]
-    return k, [b.Buffer((r["cores"], n, 1, r["face_rows"], 16), b.bf16), b.Buffer((r["cores"], n, r["faces"], 16, 16), di)], {}
+    return k, [b.Buffer((r["cores"], n, 1, r["face_rows"], 16), dtypes.bf16), b.Buffer((r["cores"], n, r["faces"], 16, 16), di)], {}
   return k, [b.Buffer((r["cores"], r["trips"], r["faces"], r["face_rows"], 16), di)], {}
 
 

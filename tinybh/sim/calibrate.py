@@ -6,10 +6,11 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from ..runtime.abi import WALL_CLOCK_HZ
 from ..tools import viz
 
-_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f16, "fp8": b.fp8e4m3}
+_DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 
 
 # =============================================================================
@@ -25,7 +26,7 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     @b.kernel(cores=cores)
     def cal_fpu(a_in, b_in):
       # L1-resident inputs: ZERO DRAM traffic inside the loop! Pure FPU + UNPACK!
-      out = b.dram.empty((cores, faces, face_rows, 16), b.f32)
+      out = b.dram.empty((cores, faces, face_rows, 16), dtypes.f32)
       al = a_in[0].read()
       bl = b_in[0].read()
       acc = b.zeros((faces, face_rows, 16))
@@ -38,7 +39,7 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     @b.kernel(cores=cores)
     def cal_sfpu(x_in):
       # L1-resident input: ZERO DRAM traffic inside the loop! Pure SFPU!
-      out = b.dram.empty((cores, faces, face_rows, 16), b.f32)
+      out = b.dram.empty((cores, faces, face_rows, 16), dtypes.f32)
       xl = x_in[0].read()
       v = b.var(xl.unpack_dst())
 
@@ -109,7 +110,7 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
 def _calib_1op_params(r):
   k = _make_calib_1op(r["cores"], r["unit"], r["op_name"], r["dt"], r["face_rows"], r["faces"], r["fidelity"], r["trips"])
   if r["unit"] == "fpu":
-    a = b.Buffer((1, r["face_rows"], 16), b.bf16)
+    a = b.Buffer((1, r["face_rows"], 16), dtypes.bf16)
     w = b.Buffer((1, r["faces"], 16, 16), _DT[r["dt"]])
     return k, [a, w], {}
   if r["unit"] in ("sfpu", "upk"):
@@ -202,9 +203,9 @@ def _make_dyn_gqa(h_q, h_kv, hd_t, stages, fidelity):
   n_chunks = hd_t // 4
 
   @b.kernel(cores=h_q * n_chunks)
-  def dyn_gqa_k(q, kc, vc, pos: b.i32[0:2048]):
+  def dyn_gqa_k(q, kc, vc, pos: dtypes.i32[0:2048]):
     max_blk = kc.tiles[0]
-    out = b.dram.empty((h_q * n_chunks, 4, 1, 16), b.bf16)
+    out = b.dram.empty((h_q * n_chunks, 4, 1, 16), dtypes.bf16)
     qh = b.core.id // n_chunks
     dc = b.core.id % n_chunks
     kv = qh // gqa
@@ -221,11 +222,11 @@ def _make_dyn_gqa(h_q, h_kv, hd_t, stages, fidelity):
       alpha, prob = b.exp(m - peak), b.exp(s - peak)
       m.set(peak)
       l.set(l * alpha + prob.sum(over=b.cols))
-      pb = prob.pack(dtype=b.bf16).unpack_b()
+      pb = prob.pack(dtype=dtypes.bf16).unpack_b()
       vb = vc[blk, kv, dc].read(depth=stages)
       o *= alpha
       o.mvmul(pb, vb.unpack_a(), fidelity=fidelity)
-    out[b.core.id] = (o / l).pack(dtype=b.bf16)
+    out[b.core.id] = (o / l).pack(dtype=dtypes.bf16)
     return out
   return dyn_gqa_k
 
@@ -235,9 +236,9 @@ def _dyn_gqa_params(r):
   nc = hd_t // 4
   k = _make_dyn_gqa(h_q, h_kv, hd_t, r["stages"], r["fidelity"])
   args = [
-    b.Buffer((h_q, nc, 4, 1, 16), b.bf16),
-    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), b.bf16),
-    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), b.bf16),
+    b.Buffer((h_q, nc, 4, 1, 16), dtypes.bf16),
+    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), dtypes.bf16),
+    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), dtypes.bf16),
     r["params"]["pos"],
   ]
   return k, args, {}
@@ -316,10 +317,10 @@ def params(r):
       return llama.params(orig)
     if orig.get("op") == "random":
       from . import randomized
-      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"], 16, 16), b.f32)], randomized.params(orig)
+      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"], 16, 16), dtypes.f32)], randomized.params(orig)
     from . import collect
     c, n, f = orig["cores"], orig["trips"], orig["faces"]
-    return collect.pipeline(c), [b.Buffer((c, n, f, 16, 16), b.f32)], dict(depth=orig["depth"], op=orig["op"])
+    return collect.pipeline(c), [b.Buffer((c, n, f, 16, 16), dtypes.f32)], dict(depth=orig["depth"], op=orig["op"])
   raise ValueError(f"unknown calib suite {s}")
 
 
@@ -348,7 +349,7 @@ def collect_with_pmc(out, groups_list):
         bound = []
         for i, a in enumerate(args):
           if isinstance(a, b.Buffer):
-            src = arenas[6] if a.dtype in (b.i32, b.u32) else arenas[i % 6]
+            src = arenas[6] if a.dtype in (dtypes.i32, dtypes.u32) else arenas[i % 6]
             assert a.nbytes <= src.nbytes, (r, a.nbytes)
             bound.append(a.replace(mem=src.view(0, a.nbytes)))
           else:

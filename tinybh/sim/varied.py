@@ -9,10 +9,11 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from ..runtime.abi import WALL_CLOCK_HZ
 from ..runtime.sys import visible_cards
 
-_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "f16": b.f16}
+_DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "f16": dtypes.f16}
 
 
 # =============================================================================
@@ -289,7 +290,7 @@ def _gemm_slab_params(r):
     r["cores"], r["in_b"], r["out_dt"], r["rm"], r["rn"], r["slab"],
     r["folded"], r["phases"], r["a_st"], r["b_st"], r["noc_swap"],
   )
-  A = b.Buffer((r["mb"], 4, r["kt"], 16, 16), b.bf16)
+  A = b.Buffer((r["mb"], 4, r["kt"], 16, 16), dtypes.bf16)
   B = b.Buffer((r["nb"], r["kt"], 4, 16, 16), _DT[r["in_b"]])
   return k, [A, B], {}
 
@@ -426,7 +427,7 @@ def _mp_params(r):
     r["w_route"], r["stages"], r["cache_x"], r["do_t"],
   )
   X = b.Buffer((r["mt"], r["groups"], r["faces"], 16, 16), _DT[r["in_dt"]])
-  W = b.Buffer((r["groups"], r["faces"], r["w_face"], 16), b.f32)
+  W = b.Buffer((r["groups"], r["faces"], r["w_face"], 16), dtypes.f32)
   return k, [X, W], {}
 
 
@@ -685,16 +686,16 @@ def stream_dtype_groups(seed=353, count=70):
 @cache
 def _make_swiglu_fwd_sched(nc, stages):
   @b.kernel(cores=nc)
-  def swiglu_fwd_s(gate: b.dram(("mt", "g", 4, 16, 16), b.bf16), up: b.dram(("mt", "g", 4, 16, 16), b.bf16)):
+  def swiglu_fwd_s(gate: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
     mt, grps, _ = gate.tiles
-    out = b.dram.empty((mt * grps, 4, 16, 16), b.bf16)
+    out = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
     for idx in b.shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
       gv = gate[m, j].read(depth=stages).unpack_dst()
       uv = up[m, j].read(depth=stages).unpack_dst()
-      out[idx] = (b.silu(gv) * uv).pack(dtype=b.bf16)
+      out[idx] = (b.silu(gv) * uv).pack(dtype=dtypes.bf16)
     return out
   return swiglu_fwd_s
 
@@ -702,11 +703,11 @@ def _make_swiglu_fwd_sched(nc, stages):
 @cache
 def _make_swiglu_bwd_sched(nc, stages, fused):
   @b.kernel(cores=nc)
-  def swiglu_bwd_s(grad: b.dram(("mt", "g", 4, 16, 16), b.bf16), gate: b.dram(("mt", "g", 4, 16, 16), b.bf16), up: b.dram(("mt", "g", 4, 16, 16), b.bf16)):
+  def swiglu_bwd_s(grad: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), gate: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
     mt, grps, _ = gate.tiles
-    dg = b.dram.empty((mt * grps, 4, 16, 16), b.bf16)
-    du = b.dram.empty((mt * grps, 4, 16, 16), b.bf16)
-    act_t = b.dram.empty((mt * grps, 4, 16, 16), b.bf16)
+    dg = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
+    du = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
+    act_t = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
     for idx in b.shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
@@ -720,18 +721,18 @@ def _make_swiglu_bwd_sched(nc, stages, fused):
         gs_d = g_d * s_d
         u_d = ul.unpack_dst()
         da_d = dal.unpack_dst()
-        du[idx] = (da_d * gs_d).pack(dtype=b.bf16)
-        dg[idx] = (da_d * u_d * (s_d * (1.0 + g_d * (1.0 - s_d)))).pack(dtype=b.bf16)
-        act_l1 = (gs_d * u_d).pack(dtype=b.bf16)
-        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=b.bf16)
+        du[idx] = (da_d * gs_d).pack(dtype=dtypes.bf16)
+        dg[idx] = (da_d * u_d * (s_d * (1.0 + g_d * (1.0 - s_d)))).pack(dtype=dtypes.bf16)
+        act_l1 = (gs_d * u_d).pack(dtype=dtypes.bf16)
+        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
       else:
         s_l1 = b.sigmoid(gl.unpack_dst()).pack()
         gs_l1 = (gl.unpack_dst() * s_l1.unpack_dst()).pack()
-        du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(dtype=b.bf16)
+        du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(dtype=dtypes.bf16)
         sp_l1 = (s_l1.unpack_dst() * (1.0 + gl.unpack_dst() * (1.0 - s_l1.unpack_dst()))).pack()
-        dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(dtype=b.bf16)
-        act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(dtype=b.bf16)
-        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=b.bf16)
+        dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(dtype=dtypes.bf16)
+        act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(dtype=dtypes.bf16)
+        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
     return dg, du, act_t
   return swiglu_bwd_s
 
@@ -739,11 +740,11 @@ def _make_swiglu_bwd_sched(nc, stages, fused):
 @cache
 def _make_rms_sched(nc, stages, g_route, save_t):
   @b.kernel(cores=nc)
-  def rms_s(x: b.dram(("mt", "groups", 4, 16, 16), b.f32), gamma: b.dram(("groups", 4, 1, 16), b.f32), *, eps: float):
+  def rms_s(x: b.dram(("mt", "groups", 4, 16, 16), dtypes.f32), gamma: b.dram(("groups", 4, 1, 16), dtypes.f32), *, eps: float):
     mt, groups, _ = x.tiles
-    y = b.dram.empty((mt, groups, 4, 16, 16), b.bf16)
-    scales = b.dram.empty((mt, 16, 16), b.f32)
-    saved = b.dram.empty((mt, groups, 4, 16, 16), b.bf16) if save_t else None
+    y = b.dram.empty((mt, groups, 4, 16, 16), dtypes.bf16)
+    scales = b.dram.empty((mt, 16, 16), dtypes.f32)
+    saved = b.dram.empty((mt, groups, 4, 16, 16), dtypes.bf16) if save_t else None
     grp = None if g_route == "direct" else b.core.all.with_root((0, 0), noc=int(g_route[-1]))
     g = (gamma.multicast(to=grp) if grp else gamma.read())
     inv_d = 1.0 / (groups * 64)
@@ -758,10 +759,10 @@ def _make_rms_sched(nc, stages, g_route, save_t):
       scales[m] = rs_l1
       for j in b.loop(groups):
         yv = act[j].unpack_dst() * rs_l1.unpack_dst() * g[j].unpack_dst().bcast(row=0)
-        y_l1 = yv.pack(dtype=b.bf16)
+        y_l1 = yv.pack(dtype=dtypes.bf16)
         y[m, j] = y_l1
         if save_t:
-          saved[m, j] = y_l1.unpack_dst(T=True).pack(dtype=b.bf16)
+          saved[m, j] = y_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
     return (y, scales, saved) if save_t else (y, scales)
   return rms_s
 
@@ -769,12 +770,12 @@ def _make_rms_sched(nc, stages, g_route, save_t):
 def _llama_sched_params(r):
   op, n, g = r["op"], r["n"], r["g"]
   if op == "swiglu_fwd":
-    return _make_swiglu_fwd_sched(min(138, n * g), r["stages"]), [b.Buffer((n, g, 4, 16, 16), b.bf16)] * 2, {}
+    return _make_swiglu_fwd_sched(min(138, n * g), r["stages"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 2, {}
   if op == "swiglu_bwd":
-    return _make_swiglu_bwd_sched(min(138, n * g), r["stages"], r["fused"]), [b.Buffer((n, g, 4, 16, 16), b.bf16)] * 3, {}
+    return _make_swiglu_bwd_sched(min(138, n * g), r["stages"], r["fused"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 3, {}
   return (
     _make_rms_sched(min(138, n), r["stages"], r["g_route"], op == "rms_saved"),
-    [b.Buffer((n, g, 4, 16, 16), b.f32), b.Buffer((g, 4, 1, 16), b.f32)],
+    [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)],
     dict(eps=1e-5),
   )
 
@@ -827,56 +828,56 @@ def _llama_unseen_params(r):
     n, g = r["n"], r["g"]
     k = t.make_rmsnorm_bwd_dx(min(138, n), add_out=False, for_gemm=r["for_gemm"])
     args = [
-      b.Buffer((n, g, 4, 16, 16), b.f32),
-      b.Buffer((n, g, 4, 16, 16), b.f32),
-      b.Buffer((n, 16, 16), b.f32),
-      b.Buffer((g, 4, 1, 16), b.f32),
+      b.Buffer((n, g, 4, 16, 16), dtypes.f32),
+      b.Buffer((n, g, 4, 16, 16), dtypes.f32),
+      b.Buffer((n, 16, 16), dtypes.f32),
+      b.Buffer((g, 4, 1, 16), dtypes.f32),
     ]
     return k, args, {}
   if op == "attn_fwd":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
     k = t.make_attn_fwd(min(138, bs * hq), phases=r["phases"])
     args = [
-      b.Buffer((bs, st, hq, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hkv, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hkv, hdt, 16, 16), b.bf16),
+      b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
     ]
     return k, args, {}
   if op == "attn_bwd_dq":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
     k = t.make_attn_bwd_dq(min(138, bs * hq), phases=r["phases"])
     args = [
-      b.Buffer((bs, st, hq, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hkv, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hkv, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hq, hdt, 16, 16), b.bf16),
-      b.Buffer((bs, st, hq, 16, 16), b.f32),
+      b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hq, 16, 16), dtypes.f32),
     ]
     return k, args, {}
   if op == "ce_stats_part":
     ct, vs, cnt = r["ct"], r["vs"], r["cnt"]
     k = t.make_ce_stats_part(min(138, ct * vs))
     args = [
-      b.Buffer((ct, vs * cnt, 16, 16), b.bf16),
-      b.Buffer((ct, 16, 16), b.i32),
-      b.Buffer((vs, 1, 16), b.f32),
-      b.Buffer((cnt, 1, 16), b.f32),
+      b.Buffer((ct, vs * cnt, 16, 16), dtypes.bf16),
+      b.Buffer((ct, 16, 16), dtypes.i32),
+      b.Buffer((vs, 1, 16), dtypes.f32),
+      b.Buffer((cnt, 1, 16), dtypes.f32),
     ]
     return k, args, {}
   if op == "ce_stats_merge":
     ct, vs = r["ct"], r["vs"]
     k = t.make_ce_stats_merge(min(138, ct))
-    args = [b.Buffer((ct * vs, 16, 16), b.f32)] * 3
+    args = [b.Buffer((ct * vs, 16, 16), dtypes.f32)] * 3
     return k, args, dict(ct=ct, v_splits=vs)
   if op == "llama_gemm_4x4":
     mb, nb, kt = r["mb"], r["nb"], r["kt"]
     folded = r["folded"]
     nc, gc, gr = (130, 13, 10) if folded == 0 else (138, 8, 16) if folded == 1 else (138, 16, 8)
     k = t.make_gemm_4x4(
-      nc, out_dtype=b.bf16, has_residual=False, add_out=False,
+      nc, out_dtype=dtypes.bf16, has_residual=False, add_out=False,
       T_b=False, tilized_out=False, transposed_faces=False,
     )
-    args = [b.Buffer((mb, 4, kt, 16, 16), b.bf16), b.Buffer((nb, kt, 4, 16, 16), b.bf16)]
+    args = [b.Buffer((mb, 4, kt, 16, 16), dtypes.bf16), b.Buffer((nb, kt, 4, 16, 16), dtypes.bf16)]
     return k, args, dict(
       mb=mb, nb=nb, kt=kt, rm=r["rm"], rn=r["rn"], slab=r["slab"],
       folded=folded, gc=gc, gr=gr, phases=r["phases"],
@@ -1003,7 +1004,7 @@ def all_groups(suites: list[str], gemm_n=140, gemm_slab_n=100, mp_n=140, coll_n=
 
 def _run_canary(card, buf):
   k = _make_swiglu_fwd_sched(138, 2)
-  x = b.Buffer((128, 32, 4, 16, 16), b.bf16)
+  x = b.Buffer((128, 32, 4, 16, 16), dtypes.bf16)
   args = [x.replace(mem=buf.view(0, x.nbytes)), x.replace(mem=buf.view(x.nbytes, x.nbytes))]
   g = b.CommandGraph()
   y = k.enqueue(g, *args, timed=True)
@@ -1044,7 +1045,7 @@ def collect(card, out, groups_iter):
         k, args, kw = params(r)
         bound = []
         for ai, a in enumerate(args):
-          src_arena = arenas[5] if a.dtype in (b.i32, b.u32) else arenas[ai % 5]
+          src_arena = arenas[5] if a.dtype in (dtypes.i32, dtypes.u32) else arenas[ai % 5]
           assert a.nbytes <= src_arena.nbytes, (r, a.nbytes)
           bound.append(a.replace(mem=src_arena.view(0, a.nbytes)))
 

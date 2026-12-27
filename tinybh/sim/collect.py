@@ -6,6 +6,7 @@ from functools import cache
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 from tinybh.runtime.sys import visible_cards
 
@@ -59,7 +60,7 @@ def pipeline(cores):
 
 
 def store(acc, cores, faces):
-  y = b.dram.empty((cores, faces, 16, 16), b.f32)
+  y = b.dram.empty((cores, faces, 16, 16), dtypes.f32)
   y[b.core.id] = acc.pack()
   return y
 
@@ -81,7 +82,7 @@ def cases(dual=False, validation=False):
 
 def lower(case):
   c, n, f = (case[k] for k in ("cores", "trips", "faces"))
-  return pipeline(c).lower(b.Buffer((c, n, f, 16, 16), b.f32), depth=case["depth"], op=case["op"], to="place")
+  return pipeline(c).lower(b.Buffer((c, n, f, 16, 16), dtypes.f32), depth=case["depth"], op=case["op"], to="place")
 
 
 def collect(card, out, smoke, dual, validation):

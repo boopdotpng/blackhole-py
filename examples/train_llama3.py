@@ -24,7 +24,7 @@ import ml_dtypes
 import numpy as np
 
 from tinybh import (
-  Buffer, CommandGraph, L1Overflow, P150, bf16, cols, core, dram, exp, f32, full, get_card, get_cluster, i32, l1, lane, log, loop, maximum,
+  Buffer, CommandGraph, L1Overflow, P150, dtypes, cols, core, dram, exp, full, get_card, get_cluster, l1, lane, log, loop, maximum,
   otherwise, rect, rows, rsqrt, shard, sigmoid, silu, sqrt, stack, var, when, where, zeros,
 )
 from tinybh.compiler.dsl import kernel
@@ -221,7 +221,7 @@ def untile_2d(a: np.ndarray, r: int, c: int) -> np.ndarray:
 
 def _decode_buf(buf: Buffer) -> np.ndarray:
   raw = buf.numpy(raw=True)
-  if buf.dtype is bf16:
+  if buf.dtype is dtypes.bf16:
     return raw.view(ml_dtypes.bfloat16).astype(np.float32)
   return raw
 
@@ -244,13 +244,13 @@ def chunk_buf(x: Buffer, count: int, i: int, *shape: int, face: int | None = Non
 
 def _row_idx_dst():
   """Exact 16x16 tile row index (0..15) in FP32 Dst via transpose of col = (lane() & 15)."""
-  col = zeros((16, 16)) + (lane() & 15).cast(f32)
-  return col.pack(bf16).unpack_dst(T=True)
+  col = zeros((16, 16)) + (lane() & 15).cast(dtypes.f32)
+  return col.pack(dtypes.bf16).unpack_dst(T=True)
 
 
 def _lower_triangle(x, row_idx, fill: float):
   """Keep a 16x16 tile at and below its diagonal and put `fill` above it. `row_idx` is the tile from `_row_idx_dst`."""
-  return where(row_idx >= (lane() & 15).cast(f32), x, fill)
+  return where(row_idx >= (lane() & 15).cast(dtypes.f32), x, fill)
 
 
 def _pick_gemm_schedule(kt: int, rn: int, slab: int, tilized_out: bool, transposed_faces: bool):
@@ -373,7 +373,7 @@ def _product4(acc, left, right, j, size: int, phases: int, *, T_b: bool, tilized
 
 
 def _transpose_left_slab(left, size: int):
-  transposed = l1.empty((size, 4, 16, 16), bf16)
+  transposed = l1.empty((size, 4, 16, 16), dtypes.bf16)
   for k in loop(size):
     left[k].unpack_dst(T=True).pack(to=transposed[k], round=False)
   return transposed
@@ -596,7 +596,7 @@ def make_gemm_small(
       for k in loop(kt):
         left = (a[k, m] if tilized_out else a[m, k]).read(depth=4)
         if tilized_out and not transposed_faces:
-          left = left.unpack_dst(T=True).pack(bf16)
+          left = left.unpack_dst(T=True).pack(dtypes.bf16)
         if T_b:
           right = b[k // 4, n].read(depth=4)[:, k % 4].unpack_a(T=True)
         elif tilized_out:
@@ -628,11 +628,11 @@ def make_gemm_small(
 @functools.cache
 def make_rmsnorm_fwd(nc: int, *, save_transpose: bool = False):
   @kernel(cores=nc)
-  def rmsnorm_fwd(x: dram(("mt", "groups", 4, 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32), *, eps: float):
+  def rmsnorm_fwd(x: dram(("mt", "groups", 4, 16, 16), dtypes.f32), gamma: dram(("groups", 4, 1, 16), dtypes.f32), *, eps: float):
     mt, groups, _ = x.shape[:-2]
-    y = dram.empty((mt, groups, 4, 16, 16), bf16)
-    scales = dram.empty((mt, 16, 16), f32)
-    saved = dram.empty((mt, groups, 4, 16, 16), bf16) if save_transpose else None
+    y = dram.empty((mt, groups, 4, 16, 16), dtypes.bf16)
+    scales = dram.empty((mt, 16, 16), dtypes.f32)
+    saved = dram.empty((mt, groups, 4, 16, 16), dtypes.bf16) if save_transpose else None
     g = gamma.multicast(to=core.all)
     inv_d = 1.0 / (groups * 64)
     for m in shard(mt):
@@ -646,10 +646,10 @@ def make_rmsnorm_fwd(nc: int, *, save_transpose: bool = False):
       scales[m] = rs_l1
       for j in loop(groups):
         yv = act[j].unpack_dst() * rs_l1.unpack_dst() * g[j].unpack_dst().bcast(row=0)
-        y_l1 = yv.pack(bf16)
+        y_l1 = yv.pack(dtypes.bf16)
         y[m, j] = y_l1
         if save_transpose:
-          saved[m, j] = y_l1.unpack_dst(T=True).pack(bf16)
+          saved[m, j] = y_l1.unpack_dst(T=True).pack(dtypes.bf16)
     return (y, scales, saved) if save_transpose else (y, scales)
   return rmsnorm_fwd
 
@@ -658,9 +658,9 @@ def make_rmsnorm_fwd(nc: int, *, save_transpose: bool = False):
 def make_rmsnorm_bwd_dx(nc: int, *, add_out: bool, for_gemm: bool = True):
   def _body(dy, x, scales, gamma, dx_in):
     mt, groups, _ = x.shape[:-2]
-    dx = dx_in if add_out else dram.empty((mt, groups, 4, 16, 16), f32)
-    partial = dram.empty((mt, groups, 4, 1, 16), f32)
-    grad_bf16 = dram.empty((mt, groups, 4, 16, 16), bf16) if for_gemm else None
+    dx = dx_in if add_out else dram.empty((mt, groups, 4, 16, 16), dtypes.f32)
+    partial = dram.empty((mt, groups, 4, 1, 16), dtypes.f32)
+    grad_bf16 = dram.empty((mt, groups, 4, 16, 16), dtypes.bf16) if for_gemm else None
     g = gamma.multicast(to=core.all)
     inv_d = 1.0 / (groups * 64)
     for m in shard(mt):
@@ -686,20 +686,20 @@ def make_rmsnorm_bwd_dx(nc: int, *, add_out: bool, for_gemm: bool = True):
         dx_l1 = res.pack()
         dx[m, j] = dx_l1
         if for_gemm:
-          grad_bf16[m, j] = dx_l1.unpack_dst().pack(bf16)
+          grad_bf16[m, j] = dx_l1.unpack_dst().pack(dtypes.bf16)
     return (dx, partial, grad_bf16) if for_gemm else (dx, partial)
 
   if add_out:
     @kernel(cores=nc)
-    def rmsnorm_bwd_dx_add(dy: dram(("mt", "groups", 4, 16, 16), bf16 | f32), x: dram(("mt", "groups", 4, 16, 16), f32),
-                           scales: dram(("mt", 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32),
-                           dx_in: dram(("mt", "groups", 4, 16, 16), f32)):
+    def rmsnorm_bwd_dx_add(dy: dram(("mt", "groups", 4, 16, 16), dtypes.bf16 | dtypes.f32), x: dram(("mt", "groups", 4, 16, 16), dtypes.f32),
+                           scales: dram(("mt", 16, 16), dtypes.f32), gamma: dram(("groups", 4, 1, 16), dtypes.f32),
+                           dx_in: dram(("mt", "groups", 4, 16, 16), dtypes.f32)):
       return _body(dy, x, scales, gamma, dx_in)
     return rmsnorm_bwd_dx_add
 
   @kernel(cores=nc)
-  def rmsnorm_bwd_dx(dy: dram(("mt", "groups", 4, 16, 16), bf16 | f32), x: dram(("mt", "groups", 4, 16, 16), f32),
-                     scales: dram(("mt", 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32)):
+  def rmsnorm_bwd_dx(dy: dram(("mt", "groups", 4, 16, 16), dtypes.bf16 | dtypes.f32), x: dram(("mt", "groups", 4, 16, 16), dtypes.f32),
+                     scales: dram(("mt", 16, 16), dtypes.f32), gamma: dram(("groups", 4, 1, 16), dtypes.f32)):
     return _body(dy, x, scales, gamma, None)
   return rmsnorm_bwd_dx
 
@@ -707,13 +707,13 @@ def make_rmsnorm_bwd_dx(nc: int, *, add_out: bool, for_gemm: bool = True):
 @functools.cache
 def make_rmsnorm_bwd_dg(nc: int):
   @kernel(cores=nc)
-  def rmsnorm_bwd_dg(partial: dram(("mt", "groups", 4, 1, 16), f32), dgamma_in: dram(("groups", 4, 1, 16), f32)):
+  def rmsnorm_bwd_dg(partial: dram(("mt", "groups", 4, 1, 16), dtypes.f32), dgamma_in: dram(("groups", 4, 1, 16), dtypes.f32)):
     mt, groups, _ = partial.shape[:-2]
     out = dgamma_in
     for idx in shard(groups * 4):
       idx = idx.clamp(0, groups * 4 - 1)
       g_i, di = idx // 4, idx % 4
-      acc = zeros((1, 16), f32)
+      acc = zeros((1, 16), dtypes.f32)
       for m in loop(mt): acc += partial[m, g_i, di].read(depth=4).unpack_dst()
       out[g_i, di] = acc.pack()
     return out
@@ -724,10 +724,10 @@ def make_rmsnorm_bwd_dg(nc: int):
 
 
 @functools.cache
-def make_rope(nc: int, *, inverse: bool, out_dtype=bf16):
+def make_rope(nc: int, *, inverse: bool, out_dtype=dtypes.bf16):
   @kernel(cores=nc)
-  def rope_kernel(x: dram(("bs", "st", "h", 2, "half", 16, 16), bf16 | f32),
-                  cos: dram(("st", "half", 16, 16), f32), sin: dram(("st", "half", 16, 16), f32)):
+  def rope_kernel(x: dram(("bs", "st", "h", 2, "half", 16, 16), dtypes.bf16 | dtypes.f32),
+                  cos: dram(("st", "half", 16, 16), dtypes.f32), sin: dram(("st", "half", 16, 16), dtypes.f32)):
     bs, st, h_n, _, half = x.shape[:-2]
     y = dram.empty((bs * st * h_n, 2, half, 16, 16), out_dtype)
     cos_l1 = cos.multicast(to=core.all) if cos.nbytes <= 128 * 1024 else None
@@ -759,14 +759,14 @@ def make_rope(nc: int, *, inverse: bool, out_dtype=bf16):
 @functools.cache
 def make_attn_fwd(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
-  def attn_fwd(q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-               k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16), v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16)):
+  def attn_fwd(q: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+               k: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16), v: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16)):
     bs, st, hq, hdt = q.shape[:-2]
     hkv = k.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    out = dram.empty((bs, st, hq, hdt, 16, 16), bf16)
-    lse = dram.empty((bs, st, hq, 16, 16), f32)
+    out = dram.empty((bs, st, hq, hdt, 16, 16), dtypes.bf16)
+    lse = dram.empty((bs, st, hq, 16, 16), dtypes.f32)
     row_idx_l1 = _row_idx_dst().pack()
     static_trips = st <= 64 and hdt <= 2
     cache_kv = (st * hdt * 512 <= 128 * 1024)
@@ -800,12 +800,12 @@ def make_attn_fwd(nc: int, *, phases: int = 3):
             with otherwise(): p.set(p_raw_l1.unpack_dst())
             p_l1 = p.pack()
             l_next_l1 = (l * alpha_l1.unpack_dst() + p_l1.unpack_dst().sum(over=cols)).pack()
-            p_bf16 = p_l1.unpack_dst().pack(bf16)
+            p_bf16 = p_l1.unpack_dst().pack(dtypes.bf16)
             o *= alpha_l1.unpack_dst()
             o.mvmul(p_bf16.unpack_b(), vv.unpack_a(), fidelity=phases)
             m.set(peak_l1.unpack_dst())
             l.set(l_next_l1.unpack_dst())
-        out[b, qt, h] = (o / l).pack(bf16)
+        out[b, qt, h] = (o / l).pack(dtypes.bf16)
         lse[b, qt, h] = (m + log(l)).pack()
     return out, lse
   return attn_fwd
@@ -815,19 +815,19 @@ def make_attn_fwd(nc: int, *, phases: int = 3):
 def make_attn_bwd_dq(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
   def attn_bwd_dq(
-    q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-    k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
-    v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
-    o: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-    do: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-    lse: dram(("bs", "st", "hq", 16, 16), f32),
+    q: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+    k: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16),
+    v: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16),
+    o: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+    do: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+    lse: dram(("bs", "st", "hq", 16, 16), dtypes.f32),
   ):
     bs, st, hq, hdt = q.shape[:-2]
     hkv = k.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    dq_out = dram.empty((bs, st, hq, hdt, 16, 16), f32)
-    delta_out = dram.empty((bs, st, hq, 16, 16), f32)
+    dq_out = dram.empty((bs, st, hq, hdt, 16, 16), dtypes.f32)
+    delta_out = dram.empty((bs, st, hq, 16, 16), dtypes.f32)
     row_idx_l1 = _row_idx_dst().pack()
     static_trips = st <= 64 and hdt <= 2
     cache_kv = (st * hdt * 512 <= 128 * 1024)
@@ -862,7 +862,7 @@ def make_attn_bwd_dq(nc: int, *, phases: int = 3):
             dp = zeros((16, 16))
             for d in loop(hdt): dp.mvmul(dov[d].unpack_b(), vv[d].unpack_a(T=True), fidelity=phases)
             ds = p_l1.unpack_dst() * (dp - d_l1.unpack_dst()) * scale
-            dq.mvmul(ds.pack(bf16).unpack_b(), kv.unpack_a(), fidelity=phases)
+            dq.mvmul(ds.pack(dtypes.bf16).unpack_b(), kv.unpack_a(), fidelity=phases)
         dq_out[b, qt, h] = dq.pack()
     return dq_out, delta_out
   return attn_bwd_dq
@@ -872,19 +872,19 @@ def make_attn_bwd_dq(nc: int, *, phases: int = 3):
 def make_attn_bwd_dkv(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
   def attn_bwd_dkv(
-    q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-    k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
-    v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
-    do: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
-    lse: dram(("bs", "st", "hq", 16, 16), f32),
-    delta: dram(("bs", "st", "hq", 16, 16), f32),
+    q: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+    k: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16),
+    v: dram(("bs", "st", "hkv", "hdt", 16, 16), dtypes.bf16),
+    do: dram(("bs", "st", "hq", "hdt", 16, 16), dtypes.bf16),
+    lse: dram(("bs", "st", "hq", 16, 16), dtypes.f32),
+    delta: dram(("bs", "st", "hq", 16, 16), dtypes.f32),
   ):
     bs, st, hkv, hdt = k.shape[:-2]
     hq = q.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    dk_out = dram.empty((bs, st, hkv, hdt, 16, 16), f32)
-    dv_out = dram.empty((bs, st, hkv, hdt, 16, 16), bf16)
+    dk_out = dram.empty((bs, st, hkv, hdt, 16, 16), dtypes.f32)
+    dv_out = dram.empty((bs, st, hkv, hdt, 16, 16), dtypes.bf16)
     row_idx_l1 = _row_idx_dst().pack()
     static_trips = st <= 64 and hdt <= 2
     for bhk in shard(bs * hkv):
@@ -911,16 +911,16 @@ def make_attn_bwd_dkv(nc: int, *, phases: int = 3):
               with when(kt == qt): p.set(_lower_triangle(p_raw, row_idx_l1.unpack_dst(), 0.0))
               with otherwise(): p.set(p_raw)
               p_f32_l1 = p.pack()
-              p_bf16_l1 = p_f32_l1.unpack_dst().pack(bf16)
+              p_bf16_l1 = p_f32_l1.unpack_dst().pack(dtypes.bf16)
               dp = zeros((16, 16))
               for d in loop(hdt): dp.mvmul(dov[d].unpack_b(), vv[d].unpack_a(T=True), fidelity=phases)
               ds = p_f32_l1.unpack_dst() * (dp - d_l1.unpack_dst()) * scale
-              pt = p_bf16_l1.unpack_dst(T=True).pack(bf16)
-              dst_t = ds.pack(bf16).unpack_dst(T=True).pack(bf16)
+              pt = p_bf16_l1.unpack_dst(T=True).pack(dtypes.bf16)
+              dst_t = ds.pack(dtypes.bf16).unpack_dst(T=True).pack(dtypes.bf16)
               dk.mvmul(dst_t.unpack_b(), qv.unpack_a(), fidelity=phases)
               dv.mvmul(pt.unpack_b(), dov.unpack_a(), fidelity=phases)
         dk_out[b, kt, hk] = dk.pack()
-        dv_out[b, kt, hk] = dv.pack(bf16)
+        dv_out[b, kt, hk] = dv.pack(dtypes.bf16)
     return dk_out, dv_out
   return attn_bwd_dkv
 
@@ -931,16 +931,16 @@ def make_attn_bwd_dkv(nc: int, *, phases: int = 3):
 @functools.cache
 def make_swiglu_fwd(nc: int):
   @kernel(cores=nc)
-  def swiglu_fwd(gate: dram(("mt", "g", 4, 16, 16), bf16), up: dram(("mt", "g", 4, 16, 16), bf16)):
+  def swiglu_fwd(gate: dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
     mt, grps, _ = gate.shape[:-2]
-    out = dram.empty((mt * grps, 4, 16, 16), bf16)
+    out = dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
     for idx in shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
       gv = gate[m, j].read(depth=2).unpack_dst()
       uv = up[m, j].read(depth=2).unpack_dst()
-      out[idx] = (silu(gv) * uv).pack(bf16)
+      out[idx] = (silu(gv) * uv).pack(dtypes.bf16)
     return out
   return swiglu_fwd
 
@@ -948,12 +948,12 @@ def make_swiglu_fwd(nc: int):
 @functools.cache
 def make_swiglu_bwd(nc: int):
   @kernel(cores=nc)
-  def swiglu_bwd(grad: dram(("mt", "g", 4, 16, 16), bf16),
-                 gate: dram(("mt", "g", 4, 16, 16), bf16), up: dram(("mt", "g", 4, 16, 16), bf16)):
+  def swiglu_bwd(grad: dram(("mt", "g", 4, 16, 16), dtypes.bf16),
+                 gate: dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
     mt, grps, _ = gate.shape[:-2]
-    dg = dram.empty((mt * grps, 4, 16, 16), bf16)
-    du = dram.empty((mt * grps, 4, 16, 16), bf16)
-    act_t = dram.empty((mt * grps, 4, 16, 16), bf16)
+    dg = dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
+    du = dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
+    act_t = dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
     for idx in shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
@@ -963,11 +963,11 @@ def make_swiglu_bwd(nc: int):
       ul = up[m, j].read(depth=2)
       s_l1 = sigmoid(gl.unpack_dst()).pack()
       gs_l1 = (gl.unpack_dst() * s_l1.unpack_dst()).pack()
-      du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(bf16)
+      du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(dtypes.bf16)
       sp_l1 = (s_l1.unpack_dst() * (1.0 + gl.unpack_dst() * (1.0 - s_l1.unpack_dst()))).pack()
-      dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(bf16)
-      act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(bf16)
-      act_t[idx] = act_l1.unpack_dst(T=True).pack(bf16)
+      dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(dtypes.bf16)
+      act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(dtypes.bf16)
+      act_t[idx] = act_l1.unpack_dst(T=True).pack(dtypes.bf16)
     return dg, du, act_t
   return swiglu_bwd
 
@@ -978,11 +978,11 @@ def make_swiglu_bwd(nc: int):
 @functools.cache
 def make_embed_fwd(nc: int):
   @kernel(cores=nc)
-  def embed_fwd(w_rows: dram(("db", "vt", 4, 16, 1, 16), f32), tokens: dram(("mt", 1, 16), i32)):
+  def embed_fwd(w_rows: dram(("db", "vt", 4, 16, 1, 16), dtypes.f32), tokens: dram(("mt", 1, 16), dtypes.i32)):
     db, vt, _, _ = w_rows.shape[:-2]
     (mt,) = tokens.shape[:-2]
     vocab = vt * 16
-    out = dram.empty((mt, db, 4, 16, 1, 16), f32)
+    out = dram.empty((mt, db, 4, 16, 1, 16), dtypes.f32)
     toks_all = tokens.multicast(to=core.all) if tokens.nbytes <= 64 * 1024 else None
     for idx in shard(mt * db * 4):
       idx = idx.clamp(0, mt * db * 4 - 1)
@@ -1002,10 +1002,10 @@ def make_embed_bwd_dense(nc: int, *, phases: int = 3):
   """Exact, race-free, duplicate-token-safe FPU embedding gradient accumulation for small/medium vocab."""
   @kernel(cores=nc)
   def embed_bwd_dense(
-    dh: dram(("mt", "db", 4, 16, 16), f32),
-    tokens: dram(("mt", 1, 16), i32),
-    dw_in: dram(("db", "vt", 4, 16, 16), f32),
-    v_bases: dram(("vt", 1, 16), f32),
+    dh: dram(("mt", "db", 4, 16, 16), dtypes.f32),
+    tokens: dram(("mt", 1, 16), dtypes.i32),
+    dw_in: dram(("db", "vt", 4, 16, 16), dtypes.f32),
+    v_bases: dram(("vt", 1, 16), dtypes.f32),
   ):
     mt, db, _ = dh.shape[:-2]
     vt = dw_in.shape[1]
@@ -1021,10 +1021,10 @@ def make_embed_bwd_dense(nc: int, *, phases: int = 3):
       v_row_l1 = (vb_all[v_tile].unpack_dst().bcast(row=0) + row_idx_l1.unpack_dst()).pack()
       acc = var(dw_in[d_blk, v_tile, di].read().unpack_dst())
       for m in loop(mt):
-        tok_f = toks_all[m].unpack_dst().cast(f32).bcast(row=0)
+        tok_f = toks_all[m].unpack_dst().cast(dtypes.f32).bcast(row=0)
         mask = where(v_row_l1.unpack_dst() == tok_f, 1.0, 0.0)
-        mask_l1 = mask.pack(bf16)
-        dh_l1 = dh[m, d_blk, di].read(depth=2).unpack_dst().pack(bf16)
+        mask_l1 = mask.pack(dtypes.bf16)
+        dh_l1 = dh[m, d_blk, di].read(depth=2).unpack_dst().pack(dtypes.bf16)
         acc.mvmul(mask_l1.unpack_b(), dh_l1.unpack_a(), fidelity=phases)
       dw_out[d_blk, v_tile, di] = acc.pack()
     return dw_out
@@ -1036,10 +1036,10 @@ def make_embed_bwd_sparse(nc: int):
   """O(T * D) race-free embedding gradient scatter-add using scalar indexing and a self-send DMA drain."""
   @kernel(cores=nc)
   def embed_bwd_sparse(
-    dh_rows: dram(("mt", "db", 4, 16, 1, 16), f32),
-    tokens: dram(("mt", 1, 16), i32),
-    dw_rows: dram(("db", "vt", 4, 16, 1, 16), f32),
-    zero_i32: dram((1, 1, 16), i32),
+    dh_rows: dram(("mt", "db", 4, 16, 1, 16), dtypes.f32),
+    tokens: dram(("mt", 1, 16), dtypes.i32),
+    dw_rows: dram(("db", "vt", 4, 16, 1, 16), dtypes.f32),
+    zero_i32: dram((1, 1, 16), dtypes.i32),
   ):
     mt, db, _, _ = dh_rows.shape[:-2]
     vt = dw_rows.shape[1]
@@ -1070,24 +1070,24 @@ def make_embed_bwd_sparse(nc: int):
 def make_ce_stats_part(nc: int):
   @kernel(cores=nc)
   def ce_stats_part(
-    logits: dram(("ct", "vt", 16, 16), bf16 | f32),
-    targets: dram(("ct", 16, 16), i32),
-    split_offs: dram(("v_splits", 1, 16), f32),
-    k_offs: dram(("count", 1, 16), f32),
+    logits: dram(("ct", "vt", 16, 16), dtypes.bf16 | dtypes.f32),
+    targets: dram(("ct", 16, 16), dtypes.i32),
+    split_offs: dram(("v_splits", 1, 16), dtypes.f32),
+    k_offs: dram(("count", 1, 16), dtypes.f32),
   ):
     ct, vt = logits.shape[:-2]
     (v_splits,) = split_offs.shape[:-2]
     (count,) = k_offs.shape[:-2]
     assert vt == v_splits * count
-    out_max = dram.empty((ct * v_splits, 16, 16), f32)
-    out_sum = dram.empty((ct * v_splits, 16, 16), f32)
-    out_tgt = dram.empty((ct * v_splits, 16, 16), f32)
+    out_max = dram.empty((ct * v_splits, 16, 16), dtypes.f32)
+    out_sum = dram.empty((ct * v_splits, 16, 16), dtypes.f32)
+    out_tgt = dram.empty((ct * v_splits, 16, 16), dtypes.f32)
     split_l1 = split_offs.multicast(to=core.all)
     k_l1 = k_offs.multicast(to=core.all)
     for idx in shard(ct * v_splits):
       idx = idx.clamp(0, ct * v_splits - 1)
       t, vs = idx // v_splits, idx % v_splits
-      lbl_f32 = targets[t].read().unpack_dst().cast(f32)
+      lbl_f32 = targets[t].read().unpack_dst().cast(dtypes.f32)
       lbl_rel_l1 = (lbl_f32 - split_l1[vs].unpack_dst().bcast(row=0)).pack()
       # Pass 1: the row max and the target logit.
       mx, tgt = full((16, 16), -1e30), zeros((16, 16))
@@ -1114,15 +1114,15 @@ def make_ce_stats_part(nc: int):
 def make_ce_stats_merge(nc: int):
   @kernel(cores=nc)
   def ce_stats_merge(
-    max_part: dram(("ct_vs", 16, 16), f32),
-    sum_part: dram(("ct_vs", 16, 16), f32),
-    tgt_part: dram(("ct_vs", 16, 16), f32),
+    max_part: dram(("ct_vs", 16, 16), dtypes.f32),
+    sum_part: dram(("ct_vs", 16, 16), dtypes.f32),
+    tgt_part: dram(("ct_vs", 16, 16), dtypes.f32),
     *,
     ct: int,
     v_splits: int,
   ):
-    lse_out = dram.empty((ct, 16, 16), f32)
-    loss_part = dram.empty((ct, 1, 16), f32)
+    lse_out = dram.empty((ct, 16, 16), dtypes.f32)
+    loss_part = dram.empty((ct, 1, 16), dtypes.f32)
     for t in shard(ct):
       mx, total, target = full((16, 16), -1e30), zeros((16, 16)), zeros((16, 16))
       for vs in loop(v_splits):
@@ -1145,11 +1145,11 @@ def make_ce_stats_merge(nc: int):
 def make_ce_dlogits(nc: int):
   @kernel(cores=nc)
   def ce_dlogits(
-    logits: dram(("ct", "vt", 16, 16), bf16 | f32),
-    targets: dram(("ct", 16, 16), i32),
-    lse: dram(("ct", 16, 16), f32),
-    split_offs: dram(("v_splits", 1, 16), f32),
-    k_offs: dram(("count", 1, 16), f32),
+    logits: dram(("ct", "vt", 16, 16), dtypes.bf16 | dtypes.f32),
+    targets: dram(("ct", 16, 16), dtypes.i32),
+    lse: dram(("ct", 16, 16), dtypes.f32),
+    split_offs: dram(("v_splits", 1, 16), dtypes.f32),
+    k_offs: dram(("count", 1, 16), dtypes.f32),
     *,
     total_tokens: int,
   ):
@@ -1158,13 +1158,13 @@ def make_ce_dlogits(nc: int):
     (count,) = k_offs.shape[:-2]
     assert vt == v_splits * count
     inv_tok = 1.0 / total_tokens
-    out = dram.empty((ct * v_splits, count, 16, 16), bf16)
+    out = dram.empty((ct * v_splits, count, 16, 16), dtypes.bf16)
     split_l1 = split_offs.multicast(to=core.all)
     k_l1 = k_offs.multicast(to=core.all)
     for idx in shard(ct * v_splits):
       idx = idx.clamp(0, ct * v_splits - 1)
       t, vs = idx // v_splits, idx % v_splits
-      lbl_f32 = targets[t].read().unpack_dst().cast(f32)
+      lbl_f32 = targets[t].read().unpack_dst().cast(dtypes.f32)
       lbl_rel_l1 = (lbl_f32 - split_l1[vs].unpack_dst().bcast(row=0)).pack()
       lse_l1 = lse[t].read()
       for k in loop(count):
@@ -1172,24 +1172,24 @@ def make_ce_dlogits(nc: int):
         p = exp(v - lse_l1.unpack_dst())
         col_id = k_l1[k].unpack_dst().bcast(row=0)
         grad = where(lbl_rel_l1.unpack_dst() == col_id, p - 1.0, p) * inv_tok
-        out[idx, k] = grad.pack(bf16)
+        out[idx, k] = grad.pack(dtypes.bf16)
     return out
   return ce_dlogits
 
 
 @kernel(cores=1)
-def sum_loss(parts: dram(("mt", 1, 16), f32)):
+def sum_loss(parts: dram(("mt", 1, 16), dtypes.f32)):
   (mt,) = parts.shape[:-2]
-  out = dram.empty((1, 1, 16), f32)
+  out = dram.empty((1, 1, 16), dtypes.f32)
   x = parts.read()
-  total = zeros((1, 16), f32)
+  total = zeros((1, 16), dtypes.f32)
   for i in loop(mt): total += x[i].unpack_dst()
   out[0] = (total * (1.0 / (mt * 16))).pack()
   return out
 
 
 @kernel(cores=1)
-def copy_loss_chunk(src: dram(("ct", 1, 16), f32), dst_all: dram(("chunks", "ct", 1, 16), f32), *, chunk_idx: int):
+def copy_loss_chunk(src: dram(("ct", 1, 16), dtypes.f32), dst_all: dram(("chunks", "ct", 1, 16), dtypes.f32), *, chunk_idx: int):
   out = dst_all
   out[chunk_idx] = src.read()
   return out
@@ -1199,7 +1199,7 @@ def copy_loss_chunk(src: dram(("ct", 1, 16), f32), dst_all: dram(("chunks", "ct"
 
 
 @kernel(cores=1)
-def adam_schedule(opt: dram((1, 1, 16), f32), *, b1: float, b2: float):
+def adam_schedule(opt: dram((1, 1, 16), dtypes.f32), *, b1: float, b2: float):
   """Advance AdamW bias-correction powers in-place on device in opt.
 
   Lanes: [0]=b1^t, [1]=b2^t, [2]=lr, [3]=1/(1-b1^t), [4]=1/(1-b2^t), [5]=lr/(1-b1^t).
@@ -1262,7 +1262,7 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
         m_out[j, s] = mu_l1
         v_out[j, s] = nu_l1
         if is_matrix:
-          pb_out[j, s] = w_l1.unpack_dst().pack(bf16)
+          pb_out[j, s] = w_l1.unpack_dst().pack(dtypes.bf16)
 
     if ddp:
       waves = math.ceil(count / nc)
@@ -1271,7 +1271,7 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
         j_safe = where(j < count, j, 0)
         local = g_in[j_safe].read(depth=2)
         if bf16_exch and is_matrix:
-          send_buf = l1.empty((sub, blk, 16, 16), bf16)
+          send_buf = l1.empty((sub, blk, 16, 16), dtypes.bf16)
           for s in loop(sub):
             local[s].unpack_dst().pack(to=send_buf[s], round=False)
         else:
@@ -1290,12 +1290,12 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
   if is_matrix:
     @kernel(cores=nc)
     def adamw_matrix(
-      p_in: dram(("count", "sub", "blk", 16, 16), f32),
-      g_in: dram(("count", "sub", "blk", 16, 16), f32),
-      m_in: dram(("count", "sub", "blk", 16, 16), f32),
-      v_in: dram(("count", "sub", "blk", 16, 16), f32),
-      opt: dram((1, 1, 16), f32),
-      pb_in: dram(("count", "sub", "blk", 16, 16), bf16),
+      p_in: dram(("count", "sub", "blk", 16, 16), dtypes.f32),
+      g_in: dram(("count", "sub", "blk", 16, 16), dtypes.f32),
+      m_in: dram(("count", "sub", "blk", 16, 16), dtypes.f32),
+      v_in: dram(("count", "sub", "blk", 16, 16), dtypes.f32),
+      opt: dram((1, 1, 16), dtypes.f32),
+      pb_in: dram(("count", "sub", "blk", 16, 16), dtypes.bf16),
       *,
       b1: float,
       b2: float,
@@ -1306,11 +1306,11 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
 
   @kernel(cores=nc)
   def adamw_norm(
-    p_in: dram(("count", "sub", "blk", 1, 16), f32),
-    g_in: dram(("count", "sub", "blk", 1, 16), f32),
-    m_in: dram(("count", "sub", "blk", 1, 16), f32),
-    v_in: dram(("count", "sub", "blk", 1, 16), f32),
-    opt: dram((1, 1, 16), f32),
+    p_in: dram(("count", "sub", "blk", 1, 16), dtypes.f32),
+    g_in: dram(("count", "sub", "blk", 1, 16), dtypes.f32),
+    m_in: dram(("count", "sub", "blk", 1, 16), dtypes.f32),
+    v_in: dram(("count", "sub", "blk", 1, 16), dtypes.f32),
+    opt: dram((1, 1, 16), dtypes.f32),
     *,
     b1: float,
     b2: float,
@@ -1362,22 +1362,22 @@ class _OfflineGraph:
 
 
 def _buf_f32(arr: np.ndarray, shape, device=0) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), f32, device=device, shape=shape)
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), dtypes.f32, device=device, shape=shape)
 
 
 def _buf_bf16(arr: np.ndarray, shape, device=0) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), bf16, device=device, shape=shape)
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), dtypes.bf16, device=device, shape=shape)
 
 
 def _buf_i32(arr: np.ndarray, shape, device=0) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.int32), i32, device=device, shape=shape)
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.int32), dtypes.i32, device=device, shape=shape)
 
 
-def _empty_buf(shape, dtype=f32, device=0, *, offline: bool = False) -> Buffer:
+def _empty_buf(shape, dtype=dtypes.f32, device=0, *, offline: bool = False) -> Buffer:
   return Buffer(shape, dtype) if offline else Buffer.empty(shape, dtype, device=device)
 
 
-def _zeros_buf(shape, dtype=f32, device=0, *, offline: bool = False) -> Buffer:
+def _zeros_buf(shape, dtype=dtypes.f32, device=0, *, offline: bool = False) -> Buffer:
   return Buffer(shape, dtype) if offline else Buffer.zeros(shape, dtype, device=device)
 
 
@@ -1400,8 +1400,8 @@ class MatrixParam:
     self.n_tiles = self.kt * self.nt
     tshape = (self.nb, self.kt, 4, 16, 16)
     if offline:
-      self.w_f32 = Buffer(tshape, f32)
-      self.w_bf16 = Buffer(tshape, bf16)
+      self.w_f32 = Buffer(tshape, dtypes.f32)
+      self.w_bf16 = Buffer(tshape, dtypes.bf16)
     elif copy_from is not None:
       w_np = copy_from.w_f32.numpy(raw=True)
       self.w_f32 = _buf_f32(w_np, tshape, device=device)
@@ -1411,9 +1411,9 @@ class MatrixParam:
       w_tiled = tile_weight(init.astype(np.float32, copy=False))
       self.w_f32 = _buf_f32(w_tiled, tshape, device=device)
       self.w_bf16 = _buf_bf16(w_tiled, tshape, device=device)
-    self.dw = _empty_buf(tshape, f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
-    self.m = _zeros_buf(tshape, f32, device=device, offline=offline)
-    self.v = _zeros_buf(tshape, f32, device=device, offline=offline)
+    self.dw = _empty_buf(tshape, dtypes.f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
+    self.m = _zeros_buf(tshape, dtypes.f32, device=device, offline=offline)
+    self.v = _zeros_buf(tshape, dtypes.f32, device=device, offline=offline)
 
   def unpack_w(self) -> np.ndarray:
     return untile_weight(self.w_f32.numpy(raw=True), self.k, self.n)
@@ -1437,15 +1437,15 @@ class NormParam:
     self.d, self.n_tiles = d, d // 16
     tshape = (self.n_tiles, 1, 16)
     if offline:
-      self.w = Buffer(tshape, f32)
+      self.w = Buffer(tshape, dtypes.f32)
     elif copy_from is not None:
       self.w = _buf_f32(copy_from.w.numpy(raw=True), tshape, device=device)
     else:
       arr = np.ones((self.n_tiles, 1, 16), np.float32) if init is None else init.reshape(self.n_tiles, 1, 16)
       self.w = _buf_f32(arr, tshape, device=device)
-    self.dw = _empty_buf(tshape, f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
-    self.m = _zeros_buf(tshape, f32, device=device, offline=offline)
-    self.v = _zeros_buf(tshape, f32, device=device, offline=offline)
+    self.dw = _empty_buf(tshape, dtypes.f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
+    self.m = _zeros_buf(tshape, dtypes.f32, device=device, offline=offline)
+    self.v = _zeros_buf(tshape, dtypes.f32, device=device, offline=offline)
 
 
 @dataclass
@@ -1584,11 +1584,11 @@ class Llama3Trainer:
     self._shared_dw: dict[str, Buffer] | None = None
     if fused_opt:
       self._shared_dw = dict(
-        dd=_empty_buf((cfg.db, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
-        dkv=_empty_buf((cfg.kvb, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
-        df=_empty_buf((cfg.fb, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
-        fd=_empty_buf((cfg.db, cfg.ft, 4, 16, 16), f32, device=dev, offline=offline),
-        norm=_empty_buf((cfg.dt, 1, 16), f32, device=dev, offline=offline),
+        dd=_empty_buf((cfg.db, cfg.dt, 4, 16, 16), dtypes.f32, device=dev, offline=offline),
+        dkv=_empty_buf((cfg.kvb, cfg.dt, 4, 16, 16), dtypes.f32, device=dev, offline=offline),
+        df=_empty_buf((cfg.fb, cfg.dt, 4, 16, 16), dtypes.f32, device=dev, offline=offline),
+        fd=_empty_buf((cfg.db, cfg.ft, 4, 16, 16), dtypes.f32, device=dev, offline=offline),
+        norm=_empty_buf((cfg.dt, 1, 16), dtypes.f32, device=dev, offline=offline),
       )
 
     self.embed = MatrixParam(
@@ -1609,13 +1609,13 @@ class Llama3Trainer:
     # Adam schedule state, RoPE tables, CE index tables, and embedding scratch tables
     self.use_dense_embed_bwd = (cfg.vt * self.mt) <= 4096
     if offline:
-      self.opt_state = Buffer((1, 1, 16), f32)
-      self.cos_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), f32)
-      self.sin_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), f32)
-      self.ce_split_offs = Buffer((self.v_splits, 1, 16), f32)
-      self.ce_k_offs = Buffer((self.v_count, 1, 16), f32)
-      self.embed_v_bases = Buffer((cfg.vt, 1, 16), f32) if self.use_dense_embed_bwd else None
-      self.zero_i32 = Buffer((1, 1, 16), i32)
+      self.opt_state = Buffer((1, 1, 16), dtypes.f32)
+      self.cos_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), dtypes.f32)
+      self.sin_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), dtypes.f32)
+      self.ce_split_offs = Buffer((self.v_splits, 1, 16), dtypes.f32)
+      self.ce_k_offs = Buffer((self.v_count, 1, 16), dtypes.f32)
+      self.embed_v_bases = Buffer((cfg.vt, 1, 16), dtypes.f32) if self.use_dense_embed_bwd else None
+      self.zero_i32 = Buffer((1, 1, 16), dtypes.i32)
     else:
       opt_np = np.zeros((1, 1, 16), np.float32)
       opt_np[0, 0, 0], opt_np[0, 0, 1], opt_np[0, 0, 2] = 1.0, 1.0, lr
@@ -1660,7 +1660,7 @@ class Llama3Trainer:
     kt: int,
     nt: int,
     *,
-    out_dtype=bf16,
+    out_dtype=dtypes.bf16,
     add_to: Buffer | None = None,
     write_to: Buffer | None = None,
     residual: Buffer | None = None,
@@ -1716,13 +1716,13 @@ class Llama3Trainer:
   def linear(self, x: Buffer, w: MatrixParam, residual: Buffer | None = None) -> Buffer:
     return self._gemm(
       x, w.w_bf16, self.mt, w.kt, w.nt,
-      out_dtype=bf16 if residual is None else f32, residual=residual,
+      out_dtype=dtypes.bf16 if residual is None else dtypes.f32, residual=residual,
     )
 
-  def _bwd_dx(self, dy: Buffer, w: MatrixParam, mt: int, *, out_dtype=bf16, add_to: Buffer | None = None) -> Buffer:
+  def _bwd_dx(self, dy: Buffer, w: MatrixParam, mt: int, *, out_dtype=dtypes.bf16, add_to: Buffer | None = None) -> Buffer:
     return self._gemm(dy, w.w_bf16, mt, w.nt, w.kt, out_dtype=out_dtype, T_b=True, add_to=add_to)
 
-  def _bwd_dx_sum2(self, dy0: Buffer, w0: MatrixParam, dy1: Buffer, w1: MatrixParam, mt: int, *, out_dtype=bf16) -> Buffer:
+  def _bwd_dx_sum2(self, dy0: Buffer, w0: MatrixParam, dy1: Buffer, w1: MatrixParam, mt: int, *, out_dtype=dtypes.bf16) -> Buffer:
     mb, nb, kt0, kt1 = mt // 4, w0.kt // 4, w0.nt, w1.nt
     if mt % 4 == 0 and w0.kt % 4 == 0 and self.grid.cols > 1:
       for rm, rn, slab, folded, nc, gc, gr in gemm_plans(mb, nb, math.gcd(kt0, kt1), self.grid.cols, self.grid.rows, self.workers, out_dtype.itemsize):
@@ -1750,7 +1750,7 @@ class Llama3Trainer:
     w2: MatrixParam,
     mt: int,
     *,
-    out_dtype=bf16,
+    out_dtype=dtypes.bf16,
   ) -> Buffer:
     mb, nb, kt0, kt1, kt2 = mt // 4, w0.kt // 4, w0.nt, w1.nt, w2.nt
     if mt % 4 == 0 and w0.kt % 4 == 0 and self.grid.cols > 1:
@@ -1785,10 +1785,10 @@ class Llama3Trainer:
   ) -> Buffer:
     if add_out:
       return self._gemm(
-        x, dy, kt, mt, nt, out_dtype=f32, add_to=dw_target, tilized_out=True, transposed_faces=transposed_faces,
+        x, dy, kt, mt, nt, out_dtype=dtypes.f32, add_to=dw_target, tilized_out=True, transposed_faces=transposed_faces,
       )
     return self._gemm(
-      x, dy, kt, mt, nt, out_dtype=f32, write_to=dw_target, tilized_out=True, transposed_faces=transposed_faces,
+      x, dy, kt, mt, nt, out_dtype=dtypes.f32, write_to=dw_target, tilized_out=True, transposed_faces=transposed_faces,
     )
 
   def _update(self, p: MatrixParam | NormParam, grad: Buffer):
@@ -1840,7 +1840,7 @@ class Llama3Trainer:
     half = self.cfg.hdt // 2
     xv = x.view(self.bs, self.st, n_heads, 2, half, 16, 16)
     nc = min(self.workers, self.bs * self.st * n_heads)
-    y = self._call(make_rope(nc, inverse=inverse, out_dtype=bf16), xv, self.cos_tab, self.sin_tab)
+    y = self._call(make_rope(nc, inverse=inverse, out_dtype=dtypes.bf16), xv, self.cos_tab, self.sin_tab)
     return y.view(self.mt, n_heads * self.cfg.hdt, 16, 16)
 
   def _attn_fwd(self, q: Buffer, k: Buffer, v: Buffer) -> tuple[Buffer, Buffer]:
@@ -1901,28 +1901,28 @@ class Llama3Trainer:
     nc_merge = min(self.workers, ct)
 
     dev = self.card if self.card is not None else 0
-    grad_full = Buffer((mt, dt, 16, 16), f32) if self.offline else self.graph.empty((mt, dt, 16, 16), f32, device=dev)
+    grad_full = Buffer((mt, dt, 16, 16), dtypes.f32) if self.offline else self.graph.empty((mt, dt, 16, 16), dtypes.f32, device=dev)
     loss_parts_all = None
     embed_dw = self.embed.dw
 
     for i in range(chunks):
       x = chunk_buf(h, chunks, i, ct, dt)
       t = chunk_buf(targets, chunks, i, ct)
-      logits = self._gemm(x, self.embed.w_bf16, ct, dt, vt, out_dtype=bf16, T_b=True)
+      logits = self._gemm(x, self.embed.w_bf16, ct, dt, vt, out_dtype=dtypes.bf16, T_b=True)
       m_p, s_p, t_p = self._call(make_ce_stats_part(nc_ce), logits, t, self.ce_split_offs, self.ce_k_offs)
       lse, lpart = self._call(make_ce_stats_merge(nc_merge), m_p, s_p, t_p, ct=ct, v_splits=self.v_splits)
       if chunks == 1:
         loss_parts_all = lpart
       else:
         if loss_parts_all is None:
-          loss_parts_all = Buffer((chunks, ct, 1, 16), f32) if self.offline else self.graph.empty((chunks, ct, 1, 16), f32, device=dev)
+          loss_parts_all = Buffer((chunks, ct, 1, 16), dtypes.f32) if self.offline else self.graph.empty((chunks, ct, 1, 16), dtypes.f32, device=dev)
         loss_parts_all = self._call(copy_loss_chunk, lpart, loss_parts_all, chunk_idx=i)
       dy = self._call(make_ce_dlogits(nc_ce), logits, t, lse, self.ce_split_offs, self.ce_k_offs, total_tokens=mt * 16).view(ct, vt, 16, 16)
       if chunks == 1:
-        grad_full = self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=f32)
+        grad_full = self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=dtypes.f32)
       else:
         dx_slot = chunk_buf(grad_full, chunks, i, ct, dt)
-        self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=f32, write_to=dx_slot)
+        self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=dtypes.f32, write_to=dx_slot)
       embed_dw = self._bwd_dw(dy, x, embed_dw, ct, vt, dt, add_out=(i > 0))
 
     loss = self._call(sum_loss, loss_parts_all.view(mt, 1, 16))
@@ -1966,7 +1966,7 @@ class Llama3Trainer:
       dh_bf16_2d = dh_bf16.view(mt, dt, 16, 16)
 
       # --- MLP backward ---
-      dact = self._bwd_dx(dh_bf16_2d, l.w_down, mt, out_dtype=bf16)
+      dact = self._bwd_dx(dh_bf16_2d, l.w_down, mt, out_dtype=dtypes.bf16)
       dgate, dup, act_t = self._call(
         make_swiglu_bwd(nc_swiglu),
         dact.view(mt, cfg.fb, 4, 16, 16), a.gate.view(mt, cfg.fb, 4, 16, 16), a.up.view(mt, cfg.fb, 4, 16, 16),
@@ -1975,7 +1975,7 @@ class Llama3Trainer:
       dw_down = self._bwd_dw(act_t_2d, dh_bf16_2d, l.w_down.dw, mt, ft, dt, transposed_faces=True)
       finish_param(l.w_down, dw_down)
 
-      dh_norm_bf16 = self._bwd_dx_sum2(dgate_2d, l.w_gate, dup_2d, l.w_up, mt, out_dtype=bf16)
+      dh_norm_bf16 = self._bwd_dx_sum2(dgate_2d, l.w_gate, dup_2d, l.w_up, mt, out_dtype=dtypes.bf16)
       dw_gate = self._bwd_dw(a.x_norm2_t, dgate_2d, l.w_gate.dw, mt, dt, ft, transposed_faces=True)
       finish_param(l.w_gate, dw_gate)
       dw_up = self._bwd_dw(a.x_norm2_t, dup_2d, l.w_up.dw, mt, dt, ft, transposed_faces=True)
@@ -1985,12 +1985,12 @@ class Llama3Trainer:
       dh_bf16_2d = dh_bf16.view(mt, dt, 16, 16)
 
       # --- Attention backward ---
-      do = self._bwd_dx(dh_bf16_2d, l.wo, mt, out_dtype=bf16)
+      do = self._bwd_dx(dh_bf16_2d, l.wo, mt, out_dtype=dtypes.bf16)
       dw_o = self._bwd_dw(a.attn, dh_bf16_2d, l.wo.dw, mt, dt, dt)
       finish_param(l.wo, dw_o)
 
       dq_bf16, dk_bf16, dv = self._attn_bwd(a, do)
-      dh_norm_bf16 = self._bwd_dx_sum3(dq_bf16, l.wq, dk_bf16, l.wk, dv, l.wv, mt, out_dtype=bf16)
+      dh_norm_bf16 = self._bwd_dx_sum3(dq_bf16, l.wq, dk_bf16, l.wk, dv, l.wv, mt, out_dtype=dtypes.bf16)
 
       dw_q = self._bwd_dw(a.x_norm1, dq_bf16, l.wq.dw, mt, dt, dt)
       finish_param(l.wq, dw_q)
@@ -2037,7 +2037,7 @@ class Llama3Trainer:
   def trace_offline(self) -> _OfflineGraph:
     assert self.offline, "trace_offline requires offline=True"
     self.graph = _OfflineGraph(grid=self.grid)
-    self.step(Buffer((self.mt, 1, 16), i32), Buffer((self.mt, 16, 16), i32))
+    self.step(Buffer((self.mt, 1, 16), dtypes.i32), Buffer((self.mt, 16, 16), dtypes.i32))
     return self.graph
 
   def make_batch(self, token_ids: np.ndarray, target_ids: np.ndarray) -> tuple[Buffer, Buffer]:
@@ -2130,25 +2130,25 @@ def verify_offline():
     (
       "embed_bwd_sparse (1B)",
       make_embed_bwd_sparse(128),
-      (Buffer((512, 32, 4, 16, 1, 16), f32), Buffer((512, 1, 16), i32), Buffer((32, 8016, 4, 16, 1, 16), f32), Buffer((1, 1, 16), i32)),
+      (Buffer((512, 32, 4, 16, 1, 16), dtypes.f32), Buffer((512, 1, 16), dtypes.i32), Buffer((32, 8016, 4, 16, 1, 16), dtypes.f32), Buffer((1, 1, 16), dtypes.i32)),
       {},
     ),
     (
       "gemm_small (fallback)",
-      make_gemm_small(8, out_dtype=bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
-      (Buffer((2, 4, 16, 16), bf16), Buffer((2, 4, 4, 16, 16), bf16)),
+      make_gemm_small(8, out_dtype=dtypes.bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
+      (Buffer((2, 4, 16, 16), dtypes.bf16), Buffer((2, 4, 4, 16, 16), dtypes.bf16)),
       dict(mt=2, kt=4, nb=2, phases=3),
     ),
     (
       "gemm_4x4 folded=1 (16x8, 138w)",
-      make_gemm_4x4(138, out_dtype=bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
-      (Buffer((128, 4, 128, 16, 16), bf16), Buffer((32, 128, 4, 16, 16), bf16)),
+      make_gemm_4x4(138, out_dtype=dtypes.bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
+      (Buffer((128, 4, 128, 16, 16), dtypes.bf16), Buffer((32, 128, 4, 16, 16), dtypes.bf16)),
       dict(mb=128, nb=32, kt=128, rm=4, rn=2, slab=16, folded=1, gc=8, gr=16, phases=3),
     ),
     (
       "gemm_4x4 folded=2 (8x16, 138w, dW)",
-      make_gemm_4x4(138, out_dtype=f32, has_residual=False, add_out=False, T_b=False, tilized_out=True, transposed_faces=True),
-      (Buffer((512, 32, 4, 16, 16), bf16), Buffer((512, 128, 4, 16, 16), bf16)),
+      make_gemm_4x4(138, out_dtype=dtypes.f32, has_residual=False, add_out=False, T_b=False, tilized_out=True, transposed_faces=True),
+      (Buffer((512, 32, 4, 16, 16), dtypes.bf16), Buffer((512, 128, 4, 16, 16), dtypes.bf16)),
       dict(mb=32, nb=128, kt=512, rm=4, rn=4, slab=16, folded=2, gc=16, gr=8, phases=3),
     ),
   ]

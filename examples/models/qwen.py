@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 
-from tinybh import Tensor, bind_params, function, i32, nn, param
+from tinybh import Tensor, bind_params, function, dtypes, nn, param
 
 # Model constants
 N_LAYERS = L = 64
@@ -183,7 +183,7 @@ class Qwen38:
 
 def reference(length: int = 32) -> Tensor:
   """Symbolic Qwen 3.8 27B hybrid prefill reference for `length` tokens (last-token logits)."""
-  tokens = param(0, (length,), i32)
+  tokens = param(0, (length,), dtypes.i32)
   cos = param(1, (length, ROPE_DIM // 2))
   sin = param(2, (length, ROPE_DIM // 2))
   model = Qwen38()

@@ -2,6 +2,7 @@
 import unittest
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from tinybh.compiler.ir import UNPACK, alu, param, val
 
@@ -27,8 +28,8 @@ class TestAluFolds(unittest.TestCase):
     self.assertIs((x >= 8) ^ 1, p)
 
     @dsl.kernel(cores=1)
-    def narrowed(a: bh.dram((8, 16, 16), bh.f32), b: bh.dram((8, 16, 16), bh.f32), idx: bh.i32[0:16]):
-      out = bh.dram.empty((1, 16, 16), bh.f32)
+    def narrowed(a: bh.dram((8, 16, 16), dtypes.f32), b: bh.dram((8, 16, 16), dtypes.f32), idx: dtypes.i32[0:16]):
+      out = bh.dram.empty((1, 16, 16), dtypes.f32)
       v = bh.var()
       with bh.when(idx >= 8):
         v.set(b[idx - 8].read().unpack_dst())
@@ -58,7 +59,7 @@ class TestAluFolds(unittest.TestCase):
 
   def test_step_unpack_after_divmod_recombine(self):
     @dsl.kernel(cores=1)
-    def gemm_step(x: bh.l1((4, 4, 16, 16), bh.bf16), w: bh.l1((16, 4, 16, 16), bh.bf16)):
+    def gemm_step(x: bh.l1((4, 4, 16, 16), dtypes.bf16), w: bh.l1((16, 4, 16, 16), dtypes.bf16)):
       acc = bh.zeros((16, 64))
       for k in bh.loop(16):
         acc.mvmul(x[k // 4, k % 4].unpack_b(), w[k].unpack_a(), fidelity=2)
@@ -71,7 +72,7 @@ class TestAluFolds(unittest.TestCase):
 
     # Even for 1-row GEMV faces, the offset folds directly to the loop index with no div/rem.
     @dsl.kernel(cores=1)
-    def gemv_fold(x: bh.l1((4, 4, 1, 16), bh.bf16), w: bh.l1((16, 4, 16, 16), bh.bf16)):
+    def gemv_fold(x: bh.l1((4, 4, 1, 16), dtypes.bf16), w: bh.l1((16, 4, 16, 16), dtypes.bf16)):
       acc = bh.zeros((1, 64))
       for k in bh.loop(16):
         acc.mvmul(x[k // 4, k % 4].unpack_b(), w[k].unpack_a(), fidelity=2)

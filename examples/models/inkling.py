@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from tinybh import Tensor, bind_params, function, i32, nn, param
+from tinybh import Tensor, bind_params, function, dtypes, nn, param
 
 D, H, KV, HD, REL, WINDOW = 2304, 24, 8, 128, 16, 1024
 E, K, F = 128, 8, 1152
@@ -169,7 +169,7 @@ class Inkling:
 
 def reference(length: int = 32) -> Tensor:
   """Symbolic Inkling 2 Mini prefill reference for `length` tokens (last-token logits)."""
-  tokens = param(0, (length,), i32)
+  tokens = param(0, (length,), dtypes.i32)
   model = Inkling()
   bind_params(model, start=1)
   return model(tokens)

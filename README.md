@@ -25,11 +25,12 @@ def activate(x):
 ```python
 import numpy as np
 import tinybh as bh
+from tinybh import dtypes
 
 w = np.arange(12*19*37, dtype=np.float32).reshape(12, 19, 37)
 rows = bh.Buffer.from_numpy(w, layout=bh.ROW_MAJOR)
-tiles = bh.Buffer.from_numpy(w, bh.bf16, tilize=True)
-faces = bh.Buffer.from_numpy(tiles.numpy(raw=True), bh.bf16, layout=bh.TILED)
+tiles = bh.Buffer.from_numpy(w, dtypes.bf16, tilize=True)
+faces = bh.Buffer.from_numpy(tiles.numpy(raw=True), dtypes.bf16, layout=bh.TILED)
 ```
 
 - `layout=ROW_MAJOR` stores contiguous rows.

@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from tinybh.compiler.ir import NCRISC, PACK
 from tinybh.runtime.abi import DATA_BASE, L1Overflow
@@ -15,7 +16,7 @@ from tinybh.runtime.abi import DATA_BASE, L1Overflow
 class TestFrontend(unittest.TestCase):
   def test_returned_view_cannot_shrink_dma_destination(self):
     @dsl.kernel(cores=1)
-    def copy(x: bh.dram((2, 16, 16), bh.f32)):
+    def copy(x: bh.dram((2, 16, 16), dtypes.f32)):
       out = bh.dram.empty(x)
       out[...] = x.read()
       return out[0]
@@ -25,7 +26,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_pack_into_l1_input_precedes_dma(self):
     @dsl.kernel(cores=1)
-    def fill(x: bh.l1((1, 16, 16), bh.f32), out: bh.dram((1, 16, 16), bh.f32)):
+    def fill(x: bh.l1((1, 16, 16), dtypes.f32), out: bh.dram((1, 16, 16), dtypes.f32)):
       bh.zeros((16, 16)).pack(to=x)
       out[...] = x
 
@@ -34,7 +35,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_partial_column_counts_only_active_peers(self):
     @dsl.kernel(cores=4)
-    def broadcast(x: bh.dram((1, 16, 16), bh.f32)):
+    def broadcast(x: bh.dram((1, 16, 16), dtypes.f32)):
       return x.multicast(root=(bh.core.x, 0), to=bh.core.col)
 
     p = broadcast.lower(grid=bh.P150, to="trace")
@@ -43,7 +44,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_snapshot_is_invariant_across_loop(self):
     @dsl.kernel(cores=1)
-    def add(out: bh.dram((1, 16, 16), bh.f32)):
+    def add(out: bh.dram((1, 16, 16), dtypes.f32)):
       acc = bh.zeros((16, 16))
       old = acc.value
       for _ in bh.loop(3):
@@ -57,12 +58,12 @@ class TestFrontend(unittest.TestCase):
 
   def test_accumulated_mvmul_zeroes_and_double_buffers(self):
     @dsl.kernel(cores=1)
-    def mm(a: bh.l1((8, 4, 16, 16), bh.bf16), b: bh.l1((8, 4, 16, 16), bh.bf16)):
-      out = bh.dram.empty((10, 4, 4, 16, 16), bh.bf16)
+    def mm(a: bh.l1((8, 4, 16, 16), dtypes.bf16), b: bh.l1((8, 4, 16, 16), dtypes.bf16)):
+      out = bh.dram.empty((10, 4, 4, 16, 16), dtypes.bf16)
       for j in bh.loop(10):
         acc = bh.zeros((64, 64))
         for k in bh.loop(8): acc.mvmul(a[k].unpack_b(), b[k].unpack_a(), fidelity=2)
-        out[j] = acc.pack(bh.bf16, round=False)
+        out[j] = acc.pack(dtypes.bf16, round=False)
       return out
 
     p = mm.lower(to="place")
@@ -72,7 +73,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_otherwise_merges_both_branches(self):
     @dsl.kernel(cores=1)
-    def pick(x: bh.l1((2, 16, 16)), n: bh.i32[0:4], *, style):
+    def pick(x: bh.l1((2, 16, 16)), n: dtypes.i32[0:4], *, style):
       out = bh.dram.empty((1, 16, 16))
       if style == "var":
         v = bh.var()
@@ -92,7 +93,7 @@ class TestFrontend(unittest.TestCase):
     for style in ("var", "else", "when"): self.assertTrue(pick.compile(style=style).image, style)
 
     @dsl.kernel(cores=1)
-    def bad(x: bh.l1((2, 16, 16)), n: bh.i32[0:4], *, mode):
+    def bad(x: bh.l1((2, 16, 16)), n: dtypes.i32[0:4], *, mode):
       out = bh.dram.empty((1, 16, 16))
       v = bh.var()
       with bh.when(n < 2): v.set(x[0].unpack_dst())
@@ -115,8 +116,8 @@ class TestFrontend(unittest.TestCase):
       self.assertEqual(spec.view(-1, 1, 16).view(shape).shape, shape)
       raw = np.arange(spec.numel, dtype=np.float32).reshape(spec.storage_shape)
       self.assertEqual(spec.unpack(raw).shape, shape)
-    self.assertEqual(bh.Buffer((1, 64), bh.bf16).nbytes, 128)
-    self.assertEqual(bh.Buffer((16, 64), bh.bfp4).storage_shape, (4, 9, 16))
+    self.assertEqual(bh.Buffer((1, 64), dtypes.bf16).nbytes, 128)
+    self.assertEqual(bh.Buffer((16, 64), dtypes.bfp4).storage_shape, (4, 9, 16))
     for shape in [(8,), (3, 16), (16, 17), (16, 0)]:
       with self.assertRaises(ValueError): bh.Buffer(shape)
 
@@ -186,7 +187,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_the_op_vocabulary_is_ten_kinds(self):
     @dsl.kernel(cores=20)
-    def k(x: bh.dram((20, 4, 16, 16), bh.bf16), n: bh.i32[0:4]):
+    def k(x: bh.dram((20, 4, 16, 16), dtypes.bf16), n: dtypes.i32[0:4]):
       out = bh.dram.empty((20, 16, 16))
       mine = x[bh.core.id].read()
       theirs = mine.send(to=((bh.core.x + 1) % 2, bh.core.y))
@@ -223,7 +224,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_scratch_packed_in_a_loop_outlives_every_trip(self):
     @dsl.kernel(cores=1)
-    def k(x: bh.dram((4, 16, 16), bh.f32)):
+    def k(x: bh.dram((4, 16, 16), dtypes.f32)):
       out = bh.dram.empty((4, 16, 16))
       buf = bh.l1.empty((4, 16, 16))
       for i in bh.loop(4):
@@ -247,7 +248,7 @@ class TestFrontend(unittest.TestCase):
   def test_consecutive_lane_ops_are_one_pass(self):
     def passes(fn, **kw):
       @dsl.kernel(cores=1)
-      def k(x: bh.dram((2, 16, 16), bh.f32)):
+      def k(x: bh.dram((2, 16, 16), dtypes.f32)):
         out = bh.dram.empty((16, 16))
         out[...] = fn(x.read()).pack()
         return out
@@ -273,7 +274,7 @@ class TestFrontend(unittest.TestCase):
 
   def test_a_pass_that_needs_too_many_lregs_is_split(self):
     @dsl.kernel(cores=1)
-    def k(x: bh.dram((1, 16, 16), bh.f32), *, split):
+    def k(x: bh.dram((1, 16, 16), dtypes.f32), *, split):
       out = bh.dram.empty((16, 16))
       a = x.read().unpack_dst()
       terms = [fn(a, fast=True) for fn in (bh.silu, bh.tanh)]  # two lut6 tables, and a pass holds one
@@ -286,12 +287,12 @@ class TestFrontend(unittest.TestCase):
 
   def test_lane_index_intrinsics_and_full(self):
     @dsl.kernel(cores=1)
-    def k(x: bh.dram((1, 16, 16), bh.f32)):
+    def k(x: bh.dram((1, 16, 16), dtypes.f32)):
       out = bh.dram.empty((16, 16))
       a = x.read().unpack_dst()
       best = bh.full((16, 16), -1e30)
       best.set(best.maximum(bh.where(bh.lane() < 4, a, 0.)))
-      mantissa = bh.sfpu.exman(a).cast(bh.f32) + (bh.lane() & 1).cast(bh.f32)
+      mantissa = bh.sfpu.exman(a).cast(dtypes.f32) + (bh.lane() & 1).cast(dtypes.f32)
       out[...] = (best + mantissa).pack()
       return out
 
@@ -306,18 +307,18 @@ class TestFrontend(unittest.TestCase):
       self.assertIn(part, text)
 
     @dsl.kernel(cores=1)
-    def mm(a: bh.l1((8, 4, 16, 16), bh.bf16), b: bh.l1((8, 4, 16, 16), bh.bf16), *, k):
+    def mm(a: bh.l1((8, 4, 16, 16), dtypes.bf16), b: bh.l1((8, 4, 16, 16), dtypes.bf16), *, k):
       acc = bh.zeros((64, 64))
       for i in bh.loop(k): acc.mvmul(a[i].unpack_b(), b[i].unpack_a())
-      out = bh.dram.empty((4, 4, 16, 16), bh.bf16)
-      out[...] = acc.pack(bh.bf16)
+      out = bh.dram.empty((4, 4, 16, 16), dtypes.bf16)
+      out[...] = acc.pack(dtypes.bf16)
       return out
 
     self.assertIn("TRISC1: one MOP runs all 8 trips", mm.lower(k=8).summary())
 
   def test_source_registers_hold_one_token(self):
     @dsl.kernel(cores=1)
-    def k(a: bh.l1((2, 16, 16), bh.bf16), *, mode):
+    def k(a: bh.l1((2, 16, 16), dtypes.bf16), *, mode):
       acc = bh.zeros((16, 16))
       b = a[0].unpack_b()
       if mode == "twice": a[1].unpack_b()  # while the first token is still waiting for its mvmul

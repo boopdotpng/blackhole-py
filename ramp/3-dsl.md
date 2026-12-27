@@ -28,20 +28,21 @@ You write the token flow. The compiler owns everything else: MOP and REPLAY prog
 
 ```python
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 
 @dsl.kernel
-def activate(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((16, 16))):
+def activate(x: bh.dram(("n", 16, 16), dtypes.bf16), bias: bh.dram((16, 16))):
   out = bh.dram.empty(x)
   b = bias.read().unpack_dst()
   for i in bh.shard(x.shape[0]):
-    out[i] = (x[i].read().unpack_dst() + b).silu().pack(bh.bf16)
+    out[i] = (x[i].read().unpack_dst() + b).silu().pack(dtypes.bf16)
   return out
 
 activate.explain(n=150, grid=bh.P100A)
 ```
 
-`bh.dram(shape, dtype)` describes a shared argument and `bh.l1(shape, dtype)` one that already lives on each worker. The dtype defaults to FP32. A live buffer binds `"n"` at launch. For offline compilation, pass `n=150` or a concrete descriptor such as `bh.Buffer((150, 16, 16), bh.bf16)`. Keyword-only arguments without an annotation are trace-time constants.
+`bh.dram(shape, dtype)` describes a shared argument and `bh.l1(shape, dtype)` one that already lives on each worker. The dtype defaults to FP32. A live buffer binds `"n"` at launch. For offline compilation, pass `n=150` or a concrete descriptor such as `bh.Buffer((150, 16, 16), dtypes.bf16)`. Keyword-only arguments without an annotation are trace-time constants.
 
 `@dsl.kernel` uses all workers on the input device. The offline default is `bh.P150`. Use `@dsl.kernel(cores=4)` for the first four workers or `@dsl.kernel(cores=dev.all)` to bind a particular device. Every live input must be on that device.
 
@@ -62,13 +63,13 @@ The first two shapes occupy the same bytes. Use `x.view(4, 1, 16)` on a host buf
 
 Each native face has 16 columns and 1, 2, 4, 8 or 16 rows. Wider matrices use multiple faces. Heights above 16 must be multiples of 16. BFP4 and BFP8 require full faces. Use `.storage_shape` to inspect the physical representation, including exponent bytes.
 
-Every index is proven in range at trace time from the ranges of the scalars involved. Loop indices, `bh.core.id`, `bh.i32[lo:hi]` parameters and `.clamp(lo, hi)` carry ranges, and `when` narrows them inside its block.
+Every index is proven in range at trace time from the ranges of the scalars involved. Loop indices, `bh.core.id`, `dtypes.i32[lo:hi]` parameters and `.clamp(lo, hi)` carry ranges, and `when` narrows them inside its block.
 
 ## Move data and accumulate
 
 ```python
 @dsl.kernel(cores=1)
-def project(x: bh.dram(("k", 1, 16), bh.bf16), w: bh.dram(("k", 16, 64), bh.bf16)):
+def project(x: bh.dram(("k", 1, 16), dtypes.bf16), w: bh.dram(("k", 16, 64), dtypes.bf16)):
   acc = bh.zeros((1, 64))
   for k in bh.loop(x.shape[0]):
     acc.mvmul(x[k].read().unpack_b(), w[k].read().unpack_a())
@@ -164,7 +165,7 @@ Python arithmetic and comparisons operate lane by lane on Dst values. The math f
 
 `max` takes the same axes. [Gated DeltaNet](../examples/gdn.py) combines reductions, broadcasts and pointwise math.
 
-Integer and bit work uses the same values with `x.cast(bh.i32)`, `x.bitcast(bh.i32)`, `&`, `|`, `^`, `<<`, `>>`, and `~` on a predicate. The raw SFPU intrinsics `bh.sfpu.exexp(x)`, `exman`, `setexp`, `ror8` and `lut6` take Dst values too.
+Integer and bit work uses the same values with `x.cast(dtypes.i32)`, `x.bitcast(dtypes.i32)`, `&`, `|`, `^`, `<<`, `>>`, and `~` on a predicate. The raw SFPU intrinsics `bh.sfpu.exexp(x)`, `exman`, `setexp`, `ror8` and `lut6` take Dst values too.
 
 `bh.lane_row()` and `bh.lane_col()` are zero-based i32 coordinates that restart at each face. For instance, `bh.where(bh.lane_row() >= bh.lane_col(), x, -1e30)` keeps the lower triangle of each face. `bh.lane()` counts elements from zero within each group of four rows.
 

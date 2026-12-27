@@ -2,8 +2,7 @@
 import functools
 import math
 from types import SimpleNamespace
-from tinybh import (
-  bf16, bfp4, bfp8, cols, core, dram, dtypes, exp, f32, full, i32, l1, lane, loop, maximum, minimum, otherwise, rsqrt, shard, sigmoid,
+from tinybh import ( cols, core, dram, dtypes, exp, full, l1, lane, loop, maximum, minimum, otherwise, rsqrt, shard, sigmoid,
   stack, tanh, var, when, where, zeros,
 )
 from tinybh.compiler.dsl import kernel
@@ -64,7 +63,7 @@ def _float_const_from_bits(v, n_bits: int):
 
 def _at_lane(i, v):
   """`v` in the lane whose index equals the FP32 row `i`, zero in every other lane."""
-  return where(lane().cast(f32) == i, v, 0.0)
+  return where(lane().cast(dtypes.f32) == i, v, 0.0)
 
 
 def _inv_rms_chunks(vec_l1):
@@ -107,7 +106,7 @@ def _mix_chunk(streams_l1, w_l1, n_s: int, c):
 
 def _prepare_normed_l1(src_l1, gamma_l1, query_l1, n_s: int, n_rows: int):
   """Prepare `n_rows` RMS-normalized + gamma-scaled BF16 vectors in L1 in 36 chunks of 64 elements."""
-  buf = l1.empty((n_rows, N_CHUNKS, 4, 1, 16), bf16)
+  buf = l1.empty((n_rows, N_CHUNKS, 4, 1, 16), dtypes.bf16)
   for r in loop(n_rows):
     if query_l1 is None:
       inv_l1 = _inv_rms_chunks(src_l1[r]).pack()
@@ -134,8 +133,8 @@ def _prepare_normed_l1(src_l1, gamma_l1, query_l1, n_s: int, n_rows: int):
 # =============================================================================
 
 @kernel(cores=1)
-def embed(table: dram(("vocab", N_CHUNKS, 4, 1, 16), bf16), tokens: dram(("ctx", 1, 16), i32),
-          gamma: dram((N_CHUNKS, 4, 1, 16), f32), streams: dram((9, N_CHUNKS, 4, 1, 16), f32), pos: i32):
+def embed(table: dram(("vocab", N_CHUNKS, 4, 1, 16), dtypes.bf16), tokens: dram(("ctx", 1, 16), dtypes.i32),
+          gamma: dram((N_CHUNKS, 4, 1, 16), dtypes.f32), streams: dram((9, N_CHUNKS, 4, 1, 16), dtypes.f32), pos: dtypes.i32):
   """Token embedding lookup + RMSNorm * embed_norm into streams[0] in place."""
   out = streams
   p = pos.clamp(0, tokens.shape[0] - 1)
@@ -150,7 +149,7 @@ def embed(table: dram(("vocab", N_CHUNKS, 4, 1, 16), bf16), tokens: dram(("ctx",
 
 
 @kernel(cores=NT)
-def copy_rows(streams: dram((9, NT, 16, 16), f32), *, moves):
+def copy_rows(streams: dram((9, NT, 16, 16), dtypes.f32), *, moves):
   """Copy AttnRes stream rows in-place between loop passes."""
   out = streams
   for a, b in moves:
@@ -159,8 +158,8 @@ def copy_rows(streams: dram((9, NT, 16, 16), f32), *, moves):
 
 
 @kernel(cores=48)
-def mix_messages(streams: dram((9, N_CHUNKS, 4, 1, 16), f32), queries: dram((48, N_CHUNKS, 4, 1, 16), f32),
-                 messages: dram((48, N_CHUNKS, 4, 1, 16), f32), *, row: int):
+def mix_messages(streams: dram((9, N_CHUNKS, 4, 1, 16), dtypes.f32), queries: dram((48, N_CHUNKS, 4, 1, 16), dtypes.f32),
+                 messages: dram((48, N_CHUNKS, 4, 1, 16), dtypes.f32), *, row: int):
   """48-core cross-pass message mixing with hoisted core.all stream multicast."""
   out = messages
   rows_l1 = streams[row : row + 2].multicast(to=core.all)
@@ -178,12 +177,12 @@ def controller(n: int):
 
   @kernel(cores=36 * n)
   def control_fused(
-    streams: dram((9, N_CHUNKS, 4, 1, 16), f32),
-    queries: dram(("qn", N_CHUNKS, 4, 1, 16), f32),
-    messages: dram((48, N_CHUNKS, 4, 1, 16), f32),
-    W_down: dram(("jobs", 8, 4, 16, 16), bf16),
-    W_fg: dram(("jobs", 2, 4, 4, 16, 16), bf16),
-    gated: dram((3, N_CHUNKS, 4, 1, 16), f32),
+    streams: dram((9, N_CHUNKS, 4, 1, 16), dtypes.f32),
+    queries: dram(("qn", N_CHUNKS, 4, 1, 16), dtypes.f32),
+    messages: dram((48, N_CHUNKS, 4, 1, 16), dtypes.f32),
+    W_down: dram(("jobs", 8, 4, 16, 16), dtypes.bf16),
+    W_fg: dram(("jobs", 2, 4, 4, 16, 16), dtypes.bf16),
+    gated: dram((3, N_CHUNKS, 4, 1, 16), dtypes.f32),
     *,
     first: int,
     n_s: int,
@@ -204,7 +203,7 @@ def controller(n: int):
     q_idx = j if queries.shape[0] > 1 else 0
     w_l1 = _mix_weights(rows_l1, q_l1[q_idx], n_s)
 
-    row_l1 = l1.empty((N_CHUNKS, 4, 1, 16), f32)
+    row_l1 = l1.empty((N_CHUNKS, 4, 1, 16), dtypes.f32)
     for c in loop(N_CHUNKS):
       v = var()
       with when(is_mix): v.set(_mix_chunk(rows_l1, w_l1, n_s, c))
@@ -218,7 +217,7 @@ def controller(n: int):
 
     down = zeros((4, 1, 16))
     for c2 in loop(2):
-      xb = (row_l1[c_base + c2].unpack_dst() * inv_l1.unpack_dst()).pack(bf16)
+      xb = (row_l1[c_base + c2].unpack_dst() * inv_l1.unpack_dst()).pack(dtypes.bf16)
       for k in range(4): down.mvmul(xb[k].unpack_b(), wt_down[c2 * 4 + k].unpack_a(), fidelity=2)
     parts = down.pack().gather(root=(rx, ry), at=local, count=36)
 
@@ -228,7 +227,7 @@ def controller(n: int):
       for i in loop(36): acc += parts[i].unpack_dst()
       total.set(acc)
     with otherwise(): total.set(zeros((4, 1, 16)))
-    reduced = total.pack(bf16)
+    reduced = total.pack(dtypes.bf16)
     if n == 1:
       hid = reduced.multicast()
     else:
@@ -260,11 +259,11 @@ def controller(n: int):
 
 @kernel(cores=CORES)
 def qkv_project(
-  src: dram(("s_rows", N_CHUNKS, 4, 1, 16), f32),
-  gamma: dram((3, N_CHUNKS, 4, 1, 16), f32),
-  W: dram(("n", N_CHUNKS, 4, 2, 16, 16), bf16 | bfp8),
-  y: dram(("y_n", 2, 1, 16), f32),
-  query: dram(("q_rows", N_CHUNKS, 4, 1, 16), f32) = None,
+  src: dram(("s_rows", N_CHUNKS, 4, 1, 16), dtypes.f32),
+  gamma: dram((3, N_CHUNKS, 4, 1, 16), dtypes.f32),
+  W: dram(("n", N_CHUNKS, 4, 2, 16, 16), dtypes.bf16 | dtypes.bfp8),
+  y: dram(("y_n", 2, 1, 16), dtypes.f32),
+  query: dram(("q_rows", N_CHUNKS, 4, 1, 16), dtypes.f32) = None,
   *,
   x_map,
   n_s: int,
@@ -318,7 +317,7 @@ def _kv_sconv_norm(raw, old, w, p, i, *, dyn_l1=None, scale: float):
   with when(i == 0): norm.set(k_norm)
   with otherwise(): norm.set(v_norm)
   norm_l1 = norm.pack()
-  return (v_lo_l1.unpack_dst() * norm_l1.unpack_dst()).pack(bf16), (v_hi_l1.unpack_dst() * norm_l1.unpack_dst()).pack(bf16)
+  return (v_lo_l1.unpack_dst() * norm_l1.unpack_dst()).pack(dtypes.bf16), (v_hi_l1.unpack_dst() * norm_l1.unpack_dst()).pack(dtypes.bf16)
 
 
 @functools.cache
@@ -326,11 +325,11 @@ def kv_append_kernel(hkv: int):
   """One worker per (K/V stream, KV head): updates 4-tap sconv ring & appends normalized K/V row."""
   @kernel(cores=2 * hkv)
   def kv_append(
-    qkv: dram(("t8", 2, 4, 1, 16), f32),
-    kv_ring: dram((4, 2, "hkv", 2, 4, 1, 16), f32),
-    kv_w: dram((2, "hkv", 4, 2, 4, 1, 16), f32),
-    cache: dram(("hkv", "blocks", 2, 8, 16, 1, 16), bf16),
-    pos: i32,
+    qkv: dram(("t8", 2, 4, 1, 16), dtypes.f32),
+    kv_ring: dram((4, 2, "hkv", 2, 4, 1, 16), dtypes.f32),
+    kv_w: dram((2, "hkv", 4, 2, 4, 1, 16), dtypes.f32),
+    cache: dram(("hkv", "blocks", 2, 8, 16, 1, 16), dtypes.bf16),
+    pos: dtypes.i32,
     *,
     full: bool,
     k_t8: int,
@@ -347,7 +346,7 @@ def kv_append_kernel(hkv: int):
     w = kv_w[i, kv].read(depth=1)
     ring_out[p & 3, i, kv] = raw
 
-    old = l1.empty((4, 2, 4, 1, 16), f32)
+    old = l1.empty((4, 2, 4, 1, 16), dtypes.f32)
     for s in loop(4):
       for h_idx in loop(2):
         kv_ring[s, i, kv, h_idx].read(depth=1).unpack_dst().pack(to=old[s, h_idx])
@@ -378,14 +377,14 @@ def kv_attend_kernel(hq: int, splits: int):
   """Split-KV FlashAttention with relative bias, sink, causal + sliding-window masking, and sigmoid gate."""
   @kernel(cores=hq * splits)
   def kv_attend(
-    qkv: dram(("t8", 2, 4, 1, 16), f32),
-    q_scale: dram(("hq", 2, 4, 1, 16), f32),
-    r_scale: dram(("hq", 1, 16), f32),
-    rel: dram((16, "rel_blk", 16, 16), bf16),
-    tau: dram(("ctx", 1, 16), f32),
-    cache: dram(("hkv", "blocks", 2, 8, 16, 16), bf16),
-    attn_out: dram(("hq", 2, 4, 1, 16), bf16),
-    pos: i32,
+    qkv: dram(("t8", 2, 4, 1, 16), dtypes.f32),
+    q_scale: dram(("hq", 2, 4, 1, 16), dtypes.f32),
+    r_scale: dram(("hq", 1, 16), dtypes.f32),
+    rel: dram((16, "rel_blk", 16, 16), dtypes.bf16),
+    tau: dram(("ctx", 1, 16), dtypes.f32),
+    cache: dram(("hkv", "blocks", 2, 8, 16, 16), dtypes.bf16),
+    attn_out: dram(("hq", 2, 4, 1, 16), dtypes.bf16),
+    pos: dtypes.i32,
     *,
     global_attn: bool,
     extent: int = 1024,
@@ -418,7 +417,7 @@ def kv_attend_kernel(hq: int, splits: int):
     r_scaled = rv * minimum(rsqrt((rv * rv).sum() + 1e-12) * 8.0, 1.0)
     if tau_l1 is not None:
       r_scaled = r_scaled * tau_l1.unpack_dst()
-    rb = r_scaled.pack(dtype=bf16)
+    rb = r_scaled.pack(dtype=dtypes.bf16)
 
     q_lo = qkv[h, 0].read(depth=1).unpack_dst() * q_scale[h, 0].read(depth=1).unpack_dst()
     q_ss_lo = (q_lo * q_lo).sum().pack()
@@ -430,8 +429,8 @@ def kv_attend_kernel(hq: int, splits: int):
     if tau_l1 is not None:
       q_norm = q_norm * tau_l1.unpack_dst()
     q_norm_l1 = q_norm.pack()
-    qb_lo = (q_lo_l1.unpack_dst() * q_norm_l1.unpack_dst()).pack(dtype=bf16)
-    qb_hi = (q_hi_l1.unpack_dst() * q_norm_l1.unpack_dst()).pack(dtype=bf16)
+    qb_lo = (q_lo_l1.unpack_dst() * q_norm_l1.unpack_dst()).pack(dtype=dtypes.bf16)
+    qb_hi = (q_hi_l1.unpack_dst() * q_norm_l1.unpack_dst()).pack(dtype=dtypes.bf16)
 
     h_dst = _float_const_from_bits(h % 16, 4)
     sk_idx = sink_row + h // 16
@@ -467,10 +466,10 @@ def kv_attend_kernel(hq: int, splits: int):
         for j in loop(4): dot.mvmul(qb_hi[j].unpack_b(), pair[0, 4 + j].unpack_a(T=True), fidelity=2)
         s = var(dot * (128.0 ** -0.5) + bias)
         with when(t == 0):  # causal mask inside the newest block
-          s.set(where(lane().cast(f32) <= p_dst_l1.unpack_dst(), s, -1e30))
+          s.set(where(lane().cast(dtypes.f32) <= p_dst_l1.unpack_dst(), s, -1e30))
         if not global_attn:
           with when(t == win_blk):  # sliding-window mask inside the oldest block
-            s.set(where(lane().cast(f32) > p_dst_l1.unpack_dst(), s, -1e30))
+            s.set(where(lane().cast(dtypes.f32) > p_dst_l1.unpack_dst(), s, -1e30))
         return s
 
       if static_iters is None: s_val = score()
@@ -486,7 +485,7 @@ def kv_attend_kernel(hq: int, splits: int):
       alpha_l1 = exp(m_v - peak_v).pack()
       p_v = exp(s_l1.unpack_dst() - m_l1.unpack_dst())
       (l_l1.unpack_dst() * alpha_l1.unpack_dst() + p_v.sum()).pack(to=l_l1)
-      pb_l1 = p_v.pack(bf16)
+      pb_l1 = p_v.pack(dtypes.bf16)
       o_lo = var(o_lo_l1.unpack_dst() * alpha_l1.unpack_dst())
       o_lo.mvmul(pb_l1.unpack_b(), pair[1, 0:4].unpack_a(), fidelity=2).pack(to=o_lo_l1)
       o_hi = var(o_hi_l1.unpack_dst() * alpha_l1.unpack_dst())
@@ -512,7 +511,7 @@ def kv_attend_kernel(hq: int, splits: int):
           with when(half == 0): o.set(golo[i].unpack_dst())
           with otherwise(): o.set(gohi[i].unpack_dst())
           o_tot += o * exp(gm[i].unpack_dst() - ms_l1.unpack_dst())
-        out[hd, half] = (o_tot * inv_l_l1.unpack_dst() * sigmoid(qkv[hq + hd, half].read(depth=1).unpack_dst())).pack(bf16)
+        out[hd, half] = (o_tot * inv_l_l1.unpack_dst() * sigmoid(qkv[hq + hd, half].read(depth=1).unpack_dst())).pack(dtypes.bf16)
     return out
 
   return kv_attend
@@ -525,12 +524,12 @@ def attn_out_kernel(in_l1: bool, tp: int):
     if in_l1:
       @kernel(cores=128)
       def attn_out_l1_tp1(
-        attn: dram((8, "k_per", 1, 16), bf16),
-        W: l1((3, "k_per", 3, 16, 16), bf16),
-        ring: dram((4, 16, 3, 3, 1, 16), f32),
-        w: dram((16, 4, 3, 3, 1, 16), f32),
-        streams: dram((9, 16, 3, 3, 1, 16), f32),
-        pos: i32,
+        attn: dram((8, "k_per", 1, 16), dtypes.bf16),
+        W: l1((3, "k_per", 3, 16, 16), dtypes.bf16),
+        ring: dram((4, 16, 3, 3, 1, 16), dtypes.f32),
+        w: dram((16, 4, 3, 3, 1, 16), dtypes.f32),
+        streams: dram((9, 16, 3, 3, 1, 16), dtypes.f32),
+        pos: dtypes.i32,
         *,
         row: int,
         boundary: bool,
@@ -542,7 +541,7 @@ def attn_out_kernel(in_l1: bool, tp: int):
         p = pos.clamp(0, (1 << 24) - 1)
         attn_l1 = attn.multicast(to=core.all)
 
-        part = l1.empty((3, 3, 1, 16), f32)
+        part = l1.empty((3, 3, 1, 16), dtypes.f32)
         for j in loop(3):
           acc = zeros((3, 1, 16))
           for k in loop(k_per): acc.mvmul(attn_l1[kp, k].unpack_b(), W[j, k].unpack_a(), fidelity=2)
@@ -567,12 +566,12 @@ def attn_out_kernel(in_l1: bool, tp: int):
 
     @kernel(cores=128)
     def attn_out_dram_tp1(
-      attn: dram((8, "k_per", 1, 16), bf16),
-      W: dram((16, 8, 3, "k_per", 3, 16, 16), bf16),
-      ring: dram((4, 16, 3, 3, 1, 16), f32),
-      w: dram((16, 4, 3, 3, 1, 16), f32),
-      streams: dram((9, 16, 3, 3, 1, 16), f32),
-      pos: i32,
+      attn: dram((8, "k_per", 1, 16), dtypes.bf16),
+      W: dram((16, 8, 3, "k_per", 3, 16, 16), dtypes.bf16),
+      ring: dram((4, 16, 3, 3, 1, 16), dtypes.f32),
+      w: dram((16, 4, 3, 3, 1, 16), dtypes.f32),
+      streams: dram((9, 16, 3, 3, 1, 16), dtypes.f32),
+      pos: dtypes.i32,
       *,
       row: int,
       boundary: bool,
@@ -584,7 +583,7 @@ def attn_out_kernel(in_l1: bool, tp: int):
       p = pos.clamp(0, (1 << 24) - 1)
       attn_l1 = attn.multicast(to=core.all)
 
-      part = l1.empty((3, 3, 1, 16), f32)
+      part = l1.empty((3, 3, 1, 16), dtypes.f32)
       for j in loop(3):
         wt = W[out_g, kp, j].read(depth=2)
         acc = zeros((3, 1, 16))
@@ -610,20 +609,20 @@ def attn_out_kernel(in_l1: bool, tp: int):
 
   if in_l1:
     @kernel(cores=128)
-    def attn_out_l1_tp2(attn: dram((8, "k_per", 1, 16), bf16), W: l1((3, "k_per", 3, 16, 16), bf16)):
+    def attn_out_l1_tp2(attn: dram((8, "k_per", 1, 16), dtypes.bf16), W: l1((3, "k_per", 3, 16, 16), dtypes.bf16)):
       out_g, kp = core.id % 16, core.id // 16
       rx, ry = out_g // 10, out_g % 10
       k_per = W.shape[1]
       attn_l1 = attn.multicast(to=core.all)
 
-      part = l1.empty((3, 3, 1, 16), f32)
+      part = l1.empty((3, 3, 1, 16), dtypes.f32)
       for j in loop(3):
         acc = zeros((3, 1, 16))
         for k in loop(k_per): acc.mvmul(attn_l1[kp, k].unpack_b(), W[j, k].unpack_a(), fidelity=2)
         acc.pack(to=part[j])
       parts = part.gather(root=(rx, ry), at=kp, count=8)
 
-      buf = l1.empty((3, 3, 1, 16), f32)
+      buf = l1.empty((3, 3, 1, 16), dtypes.f32)
       for j in loop(3):
         v = var()
         with when(kp == 0):
@@ -637,13 +636,13 @@ def attn_out_kernel(in_l1: bool, tp: int):
     return attn_out_l1_tp2
 
   @kernel(cores=128)
-  def attn_out_dram_tp2(attn: dram((8, "k_per", 1, 16), bf16), W: dram((16, 8, 3, "k_per", 3, 16, 16), bf16)):
+  def attn_out_dram_tp2(attn: dram((8, "k_per", 1, 16), dtypes.bf16), W: dram((16, 8, 3, "k_per", 3, 16, 16), dtypes.bf16)):
     out_g, kp = core.id % 16, core.id // 16
     rx, ry = out_g // 10, out_g % 10
     k_per = W.shape[3]
     attn_l1 = attn.multicast(to=core.all)
 
-    part = l1.empty((3, 3, 1, 16), f32)
+    part = l1.empty((3, 3, 1, 16), dtypes.f32)
     for j in loop(3):
       wt = W[out_g, kp, j].read(depth=2)
       acc = zeros((3, 1, 16))
@@ -651,7 +650,7 @@ def attn_out_kernel(in_l1: bool, tp: int):
       acc.pack(to=part[j])
     parts = part.gather(root=(rx, ry), at=kp, count=8)
 
-    buf = l1.empty((3, 3, 1, 16), f32)
+    buf = l1.empty((3, 3, 1, 16), dtypes.f32)
     for j in loop(3):
       v = var()
       with when(kp == 0):
@@ -667,11 +666,11 @@ def attn_out_kernel(in_l1: bool, tp: int):
 
 @kernel(cores=16)
 def attn_ar_residual(
-  ar_l1: l1((3, 3, 1, 16), f32),
-  ring: dram((4, 16, 3, 3, 1, 16), f32),
-  w: dram((16, 4, 3, 3, 1, 16), f32),
-  streams: dram((9, 16, 3, 3, 1, 16), f32),
-  pos: i32,
+  ar_l1: l1((3, 3, 1, 16), dtypes.f32),
+  ring: dram((4, 16, 3, 3, 1, 16), dtypes.f32),
+  w: dram((16, 4, 3, 3, 1, 16), dtypes.f32),
+  streams: dram((9, 16, 3, 3, 1, 16), dtypes.f32),
+  pos: dtypes.i32,
   *,
   row: int,
   boundary: bool,
@@ -696,10 +695,10 @@ def attn_ar_residual(
 
 def _topk8_core(scores_l1, bias, scale: float, *, k_steps: int = 8):
   """Exact 128-expert top-k (default k=8) selection + weight normalization on a single worker."""
-  ln_l1 = l1.empty((8, 1, 16), f32)
+  ln_l1 = l1.empty((8, 1, 16), dtypes.f32)
   for f in loop(8):
     f_off = _float_const_from_bits(f, 3) * 16.0
-    (lane().cast(f32) + f_off).pack(to=ln_l1[f])
+    (lane().cast(dtypes.f32) + f_off).pack(to=ln_l1[f])
   key_lo = l1.empty((4, 1, 16))
   (scores_l1[0:4].unpack_dst() + bias[0:4].unpack_dst()).pack(to=key_lo)
   key_hi = l1.empty((4, 1, 16))
@@ -738,7 +737,7 @@ def _topk8_core(scores_l1, bias, scale: float, *, k_steps: int = 8):
 
   wts_v = wts_l1.unpack_dst()
   wts_norm = wts_v / (wts_v.sum() + 1e-20) * scale
-  return ids_l1.unpack_dst().cast(i32), wts_norm
+  return ids_l1.unpack_dst().cast(dtypes.i32), wts_norm
 
 
 @functools.cache
@@ -784,15 +783,15 @@ def route_topk8_kernel(in_l1: bool):
 
     ids, wts = var(), var()
     with when(core.id == 0):
-      scores_l1 = l1.empty((8, 1, 16), f32)
+      scores_l1 = l1.empty((8, 1, 16), dtypes.f32)
       for f in loop(8): sigmoid(logit(f)).pack(to=scores_l1[f])
       top_ids, top_wts = _topk8_core(scores_l1, bias, scale)
       ids.set(top_ids)
       wts.set(top_wts)
     with otherwise():
-      ids.set(zeros((1, 16), i32))
+      ids.set(zeros((1, 16), dtypes.i32))
       wts.set(zeros((1, 16)))
-    ids_p = ids.pack(i32)
+    ids_p = ids.pack(dtypes.i32)
     wts_p = wts.pack()
     with when(core.id == 0):
       ids_out[0] = ids_p
@@ -804,9 +803,9 @@ def route_topk8_kernel(in_l1: bool):
   if in_l1:
     @kernel(cores=CORES)
     def route_topk8_l1(
-      src: dram(("s_rows", N_CHUNKS, 4, 1, 16), f32), gamma: dram((1, N_CHUNKS, 4, 1, 16), f32), W: l1((9, 1, 16, 16), bf16),
-      bias: l1((8, 1, 16), f32), hn_dram: dram((N_CHUNKS, 4, 1, 16), bf16), logits_dram: dram((8, 1, 16), f32),
-      ids_dram: dram((1, 1, 16), i32), wts_dram: dram((1, 1, 16), f32), query: dram((1, N_CHUNKS, 4, 1, 16), f32) = None,
+      src: dram(("s_rows", N_CHUNKS, 4, 1, 16), dtypes.f32), gamma: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32), W: l1((9, 1, 16, 16), dtypes.bf16),
+      bias: l1((8, 1, 16), dtypes.f32), hn_dram: dram((N_CHUNKS, 4, 1, 16), dtypes.bf16), logits_dram: dram((8, 1, 16), dtypes.f32),
+      ids_dram: dram((1, 1, 16), dtypes.i32), wts_dram: dram((1, 1, 16), dtypes.f32), query: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32) = None,
       *, n_s: int = 1, scale: float = 8.0,
     ):
       return _body(src, gamma, W, bias, hn_dram, logits_dram, ids_dram, wts_dram, query, n_s, scale)
@@ -814,9 +813,9 @@ def route_topk8_kernel(in_l1: bool):
 
   @kernel(cores=CORES)
   def route_topk8_dram(
-    src: dram(("s_rows", N_CHUNKS, 4, 1, 16), f32), gamma: dram((1, N_CHUNKS, 4, 1, 16), f32), W: dram((8, 16, 9, 1, 16, 16), bf16),
-    bias: l1((8, 1, 16), f32), hn_dram: dram((N_CHUNKS, 4, 1, 16), bf16), logits_dram: dram((8, 1, 16), f32),
-    ids_dram: dram((1, 1, 16), i32), wts_dram: dram((1, 1, 16), f32), query: dram((1, N_CHUNKS, 4, 1, 16), f32) = None,
+    src: dram(("s_rows", N_CHUNKS, 4, 1, 16), dtypes.f32), gamma: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32), W: dram((8, 16, 9, 1, 16, 16), dtypes.bf16),
+    bias: l1((8, 1, 16), dtypes.f32), hn_dram: dram((N_CHUNKS, 4, 1, 16), dtypes.bf16), logits_dram: dram((8, 1, 16), dtypes.f32),
+    ids_dram: dram((1, 1, 16), dtypes.i32), wts_dram: dram((1, 1, 16), dtypes.f32), query: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32) = None,
     *, n_s: int = 1, scale: float = 8.0,
   ):
     return _body(src, gamma, W, bias, hn_dram, logits_dram, ids_dram, wts_dram, query, n_s, scale)
@@ -825,11 +824,11 @@ def route_topk8_kernel(in_l1: bool):
 
 @kernel(cores=CORES)
 def moe_up(
-  hn: dram((12, 12, 1, 16), bf16),
-  W: dram(("E", 2, "n_blk", 12, 12, 4, 16, 16), bfp4 | bfp8),
-  ids: l1((1, 16), i32),
-  wts: l1((1, 16), f32),
-  act: dram(("jobs", 4, 1, 16), bf16),
+  hn: dram((12, 12, 1, 16), dtypes.bf16),
+  W: dram(("E", 2, "n_blk", 12, 12, 4, 16, 16), dtypes.bfp4 | dtypes.bfp8),
+  ids: l1((1, 16), dtypes.i32),
+  wts: l1((1, 16), dtypes.f32),
+  act: dram(("jobs", 4, 1, 16), dtypes.bf16),
   *,
   gate_cap: float = 4.0,
   up_cap: float = 25.0,
@@ -837,7 +836,7 @@ def moe_up(
   """138-core MoE gate+up GEMV + SwiGLU softcap."""
   out = act
   n_blk = W.shape[2]
-  fid = 1 if W.dtype is bfp4 else 2
+  fid = 1 if W.dtype is dtypes.bfp4 else 2
   total_jobs = 8 * n_blk
   hn_l1 = hn.multicast(to=core.all)
 
@@ -856,21 +855,21 @@ def moe_up(
     e_dst = _float_const_from_bits(e, 3)
     w_e = _at_lane(e_dst, wts.unpack_dst()).sum()
     up = tanh(u * (1.0 / up_cap)) * w_e
-    out[job] = (tanh(g * (1.0 / gate_cap)) * up * sigmoid(g) * (gate_cap * up_cap)).pack(bf16)
+    out[job] = (tanh(g * (1.0 / gate_cap)) * up * sigmoid(g) * (gate_cap * up_cap)).pack(dtypes.bf16)
   return out
 
 
 @kernel(cores=CORES)
 def moe_down(
-  act: dram((8, "n_slabs", 12, 1, 16), bf16),
-  W: dram(("E", 36, "n_slabs", 12, 4, 16, 16), bfp4 | bfp8),
-  ids: l1((1, 16), i32),
-  parts: dram((288, 4, 1, 16), f32),
+  act: dram((8, "n_slabs", 12, 1, 16), dtypes.bf16),
+  W: dram(("E", 36, "n_slabs", 12, 4, 16, 16), dtypes.bfp4 | dtypes.bfp8),
+  ids: l1((1, 16), dtypes.i32),
+  parts: dram((288, 4, 1, 16), dtypes.f32),
 ):
   """138-core MoE down GEMV."""
   out = parts
   n_slabs = W.shape[2]
-  fid = 1 if W.dtype is bfp4 else 2
+  fid = 1 if W.dtype is dtypes.bfp4 else 2
   act_l1 = act.multicast(to=core.all)
 
   for job in shard(8 * 36):
@@ -888,11 +887,11 @@ def moe_down(
 
 @kernel(cores=72)
 def moe_add(
-  parts: dram((8, 72, 2, 1, 16), f32),
-  ring: dram((4, 72, 2, 1, 16), f32),
-  w: dram((72, 4, 2, 1, 16), f32),
-  streams: dram((9, 72, 2, 1, 16), f32),
-  pos: i32,
+  parts: dram((8, 72, 2, 1, 16), dtypes.f32),
+  ring: dram((4, 72, 2, 1, 16), dtypes.f32),
+  w: dram((72, 4, 2, 1, 16), dtypes.f32),
+  streams: dram((9, 72, 2, 1, 16), dtypes.f32),
+  pos: dtypes.i32,
   *,
   row: int,
 ):
@@ -913,11 +912,11 @@ def moe_add(
 
 @kernel(cores=16)
 def moe_add_tp2(
-  parts: dram((8, 16, 3, 3, 1, 16), f32),
-  ring: dram((4, 16, 3, 3, 1, 16), f32),
-  w: dram((16, 4, 3, 3, 1, 16), f32),
-  streams: dram((9, 16, 3, 3, 1, 16), f32),
-  pos: i32,
+  parts: dram((8, 16, 3, 3, 1, 16), dtypes.f32),
+  ring: dram((4, 16, 3, 3, 1, 16), dtypes.f32),
+  w: dram((16, 4, 3, 3, 1, 16), dtypes.f32),
+  streams: dram((9, 16, 3, 3, 1, 16), dtypes.f32),
+  pos: dtypes.i32,
   *,
   row: int,
 ):
@@ -926,7 +925,7 @@ def moe_add_tp2(
   c = core.id
   p = pos.clamp(0, (1 << 24) - 1)
 
-  local = l1.empty((3, 3, 1, 16), f32)
+  local = l1.empty((3, 3, 1, 16), dtypes.f32)
   for j in loop(3):
     acc = zeros((3, 1, 16))
     for e in loop(8): acc += parts[e, c, j].read(depth=2).unpack_dst()
@@ -945,13 +944,13 @@ def moe_add_tp2(
 
 @kernel(cores=CORES)
 def unembed(
-  src: dram((9, N_CHUNKS, 4, 1, 16), f32),
-  gamma: dram((1, N_CHUNKS, 4, 1, 16), f32),
-  query: dram((1, N_CHUNKS, 4, 1, 16), f32),
-  W: dram(("blocks", 18, 8, 4, 16, 16), bf16 | bfp8),
-  logits: dram(("blocks", 4, 1, 16), f32),
-  best_v: dram((CORES, 4, 1, 16), f32),
-  best_i: dram((CORES, 4, 1, 16), i32),
+  src: dram((9, N_CHUNKS, 4, 1, 16), dtypes.f32),
+  gamma: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32),
+  query: dram((1, N_CHUNKS, 4, 1, 16), dtypes.f32),
+  W: dram(("blocks", 18, 8, 4, 16, 16), dtypes.bf16 | dtypes.bfp8),
+  logits: dram(("blocks", 4, 1, 16), dtypes.f32),
+  best_v: dram((CORES, 4, 1, 16), dtypes.f32),
+  best_i: dram((CORES, 4, 1, 16), dtypes.i32),
   *,
   n_s: int = 5,
   cap: float = 30.0,
@@ -986,17 +985,17 @@ def unembed(
     at.set(where(top < v, job_f, at))
     top.set(maximum(top, v))
   bv_out[core.id] = top.pack()
-  bi_out[core.id] = at.cast(i32).pack(i32)
+  bi_out[core.id] = at.cast(dtypes.i32).pack(dtypes.i32)
   return logits_out, bv_out, bi_out
 
 
 @kernel(cores=1)
 def next_token(
-  best_v: dram(("n_c", 4, 1, 16), f32),
-  best_i: dram(("n_c", 4, 1, 16), i32),
-  tokens: dram(("ctx", 1, 16), i32),
-  out_tok: dram((1, 1, 16), i32),
-  pos: i32,
+  best_v: dram(("n_c", 4, 1, 16), dtypes.f32),
+  best_i: dram(("n_c", 4, 1, 16), dtypes.i32),
+  tokens: dram(("ctx", 1, 16), dtypes.i32),
+  out_tok: dram((1, 1, 16), dtypes.i32),
+  pos: dtypes.i32,
   *,
   vocab_offset: int = 0,
   tp: int = 1,
@@ -1009,26 +1008,26 @@ def next_token(
   top, at = full((4, 1, 16), -1e30), zeros((4, 1, 16))
   for i in loop(n_c):
     v = best_v[i].read(depth=2).unpack_dst()
-    av = best_i[i].read(depth=2).unpack_dst().cast(f32)
+    av = best_i[i].read(depth=2).unpack_dst().cast(dtypes.f32)
     at.set(where(top < v, av, at))
     top.set(maximum(top, v))
   max_v = top.max()
   best_neg_id = zeros((1, 16)) + (-1e30)
   for f in range(4):
-    cand = where(top[f] < max_v, -1e30, -(at[f] * 64.0 + float(f * 16) + lane().cast(f32)))
+    cand = where(top[f] < max_v, -1e30, -(at[f] * 64.0 + float(f * 16) + lane().cast(dtypes.f32)))
     best_neg_id = maximum(best_neg_id, cand.max())
-  local_tok = (-best_neg_id).cast(i32) + vocab_offset
+  local_tok = (-best_neg_id).cast(dtypes.i32) + vocab_offset
 
   if tp > 1:
     lv_l1 = max_v.pack()
-    lt_l1 = local_tok.pack(dtype=i32)
+    lt_l1 = local_tok.pack(dtype=dtypes.i32)
     pv_l1 = lv_l1.exchange()
     pt_l1 = lt_l1.exchange()
     lv, pv = lv_l1.unpack_dst(), pv_l1.unpack_dst()
     lt, pt = lt_l1.unpack_dst(), pt_l1.unpack_dst()
-    tok = where((lv > pv) | ((lv == pv) & (lt < pt)), lt, pt).pack(dtype=i32)
+    tok = where((lv > pv) | ((lv == pv) & (lt < pt)), lt, pt).pack(dtype=dtypes.i32)
   else:
-    tok = local_tok.pack(dtype=i32)
+    tok = local_tok.pack(dtype=dtypes.i32)
 
   tokens_out[pos.clamp(0, tokens.shape[0] - 2) + 1] = tok
   out_upd[0] = tok

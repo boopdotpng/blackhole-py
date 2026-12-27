@@ -3,7 +3,7 @@
 Instead of proving the compiler backend itself or running kernels on silicon to check math, `tinybh.verify` lifts **Stage 2 (`select`) IR** directly into pure indexed `tinybh.Tensor` UOps (`SpecGraph`) and checks every kernel — or multi-kernel `@jit` pipeline — offline in milliseconds.
 
 ```python
-from tinybh import check, compare, trace, f32
+from tinybh import check, compare, trace, dtypes
 from examples.activate import activate
 
 # 1. Inspect lifted math + best-case Blackhole precision notes
@@ -11,7 +11,7 @@ tr = trace(activate, n=11)
 print(tr.summary())
 
 # 2. Prove mathematical equivalence + enforce best-case Blackhole precision
-res = check(activate, lambda x, b: (x.cast(f32) + b).silu(), n=11)
+res = check(activate, lambda x, b: (x.cast(dtypes.f32) + b).silu(), n=11)
 assert res.verdict == "EQUAL"
 
 # 3. Compare two implementations directly (e.g. split vs fused, HiFi3 vs HiFi2)

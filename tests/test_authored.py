@@ -9,6 +9,7 @@ import numpy as np
 from tinygrad import Ops
 
 import tinybh as bh
+from tinybh import dtypes
 from tinybh.compiler import dsl
 from examples import authored, gdn, matmul_peak as peak, train_llama3 as llama
 from examples.models.llama3 import causal_gqa
@@ -89,7 +90,7 @@ def _maybe_bias(g, x, bias):
 
 def _persist(g, x):
   buf = g.l1(x)
-  for i in g.loop(x.shape[0]): buf[i] = x[i].read() * (bh.splat(g.core.id, x.shape[1:]).cast(bh.f32) + 1.)
+  for i in g.loop(x.shape[0]): buf[i] = x[i].read() * (bh.splat(g.core.id, x.shape[1:]).cast(dtypes.f32) + 1.)
   return buf
 
 
@@ -100,13 +101,13 @@ def _bump(g, x):
 def _offset(g, x):
   n = g.param("n", 0, 16)
   out = g.dram(x)
-  out[...] = x.read() + bh.splat(n, x.shape).cast(bh.f32)
+  out[...] = x.read() + bh.splat(n, x.shape).cast(dtypes.f32)
   return out
 
 
 def _intrinsics(g, x):
-  v = bh.sfpu.setexp(x, 127) + (bh.lane() & 1).cast(bh.f32)
-  return bh.stack((bh.lane() < 4).where(v, 0.), bh.sfpu.exman(x).cast(bh.f32)).pack()
+  v = bh.sfpu.setexp(x, 127) + (bh.lane() & 1).cast(dtypes.f32)
+  return bh.stack((bh.lane() < 4).where(v, 0.), bh.sfpu.exman(x).cast(dtypes.f32)).pack()
 
 
 def _elwadd(g, a, b):
@@ -122,21 +123,21 @@ def _moves(g, x, local):
   everyone = local.gather(root=(0, 0), at=c.id, count=4)
   rest = up.gather(root=(0, 0), at=c.id - 1, count=3, when=c.id > 0, root_when=c.id == 0)
   v = (shared + peer.exchange()).eval() * up
-  a = v.pack(bh.bf16, round=False, relu=True)
-  b = v.exp(fast=True).stoch_round(bh.bf16).pack(layout=bh.ROW_MAJOR)
-  bits = (v.bitcast(bh.i32) & 0x7fffffff).bitcast(bh.f32) + v.cast(bh.i32).cast(bh.f32)
+  a = v.pack(dtypes.bf16, round=False, relu=True)
+  b = v.exp(fast=True).stoch_round(dtypes.bf16).pack(layout=bh.ROW_MAJOR)
+  bits = (v.bitcast(dtypes.i32) & 0x7fffffff).bitcast(dtypes.f32) + v.cast(dtypes.i32).cast(dtypes.f32)
   return a, b, bits.pack(depth=2), everyone, rest
 
 
 def _slice_args(B=bh.Buffer):
   hq, hkv, chunks = 4, 2, 2
-  kv = [B((4, hkv, chunks, 4, 16, 16), bh.bf16)] * 2 + [B((hq + hkv, chunks, 4, 1, 16), bh.bf16),
-                                                    B(((2 * hq + 2 * hkv) * chunks, 4, 1, 16), bh.f32), B((16, 16, 16), bh.f32)]
+  kv = [B((4, hkv, chunks, 4, 16, 16), dtypes.bf16)] * 2 + [B((hq + hkv, chunks, 4, 1, 16), dtypes.bf16),
+                                                    B(((2 * hq + 2 * hkv) * chunks, 4, 1, 16), dtypes.f32), B((16, 16, 16), dtypes.f32)]
   return {
-    "embed_token": ([B((64, 8, 4, 1, 16), bh.bf16)] * 2 + [B((8, 4, 1, 16), bh.f32)], bh.kernel(authored.embed_token, cores=4),
+    "embed_token": ([B((64, 8, 4, 1, 16), dtypes.bf16)] * 2 + [B((8, 4, 1, 16), dtypes.f32)], bh.kernel(authored.embed_token, cores=4),
                     qwen.make_embed_token(64, 8, 4)),
     "kv_cache_append": (kv, bh.kernel(authored.kv_cache_append, cores=hkv, h_q=hq), qwen.make_kv_cache_append(hq, hkv, 4 * chunks)),
-    "inkling_embed": ([B((64, 36, 4, 1, 16), bh.bf16), B((8, 1, 16), bh.i32), B((36, 4, 1, 16), bh.f32), B((9, 36, 4, 1, 16), bh.f32)],
+    "inkling_embed": ([B((64, 36, 4, 1, 16), dtypes.bf16), B((8, 1, 16), dtypes.i32), B((36, 4, 1, 16), dtypes.f32), B((9, 36, 4, 1, 16), dtypes.f32)],
                       bh.kernel(authored.inkling_embed, cores=1), inkling.embed),
   }
 
@@ -187,8 +188,8 @@ class TestAuthored(unittest.TestCase):
 
   def test_mma_fast_path(self):
     g = bh.Graph("overlapped", cores=4)
-    a = g.input(bh.l1((16, 64, 16), bh.f16))
-    b = g.input(bh.l1((16, 16, 64), bh.f16))
+    a = g.input(bh.l1((16, 64, 16), dtypes.f16))
+    b = g.input(bh.l1((16, 16, 64), dtypes.f16))
     total = g.l1((64, 64))
     for i in g.loop(513):
       k = g.range(16)
@@ -206,7 +207,7 @@ class TestAuthored(unittest.TestCase):
     self.assertIn("hardware counters step", p.summary())
 
   def test_two_products(self):
-    tile = bh.l1((4, 16, 16), bh.bf16)
+    tile = bh.l1((4, 16, 16), dtypes.bf16)
     for share_a in (True, False):
       kw = dict(cores=4, trips=17, share_a=share_a)
       kernel = bh.build_kernel(authored.two_products, tile, tile, **kw)
@@ -223,7 +224,7 @@ class TestAuthored(unittest.TestCase):
       self.assertEqual(other.compile(), p.binary)
 
   def test_fusion(self):
-    for dtype in (bh.f32, bh.bf16, bh.f16):
+    for dtype in (dtypes.f32, dtypes.bf16, dtypes.f16):
       with self.subTest(dtype=dtype):
         g = bh.Graph("fused", cores=1)
         a, b = (g.input(bh.l1((2, 16, 16), dtype)) for _ in range(2))
@@ -231,8 +232,8 @@ class TestAuthored(unittest.TestCase):
         self.roundtrip(kernel)
         p = kernel.lower(to="select")
         # F16 is rescaled after widening. One scale stays a two-way interleaved pass of its own: 6 cycles cheaper than fusing it.
-        self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 2 if dtype is bh.f16 else 1)
-        self.assertEqual(sum(o.kind == "FPU" and o.arg.kind == "widen" for o in p.ops), 0 if dtype is bh.f32 else 2)
+        self.assertEqual(sum(o.kind == "SFPU" for o in p.ops), 2 if dtype is dtypes.f16 else 1)
+        self.assertEqual(sum(o.kind == "FPU" and o.arg.kind == "widen" for o in p.ops), 0 if dtype is dtypes.f32 else 2)
     g = bh.Graph("broadcast", cores=1)
     row, tile = g.input(bh.l1((1, 16))), g.input(bh.l1((16, 16)))
     kernel = g.build((row * tile.T).pack())
@@ -248,12 +249,12 @@ class TestAuthored(unittest.TestCase):
     self.roundtrip(kernel)
 
     g = bh.Graph("mask", cores=2)
-    x = g.input(bh.l1((16, 16), bh.i32))
+    x = g.input(bh.l1((16, 16), dtypes.i32))
     worker = bh.splat(g.core.id, shape=x.shape)
     mask = ((x & 1) ^ worker) == bh.lane_col()
     score = mask.where(1., 0.)
-    self.assertIs(score.dtype, bh.f32)
-    self.roundtrip(g.build((score + (x >> 1).cast(bh.f32)).pack()))
+    self.assertIs(score.dtype, dtypes.f32)
+    self.roundtrip(g.build((score + (x >> 1).cast(dtypes.f32)).pack()))
 
   def test_communication(self):
     g = bh.Graph("routes", cores=2)
@@ -267,7 +268,7 @@ class TestAuthored(unittest.TestCase):
 
   def test_views_shard_and_constant_branch(self):
     g = bh.Graph("views", cores=4)
-    x, out = g.input((15, 16, 16)), g.dram((3, 5, 16, 16), bh.bf16)
+    x, out = g.input((15, 16, 16)), g.dram((3, 5, 16, 16), dtypes.bf16)
     for b, h in g.shard(3, 5):
       with g.when(True):
         a = x.view(3, -1, 16, 16)[b, h].read()
@@ -276,7 +277,7 @@ class TestAuthored(unittest.TestCase):
     kernel = g.build(out)
     self.roundtrip(kernel)
     self.assertEqual([o.kind for o in kernel.trace.ops], ["RANGE", "COPY", "UNPACK", "SFPU", "SFPU", "PACK", "COPY", "END"])
-    self.assertIs(next(o for o in kernel.trace.ops if o.kind == "PACK").dst[0].dtype, bh.bf16)
+    self.assertIs(next(o for o in kernel.trace.ops if o.kind == "PACK").dst[0].dtype, dtypes.bf16)
 
   def test_carried_movement(self):
     g = bh.Graph("recurrence", cores=2)
@@ -334,11 +335,11 @@ class TestAuthored(unittest.TestCase):
 
   def test_auto_split(self):
     @dsl.kernel(cores=1)
-    def manual(x: bh.dram((16, 16), bh.f32)):
+    def manual(x: bh.dram((16, 16), dtypes.f32)):
       return _pressure_expr(x.read().unpack_dst()).pack()
     self.assertGreater(sum(o.kind == "SFPU" for o in manual.lower(to="select").ops), 1)  # the pass search splits it
     # The backend's pass search splits what the LRegs cannot hold, so the trace carries no cuts and no notes.
-    kernel = bh.build_kernel(_split, bh.Buffer((16, 16), bh.f32), cores=1)
+    kernel = bh.build_kernel(_split, bh.Buffer((16, 16), dtypes.f32), cores=1)
     self.roundtrip(kernel)
     self.assertFalse(any(isinstance(o.arg, Lanes) and o.arg.pinned for o in kernel.trace.ops))
     passes = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
@@ -358,7 +359,7 @@ class TestAuthored(unittest.TestCase):
       a[...] = y * y
       b[...] = y + 3.0
       return a, b
-    kernel = bh.build_kernel(shared, bh.Buffer((16, 16), bh.f32), cores=1)
+    kernel = bh.build_kernel(shared, bh.Buffer((16, 16), dtypes.f32), cores=1)
     text = self.roundtrip(kernel)
     self.assertEqual(text.count(" pass=0"), 4)
     (one,) = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
@@ -379,7 +380,7 @@ class TestAuthored(unittest.TestCase):
       out = g.dram(src)
       out[...] = (x + 1.0) * (x + 1.0)
       return out
-    kernel = bh.build_kernel(dead, bh.Buffer((16, 16), bh.f32), cores=1)
+    kernel = bh.build_kernel(dead, bh.Buffer((16, 16), dtypes.f32), cores=1)
     self.roundtrip(kernel)
     # One add, shared by both factors, and one multiply. No exp, reduction or broadcast.
     self.assertEqual([o.kind for o in kernel.trace.ops], ["COPY", "UNPACK", "SFPU", "SFPU", "PACK", "COPY"])
@@ -427,7 +428,7 @@ class TestAuthored(unittest.TestCase):
     for seed in range(30):
       faces, ops, outputs = (1, 2, 3)[seed % 3], 6 + seed, 1 + seed % 4
       with self.subTest(seed=seed):
-        args = [bh.Buffer((faces, 16, 16), bh.f32) for _ in range(2)]
+        args = [bh.Buffer((faces, 16, 16), dtypes.f32) for _ in range(2)]
         kernel = bh.build_kernel(_dag_kernel, *args, cores=1, seed=seed, ops=ops, outputs=outputs)
         self.assertTrue(kernel.lower().binary.image)
 
@@ -446,7 +447,7 @@ class TestAuthored(unittest.TestCase):
 
   def test_auto_spill(self):
     for n in (8, 9, 17):
-      kernel = bh.build_kernel(_spill, bh.Buffer((n, 16, 16), bh.f32), cores=1)
+      kernel = bh.build_kernel(_spill, bh.Buffer((n, 16, 16), dtypes.f32), cores=1)
       self.roundtrip(kernel)
       notes = [s for s in kernel.trace.lowering_notes if "auto-spilled" in s]
       self.assertEqual(bool(notes), n > 8)
@@ -455,7 +456,7 @@ class TestAuthored(unittest.TestCase):
       spills = [o.dst[0] for o in kernel.trace.ops if o.kind == "PACK"][:-1]
       self.assertEqual(len(notes), len(spills))
       for x in spills:
-        self.assertEqual((x.dtype, x.depth), (bh.f32, 1))
+        self.assertEqual((x.dtype, x.depth), (dtypes.f32, 1))
         self.assertTrue(any(o.kind == "UNPACK" and o.src[0] is x for o in kernel.trace.ops))
       self.assertEqual(bh.check(kernel, lambda x: (x + 1).sum(axis=0), probe=True).verdict, bh.PROBED_OK)
 
@@ -497,13 +498,13 @@ class TestAuthored(unittest.TestCase):
     buf = g.l1((16, 16))
     for _ in g.blocks(8, 2, first=2, last=2): buf[...] += bh.full((16, 16), 1.)
     self.assertEqual([o.arg[1].arg for o in g.build(buf).trace.ops if o.kind == "PACK"], [0, 1, 1])
-    buf = g.l1((16, 16), bh.f16)
+    buf = g.l1((16, 16), dtypes.f16)
     with self.assertRaisesRegex(ValueError, "FP16 Pack_L1_Acc"): buf[...] += bh.zeros((16, 16))
 
   def test_attn_fwd(self):
     for bs, hq, hkv, hdt in ((1, 4, 2, 2), (2, 4, 2, 2), (1, 8, 2, 4), (1, 32, 8, 4)):
       with self.subTest(bs=bs, hq=hq, hdt=hdt):
-        args = [bh.Buffer((bs, 4, h, hdt, 16, 16), bh.bf16) for h in (hq, hkv, hkv)]
+        args = [bh.Buffer((bs, 4, h, hdt, 16, 16), dtypes.bf16) for h in (hq, hkv, hkv)]
         kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
         self.oracle(kernel, llama.make_attn_fwd(hq).lower(*args, to="trace"))
         # Each effect emits only the math it needs, so the scores and running sums fit Dst without spilling even at hdt=4.
@@ -528,13 +529,13 @@ class TestAuthored(unittest.TestCase):
     self.assertTrue(all(r.id in defined and r.owner is defined[r.id].owner for r in refs))
 
   def test_build_cache(self):
-    tile = bh.l1((4, 16, 16), bh.bf16)
+    tile = bh.l1((4, 16, 16), dtypes.bf16)
     a = bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile)
     self.assertIs(bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile), a)
     self.assertIs(bh.build_kernel(authored.two_products, tile, tile, cores=4, trips=17), a)
     for other in (bh.kernel(authored.two_products, cores=4, trips=18).build(tile, tile),
                   bh.kernel(authored.two_products, cores=2, trips=17).build(tile, tile),
-                  bh.kernel(authored.two_products, cores=4, trips=17).build(tile, bh.l1((4, 16, 16), bh.f32))):
+                  bh.kernel(authored.two_products, cores=4, trips=17).build(tile, bh.l1((4, 16, 16), dtypes.f32))):
       self.assertIsNot(other, a)
     with self.assertRaisesRegex(TypeError, "not hashable"): bh.kernel(authored.two_products, trips=[17])
     k = bh.kernel(_offset, cores=1)
@@ -582,21 +583,21 @@ class TestAuthored(unittest.TestCase):
     @dsl.kernel(cores=1)
     def hand(x: bh.l1((16, 16))):
       a = x.unpack_dst()
-      v = bh.sfpu.setexp(a, 127) + (bh.lane() & 1).cast(bh.f32)
-      return bh.stack(bh.where(bh.lane() < 4, v, 0.), bh.sfpu.exman(a).cast(bh.f32)).pack()
+      v = bh.sfpu.setexp(a, 127) + (bh.lane() & 1).cast(dtypes.f32)
+      return bh.stack(bh.where(bh.lane() < 4, v, 0.), bh.sfpu.exman(a).cast(dtypes.f32)).pack()
     self.twin(bh.build_kernel(_intrinsics, bh.l1((16, 16)), cores=1), hand)
 
     @dsl.kernel(cores=1)
-    def add(a: bh.l1((2, 16, 16), bh.bf16), b: bh.l1((2, 16, 16), bh.bf16)):
+    def add(a: bh.l1((2, 16, 16), dtypes.bf16), b: bh.l1((2, 16, 16), dtypes.bf16)):
       return bh.elwadd(a.unpack_b(), b.unpack_a(T=True)).pack()
-    tile = bh.l1((2, 16, 16), bh.bf16)
+    tile = bh.l1((2, 16, 16), dtypes.bf16)
     kernel = bh.build_kernel(_elwadd, tile, tile, cores=1)
     self.twin(kernel, add)
     self.assertEqual(bh.compare(add, kernel).verdict, bh.EQUAL)
 
   def test_movement_and_pack_options(self):
     @dsl.kernel(cores=4)
-    def hand(x: bh.dram((2, 16, 16), bh.bf16), local: bh.l1((16, 16))):
+    def hand(x: bh.dram((2, 16, 16), dtypes.bf16), local: bh.l1((16, 16))):
       c = bh.core
       base = c.y // 2 * 2
       shared = x[c.y // 2].multicast(to=bh.rect(0, base, 1, 2, root=(0, base + 1), noc=1), depth=2)
@@ -608,11 +609,11 @@ class TestAuthored(unittest.TestCase):
       s, w, u = shared.unpack_dst(), swapped.unpack_dst(), up.unpack_dst()
       v = (s + w).eval() * u
       # The graph frontend computes all three packed values in one run of lane operations, then packs.
-      rounded = v.exp(fast=True).stoch_round(bh.bf16)
-      bits = (v.bitcast(bh.i32) & 0x7fffffff).bitcast(bh.f32) + v.cast(bh.i32).cast(bh.f32)
-      a = v.pack(bh.bf16, round=False, relu=True)
+      rounded = v.exp(fast=True).stoch_round(dtypes.bf16)
+      bits = (v.bitcast(dtypes.i32) & 0x7fffffff).bitcast(dtypes.f32) + v.cast(dtypes.i32).cast(dtypes.f32)
+      a = v.pack(dtypes.bf16, round=False, relu=True)
       return a, rounded.pack(layout=bh.ROW_MAJOR), bits.pack(depth=2), everyone, rest
-    self.twin(bh.build_kernel(_moves, bh.Buffer((2, 16, 16), bh.bf16), bh.l1((16, 16)), cores=4), hand)
+    self.twin(bh.build_kernel(_moves, bh.Buffer((2, 16, 16), dtypes.bf16), bh.l1((16, 16)), cores=4), hand)
 
   def test_gdn(self):
     hand = gdn.gdn_step_sfpu.lower(to="trace")

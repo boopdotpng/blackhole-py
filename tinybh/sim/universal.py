@@ -6,9 +6,10 @@ from random import Random
 import numpy as np
 
 import tinybh as b
+from tinybh import dtypes
 from ..runtime.abi import WALL_CLOCK_HZ
 
-_DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f16, "fp8": b.fp8e4m3}
+_DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtypes.bfp4, "f16": dtypes.f16, "fp8": dtypes.fp8e4m3}
 
 
 # =============================================================================
@@ -22,7 +23,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gemv_dual(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
+    def gemv_dual(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
       nb, _, K, _ = W.tiles
       out = b.dram.empty((nb, 4, 1, 16), dt_o)
       grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -44,7 +45,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gemv_res(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), b.f32)):
+    def gemv_res(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), dtypes.f32)):
       nb, K, _ = W.tiles
       out = res
       grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -62,7 +63,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
   if mode == "ksplit":
     # K-split GEMV across `cores` (gather into (0, 0)), like ba_proj!
     @b.kernel(cores=cores)
-    def gemv_ksplit(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("K", 4, 16, 16), dt_w)):
+    def gemv_ksplit(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("K", 4, 16, 16), dt_w)):
       K = W.tiles[0]
       k_per = K // cores
       b_per = k_per // 4
@@ -84,7 +85,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
     return gemv_ksplit
 
   @b.kernel(cores=cores)
-  def gemv_basic(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
+  def gemv_basic(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
     nb, K, _ = W.tiles
     out = b.dram.empty((nb, 4, 1, 16), dt_o)
     grp = b.core.all if (hoist_mcast and cores > 1) else None
@@ -102,13 +103,13 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
 
 def _gemv_params(r):
   k = _make_gemv_bench(r["cores"], r["w_dt"], r["out_dt"], r["slab"], r["fidelity"], r["stages"], r["mode"], r["hoist_mcast"])
-  x = b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16)
+  x = b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16)
   if r["mode"] == "dual":
     W = b.Buffer((r["nb"], 2, r["K"], 4, 16, 16), _DT[r["w_dt"]])
     return k, [x, W], {}
   if r["mode"] == "res":
     W = b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])
-    res = b.Buffer((r["nb"], 4, 1, 16), b.f32)
+    res = b.Buffer((r["nb"], 4, 1, 16), dtypes.f32)
     return k, [x, W, res], {}
   if r["mode"] == "ksplit":
     W = b.Buffer((r["K"], 4, 16, 16), _DT[r["w_dt"]])
@@ -209,7 +210,7 @@ def _wu_params(r):
   k = _make_write_update(r["cores"], r["mode"], r["dt"], r["face_rows"], r["faces"], r["stages"])
   buf = b.Buffer((r["nt"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])
   if r["mode"] == "rmw":
-    w = b.Buffer((r["faces"], r["face_rows"], 16), b.f32)
+    w = b.Buffer((r["faces"], r["face_rows"], 16), dtypes.f32)
     return k, [buf, w], {}
   return k, [buf], {}
 
@@ -257,9 +258,9 @@ def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
   dt_w = _DT[w_dt]
   if kind == "dyn_attend":
     @b.kernel(cores=cores)
-    def dyn_attend(q: b.dram((cores, 4, 1, 16), b.bf16), kc: b.dram(("max_blk", 4, 16, 16), b.bf16), vc: b.dram(("max_blk", 4, 16, 16), b.bf16), pos: b.i32[0:2048]):
+    def dyn_attend(q: b.dram((cores, 4, 1, 16), dtypes.bf16), kc: b.dram(("max_blk", 4, 16, 16), dtypes.bf16), vc: b.dram(("max_blk", 4, 16, 16), dtypes.bf16), pos: dtypes.i32[0:2048]):
       max_blk = kc.tiles[0]
-      out = b.dram.empty((cores, 4, 1, 16), b.bf16)
+      out = b.dram.empty((cores, 4, 1, 16), dtypes.bf16)
       qb = q[b.core.id].read()
       n_blk = (pos // 16 + 1).clamp(1, max_blk)
       m, l, o = b.full((1, 16), -1e30), b.zeros((1, 16)), b.zeros((4, 1, 16))
@@ -271,20 +272,20 @@ def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
         alpha, prob = b.exp(m - peak), b.exp(dot - peak)
         m.set(peak)
         l.set(l * alpha + prob.sum(over=b.cols))
-        pb = prob.pack(dtype=b.bf16).unpack_b()
+        pb = prob.pack(dtype=dtypes.bf16).unpack_b()
         vb = vc[blk].read(depth=stages)
         o *= alpha
         o.mvmul(pb, vb.unpack_a(), fidelity=2)
-      out[b.core.id] = (o / l).pack(dtype=b.bf16)
+      out[b.core.id] = (o / l).pack(dtype=dtypes.bf16)
       return out
     return dyn_attend
 
   if kind == "scalar_moe":
     # Runtime scalar() expert lookup + BFP4/BFP8/BF16 GEMV (Inkling MoE style!)
     @b.kernel(cores=cores)
-    def scalar_moe(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram((16, "K", 4, 16, 16), dt_w), ids: b.dram((1, 1, 16), b.i32)):
+    def scalar_moe(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram((16, "K", 4, 16, 16), dt_w), ids: b.dram((1, 1, 16), dtypes.i32)):
       K = W.tiles[1]
-      out = b.dram.empty((cores, 4, 1, 16), b.f32)
+      out = b.dram.empty((cores, 4, 1, 16), dtypes.f32)
       x_l1 = (x.multicast() if cores > 1 else x.read())
       id_l1 = (ids[0].multicast() if cores > 1 else ids[0].read())
       acc = b.zeros((4, 1, 16))
@@ -299,18 +300,18 @@ def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
 
   if kind == "fp8_stream":
     @b.kernel(cores=cores)
-    def fp8_stream(x: b.dram(("nt", "f", 16, 16), b.fp8e4m3)):
+    def fp8_stream(x: b.dram(("nt", "f", 16, 16), dtypes.fp8e4m3)):
       nt, f = x.tiles
-      out = b.dram.empty((nt, f, 16, 16), b.fp8e4m3)
+      out = b.dram.empty((nt, f, 16, 16), dtypes.fp8e4m3)
       for i in b.shard(nt):
         v = x[i].read(depth=stages).unpack_dst()
-        out[i] = (b.silu(v) + 0.125).pack(dtype=b.fp8e4m3)
+        out[i] = (b.silu(v) + 0.125).pack(dtype=dtypes.fp8e4m3)
       return out
     return fp8_stream
 
   # param_branch: runtime scalar branch + sparse dram.update (embed_token / kv_cache_append style)
   @b.kernel(cores=cores)
-  def param_branch(table: b.dram((256, cores, 4, 1, 16), b.bf16), h: b.dram((cores, 4, 1, 16), b.f32), tok: b.i32[0:256]):
+  def param_branch(table: b.dram((256, cores, 4, 1, 16), dtypes.bf16), h: b.dram((cores, 4, 1, 16), dtypes.f32), tok: dtypes.i32[0:256]):
     out = h
     c = b.core.id
     t = tok.clamp(0, 255)
@@ -327,23 +328,23 @@ def _rt_params(r):
   if r["kind"] == "dyn_attend":
     pos = r["params"]["pos"]
     args = [
-      b.Buffer((r["cores"], 4, 1, 16), b.bf16),
-      b.Buffer((r["max_blk"], 4, 16, 16), b.bf16),
-      b.Buffer((r["max_blk"], 4, 16, 16), b.bf16),
+      b.Buffer((r["cores"], 4, 1, 16), dtypes.bf16),
+      b.Buffer((r["max_blk"], 4, 16, 16), dtypes.bf16),
+      b.Buffer((r["max_blk"], 4, 16, 16), dtypes.bf16),
       pos,
     ]
     return k, args, {}
   if r["kind"] == "scalar_moe":
     args = [
-      b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16),
+      b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16),
       b.Buffer((16, r["K"], 4, 16, 16), _DT[r["w_dt"]]),
-      b.Buffer((1, 1, 16), b.i32),
+      b.Buffer((1, 1, 16), dtypes.i32),
     ]
     return k, args, {}
   if r["kind"] == "fp8_stream":
-    return k, [b.Buffer((r["nt"], r["faces"], 16, 16), b.fp8e4m3)], {}
+    return k, [b.Buffer((r["nt"], r["faces"], 16, 16), dtypes.fp8e4m3)], {}
   tok = r["params"]["tok"]
-  return k, [b.Buffer((256, r["cores"], 4, 1, 16), b.bf16), b.Buffer((r["cores"], 4, 1, 16), b.f32), tok], {}
+  return k, [b.Buffer((256, r["cores"], 4, 1, 16), dtypes.bf16), b.Buffer((r["cores"], 4, 1, 16), dtypes.f32), tok], {}
 
 
 def runtime_groups(seed=621, count=90):
@@ -420,7 +421,7 @@ def _make_eth_bench(cores, kind, dt, w_dt, face_rows, faces, rounds, stages, sla
   # Fused TP=2 GEMV + Ethernet AllReduce + dram.update(res)
   dt_w = _DT[w_dt]
   @b.kernel(cores=cores)
-  def eth_gemv_ar(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram((cores, "K", 4, 16, 16), dt_w), res: b.dram((cores, 4, 1, 16), b.f32)):
+  def eth_gemv_ar(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram((cores, "K", 4, 16, 16), dt_w), res: b.dram((cores, 4, 1, 16), dtypes.f32)):
     K = W.tiles[1]
     out = res
     c = b.core.id
@@ -447,9 +448,9 @@ def _eth_params(r):
   if r["kind"] == "stream":
     return k, [b.Buffer((r["cores"], r["trips"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
   return k, [
-    b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16),
+    b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16),
     b.Buffer((r["cores"], r["K"], 4, 16, 16), _DT[r["w_dt"]]),
-    b.Buffer((r["cores"], 4, 1, 16), b.f32),
+    b.Buffer((r["cores"], 4, 1, 16), dtypes.f32),
   ], {}
 
 
@@ -501,57 +502,57 @@ def _weird_unseen_params(r):
   from infserver.models import inkling as ink, qwen3_8_27b as q
   op = r["op"]
   if op == "qwen_centered_rmsnorm":
-    return q.make_centered_rmsnorm(80, 20), [b.Buffer((80, 4, 1, 16), b.f32), b.Buffer((80, 4, 1, 16), b.f32)], {}
+    return q.make_centered_rmsnorm(80, 20), [b.Buffer((80, 4, 1, 16), dtypes.f32), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
   if op == "qwen_gemv_bfp8":
-    return q.make_gemv(112, slab=16, fidelity=2), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((112, 320, 4, 16, 16), b.bfp8)], {}
+    return q.make_gemv(112, slab=16, fidelity=2), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((112, 320, 4, 16, 16), dtypes.bfp8)], {}
   if op == "qwen_gemv_bfp4":
-    return q.make_gemv(128, slab=16, fidelity=1), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((128, 320, 4, 16, 16), b.bfp4)], {}
+    return q.make_gemv(128, slab=16, fidelity=1), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((128, 320, 4, 16, 16), dtypes.bfp4)], {}
   if op == "qwen_gemv_res_tp1":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [b.Buffer((96, 4, 1, 16), b.bf16), b.Buffer((80, 384, 4, 16, 16), b.bfp8), b.Buffer((80, 4, 1, 16), b.f32)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
   if op == "qwen_gemv_res_tp2_eth":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [b.Buffer((96, 4, 1, 16), b.bf16), b.Buffer((80, 384, 4, 16, 16), b.bfp8), b.Buffer((80, 4, 1, 16), b.f32)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
   if op == "qwen_ba_proj":
-    return q.make_ba_proj(320, k_splits=10, slab=16), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((2, 320, 4, 16, 16), b.bf16)], {}
+    return q.make_ba_proj(320, k_splits=10, slab=16), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((2, 320, 4, 16, 16), dtypes.bf16)], {}
   if op == "qwen_swiglu_gu_bfp4":
-    return q.make_swiglu_gu(136, slab=16), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((136, 2, 320, 4, 16, 16), b.bfp4)], {}
+    return q.make_swiglu_gu(136, slab=16), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((136, 2, 320, 4, 16, 16), dtypes.bfp4)], {}
   if op == "qwen_qk_partial_rope":
     return q.make_qk_centered_partial_rope(24, 4, 16, 2), [
-      b.Buffer((56 * 4, 4, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32),
-      b.Buffer((256, 2, 1, 16), b.f32), b.Buffer((256, 2, 1, 16), b.f32), r["params"]["pos"],
+      b.Buffer((56 * 4, 4, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32),
+      b.Buffer((256, 2, 1, 16), dtypes.f32), b.Buffer((256, 2, 1, 16), dtypes.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_kv_cache_append":
     return q.make_kv_cache_append(24, 4, 16), [
-      b.Buffer((64, 4, 4, 4, 16, 16), b.bf16), b.Buffer((64, 4, 4, 4, 16, 16), b.bf16),
-      b.Buffer((28, 4, 4, 1, 16), b.bf16), b.Buffer((56 * 4, 4, 1, 16), b.f32),
-      b.Buffer((16, 16, 16), b.f32), r["params"]["pos"],
+      b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16), b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16),
+      b.Buffer((28, 4, 4, 1, 16), dtypes.bf16), b.Buffer((56 * 4, 4, 1, 16), dtypes.f32),
+      b.Buffer((16, 16, 16), dtypes.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_gqa_attend":
     return q.make_gqa_gated_attend(24, 4, 16, dynamic_blocks=True), [
-      b.Buffer((28, 4, 4, 1, 16), b.bf16), b.Buffer((56 * 4, 4, 1, 16), b.f32),
-      b.Buffer((64, 4, 4, 4, 16, 16), b.bf16), b.Buffer((64, 4, 4, 4, 16, 16), b.bf16),
-      b.Buffer((17, 1, 16), b.f32), r["params"]["pos"],
+      b.Buffer((28, 4, 4, 1, 16), dtypes.bf16), b.Buffer((56 * 4, 4, 1, 16), dtypes.f32),
+      b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16), b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16),
+      b.Buffer((17, 1, 16), dtypes.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_gdn_conv4":
     return q.make_gdn_conv4_decode(80), [
-      b.Buffer((256, 4, 1, 16), b.f32), b.Buffer((3, 160, 4, 1, 16), b.f32), b.Buffer((160, 4, 4, 1, 16), b.f32),
+      b.Buffer((256, 4, 1, 16), dtypes.f32), b.Buffer((3, 160, 4, 1, 16), dtypes.f32), b.Buffer((160, 4, 4, 1, 16), dtypes.f32),
     ], {}
   if op == "qwen_gdn_state_dec":
     return q.make_gdn_state_decode(16, 48, 8, 8), [
-      b.Buffer((48, 8, 8, 16, 16), b.f32), b.Buffer((160, 4, 1, 16), b.f32), b.Buffer((2, 4, 1, 16), b.f32),
-      b.Buffer((4, 1, 16), b.f32), b.Buffer((4, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32),
+      b.Buffer((48, 8, 8, 16, 16), dtypes.f32), b.Buffer((160, 4, 1, 16), dtypes.f32), b.Buffer((2, 4, 1, 16), dtypes.f32),
+      b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32),
     ], {}
   if op == "qwen_gdn_gated_rms":
     return q.make_gdn_gated_rms(48, 8, 160), [
-      b.Buffer((48, 8, 1, 16), b.f32), b.Buffer((256, 4, 1, 16), b.f32), b.Buffer((8, 1, 16), b.f32),
+      b.Buffer((48, 8, 1, 16), dtypes.f32), b.Buffer((256, 4, 1, 16), dtypes.f32), b.Buffer((8, 1, 16), dtypes.f32),
     ], {}
   if op == "qwen_zero_tiles":
-    return q.zero_tiles, [b.Buffer((16384, 16, 16), b.f32)], {}
+    return q.zero_tiles, [b.Buffer((16384, 16, 16), dtypes.f32)], {}
   if op == "inkling_kv_attend":
     return ink.kv_attend_kernel(24, 4), [
-      b.Buffer((72, 2, 4, 1, 16), b.f32), b.Buffer((24, 2, 4, 1, 16), b.f32),
-      b.Buffer((24, 1, 16), b.f32), b.Buffer((16, 64, 16, 16), b.bf16),
-      b.Buffer((1024, 1, 16), b.f32), b.Buffer((8, 64, 2, 8, 16, 16), b.bf16),
-      b.Buffer((24, 2, 4, 1, 16), b.bf16), r["params"]["pos"],
+      b.Buffer((72, 2, 4, 1, 16), dtypes.f32), b.Buffer((24, 2, 4, 1, 16), dtypes.f32),
+      b.Buffer((24, 1, 16), dtypes.f32), b.Buffer((16, 64, 16, 16), dtypes.bf16),
+      b.Buffer((1024, 1, 16), dtypes.f32), b.Buffer((8, 64, 2, 8, 16, 16), dtypes.bf16),
+      b.Buffer((24, 2, 4, 1, 16), dtypes.bf16), r["params"]["pos"],
     ], dict(global_attn=False)
   raise ValueError(f"unknown weird_unseen op {op}")
 
@@ -646,7 +647,7 @@ def collect(out, groups_list):
       bound = []
       for i, a in enumerate(args):
         if isinstance(a, b.Buffer):
-          src = ar[6] if a.dtype in (b.i32, b.u32) else ar[i % 6]
+          src = ar[6] if a.dtype in (dtypes.i32, dtypes.u32) else ar[i % 6]
           assert a.nbytes <= src.nbytes, (r, a.nbytes)
           bound.append(a.replace(mem=src.view(0, a.nbytes)))
         else:
