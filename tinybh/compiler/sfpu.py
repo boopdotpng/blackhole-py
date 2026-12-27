@@ -1,28 +1,371 @@
+"""The SFPU: lane expressions, the math library built from them, and their lowering to LReg code.
+
+A LaneExpr describes what one 32-bit lane computes. `compile_sfpu` turns it into SFPU words:
+selection picks instructions over virtual registers, allocation maps them onto the eight LRegs,
+and `interleave2` runs two row pairs through one body. SFPLOADMACRO sequences cover the fast approximations.
+"""
 from __future__ import annotations
+import functools, math, struct
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
-from .lane import (
-  BIG, GELU_LUT, LOG2E, RSQRT_FAST_C0, RSQRT_FAST_C1, RSQRT_POLY, SIG_LUT, SILU_LUT, TANH_LUT, _UNARY_MATH,
-  LaneExpr, LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, SFPUError, arecip, exexp, exman, expand_lane,
-  exp, exp2, exp2_fast, exp_fast, fold_cols, fold_rows, gelu, gelu_fast, iter_lane, lane, log2, lreg, lut6,
-  lut6_regs, map_lane, maximum, minimum, poly, recip, recip_fast, ror8, rsqrt, rsqrt_fast, scale2, setexp,
-  sigmoid, sigmoid_fast, silu, silu_fast, sqrt, tanh, tanh_fast, tile_idx, transpose4, where,
-)
-from .macros import SFPU_MACRO_OPS, SfpMacro, SfpSeq, bits, loadi, macro_words, sfpu_macro_for
 
-__all__ = [
-  "BIG", "GELU_LUT", "LOG2E", "RSQRT_FAST_C0", "RSQRT_FAST_C1", "RSQRT_POLY", "SIG_LUT", "SILU_LUT", "TANH_LUT",
-  "SFPU_MACRO_OPS", "Compiled", "FMT", "FIXED", "Ins", "LaneExpr", "LBinary", "LCast", "LConst", "LParam", "LSf",
-  "LUnary", "LWhere", "SFPUError", "Select", "SfpMacro", "SfpSeq", "VReg", "allocate", "arecip", "bits",
-  "compile_sfpu", "exexp", "exman", "exp", "exp2", "exp2_fast", "exp_fast", "expand_lane", "fold_cols",
-  "fold_rows", "gelu", "gelu_fast", "interleave2", "iter_lane", "lane", "loadi", "log2", "lreg", "lregs_written",
-  "lut6", "lut6_regs", "macro_words", "map_lane", "maximum", "minimum", "mov", "poly", "recip", "recip_fast",
-  "ror8", "rsqrt", "rsqrt_fast", "scale2", "setexp", "sfpu_macro_for", "sigmoid", "sigmoid_fast", "silu",
-  "silu_fast", "sqrt", "tanh", "tanh_fast", "tile_idx", "transpose4", "where",
-]
+# **** Lane expressions ****
+
+class SFPUError(NotImplementedError): pass
+
+class LaneExpr:
+  __slots__ = ()
+  dtype: DType
+  __hash__ = object.__hash__  # Lane DAGs are memoized by identity.
+
+  def children(self) -> tuple[LaneExpr, ...]: return ()
+  def _as_lane(self) -> LaneExpr: return self
+
+  def _wrap(self, x, hint: DType | None = None) -> LaneExpr:
+    dt = self.dtype if hint is None else hint
+    if isinstance(x, LaneExpr): return x._as_lane()
+    if isinstance(x, bool): return LConst(x, dtypes.bool)
+    if isinstance(x, int): return LConst(x, dtypes.int32 if dtypes.is_int(dt) else dt)
+    if isinstance(x, float): return LConst(x, dtypes.float32 if not dtypes.is_float(dt) else dt)
+    raise TypeError(f"unsupported LaneExpr operand {type(x).__name__}")
+
+  def _bin(self, op: str, o, *, flip: bool = False) -> LaneExpr:
+    if not isinstance(o, (LaneExpr, bool, int, float)): return NotImplemented  # a Dst value takes over through its reflected operator
+    a, b = _common(self._as_lane(), self._wrap(o, self.dtype))
+    if flip: a, b = b, a
+    return LBinary(op, a, b, dtypes.bool if op in ("lt", "eq", "ne") else a.dtype)
+
+  def __bool__(self): raise TypeError("a lane expression has no Python truth value. Use where()")
+  def __abs__(self): return LSf("abs", (self._as_lane(),), dtypes.float32)
+
+  def __truediv__(self, other):
+    x = self._as_lane()
+    if not dtypes.is_float(x.dtype): raise TypeError("SFPU division requires a floating value")
+    if type(other) in (int, float): return x * (1.0 / other)
+    if not isinstance(other, LaneExpr): return NotImplemented
+    return x * LUnary("recip", self._wrap(other, x.dtype).cast(dtypes.f32), dtypes.f32)
+
+  def __rtruediv__(self, other):
+    inv = LUnary("recip", self._as_lane().cast(dtypes.f32), dtypes.f32)
+    return inv if type(other) in (int, float) and other == 1 else other * inv
+
+  def stoch_round(self, dtype: DType) -> LaneExpr:
+    if self.dtype is not dtypes.f32 or dtype not in (dtypes.f16, dtypes.bf16):
+      raise TypeError("stoch_round requires F32 to F16 or BF16")
+    return LUnary("stoch_round", self._as_lane(), dtype)
+
+  def __neg__(self) -> LaneExpr:
+    a = self._as_lane()
+    return LUnary("neg", a, a.dtype)
+
+  def __invert__(self) -> LaneExpr:
+    a = self._as_lane()
+    return LUnary("not", a, a.dtype)
+
+  def _pair(op: str):
+    return (lambda self, x: self._bin(op, x)), (lambda self, x: self._bin(op, x, flip=True))
+
+  __add__, __radd__ = _pair("add")
+  __sub__, __rsub__ = _pair("sub")
+  __mul__, __rmul__ = _pair("mul")
+  __and__, __rand__ = _pair("and")
+  __or__, __ror__ = _pair("or")
+  __xor__, __rxor__ = _pair("xor")
+  __lt__, __gt__ = _pair("lt")
+  def __le__(self, x): return NotImplemented if (p := self.__gt__(x)) is NotImplemented else ~p
+  def __ge__(self, x): return NotImplemented if (p := self.__lt__(x)) is NotImplemented else ~p
+  def __eq__(self, x): return self._bin("eq", x)  # type: ignore[override]
+  def __ne__(self, x): return self._bin("ne", x)  # type: ignore[override]
+  def __lshift__(self, x): return self._bin("shl", x)
+  def __rshift__(self, x): return self._bin("shr", x)
+
+  def cast(self, dtype: DType) -> LaneExpr:
+    a = self._as_lane()
+    return self if a.dtype is dtype else LCast(a, dtype, False)
+
+  def bitcast(self, dtype: DType) -> LaneExpr:
+    a = self._as_lane()
+    return self if a.dtype is dtype else LCast(a, dtype, True)
+
+  def trunc(self) -> LaneExpr:
+    a = self._as_lane()
+    return LUnary("trunc", a, a.dtype)
+
+def _common(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
+  if a.dtype is b.dtype: return a, b
+  floats = [x.dtype for x in (a, b) if dtypes.is_float(x.dtype)]
+  to = dtypes.f32 if len(floats) == 2 else floats[0] if floats else next(x.dtype for x in (a, b) if x.dtype is not dtypes.bool)
+  return tuple(x if x.dtype is to else LCast(x, to) for x in (a, b))  # type: ignore[return-value]
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LConst(LaneExpr):
+  val: float | int | bool
+  dtype: DType = dtypes.float32
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LParam(LaneExpr):
+  slot: int
+  dtype: DType = dtypes.float32
+  name: str = ""
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LUnary(LaneExpr):
+  op: str
+  x: LaneExpr
+  dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.x,)
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LBinary(LaneExpr):
+  op: str
+  a: LaneExpr
+  b: LaneExpr
+  dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.a, self.b)
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LWhere(LaneExpr):
+  cond: LaneExpr
+  t: LaneExpr
+  f: LaneExpr
+  dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return (self.cond, self.t, self.f)
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LCast(LaneExpr):
+  x: LaneExpr
+  dtype: DType
+  bitcast: bool = False
+  def children(self) -> tuple[LaneExpr, ...]: return (self.x,)
+
+@dataclass(frozen=True, slots=True, eq=False)
+class LSf(LaneExpr):
+  op: str
+  args: tuple[LaneExpr, ...]
+  dtype: DType
+  def children(self) -> tuple[LaneExpr, ...]: return self.args
+
+def where(cond, t, f):
+  if not isinstance(cond, LaneExpr) or cond.dtype is not dtypes.bool:
+    raise TypeError("where requires a lane or index predicate")
+  hint = next((v.dtype for v in (t, f) if isinstance(v, LaneExpr)), dtypes.f32 if any(type(v) is float for v in (t, f)) else dtypes.i32)
+  a, b = _common(cond._wrap(t, hint), cond._wrap(f, hint))
+  return LWhere(cond._as_lane(), a, b, a.dtype)
+
+def _extreme(op: str, a, b):
+  if isinstance(a, LaneExpr): return a._bin(op, b)
+  if isinstance(b, LaneExpr): return b._bin(op, a, flip=True)
+  return (max if op == "max" else min)(a, b)
+
+def maximum(a, b): return _extreme("max", a, b)
+def minimum(a, b): return _extreme("min", a, b)
+
+def iter_lane(root: LaneExpr) -> list[LaneExpr]:
+  order, seen = [], set()
+  def walk(u: LaneExpr):
+    if u in seen: return
+    seen.add(u)
+    for c in u.children(): walk(c)
+    order.append(u)
+  walk(root)
+  return order
+
+def map_lane(root: LaneExpr, fn) -> LaneExpr:
+  memo: dict[LaneExpr, LaneExpr] = {}
+  def go(u: LaneExpr) -> LaneExpr:
+    if u in memo: return memo[u]
+    orig, children = u, u.children()
+    kids = tuple(map(go, children))
+    if children and any(a is not b for a, b in zip(kids, children)):
+      match u:
+        case LUnary(op): u = LUnary(op, *kids, u.dtype)
+        case LBinary(op): u = LBinary(op, *kids, u.dtype)
+        case LWhere(): u = LWhere(*kids, u.dtype)
+        case LCast(): u = LCast(*kids, u.dtype, u.bitcast)
+        case LSf(op): u = LSf(op, kids, u.dtype)
+    memo[orig] = fn(u, go)
+    return memo[orig]
+  return go(root)
+
+# **** SFPU intrinsics ****
+
+def arecip(x: LaneExpr) -> LaneExpr: return LSf("arecip", (x._as_lane(),), dtypes.float32)
+def exexp(x: LaneExpr) -> LaneExpr: return LSf("exexp", (x._as_lane(),), dtypes.int32)
+def exman(x: LaneExpr) -> LaneExpr: return LSf("exman", (x._as_lane(),), dtypes.int32)
+def setexp(x: LaneExpr, e: int) -> LaneExpr: return LSf("setexp", (x._as_lane(), LConst(e, dtypes.int32)), dtypes.float32)
+def ror8(x: LaneExpr) -> LaneExpr:
+  lx = x._as_lane()
+  return LSf("ror8", (lx,), lx.dtype)
+
+def transpose4(*xs: LaneExpr) -> tuple[LaneExpr, ...]:
+  if len(xs) not in (4, 8): raise SFPUError("transpose4 takes 4 or 8 values")
+  ls = tuple(x._as_lane() for x in xs)
+  return tuple(LSf("transpose", (*ls, LConst(i, dtypes.int32)), x.dtype) for i, x in enumerate(ls))
+
+def _bin_op(op: str, a: LaneExpr, b: LaneExpr) -> LaneExpr:
+  return a + b if op == "add" else maximum(a, b) if op == "max" else LBinary(op, a, b, a.dtype)
+
+def fold_cols(x: LaneExpr, op: str) -> LaneExpr:
+  for n in (1, 2, 4): x = _bin_op(op, x, functools.reduce(lambda y, _: ror8(y), range(n), x))
+  return x
+
+def fold_rows(x: LaneExpr, op: str, rows: int = 4) -> LaneExpr:
+  ts = transpose4(x, x, x, x)
+  if rows <= 1: return ts[0]
+  a, b, *cd = ts[:rows]
+  if not cd: return _bin_op(op, a, b)
+  return _bin_op(op, _bin_op(op, a, b), cd[0] if len(cd) == 1 else _bin_op(op, cd[0], cd[1]))
+
+def lreg(n: int, dtype: DType = dtypes.float32) -> LaneExpr:
+  if not 0 <= n <= 15: raise SFPUError(f"there is no LReg {n}")
+  return LSf("lreg", (LConst(n, dtypes.int32),), dtype)
+
+def lane() -> LaneExpr: return LSf("lane", (), dtypes.int32)
+def tile_idx():
+  i = lane()
+  return i >> 4, i & 15
+
+def lut6_regs(slopes: Sequence[float], offsets: Sequence[float]) -> dict[int, int]:
+  def half(v: float) -> int:
+    h = struct.unpack("<H", struct.pack("<e", v))[0]
+    if v and not 0 < (h >> 10) & 31 < 31: raise SFPUError(f"lut6 has no {v}: its numbers are 0 or 2^-14 to 65504")
+    return h if v else 0x7C00
+  if len(slopes) != 6 or len(offsets) != 6: raise SFPUError("lut6 has 6 pieces")
+  return {at_ + i: half(xs[2 * i]) | (half(xs[2 * i + 1]) << 16) for at_, xs in ((0, slopes), (4, offsets)) for i in range(3)}
+
+def lut6(x: LaneExpr, slopes: Sequence[float], offsets: Sequence[float], cut: int = 3, odd: bool = False) -> LaneExpr:
+  if cut not in (3, 4): raise SFPUError(f"lut6 cuts at 3 or 4, not {cut}")
+  regs = lut6_regs(slopes, offsets)
+  return LSf("lut", (x._as_lane(), *(LConst(v, dtypes.int32) for v in (*regs.values(), cut - 1 + 4 * odd))), dtypes.float32)
+
+# **** Elementary math functions & minimax LUTs ****
+
+LOG2E, BIG = 1 / math.log(2), 1.5 * 2**23
+RSQRT_POLY = (0.274292707, 0.314002633, 0.374999791, 0.499998182)
+RSQRT_FAST_C0, RSQRT_FAST_C1 = 0x5F0B3892, 1.89099014875
+
+def poly(x: LaneExpr, *cs: float) -> LaneExpr:
+  y = x * cs[0] + cs[1]
+  for c in cs[2:]: y = y * x + c
+  return y
+
+def scale2(y: LaneExpr, t: LaneExpr) -> LaneExpr:
+  return (y.bitcast(dtypes.int32) + (t.bitcast(dtypes.int32) << 23)).bitcast(dtypes.float32)
+
+def recip(x: LaneExpr) -> LaneExpr:
+  y = arecip(x)
+  e = 1.0 - x * y
+  return y * (e * e + e) + y
+
+def recip_fast(x: LaneExpr) -> LaneExpr:
+  y = arecip(x)
+  return y * (1.0 - x * y) + y
+
+def exp2(x: LaneExpr) -> LaneExpr:
+  x = minimum(maximum(x, -127.0), 128.0)
+  t = x + BIG
+  return scale2(poly(x - (t - BIG), 0.00132644537, 0.00967172533, 0.0555073619, 0.240222394, 0.693147004, 1.0), t)
+
+def exp2_fast(x: LaneExpr) -> LaneExpr:
+  t = x + BIG
+  return scale2(poly(x - (t - BIG), 0.0551703423, 0.242620587, 0.693261921, 0.999927521), t)
+
+def exp(x: LaneExpr) -> LaneExpr:
+  x = minimum(maximum(x, -88.0), 88.72)
+  t = x * LOG2E + BIG
+  r = x - (t - BIG) * math.log(2)
+  return scale2(poly(r, 0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), t)
+
+def exp_fast(x: LaneExpr) -> LaneExpr:
+  return exp2_fast(minimum(maximum(x, -88.0), 88.72) * LOG2E)
+
+def log2(x: LaneExpr) -> LaneExpr:
+  i = x.bitcast(dtypes.int32)
+  n = (i - 0x3F3504F3) >> 23
+  f = (i - (n << 23)).bitcast(dtypes.float32) - 1.0
+  p = poly(f, -0.145811826, 0.234042615, -0.248876914, 0.287098676, -0.360239625, 0.480923235, -0.721352816, 1.4426949)
+  return p * f + n.cast(dtypes.float32)
+
+def rsqrt_fast(x: LaneExpr) -> LaneExpr:
+  y = (LConst(RSQRT_FAST_C0, dtypes.int32) - (x.bitcast(dtypes.int32) >> 1)).bitcast(dtypes.float32)
+  return y * (RSQRT_FAST_C1 - (x * y) * y)
+
+def _rsqrt(x: LaneExpr) -> tuple[LaneExpr, LaneExpr, LaneExpr]:
+  y = (LConst(0x5F3759DF, dtypes.int32) - (x.bitcast(dtypes.int32) >> 1)).bitcast(dtypes.float32)
+  q = x * y
+  e = 1.0 - q * y
+  return y, q, poly(e, *RSQRT_POLY) * e
+
+def rsqrt(x: LaneExpr) -> LaneExpr:
+  y, _, p = _rsqrt(x)
+  return y * p + y
+
+def sqrt(x: LaneExpr) -> LaneExpr:
+  _, q, p = _rsqrt(x)
+  return q * p + q
+
+def sigmoid(x: LaneExpr) -> LaneExpr: return recip(exp(x * -1.0) + 1.0)
+def silu(x: LaneExpr) -> LaneExpr: return x * sigmoid(x)
+def gelu(x: LaneExpr) -> LaneExpr:
+  k = math.sqrt(8 / math.pi)
+  return x * sigmoid((x * x * (0.044715 * k) + k) * x)
+
+def tanh(x: LaneExpr) -> LaneExpr:
+  u = minimum(maximum(x * -2.0, -20.0), 20.0)
+  t = u * LOG2E + BIG
+  r = u - (t - BIG) * math.log(2)
+  s = scale2(LConst(1.0, dtypes.float32), t)
+  e = s * (poly(r, 0.00833809469, 0.0418736599, 0.166668326, 0.49999395, 1.0) * r) + (s - 1.0)
+  return e * -1.0 * recip(e + 2.0)
+
+TANH_LUT = (
+  (0.92431640625, 0.59912109375, 0.287109375, 0.11773681640625, 0.0310211181640625, 0.0),
+  (0.00702667236328125, 0.1741943359375, 0.48193359375, 0.73193359375, 0.90576171875, 1.0),
+)
+SIG_LUT = (
+  (0.244873046875, 0.2171630859375, 0.1729736328125, 0.12646484375, 0.05059814453125, 0.0),
+  (0.0004916191101074219, 0.0150909423828125, 0.0595703125, 0.1292724609375, 0.290283203125, 0.5),
+)
+SILU_LUT = (
+  (0.1224365234375, 0.339599609375, 0.49072265625, 0.5703125, 0.58349609375, 0.5),
+  (-0.007526397705078125, -0.11444091796875, -0.26318359375, -0.380615234375, -0.399169921875, 0.0),
+)
+GELU_LUT = (
+  (0.19140625, 0.4912109375, 0.6171875, 0.609375, 0.54150390625, 0.5),
+  (-0.0115814208984375, -0.1566162109375, -0.27734375, -0.262939453125, -0.1239013671875, 0.0),
+)
+
+def tanh_fast(x: LaneExpr) -> LaneExpr: return lut6(x, *TANH_LUT, cut=3, odd=True)
+def sigmoid_fast(x: LaneExpr) -> LaneExpr: return lut6(x, *SIG_LUT, cut=4, odd=True) + 0.5
+def silu_fast(x: LaneExpr) -> LaneExpr: return x * 0.5 + lut6(x, *SILU_LUT, cut=4, odd=False)
+def gelu_fast(x: LaneExpr) -> LaneExpr: return x * 0.5 + lut6(x, *GELU_LUT, cut=3, odd=False)
+
+_UNARY_MATH: dict[str, Callable[[LaneExpr], LaneExpr]] = {
+  "recip": recip, "recip_fast": recip_fast, "exp": exp, "exp_fast": exp_fast, "exp2": exp2, "exp2_fast": exp2_fast,
+  "log2": log2, "sqrt": sqrt, "rsqrt": rsqrt, "rsqrt_fast": rsqrt_fast, "sigmoid": sigmoid, "sigmoid_fast": sigmoid_fast,
+  "tanh": tanh, "tanh_fast": tanh_fast, "silu": silu, "silu_fast": silu_fast, "gelu": gelu, "gelu_fast": gelu_fast,
+}
+
+def expand_lane(root: LaneExpr) -> LaneExpr:
+  return map_lane(root, lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u)
+
+# **** Immediates ****
+
+def bits(v, dtype: DType) -> int:
+  return struct.unpack("<I", struct.pack("<f", float(v)))[0] if dtypes.is_float(dtype) else int(v) & 0xFFFFFFFF
+
+def loadi(reg: int, v: int) -> list[tt.Tensix]:
+  m = tt.LoadImm
+  v &= 0xFFFFFFFF
+  if v & 0xFFFF == 0: return [tt.SFPLOADI(lreg=reg, mode=m.FLOATB, imm=v >> 16)]
+  if v <= 0xFFFF: return [tt.SFPLOADI(lreg=reg, mode=m.USHORT, imm=v)]
+  if v >= 0xFFFF8000: return [tt.SFPLOADI(lreg=reg, mode=m.SHORT, imm=v & 0xFFFF)]
+  return [tt.SFPLOADI(lreg=reg, mode=m.UPPER, imm=v >> 16), tt.SFPLOADI(lreg=reg, mode=m.LOWER, imm=v & 0xFFFF)]
+
+# **** Instruction selection over virtual registers ****
 
 @dataclass(eq=False)
 class VReg:
@@ -42,10 +385,6 @@ class Ins:
   vd: tuple[int, ...] = ()
 
 FIXED = {0: tt.LReg.ZERO, 0x3F800000: tt.LReg.ONE, 0xBF800000: tt.LReg.NEG_ONE}
-FMT: dict[DType, tt.SfpuFormat] = {
-  dtypes.float32: tt.SfpuFormat.FP32, dtypes.bfloat16: tt.SfpuFormat.BF16,
-  dtypes.float16: tt.SfpuFormat.FP16, dtypes.int32: tt.SfpuFormat.INT32,
-}
 
 def mov(d: int, s: int, neg: bool = False) -> list[tt.Tensix]:
   return [] if d == s and not neg else [tt.SFPMOV(src=s, dest=d, mode=int(neg))]
@@ -295,6 +634,8 @@ class Select:
     self.uses = Counter(c for u in iter_lane(body) for c in u.children())
     return self(body)
 
+# **** LReg allocation ****
+
 def allocate(code: list[Ins], resident: list[VReg], base: dict[VReg, int]) -> tuple[list[tt.Tensix], list[int]] | None:
   last = {v: i for i, ins in enumerate(code) for v in ins.src}
   avoid: dict[VReg, set[int]] = {}
@@ -357,6 +698,8 @@ def allocate(code: list[Ins], resident: list[VReg], base: dict[VReg, int]) -> tu
     for v in ins.outs:
       if v not in last: free.add(reg[v])
   return out, apart
+
+# **** Compilation ****
 
 @dataclass
 class Compiled:
@@ -435,6 +778,8 @@ def compile_sfpu(
   n = 8 - len((reserved & set(range(8))) | set(sel.table))
   raise SFPUError(f"SFPU: {len(peak)} values live at once in {n} open LRegs ({', '.join(peak)}). Nothing is spilled for you: store some to Dst")
 
+# **** Two-way interleaving ****
+
 _NO_INTERLEAVE = frozenset({
   tt.TensixOp.SFPENCC, tt.TensixOp.SFPSETCC, tt.TensixOp.SFPPUSHC, tt.TensixOp.SFPPOPC, tt.TensixOp.SFPCOMPC,
   tt.TensixOp.SFPGT, tt.TensixOp.SFPLE, tt.TensixOp.SFPLZ, tt.TensixOp.SFPLUTFP32, tt.TensixOp.SFPLUT,
@@ -475,3 +820,107 @@ def interleave2(sf: Compiled, *, avoid: frozenset[int] = frozenset(), d_addr: in
     if (wb := _remap_word(w, rmap, d_addr)) is None: return None
     out.extend((w, wb))
   return out
+
+# **** SFPLOADMACRO sequences ****
+
+# SFPLOADMACRO resource contracts: (open_lregs_needed, fixed_clobbered_lregs)
+_LUT6 = frozenset({0, 1, 2, 3, 4, 5, 6})
+SFPU_MACRO_OPS: dict[str, tuple[int, frozenset[int]]] = {
+  "recip_fast": (1, frozenset({16})),
+  "tanh_fast": (0, _LUT6 | {16}),
+  "sigmoid_fast": (0, _LUT6 | {12, 16}),
+  "silu_fast": (0, _LUT6 | {7, 12, 16}),
+  "gelu_fast": (0, _LUT6 | {7, 12, 16}),
+  "exp_fast": (4, frozenset({12, 13, 14, 16})),
+  "exp2_fast": (4, frozenset({12, 13, 14, 16})),
+}
+
+_LUT_MAD = {
+  "sigmoid_fast": (SIG_LUT, 7, 3, tt.LReg.ONE, 12),
+  "silu_fast": (SILU_LUT, 3, 7, 12, 7),
+  "gelu_fast": (GELU_LUT, 2, 7, 12, 7),
+}
+
+def _lm(seq: int, vd: int, addr: int) -> int:
+  return int(tt.SFPLOADMACRO(lreg=(seq << 2) | (vd & 3), format=0, addr_mod=0, addr=addr | ((vd >> 2) & 1)))
+
+def _lut_setup(lut: tuple[tuple[float, ...], tuple[float, ...]], with_half: bool = False) -> tuple[int, ...]:
+  pre = [*loadi(0, bits(0.5, dtypes.float32)), tt.SFPCONFIG(target=12), tt.SFPNOP()] if with_half else []
+  return tuple(int(w) for w in [*pre, *(w for r, v in lut6_regs(*lut).items() for w in loadi(r, v))])
+
+@dataclass(frozen=True, slots=True)
+class SfpSeq:
+  simple: tuple[int, ...] | None = None
+  mad: tuple[int, ...] | None = None
+  round: tuple[int, ...] | None = None
+  store: tuple[int, ...] | None = None
+
+@dataclass(frozen=True, slots=True)
+class SfpMacro:
+  words: tuple[int, ...]
+  templates: tuple[int, ...]
+  seqs: tuple[SfpSeq, ...]
+  setup: tuple[int, ...]
+  span: int = 1
+
+def sfpu_macro_for(op: str, rows: int, avoid: frozenset[int] = frozenset()) -> SfpMacro | None:
+  if op not in SFPU_MACRO_OPS or 0 in avoid: return None
+  open_lregs, clobbers = SFPU_MACRO_OPS[op]
+  if avoid & clobbers: return None
+  free = [r for r in range(8) if r not in avoid and r not in clobbers]
+  if len(free) < open_lregs: return None
+  match op:
+    case "recip_fast":
+      return SfpMacro(
+        (_lm(0, free[0], 0),), (int(tt.SFPARECIP(src=0, dest=12, mode=0)),),
+        (SfpSeq(simple=(0, 0, 0x40), store=(1, 0x40)),), (),
+      )
+    case "tanh_fast":
+      return SfpMacro(
+        (_lm(0, 3, 0),), (int(tt.SFPLUTFP32(dest=12, mode=6)),),
+        (SfpSeq(mad=(0, 0, 0x40), store=(2, 0x40)),), _lut_setup(TANH_LUT),
+      )
+    case "sigmoid_fast" | "silu_fast" | "gelu_fast":
+      lut, mode, lut_d, mad_a, mad_c = _LUT_MAD[op]
+      return SfpMacro(
+        (_lm(0, 3, 0), int(tt.SFPLUTFP32(dest=lut_d, mode=mode)), int(tt.SFPNOP())),
+        (int(tt.SFPMAD(a=mad_a, b=0, c=mad_c, dest=12, mode=0)),),
+        (SfpSeq(mad=(0, 2, 0xC0), store=(4, 0x40)),), _lut_setup(lut, True),
+      )
+    case "exp_fast" | "exp2_fast" if rows == 16:
+      regs = free[:4]
+      scale = (256.0 / math.log(2.0)) if op == "exp_fast" else 256.0
+      bias, lo_clamp = 127.0 * 256.0 - 11.181640625, (-87.9 if op == "exp_fast" else -126.9)
+      setup = tuple(int(w) for w in [
+        *loadi(0, bits(scale, dtypes.float32)), tt.SFPCONFIG(target=12),
+        *loadi(0, bits(bias, dtypes.float32)), tt.SFPCONFIG(target=13),
+        *loadi(0, bits(lo_clamp, dtypes.float32)), tt.SFPCONFIG(target=14), tt.SFPNOP(),
+      ])
+      ws = (int(tt.SFPNOP()),) * 3 + tuple(_lm(seq, regs[i % 4], 2 * i) for seq in (1, 0) for i in range(8))
+      tmpls = (
+        int(tt.SFPSWAP(imm=0, src=0, dest=14, mode=1)),
+        int(tt.SFPMAD(a=12, b=0, c=13, dest=0, mode=0)),
+        int(tt.SFP_STOCH_RND(rounding=0, imm=0, b=0, src=0, dest=0, mode=14)),
+        int(tt.SFPSHFT(imm=15, src=0, dest=0, mode=1)),
+      )
+      seqs = (SfpSeq(mad=(1, 0, 0x80), round=(2, 2, 0), simple=(3, 3, 0xC0), store=(4, 0x40)), SfpSeq(simple=(0, 0, 0), store=(2, 0)))
+      return SfpMacro(ws, tmpls, seqs, setup, 8)
+    case _: return None
+
+def macro_words(macro: SfpMacro):
+  setup, late = [], 0
+  for i, v in enumerate(macro.templates):
+    w = tt.decode(v)
+    if isinstance(w, tt.SfpuLutFp32): setup.append(w.replace(dest=(w.dest & ~15) | (12 + i)))
+    elif w.dest >= 12: setup.extend([*loadi(0, v), tt.SFPCONFIG(target=i), tt.SFPNOP()])
+    else: setup.append(w.replace(dest=12 + i))
+  for i, seq in enumerate(macro.seqs):
+    word = 0
+    for byte, entry in enumerate((seq.simple, seq.mad, seq.round, seq.store)):
+      if not entry: continue
+      index, delay, flags = (3, *entry) if byte == 3 else (4 + entry[0], *entry[1:])
+      word |= (flags | delay << 3 | index) << (8 * byte)
+      late = max(late, delay)
+    setup.extend([*loadi(0, word), tt.SFPCONFIG(target=4 + i)])
+  setup.extend([tt.SFPCONFIG(target=8, mode=1), tt.SFPNOP(), *map(tt.decode, macro.setup)])
+  return tuple(tt.insert_sfp_nops(setup)), tuple(map(tt.decode, macro.words)), late + 2

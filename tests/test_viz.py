@@ -137,12 +137,18 @@ class TestViz(unittest.TestCase):
     card = _FakeCard()
 
     @bh.kernel(cores=1)
-    def prod(x: bh.Tile[bh.f32, 1]):
-      return bh.noc.write(bh.pack(bh.silu(bh.unpack.dst(bh.noc.read(x))), dtype=bh.bf16))
+    def prod(x: bh.dram((1, 16, 16), bh.f32)):
+      value = bh.silu(x.read().unpack_dst()).pack(bh.bf16)
+      result = bh.dram.empty(value)
+      result[...] = value
+      return result
 
     @bh.kernel(cores=1)
-    def cons(x: bh.Tile[bh.bf16, 1]):
-      return bh.noc.write(bh.pack(bh.unpack.dst(bh.noc.read(x)), dtype=bh.f32))
+    def cons(x: bh.dram((1, 16, 16), bh.bf16)):
+      value = x.read().unpack_dst().pack(bh.f32)
+      result = bh.dram.empty(value)
+      result[...] = value
+      return result
 
     viz.reset()
     with bh.Context(VIZ=1):

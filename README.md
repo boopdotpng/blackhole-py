@@ -11,13 +11,13 @@ dev = bh.device(0)
 
 @bh.kernel(cores=dev.all)
 def activate(x):
-  out = bh.dram.alloc(x)
-  for i in bh.shard(x.tiles[0]):
-    out[i] = bh.silu(bh.load(x[i]))
+  out = bh.dram.empty(x)
+  for i in bh.shard(x.shape[0]):
+    out[i] = x[i].read().unpack_dst().silu().pack(x.dtype)
   return out
 ```
 
-`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@bh.kernel` to select all workers on the input device. Use `bh.L1.alloc` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
+`dev.all` selects the workers available after dispatch and DMA reservations. For a reusable kernel, use plain `@bh.kernel` to select all workers on the input device. Use `bh.l1.empty` for a separate result on each worker. See [device selection and output buffers](ramp/3-dsl.md) for offline compilation and examples.
 
 ## Weights
 
@@ -33,7 +33,7 @@ faces = bh.Buffer.from_numpy(tiles.numpy(raw=True), bh.bf16, layout=bh.TILED)
 
 - `layout=ROW_MAJOR` stores contiguous rows.
 - `tilize=True` zero-pads the last two axes and packs 16×16 faces with NumPy. For this example the storage shape is `(12, 2, 3, 16, 16)`. Readback with `.numpy()` restores the logical shape. Use `.numpy(raw=True)` for physical storage.
-- `layout=TILED` (the default) takes already packed storage. BF16 uploads accept floats, native BF16, or raw uint16 bits. Readback returns BF16 bits as uint16.
+- `layout=TILED` takes already packed storage. BF16 uploads accept floats, native BF16, or raw uint16 bits. Readback returns BF16 bits as uint16.
 
 `Buffer.from_safetensors("model.safetensors", "w", index=0, tilize=True)` uploads a slice to DRAM. Omit `index` for the whole weight. For offline checks, `raw, spec = Buffer.pack_numpy(w, tilize=True)` and `spec.unpack(raw)` run without a card.
 

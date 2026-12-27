@@ -3,10 +3,17 @@ import operator, time
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from math import prod
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import VIZ
+from tinybh.runtime.abi import L1_END, Program
+
+if TYPE_CHECKING:
+  from .sfpu import LaneExpr
+  from .lower import Channel, InstPlan, Sync
+  from tinybh.runtime.grid import Grid
 
 BRISC, NCRISC, UNPACK, MATH, PACK = range(5)
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
@@ -71,30 +78,6 @@ class Val:
 
 def param(slot: int, name: str, lo: int = -(1 << 31), hi: int = (1 << 31) - 1) -> Val:
   return node("param", (), (slot, name), lo, hi)
-
-def _in_region(x: Val, hi: int, trace) -> bool:
-  if trace is None or x.op == "const": return False
-  if hasattr(trace, "refined_bounds"):
-    rlo, rhi = trace.refined_bounds(x)
-    if rlo >= 0 and rhi <= hi: return True
-  if x.vmin < 0: return False
-  if x.op == "add":
-    base, i = x.src
-    if i.op == "index" and i.arg in trace.scope:
-      stop = trace.ops[i.arg].arg.bound
-      if stop.op == "sub" and stop.src[1] is base and stop.src[0].vmax <= hi + 1: return True
-    if i.op == "const": x, hi = base, hi - i.arg
-  for k in trace.scope:
-    if k < 0 or trace.ops[k].kind != "IF": continue
-    pred = trace.ops[k].arg.bound
-    match pred.op:
-      case "slt" if pred.src[0] is x and pred.src[1].vmax <= hi + 1: return True
-      case "eq" if pred.src[1].vmax == pred.src[1].vmin == 0:
-        group = pred.src[0]
-        if group.op == "special" and group.arg == "x" and x.op == "special" and x.arg == "id":
-          return trace.grid.rows <= hi + 1
-        if group.op == "div" and group.src[0] is x and group.src[1].vmax <= hi + 1: return True
-  return False
 
 def has_param(v: Val) -> bool:
   return v.op in ("param", "load_l1") or any(has_param(s) for s in v.src)
@@ -204,128 +187,56 @@ class Gather:
 
   def __repr__(self) -> str: return f"gather(count={self.count}, at={self.at}, root={self.root_xy})"
 
-def _sfpu_bin(fn):
-  def apply(self, *args):
-    from .dsl import sfpu
-    return sfpu.map(fn, self, *args)
-  return apply
-
-def _sfpu_unary(name: str):
-  def method(self, *, fast: bool = False):
-    from .dsl import sfpu
-    return getattr(sfpu, name)(self, approx="fast" if fast else None)
-  return method
+@dataclass(frozen=True)
+class Matrix:
+  """An FPU op: `mma` accumulates SrcB @ SrcA into Dst, `add` writes SrcB + SrcA."""
+  kind: str
+  fidelity: int | None
 
 @dataclass(frozen=True, slots=True, eq=False)
 class MemRef:
   id: int
   space: str
-  shape: tuple[int, ...]
+  tiles: tuple[int, ...]
   dtype: DType
   rows: int = 16
   offset: Val = field(default_factory=lambda: val(0))
   valid: tuple[int, int] | None = None
-  stages: int = 1
+  depth: int | None = 1
   owner: object = None
   scope: tuple[int, ...] = ()
   pitch: int = 1
   row_pitch: int = 0
   row_major: bool = False
+  block: tuple[int, int] | None = None
   __hash__ = None  # type: ignore[assignment]
 
   @property
-  def tiles(self) -> tuple[int, ...]: return self.shape
+  def shape(self) -> tuple[int, ...]:
+    from tinybh.runtime.buffer import element_shape
+    if self.valid: return (*self.tiles[:-2], *self.valid)
+    return element_shape(self.tiles, self.face, self.block)
   @property
   def face(self) -> tuple[int, int]: return self.rows, 16
   @property
-  def faces(self) -> int: return prod(self.shape)
+  def faces(self) -> int: return prod(self.tiles)
   @property
   def stride(self) -> int:
     return 144 if self.dtype is dtypes.bfp4 else 272 if self.dtype is dtypes.bfp8 else self.rows * 16 * self.dtype.itemsize
   @property
   def nbytes(self) -> int: return self.faces * self.stride
   @property
-  def signature(self) -> tuple: return self.space, self.shape, self.dtype, self.rows, self.valid
-  @property
-  def logical_shape(self) -> tuple[int, ...]:
-    if self.valid: return (*self.shape[:-2], *self.valid)
-    return (*self.shape[:-2], self.shape[-2] * self.rows, self.shape[-1] * 16) if len(self.shape) >= 2 else (*self.shape, self.rows, 16)
+  def signature(self) -> tuple: return self.space, self.tiles, self.dtype, self.rows, self.valid, self.block or self.face
+
+  def buffer(self):
+    """Materialize this result's descriptor for live and offline callers."""
+    from tinybh.dtype import AddrSpace
+    from tinybh.runtime.buffer import Buffer, ROW_MAJOR
+    space = AddrSpace.LOCAL if self.space == "L1" else AddrSpace.GLOBAL
+    if self.row_major: return Buffer((self.rows, 16 * self.faces), self.dtype, space, layout=ROW_MAJOR)
+    return Buffer(self.tiles, self.dtype, space, _face=self.rows, _block=self.block, valid=self.valid)
 
   def __repr__(self) -> str: return f"%{self.id}" + (f"[{self.offset}]" if self.offset is not val(0) else "")
-  def __bool__(self): raise TypeError("symbolic tile: use where() for a lane predicate")
-  def __iter__(self):
-    if not self.shape: raise TypeError("cannot iterate a single face")
-    return (self[i] for i in range(self.shape[0]))
-
-  def __getitem__(self, key):
-    if self.row_pitch: raise ValueError("consume a pitched DRAM view directly with read()")
-    if self.row_major: raise ValueError("cannot slice a row-major strip by face")
-    keys = key if isinstance(key, tuple) else (key,)
-    if len(keys) > len(self.shape): raise IndexError("too many tile indices")
-    off, shape, strides = self.offset, [], []
-    for i, n in enumerate(self.shape):
-      x = keys[i] if i < len(keys) else slice(None)
-      if isinstance(x, slice):
-        if x.step not in (None, 1): raise ValueError("expected contiguous slice")
-        x, stop = 0 if x.start is None else x.start, n if x.stop is None else x.stop
-        size_v = val(stop - x)
-        if size_v.vmin != size_v.vmax or size_v.vmin <= 0: raise ValueError("expected fixed positive slice size")
-        size = size_v.vmin
-        shape.append(size)
-        strides.append(self.pitch * prod(self.shape[i + 1:]))
-      else:
-        size = 1
-      xv = val(x)
-      if xv.vmin < 0 or xv.vmax + size > n:
-        from .dsl import _current
-        if not _in_region(xv, n - size, _current.get(None)):
-          raise IndexError(f"axis {i}: {xv} [{xv.vmin},{xv.vmax + size - 1}] outside [0,{n - 1}]")
-      off += xv * (self.pitch * prod(self.shape[i + 1:]))
-    pitch = 1 if self.space == "DRAM" else next((s for n, s in reversed(list(zip(shape, strides))) if n > 1), 1)
-    breaks = [i for i, n in enumerate(shape) if n > 1 and strides[i] != pitch * prod(shape[i + 1:])]
-    if self.space == "DRAM" and breaks == [0] and pitch == 1 and not self.valid:
-      return replace(self, shape=tuple(shape), offset=off, row_pitch=strides[0])
-    if breaks: raise ValueError("expected a uniform face stride")
-    if pitch != 1 and self.space != "L1": raise ValueError("non-contiguous slice requires L1")
-    if self.valid and tuple(shape) != self.shape: raise ValueError("cannot slice padded axes")
-    return replace(self, shape=tuple(shape), offset=off, pitch=pitch)
-
-  def __setitem__(self, key, x):
-    from .dsl import noc, pack
-    target = self if key is Ellipsis else self[key]
-    if self.space == "L1": pack(x, to=target)
-    else: noc.write(x, to=target)
-
-  __add__, __sub__, __mul__, __truediv__ = map(_sfpu_bin, (operator.add, operator.sub, operator.mul, operator.truediv))
-  __rmul__ = __mul__
-  def __radd__(self, x): return self if type(x) is int and x == 0 else self + x
-  __rsub__, __rtruediv__ = _sfpu_bin(lambda a, b: b - a), _sfpu_bin(lambda a, b: b / a)
-  __neg__, __abs__ = _sfpu_bin(operator.neg), _sfpu_bin(abs)
-  __lt__, __le__, __gt__, __ge__, __eq__, __ne__ = map(_sfpu_bin, (operator.lt, operator.le, operator.gt, operator.ge, operator.eq, operator.ne))  # type: ignore[assignment]
-
-  exp, exp2, log2, recip, sqrt, rsqrt = map(_sfpu_unary, ("exp", "exp2", "log2", "recip", "sqrt", "rsqrt"))
-  sigmoid, silu, tanh, gelu = map(_sfpu_unary, ("sigmoid", "silu", "tanh", "gelu"))
-
-  def sum(self, over=all):
-    from .dsl import sfpu
-    return sfpu.sum(self, over=over)
-
-  def max(self, over=all):
-    from .dsl import sfpu
-    return sfpu.max(self, over=over)
-
-  def cast(self, dtype: DType):
-    from .dsl import sfpu
-    return self if dtype is self.dtype else sfpu.map(lambda x: x.cast(dtype), self)
-
-  def bcast(self, mode, row: int = 0):
-    from .dsl import _broadcast
-    return _broadcast(self, mode, row)
-
-  @property
-  def elem(self):
-    from .dsl import _Elements
-    return _Elements(self)
 
 @dataclass(frozen=True, slots=True)
 class Row:
@@ -373,7 +284,7 @@ class Op:
   kind: str
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
-  arg: object = None
+  arg: str | Region | Matrix | LaneExpr | Multicast | Send | Gather | tuple | InstPlan | Sync | Channel | None = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
@@ -429,7 +340,7 @@ class ProgramIndex:
 @dataclass(frozen=True, slots=True)
 class KernelProgram:
   name: str
-  grid: object
+  grid: Grid
   cores: int
   inputs: tuple[MemRef, ...]
   outputs: tuple[MemRef, ...]
@@ -439,18 +350,34 @@ class KernelProgram:
   updates: tuple[tuple[int, int], ...] = ()
   placement: dict | None = None
   streams: tuple | None = None
-  binary: object = None
+  binary: Program | None = None
   assembly: tuple | None = None
+  notes: tuple | None = None
+
+  l1_limit: int = L1_END
+  return_count: int | None = None
+  trace: KernelProgram | None = field(default=None, repr=False, compare=False)
+
+  def result(self, buffers):
+    """Hide dependency-only writes from the Python return value."""
+    out = tuple(buffers[:self.return_count])
+    return None if not out else out[0] if len(out) == 1 else out
+
+  def fit_l1(self, limit: int):
+    if self.binary.l1_end <= limit: return self
+    from . import TT_KERNEL_CACHE, cached_emit
+    if self.trace is None: raise ValueError("replanning requires the original kernel trace")
+    trace = replace(self.trace, l1_limit=limit)
+    return cached_emit(trace) if TT_KERNEL_CACHE and not VIZ else trace.lower()
 
   def lower(self, to: str = "emit", *, _trace_ms: float | None = None) -> KernelProgram:
     from .emit import emit
-    from .place import place
-    from .select import select
-    from .split import split
+    from .lower import place, select, split
     stages = ("trace", "select", "place", "streams", "emit")
     start, stop = stages.index(self.stage), stages.index(to)
     if stop < start: raise ValueError("cannot undo lowering")
     p, steps = self, (select, place, split, emit)[start:stop]
+    if start == 0 and stop: p = replace(self, trace=self)
     if not VIZ:
       for step in steps: p = step(p)
       return p
@@ -473,7 +400,31 @@ class KernelProgram:
     return analyze_kernel(self if self.stage != "trace" else self.lower(to="select"), **kw)
 
   def summary(self) -> str:
+    """The program as `explain()` prints it: the ops, then what the compiler decided on the author's behalf."""
+    def at(o: Op) -> str: return o.origin.rsplit("/", 1)[-1]
     lines = [f"{self.name} ({self.cores} workers, {self.stage})", *map(str, self.ops)]
+    if self.placement:
+      lines.append("rings: how many tokens of a value may wait for their consumer")
+      for o in self.ops:
+        if o.role is None or not o.dst or (slot := self.placement.get(o.dst[0].id)) is None: continue
+        if (o.kind == "COPY" and o.dst[0].space == "L1") or slot.depth > 1:
+          lines.append(f"  {at(o)} {o.dst[0]} {o.dst[0].space} from {ROLES[o.role]}: depth {slot.depth}")
+    if self.streams:
+      channels = {o.id: o.arg for s in self.streams for o in s if o.kind == "SIGNAL"}
+      lines.append("handshakes: the receiver waits at this point for the sender")
+      for o in self.ops:
+        if o.kind == "MOVE" and o.dst[0].space in "AB": lines.append(f"  {at(o)} TRISC0 -> TRISC1 Src{o.dst[0].space} token, by DValid")
+        if o.kind != "SYNC": continue
+        c = channels[o.id]
+        how = f"hardware semaphore {c.slot}" if c.kind == "sem" else "L1 counter"
+        ahead = f", {c.credits} trips ahead allowed" if c.credits else ""
+        lines.append(f"  {at(o)} {ROLES[o.arg.src]} -> {ROLES[o.arg.dst]} {o.arg.reason}, by {how}{ahead}")
+    if self.notes:
+      lines.append("loops: the fast path each process gave a loop")
+      for o in self.ops:
+        if o.kind != "RANGE": continue
+        lines.append(f"  {at(o)} loop of {o.arg.bound}")
+        lines.extend(f"    {ROLES[role]}: {'; '.join(notes[o.id])}" for role, notes in enumerate(self.notes) if o.id in notes)
     if self.binary:
       lines.append(f"{len(self.binary.image)} B image, {self.binary.ctrl} B control, L1 through {self.binary.l1_end:#x}")
     return "\n".join(lines)

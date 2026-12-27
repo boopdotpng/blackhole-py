@@ -25,32 +25,30 @@ def _make_serial_recur(cores, mode, trips, inner_steps, faces, face_rows, dt, st
     # Generic loop-carried DRAM/L1 state update: S[c, t] = f(S[c, t], v) with controllable sync/spill density!
     @b.kernel(cores=cores)
     def recur_rmw(S_in, vec_in):
-      out = b.dram.update(S_in)
-      v_l1 = b.noc.read(vec_in[b.core.id])
-
-      def outer(t, carry):
-        s_l1 = b.noc.read(S_in[b.core.id, t], stages=stages)
-        sv = b.unpack.dst(s_l1)
-        vv = b.unpack.dst(v_l1)
+      out = S_in
+      v_l1 = vec_in[b.core.id].read()
+      carry = b.zeros((faces, face_rows, 16))
+      for t in b.loop(trips):
+        s_l1 = S_in[b.core.id, t].read(depth=stages)
+        sv = s_l1.unpack_dst()
+        vv = v_l1.unpack_dst()
         # Controllable chain of SFPU + optional L1 pack/unpack spills (creates 10..90 SYNCs!)
         acc = sv * carry + vv
         for _ in range(spill_passes):
-          tmp = b.pack(acc, dtype=d)
-          acc = b.unpack.dst(tmp) * 0.5 + b.unpack.dst(v_l1)
+          tmp = acc.pack(dtype=d)
+          acc = tmp.unpack_dst() * 0.5 + v_l1.unpack_dst()
         if inner_steps >= 2:
-          acc = b.sfpu.row_sum(acc).bcast(b.rows) * 0.0625 + acc
+          acc = acc.sum(over=b.cols).bcast(row=0) * 0.0625 + acc
         if inner_steps >= 4:
-          tmp2 = b.pack(b.silu(acc), dtype=d)
-          acc = b.unpack.dst(tmp2) + sv * 0.25
+          tmp2 = b.silu(acc).pack(dtype=d)
+          acc = tmp2.unpack_dst() + sv * 0.25
         if inner_steps >= 6:
-          acc = b.sfpu.row_max(acc).bcast(b.rows) - acc
-          tmp3 = b.pack(b.sigmoid(acc), dtype=d)
-          acc = b.unpack.dst(tmp3) * carry
-        out[b.core.id, t] = b.pack(acc, dtype=d)
-        return carry * 0.9 + acc * 0.1
-
-      final_c = b.fold(trips, b.dst.zeros((faces,), face=face_rows), outer)
-      _ = b.pack(final_c, dtype=d)
+          acc = acc.max(over=b.cols).bcast(row=0) - acc
+          tmp3 = b.sigmoid(acc).pack(dtype=d)
+          acc = tmp3.unpack_dst() * carry
+        out[b.core.id, t] = acc.pack(dtype=d)
+        carry.set(carry * 0.9 + acc * 0.1)
+      carry.pack(dtype=d)
       return out
 
     return recur_rmw
@@ -59,28 +57,27 @@ def _make_serial_recur(cores, mode, trips, inner_steps, faces, face_rows, dt, st
     # 2D nested loop over (outer_t, inner_steps) with in-place state update & cross-tile reduction (sync-heavy!)
     @b.kernel(cores=cores)
     def nested_rmw(S_in, a_in, b_in):
-      out = b.dram.update(S_in)
-      y_out = b.dram.alloc((cores, trips, faces), d, face=face_rows)
-      a_l1 = b.noc.read(a_in[b.core.id])
-      b_l1 = b.noc.read(b_in[b.core.id])
+      out = S_in
+      y_out = b.dram.empty((cores, trips, faces, face_rows, 16), d)
+      a_l1 = a_in[b.core.id].read()
+      b_l1 = b_in[b.core.id].read()
 
       for i in b.loop(trips):
-        def inner_step(j, acc):
-          st = b.noc.read(S_in[b.core.id, i, j], stages=stages)
-          s_d = b.unpack.dst(st)
-          a_d = b.unpack.dst(a_l1)
-          b_d = b.unpack.dst(b_l1)
+        row_y = b.zeros((faces, face_rows, 16))
+        for j in b.loop(inner_steps):
+          st = S_in[b.core.id, i, j].read(depth=stages)
+          s_d = st.unpack_dst()
+          a_d = a_l1.unpack_dst()
+          b_d = b_l1.unpack_dst()
           u = s_d * a_d + b_d
           for _ in range(spill_passes):
-            p = b.pack(u, dtype=d)
-            u = b.unpack.dst(p) + s_d * 0.25
-          proj = b.sfpu.row_sum(u * a_d)
-          upd = u + proj.bcast(b.rows) * b_d
-          out[b.core.id, i, j] = b.pack(upd, dtype=d)
-          return acc + b.sfpu.row_sum(upd)
-
-        row_y = b.fold(inner_steps, b.dst.zeros((faces,), face=face_rows), inner_step)
-        y_out[b.core.id, i] = b.pack(row_y, dtype=d)
+            p = u.pack(dtype=d)
+            u = p.unpack_dst() + s_d * 0.25
+          proj = (u * a_d).sum(over=b.cols)
+          upd = u + proj.bcast(row=0) * b_d
+          out[b.core.id, i, j] = upd.pack(dtype=d)
+          row_y += upd.sum(over=b.cols)
+        y_out[b.core.id, i] = row_y.pack(dtype=d)
       return out, y_out
 
     return nested_rmw
@@ -88,21 +85,21 @@ def _make_serial_recur(cores, mode, trips, inner_steps, faces, face_rows, dt, st
   # mode == "short_norm": short 5..25us latency-bound multi-op norm/gated-act kernel
   @b.kernel(cores=cores)
   def short_norm(x_in, w_in, g_in):
-    out = b.dram.alloc((cores, trips, faces), d, face=face_rows)
-    w_l1 = b.noc.read(w_in[0], multicast=b.all_cores() if (stages >= 2 and cores > 1) else None)
+    out = b.dram.empty((cores, trips, faces, face_rows, 16), d)
+    w_l1 = (w_in[0].multicast() if (stages >= 2 and cores > 1) else w_in[0].read())
     for t in b.loop(trips):
-      xl = b.noc.read(x_in[b.core.id, t], stages=stages)
-      gl = b.noc.read(g_in[b.core.id, t], stages=stages)
-      x_d = b.unpack.dst(xl)
+      xl = x_in[b.core.id, t].read(depth=stages)
+      gl = g_in[b.core.id, t].read(depth=stages)
+      x_d = xl.unpack_dst()
       if spill_passes >= 1:
-        sq = b.pack(x_d * x_d, dtype=b.f32)
-        inv = b.rsqrt(b.sfpu.row_sum(b.unpack.dst(sq)) * 0.0625 + 1e-5).bcast(b.rows)
+        sq = (x_d * x_d).pack(dtype=b.f32)
+        inv = b.rsqrt(sq.unpack_dst().sum(over=b.cols) * 0.0625 + 1e-5).bcast(row=0)
       else:
-        inv = b.rsqrt(b.sfpu.row_sum(x_d * x_d) * 0.0625 + 1e-5).bcast(b.rows)
-      y = x_d * inv * (b.unpack.dst(w_l1) + 1.0)
+        inv = b.rsqrt((x_d * x_d).sum(over=b.cols) * 0.0625 + 1e-5).bcast(row=0)
+      y = x_d * inv * (w_l1.unpack_dst() + 1.0)
       if inner_steps >= 2:
-        y = y * b.silu(b.unpack.dst(gl))
-      out[b.core.id, t] = b.pack(y, dtype=d)
+        y = y * b.silu(gl.unpack_dst())
+      out[b.core.id, t] = y.pack(dtype=d)
     return out
 
   return short_norm
@@ -115,17 +112,17 @@ def _serial_recur_params(r):
   d = _DT[r["dt"]]
   fr, f = r["face_rows"], r["faces"]
   if r["mode"] == "state_rmw":
-    return k, [b.Buffer((r["cores"], r["trips"], f), d, face=fr), b.Buffer((r["cores"], f), d, face=fr)], {}
+    return k, [b.Buffer((r["cores"], r["trips"], f, fr, 16), d), b.Buffer((r["cores"], f, fr, 16), d)], {}
   if r["mode"] == "nested_state":
     return k, [
-      b.Buffer((r["cores"], r["trips"], r["inner_steps"], f), d, face=fr),
-      b.Buffer((r["cores"], f), d, face=fr),
-      b.Buffer((r["cores"], f), d, face=fr),
+      b.Buffer((r["cores"], r["trips"], r["inner_steps"], f, fr, 16), d),
+      b.Buffer((r["cores"], f, fr, 16), d),
+      b.Buffer((r["cores"], f, fr, 16), d),
     ], {}
   return k, [
-    b.Buffer((r["cores"], r["trips"], f), d, face=fr),
-    b.Buffer((1, f), d, face=fr),
-    b.Buffer((r["cores"], r["trips"], f), d, face=fr),
+    b.Buffer((r["cores"], r["trips"], f, fr, 16), d),
+    b.Buffer((1, f, fr, 16), d),
+    b.Buffer((r["cores"], r["trips"], f, fr, 16), d),
   ], {}
 
 
@@ -192,41 +189,29 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
     @b.kernel(cores=cores)
     def dec_online(Q, K_cache, V_cache, pos: b.i32[1:513]):
       max_blk = K_cache.tiles[0]
-      out = b.dram.alloc((cores, hd_tiles), b.f32, face=1)
+      out = b.dram.empty((cores, hd_tiles, 1, 16), b.f32)
       n_blk = (pos + 15) // 16
-      q_l1 = b.noc.read(Q[b.core.id]) if hoist_q else None
-
-      def step(blk, m_prev, l_prev, o_acc):
-        ql = q_l1 if hoist_q else b.noc.read(Q[b.core.id])
-        kb = b.noc.read(K_cache[blk], stages=stages)
-        vb = b.noc.read(V_cache[blk], stages=stages)
-        scores = b.fold(
-          hd_tiles,
-          b.dst.zeros((1,), face=1),
-          lambda d, s: b.fpu.mvmul(s, b.unpack.b(ql[d]), b.unpack.a(kb[d]), fidelity=1),
-        )
-        m_cur = b.sfpu.row_max(scores)
-        m_new = b.where(m_cur > m_prev, m_cur, m_prev)
-        alpha = b.exp(m_prev - m_new)
-        p = b.exp(scores - m_new.bcast(b.rows))
-        l_new = l_prev * alpha + b.sfpu.row_sum(p)
-        p_l1 = b.pack(p, dtype=b.bf16)
-        o_scaled = o_acc * alpha.bcast(b.rows)
-        o_new = b.fold(
-          hd_tiles,
-          o_scaled,
-          lambda d, oa: b.fpu.mvmul(oa, b.unpack.b(p_l1), b.unpack.a(vb[d]), fidelity=1),
-        )
-        return m_new, l_new, o_new
-
-      init_m = b.dst.zeros((1,), face=1) - 100.0
-      init_l = b.dst.zeros((1,), face=1) + 1e-6
-      init_o = b.dst.zeros((hd_tiles,), face=1)
-      _, l_fin, o_fin = b.fold(n_blk, (init_m, init_l, init_o), step)
-      res = o_fin * b.recip(l_fin).bcast(b.rows)
+      q_l1 = Q[b.core.id].read() if hoist_q else None
+      m, l, o = b.full((1, 1, 16), -100.0), b.full((1, 1, 16), 1e-6), b.zeros((hd_tiles, 1, 16))
+      for blk in b.loop(n_blk):
+        ql = q_l1 if hoist_q else Q[b.core.id].read()
+        kb = K_cache[blk].read(depth=stages)
+        vb = V_cache[blk].read(depth=stages)
+        scores = b.zeros((1, 1, 16))
+        for d in b.loop(hd_tiles): scores.mvmul(ql[d].unpack_b(), kb[d].unpack_a(), fidelity=1)
+        m_cur = scores.max(over=b.cols)
+        m_new = b.where(m_cur > m, m_cur, m)
+        alpha = b.exp(m - m_new)
+        p = b.exp(scores - m_new.bcast(row=0))
+        m.set(m_new)
+        l.set(l * alpha + p.sum(over=b.cols))
+        p_l1 = p.pack(dtype=b.bf16)
+        o *= alpha.bcast(row=0)
+        for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
+      res = o * b.recip(l).bcast(row=0)
       if gated:
-        res = res * b.sigmoid(b.unpack.dst(q_l1 if hoist_q else b.noc.read(Q[b.core.id])))
-      out[b.core.id] = b.pack(res, dtype=b.f32)
+        res = res * b.sigmoid((q_l1 if hoist_q else Q[b.core.id].read()).unpack_dst())
+      out[b.core.id] = res.pack(dtype=b.f32)
       return out
 
     return dec_online
@@ -236,36 +221,25 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
     @b.kernel(cores=cores)
     def prefill_attn(Q, K, V):
       kv_blks = K.tiles[0]
-      out = b.dram.alloc((cores, hd_tiles), b.bf16)
-      q_l1 = b.noc.read(Q[b.core.id]) if hoist_q else None
-
-      def step(blk, m_prev, l_prev, o_acc):
-        ql = q_l1 if hoist_q else b.noc.read(Q[b.core.id])
-        kb = b.noc.read(K[blk], stages=stages)
-        vb = b.noc.read(V[blk], stages=stages)
-        s = b.fold(
-          hd_tiles,
-          b.dst.zeros((1,)),
-          lambda d, acc: b.fpu.mvmul(acc, b.unpack.b(ql[d]), b.unpack.a(kb[d], T=True), fidelity=1),
-        )
-        m_cur = b.sfpu.row_max(s)
-        m_new = b.where(m_cur > m_prev, m_cur, m_prev)
-        alpha = b.exp(m_prev - m_new)
-        p = b.exp(s - m_new.bcast(b.rows))
-        l_new = l_prev * alpha + b.sfpu.row_sum(p)
-        p_l1 = b.pack(p, dtype=b.bf16)
-        o_new = b.fold(
-          hd_tiles,
-          o_acc * alpha.bcast(b.rows),
-          lambda d, oa: b.fpu.mvmul(oa, b.unpack.b(p_l1), b.unpack.a(vb[d]), fidelity=1),
-        )
-        return m_new, l_new, o_new
-
-      init_m = b.dst.zeros((1,)) - 100.0
-      init_l = b.dst.zeros((1,)) + 1e-6
-      init_o = b.dst.zeros((hd_tiles,))
-      _, l_fin, o_fin = b.fold(kv_blks, (init_m, init_l, init_o), step)
-      out[b.core.id] = b.pack(o_fin * b.recip(l_fin).bcast(b.rows), dtype=b.bf16)
+      out = b.dram.empty((cores, hd_tiles, 16, 16), b.bf16)
+      q_l1 = Q[b.core.id].read() if hoist_q else None
+      m, l, o = b.full((1, 16, 16), -100.0), b.full((1, 16, 16), 1e-6), b.zeros((hd_tiles, 16, 16))
+      for blk in b.loop(kv_blks):
+        ql = q_l1 if hoist_q else Q[b.core.id].read()
+        kb = K[blk].read(depth=stages)
+        vb = V[blk].read(depth=stages)
+        s = b.zeros((1, 16, 16))
+        for d in b.loop(hd_tiles): s.mvmul(ql[d].unpack_b(), kb[d].unpack_a(T=True), fidelity=1)
+        m_cur = s.max(over=b.cols)
+        m_new = b.where(m_cur > m, m_cur, m)
+        alpha = b.exp(m - m_new)
+        p = b.exp(s - m_new.bcast(row=0))
+        m.set(m_new)
+        l.set(l * alpha + p.sum(over=b.cols))
+        p_l1 = p.pack(dtype=b.bf16)
+        o *= alpha.bcast(row=0)
+        for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
+      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=b.bf16)
       return out
 
     return prefill_attn
@@ -274,21 +248,19 @@ def _make_chunked_softmax(cores, mode, hd_tiles, kv_dt, stages, hoist_q, gated):
   @b.kernel(cores=cores)
   def chunk_lse(X):
     _, n_chunks, _ = X.tiles
-    out_m = b.dram.alloc((cores, 1), b.f32)
-    out_l = b.dram.alloc((cores, 1), b.f32)
-
-    def step(j, m_prev, l_prev):
-      xl = b.noc.read(X[b.core.id, j], stages=stages)
-      x_d = b.unpack.dst(xl)
-      m_cur = b.sfpu.row_max(x_d)
-      m_new = b.where(m_cur > m_prev, m_cur, m_prev)
-      alpha = b.exp(m_prev - m_new)
-      l_new = l_prev * alpha + b.sfpu.row_sum(b.exp(x_d - m_new.bcast(b.rows)))
-      return m_new, l_new
-
-    m_fin, l_fin = b.fold(n_chunks, (b.dst.zeros((1,)) - 100.0, b.dst.zeros((1,)) + 1e-6), step)
-    out_m[b.core.id] = b.pack(m_fin, dtype=b.f32)
-    out_l[b.core.id] = b.pack(l_fin, dtype=b.f32)
+    out_m = b.dram.empty((cores, 1, 16, 16), b.f32)
+    out_l = b.dram.empty((cores, 1, 16, 16), b.f32)
+    m, l = b.full((1, 16, 16), -100.0), b.full((1, 16, 16), 1e-6)
+    for j in b.loop(n_chunks):
+      xl = X[b.core.id, j].read(depth=stages)
+      x_d = xl.unpack_dst()
+      m_cur = x_d.max(over=b.cols)
+      m_new = b.where(m_cur > m, m_cur, m)
+      alpha = b.exp(m - m_new)
+      m.set(m_new)
+      l.set(l * alpha + b.exp(x_d - m_new.bcast(row=0)).sum(over=b.cols))
+    out_m[b.core.id] = m.pack(dtype=b.f32)
+    out_l[b.core.id] = l.pack(dtype=b.f32)
     return out_m, out_l
 
   return chunk_lse
@@ -300,18 +272,18 @@ def _chunked_softmax_params(r):
   if r["mode"] == "dec_online":
     pos = r["params"]["pos"]
     return k, [
-      b.Buffer((r["cores"], r["hd_tiles"]), b.bf16, face=1),
-      b.Buffer((r["kv_blks"], r["hd_tiles"]), dt_kv),
-      b.Buffer((r["kv_blks"], r["hd_tiles"]), dt_kv),
+      b.Buffer((r["cores"], r["hd_tiles"], 1, 16), b.bf16),
+      b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
+      b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       pos,
     ], {}
   if r["mode"] == "prefill_attn":
     return k, [
-      b.Buffer((r["cores"], r["hd_tiles"]), b.bf16),
-      b.Buffer((r["kv_blks"], r["hd_tiles"]), dt_kv),
-      b.Buffer((r["kv_blks"], r["hd_tiles"]), dt_kv),
+      b.Buffer((r["cores"], r["hd_tiles"], 16, 16), b.bf16),
+      b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
+      b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
     ], {}
-  return k, [b.Buffer((r["cores"], r["kv_blks"], r["hd_tiles"]), dt_kv)], {}
+  return k, [b.Buffer((r["cores"], r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv)], {}
 
 
 def chunked_softmax_groups(seed=811, count=70):
@@ -379,70 +351,68 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gemv_d(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", 2, "K", 4]):
+    def gemv_d(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
       nb, _, K, _ = W.tiles
-      out = b.dram.alloc((nb, 4), dt_o, face=1)
-      x_l1 = b.noc.read(x, multicast=b.all_cores() if (x_policy == "mcast" and cores > 1) else None) if x_policy != "reread" else None
+      out = b.dram.empty((nb, 4, 1, 16), dt_o)
+      x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
       for j in b.shard(nb):
-        xj = x_l1 if x_policy != "reread" else b.noc.read(x)
-        def slab_step(s, g, u):
+        xj = x_l1 if x_policy != "reread" else x.read()
+        g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
+        for s in b.loop(K // slab):
           k0 = s * slab
-          wg = b.noc.read(W[j, 0, k0 : k0 + slab], stages=stages)
-          wu = b.noc.read(W[j, 1, k0 : k0 + slab], stages=stages)
-          def inner(k, ga, ua):
+          wg = W[j, 0, k0 : k0 + slab].read(depth=stages)
+          wu = W[j, 1, k0 : k0 + slab].read(depth=stages)
+          for k in b.loop(slab):
             kk = k0 + k
-            xb = b.unpack.b(xj[kk // 4, kk % 4])
-            return (
-              b.fpu.mvmul(ga, xb, b.unpack.a(wg[k]), fidelity=fidelity),
-              b.fpu.mvmul(ua, xb, b.unpack.a(wu[k]), fidelity=fidelity),
-            )
-          return b.fold(slab, (g, u), inner)
-        g, u = b.fold(K // slab, (b.dst.zeros((4,), face=1), b.dst.zeros((4,), face=1)), slab_step)
-        out[j] = b.pack(b.silu(g) * u, dtype=dt_o)
+            xb = xj[kk // 4, kk % 4].unpack_b()
+            g.mvmul(xb, wg[k].unpack_a(), fidelity=fidelity)
+            u.mvmul(xb, wu[k].unpack_a(), fidelity=fidelity)
+        out[j] = (b.silu(g) * u).pack(dtype=dt_o)
       return out
     return gemv_d
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gemv_r(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", "K", 4], res: b.Row[b.f32, "nb", 4]):
+    def gemv_r(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), b.f32)):
       nb, K, _ = W.tiles
-      out = b.dram.update(res)
-      x_l1 = b.noc.read(x, multicast=b.all_cores() if (x_policy == "mcast" and cores > 1) else None) if x_policy != "reread" else None
+      out = res
+      x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
       for j in b.shard(nb):
-        xj = x_l1 if x_policy != "reread" else b.noc.read(x)
-        def slab_step(s, acc):
+        xj = x_l1 if x_policy != "reread" else x.read()
+        acc = b.zeros((4, 1, 16))
+        for s in b.loop(K // slab):
           k0 = s * slab
-          ws = b.noc.read(W[j, k0 : k0 + slab], stages=stages)
-          return b.fold(slab, acc, lambda k, a: b.fpu.mvmul(a, b.unpack.b(xj[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity))
-        acc = b.fold(K // slab, b.dst.zeros((4,), face=1), slab_step)
-        out[j] = b.pack(acc + b.unpack.dst(b.noc.read(res[j])))
+          ws = W[j, k0 : k0 + slab].read(depth=stages)
+          for k in b.loop(slab): acc.mvmul(xj[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+        out[j] = (acc + res[j].read().unpack_dst()).pack()
       return out
     return gemv_r
 
   @b.kernel(cores=cores)
-  def gemv_b(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", "K", 4]):
+  def gemv_b(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
     nb, K, _ = W.tiles
-    out = b.dram.alloc((nb, 4), dt_o, face=1)
-    x_l1 = b.noc.read(x, multicast=b.all_cores() if (x_policy == "mcast" and cores > 1) else None) if x_policy != "reread" else None
+    out = b.dram.empty((nb, 4, 1, 16), dt_o)
+    x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
     for j in b.shard(nb):
-      xj = x_l1 if x_policy != "reread" else b.noc.read(x)
-      def slab_step(s, acc):
+      xj = x_l1 if x_policy != "reread" else x.read()
+      acc = b.zeros((4, 1, 16))
+      for s in b.loop(K // slab):
         k0 = s * slab
-        ws = b.noc.read(W[j, k0 : k0 + slab], stages=stages)
-        return b.fold(slab, acc, lambda k, a: b.fpu.mvmul(a, b.unpack.b(xj[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity))
-      out[j] = b.pack(b.fold(K // slab, b.dst.zeros((4,), face=1), slab_step), dtype=dt_o)
+        ws = W[j, k0 : k0 + slab].read(depth=stages)
+        for k in b.loop(slab): acc.mvmul(xj[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+      out[j] = acc.pack(dtype=dt_o)
     return out
   return gemv_b
 
 
 def _gemv_sched_params(r):
   k = _make_gemv_sched(r["cores"], r["w_dt"], r["out_dt"], r["slab"], r["fidelity"], r["stages"], r["mode"], r["x_policy"])
-  x = b.Buffer((r["K"] // 4, 4), b.bf16, face=1)
+  x = b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16)
   if r["mode"] == "dual":
-    return k, [x, b.Buffer((r["nb"], 2, r["K"], 4), _DT[r["w_dt"]])], {}
+    return k, [x, b.Buffer((r["nb"], 2, r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
   if r["mode"] == "res":
-    return k, [x, b.Buffer((r["nb"], r["K"], 4), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4), b.f32, face=1)], {}
-  return k, [x, b.Buffer((r["nb"], r["K"], 4), _DT[r["w_dt"]])], {}
+    return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]]), b.Buffer((r["nb"], 4, 1, 16), b.f32)], {}
+  return k, [x, b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])], {}
 
 
 def gemv_sched_groups(seed=821, count=65):
@@ -508,15 +478,15 @@ def _make_gemm_2d(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_st,
   def gemm_2d(A, B):
     mb, _, kt = A.tiles
     nb = B.tiles[0]
-    out = b.dram.alloc((mb, 4, nb, 4), dt_o)
+    out = b.dram.empty((mb, 4, nb, 4, 16, 16), dt_o)
     m_blks, n_blks = mb // rm, nb // rn
     noc_r, noc_c = (1, 0) if route == "mcast_10" else (0, 1)
 
     if folded == 0:
       gc, gr = (13, 10) if cores == 130 else (cores // 10, 10)
       m_waves, n_waves = (m_blks + gr - 1) // gr, (n_blks + gc - 1) // gc
-      row = None if route == "direct" else b.rect(0, b.core.y, gc, 1, root=b.coord(b.core.y % gc, b.core.y), noc=noc_r)
-      col = None if route == "direct" else b.rect(b.core.x, 0, 1, gr, root=b.coord(b.core.x, (b.core.x + 1) % gr), noc=noc_c)
+      row = None if route == "direct" else b.rect(0, b.core.y, gc, 1, root=(b.core.y % gc, b.core.y), noc=noc_r)
+      col = None if route == "direct" else b.rect(b.core.x, 0, 1, gr, root=(b.core.x, (b.core.x + 1) % gr), noc=noc_c)
       exact = (m_blks % gr == 0) and (n_blks % gc == 0)
 
       def coords(wi, wj):
@@ -536,13 +506,13 @@ def _make_gemm_2d(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_st,
         row = b.rect(
           b.where(in_l, 0, b.core.x), b.where(in_l, b.core.y, b.where(in_r, 0, b.core.y)),
           b.where(in_l, 8, 1), b.where(in_l, 1, b.where(in_r, 8, 1)),
-          root=b.coord(b.where(in_l, b.core.y % 8, b.core.x), b.where(in_l, b.core.y, b.where(in_r, b.core.x - 8, b.core.y))),
+          root=(b.where(in_l, b.core.y % 8, b.core.x), b.where(in_l, b.core.y, b.where(in_r, b.core.x - 8, b.core.y))),
           noc=noc_r,
         )
         col = b.rect(
           b.where(in_l, b.core.x, b.where(in_r, 8, b.core.x)), b.where(in_l, 0, b.core.y),
           b.where(in_l, 1, b.where(in_r, 6, 1)), b.where(in_l, 10, 1),
-          root=b.coord(b.where(in_l, b.core.x, b.where(in_r, 8 + (b.core.y + 1) % 6, b.core.x)),
+          root=(b.where(in_l, b.core.x, b.where(in_r, 8 + (b.core.y + 1) % 6, b.core.x)),
                        b.where(in_l, (b.core.x + 1) % 10, b.core.y)),
           noc=noc_c,
         )
@@ -552,27 +522,22 @@ def _make_gemm_2d(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_st,
         nr = (8 * wj + b.where(in_l, b.core.x, b.core.y)) * rn
         return b.where(in_g & (mr < mb), mr, 0), b.where(in_g & (nr < nb), nr, 0), in_g & (mr < mb) & (nr < nb)
 
-    init_l1 = b.L1[b.Tile[dt_o, rm, rn, 4, 4]]
-    k_slabs = kt // slab
     for wi in b.loop(m_waves):
       for wj in b.loop(n_waves):
         mr, nr, valid = coords(wi, wj)
 
-        def run_slab(s, prev):
+        acc_buf = b.l1.empty((rm, rn, 4, 4, 16, 16), dt_o)
+        for s in b.loop(kt // slab):
           s0 = s * slab
-          right = b.noc.read(B[nr : nr + rn, s0 : s0 + slab], multicast=col, stages=b_st)
+          right = B[nr : nr + rn, s0 : s0 + slab].multicast(depth=b_st, to=col) if col else B[nr : nr + rn, s0 : s0 + slab].read(depth=b_st)
           for r in b.loop(rm):
-            left = b.noc.read(A[mr + r, :, s0 : s0 + slab], multicast=row, stages=a_st)
+            left = A[mr + r, :, s0 : s0 + slab].multicast(depth=a_st, to=row) if row else A[mr + r, :, s0 : s0 + slab].read(depth=a_st)
             for j in b.loop(rn):
-              acc = b.fold(
-                slab,
-                b.dst.zeros((4, 4)),
-                lambda k, a: b.fpu.mvmul(a, b.unpack.b(left[:, k]), b.unpack.a(right[j, k]), fidelity=phases),
-              )
-              yield b.pack(acc, dtype=dt_o, add=prev[r, j])
+              acc = b.zeros((4, 4, 16, 16))
+              for k in b.loop(slab): acc.mvmul(left[:, k].unpack_b(), right[j, k].unpack_a(), fidelity=phases)
+              acc.pack(to=acc_buf[r, j], add=s > 0)
 
-        acc_buf = b.fold(k_slabs, init_l1, run_slab)
-        with b.on(valid):
+        with b.when(valid):
           for r in b.loop(rm):
             for j in b.loop(rn):
               for ri in b.loop(4):
@@ -587,7 +552,7 @@ def _gemm_2d_params(r):
     r["cores"], r["in_b"], r["out_dt"], r["rm"], r["rn"], r["slab"],
     r["folded"], r["phases"], r["a_st"], r["b_st"], r["route"],
   )
-  return k, [b.Buffer((r["mb"], 4, r["kt"]), b.bf16), b.Buffer((r["nb"], r["kt"], 4), _DT[r["in_b"]])], {}
+  return k, [b.Buffer((r["mb"], 4, r["kt"], 16, 16), b.bf16), b.Buffer((r["nb"], r["kt"], 4, 16, 16), _DT[r["in_b"]])], {}
 
 
 def gemm_2d_sched_groups(seed=831, count=75):
@@ -655,15 +620,12 @@ def _make_bad_pattern(cores, kind, trips, faces, dt, mode):
     # Stride=1 (good, 8 XOR banks) vs Stride=8 (bad, all cores hit same bank!) vs Stride=0 (catastrophic single addr!)
     @b.kernel(cores=cores)
     def bank_k(X):
-      out = b.dram.alloc((cores, faces), d)
+      out = b.dram.empty((cores, faces, 16, 16), d)
       stride = 1 if mode == "good_s1" else (8 if mode == "bad_s8" else 0)
       base = b.core.id * stride
-      acc = b.fold(
-        trips,
-        b.dst.zeros((faces,)),
-        lambda t, a: a + b.unpack.dst(b.noc.read(X[base + t], stages=2 if mode == "good_s1" else 1)),
-      )
-      out[b.core.id] = b.pack(acc, dtype=d)
+      acc = b.zeros((faces, 16, 16))
+      for t in b.loop(trips): acc += X[base + t].read(depth=2 if mode == "good_s1" else 1).unpack_dst()
+      out[b.core.id] = acc.pack(dtype=d)
       return out
     return bank_k
 
@@ -673,15 +635,16 @@ def _make_bad_pattern(cores, kind, trips, faces, dt, mode):
     st = 2 if mode == "good_0sp" else 1
     @b.kernel(cores=cores)
     def spill_k(X):
-      out = b.dram.alloc((cores, faces), d)
-      def step(t, a):
-        v = b.unpack.dst(b.noc.read(X[b.core.id, t], stages=st))
-        cur = a + b.silu(v)
+      out = b.dram.empty((cores, faces, 16, 16), d)
+      acc = b.zeros((faces, 16, 16))
+      for t in b.loop(trips):
+        v = X[b.core.id, t].read(depth=st).unpack_dst()
+        cur = acc + b.silu(v)
         for _ in range(n_sp):
-          p = b.pack(cur, dtype=d)
-          cur = b.unpack.dst(p) * 0.5 + 0.125
-        return cur
-      out[b.core.id] = b.pack(b.fold(trips, b.dst.zeros((faces,)), step), dtype=d)
+          p = cur.pack(dtype=d)
+          cur = p.unpack_dst() * 0.5 + 0.125
+        acc.set(cur)
+      out[b.core.id] = acc.pack(dtype=d)
       return out
     return spill_k
 
@@ -691,46 +654,41 @@ def _make_bad_pattern(cores, kind, trips, faces, dt, mode):
     per_c = max(1, (trips * cores) // act_c)
     @b.kernel(cores=cores)
     def imb_k(X):
-      out = b.dram.alloc((cores, faces), d)
-      with b.on(b.core.id < act_c):
-        acc = b.fold(
-          per_c,
-          b.dst.zeros((faces,)),
-          lambda t, a: a + b.unpack.dst(b.noc.read(X[t % trips], stages=2)),
-        )
-        out[b.core.id] = b.pack(acc, dtype=d)
+      out = b.dram.empty((cores, faces, 16, 16), d)
+      with b.when(b.core.id < act_c):
+        acc = b.zeros((faces, 16, 16))
+        for t in b.loop(per_c): acc += X[t % trips].read(depth=2).unpack_dst()
+        out[b.core.id] = acc.pack(dtype=d)
       return out
     return imb_k
 
   if kind == "send_stages":
-    # Directly covers L1 noc.send stages=1 (bad/stalled) vs stages=2,4 + noc0/noc1!
+    # Directly covers L1 send stages=1 (bad/stalled) vs stages=2,4 + noc0/noc1!
     st = int(mode.split("_")[1][2:])
     noc_id = int(mode.split("_")[2][3:])
     @b.kernel(cores=cores)
     def send_k(X):
-      out = b.dram.alloc((cores, faces), d)
+      out = b.dram.empty((cores, faces, 16, 16), d)
       # Pair adjacent cores within same column (core.y ^ 1) so peer is always valid for even-row grids!
-      peer = b.coord(b.core.x, b.core.y ^ 1)
-      def step(t, acc):
-        xl = b.noc.read(X[b.core.id, t], stages=st)
-        rx = b.noc.send(xl, peer=peer, noc=noc_id, stages=st)
-        return acc + b.unpack.dst(rx)
-      out[b.core.id] = b.pack(b.fold(trips, b.dst.zeros((faces,)), step), dtype=d)
+      peer = (b.core.x, b.core.y ^ 1)
+      acc = b.zeros((faces, 16, 16))
+      for t in b.loop(trips):
+        xl = X[b.core.id, t].read(depth=st)
+        rx = xl.send(to=peer, noc=noc_id, stages=st)
+        acc += rx.unpack_dst()
+      out[b.core.id] = acc.pack(dtype=d)
       return out
     return send_k
 
   # kind == "bcast_bad": good mcast vs un-multicast direct broadcast vs stages=1 direct
   @b.kernel(cores=cores)
   def bcast_k(X):
-    out = b.dram.alloc((cores, faces), d)
-    grp = b.all_cores(noc=0) if mode == "good_mcast" else None
+    out = b.dram.empty((cores, faces, 16, 16), d)
+    grp = b.core.all.with_root((0, 0), noc=0) if mode == "good_mcast" else None
     st = 2 if mode != "bad_dir_st1" else 1
-    acc = b.fold(
-      trips,
-      b.dst.zeros((faces,)),
-      lambda t, a: a + b.unpack.dst(b.noc.read(X[t], multicast=grp, stages=st)),
-    )
-    out[b.core.id] = b.pack(acc, dtype=d)
+    acc = b.zeros((faces, 16, 16))
+    for t in b.loop(trips): acc += (X[t].multicast(depth=st, to=grp) if grp else X[t].read(depth=st)).unpack_dst()
+    out[b.core.id] = acc.pack(dtype=d)
     return out
   return bcast_k
 
@@ -739,10 +697,10 @@ def _bad_pattern_params(r):
   k = _make_bad_pattern(r["cores"], r["kind"], r["trips"], r["faces"], r["dt"], r["mode"])
   d = _DT[r["dt"]]
   if r["kind"] == "bank_clash":
-    return k, [b.Buffer((r["cores"] * 8 + r["trips"] + 16, r["faces"]), d)], {}
+    return k, [b.Buffer((r["cores"] * 8 + r["trips"] + 16, r["faces"], 16, 16), d)], {}
   if r["kind"] in ("l1_spills", "send_stages"):
-    return k, [b.Buffer((r["cores"], r["trips"], r["faces"]), d)], {}
-  return k, [b.Buffer((r["trips"], r["faces"]), d)], {}
+    return k, [b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), d)], {}
+  return k, [b.Buffer((r["trips"], r["faces"], 16, 16), d)], {}
 
 
 def bad_pattern_groups(seed=841, count=65):
@@ -814,17 +772,14 @@ def _make_eth_edge(cores, dt, face_rows, faces, rounds, fused_op):
 
   @b.kernel(cores=cores)
   def eth_k(X):
-    out = b.dram.alloc((cores, faces), d, face=face_rows)
-    v0 = b.unpack.dst(b.noc.read(X[b.core.id]))
-
-    def step(_, acc):
-      cur = b.pack(acc, dtype=d)
-      peer = b.noc.exchange(cur)
-      v = acc + b.unpack.dst(peer)
-      return b.silu(v) * 0.5 if fused_op else v
-
-    res = b.fold(rounds, v0, step)
-    out[b.core.id] = b.pack(res, dtype=d)
+    out = b.dram.empty((cores, faces, face_rows, 16), d)
+    acc = b.var(X[b.core.id].read().unpack_dst())
+    for _ in b.loop(rounds):
+      cur = acc.pack(dtype=d)
+      peer = cur.exchange()
+      v = acc + peer.unpack_dst()
+      acc.set(b.silu(v) * 0.5 if fused_op else v)
+    out[b.core.id] = acc.pack(dtype=d)
     return out
 
   return eth_k
@@ -832,7 +787,7 @@ def _make_eth_edge(cores, dt, face_rows, faces, rounds, fused_op):
 
 def _eth_edge_params(r):
   k = _make_eth_edge(r["cores"], r["dt"], r["face_rows"], r["faces"], r["rounds"], r["fused_op"])
-  return k, [b.Buffer((r["cores"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+  return k, [b.Buffer((r["cores"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
 
 
 def eth_edge_groups(seed=851, count=45):

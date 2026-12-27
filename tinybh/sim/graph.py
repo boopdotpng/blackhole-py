@@ -3,9 +3,8 @@ from __future__ import annotations
 from math import ceil, log2
 import numpy as np
 
-from ..compiler.select import InstPlan
-from ..compiler.split import _sem_bound
-from ..compiler.uop import (
+from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, _sem_bound
+from ..compiler.ir import (
   MATH,
   PACK,
   ROLES,
@@ -318,7 +317,7 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
   plan = o.arg
   if not isinstance(plan, InstPlan):
     return [0.0] * 24, 0, 0.0
-  if plan.repeat is None:
+  if not isinstance(plan, SfpuPlan) or plan.repeat is None:
     mult, drain, lane_extra = 1, 0, 0
     has_repeat = 0.0
   else:
@@ -374,11 +373,11 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
     scale(issued * trips_max),
     float(plan.uses_sfpu),
     float(plan.inplace),
-    float(plan.fidelity or 0) / 4.0,
+    float(plan.fidelity if isinstance(plan, MatrixPlan) else 0) / 4.0,
     float(plan.kind == "transpose"),
     float(plan.kind == "widen"),
-    float(plan.accumulate is not None),
-    float(plan.relu),
+    float(isinstance(plan, PackPlan) and plan.accumulate is not None),
+    float(isinstance(plan, PackPlan) and plan.relu),
     has_repeat,
   ]
   return feats, issued, prior

@@ -12,7 +12,7 @@ _DT = {"f32": b.f32, "bf16": b.bf16, "bfp8": b.bfp8, "bfp4": b.bfp4, "f16": b.f1
 
 
 # =============================================================================
-# Suite U1: GEMV (Row[bf16/f32] x Tile[bfp4/bfp8/bf16/f32], single/dual, K-split, res)
+# Suite U1: GEMV (BF16/FP32 vectors and BFP4/BFP8/BF16/FP32 weights, single/dual, K-split, res)
 # =============================================================================
 
 
@@ -22,105 +22,98 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gemv_dual(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", 2, "K", 4]):
+    def gemv_dual(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
       nb, _, K, _ = W.tiles
-      out = b.dram.alloc((nb, 4), dt_o, face=1)
-      grp = b.all_cores() if (hoist_mcast and cores > 1) else None
-      x_l1 = b.noc.read(x, multicast=grp)
+      out = b.dram.empty((nb, 4, 1, 16), dt_o)
+      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      x_l1 = (x.multicast(to=grp) if grp else x.read())
       for j in b.shard(nb):
-        def slab_step(s, g, u):
+        g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
+        for s in b.loop(K // slab):
           k0 = s * slab
-          wg = b.noc.read(W[j, 0, k0 : k0 + slab], stages=stages)
-          wu = b.noc.read(W[j, 1, k0 : k0 + slab], stages=stages)
-          def inner(k, ga, ua):
+          wg = W[j, 0, k0 : k0 + slab].read(depth=stages)
+          wu = W[j, 1, k0 : k0 + slab].read(depth=stages)
+          for k in b.loop(slab):
             kk = k0 + k
-            xb = b.unpack.b(x_l1[kk // 4, kk % 4])
-            return (
-              b.fpu.mvmul(ga, xb, b.unpack.a(wg[k]), fidelity=fidelity),
-              b.fpu.mvmul(ua, xb, b.unpack.a(wu[k]), fidelity=fidelity),
-            )
-          return b.fold(slab, (g, u), inner)
-        g, u = b.fold(K // slab, (b.dst.zeros((4,), face=1), b.dst.zeros((4,), face=1)), slab_step)
-        out[j] = b.pack(b.silu(g) * u, dtype=dt_o)
+            xb = x_l1[kk // 4, kk % 4].unpack_b()
+            g.mvmul(xb, wg[k].unpack_a(), fidelity=fidelity)
+            u.mvmul(xb, wu[k].unpack_a(), fidelity=fidelity)
+        out[j] = (b.silu(g) * u).pack(dtype=dt_o)
       return out
     return gemv_dual
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gemv_res(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", "K", 4], res: b.Row[b.f32, "nb", 4]):
+    def gemv_res(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), b.f32)):
       nb, K, _ = W.tiles
-      out = b.dram.update(res)
-      grp = b.all_cores() if (hoist_mcast and cores > 1) else None
-      x_l1 = b.noc.read(x, multicast=grp)
+      out = res
+      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      x_l1 = (x.multicast(to=grp) if grp else x.read())
       for j in b.shard(nb):
-        def slab_step(s, acc):
+        acc = b.zeros((4, 1, 16))
+        for s in b.loop(K // slab):
           k0 = s * slab
-          ws = b.noc.read(W[j, k0 : k0 + slab], stages=stages)
-          return b.fold(
-            slab, acc,
-            lambda k, a: b.fpu.mvmul(a, b.unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity),
-          )
-        acc = b.fold(K // slab, b.dst.zeros((4,), face=1), slab_step)
-        out[j] = b.pack(acc + b.unpack.dst(b.noc.read(res[j])))
+          ws = W[j, k0 : k0 + slab].read(depth=stages)
+          for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+        out[j] = (acc + res[j].read().unpack_dst()).pack()
       return out
     return gemv_res
 
   if mode == "ksplit":
     # K-split GEMV across `cores` (gather into (0, 0)), like ba_proj!
     @b.kernel(cores=cores)
-    def gemv_ksplit(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "K", 4]):
+    def gemv_ksplit(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("K", 4, 16, 16), dt_w)):
       K = W.tiles[0]
       k_per = K // cores
       b_per = k_per // 4
-      out = b.dram.alloc((1, 4), dt_o, face=1)
+      out = b.dram.empty((1, 4, 1, 16), dt_o)
       c = b.core.id
-      x_l1 = b.noc.read(x[c * b_per : c * b_per + b_per])
+      x_l1 = x[c * b_per : c * b_per + b_per].read()
       k0_c = c * k_per
-      def slab_step(s, acc):
+      acc = b.zeros((4, 1, 16))
+      for s in b.loop(k_per // slab):
         k0 = s * slab
-        ws = b.noc.read(W[k0_c + k0 : k0_c + k0 + slab], stages=stages)
-        return b.fold(slab, acc, lambda k, a: b.fpu.mvmul(a, b.unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity))
-      part = b.pack(b.fold(k_per // slab, b.dst.zeros((4,), face=1), slab_step))
-      g = b.noc.gather(part, root=(0, 0), at=c, count=cores)
-      with b.on(c == 0):
-        tot = b.fold(cores, b.dst.zeros((4,), face=1), lambda i, a: a + b.unpack.dst(g[i]))
-        out[0] = b.pack(tot, dtype=dt_o)
+        ws = W[k0_c + k0 : k0_c + k0 + slab].read(depth=stages)
+        for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+      g = acc.pack().gather(root=(0, 0), at=c, count=cores)
+      with b.when(c == 0):
+        tot = b.zeros((4, 1, 16))
+        for i in b.loop(cores): tot += g[i].unpack_dst()
+        out[0] = tot.pack(dtype=dt_o)
       return out
     return gemv_ksplit
 
   @b.kernel(cores=cores)
-  def gemv_basic(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, "nb", "K", 4]):
+  def gemv_basic(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
     nb, K, _ = W.tiles
-    out = b.dram.alloc((nb, 4), dt_o, face=1)
-    grp = b.all_cores() if (hoist_mcast and cores > 1) else None
-    x_l1 = b.noc.read(x, multicast=grp)
+    out = b.dram.empty((nb, 4, 1, 16), dt_o)
+    grp = b.core.all if (hoist_mcast and cores > 1) else None
+    x_l1 = (x.multicast(to=grp) if grp else x.read())
     for j in b.shard(nb):
-      def slab_step(s, acc):
+      acc = b.zeros((4, 1, 16))
+      for s in b.loop(K // slab):
         k0 = s * slab
-        ws = b.noc.read(W[j, k0 : k0 + slab], stages=stages)
-        return b.fold(
-          slab, acc,
-          lambda k, a: b.fpu.mvmul(a, b.unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity),
-        )
-      out[j] = b.pack(b.fold(K // slab, b.dst.zeros((4,), face=1), slab_step), dtype=dt_o)
+        ws = W[j, k0 : k0 + slab].read(depth=stages)
+        for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+      out[j] = acc.pack(dtype=dt_o)
     return out
   return gemv_basic
 
 
 def _gemv_params(r):
   k = _make_gemv_bench(r["cores"], r["w_dt"], r["out_dt"], r["slab"], r["fidelity"], r["stages"], r["mode"], r["hoist_mcast"])
-  x = b.Buffer((r["K"] // 4, 4), b.bf16, face=1)
+  x = b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16)
   if r["mode"] == "dual":
-    W = b.Buffer((r["nb"], 2, r["K"], 4), _DT[r["w_dt"]])
+    W = b.Buffer((r["nb"], 2, r["K"], 4, 16, 16), _DT[r["w_dt"]])
     return k, [x, W], {}
   if r["mode"] == "res":
-    W = b.Buffer((r["nb"], r["K"], 4), _DT[r["w_dt"]])
-    res = b.Buffer((r["nb"], 4), b.f32, face=1)
+    W = b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])
+    res = b.Buffer((r["nb"], 4, 1, 16), b.f32)
     return k, [x, W, res], {}
   if r["mode"] == "ksplit":
-    W = b.Buffer((r["K"], 4), _DT[r["w_dt"]])
+    W = b.Buffer((r["K"], 4, 16, 16), _DT[r["w_dt"]])
     return k, [x, W], {}
-  W = b.Buffer((r["nb"], r["K"], 4), _DT[r["w_dt"]])
+  W = b.Buffer((r["nb"], r["K"], 4, 16, 16), _DT[r["w_dt"]])
   return k, [x, W], {}
 
 
@@ -183,8 +176,8 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
   if mode == "zero":
     @b.kernel(cores=cores)
     def wu_zero(buf: b.Buffer):
-      out = b.dram.update(buf)
-      z = b.pack(b.dst.zeros((faces,), face=face_rows), dtype=d)
+      out = buf
+      z = b.zeros((faces, face_rows, 16)).pack(dtype=d)
       for i in b.shard(buf.tiles[0]):
         out[i] = z
       return out
@@ -193,8 +186,8 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
   if mode == "fill":
     @b.kernel(cores=cores)
     def wu_fill(buf):
-      out = b.dram.alloc(buf.tiles, d, face=face_rows)
-      z = b.pack(b.dst.zeros((faces,), face=face_rows) + 0.5, dtype=d)
+      out = b.dram.empty((*buf.tiles, face_rows, 16), d)
+      z = (b.zeros((faces, face_rows, 16)) + 0.5).pack(dtype=d)
       for i in b.shard(buf.tiles[0]):
         out[i] = z
       return out
@@ -203,20 +196,20 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
   # In-place dram.update multi-tap RMW (conv/state-update style)
   @b.kernel(cores=cores)
   def wu_rmw(buf, w):
-    out = b.dram.update(buf)
-    w_l1 = b.noc.read(w, multicast=b.all_cores() if cores > 1 else None)
+    out = buf
+    w_l1 = (w.multicast() if cores > 1 else w.read())
     for i in b.shard(buf.tiles[0]):
-      cur = b.unpack.dst(b.noc.read(buf[i], stages=stages))
-      out[i] = b.pack(cur * b.unpack.dst(w_l1) + 0.125, dtype=d)
+      cur = buf[i].read(depth=stages).unpack_dst()
+      out[i] = (cur * w_l1.unpack_dst() + 0.125).pack(dtype=d)
     return out
   return wu_rmw
 
 
 def _wu_params(r):
   k = _make_write_update(r["cores"], r["mode"], r["dt"], r["face_rows"], r["faces"], r["stages"])
-  buf = b.Buffer((r["nt"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])
+  buf = b.Buffer((r["nt"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])
   if r["mode"] == "rmw":
-    w = b.Buffer((r["faces"],), b.f32, face=r["face_rows"])
+    w = b.Buffer((r["faces"], r["face_rows"], 16), b.f32)
     return k, [buf, w], {}
   return k, [buf], {}
 
@@ -264,66 +257,67 @@ def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
   dt_w = _DT[w_dt]
   if kind == "dyn_attend":
     @b.kernel(cores=cores)
-    def dyn_attend(q: b.Row[b.bf16, cores, 4], kc: b.Tile[b.bf16, "max_blk", 4], vc: b.Tile[b.bf16, "max_blk", 4], pos: b.i32[0:2048]):
+    def dyn_attend(q: b.dram((cores, 4, 1, 16), b.bf16), kc: b.dram(("max_blk", 4, 16, 16), b.bf16), vc: b.dram(("max_blk", 4, 16, 16), b.bf16), pos: b.i32[0:2048]):
       max_blk = kc.tiles[0]
-      out = b.dram.alloc((cores, 4), b.bf16, face=1)
-      qb = b.noc.read(q[b.core.id])
+      out = b.dram.empty((cores, 4, 1, 16), b.bf16)
+      qb = q[b.core.id].read()
       n_blk = (pos // 16 + 1).clamp(1, max_blk)
-      def step(blk, m, l, o):
-        kb = b.noc.read(kc[blk], stages=stages)
-        dot = b.fold(4, b.dst.zeros((), face=1), lambda d, a: b.fpu.mvmul(a, b.unpack.b(qb[d]), b.unpack.a(kb[d], T=True), fidelity=2))
-        peak = b.sfpu.maximum(m, b.sfpu.max(dot, over=b.cols))
+      m, l, o = b.full((1, 16), -1e30), b.zeros((1, 16)), b.zeros((4, 1, 16))
+      for blk in b.loop(n_blk):
+        kb = kc[blk].read(depth=stages)
+        dot = b.zeros((1, 16))
+        for d in b.loop(4): dot.mvmul(qb[d].unpack_b(), kb[d].unpack_a(T=True), fidelity=2)
+        peak = b.maximum(m, dot.max(over=b.cols))
         alpha, prob = b.exp(m - peak), b.exp(dot - peak)
-        l_next = l * alpha + b.sfpu.sum(prob, over=b.cols)
-        pb = b.unpack.b(b.pack(prob, dtype=b.bf16))
-        vb = b.noc.read(vc[blk], stages=stages)
-        o_next = b.fpu.mvmul(o * alpha, pb, b.unpack.a(vb), fidelity=2)
-        return peak, l_next, o_next
-      _, l, o = b.fold(n_blk, (b.dst.zeros((), face=1) + (-1e30), b.dst.zeros((), face=1), b.dst.zeros((4,), face=1)), step)
-      out[b.core.id] = b.pack(o / l, dtype=b.bf16)
+        m.set(peak)
+        l.set(l * alpha + prob.sum(over=b.cols))
+        pb = prob.pack(dtype=b.bf16).unpack_b()
+        vb = vc[blk].read(depth=stages)
+        o *= alpha
+        o.mvmul(pb, vb.unpack_a(), fidelity=2)
+      out[b.core.id] = (o / l).pack(dtype=b.bf16)
       return out
     return dyn_attend
 
   if kind == "scalar_moe":
     # Runtime scalar() expert lookup + BFP4/BFP8/BF16 GEMV (Inkling MoE style!)
     @b.kernel(cores=cores)
-    def scalar_moe(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, 16, "K", 4], ids: b.Row[b.i32, 1]):
+    def scalar_moe(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram((16, "K", 4, 16, 16), dt_w), ids: b.dram((1, 1, 16), b.i32)):
       K = W.tiles[1]
-      out = b.dram.alloc((cores, 4), b.f32, face=1)
-      x_l1 = b.noc.read(x, multicast=b.all_cores() if cores > 1 else None)
-      id_l1 = b.noc.read(ids[0], multicast=b.all_cores() if cores > 1 else None)
-      acc = b.dst.zeros((4,), face=1)
+      out = b.dram.empty((cores, 4, 1, 16), b.f32)
+      x_l1 = (x.multicast() if cores > 1 else x.read())
+      id_l1 = (ids[0].multicast() if cores > 1 else ids[0].read())
+      acc = b.zeros((4, 1, 16))
       for ei in range(n_exp):
-        exp_id = b.scalar(id_l1, ei, clamp=(0, 15))
-        def k_step(k, a):
-          w = b.noc.read(W[exp_id, k], stages=stages)
-          return b.fpu.mvmul(a, b.unpack.b(x_l1[k // 4, k % 4]), b.unpack.a(w), fidelity=1 if w_dt == "bfp4" else 2)
-        acc = b.fold(K, acc, k_step)
-      out[b.core.id] = b.pack(acc)
+        exp_id = id_l1.scalar(ei, clamp=(0, 15))
+        for k in b.loop(K):
+          w = W[exp_id, k].read(depth=stages)
+          acc.mvmul(x_l1[k // 4, k % 4].unpack_b(), w.unpack_a(), fidelity=1 if w_dt == "bfp4" else 2)
+      out[b.core.id] = acc.pack()
       return out
     return scalar_moe
 
   if kind == "fp8_stream":
     @b.kernel(cores=cores)
-    def fp8_stream(x: b.Tile[b.fp8e4m3, "nt", "f"]):
+    def fp8_stream(x: b.dram(("nt", "f", 16, 16), b.fp8e4m3)):
       nt, f = x.tiles
-      out = b.dram.alloc((nt, f), b.fp8e4m3)
+      out = b.dram.empty((nt, f, 16, 16), b.fp8e4m3)
       for i in b.shard(nt):
-        v = b.unpack.dst(b.noc.read(x[i], stages=stages))
-        out[i] = b.pack(b.silu(v) + 0.125, dtype=b.fp8e4m3)
+        v = x[i].read(depth=stages).unpack_dst()
+        out[i] = (b.silu(v) + 0.125).pack(dtype=b.fp8e4m3)
       return out
     return fp8_stream
 
   # param_branch: runtime scalar branch + sparse dram.update (embed_token / kv_cache_append style)
   @b.kernel(cores=cores)
-  def param_branch(table: b.Row[b.bf16, 256, cores, 4], h: b.Row[b.f32, cores, 4], tok: b.i32[0:256]):
-    out = b.dram.update(h)
+  def param_branch(table: b.dram((256, cores, 4, 1, 16), b.bf16), h: b.dram((cores, 4, 1, 16), b.f32), tok: b.i32[0:256]):
+    out = h
     c = b.core.id
     t = tok.clamp(0, 255)
-    with b.on(tok < 128):
-      out[c] = b.pack(b.unpack.dst(b.noc.read(table[t, c], stages=stages)) + b.unpack.dst(b.noc.read(h[c])))
-    with b.on(tok >= 128):
-      out[c] = b.pack(b.unpack.dst(b.noc.read(table[t, c], stages=stages)))
+    with b.when(tok < 128):
+      out[c] = (table[t, c].read(depth=stages).unpack_dst() + h[c].read().unpack_dst()).pack()
+    with b.when(tok >= 128):
+      out[c] = table[t, c].read(depth=stages).unpack_dst().pack()
     return out
   return param_branch
 
@@ -333,23 +327,23 @@ def _rt_params(r):
   if r["kind"] == "dyn_attend":
     pos = r["params"]["pos"]
     args = [
-      b.Buffer((r["cores"], 4), b.bf16, face=1),
-      b.Buffer((r["max_blk"], 4), b.bf16),
-      b.Buffer((r["max_blk"], 4), b.bf16),
+      b.Buffer((r["cores"], 4, 1, 16), b.bf16),
+      b.Buffer((r["max_blk"], 4, 16, 16), b.bf16),
+      b.Buffer((r["max_blk"], 4, 16, 16), b.bf16),
       pos,
     ]
     return k, args, {}
   if r["kind"] == "scalar_moe":
     args = [
-      b.Buffer((r["K"] // 4, 4), b.bf16, face=1),
-      b.Buffer((16, r["K"], 4), _DT[r["w_dt"]]),
-      b.Buffer((1,), b.i32, face=1),
+      b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16),
+      b.Buffer((16, r["K"], 4, 16, 16), _DT[r["w_dt"]]),
+      b.Buffer((1, 1, 16), b.i32),
     ]
     return k, args, {}
   if r["kind"] == "fp8_stream":
-    return k, [b.Buffer((r["nt"], r["faces"]), b.fp8e4m3)], {}
+    return k, [b.Buffer((r["nt"], r["faces"], 16, 16), b.fp8e4m3)], {}
   tok = r["params"]["tok"]
-  return k, [b.Buffer((256, r["cores"], 4), b.bf16, face=1), b.Buffer((r["cores"], 4), b.f32, face=1), tok], {}
+  return k, [b.Buffer((256, r["cores"], 4, 1, 16), b.bf16), b.Buffer((r["cores"], 4, 1, 16), b.f32), tok], {}
 
 
 def runtime_groups(seed=621, count=90):
@@ -391,7 +385,7 @@ def runtime_groups(seed=621, count=90):
 
 
 # =============================================================================
-# Suite U4: 2-Card 2x400G Ethernet noc.exchange (pure + fused GEMV/stream AllReduce)
+# Suite U4: 2-Card 2x400G Ethernet exchange (pure + fused GEMV/stream AllReduce)
 # =============================================================================
 
 
@@ -401,13 +395,13 @@ def _make_eth_bench(cores, kind, dt, w_dt, face_rows, faces, rounds, stages, sla
   if kind == "pure":
     @b.kernel(cores=cores)
     def eth_pure(x):
-      out = b.dram.alloc(x.tiles, d, face=face_rows)
-      loc = b.noc.read(x[b.core.id], stages=stages)
-      acc = b.unpack.dst(loc)
+      out = b.dram.empty((*x.tiles, face_rows, 16), d)
+      loc = x[b.core.id].read(depth=stages)
+      acc = loc.unpack_dst()
       for _ in range(rounds):
-        peer = b.noc.exchange(loc)
-        acc = acc + b.unpack.dst(peer)
-      out[b.core.id] = b.pack(acc, dtype=d)
+        peer = loc.exchange()
+        acc = acc + peer.unpack_dst()
+      out[b.core.id] = acc.pack(dtype=d)
       return out
     return eth_pure
 
@@ -415,33 +409,30 @@ def _make_eth_bench(cores, kind, dt, w_dt, face_rows, faces, rounds, stages, sla
     @b.kernel(cores=cores)
     def eth_stream(x):
       _, trips, _ = x.tiles
-      out = b.dram.alloc(x.tiles, d, face=face_rows)
+      out = b.dram.empty((*x.tiles, face_rows, 16), d)
       for i in b.loop(trips):
-        loc = b.noc.read(x[b.core.id, i], stages=stages)
-        peer = b.noc.exchange(loc)
-        out[b.core.id, i] = b.pack(b.silu(b.unpack.dst(loc) + b.unpack.dst(peer)), dtype=d)
+        loc = x[b.core.id, i].read(depth=stages)
+        peer = loc.exchange()
+        out[b.core.id, i] = b.silu(loc.unpack_dst() + peer.unpack_dst()).pack(dtype=d)
       return out
     return eth_stream
 
   # Fused TP=2 GEMV + Ethernet AllReduce + dram.update(res)
   dt_w = _DT[w_dt]
   @b.kernel(cores=cores)
-  def eth_gemv_ar(x: b.Row[b.bf16, "k_blk", 4], W: b.Tile[dt_w, cores, "K", 4], res: b.Row[b.f32, cores, 4]):
+  def eth_gemv_ar(x: b.dram(("k_blk", 4, 1, 16), b.bf16), W: b.dram((cores, "K", 4, 16, 16), dt_w), res: b.dram((cores, 4, 1, 16), b.f32)):
     K = W.tiles[1]
-    out = b.dram.update(res)
+    out = res
     c = b.core.id
-    x_l1 = b.noc.read(x, multicast=b.all_cores() if cores > 1 else None)
-    def slab_step(s, acc):
+    x_l1 = (x.multicast() if cores > 1 else x.read())
+    acc = b.zeros((4, 1, 16))
+    for s in b.loop(K // slab):
       k0 = s * slab
-      ws = b.noc.read(W[c, k0 : k0 + slab], stages=stages)
-      return b.fold(
-        slab, acc,
-        lambda k, a: b.fpu.mvmul(a, b.unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), b.unpack.a(ws[k]), fidelity=fidelity),
-      )
-    acc = b.fold(K // slab, b.dst.zeros((4,), face=1), slab_step)
-    local = b.pack(acc)
-    peer = b.noc.exchange(local)
-    out[c] = b.pack(b.unpack.dst(local) + b.unpack.dst(peer) + b.unpack.dst(b.noc.read(res[c])))
+      ws = W[c, k0 : k0 + slab].read(depth=stages)
+      for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+    local = acc.pack()
+    peer = local.exchange()
+    out[c] = (local.unpack_dst() + peer.unpack_dst() + res[c].read().unpack_dst()).pack()
     return out
   return eth_gemv_ar
 
@@ -452,13 +443,13 @@ def _eth_params(r):
     r["rounds"], r["stages"], r["slab"], r["fidelity"],
   )
   if r["kind"] == "pure":
-    return k, [b.Buffer((r["cores"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+    return k, [b.Buffer((r["cores"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
   if r["kind"] == "stream":
-    return k, [b.Buffer((r["cores"], r["trips"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+    return k, [b.Buffer((r["cores"], r["trips"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
   return k, [
-    b.Buffer((r["K"] // 4, 4), b.bf16, face=1),
-    b.Buffer((r["cores"], r["K"], 4), _DT[r["w_dt"]]),
-    b.Buffer((r["cores"], 4), b.f32, face=1),
+    b.Buffer((r["K"] // 4, 4, 1, 16), b.bf16),
+    b.Buffer((r["cores"], r["K"], 4, 16, 16), _DT[r["w_dt"]]),
+    b.Buffer((r["cores"], 4, 1, 16), b.f32),
   ], {}
 
 
@@ -510,57 +501,57 @@ def _weird_unseen_params(r):
   from infserver.models import inkling as ink, qwen3_8_27b as q
   op = r["op"]
   if op == "qwen_centered_rmsnorm":
-    return q.make_centered_rmsnorm(80, 20), [b.Buffer((80, 4), b.f32, face=1), b.Buffer((80, 4), b.f32, face=1)], {}
+    return q.make_centered_rmsnorm(80, 20), [b.Buffer((80, 4, 1, 16), b.f32), b.Buffer((80, 4, 1, 16), b.f32)], {}
   if op == "qwen_gemv_bfp8":
-    return q.make_gemv(112, slab=16, fidelity=2), [b.Buffer((80, 4), b.bf16, face=1), b.Buffer((112, 320, 4), b.bfp8)], {}
+    return q.make_gemv(112, slab=16, fidelity=2), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((112, 320, 4, 16, 16), b.bfp8)], {}
   if op == "qwen_gemv_bfp4":
-    return q.make_gemv(128, slab=16, fidelity=1), [b.Buffer((80, 4), b.bf16, face=1), b.Buffer((128, 320, 4), b.bfp4)], {}
+    return q.make_gemv(128, slab=16, fidelity=1), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((128, 320, 4, 16, 16), b.bfp4)], {}
   if op == "qwen_gemv_res_tp1":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [b.Buffer((96, 4), b.bf16, face=1), b.Buffer((80, 384, 4), b.bfp8), b.Buffer((80, 4), b.f32, face=1)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [b.Buffer((96, 4, 1, 16), b.bf16), b.Buffer((80, 384, 4, 16, 16), b.bfp8), b.Buffer((80, 4, 1, 16), b.f32)], {}
   if op == "qwen_gemv_res_tp2_eth":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [b.Buffer((96, 4), b.bf16, face=1), b.Buffer((80, 384, 4), b.bfp8), b.Buffer((80, 4), b.f32, face=1)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [b.Buffer((96, 4, 1, 16), b.bf16), b.Buffer((80, 384, 4, 16, 16), b.bfp8), b.Buffer((80, 4, 1, 16), b.f32)], {}
   if op == "qwen_ba_proj":
-    return q.make_ba_proj(320, k_splits=10, slab=16), [b.Buffer((80, 4), b.bf16, face=1), b.Buffer((2, 320, 4), b.bf16)], {}
+    return q.make_ba_proj(320, k_splits=10, slab=16), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((2, 320, 4, 16, 16), b.bf16)], {}
   if op == "qwen_swiglu_gu_bfp4":
-    return q.make_swiglu_gu(136, slab=16), [b.Buffer((80, 4), b.bf16, face=1), b.Buffer((136, 2, 320, 4), b.bfp4)], {}
+    return q.make_swiglu_gu(136, slab=16), [b.Buffer((80, 4, 1, 16), b.bf16), b.Buffer((136, 2, 320, 4, 16, 16), b.bfp4)], {}
   if op == "qwen_qk_partial_rope":
     return q.make_qk_centered_partial_rope(24, 4, 16, 2), [
-      b.Buffer((56 * 4, 4), b.f32, face=1), b.Buffer((16,), b.f32, face=1), b.Buffer((16,), b.f32, face=1),
-      b.Buffer((256, 2), b.f32, face=1), b.Buffer((256, 2), b.f32, face=1), r["params"]["pos"],
+      b.Buffer((56 * 4, 4, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32),
+      b.Buffer((256, 2, 1, 16), b.f32), b.Buffer((256, 2, 1, 16), b.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_kv_cache_append":
     return q.make_kv_cache_append(24, 4, 16), [
-      b.Buffer((64, 4, 4, 4), b.bf16), b.Buffer((64, 4, 4, 4), b.bf16),
-      b.Buffer((28, 4, 4), b.bf16, face=1), b.Buffer((56 * 4, 4), b.f32, face=1),
-      b.Buffer((16,), b.f32), r["params"]["pos"],
+      b.Buffer((64, 4, 4, 4, 16, 16), b.bf16), b.Buffer((64, 4, 4, 4, 16, 16), b.bf16),
+      b.Buffer((28, 4, 4, 1, 16), b.bf16), b.Buffer((56 * 4, 4, 1, 16), b.f32),
+      b.Buffer((16, 16, 16), b.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_gqa_attend":
     return q.make_gqa_gated_attend(24, 4, 16, dynamic_blocks=True), [
-      b.Buffer((28, 4, 4), b.bf16, face=1), b.Buffer((56 * 4, 4), b.f32, face=1),
-      b.Buffer((64, 4, 4, 4), b.bf16), b.Buffer((64, 4, 4, 4), b.bf16),
-      b.Buffer((17,), b.f32, face=1), r["params"]["pos"],
+      b.Buffer((28, 4, 4, 1, 16), b.bf16), b.Buffer((56 * 4, 4, 1, 16), b.f32),
+      b.Buffer((64, 4, 4, 4, 16, 16), b.bf16), b.Buffer((64, 4, 4, 4, 16, 16), b.bf16),
+      b.Buffer((17, 1, 16), b.f32), r["params"]["pos"],
     ], {}
   if op == "qwen_gdn_conv4":
     return q.make_gdn_conv4_decode(80), [
-      b.Buffer((256, 4), b.f32, face=1), b.Buffer((3, 160, 4), b.f32, face=1), b.Buffer((160, 4, 4), b.f32, face=1),
+      b.Buffer((256, 4, 1, 16), b.f32), b.Buffer((3, 160, 4, 1, 16), b.f32), b.Buffer((160, 4, 4, 1, 16), b.f32),
     ], {}
   if op == "qwen_gdn_state_dec":
     return q.make_gdn_state_decode(16, 48, 8, 8), [
-      b.Buffer((48, 8, 8), b.f32), b.Buffer((160, 4), b.f32, face=1), b.Buffer((2, 4), b.f32, face=1),
-      b.Buffer((4,), b.f32, face=1), b.Buffer((4,), b.f32, face=1), b.Buffer((16,), b.f32, face=1),
+      b.Buffer((48, 8, 8, 16, 16), b.f32), b.Buffer((160, 4, 1, 16), b.f32), b.Buffer((2, 4, 1, 16), b.f32),
+      b.Buffer((4, 1, 16), b.f32), b.Buffer((4, 1, 16), b.f32), b.Buffer((16, 1, 16), b.f32),
     ], {}
   if op == "qwen_gdn_gated_rms":
     return q.make_gdn_gated_rms(48, 8, 160), [
-      b.Buffer((48, 8), b.f32, face=1), b.Buffer((256, 4), b.f32, face=1), b.Buffer((8,), b.f32, face=1),
+      b.Buffer((48, 8, 1, 16), b.f32), b.Buffer((256, 4, 1, 16), b.f32), b.Buffer((8, 1, 16), b.f32),
     ], {}
   if op == "qwen_zero_tiles":
-    return q.zero_tiles, [b.Buffer((16384,), b.f32)], {}
+    return q.zero_tiles, [b.Buffer((16384, 16, 16), b.f32)], {}
   if op == "inkling_kv_attend":
     return ink.kv_attend_kernel(24, 4), [
-      b.Buffer((72, 2, 4), b.f32, face=1), b.Buffer((24, 2, 4), b.f32, face=1),
-      b.Buffer((24,), b.f32, face=1), b.Buffer((16, 64), b.bf16),
-      b.Buffer((1024,), b.f32, face=1), b.Buffer((8, 64, 2, 8), b.bf16),
-      b.Buffer((24, 2, 4), b.bf16, face=1), r["params"]["pos"],
+      b.Buffer((72, 2, 4, 1, 16), b.f32), b.Buffer((24, 2, 4, 1, 16), b.f32),
+      b.Buffer((24, 1, 16), b.f32), b.Buffer((16, 64, 16, 16), b.bf16),
+      b.Buffer((1024, 1, 16), b.f32), b.Buffer((8, 64, 2, 8, 16, 16), b.bf16),
+      b.Buffer((24, 2, 4, 1, 16), b.bf16), r["params"]["pos"],
     ], dict(global_attn=False)
   raise ValueError(f"unknown weird_unseen op {op}")
 

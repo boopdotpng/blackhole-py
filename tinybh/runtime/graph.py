@@ -363,12 +363,12 @@ class CommandGraph:
     self._temps[id(m)] = m
     return m
 
-  def empty(self, shape, dtype=None, device=0, *, layout=None, face=None):
+  def empty(self, shape, dtype=None, device=0, *, layout=None):
     """Allocate a graph-local temporary DRAM Buffer reused automatically after its last consumer."""
     from tinybh.dtype import AddrSpace
     from tinybh.runtime.buffer import _resolve_spec
     from tinybh.runtime.cluster import get_card
-    s = _resolve_spec(shape, dtype, layout, face, AddrSpace.GLOBAL)
+    s = _resolve_spec(shape, dtype, layout, space=AddrSpace.GLOBAL)
     card = get_card(device) if isinstance(device, (int, str)) else device
     return s.replace(mem=self.alloc_dram(card, s.nbytes))
 
@@ -438,18 +438,18 @@ class CommandGraph:
       local = plan.local_shape(shape)
       groups, r_mems = [], []
       if isinstance(src, Buffer):
-        if src.valid and len(local) < 2: raise ValueError("cannot split a padded matrix")
-        dst = Buffer.l1(src.replace(shape=local, mem=None), device=card, cores=plan.mask)
+        if src.face and len(local) < 2: raise ValueError("shard only the leading buffer dimensions")
+        dst = Buffer.l1(src.replace(_tiles=src.tiles[len(shape) - len(local):], mem=None), device=card, cores=plan.mask)
         for key, ids in plan.groups:
           off = 0
-          for n, idx in zip(src.shape, key): off = off * n + idx
+          for n, idx in zip(src.tiles, key): off = off * n + idx
           buf = src.mem.view(off * dst.nbytes, dst.nbytes)
           self._refs[id(buf.root)] = buf.root; r_mems.append(buf); groups.append((buf, ids))
       else:
         bufs = []
         for key, ids in plan.groups:
           a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize)
-          if spec.logical_shape != local: raise ValueError("unexpected shard shape")
+          if spec.shape != local: raise ValueError("unexpected shard shape")
           buf = card.alloc_host(a.nbytes); buf.host[:] = memoryview(a).cast("B")
           self._refs[id(buf.root)] = buf.root; r_mems.append(buf); bufs.append((buf, ids))
         dst = Buffer.l1(spec, device=card, cores=plan.mask)
@@ -557,9 +557,18 @@ class CommandGraph:
       return Param(hit[0], "Q", m.addr - hit[1]) if (hit := mem_slots.get(id(m)) or root_slots.get(id(m.root))) else m
     to_addr = lambda x: (p if isinstance(p := patchable(x), Param) else p.addr) if isinstance(x, Mem) else x
     out_ops = []
+    fitted = {}
     for op in self.ops:
       if op.kind == "exec":
         prog, args = op.payload
+        # Later launches may have reserved persistent L1 below this kernel's original scratch limit.
+        if (kernel := self._kernels.get(prog.pid)) is not None:
+          limit = min(op.card.l1_limits[:kernel.cores])
+          key = prog.pid, limit
+          if key not in fitted: fitted[key] = kernel.fit_l1(limit)
+          kernel = fitted[key]
+          prog = kernel.binary
+          self._kernels[prog.pid] = kernel
         out_ops.append(replace(op, payload=(prog, [patchable(a) if isinstance(a, Mem) else a for a in args] if isinstance(args, (list, tuple)) else args)))
       elif op.kind == "shard":
         dst, groups = op.payload

@@ -8,19 +8,7 @@ from types import SimpleNamespace
 from typing import Iterator
 import numpy as np
 from tinybh import (
-  AddrSpace,
-  Buffer,
-  CommandGraph,
-  Param,
-  Row,
-  Tile,
-  bf16,
-  bfp4,
-  bfp8,
-  f32,
-  get_card,
-  get_cluster,
-  i32,
+  AddrSpace, Buffer, CommandGraph, Param, bf16, bfp4, bfp8, f32, get_card, get_cluster, i32,
 )
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import L1_END
@@ -178,50 +166,50 @@ class Inkling2Mini:
     dense_dt = bfp8 if self.bfp8_dense else bf16
 
     if self.offline:
-      embed_norm = _desc(Row[f32, N_CHUNKS, 4], "embed_norm")
-      norm = _desc(Row[f32, N_CHUNKS, 4], "norm")
-      output_query = _desc(Row[f32, N_CHUNKS, 4], "output_query")
-      message_queries = _desc(Row[f32, 48, N_CHUNKS, 4], "message_queries")
-      embed_w = _desc(Row[bf16, cfg["vocab_size"], N_CHUNKS, 4], "embed") if head else None
-      unembed_w = _desc(Tile[dense_dt, self.vocab_blk, 18, 8, 4], "unembed") if head else None
+      embed_norm = _desc(Buffer((N_CHUNKS, 4, 1, 16), f32), "embed_norm")
+      norm = _desc(Buffer((N_CHUNKS, 4, 1, 16), f32), "norm")
+      output_query = _desc(Buffer((N_CHUNKS, 4, 1, 16), f32), "output_query")
+      message_queries = _desc(Buffer((48, N_CHUNKS, 4, 1, 16), f32), "message_queries")
+      embed_w = _desc(Buffer((cfg["vocab_size"], N_CHUNKS, 4, 1, 16), bf16), "embed") if head else None
+      unembed_w = _desc(Buffer((self.vocab_blk, 18, 8, 4, 16, 16), dense_dt), "unembed") if head else None
       layers = {i: self._abstract_layer(i, _desc_l1, _desc) for i in self.layer_ids}
     else:
-      embed_norm = _up(self.f.get_tensor("embed_norm"), Row[f32, N_CHUNKS, 4])
-      norm = _up(self.f.get_tensor("norm"), Row[f32, N_CHUNKS, 4])
-      output_query = _up(self.f.get_tensor("output_query"), Row[f32, N_CHUNKS, 4])
-      message_queries = _up(self.f.get_tensor("message_queries"), Row[f32, 48, N_CHUNKS, 4])
+      embed_norm = _up(self.f.get_tensor("embed_norm"), Buffer((N_CHUNKS, 4, 1, 16), f32))
+      norm = _up(self.f.get_tensor("norm"), Buffer((N_CHUNKS, 4, 1, 16), f32))
+      output_query = _up(self.f.get_tensor("output_query"), Buffer((N_CHUNKS, 4, 1, 16), f32))
+      message_queries = _up(self.f.get_tensor("message_queries"), Buffer((48, N_CHUNKS, 4, 1, 16), f32))
       if head:
-        embed_w = _up(self.f.get_tensor("embed"), Row[bf16, cfg["vocab_size"], N_CHUNKS, 4])
+        embed_w = _up(self.f.get_tensor("embed"), Buffer((cfg["vocab_size"], N_CHUNKS, 4, 1, 16), bf16))
         u_src = self.f_bfp8 if self.bfp8_dense else self.f
         u_arr = (
           u_src.get_tensor("unembed")
           if self.tp == 1
           else u_src.get_slice("unembed")[rank * self.vocab_blk : (rank + 1) * self.vocab_blk]
         )
-        unembed_w = _up(u_arr, Tile[dense_dt, self.vocab_blk, 18, 8, 4])
+        unembed_w = _up(u_arr, Buffer((self.vocab_blk, 18, 8, 4, 16, 16), dense_dt))
       else:
         embed_w, unembed_w = None, None
       layers = {i: self.load_layer(i, rank, dev, cl) for i in self.layer_ids}
 
     s = SimpleNamespace(
-      streams=mk(Row[f32, 9, N_CHUNKS, 4], "streams"),
-      messages=mk(Row[f32, 48, N_CHUNKS, 4], "messages"),
-      gated=mk(Row[f32, 3, N_CHUNKS, 4], "gated"),
-      qkv=mk(Row[f32, ql.buf_blocks, 2], "qkv"),
-      attn=mk(Row[bf16, self.hq, 2, 4], "attn"),
-      hn=mk(Row[bf16, N_CHUNKS, 4], "hn"),
-      router=mk(Row[f32, 8], "router"),
-      ids=mk(Row[i32], "ids"),
-      wts=mk(Row[f32], "wts"),
-      act=mk(Row[bf16, 8, self.inter_blk, 4], "act"),
-      parts=mk(Row[f32, 8, 36, 4], "parts"),
-      logits=mk(Row[f32, self.vocab_blk, 4], "logits"),
-      best_v=mk(Row[f32, CORES, 4], "best_v"),
-      best_i=mk(Row[i32, CORES, 4], "best_i"),
-      out=mk(Row[i32], "out"),
+      streams=mk(Buffer((9, N_CHUNKS, 4, 1, 16), f32), "streams"),
+      messages=mk(Buffer((48, N_CHUNKS, 4, 1, 16), f32), "messages"),
+      gated=mk(Buffer((3, N_CHUNKS, 4, 1, 16), f32), "gated"),
+      qkv=mk(Buffer((ql.buf_blocks, 2, 1, 16), f32), "qkv"),
+      attn=mk(Buffer((self.hq, 2, 4, 1, 16), bf16), "attn"),
+      hn=mk(Buffer((N_CHUNKS, 4, 1, 16), bf16), "hn"),
+      router=mk(Buffer((8, 1, 16), f32), "router"),
+      ids=mk(Buffer((1, 1, 16), i32), "ids"),
+      wts=mk(Buffer((1, 1, 16), f32), "wts"),
+      act=mk(Buffer((8, self.inter_blk, 4, 1, 16), bf16), "act"),
+      parts=mk(Buffer((8, 36, 4, 1, 16), f32), "parts"),
+      logits=mk(Buffer((self.vocab_blk, 4, 1, 16), f32), "logits"),
+      best_v=mk(Buffer((CORES, 4, 1, 16), f32), "best_v"),
+      best_i=mk(Buffer((CORES, 4, 1, 16), i32), "best_i"),
+      out=mk(Buffer((1, 1, 16), i32), "out"),
     )
     scale = np.maximum(np.arange(1, -(-self.max_ctx // 16) * 16 + 1) / cfg["log_scaling_n_floor"], 1.0)
-    tau_spec = Row[f32, len(scale) // 16]
+    tau_spec = Buffer((len(scale) // 16, 1, 16), f32)
     tau = _desc(tau_spec, "tau") if self.offline else _up(1.0 + cfg["log_scaling_alpha"] * np.log(scale), tau_spec)
     return SimpleNamespace(
       rank=rank, dev=dev, l1_floor=floor[0], vocab_offset=rank * self.vocab_blk * 64,
@@ -235,30 +223,30 @@ class Inkling2Mini:
     dense_dt = bfp8 if self.bfp8_dense else bf16
     o_in_l1, r_in_l1 = self._l1_policy(i)
     k_per = 24 // self.tp
-    mlp_conv_spec = Row[f32, 16, 4, 3, 3] if self.tp == 2 else Row[f32, 72, 4, 2]
+    mlp_conv_spec = Buffer((16, 4, 3, 3, 1, 16), f32) if self.tp == 2 else Buffer((72, 4, 2, 1, 16), f32)
     l: dict[str, Buffer] = dict(
-      bias=_l1(Row[f32, 8], CORES, f"l{i}.bias"),
-      router=_l1(Tile[bf16, 9, 1], CORES, f"l{i}.router_l1") if r_in_l1 else _desc(Tile[bf16, 8, 16, 9, 1], f"l{i}.router"),
-      o=_l1(Tile[bf16, 3, k_per, 3], 128, f"l{i}.o_l1") if o_in_l1 else _desc(Tile[bf16, 16, 8, 3, k_per, 3], f"l{i}.o"),
-      qkv=_desc(Tile[dense_dt, self.ql.blocks[full], N_CHUNKS, 4, 2], f"l{i}.qkv"),
-      q_scale=_desc(Row[f32, self.hq, 2, 4], f"l{i}.q_scale"),
-      r_scale=_desc(Row[f32, self.hq], f"l{i}.r_scale"),
-      rel=_desc(Tile[bf16, 16, 68], f"l{i}.rel"),
-      attn_conv=_desc(Row[f32, 16, 4, 3, 3], f"l{i}.attn_conv"),
+      bias=_l1(Buffer((8, 1, 16), f32), CORES, f"l{i}.bias"),
+      router=_l1(Buffer((9, 1, 16, 16), bf16), CORES, f"l{i}.router_l1") if r_in_l1 else _desc(Buffer((8, 16, 9, 1, 16, 16), bf16), f"l{i}.router"),
+      o=_l1(Buffer((3, k_per, 3, 16, 16), bf16), 128, f"l{i}.o_l1") if o_in_l1 else _desc(Buffer((16, 8, 3, k_per, 3, 16, 16), bf16), f"l{i}.o"),
+      qkv=_desc(Buffer((self.ql.blocks[full], N_CHUNKS, 4, 2, 16, 16), dense_dt), f"l{i}.qkv"),
+      q_scale=_desc(Buffer((self.hq, 2, 4, 1, 16), f32), f"l{i}.q_scale"),
+      r_scale=_desc(Buffer((self.hq, 1, 16), f32), f"l{i}.r_scale"),
+      rel=_desc(Buffer((16, 68, 16, 16), bf16), f"l{i}.rel"),
+      attn_conv=_desc(Buffer((16, 4, 3, 3, 1, 16), f32), f"l{i}.attn_conv"),
       mlp_conv=_desc(mlp_conv_spec, f"l{i}.mlp_conv"),
-      kv_conv=_desc(Row[f32, 2, self.hkv, 4, 2, 4], f"l{i}.kv_conv"),
-      qkv_norms=_desc(Row[f32, 3, N_CHUNKS, 4], f"l{i}.qkv_norms"),
-      mlp_norm=_desc(Row[f32, 1, N_CHUNKS, 4], f"l{i}.mlp_norm"),
-      w13=_desc(Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4], f"l{i}.w13"),
-      w2=_desc(Tile[wdt, 128, 36, self.inter_slabs, 12, 4], f"l{i}.w2"),
-      mlp_query=_desc(Row[f32, 1, N_CHUNKS, 4], f"l{i}.mlp_query"),
+      kv_conv=_desc(Buffer((2, self.hkv, 4, 2, 4, 1, 16), f32), f"l{i}.kv_conv"),
+      qkv_norms=_desc(Buffer((3, N_CHUNKS, 4, 1, 16), f32), f"l{i}.qkv_norms"),
+      mlp_norm=_desc(Buffer((1, N_CHUNKS, 4, 1, 16), f32), f"l{i}.mlp_norm"),
+      w13=_desc(Buffer((128, 2, self.inter_blk, 12, 12, 4, 16, 16), wdt), f"l{i}.w13"),
+      w2=_desc(Buffer((128, 36, self.inter_slabs, 12, 4, 16, 16), wdt), f"l{i}.w2"),
+      mlp_query=_desc(Buffer((1, N_CHUNKS, 4, 1, 16), f32), f"l{i}.mlp_query"),
     )
     if i:
-      l["attn_query"] = _desc(Row[f32, 3 if full else 1, N_CHUNKS, 4], f"l{i}.attn_query")
+      l["attn_query"] = _desc(Buffer((3 if full else 1, N_CHUNKS, 4, 1, 16), f32), f"l{i}.attn_query")
     if i in self.loop:
       for who, n in (("akv", 3), ("mlp", 1)):
-        l[who + "_down"] = _desc(Tile[bf16, n * 36, 8, 4], f"l{i}.{who}_down")
-        l[who + "_fg"] = _desc(Tile[bf16, n * 36, 2, 4, 4], f"l{i}.{who}_fg")
+        l[who + "_down"] = _desc(Buffer((n * 36, 8, 4, 16, 16), bf16), f"l{i}.{who}_down")
+        l[who + "_fg"] = _desc(Buffer((n * 36, 2, 4, 4, 16, 16), bf16), f"l{i}.{who}_fg")
     return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l)
 
   def load_layer(self, i: int, rank: int, dev, cl) -> SimpleNamespace:
@@ -276,12 +264,12 @@ class Inkling2Mini:
     o_in_l1, r_in_l1 = self._l1_policy(i)
     k_per = 24 // self.tp
 
-    bias_src = _up(f.get_tensor(pre + "bias"), Row[f32, 1, 8])
+    bias_src = _up(f.get_tensor(pre + "bias"), Buffer((1, 8, 1, 16), f32))
     (bias,) = Buffer.shard_l1(bias_src, (dev,), lambda _r, _x, _y: 0)
     bias_src.free()
 
     l1_weights: dict[str, Buffer] = dict(bias=bias)
-    router_src = _up(f.get_tensor(pre + "router"), Tile[bf16, 8, 16, 9, 1])
+    router_src = _up(f.get_tensor(pre + "router"), Buffer((8, 16, 9, 1, 16, 16), bf16))
     if r_in_l1:
       (router_l1,) = Buffer.shard_l1(router_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 8, ((x * 10 + y) // 8) % 16))
       router_src.free()
@@ -290,7 +278,7 @@ class Inkling2Mini:
       l1_weights["router"] = router_src
 
     o_arr = f.get_tensor(pre + "o") if self.tp == 1 else f.get_slice(pre + "o_tp2")[rank]
-    o_src = _up(o_arr, Tile[bf16, 16, 8, 3, k_per, 3])
+    o_src = _up(o_arr, Buffer((16, 8, 3, k_per, 3, 16, 16), bf16))
     if o_in_l1:
       (o_l1,) = Buffer.shard_l1(
         o_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 16, (x * 10 + y) // 16) if x * 10 + y < 128 else None
@@ -304,7 +292,7 @@ class Inkling2Mini:
       qkv_arr = f_dense.get_tensor(pre + "qkv")
       q_scale_arr = f.get_tensor(pre + "q_scale")
       r_scale_arr = f.get_tensor(pre + "r_scale")
-      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv"), Row[f32, 72, 4, 2]
+      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv"), Buffer((72, 4, 2, 1, 16), f32)
       kv_conv_arr = f.get_tensor(pre + "kv_conv")
       w13_arr = f.get_tensor(pre + "w13")
       w2_arr = f.get_tensor(pre + "w2")
@@ -323,35 +311,35 @@ class Inkling2Mini:
       )
       q_scale_arr = f.get_slice(pre + "q_scale")[rank * self.hq : (rank + 1) * self.hq]
       r_scale_arr = f.get_slice(pre + "r_scale")[rank * self.hq : (rank + 1) * self.hq]
-      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv_tp2"), Row[f32, 16, 4, 3, 3]
+      mc_arr, mc_spec = f.get_tensor(pre + "mlp_conv_tp2"), Buffer((16, 4, 3, 3, 1, 16), f32)
       kv_conv_arr = f.get_slice(pre + "kv_conv")[:, rank * self.hkv : (rank + 1) * self.hkv]
       w13_arr = f.get_slice(pre + "w13")[:, :, rank * self.inter_blk : (rank + 1) * self.inter_blk]
       w2_arr = f.get_slice(pre + "w2")[:, :, rank * self.inter_slabs : (rank + 1) * self.inter_slabs]
 
     l: dict[str, Buffer] = dict(
-      qkv=_up(qkv_arr, Tile[dense_dt, self.ql.blocks[full], N_CHUNKS, 4, 2]),
-      q_scale=_up(q_scale_arr, Row[f32, self.hq, 2, 4]),
-      r_scale=_up(r_scale_arr, Row[f32, self.hq]),
-      rel=_up(f.get_tensor(pre + "rel"), Tile[bf16, 16, 68]),
-      attn_conv=_up(f.get_tensor(pre + "attn_conv"), Row[f32, 16, 4, 3, 3]),
+      qkv=_up(qkv_arr, Buffer((self.ql.blocks[full], N_CHUNKS, 4, 2, 16, 16), dense_dt)),
+      q_scale=_up(q_scale_arr, Buffer((self.hq, 2, 4, 1, 16), f32)),
+      r_scale=_up(r_scale_arr, Buffer((self.hq, 1, 16), f32)),
+      rel=_up(f.get_tensor(pre + "rel"), Buffer((16, 68, 16, 16), bf16)),
+      attn_conv=_up(f.get_tensor(pre + "attn_conv"), Buffer((16, 4, 3, 3, 1, 16), f32)),
       mlp_conv=_up(mc_arr, mc_spec),
-      kv_conv=_up(kv_conv_arr, Row[f32, 2, self.hkv, 4, 2, 4]),
-      qkv_norms=_up(f.get_tensor(pre + "qkv_norms"), Row[f32, 3, N_CHUNKS, 4]),
-      mlp_norm=_up(f.get_tensor(pre + "mlp_norm"), Row[f32, 1, N_CHUNKS, 4]),
-      w13=_up(w13_arr, Tile[wdt, 128, 2, self.inter_blk, 12, 12, 4]),
-      w2=_up(w2_arr, Tile[wdt, 128, 36, self.inter_slabs, 12, 4]),
-      mlp_query=_up(f.get_tensor(pre + "mlp_query"), Row[f32, 1, N_CHUNKS, 4]),
+      kv_conv=_up(kv_conv_arr, Buffer((2, self.hkv, 4, 2, 4, 1, 16), f32)),
+      qkv_norms=_up(f.get_tensor(pre + "qkv_norms"), Buffer((3, N_CHUNKS, 4, 1, 16), f32)),
+      mlp_norm=_up(f.get_tensor(pre + "mlp_norm"), Buffer((1, N_CHUNKS, 4, 1, 16), f32)),
+      w13=_up(w13_arr, Buffer((128, 2, self.inter_blk, 12, 12, 4, 16, 16), wdt)),
+      w2=_up(w2_arr, Buffer((128, 36, self.inter_slabs, 12, 4, 16, 16), wdt)),
+      mlp_query=_up(f.get_tensor(pre + "mlp_query"), Buffer((1, N_CHUNKS, 4, 1, 16), f32)),
     )
     if i:
-      l["attn_query"] = _up(f.get_tensor(pre + "attn_query"), Row[f32, 3 if full else 1, N_CHUNKS, 4])
+      l["attn_query"] = _up(f.get_tensor(pre + "attn_query"), Buffer((3 if full else 1, N_CHUNKS, 4, 1, 16), f32))
     if i in self.loop:
       for who, n in (("akv", 3), ("mlp", 1)):
-        l[who + "_down"] = _up(f.get_tensor(pre + who + "_down"), Tile[bf16, n * 36, 8, 4])
-        l[who + "_fg"] = _up(f.get_tensor(pre + who + "_fg"), Tile[bf16, n * 36, 2, 4, 4])
+        l[who + "_down"] = _up(f.get_tensor(pre + who + "_down"), Buffer((n * 36, 8, 4, 16, 16), bf16))
+        l[who + "_fg"] = _up(f.get_tensor(pre + who + "_fg"), Buffer((n * 36, 2, 4, 4, 16, 16), bf16))
     return SimpleNamespace(full=full, bits=bits, o_l1=o_in_l1, r_l1=r_in_l1, **l1_weights, **l)
 
   def reset(self, prompt: list[int]):
-    t_spec = Row[i32, self.max_ctx + 1]
+    t_spec = Buffer((self.max_ctx + 1, 1, 16), i32)
     arr = None if self.offline else np.array([[t] * 16 for t in prompt + [0] * (self.max_ctx + 1 - len(prompt))], np.int32)
     for r in self.ranks:
       r.caches = {}
@@ -371,12 +359,12 @@ class Inkling2Mini:
     if (i, p) not in r.caches:
       ctx = self.max_ctx if r.layers[i].full else min(self.max_ctx, self.cfg["sliding_window_size"] + 512)
       mk = (lambda spec, nm: spec.replace(name=f"r{r.rank}.l{i}_p{p}.{nm}")) if self.offline else (lambda spec, nm: Buffer.zeros(spec, device=r.dev))
-      mr_spec = Row[f32, 4, 16, 3, 3] if self.tp == 2 else Row[f32, 4, 72, 2]
+      mr_spec = Buffer((4, 16, 3, 3, 1, 16), f32) if self.tp == 2 else Buffer((4, 72, 2, 1, 16), f32)
       r.caches[i, p] = SimpleNamespace(
         ctx=ctx,
-        kv=mk(Tile[bf16, self.hkv, -(-ctx // 16), 2, 8], "kv"),
-        kv_ring=mk(Row[f32, 4, 2, self.hkv, 2, 4], "kv_ring"),
-        attn_ring=mk(Row[f32, 4, 16, 3, 3], "attn_ring"),
+        kv=mk(Buffer((self.hkv, -(-ctx // 16), 2, 8, 16, 16), bf16), "kv"),
+        kv_ring=mk(Buffer((4, 2, self.hkv, 2, 4, 1, 16), f32), "kv_ring"),
+        attn_ring=mk(Buffer((4, 16, 3, 3, 1, 16), f32), "attn_ring"),
         mlp_ring=mk(mr_spec, "mlp_ring"),
       )
     return r.caches[i, p]
@@ -387,10 +375,10 @@ class Inkling2Mini:
       for p, i in self.stages():
         if (i, p) not in r.caches: continue
         c = r.caches[i, p]
-        enqueue_op(g, zero_tiles, c.kv.view(-1))
-        enqueue_op(g, zero_tiles, c.kv_ring.view(-1, face=16))
-        enqueue_op(g, zero_tiles, c.attn_ring.view(-1, face=16))
-        enqueue_op(g, zero_tiles, c.mlp_ring.view(-1, face=16))
+        enqueue_op(g, zero_tiles, c.kv.view(-1, 16, 16))
+        enqueue_op(g, zero_tiles, c.kv_ring.view(-1, 16, 16))
+        enqueue_op(g, zero_tiles, c.attn_ring.view(-1, 16, 16))
+        enqueue_op(g, zero_tiles, c.mlp_ring.view(-1, 16, 16))
 
   def control(self, graph, r: SimpleNamespace, l: SimpleNamespace, who: str, query: Buffer, n: int, first: int, n_s: int):
     s = r.s
@@ -417,10 +405,10 @@ class Inkling2Mini:
           graph, qkv_project, s.streams, l.qkv_norms, l.qkv, s.qkv, *([l.attn_query] if i else []),
           n_s=row + 1, x_map=ql.inputs if l.full else ql.inputs[:1],
         )
-      qkv_t8 = s.qkv.view(-1, 2, 4, face=1)
+      qkv_t8 = s.qkv.view(-1, 2, 4, 1, 16)
       enqueue_op(
         graph, kv_append_kernel(self.hkv),
-        qkv_t8, c.kv_ring, l.kv_conv, c.kv.view(self.hkv, -1, 2, 8, 16, face=1), pos,
+        qkv_t8, c.kv_ring, l.kv_conv, c.kv.view(self.hkv, -1, 2, 8, 16, 1, 16), pos,
         full=l.full, k_t8=ql.k_t8, dyn_row=ql.dyn_row,
       )
       enqueue_op(
@@ -428,8 +416,8 @@ class Inkling2Mini:
         qkv_t8, l.q_scale, l.r_scale, l.rel, r.tau, c.kv, s.attn, pos,
         global_attn=l.full, r_row=ql.r_row, sink_row=ql.sink_row,
       )
-      attn_k = s.attn.view(8, 24 // self.tp, face=1)
-      streams_16 = s.streams.view(9, 16, 3, 3, face=1)
+      attn_k = s.attn.view(8, 24 // self.tp, 1, 16)
+      streams_16 = s.streams.view(9, 16, 3, 3, 1, 16)
       if self.tp == 1:
         enqueue_op(
           graph, attn_out_kernel(l.o_l1, 1),
@@ -461,18 +449,18 @@ class Inkling2Mini:
           s.streams, l.mlp_norm, l.router, l.bias, s.hn, s.router, s.ids, s.wts, l.mlp_query,
           n_s=row + 1, scale=self.cfg["route_scale"],
         )
-      enqueue_op(graph, moe_up, s.hn.view(12, 12, face=1), l.w13, ids_l1, wts_l1, s.act.view(8 * self.inter_blk, 4, face=1))
-      enqueue_op(graph, moe_down, s.act.view(8, self.inter_slabs, 12, face=1), l.w2, ids_l1, s.parts.view(288, 4, face=1))
+      enqueue_op(graph, moe_up, s.hn.view(12, 12, 1, 16), l.w13, ids_l1, wts_l1, s.act.view(8 * self.inter_blk, 4, 1, 16))
+      enqueue_op(graph, moe_down, s.act.view(8, self.inter_slabs, 12, 1, 16), l.w2, ids_l1, s.parts.view(288, 4, 1, 16))
       if self.tp == 2:
         enqueue_op(
           graph, moe_add_tp2,
-          s.parts.view(8, 16, 3, 3, face=1), c.mlp_ring, l.mlp_conv, s.streams.view(9, 16, 3, 3, face=1), pos,
+          s.parts.view(8, 16, 3, 3, 1, 16), c.mlp_ring, l.mlp_conv, s.streams.view(9, 16, 3, 3, 1, 16), pos,
           row=row,
         )
       else:
         enqueue_op(
           graph, moe_add,
-          s.parts.view(8, 72, 2, face=1), c.mlp_ring, l.mlp_conv, s.streams.view(9, 72, 2, face=1), pos,
+          s.parts.view(8, 72, 2, 1, 16), c.mlp_ring, l.mlp_conv, s.streams.view(9, 72, 2, 1, 16), pos,
           row=row,
         )
 
@@ -488,7 +476,7 @@ class Inkling2Mini:
     for p, i in self.stages():
       if i == self.loop.start:
         for r in self.ranks:
-          enqueue_op(graph, copy_rows, r.s.streams.view(9, NT, face=16), moves=((2, 5), (3, 6), (7, 0), (8, 1)) if p else ((0, 7), (1, 8)))
+          enqueue_op(graph, copy_rows, r.s.streams.view(9, NT, 16, 16), moves=((2, 5), (3, 6), (7, 0), (8, 1)) if p else ((0, 7), (1, 8)))
           if p:
             enqueue_op(graph, mix_messages, r.s.streams, r.message_queries, r.s.messages, row=5)
         row = 1
@@ -500,7 +488,7 @@ class Inkling2Mini:
       s = r.s
       enqueue_op(
         graph, unembed,
-        s.streams, r.norm.view(1, N_CHUNKS, 4, face=1), r.output_query.view(1, N_CHUNKS, 4, face=1),
+        s.streams, r.norm.view(1, N_CHUNKS, 4, 1, 16), r.output_query.view(1, N_CHUNKS, 4, 1, 16),
         r.unembed, s.logits, s.best_v, s.best_i,
         n_s=5, cap=self.cfg["final_logit_softcapping"],
       )
@@ -589,9 +577,9 @@ def check_golden(model: Inkling2Mini, layer: int, p: int, n_tokens: int):
     pos, was = i, np.pad(streams[:, i], ((0, 9 - len(streams)), (0, 0)))
     msg_arr = np.pad(g["messages"][:, i], ((first := 4 * (layer - model.loop.start), 44 - first), (0, 0))) if p else None
     for r in model.ranks:
-      r.s.streams = upload_buffer(was, shape=Row[f32, 9, N_CHUNKS, 4], device=r.dev)
+      r.s.streams = upload_buffer(was, shape=Buffer((9, N_CHUNKS, 4, 1, 16), f32), device=r.dev)
       if p:
-        r.s.messages = upload_buffer(msg_arr, shape=Row[f32, 48, N_CHUNKS, 4], device=r.dev)
+        r.s.messages = upload_buffer(msg_arr, shape=Buffer((48, N_CHUNKS, 4, 1, 16), f32), device=r.dev)
     graph = CommandGraph(model.cluster)
     row = model.attention(graph, layer, len(streams) - 1, pos, p)
     graph.compile().run(wait=True)

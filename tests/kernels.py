@@ -2,35 +2,39 @@ import tinybh as bh
 
 
 @bh.kernel(cores=4)
-def activate(x: bh.Tile[bh.bf16, "n"], bias: bh.Tile[bh.f32]):  # noqa: F821
-  out = bh.dram.alloc(x)
-  b = bh.load(bias)
-  for i in bh.shard(x.tiles[0]):
-    out[i] = bh.silu(bh.load(x[i]) + b)
+def activate(x: bh.dram(("n", 16, 16), bh.bf16), bias: bh.dram((1, 16, 16), bh.f32)):
+  out = bh.dram.empty(x)
+  b = bias.read().unpack_dst()
+  for i in bh.shard(x.shape[0]):
+    out[i] = (x[i].read(depth=2).unpack_dst() + b).silu().pack(bh.bf16)
   return out
 
 
 @bh.kernel(cores=1)
-def two_products(x: bh.L1[bh.Row[bh.bf16, 8]], w: bh.Tile[bh.bf16, 2, 8, 4]):
-  def step(k, a, b):
-    left = bh.unpack.b(x[k])
-    return (bh.fpu.mvmul(a, left, bh.unpack.a(bh.noc.read(w[0, k]))),
-            bh.fpu.mvmul(b, left, bh.unpack.a(bh.noc.read(w[1, k]))))
-
-  out = bh.dram.alloc(bh.Row[bh.f32, 2, 4])
-  out[...] = bh.dst.stack(bh.fold(8, (bh.dst.zeros(bh.Row[bh.f32, 4]), bh.dst.zeros(bh.Row[bh.f32, 4])), step))
+def two_products(x: bh.l1((8, 1, 16), bh.bf16), w: bh.dram((2, 8, 4, 16, 16), bh.bf16)):
+  a, b = bh.zeros((1, 64)), bh.zeros((1, 64))
+  for k in bh.loop(8):
+    left = x[k].unpack_b()
+    a.mvmul(left, w[0, k].read().unpack_a())
+    b.mvmul(left, w[1, k].read().unpack_a())
+  out = bh.dram.empty((2, 1, 64))
+  out[...] = bh.stack(a, b).pack()
   return out
 
 
 @bh.kernel(cores=1)
-def attention(query: bh.Tile[bh.bf16], keys_t: bh.Tile[bh.bf16, "n"], values: bh.Tile[bh.bf16, "n"], initial_max: bh.Tile[bh.f32]):  # noqa: F821
-  q = bh.noc.read(query[0])
-
-  def step(k, m, l, o):
-    s = bh.fpu.mvmul(bh.dst.zeros(()), bh.unpack.b(q), bh.unpack.a(bh.noc.read(keys_t[k])))
-    peak = bh.sfpu.maximum(m, bh.sfpu.row_max(s))
-    scale, p = bh.exp2(m - peak), bh.exp2(s - peak)
-    return peak, l * scale + bh.sfpu.row_sum(p), bh.fpu.mvmul(o * scale, bh.unpack.b(bh.pack(p)), bh.unpack.a(bh.noc.read(values[k])))
-
-  _, l, o = bh.fold(keys_t.tiles[0], (bh.load(initial_max[0]), bh.dst.zeros(()), bh.dst.zeros(())), step)
-  return bh.noc.write(o / l)
+def attention(query: bh.dram((1, 16, 16), bh.bf16), keys_t: bh.dram(("n", 16, 16), bh.bf16),
+              values: bh.dram(("n", 16, 16), bh.bf16), initial_max: bh.dram((1, 16, 16), bh.f32)):
+  q = query[0].read()
+  m, l, o = bh.var(initial_max[0].read().unpack_dst()), bh.zeros((16, 16)), bh.zeros((16, 16))
+  for k in bh.loop(keys_t.shape[0]):
+    s = bh.zeros((16, 16)).mvmul(q.unpack_b(), keys_t[k].read().unpack_a())
+    peak = bh.maximum(m, s.max(over=bh.cols))
+    scale, p = (m - peak).exp2(), (s - peak).exp2()
+    m.set(peak)
+    l.set(l * scale + p.sum(over=bh.cols))
+    o *= scale
+    o.mvmul(p.pack().unpack_b(), values[k].read().unpack_a())
+  result = bh.dram.empty((16, 16))
+  result[...] = (o / l).pack()
+  return result

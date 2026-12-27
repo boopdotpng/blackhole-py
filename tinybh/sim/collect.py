@@ -17,28 +17,33 @@ def pipeline(cores):
     _, trips, faces = x.tiles
 
     def read(i):
-      return b.unpack.dst(b.noc.read(x[b.core.id, i], stages=depth))
+      return x[b.core.id, i].read(depth=depth).unpack_dst()
 
     if op == "sum":
-      acc = b.fold(trips, b.dst.zeros((faces,)), lambda i, acc: acc + read(i))
-      return b.noc.write(b.pack(acc)) if cores == 1 else store(acc, cores, faces)
+      acc = b.zeros((faces, 16, 16))
+      for i in b.loop(trips): acc += read(i)
+      if cores != 1: return store(acc, cores, faces)
+      value = acc.pack()
+      result = b.dram.empty(value)
+      result[...] = value
+      return result
     if op in ("serial", "prefetch", "live"):
-      y, z = b.dram.alloc(x), b.dram.alloc(x)
+      y, z = b.dram.empty(x), b.dram.empty(x)
       for i in b.loop(trips):
-        a = b.noc.read(x[b.core.id, i], stages=depth)
+        a = x[b.core.id, i].read(depth=depth)
         if op != "serial":
-          w = b.noc.read(x[b.core.id, trips - 1 - i], stages=depth)
-        first = -b.unpack.dst(a)
+          w = x[b.core.id, trips - 1 - i].read(depth=depth)
+        first = -a.unpack_dst()
         if op == "live":
-          second = -b.unpack.dst(w)
-        y[b.core.id, i] = b.pack(first)
+          second = -w.unpack_dst()
+        y[b.core.id, i] = first.pack()
         if op == "serial":
-          w = b.noc.read(x[b.core.id, trips - 1 - i], stages=depth)
+          w = x[b.core.id, trips - 1 - i].read(depth=depth)
         if op != "live":
-          second = -b.unpack.dst(w)
-        z[b.core.id, i] = b.pack(second)
+          second = -w.unpack_dst()
+        z[b.core.id, i] = second.pack()
       return y, z
-    y = b.dram.alloc(x)
+    y = b.dram.empty(x)
     for i in b.loop(trips):
       v = read(i)
       if op == "neg":
@@ -47,15 +52,15 @@ def pipeline(cores):
         v = b.silu(v)
       if op == "square":
         v = v * v
-      y[b.core.id, i] = b.pack(v)
+      y[b.core.id, i] = v.pack()
     return y
 
   return stream
 
 
 def store(acc, cores, faces):
-  y = b.dram.alloc((cores, faces), b.f32)
-  y[b.core.id] = b.pack(acc)
+  y = b.dram.empty((cores, faces, 16, 16), b.f32)
+  y[b.core.id] = acc.pack()
   return y
 
 
@@ -76,7 +81,7 @@ def cases(dual=False, validation=False):
 
 def lower(case):
   c, n, f = (case[k] for k in ("cores", "trips", "faces"))
-  return pipeline(c).lower(b.Buffer((c, n, f), b.f32), depth=case["depth"], op=case["op"], to="place")
+  return pipeline(c).lower(b.Buffer((c, n, f, 16, 16), b.f32), depth=case["depth"], op=case["op"], to="place")
 
 
 def collect(card, out, smoke, dual, validation):

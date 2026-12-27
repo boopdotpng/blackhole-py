@@ -135,7 +135,7 @@ def _fmt_ref(x) -> dict[str, Any]:
     shape=tuple(x.shape),
     rows=x.rows,
     nbytes=x.nbytes,
-    stages=x.stages,
+    depth=x.depth,
   )
 
 

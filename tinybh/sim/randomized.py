@@ -21,7 +21,7 @@ def make(cores):
     if route == "replica":
       source = b.core.id
     elif route.startswith("all"):
-      g = b.all_cores(noc=int(route[-1]), root=divmod(root, 10))
+      g = b.core.all.with_root(divmod(root, 10), noc=int(route[-1]))
     elif route.startswith("row"):
       source = b.core.y
       w = b.where(b.core.y < 8, 14, 13)
@@ -35,7 +35,7 @@ def make(cores):
       )
 
     def step(i):
-      v = b.unpack.dst(b.noc.read(x[source, i], stages=depth, multicast=g))
+      v = (x[source, i].multicast(depth=depth, to=g) if g else x[source, i].read(depth=depth)).unpack_dst()
       for fn in chain:
         if fn == "silu":
           v = b.silu(v)
@@ -50,12 +50,14 @@ def make(cores):
       return v
 
     if fold:
-      y = b.dram.alloc((cores, f), b.f32)
-      y[b.core.id] = b.pack(b.fold(n, b.dst.zeros((f,)), lambda i, s: s + step(i)))
+      y = b.dram.empty((cores, f, 16, 16), b.f32)
+      acc = b.zeros((f, 16, 16))
+      for i in b.loop(n): acc += step(i)
+      y[b.core.id] = acc.pack()
     else:
-      y = b.dram.alloc((cores, n, f), b.f32)
+      y = b.dram.empty((cores, n, f, 16, 16), b.f32)
       for i in b.loop(n):
-        y[b.core.id, i] = b.pack(step(i))
+        y[b.core.id, i] = step(i).pack()
     return y
 
   return pipeline
@@ -72,7 +74,7 @@ def params(r):
 
 
 def lower(r):
-  return make(r["cores"]).lower(b.Buffer((r["cores"], r["trips"], r["faces"]), b.f32), to="place", **params(r))
+  return make(r["cores"]).lower(b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), b.f32), to="place", **params(r))
 
 
 def groups(seed, count):

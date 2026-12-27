@@ -72,7 +72,7 @@ def repack_kn32_to_n64_k16(arr: np.ndarray) -> np.ndarray:
 
 
 def bf16_faces_to_bfp8_t(u16: np.ndarray) -> np.ndarray:
-  """Bit-exact CPU equivalent of Blackhole `pack(unpack.dst(src, T=True), dtype=bfp8)`.
+  """Bit-exact CPU equivalent of Blackhole `pack(unpack_dst(src, T=True), dtype=bfp8)`.
 
   Input:  uint16 BF16 faces of shape (..., W, 16, 16) where W is faces-per-tile (e.g. 2 or 4).
   Output: uint8 Blackhole BFP8 tiles of shape (..., W, 17, 16) with all W*16 shared exponents first,

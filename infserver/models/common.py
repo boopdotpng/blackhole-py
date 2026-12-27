@@ -4,21 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import (
-  AddrSpace,
-  Buffer,
-  P150,
-  Param,
-  TILED,
-  Tile,
-  bf16,
-  dram,
-  dst,
-  f32,
-  kernel,
-  pack,
-  shard,
-)
+from tinybh import Buffer, P150, Param, bf16, dram, f32, kernel, shard, zeros
 from tinybh.helpers import round_up
 
 CORES = 138
@@ -30,31 +16,23 @@ def upload_buffer(
   a,
   *,
   dtype=None,
-  shape: Buffer | tuple[int, ...] | None = None,
-  face: int | None = None,
+  shape: Buffer | tuple[int, ...],
   device=0,
   cluster=None,
 ) -> Buffer:
   """Upload a pre-packed NumPy array into a tiled device Buffer (Ethernet-aware on TP=2)."""
   arr = np.ascontiguousarray(a, np.float32 if (a.dtype.kind == "f" and dtype in (None, f32)) else a.dtype)
-  spec = (
-    shape if isinstance(shape, Buffer)
-    else Buffer(shape, dtype or f32, face=face or 16) if shape is not None
-    else None
-  )
   if (
     cluster is not None
     and device is not cluster.cards[0]
     and arr.nbytes >= (4 << 20)
     and cluster.links.get((cluster.cards[0], device))
   ):
-    tmp = Buffer.from_numpy(arr, dtype=dtype, shape=spec, device=cluster.cards[0], layout=TILED if spec is None else None)
+    tmp = Buffer.from_numpy(arr, dtype=dtype, shape=shape, device=cluster.cards[0])
     out = tmp.to(device, via="eth")
     tmp.free()
     return out
-  if spec is not None:
-    return Buffer.from_numpy(arr, dtype=dtype, shape=spec, device=device)
-  return Buffer.from_numpy(arr, dtype=dtype, device=device, layout=TILED, face=face or 16)
+  return Buffer.from_numpy(arr, dtype=dtype, shape=shape, device=device)
 
 
 def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np.ndarray | None = None) -> np.ndarray:
@@ -67,13 +45,12 @@ def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np
 
 
 @kernel(cores=CORES)
-def zero_tiles(buf: Tile[f32 | bf16, "N"]):
+def zero_tiles(buf: dram(("N", 16, 16), f32 | bf16)):
   """Zero any dense 16x16 tiled f32/bf16 DRAM buffer in place on-device at full DRAM bandwidth."""
-  out = dram.update(buf)
-  z = pack(dst.zeros(()), dtype=buf.dtype)
-  for i in shard(buf.tiles[0]):
-    out[i] = z
-  return out
+  z = zeros((16, 16)).pack(dtype=buf.dtype)
+  for i in shard(buf.shape[0]):
+    buf[i] = z
+  return buf
 
 
 def safe_argmax(logits: np.ndarray) -> int:
@@ -123,12 +100,12 @@ class OfflineGraph:
       if i in upd:
         out.append(ins[upd[i]])
       elif x.space == "L1":
-        b = Buffer(x.shape or (1,), x.dtype, AddrSpace.LOCAL, face=x.rows, cores=(1 << p.cores) - 1)
+        b = x.buffer().replace(cores=(1 << p.cores) - 1)
         self.l1_floor -= round_up(max(64, b.nbytes), 64)
         out.append(b)
       else:
-        out.append(Buffer(x.shape or (1,), x.dtype, AddrSpace.GLOBAL, face=x.rows))
-    return out[0] if len(out) == 1 else tuple(out)
+        out.append(x.buffer())
+    return p.result(out)
 
 
 def enqueue_op(graph, k, *args, **kw):

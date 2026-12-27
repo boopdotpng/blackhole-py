@@ -3,8 +3,8 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from math import ceil, fsum
 
-from ..compiler.select import InstPlan
-from ..compiler.uop import MATH, PACK, UNPACK, KernelProgram, Multicast, load_refs
+from ..compiler.lower import InstPlan, SfpuPlan
+from ..compiler.ir import MATH, PACK, UNPACK, KernelProgram, Multicast, load_refs
 from ..runtime.abi import DATA_BASE
 
 
@@ -203,7 +203,7 @@ def _peer(o, regions, envs):
 def _issue(o):
   # MVMUL bodies already include all fidelity phases. SFPU bodies describe one lane group.
   plan = o.arg
-  if plan.repeat is None:
+  if not isinstance(plan, SfpuPlan) or plan.repeat is None:
     return len(plan.body)
   stride, drain, lane = plan.repeat
   x = o.dst[0]

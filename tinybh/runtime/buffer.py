@@ -31,6 +31,31 @@ def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType | D
     raise ValueError("BFP requires 16x16 faces")
   return f
 
+def split_shape(shape):
+  """Translate (..., matrix_height, matrix_width) into a grid of native faces."""
+  dims = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+  if len(dims) < 2: raise ValueError(f"expected (..., height, width) in elements, got {dims}")
+  *prefix, h, w = dims
+  if type(h) is not int or h <= 0 or (h not in FACE_ROWS and h % 16):
+    raise ValueError(f"unsupported matrix height {h}: expected 1, 2, 4, 8 or a multiple of 16")
+  if type(w) is not int or w <= 0 or w % FACE_COLS:
+    raise ValueError(f"matrix width {w} must be a positive multiple of {FACE_COLS}")
+  rows = min(h, 16)
+  grid = (h // rows, w // FACE_COLS)
+  match grid:
+    case (1, 1): tail = ()
+    case (1, n): tail = (n,)
+    case _: tail = grid
+  return (*prefix, *tail), rows, (h, w)
+
+def element_shape(tiles, face, block):
+  if block is None:
+    if len(tiles) < 2: return (*tiles, *face)
+    return (*tiles[:-2], tiles[-2] * face[0], tiles[-1] * face[1])
+  h, w = block
+  prefix = tiles[:-2] if h > face[0] else tiles[:-1] if w > FACE_COLS else tiles
+  return (*prefix, h, w)
+
 def storage_shape(shape:tuple[int, ...], dtype:DType, face:tuple[int, int] | None=None) -> tuple[int, ...]:
   if face is None:
     if dtype in dtypes.bfps: raise ValueError("BFP requires TILED 16x16 faces")
@@ -108,17 +133,20 @@ def _resolve_spec(shape:Shape, dtype=None, layout=None, face=None, space=None) -
     if space is AddrSpace.GLOBAL and shape.space is AddrSpace.LOCAL: raise ValueError("expected a DRAM buffer")
     return shape.replace(space=space or shape.space, mem=None).concrete({})
   dims = (shape,) if isinstance(shape, int) else tuple(shape)
-  return Buffer(dims, dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED, face=face).concrete({})
+  return Buffer(dims, dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED, _face=face).concrete({})
 
 class Buffer:
-  __slots__ = ("shape", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
+  __slots__ = ("tiles", "block", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
 
   def __init__(self, shape:tuple[int | str, ...] | int, dtype:DType | DTypeUnion=dtypes.float32,
                space:AddrSpace=AddrSpace.GLOBAL, name:str="", *, layout:Layout=TILED,
-               face:int | tuple[int, int] | None=None,
-               cores:int | None=None, valid:tuple[int, int] | None=None, mem:Mem | None=None):
+               _face:int | tuple[int, int] | None=None,
+               cores:int | None=None, valid:tuple[int, int] | None=None, mem:Mem | None=None, _block=None):
     shp = (shape,) if isinstance(shape, int) else tuple(shape)
-    if not shp or any(type(n) not in (int, str) or (type(n) is int and n <= 0) for n in shp):
+    face, self.block = _face, _block
+    if layout is TILED and face is None:
+      shp, face, self.block = split_shape(shp)
+    if any(type(n) not in (int, str) or (type(n) is int and n <= 0) for n in shp):
       raise ValueError(f"invalid buffer shape {shp}")
     if not isinstance(layout, Layout): raise TypeError("expected TILED or ROW_MAJOR")
     f = _norm_face(face, layout, dtype)
@@ -127,7 +155,7 @@ class Buffer:
         raise ValueError(f"invalid valid bounds {valid!r} for {layout.name} shape {shp}")
       if type(shp[-2]) is int and valid[0] > shp[-2] * f[0] or type(shp[-1]) is int and valid[1] > shp[-1] * f[1]:  # type: ignore[index]
         raise ValueError(f"valid {valid} exceeds tiled extent {(shp[-2], shp[-1])} x {f}")
-    self.shape, self.dtype, self.space, self.name = shp, dtype, space, name
+    self.tiles, self.dtype, self.space, self.name = shp, dtype, space, name
     self.layout, self.face, self.core_mask, self.valid, self.mem = layout, f, cores, valid, mem
     if mem is not None:
       if any(type(n) is not int for n in shp) or isinstance(dtype, DTypeUnion):
@@ -139,76 +167,82 @@ class Buffer:
         if mask & ~region[2]: raise ValueError("buffer exceeds its backing worker mask")
 
   @property
-  def key(self) -> tuple: return (self.shape, self.dtype, self.space, self.layout, self.face, self.core_mask, self.valid)
+  def key(self) -> tuple: return (self.tiles, self.block, self.dtype, self.space, self.layout, self.face, self.core_mask, self.valid)
   @property
   def card(self) -> Card:
-    if self.mem is None: raise RuntimeError(f"Buffer {self.name or self.shape} has no physical Card")
+    if self.mem is None: raise RuntimeError(f"Buffer {self.name or self.tiles} has no physical Card")
     return self.mem.card
   @property
-  def tiles(self) -> tuple[int | str, ...]: return self.shape
+  def shape(self) -> tuple[int | str, ...]:
+    if self.face is None: return self.tiles
+    if self.valid: return (*self.tiles[:-2], *self.valid)
+    return element_shape(self.tiles, self.face, self.block)
   @property
-  def storage_shape(self) -> tuple[int, ...]: return storage_shape(self.shape, self.dtype, self.face)  # type: ignore[arg-type]
+  def storage_shape(self) -> tuple[int, ...]: return storage_shape(self.tiles, self.dtype, self.face)  # type: ignore[arg-type]
   @property
-  def numel(self) -> int: return int(prod(self.logical_shape))
+  def numel(self) -> int: return int(prod(self.shape))
   @property
-  def nbytes(self) -> int: return storage_bytes(self.shape, self.dtype, self.face)  # type: ignore[arg-type]
-  @property
-  def logical_shape(self) -> tuple[int, ...]:
-    if self.layout is ROW_MAJOR: return self.shape  # type: ignore[return-value]
-    if self.valid is not None: return (*self.shape[:-2], *self.valid)  # type: ignore[return-value]
-    fh, fw = self.face  # type: ignore[misc]
-    return (*self.shape[:-2], self.shape[-2] * fh, self.shape[-1] * fw) if len(self.shape) >= 2 else (*self.shape, fh, fw)  # type: ignore[operator,return-value]
+  def nbytes(self) -> int: return storage_bytes(self.tiles, self.dtype, self.face)  # type: ignore[arg-type]
 
   def replace(self, **kw) -> Buffer:
     layout = kw.get("layout", self.layout)
-    face = kw["face"] if "face" in kw else (None if layout is ROW_MAJOR else self.face)
-    return Buffer(kw.get("shape", self.shape), kw.get("dtype", self.dtype), kw.get("space", self.space),
-                  kw.get("name", self.name), layout=layout, face=face, cores=kw.get("cores", self.core_mask),
-                  valid=kw.get("valid", self.valid), mem=kw.get("mem", self.mem))
+    if "face" in kw: raise TypeError("include height and width in the buffer shape")
+    face = None if "shape" in kw or layout is ROW_MAJOR else self.face
+    return Buffer(kw.get("shape", kw.get("_tiles", self.tiles)), kw.get("dtype", self.dtype), kw.get("space", self.space),
+                  kw.get("name", self.name), layout=layout, _face=face, cores=kw.get("cores", self.core_mask),
+                  valid=kw.get("valid", self.valid), mem=kw.get("mem", self.mem), _block=kw.get("_block", self.block if face == self.face else None))
 
   def concrete(self, dims:dict[str, int]) -> Buffer:
     if isinstance(self.dtype, DTypeUnion): raise TypeError(f"provide a concrete buffer to specialize {self.dtype}")
-    shape = tuple(dims.get(d, d) if isinstance(d, str) else d for d in self.shape)
+    shape = tuple(dims.get(d, d) if isinstance(d, str) else d for d in self.tiles)
     if any(type(d) is not int or d < 1 for d in shape): raise ValueError(f"unbound or invalid dimension in {shape}")
-    return self.replace(shape=shape)
+    return self.replace(_tiles=shape)
 
   def unpack(self, raw:np.ndarray) -> np.ndarray:
     """Recover logical values from physical tiled faces (unpadding `valid` if set)."""
-    if self.layout is ROW_MAJOR or len(self.shape) < 2 or self.dtype in dtypes.bfps: return raw
+    if self.layout is ROW_MAJOR or self.dtype in dtypes.bfps: return raw
+    if self.block is not None and not self.valid:
+      h, w = self.block
+      fh, fw = self.face
+      return raw.reshape(*self.shape[:-2], h // fh, w // fw, fh, fw).swapaxes(-3, -2).reshape(self.shape)
+    if len(self.tiles) < 2: return raw
     fh, fw = self.face  # type: ignore[misc]
-    nr, nc = self.shape[-2:]  # type: ignore[misc]
-    dense = raw.reshape(*self.shape[:-2], nr, nc, fh, fw).swapaxes(-3, -2).reshape(*self.shape[:-2], nr * fh, nc * fw)
+    nr, nc = self.tiles[-2:]  # type: ignore[misc]
+    dense = raw.reshape(*self.tiles[:-2], nr, nc, fh, fw).swapaxes(-3, -2).reshape(*self.tiles[:-2], nr * fh, nc * fw)
     return dense[..., :self.valid[0], :self.valid[1]] if self.valid else dense
 
   def to_tensor(self, slot:int):
     """Build a symbolic tinybh.Tensor matching this Buffer's logical shape & dtype."""
     from tinybh.verify.tg import param
-    return param(slot, self.logical_shape, self.dtype)  # type: ignore[arg-type]
+    return param(slot, self.shape, self.dtype)  # type: ignore[arg-type]
 
-  def view(self, *shape:int, dtype:DType | None=None, face:int | tuple[int, int] | None=None) -> Buffer:
+  def view(self, *shape:int, dtype:DType | None=None) -> Buffer:
+    """Reinterpret the same storage. Matrix dimensions are in elements, as in Buffer()."""
     dt = self.dtype if dtype is None else dtype
-    f = self.face if face is None else _norm_face(face, self.layout, dt)
-    shp = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
-    if shp.count(-1) > 1 or any(d == 0 or d < -1 for d in shp): raise ValueError(f"invalid shape {shp}")
-    if -1 in shp:
-      known = storage_bytes(tuple(1 if d == -1 else d for d in shp), dt, f)  # type: ignore[arg-type]
-      if self.nbytes % known != 0: raise ValueError(f"cannot view {self.nbytes} B as {shp} {dt.name}")  # type: ignore[union-attr]
-      shp = tuple(self.nbytes // known if d == -1 else int(d) for d in shp)
-    else: shp = tuple(int(d) for d in shp)
-    if storage_bytes(shp, dt, f) != self.nbytes: raise ValueError(f"cannot view {self.shape} {self.dtype} as {shp} {dt}")  # type: ignore[arg-type]
-    if self.valid and (dt is not self.dtype or self.shape != shp or f != self.face): raise ValueError("view changes a padded face")
-    return self.replace(shape=shp, dtype=dt, face=f)
+    dims = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+    if self.valid:
+      if dims == self.shape and dt == self.dtype: return self
+      raise ValueError("view changes a padded matrix")
+    if dims.count(-1) > 1 or any(d == 0 or d < -1 for d in dims): raise ValueError(f"invalid shape {dims}")
+    if -1 in dims:
+      if self.layout is TILED and -1 in dims[-2:]: raise ValueError("infer only leading dimensions of tiled views")
+      unit = Buffer(tuple(1 if d == -1 else d for d in dims), dt, layout=self.layout).nbytes
+      if self.nbytes % unit: raise ValueError(f"cannot view {self.nbytes} B as {dims} {dt}")
+      dims = tuple(self.nbytes // unit if d == -1 else d for d in dims)
+    out = self.replace(shape=dims, dtype=dt)
+    if out.nbytes != self.nbytes: raise ValueError(f"cannot view {self.shape} {self.dtype} as {dims} {dt}")
+    return out
 
   @classmethod
-  def empty(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None, face=None) -> Buffer:
-    s = _resolve_spec(shape, dtype, layout, face, AddrSpace.GLOBAL)
+  def empty(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None) -> Buffer:
+    s = _resolve_spec(shape, dtype, layout, space=AddrSpace.GLOBAL)
     card = get_card(device)
     if (graph := _capture.get()) is not None: return s.replace(mem=graph.alloc_dram(card, s.nbytes))
     return s.replace(mem=card.alloc_dram(s.nbytes))
 
   @classmethod
-  def l1(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card | None=None, *, layout=None, face=None, cores=None) -> Buffer:
-    s = _resolve_spec(shape, dtype, layout, face, AddrSpace.LOCAL)
+  def l1(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card | None=None, *, layout=None, cores=None) -> Buffer:
+    s = _resolve_spec(shape, dtype, layout, space=AddrSpace.LOCAL)
     cores = s.core_mask if cores is None else cores
     if isinstance(cores, Workers):
       if device is not None and get_card(device) is not cores.card:
@@ -225,16 +259,20 @@ class Buffer:
   @staticmethod
   def pack_numpy(arr:np.ndarray, dtype=None, *, shape=None, layout=None, face=None, tilize=False) -> tuple[np.ndarray, Buffer]:
     """Pack a host NumPy array into physical storage.
-    `tilize=True` (or specifying `face`) zero-pads the last two axes to `(face_h, 16)` tiles and records `valid`."""
+    `tilize=True` zero-pads the last two axes to `(face_h, 16)` tiles and records `valid`."""
     arr, dtype = _host_array(arr, dtype or getattr(shape, "dtype", None))
     valid = None
+    if shape is not None and face is not None: raise ValueError("include height and width in shape")
     if tilize:
       if layout is ROW_MAJOR or shape is not None or arr.ndim < 2 or dtype in dtypes.bfps:
         raise ValueError("tilize requires dense matrices without a physical shape override")
-      fh, fw = _norm_face(face, TILED, dtype)  # type: ignore[misc]
       h, w = arr.shape[-2:]
+      if face is None and h in FACE_ROWS: face = h
+      fh, fw = _norm_face(face, TILED, dtype)  # type: ignore[misc]
       nr, nc = (h + fh - 1) // fh, (w + fw - 1) // fw
       shape, layout, face = (*arr.shape[:-2], nr, nc), TILED, (fh, fw)
+      if (h, w) == (nr * fh, nc * fw) and fh == min(h, 16):
+        shape, face = arr.shape, None
       if (h, w) != (nr * fh, nc * fw):
         valid = (h, w)
         arr = np.pad(arr, [(0, 0)] * (arr.ndim - 2) + [(0, nr * fh - h), (0, nc * fw - w)])
@@ -244,11 +282,11 @@ class Buffer:
       if dtype in dtypes.bfps:
         want = (17 if dtype is dtypes.bfp8 else 9, 16)
         if arr.shape[-2:] != want: raise ValueError(f"expected trailing {want} for {dtype.name}")
-        shape, face = arr.shape[:-2] or (1,), (16, 16)
+        shape, face = (*arr.shape[:-2], 16, 16), None
       else:
         f = _norm_face(face if face is not None else arr.shape[-2:], TILED, dtype)
         if arr.shape[-2:] != f: raise ValueError(f"expected trailing face {f}, got {arr.shape[-2:]}")
-        shape, face = arr.shape[:-2] or (1,), f
+        shape, face = arr.shape, None
     elif layout is None and shape is None and face is None:
       layout = ROW_MAJOR
     s = _resolve_spec(arr.shape if shape is None else shape, dtype, layout, face, AddrSpace.GLOBAL)
@@ -281,8 +319,8 @@ class Buffer:
     return out
 
   @classmethod
-  def zeros(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None, face=None) -> Buffer:
-    return cls.empty(_resolve_spec(shape, dtype, layout, face, AddrSpace.GLOBAL), device=device).zero_()
+  def zeros(cls, shape:Shape, dtype:DType | None=None, device:int | str | Card=0, *, layout=None) -> Buffer:
+    return cls.empty(_resolve_spec(shape, dtype, layout, space=AddrSpace.GLOBAL), device=device).zero_()
 
   def zero_(self) -> Buffer:
     if self.space is AddrSpace.LOCAL: raise NotImplementedError("L1 zero_ requires the v4 compiler")
@@ -316,6 +354,5 @@ class Buffer:
 
   def __repr__(self) -> str:
     where = "descriptor" if self.mem is None else self.card.name
-    face = f", face={self.face[0]}" if self.face not in (None, (16, 16)) else ""
     tag = f", {self.name!r}" if self.name else ""
-    return f"Buffer({self.shape}, {self.dtype}, {self.space.name}, {where}{face}{tag})"
+    return f"Buffer({self.shape}, {self.dtype}, {self.space.name}, {where}{tag})"

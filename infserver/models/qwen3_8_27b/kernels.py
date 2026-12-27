@@ -2,38 +2,8 @@
 import functools
 import numpy as np
 from tinybh import (
-  Row,
-  Tile,
-  all_cores,
-  bf16,
-  bfp4,
-  bfp8,
-  cols,
-  cond,
-  coord,
-  core,
-  dram,
-  dst,
-  exp,
-  f32,
-  fold,
-  fpu,
-  i32,
-  kernel,
-  log,
-  loop,
-  noc,
-  on,
-  pack,
-  rect,
-  rows,
-  rsqrt,
-  sfpu,
-  shard,
-  sigmoid,
-  silu,
-  unpack,
-  where,
+  bf16, bfp4, bfp8, blocks, cols, core, dram, exp, f32, full, i32, kernel, log, loop, maximum, otherwise, rect, rows, rsqrt, shard, sigmoid, silu, stack,
+  var, when, where, zeros,
 )
 from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
@@ -140,23 +110,23 @@ def make_embed_token(half_vocab: int = HALF_VOCAB, d_blk: int = D_BLK, cores: in
 
   @kernel(cores=cores)
   def embed_token(
-    embed_lo: Row[bf16, half_vocab, d_blk, 4],
-    embed_hi: Row[bf16, half_vocab, d_blk, 4],
-    h: Row[f32, d_blk, 4],
+    embed_lo: dram((half_vocab, d_blk, 4, 1, 16), bf16),
+    embed_hi: dram((half_vocab, d_blk, 4, 1, 16), bf16),
+    h: dram((d_blk, 4, 1, 16), f32),
     tok: i32[0:vocab],
   ):
-    out = dram.update(h)
+    out = h
     b0 = core.id * b_per
     t_lo = tok.clamp(0, half_vocab - 1)
     t_hi = (tok - half_vocab).clamp(0, half_vocab - 1)
-    with on(tok < half_vocab):
-      raw = noc.read(embed_lo[t_lo, b0 : b0 + b_per])
+    with when(tok < half_vocab):
+      raw = embed_lo[t_lo, b0 : b0 + b_per].read()
       for i in loop(b_per):
-        out[b0 + i] = pack(unpack.dst(raw[i]))
-    with on(tok >= half_vocab):
-      raw = noc.read(embed_hi[t_hi, b0 : b0 + b_per])
+        out[b0 + i] = raw[i].unpack_dst().pack()
+    with when(tok >= half_vocab):
+      raw = embed_hi[t_hi, b0 : b0 + b_per].read()
       for i in loop(b_per):
-        out[b0 + i] = pack(unpack.dst(raw[i]))
+        out[b0 + i] = raw[i].unpack_dst().pack()
     return out
 
   return embed_token
@@ -164,51 +134,54 @@ def make_embed_token(half_vocab: int = HALF_VOCAB, d_blk: int = D_BLK, cores: in
 
 @functools.cache
 def make_centered_rmsnorm(d_blk: int = D_BLK, cores: int = 20):
-  """Centered RMSNorm `rms(x) * (1 + w)` using `noc.gather` + `noc.broadcast` across `cores`."""
+  """Centered RMSNorm `rms(x) * (1 + w)` using `gather` + `noc.broadcast` across `cores`."""
   assert d_blk % cores == 0
   b_per = d_blk // cores
   dim = d_blk * 64
 
   @kernel(cores=cores)
-  def centered_rmsnorm(x: Row[f32, d_blk, 4], w: Row[f32, d_blk, 4]):
-    out = dram.alloc((d_blk, 4), bf16, face=1)
+  def centered_rmsnorm(x: dram((d_blk, 4, 1, 16), f32), w: dram((d_blk, 4, 1, 16), f32)):
+    out = dram.empty((d_blk, 4, 1, 16), bf16)
     c = core.id
     b0 = c * b_per
-    xl = noc.read(x[b0 : b0 + b_per])
-    wl = noc.read(w[b0 : b0 + b_per])
-    ss = fold(b_per, dst.zeros((), face=1), lambda i, acc: acc + sfpu.sum(unpack.dst(xl[i]) * unpack.dst(xl[i])))
-    g = noc.gather(pack(ss), root=(0, 0), at=c, count=cores)
-    inv_l1 = pack(rsqrt(fold(cores, dst.zeros((), face=1), lambda i, acc: acc + unpack.dst(g[i])) * (1.0 / dim) + EPS))
-    inv = unpack.dst(noc.broadcast(inv_l1, group=all_cores(root=(0, 0))))
+    xl = x[b0 : b0 + b_per].read()
+    wl = w[b0 : b0 + b_per].read()
+    ss = zeros((1, 16))
+    for i in loop(b_per): ss += (xl[i].unpack_dst() * xl[i].unpack_dst()).sum()
+    g = ss.pack().gather(root=(0, 0), at=c, count=cores)
+    total = zeros((1, 16))
+    for i in loop(cores): total += g[i].unpack_dst()
+    inv = rsqrt(total * (1.0 / dim) + EPS).pack().multicast().unpack_dst()
     for i in loop(b_per):
-      out[b0 + i] = pack(unpack.dst(xl[i]) * inv * (unpack.dst(wl[i]) + 1.0), dtype=bf16)
+      out[b0 + i] = (xl[i].unpack_dst() * inv * (wl[i].unpack_dst() + 1.0)).pack(bf16)
     return out
 
   return centered_rmsnorm
 
 
+def _gemv(x, weights, slab, fidelity):
+  acc = zeros((1, 64))
+  for span in blocks(weights.shape[0], slab):
+    w = weights[span].read(depth=2)
+    for k in loop(span.length):
+      idx = span.start + k
+      acc.mvmul(x[idx // 4, idx % 4].unpack_b(), w[k].unpack_a(), fidelity=fidelity)
+  return acc
+
+
 @functools.cache
 def make_gemv(cores: int = CORES, slab: int = 16, fidelity: int | None = 2):
-  """Roofline DRAM GEMV: hoisted `all_cores()` X broadcast + double-buffered K-slabs (`stages=2`)."""
+  """Roofline DRAM GEMV: hoisted `core.all` X broadcast + double-buffered K-slabs (`depth=2`)."""
   assert slab % 4 == 0
 
   @kernel(cores=cores)
-  def gemv(x: Row[bf16, "k_blk", 4], W: Tile[bfp8 | bfp4 | bf16, "nb", "K", 4]):
-    nb, K = W.tiles[0], W.tiles[1]
-    assert K == x.tiles[0] * 4 and K % slab == 0, f"K={K} incompatible with x={x.tiles} or slab={slab}"
-    out = dram.alloc((nb, 4), f32, face=1)
-    x_l1 = noc.read(x, multicast=all_cores())
+  def gemv(x: dram(("k_blk", 4, 1, 16), bf16), W: dram(("nb", "K", 4, 16, 16), bfp8 | bfp4 | bf16)):
+    nb, K = W.shape[0], W.shape[1]
+    assert K == x.shape[0] * 4 and K % slab == 0, f"K={K} incompatible with x={x.shape} or slab={slab}"
+    out = dram.empty((nb, 4, 1, 16), f32)
+    x_l1 = x.multicast(to=core.all)
     for j in shard(nb):
-      def slab_step(s, acc):
-        k0 = s * slab
-        ws = noc.read(W[j, k0 : k0 + slab], stages=2)
-        return fold(
-          slab,
-          acc,
-          lambda k, a: fpu.mvmul(a, unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), unpack.a(ws[k]), fidelity=fidelity),
-        )
-
-      out[j] = pack(fold(K // slab, dst.zeros((4,), face=1), slab_step))
+      out[j] = _gemv(x_l1, W[j], slab, fidelity).pack()
     return out
 
   return gemv
@@ -216,69 +189,54 @@ def make_gemv(cores: int = CORES, slab: int = 16, fidelity: int | None = 2):
 
 @functools.cache
 def make_gemv_res(cores: int = D_BLK, slab: int = 16, fidelity: int | None = 2, tp: int = 1):
-  """Roofline DRAM GEMV + optional TP=2 `noc.exchange` AllReduce + in-place `dram.update(res)` add."""
+  """Roofline DRAM GEMV + optional TP=2 `exchange` AllReduce + in-place residual add."""
   assert tp in (1, 2) and slab % 4 == 0
 
   @kernel(cores=cores)
-  def gemv_res(x: Row[bf16, "k_blk", 4], W: Tile[bfp8 | bfp4 | bf16, "nb", "K", 4], res: Row[f32, "nb", 4]):
-    nb, K = W.tiles[0], W.tiles[1]
-    assert K == x.tiles[0] * 4 and K % slab == 0 and nb == cores
-    out = dram.update(res)
+  def gemv_res(x: dram(("k_blk", 4, 1, 16), bf16), W: dram(("nb", "K", 4, 16, 16), bfp8 | bfp4 | bf16), res: dram(("nb", 4, 1, 16), f32)):
+    nb, K = W.shape[0], W.shape[1]
+    assert K == x.shape[0] * 4 and K % slab == 0 and nb == cores
     c = core.id
-    x_l1 = noc.read(x, multicast=all_cores())
-
-    def slab_step(s, acc):
-      k0 = s * slab
-      ws = noc.read(W[c, k0 : k0 + slab], stages=2)
-      return fold(
-        slab,
-        acc,
-        lambda k, a: fpu.mvmul(a, unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), unpack.a(ws[k]), fidelity=fidelity),
-      )
-
-    acc = fold(K // slab, dst.zeros((4,), face=1), slab_step)
+    acc = _gemv(x.multicast(), W[c], slab, fidelity)
     if tp == 2:
-      local = pack(acc)
-      peer = noc.exchange(local)
-      out[c] = pack(unpack.dst(local) + unpack.dst(peer) + unpack.dst(noc.read(res[c])))
-    else:
-      out[c] = pack(acc + unpack.dst(noc.read(res[c])))
-    return out
+      local = acc.pack()
+      acc = local.unpack_dst() + local.exchange().unpack_dst()
+    res[c] = (acc + res[c].read().unpack_dst()).pack()
+    return res
 
   return gemv_res
 
 
 @functools.cache
 def make_ba_proj(dt: int = DT, k_splits: int = 10, slab: int = 16):
-  """K-split BF16 GEMV for GDN (b_in, a_in): `2 * k_splits` cores, hoisted X multicast + `noc.gather`."""
+  """K-split BF16 GEMV for GDN (b_in, a_in): `2 * k_splits` cores, hoisted X multicast + `gather`."""
   assert dt % 4 == 0 and dt % k_splits == 0 and (dt // k_splits) % slab == 0 and slab % 4 == 0
   d_blk = dt // 4
   k_per = dt // k_splits
   b_per = k_per // 4
 
   @kernel(cores=2 * k_splits)
-  def ba_proj(x: Row[bf16, d_blk, 4], W: Tile[bf16, 2, dt, 4]):
-    out = dram.alloc((2, 4), f32, face=1)
+  def ba_proj(x: dram((d_blk, 4, 1, 16), bf16), W: dram((2, dt, 4, 16, 16), bf16)):
+    out = dram.empty((2, 4, 1, 16), f32)
     if k_splits == 10:
       b_idx, ks = core.x, core.y
       root_xy = (b_idx, 0)
-      x_l1 = noc.read(x[ks * b_per : ks * b_per + b_per], multicast=rect(0, core.y, 2, 1, root=coord(0, core.y)))
+      x_l1 = x[ks * b_per : ks * b_per + b_per].multicast(to=rect(0, core.y, 2, 1, root=(0, core.y)))
     else:
       b_idx, ks = core.id // k_splits, core.id % k_splits
       root_xy = (0, b_idx * k_splits)
-      x_l1 = noc.read(x[ks * b_per : ks * b_per + b_per])
+      x_l1 = x[ks * b_per : ks * b_per + b_per].read()
     k0_core = ks * k_per
-
-    def slab_step(s, acc):
+    part = zeros((4, 1, 16))
+    for s in loop(k_per // slab):
       k0 = s * slab
-      ws = noc.read(W[b_idx, k0_core + k0 : k0_core + k0 + slab], stages=2)
-      return fold(slab, acc, lambda k, a: fpu.mvmul(a, unpack.b(x_l1[(k0 + k) // 4, (k0 + k) % 4]), unpack.a(ws[k])))
-
-    part = pack(fold(k_per // slab, dst.zeros((4,), face=1), slab_step))
-    g = noc.gather(part, root=root_xy, at=ks, count=k_splits)
-    with on(ks == 0):
-      tot = fold(k_splits, dst.zeros((4,), face=1), lambda i, a: a + unpack.dst(g[i]))
-      out[b_idx] = pack(tot)
+      ws = W[b_idx, k0_core + k0 : k0_core + k0 + slab].read(depth=2)
+      for k in loop(slab): part.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a())
+    g = part.pack().gather(root=root_xy, at=ks, count=k_splits)
+    with when(ks == 0):
+      tot = zeros((4, 1, 16))
+      for i in loop(k_splits): tot += g[i].unpack_dst()
+      out[b_idx] = tot.pack()
     return out
 
   return ba_proj
@@ -290,29 +248,22 @@ def make_swiglu_gu(cores: int = 136, slab: int = 16):
   assert slab % 4 == 0
 
   @kernel(cores=cores)
-  def swiglu_gu(x: Row[bf16, "k_blk", 4], W_gu: Tile[bfp4, "nb", 2, "K", 4]):
-    nb, K = W_gu.tiles[0], W_gu.tiles[2]
-    assert K == x.tiles[0] * 4 and K % slab == 0
-    out = dram.alloc((nb, 4), bf16, face=1)
-    x_l1 = noc.read(x, multicast=all_cores())
+  def swiglu_gu(x: dram(("k_blk", 4, 1, 16), bf16), W_gu: dram(("nb", 2, "K", 4, 16, 16), bfp4)):
+    nb, K = W_gu.shape[0], W_gu.shape[2]
+    assert K == x.shape[0] * 4 and K % slab == 0
+    out = dram.empty((nb, 4, 1, 16), bf16)
+    x_l1 = x.multicast(to=core.all)
     for j in shard(nb):
-      def slab_step(s, g, u):
-        k0 = s * slab
-        wg = noc.read(W_gu[j, 0, k0 : k0 + slab], stages=2)
-        wu = noc.read(W_gu[j, 1, k0 : k0 + slab], stages=2)
-
-        def inner(k, ga, ua):
-          kk = k0 + k
-          b = unpack.b(x_l1[kk // 4, kk % 4])
-          return (
-            fpu.mvmul(ga, b, unpack.a(wg[k]), fidelity=1),
-            fpu.mvmul(ua, b, unpack.a(wu[k]), fidelity=1),
-          )
-
-        return fold(slab, (g, u), inner)
-
-      g, u = fold(K // slab, (dst.zeros((4,), face=1), dst.zeros((4,), face=1)), slab_step)
-      out[j] = pack(silu(g) * u, dtype=bf16)
+      gate, up = zeros((1, 64)), zeros((1, 64))
+      for span in blocks(K, slab):
+        wg = W_gu[j, 0, span].read(depth=2)
+        wu = W_gu[j, 1, span].read(depth=2)
+        for k in loop(span.length):
+          idx = span.start + k
+          b = x_l1[idx // 4, idx % 4].unpack_b()
+          gate.mvmul(b, wg[k].unpack_a(), fidelity=1)
+          up.mvmul(b, wu[k].unpack_a(), fidelity=1)
+      out[j] = (silu(gate) * up).pack(bf16)
     return out
 
   return swiglu_gu
@@ -334,41 +285,46 @@ def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = 
 
   @kernel(cores=nqk)
   def qk_centered_partial_rope(
-    qkvg: Row[f32, qkvg_blk, 4],
-    q_norm: Row[f32, hd_t],
-    k_norm: Row[f32, hd_t],
-    cos_tab: Row[f32, "max_ctx", rope_half_t],
-    sin_tab: Row[f32, "max_ctx", rope_half_t],
-    pos: i32[0:"max_ctx"],
+    qkvg: dram((qkvg_blk, 4, 1, 16), f32),
+    q_norm: dram((hd_t, 1, 16), f32),
+    k_norm: dram((hd_t, 1, 16), f32),
+    cos_tab: dram(("max_ctx", rope_half_t, 1, 16), f32),
+    sin_tab: dram(("max_ctx", rope_half_t, 1, 16), f32),
+    pos: i32[0:"max_ctx"],  # noqa: F821
   ):
-    out = dram.alloc((nqk, n_chunks, 4), bf16, face=1)
+    out = dram.empty((nqk, n_chunks, 4, 1, 16), bf16)
     h = core.id
     src_b0 = where(h < h_q, h, h_q + h) * n_chunks
-    qn_l1 = noc.read(q_norm, multicast=all_cores())
-    kn_l1 = noc.read(k_norm, multicast=all_cores())
-    cs_l1 = noc.read(cos_tab[pos], multicast=all_cores())
-    sn_l1 = noc.read(sin_tab[pos], multicast=all_cores())
-    x_l1 = noc.read(qkvg[src_b0 : src_b0 + n_chunks])
+    qn_l1 = q_norm.multicast(to=core.all)
+    kn_l1 = k_norm.multicast(to=core.all)
+    cs_l1 = cos_tab[pos].multicast(to=core.all)
+    sn_l1 = sin_tab[pos].multicast(to=core.all)
+    x_l1 = qkvg[src_b0 : src_b0 + n_chunks].read()
 
-    ss = fold(n_chunks, dst.zeros((), face=1), lambda b, a: a + sfpu.sum(unpack.dst(x_l1[b]) * unpack.dst(x_l1[b])))
-    inv_l1 = pack(rsqrt(ss * (1.0 / hd) + EPS))
+    ss = zeros((1, 16))
+    for b in loop(n_chunks): ss += (x_l1[b].unpack_dst() * x_l1[b].unpack_dst()).sum()
+    inv_l1 = rsqrt(ss * (1.0 / hd) + EPS).pack()
 
     def apply_rope(normed):
-      cs, sn = unpack.dst(cs_l1), unpack.dst(sn_l1)
+      cs, sn = cs_l1.unpack_dst(), sn_l1.unpack_dst()
       if rope_half_t == 2:
         n0, n1 = normed[0:2], normed[2:4]
         r0, r1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
-        return dst.stack((r0[0], r0[1], r1[0], r1[1]))
+        return stack(r0[0], r0[1], r1[0], r1[1])
       n0, n1 = normed[0], normed[1]
       r0, r1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
-      return dst.stack((r0, r1, normed[2], normed[3]))
+      return stack(r0, r1, normed[2], normed[3])
 
     for b in loop(n_chunks):
       d0 = b * 4
-      wb = cond(h < h_q, lambda: unpack.dst(qn_l1[d0 : d0 + 4]) + 1.0, lambda: unpack.dst(kn_l1[d0 : d0 + 4]) + 1.0)
-      normed = unpack.dst(x_l1[b]) * unpack.dst(inv_l1) * wb
-      res = apply_rope(normed) if n_chunks == 1 else cond(b == 0, lambda: apply_rope(normed), lambda: normed)
-      out[h, b] = pack(res, dtype=bf16)
+      wb = var()
+      with when(h < h_q): wb.set(qn_l1[d0 : d0 + 4].unpack_dst() + 1.0)
+      with otherwise(): wb.set(kn_l1[d0 : d0 + 4].unpack_dst() + 1.0)
+      normed = var(x_l1[b].unpack_dst() * inv_l1.unpack_dst() * wb)
+      if n_chunks == 1: normed.set(apply_rope(normed))
+      else:
+        with when(b == 0): normed.set(apply_rope(normed))
+      out[h, b] = normed.pack(bf16)
     return out
 
   return qk_centered_partial_rope
@@ -376,7 +332,7 @@ def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = 
 
 @functools.cache
 def make_kv_cache_append(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T):
-  """O(1) sparse in-place KV cache row append via `dram.update` at `(pos // 16, pos % 16)`."""
+  """O(1) sparse in-place KV cache row append at `(pos // 16, pos % 16)`."""
   nqk = h_q + h_kv
   n_chunks = hd_t // 4
   qkvg_blk = (2 * h_q + 2 * h_kv) * n_chunks
@@ -384,30 +340,30 @@ def make_kv_cache_append(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T):
 
   @kernel(cores=h_kv)
   def kv_cache_append(
-    k_cache: Tile[bf16, "max_blk", h_kv, n_chunks, 4],
-    v_cache: Tile[bf16, "max_blk", h_kv, n_chunks, 4],
-    qk_rot: Row[bf16, nqk, n_chunks, 4],
-    qkvg: Row[f32, qkvg_blk, 4],
-    row_mask_tab: Tile[f32, 16],
+    k_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), bf16),
+    v_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), bf16),
+    qk_rot: dram((nqk, n_chunks, 4, 1, 16), bf16),
+    qkvg: dram((qkvg_blk, 4, 1, 16), f32),
+    row_mask_tab: dram((16, 16, 16), f32),
     pos: i32[0:MAX_MODEL_CTX],
   ):
-    k_out = dram.update(k_cache)
-    v_out = dram.update(v_cache)
+    k_out = k_cache
+    v_out = v_cache
     kv = core.id
-    blk = (pos // 16).clamp(0, k_cache.tiles[0] - 1)
-    m_l1 = noc.read(row_mask_tab[pos % 16], multicast=all_cores())
-    k_new_l1 = noc.read(qk_rot[h_q + kv])
+    blk = (pos // 16).clamp(0, k_cache.shape[0] - 1)
+    m_l1 = row_mask_tab[pos % 16].multicast(to=core.all)
+    k_new_l1 = qk_rot[h_q + kv].read()
     v_b0 = (2 * h_q + h_kv + kv) * n_chunks
-    v_new_l1 = noc.read(qkvg[v_b0 : v_b0 + n_chunks])
+    v_new_l1 = qkvg[v_b0 : v_b0 + n_chunks].read()
     for dc in loop(n_chunks):
-      m = unpack.dst(m_l1)
-      kn = unpack.dst(k_new_l1[dc]).bcast(rows)
-      k_old = unpack.dst(noc.read(k_cache[blk, kv, dc]))
-      k_out[blk, kv, dc] = pack(k_old * (1.0 - m) + kn * m, dtype=bf16)
+      m = m_l1.unpack_dst()
+      kn = k_new_l1[dc].unpack_dst().bcast(row=0)
+      k_old = k_cache[blk, kv, dc].read().unpack_dst()
+      k_out[blk, kv, dc] = (k_old * (1.0 - m) + kn * m).pack(bf16)
 
-      vn = unpack.dst(v_new_l1[dc]).bcast(rows)
-      v_old = unpack.dst(noc.read(v_cache[blk, kv, dc]))
-      v_out[blk, kv, dc] = pack(v_old * (1.0 - m) + vn * m, dtype=bf16)
+      vn = v_new_l1[dc].unpack_dst().bcast(row=0)
+      v_old = v_cache[blk, kv, dc].read().unpack_dst()
+      v_out[blk, kv, dc] = (v_old * (1.0 - m) + vn * m).pack(bf16)
     return k_out, v_out
 
   return kv_cache_append
@@ -425,42 +381,39 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
 
   @kernel(cores=h_q * n_chunks)
   def gqa_gated_attend(
-    qk_rot: Row[bf16, nqk, n_chunks, 4],
-    qkvg: Row[f32, qkvg_blk, 4],
-    k_cache: Tile[bf16, "max_blk", h_kv, n_chunks, 4],
-    v_cache: Tile[bf16, "max_blk", h_kv, n_chunks, 4],
-    mask_tab: Row[f32, 17],
+    qk_rot: dram((nqk, n_chunks, 4, 1, 16), bf16),
+    qkvg: dram((qkvg_blk, 4, 1, 16), f32),
+    k_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), bf16),
+    v_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), bf16),
+    mask_tab: dram((17, 1, 16), f32),
     pos: i32[0:MAX_MODEL_CTX],
   ):
-    max_blk = k_cache.tiles[0]
-    out = dram.alloc((h_q * n_chunks, 4), bf16, face=1)
+    max_blk = k_cache.shape[0]
+    out = dram.empty((h_q * n_chunks, 4, 1, 16), bf16)
     qh = core.id // n_chunks
     dc = core.id % n_chunks
     kv = qh // gqa
-    qb = noc.read(qk_rot[qh])
-    mask_l1 = noc.read(mask_tab, multicast=all_cores())
-
-    def step(blk, m, l, o):
-      kb = noc.read(k_cache[blk, kv], stages=2)
-      dot = fold(
-        hd_t,
-        dst.zeros((), face=1),
-        lambda d, a: fpu.mvmul(a, unpack.b(qb[d // 4, d % 4]), unpack.a(kb[d // 4, d % 4], T=True), fidelity=2),
-      )
-      rem = (pos + 1 - blk * 16).clamp(0, 16)
-      s = dot * (hd ** -0.5) + unpack.dst(mask_l1[rem])
-      peak = sfpu.maximum(m, sfpu.max(s, over=cols))
-      alpha, prob = exp(m - peak), exp(s - peak)
-      l_next = l * alpha + sfpu.sum(prob, over=cols)
-      pb = unpack.b(pack(prob, dtype=bf16))
-      vb = noc.read(v_cache[blk, kv, dc], stages=2)
-      o_next = fpu.mvmul(o * alpha, pb, unpack.a(vb), fidelity=2)
-      return peak, l_next, o_next
+    qb = qk_rot[qh].read()
+    mask_l1 = mask_tab.multicast(to=core.all)
 
     n_blk = (pos // 16 + 1).clamp(1, max_blk) if dynamic_blocks else max_blk
-    _, l, o = fold(n_blk, (dst.zeros((), face=1) + (-1e30), dst.zeros((), face=1), dst.zeros((4,), face=1)), step)
-    g_l1 = noc.read(qkvg[(h_q + qh) * n_chunks + dc])
-    out[core.id] = pack((o / l) * sigmoid(unpack.dst(g_l1)), dtype=bf16)
+    m, l, o = full((1, 16), -1e30), zeros((1, 16)), zeros((4, 1, 16))
+    for blk in loop(n_blk):
+      kb = k_cache[blk, kv].read(depth=2)
+      dot = zeros((1, 16))
+      for d in loop(hd_t): dot.mvmul(qb[d // 4, d % 4].unpack_b(), kb[d // 4, d % 4].unpack_a(T=True), fidelity=2)
+      rem = (pos + 1 - blk * 16).clamp(0, 16)
+      s = dot * (hd ** -0.5) + mask_l1[rem].unpack_dst()
+      peak = maximum(m, s.max(over=cols))
+      alpha, prob = exp(m - peak), exp(s - peak)
+      m.set(peak)
+      l.set(l * alpha + prob.sum(over=cols))
+      pb = prob.pack(bf16).unpack_b()
+      vb = v_cache[blk, kv, dc].read(depth=2)
+      o *= alpha
+      o.mvmul(pb, vb.unpack_a(), fidelity=2)
+    g_l1 = qkvg[(h_q + qh) * n_chunks + dc].read()
+    out[core.id] = ((o / l) * sigmoid(g_l1.unpack_dst())).pack(bf16)
     return out
 
   return gqa_gated_attend
@@ -472,33 +425,33 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
 
 @functools.cache
 def make_gdn_conv4_decode(cores: int = 80):
-  """Causal 4-tap depthwise conv1d + SiLU with in-place `dram.update(conv_state)`."""
+  """Causal 4-tap depthwise conv1d + SiLU with an in-place convolution state update."""
   @kernel(cores=cores)
   def gdn_conv4_decode(
-    qkvz: Row[f32, "qkvz_blk", 4],
-    conv_state: Row[f32, 3, "conv_blk", 4],
-    conv_w: Row[f32, "conv_blk", 4, 4],
+    qkvz: dram(("qkvz_blk", 4, 1, 16), f32),
+    conv_state: dram((3, "conv_blk", 4, 1, 16), f32),
+    conv_w: dram(("conv_blk", 4, 4, 1, 16), f32),
   ):
-    conv_blk = conv_state.tiles[1]
-    y_out = dram.alloc((conv_blk, 4), f32, face=1)
-    st_out = dram.update(conv_state)
+    conv_blk = conv_state.shape[1]
+    y_out = dram.empty((conv_blk, 4, 1, 16), f32)
+    st_out = conv_state
     for blk in shard(conv_blk):
-      s0 = noc.read(conv_state[0, blk])
-      s1 = noc.read(conv_state[1, blk])
-      s2 = noc.read(conv_state[2, blk])
-      c = noc.read(qkvz[blk])
-      w = noc.read(conv_w[blk])
+      s0 = conv_state[0, blk].read()
+      s1 = conv_state[1, blk].read()
+      s2 = conv_state[2, blk].read()
+      c = qkvz[blk].read()
+      w = conv_w[blk].read()
       y = (
-        unpack.dst(s0) * unpack.dst(w[0])
-        + unpack.dst(s1) * unpack.dst(w[1])
-        + unpack.dst(s2) * unpack.dst(w[2])
-        + unpack.dst(c) * unpack.dst(w[3])
+        s0.unpack_dst() * w[0].unpack_dst()
+        + s1.unpack_dst() * w[1].unpack_dst()
+        + s2.unpack_dst() * w[2].unpack_dst()
+        + c.unpack_dst() * w[3].unpack_dst()
       )
-      y_out[blk] = pack(silu(y))
+      y_out[blk] = silu(y).pack()
       # Pass through Dst so MATH consumes s0 before NCRISC overwrites conv_state[0, blk]
-      st_out[0, blk] = pack(unpack.dst(s1))
-      st_out[1, blk] = pack(unpack.dst(s2))
-      st_out[2, blk] = pack(unpack.dst(c))
+      st_out[0, blk] = s1.unpack_dst().pack()
+      st_out[1, blk] = s2.unpack_dst().pack()
+      st_out[2, blk] = c.unpack_dst().pack()
     return y_out, st_out
 
   return gdn_conv4_decode
@@ -506,7 +459,7 @@ def make_gdn_conv4_decode(cores: int = 80):
 
 @functools.cache
 def make_gdn_state_decode(kh: int = KH, vh: int = VH, kd_t: int = KD_T, vd_t: int = VD_T):
-  """GDN recurrent step with single-pass double-buffered DRAM state read + in-place `dram.update(S)`."""
+  """GDN recurrent step with single-pass double-buffered DRAM state read + an in-place state update."""
   assert kd_t % 4 == 0 and vd_t % 4 == 0
   rep = vh // kh
   kd = kd_t * 16
@@ -517,69 +470,69 @@ def make_gdn_state_decode(kh: int = KH, vh: int = VH, kd_t: int = KD_T, vd_t: in
 
   @kernel(cores=vh)
   def gdn_state_decode(
-    S: Tile[f32, vh, vd_t, kd_t],
-    qkv: Row[f32, conv_blk, 4],
-    ba: Row[f32, 2, 4],
-    A_neg: Row[f32, 4],
-    dt_bias: Row[f32, 4],
-    lane_mask_tab: Row[f32, 16],
+    S: dram((vh, vd_t, kd_t, 16, 16), f32),
+    qkv: dram((conv_blk, 4, 1, 16), f32),
+    ba: dram((2, 4, 1, 16), f32),
+    A_neg: dram((4, 1, 16), f32),
+    dt_bias: dram((4, 1, 16), f32),
+    lane_mask_tab: dram((16, 1, 16), f32),
   ):
-    S_out = dram.update(S)
-    o_out = dram.alloc((vh, vd_t), f32, face=1)
+    S_out = S
+    o_out = dram.empty((vh, vd_t, 1, 16), f32)
     h = core.id
     kh_i = h // rep
     h_blk, h_mod = h // 16, h % 16
 
-    ba_l1 = noc.read(ba, multicast=all_cores())
-    aneg_l1 = noc.read(A_neg, multicast=all_cores())
-    dt_l1 = noc.read(dt_bias, multicast=all_cores())
-    lm_l1 = noc.read(lane_mask_tab, multicast=all_cores())
+    ba_l1 = ba.multicast(to=core.all)
+    aneg_l1 = A_neg.multicast(to=core.all)
+    dt_l1 = dt_bias.multicast(to=core.all)
+    lm_l1 = lane_mask_tab.multicast(to=core.all)
 
     qb0 = kh_i * kd_blk
     kb0 = k_off_blk + qb0
-    q_l1 = noc.read(qkv[qb0 : qb0 + kd_blk])
-    k_l1 = noc.read(qkv[kb0 : kb0 + kd_blk])
-    q_ss = fold(kd_blk, dst.zeros((), face=1), lambda b, a: a + sfpu.sum(unpack.dst(q_l1[b]) * unpack.dst(q_l1[b])))
-    k_ss = fold(kd_blk, dst.zeros((), face=1), lambda b, a: a + sfpu.sum(unpack.dst(k_l1[b]) * unpack.dst(k_l1[b])))
-    q_inv_l1 = pack(rsqrt(q_ss + EPS) * (kd ** -0.5))
-    k_inv_l1 = pack(rsqrt(k_ss + EPS))
+    q_l1 = qkv[qb0 : qb0 + kd_blk].read()
+    k_l1 = qkv[kb0 : kb0 + kd_blk].read()
+    q_ss = zeros((1, 16))
+    for b in loop(kd_blk): q_ss += (q_l1[b].unpack_dst() * q_l1[b].unpack_dst()).sum()
+    k_ss = zeros((1, 16))
+    for b in loop(kd_blk): k_ss += (k_l1[b].unpack_dst() * k_l1[b].unpack_dst()).sum()
+    q_inv_l1 = (rsqrt(q_ss + EPS) * (kd ** -0.5)).pack()
+    k_inv_l1 = rsqrt(k_ss + EPS).pack()
 
-    lm = unpack.dst(lm_l1[h_mod])
-    b_v = sfpu.sum(unpack.dst(ba_l1[0, h_blk]) * lm)
-    a_v = sfpu.sum(unpack.dst(ba_l1[1, h_blk]) * lm)
-    aneg_v = sfpu.sum(unpack.dst(aneg_l1[h_blk]) * lm)
-    dt_v = sfpu.sum(unpack.dst(dt_l1[h_blk]) * lm)
-    decay_l1 = pack(exp(aneg_v * softplus(a_v + dt_v)).bcast(rows))
-    beta_l1 = pack(sigmoid(b_v).bcast(rows))
+    lm = lm_l1[h_mod].unpack_dst()
+    b_v = (ba_l1[0, h_blk].unpack_dst() * lm).sum()
+    a_v = (ba_l1[1, h_blk].unpack_dst() * lm).sum()
+    aneg_v = (aneg_l1[h_blk].unpack_dst() * lm).sum()
+    dt_v = (dt_l1[h_blk].unpack_dst() * lm).sum()
+    decay_l1 = exp(aneg_v * softplus(a_v + dt_v)).bcast(row=0).pack()
+    beta_l1 = sigmoid(b_v).bcast(row=0).pack()
 
     vb0 = v_off_blk + h * vd_blk
-    v_l1 = noc.read(qkv[vb0 : vb0 + vd_blk])
+    v_l1 = qkv[vb0 : vb0 + vd_blk].read()
 
     for vi in loop(vd_t):
-      st_l1 = noc.read(S[h, vi], stages=2)
+      st_l1 = S[h, vi].read(depth=2)
 
-      def vp_step(ki, acc):
-        st = unpack.dst(st_l1[ki]) * unpack.dst(decay_l1)
-        kn = (unpack.dst(k_l1[ki // 4, ki % 4]) * unpack.dst(k_inv_l1)).bcast(rows)
-        return acc + sfpu.row_sum(st * kn)
-
-      vp = fold(kd_t, dst.zeros(()), vp_step)
-      v_bcast = pack(unpack.dst(v_l1[vi // 4, vi % 4]).bcast(rows))
-      delta_l1 = pack(unpack.dst(beta_l1) * (unpack.dst(v_bcast, T=True) - vp))
+      vp = zeros((16, 16))
+      for ki in loop(kd_t):
+        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
+        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
+        vp += (st * kn).sum(over=cols)
+      v_bcast = v_l1[vi // 4, vi % 4].unpack_dst().bcast(row=0).pack()
+      delta_l1 = (beta_l1.unpack_dst() * (v_bcast.unpack_dst(T=True) - vp)).pack()
 
       for ki in loop(kd_t):
-        st = unpack.dst(st_l1[ki]) * unpack.dst(decay_l1)
-        kn = (unpack.dst(k_l1[ki // 4, ki % 4]) * unpack.dst(k_inv_l1)).bcast(rows)
-        S_out[h, vi, ki] = pack(st + unpack.dst(delta_l1) * kn)
+        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
+        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
+        S_out[h, vi, ki] = (st + delta_l1.unpack_dst() * kn).pack()
 
-      def o_step(ki, acc):
-        st = unpack.dst(st_l1[ki]) * unpack.dst(decay_l1)
-        kn = (unpack.dst(k_l1[ki // 4, ki % 4]) * unpack.dst(k_inv_l1)).bcast(rows)
-        qn = (unpack.dst(q_l1[ki // 4, ki % 4]) * unpack.dst(q_inv_l1)).bcast(rows)
-        return acc + sfpu.row_sum((st + unpack.dst(delta_l1) * kn) * qn)
-
-      o_col = pack(fold(kd_t, dst.zeros(()), o_step))
-      o_out[h, vi] = pack(sfpu.sum(unpack.dst(o_col, T=True), over=rows) * (1.0 / 16.0))
+      o = zeros((16, 16))
+      for ki in loop(kd_t):
+        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
+        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
+        qn = (q_l1[ki // 4, ki % 4].unpack_dst() * q_inv_l1.unpack_dst()).bcast(row=0)
+        o += ((st + delta_l1.unpack_dst() * kn) * qn).sum(over=cols)
+      o_out[h, vi] = (o.pack().unpack_dst(T=True).sum(over=rows) * (1.0 / 16.0)).pack()
     return S_out, o_out
 
   return gdn_state_decode
@@ -594,19 +547,20 @@ def make_gdn_gated_rms(vh: int = VH, vd_t: int = VD_T, z_off_blk: int = CONV_BLK
   qkvz_blk = z_off_blk + vh * vd_blk
 
   @kernel(cores=vh)
-  def gdn_gated_rms(o_raw: Row[f32, vh, vd_t], qkvz: Row[f32, qkvz_blk, 4], gdn_norm: Row[f32, vd_t]):
-    out = dram.alloc((vh * vd_blk, 4), bf16, face=1)
+  def gdn_gated_rms(o_raw: dram((vh, vd_t, 1, 16), f32), qkvz: dram((qkvz_blk, 4, 1, 16), f32), gdn_norm: dram((vd_t, 1, 16), f32)):
+    out = dram.empty((vh * vd_blk, 4, 1, 16), bf16)
     h = core.id
-    nw_l1 = noc.read(gdn_norm, multicast=all_cores())
-    o_l1 = noc.read(o_raw[h])
+    nw_l1 = gdn_norm.multicast(to=core.all)
+    o_l1 = o_raw[h].read()
     zb0 = z_off_blk + h * vd_blk
-    z_l1 = noc.read(qkvz[zb0 : zb0 + vd_blk])
-    ss = fold(vd_t, dst.zeros((), face=1), lambda vi, a: a + sfpu.sum(unpack.dst(o_l1[vi]) * unpack.dst(o_l1[vi])))
-    inv_l1 = pack(rsqrt(ss * (1.0 / vd) + EPS))
+    z_l1 = qkvz[zb0 : zb0 + vd_blk].read()
+    ss = zeros((1, 16))
+    for vi in loop(vd_t): ss += (o_l1[vi].unpack_dst() * o_l1[vi].unpack_dst()).sum()
+    inv_l1 = rsqrt(ss * (1.0 / vd) + EPS).pack()
     for blk in loop(vd_blk):
       v0 = blk * 4
-      ov = unpack.dst(o_l1[v0 : v0 + 4]) * unpack.dst(inv_l1) * unpack.dst(nw_l1[v0 : v0 + 4])
-      out[h * vd_blk + blk] = pack(ov * silu(unpack.dst(z_l1[blk])), dtype=bf16)
+      ov = o_l1[v0 : v0 + 4].unpack_dst() * inv_l1.unpack_dst() * nw_l1[v0 : v0 + 4].unpack_dst()
+      out[h * vd_blk + blk] = (ov * silu(z_l1[blk].unpack_dst())).pack(bf16)
     return out
 
   return gdn_gated_rms

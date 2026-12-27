@@ -17,54 +17,15 @@ import argparse
 import functools
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import ml_dtypes
 import numpy as np
 
 from tinybh import (
-  L1,
-  P150,
-  TILED,
-  Buffer,
-  CommandGraph,
-  L1Overflow,
-  Param,
-  Row,
-  Tile,
-  all_cores,
-  bf16,
-  cols,
-  cond,
-  coord,
-  core,
-  dram,
-  dst,
-  exp,
-  f32,
-  fold,
-  fpu,
-  get_card,
-  get_cluster,
-  i32,
-  kernel,
-  lane,
-  log,
-  loop,
-  noc,
-  on,
-  pack,
-  rect,
-  rows,
-  rsqrt,
-  scalar,
-  sfpu,
-  shard,
-  sigmoid,
-  silu,
-  sqrt,
-  unpack,
-  where,
+  Buffer, CommandGraph, L1Overflow, P150, bf16, cols, core, dram, exp, f32, full, get_card, get_cluster, i32, kernel, l1, lane, log, loop, maximum,
+  otherwise, rect, rows, rsqrt, shard, sigmoid, silu, sqrt, stack, var, when, where, zeros,
 )
 
 # =============================================================================
@@ -160,7 +121,7 @@ def pick_blk(n: int, cap: int = 4) -> int:
 
 
 def pick_ddp_plan(n_tiles: int, workers: int, *, max_nc: int | None = None, max_chunk: int = 32, min_blk: int = 4) -> tuple[int, int]:
-  """Pick (nc, chunk) for fixed-trip TT-link noc.exchange() in DDP AdamW kernels."""
+  """Pick (nc, chunk) for fixed-trip TT-link exchange() in DDP AdamW kernels."""
   nc_cap = min(max_nc or workers, workers)
   if n_tiles <= nc_cap:
     return max(1, n_tiles), 1
@@ -268,7 +229,7 @@ def chunk_buf(x: Buffer, count: int, i: int, *shape: int, face: int | None = Non
   """Zero-copy slice of a Buffer into `count` equal chunks along axis 0 (works offline and on HW)."""
   f = x.face if face is None else (face, 16)
   size = x.nbytes // count
-  out = Buffer(shape, x.dtype, face=f)
+  out = Buffer((*shape, *f), x.dtype)
   assert out.nbytes == size, f"chunk_buf mismatch: {out.nbytes} != {size}"
   if x.mem is None:
     return out
@@ -282,8 +243,13 @@ def chunk_buf(x: Buffer, count: int, i: int, *shape: int, face: int | None = Non
 
 def _row_idx_dst():
   """Exact 16x16 tile row index (0..15) in FP32 Dst via transpose of col = (lane() & 15)."""
-  col = sfpu.map(lambda _: (lane() & 15).cast(f32), dst.zeros(()))
-  return unpack.dst(pack(col, dtype=bf16), T=True)
+  col = zeros((16, 16)) + (lane() & 15).cast(f32)
+  return col.pack(bf16).unpack_dst(T=True)
+
+
+def _lower_triangle(x, row_idx, fill: float):
+  """Keep a 16x16 tile at and below its diagonal and put `fill` above it. `row_idx` is the tile from `_row_idx_dst`."""
+  return where(row_idx >= (lane() & 15).cast(f32), x, fill)
 
 
 def _pick_gemm_schedule(kt: int, rn: int, slab: int, tilized_out: bool, transposed_faces: bool):
@@ -309,8 +275,8 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
   m_blks, n_blks = mb // rm, nb // rn
   if folded == 0:
     m_waves, n_waves = math.ceil(m_blks / gr), math.ceil(n_blks / gc)
-    row = rect(0, core.y, gc, 1, root=coord(core.y % gc, core.y), noc=0)
-    col = rect(core.x, 0, 1, gr, root=coord(core.x, (core.x + 1) % gr), noc=1)
+    row = rect(0, core.y, gc, 1, root=(core.y % gc, core.y), noc=0)
+    col = rect(core.x, 0, 1, gr, root=(core.x, (core.x + 1) % gr), noc=1)
     exact = (m_blks % gr == 0) and (n_blks % gc == 0)
 
     y_c = 0 if gr == 1 else core.y
@@ -337,7 +303,7 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
       where(in_left, core.y, where(in_right, 0, core.y)),
       where(in_left, 8, 1),
       where(in_left, 1, where(in_right, 8, 1)),
-      root=coord(where(in_left, core.y % 8, core.x), where(in_left, core.y, where(in_right, core.x - 8, core.y))),
+      root=(where(in_left, core.y % 8, core.x), where(in_left, core.y, where(in_right, core.x - 8, core.y))),
       noc=0,
     )
     col = rect(
@@ -345,7 +311,7 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
       where(in_left, 0, core.y),
       where(in_left, 1, where(in_right, 6, 1)),
       where(in_left, 10, 1),
-      root=coord(
+      root=(
         where(in_left, core.x, where(in_right, 8 + (core.y + 1) % 6, core.x)),
         where(in_left, (core.x + 1) % 10, core.y),
       ),
@@ -370,7 +336,7 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
     where(in_left, 0, core.y),
     where(in_left, 1, where(in_right, 6, 1)),
     where(in_left, 10, 1),
-    root=coord(
+    root=(
       where(in_left, core.x, where(in_right, 8 + (core.y + 1) % 6, core.x)),
       where(in_left, (core.x + 1) % 10, core.y),
     ),
@@ -381,7 +347,7 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
     where(in_left, core.y, where(in_right, 0, core.y)),
     where(in_left, 8, 1),
     where(in_left, 1, where(in_right, 8, 1)),
-    root=coord(where(in_left, core.y % 8, core.x), where(in_left, core.y, where(in_right, core.x - 8, core.y))),
+    root=(where(in_left, core.y % 8, core.x), where(in_left, core.y, where(in_right, core.x - 8, core.y))),
     noc=1,
   )
 
@@ -394,24 +360,22 @@ def _gemm_topology(mb: int, nb: int, rm: int, rn: int, folded: int, gc: int, gr:
   return m_waves, n_waves, row, col, False, coords
 
 
-def _product4(left, right, j, size: int, phases: int, *, T_b: bool, tilized_out: bool, acc_init=None):
-  init = dst.zeros((4, 4)) if acc_init is None else acc_init
+def _product4(acc, left, right, j, size: int, phases: int, *, T_b: bool, tilized_out: bool):
+  """Add the 4x4-block product of one K slab to `acc`."""
   if T_b:
-    def k4_step(k4, acc):
-      def ki_step(ki, a):
-        return fpu.mvmul(a, unpack.b(left[:, k4 * 4 + ki]), unpack.a(right[k4, j, :, ki], T=True), fidelity=phases)
-      return fold(4, acc, ki_step)
-    return fold(size // 4, init, k4_step)
-  if tilized_out:
-    return fold(size, init, lambda k, a: fpu.mvmul(a, unpack.b(left[k]), unpack.a(right[k, j]), fidelity=phases))
-  return fold(size, init, lambda k, a: fpu.mvmul(a, unpack.b(left[:, k]), unpack.a(right[j, k]), fidelity=phases))
+    for k4 in loop(size // 4):
+      for ki in loop(4): acc.mvmul(left[:, k4 * 4 + ki].unpack_b(), right[k4, j, :, ki].unpack_a(T=True), fidelity=phases)
+  elif tilized_out:
+    for k in loop(size): acc.mvmul(left[k].unpack_b(), right[k, j].unpack_a(), fidelity=phases)
+  else:
+    for k in loop(size): acc.mvmul(left[:, k].unpack_b(), right[j, k].unpack_a(), fidelity=phases)
 
 
 def _transpose_left_slab(left, size: int):
-  def tx(_, prev):
-    for k in loop(size):
-      yield pack(unpack.dst(left[k], T=True), dtype=bf16, add=prev[k])
-  return fold(1, L1[Tile[bf16, size, 4]], tx)
+  transposed = l1.empty((size, 4, 16, 16), bf16)
+  for k in loop(size):
+    left[k].unpack_dst(T=True).pack(to=transposed[k], round=False)
+  return transposed
 
 
 def _store_gemm_block(out, block, m, n, r, j, tilized_out: bool):
@@ -440,22 +404,23 @@ def make_gemm_4x4(
 
   def _body(a, b, third_buf, *, mb: int, nb: int, kt: int, rm: int, rn: int, slab: int, folded: int, gc: int, gr: int, phases: int):
     if add_out or write_to:
-      out = dram.update(third_buf)
+      out = third_buf
     else:
-      out = dram.alloc((nb, mb, 4, 4) if tilized_out else (mb, 4, nb, 4), out_dtype)
+      out = dram.empty((nb, mb, 4, 4, 16, 16) if tilized_out else (mb, 4, nb, 4, 16, 16), out_dtype)
 
     m_waves, n_waves, row, col, exact, coords = _gemm_topology(mb, nb, rm, rn, folded, gc, gr)
     ms, b_st, a_st, sl = _pick_gemm_schedule(kt, rn, slab, tilized_out, transposed_faces)
     peel_first = has_init and (kt - sl >= ms)
     k_mid_start = ms if peel_first else 0
     kt_main = kt - sl
-    init_l1 = L1[Tile[out_dtype, rm, rn, 4, 4]]
 
     for wi in loop(m_waves):
       for wj in loop(n_waves):
         m, n, active = coords(wi, wj)
 
-        def run_slab(s0, size: int, prev, *, load_init: bool = False, stream_out: bool = False, b_stages: int = 2, a_stages: int = 4):
+        acc_buf = l1.empty((rm, rn, 4, 4, 16, 16), out_dtype)
+
+        def run_slab(s0, size: int, *, load_init: bool = False, stream_out: bool = False, b_stages: int = 2, a_stages: int = 4):
           if T_b:
             s0_4 = s0 // 4
             weights = b[s0_4 : s0_4 + size // 4, n : n + rn]
@@ -463,33 +428,25 @@ def make_gemm_4x4(
             weights = b[s0 : s0 + size, n : n + rn]
           else:
             weights = b[n : n + rn, s0 : s0 + size]
-          right = noc.read(weights, multicast=col, stages=b_stages)
+          right = weights.multicast(depth=b_stages, to=col)
           for r in loop(rm):
-            left = noc.read(a[s0 : s0 + size, m + r] if tilized_out else a[m + r, :, s0 : s0 + size], multicast=row, stages=a_stages)
+            left = (a[s0 : s0 + size, m + r] if tilized_out else a[m + r, :, s0 : s0 + size]).multicast(depth=a_stages, to=row)
             la = _transpose_left_slab(left, size) if (tilized_out and not transposed_faces) else left
             for j in loop(rn):
-              acc_init = None
               if load_init:
-                src_blk = third_buf[n + j, m + r] if tilized_out else third_buf[m + r, :, n + j]
-                acc_init = unpack.dst(noc.read(src_blk))
-              block = pack(_product4(la, right, j, size, phases, T_b=T_b, tilized_out=tilized_out, acc_init=acc_init), add=prev[r, j])
-              if stream_out:
-                _store_gemm_block(out, block, m, n, r, j, tilized_out)
-              yield block
+                acc = var((third_buf[n + j, m + r] if tilized_out else third_buf[m + r, :, n + j]).read().unpack_dst())
+              else:
+                acc = zeros((4, 4, 16, 16))
+              _product4(acc, la, right, j, size, phases, T_b=T_b, tilized_out=tilized_out)
+              acc.pack(to=acc_buf[r, j], add=s0 > 0)
+              if stream_out: _store_gemm_block(out, acc_buf[r, j], m, n, r, j, tilized_out)
 
         stream_last = exact and tilized_out
-        if kt_main == 0:
-          acc_buf = fold(1, init_l1, lambda _, prev: run_slab(0, kt, prev, load_init=has_init, stream_out=stream_last, b_stages=1, a_stages=2))
-        else:
-          if peel_first:
-            p0 = fold(1, init_l1, lambda _, prev: run_slab(0, ms, prev, load_init=True, b_stages=1, a_stages=2))
-            if kt_main > k_mid_start:
-              p_mid = fold((kt_main - k_mid_start) // ms, p0, lambda s, prev: run_slab(k_mid_start + s * ms, ms, prev, b_stages=b_st, a_stages=a_st))
-            else:
-              p_mid = p0
-          else:
-            p_mid = fold(kt_main // ms, init_l1, lambda s, prev: run_slab(s * ms, ms, prev, b_stages=b_st, a_stages=a_st))
-          acc_buf = fold(1, p_mid, lambda _, prev: run_slab(kt_main, sl, prev, load_init=(has_init and not peel_first), stream_out=stream_last, b_stages=1, a_stages=2))
+        if peel_first: run_slab(0, ms, load_init=True, b_stages=1, a_stages=2)
+        if kt_main > k_mid_start:
+          for s in loop((kt_main - k_mid_start) // ms):
+            run_slab(k_mid_start + s * ms, ms, b_stages=b_st, a_stages=a_st)
+        run_slab(kt_main, sl, load_init=has_init and not peel_first, stream_out=stream_last, b_stages=1, a_stages=2)
 
         if not stream_last:
           def write_out():
@@ -499,7 +456,7 @@ def make_gemm_4x4(
           if exact:
             write_out()
           else:
-            with on(active):
+            with when(active):
               write_out()
     return out
 
@@ -520,34 +477,33 @@ def make_gemm_4x4_sum2(nc: int, *, out_dtype):
   """Fused 2-term dX GEMM: c = a0 @ b0^T + a1 @ b1^T in one L1 accumulator."""
   @kernel(cores=nc)
   def gemm_4x4_sum2(a0, b0, a1, b1, *, mb, nb, kt0, kt1, rm, rn, slab, folded, gc, gr, phases):
-    out = dram.alloc((mb, 4, nb, 4), out_dtype)
+    out = dram.empty((mb, 4, nb, 4, 16, 16), out_dtype)
     m_waves, n_waves, row, col, exact, coords = _gemm_topology(mb, nb, rm, rn, folded, gc, gr)
     ms, b_st, a_st, sl1 = _pick_gemm_schedule(kt1, rn, slab, False, False)
     ms0 = min(ms, kt0)
     kt1_main = kt1 - sl1
-    init_l1 = L1[Tile[out_dtype, rm, rn, 4, 4]]
 
     for wi in loop(m_waves):
       for wj in loop(n_waves):
         m, n, active = coords(wi, wj)
 
-        def run_tb(ax, bx, s0, size: int, prev, *, stream_out: bool = False, b_stages: int = 2, a_stages: int = 4):
-          s0_4 = s0 // 4
-          right = noc.read(bx[s0_4 : s0_4 + size // 4, n : n + rn], multicast=col, stages=b_stages)
-          for r in loop(rm):
-            left = noc.read(ax[m + r, :, s0 : s0 + size], multicast=row, stages=a_stages)
-            for j in loop(rn):
-              block = pack(_product4(left, right, j, size, phases, T_b=True, tilized_out=False), add=prev[r, j])
-              if stream_out:
-                _store_gemm_block(out, block, m, n, r, j, False)
-              yield block
+        acc_buf = l1.empty((rm, rn, 4, 4, 16, 16), out_dtype)
 
-        p0 = fold(kt0 // ms0, init_l1, lambda s, prev: run_tb(a0, b0, s * ms0, ms0, prev, b_stages=b_st, a_stages=a_st))
-        if kt1_main > 0:
-          p1 = fold(kt1_main // ms, p0, lambda s, prev: run_tb(a1, b1, s * ms, ms, prev, b_stages=b_st, a_stages=a_st))
-        else:
-          p1 = p0
-        acc_buf = fold(1, p1, lambda _, prev: run_tb(a1, b1, kt1_main, sl1, prev, stream_out=False, b_stages=1, a_stages=2))
+        def run_tb(ax, bx, s0, size: int, accumulate, *, b_stages=b_st, a_stages=a_st):
+          s0_4 = s0 // 4
+          right = bx[s0_4 : s0_4 + size // 4, n : n + rn].multicast(depth=b_stages, to=col)
+          for r in loop(rm):
+            left = ax[m + r, :, s0 : s0 + size].multicast(depth=a_stages, to=row)
+            for j in loop(rn):
+              acc = zeros((4, 4, 16, 16))
+              _product4(acc, left, right, j, size, phases, T_b=True, tilized_out=False)
+              acc.pack(to=acc_buf[r, j], add=accumulate)
+
+        for s in loop(kt0 // ms0): run_tb(a0, b0, s * ms0, ms0, s > 0)
+        if kt1_main:
+          for s in loop(kt1_main // ms): run_tb(a1, b1, s * ms, ms, True)
+        run_tb(a1, b1, kt1_main, sl1, True, b_stages=1, a_stages=2)
+
         def write_out():
           for r in loop(rm):
             for j in loop(rn):
@@ -555,7 +511,7 @@ def make_gemm_4x4_sum2(nc: int, *, out_dtype):
         if exact:
           write_out()
         else:
-          with on(active):
+          with when(active):
             write_out()
     return out
   return gemm_4x4_sum2
@@ -566,35 +522,34 @@ def make_gemm_4x4_sum3(nc: int, *, out_dtype):
   """Fused 3-term dX GEMM: c = a0 @ b0^T + a1 @ b1^T + a2 @ b2^T (e.g. Q+K+V bwd_dx)."""
   @kernel(cores=nc)
   def gemm_4x4_sum3(a0, b0, a1, b1, a2, b2, *, mb, nb, kt0, kt1, kt2, rm, rn, slab, folded, gc, gr, phases):
-    out = dram.alloc((mb, 4, nb, 4), out_dtype)
+    out = dram.empty((mb, 4, nb, 4, 16, 16), out_dtype)
     m_waves, n_waves, row, col, exact, coords = _gemm_topology(mb, nb, rm, rn, folded, gc, gr)
     ms, b_st, a_st, _ = _pick_gemm_schedule(kt0, rn, slab, False, False)
     ms0, ms1, sl2 = min(ms, kt0), min(ms, kt1), min(ms, kt2)
     kt2_main = kt2 - sl2
-    init_l1 = L1[Tile[out_dtype, rm, rn, 4, 4]]
 
     for wi in loop(m_waves):
       for wj in loop(n_waves):
         m, n, active = coords(wi, wj)
 
-        def run_tb(ax, bx, s0, size: int, prev, *, stream_out: bool = False, b_stages: int = 2, a_stages: int = 4):
-          s0_4 = s0 // 4
-          right = noc.read(bx[s0_4 : s0_4 + size // 4, n : n + rn], multicast=col, stages=b_stages)
-          for r in loop(rm):
-            left = noc.read(ax[m + r, :, s0 : s0 + size], multicast=row, stages=a_stages)
-            for j in loop(rn):
-              block = pack(_product4(left, right, j, size, phases, T_b=True, tilized_out=False), add=prev[r, j])
-              if stream_out:
-                _store_gemm_block(out, block, m, n, r, j, False)
-              yield block
+        acc_buf = l1.empty((rm, rn, 4, 4, 16, 16), out_dtype)
 
-        p0 = fold(kt0 // ms0, init_l1, lambda s, prev: run_tb(a0, b0, s * ms0, ms0, prev, b_stages=b_st, a_stages=a_st))
-        p1 = fold(kt1 // ms1, p0, lambda s, prev: run_tb(a1, b1, s * ms1, ms1, prev, b_stages=b_st, a_stages=a_st))
-        if kt2_main > 0:
-          p2 = fold(kt2_main // sl2, p1, lambda s, prev: run_tb(a2, b2, s * sl2, sl2, prev, b_stages=b_st, a_stages=a_st))
-        else:
-          p2 = p1
-        acc_buf = fold(1, p2, lambda _, prev: run_tb(a2, b2, kt2_main, sl2, prev, stream_out=False, b_stages=1, a_stages=2))
+        def run_tb(ax, bx, s0, size: int, accumulate, *, b_stages=b_st, a_stages=a_st):
+          s0_4 = s0 // 4
+          right = bx[s0_4 : s0_4 + size // 4, n : n + rn].multicast(depth=b_stages, to=col)
+          for r in loop(rm):
+            left = ax[m + r, :, s0 : s0 + size].multicast(depth=a_stages, to=row)
+            for j in loop(rn):
+              acc = zeros((4, 4, 16, 16))
+              _product4(acc, left, right, j, size, phases, T_b=True, tilized_out=False)
+              acc.pack(to=acc_buf[r, j], add=accumulate)
+
+        for s in loop(kt0 // ms0): run_tb(a0, b0, s * ms0, ms0, s > 0)
+        for s in loop(kt1 // ms1): run_tb(a1, b1, s * ms1, ms1, True)
+        if kt2_main:
+          for s in loop(kt2_main // sl2): run_tb(a2, b2, s * sl2, sl2, True)
+        run_tb(a2, b2, kt2_main, sl2, True, b_stages=1, a_stages=2)
+
         def write_out():
           for r in loop(rm):
             for j in loop(rn):
@@ -602,7 +557,7 @@ def make_gemm_4x4_sum3(nc: int, *, out_dtype):
         if exact:
           write_out()
         else:
-          with on(active):
+          with when(active):
             write_out()
     return out
   return gemm_4x4_sum3
@@ -626,36 +581,32 @@ def make_gemm_small(
 
   def _body(a, b, third_buf, *, mt: int, kt: int, nb: int, phases: int):
     if add_out or write_to:
-      out = dram.update(third_buf)
+      out = third_buf
     else:
-      out = dram.alloc((nb, mt, 4) if tilized_out else (mt, nb, 4), out_dtype)
+      out = dram.empty((nb, mt, 4, 16, 16) if tilized_out else (mt, nb, 4, 16, 16), out_dtype)
 
     for idx in shard(mt * nb):
       idx = idx.clamp(0, mt * nb - 1)
       m, n = idx // nb, idx % nb
       if has_init:
-        src_row = third_buf[n, m] if tilized_out else third_buf[m, n]
-        acc0 = unpack.dst(noc.read(src_row))
+        acc = var((third_buf[n, m] if tilized_out else third_buf[m, n]).read().unpack_dst())
       else:
-        acc0 = dst.zeros((4,))
-
-      def k_step(k, acc):
-        left_raw = noc.read(a[k, m] if tilized_out else a[m, k], stages=4)
-        left_l1 = pack(unpack.dst(left_raw, T=True), dtype=bf16) if (tilized_out and not transposed_faces) else left_raw
+        acc = zeros((4, 16, 16))
+      for k in loop(kt):
+        left = (a[k, m] if tilized_out else a[m, k]).read(depth=4)
+        if tilized_out and not transposed_faces:
+          left = left.unpack_dst(T=True).pack(bf16)
         if T_b:
-          w_l1 = noc.read(b[k // 4, n], stages=4)
-          right = unpack.a(w_l1[:, k % 4], T=True)
+          right = b[k // 4, n].read(depth=4)[:, k % 4].unpack_a(T=True)
         elif tilized_out:
-          right = unpack.a(noc.read(b[k, n], stages=4))
+          right = b[k, n].read(depth=4).unpack_a()
         else:
-          right = unpack.a(noc.read(b[n, k], stages=4))
-        return fpu.mvmul(acc, unpack.b(left_l1), right, fidelity=phases)
-
-      res = fold(kt, acc0, k_step)
+          right = b[n, k].read(depth=4).unpack_a()
+        acc.mvmul(left.unpack_b(), right, fidelity=phases)
       if tilized_out:
-        out[n, m] = pack(res, dtype=out_dtype)
+        out[n, m] = acc.pack(out_dtype)
       else:
-        out[m, n] = pack(res, dtype=out_dtype)
+        out[m, n] = acc.pack(out_dtype)
     return out
 
   if has_third:
@@ -676,27 +627,28 @@ def make_gemm_small(
 @functools.cache
 def make_rmsnorm_fwd(nc: int, *, save_transpose: bool = False):
   @kernel(cores=nc)
-  def rmsnorm_fwd(x: Tile[f32, "mt", "groups", 4], gamma: Row[f32, "groups", 4], *, eps: float):
-    mt, groups, _ = x.tiles
-    y = dram.alloc((mt, groups, 4), bf16)
-    scales = dram.alloc((mt,), f32)
-    saved = dram.alloc((mt, groups, 4), bf16) if save_transpose else None
-    g = noc.read(gamma, multicast=all_cores())
+  def rmsnorm_fwd(x: dram(("mt", "groups", 4, 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32), *, eps: float):
+    mt, groups, _ = x.shape[:-2]
+    y = dram.empty((mt, groups, 4, 16, 16), bf16)
+    scales = dram.empty((mt, 16, 16), f32)
+    saved = dram.empty((mt, groups, 4, 16, 16), bf16) if save_transpose else None
+    g = gamma.multicast(to=core.all)
     inv_d = 1.0 / (groups * 64)
     for m in shard(mt):
       m = m.clamp(0, mt - 1)
-      act = noc.read(x[m], stages=2)
-      ss4 = fold(groups, dst.zeros((4,)), lambda j, acc: acc + unpack.dst(act[j]) * unpack.dst(act[j]))
-      ss = sfpu.row_sum(ss4[0] + ss4[1] + ss4[2] + ss4[3])
+      act = x[m].read(depth=2)
+      ss4 = zeros((4, 16, 16))
+      for j in loop(groups): ss4 += act[j].unpack_dst() * act[j].unpack_dst()
+      ss = (ss4[0] + ss4[1] + ss4[2] + ss4[3]).sum(over=cols)
       rstd = rsqrt(ss * inv_d + eps)
-      rs_l1 = pack(rstd)
+      rs_l1 = rstd.pack()
       scales[m] = rs_l1
       for j in loop(groups):
-        yv = unpack.dst(act[j]) * unpack.dst(rs_l1) * unpack.dst(g[j]).bcast(rows)
-        y_l1 = pack(yv, dtype=bf16)
+        yv = act[j].unpack_dst() * rs_l1.unpack_dst() * g[j].unpack_dst().bcast(row=0)
+        y_l1 = yv.pack(bf16)
         y[m, j] = y_l1
         if save_transpose:
-          saved[m, j] = pack(unpack.dst(y_l1, T=True), dtype=bf16)
+          saved[m, j] = y_l1.unpack_dst(T=True).pack(bf16)
     return (y, scales, saved) if save_transpose else (y, scales)
   return rmsnorm_fwd
 
@@ -704,51 +656,49 @@ def make_rmsnorm_fwd(nc: int, *, save_transpose: bool = False):
 @functools.cache
 def make_rmsnorm_bwd_dx(nc: int, *, add_out: bool, for_gemm: bool = True):
   def _body(dy, x, scales, gamma, dx_in):
-    mt, groups, _ = x.tiles
-    dx = dram.update(dx_in) if add_out else dram.alloc((mt, groups, 4), f32)
-    partial = dram.alloc((mt, groups, 4), f32, face=1)
-    grad_bf16 = dram.alloc((mt, groups, 4), bf16) if for_gemm else None
-    g = noc.read(gamma, multicast=all_cores())
+    mt, groups, _ = x.shape[:-2]
+    dx = dx_in if add_out else dram.empty((mt, groups, 4, 16, 16), f32)
+    partial = dram.empty((mt, groups, 4, 1, 16), f32)
+    grad_bf16 = dram.empty((mt, groups, 4, 16, 16), bf16) if for_gemm else None
+    g = gamma.multicast(to=core.all)
     inv_d = 1.0 / (groups * 64)
     for m in shard(mt):
       m = m.clamp(0, mt - 1)
-      rs_l1 = noc.read(scales[m])
-      grads = noc.read(dy[m])
-      acts = noc.read(x[m])
-      dot4 = fold(
-        groups,
-        dst.zeros((4,)),
-        lambda j, acc: acc + unpack.dst(grads[j]) * unpack.dst(acts[j]) * unpack.dst(g[j]).bcast(rows),
-      )
-      dot = sfpu.row_sum(dot4[0] + dot4[1] + dot4[2] + dot4[3]) * inv_d
-      rs_v = unpack.dst(rs_l1)
-      corr_l1 = pack(rs_v * rs_v * rs_v * dot)
+      rs_l1 = scales[m].read()
+      grads = dy[m].read()
+      acts = x[m].read()
+      dot4 = zeros((4, 16, 16))
+      for j in loop(groups): dot4 += grads[j].unpack_dst() * acts[j].unpack_dst() * g[j].unpack_dst().bcast(row=0)
+      dot = (dot4[0] + dot4[1] + dot4[2] + dot4[3]).sum(over=cols) * inv_d
+      rs_v = rs_l1.unpack_dst()
+      corr_l1 = (rs_v * rs_v * rs_v * dot).pack()
       for j in loop(groups):
-        prod = unpack.dst(grads[j]) * unpack.dst(acts[j]) * unpack.dst(rs_l1)
-        partial[m, j] = pack(sfpu.sum(prod, over=rows))
-        term1_l1 = pack(unpack.dst(grads[j]) * unpack.dst(g[j]).bcast(rows) * unpack.dst(rs_l1))
-        v = unpack.dst(term1_l1) - unpack.dst(acts[j]) * unpack.dst(corr_l1)
+        prod = grads[j].unpack_dst() * acts[j].unpack_dst() * rs_l1.unpack_dst()
+        partial[m, j] = prod.sum(over=rows).pack()
+        term1_l1 = (grads[j].unpack_dst() * g[j].unpack_dst().bcast(row=0) * rs_l1.unpack_dst()).pack()
+        v = term1_l1.unpack_dst() - acts[j].unpack_dst() * corr_l1.unpack_dst()
         if add_out:
-          v_l1 = pack(v)
-          res = unpack.dst(v_l1) + unpack.dst(noc.read(dx_in[m, j]))
+          v_l1 = v.pack()
+          res = v_l1.unpack_dst() + dx_in[m, j].read().unpack_dst()
         else:
           res = v
-        dx_l1 = pack(res)
+        dx_l1 = res.pack()
         dx[m, j] = dx_l1
         if for_gemm:
-          grad_bf16[m, j] = pack(unpack.dst(dx_l1), dtype=bf16)
+          grad_bf16[m, j] = dx_l1.unpack_dst().pack(bf16)
     return (dx, partial, grad_bf16) if for_gemm else (dx, partial)
 
   if add_out:
     @kernel(cores=nc)
-    def rmsnorm_bwd_dx_add(dy: Tile[bf16 | f32, "mt", "groups", 4], x: Tile[f32, "mt", "groups", 4],
-                           scales: Tile[f32, "mt"], gamma: Row[f32, "groups", 4], dx_in: Tile[f32, "mt", "groups", 4]):
+    def rmsnorm_bwd_dx_add(dy: dram(("mt", "groups", 4, 16, 16), bf16 | f32), x: dram(("mt", "groups", 4, 16, 16), f32),
+                           scales: dram(("mt", 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32),
+                           dx_in: dram(("mt", "groups", 4, 16, 16), f32)):
       return _body(dy, x, scales, gamma, dx_in)
     return rmsnorm_bwd_dx_add
 
   @kernel(cores=nc)
-  def rmsnorm_bwd_dx(dy: Tile[bf16 | f32, "mt", "groups", 4], x: Tile[f32, "mt", "groups", 4],
-                     scales: Tile[f32, "mt"], gamma: Row[f32, "groups", 4]):
+  def rmsnorm_bwd_dx(dy: dram(("mt", "groups", 4, 16, 16), bf16 | f32), x: dram(("mt", "groups", 4, 16, 16), f32),
+                     scales: dram(("mt", 16, 16), f32), gamma: dram(("groups", 4, 1, 16), f32)):
     return _body(dy, x, scales, gamma, None)
   return rmsnorm_bwd_dx
 
@@ -756,14 +706,15 @@ def make_rmsnorm_bwd_dx(nc: int, *, add_out: bool, for_gemm: bool = True):
 @functools.cache
 def make_rmsnorm_bwd_dg(nc: int):
   @kernel(cores=nc)
-  def rmsnorm_bwd_dg(partial: Row[f32, "mt", "groups", 4], dgamma_in: Row[f32, "groups", 4]):
-    mt, groups, _ = partial.tiles
-    out = dram.update(dgamma_in)
+  def rmsnorm_bwd_dg(partial: dram(("mt", "groups", 4, 1, 16), f32), dgamma_in: dram(("groups", 4, 1, 16), f32)):
+    mt, groups, _ = partial.shape[:-2]
+    out = dgamma_in
     for idx in shard(groups * 4):
       idx = idx.clamp(0, groups * 4 - 1)
       g_i, di = idx // 4, idx % 4
-      acc = fold(mt, dst.zeros((), f32, face=1), lambda m, a: a + unpack.dst(noc.read(partial[m, g_i, di], stages=4)))
-      out[g_i, di] = pack(acc)
+      acc = zeros((1, 16), f32)
+      for m in loop(mt): acc += partial[m, g_i, di].read(depth=4).unpack_dst()
+      out[g_i, di] = acc.pack()
     return out
   return rmsnorm_bwd_dg
 
@@ -774,28 +725,29 @@ def make_rmsnorm_bwd_dg(nc: int):
 @functools.cache
 def make_rope(nc: int, *, inverse: bool, out_dtype=bf16):
   @kernel(cores=nc)
-  def rope_kernel(x: Tile[bf16 | f32, "bs", "st", "h", 2, "half"], cos: Tile[f32, "st", "half"], sin: Tile[f32, "st", "half"]):
-    bs, st, h_n, _, half = x.tiles
-    y = dram.alloc((bs * st * h_n, 2, half), out_dtype)
-    cos_l1 = noc.read(cos, multicast=all_cores()) if cos.nbytes <= 128 * 1024 else None
-    sin_l1 = noc.read(sin, multicast=all_cores()) if sin.nbytes <= 128 * 1024 else None
+  def rope_kernel(x: dram(("bs", "st", "h", 2, "half", 16, 16), bf16 | f32),
+                  cos: dram(("st", "half", 16, 16), f32), sin: dram(("st", "half", 16, 16), f32)):
+    bs, st, h_n, _, half = x.shape[:-2]
+    y = dram.empty((bs * st * h_n, 2, half, 16, 16), out_dtype)
+    cos_l1 = cos.multicast(to=core.all) if cos.nbytes <= 128 * 1024 else None
+    sin_l1 = sin.multicast(to=core.all) if sin.nbytes <= 128 * 1024 else None
     for idx in shard(bs * st * h_n):
       idx = idx.clamp(0, bs * st * h_n - 1)
       b = 0 if bs == 1 else idx // (st * h_n)
       rem = idx if bs == 1 else idx % (st * h_n)
       s, hi = rem // h_n, rem % h_n
-      xv = noc.read(x[b, s, hi], stages=2)
-      c_l1 = cos_l1[s] if cos_l1 is not None else noc.read(cos[s])
-      s_l1 = sin_l1[s] if sin_l1 is not None else noc.read(sin[s])
-      a, z = unpack.dst(xv[0]), unpack.dst(xv[1])
-      cv, sv = unpack.dst(c_l1), unpack.dst(s_l1)
+      xv = x[b, s, hi].read(depth=2)
+      c_l1 = cos_l1[s] if cos_l1 is not None else cos[s].read()
+      s_l1 = sin_l1[s] if sin_l1 is not None else sin[s].read()
+      a, z = xv[0].unpack_dst(), xv[1].unpack_dst()
+      cv, sv = c_l1.unpack_dst(), s_l1.unpack_dst()
       if inverse:
-        y0_l1 = pack(a * cv + z * sv)
-        y1 = unpack.dst(xv[1]) * unpack.dst(c_l1) - unpack.dst(xv[0]) * unpack.dst(s_l1)
+        y0_l1 = (a * cv + z * sv).pack()
+        y1 = xv[1].unpack_dst() * c_l1.unpack_dst() - xv[0].unpack_dst() * s_l1.unpack_dst()
       else:
-        y0_l1 = pack(a * cv - z * sv)
-        y1 = unpack.dst(xv[1]) * unpack.dst(c_l1) + unpack.dst(xv[0]) * unpack.dst(s_l1)
-      y[idx] = pack(dst.stack((unpack.dst(y0_l1), y1)), dtype=out_dtype)
+        y0_l1 = (a * cv - z * sv).pack()
+        y1 = xv[1].unpack_dst() * c_l1.unpack_dst() + xv[0].unpack_dst() * s_l1.unpack_dst()
+      y[idx] = stack(y0_l1.unpack_dst(), y1).pack(out_dtype)
     return y
   return rope_kernel
 
@@ -806,47 +758,54 @@ def make_rope(nc: int, *, inverse: bool, out_dtype=bf16):
 @functools.cache
 def make_attn_fwd(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
-  def attn_fwd(q: Tile[bf16, "bs", "st", "hq", "hdt"], k: Tile[bf16, "bs", "st", "hkv", "hdt"], v: Tile[bf16, "bs", "st", "hkv", "hdt"]):
-    bs, st, hq, hdt = q.tiles
-    hkv = k.tiles[2]
+  def attn_fwd(q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+               k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16), v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16)):
+    bs, st, hq, hdt = q.shape[:-2]
+    hkv = k.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    out = dram.alloc((bs, st, hq, hdt), bf16)
-    lse = dram.alloc((bs, st, hq), f32)
-    row_idx_l1 = pack(_row_idx_dst())
-    use_cond = st <= 64 and hdt <= 2
+    out = dram.empty((bs, st, hq, hdt, 16, 16), bf16)
+    lse = dram.empty((bs, st, hq, 16, 16), f32)
+    row_idx_l1 = _row_idx_dst().pack()
+    static_trips = st <= 64 and hdt <= 2
     cache_kv = (st * hdt * 512 <= 128 * 1024)
     for bh in shard(bs * hq):
       bh = bh.clamp(0, bs * hq - 1)
       b = 0 if bs == 1 else bh // hq
       h = bh if bs == 1 else bh % hq
       hk = h // grp
-      keys_l1 = noc.read(k[b, :, hk]) if cache_kv else None
-      vals_l1 = noc.read(v[b, :, hk]) if cache_kv else None
+      keys_l1 = k[b, :, hk].read() if cache_kv else None
+      vals_l1 = v[b, :, hk].read() if cache_kv else None
       for qt in loop(st):
-        qv = noc.read(q[b, qt, h], stages=2)
-
-        def step(kt, m, l, o):
-          def active():
-            kv = keys_l1[kt] if cache_kv else noc.read(k[b, kt, hk], stages=2)
-            vv = vals_l1[kt] if cache_kv else noc.read(v[b, kt, hk], stages=2)
-            dot = fold(hdt, dst.zeros(()), lambda d, a: fpu.mvmul(a, unpack.b(qv[d]), unpack.a(kv[d], T=True), fidelity=phases))
-            s_l1 = pack(dot * scale)
-            s_m_l1 = pack(cond(kt == qt, lambda: sfpu.map(lambda sv, r: where(r >= (lane() & 15).cast(f32), sv, -1e30), unpack.dst(s_l1), unpack.dst(row_idx_l1)), lambda: unpack.dst(s_l1)))
-            peak_l1 = pack(sfpu.maximum(m, sfpu.row_max(unpack.dst(s_m_l1))))
-            alpha_l1 = pack(exp(m - unpack.dst(peak_l1)))
-            p_raw_l1 = pack(exp(unpack.dst(s_m_l1) - unpack.dst(peak_l1)))
-            p_l1 = pack(cond(kt == qt, lambda: sfpu.map(lambda pv, r: where(r >= (lane() & 15).cast(f32), pv, 0.0), unpack.dst(p_raw_l1), unpack.dst(row_idx_l1)), lambda: unpack.dst(p_raw_l1)))
-            l_next_l1 = pack(l * unpack.dst(alpha_l1) + sfpu.row_sum(unpack.dst(p_l1)))
-            p_bf16 = pack(unpack.dst(p_l1), dtype=bf16)
-            o_next = fpu.mvmul(o * unpack.dst(alpha_l1), unpack.b(p_bf16), unpack.a(vv), fidelity=phases)
-            return unpack.dst(peak_l1), unpack.dst(l_next_l1), o_next
-
-          return cond(kt <= qt, active, lambda: (m, l, o)) if use_cond else active()
-
-        m, l, o = fold(st if use_cond else qt + 1, (dst.zeros(()) + (-1e30), dst.zeros(()), dst.zeros((hdt,))), step)
-        out[b, qt, h] = pack(o / l, dtype=bf16)
-        lse[b, qt, h] = pack(m + log(l))
+        qv = q[b, qt, h].read(depth=2)
+        # Online softmax over the key tiles: running row max, row sum and weighted values.
+        m, l, o = full((16, 16), -1e30), zeros((16, 16)), zeros((hdt, 16, 16))
+        for kt in loop(st if static_trips else qt + 1):
+          with when(kt <= qt) if static_trips else nullcontext():
+            kv = keys_l1[kt] if cache_kv else k[b, kt, hk].read(depth=2)
+            vv = vals_l1[kt] if cache_kv else v[b, kt, hk].read(depth=2)
+            dot = zeros((16, 16))
+            for d in loop(hdt): dot.mvmul(qv[d].unpack_b(), kv[d].unpack_a(T=True), fidelity=phases)
+            s_l1 = (dot * scale).pack()
+            s_m = var()
+            with when(kt == qt): s_m.set(_lower_triangle(s_l1.unpack_dst(), row_idx_l1.unpack_dst(), -1e30))
+            with otherwise(): s_m.set(s_l1.unpack_dst())
+            s_m_l1 = s_m.pack()
+            peak_l1 = maximum(m, s_m_l1.unpack_dst().max(over=cols)).pack()
+            alpha_l1 = exp(m - peak_l1.unpack_dst()).pack()
+            p_raw_l1 = exp(s_m_l1.unpack_dst() - peak_l1.unpack_dst()).pack()
+            p = var()
+            with when(kt == qt): p.set(_lower_triangle(p_raw_l1.unpack_dst(), row_idx_l1.unpack_dst(), 0.0))
+            with otherwise(): p.set(p_raw_l1.unpack_dst())
+            p_l1 = p.pack()
+            l_next_l1 = (l * alpha_l1.unpack_dst() + p_l1.unpack_dst().sum(over=cols)).pack()
+            p_bf16 = p_l1.unpack_dst().pack(bf16)
+            o *= alpha_l1.unpack_dst()
+            o.mvmul(p_bf16.unpack_b(), vv.unpack_a(), fidelity=phases)
+            m.set(peak_l1.unpack_dst())
+            l.set(l_next_l1.unpack_dst())
+        out[b, qt, h] = (o / l).pack(bf16)
+        lse[b, qt, h] = (m + log(l)).pack()
     return out, lse
   return attn_fwd
 
@@ -855,53 +814,55 @@ def make_attn_fwd(nc: int, *, phases: int = 3):
 def make_attn_bwd_dq(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
   def attn_bwd_dq(
-    q: Tile[bf16, "bs", "st", "hq", "hdt"],
-    k: Tile[bf16, "bs", "st", "hkv", "hdt"],
-    v: Tile[bf16, "bs", "st", "hkv", "hdt"],
-    o: Tile[bf16, "bs", "st", "hq", "hdt"],
-    do: Tile[bf16, "bs", "st", "hq", "hdt"],
-    lse: Tile[f32, "bs", "st", "hq"],
+    q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+    k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
+    v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
+    o: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+    do: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+    lse: dram(("bs", "st", "hq", 16, 16), f32),
   ):
-    bs, st, hq, hdt = q.tiles
-    hkv = k.tiles[2]
+    bs, st, hq, hdt = q.shape[:-2]
+    hkv = k.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    dq_out = dram.alloc((bs, st, hq, hdt), f32)
-    delta_out = dram.alloc((bs, st, hq), f32)
-    row_idx_l1 = pack(_row_idx_dst())
-    use_cond = st <= 64 and hdt <= 2
+    dq_out = dram.empty((bs, st, hq, hdt, 16, 16), f32)
+    delta_out = dram.empty((bs, st, hq, 16, 16), f32)
+    row_idx_l1 = _row_idx_dst().pack()
+    static_trips = st <= 64 and hdt <= 2
     cache_kv = (st * hdt * 512 <= 128 * 1024)
     for bh in shard(bs * hq):
       bh = bh.clamp(0, bs * hq - 1)
       b = 0 if bs == 1 else bh // hq
       h = bh if bs == 1 else bh % hq
       hk = h // grp
-      keys_l1 = noc.read(k[b, :, hk]) if cache_kv else None
-      vals_l1 = noc.read(v[b, :, hk]) if cache_kv else None
+      keys_l1 = k[b, :, hk].read() if cache_kv else None
+      vals_l1 = v[b, :, hk].read() if cache_kv else None
       for qt in loop(st):
-        qv = noc.read(q[b, qt, h], stages=2)
-        dov = noc.read(do[b, qt, h], stages=2)
-        ov = noc.read(o[b, qt, h], stages=2)
-        lv_l1 = noc.read(lse[b, qt, h], stages=2)
-        d_row = fold(hdt, dst.zeros(()), lambda d, a: a + sfpu.row_sum(unpack.dst(dov[d]) * unpack.dst(ov[d])))
-        d_l1 = pack(d_row)
+        qv = q[b, qt, h].read(depth=2)
+        dov = do[b, qt, h].read(depth=2)
+        ov = o[b, qt, h].read(depth=2)
+        lv_l1 = lse[b, qt, h].read(depth=2)
+        d_row = zeros((16, 16))
+        for d in loop(hdt): d_row += (dov[d].unpack_dst() * ov[d].unpack_dst()).sum(over=cols)
+        d_l1 = d_row.pack()
         delta_out[b, qt, h] = d_l1
-
-        def step(kt, dq):
-          def active():
-            kv = keys_l1[kt] if cache_kv else noc.read(k[b, kt, hk], stages=2)
-            vv = vals_l1[kt] if cache_kv else noc.read(v[b, kt, hk], stages=2)
-            s = fold(hdt, dst.zeros(()), lambda d, a: fpu.mvmul(a, unpack.b(qv[d]), unpack.a(kv[d], T=True), fidelity=phases)) * scale
-            p_raw = exp(s - unpack.dst(lv_l1))
-            p = cond(kt == qt, lambda: sfpu.map(lambda pv, r: where(r >= (lane() & 15).cast(f32), pv, 0.0), p_raw, unpack.dst(row_idx_l1)), lambda: p_raw)
-            p_l1 = pack(p)
-            dp = fold(hdt, dst.zeros(()), lambda d, a: fpu.mvmul(a, unpack.b(dov[d]), unpack.a(vv[d], T=True), fidelity=phases))
-            ds = unpack.dst(p_l1) * (dp - unpack.dst(d_l1)) * scale
-            return fpu.mvmul(dq, unpack.b(pack(ds, dtype=bf16)), unpack.a(kv), fidelity=phases)
-
-          return cond(kt <= qt, active, lambda: dq) if use_cond else active()
-
-        dq_out[b, qt, h] = pack(fold(st if use_cond else qt + 1, dst.zeros((hdt,)), step))
+        dq = zeros((hdt, 16, 16))
+        for kt in loop(st if static_trips else qt + 1):
+          with when(kt <= qt) if static_trips else nullcontext():
+            kv = keys_l1[kt] if cache_kv else k[b, kt, hk].read(depth=2)
+            vv = vals_l1[kt] if cache_kv else v[b, kt, hk].read(depth=2)
+            dot = zeros((16, 16))
+            for d in loop(hdt): dot.mvmul(qv[d].unpack_b(), kv[d].unpack_a(T=True), fidelity=phases)
+            p_raw = exp(dot * scale - lv_l1.unpack_dst())
+            p = var()
+            with when(kt == qt): p.set(_lower_triangle(p_raw, row_idx_l1.unpack_dst(), 0.0))
+            with otherwise(): p.set(p_raw)
+            p_l1 = p.pack()
+            dp = zeros((16, 16))
+            for d in loop(hdt): dp.mvmul(dov[d].unpack_b(), vv[d].unpack_a(T=True), fidelity=phases)
+            ds = p_l1.unpack_dst() * (dp - d_l1.unpack_dst()) * scale
+            dq.mvmul(ds.pack(bf16).unpack_b(), kv.unpack_a(), fidelity=phases)
+        dq_out[b, qt, h] = dq.pack()
     return dq_out, delta_out
   return attn_bwd_dq
 
@@ -910,58 +871,55 @@ def make_attn_bwd_dq(nc: int, *, phases: int = 3):
 def make_attn_bwd_dkv(nc: int, *, phases: int = 3):
   @kernel(cores=nc)
   def attn_bwd_dkv(
-    q: Tile[bf16, "bs", "st", "hq", "hdt"],
-    k: Tile[bf16, "bs", "st", "hkv", "hdt"],
-    v: Tile[bf16, "bs", "st", "hkv", "hdt"],
-    do: Tile[bf16, "bs", "st", "hq", "hdt"],
-    lse: Tile[f32, "bs", "st", "hq"],
-    delta: Tile[f32, "bs", "st", "hq"],
+    q: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+    k: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
+    v: dram(("bs", "st", "hkv", "hdt", 16, 16), bf16),
+    do: dram(("bs", "st", "hq", "hdt", 16, 16), bf16),
+    lse: dram(("bs", "st", "hq", 16, 16), f32),
+    delta: dram(("bs", "st", "hq", 16, 16), f32),
   ):
-    bs, st, hkv, hdt = k.tiles
-    hq = q.tiles[2]
+    bs, st, hkv, hdt = k.shape[:-2]
+    hq = q.shape[2]
     grp = hq // hkv
     scale = (hdt * 16) ** -0.5
-    dk_out = dram.alloc((bs, st, hkv, hdt), f32)
-    dv_out = dram.alloc((bs, st, hkv, hdt), bf16)
-    row_idx_l1 = pack(_row_idx_dst())
-    use_cond = st <= 64 and hdt <= 2
+    dk_out = dram.empty((bs, st, hkv, hdt, 16, 16), f32)
+    dv_out = dram.empty((bs, st, hkv, hdt, 16, 16), bf16)
+    row_idx_l1 = _row_idx_dst().pack()
+    static_trips = st <= 64 and hdt <= 2
     for bhk in shard(bs * hkv):
       bhk = bhk.clamp(0, bs * hkv - 1)
       b = 0 if bs == 1 else bhk // hkv
       hk = bhk if bs == 1 else bhk % hkv
       for kt in loop(st):
-        kv = noc.read(k[b, kt, hk], stages=2)
-        vv = noc.read(v[b, kt, hk], stages=2)
-
-        def head_step(g, dk, dv):
+        kv = k[b, kt, hk].read(depth=2)
+        vv = v[b, kt, hk].read(depth=2)
+        dk, dv = zeros((hdt, 16, 16)), zeros((hdt, 16, 16))
+        for g in loop(grp):
           h = hk * grp + g
-
-          def q_step(qi, dk_i, dv_i):
-            qt = qi if use_cond else kt + qi
-
-            def active():
-              qv = noc.read(q[b, qt, h], stages=2)
-              dov = noc.read(do[b, qt, h], stages=2)
-              lv_l1 = noc.read(lse[b, qt, h], stages=2)
-              d_l1 = noc.read(delta[b, qt, h], stages=2)
-              s = fold(hdt, dst.zeros(()), lambda d, a: fpu.mvmul(a, unpack.b(qv[d]), unpack.a(kv[d], T=True), fidelity=phases)) * scale
-              p_raw = exp(s - unpack.dst(lv_l1))
-              p = cond(kt == qt, lambda: sfpu.map(lambda pv, r: where(r >= (lane() & 15).cast(f32), pv, 0.0), p_raw, unpack.dst(row_idx_l1)), lambda: p_raw)
-              p_f32_l1 = pack(p)
-              p_bf16_l1 = pack(unpack.dst(p_f32_l1), dtype=bf16)
-              dp = fold(hdt, dst.zeros(()), lambda d, a: fpu.mvmul(a, unpack.b(dov[d]), unpack.a(vv[d], T=True), fidelity=phases))
-              ds = unpack.dst(p_f32_l1) * (dp - unpack.dst(d_l1)) * scale
-              pt = pack(unpack.dst(p_bf16_l1, T=True), dtype=bf16)
-              dst_t = pack(unpack.dst(pack(ds, dtype=bf16), T=True), dtype=bf16)
-              return fpu.mvmul(dk_i, unpack.b(dst_t), unpack.a(qv), fidelity=phases), fpu.mvmul(dv_i, unpack.b(pt), unpack.a(dov), fidelity=phases)
-
-            return cond(kt <= qt, active, lambda: (dk_i, dv_i)) if use_cond else active()
-
-          return fold(st if use_cond else st - kt, (dk, dv), q_step)
-
-        dk, dv = fold(grp, (dst.zeros((hdt,)), dst.zeros((hdt,))), head_step)
-        dk_out[b, kt, hk] = pack(dk)
-        dv_out[b, kt, hk] = pack(dv, dtype=bf16)
+          for qi in loop(st if static_trips else st - kt):
+            qt = qi if static_trips else kt + qi
+            with when(kt <= qt) if static_trips else nullcontext():
+              qv = q[b, qt, h].read(depth=2)
+              dov = do[b, qt, h].read(depth=2)
+              lv_l1 = lse[b, qt, h].read(depth=2)
+              d_l1 = delta[b, qt, h].read(depth=2)
+              dot = zeros((16, 16))
+              for d in loop(hdt): dot.mvmul(qv[d].unpack_b(), kv[d].unpack_a(T=True), fidelity=phases)
+              p_raw = exp(dot * scale - lv_l1.unpack_dst())
+              p = var()
+              with when(kt == qt): p.set(_lower_triangle(p_raw, row_idx_l1.unpack_dst(), 0.0))
+              with otherwise(): p.set(p_raw)
+              p_f32_l1 = p.pack()
+              p_bf16_l1 = p_f32_l1.unpack_dst().pack(bf16)
+              dp = zeros((16, 16))
+              for d in loop(hdt): dp.mvmul(dov[d].unpack_b(), vv[d].unpack_a(T=True), fidelity=phases)
+              ds = p_f32_l1.unpack_dst() * (dp - d_l1.unpack_dst()) * scale
+              pt = p_bf16_l1.unpack_dst(T=True).pack(bf16)
+              dst_t = ds.pack(bf16).unpack_dst(T=True).pack(bf16)
+              dk.mvmul(dst_t.unpack_b(), qv.unpack_a(), fidelity=phases)
+              dv.mvmul(pt.unpack_b(), dov.unpack_a(), fidelity=phases)
+        dk_out[b, kt, hk] = dk.pack()
+        dv_out[b, kt, hk] = dv.pack(bf16)
     return dk_out, dv_out
   return attn_bwd_dkv
 
@@ -972,16 +930,16 @@ def make_attn_bwd_dkv(nc: int, *, phases: int = 3):
 @functools.cache
 def make_swiglu_fwd(nc: int):
   @kernel(cores=nc)
-  def swiglu_fwd(gate: Tile[bf16, "mt", "g", 4], up: Tile[bf16, "mt", "g", 4]):
-    mt, grps, _ = gate.tiles
-    out = dram.alloc((mt * grps, 4), bf16)
+  def swiglu_fwd(gate: dram(("mt", "g", 4, 16, 16), bf16), up: dram(("mt", "g", 4, 16, 16), bf16)):
+    mt, grps, _ = gate.shape[:-2]
+    out = dram.empty((mt * grps, 4, 16, 16), bf16)
     for idx in shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
-      gv = unpack.dst(noc.read(gate[m, j], stages=2))
-      uv = unpack.dst(noc.read(up[m, j], stages=2))
-      out[idx] = pack(silu(gv) * uv, dtype=bf16)
+      gv = gate[m, j].read(depth=2).unpack_dst()
+      uv = up[m, j].read(depth=2).unpack_dst()
+      out[idx] = (silu(gv) * uv).pack(bf16)
     return out
   return swiglu_fwd
 
@@ -989,25 +947,26 @@ def make_swiglu_fwd(nc: int):
 @functools.cache
 def make_swiglu_bwd(nc: int):
   @kernel(cores=nc)
-  def swiglu_bwd(grad: Tile[bf16, "mt", "g", 4], gate: Tile[bf16, "mt", "g", 4], up: Tile[bf16, "mt", "g", 4]):
-    mt, grps, _ = gate.tiles
-    dg = dram.alloc((mt * grps, 4), bf16)
-    du = dram.alloc((mt * grps, 4), bf16)
-    act_t = dram.alloc((mt * grps, 4), bf16)
+  def swiglu_bwd(grad: dram(("mt", "g", 4, 16, 16), bf16),
+                 gate: dram(("mt", "g", 4, 16, 16), bf16), up: dram(("mt", "g", 4, 16, 16), bf16)):
+    mt, grps, _ = gate.shape[:-2]
+    dg = dram.empty((mt * grps, 4, 16, 16), bf16)
+    du = dram.empty((mt * grps, 4, 16, 16), bf16)
+    act_t = dram.empty((mt * grps, 4, 16, 16), bf16)
     for idx in shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
-      dal = noc.read(grad[m, j], stages=2)
-      gl = noc.read(gate[m, j], stages=2)
-      ul = noc.read(up[m, j], stages=2)
-      s_l1 = pack(sigmoid(unpack.dst(gl)))
-      gs_l1 = pack(unpack.dst(gl) * unpack.dst(s_l1))
-      du[idx] = pack(unpack.dst(dal) * unpack.dst(gs_l1), dtype=bf16)
-      sp_l1 = pack(unpack.dst(s_l1) * (1.0 + unpack.dst(gl) * (1.0 - unpack.dst(s_l1))))
-      dg[idx] = pack(unpack.dst(dal) * unpack.dst(ul) * unpack.dst(sp_l1), dtype=bf16)
-      act_l1 = pack(unpack.dst(gs_l1) * unpack.dst(ul), dtype=bf16)
-      act_t[idx] = pack(unpack.dst(act_l1, T=True), dtype=bf16)
+      dal = grad[m, j].read(depth=2)
+      gl = gate[m, j].read(depth=2)
+      ul = up[m, j].read(depth=2)
+      s_l1 = sigmoid(gl.unpack_dst()).pack()
+      gs_l1 = (gl.unpack_dst() * s_l1.unpack_dst()).pack()
+      du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(bf16)
+      sp_l1 = (s_l1.unpack_dst() * (1.0 + gl.unpack_dst() * (1.0 - s_l1.unpack_dst()))).pack()
+      dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(bf16)
+      act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(bf16)
+      act_t[idx] = act_l1.unpack_dst(T=True).pack(bf16)
     return dg, du, act_t
   return swiglu_bwd
 
@@ -1018,21 +977,21 @@ def make_swiglu_bwd(nc: int):
 @functools.cache
 def make_embed_fwd(nc: int):
   @kernel(cores=nc)
-  def embed_fwd(w_rows: Row[f32, "db", "vt", 4, 16], tokens: Row[i32, "mt"]):
-    db, vt, _, _ = w_rows.tiles
-    (mt,) = tokens.tiles
+  def embed_fwd(w_rows: dram(("db", "vt", 4, 16, 1, 16), f32), tokens: dram(("mt", 1, 16), i32)):
+    db, vt, _, _ = w_rows.shape[:-2]
+    (mt,) = tokens.shape[:-2]
     vocab = vt * 16
-    out = dram.alloc((mt, db, 4, 16), f32, face=1)
-    toks_all = noc.read(tokens, multicast=all_cores()) if tokens.nbytes <= 64 * 1024 else None
+    out = dram.empty((mt, db, 4, 16, 1, 16), f32)
+    toks_all = tokens.multicast(to=core.all) if tokens.nbytes <= 64 * 1024 else None
     for idx in shard(mt * db * 4):
       idx = idx.clamp(0, mt * db * 4 - 1)
       m = idx // (db * 4)
       rem = idx % (db * 4)
       d_blk, di = rem // 4, rem % 4
-      ids = toks_all[m] if toks_all is not None else noc.read(tokens[m])
+      ids = toks_all[m] if toks_all is not None else tokens[m].read()
       for r in loop(16):
-        tok = scalar(ids, r, clamp=(0, vocab - 1))
-        out[m, d_blk, di, r] = noc.read(w_rows[d_blk, tok // 16, di, tok % 16])
+        tok = ids.scalar(r, clamp=(0, vocab - 1))
+        out[m, d_blk, di, r] = w_rows[d_blk, tok // 16, di, tok % 16].read()
     return out
   return embed_fwd
 
@@ -1042,65 +1001,63 @@ def make_embed_bwd_dense(nc: int, *, phases: int = 3):
   """Exact, race-free, duplicate-token-safe FPU embedding gradient accumulation for small/medium vocab."""
   @kernel(cores=nc)
   def embed_bwd_dense(
-    dh: Tile[f32, "mt", "db", 4],
-    tokens: Row[i32, "mt"],
-    dw_in: Tile[f32, "db", "vt", 4],
-    v_bases: Row[f32, "vt"],
+    dh: dram(("mt", "db", 4, 16, 16), f32),
+    tokens: dram(("mt", 1, 16), i32),
+    dw_in: dram(("db", "vt", 4, 16, 16), f32),
+    v_bases: dram(("vt", 1, 16), f32),
   ):
-    mt, db, _ = dh.tiles
-    vt = dw_in.tiles[1]
-    dw_out = dram.update(dw_in)
-    toks_all = noc.read(tokens, multicast=all_cores())
-    vb_all = noc.read(v_bases, multicast=all_cores())
-    row_idx_l1 = pack(_row_idx_dst())
+    mt, db, _ = dh.shape[:-2]
+    vt = dw_in.shape[1]
+    dw_out = dw_in
+    toks_all = tokens.multicast(to=core.all)
+    vb_all = v_bases.multicast(to=core.all)
+    row_idx_l1 = _row_idx_dst().pack()
     for idx in shard(db * vt * 4):
       idx = idx.clamp(0, db * vt * 4 - 1)
       d_blk = idx // (vt * 4)
       rem = idx % (vt * 4)
       v_tile, di = rem // 4, rem % 4
-      v_row_l1 = pack(unpack.dst(vb_all[v_tile]).bcast(rows) + unpack.dst(row_idx_l1))
-      acc0 = unpack.dst(noc.read(dw_in[d_blk, v_tile, di]))
-
-      def m_step(m, acc):
-        tok_f = sfpu.map(lambda t: t.cast(f32), unpack.dst(toks_all[m])).bcast(rows)
-        mask = sfpu.map(lambda vr, tr: where(vr == tr, 1.0, 0.0), unpack.dst(v_row_l1), tok_f)
-        mask_l1 = pack(mask, dtype=bf16)
-        dh_l1 = pack(unpack.dst(noc.read(dh[m, d_blk, di], stages=2)), dtype=bf16)
-        return fpu.mvmul(acc, unpack.b(mask_l1), unpack.a(dh_l1), fidelity=phases)
-
-      dw_out[d_blk, v_tile, di] = pack(fold(mt, acc0, m_step))
+      v_row_l1 = (vb_all[v_tile].unpack_dst().bcast(row=0) + row_idx_l1.unpack_dst()).pack()
+      acc = var(dw_in[d_blk, v_tile, di].read().unpack_dst())
+      for m in loop(mt):
+        tok_f = toks_all[m].unpack_dst().cast(f32).bcast(row=0)
+        mask = where(v_row_l1.unpack_dst() == tok_f, 1.0, 0.0)
+        mask_l1 = mask.pack(bf16)
+        dh_l1 = dh[m, d_blk, di].read(depth=2).unpack_dst().pack(bf16)
+        acc.mvmul(mask_l1.unpack_b(), dh_l1.unpack_a(), fidelity=phases)
+      dw_out[d_blk, v_tile, di] = acc.pack()
     return dw_out
   return embed_bwd_dense
 
 
 @functools.cache
 def make_embed_bwd_sparse(nc: int):
-  """O(T * D) race-free embedding gradient scatter-add using dram.update + scalar + self-send DMA drain."""
+  """O(T * D) race-free embedding gradient scatter-add using scalar indexing and a self-send DMA drain."""
   @kernel(cores=nc)
   def embed_bwd_sparse(
-    dh_rows: Row[f32, "mt", "db", 4, 16],
-    tokens: Row[i32, "mt"],
-    dw_rows: Row[f32, "db", "vt", 4, 16],
-    zero_i32: Row[i32],
+    dh_rows: dram(("mt", "db", 4, 16, 1, 16), f32),
+    tokens: dram(("mt", 1, 16), i32),
+    dw_rows: dram(("db", "vt", 4, 16, 1, 16), f32),
+    zero_i32: dram((1, 1, 16), i32),
   ):
-    mt, db, _, _ = dh_rows.tiles
-    vt = dw_rows.tiles[1]
+    mt, db, _, _ = dh_rows.shape[:-2]
+    vt = dw_rows.shape[1]
     vocab = vt * 16
-    dw_out = dram.update(dw_rows)
-    toks_all = noc.read(tokens, multicast=all_cores()) if tokens.nbytes <= 64 * 1024 else None
-    z_l1 = noc.read(zero_i32, multicast=all_cores())
+    dw_out = dw_rows
+    toks_all = tokens.multicast(to=core.all) if tokens.nbytes <= 64 * 1024 else None
+    z_l1 = zero_i32.multicast(to=core.all)
     for d in shard(db * 4):
       d_blk, di = d // 4, d % 4
       for m in loop(mt):
-        ids = toks_all[m] if toks_all is not None else noc.read(tokens[m], stages=2)
+        ids = toks_all[m] if toks_all is not None else tokens[m].read(depth=2)
         for r in loop(16):
-          ack = noc.send(z_l1, peer=(core.x, core.y))
-          z_sync = scalar(ack, 0, clamp=(0, 1))
-          tok = (scalar(ids, r, clamp=(0, vocab - 1)) + z_sync).clamp(0, vocab - 1)
+          ack = z_l1.send(to=(core.x, core.y))
+          z_sync = ack.scalar(0, clamp=(0, 1))
+          tok = (ids.scalar(r, clamp=(0, vocab - 1)) + z_sync).clamp(0, vocab - 1)
           vt_i, vr_i = tok // 16, tok % 16
-          cur = unpack.dst(noc.read(dw_rows[d_blk, vt_i, di, vr_i], stages=1))
-          grad = unpack.dst(noc.read(dh_rows[m, d_blk, di, r], stages=1))
-          dw_out[d_blk, vt_i, di, vr_i] = pack(cur + grad)
+          cur = dw_rows[d_blk, vt_i, di, vr_i].read(depth=1).unpack_dst()
+          grad = dh_rows[m, d_blk, di, r].read(depth=1).unpack_dst()
+          dw_out[d_blk, vt_i, di, vr_i] = (cur + grad).pack()
     return dw_out
   return embed_bwd_sparse
 
@@ -1112,41 +1069,39 @@ def make_embed_bwd_sparse(nc: int):
 def make_ce_stats_part(nc: int):
   @kernel(cores=nc)
   def ce_stats_part(
-    logits: Tile[bf16 | f32, "ct", "vt"],
-    targets: Tile[i32, "ct"],
-    split_offs: Row[f32, "v_splits"],
-    k_offs: Row[f32, "count"],
+    logits: dram(("ct", "vt", 16, 16), bf16 | f32),
+    targets: dram(("ct", 16, 16), i32),
+    split_offs: dram(("v_splits", 1, 16), f32),
+    k_offs: dram(("count", 1, 16), f32),
   ):
-    ct, vt = logits.tiles
-    (v_splits,) = split_offs.tiles
-    (count,) = k_offs.tiles
+    ct, vt = logits.shape[:-2]
+    (v_splits,) = split_offs.shape[:-2]
+    (count,) = k_offs.shape[:-2]
     assert vt == v_splits * count
-    out_max = dram.alloc((ct * v_splits,), f32)
-    out_sum = dram.alloc((ct * v_splits,), f32)
-    out_tgt = dram.alloc((ct * v_splits,), f32)
-    split_l1 = noc.read(split_offs, multicast=all_cores())
-    k_l1 = noc.read(k_offs, multicast=all_cores())
+    out_max = dram.empty((ct * v_splits, 16, 16), f32)
+    out_sum = dram.empty((ct * v_splits, 16, 16), f32)
+    out_tgt = dram.empty((ct * v_splits, 16, 16), f32)
+    split_l1 = split_offs.multicast(to=core.all)
+    k_l1 = k_offs.multicast(to=core.all)
     for idx in shard(ct * v_splits):
       idx = idx.clamp(0, ct * v_splits - 1)
       t, vs = idx // v_splits, idx % v_splits
-      lbl_f32 = sfpu.map(lambda l: l.cast(f32), unpack.dst(noc.read(targets[t])))
-      lbl_rel_l1 = pack(lbl_f32 - unpack.dst(split_l1[vs]).bcast(rows))
-
-      def pass1(k, mx, tgt):
-        v = unpack.dst(noc.read(logits[t, vs * count + k], stages=4))
-        col_id = unpack.dst(k_l1[k]).bcast(rows)
-        tgt_hit = sfpu.map(lambda l, cid, vv: where(l == cid, vv, 0.0), unpack.dst(lbl_rel_l1), col_id, v)
-        return sfpu.maximum(mx, v), tgt + tgt_hit
-
-      mx_tile, tgt_tile = fold(count, (dst.zeros(()) + (-1e30), dst.zeros(())), pass1)
-      m_l1 = pack(sfpu.row_max(mx_tile))
-      tgt_l1 = pack(sfpu.row_sum(tgt_tile))
-
-      def pass2(k, acc):
-        v = unpack.dst(noc.read(logits[t, vs * count + k], stages=4))
-        return acc + exp(v - unpack.dst(m_l1))
-
-      s_l1 = pack(sfpu.row_sum(fold(count, dst.zeros(()), pass2)))
+      lbl_f32 = targets[t].read().unpack_dst().cast(f32)
+      lbl_rel_l1 = (lbl_f32 - split_l1[vs].unpack_dst().bcast(row=0)).pack()
+      # Pass 1: the row max and the target logit.
+      mx, tgt = full((16, 16), -1e30), zeros((16, 16))
+      for k in loop(count):
+        v = logits[t, vs * count + k].read(depth=4).unpack_dst()
+        col_id = k_l1[k].unpack_dst().bcast(row=0)
+        tgt_hit = where(lbl_rel_l1.unpack_dst() == col_id, v, 0.0)
+        mx.set(maximum(mx, v))
+        tgt += tgt_hit
+      m_l1 = mx.max(over=cols).pack()
+      tgt_l1 = tgt.sum(over=cols).pack()
+      # Pass 2: the sum of exponentials below that max.
+      total = zeros((16, 16))
+      for k in loop(count): total += exp(logits[t, vs * count + k].read(depth=4).unpack_dst() - m_l1.unpack_dst())
+      s_l1 = total.sum(over=cols).pack()
       out_max[idx] = m_l1
       out_sum[idx] = s_l1
       out_tgt[idx] = tgt_l1
@@ -1158,29 +1113,29 @@ def make_ce_stats_part(nc: int):
 def make_ce_stats_merge(nc: int):
   @kernel(cores=nc)
   def ce_stats_merge(
-    max_part: Tile[f32, "ct_vs"],
-    sum_part: Tile[f32, "ct_vs"],
-    tgt_part: Tile[f32, "ct_vs"],
+    max_part: dram(("ct_vs", 16, 16), f32),
+    sum_part: dram(("ct_vs", 16, 16), f32),
+    tgt_part: dram(("ct_vs", 16, 16), f32),
     *,
     ct: int,
     v_splits: int,
   ):
-    lse_out = dram.alloc((ct,), f32)
-    loss_part = dram.alloc((ct,), f32, face=1)
+    lse_out = dram.empty((ct, 16, 16), f32)
+    loss_part = dram.empty((ct, 1, 16), f32)
     for t in shard(ct):
-      def step(vs, mx, total, target):
-        m = unpack.dst(noc.read(max_part[t * v_splits + vs], stages=2))
-        s = unpack.dst(noc.read(sum_part[t * v_splits + vs], stages=2))
-        v = unpack.dst(noc.read(tgt_part[t * v_splits + vs], stages=2))
-        new_m = sfpu.maximum(mx, m)
-        new_tot = total * exp(mx - new_m) + s * exp(m - new_m)
-        return new_m, new_tot, target + v
-
-      mx, total, target = fold(v_splits, (dst.zeros(()) + (-1e30), dst.zeros(()), dst.zeros(())), step)
+      mx, total, target = full((16, 16), -1e30), zeros((16, 16)), zeros((16, 16))
+      for vs in loop(v_splits):
+        m = max_part[t * v_splits + vs].read(depth=2).unpack_dst()
+        s = sum_part[t * v_splits + vs].read(depth=2).unpack_dst()
+        v = tgt_part[t * v_splits + vs].read(depth=2).unpack_dst()
+        peak = maximum(mx, m)
+        total.set(total * exp(mx - peak) + s * exp(m - peak))
+        mx.set(peak)
+        target += v
       lse = mx + log(total)
-      lse_l1 = pack(lse)
+      lse_l1 = lse.pack()
       lse_out[t] = lse_l1
-      loss_part[t] = pack(sfpu.sum(unpack.dst(lse_l1) - target, over=rows))
+      loss_part[t] = (lse_l1.unpack_dst() - target).sum(over=rows).pack()
     return lse_out, loss_part
   return ce_stats_merge
 
@@ -1189,156 +1144,144 @@ def make_ce_stats_merge(nc: int):
 def make_ce_dlogits(nc: int):
   @kernel(cores=nc)
   def ce_dlogits(
-    logits: Tile[bf16 | f32, "ct", "vt"],
-    targets: Tile[i32, "ct"],
-    lse: Tile[f32, "ct"],
-    split_offs: Row[f32, "v_splits"],
-    k_offs: Row[f32, "count"],
+    logits: dram(("ct", "vt", 16, 16), bf16 | f32),
+    targets: dram(("ct", 16, 16), i32),
+    lse: dram(("ct", 16, 16), f32),
+    split_offs: dram(("v_splits", 1, 16), f32),
+    k_offs: dram(("count", 1, 16), f32),
     *,
     total_tokens: int,
   ):
-    ct, vt = logits.tiles
-    (v_splits,) = split_offs.tiles
-    (count,) = k_offs.tiles
+    ct, vt = logits.shape[:-2]
+    (v_splits,) = split_offs.shape[:-2]
+    (count,) = k_offs.shape[:-2]
     assert vt == v_splits * count
     inv_tok = 1.0 / total_tokens
-    out = dram.alloc((ct * v_splits, count), bf16)
-    split_l1 = noc.read(split_offs, multicast=all_cores())
-    k_l1 = noc.read(k_offs, multicast=all_cores())
+    out = dram.empty((ct * v_splits, count, 16, 16), bf16)
+    split_l1 = split_offs.multicast(to=core.all)
+    k_l1 = k_offs.multicast(to=core.all)
     for idx in shard(ct * v_splits):
       idx = idx.clamp(0, ct * v_splits - 1)
       t, vs = idx // v_splits, idx % v_splits
-      lbl_f32 = sfpu.map(lambda l: l.cast(f32), unpack.dst(noc.read(targets[t])))
-      lbl_rel_l1 = pack(lbl_f32 - unpack.dst(split_l1[vs]).bcast(rows))
-      lse_l1 = noc.read(lse[t])
+      lbl_f32 = targets[t].read().unpack_dst().cast(f32)
+      lbl_rel_l1 = (lbl_f32 - split_l1[vs].unpack_dst().bcast(row=0)).pack()
+      lse_l1 = lse[t].read()
       for k in loop(count):
-        v = unpack.dst(noc.read(logits[t, vs * count + k], stages=4))
-        p = exp(v - unpack.dst(lse_l1))
-        col_id = unpack.dst(k_l1[k]).bcast(rows)
-        grad = sfpu.map(lambda l, cid, pv: where(l == cid, pv - 1.0, pv) * inv_tok, unpack.dst(lbl_rel_l1), col_id, p)
-        out[idx, k] = pack(grad, dtype=bf16)
+        v = logits[t, vs * count + k].read(depth=4).unpack_dst()
+        p = exp(v - lse_l1.unpack_dst())
+        col_id = k_l1[k].unpack_dst().bcast(row=0)
+        grad = where(lbl_rel_l1.unpack_dst() == col_id, p - 1.0, p) * inv_tok
+        out[idx, k] = grad.pack(bf16)
     return out
   return ce_dlogits
 
 
 @kernel(cores=1)
-def sum_loss(parts: Row[f32, "mt"]):
-  (mt,) = parts.tiles
-  out = dram.alloc((1,), f32, face=1)
-  x = noc.read(parts)
-  total = fold(mt, dst.zeros((), f32, face=1), lambda i, acc: acc + unpack.dst(x[i]))
-  out[0] = pack(total * (1.0 / (mt * 16)))
+def sum_loss(parts: dram(("mt", 1, 16), f32)):
+  (mt,) = parts.shape[:-2]
+  out = dram.empty((1, 1, 16), f32)
+  x = parts.read()
+  total = zeros((1, 16), f32)
+  for i in loop(mt): total += x[i].unpack_dst()
+  out[0] = (total * (1.0 / (mt * 16))).pack()
   return out
 
 
 @kernel(cores=1)
-def copy_loss_chunk(src: Row[f32, "ct"], dst_all: Row[f32, "chunks", "ct"], *, chunk_idx: int):
-  out = dram.update(dst_all)
-  out[chunk_idx] = noc.read(src)
+def copy_loss_chunk(src: dram(("ct", 1, 16), f32), dst_all: dram(("chunks", "ct", 1, 16), f32), *, chunk_idx: int):
+  out = dst_all
+  out[chunk_idx] = src.read()
   return out
 
 
-# ***** In-Place AdamW Optimizer & 2-Card DDP All-Reduce (dram.update + noc.exchange) *****
+# ***** In-Place AdamW Optimizer & 2-Card DDP All-Reduce *****
 
 
 @kernel(cores=1)
-def adam_schedule(opt: Row[f32], *, b1: float, b2: float):
-  """Advance AdamW bias-correction powers in-place on device via dram.update(opt).
+def adam_schedule(opt: dram((1, 1, 16), f32), *, b1: float, b2: float):
+  """Advance AdamW bias-correction powers in-place on device in opt.
 
   Lanes: [0]=b1^t, [1]=b2^t, [2]=lr, [3]=1/(1-b1^t), [4]=1/(1-b2^t), [5]=lr/(1-b1^t).
   """
-  out = dram.update(opt)
-  x = noc.read(opt)
-  db1_l1 = pack(x.elem[0] * b1)
-  db2_l1 = pack(x.elem[1] * b2)
-  lr_l1 = pack(x.elem[2])
-  bc1_l1 = pack(1.0 / (1.0 - unpack.dst(db1_l1)))
-  bc2_l1 = pack(1.0 / (1.0 - unpack.dst(db2_l1)))
-  step_l1 = pack(unpack.dst(lr_l1) * unpack.dst(bc1_l1))
-  r0_l1 = pack(
-    sfpu.map(
-      lambda a, b, c: where(lane() == 0, a, where(lane() == 1, b, c)),
-      unpack.dst(db1_l1),
-      unpack.dst(db2_l1),
-      unpack.dst(lr_l1),
-    )
-  )
-  r1 = sfpu.map(
-    lambda base, d, e, f: where(lane() < 3, base, where(lane() == 3, d, where(lane() == 4, e, f))),
-    unpack.dst(r0_l1),
-    unpack.dst(bc1_l1),
-    unpack.dst(bc2_l1),
-    unpack.dst(step_l1),
-  )
-  out[0] = pack(r1)
+  out = opt
+  x = opt.read()
+  db1_l1 = (x.unpack_dst().bcast(col=0) * b1).pack()
+  db2_l1 = (x.unpack_dst().bcast(col=1) * b2).pack()
+  lr_l1 = x.unpack_dst().bcast(col=2).pack()
+  bc1_l1 = (1.0 / (1.0 - db1_l1.unpack_dst())).pack()
+  bc2_l1 = (1.0 / (1.0 - db2_l1.unpack_dst())).pack()
+  step_l1 = (lr_l1.unpack_dst() * bc1_l1.unpack_dst()).pack()
+  # Unpack every operand first: the lane selects after them are then one SFPU pass.
+  db1, db2, rate = db1_l1.unpack_dst(), db2_l1.unpack_dst(), lr_l1.unpack_dst()
+  r0_l1 = where(lane() == 0, db1, where(lane() == 1, db2, rate)).pack()
+  r0, bc1, bc2, step = r0_l1.unpack_dst(), bc1_l1.unpack_dst(), bc2_l1.unpack_dst(), step_l1.unpack_dst()
+  out[0] = where(lane() < 3, r0, where(lane() == 3, bc1, where(lane() == 4, bc2, step))).pack()
   return out
 
 
 @functools.cache
 def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool = False, wd: float = 0.0):
-  """In-place AdamW kernel using dram.update(p, m, v[, pb]) and optional noc.exchange() for 2-card DDP."""
+  """In-place AdamW kernel with optional exchange() for 2-card DDP."""
   def _body(p_in, g_in, m_in, v_in, opt, pb_in, *, b1: float, b2: float, eps: float):
-    count, sub, blk = p_in.tiles
-    p_out = dram.update(p_in)
-    m_out = dram.update(m_in)
-    v_out = dram.update(v_in)
-    pb_out = dram.update(pb_in) if is_matrix else None
+    count, sub, blk = p_in.shape[:-2]
+    p_out = p_in
+    m_out = m_in
+    v_out = v_in
+    pb_out = pb_in if is_matrix else None
 
-    sched = noc.read(opt, multicast=all_cores())
-    lr_d = sched.elem[2].bcast(rows) if is_matrix else sched.elem[2]
-    bc2_d = sched.elem[4].bcast(rows) if is_matrix else sched.elem[4]
-    step_d = sched.elem[5].bcast(rows) if is_matrix else sched.elem[5]
-    lr_l1 = pack(lr_d)
-    bc2_l1 = pack(bc2_d)
-    step_l1 = pack(step_d)
+    sched = opt.multicast(to=core.all)
+    def lane_of(i):  # one lane of the schedule, repeated over a parameter tile
+      v = sched.unpack_dst().bcast(col=i)
+      return v.bcast(row=0) if is_matrix else v
+    lr_d, bc2_d, step_d = lane_of(2), lane_of(4), lane_of(5)
+    lr_l1, bc2_l1, step_l1 = lr_d.pack(), bc2_d.pack(), step_d.pack()
     one_m_b1 = 1.0 - b1
     one_m_b2 = 1.0 - b2
 
     def update_chunk(j, local_g, peer_g):
-      pl = noc.read(p_in[j], stages=2)
-      ml = noc.read(m_in[j], stages=2)
-      vl = noc.read(v_in[j], stages=2)
+      pl = p_in[j].read(depth=2)
+      ml = m_in[j].read(depth=2)
+      vl = v_in[j].read(depth=2)
       for s in loop(sub):
-        dg = unpack.dst(local_g[s])
+        dg = local_g[s].unpack_dst()
         if ddp:
-          dg = (dg + unpack.dst(peer_g[s])) * 0.5
-        dg_l1 = pack(dg)
-        mu = unpack.dst(ml[s]) * b1 + unpack.dst(dg_l1) * one_m_b1
-        mu_l1 = pack(mu)
-        var = unpack.dst(vl[s]) * b2 + unpack.dst(dg_l1) * unpack.dst(dg_l1) * one_m_b2
-        var_l1 = pack(var)
-        denom_l1 = pack(sqrt(unpack.dst(var_l1) * unpack.dst(bc2_l1)) + eps)
-        wv = unpack.dst(pl[s])
+          dg = (dg + peer_g[s].unpack_dst()) * 0.5
+        dg_l1 = dg.pack()
+        mu = ml[s].unpack_dst() * b1 + dg_l1.unpack_dst() * one_m_b1
+        mu_l1 = mu.pack()
+        nu = vl[s].unpack_dst() * b2 + dg_l1.unpack_dst() * dg_l1.unpack_dst() * one_m_b2
+        nu_l1 = nu.pack()
+        denom_l1 = (sqrt(nu_l1.unpack_dst() * bc2_l1.unpack_dst()) + eps).pack()
+        wv = pl[s].unpack_dst()
         if wd != 0.0:
-          wv = wv * (1.0 - unpack.dst(lr_l1) * wd)
-        w_new = wv - (unpack.dst(mu_l1) * unpack.dst(step_l1)) / unpack.dst(denom_l1)
-        w_l1 = pack(w_new)
+          wv = wv * (1.0 - lr_l1.unpack_dst() * wd)
+        w_new = wv - (mu_l1.unpack_dst() * step_l1.unpack_dst()) / denom_l1.unpack_dst()
+        w_l1 = w_new.pack()
         p_out[j, s] = w_l1
         m_out[j, s] = mu_l1
-        v_out[j, s] = var_l1
+        v_out[j, s] = nu_l1
         if is_matrix:
-          pb_out[j, s] = pack(unpack.dst(w_l1), dtype=bf16)
+          pb_out[j, s] = w_l1.unpack_dst().pack(bf16)
 
     if ddp:
       waves = math.ceil(count / nc)
       for w_i in loop(waves):
         j = w_i * nc + core.id
         j_safe = where(j < count, j, 0)
-        local = noc.read(g_in[j_safe], stages=2)
+        local = g_in[j_safe].read(depth=2)
         if bf16_exch and is_matrix:
-          def to_bf16(_, prev):
-            for s in loop(sub):
-              yield pack(unpack.dst(local[s]), dtype=bf16, add=prev[s])
-          send_buf = fold(1, L1[Tile[bf16, sub, blk]], to_bf16)
+          send_buf = l1.empty((sub, blk, 16, 16), bf16)
+          for s in loop(sub):
+            local[s].unpack_dst().pack(to=send_buf[s], round=False)
         else:
           send_buf = local
-        peer = noc.exchange(send_buf)
-        with on(j < count):
+        peer = send_buf.exchange()
+        with when(j < count):
           update_chunk(j, local, peer)
     else:
       for j in shard(count):
         j = j.clamp(0, count - 1)
-        local = noc.read(g_in[j], stages=2)
+        local = g_in[j].read(depth=2)
         update_chunk(j, local, None)
 
     return (p_out, m_out, v_out, pb_out) if is_matrix else (p_out, m_out, v_out)
@@ -1346,12 +1289,12 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
   if is_matrix:
     @kernel(cores=nc)
     def adamw_matrix(
-      p_in: Tile[f32, "count", "sub", "blk"],
-      g_in: Tile[f32, "count", "sub", "blk"],
-      m_in: Tile[f32, "count", "sub", "blk"],
-      v_in: Tile[f32, "count", "sub", "blk"],
-      opt: Row[f32],
-      pb_in: Tile[bf16, "count", "sub", "blk"],
+      p_in: dram(("count", "sub", "blk", 16, 16), f32),
+      g_in: dram(("count", "sub", "blk", 16, 16), f32),
+      m_in: dram(("count", "sub", "blk", 16, 16), f32),
+      v_in: dram(("count", "sub", "blk", 16, 16), f32),
+      opt: dram((1, 1, 16), f32),
+      pb_in: dram(("count", "sub", "blk", 16, 16), bf16),
       *,
       b1: float,
       b2: float,
@@ -1362,11 +1305,11 @@ def make_adamw(nc: int, *, is_matrix: bool, ddp: bool = False, bf16_exch: bool =
 
   @kernel(cores=nc)
   def adamw_norm(
-    p_in: Row[f32, "count", "sub", "blk"],
-    g_in: Row[f32, "count", "sub", "blk"],
-    m_in: Row[f32, "count", "sub", "blk"],
-    v_in: Row[f32, "count", "sub", "blk"],
-    opt: Row[f32],
+    p_in: dram(("count", "sub", "blk", 1, 16), f32),
+    g_in: dram(("count", "sub", "blk", 1, 16), f32),
+    m_in: dram(("count", "sub", "blk", 1, 16), f32),
+    v_in: dram(("count", "sub", "blk", 1, 16), f32),
+    opt: dram((1, 1, 16), f32),
     *,
     b1: float,
     b2: float,
@@ -1406,10 +1349,10 @@ class _OfflineGraph:
     ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
     upd = dict(p.updates)
     out = tuple(
-      ins[upd[i]] if i in upd else Buffer(x.shape or (1,), x.dtype, face=x.rows, valid=x.valid)
+      ins[upd[i]] if i in upd else x.buffer()
       for i, x in enumerate(p.outputs)
     )
-    return out[0] if len(out) == 1 else out
+    return p.result(out)
 
 
 # =============================================================================
@@ -1417,28 +1360,28 @@ class _OfflineGraph:
 # =============================================================================
 
 
-def _buf_f32(arr: np.ndarray, shape, device=0, *, face=16) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), f32, device=device, shape=shape, face=face)
+def _buf_f32(arr: np.ndarray, shape, device=0) -> Buffer:
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), f32, device=device, shape=shape)
 
 
-def _buf_bf16(arr: np.ndarray, shape, device=0, *, face=16) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), bf16, device=device, shape=shape, face=face)
+def _buf_bf16(arr: np.ndarray, shape, device=0) -> Buffer:
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.float32), bf16, device=device, shape=shape)
 
 
-def _buf_i32(arr: np.ndarray, shape, device=0, *, face=16) -> Buffer:
-  return Buffer.from_numpy(np.ascontiguousarray(arr, np.int32), i32, device=device, shape=shape, face=face)
+def _buf_i32(arr: np.ndarray, shape, device=0) -> Buffer:
+  return Buffer.from_numpy(np.ascontiguousarray(arr, np.int32), i32, device=device, shape=shape)
 
 
-def _empty_buf(shape, dtype=f32, device=0, *, face=16, offline: bool = False) -> Buffer:
-  return Buffer(shape, dtype, face=face) if offline else Buffer.empty(shape, dtype, device=device, face=face)
+def _empty_buf(shape, dtype=f32, device=0, *, offline: bool = False) -> Buffer:
+  return Buffer(shape, dtype) if offline else Buffer.empty(shape, dtype, device=device)
 
 
-def _zeros_buf(shape, dtype=f32, device=0, *, face=16, offline: bool = False) -> Buffer:
-  return Buffer(shape, dtype, face=face) if offline else Buffer.zeros(shape, dtype, device=device, face=face)
+def _zeros_buf(shape, dtype=f32, device=0, *, offline: bool = False) -> Buffer:
+  return Buffer(shape, dtype) if offline else Buffer.zeros(shape, dtype, device=device)
 
 
 class MatrixParam:
-  """A 2D tilized parameter Tile[f32, nb, kt, 4] with BF16 compute shadow and optional shared dW."""
+  """A tiled FP32 matrix with BF16 compute shadow and optional shared dW."""
 
   def __init__(
     self,
@@ -1454,7 +1397,7 @@ class MatrixParam:
     self.kt, self.nt = k // 16, n // 16
     self.kb, self.nb = k // 64, n // 64
     self.n_tiles = self.kt * self.nt
-    tshape = (self.nb, self.kt, 4)
+    tshape = (self.nb, self.kt, 4, 16, 16)
     if offline:
       self.w_f32 = Buffer(tshape, f32)
       self.w_bf16 = Buffer(tshape, bf16)
@@ -1467,7 +1410,7 @@ class MatrixParam:
       w_tiled = tile_weight(init.astype(np.float32, copy=False))
       self.w_f32 = _buf_f32(w_tiled, tshape, device=device)
       self.w_bf16 = _buf_bf16(w_tiled, tshape, device=device)
-    self.dw = _empty_buf(tshape, f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(*tshape)
+    self.dw = _empty_buf(tshape, f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
     self.m = _zeros_buf(tshape, f32, device=device, offline=offline)
     self.v = _zeros_buf(tshape, f32, device=device, offline=offline)
 
@@ -1479,7 +1422,7 @@ class MatrixParam:
 
 
 class NormParam:
-  """A 1D RMSNorm parameter Row[f32, dt] in FP32."""
+  """An FP32 RMSNorm vector."""
 
   def __init__(
     self,
@@ -1491,17 +1434,17 @@ class NormParam:
     offline: bool = False,
   ):
     self.d, self.n_tiles = d, d // 16
-    tshape = (self.n_tiles,)
+    tshape = (self.n_tiles, 1, 16)
     if offline:
-      self.w = Buffer(tshape, f32, face=1)
+      self.w = Buffer(tshape, f32)
     elif copy_from is not None:
-      self.w = _buf_f32(copy_from.w.numpy(raw=True), tshape, device=device, face=1)
+      self.w = _buf_f32(copy_from.w.numpy(raw=True), tshape, device=device)
     else:
       arr = np.ones((self.n_tiles, 1, 16), np.float32) if init is None else init.reshape(self.n_tiles, 1, 16)
-      self.w = _buf_f32(arr, tshape, device=device, face=1)
-    self.dw = _empty_buf(tshape, f32, device=device, face=1, offline=offline) if shared_dw is None else shared_dw.view(*tshape, face=1)
-    self.m = _zeros_buf(tshape, f32, device=device, face=1, offline=offline)
-    self.v = _zeros_buf(tshape, f32, device=device, face=1, offline=offline)
+      self.w = _buf_f32(arr, tshape, device=device)
+    self.dw = _empty_buf(tshape, f32, device=device, offline=offline) if shared_dw is None else shared_dw.view(tshape)
+    self.m = _zeros_buf(tshape, f32, device=device, offline=offline)
+    self.v = _zeros_buf(tshape, f32, device=device, offline=offline)
 
 
 @dataclass
@@ -1640,11 +1583,11 @@ class Llama3Trainer:
     self._shared_dw: dict[str, Buffer] | None = None
     if fused_opt:
       self._shared_dw = dict(
-        dd=_empty_buf((cfg.db, cfg.dt, 4), f32, device=dev, offline=offline),
-        dkv=_empty_buf((cfg.kvb, cfg.dt, 4), f32, device=dev, offline=offline),
-        df=_empty_buf((cfg.fb, cfg.dt, 4), f32, device=dev, offline=offline),
-        fd=_empty_buf((cfg.db, cfg.ft, 4), f32, device=dev, offline=offline),
-        norm=_empty_buf((cfg.dt,), f32, device=dev, face=1, offline=offline),
+        dd=_empty_buf((cfg.db, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
+        dkv=_empty_buf((cfg.kvb, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
+        df=_empty_buf((cfg.fb, cfg.dt, 4, 16, 16), f32, device=dev, offline=offline),
+        fd=_empty_buf((cfg.db, cfg.ft, 4, 16, 16), f32, device=dev, offline=offline),
+        norm=_empty_buf((cfg.dt, 1, 16), f32, device=dev, offline=offline),
       )
 
     self.embed = MatrixParam(
@@ -1665,30 +1608,30 @@ class Llama3Trainer:
     # Adam schedule state, RoPE tables, CE index tables, and embedding scratch tables
     self.use_dense_embed_bwd = (cfg.vt * self.mt) <= 4096
     if offline:
-      self.opt_state = Buffer((1,), f32, face=1)
-      self.cos_tab = Buffer((self.st, cfg.hdt // 2), f32)
-      self.sin_tab = Buffer((self.st, cfg.hdt // 2), f32)
-      self.ce_split_offs = Buffer((self.v_splits,), f32, face=1)
-      self.ce_k_offs = Buffer((self.v_count,), f32, face=1)
-      self.embed_v_bases = Buffer((cfg.vt,), f32, face=1) if self.use_dense_embed_bwd else None
-      self.zero_i32 = Buffer((1,), i32, face=1)
+      self.opt_state = Buffer((1, 1, 16), f32)
+      self.cos_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), f32)
+      self.sin_tab = Buffer((self.st, cfg.hdt // 2, 16, 16), f32)
+      self.ce_split_offs = Buffer((self.v_splits, 1, 16), f32)
+      self.ce_k_offs = Buffer((self.v_count, 1, 16), f32)
+      self.embed_v_bases = Buffer((cfg.vt, 1, 16), f32) if self.use_dense_embed_bwd else None
+      self.zero_i32 = Buffer((1, 1, 16), i32)
     else:
       opt_np = np.zeros((1, 1, 16), np.float32)
       opt_np[0, 0, 0], opt_np[0, 0, 1], opt_np[0, 0, 2] = 1.0, 1.0, lr
-      self.opt_state = _buf_f32(opt_np, (1,), device=dev, face=1)
+      self.opt_state = _buf_f32(opt_np, (1, 1, 16), device=dev)
       cos_np, sin_np = precompute_rope(seq_len, cfg.head_dim, cfg.rope_theta, cfg.rope_scaling)
-      self.cos_tab = _buf_f32(cos_np, (self.st, cfg.hdt // 2), device=dev)
-      self.sin_tab = _buf_f32(sin_np, (self.st, cfg.hdt // 2), device=dev)
+      self.cos_tab = _buf_f32(cos_np, (self.st, cfg.hdt // 2, 16, 16), device=dev)
+      self.sin_tab = _buf_f32(sin_np, (self.st, cfg.hdt // 2, 16, 16), device=dev)
       split_np = np.repeat((np.arange(self.v_splits, dtype=np.float32) * (self.v_count * 16))[:, None, None], 16, axis=2)
       k_np = (np.arange(self.v_count, dtype=np.float32)[:, None] * 16.0 + np.arange(16, dtype=np.float32)[None, :])[:, None, :]
-      self.ce_split_offs = _buf_f32(split_np, (self.v_splits,), device=dev, face=1)
-      self.ce_k_offs = _buf_f32(k_np, (self.v_count,), device=dev, face=1)
+      self.ce_split_offs = _buf_f32(split_np, (self.v_splits, 1, 16), device=dev)
+      self.ce_k_offs = _buf_f32(k_np, (self.v_count, 1, 16), device=dev)
       if self.use_dense_embed_bwd:
         vb_np = np.repeat((np.arange(cfg.vt, dtype=np.float32) * 16.0)[:, None, None], 16, axis=2)
-        self.embed_v_bases = _buf_f32(vb_np, (cfg.vt,), device=dev, face=1)
+        self.embed_v_bases = _buf_f32(vb_np, (cfg.vt, 1, 16), device=dev)
       else:
         self.embed_v_bases = None
-      self.zero_i32 = _buf_i32(np.zeros((1, 1, 16), np.int32), (1,), device=dev, face=1)
+      self.zero_i32 = _buf_i32(np.zeros((1, 1, 16), np.int32), (1, 1, 16), device=dev)
     self.graph = None
     self._temps: list[Buffer] = []
 
@@ -1732,14 +1675,14 @@ class Llama3Trainer:
     third_buf = residual if has_res else add_to if add_out else write_to
 
     if mt % 4 == 0 and nt % 4 == 0 and self.grid.cols > 1:
-      ax = a.view(kt, mb, 4) if tilized_out else a.view(mb, 4, kt)
+      ax = a.view(kt, mb, 4, 16, 16) if tilized_out else a.view(mb, 4, kt, 16, 16)
       if T_b:
-        bx = b.view(kt // 4, nb, 4, 4)
+        bx = b.view(kt // 4, nb, 4, 4, 16, 16)
       elif tilized_out:
-        bx = b.view(kt, nb, 4)
+        bx = b.view(kt, nb, 4, 16, 16)
       else:
-        bx = b.view(nb, kt, 4)
-      third_v = None if third_buf is None else (third_buf.view(nb, mb, 4, 4) if tilized_out else third_buf.view(mb, 4, nb, 4))
+        bx = b.view(nb, kt, 4, 16, 16)
+      third_v = None if third_buf is None else (third_buf.view(nb, mb, 4, 4, 16, 16) if tilized_out else third_buf.view(mb, 4, nb, 4, 16, 16))
       for rm, rn, slab, folded, nc, gc, gr in gemm_plans(mb, nb, kt, self.grid.cols, self.grid.rows, self.workers, out_dtype.itemsize):
         k_fn = make_gemm_4x4(
           nc, out_dtype=out_dtype, has_residual=has_res, add_out=add_out, write_to=wr_out,
@@ -1748,18 +1691,18 @@ class Llama3Trainer:
         k_args = (ax, bx) if third_v is None else (ax, bx, third_v)
         try:
           out = self._call(k_fn, *k_args, mb=mb, nb=nb, kt=kt, rm=rm, rn=rn, slab=slab, folded=folded, gc=gc, gr=gr, phases=self.phases)
-          return out.view(nb, mt, 4) if tilized_out else out.view(mt, nt)
+          return out.view(nb, mt, 4, 16, 16) if tilized_out else out.view(mt, nt, 16, 16)
         except L1Overflow:
           continue
 
-    ax = a.view(kt, mt) if tilized_out else a.view(mt, kt)
+    ax = a.view(kt, mt, 16, 16) if tilized_out else a.view(mt, kt, 16, 16)
     if T_b:
-      bx = b.view(kt // 4, nb, 4, 4)
+      bx = b.view(kt // 4, nb, 4, 4, 16, 16)
     elif tilized_out:
-      bx = b.view(kt, nb, 4)
+      bx = b.view(kt, nb, 4, 16, 16)
     else:
-      bx = b.view(nb, kt, 4)
-    third_v = None if third_buf is None else (third_buf.view(nb, mt, 4) if tilized_out else third_buf.view(mt, nb, 4))
+      bx = b.view(nb, kt, 4, 16, 16)
+    third_v = None if third_buf is None else (third_buf.view(nb, mt, 4, 16, 16) if tilized_out else third_buf.view(mt, nb, 4, 16, 16))
     nc = min(self.workers, mt * nb)
     k_fn = make_gemm_small(
       nc, out_dtype=out_dtype, has_residual=has_res, add_out=add_out, write_to=wr_out,
@@ -1767,7 +1710,7 @@ class Llama3Trainer:
     )
     k_args = (ax, bx) if third_v is None else (ax, bx, third_v)
     out = self._call(k_fn, *k_args, mt=mt, kt=kt, nb=nb, phases=self.phases)
-    return out.view(nb, mt, 4) if tilized_out else out.view(mt, nt)
+    return out.view(nb, mt, 4, 16, 16) if tilized_out else out.view(mt, nt, 16, 16)
 
   def linear(self, x: Buffer, w: MatrixParam, residual: Buffer | None = None) -> Buffer:
     return self._gemm(
@@ -1786,11 +1729,11 @@ class Llama3Trainer:
         try:
           out = self._call(
             k_fn,
-            dy0.view(mb, 4, kt0), w0.w_bf16.view(kt0 // 4, nb, 4, 4),
-            dy1.view(mb, 4, kt1), w1.w_bf16.view(kt1 // 4, nb, 4, 4),
+            dy0.view(mb, 4, kt0, 16, 16), w0.w_bf16.view(kt0 // 4, nb, 4, 4, 16, 16),
+            dy1.view(mb, 4, kt1, 16, 16), w1.w_bf16.view(kt1 // 4, nb, 4, 4, 16, 16),
             mb=mb, nb=nb, kt0=kt0, kt1=kt1, rm=rm, rn=rn, slab=slab, folded=folded, gc=gc, gr=gr, phases=self.phases,
           )
-          return out.view(mt, w0.kt)
+          return out.view(mt, w0.kt, 16, 16)
         except L1Overflow:
           continue
     dx = self._bwd_dx(dy0, w0, mt, out_dtype=out_dtype)
@@ -1815,12 +1758,12 @@ class Llama3Trainer:
         try:
           out = self._call(
             k_fn,
-            dy0.view(mb, 4, kt0), w0.w_bf16.view(kt0 // 4, nb, 4, 4),
-            dy1.view(mb, 4, kt1), w1.w_bf16.view(kt1 // 4, nb, 4, 4),
-            dy2.view(mb, 4, kt2), w2.w_bf16.view(kt2 // 4, nb, 4, 4),
+            dy0.view(mb, 4, kt0, 16, 16), w0.w_bf16.view(kt0 // 4, nb, 4, 4, 16, 16),
+            dy1.view(mb, 4, kt1, 16, 16), w1.w_bf16.view(kt1 // 4, nb, 4, 4, 16, 16),
+            dy2.view(mb, 4, kt2, 16, 16), w2.w_bf16.view(kt2 // 4, nb, 4, 4, 16, 16),
             mb=mb, nb=nb, kt0=kt0, kt1=kt1, kt2=kt2, rm=rm, rn=rn, slab=slab, folded=folded, gc=gc, gr=gr, phases=self.phases,
           )
-          return out.view(mt, w0.kt)
+          return out.view(mt, w0.kt, 16, 16)
         except L1Overflow:
           continue
     dx = self._bwd_dx(dy0, w0, mt, out_dtype=out_dtype)
@@ -1873,80 +1816,80 @@ class Llama3Trainer:
     if is_matrix:
       self._call(
         k_opt,
-        p.w_f32.view(count, sub, blk, face=face),
-        grad.view(count, sub, blk, face=face),
-        p.m.view(count, sub, blk, face=face),
-        p.v.view(count, sub, blk, face=face),
+        p.w_f32.view(count, sub, blk, face, 16),
+        grad.view(count, sub, blk, face, 16),
+        p.m.view(count, sub, blk, face, 16),
+        p.v.view(count, sub, blk, face, 16),
         self.opt_state,
-        p.w_bf16.view(count, sub, blk, face=face),
+        p.w_bf16.view(count, sub, blk, face, 16),
         b1=self.b1, b2=self.b2, eps=self.eps,
       )
     else:
       self._call(
         k_opt,
-        p.w.view(count, sub, blk, face=face),
-        grad.view(count, sub, blk, face=face),
-        p.m.view(count, sub, blk, face=face),
-        p.v.view(count, sub, blk, face=face),
+        p.w.view(count, sub, blk, face, 16),
+        grad.view(count, sub, blk, face, 16),
+        p.m.view(count, sub, blk, face, 16),
+        p.v.view(count, sub, blk, face, 16),
         self.opt_state,
         b1=self.b1, b2=self.b2, eps=self.eps,
       )
 
   def rope(self, x: Buffer, n_heads: int, *, inverse: bool = False) -> Buffer:
     half = self.cfg.hdt // 2
-    xv = x.view(self.bs, self.st, n_heads, 2, half)
+    xv = x.view(self.bs, self.st, n_heads, 2, half, 16, 16)
     nc = min(self.workers, self.bs * self.st * n_heads)
     y = self._call(make_rope(nc, inverse=inverse, out_dtype=bf16), xv, self.cos_tab, self.sin_tab)
-    return y.view(self.mt, n_heads * self.cfg.hdt)
+    return y.view(self.mt, n_heads * self.cfg.hdt, 16, 16)
 
   def _attn_fwd(self, q: Buffer, k: Buffer, v: Buffer) -> tuple[Buffer, Buffer]:
     cfg = self.cfg
-    qv = q.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt)
-    kv = k.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt)
-    vv = v.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt)
+    qv = q.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt, 16, 16)
+    kv = k.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt, 16, 16)
+    vv = v.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt, 16, 16)
     nc = min(self.workers, self.bs * cfg.num_attention_heads)
     attn, lse = self._call(make_attn_fwd(nc, phases=self.phases), qv, kv, vv)
-    return attn.view(self.mt, cfg.dt), lse
+    return attn.view(self.mt, cfg.dt, 16, 16), lse
 
   def _attn_bwd(self, a: SavedLayer, do: Buffer) -> tuple[Buffer, Buffer, Buffer]:
     cfg = self.cfg
-    qv = a.q.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt)
-    kv = a.k.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt)
-    vv = a.v.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt)
-    ov = a.attn.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt)
-    dov = do.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt)
+    qv = a.q.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt, 16, 16)
+    kv = a.k.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt, 16, 16)
+    vv = a.v.view(self.bs, self.st, cfg.num_key_value_heads, cfg.hdt, 16, 16)
+    ov = a.attn.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt, 16, 16)
+    dov = do.view(self.bs, self.st, cfg.num_attention_heads, cfg.hdt, 16, 16)
     nc_q = min(self.workers, self.bs * cfg.num_attention_heads)
     nc_kv = min(self.workers, self.bs * cfg.num_key_value_heads)
     dq, delta = self._call(make_attn_bwd_dq(nc_q, phases=self.phases), qv, kv, vv, ov, dov, a.lse)
     dk, dv = self._call(make_attn_bwd_dkv(nc_kv, phases=self.phases), qv, kv, vv, dov, a.lse, delta)
-    dq_bf16 = self.rope(dq.view(self.mt, cfg.dt), cfg.num_attention_heads, inverse=True)
-    dk_bf16 = self.rope(dk.view(self.mt, cfg.kvt), cfg.num_key_value_heads, inverse=True)
-    return dq_bf16, dk_bf16, dv.view(self.mt, cfg.kvt)
+    dq_bf16 = self.rope(dq.view(self.mt, cfg.dt, 16, 16), cfg.num_attention_heads, inverse=True)
+    dk_bf16 = self.rope(dk.view(self.mt, cfg.kvt, 16, 16), cfg.num_key_value_heads, inverse=True)
+    return dq_bf16, dk_bf16, dv.view(self.mt, cfg.kvt, 16, 16)
 
   def forward(self, tokens: Buffer) -> tuple[Buffer, list[SavedLayer]]:
     cfg = self.cfg
     nc_emb = min(self.workers, self.mt * cfg.db * 4)
-    h_rows = self._call(make_embed_fwd(nc_emb), self.embed.w_f32.view(cfg.db, cfg.vt, 4, 16, face=1), tokens)
-    h = h_rows.view(self.mt, cfg.db, 4, face=16)
+    h_rows = self._call(make_embed_fwd(nc_emb), self.embed.w_f32.view(cfg.db, cfg.vt, 4, 16, 1, 16), tokens)
+    h = h_rows.view(self.mt, cfg.db, 4, 16, 16)
 
     nc_norm = min(self.workers, self.mt)
     nc_swiglu = min(self.workers, self.mt * cfg.fb)
     saved: list[SavedLayer] = []
     for layer in self.layers:
-      x, r1 = self._call(make_rmsnorm_fwd(nc_norm, save_transpose=False), h, layer.norm1.w.view(cfg.db, 4, face=1), eps=cfg.rms_norm_eps)
-      x_2d = x.view(self.mt, cfg.dt)
+      x, r1 = self._call(make_rmsnorm_fwd(nc_norm, save_transpose=False), h, layer.norm1.w.view(cfg.db, 4, 1, 16), eps=cfg.rms_norm_eps)
+      x_2d = x.view(self.mt, cfg.dt, 16, 16)
       q = self.rope(self.linear(x_2d, layer.wq), cfg.num_attention_heads)
       k = self.rope(self.linear(x_2d, layer.wk), cfg.num_key_value_heads)
       v = self.linear(x_2d, layer.wv)
       attn, lse = self._attn_fwd(q, k, v)
-      mid = self.linear(attn, layer.wo, residual=h.view(self.mt, cfg.dt)).view(self.mt, cfg.db, 4)
-      y, r2, y_t = self._call(make_rmsnorm_fwd(nc_norm, save_transpose=True), mid, layer.norm2.w.view(cfg.db, 4, face=1), eps=cfg.rms_norm_eps)
-      y_2d = y.view(self.mt, cfg.dt)
+      mid = self.linear(attn, layer.wo, residual=h.view(self.mt, cfg.dt, 16, 16)).view(self.mt, cfg.db, 4, 16, 16)
+      y, r2, y_t = self._call(make_rmsnorm_fwd(nc_norm, save_transpose=True), mid, layer.norm2.w.view(cfg.db, 4, 1, 16), eps=cfg.rms_norm_eps)
+      y_2d = y.view(self.mt, cfg.dt, 16, 16)
       gate = self.linear(y_2d, layer.w_gate)
       up = self.linear(y_2d, layer.w_up)
-      act = self._call(make_swiglu_fwd(nc_swiglu), gate.view(self.mt, cfg.fb, 4), up.view(self.mt, cfg.fb, 4))
-      saved.append(SavedLayer(h, x_2d, r1, q, k, v, attn, lse, mid, y_t.view(self.mt, cfg.dt), r2, gate, up))
-      h = self.linear(act.view(self.mt, cfg.ft), layer.w_down, residual=mid.view(self.mt, cfg.dt)).view(self.mt, cfg.db, 4)
+      act = self._call(make_swiglu_fwd(nc_swiglu), gate.view(self.mt, cfg.fb, 4, 16, 16), up.view(self.mt, cfg.fb, 4, 16, 16))
+      saved.append(SavedLayer(h, x_2d, r1, q, k, v, attn, lse, mid, y_t.view(self.mt, cfg.dt, 16, 16), r2, gate, up))
+      h = self.linear(act.view(self.mt, cfg.ft, 16, 16), layer.w_down, residual=mid.view(self.mt, cfg.dt, 16, 16)).view(self.mt, cfg.db, 4, 16, 16)
     return h, saved
 
   def loss_and_grad(self, h: Buffer, targets: Buffer) -> tuple[Buffer, Buffer, Buffer]:
@@ -1957,7 +1900,7 @@ class Llama3Trainer:
     nc_merge = min(self.workers, ct)
 
     dev = self.card if self.card is not None else 0
-    grad_full = Buffer((mt, dt), f32) if self.offline else self.graph.empty((mt, dt), f32, device=dev)
+    grad_full = Buffer((mt, dt, 16, 16), f32) if self.offline else self.graph.empty((mt, dt, 16, 16), f32, device=dev)
     loss_parts_all = None
     embed_dw = self.embed.dw
 
@@ -1971,9 +1914,9 @@ class Llama3Trainer:
         loss_parts_all = lpart
       else:
         if loss_parts_all is None:
-          loss_parts_all = Buffer((chunks, ct), f32, face=1) if self.offline else self.graph.empty((chunks, ct), f32, device=dev, face=1)
+          loss_parts_all = Buffer((chunks, ct, 1, 16), f32) if self.offline else self.graph.empty((chunks, ct, 1, 16), f32, device=dev)
         loss_parts_all = self._call(copy_loss_chunk, lpart, loss_parts_all, chunk_idx=i)
-      dy = self._call(make_ce_dlogits(nc_ce), logits, t, lse, self.ce_split_offs, self.ce_k_offs, total_tokens=mt * 16).view(ct, vt)
+      dy = self._call(make_ce_dlogits(nc_ce), logits, t, lse, self.ce_split_offs, self.ce_k_offs, total_tokens=mt * 16).view(ct, vt, 16, 16)
       if chunks == 1:
         grad_full = self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=f32)
       else:
@@ -1981,8 +1924,8 @@ class Llama3Trainer:
         self._gemm(dy, self.embed.w_bf16, ct, vt, dt, out_dtype=f32, write_to=dx_slot)
       embed_dw = self._bwd_dw(dy, x, embed_dw, ct, vt, dt, add_out=(i > 0))
 
-    loss = self._call(sum_loss, loss_parts_all.view(mt, face=1))
-    return loss, grad_full.view(mt, self.cfg.db, 4), embed_dw
+    loss = self._call(sum_loss, loss_parts_all.view(mt, 1, 16))
+    return loss, grad_full.view(mt, self.cfg.db, 4, 16, 16), embed_dw
 
   def backward_and_opt(self, tokens: Buffer, saved: list[SavedLayer], h: Buffer, rstd: Buffer, dh_norm: Buffer, embed_dw: Buffer):
     cfg = self.cfg
@@ -2004,13 +1947,13 @@ class Llama3Trainer:
 
     def norm_bwd(x_in: Buffer, scales: Buffer, norm: NormParam, dy: Buffer, dh_cur: Buffer | None, *, for_gemm: bool = True):
       k_dx = make_rmsnorm_bwd_dx(nc_norm, add_out=(dh_cur is not None), for_gemm=for_gemm)
-      args = (dy, x_in, scales, norm.w.view(cfg.db, 4, face=1))
+      args = (dy, x_in, scales, norm.w.view(cfg.db, 4, 1, 16))
       if dh_cur is not None:
         args = (*args, dh_cur)
       res = self._call(k_dx, *args)
       dh_new, partial, grad_bf16 = res if for_gemm else (*res, None)
-      dg = self._call(make_rmsnorm_bwd_dg(nc_dg), partial, norm.dw.view(cfg.db, 4, face=1))
-      finish_param(norm, dg.view(dt, face=1))
+      dg = self._call(make_rmsnorm_bwd_dg(nc_dg), partial, norm.dw.view(cfg.db, 4, 1, 16))
+      finish_param(norm, dg.view(dt, 1, 16))
       return dh_new, grad_bf16
 
     # 1. Final RMSNorm backward
@@ -2019,15 +1962,15 @@ class Llama3Trainer:
     # 2. Transformer layers in reverse
     for l in reversed(self.layers):
       a = saved.pop()
-      dh_bf16_2d = dh_bf16.view(mt, dt)
+      dh_bf16_2d = dh_bf16.view(mt, dt, 16, 16)
 
       # --- MLP backward ---
       dact = self._bwd_dx(dh_bf16_2d, l.w_down, mt, out_dtype=bf16)
       dgate, dup, act_t = self._call(
         make_swiglu_bwd(nc_swiglu),
-        dact.view(mt, cfg.fb, 4), a.gate.view(mt, cfg.fb, 4), a.up.view(mt, cfg.fb, 4),
+        dact.view(mt, cfg.fb, 4, 16, 16), a.gate.view(mt, cfg.fb, 4, 16, 16), a.up.view(mt, cfg.fb, 4, 16, 16),
       )
-      dgate_2d, dup_2d, act_t_2d = dgate.view(mt, ft), dup.view(mt, ft), act_t.view(mt, ft)
+      dgate_2d, dup_2d, act_t_2d = dgate.view(mt, ft, 16, 16), dup.view(mt, ft, 16, 16), act_t.view(mt, ft, 16, 16)
       dw_down = self._bwd_dw(act_t_2d, dh_bf16_2d, l.w_down.dw, mt, ft, dt, transposed_faces=True)
       finish_param(l.w_down, dw_down)
 
@@ -2037,8 +1980,8 @@ class Llama3Trainer:
       dw_up = self._bwd_dw(a.x_norm2_t, dup_2d, l.w_up.dw, mt, dt, ft, transposed_faces=True)
       finish_param(l.w_up, dw_up)
 
-      dh, dh_bf16 = norm_bwd(a.mid, a.rstd2, l.norm2, dh_norm_bf16.view(mt, cfg.db, 4), dh, for_gemm=True)
-      dh_bf16_2d = dh_bf16.view(mt, dt)
+      dh, dh_bf16 = norm_bwd(a.mid, a.rstd2, l.norm2, dh_norm_bf16.view(mt, cfg.db, 4, 16, 16), dh, for_gemm=True)
+      dh_bf16_2d = dh_bf16.view(mt, dt, 16, 16)
 
       # --- Attention backward ---
       do = self._bwd_dx(dh_bf16_2d, l.wo, mt, out_dtype=bf16)
@@ -2055,7 +1998,7 @@ class Llama3Trainer:
       dw_v = self._bwd_dw(a.x_norm1, dv, l.wv.dw, mt, dt, kvt)
       finish_param(l.wv, dw_v)
 
-      dh, dh_bf16 = norm_bwd(a.x, a.rstd1, l.norm1, dh_norm_bf16.view(mt, cfg.db, 4), dh, for_gemm=bool(saved))
+      dh, dh_bf16 = norm_bwd(a.x, a.rstd1, l.norm1, dh_norm_bf16.view(mt, cfg.db, 4, 16, 16), dh, for_gemm=bool(saved))
 
     # 3. Tied embedding backward + optimizer step
     if self.use_dense_embed_bwd:
@@ -2065,12 +2008,12 @@ class Llama3Trainer:
       nc_eb = min(self.workers, cfg.db * 4)
       embed_dw_rows = self._call(
         make_embed_bwd_sparse(nc_eb),
-        dh.view(mt, cfg.db, 4, 16, face=1),
+        dh.view(mt, cfg.db, 4, 16, 1, 16),
         tokens,
-        embed_dw.view(cfg.db, cfg.vt, 4, 16, face=1),
+        embed_dw.view(cfg.db, cfg.vt, 4, 16, 1, 16),
         self.zero_i32,
       )
-      embed_dw = embed_dw_rows.view(cfg.db, cfg.vt, 4, face=16)
+      embed_dw = embed_dw_rows.view(cfg.db, cfg.vt, 4, 16, 16)
 
     if self.fused_opt:
       self._update(self.embed, embed_dw)
@@ -2084,23 +2027,23 @@ class Llama3Trainer:
     h, saved = self.forward(tokens)
     nc_norm = min(self.workers, self.mt)
     x, rstd = self._call(
-      make_rmsnorm_fwd(nc_norm, save_transpose=False), h, self.final_norm.w.view(self.cfg.db, 4, face=1), eps=self.cfg.rms_norm_eps,
+      make_rmsnorm_fwd(nc_norm, save_transpose=False), h, self.final_norm.w.view(self.cfg.db, 4, 1, 16), eps=self.cfg.rms_norm_eps,
     )
-    loss, grad, embed_dw = self.loss_and_grad(x.view(self.mt, self.cfg.dt), targets)
+    loss, grad, embed_dw = self.loss_and_grad(x.view(self.mt, self.cfg.dt, 16, 16), targets)
     self.backward_and_opt(tokens, saved, h, rstd, grad, embed_dw)
     return loss
 
   def trace_offline(self) -> _OfflineGraph:
     assert self.offline, "trace_offline requires offline=True"
     self.graph = _OfflineGraph(grid=self.grid)
-    self.step(Buffer((self.mt,), i32, face=1), Buffer((self.mt,), i32))
+    self.step(Buffer((self.mt, 1, 16), i32), Buffer((self.mt, 16, 16), i32))
     return self.graph
 
   def make_batch(self, token_ids: np.ndarray, target_ids: np.ndarray) -> tuple[Buffer, Buffer]:
     tok = token_ids.reshape(self.mt, 1, 16).astype(np.int32)
     tgt = np.broadcast_to(target_ids.reshape(self.mt, 16, 1).astype(np.int32), (self.mt, 16, 16)).copy()
     dev = self.card if self.card is not None else 0
-    return _buf_i32(tok, (self.mt,), device=dev, face=1), _buf_i32(tgt, (self.mt,), device=dev)
+    return _buf_i32(tok, (self.mt, 1, 16), device=dev), _buf_i32(tgt, (self.mt, 16, 16), device=dev)
 
   def train_step(self, tokens: Buffer, targets: Buffer, use_jit: bool = True) -> float:
     (out,) = _run_step(self, [(self, tokens, targets)], use_jit)
@@ -2108,7 +2051,7 @@ class Llama3Trainer:
 
 
 class Llama3DDP:
-  """2-card Data-Parallel Llama 3 trainer over TT-link (cards 0 & 1) with fused noc.exchange()+AdamW."""
+  """2-card Data-Parallel Llama 3 trainer over TT-link (cards 0 & 1) with fused exchange()+AdamW."""
 
   def __init__(
     self,
@@ -2186,25 +2129,25 @@ def verify_offline():
     (
       "embed_bwd_sparse (1B)",
       make_embed_bwd_sparse(128),
-      (Buffer((512, 32, 4, 16), f32, face=1), Buffer((512,), i32, face=1), Buffer((32, 8016, 4, 16), f32, face=1), Buffer((1,), i32, face=1)),
+      (Buffer((512, 32, 4, 16, 1, 16), f32), Buffer((512, 1, 16), i32), Buffer((32, 8016, 4, 16, 1, 16), f32), Buffer((1, 1, 16), i32)),
       {},
     ),
     (
       "gemm_small (fallback)",
       make_gemm_small(8, out_dtype=bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
-      (Buffer((2, 4), bf16), Buffer((2, 4, 4), bf16)),
+      (Buffer((2, 4, 16, 16), bf16), Buffer((2, 4, 4, 16, 16), bf16)),
       dict(mt=2, kt=4, nb=2, phases=3),
     ),
     (
       "gemm_4x4 folded=1 (16x8, 138w)",
       make_gemm_4x4(138, out_dtype=bf16, has_residual=False, add_out=False, T_b=False, tilized_out=False, transposed_faces=False),
-      (Buffer((128, 4, 128), bf16), Buffer((32, 128, 4), bf16)),
+      (Buffer((128, 4, 128, 16, 16), bf16), Buffer((32, 128, 4, 16, 16), bf16)),
       dict(mb=128, nb=32, kt=128, rm=4, rn=2, slab=16, folded=1, gc=8, gr=16, phases=3),
     ),
     (
       "gemm_4x4 folded=2 (8x16, 138w, dW)",
       make_gemm_4x4(138, out_dtype=f32, has_residual=False, add_out=False, T_b=False, tilized_out=True, transposed_faces=True),
-      (Buffer((512, 32, 4), bf16), Buffer((512, 128, 4), bf16)),
+      (Buffer((512, 32, 4, 16, 16), bf16), Buffer((512, 128, 4, 16, 16), bf16)),
       dict(mb=32, nb=128, kt=512, rm=4, rn=4, slab=16, folded=2, gc=16, gr=8, phases=3),
     ),
   ]

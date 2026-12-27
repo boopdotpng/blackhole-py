@@ -25,7 +25,7 @@ def param(slot:int, shape:tuple[int, ...], dtype=None) -> Tensor:
 
 def from_spec(buf, slot:int) -> Tensor:
   """Create a symbolic tinygrad.Tensor from a tinybh Buffer using its logical shape."""
-  return param(slot, buf.logical_shape, buf.dtype)
+  return param(slot, buf.shape, buf.dtype)
 
 def _extract_params(params) -> list[tuple[str, Tensor]]:
   if params is None: return []

@@ -39,7 +39,7 @@ Bandwidth, control and bound tests subtract the median at one quarter of the tri
 
 For example, a one-face FP32 pack has four PACRs and takes about 10.1 cycles. A four-face pack needs at least 34 issue cycles and 4096 / 118.15 = 34.67 transfer cycles. Both raw and DSL streams take about 34.67. Constant FP32 L1 accumulation reaches the same rate at three or more faces.
 
-Moving invariant bases and ADC setup out of the loop reduced the one-face pack from 16 to 10.1 cycles. Last clears Y and source Z. Sliced tiles may still need to restore Z, and rotating halves must select W per trip. Moving the deterministic BF16 round of a captured value before a nonempty loop reduced eight-face pack time from 291 to 66.6 cycles. A changing fold carry still needs rounding each time. Hardware address stepping reduced a four-face BFP widen from 12 to 9.54 cycles.
+Moving invariant bases and ADC setup out of the loop reduced the one-face pack from 16 to 10.1 cycles. Last clears Y and source Z. Sliced tiles may still need to restore Z, and rotating halves must select W per trip. Moving the deterministic BF16 round of a captured value before a nonempty loop reduced eight-face pack time from 291 to 66.6 cycles. A value carried by the loop still needs rounding each time. Hardware address stepping reduced a four-face BFP widen from 12 to 9.54 cycles.
 
 ## Measurements on two P150s
 
@@ -91,4 +91,4 @@ Fast reciprocal and tanh use one SFPLOADMACRO directly in the MOP. Sigmoid, SiLU
 
 Comparing all five assembly streams found two identical pairs in the original 131 timings. Lane truncation lowers to the FP32 → I32 → FP32 cast round trip, so only the cast timing remains. Fused fast exp used the full exp implementation. It now uses the shorter base-two polynomial and has its own budget. The original 186 timed DSL cases had distinct streams. The expanded sweep intentionally overlaps selected cases, with separate data and timing methodology. The raw controls measure matching work with independent code.
 
-When adding a case, give `TestRoofline.profile` a numerical reference and a target independent of the compiler under test. Use `fold` for dependent iterations. Pair a codegen check with a timing when another engine could hide a regression. Keep whole-grid and communication benchmarks such as [peak matmul](../examples/matmul_peak.py) and [GDN](../examples/gdn.py) separate.
+When adding a case, give `TestRoofline.profile` a numerical reference and a target independent of the compiler under test. Carry dependent iterations in an accumulator (`bh.zeros`, `bh.var`). Pair a codegen check with a timing when another engine could hide a regression. Keep whole-grid and communication benchmarks such as [peak matmul](../examples/matmul_peak.py) and [GDN](../examples/gdn.py) separate.

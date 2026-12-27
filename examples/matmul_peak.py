@@ -11,7 +11,7 @@ import ml_dtypes
 import numpy as np
 
 import tinybh as bh
-from tinybh import L1, Tile, bf16, bfp4, bfp8, f16, f32, fp8e4m3
+from tinybh import bf16, bfp4, bfp8, f16, f32, fp8e4m3
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
 RM, RN, KT = 10, 3, 256  # 30 blocks of 64x64 per core, K = 4096
@@ -19,50 +19,45 @@ FORMATS = f16 | bf16 | bfp8 | fp8e4m3 | bfp4
 
 
 @bh.kernel
-def matmul_peak(a: Tile[FORMATS, "rows", "rm", "kt", 4], b: Tile[FORMATS, "cols", "rn", "kt", 4],  # noqa: F821
+def matmul_peak(a: bh.dram(("rows", "rm", "kt", 64, 16), FORMATS), b: bh.dram(("cols", "rn", "kt", 16, 64), FORMATS),
                 *, slab=8, slab_last=80, b_stages=5, a_stages=6, fidelity=4):
-  rows, rm, kt, _ = a.tiles
-  cols, rn = b.tiles[:2]
+  rows, rm, kt = a.shape[:-2]
+  cols, rn = b.shape[:2]
   grid = bh.core.grid
   if (cols, rows) != grid.shape:
     raise ValueError(f"input grid {cols}x{rows} does not match {grid.label}")
   main = kt - slab_last
   if not 0 < main < kt or slab <= 0 or main % slab:
     raise ValueError("the initial slabs must exactly cover K before the final slab")
-  # The last column is short by the number of workers reserved for dispatch.
-  w = bh.where(bh.core.y < rows - grid.reserved, cols, cols - 1)
-  h = bh.where(bh.core.x < cols - 1, rows, rows - grid.reserved)
-  row = bh.rect(0, bh.core.y, w, 1, root=bh.coord(bh.core.y % w, bh.core.y))
-  col = bh.rect(bh.core.x, 0, 1, h, root=bh.coord(bh.core.x, (bh.core.x + 1) % h), noc=1)
-  out = bh.dram.alloc((bh.core.count, rm, rn, 4, 4), bf16)
+  row, col = bh.core.row, bh.core.col
+  row_root = (bh.core.y % row.size, bh.core.y)
+  col_root = (bh.core.x, (bh.core.x + 1) % col.size)
+  partial = bh.l1.empty((rm, rn, 64, 64), bf16)
+  out = bh.dram.empty((bh.core.count, rm, rn, 64, 64), bf16)
 
-  def product(left, right):
-    def step(k, acc):
-      return bh.fpu.mvmul(acc, bh.unpack.b(left[k]), bh.unpack.a(right[k]), fidelity=fidelity)
-    return bh.fold(left.tiles[0], bh.dst.zeros((4, 4)), step)
-
-  def blocks(start, size, prev, last=False):
-    right = bh.noc.read(b[bh.core.x, :, start:start + size], multicast=col, stages=1 if last else b_stages)
+  def product(start, size, *, last=False):
+    right = b[bh.core.x, :, start:start + size].multicast(to=col, root=col_root, depth=1 if last else b_stages)
     for r in bh.loop(rm):
-      left = bh.noc.read(a[bh.core.y, r, start:start + size], multicast=row, stages=2 if last else a_stages)
+      left = a[bh.core.y, r, start:start + size].multicast(to=row, root=row_root, depth=2 if last else a_stages)
       for j in bh.loop(rn):
-        block = bh.pack(product(left, right[j]), add=prev[r, j])
-        if last:
-          out[bh.core.id, r, j] = block
-        yield block
+        acc = bh.zeros((64, 64))
+        for k in bh.loop(size):
+          acc.mvmul(left[k].unpack_b(), right[j, k].unpack_a(), fidelity=fidelity)
+        acc.pack(to=partial[r, j], add=start > 0)
+        if last: out[bh.core.id, r, j] = partial[r, j]
 
   # Short initial slabs reduce startup. The longer final slab hides output writes.
-  init = L1[Tile[bf16, rm, rn, 4, 4]]
-  partial = bh.fold(main // slab, init, lambda s, prev: blocks(s * slab, slab, prev))
-  bh.fold(1, partial, lambda _, prev: blocks(main, slab_last, prev, last=True))
+  for span in bh.blocks(main, slab):
+    product(span.start, span.length)
+  product(main, slab_last, last=True)
   return out
 
 
 @bh.kernel
 def convert(x, *, dtype):
-  out = bh.dram.alloc(x.shape, dtype)
-  for i in bh.shard(x.tiles[0]):
-    out[i] = bh.load(x[i])
+  out = bh.dram.empty(x.shape, dtype)
+  for i in bh.shard(x.shape[0]):
+    out[i] = x[i].read().unpack_dst().pack(dtype)
   return out
 
 
@@ -95,15 +90,17 @@ def _decode(x):
     return x.numpy(raw=True).view(ml_dtypes.bfloat16).astype(np.float32)
   if x.dtype is f16:
     return x.numpy(raw=True).astype(np.float32)
-  decoded = convert(x.view(-1, 4), dtype=f32)
+  decoded = convert(x.view(-1, 4, 16, 16), dtype=f32)
   try:
-    return decoded.numpy(raw=True).reshape(*x.shape, 16, 16)
+    return decoded.numpy(raw=True).reshape(*x.tiles, 16, 16)
   finally:
     decoded.free()
 
 
 def _reference(left, right):
   rows, cols = left.shape[0], right.shape[0]
+  left = left.view(rows, RM, KT, 4, 16, 16)
+  right = right.view(cols, RN, KT, 4, 16, 16)
   a = _decode(left).transpose(0, 1, 3, 4, 2, 5).reshape(rows * RM * 64, KT * 16)
   b = _decode(right).transpose(2, 4, 0, 1, 3, 5).reshape(KT * 16, cols * RN * 64)
   ref = (a @ b).reshape(rows, RM * 64, cols, RN * 64)
@@ -140,8 +137,8 @@ def run_silicon(selected, device, reps, verify):
 
     a, b = keep(make(rows * RM)), keep(make(cols * RN))
     for dt in dict.fromkeys(cfg.in_dtype for cfg in selected):
-      left = keep(convert(a, dtype=dt)).view(rows, RM, KT, 4)
-      right = keep(convert(b, dtype=dt)).view(cols, RN, KT, 4)
+      left = keep(convert(a, dtype=dt)).view(rows, RM, KT, 64, 16)
+      right = keep(convert(b, dtype=dt)).view(cols, RN, KT, 16, 64)
       if verify:
         ref = _reference(left, right)
       for cfg in selected:

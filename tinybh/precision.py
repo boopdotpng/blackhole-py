@@ -14,9 +14,9 @@ from typing import Any, Iterable, Sequence
 
 from tinybh.autogen import cfg
 from tinybh import compiler
-from tinybh.compiler import lregs as lr
-from tinybh.compiler.select import InstPlan, fmt
-from tinybh.compiler.uop import KernelProgram, Op
+from tinybh.compiler import sfpu as lr
+from tinybh.compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, fmt
+from tinybh.compiler.ir import KernelProgram, Op
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import CACHE_DIR
 
@@ -25,7 +25,7 @@ DF = cfg.DF
 # IEEE 754 binary32 machine rounding unit (half-ULP = 2^-24, 24 bits of significand precision).
 FP32_EPS = 2.0**-24
 
-# Exact worst-case errors of Blackhole SFPU polynomials / 6-piece LUTs (from tinybh/compiler/lregs.py).
+# Exact worst-case errors of Blackhole SFPU polynomials / 6-piece LUTs (from tinybh/compiler/sfpu.py).
 # Tuple: (actual_err, hw_max_err, err_kind, quirk_code, detail)
 _SFPU_FAST_TABLE: dict[str, tuple[float, float, str, str, str]] = {
   "recip_fast":   (3.814697e-6,  FP32_EPS,     "rel", "sfpu_recip_fast",   "1-step Newton-Raphson from ~9b SFPARECIP (vs 3rd-order Halley)"),
@@ -469,7 +469,7 @@ def _make_op(
   )
 
 
-def _analyze_unpack(op: Op, plan: InstPlan, users: dict[int, list[Op]]) -> OpPrecision:
+def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpPrecision:
   cm = _cfg_map(plan)
   src_dt = plan.source or op.src[0].dtype
   dst_dt = plan.target or op.dst[0].dtype
@@ -488,7 +488,7 @@ def _analyze_unpack(op: Op, plan: InstPlan, users: dict[int, list[Op]]) -> OpPre
     if out_fmt == DF.TF32 or dst_dt is dtypes.tf32:
       # UNPACR FP32->TF32 truncates low 13 mantissa bits (DatumBits >> 13).
       # For MVMUL, Blackhole SrcA/SrcB cannot hold FP32 so TF32 is the hardware max (info);
-      # for ELWADD/widen, direct FP32 unpack to Dst (`unpack.dst`) is lossless (14b off!).
+      # for ELWADD/widen, direct FP32 unpack to Dst (`unpack_dst`) is lossless (14b off!).
       dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
       mma_only = bool(dst_users) and all(
         u.kind == "FPU" and isinstance(u.arg, InstPlan) and u.arg.kind == "mma" for u in dst_users
@@ -499,7 +499,7 @@ def _analyze_unpack(op: Op, plan: InstPlan, users: dict[int, list[Op]]) -> OpPre
         quirks.append(Quirk("unpack_f32_to_tf32_trunc", "info", "UNPACR FP32->TF32 (Src HW 19b max format; truncates low 13 mantissa bits)"))
       else:
         hw_max_err = 0.0
-        quirks.append(Quirk("unpack_f32_to_tf32_trunc", "loss", "UNPACR truncates FP32->TF32 (low 13 mantissa bits dropped; use unpack.dst for exact FP32)"))
+        quirks.append(Quirk("unpack_f32_to_tf32_trunc", "loss", "UNPACR truncates FP32->TF32 (low 13 mantissa bits dropped; use unpack_dst for exact FP32)"))
     elif out_fmt == DF.FLOAT16_B or dst_dt is dtypes.bf16:
       rel_err = 2.0**-7
       quirks.append(Quirk("unpack_truncates_not_rounds", "hazard", "UNPACR FP32->BF16 truncates low 16 mantissa bits and flushes denormals"))
@@ -525,7 +525,7 @@ def _analyze_unpack(op: Op, plan: InstPlan, users: dict[int, list[Op]]) -> OpPre
   return _make_op(op, "unpack", kind, rel_err, hw_max_err, quirks=quirks)
 
 
-def _analyze_fpu(op: Op, plan: InstPlan) -> OpPrecision:
+def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   cm = _cfg_map(plan)
   fp32_dst = bool(cm.get("math.fp32_dst_acc", 1))
   quirks: list[Quirk] = []
@@ -592,7 +592,7 @@ def _analyze_fpu(op: Op, plan: InstPlan) -> OpPrecision:
   return _make_op(op, "fpu", kind, rel_err, hw_max_err, quirks=quirks)
 
 
-def _sfpu_origin(op: Op, plan: InstPlan) -> str:
+def _sfpu_origin(op: Op, plan: SfpuPlan) -> str:
   if plan.origins:
     uniq = tuple(dict.fromkeys(o for o in plan.origins if o))
     if uniq:
@@ -600,7 +600,7 @@ def _sfpu_origin(op: Op, plan: InstPlan) -> str:
   return op.origin
 
 
-def _analyze_sfpu(op: Op, plan: InstPlan) -> list[OpPrecision]:
+def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
   out: list[OpPrecision] = []
   expr = plan.expr
   if expr is None:
@@ -662,7 +662,7 @@ def _analyze_sfpu(op: Op, plan: InstPlan) -> list[OpPrecision]:
   return out
 
 
-def _l1_acc_steps(op: Op, plan: InstPlan, ranges: dict[int, Op]) -> int:
+def _l1_acc_steps(op: Op, plan: PackPlan, ranges: dict[int, Op]) -> int:
   acc = plan.accumulate
   if acc is None:
     return 1 if bool(_cfg_map(plan).get("pack.ctx[0].l1_acc", 0)) else 0
@@ -695,7 +695,7 @@ def _l1_acc_steps(op: Op, plan: InstPlan, ranges: dict[int, Op]) -> int:
 
 def _analyze_pack(
   op: Op,
-  plan: InstPlan,
+  plan: PackPlan,
   *,
   rounded_bf16: bool,
   intermediate: bool,
@@ -735,7 +735,7 @@ def _analyze_pack(
       rel_err = 1.0 - (1.0 - 2.0**-7) * ((1.0 - 2.0**-8) ** acc_steps) if l1_acc else 2.0**-7
       quirks.append(Quirk("pack_truncates_not_rounds", "hazard", "Packer FP32->BF16 late conversion truncates (2^-7 rel err, biased toward 0)"))
     if l1_acc:
-      quirks.append(Quirk("l1_acc_bf16_narrow", "hazard", f"Hybrid FP32-Dst + BF16 Pack_L1_Acc ({acc_steps} narrow 7-bit L1 additions; use L1[Tile[f32]] for full FP32 acc)"))
+      quirks.append(Quirk("l1_acc_bf16_narrow", "hazard", f"Hybrid FP32-Dst + BF16 Pack_L1_Acc ({acc_steps} narrow 7-bit L1 additions; use l1.empty(shape, f32) for full FP32 acc)"))
       quirks.append(Quirk("l1_acc_bf16_nan_as_finite", "hazard", "Blackhole BF16 L1 adder treats NaN as finite exp=255 and flushes |sum|<2^-126 before rounding"))
     hw_max_err = 0.0 if (intermediate or l1_acc) else 2.0**-8
     return _make_op(op, unit, kind, rel_err, hw_max_err, intermediate=intermediate, acc_steps=acc_steps, quirks=quirks)
@@ -799,13 +799,12 @@ def _analyze_pack(
 
 
 def _select_program(p: KernelProgram) -> KernelProgram:
-  from tinybh.compiler.select import select
+  from tinybh.compiler.lower import select
 
   if p.stage == "trace":
     return select(p)
   # Avoid running full place/split on disk-cached _CachedProgram when select suffices.
-  if hasattr(p, "_trace") and "ops" not in getattr(p, "__dict__", {}):
-    return select(p._trace)
+  if p.trace is not None: return select(p.trace)
   return p
 
 
@@ -851,9 +850,16 @@ def _intermediate_pack_ids(p: KernelProgram, intermediate_outputs: frozenset[int
     return False
 
   res: set[int] = set()
+  latest = {}
   for o in p.ops:
-    if o.kind == "PACK" and is_consumed(o.dst[0].id, set()):
-      res.add(o.id)
+    if o.kind != "PACK": continue
+    dst = o.dst[0]
+    if is_consumed(dst.id, set()): res.add(o.id)
+    # A later L1 accumulation reads the preceding pack through its destination.
+    key = dst.id, id(dst.offset), dst.nbytes
+    if o.arg.accumulate is not None and o.arg.accumulate.vmax and key in latest:
+      res.add(latest[key])
+    latest[key] = o.id
   return res
 
 
@@ -882,14 +888,14 @@ def _compute_kernel_report(p: KernelProgram, inter_outs: frozenset[int]) -> Kern
       records.append(_analyze_unpack(o, plan, users))
     elif o.kind == "FPU":
       records.append(_analyze_fpu(o, plan))
-    elif o.kind == "MAP":
+    elif isinstance(plan, SfpuPlan) and o.kind == "MAP":
       records.extend(_analyze_sfpu(o, plan))
     elif o.kind == "PACK":
       prod_op = producers.get(o.src[0].id)
       rounded_bf16 = (
         prod_op is not None
         and prod_op.kind == "MAP"
-        and isinstance(prod_op.arg, InstPlan)
+        and isinstance(prod_op.arg, SfpuPlan)
         and prod_op.arg.expr is not None
         and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(prod_op.arg.expr))
       )
@@ -1047,7 +1053,7 @@ def analyze_graph(graph) -> GraphReport:
 
 
 def trace(fn, *args, grid=None, **kwargs) -> GraphReport:
-  from tinybh.compiler import dsl
+  from tinybh.compiler import dsl as kernel
   from tinybh.runtime.buffer import Buffer
   launches: list[tuple[KernelProgram, tuple[int, ...], tuple[int, ...]]] = []
 
@@ -1057,15 +1063,15 @@ def trace(fn, *args, grid=None, **kwargs) -> GraphReport:
     ins = [s for s in bound.arguments.values() if isinstance(s, Buffer)]
     p = k.lower(*kargs, grid=grid, to="trace", **kkwargs)
     upd = dict(p.updates)
-    out = tuple(ins[upd[i]] if i in upd else dsl._buffer(x) for i, x in enumerate(p.outputs))
+    out = tuple(ins[upd[i]] if i in upd else x.buffer() for i, x in enumerate(p.outputs))
     launches.append((p, tuple(id(x) for x in ins), tuple(id(x) for x in out)))
-    return out[0] if len(out) == 1 else out
+    return p.result(out)
 
-  token = dsl._trace_hook.set(hook)
+  token = kernel._trace_hook.set(hook)
   try:
     fn(*args, **kwargs)
   finally:
-    dsl._trace_hook.reset(token)
+    kernel._trace_hook.reset(token)
 
   # Backward pass: find every buffer id read by a later launch in the traced step.
   later_reads: list[frozenset[int]] = [frozenset()] * len(launches)

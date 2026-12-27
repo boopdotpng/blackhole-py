@@ -25,15 +25,12 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     @b.kernel(cores=cores)
     def cal_fpu(a_in, b_in):
       # L1-resident inputs: ZERO DRAM traffic inside the loop! Pure FPU + UNPACK!
-      out = b.dram.alloc((cores, faces), b.f32, face=face_rows)
-      al = b.noc.read(a_in[0])
-      bl = b.noc.read(b_in[0])
-      acc = b.fold(
-        trips,
-        b.dst.zeros((faces,), face=face_rows),
-        lambda _, s: b.fpu.mvmul(s, b.unpack.b(al), b.unpack.a(bl), fidelity=fidelity),
-      )
-      out[b.core.id] = b.pack(acc)
+      out = b.dram.empty((cores, faces, face_rows, 16), b.f32)
+      al = a_in[0].read()
+      bl = b_in[0].read()
+      acc = b.zeros((faces, face_rows, 16))
+      for _ in b.loop(trips): acc.mvmul(al.unpack_b(), bl.unpack_a(), fidelity=fidelity)
+      out[b.core.id] = acc.pack()
       return out
     return cal_fpu
 
@@ -41,11 +38,11 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     @b.kernel(cores=cores)
     def cal_sfpu(x_in):
       # L1-resident input: ZERO DRAM traffic inside the loop! Pure SFPU!
-      out = b.dram.alloc((cores, faces), b.f32, face=face_rows)
-      xl = b.noc.read(x_in[0])
-      v0 = b.unpack.dst(xl)
+      out = b.dram.empty((cores, faces, face_rows, 16), b.f32)
+      xl = x_in[0].read()
+      v = b.var(xl.unpack_dst())
 
-      def step(_, v):
+      def step(v):
         if op_name == "silu":
           return b.silu(v)
         if op_name == "sigmoid":
@@ -59,19 +56,19 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
         if op_name == "recip":
           return b.recip(v * v + 1.0)
         if op_name == "where":
-          return b.sfpu.map(lambda a: b.where(a > 0.0, a * 0.5, -a), v)
+          return b.where(v > 0.0, v * 0.5, -v)
         if op_name == "row_sum":
-          return b.sfpu.row_sum(v) * 0.0625
+          return v.sum(over=b.cols) * 0.0625
         if op_name == "row_max":
-          return b.sfpu.row_max(v)
+          return v.max(over=b.cols)
         if op_name == "bcast":
-          return v.bcast(b.rows)
+          return v.bcast(row=0)
         if op_name == "add":
           return v + 0.125
         return v * v + 0.125
 
-      res = b.fold(trips, v0, step)
-      out[b.core.id] = b.pack(res)
+      for _ in b.loop(trips): v.set(step(v))
+      out[b.core.id] = v.pack()
       return out
     return cal_sfpu
 
@@ -79,12 +76,12 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     # Pure UNPACR + PACR roundtrip in L1 (ZERO DRAM inside the loop!)
     @b.kernel(cores=cores)
     def cal_upk(x_in):
-      out = b.dram.alloc((cores, faces), d, face=face_rows)
-      xl = b.noc.read(x_in[0])
+      out = b.dram.empty((cores, faces, face_rows, 16), d)
+      xl = x_in[0].read()
       do_t = (op_name == "transpose") and (face_rows == 16)
       for _ in b.loop(trips):
-        v = b.unpack.dst(xl, T=do_t)
-        p_l1 = b.pack(v, dtype=d)
+        v = xl.unpack_dst(T=do_t)
+        p_l1 = v.pack(dtype=d)
       out[b.core.id] = xl
       return out
     return cal_upk
@@ -93,18 +90,18 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
   @b.kernel(cores=cores)
   def cal_dram(x_in):
     _, n, _ = x_in.tiles
-    out = b.dram.alloc((cores, faces), d, face=face_rows)
     if op_name == "write_only":
-      out_big = b.dram.alloc(x_in.tiles, d, face=face_rows)
-      z = b.pack(b.dst.zeros((faces,), face=face_rows), dtype=d)
+      out_big = b.dram.empty((*x_in.tiles, face_rows, 16), d)
+      z = b.zeros((faces, face_rows, 16)).pack(dtype=d)
       for i in b.loop(n):
         out_big[b.core.id, i] = z
       return out_big
-    grp = b.all_cores(noc=0) if (op_name == "mcast" and cores > 1) else None
+    out = b.dram.empty((cores, faces, face_rows, 16), d)
     src_c = 0 if op_name in ("shared", "mcast") else b.core.id
     for i in b.loop(n):
-      buf = b.noc.read(x_in[src_c, i], multicast=grp, stages=2)
-    out[b.core.id] = b.pack(b.dst.zeros((faces,), face=face_rows), dtype=d)
+      if op_name == "mcast" and cores > 1: x_in[src_c, i].multicast(depth=2, noc=0)
+      else: x_in[src_c, i].read(depth=2)
+    out[b.core.id] = b.zeros((faces, face_rows, 16)).pack(dtype=d)
     return out
   return cal_dram
 
@@ -112,12 +109,12 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
 def _calib_1op_params(r):
   k = _make_calib_1op(r["cores"], r["unit"], r["op_name"], r["dt"], r["face_rows"], r["faces"], r["fidelity"], r["trips"])
   if r["unit"] == "fpu":
-    a = b.Buffer((1,), b.bf16, face=r["face_rows"])
-    w = b.Buffer((1, r["faces"]), _DT[r["dt"]], face=16)
+    a = b.Buffer((1, r["face_rows"], 16), b.bf16)
+    w = b.Buffer((1, r["faces"], 16, 16), _DT[r["dt"]])
     return k, [a, w], {}
   if r["unit"] in ("sfpu", "upk"):
-    return k, [b.Buffer((1, r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
-  return k, [b.Buffer((r["cores"], r["trips"], r["faces"]), _DT[r["dt"]], face=r["face_rows"])], {}
+    return k, [b.Buffer((1, r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
+  return k, [b.Buffer((r["cores"], r["trips"], r["faces"], r["face_rows"], 16), _DT[r["dt"]])], {}
 
 
 def calib_1op_groups(seed=701):
@@ -207,31 +204,28 @@ def _make_dyn_gqa(h_q, h_kv, hd_t, stages, fidelity):
   @b.kernel(cores=h_q * n_chunks)
   def dyn_gqa_k(q, kc, vc, pos: b.i32[0:2048]):
     max_blk = kc.tiles[0]
-    out = b.dram.alloc((h_q * n_chunks, 4), b.bf16, face=1)
+    out = b.dram.empty((h_q * n_chunks, 4, 1, 16), b.bf16)
     qh = b.core.id // n_chunks
     dc = b.core.id % n_chunks
     kv = qh // gqa
-    qb = b.noc.read(q[qh])
+    qb = q[qh].read()
     n_blk = (pos // 16 + 1).clamp(1, max_blk)
 
-    def step(blk, m, l, o):
-      kb = b.noc.read(kc[blk, kv], stages=stages)
-      dot = b.fold(
-        hd_t,
-        b.dst.zeros((), face=1),
-        lambda d, a: b.fpu.mvmul(a, b.unpack.b(qb[d // 4, d % 4]), b.unpack.a(kb[d // 4, d % 4], T=True), fidelity=fidelity),
-      )
+    m, l, o = b.full((1, 16), -1e30), b.zeros((1, 16)), b.zeros((4, 1, 16))
+    for blk in b.loop(n_blk):
+      kb = kc[blk, kv].read(depth=stages)
+      dot = b.zeros((1, 16))
+      for d in b.loop(hd_t): dot.mvmul(qb[d // 4, d % 4].unpack_b(), kb[d // 4, d % 4].unpack_a(T=True), fidelity=fidelity)
       s = dot * (hd_t * 16) ** -0.5
-      peak = b.sfpu.maximum(m, b.sfpu.max(s, over=b.cols))
+      peak = b.maximum(m, s.max(over=b.cols))
       alpha, prob = b.exp(m - peak), b.exp(s - peak)
-      l_next = l * alpha + b.sfpu.sum(prob, over=b.cols)
-      pb = b.unpack.b(b.pack(prob, dtype=b.bf16))
-      vb = b.noc.read(vc[blk, kv, dc], stages=stages)
-      o_next = b.fpu.mvmul(o * alpha, pb, b.unpack.a(vb), fidelity=fidelity)
-      return peak, l_next, o_next
-
-    _, l, o = b.fold(n_blk, (b.dst.zeros((), face=1) + (-1e30), b.dst.zeros((), face=1), b.dst.zeros((4,), face=1)), step)
-    out[b.core.id] = b.pack(o / l, dtype=b.bf16)
+      m.set(peak)
+      l.set(l * alpha + prob.sum(over=b.cols))
+      pb = prob.pack(dtype=b.bf16).unpack_b()
+      vb = vc[blk, kv, dc].read(depth=stages)
+      o *= alpha
+      o.mvmul(pb, vb.unpack_a(), fidelity=fidelity)
+    out[b.core.id] = (o / l).pack(dtype=b.bf16)
     return out
   return dyn_gqa_k
 
@@ -241,9 +235,9 @@ def _dyn_gqa_params(r):
   nc = hd_t // 4
   k = _make_dyn_gqa(h_q, h_kv, hd_t, r["stages"], r["fidelity"])
   args = [
-    b.Buffer((h_q, nc, 4), b.bf16, face=1),
-    b.Buffer((r["max_blk"], h_kv, nc, 4), b.bf16),
-    b.Buffer((r["max_blk"], h_kv, nc, 4), b.bf16),
+    b.Buffer((h_q, nc, 4, 1, 16), b.bf16),
+    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), b.bf16),
+    b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), b.bf16),
     r["params"]["pos"],
   ]
   return k, args, {}
@@ -322,10 +316,10 @@ def params(r):
       return llama.params(orig)
     if orig.get("op") == "random":
       from . import randomized
-      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"]), b.f32)], randomized.params(orig)
+      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"], 16, 16), b.f32)], randomized.params(orig)
     from . import collect
     c, n, f = orig["cores"], orig["trips"], orig["faces"]
-    return collect.pipeline(c), [b.Buffer((c, n, f), b.f32)], dict(depth=orig["depth"], op=orig["op"])
+    return collect.pipeline(c), [b.Buffer((c, n, f, 16, 16), b.f32)], dict(depth=orig["depth"], op=orig["op"])
   raise ValueError(f"unknown calib suite {s}")
 
 

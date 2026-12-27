@@ -140,7 +140,7 @@ class Qwen3_8_27B:
     tp = self.tp
 
     if self.offline:
-      desc = lambda shp, dt=f32, fc=16, nm="": Buffer(shp, dt, face=fc, name=f"r{rank}.{nm}")
+      desc = lambda shp, dt=f32, fc=16, nm="": Buffer((*shp, fc, 16), dt, name=f"r{rank}.{nm}")
       cos_t = desc((self.max_ctx, ROPE_HALF_T), f32, 1, "cos")
       sin_t = desc((self.max_ctx, ROPE_HALF_T), f32, 1, "sin")
       mask_t = desc((17,), f32, 1, "mask_tab")
@@ -184,45 +184,45 @@ class Qwen3_8_27B:
 
     up = lambda arr, **kw: upload_buffer(arr, device=dev, cluster=cl, **kw)
     cos_np, sin_np = rope_tables(self.max_ctx)
-    cos_t = up(cos_np, shape=(self.max_ctx, ROPE_HALF_T), face=1)
-    sin_t = up(sin_np, shape=(self.max_ctx, ROPE_HALF_T), face=1)
-    mask_t = up(causal_mask_table(), shape=(17,), face=1)
-    row_mask_t = up(row_select_table(), shape=(16,), face=16)
-    lane_mask_t = up(lane_select_table(), shape=(16,), face=1)
+    cos_t = up(cos_np, shape=(self.max_ctx, ROPE_HALF_T, 1, 16))
+    sin_t = up(sin_np, shape=(self.max_ctx, ROPE_HALF_T, 1, 16))
+    mask_t = up(causal_mask_table(), shape=(17, 1, 16))
+    row_mask_t = up(row_select_table(), shape=(16, 16, 16))
+    lane_mask_t = up(lane_select_table(), shape=(16, 1, 16))
 
     f = safe_open(str(self.safetensors_path), framework="np")
-    final_norm = up(f.get_tensor("norm"), shape=(D_BLK, 4), face=1)
+    final_norm = up(f.get_tensor("norm"), shape=(D_BLK, 4, 1, 16))
     if head:
       emb_sl = f.get_slice("embed")
-      embed_lo = up(emb_sl[:HALF_VOCAB], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
-      embed_hi = up(emb_sl[HALF_VOCAB:], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4), face=1)
+      embed_lo = up(emb_sl[:HALF_VOCAB], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4, 1, 16))
+      embed_hi = up(emb_sl[HALF_VOCAB:], dtype=bf16, shape=(HALF_VOCAB, D_BLK, 4, 1, 16))
       lm_sl = f.get_slice("lm_head")
       if tp == 2:
         lm_head = (
-          up(lm_sl[rank * HALF_VOCAB_BLK : (rank + 1) * HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
+          up(lm_sl[rank * HALF_VOCAB_BLK : (rank + 1) * HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4, 16, 16)),
         )
       else:
         lm_head = (
-          up(lm_sl[:HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
-          up(lm_sl[HALF_VOCAB_BLK:], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4), face=16),
+          up(lm_sl[:HALF_VOCAB_BLK], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4, 16, 16)),
+          up(lm_sl[HALF_VOCAB_BLK:], dtype=bf16, shape=(HALF_VOCAB_BLK, DT, 4, 16, 16)),
         )
     else:
       embed_lo = embed_hi = lm_head = None
 
     layers = {i: self._load_layer(i, rank, f, dev, cl) for i in self.layer_ids}
-    h = Buffer.zeros((D_BLK, 4), f32, device=dev, face=1)
+    h = Buffer.zeros((D_BLK, 4, 1, 16), f32, device=dev)
 
     caches = {}
     for i in self.layer_ids:
       if is_full_attn(i):
         caches[i] = SimpleNamespace(
-          k=Buffer.zeros((self.max_blk, self.h_kv, HD_T // 4, 4), bf16, device=dev),
-          v=Buffer.zeros((self.max_blk, self.h_kv, HD_T // 4, 4), bf16, device=dev),
+          k=Buffer.zeros((self.max_blk, self.h_kv, HD_T // 4, 4, 16, 16), bf16, device=dev),
+          v=Buffer.zeros((self.max_blk, self.h_kv, HD_T // 4, 4, 16, 16), bf16, device=dev),
         )
       else:
         caches[i] = SimpleNamespace(
-          conv=Buffer.zeros((3, self.conv_blk, 4), f32, device=dev, face=1),
-          S=Buffer.zeros((self.vh, VD_T, KD_T), f32, device=dev),
+          conv=Buffer.zeros((3, self.conv_blk, 4, 1, 16), f32, device=dev),
+          S=Buffer.zeros((self.vh, VD_T, KD_T, 16, 16), f32, device=dev),
         )
 
     return SimpleNamespace(
@@ -272,10 +272,10 @@ class Qwen3_8_27B:
     base = dict(
       full=is_full_attn(i),
       down_fid=2 if down_dt is bfp8 else 1,
-      in_norm=up(f.get_tensor(pre + "in_norm"), shape=(D_BLK, 4), face=1),
-      post_norm=up(f.get_tensor(pre + "post_norm"), shape=(D_BLK, 4), face=1),
-      w_gu=up(w_gu, dtype=bfp4, shape=(self.inter_blk, 2, DT, 4), face=16),
-      w_down=up(w_down, dtype=down_dt, shape=(D_BLK, self.inter_t, 4), face=16),
+      in_norm=up(f.get_tensor(pre + "in_norm"), shape=(D_BLK, 4, 1, 16)),
+      post_norm=up(f.get_tensor(pre + "post_norm"), shape=(D_BLK, 4, 1, 16)),
+      w_gu=up(w_gu, dtype=bfp4, shape=(self.inter_blk, 2, DT, 4, 16, 16)),
+      w_down=up(w_down, dtype=down_dt, shape=(D_BLK, self.inter_t, 4, 16, 16)),
     )
 
     if is_full_attn(i):
@@ -296,10 +296,10 @@ class Qwen3_8_27B:
         o_k = self.h_q * HD_T
         w_o = f.get_slice(pre + "w_o")[:, rank * o_k : (rank + 1) * o_k]
       base |= dict(
-        w_qkvg=up(w_qkvg, dtype=bfp8, shape=(self.qkvg_blk, DT, 4), face=16),
-        w_o=up(w_o, dtype=bfp8, shape=(D_BLK, self.h_q * HD_T, 4), face=16),
-        q_norm=up(f.get_tensor(pre + "q_norm"), shape=(HD_T,), face=1),
-        k_norm=up(f.get_tensor(pre + "k_norm"), shape=(HD_T,), face=1),
+        w_qkvg=up(w_qkvg, dtype=bfp8, shape=(self.qkvg_blk, DT, 4, 16, 16)),
+        w_o=up(w_o, dtype=bfp8, shape=(D_BLK, self.h_q * HD_T, 4, 16, 16)),
+        q_norm=up(f.get_tensor(pre + "q_norm"), shape=(HD_T, 1, 16)),
+        k_norm=up(f.get_tensor(pre + "k_norm"), shape=(HD_T, 1, 16)),
       )
     else:
       if tp == 1:
@@ -335,13 +335,13 @@ class Qwen3_8_27B:
         dt_bias = f.get_slice(pre + "dt_bias_tp2")[rank]
 
       base |= dict(
-        w_qkvz=up(w_qkvz, dtype=bfp8, shape=(self.qkvz_blk, DT, 4), face=16),
-        w_ba=up(w_ba, dtype=bf16, shape=(2, DT, 4), face=16),
-        w_out=up(w_out, dtype=bfp8, shape=(D_BLK, self.z_t, 4), face=16),
-        conv_w=up(conv_w, shape=(self.conv_blk, 4, 4), face=1),
-        A_neg=up(a_neg, shape=(4,), face=1),
-        dt_bias=up(dt_bias, shape=(4,), face=1),
-        gdn_norm=up(f.get_tensor(pre + "gdn_norm"), shape=(VD_T,), face=1),
+        w_qkvz=up(w_qkvz, dtype=bfp8, shape=(self.qkvz_blk, DT, 4, 16, 16)),
+        w_ba=up(w_ba, dtype=bf16, shape=(2, DT, 4, 16, 16)),
+        w_out=up(w_out, dtype=bfp8, shape=(D_BLK, self.z_t, 4, 16, 16)),
+        conv_w=up(conv_w, shape=(self.conv_blk, 4, 4, 1, 16)),
+        A_neg=up(a_neg, shape=(4, 1, 16)),
+        dt_bias=up(dt_bias, shape=(4, 1, 16)),
+        gdn_norm=up(f.get_tensor(pre + "gdn_norm"), shape=(VD_T, 1, 16)),
       )
     return SimpleNamespace(**base)
 
@@ -350,11 +350,11 @@ class Qwen3_8_27B:
     for r in self.ranks:
       for i, c in r.caches.items():
         if is_full_attn(i):
-          enqueue_op(g, zero_tiles, c.k.view(-1))
-          enqueue_op(g, zero_tiles, c.v.view(-1))
+          enqueue_op(g, zero_tiles, c.k.view(-1, 16, 16))
+          enqueue_op(g, zero_tiles, c.v.view(-1, 16, 16))
         else:
-          enqueue_op(g, zero_tiles, c.conv.view(-1, face=16))
-          enqueue_op(g, zero_tiles, c.S.view(-1))
+          enqueue_op(g, zero_tiles, c.conv.view(-1, 16, 16))
+          enqueue_op(g, zero_tiles, c.S.view(-1, 16, 16))
 
   def reset_caches(self):
     g = CommandGraph(self.cluster)

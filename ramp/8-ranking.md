@@ -13,7 +13,7 @@ cycles = predict_cycles(attend.lower(*args, to="place"), params={"pos": 256})
 ```
 
 - **Zero extra eval cost & zero PyTorch dependency at inference**: takes only the normal placed IR (`to="place"`), encodes it (including explicit `SYNC` nodes/edges, hardware instruction histograms, exact per-worker loop/guard counts, static NoC/bank/alignment geometry, and analytical `boop-docs` isolated per-op cycle priors), and runs a 3-seed geometric-mean ensemble of 267k-parameter 4-layer bidirectional GNNs in C++ ([predict.cpp](../tinybh/sim/predict.cpp)) in **~1.06 ms median** (`~20–29 ms` for a complete 10-kernel transformer layer; `0.4–0.7%` error on unseen 64-layer Qwen 3.8 27B TP=1 & TP=2 Ethernet `tok/s`).
-- Weights live in [tinybh/sim/data/p150_bhgraph5.bin](../tinybh/sim/data/p150_bhgraph5.bin) (`_s2.bin`, `_s3.bin`), trained on **16,606 P150 hardware timings** (including 2,571 `VIZ=2` per-unit PMC-supervised runs and 2-card 2×400G Ethernet `noc.exchange` collectives) across both good and pathological/bad schedules covering streaming, NoC routing, GEMM/FPU/BFP8/BFP4, 2D folded slab GEMMs, wide-K GEMV, multi-pass reductions, collectives/control-flow, serial recurrences, chunked online softmax, runtime `param`/`scalar` kernels, and isolated 1-op calibration anchors.
+- Weights live in [tinybh/sim/data/p150_bhgraph5.bin](../tinybh/sim/data/p150_bhgraph5.bin) (`_s2.bin`, `_s3.bin`), trained on **16,606 P150 hardware timings** (including 2,571 `VIZ=2` per-unit PMC-supervised runs and 2-card 2×400G Ethernet `exchange` collectives) across both good and pathological/bad schedules covering streaming, NoC routing, GEMM/FPU/BFP8/BFP4, 2D folded slab GEMMs, wide-K GEMV, multi-pass reductions, collectives/control-flow, serial recurrences, chunked online softmax, runtime `param`/`scalar` kernels, and isolated 1-op calibration anchors.
 - Re-train, validate, collect hardware sweeps, or benchmark whole-model `tok/s` with `python3 -m tinybh.sim.{train,validate,varied,universal,calibrate,active1,active2,bench_model_tps}`.
 
 ## Analytical heuristic ranker (`simulate` / `rank`)
@@ -24,10 +24,10 @@ from tinybh.sim import rank, simulate
 
 @bh.kernel
 def gamma(x, *, net):
-  group = None if net is None else bh.all_cores(noc=net)
-  return bh.pack(bh.unpack.dst(bh.noc.read(x, multicast=group)))
+  local = x.read() if net is None else x.multicast(noc=net)
+  return local.unpack_dst().pack()
 
-x = bh.Tile[bh.f32, 4]
+x = bh.Buffer((4, 16, 16))
 options = {"direct": None, "noc0": 0, "noc1": 1}
 results = {name: simulate(gamma.lower(x, net=net, to="place")) for name, net in options.items()}
 for tier in rank(results):

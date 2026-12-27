@@ -8,7 +8,7 @@ from tinybh.dtype import DType
 from tinybh.helpers import CACHE_DIR, ContextVar
 from tinybh.runtime.abi import PROG_HDR_BYTES, PROG_MAX_BYTES, Program
 from .emit import RawKernel, RawStreams, raw_kernel
-from .uop import BRISC, MATH, NCRISC, PACK, UNPACK, KernelProgram, MemRef, Op, Val
+from .ir import BRISC, MATH, NCRISC, PACK, UNPACK, KernelProgram, MemRef, Op, Val
 
 TT_KERNEL_CACHE = ContextVar("TT_KERNEL_CACHE", 1)
 _images: WeakValueDictionary = WeakValueDictionary()
@@ -41,8 +41,7 @@ def _version() -> bytes:
   root = Path(__file__).resolve().parents[1]
   files = (
     "arch", "asm", "dtype", "helpers", "runtime/abi", "runtime/grid", "autogen/cfg", "autogen/rv32", "autogen/tensix",
-    "compiler/__init__", "compiler/uop", "compiler/lane", "compiler/macros", "compiler/lregs", "compiler/dsl",
-    "compiler/select", "compiler/place", "compiler/split", "compiler/hazard", "compiler/replay", "compiler/collectives", "compiler/emit",
+    "compiler/__init__", "compiler/ir", "compiler/sfpu", "compiler/dsl", "compiler/lower", "compiler/emit", "runtime/buffer",
   )
   h = hashlib.sha256()
   for name in files: h.update(hashlib.sha256((root / f"{name}.py").read_bytes()).digest())
@@ -50,7 +49,7 @@ def _version() -> bytes:
 
 def _key(p: KernelProgram) -> bytes:
   ops = [(o.id, o.kind, o.src, o.dst, o.arg, o.role, o.scope) for o in p.ops]
-  body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, ops)
+  body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.l1_limit, ops)
   return hashlib.sha256(_version() + pickle.dumps(body, protocol=5)).digest()
 
 class _CachedProgram(KernelProgram):
@@ -59,24 +58,25 @@ class _CachedProgram(KernelProgram):
   @classmethod
   def hit(cls, trace: KernelProgram, binary: Program):
     p = object.__new__(cls)
-    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates"):
+    for field in ("name", "grid", "cores", "inputs", "outputs", "params", "updates", "return_count", "l1_limit"):
       object.__setattr__(p, field, getattr(trace, field))
+    object.__setattr__(p, "trace", trace)
     object.__setattr__(p, "_trace", trace)
     object.__setattr__(p, "stage", "emit")
     object.__setattr__(p, "binary", binary)
     return p
 
   def __getattr__(self, name: str):
-    if name not in ("ops", "placement", "streams", "assembly"): raise AttributeError(name)
+    if name not in ("ops", "placement", "streams", "assembly", "notes"): raise AttributeError(name)
     if self._trace.stage == "trace":
       streams = self._trace.lower("streams")
       for field in ("ops", "placement", "streams"): object.__setattr__(self, field, getattr(streams, field))
       object.__setattr__(self, "_trace", streams)
-    if name == "assembly":
+    if name in ("assembly", "notes"):
       from .emit import emit
       full = emit(self._trace)
       if full.binary != self.binary: raise RuntimeError("cached kernel differs from current assembly")
-      object.__setattr__(self, "assembly", full.assembly)
+      for field in ("assembly", "notes"): object.__setattr__(self, field, getattr(full, field))
     return object.__getattribute__(self, name)
 
 def _read(path: Path, key: bytes, p: KernelProgram) -> Program | None:

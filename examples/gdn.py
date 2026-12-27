@@ -3,39 +3,39 @@ import argparse
 
 import numpy as np
 
-from tinybh import Buffer, Row, TILED, Tile, cols, core, dram, exp, f32, kernel, log, loop, noc, pack, rows, rsqrt, sfpu, sigmoid, unpack, where
+from tinybh import Buffer, TILED, cols, core, dram, exp, f32, kernel, log, loop, rsqrt, sigmoid, where
 
 
 def normalize(x):
-  v = unpack.dst(noc.read(x))
-  return pack((v * rsqrt(sfpu.sum(v * v) + 1e-6)).bcast(rows))
+  v = x.read().unpack_dst()
+  return (v * rsqrt((v * v).sum() + 1e-6)).bcast(row=0).pack()
 
 
 def dot(state, weights):
   products = state * weights
-  return sfpu.sum(sum(products), over=cols)
+  return sum(products).sum(over=cols)
 
 
 @kernel(cores=16)
-def gdn_step_sfpu(state: Tile[f32, 16, 4, 4], q: Row[f32, 16, 4], k: Row[f32, 16, 4],
-                  v: Tile[f32, 16, 4], gates: Row[f32, 16]):
+def gdn_step_sfpu(state: dram((16, 4, 4, 16, 16), f32), q: dram((16, 4, 1, 16), f32), k: dram((16, 4, 1, 16), f32),
+                  v: dram((16, 4, 16, 16), f32), gates: dram((16, 1, 16), f32)):
   """One head per worker. Each state block holds 16 value rows by 64 keys."""
   h = core.id
-  next_state, out = dram.alloc(state), dram.alloc(v)
+  next_state, out = dram.empty(state), dram.empty(v)
   q, k = normalize(q[h]), normalize(k[h])
-  gate = unpack.dst(noc.read(gates[h]))
-  z, a, b = (gate.elem[i] for i in range(3))
-  decay = exp(-exp(a) * where(z > 20., z, log(1. + exp(z)))).bcast(rows)
-  beta = sigmoid(b).bcast(rows)
+  gate = gates[h].read().unpack_dst()
+  z, a, b = (gate.bcast(col=i) for i in range(3))
+  decay = exp(-exp(a) * where(z > 20., z, log(1. + exp(z)))).bcast(row=0)
+  beta = sigmoid(b).bcast(row=0)
 
   for j in loop(4):
-    old = unpack.dst(noc.read(state[h, j])) * decay
-    kd = unpack.dst(k)
+    old = state[h, j].read().unpack_dst() * decay
+    kd = k.unpack_dst()
     pred = dot(old, kd)
-    delta = beta * (unpack.dst(noc.read(v[h, j])) - pred)
+    delta = beta * (v[h, j].read().unpack_dst() - pred)
     new = old + delta * kd
-    next_state[h, j] = pack(new)
-    out[h, j] = pack(dot(new, unpack.dst(q)))
+    next_state[h, j] = new.pack()
+    out[h, j] = dot(new, q.unpack_dst()).pack()
   return next_state, out
 
 
@@ -45,10 +45,10 @@ def check(device=0):
   def upload(x): return Buffer.from_numpy(x, layout=TILED, device=device)
 
   state = normal(16, 64, 64) / 8
-  s = Buffer.from_numpy(state, tilize=True, device=device)
+  s = Buffer.from_numpy(state, tilize=True, device=device).view(16, 4, 4, 16, 16)
   for _ in range(3):
     q, k, v, gates = normal(16, 64), normal(16, 64), normal(16, 64), normal(16, 1, 16)
-    vectors = [Buffer.from_numpy(x, face=1, tilize=True, device=device) for x in (q, k)]
+    vectors = [upload(x.reshape(16, 4, 1, 16)) for x in (q, k)]
     values = upload(np.repeat(v.reshape(16, 4, 16, 1), 16, axis=3))
     previous, before = s, s.numpy()
     s, result = gdn_step_sfpu(s, *vectors, values, upload(gates))
@@ -60,7 +60,7 @@ def check(device=0):
     delta = (v - (state * k[:, None]).sum(2)) / (1 + np.exp(-b))
     state += delta[:, :, None] * k[:, None]
     out = (state * q[:, None]).sum(2)
-    for name, got, want in (("state", s.numpy(), state), ("output", result.numpy(raw=True).reshape(16, 64, 16), out[:, :, None])):
+    for name, got, want in (("state", s.view(16, 64, 64).numpy(), state), ("output", result.numpy(raw=True).reshape(16, 64, 16), out[:, :, None])):
       ref = np.broadcast_to(want, got.shape)
       rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
       print(f"{name} relative L2 error {rel:.3g}")
