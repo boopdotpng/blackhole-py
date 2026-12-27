@@ -938,6 +938,14 @@ def _eval_ir(
             b, a = o.src
             b_fn, a_fn = slice_fn(b, cur_venv, cur_env), slice_fn(a, cur_venv, cur_env)
             cur_env[dst.id] = lambda f, r, c, _b=b_fn, _a=a_fn: _b(f, r, c) + _a(f, r, c)
+          elif plan.kind == "sub":
+            a, b = o.src
+            a_fn, b_fn = slice_fn(a, cur_venv, cur_env), slice_fn(b, cur_venv, cur_env)
+            cur_env[dst.id] = lambda f, r, c, _a=a_fn, _b=b_fn: _a(f, r, c) - _b(f, r, c)
+          elif plan.kind == "mul":
+            acc, b, a = o.src
+            acc_fn, b_fn, a_fn = slice_fn(acc, cur_venv, cur_env), slice_fn(b, cur_venv, cur_env), slice_fn(a, cur_venv, cur_env)
+            cur_env[dst.id] = lambda f, r, c, _acc=acc_fn, _b=b_fn, _a=a_fn: _uop_simplify(_acc(f, r, c) + _b(f, r, c) * _a(f, r, c))
           elif capture_write is None:
             opaque.append(f"{o.origin}: unsupported FPU kind {plan.kind}")
         elif isinstance(o.arg, ZeroAccPlan) or isinstance(o.arg, SfpuPlan) and o.arg.exprs:

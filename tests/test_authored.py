@@ -125,6 +125,23 @@ def _elwadd(g, a, b):
   return a.elwadd(b.T).pack()
 
 
+def _elementwise(g, a, b, c=None, *, op, fidelity=None, T=None, trips=None):  # noqa: N803
+  """One FPU elementwise op on two DRAM inputs: a - b, a * b or a + b, optionally transposing one side or accumulating onto c * 2."""
+  x, y = a.read(), b.read()
+  if T == "left": x = x.T
+  if T == "right": y = y.T
+  def value():
+    v = getattr(x, op)(y, **({"fidelity": fidelity} if op == "elwmul" else {}))
+    return v if c is None else c.read() * 2.0 + v
+  if trips is None:
+    out = g.dram(a.shape, dtypes.f32)
+    out[...] = value().pack()
+    return out
+  out = g.dram((trips, *a.shape), dtypes.f32)
+  for i in g.loop(trips): out[i] = value().pack()
+  return out
+
+
 def _moves(g, x, local):
   c = g.core
   base = c.y // 2 * 2
@@ -412,12 +429,53 @@ class TestAuthored(unittest.TestCase):
       return Tensor.stack(upper, upper * 0.0 + 1.0)
     self.assertEqual(bh.check(kernel, ref, probe=True).verdict, bh.PROBED_OK)
     # One spelling each. Movement, allocation and regions stay on g, math is methods.
-    for name in ("where", "mma", "elwadd", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
+    for name in ("where", "mma", "elwadd", "elwsub", "elwmul", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
       self.assertFalse(hasattr(g, name), name)
     with self.assertRaisesRegex(TypeError, "x.exp"): bh.exp(x)
     with self.assertRaisesRegex(TypeError, "pred.where"): bh.where(x > 0., x, 0.)
     with self.assertRaisesRegex(TypeError, "matmul multiplies L1"): (x + 1.0) @ x
     with self.assertRaisesRegex(TypeError, "in no graph"): one.pack()
+
+  def test_fpu_elementwise(self):
+    # The FPU adds, subtracts and multiplies L1 values elementwise. Only SrcA reads transposed: a difference reads its left operand
+    # there, a sum or product either one. A product accumulates in fidelity phases as a matrix product does.
+    tile = bh.dram((4, 16, 16), dtypes.bf16)
+    cases = (
+      ("elwsub", None, "unpack unpack sub", "AB", lambda a, b: a - b),
+      ("elwsub", "left", "unpack transpose sub", "AB", lambda a, b: a.transpose(-1, -2) - b),
+      ("elwadd", "left", "unpack transpose add", "BA", lambda a, b: b + a.transpose(-1, -2)),  # the transposed side reads through SrcA
+      ("elwmul", None, "lanes unpack unpack mul", "BA", lambda a, b: a * b),
+      ("elwmul", "right", "lanes unpack transpose mul", "BA", lambda a, b: a * b.transpose(-1, -2)),
+    )
+    for op, T, want, banks, ref in cases:  # noqa: N806
+      with self.subTest(op=op, T=T):
+        kernel = bh.build_kernel(_elementwise, tile, tile, cores=1, op=op, T=T)
+        calls = [line.split(" = ", 1)[1].split("(")[0] for line in self.roundtrip(kernel).splitlines() if " = " in line]
+        self.assertEqual(" ".join(c for c in calls if c != "read"), want + " pack")
+        fpu = next(o for o in kernel.lower(to="trace").ops if o.kind == "FPU")
+        self.assertEqual("".join(x.space for x in fpu.src[-2:]), banks)
+        self.assertEqual(bh.check(kernel, ref).verdict, bh.EQUAL)
+    # acc + a.elwmul(b) accumulates on the FPU: no zero, and no SFPU add.
+    acc = bh.build_kernel(_elementwise, tile, tile, bh.dram((4, 16, 16)), cores=1, op="elwmul", T="right", fidelity=2)
+    text = self.roundtrip(acc)
+    self.assertIn("mul(%v", text)
+    self.assertIn("fidelity=2", text)
+    self.assertNotIn("zero", text)
+    self.assertEqual(text.count("lanes("), 1)
+    self.assertEqual(bh.check(acc, lambda a, b, c: c * 2.0 + a * b.transpose(-1, -2)).verdict, bh.EQUAL)
+    # A loop of products is one MOP per trip's phases, and the precision report prices the phases as it does for MVMUL.
+    report = bh.precision.analyze(bh.build_kernel(_elementwise, tile, tile, cores=1, op="elwmul", fidelity=1).lower(to="select"))
+    fpu = next(o for o in report.ops if o.unit == "fpu")
+    self.assertEqual(fpu.kind, "elwmul bf16xbf16 HiFi1")
+    self.assertTrue(any(q.code == "elwmul_hifi1_partial_omit" for q in fpu.quirks))
+    self.assertEqual(next(o for o in bh.precision.analyze(bh.build_kernel(_elementwise, tile, tile, cores=1, op="elwsub").lower(to="select")).ops
+                          if o.unit == "fpu").kind, "elwsub")
+    g = bh.Graph("errors", cores=1)
+    a, b = g.l1((4, 16, 16), dtypes.bf16), g.l1((4, 16, 16), dtypes.bf16)
+    with self.assertRaisesRegex(ValueError, "the left one"): a.elwsub(b.T)
+    with self.assertRaisesRegex(ValueError, "one operand"): a.T.elwmul(b.T)
+    with self.assertRaisesRegex(TypeError, "pack math operands first"): (a + 1.0).elwmul(b)
+    with self.assertRaisesRegex(ValueError, "matching full faces"): a.elwmul(g.l1((2, 16, 16), dtypes.bf16))
 
   def test_l1_versions(self):
     # Math reads an L1 value when it runs. A pack into that buffer runs the pending reads of it first, and math written after
@@ -676,6 +734,40 @@ class TestSilicon(unittest.TestCase):
       self.addCleanup(out.free)
       ref = (8 * data + 28)**2 if fn is _split else (data + 1).sum(axis=0)
       np.testing.assert_array_equal(out.numpy(), ref)
+
+  def test_fpu_elementwise(self):
+    rng = np.random.default_rng(7)
+    def run(data, **options):
+      args = [self.upload(x, layout=bh.TILED) for x in data]
+      kernel = bh.build_kernel(_elementwise, *args, cores=1, **options)
+      out = kernel(*args)
+      self.addCleanup(out.free)
+      return out.numpy(), kernel
+    for dt in (ml_dtypes.bfloat16, np.float32, np.float16):
+      with self.subTest(dtype=np.dtype(dt).name):
+        # Quarters are exact in every format and at every fidelity.
+        a, b = ((rng.integers(-8, 9, (4, 16, 16)) / 4).astype(dt) for _ in range(2))
+        c = rng.integers(-8, 9, (4, 16, 16)).astype(np.float32)
+        x, y, yt = a.astype(np.float32), b.astype(np.float32), b.astype(np.float32).swapaxes(-1, -2)
+        np.testing.assert_array_equal(run((a, b), op="elwsub")[0], x - y)
+        np.testing.assert_array_equal(run((a, b), op="elwsub", T="left")[0], x.swapaxes(-1, -2) - y)
+        np.testing.assert_array_equal(run((a, b), op="elwadd", T="left")[0], x.swapaxes(-1, -2) + y)
+        np.testing.assert_array_equal(run((a, b), op="elwmul")[0], x * y)
+        np.testing.assert_array_equal(run((a, b), op="elwmul", T="right", fidelity=1)[0], x * yt)
+        np.testing.assert_array_equal(run((a, b, c), op="elwmul", T="right")[0], c * 2 + x * yt)
+        np.testing.assert_array_equal(run((a, b), op="elwmul", trips=8)[0], np.broadcast_to(x * y, (8, 4, 16, 16)))
+        # Full mantissas: each phase count stays inside what the precision report states for the product and its two unpacks.
+        a, b = (rng.standard_normal((4, 16, 16)).astype(dt) for _ in range(2))
+        want = a.astype(np.float64) * b.astype(np.float64)
+        errors = []
+        for fidelity in (1, 2, 3, 4):
+          got, kernel = run((a, b), op="elwmul", fidelity=fidelity)
+          report = bh.precision.analyze(kernel.lower(to="select"))
+          bound = sum(o.rel_err for o in report.ops if o.unit in ("fpu", "unpack"))
+          errors.append(np.max(np.abs(got - want) / np.abs(want)))
+          self.assertLessEqual(errors[-1], bound * 1.01 + 2.0**-22, fidelity)
+        self.assertLess(errors[1], errors[0])
+        self.assertLess(errors[3], errors[1])
 
   def test_pass_search(self):
     # Random lane DAGs with shared values and several results: multi-output passes, splits and Dst reuse against NumPy.

@@ -41,6 +41,11 @@ class Bandwidth:
     return max(self.issue, self.nbytes / (self.ports * L1_RATE))
 
 
+# One trip of a four-face elementwise product by fidelity phases: both banks reload at L1 bandwidth while each phase issues eight ELWMULs.
+# A trip measures five cycles more than its phases (ZEROACC and the hand-off between trips), hidden under the reload at one phase.
+ELWMUL_CYCLES = {n: Bandwidth(4096, issue=8 * n + 5, ports=2) for n in (1, 3, 4)}
+
+
 def pack_bound(faces, *, rows=16, dtype=dtypes.f32, row_major=False, start=0):
   # One PACR reads up to four rows or four aligned faces. Last costs
   # two more cycles. E4M3 goes via the packer's 16-bit input path.
@@ -952,6 +957,14 @@ class TestRoofline(unittest.TestCase):
       bound = Bandwidth(2048 * dt.itemsize, issue=17 if dt is dtypes.fp8e4m3 else 0, ports=2)
       self.profile(f"ELWADD {dt.name}", reload, dt, (data,), x[:, :4] + x[:, 4:8], 8192, bound,
                    fn=lambda v: bh.elwadd(v[:4].unpack_b(), v[4:].unpack_a()))
+      self.profile(f"ELWSUB {dt.name}", reload, dt, (data,), x[:, 4:8] - x[:, :4], 8192, bound,
+                   fn=lambda v: dsl._elwsub(v[4:].unpack_a(), v[:4].unpack_b()))
+    # An elementwise product costs one FPU pass over both sources per fidelity phase. The operands are quarters, so every phase count is exact.
+    for dt, phases in ((dtypes.bf16, 1), (dtypes.bf16, 3), (dtypes.f16, 4)):
+      def product(v, phases=phases):
+        acc = bh.zeros((4, 16, 16))
+        return acc.set(dsl._elwmul(acc.ref, v[:4].unpack_b().ref, v[4:].unpack_a().ref, phases)).value
+      self.profile(f"ELWMUL {dt.name} HiFi{phases}", reload, dt, (x[:, :8],), x[:, :4] * x[:, 4:8], 8192, ELWMUL_CYCLES[phases], fn=product)
     a = x[:, :4]
     self.profile("half widen", reload, dtypes.f16, (a,), a, 8192, 118, fn=bh.L1.unpack_dst)
     self.profile("TF32 via A", reload, dtypes.f32, (a,), a, 8192, Bandwidth(4096), fn=lambda v: v.unpack_a().widen())

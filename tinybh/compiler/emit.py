@@ -14,7 +14,7 @@ from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
 from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, val
-from .lower import COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
+from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 # **** Hazards: instruction checks and the scoreboard ****
 
@@ -592,7 +592,7 @@ class Emitter(Stream):
     if isinstance(o.arg, PackPlan) and not o.dst[0].row_major and o.src[0].faces == 16 and o.src[0].rows == 16:
       return ReplaySpec("pack", o.arg.packs, 64)
     if o.id in self.math_loops:
-      kind = "widen" if isinstance(o.arg, WidenPlan) else ("mma" if isinstance(o.arg, MatrixPlan) and o.arg.kind == "mma" else "sfpu")
+      kind = "widen" if isinstance(o.arg, WidenPlan) else ("mma" if isinstance(o.arg, MatrixPlan) and o.arg.kind in ACCUMULATING else "sfpu")
       return ReplaySpec(kind, tuple(self._bind_body(o.arg)), self.math_loops[o.id], o.arg.fidelity if isinstance(o.arg, MatrixPlan) else 1)
     if not isinstance(o.arg, SfpuPlan) or o.arg.repeat is None: return None
     x = o.dst[0]

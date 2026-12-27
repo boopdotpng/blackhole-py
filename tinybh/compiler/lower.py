@@ -159,8 +159,12 @@ def _widen_plan(op, source_dt: DType) -> WidenPlan:
   body.append(tt.SETRWC(release=1))
   return WidenPlan("widen", cfg=sets, body=tuple(body), release=1, source=source_dt, target=dtypes.f32)
 
+ELEMENTWISE = {"add": tt.ELWADD, "sub": tt.ELWSUB, "mul": tt.ELWMUL}
+ACCUMULATING = ("mma", "mul")  # these add to the Dst value they are given; the other kinds write a fresh one
+
 def _matrix_plan(op, release: int) -> MatrixPlan:
-  b, a = op.src[-2:]
+  kind = op.arg.kind
+  b, a = op.src[::-1] if kind == "sub" else op.src[-2:]
   (out,) = op.dst
   half = 2 if out.rows > 8 else 1
   af, bf = fmt(a.dtype), fmt(b.dtype)
@@ -169,10 +173,17 @@ def _matrix_plan(op, release: int) -> MatrixPlan:
   phases = best if op.arg.fidelity is None else op.arg.fidelity
   if type(phases) is not int or not 1 <= phases <= 4: raise ValueError("fidelity must be 1..4")
   sets = (cfg.MATH.fp32_dst_acc(1),)
-  if op.arg.kind == "add":
+  if kind in ELEMENTWISE:
+    # Each word covers eight rows of both sources. A product runs once per fidelity phase, as MVMUL does; a sum or difference has no phases.
+    if kind != "mul": phases = 1
+    step = lambda mod: TX(ELEMENTWISE[kind](addr_mod=mod), tt.Elw.dst, Row(out))  # noqa: E731
     sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8)
     sets += cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1)
-    body = [TX(tt.ELWADD(addr_mod=1), tt.Elw.dst, Row(out))] * (2 * out.faces)
+    body = [step(1)] * (2 * out.faces)
+    if phases > 1:
+      sets += cfg.addr_mod_sets(6, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=incr)
+      body[-1] = step(6)
+      body *= phases
   else:
     if out.rows == 4: raise NotImplementedError("4-row matrix multiply requires GAPOOL")
     sets += cfg.mvmul_addr_sets(max(phases, 2), half, incr)
@@ -183,7 +194,7 @@ def _matrix_plan(op, release: int) -> MatrixPlan:
     body[-1] = step[6]
     body *= phases
   body[-1] = replace(body[-1], word=body[-1].word.replace(addr_mod=2, release=release))
-  return MatrixPlan(op.arg.kind, cfg=sets, body=tuple(body), release=release, inplace=op.arg.kind == "mma", fidelity=phases)
+  return MatrixPlan(kind, cfg=sets, body=tuple(body), release=release, inplace=kind in ACCUMULATING, fidelity=phases)
 
 # TRISC1: the SFPU, as fixed sequences
 
@@ -680,12 +691,12 @@ def select(p):
     if len(users.get(x.id, ())) != 1: return False
     (user,) = users[x.id]
     if user.scope != x.scope or not any(a is x for a in user.src): return False
-    if user.kind == "FPU": return user.arg.kind == "mma" and user.src[0] is x
+    if user.kind == "FPU": return user.arg.kind in ACCUMULATING and user.src[0] is x
     if user.kind == "RANGE" and user.arg.bound.vmin > 0:
       a = next(a for v, a in zip(user.src, user.dst) if v is x)
       if len(users.get(a.id, ())) != 1: return False
       (body,) = users[a.id]
-      return body.kind == "FPU" and body.arg.kind == "mma" and body.src[0] is a and body.scope == user.scope + (user.id,)
+      return body.kind == "FPU" and body.arg.kind in ACCUMULATING and body.src[0] is a and body.scope == user.scope + (user.id,)
     return False
 
   following = {(op.id, key): nxt for key, uses in users.items() for op, nxt in itertools.pairwise(uses)}
@@ -701,7 +712,7 @@ def select(p):
         (x,) = op.dst
         if x.space in ("A", "B"):
           if x.space in banks:
-            raise ValueError(f"{op.origin}: Src{x.space} holds one token and the last one is unconsumed. Feed it to mvmul or elwadd first")
+            raise ValueError(f"{op.origin}: Src{x.space} holds one token and the last one is unconsumed. Feed it to an FPU op first")
           if x.id not in users:
             raise ValueError(f"{op.origin}: nothing consumes this Src{x.space} token, so it would stay in the register. Remove the unpack or use it")
           banks[x.space] = op
@@ -714,7 +725,8 @@ def select(p):
       case "SFPU" if isinstance(op.arg, Reduce): selected[op.id] = _reduce_plan(op)
       case "FPU":
         release = 0
-        for x, bit in zip(op.src[-2:], (2, 1)):
+        for x in op.src[-2:]:
+          bit = 2 if x.space == "B" else 1
           if x.space not in banks or banks[x.space].dst[0] is not x:
             raise ValueError(f"{op.origin}: this Src{x.space} token is no longer in the register. Unpack it again just before this op")
           if (op.id, x.id) not in following:
@@ -760,7 +772,7 @@ def _can_rotate_dst(k: int, owner: int | None, scope: tuple[int, ...], busy: lis
       compute = compute[:-1]
   return bool(
     compute and isinstance(uses[0].arg, ZeroAccPlan) and uses[-1].kind == "PACK" and uses[-1].scope == scope
-    and not uses[-1].dst[0].row_major and all(isinstance(u.arg, MatrixPlan) and u.arg.kind == "mma" for u in compute)
+    and not uses[-1].dst[0].row_major and all(isinstance(u.arg, MatrixPlan) and u.arg.kind in ACCUMULATING for u in compute)
   )
 
 def _reads_first(plan, x, out) -> bool:

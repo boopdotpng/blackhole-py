@@ -31,7 +31,8 @@ Bandwidth, control and bound tests subtract the median at one quarter of the tri
 | Path | Steady-state cycle bound |
 |---|---|
 | Direct read, BF16 widen, TF32 via SrcA, transpose and pitches 2–4 | Input bytes / 118.15 |
-| Paired BF16, FP16 and TF32 ELWADD | Total input bytes / 236.30. The banks overlap. A separate paired E4M3 MOP measured 17 cycles for two four-face inputs. |
+| Paired BF16, FP16 and TF32 ELWADD and ELWSUB | Total input bytes / 236.30. The banks overlap. A separate paired E4M3 MOP measured 17 cycles for two four-face inputs. |
+| Paired ELWMUL | The larger of the reload above and 8 cycles per fidelity phase for four faces, plus 5 per trip. One phase hides under the reload. |
 | Short direct reads | At least two cycles per UNPACR plus one shared Z reset per trip |
 | Tiled pack | At least two cycles per PACR plus two for Last. A PACR reads up to four rows. E4M3 uses the 16-bit intermediate path at one cycle per PACR. |
 | Row-major pack | One PACR per aligned four-face group touched per row, with the same issue and Last costs |

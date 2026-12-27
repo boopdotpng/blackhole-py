@@ -57,7 +57,7 @@ else
 | --- | --- |
 | COPY | `read`, `write`, `mcast`, `send`, `gather`, `exchange`. Collectives include physical addresses, logical coordinates and predicates. |
 | UNPACK | `unpack` or `transpose`. The result store selects A, B or Dst. |
-| FPU | `mma(acc, b, a)`, `add(b, a)`, `widen(a)`. Omit `fidelity=` to let selection choose. |
+| FPU | `mma(acc, b, a)`, `mul(acc, b, a)`, `add(b, a)`, `sub(a, b)`, `widen(a)`. `b` is the SrcB token and `a` the SrcA token; `sub` is `a - b`. Omit `fidelity=` to let selection choose. |
 | SFPU | `lanes(%v) silu`, `lanes(...) => expression`, `splat($n)`, `reduce`, `bcast`, `stack`. A trailing `eval` pins a lane pass. |
 | PACK | `pack(%v) to=%buf2 relu add=i1 != 0`. A fresh result has a declaration on the left, with any `row_major` or `depth=` setting. |
 

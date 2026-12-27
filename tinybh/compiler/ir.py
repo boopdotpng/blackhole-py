@@ -230,7 +230,8 @@ class Gather:
 
 @dataclass(frozen=True)
 class Matrix:
-  """An FPU op: `mma` accumulates SrcB @ SrcA into Dst, `add` writes SrcB + SrcA, `widen` moves SrcA to Dst as FP32."""
+  """An FPU op. `mma(acc, b, a)` accumulates SrcB @ SrcA into Dst and `mul(acc, b, a)` the elementwise SrcB * SrcA, both in fidelity phases.
+  `add(b, a)` writes SrcB + SrcA and `sub(a, b)` writes SrcA - SrcB. `widen(a)` moves SrcA to Dst as FP32."""
   kind: str
   fidelity: int | None
 
@@ -363,7 +364,7 @@ class Op:
 
   COPY    BRISC, NCRISC  DRAM -> L1 ("read" or a Multicast), L1 -> DRAM ("write"), or L1 -> L1 between workers (Multicast, Send, Gather, "exchange")
   UNPACK  TRISC0         L1 -> SrcA, SrcB or Dst ("unpack" or "transpose")
-  FPU     TRISC1         a Matrix: mma, add or widen
+  FPU     TRISC1         a Matrix: mma, mul, add, sub or widen
   SFPU    TRISC1         Lanes, Scalar, Reduce, Bcast or Stack
   PACK    TRISC2         Dst -> L1, with `(relu, accumulate)`
   RANGE                  opens a loop: `src` are the carried values on entry, `dst` the same values as the body sees them

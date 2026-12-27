@@ -695,6 +695,13 @@ def _mvmul(acc: MemRef, b: MemRef, a: MemRef, fidelity: int | None) -> MemRef:
   t = _current.get()
   return t.emit("FPU", (acc, b, a), (t.like(acc),), Matrix("mma", fidelity), MATH)
 
+def _elwmul(acc: MemRef, b: MemRef, a: MemRef, fidelity: int | None) -> MemRef:
+  """TRISC1 FPU: add the elementwise product SrcB * SrcA to a Dst accumulator, in fidelity phases."""
+  if (acc.space, b.space, a.space) != ("Dst", "B", "A"): raise TypeError("elwmul expects a Dst accumulator, then SrcB, then SrcA")
+  if not (acc.tiles == b.tiles == a.tiles) or not (acc.rows == b.rows == a.rows == 16): raise ValueError("elwmul expects matching full faces")
+  t = _current.get()
+  return t.emit("FPU", (acc, b, a), (t.like(acc),), Matrix("mul", fidelity), MATH)
+
 def _map(fn, *xs) -> Dst:
   """The lane expression `fn` over Dst operands. Constants and lane-only expressions such as `lane()` pass through to `fn`."""
   t = _current.get()
@@ -977,6 +984,14 @@ def elwadd(b: SrcB, a: SrcA) -> Dst:
     raise TypeError("expected matching full B,A faces")
   t = _current.get()
   return Dst(t.emit("FPU", (b, a), (t.like(b, "Dst", dtype=dtypes.f32),), Matrix("add", 1), MATH))
+
+def _elwsub(a: SrcA, b: SrcB) -> Dst:
+  """TRISC1 FPU: the elementwise difference SrcA - SrcB as a fresh Dst value."""
+  a, b = _ref(a), _ref(b)
+  if (a.space, b.space) != ("A", "B") or a.tiles != b.tiles or a.rows != b.rows or a.rows != 16:
+    raise TypeError("expected matching full A,B faces")
+  t = _current.get()
+  return Dst(t.emit("FPU", (a, b), (t.like(a, "Dst", dtype=dtypes.f32),), Matrix("sub", 1), MATH))
 
 class Sfpu:
   """The raw SFPU intrinsics of `compiler/sfpu.py`, taking Dst values: `sfpu.exexp(x)`, `sfpu.setexp(x, 0)`, `sfpu.lut6(x, slopes, offsets)`."""

@@ -495,11 +495,11 @@ def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpP
   if src_dt is dtypes.f32 and not to_dst:
     if out_fmt == DF.TF32 or dst_dt is dtypes.tf32:
       # UNPACR FP32->TF32 truncates low 13 mantissa bits (DatumBits >> 13).
-      # For MVMUL, Blackhole SrcA/SrcB cannot hold FP32 so TF32 is the hardware max (info);
-      # for ELWADD/widen, direct FP32 unpack to Dst (`unpack_dst`) is lossless (14b off!).
+      # For MVMUL and ELWMUL, Blackhole SrcA/SrcB cannot hold FP32 so TF32 is the hardware max (info);
+      # for ELWADD/ELWSUB/widen, direct FP32 unpack to Dst (`unpack_dst`) is lossless (14b off!).
       dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
       mma_only = bool(dst_users) and all(
-        u.kind == "FPU" and isinstance(u.arg, InstPlan) and u.arg.kind == "mma" for u in dst_users
+        u.kind == "FPU" and isinstance(u.arg, InstPlan) and u.arg.kind in ("mma", "mul") for u in dst_users
       )
       rel_err = 2.0**-10
       if mma_only:
@@ -540,12 +540,14 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   if not fp32_dst:
     quirks.append(Quirk("dst_16b_acc", "hazard", "16-bit Dst truncates lane alignment to 10b and exposes DstLow() unpredictable bit-12 bug"))
 
-  if plan.kind == "add":
-    # ELWADD presents SrcA*1 + 1*SrcB at full 10-bit Src precision (after unpack).
+  if plan.kind in ("add", "sub"):
+    # ELWADD and ELWSUB present SrcA*1 +- 1*SrcB at full 10-bit Src precision (after unpack).
     quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU lane alignment rounds operands to 10 fractional bits"))
     rel_err = 0.0 if fp32_dst else 2.0**-10
     hw_max_err = 0.0
-    return _make_op(op, "fpu", "elwadd", rel_err, hw_max_err, quirks=quirks)
+    return _make_op(op, "fpu", "elw" + plan.kind, rel_err, hw_max_err, quirks=quirks)
+  # ELWMUL multiplies through the same 5-bit SrcA by 7-bit SrcB multipliers as MVMUL, one product per lane, so the phase analysis is shared.
+  name, inst = ("mma", "MVMUL") if plan.kind == "mma" else ("elwmul", "ELWMUL")
 
   b, a = op.src[-2:]
   af, bf = fmt(a.dtype), fmt(b.dtype)
@@ -554,7 +556,7 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
     return _make_op(
       op,
       "fpu",
-      f"mma {a.dtype.name}x{b.dtype.name}",
+      f"{name} {a.dtype.name}x{b.dtype.name}",
       0.0,
       0.0,
       quirks=(Quirk("unmodeled_fpu_format", "info", f"Unmodeled FPU operand formats ({a.dtype.name}, {b.dtype.name})"),),
@@ -569,7 +571,7 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
     return _make_op(
       op,
       "fpu",
-      f"mma {a.dtype.name}x{b.dtype.name}",
+      f"{name} {a.dtype.name}x{b.dtype.name}",
       0.0,
       0.0,
       quirks=(Quirk("unmodeled_fpu_format", "info", f"Unsupported Src mantissa widths ({ma}, {mb})"),),
@@ -579,24 +581,24 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if phases_n > 1 else 0
   active_phases = frozenset((k * incr) & 3 for k in range(phases_n))
   if phases_n > 1 and len(active_phases) < phases_n:
-    quirks.append(Quirk("mma_duplicate_phase", "hazard", f"MVMUL runs {phases_n} phases with fidelity_incr={incr}, repeating phases {sorted(active_phases)}"))
+    quirks.append(Quirk(f"{name}_duplicate_phase", "hazard", f"{inst} runs {phases_n} phases with fidelity_incr={incr}, repeating phases {sorted(active_phases)}"))
 
   rel_err = mvmul_max_rel_err(ma, mb, active_phases)
   hw_max_err = mvmul_max_rel_err(ma, mb, frozenset({0, 1, 2, 3}))
 
   if ma == 10:
     quirks.append(Quirk("srca_tf32_lsb_drop", "info", "Blackhole FPU never multiplies SrcA mantissa bit 0 (1/1025 floor even at HiFi4)"))
-  quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU 8-product lane alignment rounds each product to 10 fractional bits"))
+  quirks.append(Quirk("fpu_lane_10b_align", "info", ("FPU 8-product lane alignment" if plan.kind == "mma" else "FPU lane alignment") + " rounds each product to 10 fractional bits"))
   if rel_err > hw_max_err:
     quirks.append(Quirk(
-      f"mma_hifi{phases_n}_partial_omit",
+      f"{name}_hifi{phases_n}_partial_omit",
       "loss",
-      f"MVMUL {a.dtype.name}x{b.dtype.name} HiFi{phases_n} (phases={sorted(active_phases)}) omits up to {rel_err * 100:.4f}% of each product",
+      f"{inst} {a.dtype.name}x{b.dtype.name} HiFi{phases_n} (phases={sorted(active_phases)}) omits up to {rel_err * 100:.4f}% of each product",
     ))
   if not fp32_dst:
     rel_err = max(rel_err, 2.0**-10)
 
-  kind = f"mma {a.dtype.name}x{b.dtype.name} HiFi{phases_n}"
+  kind = f"{name} {a.dtype.name}x{b.dtype.name} HiFi{phases_n}"
   return _make_op(op, "fpu", kind, rel_err, hw_max_err, quirks=quirks)
 
 

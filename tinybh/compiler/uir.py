@@ -21,7 +21,7 @@ del _LANE["//"], _LANE["%"]
 _SOP, _LOP = ({v: k for k, v in ops.items()} for ops in (_SCALAR, _LANE))
 _ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather}
 _KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
-          "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "add": "FPU", "widen": "FPU",
+          "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "mul": "FPU", "add": "FPU", "sub": "FPU", "widen": "FPU",
           "lanes": "SFPU", "splat": "SFPU", "reduce": "SFPU", "bcast": "SFPU", "stack": "SFPU", "pack": "PACK"}
 _ROLES = {"COPY": NCRISC, "UNPACK": UNPACK, "FPU": MATH, "SFPU": MATH, "PACK": PACK}
 _DTYPES = {x.name: x for x in vars(type(dtypes)).values() if isinstance(x, DType)}
@@ -434,7 +434,7 @@ class _Parser:
       v, = self.items(self.expr)
       return self.emit(scope, "SFPU", (), dst, Scalar(v))
     kind, src = _KINDS[fn], self.items(self.ref)
-    if fn != "lanes" and (not src or (fn != "stack" and len(src) != {"mma": 3, "add": 2}.get(fn, 1))):
+    if fn != "lanes" and (not src or (fn != "stack" and len(src) != {"mma": 3, "mul": 3, "add": 2, "sub": 2}.get(fn, 1))):
       raise ValueError(f"wrong arity for {fn}")
     if not dst:
       if fn not in ("pack", "write"): raise ValueError(f"missing destination for {fn}")

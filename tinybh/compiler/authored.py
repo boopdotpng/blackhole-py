@@ -198,12 +198,27 @@ class MathOps(Value):
     return _math("mma", (self, other), (self.rows * self.faces, 16 * other.faces), T=T ^ other.transpose, fidelity=fidelity)
   def __matmul__(self, other): return self.matmul(other)
 
+  def _elementwise(self, name, other, **opts):
+    if not isinstance(self, L1) or not isinstance(other, L1): raise TypeError(f"{name} takes L1 values: pack math operands first")
+    if self.shape != other.shape or self.rows != 16: raise ValueError(f"{name} expects matching full faces")
+    # Only SrcA can be read transposed. A difference reads its left operand there; a sum or product may read either one there.
+    left, right = (other, self) if name == "elwsub" or self.transpose else (self, other)
+    if left.transpose: raise ValueError(f"{name} can transpose one operand" + (", the left one: a.T.elwsub(b)" if name == "elwsub" else ""))
+    return _math(name, (left, right), self.shape, T=right.transpose, **opts)
+
   def elwadd(self, other):
-    """The FPU elementwise sum of two L1 values with full faces, in Dst. Use other.T to transpose it. Its operands pass through
-    SrcA and SrcB, so FP32 inputs are read at TF32 precision. `a + b` is the SFPU add, at FP32."""
-    if not isinstance(self, L1) or not isinstance(other, L1) or self.transpose: raise TypeError("elwadd adds L1 values: pack math operands first")
-    if self.shape != other.shape or self.rows != 16: raise ValueError("elwadd expects matching full faces")
-    return _math("elwadd", (self, other), self.shape, T=other.transpose)
+    """The FPU elementwise sum of two L1 values with full faces, in Dst. One operand may be transposed: a.elwadd(b.T). Its operands pass
+    through SrcA and SrcB, so FP32 inputs are read at TF32 precision, and it runs at L1 bandwidth. `a + b` is the SFPU add, at FP32."""
+    return self._elementwise("elwadd", other)
+
+  def elwsub(self, other):
+    """The FPU elementwise difference self - other of two L1 values with full faces, in Dst. Only self may be transposed: a.T.elwsub(b)."""
+    return self._elementwise("elwsub", other)
+
+  def elwmul(self, other, *, fidelity=None):
+    """The FPU elementwise product of two L1 values with full faces, in Dst. One operand may be transposed. Like matmul it multiplies in
+    fidelity phases (each adds mantissa bits and costs a pass; None runs what the dtypes need), and `acc + a.elwmul(b)` accumulates into acc."""
+    return self._elementwise("elwmul", other, fidelity=fidelity)
 
   def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, layout=TILED, depth=1):  # noqa: A002
     g = to.g if to is not None else self.g
@@ -755,9 +770,9 @@ class _Lower:
       if e is None or e.op != "lane" or e.opts["name"] != "__add__" or len(e.src) != 2: continue
       for m, acc in (e.src, e.src[::-1]):
         product = self.nodes.get(m.id) if isinstance(m, Math) else None
-        if product is None or product.op != "mma" or len(product.src) != 2 or m is not product.dst or self.users[m.id] != {n}: continue
+        if product is None or product.op not in ("mma", "elwmul") or len(product.src) != 2 or m is not product.dst or self.users[m.id] != {n}: continue
         if not isinstance(acc, MathOps) or (acc.faces, acc.rows, _dtype(acc)) != (m.faces, m.rows, dtypes.f32): continue
-        self.nodes[n] = Expr("mma", (acc, *product.src), e.dst, product.opts, e.origin, e.seq)
+        self.nodes[n] = Expr(product.op, (acc, *product.src), e.dst, product.opts, e.origin, e.seq)
         break
     self.liveness()
 
@@ -946,7 +961,7 @@ class _Lower:
 
   def node(self, n, following=None, arms=None):
     e = self.nodes[n]
-    if e.op != "mma": self.held.clear()
+    if e.op not in ("mma", "elwmul"): self.held.clear()
     start = len(self.t.ops)
     self.values[n] = self.select(e, arms) if e.op == "select" else self.expr(e, following)
     for j in range(start, len(self.t.ops)): self.t.ops[j] = replace(self.t.ops[j], origin=e.origin)
@@ -992,7 +1007,7 @@ class _Lower:
       acc = dsl.var(self.math(e.src[0])) if len(e.src) == 3 else dsl.zeros(e.dst.shape)
     operands = (("B", left, False), ("A", right, e.opts["T"]))
     # Load the resident operand first so the changing operand can stream.
-    if isinstance(following, Expr) and following.op == "mma":
+    if isinstance(following, Expr) and following.op in ("mma", "elwmul"):
       if self.key(e.src[-1], e.opts["T"]) == self.key(following.src[-1], following.opts["T"]): operands = operands[::-1]
     decisions = []
     for bank, x, trans in operands:
@@ -1003,8 +1018,9 @@ class _Lower:
         action = "re-unpacked" if bank in self.held else "unpacked"
         self.held[bank] = key, x.unpack_b() if bank == "B" else x.unpack_a(T=trans)
       decisions.append(f"{action} Src{bank} from {x.ref}")
-    result = acc.mvmul(self.held["B"][1], self.held["A"][1], fidelity=e.opts["fidelity"]).value
-    self.notes.append(f"{result.ref} = mma, {', '.join(decisions)}")
+    product = dsl._mvmul if e.op == "mma" else dsl._elwmul
+    result = acc.set(product(acc.ref, self.held["B"][1].ref, self.held["A"][1].ref, e.opts["fidelity"])).value
+    self.notes.append(f"{result.ref} = {e.op}, {', '.join(decisions)}")
     return result
 
 
@@ -1104,12 +1120,13 @@ class _Lower:
         if kw["to"] is not None: self.barrier()
         return result
       case "stack": return dsl.stack(*map(self.math, src))
-      case "elwadd":
-        left, right = map(self.value, src)
-        return dsl.elwadd(left.unpack_b(), right.unpack_a(T=kw["T"]))
+      case "elwadd" | "elwsub":
+        b, a = map(self.value, src)
+        b, a = b.unpack_b(), a.unpack_a(T=kw["T"])
+        return dsl.elwadd(b, a) if e.op == "elwadd" else dsl._elwsub(a, b)
       case "zero": return dsl.zeros(out.shape, out.dtype).value
       case "splat": return dsl.splat(self.scalar(src[0]), out.shape)
-      case "mma": return self.mma(e, following=following)
+      case "mma" | "elwmul": return self.mma(e, following=following)
       case "fold": return self.fold(e)
       case "reduce": return getattr(self.math(src[0]), kw["kind"])(over=kw["over"])
       case "bcast": return self.math(src[0]).bcast(**kw)
