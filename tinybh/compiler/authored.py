@@ -31,7 +31,7 @@ from .emit import launch_config
 from .uir import const_name
 from .ir import (
   MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs, node,
-  opener_of, param, val,
+  Store, has_state, opener_of, param, state as register, val,
 )
 
 rows, cols = "rows", "cols"
@@ -88,12 +88,13 @@ class Loop:
   index: Val
   bound: Val
   body: list[Expr | Loop | Branch]
-  initial: tuple[MathOps, ...]
-  arguments: tuple[Math, ...]
+  initial: tuple[MathOps | Val, ...]
+  arguments: tuple[Math | Val, ...]
   origin: str
   scope: int
-  backedge: tuple[MathOps, ...] = ()
-  results: tuple[Math, ...] = ()
+  backedge: tuple[MathOps | Val, ...] = ()
+  results: tuple[Math | Val, ...] = ()
+  test: Val | None = None
 
 
 @dataclass(eq=False)
@@ -340,15 +341,20 @@ class L1(MathOps, Memory):
   def gather(self, **kw): return self.g._move("gather", self, **kw)
   def exchange(self): return self.g._move("exchange", self)
 
-  def scalar(self, index=0):
-    """Load one i32/u32 element into an RV32 scalar of unknown range. Indexing a buffer axis with it clamps it to the axis."""
+  def _word(self, index):
     _explicit("scalar", self, index)
     if self.dtype not in (dtypes.i32, dtypes.u32): raise TypeError("scalar expects an i32/u32 L1 tile")
-    if self.transpose or self.row_major: raise TypeError("scalar expects a tiled L1 value")
+    if self.transpose or self.row_major or self.pitch != 1: raise TypeError("scalar expects a contiguous tiled L1 value")
     limit = self.faces * self.rows * 16
     idx = self.g._fit(val(index), limit - 1)
     if idx.vmin < 0 or idx.vmax >= limit: raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
-    return node("load_l1", (idx,), self, -(1 << 31), (1 << 31) - 1)
+    return idx
+
+  def scalar(self, index=0):
+    """Load a signed RV32 word in face order. Buffer indexing clamps a loaded value to the axis."""
+    return node("load_l1", (self._word(index),), self, -(1 << 31), (1 << 31) - 1)
+
+  def store_l1(self, index, value): self.g.store_l1(self, index, value)
 
 
 _BIG, _HALF = 1 << 40, 1 << 30
@@ -405,7 +411,7 @@ class Carry:
     if self._next is not None or updates.keys() != self._values.keys():
       raise ValueError("carry.next must set each carried value exactly once")
     _explicit("carry.next", updates)
-    self._next = tuple(self._g._bind(updates[k]) for k in self._values)
+    self._next = tuple(val(updates[k]) if isinstance(x, Val) else self._g._bind(updates[k]) for k, x in self._values.items())
     # An effect: the math of the next values is emitted here, in program order.
     self._g._emit("next", self._next)
 
@@ -575,6 +581,12 @@ class Graph:
 
   def l1(self, shape, dtype=None): return self._emit("l1", (), self._new(L1, shape, dtype))
 
+  def store_l1(self, dst, index, value):
+    """Store one RV32 word into an i32/u32 tile. The index counts words in face order."""
+    if not isinstance(dst, L1): raise TypeError("store_l1 expects L1")
+    _explicit("store_l1", value)
+    self._emit("store_l1", (dst._word(index), val(value)), to=dst)
+
   def eval(self, x, *, via_srca=False):  # noqa: A003
     """Materialize math in Dst here, including an otherwise unused load or a free constant."""
     x = self._bind(x)
@@ -601,9 +613,10 @@ class Graph:
     for x in (*src, dst, opts.get("to")):
       if isinstance(x, Value) and x.g is not self: raise ValueError("value belongs to another graph")
     if op == "l1": self._allocated[dst.id] = len(self._iterations)
-    if op == "pack":
-      self._written.add(dst.id)
-      if opts["to"] is not None: self._version[dst.id] += 1
+    if op in ("pack", "store_l1"):
+      target = opts["to"] if opts["to"] is not None else dst
+      self._written.add(target.id)
+      if opts["to"] is not None: self._version[target.id] += 1
     self.body.append(Expr(op, src, dst, opts, _origin(), next(self._seq)))
     return dst
 
@@ -630,6 +643,7 @@ class Graph:
       return type(x), r.id, id(r.offset), r.tiles, r.rows, r.block, r.pitch, r.row_pitch, x.transpose, self._version[r.id]
     if isinstance(x, (tuple, list)): return type(x), tuple(map(self._key, x))
     if isinstance(x, dict): return tuple((k, self._key(v)) for k, v in x.items())
+    if isinstance(x, Val): return Val, id(x), tuple(self._version[r.id] for r in load_refs(x))
     if isinstance(x, float): return float, x.hex()
     if x is None or isinstance(x, (int, str, DType)): return type(x), x
     if isinstance(x, sfpu.LaneExpr): return type(x), tuple(self._key(getattr(x, f.name)) for f in fields(x))
@@ -726,7 +740,7 @@ class Graph:
     """Keep a runtime index in [0, hi]. A loaded scalar is clamped in the kernel. A launch param instead narrows its bounds:
     the trace goes on with a clamp, and bh.kernel traces again with the bounds and no clamp."""
     if x.op == "const" or (x.vmin >= 0 and x.vmax <= hi): return x
-    if load_refs(x): return x.clamp(0, hi)
+    if load_refs(x) or has_state(x): return x.clamp(0, hi)
     params = {id(v): v for v in _walk(x) if v.op == "param"}
     lo_, hi_ = self.refined_bounds(x)
     if (lo_ >= 0 and hi_ <= hi) or self.within(x, hi):
@@ -762,27 +776,43 @@ class Graph:
       self._depth -= 1
       self.body, self._scope = outer, outer_scope
 
-  def loop(self, n, *, carry=None):
+  def while_loop(self, cond, *, max_trips, carry=None):
+    """Test cond(i, state) before each trip, or cond(i) without carry. max_trips is a static upper bound."""
+    if type(max_trips) is not int or max_trips < 1: raise ValueError("max_trips must be a positive static integer")
+    if not callable(cond) and not isinstance(cond, (int, Val)): raise TypeError("expected a scalar predicate")
+    return self.loop(max_trips, carry=carry, _test=cond)
+
+  def loop(self, n, *, carry=None, _test=None):
     _explicit("loop", n, carry)
     n = val(n)
-    initial = tuple(self._bind(x) for x in (carry or {}).values())
-    if any(not isinstance(x, MathOps) or x.g is not self for x in initial): raise ValueError("carry expects this graph's local or math values")
-    args = tuple(self._new(Math, x.shape, _dtype(x)) for x in initial)
+    values = (carry or {}).values()
+    if any(not isinstance(x, (MathOps, int, Val)) for x in values): raise ValueError("carry expects tiles or RV32 scalars")
+    initial = tuple(self._bind(x) if isinstance(x, MathOps) else val(x) for x in values)
+    def slot(x, kind):
+      return register(kind, (object(), 0)) if isinstance(x, Val) else self._new(Math, x.shape, _dtype(x))
+    args = tuple(slot(x, "state") for x in initial)
     loop = Loop(Val("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, _origin(), self._open())
     self.body.append(loop)
     state = Carry(dict(zip(carry or {}, args)), self)
     self._limits[loop.index.arg] = n
     self._iterations.append((loop.index, loop.index))
     with self._block(loop.body, loop.scope):
-      try: yield loop.index if carry is None else (loop.index, state)
+      try:
+        if _test is not None:
+          test = _test if not callable(_test) else _test(loop.index) if carry is None else _test(loop.index, state)
+          if loop.body: raise ValueError("while predicate must be a scalar expression without effects")
+          _explicit("while", test)
+          loop.test = val(test)
+        yield loop.index if carry is None else (loop.index, state)
       finally:
         self._iterations.pop()
         del self._limits[loop.index.arg]
     if carry is not None:
       if state._next is None: raise ValueError("missing carry.next(...)")
-      if any(not isinstance(x, MathOps) or x.g is not self for x in state._next): raise ValueError("invalid carry.next value")
+      if any(not isinstance(y, Val if isinstance(x, Val) else MathOps) for x, y in zip(args, state._next)):
+        raise ValueError("invalid carry.next value")
       loop.backedge = state._next
-      loop.results = tuple(self._new(Math, x.shape, x.dtype) for x in args)
+      loop.results = tuple(slot(x, "result") for x in args)
       state._values = dict(zip(carry, loop.results))
 
   def shard(self, *dims):
@@ -891,7 +921,7 @@ class _Lower:
     """The pure nodes an effect reads. A region reads what its initial values and its body read."""
     if isinstance(e, Branch): return [r for x in (*e.taken, *(e.other or ())) for r in self.roots(x)] if nested else []
     if isinstance(e, Loop):
-      return [x.id for x in e.initial if x.id in self.nodes] + ([r for x in e.body for r in self.roots(x)] if nested else [])
+      return [x.id for x in e.initial if isinstance(x, Math) and x.id in self.nodes] + ([r for x in e.body for r in self.roots(x)] if nested else [])
     xs = (*e.src, *(v for v in e.opts.values() if isinstance(v, Value)))
     return [x.id for x in xs if isinstance(x, Math) and x.id in self.nodes]
 
@@ -903,11 +933,12 @@ class _Lower:
       for x in (e.body if isinstance(e, Loop) else (*e.taken, *(e.other or ()))):
         for b, at in self.writes(x).items(): out[b] = min(at, out.get(b, at))
       return out
-    return {e.opts["to"].id: e.seq} if e.op == "pack" and e.opts["to"] is not None else {}
+    return {e.opts["to"].id: e.seq} if e.opts.get("to") is not None and isinstance(e.opts["to"], L1) else {}
 
   def reads(self, n):
     e = self.nodes[n]
     out = {x.id for x in e.src if isinstance(x, L1)}
+    out.update(r.id for x in e.src for r in load_refs(x))
     if e.op == "fold": out.update(b for m in self.owned(n) for b in self.reads(m))
     return out
 
@@ -1059,8 +1090,9 @@ class _Lower:
     if isinstance(v, tuple): return tuple(map(self.scalar, v))
     if isinstance(v, CoreGroup): return replace(v, root=self.scalar(v.root), bounds=self.scalar(v.bounds))
     if not isinstance(v, Val): return v
-    if v.op in ("iter", "axis"):
+    if v.op in ("iter", "axis", "state", "result"):
       if v.arg not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
+      self.t.scalar(self.indices[v.arg])
       return self.indices[v.arg]
     # Authored loads name a builder value. Load from its lowered reference once.
     if v.op == "load_l1" and isinstance(v.arg, Value):
@@ -1150,24 +1182,37 @@ class _Lower:
 
   def loop(self, loop):
     self.t.origin = loop.origin
+    def scalars(xs): return tuple(self.scalar(x) for x in xs if isinstance(x, Val))
+    def bind(xs, refs, kind):
+      refs, slots = iter(refs), count()
+      for x in xs:
+        if isinstance(x, Val): self.indices[x.arg] = register(kind, (r.opener, next(slots)))
+        else: self.values[x.id] = next(refs)
     states, taken = [], set()
     for x in loop.initial:
+      if isinstance(x, Val): continue
       v = self.math(x)
       # Each zero may be folded into its own FPU op.
       if v.id in taken and x.id in self.nodes and self.nodes[x.id].op == "zero": v = self.zero(x)
       taken.add(v.id)
       states.append(v)
+    initial = scalars(loop.initial)
     r = self.t.begin("RANGE", self.scalar(loop.bound), states)
     self.indices[loop.index.arg] = r.index
-    for x, arg in zip(loop.arguments, self.t.ops[r.opener].dst): self.values[x.id] = arg
+    bind(loop.arguments, self.t.ops[r.opener].dst, "state")
+    if initial or loop.test is not None:
+      r = replace(r, scalars=initial, test=self.scalar(loop.test))
+      self.t.ops[r.opener] = replace(self.t.ops[r.opener], arg=r)
     self.block(loop.body, loop.scope)
-    updates = tuple(self.math(x) for x in loop.backedge)
+    updates = tuple(self.math(x) for x in loop.backedge if not isinstance(x, Val))
     if any(x.signature != y.signature for x, y in zip(states, updates, strict=True)):
       raise TypeError("loop carry update must match shape, dtype, face and validity")
     self.t.origin = loop.origin
-    results = self.t.close(r, updates)
+    results = self.t.close(replace(r, scalars=scalars(loop.backedge)) if initial else r, updates)
     del self.indices[loop.index.arg]
-    for x, y in zip(loop.results, results): self.values[x.id] = y
+    for x in loop.arguments:
+      if isinstance(x, Val): del self.indices[x.arg]
+    bind(loop.results, results, "result")
     self.barrier()
 
   def branch(self, b):
@@ -1205,6 +1250,9 @@ class _Lower:
       case "read" | "multicast" | "send" | "gather" | "exchange":
         return t.move(e.op, self.value(src[0]), **{k: self.scalar(v) for k, v in kw.items()})
       case "write": t.write(*map(self.value, src))
+      case "store_l1":
+        t.store(self.value(kw["to"]), *map(self.scalar, src))
+        self.barrier()
       case "eval": return t.load(self.value(src[0]), src[0].transpose, True) if kw["via_srca"] else self.math(src[0])
       case "pack":
         result = t.pack(self.math(src[0]), **{k: self.value(v) for k, v in kw.items()})
@@ -1374,10 +1422,11 @@ def _renumber(p, ops):
       if id(x) not in refs: refs[id(x)] = replace(x, scope=scope(x.scope), offset=remap(x.offset))
       return refs[id(x)]
     if isinstance(x, Val):
-      arg = ids[x.arg] if x.op == "index" else remap(x.arg)
+      if x.op in ("state", "result"): arg = (ids[x.arg[0]], x.arg[1])
+      else: arg = ids[x.arg] if x.op == "index" else remap(x.arg)
       return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
-    if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index))
-    if isinstance(x, (Scalar, Gather, Send, Multicast)): return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
+    if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index), remap(x.scalars), remap(x.test))
+    if isinstance(x, (Scalar, Gather, Send, Multicast, Store)): return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
     return x
   result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))
   return replace(p, ops=result, inputs=remap(p.inputs), outputs=remap(p.outputs), scratch=remap(p.scratch))

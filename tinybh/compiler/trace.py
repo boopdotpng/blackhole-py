@@ -8,7 +8,7 @@ from tinybh.runtime.buffer import ROW_MAJOR, TILED
 from . import sfpu
 from .ir import (
   BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region, Send, Val,
-  has_param, node, opener_of, val,
+  Store, has_param, has_state, load_refs, node, opener_of, val,
 )
 
 
@@ -124,6 +124,10 @@ class Trace:
 
   def scalar(self, v: Val):
     if v.op == "index" and v.arg not in self.scope: raise ValueError(f"{v} escapes its loop")
+    if v.op == "state" and v.arg[0] not in self.scope: raise ValueError(f"{v} escapes its loop")
+    if v.op == "result":
+      scope = self.ops[v.arg[0]].scope
+      if self.scope[:len(scope)] != scope: raise ValueError(f"{v} escapes its region")
     for s in v.src: self.scalar(s)
 
   def pin(self, x: MemRef):
@@ -153,6 +157,10 @@ class Trace:
 
   def close(self, r, values=(), *, other=False):
     for x in values: self.use(x)
+    if r.test is not None:
+      watched = {x.id for x in load_refs(r.test)}
+      if any(x.id in watched for o in self.ops[r.opener+1:] for x in o.dst):
+        raise ValueError("while condition reads a buffer written by its body. Carry the updated scalar instead")
     self.scope = self.scope[:-1]
     out = () if other else tuple(self.like(x) for x in values)
     self.ops.append(Op(len(self.ops), "ELSE" if other else "END", tuple(values), out, r, None, self.origin, self.scope))
@@ -191,6 +199,8 @@ class Trace:
 
   def move(self, kind, x, *, depth=None, to=None, root=None, noc=None, **kw):
     if depth is not None and (type(depth) is not int or depth < 1): raise ValueError("invalid ring depth")
+    if kind != "read" and any(r.test is not None or has_state(r.bound) for r in (self.ops[opener_of(k)].arg for k in self.scope)):
+      raise ValueError("inter-worker movement needs matching trips on all workers")
     if x.space == "L1":
       if x.row_major or x.pitch != 1: raise TypeError(f"{kind} requires contiguous tiled L1")
       if kind == "send": return self.send(x, to=to, **kw)
@@ -266,13 +276,18 @@ class Trace:
     out = self.new("L1", (count, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block)
     return self.emit("COPY", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
 
+  def store(self, to, index, value):
+    self.use(to, write=True)
+    self.written_l1.add(to.id)
+    self.emit("COPY", (), (to,), Store(index, value), BRISC)
+
   def write(self, x, to: MemRef):
     self.use(to, write=True)
     if x.row_major: raise ValueError("cannot write row-major data to tiled DRAM")
     if x.pitch != 1: raise ValueError("expected contiguous DMA source")
     if x.space != "L1" or (x.faces, x.rows, x.dtype) != (to.faces, to.rows, to.dtype): raise TypeError("write shape or dtype mismatch")
     if to.id not in self.mutated_inputs:
-      if has_param(to.offset) or any(has_param(self.ops[opener_of(k)].arg.bound) for k in self.scope):
+      if has_param(to.offset) or any(r.test is not None or has_param(r.bound) for r in (self.ops[opener_of(k)].arg for k in self.scope)):
         raise ValueError("dynamic output write requires an input buffer")
       if not self.scope and self.cores > 1 and to.offset.op == "const": raise ValueError("duplicate output write across workers")
     self.unwritten.discard(to.id)

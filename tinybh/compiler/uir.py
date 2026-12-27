@@ -10,7 +10,7 @@ from tinybh.runtime.abi import L1_END
 from tinybh.runtime.grid import Grid, SKUS
 from .ir import (
   ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op,
-  Reduce, Region, Scalar, Send, Stack, Val, alu, load_refs, node, op_load_refs, param, val,
+  Reduce, Region, Scalar, Send, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
 )
 from .sfpu import LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, LaneExpr, iter_lane
 
@@ -90,7 +90,7 @@ def _specials(grid, cores):
 
 def _role(kind, arg):
   if isinstance(arg, Multicast): return arg.noc
-  return BRISC if arg == "read" else _ROLES.get(kind)
+  return BRISC if arg == "read" or isinstance(arg, Store) else _ROLES.get(kind)
 
 def _attrs(x, base=None):
   if base is None: base = MemRef(-1, "", (), x.dtype, block=x.face)
@@ -127,6 +127,7 @@ class _Printer:
     if not args:
       if op == "param": name = "$" + x.arg[1]
       elif op == "special": name = "core." + x.arg
+      elif op in ("state", "result"): return str(x) + ("" if state(op, x.arg) is x else tag)
       else: name = f"i{x.arg}"
       return name + ("" if self.values[name] is x else tag)
     if op == "load_l1":
@@ -162,15 +163,18 @@ class _Printer:
 
   def op(self, o):
     a = o.arg
+    scalars = " scalars " + self.route(a.scalars) if isinstance(a, Region) and a.scalars else ""
     if o.kind == "RANGE":
       carry = (f"{self.define(y, o.scope + (o.id,))} = {self.ref(x)}" for x, y in zip(o.src, o.dst, strict=True))
-      return f"loop {self.scalar(a.index)} in {self.scalar(a.bound)} carry " + _tuple(carry)
+      test = "" if a.test is None else " while " + self.scalar(a.test)
+      return f"loop {self.scalar(a.index)} in {self.scalar(a.bound)} carry " + _tuple(carry) + scalars + test
     src = _tuple(map(self.ref, o.src))
     match o.kind:
       case "IF": return "if " + self.scalar(a.bound)
       case "ELSE": return "yield " + src
-      case "END": return "next " + src + " -> " + _tuple(self.define(x, o.scope) for x in o.dst)
+      case "END": return "next " + src + scalars + " -> " + _tuple(self.define(x, o.scope) for x in o.dst)
     dst, = o.dst
+    if isinstance(a, Store): return f"store_l1({self.scalar(a.index)}, {self.scalar(a.value)}) to={self.ref(dst)}"
     target = o.kind == "PACK" and dst.id in self.refs or a == "write"
     lhs = "" if target else self.define(dst, o.scope) + " = "
     match a:
@@ -458,6 +462,10 @@ class _Parser:
       dst = (self.ref(scope),)
       self.need("=")
     fn = self.pop()
+    if fn == "store_l1" and not dst:
+      index, value = self.items(self.expr)
+      self.key("to")
+      return self.emit(scope, "COPY", (), (self.ref(),), Store(index, value))
     if fn not in _KINDS: raise ValueError(f"unknown operation {fn!r}")
     if fn == "splat":
       if not dst: raise ValueError("missing destination for splat")
@@ -513,7 +521,6 @@ class _Parser:
       self.need("in")
       bound = self.expr()
       idx = self.values[name] = node("index", (), i, *(bounds or (0, max(0, bound.vmax - 1))))
-      r = Region(i, bound, idx)
       self.need("carry")
       def pair():
         y = self.ref(body)
@@ -521,6 +528,9 @@ class _Parser:
         return self.ref(), y
       pairs = self.items(pair)
       arity = len(pairs)
+      initial = self.items(self.expr) if self.take("scalars") else ()
+      for j in range(len(initial)): self.values[f"state{i}_{j}"] = state("state", (i, j))
+      r = Region(i, bound, idx, initial, self.expr() if self.take("while") else None)
       self.emit(scope, "RANGE", tuple(x for x, _ in pairs), tuple(y for _, y in pairs), r)
     else:
       arity = 0
@@ -536,11 +546,18 @@ class _Parser:
       self.block(scope + (~i,))
     self.need("next")
     src = self.items(self.ref)
+    updates = self.items(self.expr) if self.take("scalars") else ()
+    if len(updates) != len(r.scalars): raise ValueError("scalar carry arity mismatch")
+    if updates: r = replace(r, scalars=updates)
     self.need("->")
     dst = self.items(lambda: self.ref(scope))
     if not len(src) == len(dst) == arity: raise ValueError("region arity mismatch")
     self.emit(scope, "END", src, dst, r)
-    if fn == "loop": del self.values[name]
+    if fn == "loop":
+      del self.values[name]
+      for j in range(len(updates)):
+        del self.values[f"state{i}_{j}"]
+        self.values[f"result{i}_{j}"] = state("result", (i, j))
 
   def program(self):
     self.need("kernel")

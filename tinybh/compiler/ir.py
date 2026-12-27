@@ -74,13 +74,15 @@ class Val:
 
   def evaluate(self, env: dict) -> int:
     if not self.src: return self.arg if self.op == "const" else env[self.op, self.arg]  # type: ignore[return-value]
-    return int(ALU[self.op](*(s.evaluate(env) for s in self.src)))
+    n = int(ALU[self.op](*(s.evaluate(env) for s in self.src)))
+    return (n + 2**31) % 2**32 - 2**31
 
   def __repr__(self) -> str:
     match self.op:
       case "load_l1": return f"scalar({self.arg}, {self.src[0]})"
       case "param": return str(self.arg[1])  # type: ignore[index]
       case "index": return f"i{self.arg}"
+      case "state" | "result": return f"{self.op}{self.arg[0]}_{self.arg[1]}"
       case _ if not self.src: return str(self.arg)
       case _: return f"{self.op}({', '.join(map(str, self.src))})"
 
@@ -88,11 +90,16 @@ def param(slot: int, name: str, lo: int = -(1 << 31), hi: int = (1 << 31) - 1) -
   return node("param", (), (slot, name), lo, hi)
 
 def has_param(v: Val) -> bool:
-  return v.op in ("param", "load_l1") or any(has_param(s) for s in v.src)
+  return v.op in ("param", "load_l1", "state", "result") or any(has_param(s) for s in v.src)
+
+def has_state(v: Val) -> bool:
+  return v.op in ("state", "result") or any(map(has_state, v.src))
+
+def state(op, key) -> Val: return node(op, (), key, -2**31, 2**31 - 1)
 
 def load_refs(v) -> tuple:
   if not isinstance(v, Val): return ()
-  out = [v.arg] if v.op == "load_l1" else []
+  out = [v.arg, *load_refs(v.arg.offset)] if v.op == "load_l1" else []
   for s in v.src: out.extend(load_refs(s))
   return tuple(out)
 
@@ -102,7 +109,9 @@ def op_load_refs(o: Op) -> tuple:
   match o.arg:
     case Scalar(v): refs.extend(load_refs(v))
     case arg if isinstance(getattr(arg, "scalar", None), Val): refs.extend(load_refs(arg.scalar))
-    case Region(bound=b): refs.extend(load_refs(b))
+    case Region(bound=b, scalars=xs, test=test) if o.kind in ("RANGE", "IF"):
+      for v in (b, test, *xs): refs.extend(load_refs(v))
+    case Store(index=i, value=v): refs.extend((*load_refs(i), *load_refs(v)))
     case Multicast(leader=l, target=t, rect=r, peers=p, root_xy=rxy):
       for f in (l, t, r, p, *rxy): refs.extend(load_refs(f))
     case Send(peer=p, from_peer=fp, peer_xy=pxy, from_xy=fxy, send_pred=sp, recv_pred=rp):
@@ -187,7 +196,10 @@ def alu(op: str, *args) -> Val:
       if op in ("sll", "sra") and not 0 <= b.vmin <= b.vmax < 32: raise ValueError("invalid shift")
       bounds = [ALU[op](x, y) for x in (a.vmin, a.vmax) for y in (b.vmin, b.vmax)]
       lo, hi = (0, min(a.vmax, b.vmax - 1)) if op == "rem" else (min(bounds), max(bounds))
-  if lo < -(1 << 31) or hi >= 1 << 31: raise OverflowError(f"RV32 {op} may overflow")
+  if lo < -(1 << 31) or hi >= 1 << 31:
+    # Loop-carried registers have the full signed range. Their arithmetic wraps as on RV32.
+    if not any(map(has_state, src)): raise OverflowError(f"RV32 {op} may overflow")
+    lo, hi = -2**31, 2**31 - 1
   if lo == hi: return val(lo)
   if b.op == "const" and (op in ("add", "sub") and b.arg == 0 or op in ("mul", "div") and b.arg == 1): return a
   return node(op, src, None, lo, hi)
@@ -357,6 +369,16 @@ class Region:
   opener: int
   bound: Val
   index: Val | None = None
+  scalars: tuple[Val, ...] = ()  # initial values on RANGE, simultaneous updates on END
+  test: Val | None = None
+
+  @property
+  def optional(self): return self.bound.vmin == 0 or self.test is not None
+
+@dataclass(frozen=True, slots=True)
+class Store:
+  index: Val
+  value: Val
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Op:
@@ -379,7 +401,7 @@ class Op:
   kind: str
   src: tuple[MemRef, ...] = ()
   dst: tuple[MemRef, ...] = ()
-  arg: str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Multicast | Send | Gather | tuple | InstPlan | Sync | None = None
+  arg: str | Region | Matrix | Lanes | Scalar | Reduce | Bcast | Stack | Multicast | Send | Gather | Store | tuple | InstPlan | Sync | None = None
   role: int | None = None
   origin: str = ""
   scope: tuple[int, ...] = ()
@@ -387,7 +409,7 @@ class Op:
   @property
   def dma(self) -> bool:
     """Whether this is a COPY between DRAM and L1. The other copies move an L1 block between workers."""
-    return self.kind == "COPY" and "DRAM" in (self.src[0].space, self.dst[0].space)
+    return self.kind == "COPY" and any(x.space == "DRAM" for x in self.src + self.dst)
 
   def __repr__(self) -> str:
     lhs, args = ", ".join(map(str, self.dst)), ", ".join(map(str, self.src))
@@ -525,7 +547,8 @@ class KernelProgram:
       lines.append("loops: the fast path each process gave a loop")
       for o in self.ops:
         if o.kind != "RANGE": continue
-        lines.append(f"  {at(o)} loop of {o.arg.bound}")
+        trips = str(o.arg.bound) if o.arg.test is None else f"at most {o.arg.bound} while {o.arg.test}"
+        lines.append(f"  {at(o)} loop of {trips}")
         lines.extend(f"    {ROLES[role]}: {'; '.join(notes[o.id])}" for role, notes in enumerate(self.notes) if o.id in notes)
     if self.binary:
       lines.append(f"{len(self.binary.image)} B image, {self.binary.ctrl} B control, L1 through {self.binary.l1_end:#x}")

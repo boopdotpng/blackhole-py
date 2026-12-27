@@ -13,8 +13,8 @@ from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
-from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, val
-from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
+from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Base, Gather, Multicast, Send, Store, load_refs, val
+from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 # **** Hazards: instruction checks and the scoreboard ****
 
@@ -359,6 +359,7 @@ class Emitter(Stream):
     base = 8 * (len(p.inputs) + len(p.outputs))
     self.param_offs = {i: base + 4 * i for i in range(len(p.params))}
     self.indices: dict = {}
+    self.mutable = {o.dst[0].id for o in p.ops if isinstance(o.arg, Store)}
     self.scalar_stack: list[dict] = [{}]
     self.dma_dirty = False
     self.replay = ReplayCache()
@@ -401,6 +402,18 @@ class Emitter(Stream):
           self.region(o, idx + 1, self.ends[o.id])
           idx = self.ends[o.id]
         case "SYNC": self.channel(o)
+        case "COPY" if isinstance(o.arg, Step):
+          # All RHSs see the old registers, including a bare reference in a swap.
+          values = [self.scalar(x) for x in o.arg.values]
+          regs = [self.indices[o.arg.opener, i] for i in range(len(values))]
+          values = [self.op("mv", v) if v in regs[:i] else v for i, v in enumerate(values)]
+          for reg, value in zip(regs, values):
+            if reg != value: self.emit(RInst("mv", reg, value))
+        case "COPY" if isinstance(o.arg, Store):
+          self._drain_dma()
+          addr, offset = self.word_addr(o.dst[0], o.arg.index)
+          self.st(addr, self.scalar(o.arg.value), offset)
+          self.emit(RInst("fence"))
         case "COPY" if not o.dma: emit_collective(self, o)
         case "COPY":
           nxt = self.stream[idx + 1] if idx + 1 < len(self.stream) else None
@@ -416,10 +429,11 @@ class Emitter(Stream):
   def region(self, o, lo: int, hi: int):
     """Emit the device loop or branch whose body is `stream[lo:hi]`. What the region must restore on exit lives in this frame."""
     r, body, is_loop = o.arg, self.stream[lo:hi], o.kind == "RANGE"
-    if is_loop and self._map_loop(o, body): return
-    optional = is_loop and r.bound.vmin == 0
+    if is_loop and r.test is None and not r.scalars and self._map_loop(o, body): return
+    optional = is_loop and r.optional
     if optional or not is_loop: self.score.boundary(forget=())
     n, start, end = self.scalar(r.bound), self.label(), self.label()
+    for slot, x in enumerate(r.scalars): self.indices[r.opener, slot] = self.op("mv", self.scalar(x))
     if not is_loop or optional: self.emit(RInst("beq", rs1=n, rs2=ZERO, label=end))
     hoist, forget, seen = self._config_split(body, is_loop)
     if hoist: self.score.configure(*hoist)
@@ -428,7 +442,7 @@ class Emitter(Stream):
       # out as its last index, and a load from mutable L1 must stay put.
       def invariant(v):
         if v.op == "index": return v.arg in self.indices
-        return v.op != "load_l1" and all(map(invariant, v.src))
+        return v.op not in ("state", "result", "load_l1") and all(map(invariant, v.src))
       packs = [b for b in body if isinstance(b.arg, PackPlan)]
       if packs and packs[0].id not in self.hoisted:
         pred = packs[0].arg.accumulate
@@ -443,7 +457,7 @@ class Emitter(Stream):
     replays = [spec for b in body if (spec := self._repeat_spec(b)) is not None] if self.role in (MATH, PACK) and body else []
     if is_loop and len(replays) == 1 and not any(b.kind == "IF" for b in body): self.replay.prepare(self, replays[0])
     elif replays: self.replay.invalidate()
-    resident = is_loop and (self._step_unpack(r, body) or self._resident_moves(body))
+    resident = is_loop and not r.scalars and (self._step_unpack(r, body) or self._resident_moves(body))
     if is_loop and self.role >= UNPACK: self._note_loop(o, body, hoist, bool(replays), resident)
     drain = not is_loop or (not resident and self._loop_needs_drain(body, forget))
     if drain: self.score.boundary(forget=forget)
@@ -458,7 +472,9 @@ class Emitter(Stream):
       if not any(self.signals(b) for b in body[last_dma + 1:]): self.dma_dirty = True
     restore_dst = o.id in self.staged
     split = self.elses.get(o.id, hi)
-    with self.scoped_scalars(): self.block(lo, split)
+    with self.scoped_scalars():
+      if r.test is not None: self.emit(RInst("beq", rs1=self.scalar(r.test), rs2=ZERO, label=end))
+      self.block(lo, split)
     if split != hi:
       if drain: self.score.boundary(forget=forget)
       if replays: self.replay.invalidate()
@@ -471,7 +487,7 @@ class Emitter(Stream):
     if drain: self.score.boundary(forget=forget)
     else: self.score.forget(forget)
     if replays and (not is_loop or optional): self.replay.invalidate()
-    self.dma_dirty = self.dma_dirty or branch_dirty or (entry_dirty and r.bound.vmin == 0)
+    self.dma_dirty = self.dma_dirty or branch_dirty or (entry_dirty and r.optional)
     if is_loop:
       del self.indices[r.opener]
       if r.bound.vmax > 1:
@@ -555,6 +571,7 @@ class Emitter(Stream):
 
   def _mop_trips(self, loop, body) -> int | str:
     """How many trips of `loop` one MOP runs, or why its body is not a MOP."""
+    if loop.arg.test is not None or loop.arg.scalars: return "the RV32 evaluates the loop state each trip"
     if len(body) != 1: return f"its body has {len(body)} ops in this process and a MOP repeats one"
     (b,), n = body, loop.arg.bound
     if not (isinstance(b.arg, MatrixPlan) or (isinstance(b.arg, WidenPlan) and b.dst[0].rows == 16)):
@@ -572,7 +589,8 @@ class Emitter(Stream):
       self.notes[loop.id] = [f"one MOP runs all {n.arg} trips"]
       return True
     if (loop.scope or not ops or len(ops) != len(loop.dst) or n.op != "const" or not 1 < n.arg <= tt.MOP_MAX
-        or any(o.kind != "SFPU" or len(o.src) != 1 or len(o.dst) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0]) for o, x in zip(ops, loop.dst))):
+        or any(o.kind != "SFPU" or len(o.src) != 1 or len(o.dst) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0])
+               for o, x in zip(ops, loop.dst))):
       return False
     op = ops[0]
     if (spec := self._repeat_spec(op, n.arg)) is None: return False
@@ -883,7 +901,8 @@ class Emitter(Stream):
   def scalar(self, v):
     if isinstance(v, int): return self.li(v)
     if v.op == "const": return self.li(v.arg)
-    if v.op == "index": return self.indices[v.arg]
+    if v.op in ("index", "state", "result"): return self.indices[v.arg]
+    if self.mutable and any(x.id in self.mutable for x in load_refs(v)): return self._scalar(v)
     key = id(v)
     for scope in reversed(self.scalar_stack):
       if (hit := scope.get(key)) is not None and hit[0] is v: return hit[1]
@@ -891,16 +910,18 @@ class Emitter(Stream):
     self.scalar_stack[-1][key] = (v, res)
     return res
 
+  def word_addr(self, x, idx):
+    addr = self.address(x)
+    if idx.op == "const" and -2048 <= idx.arg * 4 <= 2047: return addr, idx.arg * 4
+    return self.op("add", addr, self.op("slli", self.scalar(idx), imm=2)), 0
+
   def _scalar(self, v):
     match v.op:
       case "special": return self.ld(ZERO, {"id": abi.CORE_ID, "x": abi.CORE_X, "y": abi.CORE_Y}[v.arg])
       case "param": return self.ld(S0, self.param_offs[v.arg[0]])
       case "load_l1":
-        x, (idx,) = v.arg, v.src
         self._drain_dma()
-        addr = self.address(x)
-        if idx.op == "const" and -2048 <= idx.arg * 4 <= 2047: return self.ld(addr, idx.arg * 4)
-        return self.ld(self.op("add", addr, self.op("slli", self.scalar(idx), imm=2)), 0)
+        return self.ld(*self.word_addr(v.arg, v.src[0]))
       case "clamp":
         x, lo, hi = v.src
         xv = self.scalar(x)
@@ -1072,7 +1093,7 @@ def emit(p):
   ex_size, ex_rounds = 0, 0
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
-    if o.kind != "COPY": continue
+    if o.kind != "COPY" or isinstance(o.arg, (Step, Store)): continue
     calls = prod(trips.get(i, 1) for i in o.scope)
     size = o.src[0].nbytes * calls
     if not o.dma:

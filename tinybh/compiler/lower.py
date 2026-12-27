@@ -18,7 +18,7 @@ from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
 from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import op_load_refs, opener_of, val
+from .ir import load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -671,7 +671,7 @@ def _named(o, fn: str) -> bool:
 def _hoist_pack_rounding(ops):
   ops = list(ops)
   for i, loop in enumerate(ops):
-    if loop.kind != "RANGE" or loop.arg.bound.vmin == 0 or i + 2 >= len(ops): continue
+    if loop.kind != "RANGE" or loop.arg.optional or i + 2 >= len(ops): continue
     op, pack = ops[i + 1 : i + 3]
     if (not _named(op, "round_bf16") or pack.kind != "PACK"
         or pack.src[0] is not op.dst[0] or op.src[0].scope == op.scope or op.src[0].offset.op != "const"):
@@ -692,7 +692,7 @@ def select(p):
     (user,) = users[x.id]
     if user.scope != x.scope or not any(a is x for a in user.src): return False
     if user.kind == "FPU": return user.arg.kind in ACCUMULATING and user.src[0] is x
-    if user.kind == "RANGE" and user.arg.bound.vmin > 0:
+    if user.kind == "RANGE" and not user.arg.optional:
       a = next(a for v, a in zip(user.src, user.dst) if v is x)
       if len(users.get(a.id, ())) != 1: return False
       (body,) = users[a.id]
@@ -784,6 +784,12 @@ def _reads_first(plan, x, out) -> bool:
     elif it.operand.ref is x and it.operand.off in stored: return False
   return True
 
+@dataclass(frozen=True)
+class Step:
+  """Parallel register moves, before the handoffs that let the next trip reuse L1."""
+  opener: int
+  values: tuple[Val, ...]
+
 def _coalesce(p):
   """Decide which values share storage. A result takes over an operand that dies at its op; an operand that lives on is copied first.
 
@@ -794,6 +800,8 @@ def _coalesce(p):
   idx = ProgramIndex(p.ops)
   last = {x.id: o.id for o in p.ops for x in o.src}
   ids, groups, headers, ops = count(-1, -1), {}, {}, []
+  roles = {o.role for o in p.ops if o.role is not None}
+  if any(o.kind in ("RANGE", "END") and o.src for o in p.ops): roles.add(MATH)  # join copies
 
   def group(x): return groups.get(x.id, x.id)
 
@@ -852,6 +860,13 @@ def _coalesce(p):
               groups[out.id] = group(x)
               taken.add(x.id)
               break
+    if o.kind == "END" and (o.arg.scalars or load_refs(o.arg.test)):
+      # A scalar result can feed a process even if it has no tile ops in the loop.
+      # Its reads are explicit here so they participate in allocation and scheduling.
+      r = o.arg
+      refs = tuple(x for v in (*r.scalars, r.test) for x in load_refs(v))
+      for role in sorted(roles):
+        ops.append(Op(next(ids), "COPY", refs, (), Step(r.opener, r.scalars), role, o.origin, o.scope + (r.opener,)))
     ops.append(o)
   return ops, groups
 
@@ -944,7 +959,8 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
     ring: tuple[int, ...] = ()
     if loop_idx is not None and depth > 1:
       ring = (owner,)  # type: ignore[assignment]
-      if scope[-1] == owner and loop_idx.vmax and all(l in idx.loops and idx.loops[l].bound.op == "const" for l in scope):
+      if scope[-1] == owner and loop_idx.vmax and all(
+          l in idx.loops and idx.loops[l].bound.op == "const" and idx.loops[l].test is None for l in scope):
         ring, loop_idx = scope, val(0)
         for l in ring: loop_idx = loop_idx * idx.loops[l].bound.arg + idx.loops[l].index
     slots[k] = Slot(at, size, loop_idx, depth if loop_idx is not None else 1, ring=ring)
@@ -976,7 +992,7 @@ def _block_loops(p) -> dict[int, set[int]]:
   for o in p.ops:
     if o.kind != "PACK" or not o.dst or o.dst[0].id not in inits: continue
     buf, dst_ref = inits[o.dst[0].id], o.dst[0]
-    inner = [l for l in o.scope[len(buf.scope):] if l in loops and loops[l].bound.op == "const"]
+    inner = [l for l in o.scope[len(buf.scope):] if l in loops and loops[l].bound.op == "const" and loops[l].test is None]
     if not inner: continue
     # Find deepest suffix of static loops whose product matches buf's leading dims.
     for cut in range(len(inner)):

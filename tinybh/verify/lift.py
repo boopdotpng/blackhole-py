@@ -1008,6 +1008,7 @@ def _eval_ir(
       elif tag == "RANGE":
         _, rop, body, end_op = item
         r = rop.arg
+        if r.test is not None or r.scalars: raise NotImplementedError(f"{rop.origin}: RV32 scalar recurrences are not lifted")
         if stopping[0] and rop.id in stop_scope:
           if rop.src:
             opaque.append(f"{rop.origin}: collective inside loop-carried fold not yet lifted")
