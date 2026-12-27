@@ -1,11 +1,8 @@
-"""Qwen 3.8 27B (Qwen3.5 hybrid Gated DeltaNet + Full Attention) constants, tables, and v4 SSA kernels."""
+"""Qwen 3.8 27B (Qwen3.5 hybrid Gated DeltaNet + Full Attention) constants, tables, and worker graph kernels."""
 import functools
 import numpy as np
-from tinybh import (
-  dtypes, blocks, cols, core, dram, exp, full, log, loop, maximum, otherwise, rect, rows, rsqrt, shard, sigmoid, silu, stack,
-  var, when, where, zeros,
-)
-from tinybh.compiler.dsl import kernel
+import tinybh as bh
+from tinybh import dtypes
 from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
 # =============================================================================
@@ -39,7 +36,7 @@ def is_full_attn(layer_idx: int) -> bool:
 
 
 def softplus(x):
-  return where(x > 20.0, x, log(1.0 + exp(x)))
+  return (x > 20.).where(x, (1. + x.exp()).log())
 
 
 # =============================================================================
@@ -75,114 +72,70 @@ def rope_tables(max_ctx: int) -> tuple[np.ndarray, np.ndarray]:
   return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
 
 
-def causal_mask_table() -> np.ndarray:
-  """17-entry causal mask table [17, 1, 16]: entry `r` has 0.0 for col < r else -1e30."""
-  return np.ascontiguousarray(
-    np.where(np.arange(16)[None, :] < np.arange(17)[:, None], 0.0, -1e30).astype(np.float32).reshape(17, 1, 16)
-  )
-
-
-def row_select_table() -> np.ndarray:
-  """16-entry row-selection table [16, 16, 16]: entry `r` has 1.0 on row `r` else 0.0."""
-  tbl = np.zeros((16, 16, 16), dtype=np.float32)
-  for r in range(16):
-    tbl[r, r, :] = 1.0
-  return np.ascontiguousarray(tbl)
-
-
-def lane_select_table() -> np.ndarray:
-  """16-entry 1-hot lane table [16, 1, 16]: entry `c` has 1.0 at col `c` else 0.0."""
-  tbl = np.zeros((16, 1, 16), dtype=np.float32)
-  for c in range(16):
-    tbl[c, 0, c] = 1.0
-  return np.ascontiguousarray(tbl)
-
-
-# =============================================================================
-# v4 Functional SSA Kernels: Embed, RMSNorm, Roofline GEMVs, SwiGLU, LM Head
-# =============================================================================
-
 @functools.cache
 def make_embed_token(half_vocab: int = HALF_VOCAB, d_blk: int = D_BLK, cores: int = 20):
-  """Token embedding lookup split across two < 2 GiB BF16 tables, updating residual `h` in place."""
+  """Look up a token in either half of the BF16 embedding table and initialize the FP32 residual."""
   assert d_blk % cores == 0
-  b_per = d_blk // cores
-  vocab = half_vocab * 2
+  per = d_blk // cores
 
-  @kernel(cores=cores)
-  def embed_token(
-    embed_lo: dram((half_vocab, d_blk, 4, 1, 16), dtypes.bf16),
-    embed_hi: dram((half_vocab, d_blk, 4, 1, 16), dtypes.bf16),
-    h: dram((d_blk, 4, 1, 16), dtypes.f32),
-    tok: dtypes.i32[0:vocab],
-  ):
-    out = h
-    b0 = core.id * b_per
-    t_lo = tok.clamp(0, half_vocab - 1)
-    t_hi = (tok - half_vocab).clamp(0, half_vocab - 1)
-    with when(tok < half_vocab):
-      raw = embed_lo[t_lo, b0 : b0 + b_per].read()
-      for i in loop(b_per):
-        out[b0 + i] = raw[i].unpack_dst().pack()
-    with when(tok >= half_vocab):
-      raw = embed_hi[t_hi, b0 : b0 + b_per].read()
-      for i in loop(b_per):
-        out[b0 + i] = raw[i].unpack_dst().pack()
-    return out
+  @bh.kernel(cores=cores)
+  def embed_token(g, embed_lo, embed_hi, h):
+    tok = g.param("tok", 0, 2 * half_vocab)
+    b0 = g.core.id * per
+    for table, t, hit in ((embed_lo, tok, tok < half_vocab), (embed_hi, tok - half_vocab, tok >= half_vocab)):
+      with g.when(hit):
+        raw = table[t, b0:b0 + per].read()
+        for i in g.loop(per): h[b0 + i] = raw[i]
+    return h
 
   return embed_token
 
 
 @functools.cache
 def make_centered_rmsnorm(d_blk: int = D_BLK, cores: int = 20):
-  """Centered RMSNorm `rms(x) * (1 + w)` using `gather` + `noc.broadcast` across `cores`."""
+  """Accumulate four faces at a time before the lane reduction. Only the root reads the gathered partials."""
   assert d_blk % cores == 0
-  b_per = d_blk // cores
-  dim = d_blk * 64
+  per = d_blk // cores
 
-  @kernel(cores=cores)
-  def centered_rmsnorm(x: dram((d_blk, 4, 1, 16), dtypes.f32), w: dram((d_blk, 4, 1, 16), dtypes.f32)):
-    out = dram.empty((d_blk, 4, 1, 16), dtypes.bf16)
-    c = core.id
-    b0 = c * b_per
-    xl = x[b0 : b0 + b_per].read()
-    wl = w[b0 : b0 + b_per].read()
-    ss = zeros((1, 16))
-    for i in loop(b_per): ss += (xl[i].unpack_dst() * xl[i].unpack_dst()).sum()
-    g = ss.pack().gather(root=(0, 0), at=c, count=cores)
-    total = zeros((1, 16))
-    for i in loop(cores): total += g[i].unpack_dst()
-    inv = rsqrt(total * (1.0 / dim) + EPS).pack().multicast().unpack_dst()
-    for i in loop(b_per):
-      out[b0 + i] = (xl[i].unpack_dst() * inv * (wl[i].unpack_dst() + 1.0)).pack(dtypes.bf16)
+  @bh.kernel(cores=cores)
+  def centered_rmsnorm(g, x, w):
+    out = g.dram(x, dtypes.bf16)
+    c = g.core.id
+    b0 = c * per
+    xl, wl = x[b0:b0 + per].read(), w[b0:b0 + per].read()
+    i = g.range(per)
+    sums = (xl[i] * xl[i]).sum(i).sum().pack().gather(root=(0, 0), at=c, count=cores)
+    inv = g.l1((1, 16))
+    with g.when(c == 0):
+      j = g.range(cores)
+      inv[...] = (sums[j].sum(j) * (1.0 / (d_blk * 64)) + EPS).rsqrt()
+    scale = inv.mcast()
+    for i in g.loop(per): out[b0 + i] = xl[i] * scale * (wl[i] + 1.)
     return out
 
   return centered_rmsnorm
 
 
-def _gemv(x, weights, slab, fidelity):
-  acc = zeros((1, 64))
-  for span in blocks(weights.shape[0], slab):
-    w = weights[span].read(depth=2)
-    for k in loop(span.length):
-      idx = span.start + k
-      acc.mvmul(x[idx // 4, idx % 4].unpack_b(), w[k].unpack_a(), fidelity=fidelity)
-  return acc
+def _gemv(g, x, weights, slab, fidelity):
+  """Stream K slabs of four-face columns into one 64-wide accumulator."""
+  k = weights.shape[0]
+  assert k == x.shape[0] and k % slab == 0
+  for s, acc in g.loop(k // slab, carry=dict(y=bh.zeros((4, 1, 16)))):
+    w = weights[s * slab:s * slab + slab].read(depth=3)
+    for i, inner in g.loop(slab, carry=acc.result):
+      inner.next(y=inner.y + x[s * slab + i].matmul(w[i], fidelity=fidelity))
+    acc.next(**inner.result)
+  return acc.y
 
 
 @functools.cache
 def make_gemv(cores: int = CORES, slab: int = 16, fidelity: int | None = 2):
-  """Roofline DRAM GEMV: hoisted `core.all` X broadcast + double-buffered K-slabs (`depth=2`)."""
-  assert slab % 4 == 0
-
-  @kernel(cores=cores)
-  def gemv(x: dram(("k_blk", 4, 1, 16), dtypes.bf16), W: dram(("nb", "K", 4, 16, 16), dtypes.bfp8 | dtypes.bfp4 | dtypes.bf16)):
-    nb, K = W.shape[0], W.shape[1]
-    assert K == x.shape[0] * 4 and K % slab == 0, f"K={K} incompatible with x={x.shape} or slab={slab}"
-    out = dram.empty((nb, 4, 1, 16), dtypes.f32)
-    x_l1 = x.multicast(to=core.all)
-    for j in shard(nb):
-      out[j] = _gemv(x_l1, W[j], slab, fidelity).pack()
+  """Read X once over the whole grid, then project a worker's range of output columns."""
+  @bh.kernel(cores=cores)
+  def gemv(g, x, weights):
+    out = g.dram((weights.shape[0], 4, 1, 16))
+    xl = x.view(-1, 1, 16).mcast()
+    for j in g.shard(weights.shape[0]): out[j] = _gemv(g, xl, weights[j], slab, fidelity)
     return out
 
   return gemv
@@ -190,19 +143,18 @@ def make_gemv(cores: int = CORES, slab: int = 16, fidelity: int | None = 2):
 
 @functools.cache
 def make_gemv_res(cores: int = D_BLK, slab: int = 16, fidelity: int | None = 2, tp: int = 1):
-  """Roofline DRAM GEMV + optional TP=2 `exchange` AllReduce + in-place residual add."""
-  assert tp in (1, 2) and slab % 4 == 0
+  """Add the projection to the residual in place, after exchanging the partials on TP=2."""
+  assert tp in (1, 2)
 
-  @kernel(cores=cores)
-  def gemv_res(x: dram(("k_blk", 4, 1, 16), dtypes.bf16), W: dram(("nb", "K", 4, 16, 16), dtypes.bfp8 | dtypes.bfp4 | dtypes.bf16), res: dram(("nb", 4, 1, 16), dtypes.f32)):
-    nb, K = W.shape[0], W.shape[1]
-    assert K == x.shape[0] * 4 and K % slab == 0 and nb == cores
-    c = core.id
-    acc = _gemv(x.multicast(), W[c], slab, fidelity)
+  @bh.kernel(cores=cores)
+  def gemv_res(g, x, weights, res):
+    assert weights.shape[0] == res.shape[0] == cores
+    c = g.core.id
+    acc = _gemv(g, x.view(-1, 1, 16).mcast(), weights[c], slab, fidelity)
     if tp == 2:
       local = acc.pack()
-      acc = local.unpack_dst() + local.exchange().unpack_dst()
-    res[c] = (acc + res[c].read().unpack_dst()).pack()
+      acc = local + local.exchange()
+    res[c] = acc + res[c].read()
     return res
 
   return gemv_res
@@ -210,34 +162,23 @@ def make_gemv_res(cores: int = D_BLK, slab: int = 16, fidelity: int | None = 2, 
 
 @functools.cache
 def make_ba_proj(dt: int = DT, k_splits: int = 10, slab: int = 16):
-  """K-split BF16 GEMV for GDN (b_in, a_in): `2 * k_splits` cores, hoisted X multicast + `gather`."""
-  assert dt % 4 == 0 and dt % k_splits == 0 and (dt // k_splits) % slab == 0 and slab % 4 == 0
-  d_blk = dt // 4
-  k_per = dt // k_splits
-  b_per = k_per // 4
+  """Split the narrow GDN gate projections across K and reduce each column at its own root."""
+  assert dt % k_splits == 0 and dt // k_splits % slab == 0
+  per = dt // k_splits
 
-  @kernel(cores=2 * k_splits)
-  def ba_proj(x: dram((d_blk, 4, 1, 16), dtypes.bf16), W: dram((2, dt, 4, 16, 16), dtypes.bf16)):
-    out = dram.empty((2, 4, 1, 16), dtypes.f32)
-    if k_splits == 10:
-      b_idx, ks = core.x, core.y
-      root_xy = (b_idx, 0)
-      x_l1 = x[ks * b_per : ks * b_per + b_per].multicast(to=rect(0, core.y, 2, 1, root=(0, core.y)))
-    else:
-      b_idx, ks = core.id // k_splits, core.id % k_splits
-      root_xy = (0, b_idx * k_splits)
-      x_l1 = x[ks * b_per : ks * b_per + b_per].read()
-    k0_core = ks * k_per
-    part = zeros((4, 1, 16))
-    for s in loop(k_per // slab):
-      k0 = s * slab
-      ws = W[b_idx, k0_core + k0 : k0_core + k0 + slab].read(depth=2)
-      for k in loop(slab): part.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a())
-    g = part.pack().gather(root=root_xy, at=ks, count=k_splits)
-    with when(ks == 0):
-      tot = zeros((4, 1, 16))
-      for i in loop(k_splits): tot += g[i].unpack_dst()
-      out[b_idx] = tot.pack()
+  @bh.kernel(cores=2 * k_splits)
+  def ba_proj(g, x, weights):
+    out = g.dram((2, 4, 1, 16))
+    b, k = g.core.id // k_splits, g.core.id % k_splits
+    start = k * per
+    x_slice = x.view(-1, 1, 16)[start:start + per]
+    xl = x_slice.mcast(to=g.core.row) if k_splits == g.core.grid.rows else x_slice.read()
+    part = _gemv(g, xl, weights[b, start:start + per], slab, None)
+    root = b * k_splits
+    pieces = part.pack().gather(root=(root // g.core.grid.rows, root % g.core.grid.rows), at=k, count=k_splits)
+    with g.when(k == 0):
+      i = g.range(k_splits)
+      out[b] = pieces[i].sum(i)
     return out
 
   return ba_proj
@@ -245,87 +186,55 @@ def make_ba_proj(dt: int = DT, k_splits: int = 10, slab: int = 16):
 
 @functools.cache
 def make_swiglu_gu(cores: int = 136, slab: int = 16):
-  """Roofline fused BFP4 SwiGLU (`silu(x @ Wg) * (x @ Wu)`): hoisted X multicast + double-buffered slabs."""
-  assert slab % 4 == 0
-
-  @kernel(cores=cores)
-  def swiglu_gu(x: dram(("k_blk", 4, 1, 16), dtypes.bf16), W_gu: dram(("nb", 2, "K", 4, 16, 16), dtypes.bfp4)):
-    nb, K = W_gu.shape[0], W_gu.shape[2]
-    assert K == x.shape[0] * 4 and K % slab == 0
-    out = dram.empty((nb, 4, 1, 16), dtypes.bf16)
-    x_l1 = x.multicast(to=core.all)
-    for j in shard(nb):
-      gate, up = zeros((1, 64)), zeros((1, 64))
-      for span in blocks(K, slab):
-        wg = W_gu[j, 0, span].read(depth=2)
-        wu = W_gu[j, 1, span].read(depth=2)
-        for k in loop(span.length):
-          idx = span.start + k
-          b = x_l1[idx // 4, idx % 4].unpack_b()
-          gate.mvmul(b, wg[k].unpack_a(), fidelity=1)
-          up.mvmul(b, wu[k].unpack_a(), fidelity=1)
-      out[j] = (silu(gate) * up).pack(dtypes.bf16)
+  """SwiGLU with one SrcB load shared by the gate and up products."""
+  @bh.kernel(cores=cores)
+  def swiglu_gu(g, x, weights):
+    nb, _, k = weights.shape[:3]
+    assert k == x.shape[0] * 4 and k % slab == 0
+    out = g.dram((nb, 4, 1, 16), dtypes.bf16)
+    xl = x.view(k, 1, 16).mcast()
+    for j in g.shard(nb):
+      zero = bh.zeros((4, 1, 16))
+      for s, acc in g.loop(k // slab, carry=dict(gate=zero, up=zero)):
+        wg, wu = (weights[j, p, s * slab:s * slab + slab].read(depth=3) for p in (0, 1))
+        for i, inner in g.loop(slab, carry=acc.result):
+          v = xl[s * slab + i]
+          inner.next(gate=inner.gate + v.matmul(wg[i], fidelity=1), up=inner.up + v.matmul(wu[i], fidelity=1))
+        acc.next(**inner.result)
+      out[j] = acc.gate.silu() * acc.up
     return out
 
   return swiglu_gu
 
 
-# =============================================================================
-# v4 Functional SSA Kernels: Full Attention (Partial RoPE, KV Update, GQA-6)
-# =============================================================================
-
 @functools.cache
 def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, rope_half_t: int = ROPE_HALF_T):
-  """Per-head centered QK-RMSNorm + partial RoPE (`2 * rope_half_t * 16` rotated dims, rest pass-through)."""
-  nqk = h_q + h_kv
-  nqkvg = 2 * h_q + 2 * h_kv
-  hd = hd_t * 16
-  n_chunks = hd_t // 4
-  qkvg_blk = nqkvg * n_chunks
+  """Normalize each Q/K head and rotate the first 32 or 64 elements."""
   assert hd_t % 4 == 0 and rope_half_t in (1, 2)
+  chunks = hd_t // 4
 
-  @kernel(cores=nqk)
-  def qk_centered_partial_rope(
-    qkvg: dram((qkvg_blk, 4, 1, 16), dtypes.f32),
-    q_norm: dram((hd_t, 1, 16), dtypes.f32),
-    k_norm: dram((hd_t, 1, 16), dtypes.f32),
-    cos_tab: dram(("max_ctx", rope_half_t, 1, 16), dtypes.f32),
-    sin_tab: dram(("max_ctx", rope_half_t, 1, 16), dtypes.f32),
-    pos: dtypes.i32[0:"max_ctx"],  # noqa: F821
-  ):
-    out = dram.empty((nqk, n_chunks, 4, 1, 16), dtypes.bf16)
-    h = core.id
-    src_b0 = where(h < h_q, h, h_q + h) * n_chunks
-    qn_l1 = q_norm.multicast(to=core.all)
-    kn_l1 = k_norm.multicast(to=core.all)
-    cs_l1 = cos_tab[pos].multicast(to=core.all)
-    sn_l1 = sin_tab[pos].multicast(to=core.all)
-    x_l1 = qkvg[src_b0 : src_b0 + n_chunks].read()
+  @bh.kernel(cores=h_q + h_kv)
+  def qk_centered_partial_rope(g, qkvg, q_norm, k_norm, cos_tab, sin_tab):
+    out = g.dram((h_q + h_kv, chunks, 4, 1, 16), dtypes.bf16)
+    h, pos = g.core.id, g.param("pos")
+    start = (h < h_q).where(h, h_q + h) * chunks
+    qn, kn = q_norm.mcast(), k_norm.mcast()
+    cs, sn = cos_tab[pos].mcast(), sin_tab[pos].mcast()
+    x = qkvg[start:start + chunks].read()
+    i = g.range(chunks)
+    inv = ((x[i] * x[i]).sum(i).sum() * (1. / (16 * hd_t)) + EPS).rsqrt()
 
-    ss = zeros((1, 16))
-    for b in loop(n_chunks): ss += (x_l1[b].unpack_dst() * x_l1[b].unpack_dst()).sum()
-    inv_l1 = rsqrt(ss * (1.0 / hd) + EPS).pack()
+    def normed(b):
+      d = b * 4
+      w = (h < h_q).where(qn[d:d + 4], kn[d:d + 4])
+      return x[b] * inv * (w + 1.)
 
-    def apply_rope(normed):
-      cs, sn = cs_l1.unpack_dst(), sn_l1.unpack_dst()
-      if rope_half_t == 2:
-        n0, n1 = normed[0:2], normed[2:4]
-        r0, r1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
-        return stack(r0[0], r0[1], r1[0], r1[1])
-      n0, n1 = normed[0], normed[1]
-      r0, r1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
-      return stack(r0, r1, normed[2], normed[3])
-
-    for b in loop(n_chunks):
-      d0 = b * 4
-      wb = var()
-      with when(h < h_q): wb.set(qn_l1[d0 : d0 + 4].unpack_dst() + 1.0)
-      with otherwise(): wb.set(kn_l1[d0 : d0 + 4].unpack_dst() + 1.0)
-      normed = var(x_l1[b].unpack_dst() * inv_l1.unpack_dst() * wb)
-      if n_chunks == 1: normed.set(apply_rope(normed))
-      else:
-        with when(b == 0): normed.set(apply_rope(normed))
-      out[h, b] = normed.pack(dtypes.bf16)
+    v = normed(0)
+    u0, u1 = v[:rope_half_t], v[rope_half_t:2 * rope_half_t]
+    r0, r1 = u0 * cs - u1 * sn, u1 * cs + u0 * sn
+    out[h, 0] = bh.stack(*r0, *r1, *(v[2:] if rope_half_t == 1 else ()))
+    if chunks > 1:
+      for b in g.loop(chunks - 1): out[h, b + 1] = normed(b + 1)
     return out
 
   return qk_centered_partial_rope
@@ -333,235 +242,198 @@ def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = 
 
 @functools.cache
 def make_kv_cache_append(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T):
-  """O(1) sparse in-place KV cache row append at `(pos // 16, pos % 16)`."""
-  nqk = h_q + h_kv
-  n_chunks = hd_t // 4
-  qkvg_blk = (2 * h_q + 2 * h_kv) * n_chunks
+  """Give each worker one cache face so it writes just the selected 32-byte BF16 row."""
   assert hd_t % 4 == 0
 
-  @kernel(cores=h_kv)
-  def kv_cache_append(
-    k_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
-    v_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
-    qk_rot: dram((nqk, n_chunks, 4, 1, 16), dtypes.bf16),
-    qkvg: dram((qkvg_blk, 4, 1, 16), dtypes.f32),
-    row_mask_tab: dram((16, 16, 16), dtypes.f32),
-    pos: dtypes.i32[0:MAX_MODEL_CTX],
-  ):
-    k_out = k_cache
-    v_out = v_cache
-    kv = core.id
-    blk = (pos // 16).clamp(0, k_cache.shape[0] - 1)
-    m_l1 = row_mask_tab[pos % 16].multicast(to=core.all)
-    k_new_l1 = qk_rot[h_q + kv].read()
-    v_b0 = (2 * h_q + h_kv + kv) * n_chunks
-    v_new_l1 = qkvg[v_b0 : v_b0 + n_chunks].read()
-    for dc in loop(n_chunks):
-      m = m_l1.unpack_dst()
-      kn = k_new_l1[dc].unpack_dst().bcast(row=0)
-      k_old = k_cache[blk, kv, dc].read().unpack_dst()
-      k_out[blk, kv, dc] = (k_old * (1.0 - m) + kn * m).pack(dtypes.bf16)
-
-      vn = v_new_l1[dc].unpack_dst().bcast(row=0)
-      v_old = v_cache[blk, kv, dc].read().unpack_dst()
-      v_out[blk, kv, dc] = (v_old * (1.0 - m) + vn * m).pack(dtypes.bf16)
-    return k_out, v_out
+  @bh.kernel(cores=h_kv * hd_t)
+  def kv_cache_append(g, k_cache, v_cache, qk_rot, qkvg):
+    pos = g.param("pos", 0, k_cache.shape[0] * 16)
+    kv, face = g.core.id // hd_t, g.core.id % hd_t
+    k = qk_rot.view(-1, hd_t, 1, 16)[h_q + kv, face].read()
+    v = qkvg.view(-1, hd_t, 1, 16)[2 * h_q + h_kv + kv, face].read()
+    for cache, row in ((k_cache, k), (v_cache, v)):
+      rows = cache.view(-1, h_kv, hd_t, 16, 1, 16)
+      rows[pos // 16, kv, face, pos % 16] = row
+    return k_cache, v_cache
 
   return kv_cache_append
 
 
 @functools.cache
 def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *, dynamic_blocks: bool = True):
-  """GQA online-softmax decode attention + fused sigmoid output gate (`h_q * (hd_t // 4)` cores)."""
-  gqa = h_q // h_kv
-  n_chunks = hd_t // 4
-  nqk = h_q + h_kv
-  qkvg_blk = (2 * h_q + 2 * h_kv) * n_chunks
-  hd = hd_t * 16
+  """Use one worker per short query. For long contexts, pack six Q heads and split the KV blocks six ways."""
   assert hd_t % 4 == 0 and h_q % h_kv == 0
+  chunks, group = hd_t // 4, h_q // h_kv
+  rows = bh.P150.rows
+  workers = ((h_kv * chunks + rows - 1) // rows) * rows * group  # Whole columns for the row multicasts.
+  split = group == GQA and workers <= CORES
 
-  @kernel(cores=h_q * n_chunks)
-  def gqa_gated_attend(
-    qk_rot: dram((nqk, n_chunks, 4, 1, 16), dtypes.bf16),
-    qkvg: dram((qkvg_blk, 4, 1, 16), dtypes.f32),
-    k_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
-    v_cache: dram(("max_blk", h_kv, n_chunks, 4, 16, 16), dtypes.bf16),
-    mask_tab: dram((17, 1, 16), dtypes.f32),
-    pos: dtypes.i32[0:MAX_MODEL_CTX],
-  ):
-    max_blk = k_cache.shape[0]
-    out = dram.empty((h_q * n_chunks, 4, 1, 16), dtypes.bf16)
-    qh = core.id // n_chunks
-    dc = core.id % n_chunks
-    kv = qh // gqa
-    qb = qk_rot[qh].read()
-    mask_l1 = mask_tab.multicast(to=core.all)
+  @bh.kernel(cores=workers if split else h_q * chunks)
+  def gqa_gated_attend(g, qk_rot, qkvg, k_cache, v_cache):
+    blocks = k_cache.shape[0]
+    pos = g.param("pos", 0, blocks * 16)
+    n = pos // 16 + 1 if dynamic_blocks else blocks
+    out = g.dram((h_q * chunks, 4, 1, 16), dtypes.bf16)
+    cid = g.core.id
 
-    n_blk = (pos // 16 + 1).clamp(1, max_blk) if dynamic_blocks else max_blk
-    m, l, o = full((1, 16), -1e30), zeros((1, 16)), zeros((4, 1, 16))
-    for blk in loop(n_blk):
-      kb = k_cache[blk, kv].read(depth=2)
-      dot = zeros((1, 16))
-      for d in loop(hd_t): dot.mvmul(qb[d // 4, d % 4].unpack_b(), kb[d // 4, d % 4].unpack_a(T=True), fidelity=2)
-      rem = (pos + 1 - blk * 16).clamp(0, 16)
-      s = dot * (hd ** -0.5) + mask_l1[rem].unpack_dst()
-      peak = maximum(m, s.max(over=cols))
-      alpha, prob = exp(m - peak), exp(s - peak)
-      m.set(peak)
-      l.set(l * alpha + prob.sum(over=cols))
-      pb = prob.pack(dtypes.bf16).unpack_b()
-      vb = v_cache[blk, kv, dc].read(depth=2)
-      o *= alpha
-      o.mvmul(pb, vb.unpack_a(), fidelity=2)
-    g_l1 = qkvg[(h_q + qh) * n_chunks + dc].read()
-    out[core.id] = ((o / l) * sigmoid(g_l1.unpack_dst())).pack(dtypes.bf16)
+    def attend(q, kv, j, part=0, step=1):
+      shape = q.shape[-2:]
+      initial = dict(m=bh.full(shape, -1e30), l=bh.zeros(shape), o=bh.zeros((4, *shape)))
+      for t, c in g.loop((n + step - 1 - part) // step, carry=initial):
+        block = (part + t * step).clamp(0, blocks - 1)
+        k = k_cache[block, kv].read(depth=2).view(hd_t, 16, 16)
+        d = g.range(hd_t)
+        dot = q[d].matmul(k[d], T=True, fidelity=2).sum(d)
+        s = (bh.splat(pos - block * 16, shape) >= bh.lane_col()).where(dot * (16 * hd_t) ** -0.5, -1e30)
+        peak = c.m.maximum(s.max(over=bh.cols))
+        alpha, prob = (c.m - peak).exp(), (s - peak).exp()
+        v = v_cache[block, kv, j].read(depth=2)
+        o = c.o * alpha + prob.pack(dtypes.bf16).matmul(v, fidelity=2)
+        c.next(m=peak, l=c.l * alpha + prob.sum(over=bh.cols), o=o)
+      return c
+
+    if not split:
+      h, j = cid // chunks, cid % chunks
+      c = attend(qk_rot[h].read().view(hd_t, 1, 16), h // group, j)
+      gate = qkvg[(h_q + h) * chunks + j].read()
+      out[cid] = c.o / c.l * gate.sigmoid()
+      return out
+
+    # Six workers on a row share a KV head and one output chunk.
+    rank = g.core.x // group * rows + g.core.y
+    with g.when(rank < h_kv * chunks):
+      part = g.core.x % group
+      peers = g.rect(g.core.x // group * group, g.core.y, group, 1)
+      kv, j = rank // chunks, rank % chunks
+      h = kv * group
+      y = g.l1((4, 1, 16))
+      with g.when(n <= 8):
+        c = attend(qk_rot[h + part].read().view(hd_t, 1, 16), kv, j)
+        y[...] = c.o / c.l
+      with g.otherwise():
+        raw = qk_rot[h:h + group].read().view(group, hd_t, 1, 16)
+        # The FPU consumes eight rows. Only the first six are read back after the softmax merge.
+        q = g.l1((hd_t, 8, 1, 16), dtypes.bf16)
+        for d in g.loop(hd_t): q[d] = bh.stack(*(raw[i % group, d] for i in range(8)))
+        c = attend(q.view(hd_t, 8, 16), kv, j, part, group)
+        parts = bh.stack(c.m, c.l, *c.o).pack().gather(root=peers.root, at=part, count=group)
+        result = g.l1((4, 8, 16))
+        with g.when(part == 0):
+          a, b = g.range(group), g.range(group)
+          peak = parts[a, 0].max(a)
+          scale = (parts[b, 0] - peak).exp()
+          den = (parts[b, 1] * scale).sum(b)
+          result[...] = (parts[b, 2:] * scale).sum(b) / den
+        merged = result.mcast(to=peers).view(4, 8, 1, 16)
+        y[...] = bh.stack(*(merged[i, part] for i in range(4)))
+      gate = qkvg[(h_q + h + part) * chunks + j].read()
+      out[(h + part) * chunks + j] = y * gate.sigmoid()
     return out
 
   return gqa_gated_attend
 
 
-# =============================================================================
-# v4 Functional SSA Kernels: Gated DeltaNet (Conv4, State Recurrence, Gated RMS)
-# =============================================================================
-
 @functools.cache
 def make_gdn_conv4_decode(cores: int = 80):
-  """Causal 4-tap depthwise conv1d + SiLU with an in-place convolution state update."""
-  @kernel(cores=cores)
-  def gdn_conv4_decode(
-    qkvz: dram(("qkvz_blk", 4, 1, 16), dtypes.f32),
-    conv_state: dram((3, "conv_blk", 4, 1, 16), dtypes.f32),
-    conv_w: dram(("conv_blk", 4, 4, 1, 16), dtypes.f32),
-  ):
-    conv_blk = conv_state.shape[1]
-    y_out = dram.empty((conv_blk, 4, 1, 16), dtypes.f32)
-    st_out = conv_state
-    for blk in shard(conv_blk):
-      s0 = conv_state[0, blk].read()
-      s1 = conv_state[1, blk].read()
-      s2 = conv_state[2, blk].read()
-      c = qkvz[blk].read()
-      w = conv_w[blk].read()
-      y = (
-        s0.unpack_dst() * w[0].unpack_dst()
-        + s1.unpack_dst() * w[1].unpack_dst()
-        + s2.unpack_dst() * w[2].unpack_dst()
-        + c.unpack_dst() * w[3].unpack_dst()
-      )
-      y_out[blk] = silu(y).pack()
-      # Pass through Dst so MATH consumes s0 before NCRISC overwrites conv_state[0, blk]
-      st_out[0, blk] = s1.unpack_dst().pack()
-      st_out[1, blk] = s2.unpack_dst().pack()
-      st_out[2, blk] = c.unpack_dst().pack()
-    return y_out, st_out
+  """Batch adjacent blocks for DMA and evaluate one face at a time to keep all four taps in Dst."""
+  @bh.kernel(cores=cores)
+  def gdn_conv4_decode(g, qkvz, state, weights):
+    out = g.dram(state[0])
+    width = 2 if state.shape[1] % (2 * cores) == 0 else 1
+    for b in g.shard(state.shape[1] // width):
+      span = slice(b * width, b * width + width)
+      prev = [state[i, span].read() for i in range(3)]
+      cur, w = qkvz[span].read(), weights[span].read()
+      y = g.l1((width, 4, 1, 16))
+      for j in g.loop(width):
+        for i in g.loop(4): y[j, i] = sum(x[j, i] * w[j, t, i] for t, x in enumerate((*prev, cur))).silu()
+      out[span] = y
+      state[0, span], state[1, span], state[2, span] = prev[1], prev[2], cur
+    return out, state
 
   return gdn_conv4_decode
 
 
+def _gated_rms(g, out, h, o, z, w):
+  chunks = o.shape[0] // 4
+  i = g.range(chunks)
+  o = o.view(chunks, 4, 1, 16)
+  w = w.view(chunks, 4, 1, 16)
+  inv = ((o[i] * o[i]).sum(i).sum() * (1. / (64 * chunks)) + EPS).rsqrt()
+  for j in g.loop(chunks):
+    out[h * chunks + j] = o[j] * inv * w[j] * z[j].silu()
+
+
 @functools.cache
 def make_gdn_state_decode(kh: int = KH, vh: int = VH, kd_t: int = KD_T, vd_t: int = VD_T):
-  """GDN recurrent step with single-pass double-buffered DRAM state read + an in-place state update."""
-  assert kd_t % 4 == 0 and vd_t % 4 == 0
-  rep = vh // kh
-  kd = kd_t * 16
+  """Split V rows across workers. Update the state and project onto Q before gathering for gated RMSNorm."""
+  assert kd_t % 4 == 0 and vd_t % 4 == 0 and vh % kh == 0
   kd_blk, vd_blk = kd_t // 4, vd_t // 4
-  k_off_blk = kh * kd_blk
-  v_off_blk = 2 * k_off_blk
-  conv_blk = v_off_blk + vh * vd_blk
+  v0 = 2 * kh * kd_blk
+  parts = next(n for n in (4, 2, 1) if n * vh <= CORES)
+  per = vd_t // parts
 
-  @kernel(cores=vh)
-  def gdn_state_decode(
-    S: dram((vh, vd_t, kd_t, 16, 16), dtypes.f32),
-    qkv: dram((conv_blk, 4, 1, 16), dtypes.f32),
-    ba: dram((2, 4, 1, 16), dtypes.f32),
-    A_neg: dram((4, 1, 16), dtypes.f32),
-    dt_bias: dram((4, 1, 16), dtypes.f32),
-    lane_mask_tab: dram((16, 1, 16), dtypes.f32),
-  ):
-    S_out = S
-    o_out = dram.empty((vh, vd_t, 1, 16), dtypes.f32)
-    h = core.id
-    kh_i = h // rep
-    h_blk, h_mod = h // 16, h % 16
+  @bh.kernel(cores=vh * parts)
+  def gdn_state_decode(g, state, qkv, ba, a_neg, dt_bias, qkvz=None, gdn_norm=None):
+    if (qkvz is None) != (gdn_norm is None): raise ValueError("gated RMSNorm requires both qkvz and gdn_norm")
+    h, part = g.core.id // parts, g.core.id % parts
+    head = h // (vh // kh)
+    ba, a_neg, dt_bias = ba.mcast(), a_neg.mcast(), dt_bias.mcast()
+    lane, tile = bh.splat(h % 16) == bh.lane_col(), h // 16
+    b, a, neg, dt = (lane.where(x, 0.).sum() for x in (ba[0, tile], ba[1, tile], a_neg[tile], dt_bias[tile]))
+    decay = (neg * softplus(a + dt)).exp().bcast(row=0)
+    beta = b.sigmoid().bcast(row=0)
 
-    ba_l1 = ba.multicast(to=core.all)
-    aneg_l1 = A_neg.multicast(to=core.all)
-    dt_l1 = dt_bias.multicast(to=core.all)
-    lm_l1 = lane_mask_tab.multicast(to=core.all)
+    def normalize(start, scale):
+      x = qkv[start:start + kd_blk].read()
+      i = g.range(kd_blk)
+      inv = ((x[i] * x[i]).sum(i).sum() + EPS).rsqrt() * scale
+      buf = g.l1((kd_blk, 4, 16, 16))
+      for j in g.loop(kd_blk): buf[j] = (x[j] * inv).bcast(row=0)
+      return buf.view(kd_t // 2, 2, 16, 16)
 
-    qb0 = kh_i * kd_blk
-    kb0 = k_off_blk + qb0
-    q_l1 = qkv[qb0 : qb0 + kd_blk].read()
-    k_l1 = qkv[kb0 : kb0 + kd_blk].read()
-    q_ss = zeros((1, 16))
-    for b in loop(kd_blk): q_ss += (q_l1[b].unpack_dst() * q_l1[b].unpack_dst()).sum()
-    k_ss = zeros((1, 16))
-    for b in loop(kd_blk): k_ss += (k_l1[b].unpack_dst() * k_l1[b].unpack_dst()).sum()
-    q_inv_l1 = (rsqrt(q_ss + EPS) * (kd ** -0.5)).pack()
-    k_inv_l1 = rsqrt(k_ss + EPS).pack()
-
-    lm = lm_l1[h_mod].unpack_dst()
-    b_v = (ba_l1[0, h_blk].unpack_dst() * lm).sum()
-    a_v = (ba_l1[1, h_blk].unpack_dst() * lm).sum()
-    aneg_v = (aneg_l1[h_blk].unpack_dst() * lm).sum()
-    dt_v = (dt_l1[h_blk].unpack_dst() * lm).sum()
-    decay_l1 = exp(aneg_v * softplus(a_v + dt_v)).bcast(row=0).pack()
-    beta_l1 = sigmoid(b_v).bcast(row=0).pack()
-
-    vb0 = v_off_blk + h * vd_blk
-    v_l1 = qkv[vb0 : vb0 + vd_blk].read()
-
-    for vi in loop(vd_t):
-      st_l1 = S[h, vi].read(depth=2)
-
-      vp = zeros((16, 16))
-      for ki in loop(kd_t):
-        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
-        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
-        vp += (st * kn).sum(over=cols)
-      v_bcast = v_l1[vi // 4, vi % 4].unpack_dst().bcast(row=0).pack()
-      delta_l1 = (beta_l1.unpack_dst() * (v_bcast.unpack_dst(T=True) - vp)).pack()
-
-      for ki in loop(kd_t):
-        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
-        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
-        S_out[h, vi, ki] = (st + delta_l1.unpack_dst() * kn).pack()
-
-      o = zeros((16, 16))
-      for ki in loop(kd_t):
-        st = st_l1[ki].unpack_dst() * decay_l1.unpack_dst()
-        kn = (k_l1[ki // 4, ki % 4].unpack_dst() * k_inv_l1.unpack_dst()).bcast(row=0)
-        qn = (q_l1[ki // 4, ki % 4].unpack_dst() * q_inv_l1.unpack_dst()).bcast(row=0)
-        o += ((st + delta_l1.unpack_dst() * kn) * qn).sum(over=cols)
-      o_out[h, vi] = (o.pack().unpack_dst(T=True).sum(over=rows) * (1.0 / 16.0)).pack()
-    return S_out, o_out
+    q = normalize(head * kd_blk, (kd_t * 16) ** -0.5)
+    k = normalize((kh + head) * kd_blk, 1.)
+    start = v0 + h * vd_blk
+    v = qkv[start:start + vd_blk].read().view(vd_t, 1, 16).bcast(row=0).pack()
+    fused = gdn_norm is not None
+    out = g.dram((vh * vd_blk, 4, 1, 16), dtypes.bf16) if fused else g.dram((vh, vd_t, 1, 16))
+    if fused: w = gdn_norm.mcast()
+    rows = g.l1((per, 1, 16)) if fused else out[h, part * per:part * per + per]
+    for i in g.loop(per):
+      r = part * per + i
+      old = state[h, r].read(depth=2).view(kd_t // 2, 2, 16, 16)
+      j = g.range(kd_t // 2)
+      pred = sum((old[j] * k[j]).sum(j)).sum(over=bh.cols)
+      delta = beta * (v[r].T - pred * decay)
+      for j, c in g.loop(kd_t // 2, carry=dict(o=bh.zeros((2, 16, 16)))):
+        new = old[j] * decay + delta * k[j]
+        state[h, r, j * 2:j * 2 + 2] = new.pack(depth=2)
+        c.next(o=c.o + new * q[j])
+      rows[i] = sum(c.o).sum(over=bh.cols).pack().T.sum(over=bh.rows) * (1. / 16.)
+    if fused:
+      root = h * parts
+      z0 = v0 + (vh + h) * vd_blk
+      if parts > 1:
+        rows = rows.gather(root=(root // g.core.grid.rows, root % g.core.grid.rows), at=part, count=parts).view(vd_t, 1, 16)
+      with g.when(part == 0): _gated_rms(g, out, h, rows, qkvz[z0:z0 + vd_blk].read(), w)
+    return state, out
 
   return gdn_state_decode
 
 
 @functools.cache
 def make_gdn_gated_rms(vh: int = VH, vd_t: int = VD_T, z_off_blk: int = CONV_BLK):
-  """GDN per-head RMSNorm * SiLU(z) -> BF16 `(vh * vd_blk, 4)`."""
+  """Standalone gated RMSNorm for an already computed GDN output."""
   assert vd_t % 4 == 0
-  vd = vd_t * 16
-  vd_blk = vd_t // 4
-  qkvz_blk = z_off_blk + vh * vd_blk
+  chunks = vd_t // 4
 
-  @kernel(cores=vh)
-  def gdn_gated_rms(o_raw: dram((vh, vd_t, 1, 16), dtypes.f32), qkvz: dram((qkvz_blk, 4, 1, 16), dtypes.f32), gdn_norm: dram((vd_t, 1, 16), dtypes.f32)):
-    out = dram.empty((vh * vd_blk, 4, 1, 16), dtypes.bf16)
-    h = core.id
-    nw_l1 = gdn_norm.multicast(to=core.all)
-    o_l1 = o_raw[h].read()
-    zb0 = z_off_blk + h * vd_blk
-    z_l1 = qkvz[zb0 : zb0 + vd_blk].read()
-    ss = zeros((1, 16))
-    for vi in loop(vd_t): ss += (o_l1[vi].unpack_dst() * o_l1[vi].unpack_dst()).sum()
-    inv_l1 = rsqrt(ss * (1.0 / vd) + EPS).pack()
-    for blk in loop(vd_blk):
-      v0 = blk * 4
-      ov = o_l1[v0 : v0 + 4].unpack_dst() * inv_l1.unpack_dst() * nw_l1[v0 : v0 + 4].unpack_dst()
-      out[h * vd_blk + blk] = (ov * silu(z_l1[blk].unpack_dst())).pack(dtypes.bf16)
+  @bh.kernel(cores=vh)
+  def gdn_gated_rms(g, o_raw, qkvz, gdn_norm):
+    out = g.dram((vh * chunks, 4, 1, 16), dtypes.bf16)
+    h = g.core.id
+    z0 = z_off_blk + h * chunks
+    _gated_rms(g, out, h, o_raw[h].read(), qkvz[z0:z0 + chunks].read(), gdn_norm.mcast())
     return out
 
   return gdn_gated_rms
@@ -573,7 +445,7 @@ __all__ = [
   "ROPE_DIM", "ROPE_HALF_T", "ROPE_THETA", "MAX_MODEL_CTX", "KH", "VH", "GDN_REP", "KD", "VD",
   "KD_T", "VD_T", "CONV_K", "CONV_DIM", "CONV_T", "CONV_BLK", "WEIGHTS_ROOT", "DEFAULT_WEIGHTS",
   "is_full_attn", "softplus", "dequant_n64_k16",
-  "rope_tables", "causal_mask_table", "row_select_table", "lane_select_table",
+  "rope_tables",
   "make_embed_token", "make_centered_rmsnorm", "make_gemv", "make_gemv_res", "make_ba_proj",
   "make_swiglu_gu", "make_qk_centered_partial_rope", "make_kv_cache_append", "make_gqa_gated_attend",
   "make_gdn_conv4_decode", "make_gdn_state_decode", "make_gdn_gated_rms", "zero_tiles",

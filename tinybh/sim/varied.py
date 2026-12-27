@@ -23,7 +23,7 @@ _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "f16": dtype
 
 @cache
 def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc, route, stages, slab):
-  dt_a, dt_b, dt_o = _DT[in_a], _DT[in_b], _DT[out_dt]
+  dt_o = _DT[out_dt]
   # P150 workers are column-major with 10 rows per column (col 13 has 8 rows for cores=138).
   if cores == 1:
     gc, gr = 1, 1
@@ -34,11 +34,11 @@ def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc,
     gc, gr = cores // 10, 10
 
   @b.kernel(cores=cores)
-  def gemm_bench(A, B):
+  def gemm_bench(graph, A, B):
     # A: (mb, kt, bm), B: (nb, kt, bn)
     mb, kt, _ = A.tiles
     nb = B.tiles[0]
-    out = b.dram.empty((mb, nb, bm, bn, 16, 16), dt_o)
+    out = graph.dram((mb, nb, bm, bn, 16, 16), dt_o)
     m_waves = (mb + gr - 1) // gr
     n_waves = (nb + gc - 1) // gc
     exact = (mb % gr == 0) and (nb % gc == 0)
@@ -46,57 +46,61 @@ def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc,
     if route == "direct" or cores == 1:
       row_g, col_g = None, None
     elif route == "mcast_01":
-      w_row = b.where(b.core.y < 8, 14, 13) if cores == 138 else gc
-      h_col = b.where(b.core.x < 13, 10, 8) if cores == 138 else gr
-      row_g = b.rect(0, b.core.y, w_row, 1, root=(b.core.y % w_row, b.core.y), noc=0)
-      col_g = b.rect(b.core.x, 0, 1, h_col, root=(b.core.x, (b.core.x + 1) % h_col), noc=1)
+      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
+      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
+      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(graph.core.y % w_row, graph.core.y), noc=0)
+      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, (graph.core.x + 1) % h_col), noc=1)
     elif route == "mcast_10":
-      w_row = b.where(b.core.y < 8, 14, 13) if cores == 138 else gc
-      h_col = b.where(b.core.x < 13, 10, 8) if cores == 138 else gr
-      row_g = b.rect(0, b.core.y, w_row, 1, root=(b.core.y % w_row, b.core.y), noc=1)
-      col_g = b.rect(b.core.x, 0, 1, h_col, root=(b.core.x, (b.core.x + 1) % h_col), noc=0)
+      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
+      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
+      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(graph.core.y % w_row, graph.core.y), noc=1)
+      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, (graph.core.x + 1) % h_col), noc=0)
     else:  # mcast_bad: all leaders concentrated on x=0 / y=0
-      w_row = b.where(b.core.y < 8, 14, 13) if cores == 138 else gc
-      h_col = b.where(b.core.x < 13, 10, 8) if cores == 138 else gr
-      row_g = b.rect(0, b.core.y, w_row, 1, root=(0, b.core.y), noc=0)
-      col_g = b.rect(b.core.x, 0, 1, h_col, root=(b.core.x, 0), noc=1)
+      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
+      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
+      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(0, graph.core.y), noc=0)
+      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, 0), noc=1)
 
-    for wi in b.loop(m_waves):
-      for wj in b.loop(n_waves):
-        m_raw = wi * gr + (0 if gr == 1 else b.core.y)
-        n_raw = wj * gc + (0 if gc == 1 else b.core.x)
-        m = m_raw if exact else b.where(m_raw < mb, m_raw, 0)
-        n = n_raw if exact else b.where(n_raw < nb, n_raw, 0)
+    for wi in graph.loop(m_waves):
+      for wj in graph.loop(n_waves):
+        m_raw = wi * gr + (0 if gr == 1 else graph.core.y)
+        n_raw = wj * gc + (0 if gc == 1 else graph.core.x)
+        m = m_raw if exact else (m_raw < mb).where(m_raw, 0)
+        n = n_raw if exact else (n_raw < nb).where(n_raw, 0)
         active = (m_raw < mb) & (n_raw < nb)
 
         if l1_acc and kt >= slab * 2 and kt % slab == 0:
-          res_l1 = b.l1.empty((bm, bn, 16, 16), dt_o)
-          for s in b.loop(kt // slab):
+          res_l1 = graph.l1((bm, bn, 16, 16), dt_o)
+          for s in graph.loop(kt // slab):
             s0 = s * slab
             a_s = (A[m, s0 : s0 + slab].multicast(depth=stages, to=row_g) if row_g else A[m, s0 : s0 + slab].read(depth=stages))
             b_s = (B[n, s0 : s0 + slab].multicast(depth=stages, to=col_g) if col_g else B[n, s0 : s0 + slab].read(depth=stages))
             acc = b.zeros((bm, bn, 16, 16))
-            for k in b.loop(slab): acc.mvmul(a_s[k].unpack_b(), b_s[k].unpack_a(T=t_b), fidelity=phases)
+            for k, state in graph.loop(slab, carry=dict(acc=acc)): state.next(acc=state.acc + a_s[k].matmul(b_s[k], T=t_b, fidelity=phases))
+            acc = state.acc
             acc.pack(to=res_l1, add=s > 0)
 
           if epilogue == "silu":
-            res_l1 = b.silu(res_l1.unpack_dst()).pack(dtype=dt_o)
+            res_l1 = res_l1.silu().pack(dtype=dt_o)
           elif epilogue == "relu":
-            res_l1 = res_l1.unpack_dst().pack(dtype=dt_o, relu=True)
+            res_l1 = res_l1.pack(dtype=dt_o, relu=True)
         else:
           acc = b.zeros((bm, bn, 16, 16))
-          for k in b.loop(kt):
+          for k, state in graph.loop(kt, carry=dict(acc=acc)):
+            acc = state.acc
             a_l1 = (A[m, k].multicast(depth=stages, to=row_g) if row_g else A[m, k].read(depth=stages))
             b_l1 = (B[n, k].multicast(depth=stages, to=col_g) if col_g else B[n, k].read(depth=stages))
-            acc.mvmul(a_l1.unpack_b(), b_l1.unpack_a(T=t_b), fidelity=phases)
+            acc = acc + a_l1.matmul(b_l1, T=t_b, fidelity=phases)
+            state.next(acc=acc)
+          acc = state.acc
           if epilogue == "silu":
-            acc = b.silu(acc)
+            acc = acc.silu()
           res_l1 = acc.pack(dtype=dt_o, relu=(epilogue == "relu"))
 
         if exact:
           out[m, n] = res_l1
         else:
-          with b.when(active):
+          with graph.when(active):
             out[m, n] = res_l1
     return out
 
@@ -179,14 +183,14 @@ def gemm_groups(seed=101, count=90):
 
 @cache
 def _make_gemm_slab(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_st, noc_swap):
-  dt_b, dt_o = _DT[in_b], _DT[out_dt]
+  dt_o = _DT[out_dt]
 
   @b.kernel(cores=cores)
-  def gemm_slab_bench(A, B):
+  def gemm_slab_bench(graph, A, B):
     # A: (mb, 4, kt), B: (nb, kt, 4)
     mb, _, kt = A.tiles
     nb = B.tiles[0]
-    out = b.dram.empty((mb, 4, nb, 4, 16, 16), dt_o)
+    out = graph.dram((mb, 4, nb, 4, 16, 16), dt_o)
     m_blks, n_blks = mb // rm, nb // rn
     noc_r, noc_c = (1, 0) if noc_swap else (0, 1)
 
@@ -194,91 +198,92 @@ def _make_gemm_slab(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_s
       gc, gr = (13, 10) if cores == 130 else (cores // 10, 10)
       m_waves = (m_blks + gr - 1) // gr
       n_waves = (n_blks + gc - 1) // gc
-      row = b.rect(0, b.core.y, gc, 1, root=(b.core.y % gc, b.core.y), noc=noc_r)
-      col = b.rect(b.core.x, 0, 1, gr, root=(b.core.x, (b.core.x + 1) % gr), noc=noc_c)
+      row = graph.rect(0, graph.core.y, gc, 1, root=(graph.core.y % gc, graph.core.y), noc=noc_r)
+      col = graph.rect(graph.core.x, 0, 1, gr, root=(graph.core.x, (graph.core.x + 1) % gr), noc=noc_c)
       exact = (m_blks % gr == 0) and (n_blks % gc == 0)
 
       def coords(wi, wj):
-        mr = (wi * gr + b.core.y) * rm
-        nr = (wj * gc + b.core.x) * rn
+        mr = (wi * gr + graph.core.y) * rm
+        nr = (wj * gc + graph.core.x) * rn
         if exact:
           return mr, nr, 1
-        return b.where(mr < mb, mr, 0), b.where(nr < nb, nr, 0), (mr < mb) & (nr < nb)
+        return (mr < mb).where(mr, 0), (nr < nb).where(nr, 0), (mr < mb) & (nr < nb)
     elif folded == 1:
       # 16x8 folded grid on 138 workers
       m_waves, n_waves = (m_blks + 15) // 16, (n_blks + 7) // 8
-      in_l = b.core.x < 8
-      in_r = (b.core.x >= 8) & (b.core.y < 8)
+      in_l = graph.core.x < 8
+      in_r = (graph.core.x >= 8) & (graph.core.y < 8)
       in_g = in_l | in_r
-      row = b.rect(
-        b.where(in_l, 0, b.core.x), b.where(in_l, b.core.y, b.where(in_r, 0, b.core.y)),
-        b.where(in_l, 8, 1), b.where(in_l, 1, b.where(in_r, 8, 1)),
-        root=(b.where(in_l, b.core.y % 8, b.core.x), b.where(in_l, b.core.y, b.where(in_r, b.core.x - 8, b.core.y))),
+      row = graph.rect(
+        in_l.where(0, graph.core.x), in_l.where(graph.core.y, in_r.where(0, graph.core.y)),
+        in_l.where(8, 1), in_l.where(1, in_r.where(8, 1)),
+        root=(in_l.where(graph.core.y % 8, graph.core.x), in_l.where(graph.core.y, in_r.where(graph.core.x - 8, graph.core.y))),
         noc=noc_r,
       )
-      col = b.rect(
-        b.where(in_l, b.core.x, b.where(in_r, 8, b.core.x)), b.where(in_l, 0, b.core.y),
-        b.where(in_l, 1, b.where(in_r, 6, 1)), b.where(in_l, 10, 1),
-        root=(b.where(in_l, b.core.x, b.where(in_r, 8 + (b.core.y + 1) % 6, b.core.x)),
-                     b.where(in_l, (b.core.x + 1) % 10, b.core.y)),
+      col = graph.rect(
+        in_l.where(graph.core.x, in_r.where(8, graph.core.x)), in_l.where(0, graph.core.y),
+        in_l.where(1, in_r.where(6, 1)), in_l.where(10, 1),
+        root=(in_l.where(graph.core.x, in_r.where(8 + (graph.core.y + 1) % 6, graph.core.x)),
+                     in_l.where((graph.core.x + 1) % 10, graph.core.y)),
         noc=noc_c,
       )
       exact = False
 
       def coords(wi, wj):
-        mr = (16 * wi + b.where(in_l, b.core.y, 10 + b.core.x - 8)) * rm
-        nr = (8 * wj + b.where(in_l, b.core.x, b.core.y)) * rn
-        return b.where(in_g & (mr < mb), mr, 0), b.where(in_g & (nr < nb), nr, 0), in_g & (mr < mb) & (nr < nb)
+        mr = (16 * wi + in_l.where(graph.core.y, 10 + graph.core.x - 8)) * rm
+        nr = (8 * wj + in_l.where(graph.core.x, graph.core.y)) * rn
+        return (in_g & (mr < mb)).where(mr, 0), (in_g & (nr < nb)).where(nr, 0), in_g & (mr < mb) & (nr < nb)
     else:
       # 8x16 folded grid on 138 workers
       m_waves, n_waves = (m_blks + 7) // 8, (n_blks + 15) // 16
-      in_l = b.core.x < 8
-      in_r = (b.core.x >= 8) & (b.core.y < 8)
+      in_l = graph.core.x < 8
+      in_r = (graph.core.x >= 8) & (graph.core.y < 8)
       in_g = in_l | in_r
-      row = b.rect(
-        b.where(in_l, b.core.x, b.where(in_r, 8, b.core.x)), b.where(in_l, 0, b.core.y),
-        b.where(in_l, 1, b.where(in_r, 6, 1)), b.where(in_l, 10, 1),
-        root=(b.where(in_l, b.core.x, b.where(in_r, 8 + (b.core.y + 1) % 6, b.core.x)),
-                     b.where(in_l, (b.core.x + 1) % 10, b.core.y)),
+      row = graph.rect(
+        in_l.where(graph.core.x, in_r.where(8, graph.core.x)), in_l.where(0, graph.core.y),
+        in_l.where(1, in_r.where(6, 1)), in_l.where(10, 1),
+        root=(in_l.where(graph.core.x, in_r.where(8 + (graph.core.y + 1) % 6, graph.core.x)),
+                     in_l.where((graph.core.x + 1) % 10, graph.core.y)),
         noc=noc_r,
       )
-      col = b.rect(
-        b.where(in_l, 0, b.core.x), b.where(in_l, b.core.y, b.where(in_r, 0, b.core.y)),
-        b.where(in_l, 8, 1), b.where(in_l, 1, b.where(in_r, 8, 1)),
-        root=(b.where(in_l, b.core.y % 8, b.core.x), b.where(in_l, b.core.y, b.where(in_r, b.core.x - 8, b.core.y))),
+      col = graph.rect(
+        in_l.where(0, graph.core.x), in_l.where(graph.core.y, in_r.where(0, graph.core.y)),
+        in_l.where(8, 1), in_l.where(1, in_r.where(8, 1)),
+        root=(in_l.where(graph.core.y % 8, graph.core.x), in_l.where(graph.core.y, in_r.where(graph.core.x - 8, graph.core.y))),
         noc=noc_c,
       )
       exact = False
 
       def coords(wi, wj):
-        mr = (8 * wi + b.where(in_l, b.core.x, b.core.y)) * rm
-        nr = (16 * wj + b.where(in_l, b.core.y, 10 + b.core.x - 8)) * rn
-        return b.where(in_g & (mr < mb), mr, 0), b.where(in_g & (nr < nb), nr, 0), in_g & (mr < mb) & (nr < nb)
+        mr = (8 * wi + in_l.where(graph.core.x, graph.core.y)) * rm
+        nr = (16 * wj + in_l.where(graph.core.y, 10 + graph.core.x - 8)) * rn
+        return (in_g & (mr < mb)).where(mr, 0), (in_g & (nr < nb)).where(nr, 0), in_g & (mr < mb) & (nr < nb)
 
-    for wi in b.loop(m_waves):
-      for wj in b.loop(n_waves):
+    for wi in graph.loop(m_waves):
+      for wj in graph.loop(n_waves):
         m, n, active = coords(wi, wj)
 
-        acc_buf = b.l1.empty((rm, rn, 4, 4, 16, 16), dt_o)
-        for s in b.loop(kt // slab):
+        acc_buf = graph.l1((rm, rn, 4, 4, 16, 16), dt_o)
+        for s in graph.loop(kt // slab):
           s0 = s * slab
           right = B[n : n + rn, s0 : s0 + slab].multicast(depth=b_st, to=col)
-          for r in b.loop(rm):
+          for r in graph.loop(rm):
             left = A[m + r, :, s0 : s0 + slab].multicast(depth=a_st, to=row)
-            for j in b.loop(rn):
+            for j in graph.loop(rn):
               acc = b.zeros((4, 4, 16, 16))
-              for k in b.loop(slab): acc.mvmul(left[:, k].unpack_b(), right[j, k].unpack_a(), fidelity=phases)
+              for k, state in graph.loop(slab, carry=dict(acc=acc)): state.next(acc=state.acc + left[:, k].matmul(right[j, k], fidelity=phases))
+              acc = state.acc
               acc.pack(to=acc_buf[r, j], add=s > 0)
 
         def write_out():
-          for r in b.loop(rm):
-            for j in b.loop(rn):
-              for ri in b.loop(4):
+          for r in graph.loop(rm):
+            for j in graph.loop(rn):
+              for ri in graph.loop(4):
                 out[m + r, ri, n + j] = acc_buf[r, j, ri]
         if exact:
           write_out()
         else:
-          with b.when(active):
+          with graph.when(active):
             write_out()
     return out
 
@@ -348,73 +353,81 @@ def gemm_slab_groups(seed=151, count=90):
 
 @cache
 def _make_multipass(cores, kind, in_dt, out_dt, w_face, w_route, stages, cache_x, do_t):
-  dt_i, dt_o = _DT[in_dt], _DT[out_dt]
+  dt_o = _DT[out_dt]
 
   @b.kernel(cores=cores)
-  def mp_bench(X, W):
+  def mp_bench(graph, X, W):
     mt, groups, faces = X.tiles
-    Y = b.dram.empty((mt, groups, faces, 16, 16), dt_o)
+    Y = graph.dram((mt, groups, faces, 16, 16), dt_o)
     wg = None
     if cores == 138 and w_route not in ("direct", "none"):
-      wg = b.core.all.with_root((0, 0), noc=int(w_route[-1]))
+      wg = graph.core.all.with_root((0, 0), noc=int(w_route[-1]))
     w_l1 = W.multicast(to=wg) if wg else W.read() if w_route == "direct" else None
 
-    for m in b.shard(mt):
+    for m in graph.shard(mt):
       m = m.clamp(0, mt - 1)
       if cache_x:
         x_buf = X[m].read(depth=stages)
 
       def read_j(j):
-        return x_buf[j].unpack_dst() if cache_x else X[m, j].read(depth=stages).unpack_dst()
+        return x_buf[j] if cache_x else X[m, j].read(depth=stages)
 
       if kind == "rmsnorm":
         acc = b.zeros((faces, 16, 16))
-        for j in b.loop(groups): acc += read_j(j) * read_j(j)
+        for j, state in graph.loop(groups, carry=dict(acc=acc)): state.next(acc=state.acc + read_j(j) * read_j(j))
+        acc = state.acc
         red = acc[0].sum(over=b.cols) if faces > 1 else acc.sum(over=b.cols)
-        stat_l1 = b.rsqrt(red * (1.0 / (groups * 16)) + 1e-5).pack()
-        for j in b.loop(groups):
-          v = read_j(j) * stat_l1.unpack_dst()
+        stat_l1 = (red * (1.0 / (groups * 16)) + 1e-5).rsqrt().pack()
+        for j in graph.loop(groups):
+          v = read_j(j) * stat_l1
           if w_l1 is not None:
-            wv = w_l1[j].unpack_dst().bcast(row=0) if w_face == 1 else w_l1[j].unpack_dst()
+            wv = w_l1[j].bcast(row=0) if w_face == 1 else w_l1[j]
             v = v * wv
           y_l1 = v.pack(dtype=dt_o)
           if do_t:
-            y_l1 = y_l1.unpack_dst(T=True).pack(dtype=dt_o)
+            y_l1 = y_l1.T.pack(dtype=dt_o)
           Y[m, j] = y_l1
       elif kind == "softmax":
         mx = b.full((faces, 16, 16), -1e10)
-        for j in b.loop(groups): mx.set(b.maximum(mx, read_j(j)))
+        for j, state in graph.loop(groups, carry=dict(mx=mx)): state.next(mx=state.mx.maximum(read_j(j)))
+        mx = state.mx
         mx_l1 = (mx[0].max(over=b.cols) if faces > 1 else mx.max(over=b.cols)).pack()
         sm = b.zeros((faces, 16, 16))
-        for j in b.loop(groups): sm += b.exp(read_j(j) - mx_l1.unpack_dst())
-        inv_l1 = b.recip(sm[0].sum(over=b.cols) if faces > 1 else sm.sum(over=b.cols)).pack()
-        for j in b.loop(groups):
-          v = b.exp(read_j(j) - mx_l1.unpack_dst()) * inv_l1.unpack_dst()
+        for j, state in graph.loop(groups, carry=dict(sm=sm)): state.next(sm=state.sm + (read_j(j) - mx_l1).exp())
+        sm = state.sm
+        inv_l1 = (sm[0].sum(over=b.cols) if faces > 1 else sm.sum(over=b.cols)).recip().pack()
+        for j in graph.loop(groups):
+          v = (read_j(j) - mx_l1).exp() * inv_l1
           Y[m, j] = v.pack(dtype=dt_o)
       elif kind == "multi_fold":
         # Multi-accumulator fold + predicate where + log/exp (covers CE / online-softmax patterns!)
         mx, tot = b.full((faces, 16, 16), -1e10), b.zeros((faces, 16, 16))
-        for j in b.loop(groups):
+        for j, state in graph.loop(groups, carry=dict(mx=mx, tot=tot)):
+          mx, tot = state.mx, state.tot
           vj = read_j(j)
-          hit = b.where(vj > 0.0, vj, 0.0)
-          mx.set(b.maximum(mx, vj))
-          tot += hit
+          hit = (vj > 0.0).where(vj, 0.0)
+          mx = mx.maximum(vj)
+          tot = tot + hit
+          state.next(mx=mx, tot=tot)
+        mx, tot = state.mx, state.tot
         m_l1 = (mx[0].max(over=b.cols) if faces > 1 else mx.max(over=b.cols)).pack()
         t_l1 = (tot[0].sum(over=b.cols) if faces > 1 else tot.sum(over=b.cols)).pack()
         s2 = b.zeros((faces, 16, 16))
-        for j in b.loop(groups): s2 += b.exp(read_j(j) - m_l1.unpack_dst())
-        lse_l1 = (m_l1.unpack_dst() + b.log(s2[0].sum(over=b.cols) if faces > 1 else s2.sum(over=b.cols))).pack()
-        for j in b.loop(groups):
-          Y[m, j] = (read_j(j) - lse_l1.unpack_dst() + t_l1.unpack_dst() * 0.01).pack(dtype=dt_o)
+        for j, state in graph.loop(groups, carry=dict(s2=s2)): state.next(s2=state.s2 + (read_j(j) - m_l1).exp())
+        s2 = state.s2
+        lse_l1 = (m_l1 + (s2[0].sum(over=b.cols) if faces > 1 else s2.sum(over=b.cols)).log()).pack()
+        for j in graph.loop(groups):
+          Y[m, j] = (read_j(j) - lse_l1 + t_l1 * 0.01).pack(dtype=dt_o)
       else:  # col_reduce + residual
         acc = b.zeros((faces, 16, 16))
-        for j in b.loop(groups): acc += read_j(j)
+        for j, state in graph.loop(groups, carry=dict(acc=acc)): state.next(acc=state.acc + read_j(j))
+        acc = state.acc
         col_l1 = acc.sum(over=b.rows).pack()
-        for j in b.loop(groups):
-          v = read_j(j) + col_l1.unpack_dst() * 0.0625
+        for j in graph.loop(groups):
+          v = read_j(j) + col_l1 * 0.0625
           y_l1 = v.pack(dtype=dt_o)
           if do_t:
-            y_l1 = y_l1.unpack_dst(T=True).pack(dtype=dt_o)
+            y_l1 = y_l1.T.pack(dtype=dt_o)
           Y[m, j] = y_l1
     return Y
 
@@ -484,49 +497,53 @@ def _make_collective(cores, kind, dt, noc_id, stages, active_pct):
   d = _DT[dt]
 
   @b.kernel(cores=cores)
-  def coll_bench(X):
+  def coll_bench(graph, X):
     _, trips, faces = X.tiles
-    Y = b.dram.empty(X)
+    Y = graph.dram(X)
     if kind == "bcast_l1":
-      w_row = b.where(b.core.y < 8, 14, 13) if cores == 138 else (cores // 10)
-      grp = b.rect(0, b.core.y, w_row, 1, root=(0, b.core.y), noc=noc_id)
-      for i in b.loop(trips):
-        v = b.silu(X[b.core.id, i].read(depth=stages).unpack_dst()).pack(dtype=d)
+      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else (cores // 10)
+      grp = graph.rect(0, graph.core.y, w_row, 1, root=(0, graph.core.y), noc=noc_id)
+      for i in graph.loop(trips):
+        v = X[graph.core.id, i].read(depth=stages).silu().pack(dtype=d)
         bc = (v.multicast(to=grp) if grp else v.read())
-        Y[b.core.id, i] = (bc.unpack_dst() + 0.25).pack(dtype=d)
+        Y[graph.core.id, i] = (bc + 0.25).pack(dtype=d)
     elif kind == "send":
       # Ring along Y within each column (all cores in column-major grid have valid Y neighbors!)
-      h_col = b.where(b.core.x < 13, 10, 8) if cores == 138 else 10
-      ny = (b.core.y + 1) % h_col
-      py = (b.core.y + h_col - 1) % h_col
-      for i in b.loop(trips):
-        loc = X[b.core.id, i].read(depth=stages)
-        peer = loc.send(to=(b.core.x, ny), source=(b.core.x, py))
-        Y[b.core.id, i] = (loc.unpack_dst() + peer.unpack_dst()).pack(dtype=d)
+      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else 10
+      ny = (graph.core.y + 1) % h_col
+      py = (graph.core.y + h_col - 1) % h_col
+      for i in graph.loop(trips):
+        loc = X[graph.core.id, i].read(depth=stages)
+        peer = loc.send(to=(graph.core.x, ny), source=(graph.core.x, py))
+        Y[graph.core.id, i] = (loc + peer).pack(dtype=d)
     elif kind == "gather":
       # Single-root gather into (0, 0) from row 0 (works inside loops!).
       cnt = 13 if cores == 138 else (cores // 10)
-      pred = (b.core.y == 0) & (b.core.x < cnt)
-      for i in b.loop(trips):
-        loc = X[b.core.id, i].read(depth=stages)
-        g = loc.gather(root=(0, 0), at=b.core.x.clamp(0, cnt - 1), count=cnt, when=pred, root_when=(b.core.id == 0))
-        with b.when(b.core.id == 0):
+      pred = (graph.core.y == 0) & (graph.core.x < cnt)
+      for i in graph.loop(trips):
+        loc = X[graph.core.id, i].read(depth=stages)
+        g = loc.gather(root=(0, 0), at=graph.core.x.clamp(0, cnt - 1), count=cnt, when=pred, root_when=(graph.core.id == 0))
+        with graph.when(graph.core.id == 0):
           acc = b.zeros((faces, 16, 16))
-          for k in b.loop(cnt): acc += g[k].unpack_dst()
-          Y[b.core.id, i] = acc.pack(dtype=d)
+          for k, state in graph.loop(cnt, carry=dict(acc=acc)): state.next(acc=state.acc + g[k])
+          acc = state.acc
+          Y[graph.core.id, i] = acc.pack(dtype=d)
     elif kind == "cond_causal":
       # Triangular causal when(j <= i) inside nested loop
-      for i in b.loop(trips):
+      for i in graph.loop(trips):
         acc = b.zeros((faces, 16, 16))
-        for j in b.loop(trips):
-          with b.when(j <= i): acc += b.silu(X[b.core.id, j].read(depth=stages).unpack_dst())
-        Y[b.core.id, i] = acc.pack(dtype=d)
+        for j, state in graph.loop(i + 1, carry=dict(acc=acc)):
+          acc = state.acc
+          acc = acc + X[graph.core.id, j].read(depth=stages).silu()
+          state.next(acc=acc)
+        acc = state.acc
+        Y[graph.core.id, i] = acc.pack(dtype=d)
     else:  # partial_on: only active_pct% of cores run heavy body
       thresh = max(1, (cores * active_pct) // 100)
-      with b.when(b.core.id < thresh):
-        for i in b.loop(trips):
-          v = X[b.core.id, i].read(depth=stages).unpack_dst()
-          Y[b.core.id, i] = (b.silu(v) * v + 0.125).pack(dtype=d)
+      with graph.when(graph.core.id < thresh):
+        for i in graph.loop(trips):
+          v = X[graph.core.id, i].read(depth=stages)
+          Y[graph.core.id, i] = (v.silu() * v + 0.125).pack(dtype=d)
     return Y
 
   return coll_bench
@@ -579,53 +596,53 @@ def collective_groups(seed=303, count=70):
 
 @cache
 def _make_stream_dtype(cores, in_dt, out_dt, n_in, n_out, chain, spill, stages, do_t):
-  dt_i, dt_o = _DT[in_dt], _DT[out_dt]
+  dt_o = _DT[out_dt]
 
-  def _body(xs):
+  def _body(graph, xs):
     mt, faces = xs[0].tiles
-    ys = tuple(b.dram.empty((mt, faces, 16, 16), dt_o) for _ in range(n_out))
-    for idx in b.shard(mt):
+    ys = tuple(graph.dram((mt, faces, 16, 16), dt_o) for _ in range(n_out))
+    for idx in graph.shard(mt):
       idx = idx.clamp(0, mt - 1)
       l1s = [x[idx].read(depth=stages) for x in xs]
-      v = l1s[0].unpack_dst()
+      v = l1s[0]
       if n_in >= 2:
-        v = v + l1s[1].unpack_dst()
+        v = v + l1s[1]
       for fn in chain:
         if fn == "silu":
-          v = b.silu(v)
+          v = v.silu()
         elif fn == "sigmoid":
-          v = b.sigmoid(v)
+          v = v.sigmoid()
         elif fn == "exp":
-          v = b.exp(v * 0.25)
+          v = (v * 0.25).exp()
         elif fn == "sq":
           v = v * v
         elif fn == "neg":
           v = -v
       if spill:
         mid = v.pack(dtype=dt_o)
-        v = mid.unpack_dst(T=do_t)
+        v = mid.T if do_t else mid
       if n_in >= 3:
-        v = v * l1s[2].unpack_dst()
+        v = v * l1s[2]
       ys[0][idx] = v.pack(dtype=dt_o)
       if n_out >= 2:
-        v2 = l1s[-1].unpack_dst() * 0.5 + 0.125
+        v2 = l1s[-1] * 0.5 + 0.125
         ys[1][idx] = v2.pack(dtype=dt_o)
-    return ys[0] if n_out == 1 else ys
+    return ys[0] if n_out == 1 else tuple(ys)
 
   if n_in == 1:
     @b.kernel(cores=cores)
-    def sd1(x0):
-      return _body((x0,))
+    def sd1(graph, x0):
+      return _body(graph, (x0,))
     return sd1
   if n_in == 2:
     @b.kernel(cores=cores)
-    def sd2(x0, x1):
-      return _body((x0, x1))
+    def sd2(graph, x0, x1):
+      return _body(graph, (x0, x1))
     return sd2
 
   @b.kernel(cores=cores)
-  def sd3(x0, x1, x2):
-    return _body((x0, x1, x2))
+  def sd3(graph, x0, x1, x2):
+    return _body(graph, (x0, x1, x2))
   return sd3
 
 
@@ -686,16 +703,16 @@ def stream_dtype_groups(seed=353, count=70):
 @cache
 def _make_swiglu_fwd_sched(nc, stages):
   @b.kernel(cores=nc)
-  def swiglu_fwd_s(gate: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
+  def swiglu_fwd_s(graph, gate, up):
     mt, grps, _ = gate.tiles
-    out = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
-    for idx in b.shard(mt * grps):
+    out = graph.dram((mt * grps, 4, 16, 16), dtypes.bf16)
+    for idx in graph.shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
-      gv = gate[m, j].read(depth=stages).unpack_dst()
-      uv = up[m, j].read(depth=stages).unpack_dst()
-      out[idx] = (b.silu(gv) * uv).pack(dtype=dtypes.bf16)
+      gv = gate[m, j].read(depth=stages)
+      uv = up[m, j].read(depth=stages)
+      out[idx] = (gv.silu() * uv).pack(dtype=dtypes.bf16)
     return out
   return swiglu_fwd_s
 
@@ -703,12 +720,12 @@ def _make_swiglu_fwd_sched(nc, stages):
 @cache
 def _make_swiglu_bwd_sched(nc, stages, fused):
   @b.kernel(cores=nc)
-  def swiglu_bwd_s(grad: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), gate: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16), up: b.dram(("mt", "g", 4, 16, 16), dtypes.bf16)):
+  def swiglu_bwd_s(graph, grad, gate, up):
     mt, grps, _ = gate.tiles
-    dg = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
-    du = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
-    act_t = b.dram.empty((mt * grps, 4, 16, 16), dtypes.bf16)
-    for idx in b.shard(mt * grps):
+    dg = graph.dram((mt * grps, 4, 16, 16), dtypes.bf16)
+    du = graph.dram((mt * grps, 4, 16, 16), dtypes.bf16)
+    act_t = graph.dram((mt * grps, 4, 16, 16), dtypes.bf16)
+    for idx in graph.shard(mt * grps):
       idx = idx.clamp(0, mt * grps - 1)
       m = 0 if mt == 1 else idx // grps
       j = idx if mt == 1 else idx % grps
@@ -716,23 +733,23 @@ def _make_swiglu_bwd_sched(nc, stages, fused):
       gl = gate[m, j].read(depth=stages)
       ul = up[m, j].read(depth=stages)
       if fused:
-        g_d = gl.unpack_dst()
-        s_d = b.sigmoid(g_d)
+        g_d = gl
+        s_d = g_d.sigmoid()
         gs_d = g_d * s_d
-        u_d = ul.unpack_dst()
-        da_d = dal.unpack_dst()
+        u_d = ul
+        da_d = dal
         du[idx] = (da_d * gs_d).pack(dtype=dtypes.bf16)
         dg[idx] = (da_d * u_d * (s_d * (1.0 + g_d * (1.0 - s_d)))).pack(dtype=dtypes.bf16)
         act_l1 = (gs_d * u_d).pack(dtype=dtypes.bf16)
-        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
+        act_t[idx] = act_l1.T.pack(dtype=dtypes.bf16)
       else:
-        s_l1 = b.sigmoid(gl.unpack_dst()).pack()
-        gs_l1 = (gl.unpack_dst() * s_l1.unpack_dst()).pack()
-        du[idx] = (dal.unpack_dst() * gs_l1.unpack_dst()).pack(dtype=dtypes.bf16)
-        sp_l1 = (s_l1.unpack_dst() * (1.0 + gl.unpack_dst() * (1.0 - s_l1.unpack_dst()))).pack()
-        dg[idx] = (dal.unpack_dst() * ul.unpack_dst() * sp_l1.unpack_dst()).pack(dtype=dtypes.bf16)
-        act_l1 = (gs_l1.unpack_dst() * ul.unpack_dst()).pack(dtype=dtypes.bf16)
-        act_t[idx] = act_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
+        s_l1 = gl.sigmoid().pack()
+        gs_l1 = (gl * s_l1).pack()
+        du[idx] = (dal * gs_l1).pack(dtype=dtypes.bf16)
+        sp_l1 = (s_l1 * (1.0 + gl * (1.0 - s_l1))).pack()
+        dg[idx] = (dal * ul * sp_l1).pack(dtype=dtypes.bf16)
+        act_l1 = (gs_l1 * ul).pack(dtype=dtypes.bf16)
+        act_t[idx] = act_l1.T.pack(dtype=dtypes.bf16)
     return dg, du, act_t
   return swiglu_bwd_s
 
@@ -740,29 +757,30 @@ def _make_swiglu_bwd_sched(nc, stages, fused):
 @cache
 def _make_rms_sched(nc, stages, g_route, save_t):
   @b.kernel(cores=nc)
-  def rms_s(x: b.dram(("mt", "groups", 4, 16, 16), dtypes.f32), gamma: b.dram(("groups", 4, 1, 16), dtypes.f32), *, eps: float):
+  def rms_s(graph, x, gamma, *, eps):
     mt, groups, _ = x.tiles
-    y = b.dram.empty((mt, groups, 4, 16, 16), dtypes.bf16)
-    scales = b.dram.empty((mt, 16, 16), dtypes.f32)
-    saved = b.dram.empty((mt, groups, 4, 16, 16), dtypes.bf16) if save_t else None
-    grp = None if g_route == "direct" else b.core.all.with_root((0, 0), noc=int(g_route[-1]))
+    y = graph.dram((mt, groups, 4, 16, 16), dtypes.bf16)
+    scales = graph.dram((mt, 16, 16), dtypes.f32)
+    saved = graph.dram((mt, groups, 4, 16, 16), dtypes.bf16) if save_t else None
+    grp = None if g_route == "direct" else graph.core.all.with_root((0, 0), noc=int(g_route[-1]))
     g = (gamma.multicast(to=grp) if grp else gamma.read())
     inv_d = 1.0 / (groups * 64)
-    for m in b.shard(mt):
+    for m in graph.shard(mt):
       m = m.clamp(0, mt - 1)
       act = x[m].read(depth=stages)
       ss4 = b.zeros((4, 16, 16))
-      for j in b.loop(groups): ss4 += act[j].unpack_dst() * act[j].unpack_dst()
+      for j, state in graph.loop(groups, carry=dict(ss4=ss4)): state.next(ss4=state.ss4 + act[j] * act[j])
+      ss4 = state.ss4
       ss = (ss4[0] + ss4[1] + ss4[2] + ss4[3]).sum(over=b.cols)
-      rstd = b.rsqrt(ss * inv_d + eps)
+      rstd = (ss * inv_d + eps).rsqrt()
       rs_l1 = rstd.pack()
       scales[m] = rs_l1
-      for j in b.loop(groups):
-        yv = act[j].unpack_dst() * rs_l1.unpack_dst() * g[j].unpack_dst().bcast(row=0)
+      for j in graph.loop(groups):
+        yv = act[j] * rs_l1 * g[j].bcast(row=0)
         y_l1 = yv.pack(dtype=dtypes.bf16)
         y[m, j] = y_l1
         if save_t:
-          saved[m, j] = y_l1.unpack_dst(T=True).pack(dtype=dtypes.bf16)
+          saved[m, j] = y_l1.T.pack(dtype=dtypes.bf16)
     return (y, scales, saved) if save_t else (y, scales)
   return rms_s
 
@@ -774,9 +792,9 @@ def _llama_sched_params(r):
   if op == "swiglu_bwd":
     return _make_swiglu_bwd_sched(min(138, n * g), r["stages"], r["fused"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 3, {}
   return (
-    _make_rms_sched(min(138, n), r["stages"], r["g_route"], op == "rms_saved"),
+    _make_rms_sched(min(138, n), r["stages"], r["g_route"], op == "rms_saved").specialize(eps=1e-5),
     [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)],
-    dict(eps=1e-5),
+    {},
   )
 
 
@@ -826,7 +844,7 @@ def _llama_unseen_params(r):
   op = r["op"]
   if op == "rmsnorm_bwd_dx":
     n, g = r["n"], r["g"]
-    k = t.make_rmsnorm_bwd_dx(min(138, n), add_out=False, for_gemm=r["for_gemm"])
+    k = b.kernel(t.rmsnorm_bwd_dx, cores=min(138, n), for_gemm=r["for_gemm"])
     args = [
       b.Buffer((n, g, 4, 16, 16), dtypes.f32),
       b.Buffer((n, g, 4, 16, 16), dtypes.f32),
@@ -836,7 +854,7 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "attn_fwd":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
-    k = t.make_attn_fwd(min(138, bs * hq), phases=r["phases"])
+    k = b.kernel(t.attn_fwd, cores=min(138, bs * hq), phases=r["phases"])
     args = [
       b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
@@ -845,43 +863,36 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "attn_bwd_dq":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
-    k = t.make_attn_bwd_dq(min(138, bs * hq), phases=r["phases"])
+    k = b.kernel(t.attn_bwd_dq, cores=min(138, bs * hq), phases=r["phases"])
     args = [
       b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
+      b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hq, 16, 16), dtypes.f32),
     ]
     return k, args, {}
   if op == "ce_stats_part":
     ct, vs, cnt = r["ct"], r["vs"], r["cnt"]
-    k = t.make_ce_stats_part(min(138, ct * vs))
+    k = b.kernel(t.ce_stats_part, cores=min(138, ct * vs), v_splits=vs)
     args = [
       b.Buffer((ct, vs * cnt, 16, 16), dtypes.bf16),
       b.Buffer((ct, 16, 16), dtypes.i32),
-      b.Buffer((vs, 1, 16), dtypes.f32),
-      b.Buffer((cnt, 1, 16), dtypes.f32),
     ]
     return k, args, {}
   if op == "ce_stats_merge":
     ct, vs = r["ct"], r["vs"]
-    k = t.make_ce_stats_merge(min(138, ct))
-    args = [b.Buffer((ct * vs, 16, 16), dtypes.f32)] * 3
-    return k, args, dict(ct=ct, v_splits=vs)
+    k = b.kernel(t.ce_stats_merge, cores=min(138, ct))
+    args = [b.Buffer((ct, vs, 16, 16), dtypes.f32)] * 3
+    return k, args, {}
   if op == "llama_gemm_4x4":
     mb, nb, kt = r["mb"], r["nb"], r["kt"]
     folded = r["folded"]
     nc, gc, gr = (130, 13, 10) if folded == 0 else (138, 8, 16) if folded == 1 else (138, 16, 8)
-    k = t.make_gemm_4x4(
-      nc, out_dtype=dtypes.bf16, has_residual=False, add_out=False,
-      T_b=False, tilized_out=False, transposed_faces=False,
-    )
-    args = [b.Buffer((mb, 4, kt, 16, 16), dtypes.bf16), b.Buffer((nb, kt, 4, 16, 16), dtypes.bf16)]
-    return k, args, dict(
-      mb=mb, nb=nb, kt=kt, rm=r["rm"], rn=r["rn"], slab=r["slab"],
-      folded=folded, gc=gc, gr=gr, phases=r["phases"],
-    )
+    k = b.kernel(t.gemm_4x4, cores=nc, mb=mb, nb=nb, kt=kt, rm=r["rm"], rn=r["rn"], slab=r["slab"],
+                 folded=folded, gc=gc, gr=gr, phases=r["phases"])
+    return k, [b.Buffer((mb, 4, kt, 16, 16), dtypes.bf16), b.Buffer((nb, kt, 4, 16, 16), dtypes.bf16)], {}
   raise ValueError(f"unknown unseen op {op}")
 
 

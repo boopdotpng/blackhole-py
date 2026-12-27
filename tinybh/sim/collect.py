@@ -14,54 +14,55 @@ from tinybh.runtime.sys import visible_cards
 @cache
 def pipeline(cores):
   @b.kernel(cores=cores)
-  def stream(x, *, depth, op):
+  def stream(graph, x, *, depth, op):
     _, trips, faces = x.tiles
 
     def read(i):
-      return x[b.core.id, i].read(depth=depth).unpack_dst()
+      return x[graph.core.id, i].read(depth=depth)
 
     if op == "sum":
       acc = b.zeros((faces, 16, 16))
-      for i in b.loop(trips): acc += read(i)
-      if cores != 1: return store(acc, cores, faces)
+      for i, state in graph.loop(trips, carry=dict(acc=acc)): state.next(acc=state.acc + read(i))
+      acc = state.acc
+      if cores != 1: return store(graph, acc, cores, faces)
       value = acc.pack()
-      result = b.dram.empty(value)
+      result = graph.dram(value)
       result[...] = value
       return result
     if op in ("serial", "prefetch", "live"):
-      y, z = b.dram.empty(x), b.dram.empty(x)
-      for i in b.loop(trips):
-        a = x[b.core.id, i].read(depth=depth)
+      y, z = graph.dram(x), graph.dram(x)
+      for i in graph.loop(trips):
+        a = x[graph.core.id, i].read(depth=depth)
         if op != "serial":
-          w = x[b.core.id, trips - 1 - i].read(depth=depth)
-        first = -a.unpack_dst()
+          w = x[graph.core.id, trips - 1 - i].read(depth=depth)
+        first = -a
         if op == "live":
-          second = -w.unpack_dst()
-        y[b.core.id, i] = first.pack()
+          second = -w
+        y[graph.core.id, i] = first.pack()
         if op == "serial":
-          w = x[b.core.id, trips - 1 - i].read(depth=depth)
+          w = x[graph.core.id, trips - 1 - i].read(depth=depth)
         if op != "live":
-          second = -w.unpack_dst()
-        z[b.core.id, i] = second.pack()
+          second = -w
+        z[graph.core.id, i] = second.pack()
       return y, z
-    y = b.dram.empty(x)
-    for i in b.loop(trips):
+    y = graph.dram(x)
+    for i in graph.loop(trips):
       v = read(i)
       if op == "neg":
         v = -v
       if op == "silu":
-        v = b.silu(v)
+        v = v.silu()
       if op == "square":
         v = v * v
-      y[b.core.id, i] = v.pack()
+      y[graph.core.id, i] = v.pack()
     return y
 
   return stream
 
 
-def store(acc, cores, faces):
-  y = b.dram.empty((cores, faces, 16, 16), dtypes.f32)
-  y[b.core.id] = acc.pack()
+def store(graph, acc, cores, faces):
+  y = graph.dram((cores, faces, 16, 16), dtypes.f32)
+  y[graph.core.id] = acc.pack()
   return y
 
 
@@ -82,7 +83,7 @@ def cases(dual=False, validation=False):
 
 def lower(case):
   c, n, f = (case[k] for k in ("cores", "trips", "faces"))
-  return pipeline(c).lower(b.Buffer((c, n, f, 16, 16), dtypes.f32), depth=case["depth"], op=case["op"], to="place")
+  return pipeline(c).specialize(depth=case["depth"], op=case["op"]).lower(b.Buffer((c, n, f, 16, 16), dtypes.f32), to="place")
 
 
 def collect(card, out, smoke, dual, validation):
@@ -98,7 +99,7 @@ def collect(card, out, smoke, dual, validation):
       x = b.Buffer.from_numpy(host, layout=b.TILED, device=card)
       prev = c, n, f
     g = b.CommandGraph()
-    y = pipeline(c).enqueue(g, x, depth=case["depth"], op=case["op"], timed=True)
+    y = pipeline(c).specialize(depth=case["depth"], op=case["op"]).enqueue(g, x, timed=True)
     batch = g.compile()
     times = []
     for i in range(12):

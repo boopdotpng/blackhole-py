@@ -6,8 +6,7 @@ from pathlib import Path
 
 import tinybh as bh
 from tinybh import dtypes
-from tinybh.compiler import dsl
-from tests.kernels import activate, attention, two_products
+from tests.kernels import PRODUCTS, activate, activation_args, attention, attention_args, two_products
 from tinybh.tools import pmc, viz
 
 
@@ -18,9 +17,9 @@ class TestViz(unittest.TestCase):
   def test_offline_compiler_passes_and_html(self):
     viz.reset()
     with bh.Context(VIZ=1):
-      p1 = two_products.lower()
-      p2 = activate.lower(n=11)
-      p3 = attention.lower(n=8)
+      p1 = two_products.lower(*PRODUCTS)
+      p2 = activate.lower(*activation_args(11))
+      p3 = attention.lower(*attention_args(8))
 
     self.assertIn(p1.binary.pid, viz._KERNELS)
     self.assertIn(p2.binary.pid, viz._KERNELS)
@@ -87,7 +86,7 @@ class TestViz(unittest.TestCase):
   def test_pmc_v2_decoding_and_grid(self):
     viz.reset()
     with bh.Context(VIZ=2):
-      p = activate.lower(n=11)
+      p = activate.lower(*activation_args(11))
       names, _ = pmc.selection(0, "")
       row_words = pmc.row_bytes(names) // 4
       cols = {n: i for i, n in enumerate(names)}
@@ -138,24 +137,24 @@ class TestViz(unittest.TestCase):
 
     card = _FakeCard()
 
-    @dsl.kernel(cores=1)
-    def prod(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = bh.silu(x.read().unpack_dst()).pack(dtypes.bf16)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def prod(g, x):
+      value = x.read().silu().pack(dtypes.bf16)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def cons(x: bh.dram((1, 16, 16), dtypes.bf16)):
-      value = x.read().unpack_dst().pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def cons(g, x):
+      value = x.read().pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
     viz.reset()
     with bh.Context(VIZ=1):
-      p1 = prod.lower(grid=bh.P150, to="emit")
-      p2 = cons.lower(grid=bh.P150, to="emit")
+      p1 = prod.lower(bh.Buffer((1, 16, 16)), grid=bh.P150, to="emit")
+      p2 = cons.lower(bh.Buffer((1, 16, 16), dtypes.bf16), grid=bh.P150, to="emit")
       # Standalone prod looks like final BF16 output (0.0b off)
       self.assertEqual(viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"], 0.0)
       g = CommandGraph()

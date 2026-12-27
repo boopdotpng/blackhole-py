@@ -37,15 +37,12 @@ from infserver.models.qwen3_8_27b.kernels import (
   VH,
   VOCAB,
   WEIGHTS_ROOT,
-  causal_mask_table,
   dequant_n64_k16,
   is_full_attn,
-  lane_select_table,
   make_ba_proj,
   make_centered_rmsnorm,
   make_embed_token,
   make_gdn_conv4_decode,
-  make_gdn_gated_rms,
   make_gdn_state_decode,
   make_gemv,
   make_gemv_res,
@@ -54,7 +51,6 @@ from infserver.models.qwen3_8_27b.kernels import (
   make_qk_centered_partial_rope,
   make_swiglu_gu,
   rope_tables,
-  row_select_table,
 )
 from infserver.sampler import make_rng, sample_token
 
@@ -143,9 +139,6 @@ class Qwen3_8_27B:
       desc = lambda shp, dt=dtypes.f32, fc=16, nm="": Buffer((*shp, fc, 16), dt, name=f"r{rank}.{nm}")
       cos_t = desc((self.max_ctx, ROPE_HALF_T), dtypes.f32, 1, "cos")
       sin_t = desc((self.max_ctx, ROPE_HALF_T), dtypes.f32, 1, "sin")
-      mask_t = desc((17,), dtypes.f32, 1, "mask_tab")
-      row_mask_t = desc((16,), dtypes.f32, 16, "row_mask_tab")
-      lane_mask_t = desc((16,), dtypes.f32, 1, "lane_mask_tab")
       final_norm = desc((D_BLK, 4), dtypes.f32, 1, "norm")
       if head:
         embed_lo = desc((HALF_VOCAB, D_BLK, 4), dtypes.bf16, 1, "embed_lo")
@@ -175,8 +168,8 @@ class Qwen3_8_27B:
             S=desc((self.vh, VD_T, KD_T), dtypes.f32, 16, f"l{i}.S"),
           )
       return SimpleNamespace(
-        rank=rank, dev=dev, cos=cos_t, sin=sin_t, mask_tab=mask_t, row_mask_tab=row_mask_t,
-        lane_mask_tab=lane_mask_t, embed_lo=embed_lo, embed_hi=embed_hi, norm=final_norm,
+        rank=rank, dev=dev, cos=cos_t, sin=sin_t,
+        embed_lo=embed_lo, embed_hi=embed_hi, norm=final_norm,
         lm_head=lm_head, layers=layers, h=h, caches=caches,
       )
 
@@ -186,9 +179,6 @@ class Qwen3_8_27B:
     cos_np, sin_np = rope_tables(self.max_ctx)
     cos_t = up(cos_np, shape=(self.max_ctx, ROPE_HALF_T, 1, 16))
     sin_t = up(sin_np, shape=(self.max_ctx, ROPE_HALF_T, 1, 16))
-    mask_t = up(causal_mask_table(), shape=(17, 1, 16))
-    row_mask_t = up(row_select_table(), shape=(16, 16, 16))
-    lane_mask_t = up(lane_select_table(), shape=(16, 1, 16))
 
     f = safe_open(str(self.safetensors_path), framework="np")
     final_norm = up(f.get_tensor("norm"), shape=(D_BLK, 4, 1, 16))
@@ -226,8 +216,8 @@ class Qwen3_8_27B:
         )
 
     return SimpleNamespace(
-      rank=rank, dev=dev, cos=cos_t, sin=sin_t, mask_tab=mask_t, row_mask_tab=row_mask_t,
-      lane_mask_tab=lane_mask_t, embed_lo=embed_lo, embed_hi=embed_hi, norm=final_norm,
+      rank=rank, dev=dev, cos=cos_t, sin=sin_t,
+      embed_lo=embed_lo, embed_hi=embed_hi, norm=final_norm,
       lm_head=lm_head, layers=layers, h=h, caches=caches,
     )
 
@@ -363,10 +353,10 @@ class Qwen3_8_27B:
 
   def enqueue_layer(self, g, i: int, pos: int | Param, scratch: list[Buffer]):
     """Append one decode layer across all TP ranks into `g` (CommandGraph or OfflineGraph)."""
-    k_rms = make_centered_rmsnorm(D_BLK, 20)
+    k_rms = make_centered_rmsnorm(D_BLK, 40)
     k_qkvg = make_gemv(112, slab=16, fidelity=2)
     k_qkvz = make_gemv(128, slab=16, fidelity=2)
-    k_ba = make_ba_proj(DT, k_splits=10, slab=16)
+    k_ba = make_ba_proj(DT, k_splits=32, slab=10)
     k_out_res = make_gemv_res(D_BLK, slab=16, fidelity=2, tp=self.tp)
     k_gu = make_swiglu_gu(136, slab=16)
     k_qk_rope = make_qk_centered_partial_rope(self.h_q, self.h_kv, HD_T, ROPE_HALF_T)
@@ -374,7 +364,6 @@ class Qwen3_8_27B:
     k_attend = make_gqa_gated_attend(self.h_q, self.h_kv, HD_T, dynamic_blocks=True)
     k_conv = make_gdn_conv4_decode(80)
     k_gdn = make_gdn_state_decode(self.kh, self.vh, KD_T, VD_T)
-    k_gdn_rms = make_gdn_gated_rms(self.vh, VD_T, self.conv_blk)
 
     for r in self.ranks:
       l, c = r.layers[i], r.caches[i]
@@ -382,19 +371,18 @@ class Qwen3_8_27B:
       scratch.append(xn)
       if l.full:
         qkvg = enqueue_op(g, k_qkvg, xn, l.w_qkvg)
-        qk_rot = enqueue_op(g, k_qk_rope, qkvg, l.q_norm, l.k_norm, r.cos, r.sin, pos)
-        enqueue_op(g, k_kv_upd, c.k, c.v, qk_rot, qkvg, r.row_mask_tab, pos)
-        attn_out = enqueue_op(g, k_attend, qk_rot, qkvg, c.k, c.v, r.mask_tab, pos)
+        qk_rot = enqueue_op(g, k_qk_rope, qkvg, l.q_norm, l.k_norm, r.cos, r.sin, pos=pos)
+        enqueue_op(g, k_kv_upd, c.k, c.v, qk_rot, qkvg, pos=pos)
+        attn_out = enqueue_op(g, k_attend, qk_rot, qkvg, c.k, c.v, pos=pos)
         enqueue_op(g, k_out_res, attn_out, l.w_o, r.h)
         scratch.extend((qkvg, qk_rot, attn_out))
       else:
         qkvz = enqueue_op(g, k_qkvz, xn, l.w_qkvz)
         ba = enqueue_op(g, k_ba, xn, l.w_ba)
         qkv_conv, _ = enqueue_op(g, k_conv, qkvz, c.conv, l.conv_w)
-        _, o_raw = enqueue_op(g, k_gdn, c.S, qkv_conv, ba, l.A_neg, l.dt_bias, r.lane_mask_tab)
-        gdn_out = enqueue_op(g, k_gdn_rms, o_raw, qkvz, l.gdn_norm)
+        _, gdn_out = enqueue_op(g, k_gdn, c.S, qkv_conv, ba, l.A_neg, l.dt_bias, qkvz, l.gdn_norm)
         enqueue_op(g, k_out_res, gdn_out, l.w_out, r.h)
-        scratch.extend((qkvz, ba, qkv_conv, o_raw, gdn_out))
+        scratch.extend((qkvz, ba, qkv_conv, gdn_out))
 
       xn2 = enqueue_op(g, k_rms, r.h, l.post_norm)
       act = enqueue_op(g, k_gu, xn2, l.w_gu)
@@ -406,13 +394,13 @@ class Qwen3_8_27B:
     scratch: list[Buffer] = []
     k_emb = make_embed_token(HALF_VOCAB, D_BLK, 20)
     for r in self.ranks:
-      enqueue_op(g, k_emb, r.embed_lo, r.embed_hi, r.h, tok)
+      enqueue_op(g, k_emb, r.embed_lo, r.embed_hi, r.h, tok=tok)
     for i in self.layer_ids:
       self.enqueue_layer(g, i, pos, scratch)
     return scratch
 
   def build_head(self, g) -> tuple[list[Buffer], list[Buffer]]:
-    k_rms = make_centered_rmsnorm(D_BLK, 20)
+    k_rms = make_centered_rmsnorm(D_BLK, 40)
     k_lm = make_gemv(97, slab=16, fidelity=None)
     scratch: list[Buffer] = []
     logit_bufs: list[Buffer] = []

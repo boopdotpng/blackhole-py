@@ -15,31 +15,31 @@ from tinybh.runtime.sys import visible_cards
 @cache
 def make(cores):
   @b.kernel(cores=cores)
-  def pipeline(x, *, chain, fold, route, depth, root):
+  def pipeline(graph, x, *, chain, fold, route, depth, root):
     _, n, f = x.tiles
     g = None
     source = 0
     if route == "replica":
-      source = b.core.id
+      source = graph.core.id
     elif route.startswith("all"):
-      g = b.core.all.with_root(divmod(root, 10), noc=int(route[-1]))
+      g = graph.core.all.with_root(divmod(root, 10), noc=int(route[-1]))
     elif route.startswith("row"):
-      source = b.core.y
-      w = b.where(b.core.y < 8, 14, 13)
-      g = b.rect(
+      source = graph.core.y
+      w = (graph.core.y < 8).where(14, 13)
+      g = graph.rect(
         0,
-        b.core.y,
+        graph.core.y,
         w,
         1,
-        root=(b.core.y if root else 0, b.core.y),
+        root=(graph.core.y if root else 0, graph.core.y),
         noc=int(route[-1]),
       )
 
     def step(i):
-      v = (x[source, i].multicast(depth=depth, to=g) if g else x[source, i].read(depth=depth)).unpack_dst()
+      v = (x[source, i].multicast(depth=depth, to=g) if g else x[source, i].read(depth=depth))
       for fn in chain:
         if fn == "silu":
-          v = b.silu(v)
+          v = v.silu()
         elif fn == "neg":
           v = -v
         elif fn == "sq":
@@ -51,14 +51,15 @@ def make(cores):
       return v
 
     if fold:
-      y = b.dram.empty((cores, f, 16, 16), dtypes.f32)
+      y = graph.dram((cores, f, 16, 16), dtypes.f32)
       acc = b.zeros((f, 16, 16))
-      for i in b.loop(n): acc += step(i)
-      y[b.core.id] = acc.pack()
+      for i, state in graph.loop(n, carry=dict(acc=acc)): state.next(acc=state.acc + step(i))
+      acc = state.acc
+      y[graph.core.id] = acc.pack()
     else:
-      y = b.dram.empty((cores, n, f, 16, 16), dtypes.f32)
-      for i in b.loop(n):
-        y[b.core.id, i] = step(i).pack()
+      y = graph.dram((cores, n, f, 16, 16), dtypes.f32)
+      for i in graph.loop(n):
+        y[graph.core.id, i] = step(i).pack()
     return y
 
   return pipeline
@@ -75,7 +76,7 @@ def params(r):
 
 
 def lower(r):
-  return make(r["cores"]).lower(b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), dtypes.f32), to="place", **params(r))
+  return make(r["cores"]).specialize(**params(r)).lower(b.Buffer((r["cores"], r["trips"], r["faces"], 16, 16), dtypes.f32), to="place")
 
 
 def groups(seed, count):
@@ -126,7 +127,7 @@ def collect(card, out, groups):
     reference = None
     for r in rows:
       g = b.CommandGraph()
-      y = make(r["cores"]).enqueue(g, x, timed=True, **params(r))
+      y = make(r["cores"]).specialize(**params(r)).enqueue(g, x, timed=True)
       batch = g.compile()
       times = []
       for i in range(10):

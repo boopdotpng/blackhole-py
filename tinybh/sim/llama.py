@@ -53,17 +53,17 @@ def params(r):
   if op == "rope":
     st = r["seq"]
     args = [b.Buffer((n // st, st, g, 2, 2, 16, 16), dtypes.bf16)] + [b.Buffer((st, 2, 16, 16), dtypes.f32)] * 2
-    return t.make_rope(min(138, n * g), inverse=False), args, {}
+    return b.kernel(t.rope, cores=min(138, n * g)), args, {}
   if op.startswith("rms"):
     args = [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)]
     return (
-      t.make_rmsnorm_fwd(min(138, n), save_transpose=op == "rms_saved"),
+      b.kernel(t.rmsnorm_fwd, cores=min(138, n), save_transpose=op == "rms_saved", eps=1e-5),
       args,
-      {"eps": 1e-5},
+      {},
     )
-  k = t.make_swiglu_bwd if op == "swiglu_bwd" else t.make_swiglu_fwd
+  k = t.swiglu_bwd if op == "swiglu_bwd" else t.swiglu_fwd
   return (
-    k(min(138, n * g)),
+    b.kernel(k, cores=min(138, n * g)),
     [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * (3 if op == "swiglu_bwd" else 2),
     {},
   )

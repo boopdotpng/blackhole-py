@@ -259,7 +259,7 @@ def _broadcast_plan(op) -> SfpuPlan:
       if col is None: body.append(_mem(tt.SFPLOAD, base, x, start + (row & ~3) + base // 2))
       body.extend(tt.SFPMOV(src=base, dest=base + k) for k in (1, 2, 3))
     body.append(tt.SFPTRANSP())
-    for j in range(0, 16, 2):
+    for j in range(0, max(out.rows, 4), 2):
       body.append(_mem(tt.SFPSTORE, row % 4 + (2 * (j % 4) if col is None else 0), out, start + j))
   return _vector_plan(f"broadcast row={row} col={col}", body)
 

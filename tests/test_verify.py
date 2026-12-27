@@ -9,12 +9,11 @@ import numpy as np
 
 import tinybh as bh
 from tinybh import dtypes
-from tinybh.compiler import dsl
 from examples import train_llama3 as llama
-from examples.gdn import gdn_step_sfpu
+from examples.gdn import CORES, SPECS, gdn_step_sfpu
 from examples.matmul_peak import KT, RM, RN, convert, matmul_peak
 from examples.models import gdn as gdn_model
-from tests.kernels import activate, attention, two_products
+from tests.kernels import PRODUCTS, activate, activation_args, attention, attention_args, two_products
 from tinybh.verify import EQUAL, PROBED_OK, Tensor, check, compare, grad_spec, trace, vjp_spec
 from tinygrad import Ops
 
@@ -41,12 +40,12 @@ def _ref_matmul_peak(a, b):
 
 class TestExamplesVerify(unittest.TestCase):
   def test_activate_uneven_shard(self):
-    self.assertEqual(check(activate, lambda x, b: (x+b).silu(), n=11).verdict, EQUAL)
+    self.assertEqual(check(activate, lambda x, b: (x+b).silu(), *activation_args(11)).verdict, EQUAL)
 
   def test_two_products(self):
     def ref(x, w):
       return Tensor.stack(*[x.reshape(1, 128) @ wi.permute(0, 2, 1, 3).reshape(128, 64) for wi in (w[0], w[1])])
-    self.assertEqual(check(two_products, ref).verdict, EQUAL)
+    self.assertEqual(check(two_products, ref, *PRODUCTS).verdict, EQUAL)
 
   def test_attention(self):
     def ref(q, kt, v, init_max):
@@ -60,7 +59,7 @@ class TestExamplesVerify(unittest.TestCase):
         l = l * scale + p.sum(-1, keepdim=True)
         o = o * scale + p @ v[k]
       return o / l
-    self.assertEqual(check(attention, ref, n=4, tf32=True, probe=True).verdict, PROBED_OK)
+    self.assertEqual(check(attention, ref, *attention_args(4), tf32=True, probe=True).verdict, PROBED_OK)
 
   def test_llama3_attn_fwd(self):
     def ref(q, k, v):
@@ -75,26 +74,28 @@ class TestExamplesVerify(unittest.TestCase):
       lse = scores.logsumexp(-1).reshape(bs, hq, st, 16, 1).transpose(1, 2).expand(bs, st, hq, 16, 16)
       return out, lse
     c = llama.LLAMA3_TINY
-    res = check(llama.make_attn_fwd(c.num_attention_heads, phases=3), ref, bs=1, st=2, hq=c.num_attention_heads,
-                hkv=c.num_key_value_heads, hdt=c.hdt, fidelity=3, narrow=True, probe=True)
+    hq, hkv = c.num_attention_heads, c.num_key_value_heads
+    args = [bh.Buffer((1, 2, h, c.hdt, 16, 16), dtypes.bf16) for h in (hq, hkv, hkv)]
+    res = check(bh.kernel(llama.attn_fwd, cores=hq), ref, *args, fidelity=3, narrow=True, probe=True)
     self.assertEqual(res.verdict, PROBED_OK)
 
   def test_llama3_embed_bwd_sparse(self):
     c = llama.LLAMA3_TINY
-    tr = trace(llama.make_embed_bwd_sparse(c.db), mt=8, db=c.db, vt=c.vt)
+    tr = trace(bh.kernel(llama.embed_bwd_sparse, cores=c.db), bh.Buffer((8, c.db, 4, 16, 1, 16)),
+               bh.Buffer((8, 1, 16), dtypes.i32), bh.Buffer((c.db, c.vt, 4, 16, 1, 16)))
     self.assertEqual(tr.math.shapes, ((c.db, c.vt, 4, 16, 1, 16),))
     self.assertIn("cannot invert load_l1-dependent write offset", tr.opaque[0])
 
   def test_convert_uneven_shard(self):
     for n in (11, 293):
-      res = check(convert, lambda x: x, bh.Buffer((n, 4, 16, 16)), dtype=dtypes.bf16)
+      res = check(bh.kernel(convert, dtype=dtypes.bf16), lambda x: x, bh.Buffer((n, 4, 16, 16)))
       self.assertEqual(res.verdict, EQUAL)
       self.assertEqual([(n.kind, n.severity) for n in res.precision], [("narrow_pack", "info")])
 
   def test_gdn_against_model(self):
     with self.assertRaisesRegex(ValueError, "UNKNOWN"):
-      check(gdn_step_sfpu, _ref_gdn)
-    res = check(gdn_step_sfpu, _ref_gdn, probe=True, data=_gdn_probe_data())
+      check(bh.kernel(gdn_step_sfpu, cores=CORES), _ref_gdn, *SPECS)
+    res = check(bh.kernel(gdn_step_sfpu, cores=CORES), _ref_gdn, *SPECS, probe=True, data=_gdn_probe_data())
     self.assertEqual(res.verdict, PROBED_OK)
     self.assertEqual(res.precision, ())
 
@@ -103,16 +104,16 @@ class TestExamplesVerify(unittest.TestCase):
       _, out = _ref_gdn(state, q, k, v, gates)
       return state, out
     with self.assertRaisesRegex(ValueError, "DIFFERENT at output 0.*COUNTEREXAMPLE"):
-      check(gdn_step_sfpu, wrong, probe=True, data=_gdn_probe_data())
+      check(bh.kernel(gdn_step_sfpu, cores=CORES), wrong, *SPECS, probe=True, data=_gdn_probe_data())
 
   def test_matmul_peak_138_cores_equal(self):
     cols, rows = bh.P150.shape
     for dtype, fidelity in ((dtypes.f16, 4), (dtypes.bfp4, 1)):
       args = bh.Buffer((rows, RM, KT, 64, 16), dtype), bh.Buffer((cols, RN, KT, 16, 64), dtype)
-      def impl(a, b): return matmul_peak(a, b, fidelity=fidelity)
+      impl = bh.kernel(matmul_peak, fidelity=fidelity)
       with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*narrow_pack"):
         check(impl, _ref_matmul_peak, *args)
-      res = check(matmul_peak, _ref_matmul_peak, *args, narrow=True)
+      res = check(bh.kernel(matmul_peak, fidelity=fidelity), _ref_matmul_peak, *args, narrow=True)
       self.assertEqual(res.verdict, EQUAL)
       self.assertEqual(res.trace.kernels[0].program.cores, 138)
       self.assertFalse(any(n.kind == "fidelity" for n in res.precision))
@@ -122,11 +123,10 @@ class TestExamplesVerify(unittest.TestCase):
       self.assertEqual(check(impl, _ref_matmul_peak, *args, narrow=True).verdict, EQUAL)
 
 
-def _mm(x, w, fidelity=None):
-  acc = bh.zeros((16, 16))
-  for k in bh.loop(x.shape[0]):
-    acc.mvmul(x[k].read().unpack_b(), w[k].read().unpack_a(), fidelity=fidelity)
-  return acc
+def _mm(g, x, w, fidelity=None):
+  for k, s in g.loop(x.shape[0], carry=dict(acc=bh.zeros((16, 16)))):
+    s.next(acc=s.acc + x[k].read().matmul(w[k].read(), fidelity=fidelity))
+  return s.acc
 
 
 def _ref_mm(x, w):
@@ -135,17 +135,17 @@ def _ref_mm(x, w):
 
 class TestCompositionAndCompare(unittest.TestCase):
   def test_two_stage_jit_vs_fused(self):
-    @dsl.kernel(cores=1)
-    def mm(x, w):
-      return _mm(x, w).pack()
+    @bh.kernel(cores=1)
+    def mm(g, x, w):
+      return _mm(g, x, w).pack()
 
-    @dsl.kernel(cores=1)
-    def relu(y):
-      return y.unpack_dst().pack(relu=True)
+    @bh.kernel(cores=1)
+    def relu(g, y):
+      return y.pack(relu=True)
 
-    @dsl.kernel(cores=1)
-    def fused(x, w):
-      return _mm(x, w).pack(relu=True)
+    @bh.kernel(cores=1)
+    def fused(g, x, w):
+      return _mm(g, x, w).pack(relu=True)
 
     @bh.jit
     def two_stage(x, w):
@@ -160,36 +160,36 @@ class TestCompositionAndCompare(unittest.TestCase):
     self.assertEqual(cmp_res.static_delta["kernels"], (2, 1))
 
   def test_fidelity_and_compare(self):
-    @dsl.kernel(cores=1)
-    def hi(x: bh.dram((2, 16, 16), dtypes.bf16), w: bh.dram((2, 16, 16), dtypes.bf16)):
-      return _mm(x, w, 3).pack()
+    @bh.kernel(cores=1)
+    def hi(g, x, w):
+      return _mm(g, x, w, 3).pack()
 
-    @dsl.kernel(cores=1)
-    def lo(x: bh.dram((2, 16, 16), dtypes.bf16), w: bh.dram((2, 16, 16), dtypes.bf16)):
-      return _mm(x, w, 2).pack()
+    @bh.kernel(cores=1)
+    def lo(g, x, w):
+      return _mm(g, x, w, 2).pack()
 
     for budget in (None, 3):
       with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*fidelity"):
-        check(lo, _ref_mm, fidelity=budget)
-    self.assertEqual(check(lo, _ref_mm, fidelity=2).verdict, EQUAL)
-    result = compare(hi, lo)
+        check(lo, _ref_mm, bh.Buffer((2, 16, 16), dtypes.bf16), bh.Buffer((2, 16, 16), dtypes.bf16), fidelity=budget)
+    self.assertEqual(check(lo, _ref_mm, bh.Buffer((2, 16, 16), dtypes.bf16), bh.Buffer((2, 16, 16), dtypes.bf16), fidelity=2).verdict, EQUAL)
+    result = compare(hi, lo, *[bh.Buffer((2, 16, 16), dtypes.bf16)] * 2)
     self.assertEqual(result.verdict, EQUAL)
     only_a, only_b = result.precision_diff
     self.assertEqual(only_a, ())
     self.assertEqual([(n.kind, n.fidelity, n.best_fidelity) for n in only_b], [("fidelity", 2, 3)])
 
   def test_grad_and_vjp(self):
-    @dsl.kernel(cores=1)
-    def twice(x):
-      return (x.read().unpack_dst() * 2.).pack()
+    @bh.kernel(cores=1)
+    def twice(g, x):
+      return (x.read() * 2.).pack()
 
-    @dsl.kernel(cores=1)
-    def mul(x, y):
-      return (x.read().unpack_dst() * y.read().unpack_dst()).pack()
+    @bh.kernel(cores=1)
+    def mul(g, x, y):
+      return (x.read() * y.read()).pack()
 
-    @dsl.kernel(cores=1)
-    def backward(dy, x):
-      return (dy.read().unpack_dst() * x.unpack_dst()).pack()
+    @bh.kernel(cores=1)
+    def backward(g, dy, x):
+      return (dy.read() * x).pack()
 
     def train(dy, x):
       return mul(x, x), backward(dy, twice(x))
@@ -201,12 +201,12 @@ class TestCompositionAndCompare(unittest.TestCase):
     self.assertEqual(len(res.trace.kernels), 3)
 
   def test_hidden_update_propagates(self):
-    @dsl.kernel(cores=1)
-    def update(x):
-      x[1] = (x[1].read().unpack_dst() * 2.).pack()
+    @bh.kernel(cores=1)
+    def update(g, x):
+      x[1] = (x[1].read() * 2.).pack()
 
-    @dsl.kernel(cores=1)
-    def get(x):
+    @bh.kernel(cores=1)
+    def get(g, x):
       return x[1].read()
 
     def pipeline(x):
@@ -217,24 +217,24 @@ class TestCompositionAndCompare(unittest.TestCase):
 
 class TestPrecisionAudit(unittest.TestCase):
   def test_approx_sfpu(self):
-    @dsl.kernel(cores=1)
-    def fast(x: bh.dram((2, 16, 16))):
-      return x.read().unpack_dst().silu(fast=True).pack()
+    @bh.kernel(cores=1)
+    def fast(g, x):
+      return x.read().silu(fast=True).pack()
     with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*approx"):
-      check(fast, lambda x: x.silu())
-    self.assertEqual(check(fast, lambda x: x.silu(), approx=True).verdict, EQUAL)
+      check(fast, lambda x: x.silu(), bh.Buffer((2, 16, 16)))
+    self.assertEqual(check(fast, lambda x: x.silu(), bh.Buffer((2, 16, 16)), approx=True).verdict, EQUAL)
 
   def test_tf32(self):
-    @dsl.kernel(cores=1)
-    def mm(x: bh.dram((2, 16, 16)), w: bh.dram((2, 16, 16))):
-      return _mm(x, w).pack()
+    @bh.kernel(cores=1)
+    def mm(g, x, w):
+      return _mm(g, x, w).pack()
     with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*tf32_trunc"):
-      check(mm, _ref_mm)
-    self.assertEqual(check(mm, _ref_mm, tf32=True).verdict, EQUAL)
+      check(mm, _ref_mm, bh.Buffer((2, 16, 16)), bh.Buffer((2, 16, 16)))
+    self.assertEqual(check(mm, _ref_mm, bh.Buffer((2, 16, 16)), bh.Buffer((2, 16, 16)), tf32=True).verdict, EQUAL)
 
   def test_narrow_intermediate_across_kernels(self):
     def pipeline(x):
-      return convert(convert(x, dtype=dtypes.bf16), dtype=dtypes.f32)
+      return bh.kernel(convert, dtype=dtypes.f32)(bh.kernel(convert, dtype=dtypes.bf16)(x))
     x = bh.Buffer((3, 16, 16))
     with self.assertRaisesRegex(ValueError, r"(?s)PRECISION.*narrow_pack"):
       check(pipeline, lambda x: x, x)
@@ -243,177 +243,172 @@ class TestPrecisionAudit(unittest.TestCase):
 
 class TestSoundness(unittest.TestCase):
   def test_wrong_index_and_shape(self):
-    @dsl.kernel(cores=4)
-    def buggy(x: bh.dram(("n", 16, 16), dtypes.bf16), bias: bh.dram((16, 16))):
-      out = bh.dram.empty(x)
-      b = bias.read().unpack_dst()
-      for i in bh.shard(x.shape[0]):
-        out[i] = (x[0].read().unpack_dst() + b).silu().pack(dtypes.bf16)
+    @bh.kernel(cores=4)
+    def buggy(g, x, bias):
+      out = g.dram(x)
+      b = bias.read()
+      for i in g.shard(x.shape[0]):
+        out[i] = (x[0].read() + b).silu().pack(dtypes.bf16)
       return out
     with self.assertRaisesRegex(ValueError, "UNKNOWN"):
-      check(buggy, lambda x, b: (x + b).silu(), n=11)
+      check(buggy, lambda x, b: (x + b).silu(), bh.Buffer((11, 16, 16), dtypes.bf16), bh.Buffer((16, 16)))
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(buggy, lambda x, b: (x + b).silu(), n=11, probe=True)
+      check(buggy, lambda x, b: (x + b).silu(), bh.Buffer((11, 16, 16), dtypes.bf16), bh.Buffer((16, 16)), probe=True)
     with self.assertRaisesRegex(ValueError, "DIFFERENT: expected output shapes"):
-      check(buggy, lambda x, b: (x + b).silu()[:5], n=11)
+      check(buggy, lambda x, b: (x + b).silu()[:5], bh.Buffer((11, 16, 16), dtypes.bf16), bh.Buffer((16, 16)))
 
   def test_bad_l1_acc_predicate(self):
-    @dsl.kernel(cores=1)
-    def bad(x: bh.dram((4, 16, 16))):
-      buf = bh.l1.empty((16, 16))
-      for k in bh.loop(4):
-        x[k].read().unpack_dst().pack(to=buf, add=k > 1)
+    @bh.kernel(cores=1)
+    def bad(g, x):
+      buf = g.l1((16, 16))
+      for k in g.loop(4):
+        x[k].read().pack(to=buf, add=k > 1)
       return buf
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(bad, lambda x: x.sum(0), probe=True)
-    self.assertEqual(check(bad, lambda x: x[1:].sum(0), probe=True).verdict, PROBED_OK)
+      check(bad, lambda x: x.sum(0), bh.Buffer((4, 16, 16)), probe=True)
+    self.assertEqual(check(bad, lambda x: x[1:].sum(0), bh.Buffer((4, 16, 16)), probe=True).verdict, PROBED_OK)
 
   def test_guarded_writes_and_branch_joins(self):
-    @dsl.kernel(cores=4)
-    def guarded(x: bh.dram((4, 16, 16))):
-      out = bh.dram.empty(x)
-      v = x[bh.core.id].read().unpack_dst()
-      with bh.when(bh.core.id < 2): out[bh.core.id] = v.pack()
-      with bh.otherwise(): out[bh.core.id] = (v * 2.).pack()
+    @bh.kernel(cores=4)
+    def guarded(g, x):
+      out = g.dram(x)
+      v = x[g.core.id].read()
+      with g.when(g.core.id < 2): out[g.core.id] = v.pack()
+      with g.otherwise(): out[g.core.id] = (v * 2.).pack()
       return out
 
-    @dsl.kernel(cores=4)
-    def joined(x: bh.dram((4, 16, 16))):
-      out = bh.dram.empty(x)
-      v = x[bh.core.id].read().unpack_dst()
-      a = bh.var()
-      with bh.when(bh.core.id < 2): a.set(v)
-      with bh.otherwise(): a.set(v * 2.)
-      out[bh.core.id] = a.pack()
+    @bh.kernel(cores=4)
+    def joined(g, x):
+      out = g.dram(x)
+      v = x[g.core.id].read()
+      out[g.core.id] = (g.core.id < 2).where(v, v * 2.)
       return out
     for impl in (guarded, joined):
       with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-        check(impl, lambda x: x, probe=True)
-      check(impl, lambda x: Tensor.cat(x[:2], x[2:] * 2., dim=0), probe=True)
+        check(impl, lambda x: x, bh.Buffer((4, 16, 16)), probe=True)
+      check(impl, lambda x: Tensor.cat(x[:2], x[2:] * 2., dim=0), bh.Buffer((4, 16, 16)), probe=True)
 
   def test_coupled_fold(self):
-    @dsl.kernel(cores=1)
-    def swap(x: bh.dram((4, 16, 16))):
-      a, b = bh.zeros((16, 16)), bh.zeros((16, 16))
-      for k in bh.loop(4):
-        v, old = x[k].read().unpack_dst(), a.value
-        a.set(b + v)
-        b.set(old + v * 2.)
-      return a.pack()
+    @bh.kernel(cores=1)
+    def swap(g, x):
+      for k, s in g.loop(4, carry=dict(a=bh.zeros((16, 16)), b=bh.zeros((16, 16)))):
+        v = x[k].read()
+        s.next(a=s.b + v, b=s.a + v * 2.)
+      return s.a.pack()
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(swap, lambda x: x.sum(0), probe=True)
-    self.assertEqual(check(swap, lambda x: x[0]*2 + x[1] + x[2]*2 + x[3]).verdict, EQUAL)
+      check(swap, lambda x: x.sum(0), bh.Buffer((4, 16, 16)), probe=True)
+    self.assertEqual(check(swap, lambda x: x[0]*2 + x[1] + x[2]*2 + x[3], bh.Buffer((4, 16, 16))).verdict, EQUAL)
 
   def test_cross_row_fold_is_not_pointwise(self):
-    @dsl.kernel(cores=1)
-    def cross(x: bh.dram((16, 16))):
-      v = x.read().unpack_dst()
-      acc = bh.var(v)
-      for _ in bh.loop(2): acc.set(acc.bcast(row=0) + v)
-      return acc.pack()
+    @bh.kernel(cores=1)
+    def cross(g, x):
+      v = x.read()
+      for _, s in g.loop(2, carry=dict(acc=v)): s.next(acc=s.acc.bcast(row=0) + v)
+      return s.acc.pack()
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(cross, lambda x: x * 3, probe=True)
-    check(cross, lambda x: x[:1] * 2 + x, probe=True)
+      check(cross, lambda x: x * 3, bh.Buffer((16, 16)), probe=True)
+    check(cross, lambda x: x[:1] * 2 + x, bh.Buffer((16, 16)), probe=True)
 
   def test_overwrite_fold(self):
-    @dsl.kernel(cores=1)
-    def last(x: bh.dram((4, 16, 16))):
-      acc = bh.zeros((16, 16))
-      for k in bh.loop(4): acc.set(x[k].read().unpack_dst())
-      return acc.pack()
-    self.assertEqual(check(last, lambda x: x[-1]).verdict, EQUAL)
+    @bh.kernel(cores=1)
+    def last(g, x):
+      for k, s in g.loop(4, carry=dict(acc=bh.zeros((16, 16)))): s.next(acc=x[k].read())
+      return s.acc.pack()
+    self.assertEqual(check(last, lambda x: x[-1], bh.Buffer((4, 16, 16))).verdict, EQUAL)
 
   def test_lane_rows4(self):
-    @dsl.kernel(cores=1)
-    def add_lane(x: bh.dram((4, 16))):
-      return (x.read().unpack_dst() + bh.lane().cast(dtypes.f32)).pack()
+    @bh.kernel(cores=1)
+    def add_lane(g, x):
+      return (x.read() + bh.lane().cast(dtypes.f32)).pack()
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(add_lane, lambda x: x + Tensor.arange(16).float(), probe=True)
-    self.assertEqual(check(add_lane, lambda x: x + Tensor.arange(64).float().reshape(4, 16)).verdict, EQUAL)
+      check(add_lane, lambda x: x + Tensor.arange(16).float(), bh.Buffer((4, 16)), probe=True)
+    self.assertEqual(check(add_lane, lambda x: x + Tensor.arange(64).float().reshape(4, 16), bh.Buffer((4, 16))).verdict, EQUAL)
 
   def test_face_triangle(self):
-    @dsl.kernel(cores=1)
-    def triangle(x):
-      return bh.where(bh.lane_row() >= bh.lane_col(), x.read().unpack_dst(), -1e30).pack()
+    @bh.kernel(cores=1)
+    def triangle(g, x):
+      return (bh.lane_row() >= bh.lane_col()).where(x.read(), -1e30).pack()
     def spec(x):
       return (Tensor.arange(x.shape[-2])[:, None] >= Tensor.arange(16)).where(x, -1e30)
     for rows in (1, 2, 4, 8, 16):
-      with self.subTest(rows=rows): self.assertEqual(check(triangle, spec, bh.dram((2, rows, 16))).verdict, EQUAL)
+      with self.subTest(rows=rows): self.assertEqual(check(triangle, spec, bh.Buffer((2, rows, 16))).verdict, EQUAL)
 
   def test_dynamic_column_mask(self):
-    @dsl.kernel(cores=1)
-    def mask(x: bh.dram((1, 16)), rem: dtypes.i32[0:17]):
-      return bh.where(bh.lane_col() < bh.splat(rem), x.read().unpack_dst(), 0.).pack()
+    @bh.kernel(cores=1)
+    def mask(g, x):
+      rem = g.param("rem", 0, 17)
+      return (bh.lane_col() < bh.splat(rem)).where(x.read(), 0.).pack()
 
-    @dsl.kernel(cores=1)
-    def from_l1(x: bh.dram((1, 16)), counts: bh.dram((1, 16), dtypes.i32)):
-      return bh.where(bh.lane_col() < bh.splat(counts.read().scalar(3)), x.read().unpack_dst(), 0.).pack()
+    @bh.kernel(cores=1)
+    def from_l1(g, x, counts):
+      return (bh.lane_col() < bh.splat(counts.read().scalar(3))).where(x.read(), 0.).pack()
     def spec(x, rem): return (Tensor.arange(16) < rem).where(x, 0.)
-    self.assertEqual(check(mask, lambda x: spec(x, bh.UOp.variable("rem", 0, 16))).verdict, EQUAL)
-    self.assertEqual(check(from_l1, lambda x, counts: spec(x, counts[0, 3])).verdict, EQUAL)
+    self.assertEqual(check(mask, lambda x: spec(x, bh.UOp.variable("rem", 0, 16)), bh.Buffer((1, 16))).verdict, EQUAL)
+    self.assertEqual(check(from_l1, lambda x, counts: spec(x, counts[0, 3]), bh.Buffer((1, 16)), bh.Buffer((1, 16), dtypes.i32)).verdict, EQUAL)
 
   def test_padded_sum(self):
-    @dsl.kernel(cores=1)
-    def total(x):
-      return x.read().unpack_dst().exp().sum().pack()
+    @bh.kernel(cores=1)
+    def total(g, x):
+      return x.read().exp().sum().pack()
     buf = bh.Buffer((1, 4), dtypes.bf16, _face=1, valid=(1, 60))
     self.assertEqual(check(total, lambda x: x.exp().sum().reshape(1, 1).expand(1, 16), buf).verdict, EQUAL)
 
   def test_incomplete_output_is_unknown(self):
-    @dsl.kernel(cores=4)
-    def partial(x: bh.dram((4, 16, 16))):
-      out = bh.dram.empty(x)
-      with bh.when(bh.core.id < 2): out[bh.core.id] = x[bh.core.id].read()
+    @bh.kernel(cores=4)
+    def partial(g, x):
+      out = g.dram(x)
+      with g.when(g.core.id < 2): out[g.core.id] = x[g.core.id].read()
       return out
     with self.assertRaisesRegex(ValueError, "UNKNOWN.*written"):
-      check(partial, lambda x: x, probe=True)
+      check(partial, lambda x: x, bh.Buffer((4, 16, 16)), probe=True)
 
   def test_exchange_requires_peer_inputs(self):
-    @dsl.kernel(cores=1)
-    def peer(x: bh.dram((16, 16))):
+    @bh.kernel(cores=1)
+    def peer(g, x):
       return x.read().exchange()
-    self.assertIn("exchange", trace(peer).summary())
+    self.assertIn("exchange", trace(peer, bh.Buffer((16, 16))).summary())
     with self.assertRaisesRegex(ValueError, "UNKNOWN.*exchange"):
-      compare(peer, peer, probe=True)
+      compare(peer, peer, bh.Buffer((16, 16)), probe=True)
 
   def test_i32_and_scalar_lookup(self):
-    @dsl.kernel(cores=1)
-    def add(x: bh.dram((1, 16), dtypes.i32)):
-      return (x.read().unpack_dst() + 7).pack()
+    @bh.kernel(cores=1)
+    def add(g, x):
+      return (x.read() + 7).pack()
 
-    @dsl.kernel(cores=1)
-    def lookup(x: bh.dram((1, 16)), table: bh.dram((8, 1, 16))):
-      idx = x.read().unpack_dst().pack(dtypes.i32).scalar(0, clamp=(0, 7))
+    @bh.kernel(cores=1)
+    def lookup(g, x, table):
+      idx = x.read().pack(dtypes.i32).scalar(0).clamp(0, 7)
       return table[idx].read()
-    self.assertEqual(check(add, lambda x: x + 7).verdict, EQUAL)
-    self.assertEqual(check(lookup, lambda x, tab: tab[x[0, 0].int().clip(0, 7)], probe=True).verdict, PROBED_OK)
+    self.assertEqual(check(add, lambda x: x + 7, bh.Buffer((1, 16), dtypes.i32)).verdict, EQUAL)
+    self.assertEqual(check(lookup, lambda x, tab: tab[x[0, 0].int().clip(0, 7)],
+                           bh.Buffer((1, 16)), bh.Buffer((8, 1, 16)), probe=True).verdict, PROBED_OK)
 
   def test_fixed_sfpu_plans(self):
-    @dsl.kernel(cores=1)
-    def stats(x: bh.dram((16, 16))):
-      v = x.read().unpack_dst()
+    @bh.kernel(cores=1)
+    def stats(g, x):
+      v = x.read()
       return bh.stack(v.sum(over=bh.cols), v.max(over=bh.cols)).pack(), v.max(over=bh.rows).pack(), v.max().pack()
     def ref(x):
       rows = Tensor.stack(x.sum(1, keepdim=True).expand(x.shape), x.max(1, keepdim=True).expand(x.shape))
       return rows, x.max(0, keepdim=True), x.max().reshape(1, 1).expand(1, 16)
-    self.assertEqual(check(stats, ref).verdict, EQUAL)
+    self.assertEqual(check(stats, ref, bh.Buffer((16, 16))).verdict, EQUAL)
 
   def test_transpose_widen_and_row_major(self):
-    @dsl.kernel(cores=1)
-    def transpose(x: bh.dram((2, 16, 16), dtypes.bf16)):
-      return x.read().unpack_dst(T=True).pack(layout=bh.ROW_MAJOR)
-    self.assertEqual(check(transpose, lambda x: x.permute(2, 0, 1).reshape(16, 32)).verdict, EQUAL)
+    @bh.kernel(cores=1)
+    def transpose(g, x):
+      return x.read().T.pack(layout=bh.ROW_MAJOR)
+    self.assertEqual(check(transpose, lambda x: x.permute(2, 0, 1).reshape(16, 32), bh.Buffer((2, 16, 16), dtypes.bf16)).verdict, EQUAL)
 
   def test_threshold_bug_detected(self):
-    @dsl.kernel(cores=1)
-    def bad_softplus(x: bh.dram((16, 16))):
-      v = x.read().unpack_dst()
-      return bh.where(v > 20., -999., (1. + v.exp()).log()).pack()
+    @bh.kernel(cores=1)
+    def bad_softplus(g, x):
+      v = x.read()
+      return (v > 20.).where(-999., (1. + v.exp()).log()).pack()
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(bad_softplus, lambda x: x.softplus(), probe=True)
+      check(bad_softplus, lambda x: x.softplus(), bh.Buffer((16, 16)), probe=True)
 
   def test_runtime_isolation(self):
-    code = ("import sys, tinybh.runtime, tinybh.compiler.dsl; "
+    code = ("import sys, tinybh.runtime, tinybh.compiler.authored; "
             "assert 'tinygrad' not in sys.modules and 'tinybh.verify' not in sys.modules")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -421,68 +416,68 @@ class TestSoundness(unittest.TestCase):
 
 class TestCollectivesVerify(unittest.TestCase):
   def test_multicast(self):
-    @dsl.kernel(cores=16)
-    def broadcast(x: bh.dram((16, 16, 16))):
-      out = bh.dram.empty(x)
-      v = x[bh.core.id].read()
-      b = v.multicast(to=bh.core.all, root=(0, 0))
-      out[bh.core.id] = (v.unpack_dst() + b.unpack_dst()).pack()
+    @bh.kernel(cores=16)
+    def broadcast(g, x):
+      out = g.dram(x)
+      v = x[g.core.id].read()
+      b = v.multicast(to=g.core.all, root=(0, 0))
+      out[g.core.id] = (v + b).pack()
       return out
-    self.assertEqual(check(broadcast, lambda x: x + x[:1]).verdict, EQUAL)
+    self.assertEqual(check(broadcast, lambda x: x + x[:1], bh.Buffer((16, 16, 16))).verdict, EQUAL)
 
   def test_send_partner_swap(self):
-    @dsl.kernel(cores=20)
-    def swap(x: bh.dram((20, 16, 16))):
-      out = bh.dram.empty(x)
-      v = x[bh.core.id].read()
-      p = v.send(to=((bh.core.x + 1) % 2, bh.core.y))
-      out[bh.core.id] = (v.unpack_dst() - p.unpack_dst()).pack()
+    @bh.kernel(cores=20)
+    def swap(g, x):
+      out = g.dram(x)
+      v = x[g.core.id].read()
+      p = v.send(to=((g.core.x + 1) % 2, g.core.y))
+      out[g.core.id] = (v - p).pack()
       return out
-    check(swap, lambda x: x - Tensor.cat(x[10:], x[:10], dim=0), probe=True)
+    check(swap, lambda x: x - Tensor.cat(x[10:], x[:10], dim=0), bh.Buffer((20, 16, 16)), probe=True)
 
   def test_gather_ksplit(self):
-    @dsl.kernel(cores=80)
-    def split(x: bh.dram((8, 16, 16), dtypes.bf16), w: bh.dram((8, 10, 16, 16), dtypes.bf16)):
-      out = bh.dram.empty((10, 16, 16))
-      a, b = x[bh.core.x].read(), w[bh.core.x, bh.core.y].read()
-      part = bh.zeros((16, 16)).mvmul(a.unpack_b(), b.unpack_a()).pack()
-      g = part.gather(root=(0, bh.core.y), at=bh.core.x, count=8)
-      with bh.when(bh.core.x == 0):
-        tot = bh.zeros((16, 16))
-        for k in bh.loop(8): tot += g[k].unpack_dst()
-        out[bh.core.y] = tot.pack()
+    @bh.kernel(cores=80)
+    def split(g, x, w):
+      out = g.dram((10, 16, 16))
+      a, b = x[g.core.x].read(), w[g.core.x, g.core.y].read()
+      part = a.matmul(b).pack()
+      parts = part.gather(root=(0, g.core.y), at=g.core.x, count=8)
+      with g.when(g.core.x == 0):
+        k = g.range(8)
+        tot = parts[k].sum(k)
+        out[g.core.y] = tot.pack()
       return out
     def ref(x, w):
       return x.permute(1, 0, 2).reshape(16, 128) @ w.permute(1, 0, 2, 3).reshape(10, 128, 16)
-    self.assertEqual(check(split, ref).verdict, EQUAL)
+    self.assertEqual(check(split, ref, bh.Buffer((8, 16, 16), dtypes.bf16), bh.Buffer((8, 10, 16, 16), dtypes.bf16)).verdict, EQUAL)
 
   def test_looped_send_gather_multicast(self):
-    @dsl.kernel(cores=10)
-    def looped(x: bh.dram((4, 10, 16, 16))):
-      out = bh.dram.empty(x)
-      for t in bh.loop(4):
-        v = x[t, bh.core.id].read()
-        p = v.send(to=(0, (bh.core.y + 1) % 10), source=(0, (bh.core.y + 9) % 10))
-        g = p.gather(root=(0, 0), at=bh.core.y, count=10)
-        total = bh.zeros((16, 16))
-        for k in bh.loop(10): total += g[k].unpack_dst()
-        b = total.pack().multicast(to=bh.core.all, root=(0, 0))
-        out[t, bh.core.id] = (p.unpack_dst() + b.unpack_dst()).pack()
+    @bh.kernel(cores=10)
+    def looped(g, x):
+      out = g.dram(x)
+      for t in g.loop(4):
+        v = x[t, g.core.id].read()
+        p = v.send(to=(0, (g.core.y + 1) % 10), source=(0, (g.core.y + 9) % 10))
+        parts = p.gather(root=(0, 0), at=g.core.y, count=10)
+        k = g.range(10)
+        total = parts[k].sum(k)
+        b = total.pack().multicast(to=g.core.all, root=(0, 0))
+        out[t, g.core.id] = (p + b).pack()
       return out
     def ref(x):
       p = Tensor.cat(x[:, 9:10], x[:, :9], dim=1)
       return p + p.sum(1, keepdim=True)
-    self.assertEqual(check(looped, ref, probe=True).verdict, PROBED_OK)
+    self.assertEqual(check(looped, ref, bh.Buffer((4, 10, 16, 16)), probe=True).verdict, PROBED_OK)
 
   def test_gather_wrong_slot(self):
-    @dsl.kernel(cores=10)
-    def bad(x: bh.dram((10, 16, 16))):
-      out = bh.dram.empty((16, 16))
-      g = x[bh.core.id].read().gather(root=(0, 0), at=9 - bh.core.id, count=10)
-      with bh.when(bh.core.id == 0): out[...] = g[0]
+    @bh.kernel(cores=10)
+    def bad(g, x):
+      out = g.dram((16, 16))
+      parts = x[g.core.id].read().gather(root=(0, 0), at=9 - g.core.id, count=10)
+      with g.when(g.core.id == 0): out[...] = parts[0]
       return out
     with self.assertRaisesRegex(ValueError, "DIFFERENT.*COUNTEREXAMPLE"):
-      check(bad, lambda x: x[0], probe=True)
+      check(bad, lambda x: x[0], bh.Buffer((10, 16, 16)), probe=True)
 
 
 if __name__ == "__main__":

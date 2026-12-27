@@ -19,83 +19,101 @@ _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtyp
 
 @cache
 def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mcast):
-  dt_w, dt_o = _DT[w_dt], _DT[out_dt]
+  dt_o = _DT[out_dt]
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gemv_dual(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
+    def gemv_dual(graph, x, W):
       nb, _, K, _ = W.tiles
-      out = b.dram.empty((nb, 4, 1, 16), dt_o)
-      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      out = graph.dram((nb, 4, 1, 16), dt_o)
+      grp = graph.core.all if (hoist_mcast and cores > 1) else None
       x_l1 = (x.multicast(to=grp) if grp else x.read())
-      for j in b.shard(nb):
+      for j in graph.shard(nb):
         g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
-        for s in b.loop(K // slab):
+        for s, state in graph.loop(K // slab, carry=dict(g=g, u=u)):
+          g, u = state.g, state.u
           k0 = s * slab
           wg = W[j, 0, k0 : k0 + slab].read(depth=stages)
           wu = W[j, 1, k0 : k0 + slab].read(depth=stages)
-          for k in b.loop(slab):
+          for k, inner in graph.loop(slab, carry=dict(g=g, u=u)):
+            g, u = inner.g, inner.u
             kk = k0 + k
-            xb = x_l1[kk // 4, kk % 4].unpack_b()
-            g.mvmul(xb, wg[k].unpack_a(), fidelity=fidelity)
-            u.mvmul(xb, wu[k].unpack_a(), fidelity=fidelity)
-        out[j] = (b.silu(g) * u).pack(dtype=dt_o)
+            xb = x_l1[kk // 4, kk % 4]
+            g = g + xb.matmul(wg[k], fidelity=fidelity)
+            u = u + xb.matmul(wu[k], fidelity=fidelity)
+            inner.next(g=g, u=u)
+          state.next(**inner.result)
+        g, u = state.g, state.u
+        out[j] = (g.silu() * u).pack(dtype=dt_o)
       return out
     return gemv_dual
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gemv_res(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), dtypes.f32)):
+    def gemv_res(graph, x, W, res):
       nb, K, _ = W.tiles
       out = res
-      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      grp = graph.core.all if (hoist_mcast and cores > 1) else None
       x_l1 = (x.multicast(to=grp) if grp else x.read())
-      for j in b.shard(nb):
+      for j in graph.shard(nb):
         acc = b.zeros((4, 1, 16))
-        for s in b.loop(K // slab):
+        for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
+          acc = state.acc
           k0 = s * slab
           ws = W[j, k0 : k0 + slab].read(depth=stages)
-          for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
-        out[j] = (acc + res[j].read().unpack_dst()).pack()
+          for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+            inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+          state.next(acc=inner.acc)
+        acc = state.acc
+        out[j] = (acc + res[j].read()).pack()
       return out
     return gemv_res
 
   if mode == "ksplit":
     # K-split GEMV across `cores` (gather into (0, 0)), like ba_proj!
     @b.kernel(cores=cores)
-    def gemv_ksplit(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("K", 4, 16, 16), dt_w)):
+    def gemv_ksplit(graph, x, W):
       K = W.tiles[0]
       k_per = K // cores
       b_per = k_per // 4
-      out = b.dram.empty((1, 4, 1, 16), dt_o)
-      c = b.core.id
+      out = graph.dram((1, 4, 1, 16), dt_o)
+      c = graph.core.id
       x_l1 = x[c * b_per : c * b_per + b_per].read()
       k0_c = c * k_per
       acc = b.zeros((4, 1, 16))
-      for s in b.loop(k_per // slab):
+      for s, state in graph.loop(k_per // slab, carry=dict(acc=acc)):
+        acc = state.acc
         k0 = s * slab
         ws = W[k0_c + k0 : k0_c + k0 + slab].read(depth=stages)
-        for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+        for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+          inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+        state.next(acc=inner.acc)
+      acc = state.acc
       g = acc.pack().gather(root=(0, 0), at=c, count=cores)
-      with b.when(c == 0):
+      with graph.when(c == 0):
         tot = b.zeros((4, 1, 16))
-        for i in b.loop(cores): tot += g[i].unpack_dst()
+        for i, state in graph.loop(cores, carry=dict(tot=tot)): state.next(tot=state.tot + g[i])
+        tot = state.tot
         out[0] = tot.pack(dtype=dt_o)
       return out
     return gemv_ksplit
 
   @b.kernel(cores=cores)
-  def gemv_basic(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
+  def gemv_basic(graph, x, W):
     nb, K, _ = W.tiles
-    out = b.dram.empty((nb, 4, 1, 16), dt_o)
-    grp = b.core.all if (hoist_mcast and cores > 1) else None
+    out = graph.dram((nb, 4, 1, 16), dt_o)
+    grp = graph.core.all if (hoist_mcast and cores > 1) else None
     x_l1 = (x.multicast(to=grp) if grp else x.read())
-    for j in b.shard(nb):
+    for j in graph.shard(nb):
       acc = b.zeros((4, 1, 16))
-      for s in b.loop(K // slab):
+      for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
+        acc = state.acc
         k0 = s * slab
         ws = W[j, k0 : k0 + slab].read(depth=stages)
-        for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+        for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+          inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+        state.next(acc=inner.acc)
+      acc = state.acc
       out[j] = acc.pack(dtype=dt_o)
     return out
   return gemv_basic
@@ -176,32 +194,32 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
   d = _DT[dt]
   if mode == "zero":
     @b.kernel(cores=cores)
-    def wu_zero(buf: b.Buffer):
+    def wu_zero(graph, buf):
       out = buf
-      z = b.zeros((faces, face_rows, 16)).pack(dtype=d)
-      for i in b.shard(buf.tiles[0]):
+      z = graph.eval(b.zeros((faces, face_rows, 16))).pack(dtype=d)
+      for i in graph.shard(buf.tiles[0]):
         out[i] = z
       return out
     return wu_zero
 
   if mode == "fill":
     @b.kernel(cores=cores)
-    def wu_fill(buf):
-      out = b.dram.empty((*buf.tiles, face_rows, 16), d)
-      z = (b.zeros((faces, face_rows, 16)) + 0.5).pack(dtype=d)
-      for i in b.shard(buf.tiles[0]):
+    def wu_fill(graph, buf):
+      out = graph.dram((*buf.tiles, face_rows, 16), d)
+      z = graph.eval(b.full((faces, face_rows, 16), 0.5)).pack(dtype=d)
+      for i in graph.shard(buf.tiles[0]):
         out[i] = z
       return out
     return wu_fill
 
   # In-place dram.update multi-tap RMW (conv/state-update style)
   @b.kernel(cores=cores)
-  def wu_rmw(buf, w):
+  def wu_rmw(graph, buf, w):
     out = buf
     w_l1 = (w.multicast() if cores > 1 else w.read())
-    for i in b.shard(buf.tiles[0]):
-      cur = buf[i].read(depth=stages).unpack_dst()
-      out[i] = (cur * w_l1.unpack_dst() + 0.125).pack(dtype=d)
+    for i in graph.shard(buf.tiles[0]):
+      cur = buf[i].read(depth=stages)
+      out[i] = (cur * w_l1 + 0.125).pack(dtype=d)
     return out
   return wu_rmw
 
@@ -255,70 +273,78 @@ def write_update_groups(seed=611, count=60):
 
 @cache
 def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
-  dt_w = _DT[w_dt]
   if kind == "dyn_attend":
     @b.kernel(cores=cores)
-    def dyn_attend(q: b.dram((cores, 4, 1, 16), dtypes.bf16), kc: b.dram(("max_blk", 4, 16, 16), dtypes.bf16), vc: b.dram(("max_blk", 4, 16, 16), dtypes.bf16), pos: dtypes.i32[0:2048]):
+    def dyn_attend(graph, q, kc, vc):
+      pos = graph.param("pos", 0, 2048)
       max_blk = kc.tiles[0]
-      out = b.dram.empty((cores, 4, 1, 16), dtypes.bf16)
-      qb = q[b.core.id].read()
+      out = graph.dram((cores, 4, 1, 16), dtypes.bf16)
+      qb = q[graph.core.id].read()
       n_blk = (pos // 16 + 1).clamp(1, max_blk)
       m, l, o = b.full((1, 16), -1e30), b.zeros((1, 16)), b.zeros((4, 1, 16))
-      for blk in b.loop(n_blk):
+      for blk, state in graph.loop(n_blk, carry=dict(m=m, l=l, o=o)):
+        m, l, o = state.m, state.l, state.o
         kb = kc[blk].read(depth=stages)
         dot = b.zeros((1, 16))
-        for d in b.loop(4): dot.mvmul(qb[d].unpack_b(), kb[d].unpack_a(T=True), fidelity=2)
-        peak = b.maximum(m, dot.max(over=b.cols))
-        alpha, prob = b.exp(m - peak), b.exp(dot - peak)
-        m.set(peak)
-        l.set(l * alpha + prob.sum(over=b.cols))
-        pb = prob.pack(dtype=dtypes.bf16).unpack_b()
+        for d, inner in graph.loop(4, carry=dict(dot=dot)): inner.next(dot=inner.dot + qb[d].matmul(kb[d].T, fidelity=2))
+        dot = inner.dot
+        peak = m.maximum(dot.max(over=b.cols))
+        alpha, prob = (m - peak).exp(), (dot - peak).exp()
+        m = peak
+        l = l * alpha + prob.sum(over=b.cols)
+        pb = prob.pack(dtype=dtypes.bf16)
         vb = vc[blk].read(depth=stages)
-        o *= alpha
-        o.mvmul(pb, vb.unpack_a(), fidelity=2)
-      out[b.core.id] = (o / l).pack(dtype=dtypes.bf16)
+        o = o * alpha
+        o = o + pb.matmul(vb, fidelity=2)
+        state.next(m=m, l=l, o=o)
+      m, l, o = state.m, state.l, state.o
+      out[graph.core.id] = (o / l).pack(dtype=dtypes.bf16)
       return out
     return dyn_attend
 
   if kind == "scalar_moe":
     # Runtime scalar() expert lookup + BFP4/BFP8/BF16 GEMV (Inkling MoE style!)
     @b.kernel(cores=cores)
-    def scalar_moe(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram((16, "K", 4, 16, 16), dt_w), ids: b.dram((1, 1, 16), dtypes.i32)):
+    def scalar_moe(graph, x, W, ids):
       K = W.tiles[1]
-      out = b.dram.empty((cores, 4, 1, 16), dtypes.f32)
+      out = graph.dram((cores, 4, 1, 16), dtypes.f32)
       x_l1 = (x.multicast() if cores > 1 else x.read())
       id_l1 = (ids[0].multicast() if cores > 1 else ids[0].read())
       acc = b.zeros((4, 1, 16))
       for ei in range(n_exp):
-        exp_id = id_l1.scalar(ei, clamp=(0, 15))
-        for k in b.loop(K):
+        exp_id = id_l1.scalar(ei)
+        for k, state in graph.loop(K, carry=dict(acc=acc)):
+          acc = state.acc
           w = W[exp_id, k].read(depth=stages)
-          acc.mvmul(x_l1[k // 4, k % 4].unpack_b(), w.unpack_a(), fidelity=1 if w_dt == "bfp4" else 2)
-      out[b.core.id] = acc.pack()
+          acc = acc + x_l1[k // 4, k % 4].matmul(w, fidelity=1 if w_dt == "bfp4" else 2)
+          state.next(acc=acc)
+        acc = state.acc
+      out[graph.core.id] = acc.pack()
       return out
     return scalar_moe
 
   if kind == "fp8_stream":
     @b.kernel(cores=cores)
-    def fp8_stream(x: b.dram(("nt", "f", 16, 16), dtypes.fp8e4m3)):
+    def fp8_stream(graph, x):
       nt, f = x.tiles
-      out = b.dram.empty((nt, f, 16, 16), dtypes.fp8e4m3)
-      for i in b.shard(nt):
-        v = x[i].read(depth=stages).unpack_dst()
-        out[i] = (b.silu(v) + 0.125).pack(dtype=dtypes.fp8e4m3)
+      out = graph.dram((nt, f, 16, 16), dtypes.fp8e4m3)
+      for i in graph.shard(nt):
+        v = x[i].read(depth=stages)
+        out[i] = (v.silu() + 0.125).pack(dtype=dtypes.fp8e4m3)
       return out
     return fp8_stream
 
   # param_branch: runtime scalar branch + sparse dram.update (embed_token / kv_cache_append style)
   @b.kernel(cores=cores)
-  def param_branch(table: b.dram((256, cores, 4, 1, 16), dtypes.bf16), h: b.dram((cores, 4, 1, 16), dtypes.f32), tok: dtypes.i32[0:256]):
+  def param_branch(graph, table, h):
+    tok = graph.param("tok", 0, 256)
     out = h
-    c = b.core.id
+    c = graph.core.id
     t = tok.clamp(0, 255)
-    with b.when(tok < 128):
-      out[c] = (table[t, c].read(depth=stages).unpack_dst() + h[c].read().unpack_dst()).pack()
-    with b.when(tok >= 128):
-      out[c] = table[t, c].read(depth=stages).unpack_dst().pack()
+    with graph.when(tok < 128):
+      out[c] = (table[t, c].read(depth=stages) + h[c].read()).pack()
+    with graph.when(tok >= 128):
+      out[c] = table[t, c].read(depth=stages).pack()
     return out
   return param_branch
 
@@ -331,9 +357,8 @@ def _rt_params(r):
       b.Buffer((r["cores"], 4, 1, 16), dtypes.bf16),
       b.Buffer((r["max_blk"], 4, 16, 16), dtypes.bf16),
       b.Buffer((r["max_blk"], 4, 16, 16), dtypes.bf16),
-      pos,
     ]
-    return k, args, {}
+    return k, args, dict(pos=pos)
   if r["kind"] == "scalar_moe":
     args = [
       b.Buffer((r["K"] // 4, 4, 1, 16), dtypes.bf16),
@@ -344,7 +369,7 @@ def _rt_params(r):
   if r["kind"] == "fp8_stream":
     return k, [b.Buffer((r["nt"], r["faces"], 16, 16), dtypes.fp8e4m3)], {}
   tok = r["params"]["tok"]
-  return k, [b.Buffer((256, r["cores"], 4, 1, 16), dtypes.bf16), b.Buffer((r["cores"], 4, 1, 16), dtypes.f32), tok], {}
+  return k, [b.Buffer((256, r["cores"], 4, 1, 16), dtypes.bf16), b.Buffer((r["cores"], 4, 1, 16), dtypes.f32)], dict(tok=tok)
 
 
 def runtime_groups(seed=621, count=90):
@@ -395,45 +420,49 @@ def _make_eth_bench(cores, kind, dt, w_dt, face_rows, faces, rounds, stages, sla
   d = _DT[dt]
   if kind == "pure":
     @b.kernel(cores=cores)
-    def eth_pure(x):
-      out = b.dram.empty((*x.tiles, face_rows, 16), d)
-      loc = x[b.core.id].read(depth=stages)
-      acc = loc.unpack_dst()
+    def eth_pure(graph, x):
+      out = graph.dram((*x.tiles, face_rows, 16), d)
+      loc = x[graph.core.id].read(depth=stages)
+      acc = loc
       for _ in range(rounds):
         peer = loc.exchange()
-        acc = acc + peer.unpack_dst()
-      out[b.core.id] = acc.pack(dtype=d)
+        acc = acc + peer
+      out[graph.core.id] = acc.pack(dtype=d)
       return out
     return eth_pure
 
   if kind == "stream":
     @b.kernel(cores=cores)
-    def eth_stream(x):
+    def eth_stream(graph, x):
       _, trips, _ = x.tiles
-      out = b.dram.empty((*x.tiles, face_rows, 16), d)
-      for i in b.loop(trips):
-        loc = x[b.core.id, i].read(depth=stages)
+      out = graph.dram((*x.tiles, face_rows, 16), d)
+      for i in graph.loop(trips):
+        loc = x[graph.core.id, i].read(depth=stages)
         peer = loc.exchange()
-        out[b.core.id, i] = b.silu(loc.unpack_dst() + peer.unpack_dst()).pack(dtype=d)
+        out[graph.core.id, i] = (loc + peer).silu().pack(dtype=d)
       return out
     return eth_stream
 
   # Fused TP=2 GEMV + Ethernet AllReduce + dram.update(res)
-  dt_w = _DT[w_dt]
   @b.kernel(cores=cores)
-  def eth_gemv_ar(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram((cores, "K", 4, 16, 16), dt_w), res: b.dram((cores, 4, 1, 16), dtypes.f32)):
+  def eth_gemv_ar(graph, x, W, res):
     K = W.tiles[1]
     out = res
-    c = b.core.id
+    c = graph.core.id
     x_l1 = (x.multicast() if cores > 1 else x.read())
     acc = b.zeros((4, 1, 16))
-    for s in b.loop(K // slab):
+    for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
+      acc = state.acc
       k0 = s * slab
       ws = W[c, k0 : k0 + slab].read(depth=stages)
-      for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+      for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+        inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+      acc = inner.acc
+      state.next(acc=acc)
+    acc = state.acc
     local = acc.pack()
     peer = local.exchange()
-    out[c] = (local.unpack_dst() + peer.unpack_dst() + res[c].read().unpack_dst()).pack()
+    out[c] = (local + peer + res[c].read()).pack()
     return out
   return eth_gemv_ar
 
@@ -508,9 +537,11 @@ def _weird_unseen_params(r):
   if op == "qwen_gemv_bfp4":
     return q.make_gemv(128, slab=16, fidelity=1), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((128, 320, 4, 16, 16), dtypes.bfp4)], {}
   if op == "qwen_gemv_res_tp1":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=1), [
+      b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
   if op == "qwen_gemv_res_tp2_eth":
-    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
+    return q.make_gemv_res(80, slab=16, fidelity=2, tp=2), [
+      b.Buffer((96, 4, 1, 16), dtypes.bf16), b.Buffer((80, 384, 4, 16, 16), dtypes.bfp8), b.Buffer((80, 4, 1, 16), dtypes.f32)], {}
   if op == "qwen_ba_proj":
     return q.make_ba_proj(320, k_splits=10, slab=16), [b.Buffer((80, 4, 1, 16), dtypes.bf16), b.Buffer((2, 320, 4, 16, 16), dtypes.bf16)], {}
   if op == "qwen_swiglu_gu_bfp4":
@@ -518,20 +549,18 @@ def _weird_unseen_params(r):
   if op == "qwen_qk_partial_rope":
     return q.make_qk_centered_partial_rope(24, 4, 16, 2), [
       b.Buffer((56 * 4, 4, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32),
-      b.Buffer((256, 2, 1, 16), dtypes.f32), b.Buffer((256, 2, 1, 16), dtypes.f32), r["params"]["pos"],
-    ], {}
+      b.Buffer((256, 2, 1, 16), dtypes.f32), b.Buffer((256, 2, 1, 16), dtypes.f32),
+    ], dict(pos=r["params"]["pos"])
   if op == "qwen_kv_cache_append":
     return q.make_kv_cache_append(24, 4, 16), [
       b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16), b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16),
       b.Buffer((28, 4, 4, 1, 16), dtypes.bf16), b.Buffer((56 * 4, 4, 1, 16), dtypes.f32),
-      b.Buffer((16, 16, 16), dtypes.f32), r["params"]["pos"],
-    ], {}
+    ], dict(pos=r["params"]["pos"])
   if op == "qwen_gqa_attend":
     return q.make_gqa_gated_attend(24, 4, 16, dynamic_blocks=True), [
       b.Buffer((28, 4, 4, 1, 16), dtypes.bf16), b.Buffer((56 * 4, 4, 1, 16), dtypes.f32),
       b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16), b.Buffer((64, 4, 4, 4, 16, 16), dtypes.bf16),
-      b.Buffer((17, 1, 16), dtypes.f32), r["params"]["pos"],
-    ], {}
+    ], dict(pos=r["params"]["pos"])
   if op == "qwen_gdn_conv4":
     return q.make_gdn_conv4_decode(80), [
       b.Buffer((256, 4, 1, 16), dtypes.f32), b.Buffer((3, 160, 4, 1, 16), dtypes.f32), b.Buffer((160, 4, 4, 1, 16), dtypes.f32),
@@ -539,7 +568,7 @@ def _weird_unseen_params(r):
   if op == "qwen_gdn_state_dec":
     return q.make_gdn_state_decode(16, 48, 8, 8), [
       b.Buffer((48, 8, 8, 16, 16), dtypes.f32), b.Buffer((160, 4, 1, 16), dtypes.f32), b.Buffer((2, 4, 1, 16), dtypes.f32),
-      b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((16, 1, 16), dtypes.f32),
+      b.Buffer((4, 1, 16), dtypes.f32), b.Buffer((4, 1, 16), dtypes.f32),
     ], {}
   if op == "qwen_gdn_gated_rms":
     return q.make_gdn_gated_rms(48, 8, 160), [
@@ -548,12 +577,12 @@ def _weird_unseen_params(r):
   if op == "qwen_zero_tiles":
     return q.zero_tiles, [b.Buffer((16384, 16, 16), dtypes.f32)], {}
   if op == "inkling_kv_attend":
-    return ink.kv_attend_kernel(24, 4), [
+    return ink.kv_attend_kernel(24, 4).specialize(global_attn=False), [
       b.Buffer((72, 2, 4, 1, 16), dtypes.f32), b.Buffer((24, 2, 4, 1, 16), dtypes.f32),
       b.Buffer((24, 1, 16), dtypes.f32), b.Buffer((16, 64, 16, 16), dtypes.bf16),
       b.Buffer((1024, 1, 16), dtypes.f32), b.Buffer((8, 64, 2, 8, 16, 16), dtypes.bf16),
-      b.Buffer((24, 2, 4, 1, 16), dtypes.bf16), r["params"]["pos"],
-    ], dict(global_attn=False)
+      b.Buffer((24, 2, 4, 1, 16), dtypes.bf16),
+    ], dict(pos=r["params"]["pos"])
   raise ValueError(f"unknown weird_unseen op {op}")
 
 

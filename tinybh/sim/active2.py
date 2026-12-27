@@ -20,59 +20,72 @@ _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "bfp4": dtyp
 
 @cache
 def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mcast):
-  dt_w, dt_o = _DT[w_dt], _DT[out_dt]
+  dt_o = _DT[out_dt]
 
   if mode == "res":
     @b.kernel(cores=cores)
-    def gv_res(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w), res: b.dram(("nb", 4, 1, 16), dtypes.f32)):
+    def gv_res(graph, x, W, res):
       nb, K, _ = W.tiles
       out = res
-      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      grp = graph.core.all if (hoist_mcast and cores > 1) else None
       x_l1 = x.multicast(to=grp) if grp else x.read()
-      for j in b.shard(nb):
+      for j in graph.shard(nb):
         acc = b.zeros((4, 1, 16))
-        for s in b.loop(K // slab):
+        for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
+          acc = state.acc
           k0 = s * slab
           ws = W[j, k0 : k0 + slab].read(depth=stages)
-          for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
-        out[j] = (acc + res[j].read().unpack_dst()).pack()
+          for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+            inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+          state.next(acc=inner.acc)
+        acc = state.acc
+        out[j] = (acc + res[j].read()).pack()
       return out
     return gv_res
 
   if mode == "dual":
     @b.kernel(cores=cores)
-    def gv_dual(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", 2, "K", 4, 16, 16), dt_w)):
+    def gv_dual(graph, x, W):
       nb, _, K, _ = W.tiles
-      out = b.dram.empty((nb, 4, 1, 16), dt_o)
-      grp = b.core.all if (hoist_mcast and cores > 1) else None
+      out = graph.dram((nb, 4, 1, 16), dt_o)
+      grp = graph.core.all if (hoist_mcast and cores > 1) else None
       x_l1 = x.multicast(to=grp) if grp else x.read()
-      for j in b.shard(nb):
+      for j in graph.shard(nb):
         g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
-        for s in b.loop(K // slab):
+        for s, state in graph.loop(K // slab, carry=dict(g=g, u=u)):
+          g, u = state.g, state.u
           k0 = s * slab
           wg = W[j, 0, k0 : k0 + slab].read(depth=stages)
           wu = W[j, 1, k0 : k0 + slab].read(depth=stages)
-          for k in b.loop(slab):
+          for k, inner in graph.loop(slab, carry=dict(g=g, u=u)):
+            g, u = inner.g, inner.u
             kk = k0 + k
-            xb = x_l1[kk // 4, kk % 4].unpack_b()
-            g.mvmul(xb, wg[k].unpack_a(), fidelity=fidelity)
-            u.mvmul(xb, wu[k].unpack_a(), fidelity=fidelity)
-        out[j] = (b.silu(g) * u).pack(dtype=dt_o)
+            xb = x_l1[kk // 4, kk % 4]
+            g = g + xb.matmul(wg[k], fidelity=fidelity)
+            u = u + xb.matmul(wu[k], fidelity=fidelity)
+            inner.next(g=g, u=u)
+          state.next(**inner.result)
+        g, u = state.g, state.u
+        out[j] = (g.silu() * u).pack(dtype=dt_o)
       return out
     return gv_dual
 
   @b.kernel(cores=cores)
-  def gv_basic(x: b.dram(("k_blk", 4, 1, 16), dtypes.bf16), W: b.dram(("nb", "K", 4, 16, 16), dt_w)):
+  def gv_basic(graph, x, W):
     nb, K, _ = W.tiles
-    out = b.dram.empty((nb, 4, 1, 16), dt_o)
-    grp = b.core.all if (hoist_mcast and cores > 1) else None
+    out = graph.dram((nb, 4, 1, 16), dt_o)
+    grp = graph.core.all if (hoist_mcast and cores > 1) else None
     x_l1 = x.multicast(to=grp) if grp else x.read()
-    for j in b.shard(nb):
+    for j in graph.shard(nb):
       acc = b.zeros((4, 1, 16))
-      for s in b.loop(K // slab):
+      for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
+        acc = state.acc
         k0 = s * slab
         ws = W[j, k0 : k0 + slab].read(depth=stages)
-        for k in b.loop(slab): acc.mvmul(x_l1[(k0 + k) // 4, (k0 + k) % 4].unpack_b(), ws[k].unpack_a(), fidelity=fidelity)
+        for k, inner in graph.loop(slab, carry=dict(acc=acc)):
+          inner.next(acc=inner.acc + x_l1[(k0 + k) // 4, (k0 + k) % 4].matmul(ws[k], fidelity=fidelity))
+        state.next(acc=inner.acc)
+      acc = state.acc
       out[j] = acc.pack(dtype=dt_o)
     return out
   return gv_basic
@@ -148,26 +161,30 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
     # Generic 2-pass cross-core reduction (like rmsnorm/layernorm/mean-std):
     # each core reduces its slice -> gather to (0,0) -> root reduces -> noc.broadcast back -> apply!
     @b.kernel(cores=cores)
-    def gb_norm(X, W):
-      out = b.dram.empty((cores, trips, faces, face_rows, 16), d)
-      c = b.core.id
+    def gb_norm(graph, X, W):
+      out = graph.dram((cores, trips, faces, face_rows, 16), d)
+      c = graph.core.id
       # Pass 1: local sum of squares (cache in L1 if trips <= 2 else re-read)
       s_acc = b.zeros((faces, face_rows, 16))
-      for t in b.loop(trips):
-        v = X[c, t].read(depth=stages).unpack_dst()
-        s_acc += v * v
+      for t, state in graph.loop(trips, carry=dict(s_acc=s_acc)):
+        s_acc = state.s_acc
+        v = X[c, t].read(depth=stages)
+        s_acc = s_acc + v * v
+        state.next(s_acc=s_acc)
+      s_acc = state.s_acc
       part = s_acc.sum(over=b.cols).pack(dtype=dtypes.f32)
       g = part.gather(root=(0, 0), at=c, count=cores)
-      with b.when(c == 0):
+      with graph.when(c == 0):
         tot = b.zeros((faces, face_rows, 16))
-        for i in b.loop(cores): tot += g[i].unpack_dst()
-        scale_l1 = b.rsqrt(tot * (1.0 / (cores * trips * 16.0)) + 1e-5).pack(dtype=dtypes.f32)
+        for i, state in graph.loop(cores, carry=dict(tot=tot)): state.next(tot=state.tot + g[i])
+        tot = state.tot
+        scale_l1 = (tot * (1.0 / (cores * trips * 16.0)) + 1e-5).rsqrt().pack(dtype=dtypes.f32)
       # Broadcast root scalar back to all cores!
       sc_all = scale_l1.multicast(noc=noc_id)
-      for t in b.loop(trips):
+      for t in graph.loop(trips):
         xl = X[c, t].read(depth=stages)
         wl = W[c, t].read(depth=stages)
-        y = xl.unpack_dst() * sc_all.unpack_dst().bcast(row=0) * (wl.unpack_dst() + 1.0)
+        y = xl * sc_all.bcast(row=0) * (wl + 1.0)
         out[c, t] = y.pack(dtype=d)
       return out
     return gb_norm
@@ -175,47 +192,59 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
   if mode == "gather_ksplit":
     # Generic K-split MVMUL / dot-product reduction gathered to root (0,0) (like small-out GEMV / projections)
     @b.kernel(cores=cores)
-    def gb_ksplit(X, W):
-      out = b.dram.empty((1, faces, face_rows, 16), d)
-      c = b.core.id
+    def gb_ksplit(graph, X, W):
+      out = graph.dram((1, faces, face_rows, 16), d)
+      c = graph.core.id
       acc = b.zeros((faces, face_rows, 16))
-      for t in b.loop(trips): acc.mvmul(X[c, t].read(depth=stages).unpack_b(), W[c, t].read(depth=stages).unpack_a(), fidelity=1)
+      for t, state in graph.loop(trips, carry=dict(acc=acc)):
+        state.next(acc=state.acc + X[c, t].read(depth=stages).matmul(W[c, t].read(depth=stages), fidelity=1))
+      acc = state.acc
       part = acc.pack(dtype=dtypes.f32)
       g = part.gather(root=(0, 0), at=c, count=cores)
-      with b.when(c == 0):
+      with graph.when(c == 0):
         tot = b.zeros((faces, face_rows, 16))
-        for i in b.loop(cores): tot += g[i].unpack_dst()
+        for i, state in graph.loop(cores, carry=dict(tot=tot)): state.next(tot=state.tot + g[i])
+        tot = state.tot
         out[0] = tot.pack(dtype=d)
       return out
     return gb_ksplit
 
   # mode == "gather_softmax": cross-core max + exp + sum (like CE/vocab merge across cores!)
   @b.kernel(cores=cores)
-  def gb_softmax(X):
-    out_m = b.dram.empty((1, faces, face_rows, 16), dtypes.f32)
-    out_s = b.dram.empty((1, faces, face_rows, 16), dtypes.f32)
-    c = b.core.id
+  def gb_softmax(graph, X):
+    out_m = graph.dram((1, faces, face_rows, 16), dtypes.f32)
+    out_s = graph.dram((1, faces, face_rows, 16), dtypes.f32)
+    c = graph.core.id
     m_loc = b.full((faces, face_rows, 16), -100.0)
-    for t in b.loop(trips):
-      mc = X[c, t].read(depth=stages).unpack_dst().max(over=b.cols)
-      m_loc.set(b.where(mc > m_loc, mc, m_loc))
+    for t, state in graph.loop(trips, carry=dict(m_loc=m_loc)):
+      m_loc = state.m_loc
+      mc = X[c, t].read(depth=stages).max(over=b.cols)
+      m_loc = (mc > m_loc).where(mc, m_loc)
+      state.next(m_loc=m_loc)
+    m_loc = state.m_loc
     pm = m_loc.pack(dtype=dtypes.f32)
     gm = pm.gather(root=(0, 0), at=c, count=cores)
-    with b.when(c == 0):
+    with graph.when(c == 0):
       m_all = b.full((faces, face_rows, 16), -100.0)
-      for i in b.loop(cores):
-        mc = gm[i].unpack_dst()
-        m_all.set(b.where(mc > m_all, mc, m_all))
+      for i, state in graph.loop(cores, carry=dict(m_all=m_all)):
+        m_all = state.m_all
+        mc = gm[i]
+        m_all = (mc > m_all).where(mc, m_all)
+        state.next(m_all=m_all)
+      m_all = state.m_all
       m_l1 = m_all.pack(dtype=dtypes.f32)
       out_m[0] = m_l1
     m_bc = m_l1.multicast(noc=noc_id)
     s_loc = b.zeros((faces, face_rows, 16))
-    for t in b.loop(trips): s_loc += b.exp(X[c, t].read(depth=stages).unpack_dst() - m_bc.unpack_dst().bcast(row=0)).sum(over=b.cols)
+    for t, state in graph.loop(trips, carry=dict(s_loc=s_loc)):
+      state.next(s_loc=state.s_loc + (X[c, t].read(depth=stages) - m_bc.bcast(row=0)).exp().sum(over=b.cols))
+    s_loc = state.s_loc
     ps = s_loc.pack(dtype=dtypes.f32)
     gs = ps.gather(root=(0, 0), at=c, count=cores)
-    with b.when(c == 0):
+    with graph.when(c == 0):
       s_all = b.zeros((faces, face_rows, 16))
-      for i in b.loop(cores): s_all += gs[i].unpack_dst()
+      for i, state in graph.loop(cores, carry=dict(s_all=s_all)): state.next(s_all=state.s_all + gs[i])
+      s_all = state.s_all
       out_s[0] = s_all.pack(dtype=dtypes.f32)
     return out_m, out_s
   return gb_softmax
@@ -274,55 +303,62 @@ def gather_bcast_groups(seed=911, count=65):
 
 @cache
 def _make_deep_chunk_attn(cores, mode, unroll_k, hd_tiles, kv_dt, stages, with_guard):
-  dt_kv = _DT[kv_dt]
 
   if mode == "multi_chunk_dec":
     # Unrolled multi-chunk online softmax decode (creates N=150..350 nodes & 50..100 SYNCs, like kv_attend!)
     @b.kernel(cores=cores)
-    def deep_dec(Q, K_cache, V_cache, pos: dtypes.i32[1:513]):
-      out = b.dram.empty((cores, hd_tiles, 1, 16), dtypes.f32)
+    def deep_dec(graph, Q, K_cache, V_cache):
+      pos = graph.param("pos", 1, 513)
+      out = graph.dram((cores, hd_tiles, 1, 16), dtypes.f32)
       n_steps = (pos + 16 * unroll_k - 1) // (16 * unroll_k)
-      q_l1 = Q[b.core.id].read()
+      q_l1 = Q[graph.core.id].read()
       m, l, o = b.full((1, 16), -100.0), b.full((1, 16), 1e-6), b.zeros((hd_tiles, 1, 16))
-      for st_i in b.loop(n_steps):
+      for st_i, state in graph.loop(n_steps, carry=dict(m=m, l=l, o=o)):
+        m, l, o = state.m, state.l, state.o
         for u in range(unroll_k):
           blk = st_i * unroll_k + u
           kb = K_cache[blk].read(depth=stages)
           vb = V_cache[blk].read(depth=stages)
           sc = b.zeros((1, 16))
-          for d in b.loop(hd_tiles): sc.mvmul(q_l1[d].unpack_b(), kb[d].unpack_a(), fidelity=1)
+          for d, inner in graph.loop(hd_tiles, carry=dict(sc=sc)): inner.next(sc=inner.sc + q_l1[d].matmul(kb[d], fidelity=1))
+          sc = inner.sc
           if with_guard:
-            sc = b.where(blk * 16 < pos, sc, sc - 100.0)
+            sc = (blk * 16 < pos).where(sc, sc - 100.0)
           mc = sc.max(over=b.cols)
-          m_new = b.where(mc > m, mc, m)
-          alpha = b.exp(m - m_new)
-          p = b.exp(sc - m_new.bcast(row=0))
-          m.set(m_new)
-          l.set(l * alpha + p.sum(over=b.cols))
+          m_new = (mc > m).where(mc, m)
+          alpha = (m - m_new).exp()
+          p = (sc - m_new).exp()
+          m = m_new
+          l = l * alpha + p.sum(over=b.cols)
           p_l1 = p.pack(dtype=dtypes.bf16)
-          o *= alpha.bcast(row=0)
-          for d in b.loop(hd_tiles): o.mvmul(p_l1.unpack_b(), vb[d].unpack_a(), fidelity=1)
-      out[b.core.id] = (o * b.recip(l).bcast(row=0)).pack(dtype=dtypes.f32)
+          o = o * alpha
+          o = o + p_l1.matmul(vb, fidelity=1)
+        state.next(m=m, l=l, o=o)
+      m, l, o = state.m, state.l, state.o
+      out[graph.core.id] = (o * l.recip()).pack(dtype=dtypes.f32)
       return out
     return deep_dec
 
   # mode == "vocab_ce_part": 2D chunked vocab partial stats (M_chunks x V_chunks, row_max + exp + row_sum + 2 outputs!)
   @b.kernel(cores=cores)
-  def vocab_ce(Logits):
+  def vocab_ce(graph, Logits):
     n_rows, v_chunks, width = Logits.tiles
-    out_m = b.dram.empty((n_rows, 16, 16), dtypes.f32)
-    out_l = b.dram.empty((n_rows, 16, 16), dtypes.f32)
-    for r in b.shard(n_rows):
+    out_m = graph.dram((n_rows, 16, 16), dtypes.f32)
+    out_l = graph.dram((n_rows, 16, 16), dtypes.f32)
+    for r in graph.shard(n_rows):
       m, l = b.full((16, 16), -100.0), b.full((16, 16), 1e-6)
-      for vc in b.loop(v_chunks):
+      for vc, state in graph.loop(v_chunks, carry=dict(m=m, l=l)):
+        m, l = state.m, state.l
         blk = Logits[r, vc].read(depth=stages)
         for w in range(hd_tiles):
-          x_d = blk[w].unpack_dst()
+          x_d = blk[w]
           m_w = x_d.max(over=b.cols)
-          m_n = b.where(m_w > m, m_w, m)
-          a = b.exp(m - m_n)
-          m.set(m_n)
-          l.set(l * a + b.exp(x_d - m_n.bcast(row=0)).sum(over=b.cols))
+          m_n = (m_w > m).where(m_w, m)
+          a = (m - m_n).exp()
+          m = m_n
+          l = l * a + (x_d - m_n.bcast(row=0)).exp().sum(over=b.cols)
+        state.next(m=m, l=l)
+      m, l = state.m, state.l
       out_m[r] = m.pack(dtype=dtypes.f32)
       out_l[r] = l.pack(dtype=dtypes.f32)
     return out_m, out_l
@@ -338,8 +374,7 @@ def _deep_chunk_attn_params(r):
       b.Buffer((r["cores"], r["hd_tiles"], 1, 16), dtypes.bf16),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
       b.Buffer((r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv),
-      pos,
-    ], {}
+    ], dict(pos=pos)
   return k, [b.Buffer((r["n_rows"], r["kv_blks"], r["hd_tiles"], 16, 16), dt_kv)], {}
 
 
@@ -398,39 +433,43 @@ def deep_chunk_attn_groups(seed=921, count=55):
 
 @cache
 def _make_dtype_fpu(cores, mode, dt_in, dt_out, faces, face_rows, trips, fidelity, do_t, stages):
-  di, do = _DT[dt_in], _DT[dt_out]
+  do = _DT[dt_out]
 
   if mode == "fpu_loop":
     # Isolated + streamed FPU across fidelity=1,2,3,4 & bf16/bfp8/bfp4!
     @b.kernel(cores=cores)
-    def fpu_l(A, B):
-      out = b.dram.empty((cores, faces, face_rows, 16), do)
+    def fpu_l(graph, A, B):
+      out = graph.dram((cores, faces, face_rows, 16), do)
       if do_t:
         # L1-resident pure FPU (no DRAM in loop!)
         al = A[0, 0].read()
         bl = B[0, 0].read()
         acc = b.zeros((faces, face_rows, 16))
-        for _ in b.loop(trips): acc.mvmul(al.unpack_b(), bl.unpack_a(), fidelity=fidelity)
+        for _, state in graph.loop(trips, carry=dict(acc=acc)): state.next(acc=state.acc + al.matmul(bl, fidelity=fidelity))
+        acc = state.acc
       else:
         acc = b.zeros((faces, face_rows, 16))
-        for t in b.loop(trips):
-          acc.mvmul(A[b.core.id, t].read(depth=stages).unpack_b(), B[b.core.id, t].read(depth=stages).unpack_a(), fidelity=fidelity)
-      out[b.core.id] = acc.pack(dtype=do)
+        for t, state in graph.loop(trips, carry=dict(acc=acc)):
+          acc = state.acc
+          acc = acc + A[graph.core.id, t].read(depth=stages).matmul(B[graph.core.id, t].read(depth=stages), fidelity=fidelity)
+          state.next(acc=acc)
+        acc = state.acc
+      out[graph.core.id] = acc.pack(dtype=do)
       return out
     return fpu_l
 
   # mode == "dtype_stream": mixed f16/fp8/bf16/f32 with transpose + optional spill
   @b.kernel(cores=cores)
-  def dt_s(X):
-    out = b.dram.empty((cores, trips, faces, face_rows, 16), do)
-    for t in b.loop(trips):
-      xl = X[b.core.id, t].read(depth=stages)
-      v = xl.unpack_dst(T=(do_t and face_rows == 16))
-      v = b.silu(v) + 0.25 if fidelity >= 2 else -v * 0.5
+  def dt_s(graph, X):
+    out = graph.dram((cores, trips, faces, face_rows, 16), do)
+    for t in graph.loop(trips):
+      xl = X[graph.core.id, t].read(depth=stages)
+      v = xl.T if do_t and face_rows == 16 else xl
+      v = v.silu() + 0.25 if fidelity >= 2 else -v * 0.5
       if fidelity >= 3:
         sp = v.pack(dtype=do)
-        v = sp.unpack_dst() * 0.5
-      out[b.core.id, t] = v.pack(dtype=do)
+        v = sp * 0.5
+      out[graph.core.id, t] = v.pack(dtype=do)
     return out
   return dt_s
 

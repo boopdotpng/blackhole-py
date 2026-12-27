@@ -4,8 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import Buffer, P150, Param, dtypes, dram, shard, zeros
-from tinybh.compiler.dsl import kernel
+from tinybh import Buffer, P150, dtypes, kernel, zeros
 from tinybh.helpers import round_up
 
 CORES = 138
@@ -46,11 +45,10 @@ def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np
 
 
 @kernel(cores=CORES)
-def zero_tiles(buf: dram(("N", 16, 16), dtypes.f32 | dtypes.bf16)):
+def zero_tiles(g, buf):
   """Zero any dense 16x16 tiled f32/bf16 DRAM buffer in place on-device at full DRAM bandwidth."""
-  z = zeros((16, 16)).pack(dtype=buf.dtype)
-  for i in shard(buf.shape[0]):
-    buf[i] = z
+  z = g.eval(zeros((16, 16))).pack(buf.dtype)
+  for i in g.shard(buf.shape[0]): buf[i] = z
   return buf
 
 
@@ -80,20 +78,11 @@ class OfflineGraph:
   def __init__(self, l1_floor: int = 0):
     self.l1_floor = l1_floor
     self.launches: list[tuple[str, Any]] = []
-    self._cache: dict[tuple, Any] = {}
 
   def enqueue(self, k, *args, timed: bool = False, **kw):
     del timed
     ins = [a for a in args if isinstance(a, Buffer)]
-    key = (
-      k,
-      tuple(a.key if isinstance(a, Buffer) else ("P", a.bounds) if isinstance(a, Param) else a for a in args),
-      tuple(sorted(kw.items())),
-    )
-    if (p := self._cache.get(key)) is None:
-      p = k.lower(*args, grid=P150, to="emit", **kw)
-      assert len(p.binary.image) > 0
-      self._cache[key] = p
+    p = k.lower(*args, grid=P150, **kw)
     self.launches.append((k.__name__, p))
     upd = dict(p.updates)
     out = []

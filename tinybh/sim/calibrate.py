@@ -24,40 +24,41 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
 
   if unit == "fpu":
     @b.kernel(cores=cores)
-    def cal_fpu(a_in, b_in):
+    def cal_fpu(graph, a_in, b_in):
       # L1-resident inputs: ZERO DRAM traffic inside the loop! Pure FPU + UNPACK!
-      out = b.dram.empty((cores, faces, face_rows, 16), dtypes.f32)
+      out = graph.dram((cores, faces, face_rows, 16), dtypes.f32)
       al = a_in[0].read()
       bl = b_in[0].read()
       acc = b.zeros((faces, face_rows, 16))
-      for _ in b.loop(trips): acc.mvmul(al.unpack_b(), bl.unpack_a(), fidelity=fidelity)
-      out[b.core.id] = acc.pack()
+      for _, state in graph.loop(trips, carry=dict(acc=acc)): state.next(acc=state.acc + al.matmul(bl, fidelity=fidelity))
+      acc = state.acc
+      out[graph.core.id] = acc.pack()
       return out
     return cal_fpu
 
   if unit == "sfpu":
     @b.kernel(cores=cores)
-    def cal_sfpu(x_in):
+    def cal_sfpu(graph, x_in):
       # L1-resident input: ZERO DRAM traffic inside the loop! Pure SFPU!
-      out = b.dram.empty((cores, faces, face_rows, 16), dtypes.f32)
+      out = graph.dram((cores, faces, face_rows, 16), dtypes.f32)
       xl = x_in[0].read()
-      v = b.var(xl.unpack_dst())
+      v = xl
 
       def step(v):
         if op_name == "silu":
-          return b.silu(v)
+          return v.silu()
         if op_name == "sigmoid":
-          return b.sigmoid(v)
+          return v.sigmoid()
         if op_name == "exp":
-          return b.exp(v * 0.125)
+          return (v * 0.125).exp()
         if op_name == "log":
-          return b.log(v * v + 1.0)
+          return (v * v + 1.0).log()
         if op_name == "rsqrt":
-          return b.rsqrt(v * v + 1.0)
+          return (v * v + 1.0).rsqrt()
         if op_name == "recip":
-          return b.recip(v * v + 1.0)
+          return (v * v + 1.0).recip()
         if op_name == "where":
-          return b.where(v > 0.0, v * 0.5, -v)
+          return (v > 0.0).where(v * 0.5, -v)
         if op_name == "row_sum":
           return v.sum(over=b.cols) * 0.0625
         if op_name == "row_max":
@@ -68,41 +69,42 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
           return v + 0.125
         return v * v + 0.125
 
-      for _ in b.loop(trips): v.set(step(v))
-      out[b.core.id] = v.pack()
+      for _, state in graph.loop(trips, carry=dict(v=v)): state.next(v=step(state.v))
+      v = state.v
+      out[graph.core.id] = v.pack()
       return out
     return cal_sfpu
 
   if unit == "upk":
     # Pure UNPACR + PACR roundtrip in L1 (ZERO DRAM inside the loop!)
     @b.kernel(cores=cores)
-    def cal_upk(x_in):
-      out = b.dram.empty((cores, faces, face_rows, 16), d)
+    def cal_upk(graph, x_in):
+      out = graph.dram((cores, faces, face_rows, 16), d)
       xl = x_in[0].read()
       do_t = (op_name == "transpose") and (face_rows == 16)
-      for _ in b.loop(trips):
-        v = xl.unpack_dst(T=do_t)
-        p_l1 = v.pack(dtype=d)
-      out[b.core.id] = xl
+      for _ in graph.loop(trips):
+        v = xl.T if do_t else xl
+        v.pack(dtype=d)
+      out[graph.core.id] = xl
       return out
     return cal_upk
 
   # Pure DRAM bandwidth / alignment / bank-skew calibration (ZERO math!)
   @b.kernel(cores=cores)
-  def cal_dram(x_in):
+  def cal_dram(graph, x_in):
     _, n, _ = x_in.tiles
     if op_name == "write_only":
-      out_big = b.dram.empty((*x_in.tiles, face_rows, 16), d)
-      z = b.zeros((faces, face_rows, 16)).pack(dtype=d)
-      for i in b.loop(n):
-        out_big[b.core.id, i] = z
+      out_big = graph.dram((*x_in.tiles, face_rows, 16), d)
+      z = graph.eval(b.zeros((faces, face_rows, 16))).pack(dtype=d)
+      for i in graph.loop(n):
+        out_big[graph.core.id, i] = z
       return out_big
-    out = b.dram.empty((cores, faces, face_rows, 16), d)
-    src_c = 0 if op_name in ("shared", "mcast") else b.core.id
-    for i in b.loop(n):
+    out = graph.dram((cores, faces, face_rows, 16), d)
+    src_c = 0 if op_name in ("shared", "mcast") else graph.core.id
+    for i in graph.loop(n):
       if op_name == "mcast" and cores > 1: x_in[src_c, i].multicast(depth=2, noc=0)
       else: x_in[src_c, i].read(depth=2)
-    out[b.core.id] = b.zeros((faces, face_rows, 16)).pack(dtype=d)
+    out[graph.core.id] = b.zeros((faces, face_rows, 16))
     return out
   return cal_dram
 
@@ -203,30 +205,36 @@ def _make_dyn_gqa(h_q, h_kv, hd_t, stages, fidelity):
   n_chunks = hd_t // 4
 
   @b.kernel(cores=h_q * n_chunks)
-  def dyn_gqa_k(q, kc, vc, pos: dtypes.i32[0:2048]):
+  def dyn_gqa_k(graph, q, kc, vc):
+    pos = graph.param("pos", 0, 2048)
     max_blk = kc.tiles[0]
-    out = b.dram.empty((h_q * n_chunks, 4, 1, 16), dtypes.bf16)
-    qh = b.core.id // n_chunks
-    dc = b.core.id % n_chunks
+    out = graph.dram((h_q * n_chunks, 4, 1, 16), dtypes.bf16)
+    qh = graph.core.id // n_chunks
+    dc = graph.core.id % n_chunks
     kv = qh // gqa
     qb = q[qh].read()
     n_blk = (pos // 16 + 1).clamp(1, max_blk)
 
     m, l, o = b.full((1, 16), -1e30), b.zeros((1, 16)), b.zeros((4, 1, 16))
-    for blk in b.loop(n_blk):
+    for blk, state in graph.loop(n_blk, carry=dict(m=m, l=l, o=o)):
+      m, l, o = state.m, state.l, state.o
       kb = kc[blk, kv].read(depth=stages)
       dot = b.zeros((1, 16))
-      for d in b.loop(hd_t): dot.mvmul(qb[d // 4, d % 4].unpack_b(), kb[d // 4, d % 4].unpack_a(T=True), fidelity=fidelity)
+      for d, inner in graph.loop(hd_t, carry=dict(dot=dot)):
+        inner.next(dot=inner.dot + qb[d // 4, d % 4].matmul(kb[d // 4, d % 4].T, fidelity=fidelity))
+      dot = inner.dot
       s = dot * (hd_t * 16) ** -0.5
-      peak = b.maximum(m, s.max(over=b.cols))
-      alpha, prob = b.exp(m - peak), b.exp(s - peak)
-      m.set(peak)
-      l.set(l * alpha + prob.sum(over=b.cols))
-      pb = prob.pack(dtype=dtypes.bf16).unpack_b()
+      peak = m.maximum(s.max(over=b.cols))
+      alpha, prob = (m - peak).exp(), (s - peak).exp()
+      m = peak
+      l = l * alpha + prob.sum(over=b.cols)
+      pb = prob.pack(dtype=dtypes.bf16)
       vb = vc[blk, kv, dc].read(depth=stages)
-      o *= alpha
-      o.mvmul(pb, vb.unpack_a(), fidelity=fidelity)
-    out[b.core.id] = (o / l).pack(dtype=dtypes.bf16)
+      o = o * alpha
+      o = o + pb.matmul(vb, fidelity=fidelity)
+      state.next(m=m, l=l, o=o)
+    m, l, o = state.m, state.l, state.o
+    out[graph.core.id] = (o / l).pack(dtype=dtypes.bf16)
     return out
   return dyn_gqa_k
 
@@ -239,9 +247,8 @@ def _dyn_gqa_params(r):
     b.Buffer((h_q, nc, 4, 1, 16), dtypes.bf16),
     b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), dtypes.bf16),
     b.Buffer((r["max_blk"], h_kv, nc, 4, 16, 16), dtypes.bf16),
-    r["params"]["pos"],
   ]
-  return k, args, {}
+  return k, args, dict(pos=r["params"]["pos"])
 
 
 def dyn_gqa_groups(seed=711):
@@ -317,10 +324,11 @@ def params(r):
       return llama.params(orig)
     if orig.get("op") == "random":
       from . import randomized
-      return randomized.make(orig["cores"]), [b.Buffer((orig["cores"], orig["trips"], orig["faces"], 16, 16), dtypes.f32)], randomized.params(orig)
+      x = b.Buffer((orig["cores"], orig["trips"], orig["faces"], 16, 16), dtypes.f32)
+      return randomized.make(orig["cores"]).specialize(**randomized.params(orig)), [x], {}
     from . import collect
     c, n, f = orig["cores"], orig["trips"], orig["faces"]
-    return collect.pipeline(c), [b.Buffer((c, n, f, 16, 16), dtypes.f32)], dict(depth=orig["depth"], op=orig["op"])
+    return collect.pipeline(c).specialize(depth=orig["depth"], op=orig["op"]), [b.Buffer((c, n, f, 16, 16), dtypes.f32)], {}
   raise ValueError(f"unknown calib suite {s}")
 
 

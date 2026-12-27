@@ -41,7 +41,7 @@ def _version() -> bytes:
   root = Path(__file__).resolve().parents[1]
   files = (
     "arch", "asm", "dtype", "helpers", "runtime/abi", "runtime/grid", "autogen/cfg", "autogen/rv32", "autogen/tensix",
-    "compiler/__init__", "compiler/ir", "compiler/sfpu", "compiler/dsl", "compiler/lower", "compiler/emit", "runtime/buffer",
+    "compiler/__init__", "compiler/ir", "compiler/sfpu", "compiler/authored", "compiler/trace", "compiler/lower", "compiler/emit", "runtime/buffer",
   )
   h = hashlib.sha256()
   for name in files: h.update(hashlib.sha256((root / f"{name}.py").read_bytes()).digest())

@@ -1059,23 +1059,22 @@ def analyze_graph(graph) -> GraphReport:
 
 
 def trace(fn, *args, grid=None, **kwargs) -> GraphReport:
-  from tinybh.compiler import dsl as kernel
-  from tinybh.compiler.authored import launch_inputs
+  from tinybh.compiler.authored import _trace_hook
   launches: list[tuple[KernelProgram, tuple[int, ...], tuple[int, ...]]] = []
 
   def hook(k, kargs, kkwargs):
-    ins = launch_inputs(k, kargs, kkwargs)
+    ins = [a for a in kargs if a is not None]
     p = k.lower(*kargs, grid=grid, to="trace", **kkwargs)
     upd = dict(p.updates)
     out = tuple(ins[upd[i]] if i in upd else x.buffer() for i, x in enumerate(p.outputs))
     launches.append((p, tuple(id(x) for x in ins), tuple(id(x) for x in out)))
     return p.result(out)
 
-  token = kernel._trace_hook.set(hook)
+  token = _trace_hook.set(hook)
   try:
     fn(*args, **kwargs)
   finally:
-    kernel._trace_hook.reset(token)
+    _trace_hook.reset(token)
 
   # Backward pass: find every buffer id read by a later launch in the traced step.
   later_reads: list[frozenset[int]] = [frozenset()] * len(launches)

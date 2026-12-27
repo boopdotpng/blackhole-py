@@ -11,8 +11,7 @@ from tinygrad import Ops
 
 import tinybh as bh
 from tinybh import dtypes
-from tinybh.compiler import dsl
-from examples import authored, gdn, matmul_peak as peak, train_llama3 as llama
+from examples import gdn, matmul_peak as peak, train_llama3 as llama
 from examples.models.llama3 import causal_gqa
 from infserver.models.inkling import kernels as inkling
 from infserver.models.qwen3_8_27b import kernels as qwen
@@ -23,11 +22,8 @@ from tinybh.autogen import tensix as tt
 from tinybh.compiler import authored as authored_ir
 from tinybh.compiler.authored import lower_authored
 from tinybh.compiler.ir import Bcast, MATH, PACK, Lanes, Val, load_refs
-from tinybh.compiler.lower import fuse, pass_cost
+from tinybh.compiler.lower import pass_cost
 from tinybh.compiler.sfpu import SFPUError
-
-
-def total_insts(p): return sum(map(len, p.assembly))
 
 
 def _pressure_expr(x):
@@ -158,16 +154,15 @@ def _moves(g, x, local):
   return a, b, bits.pack(depth=2), everyone, rest
 
 
-def _slice_args(B=bh.Buffer):
+def _slice_args():
+  B = bh.Buffer
   hq, hkv, chunks = 4, 2, 2
   kv = [B((4, hkv, chunks, 4, 16, 16), dtypes.bf16)] * 2 + [B((hq + hkv, chunks, 4, 1, 16), dtypes.bf16),
-                                                    B(((2 * hq + 2 * hkv) * chunks, 4, 1, 16), dtypes.f32), B((16, 16, 16), dtypes.f32)]
+                                                    B(((2 * hq + 2 * hkv) * chunks, 4, 1, 16), dtypes.f32)]
   return {
-    "embed_token": ([B((64, 8, 4, 1, 16), dtypes.bf16)] * 2 + [B((8, 4, 1, 16), dtypes.f32)], bh.kernel(authored.embed_token, cores=4),
-                    qwen.make_embed_token(64, 8, 4)),
-    "kv_cache_append": (kv, bh.kernel(authored.kv_cache_append, cores=hkv, h_q=hq), qwen.make_kv_cache_append(hq, hkv, 4 * chunks)),
-    "inkling_embed": ([B((64, 36, 4, 1, 16), dtypes.bf16), B((8, 1, 16), dtypes.i32), B((36, 4, 1, 16), dtypes.f32), B((9, 36, 4, 1, 16), dtypes.f32)],
-                      bh.kernel(authored.inkling_embed, cores=1), inkling.embed),
+    "embed_token": ([B((64, 8, 4, 1, 16), dtypes.bf16)] * 2 + [B((8, 4, 1, 16), dtypes.f32)], qwen.make_embed_token(64, 8, 4)),
+    "kv_cache_append": (kv, qwen.make_kv_cache_append(hq, hkv, 4 * chunks)),
+    "inkling_embed": ([B((64, 36, 4, 1, 16), dtypes.bf16), B((8, 1, 16), dtypes.i32), B((36, 4, 1, 16)), B((9, 36, 4, 1, 16))], inkling.embed),
   }
 
 
@@ -239,14 +234,13 @@ class TestAuthored(unittest.TestCase):
     tile = bh.l1((4, 16, 16), dtypes.bf16)
     for share_a in (True, False):
       kw = dict(cores=4, trips=17, share_a=share_a)
-      kernel = bh.build_kernel(authored.two_products, tile, tile, **kw)
-      hand = two_products.lower(tile, tile, trips=17, share_a=share_a, to="trace")
-      self.oracle(kernel, hand)
+      kernel = bh.build_kernel(two_products, tile, tile, **kw)
+      self.roundtrip(kernel)
       p = kernel.lower()
       self.assertEqual([o.arg.release for o in p.ops if o.kind == "FPU"], [2 if share_a else 1, 3])
       self.assertEqual(sum(o.kind == "UNPACK" for o in p.ops), 3)
       self.assertFalse(any(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops))
-      other = bh.build_kernel(authored.two_products, tile, tile, **kw)
+      other = bh.build_kernel(two_products, tile, tile, **kw)
       with redirect_stdout(io.StringIO()) as text: other.explain()
       self.assertIn("held SrcA" if share_a else "held SrcB", text.getvalue())
       self.assertIn("re-unpacked SrcB" if share_a else "re-unpacked SrcA", text.getvalue())
@@ -331,42 +325,25 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual([(s.length, s.first, s.last) for s in spans], [(2, True, False), (4, False, False), (9, False, True)])
     self.assertEqual((spans[0].start, spans[-1].start, spans[-1].stop), (0, 14, 23))
 
-  def twin(self, kernel, hand):
-    """The authored kernel lowers to exactly the hand-written trace, apart from its name."""
-    def body(text): return text.split("\n", 1)[1]
-    self.assertEqual(body(self.roundtrip(kernel)), body(bh.print_uir(fuse(hand.lower(to="trace")), origins=False)))
-
-  def oracle(self, kernel, hand):
-    text = self.roundtrip(kernel)
-    p, q = kernel.lower(), hand.lower()
-    self.assertLessEqual(p.cycles(), q.cycles())
-    self.assertLessEqual(total_insts(p), total_insts(q))
-    self.assertLessEqual(len(p.binary.image), len(q.binary.image))
-    return text
-
   def test_matmul_peak(self):
     cols, rows = bh.P150.shape
     for cfg in peak.CONFIGS:
       with self.subTest(name=cfg.name):
         args = bh.Buffer((rows, peak.RM, peak.KT, 64, 16), cfg.in_dtype), bh.Buffer((cols, peak.RN, peak.KT, 16, 64), cfg.in_dtype)
-        kw = dict(slab=cfg.slab, slab_last=cfg.slab_last, a_stages=cfg.a_stages, b_stages=cfg.b_stages, fidelity=cfg.fidelity)
-        kernel = bh.build_kernel(authored.matmul_peak, *args, grid=bh.P150, cores=138, **kw)
-        hand = peak.matmul_peak.lower(*args, to="trace", **kw)
-        self.assertEqual(self.oracle(kernel, hand), bh.print_uir(fuse(hand), origins=False))
-        # The dynamic config push belongs between the slab and row labels.
+        kernel = cfg.kernel().build(*args, grid=bh.P150)
+        self.roundtrip(kernel)
+        peeled = cfg.slab_first is not None
+        self.assertEqual(sum(o.kind == "FPU" for o in kernel.trace.ops), 2 + peeled)
+        # Peeling the first slab makes Pack_L1_Acc static. Otherwise configure it once per slab.
         code = kernel.lower().assembly[PACK]
         outer, row = [i for i, ins in enumerate(code) if ins.op == "label"][:2]
-        self.assertEqual(sum(ins.op == "push_word" for ins in code[outer:row]), 1)
+        self.assertEqual(sum(ins.op == "push_word" for ins in code[outer:row]), int(not peeled))
         result = bh.check(kernel, _ref_matmul_peak, narrow=True, fidelity=cfg.fidelity)
         self.assertEqual(result.verdict, bh.EQUAL)
         reduction, = [u for u in result.trace.math.outputs[0].toposort() if u.op is Ops.REDUCE]
         self.assertEqual([r.src[0].arg for r in reduction.src[1:]], [4096])
 
   def test_auto_split(self):
-    @dsl.kernel(cores=1)
-    def manual(x: bh.dram((16, 16), dtypes.f32)):
-      return _pressure_expr(x.read().unpack_dst()).pack()
-    self.assertGreater(sum(o.kind == "SFPU" for o in manual.lower(to="select").ops), 1)  # the pass search splits it
     # The backend's pass search splits what the LRegs cannot hold, so the trace carries no cuts and no notes.
     kernel = bh.build_kernel(_split, bh.Buffer((16, 16), dtypes.f32), cores=1)
     self.roundtrip(kernel)
@@ -432,8 +409,6 @@ class TestAuthored(unittest.TestCase):
     # One spelling each. Movement, allocation and regions stay on g, math is methods.
     for name in ("where", "mma", "elwadd", "elwsub", "elwmul", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
       self.assertFalse(hasattr(g, name), name)
-    with self.assertRaisesRegex(TypeError, "x.exp"): bh.exp(x)
-    with self.assertRaisesRegex(TypeError, "pred.where"): bh.where(x > 0., x, 0.)
     with self.assertRaisesRegex(TypeError, "matmul multiplies L1"): (x + 1.0) @ x
     with self.assertRaisesRegex(TypeError, "in no graph"): one.pack()
 
@@ -453,14 +428,15 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual(replace(bh.build_kernel(plain, bh.l1((16, 16)), cores=1).lower().binary, name="scaled"), kernel.lower().binary)
     self.assertEqual(bh.check(kernel, lambda x: ((x * (1 / 127) + 0.1) * (1 / 127) * (1 / 3) + 1.234567891234567).maximum(1e-8)).verdict, bh.EQUAL)
     def clash(g, x): return (x * bh.const(2.0, "k") + bh.const(3.0, "k")).pack()
-    with self.assertRaisesRegex(ValueError, "two constants are named k"): bh.print_uir(bh.build_kernel(clash, bh.l1((16, 16)), cores=1).lower(to="trace"))
+    with self.assertRaisesRegex(ValueError, "two constants are named k"):
+      bh.print_uir(bh.build_kernel(clash, bh.l1((16, 16)), cores=1).lower(to="trace"))
     for name in ("x0", "t3", "f32", "where", "not a name"):
       with self.assertRaisesRegex(ValueError, "cannot name a constant"): bh.const(1.0, name)
 
   def test_fpu_elementwise(self):
     # The FPU adds, subtracts and multiplies L1 values elementwise. Only SrcA reads transposed: a difference reads its left operand
     # there, a sum or product either one. A product accumulates in fidelity phases as a matrix product does.
-    tile = bh.dram((4, 16, 16), dtypes.bf16)
+    tile = bh.Buffer((4, 16, 16), dtypes.bf16)
     cases = (
       ("elwsub", None, "unpack unpack sub", "AB", lambda a, b: a - b),
       ("elwsub", "left", "unpack transpose sub", "AB", lambda a, b: a.transpose(-1, -2) - b),
@@ -477,7 +453,7 @@ class TestAuthored(unittest.TestCase):
         self.assertEqual("".join(x.space for x in fpu.src[-2:]), banks)
         self.assertEqual(bh.check(kernel, ref).verdict, bh.EQUAL)
     # acc + a.elwmul(b) accumulates on the FPU: no zero, and no SFPU add.
-    acc = bh.build_kernel(_elementwise, tile, tile, bh.dram((4, 16, 16)), cores=1, op="elwmul", T="right", fidelity=2)
+    acc = bh.build_kernel(_elementwise, tile, tile, bh.Buffer((4, 16, 16)), cores=1, op="elwmul", T="right", fidelity=2)
     text = self.roundtrip(acc)
     self.assertIn("mul(%v", text)
     self.assertIn("fidelity=2", text)
@@ -536,11 +512,11 @@ class TestAuthored(unittest.TestCase):
       self.assertAlmostEqual(op.rel_err, 7.539586e-5 if again else 3.13e-2)
 
   def test_auto_spill(self):
-    for n in (8, 9, 17):
+    for n in (8, 16, 17):
       kernel = bh.build_kernel(_spill, bh.Buffer((n, 16, 16), dtypes.f32), cores=1)
       self.roundtrip(kernel)
       notes = [s for s in kernel.trace.lowering_notes if "auto-spilled" in s]
-      self.assertEqual(bool(notes), n > 8)
+      self.assertEqual(bool(notes), n > 16)
       with redirect_stdout(io.StringIO()) as report: kernel.explain()
       for note in notes: self.assertIn(note, report.getvalue())
       spills = [o.dst[0] for o in kernel.trace.ops if o.kind == "PACK"][:-1]
@@ -552,7 +528,7 @@ class TestAuthored(unittest.TestCase):
 
   def test_spill_loop_invariants(self):
     g = bh.Graph("invariants", cores=1)
-    src = g.input(bh.l1((9, 16, 16)))
+    src = g.input(bh.l1((17, 16, 16)))
     values = [(x + 1).eval() for x in src]
     for _, carry in g.loop(4, carry=dict(total=bh.zeros((16, 16)))):
       carry.next(total=carry.total + sum(values))
@@ -595,27 +571,24 @@ class TestAuthored(unittest.TestCase):
     for bs, hq, hkv, hdt in ((1, 4, 2, 2), (2, 4, 2, 2), (1, 8, 2, 4), (1, 32, 8, 4)):
       with self.subTest(bs=bs, hq=hq, hdt=hdt):
         args = [bh.Buffer((bs, 4, h, hdt, 16, 16), dtypes.bf16) for h in (hq, hkv, hkv)]
-        kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
-        self.oracle(kernel, llama.make_attn_fwd(hq).lower(*args, to="trace"))
+        kernel = bh.build_kernel(llama.attn_fwd, *args, cores=hq)
+        self.roundtrip(kernel)
         # Each effect emits only the math it needs, so the scores and running sums fit Dst without spilling even at hdt=4.
         self.assertFalse([note for note in kernel.trace.lowering_notes if "auto-spilled" in note])
         if bs == 1 and hq <= 8:
           self.assertEqual(bh.check(kernel, _ref_attn, fidelity=3, narrow=True, probe=True).verdict, bh.PROBED_OK)
 
   def test_decode_slice(self):
-    for name, (args, kernel, hand) in _slice_args().items():
+    for name, (args, kernel) in _slice_args().items():
       with self.subTest(name=name):
         built = kernel.build(*args)
-        self.oracle(built, hand.lower(*args, to="trace"))
-        self.assertTrue(built.trace.params)
-        # The hand kernels clamp their indices, the authored ones narrow their params instead: compare on the authored bounds.
-        # embed_token's hand kernel clamps outside its guard, so only probing matches it.
-        bounds = {n: bh.Param(n, "i", bounds=(lo, hi)) for n, lo, hi in built.trace.params}
-        probe = name == "embed_token"
-        self.assertEqual(bh.compare(hand, kernel, *args, probe=probe, **bounds).verdict, bh.PROBED_OK if probe else bh.EQUAL)
+        self.roundtrip(built)
+        self.assertEqual(built.trace.params, {
+          "embed_token": (("tok", 0, 127),), "kv_cache_append": (("pos", 0, 63),), "inkling_embed": (("pos", 0, 7),)
+        }[name])
         self.assertEqual(bh.audit_precision(kernel, *args), bh.audit_precision(built))
-        self.assertEqual(bh.lift_kernel(kernel, *args).shapes, bh.lift_kernel(hand.lower(*args, to="trace")).shapes)
-    args, kernel, _ = _slice_args()["inkling_embed"]
+        self.assertEqual(bh.lift_kernel(kernel, *args).shapes, tuple(x.shape for x in built.trace.outputs))
+    args, kernel = _slice_args()["inkling_embed"]
     trace = kernel.build(*args).trace
     refs = [r for o in trace.ops for x in o.src for r in load_refs(x.offset)]
     defined = {x.id: x for o in trace.ops for x in o.dst}
@@ -645,14 +618,14 @@ class TestAuthored(unittest.TestCase):
 
   def test_build_cache(self):
     tile = bh.l1((4, 16, 16), dtypes.bf16)
-    a = bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile)
-    self.assertIs(bh.kernel(authored.two_products, cores=4, trips=17).build(tile, tile), a)
-    self.assertIs(bh.build_kernel(authored.two_products, tile, tile, cores=4, trips=17), a)
-    for other in (bh.kernel(authored.two_products, cores=4, trips=18).build(tile, tile),
-                  bh.kernel(authored.two_products, cores=2, trips=17).build(tile, tile),
-                  bh.kernel(authored.two_products, cores=4, trips=17).build(tile, bh.l1((4, 16, 16), dtypes.f32))):
+    a = bh.kernel(two_products, cores=4, trips=17).build(tile, tile)
+    self.assertIs(bh.kernel(two_products, cores=4, trips=17).build(tile, tile), a)
+    self.assertIs(bh.build_kernel(two_products, tile, tile, cores=4, trips=17), a)
+    for other in (bh.kernel(two_products, cores=4, trips=18).build(tile, tile),
+                  bh.kernel(two_products, cores=2, trips=17).build(tile, tile),
+                  bh.kernel(two_products, cores=4, trips=17).build(tile, bh.l1((4, 16, 16), dtypes.f32))):
       self.assertIsNot(other, a)
-    with self.assertRaisesRegex(TypeError, "not hashable"): bh.kernel(authored.two_products, trips=[17])
+    with self.assertRaisesRegex(TypeError, "not hashable"): bh.kernel(two_products, trips=[17])
     k = bh.kernel(_offset, cores=1)
     x = bh.Buffer((16, 16))
     self.assertEqual(k.build(x).trace.params, (("n", 0, 15),))
@@ -695,45 +668,24 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual(bh.check(bump, lambda x: x + 1).verdict, bh.EQUAL)
 
   def test_intrinsics(self):
-    @dsl.kernel(cores=1)
-    def hand(x: bh.l1((16, 16))):
-      a = x.unpack_dst()
-      v = bh.sfpu.setexp(a, 127) + (bh.lane() & 1).cast(dtypes.f32)
-      return bh.stack(bh.where(bh.lane() < 4, v, 0.), bh.sfpu.exman(a).cast(dtypes.f32)).pack()
-    self.twin(bh.build_kernel(_intrinsics, bh.l1((16, 16)), cores=1), hand)
-
-    @dsl.kernel(cores=1)
-    def add(a: bh.l1((2, 16, 16), dtypes.bf16), b: bh.l1((2, 16, 16), dtypes.bf16)):
-      return bh.elwadd(a.unpack_b(), b.unpack_a(T=True)).pack()
+    text = self.roundtrip(bh.build_kernel(_intrinsics, bh.l1((16, 16)), cores=1))
+    for op in ("setexp", "exman", "sf.lane", "where", "stack"): self.assertIn(op, text)
     tile = bh.l1((2, 16, 16), dtypes.bf16)
     kernel = bh.build_kernel(_elwadd, tile, tile, cores=1)
-    self.twin(kernel, add)
-    self.assertEqual(bh.compare(add, kernel).verdict, bh.EQUAL)
+    self.assertIn("transpose(", self.roundtrip(kernel))
+    self.assertEqual(bh.check(kernel, lambda a, b: a + b.transpose(-1, -2)).verdict, bh.EQUAL)
 
   def test_movement_and_pack_options(self):
-    @dsl.kernel(cores=4)
-    def hand(x: bh.dram((2, 16, 16), dtypes.bf16), local: bh.l1((16, 16))):
-      c = bh.core
-      base = c.y // 2 * 2
-      shared = x[c.y // 2].multicast(to=bh.rect(0, base, 1, 2, root=(0, base + 1), noc=1), depth=2)
-      peer = local.send(to=(0, c.y ^ 1))
-      up = local.send(to=(0, c.y + 1), source=(0, c.y - 1), when=c.y < 3, recv_when=c.y > 0)
-      everyone = local.gather(root=(0, 0), at=c.id, count=4)
-      rest = up.gather(root=(0, 0), at=c.id - 1, count=3, when=c.id > 0, root_when=c.id == 0)
-      swapped = peer.exchange()
-      s, w, u = shared.unpack_dst(), swapped.unpack_dst(), up.unpack_dst()
-      v = (s + w).eval() * u
-      # The graph frontend computes all three packed values in one run of lane operations, then packs.
-      rounded = v.exp(fast=True).stoch_round(dtypes.bf16)
-      bits = (v.bitcast(dtypes.i32) & 0x7fffffff).bitcast(dtypes.f32) + v.cast(dtypes.i32).cast(dtypes.f32)
-      a = v.pack(dtypes.bf16, round=False, relu=True)
-      return a, rounded.pack(layout=bh.ROW_MAJOR), bits.pack(depth=2), everyone, rest
-    self.twin(bh.build_kernel(_moves, bh.Buffer((2, 16, 16), dtypes.bf16), bh.l1((16, 16)), cores=4), hand)
+    kernel = bh.build_kernel(_moves, bh.Buffer((2, 16, 16), dtypes.bf16), bh.l1((16, 16)), cores=4)
+    text = self.roundtrip(kernel)
+    self.assertEqual(text.count("send("), 2)
+    self.assertEqual(text.count("gather("), 2)
+    for part in ("mcast(", "exchange(", "row_major", "depth=2", "relu", "bitcast.", "stoch"): self.assertIn(part, text)
 
   def test_gdn(self):
-    hand = gdn.gdn_step_sfpu.lower(to="trace")
-    kernel = bh.build_kernel(authored.gdn_step_sfpu, *(x.buffer() for x in hand.inputs), cores=16)
-    self.oracle(kernel, hand)
+    kernel = bh.build_kernel(gdn.gdn_step_sfpu, *gdn.SPECS, cores=gdn.CORES)
+    self.roundtrip(kernel)
+    self.assertFalse(any("spilled" in note for note in kernel.trace.lowering_notes))
     result = bh.check(kernel, _ref_gdn, probe=True, data=_gdn_probe_data())
     self.assertEqual(result.verdict, bh.PROBED_OK)
     self.assertEqual(result.precision, ())
@@ -814,7 +766,7 @@ class TestSilicon(unittest.TestCase):
       hq, hd = 2 * hdt, hdt * 16
       data = [rng.standard_normal((1, 4, h, hdt, 16, 16)).astype(ml_dtypes.bfloat16) for h in (hq, 2, 2)]
       args = [self.upload(x, layout=bh.TILED) for x in data]
-      kernel = bh.build_kernel(authored.attn_fwd, *args, cores=hq)
+      kernel = bh.build_kernel(llama.attn_fwd, *args, cores=hq)
       out, lse = kernel(*args)
       self.addCleanup(out.free)
       self.addCleanup(lse.free)
@@ -832,35 +784,30 @@ class TestSilicon(unittest.TestCase):
         print(f"attn_fwd hdt={hdt} {label} relative L2 {err:.6g}")
         self.assertLess(err, tol)
 
-  def twin_run(self, name, data, launches):
-    """Run the hand and authored kernels on identical inputs and require bitwise-equal buffers."""
-    _, kernel, hand = _slice_args()[name]
-    results = []
-    for k in (hand, kernel):
-      bufs = [self.upload(x, layout=bh.TILED) for x in data]
-      outs = [k(*bufs, **scalars) for scalars in launches]
-      fresh = [o for o in outs if isinstance(o, bh.Buffer) and all(o is not b for b in bufs)]
-      for o in fresh: self.addCleanup(o.free)
-      results.append([b.numpy() for b in bufs] + [o.numpy() for o in fresh])
-    for a, b in zip(*results, strict=True): np.testing.assert_array_equal(a, b)
-    return results[1]
+  def run_slice(self, name, data, launches):
+    _, kernel = _slice_args()[name]
+    bufs = [self.upload(x, layout=bh.TILED) for x in data]
+    for scalars in launches: kernel(*bufs, **scalars)
+    return [b.numpy() for b in bufs]
 
   def test_decode_slice(self):
     rng = np.random.default_rng(7)
     bf = ml_dtypes.bfloat16
     lo, hi = (rng.standard_normal((64, 8, 4, 1, 16)).astype(bf) for _ in range(2))
-    h = self.twin_run("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=5)])[2]
+    h = self.run_slice("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=5)])[2]
     np.testing.assert_array_equal(h, lo[5].astype(np.float32))
-    h = self.twin_run("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=100)])[2]
+    h = self.run_slice("embed_token", (lo, hi, np.zeros((8, 4, 1, 16), np.float32)), [dict(tok=100)])[2]
     np.testing.assert_array_equal(h, hi[36].astype(np.float32))
 
     cache = [rng.standard_normal((4, 2, 2, 4, 16, 16)).astype(bf) for _ in range(2)]
-    data = (*cache, rng.standard_normal((6, 2, 4, 1, 16)).astype(bf), rng.standard_normal((24, 4, 1, 16)).astype(np.float32),
-            qwen.row_select_table())
-    k_out, v_out = self.twin_run("kv_cache_append", data, [dict(pos=21), dict(pos=50)])[:2]
-    for got, old in zip((k_out, v_out), cache):
-      changed = np.argwhere((got.view(np.uint16) != old.view(np.uint16)).any(axis=(-1, -2)))
-      self.assertTrue(set(map(tuple, changed[:, :1])) <= {(1,), (3,)})
+    qk = rng.standard_normal((6, 2, 4, 1, 16)).astype(bf)
+    qkvg = rng.standard_normal((24, 4, 1, 16)).astype(np.float32)
+    data = (*cache, qk, qkvg)
+    cache_out = self.run_slice("kv_cache_append", data, [dict(pos=21), dict(pos=50)])[:2]
+    for got, old, row in zip(cache_out, cache, (qk[4:], qkvg[20:].reshape(2, 2, 4, 1, 16))):
+      expected = old.copy()
+      for pos in (21, 50): expected[pos // 16, ..., pos % 16, :] = row[..., 0, :]
+      np.testing.assert_array_equal(got.view(np.uint16), expected.view(np.uint16))
     # pos takes its bounds from the cache, and the host rejects a position past it before anything runs.
     bufs = [self.upload(x, layout=bh.TILED) for x in data]
     with self.assertRaisesRegex(ValueError, r"pos=64 outside \[0, 63\]"): _slice_args()["kv_cache_append"][1](*bufs, pos=64)
@@ -869,7 +816,7 @@ class TestSilicon(unittest.TestCase):
     table = rng.standard_normal((64, 36, 4, 1, 16)).astype(bf)
     tokens = rng.integers(0, 64, (8, 1, 16)).astype(np.int32)
     gamma = rng.uniform(0.5, 1.5, (36, 4, 1, 16)).astype(np.float32)
-    streams = self.twin_run("inkling_embed", (table, tokens, gamma, np.zeros((9, 36, 4, 1, 16), np.float32)), [dict(pos=3)])[3]
+    streams = self.run_slice("inkling_embed", (table, tokens, gamma, np.zeros((9, 36, 4, 1, 16), np.float32)), [dict(pos=3)])[3]
     row = table[tokens[3, 0, 0]].astype(np.float32)
     ref = row / np.sqrt((row * row).mean() + 1e-6) * gamma
     np.testing.assert_allclose(streams[0], ref, rtol=1e-3, atol=1e-3)
@@ -905,7 +852,7 @@ class TestSilicon(unittest.TestCase):
   def test_gdn(self):
     data = _gdn_probe_data()
     args = [self.upload(x, layout=bh.TILED) for x in data]
-    kernel = bh.build_kernel(authored.gdn_step_sfpu, *args, grid=bh.device(0).grid, cores=16)
+    kernel = bh.build_kernel(gdn.gdn_step_sfpu, *args, grid=bh.device(0).grid, cores=gdn.CORES)
     ns, out = kernel(*args)
     self.addCleanup(ns.free)
     self.addCleanup(out.free)
@@ -930,7 +877,7 @@ class TestSilicon(unittest.TestCase):
     a = rng.standard_normal((grid.rows, 1, 16, 64, 16)).astype(np.float16)
     b = rng.standard_normal((grid.cols, 1, 16, 16, 64)).astype(np.float16)
     args = [self.upload(x, tilize=True) for x in (a, b)]
-    kernel = bh.build_kernel(authored.matmul_peak, *args, grid=grid, slab=8, slab_last=8, a_stages=2, b_stages=1)
+    kernel = bh.build_kernel(peak.matmul_peak, *args, grid=grid, slab=8, slab_last=8, a_stages=2, b_stages=1)
     graph = bh.CommandGraph()
     out = kernel.enqueue(graph, *args)
     self.addCleanup(out.free)

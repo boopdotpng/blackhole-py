@@ -17,7 +17,7 @@ from tinygrad.uop.symbolic import symbolic
 from tinybh.autogen import cfg
 from tinybh.compiler import sfpu as lr
 from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan, fmt
-from tinybh.compiler.ir import Gather, KernelProgram, MemRef, Multicast, Op, ProgramIndex, Send, Val, has_param, load_refs
+from tinybh.compiler.ir import Gather, KernelProgram, MemRef, Multicast, Op, ProgramIndex, Send, Val, has_param, load_refs, node, val
 from tinybh.precision import _intermediate_pack_ids
 from tinybh.dtype import AddrSpace, DType, dtypes as bh_dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, Buffer
@@ -556,6 +556,16 @@ def _eval_core_only(v: Val, cid: int, rows: int) -> int:
 
 
 def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid, *, is_update: bool = False) -> tuple[dict, UOp, UOp] | None:
+  if rec.out.row_pitch:
+    # A pitched write is an implicit loop over contiguous rows of the source.
+    rows = rec.out.tiles[0]
+    row = node("index", (), rec.op_id, 0, rows - 1)
+    strip = replace(rec, out=replace(rec.out, row_pitch=0), faces=rec.faces // rows,
+                    offset=rec.offset + row * rec.out.row_pitch, loops=(*rec.loops, (rec.op_id, val(rows))))
+    inv = _invert_write(strip, full_out, out_face, cores, grid, is_update=is_update)
+    if inv is None: return None
+    env, face, cond = inv
+    return env, _uop_simplify(env["index", rec.op_id] * _ic(strip.faces) + face), cond
   off, lf_size = rec.offset, rec.faces
   # A scatter can hit the same face repeatedly. Its inverse depends on the loaded data.
   if load_refs(off):
@@ -1058,10 +1068,17 @@ def _eval_ir(
                   return res
                 return fn
               cur_env[out_ref.id] = _memo_fn(make_closed())
-          elif bound_u.op is Ops.CONST and bound_u.arg <= 64:
+          elif (steps := bound_u.arg if bound_u.op is Ops.CONST else r.bound.vmax) <= 64:
+            # Triangular loops now carry their true trip count in RANGE.
+            # Preserve the previous bounded probe by masking only here.
             state_fns = list(init_fns)
-            for step_i in range(bound_u.arg):
-              state_fns = [fn for _, fn in run_once(_ic(step_i), state_fns)]
+            for step_i in range(steps):
+              updated = [fn for _, fn in run_once(_ic(step_i), state_fns)]
+              if bound_u.op is not Ops.CONST and step_i >= r.bound.vmin:
+                def keep(a, b, pred=_ic(step_i) < bound_u):
+                  return _memo_fn(lambda f, r, c: pred.where(a(f, r, c), b(f, r, c)))
+                updated = list(map(keep, updated, state_fns))
+              state_fns = updated
             for out_ref, fn in zip(end_op.dst, state_fns):
               cur_env[out_ref.id] = fn
           else:
@@ -1236,8 +1253,7 @@ def _output_to_face_fn(lk: LiftedKernel, idx: int):
 
 def _kernels():
   from tinybh.compiler.authored import BuiltKernel, Kernel
-  from tinybh.compiler.dsl import Kernel as DslKernel
-  return Kernel, BuiltKernel, DslKernel
+  return Kernel, BuiltKernel
 
 
 def _program(p, args, kwargs) -> KernelProgram:
@@ -1246,8 +1262,7 @@ def _program(p, args, kwargs) -> KernelProgram:
 
 def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
   """Trace a kernel, @jit function, or multi-kernel Python function offline into a SpecGraph + precision report."""
-  from tinybh.compiler.authored import launch_inputs
-  from tinybh.compiler.dsl import _trace_hook
+  from tinybh.compiler.authored import _trace_hook
 
   if isinstance(fn, _kernels()):
     p = fn.lower(*args, grid=grid, to=to, **kwargs)
@@ -1280,7 +1295,7 @@ def trace(fn, *args, grid=P150, to="select", **kwargs) -> TraceResult:
 
   def _on_call(kernel_obj, cargs, ckwargs):
     p = kernel_obj.lower(*cargs, grid=grid, to=to, **ckwargs)
-    ins = launch_inputs(kernel_obj, cargs, ckwargs)
+    ins = [a for a in cargs if a is not None]
     for b in ins:
       if b in producers:
         ki, idx = producers[b]

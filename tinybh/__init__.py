@@ -1,5 +1,5 @@
 from tinybh import autogen, precision, runtime, tools
-from tinybh.dtype import AddrSpace, DType, DTypeUnion, dtypes
+from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import Context, ContextVar, TT_GRID, VIZ, getenv
 from tinybh.runtime import (Card, Cluster, CommandGraph, CompiledGraph, Grid, L1Overflow, Mem, P100, P100A, P150, P300,
                             Param, Program, SKUS, get_card, get_cluster, jit)
@@ -10,12 +10,8 @@ def device(index:int=0) -> Card:
 
 _compiler_exports = (
   "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
-  "DRAM", "L1", "SrcA", "SrcB", "Dst", "Acc", "Int",
-  "loop", "blocks", "shard", "when", "otherwise",
-  "dram", "l1", "zeros", "full", "splat", "var", "where", "stack", "elwadd", "const", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols",
-  "core", "rect",
+  "DRAM", "L1", "l1", "zeros", "full", "splat", "stack", "const", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols", "rect",
 )
-_math_exports = ("recip", "exp", "exp2", "rsqrt", "sigmoid", "silu", "tanh", "gelu", "log2", "sqrt", "log", "maximum", "minimum")
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
 _verify_exports = (
   "CheckResult", "CompareResult", "DIFFERENT", "EQUAL", "LiftedKernel", "PROBED_OK", "PrecisionNote",
@@ -25,7 +21,7 @@ _verify_exports = (
 )
 
 def __dir__():
-  return sorted(set(globals()).union(_compiler_exports, _math_exports, _buffer_exports, _verify_exports))
+  return sorted(set(globals()).union(_compiler_exports, _buffer_exports, _verify_exports))
 
 def __getattr__(name:str):
   value = _resolve(name)
@@ -33,20 +29,15 @@ def __getattr__(name:str):
   return value
 
 def _resolve(name:str):
-  if name in _compiler_exports or name in _math_exports:
+  if name in _compiler_exports:
     if name in ("RawStreams", "raw_kernel"):
       from tinybh.compiler import emit
       return getattr(emit, name)
     if name in ("print_uir", "parse_uir"):
       from tinybh.compiler import uir
       return getattr(uir, name)
-    # Shared with the old DSL: inside a @dsl.kernel trace these keep their old meaning, in a graph kernel they build pure math.
-    if name in ("Graph", "build_kernel", "kernel", "zeros", "full", "splat", "stack", "const", "lane", "lane_row", "lane_col", "where", "sfpu",
-                *_math_exports):
-      from tinybh.compiler import authored
-      return authored.sfpu_ops if name == "sfpu" else getattr(authored, name)
-    from tinybh.compiler import dsl
-    return getattr(dsl, name)
+    from tinybh.compiler import authored
+    return authored.sfpu_ops if name == "sfpu" else getattr(authored, name)
   if name in _buffer_exports:
     from tinybh.runtime import buffer
     return getattr(buffer, name)

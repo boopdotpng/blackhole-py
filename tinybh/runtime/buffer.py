@@ -7,7 +7,7 @@ from typing import Any
 import ml_dtypes
 import numpy as np
 from tinybh.arch import FACE_COLS, FACE_ROWS
-from tinybh.dtype import AddrSpace, DType, DTypeUnion, dtypes
+from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
 from tinybh.runtime import cluster
 from tinybh.runtime.card import Card, Mem, Workers
@@ -20,14 +20,14 @@ class Layout(Enum):
 
 TILED, ROW_MAJOR = Layout
 
-def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType | DTypeUnion) -> tuple[int, int] | None:
+def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType) -> tuple[int, int] | None:
   if layout is ROW_MAJOR:
     if face is not None: raise ValueError("ROW_MAJOR buffer cannot have a face shape")
     return None
   f = (16, FACE_COLS) if face is None else (face, FACE_COLS) if type(face) is int else tuple(face)
   if len(f) != 2 or f[0] not in FACE_ROWS or f[1] != FACE_COLS:
     raise ValueError(f"invalid Tensix face {face!r}; expected height in {FACE_ROWS} and width {FACE_COLS}")
-  if isinstance(dtype, DType) and dtype in dtypes.bfps and f != (16, 16):
+  if dtype in dtypes.bfps and f != (16, 16):
     raise ValueError("BFP requires 16x16 faces")
   return f
 
@@ -124,21 +124,21 @@ def l1_scope():
     _scope.reset(token)
     for mem in local: mem.free()
 
-Shape = tuple[int | str, ...] | int | "Buffer"
+Shape = tuple[int, ...] | int | "Buffer"
 
 def _resolve_spec(shape:Shape, dtype=None, layout=None, face=None, space=None) -> Buffer:
   if isinstance(shape, Buffer):
     if dtype not in (None, shape.dtype) or layout not in (None, shape.layout): raise ValueError("dtype or layout conflicts with buffer")
     if face is not None and _norm_face(face, shape.layout, shape.dtype) != shape.face: raise ValueError("face conflicts with buffer")
     if space is AddrSpace.GLOBAL and shape.space is AddrSpace.LOCAL: raise ValueError("expected a DRAM buffer")
-    return shape.replace(space=space or shape.space, mem=None).concrete({})
+    return shape.replace(space=space or shape.space, mem=None)
   dims = (shape,) if isinstance(shape, int) else tuple(shape)
-  return Buffer(dims, dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED, _face=face).concrete({})
+  return Buffer(dims, dtype or dtypes.f32, space or AddrSpace.GLOBAL, layout=layout or TILED, _face=face)
 
 class Buffer:
   __slots__ = ("tiles", "block", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
 
-  def __init__(self, shape:tuple[int | str, ...] | int, dtype:DType | DTypeUnion=dtypes.float32,
+  def __init__(self, shape:tuple[int, ...] | int, dtype:DType=dtypes.float32,
                space:AddrSpace=AddrSpace.GLOBAL, name:str="", *, layout:Layout=TILED,
                _face:int | tuple[int, int] | None=None,
                cores:int | None=None, valid:tuple[int, int] | None=None, mem:Mem | None=None, _block=None):
@@ -146,20 +146,19 @@ class Buffer:
     face, self.block = _face, _block
     if layout is TILED and face is None:
       shp, face, self.block = split_shape(shp)
-    if any(type(n) not in (int, str) or (type(n) is int and n <= 0) for n in shp):
+    if not isinstance(dtype, DType): raise TypeError("expected a concrete buffer dtype")
+    if any(type(n) is not int or n <= 0 for n in shp):
       raise ValueError(f"invalid buffer shape {shp}")
     if not isinstance(layout, Layout): raise TypeError("expected TILED or ROW_MAJOR")
     f = _norm_face(face, layout, dtype)
     if valid is not None:
       if layout is not TILED or len(shp) < 2 or len(valid) != 2 or any(type(v) is not int or v <= 0 for v in valid):
         raise ValueError(f"invalid valid bounds {valid!r} for {layout.name} shape {shp}")
-      if type(shp[-2]) is int and valid[0] > shp[-2] * f[0] or type(shp[-1]) is int and valid[1] > shp[-1] * f[1]:  # type: ignore[index]
+      if valid[0] > shp[-2] * f[0] or valid[1] > shp[-1] * f[1]:  # type: ignore[index]
         raise ValueError(f"valid {valid} exceeds tiled extent {(shp[-2], shp[-1])} x {f}")
     self.tiles, self.dtype, self.space, self.name = shp, dtype, space, name
     self.layout, self.face, self.core_mask, self.valid, self.mem = layout, f, cores, valid, mem
     if mem is not None:
-      if any(type(n) is not int for n in shp) or isinstance(dtype, DTypeUnion):
-        raise ValueError("live Buffer requires concrete shape and dtype")
       if mem.nbytes < self.nbytes or (mem.space != "l1" if space is AddrSpace.LOCAL else mem.space not in ("dram", "pending")):
         raise ValueError("buffer exceeds its backing allocation or uses the wrong address space")
       if mem.space == "l1" and (region := mem.card.l1_allocs.get(id(mem.root))):
@@ -173,7 +172,7 @@ class Buffer:
     if self.mem is None: raise RuntimeError(f"Buffer {self.name or self.tiles} has no physical Card")
     return self.mem.card
   @property
-  def shape(self) -> tuple[int | str, ...]:
+  def shape(self) -> tuple[int, ...]:
     if self.face is None: return self.tiles
     if self.valid: return (*self.tiles[:-2], *self.valid)
     return element_shape(self.tiles, self.face, self.block)
@@ -191,12 +190,6 @@ class Buffer:
     return Buffer(kw.get("shape", kw.get("_tiles", self.tiles)), kw.get("dtype", self.dtype), kw.get("space", self.space),
                   kw.get("name", self.name), layout=layout, _face=face, cores=kw.get("cores", self.core_mask),
                   valid=kw.get("valid", self.valid), mem=kw.get("mem", self.mem), _block=kw.get("_block", self.block if face == self.face else None))
-
-  def concrete(self, dims:dict[str, int]) -> Buffer:
-    if isinstance(self.dtype, DTypeUnion): raise TypeError(f"provide a concrete buffer to specialize {self.dtype}")
-    shape = tuple(dims.get(d, d) if isinstance(d, str) else d for d in self.tiles)
-    if any(type(d) is not int or d < 1 for d in shape): raise ValueError(f"unbound or invalid dimension in {shape}")
-    return self.replace(_tiles=shape)
 
   def unpack(self, raw:np.ndarray) -> np.ndarray:
     """Recover logical values from physical tiled faces (unpadding `valid` if set)."""

@@ -4,7 +4,6 @@ import unittest
 
 import tinybh as bh
 from tinybh import dtypes
-from tinybh.compiler import dsl
 
 
 class TestPrecisionAnalysis(unittest.TestCase):
@@ -21,29 +20,30 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertAlmostEqual(bh.precision.mvmul_max_rel_err(2, 7, frozenset({0, 1})), 1 / 129, places=12)
 
   def test_fp32_exact_kernel_has_zero_bits_off(self):
-    @dsl.kernel(cores=1)
-    def exact_sfpu(x: bh.dram((1, 16, 16), dtypes.f32)):
-      d = x.read().unpack_dst()
-      value = (bh.rsqrt(d) + bh.exp(d) + bh.recip(d)).pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def exact_sfpu(g, x):
+      d = x.read()
+      value = (d.rsqrt() + d.exp() + d.recip()).pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep = bh.precision.analyze(exact_sfpu.lower(to="select"))
+    rep = bh.precision.analyze(exact_sfpu.lower(bh.Buffer((1, 16, 16)), to="select"))
     self.assertEqual(rep.bits_off, 0.0)
     self.assertEqual(rep.avoidable_err, 0.0)
     self.assertEqual(rep.hazards, ())
 
   def test_mvmul_fidelity_progression_bf16(self):
-    @dsl.kernel(cores=1)
-    def mm(a: bh.dram((1, 16, 16), dtypes.bf16), b: bh.dram((1, 16, 16), dtypes.bf16), *, fid: int):
-      acc = bh.zeros((1, 16, 16)).mvmul(b.read().unpack_b(), a.read().unpack_a(), fidelity=fid)
+    @bh.kernel(cores=1)
+    def mm(g, a, b, *, fid):
+      acc = b.read().matmul(a.read(), fidelity=fid)
       value = acc.pack(dtypes.f32)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    reps = {f: bh.precision.analyze(mm.lower(fid=f, to="select")) for f in (1, 2, 3, 4)}
+    spec = bh.Buffer((1, 16, 16), dtypes.bf16)
+    reps = {f: bh.precision.analyze(mm.specialize(fid=f).lower(spec, spec, to="select")) for f in (1, 2, 3, 4)}
     self.assertEqual(reps[4].bits_off, 0.0)
     self.assertEqual(reps[4].avoidable_err, 0.0)
     self.assertAlmostEqual(reps[3].avoidable_err, 7 / 17415, places=12)
@@ -52,15 +52,15 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertTrue(reps[1].bits_off > reps[2].bits_off > reps[3].bits_off > reps[4].bits_off == 0.0)
 
   def test_f32_unpack_to_src_truncates_to_tf32_and_flags_srca_lsb_drop(self):
-    @dsl.kernel(cores=1)
-    def mm_f32(a: bh.dram((1, 16, 16), dtypes.f32), b: bh.dram((1, 16, 16), dtypes.f32)):
-      acc = bh.zeros((1, 16, 16)).mvmul(b.read().unpack_b(), a.read().unpack_a(), fidelity=4)
+    @bh.kernel(cores=1)
+    def mm_f32(g, a, b):
+      acc = b.read().matmul(a.read(), fidelity=4)
       value = acc.pack(dtypes.f32)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep = bh.precision.analyze(mm_f32.lower(to="select"))
+    rep = bh.precision.analyze(mm_f32.lower(bh.Buffer((1, 16, 16)), bh.Buffer((1, 16, 16)), to="select"))
     qmap = {q.code: q for q in rep.quirks}
     self.assertIn("unpack_f32_to_tf32_trunc", qmap)
     self.assertEqual(qmap["unpack_f32_to_tf32_trunc"].severity, "info")
@@ -75,34 +75,34 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertAlmostEqual(fpu_op.hw_max_err, 1 / 1025, places=12)
 
     # By contrast, unpacking f32 to SrcA/SrcB for ELWADD is avoidable (unpack_dst is exact FP32 -> 14b off!).
-    @dsl.kernel(cores=1)
-    def add_f32_fpu(a: bh.dram((1, 16, 16), dtypes.f32), b: bh.dram((1, 16, 16), dtypes.f32)):
-      value = bh.elwadd(b.read().unpack_b(), a.read().unpack_a()).pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def add_f32_fpu(g, a, b):
+      value = b.read().elwadd(a.read()).pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep_add = bh.precision.analyze(add_f32_fpu.lower(to="select"))
+    rep_add = bh.precision.analyze(add_f32_fpu.lower(bh.Buffer((1, 16, 16)), bh.Buffer((1, 16, 16)), to="select"))
     self.assertAlmostEqual(rep_add.bits_off, 14.0, places=5)
     self.assertEqual(next(q for q in rep_add.quirks if q.code == "unpack_f32_to_tf32_trunc").severity, "loss")
 
   def test_fp8_e4m3_pack_and_unpack_hardware_quirks(self):
-    @dsl.kernel(cores=1)
-    def pack_fp8(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = x.read().unpack_dst().pack(dtypes.fp8e4m3)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def pack_fp8(g, x):
+      value = x.read().pack(dtypes.fp8e4m3)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def unpack_fp8(a: bh.dram((1, 16, 16), dtypes.fp8e4m3), b: bh.dram((1, 16, 16), dtypes.f16)):
-      acc = bh.zeros((1, 16, 16)).mvmul(b.read().unpack_b(), a.read().unpack_a(), fidelity=4)
+    @bh.kernel(cores=1)
+    def unpack_fp8(g, a, b):
+      acc = b.read().matmul(a.read(), fidelity=4)
       value = acc.pack(dtypes.f32)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep_p = bh.precision.analyze(pack_fp8.lower(to="select"))
+    rep_p = bh.precision.analyze(pack_fp8.lower(bh.Buffer((1, 16, 16)), to="select"))
     pcodes = {q.code for q in rep_p.hazards}
     self.assertIn("fp8_e4m3_flush_below_2e-7", pcodes)
     self.assertIn("fp8_e4m3_corrupt_2e-7_to_2e-6", pcodes)
@@ -110,21 +110,21 @@ class TestPrecisionAnalysis(unittest.TestCase):
     # Truncating instead of rounding final FP8 E4M3 output loses 1.0 avoidable bit (2^-3 vs 2^-4)
     self.assertAlmostEqual(rep_p.bits_off, 1.0, places=5)
 
-    rep_u = bh.precision.analyze(unpack_fp8.lower(to="select"))
+    rep_u = bh.precision.analyze(unpack_fp8.lower(bh.Buffer((1, 16, 16), dtypes.fp8e4m3), bh.Buffer((1, 16, 16), dtypes.f16), to="select"))
     ucodes = {q.code for q in rep_u.hazards}
     self.assertIn("fp8_e4m3_subnormal_ftz", ucodes)
 
   def test_fp16_pack_and_l1_acc_hardware_bugs(self):
-    @dsl.kernel(cores=1)
-    def pack_f16_acc(x: bh.dram((2, 1, 16, 16), dtypes.f32)):
-      acc = bh.l1.empty((1, 16, 16), dtypes.f16)
-      for i in bh.loop(2):
-        x[i].read().unpack_dst().pack(to=acc, add=i > 0, round=True)
-      result = bh.dram.empty(acc)
+    @bh.kernel(cores=1)
+    def pack_f16_acc(g, x):
+      acc = g.l1((1, 16, 16), dtypes.f16)
+      for i in g.loop(2):
+        x[i].read().pack(to=acc, add=i > 0, round=True)
+      result = g.dram(acc)
       result[...] = acc
       return result
 
-    rep = bh.precision.analyze(pack_f16_acc.lower(to="select"))
+    rep = bh.precision.analyze(pack_f16_acc.lower(bh.Buffer((2, 1, 16, 16)), to="select"))
     hcodes = {q.code for q in rep.hazards}
     self.assertIn("fp16_corrupt_2e-15_to_2e-14", hcodes)
     self.assertIn("fp16_l1_acc_underflow_saturate", hcodes)
@@ -134,33 +134,33 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertGreater(rep.bits_off, 13.5)
 
   def test_bf16_final_rounded_vs_intermediate_and_l1_acc_truncated(self):
-    @dsl.kernel(cores=1)
-    def final_bf16(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = x.read().unpack_dst().pack(dtypes.bf16)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def final_bf16(g, x):
+      value = x.read().pack(dtypes.bf16)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def l1_acc_bf16(x: bh.dram((2, 1, 16, 16), dtypes.f32)):
-      acc = bh.l1.empty((1, 16, 16), dtypes.bf16)
-      for i in bh.loop(2):
-        x[i].read().unpack_dst().pack(to=acc, add=i > 0, round=True)
-      result = bh.dram.empty(acc)
+    @bh.kernel(cores=1)
+    def l1_acc_bf16(g, x):
+      acc = g.l1((1, 16, 16), dtypes.bf16)
+      for i in g.loop(2):
+        x[i].read().pack(to=acc, add=i > 0, round=True)
+      result = g.dram(acc)
       result[...] = acc
       return result
 
     # Final BF16 output is SFPU-rounded -> 0 bits off Blackhole hw max for BF16 output!
-    rep_fin = bh.precision.analyze(final_bf16.lower(to="select"))
+    rep_fin = bh.precision.analyze(final_bf16.lower(bh.Buffer((1, 16, 16)), to="select"))
     self.assertEqual(rep_fin.bits_off, 0.0)
     self.assertEqual(rep_fin.hazards, ())
 
     # Same kernel when its output is consumed downstream in a CommandGraph -> 16 bits off FP32!
-    rep_inter = bh.precision.analyze(final_bf16.lower(to="select"), intermediate_outputs=(0,))
+    rep_inter = bh.precision.analyze(final_bf16.lower(bh.Buffer((1, 16, 16)), to="select"), intermediate_outputs=(0,))
     self.assertAlmostEqual(rep_inter.bits_off, 16.0, places=5)
 
     # BF16 Pack_L1_Acc truncates AND accumulates in BF16 across slabs -> grows with slab count!
-    rep_acc = bh.precision.analyze(l1_acc_bf16.lower(to="select"))
+    rep_acc = bh.precision.analyze(l1_acc_bf16.lower(bh.Buffer((2, 1, 16, 16)), to="select"))
     hcodes = {q.code for q in rep_acc.hazards}
     self.assertIn("pack_truncates_not_rounds", hcodes)
     self.assertIn("l1_acc_bf16_narrow", hcodes)
@@ -169,40 +169,40 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertGreater(rep_acc.bits_off, 17.5)
 
     # More K-slabs with BF16 Pack_L1_Acc compounds error monotonically vs FP32 L1 accumulator!
-    @dsl.kernel(cores=1)
-    def multi_slab(x: bh.dram((16, 1, 16, 16), dtypes.f32), *, acc_dt):
-      acc = bh.l1.empty((1, 16, 16), acc_dt)
-      for i in bh.loop(16):
-        x[i].read().unpack_dst().pack(to=acc, add=i > 0, round=True)
-      result = bh.dram.empty(acc)
+    @bh.kernel(cores=1)
+    def multi_slab(g, x, *, acc_dt):
+      acc = g.l1((1, 16, 16), acc_dt)
+      for i in g.loop(16):
+        x[i].read().pack(to=acc, add=i > 0, round=True)
+      result = g.dram(acc)
       result[...] = acc
       return result
 
-    rep_bf16_16 = bh.precision.analyze(multi_slab.lower(acc_dt=dtypes.bf16, to="select"))
-    rep_f32_16 = bh.precision.analyze(multi_slab.lower(acc_dt=dtypes.f32, to="select"))
+    rep_bf16_16 = bh.precision.analyze(multi_slab.specialize(acc_dt=dtypes.bf16).lower(bh.Buffer((16, 1, 16, 16)), to="select"))
+    rep_f32_16 = bh.precision.analyze(multi_slab.specialize(acc_dt=dtypes.f32).lower(bh.Buffer((16, 1, 16, 16)), to="select"))
     self.assertEqual(rep_f32_16.bits_off, 0.0)
     self.assertGreater(rep_bf16_16.avoidable_err, rep_acc.avoidable_err)
     self.assertEqual(next(o for o in rep_bf16_16.ops if o.unit == "l1_acc").acc_steps, 15)
 
   def test_bfp8_and_bfp4_pack_quirks(self):
-    @dsl.kernel(cores=1)
-    def pack_bfp8(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = x.read().unpack_dst().pack(dtypes.bfp8)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def pack_bfp8(g, x):
+      value = x.read().pack(dtypes.bfp8)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def pack_bfp4(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = x.read().unpack_dst().pack(dtypes.bfp4)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def pack_bfp4(g, x):
+      value = x.read().pack(dtypes.bfp4)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep8 = bh.precision.analyze(pack_bfp8.lower(to="select"))
+    rep8 = bh.precision.analyze(pack_bfp8.lower(bh.Buffer((1, 16, 16)), to="select"))
     self.assertIn("bfp8_shared_exp_flush", {q.code for q in rep8.hazards})
 
-    rep4 = bh.precision.analyze(pack_bfp4.lower(to="select"))
+    rep4 = bh.precision.analyze(pack_bfp4.lower(bh.Buffer((1, 16, 16)), to="select"))
     h4 = {q.code for q in rep4.hazards}
     self.assertIn("bfp4_truncates_from_bfp8", h4)
     self.assertIn("bfp4_shared_exp_flush", h4)
@@ -210,45 +210,45 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertAlmostEqual(rep4.bits_off, 1.0, places=5)
 
   def test_sfpu_fast_approximations_and_stoch_round(self):
-    @dsl.kernel(cores=1)
-    def fast_ops(x: bh.dram((1, 16, 16), dtypes.f32)):
-      d = x.read().unpack_dst()
+    @bh.kernel(cores=1)
+    def fast_ops(g, x):
+      d = x.read()
       # One SFPU pass has eight LRegs and one lut6 table, so each function gets a pass of its own and the sum is a sixth.
-      y = sum(fn(d, fast=True).eval() for fn in (bh.rsqrt, bh.exp, bh.recip, bh.silu, bh.tanh))
+      y = sum(fn(fast=True).eval() for fn in (d.rsqrt, d.exp, d.recip, d.silu, d.tanh))
       value = y.pack(dtypes.f32)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def stoch(x: bh.dram((1, 16, 16), dtypes.f32)):
-      d = x.read().unpack_dst().stoch_round(dtypes.bf16)
+    @bh.kernel(cores=1)
+    def stoch(g, x):
+      d = x.read().stoch_round(dtypes.bf16)
       value = d.pack(dtypes.bf16)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep_f = bh.precision.analyze(fast_ops.lower(to="select"))
+    rep_f = bh.precision.analyze(fast_ops.lower(bh.Buffer((1, 16, 16)), to="select"))
     codes = {q.code for q in rep_f.quirks}
     self.assertTrue({"sfpu_rsqrt_fast", "sfpu_exp_fast", "sfpu_recip_fast", "sfpu_silu_fast", "sfpu_tanh_fast"} <= codes)
     self.assertGreater(rep_f.bits_off, 18.0)  # silu_fast ~0.072 abs error vs ~1e-7
 
-    rep_s = bh.precision.analyze(stoch.lower(to="select"))
+    rep_s = bh.precision.analyze(stoch.lower(bh.Buffer((1, 16, 16)), to="select"))
     self.assertIn("stoch_round_bias", {q.code for q in rep_s.hazards})
     self.assertAlmostEqual(rep_s.bits_off, 1.0, places=5)
 
   def test_chained_l1_updates_mark_first_pack_intermediate(self):
-    @dsl.kernel(cores=1)
-    def chained_folds(x: bh.dram((5, 1, 16, 16), dtypes.f32)):
-      out = bh.l1.empty((1, 16, 16), dtypes.bf16)
-      for i in bh.loop(4):
-        x[i].read().unpack_dst().pack(to=out, add=i > 0, round=True)
-      x[4].read().unpack_dst().pack(to=out, add=True, round=True)
-      result = bh.dram.empty(out)
+    @bh.kernel(cores=1)
+    def chained_folds(g, x):
+      out = g.l1((1, 16, 16), dtypes.bf16)
+      for i in g.loop(4):
+        x[i].read().pack(to=out, add=i > 0, round=True)
+      x[4].read().pack(to=out, add=True, round=True)
+      result = g.dram(out)
       result[...] = out
       return result
 
-    rep = bh.precision.analyze(chained_folds.lower(to="select"))
+    rep = bh.precision.analyze(chained_folds.lower(bh.Buffer((5, 1, 16, 16)), to="select"))
     l1_ops = [o for o in rep.ops if o.unit == "l1_acc"]
     self.assertEqual(len(l1_ops), 2)
     self.assertTrue(l1_ops[0].intermediate)
@@ -257,27 +257,27 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertEqual(l1_ops[1].acc_steps, 1)
 
   def test_trace_offline_multi_kernel_and_exact_per_spec_counts_and_origins(self):
-    @dsl.kernel(cores=1)
-    def prod_out(x: bh.dram((1, 16, 16), dtypes.f32), *, out_dt):
-      value = bh.silu(x.read().unpack_dst()).pack(out_dt)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def prod_out(g, x, *, out_dt):
+      value = x.read().silu().pack(out_dt)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def cons(x: bh.dram((1, 16, 16), dtypes.bf16)):
-      value = x.read().unpack_dst().pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def cons(g, x):
+      value = x.read().pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
     def step(x):
       # 2 BF16 intermediate launches + 1 FP32 final launch of the same kernel name `prod_out`
-      m1 = prod_out(x, out_dt=dtypes.bf16)
+      m1 = prod_out.specialize(out_dt=dtypes.bf16)(x)
       y1 = cons(m1)
-      m2 = prod_out(y1, out_dt=dtypes.bf16)
+      m2 = prod_out.specialize(out_dt=dtypes.bf16)(y1)
       y2 = cons(m2)
-      return prod_out(y2, out_dt=dtypes.f32)
+      return prod_out.specialize(out_dt=dtypes.f32)(y2)
 
     grep = bh.precision.trace(step, bh.Buffer((1, 16, 16), dtypes.f32))
     self.assertEqual(grep.total_launches, 5)
@@ -292,15 +292,15 @@ class TestPrecisionAnalysis(unittest.TestCase):
 
   def test_custom_lut6_and_untraced_jit_never_error(self):
 
-    @dsl.kernel(cores=1)
-    def custom_lut(x: bh.dram((1, 16, 16), dtypes.f32)):
-      d = bh.sfpu.lut6(x.read().unpack_dst(), (1.0,) * 6, (0.0,) * 6)
+    @bh.kernel(cores=1)
+    def custom_lut(g, x):
+      d = bh.sfpu.lut6(x.read(), (1.0,) * 6, (0.0,) * 6)
       value = d.pack(dtypes.f32)
-      result = bh.dram.empty(value)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    rep = bh.precision.analyze(custom_lut.lower(to="select"))
+    rep = bh.precision.analyze(custom_lut.lower(bh.Buffer((1, 16, 16)), to="select"))
     self.assertEqual(rep.bits_off, 0.0)
     self.assertIn("sfpu_lut6_fp16_coeff", {q.code for q in rep.quirks})
 
@@ -318,24 +318,24 @@ class TestPrecisionAnalysis(unittest.TestCase):
     from unittest.mock import patch
     from tinybh.compiler import lower as sel_mod
 
-    @dsl.kernel(cores=1)
-    def k1(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = bh.exp(x.read().unpack_dst(), fast=True).pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def k1(g, x):
+      value = x.read().exp(fast=True).pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
-    @dsl.kernel(cores=1)
-    def k2(x: bh.dram((1, 16, 16), dtypes.f32)):
-      value = bh.exp(x.read().unpack_dst(), fast=True).pack(dtypes.f32)
-      result = bh.dram.empty(value)
+    @bh.kernel(cores=1)
+    def k2(g, x):
+      value = x.read().exp(fast=True).pack(dtypes.f32)
+      result = g.dram(value)
       result[...] = value
       return result
 
     with tempfile.TemporaryDirectory() as td:
       with patch.object(bh.precision, "CACHE_DIR", td), patch.object(bh.precision, "_report_cache", {}):
         with bh.Context(TT_KERNEL_CACHE=1):
-          r1 = bh.precision.analyze(k1.lower(to="trace"))
+          r1 = bh.precision.analyze(k1.lower(bh.Buffer((1, 16, 16)), to="trace"))
           self.assertGreater(r1.bits_off, 9.0)
           files = list((Path(td) / "precision").glob("*.json"))
           self.assertEqual(len(files), 1)
@@ -344,7 +344,7 @@ class TestPrecisionAnalysis(unittest.TestCase):
           # AND rebinds both the live kernel name (`k2`) and live line number!
           bh.precision._report_cache.clear()
           with patch.object(sel_mod, "select", side_effect=AssertionError("select should be skipped on cache hit")):
-            r2 = bh.precision.analyze(k2.lower(to="trace"))
+            r2 = bh.precision.analyze(k2.lower(bh.Buffer((1, 16, 16)), to="trace"))
           self.assertEqual(r2.name, "k2")
           self.assertAlmostEqual(r2.bits_off, r1.bits_off, places=6)
           self.assertNotEqual(r1.ops[0].origin, r2.ops[0].origin)
@@ -352,7 +352,7 @@ class TestPrecisionAnalysis(unittest.TestCase):
           # Corrupted disk entry gracefully recomputes instead of raising
           bh.precision._report_cache.clear()
           files[0].write_bytes(b"corrupt")
-          r3 = bh.precision.analyze(k2.lower(to="trace"))
+          r3 = bh.precision.analyze(k2.lower(bh.Buffer((1, 16, 16)), to="trace"))
           self.assertAlmostEqual(r3.bits_off, r1.bits_off, places=6)
 
   def test_runtime_stays_stdlib_only(self):

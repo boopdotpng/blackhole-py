@@ -506,7 +506,12 @@ class Emitter(Stream):
           f = w.field
           if f.volatile or (f in seen and seen[f] != w.value): varying.add(f)
           else: seen[f] = w.value
-    if is_loop: return [f(v) for f, v in seen.items() if f not in varying], varying, seen
+    if is_loop:
+      # SETC16 replaces the entire thread word. Hoisting just its invariant
+      # fields would lose them on the first write after forgetting the word.
+      words = {f.word for f in varying if f.space is cfg.T}
+      varying.update(f for f in seen if f.space is cfg.T and f.word in words)
+      return [f(v) for f, v in seen.items() if f not in varying], varying, seen
     return [], set(seen) | varying, seen
 
   def _loop_needs_drain(self, body, forget) -> bool:
