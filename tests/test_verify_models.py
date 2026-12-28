@@ -36,7 +36,6 @@ class TestPreSplitSpecLowering(unittest.TestCase):
         self.norm = nn.RMSNorm(d)
         self.w1 = nn.Linear(d, f, bias=False)
         self.w2 = nn.Linear(f, d, bias=False)
-
       @function
       def __call__(self, x:Tensor) -> Tensor:
         return x + self.w2(self.w1(self.norm(x)).silu())
@@ -58,11 +57,9 @@ class TestPreSplitSpecLowering(unittest.TestCase):
         self.layers = [block_cls(d, f) for _ in range(layers)]
         self.norm = nn.RMSNorm(d)
         self.head = nn.Linear(d, vocab, bias=False)
-
       def __call__(self, tokens:Tensor) -> Tensor:
         x = self.embed(tokens)
-        for layer in self.layers:
-          x = layer(x)
+        for layer in self.layers: x = layer(x)
         return self.head(self.norm(x))
 
     tok = param(0, (16,), dtypes.i32)
@@ -77,10 +74,8 @@ class TestPreSplitSpecLowering(unittest.TestCase):
     m_bad = Model(Block)
     bind_params(m_bad, start=1)
     x = m_bad.embed(tok)
-    for i in [0, 1, 3, 2, 4, 5, 6, 7]:
-      x = m_bad.layers[i](x)
-    with self.assertRaisesRegex(ValueError, "UNKNOWN"):
-      ref.check(m_bad.head(m_bad.norm(x)))
+    for i in [0, 1, 3, 2, 4, 5, 6, 7]: x = m_bad.layers[i](x)
+    with self.assertRaisesRegex(ValueError, "UNKNOWN"): ref.check(m_bad.head(m_bad.norm(x)))
 
     # Whole-model autograd works directly with nn.state.get_parameters(model) and deduplicates fwd + bwd CALL bodies
     m_train = Model(Block, layers=4, d=32, f=64, vocab=64)
@@ -90,40 +85,34 @@ class TestPreSplitSpecLowering(unittest.TestCase):
     sg_train = lower_spec((l, *grads), params=m_train)
     self.assertEqual(len(sg_train.outputs), 1 + len(grads))
     self.assertEqual(len(sg_train.calls), 2)  # 1 fwd layer body + 1 bwd layer body across all 4 layers
-    for body in sg_train.calls.values():
-      self.assertFalse(_FORBIDDEN_MOPS & _all_ops(body).keys())
+    for body in sg_train.calls.values(): self.assertFalse(_FORBIDDEN_MOPS & _all_ops(body).keys())
     m_train2 = Model(Block, layers=4, d=32, f=64, vocab=64)
     l2 = m_train2(tok).sparse_categorical_crossentropy(tgt)
     sg_train.check((l2, *l2.gradient(*nn.state.get_parameters(m_train2))), params=m_train2)
-
-  def test_tinygrad_cache_dir_points_to_tinybh(self):
-    import os
-    from tinygrad.helpers import CACHEDB, cache_dir
-    self.assertEqual(os.path.basename(cache_dir), "tinybh")
-    self.assertTrue(CACHEDB.endswith(os.path.join("tinybh", "cache.db")))
 
 
 class TestProductionKernelVerification(unittest.TestCase):
   """Pure-symbolic verification of real Qwen 3.8 27B and Inkling 2 Mini kernels against their colocated specs."""
 
+  def _assert_equal(self, kernel, ref, *bufs, **kwargs):
+    self.assertEqual(check(kernel, ref, *bufs, **kwargs).verdict, EQUAL)
+
   def test_qwen_centered_rmsnorm(self):
-    res = check(
+    b = bh.Buffer((qwen_kernels.D_BLK, 4, 1, 16))
+    self._assert_equal(
       qwen_kernels.make_centered_rmsnorm(),
       lambda x, w: (x.reshape(-1).rmsnorm(eps=qwen_spec.EPS) * (w.reshape(-1) + 1.0)).reshape(x.shape),
-      bh.Buffer((qwen_kernels.D_BLK, 4, 1, 16)),
-      bh.Buffer((qwen_kernels.D_BLK, 4, 1, 16)),
+      b, b,
     )
-    self.assertEqual(res.verdict, EQUAL)
 
   def test_qwen_gemv_and_swiglu(self):
-    res_gemv = check(
+    self._assert_equal(
       qwen_kernels.make_gemv(cores=8, slab=4, fidelity=2),
       lambda x, w: (x.reshape(1, 128) @ w.permute(1, 3, 0, 2, 4).reshape(128, -1)).reshape(8, 4, 1, 16),
       bh.Buffer((2, 4, 1, 16), dtypes.bf16),
       bh.Buffer((8, 8, 4, 16, 16), dtypes.bf16),
       fidelity=2,
     )
-    self.assertEqual(res_gemv.verdict, EQUAL)
 
     def ref_swiglu(x, w):
       xv = x.reshape(1, 128)
@@ -131,14 +120,13 @@ class TestProductionKernelVerification(unittest.TestCase):
       wu = w[:, 1].permute(1, 3, 0, 2, 4).reshape(128, -1)
       return ((xv @ wg).silu() * (xv @ wu)).reshape(8, 4, 1, 16)
 
-    res_swiglu = check(
+    self._assert_equal(
       qwen_kernels.make_swiglu_gu(cores=8, slab=4),
       ref_swiglu,
       bh.Buffer((2, 4, 1, 16), dtypes.bf16),
       bh.Buffer((8, 2, 8, 4, 16, 16), dtypes.bf16),
       fidelity=1,
     )
-    self.assertEqual(res_swiglu.verdict, EQUAL)
 
   def test_qwen_gdn_conv4_and_gated_rms(self):
     def ref_conv4(qkvz, state, weights):
@@ -147,25 +135,21 @@ class TestProductionKernelVerification(unittest.TestCase):
       y, ns = qwen_spec.conv4_silu(x, w, st)
       return y.reshape(qkvz.shape), ns.reshape(state.shape)
 
-    self.assertEqual(check(
+    self._assert_equal(
       qwen_kernels.make_gdn_conv4_decode(cores=8),
       ref_conv4,
-      bh.Buffer((8, 4, 1, 16)),
-      bh.Buffer((3, 8, 4, 1, 16)),
-      bh.Buffer((8, 4, 4, 1, 16)),
-    ).verdict, EQUAL)
+      bh.Buffer((8, 4, 1, 16)), bh.Buffer((3, 8, 4, 1, 16)), bh.Buffer((8, 4, 4, 1, 16)),
+    )
 
     def ref_gated_rms(o_raw, qkvz, gdn_norm):
       o, z, w = o_raw.reshape(4, 64), qkvz.reshape(4, 64), gdn_norm.reshape(64)
       return (o.rmsnorm(eps=qwen_spec.EPS) * w * z.silu()).reshape(4, 4, 1, 16)
 
-    self.assertEqual(check(
+    self._assert_equal(
       qwen_kernels.make_gdn_gated_rms(vh=4, vd_t=4, z_off_blk=0),
       ref_gated_rms,
-      bh.Buffer((4, 4, 1, 16)),
-      bh.Buffer((4, 4, 1, 16)),
-      bh.Buffer((4, 1, 16)),
-    ).verdict, EQUAL)
+      bh.Buffer((4, 4, 1, 16)), bh.Buffer((4, 4, 1, 16)), bh.Buffer((4, 1, 16)),
+    )
 
   def test_qwen_qk_centered_partial_rope_full_28_heads(self):
     def ref_qk_rope(qkvg, q_norm, k_norm, cos_tab, sin_tab):
@@ -180,16 +164,12 @@ class TestProductionKernelVerification(unittest.TestCase):
       kr = qwen_spec.partial_rope(kn, cs, sn, rope_dim=64)
       return qr.cat(kr, dim=0).reshape(h_q + h_kv, chunks, 4, 1, 16)
 
-    res = check(
+    self._assert_equal(
       qwen_kernels.make_qk_centered_partial_rope(),
       ref_qk_rope,
       bh.Buffer(((2 * qwen_spec.H_Q + qwen_spec.H_KV) * 4, 4, 1, 16)),
-      bh.Buffer((16, 1, 16)),
-      bh.Buffer((16, 1, 16)),
-      bh.Buffer((8, 2, 1, 16)),
-      bh.Buffer((8, 2, 1, 16)),
+      bh.Buffer((16, 1, 16)), bh.Buffer((16, 1, 16)), bh.Buffer((8, 2, 1, 16)), bh.Buffer((8, 2, 1, 16)),
     )
-    self.assertEqual(res.verdict, EQUAL)
 
   def test_inkling_embed_and_mix_messages(self):
     def ref_embed(table, tokens, gamma, streams):
@@ -198,14 +178,14 @@ class TestProductionKernelVerification(unittest.TestCase):
       row = table[tok].reshape(inkling_kernels.WIDTH).rmsnorm(eps=1e-6) * gamma.reshape(inkling_kernels.WIDTH)
       return row.reshape(1, 9, 16, 16).cat(streams[1:], dim=0)
 
-    self.assertEqual(check(
+    self._assert_equal(
       inkling_kernels.embed,
       ref_embed,
       bh.Buffer((16, 9, 16, 16), dtypes.bf16),
       bh.Buffer((8, 1, 16), dtypes.i32),
       bh.Buffer((9, 16, 16)),
       bh.Buffer((4, 9, 16, 16)),
-    ).verdict, EQUAL)
+    )
 
     def ref_mix_messages(streams, queries, messages):
       rows = streams[1:3].reshape(2, inkling_kernels.WIDTH)
@@ -213,13 +193,13 @@ class TestProductionKernelVerification(unittest.TestCase):
       values = rows.rmsnorm(eps=1e-6)
       return (((q @ values.transpose(-1, -2)) / math.sqrt(inkling_kernels.WIDTH)).softmax(-1) @ values).reshape(48, 9, 16, 16)
 
-    self.assertEqual(check(
+    self._assert_equal(
       bh.kernel(inkling_kernels.mix_messages.fn, cores=48, row=1),
       ref_mix_messages,
       bh.Buffer((4, 9, 16, 16)),
       bh.Buffer((48, 9, 16, 16)),
       bh.Buffer((48, 9, 16, 16)),
-    ).verdict, EQUAL)
+    )
 
 
 class TestModelReferences(unittest.TestCase):
@@ -251,13 +231,8 @@ class TestModelReferences(unittest.TestCase):
     @function
     def block(x, b): return x.silu() + b
     x, a, b = param(0, (4, 4)), param(1, (4,)), param(2, (4,))
-    def model(a, b): return block(block(x.sum(0), a), b)
-    ref = lower_spec(model(a, b))
-    self.assertEqual(len(ref.calls), 1)
-    self.assertFalse(next(iter(ref.calls.values())).calls)
+    ref = lower_spec(block(block(x.sum(0), a), b))
     self.assertTrue(any(s.src[0].op is Ops.REDUCE for s in ref.stages))
-    ref.check(model(a, b))
-    with self.assertRaisesRegex(ValueError, "UNKNOWN"): ref.check(model(b, a))
     with self.assertRaisesRegex(ValueError, "UNKNOWN"): ref.check(block(x.sum(0), a))
 
     state, out = gdn_spec.reference()

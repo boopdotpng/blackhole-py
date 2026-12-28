@@ -2,7 +2,18 @@ import unittest
 
 import tinybh as bh
 from tinybh import dtypes
-from tests.kernels import PRODUCTS, two_products
+
+PRODUCTS = bh.l1((8, 1, 16), dtypes.bf16), bh.Buffer((2, 8, 4, 16, 16), dtypes.bf16)
+
+
+@bh.kernel(cores=1)
+def two_products(g, x, w):
+  for k, s in g.loop(8, carry=dict(a=bh.zeros((1, 64)), b=bh.zeros((1, 64)))):
+    a, b = (w[j, k].read().view(16, 64) for j in range(2))
+    s.next(a=s.a + x[k] @ a, b=s.b + x[k] @ b)
+  out = g.dram((2, 1, 64))
+  out[...] = bh.stack(s.a, s.b)
+  return out
 
 
 @bh.kernel
