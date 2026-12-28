@@ -1,21 +1,19 @@
-"""Structured text for a trace-stage KernelProgram. See ramp/5-uir.md."""
+"""Structured text printer for a trace-stage KernelProgram."""
 from __future__ import annotations
 import json, math, re, struct
 from collections import Counter
+from dataclasses import fields
 from fractions import Fraction
-from dataclasses import fields, replace
 
 from tinybh.dtype import DType, dtypes
 from tinybh.runtime.abi import L1_END
-from tinybh.runtime.grid import Grid, SKUS
+from tinybh.runtime.grid import SKUS
 from .ir import (
-  ALU, ROLES, BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, Pop, Port, Push,
-  RemoteRead, Route,
-  Reduce, Region, Scalar, Send, Shuffle, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
+  BRISC, MATH, NCRISC, PACK, ROLES, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Pop, Port, Push,
+  Reduce, Region, RemoteRead, Route, Scalar, Send, Shuffle, Stack, Store, Val, alu, load_refs, node, op_load_refs, param, state, val,
 )
 from .sfpu import LBinary, LCast, LConst, LParam, LSf, LUnary, LWhere, LaneExpr, iter_lane
 
-# Both expression languages use the same precedence and left associativity.
 _PREC = {s: i for i, group in enumerate(("== != <", "|", "^", "&", "<< >>", "+ -", "* // %"), 1) for s in group.split()}
 _SCALAR = dict(zip(_PREC, "eq ne slt or xor and sll sra add sub mul div rem".split()))
 _LANE = {**_SCALAR, "<": "lt", "<<": "shl", ">>": "shr"}
@@ -23,10 +21,6 @@ del _LANE["//"], _LANE["%"]
 _SOP, _LOP = ({v: k for k, v in ops.items()} for ops in (_SCALAR, _LANE))
 _ROUTES = {"mcast": Multicast, "send": Send, "gather": Gather, "remote_read": RemoteRead, "barrier": Barrier, "route": Route,
            "push": Push, "pop": Pop}
-_SHUFFLES = ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs", "sort_step")
-_KINDS = {"read": "COPY", "write": "COPY", "exchange": "COPY", "l1_copy": "COPY", **dict.fromkeys(_ROUTES, "COPY"),
-          "unpack": "UNPACK", "transpose": "UNPACK", "mma": "FPU", "mul": "FPU", "add": "FPU", "sub": "FPU", "widen": "FPU",
-          "lanes": "SFPU", "splat": "SFPU", "reduce": "SFPU", "bcast": "SFPU", "stack": "SFPU", "pack": "PACK", **dict.fromkeys(_SHUFFLES, "SFPU")}
 _ROLES = {"COPY": NCRISC, "UNPACK": UNPACK, "FPU": MATH, "SFPU": MATH, "PACK": PACK}
 _DTYPES = {x.name: x for x in vars(type(dtypes)).values() if isinstance(x, DType)}
 
@@ -42,14 +36,12 @@ def _lane_type(op, a): return dtypes.bool if op in ("eq", "lt", "ne") else a.dty
 def _f32(x): return struct.unpack("<f", struct.pack("<f", x))[0]
 
 def _literal(x):
-  """A constant as the shortest text that reads back to the same FP32: 0.1 for 0.10000000149011612, 1/127 for 0.007874016."""
   if type(x) is not float: return repr(x)
   if not math.isfinite(x): return f"bits(0x{struct.pack('>d', x).hex()})"
   try: short = next(s for n in range(1, 10) if _f32(float(s := f"{x:.{n}g}")) == _f32(x))
   except (StopIteration, OverflowError): return repr(x)
   if "e" not in short and "." not in short: short += ".0"
   ratio = Fraction(x).limit_denominator(4096)
-  # A long decimal that is a small fraction reads better as the fraction. Only small numerators: 100/81 says less than 1.2345679.
   if (len(short.lstrip("-0.").replace(".", "")) > 6 and ratio.denominator > 1 and abs(ratio.numerator) <= 16
       and _f32(ratio.numerator / ratio.denominator) == _f32(x)):
     return f"{ratio.numerator}/{ratio.denominator}"
@@ -58,13 +50,11 @@ def _literal(x):
 _RESERVED = re.compile(r"[xt]\d+|unary|binary|sf|where|cast|bitcast|let|bits|True|False")
 
 def const_name(name: str) -> str:
-  """Check a constant's name: an identifier that UIR does not already read as something else."""
   if not isinstance(name, str) or not name.isidentifier() or _RESERVED.fullmatch(name) or name in _DTYPES:
     raise ValueError(f"{name!r} cannot name a constant")
   return name
 
 def _lanes(root, uses, names):
-  # Duplicating a shared product changes instruction selection. Bind repeated nodes in dependency order.
   bindings = []
   def fmt(u, outer=0):
     if u in names: return names[u]
@@ -97,10 +87,8 @@ def _role(kind, arg):
 
 def _attrs(x, base=None):
   if base is None: base = MemRef(-1, "", (), x.dtype, block=x.face)
-  opts = []
-  for key in ("rows", "valid", "block", "depth", "pitch", "row_pitch", "row_major"):
-    v = getattr(x, key)
-    if v != getattr(base, key): opts.append(key if key == "row_major" else f"{key}={v}")
+  opts = [k if k == "row_major" else f"{k}={v}" for k in ("rows", "valid", "block", "depth", "pitch", "row_pitch", "row_major")
+          if (v := getattr(x, k)) != getattr(base, k)]
   return " " + " ".join(opts) if opts else ""
 
 class _Printer:
@@ -112,7 +100,6 @@ class _Printer:
     roots = [o.arg.fn for o in p.ops if isinstance(o.arg, Lanes) and isinstance(o.arg.fn, LaneExpr)]
     self.lane_names, self.lane_uses, self.consts = {}, Counter(roots), {}
     for u in {u for root in roots for u in iter_lane(root)}: self.lane_uses.update(u.children())
-    # A named constant prints as its name, and once in the header with its value.
     for root in roots:
       for u in iter_lane(root):
         if isinstance(u, LConst) and u.name:
@@ -234,409 +221,3 @@ def print_uir(p: KernelProgram, *, origins: bool = True) -> str:
   if fmt.consts: lines.append("consts " + _tuple(f"{k} = {v}" for k, v in fmt.consts.items()))
   body = list(fmt.body(p.ops, origins))
   return "\n".join([*lines, *("source " + json.dumps(f) for f in fmt.files), "", *body, ""])
-
-# One statement per line. Keep the match positions so diagnostics point into the original text.
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|0x[\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[%$]?[^\W\d]\w*|==|!=|<<|>>|//|->|=>|\S')
-
-class _Parser:
-  def __init__(self, text):
-    self.lines = iter(enumerate(text.splitlines(), 1))
-    self.ops, self.files, self.refs, self.ids = [], [], {}, set()
-    self.temps, self.owner = {}, object()
-    self.lineno = 0
-    self.advance()
-
-  def advance(self):
-    for self.lineno, self.line in self.lines:
-      if self.line.strip(): break
-    else:
-      self.lineno += 1
-      self.line = ""
-    self.tokens = iter(_TOKEN.finditer(self.line))
-    self.read()
-    self.indent = self.col - 1
-
-  def read(self):
-    m = next(self.tokens, None)
-    self.tok, self.col = (m[0], m.start() + 1) if m else ("", len(self.line) + 1)
-
-  def pop(self):
-    s = self.tok
-    if not s: raise ValueError("unexpected end of line")
-    self.read()
-    return s
-
-  def take(self, s):
-    if self.tok != s: return False
-    self.read()
-    return True
-
-  def need(self, s):
-    if not self.take(s): raise ValueError(f"expected {s!r}, got {self.tok!r}")
-
-  def key(self, k):
-    self.need(k)
-    self.need("=")
-
-  def finish(self, depth=0):
-    if self.tok: raise ValueError(f"unexpected token {self.tok!r}")
-    if self.indent != depth * 2: raise ValueError(f"expected indentation of {depth * 2} spaces")
-    self.advance()
-
-  def items(self, fn, left="(", right=")"):
-    self.need(left)
-    xs = []
-    if not self.take(right):
-      xs.append(fn())
-      while self.take(","): xs.append(fn())
-      self.need(right)
-    return tuple(xs)
-
-  def string(self):
-    if not self.tok.startswith('"'): raise ValueError("expected string")
-    return json.loads(self.pop())
-
-  def integer(self):
-    sign = -1 if self.take("-") else 1
-    if not self.tok[:1].isdigit(): raise ValueError(f"expected integer, got {self.tok!r}")
-    return sign * int(self.pop(), 0)
-
-  def optional(self): return None if self.take("None") else self.integer()
-  def boolean(self):
-    if self.take("True"): return True
-    self.need("False")
-    return False
-
-  def dtype(self):
-    if self.tok not in _DTYPES: raise ValueError(f"unknown dtype {self.tok!r}")
-    return _DTYPES[self.pop()]
-
-  def bounds(self):
-    lo, hi = self.items(self.integer, "[", "]")
-    if lo > hi: raise ValueError("empty bounds")
-    return lo, hi
-
-  def expr(self, prec=0, lane=False):
-    if self.take("("):
-      x = self.expr(lane=lane)
-      self.need(")")
-    else: x = self.lane_atom() if lane else self.scalar_atom()
-    ops = _LANE if lane else _SCALAR
-    while self.tok in ops and _PREC[self.tok] >= prec:
-      symbol = self.pop()
-      op, y = ops[symbol], self.expr(_PREC[symbol] + 1, lane)
-      x = LBinary(op, x, y, _lane_type(op, x)) if lane else alu(op, x, y)
-    return x
-
-  def scalar_atom(self):
-    if self.tok == "-" or self.tok[:1].isdigit(): return val(self.integer())
-    op = self.pop()
-    if op == "core":
-      self.need(".")
-      op += "." + self.pop()
-    bounds = self.bounds() if self.tok == "[" else None
-    if op == "const" and bounds:
-      k, = self.items(self.integer)
-      return node("const", (), k, *bounds)
-    if op in self.values:
-      x = self.values[op]
-      return node(x.op, x.src, x.arg, *bounds) if bounds else x
-    if op == "load_l1":
-      self.need("(")
-      ref = self.ref()
-      self.need(",")
-      idx = self.expr()
-      self.need(")")
-      return node(op, (idx,), ref, *(bounds or (-2**31, 2**31 - 1)))
-    if op not in ALU: raise ValueError(f"unknown scalar {op!r}")
-    args = self.items(self.expr)
-    if len(args) != (3 if op in ("clamp", "select") else 2): raise ValueError(f"wrong arity for {op}")
-    if bounds: return node(op, args, None, *bounds)
-    if op == "clamp":
-      if any(v.op != "const" for v in args[1:]): raise ValueError("expected constant clamp bounds")
-      return args[0].clamp(args[1].arg, args[2].arg)
-    return alu(op, *args)
-
-  def literal(self):
-    if self.tok in ("True", "False"): return self.boolean()
-    if self.take("bits"):
-      n, = self.items(self.integer)
-      return struct.unpack(">d", n.to_bytes(8, "big"))[0]
-    s = ("-" if self.take("-") else "") + self.pop()
-    if self.take("/"): return int(s) / self.integer()
-    return float(s) if any(c in s for c in ".eE") else int(s)
-
-  def lane_atom(self):
-    if self.tok in self.temps: return self.temps[self.pop()]
-    if self.tok in _DTYPES:
-      dt = self.dtype()
-      x, = self.items(self.literal)
-      return LConst(x, dt)
-    tag = self.pop()
-    if re.fullmatch("x[0-9]+", tag):
-      self.need(":")
-      dt = self.dtype()
-      name, = self.items(self.string) if self.tok == "(" else ("",)
-      return LParam(int(tag[1:]), dt, name)
-    self.need(".")
-    if tag in ("unary", "binary", "sf"):
-      op = self.pop()
-      self.need(".")
-    dt = self.dtype()
-    args = self.items(lambda: self.expr(lane=True))
-    match tag:
-      case "unary": return LUnary(op, *args, dt)
-      case "binary": return LBinary(op, *args, dt)
-      case "sf": return LSf(op, args, dt)
-      case "where": return LWhere(*args, dt)
-      case "cast" | "bitcast":
-        x, = args
-        return LCast(x, dt, tag == "bitcast")
-      case _: raise ValueError(f"unknown lane operation {tag!r}")
-
-  def lanes(self):
-    while self.take("let"):
-      name = self.pop()
-      if name in self.temps: raise ValueError(f"duplicate lane binding {name}")
-      self.need("=")
-      self.temps[name] = self.expr(lane=True)
-      self.need(";")
-    return self.expr(lane=True)
-
-  def attrs(self):
-    kw = {"tiles": self.items(self.integer, "[", "]")}
-    while self.tok in ("rows", "valid", "block", "depth", "pitch", "row_pitch", "row_major", "scope", "offset"):
-      k = self.pop()
-      if k == "row_major": kw[k] = True
-      else:
-        self.need("=")
-        if k in ("valid", "block", "scope"): kw[k] = None if self.take("None") else self.items(self.integer)
-        elif k == "offset": kw[k] = self.expr()
-        else: kw[k] = self.optional()
-    return kw
-
-  def ref(self, scope=None):
-    name = self.pop()
-    if scope is not None and self.take(":"):
-      if not (m := re.fullmatch(r"%[a-zA-Z_]*(\d+)", name)): raise ValueError(f"expected SSA name, got {name!r}")
-      i = int(m[1])
-      if name in self.refs or i in self.ids: raise ValueError(f"duplicate definition of {name}")
-      self.ids.add(i)
-      space = self.pop()
-      if space not in ("A", "B", "L1", "DRAM", "Dst"): raise ValueError(f"unknown space {space!r}")
-      self.need(".")
-      dt, kw = self.dtype(), self.attrs()
-      kw.setdefault("scope", scope)
-      kw.setdefault("block", (kw.get("rows", 16), 16))
-      self.refs[name] = MemRef(i, space, dtype=dt, owner=self.owner, **kw)
-    if name not in self.refs: raise ValueError(f"undefined reference {name!r}")
-    x = self.refs[name]
-    if self.take("["):
-      offset = self.expr()
-      self.need(";")
-      x = replace(x, offset=offset, **self.attrs())
-      self.need("]")
-      if self.take("as"):
-        alias = self.pop()
-        if not alias.startswith("%") or alias in self.refs: raise ValueError(f"invalid view alias {alias!r}")
-        self.refs[alias] = x
-    return x
-
-  def route(self, cls):
-    args = []
-    for f in fields(cls):
-      self.key(f.name)
-      if f.name.endswith("_xy"): v = self.items(self.expr)
-      elif f.name in ("sources", "targets"): v = self.items(self.integer)
-      elif f.name in ("count", "noc", "capacity", "depth"): v = self.integer()
-      elif f.name == "single_root": v = self.boolean()
-      else: v = self.expr()
-      args.append(v)
-    return cls(*args)
-
-  def emit(self, scope, kind, src, dst, arg):
-    role, origin = _role(kind, arg), ""
-    if self.take("role"):
-      self.need("=")
-      role = None if self.take("None") else ROLES.index(self.pop())
-    if self.take("@"):
-      if self.tok.startswith('"'): origin = self.string()
-      else:
-        path = self.files[self.integer()]
-        self.need(":")
-        origin = path + ":" + self.pop()
-    self.ops.append(Op(len(self.ops), kind, src, dst, arg, role, origin, scope))
-    self.finish(len(scope) + int(kind in ("ELSE", "END")))
-
-  def operation(self, scope):
-    dst = ()
-    if self.tok.startswith("%"):
-      dst = (self.ref(scope),)
-      self.need("=")
-    fn = self.pop()
-    if fn == "store_l1" and not dst:
-      index, value = self.items(self.expr)
-      self.key("to")
-      return self.emit(scope, "COPY", (), (self.ref(),), Store(index, value))
-    if fn not in _KINDS: raise ValueError(f"unknown operation {fn!r}")
-    if fn == "splat":
-      if not dst: raise ValueError("missing destination for splat")
-      v, = self.items(self.expr)
-      return self.emit(scope, "SFPU", (), dst, Scalar(v))
-    kind, src = _KINDS[fn], self.items(self.ref)
-    if fn == "barrier" and not dst: return self.emit(scope, kind, src, (), self.route(Barrier))
-    if fn != "lanes" and (not src or (fn != "stack" and len(src) != {"mma": 3, "mul": 3, "add": 2, "sub": 2}.get(fn, 1))):
-      raise ValueError(f"wrong arity for {fn}")
-    if not dst:
-      if fn not in ("pack", "write", "l1_copy"): raise ValueError(f"missing destination for {fn}")
-      self.key("to")
-      dst = (self.ref(),)
-    if fn in _ROUTES:
-      arg = self.route(_ROUTES[fn])
-      if fn == "route":
-        self.key("counter")
-        dst += (self.ref(),)
-    elif kind == "FPU":
-      fidelity = None
-      if self.tok == "fidelity":
-        self.key("fidelity")
-        fidelity = self.integer()
-      arg = Matrix(fn, fidelity)
-    elif fn == "pack":
-      relu, add = self.take("relu"), None
-      if self.tok == "add":
-        self.key("add")
-        add = self.expr()
-      arg = (relu, add)
-    elif fn == "lanes":
-      arg = Lanes(self.lanes() if self.take("=>") else self.pop(), self.take("eval"))
-      if self.tok == "pass":
-        self.key("pass")
-        arg = replace(arg, group=int(self.pop()))
-    elif fn == "reduce": arg = Reduce(self.pop())
-    elif fn == "stack": arg = Stack()
-    elif fn == "sort_step": arg = Shuffle(fn, self.integer(), self.integer(), self.take("descending"))
-    elif fn in _SHUFFLES: arg = Shuffle(fn, self.integer() if fn.startswith("shift") else 1)
-    elif fn == "bcast":
-      self.key("row")
-      row = self.optional()
-      self.key("col")
-      arg = Bcast(row, self.optional())
-    else: arg = fn
-    self.emit(scope, kind, src, dst, arg)
-
-  def block(self, scope):
-    while self.tok and self.tok not in ("yield", "next"):
-      if self.tok in ("loop", "if"): self.region(scope)
-      else: self.operation(scope)
-
-  def region(self, scope):
-    i, fn = len(self.ops), self.pop()
-    body = scope + (i,)
-    if fn == "loop":
-      name = self.pop()
-      if name in self.values or not name.isidentifier(): raise ValueError(f"invalid loop index {name!r}")
-      bounds = self.bounds() if self.tok == "[" else None
-      self.need("in")
-      bound = self.expr()
-      idx = self.values[name] = node("index", (), i, *(bounds or (0, max(0, bound.vmax - 1))))
-      self.need("carry")
-      def pair():
-        y = self.ref(body)
-        self.need("=")
-        return self.ref(), y
-      pairs = self.items(pair)
-      arity = len(pairs)
-      initial = self.items(self.expr) if self.take("scalars") else ()
-      for j in range(len(initial)): self.values[f"state{i}_{j}"] = state("state", (i, j))
-      r = Region(i, bound, idx, initial, self.expr() if self.take("while") else None)
-      self.emit(scope, "RANGE", tuple(x for x, _ in pairs), tuple(y for _, y in pairs), r)
-    else:
-      arity = 0
-      r = Region(i, self.expr())
-      self.emit(scope, "IF", (), (), r)
-    self.block(body)
-    if fn == "if" and self.take("yield"):
-      yielded = self.items(self.ref)
-      arity = len(yielded)
-      self.emit(scope, "ELSE", yielded, (), r)
-      self.need("else")
-      self.finish(len(scope))
-      self.block(scope + (~i,))
-    self.need("next")
-    src = self.items(self.ref)
-    updates = self.items(self.expr) if self.take("scalars") else ()
-    if len(updates) != len(r.scalars): raise ValueError("scalar carry arity mismatch")
-    if updates: r = replace(r, scalars=updates)
-    self.need("->")
-    dst = self.items(lambda: self.ref(scope))
-    if not len(src) == len(dst) == arity: raise ValueError("region arity mismatch")
-    self.emit(scope, "END", src, dst, r)
-    if fn == "loop":
-      del self.values[name]
-      for j in range(len(updates)):
-        del self.values[f"state{i}_{j}"]
-        self.values[f"result{i}_{j}"] = state("result", (i, j))
-
-  def program(self):
-    self.need("kernel")
-    name = self.string()
-    self.key("grid")
-    if self.take("grid"):
-      self.need("(")
-      nums = []
-      for _ in range(5):
-        nums.append(self.integer())
-        self.need(",")
-      grid = Grid(*nums, self.string())
-      self.need(")")
-    else: grid = Grid.from_sku(self.pop())
-    self.key("cores")
-    cores = self.integer()
-    self.key("return_count")
-    count, limit = self.optional(), L1_END
-    if self.tok == "l1_limit":
-      self.key("l1_limit")
-      limit = self.integer()
-    self.finish()
-    self.values = _specials(grid, cores)
-    self.need("params")
-    def scalar_param():
-      if not self.tok.startswith("$"): raise ValueError("expected parameter name")
-      return self.pop()[1:], *self.bounds()
-    params = self.items(scalar_param)
-    self.values.update(("$" + k, param(i, k, lo, hi)) for i, (k, lo, hi) in enumerate(params))
-    self.finish()
-    def header(key, fn):
-      self.need(key)
-      xs = self.items(fn)
-      self.finish()
-      return xs
-    inputs, scratch, outputs = (header(k, lambda: self.ref(())) for k in ("inputs", "scratch", "outputs"))
-    def update():
-      out, inp = self.items(self.integer)
-      return out, inp
-    updates = header("updates", update)
-    if self.tok == "consts":
-      def const():
-        name = const_name(self.pop())
-        if name in self.temps: raise ValueError(f"duplicate constant {name}")
-        self.need("=")
-        dt = self.dtype()
-        x, = self.items(self.literal)
-        self.temps[name] = LConst(x, dt, name)
-      header("consts", const)
-    while self.take("source"):
-      self.files.append(self.string())
-      self.finish()
-    self.block(())
-    if self.tok: raise ValueError(f"unexpected {self.tok!r} outside region")
-    return KernelProgram(name, grid, cores, inputs, outputs, tuple(self.ops), params=params, updates=updates,
-                         scratch=scratch, return_count=count, l1_limit=limit)
-
-def parse_uir(text: str) -> KernelProgram:
-  """Read a UIR trace without running Python source or invoking the compiler."""
-  parser = _Parser(text)
-  try: return parser.program()
-  except (ValueError, TypeError, ArithmeticError, LookupError) as e:
-    raise ValueError(f"line {parser.lineno}, column {parser.col}: {e}") from None

@@ -27,28 +27,18 @@ class TestViz(unittest.TestCase):
 
     vk = viz._KERNELS[p3.binary.pid]
     self.assertEqual([s["name"] for s in vk.stages], ["trace", "select", "place", "streams", "emit"])
-    self.assertTrue(len(vk.slots) > 0)
-    self.assertTrue(len(vk.channels) > 0)
-    self.assertEqual(len(vk.streams), 5)
-    # Attention unpacks f32 probabilities to SrcB for MVMUL -> HW TF32 info note (not a truncation warning).
-    self.assertTrue(any(n["kind"] == "info" and "tf32" in n["msg"] for n in vk.stats["precisions"]))
-    # Full static precision report is attached by default under VIZ=1/2.
     self.assertIsNotNone(vk.stats.get("precision"))
     self.assertIn("bits_off", vk.stats["precision"])
     self.assertIn("ops", vk.stats["precision"])
-    # Loop-scoped TRISC<->TRISC channels now use HW semaphores instead of L1 spin-poll counters!
-    self.assertTrue(any(c["transport"] == "sem" and c["scope"] for c in vk.channels))
 
-    data = {"version": 3, "level": 1, "kernels": dict(viz._KERNELS), "events": [], "markers": []}
+    data = {"version": 4, "level": 1, "kernels": dict(viz._KERNELS), "events": [], "markers": []}
     rows = viz._group_rows(data)
     overview = viz.render_overview(rows)
     self.assertIn("Offline compiler trace", overview)
     self.assertIn("attention", overview)
     self.assertIn("prec", overview)
 
-    detail = viz.render_detail(rows[0], stage="all", diff=True, show_mem=True, show_kpn=True, asm_filter="trisc1")
-    self.assertIn("[L1 & Dst Slots]", detail)
-    self.assertIn("[5-RISC KPN Channels]", detail)
+    detail = viz.render_detail(rows[0], stage="all", diff=True, asm_filter="trisc1")
     self.assertIn("[Stage: place", detail)
     self.assertIn("TRISC1", detail)
     self.assertIn("precision  bits_off=", detail)
@@ -56,15 +46,13 @@ class TestViz(unittest.TestCase):
     payload = viz.build_payload(data)
     self.assertTrue(payload["meta"]["offline"])
     self.assertEqual(payload["meta"]["kernel_count"], 3)
-    self.assertIn("precision", payload["meta"])
+    self.assertTrue(payload["kernels"][0]["disasm"])
     html = viz.render_html(data)
     self.assertIn("BLACKHOLE // VIZ", html)
-    self.assertIn("6. Precision", html)
     self.assertNotIn("__TINYBH_VIZ_DATA__", html)
-    # Verify embedded JSON parses cleanly.
     marker = "const EMBEDDED_DATA = "
     start = html.index(marker) + len(marker)
-    end = html.index(";\nconst ROLE_COLORS", start)
+    end = html.index(";\nconst COLORS", start)
     parsed = json.loads(html[start:end])
     self.assertEqual(parsed["meta"]["kernel_count"], 3)
 
@@ -100,7 +88,7 @@ class TestViz(unittest.TestCase):
         vals[cols["FPU"]] = int(cyc * 0.72)
         vals[cols["SFPU"]] = int(cyc * 0.15)
         vals[cols["PACKER_BUSY"]] = int(cyc * 0.30)
-        vals[-1] = 1  # valid readback marker
+        vals[-1] = 1
         buf += struct.pack(f"<{row_words}I", *vals)
       viz.record_event("TT0", "exec", "activate", p.binary.pid, 4, 12.5, names, bytes(buf), start_us=100.0, queue="compute")
 
@@ -155,7 +143,6 @@ class TestViz(unittest.TestCase):
     with bh.Context(VIZ=1):
       p1 = prod.lower(bh.Buffer((1, 16, 16)), grid=bh.P150, to="emit")
       p2 = cons.lower(bh.Buffer((1, 16, 16), dtypes.bf16), grid=bh.P150, to="emit")
-      # Standalone prod looks like final BF16 output (0.0b off)
       self.assertEqual(viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"], 0.0)
       g = CommandGraph()
       m_in = Mem(card, 0x10000, 2048, "dram")

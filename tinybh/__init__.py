@@ -10,7 +10,7 @@ def device(index:int=0) -> Card:
   return get_card(index)
 
 _compiler_exports = (
-  "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir", "parse_uir",
+  "Graph", "build_kernel", "kernel", "raw_kernel", "RawStreams", "print_uir",
   "DRAM", "L1", "l1", "zeros", "full", "splat", "stack", "const", "lane", "lane_row", "lane_col", "sfpu", "rows", "cols", "rect",
 )
 _buffer_exports = ("Buffer", "Layout", "ROW_MAJOR", "ShardPlan", "TILED", "l1_scope")
@@ -37,7 +37,7 @@ def _resolve(name:str):
     if name in ("RawStreams", "raw_kernel"):
       from tinybh.compiler import emit
       return getattr(emit, name)
-    if name in ("print_uir", "parse_uir"):
+    if name == "print_uir":
       from tinybh.compiler import uir
       return getattr(uir, name)
     from tinybh.compiler import authored

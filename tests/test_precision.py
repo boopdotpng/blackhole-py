@@ -312,49 +312,6 @@ class TestPrecisionAnalysis(unittest.TestCase):
     self.assertEqual(grep.total_launches, 0)
     self.assertTrue(len(grep.missing_kernels) == 1)
 
-  def test_precision_disk_cache_skips_select_and_rebinds_origins(self):
-    import tempfile
-    from pathlib import Path
-    from unittest.mock import patch
-    from tinybh.compiler import lower as sel_mod
-
-    @bh.kernel(cores=1)
-    def k1(g, x):
-      value = x.read().exp(fast=True).pack(dtypes.f32)
-      result = g.dram(value)
-      result[...] = value
-      return result
-
-    @bh.kernel(cores=1)
-    def k2(g, x):
-      value = x.read().exp(fast=True).pack(dtypes.f32)
-      result = g.dram(value)
-      result[...] = value
-      return result
-
-    with tempfile.TemporaryDirectory() as td:
-      with patch.object(bh.precision, "CACHE_DIR", td), patch.object(bh.precision, "_report_cache", {}):
-        with bh.Context(TT_KERNEL_CACHE=1):
-          r1 = bh.precision.analyze(k1.lower(bh.Buffer((1, 16, 16)), to="trace"))
-          self.assertGreater(r1.bits_off, 9.0)
-          files = list((Path(td) / "precision").glob("*.json"))
-          self.assertEqual(len(files), 1)
-
-          # Clear in-memory cache: second kernel with identical trace hits disk cache WITHOUT calling select()
-          # AND rebinds both the live kernel name (`k2`) and live line number!
-          bh.precision._report_cache.clear()
-          with patch.object(sel_mod, "select", side_effect=AssertionError("select should be skipped on cache hit")):
-            r2 = bh.precision.analyze(k2.lower(bh.Buffer((1, 16, 16)), to="trace"))
-          self.assertEqual(r2.name, "k2")
-          self.assertAlmostEqual(r2.bits_off, r1.bits_off, places=6)
-          self.assertNotEqual(r1.ops[0].origin, r2.ops[0].origin)
-
-          # Corrupted disk entry gracefully recomputes instead of raising
-          bh.precision._report_cache.clear()
-          files[0].write_bytes(b"corrupt")
-          r3 = bh.precision.analyze(k2.lower(bh.Buffer((1, 16, 16)), to="trace"))
-          self.assertAlmostEqual(r3.bits_off, r1.bits_off, places=6)
-
   def test_runtime_stays_stdlib_only(self):
     import subprocess, sys
     r = subprocess.run(

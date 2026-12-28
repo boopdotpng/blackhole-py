@@ -184,9 +184,6 @@ class TestAuthored(unittest.TestCase):
     trace = kernel.lower(to="trace")
     text = bh.print_uir(trace, origins=False)
     self.assertEqual(bh.print_uir(lower_authored(kernel.authored), origins=False), text)
-    parsed = bh.parse_uir(text)
-    self.assertEqual(bh.print_uir(parsed, origins=False), text)
-    self.assertEqual(parsed.lower().binary, trace.lower().binary)
     return text
 
   def test_axis_movement(self):
@@ -370,13 +367,16 @@ class TestAuthored(unittest.TestCase):
     self.assertEqual(text.count(" pass=0"), 4)
     (one,) = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
     self.assertEqual(len(one.dst), 2)
-    # The assignment is part of the trace. Editing it in UIR changes the passes selection compiles, and costs words here.
-    edited = bh.parse_uir(text.replace(" pass=0", " pass=5", 1))
-    passes = [o for o in edited.lower(to="select").ops if o.kind == "SFPU"]
+    # Reassigning pass groups on the trace changes the passes selection compiles, and costs words here.
+    from tinybh.compiler.ir import Lanes
+    lane_ids = [i for i, o in enumerate(kernel.trace.ops) if isinstance(o.arg, Lanes) and o.arg.group == 0]
+    def retag(idxs):
+      return replace(kernel.trace, ops=tuple(replace(o, arg=replace(o.arg, group=5)) if i in idxs else o for i, o in enumerate(kernel.trace.ops)))
+    passes = [o for o in retag({lane_ids[0]}).lower(to="select").ops if o.kind == "SFPU"]
     self.assertEqual([len(o.dst) for o in passes], [1, 2])
     self.assertGreater(sum(map(pass_cost, passes)), pass_cost(one))
     with self.assertRaisesRegex(SFPUError, "each need a result of another"):
-      bh.parse_uir(text.replace(" pass=0", " pass=5", 2).replace(" pass=5", " pass=0", 1)).lower(to="select")
+      retag({lane_ids[1]}).lower(to="select")
 
   def test_dead_math(self):
     # Math is pure: what no effect reaches emits nothing, and identical expressions are one node.
