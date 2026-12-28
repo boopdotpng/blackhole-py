@@ -7,9 +7,9 @@ import numpy as np
 from ..compiler import _version
 from .graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_RELS, encode
 
-MAGIC, DIR_RELS = b"BHGRAPH5", 2 * NUM_RELS
-DEFAULT_WEIGHTS = Path(__file__).with_name("data") / "p150_bhgraph5.bin"
-DEFAULT_ENSEMBLE = tuple(Path(__file__).with_name("data") / n for n in ("p150_bhgraph5.bin", "p150_bhgraph5_s2.bin", "p150_bhgraph5_s3.bin"))
+MAGIC, DIR_RELS = b"BHGRAPH6", 2 * NUM_RELS
+DEFAULT_WEIGHTS = Path(__file__).with_name("data") / "p150_bhgraph6.bin"
+DEFAULT_ENSEMBLE = tuple(Path(__file__).with_name("data") / n for n in ("p150_bhgraph6.bin", "p150_bhgraph6_s2.bin", "p150_bhgraph6_s3.bin"))
 
 def _expected_params(h: int, d: int, r: int) -> int:
   dm = DIR_RELS * r
@@ -17,6 +17,7 @@ def _expected_params(h: int, d: int, r: int) -> int:
           h * (h // 2) + (h // 2) + (h // 2) * 8 + 8 + (2 * h + GLOBAL_DIM + 8) * h + 2 * h + 1 + GLOBAL_DIM * 32 + 65)
 
 def build_library(out: Path | None = None) -> Path:
+  """Compile (or reuse) the C++ GNN inference shared library `libpredict.so`."""
   src = Path(__file__).with_name("predict.cpp")
   lib = Path(out) if out is not None else src.with_name("libpredict.so")
   if not lib.exists() or lib.stat().st_mtime < src.stat().st_mtime:
@@ -24,6 +25,7 @@ def build_library(out: Path | None = None) -> Path:
   return lib
 
 class Predictor:
+  """Single-model GNN cycle predictor for P150 Blackhole kernels."""
   def __init__(self, weights: str | Path, library: str | Path | None = None):
     raw = Path(weights).read_bytes()
     if len(raw) < 28: raise ValueError("truncated P150 graph model")
@@ -41,19 +43,26 @@ class Predictor:
   def _run(self, encoded) -> float:
     nodes, roles, weights, edges, efeats, glob = encoded
     return float(self._fn(self.weights, self.hidden, self.depth, self.rel_dim, len(nodes), nodes, roles, weights, len(edges), edges, efeats, glob))
-  def cycles(self, p, *, params: dict[str, int] | None = None) -> float: return self._run(encode(p, params=params))
+  def cycles(self, p, *, params: dict[str, int] | None = None) -> float:
+    """Predict P150 device cycles for a placed `KernelProgram` `p` (with optional launch `params`)."""
+    return self._run(encode(p, params=params))
 
 class EnsemblePredictor:
+  """Geometric-mean ensemble of GNN cycle predictors for P150 Blackhole kernels."""
   def __init__(self, weights_list: list[str | Path] | tuple[str | Path, ...], library: str | Path | None = None):
     lib = build_library() if library is None else Path(library).resolve()
     self.models = [Predictor(w, lib) for w in weights_list]
     self.model = sha256("".join(m.model for m in self.models).encode()).hexdigest()[:16]
   def cycles(self, p, *, params: dict[str, int] | None = None) -> float:
+    """Predict P150 device cycles as the geometric mean across the ensemble."""
     enc = encode(p, params=params)
     return float(np.exp(np.mean(np.log(np.maximum([m._run(enc) for m in self.models], 1.0)))))
 
 @lru_cache(maxsize=1)
 def default_predictor() -> Predictor | EnsemblePredictor:
+  """Return the cached default P150 GNN predictor (or ensemble if all ensemble weights are present)."""
   return EnsemblePredictor(DEFAULT_ENSEMBLE) if all(w.exists() for w in DEFAULT_ENSEMBLE) else Predictor(DEFAULT_WEIGHTS)
 
-def predict_cycles(p, *, params: dict[str, int] | None = None) -> float: return default_predictor().cycles(p, params=params)
+def predict_cycles(p, *, params: dict[str, int] | None = None) -> float:
+  """Predict P150 device cycles offline for a placed `KernelProgram` `p`."""
+  return default_predictor().cycles(p, params=params)

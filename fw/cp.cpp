@@ -1,7 +1,5 @@
 // Compute queue Command Processor (CP): FIFO program cache + static 2x32 KiB worker ping-pong slots.
 #include "noc.hpp"
-#include "common/queue.hpp"
-#include "cache.hpp"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
@@ -9,9 +7,87 @@ __asm__(".section .entry, \"ax\", @progbits\n"
 
 namespace {
 
+// CP-local FIFO. A cache hit never changes eviction order. Images must be
+// contiguous, so charge any tail padding until the first wrapped entry leaves.
+struct ProgramCache {
+  static constexpr u32 Capacity = 256, Buckets = 512;
+  struct Entry { u32 id_lo, id_hi, addr; u16 span, next; };
+  static_assert(PROG_SLOT_BYTES <= UINT16_MAX && sizeof(Entry) == 16);
+  Entry entries[Capacity];
+  u16 buckets[Buckets];
+  u32 head, tail, count, byte_head, byte_tail, used;
+
+  void reset() {
+    for (auto &b : buckets) b = Capacity;
+    head = tail = count = used = 0;
+    byte_head = byte_tail = CP_CACHE;
+  }
+
+  void evict() {
+    const Entry &old = entries[head];
+    u16 *link = &buckets[old.id_lo % Buckets];
+    while (*link != static_cast<u16>(head)) link = &entries[*link].next;
+    *link = old.next;
+    if (old.addr < byte_head) used -= L1_SIZE - byte_head;
+    used -= old.span;
+    byte_head = old.addr + old.span;
+    if (byte_head == L1_SIZE) byte_head = CP_CACHE;
+    head = (head + 1) % Capacity;
+    --count;
+  }
+
+  const Entry &lookup(const ExecPkt &p, auto fetch) {
+    auto &bucket = buckets[p.id_lo % Buckets];
+    for (u32 i = bucket; i < Capacity; i = entries[i].next) {
+      const Entry &e = entries[i];
+      if (e.id_lo == p.id_lo && e.id_hi == p.id_hi) return e;
+    }
+    const u32 span = (p.prog_bytes + 63u) & ~63u;
+    u32 pad = byte_tail + span > L1_SIZE ? L1_SIZE - byte_tail : 0;
+    while (count == Capacity || (count && used + span + pad > L1_SIZE - CP_CACHE)) evict();
+    if (!count) { byte_head = byte_tail = CP_CACHE; pad = 0; }
+    if (pad) { used += pad; byte_tail = CP_CACHE; }
+    fetch(byte_tail);
+    Entry &e = entries[tail];
+    e = {p.id_lo, p.id_hi, byte_tail, static_cast<u16>(span), bucket};
+    bucket = static_cast<u16>(tail);
+    tail = (tail + 1) % Capacity;
+    ++count;
+    used += span;
+    byte_tail += span;
+    if (byte_tail == L1_SIZE) byte_tail = CP_CACHE;
+    return e;
+  }
+};
+static_assert(sizeof(ProgramCache) <= CP_CACHE - CP_CACHE_META);
+
+// Code residency is independent of dispatch parity. Never overwrite the
+// running slot while the preceding kernel can still be fetching instructions.
+struct CodeSlots {
+  static_assert(PROG_SLOTS == 2);
+  u64 id[PROG_SLOTS];
+  bool valid[PROG_SLOTS];
+  u32 running, generation;
+
+  u32 place(u64 program, u32 &flags, auto broadcast) {
+    #pragma clang loop unroll(full)
+    for (u32 s = 0; s < PROG_SLOTS; ++s) {
+      if (valid[s] && id[s] == program) { running = s; return PROG_SLOT0 + s * PROG_SLOT_BYTES; }
+    }
+    const u32 s = running ^ 1u, base = PROG_SLOT0 + s * PROG_SLOT_BYTES;
+    broadcast(base);
+    id[s] = program; valid[s] = true; running = s;
+    ++generation;
+    flags |= SLOT_NEW_CODE;
+    return base;
+  }
+};
+
+constexpr u32 completion_columns(u32 active) { return (active + GRID_ROWS - 1) / GRID_ROWS; }
+
 auto &cache = *reinterpret_cast<ProgramCache *>(CP_CACHE_META);
 CodeSlots slots;
-u32 seq, target, workers, pmc_lo, pmc_hi, pmc_active;
+u32 seq, target, workers, pmc_active;
 
 // CP exclusively owns NoC0 MCAST_BUF. Its route survives code, descriptor,
 // GO and PMC writes. Only a change of worker count needs address translation.
@@ -54,17 +130,8 @@ void exec(PacketView packet) {
   if (flags & SLOT_NEW_CODE) write32(CP_CODE_GEN, slots.generation);
 
   auto *stage = reinterpret_cast<DispatchSlot *>(CP_SLOT_STAGE + parity * DISPATCH_SLOT_BYTES);
-  u32 args = ep.arg_bytes;
-  if (!(ep.flags & EXEC_INDIRECT)) {
-    u32 rounded = (args + 31u) & ~31u;
-    for (u32 off = 0; off < rounded; off += 32) {
-      #pragma clang loop unroll(full)
-      for (u32 i = 0; i < 8; i++) stage->args[off / 4 + i] = payload[off / 4 + i];
-    }
-    args = rounded;
-  } else if (args) {
-    noc_read(payload[0], payload[1], 0, args, reinterpret_cast<u32>(stage->args));
-  }
+  const u32 args = ep.arg_bytes;
+  for (u32 i = 0; i < (args + 3u) / 4; i++) stage->args[i] = payload[i];
 
   #pragma clang loop unroll(full)
   for (u32 r = 0; r < 5; r++) stage->pc[r] = base + hdr->entry[r];
@@ -72,10 +139,9 @@ void exec(PacketView packet) {
   stage->flags = flags;
   stage->code_gen = slots.generation;
   stage->active = active;
-  stage->pmc_lo = pmc_lo;
-  stage->pmc_hi = pmc_hi;
-  if (pmc_lo | pmc_hi) pmc_active = active;
-  pmc_lo = pmc_hi = 0;
+  stage->pmc_lo = ep.pmc_lo;
+  stage->pmc_hi = ep.pmc_hi;
+  if (ep.pmc_lo | ep.pmc_hi) pmc_active = active;
 
   u32 go = CP_GO_STAGE + parity * 16 + (STEP_EPOCH & 15u);
   write32(go, 0x80000000u | (seq << 1) | parity);
@@ -89,7 +155,7 @@ void exec(PacketView packet) {
   noc_room(0, MCAST_BUF, 1);
   drain_workers();
   c->cmd_ctrl = 1;
-  Q->fifo[0][MCAST_BUF].commit(1);
+  NOC_FIFO[0][MCAST_BUF].commit(1);
   target += completion_columns(active);
   write32(STEP_EPOCH, read32(go));
 }
@@ -106,7 +172,6 @@ void packet(PacketView p) {
   }
   if (p.opcode() == PKT_EXEC) return exec(p);
   if (p.opcode() != PKT_WAIT) drain_workers();
-  if (p.opcode() == PKT_TIMESTAMP) { pmc_lo = p.as<SyncPkt>().value_lo; pmc_hi = p.as<SyncPkt>().value_hi; }
   queue_packet(p.as<SyncPkt>(), CP_SCRATCH);
 }
 
@@ -120,7 +185,7 @@ extern "C" NORETURN cp_main() {
   u32 right = noc_coord(0) & 63u;
   workers = (right - 2) * GRID_ROWS - 2;
   routed_workers = 0;
-  seq = target = pmc_lo = pmc_hi = pmc_active = 0;
+  seq = target = pmc_active = 0;
   cache.reset();
   slots = {};
   write32(CP_PMC_DONE, 0);

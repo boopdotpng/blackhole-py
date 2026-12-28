@@ -1,6 +1,6 @@
 """Qwen 3.8 27B v4 `ModelBackend` adapter for `infserver`.
 
-Uses pre-compiled zero-reallocation v4 `CommandGraph`s for decode/prefill/head/reset,
+Uses pre-compiled zero-reallocation v4 `Queue`s for decode/prefill/head/reset,
 token-by-token prefill (simple & exact until dedicated v4 prefill kernels land),
 and `Card.copy_host` state snapshots for 3-tier RAM/SSD prefix caching across TP=1/2.
 """
@@ -9,10 +9,9 @@ import struct
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import CommandGraph, Param
+from tinybh.runtime import Param, Queue
 from infserver.backend import ModelBackend, StateBlob, StreamParser
 from infserver.models.common import (
-  OfflineGraph,
   gather_d2h_ranks,
   plan_fixed_chunks,
   safe_argmax,
@@ -65,27 +64,27 @@ class Qwen3_8_27BBackend(ModelBackend):
     pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
 
     if offline:
-      bg = OfflineGraph()
+      bg = Queue(stage="emit")
       self._body_scratch = self.model.build_decode_body(bg, tok_p, pos_p)
       self._body_run: Any = bg
 
-      hg = OfflineGraph()
+      hg = Queue(stage="emit")
       self._logit_bufs, self._head_scratch = self.model.build_head(hg)
       self._head_run: Any = hg
 
-      cg = OfflineGraph()
+      cg = Queue(stage="emit")
       self.model.build_reset_caches(cg)
       self._clear_run: Any = cg
     else:
-      bg = CommandGraph(self.model.cluster)
+      bg = Queue(self.model.cluster)
       self._body_scratch = self.model.build_decode_body(bg, tok_p, pos_p)
       self._body_run = bg.compile()
 
-      hg = CommandGraph(self.model.cluster)
+      hg = Queue(self.model.cluster)
       self._logit_bufs, self._head_scratch = self.model.build_head(hg)
       self._head_run = hg.compile(outputs=self._logit_bufs)
 
-      cg = CommandGraph(self.model.cluster)
+      cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
 

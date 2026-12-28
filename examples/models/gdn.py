@@ -1,5 +1,6 @@
 """Logical state transition for the Gated DeltaNet decode kernel in examples/gdn.py."""
-from tinybh import Tensor, param
+from tinybh.verify import Tensor
+from tinybh.verify.tg import param
 
 def step(state:Tensor, q:Tensor, k:Tensor, v:Tensor, gates:Tensor) -> tuple[Tensor, Tensor]:
   def normalize(x): return x * ((x*x).sum(-1, keepdim=True) + 1e-6).rsqrt()

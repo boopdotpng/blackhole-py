@@ -91,7 +91,6 @@ def _common(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
 class LConst(LaneExpr):
   val: float | int | bool
   dtype: DType = dtypes.float32
-  name: str = ""  # the author's name for it, which UIR prints in place of the value
 
   def __post_init__(self):
     # The SFPU holds a float constant as FP32, so that is its value: 1/127 and its nearest FP32 are one constant.
@@ -101,7 +100,6 @@ class LConst(LaneExpr):
 class LParam(LaneExpr):
   slot: int
   dtype: DType = dtypes.float32
-  name: str = ""
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LUnary(LaneExpr):
@@ -208,7 +206,6 @@ def fold_rows(x: LaneExpr, op: str, rows: int = 4) -> LaneExpr:
   if not cd: return _bin_op(op, a, b)
   return _bin_op(op, _bin_op(op, a, b), cd[0] if len(cd) == 1 else _bin_op(op, cd[0], cd[1]))
 
-def lane() -> LaneExpr: return LSf("lane", (), dtypes.int32)
 def lane_row() -> LaneExpr: return LSf("lane_row", (), dtypes.int32)
 def lane_col() -> LaneExpr: return LSf("lane_col", (), dtypes.int32)
 
@@ -381,7 +378,7 @@ def _is_const(u: LaneExpr, v: float) -> bool: return _const_val(u) == v
 
 def _nonneg_int(u: LaneExpr) -> bool:
   if isinstance(u, LConst) and not isinstance(u.val, float): return int(u.val) >= 0
-  return isinstance(u, LSf) and u.op in ("lane", "lane_row", "lane_col")
+  return isinstance(u, LSf) and u.op in ("lane_row", "lane_col")
 
 def _zeros(a: LaneExpr, b: LaneExpr) -> tuple[LaneExpr, LaneExpr]:
   # SFPGT orders bits, so it finds -0.0 < 0.0. Rule out that one pair.
@@ -417,7 +414,7 @@ class Select:
     return out
 
   def mad(self, a: VReg, b: VReg, c: VReg, mode: int = 0) -> VReg:
-    return self.add("mad", lambda d, x, y, z: [tt.SFPMAD(a=x, b=y, c=z, dest=d, mode=mode)], a, b, c)
+    return self.add("mad", lambda d, x, y, z: [tt.SFPMAD(src_a=x, src_b=y, src_c=z, dest=d, mode=mode)], a, b, c)
 
   def copy(self, v: VReg) -> VReg:
     return self.add(v.name, lambda d, s: mov(d, s), v)
@@ -547,7 +544,7 @@ class Select:
         match op:
           case "round_bf16" | "stoch_round":
             r, m = int(op == "stoch_round"), int(op == "round_bf16" or dt is dtypes.bf16)
-            return self.add(op, lambda d, a, r=r, m=m: [tt.SFP_STOCH_RND(rounding=r, b=9, src=a, dest=d, mode=m)], self(x))
+            return self.add(op, lambda d, a, r=r, m=m: [tt.SFP_STOCH_RND(rounding=r, src_b=9, src=a, dest=d, mode=m)], self(x))
           case "neg":
             return self.add("neg", lambda d, a: mov(d, a, True), self(x)) if flt else (
               self.two("neg", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=6), self(x), self.const(0)))
@@ -565,14 +562,13 @@ class Select:
         raise SFPUError(f"no SFPU binary op {op} of {dt}")
       case LSf(op, s):
         match op:
-          case "lane" | "lane_row" | "lane_col":
+          case "lane_row" | "lane_col":
             # LReg 15 is twice the lane number. The emitter adds column parity and,
-            # for lane_row, the four-row group's base in elements. Legacy lane() wraps at 64.
+            # for lane_row, the four-row group's base in elements.
             if self.lane is None: self.lane = VReg("lane")
             if op == "lane_row":
               return self.add(op, lambda d, a: [tt.SFPSHFT(imm=(-4 & 0xFFF), src=a, dest=d, mode=7)], self.lane)
-            if op == "lane" and "lane_row" not in self.lane_ops: return self.lane
-            return self.add(op, lambda d, a, m: [tt.SFPAND(imm=m, src=a, dest=d, mode=1)], self.lane, self.const(15 if op == "lane_col" else 63))
+            return self.add(op, lambda d, a, m: [tt.SFPAND(imm=m, src=a, dest=d, mode=1)], self.lane, self.const(15))
           case _ if (fn := _SF_UNARY.get(op)) is not None: return self.add(op, fn, self(s[0]))
           case "setexp":
             e = int(s[1].val)  # type: ignore[attr-defined]
@@ -601,7 +597,7 @@ class Select:
     bodies = expand_lanes(bodies)
     self.groups.clear()
     nodes = iter_lane(*bodies)
-    self.lane_ops = frozenset(u.op for u in nodes if isinstance(u, LSf) and u.op in ("lane", "lane_row", "lane_col"))
+    self.lane_ops = frozenset(u.op for u in nodes if isinstance(u, LSf) and u.op in ("lane_row", "lane_col"))
     self.uses = Counter(c for u in nodes for c in u.children()) + Counter(bodies)
     results = []
     for body, (out_addrs, out_format) in zip(bodies, outs):
@@ -730,8 +726,8 @@ _NO_INTERLEAVE = frozenset({
   tt.TensixOp.SFPTRANSP, tt.TensixOp.SFPLOADMACRO, tt.TensixOp.SFPCONFIG,
 })
 _REG_FIELDS = {
-  tt.SfpuMem: ("lreg",), tt.SfpuLoadImm: ("lreg",), tt.SfpuMad: ("a", "b", "c", "dest"),
-  tt.SfpuImm16: ("dest",), tt.SfpuAlu: ("src", "dest"), tt.SfpuCast: ("src", "dest"), tt.SfpuStochRnd: ("b", "src", "dest"),
+  tt.SfpuMem: ("lreg",), tt.SfpuLoadImm: ("lreg",), tt.SfpuMad: ("src_a", "src_b", "src_c", "dest"),
+  tt.SfpuImm16: ("dest",), tt.SfpuAlu: ("src", "dest"), tt.SfpuCast: ("src", "dest"), tt.SfpuStochRnd: ("src_b", "src", "dest"),
 }
 
 def _operands(w) -> dict[str, int]:
@@ -783,7 +779,7 @@ def sfpu_macro(op: str, rows: int) -> tuple[tuple[tt.Tensix, ...], tuple[tt.Tens
       slopes, offsets, cut, odd = _LUTS[op]
       lut_d, mad_a, mad_c = (3, tt.LReg.ONE, 12) if odd else (7, 12, 7)
       ws = (_lm(0, 3, 0), tt.SFPLUTFP32(dest=lut_d, mode=cut - 1 + 4 * odd), tt.SFPNOP())
-      tmpls = (tt.SFPMAD(a=mad_a, b=0, c=mad_c, dest=12, mode=0),)
+      tmpls = (tt.SFPMAD(src_a=mad_a, src_b=0, src_c=mad_c, dest=12, mode=0),)
       seqs, extra = ((None, (0, 2, 0xC0), None, (4, 0x40)),), _lut_setup((slopes, offsets), True)
     case "exp_fast" | "exp2_fast" if rows == 16:
       scale = (256.0 / math.log(2.0)) if op == "exp_fast" else 256.0
@@ -794,8 +790,8 @@ def sfpu_macro(op: str, rows: int) -> tuple[tuple[tt.Tensix, ...], tuple[tt.Tens
       ]
       ws = (tt.SFPNOP(),) * 3 + tuple(_lm(seq, i % 4, 2 * i) for seq in (1, 0) for i in range(8))
       tmpls = (
-        tt.SFPSWAP(imm=0, src=0, dest=14, mode=1), tt.SFPMAD(a=12, b=0, c=13, dest=0, mode=0),
-        tt.SFP_STOCH_RND(rounding=0, imm=0, b=0, src=0, dest=0, mode=14), tt.SFPSHFT(imm=15, src=0, dest=0, mode=1),
+        tt.SFPSWAP(imm=0, src=0, dest=14, mode=1), tt.SFPMAD(src_a=12, src_b=0, src_c=13, dest=0, mode=0),
+        tt.SFP_STOCH_RND(rounding=0, imm=0, src_b=0, src=0, dest=0, mode=14), tt.SFPSHFT(imm=15, src=0, dest=0, mode=1),
       )
       seqs, span = (((3, 3, 0xC0), (1, 0, 0x80), (2, 2, 0), (4, 0x40)), ((0, 0, 0), None, None, (2, 0))), 8
     case _: return None

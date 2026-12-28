@@ -1,122 +1,54 @@
-"""Unified pure-symbolic functional verification API: `check()` and `compare()`."""
+"""Pure-symbolic functional verification API: `check()`."""
 from __future__ import annotations
-import re
-from dataclasses import dataclass
 from typing import Any
 from tinygrad import Tensor, graph_rewrite
-from tinybh.autogen import cfg
-from tinybh.compiler.lower import fmt
-from tinybh.dtype import dtypes as bh_dtypes
-from tinybh.precision import GraphReport, OpPrecision
 from tinybh.runtime.buffer import Buffer
 from tinybh.runtime.grid import P150
 from tinybh.verify.egraph import prove_equal
-from tinybh.verify.lift import TraceResult, _kernels, _logical_shape, _pm_canonicalize_reduces, pm_strip_float_casts, trace
+from tinybh.verify.lift import _kernels, _logical_shape, _pm_canonicalize_reduces, pm_strip_float_casts, trace
 from tinybh.verify.tg import SpecGraph, canonicalize_ranges, lower_spec, param
 
-EQUAL, DIFFERENT, UNKNOWN = "EQUAL", "DIFFERENT", "UNKNOWN"
-_FPU_FID_RE = re.compile(r"^(?:mma|elwmul)\s+(\w+)x(\w+)\s+HiFi(\d+)$")
-_DT_BY_NAME = {dt.name: dt for dt in (bh_dtypes.f32, bh_dtypes.tf32, bh_dtypes.f16, bh_dtypes.bf16, bh_dtypes.bfp8, bh_dtypes.bfp4,
-                                      bh_dtypes.fp8e4m3, bh_dtypes.fp8e5m2)}
-
-@dataclass(frozen=True)
-class CheckResult:
-  verdict: str
-  trace: TraceResult
-  ref: SpecGraph
-  precision: GraphReport
-  detail: str = ""
-  def summary(self) -> str:
-    hdr = f"CheckResult({self.verdict}): outputs={self.trace.math.shapes}" + (f" ({self.detail})" if self.detail else "")
-    return f"{hdr}\n{self.precision.summary()}"
-
-@dataclass(frozen=True)
-class CompareResult:
-  verdict: str
-  a: TraceResult
-  b: TraceResult
-  precision_diff: tuple[tuple[OpPrecision, ...], tuple[OpPrecision, ...]]
-  static_delta: dict[str, Any]
-  detail: str = ""
-  def summary(self) -> str:
-    lines = [f"CompareResult({self.verdict}): outputs={self.a.math.shapes}", *([f"  detail: {self.detail}"] if self.detail else []),
-             f"  static_delta: {self.static_delta}"]
-    for sign, label, ops in (("-", "A", self.precision_diff[0]), ("+", "B", self.precision_diff[1])):
-      lines.extend(f"  {sign} only in {label} [{o.unit}] {o.kind} ({o.bits_off:.2f}b off): {', '.join(q.code for q in o.quirks)}" for o in ops)
-    return "\n".join(lines)
-
-def _compare_specs(want_spec: SpecGraph, got_spec: SpecGraph) -> tuple[str, str]:
-  if want_spec.shapes != got_spec.shapes: raise ValueError(f"{DIFFERENT}: expected output shapes {want_spec.shapes}, got {got_spec.shapes}")
-  used_egraph, rules = False, pm_strip_float_casts + _pm_canonicalize_reduces
+def _compare_specs(want_spec: SpecGraph, got_spec: SpecGraph) -> bool:
+  if want_spec.shapes != got_spec.shapes: raise ValueError(f"DIFFERENT: expected output shapes {want_spec.shapes}, got {got_spec.shapes}")
+  rules = pm_strip_float_casts + _pm_canonicalize_reduces
   for i in range(len(want_spec.outputs)):
     w, g = (canonicalize_ranges(graph_rewrite(s.inline_output(i), rules)) for s in (want_spec, got_spec))
     if w is g: continue
-    if not prove_equal(w, g): raise ValueError(f"{UNKNOWN} at output {i} {want_spec.shapes[i]}: could not prove symbolic equivalence")
-    used_egraph = True
-  return EQUAL, ("symbolic e-graph proof" if used_egraph else "exact symbolic match")
+    if not prove_equal(w, g): raise ValueError(f"UNKNOWN at output {i} {want_spec.shapes[i]}: could not prove symbolic equivalence")
+  return True
 
-def _fpu_fidelity_gap(o: OpPrecision) -> tuple[int, int] | None:
-  if o.unit != "fpu" or not any(q.code.endswith("_partial_omit") for q in o.quirks): return None
-  if (m := _FPU_FID_RE.match(o.kind)) is None: return (1, 4)
-  a_dt, b_dt, got_fid = _DT_BY_NAME.get(m.group(1)), _DT_BY_NAME.get(m.group(2)), int(m.group(3))
-  best = 4 if a_dt is None or b_dt is None else cfg.fidelity_plan(fmt(a_dt), fmt(b_dt), exact=False)[0]
-  return (got_fid, best) if got_fid < best else None
-
-def _classify_site(o: OpPrecision) -> tuple[str, int | None, str] | None:
-  if (q := next((q for q in o.quirks if q.code == "unpack_f32_to_tf32_trunc"), None)) is not None: return ("tf32_trunc", None, q.detail)
-  if (gap := _fpu_fidelity_gap(o)) is not None: return ("fidelity", gap[0], next(q.detail for q in o.quirks if q.code.endswith("_partial_omit")))
-  if o.bits_off > 0 and (o.unit == "sfpu" or (o.unit in ("pack", "l1_acc") and (o.intermediate or o.unit == "l1_acc"))):
-    return ("approx" if o.unit == "sfpu" else "narrow_pack", None, "; ".join(q.detail for q in o.quirks) or o.kind)
-  return None
-
-def _precision_sites(report: GraphReport) -> tuple[OpPrecision, ...]:
-  return tuple(o for kr in report.kernels for o in kr.ops if _classify_site(o) is not None)
-
-def _check_precision(report: GraphReport, *, fidelity: int | None = None, approx: bool = False, tf32: bool = False, narrow: bool = False) -> None:
-  allowed = {"tf32_trunc": tf32, "approx": approx, "narrow_pack": narrow}
-  bad = [(tag, o, msg) for kr in report.kernels for o in kr.ops if (c := _classify_site(o)) is not None
-         for tag, fid, msg in (c,) if (fidelity is None or fid < fidelity if tag == "fidelity" else not allowed[tag])]
-  if bad:
-    raise ValueError("\n".join(["PRECISION: unbudgeted deviation(s) from best-case Blackhole precision:",
-                                *(f"  [{t}] {o.origin}: {o.kind} ({o.bits_off:.2f}b off) — {m}" for t, o, m in bad)]))
-
-def _build_ref_spec(ref, tr: TraceResult, args: tuple, assume: dict[int, Any] | None = None) -> SpecGraph:
+def _build_ref_spec(ref, tr, args: tuple, assume: dict[int, Any] | None = None) -> SpecGraph:
   if isinstance(ref, SpecGraph): return ref
   if isinstance(ref, Tensor) or (isinstance(ref, tuple) and all(isinstance(t, Tensor) for t in ref)): return lower_spec(ref)
   if not callable(ref): raise TypeError(f"unsupported reference type {type(ref).__name__}")
-  buf_args = [a for a in args if isinstance(a, Buffer)]
-  sym = ([param(s, b.shape, b.dtype) for s, b in enumerate(buf_args)] if buf_args else
+  sym = ([param(s, b.shape, b.dtype) for s, b in enumerate(args)] if args else
          [param(s, _logical_shape(x), x.dtype) for s, x in enumerate(tr.kernels[0].program.inputs)])
   if assume: sym = [assume[s](t) if s in assume else t for s, t in enumerate(sym)]
   return out if isinstance(out := ref(*sym), SpecGraph) else lower_spec(out)
 
-def _diff_spec(fwd_fn, wrt: tuple[int, ...] | None, keep_out: bool, has_dout: bool):
-  def ref(*args: Tensor):
-    dout, sym = (args[0], args[1:]) if has_dout else (None, args)
-    out = fwd_fn(*sym)
-    grads = tuple(out.gradient(*(sym[i] for i in (range(len(sym)) if wrt is None else wrt)), gradient=dout))
-    return (out, *grads) if keep_out else (grads[0] if len(grads) == 1 else grads)
-  return ref
+def _queue_ext_refs(q) -> tuple:
+  from tinybh.compiler.ir import KernelProgram
+  from tinybh.verify.lift import _mem_key
+  seen, refs = set(), []
+  for b in getattr(q, "_inputs", ()):
+    if isinstance(b, Buffer) and (k := _mem_key(b)) not in seen: seen.add(k); refs.append(b)
+  for op in q.ops:
+    if op.kind != "exec": continue
+    p0 = op.payload[0]
+    p = p0 if isinstance(p0, KernelProgram) else q._kernels.get(p0.pid)
+    ins, outs = (op.payload[1], op.payload[2]) if isinstance(p0, KernelProgram) else (op.reads, op.writes)
+    for x, ref in zip(ins, p.inputs):
+      if (k := _mem_key(x)) not in seen: seen.add(k); refs.append(ref)
+    for x in outs: seen.add(_mem_key(x))
+  return tuple(refs)
 
-def grad_spec(fwd_fn, *, wrt: tuple[int, ...] | None = None, return_loss: bool = True): return _diff_spec(fwd_fn, wrt, return_loss, False)
-def vjp_spec(fwd_fn, *, wrt: tuple[int, ...] | None = None, return_out: bool = False): return _diff_spec(fwd_fn, wrt, return_out, True)
-
-def check(impl, ref, *args, grid=P150, to: str = "select", fidelity: int | None = None, approx: bool = False,
-          tf32: bool = False, narrow: bool = False, assume: dict[int, Any] | None = None, **kwargs) -> CheckResult:
-  tr = trace(impl, *args, grid=grid, to=to, assume=assume, **kwargs)
-  if tr.opaque: raise ValueError(f"{UNKNOWN}: opaque op(s) prevented verification: {tr.opaque}")
-  ref_spec = _build_ref_spec(ref, tr, () if isinstance(impl, _kernels()) else (*args, *kwargs.values()), assume=assume)
-  verdict, detail = _compare_specs(ref_spec, tr.math)
-  _check_precision(tr.precision, fidelity=fidelity, approx=approx, tf32=tf32, narrow=narrow)
-  return CheckResult(verdict, tr, ref_spec, tr.precision, detail)
-
-def compare(impl_a, impl_b, *args, grid=P150, to: str = "select", assume: dict[int, Any] | None = None, **kwargs) -> CompareResult:
-  ta, tb = (trace(impl, *args, grid=grid, to=to, assume=assume, **kwargs) for impl in (impl_a, impl_b))
-  if ta.opaque or tb.opaque: raise ValueError(f"{UNKNOWN}: opaque op(s) prevented comparison: a={ta.opaque}, b={tb.opaque}")
-  verdict, detail = _compare_specs(ta.math, tb.math)
-  def sig(o: OpPrecision): return (o.unit, o.kind, round(o.bits_off, 4), o.intermediate, tuple(q.code for q in o.quirks))
-  sites_a, sites_b = _precision_sites(ta.precision), _precision_sites(tb.precision)
-  sa, sb = {sig(o) for o in sites_a}, {sig(o) for o in sites_b}
-  delta = {"kernels": (len(ta.kernels), len(tb.kernels)),
-           "ops": (sum(len(k.program.ops) for k in ta.kernels), sum(len(k.program.ops) for k in tb.kernels))}
-  return CompareResult(verdict, ta, tb, (tuple(o for o in sites_a if sig(o) not in sb), tuple(o for o in sites_b if sig(o) not in sa)), delta, detail)
+def check(impl, ref, *args, grid=P150, assume: dict[int, Any] | None = None, **kwargs) -> bool:
+  """Prove pure-symbolic math equivalence between `impl` (kernel, `Queue`, `@bh.jit`, or function) and `ref`. Returns True or raises ValueError."""
+  from tinybh.runtime.graph import CompiledQueue, Queue, jit
+  tr = trace(impl, *args, grid=grid, assume=assume, **kwargs)
+  if tr.opaque: raise ValueError(f"UNKNOWN: opaque op(s) prevented verification: {tr.opaque}")
+  if isinstance(impl, (Queue, CompiledQueue)): ref_args = _queue_ext_refs(impl)
+  elif isinstance(impl, jit) and not args and not kwargs and impl.queue is not None: ref_args = _queue_ext_refs(impl.queue)
+  else: ref_args = () if isinstance(impl, _kernels()) else tuple(a for a in (*args, *kwargs.values()) if isinstance(a, Buffer))
+  ref_spec = _build_ref_spec(ref, tr, ref_args, assume=assume)
+  return _compare_specs(ref_spec, tr.math)

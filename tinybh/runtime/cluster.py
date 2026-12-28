@@ -3,12 +3,13 @@ from __future__ import annotations
 import atexit, collections, contextlib, mmap
 from functools import cache
 from typing import NamedTuple
-from tinybh.helpers import round_up
+from tinybh.helpers import NULL, round_up
 from tinybh.runtime.abi import ETH_X
-from tinybh.runtime.card import Card
+from tinybh.runtime.card import Card, NullCard
 from tinybh.runtime.sys import FileIOInterface, MMIOInterface, visible_cards
 
 class EthLink(NamedTuple):
+  """Active bidirectional Ethernet link pairing channels on two Blackhole cards."""
   src: Card
   dst: Card
   src_ch: int
@@ -19,11 +20,12 @@ class EthLink(NamedTuple):
   def dst_coord(self) -> int: return 64 + ETH_X[self.dst_ch]
 
 class SharedRing:
+  """Pinned host-memory ring buffer used for PCIe peer transfers between two cards."""
   def __init__(self, cards:tuple[Card, ...], slots:int=4, slot_bytes:int=1 << 20):
     self.cards, self.slots, self.slot_bytes, self.bus = cards, slots, slot_bytes, {}
     self.nbytes = round_up(4096 + slots * slot_bytes, mmap.PAGESIZE)
     self.va = FileIOInterface.anon_mmap(0, self.nbytes, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, 0)
-    self.ctl = MMIOInterface(self.va, 16, fmt="Q").mv  # [0]=prod, [1]=cons
+    self.ctl = MMIOInterface(self.va, 32, fmt="I").mv  # [0]=prod (+0), [4]=cons (+16)
     try:
       for c in cards: self.bus[c] = c.pin(self.va, self.nbytes)
     except BaseException:
@@ -32,9 +34,9 @@ class SharedRing:
     self.reset()
   def reset(self):
     if self.va is None: raise ValueError("PCIe ring is closed")
-    self.ctl[0] = self.ctl[1] = 0
+    self.ctl[0] = self.ctl[4] = 0
   def prod_addr(self, card:Card) -> int: return self.bus[card]
-  def cons_addr(self, card:Card) -> int: return self.bus[card] + 8
+  def cons_addr(self, card:Card) -> int: return self.bus[card] + 16
   def slot_addr(self, card:Card, slot:int) -> int: return self.bus[card] + 4096 + (slot % self.slots) * self.slot_bytes
   def close(self):
     if self.va is None: return
@@ -45,12 +47,19 @@ class SharedRing:
     self.va = None
 
 class Cluster:
-  def __init__(self, cards:list[Card]|None=None, *, eth:bool=True):
-    self.cards = [Card(i) for i in range(len(visible_cards()))] if cards is None else list(cards)
+  """Multi-card Blackhole cluster managing cards, trained Ethernet links, and PCIe shared rings."""
+  def __init__(self, cards:int|list[Card|int]|tuple[Card|int, ...]|None=None, *, eth:bool=True):
+    """Initialize a cluster over `cards` (count, card/index sequence, or `None` for all visible cards)."""
+    if cards is None: self.cards = [get_card(0)] if NULL else [get_card(i) for i in range(len(visible_cards()))]
+    elif isinstance(cards, int): self.cards = [get_card(i) for i in range(cards)]
+    else: self.cards = [get_card(c) for c in cards]
     self.links: dict[tuple[Card, Card], list[EthLink]] = collections.defaultdict(list)
     self.rings: dict[tuple[Card, Card], SharedRing] = {}
     if eth and len(self.cards) > 1: self._discover_eth()
     atexit.register(self.close)
+  def __len__(self) -> int: return len(self.cards)
+  def __getitem__(self, i:int) -> Card: return self.cards[i]
+  def __iter__(self): return iter(self.cards)
 
   def _discover_eth(self):
     info = {c: c.trained_eth() for c in self.cards}
@@ -71,6 +80,7 @@ class Cluster:
         configured.add(a)
 
   def transport(self, src:Card, dst:Card, *, via:str|None=None) -> tuple[str, object]:
+    """Select inter-card transport (`'eth'` if linked, else `'pcie'`) between `src` and `dst`."""
     if via not in (None, "eth", "pcie"): raise ValueError(f"unknown transport {via!r}")
     if src is dst: return ("local", None)
     if via == "eth" or (via is None and self.links.get((src, dst))):
@@ -79,7 +89,8 @@ class Cluster:
     if (key := (src, dst)) not in self.rings: self.rings[key] = SharedRing(key)
     return ("pcie", self.rings[key])
 
-  def close(self):
+  def close(self) -> None:
+    """Sync all cards in this cluster and release PCIe shared rings."""
     if self.rings:
       for c in self.cards:
         if not c._closed: c.sync()
@@ -87,20 +98,35 @@ class Cluster:
     self.rings.clear()
 
 _cards: dict[int, Card] = {}
+_null_cards: dict[int, NullCard] = {}
 _cluster: Cluster | None = None
 
 def get_card(idx:int|str|Card=0) -> Card:
+  """Return the cached `Card` (or `NullCard` under `NULL=1` / `'NULL:i'`) for device index or string `idx`."""
   if not isinstance(idx, (int, str)): return idx
-  i = (0 if (u := idx.upper()) in ("TT", "TT:0") else int(u.split(":")[1])) if isinstance(idx, str) else idx
+  i = (0 if (u := idx.upper()) in ("TT", "TT:0", "NULL", "NULL:0") else int(u.split(":")[1])) if isinstance(idx, str) else idx
+  if NULL or (isinstance(idx, str) and idx.upper().startswith("NULL")):
+    if i not in _null_cards: _null_cards[i] = NullCard(i)
+    return _null_cards[i]
   if i not in _cards: _cards[i] = Card(i)
   return _cards[i]
 
 @cache
 def pcie_pair(src:Card, dst:Card) -> Cluster: return Cluster([src, dst], eth=False)
 
-def get_cluster() -> Cluster:
+def ensure_cluster(cards:tuple[Card, ...]|list[Card]) -> Cluster:
   global _cluster
-  if _cluster is None: _cluster = Cluster([get_card(i) for i in range(len(visible_cards()))])
+  if _cluster is not None and all(c in _cluster.cards for c in cards): return _cluster
+  if len(cards) > 1 and all(hasattr(c, "trained_eth") for c in cards):
+    _cluster = Cluster(list(dict.fromkeys([*(_cluster.cards if _cluster else ()), *cards])))
+    return _cluster
+  return pcie_pair(cards[0], cards[1])
+
+def get_cluster(n:int|None=None) -> Cluster:
+  """Return the process-wide default `Cluster` (initializing at least `n` cards when specified)."""
+  global _cluster
+  if _cluster is None or (n is not None and len(_cluster.cards) < n):
+    _cluster = Cluster(n)
   return _cluster
 
 def _cleanup():

@@ -80,7 +80,7 @@ def collect(card, out):
     card.copy_host(True, buf.addr, np.full(buf.nbytes // 4, 0.25 + i / 16, np.float32))
   for idx, r in enumerate(cases()):
     k, args, kw = params(r)
-    graph = b.CommandGraph()
+    graph = b.Queue()
     args = [x.replace(mem=mem.view(0, x.nbytes)) for x, mem in zip(args, buffers)]
     y = k.enqueue(graph, *args, **kw, timed=True)
     batch = graph.compile()
@@ -102,9 +102,10 @@ if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("output")
   args = ap.parse_args()
-  assert visible_cards()[1] == 1 and not b.VIZ
+  from tinybh.helpers import VIZ
+  assert visible_cards()[1] == 1 and not VIZ
   with open(args.output, "x") as f:
-    card = b.Card(1)
+    card = b.runtime.Card(1)
     try:
       assert len(card.workers) == 138
       collect(card, f)

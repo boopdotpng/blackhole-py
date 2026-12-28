@@ -3,6 +3,7 @@ import functools
 import numpy as np
 import tinybh as bh
 from tinybh import dtypes
+from tinybh.runtime import P150
 from infserver.models.common import CORES, WEIGHTS_DIR, zero_tiles
 
 # =============================================================================
@@ -103,12 +104,12 @@ def make_centered_rmsnorm(d_blk: int = D_BLK, cores: int = 20):
     c = g.core.id
     b0 = c * per
     xl, wl = x[b0:b0 + per].read(), w[b0:b0 + per].read()
-    i = g.range(per)
-    sums = (xl[i] * xl[i]).sum(i).sum().pack().gather(root=(0, 0), at=c, count=cores)
+    for i, s in g.loop(per, carry=dict(ss=bh.zeros((4, 1, 16)))): s.next(ss=s.ss + xl[i] * xl[i])
+    sums = s.ss.sum().pack().gather(root=(0, 0), at=c, count=cores)
     inv = g.l1((1, 16))
     with g.when(c == 0):
-      j = g.range(cores)
-      inv[...] = (sums[j].sum(j) * (1.0 / (d_blk * 64)) + EPS).rsqrt()
+      for j, s in g.loop(cores, carry=dict(acc=bh.zeros((1, 16)))): s.next(acc=s.acc + sums[j])
+      inv[...] = (s.acc * (1.0 / (d_blk * 64)) + EPS).rsqrt()
     scale = inv.mcast()
     for i in g.loop(per): out[b0 + i] = xl[i] * scale * (wl[i] + 1.)
     return out
@@ -177,8 +178,8 @@ def make_ba_proj(dt: int = DT, k_splits: int = 10, slab: int = 16):
     root = b * k_splits
     pieces = part.pack().gather(root=(root // g.core.grid.rows, root % g.core.grid.rows), at=k, count=k_splits)
     with g.when(k == 0):
-      i = g.range(k_splits)
-      out[b] = pieces[i].sum(i)
+      for i, s in g.loop(k_splits, carry=dict(acc=bh.zeros(pieces.shape[1:]))): s.next(acc=s.acc + pieces[i])
+      out[b] = s.acc
     return out
 
   return ba_proj
@@ -221,8 +222,8 @@ def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = 
     qn, kn = q_norm.mcast(), k_norm.mcast()
     cs, sn = cos_tab[pos].mcast(), sin_tab[pos].mcast()
     x = qkvg[start:start + chunks].read()
-    i = g.range(chunks)
-    inv = ((x[i] * x[i]).sum(i).sum() * (1. / (16 * hd_t)) + EPS).rsqrt()
+    for i, s in g.loop(chunks, carry=dict(ss=bh.zeros((4, 1, 16)))): s.next(ss=s.ss + x[i] * x[i])
+    inv = (s.ss.sum() * (1. / (16 * hd_t)) + EPS).rsqrt()
 
     def normed(b):
       d = b * 4
@@ -264,7 +265,7 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
   """Use one worker per short query. For long contexts, pack six Q heads and split the KV blocks six ways."""
   assert hd_t % 4 == 0 and h_q % h_kv == 0
   chunks, group = hd_t // 4, h_q // h_kv
-  rows = bh.P150.rows
+  rows = P150.rows
   workers = ((h_kv * chunks + rows - 1) // rows) * rows * group  # Whole columns for the row multicasts.
   split = group == GQA and workers <= CORES
 
@@ -282,8 +283,8 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
       for t, c in g.loop((n + step - 1 - part) // step, carry=initial):
         block = (part + t * step).clamp(0, blocks - 1)
         k = k_cache[block, kv].read(depth=2).view(hd_t, 16, 16)
-        d = g.range(hd_t)
-        dot = q[d].matmul(k[d], T=True, fidelity=2).sum(d)
+        for d, ds in g.loop(hd_t, carry=dict(dot=bh.zeros(shape))): ds.next(dot=ds.dot + q[d].matmul(k[d], T=True, fidelity=2))
+        dot = ds.dot
         s = (bh.splat(pos - block * 16, shape) >= bh.lane_col()).where(dot * (16 * hd_t) ** -0.5, -1e30)
         peak = c.m.maximum(s.max(over=bh.cols))
         alpha, prob = (c.m - peak).exp(), (s - peak).exp()
@@ -319,11 +320,11 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
         parts = bh.stack(c.m, c.l, *c.o).pack().gather(root=peers.root, at=part, count=group)
         result = g.l1((4, 8, 16))
         with g.when(part == 0):
-          a, b = g.range(group), g.range(group)
-          peak = parts[a, 0].max(a)
-          scale = (parts[b, 0] - peak).exp()
-          den = (parts[b, 1] * scale).sum(b)
-          result[...] = (parts[b, 2:] * scale).sum(b) / den
+          for a, s in g.loop(group, carry=dict(peak=bh.full((8, 16), float("-inf")))): s.next(peak=s.peak.maximum(parts[a, 0]))
+          for b, r in g.loop(group, carry=dict(den=bh.zeros((8, 16)), num=bh.zeros((4, 8, 16)))):
+            scale = (parts[b, 0] - s.peak).exp()
+            r.next(den=r.den + parts[b, 1] * scale, num=r.num + parts[b, 2:] * scale)
+          result[...] = r.num / r.den
         merged = result.mcast(to=peers).view(4, 8, 1, 16)
         y[...] = bh.stack(*(merged[i, part] for i in range(4)))
       gate = qkvg[(h_q + h + part) * chunks + j].read()
@@ -356,10 +357,10 @@ def make_gdn_conv4_decode(cores: int = 80):
 
 def _gated_rms(g, out, h, o, z, w):
   chunks = o.shape[0] // 4
-  i = g.range(chunks)
   o = o.view(chunks, 4, 1, 16)
   w = w.view(chunks, 4, 1, 16)
-  inv = ((o[i] * o[i]).sum(i).sum() * (1. / (64 * chunks)) + EPS).rsqrt()
+  for i, s in g.loop(chunks, carry=dict(ss=bh.zeros((4, 1, 16)))): s.next(ss=s.ss + o[i] * o[i])
+  inv = (s.ss.sum() * (1. / (64 * chunks)) + EPS).rsqrt()
   for j in g.loop(chunks):
     out[h * chunks + j] = o[j] * inv * w[j] * z[j].silu()
 
@@ -386,8 +387,8 @@ def make_gdn_state_decode(kh: int = KH, vh: int = VH, kd_t: int = KD_T, vd_t: in
 
     def normalize(start, scale):
       x = qkv[start:start + kd_blk].read()
-      i = g.range(kd_blk)
-      inv = ((x[i] * x[i]).sum(i).sum() + EPS).rsqrt() * scale
+      for i, s in g.loop(kd_blk, carry=dict(ss=bh.zeros((4, 1, 16)))): s.next(ss=s.ss + x[i] * x[i])
+      inv = (s.ss.sum() + EPS).rsqrt() * scale
       buf = g.l1((kd_blk, 4, 16, 16))
       for j in g.loop(kd_blk): buf[j] = (x[j] * inv).bcast(row=0)
       return buf.view(kd_t // 2, 2, 16, 16)
@@ -403,8 +404,8 @@ def make_gdn_state_decode(kh: int = KH, vh: int = VH, kd_t: int = KD_T, vd_t: in
     for i in g.loop(per):
       r = part * per + i
       old = state[h, r].read(depth=2).view(kd_t // 2, 2, 16, 16)
-      j = g.range(kd_t // 2)
-      pred = sum((old[j] * k[j]).sum(j)).sum(over=bh.cols)
+      for j, s in g.loop(kd_t // 2, carry=dict(acc=bh.zeros((2, 16, 16)))): s.next(acc=s.acc + old[j] * k[j])
+      pred = sum(s.acc).sum(over=bh.cols)
       delta = beta * (v[r].T - pred * decay)
       for j, c in g.loop(kd_t // 2, carry=dict(o=bh.zeros((2, 16, 16)))):
         new = old[j] * decay + delta * k[j]

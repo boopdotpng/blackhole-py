@@ -2,7 +2,7 @@
 import argparse
 import time
 from collections import Counter
-from tinybh import UOp, lower_spec
+from tinybh.verify.tg import UOp, lower_spec
 from tinygrad import Ops
 from examples.models import gdn, llama3
 from infserver.models.inkling import spec as inkling

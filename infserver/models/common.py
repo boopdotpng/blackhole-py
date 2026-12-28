@@ -4,8 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import Buffer, P150, dtypes, kernel, zeros
-from tinybh.helpers import round_up
+from tinybh import Buffer, dtypes, kernel, zeros
 
 CORES = 138
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -47,7 +46,8 @@ def read_block_slices(f, name: str, ranges: Sequence[tuple[int, int]], extra: np
 @kernel(cores=CORES)
 def zero_tiles(g, buf):
   """Zero any dense 16x16 tiled f32/bf16 DRAM buffer in place on-device at full DRAM bandwidth."""
-  z = g.eval(zeros((16, 16))).pack(buf.dtype)
+  z = g.l1((16, 16), buf.dtype)
+  z[...] = zeros((16, 16))
   for i in g.shard(buf.shape[0]): buf[i] = z
   return buf
 
@@ -70,37 +70,6 @@ def plan_fixed_chunks(n_tokens: int, chunk_size: int) -> list[int]:
     chunks.append(take)
     rem -= take
   return chunks
-
-
-class OfflineGraph:
-  """Offline graph recorder that lowers every unique v4 kernel configuration to `to='emit'`."""
-
-  def __init__(self, l1_floor: int = 0):
-    self.l1_floor = l1_floor
-    self.launches: list[tuple[str, Any]] = []
-
-  def enqueue(self, k, *args, timed: bool = False, **kw):
-    del timed
-    ins = [a for a in args if isinstance(a, Buffer)]
-    p = k.lower(*args, grid=P150, **kw)
-    self.launches.append((k.__name__, p))
-    upd = dict(p.updates)
-    out = []
-    for i, x in enumerate(p.outputs):
-      if i in upd:
-        out.append(ins[upd[i]])
-      elif x.space == "L1":
-        b = x.buffer().replace(cores=(1 << p.cores) - 1)
-        self.l1_floor -= round_up(max(64, b.nbytes), 64)
-        out.append(b)
-      else:
-        out.append(x.buffer())
-    return p.result(out)
-
-
-def enqueue_op(graph, k, *args, **kw):
-  """Enqueue a v4 kernel into either a live `CommandGraph` or an `OfflineGraph`."""
-  return graph.enqueue(k, *args, **kw) if isinstance(graph, OfflineGraph) else k.enqueue(graph, *args, **kw)
 
 
 def gather_d2h(card, slices: Sequence[tuple[Any, int, int]], dst_mv: memoryview) -> None:

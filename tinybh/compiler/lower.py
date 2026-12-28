@@ -6,7 +6,7 @@ place    ties values that can share storage, assigns Dst rows and L1 bytes, then
 split    projects the ops onto the five processes and gives every handshake a channel.
 """
 from __future__ import annotations
-import functools, itertools
+import functools, itertools, struct
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from itertools import count
@@ -17,7 +17,7 @@ from tinybh.dtype import DType, dtypes
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
-from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
+from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, Pack, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
 from .ir import BRISC, NCRISC, Barrier, Gather, Port, Push, Send, Shuffle, has_param, load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
@@ -53,19 +53,26 @@ class UnpackPlan(InstPlan):
 class PackPlan(InstPlan):
   source: DType
   target: DType
-  relu: bool = False
+  relu: bool | float = False
   accumulate: Val | None = None
+  mask: tuple[int, int] | None = None
+  fill: float = 0.0
 
 @dataclass(frozen=True, repr=False, kw_only=True)
 class MatrixPlan(InstPlan):
   fidelity: int
+  bcast: int = 0
 
-  def __repr__(self) -> str: return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}"
+  def __repr__(self) -> str:
+    bc = ("", " bcast=col", " bcast=row", " bcast=scalar")[self.bcast]
+    return f"{self.kind} fidelity={self.fidelity}{bc} release={('-', 'A', 'B', 'AB')[self.release]}"
 
 @dataclass(frozen=True, repr=False, kw_only=True)
 class WidenPlan(InstPlan):
   source: DType
   target: DType
+  bcast: int = 0
+  row: int = 0
 
 @dataclass(frozen=True, repr=False)
 class ZeroAccPlan(InstPlan): pass
@@ -81,26 +88,68 @@ class SfpuPlan(InstPlan):
   lane_row: bool = False
   scalar: Val | None = None
   shuffle: Shuffle | None = None
+  bcast: Bcast | None = None
+  reduce: Reduce | None = None
 
   def __repr__(self) -> str: return self.kind if self.repeat is None else f"{self.kind} ({len(self.body)} SFPU instructions)"
 
 # TRISC0: the unpackers
 
 def _unpack_plan(op) -> UnpackPlan:
+  if not op.src:
+    (y,) = op.dst
+    unit = int(y.space == "B")
+    up, f = cfg.UNPACK[unit], cfg.DTYPE_FMT[fmt(y.dtype)]
+    target = cfg.DF.TF32 if y.dtype is dtypes.tf32 else f.l1_fmt
+    sets = [up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target), up.lf8_e4m3(f.lf8_e4m3)]
+    if unit == 0: sets.append(up.unpack_to_dst[0](0))
+    fill = 2 if op.arg == "ones" else 0
+    body = (tt.UNPACR_NOP(unpacker=unit, set_dvalid=1, stall_own_bank=1, fill_neg_inf=fill, mode=1),)
+    return UnpackPlan(op.arg, cfg=tuple(sets), body=body, source=y.dtype, target=y.dtype, unit=unit)
   x, y = op.src[0], op.dst[0]
   if fmt(x.dtype) not in cfg.DTYPE_FMT: raise TypeError(f"unsupported unpack format {x.dtype}")
   target_dt = dtypes.tf32 if y.space != "Dst" and x.dtype is dtypes.f32 else x.dtype
   unit, direct = int(y.space == "B"), y.space == "Dst"
   up, adc = cfg.UNPACK[unit], (tt.Adc.UNPACK0, tt.Adc.UNPACK1)[unit]
   f = cfg.DTYPE_FMT[fmt(x.dtype)]
+  target = cfg.DF.TF32 if target_dt is dtypes.tf32 else cfg.DTYPE_FMT[fmt(target_dt)].l1_fmt
+  size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
+  nc = x.face_grid[-1] if x.row_major else 1
+  if x.row_major and nc > 1 and x.rows > 1:
+    strips = x.faces // nc
+    if x.pitch != 1 or f.bfp_face_bytes or nc > 64 or strips > 255:
+      raise ValueError("unsupported row-major unpack shape or format")
+    w = nc * 16
+    sets = [
+      up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target),
+      up.lf8_e4m3(f.lf8_e4m3), up.x_dim(w), up.y_dim(x.rows), up.z_dim(strips), up.w_dim(0),
+      up.transpose(int(op.arg == "transpose")), up.row_stride(16 * size),
+      up.face_stride(256 * size), up.unpack_to_dst[0](direct),
+    ]
+    dst_base = None
+    if unit == 0:
+      sets += [up.tile_x_dim[0](w), up.tileize_mode(0), up.tileize_row_pitch(0), cfg.THREAD.srca_override_addr(not direct)]
+      if direct:
+        sets.append(up.w_stride(16 * 256 * size))
+        dst_base = Base(up.dst_addr[0], y)
+      else: sets.append(up.dst_addr[0](64))
+    body: list = [*( (dst_base,) if dst_base is not None else () ), Base(up.base_addr[0], x), tt.SETADCZW(counters=adc, mask=15)]
+    for s in range(strips):
+      for fc in range(nc):
+        body.append(tt.SETADCXX(counters=adc, x_start=fc * 16, x_end=fc * 16 + 15))
+        body.append(tt.SETADCXY(counters=adc, mask=0b1010))
+        last_face = s == strips - 1 and fc == nc - 1
+        for r in range(x.rows):
+          last_r = r == x.rows - 1
+          steps = 0 if (last_r and last_face) else ((0x11 if fc == nc - 1 else 0x10) if last_r else 0x44)
+          body.append(tt.UNPACR(unpacker=unit, steps=steps, per_ctx=1, set_dvalid=int(last_r and last_face and not direct), last=1))
+    return UnpackPlan(op.arg, cfg=tuple(sets), body=tuple(body), source=x.dtype, target=target_dt, unit=unit)
   count = max(i for i in range(1, 5) if x.faces % i == 0) if x.rows == 16 else 1
   if x.pitch != 1:
     if direct or f.bfp_face_bytes or x.rows != 16 or x.pitch > 255: raise ValueError("unsupported unpack stride")
     count = 1
   n, pieces = count * x.rows * 16, x.faces // count
   if f.bfp_face_bytes and pieces > 1: raise ValueError("BFP unpack requires one group")
-  target = cfg.DF.TF32 if target_dt is dtypes.tf32 else cfg.DTYPE_FMT[fmt(target_dt)].l1_fmt
-  size = 2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize
   sets = [
     up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target),
     up.lf8_e4m3(f.lf8_e4m3), up.x_dim(n), up.y_dim(x.pitch), up.z_dim(pieces), up.w_dim(0),
@@ -143,11 +192,53 @@ def _widen_plan(op, source_dt: DType) -> WidenPlan:
   body.append(tt.SETRWC(release=1))
   return WidenPlan("widen", cfg=sets, body=tuple(body), release=1, source=source_dt, target=dtypes.f32)
 
+def _widen_b_plan(op, source_dt: DType) -> WidenPlan:
+  x, y, bcast, row = op.src[0], op.dst[0], op.arg.bcast, op.arg.row
+  sets = (cfg.MATH.fp32_dst_acc(1),)
+  if bcast in (2, 3):
+    mode = 3 if bcast == 3 else 2
+    if op.scope and y.rows == 16 and x.faces == 1 and row == 0:
+      sets += cfg.addr_mod_sets(1, dst_incr=8) + cfg.addr_mod_sets(2, srcb_clear=1, dst_clear=1)
+      body = [TX(tt.MOVB2D(mode=mode, addr_mod=1), tt.MovB2D.dst, Row(y))] * (2 * y.faces - 1)
+      body.append(TX(tt.MOVB2D(mode=mode, addr_mod=2), tt.MovB2D.dst, Row(y)))
+    else:
+      sets += cfg.addr_mod_sets(0)
+      body = [TX(tt.MOVB2D(src=16 * (0 if x.faces == 1 else i) + row, mode=mode), tt.MovB2D.dst, Row(y, 16 * i + j))
+              for i in range(y.faces) for j in range(0, y.rows, 8)]
+  elif y.rows >= 4:
+    mode = 5 if bcast == 1 else 4
+    if op.scope and y.rows == 16:
+      sets += cfg.addr_mod_sets(1, srcb_incr=4, dst_incr=4) + cfg.addr_mod_sets(2, srcb_clear=1, dst_clear=1)
+      body = [TX(tt.MOVB2D(mode=mode, addr_mod=1), tt.MovB2D.dst, Row(y))] * (4 * y.faces - 1)
+      body.append(TX(tt.MOVB2D(mode=mode, addr_mod=2), tt.MovB2D.dst, Row(y)))
+    else:
+      sets += cfg.addr_mod_sets(0)
+      body = [TX(tt.MOVB2D(src=16 * i + j, mode=mode), tt.MovB2D.dst, Row(y, 16 * i + j))
+              for i in range(y.faces) for j in range(0, y.rows, 4)]
+  else:
+    mode = 1 if bcast == 1 else 0
+    sets += cfg.addr_mod_sets(0)
+    body = [TX(tt.MOVB2D(src=16 * i + j, mode=mode), tt.MovB2D.dst, Row(y, 16 * i + j)) for i in range(y.faces) for j in range(y.rows)]
+  body.append(tt.SETRWC(release=2))
+  return WidenPlan("widen_b", cfg=sets, body=tuple(body), release=2, source=source_dt, target=dtypes.f32, bcast=bcast, row=row)
+
+def _movd2src_plan(op) -> WidenPlan:
+  x = op.src[0]
+  to_b = op.arg.kind == "movd2b"
+  inst = tt.MOVD2B if to_b else tt.MOVD2A
+  sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(0))
+  wait_w = tt.STALLWAIT(stall=tt.Stall.MATH, wait=tt.Wait.SRCB_VLD if to_b else tt.Wait.SRCA_VLD)
+  if x.rows >= 4:
+    moves = [TX(inst(src=16 * i + j, rows=2), tt.MovSrcDst.dst, Row(x, 16 * i + j)) for i in range(x.faces) for j in range(0, x.rows, 4)]
+  else:
+    moves = [TX(inst(src=16 * i + j, rows=0), tt.MovSrcDst.dst, Row(x, 16 * i + j)) for i in range(x.faces) for j in range(x.rows)]
+  return WidenPlan(op.arg.kind, cfg=sets, body=(wait_w, *moves), release=0, source=x.dtype, target=dtypes.tf32)
+
 ELEMENTWISE = {"add": tt.ELWADD, "sub": tt.ELWSUB, "mul": tt.ELWMUL}
-ACCUMULATING = ("mma", "mul")  # these add to the Dst value they are given; the other kinds write a fresh one
+ACCUMULATING = ("mma", "mul", "gmpool", "sum_rows")  # these add/reduce into the Dst value they are given; the other kinds write a fresh one
 
 def _matrix_plan(op, release: int) -> MatrixPlan:
-  kind = op.arg.kind
+  kind, bcast = op.arg.kind, op.arg.bcast
   b, a = op.src[::-1] if kind == "sub" else op.src[-2:]
   (out,) = op.dst
   half = 2 if out.rows > 8 else 1
@@ -160,12 +251,37 @@ def _matrix_plan(op, release: int) -> MatrixPlan:
   if kind in ELEMENTWISE:
     # Each word covers eight rows of both sources. A product runs once per fidelity phase, as MVMUL does; a sum or difference has no phases.
     if kind != "mul": phases = 1
-    step = lambda mod: TX(ELEMENTWISE[kind](addr_mod=mod), tt.Elw.dst, Row(out))  # noqa: E731
-    sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8)
+    bc = tt.Broadcast(bcast)
+    step = lambda mod: TX(ELEMENTWISE[kind](addr_mod=mod, broadcast=bc), tt.Elw.dst, Row(out))  # noqa: E731
     sets += cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1)
-    body = [step(1)] * (2 * out.faces)
+    if bc is tt.Broadcast.NONE or (bc is tt.Broadcast.COLUMN and b.faces == out.faces):
+      sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8)
+      body = [step(1)] * (2 * out.faces)
+    elif bc is tt.Broadcast.COLUMN:
+      sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=8, dst_incr=8) + cfg.addr_mod_sets(3, srca_incr=8, srcb_clear=1, dst_incr=8)
+      body = [step(1), step(3)] * out.faces
+    elif b.faces == 1:
+      sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=0, dst_incr=8)
+      body = [step(1)] * (2 * out.faces)
+    else:
+      sets += cfg.addr_mod_sets(1, srca_incr=8, srcb_incr=0, dst_incr=8) + cfg.addr_mod_sets(3, srca_incr=8, srcb_incr=16, dst_incr=8)
+      body = [step(1), step(3)] * out.faces
     if phases > 1:
       sets += cfg.addr_mod_sets(6, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=incr)
+      body[-1] = step(6)
+      body *= phases
+  elif kind == "gmpool":
+    phases = 1
+    step = lambda mod: TX(tt.GMPOOL(mode=1, addr_mod=mod), tt.Pool.dst, Row(out))  # noqa: E731
+    sets += cfg.addr_mod_sets(1, srca_incr=16, dst_incr=16) + cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1)
+    body = [step(1)] * out.faces
+  elif kind == "sum_rows":
+    phases = 1 if cfg.DTYPE_FMT[af].man_bits <= 4 else 2
+    step = lambda mod: TX(tt.MVMUL(addr_mod=mod), tt.MvMul.dst, Row(out))  # noqa: E731
+    sets += cfg.addr_mod_sets(1, srca_incr=16, dst_incr=16) + cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1)
+    body = [step(1)] * out.faces
+    if phases > 1:
+      sets += cfg.addr_mod_sets(6, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_incr=1)
       body[-1] = step(6)
       body *= phases
   else:
@@ -178,7 +294,7 @@ def _matrix_plan(op, release: int) -> MatrixPlan:
     body[-1] = step[6]
     body *= phases
   body[-1] = replace(body[-1], word=body[-1].word.replace(addr_mod=2, release=release))
-  return MatrixPlan(kind, cfg=sets, body=tuple(body), release=release, inplace=kind in ACCUMULATING, fidelity=phases)
+  return MatrixPlan(kind, cfg=sets, body=tuple(body), release=release, inplace=kind in ACCUMULATING, fidelity=phases, bcast=bcast)
 
 # TRISC1: the SFPU, as fixed sequences
 
@@ -302,12 +418,12 @@ def _broadcast_plan(op) -> SfpuPlan:
       ]
       body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), (x,), (out,))
       sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=4))
-      return SfpuPlan(name, cfg=sets, setup=setup, body=body, uses_sfpu=True, repeat=(4, 0, None))
+      return SfpuPlan(name, cfg=sets, setup=setup, body=body, uses_sfpu=True, repeat=(4, 0, None), bcast=op.arg)
     body = [
       w for i in range(x.faces) for j in range(0, x.rows, 4) for off in (16 * i + j,)
       for w in (*col_fold(_mem(tt.SFPLOAD, 0, x, off + 2 * (col % 2))), *(_mem(tt.SFPSTORE, 0, out, off + h) for h in (0, 2)))
     ]
-    return replace(_vector_plan(name, body), setup=setup)
+    return replace(_vector_plan(name, body), setup=setup, bcast=op.arg)
   body = []
   for i in range(x.faces):
     start = 16 * i
@@ -319,11 +435,11 @@ def _broadcast_plan(op) -> SfpuPlan:
       body.extend(tt.SFPMOV(src=base, dest=base + k) for k in (1, 2, 3))
     body.append(tt.SFPTRANSP())
     body.extend(_mem(tt.SFPSTORE, row % 4 + (2 * (j % 4) if col is None else 0), out, start + j) for j in range(0, max(out.rows, 4), 2))
-  return _vector_plan(name, body)
+  return replace(_vector_plan(name, body), bcast=op.arg)
 
 def _reduce_plan(op) -> SfpuPlan:
   (x,), (out,), kind = op.src, op.dst, op.arg.kind
-  def combine(reg: int = 1): return tt.SFPSWAP(src=reg, dest=0, mode=9) if "max" in kind else tt.SFPMAD(a=10, b=0, c=reg, dest=0)
+  def combine(reg: int = 1): return tt.SFPSWAP(src=reg, dest=0, mode=9) if "max" in kind else tt.SFPMAD(src_a=10, src_b=0, src_c=reg, dest=0)
   if kind in ("col_sum", "col_max"):
     body = []
     for i in range(x.faces):
@@ -333,7 +449,7 @@ def _reduce_plan(op) -> SfpuPlan:
         for row in range(4, x.rows, 4): body.extend((_mem(tt.SFPLOAD, 1, x, off + row), combine(1)))
         body.extend((*(tt.SFPMOV(src=0, dest=k) for k in (1, 2, 3)), tt.SFPTRANSP(),
                      *(combine(k) for k in range(1, min(x.rows, 4))), _mem(tt.SFPSTORE, 0, out, off)))
-    return _vector_plan(kind, body)
+    return replace(_vector_plan(kind, body), reduce=op.arg)
   full = kind in ("sum_all", "max_all")
   if full and x.rows != 1: raise ValueError("sum(over=all) expects row faces")
   if x.valid and (not full or len(x.tiles) != 2 or x.valid[0] != 1): raise ValueError("partial reduction requires a single logical row")
@@ -358,7 +474,7 @@ def _reduce_plan(op) -> SfpuPlan:
     for w in (*(TX(w, tt.SfpuMem.addr, Row(x, off + w.addr)) if isinstance(w, tt.SfpuMem) else w for w in per_chunk),
               *(TX(tt.SFPSTORE(format=tt.SfpuFormat.FP32), tt.SfpuMem.addr, Row(out, off + h)) for h in (0, 2)))
   ]
-  return _vector_plan(kind, body)
+  return replace(_vector_plan(kind, body), reduce=op.arg)
 
 # TRISC1: the SFPU, as compiled lane expressions
 
@@ -389,7 +505,7 @@ def _simple_map(expr, sources, dst):
   n = len(regs)
   loads = [TX(tt.SFPLOAD(lreg=b + r, format=_load_format(sources[x.slot], dst)), tt.SfpuMem.addr, Row(sources[x.slot], off))
            for x, r in regs.items() for b, off in ((0, 0), (n, 2))]
-  mads = [tt.SFPMAD(**dict(zip("abc", (b + regs[x] if isinstance(x, lr.LParam) else x for x in args))), dest=b) for b in (0, n)]
+  mads = [tt.SFPMAD(**dict(zip(("src_a", "src_b", "src_c"), (b + regs[x] if isinstance(x, lr.LParam) else x for x in args))), dest=b) for b in (0, n)]
   return (*loads, *mads, _mem(tt.SFPSTORE, 0, dst, 0), _mem(tt.SFPSTORE, n, dst, 2)), 4
 
 def _lane_group(group, outs, inplace: bool):
@@ -610,7 +726,7 @@ def fuse(p):
 
   Every lane operation gets the `group` of its pass, and the lane operations of a run are reordered so that each pass is
   contiguous and passes stand in the order they run. The result is still a trace: it prints as UIR, where `pass=` shows the
-  assignment and can be edited, and selection then compiles exactly these passes. A run of one operation has nothing to
+  assignment, and selection then compiles exactly these passes. A run of one operation has nothing to
   decide and stays unmarked.
   """
   ops, users = list(p.ops), ProgramIndex(p.ops).users
@@ -642,12 +758,63 @@ def _fuse(ops, users):
 
 # TRISC2: the packer
 
-def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0) -> PackPlan:
+def _edge_mask_cfg(pk, x, y, mask: tuple[int, int] | None, fill: float) -> tuple:
+  if mask is None:
+    return (pk.edge_mode(0), pk.edge_mask[0](0xFFFF), pk.row_set_select(0), pk.row_set_mapping[0](0), pk.face_set_en(0), pk.reads_per_plane(16))
+  mh, mw = mask
+  nr, nc = y.face_grid[-2:]
+  h = nr * x.rows
+  edge_masks: list[int] = []
+  def mask_id(m: int) -> int:
+    if m not in edge_masks:
+      if len(edge_masks) >= 4: raise ValueError("pack edge mask needs at most 4 distinct column masks")
+      edge_masks.append(m)
+    return edge_masks.index(m)
+  if y.row_major:
+    if nc > 16: raise ValueError("row-major pack edge mask supports at most 16 faces wide")
+    if mh < h and h > 16 and fill != 0.0:
+      raise ValueError("row-major pack fill=-inf row masking supports at most 16 rows")
+    valid_map = sum(mask_id((1 << max(0, min(16, mw - fc * 16))) - 1) << (2 * fc) for fc in range(nc))
+    sets = [pk.edge_mode(int(fill != 0.0)), pk.reads_per_plane(nc), pk.row_set_mapping[0](valid_map)]
+    if mh == h or fill == 0.0:
+      sets += [pk.face_set_en(0), pk.row_set_select(0)]
+    else:
+      zero_id = mask_id(0)
+      zero_map = sum(zero_id << (2 * fc) for fc in range(nc))
+      fmap = sum((0 if r < mh else 1) << (2 * r) for r in range(h))
+      sets += [pk.row_set_mapping[1](zero_map), pk.face_set_en(1), pk.face_set_select(0), pk.face_set_mapping[0](fmap)]
+    return tuple([*(pk.edge_mask[i](m) for i, m in enumerate(edge_masks)), *sets])
+  row_maps: list[int] = []
+  face_rmaps: list[int] = []
+  for f in range(x.faces):
+    fr, fc = (f // nc) % nr, f % nc
+    cm = (1 << max(0, min(16, mw - fc * 16))) - 1
+    rk = max(0, min(x.rows, mh - fr * x.rows))
+    rm = sum(mask_id(cm if r < rk else 0) << (2 * r) for r in range(x.rows))
+    if rm not in row_maps:
+      if len(row_maps) >= 4: raise ValueError("pack edge mask needs at most 4 distinct face row patterns")
+      row_maps.append(rm)
+    face_rmaps.append(row_maps.index(rm))
+  sets = [pk.edge_mode(int(fill != 0.0)), pk.reads_per_plane(x.rows),
+          *(pk.edge_mask[i](m) for i, m in enumerate(edge_masks)),
+          *(pk.row_set_mapping[i](rm) for i, rm in enumerate(row_maps))]
+  if len(row_maps) == 1:
+    sets += [pk.face_set_en(0), pk.row_set_select(0)]
+  else:
+    if x.faces > 16: raise ValueError("pack edge mask supports at most 16 distinct faces")
+    fmap = sum(rm_i << (2 * f) for f, rm_i in enumerate(face_rmaps))
+    sets += [pk.face_set_en(1), pk.face_set_select(0), pk.face_set_mapping[0](fmap)]
+  return tuple(sets)
+
+def pack_plan(x, y, relu: bool | float = False, accumulate: Val | None = None, mask: tuple[int, int] | None = None,
+              fill: float = 0.0, *, start: int = 0) -> PackPlan:
   if y.dtype not in (dtypes.f32, dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, dtypes.i32, dtypes.u32, *dtypes.bfps):
     raise TypeError("unsupported pack format")
   is_int = y.dtype in (dtypes.i32, dtypes.u32)
-  if is_int and (x.dtype not in (dtypes.i32, dtypes.u32) or relu or accumulate is not None):
-    raise TypeError("integer pack requires i32/u32 Dst without relu or L1 accumulation")
+  if is_int and (x.dtype not in (dtypes.i32, dtypes.u32) or relu or accumulate is not None or fill != 0.0):
+    raise TypeError("integer pack requires i32/u32 Dst without relu, -inf fill, or L1 accumulation")
+  if fill != 0.0 and y.dtype not in (dtypes.f32, dtypes.bf16):
+    raise TypeError(f"pack fill=-inf requires f32 or bf16 (Blackhole {y.dtype.name} has no -inf)")
   if y.dtype in dtypes.bfps and (y.row_major or x.rows != 16 or x.faces > 4):
     raise ValueError("BFP pack needs one group of up to four full tiled faces")
   if cfg.pack_write_bytes(x.faces * x.rows * 16, fmt(x.dtype), fmt(y.dtype), accumulates=accumulate is not None) > y.nbytes:
@@ -655,17 +822,23 @@ def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0
   pk, pc, adc = cfg.PACK, cfg.PACK.ctx[0], tt.Adc.PACK
   of = cfg.DTYPE_FMT[fmt(y.dtype)]
   width = 2 if of.lf8_e4m3 else 4
+  if relu is False: relu_mode, relu_thresh = 0, 0
+  elif relu is True: relu_mode, relu_thresh = 1, 0
+  else: relu_mode, relu_thresh = 3, struct.unpack("<I", struct.pack("<f", float(relu)))[0] >> 16
+  nc = y.face_grid[-1] if y.row_major else 1
+  strips = x.faces // nc if y.row_major else 1
+  need_z_clear = y.row_major and any((start + s * nc) % 4 + nc > 4 or nc > 4 for s in range(strips))
   sets = (
-    pk.row_set_select(0), pk.face_set_en(0),
+    *_edge_mask_cfg(pk, x, y, mask, fill),
     pc.in_fmt(cfg.DF.INT32 if is_int else cfg.DF.FLOAT16 if of.lf8_e4m3 else cfg.DF.FLOAT32),
     pc.out_fmt(of.l1_fmt), pk.lf8_e4m3(of.lf8_e4m3), pk.round_10b(int(y.dtype in (dtypes.f16, dtypes.fp8e4m3))),
     pk.read_unsigned(0), pc.exp_section_size(x.faces if of.bfp_face_bytes else 0),
     pc.disable_pack_zero_flags(int(accumulate is not None)), pk.read_32b(1), pk.y_stride(16 * width),
     pk.z_stride(width * (1024 if y.row_major else 256)), pk.w_stride(width * (256 if y.row_major else 1024)),
-    cfg.MATH.relu_mode(relu), cfg.MATH.relu_threshold(0), pk.l1_z_stride(0),
+    cfg.MATH.relu_mode(relu_mode), cfg.MATH.relu_threshold(relu_thresh), pk.l1_z_stride(0),
     cfg.PACK_ADDR_MOD[0].ysrc_incr(0 if y.row_major else 4), cfg.PACK_ADDR_MOD[0].ydst_incr(0 if y.row_major else 4),
     cfg.PACK_ADDR_MOD[2].ysrc_clear(int(not y.row_major)), cfg.PACK_ADDR_MOD[2].ysrc_incr(int(y.row_major)),
-    cfg.PACK_ADDR_MOD[2].zsrc_incr(int(not y.row_major)), cfg.PACK_ADDR_MOD[2].zsrc_clear(int(y.row_major and x.faces > 4)),
+    cfg.PACK_ADDR_MOD[2].zsrc_incr(int(not y.row_major)), cfg.PACK_ADDR_MOD[2].zsrc_clear(int(need_z_clear)),
   )
   if accumulate is None or accumulate.op == "const": sets += (pc.l1_acc(0 if accumulate is None else accumulate.arg),)
   l1_base = Base(pc.l1_dest_addr, y)
@@ -675,18 +848,39 @@ def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0
   dst_w = tt.SETADC(counters=adc, channel=1, dim=3)
   packs: list = []
   if y.row_major:
-    first = 4 - start
-    split = bool(start and x.faces > first)
-    if x.faces > first: sets += (cfg.PACK_ADDR_MOD[3].zsrc_incr(1),)
-    for row in range(x.rows):
-      if split:
-        packs += [tt.PACR(strided=1, rows=(1 << first) - 1, addr_mod=0),
-                  TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", first))]
-      for i in range(first if split else 0, x.faces, 4):
-        end = i + 4 >= x.faces
-        last = end and row + 1 == x.rows
-        packs.append(tt.PACR(strided=1, rows=(1 << min(4, x.faces - i)) - 1, addr_mod=1 if last else 2 if end else 3, last=int(last)))
-      if split and row + 1 < x.rows: packs.append(src_w)
+    need_am3 = False
+    for s in range(strips):
+      base_face = s * nc
+      s0 = (start + base_face) % 4
+      first = 4 - s0
+      split = bool(s0 and nc > first)
+      if s > 0:
+        packs += [tt.SETADCXY(counters=adc, mask=2), tt.SETADCZW(counters=adc, mask=1),
+                  TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", base_face))]
+      single_face = mask is not None and (split or nc > 4)
+      for row in range(x.rows):
+        last_row = s == strips - 1 and row + 1 == x.rows
+        zero_row = int(mask is not None and fill == 0.0 and (s * x.rows + row) >= mask[0])
+        if single_face and not zero_row:
+          for fc in range(nc):
+            if fc > 0: packs.append(TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", base_face + fc)))
+            end = fc + 1 == nc
+            last = end and last_row
+            packs.append(tt.PACR(strided=1, rows=1, addr_mod=1 if last else 2 if end else 0, last=int(last)))
+          if row + 1 < x.rows and nc > 1:
+            packs.append(TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", base_face)))
+        else:
+          if split:
+            packs += [tt.PACR(strided=1, zero=zero_row, rows=(1 << first) - 1, addr_mod=0),
+                      TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", base_face + first))]
+          for i in range(first if split else 0, nc, 4):
+            end = i + 4 >= nc
+            last = end and last_row
+            if not end: need_am3 = True
+            packs.append(tt.PACR(strided=1, zero=zero_row, rows=(1 << min(4, nc - i)) - 1, addr_mod=1 if last else 2 if end else 3, last=int(last)))
+          if split and row + 1 < x.rows:
+            packs.append(src_w if s == 0 else TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", base_face)))
+    if need_am3: sets += (cfg.PACK_ADDR_MOD[3].zsrc_incr(1),)
   else:
     packs = [
       tt.PACR(rows=(1 << min(x.rows, 4)) - 1,
@@ -694,7 +888,7 @@ def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0
       for i in range(x.faces) for j in range(0, x.rows, 4)
     ]
   body = (l1_base, xx, xy, zw, src_w, dst_w, *packs)
-  return PackPlan("pack", cfg=sets, body=body, source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate)
+  return PackPlan("pack", cfg=sets, body=body, source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate, mask=mask, fill=fill)
 
 def _named(o, fn: str) -> bool:
   """Whether `o` is the lane function called `fn`."""
@@ -806,11 +1000,20 @@ def select(p):
   selected, banks, ops = {}, {}, []
   for op in ops_in:
     match op.kind:
-      case "FPU" if op.arg.kind == "widen":
-        src = banks.pop("A", None)
+      case "FPU" if op.arg.kind in ("widen", "widen_b"):
+        bank = "B" if op.arg.kind == "widen_b" else "A"
+        src = banks.pop(bank, None)
         if src is None or src.dst[0] is not op.src[0]:
-          raise ValueError(f"{op.origin}: widen() needs the SrcA token unpacked last, and SrcA no longer holds it")
-        selected[op.id] = _widen_plan(op, selected[src.id].target or src.dst[0].dtype)
+          raise ValueError(f"{op.origin}: {op.arg.kind}() needs the Src{bank} token unpacked last, and Src{bank} no longer holds it")
+        dt = selected[src.id].target or src.dst[0].dtype
+        selected[op.id] = _widen_b_plan(op, dt) if bank == "B" else _widen_plan(op, dt)
+      case "FPU" if op.arg.kind in ("movd2a", "movd2b"):
+        bank = "B" if op.arg.kind == "movd2b" else "A"
+        src = banks.get(bank)
+        if src is None or src.dst[0] is not op.src[1]:
+          raise ValueError(f"{op.origin}: {op.arg.kind}() needs the empty Src{bank} bank token")
+        banks[bank] = op
+        selected[op.id] = _movd2src_plan(op)
       case "UNPACK":
         (x,) = op.dst
         if x.space in ("A", "B"):
@@ -820,7 +1023,9 @@ def select(p):
             raise ValueError(f"{op.origin}: nothing consumes this Src{x.space} token, so it would stay in the register. Remove the unpack or use it")
           banks[x.space] = op
         selected[op.id] = _unpack_plan(op)
-      case "PACK": selected[op.id] = pack_plan(op.src[0], op.dst[0], *op.arg)
+      case "PACK":
+        a = op.arg
+        selected[op.id] = pack_plan(op.src[0], op.dst[0], a.relu, a.accumulate, a.mask, a.fill) if isinstance(a, Pack) else pack_plan(op.src[0], op.dst[0], *a)
       case "SFPU" if _named(op, "zero") and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
       case "SFPU" if (fn := _SFPU_PLANS.get(type(op.arg))) is not None: selected[op.id] = fn(op)
       case "FPU":
@@ -841,7 +1046,7 @@ def select(p):
         if x.space == "Dst" and x.dtype is not dtypes.f32:
           if op.kind in ("UNPACK", "PACK") and x.dtype in (dtypes.i32, dtypes.u32): continue
           if op.kind != "SFPU": raise TypeError("current Dst path requires f32")
-        if x.valid and (op.kind == "PACK" or isinstance(selected.get(op.id), MatrixPlan)):
+        if x.valid and ((op.kind == "PACK" and selected[op.id].mask is None) or isinstance(selected.get(op.id), MatrixPlan)):
           raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)
   return replace(p, stage="select", ops=tuple(_fuse(ops, users)))
@@ -969,7 +1174,7 @@ def _coalesce(p):
         acc = x if dies(x, o) else copy(x, o)
         groups[o.dst[0].id] = group(acc)
         o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
-      case "COPY" if isinstance(o.arg, Multicast) and not o.dma:
+      case "COMM" if isinstance(o.arg, Multicast):
         x = o.src[0]
         if dies(x, o) and x.depth == 1 and x.pitch == 1: groups[o.dst[0].id] = group(x)
       case "SFPU" if o.arg.kind != "stack" and not o.arg.kind.endswith("_all"):
@@ -987,7 +1192,7 @@ def _coalesce(p):
       r = o.arg
       refs = tuple(x for v in (*r.scalars, r.test) for x in load_refs(v))
       for role in sorted(roles):
-        ops.append(Op(next(ids), "COPY", refs, (), Step(r.opener, r.scalars), role, o.origin, o.scope + (r.opener,)))
+        ops.append(Op(next(ids), "SCALAR", refs, (), Step(r.opener, r.scalars), role, o.origin, o.scope + (r.opener,)))
     ops.append(o)
   return ops, groups
 
@@ -1286,14 +1491,14 @@ def place(p):
       x = o.src[0]
       if x.offset.op != "const": raise ValueError("dynamic Dst indexing")
       start = (slots[x.id].at // 16 + x.offset.arg) % 4
-      if start and start + x.faces > 4: ops[i] = replace(o, arg=pack_plan(x, o.dst[0], o.arg.relu, start=start))
+      if start: ops[i] = replace(o, arg=pack_plan(x, o.dst[0], o.arg.relu, o.arg.accumulate, o.arg.mask, o.arg.fill, start=start))
   p = replace(p, stage="place", ops=tuple(ops), placement=slots)
   return replace(p, ops=tuple(schedule(p)))
 
 # **** Stream split: one op list per process, one channel per handshake ****
 
-# Two private StreamDesc records followed by pairs of producer/consumer counters.
-COUNTERS = KERNEL_CTRL + 160
+# Pairs of producer/consumer counters in KERNEL_CTRL.
+COUNTERS = KERNEL_CTRL
 
 def _sem_bound(p, target, idx: ProgramIndex | None = None) -> int:
   """An upper bound on how far a sync's posts can run ahead of its waits. A hardware semaphore holds 15, so anything above uses an L1 counter."""

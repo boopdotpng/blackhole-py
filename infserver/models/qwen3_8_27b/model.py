@@ -6,9 +6,10 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
-from tinybh import Buffer, CommandGraph, Param, dtypes, get_card, get_cluster
+from tinybh import Buffer, dtypes
+from tinybh.runtime import Param, Queue, get_card, get_cluster
 from infserver.backend import SamplingParams
-from infserver.models.common import OfflineGraph, enqueue_op, read_block_slices, upload_buffer, zero_tiles
+from infserver.models.common import read_block_slices, upload_buffer, zero_tiles
 from infserver.models.qwen3_8_27b.kernels import (
   CONV_DIM,
   D,
@@ -340,19 +341,19 @@ class Qwen3_8_27B:
     for r in self.ranks:
       for i, c in r.caches.items():
         if is_full_attn(i):
-          enqueue_op(g, zero_tiles, c.k.view(-1, 16, 16))
-          enqueue_op(g, zero_tiles, c.v.view(-1, 16, 16))
+          zero_tiles.enqueue(g, c.k.view(-1, 16, 16))
+          zero_tiles.enqueue(g, c.v.view(-1, 16, 16))
         else:
-          enqueue_op(g, zero_tiles, c.conv.view(-1, 16, 16))
-          enqueue_op(g, zero_tiles, c.S.view(-1, 16, 16))
+          zero_tiles.enqueue(g, c.conv.view(-1, 16, 16))
+          zero_tiles.enqueue(g, c.S.view(-1, 16, 16))
 
   def reset_caches(self):
-    g = CommandGraph(self.cluster)
+    g = Queue(self.cluster)
     self.build_reset_caches(g)
     g.compile().run(wait=True)
 
   def enqueue_layer(self, g, i: int, pos: int | Param, scratch: list[Buffer]):
-    """Append one decode layer across all TP ranks into `g` (CommandGraph or OfflineGraph)."""
+    """Append one decode layer across all TP ranks into `g` (`Queue`)."""
     k_rms = make_centered_rmsnorm(D_BLK, 40)
     k_qkvg = make_gemv(112, slab=16, fidelity=2)
     k_qkvz = make_gemv(128, slab=16, fidelity=2)
@@ -367,34 +368,34 @@ class Qwen3_8_27B:
 
     for r in self.ranks:
       l, c = r.layers[i], r.caches[i]
-      xn = enqueue_op(g, k_rms, r.h, l.in_norm)
+      xn = k_rms.enqueue(g, r.h, l.in_norm)
       scratch.append(xn)
       if l.full:
-        qkvg = enqueue_op(g, k_qkvg, xn, l.w_qkvg)
-        qk_rot = enqueue_op(g, k_qk_rope, qkvg, l.q_norm, l.k_norm, r.cos, r.sin, pos=pos)
-        enqueue_op(g, k_kv_upd, c.k, c.v, qk_rot, qkvg, pos=pos)
-        attn_out = enqueue_op(g, k_attend, qk_rot, qkvg, c.k, c.v, pos=pos)
-        enqueue_op(g, k_out_res, attn_out, l.w_o, r.h)
+        qkvg = k_qkvg.enqueue(g, xn, l.w_qkvg)
+        qk_rot = k_qk_rope.enqueue(g, qkvg, l.q_norm, l.k_norm, r.cos, r.sin, pos=pos)
+        k_kv_upd.enqueue(g, c.k, c.v, qk_rot, qkvg, pos=pos)
+        attn_out = k_attend.enqueue(g, qk_rot, qkvg, c.k, c.v, pos=pos)
+        k_out_res.enqueue(g, attn_out, l.w_o, r.h)
         scratch.extend((qkvg, qk_rot, attn_out))
       else:
-        qkvz = enqueue_op(g, k_qkvz, xn, l.w_qkvz)
-        ba = enqueue_op(g, k_ba, xn, l.w_ba)
-        qkv_conv, _ = enqueue_op(g, k_conv, qkvz, c.conv, l.conv_w)
-        _, gdn_out = enqueue_op(g, k_gdn, c.S, qkv_conv, ba, l.A_neg, l.dt_bias, qkvz, l.gdn_norm)
-        enqueue_op(g, k_out_res, gdn_out, l.w_out, r.h)
+        qkvz = k_qkvz.enqueue(g, xn, l.w_qkvz)
+        ba = k_ba.enqueue(g, xn, l.w_ba)
+        qkv_conv, _ = k_conv.enqueue(g, qkvz, c.conv, l.conv_w)
+        _, gdn_out = k_gdn.enqueue(g, c.S, qkv_conv, ba, l.A_neg, l.dt_bias, qkvz, l.gdn_norm)
+        k_out_res.enqueue(g, gdn_out, l.w_out, r.h)
         scratch.extend((qkvz, ba, qkv_conv, gdn_out))
 
-      xn2 = enqueue_op(g, k_rms, r.h, l.post_norm)
-      act = enqueue_op(g, k_gu, xn2, l.w_gu)
+      xn2 = k_rms.enqueue(g, r.h, l.post_norm)
+      act = k_gu.enqueue(g, xn2, l.w_gu)
       k_down = make_gemv_res(D_BLK, slab=16, fidelity=l.down_fid, tp=self.tp)
-      enqueue_op(g, k_down, act, l.w_down, r.h)
+      k_down.enqueue(g, act, l.w_down, r.h)
       scratch.extend((xn2, act))
 
   def build_decode_body(self, g, tok: Param, pos: Param) -> list[Buffer]:
     scratch: list[Buffer] = []
     k_emb = make_embed_token(HALF_VOCAB, D_BLK, 20)
     for r in self.ranks:
-      enqueue_op(g, k_emb, r.embed_lo, r.embed_hi, r.h, tok=tok)
+      k_emb.enqueue(g, r.embed_lo, r.embed_hi, r.h, tok=tok)
     for i in self.layer_ids:
       self.enqueue_layer(g, i, pos, scratch)
     return scratch
@@ -405,10 +406,10 @@ class Qwen3_8_27B:
     scratch: list[Buffer] = []
     logit_bufs: list[Buffer] = []
     for r in self.ranks:
-      xn = enqueue_op(g, k_rms, r.h, r.norm)
+      xn = k_rms.enqueue(g, r.h, r.norm)
       scratch.append(xn)
       for w_part in r.lm_head:
-        lg = enqueue_op(g, k_lm, xn, w_part)
+        lg = k_lm.enqueue(g, xn, w_part)
         logit_bufs.append(lg)
     return logit_bufs, scratch
 
@@ -428,7 +429,7 @@ class Qwen3_8_27B:
     repetition_penalty: float = 1.0,
     seed: int | None = None,
   ) -> tuple[list[int], dict]:
-    """Run prompt prefill + autoregressive decode using compiled zero-reallocation v4 CommandGraphs."""
+    """Run prompt prefill + autoregressive decode using compiled zero-reallocation v4 Queues."""
     assert len(prompt_ids) > 0 and len(prompt_ids) + max_new_tokens <= self.max_ctx
     self.reset_caches()
     params = SamplingParams(
@@ -445,11 +446,11 @@ class Qwen3_8_27B:
     tok_p = Param("tok", "i", bounds=(0, VOCAB - 1))
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
 
-    body_g = CommandGraph(self.cluster)
+    body_g = Queue(self.cluster)
     body_scratch = self.build_decode_body(body_g, tok_p, pos_p)
     body_run = body_g.compile()
 
-    head_g = CommandGraph(self.cluster)
+    head_g = Queue(self.cluster)
     logit_bufs, head_scratch = self.build_head(head_g)
     head_run = head_g.compile(outputs=logit_bufs)
 
@@ -614,7 +615,7 @@ def verify_layers(*, tp: int = 1, weights_name: str = DEFAULT_WEIGHTS):
   rng = np.random.default_rng(1234)
 
   model.reset_caches()
-  g = CommandGraph(model.cluster)
+  g = Queue(model.cluster)
   pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
   scratch: list[Buffer] = []
   for i in (0, 3):
@@ -655,11 +656,11 @@ def run_offline_check(tps: tuple[int, ...] = (1, 2), max_ctx: int = 4096):
     m = Qwen3_8_27B(tp=tp, max_ctx=max_ctx, layers=[0, 3], head=True, offline=True)
     tok_p = Param("tok", "i", bounds=(0, VOCAB - 1))
     pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
-    bg = OfflineGraph()
+    bg = Queue(stage="emit")
     m.build_decode_body(bg, tok_p, pos_p)
-    hg = OfflineGraph()
+    hg = Queue(stage="emit")
     m.build_head(hg)
-    cg = OfflineGraph()
+    cg = Queue(stage="emit")
     m.build_reset_caches(cg)
     all_l = bg.launches + hg.launches + cg.launches
     uniq = {p.binary.pid: p for _, p in all_l}

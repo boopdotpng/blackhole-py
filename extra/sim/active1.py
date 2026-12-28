@@ -93,7 +93,7 @@ def _make_serial_recur(cores, mode, trips, inner_steps, faces, face_rows, dt, st
   @b.kernel(cores=cores)
   def short_norm(graph, x_in, w_in, g_in):
     out = graph.dram((cores, trips, faces, face_rows, 16), d)
-    w_l1 = (w_in[0].multicast() if (stages >= 2 and cores > 1) else w_in[0].read())
+    w_l1 = (w_in[0].mcast() if (stages >= 2 and cores > 1) else w_in[0].read())
     for t in graph.loop(trips):
       xl = x_in[graph.core.id, t].read(depth=stages)
       gl = g_in[graph.core.id, t].read(depth=stages)
@@ -370,7 +370,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
     def gemv_d(graph, x, W):
       nb, _, K, _ = W.tiles
       out = graph.dram((nb, 4, 1, 16), dt_o)
-      x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
+      x_l1 = (x.mcast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
       for j in graph.shard(nb):
         xj = x_l1 if x_policy != "reread" else x.read()
         g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
@@ -397,7 +397,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
     def gemv_r(graph, x, W, res):
       nb, K, _ = W.tiles
       out = res
-      x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
+      x_l1 = (x.mcast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
       for j in graph.shard(nb):
         xj = x_l1 if x_policy != "reread" else x.read()
         acc = b.zeros((4, 1, 16))
@@ -417,7 +417,7 @@ def _make_gemv_sched(cores, w_dt, out_dt, slab, fidelity, stages, mode, x_policy
   def gemv_b(graph, x, W):
     nb, K, _ = W.tiles
     out = graph.dram((nb, 4, 1, 16), dt_o)
-    x_l1 = (x.multicast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
+    x_l1 = (x.mcast() if (x_policy == "mcast" and cores > 1) else x.read()) if x_policy != "reread" else None
     for j in graph.shard(nb):
       xj = x_l1 if x_policy != "reread" else x.read()
       acc = b.zeros((4, 1, 16))
@@ -558,9 +558,9 @@ def _make_gemm_2d(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_st,
         acc_buf = graph.l1((rm, rn, 4, 4, 16, 16), dt_o)
         for s in graph.loop(kt // slab):
           s0 = s * slab
-          right = B[nr : nr + rn, s0 : s0 + slab].multicast(depth=b_st, to=col) if col else B[nr : nr + rn, s0 : s0 + slab].read(depth=b_st)
+          right = B[nr : nr + rn, s0 : s0 + slab].mcast(depth=b_st, to=col) if col else B[nr : nr + rn, s0 : s0 + slab].read(depth=b_st)
           for r in graph.loop(rm):
-            left = A[mr + r, :, s0 : s0 + slab].multicast(depth=a_st, to=row) if row else A[mr + r, :, s0 : s0 + slab].read(depth=a_st)
+            left = A[mr + r, :, s0 : s0 + slab].mcast(depth=a_st, to=row) if row else A[mr + r, :, s0 : s0 + slab].read(depth=a_st)
             for j in graph.loop(rn):
               acc = b.zeros((4, 4, 16, 16))
               for k, state in graph.loop(slab, carry=dict(acc=acc)): state.next(acc=state.acc + left[:, k].matmul(right[j, k], fidelity=phases))
@@ -725,7 +725,7 @@ def _make_bad_pattern(cores, kind, trips, faces, dt, mode):
     st = 2 if mode != "bad_dir_st1" else 1
     acc = b.zeros((faces, 16, 16))
     for t, state in graph.loop(trips, carry=dict(acc=acc)):
-      state.next(acc=state.acc + X[t].multicast(depth=st, to=grp) if grp else X[t].read(depth=st))
+      state.next(acc=state.acc + X[t].mcast(depth=st, to=grp) if grp else X[t].read(depth=st))
     acc = state.acc
     out[graph.core.id] = acc.pack(dtype=d)
     return out
@@ -889,7 +889,7 @@ def _capture_pmc(k, bound, kw, arena_addrs) -> dict:
   try:
     with b.Context(VIZ=2):
       viz._EVENTS.clear()
-      cg2 = b.CommandGraph()
+      cg2 = b.Queue()
       y2 = k.enqueue(cg2, *bound, **kw, timed=True)
       b2 = cg2.compile()
       b2.run(wait=True)
@@ -924,7 +924,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
   with open(out_path, "a") as out_f:
     # Single-card suites on Card 1
     if any(name in want for name, _, _ in single_gens):
-      c1 = b.Card(1)
+      c1 = b.runtime.Card(1)
       arena = [c1.alloc_dram((256 if i == 1 else 64) << 20) for i in range(6)]
       chunk = np.full(1 << 20, 0.125, dtype=np.float32)
       for a in arena:
@@ -941,7 +941,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
             for row in grp:
               try:
                 k, args, kw = _DISPATCH[sname](row)
-                cg = b.CommandGraph()
+                cg = b.Queue()
                 bound = [x.replace(mem=arena[i % 6].view(0, x.nbytes)) if isinstance(x, b.Buffer) else x for i, x in enumerate(args)]
                 y = k.enqueue(cg, *bound, **kw, timed=True)
                 outs = y if isinstance(y, tuple) else (y,)
@@ -975,7 +975,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
 
     # 2-card Ethernet suite
     if "eth_edge" in want:
-      cluster = b.get_cluster()
+      cluster = b.runtime.get_cluster()
       c0, c1 = cluster.cards[:2]
       a0 = [c0.alloc_dram(64 << 20) for _ in range(3)]
       a1 = [c1.alloc_dram(64 << 20) for _ in range(3)]
@@ -990,7 +990,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
           for row in grp:
             try:
               k, args, kw = _DISPATCH["eth_edge"](row)
-              cg = b.CommandGraph(cluster)
+              cg = b.Queue(cluster)
               outs = []
               for ar in (a0, a1):
                 bound = [x.replace(mem=ar[i % 3].view(0, x.nbytes)) if isinstance(x, b.Buffer) else x for i, x in enumerate(args)]

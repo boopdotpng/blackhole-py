@@ -14,6 +14,8 @@ import numpy as np
 
 import tinybh as bh
 from tinybh import dtypes
+from tinybh.dtype import DType
+from tinybh.runtime import P150, Queue, get_card
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
 RM, RN, KT = 10, 3, 256  # 30 blocks of 64x64 per core, K = 4096
@@ -42,8 +44,9 @@ def matmul_peak(g, a, b, *, slab=8, slab_first=None, slab_last=80, b_stages=5, a
     for r in g.loop(rm):
       left = a[c.y, r, span].mcast(to=c.row, root=row_root, depth=2 if peeled else a_stages)
       for j in g.loop(rn):
-        k = g.range(span.length)
-        partial[r, j] += left[k].matmul(right[j, k], fidelity=fidelity).sum(k)
+        for k, s in g.loop(span.length, carry=dict(acc=bh.zeros((64, 64)))):
+          s.next(acc=s.acc + left[k].matmul(right[j, k], fidelity=fidelity))
+        partial[r, j] += s.acc
         if span.last: out[c.id, r, j] = partial[r, j]
   return out
 
@@ -57,7 +60,7 @@ def convert(g, x, *, dtype):
 @dataclass(frozen=True)
 class RooflineConfig:
   name: str
-  in_dtype: bh.DType
+  in_dtype: DType
   fidelity: int
   slab: int
   slab_last: int
@@ -116,7 +119,7 @@ def _verify_all(ref, out):
 
 
 def run_silicon(selected, device, reps, verify):
-  card = bh.device(device)
+  card = get_card(device)
   cols, rows = card.grid.shape
   workers = len(card.all)
   flops = workers * RM * RN * KT * 2 * 64 * 64 * 16
@@ -141,7 +144,7 @@ def run_silicon(selected, device, reps, verify):
       right = keep(encode(b)).view(cols, RN, KT, 16, 64)
       if verify: ref = _reference(left, right)
       for cfg in configs:
-        graph = bh.CommandGraph()
+        graph = Queue()
         out = keep(cfg.kernel().enqueue(graph, left, right, timed=True))
         run = graph.compile()
         run.run(wait=True)
@@ -175,9 +178,9 @@ def main():
     parser.error("select at least one config and a positive repetition count")
   if args.offline or args.explain:
     for cfg in selected:
-      a = bh.Buffer((bh.P150.rows, RM, KT, 64, 16), cfg.in_dtype)
-      b = bh.Buffer((bh.P150.cols, RN, KT, 16, 64), cfg.in_dtype)
-      p = cfg.kernel().lower(a, b, grid=bh.P150)
+      a = bh.Buffer((P150.rows, RM, KT, 64, 16), cfg.in_dtype)
+      b = bh.Buffer((P150.cols, RN, KT, 16, 64), cfg.in_dtype)
+      p = cfg.kernel().lower(a, b, grid=P150)
       print(f"{cfg.name:<17s} {len(p.binary.image)} B image, L1 through {p.binary.l1_end:#x}")
       if args.explain: print(p.summary())
   else:

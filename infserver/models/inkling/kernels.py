@@ -57,8 +57,8 @@ def _pick(v, i):
 
 
 def _inv_rms(g, x):
-  k = g.range(NT)
-  return ((x[k] * x[k]).sum(k).sum() / WIDTH + 1e-6).rsqrt()
+  for k, s in g.loop(NT, carry=dict(ss=bh.zeros((16, 16)))): s.next(ss=s.ss + x[k] * x[k])
+  return (s.ss.sum() / WIDTH + 1e-6).rsqrt()
 
 
 def _mix(g, rows, query, out=None):
@@ -153,15 +153,15 @@ def control_fused(g, streams, queries, messages, W_down, W_fg, gated, *, n, firs
   start = local % 18 * 2
   xb = g.l1((2, 4, 1, 16), dtypes.bf16)
   for i in g.loop(2): xb[i] = chunks[start + i] * inv
-  k = g.range(8)
-  part = xb.view(8, 1, 16)[k].matmul(down[k], fidelity=2).sum(k)
-  parts = part.pack().gather(root=(root // 10, root % 10), at=local, count=36)
-  k = g.range(36)
-  total = (local == 0).where(parts[k].sum(k), 0.).pack(dtypes.bf16)
+  xbv = xb.view(8, 1, 16)
+  for k, s in g.loop(8, carry=dict(acc=bh.zeros((4, 1, 16)))): s.next(acc=s.acc + xbv[k].matmul(down[k], fidelity=2))
+  parts = s.acc.pack().gather(root=(root // 10, root % 10), at=local, count=36)
+  for k, s in g.loop(36, carry=dict(acc=bh.zeros((4, 1, 16)))): s.next(acc=s.acc + parts[k])
+  total = (local == 0).where(s.acc, 0.).pack(dtypes.bf16)
   hid = total.mcast() if n == 1 else total.gather(root=(0, 0), at=j, count=3, when=local == 0).mcast()[j]
   def gate(i):
-    k = g.range(4)
-    return hid[k].matmul(fg[i, k], fidelity=2).sum(k).tanh()
+    for k, s in g.loop(4, carry=dict(acc=bh.zeros((4, 1, 16)))): s.next(acc=s.acc + hid[k].matmul(fg[i, k], fidelity=2))
+    return s.acc.tanh()
   a, b = mixed.where(chunks[local], other), mixed.where(other, chunks[local])
   gated[j, local] = (1. - gate(0)) * a + gate(1) * b
   return gated
@@ -242,8 +242,8 @@ def kv_attend(g, qkv, q_scale, r_scale, rel, tau, cache, attn_out, *, splits, gl
     pair = cache[h // (hq // hkv), blk].read(depth=4)
     weights = rel[col, t.clamp(0, min(65, rel.shape[1] - 1))].read(depth=4)
     bias = rb.matmul(weights, fidelity=4)
-    k = g.range(8)
-    dot = qb[k].matmul(pair[0, k], T=True, fidelity=4).sum(k)
+    for k, s in g.loop(8, carry=dict(dot=bh.zeros((1, 16)))): s.next(dot=s.dot + qb[k].matmul(pair[0, k], T=True, fidelity=4))
+    dot = s.dot
     back = bh.splat(col + 16 * t) - bh.lane_col()
     valid = back >= 0 if global_attn else (back >= 0) & (back < extent)
     scores = valid.where(dot / math.sqrt(128.) + bias, -1e30)
@@ -260,15 +260,14 @@ def kv_attend(g, qkv, q_scale, r_scale, rel, tau, cache, attn_out, *, splits, gl
   partial[2:6], partial[6:] = out[0], out[1]
   gathered = partial.gather(root=(h // 10, h % 10), at=part, count=splits)
   with g.when(part == 0):
-    i = g.range(splits)
-    peak = gathered[i, 0].max(i)
-    rescale = (gathered[i, 0] - peak).exp()
-    total = (gathered[i, 1] * rescale).sum(i)
+    for i, s in g.loop(splits, carry=dict(peak=bh.full((1, 16), float("-inf")))): s.next(peak=s.peak.maximum(gathered[i, 0]))
+    for i, r in g.loop(splits, carry=dict(total=bh.zeros((1, 16)))): r.next(total=r.total + gathered[i, 1] * (gathered[i, 0] - s.peak).exp())
     gate = qkv[hq + h].read()
     for j in g.loop(2):
       start = 2 + j * 4
-      v = (gathered[i, start:start + 4] * rescale).sum(i)
-      attn_out[h, j] = v / total * gate[j].sigmoid()
+      for i, v in g.loop(splits, carry=dict(acc=bh.zeros((4, 1, 16)))):
+        v.next(acc=v.acc + gathered[i, start:start + 4] * (gathered[i, 0] - s.peak).exp())
+      attn_out[h, j] = v.acc / r.total * gate[j].sigmoid()
   return attn_out
 
 
@@ -298,14 +297,14 @@ def attn_out(g, attn, W, ring=None, w=None, streams=None, *, in_l1, tp, boundary
   weights = W if in_l1 else W[out, kp].read()
   part = g.l1((3, 3, 1, 16))
   for j in g.loop(3):
-    k = g.range(attn.shape[1])
-    part[j] = x[kp, k].matmul(weights[j, k], fidelity=4).sum(k)
+    for k, s in g.loop(attn.shape[1], carry=dict(acc=bh.zeros((3, 1, 16)))): s.next(acc=s.acc + x[kp, k].matmul(weights[j, k], fidelity=4))
+    part[j] = s.acc
   parts = part.gather(root=(out // 10, out % 10), at=kp, count=8)
   local = g.l1((3, 3, 1, 16))
   with g.when(kp == 0):
     for j in g.loop(3):
-      k = g.range(8)
-      local[j] = parts[k, j].sum(k)
+      for k, s in g.loop(8, carry=dict(acc=bh.zeros((3, 1, 16)))): s.next(acc=s.acc + parts[k, j])
+      local[j] = s.acc
     if tp == 1: _residual9(g, local, ring, w, streams, row, pos, boundary)
   return (ring, streams) if tp == 1 else local
 
@@ -344,14 +343,14 @@ def route_topk8(g, src, gamma, W, bias, hn, logits, ids, weights, hidden, query=
   part = g.l1((1, 16))
   with g.when(active):
     wt = W if in_l1 else W[i, kp].read()
-    k = g.range(9)
-    part[...] = x[kp * 9 + k].matmul(wt[k, 0], fidelity=4).sum(k)
+    for k, s in g.loop(9, carry=dict(acc=bh.zeros((1, 16)))): s.next(acc=s.acc + x[kp * 9 + k].matmul(wt[k, 0], fidelity=4))
+    part[...] = s.acc
   gathered = part.gather(root=(0, 0), at=c, count=128, when=active).view(16, 8, 16)
   local_ids = g.l1((1, 16), dtypes.i32)
   local_wts = g.l1((1, 16))
   with g.when(c == 0):
-    p = g.range(16)
-    result = gathered[p].sum(p)
+    for p, s in g.loop(16, carry=dict(acc=bh.zeros((8, 16)))): s.next(acc=s.acc + gathered[p])
+    result = s.acc
     logits.view(8, 16)[...] = result
     picks, wts = _topk8(g, result, bias.view(8, 16), scale)
     local_ids[...], local_wts[...] = picks, wts
@@ -398,8 +397,8 @@ def moe_add(g, parts, ring, w, streams):
   pos, row = _residual_params(g)
   c = g.core.id
   all_parts = parts[:, c].read()
-  e = g.range(8)
-  x = all_parts[e].sum(e)
+  for e, s in g.loop(8, carry=dict(acc=bh.zeros((2, 1, 16)))): s.next(acc=s.acc + all_parts[e])
+  x = s.acc
   old, taps, skip = ring[:, c].read(), w[c].read(), streams[row, c].read()
   ring[pos & 3, c] = x
   streams[row, c] = _sconv(x, old, taps, pos) + skip
@@ -412,8 +411,8 @@ def moe_add_tp2(g, parts, ring, w, streams):
   all_parts = parts[:, g.core.id].read()
   local = g.l1((3, 3, 1, 16))
   for j in g.loop(3):
-    e = g.range(8)
-    local[j] = all_parts[e, j].sum(e)
+    for e, s in g.loop(8, carry=dict(acc=bh.zeros((3, 1, 16)))): s.next(acc=s.acc + all_parts[e, j])
+    local[j] = s.acc
   _residual9(g, local, ring, w, streams, row, pos, False, local.exchange())
   return ring, streams
 
@@ -446,7 +445,7 @@ def next_token(g, best_v, best_i, tokens, out_tok, *, vocab_offset=0, tp=1):
     wins = (v > state.top) | ((v == state.top) & (ids[i] < state.at))
     state.next(at=wins.where(ids[i], state.at), top=state.top.maximum(v))
   mx = state.top.max()
-  best = (state.top < mx).where(-1e30, -((state.at << 6) + bh.lane()).cast(dtypes.f32)).max()
+  best = (state.top < mx).where(-1e30, -((state.at << 6) + bh.lane_row() * 16 + bh.lane_col()).cast(dtypes.f32)).max()
   tok = (-best).cast(dtypes.i32) + vocab_offset
   if tp == 2:
     lv, lt = mx.pack(), tok.pack()

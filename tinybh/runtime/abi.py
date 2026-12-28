@@ -4,7 +4,7 @@ import functools, hashlib, struct
 from pathlib import Path
 from tinybh.helpers import getenv, round_up
 
-FW_ABI_VERSION, WORKER_ABI_OFF, FW_SUPPORTED_BANKS = 0x42480005, 0x1C, (7, 8)
+FW_ABI_VERSION, WORKER_ABI_OFF, FW_SUPPORTED_BANKS = 0x42480007, 0x1C, (7, 8)
 FACE_COLS, FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES, DST_F32_FACES, GRID_COLS, GRID_ROWS = 16, (1, 2, 4, 8, 16), 4, 4, 16, 14, 10
 
 @functools.cache
@@ -14,33 +14,33 @@ def load_fw(name:str) -> bytes:
     raise RuntimeError("worker firmware ABI mismatch: run make -C fw")
   return data
 
-# ---- Worker L1 memory map & jump table (fw/include/abi/memory.hpp) ----
+# ---- Worker L1 memory map & jump table (fw/abi.hpp) ----
 L1_END, LINK_WORK, WORKER_BASE, RECT_ALL, NOC_QUEUE_DEPTH = 0x180000, 0x2C100, 0x200, 1 << 25, 8
-CORE_X, CORE_Y, CORE_ID, CORE_NOC, GRID_X, GRID_Y, NUM_WORKERS, CP_NOC = 0x74, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C
+CORE_X, CORE_Y, CORE_ID, CORE_NOC, CP_NOC = 0x74, 0x14, 0x18, 0x1C, 0x2C
 NCRISC_GO, WORK_READY, STEP_EPOCH, TRISC_BOOT = 0x30, 0x34, 0x38, 0x3C
 LINK_NOC, DRAM_BANKS_ADDR, LINK_RANK, LINK_LINKS = 0x60, 0x64, 0x68, 0x70
-FW_WAIT, FW_ATOMIC, FW_BCAST, FW_SEND, FW_STREAM, FW_EXCHANGE = 0x204, 0x208, 0x20C, 0x210, 0x214, 0x218
+FW_WAIT, FW_ATOMIC, FW_BCAST, FW_SEND, FW_DMA, FW_EXCHANGE = 0x204, 0x208, 0x20C, 0x210, 0x214, 0x218
 ARG_BYTES, KERNEL_CTRL, CTRL_MAX, DATA_BASE, PROG_MAX_BYTES, PROG_HDR_BYTES = 0x1C0, 0x5000, 0xC00, 0x16000, 0x8000, 64
 PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
 
 # ---- CP / DMA command queue & Ethernet ABI ----
-STATE, STATE_SIZE, WPTR, READY, QUEUE_ABI, QUEUE_FAULT, QUEUE_DEBUG = 0x80, 0x100, 0x80, 0xA0, 0xA4, 0x88, 0xA8
-QUEUE_FAULT_NAMES = ("None", "InvalidOpcode", "InvalidEngine", "InvalidLength", "InvalidProgram",
-                     "InvalidArguments", "InvalidFlags", "InvalidCopy")
+STATE, STATE_SIZE, WPTR, QUEUE_TL, QUEUE_SYNC, READY, QUEUE_ABI = 0x80, 0x100, 0x80, 0x88, 0x8C, 0xA0, 0xA4
 CP_WORK_DONE, CP_PROG_COUNT, CP_CODE_GEN, CP_PMC_DONE = 0x4080, 0x4090, 0x4094, 0x40C0
 DMA_COPY_GO, DMA_COPY_DONE, DMA_PIPE_PROD, DMA_PIPE_CONS = 0x20, 0x30, 0x40, 0x50
-QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING, RING_DEPTH, RING_ENTRY = 0x200, 0x4000, 0x9000, 0x5000, 64, 8
-PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK = 64, 1, 3, 4, 5, 7, 8
-INLINE_BYTES, EXEC_INDIRECT, LINK_ASYNC = 128, 1, 2
+QUEUE_FW_BASE, DMA_NCRISC_BASE, DMA_RING, CP_RING, RING_DEPTH, RING_ENTRY = 0x200, 0x4000, 0x9000, 0x5000, 64, 4
+PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK = 32, 1, 3, 4, 5, 7, 8
+SYNC_LOCAL, LINK_ASYNC = 1, 2
 ETH_X = (1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10)
 ERISC_PC, ERISC_RESET, ERISC_CODE, LINK_BOX = 0xFFB14008, 1 << 12, 0x20000, 0x2C000
 DRAM_BASE, DRAM_PAGE, MAX_COPY, ARENA_MIN = (1 << 63) | (12 << 56), 4096, 1 << 30, 32 << 20
 STAGE_SLOTS, STAGE_CHUNK, WALL_CLOCK_HZ = 4, 1 << 20, 1350.0
 
-class L1Overflow(ValueError): pass
+class L1Overflow(ValueError):
+  """Raised when a kernel image, control block, or persistent L1 buffer exceeds worker SRAM limits."""
 
 @dataclass(frozen=True)
 class Program:
+  """Packed 5-RISC worker binary image (`BRISC`, `NCRISC`, `TRISC0`, `TRISC1`, `TRISC2`) ready for dispatch."""
   image: bytes
   name: str = ""
   scratch: tuple[int, ...] = ()
@@ -62,6 +62,7 @@ class Program:
   @classmethod
   def pack(cls, codes:tuple[bytes, bytes, bytes, bytes, bytes], *, ctrl:int=0, active:int=0, flags:int=0,
            exchange:tuple[int, int]=(0, 0), name:str="", scratch:tuple[int, ...]=()) -> Program:
+    """Pack five deduplicated RV32 binary blobs `(BRISC, NCRISC, TRISC0, TRISC1, TRISC2)` with header into a `Program`."""
     if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
     out, entries, seen = bytearray(PROG_HDR_BYTES), [], {}
     for code in codes:

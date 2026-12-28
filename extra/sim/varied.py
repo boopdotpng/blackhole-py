@@ -73,8 +73,8 @@ def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc,
           res_l1 = graph.l1((bm, bn, 16, 16), dt_o)
           for s in graph.loop(kt // slab):
             s0 = s * slab
-            a_s = (A[m, s0 : s0 + slab].multicast(depth=stages, to=row_g) if row_g else A[m, s0 : s0 + slab].read(depth=stages))
-            b_s = (B[n, s0 : s0 + slab].multicast(depth=stages, to=col_g) if col_g else B[n, s0 : s0 + slab].read(depth=stages))
+            a_s = (A[m, s0 : s0 + slab].mcast(depth=stages, to=row_g) if row_g else A[m, s0 : s0 + slab].read(depth=stages))
+            b_s = (B[n, s0 : s0 + slab].mcast(depth=stages, to=col_g) if col_g else B[n, s0 : s0 + slab].read(depth=stages))
             acc = b.zeros((bm, bn, 16, 16))
             for k, state in graph.loop(slab, carry=dict(acc=acc)): state.next(acc=state.acc + a_s[k].matmul(b_s[k], T=t_b, fidelity=phases))
             acc = state.acc
@@ -88,8 +88,8 @@ def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc,
           acc = b.zeros((bm, bn, 16, 16))
           for k, state in graph.loop(kt, carry=dict(acc=acc)):
             acc = state.acc
-            a_l1 = (A[m, k].multicast(depth=stages, to=row_g) if row_g else A[m, k].read(depth=stages))
-            b_l1 = (B[n, k].multicast(depth=stages, to=col_g) if col_g else B[n, k].read(depth=stages))
+            a_l1 = (A[m, k].mcast(depth=stages, to=row_g) if row_g else A[m, k].read(depth=stages))
+            b_l1 = (B[n, k].mcast(depth=stages, to=col_g) if col_g else B[n, k].read(depth=stages))
             acc = acc + a_l1.matmul(b_l1, T=t_b, fidelity=phases)
             state.next(acc=acc)
           acc = state.acc
@@ -266,9 +266,9 @@ def _make_gemm_slab(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_s
         acc_buf = graph.l1((rm, rn, 4, 4, 16, 16), dt_o)
         for s in graph.loop(kt // slab):
           s0 = s * slab
-          right = B[n : n + rn, s0 : s0 + slab].multicast(depth=b_st, to=col)
+          right = B[n : n + rn, s0 : s0 + slab].mcast(depth=b_st, to=col)
           for r in graph.loop(rm):
-            left = A[m + r, :, s0 : s0 + slab].multicast(depth=a_st, to=row)
+            left = A[m + r, :, s0 : s0 + slab].mcast(depth=a_st, to=row)
             for j in graph.loop(rn):
               acc = b.zeros((4, 4, 16, 16))
               for k, state in graph.loop(slab, carry=dict(acc=acc)): state.next(acc=state.acc + left[:, k].matmul(right[j, k], fidelity=phases))
@@ -362,7 +362,7 @@ def _make_multipass(cores, kind, in_dt, out_dt, w_face, w_route, stages, cache_x
     wg = None
     if cores == 138 and w_route not in ("direct", "none"):
       wg = graph.core.all.with_root((0, 0), noc=int(w_route[-1]))
-    w_l1 = W.multicast(to=wg) if wg else W.read() if w_route == "direct" else None
+    w_l1 = W.mcast(to=wg) if wg else W.read() if w_route == "direct" else None
 
     for m in graph.shard(mt):
       m = m.clamp(0, mt - 1)
@@ -505,7 +505,7 @@ def _make_collective(cores, kind, dt, noc_id, stages, active_pct):
       grp = graph.rect(0, graph.core.y, w_row, 1, root=(0, graph.core.y), noc=noc_id)
       for i in graph.loop(trips):
         v = X[graph.core.id, i].read(depth=stages).silu().pack(dtype=d)
-        bc = (v.multicast(to=grp) if grp else v.read())
+        bc = (v.mcast(to=grp) if grp else v.read())
         Y[graph.core.id, i] = (bc + 0.25).pack(dtype=d)
     elif kind == "send":
       # Ring along Y within each column (all cores in column-major grid have valid Y neighbors!)
@@ -763,7 +763,7 @@ def _make_rms_sched(nc, stages, g_route, save_t):
     scales = graph.dram((mt, 16, 16), dtypes.f32)
     saved = graph.dram((mt, groups, 4, 16, 16), dtypes.bf16) if save_t else None
     grp = None if g_route == "direct" else graph.core.all.with_root((0, 0), noc=int(g_route[-1]))
-    g = (gamma.multicast(to=grp) if grp else gamma.read())
+    g = (gamma.mcast(to=grp) if grp else gamma.read())
     inv_d = 1.0 / (groups * 64)
     for m in graph.shard(mt):
       m = m.clamp(0, mt - 1)
@@ -1017,7 +1017,7 @@ def _run_canary(card, buf):
   k = _make_swiglu_fwd_sched(138, 2)
   x = b.Buffer((128, 32, 4, 16, 16), dtypes.bf16)
   args = [x.replace(mem=buf.view(0, x.nbytes)), x.replace(mem=buf.view(x.nbytes, x.nbytes))]
-  g = b.CommandGraph()
+  g = b.Queue()
   y = k.enqueue(g, *args, timed=True)
   batch = g.compile()
   ts = []
@@ -1060,7 +1060,7 @@ def collect(card, out, groups_iter):
           assert a.nbytes <= src_arena.nbytes, (r, a.nbytes)
           bound.append(a.replace(mem=src_arena.view(0, a.nbytes)))
 
-        g = b.CommandGraph()
+        g = b.Queue()
         y = k.enqueue(g, *bound, **kw, timed=True)
         batch = g.compile()
         ts = []
@@ -1117,9 +1117,10 @@ if __name__ == "__main__":
         encode(lower(r))
     print("OFFLINE LOWER + ENCODE OK!", flush=True)
   else:
-    assert visible_cards()[1] == 1 and not b.VIZ
+    from tinybh.helpers import VIZ
+    assert visible_cards()[1] == 1 and not VIZ
     with open(args.output, "x") as f:
-      card = b.Card(1)
+      card = b.runtime.Card(1)
       try:
         assert len(card.workers) == 138
         collect(card, f, gs)

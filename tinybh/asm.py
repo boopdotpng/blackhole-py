@@ -21,9 +21,9 @@ Effect = Flag("Effect", "READ_L1 WRITE_L1 NOC LINK POST WAIT")
 Service = NamedTuple("Service", [("name", str), ("argc", int), ("effects", Effect)])
 _Q = Effect.READ_L1 | Effect.WRITE_L1 | Effect.NOC
 SERVICES = {
-  abi.FW_WAIT: Service("FW_WAIT", 2, _Q | Effect.WAIT), abi.FW_ATOMIC: Service("FW_ATOMIC", 4, _Q | Effect.POST | Effect.WAIT),
+  abi.FW_WAIT: Service("FW_WAIT", 2, _Q | Effect.WAIT), abi.FW_ATOMIC: Service("FW_ATOMIC", 3, _Q | Effect.POST | Effect.WAIT),
   abi.FW_BCAST: Service("FW_BCAST", 5, _Q | Effect.POST | Effect.WAIT), abi.FW_SEND: Service("FW_SEND", 6, _Q | Effect.POST),
-  abi.FW_STREAM: Service("FW_STREAM", 2, _Q | Effect.POST | Effect.WAIT), abi.FW_EXCHANGE: Service("FW_EXCHANGE", 5, _Q | Effect.LINK | Effect.WAIT),
+  abi.FW_DMA: Service("FW_DMA", 8, _Q | Effect.POST | Effect.WAIT), abi.FW_EXCHANGE: Service("FW_EXCHANGE", 3, _Q | Effect.LINK | Effect.WAIT),
 }
 
 # ---- Registers & instructions ----
@@ -72,18 +72,25 @@ class _FirmwareCalls:
   def __init__(self, b:RV32Builder): self._b = b
   def wait(self, addr:Reg|int, target:Reg|int): self._b._fw_call(abi.FW_WAIT, addr, target)
   def drain(self): self.wait(0, 0)
-  def atomic(self, addr:Reg|int, coord_niu:Reg|int, delta:Reg|int=1, response:Reg|int=0):
+  def atomic(self, addr:Reg|int, coord_niu:Reg|int, response:Reg|int=0):
     if isinstance(coord_niu, int) and coord_niu & ~0x01000FFF: raise ValueError("expected a 12-bit coordinate and NIU bit 24")
-    if isinstance(addr, int) and addr & 3: raise ValueError("atomic address must be word aligned")
+    if isinstance(addr, int) and addr & 15: raise ValueError("atomic address must be 16-byte aligned")
     if isinstance(response, int) and response & 15: raise ValueError("atomic response must be 16-byte aligned")
-    self._b._fw_call(abi.FW_ATOMIC, addr, coord_niu, delta, response)
+    self._b._fw_call(abi.FW_ATOMIC, addr, coord_niu, response)
   def bcast(self, addr:Reg|int, size:Reg|int, rect_niu:Reg|int, sent:Reg|int=0, value:Reg|int=0):
     self._b._fw_call(abi.FW_BCAST, addr, size, rect_niu, sent, value)
   def send(self, coord:Reg|int, dst:Reg|int, src:Reg|int, size:Reg|int, flag:Reg|int=0, value:Reg|int=0):
     self._b._fw_call(abi.FW_SEND, coord, dst, src, size, flag, value)
-  def stream(self, descriptors:Reg|int, count:Reg|int=1): self._b._fw_call(abi.FW_STREAM, descriptors, count)
-  def exchange(self, src:Reg|int, dst:Reg|int, size:Reg|int, workers:Reg|int, desc:Reg|int):
-    self._b._fw_call(abi.FW_EXCHANGE, src, dst, size, workers, desc)
+  def dma(self, buf_ptr:Reg|int, off:Reg|int, local:Reg|int, size:Reg|int, out:Reg|int=0, val:Reg|int=0,
+          rect:Reg|int=0, rows:int=1, pitch:Reg|int=0):
+    if rows > 1:
+      if not isinstance(size, int) or not (0 < size < (1 << 20)) or not (1 < rows < 4096):
+        raise ValueError(f"2D DMA expects 2..4095 rows and size < 1 MiB, got rows={rows}, size={size}")
+      if pitch == 0: raise ValueError("2D DMA requires nonzero pitch")
+      size = (rows << 20) | size
+    self._b._fw_call(abi.FW_DMA, buf_ptr, off, local, size, out, val, rect, pitch)
+  def exchange(self, src:Reg|int, dst:Reg|int, size:Reg|int):
+    self._b._fw_call(abi.FW_EXCHANGE, src, dst, size)
 
 class RV32Builder:
   def __init__(self): self.insts, self._v, self._l = [], count(), count()

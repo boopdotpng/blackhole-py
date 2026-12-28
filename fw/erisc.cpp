@@ -59,7 +59,7 @@ void transfer(u32 lo, u32 hi, u32 size, u32 first) {
       }
       u32 local = skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s));
       move_slot<Buf>(s, lo, hi, issued, n, local);
-      end[s] = Q->fifo[1][Buf].pushed;
+      end[s] = NOC_FIFO[1][Buf].pushed;
       if constexpr (tx) write_words(link_ready(s), seq, n);
       issued += LINK_BYTES;
     }
@@ -103,7 +103,7 @@ INLINE void worker_move(u32 wr, u32 tid, u32 remote, u32 coord, u32 local, u32 s
   (wr ? c->ret : c->targ).coord = coord;
   c->set_range(wr ? local : remote, wr ? remote : local, size);
   c->cmd_ctrl = 1;
-  Q->fifo[1][buf].pushed++;
+  NOC_FIFO[1][buf].pushed++;
 }
 
 static_assert(LINK_SLOTS == 8, "exchange relies on the eight-slot pipeline");
@@ -112,12 +112,13 @@ void exchange(u32 (&next)[2]) {
   u32 total = workers * link_count(size);
   u32 reads[LINK_SLOTS], writes[LINK_SLOTS], src = 0, dst = 0, at = 0, desc = link_work(0);
   struct Packet { u32 dst, n, last; } packet[LINK_SLOTS];
+  // Four-stage pipeline; unsigned wraparound guards stages before their start offset.
   for (u32 j = 0; j < total + 6; j++) {
     if (j < total) {
       if (!at) { WAIT_FAST(read32(desc)); src = read32(desc); dst = read32(desc + 4); }
       u32 seq = next[1] + j, s = link_slot(seq), n = min_v(size - at, LINK_BYTES);
       worker_move(0, tid_of(s), src + at, dst >> 21, link_tx(s), n);
-      reads[s] = Q->fifo[1][READ_BUF].pushed;
+      reads[s] = NOC_FIFO[1][READ_BUF].pushed;
       write32(link_ready(s), seq);
       packet[link_slot(j)] = {dst + at, n, at + n == size ? desc : 0u};
       if ((at += n) == size) { at = 0; desc += 16; }
@@ -139,7 +140,7 @@ void exchange(u32 (&next)[2]) {
         fence();
         worker_move(1, s, done, coord, LINK_BOX, 4);
       }
-      writes[s] = Q->fifo[1][WRITE_BUF].pushed;
+      writes[s] = NOC_FIFO[1][WRITE_BUF].pushed;
     }
     if (j - 6 < total) {
       u32 s = link_slot(next[0] + j - 6);

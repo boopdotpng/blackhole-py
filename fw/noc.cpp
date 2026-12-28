@@ -1,40 +1,33 @@
 #include "noc.hpp"
 
+extern "C" {
+COLD void *memcpy(void *dst, const void *src, size_t n) {
+  auto *d = static_cast<u8 *>(dst);
+  const auto *s = static_cast<const u8 *>(src);
+  if (!((reinterpret_cast<uintptr_t>(d) ^ reinterpret_cast<uintptr_t>(s)) & 3u)) {
+    while (n && (reinterpret_cast<uintptr_t>(d) & 3u)) { *d++ = *s++; --n; __asm__ volatile("" ::: "memory"); }
+    while (n >= 4) { *reinterpret_cast<u32 *>(d) = *reinterpret_cast<const u32 *>(s); d += 4; s += 4; n -= 4; __asm__ volatile("" ::: "memory"); }
+  }
+  while (n--) { *d++ = *s++; __asm__ volatile("" ::: "memory"); }
+  return dst;
+}
+COLD void *memset(void *dst, int v, size_t n) {
+  auto *d = static_cast<u8 *>(dst);
+  u8 b = static_cast<u8>(v);
+  while (n--) { *d++ = b; __asm__ volatile("" ::: "memory"); }
+  return dst;
+}
+}  // extern "C"
+
 const u16 dram_ports[DRAM_BANKS][3] = {
   {0x391, 0x351, 0x311}, {0x3D1, 0x411, 0x451}, {0x491, 0x4D1, 0x511}, {0x551, 0x591, 0x5D1},
   {0x392, 0x352, 0x312}, {0x452, 0x412, 0x3D2}, {0x512, 0x4D2, 0x492}, {0x5D2, 0x592, 0x552},
 };
 u32 dram_banks = DRAM_BANKS;
 
-// SYS-1419: each DRAM bank endpoint belongs to one NoC (0 -> NoC0, 1 -> NoC1, 2 -> whichever needs it more).
-COLD void q_ports(u32 niu, u32 reads) {
-  u32 half = (reads != 0) != niu ? 2u : niu;
-#ifdef WORKER_FW
-  u32 parity = read32(CORE_ID) & 1u;
-#else
-  u32 parity = 0u;
-#endif
-  #pragma clang loop unroll(disable)
-  for (u32 i = 0; i < 16; i++) {
-    bool alternate = ((i >> 3) ^ ((i >> 1) & 1u) ^ parity) & 1u;
-    Q->port[i] = dram_ports[i & 7][alternate ? half : niu];
-  }
-  Q->reads = reads;
-}
-
-COLD void q_init(u32 niu) {
-  #pragma clang loop unroll(disable)
-  for (u32 a = LOCAL_MEM; a < LOCAL_MEM + sizeof(Queue); a += 4) write32(a, 0);
-  q_ports(niu, 0);
-  u32 buf = niu ? WRITE_BUF : READ_BUF;
-  Q->niu = niu;
-  auto *cmd = cmd_buf(niu, buf);
-  Q->stream = {cmd, niu ? &cmd->ret : &cmd->targ, niu ? &cmd->targ : &cmd->ret};
-  Q->own = &Q->fifo[niu][buf];
-  Q->outstanding = outstanding_reg(niu, QTID);
-  Q->avail_shift = 8 * buf;
-  Q->align = niu ? 15u : 63u;
-  Q->banks = dram_banks = bank_count();
+COLD void noc_forget() {
+  for (u32 n = 0; n < 2; n++)
+    for (u32 b = 0; b < 4; b++) NOC_FIFO[n][b].forget();
 }
 
 COLD void noc_init(u32 niu) {
@@ -44,7 +37,7 @@ COLD void noc_init(u32 niu) {
     auto *c = cmd_buf(niu, b);
     c->targ.mid = 0; c->ret.mid = 0; c->at_len_be_1 = 0; c->at_data = 0; c->brcst_exclude = 0;
     c->targ.coord = self; c->ret.coord = self;
-    Q->fifo[niu][b].forget();
+    NOC_FIFO[niu][b].forget();
   }
   cmd_buf(niu, READ_BUF)->ctrl = CTRL_RESP_MARKED | static_vc(1);
   cmd_buf(niu, WRITE_BUF)->set_write_vc();
@@ -53,7 +46,7 @@ COLD void noc_init(u32 niu) {
   write32(noc_regs(niu) + NOC_NIU_CFG_0, read32(noc_regs(niu) + NOC_NIU_CFG_0) | NIU_CFG_FIFO_EN);
 }
 
-COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 size, u32 local) {
+COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 size, u32 local, const u16 *ports) {
   if (!size) return;
   if (write && size <= 16) readback((local + size - 1) & ~3u);
   u32 buf = write ? WRITE_BUF : READ_BUF, dram = hi >> 31;
@@ -65,20 +58,13 @@ COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32
     if (is_tile(hi)) { mid = 0; coord = hi & 0xFFFu; }
     if (dram) {
       u32 page = (lo >> 12) | ((hi & 0xFFu) << 20), within = lo & 4095u;
-#ifdef WORKER_FW
-      auto [off, bank] = dram_page(page, Q->banks);
-      coord = Q->dram_coord(bank, page);
-#else
       auto [off, bank] = dram_page(page, dram_banks);
-      coord = dram_port(niu, bank);
-#endif
+      coord = ports ? ports[bank | (page & 8u)] : dram_port(niu, bank);
       remote = off + within;
       chunk = min_v(size, 4096u - within);
     }
     if (cap) { fence(); while (read32(outstanding_reg(niu, tid)) >= cap) {} }
-#ifdef WORKER_FW
-    if (write) c->set_write_vc(dram ? dram_write_vc(coord) : 1u);
-#endif
+    if (write && ports) c->set_write_vc(dram ? dram_write_vc(coord) : 1u);
     rem.lo = remote; rem.mid = mid; rem.coord = coord; loc.lo = local;
     c->at_len_be = chunk;
     noc_issue(niu, buf);
@@ -109,5 +95,18 @@ static u32 noc_raw_coord(u32 niu, u32 tab_off, u32 v) {
 }
 
 WorkerRect worker_rect(u32 workers, u32 niu, u32 vc) {
-  return multicast_rect<noc_raw_coord>(workers, niu, vc);
+  u32 cols = workers / GRID_ROWS, rows = workers % GRID_ROWS;
+  u32 lo = (2u << 6) | 1u;
+  if (workers <= 1) return {lo, CTRL_WRITE | static_vc(0), 0};
+  u32 hi_x = noc_x(rows ? cols : cols - 1);
+  u32 hi_y = cols ? 11u : (1u + rows);
+  u32 hi = (hi_y << 6) | hi_x;
+  u32 coord = niu ? ((hi << 12) | lo) : ((lo << 12) | hi);
+  u32 excl = 0;
+  if (cols && rows) {
+    u32 rx = noc_raw_coord(niu, 0x118, hi_x), ry = noc_raw_coord(niu, 0x130, 2u + rows);
+    u32 dir = niu ? 0u : 3u;
+    excl = (rx << 8) | (ry << 14) | (dir << 20) | (1u << 22);
+  }
+  return {coord, CTRL_WRITE | CTRL_BRCST_PACKET | static_vc(vc), excl};
 }

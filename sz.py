@@ -7,7 +7,7 @@ C_EXTS = (".c", ".h", ".cpp", ".hpp", ".inc")
 WEB_EXTS = (".js", ".html")
 LD_EXTS = (".ld", ".ld.in")
 ROOTS = ("tinybh", "fw")
-EXCLUDED_DIRS = ("tinybh/autogen", "fw/tests", "fw/build")
+EXCLUDED_DIRS = ("tinybh/autogen", "fw/build")
 NONCORE_DIRS = {"tinybh/sim", "tinybh/tools", "tinybh/verify"}
 
 _C_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)

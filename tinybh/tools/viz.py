@@ -99,7 +99,7 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
   prec = None
   if p_sel is not None:
     from tinybh import precision
-    prec = precision.analyze_kernel(p_sel).to_dict()
+    prec = precision._analyze_kernel(p_sel).to_dict()
   stats = dict(stage_ms={k: round(v, 3) for k, v in timings_ms.items()}, compile_ms=round(sum(timings_ms.values()), 3), precision=prec)
   vk = VizKernel(pid, final.name, final.cores, binary.l1_end if binary else DATA_BASE, binary.ctrl if binary else 0, image,
                  (1 << final.cores) - 1 if final.cores > 0 else -1, getattr(final.grid, "cols", 14), getattr(final.grid, "rows", GRID_ROWS), stages, stats)
@@ -124,7 +124,7 @@ def record_graph_precision(graph) -> None:
     inter = inter_map.get(pid, ())
     vk = _KERNELS.get(pid) or (record_raw_program(kp.binary, grid=getattr(kp, "grid", None), if_missing=True) if getattr(kp, "binary", None) else None)
     if vk is None or (vk.stats.get("precision") is not None and not inter): continue
-    pdict = precision.analyze_kernel(kp, intermediate_outputs=inter).to_dict()
+    pdict = precision._analyze_kernel(kp, intermediate_outputs=inter).to_dict()
     if inter: pdict["graph_intermediate_outputs"] = sorted(inter)
     prev = vk.stats.get("precision")
     if prev is None or (pdict["bits_off"], pdict["hazard_count"]) >= (prev.get("bits_off", 0.0), prev.get("hazard_count", 0)):

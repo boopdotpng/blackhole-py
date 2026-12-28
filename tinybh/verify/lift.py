@@ -1,8 +1,8 @@
-"""Lift Stage 2 (`select`) Blackhole IR into pure indexed tinygrad UOps (`SpecGraph`) + precision report."""
+"""Lift Stage 2 (`select`) Blackhole IR into pure indexed tinygrad UOps (`SpecGraph`)."""
 from __future__ import annotations
 import itertools, operator
-from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from collections import defaultdict
+from dataclasses import dataclass
 from math import prod
 from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, graph_rewrite
 from tinygrad.simplify import pm_flatten_range, pm_load_collapse, pm_reduce_simplify, pm_simplify_ranges
@@ -14,9 +14,8 @@ from tinybh.compiler.ir import (
   Val, has_param, load_refs, node, opener_of, val,
 )
 from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan
-from tinybh.dtype import AddrSpace, DType
-from tinybh.precision import GraphReport, KernelReport, analyze_kernel
-from tinybh.runtime.buffer import ROW_MAJOR, Buffer
+from tinybh.dtype import AddrSpace, DType, dtypes
+from tinybh.runtime.buffer import ROW_MAJOR, Buffer, split_shape
 from tinybh.runtime.grid import P150
 from tinybh.verify.tg import SpecGraph, _spec_dtype, _stack_select, canonicalize_ranges, lower_inline, param, pm_push_ranges, pm_shrink_gated_reduce
 
@@ -82,16 +81,12 @@ class LiftedKernel:
   outputs: tuple[UOp, ...]
   shapes: tuple[tuple[int, ...], ...]
   dtypes: tuple[DType, ...]
-  precision: KernelReport
   opaque: tuple[str, ...] = ()
   def spec_graph(self, *, strip_casts: bool = False) -> SpecGraph:
     return SpecGraph(tuple(_finalize_uop(u, strip_casts=strip_casts) for u in self.outputs), (), {}, self.shapes)
 
-def _logical_shape(x: MemRef) -> tuple[int, ...]: return (x.rows, 16 * x.faces) if x.row_major else x.shape
-def _face_grid(x: MemRef) -> tuple[int, ...]:
-  if x.row_major: return (1, x.faces)
-  if x.valid is not None: return x.tiles
-  return (*x.shape[:-2], x.shape[-2] // x.rows, x.shape[-1] // 16)
+def _logical_shape(x: MemRef) -> tuple[int, ...]: return x.shape
+def _face_grid(x: MemRef) -> tuple[int, ...]: return x.face_grid
 
 def _face_to_logical(x: MemRef, face: UOp, r: UOp, c: UOp) -> tuple[UOp, ...]:
   coords = []
@@ -169,7 +164,6 @@ def _lift_lane(expr: lr.LaneExpr, arg_uops: list[UOp], r: UOp, c: UOp) -> UOp:
         uc = go(cond)
         res = (uc.ne(UOp.const(0, uc.dtype)) if uc.dtype != tg_dtypes.bool else uc).where(go(t), go(f))
       case lr.LCast(x, dt, bitcast): res = go(x).bitcast(_spec_dtype(dt)) if bitcast else go(x).cast(_spec_dtype(dt))
-      case lr.LSf("lane", _): res = _uop_simplify((r % _ic(4)) * _ic(16) + c)
       case lr.LSf("lane_row", _): res = r.cast(tg_dtypes.int32)
       case lr.LSf("lane_col", _): res = c.cast(tg_dtypes.int32)
       case lr.LSf("abs", args): res = Tensor(go(args[0])).abs().uop
@@ -549,14 +543,14 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
       if tag == "OP":
         o: Op = item[1]
         if stopping[0] and o.id == stop_at: captured.append(slice_fn(stop_ref, cur_venv, cur_env)); stopping[0] = False; break
-        if o.kind == "COPY" and isinstance(o.arg, str):
-          if o.arg == "exchange": raise NotImplementedError("exchange needs inputs from both cards")
+        if o.kind == "DMA" and isinstance(o.arg, str):
           if o.arg == "write":
             if capture_write is None and stop_at is None: writes[o.dst[0].id].append(_WriteRecord(o.id, o.dst[0], o.dst[0].offset, o.src[0].faces, cur_loops, cur_guards))
             elif capture_write is not None and o.id == capture_write.op_id: captured.append(slice_fn(o.src[0], cur_venv, cur_env))
           else:
             sfn = slice_fn(o.src[0], cur_venv, cur_env)
             cur_env[o.dst[0].id] = pack_storage(o, sfn, cur_venv, cur_env, cur_loops) if o.arg == "l1_copy" and o.dst[0].id in mutable else sfn
+        elif o.kind == "COMM" and o.arg == "exchange": raise NotImplementedError("exchange needs inputs from both cards")
         elif isinstance(o.arg, (Barrier, Push)): pass
         elif isinstance(o.arg, Pop): cur_env[o.dst[0].id] = lift_channel_pop(o, cur_venv, cur_loops)
         elif isinstance(o.arg, Store): cur_env[o.dst[0].id] = store_l1_storage(o, cur_venv, cur_env, cur_loops)
@@ -598,15 +592,20 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
               for tx, ty, sfns in reversed(_box[0][:-1]): acc = (_rx.eq(_ic(tx)) & _ry.eq(_ic(ty))).where(_stack_select(sl, [fn(lf, r, c) for fn in sfns]), acc)
               return _uop_simplify(acc)
             cur_env[dst.id] = _memo_fn(gather_lut)
+        elif isinstance(o.arg, UnpackPlan) and not o.src:
+          cur_env[o.dst[0].id] = (lambda f, r, c: _fc(1.0)) if o.arg.kind == "ones" else (lambda f, r, c: _fc(0.0))
+        elif isinstance(o.arg, WidenPlan) and o.arg.bcast:
+          sfn, bc, rw, sf = slice_fn(o.src[0], cur_venv, cur_env), o.arg.bcast, o.arg.row, o.src[0].faces
+          cur_env[o.dst[0].id] = _memo_fn(lambda f, r, c, _fn=sfn, _bc=bc, _rw=rw, _sf=sf: _fn(
+            _ic(0) if _sf == 1 else f, _ic(_rw) if _bc in (2, 3) else r, _ic(0) if _bc in (1, 3) else c))
         elif isinstance(o.arg, (UnpackPlan, WidenPlan)) or (isinstance(o.arg, SfpuPlan) and o.arg.kind == "copy"):
           sfn = slice_fn(o.src[0], cur_venv, cur_env)
           cur_env[o.dst[0].id] = (lambda f, r, c, _fn=sfn: _fn(f, c, r)) if o.arg.kind == "transpose" else sfn
         elif isinstance(o.arg, SfpuPlan) and o.arg.scalar is not None:
           scalar = _lift_val(o.arg.scalar, cur_venv, make_load_l1(cur_venv, cur_env)).cast(tg_dtypes.int32)
           cur_env[o.dst[0].id] = lambda f, r, c, _v=scalar: _v
-        elif isinstance(o.arg, SfpuPlan) and o.arg.kind.startswith("broadcast "):
-          sfn, parts = slice_fn(o.src[0], cur_venv, cur_env), dict(tok.split("=") for tok in o.arg.kind.split()[1:])
-          rw, cl = (None if parts[k] == "None" else int(parts[k]) for k in ("row", "col"))
+        elif isinstance(o.arg, SfpuPlan) and o.arg.bcast is not None:
+          sfn, rw, cl = slice_fn(o.src[0], cur_venv, cur_env), o.arg.bcast.row, o.arg.bcast.col
           cur_env[o.dst[0].id] = _memo_fn(lambda f, r, c, _fn=sfn, _rw=rw, _cl=cl: _fn(f, _ic(_rw) if _rw is not None else r, _ic(_cl) if _cl is not None else c))
         elif isinstance(o.arg, SfpuPlan) and o.arg.shuffle is not None:
           sh, sfn, zero = o.arg.shuffle, slice_fn(o.src[0], cur_venv, cur_env), UOp.const(0, _spec_dtype(o.dst[0].dtype))
@@ -638,25 +637,30 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           srcs, fe = [slice_fn(x, cur_venv, cur_env) for x in o.src], o.src[0].faces
           cur_env[o.dst[0].id] = lambda f, r, c, _ss=srcs, _fe=fe: _stack_select(_uop_simplify(f // _ic(_fe)) if _fe > 1 else f, [fn(_uop_simplify(f % _ic(_fe)) if _fe > 1 else _ic(0), r, c) for fn in _ss])
         elif isinstance(o.arg, MatrixPlan):
-          pk = o.arg.kind
+          pk, bc = o.arg.kind, o.arg.bcast
           fns = [slice_fn(x, cur_venv, cur_env) for x in o.src]
+          def _bcast_srcb(fn, sf, _bc=bc):
+            if not _bc: return fn
+            return lambda f, r, c, _fn=fn, _b=_bc, _sf=sf: _fn(_ic(0) if _sf == 1 else f, _ic(0) if _b in (2, 3) else r, _ic(0) if _b in (1, 3) else c)
           if pk == "mma":
             af = o.src[2].faces
             def mma_fn(f, r, c, _acc=fns[0], _b=fns[1], _a=fns[2], _af=af):
               kk = _fresh_weak(16)
               return _uop_simplify(_acc(f, r, c) + (_b(_uop_simplify(f // _ic(_af)) if _af > 1 else f, r, kk) * _a(_uop_simplify(f % _ic(_af)) if _af > 1 else _ic(0), kk, c)).reduce(kk, arg=(Ops.ADD, 0)))
             cur_env[o.dst[0].id] = mma_fn
-          elif pk == "add": cur_env[o.dst[0].id] = lambda f, r, c, _b=fns[0], _a=fns[1]: _b(f, r, c) + _a(f, r, c)
-          elif pk == "sub": cur_env[o.dst[0].id] = lambda f, r, c, _a=fns[0], _b=fns[1]: _a(f, r, c) - _b(f, r, c)
-          elif pk == "mul": cur_env[o.dst[0].id] = lambda f, r, c, _acc=fns[0], _b=fns[1], _a=fns[2]: _uop_simplify(_acc(f, r, c) + _b(f, r, c) * _a(f, r, c))
+          elif pk == "add": cur_env[o.dst[0].id] = lambda f, r, c, _b=_bcast_srcb(fns[0], o.src[0].faces), _a=fns[1]: _b(f, r, c) + _a(f, r, c)
+          elif pk == "sub": cur_env[o.dst[0].id] = lambda f, r, c, _a=fns[0], _b=_bcast_srcb(fns[1], o.src[1].faces): _a(f, r, c) - _b(f, r, c)
+          elif pk == "mul": cur_env[o.dst[0].id] = lambda f, r, c, _acc=fns[0], _b=_bcast_srcb(fns[1], o.src[1].faces), _a=fns[2]: _uop_simplify(_acc(f, r, c) + _b(f, r, c) * _a(f, r, c))
+          elif pk == "gmpool": cur_env[o.dst[0].id] = _memo_fn(lambda f, r, c, _a=fns[2]: _merge_reduce(_a(f, (kr := _fresh_weak(16)), c), kr, Ops.MAX))
+          elif pk == "sum_rows": cur_env[o.dst[0].id] = _memo_fn(lambda f, r, c, _a=fns[2]: _merge_reduce(_a(f, (kr := _fresh_weak(16)), c), kr, Ops.ADD))
           elif capture_write is None: opaque.append(f"{o.origin}: unsupported FPU kind {pk}")
         elif isinstance(o.arg, ZeroAccPlan): cur_env[o.dst[0].id] = lambda f, r, c: _fc(0.0)
         elif isinstance(o.arg, SfpuPlan) and o.arg.exprs:
           sfns = [(x, slice_fn(x, cur_venv, cur_env)) for x in o.src]
           for dst, expr in zip(o.dst, o.arg.exprs):
             cur_env[dst.id] = _memo_fn(lambda f, r, c, _sfns=sfns, _expr=expr, _df=dst.faces: _lift_lane(_expr, [fn(_ic(0) if (x.faces == 1 and _df > 1) else f, r, c) for x, fn in _sfns], r, c))
-        elif isinstance(o.arg, SfpuPlan):
-          (src,), (dst,), kind = o.src, o.dst, o.arg.kind
+        elif isinstance(o.arg, SfpuPlan) and o.arg.reduce is not None:
+          (src,), (dst,), kind = o.src, o.dst, o.arg.reduce.kind
           sfn, rop = slice_fn(src, cur_venv, cur_env), (Ops.MAX if "max" in kind else Ops.ADD)
           if kind in ("row_sum", "row_max"): cur_env[dst.id] = _memo_fn(lambda f, r, c, _s=sfn, _rop=rop: _merge_reduce(_s(f, r, (kc := _fresh_weak(16))), kc, _rop))
           elif kind in ("col_sum", "col_max"): cur_env[dst.id] = _memo_fn(lambda f, r, c, _s=sfn, _rop=rop, _sr=src.rows: _merge_reduce(_s(f, (kr := _fresh_weak(_sr)), c), kr, _rop))
@@ -672,7 +676,18 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           elif capture_write is None: opaque.append(f"{o.origin}: unsupported REDUCE {kind}")
         elif isinstance(o.arg, PackPlan):
           sfn = slice_fn(o.src[0], cur_venv, cur_env)
-          if o.arg.relu: sfn = lambda f, r, c, _s=sfn: _fc(0.0).maximum(_s(f, r, c))
+          if o.arg.mask is not None:
+            mh, mw = o.arg.mask
+            nr, nc = o.dst[0].face_grid[-2:]
+            fill_u = UOp.const(0, _spec_dtype(o.dst[0].dtype)) if o.dst[0].dtype in (dtypes.i32, dtypes.u32) else _fc(o.arg.fill)
+            def _masked(f, r, c, _s=sfn, _mh=mh, _mw=mw, _nr=nr, _nc=nc, _rows=o.src[0].rows, _fill=fill_u):
+              fr = _ic(0) if _nr == 1 else _uop_simplify((f // _ic(_nc)) % _ic(_nr))
+              fc = _ic(0) if _nc == 1 else _uop_simplify(f % _ic(_nc))
+              keep = ((fr * _ic(_rows) + r) < _ic(_mh)) & ((fc * _ic(16) + c) < _ic(_mw))
+              return _uop_simplify(keep.where(_s(f, r, c), _fill))
+            sfn = _masked
+          if o.arg.relu is True: sfn = lambda f, r, c, _s=sfn: _fc(0.0).maximum(_s(f, r, c))
+          elif o.arg.relu: sfn = lambda f, r, c, _s=sfn, _t=float(o.arg.relu): Tensor(_s(f, r, c)).clip(0.0, _t).uop
           cur_env[o.dst[0].id] = pack_storage(o, sfn, cur_venv, cur_env, cur_loops, accumulate=o.arg.accumulate) if o.dst[0].id in mutable else sfn
         elif o.kind != "SYNC": raise NotImplementedError(f"{o.origin}: unhandled op {o.kind}")
 
@@ -769,10 +784,10 @@ def _make_assumed_input_fn(x: MemRef, slot: int, view_fn):
     return gate.where(_uop_simplify(u.substitute({loop_ranges[i]: safe[i] for i in range(len(safe)) if i in loop_ranges})), UOp.const(0, dt))
   return fn
 
-def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None, *, precision: KernelReport | None = None) -> LiftedKernel:
+def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKernel:
   opaque, written = [], set()
   for op in p.ops:
-    if op.kind == "COPY" and op.arg == "write": written.add(op.dst[0].id)
+    if op.kind == "DMA" and op.arg == "write": written.add(op.dst[0].id)
     elif op.dma and op.src[0].id in written: raise NotImplementedError(f"{op.origin}: read following an in-kernel DRAM update")
   tree = _split_regions(p.ops)
   dummy = {("special", "id"): _fresh_weak(p.cores), ("special", "x"): _fresh_weak(p.grid.cols), ("special", "y"): _fresh_weak(p.grid.rows)}
@@ -824,31 +839,22 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None, *, precision:
     for cond, val_u in pieces: acc = cond.where(val_u, acc)
     out_uops.append(_uop_simplify(acc))
   if any(r.axis_type is AxisType.WEAK for u in out_uops for r in u.ranges): opaque.append("unresolved worker or loop coordinate in output")
-  return LiftedKernel(p.name, p, tuple(out_uops), tuple(out_shapes), tuple(out_dtypes), precision, tuple(opaque))
+  return LiftedKernel(p.name, p, tuple(out_uops), tuple(out_shapes), tuple(out_dtypes), tuple(opaque))
 
-def lift_kernel(p, *args, input_fns: tuple | None = None, analyze: bool = True, **kwargs) -> LiftedKernel:
+def lift_kernel(p, *args, input_fns: tuple | None = None, **kwargs) -> LiftedKernel:
+  from tinybh.compiler.lower import select
   p = p if isinstance(p, KernelProgram) else p.lower(*args, to="trace", **kwargs)
-  if p.stage == "trace": p = p.lower("select")
-  if p.stage != "select": raise ValueError("lift_kernel requires a trace or select program")
-  precision = analyze_kernel(p) if analyze else None
-  try: return _lift_kernel(p, input_fns, precision=precision)
+  if p.stage != "select": p = select(p) if p.stage == "trace" else (select(p.trace) if p.trace is not None else p)
+  try: return _lift_kernel(p, input_fns)
   except NotImplementedError as exc:
     return LiftedKernel(p.name, p, tuple(_fc(0.0) for _ in p.outputs), tuple(map(_logical_shape, p.outputs)),
-                        tuple(x.dtype for x in p.outputs), precision, (str(exc),))
-
-def _graph_report(kernels) -> GraphReport:
-  return GraphReport(tuple(lk.precision for lk in kernels), dict(Counter(lk.name for lk in kernels)), len(kernels), (), tuple(1 for _ in kernels))
+                        tuple(x.dtype for x in p.outputs), (str(exc),))
 
 @dataclass(frozen=True)
 class TraceResult:
   kernels: tuple[LiftedKernel, ...]
   math: SpecGraph
-  precision: GraphReport
   opaque: tuple[str, ...]
-  def summary(self) -> str:
-    return "\n".join([f"TraceResult: {len(self.kernels)} kernel(s), outputs={self.math.shapes}",
-                      *(f"  {lk.name}: cores={lk.program.cores}, outputs={lk.shapes}, bits_off={lk.precision.bits_off:.2f}" for lk in self.kernels),
-                      f"  {self.precision.summary()}", *(f"  [OPAQUE] {o}" for o in self.opaque)])
 
 def _output_to_face_fn(lk: LiftedKernel, idx: int):
   out_ref, out_uop, lshape = lk.program.outputs[idx], lk.outputs[idx], lk.shapes[idx]
@@ -860,48 +866,62 @@ def _kernels():
   from tinybh.compiler.authored import BuiltKernel, Kernel
   return Kernel, BuiltKernel
 
+def _ref_for(b: Buffer, slot: int) -> MemRef:
+  tiles, rows, block = split_shape(b.shape) if b.face is None else (b.tiles, b.face[0], b.block)
+  return MemRef(-slot - 1, "L1" if b.space is AddrSpace.LOCAL else "DRAM", tiles, b.dtype, rows,
+                block=block, valid=b.valid, row_major=b.layout is ROW_MAJOR)
+
+def _mem_key(x):
+  if isinstance(x, Buffer): return ("B", id(x)) if x.mem is None else ("M", id(x.mem.card), x.mem.space, id(x.mem.root), x.mem.addr, x.mem.nbytes)
+  return ("M", id(x.card), x.space, id(x.root), x.addr, x.nbytes)
+
+def lift_queue(q, *, assume: dict[int, object] | None = None) -> TraceResult:
+  execs = [op for op in q.ops if op.kind == "exec"]
+  if not execs: raise ValueError("Queue has no kernel launches to lift")
+  kernels, buf_exprs, ext_keys = [], {}, []
+  def bind_ext(key, ref: MemRef):
+    if key in buf_exprs: return
+    slot = len(ext_keys)
+    ext_keys.append(key)
+    buf_exprs[key] = _make_assumed_input_fn(ref, slot, assume[slot]) if (assume and slot in assume) else _make_input_fn(ref, slot)
+  for b in getattr(q, "_inputs", ()):
+    if isinstance(b, Buffer): bind_ext(_mem_key(b), _ref_for(b, len(ext_keys)))
+  out_refs = {}
+  for op in execs:
+    p0 = op.payload[0]
+    if isinstance(p0, KernelProgram):
+      p, ins, outs = op.payload
+    else:
+      p = q._kernels.get(p0.pid)
+      if p is None: raise ValueError(f"cannot lift raw program {op.name!r}")
+      ins, outs = op.reads, op.writes
+    for x, ref in zip(ins, p.inputs, strict=True): bind_ext(_mem_key(x), ref)
+    lk = lift_kernel(p, input_fns=tuple(buf_exprs[_mem_key(x)] for x in ins))
+    kernels.append(lk)
+    for idx, (x, ref) in enumerate(zip(outs, p.outputs, strict=True)):
+      k = _mem_key(x)
+      buf_exprs[k] = _output_to_face_fn(lk, idx)
+      out_refs[k] = ref
+  res = getattr(q, "_result", None)
+  res_items = (res if isinstance(res, tuple) else (res,)) if res is not None else execs[-1].writes
+  final_uops, final_shapes = [], []
+  for b in res_items:
+    k = _mem_key(b)
+    if k not in buf_exprs: raise TypeError(f"Queue returned non-kernel buffer {b!r}")
+    ref = _ref_for(b, 0) if isinstance(b, Buffer) else out_refs[k]
+    final_shapes.append(ref.shape)
+    f, r, c = _logical_to_face(ref, tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(ref.shape)))
+    final_uops.append(graph_rewrite(graph_rewrite(buf_exprs[k](f, r, c), pm_push_ranges, bottom_up=True), pm_strip_float_casts + symbolic))
+  stages = tuple(dict.fromkeys(x for u in final_uops for x in u.toposort() if x.op is Ops.STAGE))
+  return TraceResult(tuple(kernels), SpecGraph(tuple(final_uops), stages, {}, tuple(final_shapes)), tuple(o for lk in kernels for o in lk.opaque))
+
 def trace(fn, *args, grid=P150, to="select", assume: dict[int, object] | None = None, **kwargs) -> TraceResult:
-  from tinybh.compiler.authored import _trace_hook
+  from tinybh.runtime.graph import CompiledQueue, Queue, jit
   if isinstance(fn, _kernels()):
     p = fn.lower(*args, grid=grid, to=to, **kwargs)
     in_fns = tuple(_make_assumed_input_fn(x, s, assume[s]) if s in assume else _make_input_fn(x, s) for s, x in enumerate(p.inputs)) if assume else None
     lk = lift_kernel(p, input_fns=in_fns)
-    return TraceResult((lk,), lk.spec_graph(strip_casts=True), _graph_report((lk,)), lk.opaque)
-  fn = getattr(fn, "__wrapped__", fn)
-  kernels, buf_exprs, producers, intermediate = [], {}, {}, {}
-  ref_for = lambda b, slot: MemRef(-slot - 1, "L1" if b.space is AddrSpace.LOCAL else "DRAM", b.tiles if b.face else (b.shape[-1] // 16,),
-                                   b.dtype, b.shape[-2] if b.face is None else b.face[0], block=b.block, valid=b.valid, row_major=b.layout is ROW_MAJOR)
-  slot = 0
-  for a in (*args, *kwargs.values()):
-    if isinstance(a, Buffer):
-      ref = ref_for(a, slot)
-      buf_exprs[a] = _make_assumed_input_fn(ref, slot, assume[slot]) if (assume and slot in assume) else _make_input_fn(ref, slot)
-      slot += 1
-  def _on_call(kernel_obj, cargs, ckwargs):
-    p = kernel_obj.lower(*cargs, grid=grid, to=to, **ckwargs)
-    ins = [a for a in cargs if a is not None]
-    for b in ins:
-      if b in producers: intermediate.setdefault(producers[b][0], set()).add(producers[b][1])
-      elif b not in buf_exprs: raise ValueError("pass every external kernel buffer as an argument to trace()")
-    lk = lift_kernel(p, input_fns=tuple(buf_exprs[b] for b in ins), analyze=False)
-    kernels.append(lk)
-    upd, out_bufs = dict(p.updates), []
-    for idx, x in enumerate(p.outputs):
-      b = ins[upd[idx]] if idx in upd else x.buffer()
-      buf_exprs[b], producers[b] = _output_to_face_fn(lk, idx), (len(kernels) - 1, idx)
-      out_bufs.append(b)
-    return p.result(out_bufs)
-  token = _trace_hook.set(_on_call)
-  try: res = fn(*args, **kwargs)
-  finally: _trace_hook.reset(token)
-  if not kernels: raise ValueError("trace() observed no @kernel launches")
-  kernels = [replace(lk, precision=analyze_kernel(lk.program, intermediate_outputs=frozenset(intermediate.get(ki, ()))))
-             for ki, lk in enumerate(kernels)]
-  final_uops, final_shapes = [], []
-  for b in (res if isinstance(res, tuple) else (res,)):
-    if not isinstance(b, Buffer) or b not in buf_exprs: raise TypeError(f"traced function returned non-kernel buffer {b!r}")
-    final_shapes.append(b.shape)
-    f, r, c = _logical_to_face(ref_for(b, 0), tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(b.shape)))
-    final_uops.append(graph_rewrite(graph_rewrite(buf_exprs[b](f, r, c), pm_push_ranges, bottom_up=True), pm_strip_float_casts + symbolic))
-  stages = tuple(dict.fromkeys(x for u in final_uops for x in u.toposort() if x.op is Ops.STAGE))
-  return TraceResult(tuple(kernels), SpecGraph(tuple(final_uops), stages, {}, tuple(final_shapes)), _graph_report(kernels), tuple(o for lk in kernels for o in lk.opaque))
+    return TraceResult((lk,), lk.spec_graph(strip_casts=True), lk.opaque)
+  if isinstance(fn, (Queue, CompiledQueue)): return lift_queue(fn, assume=assume)
+  if isinstance(fn, jit) and not args and not kwargs and fn.queue is not None: return lift_queue(fn.queue, assume=assume)
+  return lift_queue(Queue.capture(fn, *args, grid=grid, stage=to, **kwargs), assume=assume)

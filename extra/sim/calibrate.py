@@ -95,14 +95,15 @@ def _make_calib_1op(cores, unit, op_name, dt, face_rows, faces, fidelity, trips)
     _, n, _ = x_in.tiles
     if op_name == "write_only":
       out_big = graph.dram((*x_in.tiles, face_rows, 16), d)
-      z = graph.eval(b.zeros((faces, face_rows, 16))).pack(dtype=d)
+      z = graph.l1((faces, face_rows, 16), d)
+      z[...] = b.zeros((faces, face_rows, 16))
       for i in graph.loop(n):
         out_big[graph.core.id, i] = z
       return out_big
     out = graph.dram((cores, faces, face_rows, 16), d)
     src_c = 0 if op_name in ("shared", "mcast") else graph.core.id
     for i in graph.loop(n):
-      if op_name == "mcast" and cores > 1: x_in[src_c, i].multicast(depth=2, noc=0)
+      if op_name == "mcast" and cores > 1: x_in[src_c, i].mcast(depth=2, noc=0)
       else: x_in[src_c, i].read(depth=2)
     out[graph.core.id] = b.zeros((faces, face_rows, 16))
     return out
@@ -338,7 +339,7 @@ def lower(r):
 
 
 def collect_with_pmc(out, groups_list):
-  card = b.Card(1)
+  card = b.runtime.Card(1)
   arenas = [card.alloc_dram((512 if i == 1 else 128) << 20) for i in range(7)]
   chunk_f = np.full(1 << 20, 0.25, dtype=np.float32)
   chunk_i = (np.arange(1 << 20, dtype=np.int32) % 16).astype(np.int32)
@@ -364,7 +365,7 @@ def collect_with_pmc(out, groups_list):
             bound.append(a)
 
         # 1. Clean unprofiled wall-clock cycles (exact match with inference target!)
-        cg = b.CommandGraph()
+        cg = b.Queue()
         y = k.enqueue(cg, *bound, **kw, timed=True)
         batch = cg.compile()
         ts = []
@@ -381,7 +382,7 @@ def collect_with_pmc(out, groups_list):
         try:
           with b.Context(VIZ=2):
             viz._EVENTS.clear()
-            cg2 = b.CommandGraph()
+            cg2 = b.Queue()
             y2 = k.enqueue(cg2, *bound, **kw, timed=True)
             b2 = cg2.compile()
             b2.run(wait=True)
@@ -429,6 +430,7 @@ if __name__ == "__main__":
         encode(lower(r), params=r.get("params") or None)
     print("OFFLINE CALIBRATE + ENCODE OK!", flush=True)
   else:
-    assert not b.VIZ
+    from tinybh.helpers import VIZ
+    assert not VIZ
     with open(args.output, "x") as f:
       collect_with_pmc(f, gs)

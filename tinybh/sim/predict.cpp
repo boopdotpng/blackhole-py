@@ -1,10 +1,10 @@
-// Zero-dependency CPU inference for tinybh.sim CycleModel (BHGRAPH5).
+// Zero-dependency CPU inference for tinybh.sim CycleModel (BHGRAPH6).
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace {
-constexpr int NODE_DIM = 152, GLOBAL_DIM = 24, WEIGHT_DIM = 5, NUM_RELS = 5, DIR_RELS = 10, EDGE_DIM = 2;
+constexpr int NODE_DIM = 174, GLOBAL_DIM = 25, WEIGHT_DIM = 5, NUM_RELS = 5, DIR_RELS = 10, EDGE_DIM = 2, NUM_COMM_KINDS = 13;
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
@@ -86,7 +86,9 @@ extern "C" float predict(const float *w, int hidden, int depth, int rel_dim, int
     for (int j = 0; j < hidden; ++j) { h_mean[j] += hi[j]; h_max[j] = std::max(h_max[j], hi[j]); }
     float wl = weights[WEIGHT_DIM * i], pl = weights[WEIGHT_DIM * i + 2], p0 = weights[WEIGHT_DIM * i + 3], p1 = weights[WEIGHT_DIM * i + 4];
     if (int r = roles[i]; r >= 0 && r < 5) eng[r] += pl * std::exp(3.5f * std::tanh(zn[0] * 0.35f)) + softplus(zn[4]) * std::exp(3.0f * std::tanh(zn[5] * 0.25f)) * wl;
-    if ((xi[0] + xi[8] + xi[9] + xi[10] + xi[11]) > 0.5f) {
+    float comm_sum = 0.0f;
+    for (int k = 0; k < NUM_COMM_KINDS; ++k) comm_sum += xi[k];
+    if (comm_sum > 0.5f) {
       float an = softplus(zn[6]) * wl;
       eng[5] += p0 * std::exp(3.5f * std::tanh(zn[1] * 0.35f)) + (p0 >= p1 ? an : 0.0f);
       eng[6] += p1 * std::exp(3.5f * std::tanh(zn[2] * 0.35f)) + (p0 >= p1 ? 0.0f : an);

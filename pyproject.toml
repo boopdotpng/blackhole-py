@@ -13,6 +13,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["tinybh*", "tinygrad*", "infserver*"]
 
+[tool.setuptools.package-data]
+tinybh = ["py.typed", "tools/viz_ui.html", "sim/predict.cpp", "sim/libpredict.so", "sim/data/*.bin"]
+
 [tool.ruff]
 preview = true
 target-version = "py311"
@@ -31,3 +34,9 @@ select = [
 
 [tool.ruff.format]
 exclude = ["*"]
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+include = ["tinybh", "ramp", "examples", "tests"]
+exclude = ["tinygrad", "fw", "extra"]

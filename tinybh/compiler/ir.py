@@ -1,4 +1,4 @@
-"""10-op worker IR (`COPY`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`), `MemRef`, `Val`, and `KernelProgram`."""
+"""12-op worker IR (`DMA`, `COMM`, `SCALAR`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`), `MemRef`, `Val`, and `KernelProgram`."""
 from __future__ import annotations
 import operator, time
 from collections import defaultdict
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 from tinybh.autogen import tensix as tt
 from tinybh.dtype import DType, dtypes
-from tinybh.helpers import VIZ
+from tinybh.helpers import DEBUG, VIZ
 from tinybh.runtime.abi import L1_END, Program
 
 if TYPE_CHECKING:
@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
 BRISC, NCRISC, UNPACK, MATH, PACK = range(5)
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
-KINDS = ("COPY", "UNPACK", "FPU", "SFPU", "PACK", "RANGE", "IF", "ELSE", "END", "SYNC")
 ALU = {
   "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.floordiv, "rem": operator.mod,
   "slt": operator.lt, "eq": operator.eq, "ne": operator.ne, "sll": operator.lshift, "sra": operator.rshift,
@@ -30,12 +29,12 @@ def opener_of(key: int) -> int: return ~key if key < 0 else key
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Val:
+  """Symbolic signed 32-bit RV32 integer expression with tracked `[vmin, vmax]` bounds."""
   op: str
   src: tuple[Val, ...]
   arg: int | str | object | None
   vmin: int
   vmax: int
-  dtype: DType = dtypes.i32
   __hash__ = None  # type: ignore[assignment]
   def __bool__(self): raise TypeError("symbolic condition: use when(), cond() or where()")
   def __add__(self, y): return alu("add", self, y)
@@ -58,15 +57,18 @@ class Val:
   def __ne__(self, y): return alu("ne", self, y)  # type: ignore[override]
   __radd__, __rmul__, __rand__, __ror__, __rxor__ = __add__, __mul__, __and__, __or__, __xor__
   def where(self, x, y):
+    """Select `x` if this scalar predicate is nonzero, else `y` (supports both scalars and Dst math values)."""
     for v in (x, y):
       if hasattr(type(v), "_select"): return type(v)._select(self, x, y)
     return alu("select", self, x, y)
   def clamp(self, lo: int, hi: int) -> Val:
+    """Clamp this scalar to the inclusive range `[lo, hi]`."""
     if lo > hi: raise ValueError("empty clamp")
     if self.vmin >= lo and self.vmax <= hi: return self
     vmin, vmax = min(max(self.vmin, lo), hi), min(max(self.vmax, lo), hi)
     return val(vmin) if vmin == vmax else node("clamp", (self, val(lo), val(hi)), None, vmin, vmax)
   def evaluate(self, env: dict) -> int:
+    """Evaluate this scalar concretely under symbol bindings `env` (wrapping as signed 32-bit)."""
     if not self.src: return self.arg if self.op == "const" else env[self.op, self.arg]  # type: ignore[return-value]
     return (int(ALU[self.op](*(s.evaluate(env) for s in self.src))) + 2**31) % 2**32 - 2**31
   def __repr__(self) -> str:
@@ -195,7 +197,11 @@ class Gather:
 
 @dataclass(frozen=True)
 class Matrix:
-  kind: str; fidelity: int | None
+  kind: str; fidelity: int | None = None; bcast: int = 0; row: int = 0
+
+@dataclass(frozen=True, eq=False)
+class Pack:
+  relu: bool | float = False; accumulate: Val | None = None; mask: tuple[int, int] | None = None; fill: float = 0.0
 
 @dataclass(frozen=True, eq=False)
 class Lanes:
@@ -235,13 +241,19 @@ class Shuffle:
 class MemRef:
   id: int; space: str; tiles: tuple[int, ...]; dtype: DType; rows: int = 16
   offset: Val = field(default_factory=lambda: val(0)); valid: tuple[int, int] | None = None; depth: int | None = 1
-  owner: object = None; scope: tuple[int, ...] = (); pitch: int = 1; row_pitch: int = 0; row_major: bool = False
+  scope: tuple[int, ...] = (); pitch: int = 1; row_pitch: int = 0; row_major: bool = False
   block: tuple[int, int] | None = None
   __hash__ = None  # type: ignore[assignment]
   @property
   def shape(self) -> tuple[int, ...]:
     from tinybh.runtime.buffer import element_shape
+    if self.row_major and self.block is None and len(self.tiles) == 1: return (self.rows, 16 * self.faces)
     return (*self.tiles[:-2], *self.valid) if self.valid else element_shape(self.tiles, self.face, self.block)
+  @property
+  def face_grid(self) -> tuple[int, ...]:
+    if self.row_major and self.block is None and len(self.tiles) == 1: return (1, self.faces)
+    if self.valid is not None: return self.tiles
+    return (*self.shape[:-2], self.shape[-2] // self.rows, self.shape[-1] // 16)
   @property
   def face(self) -> tuple[int, int]: return self.rows, 16
   @property
@@ -256,7 +268,7 @@ class MemRef:
     from tinybh.dtype import AddrSpace
     from tinybh.runtime.buffer import Buffer, ROW_MAJOR
     space = AddrSpace.LOCAL if self.space == "L1" else AddrSpace.GLOBAL
-    return Buffer((self.rows, 16 * self.faces), self.dtype, space, layout=ROW_MAJOR) if self.row_major else Buffer(self.tiles, self.dtype, space, _face=self.rows, _block=self.block, valid=self.valid)
+    return Buffer(self.shape, self.dtype, space, layout=ROW_MAJOR) if self.row_major else Buffer(self.tiles, self.dtype, space, _face=self.rows, _block=self.block, valid=self.valid)
   def __repr__(self) -> str: return f"%{self.id}" + (f"[{self.offset}]" if self.offset is not val(0) else "")
 
 @dataclass(frozen=True, slots=True)
@@ -322,7 +334,7 @@ class Op:
         RemoteRead | Barrier | Port | tuple | InstPlan | Sync | None) = None
   role: int | None = None; origin: str = ""; scope: tuple[int, ...] = ()
   @property
-  def dma(self) -> bool: return self.kind == "COPY" and any(x.space == "DRAM" for x in self.src + self.dst)
+  def dma(self) -> bool: return self.kind == "DMA" and any(x.space == "DRAM" for x in self.src + self.dst)
   def __repr__(self) -> str:
     lhs, args, arg = ", ".join(map(str, self.dst)), ", ".join(map(str, self.src)), ("" if self.arg is None else f" {self.arg}")
     if isinstance(self.arg, Region):
@@ -352,6 +364,7 @@ class ProgramIndex:
 
 @dataclass(frozen=True, slots=True)
 class KernelProgram:
+  """Compiled IR snapshot of a traced kernel at stage `'trace'`, `'select'`, `'place'`, `'streams'`, or `'emit'`."""
   name: str; grid: Grid; cores: int; inputs: tuple[MemRef, ...]; outputs: tuple[MemRef, ...]; ops: tuple[Op, ...]
   stage: str = "trace"; params: tuple[tuple[str, int, int], ...] = (); updates: tuple[tuple[int, int], ...] = ()
   scratch: tuple[MemRef, ...] = (); placement: dict | None = None; streams: tuple | None = None
@@ -360,10 +373,12 @@ class KernelProgram:
   trace: KernelProgram | None = field(default=None, repr=False, compare=False); lowering_notes: tuple[str, ...] = ()
 
   def result(self, buffers):
+    """Unpack the kernel's return buffer(s) (`None`, single `Buffer`, or tuple) from flat output `buffers`."""
     out = tuple(buffers[:self.return_count])
     return None if not out else out[0] if len(out) == 1 else out
 
-  def fit_l1(self, limit: int):
+  def fit_l1(self, limit: int) -> KernelProgram:
+    """Return a program whose L1 footprint fits within `limit` bytes, re-lowering with tighter rings if needed."""
     if self.binary.l1_end <= limit: return self
     from . import TT_KERNEL_CACHE, cached_emit
     if self.trace is None: raise ValueError("replanning requires the original kernel trace")
@@ -371,6 +386,7 @@ class KernelProgram:
     return cached_emit(trace) if TT_KERNEL_CACHE and not VIZ else trace.lower()
 
   def lower(self, to: str = "emit", *, _trace_ms: float | None = None) -> KernelProgram:
+    """Advance lowering from `self.stage` through stage `to` (`'trace'`, `'select'`, `'place'`, `'streams'`, or `'emit'`)."""
     from .emit import emit
     from .lower import place, select, split
     stages = ("trace", "select", "place", "streams", "emit")
@@ -380,23 +396,30 @@ class KernelProgram:
     if start == 0 and stop: p = replace(self, trace=self)
     if not VIZ:
       for step in steps: p = step(p)
+      if to == "emit" and DEBUG: _debug_print(p)
       return p
     snaps, timings = [p], ({} if _trace_ms is None else {"trace": _trace_ms})
     for name, step in zip(stages[start + 1 : stop + 1], steps):
       t0 = time.perf_counter(); p = step(p); timings[name] = (time.perf_counter() - t0) * 1000.0; snaps.append(p)
     from tinybh.tools.viz import record_program
     record_program(snaps, timings)
+    if to == "emit" and DEBUG: _debug_print(p)
     return p
 
-  def cycles(self, **kw):
+  def cycles(self, **kw) -> float:
+    """Predict device cycles offline using the P150 GNN simulator (auto-lowering to `'place'` if needed)."""
     from tinybh.sim.predict import predict_cycles
     return predict_cycles(self if self.placement is not None else self.lower(to="place"), **kw)
 
   def precision(self, **kw):
-    from tinybh.precision import analyze_kernel
-    return analyze_kernel(self if self.stage != "trace" else self.lower(to="select"), **kw)
+    """Audit hardware precision and quirks offline (auto-lowering to `'select'` if needed)."""
+    from tinybh.precision import _analyze_kernel
+    return _analyze_kernel(self if self.stage != "trace" else self.lower(to="select"), **kw)
+
+  def __str__(self) -> str: return self.summary()
 
   def summary(self) -> str:
+    """Format a human-readable summary of ops, ring depths, handshakes, loop fast paths, and binary size."""
     at = lambda o: o.origin.rsplit("/", 1)[-1]
     lines = [f"{self.name} ({self.cores} workers, {self.stage})", *map(str, self.ops)]
     if self.lowering_notes: lines.extend(("authored lowering", *("  " + n for n in self.lowering_notes)))
@@ -419,3 +442,21 @@ class KernelProgram:
         lines.extend(f"    {ROLES[role]}: {'; '.join(notes[o.id])}" for role, notes in enumerate(self.notes) if o.id in notes)
     if self.binary: lines.append(f"{len(self.binary.image)} B image, {self.binary.ctrl} B control, L1 through {self.binary.l1_end:#x}")
     return "\n".join(lines)
+
+def _debug_print(p: KernelProgram):
+  lvl = int(DEBUG.value)
+  b = p.binary
+  if lvl >= 1:
+    extra = ""
+    if lvl == 1:
+      try: extra = f", ~{p.cycles():.0f} cyc"
+      except Exception: pass
+      extra += f", {p.precision().bits_off:.2f}b off"
+    print(f"kernel {p.name}: {p.cores}c, {len(b.image)} B, L1 {b.l1_end:#x}{extra}")
+  if lvl >= 2 and p.trace is not None:
+    from .uir import print_uir
+    print(print_uir(p.trace, origins=False))
+  if lvl >= 3: print(p)
+  if lvl >= 4 and b is not None:
+    from tinybh.tools.disasm import disassemble
+    for tab in disassemble(b.image): print(f"\n[{tab['name']}]\n{tab['src']}")

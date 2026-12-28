@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 
-from tinybh import Tensor, bind_params, function, dtypes, nn, param
+from tinybh import dtypes
+from tinybh.verify import Tensor, function, nn
+from tinybh.verify.tg import bind_params, param
 
 # Llama 3.2 1B hyperparameters
 LAYERS = 16

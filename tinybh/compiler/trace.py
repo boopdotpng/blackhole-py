@@ -1,5 +1,6 @@
 """Translate a worker graph to block-scoped IR. Only MemRefs and Ops cross this boundary."""
 from __future__ import annotations
+import math, struct
 from collections import Counter
 from dataclasses import dataclass, replace
 from tinybh.runtime.abi import SRCA_MAX_FACES, SRCB_MAX_FACES
@@ -8,7 +9,7 @@ from tinybh.runtime.abi import RECT_ALL
 from tinybh.runtime.buffer import ROW_MAJOR, TILED
 from . import sfpu
 from .ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, Lanes, Matrix, MemRef, Multicast, Op, Reduce, Region,
+  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, Lanes, Matrix, MemRef, Multicast, Op, Pack, Reduce, Region,
   RemoteRead, Route, Send, Store, Val, has_param, has_state, load_refs, node, opener_of, val,
 )
 
@@ -39,14 +40,17 @@ def _check_depth(depth):
 
 @dataclass(frozen=True)
 class CoreGroup:
-  """The workers one multicast reaches: all of them, or a rectangle with a root."""
+  """The workers one multicast or barrier reaches: all of them, or a rectangle with a root."""
   root: tuple[Val, Val]
   noc: int
   bounds: tuple
   count: int = 0
   @property
-  def size(self): return self.bounds[2] * self.bounds[3] if self.bounds else self.count
-  def with_root(self, root, noc: int | None = None) -> CoreGroup:
+  def size(self) -> Val | int:
+    """Number of workers in this group."""
+    return self.bounds[2] * self.bounds[3] if self.bounds else self.count
+  def with_root(self, root: tuple[Val | int, Val | int], noc: int | None = None) -> CoreGroup:
+    """Return a copy of this group with a new multicast root `(x, y)` (and optional `noc` 0 or 1)."""
     return CoreGroup(_coord(*root), self.noc if noc is None else noc, self.bounds, self.count)
 
   def route(self, t: Trace) -> Multicast:
@@ -73,28 +77,42 @@ def rect(x, y, w, h, *, root=None, noc: int = 0) -> CoreGroup:
 
 @dataclass(frozen=True)
 class Core:
+  """Per-worker coordinate and topology handle (`g.core`) inside a kernel `Graph`."""
   count: int
   grid: object
-  def __getitem__(self, key): return range(self.count)[key]
-  def workers(self, ids):
+  def __getitem__(self, key):
+    """Slice active worker IDs (e.g. `g.core[1:4]`) for `g.role(...)` or `g.channel(...)`."""
+    return range(self.count)[key]
+  def workers(self, ids) -> tuple[int, ...]:
+    """Validate and normalize an int or iterable of distinct active worker IDs."""
     ids = (ids,) if type(ids) is int else tuple(ids)
     if not ids or any(type(i) is not int or not 0 <= i < self.count for i in ids) or len(set(ids)) != len(ids):
       raise ValueError("a role needs distinct active worker ids")
     return ids
   @property
-  def id(self): return node("special", (), "id", 0, self.count - 1)  # noqa: A003
+  def id(self) -> Val:  # noqa: A003
+    """Logical worker index `x * grid.rows + y` in `[0, cores)`."""
+    return node("special", (), "id", 0, self.count - 1)
   @property
-  def x(self): return node("special", (), "x", 0, (self.count - 1) // self.grid.rows)
+  def x(self) -> Val:
+    """Logical column coordinate of this worker in `[0, grid.cols)`."""
+    return node("special", (), "x", 0, (self.count - 1) // self.grid.rows)
   @property
-  def y(self): return node("special", (), "y", 0, min(self.grid.rows, self.count) - 1)
+  def y(self) -> Val:
+    """Logical row coordinate of this worker in `[0, grid.rows)`."""
+    return node("special", (), "y", 0, min(self.grid.rows, self.count) - 1)
   @property
-  def all(self): return CoreGroup(_coord(0, 0), 1, (), self.count)  # noqa: A003
+  def all(self) -> CoreGroup:  # noqa: A003
+    """Multicast/barrier group containing all active workers (root `(0, 0)`, NoC 1)."""
+    return CoreGroup(_coord(0, 0), 1, (), self.count)
   @property
   def row(self) -> CoreGroup:
+    """Multicast/barrier group for this worker's horizontal row (root `(0, y)`, NoC 0)."""
     full, tail = divmod(self.count, self.grid.rows)
     return rect(0, self.y, full + (self.y < tail) if tail else full, 1)
   @property
   def col(self) -> CoreGroup:
+    """Multicast/barrier group for this worker's vertical column (root `(x, 0)`, NoC 1)."""
     full, tail = divmod(self.count, self.grid.rows)
     return rect(self.x, 0, 1, (self.x < full).where(self.grid.rows, tail) if tail else self.grid.rows, noc=1)
 
@@ -142,7 +160,7 @@ class Trace:
 
   def emit(self, kind: str, src=(), dst=(), arg=None, role: int | None = None):
     for x in src: self.use(x)
-    if kind in ("PACK", "COPY"): self.written_l1.update(x.id for x in dst if x.space == "L1")
+    if kind in ("PACK", "DMA", "COMM", "SCALAR"): self.written_l1.update(x.id for x in dst if x.space == "L1")
     self.ops.append(Op(len(self.ops), kind, tuple(src), tuple(dst), arg, role, self.origin, self.scope))
     return dst[0] if len(dst) == 1 else tuple(dst)
 
@@ -166,7 +184,7 @@ class Trace:
     return out
 
   def allocate(self, x, shared=False):
-    ref = self.like(x)
+    ref = self.like(x, row_major=x.row_major)
     if shared: self.shared.add(ref.id)
     if x.space == "DRAM":
       self.outputs.append(ref)
@@ -213,7 +231,7 @@ class Trace:
     shared = tuple(self.scratch_l1[i] for i in sorted(self.shared & self.written_l1) if i not in self.published)
     if shared and self.scope: raise ValueError("publish shared L1 outside control flow")
     self.published.update((x.id, bounds) for x in shared)
-    self.emit("COPY", shared, (), Barrier(m.leader, m.target, m.rect, m.peers), NCRISC)
+    self.emit("COMM", shared, (), Barrier(m.leader, m.target, m.rect, m.peers), NCRISC)
 
   def peer(self, dest, bounds):
     if isinstance(dest, tuple):
@@ -236,11 +254,11 @@ class Trace:
     if kind in ("send", "gather", "exchange", "multicast") and any(r.test is not None or has_state(r.bound) for r in self._regions()):
       raise ValueError("inter-worker movement needs matching trips on all workers")
     if x.space == "L1":
-      if x.row_major or x.pitch != 1: raise TypeError(f"{kind} requires contiguous tiled L1")
+      if x.pitch != 1: raise TypeError(f"{kind} requires contiguous L1")
       match kind:
         case "send": return self.send(x, to=to, **kw)
         case "gather": return self.gather(x, root=root, **kw)
-        case "exchange": return self.emit("COPY", (x,), (self.like(x),), "exchange", NCRISC)
+        case "exchange": return self.emit("COMM", (x,), (self.like(x, row_major=x.row_major),), "exchange", NCRISC)
         case "l1_copy" | "remote_read":
           arg = kind
           if kind == "remote_read":
@@ -249,25 +267,25 @@ class Trace:
             if not _core_only(valid) or any(not valid.evaluate(env) for _, _, env in _core_envs(self)):
               raise ValueError("remote peer must be inside the published group on every worker")
             arg = RemoteRead(peer)
-          if to is None: to = self.like(x, depth=depth if self.scope else 1)
+          if to is None: to = self.like(x, depth=depth if self.scope else 1, row_major=x.row_major)
           else:
-            if x.signature != to.signature or to.row_major or to.pitch != 1: raise TypeError("l1_copy needs matching contiguous blocks")
+            if x.signature != to.signature or x.row_major != to.row_major or to.pitch != 1: raise TypeError("l1_copy needs matching contiguous blocks")
             if x.id == to.id and not (x.offset.vmax + x.faces <= to.offset.vmin or to.offset.vmax + to.faces <= x.offset.vmin):
               raise ValueError("l1_copy source and destination may overlap")
             self.use(to, write=True)
-          return self.emit("COPY", (x,), (to,), arg, NCRISC if kind == "l1_copy" else BRISC)
+          return self.emit("DMA" if kind == "l1_copy" else "COMM", (x,), (to,), arg, NCRISC if kind == "l1_copy" else BRISC)
         case "route":
           m, bounds = self.group(kw["group"])
           peer, valid = self.peer(kw["to_core"], bounds)
-          cap, out = kw["capacity"], self.new("L1", (kw["capacity"], *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block)
-          return self.emit("COPY", (x,), (out, kw["counter"]), Route(m.leader, m.target, m.rect, m.peers, peer, valid, cap), NCRISC)[0]
+          cap, out = kw["capacity"], self.new("L1", (kw["capacity"], *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block, row_major=x.row_major)
+          return self.emit("COMM", (x,), (out, kw["counter"]), Route(m.leader, m.target, m.rect, m.peers, peer, valid, cap), NCRISC)[0]
     if kw: raise TypeError(f"unexpected {kind} arguments: {', '.join(kw)}")
     route, role = "read", BRISC
     if kind == "multicast":
       if not isinstance(grp := self.core.all if to is None else to, CoreGroup): raise TypeError("expected a worker group")
       route = grp.with_root(grp.root if root is None else root, noc).route(self)
       role = route.noc
-    return self.emit("COPY", (x,), (self.like(x, "L1", depth=depth if self.scope and x.space == "DRAM" else 1),), route, role)
+    return self.emit("DMA" if x.space == "DRAM" else "COMM", (x,), (self.like(x, "L1", depth=depth if self.scope and x.space == "DRAM" else 1, row_major=x.row_major),), route, role)
 
   def send(self, x, *, to, source=None, when=None, recv_when=None):
     """NCRISC: point-to-point L1 -> L1 to the worker at `to=(x, y)`. `source` is who each receiver hears from, needed when routing is dynamic."""
@@ -285,7 +303,7 @@ class Trace:
           recv_map[cx, cy] = sx, sy
       if sent_map != recv_map: raise ValueError("send `to` and `source` do not match across active workers (pass source=...)")
     elif source is None: raise ValueError("pass source=(fx, fy) when send routing is dynamic")
-    return self.emit("COPY", (x,), (self.like(x, "L1"),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC)
+    return self.emit("COMM", (x,), (self.like(x, "L1", row_major=x.row_major),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC)
 
   def gather(self, x, *, root, at, count: int, when=None, root_when=None):
     """NCRISC: many workers send their block into slot `at` of a `count`-slot buffer on `root=(x, y)`."""
@@ -313,34 +331,66 @@ class Trace:
     else:
       if at_v.vmin < 0 or at_v.vmax >= count: raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
       is_root = base_root if rw is None else (base_root & rw)
-    out = self.new("L1", (count, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block)
-    return self.emit("COPY", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
+    out = self.new("L1", (count, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block, row_major=x.row_major)
+    return self.emit("COMM", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
 
   def store(self, to, index, value):
     self.use(to, write=True)
-    self.emit("COPY", (), (to,), Store(index, value), BRISC)
+    self.emit("SCALAR", (), (to,), Store(index, value), BRISC)
 
   def write(self, x, to: MemRef):
     self.use(to, write=True)
-    if x.row_major or x.pitch != 1: raise ValueError("cannot write row-major data to tiled DRAM" if x.row_major else "expected contiguous DMA source")
+    if x.row_major != to.row_major or x.pitch != 1:
+      raise ValueError("cannot mix row-major and tiled DRAM writes" if x.row_major != to.row_major else "expected contiguous DMA source")
     if x.space != "L1" or (x.faces, x.rows, x.dtype) != (to.faces, to.rows, to.dtype): raise TypeError("write shape or dtype mismatch")
     if to.id not in self.mutated_inputs:
       if has_param(to.offset) or any(r.test is not None or has_param(r.bound) for r in self._regions()):
         raise ValueError("dynamic output write requires an input buffer")
       if not self.scope and self.cores > 1 and to.offset.op == "const": raise ValueError("duplicate output write across workers")
     self.unwritten.discard(to.id)
-    self.emit("COPY", (x,), (to,), "write", NCRISC)
+    self.emit("DMA", (x,), (to,), "write", NCRISC)
 
   def unpack(self, x, space, T=False):
-    if x.row_major: raise TypeError("unpack requires tiled L1")
+    if x.row_major and x.pitch != 1: raise ValueError("row-major unpack requires contiguous L1")
+    if x.row_major and x.dtype in dtypes.bfps: raise TypeError("BFP requires tiled L1")
     if T and (space != "A" or x.rows != 16): raise ValueError("transpose requires full SrcA faces")
     if space in ("A", "B") and x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES): raise ValueError(f"too many faces for Src{space}")
     return self.emit("UNPACK", (x,), (self.like(x, space),), "transpose" if T else "unpack", UNPACK)
 
-  def load(self, x, transpose=False, via_srca=False):
-    if not (transpose or via_srca) and x.dtype in (dtypes.f32, dtypes.i32, dtypes.u32): return self.unpack(x, "Dst")
-    v = self.emit("FPU", (self.unpack(x, "A", transpose),), (self.like(x, "Dst", dtype=dtypes.f32),), Matrix("widen", None), MATH)
+  def to_src(self, x, space):
+    if x.space != "Dst" or x.dtype is not dtypes.f32: raise TypeError("MOVD2A/MOVD2B requires FP32 Dst")
+    if x.faces > (SRCA_MAX_FACES if space == "A" else SRCB_MAX_FACES): raise ValueError(f"too many faces for Src{space}")
+    empty = self.emit("UNPACK", (), (self.new(space, x.tiles, dtypes.tf32, x.rows, block=x.block),), "empty", UNPACK)
+    return self.emit("FPU", (x, empty), (self.like(empty),), Matrix("movd2b" if space == "B" else "movd2a"), MATH)
+
+  def ones_srcb(self, ref_dtype):
+    dt = dtypes.f16 if ref_dtype in (dtypes.f16, dtypes.fp8e4m3) else dtypes.bf16
+    return self.emit("UNPACK", (), (self.new("B", (1,), dt, 16),), "ones", UNPACK)
+
+  def load(self, x, transpose=False, via_srca=False, via_srcb=False):
+    if not (transpose or via_srca or via_srcb) and x.dtype in (dtypes.f32, dtypes.i32, dtypes.u32): return self.unpack(x, "Dst")
+    if via_srcb:
+      if transpose: raise ValueError("SrcB cannot transpose on unpack")
+      v = self.emit("FPU", (self.unpack(x, "B"),), (self.like(x, "Dst", dtype=dtypes.f32),), Matrix("widen_b"), MATH)
+    else:
+      v = self.emit("FPU", (self.unpack(x, "A", transpose),), (self.like(x, "Dst", dtype=dtypes.f32),), Matrix("widen"), MATH)
     return self.lane((v,), sfpu.LParam(0) * (2.0 ** (127 - 15))) if x.dtype in (dtypes.f16, dtypes.fp8e4m3) else v
+
+  def bcast_fpu(self, x, out, *, row, col):
+    if row is None and col is None: raise ValueError("bcast needs row=, col= or both")
+    if row is not None and (type(row) is not int or not 0 <= row < x.rows): raise IndexError("broadcast row outside face")
+    if col not in (None, 0): raise ValueError("MOVB2D only broadcasts col=0")
+    bcast = (2 if row is not None else 0) | (1 if col == 0 else 0)
+    v = self.emit("FPU", (self.unpack(x, "B"),), (self.like(out, "Dst", dtype=dtypes.f32),), Matrix("widen_b", None, bcast, row or 0), MATH)
+    return self.lane((v,), sfpu.LParam(0) * (2.0 ** (127 - 15))) if x.dtype in (dtypes.f16, dtypes.fp8e4m3) else v
+
+  def reduce_fpu(self, x, kind):
+    out = self.new("Dst", x.tiles, dtypes.f32, 1, block=(1, x.shape[-1]))
+    acc = self.emit("SFPU", dst=(self.like(out),), arg=Lanes("zero"), role=MATH)
+    b = self.ones_srcb(x.dtype)
+    a = self.unpack(x, "A")
+    mk = "gmpool" if kind == "max" else "sum_rows"
+    return self.emit("FPU", (acc, b, a), (out,), Matrix(mk), MATH)
 
   def lane(self, xs, expr):
     like = max(xs, key=lambda x: x.faces)
@@ -350,15 +400,35 @@ class Trace:
     if dtype not in (dtypes.f32, dtypes.i32, dtypes.bool): raise TypeError("expected an FP32, int32 or predicate lane expression")
     return self.emit("SFPU", xs, (self.like(like, dtype=dtype),), Lanes(expr), MATH)
 
-  def pack(self, x, *, dtype, to, add, round, relu, layout, depth):  # noqa: A002
+  def pack(self, x, *, dtype, to, add, round, relu, mask=None, fill=0, layout=None, depth=1):  # noqa: A002
     _check_depth(depth)
+    if type(relu) is not bool:
+      if not isinstance(relu, (int, float)) or not math.isfinite(relu) or relu <= 0:
+        raise ValueError("pack relu must be a bool or positive finite float threshold")
+      bits = struct.unpack("<I", struct.pack("<f", float(relu)))[0]
+      bf16_u16 = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+      relu = struct.unpack("<f", struct.pack("<I", bf16_u16 << 16))[0]
+      if not math.isfinite(relu) or relu <= 0: raise ValueError("pack relu threshold overflows BF16")
+    if type(fill) not in (int, float) or (fill != 0 and fill != float("-inf")):
+      raise ValueError("pack edge mask fill must be 0 or -inf")
+    fill = float(fill)
+    if mask is not None:
+      if not (isinstance(mask, tuple) and len(mask) == 2 and all(type(v) is int for v in mask)):
+        raise TypeError("pack mask must be a (rows, cols) tuple of ints")
+      nr, nc = x.face_grid[-2:]
+      h, w = nr * x.rows, nc * 16
+      if not (0 <= mask[0] <= h and 0 <= mask[1] <= w):
+        raise ValueError(f"pack mask {mask} outside matrix extent {(h, w)}")
+      if fill != 0.0 and relu: raise ValueError("cannot combine pack relu with fill=-inf")
+      if x.valid is not None and (mask[0] > x.valid[0] or mask[1] > x.valid[1]):
+        raise ValueError(f"pack mask {mask} exceeds valid region {x.valid}")
+    elif fill != 0.0: raise ValueError("pack fill requires mask=(rows, cols)")
+    layout = (ROW_MAJOR if to is not None and to.row_major else TILED) if layout is None else layout
     if layout not in (TILED, ROW_MAJOR): raise TypeError("expected TILED or ROW_MAJOR")
-    if layout is ROW_MAJOR and len(x.tiles) > 1 and x.faces != x.tiles[-1]:
-      raise ValueError("row-major pack expects a horizontal strip of faces")
     accumulate = None
     if to is not None:
-      if to.space != "L1" or to.pitch != 1 or layout != TILED or depth != 1:
-        raise TypeError("pack destination must be a contiguous tiled L1 output or scratch buffer")
+      if to.space != "L1" or to.pitch != 1 or to.row_major != (layout is ROW_MAJOR) or depth != 1:
+        raise TypeError("pack destination must be a contiguous L1 output or scratch buffer with matching layout")
       self.use(to, write=True)
       if (x.faces, x.rows) != (to.faces, to.rows) or dtype not in (None, to.dtype): raise TypeError("L1 write shape or dtype mismatch")
       if to.nbytes % 64 and any(y.id == to.id and y.nbytes != to.nbytes for y in (*self.outputs, *self.inputs, *self.scratch_l1.values())):
@@ -374,8 +444,11 @@ class Trace:
     elif dtype in (dtypes.i32, dtypes.u32) and x.dtype is dtypes.f32: x = self.lane((x,), sfpu.LParam(0).cast(dtypes.i32))
     elif x.dtype in (dtypes.i32, dtypes.u32) and dtype not in (None, dtypes.i32, dtypes.u32):
       raise TypeError("cast integer Dst to f32 before packing as float")
-    if to is None: to = self.like(x, "L1", dtype=dtype or x.dtype, depth=depth, row_major=layout is ROW_MAJOR)
-    return self.emit("PACK", (x,), (to,), (relu, accumulate), PACK)
+    if to is None:
+      rm_block = (x.rows, 16 * x.faces) if layout is ROW_MAJOR and len(x.tiles) == 1 and (x.block is None or x.block == (x.rows, 16)) else x.block
+      to = self.new("L1", x.tiles, dtype or x.dtype, x.rows, valid=None if mask is not None else x.valid,
+                    block=rm_block, depth=depth, row_major=layout is ROW_MAJOR)
+    return self.emit("PACK", (x,), (to,), Pack(relu, accumulate, mask, fill), PACK)
 
   def reduce(self, x, kind, over):
     if x.dtype is not dtypes.f32: raise TypeError("reduction requires FP32 Dst")

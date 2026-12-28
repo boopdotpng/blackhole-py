@@ -1,4 +1,9 @@
+"""Offline and hardware profiling tools (`disasm`, `pmc`, `viz`)."""
 from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from tinybh.tools import disasm as disasm, pmc as pmc, viz as viz
 
 __all__ = ["disasm", "pmc", "viz"]
 

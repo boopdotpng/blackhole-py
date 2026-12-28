@@ -22,10 +22,14 @@ _UNIVERSAL_SUITES = {"gemv", "write_update", "runtime_dyn", "ethernet", "weird_u
 _CALIB_SUITES = {"calib_1op", "pmc_sample", "dyn_gqa"}
 _ACTIVE1_SUITES = {"serial_recur", "chunked_softmax", "gemv_sched", "gemm_2d_sched", "bad_patterns", "eth_edge"}
 _ACTIVE2_SUITES = {"gemv_wide_k", "gather_bcast_reduce", "deep_chunk_attn", "dtype_fpu_edge"}
+_PRIM_SUITES = {"prim_l1_noc", "prim_scalar_ctrl", "prim_tensix_new"}
 
 
 def lower(r: dict):
   s = r.get("suite")
+  if s in _PRIM_SUITES:
+    from . import primitives
+    return primitives.lower(r)
   if s in _ACTIVE2_SUITES:
     from . import active2
     return active2.lower(r)
@@ -57,7 +61,7 @@ def group_key(r: dict):
   return fam, (fam, r["cores"], r["trips"], r["faces"])
 
 
-def split(r: dict, *, zero_shot_llama: bool = False) -> str:
+def split(r: dict, *, holdout_models: bool = True) -> str:
   if "suite" in r:
     if r.get("holdout"):
       return r["holdout"]
@@ -82,13 +86,16 @@ def split(r: dict, *, zero_shot_llama: bool = False) -> str:
       return f"{s}_val" if r["group"] % 5 == 0 else "train"
     if s in ("calib_1op", "dyn_gqa"):
       return f"{s}_val" if r["group"] % 6 == 0 else "train"
-    if s in _ACTIVE1_SUITES or s in _ACTIVE2_SUITES:
+    if s in _ACTIVE1_SUITES or s in _ACTIVE2_SUITES or s in _PRIM_SUITES:
       return f"{s}_val" if r["group"] % 5 == 0 else "train"
     if s == "pmc_sample":
+      orig = r.get("orig") or {}
+      if holdout_models and ("tiles" in orig or orig.get("suite") in ("llama_unseen", "weird_unseen")):
+        return "pmc_model_holdout"
       return "train"
     return "train"
   if "tiles" in r:
-    if zero_shot_llama:
+    if holdout_models:
       return "llama"
     if r["op"].startswith("swiglu"):
       return "llama" if (r["tiles"] * r["groups"]) in (192, 1536, 4096, 16384, 32768, 65536) else "train"
@@ -150,8 +157,8 @@ def evaluate(name: str, rows: list[dict], pred: np.ndarray):
     print(f"{name:16s} n={len(rows):4d} err%[p50,p90]={err_pct}", flush=True)
 
 
-def report(rows: list[dict], pred: np.ndarray, *, zero_shot_llama: bool = False):
-  split_ids = np.array([split(r, zero_shot_llama=zero_shot_llama) for r in rows])
+def report(rows: list[dict], pred: np.ndarray, *, holdout_models: bool = True):
+  split_ids = np.array([split(r, holdout_models=holdout_models) for r in rows])
   order = [
     "shape",
     "sum",
@@ -270,22 +277,23 @@ def train(rows: list[dict], args):
   row_fam = torch.tensor([fam_to_int[f] for f in fam_ids_list], dtype=torch.long)
 
   # Guarantee zero exact-graph overlap between train and any held-out split.
+  holdout_models = not args.include_models
   eval_keys = {
     b"".join(a.tobytes() for a in graphs[i])
     for i, r in enumerate(rows)
-    if split(r, zero_shot_llama=args.zero_shot_llama) != "train"
+    if split(r, holdout_models=holdout_models) != "train"
   }
   train_ids = [
     i
     for i, r in enumerate(rows)
-    if split(r, zero_shot_llama=args.zero_shot_llama) == "train"
+    if split(r, holdout_models=holdout_models) == "train"
     and b"".join(a.tobytes() for a in graphs[i]) not in eval_keys
   ]
 
   model = CycleModel(hidden=args.width, depth=args.depth, rel_dim=args.rel_dim)
   n_params = sum(p.numel() for p in model.parameters())
   print(
-    f"BHGRAPH5 params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc}",
+    f"BHGRAPH6 params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc} holdout_models={holdout_models}",
     flush=True,
   )
 
@@ -365,7 +373,7 @@ def train(rows: list[dict], args):
     for s in range(0, len(graphs), 256):
       preds.append(model(pack_batch(graphs[s : s + 256])).exp2())
     pred_np = torch.cat(preds).numpy()
-    report(rows, pred_np, zero_shot_llama=args.zero_shot_llama)
+    report(rows, pred_np, holdout_models=holdout_models)
     # Print the 5 default Llama target shapes explicitly if present.
     for r, est in zip(rows, pred_np):
       if r.get("tiles") == 512 and (
@@ -401,7 +409,7 @@ if __name__ == "__main__":
   ap.add_argument("--pmc-weight", type=float, default=0.05)
   ap.add_argument("--threads", type=int, default=4)
   ap.add_argument("--seed", type=int, default=11)
-  ap.add_argument("--zero-shot-llama", action="store_true")
+  ap.add_argument("--include-models", action="store_true", help="allow real model kernels in training (default: strictly held out)")
   ap.add_argument("--no-balance", action="store_true")
   args = ap.parse_args()
   train(read_rows(args.data), args)

@@ -22,7 +22,8 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 import tinybh as bh
-from tinybh import Buffer, CommandGraph, L1Overflow, P150, dtypes, get_card, get_cluster
+from tinybh import Buffer, dtypes
+from tinybh.runtime import L1Overflow, P150, Queue, get_card, get_cluster
 
 # =============================================================================
 # Configuration
@@ -296,13 +297,9 @@ def gemm_4x4(g, a, b, *extra, out_dtype=dtypes.bf16, has_residual=False, add_out
               lhs = left[k] if tilized_out else left[:, k]
               if T_b: return lhs.matmul(right[k // 4, j, :, k % 4], T=True, fidelity=phases)
               return lhs.matmul(right[k, j] if tilized_out else right[j, k], fidelity=phases)
-            if load:
-              seed = (extra[0][n + j, m + r] if tilized_out else extra[0][m + r, :, n + j]).read()
-              for k, state in g.loop(sl, carry=dict(acc=seed)): state.next(acc=state.acc + product(k))
-              acc = state.acc
-            else:
-              k = g.range(sl)
-              acc = product(k).sum(k)
+            seed = (extra[0][n + j, m + r] if tilized_out else extra[0][m + r, :, n + j]).read() if load else bh.zeros((4, 4, 16, 16))
+            for k, state in g.loop(sl, carry=dict(acc=seed)): state.next(acc=state.acc + product(k))
+            acc = state.acc
             block = acc.pack(to=partial[r, j], add=term > 0 or start > 0)
             if tail and term == len(pairs) - 1:
               with g.when(active):
@@ -359,8 +356,9 @@ def rmsnorm_fwd(g, x, gamma, *, eps, save_transpose=False):
   if save_transpose: saved = g.dram(y)
   w = gamma.mcast()
   for m in _shard_rows(g, mt, (100, 100, 100, 115, 115, 125, 140, 150, 160, 160)):
-    act, j = x[m].read(depth=2), g.range(groups)
-    ss = sum((act[j] * act[j]).sum(j)).sum(over=bh.cols)
+    act = x[m].read(depth=2)
+    for j, s in g.loop(groups, carry=dict(ss=bh.zeros((4, 16, 16)))): s.next(ss=s.ss + act[j] * act[j])
+    ss = sum(s.ss).sum(over=bh.cols)
     rstd = (ss * (1.0 / (groups * 64)) + eps).rsqrt()
     scales[m] = rstd
     row = g.l1(y[m])
@@ -400,8 +398,8 @@ def rmsnorm_bwd_dg(g, partial, dgamma):
   rows = math.gcd(mt, 16)
   for j, d in g.shard(groups, 4):
     v = partial[:, j, d].read().view(mt // rows, rows, 16)
-    m = g.range(mt // rows)
-    dgamma[j, d] = v[m].sum(m).sum(over=bh.rows)
+    for m, s in g.loop(mt // rows, carry=dict(acc=bh.zeros((rows, 16)))): s.next(acc=s.acc + v[m])
+    dgamma[j, d] = s.acc.sum(over=bh.rows)
   return dgamma
 
 
@@ -424,8 +422,8 @@ def rope(g, x, cos, sin, *, inverse=False, out_dtype=dtypes.bf16):
 # ***** Causal grouped-query attention *****
 
 def _dot(g, a, b, phases):
-  d = g.range(a.faces)
-  return a[d].matmul(b[d], T=True, fidelity=phases).sum(d)
+  for d, s in g.loop(a.faces, carry=dict(acc=bh.zeros((16, 16)))): s.next(acc=s.acc + a[d].matmul(b[d], T=True, fidelity=phases))
+  return s.acc
 
 
 def _causal(qt, kt):
@@ -505,8 +503,8 @@ def attn_bwd_dkv(g, q, k, v, do, lse, delta, *, phases=3):
 
 
 def _qk(g, q, k, phases):
-  d = g.range(4)
-  return q[:, d].matmul(k[:, d], T=True, fidelity=phases).sum(d)
+  for d, s in g.loop(4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))): s.next(acc=s.acc + q[:, d].matmul(k[:, d], T=True, fidelity=phases))
+  return s.acc
 
 
 def _mask_diagonal(scores):
@@ -550,9 +548,8 @@ def attn_fwd_blocked(g, q, k, v, *, phases=3):
         scores[kb] = _qk(g, query, keys[kt:kt + 4], phases)
       _mask_diagonal(scores[qb])
       for i in g.loop(4):
-        kb = g.range(qb + 1)
-        mx = scores[kb, i].max(kb)
-        peak = mx[0].maximum(mx[1]).maximum(mx[2].maximum(mx[3])).max(over=bh.cols)
+        for kb, m in g.loop(qb + 1, carry=dict(mx=bh.full((4, 16, 16), float("-inf")))): m.next(mx=m.mx.maximum(scores[kb, i]))
+        peak = m.mx[0].maximum(m.mx[1]).maximum(m.mx[2].maximum(m.mx[3])).max(over=bh.cols)
         for kb, s in g.loop(qb + 1, carry=dict(total=bh.zeros((4, 16, 16)))):
           p = ((scores[kb, i] - peak) * 0.125).exp()
           probs[kb, i] = p
@@ -560,8 +557,9 @@ def attn_fwd_blocked(g, q, k, v, *, phases=3):
         denom = sum(s.total).sum(over=bh.cols)
         lse[b, qt + i, h] = peak * 0.125 + denom.log()
         inv[i] = denom.recip()
-      d = g.range(qt + 4)
-      result = probs[d // 4, :, d % 4].matmul(vals[d], fidelity=phases).sum(d).pack().view(4, 4, 16, 16)
+      for d, res in g.loop(qt + 4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))):
+        res.next(acc=res.acc + probs[d // 4, :, d % 4].matmul(vals[d], fidelity=phases))
+      result = res.acc.pack().view(4, 4, 16, 16)
       for i in g.loop(4): out[b, qt + i, h] = result[i] * inv[i]
   return out, lse
 
@@ -597,10 +595,11 @@ def attn_bwd_blocked(g, q, k, v, o, do, lse, cos, sin, *, phases=3):
             prob.T.pack(to=pt[i], round=False)
             ds[kb, i].T.pack(to=dst[i], round=False)
           for weights, x, target in ((pt, grad, av), (dst, query, ak)):
-            i = g.range(4)
-            weights[i].matmul(x[i], fidelity=phases).sum(i).pack(to=target[kb], add=(j > 0) | (kb < qb))
-        d = g.range(qt + 4)
-        dx = ds[d // 4, :, d % 4].matmul(keys[d], fidelity=phases).sum(d).pack().view(4, 2, 2, 16, 16)
+            for i, s in g.loop(4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))): s.next(acc=s.acc + weights[i].matmul(x[i], fidelity=phases))
+            s.acc.pack(to=target[kb], add=(j > 0) | (kb < qb))
+        for d, res in g.loop(qt + 4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))):
+          res.next(acc=res.acc + ds[d // 4, :, d % 4].matmul(keys[d], fidelity=phases))
+        dx = res.acc.pack().view(4, 2, 2, 16, 16)
         for i in g.loop(4): dq[b, qt + i, h] = _rotate(dx[i], cos[qt + i], sin[qt + i], True)
     for t in g.loop(st):
       dk[b, t, hk] = _rotate(ak.view(st, 2, 2, 16, 16)[t], cos[t], sin[t], True)
@@ -763,8 +762,9 @@ def ce_dlogits(g, logits, targets, lse, *, v_splits, total_tokens):
 def sum_loss(g, parts):
   mt = parts.shape[0]
   out = g.dram((1, 1, 16))
-  i = g.range(mt)
-  out[0] = parts.read()[i].sum(i) * (1. / (mt * 16))
+  src = parts.read()
+  for i, s in g.loop(mt, carry=dict(acc=bh.zeros((1, 16)))): s.next(acc=s.acc + src[i])
+  out[0] = s.acc * (1. / (mt * 16))
   return out
 
 
@@ -775,7 +775,7 @@ def adam_schedule(g, opt, *, b1, b2):
   x = opt[0].read()
   db1, db2, lr = x.bcast(col=0) * b1, x.bcast(col=1) * b2, x.bcast(col=2)
   bc1, bc2 = (1. - db1).recip(), (1. - db2).recip()
-  i = bh.lane()
+  i = bh.lane_col()
   state = (i == 0).where(db1, (i == 1).where(db2, lr))
   corrections = (i == 3).where(bc1, (i == 4).where(bc2, lr * bc1))
   opt[0] = (i < 3).where(state, corrections)
@@ -819,32 +819,6 @@ def adamw(g, p, grad, m, v, opt, pb=None, *, b1, b2, eps, ddp=False, bf16_exch=F
     p[j], m[j], v[j] = po, mo, vo
     if pb is not None: pb[j] = shadow
   return (p, m, v, pb) if pb is not None else (p, m, v)
-
-
-# =============================================================================
-# Offline Graph Tracer (100% hardware-free full emit validation)
-# =============================================================================
-
-
-class _OfflineGraph:
-  """Records kernel launches and lowers every unique kernel all the way to `to="emit"` offline."""
-
-  def __init__(self, grid=P150):
-    self.grid = grid
-    self.launches: list[tuple[str, object]] = []
-    self.programs: dict[object, object] = {}
-
-  def call(self, k, *args):
-    built = k.build(*args, grid=self.grid)
-    if built not in self.programs:
-      p = built.lower()
-      assert p.binary and p.binary.image, f"{p.name}: empty binary"
-      self.programs[built] = p
-    p = self.programs[built]
-    self.launches.append((p.name, p.binary))
-    ins = [x for x in args if x is not None]
-    upd = dict(p.updates)
-    return p.result(tuple(ins[upd[i]] if i in upd else x.buffer() for i, x in enumerate(p.outputs)))
 
 
 # =============================================================================
@@ -1007,7 +981,7 @@ def _run_step(owner, batches, reuse: bool):
     if hasattr(owner, "_temps"):
       for b in owner._temps:
         b.free()
-    graph = CommandGraph(cluster=getattr(owner, "cluster", None))
+    graph = Queue(cluster=getattr(owner, "cluster", None))
     temps: list[Buffer] = []
     mem_slots, root_slots = {}, {}
     for i, (trainer, x, y) in enumerate(batches):
@@ -1112,8 +1086,8 @@ class Llama3Trainer:
 
   def _call(self, fn, *args, cores=1, **opts):
     k = bh.kernel(fn, cores=cores, **opts)
-    if self.offline: return self.graph.call(k, *args)
     out = k.enqueue(self.graph, *args)
+    if self.offline: return out
     ins = {id(a) for a in args if isinstance(a, Buffer)}
     outs = out if isinstance(out, tuple) else (out,)
     for b in outs:
@@ -1246,7 +1220,7 @@ class Llama3Trainer:
     chunks = mt // ct
     opts = dict(cores=min(self.workers, ct * self.v_splits), v_splits=self.v_splits)
     def empty(shape):
-      return Buffer(shape) if self.offline else self.graph.empty(shape, dtypes.f32, device=self.card)
+      return Buffer(shape) if self.offline else self.graph._empty(shape, dtypes.f32, device=self.card)
     grad, parts = empty((mt, dt, 16, 16)), empty((mt, 1, 16))
     embed_dw = self.embed.dw
     for i in range(chunks):
@@ -1362,9 +1336,9 @@ class Llama3Trainer:
     self.backward_and_opt(tokens, saved, h, rstd, grad, embed_dw)
     return loss
 
-  def trace_offline(self) -> _OfflineGraph:
+  def trace_offline(self) -> Queue:
     assert self.offline, "trace_offline requires offline=True"
-    self.graph = _OfflineGraph(grid=self.grid)
+    self.graph = Queue(grid=self.grid, stage="emit")
     self.step(Buffer((self.mt, 1, 16), dtypes.i32), Buffer((self.mt, 16, 16), dtypes.i32))
     return self.graph
 
@@ -1438,9 +1412,10 @@ def check_offline():
       fused_opt=True, ddp=ddp, ddp_bf16=exchange_bf16, offline=True, grid=P150,
     )
     g = trainer.trace_offline()
-    peak = max((p.binary.l1_end for p in g.programs.values()), default=0)
-    total_b = sum(len(p.binary.image) for p in g.programs.values())
-    print(f"Llama3 {label:11s} offline emit OK: {len(g.launches)} launches, {len(g.programs)} unique kernels, "
+    uniq = {p.binary.pid: p for _, p in g.launches}
+    peak = max((p.binary.l1_end for p in uniq.values()), default=0)
+    total_b = sum(len(p.binary.image) for p in uniq.values())
+    print(f"Llama3 {label:11s} offline emit OK: {len(g.launches)} launches, {len(uniq)} unique kernels, "
           f"{total_b // 1024} KiB code, peak L1 0x{peak:x}")
   print(f"All Llama3 offline emit checks passed in {time.perf_counter() - t0:.2f}s")
 
@@ -1450,9 +1425,11 @@ def verify_offline():
   check_offline()
   one = Llama3Trainer(LLAMA3_1B, bs=16, seq_len=512, offline=True)
   graph = one.trace_offline()
-  print(f"1B offline emit OK: {len(graph.launches)} launches, {len(graph.programs)} unique kernels")
-  graph.call(bh.kernel(gemm_small, cores=4, mt=2, kt=4, nb=2),
-             Buffer((2, 4, 16, 16), dtypes.bf16), Buffer((2, 4, 4, 16, 16), dtypes.bf16))
+  uniq = {p.binary.pid: p for _, p in graph.launches}
+  print(f"1B offline emit OK: {len(graph.launches)} launches, {len(uniq)} unique kernels")
+  bh.kernel(gemm_small, cores=4, mt=2, kt=4, nb=2).enqueue(
+    graph, Buffer((2, 4, 16, 16), dtypes.bf16), Buffer((2, 4, 4, 16, 16), dtypes.bf16)
+  )
   print("Small GEMM fallback offline emit OK")
 
 
@@ -1736,10 +1713,11 @@ def main():
       phases=args.phases, fused_opt=True, ddp=args.ddp, ddp_bf16=args.ddp_bf16, offline=True, grid=P150,
     )
     g = trainer.trace_offline()
-    peak = max((p.binary.l1_end for p in g.programs.values()), default=0)
+    uniq = {p.binary.pid: p for _, p in g.launches}
+    peak = max((p.binary.l1_end for p in uniq.values()), default=0)
     print(
       f"1B offline build in {time.perf_counter() - t0:.2f}s, {len(g.launches)} launches, "
-      f"{len(g.programs)} binaries, peak L1 {peak / 1024:.0f} KiB"
+      f"{len(uniq)} binaries, peak L1 {peak / 1024:.0f} KiB"
     )
     return
   if args.offline:

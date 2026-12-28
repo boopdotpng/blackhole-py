@@ -28,7 +28,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
       nb, K, _ = W.tiles
       out = res
       grp = graph.core.all if (hoist_mcast and cores > 1) else None
-      x_l1 = x.multicast(to=grp) if grp else x.read()
+      x_l1 = x.mcast(to=grp) if grp else x.read()
       for j in graph.shard(nb):
         acc = b.zeros((4, 1, 16))
         for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
@@ -49,7 +49,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
       nb, _, K, _ = W.tiles
       out = graph.dram((nb, 4, 1, 16), dt_o)
       grp = graph.core.all if (hoist_mcast and cores > 1) else None
-      x_l1 = x.multicast(to=grp) if grp else x.read()
+      x_l1 = x.mcast(to=grp) if grp else x.read()
       for j in graph.shard(nb):
         g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
         for s, state in graph.loop(K // slab, carry=dict(g=g, u=u)):
@@ -75,7 +75,7 @@ def _make_gemv_wide_k(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_m
     nb, K, _ = W.tiles
     out = graph.dram((nb, 4, 1, 16), dt_o)
     grp = graph.core.all if (hoist_mcast and cores > 1) else None
-    x_l1 = x.multicast(to=grp) if grp else x.read()
+    x_l1 = x.mcast(to=grp) if grp else x.read()
     for j in graph.shard(nb):
       acc = b.zeros((4, 1, 16))
       for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
@@ -180,7 +180,7 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
         tot = state.tot
         scale_l1 = (tot * (1.0 / (cores * trips * 16.0)) + 1e-5).rsqrt().pack(dtype=dtypes.f32)
       # Broadcast root scalar back to all cores!
-      sc_all = scale_l1.multicast(noc=noc_id)
+      sc_all = scale_l1.mcast(noc=noc_id)
       for t in graph.loop(trips):
         xl = X[c, t].read(depth=stages)
         wl = W[c, t].read(depth=stages)
@@ -234,7 +234,7 @@ def _make_gather_bcast(cores, mode, trips, faces, face_rows, dt, stages, noc_id)
       m_all = state.m_all
       m_l1 = m_all.pack(dtype=dtypes.f32)
       out_m[0] = m_l1
-    m_bc = m_l1.multicast(noc=noc_id)
+    m_bc = m_l1.mcast(noc=noc_id)
     s_loc = b.zeros((faces, face_rows, 16))
     for t, state in graph.loop(trips, carry=dict(s_loc=s_loc)):
       state.next(s_loc=state.s_loc + (X[c, t].read(depth=stages) - m_bc.bcast(row=0)).exp().sum(over=b.cols))
@@ -554,7 +554,7 @@ def _capture_pmc(k, bound, kw, arena_addrs) -> dict:
   try:
     with b.Context(VIZ=2):
       viz._EVENTS.clear()
-      cg2 = b.CommandGraph()
+      cg2 = b.Queue()
       y2 = k.enqueue(cg2, *bound, **kw, timed=True)
       b2 = cg2.compile()
       b2.run(wait=True)
@@ -584,7 +584,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
     ("dtype_fpu_edge", True, lambda: dtype_fpu_groups(count=max(1, int(65 * scale)))),
   ]
   want = set(suites)
-  c1 = b.Card(1)
+  c1 = b.runtime.Card(1)
   arena = [c1.alloc_dram((256 if i == 1 else 64) << 20) for i in range(6)]
   chunk = np.full(1 << 20, 0.125, dtype=np.float32)
   for a in arena:
@@ -602,7 +602,7 @@ def time_rows(out_path: str, *, suites: list[str], warmup: int = 3, reps: int = 
           for row in grp:
             try:
               k, args, kw = _DISPATCH[sname](row)
-              cg = b.CommandGraph()
+              cg = b.Queue()
               bound = [x.replace(mem=arena[i % 6].view(0, x.nbytes)) if isinstance(x, b.Buffer) else x for i, x in enumerate(args)]
               y = k.enqueue(cg, *bound, **kw, timed=True)
               outs = y if isinstance(y, tuple) else (y,)

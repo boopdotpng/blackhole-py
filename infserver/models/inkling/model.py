@@ -7,13 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator
 import numpy as np
-from tinybh import (
-  AddrSpace, Buffer, CommandGraph, Param, dtypes, get_card, get_cluster,
-)
+from tinybh import Buffer, dtypes
+from tinybh.dtype import AddrSpace
+from tinybh.runtime import Param, Queue, get_card, get_cluster
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import L1_END
 from infserver.backend import SamplingParams
-from infserver.models.common import OfflineGraph, enqueue_op, read_block_slices, upload_buffer, zero_tiles
+from infserver.models.common import read_block_slices, upload_buffer, zero_tiles
 from infserver.models.inkling.kernels import (
   CORES,
   N_CHUNKS,
@@ -380,14 +380,14 @@ class Inkling2Mini:
       for p, i in self.stages():
         if (i, p) not in r.caches: continue
         c = r.caches[i, p]
-        enqueue_op(g, zero_tiles, c.kv.view(-1, 16, 16))
-        enqueue_op(g, zero_tiles, c.kv_ring.view(-1, 16, 16))
-        enqueue_op(g, zero_tiles, c.attn_ring.view(-1, 16, 16))
-        enqueue_op(g, zero_tiles, c.mlp_ring.view(-1, 16, 16))
+        zero_tiles.enqueue(g, c.kv.view(-1, 16, 16))
+        zero_tiles.enqueue(g, c.kv_ring.view(-1, 16, 16))
+        zero_tiles.enqueue(g, c.attn_ring.view(-1, 16, 16))
+        zero_tiles.enqueue(g, c.mlp_ring.view(-1, 16, 16))
 
   def control(self, graph, r: SimpleNamespace, l: SimpleNamespace, who: str, query: Buffer, n: int, first: int, n_s: int):
     s = r.s
-    enqueue_op(graph, controller(n).specialize(first=first, n_s=n_s), s.streams, query, s.messages,
+    controller(n).specialize(first=first, n_s=n_s).enqueue(graph, s.streams, query, s.messages,
                getattr(l, f"{who}_down"), getattr(l, f"{who}_fg"), s.gated)
 
   def attention(self, graph, i: int, row: int, pos: int | Param, p: int = 0) -> int:
@@ -400,20 +400,20 @@ class Inkling2Mini:
         self.control(graph, r, l, "akv", l.attn_query, 3, 4 * (i - self.loop.start), row + 1)
       x_map = ql.inputs if l.full else ql.inputs[:4 if p else 1]
       qkv = qkv_project.specialize(n_s=3 if p else row + 1, x_map=x_map)
-      enqueue_op(graph, qkv, s.gated if p else s.streams, l.qkv_norms, l.qkv, s.qkv, l.attn_query if i and not p else None)
+      qkv.enqueue(graph, s.gated if p else s.streams, l.qkv_norms, l.qkv, s.qkv, l.attn_query if i and not p else None)
       qkv_t8 = s.qkv.view(-1, 2, 4, 1, 16)
       append = kv_append_kernel(self.hkv).specialize(full=l.full, k_t8=ql.k_t8, dyn_row=ql.dyn_row)
-      enqueue_op(graph, append, qkv_t8, c.kv_ring, l.kv_conv, c.kv.view(self.hkv, -1, 2, 8, 16, 1, 16), pos=pos)
+      append.enqueue(graph, qkv_t8, c.kv_ring, l.kv_conv, c.kv.view(self.hkv, -1, 2, 8, 16, 1, 16), pos=pos)
       attend = kv_attend_kernel(self.hq, self.attn_splits).specialize(global_attn=l.full, r_row=ql.r_row, sink_row=ql.sink_row)
-      enqueue_op(graph, attend, qkv_t8, l.q_scale, l.r_scale, l.rel, r.tau, c.kv, s.attn, pos=pos)
+      attend.enqueue(graph, qkv_t8, l.q_scale, l.r_scale, l.rel, r.tau, c.kv, s.attn, pos=pos)
       attn_k = s.attn.view(8, 24 // self.tp, 1, 16)
       streams_16 = s.streams.view(9, 16, 3, 3, 1, 16)
       project = attn_out_kernel(l.o_l1, self.tp)
       if self.tp == 1:
         op, inputs = project, (attn_k, l.o)
       else:
-        op, inputs = attn_ar_residual, (enqueue_op(graph, project, attn_k, l.o),)
-      enqueue_op(graph, op.specialize(boundary=boundary), *inputs, c.attn_ring, l.attn_conv, streams_16, pos=pos, row=next_row)
+        op, inputs = attn_ar_residual, (project.enqueue(graph, attn_k, l.o),)
+      op.specialize(boundary=boundary).enqueue(graph, *inputs, c.attn_ring, l.attn_conv, streams_16, pos=pos, row=next_row)
     return next_row
 
   def mlp(self, graph, i: int, row: int, pos: int | Param, p: int = 0):
@@ -422,13 +422,13 @@ class Inkling2Mini:
       if p:
         self.control(graph, r, l, "mlp", l.mlp_query, 1, 4 * (i - self.loop.start) + 3, row + 1)
       route = route_topk8_kernel(l.r_l1).specialize(n_s=1 if p else row + 1, scale=self.cfg["route_scale"])
-      ids_l1, wts_l1 = enqueue_op(
-        graph, route, s.gated if p else s.streams, l.mlp_norm, l.router, l.bias, s.hn, s.router, s.ids, s.wts, s.hidden, None if p else l.mlp_query,
+      ids_l1, wts_l1 = route.enqueue(
+        graph, s.gated if p else s.streams, l.mlp_norm, l.router, l.bias, s.hn, s.router, s.ids, s.wts, s.hidden, None if p else l.mlp_query,
       )
-      enqueue_op(graph, moe_up, s.hidden.view(12, 12, 1, 16), l.w13, ids_l1, wts_l1, s.act.view(8 * self.inter_blk, 4, 1, 16))
-      enqueue_op(graph, moe_down, s.act.view(8, self.inter_slabs, 12, 1, 16), l.w2, ids_l1, s.parts.view(288, 4, 1, 16))
+      moe_up.enqueue(graph, s.hidden.view(12, 12, 1, 16), l.w13, ids_l1, wts_l1, s.act.view(8 * self.inter_blk, 4, 1, 16))
+      moe_down.enqueue(graph, s.act.view(8, self.inter_slabs, 12, 1, 16), l.w2, ids_l1, s.parts.view(288, 4, 1, 16))
       add, shape = (moe_add_tp2, (16, 3, 3, 1, 16)) if self.tp == 2 else (moe_add, (72, 2, 1, 16))
-      enqueue_op(graph, add, s.parts.view(8, *shape), c.mlp_ring, l.mlp_conv, s.streams.view(9, *shape), pos=pos, row=row)
+      add.enqueue(graph, s.parts.view(8, *shape), c.mlp_ring, l.mlp_conv, s.streams.view(9, *shape), pos=pos, row=row)
 
   def stages(self):
     yield from ((0, i) for i in range(self.loop.stop))
@@ -438,14 +438,14 @@ class Inkling2Mini:
   def body(self, graph, pos: int | Param):
     row = 0
     for r in self.ranks:
-      enqueue_op(graph, embed, r.embed, r.s.tokens, r.embed_norm, r.s.streams, pos=pos)
+      embed.enqueue(graph, r.embed, r.s.tokens, r.embed_norm, r.s.streams, pos=pos)
     for p, i in self.stages():
       if i == self.loop.start:
         for r in self.ranks:
           moves = ((2, 5), (3, 6), (7, 0), (8, 1)) if p else ((0, 7), (1, 8))
-          enqueue_op(graph, copy_rows.specialize(moves=moves), r.s.streams.view(9, NT, 16, 16))
+          copy_rows.specialize(moves=moves).enqueue(graph, r.s.streams.view(9, NT, 16, 16))
           if p:
-            enqueue_op(graph, mix_messages.specialize(row=5), r.s.streams, r.message_queries, r.s.messages)
+            mix_messages.specialize(row=5).enqueue(graph, r.s.streams, r.message_queries, r.s.messages)
         row = 1
       row = self.attention(graph, i, row, pos, p)
       self.mlp(graph, i, row, pos, p)
@@ -453,21 +453,20 @@ class Inkling2Mini:
   def head(self, graph, pos: int | Param):
     for r in self.ranks:
       s = r.s
-      enqueue_op(
-        graph, unembed.specialize(cap=self.cfg["final_logit_softcapping"]),
-        s.streams, r.norm.view(1, N_CHUNKS, 4, 1, 16), r.output_query.view(1, N_CHUNKS, 4, 1, 16),
+      unembed.specialize(cap=self.cfg["final_logit_softcapping"]).enqueue(
+        graph, s.streams, r.norm.view(1, N_CHUNKS, 4, 1, 16), r.output_query.view(1, N_CHUNKS, 4, 1, 16),
         r.unembed, s.logits, s.best_v, s.best_i,
       )
       pick = next_token.specialize(vocab_offset=r.vocab_offset, tp=self.tp)
-      enqueue_op(graph, pick, s.best_v, s.best_i, s.tokens, s.out, pos=pos)
+      pick.enqueue(graph, s.best_v, s.best_i, s.tokens, s.out, pos=pos)
 
   @classmethod
-  def trace_offline(cls, max_ctx: int = 1024, tp: int = 1, bfp8_dense: bool = False) -> tuple[OfflineGraph, OfflineGraph, Inkling2Mini]:
+  def trace_offline(cls, max_ctx: int = 1024, tp: int = 1, bfp8_dense: bool = False) -> tuple[Queue, Queue, Inkling2Mini]:
     m = cls(max_ctx=max_ctx, offline=True, tp=tp, bfp8_dense=bfp8_dense)
     pos = Param("pos", "i", bounds=(0, max_ctx - 1))
-    body_g = OfflineGraph(m.l1_floor)
+    body_g = Queue(stage="emit", l1_floor=m.l1_floor)
     m.body(body_g, pos)
-    head_g = OfflineGraph(body_g.l1_floor)
+    head_g = Queue(stage="emit", l1_floor=body_g.l1_floor)
     m.head(head_g, pos)
     m.l1_floor = head_g.l1_floor
     return body_g, head_g, m
@@ -495,10 +494,10 @@ class Inkling2Mini:
     if not prompt or len(prompt) + n - 1 > self.max_ctx:
       raise ValueError("invalid prompt or context length")
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
-    body_g = CommandGraph(self.cluster)
+    body_g = Queue(self.cluster)
     self.body(body_g, pos_p)
     body = body_g.compile()
-    head_g = CommandGraph(self.cluster)
+    head_g = Queue(self.cluster)
     self.head(head_g, pos_p)
     head = head_g.compile()
 
@@ -543,7 +542,7 @@ def check_golden(model: Inkling2Mini, layer: int, p: int, n_tokens: int):
       r.s.streams = upload_buffer(was, shape=Buffer((9, N_CHUNKS, 4, 1, 16), dtypes.f32), device=r.dev)
       if p:
         r.s.messages = upload_buffer(msg_arr, shape=Buffer((48, N_CHUNKS, 4, 1, 16), dtypes.f32), device=r.dev)
-    graph = CommandGraph(model.cluster)
+    graph = Queue(model.cluster)
     row = model.attention(graph, layer, len(streams) - 1, pos, p)
     graph.compile().run(wait=True)
     qkvs = [r.s.qkv.numpy(raw=True).ravel() for r in model.ranks]
@@ -551,7 +550,7 @@ def check_golden(model: Inkling2Mini, layer: int, p: int, n_tokens: int):
     if model.tp == 2:
       res1 = model.ranks[1].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]
       assert np.allclose(res, res1, atol=1e-4, rtol=1e-4), f"TP=2 rank mismatch after attention at tok {i}"
-    graph = CommandGraph(model.cluster)
+    graph = Queue(model.cluster)
     model.mlp(graph, layer, row, pos, p)
     graph.compile().run(wait=True)
     out = model.ranks[0].s.streams.numpy(raw=True).reshape(9, WIDTH)[row]

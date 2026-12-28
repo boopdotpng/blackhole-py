@@ -22,7 +22,7 @@ def reference(predictor: Predictor) -> CycleModel:
 
 
 @torch.no_grad()
-def validate(rows: list[dict], weights_paths: list[str], *, zero_shot_llama: bool = False):
+def validate(rows: list[dict], weights_paths: list[str], *, holdout_models: bool = True):
   torch.set_num_threads(2)
   lib = build_library()
   # Verify zero leakage between training rows (after excluding any eval-graph collisions) and eval splits.
@@ -33,7 +33,7 @@ def validate(rows: list[dict], weights_paths: list[str], *, zero_shot_llama: boo
     p = lower(r)
     g = encode(p, params=r.get("params") or None)
     key = b"".join(arr.tobytes() for arr in g)
-    is_eval = split(r, zero_shot_llama=zero_shot_llama) != "train"
+    is_eval = split(r, holdout_models=holdout_models) != "train"
     all_encoded.append((r, p, g, key, is_eval))
     if is_eval:
       eval_keys.add(key)
@@ -60,7 +60,7 @@ def validate(rows: list[dict], weights_paths: list[str], *, zero_shot_llama: boo
       f"{wp}: {len(predictor.weights)} params, encode+C++ median {median(times):.1f} us (max {max(times):.1f} us), C++ == PyTorch OK",
       flush=True,
     )
-    report(list(test), preds, zero_shot_llama=zero_shot_llama)
+    report(list(test), preds, holdout_models=holdout_models)
   if len(all_preds) > 1:
     ens = EnsemblePredictor(weights_paths, lib)
     etimes, epreds = [], []
@@ -75,13 +75,13 @@ def validate(rows: list[dict], weights_paths: list[str], *, zero_shot_llama: boo
       f"\nENSEMBLE ({len(weights_paths)} models): encode+C++ median {median(etimes):.1f} us (max {max(etimes):.1f} us)",
       flush=True,
     )
-    report(list(test), epreds, zero_shot_llama=zero_shot_llama)
+    report(list(test), epreds, holdout_models=holdout_models)
 
 
 if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("models", nargs="+")
   ap.add_argument("--data", nargs="+", default=[str(Path(__file__).resolve().parent / "data" / "card1.jsonl.gz")])
-  ap.add_argument("--zero-shot-llama", action="store_true")
+  ap.add_argument("--include-models", action="store_true")
   args = ap.parse_args()
-  validate(read_rows(args.data), args.models, zero_shot_llama=args.zero_shot_llama)
+  validate(read_rows(args.data), args.models, holdout_models=not args.include_models)

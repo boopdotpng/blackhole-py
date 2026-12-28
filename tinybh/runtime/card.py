@@ -31,6 +31,7 @@ def until(what:str, fn, timeout:float=30.0, *, step:float=0.0, on_timeout=None):
 
 @dataclass
 class Mem:
+  """Backing allocation handle for device DRAM, per-worker L1 SRAM, pinned host memory, or pending `Queue` temporary."""
   card: Card
   addr: int
   nbytes: int
@@ -42,20 +43,25 @@ class Mem:
   _graph: Any = None
   _views: list[Mem] | None = None
   @property
-  def root(self) -> Mem: return self if self._parent is None else self._parent
-  def check(self, graph:Any=None):
+  def root(self) -> Mem:
+    """Root allocation owning this `Mem` (returns `self` if not a view)."""
+    return self if self._parent is None else self._parent
+  def check(self, graph:Any=None) -> None:
+    """Validate that this allocation is live and belongs to `graph` if pending."""
     if self.root._freed: raise ValueError("use of freed device memory")
     if self.space == "pending" and (graph is None or self.root._graph is not graph):
-      raise ValueError("temporary belongs to an uncompiled or different CommandGraph")
+      raise ValueError("temporary belongs to an uncompiled or different Queue")
   def __del__(self):
     if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
   def view(self, offset:int, nbytes:int) -> Mem:
+    """Return a zero-copy byte-range view `[offset : offset + nbytes]` into this allocation."""
     if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes: raise ValueError(f"slice [{offset}:{offset + nbytes}] out of {self.nbytes}")
     v = Mem(self.card, self.addr + offset, nbytes, self.space,
             self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
     if self.space == "pending" and self.root._views is not None: self.root._views.append(v)
     return v
-  def free(self):
+  def free(self) -> None:
+    """Schedule this allocation to be freed once all previously submitted device work completes."""
     if self.space == "pending": raise ValueError("cannot free an uncompiled graph temporary")
     if self._freed or (self._heap is None and id(self) not in self.card.l1_allocs): return
     self._freed = True
@@ -75,16 +81,28 @@ class RingQueue:
 
 @dataclass(frozen=True)
 class Workers:
+  """Worker-set handle (`card.all`) binding both a `Card` and all of its active worker cores."""
   card: Card
-  def __len__(self): return self.card.grid.workers
+  def __len__(self) -> int: return self.card.grid.workers
   @property
-  def mask(self): return (1 << len(self)) - 1
+  def mask(self) -> int:
+    """Bitmask covering every active worker core on `self.card`."""
+    return (1 << len(self)) - 1
 
 class Card:
+  """Single Tenstorrent Blackhole card handle managing firmware, DRAM/L1/host heaps, MMIO, and command rings."""
   @property
-  def all(self) -> Workers: return Workers(self)
+  def all(self) -> Workers:
+    """Handle representing all active worker cores on this card (for `cores=card.all`)."""
+    return Workers(self)
+  @property
+  def cp_hi(self) -> int: return (1 << 30) | (self.grid.cp_coord[1] << 6) | self.grid.cp_coord[0]
+  @property
+  def dma_hi(self) -> int: return (1 << 30) | (self.grid.dma_coord[1] << 6) | self.grid.dma_coord[0]
   @staticmethod
-  def attach(node:int, *, allow_reset:bool=False) -> Card: return _AttachedCard(node, allow_reset=allow_reset)
+  def attach(node:int, *, allow_reset:bool=False) -> Card:
+    """Attach read-only to `/dev/tenstorrent/<node>` for telemetry/monitoring without locking or booting firmware."""
+    return _AttachedCard(node, allow_reset=allow_reset)
 
   def __init__(self, index:int=0, *, timeout_ms:float=TT_TIMEOUT_MS):
     if not 0 <= index < len(cards := visible_cards()): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
@@ -111,8 +129,9 @@ class Card:
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred = {}, None, {}, collections.deque()
     self.compute, self.copy_q = RingQueue(self, self.cp, abi.CP_RING), RingQueue(self, self.dma, abi.DMA_RING)
     self.timeline = self.alloc_host(16)
-    self.tl = self.timeline.host.view(0, 16, fmt="Q").mv  # [0]=done (GPU), [1]=submitted (host)
+    self.tl = self.timeline.host.view(0, 16, fmt="I").mv  # [0]=done (GPU), [1]=submitted (host)
     self.tl[0] = self.tl[1] = 0
+    self.cp_sync = self.dma_sync = 0
     self.stage, self.stagectl, self._dma_cmd = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32), self.alloc_host(4096)
     self.reset_stage()
     self._closed = False
@@ -176,12 +195,12 @@ class Card:
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL | RESET_HOLD)
     low = bytearray(abi.WORKER_BASE)
     struct.pack_into("<I", low, 0, _jal(0, abi.WORKER_BASE))
-    struct.pack_into("<4I", low, abi.GRID_X, self.grid.cols, 0, len(self.workers), (self.cp[1] << 6) | self.cp[0])
+    struct.pack_into("<I", low, abi.CP_NOC, (self.cp[1] << 6) | self.cp[0])
     struct.pack_into("<I", low, abi.DRAM_BANKS_ADDR, self.grid.banks)
     blob = bytes(low) + abi.load_fw("worker.bin")
     for w in self.bcast:
       w.mv[:4] = blob[:4]
-      w.mv[abi.GRID_X:len(blob)] = blob[abi.GRID_X:]  # keep ARC throttle word at 0x10; BRISC sets 0x14..0x1f
+      w.mv[abi.CP_NOC:len(blob)] = blob[abi.CP_NOC:]  # keep ARC throttle word at 0x10; BRISC sets 0x14..0x1f
     for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
     for w in self.workers: self._wait_for(w, abi.WORK_READY)
 
@@ -247,8 +266,8 @@ class Card:
 
   def _reap(self):
     if not self.deferred: return
-    done = self.tl[0]
-    while self.deferred and self.deferred[0][0] <= done:
+    done = int(self.tl[0])
+    while self.deferred and ((done - self.deferred[0][0]) & 0xffffffff) < 0x80000000:
       _, m = self.deferred.popleft()
       if m.space == "l1":
         del self.l1_allocs[id(m)]
@@ -277,6 +296,7 @@ class Card:
     self._with_reap(step)
 
   def alloc_dram(self, nbytes:int) -> Mem:
+    """Allocate `nbytes` of bank-interleaved device DRAM."""
     def step(retry):
       try: return self.dram_heap.alloc(nbytes)
       except MemoryError:
@@ -284,6 +304,7 @@ class Card:
     return Mem(self, self._with_reap(step), nbytes, "dram", None, self.dram_heap)
 
   def alloc_l1(self, nbytes:int, cores:int|None=None) -> Mem:
+    """Allocate `nbytes` of persistent top-of-L1 SRAM across workers in bitmask `cores` (default: all workers)."""
     mask = ((1 << len(self.workers)) - 1) if cores is None else cores
     if not 0 < mask < (1 << len(self.workers)): raise ValueError("invalid L1 worker mask")
     size = round_up(max(64, nbytes), 64)
@@ -298,6 +319,7 @@ class Card:
     return m
 
   def alloc_host(self, nbytes:int) -> Mem:
+    """Allocate `nbytes` of IOMMU-pinned DMA-visible host memory."""
     self._reap()
     for heap, (_, _, base, mmio) in self.host_arenas.items():
       try: return Mem(self, addr := heap.alloc(nbytes), nbytes, "host", mmio.view(addr - base, nbytes), heap)
@@ -308,29 +330,70 @@ class Card:
     self.host_arenas[heap := Allocator(cap, base=base, block_size=64)] = (va, cap, base, mmio)
     return Mem(self, addr := heap.alloc(nbytes), nbytes, "host", mmio.view(addr - base, nbytes), heap)
 
-  def reset_stage(self): self.stagectl.host[0:24] = struct.pack("<3Q", *[abi.STAGE_SLOTS] * 3)
+  def reset_stage(self):
+    ctl = self.stagectl.host.view(0, 32, fmt="I").mv
+    ctl[0] = ctl[4] = abi.STAGE_SLOTS
+
+  def feed_stage(self, feeds):
+    ctl, stage = self.stagectl.host.view(0, 32, fmt="I").mv, self.stage.host.mv
+    for n, (cin, host_mv, off, nb) in enumerate(feeds, abi.STAGE_SLOTS):
+      self.wait_signal(ctl, (n + 1 - abi.STAGE_SLOTS if cin else n + 1) & 0xffffffff, 4)
+      pos = (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
+      if cin: stage[pos:pos + nb] = host_mv[off:off + nb]
+      else: host_mv[off:off + nb] = stage[pos:pos + nb]
+      ctl[0] = (n + 1) & 0xffffffff
+    self.wait_signal(ctl, (abi.STAGE_SLOTS + len(feeds)) & 0xffffffff, 4)
+    self.reset_stage()
 
   def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
     mv = memoryview(raw).cast("B")
-    nb, stage, cap, cmd = mv.nbytes if nbytes is None else nbytes, self.stage.host.mv, self.stage.nbytes, self._dma_cmd.host.mv
+    nb, stage, cmd = mv.nbytes if nbytes is None else nbytes, self.stage.host.mv, self._dma_cmd.host.mv
     self.sync()
-    for off in range(0, nb, cap):
-      take, seq = min(cap, nb - off), int(self.tl[1])
-      if cin: stage[:take] = mv[off:off + take]
-      cmd[:3 * abi.PKT_SIZE] = bytes(3 * abi.PKT_SIZE)
-      struct.pack_into("<IIQQ", cmd, 0, abi.PKT_WAIT, 0, self.timeline.addr, seq)
-      struct.pack_into("<IIQQI", cmd, abi.PKT_SIZE, abi.PKT_COPY, 0,
-                       addr + off if cin else self.stage.addr, self.stage.addr if cin else addr + off, take)
-      struct.pack_into("<IIQQ", cmd, 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.timeline.addr, seq + 1)
-      self.copy_q.submit(self._dma_cmd.addr, 3 * abi.PKT_SIZE)
-      self.tl[1] = seq + 1
+    if not nb: return
+    if nb <= abi.STAGE_CHUNK:
+      seq = (int(self.tl[1]) + 1) & 0xffffffff
+      if cin: stage[:nb] = mv[:nb]
+      cmd[:4 * abi.PKT_SIZE] = bytes(4 * abi.PKT_SIZE)
+      struct.pack_into("<IIQQI", cmd, 0, abi.PKT_COPY, 0, addr if cin else self.stage.addr, self.stage.addr if cin else addr, nb)
+      struct.pack_into("<IIIII", cmd, abi.PKT_SIZE, abi.PKT_SIGNAL, abi.SYNC_LOCAL, abi.QUEUE_TL, 0, seq)
+      struct.pack_into("<IIIII", cmd, 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, abi.QUEUE_TL, self.cp_hi, seq)
+      struct.pack_into("<IIQI", cmd, 3 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.timeline.addr, seq)
+      self.copy_q.submit(self._dma_cmd.addr, 4 * abi.PKT_SIZE)
+      self.tl[1] = seq
       self.sync()
-      if not cin: mv[off:off + take] = stage[:take]
+      if not cin: mv[:nb] = stage[:nb]
+      return
+    win = 32 * abi.STAGE_CHUNK
+    for base in range(0, nb, win):
+      chunk_nb, seq, pos, feeds = min(win, nb - base), (int(self.tl[1]) + 1) & 0xffffffff, 0, []
+      for off in range(0, chunk_nb, abi.STAGE_CHUNK):
+        n, take = abi.STAGE_SLOTS + len(feeds), min(abi.STAGE_CHUNK, chunk_nb - off)
+        slot = self.stage.addr + (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
+        cmd[pos:pos + 3 * abi.PKT_SIZE] = bytes(3 * abi.PKT_SIZE)
+        struct.pack_into("<IIQI", cmd, pos, abi.PKT_WAIT, 0, self.stagectl.addr, (n + 1 if cin else n + 1 - abi.STAGE_SLOTS) & 0xffffffff)
+        struct.pack_into("<IIQQI", cmd, pos + abi.PKT_SIZE, abi.PKT_COPY, 0,
+                         addr + base + off if cin else slot, slot if cin else addr + base + off, take)
+        struct.pack_into("<IIQI", cmd, pos + 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.stagectl.addr + 16, (n + 1) & 0xffffffff)
+        pos += 3 * abi.PKT_SIZE
+        feeds.append((cin, mv, base + off, take))
+      cmd[pos:pos + 3 * abi.PKT_SIZE] = bytes(3 * abi.PKT_SIZE)
+      struct.pack_into("<IIIII", cmd, pos, abi.PKT_SIGNAL, abi.SYNC_LOCAL, abi.QUEUE_TL, 0, seq)
+      struct.pack_into("<IIIII", cmd, pos + abi.PKT_SIZE, abi.PKT_SIGNAL, 0, abi.QUEUE_TL, self.cp_hi, seq)
+      struct.pack_into("<IIQI", cmd, pos + 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.timeline.addr, seq)
+      pos += 3 * abi.PKT_SIZE
+      self.copy_q.submit(self._dma_cmd.addr, pos)
+      self.tl[1] = seq
+      self.feed_stage(feeds)
+      self.sync()
 
-  def wait_signal(self, mv, value:int, idx:int=0): until("signal", lambda: mv[idx] >= value, self.timeout_s, on_timeout=self.on_hang)
-  def sync(self): self.wait_signal(self.tl, int(self.tl[1]), 0)
+  def wait_signal(self, mv, value:int, idx:int=0):
+    until("signal", lambda: ((int(mv[idx]) - value) & 0xffffffff) < 0x80000000, self.timeout_s, on_timeout=self.on_hang)
+  def sync(self) -> None:
+    """Block until all submitted compute and copy work on this card has completed."""
+    self.wait_signal(self.tl, int(self.tl[1]), 0)
 
   def hang_report(self, *, max_workers:int=8) -> str:
+    """Inspect CP, DMA, and worker L1 status registers to format a diagnostic hang report."""
     errors = 0
     def read(core, addr:int) -> int|None:
       nonlocal errors
@@ -345,12 +408,6 @@ class Card:
                                  ("DMA", self.dma, ("DMA_COPY_GO", "DMA_COPY_DONE", "DMA_PIPE_PROD", "DMA_PIPE_CONS"))):
       lines += [f"  {name} {core} {fields({k: read(core, a) for k, a in (('WPTR', abi.WPTR), ('RPTR', abi.WPTR + 4), ('READY', abi.READY))})}",
                 "    " + fields({k: read(core, getattr(abi, k)) for k in counters})]
-      if code := read(core, abi.QUEUE_FAULT):
-        fault = abi.QUEUE_FAULT_NAMES[code] if code < len(abi.QUEUE_FAULT_NAMES) else fmt(code)
-        lines.append(f"    fault={fault} " + fields({k: read(core, abi.QUEUE_FAULT + i * 4)
-                                                     for i, k in enumerate(("seq", "offset", "opcode", "expected", "remaining"), 1)}))
-      elif opcode := read(core, abi.QUEUE_DEBUG):
-        lines.append(f"    last_opcode={fmt(opcode)} offset={fmt(read(core, abi.QUEUE_DEBUG + 4))}")
     status = (("WORK_READY", abi.WORK_READY), ("STEP_EPOCH", abi.STEP_EPOCH), ("NCRISC_GO", abi.NCRISC_GO),
               ("TRISC_BOOT", abi.TRISC_BOOT), ("SOFT_RESET", SOFT_RESET))
     idle, stuck, unknown = 0, [], []
@@ -376,7 +433,8 @@ class Card:
     except Exception as e: msg += f"\n{self.name} hang snapshot failed: {e!r}"
     raise RuntimeError(msg)
 
-  def close(self):
+  def close(self) -> None:
+    """Sync, stop Ethernet/worker cores, unpin host arenas, power down, and close the device fd."""
     if self._closed: return
     self._closed = True
     atexit.unregister(self.close)
@@ -393,6 +451,39 @@ class Card:
     self._tlb_mmaps.clear()
     with contextlib.suppress(OSError): self.fd.close()
 
+class _NullMem:
+  def __init__(self, n:int): self.buf = bytearray(n); self.mv = memoryview(self.buf)
+  def __setitem__(self, k, v): self.buf[k] = v
+  def view(self, off:int=0, sz:int|None=None, fmt:str="B"):
+    v = _NullMem(0); v.mv = self.mv[off:None if sz is None else off + sz].cast(fmt); return v
+
+class NullCard(Card):
+  """No-hardware Blackhole device (`NULL=1`): real DRAM/L1 heaps, Queue compilation, DEBUG, VIZ, precision, sim, and verify."""
+  def __init__(self, index:int=0, grid:Grid|None=None):
+    from tinybh.runtime.grid import detect_grid
+    self.index, self.name, self.grid = index, f"NULL:{index}" if index else "NULL", grid or detect_grid()
+    self.workers, self.cp, self.dma = list(self.grid.worker_coords()), self.grid.cp_coord, self.grid.dma_coord
+    self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=abi.DRAM_BASE, block_size=self.grid.banks * abi.DRAM_PAGE)
+    self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred, self._next_host = {}, None, {}, collections.deque(), 0x10000
+    self.compute = self.copy_q = self
+    self.exchange_peer, self.cp_sync, self.dma_sync, self._closed = None, 0, 0, False
+    self.timeline = self.alloc_host(16)
+    self.tl = self.timeline.host.view(0, 16, fmt="I").mv
+    self.stage, self.stagectl = self.alloc_host(16), self.alloc_host(32)
+  def alloc_host(self, nbytes:int) -> Mem:
+    addr, self._next_host = self._next_host, self._next_host + round_up(max(64, nbytes), 64)
+    return Mem(self, addr, nbytes, "host", _NullMem(nbytes))
+  def pin(self, va:int, size:int) -> int: return va
+  def unpin(self, va:int, size:int): pass
+  def submit(self, cmd_addr:int, nbytes:int): pass
+  def wait_signal(self, mv, val:int, idx:int=0): pass
+  def sync(self): self.tl[0] = self.tl[1]
+  def feed_stage(self, feeds): pass
+  def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
+    if not cin: raise RuntimeError("no copyout on NULL")
+  def trained_eth(self) -> dict: return {}
+  def close(self) -> None: self._closed = True
+
 class _AttachedCard(Card):
   # Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process.
   def __init__(self, node:int, *, allow_reset:bool):
@@ -406,4 +497,4 @@ class _AttachedCard(Card):
     x, y = core
     if 1 <= x <= 16 and 2 <= y < 2 + MAX_ROWS: raise PermissionError("worker reads require a powered Card, not Card.attach()")
     return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
-  def close(self): self.fd.close()
+  def close(self) -> None: self.fd.close()

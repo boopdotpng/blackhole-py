@@ -1,7 +1,5 @@
 // Dual-engine DMA core (engine 0 = BRISC on NoC0, engine 1 = NCRISC on NoC1).
 #include "noc.hpp"
-#include "common/queue.hpp"
-#include "copy.hpp"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
@@ -11,6 +9,18 @@ namespace {
 
 inline constexpr u32 NIU = DMA_ENGINE;
 inline constexpr u32 DMA_CAP = 32;
+
+// Each engine owns four slots and every other batch of an aligned host copy.
+static_assert(DMA_STAGING + 2 * DMA_SLOTS * DMA_BATCH <= L1_SIZE);
+constexpr bool copy_unaligned(u32 dst, u32 src) { return (dst | src) & 63u; }
+constexpr u32 parallel_offset(u32 engine, u32 i) { return (2 * i + engine) * DMA_BATCH; }
+constexpr u32 parallel_chunks(u32 engine, u32 size) {
+  const u32 first = parallel_offset(engine, 0), stride = 2 * DMA_BATCH;
+  return first < size ? (size - first + stride - 1) / stride : 0;
+}
+constexpr bool single_engine(u32 dst, u32 src, u32 src_hi, u32 size) {
+  return copy_unaligned(dst, src) || (!(src_hi >> 31) && size <= DMA_BATCH - 64);
+}
 constexpr u32 staging(u32 slot) { return DMA_STAGING + slot * DMA_BATCH; }
 constexpr u32 rd_tid(u32 s)     { return 8 + s; }
 constexpr u32 wr_tid(u32 s)     { return 8 + DMA_SLOTS + s; }
@@ -109,8 +119,6 @@ u32 start_copy(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
 }
 
 void hcq_copy(const CopyPkt &p) {
-  // The second engine has no work for unaligned copies or a single
-  // host batch. Skip its mailbox and the waits for unused transaction IDs.
   if (single_engine(p.dst_lo, p.src_lo, p.src_hi, p.bytes))
     return dma_copy_bytes(p.dst_lo, p.dst_hi, p.src_lo, p.src_hi, p.bytes);
   u32 seq = start_copy(p.dst_lo, p.dst_hi, p.src_lo, p.src_hi, p.bytes);
@@ -140,7 +148,7 @@ constexpr u32 push_slot(u32 s) { return DMA_STAGING + s * 0x5000; }
       u32 s = link_slot(issued), at = issued * LINK_BYTES, n = min_v(size - at, LINK_BYTES), loc = push_slot(s);
       if (n == LINK_BYTES) move_link_pages<READ_BUF, 2>(8u + s, base_page + (at >> 12), loc);
       else noc_move(1, 0, 8u + s, 0, lo, hi, at, n, loc);
-      rd_end[s] = Q->fifo[1][READ_BUF].pushed;
+      rd_end[s] = NOC_FIFO[1][READ_BUF].pushed;
       issued++;
     }
     u32 s = link_slot(i);
@@ -189,8 +197,8 @@ void dma_push_link(u32 eth_coord, u32 lo, u32 hi, u32 size) {
     wc->cmd_ctrl = 1;
     wc->set_range(loc + LINK_BYTES, link_ready(es), 64);
     wc->cmd_ctrl = 1;
-    Q->fifo[0][WRITE_BUF].commit(2);
-    wr_end[s] = Q->fifo[0][WRITE_BUF].pushed;
+    NOC_FIFO[0][WRITE_BUF].commit(2);
+    wr_end[s] = NOC_FIFO[0][WRITE_BUF].pushed;
     sent = i + 1;
     retire_writes();
   }
@@ -218,7 +226,7 @@ void hcq_link(const LinkPkt &p) {
   if (link_n && p.opcode() != PKT_LINK) drain_links();
   if (p.opcode() == PKT_COPY)      hcq_copy(p.as<CopyPkt>());
   else if (p.opcode() == PKT_LINK) hcq_link(p.as<LinkPkt>());
-  else                       queue_packet(p.as<SyncPkt>(), DMA_SCRATCH);
+  else                             queue_packet(p.as<SyncPkt>(), DMA_SCRATCH);
 }
 
 }  // namespace

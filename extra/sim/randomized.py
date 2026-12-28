@@ -36,7 +36,7 @@ def make(cores):
       )
 
     def step(i):
-      v = (x[source, i].multicast(depth=depth, to=g) if g else x[source, i].read(depth=depth))
+      v = (x[source, i].mcast(depth=depth, to=g) if g else x[source, i].read(depth=depth))
       for fn in chain:
         if fn == "silu":
           v = v.silu()
@@ -126,7 +126,7 @@ def collect(card, out, groups):
     x = b.Buffer.from_numpy(host, layout=b.TILED, device=card)
     reference = None
     for r in rows:
-      g = b.CommandGraph()
+      g = b.Queue()
       y = make(r["cores"]).specialize(**params(r)).enqueue(g, x, timed=True)
       batch = g.compile()
       times = []
@@ -158,9 +158,10 @@ if __name__ == "__main__":
       for r in rows:
         lower(r).lower()
   else:
-    assert visible_cards()[1] == 1 and not b.VIZ
+    from tinybh.helpers import VIZ
+    assert visible_cards()[1] == 1 and not VIZ
     with open(args.output, "x") as out:
-      card = b.Card(1)
+      card = b.runtime.Card(1)
       try:
         assert len(card.workers) == 138
         collect(card, out, cases)

@@ -87,7 +87,7 @@ def qwen38_layer_specs(*, tp: int = 1, pos: int = 256, max_blk: int = 64):
 
 def run_benchmark(predictor, *, tp: int = 1, pos: int = 256):
   gdn_specs, attn_specs = qwen38_layer_specs(tp=tp, pos=pos)
-  cluster = b.get_cluster()
+  cluster = b.runtime.get_cluster()
   c0, c1 = cluster.cards[:2]
   a0 = [c0.alloc_dram((256 if i == 1 else 64) << 20) for i in range(6)]
   a1 = [c1.alloc_dram((256 if i == 1 else 64) << 20) for i in range(6)]
@@ -109,7 +109,7 @@ def run_benchmark(predictor, *, tp: int = 1, pos: int = 256):
       t0 = perf_counter()
       pred_us = predictor.cycles(p, params=pdict or None) / WALL_CLOCK_HZ
       pred_cpu_ms += (perf_counter() - t0) * 1000.0
-      cg = b.CommandGraph(cluster) if is_eth else b.CommandGraph()
+      cg = b.Queue(cluster) if is_eth else b.Queue()
       outs = []
       for ar in ((a0, a1) if is_eth else (a1,)):
         bound = [x.replace(mem=ar[i % 6].view(0, x.nbytes)) if isinstance(x, b.Buffer) else x for i, x in enumerate(args)]

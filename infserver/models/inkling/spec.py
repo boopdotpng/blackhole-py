@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 
-from tinybh import Tensor, bind_params, function, dtypes, nn, param
+from tinybh import dtypes
+from tinybh.verify import Tensor, function, nn
+from tinybh.verify.tg import bind_params, param
 
 D, H, KV, HD, REL, WINDOW = 2304, 24, 8, 128, 16, 1024
 E, K, F = 128, 8, 1152

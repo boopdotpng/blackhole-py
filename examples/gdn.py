@@ -42,7 +42,7 @@ def gdn_step_sfpu(g, state, q, k, v, gates):
     delta = beta * (v[index].read() - dot(old, k))
     new = old + delta * k
     next_state[index] = new
-    out[index] = dot(new, g.eval(q) if blocks > 1 else normalize(q[h].read()))
+    out[index] = dot(new, q if blocks > 1 else normalize(q[h].read()))
   return next_state, out
 
 
@@ -79,4 +79,4 @@ if __name__ == "__main__":
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--check", action="store_true")
   if parser.parse_args().check: check()
-  else: bh.kernel(gdn_step_sfpu, cores=CORES).explain(*SPECS)
+  else: print(bh.kernel(gdn_step_sfpu, cores=CORES).lower(*SPECS))

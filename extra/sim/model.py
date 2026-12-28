@@ -5,9 +5,9 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from tinybh.sim.graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_RELS
+from tinybh.sim.graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_COMM_KINDS, NUM_RELS
 
-MAGIC = b"BHGRAPH5"
+MAGIC = b"BHGRAPH6"
 DIR_RELS = 2 * NUM_RELS  # 5 forward + 5 backward
 
 
@@ -117,7 +117,7 @@ class CycleModel(nn.Module):
     p_loc = weights[:, 2]
     p_n0 = weights[:, 3]
     p_n1 = weights[:, 4]
-    is_comm = (x[:, 0] + x[:, 8] + x[:, 9] + x[:, 10] + x[:, 11] > 0.5).to(h.dtype)
+    is_comm = (x[:, :NUM_COMM_KINDS].sum(dim=-1) > 0.5).to(h.dtype)
 
     c_role = p_loc * torch.exp(3.5 * torch.tanh(z[:, 0] * 0.35)) + F.softplus(z[:, 4]) * torch.exp(3.0 * torch.tanh(z[:, 5] * 0.25)) * w_local
     a_noc = F.softplus(z[:, 6]) * w_local * is_comm

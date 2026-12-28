@@ -98,7 +98,7 @@ def collect(card, out, smoke, dual, validation):
       host = np.random.default_rng(42).uniform(-0.5, 0.5, (c, n, f, 16, 16)).astype(np.float32)
       x = b.Buffer.from_numpy(host, layout=b.TILED, device=card)
       prev = c, n, f
-    g = b.CommandGraph()
+    g = b.Queue()
     y = pipeline(c).specialize(depth=case["depth"], op=case["op"]).enqueue(g, x, timed=True)
     batch = g.compile()
     times = []
@@ -130,9 +130,10 @@ if __name__ == "__main__":
   ap.add_argument("--dual", action="store_true")
   ap.add_argument("--validation", action="store_true")
   args = ap.parse_args()
-  assert visible_cards()[1] == 1 and not b.VIZ
+  from tinybh.helpers import VIZ
+  assert visible_cards()[1] == 1 and not VIZ
   with open(args.output, "x") as out:
-    card = b.Card(1)
+    card = b.runtime.Card(1)
     try:
       assert len(card.workers) == 138
       collect(card, out, args.smoke, args.dual, args.validation)

@@ -8,11 +8,16 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import update_wrapper
 from math import prod
+from typing import Any, Callable, Iterator, TYPE_CHECKING, overload
 from tinybh.asm import S0, ZERO, Reg, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import dtypes
 from tinybh.runtime import P150, abi
 from tinybh.runtime.card import Workers
+
+if TYPE_CHECKING:
+  from tinybh.runtime.graph import Queue
+  from tinybh.runtime.grid import Grid
 from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, Port, Push, RemoteRead, Route, Send, Store
 from .ir import load_refs, opener_of, val
 from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
@@ -185,10 +190,11 @@ class ReplayCache:
 # **** Raw streams ****
 
 class RawLoop:
+  """Counted RV32 loop builder returned by `Stream.loop(n)` (usable as `for i in s.loop(n):` or `with s.loop(n) as i:`)."""
   def __init__(self, stream: Stream, n: int):
     self.s, self.n = stream, n
 
-  def __enter__(self):
+  def __enter__(self) -> Reg:
     s = self.s
     self.i, self.lim, self.top, self.end = s.vreg(), s.li(self.n), s.label(), s.label()
     s.emit(RInst("li", self.i, imm=0))
@@ -196,7 +202,7 @@ class RawLoop:
     s.lbl(self.top)
     return self.i
 
-  def __exit__(self, exc_type, *_):
+  def __exit__(self, exc_type: Any, *_: Any) -> None:
     if exc_type is not None: return
     s = self.s
     if s.role >= UNPACK: s.score.boundary()
@@ -204,31 +210,42 @@ class RawLoop:
     s.br("blt", self.i, self.lim, self.top)
     s.lbl(self.end)
 
-  def __iter__(self):
+  def __iter__(self) -> Iterator[Reg]:
     with self as i: yield i
 
 class Stream(RV32Builder):
-  def __init__(self, role: int, *, audit: bool = True):
+  """Per-RISC RV32 + Tensix assembler stream (`.brisc`, `.ncrisc`, `.trisc0`, `.trisc1`, `.trisc2` on `RawStreams`)."""
+  def __init__(self, role: int, *, audit: bool = True, parent: RawStreams | None = None):
     super().__init__()
-    self.role = role
+    self.role, self._parent = role, parent
     self.score = Scoreboard(role, self.word)
     self.audit = [] if audit else None
     self.ctrl_end = 0
     self.dma_dirty = False
 
-  def lbl(self, name: str): self.emit(RInst("label", label=name))
-  def fence(self): self.emit(RInst("fence"))
-  def j(self, target: str): self.emit(RInst("j", label=target))
-  def br(self, op: str, a, b, target: str): self.emit(RInst(op, rs1=a, rs2=b, label=target))
+  def lbl(self, name: str) -> None:
+    """Emit a branch target label."""
+    self.emit(RInst("label", label=name))
+  def fence(self) -> None:
+    """Emit an RV32 memory `fence` instruction."""
+    self.emit(RInst("fence"))
+  def j(self, target: str) -> None:
+    """Emit an unconditional jump to `target`."""
+    self.emit(RInst("j", label=target))
+  def br(self, op: str, a: Reg, b: Reg, target: str) -> None:
+    """Emit a conditional RV32 branch (`beq`, `bne`, `blt`, `bge`, `bltu`, `bgeu`) to `target`."""
+    self.emit(RInst(op, rs1=a, rs2=b, label=target))
 
   def bump(self, off: int, base: Reg = ZERO) -> tuple[Reg, Reg]:
+    """Load `base[off]`, increment by 1, store back, and return `(old, new)`."""
     old = self.ld(base, off)
     new = self.op("addi", old, imm=1)
     self.st(base, new, off)
     return old, new
 
   @contextmanager
-  def countdown(self, n: int, step: int = 1):
+  def countdown(self, n: int, step: int = 1) -> Iterator[None]:
+    """Emit a decrementing countdown loop running `ceil(n / step)` iterations."""
     cnt, top = self.vreg(), self.label()
     self.emit(RInst("li", cnt, imm=n))
     self.lbl(top)
@@ -236,7 +253,8 @@ class Stream(RV32Builder):
     self.emit(RInst("addi", cnt, cnt, imm=-step))
     self.br("blt", ZERO, cnt, top)
 
-  def finish_tensix(self, off: int = 4):
+  def finish_tensix(self, off: int = 4) -> None:
+    """Drain all in-flight Tensix units on this TRISC and synchronize with the PC buffer."""
     # A Tensix SEMWAIT can still be queued when the issuing RV32 is already reading L1.
     self.score.boundary(forget=())
     pc = self.li(cfg.PC_BUF)
@@ -247,43 +265,54 @@ class Stream(RV32Builder):
     if abi.KERNEL_CTRL <= addr < abi.KERNEL_CTRL + abi.CTRL_MAX:
       self.ctrl_end = max(self.ctrl_end, addr + size - abi.KERNEL_CTRL)
 
-  def word(self, w):
+  def word(self, w: tt.Tensix) -> None:
+    """Emit one validated Tensix instruction word directly onto this TRISC's instruction FIFO."""
     if self.role < UNPACK: raise ValueError("only TRISCs can issue Tensix instructions")
     if self.audit is None: validate(w)
     else: self.audit.append(w)
     self.words(tt.inline(int(w)))
 
-  def tx(self, *words): self.score.tx(*words)
-  def cfg(self, *settings): self.score.configure(*settings)
+  def tx(self, *words: tt.Tensix) -> None:
+    """Emit one or more Tensix instructions through the hazard scoreboard (auto-inserting STALLWAIT/SFPNOP)."""
+    self.score.tx(*words)
+  def cfg(self, *settings: cfg.Set) -> None:
+    """Write Tensix `cfg.*` ThreadConfig/Config register settings with automatic CFG stall insertion."""
+    self.score.configure(*settings)
 
-  def _transfer(self, ptr, offset, local, size: int, *, flag: int = 0, first: Reg | int = 0, rect: Reg = ZERO, rows: int = 1, pitch: int = 0):
-    desc = abi.KERNEL_CTRL + 80 * self.role
-    self._touch_ctrl(desc, 80)
+  def _transfer(self, ptr, offset, local, size: int, *, flag: int = 0, val: Reg | int = 0, rect: Reg = ZERO, rows: int = 1, pitch: int = 0):
     if flag: self._touch_ctrl(flag, 4)
-    def r(x): return self.li(x) if isinstance(x, int) else x
-    fields = (ptr, r(offset), ZERO, r(local), self.li(size), self.li(1), self.li(1), ZERO, self.li(flag), r(first),
-              rect, ZERO, ZERO, ZERO, self.li(rows if rows > 1 else 0), self.li(pitch), self.li(size if rows > 1 else 0))
-    for i, v in enumerate(fields): self.st(ZERO, v, desc + i * 4)
-    self.fence()
-    self.fw.stream(desc)
+    if rows <= 1 or pitch == size: rows, pitch, size = 1, 0, size * max(rows, 1)
+    self.fw.dma(ptr, offset, local, size, flag, val, rect, rows, pitch)
     self.dma_dirty = True
 
-  def read(self, arg: int, to: int, nbytes: int, *, off: int = 0, post_addr: int = 0, post_val: int = 0):
+  def read(self, arg: int, to: int, nbytes: int, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
+    """BRISC only: DMA `nbytes` from kernel argument `arg` (DRAM + `off`) into worker L1 address `to`."""
     if self.role != BRISC: raise ValueError("only BRISC/NCRISC can issue NoC transfers, use BRISC for reads")
-    self._transfer(self.op("addi", S0, imm=8 * arg), off, to, nbytes, flag=post_addr, first=post_val)
+    self._transfer(self.op("addi", S0, imm=8 * arg), off, to, nbytes, flag=post_addr, val=post_val)
 
-  def write(self, src: int, arg: int, nbytes: int, *, off: int = 0, post_addr: int = 0, post_val: int = 0):
+  def write(self, src: int, arg: int, nbytes: int, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
+    """NCRISC only: DMA `nbytes` from worker L1 address `src` out to kernel argument `arg` (DRAM + `off`)."""
     if self.role != NCRISC: raise ValueError("only BRISC/NCRISC can issue NoC transfers, use NCRISC for writes")
-    self._transfer(self.op("addi", S0, imm=8 * arg), off, src, nbytes, flag=post_addr, first=post_val)
+    self._transfer(self.op("addi", S0, imm=8 * arg), off, src, nbytes, flag=post_addr, val=post_val)
 
-  def signal(self, addr: int, value: int = 1):
+  def _flag_addr(self, tag) -> int:
+    if tag is None:
+      tag = "brisc->trisc0" if self.role in (BRISC, UNPACK) else "trisc2->ncrisc" if self.role in (PACK, NCRISC) else None
+      if tag is None: raise ValueError("pass tag= to signal/wait on TRISC1")
+    if isinstance(tag, int) and abi.KERNEL_CTRL <= tag < abi.KERNEL_CTRL + abi.CTRL_MAX: return tag
+    if self._parent is None: raise ValueError("raw address required outside RawStreams")
+    return self._parent._flag(tag)
+
+  def signal(self, value: int = 1, *, tag: Any = None) -> None:
+    """Drain this RISC's engines/DMA and store `value` into the shared L1 control flag named by `tag`."""
+    addr = self._flag_addr(tag)
     self._touch_ctrl(addr, 4)
     if self.role >= UNPACK: self.finish_tensix()
     else: self.fw.drain()
     self.st(ZERO, self.li(value), addr)
     self.fence()
 
-  def wait(self, addr: int, target: Reg | int = 1):
+  def _wait_addr(self, addr: int, target: Reg | int = 1):
     self._touch_ctrl(addr, 4)
     if self.role < UNPACK: self.fw.wait(addr, target)
     else:
@@ -293,32 +322,63 @@ class Stream(RV32Builder):
       self.br("blt", self.ld(ZERO, addr), tgt, top)
       self.fence()
 
-  def loop(self, n: int) -> RawLoop: return RawLoop(self, n)
+  def wait(self, target: Reg | int = 1, *, tag: Any = None) -> None:
+    """Spin until the shared L1 control flag named by `tag` reaches at least `target`."""
+    self._wait_addr(self._flag_addr(tag), target)
 
-  def assemble(self):
+  def loop(self, n: int) -> RawLoop:
+    """Return a counted RV32 loop (`for i in s.loop(n):`) yielding the loop index register `i`."""
+    return RawLoop(self, n)
+
+  def __getattr__(self, name: str) -> Any:
+    if name.isupper() and name != "O" and hasattr(tt, name) and callable(fn := getattr(tt, name)):
+      return lambda *args, **kw: self.tx(fn(*args, **kw))
+    raise AttributeError(name)
+
+  def assemble(self) -> tuple[bytes, list[str]]:
+    """Audit emitted Tensix instructions and assemble this stream into RV32 machine code + disassembly."""
     if self.audit is not None: check_words(self.audit)
     return assemble_rv32(self.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)
 
 class RawStreams:
+  """5-RISC raw assembler context passed to `@bh.raw_kernel`: `.brisc`, `.trisc0`, `.trisc1`, `.trisc2`, `.ncrisc`, `.l1()`."""
   def __init__(self):
-    self.brisc, self.ncrisc, self.unpack, self.math, self.pack = (Stream(i) for i in range(5))
+    self.brisc, self.ncrisc, self.trisc0, self.trisc1, self.trisc2 = (Stream(i, parent=self) for i in range(5))
+    self._l1_ptr = abi.DATA_BASE
+    self._flags: dict[object, int] = {}
 
-  def __iter__(self):
-    return iter((self.brisc, self.ncrisc, self.unpack, self.math, self.pack))
+  def l1(self, nbytes: int, *, align: int = 16) -> int:
+    """Bump-allocate `nbytes` of worker L1 scratch starting at `DATA_BASE` (0x16000) and return its L1 byte address."""
+    if nbytes <= 0 or align <= 0 or (align & (align - 1)): raise ValueError("invalid L1 allocation")
+    addr = (self._l1_ptr + align - 1) & ~(align - 1)
+    self._l1_ptr = addr + nbytes
+    return addr
 
-  def compile(self, *, cores: int, name: str = "", ctrl: int | None = None, scratch=(), grid=None):
-    from tinybh.helpers import VIZ
-    streams = tuple(self)
+  def _flag(self, tag) -> int:
+    if (addr := self._flags.get(tag)) is None:
+      addr = self._flags[tag] = abi.KERNEL_CTRL + 4 * len(self._flags)
+    return addr
+
+  def compile(self, *, cores: int, name: str = "", ctrl: int | None = None, scratch: tuple[int, ...] = (), grid: Grid | None = None) -> abi.Program:
+    """Assemble all 5 RISC streams into a launchable `Program` binary."""
+    from tinybh.helpers import DEBUG, VIZ
+    streams = (self.brisc, self.ncrisc, self.trisc0, self.trisc1, self.trisc2)
     ctrl = max(s.ctrl_end for s in streams) if ctrl is None else ctrl
     if not 1 <= cores <= 140 or not 0 <= ctrl <= abi.CTRL_MAX: raise ValueError("invalid cores or control size")
+    if not scratch and self._l1_ptr > abi.DATA_BASE: scratch = ((self._l1_ptr + 15) & ~15,) * cores
     built = tuple(s.assemble() for s in streams)
     prog = abi.Program.pack(tuple(b[0] for b in built), active=cores, name=name, ctrl=ctrl, scratch=scratch)
     if VIZ:
       from tinybh.tools.viz import record_raw_program
       record_raw_program(prog, grid=grid, assembly=tuple(b[1] for b in built))
+    if DEBUG:
+      print(f"raw_kernel {prog.name}: {prog.cores}c, {len(prog.image)} B, ctrl={prog.ctrl:#x}, L1 {prog.l1_end:#x}")
+      if int(DEBUG.value) >= 4:
+        from tinybh.tools.disasm import disassemble
+        for tab in disassemble(prog.image): print(f"\n[{tab['name']}]\n{tab['src']}")
     return prog
 
-def launch_config(grid, cores):
+def launch_config(grid: Grid | None, cores: int | Workers | None) -> tuple[Grid, int]:
   if isinstance(cores, Workers):
     if grid is not None and grid != cores.card.grid: raise ValueError("grid does not match the selected device")
     grid, cores = cores.card.grid, len(cores)
@@ -328,14 +388,21 @@ def launch_config(grid, cores):
   return grid, n
 
 class RawKernel:
-  """Low-level 5-stream escape hatch: function receives `s: RawStreams` (iterable as `b, n, u, m, p = s`), no global rebinding."""
-  def __init__(self, fn, *, cores=None, ctrl=None, scratch=()):
+  """Low-level 5-RISC escape hatch: `def fn(k: bh.RawStreams): k.brisc / k.trisc0 / k.trisc1 / k.trisc2 / k.ncrisc`."""
+  def __init__(self, fn: Callable[..., Any], *, cores: int | Workers | None = None, ctrl: int | None = None,
+               scratch: tuple[int, ...] = (), **options: Any):
     update_wrapper(self, fn)
-    self.fn, self.cores, self.ctrl, self.scratch = fn, cores, ctrl, scratch
+    self.fn, self.cores, self.ctrl, self.scratch, self.options = fn, cores, ctrl, scratch, options
 
-  def compile(self, *args, grid=None, cores=None, ctrl=None, scratch=None, **kwargs):
+  def specialize(self, **options: Any) -> RawKernel:
+    """Return a new `RawKernel` with compile-time keyword `options` bound."""
+    return RawKernel(self.fn, cores=self.cores, ctrl=self.ctrl, scratch=self.scratch, **(self.options | options))
+
+  def compile(self, *args: Any, grid: Grid | None = None, cores: int | Workers | None = None,
+              ctrl: int | None = None, scratch: tuple[int, ...] | None = None, **kwargs: Any) -> abi.Program:
+    """Run the raw builder and assemble all 5 RISC streams into a `Program` binary."""
     s = RawStreams()
-    self.fn(s, *args, **kwargs)
+    self.fn(s, *args, **(self.options | kwargs))
     grid, n = launch_config(grid, self.cores if cores is None else cores)
     return s.compile(
       cores=n, name=self.fn.__name__,
@@ -343,14 +410,33 @@ class RawKernel:
       scratch=self.scratch if scratch is None else scratch, grid=grid,
     )
 
-  def explain(self, *args, **kwargs):
-    from tinybh.tools.disasm import disassemble
-    prog = self.compile(*args, **kwargs)
-    print(f"{prog.name}: {prog.cores} core(s), {len(prog.image)} B, ctrl={prog.ctrl:#x}")
-    for tab in disassemble(prog.image): print(f"\n[{tab['name']}]\n{tab['src']}")
+  def enqueue(self, q: Queue, /, *args: Any, timed: bool = False) -> None:
+    """Compile and enqueue this raw kernel onto `q` with positional buffer/scalar kernargs."""
+    from tinybh.runtime.buffer import Buffer
+    from tinybh.runtime.cluster import get_card
+    card = next((a.card for a in args if isinstance(a, Buffer) and a.mem is not None), None) or get_card()
+    prog = self.compile(grid=card.grid)
+    kernargs = [a.mem if isinstance(a, Buffer) else a for a in args]
+    q.exec(card, prog, kernargs, timed=timed)
 
-def raw_kernel(fn=None, *, cores=None, ctrl=None, scratch=()):
-  return (lambda f: RawKernel(f, cores=cores, ctrl=ctrl, scratch=scratch)) if fn is None else RawKernel(fn, cores=cores, ctrl=ctrl, scratch=scratch)
+  def __call__(self, *args: Any) -> None:
+    """Execute this raw kernel eagerly (or record it into the active `@bh.jit`/`Queue.capture` queue)."""
+    from tinybh.runtime.graph import Queue, _capture
+    if (q := _capture.get()) is not None: return self.enqueue(q, *args)
+    q = Queue()
+    self.enqueue(q, *args)
+    q.compile().run(wait=True)
+
+@overload
+def raw_kernel(fn: Callable[..., Any], *, cores: int | Workers | None = None, ctrl: int | None = None,
+               scratch: tuple[int, ...] = (), **options: Any) -> RawKernel: ...
+@overload
+def raw_kernel(fn: None = None, *, cores: int | Workers | None = None, ctrl: int | None = None,
+               scratch: tuple[int, ...] = (), **options: Any) -> Callable[[Callable[..., Any]], RawKernel]: ...
+def raw_kernel(fn: Callable[..., Any] | None = None, *, cores: int | Workers | None = None, ctrl: int | None = None,
+               scratch: tuple[int, ...] = (), **options: Any) -> RawKernel | Callable[[Callable[..., Any]], RawKernel]:
+  """Decorator for low-level 5-RISC assembly kernels receiving a `RawStreams` context (`k.brisc`, `k.trisc0..2`, `k.ncrisc`)."""
+  return (lambda f: RawKernel(f, cores=cores, ctrl=ctrl, scratch=scratch, **options)) if fn is None else RawKernel(fn, cores=cores, ctrl=ctrl, scratch=scratch, **options)
 
 # **** Emitter ****
 
@@ -388,8 +474,8 @@ class Emitter(Stream):
     self.elses = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "ELSE"}
     # Regions that rotate Dst halves leave the offset register moved, so they put it back on the way out.
     self.staged = {o.scope[-1] for o in stream if o.kind == "SFPU" and self.p.placement[o.dst[0].id].depth == 2}
-    self.forwarded = {o.src[0].id for o in stream if o.kind == "COPY" and o.arg == "write"}
-    self.l1_written = {o.dst[0].id for o in stream if o.kind == "COPY" and o.arg == "l1_copy" and o.dst}
+    self.forwarded = {o.src[0].id for o in stream if o.kind == "DMA" and o.arg == "write"}
+    self.l1_written = {o.dst[0].id for o in stream if o.kind == "DMA" and o.arg == "l1_copy" and o.dst}
     for idx, op in enumerate(stream):
       if op.kind == "RANGE" and isinstance(trips := self._mop_trips(op, stream[idx + 1:self.ends[op.id]]), int):
         self.math_loops[stream[idx + 1].id] = trips
@@ -420,19 +506,19 @@ class Emitter(Stream):
           self.region(o, idx + 1, self.ends[o.id])
           idx = self.ends[o.id]
         case "SYNC": self.channel(o)
-        case "COPY" if isinstance(o.arg, Step):
+        case "SCALAR" if isinstance(o.arg, Step):
           # All RHSs see the old registers, including a bare reference in a swap.
           values = [self.scalar(x) for x in o.arg.values]
           regs = [self.indices[o.arg.opener, i] for i in range(len(values))]
           values = [self.op("mv", v) if v in regs[:i] else v for i, v in enumerate(values)]
           for reg, value in zip(regs, values):
             if reg != value: self.emit(RInst("mv", reg, value))
-        case "COPY" if isinstance(o.arg, Store):
+        case "SCALAR" if isinstance(o.arg, Store):
           self._drain_dma()
           addr, offset = self.word_addr(o.dst[0], o.arg.index)
           self.st(addr, self.scalar(o.arg.value), offset)
           self.fence()
-        case "COPY" if o.arg == "l1_copy":
+        case "DMA" if o.arg == "l1_copy":
           if o.src[0].id in self.l1_written: self._drain_dma()
           if (post := self._fused_post(o, idx)) is not None:
             flag = post.slot
@@ -441,21 +527,21 @@ class Emitter(Stream):
             idx += 1
           else: self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes)
           self.dma_dirty = True
-        case "COPY" if isinstance(o.arg, RemoteRead):
-          post = self._fused_post(o, idx)
-          _pull(self, self.scalar(o.arg.peer), self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes, post=post)
-          if post is not None: idx += 1
-        case "COPY" if isinstance(o.arg, Barrier):
-          self._drain_dma()
-          if isinstance(o.arg, Route): _route(self, o)
-          else: _barrier(self, o)
-        case "COPY" if isinstance(o.arg, Port): _port(self, o)
-        case "COPY" if not o.dma: emit_collective(self, o)
-        case "COPY":
+        case "DMA":
           if o.arg == "write" and o.src[0].id in self.l1_written: self._drain_dma()
           post = self._fused_post(o, idx)
           emit_dma(self, o, post=post)
           if post is not None: idx += 1
+        case "COMM" if isinstance(o.arg, RemoteRead):
+          post = self._fused_post(o, idx)
+          _pull(self, self.scalar(o.arg.peer), self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes, post=post)
+          if post is not None: idx += 1
+        case "COMM" if isinstance(o.arg, Barrier):
+          self._drain_dma()
+          if isinstance(o.arg, Route): _route(self, o)
+          else: _barrier(self, o)
+        case "COMM" if isinstance(o.arg, Port): _port(self, o)
+        case "COMM": emit_collective(self, o)
         case _ if isinstance(o.arg, InstPlan): self.emit_plan(o)
         case _: raise ValueError(f"unhandled {o.kind}")
       idx += 1
@@ -501,7 +587,7 @@ class Emitter(Stream):
       self.emit(RInst("li", i, imm=0))
     self.lbl(start)
     entry_dirty, branch_dirty = self.dma_dirty, False
-    async_ops = [k for k, b in enumerate(body) if b.dma or b.arg == "l1_copy" or isinstance(b.arg, (RemoteRead, Push))]
+    async_ops = [k for k, b in enumerate(body) if b.kind == "DMA" or isinstance(b.arg, (RemoteRead, Push))]
     if is_loop and r.bound.vmax > 1 and async_ops:
       if not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
     restore_dst = o.id in self.staged
@@ -582,7 +668,7 @@ class Emitter(Stream):
     self.fence()
     if not is_sig:
       target = seq if not c.credits else (self.op("addi", seq, imm=-c.credits) if c.credits <= 2048 else self.op("sub", seq, self.li(c.credits)))
-      self.wait(c.slot, target)
+      self._wait_addr(c.slot, target)
 
   # Loop fast paths: a whole loop as one MOP, or its addressing left to the hardware counters
 
@@ -591,7 +677,8 @@ class Emitter(Stream):
     if loop.arg.test is not None or loop.arg.scalars: return "the RV32 evaluates the loop state each trip"
     if len(body) != 1: return f"its body has {len(body)} ops in this process and a MOP repeats one"
     (b,), n = body, loop.arg.bound
-    if not (isinstance(b.arg, MatrixPlan) or (isinstance(b.arg, WidenPlan) and b.dst[0].rows == 16)):
+    if not (isinstance(b.arg, MatrixPlan) or (isinstance(b.arg, WidenPlan) and b.arg.kind in ("widen", "widen_b")
+                                              and b.dst[0].rows == 16 and len({w.word for w in b.arg.body[:-2]}) <= 1)):
       return "its body is not a matrix product or a full-face widen"
     width = len(b.arg.body) // (b.arg.fidelity if isinstance(b.arg, MatrixPlan) else 1)
     if width > tt.REPLAY_LEN + 1: return f"one trip is {width} words and REPLAY holds {tt.REPLAY_LEN}"
@@ -656,8 +743,9 @@ class Emitter(Stream):
       return False
     walks = []
     for o in ops:
+      if not o.src: return False
       x = o.src[0]
-      if x.rows != 16: return False
+      if x.rows != 16 or x.row_major: return False
       if x.pitch == 1 and not _depends(x.offset, r.index):
         walks.append((x, None))
         continue
@@ -726,7 +814,7 @@ class Emitter(Stream):
       z = zw.bind(self.row) if isinstance(zw, TX) else zw
       if z.ch0_z: reset.append(z)
       else: self.score.tx(z)
-      if self.p.placement[x.id].depth == 2 or (y.row_major and self.row(x) % 64): reset.append(src_w)
+      if self.p.placement[x.id].depth == 2 or y.row_major: reset.append(src_w)
       else: self.score.tx(src_w.bind(self.row))
       self.resident_bodies[o.id] = reset + packs
       return True
@@ -734,11 +822,15 @@ class Emitter(Stream):
     banks: set[str] = set()
     for o in ops:
       if not isinstance(o.arg, UnpackPlan) or (o.dst[0].space == "Dst" and len(ops) != 1) or o.dst[0].space in banks: return False
-      if o.src[0].id not in self.args or o.src[0].offset.op != "const": return False
+      if o.src and o.src[0].row_major and o.src[0].face_grid[-1] > 1 and o.src[0].rows > 1: return False
+      if o.src and (o.src[0].id not in self.args or o.src[0].offset.op != "const"): return False
       banks.add(o.dst[0].space)
     for o in ops:
       plan = o.arg
       self.score.configure(*plan.cfg)
+      if not o.src:
+        self.resident_bodies[o.id] = list(plan.body)
+        continue
       hdr = 5 if o.dst[0].space == "Dst" else 4
       *bases, zw, xy, xx = plan.body[:hdr]
       for b in bases: self.base(b.field, b.ref)
@@ -1003,13 +1095,12 @@ def _emit_multicast(e, o, first):
   return done
 
 def _pull(e, peer, src, dst, size, *, post=None, drain=False):
-  # The last two words of StreamDesc are flags and dims_ptr. Keep the tile address separate.
   ptr = e.credit_slots["pull"]
   e.st(ZERO, src, ptr)
   e.st(ZERO, e.op("or", peer, e.li(1 << 30)), ptr + 4)
   flag = post.slot if post else 0
-  first = e.bump(flag + 8)[0] if flag else ZERO
-  e._transfer(e.li(ptr), ZERO, dst, size, flag=flag, first=first)
+  val = e.bump(flag + 8)[1] if flag else ZERO
+  e._transfer(e.li(ptr), ZERO, dst, size, flag=flag, val=val)
   if drain: e._drain_dma()
 
 def _port(e, o):
@@ -1047,7 +1138,7 @@ def emit_dma(e, o, post=None):
   rows = remote.tiles[0] if remote.row_pitch else 1
   size = local.nbytes // rows
   e._transfer(e.op("addi", S0, imm=e.args[remote.id]), e.scalar(remote.offset * remote.stride), e.address(local), size,
-              flag=flag, first=first, rect=e.scalar(group.rect) if group else ZERO, rows=rows, pitch=remote.row_pitch * remote.stride)
+              flag=flag, val=seq, rect=e.scalar(group.rect) if group else ZERO, rows=rows, pitch=remote.row_pitch * remote.stride)
   if group:
     e.scalar_stack.pop()
     e.lbl(done)
@@ -1104,10 +1195,11 @@ def _copy_l1_words(e, dst_reg, src_reg, nbytes: int):
 
 def emit_collective(e, o):
   e._drain_dma()
+  src, dst = o.src[0], o.dst[0]
+  if o.arg == "exchange": return e.fw.exchange(e.address(src), e.address(dst), src.nbytes)
   flag = e.credit_slots[o.id]
   credit = flag + 16
   first, seq = e.bump(flag + 8)
-  src, dst = o.src[0], o.dst[0]
   match o.arg:
     case Multicast() as g:
       def prep():
@@ -1140,8 +1232,6 @@ def emit_collective(e, o):
         e.fw.drain()
         e.fw.atomic(flag, e.scalar(g.root | (1 << 24)))
       with e.when(is_root): e.fw.wait(flag, e.op("mul", seq, e.li(g.count)))
-    case _:
-      e.fw.exchange(e.address(src), e.address(dst), src.nbytes, e.p.cores, flag)
 
 # **** Program assembly ****
 
@@ -1156,7 +1246,7 @@ def emit(p):
   if any(isinstance(o.arg, (Port, RemoteRead)) for o in p.ops): credit_slots["pull"] = alloc(16)
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
-    if o.kind != "COPY" or isinstance(o.arg, (Step, Store, RemoteRead)) or o.arg == "l1_copy": continue
+    if o.kind not in ("DMA", "COMM") or isinstance(o.arg, RemoteRead) or o.arg == "l1_copy": continue
     if isinstance(o.arg, Port):
       key = o.arg.buffers(o)[0].id
       if key not in ports: ports[key] = alloc(16 * max(len(o.arg.sources), len(o.arg.targets)))
@@ -1167,11 +1257,11 @@ def emit(p):
       continue
     calls = prod(trips.get(i, 1) for i in o.scope)
     size = o.src[0].nbytes * calls
-    if not o.dma:
-      credit_slots[o.id] = alloc(32)
+    if o.kind == "COMM":
       if o.arg == "exchange":
         if ex_size and ex_size != o.src[0].nbytes: raise ValueError("all exchanges in a kernel must have the same byte size")
         ex_size, ex_rounds = o.src[0].nbytes, ex_rounds + calls
+      else: credit_slots[o.id] = alloc(32)
     elif isinstance(o.arg, Multicast):
       credit_slots[o.id] = alloc(16 * (1 + p.placement[o.dst[0].id].depth))
       traffic[o.role] += (size // (1 + o.arg.peers.vmax)) * 348
@@ -1181,7 +1271,9 @@ def emit(p):
   emitters = [Emitter(p, i, credit_slots, trips) for i in range(len(p.streams))]
   code, asm = zip(*(e.run(s) for e, s in zip(emitters, p.streams)))
   end = max((s.end for s in p.placement.values() if s.output is None), default=abi.DATA_BASE)
-  flags = (abi.PROG_READ_PORTS if traffic[0] > traffic[1] else 0) | (abi.PROG_EXCHANGE if ex_rounds else 0)
+  flags = ((abi.PROG_DMA_ONLY if not any(p.streams[2:]) else 0)
+           | (abi.PROG_READ_PORTS if traffic[0] > traffic[1] else 0)
+           | (abi.PROG_EXCHANGE if ex_rounds else 0))
   binary = abi.Program.pack(
     code, name=p.name, active=p.cores, ctrl=ctrl - abi.KERNEL_CTRL,
     flags=flags, exchange=(ex_size, ex_rounds), scratch=(max(abi.DATA_BASE, end),) * p.cores,

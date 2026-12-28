@@ -10,7 +10,7 @@ ABI, _GP_VAL = rv32.REG_NAMES, abi.KERNEL_CTRL + 0x800
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
 FW_CALLS, _CALL_WRITES = {a: s.name for a, s in SERVICES.items()}, {r.idx for r in CALL_CLOBBERS}
 _CORE_SYMS = ("CORE_X", "CORE_Y", "CORE_ID")
-_L1_NAMES = {getattr(abi, k): k for k in (*_CORE_SYMS, "CORE_NOC", "GRID_X", "GRID_Y", "NUM_WORKERS", "CP_NOC",
+_L1_NAMES = {getattr(abi, k): k for k in (*_CORE_SYMS, "CORE_NOC", "CP_NOC",
                                           "NCRISC_GO", "WORK_READY", "STEP_EPOCH", "TRISC_BOOT")}
 _NOC_REG_NAMES, _LREG_CONST = {0x40: "CMD_CTRL", 0x64: "CMD_BUF_AVAIL"}, {8: "0.8373", 9: "0", 10: "1", 11: "-1"}
 _CMP = {"beq": "==", "bne": "!=", "blt": "<", "bge": ">=", "bltu": "<u", "bgeu": ">=u"}
@@ -51,7 +51,7 @@ def fmt_tensix(t:tensix.Tensix) -> tuple[str, str|None]:
     note = f"cfg[{t.word}{f'..{t.word + 3}' if t.wide else ''}] = gpr[{t.gpr}]" + (f": {names}" if names else "")
   elif op == T.RDCFG: note = f"gpr[{t.gpr}] = cfg[{t.word}]" + (f": {fs}" if (fs := cfg_fields(cfg.Space.CONFIG, t.word)) else "")
   elif op in (T.SFPMAD, T.SFPADD, T.SFPMUL):
-    m, a, b, c = t.mode, "L[L7]" if t.mode & 4 else _lreg(t.a), _lreg(t.b), _lreg(t.c)
+    m, a, b, c = t.mode, "L[L7]" if t.mode & 4 else _lreg(t.src_a), _lreg(t.src_b), _lreg(t.src_c)
     prod = b if a == "1" else a if b == "1" else f"{a}*{b}"
     note = f"{'L[L7]' if m & 8 else _lreg(t.dest)} = {'-' if m & 1 else ''}{prod}" + (f" {'-' if m & 2 else '+'} {c}" if c != "0" or m & 2 else "")
   elif op in (T.SFPMULI, T.SFPADDI):
@@ -187,18 +187,21 @@ def _noc_note(role:str, call:int, regs:_Regs) -> str|None:
   if call == abi.FW_WAIT:
     return "drain NoC" if arg(0) == 0 else (f"wait {c} >= {val(1)}" if (c := ctrl(0)) is not None else None)
   if call == abi.FW_ATOMIC:
-    m = "posted add" if arg(3) == 0 else "fetch-add" if arg(3) is not None else "atomic add"
-    return f"{m} {val(2)} to {ctrl(0) or 'a0'} (coord_niu={val(1)})"
+    m = "posted +1" if arg(2) == 0 else "fetch-add +1" if arg(2) is not None else "atomic +1"
+    return f"{m} to {ctrl(0) or 'a0'} (coord_niu={val(1)})"
   if call == abi.FW_BCAST and arg(1) is not None:
     c = ctrl(3)
     if arg(1) == 0: return f"barrier release ({c}={val(4)})" if c else "barrier release"
     parts = [x for x in (regs.sym.get(_A0), f"post {c}={val(4)}" if c else None) if x]
     return f"multicast {val(1)} B from L1" + (f" ({', '.join(parts)})" if parts else "")
   if role not in ("BRISC", "NCRISC"): return None
-  if call == abi.FW_STREAM:
-    return f"NoC stream {'DRAM -> L1' if role == 'BRISC' else 'L1 -> DRAM or NoC1 multicast read'}, {val(1)} stream(s) @ {ctrl(0) or 'a0'}"
+  if call == abi.FW_DMA:
+    direction = "DRAM -> L1" if role == "BRISC" else "L1 -> DRAM or NoC1 multicast read"
+    sr, pitch = arg(3), arg(7)
+    size = f"{sr >> 20}x{sr & 0xFFFFF} B" if sr is not None and pitch else f"{val(3)} B"
+    return f"NoC DMA {direction}, {size} @ {ctrl(0) or 'a0'}"
   if call == abi.FW_SEND: return f"NoC send {val(3)} B to tile {val(0)}"
-  return f"ERISC exchange {val(2)} B ({val(3)} workers)" if call == abi.FW_EXCHANGE else None
+  return f"ERISC exchange {val(2)} B" if call == abi.FW_EXCHANGE else None
 
 class _Macros:
   def __init__(self): self.templates, self.seqs, self.upper, self.bits = {}, {}, {}, None

@@ -386,11 +386,11 @@ class SfpuConfig(Tensix):
     return f"SFPCONFIG unsupported target={self.target}" if self.target in (9, 10) else None
 
 class SfpuMad(Tensix):
-  a: LReg | int = bits[23:16]; b: LReg | int = bits[15:12]; c: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
+  src_a: LReg | int = bits[23:16]; src_b: LReg | int = bits[15:12]; src_c: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
   @property
-  def lreg_reads(self) -> int: return (1 << int(self.a)) | (1 << int(self.b)) | (1 << int(self.c))
+  def lreg_reads(self) -> int: return (1 << int(self.src_a)) | (1 << int(self.src_b)) | (1 << int(self.src_c))
 
 class SfpuImm16(Tensix):
   imm: int = bits[23:8]; dest: LReg | int = bits[7:4]; mode: int = bits[3:0]
@@ -461,12 +461,12 @@ class SfpuCast(Tensix):
   def lreg_reads(self) -> int: return 1 << int(self.src)
 
 class SfpuStochRnd(Tensix):
-  rounding: int = bits[23:21]; imm: int = bits[20:16]; b: LReg | int = bits[15:12]; src: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]
+  rounding: int = bits[23:21]; imm: int = bits[20:16]; src_b: LReg | int = bits[15:12]; src: LReg | int = bits[11:8]; dest: LReg | int = bits[7:4]
   mode: int = bits[3:0]
   @property
   def lreg_writes(self) -> int: return 1 << int(self.dest)
   @property
-  def lreg_reads(self) -> int: return (1 << int(self.src)) | (1 << int(self.b))
+  def lreg_reads(self) -> int: return (1 << int(self.src)) | (1 << int(self.src_b))
 
 # ---- Fast opcode lookup tables ----
 

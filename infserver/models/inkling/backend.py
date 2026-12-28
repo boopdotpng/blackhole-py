@@ -1,6 +1,6 @@
 """Inkling 2 Mini v4 `ModelBackend` adapter for `infserver`.
 
-Uses pre-compiled v4 `CommandGraph`s for decode/prefill/head/reset (supporting TP=1 and TP=2
+Uses pre-compiled v4 `Queue`s for decode/prefill/head/reset (supporting TP=1 and TP=2
 and optional `--bfp8`), token-by-token prefill until v4 chunked prefill kernels land, and
 `Card.copy_host` state snapshots for 3-tier RAM/SSD prefix caching.
 """
@@ -9,10 +9,9 @@ import struct
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
-from tinybh import CommandGraph, Param
+from tinybh.runtime import Param, Queue
 from infserver.backend import ModelBackend, StateBlob, StreamParser
 from infserver.models.common import (
-  OfflineGraph,
   gather_d2h_ranks,
   plan_fixed_chunks,
   safe_argmax,
@@ -62,28 +61,28 @@ class InklingBackend(ModelBackend):
 
     pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
     if offline:
-      bg = OfflineGraph(self.model.l1_floor)
+      bg = Queue(stage="emit", l1_floor=self.model.l1_floor)
       self.model.body(bg, pos_p)
       self._body_run: Any = bg
 
-      hg = OfflineGraph(bg.l1_floor)
+      hg = Queue(stage="emit", l1_floor=bg.l1_floor)
       self.model.head(hg, pos_p)
       self._head_run: Any = hg
 
-      cg = OfflineGraph(hg.l1_floor)
+      cg = Queue(stage="emit", l1_floor=hg.l1_floor)
       self.model.build_reset_caches(cg)
       self._clear_run: Any = cg
       self.model.l1_floor = cg.l1_floor
     else:
-      bg = CommandGraph(self.model.cluster)
+      bg = Queue(self.model.cluster)
       self.model.body(bg, pos_p)
       self._body_run = bg.compile()
 
-      hg = CommandGraph(self.model.cluster)
+      hg = Queue(self.model.cluster)
       self.model.head(hg, pos_p)
       self._head_run = hg.compile()
 
-      cg = CommandGraph(self.model.cluster)
+      cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
 

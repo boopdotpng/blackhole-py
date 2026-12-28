@@ -27,7 +27,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
       nb, _, K, _ = W.tiles
       out = graph.dram((nb, 4, 1, 16), dt_o)
       grp = graph.core.all if (hoist_mcast and cores > 1) else None
-      x_l1 = (x.multicast(to=grp) if grp else x.read())
+      x_l1 = (x.mcast(to=grp) if grp else x.read())
       for j in graph.shard(nb):
         g, u = b.zeros((4, 1, 16)), b.zeros((4, 1, 16))
         for s, state in graph.loop(K // slab, carry=dict(g=g, u=u)):
@@ -54,7 +54,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
       nb, K, _ = W.tiles
       out = res
       grp = graph.core.all if (hoist_mcast and cores > 1) else None
-      x_l1 = (x.multicast(to=grp) if grp else x.read())
+      x_l1 = (x.mcast(to=grp) if grp else x.read())
       for j in graph.shard(nb):
         acc = b.zeros((4, 1, 16))
         for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
@@ -103,7 +103,7 @@ def _make_gemv_bench(cores, w_dt, out_dt, slab, fidelity, stages, mode, hoist_mc
     nb, K, _ = W.tiles
     out = graph.dram((nb, 4, 1, 16), dt_o)
     grp = graph.core.all if (hoist_mcast and cores > 1) else None
-    x_l1 = (x.multicast(to=grp) if grp else x.read())
+    x_l1 = (x.mcast(to=grp) if grp else x.read())
     for j in graph.shard(nb):
       acc = b.zeros((4, 1, 16))
       for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
@@ -196,7 +196,8 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
     @b.kernel(cores=cores)
     def wu_zero(graph, buf):
       out = buf
-      z = graph.eval(b.zeros((faces, face_rows, 16))).pack(dtype=d)
+      z = graph.l1((faces, face_rows, 16), d)
+      z[...] = b.zeros((faces, face_rows, 16))
       for i in graph.shard(buf.tiles[0]):
         out[i] = z
       return out
@@ -206,7 +207,8 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
     @b.kernel(cores=cores)
     def wu_fill(graph, buf):
       out = graph.dram((*buf.tiles, face_rows, 16), d)
-      z = graph.eval(b.full((faces, face_rows, 16), 0.5)).pack(dtype=d)
+      z = graph.l1((faces, face_rows, 16), d)
+      z[...] = b.full((faces, face_rows, 16), 0.5)
       for i in graph.shard(buf.tiles[0]):
         out[i] = z
       return out
@@ -216,7 +218,7 @@ def _make_write_update(cores, mode, dt, face_rows, faces, stages):
   @b.kernel(cores=cores)
   def wu_rmw(graph, buf, w):
     out = buf
-    w_l1 = (w.multicast() if cores > 1 else w.read())
+    w_l1 = (w.mcast() if cores > 1 else w.read())
     for i in graph.shard(buf.tiles[0]):
       cur = buf[i].read(depth=stages)
       out[i] = (cur * w_l1 + 0.125).pack(dtype=d)
@@ -308,8 +310,8 @@ def _make_runtime_bench(cores, kind, w_dt, stages, n_exp):
     def scalar_moe(graph, x, W, ids):
       K = W.tiles[1]
       out = graph.dram((cores, 4, 1, 16), dtypes.f32)
-      x_l1 = (x.multicast() if cores > 1 else x.read())
-      id_l1 = (ids[0].multicast() if cores > 1 else ids[0].read())
+      x_l1 = (x.mcast() if cores > 1 else x.read())
+      id_l1 = (ids[0].mcast() if cores > 1 else ids[0].read())
       acc = b.zeros((4, 1, 16))
       for ei in range(n_exp):
         exp_id = id_l1.scalar(ei)
@@ -449,7 +451,7 @@ def _make_eth_bench(cores, kind, dt, w_dt, face_rows, faces, rounds, stages, sla
     K = W.tiles[1]
     out = res
     c = graph.core.id
-    x_l1 = (x.multicast() if cores > 1 else x.read())
+    x_l1 = (x.mcast() if cores > 1 else x.read())
     acc = b.zeros((4, 1, 16))
     for s, state in graph.loop(K // slab, carry=dict(acc=acc)):
       acc = state.acc
@@ -652,7 +654,7 @@ def collect(out, groups_list):
   single = [g for g in groups_list if not g[0].get("multi_card")]
   multi = [g for g in groups_list if g[0].get("multi_card")]
 
-  cluster = b.get_cluster()
+  cluster = b.runtime.get_cluster()
   c0, c1 = cluster.cards[:2]
   a0 = [c0.alloc_dram((512 if i == 1 else 128) << 20) for i in range(7)]
   a1 = [c1.alloc_dram((512 if i == 1 else 128) << 20) for i in range(7)]
@@ -669,7 +671,7 @@ def collect(out, groups_list):
 
   def run_one(r, is_multi):
     k, args, kw = params(r)
-    cg = b.CommandGraph(cluster) if is_multi else b.CommandGraph()
+    cg = b.Queue(cluster) if is_multi else b.Queue()
     outs_all = []
     target_arenas = (a0, a1) if is_multi else (a1,)
     for ar in target_arenas:
@@ -732,6 +734,7 @@ if __name__ == "__main__":
         encode(lower(r), params=r.get("params") or None)
     print("OFFLINE UNIVERSAL LOWER + ENCODE OK!", flush=True)
   else:
-    assert not b.VIZ
+    from tinybh.helpers import VIZ
+    assert not VIZ
     with open(args.output, "x") as f:
       collect(f, gs)
