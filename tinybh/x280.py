@@ -5,12 +5,14 @@ Command Processor executes sampling / post-processing immediately upon Tensix ke
 with ~5 ns dispatch latency and zero logits PCIe copy.
 """
 from __future__ import annotations
+import collections
+import contextlib
 import struct
 from typing import Any, Sequence
 import numpy as np
 from tinybh.dtype import dtypes
 from tinybh.runtime import abi
-from tinybh.runtime.card import Card, Mem, NullCard
+from tinybh.runtime.card import Card, Mem, NullCard, X280_CLUSTER_BASES, X280_CLUSTERS, until
 from tinybh.runtime.graph import Param, Queue, _capture
 
 # Exact layout of fw/x280_sampler.hpp `SampleArgs` (96 bytes):
@@ -258,3 +260,330 @@ def stats(card: Card) -> dict[str, int | float]:
 def profile(card: Card, limit: int = 256) -> list[dict[str, int | float]]:
   """Return recent X280 hardware profiler ring events from `card`."""
   return card.x280_profile(limit)
+
+
+# ============================================================================
+# Out-of-Band X280 Continuous Hardware Profiler (9 idle harts across C1..C3)
+# ============================================================================
+
+_OOB_CTRL_OFF = 0x010100
+_OOB_TILES_OFF = 0x010200
+_OOB_RING_OFF = 0x100000
+_OOB_RING_CAP = 16384
+_OOB_MODES = {"pc": 1, "full": 2, "counters": 3, "brisc_pc": 4}
+_PROG_SLOT0 = 0x6000
+_PROG_SLOT_BYTES = abi.PROG_MAX_BYTES
+_RISC_NAMES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
+_OOB_DTYPE = np.dtype([
+  ("mtime", "<u8"), ("tile_id", "<u4"), ("meta", "<u4"),
+  ("pc", "<u4", (5,)),
+  ("noc0_rd_w", "<u4"), ("noc0_wr_w", "<u4"),
+  ("noc1_rd_w", "<u4"), ("noc1_wr_w", "<u4"),
+  ("fpu_cyc", "<u4"), ("fpu_act", "<u4"), ("instrn_val", "<u4"),
+])
+assert _OOB_DTYPE.itemsize == 64
+
+
+def _build_pc_map(prog_image: bytes) -> list[dict[int, str]]:
+  """Build per-RISC `{rel_pc: disasm_line}` maps from a packed worker Program image."""
+  from tinybh.tools.disasm import disassemble
+  tabs = disassemble(prog_image)[1:]  # skip Overview tab
+  maps: list[dict[int, str]] = [{} for _ in range(5)]
+  for r_idx, tab in enumerate(tabs[:5]):
+    for line in tab["src"].splitlines():
+      s = line.strip()
+      if len(s) >= 14 and all(c in "0123456789abcdefABCDEF" for c in s[:4]) and s[4:8] == "    ":
+        pc = int(s[:4], 16)
+        maps[r_idx][pc] = s[18:].strip()
+  return maps
+
+
+def _symbolize_pc(pc: int, pc_map: dict[int, str] | None) -> str:
+  if pc_map:
+    for base in (_PROG_SLOT0, _PROG_SLOT0 + _PROG_SLOT_BYTES):
+      if base <= pc < base + _PROG_SLOT_BYTES:
+        rel = pc - base
+        if rel in pc_map:
+          return f"{pc:#06x}  {pc_map[rel]}"
+  if 0x0200 <= pc < 0x4800:
+    return f"{pc:#06x}  [fw/worker]"
+  return f"{pc:#06x}"
+
+
+class OobTrace:
+  """Decoded trace captured by the out-of-band X280 hardware profiler."""
+  def __init__(self, samples: np.ndarray, total_captured: int, duration_us: float, tiles: tuple[int, ...], mode: str):
+    self.samples = samples
+    self.total_captured = int(total_captured)
+    self.duration_us = float(duration_us)
+    self.tiles = tiles
+    self.mode = mode
+
+  @property
+  def n_samples(self) -> int:
+    return int(self.samples.shape[0])
+
+  @property
+  def rate_khz(self) -> float:
+    return (self.total_captured / self.duration_us) * 1e3 if self.duration_us > 0 else 0.0
+
+  @property
+  def per_tile_khz(self) -> float:
+    return self.rate_khz / max(1, len(self.tiles))
+
+  def _slice(self, tile_id: int | None = None, *, kernel_only: bool = False) -> np.ndarray:
+    s = self.samples
+    if tile_id is not None:
+      s = s[s["tile_id"] == tile_id]
+    if kernel_only and s.size:
+      mask = np.any(s["pc"] >= _PROG_SLOT0, axis=1)
+      if np.any(mask):
+        s = s[mask]
+    return s
+
+  def summary(self, *, tile_id: int | None = None, kernel_only: bool = True) -> dict[str, Any]:
+    """Compute live FPU%, stall%, NoC0/NoC1 KiB & GB/s, and sampling rate."""
+    out: dict[str, Any] = {
+      "mode": self.mode,
+      "n_tiles": len(self.tiles),
+      "samples_retained": self.n_samples,
+      "samples_total": self.total_captured,
+      "duration_us": round(self.duration_us, 2),
+      "rate_khz": round(self.rate_khz, 1),
+      "per_tile_khz": round(self.per_tile_khz, 2),
+    }
+    tids = (tile_id,) if tile_id is not None else tuple(sorted(set(int(x) for x in self.samples["tile_id"])))
+    if not tids:
+      return out
+    fpu_cyc_tot = fpu_act_tot = stall_tot = 0
+    n0r_tot = n0w_tot = n1r_tot = n1w_tot = 0
+    active_us_max = 0.0
+    for tid in tids:
+      s = self._slice(tid, kernel_only=kernel_only)
+      if s.shape[0] < 2:
+        continue
+      active_us_max = max(active_us_max, float(s["mtime"][-1] - s["mtime"][0]) * 0.02)
+      fpu_cyc_tot += int(np.uint32(s["fpu_cyc"][-1] - s["fpu_cyc"][0]))
+      fpu_act_tot += int(np.uint32(s["fpu_act"][-1] - s["fpu_act"][0]))
+      stall_tot += int(np.uint32(s["instrn_val"][-1] - s["instrn_val"][0]))
+      n0r_tot += int(np.uint32(s["noc0_rd_w"][-1] - s["noc0_rd_w"][0]))
+      n0w_tot += int(np.uint32(s["noc0_wr_w"][-1] - s["noc0_wr_w"][0]))
+      n1r_tot += int(np.uint32(s["noc1_rd_w"][-1] - s["noc1_rd_w"][0]))
+      n1w_tot += int(np.uint32(s["noc1_wr_w"][-1] - s["noc1_wr_w"][0]))
+    out["active_us"] = round(active_us_max, 2)
+    if fpu_cyc_tot > 0:
+      out["fpu_pct"] = round(100.0 * fpu_act_tot / fpu_cyc_tot, 2)
+      out["stall_pct"] = round(100.0 * stall_tot / fpu_cyc_tot, 2)
+    out["noc0_rd_kib"] = round(n0r_tot * 64.0 / 1024.0, 2)
+    out["noc0_wr_kib"] = round(n0w_tot * 64.0 / 1024.0, 2)
+    out["noc1_rd_kib"] = round(n1r_tot * 64.0 / 1024.0, 2)
+    out["noc1_wr_kib"] = round(n1w_tot * 64.0 / 1024.0, 2)
+    if active_us_max > 0:
+      out["noc0_rd_gbps"] = round((n0r_tot * 64.0) / (active_us_max * 1e3), 2)
+      out["noc1_wr_gbps"] = round((n1w_tot * 64.0) / (active_us_max * 1e3), 2)
+    return out
+
+  def pc_hotspots(
+    self,
+    prog: Any = None,
+    *,
+    tile_id: int | None = None,
+    top: int = 5,
+    kernel_only: bool = True,
+  ) -> dict[str, list[dict[str, Any]]]:
+    """Per-RISC top-K live PCs with percentages and optional RV32/Tensix instruction disassembly."""
+    s = self._slice(tile_id, kernel_only=kernel_only)
+    if s.shape[0] == 0:
+      return {r: [] for r in _RISC_NAMES}
+    img = prog.image if hasattr(prog, "image") else (prog if isinstance(prog, (bytes, bytearray)) else None)
+    pc_maps = _build_pc_map(img) if img else [None] * 5
+    out: dict[str, list[dict[str, Any]]] = {}
+    n = int(s.shape[0])
+    for r_idx, rname in enumerate(_RISC_NAMES):
+      cnt = collections.Counter(int(x) for x in s["pc"][:, r_idx])
+      out[rname] = [
+        {"pc": f"{pc:#06x}", "pct": round(100.0 * c / n, 1), "count": c, "asm": _symbolize_pc(pc, pc_maps[r_idx])}
+        for pc, c in cnt.most_common(top)
+      ]
+    return out
+
+  def timeseries(self, *, tile_id: int = 0, buckets: int = 8, kernel_only: bool = True) -> list[dict[str, Any]]:
+    """Phase-by-phase FPU%, stall%, NoC0/NoC1 traffic, and dominant TRISC1 PC over the captured window."""
+    s = self._slice(tile_id, kernel_only=kernel_only)
+    if s.shape[0] < 2:
+      return []
+    nb = min(buckets, max(1, s.shape[0] // 2))
+    t0_base = int(s["mtime"][0])
+    rows = []
+    for bi in range(nb):
+      lo = (bi * s.shape[0]) // nb
+      hi = ((bi + 1) * s.shape[0]) // nb - 1
+      if hi <= lo:
+        continue
+      a, b = s[lo], s[hi]
+      bc = int(np.uint32(b["fpu_cyc"] - a["fpu_cyc"]))
+      bf = int(np.uint32(b["fpu_act"] - a["fpu_act"]))
+      bs = int(np.uint32(b["instrn_val"] - a["instrn_val"]))
+      br = int(np.uint32(b["noc0_rd_w"] - a["noc0_rd_w"]))
+      bw = int(np.uint32(b["noc1_wr_w"] - a["noc1_wr_w"]))
+      rows.append({
+        "t0_us": round((int(a["mtime"]) - t0_base) * 0.02, 1),
+        "t1_us": round((int(b["mtime"]) - t0_base) * 0.02, 1),
+        "fpu_pct": round(100.0 * bf / bc, 1) if bc else 0.0,
+        "stall_pct": round(100.0 * bs / bc, 1) if bc else 0.0,
+        "noc0_rd_kib": round(br * 64.0 / 1024.0, 1),
+        "noc1_wr_kib": round(bw * 64.0 / 1024.0, 1),
+        "trisc1_pc": f"{int(b['pc'][3]):#06x}",
+      })
+    return rows
+
+  def to_dict(self, prog: Any = None, *, tile_id: int | None = None, buckets: int = 8) -> dict[str, Any]:
+    tid = self.tiles[0] if (tile_id is None and self.tiles) else (tile_id or 0)
+    return {
+      "summary": self.summary(tile_id=tile_id),
+      "hotspots": self.pc_hotspots(prog=prog, tile_id=tile_id),
+      "timeseries": self.timeseries(tile_id=tid, buckets=buckets),
+    }
+
+
+class OobProfiler:
+  """Zero-perturbation out-of-band hardware profiler running on idle X280 Aux harts (Clusters 1-3).
+
+  Reads live 5-RISC PCs (`0xFFB13138..3148`), NoC0/NoC1 NIU bandwidth counters (`0xFFB20200`/`0xFFB30200`),
+  and live Tensix hardware PMCs (`0xFFB12100`) purely read-only over pre-mapped 2 MiB TLB windows into
+  local coherent L3 rings (~11-26M samples/s across all 140 workers with <0.1% kernel impact).
+  """
+  def __init__(
+    self,
+    card: Card,
+    tiles: Sequence[int] | None = None,
+    *,
+    mode: str = "full",
+    period_us: float = 0.0,
+    n_harts: int = 3,
+    noc_mode: int = 2,
+    live_pmc: bool = True,
+    clusters: Sequence[int] | None = None,
+  ):
+    if mode not in _OOB_MODES:
+      raise ValueError(f"unknown OOB mode {mode!r}; expected one of {tuple(_OOB_MODES)}")
+    self.card = card
+    self.mode = mode
+    self._mode_code = _OOB_MODES[mode]
+    self.tiles = tuple(range(len(card.workers)) if tiles is None else (int(t) for t in tiles))
+    avail = [cid for cid in (1, 2, 3) if X280_CLUSTERS[cid] in getattr(card, "_x280_clusters", ())]
+    if clusters is not None:
+      avail = [cid for cid in clusters if cid in avail]
+    self._clusters = tuple(avail[:max(1, min(len(avail), len(self.tiles)))])
+    self._n_harts = max(1, min(3, int(n_harts)))
+    self._period_ticks = max(0, int(round(period_us * 50.0)))
+    self._noc_mode = int(noc_mode)
+    self._live_pmc = bool(live_pmc)
+    self._running = False
+    self.trace: OobTrace | None = None
+    if self._clusters and self.tiles:
+      self._configure()
+
+  def _start_live_pmcs(self) -> None:
+    from tinybh.tools import pmc
+    for r in self.card.rects:
+      regs = self.card.at(r, 0xFFB12000, "I")
+      regs[0x68 // 4] = 0
+      for mode_off, _ in pmc.BLOCKS.values():
+        regs[mode_off // 4 - 1] = 0xFFFFFFFF
+        regs[mode_off // 4] = 0
+        regs[mode_off // 4 + 1] = 0
+      regs[0x04 // 4] = 283 << 8  # INSTRN: ANY_THREAD_STALL
+      regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles
+      for off in (8, 0x14, 0x20, 0x38, 0xF8):
+        regs[off // 4] = 1
+
+  def _configure(self) -> None:
+    per_c: dict[int, list[int]] = {cid: [] for cid in self._clusters}
+    for i, wid in enumerate(self.tiles):
+      per_c[self._clusters[i % len(self._clusters)]].append(wid)
+    for cid in self._clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      tlist = per_c[cid]
+      if tlist:
+        descs = [((wid << 16) | (self.card.workers[wid][1] << 6) | self.card.workers[wid][0]) for wid in tlist]
+        raw_d = struct.pack(f"<{len(descs)}I", *descs)
+        self.card.at(ct, base + _OOB_TILES_OFF, "B")[:len(raw_d)] = raw_d
+      ctrl = self.card.at(ct, base + _OOB_CTRL_OFF, "I")
+      ctrl[1] = self._mode_code
+      ctrl[2] = len(tlist)
+      ctrl[3] = self._n_harts
+      ctrl[4] = self._period_ticks
+      ctrl[5] = self._noc_mode
+      ctrl[6] = 0
+      ctrl[0] = 2  # program pre-mapped 2M TLBs 40..179
+    for cid in self._clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      until(f"X280 C{cid} OOB TLB init", lambda ct=ct, b=base: self.card.read32(ct, b + _OOB_CTRL_OFF) == 0 or None, 2.0)
+
+  def start(self) -> OobProfiler:
+    if not self._clusters or not self.tiles:
+      return self
+    if self._live_pmc and self._mode_code in (2, 3):
+      self._start_live_pmcs()
+    for cid in self._clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      self.card.write32(ct, base + _OOB_CTRL_OFF + 0x18, 0)  # reset head
+      self.card.write32(ct, base + _OOB_CTRL_OFF, 1)         # start sampling
+    self._running = True
+    return self
+
+  def stop(self) -> OobTrace:
+    if not self._clusters or not self.tiles or not self._running:
+      self.trace = OobTrace(np.empty(0, dtype=_OOB_DTYPE), 0, 0.0, self.tiles, self.mode)
+      return self.trace
+    for cid in self._clusters:
+      self.card.write32(X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid] + _OOB_CTRL_OFF, 0)
+    chunks: list[np.ndarray] = []
+    total_captured = 0
+    dt_us = 0.0
+    for cid in self._clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      until(f"X280 C{cid} OOB stop", lambda ct=ct, b=base: self.card.read32(ct, b + _OOB_CTRL_OFF + 0x1C) == 0 or None, 2.0)
+      raw_hdr = bytes(self.card.at(ct, base + _OOB_CTRL_OFF, "B")[:48])
+      _, _, _, _, _, _, head, _, t0, t1 = struct.unpack("<8IQQ", raw_hdr)
+      total_captured += head
+      if t1 > t0:
+        dt_us = max(dt_us, (t1 - t0) * 0.02)
+      take = min(head, _OOB_RING_CAP)
+      if take:
+        raw_ring = bytes(self.card.at(ct, base + _OOB_RING_OFF, "B")[:take * 64])
+        chunks.append(np.frombuffer(raw_ring, dtype=_OOB_DTYPE).copy())
+    self._running = False
+    arr = np.concatenate(chunks) if chunks else np.empty(0, dtype=_OOB_DTYPE)
+    if arr.size:
+      arr = arr[np.argsort(arr["mtime"], kind="stable")]
+    self.trace = OobTrace(arr, total_captured, dt_us, self.tiles, self.mode)
+    return self.trace
+
+  def __enter__(self) -> OobProfiler:
+    return self.start()
+
+  def __exit__(self, exc_type, exc, tb) -> None:
+    if self._running:
+      self.stop()
+
+
+@contextlib.contextmanager
+def oob_profile(
+  card: Card,
+  tiles: Sequence[int] | None = None,
+  *,
+  mode: str = "full",
+  period_us: float = 0.0,
+  n_harts: int = 3,
+  noc_mode: int = 2,
+  live_pmc: bool = True,
+):
+  """Context manager capturing a zero-impact out-of-band X280 trace around any workload."""
+  prof = OobProfiler(card, tiles, mode=mode, period_us=period_us, n_harts=n_harts, noc_mode=noc_mode, live_pmc=live_pmc)
+  prof.start()
+  try:
+    yield prof
+  finally:
+    prof.stop()

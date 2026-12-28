@@ -254,7 +254,7 @@ class CompiledQueue:
       if want_ts := (op.timed or self.viz_level >= 1):
         sl, off, pmc_buf, pmc_names = self.slots[c], slot_pos[c], None, ()
         slot_pos[c] += 16
-        if self.viz_level >= 2 and op.kind == "exec":
+        if self.viz_level == 2 and op.kind == "exec":
           from tinybh.tools import pmc
           if not (pmc_names := getattr(c, "_pmc_names", ())):
             pmc_names = pmc.configure(c)
@@ -309,6 +309,16 @@ class CompiledQueue:
     for (c, _), q in self.streams.items():
       if any(q.l1_ends): c.check_l1(q.l1_ends, "graph replay")
       q.patch(int(c.tl[1]), c.cp_sync, c.dma_sync, patches)
+    oob_profs: dict[Card, Any] = {}
+    if self.viz_level >= 3:
+      from tinybh.x280 import OobProfiler
+      for c in self.cards:
+        if getattr(c, "_x280_win", None) is not None:
+          if (prof := getattr(c, "_viz_oob", None)) is None:
+            prof = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
+            setattr(c, "_viz_oob", prof)
+          prof.start()
+          oob_profs[c] = prof
     for (c, qname), q in self.streams.items():
       rq = c.compute if qname == "compute" else c.copy_q
       if getattr(rq, "_inline_mv", None) is not None: rq.submit(q.mem.addr, q.pkt_bytes, q.mv)
@@ -321,8 +331,9 @@ class CompiledQueue:
       if q.feeds: q.feed()
     if wait or self.viz_level >= 1:
       for c in self.cards: c.sync()
+    oob_traces = {c: prof.stop() for c, prof in oob_profs.items()}
     if self.viz_level >= 1 and self._stamps:
-      from tinybh.tools.viz import record_event, record_raw_program
+      from tinybh.tools.viz import record_event, record_raw_program, record_x280
       for op, c, qidx, pbuf, pnames in self._stamps:
         mv = self.slots[c].host.view(fmt="Q").mv
         t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
@@ -331,6 +342,14 @@ class CompiledQueue:
         record_event(c.name, op.kind, op.name, prog.pid if prog else 0, (prog.cores or len(c.workers)) if prog else 0,
                      (t1 - t0) / abi.WALL_CLOCK_HZ, pnames, bytes(pbuf.host[:pbuf.nbytes]) if pbuf is not None else b"",
                      start_us=t0 / abi.WALL_CLOCK_HZ, queue=op.queue)
+      for c in self.cards:
+        if getattr(c, "_x280_win", None) is not None:
+          first_prog = next((op.payload[0] for op, oc, _, _, _ in self._stamps if oc is c and op.kind == "exec"), None)
+          oob_dict = None
+          if c in oob_traces:
+            oob_dict = oob_traces[c].to_dict(prog=first_prog)
+            oob_dict["name"] = first_prog.name if first_prog is not None else "queue"
+          record_x280(c.name, c.x280_stats(), c.x280_profile(256), oob=oob_dict)
 
   def timings_us(self) -> list[tuple[str, float]]:
     """Sync all cards and return `(op_name, elapsed_microseconds)` for every `timed=True` operation."""

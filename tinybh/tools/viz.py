@@ -47,13 +47,14 @@ class VizEvent:
 
 _KERNELS: dict[int, VizKernel] = {}
 _EVENTS: list[VizEvent] = []
+_X280: dict[str, dict[str, Any]] = {}
 _REGISTERED, _LEVEL = False, 0
 
 def viz_path() -> str: return os.getenv("VIZ_OUT", DEFAULT_VIZ_PATH)
 def _time(us: float | None) -> str: return "-" if us is None else f"{us:.1f}us" if us < 1000 else f"{us / 1000:.2f}ms"
 
 def _flush():
-  if not (_EVENTS or _KERNELS): return
+  if not (_EVENTS or _KERNELS or _X280): return
   path, lvl = viz_path(), _LEVEL or int(VIZ.value)
   save(path, level=lvl)
   info = f"{sum(e.kind == 'exec' for e in _EVENTS)} launch(es), {_time(sum(e.elapsed_us for e in _EVENTS))}" if _EVENTS else f"{len(_KERNELS)} offline kernel(s)"
@@ -63,7 +64,8 @@ def save(path: str | Path, *, level: int | None = None):
   p = Path(path)
   p.parent.mkdir(parents=True, exist_ok=True)
   with open(p, "wb") as f:
-    pickle.dump({"version": 4, "level": level or _LEVEL or int(VIZ.value) or 1, "kernels": dict(_KERNELS), "events": list(_EVENTS)}, f)
+    pickle.dump({"version": 4, "level": level or _LEVEL or int(VIZ.value) or 1,
+                 "kernels": dict(_KERNELS), "events": list(_EVENTS), "x280": dict(_X280)}, f)
 
 def load(path: str | Path | None = None) -> dict[str, Any]:
   with open(path or viz_path(), "rb") as f: return pickle.load(f)
@@ -77,7 +79,16 @@ def _ensure_hook():
 
 def reset():
   global _LEVEL
-  _KERNELS.clear(); _EVENTS.clear(); _LEVEL = 0
+  _KERNELS.clear(); _EVENTS.clear(); _X280.clear(); _LEVEL = 0
+
+def record_x280(device: str, stats: dict[str, Any], ring: list[dict[str, Any]], *, oob: dict[str, Any] | None = None):
+  if not VIZ: return
+  _ensure_hook()
+  entry = _X280.setdefault(device, {"stats": {}, "ring": [], "oob": []})
+  entry["stats"] = dict(stats)
+  entry["ring"] = list(ring)
+  if oob is not None:
+    entry["oob"].append(oob)
 
 def _format_streams(p) -> str:
   if p.streams is None: return p.summary()
@@ -288,10 +299,40 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
   ]
   return dict(
     meta=dict(level=data.get("level", 1), offline=not events, has_pmc=any(bool(r["pmc"]) for r in rows),
+              has_x280=bool(data.get("x280")),
               total_us=round(sum(e.elapsed_us for e in events), 3), total_compile_ms=round(sum((r["compile_ms"] or 0.0) for r in rows), 3),
               kernel_count=len(out_kernels), event_count=len(out_events), pmc_short=list(pmc.SHORT.values())),
-    kernels=out_kernels, events=out_events,
+    kernels=out_kernels, events=out_events, x280=data.get("x280", {}),
   )
+
+def render_x280(data: dict[str, Any]) -> str:
+  x280 = data.get("x280") or {}
+  if not x280: return "No X280 hardware profile data in trace (run with VIZ=1..3 on X280)"
+  lines: list[str] = []
+  for dev, info in x280.items():
+    st = info.get("stats") or {}
+    lines.append(f"=== X280 Hardware Profile ({dev}) ===")
+    if st:
+      lines.append(f"  clock={st.get('khz', 0)/1000:.1f} MHz  workers={st.get('n_workers', 0)}  "
+                   f"exec={st.get('cp_exec_count', 0)} ({st.get('cp_launch_us', 0):.1f}us launch, {st.get('cp_code_us', 0):.1f}us code, {st.get('cp_wait_us', 0):.1f}us wait)  "
+                   f"dma={st.get('dma_copy_count', 0)} ({st.get('dma_bytes', 0)/1e6:.2f} MB)  "
+                   f"cpu_calls={st.get('cpu_call_count', 0)} ({st.get('cpu_call_us', 0):.1f}us)")
+    for oob in info.get("oob") or ():
+      sm = oob.get("summary") or {}
+      lines.append(f"\n  [OOB Trace: {oob.get('name', 'run')}] mode={sm.get('mode')}  tiles={sm.get('n_tiles')}  "
+                   f"{sm.get('rate_khz', 0):.1f} kSamp/s ({sm.get('per_tile_khz', 0):.1f} kHz/tile, {sm.get('samples_total', 0)} samples in {sm.get('duration_us', 0):.1f}us)")
+      if "fpu_pct" in sm:
+        lines.append(f"    live FPU={sm['fpu_pct']:.1f}%  stall={sm.get('stall_pct', 0):.1f}%  "
+                     f"NoC0 rd={sm.get('noc0_rd_kib', 0):.1f} KiB ({sm.get('noc0_rd_gbps', 0):.2f} GB/s)  "
+                     f"NoC1 wr={sm.get('noc1_wr_kib', 0):.1f} KiB ({sm.get('noc1_wr_gbps', 0):.2f} GB/s)")
+      for rname, hs in (oob.get("hotspots") or {}).items():
+        if hs:
+          top_s = "  |  ".join(f"{h['pct']:4.1f}% {h['asm']}" for h in hs[:3])
+          lines.append(f"    {rname:6s}: {top_s}")
+      for b in (oob.get("timeseries") or ()):
+        lines.append(f"    [{b['t0_us']:6.1f}..{b['t1_us']:6.1f}us] FPU={b['fpu_pct']:5.1f}% stall={b['stall_pct']:5.1f}% "
+                     f"NoC0_rd={b['noc0_rd_kib']:6.1f}K NoC1_wr={b['noc1_wr_kib']:5.1f}K T1={b['trisc1_pc']}")
+  return "\n".join(lines)
 
 def _ui_html() -> str: return Path(__file__).with_name("viz_ui.html").read_text(encoding="utf-8")
 
@@ -327,6 +368,7 @@ def main(argv=None):
   p.add_argument("--asm", nargs="?", const="", metavar="RISC")
   p.add_argument("--workers", action="store_true")
   p.add_argument("--grid", action="store_true")
+  p.add_argument("--x280", action="store_true")
   p.add_argument("--serve", action="store_true")
   p.add_argument("--host", default="127.0.0.1")
   p.add_argument("--port", type=int, default=8000)
@@ -335,6 +377,7 @@ def main(argv=None):
   if a.serve: return serve(a.file, host=a.host, port=a.port)
   data = load(a.file)
   if a.html: Path(a.html).write_text(render_html(data), encoding="utf-8"); return print(f"wrote {a.html}")
+  if a.x280: return print(render_x280(data))
   rows = _group_rows(data, a.target)
   if not a.target: return print(render_overview(rows))
   for r in rows: print(render_detail(r, stage=a.stage, diff=a.diff, show_precision=a.precision, asm_filter=a.asm, show_workers=a.workers, grid=a.grid))

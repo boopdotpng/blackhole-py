@@ -5,6 +5,7 @@
 
 namespace {
 
+inline constexpr u64 CLINT_MTIME    = 0x0200BFF8ULL;
 inline constexpr u64 CCACHE_FLUSH64 = 0x02010200ULL;
 inline constexpr u64 L2PF_BASE      = 0x02030000ULL;
 inline constexpr u64 TLB_2M_CFG     = 0x2FF00000ULL;
@@ -15,6 +16,15 @@ inline constexpr u64 WIN_128G_SYS   = 0x080430000000ULL;
 inline constexpr u64 WIN_128G_MEM   = 0x480430000000ULL;
 inline constexpr u64 LOCAL_DDR_MEM  = 0x400030000000ULL;
 inline constexpr u64 LOCAL_DDR_SYS  = 0x000030000000ULL;
+
+inline constexpr u64 OOB_CTRL_OFF   = 0x010100ULL;
+inline constexpr u64 OOB_TILES_OFF  = 0x010200ULL; // up to 140 u32: (worker_id << 16) | (y << 6) | x
+inline constexpr u64 OOB_RING_OFF   = 0x100000ULL; // 1 MiB = 16,384 x 64B samples in local coherent DDR/L3!
+inline constexpr u32 OOB_RING_CAP   = 16384u;
+inline constexpr u32 OOB_TLB_BASE   = 40u;         // 2M TLBs 40..179 -> Tensix tile 0xFFA0_0000 (disjoint from Hart 0!)
+inline constexpr u64 TENSIX_REG_WIN = 0xFFA00000ULL;
+
+static inline u64 rd_mtime() { return *reinterpret_cast<volatile u64 *>(CLINT_MTIME); }
 
 inline constexpr u32 PCIE_X = 19u, PCIE_Y = 24u;
 inline constexpr u16 dram_ports[DRAM_BANKS][3] = {
@@ -144,13 +154,148 @@ struct DramWin {
   }
 };
 
+struct OobCtrl {
+  volatile u32 cmd;          // +0x00: 0=stop/idle, 1=sample, 2=program TLBs (auto-clears to 0)
+  volatile u32 mode;         // +0x04: 1=5xPC, 2=full(5xPC+NIU+PMC), 3=NIU+PMC(7w), 4=1xPC(BRISC)
+  volatile u32 n_tiles;      // +0x08: 1..140 tiles assigned to this cluster
+  volatile u32 n_harts;      // +0x0C: 1..3 harts (Harts 1..n_harts)
+  volatile u32 period_ticks; // +0x10: min 50 MHz mtime ticks per sample per hart (0=max rate)
+  volatile u32 noc_mode;     // +0x14: 0=NoC0, 1=NoC1, 2=alternating (tile_idx & 1)
+  volatile u32 head;         // +0x18: atomic monotonic sample counter
+  volatile u32 active_mask;  // +0x1C: bitmask of running harts (bits 1..3)
+  volatile u64 start_mtime;  // +0x20
+  volatile u64 stop_mtime;   // +0x28
+};
+
+struct OobSample {
+  u64 mtime;         // +0x00: 50 MHz CLINT mtime (20 ns/tick)
+  u32 tile_id;       // +0x08: logical worker core_id (0..139)
+  u32 meta;          // +0x0C: mode | (hart << 8) | (cid << 12)
+  u32 pc[5];         // +0x10..+0x23: [BRISC, NCRISC, TRISC0, TRISC1, TRISC2] from 0xFFB13138..3148
+  u32 noc0_rd_w;     // +0x24: NIU0_MST_RD_DATA_WORD_RECEIVED (0xFFB2020C)
+  u32 noc0_wr_w;     // +0x28: NIU0_MST_POSTED_WR_DATA_WORD_SENT (0xFFB20224)
+  u32 noc1_rd_w;     // +0x2C: NIU1_MST_RD_DATA_WORD_RECEIVED (0xFFB3020C)
+  u32 noc1_wr_w;     // +0x30: NIU1_MST_NONPOSTED_WR_DATA_WORD_SENT (0xFFB30220)
+  u32 fpu_cyc;       // +0x34: PERF_CNT_OUT_L_FPU (0xFFB12120)
+  u32 fpu_act;       // +0x38: PERF_CNT_OUT_H_FPU (0xFFB12124)
+  u32 instrn_val;    // +0x3C: PERF_CNT_OUT_H_INSTRN_THREAD (0xFFB12104)
+};
+static_assert(sizeof(OobSample) == 64);
+
+static void oob_profiler_loop(u64 hart, u64 base_addr) {
+  auto *mb = reinterpret_cast<AuxMailbox *>(base_addr + 0x10000ULL);
+  auto *oc = reinterpret_cast<OobCtrl *>(base_addr + OOB_CTRL_OFF);
+  auto *tiles = reinterpret_cast<volatile u32 *>(base_addr + OOB_TILES_OFF);
+  auto *ring = reinterpret_cast<OobSample *>(base_addr + OOB_RING_OFF);
+
+  while (mb->ready == 0u) cpu_pause();
+  fence_all();
+  u32 cid = mb->cluster_id;
+  u32 hbit = 1u << hart;
+
+  for (;;) {
+    u32 cmd = oc->cmd;
+    if (cmd == 0u) { cpu_pause(); continue; }
+    if (cmd == 2u) {
+      if (hart == 1u) {
+        u32 nt = min_v(oc->n_tiles, 140u);
+        u32 nm = oc->noc_mode;
+        for (u32 i = 0; i < nt; i++) {
+          u32 desc = tiles[i];
+          u32 x = desc & 63u, y = (desc >> 6) & 63u;
+          u32 noc = (nm == 2u) ? (i & 1u) : (nm & 1u);
+          cfg_tlb_2m(OOB_TLB_BASE + i, x, y, x, y, TENSIX_REG_WIN, noc);
+        }
+        oc->head = 0u;
+        fence_ow();
+        oc->cmd = 0u;
+        fence_ow();
+      } else {
+        cpu_pause();
+      }
+      continue;
+    }
+    if (cmd != 1u) { cpu_pause(); continue; }
+
+    u32 nt = min_v(oc->n_tiles, 140u);
+    if (!nt) { cpu_pause(); continue; }
+    u32 nh = min_v(min_v(oc->n_harts < 1u ? 1u : oc->n_harts, 3u), nt);
+    if (hart > nh) { cpu_pause(); continue; }
+    u32 mode = oc->mode;
+    u32 period = oc->period_ticks;
+    u32 meta = (mode & 0xFFu) | (static_cast<u32>(hart) << 8) | (cid << 12);
+
+    __atomic_fetch_or(const_cast<u32 *>(&oc->active_mask), hbit, __ATOMIC_RELEASE);
+    if (hart == 1u) oc->start_mtime = rd_mtime();
+
+    u32 idx = static_cast<u32>(hart - 1u);
+    if (idx >= nt) idx %= nt;
+    u64 next_t = rd_mtime();
+
+    while (oc->cmd == 1u) {
+      if (period) {
+        u64 now = rd_mtime();
+        if (now < next_t) { cpu_pause(); continue; }
+        next_t = now + period;
+      }
+      u32 desc = tiles[idx];
+      u32 wid = desc >> 16;
+      u64 base = WIN_2M_SYS + static_cast<u64>(OOB_TLB_BASE + idx) * 0x200000ULL;
+      volatile u32 *pc_reg = reinterpret_cast<volatile u32 *>(base + 0x113138ULL);
+
+      u64 ts = rd_mtime();
+      u32 p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+      u32 n0r = 0, n0w = 0, n1r = 0, n1w = 0, fc = 0, fa = 0, iv = 0;
+
+      if (mode == 1u) {
+        // Fast 5-RISC live PC snapshot (read-only, 0 writes!)
+        p0 = pc_reg[0]; p1 = pc_reg[1]; p2 = pc_reg[2]; p3 = pc_reg[3]; p4 = pc_reg[4];
+      } else if (mode == 2u) {
+        // Full out-of-band telemetry: 5x live PCs + NoC0/NoC1 BW + live FPU/Instrn PMCs (all read-only!)
+        p0 = pc_reg[0]; p1 = pc_reg[1]; p2 = pc_reg[2]; p3 = pc_reg[3]; p4 = pc_reg[4];
+        volatile u32 *n0 = reinterpret_cast<volatile u32 *>(base + 0x120200ULL);
+        volatile u32 *n1 = reinterpret_cast<volatile u32 *>(base + 0x130200ULL);
+        volatile u32 *pm = reinterpret_cast<volatile u32 *>(base + 0x112100ULL);
+        n0r = n0[0x0C / 4]; n0w = n0[0x24 / 4];
+        n1r = n1[0x0C / 4]; n1w = n1[0x20 / 4];
+        fc = pm[0x20 / 4]; fa = pm[0x24 / 4]; iv = pm[0x04 / 4];
+      } else if (mode == 3u) {
+        // NIU + Live PMC only (zero PC reads)
+        volatile u32 *n0 = reinterpret_cast<volatile u32 *>(base + 0x120200ULL);
+        volatile u32 *n1 = reinterpret_cast<volatile u32 *>(base + 0x130200ULL);
+        volatile u32 *pm = reinterpret_cast<volatile u32 *>(base + 0x112100ULL);
+        n0r = n0[0x0C / 4]; n0w = n0[0x24 / 4];
+        n1r = n1[0x0C / 4]; n1w = n1[0x20 / 4];
+        fc = pm[0x20 / 4]; fa = pm[0x24 / 4]; iv = pm[0x04 / 4];
+      } else {
+        // Ultra-light 1-word BRISC PC sample
+        p0 = pc_reg[0];
+      }
+
+      u32 slot = __atomic_fetch_add(const_cast<u32 *>(&oc->head), 1u, __ATOMIC_RELAXED) & (OOB_RING_CAP - 1u);
+      OobSample &s = ring[slot];
+      s.mtime = ts; s.tile_id = wid; s.meta = meta;
+      s.pc[0] = p0; s.pc[1] = p1; s.pc[2] = p2; s.pc[3] = p3; s.pc[4] = p4;
+      s.noc0_rd_w = n0r; s.noc0_wr_w = n0w; s.noc1_rd_w = n1r; s.noc1_wr_w = n1w;
+      s.fpu_cyc = fc; s.fpu_act = fa; s.instrn_val = iv;
+
+      idx += nh;
+      if (idx >= nt) idx -= nt;
+    }
+
+    if (hart == 1u) oc->stop_mtime = rd_mtime();
+    fence_ow();
+    __atomic_fetch_and(const_cast<u32 *>(&oc->active_mask), ~hbit, __ATOMIC_RELEASE);
+  }
+}
+
 }  // namespace
 
 extern "C" void aux_main(u64 hart, u64 base_addr) {
   *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL + 0ULL) = 0x15811u;
   *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL + 4ULL) = 0x38C84Eu;
   if (hart != 0u) {
-    for (;;) cpu_pause();
+    oob_profiler_loop(hart, base_addr);
   }
 
   auto *mb = reinterpret_cast<AuxMailbox *>(base_addr + 0x10000ULL);

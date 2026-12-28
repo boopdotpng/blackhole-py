@@ -176,3 +176,34 @@ def test_x280_jit_fused_kernel_and_sample(card):
     y.free()
   finally:
     bx.free(); bb.free()
+
+
+@hw
+def test_x280_oob_profiler_and_symbolization(card):
+  from examples.matmul_peak import CONFIGS, RM, RN, KT
+  cols, rows = card.grid.shape
+  cfg = CONFIGS[0]  # fp16 HiFi4
+  a = bh.Buffer.empty((rows, RM, KT, 64, 16), cfg.in_dtype, device=card, layout=bh.TILED)
+  b = bh.Buffer.empty((cols, RN, KT, 16, 64), cfg.in_dtype, device=card, layout=bh.TILED)
+  g = Queue()
+  out = cfg.kernel().enqueue(g, a, b, timed=True)
+  cg = g.compile()
+  try:
+    cg.run(wait=True)
+    with bh.x280.oob_profile(card, mode="full", n_harts=3) as prof:
+      cg.run(wait=True)
+    tr = prof.trace
+    assert tr is not None
+    sm = tr.summary()
+    assert sm["samples_total"] > 1000
+    assert sm["rate_khz"] > 5000.0  # > 5M samples/s across all 140 tiles
+    assert sm["fpu_pct"] > 90.0
+    assert sm["noc0_rd_kib"] > 10000.0
+    assert sm["noc1_wr_kib"] > 10000.0
+    prog = g.launches[0][1]
+    hs = tr.pc_hotspots(prog=prog)
+    assert hs["TRISC1"] and any("0x" in h["asm"] and len(h["asm"]) > 8 for h in hs["TRISC1"])
+    ts = tr.timeseries(tile_id=0, buckets=4)
+    assert len(ts) >= 2 and any(row["fpu_pct"] > 90.0 for row in ts)
+  finally:
+    out.free(); a.free(); b.free()

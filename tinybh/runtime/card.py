@@ -281,6 +281,7 @@ class Card:
       self.at(ct, base, "B")[:len(padded_aux)] = padded_aux
       mb = base + 0x10000
       self.at(ct, mb, "B")[:64] = struct.pack("<4I", 0, cid, X280_CLUSTER_LOCAL_BANKS[cid], self.grid.banks) + bytes(48)
+      self.at(ct, base + 0x10100, "B")[:64] = bytes(64)  # zero OobCtrl so Harts 1..3 start cleanly idle!
       aux_mask |= (1 << cid)
 
     # Zero Cluster 0 CP/DMA headers (cp.abi=0 so Harts 1..3 wait for Hart 0's init!) and seed config
