@@ -1,0 +1,262 @@
+diff --git a/data/bh/tensix_regs.json b/data/bh/tensix_regs.json
+index 4302d93..35dc869 100644
+--- a/data/bh/tensix_regs.json
++++ b/data/bh/tensix_regs.json
+@@ -2025,13 +2025,11 @@
+    {
+     "shift": 16,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC0_REG7_Unpack_data_format_cntx0"
+    },
+    {
+     "shift": 20,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC0_REG7_Unpack_out_data_format_cntx0"
+    },
+    {
+@@ -2056,13 +2054,11 @@
+    {
+     "shift": 16,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC0_REG7_Unpack_data_format_cntx1"
+    },
+    {
+     "shift": 20,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC0_REG7_Unpack_out_data_format_cntx1"
+    },
+    {
+@@ -2341,13 +2337,11 @@
+    {
+     "shift": 16,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC1_REG7_Unpack_data_format_cntx0"
+    },
+    {
+     "shift": 20,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC1_REG7_Unpack_out_data_format_cntx0"
+    },
+    {
+@@ -2372,13 +2366,11 @@
+    {
+     "shift": 16,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC1_REG7_Unpack_data_format_cntx1"
+    },
+    {
+     "shift": 20,
+     "size": 4,
+-    "unsupported": true,
+     "name": "THCON_SEC1_REG7_Unpack_out_data_format_cntx1"
+    },
+    {
+diff --git a/src/tensix.cpp b/src/tensix.cpp
+index cfb64c4..4c0155f 100644
+--- a/src/tensix.cpp
++++ b/src/tensix.cpp
+@@ -452,10 +452,14 @@ uint32_t tensix_cfg_rd32(TensixState *p_tensix, uint32_t bank, uint32_t offset)
+         CFG_REG_BANKED_RD(17)
+         CFG_REG_BANKED_RD(18)
+         CFG_REG_BANKED_RD(19)
++        CFG_REG_BANKED_RD(20)
++        CFG_REG_BANKED_RD(21)
+         CFG_REG_BANKED_RD(24)
++        CFG_REG_BANKED_RD(25)
+         CFG_REG_BANKED_RD(28)
+         CFG_REG_BANKED_RD(36)
+         CFG_REG_BANKED_RD(40)
++        CFG_REG_BANKED_RD(50)
+         CFG_REG_BANKED_RD(56)
+         CFG_REG_BANKED_RD(57)
+         CFG_REG_BANKED_RD(58)
+@@ -476,6 +480,8 @@ uint32_t tensix_cfg_rd32(TensixState *p_tensix, uint32_t bank, uint32_t offset)
+         CFG_REG_BANKED_RD(77)
+         CFG_REG_BANKED_RD(84)
+         CFG_REG_BANKED_RD(86)
++        CFG_REG_BANKED_RD(92)
++        CFG_REG_BANKED_RD(93)
+         CFG_REG_BANKED_RD(112)
+         CFG_REG_BANKED_RD(113)
+         case 114: return 0;
+@@ -489,7 +495,14 @@ uint32_t tensix_cfg_rd32(TensixState *p_tensix, uint32_t bank, uint32_t offset)
+         CFG_REG_BANKED_RD(125)
+         CFG_REG_BANKED_RD(140)
+         CFG_REG_BANKED_RD(141)
++        CFG_REG_RD(180)
++        CFG_REG_RD(181)
++        CFG_REG_RD(182)
++        CFG_REG_RD(183)
+         case RISC_PREFETCH_CTRL_Enable_Trisc_ADDR32: return g_t_tiles[p_tensix->tile_id].risc_prefetch_ctrl;
++        CFG_REG_RD(209)
++        CFG_REG_RD(210)
++        CFG_REG_RD(211)
+         CFG_REG_RD(220)
+ #endif
+ #undef CFG_REG_BANKED_RD
+@@ -612,12 +625,14 @@ void tensix_cfg_wr32(TensixState *p_tensix, uint32_t bank, uint32_t offset, uint
+             TTSIM_ERROR(UnsupportedFunctionality, "reg=%d", reg);
+         CFG_REG_BANKED_WR(64)
+         case 65: p_tensix->config[bank].cfg65 = data; break;
++        case 66: case 67: break;
+         CFG_REG_BANKED_WR(68)
+         CFG_REG_BANKED_WR(69)
+         CFG_REG_BANKED_WR(70)
+         CFG_REG_BANKED_WR(71)
+         CFG_REG_BANKED_WR(72)
+         CFG_REG_BANKED_WR(73)
++        case 74: case 75: break;
+         CFG_REG_BANKED_WR(76)
+         CFG_REG_BANKED_WR(77)
+         CFG_REG_BANKED_WR(84)
+@@ -626,9 +641,11 @@ void tensix_cfg_wr32(TensixState *p_tensix, uint32_t bank, uint32_t offset, uint
+         CFG_REG_BANKED_WR(93)
+         CFG_REG_BANKED_WR(112)
+         case 113: p_tensix->config[bank].cfg113 = data; break;
++        case 114: case 115: break;
+         CFG_REG_BANKED_WR(119)
+         CFG_REG_BANKED_WR(120)
+         CFG_REG_BANKED_WR(121)
++        case 122: case 123: break;
+         CFG_REG_BANKED_WR(124)
+         CFG_REG_BANKED_WR(125)
+         CFG_REG_BANKED_WR(140)
+@@ -2581,7 +2598,9 @@ TENSIX_EXECUTE_PACR() {
+ #endif
+     PACK_VERIFY_THCON0(Exp_threshold_en);
+     PACK_VERIFY_THCON0(Exp_threshold);
++#if TT_ARCH_VERSION == 0
+     PACK_VERIFY_THCON0(Disable_pack_zero_flags);
++#endif
+ #undef PACK_VERIFY_THCON0
+ 
+ #if TT_ARCH_VERSION == 1
+@@ -3349,11 +3368,18 @@ TENSIX_EXECUTE_UNPACR() {
+     TTSIM_VERIFY(is_uncompressed, UnsupportedFunctionality, "is_uncompressed=0");
+ 
+     uint32_t ovrd_data_format = unpack_block_selection ? p_config->THCON_SEC1_REG2_Ovrd_data_format : p_config->THCON_SEC0_REG2_Ovrd_data_format;
++    uint32_t in_data_format = bits<3,0>(tile_desc0);
++    uint32_t out_data_format = unpack_block_selection ? p_config->THCON_SEC1_REG2_Out_data_format : p_config->THCON_SEC0_REG2_Out_data_format;
+     if (ovrd_thread_id && ovrd_data_format) {
++#if TT_ARCH_VERSION == 1
++        uint32_t reg7 = unpack_block_selection ? (unpack_context ? p_config->cfg141 : p_config->cfg140)
++                                               : (unpack_context ? p_config->cfg93 : p_config->cfg92);
++        in_data_format = (reg7 >> 16) & 0xF;
++        out_data_format = (reg7 >> 20) & 0xF;
++#else
+         TTSIM_ERROR(UnsupportedFunctionality, "ovrd_data_format");
++#endif
+     }
+-    uint32_t in_data_format = bits<3,0>(tile_desc0);
+-    uint32_t out_data_format = unpack_block_selection ? p_config->THCON_SEC1_REG2_Out_data_format : p_config->THCON_SEC0_REG2_Out_data_format;
+     bool unpack_to_dst = false;
+     if (!unpack_block_selection) {
+         if (ovrd_thread_id) {
+@@ -4233,7 +4259,7 @@ TENSIX_EXECUTE_SFPLOAD() {
+     // Not checked: on Wormhole, an SFPLOAD with fewer than three instructions between it and a Matrix Unit instruction
+     // that writes Dest isn't ordered against that write, so it can read the old data
+     TTSIM_VERIFY(!instr_mod0 || (instr_mod0 == 1) || (instr_mod0 == 2) || (instr_mod0 == 3) || (instr_mod0 == 4) ||
+-                 (instr_mod0 == 6) || (instr_mod0 == 12) || (instr_mod0 == 14) || (instr_mod0 == 15),
++                 (instr_mod0 == 6) || (instr_mod0 == 10) || (instr_mod0 == 12) || (instr_mod0 == 14) || (instr_mod0 == 15),
+         UnsupportedFunctionality, "instr_mod0=%d", instr_mod0);
+ 
+     uint32_t state_id = get_state_id(p_tensix, pipe);
+@@ -4257,12 +4283,13 @@ TENSIX_EXECUTE_SFPLOAD() {
+     uint32_t dst_row;
+     {
+         // Note: DEST_REGW_BASE_Base (cfg6) is not instantiated and errors on write; always 0
+-        dst_row = math_dst_rwc(p_tensix, pipe) + dest_reg_addr + math_dest_offset(p_tensix, p_config, pipe);
++        uint32_t rwc = math_dst_rwc(p_tensix, pipe);
++        dst_row = ((instr_mod0 == 10) ? (rwc & 3) : rwc) + dest_reg_addr + math_dest_offset(p_tensix, p_config, pipe);
+         dst_row &= DST_ROWS - 1;
+     }
+     TTSIM_VERIFY(!(dst_row & 1), UnsupportedFunctionality, "dst_row=%d", dst_row);
+ 
+-    uint32_t mask = p_tensix->cc_en ? p_tensix->cc : 0xFFFFFFFF;
++    uint32_t mask = (p_tensix->cc_en && (instr_mod0 != 10)) ? p_tensix->cc : 0xFFFFFFFF;
+     for_each_lane(mask, [=](uint32_t lane) {
+         uint32_t row = (dst_row & ~3) + lane / 8;
+         uint32_t col = 2*(lane & 7) + ((dst_row & 2) >> 1);
+@@ -4280,7 +4307,7 @@ TENSIX_EXECUTE_SFPLOAD() {
+         } else if (instr_mod0 == 2) {
+             value = dst_decode_bf16(sfpu_read_cell16(p_tensix, cell_bank, row, col));
+             value <<= 16;
+-        } else if ((instr_mod0 == 3) || (instr_mod0 == 4)) {
++        } else if ((instr_mod0 == 3) || (instr_mod0 == 4) || (instr_mod0 == 10)) {
+             value = dst_decode_fp32(sfpu_read_cell32(p_tensix, cell_bank, row, col));
+         } else if (instr_mod0 == 6) {
+             value = sfpu_read_cell16(p_tensix, cell_bank, row, col);
+@@ -4377,7 +4404,7 @@ TENSIX_EXECUTE_SFPSTORE() {
+     // either targets; from one thread, that is an SFPSTORE three cycles after the Matrix Unit instruction (e.g. ELWADD,
+     // two NOPs, SFPSTORE). On BH a plain SFPSTORE never meets one; a store SFPLOADMACRO schedules can. Not modeled
+     TTSIM_VERIFY(!instr_mod0 || (instr_mod0 == 1) || (instr_mod0 == 2) || (instr_mod0 == 3) || (instr_mod0 == 4) || (instr_mod0 == 6) ||
+-                 (instr_mod0 == 7) || (instr_mod0 == 9) || (instr_mod0 == 12) || (instr_mod0 == 14) || (instr_mod0 == 15),
++                 (instr_mod0 == 7) || (instr_mod0 == 9) || (instr_mod0 == 10) || (instr_mod0 == 12) || (instr_mod0 == 14) || (instr_mod0 == 15),
+         UnsupportedFunctionality, "instr_mod0=%d", instr_mod0);
+ 
+     uint32_t state_id = get_state_id(p_tensix, pipe);
+@@ -4401,12 +4428,13 @@ TENSIX_EXECUTE_SFPSTORE() {
+     uint32_t dst_row;
+     {
+         // Note: DEST_REGW_BASE_Base (cfg6) is not instantiated and errors on write; always 0
+-        dst_row = math_dst_rwc(p_tensix, pipe) + dest_reg_addr + math_dest_offset(p_tensix, p_config, pipe);
++        uint32_t rwc = math_dst_rwc(p_tensix, pipe);
++        dst_row = ((instr_mod0 == 10) ? (rwc & 3) : rwc) + dest_reg_addr + math_dest_offset(p_tensix, p_config, pipe);
+         dst_row &= DST_ROWS - 1;
+     }
+     TTSIM_VERIFY(!(dst_row & 1), UnsupportedFunctionality, "dst_row=%d", dst_row);
+ 
+-    uint32_t mask = p_tensix->cc_en ? p_tensix->cc : 0xFFFFFFFF;
++    uint32_t mask = (p_tensix->cc_en && (instr_mod0 != 10)) ? p_tensix->cc : 0xFFFFFFFF;
+     for_each_lane(mask, [=](uint32_t lane) {
+         uint32_t row = (dst_row & ~3) + lane / 8;
+         uint32_t col = 2*(lane & 7) + ((dst_row & 2) >> 1);
+@@ -4419,7 +4447,7 @@ TENSIX_EXECUTE_SFPSTORE() {
+         } else if (instr_mod0 == 3) {
+             value = denormals_as_zeros(value);
+             sfpu_write_cell32(p_tensix, cell_bank, row, col, dst_encode_fp32(value));
+-        } else if (instr_mod0 == 4) {
++        } else if ((instr_mod0 == 4) || (instr_mod0 == 10)) {
+             sfpu_write_cell32(p_tensix, cell_bank, row, col, dst_encode_fp32(value));
+         } else if ((instr_mod0 == 6) || (instr_mod0 == 14)) {
+             sfpu_write_cell16(p_tensix, cell_bank, row, col, value & 0xFFFF);
+@@ -4442,7 +4470,7 @@ TENSIX_EXECUTE_SFPSTORE() {
+     });
+     // The store marks all four rows of its group written, the rows of lanes it leaves disabled too; their cells keep
+     // their old contents
+-    bool is_32b = (instr_mod0 == 3) || (instr_mod0 == 4) || (instr_mod0 == 7) || (instr_mod0 == 9) || (instr_mod0 == 12);
++    bool is_32b = (instr_mod0 == 3) || (instr_mod0 == 4) || (instr_mod0 == 7) || (instr_mod0 == 9) || (instr_mod0 == 10) || (instr_mod0 == 12);
+     for (uint32_t row = dst_row & ~3u; row < (dst_row & ~3u) + 4; row++) {
+         p_tensix->dst_row_valid[dst_valid_row(p_tensix, row, is_32b)] = true;
+     }
+@@ -5154,18 +5182,12 @@ TENSIX_EXECUTE_SFPENCC() {
+     TTSIM_VERIFY(!(instr_mod1 & 4), NonContractualBehavior, "instr_mod1=%d", instr_mod1);
+     TTSIM_VERIFY(!lreg_dest, UnsupportedFunctionality, "lreg_dest=%d", lreg_dest);
+ 
+-    switch (instr_mod1) {
+-        case 0:
+-            TTSIM_VERIFY(!imm12_math, UnsupportedFunctionality, "instr_mod1=%d imm12_math=%d", instr_mod1, imm12_math);
+-            p_tensix->cc = 0xFFFFFFFF;
+-            break;
+-        case 10:
+-            p_tensix->cc = ((imm12_math >> 1) & 1) ? 0xFFFFFFFF : 0;
+-            p_tensix->cc_en = imm12_math & 1;
+-            break;
+-        default:
+-            TTSIM_ERROR(UnsupportedFunctionality, "instr_mod1=%d", instr_mod1);
++    if (instr_mod1 & 2) {
++        p_tensix->cc_en = imm12_math & 1;
++    } else if (instr_mod1 & 1) {
++        p_tensix->cc_en = !p_tensix->cc_en;
+     }
++    p_tensix->cc = (instr_mod1 & 8) ? (((imm12_math >> 1) & 1) ? 0xFFFFFFFF : 0) : 0xFFFFFFFF;
+     return true;
+ }
+ 
