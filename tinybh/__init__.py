@@ -31,14 +31,14 @@ _LAZY = {
     "Graph", "Kernel", "BuiltKernel", "DRAM", "L1", "Math", "MathOps", "Memory", "Span", "Channel", "Carry")},
   **{n: ("tinybh.runtime.buffer", n) for n in ("Buffer", "Layout", "ROW_MAJOR", "TILED")},
 }
-_LAZY_SUBMODULES = {n: f"tinybh.{n}" for n in ("autogen", "precision", "runtime", "sim", "tools")}
+_LAZY_SUBMODULES = {n: f"tinybh.{n}" for n in ("autogen", "precision", "runtime", "sim", "tools", "x280")}
 
 __all__ = [
   "AddrSpace", "Buffer", "BuiltKernel", "Carry", "Channel", "Cluster", "CompiledQueue", "Context", "DRAM", "DType",
   "Graph", "Kernel", "KernelProgram", "L1", "Layout", "Math", "MathOps", "Memory", "Queue", "ROW_MAJOR", "RawKernel",
   "RawStreams", "Span", "Stream", "TILED", "Val", "Variable", "autogen", "bh", "cols", "dtypes", "full", "jit",
   "kernel", "lane_col", "lane_row", "precision", "raw_kernel", "rows", "runtime", "sfpu", "sim", "splat", "stack",
-  "tools", "verify", "zeros",
+  "tools", "verify", "x280", "zeros",
 ]
 
 def __dir__(): return __all__

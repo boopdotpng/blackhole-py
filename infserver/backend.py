@@ -84,6 +84,7 @@ class ModelBackend(ABC):
   max_ctx: int
   block_size: int = 16
   eos_token_ids: tuple[int, ...] = ()
+  supports_device_sampling: bool = False
 
   @abstractmethod
   def encode(self, text: str) -> list[int]: ...
@@ -144,6 +145,16 @@ class ModelBackend(ABC):
     When `run_head=False` (used to bridge non-block-aligned prefix tails), skips LM head
     and returns `({}, None)`.
     """
+
+  def sample_on_device(
+    self,
+    slot: int,
+    params: SamplingParams,
+    history: Sequence[int],
+    rng: np.random.Generator,
+  ) -> int | None:
+    """Optional on-chip sampler (e.g., X280 L2CPU) avoiding host logits D2H copy."""
+    return None
 
   @abstractmethod
   def save_slot(self, slot: int, n_tokens: int) -> StateBlob:

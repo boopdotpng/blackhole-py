@@ -134,7 +134,7 @@ class TestExamplesVerify:
     impl = bh.kernel(matmul_peak, fidelity=fidelity)
     assert check(impl, _ref_matmul_peak, *args)
     tr = trace(impl, *args)
-    assert tr.kernels[0].program.cores == 138
+    assert tr.kernels[0].program.cores == P150.workers
     assert not any(q.code.endswith("_partial_omit") for q in impl.precision(*args).quirks)
     reductions = [u for u in tr.math.outputs[0].toposort() if u.op is Ops.REDUCE]
     assert len(reductions) == 1

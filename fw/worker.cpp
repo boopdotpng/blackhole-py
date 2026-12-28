@@ -48,6 +48,25 @@ INLINE const DispatchSlot *slot_ptr(u32 ep) {
 
 void tensix_idle(u32 i) { fence(); readback(pcbuf(i)); }
 
+// Posted 4-byte write to X280 coherent L3 (addr_hi = X280_ADDR_HI, 16B-aligned src & dst).
+INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo, u32 cp_coord) {
+  write32(stage_addr, val);
+  readback(stage_addr);
+  auto *c = cmd_buf(niu, WRITE_BUF);
+  noc_room(niu, WRITE_BUF, 1);
+  c->packet_tag = 1u << 10;
+  c->ctrl = CTRL_WRITE | static_vc(1);
+  c->targ.lo = stage_addr;
+  c->ret.lo = dst_lo;
+  c->ret.mid = X280_ADDR_HI;
+  c->ret.coord = cp_coord;
+  c->at_len_be = 4u;
+  c->cmd_ctrl = 1;
+  while (noc_ctrl_busy(niu, WRITE_BUF)) {}
+  c->ret.mid = 0;
+  c->set_write_vc();
+}
+
 COLD void pmc_run(const DispatchSlot *slot) {
   u32 command = slot ? 2u : 1u;
   static constexpr u8 controls[] = {8, 0x14, 0x20, 0x38, 0xF8};
@@ -59,7 +78,12 @@ COLD void pmc_run(const DispatchSlot *slot) {
   }
   fence();
   if (!slot) return;
-  noc_issue_atomic(0, CP_PMC_DONE, read32(CP_NOC));
+  u32 cp = read32(CP_NOC), ep = read32(STEP_EPOCH);
+  if (cp == ((3u << 6) | 8u)) {
+    x280_notify(0, WRITE_STAGE + 32, ep, X280_PMC_DONE_LO + read32(CORE_ID) * 16u, cp);
+  } else {
+    noc_issue_atomic(0, CP_PMC_DONE, cp);
+  }
   WAIT_FAST(read32(PMC_RELEASE));
   write32(PMC_RELEASE, 0);
   u32 n = read32(PMC_TABLE), active = slot->active;
@@ -140,8 +164,10 @@ INLINE u32 new_code(const DispatchSlot *slot, u32 last) {
 
 COLD void set_column(u32 active) {
   u32 x = read32(CORE_X), y = read32(CORE_Y), n = min_v(active - x * GRID_ROWS, GRID_ROWS), right = x >= 7;
-  u32 lead = right ? min_v(n, GRID_ROWS - 2) - 1 : n - 1;
-  write_words(COL_NIU, y == lead ? !right : (y > lead), n,
+  bool x280_cp = read32(CP_NOC) == ((3u << 6) | 8u);
+  u32 lead = (!x280_cp && right) ? min_v(n, GRID_ROWS - 2) - 1 : n - 1;
+  u32 lead_niu = x280_cp ? right : !right;
+  write_words(COL_NIU, y == lead ? lead_niu : (y > lead), n,
               y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)), active);
 }
 INLINE void column(const DispatchSlot *slot) {
@@ -239,10 +265,11 @@ NORETURN brisc_done() {
   if (tensix) for (u32 i = 0; i < 3; i++) write32(pcbuf(i), 0);
   volatile u32 *fire = leader ? arm(COL_DONE, leader) : nullptr;
   zero_ctrl(ctrl);
+  u32 ep = read32(STEP_EPOCH);
   write32(STEP_EPOCH, 0);
   fence();
   if (leader) *fire = 1;
-  else { write32(COL_SELF, 1); fence(); }
+  else { write32(COL_SELF, ep); fence(); }
   noc_forget();
   if (tensix) {
     tensix_idle(0); tensix_idle(1); tensix_idle(2);
@@ -285,12 +312,17 @@ NORETURN ncrisc_next() {
   q_reset(1);
   u32 slot_addr = read32(THIS_SLOT);
   if (slot_addr && !read32(COL_LEADER)) {
-    u32 others = read32(COL_MEMBERS) - 1, cp = read32(CP_NOC);
-    WAIT_FAST(read32(COL_SELF));
+    u32 others = read32(COL_MEMBERS) - 1, cp = read32(CP_NOC), ep;
+    WAIT_FAST((ep = read32(COL_SELF)) != 0);
     write32(COL_SELF, 0);
-    volatile u32 *fire = arm(CP_WORK_DONE, cp);
-    WAIT_FAST(read32(COL_DONE) == others);
-    *fire = 1;
+    if (cp == ((3u << 6) | 8u)) {
+      WAIT_FAST(read32(COL_DONE) == others);
+      x280_notify(read32(COL_NIU), WRITE_STAGE, ep, X280_COL_DONE_LO + read32(CORE_X) * 16u, cp);
+    } else {
+      volatile u32 *fire = arm(CP_WORK_DONE, cp);
+      WAIT_FAST(read32(COL_DONE) == others);
+      *fire = 1;
+    }
     write32(COL_DONE, 0);
     fence();
     noc_forget();

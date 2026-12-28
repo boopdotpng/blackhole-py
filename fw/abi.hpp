@@ -64,8 +64,31 @@ inline constexpr u32 DMA_CMDBUF_STAGE = 0xA000, DMA_CMDBUF_CHUNK = 0x4000;
 inline constexpr u32 DMA_STAGING = 0x10000, DMA_BATCH = 0x20000, DMA_SLOTS = 4;
 
 // ---- Queue packets ----
-inline constexpr u32 PKT_EXEC = 1, PKT_WAIT = 3, PKT_SIGNAL = 4, PKT_TIMESTAMP = 5, PKT_COPY = 7, PKT_LINK = 8;
-inline constexpr u32 SYNC_LOCAL = 1u << 0, MAX_COPY = 1u << 30, LINK_TX = 1, LINK_ASYNC = 2, LINK_PUSHED = 4;
+inline constexpr u32 PKT_EXEC = 1, PKT_WAIT = 3, PKT_SIGNAL = 4, PKT_TIMESTAMP = 5, PKT_COPY = 7, PKT_LINK = 8, PKT_CPU_CALL = 9;
+inline constexpr u32 SYNC_LOCAL = 1u << 0, MAX_COPY = 1u << 30, LINK_TX = 1, LINK_ASYNC = 2, LINK_PUSHED = 4, LINK_NOC0 = 8;
+
+// ---- X280 L2CPU 0 (8,3) memory map (top 16 MiB of Bank 5 below 0xFF00_0000) ----
+inline constexpr u64 X280_DDR_BASE     = 0x40012E000000ULL;
+inline constexpr u32 X280_ADDR_HI      = 0x4001u;
+inline constexpr u32 X280_CTRL_OFF     = 0x080000u;
+inline constexpr u32 X280_CP_STATE_OFF = X280_CTRL_OFF + 0x0000u;
+inline constexpr u32 X280_DMA_STATE_OFF= X280_CTRL_OFF + 0x0100u;
+inline constexpr u32 X280_COL_DONE_OFF = X280_CTRL_OFF + 0x0200u;
+inline constexpr u32 X280_PMC_DONE_OFF = X280_CTRL_OFF + 0x0300u;
+inline constexpr u32 X280_CP_RING_OFF  = X280_CTRL_OFF + 0x1000u;
+inline constexpr u32 X280_DMA_RING_OFF = X280_CTRL_OFF + 0x1400u;
+inline constexpr u32 X280_STATS_OFF    = X280_CTRL_OFF + 0x1800u;
+inline constexpr u32 X280_PROF_OFF     = 0x090000u;
+inline constexpr u32 X280_PROF_CAP     = 4096u;
+inline constexpr u32 X280_COL_DONE_LO  = 0x2E000000u + X280_COL_DONE_OFF;
+inline constexpr u32 X280_PMC_DONE_LO  = 0x2E000000u + X280_PMC_DONE_OFF;
+inline constexpr u32 X280_CP_HI_TAG    = (1u << 30) | (3u << 6) | 8u;         // (8,3) CP queue
+inline constexpr u32 X280_DMA_HI_TAG   = (1u << 30) | (1u << 29) | (3u << 6) | 8u; // (8,3) DMA queue
+
+// Built-in X280 PKT_CPU_CALL op IDs
+inline constexpr u32 CPU_OP_NOP    = 0;
+inline constexpr u32 CPU_OP_SAMPLE = 1;
+inline constexpr u32 CPU_OP_CUSTOM = 2;
 
 // Wire views alias the aligned u32 staging buffer directly to avoid copies.
 struct [[gnu::may_alias]] ExecPkt {
@@ -74,10 +97,14 @@ struct [[gnu::may_alias]] ExecPkt {
 struct [[gnu::may_alias]] SyncPkt { u32 opcode, flags, addr_lo, addr_hi, value, reserved[3]; };
 struct [[gnu::may_alias]] CopyPkt { u32 opcode, flags, dst_lo, dst_hi, src_lo, src_hi, bytes, reserved; };
 struct [[gnu::may_alias]] LinkPkt { u32 opcode, flags, addr_lo, addr_hi, bytes, coord, reserved[2]; };
+struct [[gnu::may_alias]] CpuCallPkt {
+  u32 opcode, op_id, flags, arg_bytes, fn_lo, fn_hi, res_lo, res_hi, payload[8];
+};
 static_assert(sizeof(ExecPkt) == 2 * PKT_BYTES && offsetof(ExecPkt, payload) == 40);
 static_assert(sizeof(SyncPkt) == PKT_BYTES && offsetof(SyncPkt, value) == 16);
 static_assert(sizeof(CopyPkt) == PKT_BYTES && offsetof(CopyPkt, bytes) == 24);
 static_assert(sizeof(LinkPkt) == PKT_BYTES && offsetof(LinkPkt, coord) == 20);
+static_assert(sizeof(CpuCallPkt) == 2 * PKT_BYTES && offsetof(CpuCallPkt, payload) == 32);
 
 enum class Engine { Compute, Copy };
 struct PacketView {

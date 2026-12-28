@@ -43,8 +43,8 @@ def test_bhgraph6_encode_includes_sync_noc_and_priors():
   n_sync_edges = int((edges[:, 1] == 3).sum()) if len(edges) else 0
   assert n_sync_nodes > 0 and n_sync_edges > 0
 
-  p_shared = read.specialize(n=4).lower(bh.Buffer((138 * 128, 16, 16), dtypes.f32), stride=0, to="place")
-  p_disjoint = read.specialize(n=4).lower(bh.Buffer((138 * 128, 16, 16), dtypes.f32), stride=128, to="place")
+  p_shared = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=0, to="place")
+  p_disjoint = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=128, to="place")
   n_s, *_ = encode(p_shared, params={"stride": 0})
   n_d, *_ = encode(p_disjoint, params={"stride": 128})
   assert not np.allclose(n_s, n_d)
@@ -97,6 +97,6 @@ def test_bhgraph6_encodes_all_12_op_primitives():
 def test_bhgraph6_predict_cycles_cpp():
   p = two_products.lower(*PRODUCTS, to="place")
   assert predict_cycles(p) > 1000.0
-  p_shared = read.specialize(n=4).lower(bh.Buffer((138 * 128, 16, 16), dtypes.f32), stride=0, to="place")
-  p_disjoint = read.specialize(n=4).lower(bh.Buffer((138 * 128, 16, 16), dtypes.f32), stride=128, to="place")
+  p_shared = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=0, to="place")
+  p_disjoint = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=128, to="place")
   assert predict_cycles(p_shared, params={"stride": 0}) > predict_cycles(p_disjoint, params={"stride": 128})

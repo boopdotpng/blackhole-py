@@ -2,4 +2,6 @@ build/
 *.elf
 *.bin
 *.ld
+!x280.ld
+!x280_aux.ld
 __pycache__/

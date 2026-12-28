@@ -119,6 +119,19 @@ class _Stream:
     self.blob[start:start + len(arg_bytes)] = arg_bytes
     self.patches.extend((start + off, n, fmt, aoff, bnd) for off, n, fmt, aoff, bnd in rel)
 
+  def add_cpu_call(self, op_id:int, payload:bytes, fn_addr:int|Param=0, res_addr:int|Param=0, flags:int=0,
+                   patches:Sequence[tuple[int, str, str, int, tuple[int, int]|None]]=(),
+                   mem_fields:Sequence[tuple[int, int|Param]]=()):
+    p = len(self.blob)
+    fn_v = self._addr(fn_addr, 0, p, 16)
+    res_v = self._addr(res_addr, 0, p, 24)
+    start = self.pkt("IIIIQQ", abi.PKT_CPU_CALL, op_id, flags, len(payload), fn_v, res_v, size=32 + len(payload)) + 32
+    self.blob[start:start + len(payload)] = payload
+    for off, val in mem_fields:
+      v = self._addr(val, 0, start, off)
+      struct.pack_into("<Q", self.blob, start + off, v)
+    self.patches.extend((start + off, n, fmt, aoff, bnd) for off, n, fmt, aoff, bnd in patches)
+
   def add_copy_local(self, dst:int|Param, src:int|Param, nbytes:int):
     for off in range(0, nbytes, abi.MAX_COPY):
       p = len(self.blob)
@@ -187,6 +200,24 @@ class _Stream:
 class CompiledQueue:
   """Pre-encoded, replayable host command stream across one or more Blackhole cards."""
   def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None, kernels:dict[int, Any]|None=None):
+    # Upgrade large aligned non-overlapping copy_local ops on X280 cards to on-demand 16-worker Tensix DMA (~57 GB/s!)
+    has_exec = {op.card for op in ops if op.kind == "exec"}
+    upgraded: list[_Op] = []
+    for op in ops:
+      if op.kind == "copy_local" and op.card not in has_exec and getattr(op.card, "_fast_dma_ok", lambda: False)():
+        dst, src, nb = op.payload
+        d_addr = dst.addr if isinstance(dst, Mem) else dst
+        s_addr = src.addr if isinstance(src, Mem) else src
+        if (nb >= 256 * 1024 and (nb & 16383) == 0
+            and isinstance(d_addr, int) and isinstance(s_addr, int)
+            and ((d_addr >> 62) != 1) and ((s_addr >> 62) != 1)
+            and (d_addr & 63) == 0 and (s_addr & 63) == 0):
+          prog = op.card._get_fast_dma_prog()
+          args = struct.pack("<QQI", d_addr, s_addr, nb // 16384)
+          upgraded.append(_Op("exec", op.card, "compute", op.timed, op.name, (prog, args), op.reads, op.writes))
+          continue
+      upgraded.append(op)
+    ops = upgraded
     self.ops, self.refs, self.arena_bytes, self._kernels = ops, tuple(refs), dict(arena_bytes or {}), dict(kernels or {})
     self.cards = list(dict.fromkeys(op.card for op in ops))
     if len(self.cards) > 1 and any(op.kind == "exec" and (op.payload[0].flags & abi.PROG_EXCHANGE) for op in ops):
@@ -233,6 +264,7 @@ class CompiledQueue:
         self._stamps.append((op, c, off // 8, pmc_buf, pmc_names))
         q.pkt("IIQI", abi.PKT_TIMESTAMP, 0, sl.addr + off, 0)
       if op.kind == "exec": q.add_exec(*op.payload, self.programs, pmc_addr=pmc_addr)
+      elif op.kind == "cpu_call": q.add_cpu_call(*op.payload)
       elif op.kind == "shard":
         dst, groups = op.payload
         for src, ids in groups:
@@ -278,7 +310,9 @@ class CompiledQueue:
       if any(q.l1_ends): c.check_l1(q.l1_ends, "graph replay")
       q.patch(int(c.tl[1]), c.cp_sync, c.dma_sync, patches)
     for (c, qname), q in self.streams.items():
-      (c.compute if qname == "compute" else c.copy_q).submit(q.mem.addr, q.pkt_bytes)
+      rq = c.compute if qname == "compute" else c.copy_q
+      if getattr(rq, "_inline_mv", None) is not None: rq.submit(q.mem.addr, q.pkt_bytes, q.mv)
+      else: rq.submit(q.mem.addr, q.pkt_bytes)
     for c in self.cards:
       self.last[c] = c.tl[1] = (int(c.tl[1]) + 1) & 0xffffffff
       ncp, ndma = self.sync_counts[c]
@@ -485,6 +519,19 @@ class Queue:
     if _kernel is not None: self._kernels[prog.pid] = _kernel
     self.ops.append(_Op("exec", card, "compute", timed, name or prog.name or "exec", (prog, args), r_mems, w_mems))
 
+  def cpu_call(self, card:Card, op_id:int, payload:bytes=b"", *, fn_addr:int|Param=0, res_addr:int|Mem|Param=0,
+               flags:int=0, patches:Sequence[tuple[int, str, str, int, tuple[int, int]|None]]=(),
+               mem_fields:Sequence[tuple[int, Mem]]=(),
+               reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str="x280_call") -> None:
+    """Record an inline zero-overhead `PKT_CPU_CALL` on the card's X280 CQ right inside the compute stream."""
+    for m in (*reads, *writes, *([res_addr] if isinstance(res_addr, Mem) else []), *(mf for _, mf in mem_fields)):
+      if isinstance(m, Mem):
+        m.check(self)
+        self._refs[id(m.root)] = m.root
+    self.ops.append(_Op("cpu_call", card, "compute", timed, name,
+                        (op_id, bytes(payload), fn_addr, res_addr, flags, tuple(patches), tuple(mem_fields)),
+                        tuple(reads), tuple(writes)))
+
   def copy(self, dst:Mem|memoryview|bytearray, src:Mem|memoryview|bytearray, *,
            nbytes:int|None=None, via:str|None=None, max_links:int|None=None, timed:bool=False, name:str="") -> None:
     """Record a host<->DRAM, intra-card DRAM, or inter-card (`via='eth'|'pcie'`) copy of `nbytes` bytes."""
@@ -653,6 +700,10 @@ class Queue:
           self._kernels[prog.pid] = kernel
         pargs = [patchable(a) if isinstance(a, Mem) else a for a in args] if isinstance(args, (list, tuple)) else args
         out_ops.append(replace(op, payload=(prog, pargs)))
+      elif op.kind == "cpu_call":
+        op_id, payload, fn_addr, res_addr, flags, patches, mem_fields = op.payload
+        out_ops.append(replace(op, payload=(op_id, payload, to_addr(fn_addr), to_addr(res_addr), flags, patches,
+                                            tuple((off, to_addr(m)) for off, m in mem_fields))))
       elif op.kind == "shard":
         out_ops.append(replace(op, payload=(op.payload[0], [(to_addr(b), ids) for b, ids in op.payload[1]])))
       else: out_ops.append(replace(op, payload=tuple(to_addr(x) for x in op.payload)))

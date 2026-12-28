@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
 from tinybh.runtime import Param, Queue
-from infserver.backend import ModelBackend, StateBlob, StreamParser
+from tinybh.x280 import X280Sampler
+from infserver.backend import ModelBackend, SamplingParams, StateBlob, StreamParser
 from infserver.models.common import (
   gather_d2h_ranks,
   plan_fixed_chunks,
@@ -85,6 +86,30 @@ class InklingBackend(ModelBackend):
       cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
+
+    self._x280_sampler: X280Sampler | None = None
+    if not offline and tp == 1 and len(self.model.ranks) == 1:
+      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
+      self.supports_device_sampling = True
+
+  def close(self) -> None:
+    if self._x280_sampler is not None:
+      self._x280_sampler.close()
+      self._x280_sampler = None
+
+  def sample_on_device(
+    self,
+    slot: int,
+    params: SamplingParams,
+    history: Sequence[int],
+    rng: np.random.Generator,
+  ) -> int | None:
+    if self._x280_sampler is None:
+      return None
+    assert slot == 0
+    return self._x280_sampler.sample_buffer(
+      self.model.ranks[0].s.logits, params, history, rng, vocab_size=self.unpadded_vocab
+    )
 
   @staticmethod
   def _load_tok(tokenizer_path: str | Path | None, *, offline: bool):

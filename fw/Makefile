@@ -18,8 +18,15 @@ COMMON  := noc.cpp
 QUEUE   := queue.cpp
 LINK    := image.ld.in
 DEPS    := Makefile $(HEADERS) $(COMMON) $(LINK)
-BINS    := $(OUT)/erisc.bin $(OUT)/dma0.bin $(OUT)/dma1.bin $(OUT)/cp.bin $(OUT)/worker.bin
-IMAGES  := $(BINS) $(BINS:.bin=.elf)
+BINS    := $(OUT)/erisc.bin $(OUT)/dma0.bin $(OUT)/dma1.bin $(OUT)/cp.bin $(OUT)/worker.bin $(OUT)/x280.bin $(OUT)/x280_aux.bin $(OUT)/rnmi.bin
+IMAGES  := $(OUT)/erisc.bin $(OUT)/dma0.bin $(OUT)/dma1.bin $(OUT)/cp.bin $(OUT)/worker.bin \
+           $(OUT)/erisc.elf $(OUT)/dma0.elf $(OUT)/dma1.elf $(OUT)/cp.elf $(OUT)/worker.elf
+
+X280_CXXFLAGS := --target=riscv64-none-unknown-elf -march=rv64gcv -mabi=lp64d -mcmodel=medany \
+                 -std=c++23 -O2 -DTT_DRAM_SWIZZLE -Wall -Wextra -Werror \
+                 -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+                 -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib \
+                 -fuse-ld=lld -Wl,--gc-sections,--build-id=none -I. $(EXTRA)
 RUN     := env PYTHONPATH=.. TT_LOCAL_FW=$(abspath $(OUT)) $(PYTHON)
 
 .PHONY: all hashes verify size asm clean
@@ -54,6 +61,22 @@ WORKER_ABI := -fno-lto -ffixed-x6 -ffixed-x7 -ffixed-x28 -ffixed-x29 -ffixed-x30
 # Unified worker image (runtime + NoC library) at WORKER_BASE..FLAG_STAGE.
 $(OUT)/worker.bin $(OUT)/worker.elf &: worker.cpp worker_services.hpp $(DEPS)
 	$(call BUILD_FW,worker,0x200,0x4200,$(WORKER_ABI) -O2,worker.cpp)
+
+# X280 L2CPU unified CQ + DMA + Sampler firmware (RV64GCV) and 58B RNMI hot-reload stub.
+$(OUT)/x280.bin $(OUT)/x280.elf &: x280.cpp x280_sampler.hpp x280.ld abi.hpp Makefile
+	@mkdir -p $(OUT)
+	$(CXX) $(X280_CXXFLAGS) -T x280.ld x280.cpp -o $(OUT)/x280.elf
+	$(OBJCOPY) -O binary $(OUT)/x280.elf $(OUT)/x280.bin
+
+$(OUT)/x280_aux.bin $(OUT)/x280_aux.elf &: x280_aux.cpp x280_aux.ld abi.hpp Makefile
+	@mkdir -p $(OUT)
+	$(CXX) $(X280_CXXFLAGS) -T x280_aux.ld x280_aux.cpp -o $(OUT)/x280_aux.elf
+	$(OBJCOPY) -O binary $(OUT)/x280_aux.elf $(OUT)/x280_aux.bin
+
+$(OUT)/rnmi.bin: rnmi.S Makefile
+	@mkdir -p $(OUT)
+	$(CXX) --target=riscv64-none-unknown-elf -march=rv64gc -mabi=lp64d -nostdlib -c rnmi.S -o $(OUT)/rnmi.o
+	$(OBJCOPY) -O binary -j .text $(OUT)/rnmi.o $(OUT)/rnmi.bin
 
 hashes: $(BINS)
 	@$(PYTHON) -c 'import hashlib, pathlib; print({n: hashlib.sha256(pathlib.Path("$(OUT)", n).read_bytes()).hexdigest() for n in ("erisc.bin", "dma0.bin", "dma1.bin", "cp.bin", "worker.bin")})'

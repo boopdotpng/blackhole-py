@@ -30,7 +30,7 @@ class _FakeHost:
 
 
 class _FakeCard(Card):
-  name, grid, workers, l1_limits, exchange_peer, _closed = "TT", P150, P150.worker_coords(), (L1_END,) * 138, None, False
+  name, grid, workers, l1_limits, exchange_peer, _closed = "TT", P150, P150.worker_coords(), (L1_END,) * P150.workers, None, False
   def __init__(self, dram_size: int = 1 << 24, dram_base: int = 0x1000000):
     self.tl, self.cp_sync, self.dma_sync, self.l1_allocs, self._l1_limits, self._next = [0, 0], 0, 0, {}, None, 0x10000
     self.timeline = Mem(self, 0x9000, 16, "host", _FakeHost(16))
@@ -99,8 +99,8 @@ def test_layouts_safetensors_shard_plan_and_bfp(tmp_path):
 
   p0 = ShardPlan.build(P100, 0, lambda r, x, y: (r, x) if x % 2 else None)
   p1 = ShardPlan.build(P150, 1, lambda r, x, y: (r, x) if x % 2 else None)
-  assert (p0.mask.bit_count(), p1.mask.bit_count()) == (58, 68)
-  assert p1.groups[-1] == ((1, 13), tuple(range(130, 138)))
+  assert (p0.mask.bit_count(), p1.mask.bit_count()) == (60, 70)
+  assert p1.groups[-1] == ((1, 13), tuple(range(130, 140)))
   assert p0.local_shape((2, 14, 19, 37)) == (19, 37)
   with pytest.raises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: -1)
   with pytest.raises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: () if y else 0).local_shape((14, 19, 37))

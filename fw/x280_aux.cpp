@@ -1,0 +1,283 @@
+// Aux L2CPU cluster firmware for Clusters 1 (8,9 / Bank 6), 2 (8,5 / Bank 7), and 3 (8,7 / Bank 7).
+// Runs position-independently at cluster-local GDDR6 base (C1/C2: 0x4001_2E00_0000, C3: 0x4001_2E40_0000).
+// Recruited by Cluster 0 (8,3) for 4-cluster parallel DRAM/Host PKT_COPY and parallel logits read!
+#include "abi.hpp"
+
+namespace {
+
+inline constexpr u64 CCACHE_FLUSH64 = 0x02010200ULL;
+inline constexpr u64 L2PF_BASE      = 0x02030000ULL;
+inline constexpr u64 TLB_2M_CFG     = 0x2FF00000ULL;
+inline constexpr u64 TLB_128G_CFG   = 0x2FF00E00ULL;
+inline constexpr u64 WIN_2M_SYS     = 0x000430000000ULL;
+inline constexpr u64 WIN_2M_MEM     = 0x400430000000ULL;
+inline constexpr u64 WIN_128G_SYS   = 0x080430000000ULL;
+inline constexpr u64 WIN_128G_MEM   = 0x480430000000ULL;
+inline constexpr u64 LOCAL_DDR_MEM  = 0x400030000000ULL;
+inline constexpr u64 LOCAL_DDR_SYS  = 0x000030000000ULL;
+
+inline constexpr u32 PCIE_X = 19u, PCIE_Y = 24u;
+inline constexpr u16 dram_ports[DRAM_BANKS][3] = {
+  {0x391, 0x351, 0x311}, {0x3D1, 0x411, 0x451}, {0x491, 0x4D1, 0x511}, {0x551, 0x591, 0x5D1},
+  {0x392, 0x352, 0x312}, {0x452, 0x412, 0x3D2}, {0x512, 0x4D2, 0x492}, {0x5D2, 0x592, 0x552},
+};
+
+static inline void fence_all() { __asm__ volatile("fence iorw, iorw" ::: "memory"); }
+static inline void fence_ow()  { __asm__ volatile("fence ow, ow" ::: "memory"); }
+static inline void cpu_pause() { __asm__ volatile(".word 0x0100000f" ::: "memory"); }
+template <typename T> static inline T min_v(T a, T b) { return a < b ? a : b; }
+
+static inline void flush_l3_range(u64 phys_addr, u64 bytes) {
+  u64 a = phys_addr & ~63ULL, end = (phys_addr + bytes + 63ULL) & ~63ULL;
+  volatile u64 *fl = reinterpret_cast<volatile u64 *>(CCACHE_FLUSH64);
+  fence_ow();
+  for (; a < end; a += 64ULL) *fl = a;
+  fence_all();
+}
+
+static inline void cfg_tlb_2m(u32 idx, u32 xs, u32 ys, u32 xe, u32 ye, u64 addr, u32 noc) {
+  volatile u32 *cfg = reinterpret_cast<volatile u32 *>(TLB_2M_CFG + static_cast<u64>(idx) * 16ULL);
+  u64 loff = (addr >> 21) & ((1ULL << 43) - 1ULL);
+  u32 prop_lo = (xe & 63u) | ((ye & 63u) << 6) | ((xs & 63u) << 12) | ((ys & 63u) << 18)
+              | (2u << 25) | (1u << 28) | ((noc & 1u) << 31);
+  fence_all();
+  cfg[0] = static_cast<u32>(loff); cfg[1] = static_cast<u32>(loff >> 32); cfg[2] = prop_lo; cfg[3] = 0u;
+  fence_all();
+}
+
+static inline void cfg_tlb_128g(u32 idx, u32 x, u32 y, u64 addr, u32 noc) {
+  volatile u32 *cfg = reinterpret_cast<volatile u32 *>(TLB_128G_CFG + static_cast<u64>(idx) * 12ULL);
+  u32 loff = static_cast<u32>((addr >> 37) & ((1ULL << 27) - 1ULL));
+  u32 prop_lo = (x & 63u) | ((y & 63u) << 6) | ((x & 63u) << 12) | ((y & 63u) << 18)
+              | (2u << 25) | ((noc & 1u) << 31);
+  fence_all();
+  cfg[0] = loff; cfg[1] = prop_lo; cfg[2] = 0u;
+  fence_all();
+}
+
+static inline void rvv_copy_64(void *dst, const void *src, u64 bytes) {
+  u8 *d = static_cast<u8 *>(dst);
+  const u8 *s = static_cast<const u8 *>(src);
+  for (u64 off = 0; off < bytes; off += 64ULL) {
+    __asm__ volatile(
+      "vsetvli zero, %0, e32, m1, ta, ma\n"
+      "vle32.v v0, (%1)\n"
+      "vse32.v v0, (%2)\n"
+      :: "r"(16), "r"(s + off), "r"(d + off) : "memory"
+    );
+  }
+}
+
+static inline void copy_bytes(void *dst, const void *src, u64 bytes) {
+  u8 *d = static_cast<u8 *>(dst);
+  const u8 *s = static_cast<const u8 *>(src);
+  if (!((reinterpret_cast<u64>(d) | reinterpret_cast<u64>(s)) & 63ULL) && bytes >= 64ULL) {
+    u64 bulk = bytes & ~63ULL;
+    rvv_copy_64(d, s, bulk);
+    d += bulk; s += bulk; bytes -= bulk;
+  }
+  if (!((reinterpret_cast<u64>(d) | reinterpret_cast<u64>(s)) & 3ULL)) {
+    while (bytes >= 4ULL) {
+      *reinterpret_cast<volatile u32 *>(d) = *reinterpret_cast<const volatile u32 *>(s);
+      d += 4; s += 4; bytes -= 4;
+    }
+  }
+  while (bytes--) *reinterpret_cast<volatile u8 *>(d++) = *reinterpret_cast<const volatile u8 *>(s++);
+}
+
+static inline u32 dram_bank8(u32 page) {
+#ifdef TT_DRAM_SWIZZLE
+  return (page ^ (page >> 5) ^ (page >> 9)) & 7u;
+#else
+  return page & 7u;
+#endif
+}
+static inline u32 div7(u32 p) {
+  u32 q = static_cast<u32>((static_cast<u64>(p) * 0x24924925ULL) >> 32);
+  return (((p - q) >> 1) + q) >> 2;
+}
+struct DramPage { u32 offset, bank; };
+static inline DramPage dram_page(u32 page, u32 banks) {
+  if (banks == 8u) return {(page >> 3) << 12, dram_bank8(page)};
+  u32 q = div7(page), r = page - q * 7u;
+#ifdef TT_DRAM_SWIZZLE
+  r += q & 3u;
+  if (r >= 7u) r -= 7u;
+#endif
+  return {q << 12, r};
+}
+
+// Aux mailbox at cluster_base + 0x10000 (64 KiB above aux code)
+struct AuxMailbox {
+  volatile u32 ready;       // +0x00: 1 once booted
+  volatile u32 cluster_id;  // +0x04: 1, 2, or 3 (seeded by host)
+  volatile u32 local_bank;  // +0x08: 6 for C1, 7 for C2/C3 (seeded by host)
+  volatile u32 n_banks;     // +0x0C: 7 or 8 (seeded by host)
+  volatile u64 go_gen;      // +0x10: bumped by Cluster 0 to start job
+  volatile u64 done_gen;    // +0x18: written by Aux Hart 0 on completion
+  volatile u32 op;          // +0x20: 1 = striped PKT_COPY, 2 = DRAM->C0 L3 read
+  volatile u32 bytes;       // +0x24
+  volatile u32 dlo, dhi;    // +0x28, +0x2C (for op=2: 64-bit C0 target addr!)
+  volatile u32 slo, shi;    // +0x30, +0x34
+  volatile u32 bank_mask;   // +0x38: bitmask of banks owned by this cluster (for op=1/2)
+  volatile u32 trap_cause;  // +0x3C: non-zero if a trap occurred
+};
+
+struct DramWin {
+  u32 base_tlb, local_bank, noc;
+  u32 chunk[8];
+  bool valid[8];
+  void init(u32 tlb0, u32 lbank, u32 n) {
+    base_tlb = tlb0; local_bank = lbank; noc = n;
+    for (int i = 0; i < 8; i++) { valid[i] = false; chunk[i] = 0; }
+  }
+  u64 addr(u32 bank, u32 off, bool cached) {
+    if (bank == local_bank) return (cached ? LOCAL_DDR_MEM : LOCAL_DDR_SYS) + static_cast<u64>(off);
+    u32 ch = off >> 21;
+    if (!valid[bank] || chunk[bank] != ch) {
+      u32 coord = dram_ports[bank][noc];
+      cfg_tlb_2m(base_tlb + bank, coord & 63u, (coord >> 6) & 63u, coord & 63u, (coord >> 6) & 63u,
+                 static_cast<u64>(ch) << 21, noc);
+      chunk[bank] = ch; valid[bank] = true;
+    }
+    return (cached ? WIN_2M_MEM : WIN_2M_SYS) + static_cast<u64>(base_tlb + bank) * 0x200000ULL + (off & 0x1FFFFFULL);
+  }
+};
+
+}  // namespace
+
+extern "C" void aux_main(u64 hart, u64 base_addr) {
+  *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL + 0ULL) = 0x15811u;
+  *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL + 4ULL) = 0x38C84Eu;
+  if (hart != 0u) {
+    for (;;) cpu_pause();
+  }
+
+  auto *mb = reinterpret_cast<AuxMailbox *>(base_addr + 0x10000ULL);
+  u32 cid = mb->cluster_id;
+  u32 lbank = mb->local_bank;
+  u32 banks = (mb->n_banks == 7u || mb->n_banks == 8u) ? mb->n_banks : 8u;
+
+  DramWin dsrc, ddst;
+  dsrc.init(16u, lbank, 1u);
+  ddst.init(24u, lbank, cid & 1u);
+
+  // 2M TLB 32..34 -> Cluster 0 (8,3) DDR/L3 (0x4001_2E00_0000, 6 MiB span!) via NoC 0 posted writes.
+  // Cluster 0 NEVER issues NoC reads to Aux clusters — we push completion directly to C0's local L3 (aux_done)!
+  cfg_tlb_2m(32u, 8u, 3u, 8u, 3u, 0x40012E000000ULL, 0u);
+  cfg_tlb_2m(33u, 8u, 3u, 8u, 3u, 0x40012E200000ULL, 0u);
+  cfg_tlb_2m(34u, 8u, 3u, 8u, 3u, 0x40012E400000ULL, 0u);
+  volatile u64 *c0_done = reinterpret_cast<volatile u64 *>(
+    WIN_2M_SYS + 32ULL * 0x200000ULL + X280_CTRL_OFF + 0x0C00ULL + static_cast<u64>(cid) * 16ULL);
+
+  u64 host_hi = ~0ULL;
+  auto host_ptr = [&](u64 ha, bool cached) -> u64 {
+    u64 hi = ha >> 37;
+    if (hi != host_hi) {
+      cfg_tlb_128g(0u, PCIE_X, PCIE_Y, ha, 0u); // NoC 0 for PCIe, disjoint from NoC 1 DRAM reads!
+      host_hi = hi;
+    }
+    return (cached ? WIN_128G_MEM : WIN_128G_SYS) + (ha & ((1ULL << 37) - 1ULL));
+  };
+
+  mb->go_gen = 0ULL;
+  mb->done_gen = 0ULL;
+  fence_ow();
+  mb->ready = 1u;
+  fence_ow();
+
+  u64 seen = 0ULL;
+  for (;;) {
+    u64 g = mb->go_gen;
+    if (g == seen) { cpu_pause(); continue; }
+    seen = g;
+    fence_all();
+
+    u32 op = mb->op, bytes = mb->bytes, bmask = mb->bank_mask;
+    u32 dlo = mb->dlo, dhi = mb->dhi, slo = mb->slo, shi = mb->shi;
+
+    if (op == 1u) {
+      // Parallel striped PKT_COPY: process only pages whose bank is in bmask (or page % 4 == cid if neither is DRAM)
+      bool dst_dram = (dhi >> 31) != 0, src_dram = (shi >> 31) != 0;
+      u32 rem = bytes, p_idx = 0u;
+      while (rem) {
+        u32 within = src_dram ? (slo & 4095u) : (dst_dram ? (dlo & 4095u) : 0u);
+        u32 n = min_v(rem, 4096u - within);
+        u32 s_page = (slo >> 12) | ((shi & 0xFFu) << 20);
+        u32 d_page = (dlo >> 12) | ((dhi & 0xFFu) << 20);
+        DramPage sdp = src_dram ? dram_page(s_page, banks) : DramPage{0, 0};
+        DramPage ddp = dst_dram ? dram_page(d_page, banks) : DramPage{0, 0};
+        bool mine = src_dram ? ((bmask >> sdp.bank) & 1u)
+                  : (dst_dram ? ((bmask >> ddp.bank) & 1u) : ((p_idx & 3u) == cid));
+        if (mine) {
+          u64 sp = src_dram ? dsrc.addr(sdp.bank, sdp.offset + (slo & 4095u), true)
+                            : host_ptr((static_cast<u64>(shi) << 32) | slo, true);
+          u64 dp = dst_dram ? ddst.addr(ddp.bank, ddp.offset + (dlo & 4095u), false)
+                            : host_ptr((static_cast<u64>(dhi) << 32) | dlo, false);
+          flush_l3_range(sp, n);
+          copy_bytes(reinterpret_cast<void *>(dp), reinterpret_cast<const void *>(sp), n);
+          flush_l3_range(sp, n);
+        }
+        rem -= n; p_idx++;
+        u32 os = slo; slo += n; if (slo < os) shi++;
+        u32 od = dlo; dlo += n; if (dlo < od) dhi++;
+      }
+      fence_ow();
+    } else if (op == 2u) {
+      // Parallel DRAM logits read -> Cluster 0's coherent L3 (via TLB 32..34 pointing at 0x4001_2E00_0000!)
+      u64 c0_dst = (static_cast<u64>(dhi) << 32) | dlo; // offset relative to 0x4001_2E00_0000 (< 6 MiB)
+      u32 rem = bytes;
+      while (rem) {
+        u32 within = slo & 4095u;
+        u32 n = min_v(rem, 4096u - within);
+        u32 page = (slo >> 12) | ((shi & 0xFFu) << 20);
+        auto dp = dram_page(page, banks);
+        if ((bmask >> dp.bank) & 1u) {
+          u64 sp = dsrc.addr(dp.bank, dp.offset + within, true);
+          u32 tlb_i = 32u + static_cast<u32>(c0_dst >> 21);
+          u64 dst_p = WIN_2M_SYS + static_cast<u64>(tlb_i) * 0x200000ULL + (c0_dst & 0x1FFFFFULL);
+          flush_l3_range(sp, n);
+          copy_bytes(reinterpret_cast<void *>(dst_p), reinterpret_cast<const void *>(sp), n);
+          flush_l3_range(sp, n);
+        }
+        rem -= n;
+        c0_dst += n;
+        u32 os = slo; slo += n; if (slo < os) shi++;
+      }
+      fence_ow();
+    }
+
+    mb->done_gen = g;
+    *c0_done = g;
+    fence_ow();
+  }
+}
+
+__asm__(
+  ".section .text.start, \"ax\"\n"
+  ".global _start\n"
+  "_start:\n"
+  "  la t0, _aux_trap\n"
+  "  csrw mtvec, t0\n"
+  "  csrw 0x7c1, zero\n"
+  "  li t0, (1 << 9) | (1 << 13)\n"
+  "  csrs mstatus, t0\n"
+  "  la a1, _start\n"           // PC-relative base_addr under -mcmodel=medany!
+  "  csrr a0, mhartid\n"
+  "  li t0, 0x30000\n"          // stack top = base + 192 KiB
+  "  add sp, a1, t0\n"
+  "  slli t0, a0, 14\n"         // 16 KiB stack per hart
+  "  sub sp, sp, t0\n"
+  "  call aux_main\n"
+  "1: j 1b\n"
+  ".balign 4\n"
+  "_aux_trap:\n"
+  "  la t0, _start\n"
+  "  li t1, 0x1003C\n"
+  "  add t0, t0, t1\n"
+  "  csrr t2, mcause\n"
+  "  ori t2, t2, 0x100\n"
+  "  sw t2, 0(t0)\n"
+  "  fence ow, ow\n"
+  "2: j 2b\n"
+);

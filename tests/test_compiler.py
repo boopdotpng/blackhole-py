@@ -105,7 +105,7 @@ class TestCompiler:
   def test_device_workers(self):
     cards = [object.__new__(Card) for _ in range(2)]
     with patch.dict(cluster._cards, enumerate(cards)):
-      for i, (grid, count) in enumerate(((P150, 138), (P100A, 118))):
+      for i, (grid, count) in enumerate(((P150, P150.workers), (P100A, P100A.workers))):
         cards[i].grid = grid
         dev = get_card(i)
         dev.l1_allocs, dev._l1_limits, dev.workers = {}, None, tuple(range(count))

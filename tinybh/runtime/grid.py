@@ -5,7 +5,7 @@ from tinybh.runtime.abi import GRID_COLS, GRID_ROWS
 from tinybh.helpers import TT_GRID
 from tinybh.runtime.sys import probe_sysfs, visible_cards
 
-MAX_COLS, MAX_ROWS, MAX_BANKS, DRAM_BANK_SIZE = GRID_COLS, GRID_ROWS, 8, 0xff000000
+MAX_COLS, MAX_ROWS, MAX_BANKS, DRAM_BANK_SIZE = GRID_COLS, GRID_ROWS, 8, 0xfe000000
 _SKU_SPECS = {"p150": (14, 8), "p100a": (12, 7), "p100": (12, 8), "p300": (12, 8)}
 
 def worker_x(x:int) -> int:
@@ -24,7 +24,7 @@ class Grid:
   cols: int = MAX_COLS
   rows: int = MAX_ROWS
   banks: int = MAX_BANKS
-  reserved: int = 2
+  reserved: int = 0
   eth_mask: int = 0x3fff
   sku: str = ""
 
@@ -52,14 +52,12 @@ class Grid:
     return f"{tag} ({self.cols}x{self.rows}={self.tiles} tiles, {self.workers} workers, {self.banks} banks)"
   @property
   def cp_coord(self) -> tuple[int, int]:
-    """Physical NoC `(x, y)` coordinate of the reserved Command Processor (CP) tile."""
-    if self.reserved < 2: raise ValueError("grid has no reserved CP tile")
-    return self.core_coord(self.tiles - 2)
+    """Physical NoC `(x, y)` coordinate of the Command Processor (L2CPU 0 when `reserved == 0`)."""
+    return (8, 3) if self.reserved == 0 else self.core_coord(self.tiles - 2)
   @property
   def dma_coord(self) -> tuple[int, int]:
-    """Physical NoC `(x, y)` coordinate of the reserved DMA tile."""
-    if self.reserved < 1: raise ValueError("grid has no reserved DMA tile")
-    return self.core_coord(self.tiles - 1)
+    """Physical NoC `(x, y)` coordinate of the DMA engine (L2CPU 0 when `reserved == 0`)."""
+    return (8, 3) if self.reserved == 0 else self.core_coord(self.tiles - 1)
 
   def worker_coords(self) -> tuple[tuple[int, int], ...]:
     """Tuple of physical NoC `(x, y)` coordinates for all active workers."""
@@ -91,7 +89,7 @@ class Grid:
     return f"{n}/{nw}c"
 
   @classmethod
-  def from_telemetry(cls, cols_mask:int, banks_mask:int, eth_mask:int=0x3fff, *, sku:str="", reserved:int=2) -> Grid:
+  def from_telemetry(cls, cols_mask:int, banks_mask:int, eth_mask:int=0x3fff, *, sku:str="", reserved:int=0) -> Grid:
     """Construct a `Grid` from ARC telemetry harvesting masks."""
     return cls((cols_mask & ((1 << MAX_COLS) - 1)).bit_count(), MAX_ROWS, (banks_mask & ((1 << MAX_BANKS) - 1)).bit_count(),
                reserved, eth_mask & 0x3fff, sku.lower())

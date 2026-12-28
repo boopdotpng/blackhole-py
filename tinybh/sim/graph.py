@@ -309,7 +309,7 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
 
 def encode(p, *, params: dict[str, int] | None = None):
   if p.placement is None: p = p.lower(to="place")
-  if p.grid.banks != 8 or p.grid.workers != 138: raise ValueError("P150 only")
+  if p.grid.banks != 8 or p.grid.workers not in (138, 140): raise ValueError("P150 only")
   if not (ops := p.ops): raise ValueError("empty graph")
   param_env = {slot: int(params[name]) for slot, (name, _, _) in enumerate(p.params) if params and name in params}
   scope_eval = _eval_scopes(p, {o.id: o.arg for o in ops if o.kind in ("RANGE", "IF")}, param_env)

@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
 from tinybh.runtime import Param, Queue
-from infserver.backend import ModelBackend, StateBlob, StreamParser
+from tinybh.x280 import X280Sampler
+from infserver.backend import ModelBackend, SamplingParams, StateBlob, StreamParser
 from infserver.models.common import (
   gather_d2h_ranks,
   plan_fixed_chunks,
@@ -88,6 +89,11 @@ class Qwen3_8_27BBackend(ModelBackend):
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
 
+    self._x280_sampler: X280Sampler | None = None
+    if not offline and tp == 1 and len(self._logit_bufs) == 1:
+      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
+      self.supports_device_sampling = True
+
   @staticmethod
   def _load_tokenizer(tokenizer_path: str | Path | None, *, offline: bool):
     tok_file = Path(tokenizer_path) if tokenizer_path else (WEIGHTS_ROOT / "bf16/tokenizer.json")
@@ -99,6 +105,9 @@ class Qwen3_8_27BBackend(ModelBackend):
     raise FileNotFoundError(f"Qwen 3.8 27B tokenizer not found: {tok_file}")
 
   def close(self) -> None:
+    if self._x280_sampler is not None:
+      self._x280_sampler.close()
+      self._x280_sampler = None
     if self.offline: return
     for b in (*self._body_scratch, *self._head_scratch, *self._logit_bufs):
       b.free()
@@ -150,9 +159,28 @@ class Qwen3_8_27BBackend(ModelBackend):
     for offset, tid in enumerate(token_ids):
       self._body_run.run({"tok": int(tid), "pos": base + offset}, wait=True)
 
+  def sample_on_device(
+    self,
+    slot: int,
+    params: SamplingParams,
+    history: Sequence[int],
+    rng: np.random.Generator,
+  ) -> int | None:
+    if self._x280_sampler is None:
+      return None
+    assert slot == 0
+    return self._x280_sampler.sample_buffer(
+      self._logit_bufs[0], params, history, rng, vocab_size=VOCAB
+    )
+
   def head_step(self, slot: int, *, need_logits: bool) -> tuple[int, np.ndarray | None]:
     assert slot == 0
     self._head_run.run(wait=True)
+    if not need_logits and self._x280_sampler is not None:
+      am = self._x280_sampler.sample_buffer(
+        self._logit_bufs[0], SamplingParams(temperature=0.0), (), None, vocab_size=VOCAB
+      )
+      return am, None
     logits = self.model.read_logits(self._logit_bufs)[:VOCAB]
     am = safe_argmax(logits)
     return am, (logits if need_logits else None)

@@ -26,13 +26,13 @@ void shift(u32 to, u32 from, u32 n) {
 }
 
 template <CmdBufIdx Buf>
-INLINE void move_slot(u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
+INLINE void move_slot(u32 niu, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
   if (dram_banks != 8 || (lo & 4095u) || n != LINK_BYTES || !(hi >> 31)) {
-    noc_move(1, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
+    noc_move(niu, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
     return;
   }
   u32 page = ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12);
-  move_link_pages<Buf, 1>(tid_of(s), page, local);
+  move_link_pages<Buf, 1>(tid_of(s), page, local, niu);
 }
 
 INLINE void send_slot(u32 s, u32 n) {
@@ -45,7 +45,7 @@ INLINE void send_slot(u32 s, u32 n) {
 
 // A misaligned transfer shares TEMP and must retire before the next issue.
 template <CmdBufIdx Buf>
-void transfer(u32 lo, u32 hi, u32 size, u32 first) {
+void transfer(u32 niu, u32 lo, u32 hi, u32 size, u32 first) {
   constexpr bool tx = Buf == READ_BUF;
   u32 skew = lo & (tx ? 63u : 15u), ahead = skew ? 1u : (tx ? 3u : 2u);
   u32 end[LINK_SLOTS], issued = 0;
@@ -58,13 +58,13 @@ void transfer(u32 lo, u32 hi, u32 size, u32 first) {
         if (skew) shift(TEMP + skew, link_rx(s), n);
       }
       u32 local = skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s));
-      move_slot<Buf>(s, lo, hi, issued, n, local);
-      end[s] = NOC_FIFO[1][Buf].pushed;
+      move_slot<Buf>(niu, s, lo, hi, issued, n, local);
+      end[s] = NOC_FIFO[niu][Buf].pushed;
       if constexpr (tx) write_words(link_ready(s), seq, n);
       issued += LINK_BYTES;
     }
     u32 s = link_slot(first + at / LINK_BYTES);
-    noc_wait_tid(1, Buf, tid_of(s), end[s]);
+    noc_wait_tid(niu, Buf, tid_of(s), end[s]);
     if constexpr (tx) {
       u32 n = min_v(size - at, LINK_BYTES);
       if (skew) shift(link_tx(s), TEMP + skew, n);
@@ -157,6 +157,7 @@ void exchange(u32 (&next)[2]) {
 
 extern "C" NORETURN _link_boot() {
   dram_banks = bank_count(LINK_BOX + 8);
+  noc_init(0);
   noc_init(1);
   for (u32 i = 1; i <= LINK_SLOTS; i++) {
     write32(link_credit(link_slot(i)), i - LINK_SLOTS);
@@ -177,9 +178,10 @@ extern "C" NORETURN _link_boot() {
     fence();
     u32 flags = read32(LINK_DESC), tx = flags & LINK_TX;
     u32 lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
+    u32 niu = (flags & LINK_NOC0) ? 0u : 1u;
     if (flags & LINK_PUSHED) transmit_pushed(lo, size, next[1]);
-    else if (tx) transfer<READ_BUF>(lo, hi, size, next[1]);
-    else         transfer<WRITE_BUF>(lo, hi, size, next[0]);
+    else if (tx) transfer<READ_BUF>(niu, lo, hi, size, next[1]);
+    else         transfer<WRITE_BUF>(niu, lo, hi, size, next[0]);
     next[tx] += link_count(size);
     if (tx) write32(LINK_BOX + 12, next[1]);
     fence();
