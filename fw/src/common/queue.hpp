@@ -1,6 +1,5 @@
 #pragma once
-#include "abi/dispatch.hpp"
-#include "abi/packets.hpp"
+#include "abi.hpp"
 
 enum class Engine { Compute, Copy };
 
@@ -45,7 +44,7 @@ template<Engine E> inline Decoded decode(PacketView p) {
   } else {
     if (p.opcode() != PKT_WAIT && p.opcode() != PKT_SIGNAL && p.opcode() != PKT_TIMESTAMP)
       return {0, QueueFault::InvalidOpcode};
-    if (p.as<SyncPkt>().flags & ~(p.opcode() == PKT_WAIT ? WAIT_EQUAL : 0u)) return {0, QueueFault::InvalidFlags};
+    if (p.as<SyncPkt>().flags) return {0, QueueFault::InvalidFlags};
   }
   return {PKT_BYTES};
 }

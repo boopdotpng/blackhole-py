@@ -120,20 +120,14 @@ def _val_key(v: Val): return (v.op, id(v.arg) if v.op == "load_l1" else v.arg, t
 
 _VAL_BIN = {
   "add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.floordiv, "rem": operator.mod,
-  "slt": lambda a, b: (a < b).cast(tg_dtypes.weakint), "eq": lambda a, b: a.eq(b).cast(tg_dtypes.weakint),
-  "ne": lambda a, b: a.ne(b).cast(tg_dtypes.weakint), "and": operator.and_, "or": operator.or_, "xor": operator.xor,
+  "slt": lambda a, b: (a < b).where(_ic(1), _ic(0)), "eq": lambda a, b: a.eq(b).where(_ic(1), _ic(0)),
+  "ne": lambda a, b: a.ne(b).where(_ic(1), _ic(0)), "and": operator.and_, "or": operator.or_, "xor": operator.xor,
   "sll": operator.lshift, "sra": operator.rshift,
 }
 _LANE_BIN = {
   "add": operator.add, "sub": operator.sub, "mul": operator.mul, "max": lambda a, b: a.maximum(b), "min": lambda a, b: a.minimum(b),
   "lt": operator.lt, "eq": lambda a, b: a.eq(b), "ne": lambda a, b: a.ne(b), "and": operator.and_, "or": operator.or_,
   "xor": operator.xor, "shl": operator.lshift, "shr": operator.rshift,
-}
-_CONST_BIN = {
-  Ops.CMPLT: operator.lt, Ops.CMPEQ: operator.eq, Ops.CMPNE: operator.ne, Ops.ADD: operator.add, Ops.SUB: operator.sub,
-  Ops.MUL: operator.mul, Ops.MOD: operator.mod, Ops.DIV: operator.floordiv, Ops.XOR: operator.xor,
-  Ops.AND: lambda a, b: (a and b) if isinstance(a, bool) and isinstance(b, bool) else (int(a) & int(b)),
-  Ops.OR: lambda a, b: (a or b) if isinstance(a, bool) and isinstance(b, bool) else (int(a) | int(b)),
 }
 
 def _lift_val(v: Val, venv: dict, load_fn=None) -> UOp:
@@ -224,23 +218,16 @@ def _extract_recurrence(expr: UOp, sentinel: UOp, all_sentinels: tuple[UOp, ...]
     if b is sentinel and not has_sent(a): return ("max", a)
   return None
 
-def _eval_const_int(u: UOp) -> int | bool | None:
-  if u.op is Ops.CONST: return u.arg
-  if u.op is Ops.CAST:
-    v = _eval_const_int(u.src[0])
-    return None if v is None else (bool(v) if u.dtype == tg_dtypes.bool else int(v))
-  if len(u.src) == 2 and (fn := _CONST_BIN.get(u.op)):
-    a, b = _eval_const_int(u.src[0]), _eval_const_int(u.src[1])
-    return None if a is None or b is None else fn(a, b)
-  return None
+def _const_val(u: UOp) -> int | bool | None:
+  return v if isinstance(v := u.ssimplify(), int) else (v.arg if v.op is Ops.CONST and isinstance(v.arg, int) else None)
 
 def _cond_is_k_gt_0(cond: UOp, kk: UOp, bound_u: UOp) -> bool | None:
-  c0 = _eval_const_int(_uop_simplify(cond.substitute({kk: _ic(0)})))
+  c0 = _const_val(cond.substitute({kk: _ic(0)}))
   if c0 is None: return None
   if bound_u.op is Ops.CONST and bound_u.arg <= 256:
-    return (not c0) if all(_eval_const_int(_uop_simplify(cond.substitute({kk: _ic(ki)}))) for ki in range(1, bound_u.arg)) else None
+    return (not c0) if all(_const_val(cond.substitute({kk: _ic(ki)})) for ki in range(1, bound_u.arg)) else None
   if c0: return False if not any(x is kk for x in cond.toposort()) else None
-  return True if _eval_const_int(_uop_simplify(cond.substitute({kk: _ic(1) + _fresh_weak(_uop_simplify(bound_u - _ic(1)))}))) else None
+  return True if _const_val(cond.substitute({kk: _ic(1) + _fresh_weak(_uop_simplify(bound_u - _ic(1)))})) else None
 
 def _apply_closed(form, init_val: UOp, kk: UOp, bound_u: UOp) -> UOp | None:
   kind, payload = form
@@ -270,6 +257,23 @@ def _is_affine_val(v: Val) -> bool:
 def _is_core_only_val(v: Val) -> bool: return v.op in ("const", "special") or (v.op != "load_l1" and bool(v.src) and all(_is_core_only_val(s) for s in v.src))
 def _eval_core_only(v: Val, cid: int, rows: int) -> int: return v.evaluate({("special", "id"): cid, ("special", "x"): cid // rows, ("special", "y"): cid % rows})
 
+def _core_venv(cid: UOp, rows: int, base: dict | None = None, extra: dict | None = None) -> dict:
+  d = {} if base is None else dict(base)
+  d[("special", "id")], d[("special", "x")], d[("special", "y")] = cid, _uop_simplify(cid // _ic(rows)), _uop_simplify(cid % _ic(rows))
+  if extra: d.update(extra)
+  return d
+
+def _eval_affine(fit: tuple[int, tuple[int, ...]], uvars: tuple[UOp, ...]) -> UOp:
+  acc = _ic(fit[0])
+  for c, u in zip(fit[1], uvars):
+    if c: acc = acc + (_ic(c) * u if c != 1 else u)
+  return _uop_simplify(acc)
+
+def _affine_stride(expr: UOp, k: UOp, msg: str) -> int:
+  d = _uop_simplify(expr.substitute({k: _ic(1)}) - expr.substitute({k: _ic(0)}))
+  if d.op is not Ops.CONST or d.arg <= 0: raise NotImplementedError(msg)
+  return d.arg
+
 def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int, grid, *, is_update: bool = False) -> tuple[dict, UOp, UOp] | None:
   if rec.out.row_pitch:
     rows = rec.out.tiles[0]
@@ -281,8 +285,8 @@ def _invert_write(rec: _WriteRecord, full_out: MemRef, out_face: UOp, cores: int
   if load_refs(off): raise NotImplementedError(f"cannot invert load_l1-dependent write offset for {full_out}")
   base_f, local_f = (_uop_simplify(out_face // _ic(lf_size)), _uop_simplify(out_face % _ic(lf_size))) if lf_size > 1 else (out_face, _ic(0))
   target_off = _uop_simplify(base_f * _ic(lf_size)) if lf_size > 1 else out_face
-  verify = lambda venv: (d := _uop_simplify(_lift_val(off, venv) - target_off)).op is Ops.CONST and d.arg == 0
-  with_grid = lambda cid, lvs: {("special", "id"): cid, ("special", "x"): _uop_simplify(cid // _ic(grid.rows)), ("special", "y"): _uop_simplify(cid % _ic(grid.rows)), **{("index", lid): lv for lid, lv in lvs.items()}}
+  def verify(venv): return (d := _uop_simplify(_lift_val(off, venv) - target_off)).op is Ops.CONST and d.arg == 0
+  def with_grid(cid, lvs): return _core_venv(cid, grid.rows, extra={("index", lid): lv for lid, lv in lvs.items()})
   c0, step, n_c = 0, 1, cores
   if core_guards := [(g, w) for g, w in rec.guards if _is_core_only_val(g)]:
     vc = [cid for cid in range(cores) if all(bool(_eval_core_only(g, cid, grid.rows)) == w for g, w in core_guards)]
@@ -425,9 +429,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
       if k not in offset.ranges: folds.append((k, _ic(bound.arg)))
       else:
         if not _is_affine_val(dst.offset): raise NotImplementedError(f"{op.origin}: non-affine scratch offset")
-        delta = _uop_simplify(offset.substitute({k: _ic(1)}) - offset.substitute({k: _ic(0)}))
-        if delta.op is not Ops.CONST or delta.arg <= 0: raise NotImplementedError("invalid scratch stride")
-        strides.append((delta.arg, k, bound.arg))
+        strides.append((_affine_stride(offset, k, "invalid scratch stride"), k, bound.arg))
     span = dst.faces
     for stride, _, n in sorted(strides):
       if stride != span: raise NotImplementedError(f"{op.origin}: non-contiguous scratch write")
@@ -474,9 +476,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
     for _, bound, k in active:
       if bound.op != "const" or not bound.arg: raise NotImplementedError(f"{op.origin}: dynamic store_l1 loop")
       if k not in w_expr.ranges: raise NotImplementedError(f"{op.origin}: loop-invariant store_l1 overwrite")
-      d = _uop_simplify(w_expr.substitute({k: _ic(1)}) - w_expr.substitute({k: _ic(0)}))
-      if d.op is not Ops.CONST or d.arg <= 0: raise NotImplementedError(f"{op.origin}: non-affine store_l1 index")
-      strides.append((d.arg, k, bound.arg))
+      strides.append((_affine_stride(w_expr, k, f"{op.origin}: non-affine store_l1 index"), k, bound.arg))
     base = _uop_simplify(w_expr.substitute({k: _ic(0) for _, k, _ in strides}))
     strides.sort(key=lambda t: t[0])
     def read_loop(f, r, c, _base=base, _strides=tuple(strides), _v=val_u, _epf=epf, _prev=previous, _orig=op.origin):
@@ -497,11 +497,6 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
     pop_vars, cur_cid, a = tuple(cur_venv["index", lid] for lid in pop_lids), cur_venv[("special", "id")], op.arg
     by_dst: dict[int, list] = defaultdict(list)
     for item in entries: by_dst[item[0]].append(item)
-    def eval_affine(fit, uvars):
-      acc = _ic(fit[0])
-      for c, u in zip(fit[1], uvars):
-        if c: acc = acc + (_ic(c) * u if c != 1 else u)
-      return _uop_simplify(acc)
     def build_for_dst(dst_entries: list):
       periods = list(dict.fromkeys([1, *(c for c in (len(a.sources), len(a.targets)) if pop_lids and c > 1)]))
       for P in periods:
@@ -516,9 +511,8 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
           push_fits = [_fit_affine_int([(c, e[4][pi][1]) for c, e in zip(coords, bucket)], len(pop_lids)) for pi in range(len(push_lids))]
           if src_fit is None or any(f is None for f in push_fits): ok = False; break
           uvars = (*pop_vars[:-1], _uop_simplify(pop_vars[-1] // _ic(P))) if P > 1 else pop_vars
-          scid = eval_affine(src_fit, uvars)
-          pv = {**cur_venv, ("special", "id"): scid, ("special", "x"): _uop_simplify(scid // _ic(p.grid.rows)),
-                ("special", "y"): _uop_simplify(scid % _ic(p.grid.rows)), **{("index", pl): eval_affine(pf, uvars) for pl, pf in zip(push_lids, push_fits)}}
+          pv = _core_venv(_eval_affine(src_fit, uvars), p.grid.rows, cur_venv,
+                          {("index", pl): _eval_affine(pf, uvars) for pl, pf in zip(push_lids, push_fits)})
           rem_fns.append((rem, push_op, pv))
         if ok:
           box: list = []
@@ -530,8 +524,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
         box_lut: list = []
         def pop_lut(f, r, c, _ents=tuple(dst_entries), _pvars=pop_vars, _cv=cur_venv, _box=box_lut):
           if not _box:
-            _box.append([(pit, eval_ref_at(pop_p, pop_p.src[0], {**_cv, ("special", "id"): _ic(sc), ("special", "x"): _ic(sc // p.grid.rows),
-                                                                 ("special", "y"): _ic(sc % p.grid.rows), **{("index", pl): _ic(pvi) for pl, pvi in p_it}}))
+            _box.append([(pit, eval_ref_at(pop_p, pop_p.src[0], _core_venv(_ic(sc), p.grid.rows, _cv, {("index", pl): _ic(pvi) for pl, pvi in p_it})))
                          for _, pit, pop_p, sc, p_it in _ents])
           acc = _box[0][-1][1](f, r, c)
           for pit, fn in reversed(_box[0][:-1]):
@@ -584,18 +577,13 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
               by_root[(_eval_core_only(g.root_xy[0], cid, p.grid.rows), _eval_core_only(g.root_xy[1], cid, p.grid.rows))][_eval_core_only(g.at, cid, p.grid.rows)] = cid
           if not by_root: raise NotImplementedError("gather has no participating workers")
           roots, cur_rx, cur_ry, sf = sorted(by_root), cur_venv[("special", "x")], cur_venv[("special", "y")], src.faces
-          r0, s0 = roots[0], by_root[roots[0]][0]
-          cs = (by_root[r0][1] - s0) if g.count > 1 else 0
-          cx = next(((by_root[(tx, r0[1])][0] - s0) // (tx - r0[0]) for tx, ty in roots if ty == r0[1] and tx != r0[0]), 0)
-          cy = next(((by_root[(r0[0], ty)][0] - s0) // (ty - r0[1]) for tx, ty in roots if tx == r0[0] and ty != r0[1]), 0)
-          c0 = s0 - cx * r0[0] - cy * r0[1]
-          if all(by_root[(tx, ty)].get(sl) == c0 + cx * tx + cy * ty + cs * sl for tx, ty in roots for sl in range(g.count)):
+          samples = [((tx, ty, sl), by_root[(tx, ty)][sl]) for tx, ty in roots for sl in range(g.count) if sl in by_root[(tx, ty)]]
+          if len(samples) == len(roots) * g.count and (fit := _fit_affine_int(samples, 3)) is not None:
             box_g: list = []
-            def gather_aff(f, r, c, _o=o, _src=src, _cv=cur_venv, _rx=cur_rx, _ry=cur_ry, _c=(c0, cx, cy, cs), _cnt=g.count, _sf=sf, _box=box_g):
+            def gather_aff(f, r, c, _o=o, _src=src, _cv=cur_venv, _rx=cur_rx, _ry=cur_ry, _fit=fit, _cnt=g.count, _sf=sf, _box=box_g):
               if not _box:
                 svar = _fresh_weak(_cnt)
-                scid = _uop_simplify(_ic(_c[0]) + _ic(_c[1]) * _rx + _ic(_c[2]) * _ry + _ic(_c[3]) * svar)
-                _box.append((svar, eval_ref_at(_o, _src, {**_cv, ("special", "id"): scid, ("special", "x"): _uop_simplify(scid // _ic(p.grid.rows)), ("special", "y"): _uop_simplify(scid % _ic(p.grid.rows))})))
+                _box.append((svar, eval_ref_at(_o, _src, _core_venv(_eval_affine(_fit, (_rx, _ry, svar)), p.grid.rows, _cv))))
               svar, sfn_sym = _box[0]
               return _uop_simplify(sfn_sym(_uop_simplify(f % _ic(_sf)) if _sf > 1 else _ic(0), r, c).substitute({svar: _uop_simplify(f // _ic(_sf)) if _sf > 1 else f}))
             cur_env[dst.id] = _memo_fn(gather_aff)
@@ -603,7 +591,7 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
             box_lut: list = []
             def gather_lut(f, r, c, _o=o, _src=src, _cv=cur_venv, _rx=cur_rx, _ry=cur_ry, _roots=roots, _br=by_root, _cnt=g.count, _sf=sf, _box=box_lut):
               if not _box:
-                _box.append([(tx, ty, [eval_ref_at(_o, _src, {**_cv, ("special", "id"): _ic(cid), ("special", "x"): _ic(cid // p.grid.rows), ("special", "y"): _ic(cid % p.grid.rows)})
+                _box.append([(tx, ty, [eval_ref_at(_o, _src, _core_venv(_ic(cid), p.grid.rows, _cv))
                                        for cid in (_br[(tx, ty)][sl] for sl in range(_cnt))]) for tx, ty in _roots])
               sl, lf = (_uop_simplify(f // _ic(_sf)), _uop_simplify(f % _ic(_sf))) if _sf > 1 else (f, _ic(0))
               acc = _stack_select(sl, [fn(lf, r, c) for fn in _box[0][-1][2]])
@@ -781,8 +769,8 @@ def _make_assumed_input_fn(x: MemRef, slot: int, view_fn):
     return gate.where(_uop_simplify(u.substitute({loop_ranges[i]: safe[i] for i in range(len(safe)) if i in loop_ranges})), UOp.const(0, dt))
   return fn
 
-def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKernel:
-  precision, opaque, written = analyze_kernel(p), [], set()
+def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None, *, precision: KernelReport | None = None) -> LiftedKernel:
+  opaque, written = [], set()
   for op in p.ops:
     if op.kind == "COPY" and op.arg == "write": written.add(op.dst[0].id)
     elif op.dma and op.src[0].id in written: raise NotImplementedError(f"{op.origin}: read following an in-kernel DRAM update")
@@ -792,18 +780,25 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
   update_map, out_uops, out_shapes, out_dtypes = dict(p.updates), [], [], []
   for out_idx, out in enumerate(p.outputs):
     lshape = _logical_shape(out)
-    out_shapes.append(lshape); out_dtypes.append(out.dtype)
+    out_shapes.append(lshape)
+    out_dtypes.append(out.dtype)
     loop_ranges = tuple(UOp.range(sz, i, AxisType.LOOP) for i, sz in enumerate(lshape))
     out_face, out_r, out_c = _logical_to_face(out, loop_ranges)
-    if out.space == "L1": out_uops.append(_uop_simplify(base_env[out.id](out_face, out_r, out_c))); continue
+    if out.space == "L1":
+      out_uops.append(_uop_simplify(base_env[out.id](out_face, out_r, out_c)))
+      continue
     base_in, recs = update_map.get(out_idx), write_map[out.id]
     if not recs:
-      if base_in is not None: out_uops.append(_uop_simplify(base_env[p.inputs[base_in].id](out_face, out_r, out_c))); continue
-      opaque.append(f"output {out} has no writes"); out_uops.append(_fc(0.0)); continue
+      if base_in is not None: out_uops.append(_uop_simplify(base_env[p.inputs[base_in].id](out_face, out_r, out_c)))
+      else:
+        opaque.append(f"output {out} has no writes")
+        out_uops.append(_fc(0.0))
+      continue
     pieces = []
     for rec in recs:
       if (inv := _invert_write(rec, out, out_face, p.cores, p.grid, is_update=base_in is not None)) is None:
-        opaque.append(f"could not invert output write offset {rec.offset} for {out}"); continue
+        opaque.append(f"could not invert output write offset {rec.offset} for {out}")
+        continue
       solved_venv, local_f, cond = inv
       if cond is UOp.const(False): continue
       for g_val, want_true in rec.guards:
@@ -811,7 +806,9 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
         gc = gu.ne(_ic(0)) if gu.dtype != tg_dtypes.bool else gu
         cond = _uop_simplify(cond & (gc if want_true else gc.logical_not()))
       _, _, cap = _eval_ir(p, tree, solved_venv, input_fns, opaque, capture_write=rec)
-      if not cap: opaque.append(f"failed to capture write source for {out}"); continue
+      if not cap:
+        opaque.append(f"failed to capture write source for {out}")
+        continue
       pieces.append((cond, cap[-1](local_f, out_r, out_c)))
     if base_in is not None: acc = base_env[p.inputs[base_in].id](out_face, out_r, out_c)
     else:
@@ -820,7 +817,7 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
       if covered is not UOp.const(True):
         cov_rngs = [r for r in loop_ranges if r in covered.ranges]
         tot = prod(r.src[0].arg for r in cov_rngs) if all(r.src[0].op is Ops.CONST for r in cov_rngs) else 999999
-        if not (tot <= 4096 and all(_eval_const_int(_uop_simplify(covered.substitute(dict(zip(cov_rngs, [_ic(v) for v in vals]))))) is True
+        if not (tot <= 4096 and all(_const_val(covered.substitute(dict(zip(cov_rngs, [_ic(v) for v in vals])))) is True
                                     for vals in itertools.product(*(range(r.src[0].arg) for r in cov_rngs)))):
           opaque.append(f"cannot prove every face of output {out} is written")
       acc = _fc(0.0, _spec_dtype(out.dtype))
@@ -829,14 +826,15 @@ def _lift_kernel(p: KernelProgram, input_fns: tuple | None = None) -> LiftedKern
   if any(r.axis_type is AxisType.WEAK for u in out_uops for r in u.ranges): opaque.append("unresolved worker or loop coordinate in output")
   return LiftedKernel(p.name, p, tuple(out_uops), tuple(out_shapes), tuple(out_dtypes), precision, tuple(opaque))
 
-def lift_kernel(p, *args, input_fns: tuple | None = None, **kwargs) -> LiftedKernel:
+def lift_kernel(p, *args, input_fns: tuple | None = None, analyze: bool = True, **kwargs) -> LiftedKernel:
   p = p if isinstance(p, KernelProgram) else p.lower(*args, to="trace", **kwargs)
   if p.stage == "trace": p = p.lower("select")
   if p.stage != "select": raise ValueError("lift_kernel requires a trace or select program")
-  try: return _lift_kernel(p, input_fns)
+  precision = analyze_kernel(p) if analyze else None
+  try: return _lift_kernel(p, input_fns, precision=precision)
   except NotImplementedError as exc:
     return LiftedKernel(p.name, p, tuple(_fc(0.0) for _ in p.outputs), tuple(map(_logical_shape, p.outputs)),
-                        tuple(x.dtype for x in p.outputs), analyze_kernel(p), (str(exc),))
+                        tuple(x.dtype for x in p.outputs), precision, (str(exc),))
 
 def _graph_report(kernels) -> GraphReport:
   return GraphReport(tuple(lk.precision for lk in kernels), dict(Counter(lk.name for lk in kernels)), len(kernels), (), tuple(1 for _ in kernels))
@@ -885,7 +883,7 @@ def trace(fn, *args, grid=P150, to="select", assume: dict[int, object] | None = 
     for b in ins:
       if b in producers: intermediate.setdefault(producers[b][0], set()).add(producers[b][1])
       elif b not in buf_exprs: raise ValueError("pass every external kernel buffer as an argument to trace()")
-    lk = lift_kernel(p, input_fns=tuple(buf_exprs[b] for b in ins))
+    lk = lift_kernel(p, input_fns=tuple(buf_exprs[b] for b in ins), analyze=False)
     kernels.append(lk)
     upd, out_bufs = dict(p.updates), []
     for idx, x in enumerate(p.outputs):
@@ -897,7 +895,8 @@ def trace(fn, *args, grid=P150, to="select", assume: dict[int, object] | None = 
   try: res = fn(*args, **kwargs)
   finally: _trace_hook.reset(token)
   if not kernels: raise ValueError("trace() observed no @kernel launches")
-  for ki, idxs in intermediate.items(): kernels[ki] = replace(kernels[ki], precision=analyze_kernel(kernels[ki].program, intermediate_outputs=frozenset(idxs)))
+  kernels = [replace(lk, precision=analyze_kernel(lk.program, intermediate_outputs=frozenset(intermediate.get(ki, ()))))
+             for ki, lk in enumerate(kernels)]
   final_uops, final_shapes = [], []
   for b in (res if isinstance(res, tuple) else (res,)):
     if not isinstance(b, Buffer) or b not in buf_exprs: raise TypeError(f"traced function returned non-kernel buffer {b!r}")

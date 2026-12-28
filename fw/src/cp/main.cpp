@@ -2,7 +2,6 @@
 #include "noc.hpp"
 #include "common/queue.hpp"
 #include "cache.hpp"
-#include "dispatch.hpp"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)

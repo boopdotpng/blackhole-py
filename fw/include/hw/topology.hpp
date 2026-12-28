@@ -1,5 +1,5 @@
 #pragma once
-#include "abi/memory.hpp"
+#include "abi.hpp"
 
 constexpr u32 noc_x(u32 lx) { return lx + (lx >= 7 ? 3u : 1u); }
 constexpr bool is_tile(u32 hi) { return (hi >> 30) == 1; }

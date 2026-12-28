@@ -1,7 +1,5 @@
 // Unified resident worker firmware (all 5 RISCs) + NoC library jump table at WORKER_BASE (0x200).
 #include "noc.hpp"
-#include "tensix_defaults.hpp"
-#include "link.hpp"
 
 // Jump table at 0x200 (each `j` is 4 bytes in rv32im); ABI version word at +0x1C.
 __asm__(".section .entry, \"ax\", @progbits\n"
@@ -22,16 +20,7 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "trisc2_entry: li a0, 2\n"
         "1: " SET_SP(TRISC_STACK_TOP) "j trisc_main\n"
         "trisc_ret:    " SET_SP(TRISC_STACK_TOP) "j trisc_next\n"
-        ".text\n"
-        // loops.cpp uses all registers; save/restore t1..t6 once around fw_stream.
-        "fw_stream:\n"
-        "  addi sp, sp, -32\n"
-        "  sw ra, 0(sp)\n sw t1, 4(sp)\n sw t2, 8(sp)\n sw t3, 12(sp)\n"
-        "  sw t4, 16(sp)\n sw t5, 20(sp)\n sw t6, 24(sp)\n"
-        "  call stream\n"
-        "  lw ra, 0(sp)\n lw t1, 4(sp)\n lw t2, 8(sp)\n lw t3, 12(sp)\n"
-        "  lw t4, 16(sp)\n lw t5, 20(sp)\n lw t6, 24(sp)\n"
-        "  addi sp, sp, 32\n ret\n");
+        ".text\n");
 
 extern "C" {
 extern char brisc_ret[], ncrisc_entry[], ncrisc_ret[], trisc0_entry[], trisc1_entry[], trisc2_entry[], trisc_ret[];
@@ -70,7 +59,7 @@ COLD void pmc_run(const DispatchSlot *slot) {
   }
   fence();
   if (!slot) return;
-  noc_atomic_inc(0, CP_PMC_DONE, read32(CP_NOC));
+  noc_issue_atomic(0, CP_PMC_DONE, read32(CP_NOC));
   WAIT_FAST(read32(PMC_RELEASE));
   write32(PMC_RELEASE, 0);
   u32 n = read32(PMC_TABLE), active = slot->active;
@@ -92,12 +81,16 @@ COLD void pmc_run(const DispatchSlot *slot) {
 }
 
 __attribute__((noinline)) void reset_shared() {
+  static constexpr struct { u16 word, value; } shared_cfg[] = {
+    {24, 0xFFFFu}, {28, 16u << 8}, {50, 1u << 8}, {70, 1u}, {71, 0xFFFFu},
+    {72, 1u << 14}, {73, 1u}, {120, 1u << 14}, {121, 1u},
+  };
   write32(TENSIX_CFG + CFG_STATE_RESET * 4, 0);
   write32(TENSIX_CFG + (CFG_BANK_WORDS + CFG_STATE_RESET) * 4, 0);
   write32(CFG_ECC_SCRUBBER, 0x803);
-  write32(TENSIX_CFG + 1 * 4, tensix_defaults::MATH_WORD1);
+  write32(TENSIX_CFG + 4, (1u << 30) | (1u << 29) | (1u << 16) | (1u << 15));
   #pragma clang loop unroll(full)
-  for (const auto &c : tensix_defaults::SHARED_CFG) write32(TENSIX_CFG + u32(c.word) * 4, c.value);
+  for (const auto &c : shared_cfg) write32(TENSIX_CFG + u32(c.word) * 4, c.value);
   using namespace tt_op;
   emit<CLEARDVALID_RESET, ZEROSRC_ALL, ZEROACC_ALL, SFPENCC_RESET,
        NOP, SFPLOADI_MINUS1, SFPCONFIG_L11, SEMINIT_ALL>();
@@ -108,7 +101,7 @@ __attribute__((noinline)) void reset_tensix() {
   for (u32 a = TENSIX_CFG + 4 * CFG_GLOBAL_BASE; a < TENSIX_CFG + 4 * CFG_BANK_WORDS; a += 4)
     if (a - CFG_RISCV_IC_INVALIDATE >= 8) write32(a, 0);
   write32(CFG_RISC_PREFETCH_CTRL, 0x11F);
-  write32(TENSIX_CFG + 220 * 4, tensix_defaults::DEST_ACCESS_WORD220);
+  write32(TENSIX_CFG + 220 * 4, 3u);
 }
 
 void release_srcs() {
@@ -148,10 +141,8 @@ INLINE u32 new_code(const DispatchSlot *slot, u32 last) {
 COLD void set_column(u32 active) {
   u32 x = read32(CORE_X), y = read32(CORE_Y), n = min_v(active - x * GRID_ROWS, GRID_ROWS), right = x >= 7;
   u32 lead = right ? min_v(n, GRID_ROWS - 2) - 1 : n - 1;
-  write32(COL_ACTIVE, active);
-  write32(COL_MEMBERS, n);
-  write32(COL_LEADER, y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)));
-  write32(COL_NIU, y == lead ? !right : (y > lead));
+  write_words(COL_NIU, y == lead ? !right : (y > lead), n,
+              y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)), active);
 }
 INLINE void column(const DispatchSlot *slot) {
   if (slot->active != read32(COL_ACTIVE)) set_column(slot->active);
@@ -174,11 +165,7 @@ INLINE void ports(u32 niu, const DispatchSlot *slot) {
 
 INLINE void posted_drain(u32 niu, u32 buf) {
   noc_drain(niu, buf);
-  for (;;) {
-    u32 a = read32(outgoing_reg(niu, 2)), b = read32(outgoing_reg(niu, 3)), c = read32(outgoing_reg(niu, 4));
-    if (!(a | b | c)) break;
-    fence();
-  }
+  WAIT_FAST(!(read32(outgoing_reg(niu, 2)) | read32(outgoing_reg(niu, 3)) | read32(outgoing_reg(niu, 4))));
 }
 
 NORETURN brisc_launch() {
@@ -225,10 +212,10 @@ __attribute__((noinline)) void trisc_reset(u32 id) {
   using namespace tt_op;
   clear_thread_config();
   emit<SETRWC_ZERO, SETADCXY_ZERO, SETADCZW_ZERO>();
-  if (id == 1) write32(INSTRN_BUF, tt_op::setc16(35, tensix_defaults::TRISC1_ADDR_MOD7_DST));
+  if (id == 1) write32(INSTRN_BUF, setc16(35, 2u));
   else if (id == 2) {
-    write32(INSTRN_BUF, tt_op::setc16(38, tensix_defaults::TRISC2_PACK_ADDR_MOD1));
-    write32(INSTRN_BUF, tt_op::setc16(39, tensix_defaults::TRISC2_PACK_ADDR_MOD2));
+    write32(INSTRN_BUF, setc16(38, (1u << 5) | (1u << 11) | (1u << 13)));
+    write32(INSTRN_BUF, setc16(39, (1u << 5) | (1u << 12)));
   }
   fence();
 }
@@ -268,15 +255,11 @@ NORETURN brisc_done() {
 NORETURN brisc_main() {
   configure_csr(0);
   invalidate_icache();
-  write32(LAST_CODE_GEN, 0);
-  write32(TRISC_CODE_GEN, 0);
-  write32(COL_ACTIVE, 0);
+  write_words(COL_ACTIVE, 0, 0, 0, 0, 0);
   u32 node = read32(node_id_reg(0)), x = node & 63u, y = ((node >> 6) & 63u) - 2;
   x -= x >= 10 ? 3u : 1u;
   write32(CORE_X, x);
-  write32(CORE_Y, y);
-  write32(CORE_ID, x * GRID_ROWS + y);
-  write32(CORE_NOC, node & 0xFFFu);
+  write_words(CORE_Y, y, x * GRID_ROWS + y, node & 0xFFFu);
   write32(GRID_Y, GRID_ROWS);
   q_init(0);
   noc_init(0);
@@ -325,9 +308,7 @@ NORETURN ncrisc_next() {
 NORETURN ncrisc_main() {
   configure_csr(0);
   q_init(1);
-  write32(THIS_SLOT, 0);
-  write32(COL_ACTIVE, 0);
-  write32(LAST_CODE_GEN, 0);
+  write_words(COL_ACTIVE, 0, 0, 0, 0, 0);
   ncrisc_next();
 }
 

@@ -1,10 +1,8 @@
 // Host tests compile the production algorithms. No simulated MMIO or card required.
 #include "common/queue.hpp"
 #include "cp/cache.hpp"
-#include "cp/dispatch.hpp"
 #include "dma/copy.hpp"
 #include "hw/topology.hpp"
-#include "abi/link.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -46,8 +44,8 @@ void packets() {
     words[0] = op;
     words[1] = 0;
     assert(cp().bytes == 64 && dma().bytes == 64);
-    words[1] = WAIT_EQUAL;
-    assert(cp().fault == (op == PKT_WAIT ? QueueFault::None : QueueFault::InvalidFlags));
+    words[1] = 1;
+    assert(cp().fault == QueueFault::InvalidFlags);
   }
   words[0] = PKT_COPY;
   words[1] = 0;

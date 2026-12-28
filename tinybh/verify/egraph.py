@@ -5,7 +5,7 @@ from collections import defaultdict
 from typing import Any
 from tinygrad import Ops, PatternMatcher, UOp, UPat, dtypes as tg_dtypes, graph_rewrite
 from tinygrad.uop.ops import AxisType
-from tinygrad.uop.symbolic import symbolic
+from tinygrad.uop.symbolic import pm_keep_range, symbolic
 from tinybh.verify.tg import canonicalize_ranges
 
 _LOG2E, _LN2 = math.log2(math.e), math.log(2.0)
@@ -30,9 +30,9 @@ def _is_ci(u: UOp) -> bool: return u.op is Ops.CONST and isinstance(u.arg, int) 
 def _is_cf(u: UOp) -> bool: return u.op is Ops.CONST and isinstance(u.arg, float)
 
 def _strip_casts(u: UOp) -> UOp | None:
-  if tg_dtypes.is_float(u.dtype) and tg_dtypes.is_float(u.src[0].dtype): return u.src[0]
-  if tg_dtypes.is_int(u.dtype) and tg_dtypes.is_int(u.src[0].dtype): return u.src[0]
-  if u.src[0].op is Ops.CONST and isinstance(u.src[0].arg, bool) and tg_dtypes.is_int(u.dtype): return UOp.const(int(u.src[0].arg), u.dtype)
+  s = u.src[0]
+  if (tg_dtypes.is_float(u.dtype) and tg_dtypes.is_float(s.dtype)) or (tg_dtypes.is_int(u.dtype) and tg_dtypes.is_int(s.dtype)): return s
+  if s.op is Ops.CONST and isinstance(s.arg, bool) and tg_dtypes.is_int(u.dtype): return UOp.const(int(s.arg), u.dtype)
   return None
 
 def _norm_const(c: UOp) -> UOp | None:
@@ -41,25 +41,18 @@ def _norm_const(c: UOp) -> UOp | None:
   r = _f32(c.arg)
   return UOp.const(r, c.dtype) if r != c.arg or (r == 0.0 and math.copysign(1.0, c.arg) < 0) else None
 
-def _norm_xor(u: UOp) -> UOp | None:
-  if len(u.src) != 2: return None
-  if u.src[0].op is Ops.CONST and u.src[1].op is Ops.CONST and isinstance(u.src[0].arg, (bool, int)) and isinstance(u.src[1].arg, (bool, int)):
-    v = int(u.src[0].arg) ^ int(u.src[1].arg)
-    return UOp.const(bool(v) if u.dtype == tg_dtypes.bool else v, u.dtype)
-  if _is_ci(u.src[1]) and u.src[1].arg == -1 and u.src[0].op is Ops.MAX and len(u.src[0].src) == 2:
-    inv = lambda v: UOp.const(~v.arg, v.dtype) if _is_ci(v) else (v.src[0] if v.op is Ops.XOR and len(v.src) == 2 and _is_ci(v.src[1]) and v.src[1].arg == -1 else None)
-    a, b = inv(u.src[0].src[0]), inv(u.src[0].src[1])
-    if a is not None and b is not None: return (a < b).where(a, b)
-  return None
+def _norm_xor_max(a: UOp, b: UOp) -> UOp | None:
+  def inv(v: UOp) -> UOp | None:
+    if _is_ci(v): return UOp.const(~v.arg, v.dtype)
+    return v.src[0] if v.op is Ops.XOR and len(v.src) == 2 and _is_ci(v.src[1]) and v.src[1].arg == -1 else None
+  ia, ib = inv(a), inv(b)
+  return (ia < ib).where(ia, ib) if ia is not None and ib is not None else None
 
 def _norm_where(u: UOp) -> UOp | None:
   a, t, f = u.src
-  if t is f: return t
-  if f.op is Ops.CONST and type(f.arg).__name__ == "InvalidType": return t
-  if t.op is Ops.CONST and type(t.arg).__name__ == "InvalidType": return f
+  if f.is_invalid: return t
+  if t.is_invalid: return f
   if a.op is Ops.CMPLT and t is a.src[0] and f is a.src[1] and _is_ci(t) and not _is_ci(f): return (f < t).where(f, t)
-  if t.op is Ops.WHERE and t.src[2] is f: return (a & t.src[0]).where(t.src[1], f)
-  if f.op is Ops.WHERE and f.src[1] is t: return (a | f.src[0]).where(t, f.src[2])
   # Overflow-safe softplus cutoff: where(C < x, x, ln2*log2(1 + exp2(log2e*x))) -> body for C >= 18.
   if a.op is Ops.CMPLT and _is_cf(a.src[0]) and a.src[0].arg >= 18.0 and t is a.src[1] and f.op is Ops.MUL and len(f.src) == 2:
     x = a.src[1]
@@ -96,16 +89,6 @@ def _norm_cmp(u: UOp) -> UOp | None:
   (la, lc), (rb, rc) = split_c(lhs), split_c(rhs)
   return ((la < rb) if u.op is Ops.CMPLT else la.eq(rb)) if lc and lc == rc else None
 
-def _norm_neginf(u: UOp) -> UOp | None:
-  if u.op is Ops.EXP2 and _is_cf(u.src[0]) and u.src[0].arg == -math.inf: return UOp.const(0.0, u.dtype)
-  if len(u.src) != 2: return None
-  a, b = u.src
-  if u.op is Ops.MAX: return b if _is_cf(a) and a.arg == -math.inf else (a if _is_cf(b) and b.arg == -math.inf else None)
-  if u.op is Ops.ADD and ((_is_cf(a) and a.arg == -math.inf) or (_is_cf(b) and b.arg == -math.inf)): return UOp.const(-math.inf, u.dtype)
-  if u.op is Ops.MUL and any(_is_cf(x) and x.arg == -math.inf and _is_cf(y) and y.arg > 0 and math.isfinite(y.arg) for x, y in ((a, b), (b, a))):
-    return UOp.const(-math.inf, u.dtype)
-  return None
-
 def _norm_reduce_bijection(u: UOp) -> UOp | None:
   if u.arg[0] not in (Ops.ADD, Ops.MAX, Ops.MUL) or len(u.src) != 2: return None
   body, r = u.src
@@ -122,56 +105,35 @@ def _norm_reduce_bijection(u: UOp) -> UOp | None:
         if len(new_body.toposort()) < len(nodes): return new_body.reduce(r_new, arg=u.arg)
   return None
 
-def _norm_int_push(u: UOp) -> UOp | None:
-  if u.op is Ops.INDEX and len(u.src) == 2 and u.src[1].op is Ops.WHERE:
-    p, a, b = u.src[1].src
-    return p.where(u.replace(src=(u.src[0], a)), u.replace(src=(u.src[0], b)))
-  if u.op in (Ops.ADD, Ops.MUL) and len(u.src) == 2 and tg_dtypes.is_int(u.dtype):
-    a, b = u.src
-    op_fn = (lambda x, y: x + y) if u.op is Ops.ADD else (lambda x, y: x * y)
-    if a.op is Ops.WHERE and b.op is not Ops.WHERE: return a.src[0].where(op_fn(a.src[1], b), op_fn(a.src[2], b))
-    if b.op is Ops.WHERE and a.op is not Ops.WHERE: return b.src[0].where(op_fn(a, b.src[1]), op_fn(a, b.src[2]))
-    if u.op is Ops.MUL:
-      if _is_ci(b) and a.op is Ops.ADD and len(a.src) == 2: return a.src[0] * b + a.src[1] * b
-      if _is_ci(a) and b.op is Ops.ADD and len(b.src) == 2: return a * b.src[0] + a * b.src[1]
-  return None
-
 _pm_pre = PatternMatcher([
-  (UPat(Ops.CAST, name="u"), _strip_casts), (UPat(Ops.CONST, name="c"), _norm_const),
-  (UPat(Ops.XOR, name="u"), _norm_xor), (UPat(Ops.WHERE, name="u"), _norm_where),
-  (UPat((Ops.MAX, Ops.ADD, Ops.MUL, Ops.EXP2), name="u"), _norm_neginf),
+  (UPat(Ops.CAST, name="u"), _strip_casts),
+  (UPat(Ops.CONST, name="c"), _norm_const),
+  (UPat.maximum(UPat.var("a"), UPat.var("b")) ^ UPat.const(-1, tg_dtypes.wints), _norm_xor_max),
+  (UPat(Ops.WHERE, name="u"), _norm_where),
+  (UPat.cvar("c").exp2(), lambda c: c.const_like(0.0) if _is_cf(c) and c.arg == -math.inf else None),
+  (UPat.maximum(UPat.cvar("c"), UPat.var("x")), lambda c, x: x if _is_cf(c) and c.arg == -math.inf else None),
+  (UPat.cvar("c") + UPat.var("x"), lambda c, x: c if _is_cf(c) and c.arg == -math.inf else None),
+  (UPat.cvar("c") * UPat.cvar("y"),
+   lambda c, y: c if _is_cf(c) and c.arg == -math.inf and _is_cf(y) and y.arg > 0 and math.isfinite(y.arg) else None),
   (UPat((Ops.CMPLT, Ops.CMPEQ), name="u"), _norm_cmp),
-  (UPat((Ops.INDEX, Ops.ADD, Ops.MUL), name="u"), _norm_int_push),
+  (UPat(Ops.INDEX, src=(UPat.var("b"), UPat.var("p").where(UPat.var("x"), UPat.var("y")))), lambda b, p, x, y: p.where(b.index(x), b.index(y))),
+  (UPat.var("p").where(UPat.var("a"), UPat.var("b")) + UPat.var("x", tg_dtypes.wints),
+   lambda p, a, b, x: p.where(a + x, b + x) if x.op is not Ops.WHERE else None),
+  (UPat.var("p").where(UPat.var("a"), UPat.var("b")) * UPat.var("x", tg_dtypes.wints),
+   lambda p, a, b, x: p.where(a * x, b * x) if x.op is not Ops.WHERE else None),
+  ((UPat.var("a", tg_dtypes.wints) + UPat.var("b")) * UPat.cvar("c"), lambda a, b, c: a * c + b * c if _is_ci(c) else None),
+  ((UPat.var("x", tg_dtypes.wints) < UPat.cvar("c")).where(UPat.var("x"), UPat.cvar("f")).named("w") % UPat.cvar("d"),
+   lambda w, x, c, f, d: w if _is_ci(c) and _is_ci(f) and _is_ci(d) and 0 <= f.arg < d.arg and x.vmin >= 0 and c.arg <= d.arg else None),
   (UPat(Ops.REDUCE, name="u"), _norm_reduce_bijection),
 ])
 
-def _bounds_of(u: UOp, ctx: dict[UOp, tuple[int, int]]) -> tuple[int, int] | None:
-  if u in ctx: return ctx[u]
-  if _is_ci(u): return (u.arg, u.arg)
-  if u.op is Ops.RANGE and _is_ci(u.src[0]): return (0, u.src[0].arg - 1)
-  if u.op in (Ops.ADD, Ops.MUL, Ops.MAX) and len(u.src) == 2:
-    a, b = _bounds_of(u.src[0], ctx), _bounds_of(u.src[1], ctx)
-    if u.op is Ops.ADD and a and b: return (a[0] + b[0], a[1] + b[1])
-    if u.op is Ops.MUL and a and b:
-      ps = (a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1])
-      return (min(ps), max(ps))
-    if u.op is Ops.MAX: return (max(a[0], b[0]), max(a[1], b[1])) if a and b else ((a[0], 1 << 60) if a else ((b[0], 1 << 60) if b else None))
-  if u.op in (Ops.DIV, Ops.MOD) and len(u.src) == 2 and _is_ci(u.src[1]) and u.src[1].arg > 0:
-    a, d = _bounds_of(u.src[0], ctx), u.src[1].arg
-    if a and a[0] >= 0:
-      return (a[0] // d, a[1] // d) if u.op is Ops.DIV else ((a[0] % d, a[1] % d) if a[0] // d == a[1] // d else (0, d - 1))
-  if u.op is Ops.WHERE and len(u.src) == 3:
-    cond, t, f = u.src
-    if cond.op is Ops.CMPLT and _is_ci(cond.src[1]) and cond.src[0] is t and (bt := _bounds_of(t, ctx)) and (bf := _bounds_of(f, ctx)):
-      return (min(bt[0], bf[0]), max(min(bt[1], cond.src[1].arg - 1), bf[1]))
-    bt, bf = _bounds_of(t, _cond_facts(cond, ctx, True)), _bounds_of(f, _cond_facts(cond, ctx, False))
-    if bt and bf: return (min(bt[0], bf[0]), max(bt[1], bf[1]))
-  return None
+def _range_bounds(r: UOp, ctx: dict[UOp, tuple[int, int]]) -> tuple[int, int] | None:
+  return ctx[r] if r in ctx else ((0, r.src[0].arg - 1) if r.op is Ops.RANGE and _is_ci(r.src[0]) else None)
 
 def _cond_facts(cond: UOp, ctx: dict[UOp, tuple[int, int]], truth: bool) -> dict[UOp, tuple[int, int]]:
   out = dict(ctx)
   def add(v: UOp, lo: int, hi: int):
-    if cur := _bounds_of(v, out): lo, hi = max(lo, cur[0]), min(hi, cur[1])
+    if cur := _range_bounds(v, out): lo, hi = max(lo, cur[0]), min(hi, cur[1])
     out[v] = (lo, hi)
   if truth and cond.op is Ops.AND:
     for s in cond.src: out = _cond_facts(s, out, True)
@@ -183,35 +145,33 @@ def _cond_facts(cond: UOp, ctx: dict[UOp, tuple[int, int]], truth: bool) -> dict
     for r, c in (cond.src, cond.src[::-1]):
       if r.op is Ops.RANGE and _is_ci(c):
         if truth: add(r, c.arg, c.arg)
-        elif (br := _bounds_of(r, out)) and c.arg in br: add(r, br[0] + (c.arg == br[0]), br[1] - (c.arg == br[1]))
+        elif (br := _range_bounds(r, out)) and c.arg in br: add(r, br[0] + (c.arg == br[0]), br[1] - (c.arg == br[1]))
   return out
 
-def _refine_branches(u: UOp, ctx: dict[UOp, tuple[int, int]] | None = None, memo: dict | None = None) -> UOp:
+def _apply_ctx(u: UOp, ctx: dict[UOp, tuple[int, int]]) -> UOp:
+  if not ctx: return u
+  fwd, rev = {}, {}
+  for i, (r, (lo, hi)) in enumerate(ctx.items()):
+    if lo == hi: fwd[r] = UOp.const(lo, r.dtype)
+    else:
+      v = UOp.variable(f"_b{i}", lo, hi, r.dtype)
+      fwd[r], rev[v] = v, r
+  s = graph_rewrite(u.substitute(fwd, extra_pm=pm_keep_range), _pm_pre + symbolic)
+  return s.substitute(rev) if rev else s
+
+def _refine_branches(u: UOp, ctx: dict[UOp, tuple[int, int]] | None = None, memo: dict | None = None, *, _apply: bool = True) -> UOp:
   ctx, memo = ({} if ctx is None else ctx), ({} if memo is None else memo)
+  if _apply and ctx: u = _apply_ctx(u, ctx)
   key = (u, tuple(sorted((id(k), v) for k, v in ctx.items())))
   if key in memo: return memo[key]
   res: UOp | None = None
-  if u.op is Ops.RANGE and u in ctx and ctx[u][0] == ctx[u][1]: res = UOp.const(ctx[u][0], u.dtype)
-  elif u.op in (Ops.CMPLT, Ops.CMPEQ) and len(u.src) == 2:
-    a, b = _refine_branches(u.src[0], ctx, memo), _refine_branches(u.src[1], ctx, memo)
-    ba, bb = _bounds_of(a, ctx), _bounds_of(b, ctx)
-    if ba and bb:
-      if u.op is Ops.CMPLT and (ba[1] < bb[0] or ba[0] >= bb[1]): res = UOp.const(ba[1] < bb[0])
-      elif u.op is Ops.CMPEQ and (ba[0] == ba[1] == bb[0] == bb[1] or ba[1] < bb[0] or bb[1] < ba[0]): res = UOp.const(ba[0] == ba[1] == bb[0] == bb[1])
-    if res is None: res = u.replace(src=(a, b))
-  elif u.op in (Ops.AND, Ops.OR) and len(u.src) == 2:
-    a, b = _refine_branches(u.src[0], ctx, memo), _refine_branches(u.src[1], ctx, memo)
-    is_and = u.op is Ops.AND
-    if a.op is Ops.CONST and isinstance(a.arg, bool): res = (b if a.arg else UOp.const(False)) if is_and else (UOp.const(True) if a.arg else b)
-    elif b.op is Ops.CONST and isinstance(b.arg, bool): res = (a if b.arg else UOp.const(False)) if is_and else (UOp.const(True) if b.arg else a)
-    else: res = u if (a is u.src[0] and b is u.src[1]) else u.replace(src=(a, b))
-  elif u.op is Ops.WHERE and len(u.src) == 3:
-    cond = _refine_branches(u.src[0], ctx, memo)
-    if cond.op is Ops.CONST and isinstance(cond.arg, bool): res = _refine_branches(u.src[1] if cond.arg else u.src[2], ctx, memo)
+  if u.op is Ops.WHERE and len(u.src) == 3:
+    cond = _refine_branches(u.src[0], ctx, memo, _apply=False)
+    if cond.op is Ops.CONST and isinstance(cond.arg, bool): res = _refine_branches(u.src[1] if cond.arg else u.src[2], ctx, memo, _apply=False)
     else:
       t_ctx, f_ctx = _cond_facts(cond, ctx, True), _cond_facts(cond, ctx, False)
-      if any(lo > hi for lo, hi in t_ctx.values()): res = _refine_branches(u.src[2], f_ctx, memo)
-      elif any(lo > hi for lo, hi in f_ctx.values()): res = _refine_branches(u.src[1], t_ctx, memo)
+      if any(lo > hi for lo, hi in t_ctx.values()): res = _refine_branches(u.src[2], f_ctx, memo, _apply=f_ctx != ctx)
+      elif any(lo > hi for lo, hi in f_ctx.values()): res = _refine_branches(u.src[1], t_ctx, memo, _apply=t_ctx != ctx)
       else:
         t_arm, f_arm = u.src[1], u.src[2]
         if cond.op in (Ops.CMPLT, Ops.CMPEQ) and cond.src[0].op is Ops.MOD and _is_ci(cond.src[1]):
@@ -232,38 +192,28 @@ def _refine_branches(u: UOp, ctx: dict[UOp, tuple[int, int]] | None = None, memo
                 return graph_rewrite(arm.substitute(sub), _pm_pre + symbolic) if sub else arm
               t_arm = subst_dm(t_arm, rem_t)
               if P == 2: f_arm = subst_dm(f_arm, 1 - rem_t)
-        t, f = _refine_branches(t_arm, t_ctx, memo), _refine_branches(f_arm, f_ctx, memo)
+        t = _refine_branches(t_arm, t_ctx, memo, _apply=t_ctx != ctx)
+        f = _refine_branches(f_arm, f_ctx, memo, _apply=f_ctx != ctx)
         res = t if t is f else u.replace(src=(cond, t, f))
-  elif u.op is Ops.MAX and len(u.src) == 2 and tg_dtypes.is_int(u.dtype):
-    a, b = _refine_branches(u.src[0], ctx, memo), _refine_branches(u.src[1], ctx, memo)
-    ba, bb = _bounds_of(a, ctx), _bounds_of(b, ctx)
-    res = a if (ba and bb and ba[0] >= bb[1]) else (b if (ba and bb and bb[0] >= ba[1]) else (u if a is u.src[0] and b is u.src[1] else u.replace(src=(a, b))))
-  elif u.op in (Ops.DIV, Ops.MOD) and len(u.src) == 2 and _is_ci(u.src[1]) and u.src[1].arg > 0:
-    a, d = _refine_branches(u.src[0], ctx, memo), u.src[1].arg
-    ba = _bounds_of(a, ctx)
-    if ba and ba[0] >= 0 and ba[0] // d == ba[1] // d:
-      q = ba[0] // d
-      res = UOp.const(q, u.dtype) if u.op is Ops.DIV else (a if q == 0 else a + UOp.const(-q * d, u.dtype))
-    else: res = u.replace(src=(a, u.src[1]))
   elif u.op is Ops.INDEX and len(u.src) == 2:
-    idx = _refine_branches(u.src[1], ctx, memo)
+    idx = _refine_branches(u.src[1], ctx, memo, _apply=False)
     for n in idx.toposort():
       split_cond = None
       if n.op is Ops.DIV and len(n.src) == 2 and n.src[0].op is Ops.RANGE and _is_ci(n.src[1]):
-        r, k, br = n.src[0], n.src[1].arg, _bounds_of(n.src[0], ctx)
+        r, k, br = n.src[0], n.src[1].arg, _range_bounds(n.src[0], ctx)
         if br and br[0] == 0 and k <= br[1] < 2 * k: split_cond = r < k
       elif n.op is Ops.MOD and len(n.src) == 2 and _is_ci(n.src[1]) and n.src[0].op is Ops.ADD and len(n.src[0].src) == 2:
         N, (a0, a1) = n.src[1].arg, n.src[0].src
         r, c = (a0, a1.arg) if (a0.op is Ops.RANGE and _is_ci(a1)) else ((a1, a0.arg) if (a1.op is Ops.RANGE and _is_ci(a0)) else (None, 0))
-        if r is not None and 0 < c < N and (br := _bounds_of(r, ctx)) and br == (0, N - 1): split_cond = r < (N - c)
+        if r is not None and 0 < c < N and _range_bounds(r, ctx) == (0, N - 1): split_cond = r < (N - c)
       if split_cond is not None:
         res = split_cond.where(u.replace(src=(u.src[0], _refine_branches(idx, _cond_facts(split_cond, ctx, True), memo))),
                                u.replace(src=(u.src[0], _refine_branches(idx, _cond_facts(split_cond, ctx, False), memo))))
         break
     if res is None: res = u.replace(src=(u.src[0], idx))
-  elif u.op is Ops.REDUCE: res = u.replace(src=(_refine_branches(u.src[0], ctx, memo),) + u.src[1:])
+  elif u.op is Ops.REDUCE: res = u.replace(src=(_refine_branches(u.src[0], ctx, memo, _apply=False),) + u.src[1:])
   else:
-    ns = tuple(_refine_branches(s, ctx, memo) for s in u.src)
+    ns = tuple(_refine_branches(s, ctx, memo, _apply=False) for s in u.src)
     res = u if ns == u.src else u.replace(src=ns)
   memo[key] = res
   return res
@@ -285,7 +235,8 @@ def _unroll_small_reduces(u: UOp, max_bound: int = 8) -> UOp:
     rngs = cur.src[1:]
     if not all(r.op is Ops.RANGE and _is_ci(r.src[0]) for r in rngs) or not (1 <= math.prod(r.src[0].arg for r in rngs) <= max_bound): return None
     body, rop = cur.src[0], cur.arg[0]
-    terms = [body.substitute(dict(zip(rngs, [UOp.const(v, r.dtype) for r, v in zip(rngs, vals)]))) for vals in itertools.product(*(range(r.src[0].arg) for r in rngs))]
+    terms = [body.substitute(dict(zip(rngs, [UOp.const(v, r.dtype) for r, v in zip(rngs, vals)])))
+             for vals in itertools.product(*(range(r.src[0].arg) for r in rngs))]
     acc = terms[0]
     for t in terms[1:]: acc = acc + t if rop is Ops.ADD else (acc * t if rop is Ops.MUL else acc.maximum(t))
     return go(graph_rewrite(acc, _pm_pre + symbolic))
@@ -326,7 +277,6 @@ class EGraph:
 
   def _shift_db(self, cid: int, delta: int, cutoff: int = 0, memo: dict | None = None) -> int:
     cid = self.find(cid)
-    if cid in self._const_val or cid in self._const_int or cid in self._const_bool: return cid
     target_db = self._free_db.get(cid, frozenset())
     if not (target_db - frozenset(range(cutoff))): return cid
     memo = {} if memo is None else memo
@@ -334,7 +284,9 @@ class EGraph:
     def rank(n: tuple) -> tuple:
       op, arg, cs = n
       fcs = tuple(self.find(c) for c in cs)
-      ndb = frozenset((arg[0],)) if op == "DB" else (frozenset(d - len(arg[1]) for d in self._free_db.get(fcs[0], frozenset()) if d >= len(arg[1])) if op == "REDUCE" else frozenset().union(*(self._free_db.get(c, frozenset()) for c in fcs)))
+      ndb = (frozenset((arg[0],)) if op == "DB" else
+             frozenset(d - len(arg[1]) for d in self._free_db.get(fcs[0], frozenset()) if d >= len(arg[1])) if op == "REDUCE" else
+             frozenset().union(*(self._free_db.get(c, frozenset()) for c in fcs)))
       return (cid in fcs, not (ndb <= target_db), op == "DB", len(cs), op)
     op, arg, cs = min(self.classes[cid], key=rank)
     if op == "DB": res = self.add("DB", (arg[0] + delta, arg[1]), ()) if arg[0] >= cutoff else cid
@@ -349,7 +301,8 @@ class EGraph:
     for i, base in inv_map.items():
       if i in dead: continue
       if (j := next((k for k, r in enumerate(rest) if k != i and k not in dead and r == base), None)) is not None:
-        dead.add(i); dead.add(j)
+        dead.add(i)
+        dead.add(j)
     return [r for i, r in enumerate(rest) if i not in dead] if dead else rest
 
   def _flat_ac(self, op: str, cs: tuple[int, ...], consts: dict) -> list[int]:
@@ -402,31 +355,18 @@ class EGraph:
       if not rest_s: return self.add_fconst(-math.inf)
       if len(rest_s) == 1: return next(iter(rest_s))
       cs = tuple(sorted(rest_s))
-    elif op == "IADD":
-      csum, coeffs = 0, defaultdict(int)
-      for c in self._flat_ac("IADD", cs, self._const_int):
-        if c in self._const_int: csum += self._const_int[c]; continue
-        mul_n = next((n for n in self.classes.get(c, ()) if n[0] == "IMUL" and len(n[2]) == 2), None)
-        if mul_n and self.find(mul_n[2][0]) in self._const_int: coeffs[self.find(mul_n[2][1])] += self._const_int[self.find(mul_n[2][0])]
-        elif mul_n and self.find(mul_n[2][1]) in self._const_int: coeffs[self.find(mul_n[2][0])] += self._const_int[self.find(mul_n[2][1])]
-        else: coeffs[c] += 1
-      rest = [b if k == 1 else self.add("IMUL", None, (self.add_iconst(k), b)) for b, k in coeffs.items() if k]
-      if csum: rest.append(self.add_iconst(csum))
-      if not rest: return self.add_iconst(0)
-      if len(rest) == 1: return rest[0]
-      cs = tuple(sorted(rest))
-    elif op == "IMUL":
-      cprod, rest = 1, []
-      for c in self._flat_ac("IMUL", cs, self._const_int):
+    elif op in ("IADD", "IMUL"):
+      is_add = op == "IADD"
+      acc, rest = (0 if is_add else 1), []
+      for c in self._flat_ac(op, cs, self._const_int):
         if c in self._const_int:
-          if self._const_int[c] == 0: return self.add_iconst(0)
-          cprod *= self._const_int[c]
+          v = self._const_int[c]
+          if not is_add and v == 0: return self.add_iconst(0)
+          acc = acc + v if is_add else acc * v
         else: rest.append(c)
-      if cprod != 1 and len(rest) == 1 and (add_n := next((n for n in self.classes.get(rest[0], ()) if n[0] == "IADD" and len(n[2]) <= 16), None)):
-        k_id = self.add_iconst(cprod)
-        return self.add("IADD", None, tuple(self.add("IMUL", None, (k_id, t)) for t in add_n[2]))
-      if cprod != 1: rest.append(self.add_iconst(cprod))
-      if not rest: return self.add_iconst(1)
+      ident = 0 if is_add else 1
+      if acc != ident: rest.append(self.add_iconst(acc))
+      if not rest: return self.add_iconst(ident)
       if len(rest) == 1: return rest[0]
       cs = tuple(sorted(rest))
     elif op == "WHERE":
@@ -439,7 +379,8 @@ class EGraph:
     node = self._canon_node(op, arg, cs)
     if (eid := self.hashcons.get(node)) is not None: return self.find(eid)
     eid = len(self.parent)
-    self.parent.append(eid); self.classes[eid] = {node}; self.hashcons[node] = eid
+    self.parent.append(eid)
+    self.classes[eid], self.hashcons[node] = {node}, eid
     if op == "FCONST" and arg[0] in ("f", "inf"): self._const_val[eid] = float(arg[1] * math.inf) if arg[0] == "inf" else float(arg[1])
     elif op == "ICONST": self._const_int[eid] = arg
     elif op == "BCONST": self._const_bool[eid] = arg
@@ -452,7 +393,8 @@ class EGraph:
     ra, rb = self.find(a), self.find(b)
     if ra == rb: return ra
     if len(self.classes[ra]) < len(self.classes[rb]): ra, rb = rb, ra
-    self.parent[rb] = ra; self.classes[ra].update(self.classes.pop(rb))
+    self.parent[rb] = ra
+    self.classes[ra].update(self.classes.pop(rb))
     for d in (self._const_val, self._const_int, self._const_bool):
       if rb in d and ra not in d: d[ra] = d[rb]
     self._free_db[ra] = self._free_db.get(ra, frozenset()) & self._free_db.get(rb, frozenset())
@@ -524,7 +466,8 @@ class EGraph:
             for i, c in enumerate(cs):
               cf = self.find(c)
               if cf != cid and (sub := min((ncs for nop, _, ncs in self.classes.get(cf, ()) if nop == op and cid not in ncs and len(cs) - 1 + len(ncs) <= 64), key=len, default=None)) is not None:
-                propose(cid, self.add(op, None, (*(cs[k] for k in range(len(cs)) if k != i), *sub))); break
+                propose(cid, self.add(op, None, (*(cs[k] for k in range(len(cs)) if k != i), *sub)))
+                break
             if op == "MUL":
               recips = {i: self.find(ncs[0]) for i, c in enumerate(cs) for nop, _, ncs in list(self.classes.get(self.find(c), ())) if nop == "RECIP"}
               for i, tgt in recips.items():
@@ -547,7 +490,8 @@ class EGraph:
                       propose(cid, self.add("WHERE", None, (ncs[0], self.add("MUL", None, (*others, ncs[1])), self.add("MUL", None, (*others, ncs[2])))))
                 if len(cs) <= 4 and ((len(others) == 1 and self.find(others[0]) in self._const_val) or any(oop in ("EXP2", "RECIP") for o in others for oop, _, _ in self.classes.get(self.find(o), ()))):
                   if (add_n := min((ncs for nop, _, ncs in self.classes.get(self.find(c), ()) if nop == "ADD" and len(ncs) <= 4), key=len, default=None)) is not None:
-                    propose(cid, self.add("ADD", None, tuple(self.add("MUL", None, (*others, t)) for t in add_n))); break
+                    propose(cid, self.add("ADD", None, tuple(self.add("MUL", None, (*others, t)) for t in add_n)))
+                    break
             else:
               for i, c in enumerate(cs):
                 others = tuple(cs[k] for k in range(len(cs)) if k != i)
@@ -558,7 +502,8 @@ class EGraph:
                       propose(cid, self.add("WHERE", None, (ncs[0], self.add("ADD", None, (*others, ncs[1])), self.add("ADD", None, (*others, ncs[2])))))
               tc: dict[int, dict[int, float]] = defaultdict(dict)
               for i, c in enumerate(cs):
-                cf = self.find(c); tc[cf].setdefault(i, 1.0)
+                cf = self.find(c)
+                tc[cf].setdefault(i, 1.0)
                 for nop, _, ncs in list(self.classes.get(cf, ())):
                   if nop == "MUL" and len(ncs) == 2:
                     a0, a1 = self.find(ncs[0]), self.find(ncs[1])
@@ -568,7 +513,8 @@ class EGraph:
                 if len(seen_i) >= 2:
                   rem = [cs[k] for k in range(len(cs)) if k not in seen_i]
                   if _f32_key(tot := sum(seen_i.values())) != ("f", 0.0): rem.append(self.add("MUL", None, (self.add_fconst(tot), base)))
-                  propose(cid, self.add("ADD", None, tuple(rem)) if rem else self.add_fconst(0.0)); break
+                  propose(cid, self.add("ADD", None, tuple(rem)) if rem else self.add_fconst(0.0))
+                  break
               if 2 <= len(cs) <= 8:
                 fsets = [{self.find(c), *(self.find(x) for nop, _, ncs in self.classes.get(self.find(c), ()) if nop == "MUL" for x in ncs)} for c in cs]
                 for fac in sorted(set.intersection(*fsets)):
@@ -582,8 +528,12 @@ class EGraph:
                         if not removed and self.find(x) == fac: removed = True
                         else: rem.append(x)
                       quots.append(self.add("MUL", None, tuple(rem)) if rem else self.add_fconst(1.0))
-                    else: ok = False; break
-                  if ok: propose(cid, self.add("MUL", None, (fac, self.add("ADD", None, tuple(quots))))); break
+                    else:
+                      ok = False
+                      break
+                  if ok:
+                    propose(cid, self.add("MUL", None, (fac, self.add("ADD", None, tuple(quots)))))
+                    break
           elif op == "EXP2":
             for xop, _, xcs in list(self.classes.get(self.find(cs[0]), ())):
               if xop == "LOG2": propose(cid, xcs[0])
@@ -634,7 +584,8 @@ def _small_cond_loops(w: UOp, g: UOp, max_bound: int = 8) -> list[tuple[int, int
         cr = n.src[0].render()
         for x in n.src[0].toposort():
           if x.op is Ops.RANGE and x.axis_type is AxisType.LOOP and _is_ci(x.src[0]) and 1 < x.src[0].arg <= max_bound:
-            bs[x.arg[1]] = x.src[0].arg; cs[x.arg[1]].add(cr)
+            bs[x.arg[1]] = x.src[0].arg
+            cs[x.arg[1]].add(cr)
     return bs, cs
   (wb, wc), (gb, gc) = collect(w), collect(g)
   return sorted({**wb, **gb}.items(), key=lambda t: (wc.get(t[0]) == gc.get(t[0]), t[1], t[0]))

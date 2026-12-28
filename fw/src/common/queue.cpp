@@ -7,8 +7,7 @@ void queue_packet(const SyncPkt &p, u32 scratch) {
     for (;;) {
       noc_read(p.addr_lo, p.addr_hi, 0, 8, stage);
       u32 lo = read32(stage), hi = read32(stage + 4);
-      if ((p.flags & WAIT_EQUAL) ? (lo == p.value_lo && hi == p.value_hi)
-                                 : (hi > p.value_hi || (hi == p.value_hi && lo >= p.value_lo))) return;
+      if (hi > p.value_hi || (hi == p.value_hi && lo >= p.value_lo)) return;
       spin(POLL_BACKOFF);
     }
   }

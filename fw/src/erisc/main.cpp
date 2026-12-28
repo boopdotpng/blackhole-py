@@ -1,6 +1,5 @@
 // ERISC1 TT-link forwarder (DRAM streaming & full-duplex worker L1 exchange).
 #include "noc.hpp"
-#include "link.hpp"
 
 __asm__(".section .entry, \"ax\", @progbits\n"
         SET_SP(STACK_TOP)
@@ -20,14 +19,8 @@ INLINE void send(u32 src, u32 dst, u32 len) {
   write32(txq(0x4), 1u << 1);
 }
 
-INLINE void finish(u32 buf, u32 tid, u32 end) {
-  fence();
-  while (!noc_initiated(1, buf, end)) {}
-  wait_zero(outstanding_reg(1, tid));
-}
-
 void shift(u32 to, u32 from, u32 n) {
-  for (u32 j = 0; j < n; j++) write8(to + j, read8(from + j));
+  copy_l1(to, from, n);
   readback((to + n - 1) & ~3u);
   fence();
 }
@@ -71,7 +64,7 @@ void transfer(u32 lo, u32 hi, u32 size, u32 first) {
       issued += LINK_BYTES;
     }
     u32 s = link_slot(first + at / LINK_BYTES);
-    finish(Buf, tid_of(s), end[s]);
+    noc_wait_tid(1, Buf, tid_of(s), end[s]);
     if constexpr (tx) {
       u32 n = min_v(size - at, LINK_BYTES);
       if (skew) shift(link_tx(s), TEMP + skew, n);
@@ -86,7 +79,7 @@ void transmit_pushed(u32 dma_coord, u32 size, u32 first) {
     while (avail < slots && avail - base < LINK_SLOTS) {
       u32 aseq = first + avail, as = link_slot(aseq);
       if (read32(link_credit(as)) != aseq - LINK_SLOTS) break;
-      noc_atomic_inc(1, DMA_LINK_CRED, dma_coord);
+      noc_issue_atomic(1, DMA_LINK_CRED, dma_coord);
       avail++;
     }
   };
@@ -107,9 +100,8 @@ INLINE void worker_move(u32 wr, u32 tid, u32 remote, u32 coord, u32 local, u32 s
   u32 buf = wr ? WRITE_BUF : READ_BUF;
   auto *c = cmd_buf(1, buf);
   c->packet_tag = tid << 10;
-  if (wr) { c->ret.coord = coord; c->targ.lo = local; c->ret.lo = remote; }
-  else    { c->targ.coord = coord; c->targ.lo = remote; c->ret.lo = local; }
-  c->at_len_be = size;
+  (wr ? c->ret : c->targ).coord = coord;
+  c->set_range(wr ? local : remote, wr ? remote : local, size);
   c->cmd_ctrl = 1;
   Q->fifo[1][buf].pushed++;
 }
@@ -133,7 +125,7 @@ void exchange(u32 (&next)[2]) {
     if (j - 2 < total) {
       u32 seq = next[1] + j - 2, s = link_slot(seq), n = packet[link_slot(j - 2)].n;
       if (j - 2 < LINK_SLOTS) WAIT_FAST(read32(link_credit(s)) == seq - LINK_SLOTS);
-      finish(READ_BUF, tid_of(s), reads[s]);
+      noc_wait_tid(1, READ_BUF, tid_of(s), reads[s]);
       send_slot(s, n);
     }
     if (j - 4 < total) {
@@ -151,7 +143,7 @@ void exchange(u32 (&next)[2]) {
     }
     if (j - 6 < total) {
       u32 s = link_slot(next[0] + j - 6);
-      finish(WRITE_BUF, s, writes[s]);
+      noc_wait_tid(1, WRITE_BUF, s, writes[s]);
       if (j - 6 + LINK_SLOTS >= total) send(link_flag(s), link_credit(s), 16);
     }
   }

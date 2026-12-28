@@ -1,6 +1,12 @@
 // ============================================================================
-// Resident NoC library (called by kernels via `jalr ra, FW_*(zero)` and loops.cpp)
+// Resident NoC library (called by kernels via `jalr ra, FW_*(zero)`)
 // ============================================================================
+
+INLINE u32 tbusy(u32 n) { return read32(Q->outstanding + (n % QN) * 4); }
+INLINE u32 own_free(NocCmdBuf *cmd) {
+  return (read32(reinterpret_cast<u32>(cmd) + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu;
+}
+INLINE void own_push(NocCmdBuf *cmd, Fifo &fifo) { push_cmd(cmd, fifo, [=] { return own_free(cmd); }); }
 
 static u32 flag_line(u32 niu, u32 buf, u32 &tid) {
   u32 idx = Q->flag_idx[niu]++ & 7u, half = idx >> 2;
@@ -25,10 +31,8 @@ static void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sen
       #pragma clang loop unroll(disable)
       for (u32 i = 0; i < size; i += 4) write32(line + i, read32(addr + i));
       readback(line + ((size - 1) & ~3u));
-      c->targ.lo = line;
-      c->ret.lo = addr;
+      c->set_range(line, addr, size);
       c->packet_tag = tid << 10;
-      c->at_len_be = size;
       noc_issue(niu, buf);
     } else {
       auto fifo = Q->fifo[niu][buf];
@@ -48,31 +52,29 @@ static void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sen
     u32 at = flag_line(niu, buf, tid) + (sent & 15u);
     write32(at, val);
     readback(at);
-    c->targ.lo = at;
-    c->ret.lo = sent;
+    c->set_range(at, sent, 4);
     c->packet_tag = tid << 10;
-    c->at_len_be = 4;
     noc_issue(niu, buf);
   }
   if (r.excl) [[unlikely]] c->brcst_exclude = 0;
 }
 
-static COLD void bcast_all_workers(u32 addr, u32 size, u32 niu, u32 sent, u32 val) {
-  u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;
-  if (active <= 1) { if (sent) write32(sent, val); return; }
-  bcast_send(addr, size, niu, worker_rect(active, niu, 5), sent, val);
-}
-
 static __attribute__((noinline)) void broadcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val) {
   u32 niu = (rect_niu >> 24) & 1u;
-  if (rect_niu & RECT_ALL) { bcast_all_workers(addr, size, niu, sent, val); return; }
-  u32 lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
-  if (lo == hi) { if (sent) write32(sent, val); return; }
-  u32 coord = niu ? ((hi << 12) | lo) : ((lo << 12) | hi);
-  bcast_send(addr, size, niu, {coord, CTRL_WRITE | static_vc(5) | CTRL_BRCST_PACKET, 0}, sent, val);
+  WorkerRect r;
+  if (rect_niu & RECT_ALL) {
+    u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;
+    if (active <= 1) { if (sent) write32(sent, val); return; }
+    r = worker_rect(active, niu, 5);
+  } else {
+    u32 lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
+    if (lo == hi) { if (sent) write32(sent, val); return; }
+    r = {niu ? ((hi << 12) | lo) : ((lo << 12) | hi), CTRL_WRITE | static_vc(5) | CTRL_BRCST_PACKET, 0};
+  }
+  bcast_send(addr, size, niu, r, sent, val);
 }
 
-__attribute__((noinline)) void q_retire() {
+static __attribute__((noinline)) void q_retire() {
   u32 niu = Q->niu, r = Q->retired;
   while (r != Q->issued && !tbusy(r)) {
     Transfer &t = Q->e[r % QN];
@@ -112,29 +114,18 @@ INLINE void q_push(u32 n, u32 end, u32 post_addr, u32 post_val) {
   q_poll();
 }
 
-COLD void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size) {
+static COLD void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size) {
   Transfer &t = Q->e[Q->issued % QN];
   t.rect = rect; t.local = local; t.size = size;
   q_push(Q->issued, rect ? Q->fifo[Q->niu][READ_BUF].pushed : Q->own->pushed, post_addr, post_val);
 }
 
-COLD void copy_l1(u32 dst, u32 src, u32 n) {
-  if (!((dst ^ src) & 3u)) {
-    for (; n && (dst & 3u); n--) write8(dst++, read8(src++));
-    for (; n >= 4; n -= 4, dst += 4, src += 4) write32(dst, read32(src));
-  } else if (!((dst ^ src) & 1u)) {
-    if (n && (dst & 1u)) { write8(dst++, read8(src++)); n--; }
-    for (; n >= 2; n -= 2, dst += 2, src += 2) write16(dst, read16(src));
-  }
-  for (; n; n--) write8(dst++, read8(src++));
-}
-
-COLD void wait_stage() {
+static COLD void wait_stage() {
   noc_drain(1, WRITE_BUF);
   wait_zero(outgoing_reg(1, Q->stage_tid));
 }
 
-COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
+static COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
   u32 niu = Q->niu;
   if (!((local ^ lo) & ((write || is_tile(hi)) ? 15u : 63u))) {
     noc_move_tid(niu, write, tid, 128, lo, hi, size, local);
@@ -165,12 +156,112 @@ COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
   }
 }
 
-COLD void drain() { while (Q->retired != Q->issued) q_retire(); fence(); }
-COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
+static COLD void drain() { while (Q->retired != Q->issued) q_retire(); fence(); }
+static COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
+
+static __attribute__((noinline)) void push_one(u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
+  auto port = Q->stream;
+  u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
+  if (static_cast<s32>(hi) >= 0 || within + size > 4096) [[unlikely]] {
+    noc_move_tid(Q->niu, Q->niu, tid, 0, lo, hi, size, local);
+    return;
+  }
+  port.cmd->packet_tag = tid << 10;
+  port.address(page, within, local, Q->banks);
+  port.cmd->at_len_be = size;
+  own_push(port.cmd, *Q->own);
+}
+
+static COLD void write_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local, u32 stride) {
+  u32 step = (size + 30u) & ~15u, batch = min_v(16u, WRITE_STAGE_SIZE / step);
+  while (rows) {
+    wait_stage();
+    Q->stage_tid = tid;
+    u32 n = min_v(rows, batch);
+    rows -= n;
+    for (u32 slot = WRITE_STAGE; n; n--, slot += step) {
+      u32 at = slot + (lo & 15u);
+      if (size == 4 && !((at | local) & 3u)) write32(at, read32(local));
+      else copy_l1(at, local, size);
+      readback((at + size - 1) & ~3u);
+      fence();
+      push_one(tid, lo, hi, size, at);
+      lo += pitch; hi += lo < pitch; local += stride;
+    }
+  }
+}
+
+static __attribute__((noinline)) void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local, u32 stride) {
+  auto port = Q->stream;
+  const u32 page_step = pitch >> 12, within_step = pitch & 4095u;
+  const u32 fits = 4096 - size, counter = outstanding_reg(Q->niu, tid), banks = Q->banks;
+  auto fifo = *Q->own;
+  u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
+  port.cmd->packet_tag = tid << 10;
+  port.cmd->at_len_be = size;
+  for (;;) {
+    port.address(page, within, local, banks);
+    if (within > fits) [[unlikely]] {
+      u32 n0 = 4096 - within;
+      port.cmd->at_len_be = n0;
+      own_push(port.cmd, fifo);
+      port.address(page + 1, 0, local + n0, banks);
+      port.cmd->at_len_be = size - n0;
+      own_push(port.cmd, fifo);
+      port.cmd->at_len_be = size;
+    } else {
+      own_push(port.cmd, fifo);
+    }
+    if (!--rows) break;
+    page += page_step;
+    if ((within += within_step) >= 4096) { within -= 4096; page++; }
+    local += stride;
+    if (!(rows & 63u)) while (read32(counter) > 96) {}
+  }
+  *Q->own = fifo;
+}
+
+static __attribute__((noinline)) void issue_2d(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local, u32 stride) {
+  u32 niu = Q->niu;
+  if (!rows || !size) return;
+  if (pitch == size && stride == size) q_move(niu, tid, lo, hi, rows * size, local);
+  else if ((hi >> 31) && size <= 4096 && (!niu || size > 16) && !(((local ^ lo) | (pitch ^ stride)) & (niu ? 15u : 63u)))
+    dram_rows(tid, lo, hi, size, rows, pitch, local, stride);
+  else if ((hi >> 31) && niu && size <= WRITE_STAGE_SIZE / 2 - 16)
+    write_rows(tid, lo, hi, size, rows, pitch, local, stride);
+  else {
+    for (; rows; rows--, local += stride) {
+      q_move(niu, tid, lo, hi, size, local);
+      lo += pitch; hi += lo < pitch;
+    }
+  }
+}
+
+static void issue_1d(u32 tid, u32 lo, u32 hi, u32 local, u32 size) {
+  if (static_cast<s32>(hi) >= 0 || size - 1 >= 128 * 4096 || ((local ^ lo) & Q->align)) [[unlikely]] {
+    q_move(Q->niu, tid, lo, hi, size, local);
+    return;
+  }
+  if (size <= 16) readback((local + size - 1) & ~3u);
+  auto port = Q->stream;
+  auto fifo = *Q->own;
+  u32 banks = Q->banks;
+  u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
+  port.cmd->packet_tag = tid << 10;
+  for (;;) {
+    u32 k = min_v(size, 4096u - within);
+    port.address(page, within, local, banks);
+    port.cmd->at_len_be = k;
+    own_push(port.cmd, fifo);
+    if (!(size -= k)) [[likely]] break;
+    local += k; page++; within = 0;
+  }
+  *Q->own = fifo;
+}
 
 // The NIU starts in posted +1 mode, also used by dispatch and stream credits.
 // Restore that configuration immediately after enqueueing any other operation.
-template<u32 niu> static __attribute__((noinline)) void atomic_custom(u32 addr, u32 coord_niu, u32 delta, u32 response) {
+static COLD void atomic_custom(u32 niu, u32 addr, u32 coord, u32 delta, u32 response) {
   auto *c = cmd_buf(niu, ATOMIC_BUF);
   if (response) {
     c->ret.lo = response + (addr & 15u);
@@ -178,7 +269,7 @@ template<u32 niu> static __attribute__((noinline)) void atomic_custom(u32 addr, 
   }
   c->at_len_be = ATOMIC_ADD | ((addr >> 2) & 3u);
   c->at_data = delta;
-  noc_issue_atomic(niu, addr, coord_niu & 0xFFFu);
+  noc_issue_atomic(niu, addr, coord);
   c->at_len_be = ATOMIC_ADD;
   c->at_data = 1;
   if (response) {
@@ -204,10 +295,8 @@ void fw_wait(u32 addr, u32 target) {
 }
 
 void fw_atomic(u32 addr, u32 coord_niu, u32 delta, u32 response) {
-  if (response || delta != 1 || (addr & 15u)) [[unlikely]] {
-    if (coord_niu >> 24) return atomic_custom<1>(addr, coord_niu, delta, response);
-    return atomic_custom<0>(addr, coord_niu, delta, response);
-  }
+  if (response || delta != 1 || (addr & 15u)) [[unlikely]]
+    return atomic_custom(coord_niu >> 24, addr, coord_niu & 0xFFFu, delta, response);
   // Each NIU gets direct MMIO offsets. For NoC0 the packed argument already
   // equals the coordinate (only bits 0..11 and 24 are defined).
   if (coord_niu >> 24) noc_issue_atomic(1, addr, coord_niu & 0xFFFu);
@@ -247,6 +336,26 @@ void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
   Q->fifo[1][WRITE_BUF] = fifo;
   Q->e[n % QN].rect = 0;
   q_push(n, fifo.pushed, 0, 0);
+}
+
+void fw_stream(const StreamDesc *arg, u32 n) {
+  if (!n || !arg->total) return;
+  u32 size = arg->size, rows = max_v(arg->rows, 1u), l1_stride = arg->l1_stride;
+  u32 depth = arg->depth, first = arg->first, rect = arg->rect, out = arg->out;
+  u32 slot_step = arg->slot_step ? arg->slot_step : (depth > 1 ? (rows > 1 ? rows * l1_stride : size) : 0);
+  u32 at = arg->local + (depth > 1 ? (first % depth) * slot_step : 0);
+  u32 base = read32(arg->buf_ptr), lo = base + arg->off, hi = read32(arg->buf_ptr + 4) + (lo < base);
+  u32 pitch = arg->pitch;
+  if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
+  u32 tid = QTID + Q->issued % QN;
+  if (Q->niu && rect) {
+    for (u32 r = 0, cur = at; r < rows; r++, cur += l1_stride) {
+      q_move(0, tid, lo, hi, size, cur);
+      lo += pitch; hi += lo < pitch;
+    }
+  } else if (rows > 1) issue_2d(tid, lo, hi, size, rows, pitch, at, l1_stride);
+  else issue_1d(tid, lo, hi, at, size);
+  q_finish(out, first + 1, rect, at, rows * size);
 }
 
 COLD void fw_exchange(u32 src, u32 dst, u32 size, u32 workers, u32 desc) {

@@ -1,11 +1,10 @@
 """Data types (`dtypes.f32`, `dtypes.bf16`, `dtypes.bfp8`, ...) and memory address spaces (`AddrSpace`)."""
 from __future__ import annotations
 from dataclasses import dataclass
-from enum import IntEnum, auto
-from typing import Final
+from enum import IntEnum
 
 class AddrSpace(IntEnum):
-  GLOBAL = auto(); LOCAL = auto(); REG = auto()  # noqa: E702
+  GLOBAL, LOCAL, REG = 1, 2, 3
   def __str__(self): return repr(self)
   def __repr__(self): return f"{self.__class__.__name__}.{self.name}"
 
@@ -18,38 +17,18 @@ class DType:
   def itemsize(self) -> int: return (self.bitsize + 7) // 8
   def __repr__(self) -> str: return f"dtypes.{self.name}"
 
-
 class DTypes:
-  bool: Final[DType] = DType(1, "bool", "?")
-  i8: Final[DType] = DType(8, "i8", "b")
-  u8: Final[DType] = DType(8, "u8", "B")
-  i16: Final[DType] = DType(16, "i16", "h")
-  u16: Final[DType] = DType(16, "u16", "H")
-  i32: Final[DType] = DType(32, "i32", "i")
-  u32: Final[DType] = DType(32, "u32", "I")
-  i64: Final[DType] = DType(64, "i64", "q")
-  u64: Final[DType] = DType(64, "u64", "Q")
-  fp8e4m3: Final[DType] = DType(8, "fp8e4m3")
-  fp8e5m2: Final[DType] = DType(8, "fp8e5m2")
-  f16: Final[DType] = DType(16, "f16", "e")
-  bf16: Final[DType] = DType(16, "bf16")
-  tf32: Final[DType] = DType(32, "tf32")
-  f32: Final[DType] = DType(32, "f32", "f")
-  f64: Final[DType] = DType(64, "f64", "d")
-  bfp8: Final[DType] = DType(8, "bfp8", "B")
-  bfp4: Final[DType] = DType(8, "bfp4", "B")
-
-  float16 = half = f16; bfloat16 = bf16; float32 = float = f32; float64 = double = f64  # noqa: E702
-  uint8 = uchar = u8; uint16 = ushort = u16; uint32 = uint = u32; uint64 = ulong = u64  # noqa: E702
-  int8 = char = i8; int16 = short = i16; int32 = int = i32; int64 = long = i64  # noqa: E702
-
-  fp8s = (fp8e4m3, fp8e5m2)
-  bfps = (bfp8, bfp4)
-  floats = bfps + fp8s + (f16, bf16, tf32, f32, f64)
-  uints = (u8, u16, u32, u64)
-  sints = (i8, i16, i32, i64)
+  bool = DType(1, "bool", "?")
+  i8, u8, i16, u16 = DType(8, "i8", "b"), DType(8, "u8", "B"), DType(16, "i16", "h"), DType(16, "u16", "H")
+  i32, u32, i64, u64 = DType(32, "i32", "i"), DType(32, "u32", "I"), DType(64, "i64", "q"), DType(64, "u64", "Q")
+  fp8e4m3, fp8e5m2, bf16, tf32 = DType(8, "fp8e4m3"), DType(8, "fp8e5m2"), DType(16, "bf16"), DType(32, "tf32")
+  f16, f32, f64, bfp8, bfp4 = DType(16, "f16", "e"), DType(32, "f32", "f"), DType(64, "f64", "d"), DType(8, "bfp8", "B"), DType(8, "bfp4", "B")
+  float16, half, bfloat16, float32, float, float64, double = f16, f16, bf16, f32, f32, f64, f64
+  uint8, uchar, uint16, ushort, uint32, uint, uint64, ulong = u8, u8, u16, u16, u32, u32, u64, u64
+  int8, char, int16, short, int32, int, int64, long = i8, i8, i16, i16, i32, i32, i64, i64
+  fp8s, bfps = (fp8e4m3, fp8e5m2), (bfp8, bfp4)
+  floats, uints, sints = bfps + fp8s + (f16, bf16, tf32, f32, f64), (u8, u16, u32, u64), (i8, i16, i32, i64)
   ints = uints + sints
-
   @staticmethod
   def is_float(x:DType) -> bool: return x in dtypes.floats
   @staticmethod

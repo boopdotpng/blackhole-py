@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from itertools import count
 from math import ceil, prod
-from tinybh.arch import DST_F32_FACES
+from tinybh.runtime.abi import DST_F32_FACES
 from tinybh.autogen import cfg, tensix as tt
 from tinybh.dtype import DType, dtypes
 from tinybh.helpers import round_up
@@ -40,37 +40,21 @@ class InstPlan:
   inplace: bool = False
   uses_sfpu: bool = False
 
-  def __repr__(self) -> str: return self.kind
+  def __repr__(self) -> str:
+    return f"{self.kind} {self.source.name}->{self.target.name}" if hasattr(self, "source") else self.kind
 
 @dataclass(frozen=True, repr=False, kw_only=True)
-class ConversionPlan(InstPlan):
+class UnpackPlan(InstPlan):
   source: DType
   target: DType
-
-  def __repr__(self) -> str: return f"{self.kind} {self.source.name}->{self.target.name}"
-
-@dataclass(frozen=True, repr=False)
-class UnpackPlan(ConversionPlan):
   unit: int = 0
-  direct: bool = False
-  base: Base | None = None
-  dst_base: Base | None = None
-  zw: tt.Tensix | None = None
-  xy: tt.Tensix | None = None
-  xx: tt.Tensix | None = None
-  reads: tuple = ()
 
-@dataclass(frozen=True, repr=False)
-class PackPlan(ConversionPlan):
+@dataclass(frozen=True, repr=False, kw_only=True)
+class PackPlan(InstPlan):
+  source: DType
+  target: DType
   relu: bool = False
   accumulate: Val | None = None
-  l1_base: Base | None = None
-  xx: tt.Tensix | None = None
-  xy: tt.Tensix | None = None
-  zw: object = None
-  src_w: TX | None = None
-  dst_w: tt.Tensix | None = None
-  packs: tuple = ()
 
 @dataclass(frozen=True, repr=False, kw_only=True)
 class MatrixPlan(InstPlan):
@@ -78,8 +62,10 @@ class MatrixPlan(InstPlan):
 
   def __repr__(self) -> str: return f"{self.kind} fidelity={self.fidelity} release={('-', 'A', 'B', 'AB')[self.release]}"
 
-@dataclass(frozen=True, repr=False)
-class WidenPlan(ConversionPlan): pass
+@dataclass(frozen=True, repr=False, kw_only=True)
+class WidenPlan(InstPlan):
+  source: DType
+  target: DType
 
 @dataclass(frozen=True, repr=False)
 class ZeroAccPlan(InstPlan): pass
@@ -135,10 +121,7 @@ def _unpack_plan(op) -> UnpackPlan:
     for i in range(pieces)
   )
   body = (*( (dst_base,) if dst_base is not None else () ), base, zw, xy, xx, *reads)
-  return UnpackPlan(
-    op.arg, cfg=tuple(sets), body=body, source=x.dtype, target=target_dt,
-    unit=unit, direct=direct, base=base, dst_base=dst_base, zw=zw, xy=xy, xx=xx, reads=reads,
-  )
+  return UnpackPlan(op.arg, cfg=tuple(sets), body=body, source=x.dtype, target=target_dt, unit=unit)
 
 # TRISC1: the FPU
 
@@ -221,17 +204,16 @@ def _scalar_plan(out, v: Val) -> SfpuPlan:
   body.extend(_mem(tt.SFPSTORE, 0, out, 16 * i + j) for i in range(out.faces) for j in range(0, max(out.rows, 4), 2))
   return replace(_vector_plan("splat", body), scalar=v)
 
-def copy_plan(src, dst) -> SfpuPlan:
-  return _stack_plan((src,), dst, "copy")
-
 def _stack_plan(xs, out, kind: str = "stack") -> SfpuPlan:
-  body = []
-  for k, x in enumerate(xs):
-    for i in range(x.faces):
-      for j in range(0, max(x.rows, 4), 2):
-        off = i * 16 + j
-        body.extend((_mem(tt.SFPLOAD, 0, x, off), _mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off)))
-  return _vector_plan(kind, body)
+  return _vector_plan(kind, [
+    w for k, x in enumerate(xs) for i in range(x.faces) for j in range(0, max(x.rows, 4), 2)
+    for off in (i * 16 + j,) for w in (_mem(tt.SFPLOAD, 0, x, off), _mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off))
+  ])
+
+def _pred(cond, *ws) -> tuple: return (tt.SFPENCC(imm=1, mode=2), cond, *ws, tt.SFPENCC(imm=0, mode=2))
+
+def _col_mask(col: int) -> tuple:
+  return (tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5), tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14), tt.SFPAND(src=3, dest=2))
 
 def _fold_lanes(combine):
   for n in (1, 2, 4):
@@ -247,7 +229,7 @@ def _shuffle_plan(op):
   def masked(mask, mode, *words, bias=0):
     raw.extend((tt.SFPLOADI(lreg=6, mode=tt.LoadImm.USHORT, imm=mask), tt.SFPAND(src=tt.LReg.LANE_X2, dest=6)))
     if bias: raw.append(tt.SFPIADD(src=6, dest=6, imm=bias & 0xfff, mode=5))
-    raw.extend((tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=6, mode=mode), *words, tt.SFPENCC(imm=0, mode=2)))
+    raw.extend(_pred(tt.SFPSETCC(src=6, mode=mode), *words))
   def load(r, off): raw.append(tt.SFPLOAD(lreg=r, addr=off, format=fmt_))
   def store(r, off): raw.append(tt.SFPSTORE(lreg=r, addr=off, format=fmt_))
   if a.kind == "shift_rows":
@@ -309,81 +291,52 @@ def _shuffle_plan(op):
 
 def _broadcast_plan(op) -> SfpuPlan:
   (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col
-  fmt_ = _dst_format(x)
+  fmt_, name = _dst_format(x), f"broadcast row={row} col={col}"
+  def col_fold(load_w): return (load_w, *_pred(tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0)), *_fold_lanes(tt.SFPOR(src=1, dest=0)))
   if col is not None and row is None:
-    setup = tuple(tt.insert_sfp_nops([
-      tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5),
-      tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14),
-      tt.SFPAND(src=3, dest=2),
-    ]))
+    setup = tuple(tt.insert_sfp_nops(_col_mask(col)))
     if out.rows == 16 and x.faces == out.faces:
       raw = [
-        tt.SFPLOAD(lreg=0, format=fmt_, addr=2 * (col % 2)),
-        tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
-        *_fold_lanes(tt.SFPOR(src=1, dest=0)),
-        tt.SFPSTORE(lreg=0, format=fmt_, addr=0),
-        tt.SFPSTORE(lreg=0, format=fmt_, addr=2),
+        *col_fold(tt.SFPLOAD(lreg=0, format=fmt_, addr=2 * (col % 2))),
+        tt.SFPSTORE(lreg=0, format=fmt_, addr=0), tt.SFPSTORE(lreg=0, format=fmt_, addr=2),
       ]
       body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), (x,), (out,))
       sets = (cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=4))
-      return SfpuPlan(f"broadcast row={row} col={col}", cfg=sets, setup=setup, body=body, uses_sfpu=True, repeat=(4, 0, None))
-    body = []
-    for i in range(x.faces):
-      start = 16 * i
-      for j in range(0, x.rows, 4):
-        body += [
-          _mem(tt.SFPLOAD, 0, x, start + j + 2 * (col % 2)),
-          tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
-        ]
-        body.extend(_fold_lanes(tt.SFPOR(src=1, dest=0)))
-        body.extend(_mem(tt.SFPSTORE, 0, out, start + j + h) for h in (0, 2))
-    return replace(_vector_plan(f"broadcast row={row} col={col}", body), setup=setup)
+      return SfpuPlan(name, cfg=sets, setup=setup, body=body, uses_sfpu=True, repeat=(4, 0, None))
+    body = [
+      w for i in range(x.faces) for j in range(0, x.rows, 4) for off in (16 * i + j,)
+      for w in (*col_fold(_mem(tt.SFPLOAD, 0, x, off + 2 * (col % 2))), *(_mem(tt.SFPSTORE, 0, out, off + h) for h in (0, 2)))
+    ]
+    return replace(_vector_plan(name, body), setup=setup)
   body = []
   for i in range(x.faces):
     start = 16 * i
     if col is not None:
-      body += [
-        tt.SFPIADD(src=15, imm=-(col & 14) & 15, dest=2, mode=5),
-        tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=14), tt.SFPAND(src=3, dest=2),
-      ]
-      for j in (row & ~3,):
-        body += [
-          _mem(tt.SFPLOAD, 0, x, start + j + 2 * (col % 2)),
-          tt.SFPENCC(imm=1, mode=2), tt.SFPSETCC(src=2, mode=2), tt.SFPMOV(src=9, dest=0), tt.SFPENCC(imm=0, mode=2),
-        ]
-        body.extend(_fold_lanes(tt.SFPOR(src=1, dest=0)))
+      # SFPTRANSP clobbers L2/L3, so rebuild the column mask for each face.
+      body.extend((*_col_mask(col), *col_fold(_mem(tt.SFPLOAD, 0, x, start + (row & ~3) + 2 * (col % 2)))))
     for base in ((0, 4) if col is None else (0,)):
       if col is None: body.append(_mem(tt.SFPLOAD, base, x, start + (row & ~3) + base // 2))
       body.extend(tt.SFPMOV(src=base, dest=base + k) for k in (1, 2, 3))
     body.append(tt.SFPTRANSP())
-    for j in range(0, max(out.rows, 4), 2):
-      body.append(_mem(tt.SFPSTORE, row % 4 + (2 * (j % 4) if col is None else 0), out, start + j))
-  return _vector_plan(f"broadcast row={row} col={col}", body)
-
-def _mad(d: int, a: int, b: int, c: int, mode: int = 0):
-  return tt.SFPMAD(a=a, b=b, c=c, dest=d, mode=mode)
-
-def _col_plan(x, out, maximum: bool) -> SfpuPlan:
-  def combine(reg: int): return tt.SFPSWAP(src=reg, dest=0, mode=9) if maximum else _mad(0, 10, 0, reg)
-  body = []
-  for i in range(x.faces):
-    for h in (0, 2):
-      off = 16 * i + h
-      body.append(_mem(tt.SFPLOAD, 0, x, off))
-      for row in range(4, x.rows, 4): body.extend((_mem(tt.SFPLOAD, 1, x, off + row), combine(1)))
-      body.extend(tt.SFPMOV(src=0, dest=k) for k in (1, 2, 3))
-      body.append(tt.SFPTRANSP())
-      body.extend(combine(k) for k in range(1, min(x.rows, 4)))
-      body.append(_mem(tt.SFPSTORE, 0, out, off))
-  return _vector_plan("col_max" if maximum else "col_sum", body)
+    body.extend(_mem(tt.SFPSTORE, row % 4 + (2 * (j % 4) if col is None else 0), out, start + j) for j in range(0, max(out.rows, 4), 2))
+  return _vector_plan(name, body)
 
 def _reduce_plan(op) -> SfpuPlan:
   (x,), (out,), kind = op.src, op.dst, op.arg.kind
-  if kind in ("col_sum", "col_max"): return _col_plan(x, out, kind == "col_max")
+  def combine(reg: int = 1): return tt.SFPSWAP(src=reg, dest=0, mode=9) if "max" in kind else tt.SFPMAD(a=10, b=0, c=reg, dest=0)
+  if kind in ("col_sum", "col_max"):
+    body = []
+    for i in range(x.faces):
+      for h in (0, 2):
+        off = 16 * i + h
+        body.append(_mem(tt.SFPLOAD, 0, x, off))
+        for row in range(4, x.rows, 4): body.extend((_mem(tt.SFPLOAD, 1, x, off + row), combine(1)))
+        body.extend((*(tt.SFPMOV(src=0, dest=k) for k in (1, 2, 3)), tt.SFPTRANSP(),
+                     *(combine(k) for k in range(1, min(x.rows, 4))), _mem(tt.SFPSTORE, 0, out, off)))
+    return _vector_plan(kind, body)
   full = kind in ("sum_all", "max_all")
   if full and x.rows != 1: raise ValueError("sum(over=all) expects row faces")
   if x.valid and (not full or len(x.tiles) != 2 or x.valid[0] != 1): raise ValueError("partial reduction requires a single logical row")
-  def combine(): return tt.SFPSWAP(src=1, dest=0, mode=9) if kind in ("row_max", "max_all") else _mad(0, 10, 0, 1)
   raw = []
   for i in range(x.faces if full else 1):
     live = min(16, x.valid[1] - 16 * i) if x.valid else 16
@@ -392,22 +345,19 @@ def _reduce_plan(op) -> SfpuPlan:
       reg = int(i > 0 or h > 0)
       raw.append(tt.SFPLOAD(lreg=reg, format=tt.SfpuFormat.FP32, addr=16 * i + 2 * h))
       if live < 16:
+        pad = tt.SFPLOADI(lreg=reg, mode=tt.LoadImm.FLOATB, imm=0xFF80) if kind == "max_all" else tt.SFPMOV(src=9, dest=reg)
         raw += [
           tt.SFPIADD(src=15, imm=h, dest=2, mode=5), tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=15),
           tt.SFPAND(src=3, dest=2), tt.SFPLOADI(lreg=3, mode=tt.LoadImm.USHORT, imm=live),
-          tt.SFPENCC(imm=1, mode=2), tt.SFPLE(src=2, dest=3, mode=1),
-          tt.SFPLOADI(lreg=reg, mode=tt.LoadImm.FLOATB, imm=0xFF80) if kind == "max_all" else tt.SFPMOV(src=9, dest=reg),
-          tt.SFPENCC(imm=0, mode=2),
+          *_pred(tt.SFPLE(src=2, dest=3, mode=1), pad),
         ]
       if reg: raw.append(combine())
-  raw.extend(_fold_lanes(combine()))
-  per_chunk = tt.insert_sfp_nops(raw, cyclic=True)
-  body = []
-  for i in range(out.faces):
-    for j in range(0, out.rows, 4):
-      off = 16 * i + j
-      body.extend(TX(w, tt.SfpuMem.addr, Row(x, off + w.addr)) if isinstance(w, tt.SfpuMem) else w for w in per_chunk)
-      body.extend(TX(tt.SFPSTORE(format=tt.SfpuFormat.FP32), tt.SfpuMem.addr, Row(out, off + h)) for h in (0, 2))
+  per_chunk = tt.insert_sfp_nops([*raw, *_fold_lanes(combine())], cyclic=True)
+  body = [
+    w for i in range(out.faces) for j in range(0, out.rows, 4) for off in (16 * i + j,)
+    for w in (*(TX(w, tt.SfpuMem.addr, Row(x, off + w.addr)) if isinstance(w, tt.SfpuMem) else w for w in per_chunk),
+              *(TX(tt.SFPSTORE(format=tt.SfpuFormat.FP32), tt.SfpuMem.addr, Row(out, off + h)) for h in (0, 2)))
+  ]
   return _vector_plan(kind, body)
 
 # TRISC1: the SFPU, as compiled lane expressions
@@ -434,21 +384,13 @@ def _simple_map(expr, sources, dst):
     case lr.LBinary("add", lr.LBinary("mul", a, b), c) | lr.LBinary("add", c, lr.LBinary("mul", a, b)): args = a, b, c
     case lr.LBinary("add", a, b): args = tt.LReg.ONE, a, b
     case _: return None
-  regs: dict = {}
-  for x in args:
-    if isinstance(x, lr.LParam): regs.setdefault(x, len(regs))
-    elif not isinstance(x, tt.LReg): return None
-  body = []
-  for x, r in regs.items():
-    src = sources[x.slot]
-    lfmt = _load_format(src, dst)
-    for base, off in ((0, 0), (len(regs), 2)):
-      body.append(TX(tt.SFPLOAD(lreg=base + r, format=lfmt), tt.SfpuMem.addr, Row(src, off)))
-  for base in (0, len(regs)):
-    a, b, c = (base + regs[x] if isinstance(x, lr.LParam) else x for x in args)
-    body.append(tt.SFPMAD(a=a, b=b, c=c, dest=base))
-  body.extend((_mem(tt.SFPSTORE, 0, dst, 0), _mem(tt.SFPSTORE, len(regs), dst, 2)))
-  return tuple(body), 4
+  if any(not isinstance(x, (lr.LParam, tt.LReg)) for x in args): return None
+  regs = {x: i for i, x in enumerate(dict.fromkeys(x for x in args if isinstance(x, lr.LParam)))}
+  n = len(regs)
+  loads = [TX(tt.SFPLOAD(lreg=b + r, format=_load_format(sources[x.slot], dst)), tt.SfpuMem.addr, Row(sources[x.slot], off))
+           for x, r in regs.items() for b, off in ((0, 0), (n, 2))]
+  mads = [tt.SFPMAD(**dict(zip("abc", (b + regs[x] if isinstance(x, lr.LParam) else x for x in args))), dest=b) for b in (0, n)]
+  return (*loads, *mads, _mem(tt.SFPSTORE, 0, dst, 0), _mem(tt.SFPSTORE, n, dst, 2)), 4
 
 def _lane_group(group, outs, inplace: bool):
   """Compile the lane ops of `group`, in program order, as one SFPU pass that stores the results of `outs`."""
@@ -470,9 +412,9 @@ def _lane_group(group, outs, inplace: bool):
     setup, approx, drain, lane = (), (), 0, None
   else:
     approx = tuple(u.op for u in lr.iter_lane(*exprs) if isinstance(u, lr.LUnary) and u.op.endswith("_fast"))
-    if inplace and len(group) == 1 and (macro := lr.sfpu_macro_for(name, dst.rows)):
-      setup, raw_words, drain = lr.macro_words(macro)
-      stride, lane, is_macro = 2 * macro.span, None, True
+    if inplace and len(group) == 1 and (macro := lr.sfpu_macro(name, dst.rows)):
+      setup, raw_words, drain, span = macro
+      stride, lane, is_macro = 2 * span, None, True
     else:
       stored = [lr.where(e, 1, 0) if e.dtype is dtypes.bool else e for e in exprs]
       compiled = lr.compile_sfpu(stored, [i * 16 for i in range(len(sources))], [_load_format(x, dst) for x in sources],
@@ -570,15 +512,20 @@ def _partition(lanes, users):
     for i in members: owner[i] = members[-1]
     if isinstance(key, tuple): fixed.add(members[-1])
 
+  def own_of(extra: tuple[int, ...] = ()) -> list[int]:
+    return owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
+
+  def valid(members) -> bool:
+    return len({lanes[i].dst[0].faces for i in members}) == 1 and not any((i, j) in apart for i in members for j in members)
+
   def order(extra: tuple[int, ...] = ()) -> list[int] | None:
     """Passes in an order that runs every producer first, or None when two passes would each need the other."""
-    own = owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
+    own = own_of(extra)
     keys = sorted(set(own))
     needs = {k: {own[i] for j in range(n) if own[j] == k for i in inside[j]} - {k} for k in keys}
     out, done = [], set()
     while len(out) < len(keys):
-      k = next((k for k in keys if k not in done and needs[k] <= done), None)
-      if k is None: return None
+      if (k := next((k for k in keys if k not in done and needs[k] <= done), None)) is None: return None
       out.append(k)
       done.add(k)
     return out
@@ -590,8 +537,7 @@ def _partition(lanes, users):
     its last reader, if every reader is in this run. Storage reuse is ignored, so this is an upper bound that compares.
     """
     if (seq := order(extra)) is None: return None
-    own = owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
-    when = {k: t for t, k in enumerate(seq)}
+    own, when = own_of(extra), {k: t for t, k in enumerate(seq)}
     born, dies, faces = {}, {}, {}
     for j, o in enumerate(lanes):
       for x in o.src:
@@ -599,14 +545,11 @@ def _partition(lanes, users):
         faces[x.id] = max(faces.get(x.id, 0), x.faces if i is None else lanes[i].dst[0].faces)
         born.setdefault(x.id, -1 if i is None else when[own[i]])
         dies[x.id] = max(dies.get(x.id, -1), when[own[j]])
-    for i, o in enumerate(lanes):
-      x = o.dst[0]
-      readers = users.get(x.id, ())
+        if i is None and any(u.id not in at for u in users.get(x.id, ())): dies[x.id] = len(seq)
+      x, readers = o.dst[0], users.get(o.dst[0].id, ())
       if o.arg.pinned or not readers or any(u.id not in at for u in readers):
         faces[x.id], dies[x.id] = x.faces, len(seq)
-        born.setdefault(x.id, when[own[i]])
-    for v, x in ((x.id, x) for o in lanes for x in o.src if x.id not in made_id):
-      if any(u.id not in at for u in users.get(v, ())): dies[v] = len(seq)
+        born.setdefault(x.id, when[own[j]])
     return max((sum(f for v, f in faces.items() if born[v] <= t <= dies[v]) for t in range(len(seq))), default=0)
 
   def resident(members) -> int:
@@ -618,17 +561,13 @@ def _partition(lanes, users):
 
   def merged(a: int, b: int) -> tuple[int, ...] | None:
     members = tuple(sorted((*cluster[a], *cluster[b])))
-    if len({lanes[i].dst[0].faces for i in members}) != 1 or any((i, j) in apart for i in members for j in members): return None
     # No spill can make room inside a pass, so a merge may not need more of Dst at once than Dst holds. And it may raise
     # what the whole run keeps there only while that stays within half of Dst.
-    if resident(members) > max(DST_F32_FACES, resident(cluster[a]), resident(cluster[b])): return None
-    if (after := peak(members)) is None or after > max(DST_F32_FACES // 2, held): return None
-    return members
+    if not valid(members) or resident(members) > max(DST_F32_FACES, resident(cluster[a]), resident(cluster[b])): return None
+    return members if (after := peak(members)) is not None and after <= max(DST_F32_FACES // 2, held) else None
 
   for k in sorted(fixed):
-    members = cluster[k]
-    if (len({lanes[i].dst[0].faces for i in members}) != 1 or any((i, j) in apart for i in members for j in members)
-        or build(members) is None):
+    if not valid(cluster[k]) or build(cluster[k]) is None:
       raise lr.SFPUError(f"{lanes[k].origin}: pass {lanes[k].arg.group} is not one SFPU pass: its operations differ in faces, "
                          "read part of each other's results, or need more than the LRegs hold")
   if order() is None: raise lr.SFPUError(f"{lanes[-1].origin}: the passes assigned here each need a result of another")
@@ -654,13 +593,17 @@ def _partition(lanes, users):
       passes[at_] = build(cluster[at[o.id]], False)
   return passes
 
-def _runs(ops) -> list[list[int]]:
-  """Positions of the lane operations of each run. A run ends at anything else that touches Dst, and at a region boundary."""
+def _run_passes(ops, users, *, skip_single: bool = False):
+  """Yield `(positions, lanes, passes)` for each run of lane ops; runs break at other Dst ops and region boundaries."""
   run, runs = 0, defaultdict(list)
   for at, o in enumerate(ops):
     if isinstance(o.arg, Lanes): runs[run].append(at)
     elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
-  return list(runs.values())
+  for where in runs.values():
+    if skip_single and len(where) == 1: continue
+    lanes = [ops[at] for at in where]
+    try: yield where, lanes, _partition(lanes, users)
+    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
 
 def fuse(p):
   """Decide the SFPU passes of a trace and write the decision into it.
@@ -673,11 +616,7 @@ def fuse(p):
   ops, users = list(p.ops), ProgramIndex(p.ops).users
   taken = {o.arg.group for o in ops if isinstance(o.arg, Lanes) and o.arg.group is not None}
   fresh = (g for g in count() if g not in taken)
-  for where in _runs(ops):
-    if len(where) == 1: continue
-    lanes = [ops[at] for at in where]
-    try: passes = _partition(lanes, users)
-    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
+  for where, lanes, passes in _run_passes(ops, users, skip_single=True):
     by_id, group = {o.id: o for o in lanes}, {}
     for o in passes:
       given = by_id[o.arg.members[0]].arg.group
@@ -693,10 +632,7 @@ def _fuse(ops, users):
   chooses the passes of a run. They take the places of the operations that ended them, in dependency order.
   """
   placed = {}
-  for where in _runs(ops):
-    lanes = [ops[at] for at in where]
-    try: passes = _partition(lanes, users)
-    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
+  for where, _, passes in _run_passes(ops, users):
     last = sorted(at for at in where if any(ops[at].id == o.arg.members[-1] for o in passes))
     for at in where: placed[at] = None
     for at, o in zip(last, passes): placed[at] = replace(o, id=ops[at].id)
@@ -740,26 +676,25 @@ def pack_plan(x, y, relu: bool, accumulate: Val | None = None, *, start: int = 0
   packs: list = []
   if y.row_major:
     first = 4 - start
+    split = bool(start and x.faces > first)
     if x.faces > first: sets += (cfg.PACK_ADDR_MOD[3].zsrc_incr(1),)
     for row in range(x.rows):
-      if start and x.faces > first:
-        packs.append(tt.PACR(strided=1, rows=(1 << first) - 1, addr_mod=0))
-        packs.append(TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", first)))
-      for i in range(first if start and x.faces > first else 0, x.faces, 4):
+      if split:
+        packs += [tt.PACR(strided=1, rows=(1 << first) - 1, addr_mod=0),
+                  TX(tt.SETADC(counters=adc, dim=3), tt.SetAdc.value, DstCoord(x, "face", first))]
+      for i in range(first if split else 0, x.faces, 4):
         end = i + 4 >= x.faces
         last = end and row + 1 == x.rows
         packs.append(tt.PACR(strided=1, rows=(1 << min(4, x.faces - i)) - 1, addr_mod=1 if last else 2 if end else 3, last=int(last)))
-      if start and x.faces > first and row + 1 < x.rows: packs.append(src_w)
+      if split and row + 1 < x.rows: packs.append(src_w)
   else:
-    for i in range(x.faces):
-      for j in range(0, x.rows, 4):
-        last = i == x.faces - 1 and j + 4 >= x.rows
-        packs.append(tt.PACR(rows=(1 << min(x.rows, 4)) - 1, addr_mod=1 if last else 2 if x.rows < 16 and j + 4 >= x.rows else 0, last=int(last)))
+    packs = [
+      tt.PACR(rows=(1 << min(x.rows, 4)) - 1,
+              addr_mod=1 if (last := i == x.faces - 1 and j + 4 >= x.rows) else 2 if x.rows < 16 and j + 4 >= x.rows else 0, last=int(last))
+      for i in range(x.faces) for j in range(0, x.rows, 4)
+    ]
   body = (l1_base, xx, xy, zw, src_w, dst_w, *packs)
-  return PackPlan(
-    "pack", cfg=sets, body=body, source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate,
-    l1_base=l1_base, xx=xx, xy=xy, zw=zw, src_w=src_w, dst_w=dst_w, packs=tuple(packs),
-  )
+  return PackPlan("pack", cfg=sets, body=body, source=x.dtype, target=y.dtype, relu=relu, accumulate=accumulate)
 
 def _named(o, fn: str) -> bool:
   """Whether `o` is the lane function called `fn`."""
@@ -845,6 +780,11 @@ def _check_channels(p):
     if not progress: raise ValueError("unmatched push/pop or channel deadlock")
   if any(counts.values()): raise ValueError("unmatched channel push")
 
+_SFPU_PLANS = {
+  Bcast: _broadcast_plan, Scalar: lambda op: _scalar_plan(op.dst[0], op.arg.val),
+  Stack: lambda op: _stack_plan(op.src, op.dst[0]), Shuffle: _shuffle_plan, Reduce: _reduce_plan,
+}
+
 def select(p):
   ops_in = _hoist_pack_rounding(p.ops)
   idx = ProgramIndex(ops_in)
@@ -852,15 +792,14 @@ def select(p):
   users = idx.users
 
   def virtual_zero(x) -> bool:
+    def is_acc(u, v, scope): return u.kind == "FPU" and u.arg.kind in ACCUMULATING and u.src[0] is v and u.scope == scope
     if len(users.get(x.id, ())) != 1: return False
     (user,) = users[x.id]
     if user.scope != x.scope or not any(a is x for a in user.src): return False
-    if user.kind == "FPU": return user.arg.kind in ACCUMULATING and user.src[0] is x
+    if is_acc(user, x, x.scope): return True
     if user.kind == "RANGE" and not user.arg.optional:
       a = next(a for v, a in zip(user.src, user.dst) if v is x)
-      if len(users.get(a.id, ())) != 1: return False
-      (body,) = users[a.id]
-      return body.kind == "FPU" and body.arg.kind in ACCUMULATING and body.src[0] is a and body.scope == user.scope + (user.id,)
+      return len(users.get(a.id, ())) == 1 and is_acc(users[a.id][0], a, user.scope + (user.id,))
     return False
 
   following = {(op.id, key): nxt for key, uses in users.items() for op, nxt in itertools.pairwise(uses)}
@@ -883,11 +822,7 @@ def select(p):
         selected[op.id] = _unpack_plan(op)
       case "PACK": selected[op.id] = pack_plan(op.src[0], op.dst[0], *op.arg)
       case "SFPU" if _named(op, "zero") and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
-      case "SFPU" if isinstance(op.arg, Bcast): selected[op.id] = _broadcast_plan(op)
-      case "SFPU" if isinstance(op.arg, Scalar): selected[op.id] = _scalar_plan(op.dst[0], op.arg.val)
-      case "SFPU" if isinstance(op.arg, Stack): selected[op.id] = _stack_plan(op.src, op.dst[0])
-      case "SFPU" if isinstance(op.arg, Shuffle): selected[op.id] = _shuffle_plan(op)
-      case "SFPU" if isinstance(op.arg, Reduce): selected[op.id] = _reduce_plan(op)
+      case "SFPU" if (fn := _SFPU_PLANS.get(type(op.arg))) is not None: selected[op.id] = fn(op)
       case "FPU":
         release = 0
         for x in op.src[-2:]:
@@ -974,7 +909,7 @@ def _coalesce(p):
     i = next(ids)
     y = replace(x, id=i, offset=val(0), scope=o.scope)
     if into is not None: groups[i] = group(into)
-    ops.append(Op(i, "SFPU", (x,), (y,), copy_plan(x, y), MATH, o.origin, o.scope))
+    ops.append(Op(i, "SFPU", (x,), (y,), _stack_plan((x,), y, "copy"), MATH, o.origin, o.scope))
     return y
 
   def remap_plan(plan, old_ref, new_ref):
@@ -1056,9 +991,6 @@ def _coalesce(p):
     ops.append(o)
   return ops, groups
 
-def _stage_bytes(x) -> int:
-  return round_up(x.nbytes, 64) if x.nbytes % 64 else x.nbytes
-
 def _allocate(p, ops, groups):
   """Give every storage group an L1 address or Dst rows for the span of ops it is live, and every automatic L1 ring its depth.
 
@@ -1068,7 +1000,7 @@ def _allocate(p, ops, groups):
   args = {x.id for x in p.inputs}
   outputs = {groups.get(x.id, x.id): x for x in p.outputs if x.space == "L1"}
   scratch = {x.id: x for x in p.scratch}
-  spans, values = {}, {}
+  spans, values, users, loop_dst = {}, {}, defaultdict(list), defaultdict(set)
   for i, o in enumerate(ops):
     for x in (*o.dst, *o.src, *op_load_refs(o)):
       if x.space not in ("L1", "Dst") or x.id in args: continue
@@ -1082,14 +1014,11 @@ def _allocate(p, ops, groups):
       a[1] = max(i, a[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in a[3]))
       if type(o.arg) is Barrier: a[1] = len(ops)  # peers can still be pulling after our last local use
       if isinstance(o.arg, Port) and x is o.arg.buffers(o)[0]: a[:2] = 0, len(ops)  # the sender can run ahead
-  spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
-
-  users, loop_dst = defaultdict(list), defaultdict(set)
-  for o in ops:
     if o.role is not None:
       for k in {values[x.id] for x in (*o.src, *o.dst) if x.space == "Dst"}:
         users[k].append(o)
         for l in o.scope: loop_dst[l].add(k)
+  spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
   # Try the real lifetime allocator before reducing any pipeline. Sequential loops can reuse L1.
   depths = {}
   for k, (_, _, x, scope) in spans.items():
@@ -1106,7 +1035,7 @@ def _allocate(p, ops, groups):
         if 2 in depths.values():
           raise L1Overflow("L1 cannot fit double buffering. Reduce the block size or explicitly request depth=1") from None
         raise
-      victim = max(candidates, key=lambda k: depths[k] * _stage_bytes(spans[k][2]))
+      victim = max(candidates, key=lambda k: depths[k] * round_up(spans[k][2].nbytes, 64))
       depths[victim] -= 1
   placement = {i: slots[k] for i, k in values.items()}
   # Each mutated argument has a separate symbolic base address.
@@ -1124,7 +1053,7 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
       slots[k] = Slot(0, outputs[k].nbytes, output=outputs[k].id)
       continue
     owner = next((l for l in reversed(scope) if l in idx.loops), None)
-    depth = depths.get(k, x.depth or 1)
+    depth = 2 if x.space == "Dst" else depths.get(k, x.depth or 1)
     if x.space == "L1" and depth > 1 and owner is not None: end = max(end, idx.ends[owner])
     active = [a for a in active if a[0] >= i]
     busy = sorted((s.at, s.end) for _, space, s in active if space == x.space)
@@ -1134,7 +1063,7 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
         size, loop_idx = DST_F32_FACES * 16, idx.loops[owner].index
     else:
       loop_idx = idx.loops[owner].index if owner is not None else None
-      size = _stage_bytes(x) * (depth if loop_idx is not None else 1)
+      size = round_up(x.nbytes, 64) * (depth if loop_idx is not None else 1)
       at = l1_high if l1_high + size <= limit else DATA_BASE
     for lo, hi in busy:
       if at < hi and lo < at + size: at = round_up(hi, 16)
@@ -1143,7 +1072,6 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
       raise ValueError(f"{idx.ops[i].origin}: Dst is full. This value needs {size // 16} faces and {live} of {DST_F32_FACES} hold other live values. "
                        "Pack one to L1 or consume it before making this one")
     if x.space == "L1" and at + size > limit: raise L1Overflow("L1 scratch exhausted")
-    if x.space == "Dst": depth = 2
     ring: tuple[int, ...] = ()
     if loop_idx is not None and depth > 1:
       ring = (owner,)  # type: ignore[assignment]
@@ -1172,23 +1100,18 @@ class Sync:
   slot: int = 0
   def __repr__(self) -> str: return f"{ROLES[self.src]} -> {ROLES[self.dst]} {self.reason} credits={self.credits}"
 
-def _block_loops(p) -> dict[int, set[int]]:
+def _block_loops(p, idx: ProgramIndex) -> dict[int, set[int]]:
   """Find loops that pack disjoint slices of an L1 scratch allocation."""
-  out = defaultdict(set)
-  inits = {x.id: x for x in p.scratch}
-  loops = {o.id: o.arg for o in p.ops if o.kind == "RANGE"}
+  out, inits = defaultdict(set), {x.id: x for x in p.scratch}
   for o in p.ops:
     if o.kind != "PACK" or not o.dst or o.dst[0].id not in inits: continue
     buf, dst_ref = inits[o.dst[0].id], o.dst[0]
-    inner = [l for l in o.scope[len(buf.scope):] if l in loops and loops[l].bound.op == "const" and loops[l].test is None]
-    if not inner: continue
-    # Find deepest suffix of static loops whose product matches buf's leading dims.
+    inner = [l for l in o.scope[len(buf.scope):] if l in idx.loops and idx.loops[l].bound.op == "const" and idx.loops[l].test is None]
     for cut in range(len(inner)):
       tail = tuple(inner[cut:])
-      dims = tuple(loops[l].bound.arg for l in tail)
-      if buf.tiles == (*dims, *dst_ref.tiles):
+      if buf.tiles == (*(idx.loops[l].bound.arg for l in tail), *dst_ref.tiles):
         expected = val(0)
-        for i, l in enumerate(tail): expected += loops[l].index * prod(buf.tiles[i + 1:])
+        for i, l in enumerate(tail): expected += idx.loops[l].index * prod(buf.tiles[i + 1:])
         if expected is dst_ref.offset:
           out[buf.id].update(tail)
           break
@@ -1207,23 +1130,22 @@ class Access:
 def _accesses(p, idx: ProgramIndex):
   """Every read and write in program order. A region whose bound loads an L1 scalar reads it in each process that runs the region."""
   participants = None
+  def emit_acc(op, x, write: bool = False):
+    if (s := p.placement.get(x.id)) is not None:
+      yield Access(op, x.space if s.output is None else f"output {s.output}", s.at, s.end, write, x.id)
+      if write and x.space == "Dst": yield Access(op, "Dst ports", 0, 1, True, x.id)
   for op in p.ops:
     if type(op.arg) is Barrier: continue  # schedule fences every process on both sides
     if op.role is None:
       if op.kind in ("RANGE", "IF") and (refs := op_load_refs(op)):
         if participants is None: participants = idx.region_participants()
         for role in sorted(participants[op.id]):
-          for x in refs:
-            if (s := p.placement.get(x.id)) is not None:
-              space = x.space if s.output is None else f"output {s.output}"
-              yield Access(replace(op, role=role), space, s.at, s.end, False, x.id)
+          rop = replace(op, role=role)
+          for x in refs: yield from emit_acc(rop, x)
       continue
     for write, refs in enumerate(((*op.src, *op_load_refs(op)), op.dst)):
       for x in refs:
-        if isinstance(op.arg, Port) and x is op.arg.buffers(op)[0]: continue  # inter-worker ready/free counts own the ring
-        if (s := p.placement.get(x.id)) is None: continue
-        yield Access(op, x.space if s.output is None else f"output {s.output}", s.at, s.end, bool(write), x.id)
-        if write and x.space == "Dst": yield Access(op, "Dst ports", 0, 1, True, x.id)
+        if not (isinstance(op.arg, Port) and x is op.arg.buffers(op)[0]): yield from emit_acc(op, x, bool(write))
 
 def _common(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], bool]:
   """The scope two ops share, and whether they then part into the two arms of one branch."""
@@ -1242,7 +1164,7 @@ def _channels(p):
   loops = {lid for lid, r in idx.loops.items() if r.bound.vmax > 1}
   end_ids = {opener: o.id for opener, o in idx.end_ops.items()}
   packed = {o.dst[0].id: o for o in p.ops if o.kind == "PACK"}
-  blocks = _block_loops(p)
+  blocks = _block_loops(p, idx)
   pending: dict[int, dict[tuple[int, int], tuple[int, Sync]]] = defaultdict(dict)
 
   def request(before: int, a: Access, b: Access, reason: str, cred: int = 0):
@@ -1344,15 +1266,16 @@ def schedule(p):
             inputs[sync.src][key] = max(inputs[sync.src].get(key, -1), start)
   serial = count(min(o.id for o in p.ops) - 1, -1)
   roles = sorted({o.role for o in p.ops if o.role is not None})
+  def mk_sync(sync, scope, origin): return Op(next(serial), "SYNC", arg=sync, scope=scope, origin=origin)
   for o in p.ops:
-    for scope, sync in reversed(keep.get(o.id, ())): yield Op(next(serial), "SYNC", arg=sync, scope=scope, origin=o.origin)
+    for scope, sync in reversed(keep.get(o.id, ())): yield mk_sync(sync, scope, o.origin)
     if type(o.arg) is Barrier:
       for r in roles:
-        if r != o.role: yield Op(next(serial), "SYNC", arg=Sync(r, o.role, "arrive"), scope=o.scope, origin=o.origin)
+        if r != o.role: yield mk_sync(Sync(r, o.role, "arrive"), o.scope, o.origin)
     yield o
     if type(o.arg) is Barrier:
       for r in roles:
-        if r != o.role: yield Op(next(serial), "SYNC", arg=Sync(o.role, r, "release"), scope=o.scope, origin=o.origin)
+        if r != o.role: yield mk_sync(Sync(o.role, r, "release"), o.scope, o.origin)
 
 def place(p):
   """Coalesce, allocate, then schedule: after this every value has storage and every cross-process dependency is a `SYNC`."""

@@ -108,44 +108,6 @@ class Hardware(unittest.TestCase):
             self.assertEqual(c.read32(local, base + 16 + off), 10 + off)
             self.assertEqual(c.read32(peer, base + off), 15 + off + extra)
 
-  def test_send(self):
-    c, base = self.card, abi.DATA_BASE
-    c.write32(c.workers[0], base, 0x12345678)
-    c.write32(c.workers[1], base, 0)
-    c.write32(c.workers[1], base + 16, 0)
-    b = RV32Builder()
-    b.fw.send(c.grid.core_noc(1), base, base, 16, flag=base + 16, value=42)
-    prog = Program.pack((RET, assemble_rv32(b.insts)[0], RET, RET, RET), active=1,
-                        flags=abi.PROG_DMA_ONLY, scratch=(base + 32,))
-    g = CommandGraph()
-    g.exec(c, prog)
-    g.compile().run(wait=True)
-    self.assertEqual(c.read32(c.workers[1], base), 0x12345678)
-    self.assertEqual(c.read32(c.workers[1], base + 16), 42)
-
-  def test_exchange(self):
-    if len(visible_cards()) < 2: self.skipTest("requires two cards")
-    a, b = self.card, Card(1, timeout_ms=5000)
-    self.addCleanup(b.close)
-    cluster = Cluster([a, b])
-    self.addCleanup(cluster.close)
-    if not cluster.links.get((a, b)): self.skipTest("requires trained Ethernet links")
-    workers, base = 2 * len(cluster.links[a, b]), abi.DATA_BASE
-    br = RV32Builder()
-    br.fw.exchange(base, base + 64, 64, workers, abi.KERNEL_CTRL)
-    prog = Program.pack((assemble_rv32(br.insts)[0], RET, RET, RET, RET), active=workers, ctrl=32,
-                        flags=abi.PROG_DMA_ONLY | abi.PROG_EXCHANGE, exchange=(64, 1), scratch=(base + 128,) * workers)
-    g = CommandGraph(cluster)
-    for i, c in enumerate((a, b)):
-      for j, worker in enumerate(c.workers[:workers]):
-        c.write32(worker, base, 100 * (i + 1) + j)
-        c.write32(worker, base + 64, 0)
-      g.exec(c, prog)
-    g.compile().run(wait=True)
-    for i, c in enumerate((a, b)):
-      for j, worker in enumerate(c.workers[:workers]):
-        self.assertEqual(c.read32(worker, base + 64), 100 * (2 - i) + j)
-
   def test_transport(self):
     if len(visible_cards()) < 2: self.skipTest("requires two cards")
     a, b = self.card, Card(1, timeout_ms=5000)

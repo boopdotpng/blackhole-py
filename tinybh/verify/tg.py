@@ -67,7 +67,8 @@ pm_push_ranges = PatternMatcher([
    lambda ind, x: x.replace(src=tuple(s if s.op is Ops.CONST else s.index(*_broadcast_ranges(x, s, ind.src[1:])) for s in x.src))),
   (UPat.var("x").reduce(name="r", allow_any_len=True).index(name="ind", allow_any_len=True),
    lambda ind, r, x: x.index(*(rr := r.src[1:])[:r.arg[1]], *ind.src[1:]).reduce(*rr, arg=(r.arg[0], 0))),
-  (UPat.var("x").reduce(name="r", allow_any_len=True), lambda r, x: x.index(*r.src[1:]).reduce(*r.src[1:], arg=(r.arg[0], 0)) if r.arg[1] > 0 and r.shape == () else None),
+  (UPat.var("x").reduce(name="r", allow_any_len=True),
+   lambda r, x: x.index(*r.src[1:]).reduce(*r.src[1:], arg=(r.arg[0], 0)) if r.arg[1] > 0 and r.shape == () else None),
   (UPat(GroupOp.Movement, name="m", src=(UPat.var("x"),), allow_any_len=True).index(name="ind", allow_any_len=True),
    lambda ind, m, x: x.index(*apply_movement_op(m.op, x.shape, m.marg, ind.src[1:]))),
 ])
@@ -101,24 +102,14 @@ pm_shrink_gated_reduce = PatternMatcher([
 ])
 pm_insert_stages = PatternMatcher([(UPat(GroupOp.All - {Ops.STAGE}, name="x"), lambda ctx, x: x.replace(src=tuple(ctx.get(s, s) for s in x.src)))])
 
-def _outer_toposort(root:UOp) -> list[UOp]:
-  order, seen, stack = [], set(), [(root, False)]
-  while stack:
-    n, done = stack.pop()
-    if done: order.append(n); continue
-    if n in seen: continue
-    seen.add(n); stack.append((n, True))
-    for s in reversed(n.src[1:] if n.op is Ops.CALL else n.src):
-      if s not in seen: stack.append((s, False))
-  return order
-
 def _mark_shared_stages(sink:UOp) -> dict[UOp, UOp]:
   uses, stages = {sink: sink}, {}
-  for x in reversed(_outer_toposort(sink)):
+  for x in reversed(sink.toposort()):
     if x.op is Ops.CALL:
       for arg in x.src_without_body:
         if uses.setdefault(arg, x) is not x: uses[arg] = SENTINEL
-        if arg.base.op not in GroupOp.Defines | {Ops.AFTER, Ops.CONST} and arg.ndim: stages[arg] = arg.stage(arg=StageOpts(device="NULL", removable=True))
+        if arg.base.op not in GroupOp.Defines | {Ops.AFTER, Ops.CONST} and arg.ndim:
+          stages[arg] = arg.stage(arg=StageOpts(device="NULL", removable=True))
       continue
     if (use := uses[x]) is SENTINEL and x.op in GroupOp.Elementwise | {Ops.REDUCE, Ops.SHRINK} and not x.is_virtual:
       stages.setdefault(x, x.stage(arg=StageOpts(device="NULL", removable=True)))
@@ -129,7 +120,7 @@ def _mark_shared_stages(sink:UOp) -> dict[UOp, UOp]:
   return {k: v for k, v in stages.items() if k.ndim > 0}
 
 def canonicalize_ranges(u:UOp) -> UOp:
-  rngs = [x for x in _outer_toposort(u) if x.op is Ops.RANGE and x.axis_type is AxisType.WEAK]
+  rngs = [x for x in u.toposort() if x.op is Ops.RANGE and x.axis_type is AxisType.WEAK]
   return u.substitute({r: r.replace(arg=(AxisType.WEAK, i)) for i, r in enumerate(rngs)}, walk=True)
 
 _call_key_cache: dict[bytes, bytes] = {}
@@ -148,54 +139,55 @@ def _lower_expr_sink(sink:UOp, *, stage_shared:bool) -> UOp:
   if not stage_shared: exprs = graph_rewrite(exprs, pm_simplify_ranges + symbolic, init_ctx=dict)
   return graph_rewrite(exprs, pm_shrink_gated_reduce + symbolic)
 
-def _match_uop(w:UOp, g:UOp, w_calls, g_calls, alloc_map, rev_alloc, rng_map, rng_key, call_cache, memo) -> bool:
-  if (mkey := (w, g, rng_key)) in memo: return True
-  if w.op is not g.op or w.dtype != g.dtype or len(w.src) != len(g.src): return False
-  op = w.op
-  if op is Ops.ALLOC:
-    if w.shape != g.shape or w.arg.bind_on_realize != g.arg.bind_on_realize: return False
-    if (prev := alloc_map.get(w)) is not None: return prev is g
-    if g in rev_alloc: return False
-    alloc_map[w], rev_alloc[g] = g, w
-    return True
-  if op is Ops.RANGE:
-    if w.axis_type is not g.axis_type or w.src[0] != g.src[0]: return False
-    return w.arg == g.arg if w.axis_type is AxisType.LOOP else (rng_map.get(w) is g if w in rng_map else w.arg == g.arg)
-  if op is Ops.PARAM: return w.arg.slot == g.arg.slot and w.src == g.src
-  if op is Ops.CALL:
-    if not all(_match_uop(ws, gs, w_calls, g_calls, alloc_map, rev_alloc, rng_map, rng_key, call_cache, memo) for ws, gs in zip(w.src[1:], g.src[1:])): return False
-    wk, gk = _call_body_key(w), _call_body_key(g)
-    if (wk, gk) not in call_cache:
-      if (w_sub := w_calls.get(wk)) is None or (g_sub := g_calls.get(gk)) is None: return False
-      try: _check_specs(w_sub, g_sub, call_cache)
-      except ValueError: return False
-      call_cache.add((wk, gk))
-    memo.add(mkey); return True
-  if op in (Ops.STAGE, Ops.REDUCE):
-    if op is Ops.REDUCE and w.arg != g.arg: return False
-    ext = {} if op is Ops.STAGE else dict(rng_map)
-    for rw, rg in zip(w.src[1:], g.src[1:]):
-      if rw.op is Ops.RANGE and rg.op is Ops.RANGE:
-        if rw.axis_type is not rg.axis_type or rw.src[0] != rg.src[0]: return False
-        ext[rw] = rg
-      elif not _match_uop(rw, rg, w_calls, g_calls, alloc_map, rev_alloc, rng_map, rng_key, call_cache, memo): return False
-    if _match_uop(w.src[0], g.src[0], w_calls, g_calls, alloc_map, rev_alloc, ext, tuple(ext.items()), call_cache, memo):
-      memo.add(mkey); return True
-    return False
-  if w.arg != g.arg: return False
-  if all(_match_uop(ws, gs, w_calls, g_calls, alloc_map, rev_alloc, rng_map, rng_key, call_cache, memo) for ws, gs in zip(w.src, g.src)):
-    memo.add(mkey); return True
-  return False
-
 def _check_specs(want:SpecGraph, got:SpecGraph, call_cache:set[tuple[bytes, bytes]]) -> None:
   if not want.outputs or want.shapes != got.shapes: raise ValueError(f"expected output shapes {want.shapes}, got {got.shapes}")
+  def match_pair(w_root:UOp, g_root:UOp, alloc_map:dict, rev_alloc:dict, memo:set) -> bool:
+    def go(w:UOp, g:UOp, rmap:dict, rkey:tuple) -> bool:
+      if (mkey := (w, g, rkey)) in memo: return True
+      if w.op is not g.op or w.dtype != g.dtype or len(w.src) != len(g.src): return False
+      op = w.op
+      if op is Ops.ALLOC:
+        if w.shape != g.shape or w.arg.bind_on_realize != g.arg.bind_on_realize: return False
+        if (prev := alloc_map.get(w)) is not None: return prev is g
+        if g in rev_alloc: return False
+        alloc_map[w], rev_alloc[g] = g, w
+        return True
+      if op is Ops.RANGE:
+        if w.axis_type is not g.axis_type or w.src[0] != g.src[0]: return False
+        return w.arg == g.arg if w.axis_type is AxisType.LOOP else (rmap[w] is g if w in rmap else w.arg == g.arg)
+      if op is Ops.PARAM: return w.arg.slot == g.arg.slot and w.src == g.src
+      if op is Ops.CALL:
+        if not all(go(ws, gs, rmap, rkey) for ws, gs in zip(w.src[1:], g.src[1:])): return False
+        wk, gk = _call_body_key(w), _call_body_key(g)
+        if (wk, gk) not in call_cache:
+          if (w_sub := want.calls.get(wk)) is None or (g_sub := got.calls.get(gk)) is None: return False
+          try: _check_specs(w_sub, g_sub, call_cache)
+          except ValueError: return False
+          call_cache.add((wk, gk))
+        memo.add(mkey)
+        return True
+      if op in (Ops.STAGE, Ops.REDUCE):
+        if op is Ops.REDUCE and w.arg != g.arg: return False
+        ext = {} if op is Ops.STAGE else dict(rmap)
+        for rw, rg in zip(w.src[1:], g.src[1:]):
+          if rw.op is Ops.RANGE and rg.op is Ops.RANGE:
+            if rw.axis_type is not rg.axis_type or rw.src[0] != rg.src[0]: return False
+            ext[rw] = rg
+          elif not go(rw, rg, rmap, rkey): return False
+        if not go(w.src[0], g.src[0], ext, tuple(ext.items())): return False
+      elif w.arg != g.arg or not all(go(ws, gs, rmap, rkey) for ws, gs in zip(w.src, g.src)): return False
+      memo.add(mkey)
+      return True
+    return go(w_root, g_root, {}, ())
+
   alloc_map, rev_alloc, memo = {}, {}, set()
   for i, (w, g) in enumerate(zip(want.outputs, got.outputs, strict=True)):
     if w.dtype != g.dtype: raise ValueError(f"output {i} expected {w.dtype}, got {g.dtype}")
-    if _match_uop(w, g, want.calls, got.calls, alloc_map, rev_alloc, {}, (), call_cache, memo): continue
-    wi, gi = want.inline_output(i), got.inline_output(i)
-    ai, ri = dict(alloc_map), dict(rev_alloc)
-    if _match_uop(wi, gi, want.calls, got.calls, ai, ri, {}, (), call_cache, set()): alloc_map, rev_alloc = ai, ri; continue
+    if match_pair(w, g, alloc_map, rev_alloc, memo): continue
+    wi, gi, ai, ri = want.inline_output(i), got.inline_output(i), dict(alloc_map), dict(rev_alloc)
+    if match_pair(wi, gi, ai, ri, set()):
+      alloc_map, rev_alloc = ai, ri
+      continue
     if not any(n.op in (Ops.CALL, Ops.ALLOC) for n in (*wi.toposort(), *gi.toposort())):
       from tinybh.verify.egraph import prove_equal
       if prove_equal(wi, gi): continue
@@ -227,19 +219,21 @@ def lower_spec(outputs:Tensor|tuple[Tensor, ...], *, params=None, _seen:dict[byt
   seen, calls, param_names = (_body_spec_cache if _seen is None else _seen), {}, []
   sink = graph_rewrite(UOp.sink(*(t.uop for t in outs)), pm_strip_meta)
   if params is not None:
-    next_slot = max((u.arg.slot for u in _outer_toposort(sink) if u.op is Ops.PARAM and u.arg.slot >= 0), default=-1) + 1
+    next_slot = max((u.arg.slot for u in sink.toposort() if u.op is Ops.PARAM and u.arg.slot >= 0), default=-1) + 1
     subs = {}
     for name, t in _extract_params(params):
       if (buf := t.uop.buf_uop).op is Ops.ALLOC and buf not in subs:
-        subs[buf] = UOp.param(next_slot, _spec_dtype(buf.dtype), buf.shape, device="NULL"); param_names.append(name); next_slot += 1
+        subs[buf] = UOp.param(next_slot, _spec_dtype(buf.dtype), buf.shape, device="NULL")
+        param_names.append(name)
+        next_slot += 1
     if subs: sink = sink.substitute(subs, walk=True)
-  for u in _outer_toposort(sink):
+  for u in sink.toposort():
     if u.op is Ops.CALL:
       body_outs = _unwrap_call_body(u.body)
       key = UOp.sink(*body_outs).key
       if key not in seen: seen[key] = lower_spec(tuple(Tensor(b) for b in body_outs), _seen=seen)
       calls[key] = seen[key]
   lowered = _lower_expr_sink(sink, stage_shared=True)
-  return SpecGraph(lowered.src, tuple(x for x in _outer_toposort(lowered) if x.op is Ops.STAGE), calls, tuple(t.shape for t in outs), tuple(param_names))
+  return SpecGraph(lowered.src, tuple(x for x in lowered.toposort() if x.op is Ops.STAGE), calls, tuple(t.shape for t in outs), tuple(param_names))
 
 def lower_model(model, *inputs:Tensor, **kwargs) -> SpecGraph: return lower_spec(model(*inputs, **kwargs), params=model)

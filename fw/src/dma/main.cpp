@@ -1,6 +1,5 @@
 // Dual-engine DMA core (engine 0 = BRISC on NoC0, engine 1 = NCRISC on NoC1).
 #include "noc.hpp"
-#include "link.hpp"
 #include "common/queue.hpp"
 #include "copy.hpp"
 
@@ -15,7 +14,6 @@ inline constexpr u32 DMA_CAP = 32;
 constexpr u32 staging(u32 slot) { return DMA_STAGING + slot * DMA_BATCH; }
 constexpr u32 rd_tid(u32 s)     { return 8 + s; }
 constexpr u32 wr_tid(u32 s)     { return 8 + DMA_SLOTS + s; }
-constexpr u32 src_tid(u32 s)    { return 1 + s; }
 
 void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   constexpr u32 base = NIU * DMA_SLOTS;
@@ -44,18 +42,13 @@ void dma_copy_parallel(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
 void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size) {
   u32 chunks = (size + DMA_BATCH - 1) / DMA_BATCH;
   if constexpr (NIU == 0) {
-    auto issue = [&](u32 j) {
-      u32 s = j % DMA_SLOTS, at = j * DMA_BATCH;
-      noc_move(0, 0, src_tid(s), DMA_CAP, src_lo, src_hi, at, min_v(size - at, DMA_BATCH), staging(s));
-    };
-    u32 issued = 0;
-    for (u32 i = 0; i < chunks; i++) {
-      if (issued == i) {
-        WAIT_SLOW(i - read32(DMA_PIPE_CONS) < DMA_SLOTS);
-        issue(issued++);
+    for (u32 i = 0, issued = 0; i < chunks; i++) {
+      if (issued == i) WAIT_SLOW(i - read32(DMA_PIPE_CONS) < DMA_SLOTS);
+      for (; issued < chunks && issued - read32(DMA_PIPE_CONS) < DMA_SLOTS; issued++) {
+        u32 s = issued % DMA_SLOTS, at = issued * DMA_BATCH;
+        noc_move(0, 0, 1 + s, DMA_CAP, src_lo, src_hi, at, min_v(size - at, DMA_BATCH), staging(s));
       }
-      while (issued < chunks && issued < i + DMA_SLOTS && issued - read32(DMA_PIPE_CONS) < DMA_SLOTS) issue(issued++);
-      noc_wait(0, src_tid(i % DMA_SLOTS), 1);
+      noc_wait(0, 1 + i % DMA_SLOTS, 1);
       write32(DMA_PIPE_PROD, i + 1);
       fence();
     }
@@ -79,11 +72,7 @@ void dma_copy_dram_src(u32 dst_lo, u32 dst_hi, u32 src_lo, u32 src_hi, u32 size)
       noc_move(0, 0, 1, DMA_CAP, src_lo, src_hi, at, n, rd);
       noc_wait(0, 1, 1);
       if (!((rd ^ wr) & 15u)) wr = rd;
-      else {
-        if ((rd | wr) & 3u) for (u32 i = 0; i < n; i++) write8(wr + i, read8(rd + i));
-        else                for (u32 i = 0; i < n; i += 4) write32(wr + i, read32(rd + i));
-        readback((wr + n - 1) & ~3u);
-      }
+      else { copy_l1(wr, rd, n); readback((wr + n - 1) & ~3u); }
       fence();
       noc_move(0, 1, 3, DMA_CAP, dst_lo, dst_hi, at, n, wr);
       noc_wait(0, 3, 1);
@@ -155,10 +144,7 @@ constexpr u32 push_slot(u32 s) { return DMA_STAGING + s * 0x5000; }
       issued++;
     }
     u32 s = link_slot(i);
-    fence();
-    while (!noc_initiated(1, READ_BUF, rd_end[s])) {}
-    fence();
-    wait_zero(outstanding_reg(1, 8u + s));
+    noc_wait_tid(1, READ_BUF, 8u + s, rd_end[s]);
     write32(DMA_PIPE_PROD, i + 1);
     fence();
   }
@@ -193,10 +179,8 @@ void dma_push_link(u32 eth_coord, u32 lo, u32 hi, u32 size) {
     while (read32(DMA_LINK_CRED) <= i) { retire_writes(); fence(); }
     u32 s = link_slot(i), seq = first + i, es = link_slot(seq), n = min_v(size - i * LINK_BYTES, LINK_BYTES);
     u32 loc = push_slot(s);
-    write_words(loc + LINK_BYTES, seq, n);
-    write32(loc + LINK_BYTES + 16, seq);
-    write32(loc + LINK_BYTES + 32, seq);
-    write32(loc + LINK_BYTES + 48, seq);
+    write32(loc + LINK_BYTES + 4, n);
+    for (u32 off = 0; off < 64; off += 16) write32(loc + LINK_BYTES + off, seq);
     readback(loc + LINK_BYTES + 48);
     noc_room(0, WRITE_BUF, 2);
     wc->packet_tag = (8u + s) << 10;

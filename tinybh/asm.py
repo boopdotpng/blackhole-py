@@ -4,8 +4,9 @@ import struct
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, replace
-from enum import Flag, auto
+from enum import Flag
 from itertools import accumulate, chain, count
+from typing import NamedTuple
 from tinybh.autogen.rv32 import (BR_TBL as _BR_TBL, I_TBL as _I_TBL, LD_TBL as _LD_TBL, R_TBL as _R_TBL, REG_NAMES,
                                  SH_TBL as _SH_TBL, ST_TBL as _ST_TBL, enc_b as _b, enc_i as _i, enc_r as _r,
                                  enc_s as _s, fence, fits12 as _fits12, jal, jalr, li_words as _li_words,
@@ -16,29 +17,13 @@ from tinybh.runtime.abi import CORE_ID, CORE_X, CORE_Y, FW_WAIT
 
 # ---- Worker jump-table services ----
 
-class Effect(Flag):
-  READ_L1 = auto()
-  WRITE_L1 = auto()
-  NOC = auto()
-  LINK = auto()
-  POST = auto()
-  WAIT = auto()
-
-@dataclass(frozen=True, slots=True)
-class Service:
-  name: str
-  argc: int
-  effects: Effect
-
-_L1 = Effect.READ_L1 | Effect.WRITE_L1
-_QUEUE = _L1 | Effect.NOC
+Effect = Flag("Effect", "READ_L1 WRITE_L1 NOC LINK POST WAIT")
+Service = NamedTuple("Service", [("name", str), ("argc", int), ("effects", Effect)])
+_Q = Effect.READ_L1 | Effect.WRITE_L1 | Effect.NOC
 SERVICES = {
-  abi.FW_WAIT:     Service("FW_WAIT", 2, _QUEUE | Effect.WAIT),
-  abi.FW_ATOMIC:   Service("FW_ATOMIC", 4, _QUEUE | Effect.POST | Effect.WAIT),
-  abi.FW_BCAST:    Service("FW_BCAST", 5, _QUEUE | Effect.POST | Effect.WAIT),
-  abi.FW_SEND:     Service("FW_SEND", 6, _QUEUE | Effect.POST),
-  abi.FW_STREAM:   Service("FW_STREAM", 2, _QUEUE | Effect.POST | Effect.WAIT),
-  abi.FW_EXCHANGE: Service("FW_EXCHANGE", 5, _QUEUE | Effect.LINK | Effect.WAIT),
+  abi.FW_WAIT: Service("FW_WAIT", 2, _Q | Effect.WAIT), abi.FW_ATOMIC: Service("FW_ATOMIC", 4, _Q | Effect.POST | Effect.WAIT),
+  abi.FW_BCAST: Service("FW_BCAST", 5, _Q | Effect.POST | Effect.WAIT), abi.FW_SEND: Service("FW_SEND", 6, _Q | Effect.POST),
+  abi.FW_STREAM: Service("FW_STREAM", 2, _Q | Effect.POST | Effect.WAIT), abi.FW_EXCHANGE: Service("FW_EXCHANGE", 5, _Q | Effect.LINK | Effect.WAIT),
 }
 
 # ---- Registers & instructions ----
@@ -58,15 +43,11 @@ class VReg:
   def __eq__(self, o) -> bool: return self is o or (type(o) is VReg and self.idx == o.idx)
 
 Reg = PReg | VReg
-
 GPR = tuple(PReg(i) for i in range(32))
 ZERO, RA, SP, GP, TP, T0, T1, T2, S0, S1 = GPR[:10]
-A0, A1, A2, A3, A4, A5, A6, A7 = GPR[10:18]
+A0, A1, A2, A3, A4, A5, A6, A7 = ARGS = GPR[10:18]
 SAVED = (S1, *GPR[18:28])
-ARGS = (A0, A1, A2, A3, A4, A5, A6, A7)
-CALL_CLOBBERS = frozenset((RA, T0, *ARGS))
-CALL_SAFE = (T1, T2, *GPR[28:32], *SAVED)
-ALLOC_GPR = (T1, T2, *GPR[28:32], *ARGS, *SAVED)
+CALL_CLOBBERS, CALL_SAFE, ALLOC_GPR = frozenset((RA, T0, *ARGS)), (T1, T2, *GPR[28:32], *SAVED), (T1, T2, *GPR[28:32], *ARGS, *SAVED)
 
 @dataclass(slots=True)
 class RInst:
@@ -80,31 +61,11 @@ class RInst:
   args: tuple[Reg, ...] = ()   # for fw call (clobbers a0..a7)
 
   @property
-  def service(self) -> Service|None:
-    return SERVICES.get(self.imm) if self.op in ("call", "tail") else None
+  def service(self) -> Service|None: return SERVICES.get(self.imm) if self.op in ("call", "tail") else None
 
   def uses(self) -> tuple[Reg, ...]:
     if self.rs1 is None: return self.args if self.rs2 is None else (self.rs2, *self.args)
-    if self.rs2 is None: return (self.rs1, *self.args)
-    return self.rs1, self.rs2, *self.args
-
-  def render(self) -> str:
-    if self.op == "label": return f"{self.label}:"
-    if self.op == "words": return f".word {', '.join(f'{w:#010x}' for w in self.words)}"
-    if self.op == "li": return f"li {self.rd}, {self.imm}"
-    if self.op == "mv": return f"mv {self.rd}, {self.rs1}"
-    if self.op == "ret" and self.rs1 not in (None, RA): return f"jr {self.rs1}"
-    if self.op in ("fence", "ret"): return self.op
-    if self.op == "tail": return f"tail {self.imm:#x}"
-    if self.op == "push_word": return f"push_word {self.rs1}"
-    if self.op == "call": return f"call {self.imm:#x}({', '.join(map(str, self.args))})"
-    if self.op == "j": return f"j {self.label}"
-    if self.op in _BR_TBL: return f"{self.op} {self.rs1}, {self.rs2}, {self.label}"
-    if self.op in _LD_TBL: return f"{self.op} {self.rd}, {self.imm}({self.rs1})"
-    if self.op in _ST_TBL: return f"{self.op} {self.rs2}, {self.imm}({self.rs1})"
-    if self.op in _I_TBL or self.op in _SH_TBL: return f"{self.op} {self.rd}, {self.rs1}, {self.imm}"
-    if self.op in _R_TBL: return f"{self.op} {self.rd}, {self.rs1}, {self.rs2}"
-    return f"{self.op} rd={self.rd} rs1={self.rs1} rs2={self.rs2} imm={self.imm}"
+    return (self.rs1, *self.args) if self.rs2 is None else (self.rs1, self.rs2, *self.args)
 
 class _FirmwareCalls:
   __slots__ = ("_b",)
@@ -125,56 +86,42 @@ class _FirmwareCalls:
     self._b._fw_call(abi.FW_EXCHANGE, src, dst, size, workers, desc)
 
 class RV32Builder:
-  def __init__(self):
-    self.insts: list[RInst] = []
-    self._v, self._l = count(), count()
-
+  def __init__(self): self.insts, self._v, self._l = [], count(), count()
   def vreg(self) -> VReg: return VReg(next(self._v))
   def label(self, prefix:str="L") -> str: return f"{prefix}{next(self._l)}"
-
   def emit(self, inst:RInst) -> Reg|None:
     self.insts.append(inst)
     return inst.rd
-
   def op(self, name:str, a:Reg|None=None, b:Reg|None=None, imm:int=0) -> VReg:
-    rd = self.vreg()
-    self.insts.append(RInst(name, rd, a, b, imm))
-    return rd
-
+    return self.emit(RInst(name, self.vreg(), a, b, imm))  # type: ignore[return-value]
   def li(self, val:int) -> Reg: return self.op("li", imm=val) if val else ZERO
   def ld(self, base:Reg, off:int, op:str="lw") -> Reg: return self.op(op, base, imm=off)
   def st(self, base:Reg, val:Reg, off:int, op:str="sw"): self.insts.append(RInst(op, rs1=base, rs2=val, imm=off))
-
   @property
   def fw(self) -> _FirmwareCalls: return _FirmwareCalls(self)
-
   def _fw_call(self, addr:int, *args:Reg|int):
     if not all(isinstance(a, (int, PReg, VReg)) for a in args): raise TypeError("expected a register or integer")
     self.emit(RInst("call", imm=addr, args=tuple(self.li(a) if isinstance(a, int) else a for a in args)))
-
   def words(self, *ws:int):
-    if ws:
-      if self.insts and self.insts[-1].op == "words": self.insts[-1].words += ws
-      else: self.insts.append(RInst("words", words=ws))
+    if ws and self.insts and self.insts[-1].op == "words": self.insts[-1].words += ws
+    elif ws: self.insts.append(RInst("words", words=ws))
+
+def _map_reg(r:Reg|None, assigned:dict[int, PReg]) -> Reg|None: return assigned.get(r.idx, r) if isinstance(r, VReg) else r
 
 def _expand_calls(reused, defs):
   uses = Counter(r for ins in reused for r in ins.uses())
   literals = {i.rd: i.imm for i in reused if i.op == "li" and isinstance(i.rd, VReg) and defs[i.rd] == uses[i.rd] == 1}
   arg_lits = {r for i in reused if i.op == "call" for r in i.args if r in literals}
-  expanded, call_spans = [], []
-  # Preserve physical sources that argument setup would otherwise overwrite,
-  # including swaps such as fw.wait(A1, A0). Virtual arguments are call-safe.
-  temps = count(-1, -1)
+  expanded, call_spans, temps = [], [], count(-1, -1)
   for ins in reused:
     if ins.rd in arg_lits: continue
-    if ins.op != "call": expanded.append(ins); continue
-    service = ins.service
-    if service is None: raise ValueError(f"unknown firmware service {ins.imm:#x}")
+    if ins.op != "call":
+      expanded.append(ins)
+      continue
+    if (service := ins.service) is None: raise ValueError(f"unknown firmware service {ins.imm:#x}")
     if len(ins.args) != service.argc: raise ValueError(f"{service.name} takes {service.argc} arguments, got {len(ins.args)}")
-    # FW_WAIT branches straight to the drain path when a0 is zero and never reads a1.
     args = ins.args[:1] if ins.imm == FW_WAIT and ins.args[0] == ZERO else ins.args
-    start = len(expanded)
-    snapshots = {}
+    start, snapshots = len(expanded), {}
     for j, a in enumerate(args):
       if a in ARGS[:j] and a not in snapshots:
         snapshots[a] = VReg(next(temps))
@@ -184,86 +131,61 @@ def _expand_calls(reused, defs):
       expanded.append(RInst("li", rd, imm=literals[a]) if a in arg_lits else RInst("mv", rd, a))
     call_spans.append((start, len(expanded)))
     expanded.append(RInst("call", imm=ins.imm))
-
   return expanded, call_spans
 
 def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -> list[RInst]:
   defs = Counter(i.rd for i in insts if isinstance(i.rd, VReg))
-  fixed, has_calls = set(), False
-  recent, aliases, reused = {}, {}, []
+  fixed, has_calls, recent, aliases, reused = set(), False, {}, {}, []
   for i in insts:
-    for r in (i.rd, i.rs1, i.rs2):
-      if isinstance(r, PReg): fixed.add(r)
-    if i.op == "call":
-      has_calls = True
-      fixed.update(r for r in i.args if isinstance(r, PReg))
+    fixed.update(r for r in (i.rd, i.rs1, i.rs2, *i.args) if isinstance(r, PReg))
+    has_calls |= i.op == "call"
     if i.op == "li" and isinstance(i.rd, VReg) and defs[i.rd] == 1:
-      if i.imm in recent: aliases[i.rd] = recent[i.imm]; continue
+      if i.imm in recent:
+        aliases[i.rd] = recent[i.imm]
+        continue
       recent[i.imm] = i.rd
     if i.op in ("label", "call", "j") or i.op in _BR_TBL: recent.clear()
-    if aliases and (i.rs1 in aliases or i.rs2 in aliases or i.args and any(r in aliases for r in i.args)):
+    if aliases and (i.rs1 in aliases or i.rs2 in aliases or any(r in aliases for r in i.args)):
       i = replace(i, rs1=aliases.get(i.rs1, i.rs1), rs2=aliases.get(i.rs2, i.rs2), args=tuple(aliases.get(r, r) for r in i.args))
     reused.append(i)
 
-  if has_calls:
-    expanded, call_spans = _expand_calls(reused, defs)
-  else:
-    expanded, call_spans = reused, []
-
-  # Use virtual register numbers throughout the scan, including negative
-  # numbers for the temporary argument snapshots introduced by _expand_calls.
+  expanded, call_spans = _expand_calls(reused, defs) if has_calls else (reused, [])
   labels, backedges, first_def, last_use, remat = {}, [], {}, {}, {}
   for i, ins in enumerate(expanded):
     if ins.op == "label": labels[ins.label] = i
     elif ins.label in labels and (ins.op == "j" or ins.op in _BR_TBL): backedges.append((labels[ins.label], i))
-    rd = ins.rd
-    if isinstance(rd, VReg):
+    if isinstance(rd := ins.rd, VReg):
       first_def.setdefault(rd.idx, i)
       last_use[rd.idx] = i
       if (ins.op == "li" or ins.op == "lw" and ins.rs1 == ZERO and ins.imm in (CORE_ID, CORE_X, CORE_Y)) and defs[rd] == 1:
         remat[rd.idx] = ins
-    if isinstance(ins.rs1, VReg): last_use[ins.rs1.idx] = i
-    if isinstance(ins.rs2, VReg): last_use[ins.rs2.idx] = i
-  # Extend only intervals ending inside each loop. Visit backedges in
-  # program order so an inner loop's extensions reach its enclosing loop.
-  if backedges:
-    ending = {}
-    for v in first_def:
-      ending.setdefault(last_use[v], []).append(v)
-    for lo, hi in backedges:
-      for i in range(lo + 1, hi):
-        for v in ending.get(i, ()):
-          if first_def[v] < lo and last_use[v] == i:
-            last_use[v] = hi
-            ending.setdefault(hi, []).append(v)
+    for r in (ins.rs1, ins.rs2):
+      if isinstance(r, VReg): last_use[r.idx] = i
+  for lo, hi in backedges:
+    for v, s in first_def.items():
+      if s < lo < last_use[v] < hi: last_use[v] = hi
 
   call_starts = [s for s, _ in call_spans]
   def crosses_call(s:int, e:int) -> bool:
     j = bisect_right(call_starts, e)
     return j > 0 and call_spans[j - 1][1] >= s
-
-  cost = lambda v: (v in remat, last_use[v])
+  def cost(v:int): return (v in remat, last_use[v])
 
   def run_alloc(exclude:set[PReg]) -> tuple[dict[int, PReg], set[int]]:
     pool_all = tuple(r for r in ((*CALL_SAFE, *ARGS) if call_spans else ALLOC_GPR) if r not in exclude)
-    # With calls the safe registers form a prefix. Scan in allocation
-    # order, expiring each register at its last read without rebuilding sets.
     safe_count = sum(r not in exclude for r in CALL_SAFE) if call_spans else 0
-    assigned, owner = {}, [None] * len(pool_all)
-    end = [-1] * len(pool_all)
+    assigned, owner, end = {}, [None] * len(pool_all), [-1] * len(pool_all)
     for v, s in first_def.items():
       limit = safe_count if call_spans and crosses_call(s, last_use[v]) else len(pool_all)
       for j in range(limit):
         if end[j] <= s: break
       else:
         if not limit: continue
-        # Preserve first-defined tie breaking on equal spill costs.
         j = max(range(limit), key=lambda k: (cost(owner[k]), -first_def[owner[k]]))
         if cost(owner[j]) <= cost(v): continue
         del assigned[owner[j]]
       assigned[v], owner[j], end[j] = pool_all[j], v, last_use[v]
-    spills = first_def.keys() - assigned.keys() if len(assigned) < len(first_def) else set()
-    return assigned, spills
+    return assigned, first_def.keys() - assigned.keys() if len(assigned) < len(first_def) else set()
 
   assigned, spills = run_alloc(fixed)
   if spills:
@@ -272,18 +194,13 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
     tmp1, tmp2 = temps_free[:2]
     assigned, spills = run_alloc(fixed | {tmp1, tmp2})
     expanded, stack_size = _insert_spills(expanded, first_def, assigned, spills, remat, tmp1, tmp2)
-  else:
-    stack_size = 0
+  else: stack_size = 0
 
   known_imm, deduped = {}, []
   for ins in expanded:
     if not spills:
-      d, a, b = ins.rd, ins.rs1, ins.rs2
-      if isinstance(d, VReg): d = assigned.get(d.idx, d)
-      if isinstance(a, VReg): a = assigned.get(a.idx, a)
-      if isinstance(b, VReg): b = assigned.get(b.idx, b)
-      if d is not ins.rd or a is not ins.rs1 or b is not ins.rs2:
-        ins = RInst(ins.op, d, a, b, ins.imm, ins.label, ins.words)
+      d, a, b = _map_reg(ins.rd, assigned), _map_reg(ins.rs1, assigned), _map_reg(ins.rs2, assigned)
+      if (d, a, b) != (ins.rd, ins.rs1, ins.rs2): ins = RInst(ins.op, d, a, b, ins.imm, ins.label, ins.words)
     if ins.op == "li" and isinstance(ins.rd, PReg) and ins.rd != ZERO:
       if known_imm.get(ins.rd) == ins.imm: continue
       known_imm[ins.rd] = ins.imm
@@ -295,69 +212,55 @@ def _regalloc(insts:list[RInst], gp_base:int|None=None, tp_base:int|None=None) -
   return _frame(deduped, stack_size, gp_base, tp_base)
 
 def _insert_spills(expanded, first_def, assigned, spills, remat, tmp1, tmp2):
-  stack = {v: 4 * i for i, v in enumerate(v for v in first_def if v in spills and v not in remat)}
-  out = []
+  stack, out = {v: 4 * i for i, v in enumerate(v for v in first_def if v in spills and v not in remat)}, []
   def source(r, tmp):
-    if not isinstance(r, VReg): return r
-    v = r.idx
-    if v not in spills: return assigned.get(v, r)
-    out.append(replace(remat[v], rd=tmp) if v in remat else RInst("lw", tmp, SP, imm=stack[v]))
+    if not isinstance(r, VReg) or r.idx not in spills: return _map_reg(r, assigned)
+    out.append(replace(remat[r.idx], rd=tmp) if r.idx in remat else RInst("lw", tmp, SP, imm=stack[r.idx]))
     return tmp
-
   for ins in expanded:
     v = ins.rd.idx if isinstance(ins.rd, VReg) else None
     if v in spills and v in remat: continue
-    rd = tmp1 if v in spills else assigned.get(v, ins.rd)
+    rd = tmp1 if v in spills else _map_reg(ins.rd, assigned)
     out.append(RInst(ins.op, rd, source(ins.rs1, tmp1), source(ins.rs2, tmp2), ins.imm, ins.label, ins.words))
     if v in spills: out.append(RInst("sw", rs1=SP, rs2=rd, imm=stack[v]))
   return out, 4 * len(stack)
 
 def _frame(out:list[RInst], stack_size:int, gp_base:int|None, tp_base:int|None) -> list[RInst]:
-  # The worker jumps here with ra pointing at a stack-reset trampoline.
   if out and out[-1].op == "ret": out.pop()
-  tail = None
-  if out and out[-1].op == "call": tail = replace(out.pop(), op="tail")
-  used_p, ops = set(), set()
-  uses_gp = False
-  for ins in out:
-    ops.add(ins.op)
-    used_p.update((ins.rd, ins.rs1, ins.rs2))
-    if ins.rs1 is ZERO and gp_base is not None and (ins.op in _LD_TBL or ins.op in _ST_TBL):
-      uses_gp |= gp_base - 0x800 <= ins.imm < gp_base + 0x800
-  has_call, uses_s0 = "call" in ops, S0 in used_p
-  uses_tp = "push_word" in ops or TP in used_p
-  # Pick the link register *after* allocation. Reserving it up front could
-  # force spills in a kernel with all 17 call-safe registers live.
-  link = None
-  if has_call and not any(i.op == "words" and any(w & 3 == 3 for w in i.words) for i in out):
-    link = next((r for r in (*reversed(SAVED), S0) if r not in used_p), None)
+  tail = replace(out.pop(), op="tail") if out and out[-1].op == "call" else None
+  ops, used_p = {i.op for i in out}, {r for i in out for r in (i.rd, i.rs1, i.rs2)}
+  uses_gp = gp_base is not None and any(
+    i.rs1 is ZERO and (i.op in _LD_TBL or i.op in _ST_TBL) and gp_base - 0x800 <= i.imm < gp_base + 0x800 for i in out)
+  has_call = "call" in ops
+  link = (next((r for r in (*reversed(SAVED), S0) if r not in used_p), None)
+          if has_call and not any(i.op == "words" and any(w & 3 == 3 for w in i.words) for i in out) else None)
   save_ra = has_call and link is None
   frame = round_up(stack_size + (4 if save_ra else 0), 16)
-  pro, epi = [], []
-  if frame: pro.append(RInst("addi", rd=SP, rs1=SP, imm=-frame))
-  if save_ra: pro.append(RInst("sw", rs1=SP, rs2=RA, imm=stack_size))
-  if link: pro.append(RInst("mv", rd=link, rs1=RA))
-  if uses_s0: pro.append(RInst("mv", rd=S0, rs1=A0))
+  pro = ([RInst("addi", SP, SP, imm=-frame)] if frame else []) + ([RInst("sw", rs1=SP, rs2=RA, imm=stack_size)] if save_ra else [])
+  if link: pro.append(RInst("mv", link, RA))
+  if S0 in used_p: pro.append(RInst("mv", S0, A0))
   if uses_gp:
-    pro.append(RInst("li", rd=GP, imm=gp_base))
+    pro.append(RInst("li", GP, imm=gp_base))
     out = [RInst("addi", i.rd, GP, imm=i.imm - gp_base) if i.op == "li" and -2048 <= i.imm - gp_base < 2048 else i for i in out]
-  if uses_tp and tp_base is not None: pro.append(RInst("li", rd=TP, imm=tp_base))
-  if save_ra: epi.append(RInst("lw", rd=RA, rs1=SP, imm=stack_size))
-  if frame: epi.append(RInst("addi", rd=SP, rs1=SP, imm=frame))
+  if ("push_word" in ops or TP in used_p) and tp_base is not None: pro.append(RInst("li", TP, imm=tp_base))
+  epi = ([RInst("lw", RA, SP, imm=stack_size)] if save_ra else []) + ([RInst("addi", SP, SP, imm=frame)] if frame else [])
   ret = RInst("ret", rs1=link)
-  if "ret" in ops:
-    out = [op for i in out for op in ([*epi, ret] if i.op == "ret" else [i])]
-  if tail and link: epi.append(RInst("mv", rd=RA, rs1=link))
+  if "ret" in ops: out = [op for i in out for op in ([*epi, ret] if i.op == "ret" else [i])]
+  if tail and link: epi.append(RInst("mv", RA, link))
   return pro + out + epi + [tail or ret]
 
 def _encode_and_relax(insts:list[RInst], *, gp_base:int|None=None) -> bytes:
   labels, fixups, chunks = {}, {}, []
   def encode(i):
     op, imm = i.op, i.imm
-    if op == "label": labels[i.label] = len(chunks); return ()
+    if op == "label":
+      labels[i.label] = len(chunks)
+      return ()
     if op == "words": return i.words
     if op == "call": return (jalr(RA.idx, 0, imm),)
-    if op == "j" or op in _BR_TBL: fixups[len(chunks)] = i; return (0,)
+    if op == "j" or op in _BR_TBL:
+      fixups[len(chunks)] = i
+      return (0,)
     if op == "li": return _li_words(i.rd.idx, imm)
     if op == "mv": return () if i.rd == i.rs1 else (_i(0x13, 0, i.rd.idx, i.rs1.idx),)
     if op == "fence": return (fence(),)
@@ -368,7 +271,7 @@ def _encode_and_relax(insts:list[RInst], *, gp_base:int|None=None) -> bytes:
     if op in _SH_TBL: return (_r(0x13, *_SH_TBL[op], i.rd.idx, i.rs1.idx, imm & 31),)
     if op in _I_TBL: return (_i(0x13, _I_TBL[op], i.rd.idx, i.rs1.idx, imm),)
     if op not in _LD_TBL and op not in _ST_TBL: raise NotImplementedError(f"RV32 encode {op}")
-    mem = lambda r, off: _i(0x03, _LD_TBL[op], i.rd.idx, r, off) if op in _LD_TBL else _s(_ST_TBL[op], r, i.rs2.idx, off)
+    def mem(r, off): return _i(0x03, _LD_TBL[op], i.rd.idx, r, off) if op in _LD_TBL else _s(_ST_TBL[op], r, i.rs2.idx, off)
     r = i.rs1.idx
     if not r and gp_base is not None and -2048 <= imm - gp_base < 2048: return (mem(GP.idx, imm - gp_base),)
     if _fits12(imm): return (mem(r, imm),)

@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 import numpy as np
-from tinybh.arch import GRID_ROWS
+from tinybh.runtime.abi import GRID_ROWS
 from tinybh.helpers import VIZ
 from tinybh.runtime.abi import DATA_BASE, PROG_MAX_BYTES
 from tinybh.runtime.grid import detect_grid

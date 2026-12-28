@@ -15,7 +15,7 @@ CXXFLAGS := --target=riscv32-none-unknown-elf -march=rv32im_zicsr -mabi=ilp32 \
             -nostdlib -fuse-ld=lld -Wl,--gc-sections,--relax,--build-id=none \
             -Isrc -Iinclude -Iinclude/hw $(EXTRA)
 
-HEADERS := $(wildcard include/*/*.hpp src/*/*.hpp)
+HEADERS := $(wildcard include/*.hpp include/*/*.hpp src/*/*.hpp)
 COMMON := src/common/string.cpp src/common/noc.cpp
 QUEUE := src/common/queue.cpp
 LINK := linker/image.ld.in
@@ -25,7 +25,7 @@ BINS    := $(OUT)/erisc.bin $(OUT)/dma0.bin $(OUT)/dma1.bin $(OUT)/cp.bin $(OUT)
 IMAGES := $(BINS) $(BINS:.bin=.elf)
 RUN := env PYTHONPATH=.. TT_LOCAL_FW=$(abspath $(OUT)) $(PYTHON)
 
-.PHONY: all hashes clean test test-hw size asm bench bench-calls compare
+.PHONY: all hashes clean test test-hw size asm bench-calls compare
 
 all: $(BINS)
 	@sha256sum $(BINS)
@@ -55,11 +55,8 @@ $(OUT)/cp.bin $(OUT)/cp.elf &: src/cp/main.cpp $(QUEUE) $(DEPS)
 WORKER_ABI := -fno-lto -ffixed-x6 -ffixed-x7 -ffixed-x28 -ffixed-x29 -ffixed-x30 -ffixed-x31
 
 # Unified worker image (runtime + NoC library) at WORKER_BASE..FLAG_STAGE.
-# loops.cpp gets every register: worker/main.cpp's fw_stream entry saves/restores t1..t6 once per call.
-$(OUT)/worker.bin $(OUT)/worker.elf &: src/worker/main.cpp src/worker/services.inc src/worker/loops.cpp $(DEPS)
-	@mkdir -p $(OUT)
-	$(CXX) $(filter-out -flto -nostdlib -fuse-ld=lld -Wl%,$(CXXFLAGS)) -O2 -c src/worker/loops.cpp -o $(OUT)/loops.o
-	$(call BUILD_FW,worker,0x200,0x4200,$(WORKER_ABI) -DWORKER_FW -O2,src/worker/main.cpp $(OUT)/loops.o)
+$(OUT)/worker.bin $(OUT)/worker.elf &: src/worker/main.cpp src/worker/services.inc $(DEPS)
+	$(call BUILD_FW,worker,0x200,0x4200,$(WORKER_ABI) -DWORKER_FW -O2,src/worker/main.cpp)
 
 hashes: $(BINS)
 	@$(PYTHON) -c 'import hashlib, pathlib; print({n: hashlib.sha256(pathlib.Path("$(OUT)", n).read_bytes()).hexdigest() for n in ("erisc.bin", "dma0.bin", "dma1.bin", "cp.bin", "worker.bin")})'
@@ -87,9 +84,6 @@ test-hw: $(BINS)
 
 bench-calls: $(BINS)
 	flock $(LOCK) $(RUN) bench_calls.py $(ARGS)
-
-bench: $(BINS)
-	flock $(LOCK) $(RUN) bench.py $(ARGS)
 
 compare: $(BINS)
 	@test -n "$(BASELINE)" || { echo 'Set BASELINE to a directory of original images'; exit 1; }

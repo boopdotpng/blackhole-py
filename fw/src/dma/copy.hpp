@@ -1,5 +1,5 @@
 #pragma once
-#include "abi/memory.hpp"
+#include "abi.hpp"
 
 // Each engine owns four slots and every other batch of an aligned host copy.
 static_assert(DMA_STAGING + 2 * DMA_SLOTS * DMA_BATCH <= L1_SIZE);

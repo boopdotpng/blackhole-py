@@ -4,7 +4,6 @@
 #include "topology.hpp"
 
 // Separate NoC1 writes by destination column so a stalled column doesn't block both.
-// Translated X is 17 for banks 0..3 and 18 for banks 4..7.
 constexpr u32 dram_write_vc(u32 coord) { return coord & 1u; }
 
 struct NocAddr { volatile u32 lo, mid, coord; };
@@ -33,7 +32,7 @@ constexpr u32 noc_regs(u32 niu) { return NOC0_REGS + niu * NOC_INSTANCE_OFFSET; 
 INLINE NocCmdBuf *cmd_buf(u32 niu, u32 buf) {
   return reinterpret_cast<NocCmdBuf *>(noc_regs(niu) + buf * CMD_BUF_STRIDE);
 }
-constexpr u32 node_id_reg(u32 niu) { return noc_regs(niu) + NOC_ID_LOGICAL; }
+constexpr u32 node_id_reg(u32 niu)              { return noc_regs(niu) + NOC_ID_LOGICAL; }
 constexpr u32 outstanding_reg(u32 niu, u32 tid) { return noc_regs(niu) + NOC_OUTSTANDING + tid * 4; }
 constexpr u32 outgoing_reg(u32 niu, u32 tid)    { return noc_regs(niu) + NOC_OUTGOING + tid * 4; }
 extern const u16 dram_ports[DRAM_BANKS][3];
@@ -42,24 +41,15 @@ INLINE u32 bank_count(u32 addr = DRAM_BANKS_ADDR) {
   u32 banks = read32(addr);
   return (banks == 7 || banks == 8) ? banks : DRAM_BANKS;
 }
-
 INLINE u32 dram_port(u32 port, u32 bank) { return dram_ports[bank][port]; }
 
 // Per-RISC NIU FIFO + async transfer queue state in private LOCAL_MEM.
-inline constexpr u32 QN   = 8;
-inline constexpr u32 QTID = 8;
+inline constexpr u32 QN = 8, QTID = 8;
 
-struct Transfer {
-  u32 end;
-  u32 addr, val;
-  u32 rect, local, size;
-  u32 pad[2];
-};
+struct Transfer { u32 end, addr, val, rect, local, size, pad[2]; };
 
 struct Fifo {
   u32 pushed, limit;
-
-  // Direct commands bypass the cached free-space check. Refresh it on the next push.
   void forget() { limit = pushed; }
   void commit(u32 n) { pushed += n; forget(); }
 };
@@ -67,8 +57,6 @@ struct Fifo {
 struct StreamPort {
   NocCmdBuf *cmd;
   NocAddr *remote, *local;
-
-  void set_remote(u32 offset, u32 coord, u32 at) const;
   void address(u32 page, u32 within, u32 at, u32 banks) const;
 };
 
@@ -87,16 +75,13 @@ struct Queue {
 };
 #define Q (reinterpret_cast<Queue *>(LOCAL_MEM))
 
-inline void StreamPort::set_remote(u32 offset, u32 coord, u32 at) const {
-  if (Q->niu) cmd->set_write_vc(dram_write_vc(coord));
-  remote->lo = offset;
-  remote->coord = coord;
-  local->lo = at;
-}
-
 inline void StreamPort::address(u32 page, u32 within, u32 at, u32 banks) const {
   auto [off, bank] = dram_page(page, banks);
-  set_remote(off + within, Q->dram_coord(bank, page), at);
+  u32 coord = Q->dram_coord(bank, page);
+  if (Q->niu) cmd->set_write_vc(dram_write_vc(coord));
+  remote->lo = off + within;
+  remote->coord = coord;
+  local->lo = at;
 }
 
 INLINE void wait_zero(u32 counter) { while (read32(counter)) {} fence(); }
@@ -130,6 +115,12 @@ INLINE void noc_drain(u32 niu, u32 buf) {
   auto &fifo = Q->fifo[niu][buf];
   fifo.limit = fifo.pushed + 16;
 }
+INLINE void noc_wait_tid(u32 niu, u32 buf, u32 tid, u32 end) {
+  fence();
+  while (!noc_initiated(niu, buf, end)) {}
+  fence();
+  wait_zero(outstanding_reg(niu, tid));
+}
 INLINE void q_reset(u32 niu) {
   Q->issued = Q->retired = 0;
   Q->initiated = Q->fifo[niu][niu ? WRITE_BUF : READ_BUF].pushed;
@@ -141,7 +132,9 @@ void noc_forget();
 void q_init(u32 niu);
 void q_ports(u32 niu, u32 reads);
 void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 size, u32 local);
-void noc_move(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 off, u32 size, u32 local);
+INLINE void noc_move(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 off, u32 size, u32 local) {
+  noc_move_tid(niu, write, tid, cap, lo + off, hi + (lo + off < off), size, local);
+}
 void noc_wait(u32 niu, u32 tid, u32 acked);
 void noc_read(u32 lo, u32 hi, u32 offset, u32 size, u32 local);
 void noc_write(u32 lo, u32 hi, u32 local, u32 size);
@@ -152,28 +145,27 @@ INLINE void noc_issue_atomic(u32 niu, u32 remote, u32 coord) {
   c->targ.coord = coord;
   noc_issue(niu, ATOMIC_BUF);
 }
-void noc_atomic_inc(u32 niu, u32 remote, u32 coord);
-
 WorkerRect worker_rect(u32 workers, u32 niu, u32 vc);
 
-// Shared between worker main and loops.cpp
-INLINE u32 tbusy(u32 n) { return read32(Q->outstanding + (n % QN) * 4); }
-INLINE u32 own_free(NocCmdBuf *cmd) {
-  return (read32(reinterpret_cast<u32>(cmd) + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu;
+// NoC1 moves a full, aligned TT-link slot as four DRAM pages on 8-bank parts.
+// ERISC uses port 1. DMA uses port 2 to keep the two transmit paths disjoint.
+template <CmdBufIdx Buf, u32 Port>
+INLINE void move_link_pages(u32 tid, u32 page, u32 local) {
+  static_assert(Buf == READ_BUF || Buf == WRITE_BUF);
+  static_assert(Port < 3);
+  constexpr u32 pages = LINK_BYTES / 4096;
+  auto *c = cmd_buf(1, Buf);
+  noc_room(1, Buf, pages);
+  c->packet_tag = tid << 10;
+  c->at_len_be = 4096;
+  auto &remote = Buf == WRITE_BUF ? c->ret : c->targ;
+  auto &l1 = Buf == WRITE_BUF ? c->targ : c->ret;
+  #pragma clang loop unroll(full)
+  for (u32 i = 0; i < pages; i++) {
+    remote.lo = dram_offset8(page + i);
+    remote.coord = dram_port(Port, dram_bank8(page + i));
+    l1.lo = local + 4096 * i;
+    c->cmd_ctrl = 1;
+  }
+  Q->fifo[1][Buf].commit(pages);
 }
-INLINE void own_push(NocCmdBuf *cmd, Fifo &fifo) { push_cmd(cmd, fifo, [=] { return own_free(cmd); }); }
-INLINE u32 unit_offset(u32 a) { return ((a >> 11) << 12) + ((a & 255u) << 4); }
-INLINE u32 unit_coord(const u16 *ports, u32 a) {
-  // In 16-byte units, alternate ports at 512 B and 64 KiB without changing banks.
-  u32 half = ((a >> 2) ^ (a >> 9)) & 8u;
-  return ports[dram_bank8(a >> 8) | half];
-}
-
-void q_retire();
-void drain();
-void wait_stage();
-void copy_l1(u32 dst, u32 src, u32 n);
-void q_wait_slot();
-void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local);
-void q_finish(u32 post_addr, u32 post_val, u32 rect, u32 local, u32 size);
-extern "C" void stream(const StreamDesc *arg, u32 n);

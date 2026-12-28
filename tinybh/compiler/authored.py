@@ -8,15 +8,16 @@ them. Only _Lower creates register tokens, assigns trace ids and opens regions.
 """
 from __future__ import annotations
 
-import sys
+import operator, sys
 from contextvars import ContextVar
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, fields, replace
+from functools import reduce
 from itertools import count
 from math import prod
 
-from tinybh.arch import DST_F32_FACES
+from tinybh.runtime.abi import DST_F32_FACES
 from tinybh.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import VIZ
 from tinybh.runtime import CommandGraph, get_card
@@ -30,8 +31,8 @@ from .trace import Core, CoreGroup, Trace, rect, worker_rank
 from .emit import launch_config
 from .uir import const_name
 from .ir import (
-  MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs, node,
-  BRISC, NCRISC, Barrier, Pop, Port, Push, RemoteRead, Shuffle, Store, has_state, opener_of, param, state as register, val,
+  ALU, MATH, PACK, UNPACK, Gather, KernelProgram, Lanes, Matrix, MemRef, Multicast, Op, ProgramIndex, Region, Scalar, Send, Stack, Val, load_refs,
+  node, BRISC, NCRISC, Barrier, Pop, Port, Push, RemoteRead, Shuffle, Store, has_state, opener_of, param, state as register, val,
 )
 
 rows, cols = "rows", "cols"
@@ -56,11 +57,6 @@ def _origin() -> str:
   f = sys._getframe(2)
   while f and f.f_globals.get("__package__") == __package__: f = f.f_back
   return f"{f.f_code.co_filename}:{f.f_lineno}" if f else ""
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class Axis(Val):
-  length: Val = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -118,37 +114,9 @@ class AuthoredProgram:
   params: tuple[tuple[str, int, int], ...] = ()
 
 
-def _constraints(pred: Val) -> dict[int, tuple[int, int]]:
-  """The scalar ranges a true predicate implies, keyed by scalar identity."""
-  out: dict[int, tuple[int, int]] = {}
-  def add(v: Val, lo: int, hi: int):
-    cur = out.get(id(v), (v.vmin, v.vmax))
-    out[id(v)] = max(cur[0], lo), min(cur[1], hi)
-  def walk(p: Val):
-    match p.op:
-      case "and":
-        walk(p.src[0])
-        walk(p.src[1])
-      case "slt":
-        a, b = p.src
-        add(a, a.vmin, b.vmax - 1)
-        add(b, a.vmin + 1, b.vmax)
-      case "eq":
-        a, b = p.src
-        add(a, b.vmin, b.vmax)
-        add(b, a.vmin, a.vmax)
-      case "xor" if p.src[1].op == "const" and p.src[1].arg == 1 and p.src[0].op == "slt":
-        a, b = p.src[0].src  # !(a < b)  <=>  a >= b
-        add(a, b.vmin, a.vmax)
-        add(b, b.vmin, a.vmax)
-  walk(pred)
-  return out
-
-
 def _axes(x):
-  if isinstance(x, Axis): return frozenset((x.arg,))
+  if isinstance(x, Val): return frozenset((x.arg[0],)) if x.op == "axis" else _axes(x.src)
   if isinstance(x, Value): return x.axes
-  if isinstance(x, Val): return _axes(x.src)
   if isinstance(x, CoreGroup): return _axes((x.bounds, x.root))
   if isinstance(x, slice): return _axes((x.start, x.stop))
   if isinstance(x, dict): return _axes(tuple(x.values()))
@@ -196,8 +164,7 @@ class Value:
       if self.id in self.g._shared and isinstance(x, L1) and x.dtype is dst.dtype and not x.transpose: x.l1_copy(to=dst)
       else: x.pack(to=dst)
     elif isinstance(self, DRAM):
-      if isinstance(x, Math) or x.transpose or x.dtype is not dst.dtype: x = x.pack(dst.dtype)
-      self.g._emit("write", (x, dst))
+      self.g._emit("write", (x.pack(dst.dtype) if isinstance(x, Math) or x.transpose or x.dtype is not dst.dtype else x, dst))
     else: raise TypeError("math values are immutable")
 
   def view(self, *shape):
@@ -231,23 +198,23 @@ def _method(name):
   return call
 
 
-class MathOps(Value):
+class _LaneOps:
+  def __and__(self, x): return _Guard(x, self) if isinstance(x, Val) else _lane("__and__", self, x)
+  def __rand__(self, x): return _Guard(x, self) if isinstance(x, Val) else _lane("__rand__", self, x)
+
+
+for _name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__truediv__", "__rtruediv__",
+              "__or__", "__ror__", "__xor__", "__rxor__", "__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__",
+              "__lshift__", "__rshift__", "__neg__", "__invert__", "__abs__", "where", "maximum", "minimum",
+              "cast", "bitcast", "trunc", "stoch_round"):
+  setattr(_LaneOps, _name, _method(_name))
+
+
+class MathOps(_LaneOps, Value):
   """Pure math, written as methods with tinygrad's names: (a + b).exp(), x.maximum(y), x.sum(over=bh.cols), x.cast(dtypes.i32),
   pred.where(a, b), a @ b. Nothing runs where it is written. An effect that needs it emits it."""
-  __add__, __sub__, __mul__, __truediv__, __rsub__, __rtruediv__ = map(
-    _method, ("__add__", "__sub__", "__mul__", "__truediv__", "__rsub__", "__rtruediv__"))
-  __rmul__ = __mul__
-  __neg__, __abs__, __invert__ = map(_method, ("__neg__", "__abs__", "__invert__"))
-  __lt__, __le__, __gt__, __ge__, __eq__, __ne__ = map(_method, ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"))
-  __or__, __xor__, __lshift__, __rshift__ = map(_method, ("__or__", "__xor__", "__lshift__", "__rshift__"))
-  __ror__, __rxor__ = __or__, __xor__
-  def __and__(self, x): return _Guard(x, self) if isinstance(x, Val) else _lane("__and__", self, x)
-  __rand__ = __and__
   def __radd__(self, x): return self if type(x) is int and x == 0 else self + x
 
-  def where(self, x, y):
-    """Elementwise select: `x` where this lane predicate is true, else `y`."""
-    return _lane("where", self, x, y)
   def sum(self, over=None):
     """Reduce by sum: `over=bh.cols` (row sums), `over=bh.rows` (column sums), `over=None` (scalar 1x16 total), or a `g.range(n)` axis."""
     return _reduce("sum", self, over)
@@ -278,13 +245,8 @@ class MathOps(Value):
 
   def sort(self, *, descending=False):
     """Sort each 16-column face row using ten bitonic compare-exchange stages."""
-    x = self
-    for size in (2, 4, 8, 16):
-      distance = size // 2
-      while distance:
-        x = x.sort_step(distance, size, descending=descending)
-        distance //= 2
-    return x
+    return reduce(lambda x, sd: x.sort_step(sd[1], sd[0], descending=descending),
+                  ((1 << s, 1 << d) for s in range(1, 5) for d in range(s - 1, -1, -1)), self)
 
   def bcast(self, *, row=None, col=None):
     """Broadcast a row (`row=0..15`), column (`col=0..15`), or single element (`row=r, col=c`) across each face."""
@@ -324,17 +286,15 @@ class MathOps(Value):
 
   def pack(self, dtype=None, *, to=None, add=None, round=None, relu=False, layout=TILED, depth=1):  # noqa: A002
     """Pack Dst math into L1 (`to=` reuses an existing L1 slot; `add=` enables hardware Pack_L1_Acc; `relu=True` clamps <0; `layout=bh.ROW_MAJOR` packs a row strip)."""
-    g = to.g if to is not None else self.g
-    if g is None: raise TypeError(f"{self!r} is in no graph yet: combine it with a graph value, or pack it to a buffer")
+    if (g := to.g if to is not None else self.g) is None:
+      raise TypeError(f"{self!r} is in no graph yet: combine it with a graph value, or pack it to a buffer")
     x = g._bind(self)
     _explicit("pack", x, to, add)
-    out = to if to is not None else g._new(L1, x.shape, dtype or _dtype(x))
-    if to is None: out = replace(out, ref=replace(out.ref, row_major=layout is ROW_MAJOR, depth=depth))
-    g._emit("pack", (x,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, layout=layout, depth=depth)
-    return out
+    out = to if to is not None else g._new(L1, x.shape, dtype or _dtype(x), row_major=layout is ROW_MAJOR, depth=depth)
+    return g._emit("pack", (x,), out, dtype=dtype, to=to, add=add, round=round, relu=relu, layout=layout, depth=depth)
 
 
-for _name in (*MATH_APPROX, *MATH_EXACT, "log", "maximum", "minimum", "cast", "bitcast", "trunc", "eval", "stoch_round"):
+for _name in (*MATH_APPROX, *MATH_EXACT, "log", "eval"):
   setattr(MathOps, _name, _method(_name))
 
 
@@ -349,7 +309,7 @@ class Free(MathOps):
   opts: tuple = ()
 
 
-class Lane(sfpu.LaneExpr):
+class Lane(_LaneOps, sfpu.LaneExpr):
   """A lane expression with no shape of its own, such as bh.lane_row(). It takes the shape of the math it meets."""
   __slots__ = ("lane",)
   def __init__(self, lane): self.lane = lane
@@ -357,21 +317,6 @@ class Lane(sfpu.LaneExpr):
   def dtype(self): return self.lane.dtype
   def _as_lane(self): return self.lane
   def __repr__(self): return f"Lane({self.lane})"
-  def where(self, x, y): return _lane("where", self, x, y)
-  def maximum(self, x): return _lane("maximum", self, x)
-  def minimum(self, x): return _lane("minimum", self, x)
-  def __and__(self, x): return _Guard(x, self) if isinstance(x, Val) else self._wrapped("__and__", x)
-  def __rand__(self, x): return _Guard(x, self) if isinstance(x, Val) else self._wrapped("__rand__", x)
-
-  def _wrapped(self, name, *args):
-    r = getattr(sfpu.LaneExpr, name)(self, *args)
-    return Lane(r) if isinstance(r, sfpu.LaneExpr) and not isinstance(r, Lane) else r
-
-
-for _name in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__or__", "__ror__", "__xor__", "__rxor__", "__lt__", "__gt__",
-              "__le__", "__ge__", "__eq__", "__ne__", "__lshift__", "__rshift__", "__neg__", "__invert__", "__abs__", "__truediv__",
-              "__rtruediv__", "cast", "bitcast", "trunc", "stoch_round"):
-  setattr(Lane, _name, (lambda name: lambda self, *args: self._wrapped(name, *args))(_name))
 
 
 @dataclass(frozen=True)
@@ -424,8 +369,8 @@ class L1(MathOps, Memory):
     if self.dtype not in (dtypes.i32, dtypes.u32): raise TypeError("scalar expects an i32/u32 L1 tile")
     if self.transpose or self.row_major or self.pitch != 1: raise TypeError("scalar expects a contiguous tiled L1 value")
     limit = self.faces * self.rows * 16
-    idx = self.g._fit(val(index), limit - 1)
-    if idx.vmin < 0 or idx.vmax >= limit: raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
+    if (idx := self.g._fit(val(index), limit - 1)).vmin < 0 or idx.vmax >= limit:
+      raise IndexError(f"scalar index [{idx.vmin}, {idx.vmax}] outside [0, {limit})")
     return idx
 
   def scalar(self, index=0):
@@ -460,8 +405,7 @@ class Channel:
 
   def push(self, x, *, to=None):
     """Enqueue one contiguous L1 block, waiting for a free slot on the receiver."""
-    if not isinstance(x, L1) or x.transpose or x.pitch != 1 or x.row_major:
-      raise TypeError("push expects a contiguous L1 block")
+    if not isinstance(x, L1) or x.transpose or x.pitch != 1 or x.row_major: raise TypeError("push expects a contiguous L1 block")
     _explicit("push", x)
     self._ring.g._emit("channel", (self._ring, x), port=self._port(Push, to))
 
@@ -487,22 +431,14 @@ def _solve(ctx, x, p, lo, hi):
   if x is p: return max(lo, -(1 << 31)), min(hi, (1 << 31) - 1)
   if x.op in ("add", "sub"):
     a, b = x.src
-    if _has(a, p) == _has(b, p): return None
-    if x.op == "add":
-      y, (olo, ohi) = (a, ctx.refined_bounds(b)) if _has(a, p) else (b, ctx.refined_bounds(a))
-      return _solve(ctx, y, p, lo - olo, hi - ohi)
-    if _has(a, p):
-      olo, ohi = ctx.refined_bounds(b)
-      return _solve(ctx, a, p, lo + ohi, hi + olo)
-    olo, ohi = ctx.refined_bounds(a)
-    return _solve(ctx, b, p, ohi - hi, olo - lo)
-  if x.op == "mul":
+    if (left := _has(a, p)) == _has(b, p): return None
+    y, (olo, ohi) = (a, ctx.refined_bounds(b)) if left else (b, ctx.refined_bounds(a))
+    lo, hi = (lo - olo, hi - ohi) if x.op == "add" else (lo + ohi, hi + olo) if left else (ohi - hi, olo - lo)
+    return _solve(ctx, y, p, lo, hi)
+  if x.op in ("mul", "div"):
     a, b = x.src
-    y, c = (a, b.arg) if b.op == "const" else (b, a.arg) if a.op == "const" else (None, 0)
-    return _solve(ctx, y, p, -(-lo // c), hi // c) if c > 0 else None
-  if x.op == "div" and x.src[1].op == "const" and x.src[1].arg > 0:
-    c = x.src[1].arg
-    return _solve(ctx, x.src[0], p, lo * c, hi * c + c - 1)
+    y, c = (a, b.arg) if b.op == "const" else (b, a.arg) if x.op == "mul" and a.op == "const" else (None, 0)
+    return _solve(ctx, y, p, *((-(-lo // c), hi // c) if x.op == "mul" else (lo * c, hi * c + c - 1))) if c > 0 else None
   return None
 
 
@@ -511,12 +447,11 @@ def _dtype(x):
 
 
 class Carry:
-  def __init__(self, values, g):
-    self._values, self._next, self._g = values, None, g
+  def __init__(self, values, g): self._values, self._next, self._g = values, None, g
 
   def __getattr__(self, name):
-    try: return self._values[name]
-    except KeyError: raise AttributeError(name) from None
+    if name in self._values: return self._values[name]
+    raise AttributeError(name)
 
   @property
   def result(self): return self._values
@@ -564,23 +499,22 @@ def _lane(name, *args, **kw):
     expr = name + ("_fast" if name in MATH_APPROX and kw.pop("fast", False) else "")
     if kw or len(lanes) != 1: raise TypeError(f"unexpected arguments to {name}")
   elif name == "eval": expr = None
-  elif name in ("where", "maximum", "minimum"): expr = getattr(sfpu, name)(*lanes)
-  elif name.startswith("sfpu."): expr = getattr(sfpu, name[5:])(*lanes, **kw)
+  elif name in ("where", "maximum", "minimum") or name.startswith("sfpu."):
+    expr = getattr(sfpu, name.removeprefix("sfpu."))(*lanes, **kw)
   else:
-    expr = getattr(lanes[0], name)(*lanes[1:], **kw)
-    if expr is NotImplemented: return NotImplemented
-    if name == "stoch_round": expr = expr.cast(dtypes.f32)
+    if (expr := getattr(lanes[0], name)(*lanes[1:], **kw)) is NotImplemented: return NotImplemented
+    if name == "stoch_round" and inputs: expr = expr.cast(dtypes.f32)
     if expr is lanes[0]: return args[0]
   if not inputs: return Lane(expr) if isinstance(expr, sfpu.LaneExpr) else expr
-  dtype = expr.dtype if isinstance(expr, sfpu.LaneExpr) else _dtype(inputs[0])
   like = max(inputs, key=lambda x: x.faces)
-  return _math("lane", inputs, like.ref if like.valid else like.shape, dtype, name=name, expr=expr)
+  return _math("lane", inputs, like.ref if like.valid else like.shape,
+               expr.dtype if isinstance(expr, sfpu.LaneExpr) else _dtype(inputs[0]), expr=expr)
 
 
 def _reduce(op, x, over):
-  if isinstance(over, Axis):
-    if over.arg not in x.axes: raise ValueError("reduction axis does not occur in the expression")
-    return x.g._math("fold", (x,), x.shape, _dtype(x), axes=x.axes - {over.arg}, axis=over, kind=op)
+  if isinstance(over, Val) and over.op == "axis":
+    if over.arg[0] not in x.axes: raise ValueError("reduction axis does not occur in the expression")
+    return x.g._math("fold", (x,), x.shape, _dtype(x), axes=x.axes - {over.arg[0]}, axis=over, kind=op)
   shape = x.shape
   if over is None: shape = (1, 16)
   elif over == rows and x.rows != 1:
@@ -597,7 +531,7 @@ def _select(p, x, y):
   return _math("select", (val(p), x, y), x.shape, _dtype(x))
 
 
-MathOps._select = Lane._select = staticmethod(_select)
+_LaneOps._select = staticmethod(_select)
 
 
 @dataclass(frozen=True)
@@ -616,7 +550,7 @@ def full(shape, value, dtype: DType = dtypes.f32):
   """Pure constant-filled Dst tile expression of `shape` and `dtype`."""
   if type(value) not in (int, float, bool): return zeros(shape, dtype) + value
   expr = sfpu.LConst(float(value) if dtypes.is_float(dtype) else value, dtype)
-  return _math("lane", (), shape, dtype, name="full", expr=expr)
+  return _math("lane", (), shape, dtype, expr=expr)
 def splat(v, shape=(1, 16)):
   """Broadcast an RV32 scalar integer `v` into every lane of an `i32` Dst tile."""
   return _math("splat", (val(v),), shape, dtypes.i32)
@@ -626,7 +560,8 @@ def stack(*values):
   """Stack matching math values along a new leading axis."""
   if not values or any(not isinstance(x, MathOps) for x in values): raise TypeError("stack expects math values")
   x = values[0]
-  if any(v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values): raise ValueError("stack needs matching values")
+  if any(v.valid or v.shape != x.shape or v.rows != x.rows or _dtype(v) is not _dtype(x) for v in values):
+    raise ValueError("stack needs matching unpadded values")
   return _math("stack", values, (len(values), *x.shape), _dtype(x))
 
 
@@ -651,9 +586,7 @@ class _Sfpu:
   """The raw SFPU intrinsics of compiler/sfpu.py: bh.sfpu.exexp(x), bh.sfpu.lut6(x, slopes, offsets)."""
   def __getattr__(self, name):
     fn = getattr(sfpu, name)
-    if not callable(fn) or isinstance(fn, type): return fn
-    def intrinsic(*args, **kw): return _lane(f"sfpu.{name}", *args, **kw)
-    return intrinsic
+    return (lambda *args, **kw: _lane(f"sfpu.{name}", *args, **kw)) if callable(fn) and not isinstance(fn, type) else fn
 
 
 sfpu_ops = _Sfpu()
@@ -665,25 +598,21 @@ class Graph:
     self.name, self.workers = name, cores
     self.grid, self.cores = launch_config(grid, cores)
     self.core = Core(self.cores, self.grid)
-    self.bounds_stack, self._limits, self._ids = [], {}, count()
+    self.bounds_stack, self._limits, self._ids, self._shared = [], {}, count(), set()
     self.inputs, self.body, self.params, self._bounds = [], [], [], dict(bounds or {})
     self.nodes, self.scopes, self._cons, self._version = {}, {}, {}, Counter()
-    self._depth, self._scope, self._fresh, self._seq = 0, 0, 1, count()
+    self._depth, self._scope, self._fresh, self._seq = 0, 0, count(1), count()
     self._iterations, self._written, self._allocated = [], set(), {}
-    self._shared = set()
     self.narrow = {}  # param name -> [lo, hi] its indices need. The build traces again with these bounds.
     self.exact, self.provisional = exact, False
 
-  def _new(self, cls, shape, dtype=None, axes=frozenset()):
+  def _new(self, cls, shape, dtype=None, axes=frozenset(), **kw):
     s = _allocation(shape.ref if isinstance(shape, Value) else shape, dtype)
-    ref = MemRef(next(self._ids), cls.__name__, s.tiles, s.dtype, s.face[0], block=s.block, valid=s.valid)
-    return cls(self, ref, axes)
+    return cls(self, MemRef(next(self._ids), cls.__name__, s.tiles, s.dtype, s.face[0], block=s.block, valid=s.valid, **kw), axes)
 
   def input(self, spec, dtype=None):
     if self._depth: raise ValueError("declare inputs outside control flow")
-    cls = L1 if isinstance(spec, Buffer) and spec.space is AddrSpace.LOCAL else DRAM
-    x = self._new(cls, spec, dtype)
-    self.inputs.append(x)
+    self.inputs.append(x := self._new(L1 if isinstance(spec, Buffer) and spec.space is AddrSpace.LOCAL else DRAM, spec, dtype))
     return x
 
   def param(self, name, lo=-(1 << 31), hi=1 << 31):
@@ -721,11 +650,7 @@ class Graph:
   def role(self, workers):
     """Run on these logical workers. The optional context value is the worker's rank in the role."""
     ids, cid = self.core.workers(workers), self.core.id
-    if ids == tuple(range(ids[0], ids[-1] + 1)):
-      pred = (cid >= ids[0]) & (cid <= ids[-1])
-    else:
-      pred = val(0)
-      for k in ids: pred |= cid == k
+    pred = (cid >= ids[0]) & (cid <= ids[-1]) if ids == tuple(range(ids[0], ids[-1] + 1)) else reduce(operator.or_, (cid == k for k in ids), val(0))
     with self.when(pred): yield worker_rank(cid, ids)
 
   def channel(self, shape, dtype=dtypes.f32, *, depth, src, dst):
@@ -750,8 +675,6 @@ class Graph:
     return self._emit("eval", (x,), self._new(Math, x, _dtype(x)), via_srca=via_srca)
 
   def _accumulate(self, dst):
-    def depends(v, index):
-      return v is index or any(depends(x, index) for x in v.src)
     if not self._iterations: return None
     if dst.id in self._written or any(x.id == dst.id for x in self.inputs): return True
     # Ignore dimensions enumerating distinct output slices and loops outside
@@ -759,7 +682,7 @@ class Graph:
     add = None
     for index, start in self._iterations[self._allocated.get(dst.id, 0):]:
       if index is None: return start > 0
-      if not depends(dst.offset, index):
+      if not _has(dst.offset, index):
         add = start > 0
         if index.vmax: break
     return add
@@ -778,8 +701,7 @@ class Graph:
   def _move(self, op, x, **kw):
     _explicit(op, x, kw)
     if x.transpose: raise ValueError("transpose is a math operation")
-    shape = (kw["count"], *x.shape) if op == "gather" else x
-    if op == "route": shape = (kw["capacity"], *x.shape)
+    shape = (kw[k], *x.shape) if (k := {"gather": "count", "route": "capacity"}.get(op)) else x
     return self._emit(op, (x,), self._new(L1, shape, x.dtype), **kw)
 
   def _math(self, op, src, shape, dtype=dtypes.f32, axes=None, **opts):
@@ -816,25 +738,42 @@ class Graph:
 
   rect = staticmethod(rect)
 
+  def _constraints(self, pred: Val) -> dict[int, tuple[int, int]]:
+    """The scalar ranges a true predicate implies, keyed by scalar identity."""
+    out: dict[int, tuple[int, int]] = {}
+    def add(v: Val, lo: int, hi: int):
+      cur = out.get(id(v), (v.vmin, v.vmax))
+      out[id(v)] = max(cur[0], lo), min(cur[1], hi)
+    def walk(p: Val):
+      match p.op:
+        case "and":
+          for s in p.src: walk(s)
+        case "slt":
+          a, b = p.src
+          add(a, a.vmin, b.vmax - 1)
+          add(b, a.vmin + 1, b.vmax)
+        case "eq":
+          a, b = p.src
+          add(a, b.vmin, b.vmax)
+          add(b, a.vmin, a.vmax)
+          if b.vmin == b.vmax == 0:
+            if a.op == "special" and a.arg == "x": add(self.core.id, 0, self.grid.rows - 1)
+            elif a.op == "div": add(a.src[0], 0, a.src[1].vmax - 1)
+        case "xor" if p.src[1].op == "const" and p.src[1].arg == 1 and p.src[0].op == "slt":
+          a, b = p.src[0].src  # !(a < b)  <=>  a >= b
+          add(a, b.vmin, a.vmax)
+          add(b, b.vmin, a.vmax)
+    walk(pred)
+    return out
+
   def refined_bounds(self, v: Val) -> tuple[int, int]:
     lo, hi = v.vmin, v.vmax
-    for _, frame in self.bounds_stack:
-      if id(v) in frame:
-        flo, fhi = frame[id(v)]
-        lo, hi = max(lo, flo), min(hi, fhi)
-    match v.op:
-      case "add":
-        a, b = self.refined_bounds(v.src[0]), self.refined_bounds(v.src[1])
-        return max(lo, a[0] + b[0]), min(hi, a[1] + b[1])
-      case "sub":
-        a, b = self.refined_bounds(v.src[0]), self.refined_bounds(v.src[1])
-        return max(lo, a[0] - b[1]), min(hi, a[1] - b[0])
-      case "mul" if v.src[1].op == "const" and v.src[1].arg >= 0:
-        a = self.refined_bounds(v.src[0])
-        return max(lo, a[0] * v.src[1].arg), min(hi, a[1] * v.src[1].arg)
-      case "div" if v.src[1].op == "const" and v.src[1].arg > 0:
-        a = self.refined_bounds(v.src[0])
-        return max(lo, a[0] // v.src[1].arg), min(hi, a[1] // v.src[1].arg)
+    for frame in self.bounds_stack:
+      if (b := frame.get(id(v))) is not None: lo, hi = max(lo, b[0]), min(hi, b[1])
+    if v.op in ("add", "sub") or (v.op in ("mul", "div") and v.src[1].op == "const" and v.src[1].arg >= (v.op == "div")):
+      a, b = self.refined_bounds(v.src[0]), self.refined_bounds(v.src[1])
+      xs = [ALU[v.op](x, y) for x in a for y in b]
+      return max(lo, min(xs)), min(hi, max(xs))
     return lo, hi
 
   def within(self, x: Val, hi: int) -> bool:
@@ -842,20 +781,10 @@ class Graph:
     if x.op == "const": return False
     lo, top = self.refined_bounds(x)
     if lo >= 0 and top <= hi: return True
-    if x.vmin < 0: return False
-    if x.op == "add":
+    if x.vmin >= 0 and x.op == "add":
       base, i = x.src
-      if i.op == "iter" and i.arg in self._limits:
-        stop = self._limits[i.arg]
-        if stop.op == "sub" and stop.src[1] is base and stop.src[0].vmax <= hi + 1: return True
-      if i.op == "const": x, hi = base, hi - i.arg
-    for pred, _ in self.bounds_stack:
-      match pred.op:
-        case "slt" if pred.src[0] is x and pred.src[1].vmax <= hi + 1: return True
-        case "eq" if pred.src[1].vmax == pred.src[1].vmin == 0:
-          group = pred.src[0]
-          if group.op == "special" and group.arg == "x" and x.op == "special" and x.arg == "id": return self.grid.rows <= hi + 1
-          if group.op == "div" and group.src[0] is x and group.src[1].vmax <= hi + 1: return True
+      if i.op == "iter" and (stop := self._limits.get(i.arg)) is not None:
+        return stop.op == "sub" and stop.src[1] is base and stop.src[0].vmax <= hi + 1
     return False
 
   def _index(self, x: MemRef, key) -> MemRef:
@@ -863,7 +792,6 @@ class Graph:
     if x.row_pitch: raise ValueError("consume a pitched DRAM view directly with read()")
     if x.row_major: raise ValueError("cannot slice a row-major strip by face")
     keys = key if isinstance(key, tuple) else (key,)
-    if len(keys) > len(x.tiles): raise IndexError("too many tile indices")
     if len(keys) > len(x.shape) - 2: raise IndexError("index the leading block dimensions, not elements inside a matrix")
     off, shape, strides = x.offset, [], []
     for i, n in enumerate(x.tiles):
@@ -872,13 +800,11 @@ class Graph:
       if isinstance(k, slice):
         if k.step not in (None, 1): raise ValueError("expected contiguous slice")
         k, stop = 0 if k.start is None else k.start, n if k.stop is None else k.stop
-        size_v = val(stop - k)
-        if size_v.vmin != size_v.vmax or size_v.vmin <= 0: raise ValueError("expected fixed positive slice size")
+        if (size_v := val(stop - k)).vmin != size_v.vmax or size_v.vmin <= 0: raise ValueError("expected fixed positive slice size")
         size = size_v.vmin
         shape.append(size)
         strides.append(x.pitch * prod(x.tiles[i + 1:]))
-      else:
-        size = 1
+      else: size = 1
       kv = self._fit(val(k), n - size)
       if (kv.vmin < 0 or kv.vmax + size > n) and not self.within(kv, n - size):
         raise IndexError(f"axis {i}: {kv} [{kv.vmin},{kv.vmax + size - 1}] outside [0,{n - 1}]")
@@ -905,9 +831,8 @@ class Graph:
       self.provisional = True
       return x.clamp(0, hi)
     if len(params) != 1: return x
-    p, = params.values()
-    r = _solve(self, x, p, 0 if lo_ < 0 else -_BIG, hi if hi_ > hi else _BIG)
-    if r is None: return x
+    (p,) = params.values()
+    if (r := _solve(self, x, p, 0 if lo_ < 0 else -_BIG, hi if hi_ > hi else _BIG)) is None: return x
     name, (plo, phi) = p.arg[1], self.narrow.get(p.arg[1], (-(1 << 31), (1 << 31) - 1))
     self.narrow[name] = max(plo, r[0]), min(phi, r[1])
     return x.clamp(0, hi)
@@ -916,17 +841,13 @@ class Graph:
     """Create a positive lazy reduction axis for inline reductions such as `(a[k] @ b[k]).sum(k)`."""
     n = val(n)
     if n.vmin <= 0: raise ValueError("lazy reductions require a positive length")
-    return Axis("axis", (), object(), 0, n.vmax - 1, dtypes.i32, length=n)
-
-  def _open(self):
-    self._fresh += 1
-    return self._fresh - 1
+    return Val("axis", (), (object(), n), 0, n.vmax - 1)
 
   @contextmanager
   def _block(self, body, scope, pred=None):
     outer, self.body, (outer_scope, self._scope) = self.body, body, (self._scope, scope)
     self._depth += 1
-    if pred is not None: self.bounds_stack.append((pred, _constraints(pred)))
+    if pred is not None: self.bounds_stack.append(self._constraints(pred))
     try: yield
     finally:
       if pred is not None: self.bounds_stack.pop()
@@ -946,10 +867,9 @@ class Graph:
     values = (carry or {}).values()
     if any(not isinstance(x, (MathOps, int, Val)) for x in values): raise ValueError("carry expects tiles or RV32 scalars")
     initial = tuple(self._bind(x) if isinstance(x, MathOps) else val(x) for x in values)
-    def slot(x, kind):
-      return register(kind, (object(), 0)) if isinstance(x, Val) else self._new(Math, x.shape, _dtype(x))
+    def slot(x, kind): return register(kind, (object(), 0)) if isinstance(x, Val) else self._new(Math, x.shape, _dtype(x))
     args = tuple(slot(x, "state") for x in initial)
-    loop = Loop(Val("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, _origin(), self._open())
+    loop = Loop(Val("iter", (), object(), 0, max(0, n.vmax - 1)), n, [], initial, args, _origin(), next(self._fresh))
     self.body.append(loop)
     state = Carry(dict(zip(carry or {}, args)), self)
     self._limits[loop.index.arg] = n
@@ -969,8 +889,7 @@ class Graph:
       if state._next is None: raise ValueError("missing carry.next(...)")
       if any(not isinstance(y, Val if isinstance(x, Val) else MathOps) for x, y in zip(args, state._next)):
         raise ValueError("invalid carry.next value")
-      loop.backedge = state._next
-      loop.results = tuple(slot(x, "result") for x in args)
+      loop.backedge, loop.results = state._next, tuple(slot(x, "result") for x in args)
       state._values = dict(zip(carry, loop.results))
 
   def shard(self, *dims):
@@ -980,8 +899,7 @@ class Graph:
     cid = self.core.id
     start = cid * q + (cid < r).where(cid, r) if r else cid * q
     for i in self.loop(q + (cid < r) if r else q):
-      flat = start + i
-      if r: flat = node(flat.op, flat.src, flat.arg, 0, prod(dims) - 1)
+      flat = node((f := start + i).op, f.src, f.arg, 0, prod(dims) - 1) if r else start + i
       yield flat if len(dims) == 1 else tuple(flat // prod(dims[j + 1:]) % n for j, n in enumerate(dims))
 
   def blocks(self, n, size, *, first=None, last=None):
@@ -1009,17 +927,16 @@ class Graph:
   def when(self, pred):
     """Conditional effect block evaluated per worker on an RV32 scalar predicate; follow optionally with `with g.otherwise():`."""
     _explicit("when", pred)
-    branch = Branch(val(pred), [], [self._open()])
+    branch = Branch(val(pred), [], [next(self._fresh)])
     self.body.append(branch)
     with self._block(branch.taken, branch.scopes[0], branch.pred): yield
 
   @contextmanager
   def otherwise(self):
     """Else arm for the immediately preceding `with g.when(pred):` block."""
-    if not self.body or not isinstance(b := self.body[-1], Branch) or b.other is not None:
-      raise ValueError("otherwise must follow when")
+    if not self.body or not isinstance(b := self.body[-1], Branch) or b.other is not None: raise ValueError("otherwise must follow when")
     b.other = []
-    b.scopes.append(self._open())
+    b.scopes.append(next(self._fresh))
     with self._block(b.other, b.scopes[1], ~b.pred): yield
 
   def build(self, *outputs):
@@ -1028,10 +945,25 @@ class Graph:
     if self.narrow:
       raise IndexError("params index buffers beyond their bounds: " + ", ".join(f"{k} needs [{lo}, {hi + 1})" for k, (lo, hi) in self.narrow.items())
                        + ". Pass the bounds to g.param, or build with bh.kernel, which infers them")
-    if not outputs: outputs = tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram")
-    ap = AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body), dict(self.nodes), dict(self.scopes),
-                         tuple(self.params))
-    return BuiltKernel(ap, self.workers)
+    outputs = outputs or tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram")
+    return BuiltKernel(AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), outputs, tuple(self.body),
+                                       dict(self.nodes), dict(self.scopes), tuple(self.params)), self.workers)
+
+
+def _effects(body):
+  for e in body:
+    if isinstance(e, Branch): yield from _effects((*e.taken, *(e.other or ())))
+    elif isinstance(e, Loop):
+      yield e
+      yield from _effects(e.body)
+    else: yield e
+
+
+def _l1_ids(x):
+  if isinstance(x, L1): yield from (x.id, *_l1_ids(x.offset))
+  elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, Value))
+  elif isinstance(x, (tuple, list)):
+    for y in x: yield from _l1_ids(y)
 
 
 class _Lower:
@@ -1044,7 +976,7 @@ class _Lower:
     # acc + a @ b accumulates the product into acc on the FPU, where nothing else reads a @ b.
     for n in list(self.users):
       e = self.nodes.get(n)
-      if e is None or e.op != "lane" or e.opts["name"] != "__add__" or len(e.src) != 2: continue
+      if e is None or e.op != "lane" or not (isinstance(ex := e.opts["expr"], sfpu.LBinary) and ex.op == "add") or len(e.src) != 2: continue
       for m, acc in (e.src, e.src[::-1]):
         product = self.nodes.get(m.id) if isinstance(m, Math) else None
         if product is None or product.op not in ("mma", "elwmul") or len(product.src) != 2 or m is not product.dst: continue
@@ -1056,51 +988,39 @@ class _Lower:
 
   def liveness(self):
     """A node no effect reaches is never emitted, and does not count as a user."""
-    self.users, live, stack = {}, set(), [r for e in self.ap.body for r in self.roots(e)]
+    roots = self.roots(*self.ap.body)
+    self.users, live, stack = {}, set(), list(roots)
     while stack:
-      n = stack.pop()
-      if n in live: continue
-      live.add(n)
-      stack.extend(self.deps(n))
+      if (n := stack.pop()) not in live:
+        live.add(n)
+        stack.extend(self.deps(n))
     for n in live:
       for d in self.deps(n): self.users.setdefault(d, set()).add(n)
-    def effects(body):
-      for e in body:
-        if isinstance(e, Branch): yield from effects((*e.taken, *(e.other or ())))
-        elif isinstance(e, Loop):
-          yield from effects(e.body)
-          yield e
-        else: yield e
-    for e in effects(self.ap.body):
-      for r in self.roots(e, nested=False): self.users.setdefault(r, set()).add(None)
+    for r in roots: self.users.setdefault(r, set()).add(None)
 
   # **** the pure DAG ****
 
-  def deps(self, n):
-    return [x.id for x in self.nodes[n].src if isinstance(x, Math) and x.id in self.nodes]
+  def deps(self, n): return [x.id for x in self.nodes[n].src if isinstance(x, Math) and x.id in self.nodes]
 
-  def roots(self, e, nested=True):
-    """The pure nodes an effect reads. A region reads what its initial values and its body read."""
-    if isinstance(e, Branch): return [r for x in (*e.taken, *(e.other or ())) for r in self.roots(x)] if nested else []
-    if isinstance(e, Loop):
-      return [x.id for x in e.initial if isinstance(x, Math) and x.id in self.nodes] + ([r for x in e.body for r in self.roots(x)] if nested else [])
-    xs = (*e.src, *(v for v in e.opts.values() if isinstance(v, Value)))
-    return [x.id for x in xs if isinstance(x, Math) and x.id in self.nodes]
+  def roots(self, *es):
+    """The pure nodes effects read. A region reads what its initial values and its body read."""
+    out = []
+    for e in _effects(es):
+      xs = e.initial if isinstance(e, Loop) else (*e.src, *(v for v in e.opts.values() if isinstance(v, Value)))
+      out.extend(x.id for x in xs if isinstance(x, Math) and x.id in self.nodes)
+    return out
 
-  def writes(self, e):
-    """The L1 buffers an effect packs into, each with the program position of its first write there. Math written before
+  def writes(self, *es):
+    """The L1 buffers effects pack into, each with the program position of its first write there. Math written before
     that position reads the old contents, so it must run first."""
-    if isinstance(e, (Loop, Branch)):
-      out = {}
-      for x in (e.body if isinstance(e, Loop) else (*e.taken, *(e.other or ()))):
-        for b, at in self.writes(x).items(): out[b] = min(at, out.get(b, at))
-      return out
-    return {e.opts["to"].id: e.seq} if e.opts.get("to") is not None and isinstance(e.opts["to"], L1) else {}
+    out = {}
+    for e in _effects(es):
+      if isinstance(e, Expr) and isinstance(to := e.opts.get("to"), L1): out[to.id] = min(e.seq, out.get(to.id, e.seq))
+    return out
 
   def reads(self, n):
     e = self.nodes[n]
-    out = {x.id for x in e.src if isinstance(x, L1)}
-    out.update(r.id for x in e.src for r in load_refs(x.offset if isinstance(x, L1) else x))
+    out = set(_l1_ids(e.src))
     if e.op == "fold": out.update(b for m in self.owned(n) for b in self.reads(m))
     return out
 
@@ -1154,24 +1074,18 @@ class _Lower:
   def companions(self, group, rest, scope):
     """Pending lane nodes a later effect needs that extend a lane value of this group: one pass can compute both. They may
     not need more operands than Dst holds, or the values they keep resident would be spilled instead."""
-    writes = {}
-    for e in rest:
-      for b, at in self.writes(e).items(): writes[b] = min(at, writes.get(b, at))
-    wanted = self.pending([r for e in rest[1:] for r in self.roots(e)], scope) - group
+    writes, wanted, extra = self.writes(*rest), self.pending(self.roots(*rest[1:]), scope) - group, set()
     def lane(n): return self.nodes[n].op == "lane"
-    extra, changed = set(), True
-    while changed:
-      changed = False
+    while True:
+      start = len(extra)
       for n in sorted(wanted - extra):
         if not lane(n): continue
         need = self.pending([n], scope) - group - extra
-        if not all(lane(m) and self.available(m, writes) for m in need): continue
-        if not any(d in group or d in extra for m in need for d in self.deps(m) if lane(d)): continue
+        if not (all(lane(m) and self.available(m, writes) for m in need)
+                and any(d in group or d in extra for m in need for d in self.deps(m) if lane(d))): continue
         before, after = self.operands(group | extra), self.operands(group | extra | need)
-        if after.keys() - before.keys() and sum(after.values()) > DST_F32_FACES: continue
-        extra |= need
-        changed = True
-    return extra
+        if not (after.keys() - before.keys() and sum(after.values()) > DST_F32_FACES): extra |= need
+      if len(extra) == start: return extra
 
   def arms(self, s, group):
     """The nodes of the group only one arm of a scalar select reads. They run inside that arm."""
@@ -1201,13 +1115,10 @@ class _Lower:
       return all(d in self.values or d in inside for m in (n, *inside) for d in self.inputs(m))
     def unpacks(n): return any(isinstance(x, L1) for x in self.nodes[n].src)
     def lanes(made):
-      out, changed = [], True
-      while changed:
-        changed = False
-        for n in sorted(group - set(out)):
-          if self.nodes[n].op == "lane" and all(d in self.values or d in made or d in out for d in self.deps(n)):
-            out.append(n)
-            changed = True
+      out = set()
+      while add := {n for n in group - out if self.nodes[n].op == "lane"
+                    and all(d in self.values or d in made or d in out for d in self.deps(n))}:
+        out |= add
       return out
     while group:
       while early := sorted(sorted(n for n in group if self.nodes[n].op != "lane" and ready(n)), key=unpacks):
@@ -1218,10 +1129,8 @@ class _Lower:
           # A reduction over a lazy axis or a scalar select opens a region: no read may sink into it.
           self.need(self.nodes[n].src, everything=self.nodes[n].op in ("fold", "select"))
           self.node(n, self.nodes[early[i + 1]] if i + 1 < len(early) else None, arms.get(n))
-      run = lanes(set())
-      if not run:
-        if group: raise ValueError("pure math depends on a value no effect provides")
-        return
+      if not group: return
+      if not (run := lanes(set())): raise ValueError("pure math depends on a value no effect provides")
       group.difference_update(run)
       self.prepare_lanes(sorted(run))
       for n in sorted(run): self.node(n)
@@ -1229,16 +1138,14 @@ class _Lower:
   def prepare_lanes(self, lanes):
     """Load L1 operands ahead of the whole run of lane operations."""
     for n in lanes: self.need(self.nodes[n].src)
-    ops = self.t.ops
-    base = len(ops)
+    ops, base = self.t.ops, len(self.t.ops)
     self.t.origin = self.nodes[lanes[0]].origin
     for n in lanes:
       for x in self.nodes[n].src:
         if isinstance(x, L1): self.math(x)
     # unpack_dst may emit exponent correction for FP16 and E4M3. These
     # lane ops depend only on their widen, so fuse them with the user math.
-    loads = sorted(ops[base:], key=lambda o: o.kind == "SFPU")
-    ops[base:] = [replace(o, id=i) for i, o in enumerate(loads, base)]
+    ops[base:] = [replace(o, id=i) for i, o in enumerate(sorted(ops[base:], key=lambda o: o.kind == "SFPU"), base)]
 
   def node(self, n, following=None, arms=None):
     e = self.nodes[n]
@@ -1253,9 +1160,10 @@ class _Lower:
     if isinstance(v, CoreGroup): return replace(v, root=self.scalar(v.root), bounds=self.scalar(v.bounds))
     if not isinstance(v, Val): return v
     if v.op in ("iter", "axis", "state", "result"):
-      if v.arg not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
-      self.t.scalar(self.indices[v.arg])
-      return self.indices[v.arg]
+      k = v.arg[0] if v.op == "axis" else v.arg
+      if k not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
+      self.t.scalar(self.indices[k])
+      return self.indices[k]
     # Authored loads name a builder value. Load from its lowered reference once.
     if v.op == "load_l1" and isinstance(v.arg, Value):
       x, idx = self.value(v.arg), self.scalar(v.src[0])
@@ -1276,8 +1184,7 @@ class _Lower:
     return self.views[key]
 
   @staticmethod
-  def key(x, transpose):
-    return x.id, id(x.offset), x.pitch, x.signature, transpose
+  def key(x, transpose): return x.id, id(x.offset), x.pitch, x.signature, transpose
 
   def math(self, x):
     v = self.value(x)
@@ -1304,8 +1211,7 @@ class _Lower:
     decisions = []
     for bank, x, trans in operands:
       key = self.key(x, trans)
-      if bank in self.held and self.held[bank][0] == key:
-        action = "held"
+      if bank in self.held and self.held[bank][0] == key: action = "held"
       else:
         action = "re-unpacked" if bank in self.held else "unpacked"
         self.held[bank] = key, self.t.unpack(x, bank, trans)
@@ -1316,7 +1222,7 @@ class _Lower:
     return result
 
   def fold(self, e):
-    axis, kind = e.opts["axis"], e.opts["kind"]
+    (tok, length), kind = e.opts["axis"].arg, e.opts["kind"]
     x, = e.src
     root = self.nodes.get(x.id)
     fused = kind == "sum" and root is not None and x is root.dst and root.op == "mma" and len(root.src) == 2
@@ -1325,15 +1231,15 @@ class _Lower:
     acc = self.zero(e.dst)
     a, b = sfpu.LParam(0, acc.dtype), sfpu.LParam(1, acc.dtype)
     if kind == "max": acc = self.t.lane((acc,), a + float("-inf"))
-    r = self.t.begin("RANGE", self.scalar(axis.length), (acc,))
-    self.indices[axis.arg] = r.index
+    r = self.t.begin("RANGE", self.scalar(length), (acc,))
+    self.indices[tok] = r.index
     self.barrier()
     self.emit(owned)
     arg, = self.t.ops[r.opener].dst
     self.t.origin = e.origin
     y = self.mma(root, arg) if fused else self.t.lane((arg, self.math(x)), a + b if kind == "sum" else sfpu.maximum(a, b))
     out, = self.t.close(r, (y,))
-    del self.indices[axis.arg]
+    del self.indices[tok]
     for key in owned: self.values.pop(key)
     self.barrier()
     return out
@@ -1378,8 +1284,7 @@ class _Lower:
     self.barrier()
 
   def branch(self, b):
-    pred = self.scalar(b.pred)
-    if pred.vmin == pred.vmax:
+    if (pred := self.scalar(b.pred)).vmin == pred.vmax:
       if pred.vmin: self.block(b.taken, b.scopes[0])
       elif b.other is not None: self.block(b.other, b.scopes[1])
       return
@@ -1392,8 +1297,7 @@ class _Lower:
     self.barrier()
 
   def select(self, e, arms):
-    pred, x, y = e.src
-    pred = self.scalar(pred)
+    pred, x, y = self.scalar(e.src[0]), e.src[1], e.src[2]
     def arm(i):
       self.barrier()
       self.emit(arms[i])
@@ -1428,10 +1332,7 @@ class _Lower:
         result = t.pack(self.math(src[0]), **{k: self.value(v) for k, v in kw.items()})
         if kw["to"] is not None: self.barrier()
         return result
-      case "stack":
-        xs = tuple(map(self.math, src))
-        if any(x.valid or x.signature != xs[0].signature for x in xs): raise ValueError("stack needs matching unpadded values")
-        return t.emit("SFPU", xs, (t.like(out, "Dst"),), Stack(), MATH)
+      case "stack": return t.emit("SFPU", tuple(map(self.math, src)), (t.like(out, "Dst"),), Stack(), MATH)
       case "elwadd" | "elwsub":
         b, a = t.unpack(self.value(src[0]), "B"), t.unpack(self.value(src[1]), "A", kw["T"])
         args = (b, a) if e.op == "elwadd" else (a, b)
@@ -1446,21 +1347,14 @@ class _Lower:
       case "lane":
         xs = tuple(map(self.math, src))
         if not xs: return t.emit("SFPU", (), (t.like(out, "Dst"),), Lanes(kw["expr"]), MATH)
-        if kw["name"] != "eval": return t.lane(xs, kw["expr"])
+        if kw["expr"] is not None: return t.lane(xs, kw["expr"])
         t.pin(xs[0])
         return xs[0]
       case _: raise ValueError(f"unknown authored op {e.op}")
 
   def need(self, xs, everything=False):
     """Lower the deferred reads up to the last one these operands need, in program order."""
-    def l1(x):
-      if isinstance(x, L1):
-        yield x.id
-        yield from l1(x.offset)
-      elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, Value))
-      elif isinstance(x, (tuple, list)):
-        for y in x: yield from l1(y)
-    ids = set(l1(xs))
+    ids = set(_l1_ids(xs))
     last = len(self.deferred) if everything else max((i + 1 for i, e in enumerate(self.deferred) if e.dst.id in ids), default=0)
     reads, self.deferred[:last] = self.deferred[:last], []
     for e in reads: self.effect(e)
@@ -1500,9 +1394,8 @@ class _Lower:
   def run(self):
     t, ap = self.t, self.ap
     for x in ap.inputs:
-      ref = t.like(x)
+      self.values[x.id] = ref = t.like(x)
       t.inputs.append(ref)
-      self.values[x.id] = ref
     self.block(ap.body, 0)
     result = tuple(map(self.value, ap.outputs))
     outputs, updates = t.returns(result)
@@ -1546,8 +1439,7 @@ def _pressure(selected, reloads):
       span[1] = max(i, span[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in span[3]))
     # Loop arguments remain resident across backedges. An arm's parallel
     # copies must also fit alongside the other results of that join.
-    for l in o.scope:
-      if l in idx.loops: need.update(groups[x.id] for x in idx.by_id[l].dst)
+    need.update(groups[x.id] for l in o.scope if l in idx.loops for x in idx.by_id[l].dst)
     if o.id < 0 and o.scope and (arm := opener_of(o.scope[-1])) in idx.branches:
       need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
     required.append(need)
@@ -1560,14 +1452,10 @@ def _pressure(selected, reloads):
     if at + size > DST_F32_FACES:
       # A copy inserted by coalescing belongs to the next real instruction.
       op = next(o for o in ops[i:] if o.id >= 0)
-      if ops[i].id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches:
-        return op, None
-      candidates, choices = {}, []
-      for o in ops[:i]:
-        for x in o.dst:
-          k = groups.get(x.id, x.id)
-          if k in active and k not in required[i] and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid:
-            candidates[k] = x
+      if ops[i].id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches: return op, None
+      candidates = {k: x for o in ops[:i] for x in o.dst if (k := groups.get(x.id, x.id)) in active and k not in required[i]
+                    and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid}
+      choices = []
       def reads(sequence, loop=None):
         for user in sequence:
           for x in user.src:
@@ -1629,33 +1517,23 @@ def _spill_join(p, op, t):
 
 def _spill(p, x, t, passes):
   """Pack once and reload in the consuming arm, before its fused lane pass."""
-  buf = t.like(x, "L1", scope=x.scope)
-  idx = ProgramIndex(p.ops)
+  buf, idx = t.like(x, "L1", scope=x.scope), ProgramIndex(p.ops)
   starts = {i: group[0].id for i, group in passes.items()}
   definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
   before, replacements = {}, {}
   for user in idx.users[x.id]:
-    scope = user.scope
-    if user.kind in ("ELSE", "END"):
-      k = user.arg.opener
-      scope += (k if user.kind == "ELSE" or k in idx.loops else ~k,)
+    scope = user.scope + ((user.arg.opener if user.kind == "ELSE" or user.arg.opener in idx.loops else ~user.arg.opener,)
+                          if user.kind in ("ELSE", "END") else ())
     start = max(definition + 1, starts.get(user.id, user.id))
     if start not in before: before[start] = t.like(x, scope=scope)
     replacements[user.id] = before[start]
   ops = []
   for o in p.ops:
-    if o.id in before:
-      y = before[o.id]
-      ops.append(Op(-1, "UNPACK", (buf,), (y,), "unpack", UNPACK, o.origin, y.scope))
-    if o.id in replacements:
-      y = replacements[o.id]
-      def use(v):
-        if v.id != x.id: return v
-        return y if v is x else replace(v, id=y.id, scope=y.scope)
-      o = replace(o, src=tuple(map(use, o.src)))
+    if (y := before.get(o.id)) is not None: ops.append(Op(-1, "UNPACK", (buf,), (y,), "unpack", UNPACK, o.origin, y.scope))
+    if (y := replacements.get(o.id)) is not None:
+      o = replace(o, src=tuple(v if v.id != x.id else (y if v is x else replace(v, id=y.id, scope=y.scope)) for v in o.src))
     ops.append(o)
-    if o.id == definition:
-      ops.append(Op(-1, "PACK", (x,), (buf,), (False, None), PACK, o.origin, x.scope))
+    if o.id == definition: ops.append(Op(-1, "PACK", (x,), (buf,), (False, None), PACK, o.origin, x.scope))
   note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
   return _renumber(replace(p, lowering_notes=(*p.lowering_notes, note)), ops)
 
@@ -1685,23 +1563,17 @@ def _fit(p, t):
     passes = _lane_passes(selected)
     # A long reduction can use few LRegs yet need all its inputs resident in
     # Dst. Split that pass before spilling, so its reloads can fit as well.
-    for op in selected.ops:
-      if op.kind == "SFPU" and len({x.id for x in op.src}) > 8:
-        group = passes.get(op.arg.members[-1], ()) if getattr(op.arg, "members", ()) else ()
-        if len(group) > 1:
-          p = _split_pass(p, group, "Dst operands")
-          break
-    else:
-      overflow = _pressure(selected, reloads)
-      if overflow is None: return p
-      op, victim = overflow
-      start = t.next_id
-      p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t, passes)
-      reloads.update(range(start, t.next_id))
+    if (grp := next((g for op in selected.ops if op.kind == "SFPU" and len({x.id for x in op.src}) > 8
+                     and len(g := passes.get(op.arg.members[-1], ()) if getattr(op.arg, "members", ()) else ()) > 1), None)):
+      p = _split_pass(p, grp, "Dst operands")
+      continue
+    if (overflow := _pressure(selected, reloads)) is None: return p
+    (op, victim), start = overflow, t.next_id
+    p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t, passes)
+    reloads.update(range(start, t.next_id))
 
 
-def lower_authored(ap: AuthoredProgram) -> KernelProgram:
-  return _Lower(ap).run()
+def lower_authored(ap: AuthoredProgram) -> KernelProgram: return _Lower(ap).run()
 
 
 def _launch(k, args, kwargs, run):
@@ -1758,8 +1630,7 @@ class BuiltKernel(_Launch):
     self._cache = {}
 
   def _inputs(self, args):
-    bufs = [b for b in args if b is not None]
-    p = self.trace
+    bufs, p = [b for b in args if b is not None], self.trace
     if len(bufs) != len(p.inputs): raise TypeError(f"{self.__name__}: expected {len(p.inputs)} input buffers, got {len(bufs)}")
     for x, b in zip(p.inputs, bufs):
       if not isinstance(b, Buffer): continue
@@ -1788,17 +1659,12 @@ class BuiltKernel(_Launch):
     values = []
     for name, lo, hi in p.params:  # checked before anything is allocated or sent
       if name not in scalars: raise TypeError(f"{self.__name__}: missing launch scalar {name!r}")
-      v = scalars[name]
-      if isinstance(v, Param): values.append(replace(v, bounds=(lo, hi)))
+      if isinstance(v := scalars[name], Param): values.append(replace(v, bounds=(lo, hi)))
       elif type(v) is not int or not lo <= v <= hi: raise ValueError(f"param {name}={v!r} outside [{lo}, {hi}]")
       else: values.append(v)
     upd = dict(p.updates)
-    out = tuple(
-      ins[upd[i]] if i in upd else (
-        Buffer.l1(x.buffer(), device=card, cores=(1 << p.cores) - 1) if x.space == "L1" else graph.empty(x.buffer(), device=card)
-      )
-      for i, x in enumerate(p.outputs)
-    )
+    out = tuple(ins[upd[i]] if i in upd else (Buffer.l1(x.buffer(), device=card, cores=(1 << p.cores) - 1)
+                if x.space == "L1" else graph.empty(x.buffer(), device=card)) for i, x in enumerate(p.outputs))
     reads, writes = [x.mem for x in ins], [x.mem for x in out]
     graph.exec(card, p.binary, reads + writes + values, reads=reads, writes=writes, timed=timed, _kernel=p)
     return p.result(out)
@@ -1807,9 +1673,7 @@ class BuiltKernel(_Launch):
 _builds: dict[tuple, BuiltKernel] = {}
 
 
-def _layout(s):
-  if s is None or not isinstance(s, Buffer): return s
-  return s.replace(cores=None, mem=None).key
+def _layout(s): return s.replace(cores=None, mem=None).key if isinstance(s, Buffer) else s
 
 
 class Kernel(_Launch):
@@ -1834,7 +1698,7 @@ class Kernel(_Launch):
     bounds = tuple(sorted((k, v.bounds) for k, v in scalars.items() if isinstance(v, Param) and v.bounds is not None))
     if grid is None and (card := _card(self.cores, inputs)) is not None: grid = card.grid
     grid, _ = launch_config(grid, self.cores)
-    captured = specialization(self.fn, ()) if getattr(self.fn, "__closure__", None) else ()
+    captured = specialization(self.fn) if getattr(self.fn, "__closure__", None) else ()
     key = (*self._key, grid, tuple(map(_layout, inputs)), bounds, captured)
     cache = TT_KERNEL_CACHE and captured is not None
     if (built := _builds.get(key) if cache else None) is None:
