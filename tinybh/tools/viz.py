@@ -165,7 +165,8 @@ def _aggregate_oob(evs: list[VizEvent]) -> tuple[dict[str, Any], dict[str, list[
   sums = [o["summary"] for o in oobs]
   last_o, last_s = oobs[-1], sums[-1]
   agg: dict[str, Any] = {}
-  for k in ("fpu_pct", "stall_pct", "noc0_rd_gbps", "noc1_wr_gbps", "noc0_rd_kib", "noc0_wr_kib",
+  for k in ("fpu_pct", "sfpu_pct", "unpack_pct", "pack_pct", "stall_pct", "l1_grant_pct",
+            "noc0_rd_gbps", "noc1_wr_gbps", "noc0_rd_kib", "noc0_wr_kib",
             "noc1_rd_kib", "noc1_wr_kib", "rate_khz", "per_tile_khz"):
     vals = [s[k] for s in sums if k in s and s[k] is not None]
     if vals: agg[k] = round(statistics.mean(vals), 2 if k.endswith(("gbps", "per_tile_khz")) else 1)
@@ -209,7 +210,7 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
   tot = sum(r["tot_us"] for r in rows) or 1.0
   has_prof = any(r["profile"] for r in rows)
   w = max(6, min(32, max(len(r["name"]) for r in rows)))
-  pcols = "   FPU% stall%  NoC0R  NoC1W  skew" if has_prof else ""
+  pcols = "   FPU%  SFPU%   UNP%  PACK%  NoC0R  NoC1W  skew" if has_prof else ""
   hdr = f" #  {'kernel':{w}}    pid runs   c    comp      avg      tot     %    L1  bytes   prec" + pcols
   out = [hdr] if any(r["runs"] for r in rows) else ["Offline compiler trace (no silicon runs)", hdr]
   for i, r in enumerate(rows):
@@ -223,13 +224,15 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
       pr = r["profile"]
       if pr:
         fpu = f"{pr['fpu_pct']:5.1f}%" if "fpu_pct" in pr else "     -"
-        stl = f"{pr['stall_pct']:5.1f}%" if "stall_pct" in pr else "     -"
+        sfp = f"{pr['sfpu_pct']:5.1f}%" if "sfpu_pct" in pr else "     -"
+        unp = f"{pr['unpack_pct']:5.1f}%" if "unpack_pct" in pr else "     -"
+        pck = f"{pr['pack_pct']:5.1f}%" if "pack_pct" in pr else "     -"
         n0 = f"{pr.get('noc0_rd_gbps', 0):5.1f}G" if "noc0_rd_gbps" in pr else "     -"
         n1 = f"{pr.get('noc1_wr_gbps', 0):5.1f}G" if "noc1_wr_gbps" in pr else "     -"
         sk = f"{pr['skew']:4.2f}x" if "skew" in pr else "    -"
-        pstr = f" {fpu} {stl} {n0} {n1} {sk}"
+        pstr = f" {fpu} {sfp} {unp} {pck} {n0} {n1} {sk}"
       else:
-        pstr = "      -      -      -      -     -"
+        pstr = "      -      -      -      -      -      -     -"
     out.append(f"{i:2}  {r['name'][:w]:{w}}  {r['pid'] & 0xfffff:05x} {r['runs']:4} {r['active']:3} {comp} {_time(r['avg_us']):>8} {_time(r['tot_us'] if r['runs'] else None):>8} {pct} {r['l1_kib']:4.0f}K {code} {prec:>6}{pstr}")
   if x280:
     for dev, info in x280.items():
@@ -257,7 +260,9 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
           tag = f"{o['bits_off']:.2f}b off" if o["bits_off"] > 0 else "hw-max"
           out.append(f"  #{o['op_id']:<3d} {o['unit']:<6s} {o['kind']:<34s} {tag:<10s}{qstr} @ {o.get('short_origin') or o.get('origin', '')}")
   if pr:
-    fpu_s = f"FPU={pr['fpu_pct']:.1f}%  stall={pr.get('stall_pct', 0):.1f}%" if "fpu_pct" in pr else ""
+    sfp_s = f"  SFPU={pr['sfpu_pct']:.1f}%" if "sfpu_pct" in pr else ""
+    fpu_s = (f"FPU={pr['fpu_pct']:.1f}%{sfp_s}  UNP={pr.get('unpack_pct', 0):.1f}%  "
+             f"PACK={pr.get('pack_pct', 0):.1f}%  stall={pr.get('stall_pct', 0):.1f}%") if "fpu_pct" in pr else ""
     noc_s = f"NoC0_rd={pr.get('noc0_rd_kib', 0):.1f}KiB ({pr.get('noc0_rd_gbps', 0):.1f}GB/s)  NoC1_wr={pr.get('noc1_wr_kib', 0):.1f}KiB ({pr.get('noc1_wr_gbps', 0):.1f}GB/s)"
     out.append(f"OOB profile  {fpu_s}  {noc_s}  [{pr.get('rate_khz', 0):.0f} kSamp/s, {pr.get('per_tile_khz', 0):.1f} kHz/tile]")
     if "cyc_max" in pr:
@@ -271,7 +276,7 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
     if ts := row["timeseries"]:
       out.append("\n[Phase Time-Series (Tile 0)]")
       for b in ts:
-        out.append(f"  [{b['t0_us']:6.1f}..{b['t1_us']:6.1f}us]  FPU={b['fpu_pct']:5.1f}%  stall={b['stall_pct']:5.1f}%  NoC0_rd={b['noc0_rd_kib']:6.1f}K  NoC1_wr={b['noc1_wr_kib']:5.1f}K  TRISC1={b['trisc1_pc']}")
+        out.append(f"  [{b['t0_us']:6.1f}..{b['t1_us']:6.1f}us]  FPU={b['fpu_pct']:5.1f}%  UNP={b.get('unpack_pct', 0):5.1f}%  PACK={b.get('pack_pct', 0):4.1f}%  stall={b.get('stall_pct', 0):5.1f}%  NoC0_rd={b['noc0_rd_kib']:6.1f}K  NoC1_wr={b['noc1_wr_kib']:5.1f}K  TRISC1={b['trisc1_pc']}")
     nrows = v.grid_rows if v else GRID_ROWS
     if grid and workers:
       ncols = v.grid_cols if v else (max((i // nrows for i in workers), default=detect_grid().cols - 1) + 1)
@@ -281,7 +286,8 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
       out.append("\n[Per-Worker Live Metrics]")
       for wid in sorted(workers, key=lambda i: workers[i]["cycles"], reverse=True):
         wm = workers[wid]
-        out.append(f"  w{wid:3} ({wid // nrows:2},{wid % nrows})  {wm['cycles']:9,d} cyc  FPU={wm['fpu_pct']:5.1f}%  stall={wm['stall_pct']:5.1f}%  NoC0_rd={wm['noc0_rd_kib']:6.1f}K  NoC1_wr={wm['noc1_wr_kib']:5.1f}K")
+        sfp_w = f"  SFPU={wm['sfpu_pct']:5.1f}%" if "sfpu_pct" in wm else ""
+        out.append(f"  w{wid:3} ({wid // nrows:2},{wid % nrows})  {wm['cycles']:9,d} cyc  FPU={wm['fpu_pct']:5.1f}%{sfp_w}  UNP={wm.get('unpack_pct', 0):5.1f}%  PACK={wm.get('pack_pct', 0):4.1f}%  NoC0_rd={wm['noc0_rd_kib']:6.1f}K  NoC1_wr={wm['noc1_wr_kib']:5.1f}K")
   if v and v.stages:
     chosen = v.stages if stage == "all" else [s for s in v.stages if s["name"] == stage] if stage else [v.stages[0]]
     prev = None

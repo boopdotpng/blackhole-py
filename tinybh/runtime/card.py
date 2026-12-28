@@ -313,6 +313,7 @@ class Card:
       until(f"{self.name} X280 Aux C{cid} boot", lambda ct=ct, mb=mb: self.read32(ct, mb) == 1 or None, 5.0, step=0.001)
     if cold_mask:
       self._slew_pll4(1750)
+      stats_mv[6] = (self.telemetry(TAG_L2CPUCLK0) * 1000) if TAG_L2CPUCLK0 in self.telemetry_table else 1750000
 
   def x280_stats(self) -> dict[str, int | float]:
     """Read live X280 CQ, DMA, sampler, and cycle-breakdown counters directly from coherent L3."""

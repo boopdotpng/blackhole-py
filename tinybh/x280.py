@@ -268,6 +268,7 @@ def profile(card: Card, limit: int = 256) -> list[dict[str, int | float]]:
 
 _OOB_CTRL_OFF = 0x010100
 _OOB_TILES_OFF = 0x010200
+_OOB_SNAP_OFF = 0x010800
 _OOB_RING_OFF = 0x100000
 _OOB_RING_CAP = 16384
 _OOB_MODES = {"pc": 1, "full": 2, "counters": 3, "brisc_pc": 4}
@@ -279,9 +280,10 @@ _OOB_DTYPE = np.dtype([
   ("pc", "<u4", (5,)),
   ("noc0_rd_w", "<u4"), ("noc0_wr_w", "<u4"),
   ("noc1_rd_w", "<u4"), ("noc1_wr_w", "<u4"),
-  ("fpu_cyc", "<u4"), ("fpu_act", "<u4"), ("instrn_val", "<u4"),
+  ("fpu_cyc", "<u4"), ("fpu_act", "<u4"), ("sfpu_act", "<u4"),
+  ("unpack_act", "<u4"), ("pack_act", "<u4"), ("stall_act", "<u4"), ("l1_grant", "<u4"),
 ])
-assert _OOB_DTYPE.itemsize == 64
+assert _OOB_DTYPE.itemsize == 80
 
 
 def _build_pc_map(prog_image: bytes) -> list[dict[int, str]]:
@@ -312,12 +314,14 @@ def _symbolize_pc(pc: int, pc_map: dict[int, str] | None) -> str:
 
 class OobTrace:
   """Decoded trace captured by the out-of-band X280 hardware profiler."""
-  def __init__(self, samples: np.ndarray, total_captured: int, duration_us: float, tiles: tuple[int, ...], mode: str):
+  def __init__(self, samples: np.ndarray, total_captured: int, duration_us: float, tiles: tuple[int, ...], mode: str,
+               sfpu_snap: dict[int, tuple[int, int]] | None = None):
     self.samples = samples
     self.total_captured = int(total_captured)
     self.duration_us = float(duration_us)
     self.tiles = tiles
     self.mode = mode
+    self.sfpu_snap = sfpu_snap
 
   @property
   def n_samples(self) -> int:
@@ -341,7 +345,9 @@ class OobTrace:
     hi = int(np.searchsorted(m, int(t1_mtime) + 25, side="right"))
     sub = self.samples[lo:hi]
     dur = max(0.0, (t1_mtime - t0_mtime) * 0.02)
-    return OobTrace(sub, int(sub.shape[0]), dur if dur > 0 else self.duration_us, self.tiles, self.mode)
+    # Propagate idle start/stop SFPU snapshot when this slice spans essentially the whole capture
+    snap = self.sfpu_snap if (self.sfpu_snap and self.duration_us > 0 and dur >= 0.65 * self.duration_us) else None
+    return OobTrace(sub, int(sub.shape[0]), dur if dur > 0 else self.duration_us, self.tiles, self.mode, sfpu_snap=snap)
 
   def _slice(self, tile_id: int | None = None, *, kernel_only: bool = False) -> np.ndarray:
     s = self.samples
@@ -354,18 +360,25 @@ class OobTrace:
     return s
 
   @staticmethod
-  def _diagnose(fpu_pct: float | None, stall_pct: float | None, n0_gbps: float, n1_gbps: float, skew: float) -> str:
+  def _diagnose(fpu_pct: float | None, sfpu_pct: float | None, unpack_pct: float | None, pack_pct: float | None,
+                stall_pct: float | None, n0_gbps: float, n1_gbps: float, skew: float) -> str:
     notes = []
     if fpu_pct is not None:
+      sf = sfpu_pct or 0.0
+      un = unpack_pct or 0.0
+      pk = pack_pct or 0.0
       if fpu_pct >= 70.0: notes.append(f"FPU-bound ({fpu_pct:.1f}%)")
+      elif sf >= 65.0: notes.append(f"SFPU-bound ({sf:.1f}%)")
       elif n0_gbps + n1_gbps >= 200.0: notes.append(f"NoC/DRAM-bound ({n0_gbps + n1_gbps:.0f} GB/s)")
-      elif stall_pct is not None and stall_pct >= 40.0 and fpu_pct < 40.0: notes.append(f"Stall-bound ({stall_pct:.1f}%)")
-      elif fpu_pct < 20.0: notes.append("DMA/sync/launch-bound")
+      elif pk >= 60.0 and max(fpu_pct, sf) < 40.0: notes.append(f"Pack-bound ({pk:.1f}%)")
+      elif un >= 60.0 and max(fpu_pct, sf) < 40.0: notes.append(f"Unpack-bound ({un:.1f}%)")
+      elif stall_pct is not None and stall_pct >= 40.0 and max(fpu_pct, sf) < 40.0: notes.append(f"Stall-bound ({stall_pct:.1f}%)")
+      elif max(fpu_pct, sf, un, pk) < 20.0: notes.append("DMA/sync/launch-bound")
     if skew >= 1.25: notes.append(f"worker skew {skew:.2f}x")
     return " · ".join(notes) or "balanced"
 
   def summary(self, *, tile_id: int | None = None, kernel_only: bool = True, per_worker: bool = False) -> dict[str, Any]:
-    """Compute live FPU%, stall%, NoC0/NoC1 KiB & GB/s, per-worker skew, and sampling rate."""
+    """Compute live FPU/SFPU/UNPACK/PACK/STALL/L1%, NoC0/NoC1 KiB & GB/s, per-worker skew, and sampling rate."""
     out: dict[str, Any] = {
       "mode": self.mode,
       "n_tiles": len(self.tiles),
@@ -380,7 +393,7 @@ class OobTrace:
     tids = (tile_id,) if tile_id is not None else tuple(sorted(set(int(x) for x in self.samples["tile_id"])))
     if not tids:
       return out
-    fpu_cyc_tot = fpu_act_tot = stall_tot = 0
+    fpu_cyc_tot = fpu_act_tot = sfpu_cyc_tot = sfpu_tot = unp_tot = pck_tot = stall_tot = l1g_tot = 0
     n0r_tot = n0w_tot = n1r_tot = n1w_tot = 0
     active_us_max = 0.0
     cycles_map: dict[int, int] = {}
@@ -393,29 +406,50 @@ class OobTrace:
       active_us_max = max(active_us_max, dt_w)
       fc = int(np.uint32(s["fpu_cyc"][-1] - s["fpu_cyc"][0]))
       fa = int(np.uint32(s["fpu_act"][-1] - s["fpu_act"][0]))
-      st = int(np.uint32(s["instrn_val"][-1] - s["instrn_val"][0]))
+      un = int(np.uint32(s["unpack_act"][-1] - s["unpack_act"][0]))
+      pk = int(np.uint32(s["pack_act"][-1] - s["pack_act"][0]))
+      st = int(np.uint32(s["stall_act"][-1] - s["stall_act"][0]))
+      l1 = int(np.uint32(s["l1_grant"][-1] - s["l1_grant"][0]))
       n0r = int(np.uint32(s["noc0_rd_w"][-1] - s["noc0_rd_w"][0]))
       n0w = int(np.uint32(s["noc0_wr_w"][-1] - s["noc0_wr_w"][0]))
       n1r = int(np.uint32(s["noc1_rd_w"][-1] - s["noc1_rd_w"][0]))
       n1w = int(np.uint32(s["noc1_wr_w"][-1] - s["noc1_wr_w"][0]))
-      fpu_cyc_tot += fc; fpu_act_tot += fa; stall_tot += st
+      sf_pair = self.sfpu_snap.get(tid) if self.sfpu_snap else None
+      sf_fc, sf = sf_pair if sf_pair is not None else (0, 0)
+      fpu_cyc_tot += fc; fpu_act_tot += fa
+      sfpu_cyc_tot += sf_fc; sfpu_tot += sf
+      unp_tot += un; pck_tot += pk; stall_tot += st; l1g_tot += l1
       n0r_tot += n0r; n0w_tot += n0w; n1r_tot += n1r; n1w_tot += n1w
       if fc > 0:
         cycles_map[tid] = fc
         if per_worker:
-          workers_map[tid] = {
+          w_entry = {
             "cycles": fc,
             "fpu_pct": round(100.0 * fa / fc, 1),
+            "unpack_pct": round(100.0 * un / fc, 1),
+            "pack_pct": round(100.0 * pk / fc, 1),
             "stall_pct": round(100.0 * st / fc, 1),
             "noc0_rd_kib": round(n0r * 64.0 / 1024.0, 1),
             "noc1_wr_kib": round(n1w * 64.0 / 1024.0, 1),
           }
+          if sf_fc > 0:
+            w_entry["sfpu_pct"] = round(min(100.0, 100.0 * sf / fc), 1)
+          workers_map[tid] = w_entry
     out["active_us"] = round(active_us_max, 2)
     fpu_pct = round(100.0 * fpu_act_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
+    sfpu_pct = round(min(100.0, 100.0 * sfpu_tot / fpu_cyc_tot), 1) if (fpu_cyc_tot > 0 and sfpu_cyc_tot > 0) else None
+    unpack_pct = round(100.0 * unp_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
+    pack_pct = round(100.0 * pck_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
     stall_pct = round(100.0 * stall_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
+    l1_pct = round(100.0 * l1g_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
     if fpu_pct is not None:
       out["fpu_pct"] = fpu_pct
+      if sfpu_pct is not None:
+        out["sfpu_pct"] = sfpu_pct
+      out["unpack_pct"] = unpack_pct
+      out["pack_pct"] = pack_pct
       out["stall_pct"] = stall_pct
+      out["l1_grant_pct"] = l1_pct
     out["noc0_rd_kib"] = round(n0r_tot * 64.0 / 1024.0, 1)
     out["noc0_wr_kib"] = round(n0w_tot * 64.0 / 1024.0, 1)
     out["noc1_rd_kib"] = round(n1r_tot * 64.0 / 1024.0, 1)
@@ -430,7 +464,7 @@ class OobTrace:
       low, med, high = vals[0], vals[len(vals) // 2], vals[-1]
       skew = round(high / low, 2) if low else 1.0
       out["cyc_min"], out["cyc_med"], out["cyc_max"], out["skew"] = low, med, high, skew
-    out["diagnosis"] = self._diagnose(fpu_pct, stall_pct, n0_gbps, n1_gbps, skew)
+    out["diagnosis"] = self._diagnose(fpu_pct, sfpu_pct, unpack_pct, pack_pct, stall_pct, n0_gbps, n1_gbps, skew)
     if per_worker:
       out["cycles"] = cycles_map
       out["workers"] = workers_map
@@ -476,13 +510,17 @@ class OobTrace:
       a, b = s[lo], s[hi]
       bc = int(np.uint32(b["fpu_cyc"] - a["fpu_cyc"]))
       bf = int(np.uint32(b["fpu_act"] - a["fpu_act"]))
-      bs = int(np.uint32(b["instrn_val"] - a["instrn_val"]))
+      bun = int(np.uint32(b["unpack_act"] - a["unpack_act"]))
+      bpk = int(np.uint32(b["pack_act"] - a["pack_act"]))
+      bs = int(np.uint32(b["stall_act"] - a["stall_act"]))
       br = int(np.uint32(b["noc0_rd_w"] - a["noc0_rd_w"]))
       bw = int(np.uint32(b["noc1_wr_w"] - a["noc1_wr_w"]))
       rows.append({
         "t0_us": round((int(a["mtime"]) - t0_base) * 0.02, 1),
         "t1_us": round((int(b["mtime"]) - t0_base) * 0.02, 1),
         "fpu_pct": round(100.0 * bf / bc, 1) if bc else 0.0,
+        "unpack_pct": round(100.0 * bun / bc, 1) if bc else 0.0,
+        "pack_pct": round(100.0 * bpk / bc, 1) if bc else 0.0,
         "stall_pct": round(100.0 * bs / bc, 1) if bc else 0.0,
         "noc0_rd_kib": round(br * 64.0 / 1024.0, 1),
         "noc1_wr_kib": round(bw * 64.0 / 1024.0, 1),
@@ -533,32 +571,61 @@ class OobProfiler:
     self._noc_mode = int(noc_mode)
     self._live_pmc = bool(live_pmc)
     self._running = False
+    self._per_c: dict[int, list[int]] = {}
+    self._sfpu0: dict[int, tuple[int, int]] | None = None
     self.trace: OobTrace | None = None
     if self._clusters and self.tiles:
       self._configure()
 
+  def _snapshot_sfpu(self) -> dict[int, tuple[int, int]]:
+    # Idle read-only snapshot of hardware SFPU counter (sel=1 in FPU block) across all assigned tiles (~10 us).
+    w0 = self.card.workers[0]
+    for r in self.card.rects:
+      self.card.write32(r, 0xFFB1201C, 1 << 8)
+    _ = self.card.read32(w0, 0xFFB1201C)
+    for cid in self._clusters:
+      self.card.write32(X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid] + _OOB_CTRL_OFF, 3)
+    out: dict[int, tuple[int, int]] = {}
+    for cid in self._clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      until(f"X280 C{cid} OOB SFPU snap", lambda ct=ct, b=base: self.card.read32(ct, b + _OOB_CTRL_OFF) == 0 or None, 2.0)
+      tlist = self._per_c[cid]
+      if tlist:
+        raw = bytes(self.card.at(ct, base + _OOB_SNAP_OFF, "B")[:len(tlist) * 8])
+        vals = struct.unpack(f"<{len(tlist) * 2}I", raw)
+        for i, wid in enumerate(tlist):
+          out[wid] = (vals[2 * i], vals[2 * i + 1])
+    for r in self.card.rects:
+      self.card.write32(r, 0xFFB1201C, 0)
+    _ = self.card.read32(w0, 0xFFB1201C)
+    return out
+
   def _start_live_pmcs(self) -> None:
-    # Start Tensix hardware counter blocks once out-of-band (zero worker.bin involvement).
+    # Start all 5 Tensix hardware counter blocks once out-of-band (zero worker.bin involvement).
     # Mode register offsets: INSTRN=0x04, UNPACK=0x10, FPU=0x1C, L1=0x34, PACK=0xF4.
     for r in self.card.rects:
       regs = self.card.at(r, 0xFFB12000, "I")
       regs[0x68 // 4] = 0
+      regs[0x218 // 4] = regs[0x218 // 4] & ~0x70  # L1 bank 0
       for mode_off in (0x04, 0x10, 0x1C, 0x34, 0xF4):
         regs[mode_off // 4 - 1] = 0xFFFFFFFF
         regs[mode_off // 4] = 0
         regs[mode_off // 4 + 1] = 0
       regs[0x04 // 4] = 283 << 8  # INSTRN: ANY_THREAD_STALL
-      regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles
+      regs[0x10 // 4] = 7 << 8    # UNPACK: UNPACK0_BUSY_THREAD0
+      regs[0xF4 // 4] = 18 << 8   # PACK: PACKER_BUSY
+      regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles (SFPU read at idle start/stop)
+      regs[0x34 // 4] = 256 << 8  # L1: L1_0_UNPACKER_0_GRANT
       for ctrl_off in (0x08, 0x14, 0x20, 0x38, 0xF8):
         regs[ctrl_off // 4] = 1
 
   def _configure(self) -> None:
-    per_c: dict[int, list[int]] = {cid: [] for cid in self._clusters}
+    self._per_c = {cid: [] for cid in self._clusters}
     for i, wid in enumerate(self.tiles):
-      per_c[self._clusters[i % len(self._clusters)]].append(wid)
+      self._per_c[self._clusters[i % len(self._clusters)]].append(wid)
     for cid in self._clusters:
       ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
-      tlist = per_c[cid]
+      tlist = self._per_c[cid]
       if tlist:
         descs = [((wid << 16) | (self.card.workers[wid][1] << 6) | self.card.workers[wid][0]) for wid in tlist]
         raw_d = struct.pack(f"<{len(descs)}I", *descs)
@@ -578,8 +645,10 @@ class OobProfiler:
   def start(self) -> OobProfiler:
     if not self._clusters or not self.tiles:
       return self
+    self._sfpu0 = None
     if self._live_pmc and self._mode_code in (2, 3):
       self._start_live_pmcs()
+      self._sfpu0 = self._snapshot_sfpu()
     for cid in self._clusters:
       ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
       self.card.write32(ct, base + _OOB_CTRL_OFF + 0x18, 0)  # reset head
@@ -606,13 +675,21 @@ class OobProfiler:
         dt_us = max(dt_us, (t1 - t0) * 0.02)
       take = min(head, _OOB_RING_CAP)
       if take:
-        raw_ring = bytes(self.card.at(ct, base + _OOB_RING_OFF, "B")[:take * 64])
+        raw_ring = bytes(self.card.at(ct, base + _OOB_RING_OFF, "B")[:take * _OOB_DTYPE.itemsize])
         chunks.append(np.frombuffer(raw_ring, dtype=_OOB_DTYPE).copy())
+    sfpu_delta: dict[int, tuple[int, int]] | None = None
+    if self._sfpu0 is not None:
+      sfpu1 = self._snapshot_sfpu()
+      sfpu_delta = {
+        wid: ((sfpu1[wid][0] - c0) & 0xFFFFFFFF, (sfpu1[wid][1] - s0) & 0xFFFFFFFF)
+        for wid, (c0, s0) in self._sfpu0.items() if wid in sfpu1
+      }
+      self._sfpu0 = None
     self._running = False
     arr = np.concatenate(chunks) if chunks else np.empty(0, dtype=_OOB_DTYPE)
     if arr.size:
       arr = arr[np.argsort(arr["mtime"], kind="stable")]
-    self.trace = OobTrace(arr, total_captured, dt_us, self.tiles, self.mode)
+    self.trace = OobTrace(arr, total_captured, dt_us, self.tiles, self.mode, sfpu_snap=sfpu_delta)
     return self.trace
 
   def __enter__(self) -> OobProfiler:

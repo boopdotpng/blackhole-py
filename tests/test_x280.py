@@ -198,6 +198,8 @@ def test_x280_oob_profiler_and_symbolization(card):
     assert sm["samples_total"] > 1000
     assert sm["rate_khz"] > 5000.0  # > 5M samples/s across all 140 tiles
     assert sm["fpu_pct"] > 90.0
+    assert sm["unpack_pct"] > 50.0
+    assert "pack_pct" in sm and "sfpu_pct" in sm
     assert sm["noc0_rd_kib"] > 10000.0
     assert sm["noc1_wr_kib"] > 10000.0
     prog = g.launches[0][1]

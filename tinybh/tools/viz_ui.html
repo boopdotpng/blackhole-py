@@ -121,7 +121,7 @@ function renderList() {
   document.getElementById("list").innerHTML = ks.map(k => {
     const p = k.profile || {};
     const profLine = p.fpu_pct != null
-      ? `<div class="mut">FPU <b style="color:var(--ok)">${p.fpu_pct}%</b> · NoC ${(p.noc0_rd_gbps??0).toFixed(0)}/${(p.noc1_wr_gbps??0).toFixed(0)}G · ${p.skew??1}x</div>` : "";
+      ? `<div class="mut">FPU <b style="color:var(--ok)">${p.fpu_pct}%</b> SFPU ${p.sfpu_pct??0}% UNP ${p.unpack_pct??0}% · ${p.skew??1}x</div>` : "";
     return `<div class="card ${k.pid === sel ? "sel" : ""}" onclick="pick('${k.pid}')">
       <div class="row"><span class="name">${esc(k.name)}</span><span class="mut">${k.pid_short}</span></div>
       <div class="row mut"><span>${k.runs ? `${k.runs}x ${fmtUs(k.avg_us)}` : `${(k.compile_ms ?? 0).toFixed(1)}ms`}</span><span>${k.binary}B · ${k.l1_kib}K</span></div>
@@ -164,8 +164,8 @@ function renderDetail() {
     let html = "";
     if (p.samples_total) {
       html += `<div class="kpis">
-        <div class="kpi"><div class="kl">Live FPU Util</div><div class="kv" style="color:var(--ok)">${p.fpu_pct != null ? p.fpu_pct + "%" : "-"}</div><div class="ks">${esc(p.diagnosis || "")}</div></div>
-        <div class="kpi"><div class="kl">Thread Stall</div><div class="kv" style="color:var(--warn)">${p.stall_pct != null ? p.stall_pct + "%" : "-"}</div><div class="ks">ANY_THREAD_STALL</div></div>
+        <div class="kpi"><div class="kl">Live FPU / SFPU</div><div class="kv" style="color:var(--ok)">${p.fpu_pct != null ? p.fpu_pct + "%" : "-"} <span style="font-size:12px;color:var(--pur)">/ ${p.sfpu_pct != null ? p.sfpu_pct + "%" : "-"}</span></div><div class="ks">${esc(p.diagnosis || "")}</div></div>
+        <div class="kpi"><div class="kl">Unpack / Pack</div><div class="kv" style="color:var(--acc)">${p.unpack_pct ?? 0}% <span style="font-size:12px;color:var(--warn)">/ ${p.pack_pct ?? 0}%</span></div><div class="ks">Stall ${p.stall_pct ?? 0}% · L1 ${p.l1_grant_pct ?? 0}%</div></div>
         <div class="kpi"><div class="kl">NoC0 Read</div><div class="kv">${(p.noc0_rd_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc0_rd_kib ?? 0).toFixed(1)} KiB total</div></div>
         <div class="kpi"><div class="kl">NoC1 Write</div><div class="kv">${(p.noc1_wr_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc1_wr_kib ?? 0).toFixed(1)} KiB total</div></div>
         <div class="kpi"><div class="kl">Worker Skew</div><div class="kv">${p.skew ?? 1}x</div><div class="ks">${p.cyc_min ? `${(p.cyc_min/1e3).toFixed(0)}k..${(p.cyc_max/1e3).toFixed(0)}k cyc` : "-"}</div></div>
@@ -173,16 +173,16 @@ function renderDetail() {
       </div>`;
 
       if ((k.timeseries || []).length) {
-        const mxN0 = Math.max(...k.timeseries.map(b => b.noc0_rd_kib), 1);
-        const mxN1 = Math.max(...k.timeseries.map(b => b.noc1_wr_kib), 1);
-        html += `<div class="sec"><div class="sec-h"><span>Phase Time-Series (Tile 0)</span><span class="mut">live FPU · Stall · NoC0/1 traffic</span></div>` +
-          `<table><tr><th>Window</th><th>FPU%</th><th>Stall%</th><th>NoC0 Read</th><th>NoC1 Write</th><th>TRISC1 PC</th></tr>` +
+        html += `<div class="sec"><div class="sec-h"><span>Phase Time-Series (Tile 0)</span><span class="mut">live FPU · Unpack · Pack · Stall · NoC0/1 traffic</span></div>` +
+          `<table><tr><th>Window</th><th>FPU%</th><th>Unpack%</th><th>Pack%</th><th>Stall%</th><th>NoC0 Read</th><th>NoC1 Write</th><th>TRISC1 PC</th></tr>` +
           k.timeseries.map(b => `<tr>
             <td>${b.t0_us.toFixed(0)}..${b.t1_us.toFixed(0)}us</td>
-            <td><span class="meter ok"><i style="width:${Math.min(100,b.fpu_pct)}%"></i></span> ${b.fpu_pct.toFixed(1)}%</td>
-            <td><span class="meter warn"><i style="width:${Math.min(100,b.stall_pct)}%"></i></span> ${b.stall_pct.toFixed(1)}%</td>
-            <td><span class="meter"><i style="width:${Math.min(100,100*b.noc0_rd_kib/mxN0)}%"></i></span> ${b.noc0_rd_kib.toFixed(0)}K</td>
-            <td><span class="meter pur"><i style="width:${Math.min(100,100*b.noc1_wr_kib/mxN1)}%"></i></span> ${b.noc1_wr_kib.toFixed(0)}K</td>
+            <td><span class="meter ok" style="width:60px"><i style="width:${Math.min(100,b.fpu_pct)}%"></i></span> ${b.fpu_pct.toFixed(1)}%</td>
+            <td><span class="meter" style="width:54px"><i style="width:${Math.min(100,b.unpack_pct??0)}%"></i></span> ${(b.unpack_pct??0).toFixed(1)}%</td>
+            <td><span class="meter warn" style="width:48px"><i style="width:${Math.min(100,b.pack_pct??0)}%"></i></span> ${(b.pack_pct??0).toFixed(1)}%</td>
+            <td><span class="meter pur" style="width:48px"><i style="width:${Math.min(100,b.stall_pct??0)}%"></i></span> ${(b.stall_pct??0).toFixed(1)}%</td>
+            <td>${b.noc0_rd_kib.toFixed(0)}K</td>
+            <td>${b.noc1_wr_kib.toFixed(0)}K</td>
             <td>${esc(b.trisc1_pc)}</td>
           </tr>`).join("") + `</table></div>`;
       }
