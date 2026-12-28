@@ -6,10 +6,6 @@ const u16 dram_ports[DRAM_BANKS][3] = {
 };
 u32 dram_banks = DRAM_BANKS;
 
-COLD void noc_forget() {
-  for (auto &row : Q->fifo) for (auto &f : row) f.forget();
-}
-
 // SYS-1419: each DRAM bank endpoint belongs to one NoC (0 -> NoC0, 1 -> NoC1, 2 -> whichever needs it more).
 COLD void q_ports(u32 niu, u32 reads) {
   u32 half = (reads != 0) != niu ? 2u : niu;

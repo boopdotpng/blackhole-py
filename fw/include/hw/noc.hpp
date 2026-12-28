@@ -128,7 +128,7 @@ INLINE void q_reset(u32 niu) {
 }
 
 void noc_init(u32 niu);
-void noc_forget();
+INLINE void noc_forget() { for (auto &row : Q->fifo) for (auto &f : row) f.forget(); }
 void q_init(u32 niu);
 void q_ports(u32 niu, u32 reads);
 void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 size, u32 local);
