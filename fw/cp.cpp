@@ -87,10 +87,10 @@ constexpr u32 completion_columns(u32 active) { return (active + GRID_ROWS - 1) /
 
 auto &cache = *reinterpret_cast<ProgramCache *>(CP_CACHE_META);
 CodeSlots slots;
-u32 seq, target, workers, pmc_active;
+u32 seq, target, workers;
 
 // CP exclusively owns NoC0 MCAST_BUF. Its route survives code, descriptor,
-// GO and PMC writes. Only a change of worker count needs address translation.
+// and GO writes. Only a change of worker count needs address translation.
 u32 routed_workers;
 
 void broadcast_workers(u32 addr, u32 local, u32 size, u32 active) {
@@ -139,9 +139,6 @@ void exec(PacketView packet) {
   stage->flags = flags;
   stage->code_gen = slots.generation;
   stage->active = active;
-  stage->pmc_lo = ep.pmc_lo;
-  stage->pmc_hi = ep.pmc_hi;
-  if (ep.pmc_lo | ep.pmc_hi) pmc_active = active;
 
   u32 go = CP_GO_STAGE + parity * 16 + (STEP_EPOCH & 15u);
   write32(go, 0x80000000u | (seq << 1) | parity);
@@ -161,15 +158,6 @@ void exec(PacketView packet) {
 }
 
 void packet(PacketView p) {
-  if (pmc_active) {
-    WAIT_FAST(read32(CP_PMC_DONE) == pmc_active);
-    if (p.opcode() == PKT_TIMESTAMP) queue_packet(p.as<SyncPkt>(), CP_SCRATCH);
-    write32(CP_PMC_DONE, 0);
-    fence();
-    broadcast_workers(PMC_RELEASE, CP_PMC_RELEASE, 4, pmc_active);
-    pmc_active = 0;
-    if (p.opcode() == PKT_TIMESTAMP) return;
-  }
   if (p.opcode() == PKT_EXEC) return exec(p);
   if (p.opcode() != PKT_WAIT) drain_workers();
   queue_packet(p.as<SyncPkt>(), CP_SCRATCH);
@@ -185,11 +173,9 @@ extern "C" NORETURN cp_main() {
   u32 right = noc_coord(0) & 63u;
   workers = (right - 2) * GRID_ROWS - 2;
   routed_workers = 0;
-  seq = target = pmc_active = 0;
+  seq = target = 0;
   cache.reset();
   slots = {};
-  write32(CP_PMC_DONE, 0);
-  write32(CP_PMC_RELEASE, 1);
   write32(CP_CODE_GEN, 0);
   write32(CP_PROG_COUNT, 0);
   write32(CP_WORK_DONE, 0);

@@ -653,7 +653,7 @@ class Card:
                 f"  X280 DMA (8,3) WPTR={dm_h[0]} RPTR={dm_h[1]} TL={dm_h[2]} SYNC={dm_h[3]} READY={dm_h[8]} copies={st['dma_copy_count']} bytes={st['dma_bytes']}",
                 f"  X280 col_done: {' '.join(cols)} traps={st['traps']}"]
     else:
-      for name, core, counters in (("CP", self.cp, ("CP_WORK_DONE", "CP_PROG_COUNT", "CP_CODE_GEN", "CP_PMC_DONE")),
+      for name, core, counters in (("CP", self.cp, ("CP_WORK_DONE", "CP_PROG_COUNT", "CP_CODE_GEN")),
                                    ("DMA", self.dma, ("DMA_COPY_GO", "DMA_COPY_DONE", "DMA_PIPE_PROD", "DMA_PIPE_CONS"))):
         lines += [f"  {name} {core} {fields({k: read(core, a) for k, a in (('WPTR', abi.WPTR), ('RPTR', abi.WPTR + 4), ('READY', abi.READY))})}",
                   "    " + fields({k: read(core, getattr(abi, k)) for k in counters})]

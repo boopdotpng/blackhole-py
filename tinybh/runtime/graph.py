@@ -101,7 +101,7 @@ class _Stream:
       return 0
     return a + off
 
-  def add_exec(self, prog:Program, args:bytes|Sequence[Mem|int|Param], programs:dict[tuple[Card, int], Mem], pmc_addr:int=0):
+  def add_exec(self, prog:Program, args:bytes|Sequence[Mem|int|Param], programs:dict[tuple[Card, int], Mem]):
     active = prog.cores or len(self.card.workers)
     if active > len(self.card.workers): raise ValueError(f"{prog.name} needs {active} cores, {self.card.name} has {len(self.card.workers)}")
     ends = prog.scratch or (prog.l1_end,) * active
@@ -114,7 +114,7 @@ class _Stream:
     lib = programs[key]
     arg_bytes, rel = _pack_args(args)
     if len(arg_bytes) > abi.ARG_BYTES: raise ValueError(f"{prog.name} kernargs {len(arg_bytes)} B > {abi.ARG_BYTES} B")
-    start = self.pkt("IIQIIQQ", abi.PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), 0, prog.pid, pmc_addr,
+    start = self.pkt("IIQIIQQ", abi.PKT_EXEC, len(arg_bytes), lib.addr, len(prog.image), 0, prog.pid, 0,
                      size=40 + len(arg_bytes)) + 40
     self.blob[start:start + len(arg_bytes)] = arg_bytes
     self.patches.extend((start + off, n, fmt, aoff, bnd) for off, n, fmt, aoff, bnd in rel)
@@ -232,8 +232,8 @@ class CompiledQueue:
         raise ValueError("LINK needs a matched pair of cards with identical worker counts, transfer sizes and rounds")
     self.programs, keys = {}, [(op.card, op.queue) for op in ops]
     self.streams = {k: _Stream(k[0]) for k in dict.fromkeys(keys)}
-    self.last, self.viz_level = dict.fromkeys(self.cards, 0), int(VIZ.value)
-    timed_cnt = collections.Counter(op.card for op in ops if op.timed or self.viz_level >= 1)
+    self.last, self.viz = dict.fromkeys(self.cards, 0), bool(VIZ.value)
+    timed_cnt = collections.Counter(op.card for op in ops if op.timed or self.viz)
     self.slots = {c: c.alloc_host(16 * timed_cnt[c]) for c in self.cards if timed_cnt[c]}
     self._stamps, slot_pos, deps = [], dict.fromkeys(self.cards, 0), _Deps(keys)
     def _accesses(op:_Op):
@@ -250,20 +250,12 @@ class CompiledQueue:
       for (_, other), t in waits[i].items():
         off = q.pkt("IIIII", abi.PKT_WAIT, abi.SYNC_LOCAL, abi.QUEUE_SYNC, 0, 0) + 16
         q.sync_patches.append((off, "cp" if other == "compute" else "dma", sig_num[t]))
-      pmc_addr = 0
-      if want_ts := (op.timed or self.viz_level >= 1):
-        sl, off, pmc_buf, pmc_names = self.slots[c], slot_pos[c], None, ()
+      if want_ts := (op.timed or self.viz):
+        sl, off = self.slots[c], slot_pos[c]
         slot_pos[c] += 16
-        if self.viz_level == 2 and op.kind == "exec":
-          from tinybh.tools import pmc
-          if not (pmc_names := getattr(c, "_pmc_names", ())):
-            pmc_names = pmc.configure(c)
-            setattr(c, "_pmc_names", pmc_names)
-          pmc_buf = c.alloc_host((op.payload[0].cores or len(c.workers)) * pmc.row_bytes(pmc_names))
-          pmc_addr = pmc_buf.addr
-        self._stamps.append((op, c, off // 8, pmc_buf, pmc_names))
+        self._stamps.append((op, c, off // 8))
         q.pkt("IIQI", abi.PKT_TIMESTAMP, 0, sl.addr + off, 0)
-      if op.kind == "exec": q.add_exec(*op.payload, self.programs, pmc_addr=pmc_addr)
+      if op.kind == "exec": q.add_exec(*op.payload, self.programs)
       elif op.kind == "cpu_call": q.add_cpu_call(*op.payload)
       elif op.kind == "shard":
         dst, groups = op.payload
@@ -289,14 +281,14 @@ class CompiledQueue:
       q.signals.append(q.pkt("IIIII", abi.PKT_SIGNAL, 0, abi.QUEUE_TL, c.dma_hi if end_q == "compute" else c.cp_hi, 0) + 16)
       q.signals.append(q.pkt("IIQI", abi.PKT_SIGNAL, 0, c.timeline.addr, 0) + 16)
     for q in self.streams.values(): q.finish()
-    if self.viz_level >= 1 and self._kernels:
+    if self.viz and self._kernels:
       from tinybh.tools.viz import record_graph_precision
       record_graph_precision(self)
 
   @property
   def stamps(self) -> list[tuple[str, Card, int]]:
     """Timed operation descriptors recorded during compilation (`(name, card, slot_index)`)."""
-    return [(op.name, c, q) for op, c, q, _, _ in self._stamps if op.timed]
+    return [(op.name, c, q) for op, c, q in self._stamps if op.timed]
 
   def run(self, patches:dict[str, Any]|None=None, *, wait:bool=False) -> None:
     """Patch any runtime `Param`/`Variable` values, submit command streams to all cards, and optionally wait for completion."""
@@ -310,10 +302,10 @@ class CompiledQueue:
       if any(q.l1_ends): c.check_l1(q.l1_ends, "graph replay")
       q.patch(int(c.tl[1]), c.cp_sync, c.dma_sync, patches)
     oob_profs: dict[Card, Any] = {}
-    if self.viz_level >= 3:
+    if self.viz:
       from tinybh.x280 import OobProfiler
       for c in self.cards:
-        if getattr(c, "_x280_win", None) is not None:
+        if getattr(c, "_x280_win", None) is not None and any(op.card is c and op.kind == "exec" for op in self.ops):
           if (prof := getattr(c, "_viz_oob", None)) is None:
             prof = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
             setattr(c, "_viz_oob", prof)
@@ -329,27 +321,27 @@ class CompiledQueue:
       c.cp_sync, c.dma_sync = (c.cp_sync + ncp) & 0xffffffff, (c.dma_sync + ndma) & 0xffffffff
     for q in self.streams.values():
       if q.feeds: q.feed()
-    if wait or self.viz_level >= 1:
+    if wait or self.viz:
       for c in self.cards: c.sync()
     oob_traces = {c: prof.stop() for c, prof in oob_profs.items()}
-    if self.viz_level >= 1 and self._stamps:
+    if self.viz and self._stamps:
       from tinybh.tools.viz import record_event, record_raw_program, record_x280
-      for op, c, qidx, pbuf, pnames in self._stamps:
+      for op, c, qidx in self._stamps:
         mv = self.slots[c].host.view(fmt="Q").mv
         t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
         prog = op.payload[0] if op.kind == "exec" else None
         if prog is not None: record_raw_program(prog, grid=c.grid, if_missing=True)
+        oob_dict = None
+        if prog is not None and c in oob_traces:
+          tr = oob_traces[c]
+          sub = tr.slice_time(t0 // 27, t1 // 27)
+          if sub.n_samples < 2: sub = tr
+          oob_dict = sub.to_dict(prog=prog, per_worker=True)
         record_event(c.name, op.kind, op.name, prog.pid if prog else 0, (prog.cores or len(c.workers)) if prog else 0,
-                     (t1 - t0) / abi.WALL_CLOCK_HZ, pnames, bytes(pbuf.host[:pbuf.nbytes]) if pbuf is not None else b"",
-                     start_us=t0 / abi.WALL_CLOCK_HZ, queue=op.queue)
+                     (t1 - t0) / abi.WALL_CLOCK_HZ, oob=oob_dict, start_us=t0 / abi.WALL_CLOCK_HZ, queue=op.queue)
       for c in self.cards:
         if getattr(c, "_x280_win", None) is not None:
-          first_prog = next((op.payload[0] for op, oc, _, _, _ in self._stamps if oc is c and op.kind == "exec"), None)
-          oob_dict = None
-          if c in oob_traces:
-            oob_dict = oob_traces[c].to_dict(prog=first_prog)
-            oob_dict["name"] = first_prog.name if first_prog is not None else "queue"
-          record_x280(c.name, c.x280_stats(), c.x280_profile(256), oob=oob_dict)
+          record_x280(c.name, c.x280_stats(), c.x280_profile(256))
 
   def timings_us(self) -> list[tuple[str, float]]:
     """Sync all cards and return `(op_name, elapsed_microseconds)` for every `timed=True` operation."""

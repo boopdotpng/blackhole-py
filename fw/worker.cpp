@@ -30,7 +30,7 @@ extern char brisc_ret[], ncrisc_entry[], ncrisc_ret[], trisc0_entry[], trisc1_en
 #include "worker_services.hpp"
 
 // ============================================================================
-// Resident 5-RISC worker runtime, Tensix reset, column barrier, and PMC
+// Resident 5-RISC worker runtime, Tensix reset, and column barrier
 // ============================================================================
 
 namespace {
@@ -65,43 +65,6 @@ INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo, u32 cp_coo
   while (noc_ctrl_busy(niu, WRITE_BUF)) {}
   c->ret.mid = 0;
   c->set_write_vc();
-}
-
-COLD void pmc_run(const DispatchSlot *slot) {
-  u32 command = slot ? 2u : 1u;
-  static constexpr u8 controls[] = {8, 0x14, 0x20, 0x38, 0xF8};
-  #pragma clang loop unroll(disable)
-  for (u8 off : controls) {
-    u32 addr = PERF_DEBUG + off;
-    write32(addr, 0);
-    write32(addr, command);
-  }
-  fence();
-  if (!slot) return;
-  u32 cp = read32(CP_NOC), ep = read32(STEP_EPOCH);
-  if (cp == ((3u << 6) | 8u)) {
-    x280_notify(0, WRITE_STAGE + 32, ep, X280_PMC_DONE_LO + read32(CORE_ID) * 16u, cp);
-  } else {
-    noc_issue_atomic(0, CP_PMC_DONE, cp);
-  }
-  WAIT_FAST(read32(PMC_RELEASE));
-  write32(PMC_RELEASE, 0);
-  u32 n = read32(PMC_TABLE), active = slot->active;
-  if (n >= PMC_BYTES / 4) n = active = 0;
-  for (u32 i = 0; i < n; i++) {
-    u32 field = read32(PMC_TABLE + 4 + 4 * i);
-    u32 mode = PERF_DEBUG + (field & 255u), out = PERF_DEBUG + 0x100 + ((field >> 8) & 255u);
-    u32 select = (field >> 16) << 8, left = 1024;
-    write32(mode, select);
-    while (read32(mode) != select && --left) {}
-    if (!left) { active = 0; break; }
-    write32(PMC_ROW + 4 * i, read32(out));
-  }
-  u32 bytes = (4 * n + 4 + 63u) & ~63u;
-  write32(PMC_ROW + bytes - 4, active);
-  readback(PMC_ROW + bytes - 4);
-  u32 lo = slot->pmc_lo, addr = lo + read32(CORE_ID) * bytes;
-  noc_write(addr, slot->pmc_hi + (addr < lo), PMC_ROW, bytes);
 }
 
 __attribute__((noinline)) void reset_shared() {
@@ -205,7 +168,6 @@ NORETURN brisc_launch() {
     invalidate_icache();
     readback(CFG_RISCV_IC_INVALIDATE);
   }
-  if (slot->pmc_lo | slot->pmc_hi) pmc_run(nullptr);
   if (!(slot->flags & PROG_DMA_ONLY)) {
     u32 go = slot_addr | new_code(slot, TRISC_CODE_GEN);
     for (u32 i = 0; i < 3; i++) write32(pcbuf(i), go);
@@ -261,7 +223,6 @@ NORETURN brisc_done() {
     for (u32 i = 0; i < 3; i++) readback(pcbuf(i));
   }
   WAIT_FAST(read32(NCRISC_GO) == 0);
-  if (slot->pmc_lo | slot->pmc_hi) pmc_run(slot);
   if (tensix) for (u32 i = 0; i < 3; i++) write32(pcbuf(i), 0);
   volatile u32 *fire = leader ? arm(COL_DONE, leader) : nullptr;
   zero_ctrl(ctrl);

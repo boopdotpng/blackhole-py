@@ -28,17 +28,16 @@ inline constexpr u32 FW_SEND = WORKER_BASE + 0x10, FW_DMA = WORKER_BASE + 0x14, 
 inline constexpr u32 WORKER_ABI_OFF = 0x1C, RECT_ALL = 1u << 25;
 constexpr u32 tile_addr(u32 coord) { return (1u << 30) | coord; }
 
-// Dispatch slots, write staging, CB control, PMC, and 2 x 32 KiB ping-pong program slots.
+// Dispatch slots, write staging, CB control, and 2 x 32 KiB ping-pong program slots.
 inline constexpr u32 DISPATCH_SLOT0 = 0x4A00, DISPATCH_SLOT_BYTES = 0x200, SLOT_ARGS = 0x40;
 inline constexpr u32 ARG_BYTES = DISPATCH_SLOT_BYTES - SLOT_ARGS;
 inline constexpr u32 WRITE_STAGE = 0x4E00, WRITE_STAGE_SIZE = 0x200, KERNEL_CTRL = 0x5000, CTRL_MAX = 0xC00;
-inline constexpr u32 PMC_TABLE = 0x5C00, PMC_RELEASE = 0x5DF0, PMC_ROW = 0x5E00, PMC_BYTES = 448;
 inline constexpr u32 PROG_SLOT0 = 0x6000, PROG_SLOT_BYTES = 0x8000, PROG_SLOTS = 2, PROG_HDR_BYTES = 64;
 inline constexpr u32 DATA_BASE = PROG_SLOT0 + PROG_SLOTS * PROG_SLOT_BYTES;
 inline constexpr u32 PROG_DMA_ONLY = 1u << 0, SLOT_NEW_CODE = 1u << 1, PROG_READ_PORTS = 1u << 2, PROG_EXCHANGE = 1u << 3;
 
 struct DispatchSlot {
-  u32 pc[5], ctrl, flags, code_gen, active, pmc_lo, pmc_hi, pad[5], args[ARG_BYTES / 4];
+  u32 pc[5], ctrl, flags, code_gen, active, pad[7], args[ARG_BYTES / 4];
 };
 struct ProgramHdr {
   u32 entry[5], ctrl, active, flags, exchange[2], reserved[6];
@@ -53,7 +52,7 @@ inline constexpr u32 QUEUE_READY = 0xA0, QUEUE_ABI = 0xA4;
 inline constexpr u32 QUEUE_DEPTH = 64, QUEUE_ENTRY_BYTES = 16, PKT_BYTES = 32;
 
 inline constexpr u32 CP_BRISC_BASE = 0x200, CP_SCRATCH = 0x4000, CP_WORK_DONE = 0x4080, CP_PROG_COUNT = 0x4090;
-inline constexpr u32 CP_CODE_GEN = 0x4094, CP_GO_STAGE = 0x40A0, CP_PMC_DONE = 0x40C0, CP_PMC_RELEASE = 0x40D0;
+inline constexpr u32 CP_CODE_GEN = 0x4094, CP_GO_STAGE = 0x40A0;
 inline constexpr u32 CP_SLOT_STAGE = 0x4200, CP_RING = 0x5000, CP_CMDBUF_STAGE = 0x6000, CP_CMDBUF_CHUNK = 0x4000;
 inline constexpr u32 CP_CACHE_META = 0xA000, CP_CACHE = 0xC000;
 
@@ -74,14 +73,12 @@ inline constexpr u32 X280_CTRL_OFF     = 0x080000u;
 inline constexpr u32 X280_CP_STATE_OFF = X280_CTRL_OFF + 0x0000u;
 inline constexpr u32 X280_DMA_STATE_OFF= X280_CTRL_OFF + 0x0100u;
 inline constexpr u32 X280_COL_DONE_OFF = X280_CTRL_OFF + 0x0200u;
-inline constexpr u32 X280_PMC_DONE_OFF = X280_CTRL_OFF + 0x0300u;
 inline constexpr u32 X280_CP_RING_OFF  = X280_CTRL_OFF + 0x1000u;
 inline constexpr u32 X280_DMA_RING_OFF = X280_CTRL_OFF + 0x1400u;
 inline constexpr u32 X280_STATS_OFF    = X280_CTRL_OFF + 0x1800u;
 inline constexpr u32 X280_PROF_OFF     = 0x090000u;
 inline constexpr u32 X280_PROF_CAP     = 4096u;
 inline constexpr u32 X280_COL_DONE_LO  = 0x2E000000u + X280_COL_DONE_OFF;
-inline constexpr u32 X280_PMC_DONE_LO  = 0x2E000000u + X280_PMC_DONE_OFF;
 inline constexpr u32 X280_CP_HI_TAG    = (1u << 30) | (3u << 6) | 8u;         // (8,3) CP queue
 inline constexpr u32 X280_DMA_HI_TAG   = (1u << 30) | (1u << 29) | (3u << 6) | 8u; // (8,3) DMA queue
 
@@ -92,7 +89,7 @@ inline constexpr u32 CPU_OP_CUSTOM = 2;
 
 // Wire views alias the aligned u32 staging buffer directly to avoid copies.
 struct [[gnu::may_alias]] ExecPkt {
-  u32 opcode, arg_bytes, prog_lo, prog_hi, prog_bytes, pad, id_lo, id_hi, pmc_lo, pmc_hi, payload[6];
+  u32 opcode, arg_bytes, prog_lo, prog_hi, prog_bytes, pad, id_lo, id_hi, reserved0, reserved1, payload[6];
 };
 struct [[gnu::may_alias]] SyncPkt { u32 opcode, flags, addr_lo, addr_hi, value, reserved[3]; };
 struct [[gnu::may_alias]] CopyPkt { u32 opcode, flags, dst_lo, dst_hi, src_lo, src_hi, bytes, reserved; };
@@ -133,8 +130,8 @@ constexpr u32 link_work(u32 i)      { return LINK_BOX + 0x100 + 16 * i; }
 static_assert(QUEUE_ABI + 4 <= DMA_COPY_DESC);
 static_assert(SEND_STAGE + QN * 16 <= EXCHANGE_STAGE && EXCHANGE_STAGE + 32 <= DISPATCH_SLOT0);
 static_assert(DISPATCH_SLOT0 + 2 * DISPATCH_SLOT_BYTES == WRITE_STAGE);
-static_assert(WRITE_STAGE + WRITE_STAGE_SIZE == KERNEL_CTRL && KERNEL_CTRL + CTRL_MAX == PMC_TABLE);
-static_assert(PMC_ROW + PMC_BYTES <= PROG_SLOT0 && CP_SLOT_STAGE + 2 * DISPATCH_SLOT_BYTES <= CP_RING);
+static_assert(WRITE_STAGE + WRITE_STAGE_SIZE == KERNEL_CTRL && KERNEL_CTRL + CTRL_MAX <= PROG_SLOT0);
+static_assert(CP_SLOT_STAGE + 2 * DISPATCH_SLOT_BYTES <= CP_RING);
 static_assert(CP_RING + QUEUE_DEPTH * QUEUE_ENTRY_BYTES <= CP_CMDBUF_STAGE);
 static_assert(CP_CMDBUF_STAGE + CP_CMDBUF_CHUNK <= CP_CACHE_META);
 static_assert(DMA_RING + QUEUE_DEPTH * QUEUE_ENTRY_BYTES <= DMA_CMDBUF_STAGE);

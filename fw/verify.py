@@ -18,7 +18,7 @@ def check_abi(cxx):
     "SyncPkt": "opcode flags addr_lo addr_hi value",
     "CopyPkt": "opcode flags dst_lo dst_hi src_lo src_hi bytes",
     "LinkPkt": "opcode flags addr_lo addr_hi bytes coord",
-    "ExecPkt": "opcode arg_bytes prog_lo prog_hi prog_bytes pad id_lo id_hi pmc_lo pmc_hi payload",
+    "ExecPkt": "opcode arg_bytes prog_lo prog_hi prog_bytes pad id_lo id_hi reserved0 reserved1 payload",
   }.items():
     for i, field in enumerate(fields.split()): checks[f"offsetof({typename}, {field})"] = i * 4
   source = '#include "abi.hpp"\n'

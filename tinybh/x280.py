@@ -331,6 +331,18 @@ class OobTrace:
   def per_tile_khz(self) -> float:
     return self.rate_khz / max(1, len(self.tiles))
 
+  def slice_time(self, t0_mtime: int, t1_mtime: int) -> OobTrace:
+    """Return a sub-trace restricted to `[t0_mtime, t1_mtime]` (50 MHz CLINT mtime ticks)."""
+    if not self.samples.size:
+      return self
+    m = self.samples["mtime"]
+    # Pad +/- 25 ticks (0.5 us) to capture boundary counter endpoints cleanly
+    lo = int(np.searchsorted(m, max(0, int(t0_mtime) - 25), side="left"))
+    hi = int(np.searchsorted(m, int(t1_mtime) + 25, side="right"))
+    sub = self.samples[lo:hi]
+    dur = max(0.0, (t1_mtime - t0_mtime) * 0.02)
+    return OobTrace(sub, int(sub.shape[0]), dur if dur > 0 else self.duration_us, self.tiles, self.mode)
+
   def _slice(self, tile_id: int | None = None, *, kernel_only: bool = False) -> np.ndarray:
     s = self.samples
     if tile_id is not None:
@@ -341,8 +353,19 @@ class OobTrace:
         s = s[mask]
     return s
 
-  def summary(self, *, tile_id: int | None = None, kernel_only: bool = True) -> dict[str, Any]:
-    """Compute live FPU%, stall%, NoC0/NoC1 KiB & GB/s, and sampling rate."""
+  @staticmethod
+  def _diagnose(fpu_pct: float | None, stall_pct: float | None, n0_gbps: float, n1_gbps: float, skew: float) -> str:
+    notes = []
+    if fpu_pct is not None:
+      if fpu_pct >= 70.0: notes.append(f"FPU-bound ({fpu_pct:.1f}%)")
+      elif n0_gbps + n1_gbps >= 200.0: notes.append(f"NoC/DRAM-bound ({n0_gbps + n1_gbps:.0f} GB/s)")
+      elif stall_pct is not None and stall_pct >= 40.0 and fpu_pct < 40.0: notes.append(f"Stall-bound ({stall_pct:.1f}%)")
+      elif fpu_pct < 20.0: notes.append("DMA/sync/launch-bound")
+    if skew >= 1.25: notes.append(f"worker skew {skew:.2f}x")
+    return " · ".join(notes) or "balanced"
+
+  def summary(self, *, tile_id: int | None = None, kernel_only: bool = True, per_worker: bool = False) -> dict[str, Any]:
+    """Compute live FPU%, stall%, NoC0/NoC1 KiB & GB/s, per-worker skew, and sampling rate."""
     out: dict[str, Any] = {
       "mode": self.mode,
       "n_tiles": len(self.tiles),
@@ -352,35 +375,65 @@ class OobTrace:
       "rate_khz": round(self.rate_khz, 1),
       "per_tile_khz": round(self.per_tile_khz, 2),
     }
+    if not self.samples.size:
+      return out
     tids = (tile_id,) if tile_id is not None else tuple(sorted(set(int(x) for x in self.samples["tile_id"])))
     if not tids:
       return out
     fpu_cyc_tot = fpu_act_tot = stall_tot = 0
     n0r_tot = n0w_tot = n1r_tot = n1w_tot = 0
     active_us_max = 0.0
+    cycles_map: dict[int, int] = {}
+    workers_map: dict[int, dict[str, Any]] = {}
     for tid in tids:
       s = self._slice(tid, kernel_only=kernel_only)
       if s.shape[0] < 2:
         continue
-      active_us_max = max(active_us_max, float(s["mtime"][-1] - s["mtime"][0]) * 0.02)
-      fpu_cyc_tot += int(np.uint32(s["fpu_cyc"][-1] - s["fpu_cyc"][0]))
-      fpu_act_tot += int(np.uint32(s["fpu_act"][-1] - s["fpu_act"][0]))
-      stall_tot += int(np.uint32(s["instrn_val"][-1] - s["instrn_val"][0]))
-      n0r_tot += int(np.uint32(s["noc0_rd_w"][-1] - s["noc0_rd_w"][0]))
-      n0w_tot += int(np.uint32(s["noc0_wr_w"][-1] - s["noc0_wr_w"][0]))
-      n1r_tot += int(np.uint32(s["noc1_rd_w"][-1] - s["noc1_rd_w"][0]))
-      n1w_tot += int(np.uint32(s["noc1_wr_w"][-1] - s["noc1_wr_w"][0]))
+      dt_w = float(s["mtime"][-1] - s["mtime"][0]) * 0.02
+      active_us_max = max(active_us_max, dt_w)
+      fc = int(np.uint32(s["fpu_cyc"][-1] - s["fpu_cyc"][0]))
+      fa = int(np.uint32(s["fpu_act"][-1] - s["fpu_act"][0]))
+      st = int(np.uint32(s["instrn_val"][-1] - s["instrn_val"][0]))
+      n0r = int(np.uint32(s["noc0_rd_w"][-1] - s["noc0_rd_w"][0]))
+      n0w = int(np.uint32(s["noc0_wr_w"][-1] - s["noc0_wr_w"][0]))
+      n1r = int(np.uint32(s["noc1_rd_w"][-1] - s["noc1_rd_w"][0]))
+      n1w = int(np.uint32(s["noc1_wr_w"][-1] - s["noc1_wr_w"][0]))
+      fpu_cyc_tot += fc; fpu_act_tot += fa; stall_tot += st
+      n0r_tot += n0r; n0w_tot += n0w; n1r_tot += n1r; n1w_tot += n1w
+      if fc > 0:
+        cycles_map[tid] = fc
+        if per_worker:
+          workers_map[tid] = {
+            "cycles": fc,
+            "fpu_pct": round(100.0 * fa / fc, 1),
+            "stall_pct": round(100.0 * st / fc, 1),
+            "noc0_rd_kib": round(n0r * 64.0 / 1024.0, 1),
+            "noc1_wr_kib": round(n1w * 64.0 / 1024.0, 1),
+          }
     out["active_us"] = round(active_us_max, 2)
-    if fpu_cyc_tot > 0:
-      out["fpu_pct"] = round(100.0 * fpu_act_tot / fpu_cyc_tot, 2)
-      out["stall_pct"] = round(100.0 * stall_tot / fpu_cyc_tot, 2)
-    out["noc0_rd_kib"] = round(n0r_tot * 64.0 / 1024.0, 2)
-    out["noc0_wr_kib"] = round(n0w_tot * 64.0 / 1024.0, 2)
-    out["noc1_rd_kib"] = round(n1r_tot * 64.0 / 1024.0, 2)
-    out["noc1_wr_kib"] = round(n1w_tot * 64.0 / 1024.0, 2)
-    if active_us_max > 0:
-      out["noc0_rd_gbps"] = round((n0r_tot * 64.0) / (active_us_max * 1e3), 2)
-      out["noc1_wr_gbps"] = round((n1w_tot * 64.0) / (active_us_max * 1e3), 2)
+    fpu_pct = round(100.0 * fpu_act_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
+    stall_pct = round(100.0 * stall_tot / fpu_cyc_tot, 1) if fpu_cyc_tot > 0 else None
+    if fpu_pct is not None:
+      out["fpu_pct"] = fpu_pct
+      out["stall_pct"] = stall_pct
+    out["noc0_rd_kib"] = round(n0r_tot * 64.0 / 1024.0, 1)
+    out["noc0_wr_kib"] = round(n0w_tot * 64.0 / 1024.0, 1)
+    out["noc1_rd_kib"] = round(n1r_tot * 64.0 / 1024.0, 1)
+    out["noc1_wr_kib"] = round(n1w_tot * 64.0 / 1024.0, 1)
+    n0_gbps = round((n0r_tot * 64.0) / (active_us_max * 1e3), 2) if active_us_max > 0 else 0.0
+    n1_gbps = round((n1w_tot * 64.0) / (active_us_max * 1e3), 2) if active_us_max > 0 else 0.0
+    out["noc0_rd_gbps"] = n0_gbps
+    out["noc1_wr_gbps"] = n1_gbps
+    skew = 1.0
+    if cycles_map:
+      vals = sorted(cycles_map.values())
+      low, med, high = vals[0], vals[len(vals) // 2], vals[-1]
+      skew = round(high / low, 2) if low else 1.0
+      out["cyc_min"], out["cyc_med"], out["cyc_max"], out["skew"] = low, med, high, skew
+    out["diagnosis"] = self._diagnose(fpu_pct, stall_pct, n0_gbps, n1_gbps, skew)
+    if per_worker:
+      out["cycles"] = cycles_map
+      out["workers"] = workers_map
     return out
 
   def pc_hotspots(
@@ -437,10 +490,10 @@ class OobTrace:
       })
     return rows
 
-  def to_dict(self, prog: Any = None, *, tile_id: int | None = None, buckets: int = 8) -> dict[str, Any]:
+  def to_dict(self, prog: Any = None, *, tile_id: int | None = None, buckets: int = 8, per_worker: bool = True) -> dict[str, Any]:
     tid = self.tiles[0] if (tile_id is None and self.tiles) else (tile_id or 0)
     return {
-      "summary": self.summary(tile_id=tile_id),
+      "summary": self.summary(tile_id=tile_id, per_worker=per_worker),
       "hotspots": self.pc_hotspots(prog=prog, tile_id=tile_id),
       "timeseries": self.timeseries(tile_id=tid, buckets=buckets),
     }
@@ -485,18 +538,19 @@ class OobProfiler:
       self._configure()
 
   def _start_live_pmcs(self) -> None:
-    from tinybh.tools import pmc
+    # Start Tensix hardware counter blocks once out-of-band (zero worker.bin involvement).
+    # Mode register offsets: INSTRN=0x04, UNPACK=0x10, FPU=0x1C, L1=0x34, PACK=0xF4.
     for r in self.card.rects:
       regs = self.card.at(r, 0xFFB12000, "I")
       regs[0x68 // 4] = 0
-      for mode_off, _ in pmc.BLOCKS.values():
+      for mode_off in (0x04, 0x10, 0x1C, 0x34, 0xF4):
         regs[mode_off // 4 - 1] = 0xFFFFFFFF
         regs[mode_off // 4] = 0
         regs[mode_off // 4 + 1] = 0
       regs[0x04 // 4] = 283 << 8  # INSTRN: ANY_THREAD_STALL
       regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles
-      for off in (8, 0x14, 0x20, 0x38, 0xF8):
-        regs[off // 4] = 1
+      for ctrl_off in (0x08, 0x14, 0x20, 0x38, 0xF8):
+        regs[ctrl_off // 4] = 1
 
   def _configure(self) -> None:
     per_c: dict[int, list[int]] = {cid: [] for cid in self._clusters}

@@ -236,7 +236,7 @@ struct X280Ctrl {
   QueueHdr cp;                             // +0x0000
   QueueHdr dma;                            // +0x0100
   volatile u32 col_done[16 * 4];           // +0x0200 (16 cols x 16B stride)
-  volatile u32 pmc_done[144 * 4];          // +0x0300 (144 workers x 16B stride -> +0x0C00)
+  u8 pad_to_aux[0x900];                    // +0x0300..+0x0BFF
   volatile u64 aux_done[4 * 2];            // +0x0C00 (4 clusters x 16B stride: C1=+0x0C10, C2=+0x0C20, C3=+0x0C30)
   u8 pad_to_ring[0x400 - 64];              // +0x0C40..+0x0FFF
   RingEntry cp_ring[QUEUE_DEPTH];          // +0x1000
@@ -248,7 +248,6 @@ struct X280Ctrl {
 static_assert(offsetof(X280Ctrl, cp) == 0x0000);
 static_assert(offsetof(X280Ctrl, dma) == 0x0100);
 static_assert(offsetof(X280Ctrl, col_done) == 0x0200);
-static_assert(offsetof(X280Ctrl, pmc_done) == 0x0300);
 static_assert(offsetof(X280Ctrl, cp_ring) == 0x1000);
 static_assert(offsetof(X280Ctrl, dma_ring) == 0x1400);
 static_assert(offsetof(X280Ctrl, stats) == 0x1800);
@@ -821,7 +820,7 @@ static void cp_loop() {
   g_cp_dram.init(CP_DRAM_TLB0, 1u);
 
   u32 workers = c->stats.n_workers ? c->stats.n_workers : 140u;
-  u32 seq = 0, last_ep = 0, last_cols = 0, pmc_active = 0, pmc_ep = 0;
+  u32 seq = 0, last_ep = 0, last_cols = 0;
 
   auto drain_workers = [&]() {
     if (!last_cols) return;
@@ -833,19 +832,6 @@ static void cp_loop() {
     c->stats.cp_wait_ticks = c->stats.cp_wait_ticks + (rd_mtime() - tw0);
     c->stats.cp_work_done = c->stats.cp_work_done + last_cols;
     last_cols = 0;
-  };
-
-  auto drain_pmc = [&](const SyncPkt *ts_pkt) {
-    if (!pmc_active) return;
-    for (u32 i = 0; i < pmc_active; i++) {
-      while (c->pmc_done[i * 4u] != pmc_ep) cpu_pause();
-    }
-    fence_all();
-    if (ts_pkt) exec_sync(*ts_pkt, &c->cp, g_cp_host);
-    g_mcast.route(pmc_active);
-    g_mcast.bcast_u32(PMC_RELEASE, 1u);
-    fence_ow();
-    pmc_active = 0;
   };
 
   c->cp.rptr = 0; c->cp.tl = 0; c->cp.sync = 0;
@@ -887,14 +873,6 @@ static void cp_loop() {
         }
         if (sz > n - at) break; // straddles staging window; refetch from off
 
-        if (pmc_active) {
-          if (op == PKT_TIMESTAMP) {
-            drain_pmc(&pv.as<SyncPkt>());
-            at += sz; off += sz; continue;
-          }
-          drain_pmc(nullptr);
-        }
-
         if (op == PKT_EXEC) {
           u64 t0 = rd_mtime();
           const auto &ep = pv.as<ExecPkt>();
@@ -928,8 +906,6 @@ static void cp_loop() {
           stage->flags = flags;
           stage->code_gen = g_slots.generation;
           stage->active = active;
-          stage->pmc_lo = ep.pmc_lo;
-          stage->pmc_hi = ep.pmc_hi;
 
           // Push DispatchSlot (aligned to 64B so RVV 64B stores hit full 14.4 GB/s!)
           u32 slot_bytes = (SLOT_ARGS + args + 63u) & ~63u;
@@ -945,7 +921,6 @@ static void cp_loop() {
 
           last_ep = go_val;
           last_cols = (active + GRID_ROWS - 1u) / GRID_ROWS;
-          if (ep.pmc_lo | ep.pmc_hi) { pmc_active = active; pmc_ep = go_val; }
           u64 t1 = rd_mtime();
           c->stats.cp_exec_count = c->stats.cp_exec_count + 1u;
           c->stats.cp_launch_ticks = c->stats.cp_launch_ticks + (t1 - t0);

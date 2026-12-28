@@ -1,8 +1,7 @@
-"""Offline compiler trace visualization, PMC v2 decoding, and graph precision tracking tests."""
+"""Offline compiler trace visualization, X280 OOB profiling, and graph precision tracking tests."""
 from __future__ import annotations
 
 import json
-import struct
 
 import pytest
 
@@ -10,7 +9,7 @@ import tinybh as bh
 from tinybh import dtypes
 from tinybh.helpers import Context
 from tinybh.runtime import Mem, P150, Queue
-from tinybh.tools import pmc, viz
+from tinybh.tools import viz
 
 
 def _act_args(n): return bh.Buffer((n, 16, 16), dtypes.bf16), bh.Buffer((1, 16, 16))
@@ -53,7 +52,7 @@ def test_offline_compiler_passes_and_html():
   assert [s["name"] for s in vk.stages] == ["trace", "select", "place", "streams", "emit"]
   assert {"bits_off", "ops"} <= set(vk.stats["precision"])
 
-  data = {"version": 4, "level": 1, "kernels": dict(viz._KERNELS), "events": [], "markers": []}
+  data = {"version": 5, "kernels": dict(viz._KERNELS), "events": [], "x280": {}}
   rows = viz._group_rows(data)
   overview = viz.render_overview(rows)
   for token in ("Offline compiler trace", "_attention", "prec"): assert token in overview
@@ -70,32 +69,55 @@ def test_offline_compiler_passes_and_html():
   assert json.loads(html[start:html.index(";\nconst COLORS", start)])["meta"]["kernel_count"] == 2
 
 
-def test_pmc_v2_decoding_and_grid(tmp_path):
-  with Context(VIZ=2):
+def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
+  with Context(VIZ=1):
     p = _activate.lower(*_act_args(11))
-    names, _ = pmc.selection(0, "")
-    row_words = pmc.row_bytes(names) // 4
-    cols = {n: i for i, n in enumerate(names)}
-    buf = bytearray()
-    for wid in range(4):
-      vals, cyc = [0] * row_words, 1000 + wid * 250
-      for name, idx in cols.items():
-        if name.endswith("_CYCLES"): vals[idx] = cyc
-      vals[cols["FPU"]], vals[cols["SFPU"]], vals[cols["PACKER_BUSY"]], vals[-1] = int(cyc * 0.72), int(cyc * 0.15), int(cyc * 0.30), 1
-      buf += struct.pack(f"<{row_words}I", *vals)
-    viz.record_event("TT0", "exec", "_activate", p.binary.pid, 4, 12.5, names, bytes(buf), start_us=100.0, queue="compute")
+    oob = {
+      "summary": {
+        "mode": "full", "n_tiles": 4, "samples_total": 4000, "samples_retained": 4000,
+        "duration_us": 200.0, "active_us": 195.0, "rate_khz": 20000.0, "per_tile_khz": 5000.0,
+        "fpu_pct": 82.5, "stall_pct": 14.0, "noc0_rd_kib": 512.0, "noc0_wr_kib": 0.0,
+        "noc1_rd_kib": 0.0, "noc1_wr_kib": 128.0, "noc0_rd_gbps": 2.6, "noc1_wr_gbps": 0.65,
+        "cyc_min": 1000, "cyc_med": 1375, "cyc_max": 1750, "skew": 1.75,
+        "diagnosis": "FPU-bound (82.5%) · worker skew 1.75x",
+        "cycles": {0: 1000, 1: 1250, 2: 1500, 3: 1750},
+        "workers": {w: {"cycles": 1000 + w * 250, "fpu_pct": 80.0 + w, "stall_pct": 14.0,
+                        "noc0_rd_kib": 128.0, "noc1_wr_kib": 32.0} for w in range(4)},
+      },
+      "hotspots": {
+        "BRISC": [{"pc": "0x0358", "pct": 40.0, "count": 400, "asm": "0x0358  [fw/worker]"}],
+        "NCRISC": [], "TRISC0": [],
+        "TRISC1": [{"pc": "0x6bf8", "pct": 65.0, "count": 650, "asm": "0x6bf8  addi t6, t6, 1"}],
+        "TRISC2": [],
+      },
+      "timeseries": [
+        {"t0_us": 0.0, "t1_us": 100.0, "fpu_pct": 81.0, "stall_pct": 15.0, "noc0_rd_kib": 256.0, "noc1_wr_kib": 0.0, "trisc1_pc": "0x6bf8"},
+        {"t0_us": 100.0, "t1_us": 195.0, "fpu_pct": 84.0, "stall_pct": 13.0, "noc0_rd_kib": 256.0, "noc1_wr_kib": 128.0, "trisc1_pc": "0x6cd8"},
+      ],
+    }
+    viz.record_event("TT0", "exec", "_activate", p.binary.pid, 4, 12.5, oob=oob, start_us=100.0, queue="compute")
+    viz.record_x280("TT0", {"khz": 1750000, "n_workers": 140, "cp_exec_count": 1, "cp_launch_us": 1.0,
+                            "cp_code_us": 0.5, "cp_wait_us": 12.0, "dma_copy_count": 0, "dma_bytes": 0,
+                            "cpu_call_count": 0, "cpu_call_us": 0.0}, [])
 
   out = tmp_path / "trace.pkl"
-  viz.save(out, level=2)
+  viz.save(out)
   loaded = viz.load(out)
-  rows = viz._group_rows(loaded, per_worker=True)
-  m = rows[0]["pmc"]
-  assert m["FPU"] == pytest.approx(72.0, abs=0.5)
-  assert m["SFPU"] == pytest.approx(15.0, abs=0.5)
-  assert (len(rows), m["cyc_min"], m["cyc_max"], m["skew"], len(rows[0]["workers"])) == (1, 1000, 1750, 1.75, 4)
-  assert "FPU-bound" in m["diagnosis"] and "worker skew" in m["diagnosis"]
+  rows = viz._group_rows(loaded)
+  pr = rows[0]["profile"]
+  assert pr["fpu_pct"] == pytest.approx(82.5)
+  assert (len(rows), pr["cyc_min"], pr["cyc_max"], pr["skew"], len(rows[0]["workers"])) == (1, 1000, 1750, 1.75, 4)
+  assert "FPU-bound" in pr["diagnosis"] and "worker skew" in pr["diagnosis"]
+
+  overview = viz.render_overview(rows, loaded["x280"])
+  for tok in ("FPU%", "82.5%", "1.75x", "X280 (TT0)"): assert tok in overview
+  detail = viz.render_detail(rows[0], grid=True)
+  for tok in ("Live 5-RISC PC Hotspots", "Phase Time-Series", "Worker FPU% Grid", "addi t6, t6, 1"): assert tok in detail
+
   payload = viz.build_payload(loaded)
-  assert (payload["meta"]["has_pmc"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, "compute", 0.0)
+  assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "compute", 0.0)
+  html = viz.render_html(loaded)
+  assert "Profile (X280 OOB)" in html and "addi t6, t6, 1" in html
 
 
 def test_viz_graph_precision_detects_cross_kernel_intermediate():

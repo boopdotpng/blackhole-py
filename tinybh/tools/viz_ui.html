@@ -1,19 +1,20 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Blackhole VIZ</title>
 <style>
-:root { --bg:#0b0e14; --bg2:#121722; --bg3:#1a2233; --bd:#263148; --fg:#dce6f5; --mut:#7f91b0; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+:root { --bg:#0b0e14; --bg2:#121722; --bg3:#1a2233; --bd:#263148; --fg:#dce6f5; --mut:#7f91b0; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --pur:#a78bfa; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 * { box-sizing:border-box; }
 html,body { height:100%; margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 -apple-system,BlinkMacSystemFont,Inter,sans-serif; overflow:hidden; }
 button,input { font:12px var(--mono); color:var(--fg); background:var(--bg3); border:1px solid var(--bd); border-radius:4px; padding:4px 8px; }
 button { cursor:pointer; } button.active { background:#1c314d; border-color:var(--acc); color:#fff; }
 .app { display:flex; flex-direction:column; height:100vh; }
-.top { display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--bg2); border-bottom:1px solid var(--bd); font:12px var(--mono); }
+.top { display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--bg2); border-bottom:1px solid var(--bd); font:12px var(--mono); flex-wrap:wrap; }
 .top b { color:#fff; } .mut { color:var(--mut); } .sp { flex:1; }
+.pill { padding:2px 7px; border-radius:99px; background:var(--bg3); border:1px solid var(--bd); font:11px var(--mono); color:var(--acc); }
 .tl { padding:6px 12px; background:var(--bg2); border-bottom:1px solid var(--bd); }
 .tl-bar { display:flex; height:22px; gap:1px; background:var(--bg); border:1px solid var(--bd); border-radius:4px; overflow:hidden; }
 .tl-seg { height:100%; cursor:pointer; min-width:2px; opacity:.85; } .tl-seg:hover,.tl-seg.sel { opacity:1; outline:1px solid #fff; }
 .main { display:flex; flex:1; min-height:0; }
-.side { width:290px; flex:0 0 290px; background:var(--bg2); border-right:1px solid var(--bd); overflow:auto; padding:6px; display:flex; flex-direction:column; gap:5px; }
+.side { width:300px; flex:0 0 300px; background:var(--bg2); border-right:1px solid var(--bd); overflow:auto; padding:6px; display:flex; flex-direction:column; gap:5px; }
 .card { padding:7px 9px; border:1px solid var(--bd); border-radius:5px; background:var(--bg3); cursor:pointer; font:11px var(--mono); }
 .card.sel { border-color:var(--acc); background:#142238; }
 .row { display:flex; justify-content:space-between; gap:6px; }
@@ -27,16 +28,30 @@ button { cursor:pointer; } button.active { background:#1c314d; border-color:var(
 .bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
 pre { margin:0; padding:10px; background:var(--bg2); border:1px solid var(--bd); border-radius:5px; font:12px/1.45 var(--mono); overflow:auto; white-space:pre; }
 .add { color:var(--ok); } .del { color:var(--bad); }
-.grid { display:grid; gap:3px; margin-top:8px; font:10px var(--mono); }
-.cell { padding:4px 3px; text-align:center; border-radius:3px; background:var(--bg2); border:1px solid var(--bd); }
-table { border-collapse:collapse; width:100%; font:12px var(--mono); margin-top:8px; }
-th,td { padding:4px 8px; border-bottom:1px solid var(--bd); text-align:right; } th:first-child,td:first-child { text-align:left; }
-.meter { height:8px; background:var(--bg3); border-radius:4px; overflow:hidden; width:140px; display:inline-block; vertical-align:middle; }
+.kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:8px; margin-bottom:12px; }
+.kpi { background:var(--bg2); border:1px solid var(--bd); border-radius:6px; padding:8px 10px; font-family:var(--mono); }
+.kpi .kl { font-size:10px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+.kpi .kv { font-size:17px; font-weight:700; color:#fff; margin-top:2px; }
+.kpi .ks { font-size:10px; color:var(--mut); margin-top:2px; }
+.sec { margin-top:14px; }
+.sec-h { display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; font:12px var(--mono); color:#fff; font-weight:600; }
+.grid { display:grid; gap:3px; margin-top:6px; font:10px var(--mono); }
+.cell { padding:4px 2px; text-align:center; border-radius:3px; background:var(--bg2); border:1px solid var(--bd); }
+table { border-collapse:collapse; width:100%; font:12px var(--mono); margin-top:4px; }
+th,td { padding:4px 8px; border-bottom:1px solid var(--bd); text-align:right; }
+th:first-child,td:first-child { text-align:left; }
+th { color:var(--mut); font-weight:500; font-size:11px; }
+.meter { height:8px; background:var(--bg3); border-radius:4px; overflow:hidden; width:110px; display:inline-block; vertical-align:middle; }
 .meter i { display:block; height:100%; background:var(--acc); }
+.meter.ok i { background:var(--ok); } .meter.warn i { background:var(--warn); } .meter.pur i { background:var(--pur); }
+.asm { text-align:left !important; color:#c8d9f0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:520px; }
+.hs-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:8px; }
+.hs-box { background:var(--bg2); border:1px solid var(--bd); border-radius:6px; padding:8px 10px; }
+.hs-title { font:11px var(--mono); font-weight:700; color:var(--acc); margin-bottom:4px; }
 </style></head>
 <body><div class="app">
   <div class="top">
-    <b>BLACKHOLE // VIZ</b><span id="meta" class="mut"></span><span class="sp"></span>
+    <b>BLACKHOLE // VIZ</b><span id="meta" class="mut"></span><span id="x280pill" class="pill" style="display:none"></span><span class="sp"></span>
     <input id="q" placeholder="filter kernels..." oninput="renderList()">
     <button id="reload" onclick="loadTrace()">Reload</button>
   </div>
@@ -48,9 +63,9 @@ th,td { padding:4px 8px; border-bottom:1px solid var(--bd); text-align:right; } 
         <div id="ktitle" style="font:15px var(--mono);font-weight:700"></div>
         <div id="ksub" class="mut" style="font:11px var(--mono);margin-top:3px"></div>
         <div class="tabs">
-          <button class="tab active" data-t="stages" onclick="setTab('stages')">Stages</button>
+          <button class="tab" data-t="prof" onclick="setTab('prof')">Profile (X280 OOB)</button>
+          <button class="tab" data-t="stages" onclick="setTab('stages')">Stages</button>
           <button class="tab" data-t="disasm" onclick="setTab('disasm')">Disasm</button>
-          <button class="tab" data-t="prof" onclick="setTab('prof')">Profile / PMC</button>
         </div>
       </div>
       <div id="pane" class="pane"></div>
@@ -60,7 +75,8 @@ th,td { padding:4px 8px; border-bottom:1px solid var(--bd); text-align:right; } 
 <script>
 const EMBEDDED_DATA = __TINYBH_VIZ_DATA__;
 const COLORS = ["#38bdf8","#a78bfa","#34d399","#fb923c","#f472b6","#fbbf24","#2dd4bf","#60a5fa"];
-let D = null, sel = null, tab = "stages", stageIdx = 0, showDiff = false, asmIdx = 0, asmQ = "";
+const ROLES = ["BRISC","NCRISC","TRISC0","TRISC1","TRISC2"];
+let D = null, sel = null, tab = "prof", stageIdx = 0, showDiff = false, asmIdx = 0, asmQ = "", gridMode = "fpu";
 const esc = s => String(s).replace(/[&<>]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;" }[c]));
 const fmtUs = u => u == null ? "-" : u < 1000 ? u.toFixed(1) + "us" : (u / 1000).toFixed(2) + "ms";
 const colorFor = s => COLORS[[...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 0) % COLORS.length];
@@ -70,9 +86,18 @@ async function loadTrace() {
   if (EMBEDDED_DATA) document.getElementById("reload").style.display = "none";
   const m = D.meta;
   document.getElementById("meta").textContent =
-    `${m.offline ? "offline" : "VIZ=" + m.level} · ${m.kernel_count} kernels` +
+    `${m.offline ? "offline" : "VIZ=1"} · ${m.kernel_count} kernels` +
     (m.event_count ? ` · ${m.event_count} runs · ${fmtUs(m.total_us)}` : ` · compile ${m.total_compile_ms.toFixed(1)}ms`);
+  const x280El = document.getElementById("x280pill");
+  const xDevs = Object.entries(D.x280 || {});
+  if (xDevs.length && xDevs[0][1].stats) {
+    const [dev, info] = xDevs[0], st = info.stats;
+    x280El.style.display = "";
+    x280El.textContent = `X280 ${dev} · ${(st.khz/1000).toFixed(0)} MHz · ${st.n_workers}w · launch ${fmtUs(st.cp_launch_us)} · cpu_calls ${st.cpu_call_count}`;
+  } else x280El.style.display = "none";
   sel = D.kernels[0]?.pid || null;
+  tab = m.offline ? "stages" : "prof";
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === tab));
   renderTimeline(); renderList(); renderDetail();
 }
 
@@ -94,12 +119,13 @@ function renderList() {
   const q = document.getElementById("q").value.trim().toLowerCase();
   const ks = D.kernels.filter(k => !q || k.name.toLowerCase().includes(q) || k.pid_short.includes(q));
   document.getElementById("list").innerHTML = ks.map(k => {
-    const p = k.pmc || {};
-    const pmcLine = p.cyc_max ? `<div class="mut">FPU ${p.FPU ?? "-"}% SFPU ${p.SFPU ?? "-"}% skew ${p.skew ?? "-"}x</div>` : "";
+    const p = k.profile || {};
+    const profLine = p.fpu_pct != null
+      ? `<div class="mut">FPU <b style="color:var(--ok)">${p.fpu_pct}%</b> · NoC ${(p.noc0_rd_gbps??0).toFixed(0)}/${(p.noc1_wr_gbps??0).toFixed(0)}G · ${p.skew??1}x</div>` : "";
     return `<div class="card ${k.pid === sel ? "sel" : ""}" onclick="pick('${k.pid}')">
       <div class="row"><span class="name">${esc(k.name)}</span><span class="mut">${k.pid_short}</span></div>
       <div class="row mut"><span>${k.runs ? `${k.runs}x ${fmtUs(k.avg_us)}` : `${(k.compile_ms ?? 0).toFixed(1)}ms`}</span><span>${k.binary}B · ${k.l1_kib}K</span></div>
-      ${pmcLine}</div>`;
+      ${profLine}</div>`;
   }).join("");
 }
 
@@ -130,39 +156,83 @@ function renderDetail() {
     if (!k.disasm.length) { pane.innerHTML = "<pre>(no emitted binary)</pre>"; return; }
     asmIdx = Math.min(asmIdx, k.disasm.length - 1);
     const t = k.disasm[asmIdx];
-    const btns = k.disasm.map((d, i) => `<button class="${i === asmIdx ? "active" : ""}" onclick="asmIdx=${i};renderDetail()">${esc(d.name)} (${d.size}B)</button>`).join("");
+    const btns = k.disasm.map((d, i) => `<button class="${i === asmIdx ? "active" : ""}" onclick="asmIdx=${i};renderDetail()">${esc(d.name)}</button>`).join("");
     const lines = asmQ ? t.src.split("\n").filter(l => l.toLowerCase().includes(asmQ)).join("\n") : t.src;
     pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span><input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div><pre>${esc(lines)}</pre>`;
   } else {
-    const p = k.pmc || {}, evs = D.events.filter(e => e.pid === k.pid);
+    const p = k.profile || {}, evs = D.events.filter(e => e.pid === k.pid);
     let html = "";
-    if (p.cyc_max) {
-      const bars = D.meta.pmc_short.filter(n => n in p).map(n =>
-        `<tr><td>${esc(n)}</td><td><span class="meter"><i style="width:${Math.min(100, p[n])}%"></i></span></td><td>${p[n]}%</td></tr>`).join("");
-      html += `<div><b>PMC</b> · cycles min ${p.cyc_min.toLocaleString()} / med ${p.cyc_med.toLocaleString()} / max ${p.cyc_max.toLocaleString()} · skew ${p.skew}x · ${esc(p.diagnosis || "")}</div>`;
-      html += `<table><tr><th>Counter</th><th>Util</th><th>%</th></tr>${bars}</table>`;
-      const cycs = Object.entries(k.cycles || {});
-      if (cycs.length) {
-        const mx = Math.max(...cycs.map(([, v]) => v)) || 1, nr = k.grid_rows, nc = k.grid_cols;
+    if (p.samples_total) {
+      html += `<div class="kpis">
+        <div class="kpi"><div class="kl">Live FPU Util</div><div class="kv" style="color:var(--ok)">${p.fpu_pct != null ? p.fpu_pct + "%" : "-"}</div><div class="ks">${esc(p.diagnosis || "")}</div></div>
+        <div class="kpi"><div class="kl">Thread Stall</div><div class="kv" style="color:var(--warn)">${p.stall_pct != null ? p.stall_pct + "%" : "-"}</div><div class="ks">ANY_THREAD_STALL</div></div>
+        <div class="kpi"><div class="kl">NoC0 Read</div><div class="kv">${(p.noc0_rd_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc0_rd_kib ?? 0).toFixed(1)} KiB total</div></div>
+        <div class="kpi"><div class="kl">NoC1 Write</div><div class="kv">${(p.noc1_wr_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc1_wr_kib ?? 0).toFixed(1)} KiB total</div></div>
+        <div class="kpi"><div class="kl">Worker Skew</div><div class="kv">${p.skew ?? 1}x</div><div class="ks">${p.cyc_min ? `${(p.cyc_min/1e3).toFixed(0)}k..${(p.cyc_max/1e3).toFixed(0)}k cyc` : "-"}</div></div>
+        <div class="kpi"><div class="kl">X280 OOB Rate</div><div class="kv">${((p.rate_khz ?? 0)/1000).toFixed(1)}M/s</div><div class="ks">${p.samples_total.toLocaleString()} samps · ${p.per_tile_khz ?? 0} kHz/tile</div></div>
+      </div>`;
+
+      if ((k.timeseries || []).length) {
+        const mxN0 = Math.max(...k.timeseries.map(b => b.noc0_rd_kib), 1);
+        const mxN1 = Math.max(...k.timeseries.map(b => b.noc1_wr_kib), 1);
+        html += `<div class="sec"><div class="sec-h"><span>Phase Time-Series (Tile 0)</span><span class="mut">live FPU · Stall · NoC0/1 traffic</span></div>` +
+          `<table><tr><th>Window</th><th>FPU%</th><th>Stall%</th><th>NoC0 Read</th><th>NoC1 Write</th><th>TRISC1 PC</th></tr>` +
+          k.timeseries.map(b => `<tr>
+            <td>${b.t0_us.toFixed(0)}..${b.t1_us.toFixed(0)}us</td>
+            <td><span class="meter ok"><i style="width:${Math.min(100,b.fpu_pct)}%"></i></span> ${b.fpu_pct.toFixed(1)}%</td>
+            <td><span class="meter warn"><i style="width:${Math.min(100,b.stall_pct)}%"></i></span> ${b.stall_pct.toFixed(1)}%</td>
+            <td><span class="meter"><i style="width:${Math.min(100,100*b.noc0_rd_kib/mxN0)}%"></i></span> ${b.noc0_rd_kib.toFixed(0)}K</td>
+            <td><span class="meter pur"><i style="width:${Math.min(100,100*b.noc1_wr_kib/mxN1)}%"></i></span> ${b.noc1_wr_kib.toFixed(0)}K</td>
+            <td>${esc(b.trisc1_pc)}</td>
+          </tr>`).join("") + `</table></div>`;
+      }
+
+      const hs = k.hotspots || {};
+      if (ROLES.some(r => (hs[r] || []).length)) {
+        html += `<div class="sec"><div class="sec-h"><span>Live 5-RISC PC Hotspots (Symbolized)</span><span class="mut">zero-overhead OOB sampling</span></div><div class="hs-grid">` +
+          ROLES.map(r => {
+            const list = hs[r] || [];
+            if (!list.length) return "";
+            return `<div class="hs-box"><div class="hs-title">${r}</div><table>` +
+              list.slice(0, 5).map(h => `<tr><td style="width:92px"><span class="meter" style="width:46px"><i style="width:${Math.min(100,h.pct)}%"></i></span> ${h.pct.toFixed(1)}%</td><td class="asm" title="${esc(h.asm)}">${esc(h.asm)}</td></tr>`).join("") +
+              `</table></div>`;
+          }).join("") + `</div></div>`;
+      }
+
+      const ws = k.workers || {};
+      const wkeys = Object.keys(ws);
+      if (wkeys.length) {
+        const nr = k.grid_rows, nc = k.grid_cols;
+        const mxC = Math.max(...wkeys.map(id => ws[id].cycles || 0), 1);
         let cells = "";
         for (let y = 0; y < nr; y++) for (let x = 0; x < nc; x++) {
-          const v = k.cycles[String(x * nr + y)];
-          const a = v ? (0.15 + 0.7 * (v / mx)).toFixed(2) : 0;
-          cells += `<div class="cell" style="${v ? `background:rgba(56,189,248,${a})` : "opacity:.3"}">${v ? (v / 1000).toFixed(1) + "k" : "."}</div>`;
+          const id = String(x * nr + y), wm = ws[id];
+          if (!wm) { cells += `<div class="cell" style="opacity:.25">.</div>`; continue; }
+          const frac = gridMode === "fpu" ? Math.min(1, (wm.fpu_pct || 0) / 100) : Math.min(1, (wm.cycles || 0) / mxC);
+          const col = gridMode === "fpu" ? `rgba(52,211,153,${(0.15 + 0.7 * frac).toFixed(2)})` : `rgba(56,189,248,${(0.15 + 0.7 * frac).toFixed(2)})`;
+          const txt = gridMode === "fpu" ? `${wm.fpu_pct.toFixed(0)}%` : `${(wm.cycles/1000).toFixed(0)}k`;
+          const tip = `w${id} (${x},${y}): FPU ${wm.fpu_pct}%, stall ${wm.stall_pct}%, ${(wm.cycles/1000).toFixed(1)}k cyc, NoC0 rd ${wm.noc0_rd_kib}K, NoC1 wr ${wm.noc1_wr_kib}K`;
+          cells += `<div class="cell" style="background:${col}" title="${esc(tip)}">${txt}</div>`;
         }
-        html += `<div style="margin-top:12px"><b>Worker Cycle Grid (${nc}x${nr})</b></div><div class="grid" style="grid-template-columns:repeat(${nc},1fr)">${cells}</div>`;
+        html += `<div class="sec"><div class="sec-h"><span>Worker Grid (${nc}x${nr})</span><span>` +
+          `<button class="${gridMode==='fpu'?'active':''}" onclick="gridMode='fpu';renderDetail()">FPU %</button> ` +
+          `<button class="${gridMode==='cyc'?'active':''}" onclick="gridMode='cyc';renderDetail()">Cycles</button></span></div>` +
+          `<div class="grid" style="grid-template-columns:repeat(${nc},1fr)">${cells}</div></div>`;
       }
-    } else html += `<div class="mut">No VIZ=2 hardware PMC data recorded for this kernel.</div>`;
+    } else {
+      html += `<div class="mut">No on-device X280 OOB profile captured for this entry (run on silicon with VIZ=1).</div>`;
+    }
+
     if (evs.length) {
-      html += `<div style="margin-top:12px"><b>Launches (${evs.length})</b></div><table><tr><th>#</th><th>Device</th><th>Queue</th><th>Start</th><th>Elapsed</th></tr>` +
-        evs.map(e => `<tr><td>${e.idx}</td><td>${esc(e.device)}</td><td>${esc(e.queue)}</td><td>${fmtUs(e.start_us)}</td><td>${fmtUs(e.elapsed_us)}</td></tr>`).join("") + `</table>`;
+      html += `<div class="sec"><div class="sec-h"><span>Launches (${evs.length})</span></div><table><tr><th>#</th><th>Device</th><th>Queue</th><th>Start</th><th>Elapsed</th></tr>` +
+        evs.map(e => `<tr><td>${e.idx}</td><td>${esc(e.device)}</td><td>${esc(e.queue)}</td><td>${fmtUs(e.start_us)}</td><td>${fmtUs(e.elapsed_us)}</td></tr>`).join("") + `</table></div>`;
     }
     if (k.precision) {
       const pr = k.precision;
-      html += `<div style="margin-top:12px"><b>Precision</b> · bits_off=${pr.bits_off} · avoidable_err=${pr.avoidable_err.toExponential(2)} · hazards=${pr.hazard_count}</div>` +
+      html += `<div class="sec"><div class="sec-h"><span>Precision Audit</span><span class="mut">bits_off=${pr.bits_off} · avoidable_err=${pr.avoidable_err.toExponential(2)} · hazards=${pr.hazard_count}</span></div>` +
         `<table><tr><th>Op</th><th>Unit</th><th>Kind</th><th>Bits off</th><th>Origin</th></tr>` +
         pr.ops.filter(o => o.bits_off > 0 || (o.quirks || []).some(q => q.severity === "hazard")).map(o =>
-          `<tr><td>#${o.op_id}</td><td>${esc(o.unit)}</td><td>${esc(o.kind)}</td><td>${o.bits_off.toFixed(2)}</td><td>${esc(o.short_origin || o.origin)}</td></tr>`).join("") + `</table>`;
+          `<tr><td>#${o.op_id}</td><td>${esc(o.unit)}</td><td>${esc(o.kind)}</td><td>${o.bits_off.toFixed(2)}</td><td>${esc(o.short_origin || o.origin)}</td></tr>`).join("") + `</table></div>`;
     }
     pane.innerHTML = html;
   }
