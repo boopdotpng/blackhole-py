@@ -47,7 +47,6 @@ class VizEvent:
 
 _KERNELS: dict[int, VizKernel] = {}
 _EVENTS: list[VizEvent] = []
-_MARKERS: list[tuple[str, int]] = []
 _REGISTERED, _LEVEL = False, 0
 
 def viz_path() -> str: return os.getenv("VIZ_OUT", DEFAULT_VIZ_PATH)
@@ -64,7 +63,7 @@ def save(path: str | Path, *, level: int | None = None):
   p = Path(path)
   p.parent.mkdir(parents=True, exist_ok=True)
   with open(p, "wb") as f:
-    pickle.dump({"version": 4, "level": level or _LEVEL or int(VIZ.value) or 1, "kernels": dict(_KERNELS), "events": list(_EVENTS), "markers": list(_MARKERS)}, f)
+    pickle.dump({"version": 4, "level": level or _LEVEL or int(VIZ.value) or 1, "kernels": dict(_KERNELS), "events": list(_EVENTS)}, f)
 
 def load(path: str | Path | None = None) -> dict[str, Any]:
   with open(path or viz_path(), "rb") as f: return pickle.load(f)
@@ -76,14 +75,9 @@ def _ensure_hook():
     _REGISTERED = True
     atexit.register(_flush)
 
-def profile_marker(name: str):
-  if VIZ:
-    _ensure_hook()
-    _MARKERS.append((name, len(_EVENTS)))
-
 def reset():
   global _LEVEL
-  _KERNELS.clear(); _EVENTS.clear(); _MARKERS.clear(); _LEVEL = 0
+  _KERNELS.clear(); _EVENTS.clear(); _LEVEL = 0
 
 def _format_streams(p) -> str:
   if p.streams is None: return p.summary()
@@ -120,10 +114,6 @@ def record_raw_program(prog, *, grid=None, assembly=None, if_missing: bool = Fal
                  (1 << prog.cores) - 1 if prog.cores > 0 else -1, g.cols, g.rows, (), dict(compile_ms=0.0, stage_ms={}))
   _KERNELS[prog.pid] = vk
   return vk
-
-def record_kernel(kernel: VizKernel):
-  _ensure_hook()
-  _KERNELS[kernel.pid] = kernel
 
 def record_graph_precision(graph) -> None:
   if not VIZ or not getattr(graph, "_kernels", None): return

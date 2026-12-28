@@ -216,10 +216,6 @@ def transpose4(*xs: LaneExpr) -> tuple[LaneExpr, ...]:
 def _bin_op(op: str, a: LaneExpr, b: LaneExpr) -> LaneExpr:
   return a + b if op == "add" else maximum(a, b) if op == "max" else LBinary(op, a, b, a.dtype)
 
-def fold_cols(x: LaneExpr, op: str) -> LaneExpr:
-  for n in (1, 2, 4): x = _bin_op(op, x, functools.reduce(lambda y, _: ror8(y), range(n), x))
-  return x
-
 def fold_rows(x: LaneExpr, op: str, rows: int = 4) -> LaneExpr:
   ts = transpose4(x, x, x, x)
   if rows <= 1: return ts[0]
@@ -234,10 +230,6 @@ def lreg(n: int, dtype: DType = dtypes.float32) -> LaneExpr:
 def lane() -> LaneExpr: return LSf("lane", (), dtypes.int32)
 def lane_row() -> LaneExpr: return LSf("lane_row", (), dtypes.int32)
 def lane_col() -> LaneExpr: return LSf("lane_col", (), dtypes.int32)
-
-def tile_idx():
-  i = lane()
-  return i >> 4, i & 15
 
 def lut6_regs(slopes: Sequence[float], offsets: Sequence[float]) -> dict[int, int]:
   def half(v: float) -> int:
@@ -362,8 +354,6 @@ _UNARY_MATH: dict[str, Callable[[LaneExpr], LaneExpr]] = {
 
 def expand_lanes(roots: Sequence[LaneExpr]) -> list[LaneExpr]:
   return map_lanes(roots, lambda u, go: go(_UNARY_MATH[u.op](u.x)) if isinstance(u, LUnary) and dtypes.is_float(u.dtype) and u.op in _UNARY_MATH else u)
-
-def expand_lane(root: LaneExpr) -> LaneExpr: return expand_lanes((root,))[0]
 
 # **** Immediates ****
 

@@ -106,9 +106,6 @@ class RInst:
     if self.op in _R_TBL: return f"{self.op} {self.rd}, {self.rs1}, {self.rs2}"
     return f"{self.op} rd={self.rd} rs1={self.rs1} rs2={self.rs2} imm={self.imm}"
 
-def render_asm(insts:list[RInst]) -> str:
-  return "\n".join(i.render() if i.op == "label" else "  " + i.render() for i in insts)
-
 class _FirmwareCalls:
   __slots__ = ("_b",)
   def __init__(self, b:RV32Builder): self._b = b

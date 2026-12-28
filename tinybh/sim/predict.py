@@ -1,6 +1,5 @@
 from __future__ import annotations
 import ctypes, struct, subprocess
-from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -24,17 +23,6 @@ def build_library(out: Path | None = None) -> Path:
     subprocess.run(["g++", "-O3", "-march=native", "-ffast-math", "-funroll-loops", "-shared", "-fPIC", str(src), "-o", str(lib)], check=True)
   return lib
 
-@dataclass(frozen=True)
-class Trial:
-  workload: str
-  candidate: str
-  model: str
-  cycles: float
-  measured_cycles: int | None = None
-  def relative_to(self, baseline: Trial) -> float:
-    if (self.model, self.workload) != (baseline.model, baseline.workload): raise ValueError("different model, compiler or workload")
-    return self.cycles / baseline.cycles
-
 class Predictor:
   def __init__(self, weights: str | Path, library: str | Path | None = None):
     raw = Path(weights).read_bytes()
@@ -54,8 +42,6 @@ class Predictor:
     nodes, roles, weights, edges, efeats, glob = encoded
     return float(self._fn(self.weights, self.hidden, self.depth, self.rel_dim, len(nodes), nodes, roles, weights, len(edges), edges, efeats, glob))
   def cycles(self, p, *, params: dict[str, int] | None = None) -> float: return self._run(encode(p, params=params))
-  def trial(self, p, workload: str, candidate: str, measured_cycles: int | None = None) -> Trial:
-    return Trial(workload, candidate, self.model, self.cycles(p), measured_cycles)
 
 class EnsemblePredictor:
   def __init__(self, weights_list: list[str | Path] | tuple[str | Path, ...], library: str | Path | None = None):
