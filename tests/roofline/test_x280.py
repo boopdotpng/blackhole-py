@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import struct
 from statistics import median
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -98,7 +99,50 @@ def test_x280_sampler_latency(card, vocab, dt, temp, max_us):
     print(f"{card.name:8s} sampler   {f'{vocab} {dt.name} T={temp}':28s} {us:8.1f} us ({gbps:5.2f} GB/s, limit {max_us:.0f} us)", flush=True)
     assert us <= max_us, f"X280 sampler {vocab} {dt.name} T={temp}: {us:.1f} us > {max_us:.0f} us"
   finally:
-    out_mem.free(); buf.free()
+    out_mem.free()
+    buf.free()
+
+
+@hw
+def test_x280_two_card_sampler_latency(cluster):
+  """Measure 2-card (TP=2) TT-link gather + X280 PKT_CPU_CALL(CPU_OP_SAMPLE) latency."""
+  c0, c1 = cluster[0], cluster[1]
+  vocab, half = 128256, 64128
+  rng = np.random.default_rng(19)
+  logits = rng.standard_normal(vocab).astype(np.float32) * 2.0
+  peak_idx = vocab - 7
+  logits[peak_idx] = 25.0
+  b0 = bh.Buffer.from_numpy(logits[:half], dtypes.bf16, device=c0, tilize=True)
+  b1 = bh.Buffer.from_numpy(logits[half:], dtypes.bf16, device=c1, tilize=True)
+  sampler = bh_x280.X280Sampler(c0)
+  try:
+    for label, temp, top_k, top_p, max_us in (
+      ("128k bf16 TP=2 greedy", 0.0, 0, 1.0, 600.0),
+      ("128k bf16 TP=2 top-p",  0.8, 50, 0.9, 1200.0),
+    ):
+      g = Queue(cluster)
+      sampler.enqueue(g, [b0, b1], vocab_size=vocab, timed=True)
+      cg = g.compile()
+      p = sampler.patches(SimpleNamespace(
+        temperature=temp, top_k=top_k, top_p=top_p, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0,
+        logit_bias={}, seed=42,
+      ))
+      cg.run(p, wait=True)
+      ts = []
+      for _ in range(9):
+        cg.run(p, wait=True)
+        ts.append(max(t for _, t in cg.timings_us()))
+      us = median(ts)
+      tok = sampler.token()
+      if temp == 0.0: assert tok == peak_idx
+      else: assert 0 <= tok < vocab
+      print(f"TP=2     sampler   {label:28s} {us:8.1f} us (limit {max_us:.0f} us)", flush=True)
+      assert us <= max_us
+  finally:
+    sampler.close()
+    b0.free()
+    b1.free()
 
 
 # ---- Offline X280 ABI / encoding checks ----

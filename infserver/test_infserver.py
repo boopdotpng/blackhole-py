@@ -525,6 +525,40 @@ class TestEngineSamplingIntegration(unittest.IsolatedAsyncioTestCase):
     finally:
       engine.close()
 
+  async def test_engine_uses_fused_sampling(self):
+    class FusedBackend(SyntheticLogitBackend):
+      supports_device_sampling = True
+      supports_fused_sampling = True
+      def __init__(self):
+        super().__init__(lambda slot, history: np.zeros(257, np.float32), slots=1)
+        self.fused_calls = 0
+      def head_step(self, slot, *, need_logits, sampling=None):
+        self.need_logits_calls.append(need_logits)
+        assert sampling is not None
+        self.fused_calls += 1
+        return 65 + len(sampling[1]), None
+      def decode_step(self, slot_tokens, slot_positions, *, need_logits, run_head=True, sampling=None):
+        if run_head:
+          self.need_logits_calls.append(need_logits)
+          assert sampling is not None and 0 in sampling
+          self.fused_calls += 1
+        for s, tok in slot_tokens.items(): self._slot_history[s].append(tok)
+        return ({0: 65 + len(sampling[0][1])} if run_head else {}), None
+      def sample_on_device(self, *args, **kwargs):
+        raise AssertionError("fused backend must not trigger separate sample_on_device")
+
+    backend = FusedBackend()
+    engine = Engine(backend, ram_cache_gb=0.0)
+    try:
+      params = SamplingParams(max_tokens=5, temperature=0.8, top_k=2, seed=42)
+      async with asyncio.timeout(5):
+        toks = [d.token_id async for d in engine.generate("req-fused", backend.encode("hi"), params) if d.token_id is not None]
+      self.assertEqual(toks, [67, 68, 69, 70, 71])
+      self.assertEqual(backend.fused_calls, 5)
+      self.assertEqual(backend.need_logits_calls, [False] * 5)
+    finally:
+      engine.close()
+
 
   async def test_prompt_and_generated_history_tracked_across_all_decode_steps(self):
     # Constant logits where 'A' (65) = 5.0, 'B' (66) = 4.0, 'C' (67) = 3.0, 'D' (68) = 2.0

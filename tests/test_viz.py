@@ -127,7 +127,7 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
   assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "x280", 0.0)
   assert payload["kernels"][0]["pc_profile"]["TRISC1"]["cats"]["compute"] == 98.0
   html = viz.render_html(loaded)
-  assert "Profile (X280 OOB)" in html and "5-RISC Pipeline Activity Breakdown" in html and "addi t6, t6, 1" in html
+  assert "5-RISC Pipeline Activity Breakdown" in html and "addi t6, t6, 1" in html and "X280 OOB Rate" not in html
 
   from tinybh.tools.disasm import analyze_image, symbolize_fw_pc, worker_symbols
   fw_wait_pc = next(a + 4 for a, _, name, _ in worker_symbols()[1] if name == "fw_wait")
@@ -165,3 +165,27 @@ def test_viz_graph_precision_detects_cross_kernel_intermediate():
     viz.record_graph_precision(g)
     assert viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"] == pytest.approx(16.0, abs=1e-4)
     assert viz._KERNELS[p1.binary.pid].stats["precision"]["graph_intermediate_outputs"] == [0]
+
+
+def test_viz_flush_auto_serves_interactive(monkeypatch, tmp_path):
+  out = tmp_path / "trace.pkl"
+  monkeypatch.setenv("VIZ_OUT", str(out))
+  served = []
+  monkeypatch.setattr(viz, "serve", lambda p, *, host="0.0.0.0", port=8000: served.append((str(p), host, port)))
+  with Context(VIZ=1):
+    _activate.lower(*_act_args(4))
+    monkeypatch.setattr(viz.sys.stdout, "isatty", lambda: True)
+    viz._flush()
+  assert out.exists() and served == [(str(out), "0.0.0.0", 8000)]
+
+  served.clear()
+  with Context(VIZ=-1):
+    monkeypatch.setattr(viz.sys.stdout, "isatty", lambda: True)
+    viz._flush()
+  assert served == []
+
+  with Context(VIZ=1):
+    monkeypatch.setattr(viz.sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(viz.sys.stderr, "isatty", lambda: False)
+    viz._flush()
+  assert served == []

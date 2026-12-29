@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import tinybh as bh
+from extra.bfp import pack_bfp4, pack_bfp8, unpack_bfp4, unpack_bfp8
 from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
 from tinybh.runtime import Queue
@@ -74,6 +75,39 @@ def read_l1(buf):
   if buf.dtype is dtypes.bf16:
     return raw.view(ml_dtypes.bfloat16).astype(np.float32)
   return raw
+
+
+def encode_dtype(arr, dtype, *, group=None, fp8_ftz=False):
+  if dtype in (dtypes.bfp8, dtypes.bfp4):
+    g = arr.shape[0] if group is None else group
+    raw = (pack_bfp8 if dtype is dtypes.bfp8 else pack_bfp4)(arr, group=g)
+    return raw, (unpack_bfp8 if dtype is dtypes.bfp8 else unpack_bfp4)(raw, group=g)
+  if dtype is dtypes.fp8e4m3:
+    raw = arr.astype(ml_dtypes.float8_e4m3fn)
+    ref = raw.astype(np.float32)
+    return raw.view(np.uint8), (np.where(np.abs(ref) < 2.0**-6, np.float32(0.0), ref) if fp8_ftz else ref)
+  if dtype is dtypes.f16:
+    h = arr.astype(np.float16)
+    return h, h.astype(np.float32)
+  if dtype is dtypes.bf16:
+    return arr, arr.astype(ml_dtypes.bfloat16).astype(np.float32)
+  return arr, arr
+
+
+def run_l1(card, kernel, inputs, input_dtype=dtypes.f32, *, layout=bh.TILED, tilize=False, valid=None, **kw):
+  dts = input_dtype if isinstance(input_dtype, tuple) else (input_dtype,) * len(inputs)
+  lays = layout if isinstance(layout, tuple) else (layout,) * len(inputs)
+  args = [upload_l1(card, x, dt, layout=lay, valid=valid, tilize=tilize) for x, dt, lay in zip(inputs, dts, lays, strict=True)]
+  try:
+    k = kernel if hasattr(kernel, "build") else bh.kernel(kernel, cores=1)
+    out = k(*args, **kw)
+    try:
+      return tuple(read_l1(o) for o in out) if isinstance(out, tuple) else read_l1(out)
+    finally:
+      for o in (out if isinstance(out, tuple) else (out,)):
+        if isinstance(o, bh.Buffer): o.free()
+  finally:
+    for a in args: a.free()
 
 
 def check(result, expected, rtol=0, atol=0):
@@ -168,6 +202,23 @@ def steady(name, tag, run_n, hi, lo, bound: Steady, verify_fn=None, *, samples=9
   assert actual >= bound.floor * 0.96, f"{name}: {actual:.2f} < hw floor {bound.floor:.2f} (check measurement/floor)"
   assert actual <= bound.limit, f"{name}: {actual:.2f} > limit {bound.limit:.2f} (hw floor {bound.floor:.2f})"
   return actual
+
+
+def steady_kernel(card, k, args, hi, lo, name, bound: Steady, check_fn, *, outputs=False, free_output=True, flag_checks=None):
+  def run_n(n):
+    g = Queue()
+    y = k.specialize(trips=n).enqueue(g, *args, timed=True)
+    cg = g.compile(outputs=y if outputs else None)
+    if flag_checks:
+      flags = cg.ops[0].payload[0].flags
+      for bit, want in flag_checks.items(): assert bool(flags & bit) == want, name
+    return cg, y
+  def verify(y, n):
+    try: check_fn(y, n)
+    finally:
+      if free_output:
+        for b in (y if isinstance(y, tuple) else (y,)): b.free()
+  return steady(name, card.name, run_n, hi, lo, bound, verify)
 
 
 def bw(name, tag, cg, total_bytes, hw_peak, min_gbps, *, samples=9):
