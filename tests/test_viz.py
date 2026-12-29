@@ -8,7 +8,8 @@ import pytest
 import tinybh as bh
 from tinybh import dtypes
 from tinybh.helpers import Context
-from tinybh.runtime import Mem, P150, Queue
+from tinybh.runtime import P150, Queue
+from tinybh.runtime.card import Mem
 from tinybh.tools import viz
 
 
@@ -102,7 +103,7 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
         {"t0_us": 100.0, "t1_us": 195.0, "fpu_pct": 84.0, "stall_pct": 13.0, "noc0_rd_kib": 256.0, "noc1_wr_kib": 128.0, "trisc1_pc": "0x6cd8"},
       ],
     }
-    viz.record_event("TT0", "exec", "_activate", p.binary.pid, 4, 12.5, oob=oob, start_us=100.0, queue="compute")
+    viz.record_event("TT0", "exec", "_activate", p.binary.pid, 4, 12.5, oob=oob, start_us=100.0, queue="x280")
     viz.record_x280("TT0", {"khz": 1750000, "n_workers": 140, "cp_exec_count": 1, "cp_launch_us": 1.0,
                             "cp_code_us": 0.5, "cp_wait_us": 12.0, "dma_copy_count": 0, "dma_bytes": 0,
                             "cpu_call_count": 0, "cpu_call_us": 0.0}, [])
@@ -123,13 +124,14 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
               "Phase Time-Series", "Worker FPU% Grid", "addi t6, t6, 1", "65.0% [#####"): assert tok in detail
 
   payload = viz.build_payload(loaded)
-  assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "compute", 0.0)
+  assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "x280", 0.0)
   assert payload["kernels"][0]["pc_profile"]["TRISC1"]["cats"]["compute"] == 98.0
   html = viz.render_html(loaded)
   assert "Profile (X280 OOB)" in html and "5-RISC Pipeline Activity Breakdown" in html and "addi t6, t6, 1" in html
 
-  from tinybh.tools.disasm import analyze_image, symbolize_fw_pc
-  sym, label, cat = symbolize_fw_pc(0x0358)
+  from tinybh.tools.disasm import analyze_image, symbolize_fw_pc, worker_symbols
+  fw_wait_pc = next(a + 4 for a, _, name, _ in worker_symbols()[1] if name == "fw_wait")
+  sym, label, cat = symbolize_fw_pc(fw_wait_pc)
   assert sym == "fw_wait" and cat == "noc_wait" and "fw_wait" in label
   analysis = analyze_image(p.binary.image)
   assert len(analysis) == 5 and analysis[3]["insts"]

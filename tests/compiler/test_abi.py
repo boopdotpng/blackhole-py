@@ -7,7 +7,8 @@ import pytest
 
 from tinybh.asm import A0, A1, ARGS, Effect, RA, RInst, RV32Builder, S0, SAVED, SERVICES, SP, T1, ZERO, assemble_rv32
 from tinybh.autogen.rv32 import jalr, rv_decode
-from tinybh.runtime import Program, abi
+from tinybh.runtime import abi
+from tinybh.runtime.abi import Program
 from tinybh.tools.disasm import disassemble
 
 

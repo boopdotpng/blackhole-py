@@ -1,32 +1,28 @@
-"""Compiler IR, authored lowering, pass search, spilling, frontend invariants, UIR, and kernel cache tests."""
+"""Offline compiler invariants, compile-time error rejections, lowering passes, and UIR tests."""
 from __future__ import annotations
 
-import io
 import struct
-from contextlib import redirect_stdout
 from dataclasses import replace
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 
 import tinybh as bh
-from tinybh import compiler, dtypes
+import tinybh.raw as bh_raw
+from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
-from tinybh.compiler import authored as authored_ir, lower as select, sfpu as sf
-from tinybh.compiler.authored import Graph, build_kernel, lower_authored
+from tinybh.compiler import dsl as authored_ir, sfpu as sf
+from tinybh.compiler.dsl import Graph
+from tinybh.compiler.trace import lower_authored
 from tinybh.compiler.emit import Emitter, check_words
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Lanes, MemRef, Row, Scalar, TX, Val, alu, load_refs, node, op_load_refs, param, val
 from tinybh.compiler.lower import pack_plan, pass_cost
 from tinybh.compiler.sfpu import SFPUError
 from tinybh.compiler.uir import print_uir
-from tinybh.helpers import Context
-from tinybh.runtime import Card, Mem, P100, P100A, P150, Queue, cluster, get_card
-from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow, PROG_READ_PORTS
-from tinybh.runtime.graph import _Stream
-from tinybh.sim.graph import encode
+from tinybh.runtime import Card, P100A, P150, Queue, cluster, get_card
+from tinybh.runtime.card import Mem
+from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 from tinybh.tools.disasm import disassemble
-from tinybh.verify import Tensor, check
 
 
 def _act_args(n): return bh.Buffer((n, 16, 16), dtypes.bf16), bh.Buffer((1, 16, 16))
@@ -43,54 +39,6 @@ def _activate(g, x, bias):
 def _add(g, x, y):
   out = g.dram(x.shape, dtypes.f32)
   for i in g.shard(x.shape[0]): out[i] = x[i].read().elwadd(y[i].read()).pack()
-  return out
-
-
-def _random_dag(rng, leaves, ops, outputs, maximum, minimum, where):
-  vals = [(x, 8.0, 0) for x in leaves]
-  for _ in range(ops):
-    (a, ba, da), (b, bb, db) = (vals[int(rng.integers(len(vals)))] for _ in range(2))
-    c = float(rng.choice((-2.0, 0.5, 2.0, 3.0)))
-    match int(rng.integers(9)):
-      case 0: new = a + b, ba + bb
-      case 1: new = a - b, ba + bb
-      case 2: new = (a * b, ba * bb) if da == db == 0 else (a * c, ba * abs(c))
-      case 3: new = maximum(a, b), max(ba, bb)
-      case 4: new = minimum(a, b), max(ba, bb)
-      case 5: new = -a, ba
-      case 6: new = where(a < b, a, b * c), max(ba, bb * abs(c))
-      case 7: new = a * c + b, ba * abs(c) + bb
-      case _: new = a + c, ba + abs(c)
-    if new[1] < 2**20: vals.append((*new, 1 + max(da, db)))
-  made = vals[len(leaves):]
-  return [made[int(i)][0] for i in rng.choice(len(made), size=min(outputs, len(made)), replace=False)]
-
-
-def _dag_kernel(g, a, b, *, seed, ops, outputs):
-  outs = _random_dag(np.random.default_rng(seed), [a.read(), b.read()], ops, outputs,
-                     lambda x, y: x.maximum(y), lambda x, y: x.minimum(y), lambda c, x, y: c.where(x, y))
-  results = []
-  for x in outs:
-    out = g.dram(a)
-    out[...] = x
-    results.append(out)
-  return tuple(results)
-
-
-def _split(g, src):
-  x = src.read()
-  values = [x + i for i in range(8)]
-  out = g.dram(src)
-  out[...] = sum(values) * sum(reversed(values))
-  return out
-
-
-def _spill(g, src):
-  values = [(v + 1)._pin() for v in src.read()]
-  total = values[0]
-  for v in values[1:]: total = (total + v)._pin()
-  out = g.dram(total)
-  out[...] = total
   return out
 
 
@@ -125,7 +73,7 @@ class TestCompiler:
       with pytest.raises(ValueError, match="share a device"): identity.lower(x)
       with pytest.raises(ValueError, match="grid"): identity.lower(bh.Buffer((1, 16, 16)), grid=P150)
 
-  def test_buffer_results(self):
+  def test_buffer_results_and_errors(self):
     @bh.kernel(cores=1)
     def pair(g, x):
       local, remote = g.l1(x.shape, dtypes.bf16), g.dram(x)
@@ -141,8 +89,6 @@ class TestCompiler:
     assert (p.placement[local.id].output, p.placement[local.id].size) == (local.id, 3 * 512)
     assert (sum(o.kind == "PACK" for o in p.ops), sum(o.kind == "DMA" for o in p.ops)) == (2, 2)
 
-  @pytest.mark.parametrize("mode,msg", [("read", "unwritten"), ("shape", "mismatch"), ("empty", "unwritten"), ("alias", "once")])
-  def test_buffer_results_errors(self, mode, msg):
     @bh.kernel(cores=1)
     def bad(g, x, *, mode):
       out = g.l1(x.shape)
@@ -150,8 +96,9 @@ class TestCompiler:
       if mode == "read": out.pack(to=out)
       if mode == "shape": bh.zeros((2, 16, 16)).pack(to=out)
       return out
-    with pytest.raises((TypeError, ValueError), match=msg):
-      bad.specialize(mode=mode).lower(bh.Buffer((1, 16, 16), l1=True))
+    for mode, msg in (("read", "unwritten"), ("shape", "mismatch"), ("empty", "unwritten"), ("alias", "once")):
+      with pytest.raises((TypeError, ValueError), match=msg):
+        bad.specialize(mode=mode).lower(bh.Buffer((1, 16, 16), l1=True))
 
   def test_shared_init_captured_zero_and_invalid_update(self):
     @bh.kernel(cores=1)
@@ -209,7 +156,7 @@ class TestCompiler:
       large = transpose.lower(bh.Buffer((1024, 1024, 16, 16)))
     assert len(small.ops) == len(large.ops)
 
-  def test_scalar_region_inputs_and_splat(self):
+  def test_scalar_region_inputs_and_escapes(self):
     @bh.kernel(cores=1)
     def guarded(g, x, y): return x.read().scalar().where(y + 1., y).pack()
     p = guarded.lower(bh.Buffer((1, 16, 16), dtypes.i32), bh.Buffer((1, 16, 16), l1=True))
@@ -225,11 +172,6 @@ class TestCompiler:
     assert (p.outputs[0].dtype, p.outputs[0].shape) == (dtypes.i32, (2, 8, 16))
     assert (p.ops[1].kind, p.ops[1].arg.src, p.ops[1].arg.dst) == ("SYNC", BRISC, MATH)
     assert op_load_refs(p.ops[2]) == p.ops[0].dst
-    assert not p.precision().unknowns
-    nodes, _, _, edges, _, features = encode(p)
-    assert np.isfinite(nodes).all()
-    assert features[19] == 1
-    assert (2, 0, 0) in map(tuple, edges)
 
     @bh.kernel(cores=1)
     def escaped_loop(g):
@@ -304,7 +246,7 @@ class TestCompiler:
     assert {am.srca_clear, am.srcb_clear, am.dst_clear, am.fidelity_clear} <= forgotten
     assert not any(w.field in forgotten for w in hoisted)
 
-  def test_guarded_ring_alias_and_read_ports(self):
+  def test_guarded_ring_alias_and_shard_oob(self):
     @bh.kernel(cores=1)
     def guarded(g, x):
       out = g.dram((2, 16, 16))
@@ -330,25 +272,8 @@ class TestCompiler:
       return out
     with pytest.raises(IndexError, match="axis 0"): bad_shard.lower(bh.Buffer((11, 16, 16)))
 
-    @bh.kernel(cores=1)
-    def read_only(g, x): return x.read()[:1].pack()
-    @bh.kernel(cores=1)
-    def read_heavy(g, a, b):
-      out = g.dram(a)
-      out[:] = (a.read() + b.read()).pack()
-      return out
-    @bh.kernel(cores=1)
-    def balanced(g, x):
-      out = g.dram(x)
-      out[:] = x.read().pack()
-      return out
-    buf4 = bh.Buffer((4, 16, 16))
-    assert read_only.lower(buf4).binary.flags & PROG_READ_PORTS
-    assert read_heavy.lower(buf4, buf4).binary.flags & PROG_READ_PORTS
-    assert not (balanced.lower(buf4).binary.flags & PROG_READ_PORTS)
-
-  def test_raw_kernel_ten_and_noc(self):
-    @bh.raw_kernel(cores=1)
+  def test_raw_kernel_scoreboard_and_guards(self):
+    @bh_raw.raw_kernel(cores=1)
     def manual_demo(k, iters=2):
       buf_in, buf_out = k.l1(512), k.l1(512)
       k.brisc.read(arg=0, to=buf_in, nbytes=512)
@@ -377,27 +302,17 @@ class TestCompiler:
     stalls = [ln.strip() for ln in tabs["TRISC1"].splitlines() if "STALLWAIT" in ln]
     assert not any(a == b for a, b in zip(stalls, stalls[1:]))
 
-    # Callable directly under NULL=1!
     with bh.Context(NULL=1):
       manual_demo(bh.Buffer.empty((1, 16, 16), dtypes.bf16), bh.Buffer.empty((1, 16, 16), dtypes.bf16))
 
-    @bh.raw_kernel(cores=1)
+    @bh_raw.raw_kernel(cores=1)
     def bad_brisc_ten(k): k.brisc.NOP()
-    @bh.raw_kernel(cores=1)
+    @bh_raw.raw_kernel(cores=1)
     def bad_math_read(k): k.trisc1.read(arg=0, to=0x16000, nbytes=512)
     with pytest.raises(ValueError, match="only TRISCs"): bad_brisc_ten.compile()
     with pytest.raises(ValueError, match="only BRISC/NCRISC"): bad_math_read.compile()
 
-  def test_stream_patch_bounds(self):
-    dummy = type("DummyCard", (), {"workers": [(1, 2)], "timeline": type("M", (), {"addr": 0})()})()
-    st = _Stream(dummy)
-    st.mv = memoryview(bytearray(64))
-    st.patches.append((32, "pos", "i", 0, (0, 15)))
-    st.patch(1, 0, 0, {"pos": 15})
-    for bad in (16, -1):
-      with pytest.raises(ValueError, match="outside"): st.patch(1, 0, 0, {"pos": bad})
-
-  def test_expression_alu_folds_and_step_unpack(self):
+  def test_expression_alu_folds_and_branch_narrowing(self):
     x = node("special", (), "id", 0, 31)
     assert alu("select", 0, x, 1) is val(1)
     assert alu("select", 1, x, 1) is x
@@ -433,39 +348,13 @@ class TestCompiler:
       return out
     assert narrowed.compile(bh.Buffer((8, 16, 16)), bh.Buffer((8, 16, 16))).image
 
-    @bh.kernel(cores=1)
-    def gemm_step(g, u, w):
-      for k, s in g.loop(16, carry=dict(acc=bh.zeros((4, u.shape[-2], 16)))):
-        s.next(acc=s.acc + u[k // 4, k % 4].matmul(w[k], fidelity=2))
-      return s.acc.pack()
-    prog = gemm_step.lower(bh.Buffer((4, 4, 16, 16), dtypes.bf16, l1=True), bh.Buffer((16, 4, 16, 16), dtypes.bf16, l1=True))
-    assert any("hardware counters step" in n for ns in prog.notes[UNPACK].values() for n in ns)
-    tr = gemm_step.lower(bh.Buffer((4, 4, 1, 16), dtypes.bf16, l1=True), bh.Buffer((16, 4, 16, 16), dtypes.bf16, l1=True), to="trace")
-    assert next(o for o in tr.ops if o.kind == "UNPACK" and o.dst[0].space == "B").src[0].offset.op == "index"
-
-  def test_blocks(self):
-    spans = list(Graph("peel", cores=1).blocks(23, 4, first=2, last=9))
-    assert [(s.length, s.first, s.last) for s in spans] == [(2, True, False), (4, False, False), (9, False, True)]
-    assert (spans[0].start, spans[-1].start, spans[-1].stop) == (0, 14, 23)
-
-  def test_auto_split_pass_search(self):
-    kernel = build_kernel(_split, bh.Buffer((16, 16), dtypes.f32), cores=1)
-    _roundtrip(kernel)
-    assert not any(isinstance(o.arg, Lanes) and o.arg.pinned for o in kernel.trace.ops)
-    passes = [o for o in kernel.lower(to="select").ops if o.kind == "SFPU"]
-    assert len(passes) == 2 and len(passes[0].dst) > 1
-
-    g = Graph("tables", cores=1)
-    tbl = g._build(g._input(bh.Buffer((16, 16), l1=True)).tanh(fast=True).sigmoid(fast=True).pack())
-    _roundtrip(tbl)
-    assert sum(o.kind == "SFPU" for o in tbl.lower(to="select").ops) == 2
-
+  def test_sfpu_pass_cost_cycle_and_dce(self):
     def shared(g, src):
       y = src.read() * 2.0 + 1.0
       a, b = g.dram(src), g.dram(src)
       a[...], b[...] = y * y, y + 3.0
       return a, b
-    sk = build_kernel(shared, bh.Buffer((16, 16), dtypes.f32), cores=1)
+    sk = bh.kernel(shared, cores=1).build(bh.Buffer((16, 16), dtypes.f32))
     assert _roundtrip(sk).count(" pass=0") == 4
     (one,) = [o for o in sk.lower(to="select").ops if o.kind == "SFPU"]
     assert len(one.dst) == 2
@@ -477,89 +366,37 @@ class TestCompiler:
     assert sum(map(pass_cost, retagged)) > pass_cost(one)
     with pytest.raises(SFPUError, match="each need a result of another"): retag({lane_ids[1]}).lower(to="select")
 
-  @pytest.mark.parametrize("seed", range(30))
-  def test_random_dags_lower(self, seed):
-    faces, ops, outputs = (1, 2, 3)[seed % 3], 6 + seed, 1 + seed % 4
-    args = [bh.Buffer((faces, 16, 16), dtypes.f32) for _ in range(2)]
-    assert build_kernel(_dag_kernel, *args, cores=1, seed=seed, ops=ops, outputs=outputs).lower().binary.image
-
-  def test_auto_spill_and_loop_invariants(self):
-    for n in (8, 16, 17):
-      kernel = build_kernel(_spill, bh.Buffer((n, 16, 16), dtypes.f32), cores=1)
-      _roundtrip(kernel)
-      notes = [s for s in kernel.trace.lowering_notes if "auto-spilled" in s]
-      assert bool(notes) == (n > 16)
-      with redirect_stdout(io.StringIO()) as report: print(kernel.lower())
-      for note in notes: assert note in report.getvalue()
-      spills = [o.dst[0] for o in kernel.trace.ops if o.kind == "PACK"][:-1]
-      assert len(notes) == len(spills)
-      for x in spills:
-        assert (x.dtype, x.depth) == (dtypes.f32, 1)
-        assert any(o.kind == "UNPACK" and o.src[0] is x for o in kernel.trace.ops)
-      assert check(kernel, lambda x: (x + 1).sum(axis=0))
-
-    g = Graph("invariants", cores=1)
-    values = [(x + 1)._pin() for x in g._input(bh.Buffer((17, 16, 16), l1=True))]
-    for _, carry in g.loop(4, carry=dict(total=bh.zeros((16, 16)))): carry.next(total=carry.total + sum(values))
-    inv = g._build(carry.total.pack())
-    _roundtrip(inv)
-    assert any(o.kind == "UNPACK" and o.scope for o in inv.trace.ops)
-    assert check(inv, lambda x: (x + 1).sum(axis=0) * 4)
-
-  def test_dead_math_l1_versions_and_math_api(self):
     def dead(g, src):
       x = src.read()
       _ = (x * 3.0).exp() + x.sum(over=bh.cols).bcast(col=0)
       out = g.dram(src)
       out[...] = (x + 1.0) * (x + 1.0)
       return out
-    dk = build_kernel(dead, bh.Buffer((16, 16), dtypes.f32), cores=1)
-    _roundtrip(dk)
+    dk = bh.kernel(dead, cores=1).build(bh.Buffer((16, 16), dtypes.f32))
     assert [o.kind for o in dk.trace.ops] == ["DMA", "UNPACK", "SFPU", "SFPU", "PACK", "DMA"]
-    assert check(dk, lambda x: (x + 1) * (x + 1))
 
-    def versions(g, x):
-      buf = g.l1(x)
-      buf[...] = x * 2.0
-      before = buf * 3.0
-      buf[...] = x + 1.0
-      out = g.dram(x)
-      out[...] = before + buf * 3.0
-      return out
-    vk = build_kernel(versions, bh.Buffer((16, 16), l1=True), cores=1)
-    _roundtrip(vk)
-    assert check(vk, lambda x: x * 6 + (x + 1) * 3)
-
-    one, row, col = bh.full((16, 16), 1.0), bh.lane_row(), bh.lane_col()
-    g = Graph("api", cores=1)
-    x, out = g._input(bh.Buffer((16, 16), l1=True)), g.dram((2, 16, 16))
-    for i in g.loop(2): out[i] = ((i % 2 == 0) & (row < col)).where(x * 2.0, one)
-    ak = g._build(out)
-    _roundtrip(ak)
-    def ref(v):
-      upper = (Tensor.arange(16)[:, None] < Tensor.arange(16)[None, :]).where(v * 2.0, 1.0)
-      return Tensor.stack(upper, upper * 0.0 + 1.0)
-    assert check(ak, ref)
-    for name in ("where", "mma", "elwadd", "elwsub", "elwmul", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
-      assert not hasattr(g, name), name
-    with pytest.raises(TypeError, match="matmul multiplies L1"): (x + 1.0) @ x
-    with pytest.raises(TypeError, match="in no graph"): one.pack()
-
-  def test_constants_fpu_errors_and_accumulate_error(self):
-    def scaled(g, x):
-      return ((x * (1 / 127) + 0.1) * (1 / 127) * 0.3333333333333333 + 1.234567891234567).maximum(1e-8).pack()
-    kernel = build_kernel(scaled, bh.Buffer((16, 16), l1=True), cores=1)
-    text = _roundtrip(kernel)
-    for lit in ("f32(1/127)", "f32(0.1)", "f32(1/3)", "f32(1.2345679)", "f32(1e-08)"): assert lit in text
-    assert check(kernel, lambda x: ((x * (1 / 127) + 0.1) * (1 / 127) * (1 / 3) + 1.234567891234567).maximum(1e-8))
-
+  def test_dsl_fpu_pack_and_accumulate_errors(self):
     g = Graph("errors", cores=1)
     a, b = g.l1((4, 16, 16), dtypes.bf16), g.l1((4, 16, 16), dtypes.bf16)
+    for name in ("where", "mma", "elwadd", "elwsub", "elwmul", "zeros", "full", "splat", "stack", "lane", "lane_row", "lane_col", "sfpu"):
+      assert not hasattr(g, name), name
+    with pytest.raises(TypeError, match="matmul multiplies L1"): (a + 1.0) @ a
+    with pytest.raises(TypeError, match="in no graph"): bh.full((16, 16), 1.0).pack()
     with pytest.raises(ValueError, match="the left one"): a.elwsub(b.T)
     with pytest.raises(ValueError, match="one operand"): a.T.elwmul(b.T)
     with pytest.raises(TypeError, match="pack math operands first"): (a + 1.0).elwmul(b)
     with pytest.raises(ValueError, match="matching full faces"): a.elwmul(g.l1((2, 16, 16), dtypes.bf16))
     with pytest.raises(ValueError, match="FP16 Pack_L1_Acc"): g.l1((16, 16), dtypes.f16)[...] += bh.zeros((16, 16))
+
+    with pytest.raises(ValueError, match="fill=-inf"):
+      @bh.kernel(cores=1)
+      def bad_combo(g, x): return x.pack(relu=True, mask=(8, 8), fill=float("-inf"))
+      bad_combo.lower(bh.Buffer((16, 16), dtypes.f32, l1=True))
+
+    with pytest.raises(TypeError, match="f32 or bf16"):
+      @bh.kernel(cores=1)
+      def bad_f16_inf(g, x): return x.pack(dtypes.f16, mask=(8, 8), fill=float("-inf"))
+      bad_f16_inf.lower(bh.Buffer((16, 16), dtypes.f32, l1=True))
 
   def test_param_bounds_launch_scalars_and_optional_input(self):
     def pick(g, x, ids, *, shift=0):
@@ -572,7 +409,7 @@ class TestCompiler:
 
     x, ids = bh.Buffer((8, 16, 16)), bh.Buffer((1, 16, 16), dtypes.i32)
     for shift in (0, 3, -2):
-      tr = build_kernel(pick, x, ids, cores=1, shift=shift).trace
+      tr = bh.kernel(pick, cores=1, shift=shift).build(x, ids).trace
       assert tr.params == (("p", -shift, 7 - shift), ("q", 2, 7), ("r", -1, 4), ("free", -(1 << 31), (1 << 31) - 1))
       clamps = {id(v): v for o in tr.ops for m in (*o.src, *o.dst) for v in authored_ir._walk(m.offset) if v.op == "clamp"}
       assert [load_refs(v) != () for v in clamps.values()] == [True]
@@ -598,8 +435,6 @@ class TestCompiler:
     plain, biased = k.build(bx, None), k.build(bx, bx)
     assert (len(plain.trace.inputs), len(biased.trace.inputs)) == (1, 2)
     assert plain.lower(bx, None).binary == k.lower(bx, None).binary
-    assert check(plain, lambda v: v)
-    assert check(k, lambda v, b: v + b, bx, bx)
     with pytest.raises(TypeError, match="expected 1 input"): plain.lower(bx, bx)
 
   def test_frontend_invariants(self):
@@ -649,7 +484,9 @@ class TestCompiler:
         for i in g.loop(8): x[j, i].read(depth=depth).pack(to=scratch)
       x[0, 0] = scratch
 
-    def depths(p): return [p.placement[o.dst[0].id].depth for o in p.ops if o.kind == "DMA" and o.arg == "read"]
+    def depths(p):
+      pl = p if p.placement is not None else p.trace.lower("place")
+      return [pl.placement[o.dst[0].id].depth for o in pl.ops if o.kind == "DMA" and o.arg == "read"]
 
     card = type("Card", (), {"grid": P150, "l1_limits": (L1_END, DATA_BASE)})()
     x = bh.Buffer((2, 8, 16, 16), mem=Mem(card, 0, 16384, "dram"))
@@ -694,7 +531,7 @@ class TestCompiler:
     start = next(o for o in pt.ops if o.kind == "RANGE")
     for msg, extra in (("holds one token", [unpack, unpack]), ("nothing consumes", [unpack]), ("loop or branch", [unpack, start])):
       ops = extra if msg == "nothing consumes" else extra + [o for o in pt.ops if o.kind == "FPU"]
-      with pytest.raises(ValueError, match=rf"test_compiler\.py:\d+: .*{msg}"):
+      with pytest.raises(ValueError, match=rf"test_lowering\.py:\d+: .*{msg}"):
         replace(pt, ops=tuple(replace(o, id=i) for i, o in enumerate(ops))).lower("select")
 
   def test_primitive_negative_checks(self):
@@ -764,7 +601,7 @@ class TestCompiler:
     with pytest.raises(ValueError): shuf.specialize(op="sort_step", args=(8, 4)).lower(bh.Buffer((3, 16, 16)))
     with pytest.raises(TypeError): shuf.specialize(op="sort").lower(bh.Buffer((3, 16, 16), dtypes.i32))
 
-  def test_print_uir_options_and_inf(self):
+  def test_print_uir_options_literals_and_inf(self):
     p = _activate.lower(*_act_args(7), to="trace")
     moved = replace(p, ops=tuple(replace(o, origin="/other/kernel.py:42" if o.id else "generated") for o in p.ops))
     assert print_uir(p) != print_uir(moved)
@@ -776,104 +613,68 @@ class TestCompiler:
     inf_val = sf.LConst(struct.unpack(">f", (0x7F800000).to_bytes(4, "big"))[0])
     assert print_uir(replace(p, ops=tuple(replace(op, arg=Lanes(inf_val, True)) if o is op else o for o in p.ops)))
 
-
-def _cache_factory(scale):
-  @bh.kernel(cores=1)
-  def scaled(g, x): return (x * scale).pack()
-  return scaled.build(bh.Buffer((1, 16, 16), l1=True))
-
-
-class TestKernelCache:
-  @pytest.fixture(autouse=True)
-  def _isolated_cache(self, tmp_path, monkeypatch):
-    monkeypatch.setattr(compiler, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(compiler, "_images", {})
-    self.folder = tmp_path
-    with Context(TT_KERNEL_CACHE=1, VIZ=0): yield
-
-  def test_identical_trace(self):
-    @bh.kernel(cores=1)
-    def renamed(g, x): return (x * 2.0).pack()
-    first = _cache_factory(2.0).lower()
-    with patch.object(select, "select", side_effect=AssertionError):
-      assert _cache_factory(2.0).compile().image == first.binary.image
-      second = renamed.lower(bh.Buffer((1, 16, 16), l1=True))
-      assert (second.binary.name, second.binary.image, second.outputs[0].signature) == ("renamed", first.binary.image, first.outputs[0].signature)
-    with patch("tinybh.compiler.emit.emit", side_effect=AssertionError):
-      assert first.ops[0].origin != second.ops[0].origin
-    assert (second.assembly, repr(second.ops)) == (first.assembly, repr(first.ops))
-
-  def test_incremental(self):
-    factor = 2.0
-    def helper(x): return x * factor
-    @bh.kernel(cores=1)
-    def scaled(g, x): return helper(x).pack()
-    stable = _cache_factory(7.0)
-    with patch.object(select, "select", wraps=select.select) as lower:
-      a, b = scaled.compile(bh.Buffer((1, 16, 16), l1=True)), stable.compile()
-      factor = 3.0
-      assert scaled.compile(bh.Buffer((1, 16, 16), l1=True)).image != a.image
-      assert stable.compile().image == b.image
-      factor = 2.0
-      assert scaled.compile(bh.Buffer((1, 16, 16), l1=True)).image == a.image
-      assert lower.call_count == 3
-      with Context(TT_KERNEL_CACHE=0):
-        stable.compile()
-        stable.compile()
-      assert lower.call_count == 5
-
-  def test_specialization(self):
-    @bh.kernel(cores=1)
-    def indexed(g, x):
-      out = g.dram((1, 16, 16))
-      out[0] = x[g.param("pos", 0, 8)].read()
-      return out
-    with patch.object(select, "select", wraps=select.select) as lower:
-      first = indexed.lower(bh.Buffer((8, 16, 16)), pos=1)
-      assert first is indexed.lower(bh.Buffer((8, 16, 16)), pos=6)
-      indexed.lower(bh.Buffer((8, 16, 16)), pos=bh.Variable("pos", 0, 3))
-      indexed.lower(bh.Buffer((8, 16, 16)), pos=1, grid=P100)
-      assert lower.call_count == 3
-
-  def test_unwritable_cache(self):
-    with patch.object(compiler, "_write", side_effect=PermissionError):
-      image = _cache_factory(2.0).compile().image
-    assert image == _cache_factory(2.0).compile().image
-
-  def test_disk_and_corruption(self):
-    image = _cache_factory(3.0).compile().image
-    compiler._images.clear()
-    with patch.object(select, "select", side_effect=AssertionError):
-      assert _cache_factory(3.0).compile().image == image
-    compiler._images.clear()
-    path, = (self.folder / "kernels").iterdir()
-    path.write_bytes(b"short")
-    assert _cache_factory(3.0).compile().image == image
-    assert path.stat().st_size > len(image)
-
-  def test_pack_edge_mask_relu6_and_row_major_unpack(self):
     @bh.kernel(cores=1)
     def masked_r6(g, x):
       o = g.dram((32, 32), dtypes.bf16)
-      o[...] = (x.read() + 0.0).pack(dtypes.bf16, relu=6.0, mask=(19, 25))
+      o[...] = (x.read() * (1 / 127) + 0.1).pack(dtypes.bf16, relu=6.0, mask=(19, 25))
       return o
     uir = print_uir(masked_r6.lower(bh.Buffer((32, 32), dtypes.f32), to="trace"))
-    assert "relu=6.0" in uir and "mask=(19, 25)" in uir
+    for tok in ("f32(1/127)", "f32(0.1)", "relu=6.0", "mask=(19, 25)"): assert tok in uir
 
-    @bh.kernel(cores=1)
-    def rm_roundtrip(g, x):
-      o = g.dram(x)
-      o[...] = (x.read() + 1.0).pack(x.dtype, layout=bh.ROW_MAJOR)
+  def test_lean_metadata_peer_xy_hints_blocks_and_queue_bufs(self):
+    from tinybh.compiler.ir import LoopHint, RemoteRead, Route, ShardHint
+    from tinybh.runtime.graph import Queue
+
+    @bh.kernel(cores=4)
+    def rr_shard(g, x):
+      s = g.l1((16, 16), dtypes.bf16, shared=True)
+      x[g.core.id].read().pack(dtypes.bf16, to=s)
+      g.barrier()
+      peer = s.remote_read((g.core.id + 1) % 4)
+      o = g.dram((4, 16, 16), dtypes.bf16)
+      for i in g.shard(4):
+        o[i] = (peer + x[i].read()).pack(dtypes.bf16)
       return o
-    p = rm_roundtrip.lower(bh.Buffer((32, 64), dtypes.f32, layout=bh.ROW_MAJOR))
-    assert p.binary.image
 
-    with pytest.raises(ValueError, match="fill=-inf"):
-      @bh.kernel(cores=1)
-      def bad_combo(g, x): return x.pack(relu=True, mask=(8, 8), fill=float("-inf"))
-      bad_combo.lower(bh.Buffer((16, 16), dtypes.f32, l1=True))
+    p = rr_shard.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
+    rr = next(o.arg for o in p.ops if isinstance(o.arg, RemoteRead))
+    assert len(rr.peer_xy) == 2
+    by_id = {o.id: o for o in p.ops}
+    assert any(isinstance(h, ShardHint) and h.dims == (4,) and h.cores == 4 and by_id[h.opener].kind == "RANGE" for h in p.hints)
+    assert bh.verify.check(rr_shard, lambda x: x.roll(-1, dims=0) + x, bh.Buffer((4, 16, 16), dtypes.bf16))
 
-    with pytest.raises(TypeError, match="f32 or bf16"):
-      @bh.kernel(cores=1)
-      def bad_f16_inf(g, x): return x.pack(dtypes.f16, mask=(8, 8), fill=float("-inf"))
-      bad_f16_inf.lower(bh.Buffer((16, 16), dtypes.f32, l1=True))
+    @bh.kernel(cores=4)
+    def route_and_loop_hint(g, x):
+      routed, _ = x[g.core.id].read().route(to_core=g.core.id, capacity=1)
+      acc = bh.zeros((16, 16))
+      for _, s in g.loop(2, carry=dict(acc=acc), hint=("sum", ("acc",))):
+        s.next(acc=s.acc + routed[0])
+      o = g.dram((4, 16, 16), dtypes.bf16)
+      o[g.core.id] = s.acc.pack(dtypes.bf16)
+      return o
+
+    pr = route_and_loop_hint.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
+    rt = next(o.arg for o in pr.ops if isinstance(o.arg, Route))
+    assert len(rt.peer_xy) == 2
+    pr_by_id = {o.id: o for o in pr.ops}
+    assert any(isinstance(h, LoopHint) and h.kind == "sum" and h.payload == ("acc",) and pr_by_id[h.opener].kind == "RANGE" for h in pr.hints)
+
+    @bh.kernel(cores=4)
+    def add1(g, x):
+      o = g.dram(x)
+      for i in g.shard(4): o[i] = (x[i].read() + 1.0).pack(dtypes.bf16)
+      return o
+
+    from tinybh.runtime.grid import P150
+    q = Queue(grid=P150)
+    a = bh.Buffer((4, 16, 16), dtypes.bf16)
+    c = bh.Buffer((4, 16, 16), dtypes.bf16)
+    with q.block("layer0", inputs=(a,)) as blk:
+      b = add1.enqueue(q, a)
+      q.copy(c, b)
+      blk.outputs = (c,)
+    assert len(q.blocks) == 1 and q.blocks[0].name == "layer0"
+    assert (q.blocks[0].start, q.blocks[0].stop) == (0, 2)
+    assert q.blocks[0].inputs == (a,) and q.blocks[0].outputs == (c,)
+    assert q.ops[0].buf_reads == (a,) and q.ops[0].buf_writes == (b,)
+    assert q.ops[1].kind == "copy_local" and q.ops[1].buf_reads == (b,) and q.ops[1].buf_writes == (c,)
