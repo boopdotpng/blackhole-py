@@ -14,11 +14,11 @@ from safetensors.numpy import save_file
 import tinybh
 from extra.bfp import pack_bfp4, pack_bfp8, unpack_bfp4, unpack_bfp8
 from tinygrad.dtype import dtypes
-from tinybh.runtime import Card, Cluster, Grid, P100, P100A, P150, Queue, abi
+from tinybh.runtime import Card, Cluster, Grid, P100, P100A, P150, Param, Queue, abi, get_cluster
 from tinybh.runtime.abi import L1_END, Program
 from tinybh.runtime.card import Mem, RingQueue
 from tinybh.runtime.grid import worker_x, worker_y
-from tinybh.runtime.sys import Allocator
+from tinybh.runtime.sys import Allocator, visible_cards
 from tinybh.runtime.buffer import Buffer, ROW_MAJOR, ShardPlan, TILED
 from tinybh.runtime.graph import _capture
 
@@ -123,7 +123,7 @@ def test_one_ordered_stream_per_card():
   h, d = c.alloc_host(64), c.alloc_dram(64)
   q.copy(d, h)
   q.exec(c, Program(bytes(64)), [d])
-  q.cpu_call(c, abi.CPU_OP_NOP, bytes(12), mem_fields=[(0, d)], patches=[(8, "pos", "i", 0, (0, 15))])
+  q.cpu_call(c, abi.CPU_OP_NOP, [d, Param("pos", "i", bounds=(0, 15))])
   q.copy(h, d)
   cg = q.compile()
   cg.run({"pos": 15}, wait=True)
@@ -341,6 +341,13 @@ def card():
   return Cluster([0], eth=False)[0]
 
 
+@pytest.fixture(scope="module")
+def cluster():
+  if not (int(os.getenv("TT_TEST_DEVICE") or 0) or os.getenv("TT_DEVICES")): pytest.skip("requires locked Blackhole cards")
+  if len(visible_cards()) < 2: pytest.skip("requires 2 Blackhole cards")
+  return get_cluster()
+
+
 @pytest.mark.parametrize("cores", [1, 73, -1, 0])
 def test_x280_ordered_replay(card, cores):
   nw = cores if cores > 0 else len(card.workers) + cores
@@ -424,10 +431,20 @@ def test_x280_padded_logits(card):
   logits[0, -1] = 10
   x = Buffer.from_numpy(logits, device=card, tilize=True, face=16)
   try:
-    assert tinybh.x280.sample(x) == logits.size - 1
-    with pytest.raises(ValueError): tinybh.x280.sample(x, vocab_size=logits.size + 1)
+    with pytest.warns(UserWarning, match="padded 16x16"):
+      assert tinybh.x280.sample(x) == logits.size - 1
+    with pytest.raises(ValueError), pytest.warns(UserWarning, match="padded 16x16"):
+      tinybh.x280.sample(x, vocab_size=logits.size + 1)
   finally:
     x.free()
+
+
+def test_1d_vector_defaults_to_1x16_faces():
+  v = Buffer(64, dtypes.bf16)
+  assert (v.shape, v.face) == ((1, 64), (1, 16))
+  arr, s = Buffer.pack_numpy(np.zeros(50, np.float32), dtypes.bf16, tilize=True)
+  assert (s.shape, s.face, s.valid) == ((1, 50), (1, 16), (1, 50))
+  assert arr.shape == (1, 4, 1, 16)
 
 
 def test_x280_full_grid_and_stats(card):
@@ -491,27 +508,80 @@ def test_x280_jit_fused_kernel_and_sample(card):
     out[g.core.id] = (x[g.core.id].read() + b[g.core.id].read()).pack()
     return out
 
+  @tinybh.kernel(cores=1)
+  def lookup_tok(g, table, tok_buf):
+    tok = tok_buf.read().scalar(0)
+    out = g.dram((1, 16), dtypes.f32)
+    out[...] = table[tok].read()
+    return out
+
   rng = np.random.default_rng(7)
   x_np = rng.standard_normal((nw, 1, 16)).astype(np.float32)
   b_np = rng.standard_normal((nw, 1, 16)).astype(np.float32)
+  tab_np = np.arange(nw * 16 * 16, dtype=np.float32).reshape(nw * 16, 1, 16)
   bx = tinybh.Buffer.from_numpy(x_np, layout=tinybh.TILED, device=card)
   bb = tinybh.Buffer.from_numpy(b_np, layout=tinybh.TILED, device=card)
+  btab = tinybh.Buffer.from_numpy(tab_np, layout=tinybh.TILED, device=card)
   try:
     @tinybh.jit
-    def fused(x, b):
+    def fused(x, b, tab):
       y = add_bias(x, b)
-      return y, tinybh.x280.sample(y, temperature=0.0, timed=True)
+      tok_buf = tinybh.x280.sample(y, temperature=0.0, out="dram", timed=True)
+      return y, tok_buf, lookup_tok(tab, tok_buf)
 
-    y, tok_mem = fused(bx, bb)
-    got_tok = int(tok_mem.host.view(0, 4, fmt="I").mv[0])
+    y, tok_buf, row = fused(bx, bb, btab)
     ref_tok = int(np.argmax((x_np + b_np).ravel()))
-    assert got_tok == ref_tok
+    assert int(tok_buf.numpy(raw=True).ravel()[0]) == ref_tok
+    np.testing.assert_allclose(row.numpy(raw=True).ravel(), tab_np[ref_tok].ravel())
     prof = tinybh.x280.profile(card, limit=16)
     assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in prof)
-    tok_mem.free()
-    y.free()
+    row.free(); tok_buf.free(); y.free()
   finally:
-    bx.free(); bb.free()
+    bx.free(); bb.free(); btab.free()
+
+
+@pytest.mark.parametrize("dtype_name", ["bf16", "f32"])
+def test_x280_two_card_sampler_parity(cluster, dtype_name):
+  from infserver.backend import SamplingParams
+  from infserver.sampler import sample_token
+  c0, c1 = cluster[0], cluster[1]
+  V = 32768
+  half = V // 2
+  rng = np.random.default_rng(321)
+  logits_f32 = rng.standard_normal(V).astype(np.float32) * 3.0
+  logits_f32[17] = np.nan
+  logits_f32[half + 55] = np.nan
+  logits_f32[100] = logits_f32[half + 200] = 12.5  # cross-card exact tie (must pick 100)
+  if dtype_name == "bf16":
+    raw_u16 = (logits_f32.view(np.uint32) >> 16).astype(np.uint16)
+    ref_logits = (raw_u16.astype(np.uint32) << 16).view(np.float32)
+    dt = dtypes.bf16
+  else:
+    ref_logits = logits_f32.copy()
+    dt = dtypes.f32
+  b0 = Buffer.from_numpy(ref_logits[:half], dt, device=c0, tilize=True)
+  b1 = Buffer.from_numpy(ref_logits[half:], dt, device=c1, tilize=True)
+  sampler = tinybh.x280.X280Sampler(c0)
+  try:
+    # Direct eager 2-card greedy sample
+    assert tinybh.x280.sample([b0, b1]) == sample_token(ref_logits, SamplingParams(temperature=0.0))
+    # Full parity suite across 2 cards via X280Sampler
+    cases = [
+      (SamplingParams(temperature=0.0), []),
+      (SamplingParams(temperature=0.0, repetition_penalty=1.3), [100, 100, half + 200, 5]),
+      (SamplingParams(temperature=0.0, logit_bias={100: -20.0, half + 200: 25.0}), []),
+      (SamplingParams(temperature=0.8, top_k=50, top_p=0.9), []),
+      (SamplingParams(temperature=0.7, top_k=0, top_p=0.9), []),
+      (SamplingParams(temperature=0.9, top_k=0, top_p=1.0, min_p=0.05), []),
+      (SamplingParams(temperature=0.85, top_k=0, top_p=0.9, min_p=0.02, repetition_penalty=1.15), [100, half + 200]),
+    ]
+    for params, hist in cases:
+      ref_tok = sample_token(ref_logits, params, hist, np.random.default_rng(999))
+      got_tok = sampler.sample_buffer([b0, b1], params, hist, np.random.default_rng(999))
+      assert got_tok == ref_tok, f"2-card {dtype_name} {params}: got {got_tok} != ref {ref_tok}"
+  finally:
+    sampler.close()
+    b0.free(); b1.free()
 
 
 def test_x280_oob_ring_wrap(card):

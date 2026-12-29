@@ -133,11 +133,31 @@ static u32 select_topk(const float *logits, u32 n, u32 k, u32 *out_idx, double *
   };
   for (u32 i = 0; i < k; i++) out_idx[i] = i;
   for (u32 i = k / 2; i > 0; i--) sift(i - 1);
-  for (u32 i = k; i < n; i++) {
-    float v = logits[i], rv = logits[out_idx[0]];
-    if (v > rv || (v == rv && i < out_idx[0])) {
+  float rv = logits[out_idx[0]];
+  u32 i = k;
+#ifdef __riscv_vector
+  for (; i + 16u <= n; i += 16u) {
+    float blk_max;
+    __asm__ volatile(
+      "vsetvli zero, %1, e32, m1, ta, ma\n"
+      "vle32.v v0, (%2)\n"
+      "vfmv.s.f v1, %3\n"
+      "vfredmax.vs v1, v0, v1\n"
+      "vfmv.f.s %0, v1\n"
+      : "=f"(blk_max) : "r"(16), "r"(logits + i), "f"(rv) : "memory", "v0", "v1"
+    );
+    if (blk_max > rv) {
+      for (u32 j = i; j < i + 16u; j++) {
+        if (logits[j] > rv) { out_idx[0] = j; sift(0); rv = logits[out_idx[0]]; }
+      }
+    }
+  }
+#endif
+  for (; i < n; i++) {
+    if (logits[i] > rv) {
       out_idx[0] = i;
       sift(0);
+      rv = logits[out_idx[0]];
     }
   }
   for (u32 i = 0; i < k; i++) out_vals[i] = static_cast<double>(logits[out_idx[i]]);

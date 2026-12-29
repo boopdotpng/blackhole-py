@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import tinybh as bh
+import tinybh.x280 as bh_x280
 from tinybh import dtypes
 from tinybh.asm import assemble_rv32
 from tinybh.runtime import Queue, abi
@@ -84,7 +85,7 @@ def test_x280_sampler_latency(card, vocab, dt, temp, max_us):
   out_mem = card.alloc_host(4)
   try:
     g = Queue()
-    g._with_capture(lambda: bh.x280.sample(
+    g._with_capture(lambda: bh_x280.sample(
       buf, vocab_size=vocab, temperature=temp, top_k=50 if temp > 0 else 0,
       top_p=0.9 if temp > 0 else 1.0, seed=42, out=out_mem, timed=True,
     ))
@@ -103,7 +104,7 @@ def test_x280_sampler_latency(card, vocab, dt, temp, max_us):
 # ---- Offline X280 ABI / encoding checks ----
 
 def test_x280_sample_args_encoding():
-  raw = bh.x280.pack_sample_args(0x100000, 128256, dtype=0, temperature=0.8, top_k=50, top_p=0.9, out_addr=0x200000)
+  raw = bh_x280.pack_sample_args(0x100000, 128256, logits_addr1=0x300000, split_vocab=64128, dtype=0, temperature=0.8, top_k=50, top_p=0.9)
   assert len(raw) == abi.SAMPLE_ARG_BYTES
-  vals = struct.unpack(bh.x280._SAMPLE_FMT, raw)
-  assert (vals[0], vals[1], vals[2], vals[4], vals[-1]) == (0x100000, 128256, 0, 50, 0x200000)
+  vals = struct.unpack(bh_x280._SAMPLE_FMT, raw)
+  assert (vals[0], vals[1], vals[5], vals[6], vals[7], vals[8]) == (0x100000, 0x300000, 128256, 64128, 0, 50)
