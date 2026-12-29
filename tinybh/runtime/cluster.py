@@ -15,9 +15,13 @@ class EthLink(NamedTuple):
   src_ch: int
   dst_ch: int
   @property
-  def src_coord(self) -> int: return 64 + ETH_X[self.src_ch]
+  def src_coord(self) -> int:
+    """Packed NOC `(x, y)` coordinate of the source Ethernet tile."""
+    return 64 + ETH_X[self.src_ch]
   @property
-  def dst_coord(self) -> int: return 64 + ETH_X[self.dst_ch]
+  def dst_coord(self) -> int:
+    """Packed NOC `(x, y)` coordinate of the destination Ethernet tile."""
+    return 64 + ETH_X[self.dst_ch]
 
 class SharedRing:
   """Pinned host-memory ring buffer used for PCIe peer transfers between two cards."""
@@ -33,12 +37,20 @@ class SharedRing:
       raise
     self.reset()
   def reset(self):
+    """Reset the ring's producer and consumer counters to zero."""
     if self.va is None: raise ValueError("PCIe ring is closed")
     self.ctl[0] = self.ctl[4] = 0
-  def prod_addr(self, card:Card) -> int: return self.bus[card]
-  def cons_addr(self, card:Card) -> int: return self.bus[card] + 16
-  def slot_addr(self, card:Card, slot:int) -> int: return self.bus[card] + 4096 + (slot % self.slots) * self.slot_bytes
+  def prod_addr(self, card:Card) -> int:
+    """Return the producer counter bus address as mapped for `card`."""
+    return self.bus[card]
+  def cons_addr(self, card:Card) -> int:
+    """Return the consumer counter bus address as mapped for `card`."""
+    return self.bus[card] + 16
+  def slot_addr(self, card:Card, slot:int) -> int:
+    """Return the data payload bus address of ring `slot` as mapped for `card`."""
+    return self.bus[card] + 4096 + (slot % self.slots) * self.slot_bytes
   def close(self):
+    """Unpin this ring from all cards and release its anonymous host mapping."""
     if self.va is None: return
     for c in list(self.bus):
       with contextlib.suppress(OSError): c.unpin(self.va, self.nbytes)
@@ -112,16 +124,21 @@ def get_card(idx:int|str|Card=0) -> Card:
   return _cards[i]
 
 @cache
-def pcie_pair(src:Card, dst:Card) -> Cluster: return Cluster([src, dst], eth=False)
+def pcie_pair(src:Card, dst:Card) -> Cluster:
+  """Return a cached PCIe-only two-card `Cluster` connecting `src` and `dst`."""
+  return Cluster([src, dst], eth=False)
 
 def ensure_cluster(cards:tuple[Card, ...]|list[Card]) -> Cluster:
-  null = isinstance(cards[0], NullCard)
+  """Return a `Cluster` covering `cards`, reusing or expanding the default cluster when possible."""
+  cs = list(cards)
+  null = isinstance(cs[0], NullCard)
   cluster = _clusters.get(null)
-  if cluster and all(c in cluster.cards for c in cards): return cluster
-  if len(cards) > 1 and all(hasattr(c, "trained_eth") for c in cards):
-    _clusters[null] = Cluster(list(dict.fromkeys([*(cluster.cards if cluster else ()), *cards])))
+  if cluster and all(c in cluster.cards for c in cs): return cluster
+  if len(cs) > 1 and all(hasattr(c, "trained_eth") for c in cs):
+    _clusters[null] = Cluster(list(dict.fromkeys([*(cluster.cards if cluster else ()), *cs])))
     return _clusters[null]
-  return pcie_pair(cards[0], cards[1])
+  if len(cs) < 2: raise ValueError("expected at least two cards")
+  return pcie_pair(cs[0], cs[1])
 
 def get_cluster(n:int|None=None) -> Cluster:
   """Return the default cluster for the current device mode, initializing at least n cards."""

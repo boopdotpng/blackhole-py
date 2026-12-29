@@ -109,7 +109,7 @@ class _Printer:
       return f"load_l1{bounds}({self.ref(x.arg)}, {self.scalar(args[0])})"
     try: inferred = args[0].clamp(args[1].arg, args[2].arg) if op == "clamp" else alu(op, *args)
     except (OverflowError, ValueError): inferred = None
-    if inferred is x and op in _SOP: return _infix(_SOP[op], *args, outer, self.scalar)
+    if inferred is x and op in _SOP: return _infix(_SOP[op], args[0], args[1], outer, self.scalar)
     return op + ("" if inferred is x else tag) + _tuple(map(self.scalar, args))
 
   def define(self, x, scope=(), prefix="v"):
@@ -139,6 +139,7 @@ class _Printer:
     a = o.arg
     scalars = " scalars " + self.route(a.scalars) if isinstance(a, Region) and a.scalars else ""
     if o.kind == "RANGE":
+      assert isinstance(a, Region) and a.index is not None
       carry = (f"{self.define(y, o.scope + (o.id,))} = {self.ref(x)}" for x, y in zip(o.src, o.dst, strict=True))
       test = "" if a.test is None else " while " + self.scalar(a.test)
       return f"loop {self.scalar(a.index)} in {self.scalar(a.bound)} carry " + _tuple(carry) + scalars + test

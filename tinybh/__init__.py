@@ -1,15 +1,27 @@
-"""Tenstorrent Blackhole kernel DSL, compiler, runtime, verifier, precision auditor, and profiler."""
+"""Tenstorrent Blackhole kernel DSL, 5-RISC compiler, runtime, Lean 4 verifier, precision auditor, and profiler.
+
+Import as `import tinybh as bh` for the full user-facing API:
+
+- **Kernel authoring**: `kernel`, `Graph`, `DRAM`, `L1`, `Math`, `sfpu`, `zeros`, `full`, `splat`, `stack`,
+  `lane_row`, `lane_col`, `rows`, `cols`.
+- **Buffers & layouts**: `Buffer`, `TILED`, `ROW_MAJOR`, `dtypes`.
+- **Execution & multi-card**: `Queue`, `jit`, `Variable`, `Cluster`.
+- **Flags & context**: `Context`, `set_context`, `DEBUG`, `NULL`, `VIZ`.
+- **Verification, sim & profiling**: `verify`, `sim`, `tools`.
+"""
 import importlib as _importlib
 from typing import TYPE_CHECKING
 from tinygrad.dtype import dtypes as dtypes
 from tinygrad.uop.ops import UOp as _UOp
-from tinybh.helpers import Context as Context
+from tinybh.helpers import Context as Context, DEBUG as DEBUG, NULL as NULL, VIZ as VIZ, set_context as set_context
 
 Variable = _UOp.variable
+"""Create a bounded symbolic integer variable (`bh.Variable("pos", 0, max_ctx - 1)`) for `@bh.jit` dynamic scalars."""
 
 if TYPE_CHECKING:
   from tinybh import sim as sim, tools as tools, verify as verify
   from tinybh.compiler.dsl import (
+    DRAM as DRAM, Graph as Graph, L1 as L1, Math as Math,
     cols as cols, full as full, kernel as kernel, lane_col as lane_col, lane_row as lane_row,
     rows as rows, sfpu_ops as sfpu, splat as splat, stack as stack, zeros as zeros,
   )
@@ -25,13 +37,14 @@ _LAZY = {
   "tools": ("tinybh.tools", None),
   "verify": ("tinybh.verify", None),
   "sfpu": ("tinybh.compiler.dsl", "sfpu_ops"),
-  **{n: ("tinybh.compiler.dsl", n) for n in ("kernel", "zeros", "full", "splat", "stack", "lane_row", "lane_col", "rows", "cols")},
+  **{n: ("tinybh.compiler.dsl", n) for n in ("DRAM", "Graph", "L1", "Math", "kernel", "zeros", "full", "splat", "stack", "lane_row", "lane_col", "rows", "cols")},
   **{n: ("tinybh.runtime.buffer", n) for n in ("Buffer", "ROW_MAJOR", "TILED")},
 }
 
 __all__ = [
-  "Buffer", "Cluster", "Context", "Queue", "ROW_MAJOR", "TILED", "Variable", "cols", "dtypes", "full",
-  "jit", "kernel", "lane_col", "lane_row", "rows", "sfpu", "sim", "splat", "stack", "tools", "verify", "zeros",
+  "Buffer", "Cluster", "Context", "DEBUG", "DRAM", "Graph", "L1", "Math", "NULL", "Queue", "ROW_MAJOR", "TILED", "VIZ", "Variable",
+  "cols", "dtypes", "full", "jit", "kernel", "lane_col", "lane_row", "rows", "set_context", "sfpu", "sim", "splat", "stack",
+  "tools", "verify", "zeros",
 ]
 
 def __dir__(): return __all__

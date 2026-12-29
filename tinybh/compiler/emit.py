@@ -10,13 +10,82 @@ from math import prod
 from tinybh.asm import S0, ZERO, Reg, RInst
 from tinybh.autogen import cfg, tensix as tt
 from tinygrad.dtype import dtypes
-from tinybh.raw import Scoreboard, Stream, check_words, validate
+from tinybh.raw import ENGINES, Stream, check_words, validate
 from tinybh.runtime import abi
 from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, Port, Push, RemoteRead, Route, Send, Store
 from .ir import load_refs, opener_of, val
-from .lower import ACCUMULATING, COUNTERS, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
+from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, _alloc_credits, semaphore
 
 W, S, O = tt.Wait, tt.Stall, tt.TensixOp
+
+class Scoreboard:
+  def __init__(self, role: int, write):
+    self.role, self.write = role, write
+    self.busy, self.prev, self.known = 0, None, {}
+
+  def stall(self, stall, wait: int):
+    if wait: self.write(tt.STALLWAIT(stall=stall, wait=wait))
+
+  def drain(self, wait: int):
+    if w := self.busy & wait:
+      self.stall(S.THREAD, w)
+      self.busy &= ~w
+      if w & W.SFPU: self.prev = None
+
+  def boundary(self, forget=None):
+    self.stall(S.THREAD, self.busy)
+    if self.prev is not None and (self.prev.sfpu_post_nop or self.prev.lreg_late_writes): self.write(tt.SFPNOP())
+    self.busy, self.prev = 0, None
+    if forget is None: self.known = {}
+    else: self.forget(forget)
+
+  def forget(self, fields):
+    for f in fields:
+      self.known.pop(f, None)
+      self.known.pop((f.space, f.word), None)
+
+  def prepare_sfpu(self, w):
+    if self.prev is not None and tt.needs_sfp_nop(self.prev, w): self.write(tt.SFPNOP())
+    if self.busy & W.MATH: self.drain(self.busy)
+    self.prev = w
+    self.busy |= W.SFPU
+
+  def tx(self, *words):
+    for w in words:
+      unit = int(w.unit)
+      if unit == W.SFPU:
+        self.prepare_sfpu(w)
+        self.write(w)
+        continue
+      op = w.op
+      if unit & W.MATH and self.busy & W.SFPU: self.drain(self.busy)
+      elif op is O.SETRWC and self.busy & W.SFPU: self.drain(W.SFPU)
+      if op is O.SEMPOST: self.stall(S.SYNC, self.busy)
+      self.write(w)
+      if op is O.STALLWAIT and w.stall == S.THREAD:
+        self.busy &= ~int(w.wait)
+        if int(w.wait) & W.SFPU: self.prev = None
+      self.busy |= unit & ENGINES
+
+  def configure(self, *settings):
+    changes, wait = {}, 0
+    for f, v in settings:
+      if f.space is cfg.C and f.owner not in (-1, self.role - 2): raise ValueError(f"wrong owner for {f.name}")
+      key = f.space, f.word
+      old, bits = self.known.get(key, 0), v << f.shift
+      if not f.volatile and key in self.known and old & f.mask == bits and f.space is cfg.T: continue
+      if not f.volatile and self.known.get(f) == v: continue
+      self.known[f] = v
+      self.known[key] = old & ~f.mask | bits
+      changes[key] = changes.get(key, 0) | f.mask
+      wait |= f.reader
+    self.stall(S.CFG, self.busy & wait)
+    for (space, word), mask in changes.items():
+      bits = self.known[space, word]
+      if space is cfg.T: self.write(tt.SETC16(word=word, value=bits))
+      else:
+        for byte, rmw in enumerate(cfg.RMW_OPS):
+          if m := mask >> (byte * 8) & 255: self.write(rmw(word=word, mask=m, data=(bits >> (byte * 8)) & m))
 
 # **** REPLAY buffers and MOP templates ****
 
@@ -71,7 +140,7 @@ class ReplayCache:
       e.words(0x13)
       for w in tt.replay_record(record): e.words(tt.inline(int(w)), 0x13)
       self.replay_body = rec_key
-    if self.mop_cfg != cfg_words:
+    if cfg_words is not None and self.mop_cfg != cfg_words:
       base = e.li(cfg.MOP_CFG)
       for i, w in enumerate(cfg_words): e.st(base, e.li(w), 4 * i)
       e.fence()
@@ -98,7 +167,8 @@ _IMM_OPS = {"add": "addi", "and": "andi", "or": "ori", "xor": "xori", "slt": "sl
 
 class Emitter(Stream):
   def __init__(self, p, role: int, credit_slots: dict[int | str, int], trips: dict[int, int] | None = None):
-    super().__init__(role, audit=False)
+    super().__init__(role, audit=role >= UNPACK)
+    self.score = Scoreboard(role, self.word)
     self.credit_slots, self.p = credit_slots, p
     self.trips = trips if trips is not None else {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
@@ -111,6 +181,27 @@ class Emitter(Stream):
     self.resident_bodies, self.stepped, self.stepped_loops = {}, {}, set()
     self.branches = {o.id for o in p.ops if o.kind == "IF"}
     self.hoisted, self.math_loops, self.notes = set(), {}, {}
+
+  def finish_tensix(self, off: int = 4) -> None:
+    self.score.boundary(forget=())
+    pc = self.li(cfg.PC_BUF)
+    self.st(pc, ZERO, off)
+    self.op("andi", self.ld(pc, off), imm=0)
+
+  def bump(self, off: int, base: Reg = ZERO) -> tuple[Reg, Reg]:
+    old = self.ld(base, off)
+    new = self.op("addi", old, imm=1)
+    self.st(base, new, off)
+    return old, new
+
+  @contextmanager
+  def countdown(self, n: int, step: int = 1):
+    cnt, top = self.vreg(), self.label()
+    self.emit(RInst("li", cnt, imm=n))
+    self.lbl(top)
+    yield
+    self.emit(RInst("addi", cnt, cnt, imm=-step))
+    self.br("blt", ZERO, cnt, top)
 
   # Walking the stream
 
@@ -304,7 +395,7 @@ class Emitter(Stream):
   def _loop_needs_drain(self, body, forget) -> bool:
     if forget or self.score.prev is not None: return True
     if self.role == MATH:
-      return any((isinstance(b.arg, InstPlan) and b.arg.uses_sfpu) or (b.kind == "SYNC" and b.arg.via == "counter") for b in body)
+      return any((b.kind == "SYNC" and b.arg.via == "counter") or (isinstance(b.arg, InstPlan) and b.arg.uses_sfpu) for b in body)
     return True
 
   def signals(self, o) -> bool:
@@ -513,7 +604,9 @@ class Emitter(Stream):
       return
     if plan.cfg and not (self.role == UNPACK and o.id in self.resident_bodies): self.score.configure(*plan.cfg)
     if o.id in self.math_loops:
-      self.replay.prepare(self, self._repeat_spec(o))
+      spec = self._repeat_spec(o)
+      assert spec is not None
+      self.replay.prepare(self, spec)
       if self.score.busy & W.SFPU: self.score.boundary(forget=())
       self.word(tt.MOP(template=1))
       self.score.busy |= W.MATH
@@ -888,35 +981,22 @@ def emit_collective(e, o):
 
 def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
-  ctrl = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=COUNTERS)
-  def alloc(n: int) -> int:
-    nonlocal ctrl
-    at, ctrl = ctrl, ctrl + n
-    return at
-  credit_slots, traffic, ports, ex_size, ex_rounds = {}, [0, 0], {}, 0, 0
-  if any(isinstance(o.arg, (Port, RemoteRead)) for o in p.ops): credit_slots["pull"] = alloc(16)
+  if p.credit_slots is not None: credit_slots, ctrl = p.credit_slots, p.ctrl_end
+  else:
+    base = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=abi.KERNEL_CTRL)
+    credit_slots, ctrl = _alloc_credits(p, p.ops, base)
+  if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("communication credits exceed control region")
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+  traffic, ex_size, ex_rounds = [0, 0], 0, 0
   for o in p.ops:
-    if o.kind not in ("DMA", "COMM") or isinstance(o.arg, RemoteRead) or o.arg == "l1_copy": continue
-    if isinstance(o.arg, Port):
-      key = o.arg.buffers(o)[0].id
-      if key not in ports: ports[key] = alloc(16 * max(len(o.arg.sources), len(o.arg.targets)))
-      credit_slots[o.id] = ports[key]
-      continue
-    if isinstance(o.arg, Barrier):
-      credit_slots[o.id] = alloc(48 if isinstance(o.arg, Route) else 32)
-      continue
+    if o.kind not in ("DMA", "COMM") or isinstance(o.arg, (RemoteRead, Port, Barrier)) or o.arg == "l1_copy": continue
     calls = prod(trips.get(i, 1) for i in o.scope)
-    size = o.src[0].nbytes * calls
     if o.kind == "COMM":
       if o.arg == "exchange": ex_size, ex_rounds = o.src[0].nbytes, ex_rounds + calls
-      else: credit_slots[o.id] = alloc(32)
     elif isinstance(o.arg, Multicast):
-      credit_slots[o.id] = alloc(16 * (1 + p.placement[o.dst[0].id].depth))
-      traffic[o.role] += (size // (1 + o.arg.peers.vmax)) * 348
+      traffic[o.role] += (o.src[0].nbytes * calls // (1 + o.arg.peers.vmax)) * 348
     else:
-      traffic[o.role] += size * (428 if o.arg == "write" else 348)
-  if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("communication credits exceed control region")
+      traffic[o.role] += o.src[0].nbytes * calls * (428 if o.arg == "write" else 348)
   emitters = [Emitter(p, i, credit_slots, trips) for i in range(len(p.streams))]
   code, asm = zip(*(e.run(s) for e, s in zip(emitters, p.streams)))
   end = max((s.end for s in p.placement.values() if s.output is None), default=abi.DATA_BASE)

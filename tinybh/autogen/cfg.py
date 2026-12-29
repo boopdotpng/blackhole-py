@@ -29,6 +29,7 @@ W = tt.Wait
 RMW_OPS = (tt.RMWCIB0, tt.RMWCIB1, tt.RMWCIB2, tt.RMWCIB3)
 
 class Field(NamedTuple):
+  """Bitfield descriptor in per-thread `ThreadConfig` (`SETC16`) or shared `Config` (`RMWCIB`/`WRCFG`/`TENSIX_CFG`); call `field(value)` to make a `Set`."""
   space: Space
   word: int
   shift: int
@@ -38,19 +39,26 @@ class Field(NamedTuple):
   reader: int = 0         # tt.Wait bitmask of engines that read this field (for STALLWAIT(CFG))
   volatile: bool = False  # loop/emitter-owned dynamic field (never deduplicated or hoisted)
   @property
-  def mask(self) -> int: return ((1 << self.width) - 1) << self.shift
-  def __call__(self, value) -> Set:
+  def mask(self) -> int:
+    """Bitmask of this field within its 32-bit config word."""
+    return ((1 << self.width) - 1) << self.shift
+  def __call__(self, value: int) -> Set:
+    """Validate `value` fits `width` bits and return a `Set(self, value)` assignment."""
     value = int(value)
     if not 0 <= value < 1 << self.width: raise ValueError(f"{self.name}: {value} does not fit {self.width} bits")
     return Set(self, value)
 
 class Set(NamedTuple):
+  """Bound `(field, value)` config assignment produced by `Field(value)` for `SETC16`/`RMWCIB`/MMIO emission."""
   field: Field
   value: int
   @property
-  def bits(self) -> int: return self.value << self.field.shift
+  def bits(self) -> int:
+    """`value` shifted into its bit position within `field.word`."""
+    return self.value << self.field.shift
 
 class DataFormat(IntEnum):
+  """4-bit Blackhole hardware `DataFormat` codes shared by Unpackers, FPU, SFPU, and Packer (`*_B` = 8-bit exponent)."""
   FLOAT32, FLOAT16, BFP8, BFP4, TF32, FLOAT16_B, BFP8_B, BFP4_B, INT32, UINT16, LF8, BFP2 = range(12)
   INT8, BFP2_B = 14, 15
 
@@ -63,6 +71,7 @@ def _c(word:int, shift:int, width:int, name:str, owner:int=-1, reader:int=0, vol
 
 @dataclass(frozen=True)
 class AddrMod:
+  """One of 8 per-thread FPU/SFPU address-modifier slots (`ThreadConfig` words `12+s`, `28+s`) controlling `SrcA`/`SrcB`/`Dst`/`Fidelity` RWC updates."""
   srca_incr: Field; srca_cr: Field; srca_clear: Field
   srcb_incr: Field; srcb_cr: Field; srcb_clear: Field
   dst_incr: Field; dst_cr: Field; dst_clear: Field; dst_c_to_cr: Field
@@ -82,6 +91,7 @@ class AddrMod:
 
 @dataclass(frozen=True)
 class PackAddrMod:
+  """One of 4 per-thread Packer address-modifier slots (`ThreadConfig` words `37+s`) controlling `Y`/`Z` source and destination ADC updates."""
   ysrc_incr: Field; ysrc_cr: Field; ysrc_clear: Field
   ydst_incr: Field; ydst_cr: Field; ydst_clear: Field
   zsrc_incr: Field; zsrc_clear: Field; zdst_incr: Field; zdst_clear: Field
@@ -99,6 +109,7 @@ class PackAddrMod:
 
 @dataclass(frozen=True)
 class ThreadCfg:
+  """Per-TRISC `ThreadConfig` register map (written whole-word via `SETC16`): `dst_offset`, SFPU format override, unpacker context controls, and `addr_mod`/`pack_addr_mod` tables."""
   cfg_bank: Field; dst_offset: Field; disable_implied_srca: Field
   sfpu_dst_fmt_en: Field; sfpu_dst_fmt: Field; srca_override_addr: Field
   disable_clr_dvalid_a: Field; disable_clr_dvalid_b: Field; fidelity_phase: Field
@@ -129,6 +140,7 @@ ADDR_MOD, PACK_ADDR_MOD = THREAD.addr_mod, THREAD.pack_addr_mod
 
 @dataclass(frozen=True)
 class MathCfg:
+  """Shared Matrix Unit / FPU `Config` fields (`SrcA`/`SrcB`/`Dst` formats, FP32 accumulation, INT8 math, ReLU, and state reset)."""
   srca_fmt: Field; srcb_fmt: Field; dst_fmt: Field
   fp32_dst_acc: Field; sfpu_fp32_acc: Field; int8_math_enabled: Field
   zero_flag_disabled_src: Field; srca_unsigned: Field; srcb_unsigned: Field
@@ -153,6 +165,7 @@ UNPACK_A_CONTEXTS, UNPACK_B_CONTEXTS = 8, 2  # unpacker 1 on contexts 2..7 hangs
 
 @dataclass(frozen=True)
 class UnpackerCfg:
+  """Shared `Config` fields for one Blackhole Unpacker (`UNPACK[0]`->`SrcA`, 8 contexts; `UNPACK[1]`->`SrcB`, 2 contexts): formats, dims, strides, transpose/tilize, and L1/Dst addresses."""
   in_fmt: Field; uncompressed: Field; x_dim: Field; y_dim: Field; z_dim: Field; w_dim: Field
   out_fmt: Field; lf8_e4m3: Field; transpose: Field; tileize_mode: Field; tileize_row_pitch: Field
   override_fmt: Field; force_shared_exp: Field; shared_exp: Field; add_dst_addr_cntr: Field
@@ -206,6 +219,7 @@ PACK_CONTEXTS = 4
 
 @dataclass(frozen=True)
 class PackContext:
+  """Shared `Config` fields for one Packer context (`PACK.ctx[0..3]`): L1 destination address, input/output formats, exponent section size, L1 accumulate, and tile geometry."""
   exp_section_size: Field; l1_dest_addr: Field; disable_zero_compress: Field; disable_pack_zero_flags: Field
   out_fmt: Field; in_fmt: Field; l1_acc: Field; downsample_mask: Field
   pack_per_xy_plane: Field; pack_reads_per_xy_plane: Field; pack_xys_per_tile: Field; dst_target_offset: Field
@@ -230,6 +244,7 @@ class PackContext:
 
 @dataclass(frozen=True)
 class PackerCfg:
+  """Shared `Config` fields for the Blackhole Packer: 32-bit/int8 read modes, `Dst`/L1 Y/Z/W strides, edge/row/face masks, and the 4 `PackContext` entries."""
   lf8_e4m3: Field; read_32b: Field; read_unsigned: Field; read_int8: Field; round_10b: Field
   y_stride: Field; z_stride: Field; w_stride: Field
   l1_y_stride: Field; l1_z_stride: Field; l1_w_stride: Field

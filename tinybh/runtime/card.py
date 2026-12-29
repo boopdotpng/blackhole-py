@@ -3,7 +3,7 @@ from __future__ import annotations
 import atexit, collections, contextlib, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import Any, Callable, TypeVar, cast
 from tinybh.helpers import getenv, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
@@ -26,8 +26,10 @@ X280_CLUSTER_LOCAL_BANKS = (5, 6, 7, 7)
 X280_PLL_SOLUTIONS = {200: (128, (15, 15, 15, 15)), 800: (64, (1, 1, 1, 1)), 1000: (80, (1, 1, 1, 1)), 1750: (140, (1, 1, 1, 1))}
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xFFB121B0, 0x47800, 1 << 11, 0x180BF
 TT_TIMEOUT_MS = float(getenv("TT_TIMEOUT_MS", 30000))
+_T = TypeVar("_T")
 
 def until(what:str, fn, timeout:float=30.0, *, step:float=0.0, on_timeout=None):
+  """Poll `fn()` until it returns a value other than `None` or `False`, raising `RuntimeError` after `timeout` seconds."""
   if (ret := fn()) is not None and ret is not False: return ret
   end = time.perf_counter() + timeout
   while (ret := fn()) is None or ret is False:
@@ -44,7 +46,7 @@ class Mem:
   addr: int
   nbytes: int
   space: str                 # "dram" | "l1" | "host" | "pending"
-  host: MMIOInterface | None = None
+  host: MMIOInterface | _NullMem | None = None
   _heap: Allocator | None = None
   _freed: bool = False
   _parent: Mem | None = None
@@ -86,6 +88,7 @@ class RingQueue:
     struct.pack_into("<Q", win.mv, abi.X280_CTRL_OFF + 8, card.timeline.addr)
 
   def submit(self, cmd_addr:int, cmd:memoryview, seq:int):
+    """Enqueue a command stream (inline if small enough, else by bus address) and advance the write pointer."""
     nbytes = cmd.nbytes
     inline = nbytes <= abi.INLINE_BYTES
     depth = abi.INLINE_SLOTS if inline else abi.RING_DEPTH
@@ -137,7 +140,9 @@ class Card:
     except RuntimeError: mrisc = MRISC_PORTS
     if mrisc != MRISC_PORTS: raise RuntimeError(f"CMFW reports MRISC DRAM ports {mrisc:#x}, expected {MRISC_PORTS:#x}")
     self.workers = list(self.grid.worker_coords())
-    self.all_tiles, self.exchange_peer, self.eriscs, self._viz_oob = self.grid.all_tiles_rect(), None, {}, None
+    self.all_tiles, self.eriscs = self.grid.all_tiles_rect(), {}
+    self.exchange_peer: Card | None = None
+    self._viz_oob: Any = None
     self._x280_win = self.window(abi.X280_TILE, abi.X280_DDR_BASE)[1]
     self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
     self._boot_x280()
@@ -145,6 +150,7 @@ class Card:
     self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=abi.DRAM_BASE, block_size=self.grid.banks * abi.DRAM_PAGE)
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred = {}, None, {}, collections.deque()
     self.timeline = self.alloc_host(16)
+    assert self.timeline.host is not None
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv  # [0]=done (X280), [1]=submitted (host)
     self.tl[0] = self.tl[1] = 0
     self.ring = RingQueue(self)
@@ -156,30 +162,49 @@ class Card:
   # ---- KMD / MMIO ----
 
   def ioctl(self, nr:int, fmt:str, *args:int) -> tuple[int, ...]:
+    """Issue a `tt-kmd` ioctl `nr` packed with struct `fmt` and return the unpacked response fields."""
     self.fd.ioctl(0xfa00 | nr, data := bytearray(struct.pack("<" + fmt, *args)))
     return struct.unpack("<" + fmt, data)
-  def in_use(self) -> bool: return bool(self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2)
-  def reset_device(self, flag:int) -> bool: return self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)[-1] == 0
-  def set_power(self, on:bool): self.ioctl(SET_POWER_STATE, "IIBBH28x", 40, 0, 0, 15, 15 if on else 0)
-  def pin(self, va:int, size:int) -> int: return self.ioctl(PIN_PAGES, "IIQQQQ", 16, 2, va, size, 0, 0)[-1]
-  def unpin(self, va:int, size:int): self.ioctl(UNPIN_PAGES, "QQQ", va, size, 0)
+  def in_use(self) -> bool:
+    """Return True if another process holds the exclusive device lock."""
+    return bool(self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2)
+  def reset_device(self, flag:int) -> bool:
+    """Request a `tt-kmd` device reset with `flag` and return True on success."""
+    return self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)[-1] == 0
+  def set_power(self, on:bool):
+    """Toggle card high-power / active clock state via `tt-kmd`."""
+    self.ioctl(SET_POWER_STATE, "IIBBH28x", 40, 0, 0, 15, 15 if on else 0)
+  def pin(self, va:int, size:int) -> int:
+    """Pin host virtual memory `[va, va + size)` for IOMMU DMA and return its bus address."""
+    return self.ioctl(PIN_PAGES, "IIQQQQ", 16, 2, va, size, 0, 0)[-1]
+  def unpin(self, va:int, size:int):
+    """Release an IOMMU DMA pin previously created by `pin()`."""
+    self.ioctl(UNPIN_PAGES, "QQQ", va, size, 0)
   def window(self, core:tuple[int, ...]|None=None, addr:int=0) -> tuple[int, MMIOInterface]:
+    """Allocate and mmap a 2 MiB PCIe TLB window, optionally targeting `core` at `addr`."""
     _, _, tlb, _, offset, _, _ = self.ioctl(ALLOCATE_TLB, "QQIIQQQ", TLB_SIZE, 0, 0, 0, 0, 0, 0)
     if core is not None: self.configure(tlb, core, addr)
     self._tlb_mmaps.append(va := self.fd.mmap(0, TLB_SIZE, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, offset))
     return tlb, MMIOInterface(va, TLB_SIZE)
   def configure(self, tlb:int, core:tuple[int, ...], addr:int):
+    """Retarget an allocated TLB handle to unicast `(x, y)` or multicast `(x0, y0, x1, y1)` at `addr`."""
     x0, y0, x1, y1 = core * (4 // len(core))
     self.ioctl(CONFIGURE_TLB, "IIQ4HBBB21x", tlb, 0, addr, x1, y1, x0, y0, 0, len(core) == 4, 1)
   def at(self, core:tuple[int, ...], addr:int, fmt:str="B") -> MMIOInterface:
+    """Return an `MMIOInterface` view onto `core` at `addr` using the card's reusable scratch TLB."""
     if self.target != (target := (core, addr & -TLB_SIZE)): self.configure(self.tlb, *target)
     self.target = target
     return self.win.view(addr % TLB_SIZE, fmt=fmt)
-  def read32(self, core:tuple[int, ...], addr:int) -> int: return self.at(core, addr, "I")[0]
-  def write32(self, core:tuple[int, ...], addr:int, val:int): self.at(core, addr, "I")[0] = val
+  def read32(self, core:tuple[int, ...], addr:int) -> int:
+    """Read a 32-bit little-endian word from `core` at `addr` over NOC MMIO."""
+    return self.at(core, addr, "I")[0]
+  def write32(self, core:tuple[int, ...], addr:int, val:int):
+    """Write a 32-bit little-endian word `val` to `core` at `addr` over NOC MMIO."""
+    self.at(core, addr, "I")[0] = val
 
   @cached_property
   def telemetry_table(self) -> dict[int, int]:
+    """Cached map from ARC firmware telemetry tag IDs to their ARC MMIO addresses."""
     table, data = self.read32(ARC, TELEMETRY_PTR), self.read32(ARC, TELEMETRY_DATA)
     if table in (0, 0xffffffff) or data in (0, 0xffffffff) or (self.read32(ARC, table) >> 16) & 0xff > 1:
       raise OSError("bad ARC telemetry table")
@@ -187,6 +212,7 @@ class Card:
     return {(e := self.read32(ARC, table + 8 + 4 * i)) & 0xffff: data + 4 * (e >> 16) for i in range(count)}
 
   def telemetry(self, tag:int) -> int:
+    """Read a single 32-bit ARC telemetry value by `tag` ID."""
     if tag not in self.telemetry_table: raise RuntimeError(f"ARC has no telemetry tag {tag}")
     return self.read32(ARC, self.telemetry_table[tag])
 
@@ -290,7 +316,7 @@ class Card:
       self._slew_pll4(1750)
       stats_mv[6] = (self.telemetry(TAG_L2CPUCLK0) * 1000) if TAG_L2CPUCLK0 in self.telemetry_table else 1750000
 
-  def x280_stats(self) -> dict[str, int | float]:
+  def x280_stats(self) -> dict[str, Any]:
     """Read live X280 dispatch, copy, sampler, and cycle-breakdown counters directly from coherent L3."""
     raw = bytes(self._x280_win.mv[abi.X280_STATS_OFF:abi.X280_STATS_OFF + 208])
     u32s = struct.unpack_from("<12I", raw, 0)
@@ -332,12 +358,14 @@ class Card:
     for w in self.workers: self._wait_for(w, abi.WORK_READY)
 
   def trained_eth(self) -> dict[int, tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Return `{channel: (local_id, remote_id)}` for all trained, enabled Ethernet links on this card."""
     live = (self.telemetry(TAG_ETH_LIVE_STATUS) >> 16) & self.eth_enabled
     return {ch: (tuple(self.at(c, BOOT_RESULTS + 0x3c0, "I")[:4]), tuple(self.at(c, BOOT_RESULTS + 0x3e0, "I")[:4]))
             for ch, x in enumerate(abi.ETH_X) if (live & (1 << ch)) and (c := (x, 1))
             and self.read32(c, BOOT_RESULTS + 4) == 1 and self.read32(c, BOOT_RESULTS + 0x204) == 1}
 
   def start_eth(self, ch:int):
+    """Boot resident `erisc.bin` link firmware on Ethernet channel `ch`."""
     if ch in self.eriscs: return
     if not (self.eth_enabled & (1 << ch)): raise RuntimeError(f"{self.name}: Ethernet channel {ch} is harvested/disabled")
     core, held = (abi.ETH_X[ch], 1), self.read32((abi.ETH_X[ch], 1), SOFT_RESET)
@@ -355,6 +383,7 @@ class Card:
     if len(self.eriscs) == 1: self.configure_exchange([ch])
 
   def configure_exchange(self, channels:list[int] | tuple[int, ...]):
+    """Stripe worker-to-ERISC exchange routing across the active Ethernet `channels`."""
     self.exchange_peer = None
     if not (k := len(channels)): return
     nocs = [(1 << 30) | (1 << 6) | abi.ETH_X[ch] for ch in channels]
@@ -368,6 +397,7 @@ class Card:
         self.at(w, abi.LINK_RANK, "B")[0:12] = struct.pack("<3I", slot, lane, k)
 
   def stop_eth(self):
+    """Hold all claimed ERISC cores back in reset and clear NOC cleanup registrations."""
     self.exchange_peer = None
     if not self.eriscs: return
     for core, held in list(self.eriscs.values()):
@@ -379,6 +409,7 @@ class Card:
 
   @property
   def l1_limits(self) -> tuple[int, ...]:
+    """Per-worker upper L1 byte limit available to kernel scratch before persistent L1 allocations."""
     if self._l1_limits is None:
       self._l1_limits = tuple(min((a for a, _, m in self.l1_allocs.values() if (m >> i) & 1), default=abi.L1_END)
                               for i in range(len(self.workers)))
@@ -405,27 +436,31 @@ class Card:
     self.deferred.append((int(self.tl[1]), m))
     self._reap()
 
-  def _with_reap(self, fn):
+  def _with_reap(self, fn:Callable[[bool], _T | None]) -> _T:
     for retry in (True, False):
       self._reap()
       if (res := fn(retry)) is not None: return res
       self.sync()
+    raise RuntimeError("unreachable")
 
   def check_l1(self, ends, name:str=""):
+    """Verify per-worker kernel scratch `ends` do not collide with persistent top-of-L1 allocations."""
     if not 0 < len(ends) <= len(self.workers): raise ValueError(f"{name}: invalid active worker count")
-    def step(retry):
+    def step(retry:bool) -> bool | None:
       limits = self.l1_limits[:len(ends)]
       if (bad := next((i for i, (e, l) in enumerate(zip(ends, limits)) if e > l), None)) is None: return True
       if not (retry and self.deferred):
         raise abi.L1Overflow(f"{self.name}: {name} reserves through {ends[bad]:#x} on core {bad}, persistent L1 starts at {limits[bad]:#x}")
+      return None
     self._with_reap(step)
 
   def alloc_dram(self, nbytes:int) -> Mem:
     """Allocate `nbytes` of bank-interleaved device DRAM."""
-    def step(retry):
+    def step(retry:bool) -> int | None:
       try: return self.dram_heap.alloc(nbytes)
       except MemoryError:
         if not retry: raise
+        return None
     return Mem(self, self._with_reap(step), nbytes, "dram", None, self.dram_heap)
 
   def alloc_l1(self, nbytes:int, cores:int|None=None) -> Mem:
@@ -433,12 +468,13 @@ class Card:
     mask = ((1 << len(self.workers)) - 1) if cores is None else cores
     if not 0 < mask < (1 << len(self.workers)): raise ValueError("invalid L1 worker mask")
     size = round_up(max(64, nbytes), 64)
-    def step(retry):
+    def step(retry:bool) -> int | None:
       addr = abi.L1_END - size
       for lo, hi, used in sorted(self.l1_allocs.values(), reverse=True):
         if mask & used and addr < hi and lo < addr + size: addr = lo - size
       if addr >= abi.DATA_BASE: return addr
       if not (retry and self.deferred): raise abi.L1Overflow(f"cannot allocate {nbytes} bytes of persistent L1")
+      return None
     m = Mem(self, addr := self._with_reap(step), nbytes, "l1")
     self.l1_allocs[id(m)], self._l1_limits = (addr, addr + size, mask), None
     return m
@@ -456,10 +492,14 @@ class Card:
     return Mem(self, addr := heap.alloc(nbytes), nbytes, "host", mmio.view(addr - base, nbytes), heap)
 
   def reset_stage(self):
+    """Reset the pinned host<->DRAM staging ring producer and consumer counters."""
+    assert self.stagectl.host is not None
     ctl = self.stagectl.host.view(0, 32, fmt="I").mv
     ctl[0] = ctl[4] = abi.STAGE_SLOTS
 
   def feed_stage(self, n:int, cin:bool, host_mv:memoryview, off:int, nb:int):
+    """Service one pipelined staging-ring slot `n` for host-to-device (`cin=True`) or device-to-host transfer."""
+    assert self.stagectl.host is not None and self.stage.host is not None
     ctl, stage = self.stagectl.host.view(0, 32, fmt="I").mv, self.stage.host.mv
     self.wait_signal(ctl, (n + 1 - abi.STAGE_SLOTS if cin else n + 1) & 0xffffffff, 4)
     pos = (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
@@ -468,6 +508,8 @@ class Card:
     ctl[0] = (n + 1) & 0xffffffff
 
   def finish_stage(self, count:int):
+    """Wait for `count` queued staging transfers to drain and reset staging counters."""
+    assert self.stagectl.host is not None
     self.wait_signal(self.stagectl.host.view(0, 32, fmt="I").mv, (abi.STAGE_SLOTS + count) & 0xffffffff, 4)
     self.reset_stage()
 
@@ -518,11 +560,14 @@ class Card:
     if (cached := getattr(self, "_fast_dma_prog_mem", None)) is not None: return cached
     prog = self._get_fast_dma_prog()
     lib = self.alloc_host(len(prog.image))
+    assert lib.host is not None
     lib.host[:] = prog.image
     self._fast_dma_prog_mem = (prog, lib)
     return prog, lib
 
-  def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
+  def copy_host(self, cin:bool, addr:int, raw:Any, nbytes:int|None=None):
+    """Synchronously copy `nbytes` between host buffer `raw` and device DRAM `addr` (`cin=True` uploads)."""
+    assert self.stage.host is not None
     mv = memoryview(raw).cast("B")
     nb, stage = mv.nbytes if nbytes is None else nbytes, self.stage.host.mv
     if not 0 <= nb <= mv.nbytes: raise ValueError("copy exceeds host buffer")
@@ -589,6 +634,7 @@ class Card:
     return seq
 
   def wait_signal(self, mv, value:int, idx:int=0):
+    """Spin until unsigned 32-bit counter `mv[idx]` reaches or passes `value` (mod 2^32)."""
     until("signal", lambda: ((int(mv[idx]) - value) & 0xffffffff) < 0x80000000, self.timeout_s, on_timeout=self.on_hang)
   def sync(self) -> None:
     """Block until all submitted compute and copy work on this card has completed."""
@@ -632,6 +678,7 @@ class Card:
     return "\n".join(lines)
 
   def on_hang(self):
+    """Collect a hang snapshot and raise `RuntimeError` when a device wait times out."""
     msg = f"{self.name} hang detected (timeout {self.timeout_s * 1000:.0f} ms)"
     try: msg += f"\n{self.name}: {self.hang_report()}"
     except Exception as e: msg += f"\n{self.name} hang snapshot failed: {e!r}"
@@ -658,9 +705,10 @@ class Card:
 
 class _NullMem:
   def __init__(self, n:int): self.buf = bytearray(n); self.mv = memoryview(self.buf)
+  def __getitem__(self, k): return self.buf[k]
   def __setitem__(self, k, v): self.buf[k] = v
   def view(self, off:int=0, sz:int|None=None, fmt:str="B"):
-    v = _NullMem(0); v.mv = self.mv[off:None if sz is None else off + sz].cast(fmt); return v
+    v = _NullMem(0); v.mv = self.mv[off:None if sz is None else off + sz].cast(cast(Any, fmt)); return v
 
 class NullCard(Card):
   """No-hardware Blackhole device (`NULL=1`): real DRAM/L1 heaps, Queue compilation, DEBUG, VIZ, precision, sim, and verify."""
@@ -672,24 +720,44 @@ class NullCard(Card):
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred, self._next_host = {}, None, {}, collections.deque(), 0x10000
     self.exchange_peer, self._closed, self._x280_win, self._viz_oob = None, False, None, None
     self.timeline = self.alloc_host(16)
+    assert self.timeline.host is not None
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv
     self.stage, self.stagectl = self.alloc_host(16), self.alloc_host(32)
   def alloc_host(self, nbytes:int) -> Mem:
+    """Allocate a mock pinned host buffer backed by an in-process `bytearray`."""
     addr, self._next_host = self._next_host, self._next_host + round_up(max(64, nbytes), 64)
     return Mem(self, addr, nbytes, "host", _NullMem(nbytes))
-  def pin(self, va:int, size:int) -> int: return va
-  def unpin(self, va:int, size:int): pass
+  def pin(self, va:int, size:int) -> int:
+    """No-op DMA pin returning `va` unchanged."""
+    return va
+  def unpin(self, va:int, size:int):
+    """No-op DMA unpin."""
+    pass
   def submit(self, addr:int, cmd:memoryview) -> int:
+    """Record a mock command stream submission and advance the submitted sequence counter."""
     self.tl[1] = (self.tl[1] + 1) & 0xffffffff
     return self.tl[1]
-  def wait_signal(self, mv, val:int, idx:int=0): pass
-  def sync(self): self.tl[0] = self.tl[1]
-  def feed_stage(self, *args): pass
-  def finish_stage(self, count:int): pass
-  def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
+  def wait_signal(self, mv, val:int, idx:int=0):
+    """No-op signal wait."""
+    pass
+  def sync(self) -> None:
+    """Mark all submitted mock streams as completed."""
+    self.tl[0] = self.tl[1]
+  def feed_stage(self, *args):
+    """No-op host staging transfer."""
+    pass
+  def finish_stage(self, count:int):
+    """No-op host staging completion."""
+    pass
+  def copy_host(self, cin:bool, addr:int, raw:Any, nbytes:int|None=None):
+    """Accept host-to-device uploads as a no-op; raise `RuntimeError` on device-to-host copyout."""
     if not cin: raise RuntimeError("no copyout on NULL")
-  def trained_eth(self) -> dict: return {}
-  def close(self) -> None: self._closed = True
+  def trained_eth(self) -> dict:
+    """Return an empty Ethernet link map (no physical links on `NullCard`)."""
+    return {}
+  def close(self) -> None:
+    """Mark this `NullCard` closed."""
+    self._closed = True
 
 class _AttachedCard(Card):
   # Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process.

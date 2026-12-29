@@ -16,6 +16,9 @@ from tinygrad.dtype import DType, dtypes
 
 class SFPUError(NotImplementedError): pass
 
+def _lane_pair(op: str):
+  return (lambda self, x: self._bin(op, x)), (lambda self, x: self._bin(op, x, flip=True))
+
 class LaneExpr:
   __slots__ = ()
   dtype: DType
@@ -64,16 +67,13 @@ class LaneExpr:
   def __neg__(self) -> LaneExpr: return LUnary("neg", a := self._as_lane(), a.dtype)
   def __invert__(self) -> LaneExpr: return LUnary("not", a := self._as_lane(), a.dtype)
 
-  def _pair(op: str):
-    return (lambda self, x: self._bin(op, x)), (lambda self, x: self._bin(op, x, flip=True))
-
-  __add__, __radd__ = _pair("add")
-  __sub__, __rsub__ = _pair("sub")
-  __mul__, __rmul__ = _pair("mul")
-  __and__, __rand__ = _pair("and")
-  __or__, __ror__ = _pair("or")
-  __xor__, __rxor__ = _pair("xor")
-  __lt__, __gt__ = _pair("lt")
+  __add__, __radd__ = _lane_pair("add")
+  __sub__, __rsub__ = _lane_pair("sub")
+  __mul__, __rmul__ = _lane_pair("mul")
+  __and__, __rand__ = _lane_pair("and")
+  __or__, __ror__ = _lane_pair("or")
+  __xor__, __rxor__ = _lane_pair("xor")
+  __lt__, __gt__ = _lane_pair("lt")
   def __le__(self, x): return NotImplemented if (p := self.__gt__(x)) is NotImplemented else ~p
   def __ge__(self, x): return NotImplemented if (p := self.__lt__(x)) is NotImplemented else ~p
   def __eq__(self, x): return self._bin("eq", x)  # type: ignore[override]
@@ -176,10 +176,10 @@ def map_lanes(roots: Sequence[LaneExpr], fn) -> list[LaneExpr]:
     kids = tuple(map(go, children))
     if children and any(a is not b for a, b in zip(kids, children)):
       match u:
-        case LUnary(op): u = LUnary(op, *kids, u.dtype)
-        case LBinary(op): u = LBinary(op, *kids, u.dtype)
-        case LWhere(): u = LWhere(*kids, u.dtype)
-        case LCast(): u = LCast(*kids, u.dtype, u.bitcast)
+        case LUnary(op): u = LUnary(op, kids[0], u.dtype)
+        case LBinary(op): u = LBinary(op, kids[0], kids[1], u.dtype)
+        case LWhere(): u = LWhere(kids[0], kids[1], kids[2], u.dtype)
+        case LCast(): u = LCast(kids[0], u.dtype, u.bitcast)
         case LSf(op): u = LSf(op, kids, u.dtype)
     memo[orig] = fn(u, go)
     return memo[orig]

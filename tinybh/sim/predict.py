@@ -1,3 +1,4 @@
+"""Offline GNN cycle predictor (`Predictor`, `EnsemblePredictor`, `predict_cycles`) backed by `libpredict.so`."""
 from __future__ import annotations
 import ctypes, struct, subprocess
 from functools import lru_cache
@@ -63,6 +64,32 @@ def default_predictor() -> Predictor | EnsemblePredictor:
   """Return the cached default P150 GNN predictor (or ensemble if all ensemble weights are present)."""
   return EnsemblePredictor(DEFAULT_ENSEMBLE) if all(w.exists() for w in DEFAULT_ENSEMBLE) else Predictor(DEFAULT_WEIGHTS)
 
-def predict_cycles(p, *, params: dict[str, int] | None = None) -> float:
-  """Predict P150 device cycles offline for a placed `KernelProgram` `p`."""
+def predict_cycles(p: Any, *, params: dict[str, int] | None = None) -> float:
+  """Predict P150 Blackhole device cycles offline for a placed `KernelProgram`.
+
+  Uses the default GNN ensemble (typically within 1-2% average error on P150 without touching hardware).
+  Most users call `kernel.cycles(*specs, params=...)` or `queue.cycles(params=...)` directly.
+
+  Args:
+    p: Placed Stage-3 (`place`) or later `KernelProgram`.
+    params: Optional mapping of launch scalar `g.param(...)` names to representative integer values.
+
+  Returns:
+    Predicted device cycle count (`float`).
+
+  ```python exec="true" source="above" result="python"
+  import tinybh as bh
+  from tinybh import dtypes
+
+  @bh.kernel
+  def scale(g, x):
+    out = g.dram(x)
+    for i in g.shard(x.shape[0]):
+      out[i] = x[i].read() * 2.0
+    return out
+
+  cyc = scale.cycles(bh.Buffer((140, 16, 16), dtypes.bf16))
+  print(f"predicted cycles: {cyc:.0f}")
+  ```
+  """
   return default_predictor().cycles(p, params=params)

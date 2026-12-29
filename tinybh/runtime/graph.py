@@ -4,11 +4,11 @@ import collections, inspect, struct, weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import UOp
 Variable = UOp.variable
-from tinybh.helpers import VIZ, round_up
+from tinybh.helpers import DEBUG, VIZ, colored, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.abi import Program
 from tinybh.runtime.card import Card, Mem
@@ -45,12 +45,12 @@ class _BlockHandle:
 @dataclass(frozen=True, slots=True)
 class _Op:
   kind: str          # exec, cpu_call, shard, copy_local, copy_host, link, ring
-  card: Card
+  card: Any
   timed: bool
   name: str
   payload: Any
-  reads: tuple[Mem, ...] = ()
-  writes: tuple[Mem, ...] = ()
+  reads: tuple[Any, ...] = ()
+  writes: tuple[Any, ...] = ()
   buf_reads: tuple[Any, ...] = ()
   buf_writes: tuple[Any, ...] = ()
   meta: Any = None
@@ -99,6 +99,7 @@ class _Stream:
     for i in range(active): self.l1_ends[i] = max(self.l1_ends[i], ends[i])
     if (key := (self.card, prog.pid)) not in programs:
       lib = self.card.alloc_host(len(prog.image))
+      assert lib.host is not None
       lib.host[:] = prog.image
       programs[key] = lib
     lib = programs[key]
@@ -162,6 +163,7 @@ class _Stream:
       self.mv = memoryview(self.blob)
     else:
       self.mem = self.card.alloc_host(len(self.blob))
+      assert self.mem.host is not None
       self.mem.host[:] = self.blob
       self.mv = self.mem.host.mv
       self.blob.clear()
@@ -218,21 +220,26 @@ class CompiledQueue:
         raise ValueError("LINK needs a matched pair of cards with identical worker counts, transfer sizes and rounds")
     self.programs, self.feeds = {}, []
     self.streams = {c: _Stream(c) for c in self.cards}
-    self.last, self.viz = dict.fromkeys(self.cards, 0), bool(VIZ.value)
-    timed_cnt = collections.Counter(op.card for op in ops if op.timed or self.viz)
+    self.last, self.viz, self.debug = dict.fromkeys(self.cards, 0), bool(VIZ.value), bool(DEBUG.value)
+    self._debug_meta: dict[int, tuple[str, str]] = {}
+    timed_cnt = collections.Counter(op.card for op in ops if op.timed or self.viz or self.debug)
     self.slots = {c: c.alloc_host(16 * timed_cnt[c]) for c in self.cards if timed_cnt[c]}
     self._stamps, slot_pos = [], dict.fromkeys(self.cards, 0)
     for op in ops:
       c = op.card
       q = self.streams[c]
-      if want_ts := (op.timed or self.viz):
+      if want_ts := (op.timed or self.viz or self.debug):
         sl, off = self.slots[c], slot_pos[c]
         slot_pos[c] += 16
         self._stamps.append((op, c, off // 8))
         q.pkt("IIQI", abi.PKT_TIMESTAMP, 0, sl.addr + off, 0)
-      if op.kind == "exec": q.add_exec(*op.payload, self.programs)
+      if op.kind == "exec":
+        prog, args = op.payload
+        q.add_exec(prog, args, self.programs)
       elif op.kind == "cpu_call": q.add_cpu_call(*op.payload)
-      elif op.kind == "copy_host": q.add_copy_host(*op.payload, self.feeds)
+      elif op.kind == "copy_host":
+        cin, dram, host_mv, nb = op.payload
+        q.add_copy_host(cin, dram, host_mv, nb, self.feeds)
       elif op.kind == "shard":
         dst, groups = op.payload
         for src, ids in groups:
@@ -263,43 +270,69 @@ class CompiledQueue:
       q.patch(patches)
     oob_profs: dict[Card, Any] = {}
     if self.viz:
-      from tinybh.x280 import OobProfiler
+      from tinybh.tools.oob import OobProfiler
       for c in self.cards:
         if c._x280_win is not None and any(op.card is c and op.kind == "exec" for op in self.ops):
-          if c._viz_oob is None: c._viz_oob = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
-          c._viz_oob.start()
-          oob_profs[c] = c._viz_oob
+          if (prof := c._viz_oob) is None:
+            c._viz_oob = prof = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
+          prof.start()
+          oob_profs[c] = prof
     for c, q in self.streams.items(): self.last[c] = c.submit(q.mem.addr if q.mem else 0, q.mv)
     # A readback can depend on a host upload to another card. Preserve capture order.
     for c, *feed in self.feeds: c.feed_stage(*feed)
     for c, q in self.streams.items():
       if q.feed_count: c.finish_stage(q.feed_count)
-    if wait or self.viz:
+    if wait or self.viz or self.debug:
       for c in self.cards: c.sync()
     oob_traces = {c: prof.stop() for c, prof in oob_profs.items()}
-    if self.viz and self._stamps:
+    if (self.viz or self.debug) and self._stamps:
       from tinybh.tools.viz import record_event, record_raw_program, record_x280
       for op, c, qidx in self._stamps:
-        mv = self.slots[c].host.view(fmt="Q").mv
+        assert (h := self.slots[c].host) is not None
+        mv = h.view(fmt="Q").mv
         t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
+        us = (t1 - t0) / abi.WALL_CLOCK_HZ
         prog = op.payload[0] if op.kind == "exec" else None
-        if prog is not None: record_raw_program(prog, grid=c.grid, if_missing=True)
-        oob_dict = None
-        if prog is not None and c in oob_traces:
-          tr = oob_traces[c]
-          sub = tr.slice_time(t0 // 27, t1 // 27)
-          if sub.n_samples < 2: sub = tr
-          oob_dict = sub.to_dict(prog=prog, per_worker=True)
-        record_event(c.name, op.kind, op.name, prog.pid if prog else 0, (prog.cores or len(c.workers)) if prog else 0,
-                     (t1 - t0) / abi.WALL_CLOCK_HZ, oob=oob_dict, start_us=t0 / abi.WALL_CLOCK_HZ, queue="x280")
-      for c in self.cards:
-        if c._x280_win is not None:
-          record_x280(c.name, c.x280_stats(), c.x280_profile(256))
+        cores = (prog.cores or len(c.workers)) if prog is not None else 0
+        if self.debug:
+          is_null = c.name.startswith("NULL")
+          tstr = colored("    NULL", "BLACK") if is_null else colored(f"{us / 1000:6.2f} ms" if us >= 1000 else f"{us:6.1f} us", "RED" if us >= 10_000 else "YELLOW" if us >= 1000 else "GREEN")
+          if prog is not None:
+            if (meta := self._debug_meta.get(prog.pid)) is None:
+              from tinybh.compiler.ir import dispatch_label, format_precision
+              kp = self._kernels.get(prog.pid)
+              meta = (dispatch_label(op.name, cores, kp), format_precision(kp) if kp is not None else "")
+              self._debug_meta[prog.pid] = meta
+            lbl, prec_s = meta
+            nstr = colored(f"{lbl:<22}", "WHITE")
+            pcol = f"  {prec_s}" if prec_s else ""
+            print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {nstr}  {tstr}{pcol}")
+          else:
+            print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {colored(f'{op.name:<22}', 'BLACK')}  {tstr}")
+        if self.viz:
+          if prog is not None: record_raw_program(prog, grid=c.grid, if_missing=True)
+          oob_dict = None
+          if prog is not None and c in oob_traces:
+            tr = oob_traces[c]
+            sub = tr.slice_time(t0 // 27, t1 // 27)
+            if sub.n_samples < 2: sub = tr
+            oob_dict = sub.to_dict(prog=prog, per_worker=True)
+          record_event(c.name, op.kind, op.name, prog.pid if prog else 0, cores,
+                       us, oob=oob_dict, start_us=t0 / abi.WALL_CLOCK_HZ, queue="x280")
+      if self.viz:
+        for c in self.cards:
+          if c._x280_win is not None:
+            record_x280(c.name, c.x280_stats(), c.x280_profile(256))
 
   def timings_us(self) -> list[tuple[str, float]]:
     """Sync all cards and return `(op_name, elapsed_microseconds)` for every `timed=True` operation."""
     for c in self.cards: c.sync()
-    return [(n, (int((mv := self.slots[c].host.view(fmt="Q").mv)[q + 1]) - int(mv[q])) / abi.WALL_CLOCK_HZ) for n, c, q in self.stamps]
+    out: list[tuple[str, float]] = []
+    for n, c, q in self.stamps:
+      assert (h := self.slots[c].host) is not None
+      mv = h.view(fmt="Q").mv
+      out.append((n, (int(mv[q + 1]) - int(mv[q])) / abi.WALL_CLOCK_HZ))
+    return out
 
   def precision(self):
     """Audit precision and hardware quirks across every kernel in this compiled queue."""
@@ -333,13 +366,39 @@ def _swap(v, m:dict[int, Any]):
   if isinstance(v, (tuple, list)): return type(v)(_swap(x, m) for x in v)
   return {k: _swap(x, m) for k, x in v.items()} if isinstance(v, dict) else v
 
-_capture = ContextVar("command_queue", default=None)
+_capture: ContextVar[Queue | None] = ContextVar("command_queue", default=None)
 
 class jit:
-  """Capture a step into a `Queue` on first call and replay patched command buffers without recompiling.
-  Works on both functions and `class Model` methods; pass bound `bh.Variable`s for dynamic scalars."""
+  """Capture a multi-kernel step into a `Queue` on first call and replay patched command streams with zero recompile.
+
+  Works on standalone functions and `class Model` methods. Pass bound `bh.Variable`s (e.g. `pos.bind(i)`) for
+  dynamic integer arguments such as KV-cache positions; replay patches buffer addresses and scalar arguments in place.
+
+  ```python exec="true" source="above" result="python"
+  import tinybh as bh
+  from tinybh import dtypes
+
+  @bh.kernel
+  def add_one(g, x):
+    out = g.dram(x)
+    for i in g.shard(x.shape[0]):
+      out[i] = x[i].read() + 1.0
+    return out
+
+  @bh.jit
+  def step(x):
+    return add_one(x)
+
+  with bh.Context(NULL=1):
+    x = bh.Buffer.zeros((140, 16, 16), dtypes.bf16)
+    y = step(x)
+    print("output:", y)
+    print(step.precision())
+  ```
+  """
   def __init__(self, f):
-    self.fn, self._sig, self.cache = f, inspect.signature(f), {}
+    self.fn, self._sig = f, inspect.signature(f)
+    self.cache: dict[Any, tuple[Queue, CompiledQueue, Any, dict[int, str]]] = {}
     self.queue: Queue | None = None
     self.compiled: CompiledQueue | None = None
     self.result: Any = None
@@ -402,13 +461,27 @@ class jit:
       out = q._with_capture(lambda: self.fn(*bound.args, **bound.kwargs))
       q._result = out
       self.cache[key] = (q, q.compile(outputs=out, _inputs=(mem_slots, root_slots)), out, ret_map)
-    self.queue, self.compiled, self.result, orig_ret = self.cache[key]
-    self.compiled.run(patches or None, wait=True)
-    return _swap(self.result, {oid: orig_args[p] for oid, p in orig_ret.items()}) if orig_ret else self.result
+    q_hit, compiled, result, orig_ret = self.cache[key]
+    self.queue, self.compiled, self.result = q_hit, compiled, result
+    compiled.run(patches or None, wait=True)
+    return _swap(result, {oid: orig_args[p] for oid, p in orig_ret.items()}) if orig_ret else result
 
 class Queue:
-  """Command queue recording kernel launches, host/device/inter-card copies, and L1 sharding before compilation."""
+  """Ordered command queue recording kernel launches, copies, X280 CPU calls, and L1 sharding before compilation.
+
+  Use `Queue.capture(fn, *args)` to record an entire model step offline with symbolic `Buffer` descriptors
+  for `.precision()`, `.cycles()`, or `bh.verify.check()`, or call `.compile()` / `.run()` on live hardware
+  (or under `NULL=1`) to plan temporary DRAM arenas and execute on the X280 command ring.
+  """
   def __init__(self, cluster: Cluster | None = None, *, grid: Grid | None = None, stage: str = "select", l1_floor: int = 0):
+    """Initialize an empty command queue.
+
+    Args:
+      cluster: Optional `Cluster` used for inter-card Ethernet/PCIe transport selection.
+      grid: Optional `Grid` for offline capture (defaults to `P150`).
+      stage: Compiler lowering stage used during offline capture (`'select'`, `'place'`, `'streams'`, or `'emit'`).
+      l1_floor: Initial L1 address floor tracked during offline capture.
+    """
     self.cluster, self.ops, self._refs, self._temps, self._kernels = cluster, [], {}, {}, {}
     self.blocks: list[QueueBlock] = []
     self._block_stack: list[int] = []
@@ -420,8 +493,22 @@ class Queue:
     self._result: Any = None
 
   @classmethod
-  def capture(cls, fn, *args, grid: Grid | None = None, stage: str = "select", **kwargs) -> Queue:
-    """Capture `fn(*args, **kwargs)` into a `Queue` without executing it (works with live or symbolic Buffers)."""
+  def capture(cls, fn: Callable[..., Any], *args: Any, grid: Grid | None = None, stage: str = "select", **kwargs: Any) -> Queue:
+    """Capture `fn(*args, **kwargs)` into a `Queue` without executing it on hardware.
+
+    Works both online (live `Buffer`s) and completely offline (symbolic `Buffer` descriptors) so you can
+    run `.precision()`, `.cycles()`, or `bh.verify.check()` on multi-kernel models before touching a card.
+
+    Args:
+      fn: Function, bound method, or `@bh.jit` callable to trace.
+      *args: Positional arguments forwarded to `fn`.
+      grid: Target `Grid` for offline capture (defaults to `P150`).
+      stage: Lowering stage for offline kernels (`'select'`, `'place'`, `'streams'`, or `'emit'`).
+      **kwargs: Keyword arguments forwarded to `fn`.
+
+    Returns:
+      Populated `Queue` containing all recorded launches and copies.
+    """
     from tinybh.runtime.buffer import Buffer
     target = fn.fn if isinstance(fn, jit) else getattr(fn, "__wrapped__", fn)
     buf_args = tuple(a for a in (*args, *kwargs.values()) if isinstance(a, Buffer))
@@ -478,7 +565,7 @@ class Queue:
 
   def _empty(self, shape, dtype=None, device=0, *, layout=None):
     from tinybh.runtime.buffer import Buffer
-    return self._with_capture(lambda: Buffer.empty(shape, dtype, device, layout=layout))
+    return self._with_capture(lambda: Buffer.empty(shape, dtype, device=device, layout=layout))
 
   def exec(self, card:Card, prog:Program, args:bytes|Sequence[Mem|int|Param]=b"", *,
            reads:Sequence[Mem]=(), writes:Sequence[Mem]=(), timed:bool=False, name:str="", _kernel:Any=None,
@@ -511,25 +598,29 @@ class Queue:
     """Record a host<->DRAM, intra-card DRAM, or inter-card (`via='eth'|'pcie'`) copy of `nbytes` bytes."""
     from tinybh.runtime.buffer import Buffer
     dst_buf, src_buf = (dst if isinstance(dst, Buffer) else None), (src if isinstance(src, Buffer) else None)
-    if dst_buf is not None: dst = dst_buf.mem
-    if src_buf is not None: src = src_buf.mem
-    if dst_buf is not None and src_buf is not None and (dst is None or src is None):
+    dst_m: Any = dst_buf.mem if dst_buf is not None else dst
+    src_m: Any = src_buf.mem if src_buf is not None else src
+    if dst_buf is not None and src_buf is not None and (dst_m is None or src_m is None):
       self._offline = True
       nb = min(src_buf.nbytes, dst_buf.nbytes) if nbytes is None else nbytes
       self.ops.append(_Op("copy_local", None, timed, name or "copy_local", (dst_buf, src_buf, nb), (src_buf,), (dst_buf,), (src_buf,), (dst_buf,), {"nbytes": nb, "via": via}))
       return
-    for m in (dst, src):
+    for m in (dst_m, src_m):
       if isinstance(m, Mem):
         m.check(self)
         if m.space == "l1": raise ValueError("use shard_l1 for worker L1 uploads")
         self._refs[id(m.root)] = m.root
-    if not isinstance(dst, Mem) and not isinstance(src, Mem): raise TypeError("copy requires a device allocation")
-    nb = min(m.nbytes for m in (src, dst) if isinstance(m, Mem)) if nbytes is None else nbytes
-    if not 0 < nb <= min(x.nbytes if isinstance(x, Mem) else memoryview(x).nbytes for x in (src, dst)): raise ValueError("copy exceeds allocation")
-    if not isinstance(dst, Mem) or not isinstance(src, Mem):
-      cin = isinstance(dst, Mem)
-      mem, mv = (dst, memoryview(src).cast("B")) if cin else (src, memoryview(dst).cast("B"))
+    if not isinstance(dst_m, Mem) and not isinstance(src_m, Mem): raise TypeError("copy requires a device allocation")
+    nb = min(m.nbytes for m in (src_m, dst_m) if isinstance(m, Mem)) if nbytes is None else nbytes
+    def _nbytes(x: Any) -> int: return x.nbytes if isinstance(x, Mem) else memoryview(x).nbytes
+    if not 0 < nb <= min(_nbytes(src_m), _nbytes(dst_m)): raise ValueError("copy exceeds allocation")
+    if not isinstance(dst_m, Mem) or not isinstance(src_m, Mem):
+      if isinstance(dst_m, Mem) and not isinstance(src_m, Mem): cin, mem, mv = True, dst_m, memoryview(src_m).cast("B")
+      else:
+        assert isinstance(src_m, Mem) and not isinstance(dst_m, Mem)
+        cin, mem, mv = False, src_m, memoryview(dst_m).cast("B")
       if mem.space == "host":
+        assert mem.host is not None
         if cin: mem.host[:nb] = mv[:nb]
         else: mv[:nb] = mem.host[:nb]
         return
@@ -540,21 +631,21 @@ class Queue:
       return
     br = (src_buf,) if src_buf is not None else ()
     bw = (dst_buf,) if dst_buf is not None else ()
-    if dst.card is src.card:
-      self.ops.append(_Op("copy_local", dst.card, timed, name or "copy_local", (dst, src, nb), (src,), (dst,), br, bw, {"nbytes": nb}))
+    if dst_m.card is src_m.card:
+      self.ops.append(_Op("copy_local", dst_m.card, timed, name or "copy_local", (dst_m, src_m, nb), (src_m,), (dst_m,), br, bw, {"nbytes": nb}))
       return
-    mode, info = (self.cluster or ensure_cluster((src.card, dst.card))).transport(src.card, dst.card, via=via)
+    mode, info = (self.cluster or ensure_cluster((src_m.card, dst_m.card))).transport(src_m.card, dst_m.card, via=via)
     if mode == "eth":
       links: list[EthLink] = info[:max_links] if max_links else info  # type: ignore[index]
       kind, s_tag, r_tag = "link", name or f"eth_send({len(links)}x)", name or f"eth_recv({len(links)}x)"
       s_arg, r_arg = [l.src_coord for l in links], [l.dst_coord for l in links]
     else: kind, s_tag, r_tag, s_arg, r_arg = "ring", name or "pcie_ring_send", name or "pcie_ring_recv", info, info
     meta = {"mode": mode, "nbytes": nb}
-    self.ops += [_Op(kind, src.card, timed, s_tag, (True, src, nb, s_arg), (src,), (), br, (), meta),
-                 _Op(kind, dst.card, timed, r_tag, (False, dst, nb, r_arg), (), (dst,), (), bw, meta)]
+    self.ops += [_Op(kind, src_m.card, timed, s_tag, (True, src_m, nb, s_arg), (src_m,), (), br, (), meta),
+                 _Op(kind, dst_m.card, timed, r_tag, (False, dst_m, nb, r_arg), (), (dst_m,), (), bw, meta)]
 
-  def shard_l1(self, src:Any, cards:Any=None, select:Any=None, *, dtype:Any=None, layout:Any=None,
-               face:int|tuple[int, int]|None=None, tilize:bool=False, group:int|None=None) -> Any:
+  def shard_l1(self, src:Any, cards:Any=None, select:str|Callable[[int, int, int], int|tuple[int, ...]|None]|None=None, *,
+               dtype:Any=None, layout:Any=None, face:int|tuple[int, int]|None=None, tilize:bool=False, group:int|None=None) -> Any:
     """Record direct-to-L1 sharding of a NumPy array, safetensors slice, or DRAM `Buffer` across `cards`."""
     from tinybh.runtime.buffer import Buffer, ShardPlan
     from tinybh.runtime.cluster import get_card
@@ -567,6 +658,7 @@ class Queue:
       if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
         raise ValueError("expected a dense DRAM buffer with matching dtype and layout")
       if cards != (src.card,): raise ValueError("use a local DRAM source per card")
+      assert src.mem is not None
       src.mem.check(self)
       shape, dtype, layout = src.shape, src.dtype, src.layout
     else: shape = tuple(src.get_shape()) if hasattr(src, "get_shape") else src.shape
@@ -579,7 +671,7 @@ class Queue:
       raise TypeError(f"select must be None, 'replicate', or callable, got {select!r}")
     out = []
     for rank, card in enumerate(cards):
-      def _sel(r, x, y, rows=card.grid.rows):
+      def _sel(r:int, x:int, y:int, rows:int=card.grid.rows) -> tuple[int, ...] | None:
         if select == "replicate": return ()
         return (cid,) if (cid := x * rows + y) < shape[0] else None
       plan = ShardPlan.build(card.grid, rank, select if callable(select) else _sel)
@@ -588,6 +680,7 @@ class Queue:
         continue
       local, groups = plan.local_shape(shape), []
       if is_buf:
+        assert src.mem is not None
         if src.face and len(local) < 2: raise ValueError("shard only the leading buffer dimensions")
         dst = Buffer.l1(src.replace(_tiles=src.tiles[len(shape) - len(local):], mem=None), device=card, core_mask=plan.mask)
         for key, ids in plan.groups:
@@ -599,9 +692,11 @@ class Queue:
           a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize, group=group)
           if spec.shape != local: raise ValueError("unexpected shard shape")
           buf = card.alloc_host(a.nbytes)
+          assert buf.host is not None
           buf.host[:] = memoryview(a).cast("B")
           groups.append((buf, ids))
         dst = Buffer.l1(spec, device=card, core_mask=plan.mask)
+      assert dst.mem is not None
       for buf, _ in groups: self._refs[id(buf.root)] = buf.root
       self._refs[id(dst.mem.root)] = dst.mem.root
       self.ops.append(_Op("shard", card, False, "shard_l1", (dst.mem, groups), tuple(b for b, _ in groups), (dst.mem,),
@@ -620,8 +715,9 @@ class Queue:
         last[rid] = i
         co_access[rid].update(touched - {rid})
       consumed.update(rid for m in op.reads if (rid := id(m.root)) in self._temps and rid not in w_roots)
-    pinned = ({id(x.mem.root if hasattr(x, "mem") else x.root) for x in _buffers(outputs) if (x.mem if hasattr(x, "mem") else x) is not None}
-              if outputs is not None else self._temps.keys() - consumed)
+    if outputs is not None:
+      pinned = {id(m.root) for x in _buffers(outputs) if (m := (x if isinstance(x, Mem) else x.mem)) is not None}
+    else: pinned = self._temps.keys() - consumed
 
     def _bind(r:Mem, base:int, *, parent:Mem|None=None, heap=None):
       r.addr, r.space, r._parent, r._heap, r._graph = base, "dram", parent, heap, None

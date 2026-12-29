@@ -1,3 +1,4 @@
+"""Graph feature encoder translating placed `KernelProgram` IR into GNN node, edge, and global tensors for cycle prediction."""
 from __future__ import annotations
 from math import ceil, log2
 import numpy as np
@@ -5,7 +6,7 @@ from ..compiler.ir import (
   MATH, PACK, ROLES, TX, UNPACK, Barrier, Base, Gather, Multicast, Pop, Port, Push, Region, RemoteRead, Route, Send, Store,
   load_refs, op_load_refs,
 )
-from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, WidenPlan, ZeroAccPlan, _sem_bound
+from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, Sync, WidenPlan, ZeroAccPlan, _sem_bound
 from tinygrad.dtype import dtypes
 from ..runtime.abi import DATA_BASE
 
@@ -45,10 +46,13 @@ _DTYPE_IDX = {dtypes.f32: 0, dtypes.tf32: 0, dtypes.bf16: 1, dtypes.f16: 2, dtyp
 _COMM_TYPES = {Multicast: "L1_MCAST", Send: "SEND", Gather: "GATHER", RemoteRead: "REMOTE_READ",
                Barrier: "BARRIER", Route: "ROUTE", Push: "PUSH", Pop: "POP"}
 
-def scale(x: float) -> float: return log2(1.0 + max(0.0, float(x))) / 8.0
+def scale(x: float) -> float:
+  """Compress a nonnegative scalar `x` with `log2(1 + x) / 8` for GNN input normalization."""
+  return log2(1.0 + max(0.0, float(x))) / 8.0
 def _dtype_idx(dt) -> int: return _DTYPE_IDX.get(dt, 6)
 
 def node_kind(o) -> str:
+  """Map an IR `Op` to its fine-grained GNN node category name in `KINDS`."""
   match o.kind:
     case "DMA":
       if isinstance(o.arg, Multicast): return "DRAM_MCAST"
@@ -77,10 +81,12 @@ def _indices(v, out: set[int]):
   if v.op == "index": out.add(v.arg)
   for s in v.src: _indices(s, out)
 
-def _eval_vec(v, n_cores: int, rows: int, idx_env: dict[int, int], param_env: dict[int, int], memo: dict[int, object] | None = None):
+def _eval_vec(v, n_cores: int, rows: int, idx_env: dict[int, int], param_env: dict[int, int],
+              memo: dict[int, np.ndarray | None] | None = None) -> np.ndarray | None:
   if memo is None: memo = {}
   if (vid := id(v)) in memo: return memo[vid]
   op = v.op
+  res: np.ndarray | None
   if op == "const": res = np.full(n_cores, v.arg, dtype=np.int64)
   elif op == "special":
     ids = np.arange(n_cores, dtype=np.int64)
@@ -97,7 +103,7 @@ def _eval_vec(v, n_cores: int, rows: int, idx_env: dict[int, int], param_env: di
   memo[vid] = res
   return res
 
-def _eval_scopes(p, regions: dict[int, object], param_env: dict[int, int]):
+def _eval_scopes(p, regions: dict[int, Region], param_env: dict[int, int]):
   n_cores, rows = p.cores, p.grid.rows
   cache: dict[tuple[int, ...], np.ndarray] = {(): np.ones(n_cores, dtype=np.float64)}
   def factor_of(r, otherwise: bool, idx_env: dict[int, int]):
@@ -189,13 +195,12 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
   if bins[5]: prior += max(bins[5] * mult * 2.0, (out_x.nbytes if out_x else 0) / 64.0)
   if (sfp_ops := sum(bins[6:13])): prior += (sfp_ops * 1.2 + bins[7] * 0.4 + bins[11] * 1.0) * mult + drain
   issued = (len(plan.body) + lane_extra) * mult + drain
-  is_sfpu, is_pack = isinstance(plan, SfpuPlan), isinstance(plan, PackPlan)
   feats = [*(scale(c * mult) for c in bins[:13]), scale(bins[13] * mult + len(plan.setup)), scale(issued), scale(issued * trips_max),
            float(plan.uses_sfpu), float(plan.inplace), float(plan.fidelity if isinstance(plan, MatrixPlan) else 0) / 4.0,
-           float(plan.kind == "transpose"), float(plan.kind == "widen"), float(is_pack and plan.accumulate is not None),
-           float(is_pack and bool(plan.relu)), has_repeat, float(is_sfpu and plan.macro),
-           float(is_sfpu and plan.scalar is not None and plan.scalar.op != "const"),
-           float(is_pack and plan.mask is not None), float(is_pack and plan.fill != 0.0)]
+           float(plan.kind == "transpose"), float(plan.kind == "widen"), float(isinstance(plan, PackPlan) and plan.accumulate is not None),
+           float(isinstance(plan, PackPlan) and bool(plan.relu)), has_repeat, float(isinstance(plan, SfpuPlan) and plan.macro),
+           float(isinstance(plan, SfpuPlan) and plan.scalar is not None and plan.scalar.op != "const"),
+           float(isinstance(plan, PackPlan) and plan.mask is not None), float(isinstance(plan, PackPlan) and plan.fill != 0.0)]
   return feats, issued, prior
 
 def _ref_features(refs, placement: dict, *, is_src: bool) -> list[float]:
@@ -262,7 +267,7 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
   plan = o.arg
   bytes_call = plan.buffers(o)[1].nbytes if isinstance(plan, Port) else (0 if kind == "BARRIER" else (o.src[0].nbytes if o.src else 0))
   uniq_frac, max_per_line, dist_rx, dist_ry = 0.0, 0, 0, 0
-  if kind == "L1_MCAST":
+  if kind == "L1_MCAST" and isinstance(plan, Multicast):
     ld = _eval_vec(plan.leader, n_cores, rows, idx0, param_env)
     mask = active_mask & (ld != 0) if ld is not None else active_mask
     pr = _eval_vec(plan.peers, n_cores, rows, idx0, param_env)
@@ -272,7 +277,7 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
   elif kind == "L1_COPY":
     num_senders, peers_max, delivered, noc_id = int(active_mask.sum()), 1, int(active_mask.sum()) * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 64.0 + bytes_call / 63.0, 0.0, bytes_call / 63.0
-  elif kind == "REMOTE_READ":
+  elif kind == "REMOTE_READ" and isinstance(plan, RemoteRead):
     num_senders, peers_max, delivered, noc_id = int(active_mask.sum()), 1, int(active_mask.sum()) * bytes_call, 0.0
     pr = _eval_vec(plan.peer, n_cores, rows, idx0, param_env)
     if pr is not None and num_senders > 0:
@@ -280,19 +285,19 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
       uniq_frac, max_per_line = float(len(uniq)) / num_senders, int(cnts.max())
     else: uniq_frac, max_per_line = 1.0, 1
     p_local, p_noc0, p_noc1 = 160.0 + max_per_line * bytes_call / 61.0, max_per_line * bytes_call / 61.0, 0.0
-  elif kind == "BARRIER":
+  elif kind == "BARRIER" and isinstance(plan, Barrier):
     ld = _eval_vec(plan.leader, n_cores, rows, idx0, param_env)
     mask = active_mask & (ld != 0) if ld is not None else active_mask
     pr = _eval_vec(plan.peers, n_cores, rows, idx0, param_env)
     peers_arr = pr[mask] if (pr is not None and np.any(mask)) else np.array([plan.peers.vmax], dtype=np.int64)
     num_senders, peers_max, delivered, noc_id = int(mask.sum()), (int(peers_arr.max()) if len(peers_arr) else 0), 0, 1.0
     p_local, p_noc0, p_noc1 = 120.0 + 4.0 * peers_max, 0.0, 4.0 * peers_max
-  elif kind == "ROUTE":
+  elif kind == "ROUTE" and isinstance(plan, Route):
     ev = _eval_vec(plan.valid, n_cores, rows, idx0, param_env)
     num_senders = int((active_mask & (ev != 0) if ev is not None else active_mask).sum())
     peers_max, delivered, noc_id = plan.capacity, num_senders * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 240.0 + 8.0 * peers_max + bytes_call / 63.0, 0.0, (num_senders * bytes_call) / 63.0
-  elif kind in ("PUSH", "POP"):
+  elif kind in ("PUSH", "POP") and isinstance(plan, Port):
     num_senders, peers_max, delivered = int(active_mask.sum()), plan.depth, int(active_mask.sum()) * bytes_call
     dist_rx, dist_ry, noc_id = len(plan.sources), len(plan.targets), (1.0 if kind == "PUSH" else 0.0)
     p_local = 120.0 + bytes_call / 63.0
@@ -301,21 +306,23 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
     num_senders, peers_max, delivered, noc_id = int(active_mask.sum()), 1, int(active_mask.sum()) * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 10000.0 + delivered / 60.0, 0.0, delivered / 60.0
   else:  # SEND, GATHER
-    pred = plan.send_pred if kind == "SEND" else plan.pred
+    assert isinstance(plan, (Send, Gather))
+    pred = plan.send_pred if isinstance(plan, Send) else plan.pred
     ev = _eval_vec(pred, n_cores, rows, idx0, param_env)
     num_senders = int((active_mask & (ev != 0) if ev is not None else active_mask).sum())
-    peers_max, delivered, noc_id = (plan.count if kind == "GATHER" else 1), num_senders * bytes_call, 1.0
+    peers_max, delivered, noc_id = (plan.count if isinstance(plan, Gather) else 1), num_senders * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 180.0 + peers_max * bytes_call / 63.0, 0.0, peers_max * bytes_call / 63.0
   return [float(kind == "REMOTE_READ"), float(kind == "L1_COPY"), float(kind == "L1_MCAST"), noc_id, scale(bytes_call), 0.0,
           scale(delivered), scale(num_senders), scale(peers_max), uniq_frac, 0.0, 0.0, scale(max_per_line), scale(dist_rx),
           scale(dist_ry), 1.0, float(bytes_call % 64 == 0), 0.0, 0.0, float(fused_post)], p_local, p_noc0, p_noc1
 
 def encode(p, *, params: dict[str, int] | None = None):
+  """Encode a placed P150 `KernelProgram` `p` into `(nodes, node_roles, node_weights, edges, efeats, globals_vec)`."""
   if p.placement is None: p = (p.trace or p).lower(to="place")
   if p.grid.banks != 8 or p.grid.workers != 140: raise ValueError("P150 only")
   if not (ops := p.ops): raise ValueError("empty graph")
   param_env = {slot: int(params[name]) for slot, (name, _, _) in enumerate(p.params) if params and name in params}
-  scope_eval = _eval_scopes(p, {o.id: o.arg for o in ops if o.kind in ("RANGE", "IF")}, param_env)
+  scope_eval = _eval_scopes(p, {o.id: o.arg for o in ops if o.kind in ("RANGE", "IF") and isinstance(o.arg, Region)}, param_env)
   sem_count, sync_is_sem, num_hw_sems, num_l1_counters = 0, {}, 0, 0
   for o in ops:
     if o.kind == "SYNC":
@@ -352,6 +359,7 @@ def encode(p, *, params: dict[str, int] | None = None):
     if kind == "EXCHANGE": ex_rounds += trips_max; ex_bytes_total += o.src[0].nbytes * trips_mean * p.cores
     if not has_l1_scalar and op_load_refs(o): has_l1_scalar = 1.0
     if o.dma:
+      assert o.role is not None
       is_read = o.src[0].space == "DRAM"
       remote = o.src[0] if is_read else o.dst[0]
       div = (1.0 + max(o.arg.peers.vmax, 0)) if isinstance(o.arg, Multicast) else 1.0
@@ -362,15 +370,15 @@ def encode(p, *, params: dict[str, int] | None = None):
     kind_oh, role_oh, sync_feats = [0.0] * len(KINDS), [0.0] * len(ROLES), [0.0] * 21
     kind_oh[KIND_IDX[kind]] = 1.0
     if o.role is not None: role_oh[o.role] = 1.0
-    own_vmax, own_vmin = (float(o.arg.bound.vmax), float(o.arg.bound.vmin)) if o.kind == "RANGE" else (0.0, 0.0)
-    if o.kind == "SYNC":
+    own_vmax, own_vmin = (float(o.arg.bound.vmax), float(o.arg.bound.vmin)) if o.kind == "RANGE" and isinstance(o.arg, Region) else (0.0, 0.0)
+    if o.kind == "SYNC" and isinstance(o.arg, Sync):
       s = o.arg
       sync_feats[s.src] = sync_feats[5 + s.dst] = 1.0
       if s.reason in REASON_IDX: sync_feats[10 + REASON_IDX[s.reason]] = 1.0
       sync_feats[18:21] = [scale(s.credits), float(s.credits == 0), float(sync_is_sem[o.id])]
     feat = [*kind_oh, *role_oh, scale(p.cores), p.cores / _TRAINING_WORKERS, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
             scale(trips_mean * p.cores), scale(n), i / n, scale(len(o.scope)), scale(own_vmax), scale(own_vmin),
-            float(o.kind == "RANGE" and own_vmin < own_vmax), float(o.kind == "RANGE" and o.arg.test is not None),
+            float(o.kind == "RANGE" and own_vmin < own_vmax), float(o.kind == "RANGE" and isinstance(o.arg, Region) and o.arg.test is not None),
             scale(len(o.arg.scalars) if isinstance(o.arg, Region) else 0), scale(len(o.dst)), *inst_feats,
             *_ref_features(o.dst, p.placement, is_src=False), *_ref_features(o.src, p.placement, is_src=True), *noc_feats, *sync_feats,
             scale(prior_loc), scale(prior_noc0), scale(prior_noc1), scale(p_loc_tot), scale(p_noc0_tot + p_noc1_tot)]

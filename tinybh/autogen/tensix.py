@@ -1,6 +1,5 @@
 # flake8: noqa: E702
 from enum import Enum, IntEnum, IntFlag
-from functools import partial
 from typing import Any, dataclass_transform
 
 # ---- Bitfield DSL: one Inst subclass per encoding, fields declared as `name: type = bits[hi:lo]` ----
@@ -9,7 +8,9 @@ class BitField:
   __slots__ = ("hi", "lo", "mask", "name", "enum", "vmap", "index")
   def __init__(self, hi:int, lo:int):
     self.hi, self.lo, self.mask = hi, lo, (1 << (hi - lo + 1)) - 1
-    self.name, self.enum, self.vmap = "", None, None
+    self.name: str = ""
+    self.enum: type[Enum] | None = None
+    self.vmap: dict[Any, Enum] | None = None
   def __set_name__(self, owner, name:str): self.name = name
   def encode(self, v:int) -> int:
     if not 0 <= v <= self.mask: raise ValueError(f"{self.name}={v} does not fit {self.hi - self.lo + 1} bits")
@@ -20,8 +21,10 @@ class BitField:
     v = (obj >> self.lo) & self.mask
     if (vmap := self.vmap) is None: return v
     if (m := vmap.get(v)) is not None: return m
-    try: return self.enum(v)
-    except ValueError: return v
+    if self.enum is not None:
+      try: return self.enum(v)
+      except ValueError: return v
+    return v
 
 class _Bits:
   def __getitem__(self, k:slice | int) -> Any: return BitField(k.start, k.stop) if isinstance(k, slice) else BitField(k, k)
@@ -84,37 +87,63 @@ class Inst(int):
 
 # ---- Tensix: field values ----
 
-class _NamedEnum(IntEnum): __repr__ = _enum_repr
-class _NamedFlag(IntFlag): __repr__ = _enum_repr
+class _NamedEnum(IntEnum):
+  def __repr__(self) -> str: return _enum_repr(self)
+
+class _NamedFlag(IntFlag):
+  def __repr__(self) -> str: return _enum_repr(self)
 
 class Stall(_NamedFlag):
+  """Bitmask of Tensix execution pipelines blocked by `STALLWAIT` or `SEMWAIT` (`THREAD` blocks all 9)."""
   TDMA, SYNC, PACK, UNPACK, XMOV, THCON, MATH, CFG, SFPU = (1 << x for x in range(9))
   THREAD = 0x1FF
 
 class Wait(_NamedFlag):
+  """Bitmask of hardware busy/bank conditions waited on by `STALLWAIT` (`SRCB_CLR` and `XMOV` are unsupported on Blackhole)."""
   THCON, UNPACK0, UNPACK1, PACK0, MATH, SRCA_CLR, SRCB_CLR, SRCA_VLD, SRCB_VLD, XMOV, TRISC_CFG, SFPU, CFGEXU = (1 << x for x in range(13))
 
-class SemWait(_NamedEnum): STALL_ON_ZERO, STALL_ON_MAX = 1, 2
-class Adc(_NamedFlag): UNPACK0, UNPACK1, PACK = 1, 2, 4
+class SemWait(_NamedEnum):
+  """Semaphore wait condition for `SEMWAIT`: stall while value == 0 (`STALL_ON_ZERO`) or value >= max (`STALL_ON_MAX`)."""
+  STALL_ON_ZERO, STALL_ON_MAX = 1, 2
+
+class Adc(_NamedFlag):
+  """Bitmask selecting which engine's Address Counters (`UNPACK0`, `UNPACK1`, `PACK`) are updated by ADC instructions."""
+  UNPACK0, UNPACK1, PACK = 1, 2, 4
+
+class Release(_NamedFlag):
+  """Bitmask of FPU input banks (`A`=SrcA, `B`=SrcB, `AB`=both) whose DValid is cleared and flipped back to the unpackers."""
+  A, B = 1, 2
+  AB = 3
 
 class LReg(_NamedEnum):
+  """SFPU 32-lane vector register index (`L0..L7` general-purpose, `8..11` constants, `12..14` `SFPCONFIG` constants, `15` lane*2, `16` LoadMacro)."""
   L0, L1, L2, L3, L4, L5, L6, L7 = range(8)
   CONST_0_8373, ZERO, ONE = 8, 9, 10
   NEG_ONE, CONFIG0, CONFIG1, CONFIG2 = 11, 12, 13, 14
   LANE_X2, LOAD_MACRO = 15, 16
 
 class SfpuFormat(_NamedEnum):
+  """Data format conversion for `SFPLOAD`/`SFPSTORE` between `Dst` and 32-bit `LReg` lanes (`SRCB`/`DEFAULT` uses configured Dst/SrcB format)."""
   SRCB = DEFAULT = 0
   FP16, BF16, FP32, INT32 = range(1, 5)
   INT8, UINT16, HI16, INT16, LO16 = range(5, 10)
   INT32_ALL, ZERO = 10, 11
   LO16_ONLY, HI16_ONLY = 14, 15
 
-class LoadImm(_NamedEnum): FLOATB, FLOATA, USHORT, SHORT, UPPER, LOWER = 0, 1, 2, 4, 8, 10
-class Broadcast(_NamedEnum): NONE, COLUMN, ROW, SCALAR = range(4)
-class SfpuSubunit(_NamedEnum): LOAD, SIMPLE, MAD, ROUND, STORE = 0, 1, 2, 3, 4
+class LoadImm(_NamedEnum):
+  """Immediate conversion mode for `SFPLOADI`: `FLOATB` (BF16), `FLOATA` (FP16), `USHORT`/`SHORT` (u16/i16), `UPPER`/`LOWER` (half-word write)."""
+  FLOATB, FLOATA, USHORT, SHORT, UPPER, LOWER = 0, 1, 2, 4, 8, 10
+
+class Broadcast(_NamedEnum):
+  """`SrcB` broadcast mode for `ELWADD`/`ELWSUB`/`ELWMUL`: `NONE`, `COLUMN` (col 0), `ROW` (row 0), or `SCALAR` (`[0, 0]`)."""
+  NONE, COLUMN, ROW, SCALAR = range(4)
+
+class SfpuSubunit(_NamedEnum):
+  """Blackhole SFPU execution sub-unit (`LOAD`, `SIMPLE`, `MAD`, `ROUND`, `STORE`); 2-cycle `MAD` writers have scoreboard blind spots."""
+  LOAD, SIMPLE, MAD, ROUND, STORE = 0, 1, 2, 3, 4
 
 class TensixOp(_NamedEnum):
+  """8-bit opcode byte (bits 31:24 of unrotated instruction words) for all Blackhole Tensix instructions."""
   MOP, NOP, MOP_CFG, REPLAY, MOVD2A, MOVD2B, MOVB2A, ZEROACC, ZEROSRC, MOVA2D, MOVB2D = 1, 2, 3, 4, 8, 0xA, 0xB, 0x10, 0x11, 0x12, 0x13
   TRNSPSRCB, MVMUL, ELWMUL, ELWADD, ELWSUB, GMPOOL, GAPOOL, CLEARDVALID, SETRWC, INCRWC = 0x16, 0x26, 0x27, 0x28, 0x30, 0x33, 0x34, 0x36, 0x37, 0x38
   XMOV, PACR, UNPACR, UNPACR_NOP, SETDMAREG, LOADIND, SETADC, SETADCXY, INCADCXY = 0x40, 0x41, 0x42, 0x43, 0x45, 0x49, 0x50, 0x51, 0x52
@@ -287,22 +316,22 @@ class Xmov(Tensix): block: int = bits[23:23]; last: int = bits[22:0]
 
 # FPU (matrix unit)
 class MvMul(Tensix):
-  release: int = bits[23:22]; single_row: int = bits[21:19]; addr_mod: int = bits[18:14]; dst: int = bits[13:0]
+  release: Release | int = bits[23:22]; single_row: int = bits[21:19]; addr_mod: int = bits[18:14]; dst: int = bits[13:0]
   @property
-  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, int(self.release))
   def check_hw(self) -> str | None: return f"MVMUL dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 
 class Elw(Tensix):
-  release: int = bits[23:22]; accumulate: int = bits[21:21]; broadcast: Broadcast | int = bits[20:19]; addr_mod: int = bits[18:14]
+  release: Release | int = bits[23:22]; accumulate: int = bits[21:21]; broadcast: Broadcast | int = bits[20:19]; addr_mod: int = bits[18:14]
   dst: int = bits[13:0]
   @property
-  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, int(self.release))
   def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 
 class Pool(Tensix):
-  release: int = bits[23:22]; mode: int = bits[21:19]; addr_mod: int = bits[18:15]; index: int = bits[14:14]; dst: int = bits[13:0]
+  release: Release | int = bits[23:22]; mode: int = bits[21:19]; addr_mod: int = bits[18:15]; index: int = bits[14:14]; dst: int = bits[13:0]
   @property
-  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, self.release)
+  def bank_effects(self) -> tuple[int, int, int]: return (0, 3, int(self.release))
   def check_hw(self) -> str | None: return f"{self.name} dst={self.dst} out of [0, 1024)" if self.dst >= 1024 else None
 
 class MovSrcDst(Tensix):
@@ -335,14 +364,14 @@ class ZeroAcc(Tensix):
 class ZeroSrc(Tensix): neg_inf: int = bits[23:4]; math_bank: int = bits[3:3]; both_banks: int = bits[2:2]; srcs: int = bits[1:0]
 
 class ClearDvalid(Tensix):
-  release: int = bits[23:22]; reset: int = bits[21:0]
+  release: Release | int = bits[23:22]; reset: int = bits[21:0]
   @property
-  def bank_effects(self) -> tuple[int, int, int]: return (0, self.release, self.release)
+  def bank_effects(self) -> tuple[int, int, int]: return (0, int(self.release), int(self.release))
 
 class SetRwc(Tensix):
-  release: int = bits[23:22]; cr: int = bits[21:18]; dst: int = bits[17:14]; srcb: int = bits[13:10]; srca: int = bits[9:6]; mask: int = bits[5:0]
+  release: Release | int = bits[23:22]; cr: int = bits[21:18]; dst: int = bits[17:14]; srcb: int = bits[13:10]; srca: int = bits[9:6]; mask: int = bits[5:0]
   @property
-  def bank_effects(self) -> tuple[int, int, int]: return (0, self.release, self.release)
+  def bank_effects(self) -> tuple[int, int, int]: return (0, int(self.release), int(self.release))
 
 class IncRwc(Tensix): cr: int = bits[23:18]; dst: int = bits[17:14]; srcb: int = bits[13:10]; srca: int = bits[9:6]
 
@@ -491,7 +520,7 @@ _SFPU_SUBUNIT: dict[TensixOp, SfpuSubunit] = {
                    O.SFPCOMPC, O.SFPTRANSP, O.SFPXOR, O.SFPCONFIG, O.SFPSWAP, O.SFPLE, O.SFPGT, O.SFPARECIP, O.SFPCAST), SfpuSubunit.SIMPLE),
 }
 _ADC_OPS = frozenset({O.SETADC, O.SETADCXX, O.SETADCXY, O.INCADCXY, O.ADDRCRXY, O.SETADCZW, O.INCADCZW, O.ADDRCRZW})
-_OP_BY_BYTE = tuple(TensixOp._value2member_map_.get(i) for i in range(256))
+_OP_BY_BYTE: tuple[TensixOp | None, ...] = tuple(TensixOp(i) if i in TensixOp._value2member_map_ else None for i in range(256))
 _NAME_TBL = tuple(op.name if op is not None else f"op{i:#x}" for i, op in enumerate(_OP_BY_BYTE))
 _IS_SFPU_TBL = tuple(op is not None and 0x70 <= i <= 0x99 for i, op in enumerate(_OP_BY_BYTE))
 _UNIT_TBL = tuple(
@@ -509,53 +538,453 @@ _SUBUNIT_TBL = tuple(_SFPU_SUBUNIT.get(op) if op is not None else None for op in
 
 # ---- Instruction constructors ----
 
-NOP, TRNSPSRCB, SFPNOP = partial(NoArgs, O.NOP), partial(NoArgs, O.TRNSPSRCB), partial(NoArgs, O.SFPNOP)
-MOP, MOP_CFG, REPLAY = partial(Mop, O.MOP), partial(MopCfg, O.MOP_CFG), partial(Replay, O.REPLAY)
-STALLWAIT, SEMINIT, SEMWAIT = partial(StallWait, O.STALLWAIT), partial(SemInit, O.SEMINIT), partial(SemWaitInst, O.SEMWAIT)
-SEMPOST, SEMGET = partial(SemOp, O.SEMPOST), partial(SemOp, O.SEMGET)
-SETC16, WRCFG, RDCFG = partial(SetC16, O.SETC16), partial(WrCfg, O.WRCFG), partial(RdCfg, O.RDCFG)
-CFGSHIFTMASK = partial(CfgShiftMask, O.CFGSHIFTMASK)
-RMWCIB0, RMWCIB1, RMWCIB2, RMWCIB3 = partial(RmwCib, O.RMWCIB0), partial(RmwCib, O.RMWCIB1), partial(RmwCib, O.RMWCIB2), partial(RmwCib, O.RMWCIB3)
-SETDMAREG, SHIFTDMAREG = partial(SetDmaReg, O.SETDMAREG), partial(ShiftDmaReg, O.SHIFTDMAREG)
-ADDDMAREG, SUBDMAREG, MULDMAREG = partial(DmaRegOp, O.ADDDMAREG), partial(DmaRegOp, O.SUBDMAREG), partial(DmaRegOp, O.MULDMAREG)
-LOADIND, STOREIND = partial(LoadInd, O.LOADIND), partial(StoreInd, O.STOREIND)
-LOADREG, STOREREG = partial(RegMem, O.LOADREG), partial(RegMem, O.STOREREG)
-SETADC, SETADCXX = partial(SetAdc, O.SETADC), partial(SetAdcXX, O.SETADCXX)
-INCADCXY, INCADCZW = partial(IncAdcXY, O.INCADCXY), partial(IncAdcZW, O.INCADCZW)
-SETADCXY, ADDRCRXY = partial(AdcXY, O.SETADCXY), partial(AdcXY, O.ADDRCRXY)
-SETADCZW, ADDRCRZW = partial(AdcZW, O.SETADCZW), partial(AdcZW, O.ADDRCRZW)
-UNPACR, UNPACR_NOP, PACR, XMOV = partial(Unpacr, O.UNPACR), partial(UnpacrNop, O.UNPACR_NOP), partial(Pacr, O.PACR), partial(Xmov, O.XMOV)
-MVMUL, GAPOOL, GMPOOL = partial(MvMul, O.MVMUL), partial(Pool, O.GAPOOL), partial(Pool, O.GMPOOL)
-ELWADD, ELWSUB, ELWMUL = partial(Elw, O.ELWADD), partial(Elw, O.ELWSUB), partial(Elw, O.ELWMUL)
-MOVA2D, MOVD2A, MOVD2B = partial(MovSrcDst, O.MOVA2D), partial(MovSrcDst, O.MOVD2A), partial(MovSrcDst, O.MOVD2B)
-MOVB2D, MOVB2A = partial(MovB2D, O.MOVB2D), partial(MovB2A, O.MOVB2A)
-ZEROACC, ZEROSRC, CLEARDVALID = partial(ZeroAcc, O.ZEROACC), partial(ZeroSrc, O.ZEROSRC), partial(ClearDvalid, O.CLEARDVALID)
-SETRWC, INCRWC = partial(SetRwc, O.SETRWC), partial(IncRwc, O.INCRWC)
-SFPLOAD, SFPSTORE, SFPLOADMACRO = partial(SfpuMem, O.SFPLOAD), partial(SfpuMem, O.SFPSTORE), partial(SfpuMem, O.SFPLOADMACRO)
-SFPLOADI, SFPCONFIG = partial(SfpuLoadImm, O.SFPLOADI), partial(SfpuConfig, O.SFPCONFIG)
-SFPMAD, SFPADD, SFPMUL, SFPMUL24 = partial(SfpuMad, O.SFPMAD), partial(SfpuMad, O.SFPADD), partial(SfpuMad, O.SFPMUL), partial(SfpuMad, O.SFPMUL24)
-SFPADDI, SFPMULI = partial(SfpuImm16, O.SFPADDI), partial(SfpuImm16, O.SFPMULI)
-SFPLUT, SFPLUTFP32 = partial(SfpuLut, O.SFPLUT), partial(SfpuLutFp32, O.SFPLUTFP32)
-SFPCAST, SFP_STOCH_RND = partial(SfpuCast, O.SFPCAST), partial(SfpuStochRnd, O.SFP_STOCH_RND)
-SFPARECIP, SFPMOV, SFPABS, SFPAND = partial(SfpuAlu, O.SFPARECIP), partial(SfpuAlu, O.SFPMOV), partial(SfpuAlu, O.SFPABS), partial(SfpuAlu, O.SFPAND)
-SFPOR, SFPXOR, SFPNOT, SFPLZ = partial(SfpuAlu, O.SFPOR), partial(SfpuAlu, O.SFPXOR), partial(SfpuAlu, O.SFPNOT), partial(SfpuAlu, O.SFPLZ)
-SFPSHFT, SFPSHFT2, SFPIADD = partial(SfpuAlu, O.SFPSHFT), partial(SfpuAlu, O.SFPSHFT2), partial(SfpuAlu, O.SFPIADD)
-SFPEXEXP, SFPEXMAN, SFPDIVP2 = partial(SfpuAlu, O.SFPEXEXP), partial(SfpuAlu, O.SFPEXMAN), partial(SfpuAlu, O.SFPDIVP2)
-SFPSETEXP, SFPSETMAN, SFPSETSGN = partial(SfpuAlu, O.SFPSETEXP), partial(SfpuAlu, O.SFPSETMAN), partial(SfpuAlu, O.SFPSETSGN)
-SFPSWAP, SFPTRANSP = partial(SfpuAlu, O.SFPSWAP), partial(SfpuAlu, O.SFPTRANSP)
-SFPENCC, SFPSETCC = partial(SfpuAlu, O.SFPENCC), partial(SfpuAlu, O.SFPSETCC)
-SFPGT, SFPLE = partial(SfpuAlu, O.SFPGT), partial(SfpuAlu, O.SFPLE)
-SFPPUSHC, SFPPOPC, SFPCOMPC = partial(SfpuAlu, O.SFPPUSHC), partial(SfpuAlu, O.SFPPOPC), partial(SfpuAlu, O.SFPCOMPC)
+# control & sync
 
-TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).values()
-                                   if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
+def NOP() -> NoArgs:
+  """Do nothing and delay the issuing thread's next Tensix instruction by 1 cycle (not an SFPU nop)."""
+  return NoArgs(O.NOP)
+
+def TRNSPSRCB() -> NoArgs:
+  """Transpose the 16x16 matrix in `SrcB` rows 16..31 in-place on the Matrix Unit."""
+  return NoArgs(O.TRNSPSRCB)
+
+def SFPNOP() -> NoArgs:
+  """Occupy the SFPU Load sub-unit for 1 cycle; covers 2-cycle MAD scoreboard blind spots and post-`SFPCONFIG` hazards."""
+  return NoArgs(O.SFPNOP)
+
+def MOP(template: int = 0, loop_count: int = 0, mask_lo: int = 0) -> Mop:
+  """Expand a pre-programmed Macro-Op sequence (`template` 0=mask-driven, 1=nested loop via `MOP_CFG` MMIO; `loop_count` <= 127)."""
+  return Mop(O.MOP, template, loop_count, mask_lo)
+
+def MOP_CFG(mask_hi: int = 0) -> MopCfg:
+  """Provide the upper 16 bits (`mask_hi`) of the 32-bit mask for the following template-0 `MOP` instruction."""
+  return MopCfg(O.MOP_CFG, mask_hi)
+
+def REPLAY(start: int = 0, length: int = 0, execute: int = 0, record: int = 0) -> Replay:
+  """Record (`record=1`, optionally also executing if `execute=1`) or play back (`record=0`) `length` instructions at slot `start` (0..31)."""
+  return Replay(O.REPLAY, start, length, execute, record)
+
+def STALLWAIT(stall: Stall | int = 0, wait: Wait | int = 0) -> StallWait:
+  """Block pipelines in `stall` (`Stall` mask) until all conditions in `wait` (`Wait` mask) clear (`SRCB_CLR` and `XMOV` unsupported on Blackhole)."""
+  return StallWait(O.STALLWAIT, stall, wait)
+
+def SEMINIT(max: int = 0, init: int = 0, sems: int = 0) -> SemInit:
+  """Set value=`init` and max=`max` on every semaphore selected in bitmask `sems` (bit `i` = semaphore `i`, 0..7)."""
+  return SemInit(O.SEMINIT, max, init, sems)
+
+def SEMWAIT(stall: Stall | int = 0, sems: int = 0, cond: SemWait | int = 0) -> SemWaitInst:
+  """Block pipelines in `stall` (`Stall` mask) while any semaphore in bitmask `sems` meets `cond` (`STALL_ON_ZERO` or `STALL_ON_MAX`)."""
+  return SemWaitInst(O.SEMWAIT, stall, sems, cond)
+
+def SEMPOST(sems: int = 0) -> SemOp:
+  """Increment the counter of every semaphore selected in bitmask `sems` (bit `i` = semaphore `i`)."""
+  return SemOp(O.SEMPOST, sems)
+
+def SEMGET(sems: int = 0) -> SemOp:
+  """Decrement the counter of every semaphore selected in bitmask `sems` (bit `i` = semaphore `i`)."""
+  return SemOp(O.SEMGET, sems)
+
+# configuration
+
+def SETC16(word: int = 0, value: int = 0) -> SetC16:
+  """Write 16-bit `value` to per-thread `ThreadConfig[word]` (word 0 is UB with Auto TTSync; word 1 `dst_offset` must be in `[0, 1024)`)."""
+  return SetC16(O.SETC16, word, value)
+
+def WRCFG(gpr: int = 0, wide: int = 0, word: int = 0) -> WrCfg:
+  """Copy 32 bits (`wide=0`) or 128 bits (`wide=1`, 4 aligned GPRs) from Tensix `GPR[gpr]` to shared `Config[word]`."""
+  return WrCfg(O.WRCFG, gpr, wide, word)
+
+def RDCFG(gpr: int = 0, word: int = 0) -> RdCfg:
+  """Read 32-bit shared `Config[word]` into Tensix `GPR[gpr]`."""
+  return RdCfg(O.RDCFG, gpr, word)
+
+def CFGSHIFTMASK(keep_old: int = 0, operation: int = 0, mask_width: int = 0, rotate: int = 0, scratch: int = 0, word: int = 0) -> CfgShiftMask:
+  """Mutate shared `Config[word]` by rotating/masking `SCRATCH_SEC[scratch]` (`keep_old=1` preserves unmasked bits)."""
+  return CfgShiftMask(O.CFGSHIFTMASK, keep_old, operation, mask_width, rotate, scratch, word)
+
+def RMWCIB0(mask: int = 0, data: int = 0, word: int = 0) -> RmwCib:
+  """Read-modify-write byte 0 (bits 7:0) of shared `Config[word]`: updates bits where `mask` is 1 with `data`."""
+  return RmwCib(O.RMWCIB0, mask, data, word)
+
+def RMWCIB1(mask: int = 0, data: int = 0, word: int = 0) -> RmwCib:
+  """Read-modify-write byte 1 (bits 15:8) of shared `Config[word]`: updates bits where `mask` is 1 with `data`."""
+  return RmwCib(O.RMWCIB1, mask, data, word)
+
+def RMWCIB2(mask: int = 0, data: int = 0, word: int = 0) -> RmwCib:
+  """Read-modify-write byte 2 (bits 23:16) of shared `Config[word]`: updates bits where `mask` is 1 with `data`."""
+  return RmwCib(O.RMWCIB2, mask, data, word)
+
+def RMWCIB3(mask: int = 0, data: int = 0, word: int = 0) -> RmwCib:
+  """Read-modify-write byte 3 (bits 31:24) of shared `Config[word]`: updates bits where `mask` is 1 with `data`."""
+  return RmwCib(O.RMWCIB3, mask, data, word)
+
+# scalar unit (Tensix GPRs)
+
+def SETDMAREG(imm: int = 0, signals_mode: int = 0, half_reg: int = 0) -> SetDmaReg:
+  """Write 16-bit `imm` to 16-bit half-GPR `half_reg` (`signals_mode=0`), or read packer state/config into GPRs (`signals_mode=1`)."""
+  return SetDmaReg(O.SETDMAREG, imm, signals_mode, half_reg)
+
+def ADDDMAREG(b_is_imm: int = 0, dest: int = 0, b: int = 0, a: int = 0) -> DmaRegOp:
+  """Scalar Unit 32-bit add: `GPR[dest] = GPR[a] + (b if b_is_imm else GPR[b])`."""
+  return DmaRegOp(O.ADDDMAREG, b_is_imm, dest, b, a)
+
+def SUBDMAREG(b_is_imm: int = 0, dest: int = 0, b: int = 0, a: int = 0) -> DmaRegOp:
+  """Scalar Unit 32-bit subtract: `GPR[dest] = GPR[a] - (b if b_is_imm else GPR[b])`."""
+  return DmaRegOp(O.SUBDMAREG, b_is_imm, dest, b, a)
+
+def MULDMAREG(b_is_imm: int = 0, dest: int = 0, b: int = 0, a: int = 0) -> DmaRegOp:
+  """Scalar Unit unsigned 16x16->32-bit multiply: `GPR[dest] = (GPR[a] & 0xFFFF) * (b if b_is_imm else GPR[b] & 0xFFFF)`."""
+  return DmaRegOp(O.MULDMAREG, b_is_imm, dest, b, a)
+
+def SHIFTDMAREG(b_is_imm: int = 0, right: int = 0, dest: int = 0, b: int = 0, a: int = 0) -> ShiftDmaReg:
+  """Scalar Unit logical shift of `GPR[a]` left (`right=0`) or right (`right=1`) by 5-bit `b` (`b_is_imm=1`) or `GPR[b]` into `GPR[dest]`."""
+  return ShiftDmaReg(O.SHIFTDMAREG, b_is_imm, right, dest, b, a)
+
+def LOADIND(size: int = 0, offset_reg: int = 0, inc: int = 0, data_reg: int = 0, addr_reg: int = 0) -> LoadInd:
+  """Read 8..128 bits (`size`) from L1 at `GPR[addr_reg] + half_GPR[offset_reg]` into `GPR[data_reg]` with optional offset increment `inc`."""
+  return LoadInd(O.LOADIND, size, offset_reg, inc, data_reg, addr_reg)
+
+def STOREIND(mmio: int = 0, size: int = 0, reg_size: int = 0, offset_reg: int = 0, inc: int = 0, data_reg: int = 0, addr_reg: int = 0) -> StoreInd:
+  """Write `GPR[data_reg]` to L1, MMIO, or SrcA/SrcB (mode selected by `mmio`/`size`/`reg_size`; discouraged on Blackhole)."""
+  return StoreInd(O.STOREIND, mmio, size, reg_size, offset_reg, inc, data_reg, addr_reg)
+
+def LOADREG(reg: int = 0, addr: int = 0) -> RegMem:
+  """Read 32 bits from MMIO `0xFFB00000 + (addr << 2)` into Tensix `GPR[reg]`."""
+  return RegMem(O.LOADREG, reg, addr)
+
+def STOREREG(reg: int = 0, addr: int = 0) -> RegMem:
+  """Write 32 bits from Tensix `GPR[reg]` to MMIO `0xFFB00000 + (addr << 2)` (NoC overlay stream registers on Blackhole)."""
+  return RegMem(O.STOREREG, reg, addr)
+
+# address counters (ADCs)
+
+def SETADC(counters: Adc | int = 0, channel: int = 0, dim: int = 0, value: int = 0) -> SetAdc:
+  """Set one ADC counter (and `_Cr`) to `value` on engines in `counters` (`Adc`), `channel` (0=src/L1, 1=dst), `dim` (0=X, 1=Y, 2=Z, 3=W)."""
+  return SetAdc(O.SETADC, counters, channel, dim, value)
+
+def SETADCXX(counters: Adc | int = 0, x_end: int = 0, x_start: int = 0) -> SetAdcXX:
+  """Set channel-0 X (`x_start`) and channel-1 X (`x_end`) ADC counters on engines in `counters` (`Adc` mask)."""
+  return SetAdcXX(O.SETADCXX, counters, x_end, x_start)
+
+def INCADCXY(counters: Adc | int = 0, ch1_y: int = 0, ch1_x: int = 0, ch0_y: int = 0, ch0_x: int = 0) -> IncAdcXY:
+  """Increment X and Y ADC counters on channels 0 and 1 for engines in `counters` (`Adc` mask)."""
+  return IncAdcXY(O.INCADCXY, counters, ch1_y, ch1_x, ch0_y, ch0_x)
+
+def INCADCZW(counters: Adc | int = 0, ch1_w: int = 0, ch1_z: int = 0, ch0_w: int = 0, ch0_z: int = 0) -> IncAdcZW:
+  """Increment Z and W ADC counters on channels 0 and 1 for engines in `counters` (`Adc` mask)."""
+  return IncAdcZW(O.INCADCZW, counters, ch1_w, ch1_z, ch0_w, ch0_z)
+
+def SETADCXY(counters: Adc | int = 0, ch1_y: int = 0, ch1_x: int = 0, ch0_y: int = 0, ch0_x: int = 0, mask: int = 0) -> AdcXY:
+  """Set selected X/Y ADC counters (and `_Cr`) on `counters` (`Adc`); `mask` bits: 0=`ch0_x`, 1=`ch0_y`, 2=`ch1_x`, 3=`ch1_y`."""
+  return AdcXY(O.SETADCXY, counters, ch1_y, ch1_x, ch0_y, ch0_x, mask)
+
+def ADDRCRXY(counters: Adc | int = 0, ch1_y: int = 0, ch1_x: int = 0, ch0_y: int = 0, ch0_x: int = 0, mask: int = 0) -> AdcXY:
+  """Advance X/Y `_Cr` carriage-return counters by deltas and copy to current counters on `counters`; `mask` bits: 0=`ch0_x`, 1=`ch0_y`, 2=`ch1_x`, 3=`ch1_y`."""
+  return AdcXY(O.ADDRCRXY, counters, ch1_y, ch1_x, ch0_y, ch0_x, mask)
+
+def SETADCZW(counters: Adc | int = 0, ch1_w: int = 0, ch1_z: int = 0, ch0_w: int = 0, ch0_z: int = 0, mask: int = 0) -> AdcZW:
+  """Set selected Z/W ADC counters (and `_Cr`) on `counters` (`Adc`); `mask` bits: 0=`ch0_z`, 1=`ch0_w`, 2=`ch1_z`, 3=`ch1_w`."""
+  return AdcZW(O.SETADCZW, counters, ch1_w, ch1_z, ch0_w, ch0_z, mask)
+
+def ADDRCRZW(counters: Adc | int = 0, ch1_w: int = 0, ch1_z: int = 0, ch0_w: int = 0, ch0_z: int = 0, mask: int = 0) -> AdcZW:
+  """Advance Z/W `_Cr` carriage-return counters by deltas and copy to current counters on `counters`; `mask` bits: 0=`ch0_z`, 1=`ch0_w`, 2=`ch1_z`, 3=`ch1_w`."""
+  return AdcZW(O.ADDRCRZW, counters, ch1_w, ch1_z, ch0_w, ch0_z, mask)
+
+# unpack, pack, mover
+
+def UNPACR(unpacker: int = 0, steps: int = 0, ctx_inc: int = 0, ctx: int = 0, adc_ctx: int = 0, per_ctx: int = 0,
+           set_dvalid: int = 0, srcb_bcast: int = 0, zero: int = 0, auto_ctx: int = 0, row_search: int = 0,
+           cache_flush: int = 0, last: int = 0) -> Unpacr:
+  """Unpack datums from L1 to `SrcA` (`unpacker=0`), `SrcB` (`unpacker=1`), or `Dst`; `set_dvalid=1` hands the bank to FPU (Blackhole: `unpacker=1` requires `ctx < 2`)."""
+  return Unpacr(O.UNPACR, unpacker, steps, ctx_inc, ctx, adc_ctx, per_ctx, set_dvalid, srcb_bcast, zero, auto_ctx, row_search, cache_flush, last)
+
+def UNPACR_NOP(unpacker: int = 0, stream: int = 0, msg_clear: int = 0, set_dvalid: int = 0, clear_fmt: int = 0,
+               stall_own_bank: int = 0, bank_clear: int = 0, fill_neg_inf: int = 0, mode: int = 0) -> UnpacrNop:
+  """Sequenced unpacker control op (`mode=1` on Blackhole): set DValid (`set_dvalid`), zero own bank, or clear stream messages without unpacking L1."""
+  return UnpacrNop(O.UNPACR_NOP, unpacker, stream, msg_clear, set_dvalid, clear_fmt, stall_own_bank, bank_clear, fill_neg_inf, mode)
+
+def PACR(ctx: int = 0, row_pad: int = 0, strided: int = 0, addr_mod: int = 0, adc_ctx: int = 0, zero: int = 0,
+         rows: int = 0, override_thread: int = 0, concat: int = 0, ctx_ctrl: int = 0, flush: int = 0, last: int = 0) -> Pacr:
+  """Pack rows from `Dst` to L1 via pack context `ctx` (0..3); `rows` is a 4-bit row mask (`0` = all 4 rows, bits 0..3 select +0..+3); never set `flush=1` on Blackhole."""
+  return Pacr(O.PACR, ctx, row_pad, strided, addr_mod, adc_ctx, zero, rows, override_thread, concat, ctx_ctrl, flush, last)
+
+def XMOV(block: int = 0, last: int = 0) -> Xmov:
+  """Trigger an asynchronous Mover bulk copy in 16-byte units between L1 and L1/Config/IRAM."""
+  return Xmov(O.XMOV, block, last)
+
+# FPU (matrix unit)
+
+def MVMUL(release: Release | int = 0, single_row: int = 0, addr_mod: int = 0, dst: int = 0) -> MvMul:
+  """Matrix multiply-accumulate `Dst += SrcB[8x16] @ SrcA[16x16]` (`single_row` broadcasts one SrcB row); `release` clears SrcA/SrcB DValid."""
+  return MvMul(O.MVMUL, release, single_row, addr_mod, dst)
+
+def GAPOOL(release: Release | int = 0, mode: int = 0, addr_mod: int = 0, index: int = 0, dst: int = 0) -> Pool:
+  """Matrix multiply-accumulate `Dst += SrcB @ SrcA` (like `MVMUL` without SrcB row broadcast); `release` clears SrcA/SrcB DValid."""
+  return Pool(O.GAPOOL, release, mode, addr_mod, index, dst)
+
+def GMPOOL(release: Release | int = 0, mode: int = 0, addr_mod: int = 0, index: int = 0, dst: int = 0) -> Pool:
+  """Column-wise max reduction over a 16x16 `SrcA` block merged into a 1x16 `Dst` row (Blackhole ignores `index`/ArgMax); `release` clears SrcA/SrcB DValid."""
+  return Pool(O.GMPOOL, release, mode, addr_mod, index, dst)
+
+def ELWADD(release: Release | int = 0, accumulate: int = 0, broadcast: Broadcast | int = 0, addr_mod: int = 0, dst: int = 0) -> Elw:
+  """Element-wise `Dst = SrcA + SrcB` (`accumulate=1` for `Dst +=`) on an 8x16 block with optional `SrcB` `broadcast`; `release` clears SrcA/SrcB DValid."""
+  return Elw(O.ELWADD, release, accumulate, broadcast, addr_mod, dst)
+
+def ELWSUB(release: Release | int = 0, accumulate: int = 0, broadcast: Broadcast | int = 0, addr_mod: int = 0, dst: int = 0) -> Elw:
+  """Element-wise `Dst = SrcA - SrcB` (`accumulate=1` for `Dst +=`) on an 8x16 block with optional `SrcB` `broadcast`; `release` clears SrcA/SrcB DValid."""
+  return Elw(O.ELWSUB, release, accumulate, broadcast, addr_mod, dst)
+
+def ELWMUL(release: Release | int = 0, accumulate: int = 0, broadcast: Broadcast | int = 0, addr_mod: int = 0, dst: int = 0) -> Elw:
+  """Element-wise `Dst += SrcA * SrcB` on an 8x16 block with optional `SrcB` `broadcast`; `release` clears SrcA/SrcB DValid."""
+  return Elw(O.ELWMUL, release, accumulate, broadcast, addr_mod, dst)
+
+def MOVA2D(lo16: int = 0, src: int = 0, addr_mod: int = 0, rows: int = 0, dst: int = 0) -> MovSrcDst:
+  """Move 1 row (`rows=0`) or 8 aligned rows (`rows=2`) from `SrcA[src]` to `Dst[dst]` (`lo16=1` targets low 16 bits of 32-bit Dst)."""
+  return MovSrcDst(O.MOVA2D, lo16, src, addr_mod, rows, dst)
+
+def MOVD2A(lo16: int = 0, src: int = 0, addr_mod: int = 0, rows: int = 0, dst: int = 0) -> MovSrcDst:
+  """Move 1 row (`rows=0`) or 4 aligned rows (`rows=2`) from `Dst[dst]` to `SrcA[src]` (`lo16=1` reads low 16 bits of 32-bit Dst)."""
+  return MovSrcDst(O.MOVD2A, lo16, src, addr_mod, rows, dst)
+
+def MOVD2B(lo16: int = 0, src: int = 0, addr_mod: int = 0, rows: int = 0, dst: int = 0) -> MovSrcDst:
+  """Move 1 row (`rows=0`) or 4 aligned rows (`rows=2`) from `Dst[dst]` to `SrcB[src]` (`lo16=1` reads low 16 bits of 32-bit Dst)."""
+  return MovSrcDst(O.MOVD2B, lo16, src, addr_mod, rows, dst)
+
+def MOVB2D(lo16: int = 0, src: int = 0, addr_mod: int = 0, mode: int = 0, dst: int = 0) -> MovB2D:
+  """Move `SrcB[src]` to `Dst[dst]`; `mode` bits: 0=broadcast col 0, 1=broadcast 1 row to 8, 2=move 4 rows (`lo16=1` targets low 16 bits of 32-bit Dst)."""
+  return MovB2D(O.MOVB2D, lo16, src, addr_mod, mode, dst)
+
+def MOVB2A(srca: int = 0, addr_mod: int = 0, rows: int = 0, srcb: int = 0) -> MovB2A:
+  """Move 1 row (`rows=0`) or 4 aligned rows (`rows=2`) from `SrcB[srcb]` to `SrcA[srca]`."""
+  return MovB2A(O.MOVB2A, srca, addr_mod, rows, srcb)
+
+def ZEROACC(mode: int = 0, fp32: int = 0, set_defined: int = 0, addr_mod: int = 0, where: int = 0) -> ZeroAcc:
+  """Mark `Dst` rows undefined (or defined if `set_defined=1`): `mode` 0=1 row, 1=16-row face `where`, 2=half (`where&1`), 3=all Dst (`fp32=1` for 32-bit Dst)."""
+  return ZeroAcc(O.ZEROACC, mode, fp32, set_defined, addr_mod, where)
+
+def ZEROSRC(neg_inf: int = 0, math_bank: int = 0, both_banks: int = 0, srcs: int = 0) -> ZeroSrc:
+  """Zero `SrcA` (`srcs` bit 0) and/or `SrcB` (`srcs` bit 1) for the FPU's current bank (`math_bank=1`) or both banks (`both_banks=1`)."""
+  return ZeroSrc(O.ZEROSRC, neg_inf, math_bank, both_banks, srcs)
+
+def CLEARDVALID(release: Release | int = 0, reset: int = 0) -> ClearDvalid:
+  """Clear DValid and flip the FPU's `SrcA`/`SrcB` banks in `release` (`Release`) back to the unpackers (leave `reset=0`)."""
+  return ClearDvalid(O.CLEARDVALID, release, reset)
+
+def SETRWC(release: Release | int = 0, cr: int = 0, dst: int = 0, srcb: int = 0, srca: int = 0, mask: int = 0) -> SetRwc:
+  """Set FPU RWC counters and optionally release `release` banks; `mask` bits: 0=SrcA, 1=SrcB, 2=Dst, 3=Fidelity, 4=Sp; `cr` bits select `_Cr` updates."""
+  return SetRwc(O.SETRWC, release, cr, dst, srcb, srca, mask)
+
+def INCRWC(cr: int = 0, dst: int = 0, srcb: int = 0, srca: int = 0) -> IncRwc:
+  """Increment FPU RWC `SrcA`, `SrcB`, and `Dst` counters by the given offsets (`cr` selects `_Cr` carriage-return mode)."""
+  return IncRwc(O.INCRWC, cr, dst, srcb, srca)
+
+# SFPU (vector unit)
+
+def SFPLOAD(lreg: LReg | int = 0, format: SfpuFormat | int = 0, addr_mod: int = 0, addr: int = 0) -> SfpuMem:
+  """Load up to 32 datums (4 rows, even or odd columns) from `Dst[addr]` into `LReg[lreg]` using conversion `format` (`SfpuFormat`)."""
+  return SfpuMem(O.SFPLOAD, lreg, format, addr_mod, addr)
+
+def SFPSTORE(lreg: LReg | int = 0, format: SfpuFormat | int = 0, addr_mod: int = 0, addr: int = 0) -> SfpuMem:
+  """Store up to 32 datums from `LReg[lreg]` to `Dst[addr]` (4 rows, even or odd columns) using conversion `format` (`SfpuFormat`)."""
+  return SfpuMem(O.SFPSTORE, lreg, format, addr_mod, addr)
+
+def SFPLOADMACRO(lreg: LReg | int = 0, format: SfpuFormat | int = 0, addr_mod: int = 0, addr: int = 0) -> SfpuMem:
+  """Load from `Dst[addr]` into `LReg` (index from `lreg` and `addr` LSB) and schedule up to 4 pre-configured `SFPCONFIG` macro ops."""
+  return SfpuMem(O.SFPLOADMACRO, lreg, format, addr_mod, addr)
+
+def SFPLOADI(lreg: LReg | int = 0, mode: LoadImm | int = 0, imm: int = 0) -> SfpuLoadImm:
+  """Broadcast 16-bit `imm` into all 32 lanes of `LReg[lreg]` using `mode` (`LoadImm`: BF16, FP16, u16, i16, or upper/lower 16-bit half)."""
+  return SfpuLoadImm(O.SFPLOADI, lreg, mode, imm)
+
+def SFPCONFIG(imm: int = 0, target: int = 0, mode: int = 0) -> SfpuConfig:
+  """Write SFPU config (`target` 0..7=LoadMacro, 11..14=constants `L11..L14`, 15=LaneConfig; `mode&1` selects `imm` vs `L0`; targets <=8 or 15 need `SFPNOP`)."""
+  return SfpuConfig(O.SFPCONFIG, imm, target, mode)
+
+def SFPMAD(src_a: LReg | int = 0, src_b: LReg | int = 0, src_c: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuMad:
+  """Lanewise FP32 `LReg[dest] = ±(LReg[src_a] * LReg[src_b]) ± LReg[src_c]` (2-cycle MAD); `mode` bits: 0=neg A, 1=neg C, 2=indirect A, 3=indirect D."""
+  return SfpuMad(O.SFPMAD, src_a, src_b, src_c, dest, mode)
+
+def SFPADD(src_a: LReg | int = 0, src_b: LReg | int = 0, src_c: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuMad:
+  """Lanewise FP32 add via MAD unit (use `src_a=LReg.ONE` for `LReg[dest] = ±LReg[src_b] ± LReg[src_c]`); `mode` bits match `SFPMAD`."""
+  return SfpuMad(O.SFPADD, src_a, src_b, src_c, dest, mode)
+
+def SFPMUL(src_a: LReg | int = 0, src_b: LReg | int = 0, src_c: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuMad:
+  """Lanewise FP32 multiply via MAD unit (use `src_c=LReg.ZERO` for `LReg[dest] = ±(LReg[src_a] * LReg[src_b])`); `mode` bits match `SFPMAD`."""
+  return SfpuMad(O.SFPMUL, src_a, src_b, src_c, dest, mode)
+
+def SFPMUL24(src_a: LReg | int = 0, src_b: LReg | int = 0, src_c: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuMad:
+  """Lanewise 23x23-bit integer multiply of low 23 bits of `src_a` and `src_b` into `dest` (`mode`: bit 0=upper 23 bits, bit 2=indirect A, bit 3=indirect D)."""
+  return SfpuMad(O.SFPMUL24, src_a, src_b, src_c, dest, mode)
+
+def SFPADDI(imm: int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuImm16:
+  """Lanewise FP32 `LReg[dest] = BF16ToFP32(imm) ± LReg[dest]` on the 2-cycle MAD sub-unit."""
+  return SfpuImm16(O.SFPADDI, imm, dest, mode)
+
+def SFPMULI(imm: int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuImm16:
+  """Lanewise FP32 `LReg[dest] = ±LReg[dest] * BF16ToFP32(imm) + 0` on the 2-cycle MAD sub-unit."""
+  return SfpuImm16(O.SFPMULI, imm, dest, mode)
+
+def SFPLUT(lreg: LReg | int = 0, mode: int = 0, addr: int = 0) -> SfpuLut:
+  """Piecewise-linear FP32 LUT `L3 = slope * |L3| + offset` from packed 8-bit coefficients in `L0..L2`/`L4..L6` (`mode`: bit 2=retain sign, bit 3=indirect VD)."""
+  return SfpuLut(O.SFPLUT, lreg, mode, addr)
+
+def SFPLUTFP32(dest: int = 0, mode: int = 0) -> SfpuLutFp32:
+  """Piecewise-linear FP32 LUT `LReg[dest] = a * |L3| + c` from tables in `L0..L2` (slopes) and `L4..L6` (offsets); `mode` selects 3/6-entry format and sign retain."""
+  return SfpuLutFp32(O.SFPLUTFP32, dest, mode)
+
+def SFPCAST(src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuCast:
+  """Lanewise 32-bit cast from `LReg[src]` to `LReg[dest]`; Blackhole `mode`: 0=SM32->FP32 RNE, 1=SM32->FP32 stoch, 2=i32 abs, 3=i32 <-> SM32."""
+  return SfpuCast(O.SFPCAST, src, dest, mode)
+
+def SFP_STOCH_RND(rounding: int = 0, imm: int = 0, src_b: LReg | int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuStochRnd:
+  """Lanewise narrow/round `LReg[src]` into `LReg[dest]`; `rounding`: 0=RNE, 1=stoch, 2=RTZ; `mode`: 0=FP16A, 1=FP16B, 2/3=u8/i8, 4/5=i32->u8/i8, 6/7=u16/i16."""
+  return SfpuStochRnd(O.SFP_STOCH_RND, rounding, imm, src_b, src, dest, mode)
+
+def SFPARECIP(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise approximate FP32 reciprocal (`mode=0`: `1/src`, `mode=1`: conditional recip using `VB=imm&15`) or exponential (`mode=2`: `exp(src)`)."""
+  return SfpuAlu(O.SFPARECIP, imm, src, dest, mode)
+
+def SFPMOV(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Copy `LReg[src]` to `LReg[dest]`; `mode`: 0=move, 1=negate FP32 sign, 2=all lanes enabled (ignore CC), 8=read special register."""
+  return SfpuAlu(O.SFPMOV, imm, src, dest, mode)
+
+def SFPABS(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise absolute value of `LReg[src]` into `LReg[dest]`: `mode=0` for two's-complement int32, `mode=1` for FP32."""
+  return SfpuAlu(O.SFPABS, imm, src, dest, mode)
+
+def SFPAND(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit bitwise AND: `LReg[dest] = LReg[vb] & LReg[src]`, where `vb = imm & 15` if `mode & 1` (Blackhole 3-op) else `dest`."""
+  return SfpuAlu(O.SFPAND, imm, src, dest, mode)
+
+def SFPOR(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit bitwise OR: `LReg[dest] = LReg[vb] | LReg[src]`, where `vb = imm & 15` if `mode & 1` (Blackhole 3-op) else `dest`."""
+  return SfpuAlu(O.SFPOR, imm, src, dest, mode)
+
+def SFPXOR(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit bitwise XOR: `LReg[dest] = LReg[dest] ^ LReg[src]`."""
+  return SfpuAlu(O.SFPXOR, imm, src, dest, mode)
+
+def SFPNOT(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit bitwise NOT: `LReg[dest] = ~LReg[src]`."""
+  return SfpuAlu(O.SFPNOT, imm, src, dest, mode)
+
+def SFPLZ(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise count leading zeros of `LReg[src]` into `LReg[dest]`; `mode` bits: 1=set CC if !=0, 2=mask sign bit, 3=complement CC."""
+  return SfpuAlu(O.SFPLZ, imm, src, dest, mode)
+
+def SFPSHFT(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit shift (+left, -right); `mode` bits: 0=signed 12-bit `imm` (else `LReg[src]`), 1=arithmetic right shift, 2=shift `src` instead of `dest`."""
+  return SfpuAlu(O.SFPSHFT, imm, src, dest, mode)
+
+def SFPSHFT2(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Cross-lane shuffle or bitwise shift on the Round sub-unit; `mode`: 0=COPY4, 1=CHAINED_COPY4, 2=SHFLROR1+COPY4, 3=SHFLROR1, 4=SHFLSHR1, 5=SHFT_LREG (`VB=imm&15`)."""
+  return SfpuAlu(O.SFPSHFT2, imm, src, dest, mode)
+
+def SFPIADD(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise 32-bit integer add/sub + optional CC; `mode` bits 1:0: 0=`dest+src`, 1=`src+sext12(imm)`, 2=`src-dest`; bits 3:2: 0=CC(<0), 4=no CC, 8=CC(>=0)."""
+  return SfpuAlu(O.SFPIADD, imm, src, dest, mode)
+
+def SFPEXEXP(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Extract FP32 exponent from `LReg[src]` into `LReg[dest]`; `mode` bits: 0=raw 0..255 (else debiased -127..128), 1=set CC from sign, 3=complement CC."""
+  return SfpuAlu(O.SFPEXEXP, imm, src, dest, mode)
+
+def SFPEXMAN(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Extract 23-bit FP32 mantissa from `LReg[src]` into `LReg[dest]`; `mode=0` sets implicit bit 23 (`1`), `mode=1` zero-pads top 9 bits."""
+  return SfpuAlu(O.SFPEXMAN, imm, src, dest, mode)
+
+def SFPDIVP2(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Adjust FP32 exponent of `LReg[src]` into `LReg[dest]`: `mode=0` sets exponent to `imm`, `mode=1` adds signed `imm` (scales by `2^imm`)."""
+  return SfpuAlu(O.SFPDIVP2, imm, src, dest, mode)
+
+def SFPSETEXP(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Replace FP32 exponent of `LReg[src]` into `LReg[dest]` from `imm` (`mode & 1`) or `LReg[dest]` (`mode & 2` reads bits 30:23 instead of 7:0)."""
+  return SfpuAlu(O.SFPSETEXP, imm, src, dest, mode)
+
+def SFPSETMAN(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Replace FP32 mantissa of `LReg[src]` into `LReg[dest]` from 12-bit `imm` (`mode & 1`) or `LReg[dest]` (`mode=0`)."""
+  return SfpuAlu(O.SFPSETMAN, imm, src, dest, mode)
+
+def SFPSETSGN(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Replace FP32 sign bit of `LReg[src]` into `LReg[dest]` from `imm & 1` (`mode & 1`) or sign bit of `LReg[dest]` (`mode=0`)."""
+  return SfpuAlu(O.SFPSETSGN, imm, src, dest, mode)
+
+def SFPSWAP(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise swap or min/max between `LReg[dest]` and `LReg[src]`; `mode`: 0=swap, 1=dest=min/src=max, 2..8=subvector min/max, 9=dest=max/src=min."""
+  return SfpuAlu(O.SFPSWAP, imm, src, dest, mode)
+
+def SFPTRANSP(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Transpose 4x4 lane sub-blocks across `L0..L3` and across `L4..L7` (each LReg viewed as a 4x8 lane grid)."""
+  return SfpuAlu(O.SFPTRANSP, imm, src, dest, mode)
+
+def SFPENCC(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Enable/disable SFPU lane predication (`UseLaneFlagsForLaneEnable`) and set `LaneFlags`; `mode` bits: 0=EC, 1=EI (`imm` bit 0), 3=RI (`imm` bit 1)."""
+  return SfpuAlu(O.SFPENCC, imm, src, dest, mode)
+
+def SFPSETCC(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Set per-lane `LaneFlags` by comparing `LReg[src]` to zero; `mode`: 0=`<0`, 2=`!=0`, 4=`>=0`, 6=`==0`, bit 0=use `imm` bit 0, bit 3=clear flags."""
+  return SfpuAlu(O.SFPSETCC, imm, src, dest, mode)
+
+def SFPGT(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise sign-magnitude int32 compare `LReg[dest] > LReg[src]`; `mode` bits: 0=set CC, 1=mutate CC stack, 2=OR with stack, 3=write 0/1 to `LReg[dest]`."""
+  return SfpuAlu(O.SFPGT, imm, src, dest, mode)
+
+def SFPLE(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Lanewise sign-magnitude int32 compare `LReg[dest] <= LReg[src]`; `mode` bits: 0=set CC, 1=mutate CC stack, 2=OR with stack, 3=write 0/1 to `LReg[dest]`."""
+  return SfpuAlu(O.SFPLE, imm, src, dest, mode)
+
+def SFPPUSHC(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Push current per-lane predication masks (`LaneFlags` and enable) onto the SFPU conditional execution stack."""
+  return SfpuAlu(O.SFPPUSHC, imm, src, dest, mode)
+
+def SFPPOPC(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Pop (or peek/combine depending on `mode`) per-lane predication masks from the SFPU conditional execution stack."""
+  return SfpuAlu(O.SFPPOPC, imm, src, dest, mode)
+
+def SFPCOMPC(imm: int = 0, src: LReg | int = 0, dest: LReg | int = 0, mode: int = 0) -> SfpuAlu:
+  """Invert `LaneFlags` for lanes enabled at the parent stack level (implements SIMT `else` branch)."""
+  return SfpuAlu(O.SFPCOMPC, imm, src, dest, mode)
+
+TENSIX: dict[int, type[Tensix]] = {
+  O.NOP: NoArgs, O.TRNSPSRCB: NoArgs, O.SFPNOP: NoArgs,
+  O.MOP: Mop, O.MOP_CFG: MopCfg, O.REPLAY: Replay,
+  O.STALLWAIT: StallWait, O.SEMINIT: SemInit, O.SEMWAIT: SemWaitInst, O.SEMPOST: SemOp, O.SEMGET: SemOp,
+  O.SETC16: SetC16, O.WRCFG: WrCfg, O.RDCFG: RdCfg, O.CFGSHIFTMASK: CfgShiftMask,
+  O.RMWCIB0: RmwCib, O.RMWCIB1: RmwCib, O.RMWCIB2: RmwCib, O.RMWCIB3: RmwCib,
+  O.SETDMAREG: SetDmaReg, O.SHIFTDMAREG: ShiftDmaReg,
+  O.ADDDMAREG: DmaRegOp, O.SUBDMAREG: DmaRegOp, O.MULDMAREG: DmaRegOp,
+  O.LOADIND: LoadInd, O.STOREIND: StoreInd, O.LOADREG: RegMem, O.STOREREG: RegMem,
+  O.SETADC: SetAdc, O.SETADCXX: SetAdcXX, O.INCADCXY: IncAdcXY, O.INCADCZW: IncAdcZW,
+  O.SETADCXY: AdcXY, O.ADDRCRXY: AdcXY, O.SETADCZW: AdcZW, O.ADDRCRZW: AdcZW,
+  O.UNPACR: Unpacr, O.UNPACR_NOP: UnpacrNop, O.PACR: Pacr, O.XMOV: Xmov,
+  O.MVMUL: MvMul, O.GAPOOL: Pool, O.GMPOOL: Pool, O.ELWADD: Elw, O.ELWSUB: Elw, O.ELWMUL: Elw,
+  O.MOVA2D: MovSrcDst, O.MOVD2A: MovSrcDst, O.MOVD2B: MovSrcDst, O.MOVB2D: MovB2D, O.MOVB2A: MovB2A,
+  O.ZEROACC: ZeroAcc, O.ZEROSRC: ZeroSrc, O.CLEARDVALID: ClearDvalid, O.SETRWC: SetRwc, O.INCRWC: IncRwc,
+  O.SFPLOAD: SfpuMem, O.SFPSTORE: SfpuMem, O.SFPLOADMACRO: SfpuMem,
+  O.SFPLOADI: SfpuLoadImm, O.SFPCONFIG: SfpuConfig,
+  O.SFPMAD: SfpuMad, O.SFPADD: SfpuMad, O.SFPMUL: SfpuMad, O.SFPMUL24: SfpuMad,
+  O.SFPADDI: SfpuImm16, O.SFPMULI: SfpuImm16, O.SFPLUT: SfpuLut, O.SFPLUTFP32: SfpuLutFp32,
+  O.SFPCAST: SfpuCast, O.SFP_STOCH_RND: SfpuStochRnd,
+  O.SFPARECIP: SfpuAlu, O.SFPMOV: SfpuAlu, O.SFPABS: SfpuAlu, O.SFPAND: SfpuAlu,
+  O.SFPOR: SfpuAlu, O.SFPXOR: SfpuAlu, O.SFPNOT: SfpuAlu, O.SFPLZ: SfpuAlu,
+  O.SFPSHFT: SfpuAlu, O.SFPSHFT2: SfpuAlu, O.SFPIADD: SfpuAlu,
+  O.SFPEXEXP: SfpuAlu, O.SFPEXMAN: SfpuAlu, O.SFPDIVP2: SfpuAlu,
+  O.SFPSETEXP: SfpuAlu, O.SFPSETMAN: SfpuAlu, O.SFPSETSGN: SfpuAlu,
+  O.SFPSWAP: SfpuAlu, O.SFPTRANSP: SfpuAlu, O.SFPENCC: SfpuAlu, O.SFPSETCC: SfpuAlu,
+  O.SFPGT: SfpuAlu, O.SFPLE: SfpuAlu, O.SFPPUSHC: SfpuAlu, O.SFPPOPC: SfpuAlu, O.SFPCOMPC: SfpuAlu,
+}
 
 def decode(w:int) -> Tensix | None:
+  """Decode an unrotated 32-bit Tensix instruction word into its `Tensix` subclass, or `None` if invalid."""
   if (cls := TENSIX.get(w >> 24)) is None or w & ~cls._valid_mask & 0xFFFFFFFF: return None
   return int.__new__(cls, w)
 
-def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF
-def outline(w:int) -> int: return (w >> 2 | w << 30) & 0xFFFFFFFF
+def inline(w:int) -> int:
+  """Rotate an unrotated 32-bit Tensix word left by 2 bits for inline TRISC RV32I instruction-stream encoding."""
+  return (w << 2 | w >> 30) & 0xFFFFFFFF
+
+def outline(w:int) -> int:
+  """Rotate an inline-encoded Tensix word right by 2 bits back to standard unrotated `INSTRN_BUF`/`MOP_CFG` layout."""
+  return (w >> 2 | w << 30) & 0xFFFFFFFF
 
 MOP_CFG_WORDS, MOP_MAX, REPLAY_LEN = 9, 1023, 32
 BAD_MOP_OPS = frozenset({O.MOP, O.MOP_CFG, O.REPLAY})
@@ -564,13 +993,14 @@ _MOP_NOP = int(NOP())
 # ---- Pure ISA helpers: SFPU hazards, MOP Template 1, REPLAY ----
 
 def needs_sfp_nop(prev:Tensix, curr:Tensix) -> bool:
-  # True iff `curr` needs an SFPNOP after `prev` (2-cycle MAD scoreboard blind spot or post-SFPCONFIG hazard).
+  """Return True iff `curr` needs an `SFPNOP` after `prev` (2-cycle MAD scoreboard blind spot or post-`SFPCONFIG` hazard)."""
   if curr >> 24 == O.SFPNOP: return False
   if prev.sfpu_post_nop: return True
   late = prev.lreg_late_writes
   return bool(late and late & curr.lreg_unchecked_reads)
 
 def insert_sfp_nops(insns:list[Tensix] | tuple[Tensix, ...], cyclic:bool=False) -> list[Tensix]:
+  """Insert `SFPNOP` instructions wherever consecutive SFPU ops trigger a Blackhole pipeline hazard (`cyclic=True` checks wrap-around)."""
   out: list[Tensix] = []
   first = prev = None
   for w in insns:
@@ -585,6 +1015,7 @@ def insert_sfp_nops(insns:list[Tensix] | tuple[Tensix, ...], cyclic:bool=False) 
 
 def mop_cfg_t1(outer:int, inner:int, loop:int, ends:tuple[int, ...]=(), start:int|None=None,
                loop1:int|None=None, l0_last:int|None=None, l1_last:int|None=None) -> tuple[int, ...]:
+  """Build the 9-word `MOP_CFG` MMIO payload for MOP Template 1 nested loops (`outer` x `inner`, optional `start`/`loop1`/`ends`/last overrides)."""
   if not (1 <= outer <= MOP_MAX and 1 <= inner <= MOP_MAX): raise ValueError(f"MOP counts ({outer}, {inner}) out of [1, {MOP_MAX}]")
   st = _MOP_NOP if start is None else int(start)
   l1 = _MOP_NOP if loop1 is None else int(loop1)
@@ -594,8 +1025,11 @@ def mop_cfg_t1(outer:int, inner:int, loop:int, ends:tuple[int, ...]=(), start:in
   return (outer, inner, st, e0, e1, int(loop), l1, last_d if l0_last is None else int(l0_last), last_d if l1_last is None else int(l1_last))
 
 def replay_record(insns:list[Tensix] | tuple[Tensix, ...], start:int=0, execute:bool=False) -> list[Tensix]:
+  """Prepend `REPLAY(start, len(insns), execute, record=1)` to record `insns` into replay buffer slots `[start, start + len(insns))`."""
   if not (1 <= len(insns) and start + len(insns) <= REPLAY_LEN):
     raise ValueError(f"REPLAY({start}, {len(insns)}) does not fit {REPLAY_LEN}-slot buffer")
   return [REPLAY(start=start, length=len(insns), execute=int(execute), record=1), *insns]
 
-def replay_exec(length:int, start:int=0) -> Tensix: return REPLAY(start=start, length=length, execute=0, record=0)
+def replay_exec(length:int, start:int=0) -> Replay:
+  """Return a `REPLAY` instruction that plays back `length` recorded instructions starting at replay buffer slot `start`."""
+  return REPLAY(start=start, length=length, execute=0, record=0)

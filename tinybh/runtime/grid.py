@@ -117,6 +117,7 @@ def detect_grid(index:int=0) -> Grid:
   return P150
 
 def launch_config(grid: Grid | None, cores) -> tuple[Grid, int]:
+  """Resolve `(grid, active_worker_count)` from an optional `Grid` and `cores` (`None`, `int`, or `Workers`)."""
   from tinybh.runtime.card import Workers
   if isinstance(cores, Workers):
     if grid is not None and grid != cores.card.grid: raise ValueError("grid does not match the selected device")

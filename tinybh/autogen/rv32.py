@@ -1,3 +1,4 @@
+"""RV32IM instruction encoders, immediate helpers, and decoder used by the Blackhole assembler and disassembler."""
 from __future__ import annotations
 from types import SimpleNamespace
 
@@ -14,29 +15,50 @@ ST_TBL = {"sb": 0, "sh": 1, "sw": 2}
 BR_TBL = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}
 
 def enc_r(op:int, f3:int, f7:int, rd:int=0, rs1:int=0, rs2:int=0) -> int:
+  """Encode an R-type RV32 instruction word."""
   return op | (rd << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (f7 << 25)
 def enc_i(op:int, f3:int, rd:int=0, rs1:int=0, imm:int=0) -> int:
+  """Encode an I-type RV32 instruction word with 12-bit signed immediate `imm`."""
   return op | (rd << 7) | (f3 << 12) | (rs1 << 15) | ((imm & 0xFFF) << 20)
 def enc_s(f3:int, rs1:int=0, rs2:int=0, imm:int=0) -> int:
+  """Encode an S-type RV32 store instruction word (`sb`/`sh`/`sw`)."""
   return 0x23 | ((imm & 0x1F) << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (((imm >> 5) & 0x7F) << 25)
 def enc_b(f3:int, rs1:int=0, rs2:int=0, imm:int=0) -> int:
+  """Encode a B-type RV32 conditional branch instruction word with PC-relative byte offset `imm`."""
   return 0x63 | (((imm >> 11) & 1) << 7) | (((imm >> 1) & 0xF) << 8) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | \
          (((imm >> 5) & 0x3F) << 25) | (((imm >> 12) & 1) << 31)
-def enc_u(op:int, rd:int=0, imm:int=0) -> int: return op | (rd << 7) | ((imm & 0xFFFFF) << 12)
+def enc_u(op:int, rd:int=0, imm:int=0) -> int:
+  """Encode a U-type RV32 instruction word (`lui`/`auipc`) with 20-bit upper immediate `imm`."""
+  return op | (rd << 7) | ((imm & 0xFFFFF) << 12)
 def jal(rd:int=0, imm:int=0) -> int:
+  """Encode a J-type RV32 `jal rd, imm` jump-and-link instruction word."""
   return 0x6F | (rd << 7) | (((imm >> 12) & 0xFF) << 12) | (((imm >> 11) & 1) << 20) | (((imm >> 1) & 0x3FF) << 21) | (((imm >> 20) & 1) << 31)
-def jalr(rd:int=0, rs1:int=0, imm:int=0) -> int: return enc_i(0x67, 0, rd, rs1, imm)
-def lui(rd:int=0, imm:int=0) -> int: return enc_u(0x37, rd, imm)
-def auipc(rd:int=0, imm:int=0) -> int: return enc_u(0x17, rd, imm)
-def fence(imm:int=0xFF) -> int: return enc_i(0x0F, 0, 0, 0, imm)
+def jalr(rd:int=0, rs1:int=0, imm:int=0) -> int:
+  """Encode an RV32 `jalr rd, imm(rs1)` indirect jump-and-link instruction word."""
+  return enc_i(0x67, 0, rd, rs1, imm)
+def lui(rd:int=0, imm:int=0) -> int:
+  """Encode an RV32 `lui rd, imm` load-upper-immediate instruction word."""
+  return enc_u(0x37, rd, imm)
+def auipc(rd:int=0, imm:int=0) -> int:
+  """Encode an RV32 `auipc rd, imm` add-upper-immediate-to-PC instruction word."""
+  return enc_u(0x17, rd, imm)
+def fence(imm:int=0xFF) -> int:
+  """Encode an RV32 `fence` memory-ordering instruction word."""
+  return enc_i(0x0F, 0, 0, 0, imm)
 
-def s32(v:int) -> int: return ((v + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
-def fits12(v:int) -> bool: return -2048 <= s32(v) <= 2047
+def s32(v:int) -> int:
+  """Sign-extend the low 32 bits of `v` into a Python signed integer in `[-2^31, 2^31 - 1]`."""
+  return ((v + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+def fits12(v:int) -> bool:
+  """Return True if `s32(v)` fits in a signed 12-bit RV32 immediate `[-2048, 2047]`."""
+  return -2048 <= s32(v) <= 2047
 def split_addr(v:int) -> tuple[int, int]:
+  """Split a 32-bit value `v` into `(hi20, lo12)` for `lui` + signed 12-bit `addi`/load/store."""
   s = s32(v)
   lo = ((s + 2048) & 4095) - 2048
   return ((s - lo) >> 12) & 0xFFFFF, lo
 def li_words(rd:int, val:int) -> list[int]:
+  """Materialize 32-bit constant `val` into register `rd` as 0, 1, or 2 RV32 instruction words."""
   if rd == 0: return []
   v = s32(val)
   if -2048 <= v <= 2047: return [enc_i(0x13, 0, rd, 0, v)]
@@ -48,6 +70,7 @@ _SH_REV = {v: k for k, v in SH_TBL.items()}
 _IMM_REV = {(op, v): k for op, tbl in ((0x03, LD_TBL), (0x13, I_TBL), (0x23, ST_TBL), (0x63, BR_TBL)) for k, v in tbl.items()}
 
 def rv_decode(w:int) -> tuple[str, SimpleNamespace] | None:
+  """Decode a 32-bit RV32IM instruction word into `(mnemonic, fields)` or `None` if unrecognized."""
   op, rd, f, a, b, hi = w & 127, (w >> 7) & 31, (w >> 12) & 7, (w >> 15) & 31, (w >> 20) & 31, w >> 25
   def signed(v:int, sign:int): return v - ((v & sign) << 1)
   i = SimpleNamespace(rd=rd, rs1=a, rs2=b, imm=signed(w >> 20, 2048), shamt=b)

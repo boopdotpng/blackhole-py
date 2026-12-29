@@ -3,6 +3,7 @@ from __future__ import annotations
 import math, struct
 from dataclasses import dataclass, replace
 from itertools import count
+from typing import Any, TYPE_CHECKING
 from tinybh.runtime.abi import DST_F32_FACES, RECT_ALL, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinygrad.dtype import dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, TILED
@@ -12,6 +13,9 @@ from .ir import (
   Push, Reduce, Region, RemoteRead, Route, Scalar, Send, ShardHint, Stack, Store, Val, has_param, load_refs, node, opener_of,
   state as register, val,
 )
+
+if TYPE_CHECKING:
+  from tinybh.runtime.grid import Grid
 
 def _coord(x, y): return val(x), val(y)
 def _physical(x, y): return ((y + 2) << 6) + x + (x < 7).where(1, 3)
@@ -79,7 +83,7 @@ def rect(x, y, w, h, *, root=None, noc: int = 0) -> CoreGroup:
 class Core:
   """Per-worker coordinate and topology handle (`g.core`) inside a kernel `Graph`."""
   count: int
-  grid: object
+  grid: Grid
   def __getitem__(self, key):
     """Slice active worker IDs (e.g. `g.core[1:4]`) for `g.role(...)` or `g.channel(...)`."""
     return range(self.count)[key]
@@ -158,7 +162,7 @@ class Trace:
         if isinstance(self.ops[i].arg, Lanes): self.ops[i] = replace(self.ops[i], arg=replace(self.ops[i].arg, pinned=True))
         return
 
-  def emit(self, kind: str, src=(), dst=(), arg=None, role: int | None = None):
+  def emit(self, kind: str, src=(), dst=(), arg=None, role: int | None = None) -> Any:
     for x in src: self.use(x)
     if kind in ("PACK", "DMA", "COMM", "SCALAR"): self.written_l1.update(x.id for x in dst if x.space == "L1")
     self.ops.append(Op(len(self.ops), kind, tuple(src), tuple(dst), arg, role, self.origin, self.scope))
@@ -173,7 +177,7 @@ class Trace:
     self.scope = inner
     return r
 
-  def close(self, r, values=(), *, other=False):
+  def close(self, r, values=(), *, other=False) -> tuple[MemRef, ...]:
     for x in values: self.use(x)
     if r.test is not None and {x.id for x in load_refs(r.test)} & {x.id for o in self.ops[r.opener + 1:] for x in o.dst}:
       raise ValueError("while condition reads a buffer written by its body. Carry the updated scalar instead")
@@ -365,8 +369,8 @@ class Trace:
     if dtype not in (dtypes.f32, dtypes.i32, dtypes.bool): raise TypeError("expected an FP32, int32 or predicate lane expression")
     return self.emit("SFPU", xs, (self.like(like, dtype=dtype),), Lanes(expr), MATH)
 
-  def pack(self, x, *, dtype, to, add, round, relu, mask=None, fill=0, layout=None, depth=1):  # noqa: A002
-    _check_depth(depth)
+  def pack(self, x, *, dtype, to, add, round, relu, mask=None, fill=0, layout=None, depth=None):  # noqa: A002
+    if depth is not None: _check_depth(depth)
     if type(relu) is not bool:
       if not isinstance(relu, (int, float)) or not math.isfinite(relu) or relu <= 0:
         raise ValueError("pack relu must be a bool or positive finite float threshold")
@@ -392,7 +396,7 @@ class Trace:
     if layout not in (TILED, ROW_MAJOR): raise TypeError("expected TILED or ROW_MAJOR")
     accumulate = None
     if to is not None:
-      if to.space != "L1" or to.pitch != 1 or to.row_major != (layout is ROW_MAJOR) or depth != 1:
+      if to.space != "L1" or to.pitch != 1 or to.row_major != (layout is ROW_MAJOR) or depth not in (None, 1):
         raise TypeError("pack destination must be a contiguous L1 output or scratch buffer with matching layout")
       self.use(to, write=True)
       if (x.faces, x.rows) != (to.faces, to.rows) or dtype not in (None, to.dtype): raise TypeError("L1 write shape or dtype mismatch")
@@ -412,7 +416,7 @@ class Trace:
     if to is None:
       rm_block = (x.rows, 16 * x.faces) if layout is ROW_MAJOR and len(x.tiles) == 1 and (x.block is None or x.block == (x.rows, 16)) else x.block
       to = self.new("L1", x.tiles, dtype or x.dtype, x.rows, valid=None if mask is not None else x.valid,
-                    block=rm_block, depth=depth, row_major=layout is ROW_MAJOR)
+                    block=rm_block, depth=depth if self.scope else 1, row_major=layout is ROW_MAJOR)
     return self.emit("PACK", (x,), (to,), Pack(relu, accumulate, mask, fill), PACK)
 
   def reduce(self, x, kind, over):
@@ -616,7 +620,7 @@ class _Lower:
     self.t.origin = e.origin
     self.values[n] = self.select(e, arms) if e.op == "select" else self.expr(e, following)
 
-  def scalar(self, v):
+  def scalar(self, v: Any) -> Any:
     from .dsl import Value
     if isinstance(v, tuple): return tuple(map(self.scalar, v))
     if isinstance(v, CoreGroup): return replace(v, root=self.scalar(v.root), bounds=self.scalar(v.bounds))
