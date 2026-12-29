@@ -3,7 +3,6 @@ CXX := clang++
 endif
 OBJCOPY ?= llvm-objcopy
 OBJDUMP ?= llvm-objdump
-PYTHON  ?= python3
 OUT     ?= build
 
 COMMON_FLAGS := -std=c++23 -DTT_DRAM_SWIZZLE -Wall -Wextra -Werror \
@@ -21,10 +20,8 @@ WORKER_ABI := -fno-lto -ffixed-x6 -ffixed-x7 -ffixed-x28 -ffixed-x29 -ffixed-x30
 LINK   := image.ld.in
 ELFS   := $(addprefix $(OUT)/,worker.elf erisc.elf x280.elf)
 BINS   := $(ELFS:.elf=.bin) $(OUT)/rnmi.bin
-IMAGES := $(ELFS) $(BINS)
-RUN    := env PYTHONPATH=.. TT_LOCAL_FW=$(abspath $(OUT)) $(PYTHON)
 
-.PHONY: all hashes verify size asm clean
+.PHONY: all asm clean
 
 all: $(BINS)
 	@sha256sum $(BINS)
@@ -46,16 +43,7 @@ $(OUT)/x280.bin $(OUT)/x280.elf $(OUT)/rnmi.bin &: x280.cpp x280_sampler.hpp abi
 	$(call BUILD_FW,x280,0x0,0x10000,$(RV64_FLAGS))
 	$(OBJCOPY) -j .rnmi -O binary $(OUT)/x280.elf $(OUT)/rnmi.bin
 
-hashes: $(BINS)
-	@$(PYTHON) -c 'import hashlib, pathlib, sys; print({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in map(pathlib.Path, sys.argv[1:])})' $(BINS)
-
-verify: $(IMAGES)
-	$(RUN) verify.py $(OUT) --cxx $(CXX)
-
-size: $(IMAGES)
-	$(RUN) verify.py $(OUT)
-
-asm: $(IMAGES)
+asm: $(ELFS)
 	@set -e; for elf in $(ELFS); do \
 	  $(OBJDUMP) -d -C --mattr=+m --no-show-raw-insn $$elf > $${elf%.elf}.asm; \
 	done

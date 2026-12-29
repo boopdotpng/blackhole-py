@@ -4,15 +4,19 @@ import itertools, os, re, sys, token, tokenize
 TOKEN_WHITELIST = {token.OP, token.NAME, token.NUMBER, token.STRING}
 PY_EXTS = (".py",)
 C_EXTS = (".c", ".h", ".cpp", ".hpp", ".inc")
+LEAN_EXTS = (".lean",)
 WEB_EXTS = (".js", ".html")
 LD_EXTS = (".ld", ".ld.in")
-ROOTS = ("tinybh", "fw")
-EXCLUDED_DIRS = ("tinybh/autogen", "fw/build")
-NONCORE_DIRS = {"tinybh/sim", "tinybh/tools", "tinybh/verify"}
+ROOTS = ("tinybh", "fw", "lean", "tests")
+EXTRA_ROOTS = ("infserver", "examples", "extra")
+EXCLUDED_DIRS = ("tinybh/autogen", "fw/build", "lean/.lake")
+CORE_PY_DIRS = {"tinybh", "tinybh/compiler", "tinybh/runtime"}
+TOOLS_SIM_DIRS = {"tinybh/sim", "tinybh/tools"}
 
 _C_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _C_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_]\w*|0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?|[^\s\w]')
+_LEAN_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[A-Za-z_][\w\']*|\d+(?:\.\d+)?|[^\s\w]')
 
 def is_docstring(t):
   return t.type == token.STRING and t.string.startswith('"""') and t.line.strip().startswith('"""')
@@ -34,6 +38,32 @@ def _count_c(filepath):
       lines += 1
   return toks, lines
 
+def _strip_lean_blocks(text):
+  out, i, n, depth = [], 0, len(text), 0
+  while i < n:
+    if text[i:i + 2] == "/-":
+      depth += 1
+      i += 2
+    elif depth and text[i:i + 2] == "-/":
+      depth -= 1
+      i += 2
+    else:
+      if depth == 0 or text[i] == "\n": out.append(text[i])
+      i += 1
+  return "".join(out)
+
+def _count_lean(filepath):
+  with open(filepath) as f: text = _strip_lean_blocks(f.read())
+  toks, lines = 0, 0
+  for raw in text.splitlines():
+    code = raw.split("--", 1)[0].strip()
+    if not code: continue
+    ts = _LEAN_TOKEN.findall(code)
+    if ts:
+      toks += len(ts)
+      lines += 1
+  return toks, lines
+
 def _count_web(filepath):
   with open(filepath) as f: text = _HTML_COMMENT.sub("", _C_BLOCK_COMMENT.sub("", f.read()))
   toks, lines = 0, 0
@@ -44,9 +74,10 @@ def _count_web(filepath):
     lines += 1
   return toks, lines
 
-def gen_stats(base_path="."):
+def gen_stats(base_path=".", *, include_all=False):
   table = []
-  for root_dir in ROOTS:
+  roots = ROOTS + EXTRA_ROOTS if include_all else ROOTS
+  for root_dir in roots:
     start = os.path.join(base_path, root_dir)
     if not os.path.isdir(start): continue
     for path, dirs, files in os.walk(start):
@@ -56,12 +87,17 @@ def gen_stats(base_path="."):
       for name in files:
         filepath = os.path.join(path, name)
         relfilepath = os.path.relpath(filepath, base_path).replace("\\", "/")
-        if root_dir == "tinybh" and name.endswith(PY_EXTS): token_count, line_count = _count_py(filepath)
+        if name.endswith(PY_EXTS): token_count, line_count = _count_py(filepath)
         elif name.endswith(C_EXTS + LD_EXTS): token_count, line_count = _count_c(filepath)
+        elif name.endswith(LEAN_EXTS): token_count, line_count = _count_lean(filepath)
         elif root_dir == "tinybh" and name.endswith(WEB_EXTS): token_count, line_count = _count_web(filepath)
         else: continue
         if line_count > 0: table.append([relfilepath, line_count, token_count / line_count])
   return table
+
+def _group_name(relpath):
+  parts = relpath.rsplit("/", 1)[0].split("/")
+  return "/".join(parts[:3 if parts[0] == "lean" else 2])
 
 def gen_diff(table_old, table_new):
   old_map, new_map = {x[0]: x for x in table_old}, {x[0]: x for x in table_new}
@@ -85,18 +121,20 @@ def fmt_table(headers, rows, fmts):
   return "\n".join(out)
 
 if __name__ == "__main__":
-  if len(sys.argv) == 3:
+  args = [a for a in sys.argv[1:] if a != "--all"]
+  include_all = "--all" in sys.argv[1:]
+  if len(args) == 2:
     headers = ["Name", "Lines", "Diff", "Tokens/Line", "Diff"]
-    table = gen_diff(gen_stats(sys.argv[1]), gen_stats(sys.argv[2]))
-  elif len(sys.argv) == 2:
+    table = gen_diff(gen_stats(args[0], include_all=include_all), gen_stats(args[1], include_all=include_all))
+  elif len(args) == 1:
     headers = ["Name", "Lines", "Tokens/Line"]
-    table = gen_stats(sys.argv[1])
+    table = gen_stats(args[0], include_all=include_all)
   else:
     headers = ["Name", "Lines", "Tokens/Line"]
-    table = gen_stats(".")
+    table = gen_stats(".", include_all=include_all)
 
   if table:
-    if len(sys.argv) == 3:
+    if len(args) == 2:
       print("### Changes")
       print("```")
       print(fmt_table(headers, sorted(table, key=lambda x: -x[1]), ("", "d", "+d", ".1f", "+.1f")) + "\n")
@@ -104,16 +142,28 @@ if __name__ == "__main__":
       print("```")
     else:
       print(fmt_table(headers, sorted(table, key=lambda x: -x[1]), ("", "d", ".1f")) + "\n")
-      groups = sorted([("/".join(x[0].rsplit("/", 1)[0].split("/")[0:2]), x[1], x[2]) for x in table])
+      groups = sorted([(_group_name(x[0]), x[1], x[2]) for x in table])
       dir_sizes = {}
       for dir_name, _group in itertools.groupby(groups, key=lambda x: x[0]):
         group = list(_group)
         dir_sizes[dir_name] = sum(x[1] for x in group)
         print(f"{dir_name:30s} : {dir_sizes[dir_name]:6d} in {len(group):2d} files")
       print()
-      print(f" core lines: {sum(v for k, v in dir_sizes.items() if k not in NONCORE_DIRS)}")
-      print(f"   fw lines: {sum(v for k, v in dir_sizes.items() if k == 'fw' or k.startswith('fw/'))}")
+      py_core = sum(v for k, v in dir_sizes.items() if k in CORE_PY_DIRS)
+      fw_lines = sum(v for k, v in dir_sizes.items() if k == "fw" or k.startswith("fw/"))
+      verify_lines = sum(v for k, v in dir_sizes.items() if k == "tinybh/verify" or k == "lean" or k.startswith("lean/"))
+      tools_sim = sum(v for k, v in dir_sizes.items() if k in TOOLS_SIM_DIRS)
+      test_lines = sum(v for k, v in dir_sizes.items() if k == "tests" or k.startswith("tests/"))
+      extra_lines = sum(v for k, v in dir_sizes.items() if any(k == r or k.startswith(r + "/") for r in EXTRA_ROOTS))
       total_lines = sum(x[1] for x in table)
-      print(f"total lines: {total_lines}")
+      print(f"    py core: {py_core:6d}  (tinybh + compiler + runtime)")
+      print(f"         fw: {fw_lines:6d}")
+      print(f"    core+fw: {py_core + fw_lines:6d}")
+      v_py = dir_sizes.get("tinybh/verify", 0)
+      print(f"verify+lean: {verify_lines:6d}  (tinybh/verify={v_py}, lean={verify_lines - v_py})")
+      print(f"  tools+sim: {tools_sim:6d}")
+      print(f"      tests: {test_lines:6d}")
+      if include_all: print(f"     extras: {extra_lines:6d}  (infserver + examples + extra)")
+      print(f"total lines: {total_lines:6d}")
       max_line_count = int(os.getenv("MAX_LINE_COUNT", "-1"))
       assert max_line_count == -1 or total_lines <= max_line_count, f"OVER {max_line_count} LINES"

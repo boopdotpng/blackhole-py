@@ -1,6 +1,6 @@
 """Offline and on-device Blackhole VIZ (lowering stages, RISC-V disasm, precision, and zero-impact X280 OOB profiling)."""
 from __future__ import annotations
-import argparse, atexit, collections, difflib, hashlib, json, os, pickle, statistics, sys
+import argparse, atexit, collections, difflib, errno, hashlib, json, os, pickle, statistics, sys
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,7 +8,7 @@ from typing import Any
 from tinybh.helpers import VIZ
 from tinybh.runtime.abi import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES
 from tinybh.runtime.grid import detect_grid
-from tinybh.tools.disasm import PC_CATEGORIES, annotate_listing, disassemble
+from tinybh.tools.disasm import PC_CATEGORIES, annotate_listing, disassemble, disassemble_folded
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
@@ -16,6 +16,7 @@ ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
 
 @dataclass(frozen=True, slots=True)
 class VizKernel:
+  """Recorded metadata, IR lowering stages, binary image, and precision/compile stats for one kernel."""
   pid: int
   name: str
   cores: int
@@ -31,6 +32,7 @@ class VizKernel:
 
 @dataclass(frozen=True, slots=True)
 class VizEvent:
+  """Single timed device launch or transfer event recorded in a VIZ trace."""
   idx: int
   device: str
   kind: str
@@ -49,7 +51,9 @@ _X280: dict[str, dict[str, Any]] = {}
 _REGISTERED = False
 
 
-def viz_path() -> str: return os.getenv("VIZ_OUT", DEFAULT_VIZ_PATH)
+def viz_path() -> str:
+  """Return the active VIZ trace output path from `VIZ_OUT` or `DEFAULT_VIZ_PATH`."""
+  return os.getenv("VIZ_OUT", DEFAULT_VIZ_PATH)
 def _time(us: float | None) -> str: return "-" if us is None else f"{us:.1f}us" if us < 1000 else f"{us / 1000:.2f}ms"
 
 
@@ -57,11 +61,22 @@ def _flush():
   if not (_EVENTS or _KERNELS or _X280): return
   path = viz_path()
   save(path)
+  if not VIZ.value: return
   info = f"{sum(e.kind == 'exec' for e in _EVENTS)} launch(es), {_time(sum(e.elapsed_us for e in _EVENTS))}" if _EVENTS else f"{len(_KERNELS)} offline kernel(s)"
-  print(f"VIZ=1: {info} -> {path}  (python3 -m tinybh.tools.viz --serve)", file=sys.stderr)
+  if VIZ.value > 0 and (sys.stdout.isatty() or sys.stderr.isatty()):
+    from tinybh.runtime.cluster import _cleanup
+    _cleanup()
+    host = os.getenv("VIZ_HOST", os.getenv("HOST", "0.0.0.0"))
+    port = int(os.getenv("VIZ_PORT", os.getenv("PORT", "8000")))
+    print(f"VIZ=1: {info} -> {path}", file=sys.stderr)
+    serve(path, host=host, port=port)
+  else:
+    hint = "  (non-interactive; python3 -m tinybh.tools.viz --serve)" if VIZ.value > 0 else ""
+    print(f"VIZ={VIZ.value}: {info} -> {path}{hint}", file=sys.stderr)
 
 
 def save(path: str | Path):
+  """Serialize the current in-memory VIZ kernels, events, and X280 stats to pickle file `path`."""
   p = Path(path)
   p.parent.mkdir(parents=True, exist_ok=True)
   with open(p, "wb") as f:
@@ -69,6 +84,7 @@ def save(path: str | Path):
 
 
 def load(path: str | Path | None = None) -> dict[str, Any]:
+  """Load a pickled VIZ trace from `path` (defaults to `viz_path()`)."""
   with open(path or viz_path(), "rb") as f: return pickle.load(f)
 
 
@@ -80,24 +96,27 @@ def _ensure_hook():
 
 
 def reset():
-  _KERNELS.clear(); _EVENTS.clear(); _X280.clear()
+  """Clear all in-memory recorded VIZ kernels, events, and X280 snapshots."""
+  _KERNELS.clear()
+  _EVENTS.clear()
+  _X280.clear()
 
 
 def _format_streams(p) -> str:
-  if p.streams is None: return p.summary()
+  if p.streams is None: return p.summary(color=False)
   return "\n".join(x for r, s in enumerate(p.streams) for x in (f"=== {ROLES[r]} ({len(s)} ops) ===", *([f"  {o}" for o in s] or ["  (idle)"])))
 
 
 def _offline_pid(p) -> int:
-  return int.from_bytes(hashlib.blake2b(f"{p.name}:{p.stage}:{p.cores}:{len(p.ops)}:{p.summary()}".encode(), digest_size=8).digest(), "little") & 0x7FFFFFFFFFFFFFFF
+  return int.from_bytes(hashlib.blake2b(f"{p.name}:{p.stage}:{p.cores}:{len(p.ops)}:{p.summary(color=False)}".encode(), digest_size=8).digest(), "little") & 0x7FFFFFFFFFFFFFFF
 
 
 def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> VizKernel:
+  """Record lowering stage snapshots, pass timings, and precision audit for a compiled `KernelProgram`."""
   _ensure_hook()
   timings_ms = timings_ms or {}
   final = snaps[-1]
-  stages = tuple(dict(name=p.stage, ms=round(timings_ms.get(p.stage, 0.0), 3), ops=len(p.ops),
-                      text=_format_streams(p) if p.stage == "streams" else p.summary()) for p in snaps)
+  stages = tuple(dict(name=p.stage, ms=round(timings_ms.get(p.stage, 0.0), 3), ops=len(p.ops), text=p.summary(color=False)) for p in snaps)
   binary = final.binary
   pid = binary.pid if binary is not None else _offline_pid(final)
   image = binary.image if binary is not None else b""
@@ -114,6 +133,7 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
 
 
 def record_raw_program(prog, *, grid=None, assembly=None, if_missing: bool = False) -> VizKernel | None:
+  """Record a pre-packed raw `Program` binary in the VIZ kernel table."""
   if if_missing and prog.pid in _KERNELS: return _KERNELS[prog.pid]
   _ensure_hook()
   g = grid or detect_grid()
@@ -124,6 +144,7 @@ def record_raw_program(prog, *, grid=None, assembly=None, if_missing: bool = Fal
 
 
 def record_graph_precision(graph) -> None:
+  """Analyze cross-kernel intermediate outputs in `graph` and attach worst-case precision reports to VIZ kernels."""
   if not VIZ or not getattr(graph, "_kernels", None): return
   from tinybh.verify import precision
   _ensure_hook()
@@ -141,18 +162,21 @@ def record_graph_precision(graph) -> None:
 
 def record_event(device: str, kind: str, name: str, pid: int, cores: int, elapsed_us: float,
                  *, oob: dict[str, Any] | None = None, start_us: float = 0.0, queue: str = "x280"):
+  """Append a timed execution or transfer `VizEvent` (with optional OOB profile) when `VIZ=1`."""
   if not VIZ: return
   _ensure_hook()
   _EVENTS.append(VizEvent(len(_EVENTS), device, kind, name, pid, cores, elapsed_us, oob, start_us, queue))
 
 
 def record_x280(device: str, stats: dict[str, Any], ring: list[dict[str, Any]]):
+  """Store the latest X280 dispatch statistics and profiler ring events for `device` when `VIZ=1`."""
   if not VIZ: return
   _ensure_hook()
   _X280[device] = {"stats": dict(stats), "ring": list(ring)}
 
 
 def capture(kernel_or_prog, *args, to="emit", **kwargs) -> VizKernel | None:
+  """Lower a kernel or `KernelProgram` under `Context(VIZ=1)` and return its recorded `VizKernel`."""
   from tinybh.helpers import Context
   with Context(VIZ=1):
     p = kernel_or_prog.lower(*args, to=to, **kwargs) if hasattr(kernel_or_prog, "lower") else kernel_or_prog
@@ -206,6 +230,7 @@ def _group_rows(data: dict[str, Any], target: str | None = None) -> list[dict[st
 
 
 def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = None) -> str:
+  """Format a tabular CLI summary of grouped kernel runs, timings, L1/binary sizes, precision, and OOB metrics."""
   if not rows: return "VIZ trace is empty"
   tot = sum(r["tot_us"] for r in rows) or 1.0
   has_prof = any(r["profile"] for r in rows)
@@ -247,6 +272,7 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
 
 def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool = False, show_precision: bool = False,
                   asm_filter: str | None = None, hot_only: bool = False, show_workers: bool = False, grid: bool = False) -> str:
+  """Format detailed CLI inspection output for one kernel row (stages, precision, OOB hotspots, workers, and disasm)."""
   v, pr, workers = row["vk"], row["profile"], row["workers"]
   pc_prof = row.get("pc_profile") or {}
   out = [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}" if row["runs"] else f"{row['name']}  offline build"]
@@ -322,6 +348,7 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
 
 
 def build_payload(data: dict[str, Any]) -> dict[str, Any]:
+  """Convert a loaded VIZ trace dictionary into the JSON-serializable payload consumed by the web UI."""
   rows, events = _group_rows(data), data.get("events", [])
   base_us = min((e.start_us for e in events if e.start_us > 0), default=0.0)
   out_events, cursor = [], 0.0
@@ -343,7 +370,7 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
       precision=vk.stats.get("precision") if vk and vk.stats else None,
       profile=r["profile"], hotspots=r["hotspots"], pc_profile=r["pc_profile"], timeseries=r["timeseries"],
       cycles={str(k): v for k, v in r["cycles"].items()}, workers={str(k): v for k, v in r["workers"].items()},
-      disasm=disassemble(vk.image) if (vk and vk.image) else [],
+      disasm=disassemble_folded(vk.image) if (vk and vk.image) else [],
     )
     for r in rows
   ]
@@ -361,10 +388,17 @@ def _ui_html() -> str: return Path(__file__).with_name("viz_ui.html").read_text(
 
 
 def render_html(data: dict[str, Any]) -> str:
+  """Embed a loaded VIZ trace into a self-contained single-file HTML report."""
   return _ui_html().replace("__TINYBH_VIZ_DATA__", json.dumps(build_payload(data), separators=(",", ":")).replace("</", "<\\/"))
 
 
-def serve(trace_path: str | Path | None = None, *, host: str = "127.0.0.1", port: int = 8000):
+class _VizServer(ThreadingHTTPServer):
+  allow_reuse_address = True
+  daemon_threads = True
+
+
+def serve(trace_path: str | Path | None = None, *, host: str = "0.0.0.0", port: int = 8000):
+  """Start a local HTTP server serving the interactive VIZ UI and `/api/trace` JSON endpoint."""
   path = Path(trace_path or viz_path())
   class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
@@ -377,14 +411,20 @@ def serve(trace_path: str | Path | None = None, *, host: str = "127.0.0.1", port
         if not path.exists(): return self._send(json.dumps({"error": f"trace not found: {path}"}).encode(), "application/json", 404)
         self._send(json.dumps(build_payload(load(path)), separators=(",", ":")).encode(), "application/json; charset=utf-8")
       else: self._send(b"not found", "text/plain", 404)
-  srv = ThreadingHTTPServer((host, port), Handler)
-  print(f"Blackhole VIZ listening on http://{host}:{port}  (trace: {path})", file=sys.stderr)
+  try: srv = _VizServer((host, port), Handler)
+  except OSError as e:
+    if e.errno == errno.EADDRINUSE:
+      print(f"Blackhole VIZ: http://{host}:{port} is already in use (set PORT=<port> or VIZ_PORT=<port> to change)", file=sys.stderr)
+      return
+    raise
+  print(f"Blackhole VIZ listening on http://{host}:{port}  (Ctrl-C to exit)", file=sys.stderr)
   try: srv.serve_forever()
   except KeyboardInterrupt: pass
   finally: srv.server_close()
 
 
 def main(argv=None):
+  """CLI entry point for inspecting, exporting HTML from, or serving a Blackhole VIZ trace."""
   p = argparse.ArgumentParser(description="Inspect a Blackhole VIZ trace")
   p.add_argument("target", nargs="?")
   p.add_argument("-f", "--file", default=viz_path())
@@ -396,7 +436,7 @@ def main(argv=None):
   p.add_argument("--workers", action="store_true")
   p.add_argument("--grid", action="store_true")
   p.add_argument("--serve", action="store_true")
-  p.add_argument("--host", default="127.0.0.1")
+  p.add_argument("--host", default="0.0.0.0")
   p.add_argument("--port", type=int, default=8000)
   p.add_argument("--html", metavar="PATH")
   a = p.parse_args(argv)

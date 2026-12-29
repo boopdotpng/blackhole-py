@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import Path
 from tinybh.autogen import cfg, rv32, tensix
 from tinybh.asm import CALL_CLOBBERS, SERVICES
-from tinybh.helpers import getenv
+from tinybh.helpers import colored, getenv
 from tinybh.runtime import abi
 
 ABI, _GP_VAL = rv32.REG_NAMES, abi.KERNEL_CTRL + 0x800
@@ -23,6 +23,7 @@ def _lreg(r:int) -> str: return _LREG_CONST.get(r) or (r.name if isinstance(r, E
 def _f32(bits:int) -> str: return f"{struct.unpack('<f', struct.pack('<I', bits & 0xFFFFFFFF))[0]:.8g}"
 
 def cfg_fields(space:cfg.Space, word:int, value:int|None=None, mask:int=0xFFFFFFFF, nonzero:bool=False) -> str:
+  """Format Tensix config/thread register field names (and decoded values when `value` is given) for `(space, word)`."""
   fs = [f for f in cfg.CFG_FIELDS.get((space, word), ()) if f.mask & mask]
   if value is None: return " ".join(f.name for f in fs)
   vals = [(f.name, (value & f.mask) >> f.shift) for f in fs]
@@ -30,6 +31,7 @@ def cfg_fields(space:cfg.Space, word:int, value:int|None=None, mask:int=0xFFFFFF
   return " ".join(f"{n}={d.name if 'fmt' in n and (d := cfg.DataFormat._value2member_map_.get(v)) else _imm(v)}" for n, v in vals)
 
 def addr_name(a:int, value:int|None=None) -> str|None:
+  """Return a symbolic hardware/L1 name for 32-bit worker address `a`, or `None` if unrecognized."""
   a &= 0xFFFFFFFF
   if a in (cfg.INSTRN_BUF, cfg.PC_BUF_MOP_SYNC): return "INSTRN_BUF" if a == cfg.INSTRN_BUF else "PC_BUF_MOP_SYNC"
   if cfg.PC_BUF_SEM <= a < cfg.PC_BUF_SEM + 32: return _sem_note(1 << ((a - cfg.PC_BUF_SEM) // 4))
@@ -43,29 +45,32 @@ def addr_name(a:int, value:int|None=None) -> str|None:
   return _L1_NAMES.get(a) or (f"cb_ctrl+{a - abi.KERNEL_CTRL:#x}" if abi.KERNEL_CTRL <= a < abi.KERNEL_CTRL + abi.CTRL_MAX else None)
 
 def fmt_tensix(t:tensix.Tensix) -> tuple[str, str|None]:
-  args = ", ".join(f"{f.name}={v.name if isinstance(v, Enum) and v.name else _imm(int(v))}"
+  """Format a decoded `Tensix` instruction as `(mnemonic_text, comment_note)`."""
+  args = ", ".join(f"{f.name}={v.name if isinstance(v, Enum) and v.name else _imm(int(v.value) if isinstance(v, Enum) else int(v))}"
                    for f in t._fields if f.name not in t._hidden and ((v := getattr(t, f.name)) or t.is_sfpu))
   text, note, op, T = f"tt.{t.name}" + (f" {args}" if args else ""), None, t >> 24, tensix.TensixOp
-  if op == T.SETC16:
-    note = f"thread[{t.word}] = {_imm(t.value)}" + (f": {fs}" if (fs := cfg_fields(cfg.Space.THREAD, t.word, t.value, nonzero=True)) else "")
-  elif op == T.WRCFG:
+  if isinstance(t, tensix.SetC16):
+    note = cfg_fields(cfg.Space.THREAD, t.word, t.value, nonzero=True) or f"thread[{t.word}] = {_imm(t.value)}"
+  elif isinstance(t, tensix.WrCfg):
     names = " ".join(fs for x in range(t.word, t.word + (4 if t.wide else 1)) if (fs := cfg_fields(cfg.Space.CONFIG, x)))
     note = f"cfg[{t.word}{f'..{t.word + 3}' if t.wide else ''}] = gpr[{t.gpr}]" + (f": {names}" if names else "")
-  elif op == T.RDCFG: note = f"gpr[{t.gpr}] = cfg[{t.word}]" + (f": {fs}" if (fs := cfg_fields(cfg.Space.CONFIG, t.word)) else "")
-  elif op in (T.SFPMAD, T.SFPADD, T.SFPMUL):
+  elif isinstance(t, tensix.RdCfg):
+    note = f"gpr[{t.gpr}] = cfg[{t.word}]" + (f": {fs}" if (fs := cfg_fields(cfg.Space.CONFIG, t.word)) else "")
+  elif isinstance(t, tensix.SfpuMad) and op in (T.SFPMAD, T.SFPADD, T.SFPMUL):
     m, a, b, c = t.mode, "L[L7]" if t.mode & 4 else _lreg(t.src_a), _lreg(t.src_b), _lreg(t.src_c)
     prod = b if a == "1" else a if b == "1" else f"{a}*{b}"
     note = f"{'L[L7]' if m & 8 else _lreg(t.dest)} = {'-' if m & 1 else ''}{prod}" + (f" {'-' if m & 2 else '+'} {c}" if c != "0" or m & 2 else "")
-  elif op in (T.SFPMULI, T.SFPADDI):
+  elif isinstance(t, tensix.SfpuImm16):
     d, k = _lreg(t.dest), _f32(t.imm << 16)
     note = f"{d} = {'-' if t.mode & 1 else ''}{d} * {k}" if op == T.SFPMULI else f"{d} = {k} + {d}"
-  elif T.RMWCIB0 <= op <= T.RMWCIB3:
+  elif isinstance(t, tensix.RmwCib):
     sh = 8 * (op - T.RMWCIB0)
-    note = f"cfg[{t.word}] byte {sh // 8}" + (f": {fs}" if (fs := cfg_fields(cfg.Space.CONFIG, t.word, t.data << sh, t.mask << sh)) else "")
+    note = cfg_fields(cfg.Space.CONFIG, t.word, t.data << sh, t.mask << sh) or f"cfg[{t.word}] byte {sh // 8}"
   elif t.sem_mask: note = _sem_note(t.sem_mask)
   return text, note
 
-def sfploadi_note(t:tensix.Tensix, upper:dict[int, int]) -> str|None:
+def sfploadi_note(t:tensix.SfpuLoadImm, upper:dict[int, int]) -> str|None:
+  """Decode an `SFPLOADI` immediate (combining `UPPER`/`LOWER` pairs via `upper`) into a human-readable note."""
   lreg, mode, imm, L = int(t.lreg), int(t.mode), t.imm, tensix.LoadImm
   name = t.lreg.name if isinstance(t.lreg, Enum) else f"L{lreg}"
   if mode == L.UPPER:
@@ -77,7 +82,9 @@ def sfploadi_note(t:tensix.Tensix, upper:dict[int, int]) -> str|None:
   return f"{name} = {v}" if v is not None else None
 
 class _Replay:
-  def __init__(self): self.slots, self.recording = {}, None
+  def __init__(self):
+    self.slots: dict[int, tuple[str, int]] = {}
+    self.recording: tuple[int, int] | None = None
   def play(self, start:int, length:int) -> str:
     hits = [self.slots[s] for s in range(start, start + length) if s in self.slots]
     if not hits: return f"replay[{start}..{start + length - 1}] (not recorded here)"
@@ -91,6 +98,7 @@ def _tt_word(w:int, replay:_Replay|None=None) -> str:
   return fmt_tensix(t)[0]
 
 def mop_cfg(words:tuple[int, ...], replay:_Replay|None=None) -> tuple[str, list[str]]:
+  """Decode a 9-word MOP Template 1 configuration payload into `(summary, body_lines)`."""
   outer, inner, *ops = words
   st, e0, e1, _, l1, _, _ = ops
   def size(w:int) -> int:
@@ -157,6 +165,7 @@ def _branch_note(name:str, i, regs:_Regs) -> str|None:
   return f"if {lhs} {_CMP[name]} {rhs}"
 
 def fmt_rv(name:str, i, pc:int, regs:_Regs, role:str, replay:_Replay) -> tuple[str, str|None]:
+  """Format a decoded RV32I/M instruction as `(assembly_text, comment_note)` using tracked register state."""
   r = ABI.__getitem__
   if name in rv32.R_TBL:
     note = f"= {s1} - {s2}" if name == "sub" and (s1 := regs.sym.get(i.rs1)) in _CORE_SYMS and (s2 := regs.sym.get(i.rs2)) in _CORE_SYMS else None
@@ -206,16 +215,20 @@ def _noc_note(role:str, call:int, regs:_Regs) -> str|None:
   return f"ERISC exchange {val(2)} B" if call == abi.FW_EXCHANGE else None
 
 class _Macros:
-  def __init__(self): self.templates, self.seqs, self.upper, self.bits = {}, {}, {}, None
+  def __init__(self):
+    self.templates: dict[int, str] = {}
+    self.seqs: dict[int, str] = {}
+    self.upper: dict[int, int] = {}
+    self.bits: int | None = None
   def update(self, t:tensix.Tensix) -> str|None:
     op, T = t.op, tensix.TensixOp
-    if op == T.SFPLOADI:
+    if isinstance(t, tensix.SfpuLoadImm):
       if not t.lreg: self.bits = self.upper[0] << 16 | t.imm if t.mode == tensix.LoadImm.LOWER and 0 in self.upper else None
       return sfploadi_note(t, self.upper)
     if (dest := int(getattr(t, "dest", 0))) >= 12:
       self.templates[dest - 12] = t.name
       return f"capture SFPMACRO template[{dest - 12}] = {t.name}"
-    if op == T.SFPCONFIG:
+    if isinstance(t, tensix.SfpuConfig):
       if (idx := t.target - 4) == 4:
         fmt = tensix.SfpuFormat._value2member_map_.get(t.imm & 15)
         return f"SFPMACRO store format={fmt.name if fmt is not None else t.imm & 15}, use load format mask={t.imm >> 4 & 15:#x}"
@@ -225,7 +238,9 @@ class _Macros:
           + ("" if i == 3 else " VB" if b & 128 else " VC") + (" L16" if b & 64 else "")
           for i, u in enumerate(("simple", "mad", "round", "store")) if (sel := (b := self.bits >> (8 * i) & 255) & 7))
         return f"SFPMACRO seq[{idx}] = {self.seqs[idx]}"
-    return f"run SFPMACRO seq[{int(t.lreg) >> 2}]  {self.seqs.get(int(t.lreg) >> 2, '')}" if op == T.SFPLOADMACRO else None
+    if isinstance(t, tensix.SfpuMem) and op == T.SFPLOADMACRO:
+      return f"run SFPMACRO seq[{int(t.lreg) >> 2}]  {self.seqs.get(int(t.lreg) >> 2, '')}"
+    return None
 
 PC_CATEGORIES = ("compute", "tensix_sync", "cb_wait", "noc_wait", "noc_issue", "scalar", "fw_sync")
 _FW_NOC_WAIT = {"fw_wait", "drain", "q_wait_slot", "wait_stage"}
@@ -317,13 +332,13 @@ def _analyze_role(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, in
     writes[pc] = _CALL_WRITES if name == "jalr" else {i.rd}
     if name == "jalr" and i.rd == 0 and not any(img[pc + 4:end]): break
   loops = [(t, p) for t, ps in preds.items() for p in ps if t <= p]
-  lines = [f"# {role}    entry +0x{entry:04x}", "#    pc    encoding  instruction"]
+  lines = [f"# {role}  entry +0x{entry:04x}"]
   insts: dict[int, dict] = {}
   prev_pcbuf_rd: int | None = None
   for pc, w in words.items():
     indent = "  " * sum(t <= pc <= p for t, p in loops)
     if pc in preds:
-      lines.append(f"{'':20}{indent}L_{pc:x}:")
+      lines.append(f"{'':8}{indent}L_{pc:x}:")
       lo, hi = min(pc, *preds[pc]), max(pc, *preds[pc])
       regs.kill(set().union(*(v for p, v in writes.items() if lo <= p <= hi)))
       prev_pcbuf_rd = None
@@ -339,7 +354,7 @@ def _analyze_role(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, in
           summary, body = mop_cfg(tuple(mop[i] for i in range(9)), replay)
           body += [macros.update(m) or "" for mw in dict.fromkeys(mop[i] for i in range(2, 9))
                    if (m := tensix.decode(mw)) is not None and m.op == tensix.TensixOp.SFPLOADMACRO]
-          note = summary + "".join(f"\n{'':22}# {line}" for line in body)
+          note = summary + "".join(f"\n{'':10}# {line}" for line in body)
       if replay.recording is not None:
         slot, left = replay.recording
         replay.slots[slot], text = (t.name if t else hex(word), pc), f"  replay[{slot:02d}]  {text}"
@@ -371,9 +386,9 @@ def _analyze_role(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, in
       if name in ("jal", "jalr"): regs.kill(writes[pc])
     prev_pcbuf_rd = next_pcbuf_rd
     asm_line = f"{text}  # {note.splitlines()[0]}" if note else text
-    insts[pc] = {"text": text, "note": note or "", "asm": asm_line, "cat": direct_cat}
-    line = f"  {pc:04x}    {w:08x}  {indent}{text}"
-    lines.append(f"{line:<60}  # {note}" if note else line)
+    insts[pc] = {"text": text, "note": note or "", "asm": asm_line, "cat": direct_cat, "word": w, "indent": indent, "label": pc in preds}
+    line = f"  {pc:04x}  {indent}{text}"
+    lines.append(f"{line:<48}  # {note}" if note else line)
 
   # Classify loops (innermost first) and assign loop-context categories to RV32 control instructions
   loop_info: list[tuple[int, int, str, str]] = []
@@ -438,9 +453,9 @@ def annotate_listing(src: str, role_prof: dict | None, *, hot_only: bool = False
   fw = role_prof.get("fw") or []
   lines = src.splitlines()
   out: list[str] = []
-  for idx, line in enumerate(lines):
+  for line in lines:
     s = line.lstrip()
-    if len(s) >= 8 and all(c in "0123456789abcdefABCDEF" for c in s[:4]) and s[4:8] == "    ":
+    if len(s) >= 6 and all(c in "0123456789abcdefABCDEF" for c in s[:4]) and s[4:6] == "  ":
       key = s[:4].lower()
       hit = pcs.get(key)
       pct = float(hit["pct"]) if hit else 0.0
@@ -448,8 +463,8 @@ def annotate_listing(src: str, role_prof: dict | None, *, hot_only: bool = False
       bar = ("#" * max(1, min(8, int(round(pct / 12.5))))).ljust(8) if pct > 0 else "        "
       prefix = f"{pct:5.1f}% [{bar}] " if pct > 0 else "                 "
       out.append(prefix + line)
-    elif not hot_only or idx < 2:
-      out.append(("                 " if idx >= 2 else "") + line)
+    elif not hot_only or line.startswith("#"):
+      out.append(("" if line.startswith("#") else "                 ") + line)
   if fw:
     out.append("")
     out.append("# Firmware time (worker.elf):")
@@ -459,7 +474,125 @@ def annotate_listing(src: str, role_prof: dict | None, *, hot_only: bool = False
       out.append(f"{pct:5.1f}% [{bar}]   [fw] {f['sym']:<20s}  ({f['cat']}, {f['count']} samples)")
   return "\n".join(out)
 
+_ROLE_COLOR = {"BRISC": "CYAN", "NCRISC": "MAGENTA", "TRISC0": "BLUE", "TRISC1": "GREEN", "TRISC2": "YELLOW"}
+_SYNC_OPS = {"tt.STALLWAIT", "tt.SEMWAIT", "tt.SEMPOST", "tt.SEMGET", "tt.SEMINIT", "fence"}
+
+
+def _paint(s: str, col: str | None, color: bool) -> str: return colored(s, col) if color and col else s
+
+
+def _fold_rmwcib(run: list[tuple[int, dict]], indent: str, color: bool) -> list[str]:
+  words: dict[int, list[int]] = {}
+  for _, info in run:
+    t = tensix.decode(tensix.outline(info["word"]))
+    if not isinstance(t, tensix.RmwCib): continue
+    sh = 8 * ((t >> 24) - tensix.TensixOp.RMWCIB0)
+    entry = words.setdefault(t.word, [0, 0])
+    entry[0] |= t.data << sh
+    entry[1] |= t.mask << sh
+  fields: list[str] = []
+  for w, (val, mask) in words.items():
+    fs = cfg_fields(cfg.Space.CONFIG, w, val, mask)
+    fields.extend(fs.split() if fs else [f"cfg[{w}]={val:#x}"])
+  # Drop zero-valued fields if there are many, keeping non-zero settings readable; if all zero keep them.
+  nz = [f for f in fields if not f.endswith("=0")]
+  shown = nz or fields
+  dropped = len(fields) - len(shown)
+  pc0, pc1 = run[0][0], run[-1][0]
+  tag = f"{pc0:04x}..{pc1:04x}" if len(run) > 1 else f"{pc0:04x}"
+  nw = f"{len(run)} {'write' if len(run) == 1 else 'writes'}"
+  prefix = f"  {_paint(tag, 'BLACK', color)}  {indent}{_paint(f'cfg ({nw}):', 'BLACK', color)} "
+  out, cur = [], []
+  for f in shown:
+    if cur and sum(len(x) + 2 for x in cur) + len(f) > 84:
+      out.append((prefix if not out else f"{'':10}{indent}  ") + _paint(", ".join(cur), "BLACK", color))
+      cur = []
+    cur.append(f)
+  if dropped: cur.append(f"+{dropped} zeroed")
+  if cur: out.append((prefix if not out else f"{'':10}{indent}  ") + _paint(", ".join(cur), "BLACK", color))
+  return out
+
+
+def _inst_color(text: str, note: str) -> str | None:
+  op = text.lstrip().split()[0] if text.strip() else ""
+  if op in _SYNC_OPS or "FW_WAIT" in text or "PC_BUF" in note: return "YELLOW"
+  if "FW_DMA" in text or "FW_BCAST" in text or "FW_SEND" in text or "FW_ATOMIC" in text or "FW_EXCHANGE" in text: return "CYAN"
+  if op.startswith(("tt.RMWCIB", "tt.SETC16")): return "BLACK"
+  if op.startswith("tt.SETADC"): return "green"
+  if op.startswith("tt."): return "GREEN"
+  if op in _CMP or op in ("j", "jal", "call", "call.tt", "tail", "ret", "ret.tt", "jr"): return "magenta"
+  return None
+
+
+def _format_role_lines(img: bytes, label: str, entry: int, end: int, *, color: bool = True, fold_cfg: bool = True) -> tuple[str, list[str], int, int]:
+  role = label.split()[0]
+  _, nrv, ntt, insts, _ = _analyze_role(img, role, entry, end)
+  if nrv <= 1 and ntt == 0:
+    return _paint(f"[{label}]  (idle)", "BLACK", color), [], nrv, ntt
+  counts = ", ".join(x for x in (f"{nrv} RV32" if nrv else "", f"{ntt} Tensix" if ntt else "") if x)
+  hdr = f"{_paint(f'[{label}]', _ROLE_COLOR[role], color)}  {_paint(counts, 'BLACK', color)}"
+  out: list[str] = []
+  items = list(insts.items())
+  i = 0
+  while i < len(items):
+    pc, info = items[i]
+    indent = info["indent"]
+    if info["label"]: out.append(f"{'':8}{indent}{_paint(f'L_{pc:x}:', 'MAGENTA', color)}")
+    if fold_cfg and info["text"].startswith("tt.RMWCIB"):
+      run = [(pc, info)]
+      while i + 1 < len(items) and not items[i + 1][1]["label"] and items[i + 1][1]["text"].startswith("tt.RMWCIB"):
+        i += 1
+        run.append(items[i])
+      out.extend(_fold_rmwcib(run, indent, color))
+      i += 1
+      continue
+    text, note = info["text"], info["note"]
+    col = _inst_color(text, note)
+    body = f"{indent}{text}"
+    pad = max(2, 42 - len(body))
+    line = f"  {_paint(f'{pc:04x}', 'BLACK', color)}  {_paint(body, col, color)}"
+    if note:
+      first, *rest = note.splitlines()
+      line += f"{' ' * pad}{_paint('# ' + first, 'BLACK', color)}"
+      for r in rest: line += f"\n{'':8}{_paint(r.lstrip(), 'BLACK', color)}"
+    out.append(line)
+    i += 1
+  return hdr, out, nrv, ntt
+
+
+def format_disasm(img: bytes, *, color: bool = True, fold_cfg: bool = True) -> str:
+  """Format a compact, colorized 5-RISC disassembly for terminal display (no encoding column, optional config folding)."""
+  if len(img) < abi.PROG_HDR_BYTES: raise ValueError("truncated TT program")
+  *entries, _, _, _ = struct.unpack_from("<8I", img)
+  out: list[str] = []
+  for label, entry in zip(("BRISC read", "NCRISC write", "TRISC0 unpack", "TRISC1 math", "TRISC2 pack"), entries):
+    if not abi.PROG_HDR_BYTES <= entry < len(img): continue
+    end = min((e for e in entries if e > entry), default=len(img))
+    hdr, lines, _, _ = _format_role_lines(img, label, entry, end, color=color, fold_cfg=fold_cfg)
+    out.append(hdr)
+    out.extend(lines)
+  return "\n".join(out)
+
+
+def disassemble_folded(img: bytes) -> list[dict]:
+  """Disassemble each of the 5 RISCs with both raw (`src`) and config-folded (`folded`) listings for VIZ."""
+  if len(img) < abi.PROG_HDR_BYTES: raise ValueError("truncated TT program")
+  *entries, _, _, _ = struct.unpack_from("<8I", img)
+  tabs = []
+  for label, entry in zip(("BRISC read", "NCRISC write", "TRISC0 unpack", "TRISC1 math", "TRISC2 pack"), entries):
+    if not abi.PROG_HDR_BYTES <= entry < len(img): raise ValueError(f"bad {label} entry {entry:#x}")
+    end = min((e for e in entries if e > entry), default=len(img))
+    raw_src, nrv, ntt = _listing(img, label.split()[0], entry, end)
+    hdr, folded_lines, _, _ = _format_role_lines(img, label, entry, end, color=False, fold_cfg=True)
+    tabs.append({
+      "name": label, "role": label.split()[0], "rv32": nrv, "tensix": ntt, "idle": nrv <= 1 and ntt == 0,
+      "src": raw_src, "folded": "\n".join([hdr, *folded_lines]),
+    })
+  return tabs
+
+
 def disassemble(img:bytes) -> list[dict]:
+  """Disassemble a packed 5-RISC worker binary `img` into overview and per-RISC listing tabs."""
   if len(img) < abi.PROG_HDR_BYTES: raise ValueError("truncated TT program")
   *entries, ctrl, active, flags = struct.unpack_from("<8I", img)
   lines = [f"# Blackhole   {active or 'all'} workers   {len(img)} B program   {ctrl} B control   flags={flags:#x}",

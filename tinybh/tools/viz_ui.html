@@ -1,149 +1,245 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Blackhole VIZ</title>
-<style>
-:root { --bg:#0b0e14; --bg2:#121722; --bg3:#1a2233; --bd:#263148; --fg:#dce6f5; --mut:#7f91b0; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --pur:#a78bfa; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-* { box-sizing:border-box; }
-html,body { height:100%; margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 -apple-system,BlinkMacSystemFont,Inter,sans-serif; overflow:hidden; }
-button,input { font:12px var(--mono); color:var(--fg); background:var(--bg3); border:1px solid var(--bd); border-radius:4px; padding:4px 8px; }
-button { cursor:pointer; } button.active { background:#1c314d; border-color:var(--acc); color:#fff; }
-.app { display:flex; flex-direction:column; height:100vh; }
-.top { display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--bg2); border-bottom:1px solid var(--bd); font:12px var(--mono); flex-wrap:wrap; }
-.top b { color:#fff; } .mut { color:var(--mut); } .sp { flex:1; }
-.pill { padding:2px 7px; border-radius:99px; background:var(--bg3); border:1px solid var(--bd); font:11px var(--mono); color:var(--acc); }
-.tl { padding:6px 12px; background:var(--bg2); border-bottom:1px solid var(--bd); }
-.tl-bar { display:flex; height:22px; gap:1px; background:var(--bg); border:1px solid var(--bd); border-radius:4px; overflow:hidden; }
-.tl-seg { height:100%; cursor:pointer; min-width:2px; opacity:.85; } .tl-seg:hover,.tl-seg.sel { opacity:1; outline:1px solid #fff; }
-.main { display:flex; flex:1; min-height:0; }
-.side { width:300px; flex:0 0 300px; background:var(--bg2); border-right:1px solid var(--bd); overflow:auto; padding:6px; display:flex; flex-direction:column; gap:5px; }
-.card { padding:7px 9px; border:1px solid var(--bd); border-radius:5px; background:var(--bg3); cursor:pointer; font:11px var(--mono); }
-.card.sel { border-color:var(--acc); background:#142238; }
-.row { display:flex; justify-content:space-between; gap:6px; }
-.name { color:#fff; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.detail { flex:1; display:flex; flex-direction:column; min-width:0; }
-.hdr { padding:10px 14px 0; background:var(--bg2); border-bottom:1px solid var(--bd); }
-.tabs { display:flex; gap:4px; margin-top:8px; }
-.tab { padding:6px 11px; border:1px solid transparent; border-bottom:none; border-radius:5px 5px 0 0; background:transparent; color:var(--mut); }
-.tab.active { color:#fff; background:var(--bg); border-color:var(--bd); }
-.pane { flex:1; overflow:auto; padding:12px 14px; }
-.bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:10px; }
-pre { margin:0; padding:10px; background:var(--bg2); border:1px solid var(--bd); border-radius:5px; font:12px/1.45 var(--mono); overflow:auto; white-space:pre; }
-.add { color:var(--ok); } .del { color:var(--bad); }
-.kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:8px; margin-bottom:12px; }
-.kpi { background:var(--bg2); border:1px solid var(--bd); border-radius:6px; padding:8px 10px; font-family:var(--mono); }
-.kpi .kl { font-size:10px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
-.kpi .kv { font-size:17px; font-weight:700; color:#fff; margin-top:2px; }
-.kpi .ks { font-size:10px; color:var(--mut); margin-top:2px; }
-.sec { margin-top:14px; }
-.sec-h { display:flex; align-items:center; justify-content:space-between; margin-bottom:6px; font:12px var(--mono); color:#fff; font-weight:600; }
-.grid { display:grid; gap:3px; margin-top:6px; font:10px var(--mono); }
-.cell { padding:4px 2px; text-align:center; border-radius:3px; background:var(--bg2); border:1px solid var(--bd); }
-table { border-collapse:collapse; width:100%; font:12px var(--mono); margin-top:4px; }
-th,td { padding:4px 8px; border-bottom:1px solid var(--bd); text-align:right; }
-th:first-child,td:first-child { text-align:left; }
-th { color:var(--mut); font-weight:500; font-size:11px; }
-.meter { height:8px; background:var(--bg3); border-radius:4px; overflow:hidden; width:110px; display:inline-block; vertical-align:middle; }
-.meter i { display:block; height:100%; background:var(--acc); }
-.meter.ok i { background:var(--ok); } .meter.warn i { background:var(--warn); } .meter.pur i { background:var(--pur); }
-.asm { text-align:left !important; color:#c8d9f0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:520px; }
-.hs-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:8px; }
-.hs-box { background:var(--bg2); border:1px solid var(--bd); border-radius:6px; padding:8px 10px; }
-.hs-title { font:11px var(--mono); font-weight:700; color:var(--acc); margin-bottom:4px; }
-.sbar { display:flex; height:14px; border-radius:4px; overflow:hidden; background:var(--bg3); border:1px solid var(--bd); min-width:180px; }
-.sbar i { display:block; height:100%; }
-.leg { display:flex; gap:10px; flex-wrap:wrap; font:11px var(--mono); color:var(--mut); }
-.leg span { display:inline-flex; align-items:center; gap:4px; }
-.leg b { width:9px; height:9px; border-radius:2px; display:inline-block; }
-.asm-wrap { background:var(--bg2); border:1px solid var(--bd); border-radius:5px; overflow:auto; font:12px/1.45 var(--mono); }
-.asm-row { display:flex; align-items:center; padding:0 8px; white-space:pre; border-bottom:1px solid rgba(38,49,72,.28); }
-.asm-row.jump { outline:1px solid var(--acc); background:rgba(56,189,248,.18) !important; }
-.asm-pct { flex:0 0 116px; display:inline-flex; align-items:center; gap:6px; color:var(--mut); font-size:11px; padding-right:8px; border-right:1px solid var(--bd); margin-right:8px; }
-.asm-pct.hot { color:#fff; font-weight:600; }
-.asm-code { flex:1; }
-.fw-banner { margin-bottom:8px; padding:7px 10px; background:var(--bg2); border:1px solid var(--bd); border-radius:5px; font:11px var(--mono); display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
-.click { cursor:pointer; } .click:hover { text-decoration:underline; color:#fff; }
-</style></head>
-<body><div class="app">
-  <div class="top">
-    <b>BLACKHOLE // VIZ</b><span id="meta" class="mut"></span><span id="x280pill" class="pill" style="display:none"></span><span class="sp"></span>
-    <input id="q" placeholder="filter kernels..." oninput="renderList()">
-    <button id="reload" onclick="loadTrace()">Reload</button>
-  </div>
-  <div id="tl" class="tl" style="display:none"></div>
-  <div class="main">
-    <div id="list" class="side"></div>
-    <div class="detail">
-      <div class="hdr">
-        <div id="ktitle" style="font:15px var(--mono);font-weight:700"></div>
-        <div id="ksub" class="mut" style="font:11px var(--mono);margin-top:3px"></div>
-        <div class="tabs">
-          <button class="tab" data-t="prof" onclick="setTab('prof')">Profile (X280 OOB)</button>
-          <button class="tab" data-t="stages" onclick="setTab('stages')">Stages</button>
-          <button class="tab" data-t="disasm" onclick="setTab('disasm')">Disasm</button>
-        </div>
-      </div>
-      <div id="pane" class="pane"></div>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>BLACKHOLE // VIZ</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:;base64,iVBORw0KGgo=">
+  <style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :focus { outline: none; }
+  html, body {
+    color: #f0f0f5; width: 100%; height: 100%; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, Inter, sans-serif;
+    font-size: 13px; background-color: #08090e;
+    scrollbar-color: #686977 #151720;
+  }
+  ::-webkit-scrollbar-track { background: #151720; }
+  ::-webkit-scrollbar-thumb { background: #686977; }
+  .main-container { display: flex; width: 100%; height: 100%; position: relative; }
+  .floating-container {
+    position: fixed; top: 10px; left: 14px; z-index: 4;
+    display: flex; flex-direction: row; gap: 6px;
+  }
+  .btn {
+    background-color: #1a1b26; border: 1px solid #4a4b56; color: #f0f0f5;
+    border-radius: 4px; padding: 4px 8px; cursor: pointer; height: 28px;
+    font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  .btn:hover { background-color: #2a2b36; }
+  .btn.active { background-color: #25344d; border-color: #7aa2f7; color: #fff; }
+  .btn.dim { opacity: 0.45; }
+  input {
+    background-color: #1a1b26; border: 1px solid #4a4b56; color: #f0f0f5;
+    border-radius: 4px; padding: 4px 8px; height: 28px;
+    font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .container {
+    flex: 0 0 auto; background-color: #0f1018; padding: 14px; z-index: 2;
+    position: relative; height: 100%; overflow-y: auto; scrollbar-gutter: stable;
+  }
+  .ctx-list-parent {
+    width: 240px; padding-top: 48px; border-right: 1px solid #4a4b56;
+  }
+  .metadata-parent {
+    width: 250px; border-left: 1px solid #4a4b56;
+  }
+  .collapsed .container { display: none; }
+  .center {
+    flex: 1 1 auto; min-width: 0; height: 100%; overflow: auto;
+    padding: 16px 20px; background: #08090e;
+  }
+  .collapsed .center { padding-top: 48px; }
+  /* tinygrad-style tree in left sidebar */
+  .ctx-list { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .ctx-list > * + * { margin-top: 6px; }
+  ul { list-style: none; padding: 0; white-space: nowrap; cursor: pointer; }
+  ul > p {
+    opacity: 0.65; padding: 2px 4px; border-radius: 3px;
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  ul > p:hover { opacity: 0.95; background: #1a1b26; }
+  ul.active > p { opacity: 1; color: #fff; background: #1f2335; }
+  ul > ul { display: none; margin-left: 12px; margin-top: 2px; }
+  ul.has-children > p > span:first-child::before { content: "▸ "; color: #686977; }
+  ul.has-children.expanded > p > span:first-child::before { content: "▾ "; color: #7aa2f7; }
+  ul.expanded > ul { display: block; }
+  .sub-meta { color: #686977; font-size: 11px; flex-shrink: 0; }
+  .tree-lbl { overflow: hidden; text-overflow: ellipsis; }
+  /* Center toolbar & code */
+  .bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .sp { flex: 1; }
+  .sep { width: 1px; height: 18px; background: #4a4b56; margin: 0 2px; }
+  pre {
+    margin: 0; padding: 12px 14px; background: #0f1018; border: 1px solid #262836;
+    border-radius: 5px; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: auto; white-space: pre;
+  }
+  .add { color: #9ece6a; } .del { color: #f7768e; }
+  .c-pc { color: #565f89; } .c-cmt { color: #565f89; }
+  .c-tt { color: #9ece6a; } .c-adc { color: #73daca; }
+  .c-sync { color: #e0af68; } .c-noc { color: #7dcfff; }
+  .c-ctrl { color: #bb9af7; } .c-cfg { color: #687099; }
+  .c-r0 { color: #7dcfff; font-weight: 700; } .c-r1 { color: #f7768e; font-weight: 700; }
+  .c-r2 { color: #7aa2f7; font-weight: 700; } .c-r3 { color: #9ece6a; font-weight: 700; }
+  .c-r4 { color: #e0af68; font-weight: 700; }
+  /* Annotated asm rows */
+  .asm-wrap {
+    background: #0f1018; border: 1px solid #262836; border-radius: 5px;
+    overflow: auto; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 4px 0;
+  }
+  .asm-row { display: flex; align-items: center; padding: 0 10px; white-space: pre; border-bottom: 1px solid rgba(74,75,86,0.18); }
+  .asm-row.jump { outline: 1px solid #7aa2f7; background: rgba(122,162,247,0.16) !important; }
+  .asm-pct { flex: 0 0 108px; display: inline-flex; align-items: center; gap: 6px; color: #565f89; font-size: 11px; padding-right: 8px; border-right: 1px solid #262836; margin-right: 8px; }
+  .asm-pct.hot { color: #fff; font-weight: 600; }
+  .asm-code { flex: 1; }
+  .fw-banner { margin-bottom: 8px; padding: 6px 10px; background: #0f1018; border: 1px solid #262836; border-radius: 5px; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  /* Right metadata sidebar */
+  .meta-box { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .meta-box > * + * { margin-top: 14px; }
+  .meta-h { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #565f89; margin-bottom: 5px; }
+  .meta-title { font-size: 14px; font-weight: 700; color: #fff; word-break: break-all; }
+  .kv-row { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; border-bottom: 1px solid #1a1b26; }
+  .kv-k { color: #7f87a8; } .kv-v { color: #e2e6f5; }
+  .ok { color: #9ece6a; } .warn { color: #e0af68; } .bad { color: #f7768e; } .mut { color: #686977; }
+  .click { cursor: pointer; } .click:hover { color: #fff; text-decoration: underline; }
+  /* Profiler & tables */
+  .tl-bar { display: flex; height: 26px; gap: 2px; background: #0f1018; border: 1px solid #262836; border-radius: 4px; overflow: hidden; margin-bottom: 14px; }
+  .tl-seg { height: 100%; cursor: pointer; min-width: 4px; opacity: 0.85; display: flex; align-items: center; justify-content: center; font: 11px ui-monospace, monospace; color: #08090e; font-weight: 700; overflow: hidden; padding: 0 4px; }
+  .tl-seg:hover { opacity: 1; outline: 1px solid #fff; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .kpi { background: #0f1018; border: 1px solid #262836; border-radius: 5px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .kpi .kl { font-size: 10px; color: #7f87a8; text-transform: uppercase; }
+  .kpi .kv { font-size: 16px; font-weight: 700; color: #fff; margin-top: 2px; }
+  .kpi .ks { font-size: 10px; color: #686977; margin-top: 2px; }
+  .sec { margin-top: 16px; }
+  .sec-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font: 12px ui-monospace, monospace; color: #fff; font-weight: 600; }
+  .note { padding: 10px 12px; background: #0f1018; border: 1px solid #262836; border-radius: 5px; font: 12px ui-monospace, monospace; color: #7f87a8; }
+  table { width: 100%; border-collapse: collapse; background: #0f1018; border: 1px solid #262836; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  th, td { padding: 6px 10px; border-bottom: 1px solid #1f2230; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #7f87a8; font-weight: 600; font-size: 11px; background: #141621; }
+  tr.row-click { cursor: pointer; } tr.row-click:hover { background: #1a1d2b; }
+  .meter { height: 8px; background: #1a1b26; border-radius: 4px; overflow: hidden; width: 80px; display: inline-block; vertical-align: middle; }
+  .meter i { display: block; height: 100%; background: #7aa2f7; }
+  .meter.ok i { background: #9ece6a; }
+  .sbar { display: flex; height: 12px; border-radius: 3px; overflow: hidden; background: #1a1b26; border: 1px solid #262836; min-width: 160px; }
+  .sbar i { display: block; height: 100%; }
+  .leg { display: flex; gap: 10px; flex-wrap: wrap; font: 11px ui-monospace, monospace; color: #7f87a8; }
+  .leg span { display: inline-flex; align-items: center; gap: 4px; }
+  .leg b { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .hs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 8px; }
+  .hs-box { background: #0f1018; border: 1px solid #262836; border-radius: 5px; padding: 8px 10px; }
+  .hs-title { font: 11px ui-monospace, monospace; font-weight: 700; color: #7aa2f7; margin-bottom: 4px; }
+  .asm { text-align: left !important; color: #c0caf5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 480px; }
+  .grid { display: grid; gap: 3px; margin-top: 6px; font: 10px ui-monospace, monospace; }
+  .cell { padding: 4px 2px; text-align: center; border-radius: 3px; background: #0f1018; border: 1px solid #262836; }
+  </style>
+</head>
+<body>
+  <div class="main-container" id="root">
+    <div class="floating-container">
+      <button class="btn" id="collapse-btn" title="Toggle sidebars">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="16"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16M16 4v16"/></svg>
+      </button>
     </div>
+    <div class="container ctx-list-parent"><div class="ctx-list" id="sidebar"></div></div>
+    <div class="center" id="center"></div>
+    <div class="container metadata-parent"><div class="meta-box" id="meta"></div></div>
   </div>
-</div>
 <script>
 const EMBEDDED_DATA = __TINYBH_VIZ_DATA__;
-const COLORS = ["#38bdf8","#a78bfa","#34d399","#fb923c","#f472b6","#fbbf24","#2dd4bf","#60a5fa"];
+const COLORS = ["#7aa2f7","#bb9af7","#9ece6a","#ff9e64","#f7768e","#e0af68","#73daca","#7dcfff"];
 const ROLES = ["BRISC","NCRISC","TRISC0","TRISC1","TRISC2"];
+const ROLE_CLS = { BRISC:"c-r0", NCRISC:"c-r1", TRISC0:"c-r2", TRISC1:"c-r3", TRISC2:"c-r4" };
 const CAT_META = [
-  ["compute",     "Compute/Tensix", "#34d399"],
-  ["tensix_sync", "PC_BUF sync",    "#fbbf24"],
-  ["cb_wait",     "CB/Sem wait",    "#f87171"],
-  ["noc_wait",    "NoC wait",       "#fb923c"],
-  ["noc_issue",   "NoC issue",      "#38bdf8"],
-  ["scalar",      "RV32 scalar",    "#a78bfa"],
-  ["fw_sync",     "FW launch/idle", "#64748b"],
+  ["compute",     "Compute/Tensix", "#9ece6a"],
+  ["tensix_sync", "PC_BUF sync",    "#e0af68"],
+  ["cb_wait",     "CB/Sem wait",    "#f7768e"],
+  ["noc_wait",    "NoC wait",       "#ff9e64"],
+  ["noc_issue",   "NoC issue",      "#7dcfff"],
+  ["scalar",      "RV32 scalar",    "#bb9af7"],
+  ["fw_sync",     "FW launch/idle", "#565f89"],
 ];
 const CAT_COL = Object.fromEntries(CAT_META.map(x => [x[0], x[2]]));
-let D = null, sel = null, tab = "prof", stageIdx = 0, showDiff = false, asmIdx = 0, asmQ = "", asmHotOnly = false, asmFocusPc = null, gridMode = "fpu";
+let D = null, items = [], selId = null, view = "emit", expanded = new Set();
+let showDiff = false, rolePick = "ALL", foldCfg = true, asmQ = "", asmHotOnly = false, asmFocusPc = null, gridMode = "fpu";
+
 const esc = s => String(s).replace(/[&<>]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;" }[c]));
 const fmtUs = u => u == null ? "-" : u < 1000 ? u.toFixed(1) + "us" : (u / 1000).toFixed(2) + "ms";
 const colorFor = s => COLORS[[...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 0) % COLORS.length];
 
+document.getElementById("collapse-btn").onclick = () => document.getElementById("root").classList.toggle("collapsed");
+
+function hasActiveProfile(k) {
+  const p = k?.profile || {};
+  if (p.fpu_pct != null || (p.active_us || 0) > 0) return true;
+  return ROLES.some(r => Object.keys((k?.pc_profile || {})[r]?.pcs || {}).length > 0);
+}
+
+function stagesFor(k) {
+  const ir = (k.stages || []).filter(s => s.name !== "emit").map(s => ({ key: s.name, label: s.name, meta: `${s.ms}ms` }));
+  const emitStage = (k.stages || []).find(s => s.name === "emit");
+  const list = [...ir];
+  if ((k.disasm || []).length) list.push({ key: "emit", label: "emit", meta: emitStage ? `${emitStage.ms}ms` : `${k.binary}B` });
+  if (hasActiveProfile(k) || (k.profile && k.profile.samples_total)) list.push({ key: "profile", label: "profile", meta: hasActiveProfile(k) && k.profile.fpu_pct != null ? `${k.profile.fpu_pct}%` : "" });
+  return list;
+}
+
+function buildItems() {
+  const byPid = Object.fromEntries((D.kernels || []).map(k => [k.pid, k]));
+  const seen = new Set();
+  items = [];
+  (D.events || []).forEach((e, i) => {
+    const k = byPid[e.pid];
+    if (!k) return;
+    seen.add(e.pid);
+    items.push({ id: `ev:${i}`, label: e.name, meta: fmtUs(e.elapsed_us), kernel: k, event: e });
+  });
+  (D.kernels || []).forEach((k, i) => {
+    if (seen.has(k.pid)) return;
+    items.push({ id: `k:${i}`, label: k.name, meta: `${(k.compile_ms ?? 0).toFixed(1)}ms`, kernel: k, event: null });
+  });
+}
+
 async function loadTrace() {
   D = EMBEDDED_DATA || await (await fetch("/api/trace")).json();
-  if (EMBEDDED_DATA) document.getElementById("reload").style.display = "none";
-  const m = D.meta;
-  document.getElementById("meta").textContent =
-    `${m.offline ? "offline" : "VIZ=1"} · ${m.kernel_count} kernels` +
-    (m.event_count ? ` · ${m.event_count} runs · ${fmtUs(m.total_us)}` : ` · compile ${m.total_compile_ms.toFixed(1)}ms`);
-  const x280El = document.getElementById("x280pill");
-  const xDevs = Object.entries(D.x280 || {});
-  if (xDevs.length && xDevs[0][1].stats) {
-    const [dev, info] = xDevs[0], st = info.stats;
-    x280El.style.display = "";
-    x280El.textContent = `X280 ${dev} · ${(st.khz/1000).toFixed(0)} MHz · ${st.n_workers}w · launch ${fmtUs(st.cp_launch_us)} · cpu_calls ${st.cpu_call_count}`;
-  } else x280El.style.display = "none";
-  sel = D.kernels[0]?.pid || null;
-  tab = m.offline ? "stages" : "prof";
-  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === tab));
-  renderTimeline(); renderList(); renderDetail();
+  buildItems();
+  if (items.length) {
+    selId = items[0].id;
+    expanded = new Set([selId]);
+    const st = stagesFor(items[0].kernel);
+    view = st.some(s => s.key === "emit") ? "emit" : (st[st.length - 1]?.key || "emit");
+  } else {
+    selId = "__profiler__";
+  }
+  render();
 }
 
-function renderTimeline() {
-  const el = document.getElementById("tl");
-  if (!D.events.length) { el.style.display = "none"; return; }
-  el.style.display = "";
-  const tot = D.events.reduce((a, e) => a + Math.max(e.elapsed_us, 0.1), 0) || 1;
-  el.innerHTML = `<div class="row mut" style="font:11px var(--mono);margin-bottom:4px"><span>Timeline (${D.events.length} events)</span><span>${fmtUs(D.meta.total_us)}</span></div>` +
-    `<div class="tl-bar">${D.events.map(e =>
-      `<div class="tl-seg ${e.pid === sel ? "sel" : ""}" style="flex:${Math.max(e.elapsed_us / tot, 0.002)};background:${colorFor(e.name)}" title="${esc(e.name)} ${fmtUs(e.elapsed_us)} (${e.device}/${e.queue})" onclick="pick('${e.pid}')"></div>`
-    ).join("")}</div>`;
+function selectProfiler() { selId = "__profiler__"; render(); }
+
+function selectItem(id, nextView) {
+  const item = items.find(x => x.id === id);
+  if (!item) return;
+  if (selId === id && !nextView) {
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    renderSidebar();
+    return;
+  }
+  selId = id;
+  expanded.add(id);
+  const st = stagesFor(item.kernel);
+  if (nextView) view = nextView;
+  else if (!st.some(s => s.key === view)) view = st.some(s => s.key === "emit") ? "emit" : (st[st.length - 1]?.key || "emit");
+  showDiff = false; asmFocusPc = null;
+  render();
 }
 
-function pick(pid) { sel = pid; stageIdx = 0; asmIdx = 0; asmFocusPc = null; renderTimeline(); renderList(); renderDetail(); }
-function setTab(t) { tab = t; document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === t)); renderDetail(); }
 function jumpAsm(role, relPc) {
-  const k = D.kernels.find(x => x.pid === sel);
-  if (!k) return;
-  const idx = (k.disasm || []).findIndex(d => d.name.startsWith(role));
-  if (idx >= 0) asmIdx = idx;
-  asmFocusPc = relPc || null;
-  setTab("disasm");
+  view = "emit"; rolePick = role || "ALL"; asmFocusPc = relPc || null;
+  if (relPc) foldCfg = false;
+  render();
   if (asmFocusPc) {
     requestAnimationFrame(() => {
       const el = document.getElementById("pc-" + asmFocusPc);
@@ -152,18 +248,59 @@ function jumpAsm(role, relPc) {
   }
 }
 
-function renderList() {
-  const q = document.getElementById("q").value.trim().toLowerCase();
-  const ks = D.kernels.filter(k => !q || k.name.toLowerCase().includes(q) || k.pid_short.includes(q));
-  document.getElementById("list").innerHTML = ks.map(k => {
-    const p = k.profile || {};
-    const profLine = p.fpu_pct != null
-      ? `<div class="mut">FPU <b style="color:var(--ok)">${p.fpu_pct}%</b> SFPU ${p.sfpu_pct??0}% UNP ${p.unpack_pct??0}% · ${p.skew??1}x</div>` : "";
-    return `<div class="card ${k.pid === sel ? "sel" : ""}" onclick="pick('${k.pid}')">
-      <div class="row"><span class="name">${esc(k.name)}</span><span class="mut">${k.pid_short}</span></div>
-      <div class="row mut"><span>${k.runs ? `${k.runs}x ${fmtUs(k.avg_us)}` : `${(k.compile_ms ?? 0).toFixed(1)}ms`}</span><span>${k.binary}B · ${k.l1_kib}K</span></div>
-      ${profLine}</div>`;
-  }).join("");
+function renderSidebar() {
+  let html = "";
+  if ((D.events || []).length) {
+    const act = selId === "__profiler__" ? "active" : "";
+    html += `<ul class="${act}"><p onclick="selectProfiler()"><span class="tree-lbl">Profiler</span><span class="sub-meta">${fmtUs(D.meta.total_us)}</span></p></ul>`;
+  }
+  for (const it of items) {
+    const st = stagesFor(it.kernel);
+    const isExp = expanded.has(it.id);
+    const isSel = selId === it.id;
+    const kids = st.map(s => {
+      const cAct = isSel && view === s.key ? "active" : "";
+      return `<ul class="${cAct}"><p onclick="event.stopPropagation();selectItem('${it.id}','${s.key}')"><span class="tree-lbl">${esc(s.label)}</span><span class="sub-meta">${esc(s.meta)}</span></p></ul>`;
+    }).join("");
+    html += `<ul class="has-children ${isExp ? "expanded" : ""} ${isSel ? "active" : ""}">` +
+      `<p onclick="selectItem('${it.id}',null)"><span class="tree-lbl">${esc(it.label)}</span><span class="sub-meta">${esc(it.meta)}</span></p>${kids}</ul>`;
+  }
+  document.getElementById("sidebar").innerHTML = html;
+}
+
+function hlAsmLine(line) {
+  const hm = line.match(/^(\[(BRISC|NCRISC|TRISC0|TRISC1|TRISC2)[^\]]*\])(.*)$/);
+  if (hm) return `<span class="${ROLE_CLS[hm[2]]}">${esc(hm[1])}</span><span class="c-cmt">${esc(hm[3])}</span>`;
+  if (line.startsWith("#")) return `<span class="c-cmt">${esc(line)}</span>`;
+  if (/^\s+L_[0-9a-fA-F]+:/.test(line)) return `<span class="c-ctrl">${esc(line)}</span>`;
+  const cm = line.match(/^(\s+[0-9a-fA-F]{4}(?:\.\.[0-9a-fA-F]{4})?\s+)(cfg \([^)]+\):.*)$/);
+  if (cm) return `<span class="c-pc">${esc(cm[1])}</span><span class="c-cfg">${esc(cm[2])}</span>`;
+  if (/^\s{10,}/.test(line) && !/^\s+[0-9a-fA-F]{4}\s{2}/.test(line)) return `<span class="c-cfg">${esc(line)}</span>`;
+  const im = line.match(/^(\s{2}[0-9a-fA-F]{4}\s{2})([^#]*?)(#.*)?$/);
+  if (!im) return esc(line);
+  const [, pc, body, cmt] = im;
+  const tok = body.trim().split(/\s+/)[0] || "";
+  let cls = "";
+  if (/^(tt\.(STALLWAIT|SEMWAIT|SEMPOST|SEMGET|SEMINIT)|fence)$/.test(tok) || body.includes("FW_WAIT") || (cmt && cmt.includes("PC_BUF"))) cls = "c-sync";
+  else if (/FW_(DMA|BCAST|SEND|ATOMIC|EXCHANGE)/.test(body)) cls = "c-noc";
+  else if (/^tt\.(RMWCIB|SETC16)/.test(tok)) cls = "c-cfg";
+  else if (/^tt\.SETADC/.test(tok)) cls = "c-adc";
+  else if (tok.startsWith("tt.")) cls = "c-tt";
+  else if (/^(beq|bne|blt|bge|bltu|bgeu|j|jal|call|call\.tt|tail|ret|ret\.tt|jr)$/.test(tok)) cls = "c-ctrl";
+  return `<span class="c-pc">${esc(pc)}</span>` + (cls ? `<span class="${cls}">${esc(body)}</span>` : esc(body)) + (cmt ? `<span class="c-cmt">${esc(cmt)}</span>` : "");
+}
+
+function hlIr(text) {
+  return text.split("\n").map(line => {
+    const hm = line.match(/^(\[(BRISC|NCRISC|TRISC0|TRISC1|TRISC2)\])(.*)$/);
+    if (hm) return `<span class="${ROLE_CLS[hm[2]]}">${esc(hm[1])}</span><span class="c-cmt">${esc(hm[3])}</span>`;
+    if (/\bSYNC\b/.test(line)) return `<span class="c-sync">${esc(line)}</span>`;
+    if (/\b(LOOP|IF|ELSE)\b/.test(line)) return `<span class="c-ctrl">${esc(line)}</span>`;
+    if (/^\s*(END|loop #|note:)/.test(line)) return `<span class="c-cmt">${esc(line)}</span>`;
+    const m = line.match(/^(\s*\d+\s+)(BRISC|NCRISC|TRISC0|TRISC1|TRISC2)(\s+.*)$/);
+    if (m) return `<span class="c-pc">${esc(m[1])}</span><span class="${ROLE_CLS[m[2]]}">${esc(m[2])}</span>${esc(m[3])}`;
+    return esc(line);
+  }).join("\n");
 }
 
 function lineDiff(a, b) {
@@ -173,180 +310,233 @@ function lineDiff(a, b) {
   return out.join("\n");
 }
 
-function renderDetail() {
-  const k = D.kernels.find(x => x.pid === sel);
-  if (!k) return;
-  document.getElementById("ktitle").textContent = k.name;
-  document.getElementById("ksub").textContent =
-    `${k.active}/${k.cores} workers · binary ${k.binary} B · ctrl ${k.ctrl} B · L1 ${k.l1_kib} KiB` +
-    (k.runs ? ` · ${k.runs} runs (avg ${fmtUs(k.avg_us)}, tot ${fmtUs(k.tot_us)})` : ` · compile ${(k.compile_ms ?? 0).toFixed(2)} ms`) +
-    (k.precision ? ` · prec ${k.precision.bits_off}b off (${k.precision.hazard_count} hazards)` : "");
-  const pane = document.getElementById("pane");
-  if (tab === "stages") {
-    if (!k.stages.length) { pane.innerHTML = "<pre>(raw binary kernel — no IR stages)</pre>"; return; }
-    stageIdx = Math.min(stageIdx, k.stages.length - 1);
-    const s = k.stages[stageIdx], prev = stageIdx > 0 ? k.stages[stageIdx - 1] : null;
-    const btns = k.stages.map((st, i) => `<button class="${i === stageIdx ? "active" : ""}" onclick="stageIdx=${i};renderDetail()">${esc(st.name)} (${st.ms}ms, ${st.ops})</button>`).join("");
-    const diffBtn = prev ? `<button class="${showDiff ? "active" : ""}" onclick="showDiff=!showDiff;renderDetail()">Diff vs ${esc(prev.name)}</button>` : "";
-    pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span>${diffBtn}</div><pre>${showDiff && prev ? lineDiff(prev.text, s.text) : esc(s.text)}</pre>`;
-  } else if (tab === "disasm") {
-    if (!k.disasm.length) { pane.innerHTML = "<pre>(no emitted binary)</pre>"; return; }
-    asmIdx = Math.min(asmIdx, k.disasm.length - 1);
-    const t = k.disasm[asmIdx];
-    const rkey = t.name.split(" ")[0];
-    const rp = (k.pc_profile || {})[rkey];
-    const pcs = rp?.pcs || {};
-    const btns = k.disasm.map((d, i) => {
-      const rk = d.name.split(" ")[0], drp = (k.pc_profile || {})[rk];
-      const topHit = drp ? Object.values(drp.pcs || {})[0] : null;
-      const badge = topHit ? ` (${topHit.pct.toFixed(0)}%)` : "";
-      return `<button class="${i === asmIdx ? "active" : ""}" onclick="asmIdx=${i};asmFocusPc=null;renderDetail()">${esc(d.name)}${badge}</button>`;
+function renderEmit(k) {
+  const tabs = k.disasm || [];
+  if (!tabs.length) return "<pre>(no emitted binary)</pre>";
+  const roleBtns = `<button class="btn ${rolePick === "ALL" ? "active" : ""}" onclick="rolePick='ALL';asmFocusPc=null;render()">All</button>` +
+    tabs.map(t => {
+      const rp = (k.pc_profile || {})[t.role];
+      const top = rp ? Object.values(rp.pcs || {})[0] : null;
+      const badge = top ? ` (${top.pct.toFixed(0)}%)` : "";
+      const cls = ["btn", rolePick === t.role ? "active" : "", t.idle ? "dim" : ""].filter(Boolean).join(" ");
+      return `<button class="${cls}" onclick="rolePick='${t.role}';asmFocusPc=null;render()">${t.role}${badge}</button>`;
     }).join("");
-    const hotKeys = Object.entries(pcs).sort((a, b) => b[1].count - a[1].count);
-    const hottestPc = hotKeys.length ? hotKeys[0][0] : null;
-    const hotBtns = rp ? `<button class="${asmHotOnly ? "active" : ""}" onclick="asmHotOnly=!asmHotOnly;renderDetail()">Hot only</button>` +
-      (hottestPc ? `<button onclick="jumpAsm('${rkey}','${hottestPc}')">Jump to hottest (0x${hottestPc} · ${hotKeys[0][1].pct.toFixed(1)}%)</button>` : "") : "";
-    let fwHtml = "";
-    if (rp && (rp.fw || []).length) {
-      fwHtml = `<div class="fw-banner"><b style="color:var(--warn)">worker.elf:</b>` +
-        rp.fw.slice(0, 6).map(f => `<span><b style="color:${CAT_COL[f.cat]||'#94a3b8'}">${f.pct.toFixed(1)}%</b> ${esc(f.sym)} <span class="mut">(${f.cat})</span></span>`).join("") +
-        `</div>`;
-    }
-    if (!rp) {
-      const lines = asmQ ? t.src.split("\n").filter(l => l.toLowerCase().includes(asmQ)).join("\n") : t.src;
-      pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span><input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div><pre>${esc(lines)}</pre>`;
-    } else {
-      const rawLines = t.src.split("\n");
-      const maxPct = hotKeys.length ? Math.max(hotKeys[0][1].pct, 1) : 1;
-      const rowsHtml = [];
-      for (let i = 0; i < rawLines.length; i++) {
-        const line = rawLines[i];
-        if (asmQ && !line.toLowerCase().includes(asmQ)) continue;
-        const m = line.match(/^\s{2}([0-9a-fA-F]{4})    /);
-        const rel = m ? m[1].toLowerCase() : null;
-        const hit = rel ? pcs[rel] : null;
-        const pct = hit ? hit.pct : 0;
-        if (asmHotOnly && i >= 2 && pct <= 0) continue;
-        const col = hit ? (CAT_COL[hit.cat] || "#38bdf8") : "#38bdf8";
-        const alpha = pct > 0 ? Math.min(0.32, 0.05 + 0.27 * (pct / maxPct)).toFixed(3) : 0;
-        const bg = pct > 0 ? `background:color-mix(in srgb, ${col} ${Math.round(alpha*100)}%, transparent)` : "";
-        const barW = pct > 0 ? Math.max(4, Math.min(100, (pct / maxPct) * 100)).toFixed(0) : 0;
-        const gutter = pct > 0
-          ? `<span class="asm-pct hot" title="${hit.count} samples · ${hit.cat}">${pct.toFixed(1).padStart(5," ")}% <span class="meter" style="width:48px"><i style="width:${barW}%;background:${col}"></i></span></span>`
-          : `<span class="asm-pct"></span>`;
-        const idAttr = rel ? ` id="pc-${rel}"` : "";
-        const jumpCls = (rel && rel === asmFocusPc) ? " jump" : "";
-        rowsHtml.push(`<div${idAttr} class="asm-row${jumpCls}" style="${bg}">${gutter}<span class="asm-code">${esc(line)}</span></div>`);
-      }
-      pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span>${hotBtns}<input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div>${fwHtml}<div class="asm-wrap">${rowsHtml.join("")}</div>`;
-    }
-  } else {
-    const p = k.profile || {}, evs = D.events.filter(e => e.pid === k.pid);
-    let html = "";
-    if (p.samples_total) {
-      html += `<div class="kpis">
-        <div class="kpi"><div class="kl">Live FPU / SFPU</div><div class="kv" style="color:var(--ok)">${p.fpu_pct != null ? p.fpu_pct + "%" : "-"} <span style="font-size:12px;color:var(--pur)">/ ${p.sfpu_pct != null ? p.sfpu_pct + "%" : "-"}</span></div><div class="ks">${esc(p.diagnosis || "")}</div></div>
-        <div class="kpi"><div class="kl">Unpack / Pack</div><div class="kv" style="color:var(--acc)">${p.unpack_pct ?? 0}% <span style="font-size:12px;color:var(--warn)">/ ${p.pack_pct ?? 0}%</span></div><div class="ks">Stall ${p.stall_pct ?? 0}% · L1 ${p.l1_grant_pct ?? 0}%</div></div>
-        <div class="kpi"><div class="kl">NoC0 Read</div><div class="kv">${(p.noc0_rd_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc0_rd_kib ?? 0).toFixed(1)} KiB total</div></div>
-        <div class="kpi"><div class="kl">NoC1 Write</div><div class="kv">${(p.noc1_wr_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc1_wr_kib ?? 0).toFixed(1)} KiB total</div></div>
-        <div class="kpi"><div class="kl">Worker Skew</div><div class="kv">${p.skew ?? 1}x</div><div class="ks">${p.cyc_min ? `${(p.cyc_min/1e3).toFixed(0)}k..${(p.cyc_max/1e3).toFixed(0)}k cyc` : "-"}</div></div>
-        <div class="kpi"><div class="kl">X280 OOB Rate</div><div class="kv">${((p.rate_khz ?? 0)/1000).toFixed(1)}M/s</div><div class="ks">${p.samples_total.toLocaleString()} samps · ${p.per_tile_khz ?? 0} kHz/tile</div></div>
-      </div>`;
-
-      if ((k.timeseries || []).length) {
-        html += `<div class="sec"><div class="sec-h"><span>Phase Time-Series (Tile 0)</span><span class="mut">live FPU · Unpack · Pack · Stall · NoC0/1 traffic</span></div>` +
-          `<table><tr><th>Window</th><th>FPU%</th><th>Unpack%</th><th>Pack%</th><th>Stall%</th><th>NoC0 Read</th><th>NoC1 Write</th><th>TRISC1 PC</th></tr>` +
-          k.timeseries.map(b => `<tr>
-            <td>${b.t0_us.toFixed(0)}..${b.t1_us.toFixed(0)}us</td>
-            <td><span class="meter ok" style="width:60px"><i style="width:${Math.min(100,b.fpu_pct)}%"></i></span> ${b.fpu_pct.toFixed(1)}%</td>
-            <td><span class="meter" style="width:54px"><i style="width:${Math.min(100,b.unpack_pct??0)}%"></i></span> ${(b.unpack_pct??0).toFixed(1)}%</td>
-            <td><span class="meter warn" style="width:48px"><i style="width:${Math.min(100,b.pack_pct??0)}%"></i></span> ${(b.pack_pct??0).toFixed(1)}%</td>
-            <td><span class="meter pur" style="width:48px"><i style="width:${Math.min(100,b.stall_pct??0)}%"></i></span> ${(b.stall_pct??0).toFixed(1)}%</td>
-            <td>${b.noc0_rd_kib.toFixed(0)}K</td>
-            <td>${b.noc1_wr_kib.toFixed(0)}K</td>
-            <td>${esc(b.trisc1_pc)}</td>
-          </tr>`).join("") + `</table></div>`;
-      }
-
-      const pcProf = k.pc_profile || {};
-      if (ROLES.some(r => pcProf[r]?.total)) {
-        const leg = `<div class="leg">` + CAT_META.map(([, lbl, col]) => `<span><b style="background:${col}"></b>${lbl}</span>`).join("") + `</div>`;
-        html += `<div class="sec"><div class="sec-h"><span>5-RISC Pipeline Activity Breakdown</span>${leg}</div>` +
-          `<table><tr><th style="width:70px">RISC</th><th style="width:42%;text-align:left">Time Breakdown</th><th style="text-align:left">Dominant Loop / Firmware</th></tr>` +
-          ROLES.map(r => {
-            const rp = pcProf[r];
-            if (!rp || !rp.total) return "";
-            const cats = rp.cats || {};
-            const segs = CAT_META.filter(([c]) => (cats[c] || 0) > 0).map(([c, lbl, col]) =>
-              `<i style="flex:${cats[c]};background:${col}" title="${lbl}: ${cats[c].toFixed(1)}%"></i>`).join("");
-            const catTxt = CAT_META.filter(([c]) => (cats[c] || 0) >= 2).map(([c, , col]) =>
-              `<span style="color:${col}">${c} ${cats[c].toFixed(0)}%</span>`).join(" · ");
-            let dom = "";
-            const topLp = (rp.loops || [])[0], topFw = (rp.fw || [])[0];
-            if (topLp && (!topFw || topLp.pct >= topFw.pct)) {
-              dom = `<span class="click" onclick="jumpAsm('${r}','${topLp.pc}')">${esc(topLp.range)} <b>${topLp.pct.toFixed(1)}%</b> <span class="mut">${esc(topLp.desc)}</span></span>`;
-            } else if ((rp.fw || []).length) {
-              dom = rp.fw.slice(0, 2).map(f => `<b>${esc(f.sym)}</b> ${f.pct.toFixed(1)}%`).join(" · ");
-            }
-            return `<tr><td class="click" style="color:var(--acc);font-weight:700" onclick="jumpAsm('${r}',null)">${r}</td>` +
-              `<td style="text-align:left"><div class="sbar">${segs}</div><div style="font-size:10px;margin-top:2px">${catTxt}</div></td>` +
-              `<td style="text-align:left">${dom}</td></tr>`;
-          }).join("") + `</table></div>`;
-      }
-
-      const hs = k.hotspots || {};
-      if (ROLES.some(r => (hs[r] || []).length)) {
-        html += `<div class="sec"><div class="sec-h"><span>Live 5-RISC PC Hotspots (Symbolized)</span><span class="mut">click any kernel PC to open annotated Disasm</span></div><div class="hs-grid">` +
-          ROLES.map(r => {
-            const list = hs[r] || [];
-            if (!list.length) return "";
-            return `<div class="hs-box"><div class="hs-title click" onclick="jumpAsm('${r}',null)">${r}</div><table>` +
-              list.slice(0, 5).map(h => {
-                const col = CAT_COL[h.cat] || "#38bdf8";
-                const clk = h.rel_pc ? ` class="asm click" onclick="jumpAsm('${r}','${h.rel_pc}')"` : ` class="asm"`;
-                return `<tr><td style="width:92px"><span class="meter" style="width:46px"><i style="width:${Math.min(100,h.pct)}%;background:${col}"></i></span> ${h.pct.toFixed(1)}%</td><td${clk} title="${esc(h.asm)}">${esc(h.asm)}</td></tr>`;
-              }).join("") +
-              `</table></div>`;
-          }).join("") + `</div></div>`;
-      }
-
-      const ws = k.workers || {};
-      const wkeys = Object.keys(ws);
-      if (wkeys.length) {
-        const nr = k.grid_rows, nc = k.grid_cols;
-        const mxC = Math.max(...wkeys.map(id => ws[id].cycles || 0), 1);
-        let cells = "";
-        for (let y = 0; y < nr; y++) for (let x = 0; x < nc; x++) {
-          const id = String(x * nr + y), wm = ws[id];
-          if (!wm) { cells += `<div class="cell" style="opacity:.25">.</div>`; continue; }
-          const frac = gridMode === "fpu" ? Math.min(1, (wm.fpu_pct || 0) / 100) : Math.min(1, (wm.cycles || 0) / mxC);
-          const col = gridMode === "fpu" ? `rgba(52,211,153,${(0.15 + 0.7 * frac).toFixed(2)})` : `rgba(56,189,248,${(0.15 + 0.7 * frac).toFixed(2)})`;
-          const txt = gridMode === "fpu" ? `${wm.fpu_pct.toFixed(0)}%` : `${(wm.cycles/1000).toFixed(0)}k`;
-          const tip = `w${id} (${x},${y}): FPU ${wm.fpu_pct}%, stall ${wm.stall_pct}%, ${(wm.cycles/1000).toFixed(1)}k cyc, NoC0 rd ${wm.noc0_rd_kib}K, NoC1 wr ${wm.noc1_wr_kib}K`;
-          cells += `<div class="cell" style="background:${col}" title="${esc(tip)}">${txt}</div>`;
-        }
-        html += `<div class="sec"><div class="sec-h"><span>Worker Grid (${nc}x${nr})</span><span>` +
-          `<button class="${gridMode==='fpu'?'active':''}" onclick="gridMode='fpu';renderDetail()">FPU %</button> ` +
-          `<button class="${gridMode==='cyc'?'active':''}" onclick="gridMode='cyc';renderDetail()">Cycles</button></span></div>` +
-          `<div class="grid" style="grid-template-columns:repeat(${nc},1fr)">${cells}</div></div>`;
-      }
-    } else {
-      html += `<div class="mut">No on-device X280 OOB profile captured for this entry (run on silicon with VIZ=1).</div>`;
-    }
-
-    if (evs.length) {
-      html += `<div class="sec"><div class="sec-h"><span>Launches (${evs.length})</span></div><table><tr><th>#</th><th>Device</th><th>Queue</th><th>Start</th><th>Elapsed</th></tr>` +
-        evs.map(e => `<tr><td>${e.idx}</td><td>${esc(e.device)}</td><td>${esc(e.queue)}</td><td>${fmtUs(e.start_us)}</td><td>${fmtUs(e.elapsed_us)}</td></tr>`).join("") + `</table></div>`;
-    }
-    if (k.precision) {
-      const pr = k.precision;
-      html += `<div class="sec"><div class="sec-h"><span>Precision Audit</span><span class="mut">bits_off=${pr.bits_off} · avoidable_err=${pr.avoidable_err.toExponential(2)} · hazards=${pr.hazard_count}</span></div>` +
-        `<table><tr><th>Op</th><th>Unit</th><th>Kind</th><th>Bits off</th><th>Origin</th></tr>` +
-        pr.ops.filter(o => o.bits_off > 0 || (o.quirks || []).some(q => q.severity === "hazard")).map(o =>
-          `<tr><td>#${o.op_id}</td><td>${esc(o.unit)}</td><td>${esc(o.kind)}</td><td>${o.bits_off.toFixed(2)}</td><td>${esc(o.short_origin || o.origin)}</td></tr>`).join("") + `</table></div>`;
-    }
-    pane.innerHTML = html;
+  const chosen = rolePick === "ALL" ? tabs.filter(t => !t.idle) : tabs.filter(t => t.role === rolePick);
+  const rp = rolePick !== "ALL" ? (k.pc_profile || {})[rolePick] : null;
+  const pcs = rp?.pcs || {};
+  const hasPcs = Object.keys(pcs).length > 0;
+  const hotKeys = Object.entries(pcs).sort((a, b) => b[1].count - a[1].count);
+  const hottestPc = hotKeys.length ? hotKeys[0][0] : null;
+  const useRaw = !foldCfg || hasPcs;
+  const foldBtn = hasPcs ? "" : `<button class="btn ${foldCfg ? "active" : ""}" onclick="foldCfg=!foldCfg;render()">Fold cfg</button>`;
+  const hotBtns = hasPcs ? `<button class="btn ${asmHotOnly ? "active" : ""}" onclick="asmHotOnly=!asmHotOnly;render()">Hot only</button>` +
+    (hottestPc ? `<button class="btn" onclick="jumpAsm('${rolePick}','${hottestPc}')">Hottest 0x${hottestPc} (${hotKeys[0][1].pct.toFixed(1)}%)</button>` : "") : "";
+  const bar = `<div class="bar">${roleBtns}<span class="sep"></span>${foldBtn}${hotBtns}<span class="sp"></span><input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderCenter()"></div>`;
+  let fwHtml = "";
+  if (rp && hasPcs && (rp.fw || []).length) {
+    fwHtml = `<div class="fw-banner"><b class="warn">worker.elf:</b>` +
+      rp.fw.slice(0, 6).map(f => `<span><b style="color:${CAT_COL[f.cat]||'#94a3b8'}">${f.pct.toFixed(1)}%</b> ${esc(f.sym)} <span class="mut">(${f.cat})</span></span>`).join("") + `</div>`;
   }
+  const srcText = chosen.map(t => useRaw ? t.src : t.folded).join("\n\n");
+  if (!hasPcs) {
+    const lines = srcText.split("\n").filter(l => !asmQ || l.toLowerCase().includes(asmQ));
+    return bar + `<pre>${lines.map(hlAsmLine).join("\n")}</pre>`;
+  }
+  const maxPct = Math.max(hotKeys[0][1].pct, 1);
+  const rowsHtml = [];
+  for (const line of srcText.split("\n")) {
+    if (asmQ && !line.toLowerCase().includes(asmQ)) continue;
+    const m = line.match(/^\s{2}([0-9a-fA-F]{4})  /);
+    const rel = m ? m[1].toLowerCase() : null;
+    const hit = rel ? pcs[rel] : null;
+    const pct = hit ? hit.pct : 0;
+    if (asmHotOnly && !line.startsWith("#") && pct <= 0) continue;
+    const col = hit ? (CAT_COL[hit.cat] || "#7aa2f7") : "#7aa2f7";
+    const alpha = pct > 0 ? Math.min(0.32, 0.05 + 0.27 * (pct / maxPct)).toFixed(3) : 0;
+    const bg = pct > 0 ? `background:color-mix(in srgb, ${col} ${Math.round(alpha * 100)}%, transparent)` : "";
+    const barW = pct > 0 ? Math.max(4, Math.min(100, (pct / maxPct) * 100)).toFixed(0) : 0;
+    const gutter = pct > 0
+      ? `<span class="asm-pct hot" title="${hit.count} samples · ${hit.cat}">${pct.toFixed(1).padStart(5, " ")}% <span class="meter" style="width:42px"><i style="width:${barW}%;background:${col}"></i></span></span>`
+      : `<span class="asm-pct"></span>`;
+    const idAttr = rel ? ` id="pc-${rel}"` : "";
+    const jumpCls = (rel && rel === asmFocusPc) ? " jump" : "";
+    rowsHtml.push(`<div${idAttr} class="asm-row${jumpCls}" style="${bg}">${gutter}<span class="asm-code">${hlAsmLine(line)}</span></div>`);
+  }
+  return bar + fwHtml + `<div class="asm-wrap">${rowsHtml.join("")}</div>`;
 }
+
+function renderProfile(k, ev) {
+  const p = k.profile || {};
+  if (!hasActiveProfile(k)) {
+    const dur = ev ? fmtUs(ev.elapsed_us) : fmtUs(k.avg_us);
+    return p.samples_total
+      ? `<div class="note">Kernel ran in ${dur} — too short for OOB hardware sampling (${p.samples_total} samples, all in idle launch firmware). Run a larger or looped kernel to capture live FPU, NoC, and PC hotspots.</div>`
+      : `<div class="note">No on-device hardware profile captured.</div>`;
+  }
+  let html = `<div class="kpis">
+    <div class="kpi"><div class="kl">FPU / SFPU</div><div class="kv ok">${p.fpu_pct != null ? p.fpu_pct + "%" : "-"} <span style="font-size:12px;color:#bb9af7">/ ${p.sfpu_pct != null ? p.sfpu_pct + "%" : "-"}</span></div><div class="ks">${esc(p.diagnosis || "")}</div></div>
+    <div class="kpi"><div class="kl">Unpack / Pack</div><div class="kv" style="color:#7dcfff">${p.unpack_pct ?? 0}% <span style="font-size:12px;color:#e0af68">/ ${p.pack_pct ?? 0}%</span></div><div class="ks">Stall ${p.stall_pct ?? 0}% · L1 ${p.l1_grant_pct ?? 0}%</div></div>
+    <div class="kpi"><div class="kl">NoC0 Rd / NoC1 Wr</div><div class="kv">${(p.noc0_rd_gbps ?? 0).toFixed(1)} / ${(p.noc1_wr_gbps ?? 0).toFixed(1)} GB/s</div><div class="ks">${(p.noc0_rd_kib ?? 0).toFixed(0)}K rd · ${(p.noc1_wr_kib ?? 0).toFixed(0)}K wr</div></div>
+    <div class="kpi"><div class="kl">Cycles / Skew</div><div class="kv">${p.skew ?? 1}x</div><div class="ks">${p.cyc_min ? `${(p.cyc_min/1e3).toFixed(0)}k..${(p.cyc_max/1e3).toFixed(0)}k cyc` : "-"}</div></div>
+  </div>`;
+
+  const pcProf = k.pc_profile || {};
+  if (ROLES.some(r => pcProf[r]?.total)) {
+    const leg = `<div class="leg">` + CAT_META.map(([, lbl, col]) => `<span><b style="background:${col}"></b>${lbl}</span>`).join("") + `</div>`;
+    html += `<div class="sec"><div class="sec-h"><span>5-RISC Pipeline Activity Breakdown</span>${leg}</div>` +
+      `<table><tr><th style="width:70px">RISC</th><th style="width:42%;text-align:left">Breakdown</th><th style="text-align:left">Dominant Loop / Firmware</th></tr>` +
+      ROLES.map(r => {
+        const rp = pcProf[r];
+        if (!rp || !rp.total) return "";
+        const cats = rp.cats || {};
+        const segs = CAT_META.filter(([c]) => (cats[c] || 0) > 0).map(([c, lbl, col]) =>
+          `<i style="flex:${cats[c]};background:${col}" title="${lbl}: ${cats[c].toFixed(1)}%"></i>`).join("");
+        const catTxt = CAT_META.filter(([c]) => (cats[c] || 0) >= 2).map(([c, , col]) =>
+          `<span style="color:${col}">${c} ${cats[c].toFixed(0)}%</span>`).join(" · ");
+        let dom = "";
+        const topLp = (rp.loops || [])[0], topFw = (rp.fw || [])[0];
+        if (topLp && (!topFw || topLp.pct >= topFw.pct)) {
+          dom = `<span class="click" onclick="jumpAsm('${r}','${topLp.pc}')">${esc(topLp.range)} <b>${topLp.pct.toFixed(1)}%</b> <span class="mut">${esc(topLp.desc)}</span></span>`;
+        } else if ((rp.fw || []).length) {
+          dom = rp.fw.slice(0, 2).map(f => `<b>${esc(f.sym)}</b> ${f.pct.toFixed(1)}%`).join(" · ");
+        }
+        return `<tr><td class="click ${ROLE_CLS[r]}" onclick="jumpAsm('${r}',null)">${r}</td>` +
+          `<td style="text-align:left"><div class="sbar">${segs}</div><div style="font-size:10px;margin-top:2px">${catTxt}</div></td>` +
+          `<td style="text-align:left">${dom}</td></tr>`;
+      }).join("") + `</table></div>`;
+  }
+
+  const hs = k.hotspots || {};
+  const hsRoles = ROLES.filter(r => (hs[r] || []).some(h => h.rel_pc || h.cat !== "fw_sync"));
+  if (hsRoles.length) {
+    html += `<div class="sec"><div class="sec-h"><span>PC Hotspots</span><span class="mut">click any kernel PC to jump to emit</span></div><div class="hs-grid">` +
+      hsRoles.map(r => {
+        const list = (hs[r] || []).filter(h => h.rel_pc || h.cat !== "fw_sync");
+        return `<div class="hs-box"><div class="hs-title click ${ROLE_CLS[r]}" onclick="jumpAsm('${r}',null)">${r}</div><table>` +
+          list.slice(0, 5).map(h => {
+            const col = CAT_COL[h.cat] || "#7aa2f7";
+            const clk = h.rel_pc ? ` class="asm click" onclick="jumpAsm('${r}','${h.rel_pc}')"` : ` class="asm"`;
+            return `<tr><td style="width:92px"><span class="meter" style="width:42px"><i style="width:${Math.min(100, h.pct)}%;background:${col}"></i></span> ${h.pct.toFixed(1)}%</td><td${clk} title="${esc(h.asm)}">${esc(h.asm)}</td></tr>`;
+          }).join("") + `</table></div>`;
+      }).join("") + `</div></div>`;
+  }
+
+  if ((k.timeseries || []).length) {
+    html += `<div class="sec"><div class="sec-h"><span>Phase Time-Series (Tile 0)</span></div>` +
+      `<table><tr><th>Window</th><th>FPU%</th><th>Unpack%</th><th>Pack%</th><th>Stall%</th><th>NoC0 Rd</th><th>NoC1 Wr</th></tr>` +
+      k.timeseries.map(b => `<tr>
+        <td>${b.t0_us.toFixed(0)}..${b.t1_us.toFixed(0)}us</td>
+        <td><span class="meter ok" style="width:52px"><i style="width:${Math.min(100, b.fpu_pct)}%"></i></span> ${b.fpu_pct.toFixed(1)}%</td>
+        <td>${(b.unpack_pct ?? 0).toFixed(1)}%</td><td>${(b.pack_pct ?? 0).toFixed(1)}%</td><td>${(b.stall_pct ?? 0).toFixed(1)}%</td>
+        <td>${b.noc0_rd_kib.toFixed(0)}K</td><td>${b.noc1_wr_kib.toFixed(0)}K</td>
+      </tr>`).join("") + `</table></div>`;
+  }
+
+  const ws = k.workers || {}, wkeys = Object.keys(ws);
+  if (wkeys.length > 1) {
+    const nr = k.grid_rows, nc = k.grid_cols;
+    const mxC = Math.max(...wkeys.map(id => ws[id].cycles || 0), 1);
+    let cells = "";
+    for (let y = 0; y < nr; y++) for (let x = 0; x < nc; x++) {
+      const id = String(x * nr + y), wm = ws[id];
+      if (!wm) { cells += `<div class="cell" style="opacity:.2">.</div>`; continue; }
+      const frac = gridMode === "fpu" ? Math.min(1, (wm.fpu_pct || 0) / 100) : Math.min(1, (wm.cycles || 0) / mxC);
+      const col = gridMode === "fpu" ? `rgba(158,206,106,${(0.15 + 0.7 * frac).toFixed(2)})` : `rgba(122,162,247,${(0.15 + 0.7 * frac).toFixed(2)})`;
+      const txt = gridMode === "fpu" ? `${wm.fpu_pct.toFixed(0)}%` : `${(wm.cycles / 1000).toFixed(0)}k`;
+      cells += `<div class="cell" style="background:${col}" title="w${id} (${x},${y}): FPU ${wm.fpu_pct}%, ${(wm.cycles/1000).toFixed(1)}k cyc">${txt}</div>`;
+    }
+    html += `<div class="sec"><div class="sec-h"><span>Worker Grid (${nc}x${nr})</span><span>` +
+      `<button class="btn ${gridMode === 'fpu' ? 'active' : ''}" onclick="gridMode='fpu';renderCenter()">FPU %</button> ` +
+      `<button class="btn ${gridMode === 'cyc' ? 'active' : ''}" onclick="gridMode='cyc';renderCenter()">Cycles</button></span></div>` +
+      `<div class="grid" style="grid-template-columns:repeat(${nc},1fr)">${cells}</div></div>`;
+  }
+  return html;
+}
+
+function renderProfilerOverview() {
+  const evs = D.events || [];
+  const tot = evs.reduce((a, e) => a + Math.max(e.elapsed_us, 0.1), 0) || 1;
+  const tl = `<div class="tl-bar">${evs.map((e, i) =>
+    `<div class="tl-seg" style="flex:${Math.max(e.elapsed_us / tot, 0.01)};background:${colorFor(e.name)}" title="${esc(e.name)} ${fmtUs(e.elapsed_us)}" onclick="selectItem('ev:${i}','emit')">${esc(e.name)}</div>`
+  ).join("")}</div>`;
+  const rows = evs.map((e, i) => {
+    const p = e.profile || {};
+    const fpu = p.fpu_pct != null ? `${p.fpu_pct}%` : "-";
+    const noc = p.noc0_rd_gbps != null ? `${p.noc0_rd_gbps.toFixed(1)} / ${(p.noc1_wr_gbps ?? 0).toFixed(1)} GB/s` : "-";
+    return `<tr class="row-click" onclick="selectItem('ev:${i}','emit')"><td>#${e.idx} ${esc(e.name)}</td><td>${esc(e.device)}</td><td>${e.cores}c</td><td>${fmtUs(e.elapsed_us)}</td><td>${fpu}</td><td>${noc}</td></tr>`;
+  }).join("");
+  return tl + `<table><tr><th>Launch</th><th>Device</th><th>Cores</th><th>Duration</th><th>FPU%</th><th>NoC Rd/Wr</th></tr>${rows}</table>`;
+}
+
+function renderCenter() {
+  const el = document.getElementById("center");
+  if (selId === "__profiler__") { el.innerHTML = renderProfilerOverview(); return; }
+  const it = items.find(x => x.id === selId);
+  if (!it) { el.innerHTML = '<div class="note">No kernels in trace.</div>'; return; }
+  const k = it.kernel;
+  if (view === "emit") { el.innerHTML = renderEmit(k); return; }
+  if (view === "profile") { el.innerHTML = renderProfile(k, it.event); return; }
+  const irStages = (k.stages || []).filter(s => s.name !== "emit");
+  const idx = irStages.findIndex(s => s.name === view);
+  if (idx < 0) { el.innerHTML = renderEmit(k); return; }
+  const cur = irStages[idx], prev = idx > 0 ? irStages[idx - 1] : null;
+  const bar = `<div class="bar"><b style="font-family:monospace">${esc(cur.name)}</b><span class="mut" style="font-family:monospace">${cur.ops} ops · ${cur.ms}ms</span><span class="sp"></span>` +
+    (prev ? `<button class="btn ${showDiff ? "active" : ""}" onclick="showDiff=!showDiff;renderCenter()">Diff vs ${esc(prev.name)}</button>` : "") + `</div>`;
+  el.innerHTML = bar + `<pre>${showDiff && prev ? lineDiff(prev.text, cur.text) : hlIr(cur.text)}</pre>`;
+}
+
+function renderMeta() {
+  const el = document.getElementById("meta");
+  if (selId === "__profiler__") {
+    el.innerHTML = `<div class="meta-title">Profiler</div>` +
+      `<div><div class="kv-row"><span class="kv-k">launches</span><span class="kv-v">${D.meta.event_count}</span></div>` +
+      `<div class="kv-row"><span class="kv-k">kernels</span><span class="kv-v">${D.meta.kernel_count}</span></div>` +
+      `<div class="kv-row"><span class="kv-k">total</span><span class="kv-v">${fmtUs(D.meta.total_us)}</span></div></div>`;
+    return;
+  }
+  const it = items.find(x => x.id === selId);
+  if (!it) { el.innerHTML = ""; return; }
+  const k = it.kernel, ev = it.event;
+  let html = `<div class="meta-title">${esc(k.name)}</div><div>` +
+    `<div class="kv-row"><span class="kv-k">workers</span><span class="kv-v">${k.active}/${k.cores}</span></div>` +
+    `<div class="kv-row"><span class="kv-k">binary</span><span class="kv-v">${k.binary} B</span></div>` +
+    `<div class="kv-row"><span class="kv-k">L1</span><span class="kv-v">${k.l1_kib} KiB</span></div>` +
+    (ev ? `<div class="kv-row"><span class="kv-k">time</span><span class="kv-v">${fmtUs(ev.elapsed_us)}</span></div>` : "") +
+    (k.compile_ms != null ? `<div class="kv-row"><span class="kv-k">compile</span><span class="kv-v">${k.compile_ms.toFixed(1)} ms</span></div>` : "") +
+    `</div>`;
+  if (k.precision) {
+    const pr = k.precision;
+    const pcls = pr.hazard_count > 0 ? "bad" : pr.bits_off > 0 ? "warn" : "ok";
+    const ptxt = pr.hazard_count > 0 ? `${pr.bits_off}b off (${pr.hazard_count} haz)` : pr.bits_off > 0 ? `${pr.bits_off}b off` : "exact (0.00b)";
+    html += `<div><div class="meta-h">Precision</div><div class="kv-row"><span class="kv-k">error</span><span class="${pcls}">${ptxt}</span></div>`;
+    for (const o of pr.ops.filter(o => o.bits_off > 0 || (o.quirks || []).some(q => q.severity === "hazard")).slice(0, 6)) {
+      html += `<div class="kv-row"><span class="kv-k">#${o.op_id} ${esc(o.unit)}</span><span class="warn">${o.bits_off.toFixed(1)}b</span></div>`;
+    }
+    html += `</div>`;
+  }
+  if ((k.disasm || []).length) {
+    html += `<div><div class="meta-h">5 RISCs</div>` +
+      k.disasm.map(t => `<div class="kv-row click" onclick="jumpAsm('${t.role}',null)"><span class="${t.idle ? "mut" : ROLE_CLS[t.role]}">${t.role}</span><span class="kv-v">${t.idle ? "idle" : `${t.rv32}r / ${t.tensix}t`}</span></div>`).join("") +
+      `</div>`;
+  }
+  el.innerHTML = html;
+}
+
+function render() { renderSidebar(); renderCenter(); renderMeta(); }
+
+document.addEventListener("keydown", e => {
+  if (document.activeElement?.tagName === "INPUT") return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const it = items.find(x => x.id === selId);
+    if (!it) return;
+    const st = stagesFor(it.kernel);
+    const i = st.findIndex(s => s.key === view);
+    const next = i + (e.key === "ArrowDown" ? 1 : -1);
+    if (next >= 0 && next < st.length) { e.preventDefault(); selectItem(selId, st[next].key); }
+  }
+});
+
 loadTrace();
-</script></body></html>
+</script>
+</body>
+</html>
