@@ -32,7 +32,7 @@ INLINE void move_slot(u32 niu, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) 
     return;
   }
   u32 page = ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12);
-  move_link_pages<Buf, 1>(tid_of(s), page, local, niu);
+  move_link_pages<Buf>(tid_of(s), page, local, niu);
 }
 
 INLINE void send_slot(u32 s, u32 n) {
@@ -71,29 +71,6 @@ void transfer(u32 niu, u32 lo, u32 hi, u32 size, u32 first) {
       send_slot(s, n);
     } else send(link_flag(s), link_credit(s), 16);
   }
-}
-
-void transmit_pushed(u32 dma_coord, u32 size, u32 first) {
-  u32 slots = link_count(size), avail = 0;
-  auto push_credits = [&](u32 base) {
-    while (avail < slots && avail - base < LINK_SLOTS) {
-      u32 aseq = first + avail, as = link_slot(aseq);
-      if (read32(link_credit(as)) != aseq - LINK_SLOTS) break;
-      noc_issue_atomic(1, DMA_LINK_CRED, dma_coord);
-      avail++;
-    }
-  };
-  for (u32 i = 0; i < slots; i++) {
-    push_credits(i);
-    u32 seq = first + i, s = link_slot(seq), n = min_v(size - i * LINK_BYTES, LINK_BYTES);
-    u32 rdy = link_ready(s);
-    while (read32(rdy) != seq || read32(rdy + 16) != seq || read32(rdy + 32) != seq || read32(rdy + 48) != seq) {
-      push_credits(i);
-      fence();
-    }
-    send_slot(s, n);
-  }
-  noc_drain(1, ATOMIC_BUF);
 }
 
 INLINE void worker_move(u32 wr, u32 tid, u32 remote, u32 coord, u32 local, u32 size) {
@@ -164,14 +141,11 @@ extern "C" NORETURN _link_boot() {
     write32(link_flag(link_slot(i)), 0);
   }
   u32 next[2] = {1, 1}, req = 0, next_req;
-  write32(LINK_BOX + 12, next[1]);
-  fence();
-  write32(LINK_BOX + 4, FW_ABI_VERSION);
   fence();
   write32(LINK_BOX, 1);
   for (;;) {
     while ((next_req = read32(LINK_REQ)) == req) {
-      if (read32(link_work(0))) { fence(); exchange(next); write32(LINK_BOX + 12, next[1]); fence(); }
+      if (read32(link_work(0))) { fence(); exchange(next); fence(); }
       fence();
     }
     req = next_req;
@@ -179,11 +153,9 @@ extern "C" NORETURN _link_boot() {
     u32 flags = read32(LINK_DESC), tx = flags & LINK_TX;
     u32 lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
     u32 niu = (flags & LINK_NOC0) ? 0u : 1u;
-    if (flags & LINK_PUSHED) transmit_pushed(lo, size, next[1]);
-    else if (tx) transfer<READ_BUF>(niu, lo, hi, size, next[1]);
+    if (tx) transfer<READ_BUF>(niu, lo, hi, size, next[1]);
     else         transfer<WRITE_BUF>(niu, lo, hi, size, next[0]);
     next[tx] += link_count(size);
-    if (tx) write32(LINK_BOX + 12, next[1]);
     fence();
     write32(LINK_DONE, req);
   }

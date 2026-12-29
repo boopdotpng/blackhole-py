@@ -1,4 +1,5 @@
 OUTPUT_ARCH(riscv)
+ENTRY(_start)
 _start = @BASE@;
 __image_budget = @SIZE@;
 SECTIONS
@@ -11,9 +12,13 @@ SECTIONS
   .data : ALIGN(8) {
     *(.rodata .rodata.* .srodata .srodata.*)
     *(.data .data.* .sdata .sdata.*)
+  }
+  __file_end = .;
+  .bss (NOLOAD) : ALIGN(8) {
     *(.bss .bss.* .sbss .sbss.* COMMON)
   }
   __image_end = .;
   ASSERT(__image_end - _start <= __image_budget, "firmware exceeds image budget")
-  /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.riscv.attributes) }
+  .rnmi 0x20010100 : { KEEP(*(.rnmi)) }
+  /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.riscv.attributes*) *(.note*) }
 }

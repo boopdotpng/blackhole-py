@@ -4,7 +4,6 @@ import atexit, collections, contextlib, mmap, os, struct, sys, time
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
-from tinybh.autogen.rv32 import jal as _jal
 from tinybh.helpers import getenv, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
@@ -16,13 +15,13 @@ RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST, TLB_SIZE = 1, 4, 5, 6, 
 ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR = (8, 0), 0x80030408, 0x80030430, 0x80030434
 TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, TAG_TENSIX_COLS, TAG_ENABLED_ETH, TAG_GDDR_BANKS = 21, 32, 34, 35, 36
 TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS, BOOT_RESULTS = 72, 0x2, 0x7CC00
-L2CPU_RESET_REG, PLL4_CNTL1, PLL4_CNTL5, TAG_L2CPUCLK0 = 0x80030014, 0x80020504, 0x80020514, 17
+L2CPU_RESET_REG, PLL4_CNTL1, PLL4_CNTL5, TAG_L2CPUCLK0, TAG_ENABLED_L2CPU = 0x80030014, 0x80020504, 0x80020514, 17, 37
 X280_PERIPH_HI = 0xFFFF_F7FE_FFF1_0000
 X280_RESET_VEC_HI, X280_SCRATCH_HI = X280_PERIPH_HI + 0x000, X280_PERIPH_HI + 0x100
 X280_RNMI_TRIG_HI, X280_RNMI_VEC_HI = X280_PERIPH_HI + 0x414, X280_PERIPH_HI + 0x418
 X280_SCRATCH_PA, X280_CCACHE_WAYEN = 0x0000_2001_0100, 0x0000_0201_0008
-X280_CLUSTERS = ((8, 3), (8, 9), (8, 5), (8, 7))
-X280_CLUSTER_BASES = (0x40012E000000, 0x40012E000000, 0x40012E000000, 0x40012E400000)
+X280_CLUSTERS = (abi.X280_TILE, (8, 9), (8, 5), (8, 7))
+X280_CLUSTER_BASES = (abi.X280_DDR_BASE,) * 3 + (abi.X280_DDR_BASE + 0x400000,)
 X280_CLUSTER_LOCAL_BANKS = (5, 6, 7, 7)
 X280_PLL_SOLUTIONS = {200: (128, (15, 15, 15, 15)), 800: (64, (1, 1, 1, 1)), 1000: (80, (1, 1, 1, 1)), 1750: (140, (1, 1, 1, 1))}
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xFFB121B0, 0x47800, 1 << 11, 0x180BF
@@ -77,27 +76,27 @@ class Mem:
     self.card._free_mem(self)
 
 class RingQueue:
-  def __init__(self, card:Card, core:tuple[int, int], offset:int, *, win:MMIOInterface|None=None, ptrs_off:int=abi.WPTR,
-               inline_base:int=0, inline_slots:int=0, inline_slot_sz:int=2048):
-    self.card, self.put = card, 0
-    l1 = card.window(core)[1] if win is None else win
-    self.ring = l1.view(offset, abi.RING_DEPTH * abi.RING_ENTRY * 4, fmt="I").mv
-    self.ptrs = l1.view(ptrs_off, 8, fmt="I").mv
-    self._inline_base, self._inline_slots, self._inline_slot_sz = inline_base, inline_slots, inline_slot_sz
-    self._inline_mv = l1.view(inline_base, inline_slots * inline_slot_sz, fmt="Q").mv if inline_slots else None
-  def submit(self, cmd_addr:int, nbytes:int, cmd_mv=None):
-    seq = (self.put + 1) & 0xffffffff
-    use_inline = self._inline_mv is not None and cmd_mv is not None and nbytes <= self._inline_slot_sz and (nbytes & 7) == 0
-    depth = self._inline_slots if use_inline else abi.RING_DEPTH
+  """One ordered X280 ring. Small streams live in the same MMIO window as the descriptors."""
+  def __init__(self, card:Card):
+    self.card = card
+    win = card._x280_win
+    self.ring = win.view(abi.X280_RING_OFF, abi.RING_DEPTH * abi.RING_ENTRY * 4, fmt="I").mv
+    self.ptrs = win.view(abi.X280_CTRL_OFF, 8, fmt="I").mv
+    self.inline = win.view(abi.X280_INLINE_OFF, abi.INLINE_SLOTS * abi.INLINE_BYTES, fmt="Q").mv
+    struct.pack_into("<Q", win.mv, abi.X280_CTRL_OFF + 8, card.timeline.addr)
+
+  def submit(self, cmd_addr:int, cmd:memoryview, seq:int):
+    nbytes = cmd.nbytes
+    inline = nbytes <= abi.INLINE_BYTES
+    depth = abi.INLINE_SLOTS if inline else abi.RING_DEPTH
     until("ring slot", lambda: (seq - self.ptrs[1]) & 0xffffffff <= depth, self.card.timeout_s, on_timeout=self.card.on_hang)
-    if use_inline:
-      qwords = nbytes >> 3
-      qoff = ((seq % self._inline_slots) * self._inline_slot_sz) >> 3
-      self._inline_mv[qoff:qoff + qwords] = cmd_mv[:nbytes].cast("Q")
-      cmd_addr = (1 << 63) | (self._inline_base + (qoff << 3))
+    if inline:
+      off = (seq % abi.INLINE_SLOTS) * abi.INLINE_BYTES
+      self.inline[off // 8:(off + nbytes) // 8] = cmd.cast("Q")
+      cmd_addr = (1 << 63) | (abi.X280_INLINE_OFF + off)
     at = (seq % abi.RING_DEPTH) * abi.RING_ENTRY
     self.ring[at], self.ring[at + 1], self.ring[at + 2] = cmd_addr & 0xffffffff, cmd_addr >> 32, nbytes
-    self.ptrs[0] = self.put = seq
+    self.ptrs[0] = seq
 
 @dataclass(frozen=True)
 class Workers:
@@ -110,17 +109,11 @@ class Workers:
     return (1 << len(self)) - 1
 
 class Card:
-  """Single Tenstorrent Blackhole card handle managing firmware, DRAM/L1/host heaps, MMIO, and command rings."""
+  """Single Tenstorrent Blackhole card handle managing firmware, DRAM/L1/host heaps, MMIO, and the X280 command ring."""
   @property
   def all(self) -> Workers:
     """Handle representing all active worker cores on this card (for `cores=card.all`)."""
     return Workers(self)
-  @property
-  def cp_hi(self) -> int:
-    return abi.X280_CP_HI_TAG if self.grid.reserved == 0 else (1 << 30) | (self.grid.cp_coord[1] << 6) | self.grid.cp_coord[0]
-  @property
-  def dma_hi(self) -> int:
-    return abi.X280_DMA_HI_TAG if self.grid.reserved == 0 else (1 << 30) | (self.grid.dma_coord[1] << 6) | self.grid.dma_coord[0]
   @staticmethod
   def attach(node:int, *, allow_reset:bool=False) -> Card:
     """Attach read-only to `/dev/tenstorrent/<node>` for telemetry/monitoring without locking or booting firmware."""
@@ -134,34 +127,28 @@ class Card:
     self._tlb_mmaps: list[int] = []
     (self.tlb, self.win), self.target = self.window(), None
     if not (info := probe_sysfs(self.node)).iommu_dma: raise RuntimeError("Blackhole requires IOMMU enabled for pinned host memory")
-    self.card, self.asic_id, self.bdf = info.card_type or "blackhole", info.asic_id, info.bdf
+    self.sku, self.asic_id, self.bdf = info.card_type or "blackhole", info.asic_id, info.bdf
     self.set_power(True)
     self.eth_enabled = self.telemetry(TAG_ENABLED_ETH) & 0x3fff
-    self.grid = Grid.from_telemetry(self.telemetry(TAG_TENSIX_COLS), self.telemetry(TAG_GDDR_BANKS), self.eth_enabled, sku=self.card)
+    self.grid = Grid.from_telemetry(self.telemetry(TAG_TENSIX_COLS), self.telemetry(TAG_GDDR_BANKS), self.eth_enabled, sku=self.sku)
     if self.grid.banks not in abi.FW_SUPPORTED_BANKS:
-      raise RuntimeError(f"{self.card} has {self.grid.banks} DRAM banks, firmware supports {abi.FW_SUPPORTED_BANKS}")
+      raise RuntimeError(f"{self.sku} has {self.grid.banks} DRAM banks, firmware supports {abi.FW_SUPPORTED_BANKS}")
     try: mrisc = self.telemetry(TAG_GDDR_MRISC_NOC2AXI_PORT)
     except RuntimeError: mrisc = MRISC_PORTS
     if mrisc != MRISC_PORTS: raise RuntimeError(f"CMFW reports MRISC DRAM ports {mrisc:#x}, expected {MRISC_PORTS:#x}")
-    self.workers, self.cp, self.dma = list(self.grid.worker_coords()), self.grid.cp_coord, self.grid.dma_coord
-    self.all_tiles, self.rects = self.grid.all_tiles_rect(), list(self.grid.worker_rects())
-    self.bcast, self.exchange_peer, self.eriscs = [self.window(r)[1] for r in self.rects], None, {}
-    self._x280_win = self.window(abi.X280_TILE, abi.X280_DDR_BASE)[1] if self.grid.reserved == 0 else None
-    self._boot()
+    self.workers = list(self.grid.worker_coords())
+    self.all_tiles, self.exchange_peer, self.eriscs, self._viz_oob = self.grid.all_tiles_rect(), None, {}, None
+    self._x280_win = self.window(abi.X280_TILE, abi.X280_DDR_BASE)[1]
+    self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
+    self._boot_x280()
+    self._boot_workers()
     self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=abi.DRAM_BASE, block_size=self.grid.banks * abi.DRAM_PAGE)
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred = {}, None, {}, collections.deque()
-    if self._x280_win is not None:
-      self.compute = RingQueue(self, self.cp, abi.X280_CP_RING_OFF, win=self._x280_win, ptrs_off=abi.X280_CP_STATE_OFF,
-                               inline_base=0x0B0000, inline_slots=8, inline_slot_sz=16384)
-      self.copy_q = RingQueue(self, self.dma, abi.X280_DMA_RING_OFF, win=self._x280_win, ptrs_off=abi.X280_DMA_STATE_OFF,
-                              inline_base=0x0D0000, inline_slots=8, inline_slot_sz=16384)
-    else:
-      self.compute, self.copy_q = RingQueue(self, self.cp, abi.CP_RING), RingQueue(self, self.dma, abi.DMA_RING)
     self.timeline = self.alloc_host(16)
-    self.tl = self.timeline.host.view(0, 16, fmt="I").mv  # [0]=done (GPU), [1]=submitted (host)
+    self.tl = self.timeline.host.view(0, 16, fmt="I").mv  # [0]=done (X280), [1]=submitted (host)
     self.tl[0] = self.tl[1] = 0
-    self.cp_sync = self.dma_sync = 0
-    self.stage, self.stagectl, self._dma_cmd = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32), self.alloc_host(4096)
+    self.ring = RingQueue(self)
+    self.stage, self.stagectl = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32)
     self.reset_stage()
     self._closed = False
     atexit.register(self.close)
@@ -229,17 +216,16 @@ class Card:
     self.write32(tile, addr + 4, val >> 32)
 
   def _boot_x280(self):
-    tile, win = abi.X280_TILE, self._x280_win
-    assert win is not None
+    win = self._x280_win
     if TAG_L2CPUCLK0 in self.telemetry_table:
       until("PLL4 clock enable", lambda: self.telemetry(TAG_L2CPUCLK0) > 0 or None, 2.0, step=0.01)
     rst = self.read32(ARC, L2CPU_RESET_REG)
-    x280_img, aux_img, rnmi_img = abi.load_fw("x280.bin"), abi.load_fw("x280_aux.bin"), abi.load_fw("rnmi.bin")
+    x280_img, rnmi_img = abi.load_fw("x280.bin"), abi.load_fw("rnmi.bin")
     padded_rnmi = rnmi_img + bytes((-len(rnmi_img)) & 3)
-    padded_aux = aux_img + bytes((-len(aux_img)) & 3)
+    padded_fw = x280_img + bytes((-len(x280_img)) & 3)
 
-    # Boot ALL 4 L2CPU clusters (16 X280 cores!) when enabled_l2cpu == 0xF (or just cluster 0 otherwise)
-    en_l2 = self.telemetry(37) if 37 in self.telemetry_table else 1
+    en_l2 = self.telemetry(TAG_ENABLED_L2CPU) if TAG_ENABLED_L2CPU in self.telemetry_table else 1
+    if not en_l2 & 1: raise RuntimeError(f"{self.name} requires X280 cluster 0 for dispatch")
     want_clusters = [cid for cid in range(4) if (en_l2 >> cid) & 1]
     cold_mask = sum((1 << (4 + cid)) for cid in want_clusters if not (rst & (1 << (4 + cid))))
     warm_clusters = [cid for cid in want_clusters if rst & (1 << (4 + cid))]
@@ -251,73 +237,61 @@ class Card:
       ct = X280_CLUSTERS[cid]
       until(f"{self.name} X280 C{cid} RNMI park", lambda ct=ct: self.read32(ct, X280_SCRATCH_HI + 0x3C) != 0 or None, 2.0, step=0.001)
 
-    # Cold clusters need 200 MHz safe reset release + WayEnable=15 + RNMI trampoline
-    if cold_mask:
-      self._slew_pll4(200)
-      for cid in want_clusters:
-        ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
-        if cold_mask & (1 << (4 + cid)):
-          self.write32(ct, X280_CCACHE_WAYEN, 15)
-          if (self.read32(ct, X280_CCACHE_WAYEN) & 0xF) != 15:
-            raise RuntimeError(f"{self.name}: L2CPU C{cid} WayEnable=15 did not commit")
-          self.at(ct, X280_SCRATCH_HI, "B")[:len(padded_rnmi)] = padded_rnmi
-          self.write32(ct, X280_SCRATCH_HI + 0x3C, 0)
-          for h in range(4):
-            self._write_u64(ct, X280_RNMI_VEC_HI + h * 16 + 0, X280_SCRATCH_PA)
-            self._write_u64(ct, X280_RNMI_VEC_HI + h * 16 + 8, X280_SCRATCH_PA)
-        for h in range(4): self._write_u64(ct, X280_RESET_VEC_HI + h * 8, base)
-    else:
-      self._slew_pll4(1750)
-      for cid in want_clusters:
-        ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
-        for h in range(4): self._write_u64(ct, X280_RESET_VEC_HI + h * 8, base)
+    # Release reset at 200 MHz. Warm harts resume through the resident RNMI trampoline.
+    self._slew_pll4(200 if cold_mask else 1750)
+    for cid in want_clusters:
+      ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
+      if cold_mask & (1 << (4 + cid)):
+        self.write32(ct, X280_CCACHE_WAYEN, 15)
+        if (self.read32(ct, X280_CCACHE_WAYEN) & 0xF) != 15:
+          raise RuntimeError(f"{self.name}: L2CPU C{cid} WayEnable=15 did not commit")
+        self.at(ct, X280_SCRATCH_HI)[:len(padded_rnmi)] = padded_rnmi
+        self.write32(ct, X280_SCRATCH_HI + 0x3C, 0)
+        for h in range(4):
+          self._write_u64(ct, X280_RNMI_VEC_HI + h * 16, X280_SCRATCH_PA)
+          self._write_u64(ct, X280_RNMI_VEC_HI + h * 16 + 8, X280_SCRATCH_PA)
+      for h in range(4): self._write_u64(ct, X280_RESET_VEC_HI + h * 8, base)
     self._x280_clusters = [X280_CLUSTERS[cid] for cid in want_clusters]
 
-    # Load Aux clusters (1, 2, 3) code + mailbox seeds
+    # Load unified position-independent x280.bin onto Aux clusters (1, 2, 3) + mailbox seeds.
     aux_mask = 0
     for cid in want_clusters:
       if cid == 0: continue
       ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
-      self.at(ct, base, "B")[:len(padded_aux)] = padded_aux
-      mb = base + 0x10000
+      self.at(ct, base, "B")[:len(padded_fw)] = padded_fw
+      mb = base + abi.X280_AUX_MB_OFF
       self.at(ct, mb, "B")[:64] = struct.pack("<4I", 0, cid, X280_CLUSTER_LOCAL_BANKS[cid], self.grid.banks) + bytes(48)
-      self.at(ct, base + 0x10100, "B")[:64] = bytes(64)  # zero OobCtrl so Harts 1..3 start cleanly idle!
+      self.at(ct, base + 0x10100, "B")[:64] = bytes(64)  # zero OobCtrl so Harts 1..3 start idle.
       aux_mask |= (1 << cid)
 
-    # Zero Cluster 0 CP/DMA headers (cp.abi=0 so Harts 1..3 wait for Hart 0's init!) and seed config
-    win.mv[abi.X280_CP_STATE_OFF:abi.X280_CP_STATE_OFF + 0x200] = bytes(0x200)
+    # Clear C0's mailbox cluster_id (=0) and ready word before releasing harts.
+    win.mv[abi.X280_AUX_MB_OFF:abi.X280_AUX_MB_OFF + 64] = bytes(64)
+    win.mv[abi.X280_CTRL_OFF:abi.X280_CTRL_OFF + 64] = bytes(64)
     stats_mv = win.view(abi.X280_STATS_OFF, 224, fmt="I").mv
     stats_mv[7] = len(self.workers)       # n_workers
     stats_mv[8] = self.grid.banks         # n_banks
     stats_mv[10] = 1                      # prof_enable
     stats_mv[52] = aux_mask               # aux_mask (offset 208 = 52 * 4)
-    stats_mv[53] = 0                      # aux_lock
-    padded_fw = x280_img + bytes((-len(x280_img)) & 3)
     win.mv[:len(padded_fw)] = padded_fw
 
-    # Release cold clusters from reset, and unpark warm clusters!
+    # Release cold clusters from reset, and unpark warm clusters.
     if cold_mask:
       self.write32(ARC, L2CPU_RESET_REG, rst | cold_mask)
     for cid in warm_clusters:
       self.write32(X280_CLUSTERS[cid], X280_RNMI_TRIG_HI, 0x0)
 
-    # Wait for Cluster 0 CP+DMA and all Aux clusters to report ready!
-    cp_hdr = win.view(abi.X280_CP_STATE_OFF, 0x40, fmt="I").mv
-    dma_hdr = win.view(abi.X280_DMA_STATE_OFF, 0x40, fmt="I").mv
-    until(f"{self.name} X280 CP+DMA boot", lambda: (cp_hdr[8] == 1 and dma_hdr[8] == 1) or None, 5.0, step=0.001)
-    if cp_hdr[9] != abi.FW_ABI_VERSION or dma_hdr[9] != abi.FW_ABI_VERSION:
-      raise RuntimeError("X280 firmware ABI mismatch: run make -C fw")
+    hdr = win.view(abi.X280_CTRL_OFF, 0x40, fmt="I").mv
+    until(f"{self.name} X280 boot", lambda: hdr[8] == 1, 5.0, step=0.001)
     for cid in want_clusters:
       if cid == 0: continue
-      ct, mb = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid] + 0x10000
-      until(f"{self.name} X280 Aux C{cid} boot", lambda ct=ct, mb=mb: self.read32(ct, mb) == 1 or None, 5.0, step=0.001)
+      ct, mb = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid] + abi.X280_AUX_MB_OFF
+      until(f"{self.name} X280 Aux C{cid} boot", lambda ct=ct, mb=mb: self.read32(ct, mb) == 1, 5.0, step=0.001)
     if cold_mask:
       self._slew_pll4(1750)
       stats_mv[6] = (self.telemetry(TAG_L2CPUCLK0) * 1000) if TAG_L2CPUCLK0 in self.telemetry_table else 1750000
 
   def x280_stats(self) -> dict[str, int | float]:
-    """Read live X280 CQ, DMA, sampler, and cycle-breakdown counters directly from coherent L3."""
-    if self._x280_win is None: return {}
+    """Read live X280 dispatch, copy, sampler, and cycle-breakdown counters directly from coherent L3."""
     raw = bytes(self._x280_win.mv[abi.X280_STATS_OFF:abi.X280_STATS_OFF + 208])
     u32s = struct.unpack_from("<12I", raw, 0)
     u64s = struct.unpack_from("<6Q", raw, 48)
@@ -335,8 +309,7 @@ class Card:
     }
 
   def x280_profile(self, limit:int=256) -> list[dict[str, int | float]]:
-    """Read recent hardware profiler events recorded by X280 CQ/DMA (20 ns mtime resolution)."""
-    if self._x280_win is None: return []
+    """Read recent hardware profiler events recorded by X280 (20 ns mtime resolution)."""
     head = int(self._x280_win.view(abi.X280_STATS_OFF + 36, 4, fmt="I").mv[0])
     n = min(head, abi.X280_PROF_CAP, limit)
     out = []
@@ -346,33 +319,16 @@ class Card:
       out.append({"seq": seq, "opcode": op, "start_us": t0 / 50.0, "dur_us": (t1 - t0) / 50.0, "aux0": aux0, "aux1": aux1})
     return out
 
-  def _boot(self):
-    self.write32(self.all_tiles, SOFT_RESET, RESET_ALL | RESET_HOLD)
-    if self._x280_win is not None:
-      self._boot_x280()
-    else:
-      for core, imgs in ((self.dma, ((abi.QUEUE_FW_BASE, abi.load_fw("dma0.bin")), (abi.DMA_NCRISC_BASE, abi.load_fw("dma1.bin")))),
-                         (self.cp, ((abi.QUEUE_FW_BASE, abi.load_fw("cp.bin")),))):
-        self.at(core, abi.STATE)[:abi.STATE_SIZE] = bytes(abi.STATE_SIZE)
-        self.write32(core, abi.DRAM_BANKS_ADDR, self.grid.banks)
-        for base, img in imgs: self.at(core, base)[:len(img)] = img
-        self.write32(core, 0, _jal(0, abi.QUEUE_FW_BASE))
-        self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
-        self._wait_for(core, abi.READY)
-        if self.read32(core, abi.QUEUE_ABI) != abi.FW_ABI_VERSION: raise RuntimeError("firmware ABI mismatch: run make -C fw")
-    self._boot_workers()
-
   def _boot_workers(self):
-    for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL | RESET_HOLD)
+    from tinybh.autogen.rv32 import jal as _jal
     low = bytearray(abi.WORKER_BASE)
     struct.pack_into("<I", low, 0, _jal(0, abi.WORKER_BASE))
-    struct.pack_into("<I", low, abi.CP_NOC, (self.cp[1] << 6) | self.cp[0])
     struct.pack_into("<I", low, abi.DRAM_BANKS_ADDR, self.grid.banks)
     blob = bytes(low) + abi.load_fw("worker.bin")
-    for w in self.bcast:
-      w.mv[:4] = blob[:4]
-      w.mv[abi.CP_NOC:len(blob)] = blob[abi.CP_NOC:]  # keep ARC throttle word at 0x10; BRISC sets 0x14..0x1f
-    for r in self.rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
+    w = self.at(self.all_tiles, 0)
+    w.mv[:4] = blob[:4]
+    w.mv[abi.NCRISC_GO:len(blob)] = blob[abi.NCRISC_GO:]  # keep ARC throttle at 0x10
+    self.write32(self.all_tiles, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
     for w in self.workers: self._wait_for(w, abi.WORK_READY)
 
   def trained_eth(self) -> dict[int, tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -396,7 +352,6 @@ class Card:
     self.eriscs[ch] = (core, held)
     self.write32(core, SOFT_RESET, held & ~abi.ERISC_RESET)
     self._wait_for(core, abi.LINK_BOX)
-    if self.read32(core, abi.LINK_BOX + 4) != abi.FW_ABI_VERSION: raise RuntimeError("ERISC firmware ABI mismatch: run make -C fw")
     if len(self.eriscs) == 1: self.configure_exchange([ch])
 
   def configure_exchange(self, channels:list[int] | tuple[int, ...]):
@@ -404,9 +359,8 @@ class Card:
     if not (k := len(channels)): return
     nocs = [(1 << 30) | (1 << 6) | abi.ETH_X[ch] for ch in channels]
     if k == 1:
-      for r in self.rects:
-        self.write32(r, abi.LINK_NOC, nocs[0])
-        self.write32(r, abi.LINK_LINKS, 1)
+      self.write32(self.all_tiles, abi.LINK_NOC, nocs[0])
+      self.write32(self.all_tiles, abi.LINK_LINKS, 1)
     else:
       for cid, w in enumerate(self.workers):
         slot, lane = divmod(cid, k)
@@ -505,26 +459,27 @@ class Card:
     ctl = self.stagectl.host.view(0, 32, fmt="I").mv
     ctl[0] = ctl[4] = abi.STAGE_SLOTS
 
-  def feed_stage(self, feeds):
+  def feed_stage(self, n:int, cin:bool, host_mv:memoryview, off:int, nb:int):
     ctl, stage = self.stagectl.host.view(0, 32, fmt="I").mv, self.stage.host.mv
-    for n, (cin, host_mv, off, nb) in enumerate(feeds, abi.STAGE_SLOTS):
-      self.wait_signal(ctl, (n + 1 - abi.STAGE_SLOTS if cin else n + 1) & 0xffffffff, 4)
-      pos = (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
-      if cin: stage[pos:pos + nb] = host_mv[off:off + nb]
-      else: host_mv[off:off + nb] = stage[pos:pos + nb]
-      ctl[0] = (n + 1) & 0xffffffff
-    self.wait_signal(ctl, (abi.STAGE_SLOTS + len(feeds)) & 0xffffffff, 4)
+    self.wait_signal(ctl, (n + 1 - abi.STAGE_SLOTS if cin else n + 1) & 0xffffffff, 4)
+    pos = (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
+    if cin: stage[pos:pos + nb] = host_mv[off:off + nb]
+    else: host_mv[off:off + nb] = stage[pos:pos + nb]
+    ctl[0] = (n + 1) & 0xffffffff
+
+  def finish_stage(self, count:int):
+    self.wait_signal(self.stagectl.host.view(0, 32, fmt="I").mv, (abi.STAGE_SLOTS + count) & 0xffffffff, 4)
     self.reset_stage()
 
   def _fast_dma_ok(self) -> bool:
-    if self.grid.reserved != 0 or self._closed: return False
+    if self._closed: return False
     nw = min(16, len(self.workers))
     return nw > 0 and all(l >= abi.DATA_BASE + 65536 for l in self.l1_limits[:nw])
 
   def _get_fast_dma_prog(self):
     if (prog := getattr(self, "_fast_dma_prog", None)) is not None: return prog
     from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
-    from tinybh.runtime.graph import Program
+    from tinybh.runtime.abi import Program
     nw, chunk, slots = min(16, len(self.workers)), 16384, 4
     PROD, CONS, shift, smask = abi.KERNEL_CTRL, abi.KERNEL_CTRL + 4, 14, slots - 1
     def build_role(is_write: bool):
@@ -559,73 +514,79 @@ class Card:
     self._fast_dma_prog = prog
     return prog
 
-  def _get_fast_dma_cg(self):
-    if (cg := getattr(self, "_fast_dma_cg", None)) is not None: return cg
-    from tinybh.runtime.graph import Param, Queue
-    q = Queue()
-    q.exec(self, self._get_fast_dma_prog(),
-           [Param("dst", "Q"), Param("src", "Q"), Param("n_chunks", "I")],
-           name="x280_fast_dma")
-    cg = q.compile()
-    self._fast_dma_cg = cg
-    return cg
+  def _fast_dma_mem(self) -> tuple[abi.Program, Mem]:
+    if (cached := getattr(self, "_fast_dma_prog_mem", None)) is not None: return cached
+    prog = self._get_fast_dma_prog()
+    lib = self.alloc_host(len(prog.image))
+    lib.host[:] = prog.image
+    self._fast_dma_prog_mem = (prog, lib)
+    return prog, lib
 
   def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
     mv = memoryview(raw).cast("B")
-    nb, stage, cmd = mv.nbytes if nbytes is None else nbytes, self.stage.host.mv, self._dma_cmd.host.mv
+    nb, stage = mv.nbytes if nbytes is None else nbytes, self.stage.host.mv
+    if not 0 <= nb <= mv.nbytes: raise ValueError("copy exceeds host buffer")
     self.sync()
     if not nb: return
-    # Fast path on X280 (0 reserved cores): dispatch 16-worker on-demand Tensix DMA burst (~57 GB/s PCIe!)
+    # Pipeline host staging memcpy with 16-worker Tensix DMA across STAGE_SLOTS pinned slots.
     if nb >= 256 * 1024 and (addr & 63) == 0 and self._fast_dma_ok():
-      cg = self._get_fast_dma_cg()
-      bulk_total = nb & ~16383
-      win = abi.STAGE_SLOTS * abi.STAGE_CHUNK  # 4 MiB pinned stage buffer
-      for off in range(0, bulk_total, win):
-        take = min(win, bulk_total - off)
-        if cin: stage[:take] = mv[off:off + take]
-        cg.run({"dst": addr + off if cin else self.stage.addr,
-                "src": self.stage.addr if cin else addr + off,
-                "n_chunks": take // 16384}, wait=True)
-        if not cin: mv[off:off + take] = stage[:take]
-      rem = nb - bulk_total
-      if rem:
-        self.copy_host(cin, addr + bulk_total, mv[bulk_total:nb], rem)
+      prog, lib = self._fast_dma_mem()
+      bulk_total, n_slots, slot_sz = nb & ~16383, abi.STAGE_SLOTS, abi.STAGE_CHUNK
+      def launch(dst:int, src:int, take:int) -> int:
+        cmd = struct.pack("<IIQIIQQQI12x", abi.PKT_EXEC, 24, lib.addr, len(prog.image), 0, prog.pid, dst, src, take // 16384)
+        return self.submit(0, memoryview(cmd))
+      if cin:
+        seqs = [0] * n_slots
+        for k, off in enumerate(range(0, bulk_total, slot_sz)):
+          s, take = k % n_slots, min(slot_sz, bulk_total - off)
+          if seqs[s]: self.wait_signal(self.tl, seqs[s], 0)
+          pos = s * slot_sz
+          stage[pos:pos + take] = mv[off:off + take]
+          seqs[s] = launch(addr + off, self.stage.addr + pos, take)
+        if (rem := nb - bulk_total):
+          s = (bulk_total // slot_sz) % n_slots
+          if seqs[s]: self.wait_signal(self.tl, seqs[s], 0)
+          pos = s * slot_sz
+          stage[pos:pos + rem] = mv[bulk_total:nb]
+          self.submit(0, memoryview(struct.pack("<IIQQI4x", abi.PKT_COPY, 0, addr + bulk_total, self.stage.addr + pos, rem)))
+        self.sync()
+      else:
+        chunks = [(off, min(slot_sz, bulk_total - off)) for off in range(0, bulk_total, slot_sz)]
+        pending: collections.deque[tuple[int, int, int, int]] = collections.deque()
+        def issue(k:int):
+          off, take = chunks[k]
+          pos = (k % n_slots) * slot_sz
+          pending.append((launch(self.stage.addr + pos, addr + off, take), pos, off, take))
+        nxt = min(n_slots, len(chunks))
+        for k in range(nxt): issue(k)
+        while pending:
+          seq, pos, off, take = pending.popleft()
+          self.wait_signal(self.tl, seq, 0)
+          mv[off:off + take] = stage[pos:pos + take]
+          if nxt < len(chunks):
+            issue(nxt)
+            nxt += 1
+        if (rem := nb - bulk_total):
+          self.submit(0, memoryview(struct.pack("<IIQQI4x", abi.PKT_COPY, 0, self.stage.addr, addr + bulk_total, rem)))
+          self.sync()
+          mv[bulk_total:nb] = stage[:rem]
       return
-    if nb <= abi.STAGE_CHUNK:
-      seq = (int(self.tl[1]) + 1) & 0xffffffff
-      if cin: stage[:nb] = mv[:nb]
-      cmd[:4 * abi.PKT_SIZE] = bytes(4 * abi.PKT_SIZE)
-      struct.pack_into("<IIQQI", cmd, 0, abi.PKT_COPY, 0, addr if cin else self.stage.addr, self.stage.addr if cin else addr, nb)
-      struct.pack_into("<IIIII", cmd, abi.PKT_SIZE, abi.PKT_SIGNAL, abi.SYNC_LOCAL, abi.QUEUE_TL, 0, seq)
-      struct.pack_into("<IIIII", cmd, 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, abi.QUEUE_TL, self.cp_hi, seq)
-      struct.pack_into("<IIQI", cmd, 3 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.timeline.addr, seq)
-      self.copy_q.submit(self._dma_cmd.addr, 4 * abi.PKT_SIZE)
-      self.tl[1] = seq
+    # Synchronous copies can reuse the entire pinned stage between submissions.
+    for off in range(0, nb, stage.nbytes):
+      take = min(nb - off, stage.nbytes)
+      if cin: stage[:take] = mv[off:off + take]
+      dst, src = (addr + off, self.stage.addr) if cin else (self.stage.addr, addr + off)
+      cmd = struct.pack("<IIQQI4x", abi.PKT_COPY, 0, dst, src, take)
+      self.submit(0, memoryview(cmd))
       self.sync()
-      if not cin: mv[:nb] = stage[:nb]
-      return
-    win = 32 * abi.STAGE_CHUNK
-    for base in range(0, nb, win):
-      chunk_nb, seq, pos, feeds = min(win, nb - base), (int(self.tl[1]) + 1) & 0xffffffff, 0, []
-      for off in range(0, chunk_nb, abi.STAGE_CHUNK):
-        n, take = abi.STAGE_SLOTS + len(feeds), min(abi.STAGE_CHUNK, chunk_nb - off)
-        slot = self.stage.addr + (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
-        cmd[pos:pos + 3 * abi.PKT_SIZE] = bytes(3 * abi.PKT_SIZE)
-        struct.pack_into("<IIQI", cmd, pos, abi.PKT_WAIT, 0, self.stagectl.addr, (n + 1 if cin else n + 1 - abi.STAGE_SLOTS) & 0xffffffff)
-        struct.pack_into("<IIQQI", cmd, pos + abi.PKT_SIZE, abi.PKT_COPY, 0,
-                         addr + base + off if cin else slot, slot if cin else addr + base + off, take)
-        struct.pack_into("<IIQI", cmd, pos + 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.stagectl.addr + 16, (n + 1) & 0xffffffff)
-        pos += 3 * abi.PKT_SIZE
-        feeds.append((cin, mv, base + off, take))
-      cmd[pos:pos + 3 * abi.PKT_SIZE] = bytes(3 * abi.PKT_SIZE)
-      struct.pack_into("<IIIII", cmd, pos, abi.PKT_SIGNAL, abi.SYNC_LOCAL, abi.QUEUE_TL, 0, seq)
-      struct.pack_into("<IIIII", cmd, pos + abi.PKT_SIZE, abi.PKT_SIGNAL, 0, abi.QUEUE_TL, self.cp_hi, seq)
-      struct.pack_into("<IIQI", cmd, pos + 2 * abi.PKT_SIZE, abi.PKT_SIGNAL, 0, self.timeline.addr, seq)
-      pos += 3 * abi.PKT_SIZE
-      self.copy_q.submit(self._dma_cmd.addr, pos)
-      self.tl[1] = seq
-      self.feed_stage(feeds)
-      self.sync()
+      if not cin: mv[off:off + take] = stage[:take]
+
+  def submit(self, addr:int, cmd:memoryview) -> int:
+    """Publish one stream. X280 writes its sequence to pinned memory after all packets finish."""
+    seq = (int(self.tl[1]) + 1) & 0xffffffff
+    self.ring.submit(addr, cmd, seq)
+    self.tl[1] = seq
+    return seq
 
   def wait_signal(self, mv, value:int, idx:int=0):
     until("signal", lambda: ((int(mv[idx]) - value) & 0xffffffff) < 0x80000000, self.timeout_s, on_timeout=self.on_hang)
@@ -634,7 +595,7 @@ class Card:
     self.wait_signal(self.tl, int(self.tl[1]), 0)
 
   def hang_report(self, *, max_workers:int=8) -> str:
-    """Inspect CP, DMA, and worker L1 status registers to format a diagnostic hang report."""
+    """Inspect X280 and worker L1 status registers to format a diagnostic hang report."""
     errors = 0
     def read(core, addr:int) -> int|None:
       nonlocal errors
@@ -645,19 +606,12 @@ class Card:
     def fmt(v): return "?" if v is None else str(v) if v < 10 else hex(v)
     def fields(st): return " ".join(f"{k}={fmt(v)}" for k, v in st.items())
     lines = ["Blackhole hang snapshot"]
-    if self._x280_win is not None:
-      cp_h = self._x280_win.view(abi.X280_CP_STATE_OFF, 0x30, fmt="I").mv
-      dm_h = self._x280_win.view(abi.X280_DMA_STATE_OFF, 0x30, fmt="I").mv
-      st = self.x280_stats()
-      cols = [hex(int(self._x280_win.view(abi.X280_COL_DONE_OFF + 16 * i, 4, fmt="I").mv[0])) for i in range(self.grid.cols)]
-      lines += [f"  X280 CP  (8,3) WPTR={cp_h[0]} RPTR={cp_h[1]} TL={cp_h[2]} SYNC={cp_h[3]} READY={cp_h[8]} exec={st['cp_exec_count']} work_done={st['cp_work_done']}",
-                f"  X280 DMA (8,3) WPTR={dm_h[0]} RPTR={dm_h[1]} TL={dm_h[2]} SYNC={dm_h[3]} READY={dm_h[8]} copies={st['dma_copy_count']} bytes={st['dma_bytes']}",
-                f"  X280 col_done: {' '.join(cols)} traps={st['traps']}"]
-    else:
-      for name, core, counters in (("CP", self.cp, ("CP_WORK_DONE", "CP_PROG_COUNT", "CP_CODE_GEN")),
-                                   ("DMA", self.dma, ("DMA_COPY_GO", "DMA_COPY_DONE", "DMA_PIPE_PROD", "DMA_PIPE_CONS"))):
-        lines += [f"  {name} {core} {fields({k: read(core, a) for k, a in (('WPTR', abi.WPTR), ('RPTR', abi.WPTR + 4), ('READY', abi.READY))})}",
-                  "    " + fields({k: read(core, getattr(abi, k)) for k in counters})]
+    hdr = self._x280_win.view(abi.X280_CTRL_OFF, 0x30, fmt="I").mv
+    st = self.x280_stats()
+    cols = [hex(int(self._x280_win.view(abi.X280_COL_DONE_OFF + 16 * i, 4, fmt="I").mv[0])) for i in range(self.grid.cols)]
+    lines += [f"  X280 {abi.X280_TILE} WPTR={hdr[0]} RPTR={hdr[1]} READY={hdr[8]} timeline={self.tl[0]}/{self.tl[1]}",
+              f"  exec={st['cp_exec_count']} work_done={st['cp_work_done']} copies={st['dma_copy_count']} bytes={st['dma_bytes']}",
+              f"  col_done: {' '.join(cols)} traps={st['traps']}"]
     status = (("WORK_READY", abi.WORK_READY), ("STEP_EPOCH", abi.STEP_EPOCH), ("NCRISC_GO", abi.NCRISC_GO),
               ("TRISC_BOOT", abi.TRISC_BOOT), ("SOFT_RESET", SOFT_RESET))
     idle, stuck, unknown = 0, [], []
@@ -713,11 +667,10 @@ class NullCard(Card):
   def __init__(self, index:int=0, grid:Grid|None=None):
     from tinybh.runtime.grid import detect_grid
     self.index, self.name, self.grid = index, f"NULL:{index}" if index else "NULL", grid or detect_grid()
-    self.workers, self.cp, self.dma = list(self.grid.worker_coords()), self.grid.cp_coord, self.grid.dma_coord
+    self.workers = list(self.grid.worker_coords())
     self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=abi.DRAM_BASE, block_size=self.grid.banks * abi.DRAM_PAGE)
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred, self._next_host = {}, None, {}, collections.deque(), 0x10000
-    self.compute = self.copy_q = self
-    self.exchange_peer, self.cp_sync, self.dma_sync, self._closed = None, 0, 0, False
+    self.exchange_peer, self._closed, self._x280_win, self._viz_oob = None, False, None, None
     self.timeline = self.alloc_host(16)
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv
     self.stage, self.stagectl = self.alloc_host(16), self.alloc_host(32)
@@ -726,10 +679,13 @@ class NullCard(Card):
     return Mem(self, addr, nbytes, "host", _NullMem(nbytes))
   def pin(self, va:int, size:int) -> int: return va
   def unpin(self, va:int, size:int): pass
-  def submit(self, cmd_addr:int, nbytes:int, cmd_mv=None): pass
+  def submit(self, addr:int, cmd:memoryview) -> int:
+    self.tl[1] = (self.tl[1] + 1) & 0xffffffff
+    return self.tl[1]
   def wait_signal(self, mv, val:int, idx:int=0): pass
   def sync(self): self.tl[0] = self.tl[1]
-  def feed_stage(self, feeds): pass
+  def feed_stage(self, *args): pass
+  def finish_stage(self, count:int): pass
   def copy_host(self, cin:bool, addr:int, raw:bytes|bytearray|memoryview, nbytes:int|None=None):
     if not cin: raise RuntimeError("no copyout on NULL")
   def trained_eth(self) -> dict: return {}

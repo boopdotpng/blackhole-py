@@ -99,7 +99,7 @@ class Cluster:
 
 _cards: dict[int, Card] = {}
 _null_cards: dict[int, NullCard] = {}
-_cluster: Cluster | None = None
+_clusters: dict[bool, Cluster] = {}  # Keep NULL and hardware topologies independent.
 
 def get_card(idx:int|str|Card=0) -> Card:
   """Return the cached `Card` (or `NullCard` under `NULL=1` / `'NULL:i'`) for device index or string `idx`."""
@@ -115,25 +115,25 @@ def get_card(idx:int|str|Card=0) -> Card:
 def pcie_pair(src:Card, dst:Card) -> Cluster: return Cluster([src, dst], eth=False)
 
 def ensure_cluster(cards:tuple[Card, ...]|list[Card]) -> Cluster:
-  global _cluster
-  if _cluster is not None and all(c in _cluster.cards for c in cards): return _cluster
+  null = isinstance(cards[0], NullCard)
+  cluster = _clusters.get(null)
+  if cluster and all(c in cluster.cards for c in cards): return cluster
   if len(cards) > 1 and all(hasattr(c, "trained_eth") for c in cards):
-    _cluster = Cluster(list(dict.fromkeys([*(_cluster.cards if _cluster else ()), *cards])))
-    return _cluster
+    _clusters[null] = Cluster(list(dict.fromkeys([*(cluster.cards if cluster else ()), *cards])))
+    return _clusters[null]
   return pcie_pair(cards[0], cards[1])
 
 def get_cluster(n:int|None=None) -> Cluster:
-  """Return the process-wide default `Cluster` (initializing at least `n` cards when specified)."""
-  global _cluster
-  if _cluster is None or (n is not None and len(_cluster.cards) < n):
-    _cluster = Cluster(n)
-  return _cluster
+  """Return the default cluster for the current device mode, initializing at least n cards."""
+  null = bool(NULL)
+  if null not in _clusters or (n is not None and len(_clusters[null]) < n):
+    _clusters[null] = Cluster(n)
+  return _clusters[null]
 
 def _cleanup():
-  global _cluster
-  for obj in ([_cluster] if _cluster is not None else []) + list(_cards.values()):
+  for obj in (*_clusters.values(), *_cards.values()):
     with contextlib.suppress(Exception): obj.close()
-  _cluster = None
+  _clusters.clear()
   _cards.clear()
 
 atexit.register(_cleanup)

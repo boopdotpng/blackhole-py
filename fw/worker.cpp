@@ -1,7 +1,7 @@
 // Unified resident worker firmware (all 5 RISCs) + NoC library jump table at WORKER_BASE (0x200).
 #include "noc.hpp"
 
-// Jump table at 0x200 (each `j` is 4 bytes in rv32im); ABI version word at +0x1C.
+// Jump table at 0x200 (each `j` is 4 bytes in rv32im).
 __asm__(".section .entry, \"ax\", @progbits\n"
         "j _brisc_boot\n"            // 0x200: boot
         "j fw_wait\n"                // 0x204: FW_WAIT
@@ -10,7 +10,6 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "j fw_send\n"                // 0x210: FW_SEND
         "j fw_dma\n"                 // 0x214: FW_DMA
         "j fw_exchange\n"            // 0x218: FW_EXCHANGE
-        ".word " STR(FW_ABI_WORD) "\n"         // 0x21C: FW_ABI_VERSION (WORKER_ABI_OFF)
         "_brisc_boot:  " SET_SP(STACK_TOP)       "j brisc_main\n"
         "brisc_ret:    " SET_SP(STACK_TOP)       "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP)       "j ncrisc_main\n"
@@ -49,7 +48,7 @@ INLINE const DispatchSlot *slot_ptr(u32 ep) {
 void tensix_idle(u32 i) { fence(); readback(pcbuf(i)); }
 
 // Posted 4-byte write to X280 coherent L3 (addr_hi = X280_ADDR_HI, 16B-aligned src & dst).
-INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo, u32 cp_coord) {
+INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo) {
   write32(stage_addr, val);
   readback(stage_addr);
   auto *c = cmd_buf(niu, WRITE_BUF);
@@ -59,7 +58,7 @@ INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo, u32 cp_coo
   c->targ.lo = stage_addr;
   c->ret.lo = dst_lo;
   c->ret.mid = X280_ADDR_HI;
-  c->ret.coord = cp_coord;
+  c->ret.coord = X280_NOC;
   c->at_len_be = 4u;
   c->cmd_ctrl = 1;
   while (noc_ctrl_busy(niu, WRITE_BUF)) {}
@@ -127,10 +126,8 @@ INLINE u32 new_code(const DispatchSlot *slot, u32 last) {
 
 COLD void set_column(u32 active) {
   u32 x = read32(CORE_X), y = read32(CORE_Y), n = min_v(active - x * GRID_ROWS, GRID_ROWS), right = x >= 7;
-  bool x280_cp = read32(CP_NOC) == ((3u << 6) | 8u);
-  u32 lead = (!x280_cp && right) ? min_v(n, GRID_ROWS - 2) - 1 : n - 1;
-  u32 lead_niu = x280_cp ? right : !right;
-  write_words(COL_NIU, y == lead ? lead_niu : (y > lead), n,
+  u32 lead = n - 1;
+  write_words(COL_NIU, y == lead && right, n,
               y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)), active);
 }
 INLINE void column(const DispatchSlot *slot) {
@@ -273,17 +270,11 @@ NORETURN ncrisc_next() {
   q_reset(1);
   u32 slot_addr = read32(THIS_SLOT);
   if (slot_addr && !read32(COL_LEADER)) {
-    u32 others = read32(COL_MEMBERS) - 1, cp = read32(CP_NOC), ep;
+    u32 others = read32(COL_MEMBERS) - 1, ep;
     WAIT_FAST((ep = read32(COL_SELF)) != 0);
     write32(COL_SELF, 0);
-    if (cp == ((3u << 6) | 8u)) {
-      WAIT_FAST(read32(COL_DONE) == others);
-      x280_notify(read32(COL_NIU), WRITE_STAGE, ep, X280_COL_DONE_LO + read32(CORE_X) * 16u, cp);
-    } else {
-      volatile u32 *fire = arm(CP_WORK_DONE, cp);
-      WAIT_FAST(read32(COL_DONE) == others);
-      *fire = 1;
-    }
+    WAIT_FAST(read32(COL_DONE) == others);
+    x280_notify(read32(COL_NIU), WRITE_STAGE, ep, X280_COL_DONE_LO + read32(CORE_X) * 16u);
     write32(COL_DONE, 0);
     fence();
     noc_forget();

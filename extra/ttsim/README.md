@@ -31,6 +31,5 @@ make -C extra/ttsim/fw
 Then pass the `.so` path via `TTSIM`:
 
 ```bash
-TTSIM=/path/to/ttsim/src/_out/release_bh/libttsim.so python3 -m unittest -v extra/ttsim/test_ttsim.py
 TTSIM=/path/to/ttsim/src/_out/release_bh/libttsim.so python3 -m examples.gdn --check
 ```

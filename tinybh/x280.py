@@ -1,32 +1,38 @@
-"""Zero-overhead X280 L2CPU DSL hooks (`bh.x280.sample`, `X280Sampler`, `stats`, `profile`).
-
-Enqueues `PKT_CPU_CALL` packets directly inside the `Queue` compute stream so the X280
-Command Processor executes sampling / post-processing immediately upon Tensix kernel completion
-with ~5 ns dispatch latency and zero logits PCIe copy.
-"""
+"""On-device sampling, command statistics and out-of-band X280 worker profiling."""
 from __future__ import annotations
 import collections
 import contextlib
 import struct
+import warnings
 from typing import Any, Sequence
 import numpy as np
-from tinybh.dtype import dtypes
+from tinygrad.dtype import dtypes
+from tinybh.helpers import round_up
 from tinybh.runtime import abi
-from tinybh.runtime.card import Card, Mem, NullCard, X280_CLUSTER_BASES, X280_CLUSTERS, until
-from tinybh.runtime.graph import Param, Queue, _capture
+from tinybh.runtime.buffer import Buffer
+from tinybh.runtime.card import Card, Mem, NullCard, X280_CLUSTER_BASES, X280_CLUSTERS, TLB_SIZE, until
+from tinybh.runtime.graph import Param, Queue, _capture, _var_info
 
-# Exact layout of fw/x280_sampler.hpp `SampleArgs` (96 bytes):
-#   Q logits_addr, I vocab_size, I dtype(0=bf16,1=f32), I face_stride, I top_k,
-#   f temperature, f top_p, f min_p, f rep_penalty, f pres_penalty, f freq_penalty,
-#   Q history_addr, I history_len, I bias_len, Q bias_addr, Q rng_seed, I rng_flags, I out_stride, Q out_addr
-_SAMPLE_FMT = "<QIIIIffffffQIIQQIIQ"
-assert struct.calcsize(_SAMPLE_FMT) == 96
+# Exact layout of fw/x280_sampler.hpp `SampleArgs` (88 bytes, cross-checked by fw/verify.py).
+_SAMPLE_FIELDS = (
+  ("logits_addr", "Q"), ("logits_addr1", "Q"), ("history_addr", "Q"), ("bias_addr", "Q"), ("rng_seed", "Q"),
+  ("vocab_size", "I"), ("split_vocab", "I"), ("mode", "I"), ("top_k", "I"), ("history_len", "I"), ("bias_len", "I"),
+  ("temperature", "f"), ("top_p", "f"), ("min_p", "f"), ("rep_penalty", "f"), ("pres_penalty", "f"), ("freq_penalty", "f"),
+)
+_SAMPLE_FMT = "<" + "".join(fmt for _, fmt in _SAMPLE_FIELDS)
+assert struct.calcsize(_SAMPLE_FMT) == abi.SAMPLE_ARG_BYTES
+
+
+def sample_mode(dtype: int = 0, face_stride: int = 0, raw_u01: bool = False) -> int:
+  return (abi.SAMPLE_F32 if dtype else 0) | (abi.SAMPLE_RAW_U01 if raw_u01 else 0) | ((int(face_stride) & 0x1FF) << 8)
 
 
 def pack_sample_args(
   logits_addr: int,
   vocab_size: int,
   *,
+  logits_addr1: int = 0,
+  split_vocab: int = 0,
   dtype: int = 0,
   face_stride: int = 0,
   top_k: int = 0,
@@ -42,23 +48,31 @@ def pack_sample_args(
   bias_len: int = 0,
   rng_seed: int = 0,
   rng_flags: int = 0,
-  out_stride: int = 0,
-  out_addr: int = 0,
 ) -> bytes:
+  mode = sample_mode(dtype, face_stride, bool(rng_flags & 1))
   return struct.pack(
     _SAMPLE_FMT,
-    int(logits_addr), int(vocab_size), int(dtype), int(face_stride), int(top_k),
+    int(logits_addr), int(logits_addr1), int(history_addr), int(bias_addr), int(rng_seed) & 0xFFFFFFFFFFFFFFFF,
+    int(vocab_size), int(split_vocab), int(mode), int(top_k), int(history_len), int(bias_len),
     float(temperature), float(top_p), float(min_p),
     float(rep_penalty), float(pres_penalty), float(freq_penalty),
-    int(history_addr), int(history_len), int(bias_len), int(bias_addr),
-    int(rng_seed) & 0xFFFFFFFFFFFFFFFF, int(rng_flags), int(out_stride), int(out_addr),
   )
 
 
-def _infer_logits_spec(buf: Any) -> tuple[Mem, int, int, int]:
+def _scalar_arg(v: Any, fmt: str) -> Any:
+  if isinstance(v, Param): return v
+  if (vi := _var_info(v)) is not None:
+    vname, vmin, vmax, uval = vi
+    return Param(vname, fmt, bounds=(vmin, vmax)) if uval is None else (fmt, uval)
+  if fmt == "Q": return ("Q", int(v) & 0xFFFFFFFFFFFFFFFF)
+  return (fmt, float(v) if fmt == "f" else int(v))
+
+
+def _infer_logits_spec(buf: Any, vocab_size: int | None, *, warn: bool = True) -> tuple[Mem, int, int, int]:
   """Extract `(mem, vocab_size, dtype_code, face_stride)` from a `tinybh.Buffer`."""
   mem = buf.mem
-  assert mem is not None, "x280.sample requires a live Buffer (not symbolic)"
+  if mem is None or mem.space == "l1": raise ValueError("x280.sample requires host or DRAM logits")
+  mem.check(_capture.get())
   if buf.dtype is dtypes.bf16: dt = 0
   elif buf.dtype is dtypes.f32: dt = 1
   else: raise ValueError(f"x280.sample supports bf16/f32 logits, got {buf.dtype}")
@@ -66,13 +80,9 @@ def _infer_logits_spec(buf: Any) -> tuple[Mem, int, int, int]:
   shape = buf.shape
   face = getattr(buf, "face", None)
   if face is None:
-    # ROW_MAJOR contiguous
-    vocab = int(np.prod(shape))
-    stride = 0
+    vocab, stride = int(np.prod(shape)), 0
   else:
     fh, fw = face
-    # Contiguous 1x16 faces (e.g. (1, V) or (N, 1, 16)): total valid elements = prod(valid or shape).
-    # Padded 16x16 faces with row-0 logits: row length = valid[-1] or prod(shape[:-2])*shape[-1], strided by fh*fw.
     if fh == 1:
       vocab = int(np.prod(valid)) if valid is not None else int(np.prod(shape))
       stride = 0
@@ -80,49 +90,123 @@ def _infer_logits_spec(buf: Any) -> tuple[Mem, int, int, int]:
       lead = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
       vocab = int(valid[-1]) if valid is not None else lead * int(shape[-1])
       stride = int(fh * fw)
-  return mem, vocab, dt, stride
+      if warn:
+        warnings.warn(
+          f"x280.sample received padded {fh}x{fw} logits (face_stride={stride}, 16x slower scalar path); "
+          "output 1D/1x16 faces (`g.dram(V)` or `(..., 1, 16)`) or `layout=bh.ROW_MAJOR` for the 16-hart RVV fast path",
+          UserWarning, stacklevel=3,
+        )
+  n = vocab if vocab_size is None else int(vocab_size)
+  if not 0 < n <= min(vocab, abi.X280_MAX_VOCAB):
+    raise ValueError(f"invalid X280 vocabulary size {n} for {vocab} logits (limit {abi.X280_MAX_VOCAB})")
+  return mem, n, dt, stride
+
+
+def _prepare_shards(q: Queue, logits: Any, vocab_size: int | None) -> tuple[Card, Mem, Mem | None, int, int, int, int, tuple[Mem, ...]]:
+  """Resolve 1-shard, same-card 2-shard, or 2-card (TP=2) sharded logits onto `card0`."""
+  bufs = tuple(logits) if isinstance(logits, (list, tuple)) else (logits,)
+  if not bufs: raise ValueError("x280.sample requires at least one logits buffer")
+  specs = [_infer_logits_spec(b, None) for b in bufs]
+  dt, stride = specs[0][2], specs[0][3]
+  if any(s[2] != dt or s[3] != stride for s in specs[1:]):
+    raise ValueError("all logits shards must have matching dtype and face_stride")
+  total_avail = sum(s[1] for s in specs)
+  vsize = total_avail if vocab_size is None else int(vocab_size)
+  if not 0 < vsize <= min(total_avail, abi.X280_MAX_VOCAB):
+    raise ValueError(f"invalid X280 vocabulary size {vsize} for {total_avail} logits (limit {abi.X280_MAX_VOCAB})")
+  card = specs[0][0].card
+  elem = 4 if dt else 2
+
+  if len(specs) == 1 or vsize <= specs[0][1]:
+    m0 = specs[0][0]
+    return card, m0, None, vsize, 0, dt, stride, (m0,)
+
+  if len(specs) == 2:
+    (m0, n0, _, _), (m1, _, _, _) = specs
+    if m1.card is card:
+      return card, m0, m1, vsize, n0, dt, stride, (m0, m1)
+    # 2-card TP=2: stream shard 1 onto card 0 (TT-link Ethernet or PCIe ring) inside the same Queue.
+    nb = min(m1.nbytes, round_up((vsize - n0) * elem, 64)) if stride == 0 else m1.nbytes
+    recv = q._alloc_dram(card, nb)
+    q.copy(recv, m1, nbytes=nb, name="x280_logits_gather")
+    return card, m0, recv, vsize, n0, dt, stride, (m0, recv)
+
+  # General N>2 shards: gather into one contiguous DRAM staging buffer on card 0.
+  if stride != 0: raise ValueError("multi-shard (>2) x280.sample requires contiguous 1x16 or ROW_MAJOR logits")
+  full = q._alloc_dram(card, round_up(vsize * elem, 64))
+  rem, off = vsize, 0
+  for m, n, _, _ in specs:
+    if rem <= 0: break
+    take = min(rem, n)
+    nb = take * elem
+    q.copy(full.view(off, nb), m, nbytes=nb, name="x280_logits_gather")
+    off += nb; rem -= take
+  return card, full, None, vsize, 0, dt, 0, (full,)
 
 
 def sample(
   logits: Any,
   *,
   vocab_size: int | None = None,
-  temperature: float = 0.0,
-  top_k: int = 0,
-  top_p: float = 1.0,
-  min_p: float = 0.0,
-  rep_penalty: float = 1.0,
-  pres_penalty: float = 0.0,
-  freq_penalty: float = 0.0,
+  temperature: float | Param = 0.0,
+  top_k: int | Param = 0,
+  top_p: float | Param = 1.0,
+  min_p: float | Param = 0.0,
+  rep_penalty: float | Param = 1.0,
+  pres_penalty: float | Param = 0.0,
+  freq_penalty: float | Param = 0.0,
   history: Sequence[int] | None = None,
   logit_bias: dict[int, float] | None = None,
-  seed: int = 0,
+  seed: int | Param = 0,
   rng_u01: float | None = None,
-  out: Mem | None = None,
+  out: Buffer | Mem | str | None = None,
   timed: bool = False,
-) -> int | Mem:
-  """Sample a token directly on the Blackhole X280 L2CPU cores from DRAM logits with zero logits PCIe copy.
+) -> int | Mem | Buffer:
+  """Sample a token directly on the Blackhole X280 L2CPU cores from 1-card or 2-card DRAM logits.
 
-  - Inside a `@bh.jit` / `Queue.capture` block: records a `PKT_CPU_CALL(CPU_OP_SAMPLE)` inline
-    in the compute stream and returns the pinned 4-byte host `Mem` holding the sampled token ID.
-  - Eagerly outside a capture: executes immediately on X280 and returns the sampled `int` token ID.
+  - `logits`: a single `Buffer` or a sequence of vocab-sharded `Buffer`s (same-card or 2-card TP=2).
+  - `out`:
+    - `None`: pinned host `Mem` (eager returns `int`; capture returns the 4-byte host `Mem`).
+    - `"dram"`: allocates and returns a `(1, 16)` `i32` DRAM `Buffer` so the next DSL kernel can
+      read the sampled token directly via `tok_buf.read().scalar(0)` with zero host round-trip.
+    - `Buffer` / `Mem` (host or DRAM): writes the sampled `u32` token directly there.
   """
-  mem, inferred_vocab, dt, stride = _infer_logits_spec(logits)
-  card = mem.card
-  vsize = inferred_vocab if vocab_size is None else int(vocab_size)
-  if isinstance(card, NullCard):
-    return 0
+  q = _capture.get()
+  capturing = q is not None
+  if q is None: q = Queue()
 
-  hist_mem = None
-  hist_len = 0
+  card, m0, m1, vsize, split_v, dt, stride, shard_reads = _prepare_shards(q, logits, vocab_size)
+  if isinstance(card, NullCard):
+    if out == "dram": return Buffer.empty((1, 16), dtypes.i32, device=card)
+    return out if isinstance(out, (Buffer, Mem)) else 0
+
+  out_buf: Buffer | None = None
+  own_out = False
+  if out is None:
+    own_out = True
+    out_mem = card.alloc_host(64)
+  elif out == "dram":
+    out_buf = Buffer.empty((1, 16), dtypes.i32, device=card)
+    out_mem = out_buf.mem
+  elif isinstance(out, Buffer):
+    if out.mem is None or out.mem.card is not card or out.mem.space == "l1" or out.mem.nbytes < 4:
+      raise ValueError("sample output Buffer must be at least 4 bytes of DRAM on the primary card")
+    out.mem.check(q)
+    out_buf, out_mem = out, out.mem
+  else:
+    if out.card is not card or out.space == "l1" or out.nbytes < 4:
+      raise ValueError("sample output Mem must be at least 4 bytes of host or DRAM memory on the primary card")
+    out.check(q)
+    out_mem = out
+
+  hist_mem, hist_len = None, 0
   if history:
     arr = np.asarray(history, dtype=np.uint32)
     hist_len = int(arr.size)
     hist_mem = card.alloc_host(max(64, hist_len * 4))
     hist_mem.host[:hist_len * 4] = arr.tobytes()
 
-  bias_mem = None
-  bias_len = 0
+  bias_mem, bias_len = None, 0
   if logit_bias:
     pairs = [(int(k), float(v)) for k, v in logit_bias.items() if 0 <= int(k) < vsize]
     bias_len = len(pairs)
@@ -131,89 +215,95 @@ def sample(
       bias_mem = card.alloc_host(max(64, len(raw_b)))
       bias_mem.host[:len(raw_b)] = raw_b
 
-  own_out = out is None
-  out_mem = card.alloc_host(64) if own_out else out
-  rng_flags = 1 if rng_u01 is not None else 0
-  rng_val = int(rng_u01 * (1 << 53)) if rng_u01 is not None else int(seed)
+  mode = sample_mode(dt, stride, rng_u01 is not None)
+  rng_val = ("Q", int(rng_u01 * (1 << 53))) if rng_u01 is not None else _scalar_arg(seed, "Q")
 
-  q = _capture.get()
-  capturing = q is not None
-  if q is None:
-    q = Queue()
-
-  # Note: if logits is pending (inside @bh.jit), patch logits_addr via Param or compiled address!
-  payload = pack_sample_args(
-    mem.addr, vsize, dtype=dt, face_stride=stride,
-    top_k=top_k, temperature=temperature, top_p=top_p, min_p=min_p,
-    rep_penalty=rep_penalty, pres_penalty=pres_penalty, freq_penalty=freq_penalty,
-    history_addr=hist_mem.addr if hist_mem else 0, history_len=hist_len,
-    bias_addr=bias_mem.addr if bias_mem else 0, bias_len=bias_len,
-    rng_seed=rng_val, rng_flags=rng_flags, out_addr=out_mem.addr,
+  args = (
+    m0, m1 if m1 is not None else ("Q", 0),
+    hist_mem if hist_mem is not None else ("Q", 0),
+    bias_mem if bias_mem is not None else ("Q", 0),
+    rng_val,
+    ("I", vsize), ("I", split_v), ("I", mode),
+    _scalar_arg(top_k, "I"), ("I", hist_len), ("I", bias_len),
+    _scalar_arg(temperature, "f"), _scalar_arg(top_p, "f"), _scalar_arg(min_p, "f"),
+    _scalar_arg(rep_penalty, "f"), _scalar_arg(pres_penalty, "f"), _scalar_arg(freq_penalty, "f"),
   )
-  reads = tuple(m for m in (mem, hist_mem, bias_mem) if m is not None)
-  q.cpu_call(card, abi.CPU_OP_SAMPLE, payload, res_addr=out_mem, mem_fields=[(0, mem)], reads=reads, writes=(out_mem,),
+  reads = tuple(m for m in (*shard_reads, hist_mem, bias_mem) if m is not None)
+  q.cpu_call(card, abi.CPU_OP_SAMPLE, args, res_addr=out_mem, reads=reads, writes=(out_mem,),
              timed=timed, name="x280_sample")
   if capturing:
-    return out_mem
+    return out_buf if out_buf is not None else out_mem
   q.run(wait=True)
-  tok = int(out_mem.host.view(0, 4, fmt="I").mv[0])
-  if own_out: out_mem.free()
   if hist_mem is not None: hist_mem.free()
   if bias_mem is not None: bias_mem.free()
+  if out_buf is not None: return out_buf
+  if out_mem.space != "host": return out_mem
+  tok = int(out_mem.host.view(0, 4, fmt="I").mv[0])
+  if own_out: out_mem.free()
   return tok
 
 
 class X280Sampler:
-  """Zero-allocation reusable on-chip X280 sampler for low-latency decode loops (`infserver`)."""
-  def __init__(self, card: Card, *, max_history: int = 65536, max_bias: int = 1024):
+  """Zero-allocation reusable on-chip X280 sampler for 1-card and 2-card (TP=2) fused decode queues."""
+  def __init__(self, card: Card, *, max_history: int = 65536, max_bias: int = 1024, prefix: str = "sample_"):
     self.card = card
+    self.prefix = prefix
     self._out = card.alloc_host(64)
     self._out_mv = self._out.host.view(0, 4, fmt="I").mv
     self._hist = card.alloc_host(max_history * 4)
-    self._hist_mv = self._hist.host.view(0, max_history * 4, fmt="I").mv
     self._bias = card.alloc_host(max_bias * 8)
     self._max_history = max_history
     self._max_bias = max_bias
-    # Pre-compile a single-packet replayable Queue with patchable SampleArgs payload!
-    q = Queue()
-    self._payload_patches = [
-      (0,  "logits_addr",  "Q", 0, None),
-      (8,  "vocab_size",   "I", 0, None),
-      (12, "dtype",        "I", 0, None),
-      (16, "face_stride",  "I", 0, None),
-      (20, "top_k",        "I", 0, None),
-      (24, "temperature",  "f", 0, None),
-      (28, "top_p",        "f", 0, None),
-      (32, "min_p",        "f", 0, None),
-      (36, "rep_penalty",  "f", 0, None),
-      (40, "pres_penalty", "f", 0, None),
-      (44, "freq_penalty", "f", 0, None),
-      (56, "history_len",  "I", 0, None),
-      (60, "bias_len",     "I", 0, None),
-      (72, "rng_seed",     "Q", 0, None),
-      (80, "rng_flags",    "I", 0, None),
-    ]
-    init_payload = pack_sample_args(
-      0, 0, history_addr=self._hist.addr, bias_addr=self._bias.addr, out_addr=self._out.addr,
-    )
-    q.cpu_call(card, abi.CPU_OP_SAMPLE, init_payload, res_addr=self._out,
-               patches=self._payload_patches, reads=(self._hist, self._bias), writes=(self._out,),
-               timed=True, name="x280_sample")
-    self._cg = q.compile()
+    self._bound_spec: tuple[int, int, int] = (0, 0, 0)  # (vsize, dt, stride)
+    self._cg1: Any = None
+    self._cg_multi_key: Any = None
+    self._cg_multi: Any = None
 
-  def sample_buffer(
+  def _param_args(self, m0: Any, m1: Any, vsize: Any, split_v: Any) -> tuple[Any, ...]:
+    p = self.prefix
+    return (
+      m0, m1, self._hist, self._bias, Param(f"{p}rng_seed", "Q"),
+      vsize, split_v, Param(f"{p}mode", "I"),
+      Param(f"{p}top_k", "I"), Param(f"{p}history_len", "I"), Param(f"{p}bias_len", "I"),
+      Param(f"{p}temperature", "f"), Param(f"{p}top_p", "f"), Param(f"{p}min_p", "f"),
+      Param(f"{p}rep_penalty", "f"), Param(f"{p}pres_penalty", "f"), Param(f"{p}freq_penalty", "f"),
+    )
+
+  def enqueue(
     self,
+    q: Queue,
     logits: Any,
+    *,
+    vocab_size: int | None = None,
+    timed: bool = False,
+    out: Buffer | Mem | None = None,
+  ) -> Mem:
+    """Append `[optional 2-card gather] + PKT_CPU_CALL(CPU_OP_SAMPLE)` into `q` with runtime-patchable `Param`s."""
+    card, m0, m1, vsize, split_v, dt, stride, shard_reads = _prepare_shards(q, logits, vocab_size)
+    if card is not self.card: raise ValueError("sampler and primary logits shard must use the same card")
+    self._bound_spec = (vsize, dt, stride)
+    out_mem = self._out if out is None else (out.mem if isinstance(out, Buffer) else out)
+    args = self._param_args(m0, m1 if m1 is not None else ("Q", 0), ("I", vsize), ("I", split_v))
+    q.cpu_call(card, abi.CPU_OP_SAMPLE, args, res_addr=out_mem,
+               reads=(*shard_reads, self._hist, self._bias), writes=(out_mem,),
+               timed=timed, name="x280_sample")
+    return out_mem
+
+  def patches(
+    self,
     params: Any,
     history: Sequence[int] = (),
     rng: np.random.Generator | None = None,
     *,
     vocab_size: int | None = None,
+    dtype: int | None = None,
+    face_stride: int | None = None,
     rng_u01: float | None = None,
-  ) -> int:
-    """Sample one token directly from DRAM `logits` Buffer matching `infserver.sampler.sample_token`."""
-    mem, inferred_vocab, dt, stride = _infer_logits_spec(logits)
-    vsize = inferred_vocab if vocab_size is None else int(vocab_size)
+  ) -> dict[str, Any]:
+    """Populate pinned history/bias buffers and return the runtime patch dict for an `enqueue()`d queue."""
+    vsize = self._bound_spec[0] if vocab_size is None else int(vocab_size)
+    dt = self._bound_spec[1] if dtype is None else int(dtype)
+    stride = self._bound_spec[2] if face_stride is None else int(face_stride)
     hlen = 0
     if history and (params.repetition_penalty != 1.0 or params.presence_penalty != 0.0 or params.frequency_penalty != 0.0):
       arr = np.asarray(history[-self._max_history:], dtype=np.uint32)
@@ -228,24 +318,78 @@ class X280Sampler:
         self._bias.host[:len(raw_b)] = raw_b
 
     if rng_u01 is not None:
-      rng_flags, rng_val = 1, int(rng_u01 * (1 << 53))
+      raw_u01, rng_val = True, int(rng_u01 * (1 << 53))
     elif rng is not None:
-      rng_flags, rng_val = 1, int(float(rng.random()) * (1 << 53))
+      raw_u01, rng_val = True, int(float(rng.random()) * (1 << 53))
     else:
-      rng_flags, rng_val = 0, int(params.seed or 0) & 0xFFFFFFFFFFFFFFFF
+      raw_u01, rng_val = False, int(params.seed or 0) & 0xFFFFFFFFFFFFFFFF
 
-    self._cg.run({
-      "logits_addr": mem.addr, "vocab_size": vsize, "dtype": dt, "face_stride": stride,
-      "top_k": int(params.top_k), "temperature": float(params.temperature),
-      "top_p": float(params.top_p), "min_p": float(params.min_p),
-      "rep_penalty": float(params.repetition_penalty), "pres_penalty": float(params.presence_penalty),
-      "freq_penalty": float(params.frequency_penalty),
-      "history_len": hlen, "bias_len": blen, "rng_seed": rng_val, "rng_flags": rng_flags,
-    }, wait=True)
+    p = self.prefix
+    return {
+      f"{p}mode": sample_mode(dt, stride, raw_u01),
+      f"{p}top_k": int(params.top_k),
+      f"{p}temperature": float(params.temperature),
+      f"{p}top_p": float(params.top_p),
+      f"{p}min_p": float(params.min_p),
+      f"{p}rep_penalty": float(params.repetition_penalty),
+      f"{p}pres_penalty": float(params.presence_penalty),
+      f"{p}freq_penalty": float(params.frequency_penalty),
+      f"{p}history_len": hlen,
+      f"{p}bias_len": blen,
+      f"{p}rng_seed": rng_val,
+    }
+
+  def token(self) -> int:
     return int(self._out_mv[0])
 
+  def _ensure_single_cg(self):
+    if self._cg1 is not None: return self._cg1
+    p = self.prefix
+    q = Queue()
+    args = self._param_args(Param(f"{p}logits_addr", "Q"), ("Q", 0), Param(f"{p}vocab_size", "I"), ("I", 0))
+    q.cpu_call(self.card, abi.CPU_OP_SAMPLE, args, res_addr=self._out,
+               reads=(self._hist, self._bias), writes=(self._out,), timed=True, name="x280_sample")
+    self._cg1 = q.compile()
+    return self._cg1
+
+  def sample_buffer(
+    self,
+    logits: Any,
+    params: Any,
+    history: Sequence[int] = (),
+    rng: np.random.Generator | None = None,
+    *,
+    vocab_size: int | None = None,
+    rng_u01: float | None = None,
+    cluster: Any = None,
+  ) -> int:
+    """Sample one token directly from 1-card or 2-card DRAM `logits` matching `infserver.sampler.sample_token`."""
+    bufs = tuple(logits) if isinstance(logits, (list, tuple)) else (logits,)
+    if len(bufs) == 1:
+      mem, vsize, dt, stride = _infer_logits_spec(bufs[0], vocab_size)
+      if mem.card is not self.card: raise ValueError("sampler and logits must use the same card")
+      cg = self._ensure_single_cg()
+      p = self.prefix
+      patch = self.patches(params, history, rng, vocab_size=vsize, dtype=dt, face_stride=stride, rng_u01=rng_u01)
+      patch[f"{p}logits_addr"] = mem.addr
+      patch[f"{p}vocab_size"] = vsize
+      cg.run(patch, wait=True)
+      self._last_cg = cg
+      return self.token()
+
+    key = (tuple((b.mem.card, b.mem.addr, b.mem.nbytes, b.dtype, getattr(b, "face", None)) for b in bufs), vocab_size)
+    if self._cg_multi_key != key:
+      q = Queue(cluster)
+      self.enqueue(q, bufs, vocab_size=vocab_size, timed=True)
+      self._cg_multi = q.compile()
+      self._cg_multi_key = key
+    patch = self.patches(params, history, rng, rng_u01=rng_u01)
+    self._cg_multi.run(patch, wait=True)
+    self._last_cg = self._cg_multi
+    return self.token()
+
   def last_us(self) -> float:
-    return self._cg.timings_us()[0][1]
+    return self._last_cg.timings_us()[0][1]
 
   def close(self):
     for m in (self._out, self._hist, self._bias):
@@ -253,7 +397,7 @@ class X280Sampler:
 
 
 def stats(card: Card) -> dict[str, int | float]:
-  """Return live X280 CQ/DMA/sampler hardware counters from `card`."""
+  """Return live X280 dispatch and sampler hardware counters from `card`."""
   return card.x280_stats()
 
 
@@ -266,11 +410,11 @@ def profile(card: Card, limit: int = 256) -> list[dict[str, int | float]]:
 # Out-of-Band X280 Continuous Hardware Profiler (9 idle harts across C1..C3)
 # ============================================================================
 
-_OOB_CTRL_OFF = 0x010100
-_OOB_TILES_OFF = 0x010200
-_OOB_SNAP_OFF = 0x010800
-_OOB_RING_OFF = 0x100000
-_OOB_RING_CAP = 16384
+_OOB_CTRL_OFF = abi.OOB_CTRL_OFF
+_OOB_TILES_OFF = abi.OOB_TILES_OFF
+_OOB_SNAP_OFF = abi.OOB_SNAP_OFF
+_OOB_RING_OFF = abi.OOB_RING_OFF
+_OOB_RING_CAP = abi.OOB_RING_CAP
 _OOB_MODES = {"pc": 1, "full": 2, "counters": 3, "brisc_pc": 4}
 _PROG_SLOT0 = 0x6000
 _PROG_SLOT_BYTES = abi.PROG_MAX_BYTES
@@ -642,10 +786,12 @@ class OobProfiler:
     self.mode = mode
     self._mode_code = _OOB_MODES[mode]
     self.tiles = tuple(range(len(card.workers)) if tiles is None else (int(t) for t in tiles))
+    if len(set(self.tiles)) != len(self.tiles) or any(t < 0 or t >= len(card.workers) for t in self.tiles):
+      raise ValueError("expected distinct worker IDs within the card grid")
     avail = [cid for cid in (1, 2, 3) if X280_CLUSTERS[cid] in getattr(card, "_x280_clusters", ())]
     if clusters is not None:
-      avail = [cid for cid in clusters if cid in avail]
-    self._clusters = tuple(avail[:max(1, min(len(avail), len(self.tiles)))])
+      avail = list(dict.fromkeys(cid for cid in clusters if cid in avail))
+    self._clusters = tuple(avail[:len(self.tiles)])
     self._n_harts = max(1, min(3, int(n_harts)))
     self._period_ticks = max(0, int(round(period_us * 50.0)))
     self._noc_mode = int(noc_mode)
@@ -660,8 +806,7 @@ class OobProfiler:
   def _snapshot_sfpu(self) -> dict[int, tuple[int, int]]:
     # Idle read-only snapshot of hardware SFPU counter (sel=1 in FPU block) across all assigned tiles (~10 us).
     w0 = self.card.workers[0]
-    for r in self.card.rects:
-      self.card.write32(r, 0xFFB1201C, 1 << 8)
+    self.card.write32(self.card.all_tiles, 0xFFB1201C, 1 << 8)
     _ = self.card.read32(w0, 0xFFB1201C)
     for cid in self._clusters:
       self.card.write32(X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid] + _OOB_CTRL_OFF, 3)
@@ -675,29 +820,27 @@ class OobProfiler:
         vals = struct.unpack(f"<{len(tlist) * 2}I", raw)
         for i, wid in enumerate(tlist):
           out[wid] = (vals[2 * i], vals[2 * i + 1])
-    for r in self.card.rects:
-      self.card.write32(r, 0xFFB1201C, 0)
+    self.card.write32(self.card.all_tiles, 0xFFB1201C, 0)
     _ = self.card.read32(w0, 0xFFB1201C)
     return out
 
   def _start_live_pmcs(self) -> None:
     # Start all 5 Tensix hardware counter blocks once out-of-band (zero worker.bin involvement).
     # Mode register offsets: INSTRN=0x04, UNPACK=0x10, FPU=0x1C, L1=0x34, PACK=0xF4.
-    for r in self.card.rects:
-      regs = self.card.at(r, 0xFFB12000, "I")
-      regs[0x68 // 4] = 0
-      regs[0x218 // 4] = regs[0x218 // 4] & ~0x70  # L1 bank 0
-      for mode_off in (0x04, 0x10, 0x1C, 0x34, 0xF4):
-        regs[mode_off // 4 - 1] = 0xFFFFFFFF
-        regs[mode_off // 4] = 0
-        regs[mode_off // 4 + 1] = 0
-      regs[0x04 // 4] = 283 << 8  # INSTRN: ANY_THREAD_STALL
-      regs[0x10 // 4] = 7 << 8    # UNPACK: UNPACK0_BUSY_THREAD0
-      regs[0xF4 // 4] = 18 << 8   # PACK: PACKER_BUSY
-      regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles (SFPU read at idle start/stop)
-      regs[0x34 // 4] = 256 << 8  # L1: L1_0_UNPACKER_0_GRANT
-      for ctrl_off in (0x08, 0x14, 0x20, 0x38, 0xF8):
-        regs[ctrl_off // 4] = 1
+    regs = self.card.at(self.card.all_tiles, 0xFFB12000, "I")
+    regs[0x68 // 4] = 0
+    regs[0x218 // 4] = regs[0x218 // 4] & ~0x70  # L1 bank 0
+    for mode_off in (0x04, 0x10, 0x1C, 0x34, 0xF4):
+      regs[mode_off // 4 - 1] = 0xFFFFFFFF
+      regs[mode_off // 4] = 0
+      regs[mode_off // 4 + 1] = 0
+    regs[0x04 // 4] = 283 << 8  # INSTRN: ANY_THREAD_STALL
+    regs[0x10 // 4] = 7 << 8    # UNPACK: UNPACK0_BUSY_THREAD0
+    regs[0xF4 // 4] = 18 << 8   # PACK: PACKER_BUSY
+    regs[0x1C // 4] = 0 << 8    # FPU: FPU active cycles (SFPU read at idle start/stop)
+    regs[0x34 // 4] = 256 << 8  # L1: L1_0_UNPACKER_0_GRANT
+    for ctrl_off in (0x08, 0x14, 0x20, 0x38, 0xF8):
+      regs[ctrl_off // 4] = 1
 
   def _configure(self) -> None:
     self._per_c = {cid: [] for cid in self._clusters}
@@ -755,8 +898,12 @@ class OobProfiler:
         dt_us = max(dt_us, (t1 - t0) * 0.02)
       take = min(head, _OOB_RING_CAP)
       if take:
-        raw_ring = bytes(self.card.at(ct, base + _OOB_RING_OFF, "B")[:take * _OOB_DTYPE.itemsize])
-        chunks.append(np.frombuffer(raw_ring, dtype=_OOB_DTYPE).copy())
+        # The ring starts 1 MiB into a 2 MiB MMIO window. Samples may straddle its end.
+        addr, size = base + _OOB_RING_OFF, take * _OOB_DTYPE.itemsize
+        first = min(size, TLB_SIZE - addr % TLB_SIZE)
+        raw_ring = bytes(self.card.at(ct, addr)[:first])
+        if size > first: raw_ring += bytes(self.card.at(ct, addr + first)[:size - first])
+        chunks.append(np.frombuffer(raw_ring, dtype=_OOB_DTYPE))
     sfpu_delta: dict[int, tuple[int, int]] | None = None
     if self._sfpu0 is not None:
       sfpu1 = self._snapshot_sfpu()

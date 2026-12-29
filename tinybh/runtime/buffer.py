@@ -7,7 +7,7 @@ from typing import Any, Callable, Sequence, TypeAlias
 import ml_dtypes
 import numpy as np
 from tinybh.runtime.abi import FACE_COLS, FACE_ROWS
-from tinybh.dtype import AddrSpace, DType, dtypes
+from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
 from tinybh.runtime.card import Card, Mem, Workers
 from tinybh.runtime.cluster import get_card
@@ -32,8 +32,9 @@ def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType) ->
   return f
 
 def split_shape(shape):
-  """Translate (..., matrix_height, matrix_width) into a grid of native faces."""
+  """Translate (..., matrix_height, matrix_width) (or 1D `(width,)` -> `(1, width)`) into a grid of native faces."""
   dims = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+  if len(dims) == 1: dims = (1, dims[0])
   if len(dims) < 2: raise ValueError(f"expected (..., height, width) in elements, got {dims}")
   *prefix, h, w = dims
   if type(h) is not int or h <= 0 or (h not in FACE_ROWS and h % 16):
@@ -51,7 +52,7 @@ def element_shape(tiles, face, block):
 
 _NP_TO_DT = {np.dtype(dt.fmt).type: dt for dt in (dtypes.bool, *dtypes.ints, dtypes.f16, dtypes.f32, dtypes.f64)}
 _DT_TO_NP = {dt: npdt for npdt, dt in _NP_TO_DT.items()} | dict.fromkeys(dtypes.bfps + dtypes.fp8s, np.uint8) | {dtypes.bf16: np.uint16}
-_ML_FLOAT = {dtypes.bf16: ml_dtypes.bfloat16, dtypes.fp8e4m3: ml_dtypes.float8_e4m3fn, dtypes.fp8e5m2: ml_dtypes.float8_e5m2}
+_ML_FLOAT = {dtypes.bf16: ml_dtypes.bfloat16, dtypes.fp8e4m3: ml_dtypes.float8_e4m3fn}
 _ML_TO_DT = {np.dtype(v): k for k, v in _ML_FLOAT.items()}
 
 def _bfp_group(block, group:int | None=None) -> int:
@@ -170,14 +171,20 @@ class Buffer:
   __slots__ = ("tiles", "block", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
 
   def __init__(self, shape:tuple[int, ...] | int, dtype:DType=dtypes.float32, space:AddrSpace=AddrSpace.GLOBAL, name:str="", *,
-               layout:Layout=TILED, l1:bool=False, _face:int | tuple[int, int] | None=None, cores:int | None=None,
+               layout:Layout=TILED, l1:bool=False, _face:int | tuple[int, int] | None=None,
+               cores:int | None=None, core_mask:int | None=None,
                valid:tuple[int, int] | None=None, mem:Mem | None=None, _block:tuple[int, int] | None=None):
     """Create a buffer descriptor (or wrap an existing `Mem` allocation).
 
     For `layout=TILED`, the last two dimensions `(H, W)` are in elements (`H` in `{1, 2, 4, 8}` or multiple of 16; `W` a
     positive multiple of 16) and earlier dimensions are leading block axes. Set `l1=True` for a per-worker L1 descriptor.
+    `cores` is a worker count (`1..N`); pass `core_mask` for an explicit bitmask.
     """
     if l1: space = AddrSpace.LOCAL
+    if cores is not None and core_mask is not None: raise ValueError("pass either cores or core_mask, not both")
+    if cores is not None:
+      if type(cores) is not int or cores <= 0: raise ValueError(f"invalid worker count {cores!r}")
+      core_mask = (1 << cores) - 1
     shp, face, self.block = (shape,) if isinstance(shape, int) else tuple(shape), _face, _block
     if layout is TILED and face is None: shp, face, self.block = split_shape(shp)
     if not isinstance(dtype, DType): raise TypeError("expected a concrete buffer dtype")
@@ -190,12 +197,12 @@ class Buffer:
       if valid[0] > shp[-2] * f[0] or valid[1] > shp[-1] * f[1]:  # type: ignore[index]
         raise ValueError(f"valid {valid} exceeds tiled extent {(shp[-2], shp[-1])} x {f}")
     self.tiles, self.dtype, self.space, self.name = shp, dtype, space, name
-    self.layout, self.face, self.core_mask, self.valid, self.mem = layout, f, cores, valid, mem
+    self.layout, self.face, self.core_mask, self.valid, self.mem = layout, f, core_mask, valid, mem
     if mem is not None:
       if mem.nbytes < self.nbytes or (mem.space != "l1" if space is AddrSpace.LOCAL else mem.space not in ("dram", "pending")):
         raise ValueError("buffer exceeds its backing allocation or uses the wrong address space")
       if mem.space == "l1" and (region := mem.card.l1_allocs.get(id(mem.root))):
-        mask = ((1 << len(mem.card.workers)) - 1) if cores is None else cores
+        mask = ((1 << len(mem.card.workers)) - 1) if core_mask is None else core_mask
         if mask & ~region[2]: raise ValueError("buffer exceeds its backing worker mask")
 
   @property
@@ -230,9 +237,12 @@ class Buffer:
     """Return a shallow copy of this buffer with selected metadata fields updated."""
     layout = kw.get("layout", self.layout)
     if "face" in kw: raise TypeError("include height and width in the buffer shape")
+    if "cores" in kw and "core_mask" in kw: raise ValueError("pass either cores or core_mask, not both")
     face = None if "shape" in kw or layout is ROW_MAJOR else self.face
+    if "cores" in kw: cores, core_mask = kw["cores"], None
+    else: cores, core_mask = None, kw.get("core_mask", self.core_mask)
     return Buffer(kw.get("shape", kw.get("_tiles", self.tiles)), kw.get("dtype", self.dtype), kw.get("space", self.space),
-                  kw.get("name", self.name), layout=layout, _face=face, cores=kw.get("cores", self.core_mask),
+                  kw.get("name", self.name), layout=layout, _face=face, cores=cores, core_mask=core_mask,
                   valid=kw.get("valid", self.valid), mem=kw.get("mem", self.mem),
                   _block=kw.get("_block", self.block if face == self.face else None))
 
@@ -275,15 +285,21 @@ class Buffer:
 
   @classmethod
   def l1(cls, shape:Shape, dtype:DType | None=None, device:DeviceLike | None=None, *,
-         layout:Layout | None=None, cores:CoresLike=None) -> Buffer:
-    """Allocate a persistent per-worker L1 SRAM buffer across `cores` (default: all active workers)."""
+         layout:Layout | None=None, cores:CoresLike=None, core_mask:int | None=None) -> Buffer:
+    """Allocate a persistent per-worker L1 SRAM buffer across `cores` (worker count, `Workers`, or default all active workers)."""
+    if cores is not None and core_mask is not None: raise ValueError("pass either cores or core_mask, not both")
     s = _resolve_spec(shape, dtype, layout, space=AddrSpace.LOCAL)
-    cores = s.core_mask if cores is None else cores
     if isinstance(cores, Workers):
       if device is not None and get_card(device) is not cores.card: raise ValueError("workers belong to a different device")
-      device, cores = cores.card, cores.mask
-    mem = get_card(0 if device is None else device).alloc_l1(s.nbytes, cores)
-    return s.replace(cores=cores, mem=mem)
+      card, mask = cores.card, cores.mask
+    else:
+      card = get_card(0 if device is None else device)
+      if cores is not None:
+        if type(cores) is not int or not 0 < cores <= len(card.workers): raise ValueError(f"invalid worker count {cores!r}")
+        mask = (1 << cores) - 1
+      else: mask = s.core_mask if core_mask is None else core_mask
+    mem = card.alloc_l1(s.nbytes, mask)
+    return s.replace(core_mask=mask, mem=mem)
 
   def free(self) -> None:
     """Release the underlying DRAM or persistent L1 allocation once queued work finishes."""
@@ -323,8 +339,9 @@ class Buffer:
     valid = None
     if shape is not None and face is not None: raise ValueError("include height and width in shape")
     if tilize:
-      if layout is ROW_MAJOR or shape is not None or arr.ndim < 2 or dtype in dtypes.bfps:
-        raise ValueError("tilize requires dense matrices without a physical shape override")
+      if layout is ROW_MAJOR or shape is not None or arr.ndim < 1 or dtype in dtypes.bfps:
+        raise ValueError("tilize requires dense matrices/vectors without a physical shape override")
+      if arr.ndim == 1: arr = arr[None, :]
       h, w = arr.shape[-2:]
       fh, fw = _norm_face(h if face is None and h in FACE_ROWS else face, TILED, dtype)  # type: ignore[misc]
       nr, nc = (h + fh - 1) // fh, (w + fw - 1) // fw
@@ -368,7 +385,7 @@ class Buffer:
       return cls.shard_l1(arr, card, sel, dtype=dtype, layout=layout, face=face, tilize=tilize, group=group)
     arr, s = cls.pack_numpy(arr, dtype, shape=shape, layout=layout, face=face, tilize=tilize, group=group)
     t = cls.empty(s, device=device)
-    if graph := _capture.get(): graph.copy(t.mem, memoryview(arr.tobytes()))
+    if graph := _capture.get(): graph.copy(t, memoryview(arr.tobytes()))
     else: t.card.copy_host(True, t.mem.addr, arr)
     return t
 
@@ -427,22 +444,26 @@ class Buffer:
     return cls._make(shape, dtype, device, layout, l1, cores, lambda d, npdt: np.arange(prod(d), dtype=npdt).reshape(d), group)
 
   @classmethod
-  def zeros(cls, shape:Shape, dtype:DType | None=None, device:DeviceLike=0, *, layout:Layout | None=None) -> Buffer:
-    """Allocate a zero-initialized DRAM buffer on `device` (defaults to `TILED` and `dtypes.f32`)."""
+  def zeros(cls, shape:Shape, dtype:DType | None=None, device:DeviceLike=0, *,
+            layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+    """Allocate a zero-initialized DRAM or worker L1 buffer on `device` (defaults to `TILED` and `dtypes.f32`)."""
+    if l1 or cores is not None: return cls.l1(shape, dtype, device, layout=layout, cores=cores).zero_()
     return cls.empty(shape, dtype, device, layout=layout).zero_()
 
   def zero_(self) -> Buffer:
     """Fill this buffer with zero bytes in place and return `self`."""
     if self.mem is None: return self
     if self.space is AddrSpace.LOCAL:
+      from tinybh.runtime.card import NullCard
       if _capture.get() is not None: raise ValueError("cannot zero_ an L1 buffer during graph capture")
       self.mem.check()
+      if isinstance(self.card, NullCard): return self
       self.card.sync()
       zeros = bytes(self.nbytes)
       for cid, w in enumerate(self.card.workers):
         if self.core_mask is None or (self.core_mask >> cid & 1): self.card.at(w, self.mem.addr).mv[:self.nbytes] = zeros
       return self
-    if graph := _capture.get(): graph.copy(self.mem, bytearray(self.nbytes), nbytes=self.nbytes)
+    if graph := _capture.get(): graph.copy(self, bytearray(self.nbytes), nbytes=self.nbytes)
     else: self.card.copy_host(True, self.mem.addr, bytearray(self.nbytes), self.nbytes)
     return self
 
@@ -471,7 +492,7 @@ class Buffer:
   def to(self, device:DeviceLike, *, via:str | None=None) -> Buffer:
     """Copy this DRAM buffer to another `device` over Ethernet (`via='eth'`) or PCIe (`via='pcie'`)."""
     dst = Buffer.empty(self.replace(mem=None), device=device)
-    _eager(lambda g: g.copy(dst.mem, self.mem, via=via))
+    _eager(lambda g: g.copy(dst, self, via=via))
     return dst
 
   def __repr__(self) -> str:

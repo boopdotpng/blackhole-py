@@ -1,4 +1,4 @@
-// Barebones 5-RISC worker stub for libttsim.so (no CP/DMA/PC_BUF; host-driven per-kernel reset).
+// Barebones 5-RISC worker stub for libttsim.so (host-driven per-kernel reset).
 #include "noc.hpp"
 
 // Jump table at 0x200 matching fw/abi.hpp (preserves t1..t6 via -ffixed-*).

@@ -1,37 +1,34 @@
 // Full on-chip RV64GCV token sampler matching infserver/sampler.py semantics:
 // NaN->-inf, repetition/presence/frequency penalties, logit_bias, greedy fast-path,
-// top-k, float64 temperature+softmax, top-p (nucleus), min-p, and xoshiro256** RNG.
+// top-k, float64 temperature+softmax, top-p (nucleus), min-p, and SplitMix64 RNG.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
 #include "abi.hpp"
 
 struct [[gnu::may_alias]] SampleArgs {
-  u64 logits_addr;       // DRAM (hi>>31) or Host/DDR address of logits
-  u32 vocab_size;        // number of valid logits (e.g. 128256, 151936)
-  u32 dtype;             // 0 = bf16, 1 = f32
-  u32 face_stride;       // 0 = contiguous; >0 = elements per 16-elem face (e.g. 256 for 16x16 padded row0)
+  u64 logits_addr;       // shard 0 DRAM (hi>>31) or Host/DDR logits
+  u64 logits_addr1;      // optional shard 1 logits (0 = single contiguous buffer)
+  u64 history_addr;      // Host/DDR u32 token history array (0 = none)
+  u64 bias_addr;         // Host/DDR array of {u32 tok, float bias} (0 = none)
+  u64 rng_seed;          // RNG seed or uniform u64 in [0, 2^53) if (mode & SAMPLE_RAW_U01)
+  u32 vocab_size;        // total valid logits (<= X280_MAX_VOCAB)
+  u32 split_vocab;       // shard 0 element count when logits_addr1 != 0
+  u32 mode;              // bit 0: f32, bit 1: raw u01, bits [16:8]: face_stride (0 or 16..256)
   u32 top_k;             // 0 = disabled
+  u32 history_len;
+  u32 bias_len;          // number of {u32 tok, float bias} pairs at bias_addr
   float temperature;     // <=0 -> greedy
   float top_p;           // (0, 1], 1.0 = disabled
   float min_p;           // [0, 1], 0.0 = disabled
   float rep_penalty;     // 1.0 = disabled
   float pres_penalty;    // 0.0 = disabled
   float freq_penalty;    // 0.0 = disabled
-  u64 history_addr;      // Host/DDR u32 token history array (0 = none)
-  u32 history_len;
-  u32 bias_len;          // number of {u32 tok, float bias} pairs at bias_addr
-  u64 bias_addr;         // Host/DDR array of {u32 tok, float bias} (0 = none)
-  u64 rng_seed;          // RNG seed or uniform u64 if (flags & 1)
-  u32 rng_flags;         // bit 0: use rng_seed as raw uniform u64 in [0, 2^53) for exact parity tests
-  u32 out_stride;        // optional: 0 = write single u32 at res_addr; >0 = ring mode
-  u64 out_addr;          // destination address (Host sysmem or DRAM) for sampled u32 token_id
 };
-static_assert(sizeof(SampleArgs) <= 128);
 
 namespace x280_sample {
 
-// Exact IEEE-754 double exp(x) via Cody-Waite range reduction + degree-7 minimax polynomial (no libm).
+// Approximate exp(x) via Cody-Waite range reduction + degree-7 minimax polynomial (no libm).
 static inline double fast_exp(double x) {
   if (x < -709.0) return 0.0;
   if (x > 709.0) return __builtin_huge_val();
@@ -65,16 +62,17 @@ static inline float bf16_to_f32(u16 b) {
 
 // Workspace in X280 coherent local DDR (at X280_DDR_BASE + 0x100000, 1 MiB)
 // Supports vocab up to 262,144 tokens (262144 * 4B = 1 MiB logits + candidates).
-inline constexpr u32 MAX_VOCAB = 262144u;
 struct SampleWorkspace {
-  float logits[MAX_VOCAB];       // 1 MiB sanitized float32 logits (cached in L2/L3!)
-  u32   idx[MAX_VOCAB];          // 1 MiB candidate indices
-  double probs[MAX_VOCAB];       // 2 MiB float64 probabilities (only top-k or active used)
+  float logits[X280_MAX_VOCAB];       // 1 MiB sanitized float32 logits (cached in L2/L3!)
+  u32   idx[X280_MAX_VOCAB];          // 1 MiB candidate indices
+  double probs[X280_MAX_VOCAB];       // 2 MiB float64 probabilities (only top-k or active used)
   u32   hist_tmp[65536];         // 256 KiB history sort buffer
   // Per-hart parallel reduction scratch (up to 4 harts on cluster 0)
   volatile float  h_max[4];
   volatile u32    h_argmax[4];
   volatile double h_sum[4];
+  volatile double h_hot_sum[4];
+  volatile u32    h_hot_n[4];
 };
 
 static inline double splitmix_u01(u64 seed) {
@@ -164,90 +162,93 @@ static void sort_u32(u32 *a, u32 n) {
   }
 }
 
-// Run full sampling on ws->logits[0..V-1] (already populated and NaN-sanitized).
-// `par_argmax` optionally runs parallel argmax across harts; returns sampled token_id.
-static u32 run_sample(const SampleArgs &a, SampleWorkspace *ws, u32 (*par_argmax)(const float *, u32)) {
-  const u32 n = a.vocab_size;
-  if (n == 0) return 0;
-
-  // 1. Apply repetition / presence / frequency penalties in O(H log H) (exact match to sampler.py!)
-  bool has_pen = (a.rep_penalty != 1.0f || a.pres_penalty != 0.0f || a.freq_penalty != 0.0f);
-  if (has_pen && a.history_len > 0) {
-    u32 hlen = a.history_len < 65536u ? a.history_len : 65536u;
-    sort_u32(ws->hist_tmp, hlen);
-    for (u32 i = 0; i < hlen; ) {
-      u32 tok = ws->hist_tmp[i];
-      u32 cnt = 1;
-      while (i + cnt < hlen && ws->hist_tmp[i + cnt] == tok) cnt++;
-      i += cnt;
-      if (tok < n) {
-        double v = static_cast<double>(ws->logits[tok]);
-        if (a.rep_penalty != 1.0f) {
-          double rp = static_cast<double>(a.rep_penalty);
-          v = (v > 0.0) ? (v / rp) : (v * rp);
-        }
-        if (a.pres_penalty != 0.0f) v -= static_cast<double>(a.pres_penalty);
-        if (a.freq_penalty != 0.0f) v -= static_cast<double>(a.freq_penalty) * static_cast<double>(cnt);
-        ws->logits[tok] = static_cast<float>(v);
+static void apply_penalties(const SampleArgs &a, SampleWorkspace *ws) {
+  u32 hlen = a.history_len, n = a.vocab_size;
+  sort_u32(ws->hist_tmp, hlen);
+  for (u32 i = 0; i < hlen; ) {
+    u32 tok = ws->hist_tmp[i];
+    u32 cnt = 1;
+    while (i + cnt < hlen && ws->hist_tmp[i + cnt] == tok) cnt++;
+    i += cnt;
+    if (tok < n) {
+      double v = static_cast<double>(ws->logits[tok]);
+      if (a.rep_penalty != 1.0f) {
+        double rp = static_cast<double>(a.rep_penalty);
+        v = (v > 0.0) ? (v / rp) : (v * rp);
       }
+      if (a.pres_penalty != 0.0f) v -= static_cast<double>(a.pres_penalty);
+      if (a.freq_penalty != 0.0f) v -= static_cast<double>(a.freq_penalty) * static_cast<double>(cnt);
+      ws->logits[tok] = static_cast<float>(v);
     }
   }
+}
+
+static inline void exp_slice(const float *logits, double *probs, u32 lo, u32 hi,
+                             double mx, double inv_t, double cut_log, bool try_fast,
+                             double &out_sum, double &out_hot_sum, u32 &out_hot_n) {
+  double sum = 0.0, hot_sum = 0.0;
+  u32 hot_n = 0;
+  for (u32 i = lo; i < hi; i++) {
+    double z = (static_cast<double>(logits[i]) - mx) * inv_t;
+    double e = (z < -40.0) ? 0.0 : fast_exp(z);
+    probs[i] = e;
+    sum += e;
+    if (try_fast && z >= cut_log) { hot_sum += e; hot_n++; }
+  }
+  out_sum = sum; out_hot_sum = hot_sum; out_hot_n = hot_n;
+}
+
+// Run full sampling on ws->logits[0..V-1] (already populated and NaN-sanitized).
+// `par_argmax` and `par_exp` run parallel reductions across C0's 4 harts; returns sampled token_id.
+static u32 run_sample(const SampleArgs &a, SampleWorkspace *ws,
+                      u32 (*par_argmax)(const float *, u32),
+                      void (*par_exp)(const float *, double *, u32, double, double, double, bool, double &, double &, u32 &)) {
+  const u32 n = a.vocab_size;
+  if (n == 0) return 0;
 
   // 2. Greedy fast-path (temperature <= 0 or top_k == 1 or top_p <= 0)
   if (a.temperature <= 0.0f || a.top_k == 1u || a.top_p <= 0.0f) {
     return par_argmax(ws->logits, n);
   }
 
-  // 3. Top-k filter (or full vocab)
+  // 3. Top-k filter (or full vocab without copying idx/probs upfront)
   u32 k = (a.top_k > 0u && a.top_k < n) ? a.top_k : 0u;
-  u32 m = 0;
-  if (k) {
-    m = select_topk(ws->logits, n, k, ws->idx, ws->probs);
-  } else {
-    m = n;
-    for (u32 i = 0; i < n; i++) {
-      ws->idx[i] = i;
-      ws->probs[i] = static_cast<double>(ws->logits[i]);
-    }
-  }
+  u32 m = k ? select_topk(ws->logits, n, k, ws->idx, ws->probs) : n;
+  bool idx_dense = (k == 0u);
 
   // 4. Numerically stable temperature scaling + softmax in float64
-  double mx = ws->probs[0];
-  for (u32 i = 1; i < m; i++) if (ws->probs[i] > mx) mx = ws->probs[i];
+  double mx = idx_dense ? static_cast<double>(ws->logits[par_argmax(ws->logits, n)]) : ws->probs[0];
+  if (!idx_dense) for (u32 i = 1; i < m; i++) if (ws->probs[i] > mx) mx = ws->probs[i];
 
   if (is_posinf_d(mx)) {
     double sum = 0.0;
     for (u32 i = 0; i < m; i++) {
-      ws->probs[i] = is_posinf_d(ws->probs[i]) ? 1.0 : 0.0;
+      if (idx_dense) ws->idx[i] = i;
+      double v = idx_dense ? static_cast<double>(ws->logits[i]) : ws->probs[i];
+      ws->probs[i] = is_posinf_d(v) ? 1.0 : 0.0;
       sum += ws->probs[i];
     }
     for (u32 i = 0; i < m; i++) ws->probs[i] /= sum;
   } else if (!is_finite_d(mx)) {
-    return ws->idx[0];
+    return idx_dense ? 0u : ws->idx[0];
   } else {
     double inv_t = 1.0 / static_cast<double>(a.temperature);
-    double sum = 0.0;
-    // Fast exact cutoff: if full-vocab (k == 0) and top_p < 1.0 or min_p > 0.0,
-    // collect high-mass tail (e >= 1e-4) in O(V) so top-p sorts ~50 tokens instead of 128k!
+    double sum = 0.0, hot_sum = 0.0;
     u32 hot_n = 0;
-    double hot_sum = 0.0;
-    bool try_fast = (k == 0u && m > 2048u && (a.top_p < 1.0f || a.min_p > 0.0f));
-    double cut_log = -9.210340371976184; // ln(1e-4)
-    if (try_fast && a.min_p > 0.0f && a.top_p >= 1.0f) {
-      // Exact min_p pre-filter: e >= min_p (since p_max = 1/sum, p_i >= min_p*p_max <=> e_i >= min_p)
-      cut_log = -40.0;
-    }
-    for (u32 i = 0; i < m; i++) {
-      double z = (ws->probs[i] - mx) * inv_t;
-      double e = (z < -40.0) ? 0.0 : fast_exp(z);
-      ws->probs[i] = e;
-      sum += e;
-      if (try_fast && z >= cut_log) {
-        hot_sum += e;
-        hot_n++;
+    bool try_fast = (idx_dense && m > 2048u && (a.top_p < 1.0f || a.min_p > 0.0f));
+    double cut_log = (try_fast && a.min_p > 0.0f && a.top_p >= 1.0f) ? -40.0 : -9.210340371976184;
+    if (idx_dense) {
+      par_exp(ws->logits, ws->probs, m, mx, inv_t, cut_log, try_fast, sum, hot_sum, hot_n);
+    } else {
+      for (u32 i = 0; i < m; i++) {
+        double z = (ws->probs[i] - mx) * inv_t;
+        double e = (z < -40.0) ? 0.0 : fast_exp(z);
+        ws->probs[i] = e;
+        sum += e;
       }
     }
     if (!is_finite_d(sum) || sum <= 0.0) {
+      if (idx_dense) return par_argmax(ws->logits, n);
       u32 best = 0;
       for (u32 i = 1; i < m; i++) if (ws->logits[ws->idx[i]] > ws->logits[ws->idx[best]]) best = i;
       return ws->idx[best];
@@ -261,14 +262,17 @@ static u32 run_sample(const SampleArgs &a, SampleWorkspace *ws, u32 (*par_argmax
       for (u32 i = 0; i < m; i++) {
         if (ws->probs[i] >= min_e) {
           ws->probs[w] = ws->probs[i] * inv_sum;
-          ws->idx[w] = ws->idx[i];
+          ws->idx[w] = i;
           w++;
         }
       }
       if (w > 0u) m = w;
-      else { for (u32 i = 0; i < m; i++) ws->probs[i] *= inv_sum; }
+      else { for (u32 i = 0; i < m; i++) { ws->idx[i] = i; ws->probs[i] *= inv_sum; } }
     } else {
-      for (u32 i = 0; i < m; i++) ws->probs[i] *= inv_sum;
+      for (u32 i = 0; i < m; i++) {
+        if (idx_dense) ws->idx[i] = i;
+        ws->probs[i] *= inv_sum;
+      }
     }
   }
 
@@ -311,7 +315,7 @@ static u32 run_sample(const SampleArgs &a, SampleWorkspace *ws, u32 (*par_argmax
   }
   if (!is_finite_d(total) || total <= 0.0 || m == 1) return ws->idx[0];
 
-  double u = (a.rng_flags & 1u)
+  double u = (a.mode & SAMPLE_RAW_U01)
     ? (static_cast<double>(a.rng_seed) * (1.0 / 9007199254740992.0))
     : splitmix_u01(a.rng_seed);
   double target = u * total;

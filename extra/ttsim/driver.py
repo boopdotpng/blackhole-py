@@ -1,6 +1,6 @@
 """Tenstorrent `libttsim.so` backend for tinybh (lives in `extra/ttsim`, activated via `TTSIM=/path/to/libttsim.so`).
 
-Bypasses CP/DMA firmware and PCIe host DMA by writing DRAM and worker L1 directly through `libttsim.so`'s
+Emulates the X280 ring and PCIe host DMA by writing DRAM and worker L1 directly through `libttsim.so`'s
 BAR0 (2 MiB) and BAR4 (4 GiB) TLB windows, and executing the compiler's exact emitted RV32 + Tensix bytes
 via the minimal barebones worker stub in `extra/ttsim/fw/sim_worker.bin`.
 """
@@ -157,17 +157,6 @@ class _SimMMIO:
     return _SimMMIO(self.mv.card, self.mv.core, self.mv.addr + offset, fmt or self.mv.fmt)
 
 
-class _SimQueue:
-  """Command queue stub capturing submitted host command buffers for Python-side packet execution."""
-  def __init__(self, card: SimCard, kind: str):
-    self.card, self.kind = card, kind
-    self.pending: collections.deque[tuple[int, int, int]] = collections.deque()  # (addr, off, end)
-    self.tl = self.sync = 0
-
-  def submit(self, cmd_addr: int, nbytes: int):
-    self.pending.append((cmd_addr, 0, nbytes))
-
-
 def _before(a: int, b: int) -> bool:
   return ((a - b) & 0xFFFFFFFF) >= 0x80000000
 
@@ -194,19 +183,17 @@ class SimCard(Card):
 
     self.eth_enabled = self.telemetry(TAG_ENABLED_ETH) & 0x3FFF
     self.grid = Grid.from_telemetry(self.telemetry(TAG_TENSIX_COLS), self.telemetry(TAG_GDDR_BANKS), self.eth_enabled, sku=self.card)
-    self.workers, self.cp, self.dma = list(self.grid.worker_coords()), self.grid.cp_coord, self.grid.dma_coord
-    self.all_tiles, self.rects = self.grid.all_tiles_rect(), list(self.grid.worker_rects())
-    self.bcast, self.exchange_peer, self.eriscs = [], None, {}
+    self.workers = list(self.grid.worker_coords())
+    self.all_tiles, self.exchange_peer, self.eriscs = self.grid.all_tiles_rect(), None, {}
     self._boot()
 
     self.dram_heap = Allocator(self.grid.banks * DRAM_BANK_SIZE, base=abi.DRAM_BASE, block_size=self.grid.banks * abi.DRAM_PAGE)
     self.l1_allocs, self._l1_limits, self.host_arenas, self.deferred = {}, None, {}, collections.deque()
-    self.compute, self.copy_q = _SimQueue(self, "compute"), _SimQueue(self, "copy")
+    self.pending = collections.deque()
     self.timeline = self.alloc_host(16)
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv
     self.tl[0] = self.tl[1] = 0
-    self.cp_sync = self.dma_sync = 0
-    self.stage, self.stagectl, self._dma_cmd = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32), self.alloc_host(4096)
+    self.stage, self.stagectl = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32)
     self.reset_stage()
     self._closed = False
     atexit.register(self.close)
@@ -299,10 +286,15 @@ class SimCard(Card):
     struct.pack_into("<I", low, 0, _jal(0, abi.WORKER_BASE))
     struct.pack_into("<I", low, abi.DRAM_BANKS_ADDR, self.grid.banks)
     blob = bytes(low) + fw
-    for r in self.rects:
-      self.write32(r, SOFT_RESET, RESET_ALL)
-      self._tile_wr(r, 0, blob[:4])
-      self._tile_wr(r, abi.DRAM_BANKS_ADDR, blob[abi.DRAM_BANKS_ADDR:])
+    self.write32(self.all_tiles, SOFT_RESET, RESET_ALL)
+    self._tile_wr(self.all_tiles, 0, blob[:4])
+    self._tile_wr(self.all_tiles, abi.DRAM_BANKS_ADDR, blob[abi.DRAM_BANKS_ADDR:])
+
+  def _fast_dma_ok(self): return False
+  def submit(self, addr: int, cmd: memoryview) -> int:
+    self.tl[1] = (self.tl[1] + 1) & 0xffffffff
+    self.pending.append((cmd, 0, self.tl[1]))
+    return self.tl[1]
 
   def pin(self, va: int, size: int) -> int: return va
   def unpin(self, va: int, size: int): pass
@@ -385,47 +377,30 @@ class SimCard(Card):
         st = ", ".join(f"{c}:done={struct.unpack('<5I', self._tile_rd(c, SIM_DONE, 20))}" for c in unfinished[:4])
         raise RuntimeError(f"{self.name} ttsim kernel timeout after {self._lib.clocks} clocks ({len(unfinished)} cores left: {st})")
 
-  def _step_queue(self, q: _SimQueue) -> bool:
-    """Execute packets from `q` until empty or blocked on a WAIT. Returns True if any progress was made."""
-    progressed = False
-    while q.pending:
-      base, off, end = q.pending[0]
-      if off >= end:
-        q.pending.popleft()
+  def _drain_queue(self):
+    """Execute packets in submission order until empty or blocked on a host WAIT."""
+    while self.pending:
+      cmd, off, seq = self.pending[0]
+      if off >= cmd.nbytes:
+        self.tl[0] = seq
+        self.pending.popleft()
         continue
-      hdr = bytes(to_mv(base + off, abi.PKT_SIZE))
+      hdr = cmd[off:off + abi.PKT_SIZE]
       op = struct.unpack_from("<I", hdr, 0)[0]
       if op == abi.PKT_EXEC:
-        _, arg_bytes, prog_addr, prog_bytes, _, prog_id, _ = struct.unpack_from("<IIQIIQQ", bytes(to_mv(base + off, 40)), 0)
-        sz = round_up(40 + arg_bytes, abi.PKT_SIZE)
-        args = bytes(to_mv(base + off + 40, arg_bytes))
+        _, arg_bytes, prog_addr, prog_bytes, _, prog_id = struct.unpack("<IIQIIQ", hdr)
+        sz = round_up(abi.PKT_SIZE + arg_bytes, abi.PKT_SIZE)
+        args = bytes(cmd[off + abi.PKT_SIZE:off + abi.PKT_SIZE + arg_bytes])
         self._exec_kernel(prog_addr, prog_bytes, prog_id, args)
       elif op == abi.PKT_COPY:
         _, _, dst, src, nbytes = struct.unpack_from("<IIQQI", hdr, 0)
         sz = abi.PKT_SIZE
         if nbytes: self._mem_write(dst, self._mem_read(src, nbytes))
-      elif op == abi.PKT_WAIT:
-        _, flags, addr_lo, addr_hi, val = struct.unpack_from("<IIIII", hdr, 0)
+      elif op in (abi.PKT_WAIT, abi.PKT_SIGNAL):
+        _, _, addr, val = struct.unpack_from("<IIQI", hdr)
         sz = abi.PKT_SIZE
-        if flags & abi.SYNC_LOCAL:
-          cur = q.tl if addr_lo == abi.QUEUE_TL else q.sync
-        else:
-          addr = addr_lo | (addr_hi << 32)
-          cur = struct.unpack("<I", bytes(to_mv(addr, 4)))[0]
-        if _before(cur, val): return progressed
-      elif op == abi.PKT_SIGNAL:
-        _, flags, addr_lo, addr_hi, val = struct.unpack_from("<IIIII", hdr, 0)
-        sz = abi.PKT_SIZE
-        if flags & abi.SYNC_LOCAL:
-          if addr_lo == abi.QUEUE_TL: q.tl = val
-          elif addr_lo == abi.QUEUE_SYNC: q.sync = val
-        elif (addr_hi >> 30) == 1:
-          other = self.copy_q if q is self.compute else self.compute
-          if addr_lo == abi.QUEUE_TL: other.tl = val
-          elif addr_lo == abi.QUEUE_SYNC: other.sync = val
-        else:
-          addr = addr_lo | (addr_hi << 32)
-          to_mv(addr, 4)[:] = struct.pack("<I", val)
+        if op == abi.PKT_SIGNAL: to_mv(addr, 4)[:] = struct.pack("<I", val)
+        elif _before(struct.unpack("<I", to_mv(addr, 4))[0], val): return
       elif op == abi.PKT_TIMESTAMP:
         _, _, addr, _ = struct.unpack_from("<IIQI", hdr, 0)
         sz = abi.PKT_SIZE
@@ -434,21 +409,15 @@ class SimCard(Card):
         raise NotImplementedError("PKT_LINK (Ethernet) is not yet wired in extra/ttsim; use via='pcie'")
       else:
         raise RuntimeError(f"unknown queue packet opcode {op}")
-      q.pending[0] = (base, off + sz, end)
-      progressed = True
-    return progressed
-
-  def _drain_queues(self):
-    while self._step_queue(self.compute) or self._step_queue(self.copy_q):
-      pass
+      self.pending[0] = (cmd, off + sz, seq)
 
   def wait_signal(self, mv, value: int, idx: int = 0):
-    self._drain_queues()
+    self._drain_queue()
     if ((int(mv[idx]) - value) & 0xFFFFFFFF) >= 0x80000000:
       raise RuntimeError(f"{self.name}: ttsim signal stalled waiting for {value} (got {int(mv[idx])})")
 
   def sync(self):
-    self._drain_queues()
+    self._drain_queue()
     self.wait_signal(self.tl, int(self.tl[1]), 0)
 
   def close(self):
