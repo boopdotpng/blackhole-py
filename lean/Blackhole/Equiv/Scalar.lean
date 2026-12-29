@@ -22,6 +22,8 @@ class BHField (R : Type) where
   exp2   : R → R
   log2   : R → R
   sqrt   : R → R
+  lt     : R → R → Bool
+  eq     : R → R → Bool
   -- Rational bridge for 0 and 1
   ofRat_zero : ofRat 0 1 = zero
   ofRat_one  : ofRat 1 1 = one
@@ -29,6 +31,7 @@ class BHField (R : Type) where
   ofRat_mul  : ∀ (a b : Int) (d1 d2 : Nat), d1 > 0 → d2 > 0 →
                  mul (ofRat a d1) (ofRat b d2) = ofRat (a * b) (d1 * d2)
   ofRat_neg  : ∀ (a : Int) (d : Nat), neg (ofRat a d) = ofRat (-a) d
+  ofRat_cancel : ∀ (a : Int) (d k : Nat), d > 0 → k > 0 → ofRat (a * Int.ofNat k) (d * k) = ofRat a d
   -- Additive abelian group laws
   add_comm   : ∀ a b : R, add a b = add b a
   add_assoc  : ∀ a b c : R, add (add a b) c = add a (add b c)
@@ -79,6 +82,8 @@ def ln2 : R := recip log2e
 def exp (x : R) : R := exp2 (mul log2e x)
 def sigmoid (x : R) : R := recip (add one (exp (neg x)))
 def silu (x : R) : R := mul x (sigmoid x)
+def gelu (x : R) : R :=
+  mul x (sigmoid (mul (ofRat 6693141 4194304) (add x (mul (ofRat 12003091 268435456) (mul (mul x x) x)))))
 def tanh (x : R) : R :=
   let e2 := exp (mul (ofRat 2 1) x)
   div (sub e2 one) (add e2 one)
@@ -178,8 +183,10 @@ def maxN : Nat → (Nat → R) → R
 
 theorem sumN_zero (f : Nat → R) : sumN 0 f = zero := rfl
 theorem sumN_succ (n : Nat) (f : Nat → R) : sumN (n + 1) f = add (sumN n f) (f n) := rfl
+theorem sumN_one (f : Nat → R) : sumN 1 f = f 0 := by simp [sumN, zero_add]
 theorem maxN_zero (f : Nat → R) : maxN 0 f = negInf := rfl
 theorem maxN_succ (n : Nat) (f : Nat → R) : maxN (n + 1) f = max (maxN n f) (f n) := rfl
+theorem maxN_one (f : Nat → R) : maxN 1 f = f 0 := by simp [maxN, max_comm, max_negInf_right]
 
 theorem sumN_congr {n : Nat} {f g : Nat → R} (h : ∀ k, k < n → f k = g k) :
     sumN n f = sumN n g := by
@@ -201,6 +208,60 @@ theorem sumN_const_zero (n : Nat) : sumN n (fun _ => (zero : R)) = zero := by
   induction n with
   | zero => rfl
   | succ n ih => simp only [sumN, ih, add_zero]
+
+theorem sumN_const (n : Nat) (c : R) : sumN n (fun _ => c) = mul (ofRat (Int.ofNat n) 1) c := by
+  induction n with
+  | zero =>
+    change zero = mul (ofRat 0 1) c
+    rw [ofRat_zero, zero_mul]
+  | succ n ih =>
+    simp only [sumN, ih]
+    have h1 : add (mul (ofRat (Int.ofNat n) 1) c) c = mul (add (ofRat (Int.ofNat n) 1) one) c := by
+      rw [right_distrib, one_mul]
+    rw [h1, ← ofRat_one, ofRat_add _ _ 1 (by decide)]
+    rfl
+
+theorem sumN_const_mul_inv (n : Nat) (hn : n > 0) (c : R) :
+    mul (sumN n (fun _ => c)) (ofRat 1 n) = c := by
+  rw [sumN_const, mul_comm (ofRat (Int.ofNat n) 1) c, mul_assoc,
+      ofRat_mul (Int.ofNat n) 1 1 n (by decide) hn]
+  have h1 : Int.ofNat n * 1 = 1 * Int.ofNat n := Int.mul_comm _ _
+  rw [h1, ofRat_cancel 1 1 n (by decide) hn, ofRat_one, mul_one]
+
+theorem sumN_ite_eq (n i : Nat) (hi : i < n) (f : Nat → R) :
+    sumN n (fun k => if k = i then f k else zero) = f i := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    simp only [sumN]
+    by_cases hni : n = i
+    · subst hni
+      have hz : sumN n (fun k => if k = n then f k else zero) = zero := by
+        calc sumN n (fun k => if k = n then f k else zero)
+            = sumN n (fun _ => (zero : R)) := by
+                apply sumN_congr
+                intro k hk
+                have hne : k ≠ n := by omega
+                simp [hne]
+          _ = zero := sumN_const_zero n
+      rw [hz, zero_add]
+      simp
+    · have hi' : i < n := by omega
+      rw [ih hi']
+      simp [hni, add_zero]
+
+theorem sumN_ite_eq_symm (n i : Nat) (hi : i < n) (f : Nat → R) :
+    sumN n (fun k => if i = k then f k else zero) = f i := by
+  have heq : sumN n (fun k => if i = k then f k else zero) =
+             sumN n (fun k => if k = i then f k else zero) := by
+    apply sumN_congr
+    intro k _
+    by_cases h : k = i
+    · subst h; simp
+    · have h2 : i ≠ k := Ne.symm h
+      simp [h, h2]
+  rw [heq]
+  exact sumN_ite_eq n i hi f
 
 theorem maxN_const_negInf (n : Nat) : maxN n (fun _ => (negInf : R)) = negInf := by
   induction n with
@@ -286,6 +347,59 @@ theorem sumN_swap (a b : Nat) (f : Nat → Nat → R) :
     exact sumN_const_zero b
   | succ a ih =>
     simp only [sumN, ih, ← sumN_add]
+
+theorem sumN_swap3_rev (a b c : Nat) (f : Nat → Nat → Nat → R) :
+    sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) =
+    sumN c (fun k => sumN b (fun j => sumN a (fun i => f i j k))) := by
+  have h1 : sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) =
+            sumN a (fun i => sumN c (fun k => sumN b (fun j => f i j k))) := by
+    apply sumN_congr; intro i _; exact sumN_swap b c (f i)
+  rw [h1, sumN_swap]
+  apply sumN_congr; intro k _
+  exact sumN_swap a b (fun i j => f i j k)
+
+theorem sumN_swap3_rotL (a b c : Nat) (f : Nat → Nat → Nat → R) :
+    sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) =
+    sumN b (fun j => sumN c (fun k => sumN a (fun i => f i j k))) := by
+  rw [sumN_swap]
+  apply sumN_congr; intro j _
+  exact sumN_swap a c (fun i k => f i j k)
+
+theorem sumN_swap3_rotR (a b c : Nat) (f : Nat → Nat → Nat → R) :
+    sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) =
+    sumN c (fun k => sumN a (fun i => sumN b (fun j => f i j k))) := by
+  have h1 : sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) =
+            sumN a (fun i => sumN c (fun k => sumN b (fun j => f i j k))) := by
+    apply sumN_congr; intro i _; exact sumN_swap b c (f i)
+  rw [h1, sumN_swap]
+
+theorem sumN_tile_congr {a b ab : Nat} (hab : ab = a * b) {f : Nat → Nat → R} {g : Nat → R}
+    (h : ∀ i j, i < a → j < b → f i j = g (i * b + j)) :
+    sumN a (fun i => sumN b (fun j => f i j)) = sumN ab g := by
+  subst hab
+  rw [sumN_tile a b g]
+  apply sumN_congr; intro i hi
+  apply sumN_congr; intro j hj
+  exact h i j hi hj
+
+theorem sumN_untile_congr {a b ab : Nat} (hab : ab = a * b) {f : Nat → R} {g : Nat → Nat → R}
+    (h : ∀ i j, i < a → j < b → f (i * b + j) = g i j) :
+    sumN ab f = sumN a (fun i => sumN b (fun j => g i j)) := by
+  subst hab
+  rw [sumN_tile a b f]
+  apply sumN_congr; intro i hi
+  apply sumN_congr; intro j hj
+  exact h i j hi hj
+
+theorem sumN_tile3_congr {a b c abc : Nat} (habc : abc = a * b * c) {f : Nat → Nat → Nat → R} {g : Nat → R}
+    (h : ∀ i j k, i < a → j < b → k < c → f i j k = g ((i * b + j) * c + k)) :
+    sumN a (fun i => sumN b (fun j => sumN c (fun k => f i j k))) = sumN abc g := by
+  subst habc
+  rw [sumN_tile (a * b) c g, sumN_tile a b (fun t => sumN c (fun k => g (t * c + k)))]
+  apply sumN_congr; intro i hi
+  apply sumN_congr; intro j hj
+  apply sumN_congr; intro k hk
+  exact h i j k hi hj hk
 
 theorem maxN_max (n : Nat) (f g : Nat → R) :
     maxN n (fun k => max (f k) (g k)) = max (maxN n f) (maxN n g) := by

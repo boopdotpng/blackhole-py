@@ -7,14 +7,17 @@ with zero `sorry`s in `lean/Blackhole/Soundness.lean`.
 from __future__ import annotations
 import atexit, json, subprocess, threading
 from pathlib import Path
+from typing import cast
 from tinybh.compiler.ir import (
   Barrier, Gather, KernelProgram, MemRef, Multicast, Op, Port, Push, Region, RemoteRead, Route, Send, Store, Val,
 )
-from tinybh.compiler.lower import Step
+from tinybh.compiler.lower import InstPlan, Step, Sync
 
 _BH_CHECK_BIN = Path(__file__).resolve().parents[2] / "lean" / ".lake" / "build" / "bin" / "bh_check"
 
-def bh_check_path() -> Path: return _BH_CHECK_BIN
+def bh_check_path() -> Path:
+  """Return the expected filesystem path to the compiled Lean 4 `bh_check` executable."""
+  return _BH_CHECK_BIN
 
 # **** Persistent `bh_check --serve` client (<1ms per kernel) ****
 
@@ -76,12 +79,14 @@ _CLIENT = _LeanClient()
 def _ser_val(v: Val) -> dict:
   base = {"op": v.op, "vmin": int(v.vmin), "vmax": int(v.vmax)}
   match v.op:
-    case "const": return {**base, "arg": int(v.arg)}
+    case "const": return {**base, "arg": int(cast(int, v.arg))}
     case "special": return {**base, "arg": str(v.arg)}
-    case "param": return {**base, "idx": int(v.arg[0]), "name": str(v.arg[1])}
-    case "index": return {**base, "opener": int(v.arg)}
+    case "param":
+      p = cast(tuple[int, str], v.arg)
+      return {**base, "idx": int(p[0]), "name": str(p[1])}
+    case "index": return {**base, "opener": int(cast(int, v.arg))}
     case "load_l1":
-      m = v.arg
+      m = cast(MemRef, v.arg)
       return {
         **base,
         "buf": int(m.id),
@@ -89,7 +94,9 @@ def _ser_val(v: Val) -> dict:
         "idx": _ser_val(v.src[0]),
         "stride_words": int(m.stride // 4),
       }
-    case "state" | "result": return {**base, "opener": int(v.arg[0]), "slot": int(v.arg[1])}
+    case "state" | "result":
+      st = cast(tuple[int, int], v.arg)
+      return {**base, "opener": int(st[0]), "slot": int(st[1])}
     case "select" | "clamp": return {**base, "src": [_ser_val(s) for s in v.src]}
     case _: return {**base, "src": [_ser_val(s) for s in v.src]}
 
@@ -182,6 +189,7 @@ def _ser_op_kind(o: Op) -> dict:
     case "UNPACK":
       return {"kind": "unpack", "dst_space": o.dst[0].space, "is_empty": len(o.src) == 0}
     case "FPU":
+      assert isinstance(o.arg, InstPlan)
       return {"kind": "fpu", "plan_kind": str(o.arg.kind), "release": int(getattr(o.arg, "release", 0))}
     case "SFPU":
       d: dict = {"kind": "sfpu"}
@@ -217,6 +225,7 @@ def _ser_op_kind(o: Op) -> dict:
       assert isinstance(o.arg, Region)
       return {"kind": "end", "opener": int(o.arg.opener)}
     case "SYNC":
+      assert isinstance(o.arg, Sync)
       return {
         "kind": "sync",
         "src": int(o.arg.src), "dst": int(o.arg.dst),

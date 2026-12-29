@@ -317,15 +317,28 @@ private def applyEnvConstraints (env : List (Val × Int × Int)) (v : Val) (lo h
   env.foldl (fun (cLo, cHi) (ev, eLo, eHi) =>
     if ev.sameExpr v then (max cLo eLo, min cHi eHi) else (cLo, cHi)) (lo, hi)
 
-private def pinnedCore? (env : List (Val × Int × Int)) : Option (Int × Int × Int) :=
-  let findExact (k : String) : Option Int :=
-    env.findSome? fun (ev, lo, hi) =>
-      match ev with
-      | .special s _ _ => if s == k && lo == hi then some lo else none
-      | _ => none
-  match findExact "id", findExact "x", findExact "y" with
-  | some cid, some cx, some cy => some (cid, cx, cy)
-  | _, _, _ => none
+/-- Compute exact `[min, max]` of a core-only `Val` over active workers reachable under core-only `IF` constraints in `env`. -/
+private def evalCoreRangeUnder (p : Program) (env : List (Val × Int × Int)) (v : Val) : Option (Int × Int) := Id.run do
+  let coreConds := env.filter (fun (ev, _, _) => ev.isCoreOnly)
+  let mut lo? : Option Int := none
+  let mut hi? : Option Int := none
+  let mut anyReachable := false
+  for (cid, cx, cy) in p.activeCoords do
+    let reachable := coreConds.all fun (ev, eLo, eHi) =>
+      match ev.evalCore cid cx cy with
+      | some x => eLo ≤ x && x ≤ eHi
+      | none => true
+    if reachable then
+      anyReachable := true
+      match v.evalCore cid cx cy with
+      | none => return none
+      | some x =>
+        lo? := some (match lo? with | none => x | some lo => min lo x)
+        hi? := some (match hi? with | none => x | some hi => max hi x)
+  if !anyReachable then return evalCoreRange p v
+  match lo?, hi? with
+  | some lo, some hi => return some (lo, hi)
+  | _, _ => return none
 
 mutual
 
@@ -336,10 +349,7 @@ def evalValInterval (p : Program) (idxB : List (Int × Int × Int)) (rangeBounds
   | 0, _ => none
   | fuel + 1, v =>
     let raw? : Option (Int × Int) :=
-      if v.isCoreOnly then
-        match pinnedCore? env with
-        | some (cid, cx, cy) => (v.evalCore cid cx cy).map (fun x => (x, x))
-        | none => evalCoreRange p v
+      if v.isCoreOnly then evalCoreRangeUnder p env v
       else match v with
       | .const n _ _ => some (n, n)
       | .special "id" _ _ => if p.cores > 0 then some (0, (p.cores : Int) - 1) else none
@@ -927,8 +937,15 @@ def checkRaceFreedomRun (p : Program) : Option (Int × String) := Id.run do
                   let conflict := slotsOverlap a.slot b.slot || (a.isWrite && b.isWrite && a.slot.space == .dst && b.slot.space == .dst)
                   let mutEx := mutuallyExclusive a.scope b.scope
                   if conflict && (a.idx < b.idx || mutEx) then
+                    let sameRingSlot :=
+                      a.slot.space == b.slot.space &&
+                      a.slot.outputIdx == b.slot.outputIdx &&
+                      a.slot.atAddr == b.slot.atAddr &&
+                      a.slot.size == b.slot.size &&
+                      a.slot.depth == b.slot.depth &&
+                      a.slot.ring == b.slot.ring
                     let allowed? : Option Nat :=
-                      if !mutEx && a.slot.valId == b.slot.valId && a.slot.ring.contains f.opener && a.slot.depth > 1 then
+                      if !mutEx && sameRingSlot && a.slot.ring.contains f.opener && a.slot.depth > 1 then
                         if a.slot.ring.getLast? != some f.opener then none
                         else if scopeTrips p a.slot.ring ≤ a.slot.depth then none
                         else some a.slot.depth

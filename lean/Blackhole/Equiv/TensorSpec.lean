@@ -21,6 +21,33 @@ def unflatIndex : List Nat → Nat → List Nat
     let stride := ss.foldl (· * ·) 1
     (if stride == 0 then 0 else idx / stride) :: unflatIndex ss (if stride == 0 then 0 else idx % stride)
 
+private theorem foldl_mul_pos : ∀ (l : List Nat) (acc : Nat), acc > 0 → l.all (· > 0) = true → l.foldl (· * ·) acc > 0
+  | [], acc, hacc, _ => hacc
+  | x :: xs, acc, hacc, hall => by
+    simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hall
+    exact foldl_mul_pos xs (acc * x) (Nat.mul_pos hacc hall.1) hall.2
+
+/-- Exact round-trip identity: `flatIndex shape (unflatIndex shape idx) = idx` for any non-empty
+    positive shape — collapses stacked `RawTensor.reshape` chains before `omega` ever sees them! -/
+theorem flatIndex_unflatIndex : ∀ (shape : List Nat) (idx : Nat),
+    shape ≠ [] → shape.all (· > 0) = true →
+    flatIndex shape (unflatIndex shape idx) = idx
+  | [], _, hne, _ => absurd rfl hne
+  | [_], idx, _, _ => by
+    simp [unflatIndex, flatIndex]
+  | _ :: b :: ss, idx, _, hall => by
+    simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hall
+    have hpos : (b :: ss).foldl (· * ·) 1 > 0 :=
+      foldl_mul_pos (b :: ss) 1 (by decide) (by simp [hall.2.1, hall.2.2])
+    have hne0 : ((b :: ss).foldl (· * ·) 1 == 0) = false := by
+      cases h : ((b :: ss).foldl (· * ·) 1 == 0)
+      · rfl
+      · exfalso; have := beq_iff_eq.mp h; omega
+    conv => lhs; unfold unflatIndex; simp only [hne0, Bool.false_eq_true, ↓reduceIte]; unfold flatIndex
+    rw [flatIndex_unflatIndex (b :: ss) (idx % (b :: ss).foldl (· * ·) 1) (List.cons_ne_nil _ _) (by simp [hall.2.1, hall.2.2])]
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod idx _
+
 /-- Replace element at index `axis` in a coordinate list. -/
 def listSet (xs : List Nat) (axis : Nat) (v : Nat) : List Nat :=
   match xs, axis with
@@ -37,7 +64,7 @@ def listInsert (xs : List Nat) (axis : Nat) (v : Nat) : List Nat :=
 
 /-- Primitive unary ops on ideal reals. -/
 inductive UnaryOp where
-  | neg | exp2 | log2 | exp | sqrt | rsqrt | recip | silu | sigmoid | tanh | abs | relu
+  | neg | exp2 | log2 | exp | sqrt | rsqrt | recip | silu | gelu | sigmoid | tanh | abs | relu
   deriving DecidableEq, Repr
 
 /-- Primitive binary ops on ideal reals. -/
@@ -74,6 +101,8 @@ inductive RawTensor (R : Type) where
   | reduce  (op : ReduceOp) (x : RawTensor R) (axis : Nat) (axisLen : Nat) (keepdim : Bool)
   | whereLt (lhs rhs : List Nat → Int) (t f : RawTensor R)
   | whereEq (lhs rhs : List Nat → Int) (t f : RawTensor R)
+  | whereValLt (a b t f : RawTensor R) (aShape bShape tShape fShape : List Nat)
+  | whereValEq (a b t f : RawTensor R) (aShape bShape tShape fShape : List Nat)
 
 /-- Evaluate a unary op in `BHField R`. -/
 def evalUnary {R : Type} [BHField R] : UnaryOp → R → R
@@ -85,6 +114,7 @@ def evalUnary {R : Type} [BHField R] : UnaryOp → R → R
   | .rsqrt,   x => rsqrt x
   | .recip,   x => recip x
   | .silu,    x => silu x
+  | .gelu,    x => gelu x
   | .sigmoid, x => sigmoid x
   | .tanh,    x => tanh x
   | .abs,     x => abs x
@@ -150,6 +180,16 @@ def evalTensor {R : Type} [BHField R] (env : Nat → List Nat → R) : RawTensor
       if decide (lhs coords < rhs coords) then evalTensor env t coords else evalTensor env f coords
   | .whereEq lhs rhs t f, coords =>
       if decide (lhs coords = rhs coords) then evalTensor env t coords else evalTensor env f coords
+  | .whereValLt a b t f aShape bShape tShape fShape, coords =>
+      if BHField.lt (evalTensor env a (bcastCoords aShape coords)) (evalTensor env b (bcastCoords bShape coords)) then
+        evalTensor env t (bcastCoords tShape coords)
+      else
+        evalTensor env f (bcastCoords fShape coords)
+  | .whereValEq a b t f aShape bShape tShape fShape, coords =>
+      if BHField.eq (evalTensor env a (bcastCoords aShape coords)) (evalTensor env b (bcastCoords bShape coords)) then
+        evalTensor env t (bcastCoords tShape coords)
+      else
+        evalTensor env f (bcastCoords fShape coords)
 
 -- **** Hierarchical Compositional Model Lemmas (Level 2 & Level 3, including Cross-Layer Fusion!) ****
 
