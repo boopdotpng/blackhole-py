@@ -24,14 +24,7 @@ _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "f16": dtype
 @cache
 def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc, route, stages, slab):
   dt_o = _DT[out_dt]
-  # P150 workers are column-major with 10 rows per column (col 13 has 8 rows for cores=138).
-  if cores == 1:
-    gc, gr = 1, 1
-  elif cores == 138:
-    gc, gr = 14, 10
-  else:
-    assert cores % 10 == 0, cores
-    gc, gr = cores // 10, 10
+  gc, gr = ((cores + 9) // 10, min(cores, 10))
 
   @b.kernel(cores=cores)
   def gemm_bench(graph, A, B):
@@ -45,21 +38,13 @@ def _make_gemm(cores, bm, bn, in_a, in_b, out_dt, phases, t_b, epilogue, l1_acc,
 
     if route == "direct" or cores == 1:
       row_g, col_g = None, None
-    elif route == "mcast_01":
-      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
-      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
-      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(graph.core.y % w_row, graph.core.y), noc=0)
-      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, (graph.core.x + 1) % h_col), noc=1)
-    elif route == "mcast_10":
-      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
-      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
-      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(graph.core.y % w_row, graph.core.y), noc=1)
-      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, (graph.core.x + 1) % h_col), noc=0)
-    else:  # mcast_bad: all leaders concentrated on x=0 / y=0
-      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else gc
-      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else gr
-      row_g = graph.rect(0, graph.core.y, w_row, 1, root=(0, graph.core.y), noc=0)
-      col_g = graph.rect(graph.core.x, 0, 1, h_col, root=(graph.core.x, 0), noc=1)
+    else:
+      x, y = graph.core.x, graph.core.y
+      w, h = graph.core.row.size, graph.core.col.size
+      nr = int(route == "mcast_10")
+      rx, ry = (0, 0) if route == "mcast_bad" else (y % w, (x + 1) % h)
+      row_g = graph.rect(0, y, w, 1, root=(rx, y), noc=nr)
+      col_g = graph.rect(x, 0, 1, h, root=(x, ry), noc=1 - nr)
 
     for wi in graph.loop(m_waves):
       for wj in graph.loop(n_waves):
@@ -121,7 +106,7 @@ def gemm_groups(seed=101, count=90):
   rng = Random(seed)
   seen = set()
   while len(seen) < count:
-    cores = rng.choice([1, 20, 40, 80, 138, 138, 138, 138])
+    cores = rng.choice([1, 20, 40, 80, 140, 140, 140, 140])
     bm, bn = rng.choice([(1, 1), (2, 2), (2, 4), (4, 2), (4, 4), (4, 4)])
     if cores == 1:
       mb, nb = rng.choice([1, 2, 4]), rng.choice([1, 2, 4])
@@ -209,7 +194,7 @@ def _make_gemm_slab(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_s
           return mr, nr, 1
         return (mr < mb).where(mr, 0), (nr < nb).where(nr, 0), (mr < mb) & (nr < nb)
     elif folded == 1:
-      # 16x8 folded grid on 138 workers
+      # 16x8 folded grid on 140 workers
       m_waves, n_waves = (m_blks + 15) // 16, (n_blks + 7) // 8
       in_l = graph.core.x < 8
       in_r = (graph.core.x >= 8) & (graph.core.y < 8)
@@ -234,7 +219,7 @@ def _make_gemm_slab(cores, in_b, out_dt, rm, rn, slab, folded, phases, a_st, b_s
         nr = (8 * wj + in_l.where(graph.core.x, graph.core.y)) * rn
         return (in_g & (mr < mb)).where(mr, 0), (in_g & (nr < nb)).where(nr, 0), in_g & (mr < mb) & (nr < nb)
     else:
-      # 8x16 folded grid on 138 workers
+      # 8x16 folded grid on 140 workers
       m_waves, n_waves = (m_blks + 7) // 8, (n_blks + 15) // 16
       in_l = graph.core.x < 8
       in_r = (graph.core.x >= 8) & (graph.core.y < 8)
@@ -317,7 +302,7 @@ def gemm_slab_groups(seed=151, count=90):
       continue
     cands = []
     for folded in (0, 1, 2):
-      cores = 130 if folded == 0 else 138
+      cores = 130 if folded == 0 else 140
       for rm, rn in ((1, 1), (2, 1), (1, 2), (2, 2), (3, 1)):
         if mb % rm or nb % rn:
           continue
@@ -360,7 +345,7 @@ def _make_multipass(cores, kind, in_dt, out_dt, w_face, w_route, stages, cache_x
     mt, groups, faces = X.tiles
     Y = graph.dram((mt, groups, faces, 16, 16), dt_o)
     wg = None
-    if cores == 138 and w_route not in ("direct", "none"):
+    if cores == 140 and w_route not in ("direct", "none"):
       wg = graph.core.all.with_root((0, 0), noc=int(w_route[-1]))
     w_l1 = W.mcast(to=wg) if wg else W.read() if w_route == "direct" else None
 
@@ -448,7 +433,7 @@ def multipass_groups(seed=202, count=80):
   rng = Random(seed)
   seen = set()
   while len(seen) < count:
-    cores = rng.choice([1, 16, 48, 96, 138, 138, 138])
+    cores = rng.choice([1, 16, 48, 96, 140, 140, 140])
     # Deliberately include non-multiples of cores for partial shard waves!
     mt = rng.choice([cores, cores * 2, cores * 3, max(cores, int(cores * 1.4)), max(cores, int(cores * 2.6))])
     groups = rng.choice([4, 8, 12, 16, 24, 32])
@@ -461,7 +446,7 @@ def multipass_groups(seed=202, count=80):
     key = (cores, mt, groups, faces, kind, in_dt, out_dt, w_face, do_t)
     if key in seen:
       continue
-    w_routes = ["direct", "all0", "all1"] if (cores == 138 and kind == "rmsnorm") else ["direct"]
+    w_routes = ["direct", "all0", "all1"] if (cores == 140 and kind == "rmsnorm") else ["direct"]
     cands = []
     for wr in w_routes:
       for cx in (False, True):
@@ -501,7 +486,7 @@ def _make_collective(cores, kind, dt, noc_id, stages, active_pct):
     _, trips, faces = X.tiles
     Y = graph.dram(X)
     if kind == "bcast_l1":
-      w_row = (graph.core.y < 8).where(14, 13) if cores == 138 else (cores // 10)
+      w_row = graph.core.row.size
       grp = graph.rect(0, graph.core.y, w_row, 1, root=(0, graph.core.y), noc=noc_id)
       for i in graph.loop(trips):
         v = X[graph.core.id, i].read(depth=stages).silu().pack(dtype=d)
@@ -509,7 +494,7 @@ def _make_collective(cores, kind, dt, noc_id, stages, active_pct):
         Y[graph.core.id, i] = (bc + 0.25).pack(dtype=d)
     elif kind == "send":
       # Ring along Y within each column (all cores in column-major grid have valid Y neighbors!)
-      h_col = (graph.core.x < 13).where(10, 8) if cores == 138 else 10
+      h_col = graph.core.col.size
       ny = (graph.core.y + 1) % h_col
       py = (graph.core.y + h_col - 1) % h_col
       for i in graph.loop(trips):
@@ -518,7 +503,7 @@ def _make_collective(cores, kind, dt, noc_id, stages, active_pct):
         Y[graph.core.id, i] = (loc + peer).pack(dtype=d)
     elif kind == "gather":
       # Single-root gather into (0, 0) from row 0 (works inside loops!).
-      cnt = 13 if cores == 138 else (cores // 10)
+      cnt = cores // 10
       pred = (graph.core.y == 0) & (graph.core.x < cnt)
       for i in graph.loop(trips):
         loc = X[graph.core.id, i].read(depth=stages)
@@ -560,7 +545,7 @@ def collective_groups(seed=303, count=70):
   seen = set()
   while len(seen) < count:
     kind = rng.choice(["bcast_l1", "send", "gather", "cond_causal", "partial_on"])
-    cores = rng.choice([20, 40, 80, 138, 138]) if kind in ("bcast_l1", "send", "gather") else rng.choice([16, 64, 138])
+    cores = rng.choice([20, 40, 80, 140, 140]) if kind in ("bcast_l1", "send", "gather") else rng.choice([16, 64, 140])
     trips = rng.choice([4, 8, 12, 16]) if kind == "cond_causal" else rng.choice([4, 8, 16, 32])
     faces = rng.choice([1, 2, 4]) if kind != "gather" else rng.choice([1, 2])
     dt = rng.choice(["f32", "bf16"])
@@ -661,7 +646,7 @@ def stream_dtype_groups(seed=353, count=70):
   attempts = 0
   while len(seen) < count and attempts < count * 20:
     attempts += 1
-    cores = rng.choice([1, 16, 48, 96, 138, 138, 138])
+    cores = rng.choice([1, 16, 48, 96, 140, 140, 140])
     mt = rng.choice([cores * 2, cores * 4, cores * 8, cores * 16, cores * 32, int(cores * 3.5), int(cores * 11.3)])
     faces = rng.choice([1, 2, 4, 8])
     in_dt = rng.choice(["bf16", "bf16", "f16", "f32"])
@@ -788,11 +773,11 @@ def _make_rms_sched(nc, stages, g_route, save_t):
 def _llama_sched_params(r):
   op, n, g = r["op"], r["n"], r["g"]
   if op == "swiglu_fwd":
-    return _make_swiglu_fwd_sched(min(138, n * g), r["stages"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 2, {}
+    return _make_swiglu_fwd_sched(min(140, n * g), r["stages"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 2, {}
   if op == "swiglu_bwd":
-    return _make_swiglu_bwd_sched(min(138, n * g), r["stages"], r["fused"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 3, {}
+    return _make_swiglu_bwd_sched(min(140, n * g), r["stages"], r["fused"]), [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * 3, {}
   return (
-    _make_rms_sched(min(138, n), r["stages"], r["g_route"], op == "rms_saved").specialize(eps=1e-5),
+    _make_rms_sched(min(140, n), r["stages"], r["g_route"], op == "rms_saved").specialize(eps=1e-5),
     [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)],
     {},
   )
@@ -817,7 +802,7 @@ def llama_sched_groups():
       if len(rows) >= 2:
         yield rows
   for op in ("rms", "rms_saved"):
-    for n, g in ((138, 16), (256, 32), (384, 32), (512, 32), (512, 48), (276, 24), (414, 32), (300, 16)):
+    for n, g in ((140, 16), (256, 32), (384, 32), (512, 32), (512, 48), (276, 24), (414, 32), (300, 16)):
       gid += 1
       rows = []
       for gr in ("direct", "all0", "all1"):
@@ -844,7 +829,7 @@ def _llama_unseen_params(r):
   op = r["op"]
   if op == "rmsnorm_bwd_dx":
     n, g = r["n"], r["g"]
-    k = b.kernel(t.rmsnorm_bwd_dx, cores=min(138, n), for_gemm=r["for_gemm"])
+    k = b.kernel(t.rmsnorm_bwd_dx, cores=min(140, n), for_gemm=r["for_gemm"])
     args = [
       b.Buffer((n, g, 4, 16, 16), dtypes.f32),
       b.Buffer((n, g, 4, 16, 16), dtypes.f32),
@@ -854,7 +839,7 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "attn_fwd":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
-    k = b.kernel(t.attn_fwd, cores=min(138, bs * hq), phases=r["phases"])
+    k = b.kernel(t.attn_fwd, cores=min(140, bs * hq), phases=r["phases"])
     args = [
       b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
@@ -863,7 +848,7 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "attn_bwd_dq":
     bs, st, hq, hkv, hdt = r["bs"], r["st"], r["hq"], r["hkv"], r["hdt"]
-    k = b.kernel(t.attn_bwd_dq, cores=min(138, bs * hq), phases=r["phases"])
+    k = b.kernel(t.attn_bwd_dq, cores=min(140, bs * hq), phases=r["phases"])
     args = [
       b.Buffer((bs, st, hq, hdt, 16, 16), dtypes.bf16),
       b.Buffer((bs, st, hkv, hdt, 16, 16), dtypes.bf16),
@@ -875,7 +860,7 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "ce_stats_part":
     ct, vs, cnt = r["ct"], r["vs"], r["cnt"]
-    k = b.kernel(t.ce_stats_part, cores=min(138, ct * vs), v_splits=vs)
+    k = b.kernel(t.ce_stats_part, cores=min(140, ct * vs), v_splits=vs)
     args = [
       b.Buffer((ct, vs * cnt, 16, 16), dtypes.bf16),
       b.Buffer((ct, 16, 16), dtypes.i32),
@@ -883,13 +868,13 @@ def _llama_unseen_params(r):
     return k, args, {}
   if op == "ce_stats_merge":
     ct, vs = r["ct"], r["vs"]
-    k = b.kernel(t.ce_stats_merge, cores=min(138, ct))
+    k = b.kernel(t.ce_stats_merge, cores=min(140, ct))
     args = [b.Buffer((ct, vs, 16, 16), dtypes.f32)] * 3
     return k, args, {}
   if op == "llama_gemm_4x4":
     mb, nb, kt = r["mb"], r["nb"], r["kt"]
     folded = r["folded"]
-    nc, gc, gr = (130, 13, 10) if folded == 0 else (138, 8, 16) if folded == 1 else (138, 16, 8)
+    nc, gc, gr = (130, 13, 10) if folded == 0 else (140, 8, 16) if folded == 1 else (140, 16, 8)
     k = b.kernel(t.gemm_4x4, cores=nc, mb=mb, nb=nb, kt=kt, rm=r["rm"], rn=r["rn"], slab=r["slab"],
                  folded=folded, gc=gc, gr=gr, phases=r["phases"])
     return k, [b.Buffer((mb, 4, kt, 16, 16), dtypes.bf16), b.Buffer((nb, kt, 4, 16, 16), dtypes.bf16)], {}
@@ -899,7 +884,7 @@ def _llama_unseen_params(r):
 def llama_unseen_groups():
   gid = 0
   # 1. rmsnorm_bwd_dx
-  for n, g in ((64, 16), (138, 32), (256, 32), (512, 32), (256, 16), (384, 32)):
+  for n, g in ((64, 16), (140, 32), (256, 32), (512, 32), (256, 16), (384, 32)):
     for fg in (False, True):
       gid += 1
       yield [dict(suite="llama_unseen", holdout="llama_unseen", seed=505, group=gid,
@@ -1014,7 +999,7 @@ def all_groups(suites: list[str], gemm_n=140, gemm_slab_n=100, mp_n=140, coll_n=
 
 
 def _run_canary(card, buf):
-  k = _make_swiglu_fwd_sched(138, 2)
+  k = _make_swiglu_fwd_sched(140, 2)
   x = b.Buffer((128, 32, 4, 16, 16), dtypes.bf16)
   args = [x.replace(mem=buf.view(0, x.nbytes)), x.replace(mem=buf.view(x.nbytes, x.nbytes))]
   g = b.Queue()
@@ -1122,7 +1107,7 @@ if __name__ == "__main__":
     with open(args.output, "x") as f:
       card = b.runtime.Card(1)
       try:
-        assert len(card.workers) == 138
+        assert len(card.workers) == 140
         collect(card, f, gs)
       finally:
         card.close()

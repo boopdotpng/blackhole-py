@@ -25,7 +25,7 @@ def make(cores):
       g = graph.core.all.with_root(divmod(root, 10), noc=int(route[-1]))
     elif route.startswith("row"):
       source = graph.core.y
-      w = (graph.core.y < 8).where(14, 13)
+      w = graph.core.row.size
       g = graph.rect(
         0,
         graph.core.y,
@@ -83,7 +83,7 @@ def groups(seed, count):
   rng = Random(seed)
   seen = set()
   while len(seen) < count:
-    c = rng.choice([1, 8, 16, 48, 64, 112, 138, 138, 138, 138, 138])
+    c = rng.choice([1, 8, 16, 48, 64, 112, 140, 140, 140, 140, 140])
     n = rng.choice([3, 5, 6, 7, 9, 10, 14, 18, 20, 22, 28, 30, 36, 40, 52, 56])
     f = rng.choice([1, 2, 4, 8])
     chain = tuple(rng.choices(["silu", "sq", "neg", "add", "mul"], k=rng.randint(1, 4)))
@@ -96,7 +96,7 @@ def groups(seed, count):
     routes = ["replica"]
     if c > 1:
       routes += ["shared"]
-    if c == 138:
+    if c == 140:
       routes += ["all0", "all1", "row0", "row1"]
     variants = [(r, d) for r in routes for d in (1, rng.choice((2, 3, 4)))]
     rng.shuffle(variants)
@@ -163,7 +163,7 @@ if __name__ == "__main__":
     with open(args.output, "x") as out:
       card = b.runtime.Card(1)
       try:
-        assert len(card.workers) == 138
+        assert len(card.workers) == 140
         collect(card, out, cases)
       finally:
         card.close()

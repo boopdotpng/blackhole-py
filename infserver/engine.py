@@ -370,24 +370,30 @@ class Engine:
       req.last_checkpoint = req.pos
 
     dev_sample = self.backend.supports_device_sampling
+    fused_sample = self.backend.supports_fused_sampling
     need_logits = (not req.params.is_greedy) and (not dev_sample)
-    argmax_tok, logits = self.backend.head_step(slot, need_logits=need_logits)
-    if not req.params.is_greedy and dev_sample:
-      dev_tok = self.backend.sample_on_device(slot, req.params, req.history_ids, req.rng)
-      tok = dev_tok if dev_tok is not None else argmax_tok
-    elif need_logits and logits is not None:
-      tok = sample_token(logits, req.params, req.history_ids, req.rng)
+    if fused_sample:
+      tok, _ = self.backend.head_step(slot, need_logits=False, sampling=(req.params, req.history_ids, req.rng))
     else:
-      tok = argmax_tok
+      argmax_tok, logits = self.backend.head_step(slot, need_logits=need_logits)
+      if not req.params.is_greedy and dev_sample:
+        dev_tok = self.backend.sample_on_device(slot, req.params, req.history_ids, req.rng)
+        tok = dev_tok if dev_tok is not None else argmax_tok
+      elif need_logits and logits is not None:
+        tok = sample_token(logits, req.params, req.history_ids, req.rng)
+      else:
+        tok = argmax_tok
     self._on_sampled_token(req, tok)
 
   def _step_decode(self, reqs: list[_Request]):
     slot_tokens: dict[int, int] = {}
     slot_positions: dict[int, int] = {}
+    slot_sampling: dict[int, tuple[SamplingParams, Sequence[int], np.random.Generator]] = {}
     need_logits = False
     need_head = False
 
     dev_sample = self.backend.supports_device_sampling
+    fused_sample = self.backend.supports_fused_sampling
     for r in reqs:
       if r.phase == "bridge":
         slot_tokens[r.slot] = r.prompt_ids[r.pos]
@@ -395,18 +401,25 @@ class Engine:
         # We only need head if this bridge token is the very last prompt token
         if r.pos + 1 == len(r.prompt_ids):
           need_head = True
-          if not r.params.is_greedy and not dev_sample: need_logits = True
+          if fused_sample: slot_sampling[r.slot] = (r.params, r.history_ids, r.rng)
+          elif not r.params.is_greedy and not dev_sample: need_logits = True
       else:
         assert r.pending_token is not None
         slot_tokens[r.slot] = r.pending_token
         slot_positions[r.slot] = r.pos
         need_head = True
-        if not r.params.is_greedy and not dev_sample: need_logits = True
+        if fused_sample: slot_sampling[r.slot] = (r.params, r.history_ids, r.rng)
+        elif not r.params.is_greedy and not dev_sample: need_logits = True
 
     t0 = time.perf_counter()
-    argmax_map, logits_map = self.backend.decode_step(
-      slot_tokens, slot_positions, need_logits=need_logits, run_head=need_head
-    )
+    if fused_sample and need_head:
+      argmax_map, logits_map = self.backend.decode_step(
+        slot_tokens, slot_positions, need_logits=False, run_head=True, sampling=slot_sampling
+      )
+    else:
+      argmax_map, logits_map = self.backend.decode_step(
+        slot_tokens, slot_positions, need_logits=need_logits, run_head=need_head
+      )
     dt = time.perf_counter() - t0
     with self._metrics_lock:
       self._decode_toks_s = len(reqs) / max(dt, 1e-9)
@@ -425,7 +438,9 @@ class Engine:
         if r.pos - r.last_checkpoint >= self.min_cache_tokens:
           self._maybe_save_slot(r.slot)
           r.last_checkpoint = r.pos
-        if not r.params.is_greedy and dev_sample:
+        if fused_sample:
+          tok = argmax_map[r.slot]
+        elif not r.params.is_greedy and dev_sample:
           dev_tok = self.backend.sample_on_device(r.slot, r.params, r.history_ids, r.rng)
           tok = dev_tok if dev_tok is not None else argmax_map[r.slot]
         elif not r.params.is_greedy and logits_map is not None and r.slot in logits_map:
@@ -434,7 +449,9 @@ class Engine:
           tok = argmax_map[r.slot]
         self._on_sampled_token(r, tok)
       else:
-        if not r.params.is_greedy and dev_sample:
+        if fused_sample:
+          tok = argmax_map[r.slot]
+        elif not r.params.is_greedy and dev_sample:
           dev_tok = self.backend.sample_on_device(r.slot, r.params, r.history_ids, r.rng)
           tok = dev_tok if dev_tok is not None else argmax_map[r.slot]
         elif not r.params.is_greedy and logits_map is not None and r.slot in logits_map:

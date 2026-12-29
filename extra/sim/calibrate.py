@@ -130,7 +130,7 @@ def calib_1op_groups(seed=701):
       for fr in (1, 16):
         for faces in (1, 2, 4):
           for trips in (64, 256):
-            cores = rng.choice([1, 138])
+            cores = rng.choice([1, 140])
             row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="fpu", op_name="mvmul",
                        dt=dt, face_rows=fr, faces=faces, fidelity=fid, trips=trips, cores=cores, variant=f"{dt}_f{fid}")
             try:
@@ -147,7 +147,7 @@ def calib_1op_groups(seed=701):
     for fr in ((16,) if op_name in ("row_sum", "row_max", "bcast") else (1, 16)):
       for faces in (1, 4):
         for trips in (64, 256):
-          cores = rng.choice([1, 138])
+          cores = rng.choice([1, 140])
           row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="sfpu", op_name=op_name,
                      dt="f32", face_rows=fr, faces=faces, fidelity=1, trips=trips, cores=cores, variant=op_name)
           try:
@@ -165,7 +165,7 @@ def calib_1op_groups(seed=701):
       for fr in ((16,) if op_name == "transpose" else (1, 16)):
         for faces in (1, 4):
           row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="upk", op_name=op_name,
-                     dt=dt, face_rows=fr, faces=faces, fidelity=1, trips=128, cores=138, variant=f"{dt}_{op_name}")
+                     dt=dt, face_rows=fr, faces=faces, fidelity=1, trips=128, cores=140, variant=f"{dt}_{op_name}")
           try:
             k, args, kw = _calib_1op_params(row)
             k.lower(*args, **kw, to="emit")
@@ -181,7 +181,7 @@ def calib_1op_groups(seed=701):
       if op_name == "write_only" and dt in ("bfp4", "bfp8"):
         continue
       for faces in (1, 2, 4, 8):
-        for cores in (16, 80, 138):
+        for cores in (16, 80, 140):
           trips = 32 if faces >= 4 else 64
           row = dict(suite="calib_1op", seed=seed, group=gid + 1, unit="dram", op_name=op_name,
                      dt=dt, face_rows=16, faces=faces, fidelity=1, trips=trips, cores=cores, variant=f"{dt}_{op_name}")

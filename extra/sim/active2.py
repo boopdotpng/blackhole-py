@@ -111,7 +111,7 @@ def gemv_wide_k_groups(seed=901, count=65):
     w_dt = rng.choice(["bfp4", "bfp8", "bfp8", "bf16"])
     out_dt = "f32" if mode == "res" else rng.choice(["f32", "bf16"])
     fidelity = 1 if w_dt == "bfp4" else rng.choice([1, 2])
-    cores = rng.choice([40, 80, 112, 128, 136, 138])
+    cores = rng.choice([40, 80, 112, 128, 136, 140])
     K = rng.choice([512, 640, 768, 896, 1024, 1280])
     if mode == "dual" and w_dt == "bf16" and K > 768:
       continue
@@ -386,7 +386,7 @@ def deep_chunk_attn_groups(seed=921, count=55):
     attempts += 1
     mode = rng.choice(["multi_chunk_dec", "multi_chunk_dec", "vocab_ce_part"])
     if mode == "multi_chunk_dec":
-      cores = rng.choice([16, 32, 64, 128, 138])
+      cores = rng.choice([16, 32, 64, 128, 140])
       unroll_k = rng.choice([2, 3, 4])
       hd_tiles = rng.choice([2, 4])
       kv_dt = rng.choice(["bf16", "bfp8"])
@@ -396,7 +396,7 @@ def deep_chunk_attn_groups(seed=921, count=55):
       params = {"pos": pos}
       cands = [(1, False), (2, False), (2, True), (3, True)]
     else:
-      cores = rng.choice([20, 40, 80, 138])
+      cores = rng.choice([20, 40, 80, 140])
       unroll_k = 1
       hd_tiles = rng.choice([2, 4, 8])
       kv_dt = rng.choice(["bf16", "f32"])
@@ -493,7 +493,7 @@ def dtype_fpu_groups(seed=931, count=65):
   while len(seen) < count and attempts < count * 15:
     attempts += 1
     mode = rng.choice(["fpu_loop", "dtype_stream"])
-    cores = rng.choice([1, 16, 40, 80, 138])
+    cores = rng.choice([1, 16, 40, 80, 140])
     if mode == "fpu_loop":
       dt_in = rng.choice(["bf16", "bfp8", "bfp4"])
       dt_out = rng.choice(["bf16", "f32"])

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Iterator
 import numpy as np
 from tinybh import Buffer, dtypes
-from tinybh.dtype import AddrSpace
+from tinygrad.dtype import AddrSpace
 from tinybh.runtime import Param, Queue, get_card, get_cluster
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import L1_END
@@ -154,7 +154,7 @@ class Inkling2Mini:
 
     def _desc_l1(spec: Buffer, cores: int = CORES, name: str = "") -> Buffer:
       floor[0] -= round_up(max(64, spec.nbytes), 64)
-      return spec.replace(space=AddrSpace.LOCAL, cores=(1 << cores) - 1, name=f"r{rank}.{name}")
+      return spec.replace(space=AddrSpace.LOCAL, cores=cores, name=f"r{rank}.{name}")
 
     def _desc(spec: Buffer, name: str = "") -> Buffer:
       return spec.replace(name=f"r{rank}.{name}")
@@ -194,7 +194,7 @@ class Inkling2Mini:
     # Reuse the normalized hidden vector in L1 between the router and the selected MoE projections.
     hidden = Buffer((1, NT, 16, 16), dtypes.bf16)
     s = SimpleNamespace(
-      hidden=_desc_l1(hidden, name="hidden") if self.offline else Buffer.l1(hidden, device=dev, cores=(1 << CORES) - 1),
+      hidden=_desc_l1(hidden, name="hidden") if self.offline else Buffer.l1(hidden, device=dev, cores=CORES),
       streams=mk(Buffer((9, N_CHUNKS, 4, 1, 16), dtypes.f32), "streams"),
       messages=mk(Buffer((48, N_CHUNKS, 4, 1, 16), dtypes.f32), "messages"),
       gated=mk(Buffer((3, N_CHUNKS, 4, 1, 16), dtypes.f32), "gated"),
@@ -493,13 +493,27 @@ class Inkling2Mini:
     self.reset(prompt)
     if not prompt or len(prompt) + n - 1 > self.max_ctx:
       raise ValueError("invalid prompt or context length")
+    from tinybh.x280 import X280Sampler
+
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
+    unpadded_v = int(self.cfg["unpadded_vocab_size"])
+    logit_shards = [r.s.logits for r in self.ranks]
+    sampler = X280Sampler(self.ranks[0].dev)
+
     body_g = Queue(self.cluster)
     self.body(body_g, pos_p)
     body = body_g.compile()
+
     head_g = Queue(self.cluster)
     self.head(head_g, pos_p)
+    sampler.enqueue(head_g, logit_shards, vocab_size=unpadded_v)
     head = head_g.compile()
+
+    decode_g = Queue(self.cluster)
+    self.body(decode_g, pos_p)
+    self.head(decode_g, pos_p)
+    sampler.enqueue(decode_g, logit_shards, vocab_size=unpadded_v)
+    decode = decode_g.compile()
 
     params = SamplingParams(
       max_tokens=max(1, n),
@@ -510,24 +524,22 @@ class Inkling2Mini:
       repetition_penalty=repetition_penalty,
       seed=seed,
     )
-    use_host_sample = not params.is_greedy
-    rng = make_rng(seed) if use_host_sample else None
+    rng = make_rng(seed) if not params.is_greedy else None
     history = list(prompt)
-    unpadded_v = int(self.cfg["unpadded_vocab_size"])
 
-    for i in range(len(prompt) + n - 1):
-      body.run({"pos": i}, wait=True)
-      if i < len(prompt) - 1:
-        continue
-      head.run({"pos": i}, wait=True)
-      if use_host_sample:
-        logits = np.concatenate([r.s.logits.numpy(raw=True).ravel() for r in self.ranks])[:unpadded_v]
-        tok = sample_token(logits, params, history, rng)
-        self.write_tokens_at(i + 1, (tok,))
-      else:
-        tok = int(self.s.out.numpy(raw=True).ravel()[0])
-      history.append(tok)
-      yield tok
+    try:
+      for i in range(len(prompt) - 1):
+        body.run({"pos": i}, wait=True)
+      # Final prompt token + all decode steps run in one fused graph (body + head + X280 sample).
+      for i in range(len(prompt) - 1, len(prompt) + n - 1):
+        decode.run({"pos": i, **sampler.patches(params, history, rng)}, wait=True)
+        tok = sampler.token()
+        if not params.is_greedy:
+          self.write_tokens_at(i + 1, (tok,))
+        history.append(tok)
+        yield tok
+    finally:
+      sampler.close()
 
 
 def check_golden(model: Inkling2Mini, layer: int, p: int, n_tokens: int):

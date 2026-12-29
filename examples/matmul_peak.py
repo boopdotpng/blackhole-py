@@ -14,7 +14,7 @@ import numpy as np
 
 import tinybh as bh
 from tinybh import dtypes
-from tinybh.dtype import DType
+from tinygrad.dtype import DType
 from tinybh.runtime import P150, Queue, get_card
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 

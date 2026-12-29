@@ -60,6 +60,7 @@ class InklingBackend(ModelBackend):
     self.unpadded_vocab = int(self.model.cfg.get("unpadded_vocab_size", 200058))
     self._last_pos = 0
 
+    self._x280_sampler: X280Sampler | None = None
     pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
     if offline:
       bg = Queue(stage="emit", l1_floor=self.model.l1_floor)
@@ -69,28 +70,38 @@ class InklingBackend(ModelBackend):
       hg = Queue(stage="emit", l1_floor=bg.l1_floor)
       self.model.head(hg, pos_p)
       self._head_run: Any = hg
+      self._decode_run: Any = None
 
       cg = Queue(stage="emit", l1_floor=hg.l1_floor)
       self.model.build_reset_caches(cg)
       self._clear_run: Any = cg
       self.model.l1_floor = cg.l1_floor
     else:
+      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
+      self.supports_device_sampling = True
+      self.supports_fused_sampling = True
+      logit_shards = [r.s.logits for r in self.model.ranks]
+
       bg = Queue(self.model.cluster)
       self.model.body(bg, pos_p)
       self._body_run = bg.compile()
 
+      # Fused head + X280 sample (1-card or 2-card TP=2 via TT-link gather) in one graph.
       hg = Queue(self.model.cluster)
       self.model.head(hg, pos_p)
+      self._x280_sampler.enqueue(hg, logit_shards, vocab_size=self.unpadded_vocab)
       self._head_run = hg.compile()
+
+      # Single fused decode graph: body + head + [TP=2 gather] + X280 sample.
+      dg = Queue(self.model.cluster)
+      self.model.body(dg, pos_p)
+      self.model.head(dg, pos_p)
+      self._x280_sampler.enqueue(dg, logit_shards, vocab_size=self.unpadded_vocab)
+      self._decode_run = dg.compile()
 
       cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
-
-    self._x280_sampler: X280Sampler | None = None
-    if not offline and tp == 1 and len(self.model.ranks) == 1:
-      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
-      self.supports_device_sampling = True
 
   def close(self) -> None:
     if self._x280_sampler is not None:
@@ -108,8 +119,16 @@ class InklingBackend(ModelBackend):
       return None
     assert slot == 0
     return self._x280_sampler.sample_buffer(
-      self.model.ranks[0].s.logits, params, history, rng, vocab_size=self.unpadded_vocab
+      [r.s.logits for r in self.model.ranks], params, history, rng,
+      vocab_size=self.unpadded_vocab, cluster=self.model.cluster,
     )
+
+  def _sample_patches(self, sampling: tuple[SamplingParams, Sequence[int], np.random.Generator] | None) -> dict[str, Any]:
+    assert self._x280_sampler is not None
+    if sampling is None:
+      return self._x280_sampler.patches(SamplingParams(temperature=0.0))
+    params, history, rng = sampling
+    return self._x280_sampler.patches(params, history, rng)
 
   @staticmethod
   def _load_tok(tokenizer_path: str | Path | None, *, offline: bool):
@@ -180,9 +199,17 @@ class InklingBackend(ModelBackend):
       self._body_run.run({"pos": base + offset}, wait=True)
     self._last_pos = base + len(token_ids) - 1
 
-  def head_step(self, slot: int, *, need_logits: bool) -> tuple[int, np.ndarray | None]:
+  def head_step(
+    self,
+    slot: int,
+    *,
+    need_logits: bool,
+    sampling: tuple[SamplingParams, Sequence[int], np.random.Generator] | None = None,
+  ) -> tuple[int, np.ndarray | None]:
     assert slot == 0
-    self._head_run.run({"pos": self._last_pos}, wait=True)
+    self._head_run.run({"pos": self._last_pos, **self._sample_patches(sampling)}, wait=True)
+    if not need_logits and self._x280_sampler is not None:
+      return self._x280_sampler.token(), None
     return self._read_head(need_logits=need_logits)
 
   def decode_step(
@@ -192,15 +219,20 @@ class InklingBackend(ModelBackend):
     *,
     need_logits: bool,
     run_head: bool = True,
+    sampling: dict[int, tuple[SamplingParams, Sequence[int], np.random.Generator]] | None = None,
   ) -> tuple[dict[int, int], dict[int, np.ndarray] | None]:
     tok = slot_tokens[0]
     pos = slot_positions[0]
     self.model.write_tokens_at(pos, (tok,))
-    self._body_run.run({"pos": pos}, wait=True)
     self._last_pos = pos
     if not run_head:
+      self._body_run.run({"pos": pos}, wait=True)
       return {}, None
-    self._head_run.run({"pos": pos}, wait=True)
+    # Single fused graph: body + head + [TP=2 gather] + X280 sample.
+    patch = {"pos": pos, **self._sample_patches(sampling.get(0) if sampling else None)}
+    self._decode_run.run(patch, wait=True)
+    if not need_logits and self._x280_sampler is not None:
+      return {0: self._x280_sampler.token()}, None
     am, logits = self._read_head(need_logits=need_logits)
     return {0: am}, ({0: logits} if logits is not None else None)
 

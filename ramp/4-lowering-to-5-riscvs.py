@@ -50,7 +50,7 @@
 # it falls back to an L1 counter in KERNEL_CTRL (just like BRISC/NCRISC handoffs).
 #
 # You'll also see a semaphore between TRISC0 and TRISC1 when unpacking directly
-# to dst (as in the raw add-one example in ../tests/test_roofline.py). Skipping
+# to dst (as in the raw add-one example in ../tests/roofline/test_pipeline.py). Skipping
 # srcA/srcB means there's no DValid bit to wait on.
 
 # emit — who waits for the engines? (Scoreboard)
@@ -60,7 +60,7 @@
 # the last few rows.
 #
 # The assembler's scoreboard (../tinybh/compiler/emit.py) tracks which engines
-# have work in flight. Even in @bh.raw_kernel, calling k.trisc1.SEMPOST(...)
+# have work in flight. Even in @raw_kernel (tinybh.raw), calling k.trisc1.SEMPOST(...)
 # goes through the scoreboard, which inserts STALLWAIT before the post when
 # needed. It also handles local hazards like switching between FPU and SFPU,
 # inserting SFPNOPs, or stalling before changing a configuration register an

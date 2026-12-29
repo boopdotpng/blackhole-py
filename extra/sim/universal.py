@@ -151,7 +151,7 @@ def gemv_groups(seed=601, count=100):
       K = cores * rng.choice([16, 32, 48])
       nb = 1
     else:
-      cores = rng.choice([16, 40, 80, 112, 128, 136, 138])
+      cores = rng.choice([16, 40, 80, 112, 128, 136, 140])
       K = rng.choice([64, 128, 192, 256, 320, 384, 512])
       nb = rng.choice([cores, cores * 2, min(256, int(cores * 1.5))])
     key = (mode, w_dt, out_dt, fidelity, cores, K, nb)
@@ -242,7 +242,7 @@ def write_update_groups(seed=611, count=60):
   while len(seen) < count and attempts < count * 10:
     attempts += 1
     mode = rng.choice(["zero", "fill", "rmw", "rmw"])
-    cores = rng.choice([1, 16, 48, 80, 138, 138])
+    cores = rng.choice([1, 16, 48, 80, 140, 140])
     dt = rng.choice(["f32", "bf16"])
     face_rows = rng.choice([1, 16, 16])
     faces = rng.choice([1, 2, 4])
@@ -381,7 +381,7 @@ def runtime_groups(seed=621, count=90):
   while len(seen) < count and attempts < count * 15:
     attempts += 1
     kind = rng.choice(["dyn_attend", "dyn_attend", "scalar_moe", "scalar_moe", "fp8_stream", "param_branch"])
-    cores = rng.choice([16, 32, 64, 96, 138]) if kind != "param_branch" else rng.choice([16, 40, 80, 128])
+    cores = rng.choice([16, 32, 64, 96, 140]) if kind != "param_branch" else rng.choice([16, 40, 80, 128])
     w_dt = rng.choice(["bfp4", "bfp8", "bf16"]) if kind == "scalar_moe" else "bf16"
     n_exp = rng.choice([2, 4, 6, 8]) if kind == "scalar_moe" else 1
     K = rng.choice([16, 32, 48, 64]) if kind == "scalar_moe" else 64
@@ -492,7 +492,7 @@ def ethernet_groups(seed=631, count=80):
   while len(seen) < count and attempts < count * 15:
     attempts += 1
     kind = rng.choice(["pure", "pure", "stream", "gemv_ar", "gemv_ar"])
-    cores = rng.choice([1, 8, 16, 32, 48, 80, 128, 138])
+    cores = rng.choice([1, 8, 16, 32, 48, 80, 128, 140])
     dt = rng.choice(["f32", "bf16"])
     w_dt = rng.choice(["bfp4", "bfp8", "bf16"])
     face_rows = rng.choice([1, 16]) if kind != "gemv_ar" else 1

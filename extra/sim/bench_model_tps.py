@@ -30,8 +30,8 @@ def qwen38_layer_specs(*, tp: int = 1, pos: int = 256, max_blk: int = 64):
   nqk = h_q + h_kv
 
   k_rms = q.make_centered_rmsnorm(d_blk, 20)
-  k_qkvg = q.make_gemv(min(138, qkvg_blk), slab=16, fidelity=2)
-  k_qkvz = q.make_gemv(min(138, qkvz_blk), slab=16, fidelity=2)
+  k_qkvg = q.make_gemv(min(140, qkvg_blk), slab=16, fidelity=2)
+  k_qkvz = q.make_gemv(min(140, qkvz_blk), slab=16, fidelity=2)
   k_ba = q.make_ba_proj(dt, k_splits=10, slab=16)
   k_out_res = q.make_gemv_res(d_blk, slab=16, fidelity=2, tp=tp)
   k_gu = q.make_swiglu_gu(min(136, inter_blk), slab=16)

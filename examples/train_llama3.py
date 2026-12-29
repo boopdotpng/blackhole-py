@@ -145,7 +145,7 @@ def pick_ddp_plan(n_tiles: int, workers: int, *, max_nc: int | None = None, max_
 def gemm_plans(mb: int, nb: int, kt: int, grid_cols: int, grid_rows: int, grid_workers: int, out_bytes: int = 4):
   """Rank (rm, rn, slab, folded, nc, gc, gr) GEMM tile plans by busy-worker work and L1 reuse."""
   def rect_grid(m, n):
-    gc = min(grid_cols - 1, n)
+    gc = min(grid_cols, n)
     gr = min(grid_rows, m) if gc == 1 else grid_rows
     return gc, gr, gc * gr
 
@@ -158,14 +158,14 @@ def gemm_plans(mb: int, nb: int, kt: int, grid_cols: int, grid_rows: int, grid_w
       gc, gr, nc = rect_grid(m, n)
       count = math.ceil(m / gr) * math.ceil(n / gc)
       folded = 0
-      if grid_cols == 14 and grid_rows == 10 and grid_workers == 138 and m >= 16 and n >= 8:
+      if (grid_cols, grid_rows) == P150.shape and m >= 16 and n >= 8:
         f1 = math.ceil(m / 16) * math.ceil(n / 8)
         if f1 <= count:
-          count, folded, nc, gc, gr = f1, 1, 138, 8, 16
-      if grid_cols == 14 and grid_rows == 10 and grid_workers == 138 and nb > mb and m >= 8 and n >= 16:
+          count, folded, nc, gc, gr = f1, 1, grid_workers, 8, 16
+      if (grid_cols, grid_rows) == P150.shape and nb > mb and m >= 8 and n >= 16:
         f2 = math.ceil(m / 8) * math.ceil(n / 16)
         if f2 < count:
-          count, folded, nc, gc, gr = f2, 2, 138, 16, 8
+          count, folded, nc, gc, gr = f2, 2, grid_workers, 16, 8
       # Keep L1 output accumulator bounded inside 1.5 MiB L1 budget with room for double-buffered slabs.
       if rm * rn * 16 * 256 * out_bytes > 512 * 1024:
         continue
@@ -330,7 +330,7 @@ def gemm_small(g, a, b, *extra, mt, kt, nb, out_dtype=dtypes.bf16, has_residual=
 
 def _shard_rows(g, total, weights):
   """Give faster P150 worker rows more bandwidth-bound work. Each worker gets a contiguous slice."""
-  if g.grid.rows != 10 or g.cores != 138 or total < 256:
+  if g.grid.rows != 10 or g.cores != P150.workers or total < 256:
     yield from g.shard(total)
     return
   widths = [len(range(y, g.cores, 10)) for y in range(10)]
@@ -1169,7 +1169,7 @@ class Llama3Trainer:
   def _attn_fwd(self, q: Buffer, k: Buffer, v: Buffer) -> tuple[Buffer, Buffer]:
     cfg = self.cfg
     nc = min(self.workers, self.bs * cfg.num_attention_heads)
-    if self.blocked and self.workers == 138 and cfg.gqa_group == 4 and self.bs * cfg.num_key_value_heads % 32 == 0: nc = 128
+    if self.blocked and self.workers == P150.workers and cfg.gqa_group == 4 and self.bs * cfg.num_key_value_heads % 32 == 0: nc = 128
     fn = attn_fwd_blocked if self.blocked else attn_fwd
     attn, lse = self._call(fn, self._heads(q), self._heads(k), self._heads(v), cores=nc, phases=self.phases)
     return attn.view(self.mt, cfg.dt, 16, 16), lse

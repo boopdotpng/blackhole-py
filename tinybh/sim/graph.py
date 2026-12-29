@@ -6,8 +6,11 @@ from ..compiler.ir import (
   load_refs, op_load_refs,
 )
 from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, WidenPlan, ZeroAccPlan, _sem_bound
-from ..dtype import dtypes
+from tinygrad.dtype import dtypes
 from ..runtime.abi import DATA_BASE
+
+# Preserve the feature scale used to train the shipped weights.
+_TRAINING_WORKERS = 138.0
 
 COMM_KINDS = (
   "DRAM_READ", "DRAM_WRITE", "DRAM_MCAST", "L1_COPY",
@@ -308,8 +311,8 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
           scale(dist_ry), 1.0, float(bytes_call % 64 == 0), 0.0, 0.0, float(fused_post)], p_local, p_noc0, p_noc1
 
 def encode(p, *, params: dict[str, int] | None = None):
-  if p.placement is None: p = p.lower(to="place")
-  if p.grid.banks != 8 or p.grid.workers not in (138, 140): raise ValueError("P150 only")
+  if p.placement is None: p = (p.trace or p).lower(to="place")
+  if p.grid.banks != 8 or p.grid.workers != 140: raise ValueError("P150 only")
   if not (ops := p.ops): raise ValueError("empty graph")
   param_env = {slot: int(params[name]) for slot, (name, _, _) in enumerate(p.params) if params and name in params}
   scope_eval = _eval_scopes(p, {o.id: o.arg for o in ops if o.kind in ("RANGE", "IF")}, param_env)
@@ -365,7 +368,7 @@ def encode(p, *, params: dict[str, int] | None = None):
       sync_feats[s.src] = sync_feats[5 + s.dst] = 1.0
       if s.reason in REASON_IDX: sync_feats[10 + REASON_IDX[s.reason]] = 1.0
       sync_feats[18:21] = [scale(s.credits), float(s.credits == 0), float(sync_is_sem[o.id])]
-    feat = [*kind_oh, *role_oh, scale(p.cores), p.cores / 138.0, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
+    feat = [*kind_oh, *role_oh, scale(p.cores), p.cores / _TRAINING_WORKERS, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
             scale(trips_mean * p.cores), scale(n), i / n, scale(len(o.scope)), scale(own_vmax), scale(own_vmin),
             float(o.kind == "RANGE" and own_vmin < own_vmax), float(o.kind == "RANGE" and o.arg.test is not None),
             scale(len(o.arg.scalars) if isinstance(o.arg, Region) else 0), scale(len(o.dst)), *inst_feats,
@@ -422,7 +425,7 @@ def encode(p, *, params: dict[str, int] | None = None):
       for span in l1_spans: last_l1_slot[span] = i
   l1_end = max((s.end for s in p.placement.values() if s.output is None and s.at >= DATA_BASE), default=DATA_BASE)
   globals_vec = np.array([
-    scale(p.cores), p.cores / 138.0, scale(n), float(traffic[0] > traffic[1]), scale(traffic[0]), scale(traffic[1]),
+    scale(p.cores), p.cores / _TRAINING_WORKERS, scale(n), float(traffic[0] > traffic[1]), scale(traffic[0]), scale(traffic[1]),
     scale(total_dram_read), scale(total_dram_write), scale(l1_end - DATA_BASE), scale(num_syncs), scale(num_hw_sems),
     scale(num_l1_counters), float(num_l1_counters > 0), scale(total_issued[0]), scale(total_issued[1]), scale(total_issued[2]),
     float(ex_rounds > 0), scale(ex_rounds), scale(ex_bytes_total), has_l1_scalar,

@@ -138,7 +138,7 @@ Here's how that same ready/free pattern shows up across the core in our usual sc
 | `dst` halves | TRISC1 | TRISC2 | Tensix semaphores (8 per core) |
 | Output slots in L1 | TRISC2 | NCRISC | L1 counters |
 
-With `@bh.raw_kernel` you wire these handoffs explicitly. With `@bh.kernel` the compiler works out which ones you need (we'll see how in [ramp 4](4-lowering-to-5-riscvs.py)).
+With `@raw_kernel` (from `tinybh.raw`) you wire these handoffs explicitly. With `@bh.kernel` the compiler works out which ones you need (we'll see how in [ramp 4](4-lowering-to-5-riscvs.py)).
 
 <details>
 <summary>What about the other units on the Tensix block diagram?</summary>

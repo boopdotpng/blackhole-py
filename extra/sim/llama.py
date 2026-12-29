@@ -20,7 +20,7 @@ def cases():
     96,
     112,
     128,
-    138,
+    140,
     160,
     192,
     224,
@@ -53,17 +53,17 @@ def params(r):
   if op == "rope":
     st = r["seq"]
     args = [b.Buffer((n // st, st, g, 2, 2, 16, 16), dtypes.bf16)] + [b.Buffer((st, 2, 16, 16), dtypes.f32)] * 2
-    return b.kernel(t.rope, cores=min(138, n * g)), args, {}
+    return b.kernel(t.rope, cores=min(140, n * g)), args, {}
   if op.startswith("rms"):
     args = [b.Buffer((n, g, 4, 16, 16), dtypes.f32), b.Buffer((g, 4, 1, 16), dtypes.f32)]
     return (
-      b.kernel(t.rmsnorm_fwd, cores=min(138, n), save_transpose=op == "rms_saved", eps=1e-5),
+      b.kernel(t.rmsnorm_fwd, cores=min(140, n), save_transpose=op == "rms_saved", eps=1e-5),
       args,
       {},
     )
   k = t.swiglu_bwd if op == "swiglu_bwd" else t.swiglu_fwd
   return (
-    b.kernel(k, cores=min(138, n * g)),
+    b.kernel(k, cores=min(140, n * g)),
     [b.Buffer((n, g, 4, 16, 16), dtypes.bf16)] * (3 if op == "swiglu_bwd" else 2),
     {},
   )
@@ -107,7 +107,7 @@ if __name__ == "__main__":
   with open(args.output, "x") as f:
     card = b.runtime.Card(1)
     try:
-      assert len(card.workers) == 138
+      assert len(card.workers) == 140
       collect(card, f)
     finally:
       card.close()

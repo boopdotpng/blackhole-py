@@ -140,7 +140,7 @@ def serial_recur_groups(seed=801, count=75):
   while len(seen) < count and attempts < count * 15:
     attempts += 1
     mode = rng.choice(["state_rmw", "nested_state", "nested_state", "short_norm"])
-    cores = rng.choice([16, 20, 32, 48, 64, 80, 128, 138])
+    cores = rng.choice([16, 20, 32, 48, 64, 80, 128, 140])
     dt = rng.choice(["f32", "bf16"])
     if mode == "state_rmw":
       trips = rng.choice([4, 8, 16, 32, 64])
@@ -310,7 +310,7 @@ def chunked_softmax_groups(seed=811, count=70):
     attempts += 1
     mode = rng.choice(["dec_online", "dec_online", "prefill_attn", "chunk_lse"])
     if mode == "dec_online":
-      cores = rng.choice([16, 32, 64, 128, 138])
+      cores = rng.choice([16, 32, 64, 128, 140])
       hd_tiles = rng.choice([1, 2, 4])
       kv_dt = rng.choice(["bf16", "bfp8"])
       kv_blks = 32
@@ -319,7 +319,7 @@ def chunked_softmax_groups(seed=811, count=70):
       cands = [(1, False), (1, True), (2, True), (3, True)]
       params = {"pos": pos}
     elif mode == "prefill_attn":
-      cores = rng.choice([20, 40, 80, 130, 138])
+      cores = rng.choice([20, 40, 80, 130, 140])
       hd_tiles = rng.choice([1, 2, 4])
       kv_dt = rng.choice(["bf16", "bfp8"])
       kv_blks = rng.choice([2, 4, 8, 16])
@@ -327,7 +327,7 @@ def chunked_softmax_groups(seed=811, count=70):
       cands = [(1, False), (1, True), (2, True), (3, True)]
       params = {}
     else:
-      cores = rng.choice([20, 40, 80, 138])
+      cores = rng.choice([20, 40, 80, 140])
       hd_tiles = rng.choice([1, 2, 4])
       kv_dt = rng.choice(["bf16", "f32"])
       kv_blks = rng.choice([4, 8, 16, 32, 64])
@@ -454,7 +454,7 @@ def gemv_sched_groups(seed=821, count=65):
     w_dt = rng.choice(["bfp4", "bfp8", "bfp8", "bf16"])
     out_dt = "f32" if mode == "res" else rng.choice(["f32", "bf16"])
     fidelity = 1 if w_dt == "bfp4" else rng.choice([1, 2, 4])
-    cores = rng.choice([20, 40, 64, 80, 128, 136, 138])
+    cores = rng.choice([20, 40, 64, 80, 128, 136, 140])
     K = rng.choice([64, 128, 256, 384, 512])
     nb = rng.choice([cores, cores * 2])
     key = (mode, w_dt, out_dt, fidelity, cores, K, nb)
@@ -600,16 +600,16 @@ def gemm_2d_sched_groups(seed=831, count=75):
     key = (in_b, out_dt, phases, mb, nb, kt)
     if key in seen:
       continue
-    # Contrast folded=0 (130c) vs folded=1 (138c), direct (bad!) vs mcast_01/mcast_10, stages 1..6, slab 4..16!
+    # Contrast folded=0 (130c) vs folded=1 (140c), direct (bad!) vs mcast_01/mcast_10, stages 1..6, slab 4..16!
     cands = [
       (0, 130, 1, 1, 8, 1, 1, "direct"),
       (0, 130, 1, 1, 16, 2, 2, "mcast_01"),
       (0, 130, 2, 1, 8, 4, 2, "mcast_01"),
       (0, 130, 1, 2, 16, 4, 2, "mcast_10"),
-      (1, 138, 1, 1, 8, 1, 1, "direct"),
-      (1, 138, 2, 1, 16, 4, 2, "mcast_01"),
-      (1, 138, 1, 2, 16, 6, 4, "mcast_10"),
-      (1, 138, 2, 2, 8, 4, 2, "mcast_01"),
+      (1, 140, 1, 1, 8, 1, 1, "direct"),
+      (1, 140, 2, 1, 16, 4, 2, "mcast_01"),
+      (1, 140, 1, 2, 16, 6, 4, "mcast_10"),
+      (1, 140, 2, 2, 8, 4, 2, "mcast_01"),
       (0, 80, 1, 1, 16, 2, 2, "mcast_01"),
       (0, 40, 2, 1, 8, 2, 2, "direct"),
     ]
@@ -750,31 +750,31 @@ def bad_pattern_groups(seed=841, count=65):
     attempts += 1
     kind = rng.choice(["bank_clash", "l1_spills", "imbalance", "send_stages", "bcast_bad"])
     if kind == "send_stages":
-      cores = rng.choice([20, 40, 80, 130, 138])
+      cores = rng.choice([20, 40, 80, 130, 140])
       trips = rng.choice([4, 8, 16, 32])
       faces = rng.choice([1, 2, 4])
       dt = rng.choice(["f32", "bf16"])
       modes = ["s_st1_noc0", "s_st2_noc0", "s_st4_noc0", "s_st1_noc1", "s_st2_noc1"]
     elif kind == "imbalance":
-      cores = rng.choice([16, 32, 64, 138])
+      cores = rng.choice([16, 32, 64, 140])
       trips = rng.choice([2, 4, 8])
       faces = rng.choice([1, 2])
       dt = rng.choice(["f32", "bf16"])
       modes = ["good_all", "bad_4core", "bad_1core"]
     elif kind == "bank_clash":
-      cores = rng.choice([20, 40, 80, 138])
+      cores = rng.choice([20, 40, 80, 140])
       trips = rng.choice([4, 8, 16, 32])
       faces = rng.choice([1, 2, 4])
       dt = rng.choice(["f32", "bf16", "bfp8"])
       modes = ["good_s1", "bad_s8", "bad_s0"]
     elif kind == "l1_spills":
-      cores = rng.choice([20, 40, 80, 138])
+      cores = rng.choice([20, 40, 80, 140])
       trips = rng.choice([4, 8, 16, 32])
       faces = rng.choice([1, 2, 4])
       dt = rng.choice(["f32", "bf16", "f16"])
       modes = ["good_0sp", "bad_1sp", "bad_3sp"]
     else:
-      cores = rng.choice([20, 40, 80, 138])
+      cores = rng.choice([20, 40, 80, 140])
       trips = rng.choice([4, 8, 16, 32])
       faces = rng.choice([1, 2, 4])
       dt = rng.choice(["f32", "bf16"])
@@ -838,7 +838,7 @@ def eth_edge_groups(seed=851, count=45):
   attempts = 0
   while len(seen) < count and attempts < count * 15:
     attempts += 1
-    cores = rng.choice([1, 2, 4, 8, 16, 32, 64, 138])
+    cores = rng.choice([1, 2, 4, 8, 16, 32, 64, 140])
     dt = rng.choice(["bf16", "f32"])
     face_rows = rng.choice([1, 16])
     faces = rng.choice([1, 2, 4, 8])

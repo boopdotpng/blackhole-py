@@ -85,6 +85,7 @@ class ModelBackend(ABC):
   block_size: int = 16
   eos_token_ids: tuple[int, ...] = ()
   supports_device_sampling: bool = False
+  supports_fused_sampling: bool = False
 
   @abstractmethod
   def encode(self, text: str) -> list[int]: ...

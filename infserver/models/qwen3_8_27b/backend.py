@@ -64,6 +64,9 @@ class Qwen3_8_27BBackend(ModelBackend):
     tok_p = Param("tok", "i", bounds=(0, VOCAB - 1))
     pos_p = Param("pos", "i", bounds=(0, max_ctx - 1))
 
+    self._x280_sampler: X280Sampler | None = None
+    self._decode_scratch: list[Any] = []
+    self._decode_logits: list[Any] = []
     if offline:
       bg = Queue(stage="emit")
       self._body_scratch = self.model.build_decode_body(bg, tok_p, pos_p)
@@ -72,27 +75,37 @@ class Qwen3_8_27BBackend(ModelBackend):
       hg = Queue(stage="emit")
       self._logit_bufs, self._head_scratch = self.model.build_head(hg)
       self._head_run: Any = hg
+      self._decode_run: Any = None
 
       cg = Queue(stage="emit")
       self.model.build_reset_caches(cg)
       self._clear_run: Any = cg
     else:
+      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
+      self.supports_device_sampling = True
+      self.supports_fused_sampling = True
+
       bg = Queue(self.model.cluster)
       self._body_scratch = self.model.build_decode_body(bg, tok_p, pos_p)
       self._body_run = bg.compile()
 
+      # Fused head + X280 sample (1-card or 2-card TP=2 via TT-link gather) in one graph.
       hg = Queue(self.model.cluster)
       self._logit_bufs, self._head_scratch = self.model.build_head(hg)
+      self._x280_sampler.enqueue(hg, self._logit_bufs, vocab_size=VOCAB)
       self._head_run = hg.compile(outputs=self._logit_bufs)
+
+      # Fused body + head + X280 sample in one single decode graph (zero extra host round-trips).
+      dg = Queue(self.model.cluster)
+      b_scr = self.model.build_decode_body(dg, tok_p, pos_p)
+      d_logits, h_scr = self.model.build_head(dg)
+      self._x280_sampler.enqueue(dg, d_logits, vocab_size=VOCAB)
+      self._decode_logits, self._decode_scratch = d_logits, b_scr + h_scr
+      self._decode_run = dg.compile(outputs=d_logits)
 
       cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)
       self._clear_run = cg.compile()
-
-    self._x280_sampler: X280Sampler | None = None
-    if not offline and tp == 1 and len(self._logit_bufs) == 1:
-      self._x280_sampler = X280Sampler(self.model.ranks[0].dev)
-      self.supports_device_sampling = True
 
   @staticmethod
   def _load_tokenizer(tokenizer_path: str | Path | None, *, offline: bool):
@@ -109,11 +122,13 @@ class Qwen3_8_27BBackend(ModelBackend):
       self._x280_sampler.close()
       self._x280_sampler = None
     if self.offline: return
-    for b in (*self._body_scratch, *self._head_scratch, *self._logit_bufs):
+    for b in (*self._body_scratch, *self._head_scratch, *self._logit_bufs, *self._decode_scratch, *self._decode_logits):
       b.free()
     self._body_scratch = []
     self._head_scratch = []
     self._logit_bufs = []
+    self._decode_scratch = []
+    self._decode_logits = []
 
   # ---- Tokenization & Chat ----
 
@@ -170,20 +185,30 @@ class Qwen3_8_27BBackend(ModelBackend):
       return None
     assert slot == 0
     return self._x280_sampler.sample_buffer(
-      self._logit_bufs[0], params, history, rng, vocab_size=VOCAB
+      self._logit_bufs, params, history, rng, vocab_size=VOCAB, cluster=self.model.cluster
     )
 
-  def head_step(self, slot: int, *, need_logits: bool) -> tuple[int, np.ndarray | None]:
+  def _sample_patches(self, sampling: tuple[SamplingParams, Sequence[int], np.random.Generator] | None) -> dict[str, Any]:
+    assert self._x280_sampler is not None
+    if sampling is None:
+      return self._x280_sampler.patches(SamplingParams(temperature=0.0))
+    params, history, rng = sampling
+    return self._x280_sampler.patches(params, history, rng)
+
+  def head_step(
+    self,
+    slot: int,
+    *,
+    need_logits: bool,
+    sampling: tuple[SamplingParams, Sequence[int], np.random.Generator] | None = None,
+  ) -> tuple[int, np.ndarray | None]:
     assert slot == 0
-    self._head_run.run(wait=True)
+    self._head_run.run(self._sample_patches(sampling), wait=True)
+    tok = self._x280_sampler.token() if self._x280_sampler is not None else 0
     if not need_logits and self._x280_sampler is not None:
-      am = self._x280_sampler.sample_buffer(
-        self._logit_bufs[0], SamplingParams(temperature=0.0), (), None, vocab_size=VOCAB
-      )
-      return am, None
+      return tok, None
     logits = self.model.read_logits(self._logit_bufs)[:VOCAB]
-    am = safe_argmax(logits)
-    return am, (logits if need_logits else None)
+    return (tok if self._x280_sampler is not None else safe_argmax(logits)), (logits if need_logits else None)
 
   def decode_step(
     self,
@@ -192,14 +217,21 @@ class Qwen3_8_27BBackend(ModelBackend):
     *,
     need_logits: bool,
     run_head: bool = True,
+    sampling: dict[int, tuple[SamplingParams, Sequence[int], np.random.Generator]] | None = None,
   ) -> tuple[dict[int, int], dict[int, np.ndarray] | None]:
     tok = slot_tokens[0]
     pos = slot_positions[0]
-    self._body_run.run({"tok": int(tok), "pos": int(pos)}, wait=True)
     if not run_head:
+      self._body_run.run({"tok": int(tok), "pos": int(pos)}, wait=True)
       return {}, None
-    am, logits = self.head_step(0, need_logits=need_logits)
-    return {0: am}, ({0: logits} if logits is not None else None)
+    # Single fused graph: embed -> 64 layers -> rmsnorm -> lm_head -> [TP=2 gather] -> X280 sample.
+    patch = {"tok": int(tok), "pos": int(pos), **self._sample_patches(sampling.get(0) if sampling else None)}
+    self._decode_run.run(patch, wait=True)
+    out_tok = self._x280_sampler.token() if self._x280_sampler is not None else 0
+    if not need_logits and self._x280_sampler is not None:
+      return {0: out_tok}, None
+    logits = self.model.read_logits(self._decode_logits)[:VOCAB]
+    return {0: (out_tok if self._x280_sampler is not None else safe_argmax(logits))}, ({0: logits} if need_logits else None)
 
   # ---- Prefix/Session State Save & Restore ----
 

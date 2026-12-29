@@ -67,7 +67,7 @@ def store(graph, acc, cores, faces):
 
 
 def cases(dual=False, validation=False):
-  for cores in (32, 96) if validation else (1, 16, 64, 138):
+  for cores in (32, 96) if validation else (1, 16, 64, 140):
     for trips in (12, 24, 48) if validation else (4, 8, 16, 32, 64):
       for faces in (1, 2, 4, 8):
         for op in ("serial", "prefetch", "live") if dual else ("sum", "copy", "neg", "square", "silu"):
@@ -135,7 +135,7 @@ if __name__ == "__main__":
   with open(args.output, "x") as out:
     card = b.runtime.Card(1)
     try:
-      assert len(card.workers) == 138
+      assert len(card.workers) == 140
       collect(card, out, args.smoke, args.dual, args.validation)
     finally:
       card.close()

@@ -87,18 +87,18 @@ def _l1_noc_params(r):
 def prim_l1_noc_groups():
   gid = 0
   # l1_copy: vary cores, trips, faces, dtypes
-  for cores in (1, 10, 64, 138):
+  for cores in (1, 10, 64, 140):
     for faces in (1, 4, 8):
       gid += 1
       yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="l1_copy", cores=cores, trips=t, faces=faces, dt=dt,
                   variant=f"l1c_{dt}_t{t}") for t in (8, 32, 128) for dt in ("f32", "bfp8") if not (faces > 4 and dt == "bfp8")]
   # barrier: col/row/all
-  for cores, gm in ((10, "col"), (138, "col"), (138, "row"), (138, "all")):
+  for cores, gm in ((10, "col"), (140, "col"), (140, "row"), (140, "all")):
     gid += 1
     yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="barrier", cores=cores, trips=t, faces=1, dt="f32",
                 group_mode=gm, variant=f"bar_{gm}_t{t}") for t in (4, 16, 64)]
   # remote_read: fan-in vs disjoint
-  for cores, gm in ((10, "col"), (138, "all")):
+  for cores, gm in ((10, "col"), (140, "all")):
     for faces in (1, 4):
       gid += 1
       yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="remote_read", cores=cores, trips=t, faces=faces, dt="f32",
@@ -169,16 +169,16 @@ def _scalar_ctrl_params(r):
 
 def prim_scalar_ctrl_groups():
   gid = 0
-  for cores in (1, 16, 138):
+  for cores in (1, 16, 140):
     gid += 1
     yield [dict(suite="prim_scalar_ctrl", seed=702, group=gid, op="store_l1", cores=cores, max_trips=t, faces=1,
                 params={}, variant=f"st_t{t}") for t in (8, 32, 128)]
-  for cores in (1, 16, 138):
+  for cores in (1, 16, 140):
     for wd in (False, True):
       gid += 1
       yield [dict(suite="prim_scalar_ctrl", seed=702, group=gid, op="while_loop", cores=cores, max_trips=32, faces=2,
                   with_dst=wd, params={"lim": lim}, variant=f"wl_d{int(wd)}_l{lim}") for lim in (2, 8, 24)]
-  for cores in (1, 64, 138):
+  for cores in (1, 64, 140):
     for faces in (1, 4):
       gid += 1
       yield [dict(suite="prim_scalar_ctrl", seed=702, group=gid, op="splat", cores=cores, max_trips=32, faces=faces,
@@ -259,13 +259,13 @@ def _tensix_new_params(r):
 
 def prim_tensix_new_groups():
   gid = 0
-  for cores in (1, 16, 138):
+  for cores in (1, 16, 140):
     for faces in (1, 4):
       gid += 1
       yield [dict(suite="prim_tensix_new", seed=703, group=gid, op="shuffle", cores=cores, trips=32, faces=faces, dt="f32",
                   opt=opt, variant=f"sh_{opt}")
              for opt in ("shift_rows", "shift_cols", "swap_adjacent", "rope", "sort_step", "sort")]
-  for cores in (1, 64, 138):
+  for cores in (1, 64, 140):
     for faces in (1, 4):
       gid += 1
       rows = [dict(suite="prim_tensix_new", seed=703, group=gid, op="elw", cores=cores, trips=64, faces=faces, dt="bf16",
@@ -274,18 +274,18 @@ def prim_tensix_new_groups():
         rows.append(dict(suite="prim_tensix_new", seed=703, group=gid, op="elw", cores=cores, trips=64, faces=faces, dt="bf16",
                          opt="elwmul", fidelity=fid, variant=f"elwmul_f{fid}"))
       yield rows
-  for cores in (1, 64, 138):
+  for cores in (1, 64, 140):
     for dt in ("f32", "bf16"):
       gid += 1
       yield [dict(suite="prim_tensix_new", seed=703, group=gid, op="pack_opts", cores=cores, trips=64, faces=1, dt=dt,
                   opt=opt, variant=f"pk_{opt}_{dt}")
              for opt in ("mask_zero", "mask_ninf", "relu6", "rm_plain", "rm_mask_ninf")]
-  for cores in (1, 64, 138):
+  for cores in (1, 64, 140):
     for dt in ("f32", "bf16"):
       gid += 1
       yield [dict(suite="prim_tensix_new", seed=703, group=gid, op="rm_io", cores=cores, trips=32, faces=f, dt=dt,
                   opt="rm_io", variant=f"rmio_{dt}_f{f}") for f in (2, 4)]
-  for cores in (16, 64, 138):
+  for cores in (16, 64, 140):
     gid += 1
     yield [dict(suite="prim_tensix_new", seed=703, group=gid, op="dram_2d", cores=cores, trips=t, faces=8, dt="f32",
                 opt=opt, variant=f"d2d_{opt}_t{t}") for opt in ("read_2d", "write_2d") for t in (8, 32)]

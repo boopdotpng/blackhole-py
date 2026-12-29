@@ -5,8 +5,9 @@ from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
 from tinybh import Buffer, dtypes, kernel, zeros
+from tinybh.runtime import P150
 
-CORES = 138
+CORES = P150.workers
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEIGHTS_DIR = REPO_ROOT.parent / "weights"
 
