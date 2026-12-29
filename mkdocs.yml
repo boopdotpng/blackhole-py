@@ -1,0 +1,123 @@
+# pip install -e ".[docs]"
+site_name: tinybh docs
+site_description: Tenstorrent Blackhole kernel DSL, 5-RISC compiler, runtime, Lean 4 verifier, precision auditor, and profiler
+repo_name: blackhole-py
+
+nav:
+- Home:
+  - index.md
+  - Quickstart: quickstart.md
+  - Kernel DSL:
+    - Kernels & Lowering: dsl/index.md
+    - Graph & Control Flow: dsl/graph.md
+    - Memory & Collectives: dsl/memory.md
+    - Math, Reductions & Shuffles: dsl/math.md
+    - SFPU Intrinsics: dsl/sfpu.md
+  - Runtime:
+    - Buffers & Layouts: runtime/buffer.md
+    - Queues & JIT: runtime/queue.md
+    - Devices, Grids & Clusters: runtime/device.md
+    - X280 Sampling: runtime/x280.md
+  - Verification & Profiling:
+    - Verification & Precision: tools/verify.md
+    - Cycle Simulator: tools/sim.md
+    - VIZ, OOB Profiler & Disasm: tools/profiling.md
+  - Environment Variables: env_vars.md
+
+validation:
+  links:
+    anchors: warn
+
+markdown_extensions:
+- attr_list
+- admonition
+- footnotes
+- pymdownx.details
+- pymdownx.emoji:
+    emoji_index: !!python/name:material.extensions.emoji.twemoji
+    emoji_generator: !!python/name:material.extensions.emoji.to_svg
+- pymdownx.highlight:
+    pygments_lang_class: true
+- pymdownx.inlinehilite:
+    style_plain_text: python
+- pymdownx.magiclink
+- pymdownx.snippets:
+    base_path: [!relative $config_dir]
+    check_paths: true
+- pymdownx.superfences
+- pymdownx.tabbed:
+    alternate_style: true
+    slugify: !!python/object/apply:pymdownx.slugs.slugify
+      kwds:
+        case: lower
+- pymdownx.tasklist:
+    custom_checkbox: true
+- pymdownx.tilde
+- toc:
+    permalink: "¤"
+
+theme:
+  name: material
+  features:
+  - announce.dismiss
+  - content.code.annotate
+  - content.code.copy
+  - content.tooltips
+  - navigation.footer
+  - navigation.indexes
+  - navigation.sections
+  - navigation.expand
+  - navigation.top
+  - navigation.path
+  - search.highlight
+  - search.suggest
+  - toc.follow
+  - toc.integrate
+  palette:
+    - media: "(prefers-color-scheme)"
+      accent: lime
+      primary: black
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      accent: lime
+      primary: black
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      accent: lime
+      primary: black
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+
+plugins:
+- search
+- mkdocstrings:
+    handlers:
+      python:
+        paths: [.]
+        options:
+          extensions: [extra/griffe_extensions.py:SkipAutogen]
+          docstring_style: google
+          docstring_options:
+            ignore_init_summary: true
+          docstring_section_style: list
+          filters: ["!^_"]
+          heading_level: 3
+          inherited_members: false
+          merge_init_into_class: true
+          separate_signature: true
+          show_root_heading: true
+          show_root_full_path: false
+          show_signature_annotations: true
+          show_symbol_type_heading: true
+          show_symbol_type_toc: true
+          show_source: true
+          signature_crossrefs: true
+          summary: true
+- markdown-exec

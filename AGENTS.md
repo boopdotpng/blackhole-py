@@ -6,7 +6,7 @@ There are a few rules / guides in this repo that will make your kernel writing e
 
 First, the goal of this repo is to give you (the LLM) the role of "graph compiler". The instruction compiler (reading and turning your UIR into instructions) handles dst allocation, sfpu instruction fusion, config emission, synchronization between cores, noc operations, etc. Your only job is to handle kernel fusion, sharding workloads across many cores (and many devices), and coming up with the most optimal *high level schedule* to run a model and implementing it in the DSL.
 
-The DSL actually just traces Python ops into a 12-op IR (`DMA`, `COMM`, `SCALAR`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`). You can inspect the lowered stages offline via `kernel.lower(*specs, to="trace"|"select"|"place"|"streams"|"emit").summary()` or `DEBUG=1..4`. You generally never need to go below this level, unless you find a bug in the compiler, wildly inefficient lowering for a kernel, etc.
+The DSL actually just traces Python ops into a 12-op IR (`DMA`, `COMM`, `SCALAR`, `UNPACK`, `FPU`, `SFPU`, `PACK`, `RANGE`, `IF`, `ELSE`, `END`, `SYNC`). You can inspect the lowered stages offline via `kernel.lower(*specs, to="trace"|"select"|"place"|"streams"|"emit").summary()` or `DEBUG=1..3`. You generally never need to go below this level, unless you find a bug in the compiler, wildly inefficient lowering for a kernel, etc.
 
 There are four important tools that help with hillclimbing massively:
 
@@ -44,16 +44,17 @@ print(q.precision())                          # whole-model precision audit (or 
 ### a quick aside
 The above three utilities run completely offline, without a card. 90%+ of model development and kernel hillclimbing should happen offline before ever loading weights onto a card. Reserve real hardware runs for final accuracy checks, sim discrepancies, and benchmarks — and always wrap hardware commands in `flock /tmp/tt-device.lock` so concurrent runs don't collide on the cards.
 
-### DEBUG=1..4 & VIZ=1
-`DEBUG=1..4` prints compiler output straight to the terminal (tinygrad-style, offline or on-device): `1` = 1-line summary (size/cycles/precision), `2` = UIR, `3` = full lowered summary (rings, handshakes, loop notes), `4` = 5-RISC disassembly.
-`VIZ=1` records all 5 IR stages, precision, and 5-RISC disassembly into `/tmp/tinybh_viz.pkl` offline; on silicon it also runs the zero-perturbation X280 OOB hardware profiler (FPU/SFPU/UNPACK/PACK/L1%, NoC GB/s, cycles, per-RISC PC hotspots & stall breakdown).
+### DEBUG=1..3 & VIZ=1
+`DEBUG=1..3` prints colorized compiler & runtime output straight to the terminal (offline or on-device): `1` = 1-line per launch (`*** TT0  name_cores  time  precision`), `2` = clean lowered IR (RISC owners, inline ring depths & syncs), `3` = compact 5-RISC disassembly (folded config writes, no encoding col; `DEBUG=4` unfolds every raw `RMWCIB`). You can also set flags in Python code without `os.environ` via `bh.set_context(debug=2, viz=1)`, `bh.DEBUG.value = 2`, or `with bh.Context(DEBUG=2):`.
+`VIZ=1` records all 5 IR stages, precision, and 5-RISC disassembly into `/tmp/tinybh_viz.pkl` offline; on silicon it also runs the zero-perturbation X280 OOB hardware profiler (FPU/SFPU/UNPACK/PACK/L1%, NoC GB/s, cycles, per-RISC PC hotspots & stall breakdown). In interactive terminals, `VIZ=1` automatically holds open the local web UI at `http://0.0.0.0:8000` when the script finishes (override with `HOST=`/`PORT=` or `VIZ_HOST=`/`VIZ_PORT=`, or use `VIZ=-1` to save without serving).
 
 ```bash
-VIZ=1 python3 my_script.py                 # offline or on-device -> /tmp/tinybh_viz.pkl (override with VIZ_OUT=...)
-flock /tmp/tt-device.lock env VIZ=1 python3 my_script.py
-python3 -m tinybh.tools.viz                # overview table
+VIZ=1 python3 my_script.py                 # run, save /tmp/tinybh_viz.pkl, and serve http://0.0.0.0:8000
+VIZ=-1 python3 my_script.py                # save trace without blocking (override path with VIZ_OUT=...)
+flock /tmp/tt-device.lock env VIZ=-1 python3 my_script.py
+python3 -m tinybh.tools.viz                # CLI overview table of saved trace
 python3 -m tinybh.tools.viz my_kernel --stage all --precision --asm --workers --grid
-python3 -m tinybh.tools.viz --serve        # local web UI on http://127.0.0.1:8000
+python3 -m tinybh.tools.viz --serve        # re-open saved trace in web UI
 ```
 
 ## blackhole kernel-writing tips
@@ -62,10 +63,10 @@ python3 -m tinybh.tools.viz --serve        # local web UI on http://127.0.0.1:80
 - **No real FP32 matrix path.** True FP32 arithmetic only runs on the SFPU (`+`, `-`, `*`). Moving FP32 values into the FPU's SrcA/SrcB registers (`@`, `elwadd`, `elwsub`, `elwmul`, `.to_src()`) silently truncates them to TF32 (10-bit mantissa). Fine if intentional, otherwise a sneaky source of precision loss.
 - **Tilized (`TILED`) vs `ROW_MAJOR`.** Blackhole Tensix math works on native **16×16 faces** (or short `{1, 2, 4, 8}×16` faces), *not* tt-metal's 32×32 tiles. The last two dimensions of a `Buffer` shape are `(H, W)` in elements; earlier dimensions are block axes (so `(4, 1, 16)` is four 1×16 vectors, `(1, 64)` or 1D `64` is one 1×64 vector of four `1×16` faces, and `(32, 48)` packs into physical `(2, 3, 16, 16)` faces). `tilize=True` pads `(H, W)` to face multiples (and promotes 1D `(W,)` to `(1, W)` `1×16` faces), tracks `valid=(H, W)`, and `.numpy()` strips padding back automatically. `ROW_MAJOR` is contiguous host rows — use it for host I/O or row-major output strips (`pack(..., layout=bh.ROW_MAJOR)`), never for face-indexed math. BFP8/BFP4 require full 16×16 faces (`Buffer.from_numpy(w, dtypes.bfp8, tilize=True)` packs natively; `extra/bfp.py` also provides standalone NumPy helpers).
 - **On-chip X280 sampling (1-card & 2-card TP=2).** Always write LM-head / vector logits to DRAM as **1D (`g.dram(V, dt)`), `(..., 1, 16)`, or `layout=bh.ROW_MAJOR`** (never padded `16×16` faces) so `tinybh.x280.sample(logits, ...)` hits the 16-hart + RVV fast path (`face_stride == 0`) instead of a 16× slower strided scalar path. Compose DSL kernels and X280 sampling in **one** `@bh.jit` / `Queue` (no host round-trip between `body → head → sample`); pass `[logits_rank0, logits_rank1]` for automatic 2-card TT-link gather + exact global sampling, and `out="dram"` (or a DRAM `Buffer`) to feed `tok_buf.read().scalar(0)` straight into the next DSL kernel.
-- **Watch Dst pressure.** Dst holds 16 FP32 faces per half (32 total with half-rotation). Holding too many live tiles in Dst forces the compiler to auto-spill to L1 — check `DEBUG=3` or `VIZ=1` for `auto-spilled` notes.
-- **FPU vs SFPU elementwise.** `a.elwadd(b)`, `a.elwsub(b)`, `a.elwmul(b)` run on the FPU over matching full 16×16 L1 (or `.to_src()`) faces (`elwadd`/`elwsub` run at dual-bank ~236 B/cyc; one operand can be `.T`, only the left for `elwsub`; SrcB supports `bcast='row'|'col'|'scalar'` or `.bcast(...)`). Regular `+`, `-`, `*` run on the SFPU at full FP32.
+- **Watch Dst pressure.** Dst holds 16 FP32 faces per half (32 total with half-rotation). Holding too many live tiles in Dst forces the compiler to auto-spill to L1 — check `DEBUG=2` or `VIZ=1` for `auto-spilled` notes.
+- **FPU vs SFPU elementwise.** `a.elwadd(b)`, `a.elwsub(b)`, `a.elwmul(b)` run on the FPU over matching L1 (or `.to_src()`) faces (`{1, 2, 4, 8, 16}×16`; `elwadd`/`elwsub` run at dual-bank ~236 B/cyc; one operand can be `.T` on `16×16` faces, only the left for `elwsub`; SrcB supports `bcast='row'|'col'|'scalar'` or `.bcast(...)`). Regular `+`, `-`, `*` run on the SFPU at full FP32.
 - **Fidelity & L1 accumulation.** `a.matmul(b, fidelity=1..4)` (and `elwmul`) scales linearly in cost with phases (`bf16` exact=3, `f16/tf32`=4, `bfp8`=2, `bfp4`=1). Never use `Pack_L1_Acc` with FP16 (hardware NaN/underflow-saturation bug). BF16 `Pack_L1_Acc` accumulates in 7-bit BF16 per slab — accumulate in FP32 L1 scratch (`g.l1(shape, dtypes.f32)`) if you need full precision.
-- **Keep the 5 RISCs overlapped.** Use `g.loop` / `g.blocks` with default `depth=None` on `x.read()` so BRISC/NCRISC/TRISC0–2 pipeline with up to 8 ring slots (set `depth=1` only when tight on L1). Always inspect `DEBUG=3` or `VIZ=1` to verify ring depths, handshakes, and MOP fast paths.
+- **Keep the 5 RISCs overlapped.** Use `g.loop` / `g.blocks` with default `depth=None` on `x.read()` so BRISC/NCRISC/TRISC0–2 pipeline with up to 8 ring slots (set `depth=1` only when tight on L1). Always inspect `DEBUG=2` or `VIZ=1` to verify ring depths, handshakes, and MOP fast paths.
 
 ## dsl reference (fast walkthrough)
 
@@ -92,7 +93,7 @@ l_spec = bh.Buffer((4, 16, 16), dtypes.bf16, l1=True)  # per-worker L1 input des
 activate.cycles(x_spec, b_spec)                  # GNN cycle estimate
 print(activate.precision(x_spec, b_spec))        # precision / quirk audit
 k_fast = activate.specialize(fast=True)          # bind static options (after `*`)
-# Run with DEBUG=1..4 (summary / UIR / lowered IR / 5-RISC disasm) or VIZ=1 for full inspection.
+# Run with DEBUG=1..3 (summary+timing / lowered IR / 5-RISC disasm) or VIZ=1 for full inspection.
 ```
 
 **Uploading, generating & sharding data:**
@@ -148,9 +149,9 @@ bh.verify.check(model.decode, ref_model)
 ### 3. memory, packing, and communication
 - **Allocations:** `g.dram(shape, dtype)` (shared output), `g.l1(shape, dtype, shared=False)` (per-worker scratch; returning it makes it persistent; `shared=True` lets peers read after `g.barrier`). `x.view(*shape)` reinterprets contiguous leading/face grouping with zero bytes moved.
 - **DMA & packing:**
-  - `x.read(depth=None)` reads DRAM → L1 (BRISC); `out[i] = expr` (or `out[...] = expr` for a 2D buffer with no leading block axes) packs & writes DRAM (NCRISC) or L1 (TRISC2).
+  - `x.read(depth=None)` reads DRAM → L1 (BRISC); `out[i] = expr` (or `out.write(expr, depth=None)` / `expr.dram(dtype)` for a whole 2D output) packs & writes DRAM (NCRISC) or L1 (TRISC2), auto-sizing DRAM output L1 rings up to depth 8 (override with `depth=1`).
   - `buf[i] += expr` uses hardware `Pack_L1_Acc` (overwrites on first visit, accumulates after).
-  - `v.pack(dtype, to=l1_buf[i], add=pred, round=None, relu=False, mask=None, fill=0, layout=bh.TILED, depth=1)` gives explicit control over packing, conditional accumulation, BF16 rounding, ReLU (`True` or positive clamp threshold), hardware edge masking (`mask=(h, w), fill=0|-inf`), and `bh.ROW_MAJOR` output strips.
+  - `v.pack(dtype, to=l1_buf[i], add=pred, round=None, relu=False, mask=None, fill=0, layout=bh.TILED, depth=None)` gives explicit control over packing, conditional accumulation, BF16 rounding, ReLU (`True` or positive clamp threshold), hardware edge masking (`mask=(h, w), fill=0|-inf`), output ring depth, and `bh.ROW_MAJOR` output strips.
   - `tile.scalar(i)` loads an RV32 `i32` word from contiguous i32/u32 L1 in face order; `tile.store_l1(i, val)` stores an RV32 word.
 - **Collectives & peer transfers:**
   - `x.mcast(to=g.core.row)` (or `g.core.col`, `g.core.all`, `g.rect(...)`) — all participants must agree on group/root/shape.

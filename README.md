@@ -1,29 +1,162 @@
-# llm hillclimbing / kernel writing for tenstorrent blackhole
+# blackhole-py (`tinybh`)
 
-## X280 dispatch
+A Python-native kernel DSL, 5-RISC instruction compiler, X280 runtime, Lean 4 formal verifier, offline precision auditor, GNN cycle simulator, and out-of-band profiler for **Tenstorrent Blackhole** (P150, P100, P300).
 
-Each Blackhole card has one ordered command ring. X280 cluster 0 runs the dispatcher at NoC coordinate `(8, 3)`. All Tensix tiles are available to kernels, including all 140 on a P150 and 120 on a P100. Hardware startup requires cluster 0 and matching firmware images.
+No C++ in the host compiler or runtime — just Python plus freestanding RISC-V firmware in [`fw/`](fw/).
 
-### From a Queue to a completed launch
+- **Never hang or crash the device**: Lean 4 Stage-4 safety verification proves deadlock-freedom, race-freedom, and L1/Dst bounds before code emission.
+- **Never break the spec**: Lean 4 formal equivalence proves kernels and multi-kernel queues match a Tinygrad `Tensor` reference (zero `sorryAx`).
+- **Hillclimb offline in <250 ms**: lowering, GNN cycle simulation, precision auditing, and formal verification all run without touching a card.
+- **100% of the hardware**: a 12-op IR compiles straight to all 5 worker RISCs (`BRISC`, `NCRISC`, `TRISC0`, `TRISC1`, `TRISC2`) — Dst allocation, SFPU fusion, ring buffering, semaphores, MOPs, and config emission are automatic.
 
-1. `Queue.compile()` encodes one stream per card in recording order. Copies, launches, CPU calls, timestamps and Ethernet transfers share the same 32-byte packet header size. JIT replay patches addresses and scalar arguments in place.
-2. The host publishes one descriptor and advances the write pointer. Streams up to 16 KiB go into one of 16 inline slots. For larger streams, X280 reads pinned host memory in 256 KiB windows. It fetches a split packet again from its start. The host checks the read pointer before reusing a slot.
-3. Cluster 0 hart 0 looks up each program in an 8 MiB image cache and multicasts code and arguments to the active workers. Two L1 slots let it prepare the next launch while the current kernel runs. It waits for the last active worker in each column to report the current epoch before issuing the next start signal.
-4. Copies and CPU calls wait for prior kernels. For example, a sampling call after a logits kernel reads the result on the card and returns a token ID to pinned memory. The other three harts on cluster 0 help with conversion and argmax.
-5. After all workers and Ethernet transfers finish, X280 releases the descriptor and writes its sequence number to a pinned completion word. `Card.sync()` waits on that word. Staged host transfers and PCIe peer copies also use explicit waits and signals to protect their shared buffers.
+---
 
-Aligned copies can stripe DRAM pages across X280 clusters. Large aligned bulk transfers can also use an ordinary X280-launched worker kernel. No worker is permanently assigned to copying. Auxiliary harts can sample worker PCs and counters while the program runs.
+## Peak Matmul (~95% of P150 FPU Peak)
 
-Ordering keeps the frontend simple. An independent copy on the same card waits behind a running kernel. If profiling shows this matters, the dispatcher could prefetch upcoming pinned commands or overlap transfers proven independent while retaining a single submission ring and ordered completion.
+A full 140-core, 2D-multicast GEMM (`6400 × 4096 @ 4096 × 2688`, full DRAM read & write) in 20 lines of Python — see [`examples/matmul_peak.py`](examples/matmul_peak.py):
 
-### Build and test
+```python
+import tinybh as bh
+from tinybh import dtypes
 
-Build the images with Clang and LLVM tools. Rebuild after changing the wire format or switching firmware revisions. The runtime and firmware use ABI version 8.
+@bh.kernel
+def matmul_peak(g, a, b, *, slab=10, slab_last=76, b_stages=4, a_stages=8, fidelity=3):
+  rows, rm, kt = a.shape[:-2]
+  cols, rn, _  = b.shape[:-2]
+  c = g.core
+  row_root = (c.y % c.row.size, c.y)
+  col_root = (c.x, (c.x + 1) % c.col.size)
+  partial = g.l1((rm, rn, 64, 64), dtypes.bf16)
+  out = g.dram((c.count, rm, rn, 64, 64), dtypes.bf16)
 
-```sh
-make -C fw all verify
-python3 -m pytest -q tests/test_runtime.py
-flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m pytest -q tests/test_runtime.py tests/roofline/test_dram.py tests/roofline/test_noc.py tests/roofline/test_eth.py
+  for span in g.blocks(kt, slab, last=slab_last):
+    right = b[c.x, :, span].mcast(to=c.col, root=col_root, depth=1 if span.last else b_stages)
+    for r in g.loop(rm):
+      left = a[c.y, r, span].mcast(to=c.row, root=row_root, depth=2 if span.last else a_stages)
+      for j in g.loop(rn):
+        for k, s in g.loop(span.length, carry=dict(acc=bh.zeros((64, 64)))):
+          s.next(acc=s.acc + left[k].matmul(right[j, k], fidelity=fidelity))
+        partial[r, j] += s.acc
+        if span.last: out[c.id, r, j] = partial[r, j]
+  return out
 ```
 
-The first test run exercises encoding, replay and ring limits offline. The hardware run also checks worker completion, PCIe and Ethernet transfers, sampling, and profiling. Peer tests require two visible cards.
+Measured on P150 (140 workers, 1350 MHz, full DRAM I/O):
+
+| Format | Median (µs) | TF/s | FPU Peak |
+|---|---:|---:|---:|
+| `bfp4` (LoFi) | 192.3 | 732.9 | 94.7% |
+| `fp8_e4m3` (LoFi) | 204.8 | 688.1 | 88.9% |
+| `bfp8` (HiFi2) | 380.2 | 370.7 | 95.8% |
+| `bf16` (HiFi3) | 569.8 | 247.3 | 95.8% |
+| `fp16` (HiFi4) | 747.1 | 188.6 | 97.5% |
+
+```sh
+flock /tmp/tt-device.lock python3 -m examples.matmul_peak --device 0
+```
+
+---
+
+## `DEBUG=1..3` & `VIZ=1`
+
+Set `DEBUG=2` for the lowered 5-RISC IR (ring depths, syncs, MOP loop notes) or `DEBUG=3` for compact 5-RISC RV32 + Tensix disassembly (`DEBUG=4` unfolds raw `RMWCIB` writes; `NULL=1` runs full queues offline):
+
+```sh
+DEBUG=2 python3 -c "import tinybh as bh; from tinybh import dtypes
+@bh.kernel
+def mm(g, a, b):
+  out = g.dram((a.shape[0], b.shape[0], 16, 16), dtypes.bf16)
+  for r, c in g.shard(a.shape[0], b.shape[0]):
+    for k, s in g.loop(a.shape[1], carry=dict(acc=bh.zeros((16, 16)))):
+      s.next(acc=s.acc + a[r, k].read().matmul(b[c, k].read(), fidelity=3))
+    out[r, c] = s.acc
+  return out
+mm.lower(bh.Buffer((10, 8, 16, 16), dtypes.bf16), bh.Buffer((14, 8, 16, 16), dtypes.bf16))"
+```
+
+```text
+mm_140                  precision: 12.72b off
+   0  LOOP    for i0 in 1:
+   1  TRISC1    %3 = SFPU() zeroacc  [Dst depth=2]
+   2  LOOP      for i2 in 8:  carry (%4=%3)
+   3  BRISC       %5 = DMA(%0[add(mul(div(add(id, i0), 14), 8), i2)]) read  [L1 depth=8]
+   4  BRISC       %6 = DMA(%1[add(mul(rem(add(id, i0), 14), 8), i2)]) read  [L1 depth=8]
+      SYNC        BRISC -> TRISC0 (L1 counter)
+   5  TRISC0      %7 = UNPACK(%5) bf16->bf16 -> SrcB
+   6  TRISC0      %8 = UNPACK(%6) bf16->bf16 -> SrcA
+   7  TRISC1      %9 = FPU(%4, %7, %8) mma fidelity=3 release=AB  [Dst depth=2]
+      END       end (%9) -> %10
+   9  TRISC1    %11 = SFPU(%10) round_bf16 (6 ops)  [Dst depth=2]
+      SYNC      TRISC1 -> TRISC2 (sem0)
+  10  TRISC2    %12 = PACK(%11) f32->bf16
+      SYNC      TRISC2 -> NCRISC (L1 counter)
+  11  NCRISC    %2[add(id, i0)] = DMA(%12) write
+  loop #2 (8):
+    TRISC1  one MOP runs all 8 trips
+```
+
+Change `DEBUG=2` to `DEBUG=3` to inspect the emitted 5-RISC binary (`[BRISC read]`, `[NCRISC write]`, `[TRISC0 unpack]`, `[TRISC1 math]`, `[TRISC2 pack]`):
+
+```text
+[TRISC1 math]  36 RV32, 44 Tensix
+  0380  tt.REPLAY length=1, record=1              # record replay[0..0]
+  0388    replay[00]  tt.MVMUL addr_mod=4
+  ...
+  03c4  sw t2, 24(t1)                             # mop_cfg[6] = tt.MVMUL addr_mod=6
+  03cc  sw t2, 28(t1)                             # mop_cfg[7] = tt.MVMUL release=AB, addr_mod=2
+  03f4  tt.MOP template=1                         # outer=8 inner=3, 48 instructions
+```
+
+Use `VIZ=1 python3 my_script.py` to open the interactive browser UI with all 5 IR stages, precision reports, disassembly, and zero-perturbation X280 out-of-band hardware profiling (FPU/SFPU/UNPACK/PACK/L1%, NoC GB/s, per-RISC PC hotspots).
+
+---
+
+## Offline Cycle Sim, Precision Audit & Lean 4 Verification
+
+All three run completely offline on `bh.Buffer(shape, dtype)` descriptors — no hardware needed:
+
+```python
+import tinybh as bh
+from tinybh import dtypes
+
+x = bh.Buffer((140, 16, 16), dtypes.bf16)
+
+# 1. GNN cycle simulator (~1-2% average error on P150, single kernels or whole @bh.jit models)
+cyc = my_kernel.cycles(x)
+
+# 2. Hardware precision & quirk auditor (UNPACK / FPU / SFPU / PACK / Pack_L1_Acc)
+print(my_kernel.precision(x))
+
+# 3. Lean 4 formal equivalence + Stage-4 deadlock/race/bounds safety (zero sorryAx)
+bh.verify.check(my_kernel, lambda x: x.silu(), x)
+```
+
+For example, `matmul_peak.precision(a, b)` immediately surfaces HiFi3 partial omission and BF16 `Pack_L1_Acc` truncation hazards before touching silicon:
+
+```text
+KernelReport(matmul_peak): bits_off=20.20 avoidable_err=7.168e-02 hazards=3 ops=8
+  #9   fpu    mma bf16xbf16 HiFi3                12.72b off   err=4.020e-04 [fpu_lane_10b_align, mma_hifi3_partial_omit] @ matmul_peak.py:48
+  #11  l1_acc l1_acc f32->bf16 (output, 17 adds) 20.20b off   err=7.168e-02 [pack_truncates_not_rounds, l1_acc_bf16_narrow, l1_acc_bf16_nan_as_finite] @ matmul_peak.py:49
+```
+
+---
+
+## Installation & Docs
+
+```sh
+git clone https://github.com/boopdotpng/blackhole-py.git
+cd blackhole-py
+python3 -m pip install -e .
+```
+
+- **Documentation**: [`docs/`](docs/) (built with `pip install -e ".[docs]" && mkdocs serve`)
+- **Guided Ramp**: [`ramp/0-what-is-this-repo.md`](ramp/0-what-is-this-repo.md) — walkthrough from hardware dataflow to 5-RISC lowering and Dst spilling
+- **LLM Guide**: [`AGENTS.md`](AGENTS.md) — dense DSL reference and Blackhole kernel-writing tips
+
+## Build & Test
+
+```sh
+make -C fw all
+python3 -m pytest -q tests/
+flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m pytest -q tests/test_runtime.py tests/roofline/
+```

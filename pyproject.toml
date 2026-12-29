@@ -6,6 +6,9 @@ license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["numpy", "ml-dtypes", "safetensors>=0.7"]
 
+[project.optional-dependencies]
+docs = ["mkdocs", "mkdocs-material", "mkdocstrings[python]", "markdown-exec", "ruff"]
+
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
