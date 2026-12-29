@@ -7,6 +7,7 @@ __pycache__/
 *.egg-info/
 fw/build/
 lean/.lake/
+lean/.equiv_olean/
 tinybh/sim/libpredict.so
 
 incorrect-sims/

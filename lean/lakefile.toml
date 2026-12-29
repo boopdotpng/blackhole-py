@@ -1,0 +1,10 @@
+name = "blackhole"
+version = "0.1.0"
+defaultTargets = ["bh_check"]
+
+[[lean_lib]]
+name = "Blackhole"
+
+[[lean_exe]]
+name = "bh_check"
+root = "Main"
