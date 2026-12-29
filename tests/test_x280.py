@@ -205,6 +205,10 @@ def test_x280_oob_profiler_and_symbolization(card):
     prog = g.launches[0][1]
     hs = tr.pc_hotspots(prog=prog)
     assert hs["TRISC1"] and any("0x" in h["asm"] and len(h["asm"]) > 8 for h in hs["TRISC1"])
+    pp = tr.pc_profile(prog=prog)
+    assert pp["TRISC1"]["cats"].get("compute", 0.0) > 80.0
+    assert pp["TRISC1"]["pcs"] and pp["TRISC1"]["loops"]
+    assert any(f["sym"] == "fw_wait" for f in pp["BRISC"]["fw"])
     ts = tr.timeseries(tile_id=0, buckets=4)
     assert len(ts) >= 2 and any(row["fpu_pct"] > 90.0 for row in ts)
   finally:

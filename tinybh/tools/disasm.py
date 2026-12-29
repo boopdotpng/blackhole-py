@@ -1,9 +1,11 @@
 """Disassembler for compiled 5-RISC Blackhole worker binary images (RV32 + inline Tensix opcodes)."""
 from __future__ import annotations
-import itertools, struct
+import bisect, functools, itertools, re, struct
 from enum import Enum
+from pathlib import Path
 from tinybh.autogen import cfg, rv32, tensix
 from tinybh.asm import CALL_CLOBBERS, SERVICES
+from tinybh.helpers import getenv
 from tinybh.runtime import abi
 
 ABI, _GP_VAL = rv32.REG_NAMES, abi.KERNEL_CTRL + 0x800
@@ -225,7 +227,87 @@ class _Macros:
         return f"SFPMACRO seq[{idx}] = {self.seqs[idx]}"
     return f"run SFPMACRO seq[{int(t.lreg) >> 2}]  {self.seqs.get(int(t.lreg) >> 2, '')}" if op == T.SFPLOADMACRO else None
 
-def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
+PC_CATEGORIES = ("compute", "tensix_sync", "cb_wait", "noc_wait", "noc_issue", "scalar", "fw_sync")
+_FW_NOC_WAIT = {"fw_wait", "drain", "q_wait_slot", "wait_stage"}
+_FW_NOC_ISSUE = {"fw_dma", "dma_slow", "dram_rows", "q_move", "q_retire", "issue_2d",
+                 "fw_bcast", "broadcast", "fw_send", "fw_atomic", "atomic_fetch_add", "fw_exchange", "address"}
+
+
+def _demangle_fw(name: str) -> str:
+  if not name.startswith("_Z"): return name
+  # Extract last length-prefixed identifier from Itanium C++ mangling (_ZL5drainv, _ZN12_GLOBAL__N_112reset_tensixEv, etc.)
+  s = name[3:] if name.startswith(("_ZL", "_ZN")) else name[2:]
+  parts: list[str] = []
+  i = 0
+  while i < len(s) and s[i].isdigit():
+    j = i
+    while j < len(s) and s[j].isdigit(): j += 1
+    n = int(s[i:j])
+    if j + n > len(s): break
+    seg = s[j:j + n]
+    if seg != "_GLOBAL__N_1": parts.append(seg)
+    i = j + n
+  return parts[-1] if parts else name
+
+
+def _fw_sym_cat(sym: str) -> str:
+  if sym in _FW_NOC_WAIT: return "noc_wait"
+  if sym in _FW_NOC_ISSUE: return "noc_issue"
+  return "fw_sync"
+
+
+@functools.cache
+def worker_symbols() -> tuple[tuple[int, ...], tuple[tuple[int, int, str, str], ...]]:
+  """Parse `fw/build/worker.elf` 32-bit ELF `.symtab` into sorted `(addrs, entries)` for fast PC lookup."""
+  elf_path = Path(getenv("TT_LOCAL_FW", str(Path(__file__).resolve().parents[2] / "fw" / "build"))) / "worker.elf"
+  syms: list[tuple[int, int, str]] = []
+  if elf_path.is_file():
+    data = elf_path.read_bytes()
+    if len(data) >= 52 and data[:5] == b"\x7fELF\x01":
+      e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from("<IIHHHHHH", data, 32)
+      shdrs = [struct.unpack_from("<10I", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+      for sh in shdrs:
+        if sh[1] != 2: continue  # SHT_SYMTAB
+        sym_off, sym_sz, str_idx, ent_sz = sh[4], sh[5], sh[6], sh[9] or 16
+        str_off, str_sz = shdrs[str_idx][4], shdrs[str_idx][5]
+        strtab = data[str_off:str_off + str_sz]
+        for off in range(sym_off, sym_off + sym_sz, ent_sz):
+          st_name, st_val, st_size, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", data, off)
+          stype = st_info & 0xF
+          if st_shndx == 0 or st_val < 0x200 or st_val >= 0x5000 or stype not in (0, 2): continue
+          end = strtab.find(b"\x00", st_name)
+          raw = strtab[st_name:end if end != -1 else len(strtab)].decode("ascii", "replace")
+          if not raw or raw.startswith(("$", ".L")): continue
+          syms.append((st_val, st_size, _demangle_fw(raw)))
+  if not syms:
+    syms = [(a, 4, name) for a, name in FW_CALLS.items()]
+  # Deduplicate by start address (prefer larger/non-underscore names)
+  by_addr: dict[int, tuple[int, str]] = {}
+  for addr, sz, name in syms:
+    prev = by_addr.get(addr)
+    if prev is None or (prev[1].startswith("_") and not name.startswith("_")) or sz > prev[0]:
+      by_addr[addr] = (sz, name)
+  ordered = sorted((a, sz, name) for a, (sz, name) in by_addr.items())
+  entries: list[tuple[int, int, str, str]] = []
+  for idx, (a, sz, name) in enumerate(ordered):
+    end = a + sz if sz > 0 else (ordered[idx + 1][0] if idx + 1 < len(ordered) else 0x4800)
+    entries.append((a, max(end, a + 4), name, _fw_sym_cat(name)))
+  return tuple(e[0] for e in entries), tuple(entries)
+
+
+def symbolize_fw_pc(pc: int) -> tuple[str, str, str]:
+  """Return `(sym_name, formatted_label, category)` for a worker firmware PC (`0x0200..0x4800`)."""
+  addrs, entries = worker_symbols()
+  idx = bisect.bisect_right(addrs, pc) - 1
+  if idx >= 0:
+    a, end, name, cat = entries[idx]
+    if pc < end or (idx + 1 < len(entries) and pc < entries[idx + 1][0]) or pc < 0x4800:
+      off = pc - a
+      return name, (f"[fw] {name}+{off:#x}" if off else f"[fw] {name}"), cat
+  return "worker", "[fw/worker]", "fw_sync"
+
+
+def _analyze_role(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int, dict[int, dict], list[tuple[int, int, str, str]]]:
   regs, replay, macros, mop, ntt, words, preds, writes = _Regs(), _Replay(), _Macros(), {}, 0, {}, {}, {}
   for pc in range(entry, end - 3, 4):
     words[pc] = w = struct.unpack_from("<I", img, pc)[0]
@@ -236,17 +318,22 @@ def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
     if name == "jalr" and i.rd == 0 and not any(img[pc + 4:end]): break
   loops = [(t, p) for t, ps in preds.items() for p in ps if t <= p]
   lines = [f"# {role}    entry +0x{entry:04x}", "#    pc    encoding  instruction"]
+  insts: dict[int, dict] = {}
+  prev_pcbuf_rd: int | None = None
   for pc, w in words.items():
     indent = "  " * sum(t <= pc <= p for t, p in loops)
     if pc in preds:
       lines.append(f"{'':20}{indent}L_{pc:x}:")
       lo, hi = min(pc, *preds[pc]), max(pc, *preds[pc])
       regs.kill(set().union(*(v for p, v in writes.items() if lo <= p <= hi)))
-    text, note = f".word {w:#010x}", None
+      prev_pcbuf_rd = None
+    text, note, direct_cat = f".word {w:#010x}", None, None
+    next_pcbuf_rd: int | None = None
     if w & 3 != 3:
       ntt += 1
       if (t := tensix.decode(word := tensix.outline(w))) is not None:
         text, note = fmt_tensix(t)
+        direct_cat = "cb_wait" if t.op == tensix.TensixOp.SEMWAIT else "compute"
         if t.is_sfpu: note = macros.update(t) or note
         if t.op == tensix.TensixOp.MOP and len(mop) == 9:
           summary, body = mop_cfg(tuple(mop[i] for i in range(9)), replay)
@@ -269,12 +356,108 @@ def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
         idx, value = (addr - cfg.MOP_CFG) // 4, regs.get(i.rs2)
         if value is None: mop.pop(idx, None)
         else: mop[idx], note = value, f"mop_cfg[{idx}] = " + (str(value) if idx < 2 else _tt_word(value, replay))
-      if name == "jalr" and i.rs1 == 0 and i.imm in FW_CALLS: note = _noc_note(role, i.imm, regs)
+      if name == "jalr" and i.rs1 == 0 and i.imm in FW_CALLS:
+        note = _noc_note(role, i.imm, regs)
+        direct_cat = "noc_wait" if i.imm == abi.FW_WAIT else "noc_issue"
+      elif note and note.startswith("INSTRN_BUF <-"):
+        direct_cat = "compute"
+      elif note and note.startswith("PC_BUF"):
+        direct_cat = "tensix_sync"
+        if name in rv32.LD_TBL and i.rd: next_pcbuf_rd = i.rd
+      elif prev_pcbuf_rd is not None and name == "andi" and i.rs1 == prev_pcbuf_rd and i.imm == 0:
+        note = "stall on PC_BUF drain"
+        direct_cat = "tensix_sync"
       regs.step(name, i, pc)
       if name in ("jal", "jalr"): regs.kill(writes[pc])
+    prev_pcbuf_rd = next_pcbuf_rd
+    asm_line = f"{text}  # {note.splitlines()[0]}" if note else text
+    insts[pc] = {"text": text, "note": note or "", "asm": asm_line, "cat": direct_cat}
     line = f"  {pc:04x}    {w:08x}  {indent}{text}"
     lines.append(f"{line:<60}  # {note}" if note else line)
-  return "\n".join(lines), len(words) - ntt, ntt
+
+  # Classify loops (innermost first) and assign loop-context categories to RV32 control instructions
+  loop_info: list[tuple[int, int, str, str]] = []
+  sorted_loops = sorted(set(loops), key=lambda lp: (lp[1] - lp[0], lp[0]))
+  for lo, hi in sorted_loops:
+    body = [insts[p] for p in insts if lo <= p <= hi]
+    if not body: continue
+    cats = {b["cat"] for b in body if b["cat"]}
+    cb_refs = [m.group(0) for b in body for m in (re.search(r"cb_ctrl\+0x[0-9a-fA-F]+", b["note"]),) if m]
+    if len(body) <= 8 and cb_refs and not (cats & {"compute", "noc_issue"}):
+      lcat, ldesc = "cb_wait", f"spin wait {cb_refs[0]}"
+    elif "compute" in cats:
+      tt_ops = [b["text"].split()[0] for b in body if b["text"].strip().startswith("tt.")]
+      tag = next((x for x in tt_ops if x in ("tt.MOP", "tt.MVMUL", "tt.SFPMAD", "tt.SFPLOADMACRO", "tt.UNPACR", "tt.PACR")), tt_ops[0] if tt_ops else "Tensix")
+      lcat, ldesc = "compute", f"{tag} loop ({len(body)} insts)"
+    elif "noc_wait" in cats and "noc_issue" not in cats:
+      lcat, ldesc = "noc_wait", "NoC/CB wait loop"
+    elif "noc_issue" in cats:
+      lcat, ldesc = "noc_issue", "NoC DMA/mcast loop"
+    elif "cb_wait" in cats:
+      lcat, ldesc = "cb_wait", "semaphore wait loop"
+    else:
+      lcat, ldesc = "scalar", f"RV32 loop ({len(body)} insts)"
+    loop_info.append((lo, hi, lcat, ldesc))
+
+  for pc, info in insts.items():
+    if info["cat"] is not None: continue
+    # Pick innermost enclosing loop if any
+    for lo, hi, lcat, _ in loop_info:
+      if lo <= pc <= hi:
+        info["cat"] = lcat
+        break
+    if info["cat"] is None:
+      info["cat"] = "scalar"
+  return "\n".join(lines), len(words) - ntt, ntt, insts, loop_info
+
+
+def _listing(img:bytes, role:str, entry:int, end:int) -> tuple[str, int, int]:
+  src, nrv, ntt, _, _ = _analyze_role(img, role, entry, end)
+  return src, nrv, ntt
+
+
+def analyze_image(img: bytes) -> list[dict]:
+  """Return per-RISC instruction maps (`rel_pc -> {text, note, asm, cat}`) and loop descriptors."""
+  if len(img) < abi.PROG_HDR_BYTES: return [{"insts": {}, "loops": []} for _ in range(5)]
+  *entries, _, _, _ = struct.unpack_from("<8I", img)
+  out = []
+  for role, entry in zip(("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2"), entries):
+    if not abi.PROG_HDR_BYTES <= entry < len(img):
+      out.append({"insts": {}, "loops": []})
+    else:
+      end = min((e for e in entries if e > entry), default=len(img))
+      _, _, _, insts, loops = _analyze_role(img, role, entry, end)
+      out.append({"insts": insts, "loops": loops})
+  return out
+
+
+def annotate_listing(src: str, role_prof: dict | None, *, hot_only: bool = False) -> str:
+  """Overlay `% time` and ASCII heat bars onto a single RISC's disassembly listing (like `perf annotate`)."""
+  if not role_prof or not role_prof.get("total"): return src
+  pcs = role_prof.get("pcs") or {}
+  fw = role_prof.get("fw") or []
+  lines = src.splitlines()
+  out: list[str] = []
+  for idx, line in enumerate(lines):
+    s = line.lstrip()
+    if len(s) >= 8 and all(c in "0123456789abcdefABCDEF" for c in s[:4]) and s[4:8] == "    ":
+      key = s[:4].lower()
+      hit = pcs.get(key)
+      pct = float(hit["pct"]) if hit else 0.0
+      if hot_only and pct <= 0.0: continue
+      bar = ("#" * max(1, min(8, int(round(pct / 12.5))))).ljust(8) if pct > 0 else "        "
+      prefix = f"{pct:5.1f}% [{bar}] " if pct > 0 else "                 "
+      out.append(prefix + line)
+    elif not hot_only or idx < 2:
+      out.append(("                 " if idx >= 2 else "") + line)
+  if fw:
+    out.append("")
+    out.append("# Firmware time (worker.elf):")
+    for f in fw[:8]:
+      pct = float(f["pct"])
+      bar = ("#" * max(1, min(8, int(round(pct / 12.5))))).ljust(8)
+      out.append(f"{pct:5.1f}% [{bar}]   [fw] {f['sym']:<20s}  ({f['cat']}, {f['count']} samples)")
+  return "\n".join(out)
 
 def disassemble(img:bytes) -> list[dict]:
   if len(img) < abi.PROG_HDR_BYTES: raise ValueError("truncated TT program")

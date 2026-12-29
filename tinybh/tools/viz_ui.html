@@ -48,6 +48,19 @@ th { color:var(--mut); font-weight:500; font-size:11px; }
 .hs-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:8px; }
 .hs-box { background:var(--bg2); border:1px solid var(--bd); border-radius:6px; padding:8px 10px; }
 .hs-title { font:11px var(--mono); font-weight:700; color:var(--acc); margin-bottom:4px; }
+.sbar { display:flex; height:14px; border-radius:4px; overflow:hidden; background:var(--bg3); border:1px solid var(--bd); min-width:180px; }
+.sbar i { display:block; height:100%; }
+.leg { display:flex; gap:10px; flex-wrap:wrap; font:11px var(--mono); color:var(--mut); }
+.leg span { display:inline-flex; align-items:center; gap:4px; }
+.leg b { width:9px; height:9px; border-radius:2px; display:inline-block; }
+.asm-wrap { background:var(--bg2); border:1px solid var(--bd); border-radius:5px; overflow:auto; font:12px/1.45 var(--mono); }
+.asm-row { display:flex; align-items:center; padding:0 8px; white-space:pre; border-bottom:1px solid rgba(38,49,72,.28); }
+.asm-row.jump { outline:1px solid var(--acc); background:rgba(56,189,248,.18) !important; }
+.asm-pct { flex:0 0 116px; display:inline-flex; align-items:center; gap:6px; color:var(--mut); font-size:11px; padding-right:8px; border-right:1px solid var(--bd); margin-right:8px; }
+.asm-pct.hot { color:#fff; font-weight:600; }
+.asm-code { flex:1; }
+.fw-banner { margin-bottom:8px; padding:7px 10px; background:var(--bg2); border:1px solid var(--bd); border-radius:5px; font:11px var(--mono); display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+.click { cursor:pointer; } .click:hover { text-decoration:underline; color:#fff; }
 </style></head>
 <body><div class="app">
   <div class="top">
@@ -76,7 +89,17 @@ th { color:var(--mut); font-weight:500; font-size:11px; }
 const EMBEDDED_DATA = __TINYBH_VIZ_DATA__;
 const COLORS = ["#38bdf8","#a78bfa","#34d399","#fb923c","#f472b6","#fbbf24","#2dd4bf","#60a5fa"];
 const ROLES = ["BRISC","NCRISC","TRISC0","TRISC1","TRISC2"];
-let D = null, sel = null, tab = "prof", stageIdx = 0, showDiff = false, asmIdx = 0, asmQ = "", gridMode = "fpu";
+const CAT_META = [
+  ["compute",     "Compute/Tensix", "#34d399"],
+  ["tensix_sync", "PC_BUF sync",    "#fbbf24"],
+  ["cb_wait",     "CB/Sem wait",    "#f87171"],
+  ["noc_wait",    "NoC wait",       "#fb923c"],
+  ["noc_issue",   "NoC issue",      "#38bdf8"],
+  ["scalar",      "RV32 scalar",    "#a78bfa"],
+  ["fw_sync",     "FW launch/idle", "#64748b"],
+];
+const CAT_COL = Object.fromEntries(CAT_META.map(x => [x[0], x[2]]));
+let D = null, sel = null, tab = "prof", stageIdx = 0, showDiff = false, asmIdx = 0, asmQ = "", asmHotOnly = false, asmFocusPc = null, gridMode = "fpu";
 const esc = s => String(s).replace(/[&<>]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;" }[c]));
 const fmtUs = u => u == null ? "-" : u < 1000 ? u.toFixed(1) + "us" : (u / 1000).toFixed(2) + "ms";
 const colorFor = s => COLORS[[...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 0) % COLORS.length];
@@ -112,8 +135,22 @@ function renderTimeline() {
     ).join("")}</div>`;
 }
 
-function pick(pid) { sel = pid; stageIdx = 0; asmIdx = 0; renderTimeline(); renderList(); renderDetail(); }
+function pick(pid) { sel = pid; stageIdx = 0; asmIdx = 0; asmFocusPc = null; renderTimeline(); renderList(); renderDetail(); }
 function setTab(t) { tab = t; document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === t)); renderDetail(); }
+function jumpAsm(role, relPc) {
+  const k = D.kernels.find(x => x.pid === sel);
+  if (!k) return;
+  const idx = (k.disasm || []).findIndex(d => d.name.startsWith(role));
+  if (idx >= 0) asmIdx = idx;
+  asmFocusPc = relPc || null;
+  setTab("disasm");
+  if (asmFocusPc) {
+    requestAnimationFrame(() => {
+      const el = document.getElementById("pc-" + asmFocusPc);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+}
 
 function renderList() {
   const q = document.getElementById("q").value.trim().toLowerCase();
@@ -156,9 +193,53 @@ function renderDetail() {
     if (!k.disasm.length) { pane.innerHTML = "<pre>(no emitted binary)</pre>"; return; }
     asmIdx = Math.min(asmIdx, k.disasm.length - 1);
     const t = k.disasm[asmIdx];
-    const btns = k.disasm.map((d, i) => `<button class="${i === asmIdx ? "active" : ""}" onclick="asmIdx=${i};renderDetail()">${esc(d.name)}</button>`).join("");
-    const lines = asmQ ? t.src.split("\n").filter(l => l.toLowerCase().includes(asmQ)).join("\n") : t.src;
-    pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span><input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div><pre>${esc(lines)}</pre>`;
+    const rkey = t.name.split(" ")[0];
+    const rp = (k.pc_profile || {})[rkey];
+    const pcs = rp?.pcs || {};
+    const btns = k.disasm.map((d, i) => {
+      const rk = d.name.split(" ")[0], drp = (k.pc_profile || {})[rk];
+      const topHit = drp ? Object.values(drp.pcs || {})[0] : null;
+      const badge = topHit ? ` (${topHit.pct.toFixed(0)}%)` : "";
+      return `<button class="${i === asmIdx ? "active" : ""}" onclick="asmIdx=${i};asmFocusPc=null;renderDetail()">${esc(d.name)}${badge}</button>`;
+    }).join("");
+    const hotKeys = Object.entries(pcs).sort((a, b) => b[1].count - a[1].count);
+    const hottestPc = hotKeys.length ? hotKeys[0][0] : null;
+    const hotBtns = rp ? `<button class="${asmHotOnly ? "active" : ""}" onclick="asmHotOnly=!asmHotOnly;renderDetail()">Hot only</button>` +
+      (hottestPc ? `<button onclick="jumpAsm('${rkey}','${hottestPc}')">Jump to hottest (0x${hottestPc} · ${hotKeys[0][1].pct.toFixed(1)}%)</button>` : "") : "";
+    let fwHtml = "";
+    if (rp && (rp.fw || []).length) {
+      fwHtml = `<div class="fw-banner"><b style="color:var(--warn)">worker.elf:</b>` +
+        rp.fw.slice(0, 6).map(f => `<span><b style="color:${CAT_COL[f.cat]||'#94a3b8'}">${f.pct.toFixed(1)}%</b> ${esc(f.sym)} <span class="mut">(${f.cat})</span></span>`).join("") +
+        `</div>`;
+    }
+    if (!rp) {
+      const lines = asmQ ? t.src.split("\n").filter(l => l.toLowerCase().includes(asmQ)).join("\n") : t.src;
+      pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span><input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div><pre>${esc(lines)}</pre>`;
+    } else {
+      const rawLines = t.src.split("\n");
+      const maxPct = hotKeys.length ? Math.max(hotKeys[0][1].pct, 1) : 1;
+      const rowsHtml = [];
+      for (let i = 0; i < rawLines.length; i++) {
+        const line = rawLines[i];
+        if (asmQ && !line.toLowerCase().includes(asmQ)) continue;
+        const m = line.match(/^\s{2}([0-9a-fA-F]{4})    /);
+        const rel = m ? m[1].toLowerCase() : null;
+        const hit = rel ? pcs[rel] : null;
+        const pct = hit ? hit.pct : 0;
+        if (asmHotOnly && i >= 2 && pct <= 0) continue;
+        const col = hit ? (CAT_COL[hit.cat] || "#38bdf8") : "#38bdf8";
+        const alpha = pct > 0 ? Math.min(0.32, 0.05 + 0.27 * (pct / maxPct)).toFixed(3) : 0;
+        const bg = pct > 0 ? `background:color-mix(in srgb, ${col} ${Math.round(alpha*100)}%, transparent)` : "";
+        const barW = pct > 0 ? Math.max(4, Math.min(100, (pct / maxPct) * 100)).toFixed(0) : 0;
+        const gutter = pct > 0
+          ? `<span class="asm-pct hot" title="${hit.count} samples · ${hit.cat}">${pct.toFixed(1).padStart(5," ")}% <span class="meter" style="width:48px"><i style="width:${barW}%;background:${col}"></i></span></span>`
+          : `<span class="asm-pct"></span>`;
+        const idAttr = rel ? ` id="pc-${rel}"` : "";
+        const jumpCls = (rel && rel === asmFocusPc) ? " jump" : "";
+        rowsHtml.push(`<div${idAttr} class="asm-row${jumpCls}" style="${bg}">${gutter}<span class="asm-code">${esc(line)}</span></div>`);
+      }
+      pane.innerHTML = `<div class="bar">${btns}<span class="sp"></span>${hotBtns}<input placeholder="filter asm..." value="${esc(asmQ)}" oninput="asmQ=this.value.toLowerCase();renderDetail()"></div>${fwHtml}<div class="asm-wrap">${rowsHtml.join("")}</div>`;
+    }
   } else {
     const p = k.profile || {}, evs = D.events.filter(e => e.pid === k.pid);
     let html = "";
@@ -187,14 +268,44 @@ function renderDetail() {
           </tr>`).join("") + `</table></div>`;
       }
 
+      const pcProf = k.pc_profile || {};
+      if (ROLES.some(r => pcProf[r]?.total)) {
+        const leg = `<div class="leg">` + CAT_META.map(([, lbl, col]) => `<span><b style="background:${col}"></b>${lbl}</span>`).join("") + `</div>`;
+        html += `<div class="sec"><div class="sec-h"><span>5-RISC Pipeline Activity Breakdown</span>${leg}</div>` +
+          `<table><tr><th style="width:70px">RISC</th><th style="width:42%;text-align:left">Time Breakdown</th><th style="text-align:left">Dominant Loop / Firmware</th></tr>` +
+          ROLES.map(r => {
+            const rp = pcProf[r];
+            if (!rp || !rp.total) return "";
+            const cats = rp.cats || {};
+            const segs = CAT_META.filter(([c]) => (cats[c] || 0) > 0).map(([c, lbl, col]) =>
+              `<i style="flex:${cats[c]};background:${col}" title="${lbl}: ${cats[c].toFixed(1)}%"></i>`).join("");
+            const catTxt = CAT_META.filter(([c]) => (cats[c] || 0) >= 2).map(([c, , col]) =>
+              `<span style="color:${col}">${c} ${cats[c].toFixed(0)}%</span>`).join(" · ");
+            let dom = "";
+            const topLp = (rp.loops || [])[0], topFw = (rp.fw || [])[0];
+            if (topLp && (!topFw || topLp.pct >= topFw.pct)) {
+              dom = `<span class="click" onclick="jumpAsm('${r}','${topLp.pc}')">${esc(topLp.range)} <b>${topLp.pct.toFixed(1)}%</b> <span class="mut">${esc(topLp.desc)}</span></span>`;
+            } else if ((rp.fw || []).length) {
+              dom = rp.fw.slice(0, 2).map(f => `<b>${esc(f.sym)}</b> ${f.pct.toFixed(1)}%`).join(" · ");
+            }
+            return `<tr><td class="click" style="color:var(--acc);font-weight:700" onclick="jumpAsm('${r}',null)">${r}</td>` +
+              `<td style="text-align:left"><div class="sbar">${segs}</div><div style="font-size:10px;margin-top:2px">${catTxt}</div></td>` +
+              `<td style="text-align:left">${dom}</td></tr>`;
+          }).join("") + `</table></div>`;
+      }
+
       const hs = k.hotspots || {};
       if (ROLES.some(r => (hs[r] || []).length)) {
-        html += `<div class="sec"><div class="sec-h"><span>Live 5-RISC PC Hotspots (Symbolized)</span><span class="mut">zero-overhead OOB sampling</span></div><div class="hs-grid">` +
+        html += `<div class="sec"><div class="sec-h"><span>Live 5-RISC PC Hotspots (Symbolized)</span><span class="mut">click any kernel PC to open annotated Disasm</span></div><div class="hs-grid">` +
           ROLES.map(r => {
             const list = hs[r] || [];
             if (!list.length) return "";
-            return `<div class="hs-box"><div class="hs-title">${r}</div><table>` +
-              list.slice(0, 5).map(h => `<tr><td style="width:92px"><span class="meter" style="width:46px"><i style="width:${Math.min(100,h.pct)}%"></i></span> ${h.pct.toFixed(1)}%</td><td class="asm" title="${esc(h.asm)}">${esc(h.asm)}</td></tr>`).join("") +
+            return `<div class="hs-box"><div class="hs-title click" onclick="jumpAsm('${r}',null)">${r}</div><table>` +
+              list.slice(0, 5).map(h => {
+                const col = CAT_COL[h.cat] || "#38bdf8";
+                const clk = h.rel_pc ? ` class="asm click" onclick="jumpAsm('${r}','${h.rel_pc}')"` : ` class="asm"`;
+                return `<tr><td style="width:92px"><span class="meter" style="width:46px"><i style="width:${Math.min(100,h.pct)}%;background:${col}"></i></span> ${h.pct.toFixed(1)}%</td><td${clk} title="${esc(h.asm)}">${esc(h.asm)}</td></tr>`;
+              }).join("") +
               `</table></div>`;
           }).join("") + `</div></div>`;
       }

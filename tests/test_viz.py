@@ -85,10 +85,17 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
                         "noc0_rd_kib": 128.0, "noc1_wr_kib": 32.0} for w in range(4)},
       },
       "hotspots": {
-        "BRISC": [{"pc": "0x0358", "pct": 40.0, "count": 400, "asm": "0x0358  [fw/worker]"}],
+        "BRISC": [{"pc": "0x0358", "pct": 40.0, "count": 400, "asm": "0x0358  [fw] fw_wait+0xdc", "cat": "noc_wait"}],
         "NCRISC": [], "TRISC0": [],
-        "TRISC1": [{"pc": "0x6bf8", "pct": 65.0, "count": 650, "asm": "0x6bf8  addi t6, t6, 1"}],
+        "TRISC1": [{"pc": "0x6bf8", "pct": 65.0, "count": 650, "asm": "0x6bf8  addi t6, t6, 1", "cat": "compute", "rel_pc": "0bf8"}],
         "TRISC2": [],
+      },
+      "pc_profile": {
+        "BRISC": {"total": 1000, "pcs": {}, "fw": [{"sym": "fw_wait", "cat": "noc_wait", "pct": 95.0, "count": 950}],
+                  "cats": {"noc_wait": 95.0, "noc_issue": 5.0}, "loops": []},
+        "TRISC1": {"total": 1000, "pcs": {f"{p.binary.entries[3]:04x}": {"pct": 65.0, "count": 650, "cat": "compute"}},
+                   "fw": [], "cats": {"compute": 98.0, "scalar": 2.0},
+                   "loops": [{"range": "L_400..0440", "pc": f"{p.binary.entries[3]:04x}", "cat": "compute", "pct": 98.0, "count": 980, "desc": "tt.SFPMAD loop"}]},
       },
       "timeseries": [
         {"t0_us": 0.0, "t1_us": 100.0, "fpu_pct": 81.0, "stall_pct": 15.0, "noc0_rd_kib": 256.0, "noc1_wr_kib": 0.0, "trisc1_pc": "0x6bf8"},
@@ -111,13 +118,21 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
 
   overview = viz.render_overview(rows, loaded["x280"])
   for tok in ("FPU%", "82.5%", "1.75x", "X280 (TT0)"): assert tok in overview
-  detail = viz.render_detail(rows[0], grid=True)
-  for tok in ("Live 5-RISC PC Hotspots", "Phase Time-Series", "Worker FPU% Grid", "addi t6, t6, 1"): assert tok in detail
+  detail = viz.render_detail(rows[0], grid=True, asm_filter="trisc1", hot_only=True)
+  for tok in ("Per-RISC Activity Breakdown", "noc_wait=95.0%", "compute=98.0%", "Live 5-RISC PC Hotspots",
+              "Phase Time-Series", "Worker FPU% Grid", "addi t6, t6, 1", "65.0% [#####"): assert tok in detail
 
   payload = viz.build_payload(loaded)
   assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "compute", 0.0)
+  assert payload["kernels"][0]["pc_profile"]["TRISC1"]["cats"]["compute"] == 98.0
   html = viz.render_html(loaded)
-  assert "Profile (X280 OOB)" in html and "addi t6, t6, 1" in html
+  assert "Profile (X280 OOB)" in html and "5-RISC Pipeline Activity Breakdown" in html and "addi t6, t6, 1" in html
+
+  from tinybh.tools.disasm import analyze_image, symbolize_fw_pc
+  sym, label, cat = symbolize_fw_pc(0x0358)
+  assert sym == "fw_wait" and cat == "noc_wait" and "fw_wait" in label
+  analysis = analyze_image(p.binary.image)
+  assert len(analysis) == 5 and analysis[3]["insts"]
 
 
 def test_viz_graph_precision_detects_cross_kernel_intermediate():

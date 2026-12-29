@@ -286,30 +286,24 @@ _OOB_DTYPE = np.dtype([
 assert _OOB_DTYPE.itemsize == 80
 
 
-def _build_pc_map(prog_image: bytes) -> list[dict[int, str]]:
-  """Build per-RISC `{rel_pc: disasm_line}` maps from a packed worker Program image."""
-  from tinybh.tools.disasm import disassemble
-  tabs = disassemble(prog_image)[1:]  # skip Overview tab
-  maps: list[dict[int, str]] = [{} for _ in range(5)]
-  for r_idx, tab in enumerate(tabs[:5]):
-    for line in tab["src"].splitlines():
-      s = line.strip()
-      if len(s) >= 14 and all(c in "0123456789abcdefABCDEF" for c in s[:4]) and s[4:8] == "    ":
-        pc = int(s[:4], 16)
-        maps[r_idx][pc] = s[18:].strip()
-  return maps
+def _to_rel_pc(pc: int) -> int | None:
+  for base in (_PROG_SLOT0, _PROG_SLOT0 + _PROG_SLOT_BYTES):
+    if base <= pc < base + _PROG_SLOT_BYTES:
+      return pc - base
+  return None
 
 
-def _symbolize_pc(pc: int, pc_map: dict[int, str] | None) -> str:
-  if pc_map:
-    for base in (_PROG_SLOT0, _PROG_SLOT0 + _PROG_SLOT_BYTES):
-      if base <= pc < base + _PROG_SLOT_BYTES:
-        rel = pc - base
-        if rel in pc_map:
-          return f"{pc:#06x}  {pc_map[rel]}"
+def _symbolize_pc(pc: int, insts: dict[int, dict[str, Any]] | None) -> tuple[str, str, str | None]:
+  """Return `(display_asm, category, rel_pc_hex_or_none)` for a sampled RISC-V PC."""
+  rel = _to_rel_pc(pc)
+  if rel is not None and insts and rel in insts:
+    info = insts[rel]
+    return f"{pc:#06x}  {info['asm']}", str(info["cat"]), f"{rel:04x}"
   if 0x0200 <= pc < 0x4800:
-    return f"{pc:#06x}  [fw/worker]"
-  return f"{pc:#06x}"
+    from tinybh.tools.disasm import symbolize_fw_pc
+    _, label, cat = symbolize_fw_pc(pc)
+    return f"{pc:#06x}  {label}", cat, None
+  return f"{pc:#06x}", ("scalar" if rel is not None else "fw_sync"), (f"{rel:04x}" if rel is not None else None)
 
 
 class OobTrace:
@@ -470,6 +464,14 @@ class OobTrace:
       out["workers"] = workers_map
     return out
 
+  @staticmethod
+  def _analyze_prog(prog: Any) -> list[dict[str, Any]]:
+    img = prog.image if hasattr(prog, "image") else (prog if isinstance(prog, (bytes, bytearray)) else None)
+    if not img:
+      return [{"insts": {}, "loops": []} for _ in range(5)]
+    from tinybh.tools.disasm import analyze_image
+    return analyze_image(bytes(img))
+
   def pc_hotspots(
     self,
     prog: Any = None,
@@ -477,21 +479,97 @@ class OobTrace:
     tile_id: int | None = None,
     top: int = 5,
     kernel_only: bool = True,
+    _analysis: list[dict[str, Any]] | None = None,
   ) -> dict[str, list[dict[str, Any]]]:
-    """Per-RISC top-K live PCs with percentages and optional RV32/Tensix instruction disassembly."""
+    """Per-RISC top-K live PCs with percentages, category, and symbolized RV32/Tensix/firmware disassembly."""
     s = self._slice(tile_id, kernel_only=kernel_only)
     if s.shape[0] == 0:
       return {r: [] for r in _RISC_NAMES}
-    img = prog.image if hasattr(prog, "image") else (prog if isinstance(prog, (bytes, bytearray)) else None)
-    pc_maps = _build_pc_map(img) if img else [None] * 5
+    analysis = _analysis if _analysis is not None else self._analyze_prog(prog)
     out: dict[str, list[dict[str, Any]]] = {}
     n = int(s.shape[0])
     for r_idx, rname in enumerate(_RISC_NAMES):
+      insts = analysis[r_idx]["insts"]
       cnt = collections.Counter(int(x) for x in s["pc"][:, r_idx])
-      out[rname] = [
-        {"pc": f"{pc:#06x}", "pct": round(100.0 * c / n, 1), "count": c, "asm": _symbolize_pc(pc, pc_maps[r_idx])}
-        for pc, c in cnt.most_common(top)
+      entries = []
+      for pc, c in cnt.most_common(top):
+        asm_s, cat, rel_hex = _symbolize_pc(pc, insts)
+        item: dict[str, Any] = {"pc": f"{pc:#06x}", "pct": round(100.0 * c / n, 1), "count": c, "asm": asm_s, "cat": cat}
+        if rel_hex is not None:
+          item["rel_pc"] = rel_hex
+        entries.append(item)
+      out[rname] = entries
+    return out
+
+  def pc_profile(
+    self,
+    prog: Any = None,
+    *,
+    tile_id: int | None = None,
+    kernel_only: bool = True,
+    _analysis: list[dict[str, Any]] | None = None,
+  ) -> dict[str, dict[str, Any]]:
+    """Full per-PC histogram (slot-folded to `rel_pc`), worker.elf symbol breakdown, 7-category activity, and hot loops."""
+    from tinybh.tools.disasm import PC_CATEGORIES, symbolize_fw_pc
+    s = self._slice(tile_id, kernel_only=kernel_only)
+    if s.shape[0] == 0:
+      return {}
+    analysis = _analysis if _analysis is not None else self._analyze_prog(prog)
+    n = int(s.shape[0])
+    out: dict[str, dict[str, Any]] = {}
+    for r_idx, rname in enumerate(_RISC_NAMES):
+      insts = analysis[r_idx]["insts"]
+      loops = analysis[r_idx]["loops"]
+      raw_cnt = collections.Counter(int(x) for x in s["pc"][:, r_idx])
+      rel_cnt: dict[int, int] = collections.Counter()
+      fw_cnt: dict[tuple[str, str], int] = collections.Counter()
+      cat_cnt: dict[str, int] = {k: 0 for k in PC_CATEGORIES}
+      for pc, c in raw_cnt.items():
+        rel = _to_rel_pc(pc)
+        if rel is not None:
+          rel_cnt[rel] += c
+          cat = insts[rel]["cat"] if rel in insts else "scalar"
+          cat_cnt[cat] = cat_cnt.get(cat, 0) + c
+        elif 0x0200 <= pc < 0x4800:
+          sym, _, cat = symbolize_fw_pc(pc)
+          fw_cnt[(sym, cat)] += c
+          cat_cnt[cat] = cat_cnt.get(cat, 0) + c
+        else:
+          cat_cnt["fw_sync"] += c
+      pcs_map = {
+        f"{rel:04x}": {
+          "pct": round(100.0 * c / n, 2),
+          "count": c,
+          "cat": insts[rel]["cat"] if rel in insts else "scalar",
+        }
+        for rel, c in sorted(rel_cnt.items(), key=lambda kv: (-kv[1], kv[0]))
+      }
+      fw_list = [
+        {"sym": sym, "cat": cat, "pct": round(100.0 * c / n, 1), "count": c}
+        for (sym, cat), c in fw_cnt.most_common(10)
       ]
+      cats_pct = {k: round(100.0 * cat_cnt[k] / n, 1) for k in PC_CATEGORIES if cat_cnt[k] > 0}
+      # Roll up PC hits per loop (innermost/distinct loops with >= 1% of samples)
+      loop_rows = []
+      for lo, hi, lcat, ldesc in loops:
+        lc = sum(c for rel, c in rel_cnt.items() if lo <= rel <= hi)
+        if lc > 0 and (100.0 * lc / n) >= 1.0:
+          loop_rows.append({
+            "range": f"L_{lo:x}..{hi:04x}",
+            "pc": f"{lo:04x}",
+            "cat": lcat,
+            "pct": round(100.0 * lc / n, 1),
+            "count": lc,
+            "desc": ldesc,
+          })
+      loop_rows.sort(key=lambda x: (-x["count"], x["pc"]))
+      out[rname] = {
+        "total": n,
+        "pcs": pcs_map,
+        "fw": fw_list,
+        "cats": cats_pct,
+        "loops": loop_rows[:6],
+      }
     return out
 
   def timeseries(self, *, tile_id: int = 0, buckets: int = 8, kernel_only: bool = True) -> list[dict[str, Any]]:
@@ -530,9 +608,11 @@ class OobTrace:
 
   def to_dict(self, prog: Any = None, *, tile_id: int | None = None, buckets: int = 8, per_worker: bool = True) -> dict[str, Any]:
     tid = self.tiles[0] if (tile_id is None and self.tiles) else (tile_id or 0)
+    analysis = self._analyze_prog(prog)
     return {
       "summary": self.summary(tile_id=tile_id, per_worker=per_worker),
-      "hotspots": self.pc_hotspots(prog=prog, tile_id=tile_id),
+      "hotspots": self.pc_hotspots(prog=prog, tile_id=tile_id, _analysis=analysis),
+      "pc_profile": self.pc_profile(prog=prog, tile_id=tile_id, _analysis=analysis),
       "timeseries": self.timeseries(tile_id=tid, buckets=buckets),
     }
 

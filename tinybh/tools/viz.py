@@ -8,7 +8,7 @@ from typing import Any
 from tinybh.helpers import VIZ
 from tinybh.runtime.abi import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES
 from tinybh.runtime.grid import detect_grid
-from tinybh.tools.disasm import disassemble
+from tinybh.tools.disasm import PC_CATEGORIES, annotate_listing, disassemble
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
@@ -159,9 +159,9 @@ def capture(kernel_or_prog, *args, to="emit", **kwargs) -> VizKernel | None:
   return _KERNELS.get(p.binary.pid if getattr(p, "binary", None) is not None else _offline_pid(p))
 
 
-def _aggregate_oob(evs: list[VizEvent]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[int, int], dict[int, dict[str, Any]]]:
+def _aggregate_oob(evs: list[VizEvent]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], list[dict[str, Any]], dict[int, int], dict[int, dict[str, Any]]]:
   oobs = [e.oob for e in evs if e.oob and e.oob.get("summary")]
-  if not oobs: return {}, {}, [], {}, {}
+  if not oobs: return {}, {}, {}, [], {}, {}
   sums = [o["summary"] for o in oobs]
   last_o, last_s = oobs[-1], sums[-1]
   agg: dict[str, Any] = {}
@@ -177,7 +177,7 @@ def _aggregate_oob(evs: list[VizEvent]) -> tuple[dict[str, Any], dict[str, list[
     if k in last_s: agg[k] = last_s[k]
   cycles = {int(k): int(v) for k, v in (last_s.get("cycles") or {}).items()}
   workers = {int(k): v for k, v in (last_s.get("workers") or {}).items()}
-  return agg, dict(last_o.get("hotspots") or {}), list(last_o.get("timeseries") or []), cycles, workers
+  return agg, dict(last_o.get("hotspots") or {}), dict(last_o.get("pc_profile") or {}), list(last_o.get("timeseries") or []), cycles, workers
 
 
 def _group_rows(data: dict[str, Any], target: str | None = None) -> list[dict[str, Any]]:
@@ -190,14 +190,14 @@ def _group_rows(data: dict[str, Any], target: str | None = None) -> list[dict[st
   for (kind, name, pid), evs in groups.items():
     vk = kernels.get(pid)
     times = [e.elapsed_us for e in evs]
-    prof, hotspots, timeseries, cycles, workers = _aggregate_oob(evs)
+    prof, hotspots, pc_profile, timeseries, cycles, workers = _aggregate_oob(evs)
     rows.append(dict(
       kind=kind, pid=pid, name=name, runs=len(evs), cores=vk.cores if vk else (evs[0].cores if evs else 0),
       active=vk.active.bit_count() if vk and vk.active >= 0 else (evs[0].cores if evs else 0),
       min_us=min(times) if times else None, max_us=max(times) if times else None,
       avg_us=(sum(times) / len(times)) if times else None, tot_us=sum(times) if times else 0.0,
       compile_ms=vk.stats.get("compile_ms") if vk and vk.stats else None,
-      profile=prof, hotspots=hotspots, timeseries=timeseries, cycles=cycles, workers=workers,
+      profile=prof, hotspots=hotspots, pc_profile=pc_profile, timeseries=timeseries, cycles=cycles, workers=workers,
       binary=len(vk.image) if vk else 0, l1_kib=round((vk.l1_end - DATA_BASE) / 1024, 1) if vk else 0.0, vk=vk,
     ))
   rows.sort(key=lambda r: (-r["tot_us"], -(r["compile_ms"] or 0.0), r["name"]))
@@ -246,8 +246,9 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
 
 
 def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool = False, show_precision: bool = False,
-                  asm_filter: str | None = None, show_workers: bool = False, grid: bool = False) -> str:
+                  asm_filter: str | None = None, hot_only: bool = False, show_workers: bool = False, grid: bool = False) -> str:
   v, pr, cycles, workers = row["vk"], row["profile"], row["cycles"], row["workers"]
+  pc_prof = row.get("pc_profile") or {}
   out = [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}" if row["runs"] else f"{row['name']}  offline build"]
   if v:
     out.append(f"{row['active']}/{v.cores} workers  binary {len(v.image)} B  ctrl {v.ctrl} B  L1 peak {row['l1_kib']} KiB" + (f"  compile {v.stats.get('compile_ms', 0):.2f} ms" if v.stats else ""))
@@ -267,6 +268,22 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
     out.append(f"OOB profile  {fpu_s}  {noc_s}  [{pr.get('rate_khz', 0):.0f} kSamp/s, {pr.get('per_tile_khz', 0):.1f} kHz/tile]")
     if "cyc_max" in pr:
       out.append(f"cycles  min {pr['cyc_min']:,}  median {pr['cyc_med']:,}  max {pr['cyc_max']:,}  skew {pr['skew']}x  ({pr.get('diagnosis', '')})")
+    if pc_prof:
+      out.append("\n[Per-RISC Activity Breakdown]")
+      for rname in ROLES:
+        rp = pc_prof.get(rname)
+        if not rp or not rp.get("total"): continue
+        cats = rp.get("cats") or {}
+        cat_s = "  ".join(f"{c}={cats[c]:.1f}%" for c in PC_CATEGORIES if cats.get(c, 0) > 0)
+        extra = ""
+        top_lp = rp["loops"][0] if rp.get("loops") else None
+        top_fw = rp["fw"][0] if rp.get("fw") else None
+        if top_lp and (not top_fw or top_lp["pct"] >= top_fw["pct"]):
+          extra = f"  |  hot loop: {top_lp['range']} {top_lp['pct']:.1f}% ({top_lp['desc']})"
+        elif rp.get("fw"):
+          fws = ", ".join(f"{f['sym']} {f['pct']:.1f}%" for f in rp["fw"][:2])
+          extra = f"  |  fw: {fws}"
+        out.append(f"  {rname:6s}: {cat_s}{extra}")
     if hs := row["hotspots"]:
       out.append("\n[Live 5-RISC PC Hotspots]")
       for rname in ROLES:
@@ -297,7 +314,10 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
       prev = s["text"]
   if v and v.image and asm_filter is not None:
     for tab in disassemble(v.image):
-      if asm_filter.lower() in tab["name"].lower(): out.extend((f"\n[{tab['name']}]", tab["src"]))
+      if asm_filter.lower() in tab["name"].lower():
+        rkey = tab["name"].split()[0]
+        src = annotate_listing(tab["src"], pc_prof.get(rkey), hot_only=hot_only) if rkey in ROLES else tab["src"]
+        out.extend((f"\n[{tab['name']}]", src))
   return "\n".join(out)
 
 
@@ -321,7 +341,7 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
       max_us=round(r["max_us"], 3) if r["max_us"] is not None else None, tot_us=round(r["tot_us"], 3), binary=r["binary"],
       ctrl=vk.ctrl if vk else 0, l1_kib=r["l1_kib"], compile_ms=r["compile_ms"], stages=list(vk.stages) if vk else [],
       precision=vk.stats.get("precision") if vk and vk.stats else None,
-      profile=r["profile"], hotspots=r["hotspots"], timeseries=r["timeseries"],
+      profile=r["profile"], hotspots=r["hotspots"], pc_profile=r["pc_profile"], timeseries=r["timeseries"],
       cycles={str(k): v for k, v in r["cycles"].items()}, workers={str(k): v for k, v in r["workers"].items()},
       disasm=disassemble(vk.image) if (vk and vk.image) else [],
     )
@@ -372,6 +392,7 @@ def main(argv=None):
   p.add_argument("--diff", action="store_true")
   p.add_argument("--precision", action="store_true")
   p.add_argument("--asm", nargs="?", const="", metavar="RISC")
+  p.add_argument("--hot", action="store_true", help="with --asm, show only instructions with sampled hits")
   p.add_argument("--workers", action="store_true")
   p.add_argument("--grid", action="store_true")
   p.add_argument("--serve", action="store_true")
@@ -384,7 +405,7 @@ def main(argv=None):
   if a.html: Path(a.html).write_text(render_html(data), encoding="utf-8"); return print(f"wrote {a.html}")
   rows = _group_rows(data, a.target)
   if not a.target: return print(render_overview(rows, data.get("x280")))
-  for r in rows: print(render_detail(r, stage=a.stage, diff=a.diff, show_precision=a.precision, asm_filter=a.asm, show_workers=a.workers, grid=a.grid))
+  for r in rows: print(render_detail(r, stage=a.stage, diff=a.diff, show_precision=a.precision, asm_filter=a.asm, hot_only=a.hot, show_workers=a.workers, grid=a.grid))
 
 
 if __name__ == "__main__": main()
