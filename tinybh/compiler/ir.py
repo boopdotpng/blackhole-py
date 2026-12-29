@@ -7,7 +7,7 @@ from math import prod
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 from tinybh.autogen import tensix as tt
-from tinybh.dtype import DType, dtypes
+from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import DEBUG, VIZ
 from tinybh.runtime.abi import L1_END, Program
 
@@ -265,7 +265,6 @@ class MemRef:
   @property
   def signature(self) -> tuple: return self.space, self.tiles, self.dtype, self.rows, self.valid, self.block or self.face
   def buffer(self):
-    from tinybh.dtype import AddrSpace
     from tinybh.runtime.buffer import Buffer, ROW_MAJOR
     space = AddrSpace.LOCAL if self.space == "L1" else AddrSpace.GLOBAL
     return Buffer(self.shape, self.dtype, space, layout=ROW_MAJOR) if self.row_major else Buffer(self.tiles, self.dtype, space, _face=self.rows, _block=self.block, valid=self.valid)
@@ -310,6 +309,7 @@ class Store:
 @dataclass(frozen=True, slots=True, eq=False)
 class RemoteRead:
   peer: Val
+  peer_xy: tuple[Val, Val] = ()
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Barrier:
@@ -318,6 +318,17 @@ class Barrier:
 @dataclass(frozen=True, slots=True, eq=False)
 class Route(Barrier):
   peer: Val; valid: Val; capacity: int
+  peer_xy: tuple[Val, Val] = ()
+
+@dataclass(frozen=True, slots=True)
+class ShardHint:
+  """Untrusted proof hint: `g.shard(*dims)` partitions `0..prod(dims)-1` contiguously across `cores`."""
+  opener: int; dims: tuple[int, ...]; cores: int
+
+@dataclass(frozen=True, slots=True)
+class LoopHint:
+  """Untrusted proof hint attached to a `RANGE` loop (e.g. recurrence or invariant kind for Lean)."""
+  opener: int; kind: str; payload: tuple[object, ...] = ()
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Port:
@@ -357,9 +368,11 @@ class ProgramIndex:
   def trips(self, scope: tuple[int, ...]) -> int: return prod(self.loops[k].bound.vmax for k in scope if k in self.loops)
   def region_participants(self) -> dict[int, set[int]]:
     parts: dict[int, set[int]] = defaultdict(set)
+    all_roles = {o.role for o in self.ops if o.role is not None}
     for o in self.ops:
       if o.role is not None:
-        for k in o.scope: parts[opener_of(k)].add(o.role)
+        roles = all_roles if type(o.arg) is Barrier else (o.role,)
+        for k in o.scope: parts[opener_of(k)].update(roles)
     return parts
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +384,7 @@ class KernelProgram:
   binary: Program | None = None; assembly: tuple | None = None; notes: tuple | None = None
   l1_limit: int = L1_END; return_count: int | None = None
   trace: KernelProgram | None = field(default=None, repr=False, compare=False); lowering_notes: tuple[str, ...] = ()
+  hints: tuple[ShardHint | LoopHint, ...] = ()
 
   def result(self, buffers):
     """Unpack the kernel's return buffer(s) (`None`, single `Buffer`, or tuple) from flat output `buffers`."""
@@ -409,12 +423,14 @@ class KernelProgram:
   def cycles(self, **kw) -> float:
     """Predict device cycles offline using the P150 GNN simulator (auto-lowering to `'place'` if needed)."""
     from tinybh.sim.predict import predict_cycles
-    return predict_cycles(self if self.placement is not None else self.lower(to="place"), **kw)
+    p = self if self.placement is not None else (self.trace or self).lower(to="place")
+    return predict_cycles(p, **kw)
 
   def precision(self, **kw):
     """Audit hardware precision and quirks offline (auto-lowering to `'select'` if needed)."""
-    from tinybh.precision import _analyze_kernel
-    return _analyze_kernel(self if self.stage != "trace" else self.lower(to="select"), **kw)
+    from tinybh.verify.precision import _analyze_kernel
+    p = self if self.stage != "trace" and (self.stage != "emit" or self.placement is not None) else (self.trace or self).lower(to="select")
+    return _analyze_kernel(p, **kw)
 
   def __str__(self) -> str: return self.summary()
 

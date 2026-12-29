@@ -1,16 +1,16 @@
 """Translate a worker graph to block-scoped IR. Only MemRefs and Ops cross this boundary."""
 from __future__ import annotations
 import math, struct
-from collections import Counter
 from dataclasses import dataclass, replace
-from tinybh.runtime.abi import SRCA_MAX_FACES, SRCB_MAX_FACES
-from tinybh.dtype import dtypes
-from tinybh.runtime.abi import RECT_ALL
+from itertools import count
+from tinybh.runtime.abi import DST_F32_FACES, RECT_ALL, SRCA_MAX_FACES, SRCB_MAX_FACES
+from tinygrad.dtype import dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, TILED
 from . import sfpu
 from .ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, Lanes, Matrix, MemRef, Multicast, Op, Pack, Reduce, Region,
-  RemoteRead, Route, Send, Store, Val, has_param, has_state, load_refs, node, opener_of, val,
+  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, LoopHint, Matrix, MemRef, Multicast, Op, Pack,
+  Push, Reduce, Region, RemoteRead, Route, Scalar, Send, ShardHint, Stack, Store, Val, has_param, load_refs, node, opener_of,
+  state as register, val,
 )
 
 def _coord(x, y): return val(x), val(y)
@@ -213,18 +213,9 @@ class Trace:
 
   def group(self, group):
     """A barrier has exactly one root per disjoint group and equal visits on every participant."""
-    def uniform(v): return v.op not in ("special", "load_l1", "state", "result") and all(map(uniform, v.src))
-    if any(r.test is not None or not uniform(r.bound) for r in self._regions()): raise ValueError("collective requires uniform control flow")
     group = self.core.all if group is None else group
     if not isinstance(group, CoreGroup): raise TypeError("expected a worker group")
-    m, parts = group.with_root(group.root, 1).route(self), Counter()
-    for x, y, env in _core_envs(self):
-      if group.bounds:
-        left, top, w, h = (v.evaluate(env) for v in group.bounds)
-        if not (left <= x < left + w and top <= y < top + h): raise ValueError("worker outside its collective group")
-      parts[m.rect.evaluate(env), m.target.evaluate(env), m.peers.evaluate(env)] += 1
-    if any(n != peers + 1 for (_, _, peers), n in parts.items()): raise ValueError("collective groups must partition the active workers")
-    return m, group.bounds
+    return group.with_root(group.root, 1).route(self), group.bounds
 
   def barrier(self, group):
     m, bounds = self.group(group)
@@ -247,12 +238,10 @@ class Trace:
       left, top, w, h = bounds
       valid &= (x >= left) & (x < left + w) & (y >= top) & (y < top + h)
     self.scalar(valid)
-    return _physical(x, y), valid
+    return _physical(x, y), (x, y), valid
 
   def move(self, kind, x, *, depth=None, to=None, root=None, noc=None, **kw):
     if depth is not None: _check_depth(depth)
-    if kind in ("send", "gather", "exchange", "multicast") and any(r.test is not None or has_state(r.bound) for r in self._regions()):
-      raise ValueError("inter-worker movement needs matching trips on all workers")
     if x.space == "L1":
       if x.pitch != 1: raise TypeError(f"{kind} requires contiguous L1")
       match kind:
@@ -263,10 +252,10 @@ class Trace:
           arg = kind
           if kind == "remote_read":
             if x.id not in self.published: raise ValueError("remote_read needs shared L1 published by a barrier")
-            peer, valid = self.peer(kw["peer"], self.published[x.id])
+            peer, peer_xy, valid = self.peer(kw["peer"], self.published[x.id])
             if not _core_only(valid) or any(not valid.evaluate(env) for _, _, env in _core_envs(self)):
               raise ValueError("remote peer must be inside the published group on every worker")
-            arg = RemoteRead(peer)
+            arg = RemoteRead(peer, peer_xy)
           if to is None: to = self.like(x, depth=depth if self.scope else 1, row_major=x.row_major)
           else:
             if x.signature != to.signature or x.row_major != to.row_major or to.pitch != 1: raise TypeError("l1_copy needs matching contiguous blocks")
@@ -276,14 +265,15 @@ class Trace:
           return self.emit("DMA" if kind == "l1_copy" else "COMM", (x,), (to,), arg, NCRISC if kind == "l1_copy" else BRISC)
         case "route":
           m, bounds = self.group(kw["group"])
-          peer, valid = self.peer(kw["to_core"], bounds)
+          peer, peer_xy, valid = self.peer(kw["to_core"], bounds)
           cap, out = kw["capacity"], self.new("L1", (kw["capacity"], *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block, row_major=x.row_major)
-          return self.emit("COMM", (x,), (out, kw["counter"]), Route(m.leader, m.target, m.rect, m.peers, peer, valid, cap), NCRISC)[0]
+          return self.emit("COMM", (x,), (out, kw["counter"]), Route(m.leader, m.target, m.rect, m.peers, peer, valid, cap, peer_xy), NCRISC)[0]
     if kw: raise TypeError(f"unexpected {kind} arguments: {', '.join(kw)}")
     route, role = "read", BRISC
     if kind == "multicast":
       if not isinstance(grp := self.core.all if to is None else to, CoreGroup): raise TypeError("expected a worker group")
-      route = grp.with_root(grp.root if root is None else root, noc).route(self)
+      grp = grp.with_root(grp.root if root is None else root, noc)
+      route = grp.route(self)
       role = route.noc
     return self.emit("DMA" if x.space == "DRAM" else "COMM", (x,), (self.like(x, "L1", depth=depth if self.scope and x.space == "DRAM" else 1, row_major=x.row_major),), route, role)
 
@@ -291,18 +281,8 @@ class Trace:
     """NCRISC: point-to-point L1 -> L1 to the worker at `to=(x, y)`. `source` is who each receiver hears from, needed when routing is dynamic."""
     (px, py), sp = _coord(*to), val(1 if when is None else when)
     rp, (fx, fy) = sp if recv_when is None else val(recv_when), (px, py) if source is None else _coord(*source)
-    if all(map(_core_only, (px, py, fx, fy, sp, rp))):
-      sent_map, recv_map = {}, {}
-      for cx, cy, env in _core_envs(self):
-        if sp.evaluate(env):
-          _check_coord(self, tx := px.evaluate(env), ty := py.evaluate(env), "send peer")
-          if (tx, ty) in sent_map: raise ValueError(f"multiple senders target ({tx}, {ty}); use gather instead")
-          sent_map[tx, ty] = cx, cy
-        if rp.evaluate(env):
-          _check_coord(self, sx := fx.evaluate(env), sy := fy.evaluate(env), "send source")
-          recv_map[cx, cy] = sx, sy
-      if sent_map != recv_map: raise ValueError("send `to` and `source` do not match across active workers (pass source=...)")
-    elif source is None: raise ValueError("pass source=(fx, fy) when send routing is dynamic")
+    if source is None and not all(map(_core_only, (px, py, fx, fy, sp, rp))):
+      raise ValueError("pass source=(fx, fy) when send routing is dynamic")
     return self.emit("COMM", (x,), (self.like(x, "L1", row_major=x.row_major),), Send(_physical(px, py), _physical(fx, fy), (px, py), (fx, fy), sp, rp), NCRISC)
 
   def gather(self, x, *, root, at, count: int, when=None, root_when=None):
@@ -311,26 +291,11 @@ class Trace:
     (rx, ry), at_v, pred = _coord(*root), val(at), val(1 if when is None else when)
     base_root, rw = (self.core.x == rx) & (self.core.y == ry), None if root_when is None else val(root_when)
     single_root = rx.op == "const" and ry.op == "const"
-    if not single_root and any(r.index is not None and r.bound.vmax > 1 for r in self._regions()):
-      raise ValueError("multi-root gather inside a loop is not yet supported")
-    if all(map(_core_only, (rx, ry, at_v, pred, *((rw,) if rw is not None else ())))):
-      targets: dict[tuple[int, int], set[int]] = {}
-      for _, _, env in _core_envs(self):
-        if not pred.evaluate(env): continue
-        _check_coord(self, tx := rx.evaluate(env), ty := ry.evaluate(env), "gather root")
-        if not 0 <= (slot := at_v.evaluate(env)) < count: raise ValueError(f"gather slot {slot} outside [0, {count - 1}]")
-        if slot in (slots := targets.setdefault((tx, ty), set())): raise ValueError(f"duplicate gather slot {slot} at root ({tx}, {ty})")
-        slots.add(slot)
-      if bad := next(((t, len(s)) for t, s in targets.items() if len(s) != count), None):
-        raise ValueError(f"gather root {bad[0]} received {bad[1]} slots, expected {count}")
-      def matches(expr: Val) -> bool: return {(cx, cy) for cx, cy, env in _core_envs(self) if expr.evaluate(env)} == set(targets)
-      cands = (base_root & rw,) if rw is not None else (base_root, base_root & pred)
-      if (is_root := next((e for e in cands if matches(e)), None)) is None:
-        raise ValueError("gather root_when does not match active target roots" if rw is not None else
-                         "gather roots do not match active senders; pass root_when=...")
-    else:
-      if at_v.vmin < 0 or at_v.vmax >= count: raise ValueError(f"gather slot {at_v} outside [0, {count - 1}]")
-      is_root = base_root if rw is None else (base_root & rw)
+    if rw is not None: is_root = base_root & rw
+    elif all(map(_core_only, (rx, ry, pred))):
+      targets = {(rx.evaluate(env), ry.evaluate(env)) for _, _, env in _core_envs(self) if pred.evaluate(env)}
+      is_root = base_root if {(cx, cy) for cx, cy, env in _core_envs(self) if base_root.evaluate(env)} == targets else (base_root & pred)
+    else: is_root = base_root
     out = self.new("L1", (count, *x.tiles), x.dtype, x.rows, valid=x.valid, block=x.block, row_major=x.row_major)
     return self.emit("COMM", (x,), (out,), Gather(_physical(rx, ry), (rx, ry), at_v, count, pred, is_root, single_root), NCRISC)
 
@@ -469,3 +434,501 @@ class Trace:
     if col is not None and (type(col) is not int or not 0 <= col < 16): raise IndexError("expected a static column in [0, 16)")
     if col and (row is not None or x.rows != 1 or x.faces != 1): raise TypeError("a column other than 0 requires a single unpadded row")
     return self.emit("SFPU", (x,), (self.like(out, "Dst"),), Bcast(row, col), MATH)
+
+
+# **** Lowering AuthoredProgram (dsl.py) -> KernelProgram (stage='trace') ****
+
+def _effects(body):
+  from .dsl import Branch, Loop
+  for e in body:
+    if isinstance(e, Branch): yield from _effects((*e.taken, *(e.other or ())))
+    elif isinstance(e, Loop):
+      yield e
+      yield from _effects(e.body)
+    else: yield e
+
+
+def _l1_ids(x):
+  from .dsl import L1, Value
+  if isinstance(x, L1): yield from (x.id, *_l1_ids(x.offset))
+  elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, Value))
+  elif isinstance(x, (tuple, list)):
+    for y in x: yield from _l1_ids(y)
+
+
+class _Lower:
+  def __init__(self, ap):
+    from .dsl import Expr, Math, MathOps, _dtype
+    self.ap, self.t = ap, Trace(ap.grid, ap.cores)
+    self.values, self.indices, self.loads, self.held = {}, {}, {}, {}
+    self.invariant_loads, self.views, self.notes, self.hints = {}, {}, [], []
+    self.nodes, self.scopes = dict(ap.nodes), ap.scopes
+    self.liveness()
+    # acc + a @ b accumulates the product into acc on the FPU, where nothing else reads a @ b.
+    for n in list(self.users):
+      e = self.nodes.get(n)
+      if e is None or e.op != "lane" or not (isinstance(ex := e.opts["expr"], sfpu.LBinary) and ex.op == "add") or len(e.src) != 2: continue
+      for m, acc in (e.src, e.src[::-1]):
+        product = self.nodes.get(m.id) if isinstance(m, Math) else None
+        if product is None or product.op not in ("mma", "elwmul") or len(product.src) != 2 or m is not product.dst: continue
+        if self.users[m.id] != {n}: continue
+        if not isinstance(acc, MathOps) or (acc.faces, acc.rows, _dtype(acc)) != (m.faces, m.rows, dtypes.f32): continue
+        self.nodes[n] = Expr(product.op, (acc, *product.src), e.dst, product.opts, e.origin, e.seq)
+        break
+    self.liveness()
+
+  def liveness(self):
+    roots = self.roots(*self.ap.body)
+    self.users, live, stack = {}, set(), list(roots)
+    while stack:
+      if (n := stack.pop()) not in live:
+        live.add(n)
+        stack.extend(self.deps(n))
+    for n in live:
+      for d in self.deps(n): self.users.setdefault(d, set()).add(n)
+    for r in roots: self.users.setdefault(r, set()).add(None)
+
+  def deps(self, n):
+    from .dsl import Math
+    return [x.id for x in self.nodes[n].src if isinstance(x, Math) and x.id in self.nodes]
+
+  def roots(self, *es):
+    from .dsl import Loop, Math, Value
+    out = []
+    for e in _effects(es):
+      xs = e.initial if isinstance(e, Loop) else (*e.src, *(v for v in e.opts.values() if isinstance(v, Value)))
+      out.extend(x.id for x in xs if isinstance(x, Math) and x.id in self.nodes)
+    return out
+
+  def writes(self, *es):
+    from .dsl import Expr, L1
+    out = {}
+    for e in _effects(es):
+      if isinstance(e, Expr) and isinstance(to := e.opts.get("to"), L1): out[to.id] = min(e.seq, out.get(to.id, e.seq))
+    return out
+
+  def reads(self, n): return set(_l1_ids(self.nodes[n].src))
+  def inputs(self, n): return self.deps(n)
+
+  def pending(self, roots, scope):
+    out, seen, stack = set(), set(), list(roots)
+    while stack:
+      n = stack.pop()
+      if n in seen or n in self.values: continue
+      seen.add(n)
+      if self.scopes[n] == scope: out.add(n)
+      stack.extend(self.deps(n))
+    return out
+
+  def available(self, n, writes):
+    from .dsl import Value
+    if any(b in writes and writes[b] < self.nodes[n].seq for b in self.reads(n)): return False
+    def defined(x):
+      if isinstance(x, Val): return all(defined(r) for r in load_refs(x))
+      if isinstance(x, (tuple, list)): return all(map(defined, x))
+      return not isinstance(x, Value) or x.id in self.values or x.id in self.nodes
+    return defined(self.nodes[n].src)
+
+  def operands(self, ns):
+    from .dsl import L1, Value
+    out = {}
+    for n in ns:
+      if self.nodes[n].op != "lane": continue
+      for x in self.nodes[n].src:
+        if isinstance(x, L1): out[_Lower.key(x, x.transpose)] = x.faces
+        elif isinstance(x, Value) and not (x.id in ns and self.nodes[x.id].op == "lane"):
+          out[x.id] = (self.nodes[x.id].dst if x.id in self.nodes else x).faces
+    return out
+
+  def companions(self, group, rest, scope):
+    writes, wanted, extra = self.writes(*rest), self.pending(self.roots(*rest[1:]), scope) - group, set()
+    kept = {r: self.nodes[r].dst.faces for r in self.roots(rest[0]) if r in group}
+    def lane(n): return self.nodes[n].op == "lane"
+    while True:
+      start = len(extra)
+      for n in sorted(wanted - extra):
+        if not lane(n): continue
+        need = self.pending([n], scope) - group - extra
+        if not (all(lane(m) and self.available(m, writes) for m in need)
+                and any(d in group or d in extra for m in need for d in self.deps(m) if lane(d))): continue
+        before, after = self.operands(group | extra), self.operands(group | extra | need)
+        outs = sum(kept.values()) + sum(self.nodes[m].dst.faces for m in (extra | need) if m in wanted)
+        if not (after.keys() - before.keys() and sum(after.values()) + outs > DST_F32_FACES): extra |= need
+      if len(extra) == start: return extra
+
+  def arms(self, s, group):
+    from .dsl import Math
+    e = self.nodes[s]
+    out = []
+    for i, x in enumerate(e.src[1:]):
+      other = e.src[2 - i]
+      mine = set()
+      if isinstance(x, Math) and x.id in group:
+        for n in sorted(self.pending([x.id], self.scopes[s]) & group, reverse=True):
+          if all(u in mine or (u == s and n == x.id and not (isinstance(other, Math) and other.id == n)) for u in self.users.get(n, ())):
+            mine.add(n)
+      group -= mine
+      out.append(mine)
+    return out
+
+  def emit(self, group):
+    from .dsl import L1
+    group, arms = set(group), {}
+    for n in sorted(group, reverse=True):
+      if n in group and self.nodes[n].op == "select": arms[n] = self.arms(n, group)
+    def ready(n):
+      inside = set().union(*arms[n]) if n in arms else set()
+      return all(d in self.values or d in inside for m in (n, *inside) for d in self.inputs(m))
+    def unpacks(n): return any(isinstance(x, L1) for x in self.nodes[n].src)
+    def lanes(made):
+      out = set()
+      while add := {n for n in group - out if self.nodes[n].op == "lane"
+                    and all(d in self.values or d in made or d in out for d in self.deps(n))}:
+        out |= add
+      return out
+    while group:
+      while early := sorted(sorted(n for n in group if self.nodes[n].op != "lane" and ready(n)), key=unpacks):
+        for i, n in enumerate(early):
+          if unpacks(n) and not (i and unpacks(early[i - 1])):
+            self.need(tuple(x for m in (*early[i:], *lanes(set(early))) for x in self.nodes[m].src))
+          group.discard(n)
+          self.need(self.nodes[n].src, everything=self.nodes[n].op in ("fold", "select"))
+          self.node(n, self.nodes[early[i + 1]] if i + 1 < len(early) else None, arms.get(n))
+      if not group: return
+      if not (run := lanes(set())): raise ValueError("pure math depends on a value no effect provides")
+      group.difference_update(run)
+      self.prepare_lanes(sorted(run))
+      for n in sorted(run): self.node(n)
+
+  def prepare_lanes(self, lanes):
+    from .dsl import L1
+    for n in lanes: self.need(self.nodes[n].src)
+    ops, base = self.t.ops, len(self.t.ops)
+    self.t.origin = self.nodes[lanes[0]].origin
+    for n in lanes:
+      for x in self.nodes[n].src:
+        if isinstance(x, L1): self.math(x)
+    ops[base:] = [replace(o, id=i) for i, o in enumerate(sorted(ops[base:], key=lambda o: o.kind == "SFPU"), base)]
+
+  def node(self, n, following=None, arms=None):
+    e = self.nodes[n]
+    if e.op not in ("mma", "elwmul"): self.held.clear()
+    self.t.origin = e.origin
+    self.values[n] = self.select(e, arms) if e.op == "select" else self.expr(e, following)
+
+  def scalar(self, v):
+    from .dsl import Value
+    if isinstance(v, tuple): return tuple(map(self.scalar, v))
+    if isinstance(v, CoreGroup): return replace(v, root=self.scalar(v.root), bounds=self.scalar(v.bounds))
+    if not isinstance(v, Val): return v
+    if v.op in ("iter", "axis", "state", "result"):
+      k = v.arg[0] if v.op == "axis" else v.arg
+      if k not in self.indices: raise ValueError("index escapes its loop or lazy reduction")
+      self.t.scalar(self.indices[k])
+      return self.indices[k]
+    if v.op == "load_l1" and isinstance(v.arg, Value):
+      x, idx = self.value(v.arg), self.scalar(v.src[0])
+      self.t.use(x)
+      return node(v.op, (idx,), x, v.vmin, v.vmax)
+    return node(v.op, tuple(map(self.scalar, v.src)), v.arg, v.vmin, v.vmax)
+
+  def value(self, x):
+    from .dsl import Value
+    if not isinstance(x, Value): return self.scalar(x)
+    if x.id not in self.values: raise ValueError("value escapes its region or has an unbound lazy axis")
+    ref = self.values[x.id]
+    if x.tiles == ref.tiles and x.shape == ref.shape and x.rows == ref.rows and x.offset is val(0) and x.pitch == 1 and not x.row_pitch:
+      return ref
+    offset = ref.offset + self.scalar(x.offset)
+    key = ref.id, id(offset), x.signature, x.pitch, x.row_pitch
+    if key not in self.views:
+      self.views[key] = replace(ref, tiles=x.tiles, rows=x.rows, block=x.block, offset=offset, pitch=x.pitch, row_pitch=x.row_pitch)
+    return self.views[key]
+
+  @staticmethod
+  def key(x, transpose): return x.id, id(x.offset), x.pitch, x.signature, transpose
+
+  def math(self, x):
+    from .dsl import L1
+    v = self.value(x)
+    if not isinstance(x, L1): return v
+    key = self.key(v, x.transpose)
+    if key in self.invariant_loads: return self.invariant_loads[key]
+    if key not in self.loads: self.loads[key] = self.t.load(v, x.transpose)
+    return self.loads[key]
+
+  def zero(self, x, dtype=None):
+    out = self.t.like(x, "Dst", dtype=dtype or x.dtype)
+    return self.t.emit("SFPU", dst=(out,), arg=Lanes("zero"), role=MATH)
+
+  def mma(self, e, acc=None, following=None):
+    from .dsl import Expr
+    b_src, a_src = e.src[-2:]
+    b_dst, a_dst, bcast = e.opts.get("b_dst", False), e.opts.get("a_dst", False), e.opts.get("bcast", 0)
+    left, right = self.math(b_src) if b_dst else self.value(b_src), self.math(a_src) if a_dst else self.value(a_src)
+    if acc is None: acc = self.math(e.src[0]) if len(e.src) == 3 else self.zero(e.dst)
+    if e.op == "mma":
+      if left.shape[-1] != 16 or right.shape[-2] != 16: raise ValueError("matmul contracts groups of 16 elements")
+      if acc.faces != left.faces * right.faces or acc.rows != left.rows: raise ValueError("matmul shape mismatch")
+    elif bcast == 0 and not (acc.tiles == left.tiles == right.tiles): raise ValueError("elwmul expects matching full faces")
+    elif bcast and (acc.tiles != right.tiles or left.faces not in (1, right.faces)): raise ValueError("elwmul broadcast shape mismatch")
+    operands = (("B", left, False, b_dst), ("A", right, e.opts["T"], a_dst))
+    if not (a_dst or b_dst) and isinstance(following, Expr) and following.op in ("mma", "elwmul"):
+      if self.key(e.src[-1], e.opts["T"]) == self.key(following.src[-1], following.opts["T"]): operands = operands[::-1]
+    decisions = []
+    for bank, x, trans, from_dst in operands:
+      if from_dst:
+        self.held[bank] = None, self.t.to_src(x, bank)
+        decisions.append(f"movd2{bank.lower()} from {x}")
+        continue
+      key = self.key(x, trans)
+      if bank in self.held and self.held[bank][0] == key: action = "held"
+      else:
+        action = "re-unpacked" if bank in self.held else "unpacked"
+        self.held[bank] = key, self.t.unpack(x, bank, trans)
+      decisions.append(f"{action} Src{bank} from {x}")
+    args = acc, self.held["B"][1], self.held["A"][1]
+    result = self.t.emit("FPU", args, (self.t.like(acc),), Matrix("mma" if e.op == "mma" else "mul", e.opts["fidelity"], bcast), MATH)
+    self.notes.append(f"{result} = {e.op}, {', '.join(decisions)}")
+    return result
+
+  def barrier(self):
+    self.loads.clear()
+    self.held.clear()
+
+  def _outer_val(self, v):
+    from .dsl import Value
+    if not isinstance(v, Val): return True
+    if v.op in ("iter", "state", "result"): return v.arg in self.indices
+    if v.op == "load_l1" and isinstance(v.arg, Value): return v.arg.id in self.values and self._outer_val(v.src[0])
+    return all(self._outer_val(s) for s in v.src)
+
+  @staticmethod
+  def _fpu_bcast(e) -> bool:
+    from .dsl import L1
+    s0, out, row, col = e.src[0], e.dst, e.opts["row"], e.opts["col"]
+    return (isinstance(s0, L1) and not s0.transpose and not s0.valid and s0.faces <= 4 and col in (None, 0)
+            and (out.rows == 16 or row is None) and s0.dtype in (dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, dtypes.bfp8, dtypes.bfp4))
+
+  @staticmethod
+  def _fpu_reduce(e) -> bool:
+    from .dsl import L1
+    s0, kind, over = e.src[0], e.opts["kind"], e.opts["over"]
+    if over not in ("rows", None) or not isinstance(s0, L1) or s0.transpose or s0.valid or s0.rows != 16 or s0.faces > 4: return False
+    return s0.dtype in ((dtypes.bf16, dtypes.bfp8, dtypes.bfp4) if kind == "max" else (dtypes.bf16, dtypes.bfp8, dtypes.bfp4, dtypes.fp8e4m3))
+
+  def _hoist_loads(self, loop):
+    from .dsl import Branch, Expr, L1, Loop, Math, MathOps
+    if loop.bound.vmax <= 1: return {}
+    mutated = set(self.writes(loop))
+    for e in _effects(loop.body):
+      if isinstance(e, Expr) and e.op in ("store_l1", "l1_copy") and isinstance(to := e.opts.get("to"), L1): mutated.add(to.id)
+    cands, seen_nodes, other_faces = {}, set(), sum(x.faces for x in loop.initial if isinstance(x, MathOps))
+    def visit_node(nid):
+      if nid in seen_nodes or nid not in self.nodes: return
+      seen_nodes.add(nid)
+      ne = self.nodes[nid]
+      if ne.op in ("mma", "elwadd", "elwsub", "elwmul"): return
+      if (ne.op == "bcast" and self._fpu_bcast(ne)) or (ne.op == "reduce" and self._fpu_reduce(ne)): return
+      for x in ne.src:
+        if isinstance(x, L1): add_cand(x)
+        elif isinstance(x, Math) and x.id in self.nodes: visit_node(x.id)
+    def add_cand(x):
+      if x.id in self.values and x.id not in mutated and self._outer_val(x.offset):
+        v = self.value(x)
+        if (k := self.key(v, x.transpose)) not in self.invariant_loads: cands.setdefault(k, x)
+    def scan(body, top=True):
+      nonlocal other_faces
+      for e in body:
+        if isinstance(e, Branch):
+          other_faces += 1
+          continue
+        if isinstance(e, Loop):
+          other_faces += sum(x.faces for x in e.initial if isinstance(x, MathOps))
+          scan(e.body, False)
+          continue
+        if e.op == "read": other_faces += 2 * e.dst.faces
+        elif top and e.op in ("pack", "next"):
+          for x in e.src:
+            if isinstance(x, L1): add_cand(x)
+            elif isinstance(x, Math) and x.id in self.nodes: visit_node(x.id)
+    scan(loop.body)
+    if not cands: return {}
+    hoisted, used = {}, sum(r.faces for r in self.invariant_loads.values())
+    for k, x in sorted(cands.items(), key=lambda kv: (kv[1].faces, kv[1].id)):
+      if (other_faces == 0 and used + x.faces <= DST_F32_FACES) or (used + x.faces + other_faces <= DST_F32_FACES - 4):
+        hoisted[k] = self.math(x)
+        used += x.faces
+    return hoisted
+
+  def loop(self, loop):
+    self.t.origin = loop.origin
+    def scalars(xs): return tuple(self.scalar(x) for x in xs if isinstance(x, Val))
+    def bind(xs, refs, kind):
+      refs, slots = iter(refs), count()
+      for x in xs:
+        if isinstance(x, Val): self.indices[x.arg] = register(kind, (r.opener, next(slots)))
+        else: self.values[x.id] = next(refs)
+    hoisted = self._hoist_loads(loop)
+    states, taken = [], set()
+    for x in loop.initial:
+      if isinstance(x, Val): continue
+      v = self.math(x)
+      if v.id in taken and x.id in self.nodes and self.nodes[x.id].op == "zero": v = self.zero(x)
+      taken.add(v.id)
+      states.append(v)
+    initial = scalars(loop.initial)
+    r = self.t.begin("RANGE", self.scalar(loop.bound), states)
+    if loop.hint is not None:
+      hk, hp = loop.hint
+      self.hints.append(ShardHint(r.opener, hp, self.ap.cores) if hk == "shard" else LoopHint(r.opener, hk, hp))
+    self.indices[loop.index.arg] = r.index
+    bind(loop.arguments, self.t.ops[r.opener].dst, "state")
+    if initial or loop.test is not None:
+      r = replace(r, scalars=initial, test=self.scalar(loop.test))
+      self.t.ops[r.opener] = replace(self.t.ops[r.opener], arg=r)
+    self.invariant_loads.update(hoisted)
+    self.block(loop.body, loop.scope)
+    updates = tuple(self.math(x) for x in loop.backedge if not isinstance(x, Val))
+    for k in hoisted: self.invariant_loads.pop(k, None)
+    if any(x.signature != y.signature for x, y in zip(states, updates, strict=True)):
+      raise TypeError("loop carry update must match shape, dtype, face and validity")
+    self.t.origin = loop.origin
+    results = self.t.close(replace(r, scalars=scalars(loop.backedge)) if initial else r, updates)
+    del self.indices[loop.index.arg]
+    for x in loop.arguments:
+      if isinstance(x, Val): del self.indices[x.arg]
+    bind(loop.results, results, "result")
+    self.barrier()
+
+  def branch(self, b):
+    if (pred := self.scalar(b.pred)).vmin == pred.vmax:
+      if pred.vmin: self.block(b.taken, b.scopes[0])
+      elif b.other is not None: self.block(b.other, b.scopes[1])
+      return
+    r = self.t.begin("IF", pred)
+    self.block(b.taken, b.scopes[0])
+    if b.other is not None:
+      self.t.close(r, other=True)
+      self.block(b.other, b.scopes[1])
+    self.t.close(r)
+    self.barrier()
+
+  def select(self, e, arms):
+    pred, x, y = self.scalar(e.src[0]), e.src[1], e.src[2]
+    def arm(i):
+      self.barrier()
+      self.emit(arms[i])
+      return self.math((x, y)[i])
+    if pred.vmin == pred.vmax: return arm(int(not pred.vmin))
+    r = self.t.begin("IF", pred)
+    self.t.close(r, (arm(0),), other=True)
+    result, = self.t.close(r, (arm(1),))
+    self.barrier()
+    return result
+
+  def expr(self, e, following):
+    from .dsl import L1
+    t, src, out, kw = self.t, e.src, e.dst, e.opts
+    match e.op:
+      case "dram" | "l1": return t.allocate(out, **kw)
+      case "barrier": return t.barrier(self.scalar(kw["group"]))
+      case "channel":
+        port = replace(kw["port"], peer=self.scalar(kw["port"].peer))
+        ring = self.value(src[0])
+        t.written_l1.add(ring.id)
+        if isinstance(port, Push):
+          item = self.value(src[1])
+          if (ring.space != "L1" or item.space != "L1" or ring.dtype is not item.dtype
+              or ring.shape != (len(port.sources), port.depth, *item.shape) or item.pitch != 1 or item.row_major):
+            raise TypeError("channel message does not match its declared L1 shape and dtype")
+          return t.emit("COMM", (item,), (ring,), port, NCRISC)
+        return t.emit("COMM", (ring,), (t.like(out, depth=None),), port, BRISC)
+      case "read" | "multicast" | "send" | "gather" | "exchange" | "remote_read" | "route" | "l1_copy":
+        if isinstance(kw.get("to"), L1): self.barrier()
+        return t.move(e.op, self.value(src[0]), **{k: self.value(v) for k, v in kw.items()})
+      case "write": t.write(*map(self.value, src))
+      case "store_l1":
+        t.store(self.value(kw["to"]), *map(self.scalar, src))
+        self.barrier()
+      case "dst":
+        if kw.get("via_srca") or kw.get("via_srcb"): return t.load(self.value(src[0]), src[0].transpose, kw.get("via_srca", False), kw.get("via_srcb", False))
+        return self.math(src[0])
+      case "pack":
+        result = t.pack(self.math(src[0]), **{k: self.value(v) for k, v in kw.items()})
+        if kw["to"] is not None: self.barrier()
+        return result
+      case "stack": return t.emit("SFPU", tuple(map(self.math, src)), (t.like(out, "Dst"),), Stack(), MATH)
+      case "elwadd" | "elwsub":
+        b = t.to_src(self.math(src[0]), "B") if kw.get("b_dst") else t.unpack(self.value(src[0]), "B")
+        a = t.to_src(self.math(src[1]), "A") if kw.get("a_dst") else t.unpack(self.value(src[1]), "A", kw["T"])
+        args = (b, a) if e.op == "elwadd" else (a, b)
+        return t.emit("FPU", args, (t.like(out, "Dst"),), Matrix(e.op[3:], 1, kw.get("bcast", 0)), MATH)
+      case "zero": return self.zero(out)
+      case "splat": return t.emit("SFPU", (), (t.like(out, "Dst"),), Scalar(self.scalar(src[0])), MATH)
+      case "mma" | "elwmul": return self.mma(e, following=following)
+      case "reduce":
+        if self._fpu_reduce(e):
+          r = t.reduce_fpu(self.value(src[0]), kw["kind"])
+          return t.reduce(r, kw["kind"], None) if kw["over"] is None else r
+        return t.reduce(self.math(src[0]), **kw)
+      case "shuffle": return t.emit("SFPU", (self.math(src[0]),), (t.like(out, "Dst"),), kw["shuffle"], MATH)
+      case "bcast":
+        if self._fpu_bcast(e): return t.bcast_fpu(self.value(src[0]), out, **kw)
+        return t.broadcast(self.math(src[0]), out, **kw)
+      case "lane":
+        xs = tuple(map(self.math, src))
+        if not xs: return t.emit("SFPU", (), (t.like(out, "Dst"),), Lanes(kw["expr"]), MATH)
+        if kw["expr"] is not None: return t.lane(xs, kw["expr"])
+        t.pin(xs[0])
+        return xs[0]
+      case _: raise ValueError(f"unknown authored op {e.op}")
+
+  def need(self, xs, everything=False):
+    ids = set(_l1_ids(xs))
+    last = len(self.deferred) if everything else max((i + 1 for i, e in enumerate(self.deferred) if e.dst.id in ids), default=0)
+    reads, self.deferred[:last] = self.deferred[:last], []
+    for e in reads: self.effect(e)
+
+  def effect(self, e):
+    self.t.origin = e.origin
+    result = self.expr(e, None)
+    if e.dst is not None and (e.op != "pack" or e.opts["to"] is None): self.values[e.dst.id] = result
+
+  def block(self, body, scope):
+    from .dsl import Branch, Expr, Loop
+    self.barrier()
+    outer, self.deferred = getattr(self, "deferred", []), []
+    for i, e in enumerate(body):
+      if isinstance(e, Expr) and e.op == "read":
+        self.deferred.append(e)
+        continue
+      group = self.pending(self.roots(e), scope)
+      for b, at in self.writes(e).items():
+        group |= self.pending([n for n, s in self.scopes.items() if s == scope and n not in self.values and n in self.users
+                               and self.nodes[n].seq < at and b in self.reads(n)], scope)
+      if group: self.emit(group | self.companions(group, body[i:], scope))
+      self.need((), everything=True)
+      if isinstance(e, Loop): self.loop(e)
+      elif isinstance(e, Branch): self.branch(e)
+      elif e.op != "next":
+        self.held.clear()
+        self.effect(e)
+    self.need((), everything=True)
+    self.deferred = outer
+
+  def run(self):
+    from .lower import fit
+    t, ap = self.t, self.ap
+    for x in ap.inputs:
+      self.values[x.id] = ref = t.like(x, row_major=x.row_major)
+      t.inputs.append(ref)
+    self.block(ap.body, 0)
+    result = tuple(map(self.value, ap.outputs))
+    outputs, updates = t.returns(result)
+    p = KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), params=ap.params, updates=updates,
+                      scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes), hints=tuple(self.hints))
+    return fit(p, t)
+
+
+def lower_authored(ap) -> KernelProgram: return _Lower(ap).run()

@@ -9,9 +9,14 @@ from tinybh.autogen import cfg
 from tinybh.compiler import sfpu as lr
 from tinybh.compiler.ir import KernelProgram, Op
 from tinybh.compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, fmt
-from tinybh.dtype import DType, dtypes
+from tinygrad.dtype import DType, dtypes
 
 DF, FP32_EPS = cfg.DF, 2.0**-24
+FATAL_HAZARDS = frozenset({
+  "dst_16b_acc", "mma_duplicate_phase", "elwmul_duplicate_phase",
+  "fp16_l1_acc_underflow_saturate", "l1_acc_fp8_invalid", "l1_acc_bfp_ub",
+  "bfp_a_wrong_exp_width", "unmodeled_pack_format",
+})
 
 _SFPU_FAST: dict[str, tuple[float, float, str, str, str]] = {
   "recip_fast":   (3.814697e-6, FP32_EPS,    "rel", "sfpu_recip_fast",   "1-step NR from ~9b SFPARECIP (vs 3rd-order Halley)"),
@@ -29,7 +34,7 @@ _SFPU_MACRO = _SFPU_FAST | {
   "exp_fast":   (3.13e-2, 1.075900e-7, "rel", "sfpu_exp_macro",   "load macro: piecewise-linear 2^x with 8 fraction bits"),
 }
 _FMT_MAN_BITS: dict[DType, int] = {
-  dtypes.f32: 23, dtypes.tf32: 10, dtypes.f16: 10, dtypes.bf16: 7, dtypes.bfp8: 6, dtypes.fp8e4m3: 3, dtypes.fp8e5m2: 2, dtypes.bfp4: 2,
+  dtypes.f32: 23, dtypes.tf32: 10, dtypes.f16: 10, dtypes.bf16: 7, dtypes.bfp8: 6, dtypes.fp8e4m3: 3, dtypes.bfp4: 2,
 }
 
 def _short_origin(origin: str) -> str:
@@ -220,11 +225,9 @@ def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpP
                  Quirk("fp16_no_inf_nan", "info", "Blackhole FP16 saturates >65504 and has no Inf/NaN")]
   elif src_dt is dtypes.f16:
     quirks.append(Quirk("fp16_no_inf_nan", "info", "Blackhole FP16 has no Inf/NaN (exp=31 is normal up to 65504)"))
-  elif in_fmt == DF.LF8 or src_dt in (dtypes.fp8e4m3, dtypes.fp8e5m2):
-    if lf8_e4m3 or src_dt is dtypes.fp8e4m3:
-      quirks += [Quirk("fp8_e4m3_subnormal_ftz", "hazard", "FP8 E4M3 subnormals (|x| < 2^-6) flush to zero in FPU"),
-                 Quirk("fp8_e4m3_max_not_nan", "info", "FP8 E4M3 0x7F/0xFF unpacks as max finite FP16 (not NaN)")]
-    else: quirks.append(Quirk("fp8_e5m2_no_inf_nan", "info", "FP8 E5M2 0x7F/0xFF unpacks as max finite FP16 (no Inf/NaN)"))
+  elif in_fmt == DF.LF8 or src_dt is dtypes.fp8e4m3:
+    quirks += [Quirk("fp8_e4m3_subnormal_ftz", "hazard", "FP8 E4M3 subnormals (|x| < 2^-6) flush to zero in FPU"),
+               Quirk("fp8_e4m3_max_not_nan", "info", "FP8 E4M3 0x7F/0xFF unpacks as max finite FP16 (not NaN)")]
   elif src_dt in (dtypes.bfp8, dtypes.bfp4) or in_fmt in (DF.BFP8, DF.BFP4, DF.BFP8_B, DF.BFP4_B):
     quirks.append(Quirk("bfp_neg_zero_to_neg_inf", "info", "BFP negative zero unpacks as -Inf"))
     if in_fmt in (DF.BFP8, DF.BFP4): quirks.append(Quirk("bfp_a_exp_wrap_and_sat", "hazard", "BFP*a unpack wraps 5-bit exponents and saturates all-ones"))
@@ -288,9 +291,11 @@ def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
       seen_fast.add(u.op)
       err, hw_max, ekind, code, detail = (_SFPU_MACRO if plan.macro else _SFPU_FAST)[u.op]
       out.append(_make_op(op, "sfpu", u.op, err, hw_max, origin=origin, err_kind=ekind, quirks=(Quirk(code, "loss", detail),)))
-    elif isinstance(u, lr.LUnary) and u.op == "stoch_round":
+    elif (isinstance(u, lr.LUnary) and u.op == "stoch_round") or (isinstance(u, lr.LSf) and u.op == "stoch_round_i32"):
       man = _FMT_MAN_BITS.get(u.dtype, 7)
-      out.append(_make_op(op, "sfpu", f"stoch_round({u.dtype.name})", 2.0**-man, 2.0**-(man + 1), origin=origin,
+      err = 2.0**-man if dtypes.is_float(u.dtype) else 0.0
+      hw_max = 2.0**-(man + 1) if dtypes.is_float(u.dtype) else 0.0
+      out.append(_make_op(op, "sfpu", f"stoch_round({u.dtype.name})", err, hw_max, origin=origin,
                           quirks=(Quirk("stoch_round_bias", "hazard", "SFPSTOCHRND >= count biases exact inputs upward when count=0"),)))
     elif isinstance(u, lr.LUnary) and u.op == "arecip" and not any(isinstance(p, lr.LUnary) and p.op in ("recip", "recip_fast") for p in nodes):
       out.append(_make_op(op, "sfpu", "arecip", 2.0**-9, FP32_EPS, origin=origin, quirks=(Quirk("sfpu_raw_arecip", "loss", "Unrefined SFPARECIP (~9-bit)"),)))

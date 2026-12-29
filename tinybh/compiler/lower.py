@@ -8,17 +8,17 @@ split    projects the ops onto the five processes and gives every handshake a ch
 from __future__ import annotations
 import functools, itertools, struct
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from itertools import count
 from math import ceil, prod
 from tinybh.runtime.abi import DST_F32_FACES
 from tinybh.autogen import cfg, tensix as tt
-from tinybh.dtype import DType, dtypes
+from tinygrad.dtype import DType, dtypes
 from tinybh.helpers import round_up
 from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, NOC_QUEUE_DEPTH, L1Overflow
 from . import sfpu as lr
-from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, Multicast, Op, Pack, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import BRISC, NCRISC, Barrier, Gather, Port, Push, Send, Shuffle, has_param, load_refs, op_load_refs, opener_of, val
+from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, MemRef, Multicast, Op, Pack, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
+from .ir import BRISC, NCRISC, Barrier, Gather, Port, Push, RemoteRead, Send, Shuffle, Store, has_param, load_refs, node, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -908,72 +908,6 @@ def _hoist_pack_rounding(ops):
 
 # Selection
 
-def _check_channels(p):
-  """Replay just the worker communication. Per-link counts alone miss waits on a full FIFO before another link's first send."""
-  from graphlib import CycleError, TopologicalSorter
-  from .trace import Core, _core_envs
-  core = Core(p.cores, p.grid)
-  topology, specs, code = TopologicalSorter(), {}, defaultdict(list)
-  scratch = {x.id: x for x in p.scratch}
-  events = [o for o in p.ops if isinstance(o.arg, (Port, Barrier, Multicast, Send, Gather)) or o.arg == "exchange"]
-  needed = {o.id for o in events} | {opener_of(k) for o in events for k in o.scope}
-  for o in p.ops:
-    if o.id not in needed: continue
-    code[o.scope].append(o)
-    a = o.arg
-    if isinstance(a, Region):
-      if a.test is not None or has_param(a.bound): raise ValueError("channel control flow must be static per worker")
-    if not isinstance(a, Port): continue
-    if has_param(a.peer): raise ValueError("channel peers must be static per worker and iteration")
-    ring, item = a.buffers(o)
-    if (ring is not scratch.get(ring.id) or ring.scope or ring.depth != 1 or ring.space != "L1" or item.space != "L1"
-        or ring.dtype is not item.dtype or ring.shape != (len(a.sources), a.depth, *item.shape) or item.pitch != 1 or item.row_major
-        or item.nbytes * len(a.sources) * a.depth != ring.nbytes or o.role != (NCRISC if isinstance(a, Push) else BRISC)):
-      raise TypeError("channel message does not match its declared L1 shape and dtype")
-    spec = core.workers(a.sources), core.workers(a.targets), a.depth
-    if ring.id in specs:
-      if specs[ring.id] != spec: raise ValueError("inconsistent channel declarations")
-    else:
-      specs[ring.id] = spec
-      for target in a.targets: topology.add(target, *a.sources)
-  try: topology.prepare()
-  except CycleError: raise ValueError("cyclic channel graph") from None
-
-  def program(cid, env, scope=()):
-    for o in code[scope]:
-      a = o.arg
-      if o.kind == "RANGE":
-        for i in range(a.bound.evaluate(env)):
-          env["index", o.id] = i
-          yield from program(cid, env, (*scope, o.id))
-      elif o.kind == "IF":
-        yield from program(cid, env, (*scope, o.id if a.bound.evaluate(env) else ~o.id))
-      elif isinstance(a, Port):
-        peer = a.peer.evaluate(env)
-        src, dst = (cid, peer) if isinstance(a, Push) else (peer, cid)
-        if src not in a.sources or dst not in a.targets:
-          raise ValueError(f"channel {src} -> {dst} outside the declared roles")
-        yield o, (a.buffers(o)[0].id, src, dst)
-      else: yield o, None  # conservative rendezvous for other collectives
-
-  workers = [program(cid, env) for cid, (_, _, env) in enumerate(_core_envs(p))]
-  pending, counts = [next(w, None) for w in workers], defaultdict(int)
-  while any(pending):
-    progress = False
-    if pending[0] and pending[0][1] is None and all(x == pending[0] for x in pending):
-      pending = [next(w, None) for w in workers]
-      continue
-    for cid, event in enumerate(pending):
-      if event is None or event[1] is None: continue
-      op, link = event
-      direction = 1 if isinstance(op.arg, Push) else -1
-      if 0 <= counts[link] + direction <= op.arg.depth:
-        counts[link] += direction
-        pending[cid] = next(workers[cid], None)
-        progress = True
-    if not progress: raise ValueError("unmatched push/pop or channel deadlock")
-  if any(counts.values()): raise ValueError("unmatched channel push")
-
 _SFPU_PLANS = {
   Bcast: _broadcast_plan, Scalar: lambda op: _scalar_plan(op.dst[0], op.arg.val),
   Stack: lambda op: _stack_plan(op.src, op.dst[0]), Shuffle: _shuffle_plan, Reduce: _reduce_plan,
@@ -982,7 +916,6 @@ _SFPU_PLANS = {
 def select(p):
   ops_in = _hoist_pack_rounding(p.ops)
   idx = ProgramIndex(ops_in)
-  if any(isinstance(o.arg, Port) for o in ops_in): _check_channels(p)
   users = idx.users
 
   def virtual_zero(x) -> bool:
@@ -1049,6 +982,9 @@ def select(p):
         if x.valid and ((op.kind == "PACK" and selected[op.id].mask is None) or isinstance(selected.get(op.id), MatrixPlan)):
           raise NotImplementedError("mask padded faces before FPU or PACK")
     ops.append(replace(op, arg=selected[op.id]) if op.id in selected else op)
+  if banks:
+    held = " and ".join(f"Src{k}" for k in sorted(banks))
+    raise ValueError(f"{p.name}: {held} still holds an unconsumed token at kernel exit")
   return replace(p, stage="select", ops=tuple(_fuse(ops, users)))
 
 # **** Placement: coalescing and storage ****
@@ -1514,7 +1450,7 @@ def _sem_bound(p, target, idx: ProgramIndex | None = None) -> int:
     match o.kind:
       case "SYNC": edges.append((o.arg.src, o.arg.dst, o.arg.credits))
       case "UNPACK" if o.dst[0].space in ("A", "B"):
-        edges.extend(((UNPACK, MATH, 0), (MATH, UNPACK, 1)))
+        edges.extend(((UNPACK, MATH, 0), (MATH, UNPACK, 2)))
   dist = {s.dst: 0}
   for _ in range(5):
     for u, v, w in edges:
@@ -1550,9 +1486,165 @@ def split(p):
       case "RANGE" | "IF" | "ELSE" | "END":
         for role in active[o.arg.opener]: streams[role].append(o)
       case _ if o.role is not None: streams[o.role].append(o)
-  return replace(p, stage="streams", ops=tuple(ops), streams=tuple(map(tuple, streams)))
+  out = replace(p, stage="streams", ops=tuple(ops), streams=tuple(map(tuple, streams)))
+  from tinybh.verify.safety import check_safe_program
+  check_safe_program(out)
+  return out
 
 def semaphore(o) -> tuple:
   mask = 1 << o.arg.slot
   if o.role == o.arg.src: return (tt.SEMPOST(sems=mask),)
   return (tt.SEMWAIT(stall=tt.Stall.THREAD, sems=mask, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=mask))
+
+
+# **** Dst pressure fitting: pass splitting and L1 auto-spilling on traced IR ****
+
+def _lane_passes(selected):
+  """The trace lane ops each selected SFPU pass covers, keyed by the id of every member."""
+  by_id = {o.id: o for o in selected.trace.ops}
+  passes = [[by_id[i] for i in o.arg.members] for o in selected.ops if o.kind == "SFPU" and getattr(o.arg, "members", ())]
+  return {o.id: group for group in passes for o in group}
+
+def _split_pass(p, group, reason):
+  """Cut a pass in two after its middle operation: the first half keeps the pass, the rest becomes a new one."""
+  cut = (len(group) - 1) // 2
+  fresh = 1 + max((o.arg.group for o in p.ops if isinstance(o.arg, Lanes) and o.arg.group is not None), default=-1)
+  later = {o.id for o in group[cut + 1:]}
+  ops = tuple(replace(o, arg=replace(o.arg, group=fresh)) if o.id in later else o for o in p.ops)
+  cut = group[cut]
+  note = f"auto-split SFPU at {cut.dst[0]} ({reason})"
+  return replace(p, ops=ops, lowering_notes=(*p.lowering_notes, note))
+
+def _pressure(selected, reloads):
+  """First-fit Dst intervals, with exactly the backend's join copies and aliases."""
+  ops, groups = _coalesce(selected)
+  idx = ProgramIndex(ops)
+  spans, required = {}, []
+  for i, o in enumerate(ops):
+    need = set()
+    for x in (*o.dst, *o.src):
+      if x.space != "Dst": continue
+      key = groups.get(x.id, x.id)
+      need.add(key)
+      span = spans.setdefault(key, [i, i, x.faces, o.scope])
+      span[1] = max(i, span[1], *(idx.ends[l] for l in o.scope if l in idx.loops and l not in span[3]))
+    need.update(groups[x.id] for l in o.scope if l in idx.loops for x in idx.by_id[l].dst)
+    if o.id < 0 and o.scope and (arm := opener_of(o.scope[-1])) in idx.branches:
+      need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
+    required.append(need)
+  active = {}
+  for key, (i, end, size, _) in spans.items():
+    active = {k: slot for k, slot in active.items() if slot[2] >= i}
+    at = 0
+    for lo, hi, _ in sorted(active.values()):
+      if at < hi and lo < at + size: at = hi
+    if at + size > DST_F32_FACES:
+      op = next(o for o in ops[i:] if o.id >= 0)
+      if ops[i].id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches: return op, None
+      candidates = {k: x for o in ops[:i] for x in o.dst if (k := groups.get(x.id, x.id)) in active and k not in required[i]
+                    and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid}
+      choices = []
+      def reads(sequence, loop=None):
+        for user in sequence:
+          for x in user.src:
+            k = groups.get(x.id, x.id)
+            if k in candidates and candidates[k].id == x.id and loop not in x.scope:
+              choices.append(candidates.pop(k))
+      reads(ops[i:])
+      for l in reversed(ops[i].scope):
+        if l in idx.loops: reads(ops[idx.pos[l]:i], l)
+      if choices: return op, choices[-1]
+      raise ValueError(f"{op.origin}: Dst cannot fit the simultaneous operands of {op.kind}")
+    active[key] = at, at + size, end
+
+def _renumber(p, ops):
+  """Inserting ops shifts region ids. Preserve reference identity for fusion and UIR."""
+  ids = {o.id: i for i, o in enumerate(ops) if o.kind in ("RANGE", "IF")}
+  refs = {}
+  def scope(s): return tuple(ids[k] if k >= 0 else ~ids[~k] for k in s)
+  def remap(x):
+    if isinstance(x, tuple): return tuple(map(remap, x))
+    if isinstance(x, MemRef):
+      if id(x) not in refs: refs[id(x)] = replace(x, scope=scope(x.scope), offset=remap(x.offset))
+      return refs[id(x)]
+    if isinstance(x, Val):
+      if x.op in ("state", "result"): arg = (ids[x.arg[0]], x.arg[1])
+      else: arg = ids[x.arg] if x.op == "index" else remap(x.arg)
+      return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
+    if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index), remap(x.scalars), remap(x.test))
+    if isinstance(x, (Pack, Scalar, Gather, Send, Multicast, Store, RemoteRead, Barrier, Port)):
+      return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
+    return x
+  result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))
+  hints = tuple(replace(h, opener=ids[h.opener]) for h in p.hints)
+  return replace(p, ops=result, inputs=remap(p.inputs), outputs=remap(p.outputs), scratch=remap(p.scratch), hints=hints)
+
+def _spill_join(p, op, t):
+  """Let both arms pack the widest result to one scratch slot before closing."""
+  idx = ProgramIndex(p.ops)
+  end = idx.end_ops[op.arg.opener]
+  slot = max(range(len(end.dst)), key=lambda i: end.dst[i].faces)
+  x = end.dst[slot]
+  buf = t.like(x, "L1", scope=end.scope)
+  def omit(xs): return xs[:slot] + xs[slot+1:]
+  ops = []
+  for o in p.ops:
+    if o.kind not in ("ELSE", "END") or o.arg.opener != end.arg.opener:
+      ops.append(o)
+      continue
+    arm = o.arg.opener if o.kind == "ELSE" else ~o.arg.opener
+    ops.append(Op(-1, "PACK", (o.src[slot],), (buf,), Pack(), PACK, o.origin, o.scope + (arm,)))
+    ops.append(replace(o, src=omit(o.src), dst=omit(o.dst)))
+    if o is end: ops.append(Op(-1, "UNPACK", (buf,), (x,), "unpack", UNPACK, o.origin, o.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf} across branch join"
+  return _renumber(replace(p, scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), ops)
+
+def _spill(p, x, t, passes):
+  """Pack once and reload in the consuming arm, before its fused lane pass."""
+  buf, idx = t.like(x, "L1", scope=x.scope), ProgramIndex(p.ops)
+  starts = {i: group[0].id for i, group in passes.items()}
+  definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
+  before, replacements = {}, {}
+  for user in idx.users[x.id]:
+    scope = user.scope + ((user.arg.opener if user.kind == "ELSE" or user.arg.opener in idx.loops else ~user.arg.opener,)
+                          if user.kind in ("ELSE", "END") else ())
+    start = max(definition + 1, starts.get(user.id, user.id))
+    if start not in before: before[start] = t.like(x, scope=scope)
+    replacements[user.id] = before[start]
+  ops = []
+  for o in p.ops:
+    if (y := before.get(o.id)) is not None: ops.append(Op(-1, "UNPACK", (buf,), (y,), "unpack", UNPACK, o.origin, y.scope))
+    if (y := replacements.get(o.id)) is not None:
+      o = replace(o, src=tuple(v if v.id != x.id else (y if v is x else replace(v, id=y.id, scope=y.scope)) for v in o.src))
+    ops.append(o)
+    if o.id == definition: ops.append(Op(-1, "PACK", (x,), (buf,), Pack(), PACK, o.origin, x.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
+  return _renumber(replace(p, lowering_notes=(*p.lowering_notes, note)), ops)
+
+def _hoist(p):
+  """Move broadcasts/reductions up to the pass boundary after their last input."""
+  ops = list(p.ops)
+  for i, o in enumerate(ops):
+    if o.kind != "SFPU" or isinstance(o.arg, Lanes) or not o.src or any(x.space != "Dst" for x in o.src): continue
+    srcs, j = {x.id for x in o.src}, i
+    while j and isinstance(ops[j-1].arg, Lanes) and ops[j-1].scope == o.scope and not srcs & {x.id for x in ops[j-1].dst}: j -= 1
+    while 0 < j < i and isinstance(ops[j-1].arg, Lanes) and ops[j-1].arg.group is not None and ops[j-1].arg.group == ops[j].arg.group: j += 1
+    if j < i: ops[j:i+1] = [replace(x, id=k) for k, x in enumerate((o, *ops[j:i]), j)]
+  return replace(p, ops=tuple(ops))
+
+def fit(p, t):
+  """Fuse SFPU passes and insert any needed L1 spills/splits so the trace fits in 16 Dst faces."""
+  p = _hoist(fuse(p))
+  if sum(x.faces for o in p.ops for x in o.dst if x.space == "Dst") <= min(8, DST_F32_FACES): return p
+  reloads = set()
+  while True:
+    selected = select(replace(p, trace=p))
+    passes = _lane_passes(selected)
+    if (grp := next((g for op in selected.ops if op.kind == "SFPU" and len({x.id for x in op.src}) > 8
+                     and len(g := passes.get(op.arg.members[-1], ()) if getattr(op.arg, "members", ()) else ()) > 1), None)):
+      p = _split_pass(p, grp, "Dst operands")
+      continue
+    if (overflow := _pressure(selected, reloads)) is None: return p
+    (op, victim), start = overflow, t.next_id
+    p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t, passes)
+    reloads.update(range(start, t.next_id))

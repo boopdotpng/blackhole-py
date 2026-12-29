@@ -40,7 +40,7 @@ class VizEvent:
   elapsed_us: float
   oob: dict[str, Any] | None = None
   start_us: float = 0.0
-  queue: str = "compute"
+  queue: str = "x280"
 
 
 _KERNELS: dict[int, VizKernel] = {}
@@ -104,7 +104,7 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
   p_sel = next((p for p in snaps if p.stage == "select"), None)
   prec = None
   if p_sel is not None:
-    from tinybh import precision
+    from tinybh.verify import precision
     prec = precision._analyze_kernel(p_sel).to_dict()
   stats = dict(stage_ms={k: round(v, 3) for k, v in timings_ms.items()}, compile_ms=round(sum(timings_ms.values()), 3), precision=prec)
   vk = VizKernel(pid, final.name, final.cores, binary.l1_end if binary else DATA_BASE, binary.ctrl if binary else 0, image,
@@ -125,7 +125,7 @@ def record_raw_program(prog, *, grid=None, assembly=None, if_missing: bool = Fal
 
 def record_graph_precision(graph) -> None:
   if not VIZ or not getattr(graph, "_kernels", None): return
-  from tinybh import precision
+  from tinybh.verify import precision
   _ensure_hook()
   inter_map = precision.graph_intermediate_outputs(graph)
   for pid, kp in graph._kernels.items():
@@ -140,7 +140,7 @@ def record_graph_precision(graph) -> None:
 
 
 def record_event(device: str, kind: str, name: str, pid: int, cores: int, elapsed_us: float,
-                 *, oob: dict[str, Any] | None = None, start_us: float = 0.0, queue: str = "compute"):
+                 *, oob: dict[str, Any] | None = None, start_us: float = 0.0, queue: str = "x280"):
   if not VIZ: return
   _ensure_hook()
   _EVENTS.append(VizEvent(len(_EVENTS), device, kind, name, pid, cores, elapsed_us, oob, start_us, queue))
@@ -247,7 +247,7 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
 
 def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool = False, show_precision: bool = False,
                   asm_filter: str | None = None, hot_only: bool = False, show_workers: bool = False, grid: bool = False) -> str:
-  v, pr, cycles, workers = row["vk"], row["profile"], row["cycles"], row["workers"]
+  v, pr, workers = row["vk"], row["profile"], row["workers"]
   pc_prof = row.get("pc_profile") or {}
   out = [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}" if row["runs"] else f"{row['name']}  offline build"]
   if v:

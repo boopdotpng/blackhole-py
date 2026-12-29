@@ -1,19 +1,18 @@
 """Blackhole kernel compiler package: specialization caching and disk binary cache."""
 from __future__ import annotations
 import hashlib, os, pickle, struct, tempfile
-from dataclasses import fields
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import ModuleType
 from weakref import WeakValueDictionary
-from tinybh.dtype import DType
+from tinygrad.dtype import DType
 from tinybh.helpers import CACHE_DIR, ContextVar
 from tinybh.runtime.abi import PROG_HDR_BYTES, PROG_MAX_BYTES, Program
 from .ir import KernelProgram
 
 TT_KERNEL_CACHE = ContextVar("TT_KERNEL_CACHE", 1)
 _images: WeakValueDictionary = WeakValueDictionary()
-_LAZY = ("ops", "placement", "streams", "assembly", "notes")
 
 def _static(x):
   if type(x) in (int, str, bool, bytes, type(None), DType): return type(x), x
@@ -33,37 +32,15 @@ def specialization(fn):
 @cache
 def _version() -> bytes:
   root = Path(__file__).resolve().parents[1]
-  files = ("asm", "dtype", "helpers", "runtime/abi", "runtime/grid", "runtime/buffer", "autogen/cfg", "autogen/rv32", "autogen/tensix",
-           *(f"compiler/{m}" for m in ("__init__", "ir", "sfpu", "authored", "trace", "lower", "emit")))
-  return hashlib.sha256(b"".join(hashlib.sha256((root / f"{name}.py").read_bytes()).digest() for name in files)).digest()
+  files = ("asm", "helpers", "raw", "runtime/abi", "runtime/grid", "runtime/buffer", "autogen/cfg", "autogen/rv32", "autogen/tensix",
+           *(f"compiler/{m}" for m in ("__init__", "ir", "sfpu", "dsl", "trace", "lower", "emit")))
+  existing = [root / f"{name}.py" for name in files if (root / f"{name}.py").exists()]
+  return hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in existing)).digest()
 
 def _key(p: KernelProgram) -> bytes:
   ops = [(o.id, o.kind, o.src, o.dst, o.arg, o.role, o.scope) for o in p.ops]
   body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.scratch, p.l1_limit, ops)
   return hashlib.sha256(_version() + pickle.dumps(body, protocol=5)).digest()
-
-class _CachedProgram(KernelProgram):
-  __slots__ = ("_trace",)
-
-  @classmethod
-  def hit(cls, trace: KernelProgram, binary: Program):
-    p = object.__new__(cls)
-    for f in fields(KernelProgram):
-      if f.name not in _LAZY: object.__setattr__(p, f.name, getattr(trace, f.name))
-    for k, v in (("trace", trace), ("_trace", trace), ("stage", "emit"), ("binary", binary)): object.__setattr__(p, k, v)
-    return p
-
-  def __getattr__(self, name: str):
-    if name not in _LAZY: raise AttributeError(name)
-    if self._trace.stage == "trace":
-      streams = self._trace.lower("streams")
-      for f in _LAZY[:3]: object.__setattr__(self, f, getattr(streams, f))
-      object.__setattr__(self, "_trace", streams)
-    if name in _LAZY[3:]:
-      from .emit import emit
-      if (full := emit(self._trace)).binary != self.binary: raise RuntimeError("cached kernel differs from current assembly")
-      for f in _LAZY[3:]: object.__setattr__(self, f, getattr(full, f))
-    return object.__getattribute__(self, name)
 
 def _read(path: Path, key: bytes, p: KernelProgram) -> Program | None:
   with path.open("rb") as f: data = f.read(32 + 4 + PROG_MAX_BYTES + 1)
@@ -81,6 +58,15 @@ def _write(path: Path, key: bytes, binary: Program):
       os.replace(f.name, path)
     finally: Path(f.name).unlink(missing_ok=True)
 
+def cache_put(p: KernelProgram, full: KernelProgram) -> KernelProgram:
+  if full.binary is None: return full
+  try: key = _key(p)
+  except (OSError, pickle.PickleError, TypeError, RecursionError): return full
+  _images[key] = full.binary
+  try: _write(Path(CACHE_DIR) / "kernels" / key.hex(), key, full.binary)
+  except OSError: pass
+  return full
+
 def cached_emit(p: KernelProgram) -> KernelProgram:
   try: key = _key(p)
   except (OSError, pickle.PickleError, TypeError, RecursionError): return p.lower()
@@ -90,9 +76,5 @@ def cached_emit(p: KernelProgram) -> KernelProgram:
     except OSError: pass
   if binary is not None:
     _images[key] = binary = binary if binary.name == p.name else Program(binary.image, p.name, binary.scratch)
-    return _CachedProgram.hit(p, binary)
-  full = p.lower()
-  _images[key] = full.binary
-  try: _write(path, key, full.binary)
-  except OSError: pass
-  return full
+    return replace(p, stage="emit", binary=binary, trace=p)
+  return cache_put(p, p.lower())

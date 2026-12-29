@@ -42,11 +42,30 @@ def _queue_ext_refs(q) -> tuple:
     for x in outs: seen.add(_mem_key(x))
   return tuple(refs)
 
-def check(impl, ref, *args, grid=P150, assume: dict[int, Any] | None = None, **kwargs) -> bool:
-  """Prove pure-symbolic math equivalence between `impl` (kernel, `Queue`, `@bh.jit`, or function) and `ref`. Returns True or raises ValueError."""
+def _check_precision(tr, *, allow_hazards: bool, max_bits_off: float | None) -> None:
+  if allow_hazards and max_bits_off is None: return
+  from tinybh.verify.precision import FATAL_HAZARDS, _analyze_kernel
+  for lk in tr.kernels:
+    rep = _analyze_kernel(lk.program)
+    if not allow_hazards and (bad := [q for q in rep.hazards if q.code in FATAL_HAZARDS]):
+      raise ValueError(f"HAZARD in {rep.name}: {', '.join(f'{q.code} ({q.detail})' for q in bad)}")
+    if max_bits_off is not None and rep.bits_off > max_bits_off:
+      raise ValueError(f"PRECISION in {rep.name}: bits_off={rep.bits_off:.2f} exceeds max_bits_off={max_bits_off:.2f}")
+
+def _check_safety(tr) -> None:
+  from tinybh.verify.safety import check_safe
+  for lk in tr.kernels: check_safe(lk.program)
+
+def check(impl, ref, *args, grid=P150, assume: dict[int, Any] | None = None,
+          allow_hazards: bool = False, max_bits_off: float | None = None, **kwargs) -> bool:
+  """Prove pure-symbolic math equivalence between `impl` (kernel, `Queue`, `@bh.jit`, or function) and `ref`.
+  Also runs the Lean 4 Stage-4 safety verifier (`check_safe`), rejects fatal precision/UB hazards unless
+  `allow_hazards=True`, and optionally enforces `max_bits_off`."""
   from tinybh.runtime.graph import CompiledQueue, Queue, jit
   tr = trace(impl, *args, grid=grid, assume=assume, **kwargs)
   if tr.opaque: raise ValueError(f"UNKNOWN: opaque op(s) prevented verification: {tr.opaque}")
+  _check_safety(tr)
+  _check_precision(tr, allow_hazards=allow_hazards, max_bits_off=max_bits_off)
   if isinstance(impl, (Queue, CompiledQueue)): ref_args = _queue_ext_refs(impl)
   elif isinstance(impl, jit) and not args and not kwargs and impl.queue is not None: ref_args = _queue_ext_refs(impl.queue)
   else: ref_args = () if isinstance(impl, _kernels()) else tuple(a for a in (*args, *kwargs.values()) if isinstance(a, Buffer))

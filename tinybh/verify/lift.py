@@ -14,7 +14,7 @@ from tinybh.compiler.ir import (
   Val, has_param, load_refs, node, opener_of, val,
 )
 from tinybh.compiler.lower import MatrixPlan, PackPlan, SfpuPlan, UnpackPlan, WidenPlan, ZeroAccPlan
-from tinybh.dtype import AddrSpace, DType, dtypes
+from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, Buffer, split_shape
 from tinybh.runtime.grid import P150
 from tinybh.verify.tg import SpecGraph, _spec_dtype, _stack_select, canonicalize_ranges, lower_inline, param, pm_push_ranges, pm_shrink_gated_reduce
@@ -556,9 +556,13 @@ def _eval_ir(p: KernelProgram, tree, root_venv: dict, input_fns, opaque: list[st
         elif isinstance(o.arg, Store): cur_env[o.dst[0].id] = store_l1_storage(o, cur_venv, cur_env, cur_loops)
         elif isinstance(o.arg, (RemoteRead, Multicast, Send)):
           if isinstance(o.arg, RemoteRead):
-            phys = _lift_val(o.arg.peer, cur_venv, make_load_l1(cur_venv, cur_env))
-            ry, px_raw = _uop_simplify((phys // _ic(64)) - _ic(2)), _uop_simplify(phys % _ic(64))
-            rx = _uop_simplify((px_raw < _ic(8)).where(px_raw - _ic(1), px_raw - _ic(3)))
+            if o.arg.peer_xy:
+              load_l1 = make_load_l1(cur_venv, cur_env)
+              rx, ry = (_lift_val(coord, cur_venv, load_l1) for coord in o.arg.peer_xy)
+            else:
+              phys = _lift_val(o.arg.peer, cur_venv, make_load_l1(cur_venv, cur_env))
+              ry, px_raw = _uop_simplify((phys // _ic(64)) - _ic(2)), _uop_simplify(phys % _ic(64))
+              rx = _uop_simplify((px_raw < _ic(8)).where(px_raw - _ic(1), px_raw - _ic(3)))
           else: rx, ry = (_lift_val(coord, cur_venv) for coord in (o.arg.from_xy if isinstance(o.arg, Send) else o.arg.root_xy))
           lv = {**cur_venv, ("special", "x"): rx, ("special", "y"): ry, ("special", "id"): _uop_simplify(rx * _ic(p.grid.rows) + ry)}
           cur_env[o.dst[0].id] = slice_fn(o.src[0], lv, cur_env) if o.dma else _memo_fn(lambda f, r, c, _o=o, _lv=lv: eval_ref_at(_o, _o.src[0], _lv)(f, r, c))
@@ -863,7 +867,7 @@ def _output_to_face_fn(lk: LiftedKernel, idx: int):
   return _memo_fn(lambda face, r, c: stage_uop.index(*_face_to_logical(out_ref, face, r, c)))
 
 def _kernels():
-  from tinybh.compiler.authored import BuiltKernel, Kernel
+  from tinybh.compiler.dsl import BuiltKernel, Kernel
   return Kernel, BuiltKernel
 
 def _ref_for(b: Buffer, slot: int) -> MemRef:

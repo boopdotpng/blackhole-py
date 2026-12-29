@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import fields
 from fractions import Fraction
 
-from tinybh.dtype import dtypes
+from tinygrad.dtype import dtypes
 from tinybh.runtime.abi import L1_END
 from tinybh.runtime.grid import SKUS
 from .ir import (
@@ -198,7 +198,7 @@ def print_uir(p: KernelProgram, *, origins: bool = True) -> str:
   """Print a trace. Set origins=False to omit source paths and locations for hashing."""
   if p.stage != "trace": raise ValueError(f"UIR requires stage='trace', got {p.stage!r}")
   fmt, g = _Printer(p), p.grid
-  grid = g.sku if SKUS.get(g.sku) == g else "grid" + _tuple((g.cols, g.rows, g.banks, g.reserved, hex(g.eth_mask), json.dumps(g.sku)))
+  grid = g.sku if SKUS.get(g.sku) == g else "grid" + _tuple((g.cols, g.rows, g.banks, hex(g.eth_mask), json.dumps(g.sku)))
   header = f"kernel {json.dumps(p.name)} grid={grid} cores={p.cores} return_count={p.return_count}"
   if p.l1_limit != L1_END: header += f" l1_limit={p.l1_limit}"
   lines = [header, "params " + _tuple(f"${k}[{lo}, {hi}]" for k, lo, hi in p.params)]

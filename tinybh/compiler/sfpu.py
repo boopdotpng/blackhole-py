@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from tinybh.autogen import tensix as tt
-from tinybh.dtype import DType, dtypes
+from tinygrad.dtype import DType, dtypes
 
 # **** Lane expressions ****
 
@@ -52,10 +52,14 @@ class LaneExpr:
     inv = LUnary("recip", self._as_lane().cast(dtypes.f32), dtypes.f32)
     return inv if type(other) in (int, float) and other == 1 else other * inv
 
-  def stoch_round(self, dtype: DType) -> LaneExpr:
-    if self.dtype is not dtypes.f32 or dtype not in (dtypes.f16, dtypes.bf16):
-      raise TypeError("stoch_round requires F32 to F16 or BF16")
-    return LUnary("stoch_round", self._as_lane(), dtype)
+  def stoch_round(self, dtype: DType, *, shift: int = 0) -> LaneExpr:
+    if self.dtype is dtypes.f32 and dtype in (dtypes.f16, dtypes.bf16, dtypes.u8, dtypes.i8, dtypes.u16, dtypes.i16):
+      if shift != 0: raise ValueError("stoch_round shift only applies to i32 inputs")
+      return LUnary("stoch_round", self._as_lane(), dtype)
+    if self.dtype is dtypes.i32 and dtype in (dtypes.u8, dtypes.i8):
+      if not 0 <= shift <= 31: raise ValueError(f"stoch_round shift {shift} out of [0, 31]")
+      return LSf("stoch_round_i32", (self._as_lane(), LConst(shift, dtypes.int32)), dtype)
+    raise TypeError("stoch_round requires F32 -> {f16, bf16, u8, i8, u16, i16} or I32 -> {u8, i8}")
 
   def __neg__(self) -> LaneExpr: return LUnary("neg", a := self._as_lane(), a.dtype)
   def __invert__(self) -> LaneExpr: return LUnary("not", a := self._as_lane(), a.dtype)
@@ -189,6 +193,11 @@ def arecip(x: LaneExpr) -> LaneExpr: return LSf("arecip", (x._as_lane(),), dtype
 def exexp(x: LaneExpr) -> LaneExpr: return LSf("exexp", (x._as_lane(),), dtypes.int32)
 def exman(x: LaneExpr) -> LaneExpr: return LSf("exman", (x._as_lane(),), dtypes.int32)
 def setexp(x: LaneExpr, e: int) -> LaneExpr: return LSf("setexp", (x._as_lane(), LConst(e, dtypes.int32)), dtypes.float32)
+def divp2(x: LaneExpr, exp: int) -> LaneExpr:
+  if not -128 <= exp <= 127: raise SFPUError(f"divp2 exponent {exp} out of [-128, 127]")
+  return LSf("divp2", (x._as_lane(), LConst(exp, dtypes.int32)), dtypes.float32)
+def mul24(a: LaneExpr, b: LaneExpr, *, upper: bool = False) -> LaneExpr:
+  return LSf("mul24_hi" if upper else "mul24", (a._as_lane(), b._as_lane()), dtypes.int32)
 def ror8(x: LaneExpr) -> LaneExpr: return LSf("ror8", (lx := x._as_lane(),), lx.dtype)
 
 def transpose4(*xs: LaneExpr) -> tuple[LaneExpr, ...]:
@@ -508,6 +517,22 @@ class Select:
     if isinstance(by, int) and u.op != "mul" and -2048 <= (n := by if u.op == "add" else -by) < 2048:
       return self.add("iadd", lambda d, a, n=n: [tt.SFPIADD(imm=n & 0xFFF, src=a, dest=d, mode=5)], self(u.a))
     match u.op:
+      case "mul":
+        # Exact 32-bit wraparound multiply via Blackhole 23x23-bit SFPMUL24 (src_c=9 disables Mul24ShiftAdd).
+        va, vb = self(u.a), self(u.b)
+        def m24(x: VReg, y: VReg, hi: int = 0) -> VReg:
+          return self.add("mul24", lambda d, a, b, hi=hi: [tt.SFPMUL24(src_a=a, src_b=b, src_c=9, dest=d, mode=hi)], x, y)
+        def lshr23(x: VReg) -> VReg:
+          return self.add("lshr", lambda d, a: [tt.SFPSHFT(imm=(-23 & 0xFFF), src=a, dest=d, mode=5)], x)
+        lo, hi = m24(va, vb, 0), m24(va, vb, 1)
+        if va.const is None or (va.const & 0xFFFFFFFF) >= (1 << 23):
+          a_hi = self.const((va.const & 0xFFFFFFFF) >> 23) if va.const is not None else lshr23(va)
+          hi = self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, m24(a_hi, vb, 0))
+        if vb.const is None or (vb.const & 0xFFFFFFFF) >= (1 << 23):
+          b_hi = self.const((vb.const & 0xFFFFFFFF) >> 23) if vb.const is not None else lshr23(vb)
+          hi = self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, m24(va, b_hi, 0))
+        hi = self.add("shl", lambda d, a: [tt.SFPSHFT(imm=23, src=a, dest=d, mode=5)], hi)
+        return self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, lo)
       case "add": return self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), self(u.a), self(u.b))
       case "sub": return self.two("isub", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=6), self(u.b), self(u.a))
       case "and" | "or" | "xor":
@@ -524,7 +549,7 @@ class Select:
       case LConst(v, dt): return self.const(bits(v, dt))
       case LParam(slot): return self.add(f"x{slot}", lambda d: [tt.SFPLOAD(lreg=d, format=self.formats[slot], addr=self.addrs[slot])])
       case LCast(x, dt, bitcast):
-        if bitcast or (flt and dtypes.is_float(x.dtype)): return self(x)
+        if bitcast or (flt and dtypes.is_float(x.dtype)) or (dtypes.is_int(dt) and dtypes.is_int(x.dtype)): return self(x)
         if isinstance(x, LConst): return self.const(bits(x.val, dt))
         if flt and x.dtype is dtypes.int32:
           return self.add("float", lambda d, a: [tt.SFPCAST(src=a, dest=d, mode=3), tt.SFPCAST(src=d, dest=d, mode=0)], self(x))
@@ -543,8 +568,12 @@ class Select:
       case LUnary(op, x, dt):
         match op:
           case "round_bf16" | "stoch_round":
-            r, m = int(op == "stoch_round"), int(op == "round_bf16" or dt is dtypes.bf16)
-            return self.add(op, lambda d, a, r=r, m=m: [tt.SFP_STOCH_RND(rounding=r, src_b=9, src=a, dest=d, mode=m)], self(x))
+            r = int(op == "stoch_round")
+            m = 1 if op == "round_bf16" else {
+              dtypes.f16: 0, dtypes.bf16: 1, dtypes.u8: 2, dtypes.i8: 3, dtypes.u16: 6, dtypes.i16: 7,
+            }[dt]
+            v = self.add(op, lambda d, a, r=r, m=m: [tt.SFP_STOCH_RND(rounding=r, src_b=9, src=a, dest=d, mode=m)], self(x))
+            return self.add("int", lambda d, s: [tt.SFPCAST(src=s, dest=d, mode=3)], v) if m in (3, 7) else v
           case "neg":
             return self.add("neg", lambda d, a: mov(d, a, True), self(x)) if flt else (
               self.two("neg", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=6), self(x), self.const(0)))
@@ -573,6 +602,17 @@ class Select:
           case "setexp":
             e = int(s[1].val)  # type: ignore[attr-defined]
             return self.add("setexp", lambda d, a, e=e: [tt.SFPSETEXP(imm=e, src=a, dest=d, mode=1)], self(s[0]))
+          case "divp2":
+            e = int(s[1].val)  # type: ignore[attr-defined]
+            return self.add("divp2", lambda d, a, e=e: [tt.SFPDIVP2(imm=e & 0xFFF, src=a, dest=d, mode=1)], self(s[0]))
+          case "mul24" | "mul24_hi":
+            hi = int(op == "mul24_hi")
+            return self.add(op, lambda d, a, b, hi=hi: [tt.SFPMUL24(src_a=a, src_b=b, src_c=9, dest=d, mode=hi)], self(s[0]), self(s[1]))
+          case "stoch_round_i32":
+            sh, m = int(s[1].val), (12 if u.dtype is dtypes.u8 else 13)  # type: ignore[attr-defined]
+            sm = self.add("signmag", lambda d, a: [tt.SFPCAST(src=a, dest=d, mode=3)], self(s[0]))
+            v = self.add("stoch_round", lambda d, a, sh=sh, m=m: [tt.SFP_STOCH_RND(rounding=1, imm=sh, src_b=9, src=a, dest=d, mode=m)], sm)
+            return self.add("int", lambda d, a: [tt.SFPCAST(src=a, dest=d, mode=3)], v) if m == 13 else v
           case "lut":
             regs, mode = dict(zip((0, 1, 2, 4, 5, 6), (int(x.val) for x in s[1:7]))), int(s[7].val)  # type: ignore[attr-defined]
             if self.table not in ({}, regs): raise SFPUError("two lut6 tables in one expression, the LRegs hold one")

@@ -2,18 +2,17 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from tinygrad import Ops, PatternMatcher, Tensor, UOp, UPat, dtypes as tg_dtypes, function as function, graph_rewrite, nn as nn
-from tinygrad.dtype import DType as TgDType
+from tinygrad.dtype import DType
 from tinygrad.indexing import apply_movement_op
 from tinygrad.simplify import pm_flatten_range, pm_load_collapse, pm_reduce_simplify, pm_simplify_ranges
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.ops import AxisType, GroupOp, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic
 
-def _spec_dtype(dt) -> tg_dtypes.DType:
+def _spec_dtype(dt:DType|None) -> DType:
   if dt is None: return tg_dtypes.float32
-  if dt == tg_dtypes.bool or getattr(dt, "name", None) == "bool": return tg_dtypes.bool
-  if isinstance(dt, TgDType): return tg_dtypes.int32 if tg_dtypes.is_int(dt) else tg_dtypes.float32
-  return tg_dtypes.int32 if getattr(dt, "name", "") in ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64") else tg_dtypes.float32
+  if dt is tg_dtypes.bool: return tg_dtypes.bool
+  return tg_dtypes.int32 if tg_dtypes.is_int(dt) else tg_dtypes.float32
 
 def param(slot:int, shape:tuple[int, ...], dtype=None) -> Tensor: return Tensor(UOp.param(slot, _spec_dtype(dtype), shape, device="NULL"))
 def from_spec(buf, slot:int) -> Tensor: return param(slot, buf.shape, buf.dtype)
