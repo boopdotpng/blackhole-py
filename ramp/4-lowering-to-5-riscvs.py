@@ -1,69 +1,88 @@
-# lowering to 5 RISC-V binaries
-#
-# Draft notes — sections moved from the old sync ramp are preserved below under
-# place / split / emit while we flesh out the full compiler pass walkthrough.
+"""
+Ramp 4: Stepping through the 5 compiler passes by hand (offline, no card needed).
 
-# pipeline overview
-#
-# 1. Authoring → Trace (authored.py, trace.py, uir.py) — effect order, lazy
-#    hash-consed math DAG, 10-op UIR, _fit Dst-pressure auto-spilling.
-# 2. select (lower.py, sfpu.py) — channel deadlock checks, SrcA/SrcB DValid
-#    ownership, InstPlans, SFPU 8-LReg pass fusion, 2-way interleaving, SFPLOADMACRO.
-# 3. place (lower.py) — coalescing, Dst/L1/CB-ring allocation, dst half-sync,
-#    vector-clock schedule.
-# 4. split (lower.py) — projecting onto 5 RISC streams, hardware semaphores vs L1 counters.
-# 5. emit (emit.py, asm.py) — Scoreboard, REPLAY/MOP loop acceleration,
-#    PROG_READ_PORTS, 5-RISC binary packing & disk cache.
+Just like running tinygrad PatternMatchers manually:
+  trace -> select -> place -> split -> emit
 
-# place — dst half-sync and minimal sync scheduling
-#
-# There's no DValid handoff from math to pack. When a loop can rotate dst, we
-# split it into two halves of 16 FP32 faces and use two handoffs, ready and free.
-# Both TRISCs know which half to use from the loop index.
-#
-# Iteration   TRISC1 computes into                   TRISC2 can still be packing
-# 0           Rows 0–255                             Nothing yet
-# 1           Rows 256–511                           Result 0 from rows 0–255
-# 2           Rows 0–255, once result 0 is free      Result 1 from rows 256–511
-#
-# TRISC1 posts ready when math finishes. TRISC2 waits for and consumes that signal,
-# packs the result, then posts free. The key is when TRISC1 waits for free. It
-# can start result 1 immediately. It only needs result 0 out of the way when it
-# comes around to the same rows for result 2.
-#
-# In DEBUG=3 you'll see this as Dst release credits=1. We start the free semaphore
-# at 1 and have math consume one credit at the end of each iteration. The first
-# credit is there because the second half starts empty. After that, every credit
-# comes from pack finishing a result. If we used the same rows every iteration,
-# we'd start with zero credits.
-#
-# More generally, the compiler (../tinybh/compiler/lower.py) looks at which RISCs
-# touch the same storage, adds the waits needed for reads and reuse, and runs a
-# forward vector-clock + backward pass to remove redundant waits.
+Run this file and tweak the kernels to watch each pass react:
+  PYTHONPATH=. python3 ramp/4-lowering-to-5-riscvs.py
+"""
+from tinybh import Buffer, dtypes
+from tinybh.compiler.emit import emit
+from tinybh.compiler.lower import place, select, split
+import tinybh as bh
 
-# split — hardware semaphores vs L1 counters
-#
-# For handoffs between TRISCs (TRISC0..2), split() assigns one of the eight
-# hardware semaphores (0..7) when available, provided the maximum number of posts
-# that can run ahead of waits (_sem_bound) is at most 15 (a Tensix semaphore is
-# a 4-bit counter). If it runs out of semaphores or the bound could exceed 15,
-# it falls back to an L1 counter in KERNEL_CTRL (just like BRISC/NCRISC handoffs).
-#
-# You'll also see a semaphore between TRISC0 and TRISC1 when unpacking directly
-# to dst (as in the raw add-one example in ../tests/roofline/test_pipeline.py). Skipping
-# srcA/srcB means there's no DValid bit to wait on.
 
-# emit — who waits for the engines? (Scoreboard)
-#
-# A TRISC can finish issuing instructions long before its engine finishes
-# executing them. Imagine TRISC1 posting ready while the SFPU is still writing
-# the last few rows.
-#
-# The assembler's scoreboard (../tinybh/compiler/emit.py) tracks which engines
-# have work in flight. Even in @raw_kernel (tinybh.raw), calling k.trisc1.SEMPOST(...)
-# goes through the scoreboard, which inserts STALLWAIT before the post when
-# needed. It also handles local hazards like switching between FPU and SFPU,
-# inserting SFPNOPs, or stalling before changing a configuration register an
-# engine is still using.
+@bh.kernel(cores=4)
+def epilogue(g: bh.Graph, x: bh.DRAM, bias: bh.DRAM):
+  out = g.dram(x)
+  b = bias.read()
+  for i in g.shard(x.shape[0]):
+    # Try changing this line to `((x[i].read() + b) * 0.5).silu()` — watch `select`
+    # split 1 fused SFPU pass into 2 passes when register pressure exceeds 8 LRegs!
+    # Try adding `depth=1` on `x[i].read(depth=1)` — watch `ring_credit` vanish in `place`!
+    out[i].write((x[i].read() + b).silu())
+  return out
 
-# Next up in 5-verify-precision-and-sim.py
+x_desc = Buffer(64, 16, 16, dtypes.bf16)  # 16 faces/core (> ring depth 8 -> triggers ring_credit)
+b_desc = Buffer(1, 16, 16, dtypes.f32)
+
+
+"""
+1. TRACE: Python builds a lazy hash-consed SFPU DAG (`LaneExpr`), materialized into 12-op IR
+   only on effects (`out[i].write`). Notice the 3 separate SFPU ops (`add`, `silu`, `round_bf16`).
+"""
+p0 = epilogue.lower(x_desc, b_desc, to="trace")
+print("\n=== 1. TRACE ===")
+print(p0.summary())
+
+
+"""
+2. SELECT: picks concrete HW plans (`widen bf16->f32`, `f32->bf16`) and fuses adjacent SFPU ops
+   into a single 8-LReg pass over Dst (2-way L0/L1 interleaving + `SFPLOADMACRO`).
+   Watch ops 6, 7, 8 collapse into ONE `SFPU` op!
+"""
+p1 = select(p0)
+print("\n=== 2. SELECT ===")
+print(p1.summary())
+
+
+"""
+3. PLACE: sizes L1 rings (`[L1 depth=8]`), assigns Dst slots, and runs vector-clock sync
+   minimization (`ring_credit (credits=7)` lets BRISC/TRISC2 run 7 tiles ahead of consumers).
+"""
+p2 = place(p1)
+print("\n=== 3. PLACE ===")
+print(p2.summary())
+
+
+"""
+4. SPLIT: projects the single IR into 5 independent RISC streams and picks sync primitives:
+   TRISC<->TRISC uses hardware semaphores `sem0..7` (4-bit counter, bound <= 15);
+   BRISC/NCRISC (and overflowed TRISC syncs) use L1 counters in `KERNEL_CTRL`.
+"""
+p3 = split(p2)
+print("\n=== 4. SPLIT (5 RISC STREAMS) ===")
+print(p3.summary())
+
+
+"""
+5. EMIT: lowers each stream to RV32IM + Tensix words, runs the Scoreboard (auto-inserts
+   `STALLWAIT` before `SEMPOST` and `SFPNOP` hazards), hoists invariant cfg writes, and
+   records repeated bodies into `REPLAY` / `MOP` loops.
+"""
+p4 = emit(p3)
+print("\n=== 5. EMIT (LOOP NOTES) ===")
+print(p4.summary())
+print("\n=== 5b. EMIT (FOLDED 5-RISC DISASM) ===")
+print(p4.disasm())
+
+
+if bh.VIZ:
+  epilogue.lower(x_desc, b_desc)
+
+"""
+Try viewing all 5 stages side-by-side with diffs in VIZ:
+  NULL=1 VIZ=1 python3 ramp/4-lowering-to-5-riscvs.py
+Next: ramp/4.5-dst-spilling.py
+"""

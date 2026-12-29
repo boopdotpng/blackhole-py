@@ -147,4 +147,4 @@ The sync unit provides semaphores for handoffs like the one between math and pac
 
 </details>
 
-Next: [2-first-kernel.py](2-first-kernel.py) — writing all 5 RISCs (and all four handoffs above) by hand with `@raw_kernel`, then watching the DSL collapse it into 3 lines.
+Next: [2-first-kernel.py](2-first-kernel.py) — writing all 5 RISCs (and all four handoffs above) by hand with `@raw_kernel`, then watching the DSL collapse it into a few lines.

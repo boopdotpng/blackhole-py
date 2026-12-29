@@ -15,6 +15,6 @@ which I took to mean, "the LLM writes all the kernels, and you provide a really 
 
 Unlike Tenstorrent's repos, there is no C++ in the host runtime or compiler here, only Python (aside from the tiny freestanding device firmware in `fw/`). The entire end to end development process (simulation, precision checks, formalization against a Tensor spec, and compilation) all run in under 250ms. Additionally, you can do 90% of kernel development and hillclimbing offline, without a card. And, I think this is the nicest, shortest DSL to write tenstorrent kernels in. A significant improvement over tt-lang.
 
-We'll start by following [the data through a Tensix core](1-kernel-flow.md), write our [first kernel](2-first-kernel.py) by hand with `@raw_kernel` and rewrite it in the DSL, step up through [DSL patterns and hardware quirks](3-dsl-and-quirks.py), walk through [lowering to 5 RISC-V binaries](4-lowering-to-5-riscvs.py), and finish with [verification, precision, and simulation](5-verify-precision-and-sim.py).
+We'll start by following [the data through a Tensix core](1-kernel-flow.md), write our [first kernel](2-first-kernel.py) by hand with `@raw_kernel` and rewrite it in the DSL, step up through [DSL patterns and hardware quirks](3-dsl-and-quirks.py), walk through [lowering to 5 RISC-V binaries](4-lowering-to-5-riscvs.py) and [Dst allocation & spilling](4.5-dst-spilling.py), and finish with [verification, precision, and simulation](5-verify-precision-and-sim.py).
 
 Next: [1-kernel-flow.md](1-kernel-flow.md)
