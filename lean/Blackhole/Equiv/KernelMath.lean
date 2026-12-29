@@ -216,6 +216,18 @@ theorem loopFold_add_zero {R : Type} [BHField R] (n : Nat) (delta : Nat → Tile
   intro f r c
   rw [loopFold_add, zero_add]
 
+/-- Direct loop-closing theorem for `FPU mma` accumulating from `zeroacc`. -/
+theorem loopFold_fpuMma_zero {R : Type} [BHField R]
+    (n : Nat) (b a : Nat → TileFn R) (af : Nat) :
+    ∀ f r c,
+      loopFold (fun _ _ _ => (zero : R)) (fun k acc => fpuMma acc (b k) (a k) af) n f r c =
+      sumN n (fun k => sumN 16 fun kk =>
+        mul (b k (if af > 1 then f / af else f) r kk) (a k (if af > 1 then f % af else 0) kk c)) := by
+  intro f r c
+  exact loopFold_add_zero n (fun k f r c =>
+    sumN 16 fun kk =>
+      mul (b k (if af > 1 then f / af else f) r kk) (a k (if af > 1 then f % af else 0) kk c)) f r c
+
 /-- Proved Max Loop-Closing Theorem:
     Any imperative `RANGE(n)` loop accumulating `acc ← max acc (delta k)` from `init`
     equals `max init (maxN n delta)`! -/

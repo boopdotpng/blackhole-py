@@ -513,7 +513,7 @@ def build_equiv_lean_source(p: KernelProgram, ref_uop: UOp) -> str:
     "        sliceTile, unpackTranspose, fpuMma, fpuAdd, fpuSub, fpuMulAcc,",
     "        sfpuRowReduce, sfpuColReduce, sfpuBcast, packMask, packRelu,",
     "        TileLayout.totalFaces, shardStart, shardInvCid, shardInvI,",
-    "        loopFold_add_zero, loopFold_add, loopFold_max,",
+    "        loopFold_fpuMma_zero, loopFold_add_zero, loopFold_add, loopFold_max,",
     "        silu, sigmoid, exp, BHField.sub, BHField.div, rsqrt, relu, BHField.abs, BHField.min,",
     "        zero_add, add_zero, one_mul, mul_one, zero_mul, mul_zero, ofRat_zero, ofRat_one, if_same, mul_neg, neg_mul]",
   ]
