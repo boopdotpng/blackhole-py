@@ -138,6 +138,13 @@ class Emitter(Stream):
     self.st(base, new, off)
     return old, new
 
+  def sequence(self, o, flag):
+    # Each site owns a counter. In a single enclosing range its visit number is the loop index.
+    if len(o.scope) == 1 and o.scope[0] in self.indices:
+      i = self.indices[o.scope[0]]
+      return i, self.op("addi", i, imm=1)
+    return self.bump(flag + 8)
+
   @contextmanager
   def countdown(self, n: int, step: int = 1):
     cnt, top = self.vreg(), self.label()
@@ -190,7 +197,7 @@ class Emitter(Stream):
           if o.kind == "DMA" and o.arg in ("l1_copy", "write") and o.src[0].id in self.l1_written: self._drain_dma()
           post = self._fused_post(o, idx)
           if o.kind == "DMA" and o.arg == "l1_copy":
-            args = (post.slot, self.bump(post.slot + 8)[1]) if post else ()
+            args = (post.slot, self.sequence(o, post.slot)[1]) if post else ()
             self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes, *args)
             self.dma_dirty = True
           elif o.kind == "DMA": emit_dma(self, o, post=post)
@@ -199,11 +206,11 @@ class Emitter(Stream):
             self.st(ZERO, self.address(o.src[0]), ptr)
             niu = _peer_noc(self.p, o.arg.peer_xy, val(1), read=True)
             self.st(ZERO, self.scalar(o.arg.peer | (1 << 30) | (niu << 24)), ptr + 4)
-            self._transfer(self.li(ptr), ZERO, self.address(o.dst[0]), o.src[0].nbytes, flag=flag, val=self.bump(flag + 8)[1] if flag else ZERO)
+            self._transfer(self.li(ptr), ZERO, self.address(o.dst[0]), o.src[0].nbytes, flag=flag, val=self.sequence(o, flag)[1] if flag else ZERO)
           if post is not None: idx += 1
         case "COMM" if isinstance(o.arg, Barrier):
           self._drain_dma(); flag = self.credit_slots[o.id]
-          _fanin_bcast(self, o.arg, flag, self.bump(flag + 8)[1])
+          _fanin_bcast(self, o.arg, flag, self.sequence(o, flag)[1])
         case "COMM": emit_collective(self, o)
         case _ if isinstance(o.arg, InstPlan): self.emit_plan(o)
         case _: raise ValueError(f"unhandled {o.kind}")
@@ -215,7 +222,19 @@ class Emitter(Stream):
     optional = is_loop and r.optional
     if optional or not is_loop: self.score.boundary(forget=())
     start, end = self.label(), self.label()
-    if is_loop: n = self.scalar(r.bound)
+    if is_loop:
+      n = self.scalar(r.bound)
+      # Physical routes and group membership often depend only on core coordinates.
+      for b in body:
+        if b.kind not in ("COMM", "DMA"): continue
+        match b.arg:
+          case Send() as g: topology = (g.peer, g.from_peer | (1 << 24), g.send_pred, g.recv_pred)
+          case Gather() as g: topology = (g.root, g.is_root, g.pred, g.at * b.src[0].nbytes)
+          case Multicast() | Barrier() as g: topology = (g.leader, g.target, g.rect, g.peers)
+          case RemoteRead() as g: topology = (g.peer,)
+          case _: continue
+        for v in topology:
+          if v.op != "const" and _core_only(v): self.scalar(v)
     for slot, x in enumerate(r.scalars): self.indices[r.opener, slot] = self.op("mv", self.scalar(x))
     if not is_loop: self._branch_false(r.bound, end)
     elif optional: self.br("beq", n, ZERO, end)
@@ -533,7 +552,9 @@ class Emitter(Stream):
     return offset + s.at // unit
 
   def address(self, x):
-    return self.op("add", self.ld(S0, self.args[x.id]), self.scalar(x.offset * x.stride)) if x.id in self.args else self.scalar(self._local(x))
+    if x.id not in self.args: return self.scalar(self._local(x))
+    base = self.ld(S0, self.args[x.id])
+    return base if x.offset.op == "const" and not x.offset.arg else self.op("add", base, self.scalar(x.offset * x.stride))
 
   def row(self, x) -> int:
     if x.offset.op != "const": raise ValueError("dynamic Dst indexing")
@@ -564,6 +585,7 @@ class Emitter(Stream):
 
   @contextmanager
   def when(self, pred_reg):
+    if pred_reg is None: yield; return
     skip = self.label()
     self.br("beq", pred_reg, ZERO, skip)
     with self.scoped_scalars(): yield
@@ -647,8 +669,12 @@ def _emit_multicast(e, o, first):
     root, issue = e.label(), e.label()
     if fresh: e.br("blt", first, e.li(depth), issue)
     credit = e.li(e.credit_slots[o.id] + 16)
-    if depth > 1: credit = e.op("add", credit, e.op("slli", e.op("rem", first, e.li(depth)), imm=4))
-    visit = e.op("div", first, e.li(depth)) if depth > 1 else first
+    visit = first
+    if depth > 1:
+      if depth.bit_count() == 1 and depth <= 2048:
+        index, visit = e.op("andi", first, imm=depth - 1), e.op("srli", first, imm=depth.bit_length() - 1)
+      else: index, visit = e.op("rem", first, e.li(depth)), e.op("div", first, e.li(depth))
+      credit = e.op("add", credit, e.op("slli", index, imm=4))
     target, dest = e.op("mul", visit if fresh else e.op("addi", visit, imm=1), e.scalar(group.peers)), e.scalar(group.target)
     e.br("bne", leader, ZERO, root); e.fw.atomic(credit, dest); e.j(done)
     e.lbl(root); e.fw.wait(credit, target); e.lbl(issue); e.scalar_stack[-1].clear()
@@ -659,7 +685,7 @@ def emit_dma(e, o, post=None):
   remote, local = (o.src[0], o.dst[0]) if o.src[0].space == "DRAM" else (o.dst[0], o.src[0])
   group = o.arg if isinstance(o.arg, Multicast) else None
   flag = post.slot if post else e.credit_slots[o.id] if group else 0
-  first, seq = e.bump(flag + 8) if flag else (ZERO, ZERO)
+  first, seq = e.sequence(o, flag) if flag else (ZERO, ZERO)
   if group: done = _emit_multicast(e, o, first)
   rows = remote.tiles[0] if remote.row_pitch else 1
   e._transfer(e.op("addi", S0, imm=e.args[remote.id]), e.scalar(remote.offset * remote.stride), e.address(local), local.nbytes // rows,
@@ -671,7 +697,7 @@ def emit_dma(e, o, post=None):
 def _fanin_bcast(e, group, flag: int, seq, src=None, dst=None):
   root, done = e.label(), e.label()
   e.br("bne", e.scalar(group.leader), ZERO, root)
-  with e.scoped_scalars(): e.fw.atomic(flag + 16, e.scalar(group.target)); e.fw.wait(flag, seq)
+  with e.scoped_scalars(): e.fw.atomic(flag + 16, e.scalar(group.target)); e._spin(flag, seq)
   e.j(done); e.lbl(root)
   with e.scoped_scalars():
     rect = e.scalar(group.rect)
@@ -699,26 +725,33 @@ def emit_collective(e, o):
   src, dst = o.src[0], o.dst[0]
   if o.arg == "exchange": return e.fw.exchange(e.address(src), e.address(dst), src.nbytes)
   flag = e.credit_slots[o.id]
-  credit, (first, seq) = flag + 16, e.bump(flag + 8)
+  credit, (first, seq) = flag + 16, e.sequence(o, flag)
+  def pred_reg(v): return None if v.op == "const" and v.arg else e.scalar(v)
   match o.arg:
     case Multicast() as g: _fanin_bcast(e, g, flag, seq, src, dst)
     case Send() as s:
-      sp, rp = e.scalar(s.send_pred), e.scalar(s.recv_pred)
+      sp, rp = pred_reg(s.send_pred), pred_reg(s.recv_pred)
       with e.when(rp): e.fw.atomic(credit, e.scalar(s.from_peer | (1 << 24)))
       with e.when(sp):
         peer = e.scalar(s.peer | (_peer_noc(e.p, s.peer_xy, s.send_pred) << 24))
         e.fw.put(peer, e.address(dst), e.address(src), src.nbytes, flag, seq)
-      with e.when(rp): e.fw.wait(flag, seq)
+      with e.when(rp): e._spin(flag, seq)
     case Gather() as g:
-      pred, is_root = e.scalar(g.pred), e.scalar(g.is_root)
+      pred, is_root = pred_reg(g.pred), pred_reg(g.is_root)
       if any(e.trips.get(k, 1) > 1 for k in o.scope):
         with e.when(first):
-          with e.when(is_root): e.fw.bcast(0, 0, abi.RECT_ALL | (1 << 24), credit, first)
-          with e.when(pred): e.fw.wait(credit, first)
+          with e.when(is_root):
+            if g.single_root:
+              rect = abi.RECT_ALL
+              if e.p.cores > 1 and (e.p.cores <= e.p.grid.rows or e.p.cores % e.p.grid.rows == 0):
+                rect = e.p.grid.core_noc(0) | (e.p.grid.core_noc(e.p.cores - 1) << 12)
+              e.fw.mcast(0, 0, rect | (1 << 24), credit, first, 0, 0)
+            else: e.fw.bcast(0, 0, abi.RECT_ALL | (1 << 24), credit, first)
+          with e.when(pred): e._spin(credit, first)
       with e.when(pred):
         root = e.scalar(g.root | (_peer_noc(e.p, g.root_xy, g.pred) << 24))
         e.fw.put(root, e.op("add", e.address(dst), e.scalar(g.at * src.nbytes)), e.address(src), src.nbytes, flag)
-      with e.when(is_root): e.fw.wait(flag, e.op("mul", seq, e.li(g.count)))
+      with e.when(is_root): e._spin(flag, e.op("mul", seq, e.li(g.count)))
 
 # **** Program assembly ****
 

@@ -55,10 +55,77 @@ def test_dram_latency(card, size, write):
     # A write ACK is not a measure of when the bytes reach GDDR6.
     model = (319 if write else 429) + (size // 64 - 1) * (1 if write else 1.4)
     name = f"DRAM {'write ACK' if write else 'read'} {size}B"
-    niu, fw = ({64: (328, 477), 4096: (400, 550)} if write else {64: (434, 577), 4096: (535, 681)})[size]
+    niu, fw = ({64: (328, 424), 4096: (400, 498)} if write else {64: (434, 528), 4096: (535, 625)})[size]
     direct = steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
     steady(f"FW {name}", card.name, lambda n: sample(n, False), 512, 128, Steady(model, fw * 1.02 * min(1, direct / niu)))
   finally: buf.free()
+
+
+@hw
+@pytest.mark.parametrize("pages", [1, 4, 16], ids=["4K", "16K", "64K"])
+@pytest.mark.parametrize("write", [False, True], ids=["read", "write"])
+def test_dram_stream(card, pages, write):
+  """Single worker, one drain at the end. Report cycles per page, not per service call."""
+  total, page, local = 1 << 20, 4096, abi.DATA_BASE
+  chunk = pages * page
+  buf = card.alloc_dram(total)
+  def sample(npages):
+    b = Stream(int(write))
+    with b.loop(npages // pages) as i:
+      off = b.op("slli", b.op("andi", i, imm=total // chunk - 1), imm=chunk.bit_length() - 1)
+      b.fw.dma(S0, off, b.op("add", b.li(local), off), chunk)
+    b.fw.drain()
+    code, ret = b.assemble()[0], Stream(0).assemble()[0]
+    flags = abi.PROG_DMA_ONLY | (0 if write else abi.PROG_READ_PORTS)
+    prog = Program.pack((*((ret, code) if write else (code, ret)), ret, ret, ret), active=1, flags=flags, scratch=(local + total,))
+    pattern = random.Random(npages).randbytes(total)
+    # Large host copies also use worker scratch. Initialize L1 last.
+    card.copy_host(True, buf.addr, bytes(total) if write else pattern)
+    l1 = card.at(card.workers[0], local).mv[:total]
+    l1[:] = pattern if write else bytes(total)
+    g = Queue(); g.exec(card, prog, [buf], timed=True)
+    ts = samples_us(g.compile())
+    if write: card.copy_host(False, buf.addr, got := bytearray(total))
+    else: got = bytes(l1)
+    assert got == pattern
+    return ts
+  try:
+    # Each DRAM page is a separate request, even for contiguous addresses.
+    wire = noc_flits(page)
+    limit = (119 if write else 115) if pages == 1 else wire
+    name = f"FW DMA {'W' if write else 'R'} {chunk // 1024}K call / 4K"
+    steady(name, card.name, sample, 4096, 1024, Steady(wire, limit * 1.05))
+  finally: buf.free()
+
+
+@hw
+def test_dram_stream_completion(card):
+  """A posted completion covers earlier unsignalled pages, even across a FIFO refill."""
+  page, base, flag = 4096, abi.DATA_BASE, abi.KERNEL_CTRL
+  size = 34 * page
+  src, dst = card.alloc_dram(size), card.alloc_dram(size)
+  try:
+    pattern = random.Random(0).randbytes(size)
+    card.copy_host(True, src.addr, pattern)
+    card.copy_host(True, dst.addr, bytes(size))
+    card.at(card.workers[0], base).mv[:size] = bytes(size)
+    br, nc = Stream(0), Stream(1)
+    for k in range(2):
+      off = k * size // 2
+      br.fw.dma(S0, off, base + off, 16 * page)
+      end = off + 16 * page
+      br.fw.dma(S0, end, base + end, page, flag, k + 1)
+      br.fw.wait(flag, k + 1)
+      nc.fw.wait(flag, k + 1)
+      nc.fw.dma(nc.op("addi", S0, imm=8), off, base + off, size // 2)
+    ret = Stream(0).assemble()[0]
+    prog = Program.pack((br.assemble()[0], nc.assemble()[0], ret, ret, ret), active=1, flags=abi.PROG_DMA_ONLY,
+                        ctrl=16, scratch=(base + size,))
+    g = Queue(); g.exec(card, prog, [src, dst]); g.compile().run(wait=True)
+    card.copy_host(False, dst.addr, got := bytearray(size))
+    assert got == pattern
+  finally:
+    src.free(); dst.free()
 
 
 @hw

@@ -1,7 +1,7 @@
 // Resident NoC library (called by kernels via `jalr ra, FW_*(zero)`).
 #pragma once
 
-inline constexpr u32 QTID = 8;
+inline constexpr u32 STREAM_TID = 7, QTID = 8;
 
 struct Transfer { u32 end, addr, val, rect, local, size, pad[2]; };
 struct StreamPort {
@@ -17,7 +17,7 @@ struct Queue {
   u32 outstanding, avail_shift, align;
   Transfer e[QN];
   u16 port[16];
-  u32 reads, banks, stage_tid, flag_end[2][2], flag_idx[2];
+  u32 reads, banks, stage_tid, flag_end[2][2], flag_idx[2], batch;
   u16 dram_coord(u32 bank, u32 page) const { return port[bank | (page & 8u)]; }
 };
 static_assert(offsetof(Queue, fifo) == 0);
@@ -65,30 +65,31 @@ static u32 flag_line(u32 niu, u32 buf, u32 &tid) {
 }
 
 template<bool loopback> INLINE void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sent, u32 val, u32 src, u32 peers) {
-  u32 buf = MCAST_BUF, tid;
+  u32 buf = MCAST_BUF;
   auto *c = cmd_buf(niu, buf);
   c->ret.coord = r.coord; c->ctrl = r.ctrl | (loopback ? CTRL_BRCST_SRC_INCLUDE : 0u);
   if (r.excl) [[unlikely]] c->brcst_exclude = r.excl;
-  if constexpr (loopback) WAIT_FAST(!before(read32(sent + 16), val * peers));
-  if (size) {
-    auto fifo = Q->fifo[niu][buf];
-    c->packet_tag = 2u << 10;
-    for (;;) {
-      u32 n = min_v(size, NOC_MAX_BURST);
-      c->set_range(src, addr, n); noc_push(niu, buf, fifo);
-      if (!(size -= n)) break;
-      addr += n; src += n;
-    }
-    Q->fifo[niu][buf] = fifo;
-  }
-  if (sent) {
-    // A blocking multicast consumes its own release before reusing this slot.
-    u32 at = MCAST_STAGE + niu * 16;
-    if constexpr (loopback) tid = 2;
-    else { write32(sent, val); at = flag_line(niu, buf, tid); }
-    at += sent & 15u;
+  u32 at = MCAST_STAGE + niu * 16 + (sent & 15u);
+  if constexpr (loopback) {
+    // The last release has looped back, so the source line can be reused.
     write32(at, val); readback(at);
-    c->set_range(at, sent, 4); c->packet_tag = tid << 10; noc_issue(niu, buf);
+  }
+  if (size || loopback) c->packet_tag = 2u << 10;
+  while (size || sent) {
+    u32 n = min_v(size, NOC_MAX_BURST);
+    if (n) c->set_range(src, addr, n);
+    else {
+      if constexpr (!loopback) {
+        u32 tid; write32(sent, val); at = flag_line(niu, buf, tid) + (sent & 15u);
+        write32(at, val); readback(at); c->packet_tag = tid << 10;
+      }
+      c->set_range(at, sent, 4);
+    }
+    reserve_cmd(Q->fifo[niu][buf], [=] { return noc_free(niu, buf); });
+    if (loopback && peers) { WAIT_FAST(!before(read32(sent + 16), val * peers)); peers = 0; }
+    c->cmd_ctrl = 1;
+    if (!n) break;
+    addr += n; src += n; size -= n;
   }
   if (r.excl) [[unlikely]] c->brcst_exclude = 0;
 }
@@ -176,9 +177,20 @@ static COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local)
   if (!write) fence();
 }
 
+// A batch owns the queue exclusively. Drain its shared TID before issuing
+// any ticket whose completion could make earlier results visible.
+static __attribute__((noinline)) void finish_batch() {
+  u32 niu = Q->niu;
+  noc_drain(niu, niu ? WRITE_BUF : READ_BUF);
+  wait_zero(outstanding_reg(niu, STREAM_TID));
+  Q->initiated = Q->own->pushed;
+  Q->batch = 0;
+}
+
 // A blocking drain can wait for initiation while the transaction is in flight.
 // A zero outstanding count alone is ambiguous until the command has left the FIFO.
 static void drain() {
+  if (Q->batch) return finish_batch();
   u32 niu = Q->niu, r = Q->retired;
   while (r != Q->issued) {
     Transfer &t = Q->e[r % QN];
@@ -189,6 +201,11 @@ static void drain() {
   fence();
 }
 static COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
+
+INLINE void begin_ticket() {
+  if (Q->batch) finish_batch();
+  if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
+}
 
 static __attribute__((noinline)) void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local) {
   auto port = Q->stream;
@@ -221,28 +238,26 @@ static COLD void atomic_fetch_add(u32 niu, u32 addr, u32 coord, u32 response) {
   c->ctrl = ATOMIC_CTRL; noc_drain(niu, ATOMIC_BUF); wait_zero(outstanding_reg(niu, 1));
 }
 
-extern "C" {
-
-void fw_wait(u32 addr, u32 target) {
-  if (!addr) { if (Q->retired != Q->issued) return drain(); fence(); return; }
+extern "C" void fw_wait(u32 addr, u32 target) {
+  if (!addr) return drain();
   while (before(read32(addr), target)) [[unlikely]] { q_poll(); fence(); }
   fence();
 }
 
-void fw_atomic(u32 addr, u32 coord_niu, u32 response) {
+extern "C" void fw_atomic(u32 addr, u32 coord_niu, u32 response) {
   if (response) [[unlikely]] return atomic_fetch_add(coord_niu >> 24, addr, coord_niu & 0xFFFu, response);
   if (coord_niu >> 24) noc_issue_atomic(1, addr, coord_niu & 0xFFFu);
   else noc_issue_atomic(0, addr, coord_niu);
 }
 
-void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
+extern "C" void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
   broadcast(addr, size, rect, sent, val);
   if (size) { u32 niu = (rect >> 24) & 1u; noc_drain(niu, MCAST_BUF); wait_zero(outgoing_reg(niu, 2)); }
 }
 
 // L1 fan-out (size zero for a barrier). Send directly to every destination,
 // including the root, and wait for loopback before returning to the producer.
-void fw_mcast(u32 dst, u32 size, u32 rect, u32 flag, u32 val, u32 src, u32 peers) {
+extern "C" void fw_mcast(u32 dst, u32 size, u32 rect, u32 flag, u32 val, u32 src, u32 peers) {
   broadcast<true>(dst, size, rect, flag, val, src, peers);
   WAIT_FAST(!before(read32(flag), val));
 }
@@ -250,40 +265,54 @@ void fw_mcast(u32 dst, u32 size, u32 rect, u32 flag, u32 val, u32 src, u32 peers
 // NCRISC synchronous peer write. TID 5 and WRITE_BUF are independent of BRISC's
 // read queue on NoC0. Wait for *remote* completion before signalling via NoC1;
 // atomic and write packets are not ordered, even on the same VC.
-void fw_put(u32 coord_niu, u32 dst, u32 src, u32 size, u32 counter, u32 credit) {
+extern "C" void fw_put(u32 coord_niu, u32 dst, u32 src, u32 size, u32 counter, u32 credit) {
   u32 niu = coord_niu >> 24, coord = coord_niu & 0xfffu;
   auto *c = cmd_buf(niu, WRITE_BUF);
   c->set_write_vc();
   c->packet_tag = 5u << 10;
   c->ret.coord = coord;
-  // A send needs one receive credit. Gather destinations are already armed.
-  if (credit) WAIT_FAST(!before(read32(counter + 16), credit));
   auto &fifo = Q->fifo[niu][WRITE_BUF];
+  if (!size && credit) WAIT_FAST(!before(read32(counter + 16), credit));
   while (size) {
     u32 n = min_v(size, NOC_MAX_BURST);
     c->set_range(src, dst, n);
-    noc_push(niu, WRITE_BUF, fifo);
+    reserve_cmd(fifo, [=] { return noc_free(niu, WRITE_BUF); });
+    if (credit) { WAIT_FAST(!before(read32(counter + 16), credit)); credit = 0; }
+    c->cmd_ctrl = 1;
     size -= n; src += n; dst += n;
   }
+  // Arm the completion while data is in flight, but only fire after the ACK.
+  auto *a = cmd_buf(1, ATOMIC_BUF);
+  a->targ.lo = counter; a->targ.coord = coord;
+  reserve_cmd(Q->fifo[1][ATOMIC_BUF], [] { return noc_free(1, ATOMIC_BUF); });
   noc_drain(niu, WRITE_BUF);
   wait_zero(outstanding_reg(niu, 5));
-  noc_issue_atomic(1, counter, coord);
+  a->cmd_ctrl = 1;
 }
 
-void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
-  if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
+template<bool stream> static __attribute__((noinline)) void send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
+  if constexpr (!stream) begin_ticket();
   u32 n = Q->issued, stage = SEND_STAGE + (n % QN) * 16 + (flag & 15u);
-  auto fifo = Q->fifo[1][WRITE_BUF];
+  auto &fifo = Q->fifo[1][WRITE_BUF];
   auto *c = cmd_buf(1, WRITE_BUF);
   if (flag) write32(stage, val);
-  c->set_write_vc(); c->packet_tag = (QTID + n % QN) << 10; c->ret.coord = coord;
+  c->set_write_vc(); c->packet_tag = (stream ? STREAM_TID : QTID + n % QN) << 10; c->ret.coord = coord;
   while (size) {
     u32 k = min_v(size, NOC_MAX_BURST);
     c->set_range(src, dst, k); noc_push(1, WRITE_BUF, fifo);
+    if constexpr (stream) while (read32(outstanding_reg(1, STREAM_TID)) >= 32) {}
     size -= k; src += k; dst += k;
   }
-  if (flag) { readback(stage); c->set_range(stage, flag, 4); noc_push(1, WRITE_BUF, fifo); }
-  Q->fifo[1][WRITE_BUF] = fifo; Q->e[n % QN].rect = 0; q_push(n, fifo.pushed, 0, 0);
+  if constexpr (stream) Q->batch = 1;
+  else {
+    if (flag) { readback(stage); c->set_range(stage, flag, 4); noc_push(1, WRITE_BUF, fifo); }
+    Q->e[n % QN].rect = 0; q_push(n, fifo.pushed, 0, 0);
+  }
+}
+
+extern "C" void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
+  if (!flag && Q->issued == Q->retired) return send<true>(coord, dst, src, size, 0, 0);
+  send<false>(coord, dst, src, size, flag, val);
 }
 
 static COLD void dma_slow(u32 lo, u32 hi, u32 local, u32 size_rows, u32 out, u32 val, u32 rect, u32 pitch) {
@@ -292,7 +321,13 @@ static COLD void dma_slow(u32 lo, u32 hi, u32 local, u32 size_rows, u32 out, u32
   // with its NoC0 queue; TID 6 is independent of NCRISC writes on NoC1.
   if (!pitch && !rect && !Q->niu && is_tile(hi) && (hi & (1u << 24))) {
     drain();
-    noc_move_tid(1, 0, 6, 128, lo, hi, size, local);
+    auto *c = cmd_buf(1, READ_BUF);
+    c->packet_tag = 6u << 10; c->targ.coord = hi & 0xFFFu;
+    while (size) {
+      u32 n = min_v(size, NOC_MAX_BURST);
+      c->set_range(lo, local, n); noc_issue(1, READ_BUF);
+      size -= n; lo += n; local += n;
+    }
     noc_drain(1, READ_BUF);
     wait_zero(outstanding_reg(1, 6));
     if (out) { write32(out, val); fence(); }
@@ -312,30 +347,59 @@ static COLD void dma_slow(u32 lo, u32 hi, u32 local, u32 size_rows, u32 out, u32
   q_push(n, rect ? Q->fifo[niu][READ_BUF].pushed : Q->own->pushed, out, val);
 }
 
-void fw_dma(u32 buf_ptr, u32 off, u32 local, u32 size_rows, u32 out, u32 val, u32 rect, u32 pitch) {
-  u32 base = read32(buf_ptr), lo = base + off, hi = read32(buf_ptr + 4) + (lo < base);
-  if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
-  if (pitch || (Q->niu && rect) || static_cast<s32>(hi) >= 0 || size_rows - 1 >= 128 * 4096 || ((local ^ lo) & Q->align)) [[unlikely]]
-    return dma_slow(lo, hi, local, size_rows, out, val, rect, pitch);
-  u32 n = Q->issued, tid = QTID + n % QN, banks = Q->banks, size = size_rows, at = local;
-  if (size_rows <= 16) readback((local + size_rows - 1) & ~3u);
+template<bool single> INLINE void dram_linear(u32 tid, u32 lo, u32 hi, u32 at, u32 size) {
+  u32 banks = Q->banks;
   auto port = Q->stream;
   auto fifo = *Q->own;
   u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
   port.cmd->packet_tag = tid << 10;
   for (;;) {
-    u32 k = min_v(size, 4096u - within);
+    u32 k = single ? size : min_v(size, 4096u - within);
     port.address(page, within, at, banks); port.cmd->at_len_be = k; own_push(port.cmd, fifo);
     if (!(size -= k)) [[likely]] break;
     at += k; page++; within = 0;
   }
   *Q->own = fifo;
-  Transfer &t = Q->e[n % QN];
-  t.rect = rect; t.local = local; t.size = size_rows;
-  q_push(n, fifo.pushed, out, val);
 }
 
-COLD void fw_exchange(u32 src, u32 dst, u32 size) {
+// Separate leaf paths keep ticket handling and the multi-page loop's register
+// saves off the issue path for a single packet. The jump table ABI is unchanged.
+enum class Dma { Ticket, Pages, Packet };
+template<Dma mode> static __attribute__((noinline)) void dma(u32 ptr, u32 off, u32 local, u32 size, u32 out, u32 val, u32 rect, u32 pitch) {
+  constexpr bool stream = mode != Dma::Ticket, single = mode == Dma::Packet;
+  u32 base = read32(ptr), lo = base + off, hi = read32(ptr + 4) + (lo < base);
+  bool linear = !pitch && !(Q->niu && rect) && (hi >> 31) &&
+                (single ? size <= 4096 - (lo & 4095u) : size - 1 < 128 * 4096) && !((local ^ lo) & Q->align);
+  if constexpr (stream) {
+    if (!linear || Q->issued != Q->retired) [[unlikely]] return dma<Dma::Ticket>(ptr, off, local, size, out, val, rect, pitch);
+  } else {
+    begin_ticket();
+    if (!linear) [[unlikely]] return dma_slow(lo, hi, local, size, out, val, rect, pitch);
+  }
+  u32 n = Q->issued;
+  if (!stream && size <= 16) readback((local + size - 1) & ~3u);
+  dram_linear<single>(stream ? STREAM_TID : QTID + n % QN, lo, hi, local, size);
+  if constexpr (stream) {
+    // Throttle full-grid traffic. Even another 129 pages plus the 16-entry
+    // FIFO fit the 8-bit outstanding counter.
+    Q->batch = 1;
+    while (read32(outstanding_reg(Q->niu, STREAM_TID)) >= 12) {}
+  } else {
+    Transfer &t = Q->e[n % QN];
+    t.rect = rect; t.local = local; t.size = size;
+    q_push(n, Q->own->pushed, out, val);
+  }
+}
+
+extern "C" void fw_dma(u32 ptr, u32 off, u32 local, u32 size, u32 out, u32 val, u32 rect, u32 pitch) {
+  if (!(out | rect | pitch) && size > 16) {
+    if (size <= 4096) return dma<Dma::Packet>(ptr, off, local, size, 0, 0, 0, 0);
+    return dma<Dma::Pages>(ptr, off, local, size, 0, 0, 0, 0);
+  }
+  dma<Dma::Ticket>(ptr, off, local, size, out, val, rect, pitch);
+}
+
+extern "C" COLD void fw_exchange(u32 src, u32 dst, u32 size) {
   drain();
   u32 workers = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active, links = read32(LINK_LINKS);
   u32 slot = links <= 1 ? read32(CORE_ID) : read32(LINK_RANK);
@@ -346,5 +410,3 @@ COLD void fw_exchange(u32 src, u32 dst, u32 size) {
   noc_write(link_work(slot), read32(LINK_NOC), EXCHANGE_STAGE, 16);
   WAIT_FAST(read32(EXCHANGE_STAGE + 16) >= 1);
 }
-
-}  // extern "C"

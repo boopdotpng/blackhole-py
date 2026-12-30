@@ -35,12 +35,13 @@ def _k_dual_noc_ring(g, x, *, trips=16):
 @pytest.mark.parametrize("size", [4096, 16384])
 def test_raw_noc_ring(card, noc, step, size):
   short = step == 1 - 2 * noc
-  # Measured P150 cycles, ordered stream / wait for ACK / FW_SEND stream.
-  # The reverse route shares the busiest link nine ways, independent of the payload.
-  baselines = {4096: (74, 223, 182), 16384: (267, 423, 284)} if short else {4096: (777, 870, 804), 16384: (2829, 2836, 2829)}
-  for mode, baseline in zip(("stream", "ack", "fw"), baselines[size]):
+  # Same budget for FW_SEND and a directly programmed NIU. The reverse route
+  # shares the busiest link nine ways, independent of the payload.
+  stream, ack = ({4096: (74, 223), 16384: (267, 423)} if short else {4096: (777, 870), 16384: (2829, 2836)})[size]
+  for mode in ("stream", "ack", "fw"):
     if mode == "fw" and not noc: continue  # FW_SEND is the NoC1 asynchronous queue.
-    reference(card, 10, noc, step, size, mode, Steady(ring_cycles(size, mode, short=short), baseline * 1.05))
+    bound = Steady(ring_cycles(size, mode, short=short), (ack if mode == "ack" else stream) * 1.05)
+    reference(card, 10, noc, step, size, mode, bound)
 
 
 @hw
@@ -53,12 +54,12 @@ def test_collectives_roofline(card):
     noc, step = (0, 1) if mode == "exchange" else (1, 0)
     raw = reference(card, cores, noc, step, size, mode, Steady(model, raw_base * 1.05))
     return Steady(model, 1.05 * dsl_base * min(1, raw / raw_base))
-  send = paired("exchange", 10, ring_cycles(4096), 411, 532)
-  gather = paired("gather", 10, 10 * packet, 997, 1262)
-  bar_col = paired("barrier", 10, fanin_cycles(10), 258, 332)
-  mc_col = paired("mcast", 10, fanin_cycles(10, 4096), 311, 380)
-  bar_all = paired("barrier", nw, fanin_cycles(nw), 980, 1065)
-  mc_all = paired("mcast", nw, fanin_cycles(nw, 4096), 1033, 1112)
+  send = paired("exchange", 10, ring_cycles(4096), 411, 470)
+  gather = paired("gather", 10, 10 * packet, 997, 1133)
+  bar_col = paired("barrier", 10, fanin_cycles(10), 258, 259)
+  mc_col = paired("mcast", 10, fanin_cycles(10, 4096), 311, 328)
+  bar_all = paired("barrier", nw, fanin_cycles(nw), 980, 985)
+  mc_all = paired("mcast", nw, fanin_cycles(nw, 4096), 1033, 1048)
 
   @bh.kernel(cores=4)
   def k_l1_copy(g, x, *, trips):
@@ -111,7 +112,7 @@ def test_collectives_roofline(card):
   all4 = bh.Buffer.shard_l1(all4_np, card, layout=bh.TILED)
   all1 = bh.Buffer.shard_l1(np.arange(nw, dtype=np.float32)[:, None, None, None] + elem4[:1], card, layout=bh.TILED)
   try:
-    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(packet, 213 * 1.05),
+    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(packet, 71 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w]) for w in range(4)])
     steady_kernel(card, k_mcast_col, (t4,), 512, 128, "L1 mcast col 4f", mc_col,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
@@ -133,7 +134,7 @@ def test_collectives_roofline(card):
 
 
 @hw
-@pytest.mark.parametrize("faces,step,baseline", [(4, 1, 776), (16, 1, 1132), (16, -1, 1250), (64, 1, 2715)])
+@pytest.mark.parametrize("faces,step,baseline", [(4, 1, 638), (16, 1, 1030), (16, -1, 1250), (64, 1, 2610)])
 def test_noc_ring_feedback(card, faces, step, baseline):
   """Unlike isolated send latency, the final payload depends on every trip, including the local copy."""
   @bh.kernel(cores=10)
@@ -202,10 +203,10 @@ def test_dual_noc_ring_and_mesh_bisection(card):
       for w in range(10):
         np.testing.assert_array_equal(ra.numpy(worker=w, raw=True), vals10[(w + 1) % 10])
         np.testing.assert_array_equal(rb.numpy(worker=w, raw=True), vals10[(w + 9) % 10])
-    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 575 * 1.05), chk_dual)
-    steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * noc_flits(4096), 974 * 1.05),
+    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 470 * 1.05), chk_dual)
+    steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * noc_flits(4096), 920 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + half_c * rows) % nw]) for w in check_ws])
-    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(ring_cycles(4096), 850 * 1.05),
+    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(ring_cycles(4096), 750 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + nw - 1) % nw]) for w in check_ws])
   finally:
     t10.free()

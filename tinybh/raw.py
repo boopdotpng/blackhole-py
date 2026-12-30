@@ -136,11 +136,14 @@ class Stream(RV32Builder):
   def _wait_addr(self, addr: int, target: Reg | int = 1):
     self._touch_ctrl(addr, 4)
     if self.role < UNPACK: self.fw.wait(addr, target)
-    else:
-      top, tgt = self.label(), self.li(target) if isinstance(target, int) else target
-      self.lbl(top); self.fence()
-      self.br("blt", self.ld(ZERO, addr), tgt, top)
-      self.fence()
+    else: self._spin(addr, target)
+
+  def _spin(self, addr: int, target: Reg | int):
+    # Only for TRISCs or an already drained DMA queue: no firmware polling here.
+    top, tgt = self.label(), self.li(target) if isinstance(target, int) else target
+    self.lbl(top); self.fence()
+    self.br("blt", self.ld(ZERO, addr), tgt, top)
+    self.fence()
 
   def assemble(self) -> tuple[bytes, list[RInst]]:
     if self.audit is not None: check_words(self.audit)

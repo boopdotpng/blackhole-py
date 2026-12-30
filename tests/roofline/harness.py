@@ -255,7 +255,7 @@ def tx(code): return [tt.decode(tt.outline(w)) for ins in code for w in ins.word
 
 
 def inner_loop(code):
-  end = next(i for i, ins in enumerate(code) if ins.op == "blt")
+  end = next(i for i, ins in enumerate(code) if ins.op == "blt" and code[i - 1].op != "lw")  # skip inline flag polls
   start = next(i for i, ins in enumerate(code[:end]) if ins.op == "label" and ins.label == code[end].label)
   return code[start + 1:end]
 

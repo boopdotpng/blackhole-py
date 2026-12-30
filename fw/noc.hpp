@@ -118,7 +118,7 @@ INLINE u32 noc_ctrl_busy(u32 niu, u32 buf) { return cmd_buf(niu, buf)->cmd_ctrl 
 INLINE u32 noc_left(u32 niu, u32 buf) { return NOC_FIFO[niu][buf].pushed - (16u - noc_free(niu, buf)); }
 INLINE bool noc_initiated(u32 niu, u32 buf, u32 end) { return !noc_ctrl_busy(niu, buf) && !before(noc_left(niu, buf), end); }
 
-INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
+INLINE void reserve_cmd(Fifo &fifo, auto free_slots) {
   if (fifo.pushed == fifo.limit) [[unlikely]] {
     fence();
     u32 n;
@@ -126,6 +126,9 @@ INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
     fifo.limit = fifo.pushed + n;
   }
   ++fifo.pushed;
+}
+INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
+  reserve_cmd(fifo, free_slots);
   cmd->cmd_ctrl = 1;
 }
 INLINE void noc_push(u32 niu, u32 buf, Fifo &fifo) { push_cmd(cmd_buf(niu, buf), fifo, [=] { return noc_free(niu, buf); }); }
