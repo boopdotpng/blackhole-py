@@ -1,9 +1,6 @@
-"""Quarantined low-level 5-RISC assembly escape hatch (`raw_kernel`, `RawKernel`, `RawStreams`, `Stream`).
-
-Everything here (and below it: `tinybh.asm`, `tinybh.autogen`, `tinybh.runtime.abi`) bypasses the safe `@bh.kernel`
-compiler guarantees and is intentionally excluded from top-level `tinybh` exports and verified execution modes.
-"""
+"""Quarantined low-level 5-RISC assembly escape hatch (`raw_kernel`, `RawKernel`, `RawStreams`, `Stream`)."""
 from __future__ import annotations
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import update_wrapper
 import inspect
@@ -23,10 +20,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class RawArg:
-  """Buffer argument handle passed to `@raw_kernel(cores=...)` builders (`def fn(k, a, b, c):`)."""
   index: int
   buf: Buffer
-
   @property
   def faces(self) -> int: return int(prod(self.buf.tiles)) if self.buf.face is not None else 1
   def __getattr__(self, name: str) -> Any: return getattr(self.buf, name)
@@ -35,10 +30,8 @@ W, S, O = tt.Wait, tt.Stall, tt.TensixOp
 ENGINES = int(W.UNPACK0 | W.UNPACK1 | W.MATH | W.SFPU | W.PACK0)
 
 def validate(word):
-  if not isinstance(word, tt.Tensix): raise ValueError(f"invalid TX {word!r}")
-  w = int(word)
-  cls = tt.TENSIX.get(w >> 24)
-  if cls is None or (w & ~cls._valid_mask & 0xFFFFFFFF): raise ValueError(f"invalid TX {word!r}")
+  if not isinstance(word, tt.Tensix) or (cls := tt.TENSIX.get((w := int(word)) >> 24)) is None or (w & ~cls._valid_mask & 0xFFFFFFFF):
+    raise ValueError(f"invalid TX {word!r}")
   if error := word.check_hw(): raise ValueError(error)
   if word.sem_mask & ~255: raise ValueError("semaphore index out of range")
 
@@ -56,41 +49,17 @@ def check_words(words):
     if w.op is O.SEMPOST and busy: raise ValueError("SEMPOST before completion")
     busy |= int(w.unit) & ENGINES
 
+def emit_cfg_word(space: cfg.Space, word: int, mask: int, bits: int) -> list[tt.Tensix]:
+  if space is cfg.T: return [tt.SETC16(word=word, value=bits)]
+  return [rmw(word=word, mask=m, data=(bits >> (byte * 8)) & m) for byte, rmw in enumerate(cfg.RMW_OPS) if (m := mask >> (byte * 8) & 255)]
+
 def encode_cfg_words(settings: tuple[cfg.Set, ...], owner: int) -> list[tt.Tensix]:
   words: dict[tuple[cfg.Space, int], tuple[int, int]] = {}
   for f, v in settings:
     if f.space is cfg.C and f.owner not in (-1, owner): raise ValueError(f"wrong owner for {f.name}")
     mask, bits = words.get((f.space, f.word), (0, 0))
     words[(f.space, f.word)] = mask | f.mask, (bits & ~f.mask) | (v << f.shift)
-  out: list[tt.Tensix] = []
-  for (space, word), (mask, bits) in words.items():
-    if space is cfg.T: out.append(tt.SETC16(word=word, value=bits))
-    else:
-      for byte, rmw in enumerate(cfg.RMW_OPS):
-        if m := mask >> (byte * 8) & 255: out.append(rmw(word=word, mask=m, data=(bits >> (byte * 8)) & m))
-  return out
-
-class RawLoop:
-  """Counted RV32 loop. Use `for i in s.loop(n)` or `with s.loop(n) as i` to get the index register."""
-  def __init__(self, stream: Stream, n: int): self.s, self.n = stream, n
-
-  def __enter__(self) -> Reg:
-    s = self.s
-    self.i, self.lim, self.top, self.end = s.vreg(), s.li(self.n), s.label(), s.label()
-    s.emit(RInst("li", self.i, imm=0))
-    s.br("beq", self.lim, ZERO, self.end)
-    s.lbl(self.top)
-    return self.i
-
-  def __exit__(self, exc_type: Any, *_: Any) -> None:
-    if exc_type is not None: return
-    s = self.s
-    s.emit(RInst("addi", self.i, self.i, imm=1))
-    s.br("blt", self.i, self.lim, self.top)
-    s.lbl(self.end)
-
-  def __iter__(self) -> Iterator[Reg]:
-    with self as i: yield i
+  return [w for (space, word), (mask, bits) in words.items() for w in emit_cfg_word(space, word, mask, bits)]
 
 class Stream(RV32Builder):
   """Per-RISC raw RV32 + 1:1 Tensix assembler stream."""
@@ -102,21 +71,32 @@ class Stream(RV32Builder):
   def fence(self) -> None: self.emit(RInst("fence"))
   def j(self, target: str) -> None: self.emit(RInst("j", label=target))
   def br(self, op: str, a: Reg, b: Reg, target: str) -> None: self.emit(RInst(op, rs1=a, rs2=b, label=target))
-  def loop(self, n: int) -> RawLoop: return RawLoop(self, n)
 
-  def finish_tensix(self, off: int = 4) -> None:
-    """Drain the Tensix units on this TRISC and synchronize with the PC buffer."""
-    self.word(tt.STALLWAIT(stall=S.THREAD, wait=ENGINES))
+  @contextmanager
+  def loop(self, n: int) -> Iterator[Reg]:
+    i, lim, top, end = self.vreg(), self.li(n), self.label(), self.label()
+    self.emit(RInst("li", i, imm=0))
+    self.br("beq", lim, ZERO, end)
+    self.lbl(top)
+    yield i
+    self.emit(RInst("addi", i, i, imm=1))
+    self.br("blt", i, lim, top)
+    self.lbl(end)
+
+  def _pc_sync(self, off: int = 4) -> None:
     pc = self.li(cfg.PC_BUF)
     self.st(pc, ZERO, off)
     self.op("andi", self.ld(pc, off), imm=0)
+
+  def finish_tensix(self, off: int = 4) -> None:
+    self.word(tt.STALLWAIT(stall=S.THREAD, wait=ENGINES))
+    self._pc_sync(off)
 
   def _touch_ctrl(self, addr: int, size: int = 4):
     if abi.KERNEL_CTRL <= addr < abi.KERNEL_CTRL + abi.CTRL_MAX:
       self.ctrl_end = max(self.ctrl_end, addr + size - abi.KERNEL_CTRL)
 
   def word(self, w: tt.Tensix) -> None:
-    """Emit one Tensix instruction on this TRISC. Assembly checks the instruction sequence."""
     if self.role < UNPACK: raise ValueError("only TRISCs can issue Tensix instructions")
     if self.audit is None: validate(w)
     else: self.audit.append(w)
@@ -128,12 +108,30 @@ class Stream(RV32Builder):
     self.fw.dma(ptr, offset, local, size, flag, val, rect, rows, pitch)
     self.dma_dirty = True
 
-  def _resolve_arg(self, arg: int | RawArg, nbytes: int | None, op: str) -> tuple[int, int]:
+  def _dma_arg(self, arg: int | RawArg, local: int, nbytes: int | None, off: int, post_addr: int, post_val: int, op: str) -> None:
     if isinstance(arg, RawArg):
       if arg.space is AddrSpace.LOCAL: raise ValueError(f"{op}() expects a DRAM buffer")
-      return arg.index, arg.nbytes if nbytes is None else nbytes
-    if nbytes is None: raise TypeError(f"{op}() requires nbytes when arg is an integer index")
-    return arg, nbytes
+      idx, sz = arg.index, arg.nbytes if nbytes is None else nbytes
+    elif nbytes is not None: idx, sz = arg, nbytes
+    else: raise TypeError(f"{op}() requires nbytes when arg is an integer index")
+    self._transfer(self.op("addi", S0, imm=8 * idx), off, local, sz, flag=post_addr, val=post_val)
+
+  def read(self, arg: int | RawArg, to: int, nbytes: int | None = None, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
+    if self.role != 0: raise ValueError("only BRISC can read DRAM")
+    self._dma_arg(arg, to, nbytes, off, post_addr, post_val, "read")
+
+  def write(self, src: int, arg: int | RawArg, nbytes: int | None = None, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
+    if self.role != 1: raise ValueError("only NCRISC can write DRAM")
+    self._dma_arg(arg, src, nbytes, off, post_addr, post_val, "write")
+
+  def cfg(self, *settings: cfg.Set) -> None:
+    if self.role < UNPACK: raise ValueError("only TRISCs can write Tensix cfg")
+    for w in encode_cfg_words(settings, self.role - 2): self.word(w)
+
+  def __getattr__(self, name: str) -> Any:
+    if self.role >= UNPACK and name.isupper() and callable(fn := getattr(tt, name, None)):
+      return lambda *args, **kw: self.word(fn(*args, **kw))
+    raise AttributeError(name)
 
   def _wait_addr(self, addr: int, target: Reg | int = 1):
     self._touch_ctrl(addr, 4)
@@ -148,36 +146,13 @@ class Stream(RV32Builder):
     if self.audit is not None: check_words(self.audit)
     return assemble_rv32(self.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)
 
-class BriscStream(Stream):
-  def read(self, arg: int | RawArg, to: int, nbytes: int | None = None, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
-    """Copy from DRAM at `arg + off` to L1 at `to`. A `RawArg` supplies the default byte count."""
-    idx, sz = self._resolve_arg(arg, nbytes, "read")
-    self._transfer(self.op("addi", S0, imm=8 * idx), off, to, sz, flag=post_addr, val=post_val)
-
-class NcriscStream(Stream):
-  def write(self, src: int, arg: int | RawArg, nbytes: int | None = None, *, off: int = 0, post_addr: int = 0, post_val: int = 0) -> None:
-    """Copy from L1 at `src` to DRAM at `arg + off`. A `RawArg` supplies the default byte count."""
-    idx, sz = self._resolve_arg(arg, nbytes, "write")
-    self._transfer(self.op("addi", S0, imm=8 * idx), off, src, sz, flag=post_addr, val=post_val)
-
-class TriscStream(Stream):
-  def cfg(self, *settings: cfg.Set) -> None:
-    """Emit configuration writes directly. The caller supplies any required stalls."""
-    for w in encode_cfg_words(settings, self.role - 2): self.word(w)
-  def __getattr__(self, name: str) -> Any:
-    if name.isupper() and callable(fn := getattr(tt, name, None)):
-      return lambda *args, **kw: self.word(fn(*args, **kw))
-    raise AttributeError(name)
-
 class RawStreams:
   """5-RISC raw assembler context passed to `@raw_kernel(cores=...)`."""
   def __init__(self):
-    self.brisc, self.ncrisc = BriscStream(0, parent=self), NcriscStream(1, parent=self)
-    self.trisc0, self.trisc1, self.trisc2 = (TriscStream(i, parent=self) for i in (2, 3, 4))
+    self.brisc, self.ncrisc, self.trisc0, self.trisc1, self.trisc2 = (Stream(i, parent=self) for i in range(5))
     self._l1_ptr, self._nflags = abi.DATA_BASE, 0
 
   def alloc_l1(self, nbytes: int | RawArg, *, align: int = 16) -> int:
-    """Reserve aligned scratch space on each worker and return its local L1 address."""
     if isinstance(nbytes, RawArg): nbytes = nbytes.nbytes
     if nbytes <= 0 or align <= 0 or (align & (align - 1)): raise ValueError("invalid L1 allocation")
     addr = (self._l1_ptr + align - 1) & ~(align - 1)
@@ -185,25 +160,21 @@ class RawStreams:
     return addr
 
   def sync(self, src: Stream, dst: Stream, value: int = 1) -> None:
-    """Drain `src`, signal a fresh L1 counter, and make `dst` wait for that signal."""
     if src._parent is not self or dst._parent is not self or src is dst:
       raise ValueError("sync expects two distinct streams from this kernel")
     addr = abi.KERNEL_CTRL + 4 * self._nflags
     self._nflags += 1
     src._touch_ctrl(addr, 4)
-    if src.role >= UNPACK: src.finish_tensix()
-    else: src.fw.drain()
+    src.finish_tensix() if src.role >= UNPACK else src.fw.drain()
     src.st(ZERO, src.li(value), addr)
     src.fence()
     dst._wait_addr(addr, value)
 
   def compile(self, *, cores: int | Workers, name: str = "", grid: Grid | None = None, _runtime: bool = False) -> abi.Program:
-    """Assemble all five RISC streams into a launchable program."""
     from tinybh.helpers import DEBUG, VIZ
     grid, n = launch_config(grid, cores)
     streams = (self.brisc, self.ncrisc, self.trisc0, self.trisc1, self.trisc2)
     ctrl = max(s.ctrl_end for s in streams)
-    if not 1 <= n <= 140 or not 0 <= ctrl <= abi.CTRL_MAX: raise ValueError("invalid cores or control size")
     scratch = ((self._l1_ptr + 15) & ~15,) * n if self._l1_ptr > abi.DATA_BASE else ()
     assembled = [s.assemble() for s in streams]
     prog = abi.Program.pack(tuple(b for b, _ in assembled), active=n, name=name, ctrl=ctrl, scratch=scratch)
@@ -237,7 +208,6 @@ class RawKernel:
     )
 
   def compile(self, *args: Any, grid: Grid | None = None, cores: int | Workers | None = None, _runtime: bool = False, **kwargs: Any) -> abi.Program:
-    """Run the builder with each buffer wrapped as a `RawArg`, then assemble the five streams."""
     from tinybh.runtime.buffer import Buffer
     s = RawStreams()
     self.fn(s, *(RawArg(i, a) if isinstance(a, Buffer) else a for i, a in enumerate(args)), **(self.options | kwargs))
@@ -245,7 +215,6 @@ class RawKernel:
     return s.compile(cores=n, name=self.name, grid=grid, _runtime=_runtime)
 
   def enqueue(self, q: Queue, /, *args: Any, timed: bool = False) -> None:
-    """Compile and enqueue the kernel with live buffers and scalar arguments."""
     from tinybh.runtime.buffer import Buffer
     from tinybh.runtime.cluster import get_card
     card = next((a.card for a in args if isinstance(a, Buffer) and a.mem is not None), None) or get_card()
@@ -255,7 +224,6 @@ class RawKernel:
     q.exec(card, prog, kernargs, timed=timed)
 
   def __call__(self, *args: Any) -> None:
-    """Record the launch during queue capture or run it immediately and wait for completion."""
     from tinybh.runtime.graph import Queue, _capture
     if (q := _capture.get()) is not None: return self.enqueue(q, *args)
     q = Queue()
@@ -263,8 +231,7 @@ class RawKernel:
     q.compile().run(wait=True)
 
 def raw_kernel(fn: Callable[..., Any] | None = None, *, cores: int | Workers | None = None, name: str | None = None, **options: Any) -> Any:
-  """Decorator for low-level 5-RISC assembly kernels (`@raw_kernel(cores=1)`)."""
   if cores is None: raise TypeError("raw_kernel requires explicit cores=... (e.g. @raw_kernel(cores=1))")
   return (lambda f: RawKernel(f, cores=cores, name=name, **options)) if fn is None else RawKernel(fn, cores=cores, name=name, **options)
 
-__all__ = ["BriscStream", "NcriscStream", "RawArg", "RawKernel", "RawLoop", "RawStreams", "Stream", "TriscStream", "raw_kernel"]
+__all__ = ["RawArg", "RawKernel", "RawStreams", "Stream", "raw_kernel"]
