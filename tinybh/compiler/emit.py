@@ -52,12 +52,19 @@ class Scoreboard:
         if int(w.wait) & W.SFPU: self.prev = None
       self.busy |= unit & ENGINES
 
+  def matches(self, f, v):
+    if f.volatile: return False
+    if f.space is cfg.T:
+      word = self.known.get((f.space, f.word))
+      return word is not None and word & f.mask == v << f.shift
+    return self.known.get(f) == v
+
   def configure(self, *settings):
     changes, wait = {}, 0
     for f, v in settings:
       if f.space is cfg.C and f.owner not in (-1, self.role - 2): raise ValueError(f"wrong owner for {f.name}")
       key, old, bits = (f.space, f.word), self.known.get((f.space, f.word), 0), v << f.shift
-      if not f.volatile and ((key in self.known and old & f.mask == bits and f.space is cfg.T) or self.known.get(f) == v): continue
+      if self.matches(f, v): continue
       self.known[f], self.known[key], changes[key], wait = v, (old & ~f.mask) | bits, changes.get(key, 0) | f.mask, wait | f.reader
     self.stall(S.CFG, self.busy & wait)
     for (space, word), mask in changes.items():
@@ -204,9 +211,11 @@ class Emitter(Stream):
     if is_loop and r.test is None and not r.scalars and self._map_loop(o, body): return
     optional = is_loop and r.optional
     if optional or not is_loop: self.score.boundary(forget=())
-    n, start, end = self.scalar(r.bound), self.label(), self.label()
+    start, end = self.label(), self.label()
+    if is_loop: n = self.scalar(r.bound)
     for slot, x in enumerate(r.scalars): self.indices[r.opener, slot] = self.op("mv", self.scalar(x))
-    if not is_loop or optional: self.br("beq", n, ZERO, end)
+    if not is_loop: self._branch_false(r.bound, end)
+    elif optional: self.br("beq", n, ZERO, end)
     hoist, forget, seen = self._config_split(body, is_loop)
     if hoist: self.score.configure(*hoist)
     if is_loop and self.role == PACK:
@@ -233,7 +242,7 @@ class Emitter(Stream):
     if is_loop and r.bound.vmax > 1 and async_ops and not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
     restore_dst, split = o.id in self.staged, self.elses.get(o.id, hi)
     with self.scoped_scalars():
-      if r.test is not None: self.br("beq", self.scalar(r.test), ZERO, end)
+      if r.test is not None: self._branch_false(r.test, end)
       self.block(lo, split)
     if split != hi:
       if drain: self.score.boundary(forget=forget)
@@ -260,11 +269,12 @@ class Emitter(Stream):
         for w in sets:
           if w.field.volatile or (w.field in seen and seen[w.field] != w.value): varying.add(w.field)
           else: seen[w.field] = w.value
-    if is_loop:
-      words = {f.word for f in varying if f.space is cfg.T}
-      varying.update(f for f in seen if f.space is cfg.T and f.word in words)
-      return [f(v) for f, v in seen.items() if f not in varying], varying, seen
-    return [], set(seen) | varying, seen
+    # Branches can keep loop-hoisted values that neither arm changes.
+    if not is_loop: varying.update(f for f, v in seen.items() if not self.score.matches(f, v))
+    # SETC16 replaces the entire thread word, not just the field that changed.
+    words = {f.word for f in varying if f.space is cfg.T}
+    varying.update(f for f in seen if f.space is cfg.T and f.word in words)
+    return [f(v) for f, v in seen.items() if is_loop and f not in varying], varying, seen
 
   def signals(self, o) -> bool: return o.kind == "SYNC" and o.arg.src == self.role
 
@@ -344,22 +354,22 @@ class Emitter(Stream):
     walks = []
     for o in ops:
       x = o.src[0]
-      if x.rows != 16 or x.row_major: return False
+      if x.rows != 16 or x.row_major or load_refs(x.offset): return False
       if x.pitch == 1 and not _depends(x.offset, r.index): walks.append((x, None)); continue
       start, step = x.offset.src if x.offset.op == "add" else (val(0), x.offset)
       stride = x.faces if x.pitch == 1 else 1
       k = step.src[0] if step.op == "mul" and step.src[1] is val(stride) else step
-      cycle = k.op == "rem" and k.src[0] is r.index and k.src[1].op == "const"
-      n = k.src[1].arg if cycle else r.bound.arg
+      # Any bounded block index fits the same context selector or W counter.
+      n = k.vmax + 1
       if (x.nbytes * n > 1 << 18 or n > 255 or step is not k * stride or _depends(start, r.index)
-          or (x.pitch != 1 and x.pitch != n) or not (cycle or k is r.index) or (cycle and x.dtype in dtypes.bfps)):
+          or (x.pitch != 1 and x.pitch != n) or k.vmin < 0 or (k is not r.index and x.dtype in dtypes.bfps)):
         return False
       walks.append((replace(x, offset=start), k))
     counters, reads, both = [], [], tt.Adc.UNPACK0 | tt.Adc.UNPACK1
     self.score.tx(tt.SETADCZW(counters=both, mask=15), tt.SETADCXY(counters=both, mask=11))
     for o, (x, k) in zip(ops, walks):
       plan: UnpackPlan = o.arg
-      base, zw, _, xx, *u_reads = plan.body
+      base, _, xx, zw, *u_reads = plan.body
       self.score.configure(*plan.cfg)
       read_w, up, bfp = u_reads[-1], cfg.UNPACK[plan.unit], (k is not None and x.dtype in dtypes.bfps)
       self.base(base.field, x, bias=x.nbytes // 16 if bfp else 0)
@@ -374,7 +384,7 @@ class Emitter(Stream):
                  tt.CFGSHIFTMASK(keep_old=1, operation=3, mask_width=31, scratch=plan.unit, word=base.field.word), tt.NOP())
       elif k is r.index: self.score.configure(up.z_dim(r.bound.arg)); read_w = read_w.replace(steps=1)
       elif k is not None:
-        if (n := k.src[1].arg) > len(up.base_addr): counters.append((tt.SETADC(counters=xx.counters, channel=0, dim=3), k))
+        if (n := k.vmax + 1) > len(up.base_addr): counters.append((tt.SETADC(counters=xx.counters, channel=0, dim=3), k))
         else:
           for i in range(1, n):
             self.base(up.base_addr[i], replace(x, offset=x.offset + i * x.faces))
@@ -403,20 +413,15 @@ class Emitter(Stream):
     banks: set[str] = set()
     for o in ops:
       if (not isinstance(o.arg, UnpackPlan) or (o.dst[0].space == "Dst" and len(ops) != 1) or o.dst[0].space in banks
-          or (o.src and ((o.src[0].row_major and o.src[0].face_grid[-1] > 1 and o.src[0].rows > 1) or o.src[0].id not in self.args or o.src[0].offset.op != "const"))):
+          or (o.src and (o.src[0].id not in self.args or o.src[0].offset.op != "const"))):
         return False
       banks.add(o.dst[0].space)
     for o in ops:
       self.score.configure(*o.arg.cfg)
-      if not o.src: self.resident_bodies[o.id] = list(o.arg.body); continue
-      hdr = 5 if o.dst[0].space == "Dst" else 4
-      *bases, zw, xy, xx = o.arg.body[:hdr]
-      for b in bases: self.base(b.field, b.ref)
-      self.score.tx(xy, xx)
-      reads = list(o.arg.body[hdr:])
-      if any(w.steps for w in reads): reads.insert(0, zw)
-      else: self.score.tx(zw)
-      self.resident_bodies[o.id] = reads
+      for item in o.arg.body[:o.arg.invariant]:
+        if isinstance(item, Base): self.base(item.field, item.ref)
+        else: self.score.tx(item)
+      self.resident_bodies[o.id] = o.arg.body[o.arg.invariant:]
     return True
 
   # Instruction plans
@@ -555,6 +560,10 @@ class Emitter(Stream):
     with self.scoped_scalars(): yield
     self.lbl(skip)
 
+  def _branch_false(self, v, label):
+    if op := {"eq": "bne", "ne": "beq", "slt": "bge"}.get(v.op): self.br(op, self.scalar(v.src[0]), self.scalar(v.src[1]), label)
+    else: self.br("beq", self.scalar(v), ZERO, label)
+
   def scalar(self, v):
     if isinstance(v, int): return self.li(v)
     if v.op == "const": return self.li(v.arg)
@@ -591,6 +600,14 @@ class Emitter(Stream):
       case "rem" if (k := pow2(v.src[1])):
         return self.op("andi", self.scalar(v.src[0]), imm=k - 1) if k <= 2048 else self.op("and", self.scalar(v.src[0]), self.li(k - 1))
       case "div" if (k := pow2(v.src[1])): return self.op("srli", self.scalar(v.src[0]), imm=k.bit_length() - 1)
+      case "div" | "rem" if v.src[1].op == "const":
+        # IR dividends are nonnegative. Round-up reciprocal is exact if its error is < 1/d.
+        x, d = v.src[0], v.src[1].arg
+        m = ((1 << 32) + d - 1) // d
+        if x.vmax * (m * d - (1 << 32)) < 1 << 32:
+          a = self.scalar(x)
+          q = self.op("mulhu", a, self.li(m))
+          return q if v.op == "div" else self.op("sub", a, self.op("mul", q, self.li(d)))
       case "sll" | "sra" if v.src[1].op == "const": return self.op(v.op + "i", self.scalar(v.src[0]), imm=v.src[1].arg)
       case "add" | "and" | "or" | "xor" | "slt" if v.src[1].op == "const" and -2048 <= v.src[1].arg <= 2047:
         return self.op(_IMM_OPS[v.op], self.scalar(v.src[0]), imm=v.src[1].arg)

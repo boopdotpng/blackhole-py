@@ -86,8 +86,8 @@ def two_products(g, x, y, *, trips, share_a=False):
   ("elwadd", dtypes.bf16, dtypes.bf16, 4, 1, "left", bh.TILED, 19.0),
   ("elwsub", dtypes.bf16, dtypes.bf16, 4, 1, "left", bh.TILED, 19.0),
   ("elwmul", dtypes.bf16, dtypes.bf16, 4, 3, "right", bh.TILED, 32.0),
-  ("elwadd", dtypes.bf16, dtypes.bf16, 4, 1, None, bh.ROW_MAJOR, 330.0),
-  ("elwsub", dtypes.f16, dtypes.f16, 4, 1, None, bh.ROW_MAJOR, 330.0),
+  ("elwadd", dtypes.bf16, dtypes.bf16, 4, 1, None, bh.ROW_MAJOR, 285.0),
+  ("elwsub", dtypes.f16, dtypes.f16, 4, 1, None, bh.ROW_MAJOR, 285.0),
   ("elwmul", dtypes.bf16, dtypes.bf16, 4, 1, None, bh.TILED, 19.0),
   ("elwmul", dtypes.bf16, dtypes.bf16, 4, 2, None, bh.TILED, 24.0),
   ("elwmul", dtypes.bf16, dtypes.bf16, 4, 3, None, bh.TILED, 31.0),
@@ -118,7 +118,8 @@ def test_fpu_elementwise(card, op, a_dt, b_dt, faces, phases, trans, layout, lim
     return step().pack()
 
   rtol = 1e-2 if dtypes.bfp4 in (a_dt, b_dt) or dtypes.bfp8 in (a_dt, b_dt) else 1e-3
-  profile(card, f"{op} {a_dt.name}/{b_dt.name} {faces}f p{phases} {trans or ''}", run_elw, (a_dt, b_dt), (da, db), ref,
+  layout_tag = "RM" if layout is bh.ROW_MAJOR else "tiled"
+  profile(card, f"{op} {a_dt.name}/{b_dt.name} {faces}f p{phases} {trans or layout_tag}", run_elw, (a_dt, b_dt), (da, db), ref,
           4096 if layout is bh.TILED else 1024, Steady(elw_floor(faces, phases, a_dt, b_dt), limit),
           in_layout=layout, rtol=rtol, atol=1e-4)
 
@@ -304,7 +305,7 @@ def test_fpu_mvmul_shared_stepping_and_odd_rm(card):
     ak, bk = rng.integers(-1, 2, (2, k, 4, 16, 16)).astype(np.float32)
     prods = np.einsum("kmij,knjl->kmnil", ak, bk)[np.arange(k) * 3 % k]
     profile(card, f"mvmul irregular K{k}", irregular, dtypes.bf16, (ak, bk), lambda n, p=prods: cycle_sum(p, n), 4095,
-            Steady(32.0, 75.0))
+            Steady(32.0, 34.0))
 
   M, K, N = 21, 13, 25
   Ao, Bo = rng.uniform(-1, 1, (M, K)).astype(np.float32), rng.uniform(-1, 1, (K, N)).astype(np.float32)
@@ -368,6 +369,16 @@ def test_long_k_and_stepping_codegen(dtype, left, right, cyclic, strided, steps)
   assert sum(i.op == "push_word" for i in code) == (2 if cyclic else 0)
   math = inner_loop(p.assembly[MATH])
   assert not any(i.op == "sw" for i in math) and tx(math) == [tt.MOP(template=1)]
+
+
+def test_indexed_unpack_codegen():
+  # Exercise both the small context table and the W counter without reprogramming base addresses.
+  for k in (5, 17):
+    x = bh.Buffer((k, 4, 16, 16), dtypes.bf16, l1=True)
+    body = inner_loop(lower(irregular, x, x, trips=4095).assembly[UNPACK])
+    assert not any(w.writes_cfg for w in tx(body))
+    assert not any(i.op in ("div", "rem") for i in body)
+    assert sum(i.op == "push_word" for i in body) == 2
 
 
 @pytest.mark.parametrize("share_a", [True, False])

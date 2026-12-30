@@ -312,7 +312,9 @@ def test_reuse_and_dst_rotation_codegen():
 def test_branch_swap_feedback_and_rv32_codegen():
   p = lower(branch, bh.Buffer((4, 16, 16), dtypes.f32, l1=True), trips=4099)
   assert not any(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops)
-  assert not any(i.op == "sw" for i in inner_loop(p.assembly[MATH])) and not any(w.op == O.REPLAY for w in tx(inner_loop(p.assembly[MATH])))
+  body = inner_loop(p.assembly[MATH])
+  assert any(i.op == "bne" for i in body) and not any(i.op in ("sw", "sltiu") for i in body)
+  assert not any(w.writes_cfg or w.op == O.REPLAY for w in tx(body))
   assert sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in lower(swap, bh.Buffer((8, 16, 16), l1=True), trips=4097).ops) == 3
 
   for faces in (1, 4, 8):
