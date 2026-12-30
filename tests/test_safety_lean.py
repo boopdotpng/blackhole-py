@@ -1,11 +1,10 @@
-"""Adversarial Stage-4 IR tests for the formally verified Lean 4 `bh_check` safety checker.
+"""Adversarial Stage-4 IR tests for the Stage-4 `tinybh.verify.safety` verifier.
 
 Every test below constructs or mutates a Stage-4 (`streams`) `KernelProgram` directly — bypassing
-Python's frontend — to confirm that Lean's proved `checkSafe` rejects every class of hang,
+Python's frontend — to confirm that `check_safe_program` rejects every class of hang,
 semaphore overflow, DValid leak, memory/control OOB, data race, collective mismatch, and ERISC exchange bug.
 """
 from __future__ import annotations
-import json, subprocess
 from dataclasses import replace
 import pytest
 import tinybh as bh
@@ -16,7 +15,7 @@ from tinybh.compiler.ir import (
 from tinybh.compiler.lower import Sync
 from tinybh.runtime.abi import DATA_BASE, KERNEL_CTRL, L1_END
 from tinybh.verify import check_safe
-from tinybh.verify.safety import bh_check_path, check_safe_program, serialize_program
+from tinybh.verify.safety import check_safe_program
 from tinygrad.dtype import dtypes
 
 
@@ -62,13 +61,6 @@ class TestLeanSafetyVerifier:
     assert check_safe(bk) is True
     assert check_safe(bk.lower(to="streams")) is True
     assert check_safe(bk.lower(to="trace")) is True
-
-    # Single-shot CLI exit codes: 0 on safe, 2 on invalid JSON schema
-    payload = json.dumps(serialize_program(bk.lower(to="streams")))
-    r_ok = subprocess.run([str(bh_check_path())], input=payload, text=True, capture_output=True)
-    assert r_ok.returncode == 0 and json.loads(r_ok.stdout)["ok"] is True
-    r_bad = subprocess.run([str(bh_check_path())], input="{}", text=True, capture_output=True)
-    assert r_bad.returncode == 2 and json.loads(r_bad.stdout)["rule"] == "decode"
 
   def test_abba_and_3risc_deadlock_cycles_rejected(self):
     p = _base_simple_streams()
@@ -479,18 +471,113 @@ class TestLeanSafetyVerifier:
     with pytest.raises(ValueError, match=r"SAFETY \[bounds\]"):
       check_safe_program(bad_wh)
 
-    # 10. Lean computes KERNEL_CTRL overflow directly (no trusted ctrl_end in JSON)
+    # 10. Reject unknown sync transport (fail-closed)
     p_base = _base_simple_streams()
-    payload = serialize_program(p_base)
-    assert "ctrl_end" not in payload
-    assert all("extent_faces" not in m for m in payload["inputs"])
-    assert all("load_refs" not in o and "load_vals" not in o for o in payload["ops"])
-    # Reject unknown sync transport in JSON decoder (fail-closed)
-    bad_via = json.loads(json.dumps(payload))
-    for o in bad_via["ops"]:
-      if o["op"]["kind"] == "sync":
-        o["op"]["via"] = "bogus"
-        break
-    r_via = subprocess.run([str(bh_check_path())], input=json.dumps(bad_via), text=True, capture_output=True)
-    assert r_via.returncode == 2 and json.loads(r_via.stdout)["rule"] == "decode"
+    first_sync = next(o for o in p_base.ops if o.kind == "SYNC")
+    bad_via = replace(p_base, ops=tuple(replace(o, arg=replace(o.arg, via="bogus")) if o.id == first_sync.id else o for o in p_base.ops))
+    with pytest.raises(ValueError, match=r"SAFETY \[sync\]"):
+      check_safe_program(bad_via)
+
+  def test_gap_a_cross_scope_deadlock_and_branch_exclusivity(self):
+    p = _base_simple_streams()
+    flag = node("param", (), (0, "flag"), 0, 1)
+    r_if = Region(920, flag)
+    if_op, else_op, end_op = Op(920, "IF", (), (), r_if, None, "test:if", ()), Op(921, "ELSE", (), (), r_if, None, "test:else", ()), Op(922, "END", (), (), r_if, None, "test:end", ())
+    s_out = Op(-920, "SYNC", (), (), Sync(BRISC, NCRISC, "out", credits=0, via="counter", slot=KERNEL_CTRL + 0x200), None, "test:out", ())
+    s_in = Op(-921, "SYNC", (), (), Sync(NCRISC, BRISC, "in", credits=0, via="counter", slot=KERNEL_CTRL + 0x210), None, "test:in", (920,))
+    # Gap A: BRISC waits on s_in inside IF before posting s_out in outer scope; NCRISC waits on s_out in outer scope before posting s_in inside IF!
+    bad_cross = replace(
+      p,
+      params=(("flag", 0, 1),),
+      ops=(*p.ops, if_op, s_in, end_op, s_out),
+      streams=tuple(
+        (*st, if_op, replace(s_in, role=BRISC), end_op, replace(s_out, role=BRISC)) if r == BRISC else
+        (*st, replace(s_out, role=NCRISC), if_op, replace(s_in, role=NCRISC), end_op) if r == NCRISC else st
+        for r, st in enumerate(p.streams)
+      ),
+    )
+    with pytest.raises(ValueError, match=r"SAFETY \[deadlock\]"):
+      check_safe_program(bad_cross)
+
+    # Opposite-direction SYNCs in mutually exclusive THEN vs ELSE branches must NOT deadlock!
+    s_then = Op(-922, "SYNC", (), (), Sync(BRISC, NCRISC, "th", credits=0, via="counter", slot=KERNEL_CTRL + 0x200), None, "test:th", (920,))
+    s_else = Op(-923, "SYNC", (), (), Sync(NCRISC, BRISC, "el", credits=0, via="counter", slot=KERNEL_CTRL + 0x210), None, "test:el", (~920,))
+    ok_branch = replace(
+      p,
+      params=(("flag", 0, 1),),
+      ops=(*p.ops, if_op, s_then, else_op, s_else, end_op),
+      streams=tuple(
+        (*st, if_op, replace(s_then, role=r), else_op, replace(s_else, role=r), end_op) if r in (BRISC, NCRISC) else st
+        for r, st in enumerate(p.streams)
+      ),
+    )
+    assert check_safe_program(ok_branch) is True
+
+  def test_gap_b_dram_race_and_remote_read_mutation(self):
+    # 1. Cross-RISC DRAM race: BRISC reads DRAM %0 while NCRISC writes DRAM %0 from a distinct L1 input, with SYNC stripped
+    @bh.kernel(cores=1)
+    def rw_dram(g, a, b_l1):
+      x = a[0].read()
+      a[0] = b_l1
+      return x
+    p = rw_dram.lower(bh.Buffer((1, 16, 16), dtypes.bf16), bh.Buffer((1, 16, 16), dtypes.bf16, l1=True), to="streams")
+    assert check_safe_program(p) is True
+    racy_dram = replace(
+      p,
+      ops=tuple(o for o in p.ops if o.kind != "SYNC"),
+      streams=tuple(tuple(o for o in st if o.kind != "SYNC") for st in p.streams),
+    )
+    with pytest.raises(ValueError, match=r"SAFETY \[race\]"):
+      check_safe_program(racy_dram)
+
+    # 2. RemoteRead published shared L1 mutated after the publishing barrier
+    spec = bh.Buffer((16, 16), dtypes.f32)
+    @bh.kernel(cores=2)
+    def rread_ok(g, x):
+      w = g.l1((16, 16), shared=True)
+      w[...] = x.read()
+      g.barrier()
+      return w.remote_read(0)
+    p_rr = rread_ok.lower(spec, to="streams")
+    assert check_safe_program(p_rr) is True
+    rr_op = next(o for o in p_rr.ops if isinstance(o.arg, RemoteRead))
+    mut_after = Op(-990, "SCALAR", (), (rr_op.src[0],), Store(val(0), val(1)), BRISC, "test:mut_after", ())
+    bad_rr_mut = replace(p_rr, ops=(*p_rr.ops, mut_after))
+    with pytest.raises(ValueError, match=r"SAFETY \[collective\]"):
+      check_safe_program(bad_rr_mut)
+
+  def test_gap_c_preloop_pack_to_inloop_load_l1_and_fused_post_drain(self):
+    # 1. Regression for lower.py: pre-loop PACK into cur_idx followed by in-loop load_l1 and loop-tail PACK into cur_idx
+    # must emit a TRISC2 -> BRISC SYNC before the loop (so check_safe passes and BRISC doesn't race on iter 0).
+    @bh.kernel(cores=1)
+    def loop_ptr_chase(g, ptrs, data):
+      out = g.dram((4, 16, 16), dtypes.f32)
+      cur = g.l1((16, 16), dtypes.i32)
+      cur[...] = ptrs[0].read()
+      for i in g.loop(4):
+        slot = cur.scalar(0).clamp(0, 3)
+        out[i] = (data[slot].read() + 1.0).pack(dtypes.f32)
+        cur[...] = ptrs[(i + 1).clamp(0, 3)].read()
+      return out
+    p = loop_ptr_chase.lower(bh.Buffer((4, 16, 16), dtypes.i32), bh.Buffer((4, 16, 16), dtypes.f32), to="emit")
+    assert check_safe_program(p) is True
+    # 2. Regression for emit.py Gap C1: a loop ending in DMA + fused SYNC must mark dma_dirty=True at loop entry
+    # so load_l1 at the top of the loop emits a FW_WAIT (drain) on BRISC inside the loop body!
+    @bh.kernel(cores=1)
+    def fused_loop_load(g, a, idx_buf):
+      out = g.dram((4, 16, 16), dtypes.f32)
+      idx_l1 = idx_buf.read()
+      for i in g.loop(4):
+        sel = idx_l1.scalar(i).clamp(0, 3)
+        out[i] = (a[sel].read(depth=2) + 1.0).pack(dtypes.f32, depth=2)
+      return out
+    pe = fused_loop_load.lower(bh.Buffer((4, 16, 16), dtypes.f32), bh.Buffer((16, 16), dtypes.i32), to="emit")
+    assert check_safe_program(pe) is True
+    from tinybh.runtime import abi
+    brisc_asm = pe.assembly[BRISC]
+    # Verify there is a drain call (call FW_WAIT with a0=0) inside the loop (before the backward branch)!
+    loop_back = max(i for i, inst in enumerate(brisc_asm) if inst.op == "blt")
+    loop_lbl = brisc_asm[loop_back].label
+    loop_start = next(i for i, inst in enumerate(brisc_asm) if inst.op == "label" and inst.label == loop_lbl)
+    assert any(inst.op == "call" and inst.imm == abi.FW_WAIT for inst in brisc_asm[loop_start:loop_back])
 

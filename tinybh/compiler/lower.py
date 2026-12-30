@@ -845,7 +845,9 @@ def _channels(p):
   idx = ProgramIndex(p.ops)
   loops = {lid for lid, r in idx.loops.items() if r.bound.vmax > 1}
   end_ids = {opener: o.id for opener, o in idx.end_ops.items()}
-  packed = {o.dst[0].id: o for o in p.ops if o.kind == "PACK"}
+  packed: dict[int, list] = defaultdict(list)
+  for o in p.ops:
+    if o.kind == "PACK": packed[o.dst[0].id].append(o)
   pending: dict[int, dict[tuple[int, int], tuple[int, Sync]]] = defaultdict(dict)
 
   def request(before: int, a, b, reason: str, cred: int = 0):
@@ -886,9 +888,8 @@ def _channels(p):
     for k in sorted(sources):
       a = sources[k]
       scope, opposite = _common(a[0].scope, b_op.scope)
-      producer = packed.get(b_val)
-      if (not b_write and b_op.dma and a[0].role == PACK and producer is not None
-          and producer.scope == b_op.scope and a[0].id < producer.id and len(scope) < len(b_op.scope) and loops.isdisjoint(scope)):
+      if (not b_write and b_op.dma and a[0].role == PACK and len(scope) < len(b_op.scope) and loops.isdisjoint(scope)
+          and any(pr.scope == b_op.scope and idx.pos[a[0].id] < idx.pos[pr.id] < idx.pos[b_op.id] for pr in packed.get(b_val, ()))):
         continue
       if not opposite:
         request(b_op.id if scope == b_op.scope else opener_of(b_op.scope[len(scope)]), a, b,

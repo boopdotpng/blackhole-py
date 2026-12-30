@@ -214,7 +214,7 @@ class Emitter(RV32Builder):
     self.elses = {o.arg.opener: idx for idx, o in enumerate(stream) if o.kind == "ELSE"}
     self.staged = {o.scope[-1] for o in stream if o.kind == "SFPU" and self.p.placement[o.dst[0].id].depth == 2}
     self.forwarded = {o.src[0].id for o in stream if o.kind == "DMA" and o.arg == "write"}
-    self.l1_written = {o.dst[0].id for o in stream if o.kind == "DMA" and o.arg == "l1_copy" and o.dst}
+    self.l1_written = {o.dst[0].id for o in stream if o.kind == "DMA" and (o.arg == "l1_copy" or isinstance(o.arg, Multicast)) and o.dst}
     for idx, op in enumerate(stream):
       if op.kind == "RANGE" and (trips := self._mop_trips(op, stream[idx + 1:self.ends[op.id]])) is not None:
         self.math_loops[stream[idx + 1].id] = trips
@@ -249,6 +249,7 @@ class Emitter(RV32Builder):
           if o.kind == "DMA" and o.arg in ("l1_copy", "write") and o.src[0].id in self.l1_written: self._drain_dma()
           post = self._fused_post(o, idx)
           if o.kind == "DMA" and o.arg == "l1_copy":
+            if post is not None and self.forwarded: self._drain_dma()
             args = (post.slot, self.sequence(o, post.slot)[1]) if post else ()
             self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes, *args)
             self.dma_dirty = True
@@ -311,9 +312,17 @@ class Emitter(RV32Builder):
     if optional: forget.update(seen)
     if is_loop: i = self.indices[r.opener] = self.vreg(); self.emit(RInst("li", i, imm=0))
     self.lbl(start)
-    entry_dirty, branch_dirty = self.dma_dirty, False
+    entry_dirty, branch_dirty, bscope = self.dma_dirty, False, o.scope + (o.id,)
     async_ops = [k for k, b in enumerate(body) if b.kind == "DMA" or isinstance(b.arg, RemoteRead)]
-    if is_loop and r.bound.vmax > 1 and async_ops and not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
+    def _uncond_drains(k: int, b) -> bool:
+      if b.scope != bscope: return False
+      if (b.kind == "SCALAR" and isinstance(b.arg, Store)) or (b.kind == "COMM" and not isinstance(b.arg, RemoteRead)): return True
+      if self.signals(b) and b.arg.via != "sem":
+        return not (k > 0 and (body[k - 1].kind == "DMA" or isinstance(body[k - 1].arg, RemoteRead))
+                    and self._fused_post(body[k - 1], lo + k - 1) is b.arg)
+      return False
+    if is_loop and r.bound.vmax > 1 and async_ops and not any(_uncond_drains(k, b) for k, b in enumerate(body) if k > async_ops[-1]):
+      self.dma_dirty = True
     restore_dst, split = o.id in self.staged, self.elses.get(o.id, hi)
     with self.scoped_scalars():
       if r.test is not None: self._branch_false(r.test, end)
