@@ -421,7 +421,7 @@ class TestCompiler:
     for shift in (0, 3, -2):
       tr = bh.kernel(pick, cores=1, shift=shift).build(x, ids).trace
       assert tr.params == (("p", -shift, 7 - shift), ("q", 2, 7), ("r", -1, 4), ("free", -(1 << 31), (1 << 31) - 1))
-      clamps = {id(v): v for o in tr.ops for m in (*o.src, *o.dst) for v in authored_ir._walk(m.offset) if v.op == "clamp"}
+      clamps = {id(v): v for o in tr.ops for m in (*o.src, *o.dst) for v in m.offset.walk() if v.op == "clamp"}
       assert [load_refs(v) != () for v in clamps.values()] == [True]
     with pytest.raises(IndexError, match="axis 0"):
       bh.kernel(lambda g, inp: inp[g.param("p")].read(), cores=1).build(x)

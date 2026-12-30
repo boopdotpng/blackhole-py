@@ -1,6 +1,6 @@
 """Blackhole kernel compiler package: specialization caching and disk binary cache."""
 from __future__ import annotations
-import hashlib, os, pickle, struct, tempfile
+import hashlib, os, pickle, struct
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -32,15 +32,15 @@ def specialization(fn):
 @cache
 def _version() -> bytes:
   root = Path(__file__).resolve().parents[1]
-  files = ("asm", "helpers", "raw", "runtime/abi", "runtime/grid", "runtime/buffer", "autogen/cfg", "autogen/rv32", "autogen/tensix",
-           *(f"compiler/{m}" for m in ("__init__", "ir", "sfpu", "dsl", "trace", "lower", "emit")))
-  existing = [root / f"{name}.py" for name in files if (root / f"{name}.py").exists()]
-  return hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in existing)).digest()
+  files = sorted(p for p in root.rglob("*.py") if p.relative_to(root).parts[0] not in ("tools", "sim", "verify"))
+  return hashlib.sha256(b"".join(hashlib.sha256(p.read_bytes()).digest() for p in files)).digest()
 
-def _key(p: KernelProgram) -> bytes:
-  ops = [(o.id, o.kind, o.src, o.dst, o.arg, o.role, o.scope) for o in p.ops]
-  body = (p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.scratch, p.l1_limit, ops)
-  return hashlib.sha256(_version() + pickle.dumps(body, protocol=5)).digest()
+def _cache_slot(p: KernelProgram) -> tuple[bytes, Path] | None:
+  try:
+    ops = [(o.id, o.kind, o.src, o.dst, o.arg, o.role, o.scope) for o in p.ops]
+    key = hashlib.sha256(_version() + pickle.dumps((p.grid, p.cores, p.inputs, p.outputs, p.params, p.updates, p.scratch, p.l1_limit, ops), protocol=5)).digest()
+    return key, Path(CACHE_DIR) / "kernels" / key.hex()
+  except (OSError, pickle.PickleError, TypeError, RecursionError): return None
 
 def _read(path: Path, key: bytes, p: KernelProgram) -> Program | None:
   with path.open("rb") as f: data = f.read(32 + 4 + PROG_MAX_BYTES + 1)
@@ -51,26 +51,23 @@ def _read(path: Path, key: bytes, p: KernelProgram) -> Program | None:
 def _write(path: Path, key: bytes, binary: Program):
   payload = struct.pack("<I", binary.l1_end) + binary.image
   path.parent.mkdir(parents=True, exist_ok=True)
-  with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-    try:
-      f.write(hashlib.sha256(key + payload).digest() + payload)
-      f.close()
-      os.replace(f.name, path)
-    finally: Path(f.name).unlink(missing_ok=True)
+  tmp = path.with_suffix(f".{os.getpid()}.tmp")
+  try:
+    tmp.write_bytes(hashlib.sha256(key + payload).digest() + payload)
+    os.replace(tmp, path)
+  finally: tmp.unlink(missing_ok=True)
 
 def cache_put(p: KernelProgram, full: KernelProgram) -> KernelProgram:
-  if full.binary is None: return full
-  try: key = _key(p)
-  except (OSError, pickle.PickleError, TypeError, RecursionError): return full
+  if full.binary is None or (slot := _cache_slot(p)) is None: return full
+  key, path = slot
   _images[key] = full.binary
-  try: _write(Path(CACHE_DIR) / "kernels" / key.hex(), key, full.binary)
+  try: _write(path, key, full.binary)
   except OSError: pass
   return full
 
 def cached_emit(p: KernelProgram) -> KernelProgram:
-  try: key = _key(p)
-  except (OSError, pickle.PickleError, TypeError, RecursionError): return p.lower()
-  path = Path(CACHE_DIR) / "kernels" / key.hex()
+  if (slot := _cache_slot(p)) is None: return p.lower()
+  key, path = slot
   if (binary := _images.get(key)) is None:
     try: binary = _read(path, key, p)
     except OSError: pass

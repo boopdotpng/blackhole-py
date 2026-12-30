@@ -664,8 +664,12 @@ def emit_collective(e, o):
       def prep():
         if not (src.id in e.p.placement and dst.id in e.p.placement and e.p.placement[src.id].at == e.p.placement[dst.id].at
                 and src.offset is val(0) and e.p.placement[src.id].depth == 1):
-          e.fw.send(e.ld(ZERO, abi.CORE_NOC), e.address(dst), e.address(src), dst.nbytes)
-          e.fw.drain()
+          if dst.nbytes > 128: e.fw.send(e.ld(ZERO, abi.CORE_NOC), e.address(dst), e.address(src), dst.nbytes); e.fw.drain()
+          elif dst.nbytes > 0:
+            d, s = e.op("mv", e.address(dst)), e.op("mv", e.address(src))
+            with e.countdown(dst.nbytes, step=4):
+              e.st(d, e.ld(s, 0), 0); e.emit(RInst("addi", s, s, imm=4)); e.emit(RInst("addi", d, d, imm=4))
+            e.fence()
         return e.address(dst), dst.nbytes
       _fanin_bcast(e, g, flag, seq, prepare=prep)
     case Send() as s:
