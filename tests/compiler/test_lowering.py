@@ -12,7 +12,6 @@ from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
 from tinybh.compiler import dsl as authored_ir
 from tinybh.compiler.dsl import Graph
-from tinybh.compiler.trace import lower_authored
 from tinybh.compiler.emit import Emitter, check_words
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Lanes, MemRef, Row, Scalar, TX, Val, alu, load_refs, node, op_load_refs, param, val
 from tinybh.compiler.lower import pack_plan, pass_cost
@@ -40,11 +39,7 @@ def _add(g, x, y):
   return out
 
 
-def _roundtrip(kernel):
-  tr = kernel.lower(to="trace")
-  text = tr.summary()
-  assert lower_authored(kernel.authored).summary() == text
-  return text
+def _roundtrip(kernel): return kernel.lower(to="trace").summary()
 
 
 class TestCompiler:

@@ -100,20 +100,6 @@ class Branch:
   other: list[Expr | Loop | Branch] | None = None
 
 
-@dataclass(frozen=True)
-class AuthoredProgram:
-  """High-level traced kernel representation produced by `Graph._build` before lowering to IR."""
-  name: str
-  grid: Grid
-  cores: int
-  inputs: tuple[Memory, ...]
-  outputs: tuple[Memory, ...]
-  body: tuple[Expr | Loop | Branch, ...]
-  nodes: dict[int, Expr]  # pure math by result id, each with the scope of the block that wrote it
-  scopes: dict[int, int]
-  params: tuple[tuple[str, int, int], ...] = ()
-
-
 _REF_ATTRS = frozenset((
   "id", "space", "tiles", "dtype", "shape", "rows", "face", "faces", "nbytes",
   "valid", "row_major", "offset", "pitch", "row_pitch", "block", "signature",
@@ -827,7 +813,6 @@ class Sfpu:
     raise AttributeError(name)
 
 
-_Sfpu = Sfpu
 sfpu_ops = Sfpu()
 
 
@@ -1231,15 +1216,15 @@ class Graph:
     with self._block(b.other, b.scopes[1], ~b.pred): yield
 
   def _build(self, *outputs):
+    from .trace import lower_graph
     if any(not isinstance(x, Memory) or x.g is not self for x in outputs): raise ValueError("return this graph's L1 or DRAM outputs")
     if self._depth: raise ValueError("unclosed region")
     mem_outputs: tuple[Memory, ...] = (tuple(x for x in outputs if isinstance(x, Memory)) if outputs else
                                        tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram" and isinstance(e.dst, Memory)))
-    return BuiltKernel(AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), mem_outputs, tuple(self.body),
-                                       dict(self.nodes), dict(self.scopes), tuple(self.params)), self.workers)
+    return BuiltKernel(lower_graph(self, mem_outputs), self.workers)
 
 
-def _launch(k, args, kwargs, run):
+def _launch(run):
   if (graph := _capture.get()) is not None: return run(graph)
   graph = Queue()
   graph._eager = True
@@ -1272,7 +1257,7 @@ class _Launch:
     return self.lower(*args, to="place", **kw).cycles(params=params)
   def __call__(self, *args: Any, **scalars: Any) -> Any:
     """Launch this kernel eagerly (or record it into the active `@bh.jit`/`Queue.capture` queue) and return its output buffer(s)."""
-    return _launch(self, args, scalars, lambda graph: self._enqueue(graph, args, scalars, False))
+    return _launch(lambda graph: self._enqueue(graph, args, scalars, False))
   def enqueue(self, graph: Queue, /, *args: Any, timed: bool = False, **scalars: Any) -> Any:
     """Enqueue this kernel onto an explicit `Queue`."""
     return self._enqueue(graph, args, scalars, timed)
@@ -1285,10 +1270,8 @@ class BuiltKernel(_Launch):
   There is no Python function to re-trace or introspect. Pass None for an input
   the builder received as None; it is not part of the launch ABI.
   """
-  def __init__(self, ap: AuthoredProgram, workers: int | Workers | None):
-    from .trace import lower_authored
-    self.authored, self.cores, self.__name__ = ap, workers, ap.name
-    self.trace = lower_authored(ap)
+  def __init__(self, trace: KernelProgram, workers: int | Workers | None):
+    self.trace, self.cores, self.__name__ = trace, workers, trace.name
     self._cache: dict[tuple[str, int], KernelProgram] = {}
 
   def _inputs(self, args: tuple[Any, ...]) -> list[Any]:

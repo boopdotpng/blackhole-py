@@ -175,6 +175,125 @@ def record_x280(device: str, stats: dict[str, Any], ring: list[dict[str, Any]]):
   _X280[device] = {"stats": dict(stats), "ring": list(ring)}
 
 
+def _fmt_op(p, o, *, color: bool = False, show_role: bool = True) -> str | None:
+  from tinybh.compiler.ir import ROLES
+  from tinybh.helpers import colored
+  c = (lambda s, col: colored(s, col) if color and col else s)
+  role_col = ("CYAN", "MAGENTA", "BLUE", "GREEN", "YELLOW")
+  ind = "  " * len(o.scope)
+  if o.kind == "SYNC":
+    s = o.arg
+    meta = [x for x in (f"sem{s.slot}" if s.via == "sem" else "L1 counter" if s.via else "", f"credits={s.credits}" if s.credits else "") if x]
+    rsn = "" if s.reason == "dataflow" else f" {s.reason}"
+    txt = f"{ROLES[s.src]} -> {ROLES[s.dst]}{rsn}" + (f" ({', '.join(meta)})" if meta else "")
+    return f"      {c('SYNC  ', 'YELLOW')}  {ind}{c(txt, 'YELLOW')}" if show_role else f"  {ind}{c(f'SYNC {txt}', 'YELLOW')}"
+  if o.kind == "RANGE":
+    a = o.arg
+    carry = f"  carry ({', '.join(f'{y}={x}' for x, y in zip(o.src, o.dst))})" if o.dst else ""
+    test = f" while {a.test}" if a.test is not None else ""
+    hdr = c(f"for {a.index} in {a.bound}{test}:", "MAGENTA")
+    return f"  {c(f'{o.id:2}', 'BLACK')}  {c('LOOP  ', 'MAGENTA')}  {ind}{hdr}{carry}" if show_role else f"  {ind}{hdr}{carry}"
+  if o.kind == "IF":
+    hdr = c(f"if {o.arg.bound}:", "MAGENTA")
+    return f"  {c(f'{o.id:2}', 'BLACK')}  {c('IF    ', 'MAGENTA')}  {ind}{hdr}" if show_role else f"  {ind}{hdr}"
+  if o.kind == "ELSE":
+    yld = f"  yield {', '.join(map(str, o.src))}" if o.src else ""
+    return f"      {c('ELSE  ', 'MAGENTA')}  {ind}{c('else:', 'MAGENTA')}{yld}" if show_role else f"  {ind}{c('else:', 'MAGENTA')}{yld}"
+  if o.kind == "END":
+    if not (o.dst or o.src): return None
+    rhs = f" ({', '.join(map(str, o.src))})" if o.src else ""
+    lhs = f" -> {', '.join(map(str, o.dst))}" if o.dst else ""
+    return f"      {c('END   ', 'BLACK')}  {ind}{c(f'end{rhs}{lhs}', 'BLACK')}" if show_role else f"  {ind}{c(f'end{rhs}{lhs}', 'BLACK')}"
+  rtag = c(f"{ROLES[o.role]:6}", role_col[o.role]) if o.role is not None else "      "
+  lhs = (", ".join(map(str, o.dst)) + " = ") if o.dst else ""
+  args = ", ".join(map(str, o.src))
+  arg = "" if o.arg is None else f" {o.arg}"
+  if o.kind == "UNPACK":
+    if arg.startswith(" unpack "): arg = arg[7:]
+    if o.dst and o.dst[0].space in ("A", "B"): arg += f" -> Src{o.dst[0].space}"
+    elif o.dst and o.dst[0].space == "Dst": arg += " -> Dst"
+  elif o.kind == "PACK" and arg.startswith(" pack "): arg = arg[5:]
+  if o.kind == "SFPU" and " SFPU instructions)" in arg: arg = arg.replace(" SFPU instructions)", " ops)")
+  ring = ""
+  if p.placement and o.dst and (slot := p.placement.get(o.dst[0].id)) is not None and ((o.dma and o.dst[0].space == "L1") or slot.depth > 1):
+    ring = "  " + c(f"[{o.dst[0].space} depth={slot.depth}]", "BLACK")
+  kind_col = "CYAN" if o.kind in ("DMA", "COMM") else "GREEN" if o.kind in ("FPU", "SFPU") else "BLUE" if o.kind == "UNPACK" else "YELLOW" if o.kind == "PACK" else None
+  body = f"{lhs}{c(o.kind, kind_col)}({args}){c(arg, 'BLACK') if o.kind == 'DMA' else arg}{ring}"
+  return f"  {c(f'{o.id:2}', 'BLACK')}  {rtag}  {ind}{body}" if show_role else f"  {ind}{body}"
+
+
+def format_program(p, *, color: bool = True) -> str:
+  """Format a compact summary of a `KernelProgram`'s ops, streams, ring depths, syncs, and loop notes."""
+  from tinybh.compiler.ir import ROLES
+  from tinybh.helpers import colored
+  c = (lambda s, col: colored(s, col) if color and col else s)
+  role_col = ("CYAN", "MAGENTA", "BLUE", "GREEN", "YELLOW")
+  lines = [f"{c(p.name, 'WHITE')} ({p.cores}c, {p.stage})"]
+  if p.stage == "streams" and p.streams is not None:
+    for r, stream in enumerate(p.streams):
+      lines.append(f"{c(f'[{ROLES[r]}]', role_col[r])} {c(f'({len(stream)} ops)', 'BLACK')}")
+      if not stream: lines.append(c("  (idle)", "BLACK"))
+      else:
+        for o in stream:
+          if (line := _fmt_op(p, o, color=color, show_role=False)) is not None: lines.append(line)
+    return "\n".join(lines)
+  for o in p.ops:
+    if (line := _fmt_op(p, o, color=color, show_role=True)) is not None: lines.append(line)
+  if p.lowering_notes:
+    for n in p.lowering_notes: lines.append(c(f"  note: {n}", "YELLOW"))
+  if p.notes:
+    for o in p.ops:
+      if o.kind != "RANGE": continue
+      parts = [(ROLES[role], "; ".join(notes[o.id])) for role, notes in enumerate(p.notes) if o.id in notes]
+      if parts:
+        bound = o.arg.bound if o.arg.test is None else f"<= {o.arg.bound} while {o.arg.test}"
+        lines.append(c(f"  loop #{o.id} ({bound}):", "BLACK"))
+        for rname, txt in parts: lines.append(c(f"    {rname:6}  {txt}", "BLACK"))
+  if p.binary and not color:
+    lines.append(f"{len(p.binary.image)} B image, {p.binary.ctrl} B control, L1 through {p.binary.l1_end:#x}")
+  return "\n".join(lines)
+
+
+def dispatch_label(name: str, cores: int, p=None) -> str:
+  """Format kernel name with dispatch suffix (`name_1`, `name_140`, or `name_14x10` for 2D `core.x`/`core.y` kernels)."""
+  if cores <= 0: return name
+  if p is not None and cores > 1:
+    from tinybh.compiler.ir import _iter_vals
+    found, seen = set(), set()
+    def walk(v):
+      if id(v) in seen: return
+      seen.add(id(v))
+      if v.op == "special" and isinstance(v.arg, str): found.add(v.arg)
+      for s in v.src: walk(s)
+    for o in (p.trace or p).ops:
+      for r in (*o.src, *o.dst): walk(r.offset)
+      for v in _iter_vals(o.arg): walk(v)
+    if {"x", "y"} <= found:
+      rows = min(cores, p.grid.rows)
+      return f"{name}_{(cores + rows - 1) // rows}x{rows}"
+  return f"{name}_{cores}"
+
+
+def format_precision(p) -> str:
+  """Format a colorized precision tag (`precision: 0.00b` / `precision: 16.00b off`) for `DEBUG` output."""
+  from tinybh.helpers import colored
+  prec = p.precision()
+  if prec.hazards: return colored(f"precision: {prec.bits_off:.2f}b off ({len(prec.hazards)} hazard)", "RED")
+  if prec.bits_off > 0: return colored(f"precision: {prec.bits_off:.2f}b off", "YELLOW")
+  return colored(f"precision: {prec.bits_off:.2f}b", "GREEN")
+
+
+def debug_print(p, *, runtime: bool = False) -> None:
+  from tinybh.helpers import DEBUG, colored
+  lvl, b = int(DEBUG.value), p.binary
+  if b is None or (lvl == 1 and runtime): return
+  print(f"{colored(f'{dispatch_label(p.name, p.cores, p):<22}', 'WHITE')}  {format_precision(p)}")
+  if lvl == 2: print("\n".join(format_program(p, color=True).splitlines()[1:]))
+  if lvl >= 3:
+    from tinybh.tools.disasm import format_disasm
+    print(format_disasm(b.image, color=True, fold_cfg=lvl < 4))
+
+
 def trace_queue_start(queue) -> dict[Any, Any]:
   from tinybh.tools.oob import OobProfiler
   profs = {}
@@ -203,7 +322,6 @@ def trace_queue_finish(queue, oob_profs: dict[Any, Any]) -> None:
         f"{us / 1000:6.2f} ms" if us >= 1000 else f"{us:6.1f} us", "RED" if us >= 10_000 else "YELLOW" if us >= 1000 else "GREEN")
       if prog is not None:
         if (meta := queue._debug_meta.get(prog.pid)) is None:
-          from tinybh.compiler.ir import dispatch_label, format_precision
           kp = queue._kernels.get(prog.pid)
           meta = queue._debug_meta[prog.pid] = (dispatch_label(op.name, cores, kp), format_precision(kp) if kp is not None else "")
         lbl, prec_s = meta

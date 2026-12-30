@@ -318,32 +318,13 @@ class Card:
 
   def x280_stats(self) -> dict[str, Any]:
     """Read live X280 dispatch, copy, sampler, and cycle-breakdown counters directly from coherent L3."""
-    raw = bytes(self._x280_win.mv[abi.X280_STATS_OFF:abi.X280_STATS_OFF + 208])
-    u32s = struct.unpack_from("<12I", raw, 0)
-    u64s = struct.unpack_from("<6Q", raw, 48)
-    traps = struct.unpack_from("<12Q", raw, 96)
-    s_rd, s_cmp = struct.unpack_from("<2Q", raw, 192)
-    return {
-      "cp_work_done": u32s[0], "cp_prog_count": u32s[1], "cp_code_gen": u32s[2],
-      "cp_exec_count": u32s[3], "dma_copy_count": u32s[4], "cpu_call_count": u32s[5],
-      "khz": u32s[6], "n_workers": u32s[7], "n_banks": u32s[8], "prof_head": u32s[9],
-      "prof_enable": u32s[10], "last_sample_tok": u32s[11],
-      "cp_launch_us": u64s[0] / 50.0, "cp_wait_us": u64s[1] / 50.0, "cp_code_us": u64s[2] / 50.0,
-      "dma_bytes": u64s[3], "dma_us": u64s[4] / 50.0, "cpu_call_us": u64s[5] / 50.0,
-      "sample_read_us": s_rd / 50.0, "sample_compute_us": s_cmp / 50.0,
-      "traps": [(traps[i], traps[4 + i], traps[8 + i]) for i in range(4)],
-    }
+    from tinybh.tools.oob import x280_stats
+    return x280_stats(self)
 
   def x280_profile(self, limit:int=256) -> list[dict[str, int | float]]:
     """Read recent hardware profiler events recorded by X280 (20 ns mtime resolution)."""
-    head = int(self._x280_win.view(abi.X280_STATS_OFF + 36, 4, fmt="I").mv[0])
-    n = min(head, abi.X280_PROF_CAP, limit)
-    out = []
-    for k in range(head - n, head):
-      off = abi.X280_PROF_OFF + (k % abi.X280_PROF_CAP) * 32
-      t0, t1, seq, op, aux0, aux1 = struct.unpack_from("<QQIIII", self._x280_win.mv, off)
-      out.append({"seq": seq, "opcode": op, "start_us": t0 / 50.0, "dur_us": (t1 - t0) / 50.0, "aux0": aux0, "aux1": aux1})
-    return out
+    from tinybh.tools.oob import x280_profile
+    return x280_profile(self, limit=limit)
 
   def _boot_workers(self):
     from tinybh.autogen.rv32 import jal as _jal
@@ -619,40 +600,8 @@ class Card:
 
   def hang_report(self, *, max_workers:int=8) -> str:
     """Inspect X280 and worker L1 status registers to format a diagnostic hang report."""
-    errors = 0
-    def read(core, addr:int) -> int|None:
-      nonlocal errors
-      try: return int(self.read32(core, addr))
-      except Exception:
-        errors += 1
-        return None
-    def fmt(v): return "?" if v is None else str(v) if v < 10 else hex(v)
-    def fields(st): return " ".join(f"{k}={fmt(v)}" for k, v in st.items())
-    lines = ["Blackhole hang snapshot"]
-    hdr = self._x280_win.view(abi.X280_CTRL_OFF, 0x30, fmt="I").mv
-    st = self.x280_stats()
-    cols = [hex(int(self._x280_win.view(abi.X280_COL_DONE_OFF + 16 * i, 4, fmt="I").mv[0])) for i in range(self.grid.cols)]
-    lines += [f"  X280 {abi.X280_TILE} WPTR={hdr[0]} RPTR={hdr[1]} READY={hdr[8]} timeline={self.tl[0]}/{self.tl[1]}",
-              f"  exec={st['cp_exec_count']} work_done={st['cp_work_done']} copies={st['dma_copy_count']} bytes={st['dma_bytes']}",
-              f"  col_done: {' '.join(cols)} traps={st['traps']}"]
-    status = (("WORK_READY", abi.WORK_READY), ("STEP_EPOCH", abi.STEP_EPOCH), ("NCRISC_GO", abi.NCRISC_GO),
-              ("TRISC_BOOT", abi.TRISC_BOOT), ("SOFT_RESET", SOFT_RESET))
-    idle, stuck, unknown = 0, [], []
-    for core in self.workers:
-      st = {k: read(core, a) for k, a in status}
-      if st["WORK_READY"] == 0 or st["STEP_EPOCH"] or st["NCRISC_GO"] or st["TRISC_BOOT"] == 0 or st["SOFT_RESET"]: stuck.append((core, st))
-      elif None in st.values(): unknown.append(core)
-      else: idle += 1
-    lines.append(f"  workers: {idle} idle, {len(stuck)} stuck, {len(unknown)} unknown")
-    if unknown: lines.append("  unreadable: " + ", ".join(map(str, unknown)))
-    for core, st in stuck[:max(0, max_workers)]:
-      before = errors
-      cb = [f"{a:#x}={fmt(v)}" for a in range(abi.KERNEL_CTRL, abi.KERNEL_CTRL + 0x100, 4) if (v := read(core, a))]
-      if errors > before: cb.append(f"{errors - before} unreadable")
-      lines += [f"  {core} {fields(st)}", "    CB: " + (" ".join(cb) or "all zero")]
-    if len(stuck) > max_workers: lines.append("  other stuck: " + ", ".join(str(c) for c, _ in stuck[max_workers:]))
-    if errors: lines.append(f"  {errors} read errors (?)")
-    return "\n".join(lines)
+    from tinybh.tools.oob import hang_report
+    return hang_report(self, max_workers=max_workers)
 
   def on_hang(self):
     """Collect a hang snapshot and raise `RuntimeError` when a device wait times out."""
