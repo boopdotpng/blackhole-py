@@ -102,7 +102,8 @@ def test_control_flow_and_dsl_features(card):
     with g.when(sel == 1): acc[...] = x[0] * 2.0
     with g.otherwise(): acc[...] = x[0] * -1.0
     for i in g.loop(2):
-      chunk = x[1 + i * 2:3 + i * 2].view(1, 2, 16, 16).view(2, 16, 16)
+      start = 1 + i * 2
+      chunk = x[start:start + 2].view(1, 2, 16, 16).view(2, 16, 16)
       for j in range(2): chunk[j].pack(to=acc, add=True)
     x[5].pack(to=acc, add=True)
     x[6].pack(to=acc, add=True)
@@ -260,8 +261,12 @@ def test_reuse_and_dst_rotation_codegen():
 def test_branch_swap_feedback_and_rv32_codegen():
   p = lower(branch, bh.Buffer((4, 16, 16), dtypes.f32, l1=True), trips=4099)
   assert not any(o.kind == "SFPU" and o.arg.kind == "copy" for o in p.ops)
-  assert not any(i.op == "sw" for i in inner_loop(p.assembly[MATH])) and not any(w.op == O.REPLAY for w in tx(inner_loop(p.assembly[MATH])))
-  assert sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in lower(swap, bh.Buffer((8, 16, 16), l1=True), trips=4097).ops) == 3
+  body = inner_loop(p.assembly[MATH])
+  assert any(i.op == "bne" for i in body) and not any(i.op in ("sw", "sltiu") for i in body)
+  assert not any(w.writes_cfg or w.op == O.REPLAY for w in tx(body))
+  moves = lower(swap, bh.Buffer((8, 16, 16), l1=True), trips=4097)
+  assert sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in moves.ops) == 3
+  assert sum(w.op == O.MOP for w in tx(inner_loop(moves.assembly[MATH]))) == 1
 
   for faces in (1, 4, 8):
     pr = lower(roundtrip, bh.Buffer((faces, 16, 16), dtypes.f32, l1=True), trips=4096)

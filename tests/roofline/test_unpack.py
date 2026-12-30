@@ -25,10 +25,10 @@ def _make_data(rng, dtype, shape):
   # Direct L1 -> Dst (32-bit exact copy)
   (dtypes.f32, 1, 10.0), (dtypes.f32, 3, 27.0), (dtypes.f32, 4, 36.0), (dtypes.f32, 8, 71.0), (dtypes.f32, 16, 142.0),
   (dtypes.i32, 16, 142.0), (dtypes.u32, 16, 142.0),
-  # Narrow L1 -> SrcA -> MOVA2D -> Dst32b
+  # Narrow L1 -> SrcA -> MOVA2D or ELWADD -> Dst32b
   (dtypes.bf16, 1, 5.5), (dtypes.bf16, 3, 14.5), (dtypes.bf16, 4, 19.0),
-  (dtypes.f16, 4, 125.0),
-  (dtypes.fp8e4m3, 4, 125.0),
+  (dtypes.f16, 4, 19.0),
+  (dtypes.fp8e4m3, 4, 10.0),
 ], ids=lambda v: v.name if isinstance(v, DType) else str(v))
 def test_unpack_tiled(card, dtype, faces, limit):
   data, ref = _make_data(np.random.default_rng(263 + faces), dtype, (faces, 16, 16))
@@ -59,10 +59,10 @@ def test_unpack_short_faces(card, rows, limit):
 
 @hw
 @pytest.mark.parametrize("dtype,shape,limit", [
-  (dtypes.f32, (32, 32), 175.0), (dtypes.f32, (16, 64), 175.0), (dtypes.f32, (1, 64), 10.0),
-  (dtypes.i32, (32, 32), 175.0), (dtypes.u32, (32, 32), 175.0),
-  (dtypes.bf16, (32, 32), 175.0), (dtypes.f16, (32, 32), 175.0), (dtypes.fp8e4m3, (32, 32), 175.0),
-  (dtypes.f32, (8, 32), 68.0),
+  (dtypes.f32, (32, 32), 145.0), (dtypes.f32, (16, 64), 145.0), (dtypes.f32, (1, 64), 10.0),
+  (dtypes.i32, (32, 32), 145.0), (dtypes.u32, (32, 32), 145.0),
+  (dtypes.bf16, (32, 32), 145.0), (dtypes.f16, (32, 32), 145.0), (dtypes.fp8e4m3, (32, 32), 19.0),
+  (dtypes.f32, (8, 32), 40.0),
 ], ids=lambda v: v.name if isinstance(v, DType) else f"{v[0]}x{v[1]}" if isinstance(v, tuple) else str(v))
 def test_unpack_row_major(card, dtype, shape, limit):
   h, w = shape
@@ -77,7 +77,7 @@ def test_unpack_row_major(card, dtype, shape, limit):
 
 @hw
 @pytest.mark.parametrize("dtype,limit", [
-  (dtypes.bf16, 20.0), (dtypes.f16, 125.0), (dtypes.f32, 38.0), (dtypes.fp8e4m3, 125.0),
+  (dtypes.bf16, 20.0), (dtypes.f16, 19.0), (dtypes.f32, 38.0), (dtypes.fp8e4m3, 10.0),
 ], ids=lambda v: v.name if isinstance(v, DType) else str(v))
 def test_unpack_transpose(card, dtype, limit):
   x = np.random.default_rng(19).integers(-8, 9, (4, 16, 16)).astype(np.float32) / 8
@@ -101,20 +101,20 @@ def test_unpack_pitch_and_widen_mad(card):
   for dt in (dtypes.f16, dtypes.fp8e4m3):
     data, ref = encode_dtype(x[:4] / 2, dt)
     profile(card, f"unpack widen+MAD {dt.name}", reload, dt, (data,), ref * 2 + 1, 4096,
-            Steady(max(4 * dtype_face_bytes(dt) / L1_BW, 32 * 3), 155.0), op=lambda v: v * 2.0 + 1.0)
+            Steady(max(4 * dtype_face_bytes(dt) / L1_BW, 32 * 3), 125.0), op=lambda v: v * 2.0 + 1.0)
 
 
 @hw
 def test_unpack_movb2d_and_fpu_bcast(card):
-  """Unpacker 1 (SrcB) -> MOVB2D -> Dst32b hardware row/col/scalar broadcasts."""
+  """Unpacker 1 (SrcB) -> MOVB2D or ELWADD -> Dst32b hardware row/col/scalar broadcasts."""
   x4 = np.random.default_rng(277).integers(-8, 9, (4, 16, 16)).astype(np.float32) / 4
   for name, dt, raw_in, fn, ref, floor, lim in [
     ("movb2d bcast row bf16", dtypes.bf16, x4, lambda v: v.bcast(row=7), np.broadcast_to(x4[:, 7:8, :], x4.shape), 16.0, 19.5),
     ("movb2d bcast col bf16", dtypes.bf16, x4, lambda v: v.bcast(col=0), np.broadcast_to(x4[..., :1], x4.shape), 16.0, 19.5),
     ("movb2d bcast scalar bf16", dtypes.bf16, x4, lambda v: v.bcast(row=3, col=0), np.broadcast_to(x4[:, 3:4, :1], x4.shape), 16.0, 19.5),
     ("movb2d expand 1r bf16", dtypes.bf16, x4[:1, :1], lambda v: v.bcast(row=0), np.broadcast_to(x4[:1, :1], (1, 16, 16)), 2.0, 5.0),
-    ("movb2d bcast row f16", dtypes.f16, x4, lambda v: v.bcast(row=0), np.broadcast_to(x4[:, :1, :], x4.shape), 16.0, 125.0),
-    ("movb2d bcast scalar fp8", dtypes.fp8e4m3, x4, lambda v: v.bcast(row=0, col=0), np.broadcast_to(x4[:, :1, :1], x4.shape), 8.0, 125.0),
+    ("fpu bcast row f16", dtypes.f16, x4, lambda v: v.bcast(row=0), np.broadcast_to(x4[:, :1, :], x4.shape), 16.0, 19.0),
+    ("fpu bcast scalar fp8", dtypes.fp8e4m3, x4, lambda v: v.bcast(row=0, col=0), np.broadcast_to(x4[:, :1, :1], x4.shape), 8.0, 10.0),
   ]:
     data, _ = encode_dtype(raw_in, dt)
     profile(card, name, reload, dt, (data,), ref, 4096, Steady(floor, lim), load=fn)
@@ -134,11 +134,11 @@ def test_unpack_and_widen_codegen(dtype):
   else:
     code = p.assembly[MATH]
     math = tx(inner_loop(code))
+    assert math == [tt.MOP(template=1)]
     if dtype in (dtypes.f16, dtypes.fp8e4m3):
-      assert [w.addr_mod for w in math if w.op == O.MOVA2D] == [1] * 7 + [2]
-      assert tt.SETRWC(release=1) in math and tt.MOP(template=1) in math
+      assert body[-1] == tt.UNPACR_NOP(unpacker=1, set_dvalid=1, stall_own_bank=1, mode=1)
+      assert mop_config(code)[5] == tt.ELWADD(addr_mod=2, release=3)
     else:
-      assert math == [tt.MOP(template=1)]
       outer, inner, _, release, _, move, _, last, other = mop_config(code)
       assert (outer, inner) == (1, 8) and release == tt.SETRWC(release=1)
       assert move == tt.MOVA2D(rows=2, addr_mod=1) and last == tt.MOVA2D(rows=2, addr_mod=2) and other == last

@@ -434,7 +434,7 @@ def _dot(g, a, b, phases):
 
 
 def _causal(qt, kt):
-  return (qt == kt) & (bh.lane_row() < bh.lane_col())
+  return (bh.splat(qt == kt, shape=(16, 16)) != 0) & (bh.lane_row() < bh.lane_col())
 
 
 def attn_fwd(g, q, k, v, *, phases=3):
@@ -510,8 +510,7 @@ def attn_bwd_dkv(g, q, k, v, do, lse, delta, *, phases=3):
 
 
 def _qk(g, q, k, phases):
-  for d, s in g.loop(4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))): s.next(acc=s.acc + q[:, d].matmul(k[:, d], T=True, fidelity=phases))
-  return s.acc
+  return sum(q[:, d].matmul(k[:, d], T=True, fidelity=phases) for d in range(4))
 
 
 def _mask_diagonal(scores):
@@ -602,8 +601,8 @@ def attn_bwd_blocked(g, q, k, v, o, do, lse, cos, sin, *, phases=3):
             prob.T.pack(to=pt[i], round=False)
             ds[kb, i].T.pack(to=dst[i], round=False)
           for weights, x, target in ((pt, grad, av), (dst, query, ak)):
-            for i, s in g.loop(4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))): s.next(acc=s.acc + weights[i].matmul(x[i], fidelity=phases))
-            s.acc.pack(to=target[kb], add=(j > 0) | (kb < qb))
+            acc = sum(weights[i].matmul(x[i], fidelity=phases) for i in range(4))
+            acc.pack(to=target[kb], add=(j > 0) | (kb < qb))
         for d, res in g.loop(qt + 4, carry=dict(acc=bh.zeros((4, 4, 16, 16)))):
           res.next(acc=res.acc + ds[d // 4, :, d % 4].matmul(keys[d], fidelity=phases))
         dx = res.acc.pack().view(4, 2, 2, 16, 16)

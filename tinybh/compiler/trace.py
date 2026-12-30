@@ -350,15 +350,26 @@ class _Tracer:
   @staticmethod
   def key(x, transpose): return x.id, id(x.offset), x.pitch, x.signature, transpose
 
+  def _widen(self, x, out, *, transpose=False, bcast=0, row=0):
+    narrow = x.dtype in (dtypes.f16, dtypes.fp8e4m3)
+    src = self._unpack(x, "B" if bcast else "A", transpose)
+    dst = self._like(out, "Dst", dtype=dtypes.f32)
+    # ELWADD rebiases 5-bit exponents in hardware; MOV[A/B]2D needs a separate SFPU pass.
+    # ELWADD only broadcasts row zero and matrix ops require unmasked faces.
+    if narrow and not row and not x.valid:
+      zero = self._emit("UNPACK", (), (self._like(dst, "A" if bcast else "B", dtype=dtypes.f16),), "zero", UNPACK)
+      return self._emit("FPU", (src, zero) if bcast else (zero, src), (dst,), Matrix("add", 1, bcast), MATH)
+    move = Matrix("widen_b" if bcast else "widen", bcast=bcast, row=row)
+    v = self._emit("FPU", (src,), (dst,), move, MATH)
+    return self._lane((v,), sfpu.LParam(0) * (2.0 ** (127 - 15))) if narrow else v
+
   def _math(self, x):
     v = self._value(x)
     if x.space != "L1": return v
     if (key := self.key(v, x.transpose)) in self.invariant_loads: return self.invariant_loads[key]
     if key not in self.loads:
       if not x.transpose and v.dtype in (dtypes.f32, dtypes.i32, dtypes.u32): ld = self._unpack(v, "Dst")
-      else:
-        ld = self._emit("FPU", (self._unpack(v, "A", x.transpose),), (self._like(v, "Dst", dtype=dtypes.f32),), Matrix("widen"), MATH)
-        if v.dtype in (dtypes.f16, dtypes.fp8e4m3): ld = self._lane((ld,), sfpu.LParam(0) * (2.0 ** (127 - 15)))
+      else: ld = self._widen(v, v, transpose=x.transpose)
       self.loads[key] = ld
     return self.loads[key]
 
@@ -539,9 +550,7 @@ class _Tracer:
         if self._fpu_bcast(e):
           x = self._value(src[0])
           if row is not None and (type(row) is not int or not 0 <= row < x.rows): raise IndexError("broadcast row outside face")
-          v = self._emit("FPU", (self._unpack(x, "B"),), (self._like(out, "Dst", dtype=dtypes.f32),),
-                         Matrix("widen_b", None, (2 if row is not None else 0) | (1 if col == 0 else 0), row or 0), MATH)
-          return self._lane((v,), sfpu.LParam(0) * (2.0 ** (127 - 15))) if x.dtype in (dtypes.f16, dtypes.fp8e4m3) else v
+          return self._widen(x, out, bcast=2 * (row is not None) + (col == 0), row=row or 0)
         x = self._math(src[0])
         if x.dtype is not dtypes.f32 or x.valid: raise TypeError("broadcast requires an unpadded FP32 Dst value")
         if row is not None and (type(row) is not int or not 0 <= row < x.rows): raise IndexError("broadcast row outside face")

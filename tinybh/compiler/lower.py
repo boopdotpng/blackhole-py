@@ -36,6 +36,7 @@ class UnpackPlan(InstPlan):
   source: DType
   target: DType
   unit: int = 0
+  invariant: int = 0  # Prefix length for repeated reads at a fixed address.
 
 @dataclass(frozen=True, repr=False, kw_only=True)
 class PackPlan(InstPlan):
@@ -81,11 +82,12 @@ class SfpuPlan(InstPlan):
 def _unpack_plan(op) -> UnpackPlan:
   if not op.src:
     (y,) = op.dst
-    if op.arg != "ones" or y.space != "B": raise ValueError("expected a SrcB ones fill")
-    up, f = cfg.UNPACK[1], cfg.DTYPE_FMT[fmt(y.dtype)]
+    if op.arg not in ("zero", "ones") or y.space not in ("A", "B"): raise ValueError("expected a source bank fill")
+    unit = int(y.space == "B")
+    up, f = cfg.UNPACK[unit], cfg.DTYPE_FMT[fmt(y.dtype)]
     sets = (up.in_fmt(f.l1_fmt), up.out_fmt(f.l1_fmt), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](f.l1_fmt), up.lf8_e4m3(f.lf8_e4m3))
-    return UnpackPlan(op.arg, cfg=sets, body=(tt.UNPACR_NOP(unpacker=1, set_dvalid=1, stall_own_bank=1, fill_neg_inf=2, mode=1),),
-                      source=y.dtype, target=y.dtype, unit=1)
+    fill = tt.UNPACR_NOP(unpacker=unit, set_dvalid=1, stall_own_bank=1, fill_neg_inf=2 if op.arg == "ones" else 0, mode=1)
+    return UnpackPlan(op.arg, cfg=sets, body=(fill,), source=y.dtype, target=y.dtype, unit=unit)
   x, y = op.src[0], op.dst[0]
   if fmt(x.dtype) not in cfg.DTYPE_FMT: raise TypeError(f"unsupported unpack format {x.dtype}")
   target_dt = dtypes.tf32 if y.space != "Dst" and x.dtype is dtypes.f32 else x.dtype
@@ -93,10 +95,14 @@ def _unpack_plan(op) -> UnpackPlan:
   up, adc, f = cfg.UNPACK[unit], (tt.Adc.UNPACK0, tt.Adc.UNPACK1)[unit], cfg.DTYPE_FMT[fmt(x.dtype)]
   target = cfg.DF.TF32 if target_dt is dtypes.tf32 else cfg.DTYPE_FMT[fmt(target_dt)].l1_fmt
   size, nc = (2 if target in (cfg.DF.FLOAT16, cfg.DF.FLOAT16_B) else f.itemsize), (x.face_grid[-1] if x.row_major else 1)
-  if rm_2d := (x.row_major and nc > 1 and x.rows > 1):
+  rm_2d = nc > 1 and x.rows > 1
+  # Native tilize steps the pitch every 16 byte-format datums, but every 32 wider datums (two faces).
+  tilize = rm_2d and f.itemsize == 1
+  if rm_2d:
     strips = x.faces // nc
     if x.pitch != 1 or f.bfp_face_bytes or nc > 64 or strips > 255: raise ValueError("unsupported row-major unpack shape or format")
-    x_dim, y_dim, z_dim, face_stride = nc * 16, x.rows, strips, 256 * size
+    x_dim, y_dim = (16, nc * x.rows) if tilize else (nc * 16, x.rows)
+    z_dim, face_stride = strips, 256 * size
   else:
     count = max(i for i in range(1, 5) if x.faces % i == 0) if x.rows == 16 else 1
     if x.pitch != 1:
@@ -107,24 +113,34 @@ def _unpack_plan(op) -> UnpackPlan:
     face_stride = (x_dim if z_dim == 1 else count * 256) * size
   sets = [up.in_fmt(f.l1_fmt), up.out_fmt(target), up.context_in_fmt[0](f.l1_fmt), up.context_out_fmt[0](target),
           up.lf8_e4m3(f.lf8_e4m3), up.x_dim(x_dim), up.y_dim(y_dim), up.z_dim(z_dim), up.w_dim(0),
+          up.tileize_mode(int(tilize)), up.tileize_row_pitch(nc if tilize else 0),
           up.transpose(int(op.arg == "transpose")), up.row_stride(16 * size), up.face_stride(face_stride), up.unpack_to_dst[0](direct)]
   prefix: list[Any] = []
   if unit == 0:
-    sets += [up.tile_x_dim[0](x_dim), up.tileize_mode(0), up.tileize_row_pitch(0), cfg.THREAD.srca_override_addr(not direct)]
+    sets += [up.tile_x_dim[0](x_dim), cfg.THREAD.srca_override_addr(not direct)]
     if direct: sets.append(up.w_stride(16 * 256 * size)); prefix.append(Base(up.dst_addr[0], y))
     else: sets.append(up.dst_addr[0](64))
-  prefix += [Base(up.base_addr[0], x), tt.SETADCZW(counters=adc, mask=15)]
-  if rm_2d:
-    body = prefix + [w for s in range(z_dim) for fc in range(nc) for w in (
-      tt.SETADCXX(counters=adc, x_start=fc * 16, x_end=fc * 16 + 15), tt.SETADCXY(counters=adc, mask=0b1010),
-      *(tt.UNPACR(unpacker=unit, per_ctx=1, last=1, set_dvalid=int(last_r and last_f and not direct),
-                  steps=0 if (last_r and last_f) else ((0x11 if fc == nc - 1 else 0x10) if last_r else 0x44))
-        for r in range(x.rows) for last_r, last_f in ((r == x.rows - 1, s == z_dim - 1 and fc == nc - 1),)))]
+  prefix.append(Base(up.base_addr[0], x))
+  body = [tt.SETADCZW(counters=adc, mask=15)]
+  def read(steps, last=False):
+    return tt.UNPACR(unpacker=unit, steps=0 if last else steps, per_ctx=1, set_dvalid=int(last and not direct), last=1)
+  if tilize:
+    prefix.append(tt.SETADCXX(counters=adc, x_end=x.rows * 16 - 1))
+    for strip in range(z_dim):
+      body.append(tt.SETADCXY(counters=adc, mask=11))
+      body += [read(0x14)] * (nc - 1)
+      body.append(read(0x11, strip == z_dim - 1))
+  elif rm_2d:
+    for face in range(x.faces):
+      col = face % nc
+      body += [tt.SETADCXX(counters=adc, x_start=col * 16, x_end=col * 16 + 15), tt.SETADCXY(counters=adc, mask=10)]
+      body += [read(0x44)] * (x.rows - 1)
+      body.append(read(0x11 if col == nc - 1 else 0x10, face == x.faces - 1))
   else:
-    body = [*prefix, tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=x_dim - 1),
-            *(tt.UNPACR(unpacker=unit, steps=0 if i == z_dim - 1 else 0x11, per_ctx=1, set_dvalid=int(i == z_dim - 1 and not direct), last=1)
-              for i in range(z_dim))]
-  return UnpackPlan(op.arg, cfg=tuple(sets), body=tuple(body), source=x.dtype, target=target_dt, unit=unit)
+    prefix += [tt.SETADCXY(counters=adc, mask=11), tt.SETADCXX(counters=adc, x_end=x_dim - 1)]
+    body += [read(0x11, i == z_dim - 1) for i in range(z_dim)]
+  invariant = len(prefix) + int(not rm_2d and z_dim == 1)
+  return UnpackPlan(op.arg, cfg=tuple(sets), body=(*prefix, *body), source=x.dtype, target=target_dt, unit=unit, invariant=invariant)
 
 # TRISC1: the FPU
 
@@ -216,8 +232,8 @@ def _scalar_plan(out, v: Val) -> SfpuPlan:
     tt.SFPLOADI(lreg=0, mode=m) for m in ((tt.LoadImm.USHORT,) if 0 <= v.vmin and v.vmax <= 65535 else (tt.LoadImm.UPPER, tt.LoadImm.LOWER))]
   return _vector_plan("splat", [*imm_w, *(_mem(tt.SFPSTORE, 0, out, 16 * i + j) for i in range(out.faces) for j in range(0, max(out.rows, 4), 2))], scalar=v)
 
-def _stack_plan(xs, out, kind: str = "stack") -> SfpuPlan:
-  return _vector_plan(kind, [w for k, x in enumerate(xs) for i in range(x.faces) for j in range(0, max(x.rows, 4), 2)
+def _stack_plan(xs, out) -> SfpuPlan:
+  return _vector_plan("stack", [w for k, x in enumerate(xs) for i in range(x.faces) for j in range(0, max(x.rows, 4), 2)
                              for off in (i * 16 + j,) for w in (_mem(tt.SFPLOAD, 0, x, off), _mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off))])
 
 def _pred(cond, *ws) -> tuple: return (tt.SFPENCC(imm=1, mode=2), cond, *ws, tt.SFPENCC(imm=0, mode=2))
@@ -667,7 +683,8 @@ def _coalesce(p):
     i = next(ids)
     y = replace(x, id=i, offset=val(0), scope=o.scope)
     if into is not None: groups[i] = group(into)
-    ops.append(Op(i, "SFPU", (x,), (y,), _stack_plan((x,), y, "copy"), MATH, o.origin, o.scope))
+    plan = _repeat_sfpu("copy", (tt.SFPLOAD(format=_dst_format(x)), tt.SFPSTORE(format=_dst_format(y))), (x,), (y,), 2)
+    ops.append(Op(i, "SFPU", (x,), (y,), plan, MATH, o.origin, o.scope))
     return y
 
   for o in p.ops:

@@ -10,6 +10,8 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "j fw_send\n"                // 0x210: FW_SEND
         "j fw_dma\n"                 // 0x214: FW_DMA
         "j fw_exchange\n"            // 0x218: FW_EXCHANGE
+        "j fw_put\n"                 // 0x21C: FW_PUT
+        "j fw_mcast\n"               // 0x220: FW_MCAST
         "_brisc_boot:  " SET_SP(STACK_TOP)       "j brisc_main\n"
         "brisc_ret:    " SET_SP(STACK_TOP)       "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP)       "j ncrisc_main\n"
@@ -38,22 +40,26 @@ NORETURN sim_halt(u32 slot) {
   for (;;) sim_pause();
 }
 
-static void sim_bcast_all(u32 addr, u32 size, u32 niu, u32 sent, u32 val);
+template<bool loopback> static void sim_bcast_all(u32 addr, u32 size, u32 niu, u32 sent, u32 val, u32 src, u32 peers);
 
 // Include the real worker NoC library (with RECT_ALL routed through sim_bcast_all to avoid noc_brcst_exclude).
 #include "worker_services_sim.hpp"
 
-static void sim_bcast_all(u32 addr, u32 size, u32 niu, u32 sent, u32 val) {
+template<bool loopback> static void sim_bcast_all(u32 addr, u32 size, u32 niu, u32 sent, u32 val, u32 src, u32 peers) {
   u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;
-  if (active <= 1) { if (sent) write32(sent, val); return; }
+  if (active <= 1) {
+    if (loopback && size && addr != src) { copy_l1(addr, src, size); fence(); }
+    if (sent) write32(sent, val);
+    return;
+  }
   u32 cols = active / GRID_ROWS, rows = active % GRID_ROWS;
   auto make_rect = [&](u32 x0, u32 y0, u32 x1, u32 y1) -> WorkerRect {
     u32 lo = (y0 << 6) | x0, hi = (y1 << 6) | x1;
     if (lo == hi) return {lo, CTRL_WRITE | static_vc(5), 0};
     return {niu ? ((hi << 12) | lo) : ((lo << 12) | hi), CTRL_WRITE | CTRL_BRCST_PACKET | static_vc(5), 0};
   };
-  if (cols) bcast_send(addr, size, niu, make_rect(1, 2, noc_x(cols - 1), 11), sent, val);
-  if (rows) bcast_send(addr, size, niu, make_rect(noc_x(cols), 2, noc_x(cols), 1 + rows), sent, val);
+  if (cols) bcast_send<loopback>(addr, size, niu, make_rect(1, 2, noc_x(cols - 1), 11), sent, val, src, peers);
+  if (rows) bcast_send<loopback>(addr, size, niu, make_rect(noc_x(cols), 2, noc_x(cols), 1 + rows), sent, val, src, 0);
 }
 
 namespace {

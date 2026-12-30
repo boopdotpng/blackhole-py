@@ -17,9 +17,9 @@ _ROLE_LABELS = ("BRISC read", "NCRISC write", "TRISC0 unpack", "TRISC1 math", "T
 _ROLE_COLOR = {"BRISC": "CYAN", "NCRISC": "MAGENTA", "TRISC0": "BLUE", "TRISC1": "GREEN", "TRISC2": "YELLOW"}
 _SYNC_OPS = {"tt.STALLWAIT", "tt.SEMWAIT", "tt.SEMPOST", "tt.SEMGET", "tt.SEMINIT", "fence"}
 PC_CATEGORIES = ("compute", "tensix_sync", "cb_wait", "noc_wait", "noc_issue", "scalar", "fw_sync")
-_FW_NOC_WAIT = {"fw_wait", "drain", "q_wait_slot"}
-_FW_NOC_ISSUE = {"fw_dma", "dma_slow", "dram_rows", "q_move", "q_retire", "issue_2d",
-                 "fw_bcast", "broadcast", "fw_send", "fw_atomic", "fw_exchange", "address"}
+_FW_NOC_WAIT = {"fw_wait", "drain", "finish_batch", "finish_tickets", "q_wait_slot"}
+_FW_NOC_ISSUE = {"fw_dma", "dma", "dma_slow", "dram_rows", "q_move", "q_retire", "issue_2d",
+                 "fw_bcast", "broadcast", "fw_mcast", "fw_put", "fw_send", "send", "fw_atomic", "fw_exchange", "address"}
 
 def _imm(v: int) -> str: return str(v) if -10 < v < 10 else hex(v)
 def _sem_note(mask: int) -> str: return ", ".join(f"sem{i}" for i in range(8) if mask & (1 << i))
@@ -241,7 +241,7 @@ def _fold_rmwcib(run: list[tuple[int, dict]], indent: str, color: bool) -> str:
 def _inst_color(text: str, note: str) -> str | None:
   op = text.lstrip().split()[0] if text.strip() else ""
   if op in _SYNC_OPS or "FW_WAIT" in text or "PC_BUF" in note: return "YELLOW"
-  if any(k in text for k in ("FW_DMA", "FW_BCAST", "FW_SEND", "FW_ATOMIC", "FW_EXCHANGE")): return "CYAN"
+  if any(k in text for k in ("FW_DMA", "FW_BCAST", "FW_MCAST", "FW_PUT", "FW_SEND", "FW_ATOMIC", "FW_EXCHANGE")): return "CYAN"
   if op.startswith(("tt.RMWCIB", "tt.SETC16")): return "BLACK"
   if op.startswith("tt.SETADC"): return "green"
   if op.startswith("tt."): return "GREEN"

@@ -12,6 +12,7 @@ from tinybh.runtime import abi
 # ---- Worker jump-table services ----
 
 SERVICES = {
+  abi.FW_MCAST: ("FW_MCAST", 7), abi.FW_PUT: ("FW_PUT", 6),
   abi.FW_WAIT: ("FW_WAIT", 2), abi.FW_ATOMIC: ("FW_ATOMIC", 2), abi.FW_BCAST: ("FW_BCAST", 5),
   abi.FW_SEND: ("FW_SEND", 6), abi.FW_DMA: ("FW_DMA", 8), abi.FW_EXCHANGE: ("FW_EXCHANGE", 3),
 }
@@ -60,6 +61,10 @@ class _FirmwareCalls:
     self._b._fw_call(abi.FW_BCAST, addr, size, rect_niu, sent, value)
   def send(self, coord:Reg|int, dst:Reg|int, src:Reg|int, size:Reg|int, flag:Reg|int=0, value:Reg|int=0):
     self._b._fw_call(abi.FW_SEND, coord, dst, src, size, flag, value)
+  def mcast(self, dst:Reg|int, size:Reg|int, rect_niu:Reg|int, flag:Reg|int, value:Reg|int, src:Reg|int, peers:Reg|int):
+    self._b._fw_call(abi.FW_MCAST, dst, size, rect_niu, flag, value, src, peers)
+  def put(self, coord_niu:Reg|int, dst:Reg|int, src:Reg|int, size:Reg|int, counter:Reg|int, credit:Reg|int=0):
+    self._b._fw_call(abi.FW_PUT, coord_niu, dst, src, size, counter, credit)
   def dma(self, buf_ptr:Reg|int, off:Reg|int, local:Reg|int, size:Reg|int, out:Reg|int=0, val:Reg|int=0,
           rect:Reg|int=0, rows:int=1, pitch:Reg|int=0):
     if rows > 1:

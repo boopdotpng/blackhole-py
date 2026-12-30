@@ -1,5 +1,6 @@
 """Emission: from five scheduled streams to RV32 and Tensix code."""
 from __future__ import annotations
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from math import prod
@@ -7,6 +8,7 @@ from tinybh.asm import S0, ZERO, Reg, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg, tensix as tt
 from tinygrad.dtype import dtypes
 from tinybh.runtime import abi
+from .dsl import _core_envs, _core_only
 from .ir import MATH, PACK, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Send, Store, TX, load_refs, opener_of, val
 from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan
 
@@ -76,12 +78,19 @@ class Scoreboard:
         if int(w.wait) & W.SFPU: self.prev = None
       self.busy |= unit & ENGINES
 
+  def matches(self, f, v):
+    if f.volatile: return False
+    if f.space is cfg.T:
+      word = self.known.get((f.space, f.word))
+      return word is not None and word & f.mask == v << f.shift
+    return self.known.get(f) == v
+
   def configure(self, *settings):
     changes, wait = {}, 0
     for f, v in settings:
       if f.space is cfg.C and f.owner not in (-1, self.role - 2): raise ValueError(f"wrong owner for {f.name}")
       key, old, bits = (f.space, f.word), self.known.get((f.space, f.word), 0), v << f.shift
-      if not f.volatile and ((key in self.known and old & f.mask == bits and f.space is cfg.T) or self.known.get(f) == v): continue
+      if self.matches(f, v): continue
       self.known[f], self.known[key], changes[key], wait = v, (old & ~f.mask) | bits, changes.get(key, 0) | f.mask, wait | f.reader
     self.stall(S.CFG, self.busy & wait)
     for (space, word), mask in changes.items():
@@ -116,11 +125,14 @@ class Emitter(RV32Builder):
 
   def _wait_addr(self, addr: int, target: Reg | int = 1):
     if self.role < UNPACK: self.fw.wait(addr, target)
-    else:
-      top, tgt = self.label(), self.li(target) if isinstance(target, int) else target
-      self.lbl(top); self.fence()
-      self.br("blt", self.ld(ZERO, addr), tgt, top)
-      self.fence()
+    else: self._spin(addr, target)
+
+  def _spin(self, addr: int, target: Reg | int):
+    # Only for TRISCs or an already drained DMA queue: no firmware polling here.
+    top, tgt = self.label(), self.li(target) if isinstance(target, int) else target
+    self.lbl(top); self.fence()
+    self.br("blt", self.ld(ZERO, addr), tgt, top)
+    self.fence()
 
   def assemble(self) -> tuple[bytes, list[RInst]]:
     if self.audit is not None: check_words(self.audit)
@@ -178,6 +190,13 @@ class Emitter(RV32Builder):
     self.st(base, new, off)
     return old, new
 
+  def sequence(self, o, flag):
+    # Each site owns a counter. In a single enclosing range its visit number is the loop index.
+    if len(o.scope) == 1 and o.scope[0] in self.indices:
+      i = self.indices[o.scope[0]]
+      return i, self.op("addi", i, imm=1)
+    return self.bump(flag + 8)
+
   @contextmanager
   def countdown(self, n: int, step: int = 1):
     cnt, top = self.vreg(), self.label()
@@ -230,19 +249,20 @@ class Emitter(RV32Builder):
           if o.kind == "DMA" and o.arg in ("l1_copy", "write") and o.src[0].id in self.l1_written: self._drain_dma()
           post = self._fused_post(o, idx)
           if o.kind == "DMA" and o.arg == "l1_copy":
-            args = (post.slot, self.bump(post.slot + 8)[1]) if post else ()
+            args = (post.slot, self.sequence(o, post.slot)[1]) if post else ()
             self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes, *args)
             self.dma_dirty = True
           elif o.kind == "DMA": emit_dma(self, o, post=post)
           else:
             ptr, flag = self.credit_slots["pull"], (post.slot if post else 0)
             self.st(ZERO, self.address(o.src[0]), ptr)
-            self.st(ZERO, self.op("or", self.scalar(o.arg.peer), self.li(1 << 30)), ptr + 4)
-            self._transfer(self.li(ptr), ZERO, self.address(o.dst[0]), o.src[0].nbytes, flag=flag, val=self.bump(flag + 8)[1] if flag else ZERO)
+            niu = _peer_noc(self.p, o.arg.peer_xy, val(1), read=True)
+            self.st(ZERO, self.scalar(o.arg.peer | (1 << 30) | (niu << 24)), ptr + 4)
+            self._transfer(self.li(ptr), ZERO, self.address(o.dst[0]), o.src[0].nbytes, flag=flag, val=self.sequence(o, flag)[1] if flag else ZERO)
           if post is not None: idx += 1
         case "COMM" if isinstance(o.arg, Barrier):
           self._drain_dma(); flag = self.credit_slots[o.id]
-          _fanin_bcast(self, o.arg, flag, self.bump(flag + 8)[1])
+          _fanin_bcast(self, o.arg, flag, self.sequence(o, flag)[1])
         case "COMM": emit_collective(self, o)
         case _ if isinstance(o.arg, InstPlan): self.emit_plan(o)
         case _: raise ValueError(f"unhandled {o.kind}")
@@ -253,9 +273,23 @@ class Emitter(RV32Builder):
     if is_loop and r.test is None and not r.scalars and self._map_loop(o, body): return
     optional = is_loop and r.optional
     if optional or not is_loop: self.score.boundary(forget=())
-    n, start, end = self.scalar(r.bound), self.label(), self.label()
+    start, end = self.label(), self.label()
+    if is_loop:
+      n = self.scalar(r.bound)
+      # Physical routes and group membership often depend only on core coordinates.
+      for b in body:
+        if b.kind not in ("COMM", "DMA"): continue
+        match b.arg:
+          case Send() as g: topology = (g.peer, g.from_peer | (1 << 24), g.send_pred, g.recv_pred)
+          case Gather() as g: topology = (g.root, g.is_root, g.pred, g.at * b.src[0].nbytes)
+          case Multicast() | Barrier() as g: topology = (g.leader, g.target, g.rect, g.peers)
+          case RemoteRead() as g: topology = (g.peer,)
+          case _: continue
+        for v in topology:
+          if v.op != "const" and _core_only(v): self.scalar(v)
     for slot, x in enumerate(r.scalars): self.indices[r.opener, slot] = self.op("mv", self.scalar(x))
-    if not is_loop or optional: self.br("beq", n, ZERO, end)
+    if not is_loop: self._branch_false(r.bound, end)
+    elif optional: self.br("beq", n, ZERO, end)
     hoist, forget, seen = self._config_split(body, is_loop)
     if hoist: self.score.configure(*hoist)
     if is_loop and self.role == PACK:
@@ -282,7 +316,7 @@ class Emitter(RV32Builder):
     if is_loop and r.bound.vmax > 1 and async_ops and not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
     restore_dst, split = o.id in self.staged, self.elses.get(o.id, hi)
     with self.scoped_scalars():
-      if r.test is not None: self.br("beq", self.scalar(r.test), ZERO, end)
+      if r.test is not None: self._branch_false(r.test, end)
       self.block(lo, split)
     if split != hi:
       if drain: self.score.boundary(forget=forget)
@@ -309,11 +343,12 @@ class Emitter(RV32Builder):
         for w in sets:
           if w.field.volatile or (w.field in seen and seen[w.field] != w.value): varying.add(w.field)
           else: seen[w.field] = w.value
-    if is_loop:
-      words = {f.word for f in varying if f.space is cfg.T}
-      varying.update(f for f in seen if f.space is cfg.T and f.word in words)
-      return [f(v) for f, v in seen.items() if f not in varying], varying, seen
-    return [], set(seen) | varying, seen
+    # Branches can keep loop-hoisted values that neither arm changes.
+    if not is_loop: varying.update(f for f, v in seen.items() if not self.score.matches(f, v))
+    # SETC16 replaces the entire thread word, not just the field that changed.
+    words = {f.word for f in varying if f.space is cfg.T}
+    varying.update(f for f in seen if f.space is cfg.T and f.word in words)
+    return [f(v) for f, v in seen.items() if is_loop and f not in varying], varying, seen
 
   def signals(self, o) -> bool: return o.kind == "SYNC" and o.arg.src == self.role
 
@@ -345,16 +380,18 @@ class Emitter(RV32Builder):
       if n.op != "const" or n.arg > tt.MOP_MAX: return False
       self.emit_plan(ops[0])
       return True
-    if (loop.scope or not ops or len(ops) != len(loop.dst) or n.op != "const" or not 1 < n.arg <= tt.MOP_MAX
-        or any(o.kind != "SFPU" or len(o.src) != 1 or len(o.dst) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0])
-               for o, x in zip(ops, loop.dst))):
-      return False
+    if loop.scope or not ops or n.op != "const" or n.arg < 2: return False
+    if any(not isinstance(o.arg, SfpuPlan) or len(o.src) != 1 or len(o.dst) != 1 for o in ops): return False
+    if len(ops) == 1 and (n.arg > tt.MOP_MAX or self.row(ops[0].src[0]) != self.row(ops[0].dst[0])): return False
     op = ops[0]
     if (spec := self._repeat_spec(op, n.arg)) is None: return False
     stride, drain, _ = op.arg.repeat
     if len(ops) > 1:
-      if any(not isinstance(o.arg, SfpuPlan) or o.arg.setup or o.arg.repeat != (stride, 0, None) or o.arg.cfg != op.arg.cfg or o.dst[0].rows != 16
-             or o.dst[0].faces != op.dst[0].faces for o in ops):
+      # Equal-sized, aligned Dst ranges are disjoint or identical. Run the
+      # whole sequence per lane, including parallel copies through temporaries.
+      faces = op.dst[0].faces
+      if any(o.arg.setup or o.arg.repeat != (stride, 0, None) or o.arg.cfg != op.arg.cfg or
+             any(v.rows != 16 or v.faces != faces or self.row(v) % (faces * 16) for v in (*o.src, *o.dst)) for o in ops):
         return False
       words = [w for o in ops for w in self._bind_body(o.arg)]
       if len(words) > tt.REPLAY_LEN: return False
@@ -363,7 +400,11 @@ class Emitter(RV32Builder):
     self.score.configure(*op.arg.cfg, *cfg.addr_mod_sets(7, dst_incr=stride if op.dst[0].rows == 16 else 16))
     if len(spec[1]) == 1: self.score.configure(*cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
     if op.id not in self.hoisted: self.score.tx(*op.arg.setup)
-    self._run_mop(spec, W.SFPU, W.MATH)
+    if n.arg > tt.MOP_MAX:
+      spec = (*spec[:3], 1)
+      self._prepare_replay(*spec)
+      with self.countdown(n.arg): self._run_mop(spec, W.SFPU, W.MATH)
+    else: self._run_mop(spec, W.SFPU, W.MATH)
     self.score.tx(*([tt.SFPNOP()] * drain))
     return True
 
@@ -393,22 +434,22 @@ class Emitter(RV32Builder):
     walks = []
     for o in ops:
       x = o.src[0]
-      if x.rows != 16 or x.row_major: return False
+      if x.rows != 16 or x.row_major or load_refs(x.offset): return False
       if x.pitch == 1 and not _depends(x.offset, r.index): walks.append((x, None)); continue
       start, step = x.offset.src if x.offset.op == "add" else (val(0), x.offset)
       stride = x.faces if x.pitch == 1 else 1
       k = step.src[0] if step.op == "mul" and step.src[1] is val(stride) else step
-      cycle = k.op == "rem" and k.src[0] is r.index and k.src[1].op == "const"
-      n = k.src[1].arg if cycle else r.bound.arg
+      # Any bounded block index fits the same context selector or W counter.
+      n = k.vmax + 1
       if (x.nbytes * n > 1 << 18 or n > 255 or step is not k * stride or _depends(start, r.index)
-          or (x.pitch != 1 and x.pitch != n) or not (cycle or k is r.index) or (cycle and x.dtype in dtypes.bfps)):
+          or (x.pitch != 1 and x.pitch != n) or k.vmin < 0 or (k is not r.index and x.dtype in dtypes.bfps)):
         return False
       walks.append((replace(x, offset=start), k))
     counters, reads, both = [], [], tt.Adc.UNPACK0 | tt.Adc.UNPACK1
     self.score.tx(tt.SETADCZW(counters=both, mask=15), tt.SETADCXY(counters=both, mask=11))
     for o, (x, k) in zip(ops, walks):
       plan: UnpackPlan = o.arg
-      base, zw, _, xx, *u_reads = plan.body
+      base, _, xx, zw, *u_reads = plan.body
       self.score.configure(*plan.cfg)
       read_w, up, bfp = u_reads[-1], cfg.UNPACK[plan.unit], (k is not None and x.dtype in dtypes.bfps)
       self.base(base.field, x, bias=x.nbytes // 16 if bfp else 0)
@@ -423,7 +464,7 @@ class Emitter(RV32Builder):
                  tt.CFGSHIFTMASK(keep_old=1, operation=3, mask_width=31, scratch=plan.unit, word=base.field.word), tt.NOP())
       elif k is r.index: self.score.configure(up.z_dim(r.bound.arg)); read_w = read_w.replace(steps=1)
       elif k is not None:
-        if (n := k.src[1].arg) > len(up.base_addr): counters.append((tt.SETADC(counters=xx.counters, channel=0, dim=3), k))
+        if (n := k.vmax + 1) > len(up.base_addr): counters.append((tt.SETADC(counters=xx.counters, channel=0, dim=3), k))
         else:
           for i in range(1, n):
             self.base(up.base_addr[i], replace(x, offset=x.offset + i * x.faces))
@@ -452,20 +493,15 @@ class Emitter(RV32Builder):
     banks: set[str] = set()
     for o in ops:
       if (not isinstance(o.arg, UnpackPlan) or (o.dst[0].space == "Dst" and len(ops) != 1) or o.dst[0].space in banks
-          or (o.src and ((o.src[0].row_major and o.src[0].face_grid[-1] > 1 and o.src[0].rows > 1) or o.src[0].id not in self.args or o.src[0].offset.op != "const"))):
+          or (o.src and (o.src[0].id not in self.args or o.src[0].offset.op != "const"))):
         return False
       banks.add(o.dst[0].space)
     for o in ops:
       self.score.configure(*o.arg.cfg)
-      if not o.src: self.resident_bodies[o.id] = list(o.arg.body); continue
-      hdr = 5 if o.dst[0].space == "Dst" else 4
-      *bases, zw, xy, xx = o.arg.body[:hdr]
-      for b in bases: self.base(b.field, b.ref)
-      self.score.tx(xy, xx)
-      reads = list(o.arg.body[hdr:])
-      if any(w.steps for w in reads): reads.insert(0, zw)
-      else: self.score.tx(zw)
-      self.resident_bodies[o.id] = reads
+      for item in o.arg.body[:o.arg.invariant]:
+        if isinstance(item, Base): self.base(item.field, item.ref)
+        else: self.score.tx(item)
+      self.resident_bodies[o.id] = o.arg.body[o.arg.invariant:]
     return True
 
   # Instruction plans
@@ -565,7 +601,9 @@ class Emitter(RV32Builder):
     return offset + s.at // unit
 
   def address(self, x):
-    return self.op("add", self.ld(S0, self.args[x.id]), self.scalar(x.offset * x.stride)) if x.id in self.args else self.scalar(self._local(x))
+    if x.id not in self.args: return self.scalar(self._local(x))
+    base = self.ld(S0, self.args[x.id])
+    return base if x.offset.op == "const" and not x.offset.arg else self.op("add", base, self.scalar(x.offset * x.stride))
 
   def row(self, x) -> int:
     if x.offset.op != "const": raise ValueError("dynamic Dst indexing")
@@ -596,10 +634,15 @@ class Emitter(RV32Builder):
 
   @contextmanager
   def when(self, pred_reg):
+    if pred_reg is None: yield; return
     skip = self.label()
     self.br("beq", pred_reg, ZERO, skip)
     with self.scoped_scalars(): yield
     self.lbl(skip)
+
+  def _branch_false(self, v, label):
+    if op := {"eq": "bne", "ne": "beq", "slt": "bge"}.get(v.op): self.br(op, self.scalar(v.src[0]), self.scalar(v.src[1]), label)
+    else: self.br("beq", self.scalar(v), ZERO, label)
 
   def scalar(self, v):
     if isinstance(v, int): return self.li(v)
@@ -637,6 +680,14 @@ class Emitter(RV32Builder):
       case "rem" if (k := pow2(v.src[1])):
         return self.op("andi", self.scalar(v.src[0]), imm=k - 1) if k <= 2048 else self.op("and", self.scalar(v.src[0]), self.li(k - 1))
       case "div" if (k := pow2(v.src[1])): return self.op("srli", self.scalar(v.src[0]), imm=k.bit_length() - 1)
+      case "div" | "rem" if v.src[1].op == "const":
+        # IR dividends are nonnegative. Round-up reciprocal is exact if its error is < 1/d.
+        x, d = v.src[0], v.src[1].arg
+        m = ((1 << 32) + d - 1) // d
+        if x.vmax * (m * d - (1 << 32)) < 1 << 32:
+          a = self.scalar(x)
+          q = self.op("mulhu", a, self.li(m))
+          return q if v.op == "div" else self.op("sub", a, self.op("mul", q, self.li(d)))
       case "sll" | "sra" if v.src[1].op == "const": return self.op(v.op + "i", self.scalar(v.src[0]), imm=v.src[1].arg)
       case "add" | "and" | "or" | "xor" | "slt" if v.src[1].op == "const" and -2048 <= v.src[1].arg <= 2047:
         return self.op(_IMM_OPS[v.op], self.scalar(v.src[0]), imm=v.src[1].arg)
@@ -667,8 +718,12 @@ def _emit_multicast(e, o, first):
     root, issue = e.label(), e.label()
     if fresh: e.br("blt", first, e.li(depth), issue)
     credit = e.li(e.credit_slots[o.id] + 16)
-    if depth > 1: credit = e.op("add", credit, e.op("slli", e.op("rem", first, e.li(depth)), imm=4))
-    visit = e.op("div", first, e.li(depth)) if depth > 1 else first
+    visit = first
+    if depth > 1:
+      if depth.bit_count() == 1 and depth <= 2048:
+        index, visit = e.op("andi", first, imm=depth - 1), e.op("srli", first, imm=depth.bit_length() - 1)
+      else: index, visit = e.op("rem", first, e.li(depth)), e.op("div", first, e.li(depth))
+      credit = e.op("add", credit, e.op("slli", index, imm=4))
     target, dest = e.op("mul", visit if fresh else e.op("addi", visit, imm=1), e.scalar(group.peers)), e.scalar(group.target)
     e.br("bne", leader, ZERO, root); e.fw.atomic(credit, dest); e.j(done)
     e.lbl(root); e.fw.wait(credit, target); e.lbl(issue); e.scalar_stack[-1].clear()
@@ -679,7 +734,7 @@ def emit_dma(e, o, post=None):
   remote, local = (o.src[0], o.dst[0]) if o.src[0].space == "DRAM" else (o.dst[0], o.src[0])
   group = o.arg if isinstance(o.arg, Multicast) else None
   flag = post.slot if post else e.credit_slots[o.id] if group else 0
-  first, seq = e.bump(flag + 8) if flag else (ZERO, ZERO)
+  first, seq = e.sequence(o, flag) if flag else (ZERO, ZERO)
   if group: done = _emit_multicast(e, o, first)
   rows = remote.tiles[0] if remote.row_pitch else 1
   e._transfer(e.op("addi", S0, imm=e.args[remote.id]), e.scalar(remote.offset * remote.stride), e.address(local), local.nbytes // rows,
@@ -688,52 +743,64 @@ def emit_dma(e, o, post=None):
     e.scalar_stack.pop(); e.lbl(done)
     if not post: e.fw.wait(flag, seq)
 
-def _fanin_bcast(e, group, flag: int, seq, *, prepare=None, bcast_args=(0, 0)):
+def _fanin_bcast(e, group, flag: int, seq, src=None, dst=None):
   root, done = e.label(), e.label()
   e.br("bne", e.scalar(group.leader), ZERO, root)
-  with e.scoped_scalars(): e.fw.atomic(flag + 16, e.scalar(group.target)); e.fw.wait(flag, seq)
+  with e.scoped_scalars(): e.fw.atomic(flag + 16, e.scalar(group.target)); e._spin(flag, seq)
   e.j(done); e.lbl(root)
   with e.scoped_scalars():
-    e.fw.wait(flag + 16, e.op("mul", seq, e.scalar(group.peers)))
-    if prepare is not None: bcast_args = prepare()
-    e.fw.bcast(*bcast_args, e.scalar(group.rect), flag, seq)
+    rect = e.scalar(group.rect)
+    e.fw.mcast(e.address(dst) if dst else 0, dst.nbytes if dst else 0, rect, flag, seq, e.address(src) if src else 0, e.scalar(group.peers))
   e.lbl(done)
+
+def _peer_noc(p, xy, pred, *, read=False):
+  # Count flows per directed link. Empty rows/columns can be collapsed: no
+  # traffic enters or leaves between adjacent workers. NoC0 is +XY, NoC1 -YX.
+  # NCRISC owns READ_BUF on NoC1 when it fetches a DRAM multicast.
+  if read and any(o.kind == "DMA" and isinstance(o.arg, Multicast) and o.arg.noc for o in p.ops): return 0
+  if not xy or not all(map(_core_only, (*xy, pred))): return int(not read)
+  routes = [(x, y, xy[0].evaluate(env), xy[1].evaluate(env)) for x, y, env in _core_envs(p) if pred.evaluate(env)]
+  def cost(noc):
+    loads, step = Counter(), 1 - 2 * noc
+    for x, y, tx, ty in routes:
+      if read: x, y, tx, ty = tx, ty, x, y  # route the response, not the request
+      for i in range((tx - x) * step % p.grid.cols): loads[0, (x + step * i) % p.grid.cols, ty if noc else y] += 1
+      for i in range((ty - y) * step % p.grid.rows): loads[1, x if noc else tx, (y + step * i) % p.grid.rows] += 1
+    return max(loads.values(), default=0), loads.total()
+  return int(cost(1)[0] < cost(0)[0] if read else cost(1) <= cost(0))
 
 def emit_collective(e, o):
   e._drain_dma()
   src, dst = o.src[0], o.dst[0]
   if o.arg == "exchange": return e.fw.exchange(e.address(src), e.address(dst), src.nbytes)
   flag = e.credit_slots[o.id]
-  credit, (first, seq) = flag + 16, e.bump(flag + 8)
+  credit, (first, seq) = flag + 16, e.sequence(o, flag)
+  def pred_reg(v): return None if v.op == "const" and v.arg else e.scalar(v)
   match o.arg:
-    case Multicast() as g:
-      def prep():
-        if not (src.id in e.p.placement and dst.id in e.p.placement and e.p.placement[src.id].at == e.p.placement[dst.id].at
-                and src.offset is val(0) and e.p.placement[src.id].depth == 1):
-          if dst.nbytes > 128: e.fw.send(e.ld(ZERO, abi.CORE_NOC), e.address(dst), e.address(src), dst.nbytes); e.fw.drain()
-          elif dst.nbytes > 0:
-            d, s = e.op("mv", e.address(dst)), e.op("mv", e.address(src))
-            with e.countdown(dst.nbytes, step=4):
-              e.st(d, e.ld(s, 0), 0); e.emit(RInst("addi", s, s, imm=4)); e.emit(RInst("addi", d, d, imm=4))
-            e.fence()
-        return e.address(dst), dst.nbytes
-      _fanin_bcast(e, g, flag, seq, prepare=prep)
+    case Multicast() as g: _fanin_bcast(e, g, flag, seq, src, dst)
     case Send() as s:
-      sp, rp = e.scalar(s.send_pred), e.scalar(s.recv_pred)
+      sp, rp = pred_reg(s.send_pred), pred_reg(s.recv_pred)
       with e.when(rp): e.fw.atomic(credit, e.scalar(s.from_peer | (1 << 24)))
-      with e.when(sp): e.fw.wait(credit, seq); e.fw.send(e.scalar(s.peer), e.address(dst), e.address(src), src.nbytes, flag, seq)
-      with e.when(rp): e.fw.wait(flag, seq)
-      with e.when(sp): e.fw.drain()
+      with e.when(sp):
+        peer = e.scalar(s.peer | (_peer_noc(e.p, s.peer_xy, s.send_pred) << 24))
+        e.fw.put(peer, e.address(dst), e.address(src), src.nbytes, flag, seq)
+      with e.when(rp): e._spin(flag, seq)
     case Gather() as g:
-      pred, is_root = e.scalar(g.pred), e.scalar(g.is_root)
+      pred, is_root = pred_reg(g.pred), pred_reg(g.is_root)
       if any(e.trips.get(k, 1) > 1 for k in o.scope):
         with e.when(first):
-          with e.when(is_root): e.fw.bcast(0, 0, abi.RECT_ALL | (1 << 24), credit, first)
-          with e.when(pred): e.fw.wait(credit, first)
+          with e.when(is_root):
+            if g.single_root:
+              rect = abi.RECT_ALL
+              if e.p.cores > 1 and (e.p.cores <= e.p.grid.rows or e.p.cores % e.p.grid.rows == 0):
+                rect = e.p.grid.core_noc(0) | (e.p.grid.core_noc(e.p.cores - 1) << 12)
+              e.fw.mcast(0, 0, rect | (1 << 24), credit, first, 0, 0)
+            else: e.fw.bcast(0, 0, abi.RECT_ALL | (1 << 24), credit, first)
+          with e.when(pred): e._spin(credit, first)
       with e.when(pred):
-        e.fw.send(e.scalar(g.root), e.op("add", e.address(dst), e.scalar(g.at * src.nbytes)), e.address(src), src.nbytes)
-        e.fw.drain(); e.fw.atomic(flag, e.scalar(g.root | (1 << 24)))
-      with e.when(is_root): e.fw.wait(flag, e.op("mul", seq, e.li(g.count)))
+        root = e.scalar(g.root | (_peer_noc(e.p, g.root_xy, g.pred) << 24))
+        e.fw.put(root, e.op("add", e.address(dst), e.scalar(g.at * src.nbytes)), e.address(src), src.nbytes, flag)
+      with e.when(is_root): e._spin(flag, e.op("mul", seq, e.li(g.count)))
 
 # **** Program assembly ****
 

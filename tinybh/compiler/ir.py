@@ -280,6 +280,10 @@ class Barrier:
 class ShardHint:
   opener: int; dims: tuple[int, ...]; cores: int
 
+@dataclass(frozen=True, slots=True)
+class LoopHint:
+  opener: int; kind: str; payload: tuple[object, ...] = ()
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Op:
   id: int; kind: str; src: tuple[MemRef, ...] = (); dst: tuple[MemRef, ...] = ()

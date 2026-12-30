@@ -72,7 +72,7 @@ INLINE void invalidate_icache() { write32(CFG_RISCV_IC_INVALIDATE, 0x1F); fence(
 inline constexpr u32 NOC0_REGS = 0xFFB20000, NOC_INSTANCE_OFFSET = 0x10000, CMD_BUF_STRIDE = 0x800, NOC_MAX_BURST = 0x4000;
 inline constexpr u32 NOC_CLEAR_OUTSTANDING = 0x60, NOC_CMD_BUF_AVAIL = 0x64, NOC_NIU_CFG_0 = 0x100, NOC_ID_LOGICAL = 0x148;
 inline constexpr u32 NOC_OUTSTANDING = 0x240, NOC_OUTGOING = 0x280, NIU_CFG_FIFO_EN = 1u << 16, PCIE_COORD = (1u << 24) | (24u << 6) | 19u;
-inline constexpr u32 CTRL_WRITE = 1u << 1, CTRL_RESP_MARKED = 1u << 4, CTRL_BRCST_PACKET = 1u << 5, CTRL_VC_STATIC = 1u << 7;
+inline constexpr u32 CTRL_WRITE = 1u << 1, CTRL_RESP_MARKED = 1u << 4, CTRL_BRCST_PACKET = 1u << 5, CTRL_VC_STATIC = 1u << 7, CTRL_BRCST_SRC_INCLUDE = 1u << 17;
 constexpr u32 static_vc(u32 vc) { return CTRL_VC_STATIC | (vc << 13); }
 constexpr u32 dram_write_vc(u32 coord) { return coord & 1u; }
 
@@ -113,7 +113,7 @@ INLINE u32 noc_ctrl_busy(u32 niu, u32 buf) { return cmd_buf(niu, buf)->cmd_ctrl 
 INLINE u32 noc_left(u32 niu, u32 buf) { return NOC_FIFO[niu][buf].pushed - (16u - noc_free(niu, buf)); }
 INLINE bool noc_initiated(u32 niu, u32 buf, u32 end) { return !noc_ctrl_busy(niu, buf) && !before(noc_left(niu, buf), end); }
 
-INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
+INLINE void reserve_cmd(Fifo &fifo, auto free_slots) {
   if (fifo.pushed == fifo.limit) [[unlikely]] {
     fence();
     u32 n;
@@ -121,6 +121,9 @@ INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
     fifo.limit = fifo.pushed + n;
   }
   ++fifo.pushed;
+}
+INLINE void push_cmd(NocCmdBuf *cmd, Fifo &fifo, auto free_slots) {
+  reserve_cmd(fifo, free_slots);
   cmd->cmd_ctrl = 1;
 }
 INLINE void noc_push(u32 niu, u32 buf, Fifo &fifo) { push_cmd(cmd_buf(niu, buf), fifo, [=] { return noc_free(niu, buf); }); }

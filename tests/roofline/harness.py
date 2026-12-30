@@ -20,7 +20,7 @@ O = tt.TensixOp
 TRIPS = 1001
 FACES = 16
 L1_BW = 128.0        # Nominal Blackhole per-port L1 datapath (1024-bit = 128 B/cycle).
-NOC_BW = 64.0        # Bytes/cycle per NoC NIU direction (512-bit bus).
+NOC_BW = 64          # Bytes/cycle per NoC NIU direction (512-bit bus).
 PCIE_PEAK_GBPS = 63.0  # PCIe Gen5 x16 practical wire ceiling.
 ETH_LINK_GBPS = 49.15  # 400G Ethernet per-link per-direction payload peak.
 
@@ -30,8 +30,9 @@ hw = pytest.mark.skipif(not HAVE_DEVICE, reason="set TT_TEST_DEVICE=1 or TT_DEVI
 
 @dataclass(frozen=True)
 class Steady:
-  floor: float  # True hardware minimum in cycles/trip.
-  limit: float  # Tight current-compiler upper bound in cycles/trip.
+  floor: float  # Model lower bound or sanity threshold, not a measured optimum.
+  limit: float  # Median regression budget.
+  basis: str = "model"
 
 
 def dtype_face_bytes(dtype, rows=16):
@@ -44,6 +45,12 @@ def pack_floor(faces, *, rows=16, dtype=dtypes.f32, row_major=False, start=0):
   pacrs = rows * ((start % 4 + faces + 3) // 4) if row_major else faces * ((rows + 3) // 4)
   nbytes = faces * dtype_face_bytes(dtype, rows)
   return max(nbytes / L1_BW, pacrs * (1.0 if dtype is dtypes.fp8e4m3 else 2.0) if rows >= 4 else float(pacrs))
+
+
+def noc_flits(nbytes):
+  # Aligned payload. Each packet has a header and at most 256 data flits.
+  data = (nbytes + NOC_BW - 1) // NOC_BW
+  return data + (data + 255) // 256
 
 
 def dram_peak_gbps(card) -> float:
@@ -122,6 +129,40 @@ def check(result, expected, rtol=0, atol=0):
     np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol, equal_nan=False)
 
 
+def samples_us(cg, samples=9, patches=None, *, longest_op=None):
+  """Time the entire marked span on each device, never subtract clocks across cards."""
+  spans = {}
+  for _, card, q in cg.stamps:
+    spans.setdefault(card, []).append(q)
+  clocks = [(cg.slots[c].host.view(fmt="Q").mv, qs) for c, qs in spans.items()]
+  cg.run(patches, wait=True)  # warm up
+  ts = []
+  for _ in range(samples):
+    cg.run(patches, wait=True)
+    ts.append(max(int(t[qs[-1] + 1]) - int(t[qs[0]]) for t, qs in clocks) / WALL_CLOCK_HZ)
+    if longest_op is not None: longest_op.append(max(int(t[q + 1]) - int(t[q]) for t, qs in clocks for q in qs) / WALL_CLOCK_HZ)
+  assert min(ts) > 0
+  return ts
+
+
+def slopes(sample, hi, lo):
+  """Steady us/trip. Fit the median and minimum envelopes separately to remove fixed launch costs."""
+  assert hi > lo
+  a, b = sample(hi), sample(lo)
+  return (median(a) - median(b)) / (hi - lo), (min(a) - min(b)) / (hi - lo), min(a)
+
+
+def steady(name, tag, sample, hi, lo, budget, *, lower=0.96, upper=1.0):
+  mid, low, fastest = slopes(sample, hi, lo)
+  actual, best = mid * WALL_CLOCK_HZ, low * WALL_CLOCK_HZ
+  assert actual > 0 and best > 0, f"{name}: non-positive slope; check trip counts and timing noise"
+  print(f"{tag:8s} {name:32s} median {actual:8.2f}  min-fit {best:8.2f} cyc/trip  "
+        f"{budget.basis} {budget.floor:7.2f}  limit {budget.limit:7.2f}  fastest {hi} trips {fastest:.2f} us", flush=True)
+  assert actual >= budget.floor * lower, f"{name}: {actual:.2f} < {budget.basis} {budget.floor:.2f} (check model or loop DCE)"
+  assert actual <= budget.limit * upper, f"{name}: {actual:.2f} > limit {budget.limit:.2f}"
+  return actual
+
+
 def measure(card, name, enqueue, reference, hi, budget: Steady, *, lo=None, rtol=0, atol=0):
   lo = max(1, hi // 4) if lo is None else lo
 
@@ -130,27 +171,14 @@ def measure(card, name, enqueue, reference, hi, budget: Steady, *, lo=None, rtol
     result = enqueue(graph, n)
     run = graph.compile()
     try:
-      run.run(wait=True)
-      samples = []
-      for _ in range(9):
-        run.run(wait=True)
-        ((_, us),) = run.timings_us()
-        samples.append(us)
+      ts = samples_us(run)
       check(result, reference(n), rtol, atol)
-      assert min(samples) > 0
-      return median(samples)
+      return ts
     finally:
       for b in (result if isinstance(result, tuple) else (result,)):
         if isinstance(b, bh.Buffer): b.free()
 
-  elapsed = sample(hi) - sample(lo)
-  assert elapsed > 0, f"{name}: non-positive steady-state time {elapsed}"
-  actual = elapsed * WALL_CLOCK_HZ / (hi - lo)
-  print(f"card {card.node} {name:30s} {actual:8.2f} cyc  floor {budget.floor:7.2f}  limit {budget.limit:7.2f}  "
-        f"{budget.floor / actual:5.1%} of hw", flush=True)
-  assert actual >= budget.floor * 0.98, f"{name}: {actual:.2f} < floor {budget.floor:.2f} (floor wrong or loop DCE'd)"
-  assert actual <= budget.limit * 1.02, f"{name}: {actual:.2f} > limit {budget.limit:.2f}"
-  return actual
+  return steady(name, f"card {card.node}", sample, hi, lo, budget, lower=0.98, upper=1.02)
 
 
 def profile(card, name, builder, input_dtype, inputs, reference, hi, budget: Steady, *,
@@ -184,53 +212,31 @@ def profile(card, name, builder, input_dtype, inputs, reference, hi, budget: Ste
 
 # ---- Multi-core / NoC measurement harness ----
 
-def steady(name, tag, run_n, hi, lo, bound: Steady, verify_fn=None, *, samples=9):
-  def sample(n):
-    cg, res = run_n(n)
-    cg.run(wait=True)
-    ts = []
-    for _ in range(samples):
-      cg.run(wait=True)
-      ts.append(max(t for _, t in cg.timings_us()))
-    if verify_fn is not None: verify_fn(res, n)
-    return median(ts)
-
-  elapsed = sample(hi) - sample(lo)
-  actual = elapsed * WALL_CLOCK_HZ / (hi - lo)
-  print(f"{tag:8s} bound     {name:28s} {actual:8.2f} cyc vs {bound.floor:8.2f} hw "
-        f"({bound.floor / actual:5.1%} of hw, limit {bound.limit:8.2f})", flush=True)
-  assert actual >= bound.floor * 0.96, f"{name}: {actual:.2f} < hw floor {bound.floor:.2f} (check measurement/floor)"
-  assert actual <= bound.limit, f"{name}: {actual:.2f} > limit {bound.limit:.2f} (hw floor {bound.floor:.2f})"
-  return actual
-
-
 def steady_kernel(card, k, args, hi, lo, name, bound: Steady, check_fn, *, outputs=False, free_output=True, flag_checks=None):
-  def run_n(n):
+  def sample(n):
     g = Queue()
     y = k.specialize(trips=n).enqueue(g, *args, timed=True)
     cg = g.compile()
     if flag_checks:
       flags = cg.ops[0].payload[0].flags
       for bit, want in flag_checks.items(): assert bool(flags & bit) == want, name
-    return cg, y
-  def verify(y, n):
-    try: check_fn(y, n)
+    try:
+      ts = samples_us(cg)
+      check_fn(y, n)
+      return ts
     finally:
       if free_output:
         for b in (y if isinstance(y, tuple) else (y,)): b.free()
-  return steady(name, card.name, run_n, hi, lo, bound, verify)
+  return steady(name, card.name, sample, hi, lo, bound)
 
 
-def bw(name, tag, cg, total_bytes, hw_peak, min_gbps, *, samples=9):
-  cg.run(wait=True)
-  ts = []
-  for _ in range(samples):
-    cg.run(wait=True)
-    ts.append(max(t for _, t in cg.timings_us()))
-  us = median(ts)
-  gbps = total_bytes / (us * 1e3)
-  print(f"{tag:8s} bandwidth {name:28s} {gbps:6.1f} GB/s vs {hw_peak:5.1f} hw "
-        f"({gbps / hw_peak:5.1%} of hw, {us:7.1f} us, min {min_gbps:.0f} GB/s)", flush=True)
+def bw(name, tag, cg, total_bytes, hw_peak, min_gbps, *, samples=9, transfers=1):
+  longest = []
+  ts = samples_us(cg, samples, longest_op=longest)
+  gbps, best = (total_bytes / (stat(ts) * 1e3) for stat in (median, min))
+  print(f"{tag:8s} bandwidth {name:28s} median {gbps:6.1f} best {best:6.1f} GB/s "
+        f"({gbps/hw_peak:.1%} of {hw_peak:.1f} peak, min {min_gbps:.0f} GB/s)", flush=True)
+  if transfers > 1: assert total_bytes / transfers / (median(longest) * 1e3) >= min_gbps, f"{name}: slow individual transfer"
   assert gbps >= min_gbps, f"{name}: {gbps:.1f} GB/s < min {min_gbps:.1f} GB/s"
   return gbps
 
@@ -249,7 +255,7 @@ def tx(code): return [tt.decode(tt.outline(w)) for ins in code for w in ins.word
 
 
 def inner_loop(code):
-  end = next(i for i, ins in enumerate(code) if ins.op == "blt")
+  end = next(i for i, ins in enumerate(code) if ins.op == "blt" and code[i - 1].op != "lw")  # skip inline flag polls
   start = next(i for i, ins in enumerate(code[:end]) if ins.op == "label" and ins.label == code[end].label)
   return code[start + 1:end]
 

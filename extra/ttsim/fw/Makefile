@@ -20,9 +20,9 @@ all: $(OUT)/sim_worker.bin
 $(OUT)/worker_services_sim.hpp: $(FW)/worker_services.hpp
 	@mkdir -p $(OUT)
 	@/usr/bin/python3 -c 'import pathlib, sys; s = pathlib.Path(sys.argv[1]).read_text(); \
-	  old = "  if (rect_niu & RECT_ALL) {\n    u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;\n    if (active <= 1) { if (sent) write32(sent, val); return; }\n    r = worker_rect(active, niu, 5);\n  }"; \
+	  old = "  if (rect_niu & RECT_ALL) {\n    u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;\n    if (active <= 1) {\n      if (loopback && size && addr != src) { copy_l1(addr, src, size); fence(); }\n      if (sent) write32(sent, val);\n      return;\n    }\n    r = worker_rect(active, niu, 5);\n  }"; \
 	  assert old in s, "RECT_ALL block not found in worker_services.hpp"; \
-	  pathlib.Path(sys.argv[2]).write_text(s.replace(old, "  if (rect_niu & RECT_ALL) return sim_bcast_all(addr, size, niu, sent, val);", 1))' \
+	  pathlib.Path(sys.argv[2]).write_text(s.replace(old, "  if (rect_niu & RECT_ALL) return sim_bcast_all<loopback>(addr, size, niu, sent, val, loopback ? src : addr, peers);", 1))' \
 	  $< $@
 
 $(OUT)/sim_worker.bin: sim_worker.cpp $(OUT)/worker_services_sim.hpp $(FW)/noc.hpp $(FW)/abi.hpp $(FW)/image.ld.in

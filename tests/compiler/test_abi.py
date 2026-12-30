@@ -16,10 +16,12 @@ from tinybh.tools.disasm import disassemble
   (abi.FW_WAIT, "wait", (32, 1)),
   (abi.FW_ATOMIC, "atomic", (32, 45)),
   (abi.FW_BCAST, "bcast", (32, 64, 45, 48, 1)),
+  (abi.FW_MCAST, "mcast", (32, 64, 45, 48, 1, 128, 9)),
+  (abi.FW_PUT, "put", (45, 32, 64, 16, 48, 1)),
   (abi.FW_SEND, "send", (45, 32, 64, 16, 48, 1)),
   (abi.FW_DMA, "dma", (32, 0, 64, 512, 48, 1, 0, 1, 0)),
   (abi.FW_EXCHANGE, "exchange", (32, 48, 16)),
-], ids=["wait", "atomic", "bcast", "send", "dma", "exchange"])
+], ids=["wait", "atomic", "bcast", "mcast", "put", "send", "dma", "exchange"])
 def test_services(addr, method, args):
   b = RV32Builder()
   getattr(b.fw, method)(*args)
