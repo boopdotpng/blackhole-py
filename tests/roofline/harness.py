@@ -20,7 +20,7 @@ O = tt.TensixOp
 TRIPS = 1001
 FACES = 16
 L1_BW = 128.0        # Nominal Blackhole per-port L1 datapath (1024-bit = 128 B/cycle).
-NOC_BW = 64.0        # Bytes/cycle per NoC NIU direction (512-bit bus).
+NOC_BW = 64          # Bytes/cycle per NoC NIU direction (512-bit bus).
 PCIE_PEAK_GBPS = 63.0  # PCIe Gen5 x16 practical wire ceiling.
 ETH_LINK_GBPS = 49.15  # 400G Ethernet per-link per-direction payload peak.
 
@@ -45,6 +45,12 @@ def pack_floor(faces, *, rows=16, dtype=dtypes.f32, row_major=False, start=0):
   pacrs = rows * ((start % 4 + faces + 3) // 4) if row_major else faces * ((rows + 3) // 4)
   nbytes = faces * dtype_face_bytes(dtype, rows)
   return max(nbytes / L1_BW, pacrs * (1.0 if dtype is dtypes.fp8e4m3 else 2.0) if rows >= 4 else float(pacrs))
+
+
+def noc_flits(nbytes):
+  # Aligned payload. Each packet has a header and at most 256 data flits.
+  data = (nbytes + NOC_BW - 1) // NOC_BW
+  return data + (data + 255) // 256
 
 
 def dram_peak_gbps(card) -> float:

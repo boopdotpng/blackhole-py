@@ -1,5 +1,6 @@
 """Emission: from five scheduled streams to RV32 and Tensix code."""
 from __future__ import annotations
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from math import prod
@@ -8,6 +9,7 @@ from tinybh.autogen import cfg, tensix as tt
 from tinygrad.dtype import dtypes
 from tinybh.raw import ENGINES, Stream, check_words, emit_cfg_word, validate
 from tinybh.runtime import abi
+from .dsl import _core_envs, _core_only
 from .ir import MATH, PACK, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Send, Store, TX, load_refs, opener_of, val
 from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan
 
@@ -195,7 +197,8 @@ class Emitter(Stream):
           else:
             ptr, flag = self.credit_slots["pull"], (post.slot if post else 0)
             self.st(ZERO, self.address(o.src[0]), ptr)
-            self.st(ZERO, self.op("or", self.scalar(o.arg.peer), self.li(1 << 30)), ptr + 4)
+            niu = _peer_noc(self.p, o.arg.peer_xy, val(1), read=True)
+            self.st(ZERO, self.scalar(o.arg.peer | (1 << 30) | (niu << 24)), ptr + 4)
             self._transfer(self.li(ptr), ZERO, self.address(o.dst[0]), o.src[0].nbytes, flag=flag, val=self.bump(flag + 8)[1] if flag else ZERO)
           if post is not None: idx += 1
         case "COMM" if isinstance(o.arg, Barrier):
@@ -659,16 +662,31 @@ def emit_dma(e, o, post=None):
     e.scalar_stack.pop(); e.lbl(done)
     if not post: e.fw.wait(flag, seq)
 
-def _fanin_bcast(e, group, flag: int, seq, *, prepare=None, bcast_args=(0, 0)):
+def _fanin_bcast(e, group, flag: int, seq, src=None, dst=None):
   root, done = e.label(), e.label()
   e.br("bne", e.scalar(group.leader), ZERO, root)
   with e.scoped_scalars(): e.fw.atomic(flag + 16, e.scalar(group.target)); e.fw.wait(flag, seq)
   e.j(done); e.lbl(root)
   with e.scoped_scalars():
-    e.fw.wait(flag + 16, e.op("mul", seq, e.scalar(group.peers)))
-    if prepare is not None: bcast_args = prepare()
-    e.fw.bcast(*bcast_args, e.scalar(group.rect), flag, seq)
+    rect = e.scalar(group.rect)
+    e.fw.mcast(e.address(dst) if dst else 0, dst.nbytes if dst else 0, rect, flag, seq, e.address(src) if src else 0, e.scalar(group.peers))
   e.lbl(done)
+
+def _peer_noc(p, xy, pred, *, read=False):
+  # Count flows per directed link. Empty rows/columns can be collapsed: no
+  # traffic enters or leaves between adjacent workers. NoC0 is +XY, NoC1 -YX.
+  # NCRISC owns READ_BUF on NoC1 when it fetches a DRAM multicast.
+  if read and any(o.kind == "DMA" and isinstance(o.arg, Multicast) and o.arg.noc for o in p.ops): return 0
+  if not xy or not all(map(_core_only, (*xy, pred))): return int(not read)
+  routes = [(x, y, xy[0].evaluate(env), xy[1].evaluate(env)) for x, y, env in _core_envs(p) if pred.evaluate(env)]
+  def cost(noc):
+    loads, step = Counter(), 1 - 2 * noc
+    for x, y, tx, ty in routes:
+      if read: x, y, tx, ty = tx, ty, x, y  # route the response, not the request
+      for i in range((tx - x) * step % p.grid.cols): loads[0, (x + step * i) % p.grid.cols, ty if noc else y] += 1
+      for i in range((ty - y) * step % p.grid.rows): loads[1, x if noc else tx, (y + step * i) % p.grid.rows] += 1
+    return max(loads.values(), default=0), loads.total()
+  return int(cost(1)[0] < cost(0)[0] if read else cost(1) <= cost(0))
 
 def emit_collective(e, o):
   e._drain_dma()
@@ -677,24 +695,14 @@ def emit_collective(e, o):
   flag = e.credit_slots[o.id]
   credit, (first, seq) = flag + 16, e.bump(flag + 8)
   match o.arg:
-    case Multicast() as g:
-      def prep():
-        if not (src.id in e.p.placement and dst.id in e.p.placement and e.p.placement[src.id].at == e.p.placement[dst.id].at
-                and src.offset is val(0) and e.p.placement[src.id].depth == 1):
-          if dst.nbytes > 128: e.fw.send(e.ld(ZERO, abi.CORE_NOC), e.address(dst), e.address(src), dst.nbytes); e.fw.drain()
-          elif dst.nbytes > 0:
-            d, s = e.op("mv", e.address(dst)), e.op("mv", e.address(src))
-            with e.countdown(dst.nbytes, step=4):
-              e.st(d, e.ld(s, 0), 0); e.emit(RInst("addi", s, s, imm=4)); e.emit(RInst("addi", d, d, imm=4))
-            e.fence()
-        return e.address(dst), dst.nbytes
-      _fanin_bcast(e, g, flag, seq, prepare=prep)
+    case Multicast() as g: _fanin_bcast(e, g, flag, seq, src, dst)
     case Send() as s:
       sp, rp = e.scalar(s.send_pred), e.scalar(s.recv_pred)
       with e.when(rp): e.fw.atomic(credit, e.scalar(s.from_peer | (1 << 24)))
-      with e.when(sp): e.fw.wait(credit, seq); e.fw.send(e.scalar(s.peer), e.address(dst), e.address(src), src.nbytes, flag, seq)
+      with e.when(sp):
+        peer = e.scalar(s.peer | (_peer_noc(e.p, s.peer_xy, s.send_pred) << 24))
+        e.fw.put(peer, e.address(dst), e.address(src), src.nbytes, flag, seq)
       with e.when(rp): e.fw.wait(flag, seq)
-      with e.when(sp): e.fw.drain()
     case Gather() as g:
       pred, is_root = e.scalar(g.pred), e.scalar(g.is_root)
       if any(e.trips.get(k, 1) > 1 for k in o.scope):
@@ -702,8 +710,8 @@ def emit_collective(e, o):
           with e.when(is_root): e.fw.bcast(0, 0, abi.RECT_ALL | (1 << 24), credit, first)
           with e.when(pred): e.fw.wait(credit, first)
       with e.when(pred):
-        e.fw.send(e.scalar(g.root), e.op("add", e.address(dst), e.scalar(g.at * src.nbytes)), e.address(src), src.nbytes)
-        e.fw.drain(); e.fw.atomic(flag, e.scalar(g.root | (1 << 24)))
+        root = e.scalar(g.root | (_peer_noc(e.p, g.root_xy, g.pred) << 24))
+        e.fw.put(root, e.op("add", e.address(dst), e.scalar(g.at * src.nbytes)), e.address(src), src.nbytes, flag)
       with e.when(is_root): e.fw.wait(flag, e.op("mul", seq, e.li(g.count)))
 
 # **** Program assembly ****

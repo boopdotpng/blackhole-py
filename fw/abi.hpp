@@ -14,7 +14,7 @@ inline constexpr u32 CORE_X = 0x74, CORE_Y = 0x14, CORE_ID = 0x18, CORE_NOC = 0x
 inline constexpr u32 NCRISC_GO = 0x30, WORK_READY = 0x34, STEP_EPOCH = 0x38, TRISC_BOOT = 0x3C, COL_DONE = 0x40, COL_SELF = 0x50;
 inline constexpr u32 LINK_NOC = 0x60, DRAM_BANKS_ADDR = 0x64, LINK_RANK = 0x68, LINK_LANE = 0x6C, LINK_LINKS = 0x70;
 inline constexpr u32 READ_STAGE = 0x80, READ_STAGE_SIZE = 0x100;
-inline constexpr u32 WORKER_BASE = 0x200, FLAG_STAGE = 0x4800, SEND_STAGE = 0x4900, EXCHANGE_STAGE = 0x4980;
+inline constexpr u32 WORKER_BASE = 0x200, FLAG_STAGE = 0x4800, SEND_STAGE = 0x4900, EXCHANGE_STAGE = 0x4980, MCAST_STAGE = 0x49A0;
 inline constexpr u32 FW_WAIT = WORKER_BASE + 0x04, FW_DMA = WORKER_BASE + 0x14, RECT_ALL = 1u << 25;
 
 // Dispatch slots, write staging, CB control, and 2 x 32 KiB ping-pong program slots.
@@ -88,7 +88,7 @@ constexpr u32 link_ready(u32 s)     { return link_tx(s) + LINK_BYTES; }
 constexpr u32 link_flag(u32 s)      { return link_rx(s) + LINK_BYTES; }
 constexpr u32 link_work(u32 i)      { return LINK_BOX + 0x100 + 16 * i; }
 
-static_assert(SEND_STAGE + QN * 16 <= EXCHANGE_STAGE && EXCHANGE_STAGE + 32 <= DISPATCH_SLOT0 && KERNEL_CTRL + CTRL_MAX <= PROG_SLOT0);
+static_assert(SEND_STAGE + QN * 16 <= EXCHANGE_STAGE && EXCHANGE_STAGE + 32 <= MCAST_STAGE && MCAST_STAGE + 32 <= DISPATCH_SLOT0 && KERNEL_CTRL + CTRL_MAX <= PROG_SLOT0);
 static_assert(X280_RING_OFF + QUEUE_DEPTH * QUEUE_ENTRY_BYTES <= X280_STATS_OFF && X280_PROF_OFF + X280_PROF_CAP * 32 <= X280_INLINE_OFF && X280_INLINE_OFF + INLINE_SLOTS * INLINE_BYTES <= 0x100000);
 static_assert(link_tx(LINK_SLOTS) <= link_rx(0) && link_rx(LINK_SLOTS) <= 0x70000 && link_work(140) <= link_credit(0));
 

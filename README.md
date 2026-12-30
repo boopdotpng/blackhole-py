@@ -163,5 +163,8 @@ flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m pytest -q tests/test_r
 
 Add `-s` to see the roofline measurements. The median is the regression check. For loops, `min-fit` estimates steady cycles/trip
 from the fastest long and short runs; `fastest` is the measured long run including launch overhead. The model is a reference,
-not a measured optimum: for example, NoC payload bandwidth omits synchronization, and row-major unpack can be issue-limited.
-Compare schedules with the same layout, precision and transfers.
+not a measured optimum. `test_noc.py` separates streaming, acknowledged writes, and synchronized transfers: a 4 KiB payload
+uses 65 flits including its header, but a ring also pays for shared links, credits and completion. `test_dram_latency` measures
+one outstanding request (write ACK, not GDDR persistence); `test_dram_raw_ports` measures saturated bandwidth. The paired
+checks cap both cycles and the ratio to a direct NIU loop against measured P150 baselines (+5% NoC, +2% DRAM latency).
+These are regression tolerances, not claims that every schedule is within that percentage of peak.

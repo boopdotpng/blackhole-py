@@ -9,6 +9,8 @@ __asm__(".section .entry, \"ax\", @progbits\n"
         "j fw_send\n"                // 0x210: FW_SEND
         "j fw_dma\n"                 // 0x214: FW_DMA
         "j fw_exchange\n"            // 0x218: FW_EXCHANGE
+        "j fw_put\n"                 // 0x21C: FW_PUT
+        "j fw_mcast\n"               // 0x220: FW_MCAST
         "_brisc_boot:  " SET_SP(STACK_TOP)       "j brisc_main\n"
         "brisc_ret:    " SET_SP(STACK_TOP)       "j brisc_done\n"
         "ncrisc_entry: " SET_SP(STACK_TOP)       "j ncrisc_main\n"

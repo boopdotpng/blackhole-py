@@ -64,44 +64,58 @@ static u32 flag_line(u32 niu, u32 buf, u32 &tid) {
   return FLAG_STAGE + niu * 128 + idx * 16;
 }
 
-static void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sent, u32 val) {
+template<bool loopback> INLINE void bcast_send(u32 addr, u32 size, u32 niu, const WorkerRect &r, u32 sent, u32 val, u32 src, u32 peers) {
   u32 buf = MCAST_BUF, tid;
   auto *c = cmd_buf(niu, buf);
-  c->ret.coord = r.coord; c->ctrl = r.ctrl;
+  c->ret.coord = r.coord; c->ctrl = r.ctrl | (loopback ? CTRL_BRCST_SRC_INCLUDE : 0u);
   if (r.excl) [[unlikely]] c->brcst_exclude = r.excl;
+  if constexpr (loopback) WAIT_FAST(!before(read32(sent + 16), val * peers));
   if (size) {
     auto fifo = Q->fifo[niu][buf];
     c->packet_tag = 2u << 10;
     for (;;) {
       u32 n = min_v(size, NOC_MAX_BURST);
-      c->set_range(addr, addr, n); noc_push(niu, buf, fifo);
+      c->set_range(src, addr, n); noc_push(niu, buf, fifo);
       if (!(size -= n)) break;
-      addr += n;
+      addr += n; src += n;
     }
     Q->fifo[niu][buf] = fifo;
   }
   if (sent) {
-    write32(sent, val);
-    u32 at = flag_line(niu, buf, tid) + (sent & 15u);
+    // A blocking multicast consumes its own release before reusing this slot.
+    u32 at = MCAST_STAGE + niu * 16;
+    if constexpr (loopback) tid = 2;
+    else { write32(sent, val); at = flag_line(niu, buf, tid); }
+    at += sent & 15u;
     write32(at, val); readback(at);
     c->set_range(at, sent, 4); c->packet_tag = tid << 10; noc_issue(niu, buf);
   }
   if (r.excl) [[unlikely]] c->brcst_exclude = 0;
 }
 
-static __attribute__((noinline)) void broadcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val) {
+template<bool loopback = false> static void broadcast(u32 addr, u32 size, u32 rect_niu, u32 sent, u32 val, u32 src = 0, u32 peers = 0) {
   u32 niu = (rect_niu >> 24) & 1u;
   WorkerRect r;
   if (rect_niu & RECT_ALL) {
     u32 active = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT))->active;
-    if (active <= 1) { if (sent) write32(sent, val); return; }
+    if (active <= 1) {
+      if (loopback && size && addr != src) { copy_l1(addr, src, size); fence(); }
+      if (sent) write32(sent, val);
+      return;
+    }
     r = worker_rect(active, niu, 5);
   } else {
     u32 lo = rect_niu & 0xFFFu, hi = (rect_niu >> 12) & 0xFFFu;
-    if (lo == hi) { if (sent) write32(sent, val); return; }
+    if (lo == hi && !loopback) { if (sent) write32(sent, val); return; }
     r = {niu ? ((hi << 12) | lo) : ((lo << 12) | hi), CTRL_WRITE | static_vc(5) | CTRL_BRCST_PACKET, 0};
   }
-  bcast_send(addr, size, niu, r, sent, val);
+  bcast_send<loopback>(addr, size, niu, r, sent, val, loopback ? src : addr, peers);
+}
+
+INLINE void q_complete(const Transfer &t, u32 next) {
+  Q->retired = next;
+  if (t.rect) broadcast(t.local, t.size, t.rect, t.addr, t.val);
+  else if (t.addr) { write32(t.addr, t.val); fence(); }
 }
 
 static __attribute__((noinline)) void q_retire() {
@@ -117,9 +131,7 @@ static __attribute__((noinline)) void q_retire() {
       if (noc_ctrl_busy(niu, buf) || before(left, t.end)) break;
       Q->initiated = left; fence(); continue;
     }
-    Q->retired = ++r;
-    if (t.rect) broadcast(t.local, t.size, t.rect, t.addr, t.val);
-    else if (t.addr) { write32(t.addr, t.val); fence(); }
+    q_complete(t, ++r);
   }
 }
 
@@ -164,7 +176,18 @@ static COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local)
   if (!write) fence();
 }
 
-static COLD void drain() { while (Q->retired != Q->issued) q_retire(); fence(); }
+// A blocking drain can wait for initiation while the transaction is in flight.
+// A zero outstanding count alone is ambiguous until the command has left the FIFO.
+static void drain() {
+  u32 niu = Q->niu, r = Q->retired;
+  while (r != Q->issued) {
+    Transfer &t = Q->e[r % QN];
+    noc_wait_tid(niu, niu && !t.rect ? WRITE_BUF : READ_BUF, QTID + r % QN, t.end);
+    q_complete(t, ++r);
+  }
+  Q->initiated = Q->own->pushed;
+  fence();
+}
 static COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
 
 static __attribute__((noinline)) void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local) {
@@ -217,6 +240,36 @@ void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
   if (size) { u32 niu = (rect >> 24) & 1u; noc_drain(niu, MCAST_BUF); wait_zero(outgoing_reg(niu, 2)); }
 }
 
+// L1 fan-out (size zero for a barrier). Send directly to every destination,
+// including the root, and wait for loopback before returning to the producer.
+void fw_mcast(u32 dst, u32 size, u32 rect, u32 flag, u32 val, u32 src, u32 peers) {
+  broadcast<true>(dst, size, rect, flag, val, src, peers);
+  WAIT_FAST(!before(read32(flag), val));
+}
+
+// NCRISC synchronous peer write. TID 5 and WRITE_BUF are independent of BRISC's
+// read queue on NoC0. Wait for *remote* completion before signalling via NoC1;
+// atomic and write packets are not ordered, even on the same VC.
+void fw_put(u32 coord_niu, u32 dst, u32 src, u32 size, u32 counter, u32 credit) {
+  u32 niu = coord_niu >> 24, coord = coord_niu & 0xfffu;
+  auto *c = cmd_buf(niu, WRITE_BUF);
+  c->set_write_vc();
+  c->packet_tag = 5u << 10;
+  c->ret.coord = coord;
+  // A send needs one receive credit. Gather destinations are already armed.
+  if (credit) WAIT_FAST(!before(read32(counter + 16), credit));
+  auto &fifo = Q->fifo[niu][WRITE_BUF];
+  while (size) {
+    u32 n = min_v(size, NOC_MAX_BURST);
+    c->set_range(src, dst, n);
+    noc_push(niu, WRITE_BUF, fifo);
+    size -= n; src += n; dst += n;
+  }
+  noc_drain(niu, WRITE_BUF);
+  wait_zero(outstanding_reg(niu, 5));
+  noc_issue_atomic(1, counter, coord);
+}
+
 void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
   if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
   u32 n = Q->issued, stage = SEND_STAGE + (n % QN) * 16 + (flag & 15u);
@@ -235,6 +288,16 @@ void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
 
 static COLD void dma_slow(u32 lo, u32 hi, u32 local, u32 size_rows, u32 out, u32 val, u32 rect, u32 pitch) {
   u32 rows = pitch ? (size_rows >> 20) : 1u, size = pitch ? (size_rows & 0xFFFFFu) : size_rows;
+  // BRISC may borrow NoC1 READ_BUF for a peer pull. Keep completion ordered
+  // with its NoC0 queue; TID 6 is independent of NCRISC writes on NoC1.
+  if (!pitch && !rect && !Q->niu && is_tile(hi) && (hi & (1u << 24))) {
+    drain();
+    noc_move_tid(1, 0, 6, 128, lo, hi, size, local);
+    noc_drain(1, READ_BUF);
+    wait_zero(outstanding_reg(1, 6));
+    if (out) { write32(out, val); fence(); }
+    return;
+  }
   u32 n = Q->issued, tid = QTID + n % QN, niu = Q->niu;
   u32 write = (niu && rect) ? 0u : niu;
   if (rows && size) {

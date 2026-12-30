@@ -193,7 +193,7 @@ def _noc_note(role: str, call: int, regs: _Regs) -> str | None:
   if call == abi.FW_ATOMIC:
     m = "posted +1" if arg(2) == 0 else "fetch-add +1" if arg(2) is not None else "atomic +1"
     return f"{m} to {ctrl(0) or 'a0'} (coord_niu={val(1)})"
-  if call == abi.FW_BCAST and arg(1) is not None:
+  if call in (abi.FW_BCAST, abi.FW_MCAST) and arg(1) is not None:
     c = ctrl(3)
     if arg(1) == 0: return f"barrier release ({c}={val(4)})" if c else "barrier release"
     parts = [x for x in (regs.sym.get(_A0), f"post {c}={val(4)}" if c else None) if x]
@@ -203,6 +203,7 @@ def _noc_note(role: str, call: int, regs: _Regs) -> str | None:
     sr, pitch = arg(3), arg(7)
     size = f"{sr >> 20}x{sr & 0xFFFFF} B" if sr is not None and pitch else f"{val(3)} B"
     return f"NoC DMA {'DRAM -> L1' if role == 'BRISC' else 'L1 -> DRAM or NoC1 multicast read'}, {size} @ {ctrl(0) or 'a0'}"
+  if call == abi.FW_PUT: return f"NoC put {val(3)} B, increment counter {val(4)}"
   if call == abi.FW_SEND: return f"NoC send {val(3)} B to tile {val(0)}"
   return f"ERISC exchange {val(2)} B" if call == abi.FW_EXCHANGE else None
 
@@ -417,7 +418,7 @@ def _fold_rmwcib(run: list[tuple[int, dict]], indent: str, color: bool) -> list[
 def _inst_color(text: str, note: str) -> str | None:
   op = text.lstrip().split()[0] if text.strip() else ""
   if op in _SYNC_OPS or "FW_WAIT" in text or "PC_BUF" in note: return "YELLOW"
-  if any(k in text for k in ("FW_DMA", "FW_BCAST", "FW_SEND", "FW_ATOMIC", "FW_EXCHANGE")): return "CYAN"
+  if any(k in text for k in ("FW_DMA", "FW_BCAST", "FW_MCAST", "FW_PUT", "FW_SEND", "FW_ATOMIC", "FW_EXCHANGE")): return "CYAN"
   if op.startswith(("tt.RMWCIB", "tt.SETC16")): return "BLACK"
   if op.startswith("tt.SETADC"): return "green"
   if op.startswith("tt."): return "GREEN"

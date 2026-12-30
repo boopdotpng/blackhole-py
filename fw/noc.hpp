@@ -77,7 +77,7 @@ INLINE void invalidate_icache() { write32(CFG_RISCV_IC_INVALIDATE, 0x1F); fence(
 inline constexpr u32 NOC0_REGS = 0xFFB20000, NOC_INSTANCE_OFFSET = 0x10000, CMD_BUF_STRIDE = 0x800, NOC_MAX_BURST = 0x4000;
 inline constexpr u32 NOC_CLEAR_OUTSTANDING = 0x60, NOC_CMD_BUF_AVAIL = 0x64, NOC_NIU_CFG_0 = 0x100, NOC_ID_LOGICAL = 0x148;
 inline constexpr u32 NOC_OUTSTANDING = 0x240, NOC_OUTGOING = 0x280, NIU_CFG_FIFO_EN = 1u << 16, PCIE_COORD = (1u << 24) | (24u << 6) | 19u;
-inline constexpr u32 CTRL_WRITE = 1u << 1, CTRL_RESP_MARKED = 1u << 4, CTRL_BRCST_PACKET = 1u << 5, CTRL_VC_STATIC = 1u << 7;
+inline constexpr u32 CTRL_WRITE = 1u << 1, CTRL_RESP_MARKED = 1u << 4, CTRL_BRCST_PACKET = 1u << 5, CTRL_VC_STATIC = 1u << 7, CTRL_BRCST_SRC_INCLUDE = 1u << 17;
 constexpr u32 static_vc(u32 vc) { return CTRL_VC_STATIC | (vc << 13); }
 constexpr u32 dram_write_vc(u32 coord) { return coord & 1u; }
 

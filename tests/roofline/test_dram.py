@@ -10,9 +10,55 @@ import pytest
 import tinybh as bh
 from tinybh import dtypes
 from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
+from tinybh.raw import Stream
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
-from .harness import NOC_BW, PCIE_PEAK_GBPS, Steady, bw, dram_b_per_cyc, dram_peak_gbps, hw, steady_kernel
+from .harness import PCIE_PEAK_GBPS, Steady, bw, dram_b_per_cyc, dram_peak_gbps, hw, noc_flits, samples_us, steady, steady_kernel
+from .noc import port
+
+
+@hw
+@pytest.mark.parametrize("size", [64, 4096])
+@pytest.mark.parametrize("write", [False, True], ids=["read", "write-ack"])
+def test_dram_latency(card, size, write):
+  """One outstanding transaction. Reuse the exact same port/page for NIU vs FW_DMA."""
+  buf, local = card.alloc_dram(4096), abi.DATA_BASE
+  def sample(n, raw):
+    role = int(write)
+    b = Stream(role)
+    # Prime the address and VC once with the board's actual DRAM mapping.
+    b.fw.dma(S0, 0, local, size); b.fw.drain()
+    # Poison the priming result (read), or change the source (write), so
+    # checking the first word below requires a transfer from the actual loop.
+    b.st(b.li(local), b.li(n) if write else ZERO, 0); b.fence()
+    if raw:
+      cmd, _, drain = port(b, role, 1 + role)
+      b.st(cmd, b.li(5 << 10), 24)
+      with b.loop(n): b.st(cmd, b.li(1), 64); drain()
+    else:
+      with b.loop(n): b.fw.dma(S0, 0, local, size); b.fw.drain()
+    code, ret = b.assemble()[0], Stream(0).assemble()[0]
+    prog = Program.pack((*((ret, code) if write else (code, ret)), ret, ret, ret), active=1,
+                        flags=abi.PROG_DMA_ONLY, scratch=(local + size,))
+    marker = n.to_bytes(4, "little") * (size // 4)
+    l1 = card.at(card.workers[0], local).mv[:size]
+    l1[:] = (bytes(4) + marker[4:]) if write else bytes(size)
+    card.copy_host(True, buf.addr, bytes(size) if write else marker)
+    g = Queue(); g.exec(card, prog, [buf], timed=True)
+    ts = samples_us(g.compile())
+    if write: card.copy_host(False, buf.addr, got := bytearray(size))
+    else: got = bytes(l1)
+    assert got == marker
+    return ts
+  try:
+    # Measured tile RTT plus the memory controller (boop-docs/notes/noc_findings.md).
+    # A write ACK is not a measure of when the bytes reach GDDR6.
+    model = (319 if write else 429) + (size // 64 - 1) * (1 if write else 1.4)
+    name = f"DRAM {'write ACK' if write else 'read'} {size}B"
+    niu, fw = ({64: (328, 477), 4096: (400, 550)} if write else {64: (434, 577), 4096: (535, 681)})[size]
+    direct = steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
+    steady(f"FW {name}", card.name, lambda n: sample(n, False), 512, 128, Steady(model, fw * 1.02 * min(1, direct / niu)))
+  finally: buf.free()
 
 
 @hw
@@ -149,10 +195,10 @@ def test_dram_dsl(card):
     steady_kernel(card, dram_read_2d, (b_2d,), 128, 32, f"DRAM 2D read {nw}c", Steady(f_2d, f_2d * 1.12),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), x2d[w, 0, :, :4]) for w in check_ws],
                   flag_checks=rd_flags)
-    steady_kernel(card, dram_mcast_row, (b_row,), 256, 64, "DRAM mcast row", Steady(max(rows * 4096 / b_per_cyc, 4096 / NOC_BW), 690.0),
+    steady_kernel(card, dram_mcast_row, (b_row,), 256, 64, "DRAM mcast row", Steady(max(rows * 4096 / b_per_cyc, noc_flits(4096)), 690.0),
                   lambda y, n: [np.testing.assert_allclose(y.numpy(worker=w, raw=True), xrow[w % rows].mean(axis=0) * n, rtol=1e-5, atol=1e-4)
                                 for w in (0, 7, 17, nw - 1)])
-    steady_kernel(card, dram_mcast_all, (b_1,), 128, 32, f"DRAM mcast all {nw}c", Steady(4096 / NOC_BW, 1150.0),
+    steady_kernel(card, dram_mcast_all, (b_1,), 128, 32, f"DRAM mcast all {nw}c", Steady(noc_flits(4096), 1150.0),
                   lambda y, n: [np.testing.assert_allclose(y.numpy(worker=w, raw=True), x1.mean(axis=0) * n, rtol=1e-5, atol=1e-4) for w in check_ws])
   finally:
     for buf in (b_all, b_2d, b_row, b_1, l1_in, l1_2d, out_2d): buf.free()

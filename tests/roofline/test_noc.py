@@ -15,7 +15,8 @@ from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK
 from tinybh.compiler.trace import rect
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
-from .harness import NOC_BW, Steady, hw, inner_loop, steady_kernel
+from .harness import Steady, hw, inner_loop, noc_flits, steady_kernel
+from .noc import fanin_cycles, reference, ring_cycles
 
 
 @bh.kernel(cores=10)
@@ -30,9 +31,34 @@ def _k_dual_noc_ring(g, x, *, trips=16):
 
 
 @hw
+@pytest.mark.parametrize("noc,step", [(0, 1), (1, 1), (1, -1)])
+@pytest.mark.parametrize("size", [4096, 16384])
+def test_raw_noc_ring(card, noc, step, size):
+  short = step == 1 - 2 * noc
+  # Measured P150 cycles, ordered stream / wait for ACK / FW_SEND stream.
+  # The reverse route shares the busiest link nine ways, independent of the payload.
+  baselines = {4096: (74, 223, 182), 16384: (267, 423, 284)} if short else {4096: (777, 870, 804), 16384: (2829, 2836, 2829)}
+  for mode, baseline in zip(("stream", "ack", "fw"), baselines[size]):
+    if mode == "fw" and not noc: continue  # FW_SEND is the NoC1 asynchronous queue.
+    reference(card, 10, noc, step, size, mode, Steady(ring_cycles(size, mode, short=short), baseline * 1.05))
+
+
+@hw
 def test_collectives_roofline(card):
-  # NoC bounds are payload serialization only; barriers have only a latency sanity check.
-  nw = len(card.workers)
+  nw, packet = len(card.workers), noc_flits(4096)
+  # Time direct NIU protocols before allocating any live inputs at DATA_BASE.
+  # Absolute gates protect against a shared slowdown. Relative gates isolate DSL + firmware cost.
+  def paired(mode, cores, model, raw_base, dsl_base):
+    size = 0 if mode == "barrier" else 4096
+    noc, step = (0, 1) if mode == "exchange" else (1, 0)
+    raw = reference(card, cores, noc, step, size, mode, Steady(model, raw_base * 1.05))
+    return Steady(model, 1.05 * dsl_base * min(1, raw / raw_base))
+  send = paired("exchange", 10, ring_cycles(4096), 411, 532)
+  gather = paired("gather", 10, 10 * packet, 997, 1262)
+  bar_col = paired("barrier", 10, fanin_cycles(10), 258, 332)
+  mc_col = paired("mcast", 10, fanin_cycles(10, 4096), 311, 380)
+  bar_all = paired("barrier", nw, fanin_cycles(nw), 980, 1065)
+  mc_all = paired("mcast", nw, fanin_cycles(nw, 4096), 1033, 1112)
 
   @bh.kernel(cores=4)
   def k_l1_copy(g, x, *, trips):
@@ -85,21 +111,21 @@ def test_collectives_roofline(card):
   all4 = bh.Buffer.shard_l1(all4_np, card, layout=bh.TILED)
   all1 = bh.Buffer.shard_l1(np.arange(nw, dtype=np.float32)[:, None, None, None] + elem4[:1], card, layout=bh.TILED)
   try:
-    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(4096 / NOC_BW, 235.0),
+    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(packet, 213 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w]) for w in range(4)])
-    steady_kernel(card, k_mcast_col, (t4,), 512, 128, "L1 mcast col 4f", Steady(4096 / NOC_BW, 860.0),
+    steady_kernel(card, k_mcast_col, (t4,), 512, 128, "L1 mcast col 4f", mc_col,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
-    steady_kernel(card, k_send_ring, (t4,), 512, 128, "L1 send ring 4f", Steady(4096 / NOC_BW, 1180.0),
+    steady_kernel(card, k_send_ring, (t4,), 512, 128, "L1 send ring 4f", send,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[(w + 9) % 10]) for w in range(10)])
-    steady_kernel(card, k_gather_col, (t4,), 512, 128, "L1 gather 10x 4f", Steady(10 * 4096 / NOC_BW, 1580.0),
+    steady_kernel(card, k_gather_col, (t4,), 512, 128, "L1 gather 10x 4f", gather,
                   lambda y, _: np.testing.assert_array_equal(y.numpy(worker=0, raw=True), vals))
-    steady_kernel(card, k_barrier_col, (t1,), 512, 128, "L1 barrier 10c", Steady(64.0, 480.0, "sanity"),
+    steady_kernel(card, k_barrier_col, (t1,), 512, 128, "L1 barrier 10c", bar_col,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w, :1]) for w in range(10)])
-    steady_kernel(card, k_remote_read, (t4,), 512, 128, "L1 remote_read 4f", Steady(10 * 4096 / NOC_BW, 730.0),
+    steady_kernel(card, k_remote_read, (t4,), 512, 128, "L1 remote_read 4f", Steady(10 * packet, 672 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
-    steady_kernel(card, k_mcast_all, (all4,), 256, 64, f"L1 mcast all {nw}c", Steady(4096 / NOC_BW, 1780.0),
+    steady_kernel(card, k_mcast_all, (all4,), 256, 64, f"L1 mcast all {nw}c", mc_all,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in (0, nw // 2, nw - 1)])
-    steady_kernel(card, k_barrier_all, (all1,), 256, 64, f"L1 barrier all {nw}c", Steady(64.0, 1360.0, "sanity"),
+    steady_kernel(card, k_barrier_all, (all1,), 256, 64, f"L1 barrier all {nw}c", bar_all,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), np.full((1, 16, 16), float(w), np.float32) + elem4[:1])
                                 for w in (0, nw // 2, nw - 1)])
   finally:
@@ -107,27 +133,49 @@ def test_collectives_roofline(card):
 
 
 @hw
-@pytest.mark.parametrize("faces,limit", [(4, 1500), (64, 14000)])
-def test_noc_ring_feedback(card, faces, limit):
+@pytest.mark.parametrize("faces,step,baseline", [(4, 1, 776), (16, 1, 1132), (16, -1, 1250), (64, 1, 2715)])
+def test_noc_ring_feedback(card, faces, step, baseline):
   """Unlike isolated send latency, the final payload depends on every trip, including the local copy."""
   @bh.kernel(cores=10)
   def rotate(g, x, *, trips):
     w = g.l1(x)
     x.l1_copy(to=w)
-    for _ in g.loop(trips): w.send(to=(0, (g.core.y + 1) % 10), source=(0, (g.core.y + 9) % 10)).l1_copy(to=w)
+    peer = lambda d: (0, (g.core.y + (d % 10)) % 10)
+    for _ in g.loop(trips): w.send(to=peer(step), source=peer(-step)).l1_copy(to=w)
     return w
 
   data = np.arange(10 * faces * 256, dtype=np.float32).reshape(10, faces, 16, 16)
   x = bh.Buffer.shard_l1(data, card, layout=bh.TILED)
   def check(y, n):
-    for w in range(10): np.testing.assert_array_equal(y.numpy(worker=w, raw=True), data[(w - n) % 10])
-  try: steady_kernel(card, rotate, (x,), 259, 63, f"send + local copy {faces}f", Steady(2 * faces * 1024 / NOC_BW, limit), check)
+    for w in range(10): np.testing.assert_array_equal(y.numpy(worker=w, raw=True), data[(w - n * step) % 10])
+  model = ring_cycles(faces * 1024) + noc_flits(faces * 1024)
+  try: steady_kernel(card, rotate, (x,), 259, 63, f"send y{step:+} + local copy {faces}f", Steady(model, baseline * 1.05), check)
+  finally: x.free()
+
+
+@hw
+@pytest.mark.parametrize("cores,noc", [(1, 0), (11, 1), (20, 0)])
+def test_noc_mcast_loopback(card, cores, noc):
+  """Vary the payload on every trip, across a burst boundary, including a partial final column."""
+  @bh.kernel(cores=cores)
+  def replicate(g, x):
+    out = g.l1(x)
+    for i in g.loop(9): x[i].mcast(to=g.core.all, noc=noc).l1_copy(to=out[i])
+    return out
+
+  data = np.arange(cores * 9 * 17 * 256, dtype=np.float32).reshape(cores, 9, 17, 16, 16)
+  x = bh.Buffer.shard_l1(data, card, layout=bh.TILED)
+  try:
+    y = replicate(x)
+    try:
+      for w in range(cores): np.testing.assert_array_equal(y.numpy(worker=w, raw=True), data[0])
+    finally: y.free()
   finally: x.free()
 
 
 @hw
 def test_dual_noc_ring_and_mesh_bisection(card):
-  """Dual-NoC bidirectional ring (NoC0 remote_read + NoC1 send = 128 B/cyc) and 140c 2D bisection/ring rooflines."""
+  """Dual-NoC bidirectional ring (NoC1 remote_read + NoC0 send = 128 B/cyc) and 140c 2D bisection/ring rooflines."""
   nw, cols, rows = len(card.workers), card.grid.cols, card.grid.rows
   half_c = cols // 2
 
@@ -154,10 +202,10 @@ def test_dual_noc_ring_and_mesh_bisection(card):
       for w in range(10):
         np.testing.assert_array_equal(ra.numpy(worker=w, raw=True), vals10[(w + 1) % 10])
         np.testing.assert_array_equal(rb.numpy(worker=w, raw=True), vals10[(w + 9) % 10])
-    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(4096 / NOC_BW, 1500.0), chk_dual)
-    steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * 4096 / NOC_BW, 3200.0),
+    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 575 * 1.05), chk_dual)
+    steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * noc_flits(4096), 974 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + half_c * rows) % nw]) for w in check_ws])
-    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(4096 / NOC_BW, 1800.0),
+    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(ring_cycles(4096), 850 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + nw - 1) % nw]) for w in check_ws])
   finally:
     t10.free()
@@ -351,9 +399,10 @@ def test_noc_collectives_codegen():
   for role in (UNPACK, MATH, PACK): assert not any(i.op == "tx" for i in p_cp.assembly[role])
 
   l1_mc = bh.kernel(lambda g, x: x.mcast(to=g.core.col), cores=10)
-  assert any(i.op == "call" and i.imm == abi.FW_SEND for i in l1_mc.lower(bh.Buffer((4, 16, 16), dtypes.f32, l1=True)).assembly[NCRISC])
-  small = l1_mc.lower(bh.Buffer((1, 16), dtypes.f32, l1=True)).assembly[NCRISC]
-  assert any(i.op == "lw" for i in small) and not any(i.op == "call" and i.imm == abi.FW_SEND for i in small)
+  for shape in ((1, 16), (4, 16, 16)):
+    code = l1_mc.lower(bh.Buffer(shape, dtypes.f32, l1=True)).assembly[NCRISC]
+    calls = {i.imm for i in code if i.op in ("call", "tail")}
+    assert abi.FW_MCAST in calls and abi.FW_SEND not in calls
 
   @bh.kernel(cores=20)
   def noc_variants(g, x):
@@ -364,9 +413,9 @@ def test_noc_collectives_codegen():
             x.send(to=(g.core.x, g.core.y + 1), source=(g.core.x, g.core.y - 1), when=(g.core.y % 2 == 0), recv_when=(g.core.y % 2 == 1)),
             x.gather(root=(0, g.core.y), at=g.core.x, count=2))
   p_v = noc_variants.lower(bh.Buffer((16, 16), dtypes.f32, l1=True))
-  assert p_v.binary.image and {abi.FW_BCAST, abi.FW_SEND} <= {i.imm for i in p_v.assembly[NCRISC] if i.op == "call"}
+  assert p_v.binary.image and {abi.FW_MCAST, abi.FW_PUT} <= {i.imm for i in p_v.assembly[NCRISC] if i.op == "call"}
   assert any(i.op == "call" and i.imm == abi.FW_ATOMIC for i in p_v.assembly[BRISC] + p_v.assembly[NCRISC])
 
   p_dr = _k_dual_noc_ring.lower(bh.Buffer((4, 16, 16), dtypes.f32, l1=True))
   assert any(i.op == "call" and i.imm == abi.FW_DMA for i in inner_loop(p_dr.assembly[BRISC]))
-  assert any(i.op == "call" and i.imm == abi.FW_SEND for i in inner_loop(p_dr.assembly[NCRISC]))
+  assert any(i.op == "call" and i.imm == abi.FW_PUT for i in inner_loop(p_dr.assembly[NCRISC]))
