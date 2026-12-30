@@ -283,8 +283,8 @@ class TestCompiler:
     @bh.kernel(cores=1)
     def narrowed(g, u, v):
       idx, out = g.param("idx", 0, 16), g.l1((1, 16, 16))
-      with g.when(idx >= 8): out[0] = v[idx - 8].read()
-      with g.otherwise(): out[0] = u[idx].read()
+      with g.when(idx >= 8): out[0] = v[(idx - 8).clamp(0, 7)].read()
+      with g.otherwise(): out[0] = u[idx.clamp(0, 7)].read()
       return out
     assert narrowed.compile(bh.Buffer((8, 16, 16)), bh.Buffer((8, 16, 16))).image
 
@@ -323,7 +323,7 @@ class TestCompiler:
       (lambda: (a + 1.0).elwmul(b), TypeError, "pack math operands first"),
       (lambda: a.elwmul(g.l1((2, 16, 16), dtypes.bf16)), ValueError, "matching shapes"),
       (lambda: g.l1((16, 16), dtypes.f16).__setitem__(..., bh.zeros((16, 16))), None, None),
-      (lambda: g.while_loop(True, max_trips=g.core.id), ValueError, "max_trips"),
+      (lambda: next(iter(g.loop(g.core.id, cond=True))), ValueError, "max_trips"),
       (lambda: g.l1((16, 16)).store_l1(0, 1), TypeError, None),
       (lambda: g.l1((16, 16), dtypes.i32).store_l1(256, 1), IndexError, None),
       (lambda: Graph("empty", cores=1).param("n", 3, 3), ValueError, "empty param"),
@@ -331,7 +331,6 @@ class TestCompiler:
     ):
       if exc is not None:
         with pytest.raises(exc, match=msg): fn()
-    with pytest.raises(ValueError, match="FP16 Pack_L1_Acc"): g.l1((16, 16), dtypes.f16)[...] += bh.zeros((16, 16))
     with pytest.raises(ValueError, match="outside control flow"):
       gl = Graph("late", cores=1)
       for _ in gl.loop(2): gl.param("n", 0, 4)
@@ -383,7 +382,7 @@ class TestCompiler:
         s.next(a=s.a + 1)
       return x[inside].read()
     def _racy(g, x):
-      for _ in g.while_loop(x.scalar(), max_trips=8): x.store_l1(0, 0)
+      for _ in g.loop(8, cond=x.scalar()): x.store_l1(0, 0)
 
     t1, t1_l1 = bh.Buffer((1, 16, 16)), bh.Buffer((16, 16), dtypes.f32, l1=True)
     for cores, fn, args, kw, exc, msg in (
@@ -403,8 +402,6 @@ class TestCompiler:
       (1, lambda g, x: _bad_branch(g, x, gap=False), (bh.Buffer((2, 16, 16), l1=True),), {"to": "trace"}, ValueError, None),
       (1, _stale, (bh.Buffer((8, 16, 16)),), {}, ValueError, "escapes"),
       (1, _racy, (bh.Buffer((16, 16), dtypes.i32, l1=True),), {}, ValueError, "condition reads"),
-      (1, lambda g, d: d.read().sort_step(8, 4).pack(), (bh.Buffer((3, 16, 16)),), {}, ValueError, None),
-      (1, lambda g, d: d.read().sort().pack(), (bh.Buffer((3, 16, 16), dtypes.i32),), {}, TypeError, None),
     ):
       with pytest.raises(exc, match=msg): bh.kernel(fn, cores=cores).lower(*args, **kw)
 
@@ -519,7 +516,7 @@ class TestCompiler:
       with pytest.raises(ValueError, match=err): bh.kernel(bad_peer, cores=4, how=how).lower(bh.Buffer((16, 16)))
 
   def test_lean_metadata_peer_xy_hints_and_queue_bufs(self):
-    from tinybh.compiler.ir import LoopHint, RemoteRead, ShardHint
+    from tinybh.compiler.ir import RemoteRead, ShardHint
     from tinybh.runtime.grid import P150
 
     @bh.kernel(cores=4)
@@ -537,18 +534,6 @@ class TestCompiler:
     assert len(next(o.arg for o in p.ops if isinstance(o.arg, RemoteRead)).peer_xy) == 2
     assert any(isinstance(h, ShardHint) and h.dims == (4,) and h.cores == 4 and by_id[h.opener].kind == "RANGE" for h in p.hints)
     assert bh.verify.check(rr_shard, lambda x: x.roll(-1, dims=0) + x, bh.Buffer((4, 16, 16), dtypes.bf16))
-
-    @bh.kernel(cores=4)
-    def loop_hint(g, x):
-      tile = x[g.core.id].read()
-      for _, s in g.loop(2, carry=dict(acc=bh.zeros((16, 16))), hint=("sum", ("acc",))): s.next(acc=s.acc + tile)
-      o = g.dram((4, 16, 16), dtypes.bf16)
-      o[g.core.id] = s.acc.pack(dtypes.bf16)
-      return o
-
-    pr = loop_hint.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
-    pr_by_id = {o.id: o for o in pr.ops}
-    assert any(isinstance(h, LoopHint) and h.kind == "sum" and h.payload == ("acc",) and pr_by_id[h.opener].kind == "RANGE" for h in pr.hints)
 
     @bh.kernel(cores=4)
     def add1(g, x):

@@ -155,7 +155,7 @@ Try inspecting this script with the built-in compiler & profiling tools:
   NULL=1  DEBUG=2 python3 ...              # run compiler inspection offline with no hardware
 
 You can also toggle flags from Python without touching env vars:
-  bh.set_context(debug=2)   # or `bh.VIZ.value = 1`, or `with bh.Context(DEBUG=2): ...`
+  bh.DEBUG.value = 2   # or `bh.VIZ.value = 1`, or `with bh.Context(DEBUG=2): ...`
 
 Next: ramp/3-dsl-and-quirks.py covers FPU vs SFPU precision quirks, carry loops (matmul / softmax),
 resident L1 buffers, broadcasts, reductions, NoC collectives, and `@bh.jit` multi-kernel queues.

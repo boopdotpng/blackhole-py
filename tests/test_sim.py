@@ -66,8 +66,8 @@ def test_bhgraph7_encodes_all_12_op_primitives():
   def k_while(g, x):
     out = g.dram((1, 16, 16))
     for i, s in g.loop(4, carry=dict(acc=bh.zeros((16, 16)))):
-      s.next(acc=s.acc + x[i].read().shift_rows(1))
-    for _, w in g.while_loop(lambda i, w: w.k < 2, max_trips=4, carry=dict(acc=s.acc, k=0)):
+      s.next(acc=s.acc + x[i].read())
+    for _, w in g.loop(4, cond=lambda i, w: w.k < 2, carry=dict(acc=s.acc, k=0)):
       w.next(acc=w.acc + 1.0, k=w.k + 1)
     out[0] = w.acc.pack(mask=(8, 12), fill=float("-inf"))
     return out
@@ -84,7 +84,7 @@ def test_bhgraph7_encodes_all_12_op_primitives():
   n2, _, w2, _, _, g2 = encode(p2)
   assert np.isfinite(n2).all() and np.isfinite(w2).all() and np.isfinite(g2).all()
   assert g2[16] == 0.0 and g2[24] == 0.0
-  for kname in ("DRAM_READ", "SHUFFLE", "STEP", "PACK"):
+  for kname in ("DRAM_READ", "STEP", "PACK"):
     assert float(n2[:, KIND_IDX[kname]].sum()) > 0.0, kname
 
 

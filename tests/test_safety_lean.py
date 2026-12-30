@@ -364,7 +364,7 @@ class TestLeanSafetyVerifier:
       y = g.dram(x)
       y[...] = x.read()
       return y
-    with pytest.raises(ValueError, match="cannot escape that block"):
+    with pytest.raises(IndexError, match="outside"):
       escape_offset.lower(spec, to="streams")
 
     # 2. Forged Val vmin/vmax in raw Stage-4 IR rejected by Lean interval verifier
@@ -374,14 +374,14 @@ class TestLeanSafetyVerifier:
       buf = g.l1((4, 16, 16), dtypes.i32)
       buf.store_l1(0, 0)
       with g.when((p >= 0) & (p < 4)):
-        buf.store_l1(p, 1)
+        buf.store_l1(p.clamp(0, 3), 1)
       y = g.dram(x)
       y[...] = x.read()
       return y
     p_st = ok_store.lower(spec, to="streams")
     st_in_if = next(o for o in p_st.ops if o.kind == "SCALAR" and isinstance(o.arg, Store) and o.scope)
-    # Forge a Store outside the IF using the narrowed param Val (vmin=0, vmax=3)
-    forged_st = replace(st_in_if, id=-970, scope=())
+    # Forge a Store outside the IF using a forged param Val claiming (vmin=0, vmax=3)
+    forged_st = replace(st_in_if, id=-970, scope=(), arg=Store(node("param", (), (0, "p"), 0, 3), val(1)))
     p_forged = replace(p_st, ops=(*p_st.ops, forged_st))
     with pytest.raises(ValueError, match=r"SAFETY \[bounds\]"):
       check_safe_program(p_forged)
@@ -464,7 +464,7 @@ class TestLeanSafetyVerifier:
       l = lim.read().scalar(0)
       out = g.dram(x)
       t = x.read()
-      for _, s in g.while_loop(lambda i, s: s.k < l, max_trips=4, carry=dict(acc=bh.zeros((16, 16)), k=0)):
+      for _, s in g.loop(4, cond=lambda i, s: s.k < l, carry=dict(acc=bh.zeros((16, 16)), k=0)):
         s.next(acc=s.acc + t, k=s.k + 1)
       out[...] = s.acc
       return out

@@ -290,10 +290,6 @@ class Barrier:
 class ShardHint:
   opener: int; dims: tuple[int, ...]; cores: int
 
-@dataclass(frozen=True, slots=True)
-class LoopHint:
-  opener: int; kind: str; payload: tuple[object, ...] = ()
-
 @dataclass(frozen=True, slots=True, eq=False)
 class Op:
   id: int; kind: str; src: tuple[MemRef, ...] = (); dst: tuple[MemRef, ...] = ()
@@ -333,7 +329,7 @@ class KernelProgram:
   binary: Program | None = None; assembly: tuple | None = None; notes: tuple | None = None
   l1_limit: int = L1_END; return_count: int | None = None
   trace: KernelProgram | None = field(default=None, repr=False, compare=False); lowering_notes: tuple[str, ...] = ()
-  hints: tuple[ShardHint | LoopHint, ...] = ()
+  hints: tuple[ShardHint, ...] = ()
 
   def result(self, buffers):
     out = tuple(buffers[:self.return_count])
@@ -373,12 +369,6 @@ class KernelProgram:
   def precision(self, **kw):
     from tinybh.verify.precision import _analyze_kernel
     return _analyze_kernel(self if self.stage != "trace" and (self.stage != "emit" or self.placement is not None) else (self.trace or self).lower(to="select"), **kw)
-
-  def disasm(self, *, color: bool = True, fold_cfg: bool = True) -> str:
-    from tinybh.tools.disasm import format_disasm
-    p = self if self.binary is not None else self.lower(to="emit")
-    assert p.binary is not None
-    return format_disasm(p.binary.image, color=color, fold_cfg=fold_cfg)
 
   def __str__(self) -> str: return self.summary()
   def summary(self, *, color: bool = True) -> str:

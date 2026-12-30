@@ -17,7 +17,7 @@ def overlapped(g, a, b, *, trips, k, negate=False):
   total = g.l1(shape)
   for i in g.loop(trips):
     for _, c in g.loop(k, carry=dict(acc=bh.zeros(shape))): c.next(acc=c.acc + a[i % 2] @ b)
-    total[...] += -c.acc if negate else c.acc
+    (-c.acc if negate else c.acc).pack(to=total, add=i > 0)
   return total
 
 def two_maps(g, x, *, trips):
@@ -59,7 +59,7 @@ def residual_mma(g, a, b, bias, *, trips):
   residual, total = g._dst(bias), g.l1(bias.shape)
   for i in g.loop(trips):
     for _, c in g.loop(4, carry=dict(acc=bh.zeros(bias.shape))): c.next(acc=c.acc + a[i % 2] @ b)
-    total[...] += c.acc + residual
+    (c.acc + residual).pack(to=total, add=i > 0)
   return total
 
 def changing_store(g, x, *, trips, stages, dtype):
@@ -85,7 +85,7 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def while_store(g, counts, *, trips):
     out = g.l1((1, 16), dtypes.i32)
-    for i, s in g.while_loop(lambda i, s: s.total < 1000000, max_trips=trips, carry=dict(total=0)):
+    for i, s in g.loop(trips, cond=lambda i, s: s.total < 1000000, carry=dict(total=0)):
       out.store_l1(i % 16, s.total)
       s.next(total=s.total + counts.scalar(i % 16))
     out.store_l1(0, s.total)
@@ -99,16 +99,16 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def when_otherwise_and_blocks(g, x, out_mut):
     sel, acc = g.param("sel", 0, 2), g.l1((16, 16), dtypes.f32)
-    for blk in g.blocks(7, 2, first=1, last=1):
-      chunk = x[blk].view(1, 2, 16, 16).view(2, 16, 16) if blk.length == 2 else x[blk]
-      for j in range(blk.length):
-        if blk.first and j == 0:
-          with g.when(sel == 1): acc[...] = chunk[j] * 2.0
-          with g.otherwise(): acc[...] = chunk[j] * -1.0
-        else: acc[...] += chunk[j]
+    with g.when(sel == 1): acc[...] = x[0] * 2.0
+    with g.otherwise(): acc[...] = x[0] * -1.0
+    for i in g.loop(2):
+      chunk = x[1 + i * 2:3 + i * 2].view(1, 2, 16, 16).view(2, 16, 16)
+      for j in range(2): chunk[j].pack(to=acc, add=True)
+    x[5].pack(to=acc, add=True)
+    x[6].pack(to=acc, add=True)
     cnt = g.l1((1, 16), dtypes.i32)
     cnt.store_l1(0, 0)
-    for i in g.while_loop(lambda i: i < 3, max_trips=6): cnt.store_l1(i + 1, i * 10 + 1)
+    for i in g.loop(6, cond=lambda i: i < 3): cnt.store_l1(i + 1, i * 10 + 1)
     out_mut[...] = acc + bh.splat(cnt.scalar(3), (16, 16)).cast(dtypes.f32)
     return acc
 
@@ -141,7 +141,7 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def prefix(g, counts):
     limit, offsets = g.param("limit", 0, 33), g.l1(counts)
-    for i, s in g.while_loop(lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), max_trips=8, carry=dict(total=0, a=3, b=-2)):
+    for i, s in g.loop(8, cond=lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), carry=dict(total=0, a=3, b=-2)):
       offsets.store_l1(i, s.total)
       s.next(total=s.total + counts.scalar(i), a=s.b, b=s.a)
     for j, v in enumerate((s.total, s.a, s.b)): offsets.store_l1(8 + j, v)
@@ -323,7 +323,7 @@ def test_branch_swap_feedback_and_rv32_codegen():
   @bh.kernel(cores=1)
   def scan(g, counts):
     limit, out = g.param("limit", 0, 33), g.l1((16, 16), dtypes.i32)
-    for i, s in g.while_loop(lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), max_trips=16, carry=dict(total=0)):
+    for i, s in g.loop(16, cond=lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), carry=dict(total=0)):
       out.store_l1(i, s.total)
       s.next(total=s.total + counts.scalar(i))
     out.store_l1(16, s.total)

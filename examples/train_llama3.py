@@ -278,10 +278,17 @@ def gemm_4x4(g, a, b, *extra, out_dtype=dtypes.bf16, has_residual=False, add_out
       length = kt if term == 0 else x.shape[2]
       size, b_stages, a_stages, last = _pick_gemm_schedule(length, rn, slab, sw_t)
       first = size if initial and length > last else None
-      for span in g.blocks(length, size, first=first, last=last):
-        tail = span.last
-        load = initial and span.first
-        start, sl = span.start, span.length
+      lo, hi = first or 0, length - (last or 0)
+      cnt, rem = divmod(hi - lo, size)
+      def _slabs():
+        if first: yield 0, first, True, False
+        if cnt:
+          for bi in g.loop(cnt): yield lo + bi * size, size, False if first else bi == 0, False if last or rem else bi == cnt - 1
+        if rem: yield hi - rem, rem, not first and not cnt, not last
+        if last: yield hi, last, False, True
+      for start, sl, is_first, tail in _slabs():
+        load = initial and is_first
+        span = slice(start, start + sl)
         if T_b: weights = w[start // 4:start // 4 + sl // 4, n:n + rn]
         elif tilized_out: weights = w[span, n:n + rn]
         else: weights = w[n:n + rn, span]
@@ -492,7 +499,7 @@ def attn_bwd_dkv(g, q, k, v, do, lse, delta, *, phases=3):
       for j, outer in g.loop(grp, carry=init):
         h = hk * grp + j
         for i, s in g.loop(st - kt, carry=outer.result):
-          qt = kt + i
+          qt = (kt + i).clamp(0, st - 1)
           query, grad, logsum, d = (t[b, qt, h].read(depth=2) for t in (q, do, lse, delta))
           p, ds = _attention_grad(g, query, key, val, grad, logsum, d, _causal(qt, kt), phases)
           pt, dst = (x.pack(dtypes.bf16).T.pack(dtypes.bf16, round=False) for x in (p, ds))

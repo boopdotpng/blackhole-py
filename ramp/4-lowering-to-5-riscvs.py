@@ -75,7 +75,8 @@ p4 = emit(p3)
 print("\n=== 5. EMIT (LOOP NOTES) ===")
 print(p4.summary())
 print("\n=== 5b. EMIT (FOLDED 5-RISC DISASM) ===")
-print(p4.disasm())
+from tinybh.tools.disasm import format_disasm
+print(format_disasm(p4.binary.image))
 
 
 if bh.VIZ:

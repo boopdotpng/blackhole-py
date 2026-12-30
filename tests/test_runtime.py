@@ -220,15 +220,12 @@ def test_public_api_surface_and_tinygrad_unification():
   from dataclasses import fields as dc_fields
   assert tinybh.dtypes is dtypes and tinybh.dtypes.bf16 is tinygrad.dtypes.bf16 and tinybh.dtypes.bfp8 is tinygrad.dtypes.bfp8
   assert tinybh.Context is tinygrad.Context and tinybh.Variable is tinygrad.Variable
-  with tinybh.Context(DEBUG=0, VIZ=0):
-    tinybh.set_context(debug=2, viz=-1)
+  with tinybh.Context(DEBUG=2, VIZ=-1):
     assert tinybh.DEBUG.value == 2 and tinybh.VIZ.value == -1
-  for hidden in ("raw_kernel", "RawKernel", "RawStreams", "Stream", "precision", "bh", "Val", "KernelProgram"):
-    assert hidden not in tinybh.__all__ and hidden not in dir(tinybh) and not hasattr(tinybh, hidden)
-  for sub in ("autogen", "asm", "raw", "runtime", "x280"):
-    assert sub not in tinybh.__all__ and sub not in dir(tinybh)
+  for hidden in ("raw_kernel", "RawKernel", "RawStreams", "Stream", "precision", "bh", "Val", "KernelProgram", "set_context", "x280"):
+    assert hidden not in dir(tinybh) and not hasattr(tinybh, hidden)
   proc = subprocess.run([sys.executable, "-c",
-    "import tinybh as bh; assert not any(hasattr(bh, n) for n in ('raw_kernel', 'autogen', 'asm', 'precision', 'raw', 'x280'))"],
+    "import tinybh as bh; assert not any(hasattr(bh, n) for n in ('raw_kernel', 'precision', 'raw', 'x280', 'set_context'))"],
     capture_output=True, text=True)
   assert proc.returncode == 0, proc.stderr
   from tinybh.raw import RawKernel, RawStreams, Stream, raw_kernel
