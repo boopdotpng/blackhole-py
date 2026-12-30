@@ -60,7 +60,7 @@ def test_tail_and_listing():
   assert [i.op for i in ops] == ["mv", "tail"]
   ret = assemble_rv32([])[0]
   prog = Program.pack((code, ret, ret, ret, ret))
-  src = disassemble(prog.image)[1]["src"]
+  src = disassemble(prog.image)[0]["src"]
   assert "tail FW_WAIT" in src
   assert "00000000" not in src
 

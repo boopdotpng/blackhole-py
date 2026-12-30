@@ -37,10 +37,10 @@ def test_bhgraph7_encode_includes_sync_noc_and_priors():
   assert efeats.shape[1] == EDGE_DIM
   assert glob.shape == (GLOBAL_DIM,)
   assert np.isfinite(nodes).all() and np.isfinite(weights).all() and np.isfinite(glob).all()
-  assert float(weights[:, 2].sum()) > 0.0
-  assert float(weights[:, 3].sum() + weights[:, 4].sum()) > 0.0
+  assert float(weights[:, 1].sum()) > 0.0
+  assert float(weights[:, 2].sum() + weights[:, 3].sum()) > 0.0
   n_sync_nodes = int((nodes[:, KIND_IDX["SYNC"]] == 1.0).sum())
-  n_sync_edges = int((edges[:, 1] == 3).sum()) if len(edges) else 0
+  n_sync_edges = int((edges[:, 1] == 2).sum()) if len(edges) else 0
   assert n_sync_nodes > 0 and n_sync_edges > 0
 
   p_shared = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=0, to="place")
@@ -75,15 +75,15 @@ def test_bhgraph7_encodes_all_12_op_primitives():
   p1 = k_comm.lower(bh.Buffer((1, 16, 16), dtypes.f32, l1=True), to="place")
   n1, _, w1, _, _, g1 = encode(p1)
   assert np.isfinite(n1).all() and np.isfinite(w1).all() and np.isfinite(g1).all()
-  assert g1[16] == 0.0  # not Ethernet exchange
-  assert g1[24] == 1.0  # DMA/COMM/SCALAR only (no TRISC)
+  assert g1[10] == 0.0  # not Ethernet exchange
+  assert g1[18] == 1.0  # DMA/COMM/SCALAR only (no TRISC)
   for kname in ("L1_COPY", "BARRIER", "REMOTE_READ", "STORE_L1"):
     assert float(n1[:, KIND_IDX[kname]].sum()) > 0.0, kname
 
   p2 = k_while.lower(bh.Buffer((4, 16, 16), dtypes.f32), to="place")
   n2, _, w2, _, _, g2 = encode(p2)
   assert np.isfinite(n2).all() and np.isfinite(w2).all() and np.isfinite(g2).all()
-  assert g2[16] == 0.0 and g2[24] == 0.0
+  assert g2[10] == 0.0 and g2[18] == 0.0
   for kname in ("DRAM_READ", "STEP", "PACK"):
     assert float(n2[:, KIND_IDX[kname]].sum()) > 0.0, kname
 

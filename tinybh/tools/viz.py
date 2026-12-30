@@ -1,6 +1,6 @@
 """Offline and on-device Blackhole VIZ (lowering stages, RISC-V disasm, precision, and zero-impact X280 OOB profiling)."""
 from __future__ import annotations
-import argparse, atexit, collections, difflib, errno, hashlib, json, os, pickle, statistics, sys
+import argparse, atexit, collections, errno, hashlib, json, os, pickle, statistics, sys
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,7 +8,7 @@ from typing import Any
 from tinybh.helpers import DEBUG, VIZ, colored
 from tinybh.runtime.abi import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES, WALL_CLOCK_HZ
 from tinybh.runtime.grid import P150
-from tinybh.tools.disasm import PC_CATEGORIES, annotate_listing, disassemble, disassemble_folded, format_disasm
+from tinybh.tools.disasm import disassemble, format_disasm
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
 ROLES = ("BRISC", "NCRISC", "TRISC0", "TRISC1", "TRISC2")
@@ -30,7 +30,6 @@ class VizEvent:
 
 _KERNELS: dict[int, VizKernel] = {}
 _EVENTS: list[VizEvent] = []
-_X280: dict[str, dict[str, Any]] = {}
 _REGISTERED = False
 
 def viz_path() -> str: return os.getenv("VIZ_OUT", DEFAULT_VIZ_PATH)
@@ -39,17 +38,17 @@ def _ensure_hook():
   global _REGISTERED
   if not _REGISTERED: _REGISTERED = True; atexit.register(_flush)
 
-def reset(): _KERNELS.clear(); _EVENTS.clear(); _X280.clear()
+def reset(): _KERNELS.clear(); _EVENTS.clear()
 
 def save(path: str | Path):
   p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
-  with open(p, "wb") as f: pickle.dump({"version": 5, "kernels": dict(_KERNELS), "events": list(_EVENTS), "x280": dict(_X280)}, f)
+  with open(p, "wb") as f: pickle.dump({"version": 6, "kernels": dict(_KERNELS), "events": list(_EVENTS)}, f)
 
 def load(path: str | Path | None = None) -> dict[str, Any]:
   with open(path or viz_path(), "rb") as f: return pickle.load(f)
 
 def _flush():
-  if not (_EVENTS or _KERNELS or _X280): return
+  if not (_EVENTS or _KERNELS): return
   path = viz_path(); save(path)
   if not VIZ.value: return
   info = f"{sum(e.kind == 'exec' for e in _EVENTS)} launch(es), {_time(sum(e.elapsed_us for e in _EVENTS))}" if _EVENTS else f"{len(_KERNELS)} offline kernel(s)"
@@ -109,9 +108,6 @@ def record_graph_precision(graph) -> None:
 def record_event(device: str, kind: str, name: str, pid: int, cores: int, elapsed_us: float,
                  *, oob: dict[str, Any] | None = None, start_us: float = 0.0, queue: str = "x280"):
   if VIZ: _ensure_hook(); _EVENTS.append(VizEvent(len(_EVENTS), device, kind, name, pid, cores, elapsed_us, oob, start_us, queue))
-
-def record_x280(device: str, stats: dict[str, Any], ring: list[dict[str, Any]]):
-  if VIZ: _ensure_hook(); _X280[device] = {"stats": dict(stats), "ring": list(ring)}
 
 def _fmt_op(p, o, *, color: bool = False, show_role: bool = True) -> str | None:
   c = lambda s, col: colored(s, col) if color and col else s
@@ -221,14 +217,10 @@ def trace_queue_finish(queue, oob_profs: dict[Any, Any]) -> None:
         sub = tr.slice_time(t0 // 27, t1 // 27)
         oob_dict = (tr if sub.n_samples < 2 else sub).to_dict(prog=prog, per_worker=True)
       record_event(c.name, op.kind, op.name, prog.pid if prog else 0, cores, us, oob=oob_dict, start_us=t0 / WALL_CLOCK_HZ, queue="x280")
-  if queue.viz:
-    from tinybh.tools.oob import x280_profile, x280_stats
-    for c in queue.cards:
-      if c._x280_win is not None: record_x280(c.name, x280_stats(c), x280_profile(c, 256))
 
 def _aggregate_oob(evs: list[VizEvent]):
   oobs = [e.oob for e in evs if e.oob and e.oob.get("summary")]
-  if not oobs: return {}, {}, {}, [], {}, {}
+  if not oobs: return {}, {}, [], {}
   sums, last_o = [o["summary"] for o in oobs], oobs[-1]
   last_s, agg = last_o["summary"], {}
   for k in ("fpu_pct", "sfpu_pct", "unpack_pct", "pack_pct", "stall_pct", "l1_grant_pct", "noc0_rd_gbps", "noc1_wr_gbps",
@@ -238,30 +230,28 @@ def _aggregate_oob(evs: list[VizEvent]):
     if vals := [s[k] for s in sums if k in s]: agg[k] = round(fn(vals), 2) if k == "skew" else int(fn(vals))
   for k in ("mode", "n_tiles", "samples_total", "samples_retained", "duration_us", "active_us", "diagnosis"):
     if k in last_s: agg[k] = last_s[k]
-  return (agg, dict(last_o.get("hotspots") or {}), dict(last_o.get("pc_profile") or {}), list(last_o.get("timeseries") or []),
-          {int(k): int(v) for k, v in (last_s.get("cycles") or {}).items()}, {int(k): v for k, v in (last_s.get("workers") or {}).items()})
+  return agg, dict(last_o.get("pc_profile") or {}), list(last_o.get("timeseries") or []), {int(k): v for k, v in (last_s.get("workers") or {}).items()}
 
-def _group_rows(data: dict[str, Any], target: str | None = None) -> list[dict[str, Any]]:
+def _group_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
   kernels, groups = data.get("kernels", {}), collections.defaultdict(list)
   for e in data.get("events", []): groups[e.kind, e.name, e.pid].append(e)
   for pid, vk in kernels.items(): groups.setdefault(("exec", vk.name, pid), [])
   rows = []
   for (kind, name, pid), evs in groups.items():
     vk, times = kernels.get(pid), [e.elapsed_us for e in evs]
-    prof, hotspots, pc_profile, timeseries, cycles, workers = _aggregate_oob(evs)
+    prof, pc_profile, timeseries, workers = _aggregate_oob(evs)
     rows.append(dict(
       kind=kind, pid=pid, name=name, runs=len(evs), cores=vk.cores if vk else (evs[0].cores if evs else 0),
       active=vk.active.bit_count() if vk and vk.active >= 0 else (evs[0].cores if evs else 0),
       min_us=min(times) if times else None, max_us=max(times) if times else None, avg_us=(sum(times) / len(times)) if times else None,
-      tot_us=sum(times), compile_ms=vk.stats.get("compile_ms") if vk and vk.stats else None, profile=prof, hotspots=hotspots,
-      pc_profile=pc_profile, timeseries=timeseries, cycles=cycles, workers=workers, binary=len(vk.image) if vk else 0,
+      tot_us=sum(times), compile_ms=vk.stats.get("compile_ms") if vk and vk.stats else None, profile=prof,
+      pc_profile=pc_profile, timeseries=timeseries, workers=workers, binary=len(vk.image) if vk else 0,
       l1_kib=round((vk.l1_end - DATA_BASE) / 1024, 1) if vk else 0.0, vk=vk,
     ))
   rows.sort(key=lambda r: (-r["tot_us"], -(r["compile_ms"] or 0.0), r["name"]))
-  if target: return rows[int(target):int(target) + 1] if target.isdecimal() else [r for r in rows if target.lower() in r["name"].lower()]
   return rows
 
-def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = None) -> str:
+def render_overview(rows: list[dict[str, Any]]) -> str:
   if not rows: return "VIZ trace is empty"
   tot, has_prof, w = sum(r["tot_us"] for r in rows) or 1.0, any(r["profile"] for r in rows), max(6, min(32, max(len(r["name"]) for r in rows)))
   hdr = f" #  {'kernel':{w}}    pid runs   c    comp      avg      tot     %    L1  bytes   prec" + ("   FPU%  SFPU%   UNP%  PACK%  NoC0R  NoC1W  skew" if has_prof else "")
@@ -279,59 +269,6 @@ def render_overview(rows: list[dict[str, Any]], x280: dict[str, Any] | None = No
                               pf(pr, "pack_pct", "5.1f", "%"), pf(pr, "noc0_rd_gbps", "5.1f", "G"), pf(pr, "noc1_wr_gbps", "5.1f", "G"),
                               pf(pr, "skew", "4.2f", "x")))) if pr else "      -      -      -      -      -      -     -"
     out.append(f"{i:2}  {r['name'][:w]:{w}}  {r['pid'] & 0xfffff:05x} {r['runs']:4} {r['active']:3} {comp} {_time(r['avg_us']):>8} {_time(r['tot_us'] if r['runs'] else None):>8} {pct} {r['l1_kib']:4.0f}K {code} {prec:>6}{pstr}")
-  for dev, info in (x280 or {}).items():
-    if st := info.get("stats"):
-      out.append(f"\nX280 ({dev}): {st.get('khz', 0) / 1000:.0f} MHz · {st.get('n_workers', 0)}w · exec={st.get('cp_exec_count', 0)} "
-                 f"(launch {_time(st.get('cp_launch_us'))}, code {_time(st.get('cp_code_us'))}, wait {_time(st.get('cp_wait_us'))}) · "
-                 f"dma={st.get('dma_copy_count', 0)} ({st.get('dma_bytes', 0) / 1e6:.1f} MB) · cpu_calls={st.get('cpu_call_count', 0)} ({_time(st.get('cpu_call_us'))})")
-  return "\n".join(out)
-
-def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool = False, show_precision: bool = False,
-                  asm_filter: str | None = None, hot_only: bool = False, show_workers: bool = False, grid: bool = False) -> str:
-  v, pr, workers, pc_prof = row["vk"], row["profile"], row["workers"], row.get("pc_profile") or {}
-  out = [f"{row['name']}  {row['runs']} runs  avg {_time(row['avg_us'])}  range {_time(row['min_us'])}..{_time(row['max_us'])}" if row["runs"] else f"{row['name']}  offline build"]
-  if v:
-    out.append(f"{row['active']}/{v.cores} workers  binary {len(v.image)} B  ctrl {v.ctrl} B  L1 peak {row['l1_kib']} KiB" + (f"  compile {v.stats.get('compile_ms', 0):.2f} ms" if v.stats else ""))
-    if v.stats and v.stats.get("stage_ms"): out.append("passes  " + "  ".join(f"{k}={ms:.2f}ms" for k, ms in v.stats["stage_ms"].items()))
-    if v.stats and (prec := v.stats.get("precision")):
-      out.append(f"precision  bits_off={prec['bits_off']:.2f}b  avoidable_err={prec['avoidable_err']:.3e}  hazards={prec['hazard_count']}")
-      for o in prec.get("ops", ()):
-        if show_precision or o["bits_off"] > 0 or any(q["severity"] == "hazard" for q in o.get("quirks", ())):
-          qstr = f" [{', '.join(q['code'] for q in o['quirks'])}]" if o.get("quirks") else ""
-          out.append(f"  #{o['op_id']:<3d} {o['unit']:<6s} {o['kind']:<34s} {f'{o['bits_off']:.2f}b off' if o['bits_off'] > 0 else 'hw-max':<10s}{qstr} @ {o.get('short_origin') or o.get('origin', '')}")
-  if pr:
-    fpu_s = (f"FPU={pr['fpu_pct']:.1f}%{f'  SFPU={pr['sfpu_pct']:.1f}%' if 'sfpu_pct' in pr else ''}  UNP={pr.get('unpack_pct', 0):.1f}%  PACK={pr.get('pack_pct', 0):.1f}%  stall={pr.get('stall_pct', 0):.1f}%") if "fpu_pct" in pr else ""
-    out.append(f"OOB profile  {fpu_s}  NoC0_rd={pr.get('noc0_rd_kib', 0):.1f}KiB ({pr.get('noc0_rd_gbps', 0):.1f}GB/s)  NoC1_wr={pr.get('noc1_wr_kib', 0):.1f}KiB ({pr.get('noc1_wr_gbps', 0):.1f}GB/s)  [{pr.get('rate_khz', 0):.0f} kSamp/s, {pr.get('per_tile_khz', 0):.1f} kHz/tile]")
-    if "cyc_max" in pr: out.append(f"cycles  min {pr['cyc_min']:,}  median {pr['cyc_med']:,}  max {pr['cyc_max']:,}  skew {pr['skew']}x  ({pr.get('diagnosis', '')})")
-    if pc_prof:
-      out.append("\n[Per-RISC Activity Breakdown]")
-      for rname in ROLES:
-        if not (rp := pc_prof.get(rname)) or not rp.get("total"): continue
-        cat_s = "  ".join(f"{c}={rp['cats'][c]:.1f}%" for c in PC_CATEGORIES if (rp.get("cats") or {}).get(c, 0) > 0)
-        lp, fw = (rp["loops"][0] if rp.get("loops") else None), (rp["fw"][0] if rp.get("fw") else None)
-        extra = f"  |  hot loop: {lp['range']} {lp['pct']:.1f}% ({lp['desc']})" if lp and (not fw or lp["pct"] >= fw["pct"]) else (f"  |  fw: {', '.join(f'{f['sym']} {f['pct']:.1f}%' for f in rp['fw'][:2])}" if rp.get("fw") else "")
-        out.append(f"  {rname:6s}: {cat_s}{extra}")
-    if hs := row["hotspots"]:
-      out.extend(["\n[Live 5-RISC PC Hotspots]", *(f"  {r:6s}: {'  |  '.join(f'{h['pct']:4.1f}% {h['asm']}' for h in hs[r][:3])}" for r in ROLES if hs.get(r))])
-    if ts := row["timeseries"]:
-      out.extend(["\n[Phase Time-Series (Tile 0)]", *(f"  [{b['t0_us']:6.1f}..{b['t1_us']:6.1f}us]  FPU={b['fpu_pct']:5.1f}%  UNP={b.get('unpack_pct', 0):5.1f}%  PACK={b.get('pack_pct', 0):4.1f}%  stall={b.get('stall_pct', 0):5.1f}%  NoC0_rd={b['noc0_rd_kib']:6.1f}K  NoC1_wr={b['noc1_wr_kib']:6.1f}K  TRISC1={b['trisc1_pc']}" for b in ts)])
-    nrows = v.grid_rows if v else GRID_ROWS
-    if grid and workers:
-      ncols = v.grid_cols if v else (max((i // nrows for i in workers), default=P150.cols - 1) + 1)
-      out.extend([f"\n[Worker FPU% Grid ({ncols}x{nrows})]", *("".join(f"{workers[i]['fpu_pct']:6.1f}%" if (i := x * nrows + y) in workers else "      ." for x in range(ncols)) for y in range(nrows))])
-    elif show_workers and workers:
-      out.extend(["\n[Per-Worker Live Metrics]", *(f"  w{wid:3} ({wid // nrows:2},{wid % nrows})  {wm['cycles']:9,d} cyc  FPU={wm['fpu_pct']:5.1f}%{f'  SFPU={wm['sfpu_pct']:5.1f}%' if 'sfpu_pct' in wm else ''}  UNP={wm.get('unpack_pct', 0):5.1f}%  PACK={wm.get('pack_pct', 0):4.1f}%  NoC0_rd={wm['noc0_rd_kib']:6.1f}K  NoC1_wr={wm['noc1_wr_kib']:6.1f}K" for wid in sorted(workers, key=lambda i: workers[i]["cycles"], reverse=True) for wm in (workers[wid],))])
-  if v and v.stages:
-    prev = None
-    for s in (v.stages if stage == "all" else [s for s in v.stages if s["name"] == stage] if stage else [v.stages[0]]):
-      out.extend([f"\n[Stage: {s['name']} ({s['ms']:.2f} ms, {s['ops']} ops)]",
-                  ("\n".join(difflib.unified_diff(prev.splitlines(), s["text"].splitlines(), "prev", s["name"], lineterm="")) or "  (unchanged)") if diff and prev is not None else s["text"]])
-      prev = s["text"]
-  if v and v.image and asm_filter is not None:
-    for tab in disassemble(v.image):
-      if asm_filter.lower() in tab["name"].lower():
-        rkey = tab["name"].split()[0]
-        out.extend((f"\n[{tab['name']}]", annotate_listing(tab["src"], pc_prof.get(rkey), hot_only=hot_only) if rkey in ROLES else tab["src"]))
   return "\n".join(out)
 
 def build_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -348,20 +285,19 @@ def build_payload(data: dict[str, Any]) -> dict[str, Any]:
          min_us=round(r["min_us"], 3) if r["min_us"] is not None else None, avg_us=round(r["avg_us"], 3) if r["avg_us"] is not None else None,
          max_us=round(r["max_us"], 3) if r["max_us"] is not None else None, tot_us=round(r["tot_us"], 3), binary=r["binary"],
          ctrl=vk.ctrl if vk else 0, l1_kib=r["l1_kib"], compile_ms=r["compile_ms"], stages=list(vk.stages) if vk else [],
-         precision=vk.stats.get("precision") if vk and vk.stats else None, profile=r["profile"], hotspots=r["hotspots"], pc_profile=r["pc_profile"],
-         timeseries=r["timeseries"], cycles={str(k): v for k, v in r["cycles"].items()}, workers={str(k): v for k, v in r["workers"].items()},
-         disasm=disassemble_folded(vk.image) if (vk and vk.image) else [])
+         precision=vk.stats.get("precision") if vk and vk.stats else None, profile=r["profile"], pc_profile=r["pc_profile"],
+         timeseries=r["timeseries"], workers={str(k): v for k, v in r["workers"].items()},
+         disasm=disassemble(vk.image) if (vk and vk.image) else [])
     for r in rows
   ]
-  return dict(meta=dict(offline=not events, has_profile=any(bool(r["profile"]) for r in rows), has_x280=bool(data.get("x280")),
+  return dict(meta=dict(offline=not events, has_profile=any(bool(r["profile"]) for r in rows),
                         total_us=round(sum(e.elapsed_us for e in events), 3), total_compile_ms=round(sum((r["compile_ms"] or 0.0) for r in rows), 3),
                         kernel_count=len(out_kernels), event_count=len(out_events)),
-              kernels=out_kernels, events=out_events, x280=data.get("x280", {}))
-
-def _ui_html() -> str: return Path(__file__).with_name("viz_ui.html").read_text(encoding="utf-8")
+              kernels=out_kernels, events=out_events)
 
 def render_html(data: dict[str, Any]) -> str:
-  return _ui_html().replace("__TINYBH_VIZ_DATA__", json.dumps(build_payload(data), separators=(",", ":")).replace("</", "<\\/"))
+  html = Path(__file__).with_name("viz_ui.html").read_text(encoding="utf-8")
+  return html.replace("__TINYBH_VIZ_DATA__", json.dumps(build_payload(data), separators=(",", ":")).replace("</", "<\\/"))
 
 class _VizServer(ThreadingHTTPServer): allow_reuse_address = daemon_threads = True
 
@@ -369,15 +305,12 @@ def serve(trace_path: str | Path | None = None, *, host: str = "0.0.0.0", port: 
   path = Path(trace_path or viz_path())
   class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_a): pass
-    def _send(self, body: bytes, ctype: str, code: int = 200):
-      self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
-      self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
-      if self.path in ("/", "/index.html"): self._send(_ui_html().replace("__TINYBH_VIZ_DATA__", "null").encode(), "text/html; charset=utf-8")
-      elif self.path.startswith("/api/trace"):
-        if not path.exists(): return self._send(json.dumps({"error": f"trace not found: {path}"}).encode(), "application/json", 404)
-        self._send(json.dumps(build_payload(load(path)), separators=(",", ":")).encode(), "application/json; charset=utf-8")
-      else: self._send(b"not found", "text/plain", 404)
+      if self.path not in ("/", "/index.html") or not path.exists():
+        self.send_response(404); self.end_headers(); return
+      body = render_html(load(path)).encode()
+      self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
+      self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
   try: srv = _VizServer((host, port), Handler)
   except OSError as e:
     if e.errno == errno.EADDRINUSE: return print(f"Blackhole VIZ: http://{host}:{port} is already in use", file=sys.stderr)
@@ -389,17 +322,12 @@ def serve(trace_path: str | Path | None = None, *, host: str = "0.0.0.0", port: 
 
 def main(argv=None):
   p = argparse.ArgumentParser(description="Inspect a Blackhole VIZ trace")
-  p.add_argument("target", nargs="?"); p.add_argument("-f", "--file", default=viz_path())
-  p.add_argument("--stage", choices=("trace", "select", "place", "streams", "emit", "all"))
-  for flag in ("--diff", "--precision", "--hot", "--workers", "--grid", "--serve"): p.add_argument(flag, action="store_true")
-  p.add_argument("--asm", nargs="?", const="", metavar="RISC"); p.add_argument("--host", default="0.0.0.0")
-  p.add_argument("--port", type=int, default=8000); p.add_argument("--html", metavar="PATH")
+  p.add_argument("-f", "--file", default=viz_path()); p.add_argument("--serve", action="store_true")
+  p.add_argument("--host", default="0.0.0.0"); p.add_argument("--port", type=int, default=8000); p.add_argument("--html", metavar="PATH")
   a = p.parse_args(argv)
   if a.serve: return serve(a.file, host=a.host, port=a.port)
   data = load(a.file)
   if a.html: Path(a.html).write_text(render_html(data), encoding="utf-8"); return print(f"wrote {a.html}")
-  rows = _group_rows(data, a.target)
-  if not a.target: return print(render_overview(rows, data.get("x280")))
-  for r in rows: print(render_detail(r, stage=a.stage, diff=a.diff, show_precision=a.precision, asm_filter=a.asm, hot_only=a.hot, show_workers=a.workers, grid=a.grid))
+  print(render_overview(_group_rows(data)))
 
 if __name__ == "__main__": main()

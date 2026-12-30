@@ -5,24 +5,22 @@ import numpy as np
 from ..compiler.ir import (
   MATH, PACK, ROLES, TX, UNPACK, Barrier, Base, Gather, Multicast, Region, RemoteRead, Send, Store, op_load_refs,
 )
-from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, Sync, WidenPlan, ZeroAccPlan, _sem_bound
+from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Sync, WidenPlan, ZeroAccPlan
 from tinygrad.dtype import dtypes
 from ..runtime.abi import DATA_BASE
 
 COMM_KINDS = ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST", "L1_COPY", "L1_MCAST", "SEND", "GATHER", "REMOTE_READ", "BARRIER", "EXCHANGE")
-KINDS = COMM_KINDS + ("UNPACK", "FPU", "WIDEN", "ZEROACC", "MAP", "REDUCE", "BCAST", "SHUFFLE", "STACK", "SPLAT", "PACK",
+KINDS = COMM_KINDS + ("UNPACK", "FPU", "WIDEN", "ZEROACC", "MAP", "REDUCE", "BCAST", "STACK", "SPLAT", "PACK",
                       "STORE_L1", "STEP", "RANGE", "IF", "ELSE", "END", "SYNC")
-NUM_COMM_KINDS, NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = len(COMM_KINDS), 5, 171, 2, 25, 5
+NUM_COMM_KINDS, NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = len(COMM_KINDS), 4, 155, 2, 19, 4
 KIND_IDX = {k: i for i, k in enumerate(KINDS)}
 SPACE_IDX = {s: i for i, s in enumerate(("DRAM", "L1", "Dst", "A", "B"))}
 REASON_IDX = {r: i for i, r in enumerate(("dataflow", "ring_credit", "Dst", "Dst release", "alias", "branch reuse", "arrive", "release"))}
 
 _INST_GROUPS = {
   "MVMUL": 0, "ELWADD": 1, "ELWSUB": 1, "ELWMUL": 1, "GAPOOL": 1, "GMPOOL": 1,
-  "MOVA2D": 2, "MOVB2D": 2, "MOVB2A": 2, "TRNSPSRCB": 2, "ZEROACC": 3, "ZEROSRC": 3, "UNPACR": 4, "UNPACR_NOP": 4, "PACR": 5,
-  "SFPLOAD": 6, "SFPSTORE": 6, "SFPLOADI": 6, "SFPMAD": 7, "SFPADD": 7, "SFPMUL": 7, "SFPMULI": 7, "SFPADDI": 7,
-  "SFPNOP": 8, "SFPLOADMACRO": 9, "SFPTRANSP": 10,
-  **{k: 11 for k in ("SFPARECIP", "SFPLUT", "SFPLUTFP32", "SFPSHFT2", "SFPSWAP", "SFP_STOCH_RND", "SFPMUL24", "SFPDIVP2")},
+  "MOVA2D": 1, "MOVB2D": 1, "MOVB2A": 1, "TRNSPSRCB": 1, "ZEROACC": 1, "ZEROSRC": 1,
+  "UNPACR": 2, "UNPACR_NOP": 2, "PACR": 3,
 }
 _BIN_OPS = {
   "add": np.add, "sub": np.subtract, "mul": np.multiply,
@@ -37,7 +35,6 @@ _DMA_KINDS = {"read": "DRAM_READ", "write": "DRAM_WRITE", "l1_copy": "L1_COPY"}
 def scale(x: float) -> float: return log2(1.0 + max(0.0, float(x))) / 8.0
 
 def node_kind(o) -> str:
-  """Map an IR `Op` to its fine-grained GNN node category name in `KINDS`."""
   match o.kind:
     case "DMA": return "DRAM_MCAST" if isinstance(o.arg, Multicast) else _DMA_KINDS[o.arg]
     case "COMM": return "EXCHANGE" if o.arg == "exchange" else _COMM_TYPES[type(o.arg)]
@@ -45,14 +42,13 @@ def node_kind(o) -> str:
     case "FPU": return "WIDEN" if isinstance(o.arg, WidenPlan) else "FPU"
     case "SFPU":
       if isinstance(o.arg, ZeroAccPlan): return "ZEROACC"
-      for attr, name in (("reduce", "REDUCE"), ("bcast", "BCAST"), ("shuffle", "SHUFFLE"), ("scalar", "SPLAT")):
+      for attr, name in (("reduce", "REDUCE"), ("bcast", "BCAST"), ("scalar", "SPLAT")):
         if getattr(o.arg, attr) is not None: return name
       return "STACK" if o.arg.kind in ("stack", "copy") else "MAP"
     case "UNPACK" | "PACK" | "RANGE" | "IF" | "ELSE" | "END" | "SYNC": return o.kind
   raise ValueError(f"unsupported op {o.kind} {o.arg!r}")
 
-def _eval_vec(v, n_cores: int, rows: int, idx_env: dict[int, int], param_env: dict[int, int],
-              memo: dict[int, np.ndarray | None] | None = None) -> np.ndarray | None:
+def _eval_vec(v, n_cores: int, rows: int, idx_env: dict[int, int], param_env: dict[int, int], memo=None) -> np.ndarray | None:
   if memo is None: memo = {}
   if (vid := id(v)) in memo: return memo[vid]
   op, res = v.op, None
@@ -100,58 +96,36 @@ def _eval_scopes(p, regions: dict[int, Region], param_env: dict[int, int]):
     return counts
   return compute
 
-def _page_bank(page): return (page ^ (page >> 5) ^ (page >> 9)) & 7
-
 def _bank_max_share(addrs: np.ndarray, size: int) -> float:
   if len(addrs) == 0 or size <= 0: return 0.0
   if size >= 32768 and size % 32768 == 0 and np.all((addrs & 32767) == 0): return 0.125
-  banks = np.zeros(8, dtype=np.int64)
-  if size > 32768:
-    banks += (size // 32768) * 4096 * len(addrs)
-    if (rem := size % 32768) > 0: np.add.at(banks, _page_bank((addrs + (size - rem)) >> 12), rem)
-  else:
-    off, rem = 0, size
-    while rem > 0:
-      cur = addrs + off
-      step = np.minimum(rem, 4096 - (cur & 4095))
-      np.add.at(banks, _page_bank(cur >> 12), step)
-      min_s = int(step.min())
-      if min_s == rem: break
-      if not np.all(step == min_s):
-        banks.fill(0)
-        uniq, cnts = np.unique(addrs & 0xFFFFFFFF, return_counts=True)
-        for cur_a, cnt in zip(uniq.tolist(), cnts.tolist()):
-          r_sz = size
-          while r_sz > 0:
-            pg, p_off = divmod(cur_a, 4096)
-            n = min(r_sz, 4096 - p_off)
-            banks[_page_bank(pg)] += n * cnt; cur_a += n; r_sz -= n
-        break
-      off += min_s; rem -= min_s
-  return float(banks.max()) / total if (total := int(banks.sum())) > 0 else 0.0
+  n_pg = max(1, (size + 4095) // 4096)
+  pages = (addrs[:, None] >> 12) + np.arange(min(n_pg, 8), dtype=np.int64)[None, :]
+  banks = np.bincount(((pages ^ (pages >> 5) ^ (pages >> 9)) & 7).ravel(), minlength=8)
+  return float(banks.max()) / float(banks.sum()) if banks.sum() > 0 else 0.0
 
 def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
   plan = o.arg
-  if not isinstance(plan, InstPlan): return [0.0] * 28, 0, 0.0
+  if not isinstance(plan, InstPlan): return [0.0] * 20, 0, 0.0
   if not isinstance(plan, SfpuPlan) or plan.repeat is None: mult, drain, lane_extra, has_repeat = 1, 0, 0, 0.0
   else:
     stride, drain, lane = plan.repeat
     mult, lane_extra, has_repeat = o.dst[0].faces * ceil(max(o.dst[0].rows, 4) / stride), int(lane is not None), 1.0
-  bins = [0] * 14
+  bins = [0] * 6
   for w in plan.body:
-    if isinstance(w, Base): bins[13] += 1; continue
+    if isinstance(w, Base): bins[5] += 1; continue
     op_obj = w.word.op if isinstance(w, TX) else getattr(w, "op", None)
     name = op_obj.name if op_obj is not None else ""
-    bins[_INST_GROUPS.get(name, 12 if name.startswith("SFP") else 13)] += 1
+    bins[_INST_GROUPS.get(name, 4 if name.startswith("SFP") else 5)] += 1
   out_x, src_x = (o.dst[0] if o.dst else None), (o.src[0] if o.src else None)
-  prior = float(len(plan.setup) + bins[13] * mult) * 1.25 + (bins[1] + bins[3] + bins[2] * 1.5) * mult
+  prior = float(len(plan.setup) + bins[5] * mult) * 1.25 + bins[1] * mult
   if bins[0]: prior += bins[0] * mult * max(1.0, 6.0 / max(1, (out_x.faces * max(1, out_x.rows // 8)) if out_x else 1))
-  if bins[4]: prior += max(bins[4] * mult * 2.0, (src_x.nbytes if src_x else 0) / 128.0)
-  if bins[5]: prior += max(bins[5] * mult * 2.0, (out_x.nbytes if out_x else 0) / 64.0)
-  if (sfp_ops := sum(bins[6:13])): prior += (sfp_ops * 1.2 + bins[7] * 0.4 + bins[11] * 1.0) * mult + drain
+  if bins[2]: prior += max(bins[2] * mult * 2.0, (src_x.nbytes if src_x else 0) / 128.0)
+  if bins[3]: prior += max(bins[3] * mult * 2.0, (out_x.nbytes if out_x else 0) / 64.0)
+  if bins[4]: prior += bins[4] * 1.4 * mult + drain
   issued = (len(plan.body) + lane_extra) * mult + drain
   is_pk, is_sf = isinstance(plan, PackPlan), isinstance(plan, SfpuPlan)
-  feats = [*(scale(c * mult) for c in bins[:13]), scale(bins[13] * mult + len(plan.setup)), scale(issued), scale(issued * trips_max),
+  feats = [*(scale(c * mult) for c in bins[:5]), scale(bins[5] * mult + len(plan.setup)), scale(issued), scale(issued * trips_max),
            float(plan.uses_sfpu), float(plan.inplace), float(plan.fidelity if isinstance(plan, MatrixPlan) else 0) / 4.0,
            float(plan.kind == "transpose"), float(plan.kind == "widen"), float(is_pk and plan.accumulate is not None),
            float(is_pk and bool(plan.relu)), has_repeat, float(is_sf and plan.macro),
@@ -159,25 +133,19 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
            float(is_pk and plan.mask is not None), float(is_pk and plan.fill != 0.0)]
   return feats, issued, prior
 
-def _ref_features(refs, placement: dict, *, is_src: bool) -> list[float]:
-  if not refs: return [0.0] * (25 if is_src else 24)
+def _ref_features(refs, placement: dict) -> list[float]:
+  if not refs: return [0.0] * 24
   sp, dt = [0.0] * 5, [0.0] * 7
-  used = refs if is_src else refs[:1]
-  for x in used:
+  for x in refs:
     if x.space in SPACE_IDX: sp[SPACE_IDX[x.space]] = 1.0
     dt[_DTYPE_IDX.get(x.dtype, 6)] = 1.0
-  slots = [s for x in used if (s := placement.get(x.id)) is not None]
-  common = [*sp, *dt, scale(sum(v.nbytes for v in refs)),
-            scale(max(v.faces for v in refs) if is_src else sum(v.faces for v in refs)),
-            max(v.rows for v in used) / 16.0, scale(max(v.stride for v in used)),
-            scale(max(v.pitch for v in used)), scale(max(v.row_pitch for v in used)),
-            float(any(v.row_major for v in used)), float(any(v.valid is not None for v in used))]
-  if not is_src:
-    sl = slots[0] if slots else None
-    return [*common, scale(sl.size if sl else 0), scale(sl.depth if sl else 0), float(bool(sl and sl.ring)), float(bool(sl and sl.depth == 1))]
-  depths = [s.depth for s in slots]
-  return [*common, scale(min(depths) if depths else 0), scale(max(depths) if depths else 0),
-          float(any(s.ring for s in slots)), float(any(s.depth == 1 for s in slots)), scale(len(refs))]
+  depths = [s.depth for x in refs if (s := placement.get(x.id)) is not None]
+  slots = [s for x in refs if (s := placement.get(x.id)) is not None]
+  return [*sp, *dt, scale(sum(v.nbytes for v in refs)), scale(sum(v.faces for v in refs)),
+          max(v.rows for v in refs) / 16.0, scale(max(v.stride for v in refs)), scale(max(v.pitch for v in refs)),
+          scale(max(v.row_pitch for v in refs)), float(any(v.row_major for v in refs)), float(any(v.valid is not None for v in refs)),
+          scale(min(depths) if depths else 0), scale(max(depths) if depths else 0),
+          float(any(s.ring for s in slots)), scale(len(refs))]
 
 def _leader_peers(plan, active_mask: np.ndarray, n_cores: int, rows: int, idx0: dict[int, int], param_env: dict[int, int]):
   ld = _eval_vec(plan.leader, n_cores, rows, idx0, param_env)
@@ -186,9 +154,9 @@ def _leader_peers(plan, active_mask: np.ndarray, n_cores: int, rows: int, idx0: 
   peers_arr = pr[mask] if (pr is not None and np.any(mask)) else np.array([plan.peers.vmax], dtype=np.int64)
   return mask, (int(peers_arr.max()) if len(peers_arr) else 0), int(peers_arr.sum())
 
-def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int, int], fused_post: bool) -> tuple[list[float], float, float, float]:
+def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int, int]) -> tuple[list[float], float, float, float]:
   n_cores, rows = p.cores, p.grid.rows
-  if kind not in COMM_KINDS: return [0.0] * 20, 0.0, 0.0, 0.0
+  if kind not in COMM_KINDS: return [0.0] * 19, 0.0, 0.0, 0.0
   idx0, idx1 = {k: 0 for k in o.scope if k >= 0}, {k: 1 for k in o.scope if k >= 0}
   if kind in ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST"):
     is_read, is_mcast = kind != "DRAM_WRITE", kind == "DRAM_MCAST"
@@ -199,11 +167,9 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
       delivered = peers_sum * bytes_call
       lc = (np.arange(n_cores, dtype=np.int64) % rows if plan.noc else np.arange(n_cores, dtype=np.int64) // rows)[mask]
       max_per_line = int(np.unique(lc, return_counts=True)[1].max()) if len(lc) else 0
-      if plan.root_xy:
-        rx, ry = (_eval_vec(c, n_cores, rows, idx0, param_env) for c in plan.root_xy)
-        dist_rx = len(np.unique(rx[active_mask])) if (rx is not None and np.any(active_mask)) else 1
-        dist_ry = len(np.unique(ry[active_mask])) if (ry is not None and np.any(active_mask)) else 1
-      else: dist_rx = dist_ry = 1
+      rx, ry = (_eval_vec(c, n_cores, rows, idx0, param_env) for c in plan.root_xy) if plan.root_xy else (None, None)
+      dist_rx = len(np.unique(rx[active_mask])) if (rx is not None and np.any(active_mask)) else 1
+      dist_ry = len(np.unique(ry[active_mask])) if (ry is not None and np.any(active_mask)) else 1
     else: mask, peers_max, delivered, max_per_line, dist_rx, dist_ry = active_mask, 0, 0, 0, 0, 0
     num_leaders = int(mask.sum())
     dram_payload, chunk_bytes = num_leaders * bytes_call, bytes_call // rows_2d
@@ -221,7 +187,7 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
     if is_read and uniq_frac < 0.99 and not is_mcast: p_chip += dram_payload * (1.0 - uniq_frac) / rate
     return ([float(is_read), float(not is_read), float(is_mcast), noc_id, scale(bytes_call), scale(dram_payload), scale(delivered),
              scale(num_leaders), scale(peers_max), uniq_frac, bank_share, reused, scale(max_per_line), scale(dist_rx), scale(dist_ry),
-             scale(rows_2d), is_64b, is_pg, crosses, float(fused_post)], p_local, p_chip if noc_id < 0.5 else 0.0, p_chip if noc_id >= 0.5 else 0.0)
+             scale(rows_2d), is_64b, is_pg, crosses], p_local, p_chip if noc_id < 0.5 else 0.0, p_chip if noc_id >= 0.5 else 0.0)
 
   plan, bytes_call = o.arg, (o.src[0].nbytes if o.src and kind != "BARRIER" else 0)
   uniq_frac, max_per_line, n_act = 0.0, 0, int(active_mask.sum())
@@ -245,14 +211,14 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
   elif kind == "EXCHANGE":
     num_senders, peers_max, delivered, noc_id = n_act, 1, n_act * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 10000.0 + delivered / 60.0, 0.0, delivered / 60.0
-  else:  # SEND, GATHER
+  else:
     ev = _eval_vec(plan.send_pred if isinstance(plan, Send) else plan.pred, n_cores, rows, idx0, param_env)
     num_senders = int((active_mask & (ev != 0) if ev is not None else active_mask).sum())
     peers_max, delivered, noc_id = (plan.count if isinstance(plan, Gather) else 1), num_senders * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 180.0 + peers_max * bytes_call / 63.0, 0.0, peers_max * bytes_call / 63.0
   return [float(kind == "REMOTE_READ"), float(kind == "L1_COPY"), float(kind == "L1_MCAST"), noc_id, scale(bytes_call), 0.0,
           scale(delivered), scale(num_senders), scale(peers_max), uniq_frac, 0.0, 0.0, scale(max_per_line), 0.0,
-          0.0, 1.0, float(bytes_call % 64 == 0), 0.0, 0.0, float(fused_post)], p_local, p_noc0, p_noc1
+          0.0, 1.0, float(bytes_call % 64 == 0), 0.0, 0.0], p_local, p_noc0, p_noc1
 
 def encode(p, *, params: dict[str, int] | None = None):
   """Encode a placed P150 `KernelProgram` `p` into `(nodes, node_roles, node_weights, edges, efeats, globals_vec)`."""
@@ -261,37 +227,26 @@ def encode(p, *, params: dict[str, int] | None = None):
   if not (ops := p.ops): raise ValueError("empty graph")
   param_env = {slot: int(params[name]) for slot, (name, _, _) in enumerate(p.params) if params and name in params}
   scope_eval = _eval_scopes(p, {o.id: o.arg for o in ops if o.kind in ("RANGE", "IF") and isinstance(o.arg, Region)}, param_env)
-  sem_count, sync_is_sem = 0, {}
-  for o in ops:
-    if o.kind == "SYNC":
-      is_sem = min(o.arg.src, o.arg.dst) >= UNPACK and sem_count < 8 and _sem_bound(p, o) <= 15
-      sync_is_sem[o.id] = is_sem; sem_count += is_sem
-  num_hw_sems, num_l1_counters = sem_count, len(sync_is_sem) - sem_count
-  forwarded = {o.src[0].id for o in ops if o.kind == "DMA" and o.arg == "write"}
   n = len(ops)
   nodes, node_roles, node_weights = np.zeros((n, NODE_DIM), np.float32), np.full(n, -1, np.int32), np.zeros((n, WEIGHT_DIM), np.float32)
   op_to_idx, loop_vmax = {o.id: i for i, o in enumerate(ops)}, {o.id: o.arg.bound.vmax for o in ops if o.kind == "RANGE"}
-  traffic, total_dram_read, total_dram_write, total_issued, prior_eng = [0.0, 0.0], 0.0, 0.0, [0.0, 0.0, 0.0], [0.0] * 7
-  ex_rounds = ex_bytes_total = has_l1_scalar = 0.0
-  has_trisc = False
+  total_dram_read = total_dram_write = ex_rounds = ex_bytes_total = has_l1_scalar = 0.0
+  total_issued, prior_eng, num_syncs, has_trisc = [0.0, 0.0, 0.0], [0.0] * 7, 0, False
   op_counts = [scope_eval(o.scope) for o in ops]
   for i, o in enumerate(ops):
     kind, cnt = node_kind(o), op_counts[i]
     trips_max, trips_mean, active_mask = float(cnt.max()), float(cnt.mean()), cnt > 0
-    if o.kind == "SYNC": node_roles[i] = o.arg.dst
+    if o.kind == "SYNC": node_roles[i] = o.arg.dst; num_syncs += 1
     elif o.role is not None: node_roles[i] = o.role
     if o.role in (UNPACK, MATH, PACK): has_trisc = True
     inst_feats, issued, prior_inst = _inst_features(o, trips_max)
     if issued > 0 and o.role in (UNPACK, MATH, PACK): total_issued[o.role - UNPACK] += issued * trips_max
-    nxt = ops[i + 1] if i + 1 < n else None
-    fused_post = (kind in ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST", "L1_COPY", "REMOTE_READ") and bool(o.dst)
-                  and o.dst[0].id not in forwarded and nxt is not None and nxt.kind == "SYNC" and nxt.scope == o.scope
-                  and nxt.arg.src == o.role and not sync_is_sem[nxt.id] and not nxt.arg.credits)
-    noc_feats, prior_noc_loc, prior_noc0, prior_noc1 = _noc_features(o, kind, p, active_mask, param_env, fused_post)
+    noc_feats, prior_noc_loc, prior_noc0, prior_noc1 = _noc_features(o, kind, p, active_mask, param_env)
     scalar_prior = 16.0 if kind == "STORE_L1" else (2.0 * max(1, len(o.arg.values)) if kind == "STEP" else 0.0)
-    prior_loc = prior_inst + prior_noc_loc + scalar_prior + ((4.0 if sync_is_sem[o.id] else 25.0) if o.kind == "SYNC" else 0.0)
+    sync_prior = (4.0 if min(o.arg.src, o.arg.dst) >= UNPACK else 25.0) if o.kind == "SYNC" else 0.0
+    prior_loc = prior_inst + prior_noc_loc + scalar_prior + sync_prior
     p_loc_tot, p_noc0_tot, p_noc1_tot = prior_loc * trips_max, prior_noc0 * trips_mean, prior_noc1 * trips_mean
-    node_weights[i] = (trips_max, trips_mean * p.cores, p_loc_tot, p_noc0_tot, p_noc1_tot)
+    node_weights[i] = (trips_max, p_loc_tot, p_noc0_tot, p_noc1_tot)
     if node_roles[i] >= 0: prior_eng[node_roles[i]] += p_loc_tot
     prior_eng[5] += p_noc0_tot; prior_eng[6] += p_noc1_tot
     if kind == "EXCHANGE": ex_rounds += trips_max; ex_bytes_total += o.src[0].nbytes * trips_mean * p.cores
@@ -299,12 +254,10 @@ def encode(p, *, params: dict[str, int] | None = None):
     if o.dma:
       is_read = o.src[0].space == "DRAM"
       remote = o.src[0] if is_read else o.dst[0]
-      div = (1.0 + max(o.arg.peers.vmax, 0)) if isinstance(o.arg, Multicast) else 1.0
-      dram_bytes = remote.nbytes * trips_mean * p.cores / div
-      traffic[o.role] += (remote.nbytes * trips_max / div) * (348.0 if is_read or isinstance(o.arg, Multicast) else 428.0)
+      dram_bytes = remote.nbytes * trips_mean * p.cores / ((1.0 + max(o.arg.peers.vmax, 0)) if isinstance(o.arg, Multicast) else 1.0)
       if is_read: total_dram_read += dram_bytes
       else: total_dram_write += dram_bytes
-    kind_oh, role_oh, sync_feats = [0.0] * len(KINDS), [0.0] * len(ROLES), [0.0] * 21
+    kind_oh, role_oh, sync_feats = [0.0] * len(KINDS), [0.0] * len(ROLES), [0.0] * 20
     kind_oh[KIND_IDX[kind]] = 1.0
     if o.role is not None: role_oh[o.role] = 1.0
     is_rng = o.kind == "RANGE" and isinstance(o.arg, Region)
@@ -313,68 +266,53 @@ def encode(p, *, params: dict[str, int] | None = None):
       s = o.arg
       sync_feats[s.src] = sync_feats[5 + s.dst] = 1.0
       if s.reason in REASON_IDX: sync_feats[10 + REASON_IDX[s.reason]] = 1.0
-      sync_feats[18:21] = [scale(s.credits), float(s.credits == 0), float(sync_is_sem[o.id])]
-    nodes[i] = [*kind_oh, *role_oh, scale(p.cores), p.cores / p.grid.workers, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
-                scale(trips_mean * p.cores), scale(n), i / n, scale(len(o.scope)), scale(own_vmax), scale(own_vmin),
-                float(is_rng and own_vmin < own_vmax), float(is_rng and o.arg.test is not None),
-                scale(len(o.arg.scalars) if isinstance(o.arg, Region) else 0), scale(len(o.dst)), *inst_feats,
-                *_ref_features(o.dst, p.placement, is_src=False), *_ref_features(o.src, p.placement, is_src=True), *noc_feats, *sync_feats,
+      sync_feats[18:20] = [scale(s.credits), float(s.credits == 0)]
+    nodes[i] = [*kind_oh, *role_oh, scale(trips_max), scale(trips_mean), float(active_mask.mean()), scale(trips_mean * p.cores),
+                i / n, scale(len(o.scope)), scale(own_vmax), scale(own_vmin), float(is_rng and own_vmin < own_vmax),
+                float(is_rng and o.arg.test is not None), scale(len(o.dst)), *inst_feats,
+                *_ref_features(o.dst, p.placement), *_ref_features(o.src, p.placement), *noc_feats, *sync_feats,
                 scale(prior_loc), scale(prior_noc0), scale(prior_noc1), scale(p_loc_tot), scale(p_noc0_tot + p_noc1_tot)]
   edges, efeats = [], []
   def add_edge(dst: int, rel: int, src: int, f0: float = 0.0, f1: float = 0.0):
     if dst != src: edges.append((dst, rel, src)); efeats.append((f0, f1))
-  producers, last_role, last_dst_row, last_l1_slot, first_in_loop, last_in_loop = {}, {}, {}, {}, {}, {}
-  next_role_at: list[dict[int, int]] = [{} for _ in range(n + 1)]
-  cur_next: dict[int, int] = {}
-  for i in range(n - 1, -1, -1):
-    next_role_at[i] = cur_next.copy()
-    if ops[i].role is not None: cur_next[ops[i].role] = i
+  producers, last_role, first_in_loop, last_in_loop, pending_sync = {}, {}, {}, {}, {}
   for i, o in enumerate(ops):
     if o.scope and (hdr_id := max(o.scope[-1], ~o.scope[-1])) in op_to_idx:
       hdr_idx = op_to_idx[hdr_id]
-      add_edge(i, 4, hdr_idx, float(ops[hdr_idx].kind == "RANGE"), float((op_counts[i] > 0).mean()))
+      add_edge(i, 3, hdr_idx, float(ops[hdr_idx].kind == "RANGE"), float((op_counts[i] > 0).mean()))
     if o.kind == "SYNC":
       s, f0, f1 = o.arg, scale(o.arg.credits), float(o.arg.credits == 0)
       src_idx = last_role.get(s.src)
-      is_end_rel = i + 1 < n and ops[i + 1].kind == "END" and ops[i + 1].arg.opener in o.scope
-      dst_idx = first_in_loop.get((ops[i + 1].arg.opener, s.dst), next_role_at[i].get(s.dst)) if is_end_rel else next_role_at[i].get(s.dst)
-      if src_idx is not None: add_edge(i, 3, src_idx, f0, f1)
-      if dst_idx is not None: add_edge(dst_idx, 3, i, f0, float(is_end_rel))
-      if src_idx is not None and dst_idx is not None: add_edge(dst_idx, 3, src_idx, f0, float(is_end_rel))
+      if src_idx is not None: add_edge(i, 2, src_idx, f0, f1)
+      if i + 1 < n and ops[i + 1].kind == "END" and ops[i + 1].arg.opener in o.scope and (dst_idx := first_in_loop.get((ops[i + 1].arg.opener, s.dst))) is not None:
+        add_edge(dst_idx, 2, i, f0, 1.0)
+        if src_idx is not None: add_edge(dst_idx, 2, src_idx, f0, 1.0)
+      else: pending_sync.setdefault(s.dst, []).append((i, src_idx, f0))
       continue
     if o.kind == "END" and o.arg.opener in loop_vmax:
       lid, ltrips = o.arg.opener, scale(loop_vmax[o.arg.opener])
       for r in range(len(ROLES)):
         if (f_idx := first_in_loop.get((lid, r))) is not None and (l_idx := last_in_loop.get((lid, r))) is not None:
           add_edge(f_idx, 1, l_idx, 1.0, ltrips)
-    seen_prod, reads = set(), (*o.src, *op_load_refs(o))
-    for x in reads:
+    seen_prod = set()
+    for x in (*o.src, *op_load_refs(o)):
       if (j := producers.get(x.id)) is not None and j not in seen_prod:
         seen_prod.add(j); slot = p.placement.get(x.id)
         add_edge(i, 0, j, scale(slot.depth if slot else 0), float(bool(slot and slot.depth == 1)))
     for x in o.dst: producers[x.id] = i
     if o.role is not None:
+      for si, src_idx, f0 in pending_sync.pop(o.role, ()):
+        add_edge(i, 2, si, f0, 0.0)
+        if src_idx is not None: add_edge(i, 2, src_idx, f0, 0.0)
       if o.role in last_role: add_edge(i, 1, last_role[o.role])
       last_role[o.role] = i
       for k in o.scope:
         if k in loop_vmax: first_in_loop.setdefault((k, o.role), i); last_in_loop[k, o.role] = i
-    dst_rows, l1_spans = set(), []
-    for x in (*reads, *o.dst):
-      if (slot := p.placement.get(x.id)) is None: continue
-      if x.space == "Dst": dst_rows.update(range(slot.at, slot.end))
-      elif x.space == "L1" and slot.output is None: l1_spans.append((slot.at, slot.end))
-    for j in sorted({last_dst_row[r] for r in dst_rows if r in last_dst_row}): add_edge(i, 2, j, 1.0, 0.0)
-    for r in dst_rows: last_dst_row[r] = i
-    if l1_spans:
-      for j in sorted({j for lo, hi in l1_spans for (plo, phi), j in last_l1_slot.items() if lo < phi and plo < hi}): add_edge(i, 2, j, 0.0, 1.0)
-      for span in l1_spans: last_l1_slot[span] = i
   l1_end = max((s.end for s in p.placement.values() if s.output is None and s.at >= DATA_BASE), default=DATA_BASE)
   globals_vec = np.array([
-    scale(p.cores), p.cores / p.grid.workers, scale(n), float(traffic[0] > traffic[1]), scale(traffic[0]), scale(traffic[1]),
-    scale(total_dram_read), scale(total_dram_write), scale(l1_end - DATA_BASE), scale(len(sync_is_sem)), scale(num_hw_sems),
-    scale(num_l1_counters), float(num_l1_counters > 0), scale(total_issued[0]), scale(total_issued[1]), scale(total_issued[2]),
+    scale(p.cores), p.cores / p.grid.workers, scale(n), scale(total_dram_read), scale(total_dram_write),
+    scale(l1_end - DATA_BASE), scale(num_syncs), scale(total_issued[0]), scale(total_issued[1]), scale(total_issued[2]),
     float(ex_rounds > 0), scale(ex_rounds), scale(ex_bytes_total), has_l1_scalar,
-    scale(max(prior_eng[2], prior_eng[3], prior_eng[4])), scale(prior_eng[5]), scale(prior_eng[6]), scale(max(prior_eng)),
-    float(not has_trisc),
+    scale(max(prior_eng[2:5])), scale(prior_eng[5]), scale(prior_eng[6]), scale(max(prior_eng)), float(not has_trisc),
   ], dtype=np.float32)
   return nodes, node_roles, node_weights, np.array(edges, dtype=np.int32).reshape(-1, 3), np.array(efeats, dtype=np.float32).reshape(-1, EDGE_DIM), globals_vec
