@@ -87,6 +87,17 @@ def test_bhgraph7_encodes_all_12_op_primitives():
   for kname in ("DRAM_READ", "STEP", "PACK"):
     assert float(n2[:, KIND_IDX[kname]].sum()) > 0.0, kname
 
+  @bh.kernel(cores=1)
+  def k_while_param(g, x):
+    lim = g.param("lim", 1, 33)
+    for i, s in g.loop(32, cond=lambda i, s: s.k < lim, carry=dict(acc=bh.zeros((16, 16)), k=0)):
+      s.next(acc=s.acc + x[i % 4].read(), k=s.k + 1)
+    return s.acc.pack()
+  pw = k_while_param.lower(bh.Buffer((4, 16, 16), dtypes.f32), lim=8, to="place")
+  _, _, w_lo, _, _, _ = encode(pw, params={"lim": 2})
+  _, _, w_hi, _, _, _ = encode(pw, params={"lim": 24})
+  assert float(w_hi[:, 0].max()) > float(w_lo[:, 0].max()) * 5.0
+
 
 def test_training_and_cpp_inference_agree(tmp_path):
   torch = pytest.importorskip("torch")

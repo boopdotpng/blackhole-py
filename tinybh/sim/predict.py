@@ -19,7 +19,7 @@ def _softplus(x): return np.where(x > 20.0, x, np.log1p(np.exp(np.minimum(x, 20.
 def _expected_params(h: int, d: int, r: int) -> int:
   dm = DIR_RELS * r
   return ((NODE_DIM + GLOBAL_DIM) * h + 2 * h + d * (h * dm + dm + DIR_RELS * EDGE_DIM + (h + dm) * h + 2 * h) +
-          h * (h // 2) + (h // 2) + (h // 2) * 4 + 4 + (2 * h + GLOBAL_DIM + 8) * h + 3 * h + 2)
+          h * (h // 2) + (h // 2) + (h // 2) * 4 + 4 + (2 * h + GLOBAL_DIM + 9) * h + 3 * h + 2)
 
 class Predictor:
   """Single-model GNN cycle predictor for P150 Blackhole kernels."""
@@ -61,14 +61,17 @@ class Predictor:
       h = h + rms_silu(lin(np.concatenate([h, (agg * inv_d).reshape(n, dm)], axis=1), h_dim))
     z = lin(_silu(lin(h, h_dim // 2)), 4)
     wl, pl, p0, p1 = wts[:, 0], wts[:, 1], wts[:, 2], wts[:, 3]
-    eng = np.zeros(8, np.float32)
+    eng = np.zeros(9, np.float32)
     vr = (roles >= 0) & (roles < 5)
     np.add.at(eng, roles[vr], (pl * np.exp(3.5 * np.tanh(z[:, 0] * 0.35)))[vr])
     cm = x[:, :NUM_COMM_KINDS].sum(axis=1) > 0.5
-    eng[5] = np.sum((p0 * np.exp(3.5 * np.tanh(z[:, 1] * 0.35)))[cm])
-    eng[6] = np.sum((p1 * np.exp(3.5 * np.tanh(z[:, 2] * 0.35)))[cm])
-    eng[7] = np.sum(_softplus(z[:, 3]) * wl)
-    m_base = float(eng[:7].max() + eng[7] + 1e-3)
+    dm_ = x[:, :3].sum(axis=1) > 0.5
+    c0, c1 = p0 * np.exp(3.5 * np.tanh(z[:, 1] * 0.35)), p1 * np.exp(3.5 * np.tanh(z[:, 2] * 0.35))
+    eng[5] = np.sum(c0[cm])
+    eng[6] = np.sum(c1[cm])
+    eng[7] = np.sum((c0 + c1)[dm_])
+    eng[8] = np.sum(_softplus(z[:, 3]) * wl)
+    m_base = float(eng[:8].max() + eng[8] + 1e-3)
     g_in = np.concatenate([h.mean(0), h.max(0), glob, eng / (float(eng.sum()) + 1e-3)])[None, :]
     delta, l_raw = map(float, lin(_silu(lin(g_in, h_dim)), 2)[0])
     return float(max(1.0, 2000.0 * float(_softplus(l_raw)) + m_base * float(np.exp(1.5 * np.tanh(delta)))))

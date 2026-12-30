@@ -12,7 +12,7 @@ from ..runtime.abi import DATA_BASE
 COMM_KINDS = ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST", "L1_COPY", "L1_MCAST", "SEND", "GATHER", "REMOTE_READ", "BARRIER", "EXCHANGE")
 KINDS = COMM_KINDS + ("UNPACK", "FPU", "WIDEN", "ZEROACC", "MAP", "REDUCE", "BCAST", "STACK", "SPLAT", "PACK",
                       "STORE_L1", "STEP", "RANGE", "IF", "ELSE", "END", "SYNC")
-NUM_COMM_KINDS, NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = len(COMM_KINDS), 4, 155, 2, 19, 4
+NUM_COMM_KINDS, NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = len(COMM_KINDS), 4, 157, 2, 21, 4
 KIND_IDX = {k: i for i, k in enumerate(KINDS)}
 SPACE_IDX = {s: i for i, s in enumerate(("DRAM", "L1", "Dst", "A", "B"))}
 REASON_IDX = {r: i for i, r in enumerate(("dataflow", "ring_credit", "Dst", "Dst release", "alias", "branch reuse", "arrive", "release"))}
@@ -70,7 +70,15 @@ def _eval_scopes(p, regions: dict[int, Region], param_env: dict[int, int]):
   def factor_of(r, otherwise: bool, idx_env: dict[int, int]):
     if (arr := _eval_vec(r.bound, n_cores, rows, idx_env, param_env)) is None:
       return 0.5 if r.index is None else float(max(r.bound.vmax, 0))
-    return ((arr == 0) if otherwise else (arr != 0)).astype(np.float64) if r.index is None else np.maximum(arr, 0).astype(np.float64)
+    if r.index is None: return ((arr == 0) if otherwise else (arr != 0)).astype(np.float64)
+    trips = np.maximum(arr, 0).astype(np.float64)
+    if r.test is not None and r.test.op == "slt" and r.test.src[0].op in ("index", "state"):
+      if (rhs := _eval_vec(r.test.src[1], n_cores, rows, idx_env, param_env)) is not None:
+        init = 0
+        if r.test.src[0].op == "state" and r.test.src[0].arg[1] < len(r.scalars):
+          if (iv := _eval_vec(r.scalars[r.test.src[0].arg[1]], n_cores, rows, idx_env, param_env)) is not None: init = iv
+        trips = np.minimum(trips, np.maximum(rhs - init, 0).astype(np.float64))
+    return trips
   def compute(scope: tuple[int, ...]) -> np.ndarray:
     if scope in cache: return cache[scope]
     items = [(regions[max(k, ~k)], k < 0) for k in scope]
@@ -106,7 +114,7 @@ def _bank_max_share(addrs: np.ndarray, size: int) -> float:
 
 def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
   plan = o.arg
-  if not isinstance(plan, InstPlan): return [0.0] * 20, 0, 0.0
+  if not isinstance(plan, InstPlan): return [0.0] * 22, 0, 0.0
   if not isinstance(plan, SfpuPlan) or plan.repeat is None: mult, drain, lane_extra, has_repeat = 1, 0, 0, 0.0
   else:
     stride, drain, lane = plan.repeat
@@ -119,9 +127,9 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
     bins[_INST_GROUPS.get(name, 4 if name.startswith("SFP") else 5)] += 1
   out_x, src_x = (o.dst[0] if o.dst else None), (o.src[0] if o.src else None)
   prior = float(len(plan.setup) + bins[5] * mult) * 1.25 + bins[1] * mult
-  if bins[0]: prior += bins[0] * mult * max(1.0, 6.0 / max(1, (out_x.faces * max(1, out_x.rows // 8)) if out_x else 1))
-  if bins[2]: prior += max(bins[2] * mult * 2.0, (src_x.nbytes if src_x else 0) / 128.0)
-  if bins[3]: prior += max(bins[3] * mult * 2.0, (out_x.nbytes if out_x else 0) / 64.0)
+  if bins[0]: prior += bins[0] * mult * 4.0
+  if bins[2]: prior += max(bins[2] * mult * 2.0, (src_x.nbytes if src_x else 0) / 118.15)
+  if bins[3]: prior += max(bins[3] * mult * 2.0, (out_x.nbytes if out_x else 0) / 118.15)
   if bins[4]: prior += bins[4] * 1.4 * mult + drain
   issued = (len(plan.body) + lane_extra) * mult + drain
   is_pk, is_sf = isinstance(plan, PackPlan), isinstance(plan, SfpuPlan)
@@ -130,7 +138,8 @@ def _inst_features(o, trips_max: float) -> tuple[list[float], int, float]:
            float(plan.kind == "transpose"), float(plan.kind == "widen"), float(is_pk and plan.accumulate is not None),
            float(is_pk and bool(plan.relu)), has_repeat, float(is_sf and plan.macro),
            float(is_sf and plan.scalar is not None and plan.scalar.op != "const"),
-           float(is_pk and plan.mask is not None), float(is_pk and plan.fill != 0.0)]
+           float(is_pk and plan.mask is not None), float(is_pk and plan.fill != 0.0),
+           float(getattr(plan, "bcast", 0) != 0), float(is_pk and not isinstance(plan.relu, bool) and plan.relu != 0.0)]
   return feats, issued, prior
 
 def _ref_features(refs, placement: dict) -> list[float]:
@@ -154,8 +163,8 @@ def _leader_peers(plan, active_mask: np.ndarray, n_cores: int, rows: int, idx0: 
   peers_arr = pr[mask] if (pr is not None and np.any(mask)) else np.array([plan.peers.vmax], dtype=np.int64)
   return mask, (int(peers_arr.max()) if len(peers_arr) else 0), int(peers_arr.sum())
 
-def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int, int]) -> tuple[list[float], float, float, float]:
-  n_cores, rows = p.cores, p.grid.rows
+def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int, int], trips_max: float) -> tuple[list[float], float, float, float]:
+  n_cores, rows, cols = p.cores, p.grid.rows, p.grid.cols
   if kind not in COMM_KINDS: return [0.0] * 19, 0.0, 0.0, 0.0
   idx0, idx1 = {k: 0 for k in o.scope if k >= 0}, {k: 1 for k in o.scope if k >= 0}
   if kind in ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST"):
@@ -181,10 +190,13 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
       crosses = float(np.mean(((addrs0 & 4095) + chunk_bytes) > 4096))
       reused = float(np.mean(off1[mask] == off0[mask])) if (o.scope and (off1 := _eval_vec(remote.offset, n_cores, rows, idx1, param_env)) is not None) else 0.0
     else: uniq_frac, bank_share, reused, crosses = 1.0, 0.125, 0.0, 0.0
-    rate = 310.0 if is_read else 345.0
-    p_local = (max(41.0 * rows_2d, bytes_call / 61.0) + (bytes_call / 63.0 if is_mcast else 0.0)) * (1.5 if not is_64b and is_read else 1.0)
-    p_chip = max(dram_payload / rate, (dram_payload * bank_share) / 47.3, (max_per_line * bytes_call) / 63.0 if is_mcast else 0.0)
-    if is_read and uniq_frac < 0.99 and not is_mcast: p_chip += dram_payload * (1.0 - uniq_frac) / rate
+    rate = 368.0 if is_read else 360.0
+    n_pages = max(1, (bytes_call + 4095) // 4096)
+    base_loc = (max(65.0 * rows_2d, bytes_call / 62.0) if rows_2d > 1
+                else max(105.0 if n_pages == 1 else 65.0 * n_pages, bytes_call / 62.0))
+    if trips_max <= 1.0: base_loc += 400.0 if is_read else 300.0
+    p_local = (base_loc + (bytes_call / 63.0 if is_mcast else 0.0)) * (1.3 if not is_64b and is_read else 1.0)
+    p_chip = max(dram_payload / rate, (dram_payload * bank_share) / 46.0, (max_per_line * bytes_call) / 63.0 if is_mcast else 0.0)
     return ([float(is_read), float(not is_read), float(is_mcast), noc_id, scale(bytes_call), scale(dram_payload), scale(delivered),
              scale(num_leaders), scale(peers_max), uniq_frac, bank_share, reused, scale(max_per_line), scale(dist_rx), scale(dist_ry),
              scale(rows_2d), is_64b, is_pg, crosses], p_local, p_chip if noc_id < 0.5 else 0.0, p_chip if noc_id >= 0.5 else 0.0)
@@ -213,9 +225,19 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
     p_local, p_noc0, p_noc1 = 10000.0 + delivered / 60.0, 0.0, delivered / 60.0
   else:
     ev = _eval_vec(plan.send_pred if isinstance(plan, Send) else plan.pred, n_cores, rows, idx0, param_env)
-    num_senders = int((active_mask & (ev != 0) if ev is not None else active_mask).sum())
+    mask = active_mask & (ev != 0) if ev is not None else active_mask
+    num_senders = int(mask.sum())
     peers_max, delivered, noc_id = (plan.count if isinstance(plan, Gather) else 1), num_senders * bytes_call, 1.0
-    p_local, p_noc0, p_noc1 = 180.0 + peers_max * bytes_call / 63.0, 0.0, peers_max * bytes_call / 63.0
+    hops = 1
+    if isinstance(plan, Send) and num_senders > 0:
+      tx, ty = _eval_vec(plan.peer_xy[0], n_cores, rows, idx0, param_env), _eval_vec(plan.peer_xy[1], n_cores, rows, idx0, param_env)
+      if tx is not None and ty is not None:
+        ids = np.arange(n_cores, dtype=np.int64)[mask]
+        sx, sy = ids // rows, ids % rows
+        dx, dy = (sx - tx[mask]) % cols, (sy - ty[mask]) % rows
+        hops = max(1, int((dx + dy).max()))
+        max_per_line = hops
+    p_local, p_noc0, p_noc1 = 180.0 + max(peers_max, hops) * bytes_call / 63.0, 0.0, max(peers_max, hops) * bytes_call / 63.0
   return [float(kind == "REMOTE_READ"), float(kind == "L1_COPY"), float(kind == "L1_MCAST"), noc_id, scale(bytes_call), 0.0,
           scale(delivered), scale(num_senders), scale(peers_max), uniq_frac, 0.0, 0.0, scale(max_per_line), 0.0,
           0.0, 1.0, float(bytes_call % 64 == 0), 0.0, 0.0], p_local, p_noc0, p_noc1
@@ -231,7 +253,7 @@ def encode(p, *, params: dict[str, int] | None = None):
   nodes, node_roles, node_weights = np.zeros((n, NODE_DIM), np.float32), np.full(n, -1, np.int32), np.zeros((n, WEIGHT_DIM), np.float32)
   op_to_idx, loop_vmax = {o.id: i for i, o in enumerate(ops)}, {o.id: o.arg.bound.vmax for o in ops if o.kind == "RANGE"}
   total_dram_read = total_dram_write = ex_rounds = ex_bytes_total = has_l1_scalar = 0.0
-  total_issued, prior_eng, num_syncs, has_trisc = [0.0, 0.0, 0.0], [0.0] * 7, 0, False
+  total_issued, prior_eng, num_syncs, has_trisc = [0.0, 0.0, 0.0], [0.0] * 8, 0, False
   op_counts = [scope_eval(o.scope) for o in ops]
   for i, o in enumerate(ops):
     kind, cnt = node_kind(o), op_counts[i]
@@ -241,7 +263,7 @@ def encode(p, *, params: dict[str, int] | None = None):
     if o.role in (UNPACK, MATH, PACK): has_trisc = True
     inst_feats, issued, prior_inst = _inst_features(o, trips_max)
     if issued > 0 and o.role in (UNPACK, MATH, PACK): total_issued[o.role - UNPACK] += issued * trips_max
-    noc_feats, prior_noc_loc, prior_noc0, prior_noc1 = _noc_features(o, kind, p, active_mask, param_env)
+    noc_feats, prior_noc_loc, prior_noc0, prior_noc1 = _noc_features(o, kind, p, active_mask, param_env, trips_max)
     scalar_prior = 16.0 if kind == "STORE_L1" else (2.0 * max(1, len(o.arg.values)) if kind == "STEP" else 0.0)
     sync_prior = (4.0 if min(o.arg.src, o.arg.dst) >= UNPACK else 25.0) if o.kind == "SYNC" else 0.0
     prior_loc = prior_inst + prior_noc_loc + scalar_prior + sync_prior
@@ -249,6 +271,7 @@ def encode(p, *, params: dict[str, int] | None = None):
     node_weights[i] = (trips_max, p_loc_tot, p_noc0_tot, p_noc1_tot)
     if node_roles[i] >= 0: prior_eng[node_roles[i]] += p_loc_tot
     prior_eng[5] += p_noc0_tot; prior_eng[6] += p_noc1_tot
+    if kind in ("DRAM_READ", "DRAM_WRITE", "DRAM_MCAST"): prior_eng[7] += p_noc0_tot + p_noc1_tot
     if kind == "EXCHANGE": ex_rounds += trips_max; ex_bytes_total += o.src[0].nbytes * trips_mean * p.cores
     if not has_l1_scalar and op_load_refs(o): has_l1_scalar = 1.0
     if o.dma:
@@ -314,5 +337,6 @@ def encode(p, *, params: dict[str, int] | None = None):
     scale(l1_end - DATA_BASE), scale(num_syncs), scale(total_issued[0]), scale(total_issued[1]), scale(total_issued[2]),
     float(ex_rounds > 0), scale(ex_rounds), scale(ex_bytes_total), has_l1_scalar,
     scale(max(prior_eng[2:5])), scale(prior_eng[5]), scale(prior_eng[6]), scale(max(prior_eng)), float(not has_trisc),
+    float(total_dram_read > total_dram_write), scale(prior_eng[7]),
   ], dtype=np.float32)
   return nodes, node_roles, node_weights, np.array(edges, dtype=np.int32).reshape(-1, 3), np.array(efeats, dtype=np.float32).reshape(-1, EDGE_DIM), globals_vec
