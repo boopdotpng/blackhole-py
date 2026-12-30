@@ -256,9 +256,9 @@ def all_groups(suites=("prim_l1_noc", "prim_scalar_ctrl", "prim_tensix_new")):
   if "prim_tensix_new" in suites: yield from prim_tensix_new_groups()
 
 
-def collect(out_path: str, suites):
+def collect(out_path: str, suites, device: int = 0):
   assert not VIZ
-  card = b.runtime.Card(1)
+  card = b.runtime.Card(device)
   dram_arena = card.alloc_dram(64 << 20)
   try:
     for gi, grp in enumerate(all_groups(suites)):
@@ -266,15 +266,15 @@ def collect(out_path: str, suites):
         k, args, kw = params(r)
         bound, owned = [], []
         for a in args:
-          if isinstance(a, b.Buffer) and a.is_l1:
+          if isinstance(a, b.Buffer) and a.space.name == "LOCAL":
             if a.dtype in (dtypes.i32, dtypes.u32):
               arr = np.zeros(a.shape, dtype=np.int32)
-              buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True)
+              buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True, cores=r["cores"])
             elif a.dtype is dtypes.bfp8:
-              buf = b.Buffer.from_numpy(np.full((*a.tiles, 17, 16), 0x7F, np.uint8), dtypes.bfp8, layout=b.TILED, device=card, l1=True)
+              buf = b.Buffer.l1(a, device=card, cores=r["cores"])
             else:
               arr = np.full(a.shape, 0.25, dtype=np.float32)
-              buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True)
+              buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True, cores=r["cores"])
             bound.append(buf)
             owned.append(buf)
           elif isinstance(a, b.Buffer):
@@ -304,6 +304,7 @@ if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("output", nargs="?")
   ap.add_argument("--suites", nargs="+", default=["prim_l1_noc", "prim_scalar_ctrl", "prim_tensix_new"])
+  ap.add_argument("--device", type=int, default=0)
   ap.add_argument("--dry-run", action="store_true")
   args = ap.parse_args()
   if args.dry_run:
@@ -316,6 +317,6 @@ if __name__ == "__main__":
         enc = encode(p, params=r.get("params") or None)
         assert np.isfinite(enc[0]).all() and np.isfinite(enc[5]).all()
         n += 1
-    print(f"dry-run OK: {n} primitive configs lowered to emit and encoded in BHGRAPH7", flush=True)
+    print(f"dry-run OK: {n} primitive configs lowered to emit and encoded in BHGRAPH8", flush=True)
   else:
-    collect(args.output, args.suites)
+    collect(args.output, args.suites, device=args.device)

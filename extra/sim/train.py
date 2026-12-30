@@ -5,6 +5,7 @@ import gzip
 import json
 from collections import defaultdict
 from itertools import combinations
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -13,9 +14,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import collect, llama, randomized
-from tinybh.sim.graph import encode
-from .model import CycleModel, pack_batch, save_weights
+try:
+  from .model import CycleModel, pack_batch, save_weights
+except ImportError:
+  from model import CycleModel, pack_batch, save_weights
 
 
 _UNIVERSAL_SUITES = {"gemv", "write_update", "runtime_dyn", "ethernet", "weird_unseen"}
@@ -23,10 +25,14 @@ _CALIB_SUITES = {"calib_1op", "pmc_sample", "dyn_gqa"}
 _ACTIVE1_SUITES = {"serial_recur", "chunked_softmax", "gemv_sched", "gemm_2d_sched", "bad_patterns", "eth_edge"}
 _ACTIVE2_SUITES = {"gemv_wide_k", "gather_bcast_reduce", "deep_chunk_attn", "dtype_fpu_edge"}
 _PRIM_SUITES = {"prim_l1_noc", "prim_scalar_ctrl", "prim_tensix_new"}
+_PROC_SUITES = {"proc_matmul", "proc_pack_flags", "proc_mcast_ring", "proc_scalar_skew", "proc_sfpu_comp", "proc_dram_bad", "proc_eth_2card"}
 
 
 def lower(r: dict):
   s = r.get("suite")
+  if s in _PROC_SUITES:
+    from . import procedural
+    return procedural.lower(r)
   if s in _PRIM_SUITES:
     from . import primitives
     return primitives.lower(r)
@@ -46,8 +52,13 @@ def lower(r: dict):
     from . import varied
     return varied.lower(r)
   if "tiles" in r:
+    from . import llama
     return llama.lower(r)
-  return (randomized if r["op"] == "random" else collect).lower(r)
+  if r["op"] == "random":
+    from . import randomized
+    return randomized.lower(r)
+  from . import collect
+  return collect.lower(r)
 
 
 def group_key(r: dict):
@@ -86,7 +97,7 @@ def split(r: dict, *, holdout_models: bool = True) -> str:
       return f"{s}_val" if r["group"] % 5 == 0 else "train"
     if s in ("calib_1op", "dyn_gqa"):
       return f"{s}_val" if r["group"] % 6 == 0 else "train"
-    if s in _ACTIVE1_SUITES or s in _ACTIVE2_SUITES or s in _PRIM_SUITES:
+    if s in _ACTIVE1_SUITES or s in _ACTIVE2_SUITES or s in _PRIM_SUITES or s in _PROC_SUITES:
       return f"{s}_val" if r["group"] % 5 == 0 else "train"
     if s == "pmc_sample":
       orig = r.get("orig") or {}
@@ -237,16 +248,37 @@ def _make_group_batches(
   return batches
 
 
-def train(rows: list[dict], args):
+def train(rows: list[dict] | None, args):
   torch.manual_seed(args.seed)
   rng = np.random.default_rng(args.seed)
-  torch.set_num_threads(args.threads)
+  if args.device == "auto":
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  else:
+    dev = torch.device(args.device)
+  if dev.type == "cuda":
+    torch.cuda.manual_seed_all(args.seed)
+    torch.set_float32_matmul_precision("high")
+  else:
+    torch.set_num_threads(args.threads)
 
   t0 = perf_counter()
-  graphs = [encode(lower(row), params=row.get("params") or None) for row in rows]
-  print(f"encoded {len(graphs)} graphs in {perf_counter() - t0:.2f}s", flush=True)
+  if args.cache and Path(args.cache).exists():
+    blob = torch.load(args.cache, weights_only=False)
+    rows, graphs = blob["rows"], blob["graphs"]
+    print(f"loaded {len(graphs)} cached graphs from {args.cache} in {perf_counter() - t0:.2f}s", flush=True)
+  else:
+    assert rows is not None
+    from tinybh.sim.graph import encode
+    graphs = [encode(lower(row), params=row.get("params") or None) for row in rows]
+    print(f"encoded {len(graphs)} graphs in {perf_counter() - t0:.2f}s", flush=True)
+    if args.cache:
+      Path(args.cache).parent.mkdir(parents=True, exist_ok=True)
+      torch.save({"rows": rows, "graphs": graphs}, args.cache)
+      print(f"saved graph cache -> {args.cache}", flush=True)
+      if args.cache_only:
+        return
 
-  target = torch.tensor([median(r["cycles"]) for r in rows], dtype=torch.float32).log2()
+  target = torch.tensor([median(r["cycles"]) for r in rows], dtype=torch.float32, device=dev).log2()
   # Pre-extract optional VIZ=2 hardware PMC supervision tensors:
   # [has_pmc, log2(cyc_max), log2(launch), log2(unpack_cyc), log2(math_cyc), log2(pack_cyc), m_unp, m_mth, m_pck]
   pmc_targets = torch.zeros((len(rows), 9), dtype=torch.float32)
@@ -272,9 +304,10 @@ def train(rows: list[dict], args):
     pmc_targets[i, 7] = float(m_pct >= 5.0)
     pmc_targets[i, 8] = float(p_pct >= 5.0)
     n_pmc += 1
+  pmc_targets = pmc_targets.to(dev)
   fam_ids_list = [group_key(r)[0] for r in rows]
   fam_to_int = {f: i for i, f in enumerate(sorted(set(fam_ids_list)))}
-  row_fam = torch.tensor([fam_to_int[f] for f in fam_ids_list], dtype=torch.long)
+  row_fam = torch.tensor([fam_to_int[f] for f in fam_ids_list], dtype=torch.long, device=dev)
 
   # Guarantee zero exact-graph overlap between train and any held-out split.
   holdout_models = not args.include_models
@@ -290,15 +323,59 @@ def train(rows: list[dict], args):
     and b"".join(a.tobytes() for a in graphs[i]) not in eval_keys
   ]
 
-  model = CycleModel(hidden=args.width, depth=args.depth, rel_dim=args.rel_dim)
+  model = CycleModel(hidden=args.width, depth=args.depth, rel_dim=args.rel_dim).to(dev)
+  if args.resume:
+    raw = Path(args.resume).read_bytes()
+    w = torch.from_numpy(np.frombuffer(raw, dtype="<f4", offset=28).copy()).to(dev)
+    torch.nn.utils.vector_to_parameters(w, model.parameters())
+    print(f"resumed weights from {args.resume}", flush=True)
   n_params = sum(p.numel() for p in model.parameters())
+  use_amp = bool(args.amp and dev.type == "cuda")
   print(
-    f"BHGRAPH7 params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc} holdout_models={holdout_models}",
+    f"BHGRAPH8 dev={dev} amp={use_amp} params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc} holdout_models={holdout_models}",
     flush=True,
   )
 
+  # Pre-convert numpy arrays to tensors once (avoids millions of astype/from_numpy calls per epoch).
+  t_graphs = [
+    (
+      torch.from_numpy(n),
+      torch.from_numpy(r.astype(np.int64)),
+      torch.from_numpy(w),
+      torch.from_numpy(e.astype(np.int64)) if len(e) else None,
+      torch.from_numpy(ef) if len(e) else None,
+      torch.from_numpy(g),
+    )
+    for n, r, w, e, ef, g in graphs
+  ]
+  edge_dim = graphs[0][4].shape[1]
+
+  def pack_fast(id_list):
+    xs, rs, ws, g_idxs, e_dsts, e_rels, e_srcs, e_feats, globs = [], [], [], [], [], [], [], [], []
+    offset = 0
+    for gi, idx in enumerate(id_list):
+      n, r, w, e, ef, g = t_graphs[idx]
+      nn_ = n.shape[0]
+      xs.append(n); rs.append(r); ws.append(w); g_idxs.append(torch.full((nn_,), gi, dtype=torch.long))
+      if e is not None:
+        e_dsts.append(e[:, 0] + offset); e_rels.append(e[:, 1]); e_srcs.append(e[:, 2] + offset)
+        e_feats.append(ef)
+      globs.append(g); offset += nn_
+    return {
+      "x": torch.cat(xs, dim=0).to(dev, non_blocking=True),
+      "roles": torch.cat(rs, dim=0).to(dev, non_blocking=True),
+      "weights": torch.cat(ws, dim=0).to(dev, non_blocking=True),
+      "graph_idx": torch.cat(g_idxs, dim=0).to(dev, non_blocking=True),
+      "e_dst": (torch.cat(e_dsts, dim=0) if e_dsts else torch.zeros(0, dtype=torch.long)).to(dev, non_blocking=True),
+      "e_rel": (torch.cat(e_rels, dim=0) if e_rels else torch.zeros(0, dtype=torch.long)).to(dev, non_blocking=True),
+      "e_src": (torch.cat(e_srcs, dim=0) if e_srcs else torch.zeros(0, dtype=torch.long)).to(dev, non_blocking=True),
+      "e_feat": (torch.cat(e_feats, dim=0) if e_feats else torch.zeros((0, edge_dim), dtype=torch.float32)).to(dev, non_blocking=True),
+      "glob": torch.stack(globs, dim=0).to(dev, non_blocking=True),
+    }
+
   opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
   sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs, eta_min=args.lr * 0.02)
+  amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if use_amp else nullcontext
 
   t_train = perf_counter()
   for epoch in range(args.epochs):
@@ -306,9 +383,10 @@ def train(rows: list[dict], args):
     batches = _make_group_batches(train_ids, rows, args.batch_size, rng, balance=not args.no_balance)
     ep_loss = 0.0
     for ids, local_groups in batches:
-      b = pack_batch([graphs[i] for i in ids])
+      b = pack_fast(ids)
       y = target[ids]
-      pred, eng, launch, body = model(b, return_parts=True)
+      with amp_ctx():
+        pred, eng, launch, body = model(b, return_parts=True)
       loss_abs = F.smooth_l1_loss(pred, y, beta=0.04)
       loss = loss_abs
 
@@ -319,8 +397,8 @@ def train(rows: list[dict], args):
             p_i.append(a)
             p_j.append(c)
         if p_i:
-          ti = torch.tensor(p_i, dtype=torch.long)
-          tj = torch.tensor(p_j, dtype=torch.long)
+          ti = torch.tensor(p_i, dtype=torch.long, device=dev)
+          tj = torch.tensor(p_j, dtype=torch.long, device=dev)
           dp = pred[ti] - pred[tj]
           dy = y[ti] - y[tj]
           loss = loss + args.pair_weight * F.smooth_l1_loss(dp, dy, beta=0.025)
@@ -341,7 +419,7 @@ def train(rows: list[dict], args):
       # Keep global overlap multiplier gamma centered near 1.0 (alive in tanh's linear regime)
       # so eng[0..7] stays calibrated to real hardware cycles and consistent with VIZ=2 PMC targets.
       if args.gamma_weight > 0:
-        m_base = eng[:, :7].amax(dim=-1) + eng[:, 7] + 1e-3
+        m_base = eng[:, :8].amax(dim=-1) + eng[:, 8] + 1e-3
         log_gamma = torch.log((body / m_base).clamp(min=1e-3))
         loss = loss + args.gamma_weight * log_gamma.square().mean()
 
@@ -371,7 +449,8 @@ def train(rows: list[dict], args):
   with torch.no_grad():
     preds = []
     for s in range(0, len(graphs), 256):
-      preds.append(model(pack_batch(graphs[s : s + 256])).exp2())
+      b = {k: v.to(dev) for k, v in pack_batch(graphs[s : s + 256]).items()}
+      preds.append(model(b).exp2().cpu())
     pred_np = torch.cat(preds).numpy()
     report(rows, pred_np, holdout_models=holdout_models)
     # Print the 5 default Llama target shapes explicitly if present.
@@ -396,7 +475,7 @@ def train(rows: list[dict], args):
 if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("output")
-  ap.add_argument("data", nargs="+")
+  ap.add_argument("data", nargs="*")
   ap.add_argument("--epochs", type=int, default=80)
   ap.add_argument("--width", type=int, default=64)
   ap.add_argument("--depth", type=int, default=4)
@@ -409,7 +488,12 @@ if __name__ == "__main__":
   ap.add_argument("--pmc-weight", type=float, default=0.05)
   ap.add_argument("--threads", type=int, default=4)
   ap.add_argument("--seed", type=int, default=11)
+  ap.add_argument("--device", default="auto")
+  ap.add_argument("--amp", action="store_true", help="use BF16 autocast on CUDA (FP32 readout)")
+  ap.add_argument("--cache", default=None, help="path to save/load pre-encoded (rows, graphs) .pt cache")
+  ap.add_argument("--cache-only", action="store_true", help="build --cache and exit without training")
+  ap.add_argument("--resume", default=None, help="path to BHGRAPH8 .bin weights to finetune from")
   ap.add_argument("--include-models", action="store_true", help="allow real model kernels in training (default: strictly held out)")
   ap.add_argument("--no-balance", action="store_true")
   args = ap.parse_args()
-  train(read_rows(args.data), args)
+  train(read_rows(args.data) if args.data else None, args)

@@ -5,8 +5,11 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from tinybh.sim.graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_COMM_KINDS, NUM_RELS
-from tinybh.sim.predict import MAGIC
+try:
+  from tinybh.sim.graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_COMM_KINDS, NUM_RELS
+  from tinybh.sim.predict import MAGIC
+except ImportError:
+  NODE_DIM, EDGE_DIM, GLOBAL_DIM, NUM_COMM_KINDS, NUM_RELS, MAGIC = 157, 2, 21, 10, 4, b"BHGRAPH8"
 
 DIR_RELS = 2 * NUM_RELS
 
@@ -56,7 +59,7 @@ class CycleModel(nn.Module):
     self.layers = nn.ModuleList(BiMPNNLayer(hidden, rel_dim) for _ in range(depth))
     self.node_h1 = nn.Linear(hidden, hidden // 2)
     self.node_h2 = nn.Linear(hidden // 2, 4)
-    self.glob_h1 = nn.Linear(2 * hidden + GLOBAL_DIM + 8, hidden)
+    self.glob_h1 = nn.Linear(2 * hidden + GLOBAL_DIM + 9, hidden)
     self.glob_h2 = nn.Linear(hidden, 2)
     nn.init.zeros_(self.glob_h2.weight)
     nn.init.zeros_(self.glob_h2.bias)
@@ -67,30 +70,33 @@ class CycleModel(nn.Module):
     b = glob.shape[0]
     h = F.silu(self.in_norm(self.in_proj(torch.cat((x, glob[g_idx]), dim=-1))))
     for layer in self.layers: h = layer(h, e_dst, e_rel, e_src, e_feat)
-    z = self.node_h2(F.silu(self.node_h1(h)))
-    wl, pl, p0, p1 = weights[:, 0], weights[:, 1], weights[:, 2], weights[:, 3]
-    is_comm = (x[:, :NUM_COMM_KINDS].sum(dim=-1) > 0.5).to(h.dtype)
+    z = self.node_h2(F.silu(self.node_h1(h))).float()
+    wl, pl, p0, p1 = weights[:, 0].float(), weights[:, 1].float(), weights[:, 2].float(), weights[:, 3].float()
+    is_comm = (x[:, :NUM_COMM_KINDS].sum(dim=-1) > 0.5).float()
+    is_dram = (x[:, :3].sum(dim=-1) > 0.5).float()
     c_role = pl * torch.exp(3.5 * torch.tanh(z[:, 0] * 0.35))
     c_noc0 = p0 * torch.exp(3.5 * torch.tanh(z[:, 1] * 0.35))
     c_noc1 = p1 * torch.exp(3.5 * torch.tanh(z[:, 2] * 0.35))
     c_stall = F.softplus(z[:, 3]) * wl
-    eng = h.new_zeros((b, 8))
+    eng = z.new_zeros((b, 9))
     has_role = roles >= 0
     if has_role.any():
-      eng.view(b * 8).index_add_(0, g_idx[has_role] * 8 + roles[has_role], c_role[has_role])
+      eng.view(b * 9).index_add_(0, g_idx[has_role] * 9 + roles[has_role], c_role[has_role])
     eng[:, 5].index_add_(0, g_idx, c_noc0 * is_comm)
     eng[:, 6].index_add_(0, g_idx, c_noc1 * is_comm)
-    eng[:, 7].index_add_(0, g_idx, c_stall)
-    m_base = eng[:, :7].amax(dim=-1) + eng[:, 7] + 1e-3
+    eng[:, 7].index_add_(0, g_idx, (c_noc0 + c_noc1) * is_dram)
+    eng[:, 8].index_add_(0, g_idx, c_stall)
+    m_base = eng[:, :8].amax(dim=-1) + eng[:, 8] + 1e-3
     ratios = eng / (eng.sum(dim=-1, keepdim=True) + 1e-3)
-    counts = h.new_zeros((b, 1))
-    counts.index_add_(0, g_idx, h.new_ones((h.shape[0], 1)))
-    h_mean = h.new_zeros((b, self.hidden))
-    h_mean.index_add_(0, g_idx, h)
+    hf = h.float()
+    counts = hf.new_zeros((b, 1))
+    counts.index_add_(0, g_idx, hf.new_ones((hf.shape[0], 1)))
+    h_mean = hf.new_zeros((b, self.hidden))
+    h_mean.index_add_(0, g_idx, hf)
     h_mean = h_mean / counts.clamp(min=1.0)
-    h_max = h.new_full((b, self.hidden), -1e9)
-    h_max.index_reduce_(0, g_idx, h, reduce="amax", include_self=True)
-    out = self.glob_h2(F.silu(self.glob_h1(torch.cat((h_mean, h_max, glob, ratios), dim=-1))))
+    h_max = hf.new_full((b, self.hidden), -1e9)
+    h_max.index_reduce_(0, g_idx, hf, reduce="amax", include_self=True)
+    out = self.glob_h2(F.silu(self.glob_h1(torch.cat((h_mean, h_max, glob.float(), ratios), dim=-1).to(h.dtype)))).float()
     delta, l_raw = out[:, 0], out[:, 1]
     launch = 2000.0 * F.softplus(l_raw)
     body = m_base * torch.exp(1.5 * torch.tanh(delta))
@@ -131,4 +137,4 @@ def expected_param_count(hidden: int, depth: int, rel_dim: int) -> int:
   return ((NODE_DIM + GLOBAL_DIM) * hidden + 2 * hidden +
           depth * (hidden * dm + dm + DIR_RELS * EDGE_DIM + (hidden + dm) * hidden + 2 * hidden) +
           hidden * (hidden // 2) + (hidden // 2) + (hidden // 2) * 4 + 4 +
-          (2 * hidden + GLOBAL_DIM + 8) * hidden + 3 * hidden + 2)
+          (2 * hidden + GLOBAL_DIM + 9) * hidden + 3 * hidden + 2)
