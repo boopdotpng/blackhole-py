@@ -8,7 +8,7 @@ split    projects the ops onto the five processes and gives every handshake a ch
 from __future__ import annotations
 import functools, itertools, struct
 from collections import defaultdict
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from itertools import count
 from math import ceil
 from typing import Any
@@ -516,8 +516,6 @@ def _partition(lanes, users):
 
   A fast function alone in a pass, whose operand dies there, runs as a load macro. That is cheaper and coarser than the same
   function compiled into LRegs, so the search trades precision for words here. The plan records it for the precision report.
-
-  Operations that carry a `group` are passes already decided, by `fuse` or by hand: the search leaves them as they are.
   """
   n, at = len(lanes), {o.id: i for i, o in enumerate(lanes)}
   made = {id(o.dst[0]): i for i, o in enumerate(lanes)}
@@ -556,13 +554,7 @@ def _partition(lanes, users):
       if len(group) == 1: raise
       return None
 
-  cluster, owner, fixed = {}, list(range(n)), set()  # the pass each operation is in, keyed by its last member
-  given = defaultdict(list)
-  for i, o in enumerate(lanes): given[i if o.arg.group is None else ("group", o.arg.group)].append(i)
-  for key, members in given.items():
-    cluster[members[-1]] = tuple(members)
-    for i in members: owner[i] = members[-1]
-    if isinstance(key, tuple): fixed.add(members[-1])
+  cluster, owner = {i: (i,) for i in range(n)}, list(range(n))  # the pass each operation is in, keyed by its last member
 
   def own_of(extra: tuple[int, ...] = ()) -> list[int]:
     return owner if not extra else [extra[-1] if i in extra else owner[i] for i in range(n)]
@@ -604,25 +596,22 @@ def _partition(lanes, users):
         born.setdefault(x.id, when[own[j]])
     return max((sum(f for v, f in faces.items() if born[v] <= t <= dies[v]) for t in range(len(seq))), default=0)
 
+  def ext_reads(members) -> dict[int, MemRef]:
+    return {x.id: x for i in members for x in lanes[i].src if made.get(id(x)) not in members}
+
   def resident(members) -> int:
     """Dst faces one pass needs at once: every value it loads and stores, less the results that take over an operand's rows."""
-    read = {x.id: x for i in members for x in lanes[i].src if made.get(id(x)) not in members}
+    read = ext_reads(members)
     outs = [lanes[i].dst[0] for i in stored(members)]
     dying = sum(x.faces == outs[0].faces and all(at.get(u.id) in members for u in users.get(x.id, ())) for x in read.values()) if outs else 0
     return sum(x.faces for x in read.values()) + sum(x.faces for x in outs[min(dying, len(outs)):])
 
   def merged(a: int, b: int, held: int) -> tuple[int, ...] | None:
     members = tuple(sorted((*cluster[a], *cluster[b])))
-    # No spill can make room inside a pass, so a merge may not need more of Dst at once than Dst holds. And it may raise
-    # what the whole run keeps there only while that stays within half of Dst.
-    if not valid(members) or resident(members) > max(DST_F32_FACES, resident(cluster[a]), resident(cluster[b])): return None
+    # No spill can make room inside a pass, so cap external Dst operands at 8 and resident faces at Dst capacity.
+    if not valid(members) or len(ext_reads(members)) > 8 or resident(members) > max(DST_F32_FACES, resident(cluster[a]), resident(cluster[b])): return None
     return members if (after := peak(members)) is not None and after <= max(DST_F32_FACES // 2, held) else None
 
-  for k in sorted(fixed):
-    if not valid(cluster[k]) or build(cluster[k]) is None:
-      raise lr.SFPUError(f"{lanes[k].origin}: pass {lanes[k].arg.group} is not one SFPU pass: its operations differ in faces, "
-                         "read part of each other's results, or need more than the LRegs hold")
-  if order() is None: raise lr.SFPUError(f"{lanes[-1].origin}: the passes assigned here each need a result of another")
   while True:
     held = peak()
     assert held is not None
@@ -630,7 +619,6 @@ def _partition(lanes, users):
     pairs |= {tuple(sorted((owner[i], owner[j]))) for js in shares.values() for i in js for j in js if owner[i] < owner[j]}
     best = None
     for a, b in sorted(pairs):
-      if a in fixed or b in fixed: continue
       if (members := merged(a, b, held)) is None or (o := build(members)) is None: continue
       gain = pass_cost(build(cluster[a])) + pass_cost(build(cluster[b])) - pass_cost(o)
       if gain > 0 and (best is None or gain > best[0]): best = gain, a, b, members
@@ -650,46 +638,20 @@ def _partition(lanes, users):
       passes[at_] = rebuilt
   return passes
 
-def _run_passes(ops, users, *, skip_single: bool = False):
-  """Yield `(positions, lanes, passes)` for each run of lane ops; runs break at other Dst ops and region boundaries."""
-  run, runs = 0, defaultdict(list)
-  for at, o in enumerate(ops):
-    if isinstance(o.arg, Lanes): runs[run].append(at)
-    elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
-  for where in runs.values():
-    if skip_single and len(where) == 1: continue
-    lanes = [ops[at] for at in where]
-    try: yield where, lanes, _partition(lanes, users)
-    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
-
-def fuse(p):
-  """Decide the SFPU passes of a trace and write the decision into it.
-
-  Every lane operation gets the `group` of its pass, and the lane operations of a run are reordered so that each pass is
-  contiguous and passes stand in the order they run. The result is still a trace: its summary shows the
-  assignment, and selection then compiles exactly these passes. A run of one operation has nothing to
-  decide and stays unmarked.
-  """
-  ops, users = list(p.ops), ProgramIndex(p.ops).users
-  taken = {o.arg.group for o in ops if isinstance(o.arg, Lanes) and o.arg.group is not None}
-  fresh = (g for g in count() if g not in taken)
-  for where, lanes, passes in _run_passes(ops, users, skip_single=True):
-    by_id, group = {o.id: o for o in lanes}, {}
-    for o in passes:
-      given = by_id[o.arg.members[0]].arg.group
-      group.update(dict.fromkeys(o.arg.members, next(fresh) if given is None else given))
-    order = [by_id[i] for o in passes for i in o.arg.members]
-    for at, i, o in zip(where, sorted(by_id), order): ops[at] = replace(o, id=i, arg=replace(o.arg, group=group[o.id]))
-  return replace(p, ops=tuple(ops))
-
 def _fuse(ops, users):
   """Turn each run of lane operations into SFPU passes.
 
   A run ends at anything else that touches Dst, so no pass moves across an unpack, a reduction or a pack. `_partition`
   chooses the passes of a run. They take the places of the operations that ended them, in dependency order.
   """
-  placed = {}
-  for where, _, passes in _run_passes(ops, users):
+  run, runs, placed = 0, defaultdict(list), {}
+  for at, o in enumerate(ops):
+    if isinstance(o.arg, Lanes): runs[run].append(at)
+    elif isinstance(o.arg, Region) or any(x.space == "Dst" for x in (*o.src, *o.dst)): run += 1
+  for where in runs.values():
+    lanes = [ops[at] for at in where]
+    try: passes = _partition(lanes, users)
+    except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
     last = sorted(at for at in where if any(ops[at].id == o.arg.members[-1] for o in passes))
     for at in where: placed[at] = None
     for at, o in zip(last, passes): placed[at] = replace(o, id=ops[at].id)
@@ -829,8 +791,18 @@ _SFPU_PLANS = {
   Stack: lambda op: _stack_plan(op.src, op.dst[0]), Shuffle: _shuffle_plan, Reduce: _reduce_plan,
 }
 
+def _hoist(ops):
+  """Move broadcasts/reductions up to the pass boundary after their last input."""
+  ops = list(ops)
+  for i, o in enumerate(ops):
+    if o.kind != "SFPU" or isinstance(o.arg, Lanes) or not o.src or any(x.space != "Dst" for x in o.src): continue
+    srcs, j = {x.id for x in o.src}, i
+    while j and isinstance(ops[j - 1].arg, Lanes) and ops[j - 1].scope == o.scope and not srcs & {x.id for x in ops[j - 1].dst}: j -= 1
+    if j < i: ops[j:i + 1] = [replace(x, id=k) for k, x in enumerate((o, *ops[j:i]), j)]
+  return ops
+
 def select(p):
-  ops_in = _hoist_pack_rounding(p.ops)
+  ops_in = _hoist_pack_rounding(_hoist(p.ops))
   idx = ProgramIndex(ops_in)
   users = idx.users
 
@@ -940,6 +912,15 @@ class Step:
   opener: int
   values: tuple[Val, ...]
 
+def _remap_plan(plan, ref_map: dict[int, MemRef]):
+  if not isinstance(plan, InstPlan) or not ref_map: return plan
+  def sub(it):
+    if isinstance(it, TX) and id(it.operand.ref) in ref_map:
+      return replace(it, operand=replace(it.operand, ref=ref_map[id(it.operand.ref)]))
+    if isinstance(it, Base) and id(it.ref) in ref_map: return replace(it, ref=ref_map[id(it.ref)])
+    return it
+  return replace(plan, body=tuple(map(sub, plan.body)))
+
 def _coalesce(p):
   """Decide which values share storage. A result takes over an operand that dies at its op; an operand that lives on is copied first.
 
@@ -961,14 +942,6 @@ def _coalesce(p):
     if into is not None: groups[i] = group(into)
     ops.append(Op(i, "SFPU", (x,), (y,), _stack_plan((x,), y, "copy"), MATH, o.origin, o.scope))
     return y
-
-  def remap_plan(plan, old_ref, new_ref):
-    if not isinstance(plan, InstPlan) or old_ref is new_ref: return plan
-    body = tuple(
-      replace(it, operand=replace(it.operand, ref=new_ref)) if isinstance(it, TX) and it.operand.ref is old_ref else it
-      for it in plan.body
-    )
-    return replace(plan, body=body)
 
   def dies(x, o: Op) -> bool:
     return last[x.id] == o.id and x.scope == o.scope and x.offset is val(0)
@@ -1018,7 +991,7 @@ def _coalesce(p):
         x, *rest = o.src
         acc = x if dies(x, o) else copy(x, o)
         groups[o.dst[0].id] = group(acc)
-        o = replace(o, src=(acc, *rest), arg=remap_plan(o.arg, x, acc))
+        o = replace(o, src=(acc, *rest), arg=_remap_plan(o.arg, {} if x is acc else {id(x): acc}))
       case "COMM" if isinstance(o.arg, Multicast):
         x = o.src[0]
         if dies(x, o) and x.depth in (None, 1) and x.pitch == 1 and (x.depth == 1 or any(p.kind == "PACK" and p.dst[0].id == x.id for p in ops)):
@@ -1049,7 +1022,7 @@ class _DstOverflow(ValueError):
     super().__init__(f"{idx.ops[i].origin}: Dst is full. This value needs {size // 16} faces and {live} of {DST_F32_FACES} hold other live values. "
                      "Pack one to L1 or consume it before making this one")
 
-def _allocate(p, ops, groups, *, dst_only=False):
+def _allocate(p, ops, groups):
   """Give every storage group an L1 address or Dst rows for the span of ops it is live, and every automatic L1 ring its depth.
 
   Rings start as deep as their loop allows. When L1 overflows, the largest ring loses one stage and allocation runs again.
@@ -1060,9 +1033,8 @@ def _allocate(p, ops, groups, *, dst_only=False):
   scratch = {x.id: x for x in p.scratch}
   spans, values, users, loop_dst = {}, {}, defaultdict(list), defaultdict(set)
   for i, o in enumerate(ops):
-    refs = () if dst_only else op_load_refs(o)
-    for x in (*o.dst, *o.src, *refs):
-      if x.space != "Dst" and (dst_only or x.space != "L1" or x.id in args): continue
+    for x in (*o.dst, *o.src, *op_load_refs(o)):
+      if x.space != "Dst" and (x.space != "L1" or x.id in args): continue
       k = groups.get(x.id, x.id)
       values[x.id] = k
       if k not in spans and (whole := scratch.get(k)) is not None:
@@ -1076,7 +1048,6 @@ def _allocate(p, ops, groups, *, dst_only=False):
       for k in {values[x.id] for x in (*o.src, *o.dst) if x.space == "Dst"}:
         users[k].append(o)
         for l in o.scope: loop_dst[l].add(k)
-  if dst_only: return _assign(spans, {}, idx, users, loop_dst, {}, p.l1_limit)
   spans = dict(sorted(spans.items(), key=lambda kv: kv[1][0]))
   # Try the real lifetime allocator before reducing any pipeline. Sequential loops can reuse L1.
   pack_groups = {values[o.dst[0].id] for o in ops if o.kind == "PACK" and o.dst[0].id in values}
@@ -1321,10 +1292,95 @@ def schedule(p):
       for r in roles:
         if r != o.role: yield mk_sync(Sync(o.role, r, "release"), o.scope, o.origin)
 
+def _spill_target(overflow, groups, reloads):
+  """Choose the live FP32 value read furthest in the future, excluding operands needed at the overflow."""
+  idx, i = overflow.idx, overflow.i
+  ops, current = idx.ops, idx.ops[i]
+  op = next(o for o in ops[i:] if o.id >= 0)
+  if current.id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches: return op, None
+  need = {groups.get(x.id, x.id) for x in (*current.dst, *current.src) if x.space == "Dst"}
+  need.update(groups[x.id] for l in current.scope if l in idx.loops for x in idx.by_id[l].dst)
+  if current.id < 0 and current.scope and (arm := opener_of(current.scope[-1])) in idx.branches:
+    need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
+  candidates = {k: x for o in ops[:i] for x in o.dst if (k := groups.get(x.id, x.id)) in overflow.active and k not in need
+                and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid}
+  choices = []
+  def reads(sequence, loop=None):
+    for user in sequence:
+      for x in user.src:
+        k = groups.get(x.id, x.id)
+        if k in candidates and candidates[k].id == x.id and loop not in x.scope:
+          choices.append(candidates.pop(k))
+  reads(ops[i:])
+  for l in reversed(ops[i].scope):
+    if l in idx.loops: reads(ops[idx.pos[l]:i], l)
+  if choices: return op, choices[-1]
+  raise ValueError(f"{op.origin}: Dst cannot fit the simultaneous operands of {op.kind}")
+
+def _spill_op(op_id, kind, src, dst, origin, scope):
+  op = Op(op_id, kind, (src,), (dst,), "unpack" if kind == "UNPACK" else None, UNPACK if kind == "UNPACK" else PACK, origin, scope)
+  return replace(op, arg=_unpack_plan(op) if kind == "UNPACK" else pack_plan(src, dst))
+
+def _spill_join(p, op, ref_ids, op_ids):
+  """Let both arms pack the widest result to one L1 scratch slot before closing."""
+  end = ProgramIndex(p.ops).end_ops[op.arg.opener]
+  slot = max(range(len(end.dst)), key=lambda i: end.dst[i].faces)
+  x = end.dst[slot]
+  buf = replace(x, id=next(ref_ids), space="L1", offset=val(0), scope=end.scope, depth=None)
+  def omit(xs): return xs[:slot] + xs[slot + 1:]
+  ops = []
+  for o in p.ops:
+    if o.kind not in ("ELSE", "END") or o.arg.opener != end.arg.opener:
+      ops.append(o)
+      continue
+    arm = o.arg.opener if o.kind == "ELSE" else ~o.arg.opener
+    ops.append(_spill_op(next(op_ids), "PACK", o.src[slot], buf, o.origin, o.scope + (arm,)))
+    ops.append(replace(o, src=omit(o.src), dst=omit(o.dst)))
+    if o is end: ops.append(_spill_op(next(op_ids), "UNPACK", buf, x, o.origin, o.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf} across branch join"
+  return replace(p, ops=tuple(ops), scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), set()
+
+def _spill(p, x, ref_ids, op_ids):
+  """Pack once to L1 right after definition and reload before each consuming op."""
+  buf, idx = replace(x, id=next(ref_ids), space="L1", offset=val(0), scope=x.scope, depth=None), ProgramIndex(p.ops)
+  definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
+  before, replacements = {}, {}
+  for user in idx.users[x.id]:
+    scope = user.scope + ((user.arg.opener if user.kind == "ELSE" or user.arg.opener in idx.loops else ~user.arg.opener,)
+                          if user.kind in ("ELSE", "END") else ())
+    # Reload before any SrcA/SrcB unpacks feeding an FPU op so UNPACK0->Dst never lands while SrcA is live.
+    anchor = user.id
+    if user.kind == "FPU":
+      src_ids = {s.id for s in user.src if s.space in ("A", "B")}
+      anchor = min((o.id for o in p.ops if o.scope == user.scope and o.kind == "UNPACK" and o.dst and o.dst[0].id in src_ids),
+                   key=idx.pos.__getitem__, default=user.id)
+    if anchor not in before: before[anchor] = replace(x, id=next(ref_ids), offset=val(0), scope=scope)
+    replacements[user.id] = before[anchor]
+  ops = []
+  for o in p.ops:
+    if (y := before.get(o.id)) is not None: ops.append(_spill_op(next(op_ids), "UNPACK", buf, y, o.origin, y.scope))
+    if (y := replacements.get(o.id)) is not None:
+      ref_map = {id(v): (y if v is x else replace(v, id=y.id, scope=y.scope)) for v in o.src if v.id == x.id}
+      o = replace(o, src=tuple(ref_map.get(id(v), v) for v in o.src), arg=_remap_plan(o.arg, ref_map))
+    ops.append(o)
+    if o.id == definition: ops.append(_spill_op(next(op_ids), "PACK", x, buf, o.origin, x.scope))
+  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
+  return replace(p, ops=tuple(ops), lowering_notes=(*p.lowering_notes, note)), {y.id for y in before.values()}
+
 def place(p):
-  """Coalesce, allocate, then schedule: after this every value has storage and every cross-process dependency is a `SYNC`."""
-  ops, groups = _coalesce(p)
-  slots = _allocate(p, ops, groups)
+  """Coalesce, allocate (spilling live FP32 Dst values to L1 on overflow), then schedule cross-process handshakes."""
+  reloads: set[int] = set()
+  ref_ids = count(max((x.id for x in (*p.inputs, *p.outputs, *p.scratch, *(v for o in p.ops for v in (*o.src, *o.dst)))), default=-1) + 1)
+  op_ids = count(max((o.id for o in p.ops), default=-1) + 1)
+  while True:
+    ops, groups = _coalesce(p)
+    try:
+      slots = _allocate(p, ops, groups)
+      break
+    except _DstOverflow as overflow:
+      op, victim = _spill_target(overflow, groups, reloads)
+      p, added = _spill_join(p, op, ref_ids, op_ids) if victim is None else _spill(p, victim, ref_ids, op_ids)
+      reloads |= added
   for i, o in enumerate(ops):
     if isinstance(o.arg, PackPlan) and o.dst[0].row_major:
       x = o.src[0]
@@ -1416,144 +1472,3 @@ def semaphore(o) -> tuple:
   mask = 1 << o.arg.slot
   if o.role == o.arg.src: return (tt.SEMPOST(sems=mask),)
   return (tt.SEMWAIT(stall=tt.Stall.THREAD, sems=mask, cond=tt.SemWait.STALL_ON_ZERO), tt.SEMGET(sems=mask))
-
-
-# **** Dst pressure fitting: pass splitting and L1 auto-spilling on traced IR ****
-
-def _lane_passes(selected):
-  """The trace lane ops each selected SFPU pass covers, keyed by the id of every member."""
-  by_id = {o.id: o for o in selected.trace.ops}
-  passes = [[by_id[i] for i in o.arg.members] for o in selected.ops if o.kind == "SFPU" and getattr(o.arg, "members", ())]
-  return {o.id: group for group in passes for o in group}
-
-def _split_pass(p, group, reason):
-  """Cut a pass in two after its middle operation: the first half keeps the pass, the rest becomes a new one."""
-  cut = (len(group) - 1) // 2
-  fresh = 1 + max((o.arg.group for o in p.ops if isinstance(o.arg, Lanes) and o.arg.group is not None), default=-1)
-  later = {o.id for o in group[cut + 1:]}
-  ops = tuple(replace(o, arg=replace(o.arg, group=fresh)) if o.id in later else o for o in p.ops)
-  cut = group[cut]
-  note = f"auto-split SFPU at {cut.dst[0]} ({reason})"
-  return replace(p, ops=ops, lowering_notes=(*p.lowering_notes, note))
-
-def _spill_target(overflow, groups, reloads):
-  """Choose the live FP32 value read furthest in the future, excluding operands needed at the overflow."""
-  idx, i = overflow.idx, overflow.i
-  ops, current = idx.ops, idx.ops[i]
-  op = next(o for o in ops[i:] if o.id >= 0)
-  if current.id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches: return op, None
-  need = {groups.get(x.id, x.id) for x in (*current.dst, *current.src) if x.space == "Dst"}
-  need.update(groups[x.id] for l in current.scope if l in idx.loops for x in idx.by_id[l].dst)
-  if current.id < 0 and current.scope and (arm := opener_of(current.scope[-1])) in idx.branches:
-    need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
-  candidates = {k: x for o in ops[:i] for x in o.dst if (k := groups.get(x.id, x.id)) in overflow.active and k not in need
-                and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid}
-  choices = []
-  def reads(sequence, loop=None):
-    for user in sequence:
-      for x in user.src:
-        k = groups.get(x.id, x.id)
-        if k in candidates and candidates[k].id == x.id and loop not in x.scope:
-          choices.append(candidates.pop(k))
-  reads(ops[i:])
-  for l in reversed(ops[i].scope):
-    if l in idx.loops: reads(ops[idx.pos[l]:i], l)
-  if choices: return op, choices[-1]
-  raise ValueError(f"{op.origin}: Dst cannot fit the simultaneous operands of {op.kind}")
-
-def _renumber(p, ops):
-  """Inserting ops shifts region ids. Preserve reference identity for fusion."""
-  ids = {o.id: i for i, o in enumerate(ops) if o.kind in ("RANGE", "IF")}
-  refs = {}
-  def scope(s): return tuple(ids[k] if k >= 0 else ~ids[~k] for k in s)
-  def remap(x: Any) -> Any:
-    if isinstance(x, tuple): return tuple(map(remap, x))
-    if isinstance(x, MemRef):
-      if id(x) not in refs: refs[id(x)] = replace(x, scope=scope(x.scope), offset=remap(x.offset))
-      return refs[id(x)]
-    if isinstance(x, Val):
-      if x.op in ("state", "result"): arg = (ids[x.arg[0]], x.arg[1])
-      else: arg = ids[x.arg] if x.op == "index" else remap(x.arg)
-      return node(x.op, remap(x.src), arg, x.vmin, x.vmax)
-    if isinstance(x, Region): return Region(ids[x.opener], remap(x.bound), remap(x.index), remap(x.scalars), remap(x.test))
-    if isinstance(x, (Pack, Scalar, Gather, Send, Multicast, Store, RemoteRead, Barrier)):
-      return replace(x, **{f.name: remap(getattr(x, f.name)) for f in fields(x)})
-    return x
-  result = tuple(Op(i, o.kind, remap(o.src), remap(o.dst), remap(o.arg), o.role, o.origin, scope(o.scope)) for i, o in enumerate(ops))
-  hints = tuple(replace(h, opener=ids[h.opener]) for h in p.hints)
-  return replace(p, ops=result, inputs=remap(p.inputs), outputs=remap(p.outputs), scratch=remap(p.scratch), hints=hints)
-
-def _spill_join(p, op, t):
-  """Let both arms pack the widest result to one scratch slot before closing."""
-  idx = ProgramIndex(p.ops)
-  end = idx.end_ops[op.arg.opener]
-  slot = max(range(len(end.dst)), key=lambda i: end.dst[i].faces)
-  x = end.dst[slot]
-  buf = t.like(x, "L1", scope=end.scope)
-  def omit(xs): return xs[:slot] + xs[slot+1:]
-  ops = []
-  for o in p.ops:
-    if o.kind not in ("ELSE", "END") or o.arg.opener != end.arg.opener:
-      ops.append(o)
-      continue
-    arm = o.arg.opener if o.kind == "ELSE" else ~o.arg.opener
-    ops.append(Op(-1, "PACK", (o.src[slot],), (buf,), Pack(), PACK, o.origin, o.scope + (arm,)))
-    ops.append(replace(o, src=omit(o.src), dst=omit(o.dst)))
-    if o is end: ops.append(Op(-1, "UNPACK", (buf,), (x,), "unpack", UNPACK, o.origin, o.scope))
-  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf} across branch join"
-  return _renumber(replace(p, scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), ops)
-
-def _spill(p, x, t, passes):
-  """Pack once and reload in the consuming arm, before its fused lane pass."""
-  buf, idx = t.like(x, "L1", scope=x.scope), ProgramIndex(p.ops)
-  starts = {i: group[0].id for i, group in passes.items()}
-  definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
-  before, replacements = {}, {}
-  for user in idx.users[x.id]:
-    scope = user.scope + ((user.arg.opener if user.kind == "ELSE" or user.arg.opener in idx.loops else ~user.arg.opener,)
-                          if user.kind in ("ELSE", "END") else ())
-    start = max(definition + 1, starts.get(user.id, user.id))
-    if start not in before: before[start] = t.like(x, scope=scope)
-    replacements[user.id] = before[start]
-  ops = []
-  for o in p.ops:
-    if (y := before.get(o.id)) is not None: ops.append(Op(-1, "UNPACK", (buf,), (y,), "unpack", UNPACK, o.origin, y.scope))
-    if (y := replacements.get(o.id)) is not None:
-      o = replace(o, src=tuple(v if v.id != x.id else (y if v is x else replace(v, id=y.id, scope=y.scope)) for v in o.src))
-    ops.append(o)
-    if o.id == definition: ops.append(Op(-1, "PACK", (x,), (buf,), Pack(), PACK, o.origin, x.scope))
-  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
-  return _renumber(replace(p, lowering_notes=(*p.lowering_notes, note)), ops)
-
-def _hoist(p):
-  """Move broadcasts/reductions up to the pass boundary after their last input."""
-  ops = list(p.ops)
-  for i, o in enumerate(ops):
-    if o.kind != "SFPU" or isinstance(o.arg, Lanes) or not o.src or any(x.space != "Dst" for x in o.src): continue
-    srcs, j = {x.id for x in o.src}, i
-    while j and isinstance(ops[j-1].arg, Lanes) and ops[j-1].scope == o.scope and not srcs & {x.id for x in ops[j-1].dst}: j -= 1
-    while 0 < j < i and isinstance(ops[j-1].arg, Lanes) and ops[j-1].arg.group is not None and ops[j-1].arg.group == ops[j].arg.group: j += 1
-    if j < i: ops[j:i+1] = [replace(x, id=k) for k, x in enumerate((o, *ops[j:i]), j)]
-  return replace(p, ops=tuple(ops))
-
-def fit(p, t):
-  """Fuse SFPU passes and insert any needed L1 spills/splits so the trace fits in 16 Dst faces."""
-  p = _hoist(fuse(p))
-  if sum(x.faces for o in p.ops for x in o.dst if x.space == "Dst") <= min(8, DST_F32_FACES): return p
-  reloads = set()
-  while True:
-    selected = select(replace(p, trace=p))
-    passes = _lane_passes(selected)
-    if (grp := next((g for op in selected.ops if op.kind == "SFPU" and len({x.id for x in op.src}) > 8
-                     and len(g := passes.get(op.arg.members[-1], ()) if getattr(op.arg, "members", ()) else ()) > 1), None)):
-      p = _split_pass(p, grp, "Dst operands")
-      continue
-    ops, groups = _coalesce(selected)
-    try:
-      _allocate(selected, ops, groups, dst_only=True)
-      return p
-    except _DstOverflow as overflow:
-      op, victim = _spill_target(overflow, groups, reloads)
-    start = t.next_id
-    p = _spill_join(p, op, t) if victim is None else _spill(p, victim, t, passes)
-    reloads.update(range(start, t.next_id))

@@ -217,7 +217,7 @@ def make_qk_centered_partial_rope(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = 
   @bh.kernel(cores=h_q + h_kv)
   def qk_centered_partial_rope(g, qkvg, q_norm, k_norm, cos_tab, sin_tab):
     out = g.dram((h_q + h_kv, chunks, 4, 1, 16), dtypes.bf16)
-    h, pos = g.core.id, g.param("pos")
+    h, pos = g.core.id, g.param("pos", 0, cos_tab.shape[0])
     start = (h < h_q).where(h, h_q + h) * chunks
     qn, kn = q_norm.mcast(), k_norm.mcast()
     cs, sn = cos_tab[pos].mcast(), sin_tab[pos].mcast()

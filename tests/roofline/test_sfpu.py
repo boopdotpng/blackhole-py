@@ -592,13 +592,15 @@ def test_weird_sfpu_and_intrinsics_codegen():
   assert sum(w.op == O.SFPENCC and w.imm == 1 for w in cb) >= 2 and any(w.op == O.SFPXOR for w in cb)
   p_mc = lower(lambda g, x: (x.exp(fast=True)._pin() + (x * 2.0)._pin()).pack(), tf, to="select")
   assert not any(o.kind == "SFPU" and o.arg.macro for o in p_mc.ops)
-  assert any("auto-split SFPU" in n and "Dst operands" in n for n in lower(
-    lambda g, x: sum((x[i] + float(i))._pin() for i in range(10)).pack(), bh.Buffer((10, 16, 16), dtypes.f32, l1=True), to="trace").lowering_notes)
+  split_ops = [o for o in lower(
+    lambda g, x: sum((x[i] + float(i))._pin() for i in range(10)).pack(), bh.Buffer((10, 16, 16), dtypes.f32, l1=True), to="select").ops
+    if o.kind == "SFPU" and len(o.src) > 1]
+  assert len(split_ops) >= 2 and all(len({s.id for s in o.src}) <= 8 for o in split_ops)
   @bh.kernel(cores=1)
   def branch_spill(g, x):
     p, k = g.param("p", 0, 2), (x[:9] + 1.0)._pin()
     return p.where(k, (x[:9] * 2.0)._pin()).pack(), k.pack()
-  assert any("across branch join" in n for n in branch_spill.lower(bh.Buffer((9, 16, 16), dtypes.f32, l1=True), to="trace").lowering_notes)
+  assert any("across branch join" in n for n in branch_spill.lower(bh.Buffer((9, 16, 16), dtypes.f32, l1=True), to="place").lowering_notes)
 
   from tinybh.compiler import sfpu as sfpu_mod
   xs = [sfpu_mod.LParam(i, dtypes.f32) + float(i + 1) for i in range(4)]

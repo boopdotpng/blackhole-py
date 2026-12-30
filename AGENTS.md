@@ -133,7 +133,7 @@ bh.verify.check(model.decode, ref_model)
 
 ### 2. worker coordinates, parameters, and control flow
 - **Workers:** `g.core.id` (`x * g.grid.rows + y`), `g.core.x`, `g.core.y`, `g.core.row`, `g.core.col`, `g.core.all`, `g.core[1:3]`, `g.rect(x, y, w, h, root=..., noc=0|1)`.
-- **Launch scalars:** `pos = g.param("pos", 0, max_ctx)` — RV32 int in `[lo, hi)`, passed as keyword `k(*bufs, pos=7)`. Bounds are auto-narrowed from indexed axes and host-checked before launch.
+- **Launch scalars:** `pos = g.param("pos", 0, max_ctx)` — RV32 int in `[lo, hi)`, passed as keyword `k(*bufs, pos=7)` and host-checked before launch.
 - **Loops:**
   - Python `range(n)` unrolls at trace time.
   - `for i in g.loop(n):` emits a counted device loop (handles `n == 0`).

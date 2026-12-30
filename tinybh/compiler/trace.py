@@ -838,7 +838,6 @@ class _Lower:
     self.deferred = outer
 
   def run(self):
-    from .lower import fit
     t, ap = self.t, self.ap
     for x in ap.inputs:
       self.values[x.id] = ref = t.like(x, row_major=x.row_major)
@@ -846,9 +845,8 @@ class _Lower:
     self.block(ap.body, 0)
     result = tuple(map(self.value, ap.outputs))
     outputs, updates = t.returns(result)
-    p = KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), params=ap.params, updates=updates,
-                      scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes), hints=tuple(self.hints))
-    return fit(p, t)
+    return KernelProgram(ap.name, ap.grid, ap.cores, tuple(t.inputs), outputs, tuple(t.ops), params=ap.params, updates=updates,
+                         scratch=tuple(t.scratch_l1.values()), return_count=len(result), lowering_notes=tuple(self.notes), hints=tuple(self.hints))
 
 
 def lower_authored(ap) -> KernelProgram: return _Lower(ap).run()

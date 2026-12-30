@@ -107,7 +107,7 @@ def _gemv(g, x, weights, slab, stages=4, fidelity=2):
 
 @bh.kernel(cores=1)
 def embed(g, table, tokens, gamma, streams):
-  tok = tokens[g.param("pos")].read().scalar()
+  tok = tokens[g.param("pos", 0, tokens.shape[0])].read().scalar()
   x = table.view(-1, NT, 16, 16)[tok].read()
   scale = gamma.view(NT, 16, 16).read()
   inv = _inv_rms(g, x).bcast(row=0)

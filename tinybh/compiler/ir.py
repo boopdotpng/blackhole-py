@@ -219,9 +219,9 @@ class Pack:
 
 @dataclass(frozen=True, eq=False)
 class Lanes:
-  """SFPU lane operation descriptor holding a named primitive or `LaneExpr`, pin flag, and optional pass group."""
-  fn: str | LaneExpr; pinned: bool = False; group: int | None = None
-  def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}{'' if self.group is None else f' pass={self.group}'}"
+  """SFPU lane operation descriptor holding a named primitive or `LaneExpr` and pin flag."""
+  fn: str | LaneExpr; pinned: bool = False
+  def __repr__(self) -> str: return f"{self.fn}{' eval' if self.pinned else ''}"
 
 @dataclass(frozen=True, eq=False)
 class Scalar:

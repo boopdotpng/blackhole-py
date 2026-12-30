@@ -63,11 +63,11 @@ print(p2.summary())
 
 
 """
-3. AUTOMATIC PASS SPLITTING & L1 SPILLING (`fit()` in `lower.py`).
+3. AUTOMATIC PASS CAPPING & L1 SPILLING (`select()` & `place()` in `lower.py`).
 Hold > 16 FP32 faces live in Dst at once (or > 8 distinct Dst operands in one SFPU pass)
-and `fit()` automatically rescues the kernel:
-  a) Splits fused SFPU passes exceeding 8 Dst operands (`note: auto-split SFPU`).
-  b) Picks long-lived victim faces, emits `PACK` to L1 scratch + `UNPACK` before use
+and lowering automatically rescues the kernel:
+  a) Caps fused SFPU passes in `select()` to <= 8 distinct external Dst operands.
+  b) Picks long-lived victim faces in `place()`, emits `PACK` to L1 scratch + `UNPACK` before use
      (`note: auto-spilled %... to L1 %...`).
 
 It works correctly — but spills cost extra PACK/UNPACK/SYNC cycles.
@@ -102,7 +102,7 @@ assert not p3_clean.lowering_notes
 
 """
 4. HARD LIMIT (SINGLE OP > 16 FACES) & THE TWO ESCAPE HATCHES.
-`fit()` can spill *between* ops, but a SINGLE atomic value/carry larger than 16 FP32 faces
+`place()` can spill *between* ops, but a SINGLE atomic value/carry larger than 16 FP32 faces
 cannot fit in one Dst half — the compiler rejects it with `ValueError` (`Dst cannot fit...`
 or `Dst is full`). Two fixes:
   - Tile/loop over smaller blocks (<= 16 faces per carry in Dst), OR

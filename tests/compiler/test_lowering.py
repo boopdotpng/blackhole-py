@@ -293,21 +293,18 @@ class TestCompiler:
       return out
     assert narrowed.compile(bh.Buffer((8, 16, 16)), bh.Buffer((8, 16, 16))).image
 
-  def test_sfpu_pass_cost_cycle_and_dce(self):
-    def shared(g, src):
+  def test_sfpu_pass_cost_and_dce(self):
+    def shared(g, src, *, pin=False):
       y, a, b = src.read() * 2.0 + 1.0, g.dram(src), g.dram(src)
+      if pin: y = y._pin()
       a[...], b[...] = y * y, y + 3.0
       return a, b
     sk = bh.kernel(shared, cores=1).build(bh.Buffer((16, 16), dtypes.f32))
-    assert _roundtrip(sk).count(" pass=0") == 4
+    _roundtrip(sk)
     (one,) = [o for o in sk.lower(to="select").ops if o.kind == "SFPU"]
     assert len(one.dst) == 2
-    lane_ids = [i for i, o in enumerate(sk.trace.ops) if isinstance(o.arg, Lanes) and o.arg.group == 0]
-    def retag(idxs):
-      return replace(sk.trace, ops=tuple(replace(o, arg=replace(o.arg, group=5)) if i in idxs else o for i, o in enumerate(sk.trace.ops)))
-    retagged = [o for o in retag({lane_ids[0]}).lower(to="select").ops if o.kind == "SFPU"]
-    assert [len(o.dst) for o in retagged] == [1, 2] and sum(map(pass_cost, retagged)) > pass_cost(one)
-    with pytest.raises(SFPUError, match="each need a result of another"): retag({lane_ids[1]}).lower(to="select")
+    pinned = [o for o in bh.kernel(shared, cores=1, pin=True).lower(bh.Buffer((16, 16), dtypes.f32), to="select").ops if o.kind == "SFPU"]
+    assert len(pinned) > 1 and sum(map(pass_cost, pinned)) > pass_cost(one)
 
     def dead(g, src):
       x = src.read()
@@ -418,7 +415,7 @@ class TestCompiler:
 
   def test_param_bounds_launch_scalars_and_optional_input(self):
     def pick(g, x, ids, *, shift=0):
-      p, q, r, free = g.param("p"), g.param("q", 2, 100), g.param("r"), g.param("free")
+      p, q, r, free = g.param("p", -shift, 8 - shift), g.param("q", 2, 8), g.param("r", -1, 5), g.param("free")
       out = g.dram(x[:4])
       out[0], out[1] = x[p + shift].read(), x[q].read()
       out[2] = x[ids.read().scalar(0)].read() + bh.splat(free, x.shape[1:]).cast(dtypes.f32)
@@ -431,12 +428,8 @@ class TestCompiler:
       assert tr.params == (("p", -shift, 7 - shift), ("q", 2, 7), ("r", -1, 4), ("free", -(1 << 31), (1 << 31) - 1))
       clamps = {id(v): v for o in tr.ops for m in (*o.src, *o.dst) for v in authored_ir._walk(m.offset) if v.op == "clamp"}
       assert [load_refs(v) != () for v in clamps.values()] == [True]
-    with pytest.raises(IndexError, match=r"p needs \[0, 8\).*bh.kernel"):
-      g = Graph("direct", cores=1)
-      inp = g._input(x)
-      out = g.dram(inp[0])
-      out[...] = inp[g.param("p")].read()
-      g._build(out)
+    with pytest.raises(IndexError, match="axis 0"):
+      bh.kernel(lambda g, inp: inp[g.param("p")].read(), cores=1).build(x)
 
     def maybe_bias(g, v, bias):
       o = g.dram(v)

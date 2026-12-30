@@ -669,31 +669,12 @@ class L1(MathOps, Memory):
     self.g._store_l1(self, index, value)
 
 
-_BIG, _HALF = 1 << 40, 1 << 30
-
-
 def _walk(v):
   yield v
   for s in v.src: yield from _walk(s)
 
 
 def _has(v, p): return any(x is p for x in _walk(v))
-
-
-def _solve(ctx, x, p, lo, hi):
-  """The range of param p that keeps x in [lo, hi] for every value of the rest of x. None unless x is monotone in one p."""
-  if x is p: return max(lo, -(1 << 31)), min(hi, (1 << 31) - 1)
-  if x.op in ("add", "sub"):
-    a, b = x.src
-    if (left := _has(a, p)) == _has(b, p): return None
-    y, (olo, ohi) = (a, ctx._refined_bounds(b)) if left else (b, ctx._refined_bounds(a))
-    lo, hi = (lo - olo, hi - ohi) if x.op == "add" else (lo + ohi, hi + olo) if left else (ohi - hi, olo - lo)
-    return _solve(ctx, y, p, lo, hi)
-  if x.op in ("mul", "div"):
-    a, b = x.src
-    y, c = (a, b.arg) if b.op == "const" else (b, a.arg) if x.op == "mul" and a.op == "const" else (None, 0)
-    return _solve(ctx, y, p, *((-(-lo // c), hi // c) if x.op == "mul" else (lo * c, hi * c + c - 1))) if c > 0 else None
-  return None
 
 
 def _dtype(x):
@@ -853,7 +834,7 @@ sfpu_ops = Sfpu()
 class Graph:
   """Build a concrete worker program. Inputs in declaration order form the launch ABI."""
   def __init__(self, name: str, *, grid: Grid | None = None, cores: int | Workers | None = None,
-               bounds: Mapping[str, tuple[int, int]] | None = None, exact: bool = True):
+               bounds: Mapping[str, tuple[int, int]] | None = None):
     from .trace import Core
     self.name, self.workers = name, cores
     self.grid, self.cores = launch_config(grid, cores)
@@ -863,8 +844,6 @@ class Graph:
     self.nodes, self.scopes, self._cons, self._version = {}, {}, {}, Counter()
     self._depth, self._scope, self._scope_stack, self._fresh, self._seq = 0, 0, (), count(1), count()
     self._iterations, self._written, self._allocated, self._val_guards = [], set(), {}, {}
-    self.narrow = {}  # param name -> [lo, hi] its indices need. The build traces again with these bounds.
-    self.exact, self.provisional = exact, False
 
   def _check_guard(self, x: Any) -> None:
     if isinstance(x, Value):
@@ -901,8 +880,8 @@ class Graph:
   def param(self, name: str, lo: int = -(1 << 31), hi: int = 1 << 31) -> Val:
     """Declare a runtime launch scalar in `[lo, hi)`, passed as a keyword argument (`k(*bufs, name=val)`).
 
-    `@bh.kernel` automatically narrows `[lo, hi)` to every buffer axis indexed by the param, and
-    the runtime validates the concrete value on the host before launch.
+    The runtime validates the concrete value against `[lo, hi)` on the host before launch. Pass explicit
+    bounds whenever a param indexes a buffer axis (or guard the access with `g.when(...)`).
 
     Args:
       name: Keyword parameter name used at launch time.
@@ -919,8 +898,6 @@ class Graph:
     if (b := self._bounds.get(name)) is not None: lo, hi = max(lo, b[0]), min(hi, b[1])
     if lo > hi: raise ValueError(f"{name}: empty param bounds [{lo}, {hi}]")
     self.params.append((name, lo, hi))
-    if not self.exact and (lo < -_HALF or hi >= _HALF):
-      lo, hi, self.provisional = max(lo, -_HALF), min(hi, _HALF - 1), True
     return param(len(self.params) - 1, name, lo, hi)
 
   def dram(self, *shape: Any, dtype: DType | None = None, layout: Layout | None = None) -> DRAM:
@@ -1114,22 +1091,13 @@ class Graph:
     self._check_guard(x)
     if x.op == "const" or (x.vmin >= 0 and x.vmax <= hi): return x, False
     if load_refs(x) or has_state(x): return x.clamp(0, hi), False
-    params = {id(v): v for v in _walk(x) if v.op == "param"}
     lo_, hi_ = self._refined_bounds(x)
     if (lo_ >= 0 and hi_ <= hi) or self._within(x, hi):
       used_guard = bool(self.bounds_stack) and (x.vmin < 0 or x.vmax > hi)
-      if self.exact or not params:
-        fitted = node(x.op, x.src, x.arg, max(0, lo_), min(hi, hi_))
-        if used_guard: self._val_guards.setdefault(id(fitted), set()).add(self._scope_stack)
-        return fitted, used_guard
-      self.provisional = True
-      return x.clamp(0, hi), used_guard
-    if len(params) != 1: return x, False
-    (p,) = params.values()
-    if (r := _solve(self, x, p, 0 if lo_ < 0 else -_BIG, hi if hi_ > hi else _BIG)) is None: return x, False
-    name, (plo, phi) = p.arg[1], self.narrow.get(p.arg[1], (-(1 << 31), (1 << 31) - 1))
-    self.narrow[name] = max(plo, r[0]), min(phi, r[1])
-    return x.clamp(0, hi), False
+      fitted = node(x.op, x.src, x.arg, max(0, lo_), min(hi, hi_))
+      if used_guard: self._val_guards.setdefault(id(fitted), set()).add(self._scope_stack)
+      return fitted, used_guard
+    return x, False
 
   @contextmanager
   def _block(self, body, scope, pred=None):
@@ -1265,9 +1233,6 @@ class Graph:
   def _build(self, *outputs):
     if any(not isinstance(x, Memory) or x.g is not self for x in outputs): raise ValueError("return this graph's L1 or DRAM outputs")
     if self._depth: raise ValueError("unclosed region")
-    if self.narrow:
-      raise IndexError("params index buffers beyond their bounds: " + ", ".join(f"{k} needs [{lo}, {hi + 1})" for k, (lo, hi) in self.narrow.items())
-                       + ". Pass the bounds to g.param, or build with bh.kernel, which infers them")
     mem_outputs: tuple[Memory, ...] = (tuple(x for x in outputs if isinstance(x, Memory)) if outputs else
                                        tuple(e.dst for e in self.body if isinstance(e, Expr) and e.op == "dram" and isinstance(e.dst, Memory)))
     return BuiltKernel(AuthoredProgram(self.name, self.grid, self.cores, tuple(self.inputs), mem_outputs, tuple(self.body),
@@ -1445,15 +1410,8 @@ class Kernel(_Launch):
     key = (*self._key, grid, tuple(map(_layout, inputs)), bounds, captured)
     cache = TT_KERNEL_CACHE and captured is not None
     if (built := _builds.get(key) if cache else None) is None:
-      def trace(need, exact):
-        g = Graph(self.fn.__name__, grid=grid, cores=self.cores, bounds=need, exact=exact)
-        return g, self.fn(g, *(None if s is None else g._input(s) for s in inputs), **self.options)
-      need = dict(bounds)
-      for _ in range(8):
-        g, result = trace(need, False)
-        if not g.narrow: break
-        for k, (lo, hi) in g.narrow.items(): need[k] = (max(lo, need[k][0]), min(hi, need[k][1])) if k in need else (lo, hi)
-      if g.provisional: g, result = trace(need, True)
+      g = Graph(self.fn.__name__, grid=grid, cores=self.cores, bounds=dict(bounds))
+      result = self.fn(g, *(None if s is None else g._input(s) for s in inputs), **self.options)
       built = g._build(*(() if result is None else result if isinstance(result, tuple) else (result,)))
       if cache: _builds[key] = built
     return built
