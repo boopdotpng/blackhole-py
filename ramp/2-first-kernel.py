@@ -12,7 +12,7 @@ precision audit, cycle simulator, and VIZ offline.
 
 There are two levels you can write blackhole kernels at. This is what a "raw kernel" looks like. You write all the tensix (and optionally risc-v) instructions. Note how complicated and error-prone this is.
 
-In practice, you never need to write at this layer, because the compiler guarantees roofline; this is for teaching. This is the 2nd-to-last lowering stage in our compiler.
+Normally the compiler handles this layer. The roofline tests measure specific schedules; you still choose layout, sharding and fusion.
 
 After this, we'll write this kernel in the DSL.
 """
@@ -126,8 +126,7 @@ Omit `cores=` on `@bh.kernel` to automatically run on every worker core of the a
 Below we fuse an FPU add with an SFPU `.silu()` epilogue across 16,384 16x16 faces (~8 MB per tensor):
 - `g.dram(a)` allocates an output DRAM buffer matching `a`'s shape and dtype.
 - `g.shard(a.shape[0])` partitions the 16,384 faces evenly across all workers.
-- Every read and `out[i].write(...)` automatically gets an L1 ring buffer (depth=8), Dst syncs
-  (sem0/sem1), and hoisted config / REPLAY loops so all 5 RISCs stay overlapped at roofline.
+- The compiler sizes L1 rings and inserts Dst synchronization so reads, math, packing and writes can overlap.
 """
 
 @bh.kernel

@@ -159,6 +159,29 @@ def test_dram_dsl(card):
 
 
 @hw
+@pytest.mark.parametrize("faces,min_fraction", [(1, 0.50), (4, 0.75)])
+def test_sharded_affine(card, faces, min_fraction):
+  """End-to-end mixed DRAM traffic: all five RISCs, uneven shards, one fused SFPU pass."""
+  nw, peak = len(card.workers), dram_peak_gbps(card)
+  @bh.kernel(cores=nw)
+  def affine(g, x):
+    out = g.dram(x)
+    for i in g.shard(x.shape[0]): out[i] = x[i].read() * 2.0 + 1.0
+    return out
+
+  a = np.arange((nw * 64 + 7) * faces * 256, dtype=np.float32).reshape(-1, faces, 16, 16)
+  x = bh.Buffer.from_numpy(a, layout=bh.TILED, device=card)
+  q = Queue()
+  y = affine.enqueue(q, x, timed=True)
+  try:
+    bw(f"sharded affine {nw}c {faces}f", card.name, q.compile(), x.nbytes + y.nbytes, peak, peak * min_fraction)
+    np.testing.assert_array_equal(y.numpy(raw=True), a * 2 + 1)
+  finally:
+    x.free()
+    y.free()
+
+
+@hw
 def test_pcie_dma(card):
   sz = 32 << 20
   h, d = card.alloc_host(sz), card.alloc_dram(sz)

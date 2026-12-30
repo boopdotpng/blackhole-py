@@ -160,3 +160,8 @@ make -C fw all
 python3 -m pytest -q tests/
 flock /tmp/tt-device.lock env TT_TEST_DEVICE=1 python3 -m pytest -q tests/test_runtime.py tests/roofline/
 ```
+
+Add `-s` to see the roofline measurements. The median is the regression check. For loops, `min-fit` estimates steady cycles/trip
+from the fastest long and short runs; `fastest` is the measured long run including launch overhead. The model is a reference,
+not a measured optimum: for example, NoC payload bandwidth omits synchronization, and row-major unpack can be issue-limited.
+Compare schedules with the same layout, precision and transfers.

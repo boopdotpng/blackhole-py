@@ -5,6 +5,7 @@ import random
 import struct
 
 import numpy as np
+import pytest
 
 import tinybh as bh
 from extra.bfp import pack_bfp4, pack_bfp8
@@ -14,7 +15,7 @@ from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK
 from tinybh.compiler.trace import rect
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
-from .harness import NOC_BW, Steady, hw, steady_kernel
+from .harness import NOC_BW, Steady, hw, inner_loop, steady_kernel
 
 
 @bh.kernel(cores=10)
@@ -30,6 +31,7 @@ def _k_dual_noc_ring(g, x, *, trips=16):
 
 @hw
 def test_collectives_roofline(card):
+  # NoC bounds are payload serialization only; barriers have only a latency sanity check.
   nw = len(card.workers)
 
   @bh.kernel(cores=4)
@@ -91,17 +93,36 @@ def test_collectives_roofline(card):
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[(w + 9) % 10]) for w in range(10)])
     steady_kernel(card, k_gather_col, (t4,), 512, 128, "L1 gather 10x 4f", Steady(10 * 4096 / NOC_BW, 1580.0),
                   lambda y, _: np.testing.assert_array_equal(y.numpy(worker=0, raw=True), vals))
-    steady_kernel(card, k_barrier_col, (t1,), 512, 128, "L1 barrier 10c", Steady(64.0, 480.0),
+    steady_kernel(card, k_barrier_col, (t1,), 512, 128, "L1 barrier 10c", Steady(64.0, 480.0, "sanity"),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w, :1]) for w in range(10)])
     steady_kernel(card, k_remote_read, (t4,), 512, 128, "L1 remote_read 4f", Steady(10 * 4096 / NOC_BW, 730.0),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
     steady_kernel(card, k_mcast_all, (all4,), 256, 64, f"L1 mcast all {nw}c", Steady(4096 / NOC_BW, 1780.0),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in (0, nw // 2, nw - 1)])
-    steady_kernel(card, k_barrier_all, (all1,), 256, 64, f"L1 barrier all {nw}c", Steady(64.0, 1360.0),
+    steady_kernel(card, k_barrier_all, (all1,), 256, 64, f"L1 barrier all {nw}c", Steady(64.0, 1360.0, "sanity"),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), np.full((1, 16, 16), float(w), np.float32) + elem4[:1])
                                 for w in (0, nw // 2, nw - 1)])
   finally:
     for b in (t4, t1, all4, all1): b.free()
+
+
+@hw
+@pytest.mark.parametrize("faces,limit", [(4, 1500), (64, 14000)])
+def test_noc_ring_feedback(card, faces, limit):
+  """Unlike isolated send latency, the final payload depends on every trip, including the local copy."""
+  @bh.kernel(cores=10)
+  def rotate(g, x, *, trips):
+    w = g.l1(x)
+    x.l1_copy(to=w)
+    for _ in g.loop(trips): w.send(to=(0, (g.core.y + 1) % 10), source=(0, (g.core.y + 9) % 10)).l1_copy(to=w)
+    return w
+
+  data = np.arange(10 * faces * 256, dtype=np.float32).reshape(10, faces, 16, 16)
+  x = bh.Buffer.shard_l1(data, card, layout=bh.TILED)
+  def check(y, n):
+    for w in range(10): np.testing.assert_array_equal(y.numpy(worker=w, raw=True), data[(w - n) % 10])
+  try: steady_kernel(card, rotate, (x,), 259, 63, f"send + local copy {faces}f", Steady(2 * faces * 1024 / NOC_BW, limit), check)
+  finally: x.free()
 
 
 @hw
@@ -347,5 +368,5 @@ def test_noc_collectives_codegen():
   assert any(i.op == "call" and i.imm == abi.FW_ATOMIC for i in p_v.assembly[BRISC] + p_v.assembly[NCRISC])
 
   p_dr = _k_dual_noc_ring.lower(bh.Buffer((4, 16, 16), dtypes.f32, l1=True))
-  assert any(i.op == "call" and i.imm == abi.FW_DMA for i in p_dr.assembly[BRISC])
-  assert any(i.op == "call" and i.imm == abi.FW_SEND for i in p_dr.assembly[NCRISC])
+  assert any(i.op == "call" and i.imm == abi.FW_DMA for i in inner_loop(p_dr.assembly[BRISC]))
+  assert any(i.op == "call" and i.imm == abi.FW_SEND for i in inner_loop(p_dr.assembly[NCRISC]))

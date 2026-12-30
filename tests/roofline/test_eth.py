@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import random
-from statistics import median
 
 import numpy as np
 
@@ -11,7 +10,7 @@ from tinybh import dtypes
 from tinybh.compiler.ir import MATH, NCRISC
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import WALL_CLOCK_HZ
-from .harness import ETH_LINK_GBPS, O, bw, hw, tx
+from .harness import ETH_LINK_GBPS, O, bw, hw, samples_us, slopes, tx
 
 
 def _eth_overlap_mma(g, x, a, b, *, trips=8):
@@ -38,13 +37,15 @@ def test_distributed(cluster):
     for name, ml, bidir, min_gbps in (
       ("ETH DRAM 1-link unidir", 1, False, 45.0),
       ("ETH DRAM 2-link unidir", 2, False, 90.0),
-      ("ETH DRAM 2-link bidir", 2, True, 180.0),
+      ("ETH DRAM 2-link round trip", 2, True, 90.0),
     ):
       if len(links) < ml: continue
       g = Queue(cluster)
       g.copy(d1, s0, via="eth", max_links=ml, timed=True)
       if bidir: g.copy(d0, s1, via="eth", max_links=ml, timed=True)
-      bw(name, "0+1", g.compile(), sz * (2 if bidir else 1), ETH_LINK_GBPS * ml * (2 if bidir else 1), min_gbps, samples=7)
+      # Queue.copy drains the links before the reverse copy: twice the bytes, not twice the peak.
+      transfers = 2 if bidir else 1
+      bw(name, "0+1", g.compile(), sz * transfers, ETH_LINK_GBPS * ml, min_gbps, samples=7, transfers=transfers)
       out1 = bytearray(sz)
       c1.copy_host(False, d1.addr, out1)
       assert out1 == p0
@@ -67,12 +68,11 @@ def test_distributed(cluster):
     g = Queue(cluster)
     y0, y1 = k.specialize(trips=n).enqueue(g, *args0, timed=True), k.specialize(trips=n).enqueue(g, *args1, timed=True)
     cg = g.compile()
-    cg.run(wait=True)
-    ts = [max(t for _, t in cg.timings_us()) for _ in range(7) if cg.run(wait=True) is None]
+    ts = samples_us(cg, 7)
     try: chk(y0, y1, n)
     finally:
       for b in (*(y0 if isinstance(y0, tuple) else (y0,)), *(y1 if isinstance(y1, tuple) else (y1,))): b.free()
-    return median(ts)
+    return ts
 
   @bh.kernel(cores=nw)
   def eth_exchange(g, x, *, trips):
@@ -90,13 +90,13 @@ def test_distributed(cluster):
         for w in check_ws:
           np.testing.assert_array_equal(y0.numpy(worker=w, raw=True), p1_np[w])
           np.testing.assert_array_equal(y1.numpy(worker=w, raw=True), p0_np[w])
-      dt = sample_pair(eth_exchange, (e0,), (e1,), hi, chk_ex) - sample_pair(eth_exchange, (e0,), (e1,), lo, chk_ex)
+      dt, best, _ = slopes(lambda n: sample_pair(eth_exchange, (e0,), (e1,), n, chk_ex), hi, lo)
     finally:
       e0.free()
       e1.free()
-    gbps = (2 * (hi - lo) * nw * faces * 1024) / (dt * 1e3)
-    print(f"0+1      bandwidth ETH exch {faces * 1024:5d}B/w bidir       {gbps:6.1f} GB/s vs {peak_bidir:5.1f} hw "
-          f"({gbps / peak_bidir:5.1%} of hw, {dt / (hi - lo):6.1f} us/exch, min {min_gbps:.0f} GB/s)", flush=True)
+    gbps = 2 * nw * faces * 1024 / (dt * 1e3)
+    print(f"0+1      bandwidth ETH exch {faces * 1024:5d}B/w bidir {gbps:6.1f} GB/s vs {peak_bidir:5.1f} peak "
+          f"(median {dt:.2f} min-fit {best:.2f} us/exch, min {min_gbps:.0f} GB/s)", flush=True)
     assert gbps >= min_gbps
 
   eth_overlap = bh.kernel(_eth_overlap_mma, cores=nw)
@@ -114,10 +114,10 @@ def test_distributed(cluster):
         np.testing.assert_array_equal(y1[0].numpy(worker=w, raw=True), p0_ov[w])
         np.testing.assert_allclose(y0[1].numpy(worker=w, raw=True), prod_ref * (8 * n), rtol=1e-4, atol=1e-3)
         np.testing.assert_allclose(y1[1].numpy(worker=w, raw=True), prod_ref * (8 * n), rtol=1e-4, atol=1e-3)
-    dt_ov = sample_pair(eth_overlap, (e0, a0, b0), (e1, a1, b1), 32, chk_ov) - sample_pair(eth_overlap, (e0, a0, b0), (e1, a1, b1), 8, chk_ov)
-    cyc_per = dt_ov * WALL_CLOCK_HZ / 24
+    dt, best, _ = slopes(lambda n: sample_pair(eth_overlap, (e0, a0, b0), (e1, a1, b1), n, chk_ov), 32, 8)
+    cyc_per = dt * WALL_CLOCK_HZ
     floor_ov = max(768.0, (2 * nw * 4 * 1024) / (peak_bidir * 1e3) * WALL_CLOCK_HZ)
-    print(f"0+1      overlap   ETH 4K + 8xMMA HiFi3         {cyc_per:8.1f} cyc vs {floor_ov:8.1f} hw ({floor_ov / cyc_per:5.1%} of hw)", flush=True)
+    print(f"0+1      overlap   ETH 4K + 8xMMA HiFi3 median {cyc_per:8.1f} min-fit {best * WALL_CLOCK_HZ:.1f} cyc (model {floor_ov:.1f})", flush=True)
     assert floor_ov * 0.90 <= cyc_per <= 32000.0
   finally:
     for b in (e0, e1, a0, b0, a1, b1): b.free()
