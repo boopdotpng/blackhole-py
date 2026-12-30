@@ -1,9 +1,7 @@
 // ERISC1 TT-link forwarder (DRAM streaming & full-duplex worker L1 exchange).
 #include "noc.hpp"
 
-__asm__(".section .entry, \"ax\", @progbits\n"
-        SET_SP(STACK_TOP)
-        "j _link_boot\n");
+__asm__(".section .entry, \"ax\", @progbits\n" SET_SP(STACK_TOP) "j _link_boot\n");
 
 namespace {
 
@@ -13,42 +11,27 @@ inline constexpr u32 TEMP = 0x10000;
 
 INLINE void send(u32 src, u32 dst, u32 len) {
   do { (void)read32(txq(0x4)); } while ((read32(txq(0x8)) >> 16) & 1u);  // BH-55
-  write32(txq(0x14), src);
-  write32(txq(0x1C), dst);
-  write32(txq(0x18), len);
-  write32(txq(0x4), 1u << 1);
+  write32(txq(0x14), src); write32(txq(0x1C), dst); write32(txq(0x18), len); write32(txq(0x4), 1u << 1);
 }
 
-void shift(u32 to, u32 from, u32 n) {
-  copy_l1(to, from, n);
-  readback((to + n - 1) & ~3u);
-  fence();
-}
+void shift(u32 to, u32 from, u32 n) { copy_l1(to, from, n); readback((to + n - 1) & ~3u); fence(); }
 
 template <CmdBufIdx Buf>
 INLINE void move_slot(u32 niu, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
-  if (dram_banks != 8 || (lo & 4095u) || n != LINK_BYTES || !(hi >> 31)) {
-    noc_move(niu, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
-    return;
-  }
-  u32 page = ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12);
-  move_link_pages<Buf>(tid_of(s), page, local, niu);
+  if (dram_banks == 8 && !(lo & 4095u) && n == LINK_BYTES && (hi >> 31))
+    return move_link_pages<Buf>(tid_of(s), ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12), local, niu);
+  noc_move(niu, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
 }
 
 INLINE void send_slot(u32 s, u32 n) {
-  if (n == LINK_BYTES) send(link_tx(s), link_rx(s), LINK_BYTES + 16);
-  else {
-    send(link_tx(s), link_rx(s), (n + 15u) & ~15u);
-    send(link_ready(s), link_flag(s), 16);
-  }
+  if (n == LINK_BYTES) return send(link_tx(s), link_rx(s), LINK_BYTES + 16);
+  send(link_tx(s), link_rx(s), (n + 15u) & ~15u); send(link_ready(s), link_flag(s), 16);
 }
 
-// A misaligned transfer shares TEMP and must retire before the next issue.
 template <CmdBufIdx Buf>
 void transfer(u32 niu, u32 lo, u32 hi, u32 size, u32 first) {
   constexpr bool tx = Buf == READ_BUF;
-  u32 skew = lo & (tx ? 63u : 15u), ahead = skew ? 1u : (tx ? 3u : 2u);
-  u32 end[LINK_SLOTS], issued = 0;
+  u32 skew = lo & (tx ? 63u : 15u), ahead = skew ? 1u : (tx ? 3u : 2u), end[LINK_SLOTS], issued = 0;
   for (u32 at = 0; at < size; at += LINK_BYTES) {
     while (issued < size && issued - at < ahead * LINK_BYTES) {
       u32 seq = first + issued / LINK_BYTES, s = link_slot(seq), n = min_v(size - issued, LINK_BYTES);
@@ -57,66 +40,51 @@ void transfer(u32 niu, u32 lo, u32 hi, u32 size, u32 first) {
         WAIT_FAST(read32(link_flag(s)) == seq && read32(link_flag(s) + 4) == n);
         if (skew) shift(TEMP + skew, link_rx(s), n);
       }
-      u32 local = skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s));
-      move_slot<Buf>(niu, s, lo, hi, issued, n, local);
+      move_slot<Buf>(niu, s, lo, hi, issued, n, skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s)));
       end[s] = NOC_FIFO[niu][Buf].pushed;
       if constexpr (tx) write_words(link_ready(s), seq, n);
       issued += LINK_BYTES;
     }
     u32 s = link_slot(first + at / LINK_BYTES);
     noc_wait_tid(niu, Buf, tid_of(s), end[s]);
-    if constexpr (tx) {
-      u32 n = min_v(size - at, LINK_BYTES);
-      if (skew) shift(link_tx(s), TEMP + skew, n);
-      send_slot(s, n);
-    } else send(link_flag(s), link_credit(s), 16);
+    if constexpr (tx) { u32 n = min_v(size - at, LINK_BYTES); if (skew) shift(link_tx(s), TEMP + skew, n); send_slot(s, n); }
+    else send(link_flag(s), link_credit(s), 16);
   }
 }
 
 INLINE void worker_move(u32 wr, u32 tid, u32 remote, u32 coord, u32 local, u32 size) {
   u32 buf = wr ? WRITE_BUF : READ_BUF;
   auto *c = cmd_buf(1, buf);
-  c->packet_tag = tid << 10;
-  (wr ? c->ret : c->targ).coord = coord;
-  c->set_range(wr ? local : remote, wr ? remote : local, size);
-  c->cmd_ctrl = 1;
+  c->packet_tag = tid << 10; (wr ? c->ret : c->targ).coord = coord;
+  c->set_range(wr ? local : remote, wr ? remote : local, size); c->cmd_ctrl = 1;
   NOC_FIFO[1][buf].pushed++;
 }
 
 static_assert(LINK_SLOTS == 8, "exchange relies on the eight-slot pipeline");
 void exchange(u32 (&next)[2]) {
-  u32 workers = read32(link_work(0) + 12) >> 16, size = read32(link_work(0) + 8);
-  u32 total = workers * link_count(size);
+  u32 workers = read32(link_work(0) + 12) >> 16, size = read32(link_work(0) + 8), total = workers * link_count(size);
   u32 reads[LINK_SLOTS], writes[LINK_SLOTS], src = 0, dst = 0, at = 0, desc = link_work(0);
   struct Packet { u32 dst, n, last; } packet[LINK_SLOTS];
-  // Four-stage pipeline; unsigned wraparound guards stages before their start offset.
   for (u32 j = 0; j < total + 6; j++) {
     if (j < total) {
       if (!at) { WAIT_FAST(read32(desc)); src = read32(desc); dst = read32(desc + 4); }
       u32 seq = next[1] + j, s = link_slot(seq), n = min_v(size - at, LINK_BYTES);
       worker_move(0, tid_of(s), src + at, dst >> 21, link_tx(s), n);
-      reads[s] = NOC_FIFO[1][READ_BUF].pushed;
-      write32(link_ready(s), seq);
+      reads[s] = NOC_FIFO[1][READ_BUF].pushed; write32(link_ready(s), seq);
       packet[link_slot(j)] = {dst + at, n, at + n == size ? desc : 0u};
       if ((at += n) == size) { at = 0; desc += 16; }
     }
     if (j - 2 < total) {
-      u32 seq = next[1] + j - 2, s = link_slot(seq), n = packet[link_slot(j - 2)].n;
+      u32 seq = next[1] + j - 2, s = link_slot(seq);
       if (j - 2 < LINK_SLOTS) WAIT_FAST(read32(link_credit(s)) == seq - LINK_SLOTS);
-      noc_wait_tid(1, READ_BUF, tid_of(s), reads[s]);
-      send_slot(s, n);
+      noc_wait_tid(1, READ_BUF, tid_of(s), reads[s]); send_slot(s, packet[link_slot(j - 2)].n);
     }
     if (j - 4 < total) {
       Packet p = packet[link_slot(j - 4)];
       u32 seq = next[0] + j - 4, s = link_slot(seq), coord = p.dst >> 21;
       WAIT_FAST(read32(link_flag(s)) == seq);
       worker_move(1, s, p.dst & 0x1FFFFFu, coord, link_rx(s), p.n);
-      if (p.last) {
-        u32 done = read32(p.last + 12) & 0xFFFFu;
-        write32(p.last, 0);
-        fence();
-        worker_move(1, s, done, coord, LINK_BOX, 4);
-      }
+      if (p.last) { u32 done = read32(p.last + 12) & 0xFFFFu; write32(p.last, 0); fence(); worker_move(1, s, done, coord, LINK_BOX, 4); }
       writes[s] = NOC_FIFO[1][WRITE_BUF].pushed;
     }
     if (j - 6 < total) {
@@ -125,38 +93,22 @@ void exchange(u32 (&next)[2]) {
       if (j - 6 + LINK_SLOTS >= total) send(link_flag(s), link_credit(s), 16);
     }
   }
-  noc_forget();
-  next[0] += total;
-  next[1] += total;
+  noc_forget(); next[0] += total; next[1] += total;
 }
 
 }  // namespace
 
 extern "C" NORETURN _link_boot() {
-  dram_banks = bank_count(LINK_BOX + 8);
-  noc_init(0);
-  noc_init(1);
-  for (u32 i = 1; i <= LINK_SLOTS; i++) {
-    write32(link_credit(link_slot(i)), i - LINK_SLOTS);
-    write32(link_flag(link_slot(i)), 0);
-  }
+  dram_banks = bank_count(LINK_BOX + 8); noc_init(0); noc_init(1);
+  for (u32 i = 1; i <= LINK_SLOTS; i++) { write32(link_credit(link_slot(i)), i - LINK_SLOTS); write32(link_flag(link_slot(i)), 0); }
   u32 next[2] = {1, 1}, req = 0, next_req;
-  fence();
-  write32(LINK_BOX, 1);
+  fence(); write32(LINK_BOX, 1);
   for (;;) {
-    while ((next_req = read32(LINK_REQ)) == req) {
-      if (read32(link_work(0))) { fence(); exchange(next); fence(); }
-      fence();
-    }
-    req = next_req;
-    fence();
-    u32 flags = read32(LINK_DESC), tx = flags & LINK_TX;
-    u32 lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
+    while ((next_req = read32(LINK_REQ)) == req) { if (read32(link_work(0))) { fence(); exchange(next); fence(); } fence(); }
+    req = next_req; fence();
+    u32 flags = read32(LINK_DESC), tx = flags & LINK_TX, lo = read32(LINK_DESC + 4), hi = read32(LINK_DESC + 8), size = read32(LINK_DESC + 12);
     u32 niu = (flags & LINK_NOC0) ? 0u : 1u;
-    if (tx) transfer<READ_BUF>(niu, lo, hi, size, next[1]);
-    else         transfer<WRITE_BUF>(niu, lo, hi, size, next[0]);
-    next[tx] += link_count(size);
-    fence();
-    write32(LINK_DONE, req);
+    if (tx) transfer<READ_BUF>(niu, lo, hi, size, next[1]); else transfer<WRITE_BUF>(niu, lo, hi, size, next[0]);
+    next[tx] += link_count(size); fence(); write32(LINK_DONE, req);
   }
 }
