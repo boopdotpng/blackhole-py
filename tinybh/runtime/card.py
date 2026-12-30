@@ -576,46 +576,23 @@ class Card:
     # Pipeline host staging memcpy with 16-worker Tensix DMA across STAGE_SLOTS pinned slots.
     if nb >= 256 * 1024 and (addr & 63) == 0 and self._fast_dma_ok():
       prog, lib = self._fast_dma_mem()
-      bulk_total, n_slots, slot_sz = nb & ~16383, abi.STAGE_SLOTS, abi.STAGE_CHUNK
-      def launch(dst:int, src:int, take:int) -> int:
-        cmd = struct.pack("<IIQIIQQQI12x", abi.PKT_EXEC, 24, lib.addr, len(prog.image), 0, prog.pid, dst, src, take // 16384)
-        return self.submit(0, memoryview(cmd))
-      if cin:
-        seqs = [0] * n_slots
-        for k, off in enumerate(range(0, bulk_total, slot_sz)):
-          s, take = k % n_slots, min(slot_sz, bulk_total - off)
-          if seqs[s]: self.wait_signal(self.tl, seqs[s], 0)
-          pos = s * slot_sz
-          stage[pos:pos + take] = mv[off:off + take]
-          seqs[s] = launch(addr + off, self.stage.addr + pos, take)
-        if (rem := nb - bulk_total):
-          s = (bulk_total // slot_sz) % n_slots
-          if seqs[s]: self.wait_signal(self.tl, seqs[s], 0)
-          pos = s * slot_sz
-          stage[pos:pos + rem] = mv[bulk_total:nb]
-          self.submit(0, memoryview(struct.pack("<IIQQI4x", abi.PKT_COPY, 0, addr + bulk_total, self.stage.addr + pos, rem)))
-        self.sync()
-      else:
-        chunks = [(off, min(slot_sz, bulk_total - off)) for off in range(0, bulk_total, slot_sz)]
-        pending: collections.deque[tuple[int, int, int, int]] = collections.deque()
-        def issue(k:int):
-          off, take = chunks[k]
-          pos = (k % n_slots) * slot_sz
-          pending.append((launch(self.stage.addr + pos, addr + off, take), pos, off, take))
-        nxt = min(n_slots, len(chunks))
-        for k in range(nxt): issue(k)
-        while pending:
-          seq, pos, off, take = pending.popleft()
-          self.wait_signal(self.tl, seq, 0)
-          mv[off:off + take] = stage[pos:pos + take]
-          if nxt < len(chunks):
-            issue(nxt)
-            nxt += 1
-        if (rem := nb - bulk_total):
-          self.submit(0, memoryview(struct.pack("<IIQQI4x", abi.PKT_COPY, 0, self.stage.addr, addr + bulk_total, rem)))
-          self.sync()
-          mv[bulk_total:nb] = stage[:rem]
-      return
+      bulk, chunk = nb & ~16383, abi.STAGE_CHUNK
+      pending = collections.deque()
+      def finish():
+        seq, pos, off, size = pending.popleft()
+        self.wait_signal(self.tl, seq)
+        if not cin: mv[off:off + size] = stage[pos:pos + size]
+      for i, off in enumerate(range(0, bulk, chunk)):
+        if len(pending) == abi.STAGE_SLOTS: finish()
+        pos, size = (i % abi.STAGE_SLOTS) * chunk, min(chunk, bulk - off)
+        if cin: stage[pos:pos + size] = mv[off:off + size]
+        host, dev = self.stage.addr + pos, addr + off
+        dst, src = (dev, host) if cin else (host, dev)
+        cmd = struct.pack("<IIQIIQQQI12x", abi.PKT_EXEC, 24, lib.addr, len(prog.image), 0, prog.pid, dst, src, size // 16384)
+        pending.append((self.submit(0, memoryview(cmd)), pos, off, size))
+      while pending: finish()
+      # The worker kernel handles whole 16 KiB blocks. Use PKT_COPY for any tail.
+      addr, mv, nb = addr + bulk, mv[bulk:], nb - bulk
     # Synchronous copies can reuse the entire pinned stage between submissions.
     for off in range(0, nb, stage.nbytes):
       take = min(nb - off, stage.nbytes)
@@ -724,40 +701,21 @@ class NullCard(Card):
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv
     self.stage, self.stagectl = self.alloc_host(16), self.alloc_host(32)
   def alloc_host(self, nbytes:int) -> Mem:
-    """Allocate a mock pinned host buffer backed by an in-process `bytearray`."""
     addr, self._next_host = self._next_host, self._next_host + round_up(max(64, nbytes), 64)
     return Mem(self, addr, nbytes, "host", _NullMem(nbytes))
-  def pin(self, va:int, size:int) -> int:
-    """No-op DMA pin returning `va` unchanged."""
-    return va
-  def unpin(self, va:int, size:int):
-    """No-op DMA unpin."""
-    pass
+  def pin(self, va:int, size:int) -> int: return va
+  def unpin(self, va:int, size:int): pass
   def submit(self, addr:int, cmd:memoryview) -> int:
-    """Record a mock command stream submission and advance the submitted sequence counter."""
     self.tl[1] = (self.tl[1] + 1) & 0xffffffff
     return self.tl[1]
-  def wait_signal(self, mv, val:int, idx:int=0):
-    """No-op signal wait."""
-    pass
-  def sync(self) -> None:
-    """Mark all submitted mock streams as completed."""
-    self.tl[0] = self.tl[1]
-  def feed_stage(self, *args):
-    """No-op host staging transfer."""
-    pass
-  def finish_stage(self, count:int):
-    """No-op host staging completion."""
-    pass
+  def wait_signal(self, mv, val:int, idx:int=0): pass
+  def sync(self) -> None: self.tl[0] = self.tl[1]
+  def feed_stage(self, *args): pass
+  def finish_stage(self, count:int): pass
   def copy_host(self, cin:bool, addr:int, raw:Any, nbytes:int|None=None):
-    """Accept host-to-device uploads as a no-op; raise `RuntimeError` on device-to-host copyout."""
     if not cin: raise RuntimeError("no copyout on NULL")
-  def trained_eth(self) -> dict:
-    """Return an empty Ethernet link map (no physical links on `NullCard`)."""
-    return {}
-  def close(self) -> None:
-    """Mark this `NullCard` closed."""
-    self._closed = True
+  def trained_eth(self) -> dict: return {}
+  def close(self) -> None: self._closed = True
 
 class _AttachedCard(Card):
   # Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process.

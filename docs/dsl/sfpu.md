@@ -2,7 +2,7 @@
 
 Low-level, allowlisted Blackhole SFPU vector instructions exposed via `bh.sfpu.*`. All intrinsics participate in the lazy SFPU DAG and fuse with ordinary `+`, `-`, `*`, and `.where()` expressions.
 
-::: tinybh.compiler.dsl.Sfpu
+::: tinybh.compiler.sfpu
     options:
       members:
         - arecip

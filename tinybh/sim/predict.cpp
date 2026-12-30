@@ -1,10 +1,10 @@
-// Zero-dependency CPU inference for tinybh.sim CycleModel (BHGRAPH6).
+// Zero-dependency CPU inference for tinybh.sim CycleModel (BHGRAPH7).
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace {
-constexpr int NODE_DIM = 174, GLOBAL_DIM = 25, WEIGHT_DIM = 5, NUM_RELS = 5, DIR_RELS = 10, EDGE_DIM = 2, NUM_COMM_KINDS = 13;
+constexpr int NODE_DIM = 171, GLOBAL_DIM = 25, WEIGHT_DIM = 5, NUM_RELS = 5, DIR_RELS = 10, EDGE_DIM = 2, NUM_COMM_KINDS = 10;
 inline float silu(float x) { return x / (1.0f + std::exp(-x)); }
 inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 

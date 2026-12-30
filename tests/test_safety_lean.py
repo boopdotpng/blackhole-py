@@ -2,8 +2,7 @@
 
 Every test below constructs or mutates a Stage-4 (`streams`) `KernelProgram` directly — bypassing
 Python's frontend — to confirm that Lean's proved `checkSafe` rejects every class of hang,
-semaphore overflow, DValid leak, memory/control OOB, data race, collective mismatch, channel
-deadlock, and ERISC exchange bug.
+semaphore overflow, DValid leak, memory/control OOB, data race, collective mismatch, and ERISC exchange bug.
 """
 from __future__ import annotations
 import json, subprocess
@@ -11,12 +10,11 @@ from dataclasses import replace
 import pytest
 import tinybh as bh
 from tinybh.compiler.ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Gather, KernelProgram, MemRef, Multicast, Op, Region, RemoteRead, Route,
-  Send, Store, node, val,
+  BRISC, NCRISC, PACK, UNPACK, KernelProgram, Multicast, Op, Region, RemoteRead,
+  Store, node, val,
 )
-from tinybh.compiler.lower import COUNTERS, Slot, Sync
-from tinybh.runtime.abi import CTRL_MAX, DATA_BASE, KERNEL_CTRL, L1_END
-from tinybh.runtime.grid import P150
+from tinybh.compiler.lower import Sync
+from tinybh.runtime.abi import DATA_BASE, KERNEL_CTRL, L1_END
 from tinybh.verify import check_safe
 from tinybh.verify.safety import bh_check_path, check_safe_program, serialize_program
 from tinygrad.dtype import dtypes
@@ -276,7 +274,6 @@ class TestLeanSafetyVerifier:
       bad_exchange.lower(bh.Buffer((16, 16), dtypes.bf16, l1=True), bh.Buffer((32, 32), dtypes.bf16, l1=True))
 
   def test_noc_overlaps_and_invalid_multicasts_rejected(self):
-    from tinybh.compiler.trace import _physical
     @bh.kernel(cores=4)
     def row_mcast(g, x): return x.mcast(to=g.core.col)
     p = row_mcast.lower(bh.Buffer((16, 16), dtypes.bf16, l1=True), to="streams")
@@ -461,26 +458,7 @@ class TestLeanSafetyVerifier:
     with pytest.raises(ValueError, match=r"SAFETY \[collective\]"):
       check_safe_program(bad_sub_rr)
 
-    # 8. `Route` with spoofed invalid / DRAM peer coordinate rejected
-    @bh.kernel(cores=4)
-    def ok_route(g, x):
-      dst_core = g.param("dst", 0, 16)
-      inbox, _ = x.read().route(to_core=dst_core, capacity=2)
-      out = g.dram((4, 2, 16, 16), dtypes.f32)
-      out[g.core.id] = inbox
-      return out
-    p_rt = ok_route.lower(spec, to="streams")
-    assert check_safe_program(p_rt) is True
-    rt_op = next(o for o in p_rt.ops if isinstance(o.arg, Route))
-    dram_coord = (2 << 6) | 0
-    bad_rt = replace(
-      p_rt,
-      ops=tuple(replace(o, arg=replace(o.arg, peer=val(dram_coord), valid=val(1))) if o.id == rt_op.id else o for o in p_rt.ops),
-    )
-    with pytest.raises(ValueError, match=r"SAFETY \[collective\]"):
-      check_safe_program(bad_rt)
-
-    # 9. `while_loop` test reading a buffer mutated inside its own body rejected in Lean
+    # 8. `while_loop` test reading a buffer mutated inside its own body rejected in Lean
     @bh.kernel(cores=1)
     def ok_while(g, x, lim):
       l = lim.read().scalar(0)

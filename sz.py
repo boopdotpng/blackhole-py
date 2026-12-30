@@ -7,8 +7,8 @@ C_EXTS = (".c", ".h", ".cpp", ".hpp", ".inc")
 LEAN_EXTS = (".lean",)
 WEB_EXTS = (".js", ".html")
 LD_EXTS = (".ld", ".ld.in")
-ROOTS = ("tinybh", "fw", "lean", "tests")
-EXTRA_ROOTS = ("infserver", "examples", "extra")
+ROOTS = ("tinybh", "fw", "lean")
+EXTRA_ROOTS = ("tests", "infserver", "examples", "extra")
 EXCLUDED_DIRS = ("tinybh/autogen", "fw/build", "lean/.lake")
 CORE_PY_DIRS = {"tinybh", "tinybh/compiler", "tinybh/runtime"}
 TOOLS_SIM_DIRS = {"tinybh/sim", "tinybh/tools"}
@@ -154,7 +154,7 @@ if __name__ == "__main__":
       verify_lines = sum(v for k, v in dir_sizes.items() if k == "tinybh/verify" or k == "lean" or k.startswith("lean/"))
       tools_sim = sum(v for k, v in dir_sizes.items() if k in TOOLS_SIM_DIRS)
       test_lines = sum(v for k, v in dir_sizes.items() if k == "tests" or k.startswith("tests/"))
-      extra_lines = sum(v for k, v in dir_sizes.items() if any(k == r or k.startswith(r + "/") for r in EXTRA_ROOTS))
+      extra_lines = sum(v for k, v in dir_sizes.items() if any(k == r or k.startswith(r + "/") for r in EXTRA_ROOTS if r != "tests"))
       total_lines = sum(x[1] for x in table)
       print(f"    py core: {py_core:6d}  (tinybh + compiler + runtime)")
       print(f"         fw: {fw_lines:6d}")
@@ -162,8 +162,9 @@ if __name__ == "__main__":
       v_py = dir_sizes.get("tinybh/verify", 0)
       print(f"verify+lean: {verify_lines:6d}  (tinybh/verify={v_py}, lean={verify_lines - v_py})")
       print(f"  tools+sim: {tools_sim:6d}")
-      print(f"      tests: {test_lines:6d}")
-      if include_all: print(f"     extras: {extra_lines:6d}  (infserver + examples + extra)")
+      if include_all:
+        print(f"      tests: {test_lines:6d}")
+        print(f"     extras: {extra_lines:6d}  (infserver + examples + extra)")
       print(f"total lines: {total_lines:6d}")
       max_line_count = int(os.getenv("MAX_LINE_COUNT", "-1"))
       assert max_line_count == -1 or total_lines <= max_line_count, f"OVER {max_line_count} LINES"

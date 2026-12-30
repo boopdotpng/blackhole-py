@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
 from tinybh.runtime import Param, Queue
-from tinybh.x280 import X280Sampler
+from infserver.x280 import X280Sampler
 from infserver.backend import ModelBackend, SamplingParams, StateBlob, StreamParser
 from infserver.models.common import (
   gather_d2h_ranks,

@@ -196,8 +196,8 @@ def setexp(x: LaneExpr, e: int) -> LaneExpr: return LSf("setexp", (x._as_lane(),
 def divp2(x: LaneExpr, exp: int) -> LaneExpr:
   if not -128 <= exp <= 127: raise SFPUError(f"divp2 exponent {exp} out of [-128, 127]")
   return LSf("divp2", (x._as_lane(), LConst(exp, dtypes.int32)), dtypes.float32)
-def mul24(a: LaneExpr, b: LaneExpr, *, upper: bool = False) -> LaneExpr:
-  return LSf("mul24_hi" if upper else "mul24", (a._as_lane(), b._as_lane()), dtypes.int32)
+def mul24(a: LaneExpr, b: LaneExpr | int, *, upper: bool = False) -> LaneExpr:
+  return LSf("mul24_hi" if upper else "mul24", (a._as_lane(), a._wrap(b, dtypes.i32)), dtypes.int32)
 def ror8(x: LaneExpr) -> LaneExpr: return LSf("ror8", (lx := x._as_lane(),), lx.dtype)
 
 def transpose4(*xs: LaneExpr) -> tuple[LaneExpr, ...]:
@@ -520,17 +520,12 @@ class Select:
       case "mul":
         # Exact 32-bit wraparound multiply via Blackhole 23x23-bit SFPMUL24 (src_c=9 disables Mul24ShiftAdd).
         va, vb = self(u.a), self(u.b)
-        def m24(x: VReg, y: VReg, hi: int = 0) -> VReg:
-          return self.add("mul24", lambda d, a, b, hi=hi: [tt.SFPMUL24(src_a=a, src_b=b, src_c=9, dest=d, mode=hi)], x, y)
-        def lshr23(x: VReg) -> VReg:
-          return self.add("lshr", lambda d, a: [tt.SFPSHFT(imm=(-23 & 0xFFF), src=a, dest=d, mode=5)], x)
+        m24 = lambda x, y, hi=0: self.add("mul24", lambda d, a, b, hi=hi: [tt.SFPMUL24(src_a=a, src_b=b, src_c=9, dest=d, mode=hi)], x, y)  # noqa: E731
         lo, hi = m24(va, vb, 0), m24(va, vb, 1)
-        if va.const is None or (va.const & 0xFFFFFFFF) >= (1 << 23):
-          a_hi = self.const((va.const & 0xFFFFFFFF) >> 23) if va.const is not None else lshr23(va)
-          hi = self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, m24(a_hi, vb, 0))
-        if vb.const is None or (vb.const & 0xFFFFFFFF) >= (1 << 23):
-          b_hi = self.const((vb.const & 0xFFFFFFFF) >> 23) if vb.const is not None else lshr23(vb)
-          hi = self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, m24(va, b_hi, 0))
+        for p, q in ((va, vb), (vb, va)):
+          if p.const is None or (p.const & 0xFFFFFFFF) >= (1 << 23):
+            p_hi = self.const((p.const & 0xFFFFFFFF) >> 23) if p.const is not None else self.add("lshr", lambda d, a: [tt.SFPSHFT(imm=(-23 & 0xFFF), src=a, dest=d, mode=5)], p)
+            hi = self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, m24(p_hi, q, 0))
         hi = self.add("shl", lambda d, a: [tt.SFPSHFT(imm=23, src=a, dest=d, mode=5)], hi)
         return self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), hi, lo)
       case "add": return self.two("iadd", lambda d, y: tt.SFPIADD(src=y, dest=d, mode=4), self(u.a), self(u.b))

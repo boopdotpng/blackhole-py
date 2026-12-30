@@ -237,9 +237,9 @@ def bw(name, tag, cg, total_bytes, hw_peak, min_gbps, *, samples=9):
 
 # ---- Shared kernel builder & offline codegen helpers ----
 
-def reload(g, x, *, trips, op=None, load=None, via_srca=False, via_srcb=False):
+def reload(g, x, *, trips, op=None, load=None):
   def step():
-    v = g._dst(load(x) if load else x, via_srca=via_srca, via_srcb=via_srcb)
+    v = g._dst(load(x) if load else x)
     return g._dst(op(v)) if op else v
   for _ in g.loop(trips - 1): step()
   return step().pack()

@@ -1,4 +1,4 @@
-"""NoC collectives roofline (L1 copy, mcast, send, gather, barrier, remote_read, channels, route), FW ABI edge cases & offline codegen."""
+"""NoC collectives roofline (L1 copy, mcast, send, gather, barrier, remote_read), FW ABI edge cases & offline codegen."""
 from __future__ import annotations
 
 import random
@@ -76,29 +76,9 @@ def test_collectives_roofline(card):
     for _ in g.loop(trips): w.remote_read((0, 0))
     return w.remote_read((0, 0))
 
-  @bh.kernel(cores=2)
-  def k_channel(g, x, *, trips):
-    out, ch = g.dram((1, *x.shape), x.dtype), g.channel(x.shape, x.dtype, depth=4, src=0, dst=1)
-    with g.role(0):
-      for _ in g.loop(trips): ch.push(x)
-    with g.role(1):
-      for _, s in g.loop(trips, carry=dict(acc=bh.zeros(x.shape))): s.next(acc=s.acc + ch.pop())
-      out[0] = s.acc
-    return out
-
-  @bh.kernel(cores=10)
-  def k_route(g, x, ids, *, trips):
-    cnt, last = g.l1((1, 16), dtypes.i32), g.l1(x)
-    for _ in g.loop(trips):
-      inbox, n = x.route(to_core=ids.scalar(0), capacity=10, group=g.core.col)
-      cnt.store_l1(0, n)
-      inbox[0].l1_copy(to=last)
-    return cnt, last
-
   elem4 = np.arange(4 * 16 * 16, dtype=np.float32).reshape(4, 16, 16) * 1e-4
   vals = np.arange(1, 11, dtype=np.float32)[:, None, None, None] + elem4
-  ids_np = ((np.arange(10, dtype=np.int32) + 1) % 10)[:, None, None] * np.ones((1, 1, 16), np.int32)
-  t4, t1, ids = (bh.Buffer.shard_l1(a, card, layout=bh.TILED) for a in (vals, vals[:, :1].copy(), ids_np))
+  t4, t1 = (bh.Buffer.shard_l1(a, card, layout=bh.TILED) for a in (vals, vals[:, :1].copy()))
   all4_np = np.broadcast_to(vals[0], (nw, 4, 16, 16)).copy() + np.arange(nw, dtype=np.float32)[:, None, None, None]
   all4 = bh.Buffer.shard_l1(all4_np, card, layout=bh.TILED)
   all1 = bh.Buffer.shard_l1(np.arange(nw, dtype=np.float32)[:, None, None, None] + elem4[:1], card, layout=bh.TILED)
@@ -115,21 +95,13 @@ def test_collectives_roofline(card):
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w, :1]) for w in range(10)])
     steady_kernel(card, k_remote_read, (t4,), 512, 128, "L1 remote_read 4f", Steady(10 * 4096 / NOC_BW, 730.0),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
-    steady_kernel(card, k_channel, (t4,), 256, 64, "L1 channel d4 4f", Steady(4096 / NOC_BW, 870.0),
-                  lambda y, n: np.testing.assert_allclose(y.numpy(raw=True)[0], vals[0] * n, rtol=1e-5, atol=1e-4), outputs=True)
-    def chk_route(res, _):
-      cnt, last = res
-      for w in range(10):
-        assert int(cnt.numpy(worker=w, raw=True)[0, 0]) == 1
-        np.testing.assert_array_equal(last.numpy(worker=w, raw=True), vals[(w + 9) % 10, :1])
-    steady_kernel(card, k_route, (t1, ids), 256, 64, "L1 route 10c 1f", Steady(64.0, 2350.0), chk_route)
     steady_kernel(card, k_mcast_all, (all4,), 256, 64, f"L1 mcast all {nw}c", Steady(4096 / NOC_BW, 1780.0),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in (0, nw // 2, nw - 1)])
     steady_kernel(card, k_barrier_all, (all1,), 256, 64, f"L1 barrier all {nw}c", Steady(64.0, 1360.0),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), np.full((1, 16, 16), float(w), np.float32) + elem4[:1])
                                 for w in (0, nw // 2, nw - 1)])
   finally:
-    for b in (t4, t1, ids, all4, all1): b.free()
+    for b in (t4, t1, all4, all1): b.free()
 
 
 @hw
@@ -169,60 +141,6 @@ def test_dual_noc_ring_and_mesh_bisection(card):
   finally:
     t10.free()
     tall.free()
-
-
-@hw
-def test_route_96c_and_channels_fanout(card):
-  def dispatch(g, x, ids, *, capacity, rounds):
-    token, router, out = x[g.core.id].read(), ids[g.core.id].read(), g.l1((rounds, 16, 16))
-    for t in g.loop(rounds):
-      inbox, n = token.route(to_core=router.scalar(t), capacity=capacity)
-      for i, s in g.loop(n, carry=dict(total=bh.zeros((16, 16)))): s.next(total=s.total + inbox[i])
-      out[t] = s.total
-    return out
-
-  n, rounds = 96, 8
-  data = np.broadcast_to(np.arange(1, n + 1, dtype=np.float32)[:, None, None], (n, 16, 16)).copy()
-  dest = np.zeros((n, 1, 16), np.int32)
-  dest[:, :, 1::2], dest[:, 0, 2], dest[:, 0, 4] = -1, np.arange(n)[::-1], np.arange(n) % 3
-  bx, bids = (bh.Buffer.from_numpy(a, layout=bh.TILED, device=card) for a in (data, dest))
-  try:
-    for cap in (1, n):
-      y = bh.kernel(dispatch, cores=n, capacity=cap, rounds=rounds)(bx, bids)
-      try:
-        for w in range(n):
-          actual = y.numpy(worker=w)
-          for t in range(rounds):
-            sent = data[dest[:, 0, t] == w]
-            if len(sent) <= cap: np.testing.assert_array_equal(actual[t], sent.sum(axis=0))
-            else: assert actual[t, 0, 0] in sent[:, 0, 0]
-      finally: y.free()
-  finally:
-    bx.free()
-    bids.free()
-
-  @bh.kernel(cores=4)
-  def pipeline(g, inp, *, depth):
-    out, middle = g.dram(inp), g.core[1:3]
-    feed = g.channel((16, 16), inp.dtype, depth=depth, src=0, dst=middle)
-    done = g.channel((16, 16), inp.dtype, depth=depth, src=middle, dst=3)
-    with g.role(0):
-      for i in g.loop(inp.shape[0]): feed.push(inp[i].read(), to=1 + i % 2)
-    with g.role(middle) as rank:
-      for i in g.loop(inp.shape[0] // 2): done.push((feed.pop() + bh.splat(rank, (16, 16)).cast(dtypes.f32)).pack())
-    with g.role(3):
-      for i in g.loop(inp.shape[0]): out[i] = done.pop(from_=1 + i % 2)
-    return out
-
-  cdata = np.arange(80 * 256, dtype=np.float32).reshape(80, 16, 16)
-  cx = bh.Buffer.from_numpy(cdata, layout=bh.TILED, device=card)
-  try:
-    for depth in (1, 3):
-      y = pipeline.specialize(depth=depth)(cx)
-      try: np.testing.assert_array_equal(y.numpy(), cdata + (np.arange(80) % 2)[:, None, None])
-      finally: y.free()
-  finally:
-    cx.free()
 
 
 @hw
@@ -299,14 +217,9 @@ def test_noc_dsl_variants(card):
   finally: bx20.free()
 
   @bh.kernel(cores=6)
-  def k_role_copy_ch(g, xi, xb8, xb4):
+  def k_copy(g, xi, xb8, xb4):
     out = g.dram((6, 16, 16), dtypes.i32)
     out[g.core.id] = xi.l1_copy()
-    with g.role([0, 2, 5]) as rank: out[g.core.id] = (xi + bh.splat(rank + 100, (16, 16))).pack(dtypes.i32)
-    g.barrier(g.core.all)
-    ch = g.channel((16, 16), dtypes.i32, depth=2, src=0, dst=5)
-    with g.role(0): ch.push(xi)
-    with g.role(5): out[5] = (ch.pop() + bh.splat(500, (16, 16))).pack(dtypes.i32)
     return out, xb8.l1_copy(), xb4.l1_copy()
 
   xi_np = np.arange(6 * 256, dtype=np.int32).reshape(6, 16, 16)
@@ -320,11 +233,9 @@ def test_noc_dsl_variants(card):
     return buf
   bb8, bb4 = _bfp_l1(raw_b8, dtypes.bfp8), _bfp_l1(raw_b4, dtypes.bfp4)
   try:
-    o_out, o_b8, o_b4 = k_role_copy_ch(bi, bb8, bb4)
+    o_out, o_b8, o_b4 = k_copy(bi, bb8, bb4)
     try:
-      got = o_out.numpy()
-      for w, ref in ((0, xi_np[0] + 100), (1, xi_np[1]), (2, xi_np[2] + 101), (3, xi_np[3]), (4, xi_np[4]), (5, xi_np[0] + 500)):
-        np.testing.assert_array_equal(got[w], ref)
+      np.testing.assert_array_equal(o_out.numpy(), xi_np)
       np.testing.assert_array_equal(o_b8.numpy(worker=3, raw=True), raw_b8)
       np.testing.assert_array_equal(o_b4.numpy(worker=4, raw=True), raw_b4)
     finally:
@@ -412,22 +323,11 @@ def test_fw_abis_and_edge_cases(card):
 
 # ---- Offline codegen checks ----
 
-def test_noc_collectives_and_channels_codegen():
+def test_noc_collectives_codegen():
   p_cp = bh.kernel(lambda g, x: x.l1_copy(), cores=140).lower(bh.Buffer((4, 16, 16), dtypes.bfp8, l1=True))
   assert all(o.kind == "DMA" and o.arg == "l1_copy" for o in p_cp.ops)
   assert any(i.op == "call" and i.imm == abi.FW_SEND for i in p_cp.assembly[NCRISC])
   for role in (UNPACK, MATH, PACK): assert not any(i.op == "tx" for i in p_cp.assembly[role])
-
-  @bh.kernel(cores=3)
-  def fifo(g, x):
-    out, ch = g.dram(x), g.channel((16, 16), x.dtype, depth=2, src=0, dst=g.core[1:])
-    with g.role(0):
-      for i in g.loop(x.shape[0]): ch.push(x[i].read(), to=1 + i % 2)
-    with g.role(g.core[1:]) as rank:
-      for i in g.loop(x.shape[0] // 2): out[2 * i + rank] = ch.pop().silu()
-    return out
-  p_ch = fifo.lower(bh.Buffer((16, 16, 16), dtypes.f32))
-  assert p_ch.binary.image and any(o.kind == "COMM" and getattr(o.arg, "depth", 0) == 2 for o in p_ch.ops)
 
   l1_mc = bh.kernel(lambda g, x: x.mcast(to=g.core.col), cores=10)
   assert any(i.op == "call" and i.imm == abi.FW_SEND for i in l1_mc.lower(bh.Buffer((4, 16, 16), dtypes.f32, l1=True)).assembly[NCRISC])
@@ -438,7 +338,7 @@ def test_noc_collectives_and_channels_codegen():
   def noc_variants(g, x):
     y0 = (g.core.y // 5) * 5
     sub = rect(0, y0, 2, 5, root=(1, y0 + 2), noc=1)
-    with g.role([0, 3, 7]) as r: g.l1((1, 16), dtypes.i32).store_l1(0, r)
+    with g.when(g.core.id < 3): g.l1((1, 16), dtypes.i32).store_l1(0, g.core.id)
     return (x.mcast(to=sub),
             x.send(to=(g.core.x, g.core.y + 1), source=(g.core.x, g.core.y - 1), when=(g.core.y % 2 == 0), recv_when=(g.core.y % 2 == 1)),
             x.gather(root=(0, g.core.y), at=g.core.x, count=2))

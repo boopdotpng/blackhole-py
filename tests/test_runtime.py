@@ -280,8 +280,7 @@ def test_public_api_surface_and_tinygrad_unification():
   assert proc.returncode == 0, proc.stderr
   from tinybh.raw import RawKernel, RawStreams, Stream, raw_kernel
   from tinybh.tools import oob as tools_oob
-  import tinybh.x280 as x280_mod
-  assert callable(raw_kernel) and RawKernel and RawStreams and Stream and x280_mod.oob_profile is tools_oob.oob_profile
+  assert callable(raw_kernel) and RawKernel and RawStreams and Stream and callable(tools_oob.oob_profile)
   assert not any(hasattr(tinybh.sfpu, n) for n in ("compile_sfpu", "loadi", "interleave2"))
   assert hasattr(tinybh.sfpu, "lut6") and hasattr(tinybh.sfpu, "exexp")
   assert {"entries", "ctrl", "cores", "flags", "l1_end", "exchange", "pid"} <= {f.name for f in dc_fields(Program)}
@@ -350,29 +349,42 @@ def test_x280_ordered_replay(card, cores):
 
 def test_x280_program_cache_eviction_and_boundary(card):
   from tinybh.asm import assemble_rv32
-  import tinybh.x280 as x280
   ret = assemble_rv32([])[0]
   image = Program.pack((ret,) * 5, active=1, flags=abi.PROG_DMA_ONLY).image
   programs = [Program(image[:40] + struct.pack("<I", i) + image[44:]) for i in range(1, 258)]
   q = Queue()
   for prog in [*programs, programs[-1], programs[0]]: q.exec(card, prog, [])
-  before = x280.stats(card)
+  before = card.x280_stats()
   q.run()
-  after = x280.stats(card)
+  after = card.x280_stats()
   assert (after["cp_exec_count"] - before["cp_exec_count"], after["cp_prog_count"] - before["cp_prog_count"]) == (259, 258)
 
   q2 = Queue()
   q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.CMD_STAGE_SIZE - 2 * abi.PKT_SIZE))
   q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.PKT_SIZE))
-  before_cpu = x280.stats(card)["cpu_call_count"]
+  before_cpu = card.x280_stats()["cpu_call_count"]
   cg = q2.compile()
   assert cg.streams[card].mem is not None
   cg.run(wait=True)
-  assert x280.stats(card)["cpu_call_count"] == before_cpu + 2
+  assert card.x280_stats()["cpu_call_count"] == before_cpu + 2
 
   assert len(card.workers) == card.grid.cols * card.grid.rows and isinstance(card.ring, RingQueue)
-  st = x280.stats(card)
+  st = card.x280_stats()
   assert st["khz"] > 1_500_000 and st["n_workers"] == len(card.workers) and all(t == (0, 0, 0) for t in st["traps"])
+
+
+def test_host_dma_slot_reuse_and_tail(card):
+  size = abi.STAGE_CHUNK * (abi.STAGE_SLOTS + 1) + 16384 + 37
+  data = np.random.default_rng(7).bytes(size)
+  mem = card.alloc_dram(size)
+  try:
+    for n in (256 * 1024, size):
+      card.copy_host(True, mem.addr, data, n)
+      dst = bytearray(n)
+      card.copy_host(False, mem.addr, dst)
+      assert dst == data[:n]
+  finally:
+    mem.free()
 
 
 def test_x280_staged_peer_replay(card):
@@ -398,7 +410,7 @@ def test_x280_staged_peer_replay(card):
 
 
 def test_x280_padded_logits(card):
-  import tinybh.x280 as x280
+  import infserver.x280 as x280
   logits = np.zeros((1, 65539), np.float32)
   logits[0, -1] = 10
   x = Buffer.from_numpy(logits, device=card, tilize=True, face=16)
@@ -409,7 +421,7 @@ def test_x280_padded_logits(card):
 
 
 def _check_sampler_parity(cards, dtype_name: str):
-  import tinybh.x280 as x280
+  import infserver.x280 as x280
   from infserver.backend import SamplingParams
   from infserver.sampler import sample_token
   two = len(cards) == 2
@@ -467,7 +479,7 @@ def test_x280_two_card_sampler_parity(cluster, dtype_name): _check_sampler_parit
 
 
 def test_x280_jit_fused_kernel_and_sample(card):
-  import tinybh.x280 as x280
+  import infserver.x280 as x280
   nw = len(card.workers)
   @tinybh.kernel(cores=nw)
   def add_bias(g, x, b):
@@ -494,7 +506,7 @@ def test_x280_jit_fused_kernel_and_sample(card):
     ref_tok = int(np.argmax((x_np + b_np).ravel()))
     assert int(tok_buf.numpy(raw=True).ravel()[0]) == ref_tok
     np.testing.assert_allclose(row.numpy(raw=True).ravel(), tab_np[ref_tok].ravel())
-    assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in x280.profile(card, limit=16))
+    assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in card.x280_profile(limit=16))
     row.free()
     tok_buf.free()
     y.free()

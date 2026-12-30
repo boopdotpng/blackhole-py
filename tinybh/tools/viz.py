@@ -175,6 +175,53 @@ def record_x280(device: str, stats: dict[str, Any], ring: list[dict[str, Any]]):
   _X280[device] = {"stats": dict(stats), "ring": list(ring)}
 
 
+def trace_queue_start(queue) -> dict[Any, Any]:
+  from tinybh.tools.oob import OobProfiler
+  profs = {}
+  for c in queue.cards:
+    if c._x280_win is not None and any(op.card is c and op.kind == "exec" for op in queue.ops):
+      if (prof := c._viz_oob) is None:
+        c._viz_oob = prof = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
+      prof.start()
+      profs[c] = prof
+  return profs
+
+
+def trace_queue_finish(queue, oob_profs: dict[Any, Any]) -> None:
+  from tinybh.helpers import colored
+  from tinybh.runtime.abi import WALL_CLOCK_HZ
+  oob_traces = {c: prof.stop() for c, prof in oob_profs.items()}
+  if not queue._stamps: return
+  for op, c, qidx in queue._stamps:
+    mv = queue.slots[c].host.view(fmt="Q").mv
+    t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
+    us = (t1 - t0) / WALL_CLOCK_HZ
+    prog = op.payload[0] if op.kind == "exec" else None
+    cores = (prog.cores or len(c.workers)) if prog is not None else 0
+    if queue.debug:
+      tstr = colored("    NULL", "BLACK") if c.name.startswith("NULL") else colored(
+        f"{us / 1000:6.2f} ms" if us >= 1000 else f"{us:6.1f} us", "RED" if us >= 10_000 else "YELLOW" if us >= 1000 else "GREEN")
+      if prog is not None:
+        if (meta := queue._debug_meta.get(prog.pid)) is None:
+          from tinybh.compiler.ir import dispatch_label, format_precision
+          kp = queue._kernels.get(prog.pid)
+          meta = queue._debug_meta[prog.pid] = (dispatch_label(op.name, cores, kp), format_precision(kp) if kp is not None else "")
+        lbl, prec_s = meta
+        print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {colored(f'{lbl:<22}', 'WHITE')}  {tstr}{f'  {prec_s}' if prec_s else ''}")
+      else: print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {colored(f'{op.name:<22}', 'BLACK')}  {tstr}")
+    if queue.viz:
+      if prog is not None: record_raw_program(prog, grid=c.grid, if_missing=True)
+      oob_dict = None
+      if prog is not None and c in oob_traces:
+        tr = oob_traces[c]
+        sub = tr.slice_time(t0 // 27, t1 // 27)
+        oob_dict = (tr if sub.n_samples < 2 else sub).to_dict(prog=prog, per_worker=True)
+      record_event(c.name, op.kind, op.name, prog.pid if prog else 0, cores, us, oob=oob_dict, start_us=t0 / WALL_CLOCK_HZ, queue="x280")
+  if queue.viz:
+    for c in queue.cards:
+      if c._x280_win is not None: record_x280(c.name, c.x280_stats(), c.x280_profile(256))
+
+
 def capture(kernel_or_prog, *args, to="emit", **kwargs) -> VizKernel | None:
   """Lower a kernel or `KernelProgram` under `Context(VIZ=1)` and return its recorded `VizKernel`."""
   from tinybh.helpers import Context

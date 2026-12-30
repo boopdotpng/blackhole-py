@@ -1,14 +1,13 @@
 """Replayable command queues (`Queue`, `CompiledQueue`), runtime-patchable `Param`s, `Variable`s, and `@jit` capture."""
 from __future__ import annotations
 import collections, inspect, struct, weakref
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Sequence
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import UOp
 Variable = UOp.variable
-from tinybh.helpers import DEBUG, VIZ, colored, round_up
+from tinybh.helpers import DEBUG, VIZ, round_up
 from tinybh.runtime import abi
 from tinybh.runtime.abi import Program
 from tinybh.runtime.card import Card, Mem
@@ -26,21 +25,6 @@ class Param:
   fmt: str = "Q"  # "Q" for 64-bit buffer address (Mem or int), "i"/"I"/"f" for scalars
   offset: int = 0
   bounds: tuple[int, int] | None = None
-
-@dataclass(frozen=True, slots=True)
-class QueueBlock:
-  """Logical grouping of contiguous `Queue` ops (e.g. a transformer layer) with zero device overhead."""
-  name: str
-  start: int
-  stop: int
-  inputs: tuple[Any, ...] = ()
-  outputs: tuple[Any, ...] = ()
-  parent: int | None = None
-
-class _BlockHandle:
-  __slots__ = ("name", "inputs", "outputs")
-  def __init__(self, name: str, inputs: Sequence[Any], outputs: Sequence[Any]):
-    self.name, self.inputs, self.outputs = name, tuple(inputs), tuple(outputs)
 
 @dataclass(frozen=True, slots=True)
 class _Op:
@@ -186,7 +170,7 @@ class _Stream:
 
 class CompiledQueue:
   """Pre-encoded, replayable host command stream across one or more Blackhole cards."""
-  def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None, kernels:dict[int, Any]|None=None, blocks:Sequence[QueueBlock]=()):
+  def __init__(self, ops:list[_Op], refs=(), *, arena_bytes:dict[Card, int]|None=None, kernels:dict[int, Any]|None=None):
     # A copy-only stream can borrow workers for large aligned transfers.
     has_exec = {op.card for op in ops if op.kind == "exec"}
     upgraded: list[_Op] = []
@@ -206,7 +190,6 @@ class CompiledQueue:
       upgraded.append(op)
     ops = upgraded
     self.ops, self.refs, self.arena_bytes, self._kernels = ops, tuple(refs), dict(arena_bytes or {}), dict(kernels or {})
-    self.blocks = tuple(blocks)
     self.cards = list(dict.fromkeys(op.card for op in ops))
     if len(self.cards) > 1 and any(op.kind == "exec" and (op.payload[0].flags & abi.PROG_EXCHANGE) for op in ops):
       if any(c.exchange_peer is None for c in self.cards): ensure_cluster(self.cards)
@@ -268,15 +251,10 @@ class CompiledQueue:
     for c, q in self.streams.items():
       if any(q.l1_ends): c.check_l1(q.l1_ends, "graph replay")
       q.patch(patches)
-    oob_profs: dict[Card, Any] = {}
+    oob_profs = None
     if self.viz:
-      from tinybh.tools.oob import OobProfiler
-      for c in self.cards:
-        if c._x280_win is not None and any(op.card is c and op.kind == "exec" for op in self.ops):
-          if (prof := c._viz_oob) is None:
-            c._viz_oob = prof = OobProfiler(c, mode="full", n_harts=3, noc_mode=2, live_pmc=True)
-          prof.start()
-          oob_profs[c] = prof
+      from tinybh.tools.viz import trace_queue_start
+      oob_profs = trace_queue_start(self)
     for c, q in self.streams.items(): self.last[c] = c.submit(q.mem.addr if q.mem else 0, q.mv)
     # A readback can depend on a host upload to another card. Preserve capture order.
     for c, *feed in self.feeds: c.feed_stage(*feed)
@@ -284,45 +262,9 @@ class CompiledQueue:
       if q.feed_count: c.finish_stage(q.feed_count)
     if wait or self.viz or self.debug:
       for c in self.cards: c.sync()
-    oob_traces = {c: prof.stop() for c, prof in oob_profs.items()}
-    if (self.viz or self.debug) and self._stamps:
-      from tinybh.tools.viz import record_event, record_raw_program, record_x280
-      for op, c, qidx in self._stamps:
-        assert (h := self.slots[c].host) is not None
-        mv = h.view(fmt="Q").mv
-        t0, t1 = int(mv[qidx]), int(mv[qidx + 1])
-        us = (t1 - t0) / abi.WALL_CLOCK_HZ
-        prog = op.payload[0] if op.kind == "exec" else None
-        cores = (prog.cores or len(c.workers)) if prog is not None else 0
-        if self.debug:
-          is_null = c.name.startswith("NULL")
-          tstr = colored("    NULL", "BLACK") if is_null else colored(f"{us / 1000:6.2f} ms" if us >= 1000 else f"{us:6.1f} us", "RED" if us >= 10_000 else "YELLOW" if us >= 1000 else "GREEN")
-          if prog is not None:
-            if (meta := self._debug_meta.get(prog.pid)) is None:
-              from tinybh.compiler.ir import dispatch_label, format_precision
-              kp = self._kernels.get(prog.pid)
-              meta = (dispatch_label(op.name, cores, kp), format_precision(kp) if kp is not None else "")
-              self._debug_meta[prog.pid] = meta
-            lbl, prec_s = meta
-            nstr = colored(f"{lbl:<22}", "WHITE")
-            pcol = f"  {prec_s}" if prec_s else ""
-            print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {nstr}  {tstr}{pcol}")
-          else:
-            print(f"{colored('***', 'BLACK')} {colored(f'{c.name:<4}', 'CYAN')}  {colored(f'{op.name:<22}', 'BLACK')}  {tstr}")
-        if self.viz:
-          if prog is not None: record_raw_program(prog, grid=c.grid, if_missing=True)
-          oob_dict = None
-          if prog is not None and c in oob_traces:
-            tr = oob_traces[c]
-            sub = tr.slice_time(t0 // 27, t1 // 27)
-            if sub.n_samples < 2: sub = tr
-            oob_dict = sub.to_dict(prog=prog, per_worker=True)
-          record_event(c.name, op.kind, op.name, prog.pid if prog else 0, cores,
-                       us, oob=oob_dict, start_us=t0 / abi.WALL_CLOCK_HZ, queue="x280")
-      if self.viz:
-        for c in self.cards:
-          if c._x280_win is not None:
-            record_x280(c.name, c.x280_stats(), c.x280_profile(256))
+    if self.viz or self.debug:
+      from tinybh.tools.viz import trace_queue_finish
+      trace_queue_finish(self, oob_profs or {})
 
   def timings_us(self) -> list[tuple[str, float]]:
     """Sync all cards and return `(op_name, elapsed_microseconds)` for every `timed=True` operation."""
@@ -483,8 +425,6 @@ class Queue:
       l1_floor: Initial L1 address floor tracked during offline capture.
     """
     self.cluster, self.ops, self._refs, self._temps, self._kernels = cluster, [], {}, {}, {}
-    self.blocks: list[QueueBlock] = []
-    self._block_stack: list[int] = []
     self._offline = grid is not None and cluster is None
     self._eager = False
     self.grid, self._stage, self.l1_floor = grid or P150, stage, l1_floor
@@ -531,21 +471,6 @@ class Queue:
   def cycles(self, params: dict[str, int] | None = None) -> float:
     """Predict total device cycles across every kernel launch in this queue."""
     return _queue_cycles(self, params=params)
-
-  @contextmanager
-  def block(self, name: str, *, inputs: Sequence[Any] = (), outputs: Sequence[Any] = ()):
-    """Mark a contiguous range of queued ops as a named logical block (e.g. a layer) with zero device overhead."""
-    idx, start = len(self.blocks), len(self.ops)
-    parent = self._block_stack[-1] if self._block_stack else None
-    handle = _BlockHandle(name, inputs, outputs)
-    self.blocks.append(QueueBlock(name, start, start, handle.inputs, handle.outputs, parent))
-    self._block_stack.append(idx)
-    try: yield handle
-    finally:
-      self._block_stack.pop()
-      out = handle.outputs if isinstance(handle.outputs, tuple) else (tuple(handle.outputs) if isinstance(handle.outputs, list) else (handle.outputs,))
-      inp = handle.inputs if isinstance(handle.inputs, tuple) else (tuple(handle.inputs) if isinstance(handle.inputs, list) else (handle.inputs,))
-      self.blocks[idx] = QueueBlock(handle.name, start, len(self.ops), inp, out, parent)
 
   def _exec_offline(self, kp: Any, reads: Sequence[Any], writes: Sequence[Any], *, timed: bool = False):
     self._offline = True
@@ -792,7 +717,7 @@ class Queue:
         out_ops.append(replace(op, payload=(op.payload[0], [(to_addr(b), ids) for b, ids in op.payload[1]])))
       else: out_ops.append(replace(op, payload=tuple(to_addr(x) for x in op.payload)))
     refs = {id(a): a for a in arenas} | {id(r): r for m in self._refs.values() if id(r := m.root) not in root_slots and r.space != "pending"}
-    return CompiledQueue(out_ops, refs.values(), arena_bytes=arena_bytes, kernels=self._kernels, blocks=self.blocks)
+    return CompiledQueue(out_ops, refs.values(), arena_bytes=arena_bytes, kernels=self._kernels)
 
   def run(self, patches: dict[str, Any] | None = None, *, wait: bool = True) -> None:
     """Compile (on first call) and execute this queue with optional runtime `patches`."""

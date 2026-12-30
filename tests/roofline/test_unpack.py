@@ -106,13 +106,8 @@ def test_unpack_pitch_and_widen_mad(card):
 
 @hw
 def test_unpack_movb2d_and_fpu_bcast(card):
-  """Unpacker 1 (SrcB) -> MOVB2D -> Dst32b plain widen & hardware row/col/scalar broadcasts."""
+  """Unpacker 1 (SrcB) -> MOVB2D -> Dst32b hardware row/col/scalar broadcasts."""
   x4 = np.random.default_rng(277).integers(-8, 9, (4, 16, 16)).astype(np.float32) / 4
-  for dt, lim in ((dtypes.bf16, 19.5), (dtypes.f16, 132.0), (dtypes.fp8e4m3, 132.0), (dtypes.bfp8, 19.0), (dtypes.bfp4, 19.0)):
-    data, ref = encode_dtype(x4, dt, group=4)
-    profile(card, f"movb2d plain {dt.name} 4f", reload, dt, (data,), ref, 4096,
-            Steady(max(4 * dtype_face_bytes(dt) / L1_BW, 16.0), lim), via_srcb=True)
-
   for name, dt, raw_in, fn, ref, floor, lim in [
     ("movb2d bcast row bf16", dtypes.bf16, x4, lambda v: v.bcast(row=7), np.broadcast_to(x4[:, 7:8, :], x4.shape), 16.0, 19.5),
     ("movb2d bcast col bf16", dtypes.bf16, x4, lambda v: v.bcast(col=0), np.broadcast_to(x4[..., :1], x4.shape), 16.0, 19.5),

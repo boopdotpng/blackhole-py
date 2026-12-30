@@ -53,7 +53,7 @@ from infserver.models.qwen3_8_27b.kernels import (
   make_swiglu_gu,
   rope_tables,
 )
-from infserver.sampler import make_rng, sample_token
+from infserver.sampler import make_rng
 
 
 class Qwen3_8_27B:
@@ -443,7 +443,7 @@ class Qwen3_8_27B:
     )
     rng = make_rng(seed)
 
-    from tinybh.x280 import X280Sampler
+    from infserver.x280 import X280Sampler
 
     tok_p = Param("tok", "i", bounds=(0, VOCAB - 1))
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))

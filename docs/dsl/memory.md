@@ -28,7 +28,6 @@ Memory handles inside a kernel `Graph` are either **`DRAM`** (shared across all 
         - exchange
         - l1_copy
         - remote_read
-        - route
         - scalar
         - store_l1
         - view
@@ -37,23 +36,22 @@ Memory handles inside a kernel `Graph` are either **`DRAM`** (shared across all 
 
 ## Common Handle Properties (`Value`)
 
-Available on all `DRAM`, `L1`, and `Math` handles inside a `Graph`.
+Available on all `DRAM`, `L1`, and `Math` handles inside a `Graph` (forwarded from their underlying `MemRef`).
 
-::: tinybh.compiler.dsl.Value
-    options:
-      members:
-        - shape
-        - dtype
-        - tiles
-        - rows
-        - face
-        - faces
-        - nbytes
-        - valid
-        - row_major
-        - space
-        - offset
-        - pitch
-        - row_pitch
-        - block
-        - signature
+| Property | Description |
+|---|---|
+| `shape` | Logical element shape `(..., H, W)`. |
+| `dtype` | Element `DType`. |
+| `tiles` | Tile/face grid dimensions. |
+| `rows` | Hardware face height (`1`, `2`, `4`, `8`, or `16`). |
+| `face` | Single hardware face shape `(rows, 16)`. |
+| `faces` | Total number of faces. |
+| `nbytes` | Total byte footprint in storage. |
+| `valid` | Optional unpadded valid `(rows, cols)` extent. |
+| `row_major` | `True` for row-major layout. |
+| `space` | Storage space (`'DRAM'`, `'L1'`, `'Dst'`, or `'Free'`). |
+| `offset` | Symbolic face offset relative to the base allocation. |
+| `pitch` | Face stride between consecutive sliced elements. |
+| `row_pitch` | Row stride in faces for pitched 2D DRAM slices (`0` if contiguous). |
+| `block` | Optional logical `(H, W)` block shape. |
+| `signature` | Layout/type compatibility signature tuple. |

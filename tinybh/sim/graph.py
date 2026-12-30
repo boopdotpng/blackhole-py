@@ -3,19 +3,16 @@ from __future__ import annotations
 from math import ceil, log2
 import numpy as np
 from ..compiler.ir import (
-  MATH, PACK, ROLES, TX, UNPACK, Barrier, Base, Gather, Multicast, Pop, Port, Push, Region, RemoteRead, Route, Send, Store,
+  MATH, PACK, ROLES, TX, UNPACK, Barrier, Base, Gather, Multicast, Region, RemoteRead, Send, Store,
   load_refs, op_load_refs,
 )
 from ..compiler.lower import InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, Sync, WidenPlan, ZeroAccPlan, _sem_bound
 from tinygrad.dtype import dtypes
 from ..runtime.abi import DATA_BASE
 
-# Preserve the feature scale used to train the shipped weights.
-_TRAINING_WORKERS = 138.0
-
 COMM_KINDS = (
   "DRAM_READ", "DRAM_WRITE", "DRAM_MCAST", "L1_COPY",
-  "L1_MCAST", "SEND", "GATHER", "REMOTE_READ", "BARRIER", "ROUTE", "PUSH", "POP", "EXCHANGE",
+  "L1_MCAST", "SEND", "GATHER", "REMOTE_READ", "BARRIER", "EXCHANGE",
 )
 KINDS = COMM_KINDS + (
   "UNPACK", "FPU", "WIDEN", "ZEROACC", "MAP", "REDUCE", "BCAST", "SHUFFLE", "STACK", "SPLAT", "PACK",
@@ -25,11 +22,11 @@ NUM_COMM_KINDS = len(COMM_KINDS)
 KIND_IDX = {k: i for i, k in enumerate(KINDS)}
 SPACE_IDX = {s: i for i, s in enumerate(("DRAM", "L1", "Dst", "A", "B"))}
 REASON_IDX = {r: i for i, r in enumerate(("dataflow", "ring_credit", "Dst", "Dst release", "alias", "branch reuse", "arrive", "release"))}
-NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = 5, 174, 2, 25, 5
+NUM_RELS, NODE_DIM, EDGE_DIM, GLOBAL_DIM, WEIGHT_DIM = 5, 171, 2, 25, 5
 
 _INST_GROUPS = {
   "MVMUL": 0, "ELWADD": 1, "ELWSUB": 1, "ELWMUL": 1, "GAPOOL": 1, "GMPOOL": 1,
-  "MOVA2D": 2, "MOVB2D": 2, "MOVD2A": 2, "MOVD2B": 2, "MOVB2A": 2, "TRNSPSRCB": 2,
+  "MOVA2D": 2, "MOVB2D": 2, "MOVB2A": 2, "TRNSPSRCB": 2,
   "ZEROACC": 3, "ZEROSRC": 3, "UNPACR": 4, "UNPACR_NOP": 4, "PACR": 5,
   "SFPLOAD": 6, "SFPSTORE": 6, "SFPLOADI": 6,
   "SFPMAD": 7, "SFPADD": 7, "SFPMUL": 7, "SFPMULI": 7, "SFPADDI": 7,
@@ -44,7 +41,7 @@ _BIN_OPS = {
 }
 _DTYPE_IDX = {dtypes.f32: 0, dtypes.tf32: 0, dtypes.bf16: 1, dtypes.f16: 2, dtypes.bfp8: 3, dtypes.bfp4: 4, **{d: 5 for d in dtypes.fp8s}}
 _COMM_TYPES = {Multicast: "L1_MCAST", Send: "SEND", Gather: "GATHER", RemoteRead: "REMOTE_READ",
-               Barrier: "BARRIER", Route: "ROUTE", Push: "PUSH", Pop: "POP"}
+               Barrier: "BARRIER"}
 
 def scale(x: float) -> float:
   """Compress a nonnegative scalar `x` with `log2(1 + x) / 8` for GNN input normalization."""
@@ -265,7 +262,7 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
              scale(rows_2d), is_64b, is_pg, crosses, float(fused_post)], p_local, p_chip if noc_id < 0.5 else 0.0, p_chip if noc_id >= 0.5 else 0.0)
 
   plan = o.arg
-  bytes_call = plan.buffers(o)[1].nbytes if isinstance(plan, Port) else (0 if kind == "BARRIER" else (o.src[0].nbytes if o.src else 0))
+  bytes_call = o.src[0].nbytes if o.src and kind != "BARRIER" else 0
   uniq_frac, max_per_line, dist_rx, dist_ry = 0.0, 0, 0, 0
   if kind == "L1_MCAST" and isinstance(plan, Multicast):
     ld = _eval_vec(plan.leader, n_cores, rows, idx0, param_env)
@@ -292,16 +289,6 @@ def _noc_features(o, kind: str, p, active_mask: np.ndarray, param_env: dict[int,
     peers_arr = pr[mask] if (pr is not None and np.any(mask)) else np.array([plan.peers.vmax], dtype=np.int64)
     num_senders, peers_max, delivered, noc_id = int(mask.sum()), (int(peers_arr.max()) if len(peers_arr) else 0), 0, 1.0
     p_local, p_noc0, p_noc1 = 120.0 + 4.0 * peers_max, 0.0, 4.0 * peers_max
-  elif kind == "ROUTE" and isinstance(plan, Route):
-    ev = _eval_vec(plan.valid, n_cores, rows, idx0, param_env)
-    num_senders = int((active_mask & (ev != 0) if ev is not None else active_mask).sum())
-    peers_max, delivered, noc_id = plan.capacity, num_senders * bytes_call, 1.0
-    p_local, p_noc0, p_noc1 = 240.0 + 8.0 * peers_max + bytes_call / 63.0, 0.0, (num_senders * bytes_call) / 63.0
-  elif kind in ("PUSH", "POP") and isinstance(plan, Port):
-    num_senders, peers_max, delivered = int(active_mask.sum()), plan.depth, int(active_mask.sum()) * bytes_call
-    dist_rx, dist_ry, noc_id = len(plan.sources), len(plan.targets), (1.0 if kind == "PUSH" else 0.0)
-    p_local = 120.0 + bytes_call / 63.0
-    p_noc0, p_noc1 = (bytes_call / 61.0, 0.0) if kind == "POP" else (0.0, bytes_call / 63.0)
   elif kind == "EXCHANGE":
     num_senders, peers_max, delivered, noc_id = int(active_mask.sum()), 1, int(active_mask.sum()) * bytes_call, 1.0
     p_local, p_noc0, p_noc1 = 10000.0 + delivered / 60.0, 0.0, delivered / 60.0
@@ -376,13 +363,13 @@ def encode(p, *, params: dict[str, int] | None = None):
       sync_feats[s.src] = sync_feats[5 + s.dst] = 1.0
       if s.reason in REASON_IDX: sync_feats[10 + REASON_IDX[s.reason]] = 1.0
       sync_feats[18:21] = [scale(s.credits), float(s.credits == 0), float(sync_is_sem[o.id])]
-    feat = [*kind_oh, *role_oh, scale(p.cores), p.cores / _TRAINING_WORKERS, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
+    feat = [*kind_oh, *role_oh, scale(p.cores), p.cores / p.grid.workers, scale(trips_max), scale(trips_mean), float(active_mask.mean()),
             scale(trips_mean * p.cores), scale(n), i / n, scale(len(o.scope)), scale(own_vmax), scale(own_vmin),
             float(o.kind == "RANGE" and own_vmin < own_vmax), float(o.kind == "RANGE" and isinstance(o.arg, Region) and o.arg.test is not None),
             scale(len(o.arg.scalars) if isinstance(o.arg, Region) else 0), scale(len(o.dst)), *inst_feats,
             *_ref_features(o.dst, p.placement, is_src=False), *_ref_features(o.src, p.placement, is_src=True), *noc_feats, *sync_feats,
             scale(prior_loc), scale(prior_noc0), scale(prior_noc1), scale(p_loc_tot), scale(p_noc0_tot + p_noc1_tot)]
-    nodes[i, : len(feat)] = feat
+    nodes[i] = feat
   edges, efeats = [], []
   def add_edge(dst: int, rel: int, src: int, f0: float = 0.0, f1: float = 0.0):
     if dst != src: edges.append((dst, rel, src)); efeats.append((f0, f1))
@@ -433,7 +420,7 @@ def encode(p, *, params: dict[str, int] | None = None):
       for span in l1_spans: last_l1_slot[span] = i
   l1_end = max((s.end for s in p.placement.values() if s.output is None and s.at >= DATA_BASE), default=DATA_BASE)
   globals_vec = np.array([
-    scale(p.cores), p.cores / _TRAINING_WORKERS, scale(n), float(traffic[0] > traffic[1]), scale(traffic[0]), scale(traffic[1]),
+    scale(p.cores), p.cores / p.grid.workers, scale(n), float(traffic[0] > traffic[1]), scale(traffic[0]), scale(traffic[1]),
     scale(total_dram_read), scale(total_dram_write), scale(l1_end - DATA_BASE), scale(num_syncs), scale(num_hw_sems),
     scale(num_l1_counters), float(num_l1_counters > 0), scale(total_issued[0]), scale(total_issued[1]), scale(total_issued[2]),
     float(ex_rounds > 0), scale(ex_rounds), scale(ex_bytes_total), has_l1_scalar,

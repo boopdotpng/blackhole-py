@@ -52,7 +52,6 @@ b_spec = bh.Buffer((8, 16, 16), dtypes.bf16)
 
 print(matmul_silu.lower(a_spec, b_spec, to="place").summary())
 print(matmul_silu.precision(a_spec, b_spec))
-print(f"predicted cycles: {matmul_silu.cycles(a_spec, b_spec):.0f}")
 ```
 
 ## 3. Capturing Multi-Kernel Models with `@bh.jit` and `NULL=1`

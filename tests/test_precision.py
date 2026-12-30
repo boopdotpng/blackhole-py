@@ -97,7 +97,7 @@ def test_l1_acc_quirks_and_chaining():
   assert [(o.intermediate, o.acc_steps) for o in rep_chain.ops if o.unit == "l1_acc"] == [(True, 3), (False, 1)]
 
 
-def test_sfpu_fast_stoch_lut6_fpu_red_and_movd2src():
+def test_sfpu_fast_stoch_lut6_fpu_red():
   @bh.kernel(cores=1)
   def fast_ops(g, x):
     d = x.read()
@@ -123,15 +123,6 @@ def test_sfpu_fast_stoch_lut6_fpu_red_and_movd2src():
   for dt in (dtypes.bf16, dtypes.bfp4):
     rep = bh.verify.precision.analyze(fpu_red, bh.Buffer((4, 16, 16), dt))
     assert rep.bits_off == 0.0 and any(o.kind.startswith("gmpool") for o in rep.ops) and any(o.kind.startswith("sum_rows") for o in rep.ops)
-
-  rep_mm = bh.verify.precision.analyze(
-    bh.kernel(lambda g, q, k, v: q.read().matmul(k.read(), fidelity=4).exp2().to_src().matmul(v.read(), fidelity=4).pack(dtypes.f32), cores=1),
-    _TILE_BF16, _TILE_BF16, _TILE_BF16)
-  assert {q.code: q for q in rep_mm.quirks}["movd2src_f32_to_tf32_trunc"].severity == "info" and rep_mm.bits_off == 0.0
-  rep_add = bh.verify.precision.analyze(
-    bh.kernel(lambda g, a, b: (a.read() + 1.0).to_src().elwadd(b.read()).pack(dtypes.f32), cores=1), _TILE_BF16, _TILE_BF16)
-  assert next(q for q in rep_add.quirks if q.code == "movd2src_f32_to_tf32_trunc").severity == "loss"
-  assert rep_add.bits_off == pytest.approx(14.0, abs=1e-5)
 
 
 def test_queue_offline_precision_and_verify_gates():

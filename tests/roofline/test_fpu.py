@@ -4,7 +4,6 @@ from __future__ import annotations
 import itertools
 from math import ceil
 
-import ml_dtypes
 import numpy as np
 import pytest
 
@@ -218,47 +217,6 @@ def test_fpu_reduce_gmpool_and_sum_rows(card):
 
 
 @hw
-def test_fpu_movd2src(card):
-  """MOVD2A / MOVD2B (.to_src()): Dst -> SrcA/SrcB FPU ops with zero L1 round-trip."""
-  rng = np.random.default_rng(409)
-  q, k, v = (rng.uniform(-1.0, 1.0, (2, 16, 16)).astype(np.float32) for _ in range(3))
-  q_bf, k_bf, v_bf = (a.astype(ml_dtypes.bfloat16).astype(np.float32) for a in (q, k, v))
-
-  def movd2b_mm(g, x, y, *, trips):
-    p = x + 0.5
-    for _, c in g.loop(trips, carry=dict(acc=bh.zeros((2, 2, 16, 16)))):
-      c.next(acc=c.acc + p.to_src().matmul(y, fidelity=4))
-    return c.acc.pack()
-  p_ref = ((q + 0.5).view(np.uint32) & np.uint32(0xFFFFE000)).view(np.float32)
-  mm_ref = np.einsum("mik,nkj->mnij", p_ref, v_bf)
-  profile(card, "movd2b p.to_src() @ v", movd2b_mm, (dtypes.f32, dtypes.bf16), (q, v),
-          lambda n: lambda got: np.testing.assert_allclose(got, mm_ref * n, rtol=3e-3, atol=max(3e-3, 3e-3 * n)),
-          1024, Steady(32.0, 52.0))
-
-  def movd2a_mm(g, x, y, *, trips):
-    kr = y + 0.25
-    for _, c in g.loop(trips, carry=dict(acc=bh.zeros((2, 2, 16, 16)))):
-      c.next(acc=c.acc + x.matmul(kr.to_src(), fidelity=4))
-    return c.acc.pack()
-  k_ref = ((k + 0.25).view(np.uint32) & np.uint32(0xFFFFE000)).view(np.float32)
-  mm_a_ref = np.einsum("mik,nkj->mnij", q_bf, k_ref)
-  profile(card, "movd2a q @ k.to_src()", movd2a_mm, (dtypes.bf16, dtypes.f32), (q, k),
-          lambda n: lambda got: np.testing.assert_allclose(got, mm_a_ref * n, rtol=3e-3, atol=max(3e-3, 3e-3 * n)),
-          1024, Steady(32.0, 52.0))
-
-  outs = run_l1(card, lambda g, ql, kl, vl: (
-    ((ql[0] @ kl[0].T).exp2().to_src() @ vl[0]).pack(),
-    ((ql[0] + 0.5).to_src() @ (vl[0] - 0.25).to_src()).pack(),
-    (ql + 0.5).to_src().elwmul(vl).pack(),
-    ql.elwadd((vl[:1] * 2.0).to_src().bcast_src(row=0)).pack(),
-    (ql + 1.0).to_src().elwsub((vl - 1.0).to_src()).pack(),
-  ), (q, k, v), dtypes.bf16)
-  refs = (np.exp2(q_bf[0] @ k_bf[0].T) @ v_bf[0], (q_bf[0] + 0.5) @ (v_bf[0] - 0.25),
-          (q_bf + 0.5) * v_bf, q_bf + (v_bf[:1, :1, :] * 2.0), (q_bf + 1.0) - (v_bf - 1.0))
-  for got, ref in zip(outs, refs, strict=True): np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
-
-
-@hw
 @pytest.mark.parametrize("height,m,n,phases", [
   *((h, 4, 4, p) for h in (1, 2, 8, 16) for p in range(1, 5)),
   *((16, 1, 1, p) for p in range(1, 5)),
@@ -427,10 +385,8 @@ def test_new_fpu_primitives_codegen():
   t4_bf, t1_bf = bh.Buffer((4, 16, 16), dtypes.bf16, l1=True), bh.Buffer((1, 16, 16), dtypes.bf16, l1=True)
   t4_f32, t4_f16, t4_bfp4 = (bh.Buffer((4, 16, 16), dt, l1=True) for dt in (dtypes.f32, dtypes.f16, dtypes.bfp4))
 
-  p_mb = lower(reload, t4_bf, trips=100, via_srcb=True)
-  assert any(w.op == O.MOVB2D for w in tx(p_mb.assembly[MATH]))
-  assert any(w.op == O.UNPACR and w.unpacker == 1 for w in tx(p_mb.assembly[UNPACK]))
   p_bc_bf = lower(reload, t4_bf, trips=100, load=lambda v: v.bcast(row=0, col=0))
+  assert any(w.op == O.UNPACR and w.unpacker == 1 for w in tx(p_bc_bf.assembly[UNPACK]))
   assert any(w.op == O.MOVB2D and w.mode == 3 for w in tx(p_bc_bf.assembly[MATH]))
   assert not any(w.op == O.MOVB2D for w in tx(lower(reload, t4_f32, trips=100, load=lambda v: v.bcast(row=0, col=0)).assembly[MATH]))
 
@@ -455,11 +411,6 @@ def test_new_fpu_primitives_codegen():
   assert sum(w.op == O.MVMUL for w in tx(lower(lambda g, x: x.sum(over=bh.rows).pack(), t4_bfp4).assembly[MATH])) == 4
   assert not any(w.op == O.MVMUL for w in tx(lower(lambda g, x: x.sum(over=bh.rows).pack(), t4_f32).assembly[MATH]))
 
-  p_d2s = lower(lambda g, q, k, v: ((q @ k).exp2().to_src() @ (v + 1.0).to_src()).pack(), t1_bf, t1_bf, t1_bf)
-  m_words = tx(p_d2s.assembly[MATH])
-  assert any(w.op == O.MOVD2B for w in m_words) and any(w.op == O.MOVD2A for w in m_words)
-  assert {tt.STALLWAIT(stall=tt.Stall.MATH, wait=tt.Wait.SRCB_VLD), tt.STALLWAIT(stall=tt.Stall.MATH, wait=tt.Wait.SRCA_VLD)} <= set(m_words)
-  assert sum(w.op == O.UNPACR_NOP and w.fill_neg_inf == 0 for w in tx(p_d2s.assembly[UNPACK])) == 2
-  for prog in (p_mb, p_bc_bf, p_gp, p_sb, p_d2s):
+  for prog in (p_bc_bf, p_gp, p_sb):
     nodes, _, _, _, _, gvec = sim_encode(prog)
     assert np.all(np.isfinite(nodes)) and np.all(np.isfinite(gvec))

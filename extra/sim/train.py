@@ -293,7 +293,7 @@ def train(rows: list[dict], args):
   model = CycleModel(hidden=args.width, depth=args.depth, rel_dim=args.rel_dim)
   n_params = sum(p.numel() for p in model.parameters())
   print(
-    f"BHGRAPH6 params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc} holdout_models={holdout_models}",
+    f"BHGRAPH7 params={n_params} hidden={model.hidden} depth={model.depth} rel_dim={model.rel_dim} train={len(train_ids)} pmc={n_pmc} holdout_models={holdout_models}",
     flush=True,
   )
 

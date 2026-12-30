@@ -1,6 +1,6 @@
 # Cycle Simulator (`bh.sim`)
 
-`tinybh.sim` runs a trained GNN (backed by a compiled C++ shared library `libpredict.so`) over a kernel's Stage-3 (`place`) IR to predict P150 Blackhole device cycles offline — typically within **1–2% average error** on single kernels and full multi-layer models.
+`tinybh.sim` runs a trained GNN (backed by a compiled C++ shared library `libpredict.so`) over a kernel's Stage-3 (`place`) IR to predict P150 Blackhole device cycles offline. The encoder uses BHGRAPH7. Cycle predictions require retrained weights at `tinybh/sim/data/p150_bhgraph7.bin`.
 
 Most users call `kernel.cycles(*specs, params=...)`, `queue.cycles()`, or `model.decode.cycles()` directly.
 

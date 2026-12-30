@@ -1,7 +1,6 @@
-"""Offline compiler invariants, compile-time error rejections, lowering passes, and UIR tests."""
+"""Offline compiler invariants, compile-time error rejections, and lowering passes."""
 from __future__ import annotations
 
-import struct
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -11,14 +10,13 @@ import tinybh as bh
 import tinybh.raw as bh_raw
 from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
-from tinybh.compiler import dsl as authored_ir, sfpu as sf
+from tinybh.compiler import dsl as authored_ir
 from tinybh.compiler.dsl import Graph
 from tinybh.compiler.trace import lower_authored
 from tinybh.compiler.emit import Emitter, check_words
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Lanes, MemRef, Row, Scalar, TX, Val, alu, load_refs, node, op_load_refs, param, val
 from tinybh.compiler.lower import pack_plan, pass_cost
 from tinybh.compiler.sfpu import SFPUError
-from tinybh.compiler.uir import print_uir
 from tinybh.runtime import Card, P100A, P150, Queue, cluster, get_card
 from tinybh.runtime.card import Mem
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
@@ -44,8 +42,8 @@ def _add(g, x, y):
 
 def _roundtrip(kernel):
   tr = kernel.lower(to="trace")
-  text = print_uir(tr, origins=False)
-  assert print_uir(lower_authored(kernel.authored), origins=False) == text
+  text = tr.summary()
+  assert lower_authored(kernel.authored).summary() == text
   return text
 
 
@@ -128,6 +126,17 @@ class TestCompiler:
       return out
     with patch.object(Val, "evaluate", side_effect=AssertionError):
       assert len(transpose.lower(bh.Buffer((4, 4, 16, 16))).ops) == len(transpose.lower(bh.Buffer((1024, 1024, 16, 16))).ops)
+
+  def test_loop_l1_scratch_sync(self):
+    @bh.kernel(cores=1)
+    def stage(g, x):
+      tmp, out = g.l1(x), g.dram(x)
+      for i in g.loop(3):
+        (x[i].read() + 1).pack(to=tmp[i])
+        out[i] = tmp[i]
+      return out
+    p = stage.lower(bh.Buffer((3, 16, 16)), to="streams")
+    assert {(PACK, NCRISC), (NCRISC, PACK)} <= {(o.arg.src, o.arg.dst) for o in p.ops if o.kind == "SYNC"}
 
   def test_scalar_region_inputs_and_frontend_invariants(self):
     p = bh.kernel(lambda g, x, y: x.read().scalar().where(y + 1., y).pack(), cores=1).lower(
@@ -512,42 +521,7 @@ class TestCompiler:
       with pytest.raises(ValueError, match=rf"test_lowering\.py:\d+: .*{msg}"):
         replace(pt, ops=tuple(replace(o, id=i) for i, o in enumerate(ops))).lower("select")
 
-  def test_channel_and_peer_negative_checks(self):
-    @bh.kernel(cores=4)
-    def pipe(g, x):
-      out, middle = g.dram(x), g.core[1:3]
-      feed, done = g.channel((16, 16), x.dtype, depth=3, src=0, dst=middle), g.channel((16, 16), x.dtype, depth=3, src=middle, dst=3)
-      with g.role(0):
-        for i in g.loop(x.shape[0]): feed.push(x[i].read(), to=1 + i % 2)
-      with g.role(middle) as rank:
-        for i in g.loop(x.shape[0] // 2): done.push((feed.pop() + bh.splat(rank, (16, 16)).cast(dtypes.f32)).pack())
-      with g.role(3):
-        for i in g.loop(x.shape[0]): out[i] = done.pop(from_=1 + i % 2)
-      return out
-    with pytest.raises(ValueError, match="unmatched"): pipe.lower(bh.Buffer((51, 16, 16)))
-
-    def broken_chan(g, x, *, how):
-      y = g.dram(x)
-      if how == "dynamic": p = g.param("p", 0, 2)
-      a = g.channel((16, 16), depth=1, src=0, dst=1)
-      b = g.channel((16, 16), depth=1, src=1 if how == "cycle" else 0, dst=0 if how == "cycle" else 1)
-      with g.role(0):
-        data = x.read()
-        a.push(data, to=0 if how == "peer" else None)
-        if how == "order": a.push(data)
-        if how == "dynamic":
-          with g.when(p): a.push(data)
-        b.push(data)
-      with g.role(1):
-        b.pop()
-        y[...] = a.pop()
-        if how == "order": a.pop()
-      return y
-    for how, exc, err in (("cycle", ValueError, "cyclic"), ("order", ValueError, "deadlock"),
-                          ("peer", ValueError, "roles"), ("dynamic", ValueError, "static"), ("dtype", TypeError, "dtype")):
-      with pytest.raises(exc, match=err):
-        bh.kernel(broken_chan, cores=2, how=how).lower(bh.Buffer((16, 16), dtypes.bf16 if how == "dtype" else dtypes.f32))
-
+  def test_peer_negative_checks(self):
     def bad_peer(g, x, *, how):
       w = g.l1((16, 16), shared=True)
       w[...] = x.read()
@@ -557,27 +531,8 @@ class TestCompiler:
     for how, err in (("read-only", "read-only"), ("unpublished", "published"), ("outside", "inside")):
       with pytest.raises(ValueError, match=err): bh.kernel(bad_peer, cores=4, how=how).lower(bh.Buffer((16, 16)))
 
-  def test_print_uir_options_literals_and_inf(self):
-    p = _activate.lower(*_act_args(7), to="trace")
-    moved = replace(p, ops=tuple(replace(o, origin="/other/kernel.py:42" if o.id else "generated") for o in p.ops))
-    assert print_uir(p) != print_uir(moved)
-    text = print_uir(p, origins=False)
-    assert text == print_uir(moved, origins=False) and "source " not in text and "@" not in text
-    with pytest.raises(ValueError, match="trace"): print_uir(p.lower("select"))
-    op = next(o for o in p.ops if isinstance(o.arg, Lanes) and not isinstance(o.arg.fn, str))
-    inf_val = sf.LConst(struct.unpack(">f", (0x7F800000).to_bytes(4, "big"))[0])
-    assert print_uir(replace(p, ops=tuple(replace(op, arg=Lanes(inf_val, True)) if o is op else o for o in p.ops)))
-
-    @bh.kernel(cores=1)
-    def masked_r6(g, x):
-      o = g.dram((32, 32), dtypes.bf16)
-      o[...] = (x.read() * (1 / 127) + 0.1).pack(dtypes.bf16, relu=6.0, mask=(19, 25))
-      return o
-    uir = print_uir(masked_r6.lower(bh.Buffer((32, 32), dtypes.f32), to="trace"))
-    for tok in ("f32(1/127)", "f32(0.1)", "relu=6.0", "mask=(19, 25)"): assert tok in uir
-
-  def test_lean_metadata_peer_xy_hints_blocks_and_queue_bufs(self):
-    from tinybh.compiler.ir import LoopHint, RemoteRead, Route, ShardHint
+  def test_lean_metadata_peer_xy_hints_and_queue_bufs(self):
+    from tinybh.compiler.ir import LoopHint, RemoteRead, ShardHint
     from tinybh.runtime.grid import P150
 
     @bh.kernel(cores=4)
@@ -597,16 +552,15 @@ class TestCompiler:
     assert bh.verify.check(rr_shard, lambda x: x.roll(-1, dims=0) + x, bh.Buffer((4, 16, 16), dtypes.bf16))
 
     @bh.kernel(cores=4)
-    def route_and_loop_hint(g, x):
-      routed, _ = x[g.core.id].read().route(to_core=g.core.id, capacity=1)
-      for _, s in g.loop(2, carry=dict(acc=bh.zeros((16, 16))), hint=("sum", ("acc",))): s.next(acc=s.acc + routed[0])
+    def loop_hint(g, x):
+      tile = x[g.core.id].read()
+      for _, s in g.loop(2, carry=dict(acc=bh.zeros((16, 16))), hint=("sum", ("acc",))): s.next(acc=s.acc + tile)
       o = g.dram((4, 16, 16), dtypes.bf16)
       o[g.core.id] = s.acc.pack(dtypes.bf16)
       return o
 
-    pr = route_and_loop_hint.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
+    pr = loop_hint.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
     pr_by_id = {o.id: o for o in pr.ops}
-    assert len(next(o.arg for o in pr.ops if isinstance(o.arg, Route)).peer_xy) == 2
     assert any(isinstance(h, LoopHint) and h.kind == "sum" and h.payload == ("acc",) and pr_by_id[h.opener].kind == "RANGE" for h in pr.hints)
 
     @bh.kernel(cores=4)
@@ -616,10 +570,6 @@ class TestCompiler:
       return o
 
     q, a, c = Queue(grid=P150), bh.Buffer((4, 16, 16), dtypes.bf16), bh.Buffer((4, 16, 16), dtypes.bf16)
-    with q.block("layer0", inputs=(a,)) as blk:
-      b = add1.enqueue(q, a)
-      q.copy(c, b)
-      blk.outputs = (c,)
-    assert len(q.blocks) == 1
-    assert (q.blocks[0].name, q.blocks[0].start, q.blocks[0].stop, q.blocks[0].inputs, q.blocks[0].outputs) == ("layer0", 0, 2, (a,), (c,))
+    b = add1.enqueue(q, a)
+    q.copy(c, b)
     assert (q.ops[0].buf_reads, q.ops[0].buf_writes, q.ops[1].kind, q.ops[1].buf_reads, q.ops[1].buf_writes) == ((a,), (b,), "copy_local", (b,), (c,))

@@ -98,14 +98,13 @@ def _unpack_bfp(raw:np.ndarray, dt:DType, group:int) -> np.ndarray:
   flat = a.reshape(nfaces // group, group * out_rows * 16)
   e = flat[:, :group * 16].reshape(nfaces // group, group, 16, 1).astype(np.int32)
   m_raw = flat[:, group * 16:]
-  if mag_bits == 7:
-    m = m_raw.reshape(nfaces // group, group, 16, 16)
-    val = np.where((m & 0x80) != 0, -1.0, 1.0).astype(np.float32) * (m & 0x7F).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - 6)
+  if mag_bits == 7: m = m_raw.reshape(nfaces // group, group, 16, 16)
   else:
     mp = m_raw.reshape(nfaces // group, group, 16, 8)
     m = np.empty((nfaces // group, group, 16, 16), dtype=np.uint8)
     m[..., 0::2], m[..., 1::2] = mp & 0xF, (mp >> 4) & 0xF
-    val = np.where((m & 0x8) != 0, -1.0, 1.0).astype(np.float32) * (m & 0x7).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - 2)
+  sbit, mmask = 1 << mag_bits, (1 << mag_bits) - 1
+  val = np.where((m & sbit) != 0, -1.0, 1.0).astype(np.float32) * (m & mmask).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - (mag_bits - 1))
   return np.ascontiguousarray(val.reshape(*prefix, 16, 16))
 
 def _host_array(a, dtype=None):
@@ -358,45 +357,30 @@ class Buffer:
     """Convert a host NumPy array into device-ordered storage bytes (tilizing/padding or BFP-packing) and its descriptor."""
     raw_in = np.ascontiguousarray(arr)
     target_dt = dtype or getattr(shape, "dtype", None)
-    if target_dt in dtypes.bfps and (raw_in.dtype.kind == "f" or raw_in.dtype in _ML_TO_DT):
-      if layout is ROW_MAJOR: raise ValueError("BFP requires TILED 16x16 faces")
-      if shape is not None and face is not None: raise ValueError("include height and width in shape")
-      arr_f32 = raw_in.astype(np.float32, copy=False)
-      valid, blk = None, None
-      if tilize:
-        if shape is not None or arr_f32.ndim < 2: raise ValueError("tilize requires dense matrices without a physical shape override")
-        h, w = arr_f32.shape[-2:]
-        _norm_face(face, TILED, target_dt)
-        nr, nc = (h + 15) // 16, (w + 15) // 16
-        exact, blk = (h, w) == (nr * 16, nc * 16), (nr * 16, nc * 16)
-        shape, face = (arr_f32.shape, None) if exact else ((*arr_f32.shape[:-2], nr, nc), (16, 16))
-        if not exact:
-          valid = (h, w)
-          arr_f32 = np.pad(arr_f32, [(0, 0)] * (arr_f32.ndim - 2) + [(0, nr * 16 - h), (0, nc * 16 - w)])
-        faces = np.ascontiguousarray(arr_f32.reshape(*arr_f32.shape[:-2], nr, 16, nc, 16).swapaxes(-3, -2))
-      else:
-        if arr_f32.ndim < 2 or arr_f32.shape[-2:] != (16, 16): raise ValueError(f"expected trailing (16, 16) faces, got {arr_f32.shape}")
-        faces, shape = arr_f32, arr_f32.shape if shape is None else shape
-      s = _resolve_spec(shape, target_dt, TILED, face, AddrSpace.GLOBAL)
-      if valid: s = s.replace(valid=valid)
-      packed = _pack_bfp(faces, target_dt, _bfp_group(blk or s.block, group))
-      return packed.reshape(s.storage_shape), s
-    arr, dtype = _host_array(raw_in, target_dt)
-    valid = None
+    bfp_float = target_dt in dtypes.bfps and (raw_in.dtype.kind == "f" or raw_in.dtype in _ML_TO_DT)
     if shape is not None and face is not None: raise ValueError("include height and width in shape")
+    if bfp_float:
+      if layout is ROW_MAJOR: raise ValueError("BFP requires TILED 16x16 faces")
+      arr, dtype = raw_in.astype(np.float32, copy=False), target_dt
+    else:
+      arr, dtype = _host_array(raw_in, target_dt)
+    valid, blk = None, None
     if tilize:
-      if layout is ROW_MAJOR or shape is not None or arr.ndim < 1 or dtype in dtypes.bfps:
+      if layout is ROW_MAJOR or shape is not None or arr.ndim < (2 if bfp_float else 1) or (not bfp_float and dtype in dtypes.bfps):
         raise ValueError("tilize requires dense matrices/vectors without a physical shape override")
       if arr.ndim == 1: arr = arr[None, :]
       h, w = arr.shape[-2:]
-      fh, fw = _norm_face(h if face is None and h in FACE_ROWS else face, TILED, dtype)  # type: ignore[misc]
+      fh, fw = _norm_face(face if (bfp_float or face is not None or h not in FACE_ROWS) else h, TILED, dtype)  # type: ignore[misc]
       nr, nc = (h + fh - 1) // fh, (w + fw - 1) // fw
-      exact = (h, w) == (nr * fh, nc * fw)
+      exact, blk = (h, w) == (nr * fh, nc * fw), (nr * fh, nc * fw)
       shape, layout, face = (arr.shape, TILED, None) if exact and fh == min(h, 16) else ((*arr.shape[:-2], nr, nc), TILED, (fh, fw))
       if not exact:
         valid = (h, w)
         arr = np.pad(arr, [(0, 0)] * (arr.ndim - 2) + [(0, nr * fh - h), (0, nc * fw - w)])
       arr = np.ascontiguousarray(arr.reshape(*arr.shape[:-2], nr, fh, nc, fw).swapaxes(-3, -2))
+    elif bfp_float:
+      if arr.ndim < 2 or arr.shape[-2:] != (16, 16): raise ValueError(f"expected trailing (16, 16) faces, got {arr.shape}")
+      layout = TILED
     elif layout is TILED and shape is None:
       if arr.ndim < 2: raise ValueError("TILED array requires trailing face dimensions")
       want = ((17 if dtype is dtypes.bfp8 else 9, 16) if dtype in dtypes.bfps
@@ -406,6 +390,7 @@ class Buffer:
     elif layout is None and shape is None and face is None: layout = ROW_MAJOR
     s = _resolve_spec(arr.shape if shape is None else shape, dtype, layout, face, AddrSpace.GLOBAL)
     if valid: s = s.replace(valid=valid)
+    if bfp_float: return _pack_bfp(arr, dtype, _bfp_group(blk or s.block, group)).reshape(s.storage_shape), s
     if s.nbytes != arr.nbytes: raise ValueError(f"from_numpy: array has {arr.nbytes} B, shape {s.storage_shape} {s.dtype} needs {s.nbytes} B")
     return arr.reshape(s.storage_shape), s
 
@@ -489,47 +474,41 @@ class Buffer:
     return _eager(lambda g: g.shard_l1(src, cards, select, dtype=dtype, layout=layout, face=face, tilize=tilize, group=group))
 
   @classmethod
-  def _make(cls, shape:Shape, dtype:DType | None, device:DeviceLike, layout:Layout | None, l1:bool, cores:CoresLike,
-            fn:Callable[[tuple[int, ...], Any], np.ndarray], group:int | None=None) -> Buffer:
+  def _make(cls, shape:Shape, fn:Callable[[tuple[int, ...], Any], np.ndarray], *,
+            dtype:DType | None=None, device:DeviceLike=0, layout:Layout | None=None,
+            l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
     if isinstance(shape, Buffer): shape, dtype, layout = shape.shape, dtype or shape.dtype, layout or shape.layout
     dims = (shape,) if isinstance(shape, int) else tuple(shape)
     dt, lay = dtype or dtypes.f32, TILED if layout is None else layout
     npdt = np.float32 if dt in (*_ML_FLOAT, *dtypes.bfps) else _DT_TO_NP[dt]  # type: ignore[index]
-    arr = fn(dims, npdt)
-    return cls.from_numpy(arr, dt, device, layout=None if lay is TILED else lay, tilize=lay is TILED, l1=l1, cores=cores, group=group)
+    return cls.from_numpy(fn(dims, npdt), dt, device, layout=None if lay is TILED else lay, tilize=lay is TILED, l1=l1, cores=cores, group=group)
 
   @classmethod
-  def randn(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0,
-            seed:int | None=None, layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+  def randn(cls, *shape:Any, dtype:DType | None=None, seed:int | None=None, **kw:Any) -> Buffer:
     """Create a device buffer filled with standard normal `N(0, 1)` samples (defaults to `TILED` and `dtypes.f32`)."""
     shp, dtype = _shape_dtype(shape, dtype)
-    return cls._make(shp, dtype, device, layout, l1, cores,
-                     lambda d, npdt: np.random.default_rng(seed).standard_normal(d, dtype=np.float32).astype(npdt, copy=False), group)
+    return cls._make(shp, lambda d, npdt: np.random.default_rng(seed).standard_normal(d, dtype=np.float32).astype(npdt, copy=False), dtype=dtype, **kw)
 
   @classmethod
-  def full(cls, *shape:Any, value:Any=None, dtype:DType | None=None, device:DeviceLike=0,
-           layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+  def full(cls, *shape:Any, value:Any=None, dtype:DType | None=None, **kw:Any) -> Buffer:
     """Create a device buffer filled with scalar `value` (defaults to `TILED` and `dtypes.f32`)."""
     shp, dtype = _shape_dtype(shape, dtype)
     if value is None:
       if not isinstance(shp, tuple) or len(shp) < 2: raise TypeError("full() missing required argument 'value'")
       *dims, value = shp
       shp = dims[0] if len(dims) == 1 else tuple(dims)
-    return cls._make(shp, dtype, device, layout, l1, cores, lambda d, npdt: np.full(d, value, dtype=npdt), group)
+    return cls._make(shp, lambda d, npdt: np.full(d, value, dtype=npdt), dtype=dtype, **kw)
 
   @classmethod
-  def ones(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0,
-           layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+  def ones(cls, *shape:Any, **kw:Any) -> Buffer:
     """Create a device buffer filled with ones (defaults to `TILED` and `dtypes.f32`)."""
-    shp, dtype = _shape_dtype(shape, dtype)
-    return cls.full(shp, value=1, dtype=dtype, device=device, layout=layout, l1=l1, cores=cores, group=group)
+    return cls.full(*shape, value=1, **kw)
 
   @classmethod
-  def arange(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0,
-             layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+  def arange(cls, *shape:Any, dtype:DType | None=None, **kw:Any) -> Buffer:
     """Create a device buffer filled with `0..numel-1` reshaped to `shape` (defaults to `TILED` and `dtypes.f32`)."""
     shp, dtype = _shape_dtype(shape, dtype)
-    return cls._make(shp, dtype, device, layout, l1, cores, lambda d, npdt: np.arange(prod(d), dtype=npdt).reshape(d), group)
+    return cls._make(shp, lambda d, npdt: np.arange(prod(d), dtype=npdt).reshape(d), dtype=dtype, **kw)
 
   @classmethod
   def zeros(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0,

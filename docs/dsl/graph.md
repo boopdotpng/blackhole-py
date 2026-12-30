@@ -1,6 +1,6 @@
 # Graph & Control Flow
 
-Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. Use it to declare outputs and scratch memory, read worker coordinates (`g.core`), declare runtime scalar parameters (`g.param`), and structure device loops, branches, worker roles, and FIFO channels.
+Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. Use it to declare outputs and scratch memory, read worker coordinates (`g.core`), declare runtime scalar parameters (`g.param`), and structure device loops and branches.
 
 ## `Graph`
 
@@ -17,8 +17,6 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
         - when
         - otherwise
         - barrier
-        - role
-        - channel
         - rect
 
 ## Worker Coordinates & Topology (`Core`, `CoreGroup`)
@@ -32,7 +30,6 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
         - all
         - row
         - col
-        - workers
         - __getitem__
 
 ::: tinybh.compiler.trace.CoreGroup
@@ -52,11 +49,3 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
       members:
         - result
         - next
-
-## Typed FIFO Channels (`Channel`)
-
-::: tinybh.compiler.dsl.Channel
-    options:
-      members:
-        - push
-        - pop

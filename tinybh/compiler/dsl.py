@@ -6,7 +6,7 @@ Lowering (in `trace.py` / `lower.py`) emits only nodes reached by effects.
 """
 from __future__ import annotations
 
-import operator, sys
+import sys
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass, replace
@@ -25,7 +25,7 @@ from tinybh.runtime.graph import Param, Queue, _capture, _var_info
 from tinybh.runtime.grid import Grid, launch_config
 from . import TT_KERNEL_CACHE, cache_put, cached_emit, sfpu, specialization
 from .ir import (
-  ALU, KernelProgram, MemRef, Pop, Port, Push, Shuffle, Val, has_state, load_refs, node, param,
+  ALU, KernelProgram, MemRef, Shuffle, Val, has_state, load_refs, node, param,
   state as register, val,
 )
 
@@ -114,6 +114,12 @@ class AuthoredProgram:
   params: tuple[tuple[str, int, int], ...] = ()
 
 
+_REF_ATTRS = frozenset((
+  "id", "space", "tiles", "dtype", "shape", "rows", "face", "faces", "nbytes",
+  "valid", "row_major", "offset", "pitch", "row_pitch", "block", "signature",
+))
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class Value:
   """Base handle for traced DRAM, L1, and Dst math values inside a `Graph`."""
@@ -122,70 +128,9 @@ class Value:
   transpose: bool = False
   guard_scope: tuple[int, ...] = ()
 
-  @property
-  def id(self) -> int:  # noqa: A003
-    """Unique graph-local `MemRef` identifier."""
-    return self.ref.id
-  @property
-  def space(self) -> str:
-    """Storage space name (`'DRAM'`, `'L1'`, `'Dst'`, or `'Free'`)."""
-    return self.ref.space
-  @property
-  def tiles(self) -> tuple[int, ...]:
-    """Tile/face grid dimensions of this value."""
-    return self.ref.tiles
-  @property
-  def dtype(self) -> DType:
-    """Element data type of this value."""
-    return self.ref.dtype
-  @property
-  def shape(self) -> tuple[int, ...]:
-    """Logical element shape `(..., H, W)` of this value."""
-    return self.ref.shape
-  @property
-  def rows(self) -> int:
-    """Height in rows of each hardware face (1, 2, 4, 8, or 16)."""
-    return self.ref.rows
-  @property
-  def face(self) -> tuple[int, int]:
-    """Single hardware face shape `(rows, 16)`."""
-    return self.ref.face
-  @property
-  def faces(self) -> int:
-    """Total number of faces in this value."""
-    return self.ref.faces
-  @property
-  def nbytes(self) -> int:
-    """Total byte footprint of this value in storage."""
-    return self.ref.nbytes
-  @property
-  def valid(self) -> tuple[int, int] | None:
-    """Optional unpadded valid `(rows, cols)` extent within the trailing face grid."""
-    return self.ref.valid
-  @property
-  def row_major(self) -> bool:
-    """Whether this value uses row-major storage layout."""
-    return self.ref.row_major
-  @property
-  def offset(self) -> Val:
-    """Symbolic face offset relative to the base allocation."""
-    return self.ref.offset
-  @property
-  def pitch(self) -> int:
-    """Face stride between consecutive sliced elements."""
-    return self.ref.pitch
-  @property
-  def row_pitch(self) -> int:
-    """Row stride in faces for pitched 2D DRAM slices (0 if contiguous)."""
-    return self.ref.row_pitch
-  @property
-  def block(self) -> tuple[int, int] | None:
-    """Optional logical `(H, W)` block shape."""
-    return self.ref.block
-  @property
-  def signature(self) -> tuple[Any, ...]:
-    """Layout/type compatibility signature tuple."""
-    return self.ref.signature
+  def __getattr__(self, name: str) -> Any:
+    if name in _REF_ATTRS: return getattr(self.ref, name)
+    raise AttributeError(name)
 
   def __repr__(self) -> str: return f"{type(self).__name__}<{self.dtype.name}>{self.shape}"
 
@@ -290,31 +235,8 @@ class DRAM(Memory):
 
 
 class _LaneOps:
-  def __add__(self, x: Any) -> Math: return _lane("__add__", self, x)
-  def __radd__(self, x: Any) -> Math: return _lane("__radd__", self, x)
-  def __sub__(self, x: Any) -> Math: return _lane("__sub__", self, x)
-  def __rsub__(self, x: Any) -> Math: return _lane("__rsub__", self, x)
-  def __mul__(self, x: Any) -> Math: return _lane("__mul__", self, x)
-  def __rmul__(self, x: Any) -> Math: return _lane("__rmul__", self, x)
-  def __truediv__(self, x: Any) -> Math: return _lane("__truediv__", self, x)
-  def __rtruediv__(self, x: Any) -> Math: return _lane("__rtruediv__", self, x)
   def __and__(self, x: Any) -> Any: return _Guard(x, self) if isinstance(x, Val) else _lane("__and__", self, x)
   def __rand__(self, x: Any) -> Any: return _Guard(x, self) if isinstance(x, Val) else _lane("__rand__", self, x)
-  def __or__(self, x: Any) -> Math: return _lane("__or__", self, x)
-  def __ror__(self, x: Any) -> Math: return _lane("__ror__", self, x)
-  def __xor__(self, x: Any) -> Math: return _lane("__xor__", self, x)
-  def __rxor__(self, x: Any) -> Math: return _lane("__rxor__", self, x)
-  def __lt__(self, x: Any) -> Math: return _lane("__lt__", self, x)
-  def __le__(self, x: Any) -> Math: return _lane("__le__", self, x)
-  def __gt__(self, x: Any) -> Math: return _lane("__gt__", self, x)
-  def __ge__(self, x: Any) -> Math: return _lane("__ge__", self, x)
-  def __eq__(self, x: Any) -> Math: return _lane("__eq__", self, x)  # type: ignore[override]
-  def __ne__(self, x: Any) -> Math: return _lane("__ne__", self, x)  # type: ignore[override]
-  def __lshift__(self, x: Any) -> Math: return _lane("__lshift__", self, x)
-  def __rshift__(self, x: Any) -> Math: return _lane("__rshift__", self, x)
-  def __neg__(self) -> Math: return _lane("__neg__", self)
-  def __invert__(self) -> Math: return _lane("__invert__", self)
-  def __abs__(self) -> Math: return _lane("__abs__", self)
 
   def where(self, x: Any, y: Any) -> Math:
     """Elementwise select on this lane predicate.
@@ -357,6 +279,14 @@ class _LaneOps:
     return _lane("stoch_round", self, dtype, shift=shift)
   @staticmethod
   def _select(p: Any, x: Any, y: Any) -> Any: return _select(p, x, y)
+
+
+for _m in ("__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__truediv__", "__rtruediv__",
+           "__or__", "__ror__", "__xor__", "__rxor__", "__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__",
+           "__lshift__", "__rshift__"):
+  setattr(_LaneOps, _m, lambda self, x, _m=_m: _lane(_m, self, x))
+for _m in ("__neg__", "__invert__", "__abs__"):
+  setattr(_LaneOps, _m, lambda self, _m=_m: _lane(_m, self))
 
 
 class MathOps(_LaneOps, Value):
@@ -450,104 +380,89 @@ class MathOps(_LaneOps, Value):
     shape = self.shape if row is None else (*self.shape[:-2], max(self.shape[-2], 16), self.shape[-1])
     return _math("bcast", (self,), shape, _dtype(self), row=row, col=col)
 
-  def to_src(self) -> Src:
-    """Transfer this FP32 Dst value directly into SrcA/SrcB (`MOVD2A`/`MOVD2B`) without an L1 round-trip.
-
-    Note:
-      Hardware `MOVD2A`/`MOVD2B` truncates FP32 (23-bit mantissa) to TF32 (10-bit mantissa).
-    """
-    if _dtype(self) is not dtypes.f32: raise TypeError("to_src requires FP32 math")
-    return Src(self)
-
-  def matmul(self: MathOps | Src, other: L1 | Src, *, T: bool = False, fidelity: int | None = None) -> Math:  # noqa: N803
+  def matmul(self, other: L1, *, T: bool = False, fidelity: int | None = None) -> Math:  # noqa: N803
     """Compute the FPU matrix product `self @ other` into FP32 Dst registers.
 
     Writing `acc + a @ b` (including inside a `g.loop(..., carry=...)`) fuses into in-place `MVMUL` accumulation.
 
     Args:
-      other: Right-hand `L1` (or `.to_src()`) operand. May be transposed via `.T` or `T=True`.
-      T: Transpose `other` on unpack (cannot be combined with `.to_src()`).
+      other: Right-hand `L1` operand. May be transposed via `.T` or `T=True`.
+      T: Transpose `other` on unpack.
       fidelity: Math fidelity phases (`1..4`). Defaults to exact for the input dtypes
         (`bf16`: 3, `f16`/`tf32`: 4, `bfp8`: 2, `bfp4`: 1).
 
     Returns:
       FP32 `Math` result in Dst.
     """
-    b_dst, a_dst = isinstance(self, Src), isinstance(other, Src)
-    lval: Any = self.value if isinstance(self, Src) else self
-    rval: Any = other.value if isinstance(other, Src) else other
-    if not isinstance(lval, (L1, MathOps) if b_dst else L1) or not isinstance(rval, (L1, MathOps) if a_dst else L1) or (not b_dst and lval.transpose):
+    if not isinstance(self, L1) or not isinstance(other, L1) or self.transpose:
       raise TypeError("matmul multiplies L1 values: pack math operands first, and transpose only the right one")
-    rtrans = False if a_dst else (T ^ rval.transpose)
-    if a_dst and T: raise ValueError("MOVD2A cannot transpose on load; transpose in L1 or use SFPU")
-    shape = (*lval.shape[:-2], *rval.shape[:-2], lval.shape[-2], rval.shape[-1])
-    return _math("mma", (lval, rval), shape, T=rtrans, fidelity=fidelity, b_dst=b_dst, a_dst=a_dst)
-  def __matmul__(self, other: L1 | Src) -> Math: return self.matmul(other)
+    shape = (*self.shape[:-2], *other.shape[:-2], self.shape[-2], other.shape[-1])
+    return _math("mma", (self, other), shape, T=T ^ other.transpose, fidelity=fidelity)
+  def __matmul__(self, other: L1) -> Math: return self.matmul(other)
 
-  def _elementwise(self: MathOps | Src, name: str, other: Any, *, bcast: str | None = None, **opts: Any) -> Math:
+  def _elementwise(self, name: str, other: Any, *, bcast: str | None = None, **opts: Any) -> Math:
     _BCAST = {None: 0, "none": 0, "col": 1, "row": 2, "scalar": 3}
     if bcast not in _BCAST: raise ValueError(f"unknown bcast {bcast!r}; expected None, 'row', 'col' or 'scalar'")
     def unwrap(v, bc):
-      if isinstance(v, Src): return v.value, True, v._bcast or bc, False
-      if isinstance(v, L1): return v, False, bc, v.transpose
+      if isinstance(v, L1): return v, bc
       if isinstance(v, Math) and v.g is not None and (nd := v.g.nodes.get(v.id)) is not None and nd.op == "bcast":
         s0 = nd.src[0]
         r, c = nd.opts["row"], nd.opts["col"]
         if isinstance(s0, L1) and not s0.transpose and r in (None, 0) and c in (None, 0) and (r == 0 or c == 0):
-          return s0, False, (2 if r == 0 else 0) | (1 if c == 0 else 0), False
-      return None, False, 0, False
-    ls, l_dst, l_bc, l_t = unwrap(self, 0)
-    rs, r_dst, r_bc, r_t = unwrap(other, _BCAST[bcast])
-    if ls is None or rs is None: raise TypeError(f"{name} takes L1 values: pack math operands first")
+          return s0, (2 if r == 0 else 0) | (1 if c == 0 else 0)
+      raise TypeError(f"{name} takes L1 values: pack math operands first")
+    ls, l_bc = unwrap(self, 0)
+    rs, r_bc = unwrap(other, _BCAST[bcast])
+    l_t, r_t = ls.transpose, rs.transpose
     if l_bc and r_bc: raise ValueError(f"{name} can broadcast only one operand (SrcB)")
     if name == "elwsub":
       if l_bc: raise ValueError("elwsub can only broadcast the right operand (SrcB)")
-      b_v, b_dst, bc, a_v, a_dst, a_t = rs, r_dst, r_bc, ls, l_dst, l_t
+      b_v, bc, a_v = rs, r_bc, ls
       if r_t: raise ValueError("elwsub can transpose one operand, the left one: a.T.elwsub(b)")
     else:
       if l_t and r_t: raise ValueError(f"{name} can transpose one operand")
-      if r_bc or l_t: b_v, b_dst, bc, a_v, a_dst, a_t = rs, r_dst, r_bc, ls, l_dst, l_t
-      else: b_v, b_dst, bc, a_v, a_dst, a_t = ls, l_dst, l_bc, rs, r_dst, r_t
+      if r_bc or l_t: b_v, bc, a_v = rs, r_bc, ls
+      else: b_v, bc, a_v = ls, l_bc, rs
       if (l_t and l_bc) or (r_t and r_bc): raise ValueError(f"{name} cannot transpose and broadcast the same operand")
-    if a_t and a_v.rows != 16: raise ValueError(f"{name} transpose requires full 16-row faces")
+    if a_v.transpose and a_v.rows != 16: raise ValueError(f"{name} transpose requires full 16-row faces")
     if bc == 0:
       if a_v.shape != b_v.shape: raise ValueError(f"{name} expects matching shapes")
     else:
       if b_v.faces not in (1, a_v.faces): raise ValueError(f"{name} broadcast expects 1 face or matching face count")
       if bc == 1 and b_v.rows != a_v.rows: raise ValueError(f"{name} col broadcast expects matching face height on SrcB")
       if bc in (2, 3) and b_v.rows not in (1, a_v.rows, 16): raise ValueError(f"{name} row/scalar broadcast expects 1-row or matching SrcB")
-    return _math(name, (b_v, a_v), a_v.shape, T=a_t, bcast=bc, b_dst=b_dst, a_dst=a_dst, **opts)
+    return _math(name, (b_v, a_v), a_v.shape, T=a_v.transpose, bcast=bc, **opts)
 
-  def elwadd(self, other: L1 | Src | Math, *, bcast: str | None = None) -> Math:
-    """FPU elementwise sum `self + other` over L1 (or `.to_src()`) faces into Dst.
+  def elwadd(self, other: L1 | Math, *, bcast: str | None = None) -> Math:
+    """FPU elementwise sum `self + other` over L1 faces into Dst.
 
     Runs at dual-bank FPU throughput (~236 B/cyc). Supports `.T` on one `16x16` operand and hardware
     broadcast on SrcB. For full FP32 precision without TF32 truncation, use `+` (SFPU) instead.
 
     Args:
-      other: Matching `L1`, `.to_src()`, or broadcasted operand.
+      other: Matching `L1` or broadcasted operand.
       bcast: Optional SrcB broadcast mode: `'row'`, `'col'`, `'scalar'`, or `None`.
     """
     return self._elementwise("elwadd", other, bcast=bcast)
 
-  def elwsub(self, other: L1 | Src | Math, *, bcast: str | None = None) -> Math:
-    """FPU elementwise difference `self - other` over L1 (or `.to_src()`) faces into Dst.
+  def elwsub(self, other: L1 | Math, *, bcast: str | None = None) -> Math:
+    """FPU elementwise difference `self - other` over L1 faces into Dst.
 
     Only `self` (SrcA) may be transposed (`.T`); only `other` (SrcB) may broadcast.
 
     Args:
-      other: Matching `L1`, `.to_src()`, or broadcasted operand.
+      other: Matching `L1` or broadcasted operand.
       bcast: Optional SrcB broadcast mode: `'row'`, `'col'`, `'scalar'`, or `None`.
     """
     return self._elementwise("elwsub", other, bcast=bcast)
 
-  def elwmul(self, other: L1 | Src | Math, *, fidelity: int | None = None, bcast: str | None = None) -> Math:
-    """FPU elementwise product `self * other` over L1 (or `.to_src()`) faces into Dst.
+  def elwmul(self, other: L1 | Math, *, fidelity: int | None = None, bcast: str | None = None) -> Math:
+    """FPU elementwise product `self * other` over L1 faces into Dst.
 
     Supports `acc + a.elwmul(b)` accumulation, `.T` on SrcA, and hardware broadcast on SrcB.
 
     Args:
-      other: Matching `L1`, `.to_src()`, or broadcasted operand.
+      other: Matching `L1` or broadcasted operand.
       fidelity: Optional fidelity phase count (`1..4`).
       bcast: Optional SrcB broadcast mode: `'row'`, `'col'`, `'scalar'`, or `None`.
     """
@@ -642,33 +557,6 @@ class Math(MathOps):
   """A traced Dst math expression inside a kernel `Graph`."""
 
 
-@dataclass(frozen=True, eq=False)
-class Src:
-  """An FP32 Dst math value marked for MOVD2A/MOVD2B transfer into SrcA/SrcB (TF32 truncation, no L1 round-trip)."""
-  value: MathOps
-  _bcast: int = 0
-
-  def bcast(self, *, row: int | None = None, col: int | None = None) -> Src:
-    """Mark this SrcB operand for hardware row (`row=0`), column (`col=0`), or scalar (`row=0, col=0`) broadcast."""
-    if row not in (None, 0) or col not in (None, 0) or (row is None and col is None):
-      raise ValueError("SrcB broadcast supports row=0, col=0, or both")
-    return Src(self.value, (2 if row == 0 else 0) | (1 if col == 0 else 0))
-
-  def matmul(self, other: L1 | Src, *, T: bool = False, fidelity: int | None = None) -> Math:  # noqa: N803
-    """FPU matrix product using this `Src` value directly from Dst without an L1 round-trip."""
-    return MathOps.matmul(self, other, T=T, fidelity=fidelity)
-  def __matmul__(self, other: L1 | Src) -> Math: return self.matmul(other)
-  def elwadd(self, other: L1 | Src | Math, *, bcast: str | None = None) -> Math:
-    """FPU elementwise sum using this `Src` value directly from Dst."""
-    return MathOps._elementwise(self, "elwadd", other, bcast=bcast)
-  def elwsub(self, other: L1 | Src | Math, *, bcast: str | None = None) -> Math:
-    """FPU elementwise difference using this `Src` value directly from Dst."""
-    return MathOps._elementwise(self, "elwsub", other, bcast=bcast)
-  def elwmul(self, other: L1 | Src | Math, *, fidelity: int | None = None, bcast: str | None = None) -> Math:
-    """FPU elementwise product using this `Src` value directly from Dst."""
-    return MathOps._elementwise(self, "elwmul", other, fidelity=fidelity, bcast=bcast)
-
-
 @dataclass(frozen=True, eq=False, repr=False)
 class Free(MathOps):
   """Math that touches no graph value yet, such as bh.zeros(shape). It joins the graph of the first value or effect it meets."""
@@ -761,23 +649,6 @@ class L1(MathOps, Memory):
     """
     return self.g._move("remote_read", self, peer=peer, depth=depth)
 
-  def route(self, *, to_core: Val | int, capacity: int, group: CoreGroup | None = None) -> tuple[L1, Val]:
-    """Data-dependent MoE-style dispatch: route one block to `to_core` into a bounded per-worker inbox.
-
-    Args:
-      to_core: Destination logical worker ID for this worker's block.
-      capacity: Maximum number of accepted blocks in each worker's inbox.
-      group: Optional `CoreGroup` participating in the route (defaults to all workers).
-
-    Returns:
-      Tuple `(inbox, count)` where `inbox` has shape `(capacity, *self.shape)` and `count` is a `Val`
-      in `[0, min(capacity, cores)]` giving the number of received blocks.
-    """
-    if type(capacity) is not int or capacity <= 0: raise ValueError("route capacity must be a positive integer")
-    count = self.g.l1((1, 16), dtypes.i32)
-    inbox = self.g._move("route", self, to_core=to_core, capacity=capacity, group=group, counter=count)
-    return inbox, node("load_l1", (val(0),), count, 0, min(capacity, self.g.cores))
-
   def _word(self, index: Val | int) -> Val:
     self.g._check_guard(self)
     if self.dtype not in (dtypes.i32, dtypes.u32): raise TypeError("scalar expects an i32/u32 L1 tile")
@@ -796,32 +667,6 @@ class L1(MathOps, Memory):
   def store_l1(self, index: Val | int, value: Val | int) -> None:
     """Store one signed RV32 word into this `i32`/`u32` L1 tile at word offset `index` (in face order)."""
     self.g._store_l1(self, index, value)
-
-
-@dataclass(frozen=True)
-class Channel:
-  """Bounded typed FIFO channel connecting producer (`src`) and consumer (`dst`) worker roles."""
-  _ring: L1
-  src: tuple[int, ...]
-  dst: tuple[int, ...]
-  depth: int
-
-  def _port(self, kind: type[Port], peer: Val | int | None) -> Port:
-    ids = self.dst if kind is Push else self.src
-    if peer is None:
-      if len(ids) != 1: raise ValueError("specify a peer for a channel with multiple workers")
-      peer = ids[0]
-    return kind(val(peer), self.src, self.dst, self.depth)
-
-  def push(self, x: L1, *, to: Val | int | None = None) -> None:
-    """Enqueue one contiguous L1 block, waiting for a free slot on the receiver."""
-    if not isinstance(x, L1) or x.transpose or x.pitch != 1 or x.row_major: raise TypeError("push expects a contiguous L1 block")
-    self._ring.g._emit("channel", (self._ring, x), port=self._port(Push, to))
-
-  def pop(self, *, from_: Val | int | None = None) -> L1:
-    """Take the next block from this sender's FIFO and return its slot."""
-    ring, g = self._ring, self._ring.g
-    return g._emit("channel", (ring,), g._new(L1, ring.shape[2:], ring.dtype), port=self._port(Pop, from_))
 
 
 _BIG, _HALF = 1 << 40, 1 << 30
@@ -994,65 +839,11 @@ _SFPU_INTRINSICS = ("arecip", "divp2", "exexp", "exman", "fold_rows", "lut6", "m
 
 
 class Sfpu:
-  """Allowlisted user-facing SFPU hardware intrinsics, exposed as `bh.sfpu`.
-
-  Each method operates lazily on Dst `Math` or shapeless `Lane` expressions and fuses cleanly with
-  ordinary `+`, `-`, `*`, and `.where()` expressions into a single SFPU pass.
-  """
+  """Allowlisted user-facing SFPU hardware intrinsics, exposed as `bh.sfpu`."""
   def __dir__(self) -> list[str]: return list(_SFPU_INTRINSICS)
-
-  def arecip(self, x: MathOps | Lane) -> Math:
-    """Fast hardware approximate reciprocal `SFPARECIP` (FP32, ~11-bit accuracy)."""
-    return _lane("sfpu.arecip", x)
-  def divp2(self, x: MathOps | Lane, exp: int) -> Math:
-    """Scale FP32 elements by `2**exp` via direct exponent addition (`SFPDIVP2`).
-
-    Args:
-      x: FP32 math or lane expression.
-      exp: Signed integer exponent shift in `[-128, 127]`.
-    """
-    return _lane("sfpu.divp2", x, exp)
-  def exexp(self, x: MathOps | Lane) -> Math:
-    """Extract unbiased FP32 exponent as `i32` (`SFPEXEXP`)."""
-    return _lane("sfpu.exexp", x)
-  def exman(self, x: MathOps | Lane) -> Math:
-    """Extract FP32 mantissa bits as `i32` (`SFPEXMAN`)."""
-    return _lane("sfpu.exman", x)
-  def fold_rows(self, x: MathOps | Lane, op: str, rows: int = 4) -> Math:
-    """Transpose 4-row lane groups (`SFPTRANSP`) and reduce `rows` (`1..4`) with `op` (`'add'`, `'max'`, etc.)."""
-    return _lane("sfpu.fold_rows", x, op, rows)
-  def lut6(self, x: MathOps | Lane, slopes: Sequence[float], offsets: Sequence[float], cut: int = 3, odd: bool = False) -> Math:
-    """6-piece piecewise-linear FP16 LUT (`SFPLUT` / `SFPLUTFP32`).
-
-    Args:
-      x: FP32 input expression.
-      slopes: Sequence of 3 (or 6) piece slopes.
-      offsets: Sequence of 3 (or 6) piece offsets.
-      cut: Breakpoint exponent selector (`3` or `4`).
-      odd: Mirror odd symmetry across zero when `True`.
-    """
-    return _lane("sfpu.lut6", x, slopes, offsets, cut, odd)
-  def maximum(self, a: MathOps | Lane | float | int, b: MathOps | Lane | float | int) -> Math:
-    """Elementwise maximum on the SFPU."""
-    return _lane("sfpu.maximum", a, b)
-  def minimum(self, a: MathOps | Lane | float | int, b: MathOps | Lane | float | int) -> Math:
-    """Elementwise minimum on the SFPU."""
-    return _lane("sfpu.minimum", a, b)
-  def mul24(self, a: MathOps | Lane, b: MathOps | Lane, *, upper: bool = False) -> Math:
-    """24-bit integer multiply (`SFPMUL24`); set `upper=True` for the high 24 bits."""
-    return _lane("sfpu.mul24", a, b, upper=upper)
-  def ror8(self, x: MathOps | Lane) -> Math:
-    """Rotate 32-bit lane values right by 8 bits (`SFPSHFT2`)."""
-    return _lane("sfpu.ror8", x)
-  def setexp(self, x: MathOps | Lane, e: int) -> Math:
-    """Replace FP32 exponent field with biased 8-bit integer `e` (`SFPSETEXP`)."""
-    return _lane("sfpu.setexp", x, e)
-  def transpose4(self, *xs: MathOps | Lane) -> tuple[Math, ...]:
-    """In-register 4x4 lane transpose across 4 or 8 SFPU values (`SFPTRANSP`)."""
-    return _lane("sfpu.transpose4", *xs)
-  def where(self, cond: MathOps | Lane, t: MathOps | Lane | float | int, f: MathOps | Lane | float | int) -> Math:
-    """Elementwise select: returns `t` where `cond` is true, `f` where false."""
-    return _lane("sfpu.where", cond, t, f)
+  def __getattr__(self, name: str) -> Callable[..., Any]:
+    if name in _SFPU_INTRINSICS: return lambda *a, **kw: _lane(f"sfpu.{name}", *a, **kw)
+    raise AttributeError(name)
 
 
 _Sfpu = Sfpu
@@ -1085,8 +876,6 @@ class Graph:
         if (scopes := self._val_guards.get(id(v))) is not None and not any(self._scope_stack[:len(gs)] == gs for gs in scopes):
           raise ValueError("value proved in-bounds inside g.when(...) cannot escape that block")
         if v.op == "load_l1" and isinstance(v.arg, Value): self._check_guard(v.arg)
-    elif isinstance(x, Port):
-      self._check_guard(x.peer)
     elif isinstance(x, (tuple, list)):
       for y in x: self._check_guard(y)
     elif isinstance(x, dict):
@@ -1161,51 +950,15 @@ class Graph:
     """
     self._emit("barrier", (), group=group)
 
-  @contextmanager
-  def role(self, workers: int | Sequence[int]) -> Iterator[Val]:
-    """Restrict execution to a static subset of logical worker IDs.
-
-    Args:
-      workers: Single worker ID or sequence of distinct worker IDs (e.g. `g.core[:4]`).
-
-    Yields:
-      `Val` giving this worker's dense rank `0..len(workers)-1` within the role.
-    """
-    from .trace import worker_rank
-    ids, cid = self.core.workers(workers), self.core.id
-    pred = (cid >= ids[0]) & (cid <= ids[-1]) if ids == tuple(range(ids[0], ids[-1] + 1)) else reduce(operator.or_, (cid == k for k in ids), val(0))
-    with self.when(pred): yield worker_rank(cid, ids)
-
-  def channel(self, shape: tuple[int, ...], dtype: DType = dtypes.f32, *, depth: int,
-              src: int | Sequence[int], dst: int | Sequence[int]) -> Channel:
-    """Create a statically verified, depth-bounded typed FIFO channel between disjoint worker roles.
-
-    Args:
-      shape: Block shape transferred per `push`/`pop`.
-      dtype: Element dtype of each transferred block.
-      depth: Positive FIFO ring depth per `(src, dst)` pair.
-      src: Producer worker ID(s).
-      dst: Consumer worker ID(s) (must be disjoint from `src`).
-
-    Returns:
-      A `Channel` supporting `.push(x, to=...)` and `.pop(from_=...)`.
-    """
-    if self._depth: raise ValueError("declare channels outside control flow")
-    if type(depth) is not int or depth <= 0: raise ValueError("channel depth must be a positive integer")
-    src, dst = self.core.workers(src), self.core.workers(dst)
-    if set(src) & set(dst): raise ValueError("channel roles must be disjoint")
-    return Channel(self.l1((len(src), depth, *shape), dtype), src, dst, depth)
-
   def _store_l1(self, dst, index, value):
     """Store one RV32 word into an i32/u32 tile. The index counts words in face order."""
     if not isinstance(dst, L1): raise TypeError("store_l1 expects L1")
     self._emit("store_l1", (dst._word(index), val(value)), to=dst)
 
-  def _dst(self, x, *, via_srca=False, via_srcb=False):
+  def _dst(self, x):
     """Internal: materialize math in Dst here (for microbenchmarks and compiler tests)."""
     x = self._bind(x)
-    if (via_srca or via_srcb) and not isinstance(x, L1): raise TypeError("via_srca/via_srcb requires an L1 input")
-    return self._emit("dst", (x,), self._new(Math, x, _dtype(x), layout=TILED), via_srca=via_srca, via_srcb=via_srcb)
+    return self._emit("dst", (x,), self._new(Math, x, _dtype(x), layout=TILED))
 
   def _accumulate(self, dst):
     if not self._iterations: return None
@@ -1233,7 +986,7 @@ class Graph:
 
   def _move(self, op, x, **kw):
     if x.transpose: raise ValueError("transpose is a math operation")
-    shape = (kw[k], *x.shape) if (k := {"gather": "count", "route": "capacity"}.get(op)) else x
+    shape = (kw["count"], *x.shape) if op == "gather" else x
     return self._emit(op, (x,), self._new(L1, shape, x.dtype, layout=ROW_MAJOR if x.row_major else TILED), **kw)
 
   def _math(self, op, src, shape, dtype=dtypes.f32, **opts):
@@ -1615,14 +1368,12 @@ class BuiltKernel(_Launch):
     if not graph._eager and (graph._offline or any(isinstance(b, Buffer) and b.mem is None for b in ins)):
       graph._offline = True
       p = self.lower(*args, grid=graph.grid, to=graph._stage, **scalars)
-      upd = dict(p.updates)
-      out = []
+      upd, out = dict(p.updates), []
       for i, x in enumerate(p.outputs):
         if i in upd: out.append(ins[upd[i]])
         elif x.space == "L1":
-          b = x.buffer().replace(cores=p.cores)
+          out.append(b := x.buffer().replace(cores=p.cores))
           graph.l1_floor -= round_up(max(64, b.nbytes), 64)
-          out.append(b)
         else: out.append(x.buffer())
       graph._exec_offline(p, ins, out, timed=timed)
       return p.result(out)
@@ -1633,23 +1384,20 @@ class BuiltKernel(_Launch):
     for name, lo, hi in p.params:
       if name not in scalars: raise TypeError(f"{self.__name__}: missing launch scalar {name!r}")
       if isinstance(v := scalars[name], Param):
-        b = (max(lo, v.bounds[0]), min(hi, v.bounds[1])) if v.bounds is not None else (lo, hi)
-        values.append(replace(v, bounds=b))
-      elif (vi := _var_info(v)) is not None:
-        vname, vmin, vmax, uval = vi
-        if uval is None: values.append(Param(vname, "i", bounds=(max(lo, vmin), min(hi, vmax))))
-        elif not lo <= uval <= hi: raise ValueError(f"param {name}={uval!r} outside [{lo}, {hi}]")
-        else: values.append(uval)
-      elif type(v) is not int or not lo <= v <= hi: raise ValueError(f"param {name}={v!r} outside [{lo}, {hi}]")
-      else: values.append(v)
+        values.append(replace(v, bounds=(max(lo, v.bounds[0]), min(hi, v.bounds[1])) if v.bounds else (lo, hi)))
+      elif (vi := _var_info(v)) is not None and vi[3] is None:
+        values.append(Param(vi[0], "i", bounds=(max(lo, vi[1]), min(hi, vi[2]))))
+      else:
+        val_i = vi[3] if vi is not None else v
+        if type(val_i) is not int or not lo <= val_i <= hi: raise ValueError(f"param {name}={val_i!r} outside [{lo}, {hi}]")
+        values.append(val_i)
     upd = dict(p.updates)
     for arg_i in upd.values():
       if p.inputs[arg_i].space == "L1":
         m = ins[arg_i].mem
         for j, other in enumerate(ins):
-          if j != arg_i and p.inputs[j].space == "L1" and other.mem is not None:
-            if m.addr < other.mem.addr + other.nbytes and other.mem.addr < m.addr + ins[arg_i].nbytes:
-              raise ValueError("mutated L1 input cannot alias another L1 input")
+          if j != arg_i and p.inputs[j].space == "L1" and other.mem is not None and m.addr < other.mem.addr + other.nbytes and other.mem.addr < m.addr + ins[arg_i].nbytes:
+            raise ValueError("mutated L1 input cannot alias another L1 input")
     out = tuple(ins[upd[i]] if i in upd else (Buffer.l1(x.buffer(), device=card, cores=p.cores)
                 if x.space == "L1" else graph._empty(x.buffer(), device=cast(Any, card))) for i, x in enumerate(p.outputs))
     reads, writes = [x.mem for x in ins], [m for x in out if (m := x.mem) is not None]

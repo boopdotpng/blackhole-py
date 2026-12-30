@@ -38,7 +38,7 @@ from infserver.models.inkling.kernels import (
   route_topk8_kernel,
   unembed,
 )
-from infserver.sampler import make_rng, sample_token
+from infserver.sampler import make_rng
 
 _DEFAULT_CFG = {
   "num_hidden_layers": 24,
@@ -493,7 +493,7 @@ class Inkling2Mini:
     self.reset(prompt)
     if not prompt or len(prompt) + n - 1 > self.max_ctx:
       raise ValueError("invalid prompt or context length")
-    from tinybh.x280 import X280Sampler
+    from infserver.x280 import X280Sampler
 
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
     unpadded_v = int(self.cfg["unpadded_vocab_size"])
@@ -503,11 +503,6 @@ class Inkling2Mini:
     body_g = Queue(self.cluster)
     self.body(body_g, pos_p)
     body = body_g.compile()
-
-    head_g = Queue(self.cluster)
-    self.head(head_g, pos_p)
-    sampler.enqueue(head_g, logit_shards, vocab_size=unpadded_v)
-    head = head_g.compile()
 
     decode_g = Queue(self.cluster)
     self.body(decode_g, pos_p)

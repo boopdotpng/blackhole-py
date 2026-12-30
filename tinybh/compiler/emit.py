@@ -12,9 +12,9 @@ from tinybh.autogen import cfg, tensix as tt
 from tinygrad.dtype import dtypes
 from tinybh.raw import ENGINES, Stream, check_words, validate
 from tinybh.runtime import abi
-from .ir import BRISC, MATH, NCRISC, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, Port, Push, RemoteRead, Route, Send, Store
+from .ir import MATH, PACK, TX, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Send, Store
 from .ir import load_refs, opener_of, val
-from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, _alloc_credits, semaphore
+from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan, semaphore
 
 W, S, O = tt.Wait, tt.Stall, tt.TensixOp
 
@@ -223,12 +223,6 @@ class Emitter(Stream):
         self.math_loops[stream[idx + 1].id] = trips
     self.block(0, len(stream))
     if stream and self.role < UNPACK: self._drain_dma()
-    # No outstanding return credit may arrive after the firmware clears this launch's control region.
-    channels = {self.credit_slots[o.id]: len(o.arg.targets) for o in stream if isinstance(o.arg, Push)}
-    for base, n in channels.items():
-      for i in self.loop(n):
-        line = self.op("add", self.li(base), self.op("slli", i, imm=4))
-        self.fw.wait(line, self.ld(line, 4))
     return self.assemble()
 
   def _fused_post(self, o, idx: int):
@@ -260,29 +254,19 @@ class Emitter(Stream):
           addr, offset = self.word_addr(o.dst[0], o.arg.index)
           self.st(addr, self.scalar(o.arg.value), offset)
           self.fence()
-        case "DMA" if o.arg == "l1_copy":
-          if o.src[0].id in self.l1_written: self._drain_dma()
-          if (post := self._fused_post(o, idx)) is not None:
-            flag = post.slot
-            _, seq = self.bump(flag + 8)
-            self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes, flag, seq)
-            idx += 1
-          else: self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes)
-          self.dma_dirty = True
-        case "DMA":
-          if o.arg == "write" and o.src[0].id in self.l1_written: self._drain_dma()
+        case "DMA" | "COMM" if o.kind == "DMA" or isinstance(o.arg, RemoteRead):
+          if o.kind == "DMA" and o.arg in ("l1_copy", "write") and o.src[0].id in self.l1_written: self._drain_dma()
           post = self._fused_post(o, idx)
-          emit_dma(self, o, post=post)
-          if post is not None: idx += 1
-        case "COMM" if isinstance(o.arg, RemoteRead):
-          post = self._fused_post(o, idx)
-          _pull(self, self.scalar(o.arg.peer), self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes, post=post)
+          if o.kind == "DMA" and o.arg == "l1_copy":
+            args = (post.slot, self.bump(post.slot + 8)[1]) if post else ()
+            self.fw.send(self.ld(ZERO, abi.CORE_NOC), self.address(o.dst[0]), self.address(o.src[0]), o.src[0].nbytes, *args)
+            self.dma_dirty = True
+          elif o.kind == "DMA": emit_dma(self, o, post=post)
+          else: _pull(self, self.scalar(o.arg.peer), self.address(o.src[0]), self.address(o.dst[0]), o.src[0].nbytes, post=post)
           if post is not None: idx += 1
         case "COMM" if isinstance(o.arg, Barrier):
           self._drain_dma()
-          if isinstance(o.arg, Route): _route(self, o)
-          else: _barrier(self, o)
-        case "COMM" if isinstance(o.arg, Port): _port(self, o)
+          _barrier(self, o)
         case "COMM": emit_collective(self, o)
         case _ if isinstance(o.arg, InstPlan): self.emit_plan(o)
         case _: raise ValueError(f"unhandled {o.kind}")
@@ -329,7 +313,7 @@ class Emitter(Stream):
       self.emit(RInst("li", i, imm=0))
     self.lbl(start)
     entry_dirty, branch_dirty = self.dma_dirty, False
-    async_ops = [k for k, b in enumerate(body) if b.kind == "DMA" or isinstance(b.arg, (RemoteRead, Push))]
+    async_ops = [k for k, b in enumerate(body) if b.kind == "DMA" or isinstance(b.arg, RemoteRead)]
     if is_loop and r.bound.vmax > 1 and async_ops:
       if not any(self.signals(b) for b in body[async_ops[-1] + 1:]): self.dma_dirty = True
     restore_dst = o.id in self.staged
@@ -838,39 +822,13 @@ def _emit_multicast(e, o, first):
   e.br("beq", leader, ZERO, done)
   return done
 
-def _pull(e, peer, src, dst, size, *, post=None, drain=False):
+def _pull(e, peer, src, dst, size, *, post=None):
   ptr = e.credit_slots["pull"]
   e.st(ZERO, src, ptr)
   e.st(ZERO, e.op("or", peer, e.li(1 << 30)), ptr + 4)
   flag = post.slot if post else 0
   val = e.bump(flag + 8)[1] if flag else ZERO
   e._transfer(e.li(ptr), ZERO, dst, size, flag=flag, val=val)
-  if drain: e._drain_dma()
-
-def _port(e, o):
-  """Each source/target pair has a private FIFO. Senders track (freed, sent), receivers (ready, popped)."""
-  from .trace import Core, _physical, worker_rank
-  a, base = o.arg, e.credit_slots[o.id]
-  ring, item = a.buffers(o)
-  cid, peer = Core(e.p.cores, e.p.grid).id, a.peer.clamp(0, e.p.cores - 1)
-  push = isinstance(a, Push)
-  if push and item.id in e.l1_written: e._drain_dma()
-  src = worker_rank(cid if push else peer, a.sources)
-  dst = worker_rank(peer if push else cid, a.targets)
-  free, ready = e.scalar(base + dst * 16), e.scalar(base + src * 16 + 8)
-  here = free if push else ready
-  index, seq = e.bump(4, here)
-  e.fw.wait(here, e.op("sub", seq, e.li(a.depth)) if push else seq)
-  target = e.scalar(_physical(peer // e.p.grid.rows, peer % e.p.grid.rows))
-  slot = e.scalar(e._local(ring) + src * (a.depth * item.nbytes))
-  if a.depth > 1:
-    slot = e.op("add", slot, e.op("mul", e.op("remu", index, e.li(a.depth)), e.li(item.nbytes)))
-  if push:
-    e.fw.send(target, slot, e.address(item), item.nbytes, ready, seq)
-    e.dma_dirty = True
-  else:
-    _pull(e, e.ld(ZERO, abi.CORE_NOC), slot, e.address(item), item.nbytes, drain=True)
-    e.fw.atomic(free, target)
 
 def emit_dma(e, o, post=None):
   src, dst = o.src[0], o.dst[0]
@@ -888,11 +846,11 @@ def emit_dma(e, o, post=None):
     e.lbl(done)
     if not post: e.fw.wait(flag, seq)
 
-def _fanin_bcast(e, group, flag: int, seq, *, response: int = 0, prepare=None, bcast_args=(0, 0)):
+def _fanin_bcast(e, group, flag: int, seq, *, prepare=None, bcast_args=(0, 0)):
   root, done = e.label(), e.label()
   e.br("bne", e.scalar(group.leader), ZERO, root)
   with e.scoped_scalars():
-    e.fw.atomic(flag + 16, e.scalar(group.target), response=response)
+    e.fw.atomic(flag + 16, e.scalar(group.target))
     e.fw.wait(flag, seq)
   e.j(done)
   e.lbl(root)
@@ -906,27 +864,7 @@ def _barrier(e, o):
   """Each non-root arrives once per round. Only the root releases the group."""
   group, flag = o.arg, e.credit_slots[o.id]
   _, seq = e.bump(flag + 8)
-  # Under fan-in a posted arrival at the root can race a returning slot increment at that same NIU. Keep both non-posted for route.
-  _fanin_bcast(e, group, flag, seq, response=flag + 32 if isinstance(group, Route) else 0)
-
-def _route(e, o):
-  (src,), (inbox, count), a = o.src, o.dst, o.arg
-  response = e.credit_slots[o.id] + 32
-  counter, cap = e.address(count), e.li(a.capacity)
-  e.st(counter, ZERO, 0)
-  e.fence()
-  _barrier(e, o)
-  with e.when(e.scalar(a.valid)):
-    peer = e.scalar(a.peer)
-    e.fw.atomic(counter, e.op("or", peer, e.li(1 << 24)), response=response)
-    index = e.ld(ZERO, response)
-    with e.when(e.op("slt", index, cap)):
-      addr = e.op("add", e.address(inbox), e.op("mul", index, e.li(src.nbytes)))
-      e.fw.send(peer, addr, e.address(src), src.nbytes)
-      e.fw.drain()
-  _barrier(e, o)
-  with e.when(e.op("slt", cap, e.ld(counter, 0))): e.st(counter, cap, 0)
-  e.fence()
+  _fanin_bcast(e, group, flag, seq)
 
 def _copy_l1_words(e, dst_reg, src_reg, nbytes: int):
   if nbytes <= 0: return
@@ -981,15 +919,13 @@ def emit_collective(e, o):
 
 def emit(p):
   if 8 * (len(p.inputs) + len(p.outputs)) + 4 * len(p.params) > abi.ARG_BYTES: raise ValueError("too many kernel arguments")
-  if p.credit_slots is not None: credit_slots, ctrl = p.credit_slots, p.ctrl_end
-  else:
-    base = max((o.arg.slot + 16 for o in p.ops if o.kind == "SYNC" and o.arg.via == "counter"), default=abi.KERNEL_CTRL)
-    credit_slots, ctrl = _alloc_credits(p, p.ops, base)
+  credit_slots, ctrl = p.credit_slots, p.ctrl_end
+  assert credit_slots is not None
   if ctrl > abi.KERNEL_CTRL + abi.CTRL_MAX: raise abi.L1Overflow("communication credits exceed control region")
   trips = {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
   traffic, ex_size, ex_rounds = [0, 0], 0, 0
   for o in p.ops:
-    if o.kind not in ("DMA", "COMM") or isinstance(o.arg, (RemoteRead, Port, Barrier)) or o.arg == "l1_copy": continue
+    if o.kind not in ("DMA", "COMM") or isinstance(o.arg, (RemoteRead, Barrier)) or o.arg == "l1_copy": continue
     calls = prod(trips.get(i, 1) for i in o.scope)
     if o.kind == "COMM":
       if o.arg == "exchange": ex_size, ex_rounds = o.src[0].nbytes, ex_rounds + calls

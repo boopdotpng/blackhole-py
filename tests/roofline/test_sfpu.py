@@ -159,11 +159,13 @@ def test_sfpu_wide_domains_and_all_lut_pieces(card):
                        np.linspace(-40000.0, 70000.0, 256, dtype=np.float32).reshape(1, 16, 16)], axis=0)
   qi = np.concatenate([np.full((1, 16, 16), (42 << 4) + 8, np.int32), np.full((1, 16, 16), -((42 << 4) + 8), np.int32),
                        np.linspace(-4000, 8000, 256, dtype=np.int32).reshape(1, 16, 16)], axis=0)
-  ou8, oi8, ou16, oi16, oiu8, oii8 = run_l1(card, lambda g, xf, xi: (
-    xf.stoch_round(dtypes.u8).pack(dtypes.i32), xf.stoch_round(dtypes.i8).pack(dtypes.i32),
-    xf.stoch_round(dtypes.u16).pack(dtypes.i32), xf.stoch_round(dtypes.i16).pack(dtypes.i32),
-    xi.stoch_round(dtypes.u8, shift=4).pack(dtypes.i32), xi.stoch_round(dtypes.i8, shift=4).pack(dtypes.i32),
-  ), (qf, qi), (dtypes.f32, dtypes.i32))
+  def quantize(g, xf, xi):
+    return (xf.stoch_round(dtypes.u8).pack(dtypes.i32), xf.stoch_round(dtypes.i8).pack(dtypes.i32),
+            xf.stoch_round(dtypes.u16).pack(dtypes.i32), xf.stoch_round(dtypes.i16).pack(dtypes.i32),
+            xi.stoch_round(dtypes.u8, shift=4).pack(dtypes.i32), xi.stoch_round(dtypes.i8, shift=4).pack(dtypes.i32))
+  # Lanes can round together, so sample both outcomes across several launches.
+  samples = [run_l1(card, quantize, (qf, qi), (dtypes.f32, dtypes.i32)) for _ in range(4)]
+  ou8, oi8, ou16, oi16, oiu8, oii8 = (np.concatenate(parts, axis=1) for parts in zip(*samples))
   for arr, lo_b, hi_b in ((ou8, 0, 255), (oi8, -127, 127), (ou16, 0, 65535), (oi16, -32767, 32767), (oiu8, 0, 255), (oii8, -127, 127)):
     assert arr.min() >= lo_b and arr.max() <= hi_b and set(np.unique(arr[0])) == {42, 43}
   for neg_arr in (oi8, oii8): assert set(np.unique(neg_arr[1])) == {-43, -42}
@@ -254,7 +256,9 @@ def test_sfpu_intrinsics_coords_and_transpose4(card):
     ("lane_col", lambda v: v + (bh.lane_col() & 1).cast(dtypes.f32),
      lambda v: v + (np.arange(16, dtype=np.int32) & 1).astype(np.float32), 8, 9.4),
   ):
-    profile(card, f"sfpu {name}", vector, dtypes.f32, (x,), _iter_ref(ref, x), TRIPS, Steady(n32 * floor_32, n32 * limit_32), op=fn)
+    # Keep repeated exponent shifts in the normal FP32 range where ldexp matches SFPDIVP2.
+    trips = 32 if name.startswith("divp2") else TRIPS
+    profile(card, f"sfpu {name}", vector, dtypes.f32, (x,), _iter_ref(ref, x), trips, Steady(n32 * floor_32, n32 * limit_32), op=fn)
 
   t4 = rng.uniform(0.25, 4.0, (4, 16, 16)).astype(np.float32)
   @bh.kernel(cores=1)

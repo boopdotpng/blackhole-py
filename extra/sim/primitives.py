@@ -1,4 +1,4 @@
-"""Collector for post-rewrite 12-op primitives: l1_copy, barrier, remote_read, route, channel,
+"""Collector for post-rewrite 12-op primitives: l1_copy, barrier, remote_read,
 store_l1, while_loop/scalar carries, splat, shuffles/sort, elwsub/elwmul, pack mask/fill/relu6,
 multi-face row_major I/O, and 2D DRAM DMA.
 """
@@ -20,11 +20,11 @@ _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "f16": dtypes.f16, "bfp8": dtypes
 
 
 # =============================================================================
-# Suite P1: L1 & Inter-worker NoC Primitives (l1_copy, barrier, remote_read, route, channel)
+# Suite P1: L1 & Inter-worker NoC Primitives (l1_copy, barrier, remote_read)
 # =============================================================================
 
 @cache
-def _make_l1_noc(kind, cores, trips, depth, group_mode, fanin):
+def _make_l1_noc(kind, cores, trips, group_mode, fanin):
   @b.kernel(cores=cores)
   def k_l1_copy(g, x):
     dst = g.l1(x)
@@ -47,40 +47,13 @@ def _make_l1_noc(kind, cores, trips, depth, group_mode, fanin):
     for _ in g.loop(trips): w.remote_read(peer)
     return w.remote_read(peer)
 
-  @b.kernel(cores=cores)
-  def k_route(g, x, ids):
-    grp = g.core.all if group_mode == "all" else g.core.col
-    out = g.l1((1, 16), dtypes.i32)
-    for _ in g.loop(trips):
-      inbox, n = x.route(to_core=ids.scalar(0), capacity=depth, group=grp)
-      out.store_l1(0, n)
-    return out
-
-  @b.kernel(cores=cores)
-  def k_channel(g, x):
-    dsts = g.core[1:]
-    out = g.dram((len(dsts), *x.shape), x.dtype)
-    ch = g.channel(x.shape, x.dtype, depth=depth, src=0, dst=dsts)
-    with g.role(0):
-      for i in g.loop(trips * len(dsts)): ch.push(x, to=1 + (i % len(dsts)))
-    with g.role(dsts) as rank:
-      if fanin:
-        for _, s in g.loop(trips, carry=dict(acc=b.zeros(x.shape))):
-          s.next(acc=s.acc + ch.pop(from_=0))
-        out[rank] = s.acc
-      else:
-        for _ in g.loop(trips): out[rank] = ch.pop(from_=0)
-    return out
-
-  return {"l1_copy": k_l1_copy, "barrier": k_barrier, "remote_read": k_remote_read, "route": k_route, "channel": k_channel}[kind]
+  return {"l1_copy": k_l1_copy, "barrier": k_barrier, "remote_read": k_remote_read}[kind]
 
 
 def _l1_noc_params(r):
   kind, cores, faces, dt = r["op"], r["cores"], r["faces"], _DT[r["dt"]]
-  k = _make_l1_noc(kind, cores, r["trips"], r.get("depth", 1), r.get("group_mode", "col"), r.get("fanin", False))
+  k = _make_l1_noc(kind, cores, r["trips"], r.get("group_mode", "col"), r.get("fanin", False))
   x = b.Buffer((faces, 16, 16), dt, l1=True)
-  if kind == "route":
-    return k, [x, b.Buffer((1, 16), dtypes.i32, l1=True)], {}
   return k, [x], {}
 
 
@@ -103,17 +76,6 @@ def prim_l1_noc_groups():
       gid += 1
       yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="remote_read", cores=cores, trips=t, faces=faces, dt="f32",
                   group_mode=gm, fanin=fi, variant=f"rr_{gm}_fi{int(fi)}_t{t}") for fi in (False, True) for t in (8, 32)]
-  # route: col & all
-  for cores, gm, cap in ((10, "col", 10), (40, "all", 8), (96, "all", 8)):
-    gid += 1
-    yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="route", cores=cores, trips=t, faces=f, dt="f32",
-                group_mode=gm, depth=cap, variant=f"rt_{gm}_f{f}_t{t}") for f in (1, 2) for t in (4, 16)]
-  # channel: 1->1 and 1->N, depth 1/2/4, compute vs dma-only
-  for cores in (2, 5, 9):
-    for faces in (1, 4):
-      gid += 1
-      yield [dict(suite="prim_l1_noc", seed=701, group=gid, op="channel", cores=cores, trips=16, faces=faces, dt="f32",
-                  depth=d, fanin=comp, variant=f"ch_d{d}_c{int(comp)}") for d in (1, 2, 4) for comp in (False, True)]
 
 
 # =============================================================================
@@ -327,11 +289,7 @@ def collect(out_path: str, suites):
           if isinstance(a, b.Buffer) and a.is_l1:
             if a.dtype in (dtypes.i32, dtypes.u32):
               arr = np.zeros(a.shape, dtype=np.int32)
-              if r["op"] == "route":
-                arr = ((np.arange(r["cores"], dtype=np.int32) + 1) % r["cores"])[:, None, None] * np.ones((1, *a.shape), np.int32)
-                buf = b.Buffer.shard_l1(arr, card, layout=b.TILED)
-              else:
-                buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True)
+              buf = b.Buffer.from_numpy(arr, a.dtype, layout=a.layout, device=card, l1=True)
             elif a.dtype is dtypes.bfp8:
               buf = b.Buffer.from_numpy(np.full((*a.tiles, 17, 16), 0x7F, np.uint8), dtypes.bfp8, layout=b.TILED, device=card, l1=True)
             else:
@@ -378,6 +336,6 @@ if __name__ == "__main__":
         enc = encode(p, params=r.get("params") or None)
         assert np.isfinite(enc[0]).all() and np.isfinite(enc[5]).all()
         n += 1
-    print(f"dry-run OK: {n} primitive configs lowered to emit and encoded in BHGRAPH6", flush=True)
+    print(f"dry-run OK: {n} primitive configs lowered to emit and encoded in BHGRAPH7", flush=True)
   else:
     collect(args.output, args.suites)

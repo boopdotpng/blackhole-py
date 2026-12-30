@@ -1,4 +1,4 @@
-"""BHGraph6 cycle-model graph encoding and C++ inference tests."""
+"""BHGraph7 cycle-model graph encoding and C++ inference tests."""
 from __future__ import annotations
 
 import numpy as np
@@ -29,7 +29,7 @@ def read(g, x, *, n):
   return x[start:start + n].read()[:1].pack()
 
 
-def test_bhgraph6_encode_includes_sync_noc_and_priors():
+def test_bhgraph7_encode_includes_sync_noc_and_priors():
   p = two_products.lower(*PRODUCTS, to="place")
   nodes, _, weights, edges, efeats, glob = encode(p)
   assert nodes.shape[1] == NODE_DIM
@@ -50,51 +50,61 @@ def test_bhgraph6_encode_includes_sync_noc_and_priors():
   assert not np.allclose(n_s, n_d)
 
 
-def test_bhgraph6_encodes_all_12_op_primitives():
+def test_bhgraph7_encodes_all_12_op_primitives():
   @bh.kernel(cores=10)
-  def k_comm(g, x, ids):
+  def k_comm(g, x):
     w = g.l1(x, shared=True)
     w[...] = x
     g.barrier(g.core.col)
     g.barrier(g.core.col)
     r = w.remote_read((0, 0))
     out = g.l1((1, 16), dtypes.i32)
-    _, n = r.route(to_core=ids.scalar(0), capacity=10, group=g.core.col)
-    out.store_l1(0, n)
-    return out
+    out.store_l1(0, g.core.id)
+    return r, out
 
-  @bh.kernel(cores=2)
-  def k_chan_while(g, x):
+  @bh.kernel(cores=1)
+  def k_while(g, x):
     out = g.dram((1, 16, 16))
-    ch = g.channel((16, 16), dtypes.f32, depth=2, src=0, dst=1)
-    with g.role(0):
-      for i in g.loop(4): ch.push(x[i].read())
-    with g.role(1):
-      for _, s in g.loop(4, carry=dict(acc=bh.zeros((16, 16)))):
-        s.next(acc=s.acc + ch.pop().shift_rows(1))
-      for _, w in g.while_loop(lambda i, w: w.k < 2, max_trips=4, carry=dict(acc=s.acc, k=0)):
-        w.next(acc=w.acc + 1.0, k=w.k + 1)
-      out[0] = w.acc.pack(mask=(8, 12), fill=float("-inf"))
+    for i, s in g.loop(4, carry=dict(acc=bh.zeros((16, 16)))):
+      s.next(acc=s.acc + x[i].read().shift_rows(1))
+    for _, w in g.while_loop(lambda i, w: w.k < 2, max_trips=4, carry=dict(acc=s.acc, k=0)):
+      w.next(acc=w.acc + 1.0, k=w.k + 1)
+    out[0] = w.acc.pack(mask=(8, 12), fill=float("-inf"))
     return out
 
-  p1 = k_comm.lower(bh.Buffer((1, 16, 16), dtypes.f32, l1=True), bh.Buffer((1, 16), dtypes.i32, l1=True), to="place")
+  p1 = k_comm.lower(bh.Buffer((1, 16, 16), dtypes.f32, l1=True), to="place")
   n1, _, w1, _, _, g1 = encode(p1)
   assert np.isfinite(n1).all() and np.isfinite(w1).all() and np.isfinite(g1).all()
   assert g1[16] == 0.0  # not Ethernet exchange
   assert g1[24] == 1.0  # DMA/COMM/SCALAR only (no TRISC)
-  for kname in ("L1_COPY", "BARRIER", "REMOTE_READ", "ROUTE", "STORE_L1"):
+  for kname in ("L1_COPY", "BARRIER", "REMOTE_READ", "STORE_L1"):
     assert float(n1[:, KIND_IDX[kname]].sum()) > 0.0, kname
 
-  p2 = k_chan_while.lower(bh.Buffer((4, 16, 16), dtypes.f32), to="place")
+  p2 = k_while.lower(bh.Buffer((4, 16, 16), dtypes.f32), to="place")
   n2, _, w2, _, _, g2 = encode(p2)
   assert np.isfinite(n2).all() and np.isfinite(w2).all() and np.isfinite(g2).all()
   assert g2[16] == 0.0 and g2[24] == 0.0
-  for kname in ("DRAM_READ", "PUSH", "POP", "SHUFFLE", "STEP", "PACK"):
+  for kname in ("DRAM_READ", "SHUFFLE", "STEP", "PACK"):
     assert float(n2[:, KIND_IDX[kname]].sum()) > 0.0, kname
 
 
+def test_training_and_cpp_inference_agree(tmp_path):
+  torch = pytest.importorskip("torch")
+  from extra.sim.model import CycleModel, pack_batch, save_weights
+  from tinybh.sim import Predictor
+
+  with torch.random.fork_rng(devices=[]), torch.no_grad():
+    torch.manual_seed(42)
+    model = CycleModel(hidden=16, depth=2).eval()
+    path = tmp_path / "weights.bin"
+    save_weights(model, path)
+    program = two_products.lower(*PRODUCTS, to="place")
+    expected = 2 ** model(pack_batch([encode(program)])).item()
+    assert Predictor(path).cycles(program) == pytest.approx(expected, rel=1e-4)
+
+
 @pytest.mark.skipif(not DEFAULT_WEIGHTS.exists(), reason="no trained weights present")
-def test_bhgraph6_predict_cycles_cpp():
+def test_bhgraph7_predict_cycles_cpp():
   p = two_products.lower(*PRODUCTS, to="place")
   assert predict_cycles(p) > 1000.0
   p_shared = read.specialize(n=4).lower(bh.Buffer((140 * 128, 16, 16), dtypes.f32), stride=0, to="place")

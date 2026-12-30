@@ -121,7 +121,7 @@ from tinybh import dtypes
 
 x = bh.Buffer((140, 16, 16), dtypes.bf16)
 
-# 1. GNN cycle simulator (~1-2% average error on P150, single kernels or whole @bh.jit models)
+# 1. GNN cycle simulator (requires retrained weights at tinybh/sim/data/p150_bhgraph7.bin)
 cyc = my_kernel.cycles(x)
 
 # 2. Hardware precision & quirk auditor (UNPACK / FPU / SFPU / PACK / Pack_L1_Acc)

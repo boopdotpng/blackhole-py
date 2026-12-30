@@ -2,7 +2,7 @@
 
 Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expressions emit nothing). Every `L1` handle and `Math` expression exposes the methods on `MathOps`, alongside Python operators `+`, `-`, `*`, `/`, `-x`, `abs(x)`, comparisons (`< <= > >= == !=`), bitwise ops (`& | ^ ~ << >>`), and matrix multiply (`@`).
 
-- **FPU (`@`, `matmul`, `elwadd`, `elwsub`, `elwmul`)** consumes `L1` (or `.to_src()`) faces and writes FP32 results to Dst. Moving FP32 values into SrcA/SrcB truncates them to TF32 (10-bit mantissa).
+- **FPU (`@`, `matmul`, `elwadd`, `elwsub`, `elwmul`)** consumes `L1` faces and writes FP32 results to Dst. Moving FP32 values into SrcA/SrcB truncates them to TF32 (10-bit mantissa).
 - **SFPU (`+`, `-`, `*`, transcendentals, lane ops)** runs directly in FP32/I32 Dst registers and automatically fuses consecutive operations.
 
 ## Pure Constructors & Face Coordinates
@@ -20,16 +20,6 @@ Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expre
 ::: tinybh.compiler.dsl.MathOps.elwadd
 ::: tinybh.compiler.dsl.MathOps.elwsub
 ::: tinybh.compiler.dsl.MathOps.elwmul
-::: tinybh.compiler.dsl.MathOps.to_src
-
-::: tinybh.compiler.dsl.Src
-    options:
-      members:
-        - bcast
-        - matmul
-        - elwadd
-        - elwsub
-        - elwmul
 
 ## Packing & Direct DRAM Output
 

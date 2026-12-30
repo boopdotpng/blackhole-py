@@ -11,25 +11,17 @@ def _extract_target_and_programs(impl, args: tuple, grid, kwargs: dict[str, Any]
   from tinybh.compiler.ir import KernelProgram
   from tinybh.runtime.graph import CompiledQueue, Queue, jit
 
-  if isinstance(impl, KernelProgram):
-    return impl, [impl]
-  if isinstance(impl, (Queue, CompiledQueue)):
-    progs = [op.payload[0] if isinstance(op.payload[0], KernelProgram) else impl._kernels.get(op.payload[0].pid)
-             for op in impl.ops if op.kind == "exec"]
-    return impl, progs
-  if isinstance(impl, jit) and not args and not kwargs and impl.queue is not None:
-    progs = [op.payload[0] if isinstance(op.payload[0], KernelProgram) else impl.queue._kernels.get(op.payload[0].pid)
-             for op in impl.queue.ops if op.kind == "exec"]
-    return impl.queue, progs
   if isinstance(impl, (Kernel, BuiltKernel)):
-    prog = impl.lower(*args, grid=grid, to="streams", **kwargs)
-    return prog, [prog]
-  if callable(impl):
-    q = Queue.capture(impl, *args, grid=grid, stage="streams", **kwargs)
-    progs = [op.payload[0] if isinstance(op.payload[0], KernelProgram) else q._kernels.get(op.payload[0].pid)
-             for op in q.ops if op.kind == "exec"]
-    return q, progs
-  raise TypeError(f"unsupported verification target {type(impl).__name__}")
+    impl = impl.lower(*args, grid=grid, to="streams", **kwargs)
+  if isinstance(impl, KernelProgram): return impl, [impl]
+  if isinstance(impl, jit) and not args and not kwargs and impl.queue is not None:
+    impl = impl.queue
+  if not isinstance(impl, (Queue, CompiledQueue)):
+    if not callable(impl): raise TypeError(f"unsupported verification target {type(impl).__name__}")
+    impl = Queue.capture(impl, *args, grid=grid, stage="streams", **kwargs)
+  progs = [op.payload[0] if isinstance(op.payload[0], KernelProgram) else impl._kernels.get(op.payload[0].pid)
+           for op in impl.ops if op.kind == "exec"]
+  return impl, progs
 
 
 def _check_programs(progs, *, allow_hazards: bool, max_bits_off: float | None) -> None:

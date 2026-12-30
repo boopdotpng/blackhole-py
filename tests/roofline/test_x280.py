@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import tinybh as bh
-import tinybh.x280 as bh_x280
+import infserver.x280 as bh_x280
 from tinybh import dtypes
 from tinybh.asm import assemble_rv32
 from tinybh.runtime import Queue, abi

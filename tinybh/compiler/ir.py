@@ -38,25 +38,13 @@ class Val:
   vmax: int
   __hash__ = None  # type: ignore[assignment]
   def __bool__(self): raise TypeError("symbolic condition: use when(), cond() or where()")
-  def __add__(self, y): return alu("add", self, y)
-  def __sub__(self, y): return alu("sub", self, y)
   def __rsub__(self, y): return alu("sub", y, self)
-  def __mul__(self, y): return alu("mul", self, y)
-  def __floordiv__(self, y): return alu("div", self, y)
-  def __mod__(self, y): return alu("rem", self, y)
-  def __lshift__(self, y): return alu("sll", self, y)
-  def __rshift__(self, y): return alu("sra", self, y)
   def __and__(self, y): return alu("and", self, y) if isinstance(y, (Val, int)) else NotImplemented
-  def __or__(self, y): return alu("or", self, y)
-  def __xor__(self, y): return alu("xor", self, y)
   def __invert__(self): return alu("xor", self, 1) if 0 <= self.vmin and self.vmax <= 1 else alu("xor", self, -1)
-  def __lt__(self, y): return alu("slt", self, y)
   def __gt__(self, y): return alu("slt", y, self)
   def __le__(self, y): return (self > y) ^ 1
   def __ge__(self, y): return (self < y) ^ 1
-  def __eq__(self, y): return alu("eq", self, y)  # type: ignore[override]
-  def __ne__(self, y): return alu("ne", self, y)  # type: ignore[override]
-  __radd__, __rmul__, __rand__, __ror__, __rxor__ = __add__, __mul__, __and__, __or__, __xor__
+  __rand__ = __and__
   def where(self, x, y):
     """Select `x` if this scalar predicate is nonzero, else `y` (supports both scalars and Dst math values)."""
     for v in (x, y):
@@ -81,6 +69,12 @@ class Val:
       case _ if not self.src: return str(self.arg)
       case _: return f"{self.op}({', '.join(map(str, self.src))})"
 
+for _op, _ms in (("add", ("__add__", "__radd__")), ("sub", ("__sub__",)), ("mul", ("__mul__", "__rmul__")),
+                 ("div", ("__floordiv__",)), ("rem", ("__mod__",)), ("sll", ("__lshift__",)), ("sra", ("__rshift__",)),
+                 ("or", ("__or__", "__ror__")), ("xor", ("__xor__", "__rxor__")), ("slt", ("__lt__",)),
+                 ("eq", ("__eq__",)), ("ne", ("__ne__",))):
+  for _m in _ms: setattr(Val, _m, lambda self, y, _op=_op: alu(_op, self, y))
+
 def param(slot: int, name: str, lo: int = -(1 << 31), hi: int = (1 << 31) - 1) -> Val:
   """Construct a launch-scalar `Val` parameter node at ABI `slot` with inclusive bounds `[lo, hi]`."""
   return node("param", (), (slot, name), lo, hi)
@@ -101,12 +95,12 @@ def load_refs(v: Any) -> tuple:
   for s in v.src: out.extend(load_refs(s))
   return tuple(out)
 
-def _walk_vals(x):
-  if isinstance(x, Val): yield from load_refs(x)
+def _iter_vals(x):
+  if isinstance(x, Val): yield x
   elif isinstance(x, tuple):
-    for y in x: yield from _walk_vals(y)
+    for y in x: yield from _iter_vals(y)
   elif is_dataclass(x) and not isinstance(x, (MemRef, type)):
-    for f in fields(x): yield from _walk_vals(getattr(x, f.name))
+    for f in fields(x): yield from _iter_vals(getattr(x, f.name))
 
 def op_load_refs(o: Op) -> tuple:
   """Collect all `MemRef`s indirectly read via `load_l1` expressions in `o`."""
@@ -114,7 +108,8 @@ def op_load_refs(o: Op) -> tuple:
   if isinstance(o.arg, Region):
     if o.kind in ("RANGE", "IF"):
       for v in (o.arg.bound, o.arg.test, *o.arg.scalars): refs.extend(load_refs(v))
-  elif isinstance(o.arg, (Scalar, Store, RemoteRead, Port, Route, Multicast, Send, Gather)): refs.extend(_walk_vals(o.arg))
+  elif isinstance(o.arg, (Scalar, Store, RemoteRead, Multicast, Send, Gather)):
+    for v in _iter_vals(o.arg): refs.extend(load_refs(v))
   else:
     for attr in ("scalar", "accumulate"):
       if isinstance(v := getattr(o.arg, attr, None), Val): refs.extend(load_refs(v))
@@ -365,12 +360,6 @@ class Barrier:
   """NoC group barrier descriptor (leader predicate, root target, rectangle, and peer count)."""
   leader: Val; target: Val; rect: Val; peers: Val
 
-@dataclass(frozen=True, slots=True, eq=False)
-class Route(Barrier):
-  """Dynamic many-to-many L1 routing descriptor extending `Barrier` with target `peer`, `valid`, and inbox `capacity`."""
-  peer: Val; valid: Val; capacity: int
-  peer_xy: tuple[Val, Val] | tuple[()] = ()
-
 @dataclass(frozen=True, slots=True)
 class ShardHint:
   """Untrusted proof hint: `g.shard(*dims)` partitions `0..prod(dims)-1` contiguously across `cores`."""
@@ -380,22 +369,6 @@ class ShardHint:
 class LoopHint:
   """Untrusted proof hint attached to a `RANGE` loop (e.g. recurrence or invariant kind for Lean)."""
   opener: int; kind: str; payload: tuple[object, ...] = ()
-
-@dataclass(frozen=True, slots=True, eq=False)
-class Port:
-  """Base FIFO channel endpoint descriptor connecting `sources` and `targets` with ring `depth`."""
-  peer: Val; sources: tuple[int, ...]; targets: tuple[int, ...]; depth: int
-  def buffers(self, o):
-    """Return `(ring, item)` `MemRef`s for a `Push` or `Pop` channel op."""
-    return (o.dst[0], o.src[0]) if isinstance(self, Push) else (o.src[0], o.dst[0])
-
-class Push(Port):
-  """Channel producer endpoint descriptor (`channel.push`)."""
-  __slots__ = ()
-
-class Pop(Port):
-  """Channel consumer endpoint descriptor (`channel.pop`)."""
-  __slots__ = ()
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Op:
@@ -583,26 +556,15 @@ class KernelProgram:
 
 
 def _used_specials(p: KernelProgram) -> set[str]:
-  found: set[str] = set()
-  seen: set[int] = set()
-  def walk(v: Any):
-    if not isinstance(v, Val) or id(v) in seen: return
+  found, seen = set(), set()
+  def walk(v: Val):
+    if id(v) in seen: return
     seen.add(id(v))
     if v.op == "special" and isinstance(v.arg, str): found.add(v.arg)
     for s in v.src: walk(s)
   for o in (p.trace or p).ops:
     for r in (*o.src, *o.dst): walk(r.offset)
-    a = o.arg
-    if isinstance(a, Val): walk(a)
-    elif isinstance(a, Region):
-      walk(a.bound); walk(a.test)
-      for s in a.scalars: walk(s)
-    elif hasattr(a, "__dataclass_fields__"):
-      for f in a.__dataclass_fields__:
-        fv = getattr(a, f)
-        if isinstance(fv, Val): walk(fv)
-        elif isinstance(fv, tuple):
-          for x in fv: walk(x)
+    for v in _iter_vals(o.arg): walk(v)
   return found
 
 

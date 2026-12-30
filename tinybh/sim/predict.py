@@ -4,13 +4,14 @@ import ctypes, struct, subprocess
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 import numpy as np
 from ..compiler import _version
 from .graph import EDGE_DIM, GLOBAL_DIM, NODE_DIM, NUM_RELS, encode
 
-MAGIC, DIR_RELS = b"BHGRAPH6", 2 * NUM_RELS
-DEFAULT_WEIGHTS = Path(__file__).with_name("data") / "p150_bhgraph6.bin"
-DEFAULT_ENSEMBLE = tuple(Path(__file__).with_name("data") / n for n in ("p150_bhgraph6.bin", "p150_bhgraph6_s2.bin", "p150_bhgraph6_s3.bin"))
+MAGIC, DIR_RELS = b"BHGRAPH7", 2 * NUM_RELS
+DEFAULT_WEIGHTS = Path(__file__).with_name("data") / "p150_bhgraph7.bin"
+DEFAULT_ENSEMBLE = tuple(Path(__file__).with_name("data") / n for n in ("p150_bhgraph7.bin", "p150_bhgraph7_s2.bin", "p150_bhgraph7_s3.bin"))
 
 def _expected_params(h: int, d: int, r: int) -> int:
   dm = DIR_RELS * r
@@ -67,7 +68,7 @@ def default_predictor() -> Predictor | EnsemblePredictor:
 def predict_cycles(p: Any, *, params: dict[str, int] | None = None) -> float:
   """Predict P150 Blackhole device cycles offline for a placed `KernelProgram`.
 
-  Uses the default GNN ensemble (typically within 1-2% average error on P150 without touching hardware).
+  Requires trained BHGRAPH7 weights in the simulator data directory.
   Most users call `kernel.cycles(*specs, params=...)` or `queue.cycles(params=...)` directly.
 
   Args:
@@ -77,7 +78,7 @@ def predict_cycles(p: Any, *, params: dict[str, int] | None = None) -> float:
   Returns:
     Predicted device cycle count (`float`).
 
-  ```python exec="true" source="above" result="python"
+  ```python
   import tinybh as bh
   from tinybh import dtypes
 

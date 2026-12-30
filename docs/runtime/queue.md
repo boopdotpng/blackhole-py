@@ -25,7 +25,6 @@ Every Blackhole card executes a single ordered X280 command ring. `Queue` record
         - cpu_call
         - copy
         - shard_l1
-        - block
         - compile
         - run
         - precision
@@ -42,7 +41,6 @@ Every Blackhole card executes a single ordered X280 command ring. `Queue` record
         - precision
         - cycles
 
-## Parameters & Blocks (`Param`, `QueueBlock`)
+## Parameters (`Param`)
 
 ::: tinybh.runtime.graph.Param
-::: tinybh.runtime.graph.QueueBlock

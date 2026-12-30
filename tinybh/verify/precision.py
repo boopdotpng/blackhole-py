@@ -38,8 +38,7 @@ _FMT_MAN_BITS: dict[DType, int] = {
 }
 
 def _short_origin(origin: str) -> str:
-  if not origin: return ""
-  return ", ".join(f"{Path(p).name}:{l}" if s else x for x in origin.split(", ") for p, s, l in (x.rpartition(":"),))
+  return ", ".join(f"{Path(p).name}:{l}" if s else x for x in origin.split(", ") for p, s, l in (x.rpartition(":"),)) if origin else ""
 
 def _bits_off(err: float, hw_max: float) -> float:
   return 0.0 if err <= hw_max else max(0.0, math.log2(max(err, FP32_EPS) / max(hw_max, FP32_EPS)))
@@ -48,7 +47,6 @@ def _eff_bits(err: float) -> float:
   return 24.0 if err <= FP32_EPS else max(0.0, min(24.0, -math.log2(err)))
 
 def mvmul_max_rel_err(a_man_bits: int, b_man_bits: int, phases: frozenset[int]) -> float:
-  """Return the worst-case relative error of Blackhole MVMUL/ELWMUL for SrcA/SrcB mantissa widths and active fidelity `phases`."""
   if not (0 <= a_man_bits <= 10 and 0 <= b_man_bits <= 10): raise ValueError(f"unsupported Src mantissa widths ({a_man_bits}, {b_man_bits})")
   a_lo_max, a_drop_max = (63 & ~((1 << (10 - a_man_bits)) - 1)) & ~1, int(a_man_bits == 10)
   b_lo_max = 15 & ~((1 << (10 - b_man_bits)) - 1)
@@ -63,141 +61,80 @@ def mvmul_max_rel_err(a_man_bits: int, b_man_bits: int, phases: frozenset[int]) 
 
 @dataclass(frozen=True)
 class Quirk:
-  """Hardware precision hazard, avoidable loss, or informational note attached to an audited op."""
   code: str
-  severity: str  # "hazard" | "loss" | "info"
+  severity: str
   detail: str
 
 @dataclass(frozen=True)
 class OpPrecision:
-  """Per-op precision audit comparing actual Blackhole execution error against the hardware maximum for its dtypes."""
-  op_id: int
-  origin: str
-  unit: str
-  kind: str
-  rel_err: float
-  hw_max_err: float
-  avoidable_err: float
-  effective_bits: float
-  hw_max_bits: float
-  bits_off: float
-  intermediate: bool = False
-  acc_steps: int = 0
-  err_kind: str = "rel"
-  quirks: tuple[Quirk, ...] = ()
+  op_id: int; origin: str; unit: str; kind: str
+  rel_err: float; hw_max_err: float; avoidable_err: float
+  effective_bits: float; hw_max_bits: float; bits_off: float
+  intermediate: bool = False; acc_steps: int = 0; err_kind: str = "rel"; quirks: tuple[Quirk, ...] = ()
   @property
-  def hazards(self) -> tuple[Quirk, ...]:
-    """Hardware-hazard quirks (`severity == 'hazard'`) on this op."""
-    return tuple(q for q in self.quirks if q.severity == "hazard")
+  def hazards(self) -> tuple[Quirk, ...]: return tuple(q for q in self.quirks if q.severity == "hazard")
   @property
-  def short_origin(self) -> str:
-    """Basename-shortened source location string for this op."""
-    return _short_origin(self.origin)
-  def to_dict(self) -> dict[str, Any]:
-    """Serialize this op's precision audit record to a JSON-friendly dictionary."""
-    return {**asdict(self), "short_origin": self.short_origin}
+  def short_origin(self) -> str: return _short_origin(self.origin)
+  def to_dict(self) -> dict[str, Any]: return {**asdict(self), "short_origin": self.short_origin}
 
 def _fmt_op_line(o: OpPrecision, *, verbose: bool = False, indent: str = "  ") -> str:
   tag = f"{o.bits_off:.2f}b off" if o.bits_off > 0 else "hw-max"
   extra = f" [{', '.join(q.code for q in o.quirks)}]" if o.quirks else ""
-  loc = o.origin if verbose else (o.short_origin or o.origin)
-  return f"{indent}#{o.op_id:<3d} {o.unit:<6s} {o.kind:<34s} {tag:<12s} err={o.rel_err:.3e} ({o.err_kind}) hw_max={o.hw_max_err:.3e}{extra} @ {loc}"
+  return f"{indent}#{o.op_id:<3d} {o.unit:<6s} {o.kind:<34s} {tag:<12s} err={o.rel_err:.3e} ({o.err_kind}) hw_max={o.hw_max_err:.3e}{extra} @ {o.origin if verbose else (o.short_origin or o.origin)}"
+
+class _ReportBase:
+  def _all_ops(self) -> Iterable[OpPrecision]: raise NotImplementedError
+  @property
+  def bits_off(self) -> float: return max((o.bits_off for o in self._all_ops()), default=0.0)
+  @property
+  def avoidable_err(self) -> float: return max((o.avoidable_err for o in self._all_ops()), default=0.0)
+  @property
+  def max_err(self) -> float: return max((o.rel_err for o in self._all_ops()), default=0.0)
+  @property
+  def quirks(self) -> tuple[Quirk, ...]: return tuple({q.code: q for o in self._all_ops() for q in o.quirks}.values())
+  @property
+  def hazards(self) -> tuple[Quirk, ...]: return tuple(q for q in self.quirks if q.severity == "hazard")
+  @property
+  def by_unit(self) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for o in self._all_ops(): out[o.unit] = max(out.get(o.unit, 0.0), o.bits_off)
+    return out
+  def __str__(self) -> str: return self.format()  # type: ignore[attr-defined]
 
 @dataclass(frozen=True)
-class KernelReport:
-  """Offline precision and hardware-quirk audit report for a single kernel."""
+class KernelReport(_ReportBase):
   name: str
   ops: tuple[OpPrecision, ...]
   unknowns: tuple[str, ...] = ()
-  @property
-  def bits_off(self) -> float:
-    """Maximum avoidable precision loss (in bits below hardware-optimal) across all ops."""
-    return max((o.bits_off for o in self.ops), default=0.0)
-  @property
-  def avoidable_err(self) -> float:
-    """Maximum avoidable error above hardware-optimal across all audited ops."""
-    return max((o.avoidable_err for o in self.ops), default=0.0)
-  @property
-  def max_err(self) -> float:
-    """Maximum raw execution error across all audited ops."""
-    return max((o.rel_err for o in self.ops), default=0.0)
-  @property
-  def by_unit(self) -> dict[str, float]:
-    """Maximum `bits_off` per hardware execution unit (`unpack`, `fpu`, `sfpu`, `pack`, `l1_acc`)."""
-    out: dict[str, float] = {}
-    for o in self.ops: out[o.unit] = max(out.get(o.unit, 0.0), o.bits_off)
-    return out
-  @property
-  def quirks(self) -> tuple[Quirk, ...]:
-    """Deduplicated tuple of all hardware quirks observed in this kernel."""
-    return tuple({q.code: q for o in self.ops for q in o.quirks}.values())
-  @property
-  def hazards(self) -> tuple[Quirk, ...]:
-    """Deduplicated tuple of hardware-hazard quirks (`severity == 'hazard'`) in this kernel."""
-    return tuple(q for q in self.quirks if q.severity == "hazard")
+  def _all_ops(self) -> Iterable[OpPrecision]: return self.ops
   @property
   def worst_op(self) -> OpPrecision | None:
-    """Single op with the highest precision loss/hazard severity, or `None` if empty."""
     return max(self.ops, key=lambda o: (o.bits_off, o.avoidable_err, len(o.hazards), o.rel_err)) if self.ops else None
   def sites(self, *, include_info: bool = False) -> tuple[OpPrecision, ...]:
-    """Return ops with avoidable precision loss or hazards (or all quirks when `include_info=True`)."""
     return tuple(o for o in self.ops if o.bits_off > 0 or (o.quirks if include_info else o.hazards))
   def to_dict(self) -> dict[str, Any]:
-    """Serialize this kernel precision report to a JSON-friendly dictionary."""
     return {"name": self.name, "bits_off": round(self.bits_off, 4), "avoidable_err": self.avoidable_err, "max_err": self.max_err,
             "hazard_count": len(self.hazards), "quirk_count": len(self.quirks),
             "by_unit": {u: round(v, 4) for u, v in sorted(self.by_unit.items())},
             "ops": [o.to_dict() for o in self.ops], "quirks": [asdict(q) for q in self.quirks], "unknowns": list(self.unknowns)}
-  def __str__(self) -> str: return self.format()
   def format(self, *, verbose: bool = False) -> str:
-    """Format this precision report as a human-readable multi-line string."""
     head = f"KernelReport({self.name}): bits_off={self.bits_off:.2f} avoidable_err={self.avoidable_err:.3e} hazards={len(self.hazards)} ops={len(self.ops)}"
     return "\n".join([head, *(_fmt_op_line(o, verbose=verbose) for o in self.sites(include_info=verbose)), *(f"  [UNKNOWN] {u}" for u in self.unknowns)])
 
 @dataclass(frozen=True)
-class GraphReport:
-  """Offline precision and hardware-quirk audit aggregated across a `Queue`, `CompiledQueue`, or `@bh.jit`."""
+class GraphReport(_ReportBase):
   kernels: tuple[KernelReport, ...]
   launch_counts: dict[str, int]
   total_launches: int
   missing_kernels: tuple[str, ...] = ()
   spec_counts: tuple[int, ...] = ()
+  def _all_ops(self) -> Iterable[OpPrecision]: return (o for k in self.kernels for o in k.ops)
   def _count_for(self, idx: int, k: KernelReport) -> int:
     return self.spec_counts[idx] if idx < len(self.spec_counts) else self.launch_counts.get(k.name, 1)
-  @property
-  def bits_off(self) -> float:
-    """Maximum avoidable precision loss (in bits) across all kernels in this graph."""
-    return max((k.bits_off for k in self.kernels), default=0.0)
-  @property
-  def avoidable_err(self) -> float:
-    """Maximum avoidable error above hardware-optimal across all kernels in this graph."""
-    return max((k.avoidable_err for k in self.kernels), default=0.0)
-  @property
-  def max_err(self) -> float:
-    """Maximum raw execution error across all kernels in this graph."""
-    return max((k.max_err for k in self.kernels), default=0.0)
-  @property
-  def quirks(self) -> tuple[Quirk, ...]:
-    """Deduplicated tuple of all hardware quirks observed across this graph."""
-    return tuple({q.code: q for k in self.kernels for q in k.quirks}.values())
-  @property
-  def hazards(self) -> tuple[Quirk, ...]:
-    """Deduplicated tuple of hardware-hazard quirks across this graph."""
-    return tuple(q for q in self.quirks if q.severity == "hazard")
-  @property
-  def by_unit(self) -> dict[str, float]:
-    """Maximum `bits_off` per hardware execution unit across all kernels in this graph."""
-    out: dict[str, float] = {}
-    for k in self.kernels:
-      for o in k.ops: out[o.unit] = max(out.get(o.unit, 0.0), o.bits_off)
-    return out
   def sites(self, *, include_info: bool = False) -> tuple[tuple[str, int, OpPrecision], ...]:
-    """Return `(kernel_name, launch_count, op)` rows sorted by worst precision loss and hazard count."""
     rows = [(k.name, self._count_for(i, k), o) for i, k in enumerate(self.kernels) for o in k.sites(include_info=include_info)]
     return tuple(sorted(rows, key=lambda r: (-r[2].bits_off, -r[2].avoidable_err, -len(r[2].hazards), r[0], r[2].op_id)))
-  def __str__(self) -> str: return self.format()
   def format(self, *, verbose: bool = False) -> str:
-    """Format this aggregated graph precision report as a human-readable multi-line string."""
     lines = [f"GraphReport: bits_off={self.bits_off:.2f} avoidable_err={self.avoidable_err:.3e} hazards={len(self.hazards)} unique_kernels={len(self.kernels)} launches={self.total_launches}"]
     if self.by_unit: lines.append("  by_unit: " + " ".join(f"{u}={v:.2f}b" for u, v in sorted(self.by_unit.items())))
     groups: dict[tuple, list[Any]] = {}
@@ -210,12 +147,10 @@ class GraphReport:
       else: groups[gkey] = [1, cnt, k]
     for n_specs, cnt, k in sorted(groups.values(), key=lambda g: (-g[2].bits_off, -g[2].avoidable_err, -len(g[2].hazards), g[2].name)):
       w, ksites = k.worst_op, k.sites()
-      wstr = f" worst={w.unit}:{w.kind}" if w else ""
-      loc = f" @ {w.short_origin}" if w and w.short_origin else ""
+      wstr, loc = (f" worst={w.unit}:{w.kind}" if w else ""), (f" @ {w.short_origin}" if w and w.short_origin else "")
       more = f" (+{len(ksites) - 1} more)" if len(ksites) > 1 and not verbose else ""
       hstr = f" hazards=[{', '.join(q.code for q in k.hazards)}]" if k.hazards else ""
-      sstr = f" ({n_specs} specs)" if n_specs > 1 else ""
-      lines.append(f"  {k.name:<28s} x{cnt:<3d} bits_off={k.bits_off:5.2f} err={k.avoidable_err:.3e}{wstr}{loc}{more}{hstr}{sstr}")
+      lines.append(f"  {k.name:<28s} x{cnt:<3d} bits_off={k.bits_off:5.2f} err={k.avoidable_err:.3e}{wstr}{loc}{more}{hstr}{f' ({n_specs} specs)' if n_specs > 1 else ''}")
       if verbose: lines.extend(_fmt_op_line(o, verbose=True, indent="      ") for o in ksites)
     lines.extend(f"  [UNKNOWN] missing KernelProgram IR for {m}" for m in self.missing_kernels)
     return "\n".join(lines)
@@ -227,19 +162,19 @@ def _make_op(op: Op, unit: str, kind: str, rel_err: float, hw_max: float, *, ori
   return OpPrecision(op.id, op.origin if origin is None else origin, unit, kind, rel_err, hw_max, max(0.0, rel_err - hw_max),
                      _eff_bits(rel_err), _eff_bits(hw_max), _bits_off(rel_err, hw_max), intermediate, acc_steps, err_kind, tuple(quirks))
 
+def _is_mma_only(op: Op, users: dict[int, list[Op]]) -> bool:
+  dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
+  return bool(dst_users) and all(x.kind == "FPU" and isinstance(x.arg, InstPlan) and x.arg.kind in ("mma", "mul") for x in dst_users)
+
 def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpPrecision:
-  if not op.src:
-    dt = plan.target or op.dst[0].dtype
-    return _make_op(op, "unpack", f"{plan.kind} {dt.name} ({op.dst[0].space})", 0.0, 0.0)
+  if not op.src: return _make_op(op, "unpack", f"{plan.kind} {(plan.target or op.dst[0].dtype).name} ({op.dst[0].space})", 0.0, 0.0)
   cm, src_dt, dst_dt = _cfg_map(plan), plan.source or op.src[0].dtype, plan.target or op.dst[0].dtype
   u = int(op.dst[0].space == "B")
-  in_fmt, out_fmt, lf8_e4m3 = cm.get(f"unpack[{u}].in_fmt"), cm.get(f"unpack[{u}].out_fmt"), bool(cm.get(f"unpack[{u}].lf8_e4m3", 0))
-  to_dst = bool(cm.get(f"unpack[{u}].unpack_to_dst[0]", op.dst[0].space == "Dst"))
+  in_fmt, out_fmt, to_dst = cm.get(f"unpack[{u}].in_fmt"), cm.get(f"unpack[{u}].out_fmt"), bool(cm.get(f"unpack[{u}].unpack_to_dst[0]", op.dst[0].space == "Dst"))
   quirks, rel_err, hw_max = [], 0.0, 0.0
   if src_dt is dtypes.f32 and not to_dst:
     if out_fmt == DF.TF32 or dst_dt is dtypes.tf32:
-      dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
-      mma_only = bool(dst_users) and all(x.kind == "FPU" and isinstance(x.arg, InstPlan) and x.arg.kind in ("mma", "mul") for x in dst_users)
+      mma_only = _is_mma_only(op, users)
       rel_err, hw_max = 2.0**-10, (2.0**-10 if mma_only else 0.0)
       quirks.append(Quirk("unpack_f32_to_tf32_trunc", "info" if mma_only else "loss",
                           "UNPACR FP32->TF32 truncates low 13 mantissa bits" + (" (Src HW max)" if mma_only else " (use unpack_dst for exact FP32)")))
@@ -262,13 +197,14 @@ def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpP
     if in_fmt in (DF.BFP8, DF.BFP4): quirks.append(Quirk("bfp_a_exp_wrap_and_sat", "hazard", "BFP*a unpack wraps 5-bit exponents and saturates all-ones"))
   return _make_op(op, "unpack", f"{plan.kind} {src_dt.name}->{dst_dt.name} ({op.dst[0].space})", rel_err, hw_max, quirks=quirks)
 
-def _analyze_movd2src(op: Op, plan: InstPlan, users: dict[int, list[Op]]) -> OpPrecision:
-  dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
-  mma_only = bool(dst_users) and all(x.kind == "FPU" and isinstance(x.arg, InstPlan) and x.arg.kind in ("mma", "mul") for x in dst_users)
-  rel_err, hw_max = 2.0**-10, (2.0**-10 if mma_only else 0.0)
-  quirk = Quirk("movd2src_f32_to_tf32_trunc", "info" if mma_only else "loss",
-                f"{plan.kind.upper()} FP32->TF32 truncates low 13 mantissa bits" + (" (Src HW max)" if mma_only else ""))
-  return _make_op(op, "fpu", f"{plan.kind} f32->tf32 ({op.dst[0].space})", rel_err, hw_max, quirks=(quirk,))
+def _fpu_phases(plan: MatrixPlan, cm: dict[str, Any]) -> tuple[int, int, frozenset[int]]:
+  n = plan.fidelity or 1
+  incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if n > 1 else 0
+  return n, incr, frozenset((k * incr) & 3 for k in range(n))
+
+def _man_bits(dt: DType) -> int | None:
+  df = cfg.DTYPE_FMT.get(fmt(dt))
+  return None if df is None else (2 if dt is dtypes.bfp4 else df.man_bits)
 
 def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   cm = _cfg_map(plan)
@@ -283,29 +219,19 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
       quirks.append(Quirk("gmpool_fp16_wrong_exp", "hazard", f"GMPOOL {src_dt.name} into FP32 Dst writes unrebiased exponent (value * 2^32) with 7b mantissa"))
       return _make_op(op, "fpu", f"gmpool {src_dt.name}", 1.0, 0.0, quirks=quirks)
     return _make_op(op, "fpu", f"gmpool {src_dt.name}", 0.0 if fp32_dst else 2.0**-10, 0.0, quirks=quirks)
+  phases_n, incr, active = _fpu_phases(plan, cm)
   if plan.kind == "sum_rows":
     a = op.src[-1]
-    dfa = cfg.DTYPE_FMT.get(fmt(a.dtype))
-    ma = (2 if a.dtype is dtypes.bfp4 else dfa.man_bits) if dfa is not None else 0
-    phases_n = plan.fidelity or 1
-    incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if phases_n > 1 else 0
-    active = frozenset((k * incr) & 3 for k in range(phases_n))
+    ma = _man_bits(a.dtype) or 0
     rel_err, hw_max = mvmul_max_rel_err(ma, 0, active), mvmul_max_rel_err(ma, 0, frozenset({0, 1, 2, 3}))
     quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU lane alignment rounds products to 10 fractional bits"))
     return _make_op(op, "fpu", f"sum_rows {a.dtype.name} HiFi{phases_n}", rel_err if fp32_dst else max(rel_err, 2.0**-10), hw_max, quirks=quirks)
   name, inst = ("mma", "MVMUL") if plan.kind == "mma" else ("elwmul", "ELWMUL")
   b, a = op.src[-2:]
-  dfa, dfb = cfg.DTYPE_FMT.get(fmt(a.dtype)), cfg.DTYPE_FMT.get(fmt(b.dtype))
-  if dfa is None or dfb is None:
+  ma, mb = _man_bits(a.dtype), _man_bits(b.dtype)
+  if ma is None or mb is None or not (0 <= ma <= 10 and 0 <= mb <= 10):
     return _make_op(op, "fpu", f"{name} {a.dtype.name}x{b.dtype.name}", 0.0, 0.0,
                     quirks=(Quirk("unmodeled_fpu_format", "info", f"Unmodeled FPU formats ({a.dtype.name}, {b.dtype.name})"),))
-  ma, mb = (2 if a.dtype is dtypes.bfp4 else dfa.man_bits), (2 if b.dtype is dtypes.bfp4 else dfb.man_bits)
-  if not (0 <= ma <= 10 and 0 <= mb <= 10):
-    return _make_op(op, "fpu", f"{name} {a.dtype.name}x{b.dtype.name}", 0.0, 0.0,
-                    quirks=(Quirk("unmodeled_fpu_format", "info", f"Unsupported Src mantissa widths ({ma}, {mb})"),))
-  phases_n = plan.fidelity or 1
-  incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if phases_n > 1 else 0
-  active = frozenset((k * incr) & 3 for k in range(phases_n))
   if phases_n > 1 and len(active) < phases_n:
     quirks.append(Quirk(f"{name}_duplicate_phase", "hazard", f"{inst} repeats phases {sorted(active)} with fidelity_incr={incr}"))
   rel_err, hw_max = mvmul_max_rel_err(ma, mb, active), mvmul_max_rel_err(ma, mb, frozenset({0, 1, 2, 3}))
@@ -326,8 +252,7 @@ def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
       out.append(_make_op(op, "sfpu", u.op, err, hw_max, origin=origin, err_kind=ekind, quirks=(Quirk(code, "loss", detail),)))
     elif (isinstance(u, lr.LUnary) and u.op == "stoch_round") or (isinstance(u, lr.LSf) and u.op == "stoch_round_i32"):
       man = _FMT_MAN_BITS.get(u.dtype, 7)
-      err = 2.0**-man if dtypes.is_float(u.dtype) else 0.0
-      hw_max = 2.0**-(man + 1) if dtypes.is_float(u.dtype) else 0.0
+      err, hw_max = (2.0**-man, 2.0**-(man + 1)) if dtypes.is_float(u.dtype) else (0.0, 0.0)
       out.append(_make_op(op, "sfpu", f"stoch_round({u.dtype.name})", err, hw_max, origin=origin,
                           quirks=(Quirk("stoch_round_bias", "hazard", "SFPSTOCHRND >= count biases exact inputs upward when count=0"),)))
     elif isinstance(u, lr.LUnary) and u.op == "arecip" and not any(isinstance(p, lr.LUnary) and p.op in ("recip", "recip_fast") for p in nodes):
@@ -342,8 +267,7 @@ def _l1_acc_steps(op: Op, plan: PackPlan, ranges: dict[int, Op]) -> int:
   if acc is None: return int(bool(_cfg_map(plan).get("pack.ctx[0].l1_acc", 0)))
   if acc.op == "const":
     if not acc.arg: return 0
-    return math.prod(
-      max(1, int(cast(Region, ranges[s].arg).bound.vmax)) for s in op.scope if s in ranges and any(x.space == "L1" for x in ranges[s].dst))
+    return math.prod(max(1, int(cast(Region, ranges[s].arg).bound.vmax)) for s in op.scope if s in ranges and any(x.space == "L1" for x in ranges[s].dst))
   def idx_ids(v):
     if v.op == "index": yield v.arg
     for s in v.src: yield from idx_ids(s)
@@ -453,7 +377,7 @@ def _intermediate_pack_ids(p: KernelProgram, intermediate_outputs: frozenset[int
     latest[key] = o.id
   return res
 
-def _analyze_kernel(p: KernelProgram, *, intermediate_outputs: Iterable[int] = (), _cache_trace: KernelProgram | None = None) -> KernelReport:
+def _analyze_kernel(p: KernelProgram, *, intermediate_outputs: Iterable[int] = ()) -> KernelReport:
   from tinybh.compiler.lower import select
   p = select(p) if p.stage == "trace" else (select(p.trace) if p.trace is not None else p)
   inter_packs = _intermediate_pack_ids(p, frozenset(intermediate_outputs))
@@ -468,7 +392,6 @@ def _analyze_kernel(p: KernelProgram, *, intermediate_outputs: Iterable[int] = (
     plan = o.arg
     if not isinstance(plan, InstPlan): continue
     if o.kind == "UNPACK" and isinstance(plan, UnpackPlan): records.append(_analyze_unpack(o, plan, users))
-    elif o.kind == "FPU" and plan.kind in ("movd2a", "movd2b"): records.append(_analyze_movd2src(o, plan, users))
     elif o.kind == "FPU" and isinstance(plan, MatrixPlan): records.append(_analyze_fpu(o, plan))
     elif isinstance(plan, SfpuPlan): records.extend(_analyze_sfpu(o, plan))
     elif o.kind == "PACK" and isinstance(plan, PackPlan):
@@ -481,25 +404,22 @@ def _span_overlaps(a, b) -> bool:
   if not hasattr(a, "addr") or not hasattr(b, "addr"): return a is b
   return a.card is b.card and a.space == b.space and (a.space != "pending" or a.root is b.root) and a.addr < b.addr + b.nbytes and b.addr < a.addr + a.nbytes
 
+def _op_intermediate_outputs(ops: Sequence[Any], i: int) -> frozenset[int]:
+  later = [m for nxt in ops[i + 1:] for m in nxt.reads]
+  return frozenset(oi for oi, w in enumerate(ops[i].writes) if any(_span_overlaps(w, r) for r in later))
+
 def graph_intermediate_outputs(graph) -> dict[int, set[int]]:
-  """Map each kernel key in `graph` to the set of its output indices that are read by subsequent launches."""
   if not hasattr(graph, "ops"): return {}
   out: dict[int, set[int]] = {}
   for i, op in enumerate(graph.ops):
-    if op.kind != "exec": continue
-    later = [m for nxt in graph.ops[i + 1:] for m in nxt.reads]
-    if inter := {oi for oi, w in enumerate(op.writes) if any(_span_overlaps(w, r) for r in later)}:
+    if op.kind == "exec" and (inter := _op_intermediate_outputs(graph.ops, i)):
       key = op.payload[0].pid if hasattr(op.payload[0], "pid") else id(op.payload[0])
       out.setdefault(key, set()).update(inter)
   return out
 
 def _aggregate(entries: Iterable[tuple[Any, KernelProgram | None, frozenset[int], str]]) -> GraphReport:
   cache_idx: dict[Any, int] = {}
-  reports: list[KernelReport] = []
-  spec_counts: list[int] = []
-  launch_counts: Counter[str] = Counter()
-  missing: list[str] = []
-  total = 0
+  reports, spec_counts, launch_counts, missing, total = [], [], Counter(), [], 0
   for key, kp, inter, label in entries:
     total += 1
     if kp is None: missing.append(label); continue
@@ -524,47 +444,14 @@ def _analyze_graph(graph) -> GraphReport:
         p0 = op.payload[0]
         kp = p0 if isinstance(p0, KernelProgram) else by_pid.get(p0.pid)
         key_id = id(kp) if isinstance(p0, KernelProgram) else p0.pid
-        later = [m for nxt in ops[i + 1:] for m in nxt.reads]
-        inter = frozenset(oi for oi, w in enumerate(op.writes) if any(_span_overlaps(w, r) for r in later))
+        inter = _op_intermediate_outputs(ops, i)
         yield (key_id, inter), kp, inter, op.name
     return _aggregate(execs())
   items = list(graph.values()) if isinstance(graph, dict) else list(graph)
   return _aggregate(((kp.binary.pid if isinstance(kp, KernelProgram) and kp.binary else id(kp), kp if isinstance(kp, KernelProgram) else None, frozenset(), repr(kp)) for kp in items))
 
 def analyze(target: Any, *args: Any, grid: Any = None, intermediate_outputs: Iterable[int] = (), **kwargs: Any) -> KernelReport | GraphReport:
-  """Audit hardware precision and Blackhole quirks offline for a kernel or multi-kernel graph.
-
-  Inspects every `UNPACK`, `FPU`, `SFPU`, `PACK`, and `Pack_L1_Acc` op against the highest precision
-  Blackhole can physically execute for the declared dtypes, flagging truncation, TF32 conversion,
-  fast transcendental approximations, and FP16/FP8/BFP hazards.
-
-  Args:
-    target: A `Kernel`, `BuiltKernel`, `KernelProgram`, `Queue`, `CompiledQueue`, or `@bh.jit`.
-    *args: Input `Buffer` descriptors when auditing an unbuilt `Kernel`.
-    grid: Optional `Grid` override for offline lowering.
-    intermediate_outputs: Output indices treated as intermediate (consumed by a later kernel).
-    **kwargs: Optional scalar bounds forwarded to `target.lower(...)`.
-
-  Returns:
-    `KernelReport` for a single kernel, or `GraphReport` for a `Queue` / `@bh.jit`.
-
-  ```python exec="true" source="above" result="python"
-  import tinybh as bh
-  from tinybh import dtypes
-
-  @bh.kernel
-  def fast_silu(g, x):
-    out = g.dram(x)
-    for i in g.shard(x.shape[0]):
-      out[i] = x[i].read().silu(fast=True)
-    return out
-
-  rep = bh.verify.precision.analyze(fast_silu, bh.Buffer((140, 16, 16), dtypes.bf16))
-  print(rep)
-  ```
-  """
   if isinstance(target, KernelProgram): return _analyze_kernel(target, intermediate_outputs=intermediate_outputs)
   if hasattr(target, "lower") and callable(target.lower):
-    kp = cast(KernelProgram, target.lower(*args, grid=grid, to="select", **kwargs))
-    return _analyze_kernel(kp, intermediate_outputs=intermediate_outputs)
+    return _analyze_kernel(cast(KernelProgram, target.lower(*args, grid=grid, to="select", **kwargs)), intermediate_outputs=intermediate_outputs)
   return _analyze_graph(target)
