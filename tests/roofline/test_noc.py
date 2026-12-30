@@ -54,8 +54,8 @@ def test_collectives_roofline(card):
     noc, step = (0, 1) if mode == "exchange" else (1, 0)
     raw = reference(card, cores, noc, step, size, mode, Steady(model, raw_base * 1.05))
     return Steady(model, 1.05 * dsl_base * min(1, raw / raw_base))
-  send = paired("exchange", 10, ring_cycles(4096), 411, 470)
-  gather = paired("gather", 10, 10 * packet, 997, 1133)
+  send = paired("exchange", 10, ring_cycles(4096), 411, 458)
+  gather = paired("gather", 10, 10 * packet, 997, 1126)
   bar_col = paired("barrier", 10, fanin_cycles(10), 258, 259)
   mc_col = paired("mcast", 10, fanin_cycles(10, 4096), 311, 328)
   bar_all = paired("barrier", nw, fanin_cycles(nw), 980, 985)
@@ -134,7 +134,7 @@ def test_collectives_roofline(card):
 
 
 @hw
-@pytest.mark.parametrize("faces,step,baseline", [(4, 1, 638), (16, 1, 1030), (16, -1, 1250), (64, 1, 2610)])
+@pytest.mark.parametrize("faces,step,baseline", [(4, 1, 625), (16, 1, 1012), (16, -1, 1250), (64, 1, 2584)])
 def test_noc_ring_feedback(card, faces, step, baseline):
   """Unlike isolated send latency, the final payload depends on every trip, including the local copy."""
   @bh.kernel(cores=10)
@@ -203,7 +203,7 @@ def test_dual_noc_ring_and_mesh_bisection(card):
       for w in range(10):
         np.testing.assert_array_equal(ra.numpy(worker=w, raw=True), vals10[(w + 1) % 10])
         np.testing.assert_array_equal(rb.numpy(worker=w, raw=True), vals10[(w + 9) % 10])
-    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 470 * 1.05), chk_dual)
+    steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 460 * 1.05), chk_dual)
     steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * noc_flits(4096), 920 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + half_c * rows) % nw]) for w in check_ws])
     steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(ring_cycles(4096), 750 * 1.05),

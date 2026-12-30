@@ -55,7 +55,7 @@ def test_dram_latency(card, size, write):
     # A write ACK is not a measure of when the bytes reach GDDR6.
     model = (319 if write else 429) + (size // 64 - 1) * (1 if write else 1.4)
     name = f"DRAM {'write ACK' if write else 'read'} {size}B"
-    niu, fw = ({64: (328, 424), 4096: (400, 498)} if write else {64: (434, 528), 4096: (535, 625)})[size]
+    niu, fw = ({64: (328, 414), 4096: (400, 486)} if write else {64: (434, 516), 4096: (535, 625)})[size]
     direct = steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
     steady(f"FW {name}", card.name, lambda n: sample(n, False), 512, 128, Steady(model, fw * 1.02 * min(1, direct / niu)))
   finally: buf.free()
@@ -92,7 +92,7 @@ def test_dram_stream(card, pages, write):
   try:
     # Each DRAM page is a separate request, even for contiguous addresses.
     wire = noc_flits(page)
-    limit = (119 if write else 115) if pages == 1 else wire
+    limit = (110 if write else 106) if pages == 1 else wire
     name = f"FW DMA {'W' if write else 'R'} {chunk // 1024}K call / 4K"
     steady(name, card.name, sample, 4096, 1024, Steady(wire, limit * 1.05))
   finally: buf.free()

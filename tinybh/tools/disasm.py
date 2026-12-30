@@ -19,7 +19,7 @@ _ROLE_LABELS = ("BRISC read", "NCRISC write", "TRISC0 unpack", "TRISC1 math", "T
 _ROLE_COLOR = {"BRISC": "CYAN", "NCRISC": "MAGENTA", "TRISC0": "BLUE", "TRISC1": "GREEN", "TRISC2": "YELLOW"}
 _SYNC_OPS = {"tt.STALLWAIT", "tt.SEMWAIT", "tt.SEMPOST", "tt.SEMGET", "tt.SEMINIT", "fence"}
 PC_CATEGORIES = ("compute", "tensix_sync", "cb_wait", "noc_wait", "noc_issue", "scalar", "fw_sync")
-_FW_NOC_WAIT = {"fw_wait", "drain", "finish_batch", "q_wait_slot", "wait_stage"}
+_FW_NOC_WAIT = {"fw_wait", "drain", "finish_batch", "finish_tickets", "q_wait_slot", "wait_stage"}
 _FW_NOC_ISSUE = {"fw_dma", "dma", "dma_slow", "dram_rows", "q_move", "q_retire", "issue_2d",
                  "fw_bcast", "broadcast", "fw_mcast", "fw_put", "fw_send", "send", "fw_atomic", "atomic_fetch_add", "fw_exchange", "address"}
 
