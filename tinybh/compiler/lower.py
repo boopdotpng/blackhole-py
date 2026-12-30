@@ -233,8 +233,8 @@ def _scalar_plan(out, v: Val) -> SfpuPlan:
     tt.SFPLOADI(lreg=0, mode=m) for m in ((tt.LoadImm.USHORT,) if 0 <= v.vmin and v.vmax <= 65535 else (tt.LoadImm.UPPER, tt.LoadImm.LOWER))]
   return _vector_plan("splat", [*imm_w, *(_mem(tt.SFPSTORE, 0, out, 16 * i + j) for i in range(out.faces) for j in range(0, max(out.rows, 4), 2))], scalar=v)
 
-def _stack_plan(xs, out, kind: str = "stack") -> SfpuPlan:
-  return _vector_plan(kind, [w for k, x in enumerate(xs) for i in range(x.faces) for j in range(0, max(x.rows, 4), 2)
+def _stack_plan(xs, out) -> SfpuPlan:
+  return _vector_plan("stack", [w for k, x in enumerate(xs) for i in range(x.faces) for j in range(0, max(x.rows, 4), 2)
                              for off in (i * 16 + j,) for w in (_mem(tt.SFPLOAD, 0, x, off), _mem(tt.SFPSTORE, 0, out, k * x.faces * 16 + off))])
 
 def _pred(cond, *ws) -> tuple: return (tt.SFPENCC(imm=1, mode=2), cond, *ws, tt.SFPENCC(imm=0, mode=2))
@@ -734,7 +734,8 @@ def _coalesce(p):
     i = next(ids)
     y = replace(x, id=i, offset=val(0), scope=o.scope)
     if into is not None: groups[i] = group(into)
-    ops.append(Op(i, "SFPU", (x,), (y,), _stack_plan((x,), y, "copy"), MATH, o.origin, o.scope))
+    plan = _repeat_sfpu("copy", (tt.SFPLOAD(format=_dst_format(x)), tt.SFPSTORE(format=_dst_format(y))), (x,), (y,), 2)
+    ops.append(Op(i, "SFPU", (x,), (y,), plan, MATH, o.origin, o.scope))
     return y
 
   for o in p.ops:

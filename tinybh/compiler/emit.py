@@ -309,16 +309,18 @@ class Emitter(Stream):
       if n.op != "const" or n.arg > tt.MOP_MAX: return False
       self.emit_plan(ops[0])
       return True
-    if (loop.scope or not ops or len(ops) != len(loop.dst) or n.op != "const" or not 1 < n.arg <= tt.MOP_MAX
-        or any(o.kind != "SFPU" or len(o.src) != 1 or len(o.dst) != 1 or o.src[0] is not x or self.row(x) != self.row(o.dst[0])
-               for o, x in zip(ops, loop.dst))):
-      return False
+    if loop.scope or not ops or n.op != "const" or n.arg < 2: return False
+    if any(not isinstance(o.arg, SfpuPlan) or len(o.src) != 1 or len(o.dst) != 1 for o in ops): return False
+    if len(ops) == 1 and (n.arg > tt.MOP_MAX or self.row(ops[0].src[0]) != self.row(ops[0].dst[0])): return False
     op = ops[0]
     if (spec := self._repeat_spec(op, n.arg)) is None: return False
     stride, drain, _ = op.arg.repeat
     if len(ops) > 1:
-      if any(not isinstance(o.arg, SfpuPlan) or o.arg.setup or o.arg.repeat != (stride, 0, None) or o.arg.cfg != op.arg.cfg or o.dst[0].rows != 16
-             or o.dst[0].faces != op.dst[0].faces for o in ops):
+      # Equal-sized, aligned Dst ranges are disjoint or identical. Run the
+      # whole sequence per lane, including parallel copies through temporaries.
+      faces = op.dst[0].faces
+      if any(o.arg.setup or o.arg.repeat != (stride, 0, None) or o.arg.cfg != op.arg.cfg or
+             any(v.rows != 16 or v.faces != faces or self.row(v) % (faces * 16) for v in (*o.src, *o.dst)) for o in ops):
         return False
       words = [w for o in ops for w in self._bind_body(o.arg)]
       if len(words) > tt.REPLAY_LEN: return False
@@ -327,7 +329,11 @@ class Emitter(Stream):
     self.score.configure(*op.arg.cfg, *cfg.addr_mod_sets(7, dst_incr=stride if op.dst[0].rows == 16 else 16))
     if len(spec[1]) == 1: self.score.configure(*cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
     if op.id not in self.hoisted: self.score.tx(*op.arg.setup)
-    self._run_replay(spec)
+    if n.arg > tt.MOP_MAX:
+      spec = (*spec[:3], 1)
+      self._prepare_replay(*spec)
+      with self.countdown(n.arg): self._run_replay(spec)
+    else: self._run_replay(spec)
     self.score.tx(*([tt.SFPNOP()] * drain))
     return True
 

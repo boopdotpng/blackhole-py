@@ -315,7 +315,9 @@ def test_branch_swap_feedback_and_rv32_codegen():
   body = inner_loop(p.assembly[MATH])
   assert any(i.op == "bne" for i in body) and not any(i.op in ("sw", "sltiu") for i in body)
   assert not any(w.writes_cfg or w.op == O.REPLAY for w in tx(body))
-  assert sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in lower(swap, bh.Buffer((8, 16, 16), l1=True), trips=4097).ops) == 3
+  moves = lower(swap, bh.Buffer((8, 16, 16), l1=True), trips=4097)
+  assert sum(o.kind == "SFPU" and o.arg.kind == "copy" for o in moves.ops) == 3
+  assert sum(w.op == O.MOP for w in tx(inner_loop(moves.assembly[MATH]))) == 1
 
   for faces in (1, 4, 8):
     pr = lower(roundtrip, bh.Buffer((faces, 16, 16), dtypes.f32, l1=True), trips=4096)
