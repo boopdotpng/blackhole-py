@@ -1,7 +1,6 @@
 // Unified resident worker firmware (all 5 RISCs) + NoC library jump table at WORKER_BASE (0x200).
 #include "noc.hpp"
 
-// Jump table at 0x200 (each `j` is 4 bytes in rv32im).
 __asm__(".section .entry, \"ax\", @progbits\n"
         "j _brisc_boot\n"            // 0x200: boot
         "j fw_wait\n"                // 0x204: FW_WAIT
@@ -25,18 +24,11 @@ extern "C" {
 extern char brisc_ret[], ncrisc_entry[], ncrisc_ret[], trisc0_entry[], trisc1_entry[], trisc2_entry[], trisc_ret[];
 }
 
-// Keep services in this translation unit for cross-function optimization with fixed registers.
 #include "worker_services.hpp"
-
-// ============================================================================
-// Resident 5-RISC worker runtime, Tensix reset, and column barrier
-// ============================================================================
 
 namespace {
 
-INLINE const DispatchSlot *slot_ptr(u32 ep) {
-  return reinterpret_cast<const DispatchSlot *>(DISPATCH_SLOT0 + (ep & 1u) * DISPATCH_SLOT_BYTES);
-}
+INLINE const DispatchSlot *slot_ptr(u32 ep) { return reinterpret_cast<const DispatchSlot *>(DISPATCH_SLOT0 + (ep & 1u) * DISPATCH_SLOT_BYTES); }
 
 [[noreturn]] INLINE void run(u32 pc, const DispatchSlot *slot, char *ret) {
   register u32 a0 __asm__("a0") = reinterpret_cast<u32>(slot->args);
@@ -47,29 +39,20 @@ INLINE const DispatchSlot *slot_ptr(u32 ep) {
 
 void tensix_idle(u32 i) { fence(); readback(pcbuf(i)); }
 
-// Posted 4-byte write to X280 coherent L3 (addr_hi = X280_ADDR_HI, 16B-aligned src & dst).
 INLINE void x280_notify(u32 niu, u32 stage_addr, u32 val, u32 dst_lo) {
-  write32(stage_addr, val);
-  readback(stage_addr);
+  write32(stage_addr, val); readback(stage_addr);
   auto *c = cmd_buf(niu, WRITE_BUF);
   noc_room(niu, WRITE_BUF, 1);
-  c->packet_tag = 1u << 10;
-  c->ctrl = CTRL_WRITE | static_vc(1);
-  c->targ.lo = stage_addr;
-  c->ret.lo = dst_lo;
-  c->ret.mid = X280_ADDR_HI;
-  c->ret.coord = X280_NOC;
-  c->at_len_be = 4u;
+  c->packet_tag = 1u << 10; c->ctrl = CTRL_WRITE | static_vc(1);
+  c->set_range(stage_addr, dst_lo, 4u); c->ret.mid = X280_ADDR_HI; c->ret.coord = X280_NOC;
   c->cmd_ctrl = 1;
   while (noc_ctrl_busy(niu, WRITE_BUF)) {}
-  c->ret.mid = 0;
-  c->set_write_vc();
+  c->ret.mid = 0; c->set_write_vc();
 }
 
 __attribute__((noinline)) void reset_shared() {
   static constexpr struct { u16 word, value; } shared_cfg[] = {
-    {24, 0xFFFFu}, {28, 16u << 8}, {50, 1u << 8}, {70, 1u}, {71, 0xFFFFu},
-    {72, 1u << 14}, {73, 1u}, {120, 1u << 14}, {121, 1u},
+    {24, 0xFFFFu}, {28, 16u << 8}, {50, 1u << 8}, {70, 1u}, {71, 0xFFFFu}, {72, 1u << 14}, {73, 1u}, {120, 1u << 14}, {121, 1u},
   };
   write32(TENSIX_CFG + CFG_STATE_RESET * 4, 0);
   write32(TENSIX_CFG + (CFG_BANK_WORDS + CFG_STATE_RESET) * 4, 0);
@@ -78,8 +61,7 @@ __attribute__((noinline)) void reset_shared() {
   #pragma clang loop unroll(full)
   for (const auto &c : shared_cfg) write32(TENSIX_CFG + u32(c.word) * 4, c.value);
   using namespace tt_op;
-  emit<CLEARDVALID_RESET, ZEROSRC_ALL, ZEROACC_ALL, SFPENCC_RESET,
-       NOP, SFPLOADI_MINUS1, SFPCONFIG_L11, SEMINIT_ALL>();
+  emit<CLEARDVALID_RESET, ZEROSRC_ALL, ZEROACC_ALL, SFPENCC_RESET, NOP, SFPLOADI_MINUS1, SFPCONFIG_L11, SEMINIT_ALL>();
 }
 
 __attribute__((noinline)) void reset_tensix() {
@@ -90,63 +72,38 @@ __attribute__((noinline)) void reset_tensix() {
   write32(TENSIX_CFG + 220 * 4, 3u);
 }
 
-void release_srcs() {
+void boot_subordinates() {
+  write32(NCRISC_GO, ~0u);
+  write32(NCRISC_RESET_PC, reinterpret_cast<u32>(ncrisc_entry)); write32(NCRISC_RESET_PC_OVERRIDE, 1);
+  write_words(TRISC0_RESET_PC, reinterpret_cast<u32>(trisc0_entry), reinterpret_cast<u32>(trisc1_entry), reinterpret_cast<u32>(trisc2_entry));
+  write32(TRISC_RESET_PC_OVERRIDE, 7); fence();
+  write32(SOFT_RESET, 0);
+  WAIT_FAST(read32(NCRISC_GO) == 0);
   WAIT_FAST(read32(TRISC_BOOT) == 1);
   using namespace tt_op;
   emit<CLEARDVALID_RESET, STALL_UNP_MATH, UNP_GIVE_SRCA, UNP_GIVE_SRCB>();
+  for (u32 i = 0; i < 3; i++) tensix_idle(i);
 }
 
-void boot_subordinates() {
-  write32(NCRISC_GO, ~0u);
-  write32(NCRISC_RESET_PC, reinterpret_cast<u32>(ncrisc_entry));
-  write32(NCRISC_RESET_PC_OVERRIDE, 1);
-  write_words(TRISC0_RESET_PC, reinterpret_cast<u32>(trisc0_entry), reinterpret_cast<u32>(trisc1_entry),
-              reinterpret_cast<u32>(trisc2_entry));
-  write32(TRISC_RESET_PC_OVERRIDE, 7);
-  fence();
-  write32(SOFT_RESET, 0);
-  WAIT_FAST(read32(NCRISC_GO) == 0);
-  release_srcs();
-  tensix_idle(0); tensix_idle(1); tensix_idle(2);
-}
-
-void zero_ctrl(u32 bytes) {
-  for (u32 a = KERNEL_CTRL; a < KERNEL_CTRL + bytes; a += 16) {
-    write_words(a, 0, 0, 0, 0);
-  }
-  fence();
-}
+void zero_ctrl(u32 bytes) { for (u32 a = KERNEL_CTRL; a < KERNEL_CTRL + bytes; a += 16) write_words(a, 0, 0, 0, 0); fence(); }
 
 INLINE u32 new_code(const DispatchSlot *slot, u32 last) {
-  u32 gen = slot->code_gen;
-  u32 stale = (read32(last) != gen) || (slot->flags & SLOT_NEW_CODE);
+  u32 gen = slot->code_gen, stale = (read32(last) != gen) || (slot->flags & SLOT_NEW_CODE);
   write32(last, gen);
   return stale;
 }
 
 COLD void set_column(u32 active) {
-  u32 x = read32(CORE_X), y = read32(CORE_Y), n = min_v(active - x * GRID_ROWS, GRID_ROWS), right = x >= 7;
-  u32 lead = n - 1;
-  write_words(COL_NIU, y == lead && right, n,
-              y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)), active);
-}
-INLINE void column(const DispatchSlot *slot) {
-  if (slot->active != read32(COL_ACTIVE)) set_column(slot->active);
+  u32 x = read32(CORE_X), y = read32(CORE_Y), n = min_v(active - x * GRID_ROWS, GRID_ROWS), lead = n - 1;
+  write_words(COL_NIU, y == lead && x >= 7, n, y == lead ? 0u : (((lead + 2) << 6) | (read32(CORE_NOC) & 63u)), active);
 }
 
 INLINE volatile u32 *arm(u32 remote, u32 coord) {
   u32 niu = read32(COL_NIU);
   auto *c = cmd_buf(niu, ATOMIC_BUF);
-  fence();
-  while (!noc_free(niu, ATOMIC_BUF)) {}
-  c->targ.lo = remote;
-  c->targ.coord = coord;
+  fence(); while (!noc_free(niu, ATOMIC_BUF)) {}
+  c->targ.lo = remote; c->targ.coord = coord;
   return &c->cmd_ctrl;
-}
-
-INLINE void ports(u32 niu, const DispatchSlot *slot) {
-  u32 reads = slot->flags & PROG_READ_PORTS;
-  if (reads != Q->reads) q_ports(niu, reads);
 }
 
 INLINE void posted_drain(u32 niu, u32 buf) {
@@ -154,36 +111,26 @@ INLINE void posted_drain(u32 niu, u32 buf) {
   WAIT_FAST(!(read32(outgoing_reg(niu, 2)) | read32(outgoing_reg(niu, 3)) | read32(outgoing_reg(niu, 4))));
 }
 
+NORETURN launch_finish(u32 niu, u32 slot_addr, const DispatchSlot *slot, char *ret) {
+  write32(THIS_SLOT, slot_addr);
+  if (slot->active != read32(COL_ACTIVE)) set_column(slot->active);
+  if (u32 reads = slot->flags & PROG_READ_PORTS; reads != Q->reads) q_ports(niu, reads);
+  run(slot->pc[niu], slot, ret);
+}
+
 NORETURN brisc_launch() {
   u32 ep;
-  q_reset(0);
-  tensix_idle(0);
+  q_reset(0); tensix_idle(0);
   WAIT_FAST((ep = read32(STEP_EPOCH)) != 0);
   const auto *slot = slot_ptr(ep);
   u32 slot_addr = reinterpret_cast<u32>(slot);
-  if (new_code(slot, LAST_CODE_GEN)) {
-    invalidate_icache();
-    readback(CFG_RISCV_IC_INVALIDATE);
-  }
+  if (new_code(slot, LAST_CODE_GEN)) { invalidate_icache(); readback(CFG_RISCV_IC_INVALIDATE); }
   if (!(slot->flags & PROG_DMA_ONLY)) {
     u32 go = slot_addr | new_code(slot, TRISC_CODE_GEN);
     for (u32 i = 0; i < 3; i++) write32(pcbuf(i), go);
   }
-  write32(NCRISC_GO, slot_addr);
-  fence();
-  write32(THIS_SLOT, slot_addr);
-  column(slot);
-  ports(0, slot);
-  run(slot->pc[0], slot, brisc_ret);
-}
-
-void release_semaphores() {
-  for (u32 i = 0; i < 8; i++)
-    #pragma clang loop unroll(disable)
-    for (u32 n = 0; n < 15; n++) write32(sem_access(i), 1);
-  for (u32 i = 0; i < 8; i++) write32(sem_access(i), 0);
-  fence();
-  write32(TRISC_BOOT, 1);
+  write32(NCRISC_GO, slot_addr); fence();
+  launch_finish(0, slot_addr, slot, brisc_ret);
 }
 
 template <u32 I = 0> INLINE void clear_thread_config() {
@@ -198,10 +145,7 @@ __attribute__((noinline)) void trisc_reset(u32 id) {
   clear_thread_config();
   emit<SETRWC_ZERO, SETADCXY_ZERO, SETADCZW_ZERO>();
   if (id == 1) write32(INSTRN_BUF, setc16(35, 2u));
-  else if (id == 2) {
-    write32(INSTRN_BUF, setc16(38, (1u << 5) | (1u << 11) | (1u << 13)));
-    write32(INSTRN_BUF, setc16(39, (1u << 5) | (1u << 12)));
-  }
+  else if (id == 2) { write32(INSTRN_BUF, setc16(38, (1u << 5) | (1u << 11) | (1u << 13))); write32(INSTRN_BUF, setc16(39, (1u << 5) | (1u << 12))); }
   fence();
 }
 
@@ -213,108 +157,69 @@ NORETURN brisc_done() {
   const auto *slot = reinterpret_cast<const DispatchSlot *>(read32(THIS_SLOT));
   bool tensix = !(slot->flags & PROG_DMA_ONLY);
   u32 ctrl = slot->ctrl, leader = read32(COL_LEADER);
-  drain();
-  posted_drain(0, MCAST_BUF);
-  if (tensix) {
-    fence();
-    for (u32 i = 0; i < 3; i++) readback(pcbuf(i));
-  }
+  drain(); posted_drain(0, MCAST_BUF);
+  if (tensix) { fence(); for (u32 i = 0; i < 3; i++) readback(pcbuf(i)); }
   WAIT_FAST(read32(NCRISC_GO) == 0);
   if (tensix) for (u32 i = 0; i < 3; i++) write32(pcbuf(i), 0);
   volatile u32 *fire = leader ? arm(COL_DONE, leader) : nullptr;
   zero_ctrl(ctrl);
-  u32 ep = read32(STEP_EPOCH);
-  write32(STEP_EPOCH, 0);
-  fence();
-  if (leader) *fire = 1;
-  else { write32(COL_SELF, ep); fence(); }
+  u32 ep = read32(STEP_EPOCH); write32(STEP_EPOCH, 0); fence();
+  if (leader) *fire = 1; else { write32(COL_SELF, ep); fence(); }
   noc_forget();
-  if (tensix) {
-    tensix_idle(0); tensix_idle(1); tensix_idle(2);
-    reset_tensix();
-    reset_shared();
-  }
+  if (tensix) { for (u32 i = 0; i < 3; i++) tensix_idle(i); reset_tensix(); reset_shared(); }
   brisc_launch();
 }
 
 NORETURN brisc_main() {
-  configure_csr(0);
-  invalidate_icache();
-  write_words(COL_ACTIVE, 0, 0, 0, 0, 0);
+  configure_csr(0); invalidate_icache(); write_words(COL_ACTIVE, 0, 0, 0, 0, 0);
   u32 node = read32(node_id_reg(0)), x = node & 63u, y = ((node >> 6) & 63u) - 2;
   x -= x >= 10 ? 3u : 1u;
-  write32(CORE_X, x);
-  write_words(CORE_Y, y, x * GRID_ROWS + y, node & 0xFFFu);
-  q_init(0);
-  noc_init(0);
-  noc_init(1);
-  reset_tensix();
-  boot_subordinates();
-  reset_shared();
-  tensix_idle(0);
-  zero_ctrl(CTRL_MAX);
-  write32(COL_DONE, 0);
-  write32(COL_SELF, 0);
-  write32(WORK_READY, 1);
-  fence();
+  write32(CORE_X, x); write_words(CORE_Y, y, x * GRID_ROWS + y, node & 0xFFFu);
+  q_init(0); noc_init(0); noc_init(1);
+  reset_tensix(); boot_subordinates(); reset_shared(); tensix_idle(0); zero_ctrl(CTRL_MAX);
+  write32(COL_DONE, 0); write32(COL_SELF, 0); write32(WORK_READY, 1); fence();
   brisc_launch();
 }
 
 NORETURN ncrisc_next() {
-  drain();
-  posted_drain(1, MCAST_BUF);
-  fence();
-  write32(NCRISC_GO, 0);
-  fence();
-  noc_forget();
-  q_reset(1);
+  drain(); posted_drain(1, MCAST_BUF); fence(); write32(NCRISC_GO, 0); fence();
+  noc_forget(); q_reset(1);
   u32 slot_addr = read32(THIS_SLOT);
   if (slot_addr && !read32(COL_LEADER)) {
     u32 others = read32(COL_MEMBERS) - 1, ep;
-    WAIT_FAST((ep = read32(COL_SELF)) != 0);
-    write32(COL_SELF, 0);
+    WAIT_FAST((ep = read32(COL_SELF)) != 0); write32(COL_SELF, 0);
     WAIT_FAST(read32(COL_DONE) == others);
     x280_notify(read32(COL_NIU), WRITE_STAGE, ep, X280_COL_DONE_LO + read32(CORE_X) * 16u);
-    write32(COL_DONE, 0);
-    fence();
-    noc_forget();
+    write32(COL_DONE, 0); fence(); noc_forget();
   }
   WAIT_FAST((slot_addr = read32(NCRISC_GO)) != 0);
   const auto *slot = reinterpret_cast<const DispatchSlot *>(slot_addr);
   if (new_code(slot, LAST_CODE_GEN)) spin(10);
-  write32(THIS_SLOT, slot_addr);
-  column(slot);
-  ports(1, slot);
-  run(slot->pc[1], slot, ncrisc_ret);
+  launch_finish(1, slot_addr, slot, ncrisc_ret);
 }
 
-NORETURN ncrisc_main() {
-  configure_csr(0);
-  q_init(1);
-  write_words(COL_ACTIVE, 0, 0, 0, 0, 0);
-  ncrisc_next();
-}
+NORETURN ncrisc_main() { configure_csr(0); q_init(1); write_words(COL_ACTIVE, 0, 0, 0, 0, 0); ncrisc_next(); }
 
 NORETURN trisc_next() {
   u32 id = read32(TRISC_ID), slot_addr;
   while (!(slot_addr = read32(PC_BUF))) trisc_reset(id);
   fence();
-  if (slot_addr & 1u) {
-    slot_addr &= ~1u;
-    write32(CFG_RISCV_IC_INVALIDATE, 2u << id);
-    readback(CFG_RISCV_IC_INVALIDATE);
-    spin(10);
-  }
+  if (slot_addr & 1u) { slot_addr &= ~1u; write32(CFG_RISCV_IC_INVALIDATE, 2u << id); readback(CFG_RISCV_IC_INVALIDATE); spin(10); }
   const auto *slot = reinterpret_cast<const DispatchSlot *>(slot_addr);
   run(slot->pc[2 + id], slot, trisc_ret);
 }
 
 NORETURN trisc_main(u32 id) {
-  configure_csr(1);
-  write32(TRISC_ID, id);
-  if (id == 0) release_semaphores();
-  trisc_reset(id);
-  trisc_next();
+  configure_csr(1); write32(TRISC_ID, id);
+  if (id == 0) {
+    for (u32 i = 0; i < 8; i++) {
+      #pragma clang loop unroll(disable)
+      for (u32 n = 0; n < 15; n++) write32(sem_access(i), 1);
+      write32(sem_access(i), 0);
+    }
+    fence(); write32(TRISC_BOOT, 1);
+  }
+  trisc_reset(id); trisc_next();
 }
 
 }  // extern "C"

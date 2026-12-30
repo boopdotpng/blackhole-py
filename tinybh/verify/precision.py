@@ -4,7 +4,7 @@ import math
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence, cast
+from typing import Any, Iterable, Sequence
 from tinybh.autogen import cfg
 from tinybh.compiler import sfpu as lr
 from tinybh.compiler.ir import KernelProgram, Op, Region
@@ -17,25 +17,59 @@ FATAL_HAZARDS = frozenset({
   "fp16_l1_acc_underflow_saturate", "fp16_pack_in16_no_round10b", "l1_acc_fp8_invalid",
   "l1_acc_bfp_ub", "l1_acc_int32_sign_mag", "bfp_a_wrong_exp_width", "unmodeled_pack_format",
 })
-
-_SFPU_FAST: dict[str, tuple[float, float, str, str, str]] = {
-  "recip_fast":   (3.814697e-6, FP32_EPS,    "rel", "sfpu_recip_fast",   "1-step NR from ~9b SFPARECIP (vs 3rd-order Halley)"),
-  "exp2_fast":    (7.539586e-5, 1.039570e-7, "rel", "sfpu_exp2_fast",    "degree-3 exp2 polynomial on [-0.5, 0.5] (vs degree-5)"),
-  "exp_fast":     (7.539586e-5, 1.075900e-7, "rel", "sfpu_exp_fast",     "degree-3 base-2 exp polynomial (vs degree-5 natural exp)"),
-  "rsqrt_fast":   (8.801212e-4, 1.208489e-7, "rel", "sfpu_rsqrt_fast",   "Quake fast inv-sqrt 0x5F0B3892 + 1 Newton step (vs degree-4 polynomial)"),
-  "tanh_fast":    (1.172127e-2, 1.075900e-7, "abs", "sfpu_tanh_fast",    "6-piece FP16 LUT tanh (max abs error 0.0117)"),
-  "sigmoid_fast": (1.798621e-2, 1.075900e-7, "abs", "sfpu_sigmoid_fast", "6-piece FP16 LUT sigmoid (max abs error 0.0180)"),
-  "silu_fast":    (7.194484e-2, 1.075900e-7, "abs", "sfpu_silu_fast",    "6-piece FP16 LUT silu (max abs error 0.0719)"),
-  "gelu_fast":    (1.160519e-2, 1.075900e-7, "abs", "sfpu_gelu_fast",    "6-piece FP16 LUT gelu (max abs error 0.0116)"),
+_SFPU_FAST = {
+  "recip_fast":   (3.814697e-6, FP32_EPS,    "rel", "sfpu_recip_fast",   "1-step NR from ~9b SFPARECIP"),
+  "exp2_fast":    (7.539586e-5, 1.039570e-7, "rel", "sfpu_exp2_fast",    "degree-3 exp2 poly"),
+  "exp_fast":     (7.539586e-5, 1.075900e-7, "rel", "sfpu_exp_fast",     "degree-3 base-2 exp poly"),
+  "rsqrt_fast":   (8.801212e-4, 1.208489e-7, "rel", "sfpu_rsqrt_fast",   "Quake fast inv-sqrt + 1 NR step"),
+  "tanh_fast":    (1.172127e-2, 1.075900e-7, "abs", "sfpu_tanh_fast",    "6-piece FP16 LUT tanh"),
+  "sigmoid_fast": (1.798621e-2, 1.075900e-7, "abs", "sfpu_sigmoid_fast", "6-piece FP16 LUT sigmoid"),
+  "silu_fast":    (7.194484e-2, 1.075900e-7, "abs", "sfpu_silu_fast",    "6-piece FP16 LUT silu"),
+  "gelu_fast":    (1.160519e-2, 1.075900e-7, "abs", "sfpu_gelu_fast",    "6-piece FP16 LUT gelu"),
 }
 _SFPU_MACRO = _SFPU_FAST | {
-  "recip_fast": (2.0**-9, FP32_EPS,    "rel", "sfpu_recip_macro", "load macro: unrefined SFPARECIP, ~9-bit"),
-  "exp2_fast":  (3.13e-2, 1.039570e-7, "rel", "sfpu_exp2_macro",  "load macro: piecewise-linear 2^x with 8 fraction bits"),
-  "exp_fast":   (3.13e-2, 1.075900e-7, "rel", "sfpu_exp_macro",   "load macro: piecewise-linear 2^x with 8 fraction bits"),
+  "recip_fast": (2.0**-9, FP32_EPS,    "rel", "sfpu_recip_macro", "load macro: unrefined SFPARECIP (~9b)"),
+  "exp2_fast":  (3.13e-2, 1.039570e-7, "rel", "sfpu_exp2_macro",  "load macro: piecewise-linear 2^x (8b)"),
+  "exp_fast":   (3.13e-2, 1.075900e-7, "rel", "sfpu_exp_macro",   "load macro: piecewise-linear 2^x (8b)"),
 }
 _FMT_MAN_BITS: dict[DType, int] = {
   dtypes.f32: 23, dtypes.tf32: 10, dtypes.f16: 10, dtypes.bf16: 7, dtypes.bfp8: 6, dtypes.fp8e4m3: 3, dtypes.bfp4: 2,
 }
+_Q: dict[str, tuple[str, str]] = {
+  "denormal_ftz": ("info", "denormals flushed to zero"),
+  "fp16_no_inf_nan": ("info", "Blackhole FP16 saturates >65504 and has no Inf/NaN"),
+  "fp16_corrupt_2e-15_to_2e-14": ("hazard", "FP32->FP16 corrupts 2^-15 <= |x| < 2^-14"),
+  "fp8_e4m3_subnormal_ftz": ("hazard", "FP8 E4M3 subnormals (|x| < 2^-6) flush to zero"),
+  "fp8_e4m3_max_not_nan": ("info", "FP8 E4M3 0x7F/0xFF unpacks as max finite FP16"),
+  "bfp_neg_zero_to_neg_inf": ("info", "BFP negative zero unpacks as -Inf"),
+  "bfp_a_exp_wrap_and_sat": ("hazard", "BFP*a unpack wraps 5-bit exponents and saturates all-ones"),
+  "dst_16b_acc": ("hazard", "16-bit Dst truncates lane alignment to 10b and exposes DstLow() bug"),
+  "fpu_lane_10b_align": ("info", "FPU lane alignment rounds products to 10 fractional bits"),
+  "srca_tf32_lsb_drop": ("info", "FPU drops SrcA mantissa bit 0 (1/1025 floor even at HiFi4)"),
+  "stoch_round_bias": ("hazard", "SFPSTOCHRND >= count biases exact inputs upward when count=0"),
+  "sfpu_raw_arecip": ("loss", "Unrefined SFPARECIP (~9-bit)"),
+  "sfpu_lut6_fp16_coeff": ("info", "Custom 6-piece SFPLUTFP32 LUT uses FP16 coefficients"),
+  "pack_relu_thresh_bf16": ("info", "Packer MAX_THRESHOLD compares high 19 bits against BF16 threshold"),
+  "l1_acc_int32_sign_mag": ("hazard", "Pack_L1_Acc on INT32 uses sign-magnitude saturating addition"),
+  "l1_acc_bf16_nan_as_finite": ("hazard", "BF16 L1 adder treats NaN as finite exp=255 and flushes |sum|<2^-126"),
+  "fp16_pack_in16_no_round10b": ("hazard", "Packer Dst32b FP32->FP16 with in_fmt=FP16 and round_10b=0 writes garbage"),
+  "fp16_l1_acc_underflow_saturate": ("hazard", "FP16 L1 adder bug: 0 < |sum| < 2^-15 saturates to +-65504"),
+  "fp8_e4m3_flush_below_2e-7": ("hazard", "FP16ToE4M3 flushes |x| < 2^-7 to signed zero"),
+  "fp8_e4m3_corrupt_2e-7_to_2e-6": ("hazard", "FP16ToE4M3 corrupts 2^-7 <= |x| < 2^-6"),
+  "fp8_e4m3_saturate_no_nan": ("info", "Packed E4M3 saturates |x| >= 512 to 0x7F with no Inf/NaN"),
+  "l1_acc_fp8_invalid": ("hazard", "L1 accumulate on FP8 adds 4-byte groups as FP32"),
+  "bfp4_truncates_from_bfp8": ("hazard", "Packer converts to BFP8 then truncates to BFP4"),
+  "bfp4_shared_exp_flush": ("hazard", "BFP4 shares 1 exp per 16 datums; values < 2^-3 * max flush to +0"),
+  "bfp8_shared_exp_flush": ("hazard", "BFP8 shares 1 exp per 16 datums; values < 2^-7 * max flush to +0"),
+  "bfp_a_wrong_exp_width": ("hazard", "BFP*a from FP32 writes 8-bit shared exp instead of 5-bit"),
+  "l1_acc_bfp_ub": ("hazard", "Pack_L1_Acc with BFP output is undefined behavior"),
+  "pack_truncates_not_rounds": ("hazard", "Packer late conversion truncates mantissa"),
+  "unpack_truncates_not_rounds": ("hazard", "UNPACR FP32 narrow conversion truncates mantissa"),
+}
+
+def _q(code: str, detail: str | None = None, sev: str | None = None) -> Quirk:
+  s, d = _Q[code]
+  return Quirk(code, sev or s, detail or d)
 
 def _short_origin(origin: str) -> str:
   return ", ".join(f"{Path(p).name}:{l}" if s else x for x in origin.split(", ") for p, s, l in (x.rpartition(":"),)) if origin else ""
@@ -43,27 +77,23 @@ def _short_origin(origin: str) -> str:
 def _bits_off(err: float, hw_max: float) -> float:
   return 0.0 if err <= hw_max else max(0.0, math.log2(max(err, FP32_EPS) / max(hw_max, FP32_EPS)))
 
-def _eff_bits(err: float) -> float:
-  return 24.0 if err <= FP32_EPS else max(0.0, min(24.0, -math.log2(err)))
+def _eff_bits(err: float) -> float: return 24.0 if err <= FP32_EPS else max(0.0, min(24.0, -math.log2(err)))
 
 def mvmul_max_rel_err(a_man_bits: int, b_man_bits: int, phases: frozenset[int]) -> float:
   if not (0 <= a_man_bits <= 10 and 0 <= b_man_bits <= 10): raise ValueError(f"unsupported Src mantissa widths ({a_man_bits}, {b_man_bits})")
   a_lo_max, a_drop_max = (63 & ~((1 << (10 - a_man_bits)) - 1)) & ~1, int(a_man_bits == 10)
   b_lo_max = 15 & ~((1 << (10 - b_man_bits)) - 1)
-  worst = 0.0
-  for a_lo in (0, a_lo_max):
-    for a_drop in (0, a_drop_max):
-      for b_lo in (0, b_lo_max):
-        A, B = 1024 + a_lo + a_drop, 1024 + b_lo
-        got = (1024 * 1024 if 0 in phases else 0) + (a_lo * 1024 if 1 in phases else 0) + (1024 * b_lo if 2 in phases else 0) + (a_lo * b_lo if 3 in phases else 0)
-        worst = max(worst, (A * B - got) / (A * B))
-  return worst
+  return max(
+    ((1024 + a_lo + a_drop) * (1024 + b_lo) - (
+      (1024 * 1024 if 0 in phases else 0) + (a_lo * 1024 if 1 in phases else 0) +
+      (1024 * b_lo if 2 in phases else 0) + (a_lo * b_lo if 3 in phases else 0)
+    )) / ((1024 + a_lo + a_drop) * (1024 + b_lo))
+    for a_lo in (0, a_lo_max) for a_drop in (0, a_drop_max) for b_lo in (0, b_lo_max)
+  )
 
 @dataclass(frozen=True)
 class Quirk:
-  code: str
-  severity: str
-  detail: str
+  code: str; severity: str; detail: str
 
 @dataclass(frozen=True)
 class OpPrecision:
@@ -99,13 +129,19 @@ class _ReportBase:
     out: dict[str, float] = {}
     for o in self._all_ops(): out[o.unit] = max(out.get(o.unit, 0.0), o.bits_off)
     return out
+  def check(self, *, allow_hazards: bool = False, max_bits_off: float | None = None) -> bool:
+    """Reject fatal hardware hazards or avoidable precision loss above the requested budget."""
+    name = getattr(self, "name", "graph")
+    if not allow_hazards and (bad := [q for q in self.hazards if q.code in FATAL_HAZARDS]):
+      raise ValueError(f"HAZARD in {name}: {', '.join(f'{q.code} ({q.detail})' for q in bad)}")
+    if max_bits_off is not None and self.bits_off > max_bits_off:
+      raise ValueError(f"PRECISION in {name}: bits_off={self.bits_off:.2f} exceeds max_bits_off={max_bits_off:.2f}")
+    return True
   def __str__(self) -> str: return self.format()  # type: ignore[attr-defined]
 
 @dataclass(frozen=True)
 class KernelReport(_ReportBase):
-  name: str
-  ops: tuple[OpPrecision, ...]
-  unknowns: tuple[str, ...] = ()
+  name: str; ops: tuple[OpPrecision, ...]; unknowns: tuple[str, ...] = ()
   def _all_ops(self) -> Iterable[OpPrecision]: return self.ops
   @property
   def worst_op(self) -> OpPrecision | None:
@@ -123,11 +159,8 @@ class KernelReport(_ReportBase):
 
 @dataclass(frozen=True)
 class GraphReport(_ReportBase):
-  kernels: tuple[KernelReport, ...]
-  launch_counts: dict[str, int]
-  total_launches: int
-  missing_kernels: tuple[str, ...] = ()
-  spec_counts: tuple[int, ...] = ()
+  kernels: tuple[KernelReport, ...]; launch_counts: dict[str, int]; total_launches: int
+  missing_kernels: tuple[str, ...] = (); spec_counts: tuple[int, ...] = ()
   def _all_ops(self) -> Iterable[OpPrecision]: return (o for k in self.kernels for o in k.ops)
   def _count_for(self, idx: int, k: KernelReport) -> int:
     return self.spec_counts[idx] if idx < len(self.spec_counts) else self.launch_counts.get(k.name, 1)
@@ -140,20 +173,16 @@ class GraphReport(_ReportBase):
     groups: dict[tuple, list[Any]] = {}
     for idx, k in enumerate(self.kernels):
       if not (k.sites() or k.unknowns): continue
-      w = k.worst_op
+      w, cnt = k.worst_op, self._count_for(idx, k)
       gkey = (k.name, round(k.bits_off, 4), round(k.avoidable_err, 12), (w.unit, w.kind, w.short_origin) if w else None, tuple(q.code for q in k.hazards))
-      cnt = self._count_for(idx, k)
-      if gkey in groups: groups[gkey][0] += 1; groups[gkey][1] += cnt
-      else: groups[gkey] = [1, cnt, k]
+      g = groups.setdefault(gkey, [0, 0, k]); g[0] += 1; g[1] += cnt
     for n_specs, cnt, k in sorted(groups.values(), key=lambda g: (-g[2].bits_off, -g[2].avoidable_err, -len(g[2].hazards), g[2].name)):
       w, ksites = k.worst_op, k.sites()
-      wstr, loc = (f" worst={w.unit}:{w.kind}" if w else ""), (f" @ {w.short_origin}" if w and w.short_origin else "")
       more = f" (+{len(ksites) - 1} more)" if len(ksites) > 1 and not verbose else ""
       hstr = f" hazards=[{', '.join(q.code for q in k.hazards)}]" if k.hazards else ""
-      lines.append(f"  {k.name:<28s} x{cnt:<3d} bits_off={k.bits_off:5.2f} err={k.avoidable_err:.3e}{wstr}{loc}{more}{hstr}{f' ({n_specs} specs)' if n_specs > 1 else ''}")
+      lines.append(f"  {k.name:<28s} x{cnt:<3d} bits_off={k.bits_off:5.2f} err={k.avoidable_err:.3e}{f' worst={w.unit}:{w.kind}' if w else ''}{f' @ {w.short_origin}' if w and w.short_origin else ''}{more}{hstr}{f' ({n_specs} specs)' if n_specs > 1 else ''}")
       if verbose: lines.extend(_fmt_op_line(o, verbose=True, indent="      ") for o in ksites)
-    lines.extend(f"  [UNKNOWN] missing KernelProgram IR for {m}" for m in self.missing_kernels)
-    return "\n".join(lines)
+    return "\n".join([*lines, *(f"  [UNKNOWN] missing KernelProgram IR for {m}" for m in self.missing_kernels)])
 
 def _cfg_map(plan: InstPlan) -> dict[str, Any]: return {s.field.name: s.value for s in plan.cfg if hasattr(s, "field")}
 
@@ -162,45 +191,27 @@ def _make_op(op: Op, unit: str, kind: str, rel_err: float, hw_max: float, *, ori
   return OpPrecision(op.id, op.origin if origin is None else origin, unit, kind, rel_err, hw_max, max(0.0, rel_err - hw_max),
                      _eff_bits(rel_err), _eff_bits(hw_max), _bits_off(rel_err, hw_max), intermediate, acc_steps, err_kind, tuple(quirks))
 
-def _is_mma_only(op: Op, users: dict[int, list[Op]]) -> bool:
-  dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
-  return bool(dst_users) and all(x.kind == "FPU" and isinstance(x.arg, InstPlan) and x.arg.kind in ("mma", "mul") for x in dst_users)
-
 def _analyze_unpack(op: Op, plan: UnpackPlan, users: dict[int, list[Op]]) -> OpPrecision:
   if not op.src: return _make_op(op, "unpack", f"{plan.kind} {(plan.target or op.dst[0].dtype).name} ({op.dst[0].space})", 0.0, 0.0)
-  cm, src_dt, dst_dt = _cfg_map(plan), plan.source or op.src[0].dtype, plan.target or op.dst[0].dtype
-  u = int(op.dst[0].space == "B")
+  cm, src_dt, dst_dt, u = _cfg_map(plan), plan.source or op.src[0].dtype, plan.target or op.dst[0].dtype, int(op.dst[0].space == "B")
   in_fmt, out_fmt, to_dst = cm.get(f"unpack[{u}].in_fmt"), cm.get(f"unpack[{u}].out_fmt"), bool(cm.get(f"unpack[{u}].unpack_to_dst[0]", op.dst[0].space == "Dst"))
   quirks, rel_err, hw_max = [], 0.0, 0.0
   if src_dt is dtypes.f32 and not to_dst:
     if out_fmt == DF.TF32 or dst_dt is dtypes.tf32:
-      mma_only = _is_mma_only(op, users)
+      dst_users = users.get(op.dst[0].id, ()) if op.dst else ()
+      mma_only = bool(dst_users) and all(x.kind == "FPU" and isinstance(x.arg, InstPlan) and x.arg.kind in ("mma", "mul") for x in dst_users)
       rel_err, hw_max = 2.0**-10, (2.0**-10 if mma_only else 0.0)
-      quirks.append(Quirk("unpack_f32_to_tf32_trunc", "info" if mma_only else "loss",
-                          "UNPACR FP32->TF32 truncates low 13 mantissa bits" + (" (Src HW max)" if mma_only else " (use unpack_dst for exact FP32)")))
+      quirks.append(Quirk("unpack_f32_to_tf32_trunc", "info" if mma_only else "loss", "UNPACR FP32->TF32 truncates low 13 mantissa bits"))
     elif out_fmt == DF.FLOAT16_B or dst_dt is dtypes.bf16:
-      rel_err = 2.0**-7
-      quirks += [Quirk("unpack_truncates_not_rounds", "hazard", "UNPACR FP32->BF16 truncates low 16 mantissa bits and flushes denormals"),
-                 Quirk("denormal_ftz", "info", "FP32 denormals flushed to zero on unpack")]
+      rel_err, quirks = 2.0**-7, [_q("unpack_truncates_not_rounds"), _q("denormal_ftz")]
     elif out_fmt == DF.FLOAT16 or dst_dt is dtypes.f16:
-      rel_err = 2.0**-10
-      quirks += [Quirk("unpack_truncates_not_rounds", "hazard", "UNPACR FP32->FP16 truncates mantissa bits"),
-                 Quirk("fp16_corrupt_2e-15_to_2e-14", "hazard", "FP32->FP16 corrupts 2^-15 <= |x| < 2^-14"),
-                 Quirk("fp16_no_inf_nan", "info", "Blackhole FP16 saturates >65504 and has no Inf/NaN")]
-  elif src_dt is dtypes.f16:
-    quirks.append(Quirk("fp16_no_inf_nan", "info", "Blackhole FP16 has no Inf/NaN (exp=31 is normal up to 65504)"))
-  elif in_fmt == DF.LF8 or src_dt is dtypes.fp8e4m3:
-    quirks += [Quirk("fp8_e4m3_subnormal_ftz", "hazard", "FP8 E4M3 subnormals (|x| < 2^-6) flush to zero in FPU"),
-               Quirk("fp8_e4m3_max_not_nan", "info", "FP8 E4M3 0x7F/0xFF unpacks as max finite FP16 (not NaN)")]
+      rel_err, quirks = 2.0**-10, [_q("unpack_truncates_not_rounds"), _q("fp16_corrupt_2e-15_to_2e-14"), _q("fp16_no_inf_nan")]
+  elif src_dt is dtypes.f16: quirks.append(_q("fp16_no_inf_nan"))
+  elif in_fmt == DF.LF8 or src_dt is dtypes.fp8e4m3: quirks += [_q("fp8_e4m3_subnormal_ftz"), _q("fp8_e4m3_max_not_nan")]
   elif src_dt in (dtypes.bfp8, dtypes.bfp4) or in_fmt in (DF.BFP8, DF.BFP4, DF.BFP8_B, DF.BFP4_B):
-    quirks.append(Quirk("bfp_neg_zero_to_neg_inf", "info", "BFP negative zero unpacks as -Inf"))
-    if in_fmt in (DF.BFP8, DF.BFP4): quirks.append(Quirk("bfp_a_exp_wrap_and_sat", "hazard", "BFP*a unpack wraps 5-bit exponents and saturates all-ones"))
+    quirks.append(_q("bfp_neg_zero_to_neg_inf"))
+    if in_fmt in (DF.BFP8, DF.BFP4): quirks.append(_q("bfp_a_exp_wrap_and_sat"))
   return _make_op(op, "unpack", f"{plan.kind} {src_dt.name}->{dst_dt.name} ({op.dst[0].space})", rel_err, hw_max, quirks=quirks)
-
-def _fpu_phases(plan: MatrixPlan, cm: dict[str, Any]) -> tuple[int, int, frozenset[int]]:
-  n = plan.fidelity or 1
-  incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if n > 1 else 0
-  return n, incr, frozenset((k * incr) & 3 for k in range(n))
 
 def _man_bits(dt: DType) -> int | None:
   df = cfg.DTYPE_FMT.get(fmt(dt))
@@ -209,23 +220,23 @@ def _man_bits(dt: DType) -> int | None:
 def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   cm = _cfg_map(plan)
   fp32_dst = bool(cm.get("math.fp32_dst_acc", 1))
-  quirks = [] if fp32_dst else [Quirk("dst_16b_acc", "hazard", "16-bit Dst truncates lane alignment to 10b and exposes DstLow() bug")]
+  quirks = [] if fp32_dst else [_q("dst_16b_acc")]
   if plan.kind in ("add", "sub"):
-    quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU lane alignment rounds operands to 10 fractional bits"))
-    return _make_op(op, "fpu", "elw" + plan.kind, 0.0 if fp32_dst else 2.0**-10, 0.0, quirks=quirks)
+    return _make_op(op, "fpu", "elw" + plan.kind, 0.0 if fp32_dst else 2.0**-10, 0.0, quirks=[*quirks, _q("fpu_lane_10b_align")])
   if plan.kind == "gmpool":
     src_dt = op.src[-1].dtype
     if fp32_dst and src_dt in (dtypes.f16, dtypes.fp8e4m3):
-      quirks.append(Quirk("gmpool_fp16_wrong_exp", "hazard", f"GMPOOL {src_dt.name} into FP32 Dst writes unrebiased exponent (value * 2^32) with 7b mantissa"))
+      quirks.append(Quirk("gmpool_fp16_wrong_exp", "hazard", f"GMPOOL {src_dt.name} into FP32 Dst writes unrebiased exponent"))
       return _make_op(op, "fpu", f"gmpool {src_dt.name}", 1.0, 0.0, quirks=quirks)
     return _make_op(op, "fpu", f"gmpool {src_dt.name}", 0.0 if fp32_dst else 2.0**-10, 0.0, quirks=quirks)
-  phases_n, incr, active = _fpu_phases(plan, cm)
+  phases_n = plan.fidelity or 1
+  incr = int(cm.get("addr_mod[6].fidelity_incr", 1)) if phases_n > 1 else 0
+  active = frozenset((k * incr) & 3 for k in range(phases_n))
   if plan.kind == "sum_rows":
     a = op.src[-1]
     ma = _man_bits(a.dtype) or 0
     rel_err, hw_max = mvmul_max_rel_err(ma, 0, active), mvmul_max_rel_err(ma, 0, frozenset({0, 1, 2, 3}))
-    quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU lane alignment rounds products to 10 fractional bits"))
-    return _make_op(op, "fpu", f"sum_rows {a.dtype.name} HiFi{phases_n}", rel_err if fp32_dst else max(rel_err, 2.0**-10), hw_max, quirks=quirks)
+    return _make_op(op, "fpu", f"sum_rows {a.dtype.name} HiFi{phases_n}", rel_err if fp32_dst else max(rel_err, 2.0**-10), hw_max, quirks=[*quirks, _q("fpu_lane_10b_align")])
   name, inst = ("mma", "MVMUL") if plan.kind == "mma" else ("elwmul", "ELWMUL")
   b, a = op.src[-2:]
   ma, mb = _man_bits(a.dtype), _man_bits(b.dtype)
@@ -235,10 +246,9 @@ def _analyze_fpu(op: Op, plan: MatrixPlan) -> OpPrecision:
   if phases_n > 1 and len(active) < phases_n:
     quirks.append(Quirk(f"{name}_duplicate_phase", "hazard", f"{inst} repeats phases {sorted(active)} with fidelity_incr={incr}"))
   rel_err, hw_max = mvmul_max_rel_err(ma, mb, active), mvmul_max_rel_err(ma, mb, frozenset({0, 1, 2, 3}))
-  if ma == 10: quirks.append(Quirk("srca_tf32_lsb_drop", "info", "FPU drops SrcA mantissa bit 0 (1/1025 floor even at HiFi4)"))
-  quirks.append(Quirk("fpu_lane_10b_align", "info", "FPU lane alignment rounds products to 10 fractional bits"))
-  if rel_err > hw_max:
-    quirks.append(Quirk(f"{name}_hifi{phases_n}_partial_omit", "loss", f"{inst} {a.dtype.name}x{b.dtype.name} HiFi{phases_n} omits up to {rel_err * 100:.4f}%"))
+  if ma == 10: quirks.append(_q("srca_tf32_lsb_drop"))
+  quirks.append(_q("fpu_lane_10b_align"))
+  if rel_err > hw_max: quirks.append(Quirk(f"{name}_hifi{phases_n}_partial_omit", "loss", f"{inst} HiFi{phases_n} omits up to {rel_err * 100:.4f}%"))
   return _make_op(op, "fpu", f"{name} {a.dtype.name}x{b.dtype.name} HiFi{phases_n}", rel_err if fp32_dst else max(rel_err, 2.0**-10), hw_max, quirks=quirks)
 
 def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
@@ -253,28 +263,24 @@ def _analyze_sfpu(op: Op, plan: SfpuPlan) -> list[OpPrecision]:
     elif (isinstance(u, lr.LUnary) and u.op == "stoch_round") or (isinstance(u, lr.LSf) and u.op == "stoch_round_i32"):
       man = _FMT_MAN_BITS.get(u.dtype, 7)
       err, hw_max = (2.0**-man, 2.0**-(man + 1)) if dtypes.is_float(u.dtype) else (0.0, 0.0)
-      out.append(_make_op(op, "sfpu", f"stoch_round({u.dtype.name})", err, hw_max, origin=origin,
-                          quirks=(Quirk("stoch_round_bias", "hazard", "SFPSTOCHRND >= count biases exact inputs upward when count=0"),)))
+      out.append(_make_op(op, "sfpu", f"stoch_round({u.dtype.name})", err, hw_max, origin=origin, quirks=(_q("stoch_round_bias"),)))
     elif isinstance(u, lr.LUnary) and u.op == "arecip" and not any(isinstance(p, lr.LUnary) and p.op in ("recip", "recip_fast") for p in nodes):
-      out.append(_make_op(op, "sfpu", "arecip", 2.0**-9, FP32_EPS, origin=origin, quirks=(Quirk("sfpu_raw_arecip", "loss", "Unrefined SFPARECIP (~9-bit)"),)))
+      out.append(_make_op(op, "sfpu", "arecip", 2.0**-9, FP32_EPS, origin=origin, quirks=(_q("sfpu_raw_arecip"),)))
     elif isinstance(u, lr.LSf) and u.op == "lut" and not seen_lut:
       seen_lut = True
-      out.append(_make_op(op, "sfpu", "lut6", 0.0, 0.0, origin=origin, quirks=(Quirk("sfpu_lut6_fp16_coeff", "info", "Custom 6-piece SFPLUTFP32 LUT uses FP16 coefficients"),)))
+      out.append(_make_op(op, "sfpu", "lut6", 0.0, 0.0, origin=origin, quirks=(_q("sfpu_lut6_fp16_coeff"),)))
   return out
 
 def _l1_acc_steps(op: Op, plan: PackPlan, ranges: dict[int, Op]) -> int:
   acc = plan.accumulate
   if acc is None: return int(bool(_cfg_map(plan).get("pack.ctx[0].l1_acc", 0)))
   if acc.op == "const":
-    if not acc.arg: return 0
-    return math.prod(max(1, int(cast(Region, ranges[s].arg).bound.vmax)) for s in op.scope if s in ranges and any(x.space == "L1" for x in ranges[s].dst))
-  def idx_ids(v):
-    if v.op == "index": yield v.arg
-    for s in v.src: yield from idx_ids(s)
-  pred_loops, steps = set(idx_ids(acc)), 1
+    return 0 if not acc.arg else math.prod(max(1, int(ranges[s].arg.bound.vmax)) for s in op.scope if s in ranges and any(x.space == "L1" for x in ranges[s].dst))
+  pred_loops = {u.arg for u in acc.walk() if u.op == "index"}
+  steps = 1
   for s in op.scope:
     if s in ranges and (s in pred_loops or any(x.space == "L1" for x in ranges[s].dst)):
-      n = max(1, int(cast(Region, ranges[s].arg).bound.vmax))
+      n = max(1, int(ranges[s].arg.bound.vmax))
       steps *= (n - 1) if s in pred_loops else n
   return max(1, steps)
 
@@ -284,63 +290,39 @@ def _analyze_pack(op: Op, plan: PackPlan, *, rounded_bf16: bool, intermediate: b
   acc_steps = _l1_acc_steps(op, plan, ranges)
   l1_acc, unit = acc_steps > 0, ("l1_acc" if acc_steps > 0 else "pack")
   kind = f"{unit} {src_dt.name}->{dst_dt.name} ({'intermediate' if intermediate else 'output'}{f', {acc_steps} adds' if l1_acc else ''})"
-  quirks: list[Quirk] = []
-  if not isinstance(plan.relu, bool) and plan.relu:
-    quirks.append(Quirk("pack_relu_thresh_bf16", "info", "Packer MAX_THRESHOLD compares high 19 bits against BF16 threshold (column-dependent tie bug)"))
+  quirks = [_q("pack_relu_thresh_bf16")] if (not isinstance(plan.relu, bool) and plan.relu) else []
   def finish(rel_err: float, hw_max: float): return _make_op(op, unit, kind, rel_err, hw_max, intermediate=intermediate, acc_steps=acc_steps, quirks=quirks)
-
   if dst_dt in (dtypes.i32, dtypes.u32):
-    if l1_acc:
-      quirks.append(Quirk("l1_acc_int32_sign_mag", "hazard", "Pack_L1_Acc on INT32 uses sign-magnitude saturating addition (wrong for two's complement)"))
-      return finish(1.0, 0.0)
+    if l1_acc: quirks.append(_q("l1_acc_int32_sign_mag")); return finish(1.0, 0.0)
     return finish(0.0, 0.0)
   if dst_dt is dtypes.f32:
-    if l1_acc: quirks.append(Quirk("denormal_ftz", "info", "L1 FP32 accumulate flushes denormals to zero"))
+    if l1_acc: quirks.append(_q("denormal_ftz"))
     return finish(0.0, 0.0)
   if dst_dt is dtypes.bf16:
-    if rounded_bf16 and not l1_acc:
-      rel_err = 2.0**-8
-      quirks.append(Quirk("denormal_ftz", "info", "SFPU round_bf16 flushes denormals to zero"))
+    if rounded_bf16 and not l1_acc: rel_err = 2.0**-8; quirks.append(_q("denormal_ftz"))
     else:
       rel_err = 1.0 - (1.0 - 2.0**-7) * ((1.0 - 2.0**-8) ** acc_steps) if l1_acc else 2.0**-7
-      quirks.append(Quirk("pack_truncates_not_rounds", "hazard", "Packer FP32->BF16 late conversion truncates (2^-7 rel err)"))
-    if l1_acc:
-      quirks += [Quirk("l1_acc_bf16_narrow", "hazard", f"BF16 Pack_L1_Acc ({acc_steps} narrow 7-bit L1 additions)"),
-                 Quirk("l1_acc_bf16_nan_as_finite", "hazard", "BF16 L1 adder treats NaN as finite exp=255 and flushes |sum|<2^-126")]
+      quirks.append(_q("pack_truncates_not_rounds"))
+    if l1_acc: quirks += [Quirk("l1_acc_bf16_narrow", "hazard", f"BF16 Pack_L1_Acc ({acc_steps} narrow 7-bit adds)"), _q("l1_acc_bf16_nan_as_finite")]
     return finish(rel_err, 0.0 if (intermediate or l1_acc) else 2.0**-8)
   if dst_dt is dtypes.f16:
-    if in_fmt == DF.FLOAT16 and not round_10b:
-      quirks.append(Quirk("fp16_pack_in16_no_round10b", "hazard", "Packer Dst32b FP32->FP16 with in_fmt=FP16 and round_10b=0 writes garbage (1.0 -> 0x7c00)"))
-      return finish(1.0, 0.0)
+    if in_fmt == DF.FLOAT16 and not round_10b: quirks.append(_q("fp16_pack_in16_no_round10b")); return finish(1.0, 0.0)
     early_round = in_fmt == DF.FLOAT16 and round_10b
     step = 2.0**-11 if early_round else 2.0**-10
     rel_err = 1.0 - (1.0 - step) * ((1.0 - 2.0**-11) ** acc_steps) if l1_acc else step
-    if not early_round:
-      quirks.append(Quirk("pack_truncates_not_rounds", "hazard", "Packer late FP32->FP16 (in_fmt=FP32) truncates mantissa (use in_fmt=FP16 + round_10b=1 for early rounding)"))
-    quirks += [Quirk("fp16_corrupt_2e-15_to_2e-14", "hazard", "Packer FP32->FP16 corrupts 2^-15 <= |x| < 2^-14"),
-               Quirk("fp16_no_inf_nan", "info", "Blackhole FP16 saturates >65504 and has no Inf/NaN")]
-    if l1_acc:
-      quirks += [Quirk("fp16_l1_acc_underflow_saturate", "hazard", "FP16 L1 adder bug: 0 < |sum| < 2^-15 saturates to +-65504"),
-                 Quirk("l1_acc_fp16_narrow", "hazard", f"FP16 Pack_L1_Acc ({acc_steps} narrow 10-bit/5-exp L1 additions)")]
+    if not early_round: quirks.append(_q("pack_truncates_not_rounds"))
+    quirks += [_q("fp16_corrupt_2e-15_to_2e-14"), _q("fp16_no_inf_nan")]
+    if l1_acc: quirks += [_q("fp16_l1_acc_underflow_saturate"), Quirk("l1_acc_fp16_narrow", "hazard", f"FP16 Pack_L1_Acc ({acc_steps} narrow 10-bit adds)")]
     return finish(rel_err, 0.0 if (intermediate or l1_acc) else 2.0**-11)
   if dst_dt is dtypes.fp8e4m3 or (out_fmt == DF.LF8 and lf8_e4m3):
-    quirks += [Quirk("fp8_e4m3_flush_below_2e-7", "hazard", "FP16ToE4M3 flushes |x| < 2^-7 to signed zero"),
-               Quirk("fp8_e4m3_corrupt_2e-7_to_2e-6", "hazard", "FP16ToE4M3 corrupts 2^-7 <= |x| < 2^-6"),
-               Quirk("pack_truncates_not_rounds", "hazard", "FP16ToE4M3 truncates mantissa (12.5% rel err)"),
-               Quirk("fp8_e4m3_saturate_no_nan", "info", "Packed E4M3 saturates |x| >= 512 to 0x7F with no Inf/NaN")]
-    if l1_acc: quirks.append(Quirk("l1_acc_fp8_invalid", "hazard", "L1 accumulate on FP8 adds 4-byte groups as FP32"))
+    quirks += [_q("fp8_e4m3_flush_below_2e-7"), _q("fp8_e4m3_corrupt_2e-7_to_2e-6"), _q("pack_truncates_not_rounds"), _q("fp8_e4m3_saturate_no_nan")]
+    if l1_acc: quirks.append(_q("l1_acc_fp8_invalid"))
     return finish(2.0**-3, 0.0 if intermediate else 2.0**-4)
   if dst_dt in (dtypes.bfp8, dtypes.bfp4) or out_fmt in (DF.BFP8, DF.BFP8_B, DF.BFP4, DF.BFP4_B):
     is4 = dst_dt is dtypes.bfp4 or out_fmt in (DF.BFP4, DF.BFP4_B)
-    if is4:
-      quirks += [Quirk("bfp4_truncates_from_bfp8", "hazard", "Packer converts to BFP8 then truncates to BFP4"),
-                 Quirk("bfp4_shared_exp_flush", "hazard", "BFP4 shares 1 exp per 16 datums; values < 2^-3 * max flush to +0")]
-    else:
-      quirks += [Quirk("pack_truncates_not_rounds", "loss", "Packer FP32->BFP8 truncates to BF16 before shared-exp rounding"),
-                 Quirk("bfp8_shared_exp_flush", "hazard", "BFP8 shares 1 exp per 16 datums; values < 2^-7 * max flush to +0")]
-    if out_fmt in (DF.BFP8, DF.BFP4) and in_fmt == DF.FLOAT32:
-      quirks.append(Quirk("bfp_a_wrong_exp_width", "hazard", "BFP*a from FP32 writes 8-bit shared exp instead of 5-bit"))
-    if l1_acc: quirks.append(Quirk("l1_acc_bfp_ub", "hazard", "Pack_L1_Acc with BFP output is undefined behavior"))
+    quirks += [_q("bfp4_truncates_from_bfp8"), _q("bfp4_shared_exp_flush")] if is4 else [_q("pack_truncates_not_rounds", sev="loss"), _q("bfp8_shared_exp_flush")]
+    if out_fmt in (DF.BFP8, DF.BFP4) and in_fmt == DF.FLOAT32: quirks.append(_q("bfp_a_wrong_exp_width"))
+    if l1_acc: quirks.append(_q("l1_acc_bfp_ub"))
     return finish(2.0**-2 if is4 else 2.0**-7, 0.0 if intermediate else (2.0**-3 if is4 else 2.0**-7))
   quirks.append(Quirk("unmodeled_pack_format", "hazard", f"Unmodeled pack conversion {src_dt}->{dst_dt}"))
   return finish(1.0, 0.0)
@@ -363,8 +345,7 @@ def _intermediate_pack_ids(p: KernelProgram, intermediate_outputs: frozenset[int
     for r in readers.get(vid, ()):
       if r.kind == "DMA" and r.arg == "write":
         did = r.dst[0].id
-        if did not in out_idx or out_idx[did] in intermediate_outputs or any(u.kind == "DMA" and u.arg == "read" for u in readers.get(did, ())):
-          return True
+        if did not in out_idx or out_idx[did] in intermediate_outputs or any(u.kind == "DMA" and u.arg == "read" for u in readers.get(did, ())): return True
       elif r.kind not in ("ELSE", "END"): return True
     return False
   res, latest = set(), {}
@@ -381,22 +362,19 @@ def _analyze_kernel(p: KernelProgram, *, intermediate_outputs: Iterable[int] = (
   from tinybh.compiler.lower import select
   p = select(p) if p.stage == "trace" else (select(p.trace) if p.trace is not None else p)
   inter_packs = _intermediate_pack_ids(p, frozenset(intermediate_outputs))
-  users: dict[int, list[Op]] = {}
-  producers: dict[int, Op] = {}
-  ranges = {o.id: o for o in p.ops if o.kind == "RANGE"}
+  users, producers, ranges = {}, {}, {o.id: o for o in p.ops if o.kind == "RANGE"}
   for o in p.ops:
     for s in o.src: users.setdefault(s.id, []).append(o)
     for d in o.dst: producers[d.id] = o
   records: list[OpPrecision] = []
   for o in p.ops:
     plan = o.arg
-    if not isinstance(plan, InstPlan): continue
     if o.kind == "UNPACK" and isinstance(plan, UnpackPlan): records.append(_analyze_unpack(o, plan, users))
     elif o.kind == "FPU" and isinstance(plan, MatrixPlan): records.append(_analyze_fpu(o, plan))
     elif isinstance(plan, SfpuPlan): records.extend(_analyze_sfpu(o, plan))
     elif o.kind == "PACK" and isinstance(plan, PackPlan):
-      prod_op = producers.get(o.src[0].id)
-      rounded = prod_op is not None and isinstance(prod_op.arg, SfpuPlan) and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(*prod_op.arg.exprs))
+      prod = producers.get(o.src[0].id)
+      rounded = prod is not None and isinstance(prod.arg, SfpuPlan) and any(isinstance(u, lr.LUnary) and u.op == "round_bf16" for u in lr.iter_lane(*prod.arg.exprs))
       records.append(_analyze_pack(o, plan, rounded_bf16=rounded, intermediate=o.id in inter_packs, ranges=ranges))
   return KernelReport(p.name, tuple(records))
 
@@ -409,49 +387,38 @@ def _op_intermediate_outputs(ops: Sequence[Any], i: int) -> frozenset[int]:
   return frozenset(oi for oi, w in enumerate(ops[i].writes) if any(_span_overlaps(w, r) for r in later))
 
 def graph_intermediate_outputs(graph) -> dict[int, set[int]]:
-  if not hasattr(graph, "ops"): return {}
   out: dict[int, set[int]] = {}
-  for i, op in enumerate(graph.ops):
+  for i, op in enumerate(getattr(graph, "ops", ())):
     if op.kind == "exec" and (inter := _op_intermediate_outputs(graph.ops, i)):
-      key = op.payload[0].pid if hasattr(op.payload[0], "pid") else id(op.payload[0])
-      out.setdefault(key, set()).update(inter)
+      out.setdefault(getattr(op.payload[0], "pid", id(op.payload[0])), set()).update(inter)
   return out
 
 def _aggregate(entries: Iterable[tuple[Any, KernelProgram | None, frozenset[int], str]]) -> GraphReport:
-  cache_idx: dict[Any, int] = {}
-  reports, spec_counts, launch_counts, missing, total = [], [], Counter(), [], 0
+  cache_idx, reports, spec_counts, launch_counts, missing, total = {}, [], [], Counter(), [], 0
   for key, kp, inter, label in entries:
     total += 1
     if kp is None: missing.append(label); continue
     if (pos := cache_idx.get(key)) is None:
       pos = cache_idx[key] = len(reports)
-      reports.append(_analyze_kernel(kp, intermediate_outputs=inter))
-      spec_counts.append(0)
-    spec_counts[pos] += 1
-    launch_counts[reports[pos].name] += 1
+      reports.append(_analyze_kernel(kp, intermediate_outputs=inter)); spec_counts.append(0)
+    spec_counts[pos] += 1; launch_counts[reports[pos].name] += 1
   return GraphReport(tuple(reports), dict(launch_counts), total, tuple(dict.fromkeys(missing)), tuple(spec_counts))
 
 def _analyze_graph(graph) -> GraphReport:
   if hasattr(graph, "compiled") and hasattr(graph, "queue") and callable(graph):
-    if (inner := graph.compiled or graph.queue) is None:
-      return GraphReport((), {}, 0, (f"{getattr(graph, '__name__', repr(graph))} (not yet captured)",))
-    return _analyze_graph(inner)
+    inner = graph.compiled or graph.queue
+    return _analyze_graph(inner) if inner is not None else GraphReport((), {}, 0, (f"{getattr(graph, '__name__', repr(graph))} (not yet captured)",))
   if hasattr(graph, "ops") and hasattr(graph, "_kernels"):
     ops, by_pid = graph.ops, graph._kernels
-    def execs():
-      for i, op in enumerate(ops):
-        if op.kind != "exec": continue
-        p0 = op.payload[0]
-        kp = p0 if isinstance(p0, KernelProgram) else by_pid.get(p0.pid)
-        key_id = id(kp) if isinstance(p0, KernelProgram) else p0.pid
-        inter = _op_intermediate_outputs(ops, i)
-        yield (key_id, inter), kp, inter, op.name
-    return _aggregate(execs())
+    return _aggregate(
+      (((id(p0) if isinstance(p0, KernelProgram) else p0.pid), inter), p0 if isinstance(p0, KernelProgram) else by_pid.get(p0.pid), inter, op.name)
+      for i, op in enumerate(ops) if op.kind == "exec" for p0, inter in ((op.payload[0], _op_intermediate_outputs(ops, i)),)
+    )
   items = list(graph.values()) if isinstance(graph, dict) else list(graph)
   return _aggregate(((kp.binary.pid if isinstance(kp, KernelProgram) and kp.binary else id(kp), kp if isinstance(kp, KernelProgram) else None, frozenset(), repr(kp)) for kp in items))
 
 def analyze(target: Any, *args: Any, grid: Any = None, intermediate_outputs: Iterable[int] = (), **kwargs: Any) -> KernelReport | GraphReport:
   if isinstance(target, KernelProgram): return _analyze_kernel(target, intermediate_outputs=intermediate_outputs)
   if hasattr(target, "lower") and callable(target.lower):
-    return _analyze_kernel(cast(KernelProgram, target.lower(*args, grid=grid, to="select", **kwargs)), intermediate_outputs=intermediate_outputs)
+    return _analyze_kernel(target.lower(*args, grid=grid, to="select", **kwargs), intermediate_outputs=intermediate_outputs)
   return _analyze_graph(target)

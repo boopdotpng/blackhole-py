@@ -8,7 +8,7 @@ import numpy as np
 import tinybh as b
 from tinybh import dtypes
 from infserver.models import qwen3_8_27b as q
-from tinybh.sim.predict import DEFAULT_WEIGHTS, EnsemblePredictor, Predictor, build_library
+from tinybh.sim.predict import DEFAULT_WEIGHTS, EnsemblePredictor, Predictor
 from tinybh.runtime.abi import WALL_CLOCK_HZ
 
 
@@ -155,7 +155,6 @@ if __name__ == "__main__":
   ap.add_argument("--tp", type=int, nargs="+", default=[1, 2])
   ap.add_argument("--pos", type=int, default=256)
   args = ap.parse_args()
-  lib = build_library()
-  pred = EnsemblePredictor(args.weights, lib) if len(args.weights) > 1 else Predictor(args.weights[0], lib)
+  pred = EnsemblePredictor(args.weights) if len(args.weights) > 1 else Predictor(args.weights[0])
   for tp in args.tp:
     run_benchmark(pred, tp=tp, pos=args.pos)
