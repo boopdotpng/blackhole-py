@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from tinybh.asm import A0, A1, ARGS, Effect, RA, RInst, RV32Builder, S0, SAVED, SERVICES, SP, T1, ZERO, assemble_rv32
+from tinybh.asm import A0, A1, ARGS, RA, RInst, RV32Builder, S0, SAVED, SERVICES, SP, T1, ZERO, assemble_rv32
 from tinybh.autogen.rv32 import jalr, rv_decode
 from tinybh.runtime import abi
 from tinybh.runtime.abi import Program
@@ -23,12 +23,12 @@ from tinybh.tools.disasm import disassemble
 def test_services(addr, method, args):
   b = RV32Builder()
   getattr(b.fw, method)(*args)
-  assert b.insts[-1].service is SERVICES[addr]
+  assert SERVICES[b.insts[-1].imm] is SERVICES[addr]
   code, ops = assemble_rv32(b.insts)
   expected = (*args[:7], args[8]) if method == "dma" else args
   assert [(i.rd, i.imm) for i in ops[:-1]] == list(zip(ARGS, expected))
   assert code[-4:] == struct.pack("<I", jalr(0, 0, addr))
-  assert ops[-1].service is SERVICES[addr]
+  assert ops[-1].imm == addr
 
 
 def test_dma_2d_and_effects():
@@ -36,8 +36,6 @@ def test_dma_2d_and_effects():
   b.fw.dma(32, 0, 64, 512, rows=4, pitch=2048)
   _, ops = assemble_rv32(b.insts)
   assert [(i.rd, i.imm) for i in ops[:-1]] == list(zip(ARGS, (32, 0, 64, (4 << 20) | 512, 0, 0, 0, 2048)))
-  assert Effect.LINK in SERVICES[abi.FW_EXCHANGE].effects
-  assert Effect.LINK not in SERVICES[abi.FW_SEND].effects
 
 
 def test_bad_call():

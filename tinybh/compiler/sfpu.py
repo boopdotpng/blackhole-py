@@ -225,49 +225,28 @@ def _exp_poly(x: LaneExpr, cs: tuple[float, ...], clamp: tuple[float, float] | N
   r = x - (t - BIG) * math.log(2) if base_e else x - (t - BIG)
   return scale2(poly(r, *cs), t)
 
-def recip(x: LaneExpr) -> LaneExpr:
+def _recip(x: LaneExpr, fast: bool = False) -> LaneExpr:
   y = arecip(x); e = 1.0 - x * y
-  return y * (e * e + e) + y
+  return y * e + y if fast else y * (e * e + e) + y
 
-def recip_fast(x: LaneExpr) -> LaneExpr:
-  y = arecip(x)
-  return y * (1.0 - x * y) + y
-
-def exp2(x: LaneExpr) -> LaneExpr: return _exp_poly(x, (0.00132644537, 0.00967172533, 0.0555073619, 0.240222394, 0.693147004, 1.0), (-127.0, 128.0))
-def exp2_fast(x: LaneExpr) -> LaneExpr: return _exp_poly(x, (0.0551703423, 0.242620587, 0.693261921, 0.999927521))
-def exp(x: LaneExpr) -> LaneExpr: return _exp_poly(x, (0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), (-88.0, 88.72), True)
-def exp_fast(x: LaneExpr) -> LaneExpr: return exp2_fast(minimum(maximum(x, -88.0), 88.72) * LOG2E)
-
-def log2(x: LaneExpr) -> LaneExpr:
+def _log2(x: LaneExpr) -> LaneExpr:
   i = x.bitcast(dtypes.int32)
   n = (i - 0x3F3504F3) >> 23
   f = (i - (n << 23)).bitcast(dtypes.float32) - 1.0
   return poly(f, -0.145811826, 0.234042615, -0.248876914, 0.287098676, -0.360239625, 0.480923235, -0.721352816, 1.4426949) * f + n.cast(dtypes.float32)
-
-def rsqrt_fast(x: LaneExpr) -> LaneExpr:
-  y = (LConst(0x5F0B3892, dtypes.int32) - (x.bitcast(dtypes.int32) >> 1)).bitcast(dtypes.float32)
-  return y * (1.89099014875 - (x * y) * y)
 
 def _rsqrt(x: LaneExpr) -> tuple[LaneExpr, LaneExpr, LaneExpr]:
   y = (LConst(0x5F3759DF, dtypes.int32) - (x.bitcast(dtypes.int32) >> 1)).bitcast(dtypes.float32)
   q = x * y; e = 1.0 - q * y
   return y, q, poly(e, 0.274292707, 0.314002633, 0.374999791, 0.499998182) * e
 
-def rsqrt(x: LaneExpr) -> LaneExpr: y, _, p = _rsqrt(x); return y * p + y
-def sqrt(x: LaneExpr) -> LaneExpr: _, q, p = _rsqrt(x); return q * p + q
-def sigmoid(x: LaneExpr) -> LaneExpr: return recip(exp(x * -1.0) + 1.0)
-def silu(x: LaneExpr) -> LaneExpr: return x * sigmoid(x)
-def gelu(x: LaneExpr) -> LaneExpr:
-  k = math.sqrt(8 / math.pi)
-  return x * sigmoid((x * x * (0.044715 * k) + k) * x)
-
-def tanh(x: LaneExpr) -> LaneExpr:
+def _tanh(x: LaneExpr) -> LaneExpr:
   u = minimum(maximum(x * -2.0, -20.0), 20.0)
   t = u * LOG2E + BIG
   r = u - (t - BIG) * math.log(2)
   s = scale2(LConst(1.0, dtypes.float32), t)
   e = s * (poly(r, 0.00833809469, 0.0418736599, 0.166668326, 0.49999395, 1.0) * r) + (s - 1.0)
-  return e * -1.0 * recip(e + 2.0)
+  return e * -1.0 * _recip(e + 2.0)
 
 _LUTS: dict[str, tuple[tuple[float, ...], tuple[float, ...], int, bool]] = {
   "tanh_fast": ((0.92431640625, 0.59912109375, 0.287109375, 0.11773681640625, 0.0310211181640625, 0.0),
@@ -280,15 +259,22 @@ _LUTS: dict[str, tuple[tuple[float, ...], tuple[float, ...], int, bool]] = {
                 (-0.0115814208984375, -0.1566162109375, -0.27734375, -0.262939453125, -0.1239013671875, 0.0), 3, False),
 }
 
-def tanh_fast(x: LaneExpr) -> LaneExpr: return lut6(x, *_LUTS["tanh_fast"])
-def sigmoid_fast(x: LaneExpr) -> LaneExpr: return lut6(x, *_LUTS["sigmoid_fast"]) + 0.5
-def silu_fast(x: LaneExpr) -> LaneExpr: return x * 0.5 + lut6(x, *_LUTS["silu_fast"])
-def gelu_fast(x: LaneExpr) -> LaneExpr: return x * 0.5 + lut6(x, *_LUTS["gelu_fast"])
-
+_EXP = lambda x: _exp_poly(x, (0.00831239857, 0.0418912806, 0.166671202, 0.499992251, 1.0, 1.0), (-88.0, 88.72), True)
+_EXP2_FAST = lambda x: _exp_poly(x, (0.0551703423, 0.242620587, 0.693261921, 0.999927521))
+_SIGMOID = lambda x: _recip(_EXP(x * -1.0) + 1.0)
+_GELU_K = math.sqrt(8 / math.pi)
 _UNARY_MATH: dict[str, Callable[[LaneExpr], LaneExpr]] = {
-  "recip": recip, "recip_fast": recip_fast, "exp": exp, "exp_fast": exp_fast, "exp2": exp2, "exp2_fast": exp2_fast,
-  "log2": log2, "sqrt": sqrt, "rsqrt": rsqrt, "rsqrt_fast": rsqrt_fast, "sigmoid": sigmoid, "sigmoid_fast": sigmoid_fast,
-  "tanh": tanh, "tanh_fast": tanh_fast, "silu": silu, "silu_fast": silu_fast, "gelu": gelu, "gelu_fast": gelu_fast,
+  "recip": _recip, "recip_fast": lambda x: _recip(x, True), "exp": _EXP,
+  "exp_fast": lambda x: _EXP2_FAST(minimum(maximum(x, -88.0), 88.72) * LOG2E),
+  "exp2": lambda x: _exp_poly(x, (0.00132644537, 0.00967172533, 0.0555073619, 0.240222394, 0.693147004, 1.0), (-127.0, 128.0)),
+  "exp2_fast": _EXP2_FAST, "log2": _log2,
+  "sqrt": lambda x: (r := _rsqrt(x))[1] * r[2] + r[1], "rsqrt": lambda x: (r := _rsqrt(x))[0] * r[2] + r[0],
+  "rsqrt_fast": lambda x: (y := (LConst(0x5F0B3892, dtypes.int32) - (x.bitcast(dtypes.int32) >> 1)).bitcast(dtypes.float32)) * (1.89099014875 - (x * y) * y),
+  "sigmoid": _SIGMOID, "sigmoid_fast": lambda x: lut6(x, *_LUTS["sigmoid_fast"]) + 0.5,
+  "tanh": _tanh, "tanh_fast": lambda x: lut6(x, *_LUTS["tanh_fast"]),
+  "silu": lambda x: x * _SIGMOID(x), "silu_fast": lambda x: x * 0.5 + lut6(x, *_LUTS["silu_fast"]),
+  "gelu": lambda x: x * _SIGMOID((x * x * (0.044715 * _GELU_K) + _GELU_K) * x),
+  "gelu_fast": lambda x: x * 0.5 + lut6(x, *_LUTS["gelu_fast"]),
 }
 
 def expand_lanes(roots: Sequence[LaneExpr]) -> list[LaneExpr]:

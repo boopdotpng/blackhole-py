@@ -43,7 +43,7 @@ if not bh.NULL:
 
 """
 2. Stateful `g.loop`: carry tiles live in FP32 Dst across iterations (zero L1 spills).
-- Pass initial carried state directly as kwargs (`g.loop(K, acc=bh.zeros(16, 16))`),
+- Pass initial carried state via `carry=dict(...)` (`g.loop(K, carry=dict(acc=bh.zeros(16, 16)))`),
   update with `s.next(...)`, read final values on `s.<name>` after the loop.
 - `fidelity=4` uses HiFi4 (try changing to `fidelity=1` and run with `DEBUG=1` to see `precision:`).
 """
@@ -53,7 +53,7 @@ def blocked_matmul(g: bh.Graph, a: bh.DRAM, b: bh.DRAM):
   M, K, N = a.shape[0], a.shape[1], b.shape[1]
   out = g.dram(M, N, 16, 16, dtypes.bf16)
   for m, n in g.shard(M, N):
-    for k, s in g.loop(K, acc=bh.zeros(16, 16)):
+    for k, s in g.loop(K, carry=dict(acc=bh.zeros(16, 16))):
       s.next(acc=s.acc + a[m, k].read().matmul(b[k, n].read(), fidelity=4))
     out[m, n].write(s.acc)
   return out
@@ -80,7 +80,7 @@ if not bh.NULL:
 @bh.kernel(cores=1)
 def flash_attention(g: bh.Graph, q: bh.DRAM, keys: bh.DRAM, v: bh.DRAM, init_max: bh.DRAM):
   q_l1 = q[0].read()
-  for k, s in g.loop(keys.shape[0], m=init_max[0].read(), l=bh.zeros(16, 16), o=bh.zeros(16, 16)):
+  for k, s in g.loop(keys.shape[0], carry=dict(m=init_max[0].read(), l=bh.zeros(16, 16), o=bh.zeros(16, 16))):
     scores = q_l1.matmul(keys[k].read().T, fidelity=4)
     peak = s.m.maximum(scores.max(over=bh.cols))
     scale, p = (s.m - peak).exp2(), (scores - peak).exp2()
@@ -114,7 +114,7 @@ if not bh.NULL:
 """
 3. Native 16x16 faces, Resident L1, & Free Packer Hardware (ReLU + L1 Acc).
 - Odd shapes like `(19, 25)` auto-pad to `2x2` faces and auto-unpad on `.numpy()` via `.valid`.
-- `l1=True` keeps BFP8 weights resident in core L1 SRAM (zero DRAM fetch inside the kernel).
+- `l1=True` keeps weights resident in core L1 SRAM (zero DRAM fetch inside the kernel).
 - `relu=True` runs in TRISC2's packer for free; `pack(to=acc, add=i > 0)` accumulates directly
   in L1 with TRISC1 completely idle (quirk: never use `add=` with FP16 — underflow saturates).
 """
@@ -122,9 +122,8 @@ if not bh.NULL:
 odd_buf = Buffer.from_numpy(np.random.randn(19, 25).astype(np.float32), dtypes.bf16, tilize=True)
 assert odd_buf.valid == (19, 25) and odd_buf.faces == 4
 
-from extra.bfp import pack_bfp8
 w_np = np.random.randn(16, 16).astype(np.float32) * 0.5
-w_l1 = Buffer.from_numpy(pack_bfp8(w_np), dtypes.bfp8, layout=bh.TILED, l1=True, cores=1)
+w_l1 = Buffer.from_numpy(w_np, dtypes.bf16, tilize=True, l1=True, cores=1)
 x_in = Buffer.from_numpy(np.random.randn(16, 16).astype(np.float32) * 0.5, dtypes.bf16, tilize=True)
 
 @bh.kernel(cores=1)
@@ -162,7 +161,7 @@ if not bh.NULL:
 @bh.kernel(cores=20)
 def mcast_matmul(g: bh.Graph, a: bh.DRAM, b: bh.DRAM):
   out = g.dram(10, 2, 16, 16, dtypes.bf16)
-  for k, s in g.loop(a.shape[1], acc=bh.zeros(16, 16)):
+  for k, s in g.loop(a.shape[1], carry=dict(acc=bh.zeros(16, 16))):
     a_tile = a[g.core.y, k].mcast(to=g.core.row)
     b_tile = b[k, g.core.x].mcast(to=g.core.col)
     s.next(acc=s.acc + a_tile.matmul(b_tile, fidelity=4))

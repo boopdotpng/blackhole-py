@@ -228,9 +228,8 @@ def test_public_api_surface_and_tinygrad_unification():
     "import tinybh as bh; assert not any(hasattr(bh, n) for n in ('raw_kernel', 'precision', 'raw', 'x280', 'set_context'))"],
     capture_output=True, text=True)
   assert proc.returncode == 0, proc.stderr
-  from tinybh.raw import RawKernel, RawStreams, Stream, raw_kernel
   from tinybh.tools import oob as tools_oob
-  assert callable(raw_kernel) and RawKernel and RawStreams and Stream and callable(tools_oob.oob_profile)
+  assert callable(tools_oob.oob_profile)
   assert not any(hasattr(tinybh.sfpu, n) for n in ("compile_sfpu", "loadi", "interleave2"))
   assert hasattr(tinybh.sfpu, "lut6") and hasattr(tinybh.sfpu, "exexp")
   assert {"entries", "ctrl", "cores", "flags", "l1_end", "exchange", "pid"} <= set(Program.__slots__)

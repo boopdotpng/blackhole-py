@@ -7,9 +7,9 @@ from unittest.mock import patch
 import pytest
 
 import tinybh as bh
-import tinybh.raw as bh_raw
 from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
+from tinybh.compiler.emit import check_words
 from tinybh.compiler import dsl as authored_ir
 from tinybh.compiler.dsl import Graph
 from tinybh.compiler.emit import Emitter, check_words
@@ -210,57 +210,12 @@ class TestCompiler:
     assert not any(s.reason == "alias" for s in syncs) and any(s.credits == 1 for s in syncs) and "clamp" not in pa.summary()
     assert (len(maps), len(maps[0].arg.origins)) == (1, 3)
 
-  def test_raw_kernel_scoreboard_and_guards(self):
-    @bh_raw.raw_kernel(cores=1)
-    def manual_demo(k, iters=2):
-      buf_in, buf_out = k.alloc_l1(512), k.alloc_l1(512)
-      k.brisc.read(arg=0, to=buf_in, nbytes=512)
-      k.sync(k.brisc, k.trisc0)
-      k.trisc0.cfg(cfg.UNPACK[0].base_addr[0](buf_in // 16 - 1))
-      k.trisc0.SETADCZW(counters=tt.Adc.UNPACK0, mask=15)
-      k.trisc0.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1)
-      with k.trisc1.loop(iters):
-        k.trisc1.ZEROACC(mode=1, fp32=1)
-        k.trisc1.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.MATH)
-        k.trisc1.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0)
-        k.trisc1.SFPNOP()
-        k.trisc1.SFPSHFT2(src=0, dest=1, mode=3)
-        k.trisc1.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.SFPU)
-      k.trisc1.SEMPOST(sems=1)
-      k.trisc2.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO)
-      k.trisc2.SEMGET(sems=1)
-      k.sync(k.trisc2, k.ncrisc)
-      k.ncrisc.write(src=buf_out, arg=1, nbytes=512)
-
-    program = manual_demo.compile()
-    assert (program.name, program.cores, program.ctrl, program.l1_end) == ("manual_demo", 1, 16, 0x16400)
-    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(program.image)}
-    for role, tok in (("BRISC", "FW_DMA"), ("NCRISC", "FW_WAIT"), ("TRISC0", "UNPACR"), ("TRISC1", "SFPNOP"), ("TRISC2", "SEMGET")):
-      assert tok in tabs[role]
-
-    @bh_raw.raw_kernel(cores=1)
-    def copy_with_args(k, src, dst):
-      assert (src.shape, src.dtype, src.nbytes, src.numel, src.faces) == ((32, 32), dtypes.bf16, 2048, 1024, 4)
-      buf = k.alloc_l1(src)
-      k.brisc.read(src, to=buf)
-      k.sync(k.brisc, k.ncrisc)
-      k.ncrisc.write(buf, dst)
-    desc = bh.Buffer((32, 32), dtypes.bf16)
-    assert (copy_with_args.compile(desc, desc).cores, copy_with_args.compile(desc, desc).l1_end) == (1, 0x16800)
-    with bh.Context(NULL=1):
-      manual_demo(bh.Buffer.empty((1, 16, 16), dtypes.bf16), bh.Buffer.empty((1, 16, 16), dtypes.bf16))
-      copy_with_args(bh.Buffer.empty((32, 32), dtypes.bf16), bh.Buffer.empty((32, 32), dtypes.bf16))
-
-    for fn, exc, msg in (
-      (lambda k: (k.trisc1.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0),
-                  k.trisc1.SFPSHFT2(src=0, dest=1, mode=3)), ValueError, "missing SFPNOP"),
-      (lambda k: (k.trisc1.ZEROACC(mode=1, fp32=1), k.trisc1.SEMPOST(sems=1)), ValueError, "SEMPOST before completion"),
-      (lambda k: k.brisc.NOP(), (AttributeError, ValueError), None),
-      (lambda k: k.trisc1.read(arg=0, to=0x16000, nbytes=512), (AttributeError, ValueError), None),
+  def test_tensix_word_guards(self):
+    for words, msg in (
+      ([tt.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0), tt.SFPSHFT2(src=0, dest=1, mode=3)], "missing SFPNOP"),
+      ([tt.ZEROACC(mode=1, fp32=1), tt.SEMPOST(sems=1)], "SEMPOST before completion"),
     ):
-      with pytest.raises(exc, match=msg): bh_raw.raw_kernel(fn, cores=1).compile()
-    with pytest.raises(TypeError, match="cores="): bh_raw.raw_kernel(lambda k: None)
-    with pytest.raises(TypeError, match="cores="): bh_raw.raw_kernel()
+      with pytest.raises(ValueError, match=msg): check_words(words)
     assert tt.ELWADD(release=tt.Release.AB, addr_mod=2) == tt.ELWADD(release=3, addr_mod=2)
     assert tt.ELWADD(release=tt.Release.A | tt.Release.B).release is tt.Release.AB
 

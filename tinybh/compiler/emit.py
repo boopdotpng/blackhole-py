@@ -3,15 +3,39 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from math import prod
-from tinybh.asm import S0, ZERO, Reg, RInst
+from tinybh.asm import S0, ZERO, Reg, RInst, RV32Builder, assemble_rv32
 from tinybh.autogen import cfg, tensix as tt
 from tinygrad.dtype import dtypes
-from tinybh.raw import ENGINES, Stream, check_words, emit_cfg_word, validate
 from tinybh.runtime import abi
 from .ir import MATH, PACK, UNPACK, Barrier, Base, Gather, Multicast, RemoteRead, Send, Store, TX, load_refs, opener_of, val
 from .lower import ACCUMULATING, InstPlan, MatrixPlan, PackPlan, SfpuPlan, Step, UnpackPlan, WidenPlan, ZeroAccPlan
 
 W, S, O = tt.Wait, tt.Stall, tt.TensixOp
+ENGINES = int(W.UNPACK0 | W.UNPACK1 | W.MATH | W.SFPU | W.PACK0)
+
+def validate(word):
+  if not isinstance(word, tt.Tensix) or (cls := tt.TENSIX.get((w := int(word)) >> 24)) is None or (w & ~cls._valid_mask & 0xFFFFFFFF):
+    raise ValueError(f"invalid TX {word!r}")
+  if error := word.check_hw(): raise ValueError(error)
+  if word.sem_mask & ~255: raise ValueError("semaphore index out of range")
+
+def check_words(words):
+  prev, busy = None, 0
+  for w in words:
+    validate(w)
+    if w.is_sfpu:
+      if prev is not None and tt.needs_sfp_nop(prev, w): raise ValueError(f"missing SFPNOP before {w}")
+      prev, busy = w, busy | W.SFPU
+      continue
+    if w.op is O.STALLWAIT and (int(w.stall) & S.SYNC):
+      busy &= ~int(w.wait)
+      if int(w.wait) & W.SFPU: prev = None
+    if w.op is O.SEMPOST and busy: raise ValueError("SEMPOST before completion")
+    busy |= int(w.unit) & ENGINES
+
+def emit_cfg_word(space: cfg.Space, word: int, mask: int, bits: int) -> list[tt.Tensix]:
+  if space is cfg.T: return [tt.SETC16(word=word, value=bits)]
+  return [rmw(word=word, mask=m, data=(bits >> (byte * 8)) & m) for byte, rmw in enumerate(cfg.RMW_OPS) if (m := mask >> (byte * 8) & 255)]
 
 class Scoreboard:
   def __init__(self, role: int, write):
@@ -66,11 +90,11 @@ class Scoreboard:
 def _depends(v, index) -> bool: return v is index or any(_depends(s, index) for s in v.src)
 _IMM_OPS = {"add": "addi", "and": "andi", "or": "ori", "xor": "xori", "slt": "slti"}
 
-class Emitter(Stream):
-  def __init__(self, p, role: int, credit_slots: dict[int | str, int], trips: dict[int, int] | None = None):
-    super().__init__(role, audit=role >= UNPACK)
-    self.score, self.credit_slots, self.p = Scoreboard(role, self.word), credit_slots, p
-    self.trips = trips if trips is not None else {o.id: o.arg.bound.vmax for o in p.ops if o.kind == "RANGE"}
+class Emitter(RV32Builder):
+  def __init__(self, p, role: int, credit_slots: dict[int | str, int], trips: dict[int, int]):
+    super().__init__()
+    self.role, self.audit, self.dma_dirty = role, ([] if role >= UNPACK else None), False
+    self.score, self.credit_slots, self.p, self.trips = Scoreboard(role, self.word), credit_slots, p, trips
     self.args = {x.id: 8 * i for i, x in enumerate(p.inputs + p.outputs)}
     self.args.update({i: self.args[s.output] for i, s in p.placement.items() if s.output is not None})
     base = 8 * (len(p.inputs) + len(p.outputs))
@@ -80,9 +104,33 @@ class Emitter(Stream):
     self.resident_bodies, self.stepped, self.hoisted, self.math_loops = {}, {}, set(), {}
     self.branches = {o.id for o in p.ops if o.kind == "IF"}
 
+  def word(self, w: tt.Tensix) -> None:
+    if self.audit is None: validate(w)
+    else: self.audit.append(w)
+    self.words(tt.inline(int(w)))
+
+  def _transfer(self, ptr, offset, local, size: int, *, flag: int = 0, val: Reg | int = 0, rect: Reg = ZERO, rows: int = 1, pitch: int = 0):
+    if rows <= 1 or pitch == size: rows, pitch, size = 1, 0, size * max(rows, 1)
+    self.fw.dma(ptr, offset, local, size, flag, val, rect, rows, pitch)
+    self.dma_dirty = True
+
+  def _wait_addr(self, addr: int, target: Reg | int = 1):
+    if self.role < UNPACK: self.fw.wait(addr, target)
+    else:
+      top, tgt = self.label(), self.li(target) if isinstance(target, int) else target
+      self.lbl(top); self.fence()
+      self.br("blt", self.ld(ZERO, addr), tgt, top)
+      self.fence()
+
+  def assemble(self) -> tuple[bytes, list[RInst]]:
+    if self.audit is not None: check_words(self.audit)
+    return assemble_rv32(self.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)
+
   def finish_tensix(self, off: int = 4) -> None:
     self.score.boundary(forget=())
-    self._pc_sync(off)
+    pc = self.li(cfg.PC_BUF)
+    self.st(pc, ZERO, off)
+    self.op("andi", self.ld(pc, off), imm=0)
 
   def _prepare_replay(self, kind: str, body: tuple, n: int, passes: int = 1):
     match kind:
@@ -111,17 +159,18 @@ class Emitter(Stream):
       self.fence()
       self.mop_cfg = cfg_words
 
-  def _run_replay(self, spec: tuple[str, tuple, int, int]):
+  def _run_mop(self, spec: tuple[str, tuple, int, int], busy: int, drain: int = 0):
     _, body, n, passes = spec
     self._prepare_replay(*spec)
-    self.score.drain(W.MATH)
-    if len(body) > tt.REPLAY_LEN + 1:
+    if drain == W.SFPU and self.score.busy & W.SFPU: self.score.boundary(forget=())
+    elif drain: self.score.drain(drain)
+    if busy == W.SFPU and len(body) > tt.REPLAY_LEN + 1:
       with self.countdown(n):
         self.word(tt.replay_exec(tt.REPLAY_LEN))
         for w in body[tt.REPLAY_LEN:]: self.word(w)
     else: self.word(tt.MOP(template=1))
-    self.score.busy |= W.SFPU
-    if passes == 1: self.score.tx(tt.SETRWC(mask=4))
+    self.score.busy |= busy
+    if busy == W.SFPU and passes == 1: self.score.tx(tt.SETRWC(mask=4))
 
   def bump(self, off: int, base: Reg = ZERO) -> tuple[Reg, Reg]:
     old = self.ld(base, off)
@@ -439,10 +488,7 @@ class Emitter(Stream):
     if o.id in self.math_loops:
       spec = self._repeat_spec(o)
       assert spec is not None
-      self._prepare_replay(*spec)
-      if self.score.busy & W.SFPU: self.score.boundary(forget=())
-      self.word(tt.MOP(template=1)); self.score.busy |= W.MATH
-      return
+      return self._run_mop(spec, W.MATH, W.SFPU)
     if isinstance(plan, ZeroAccPlan) and (slot := self.p.placement[o.dst[0].id]).depth == 2:
       bank = slot.index % 2
       self.score.stall(S.CFG, self.score.busy & W.MATH)
@@ -466,12 +512,12 @@ class Emitter(Stream):
           self._push(word, (slot.index % 2) << 2)
         else: self.score.tx(word)
       else: self.score.tx(item)
-    if pacr: self._prepare_replay(*pacr); self.word(tt.MOP(template=1)); self.score.busy |= W.PACK0
+    if pacr: self._run_mop(pacr, W.PACK0)
 
   def _lanes(self, o):
     plan, x, (stride, drain, lane) = o.arg, o.dst[0], o.arg.repeat
     if drain and self.row(o.src[0]) != self.row(x): raise ValueError("macro requires an in-place destination")
-    if (spec := self._repeat_spec(o)) is not None: self._run_replay(spec)
+    if (spec := self._repeat_spec(o)) is not None: self._run_mop(spec, W.SFPU, W.MATH)
     else:
       broadcast = any(v.faces != x.faces for v in o.src)
       if broadcast: self.score.drain(W.MATH)

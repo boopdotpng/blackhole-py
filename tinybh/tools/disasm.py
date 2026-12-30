@@ -10,7 +10,7 @@ from tinybh.runtime import abi
 
 ABI, _GP_VAL = rv32.REG_NAMES, abi.KERNEL_CTRL + 0x800
 _RA, _SP, _GP, _TP, _T0, _S0, _A0 = 1, 2, 3, 4, 5, 8, 10
-FW_CALLS, _CALL_WRITES = {a: s.name for a, s in SERVICES.items()}, {r.idx for r in CALL_CLOBBERS}
+FW_CALLS, _CALL_WRITES = {a: s[0] for a, s in SERVICES.items()}, {r.idx for r in CALL_CLOBBERS}
 _CORE_SYMS = ("CORE_X", "CORE_Y", "CORE_ID")
 _L1_NAMES = {getattr(abi, k): k for k in (*_CORE_SYMS, "CORE_NOC", "NCRISC_GO", "WORK_READY", "STEP_EPOCH", "TRISC_BOOT")}
 _NOC_REG_NAMES, _LREG_CONST = {0x40: "CMD_CTRL", 0x64: "CMD_BUF_AVAIL"}, {8: "0.8373", 9: "0", 10: "1", 11: "-1"}

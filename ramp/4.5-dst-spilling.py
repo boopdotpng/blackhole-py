@@ -86,7 +86,7 @@ def spilling_sum(g: bh.Graph, xs: bh.DRAM):
 
 @bh.kernel(cores=1)
 def streaming_sum(g: bh.Graph, xs: bh.DRAM):
-  for i, s in g.loop(xs.shape[0], acc=bh.zeros(16, 16)):
+  for i, s in g.loop(xs.shape[0], carry=dict(acc=bh.zeros(16, 16))):
     s.next(acc=s.acc + xs[i].read() + 1.0)
   return s.acc.dram(dtypes.f32)
 
