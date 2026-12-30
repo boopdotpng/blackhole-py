@@ -115,24 +115,28 @@ template<bool loopback = false> static void broadcast(u32 addr, u32 size, u32 re
 INLINE void q_complete(const Transfer &t, u32 next) {
   Q->retired = next;
   if (t.rect) broadcast(t.local, t.size, t.rect, t.addr, t.val);
-  else if (t.addr) { write32(t.addr, t.val); fence(); }
+  else if (t.addr) write32(t.addr, t.val);
 }
 
 static __attribute__((noinline)) void q_retire() {
-  u32 niu = Q->niu, r = Q->retired;
+  u32 r = Q->retired, start = r;
   while (r != Q->issued && !tbusy(r)) {
     Transfer &t = Q->e[r % QN];
-    if (niu && t.rect) {
+    if (Q->niu && t.rect) {
       fence(); if (!noc_initiated(1, READ_BUF, t.end)) break;
       fence(); if (tbusy(r)) break;
     } else if (before(Q->initiated, t.end)) {
       fence();
-      u32 buf = niu ? WRITE_BUF : READ_BUF, left = noc_left(niu, buf);
-      if (noc_ctrl_busy(niu, buf) || before(left, t.end)) break;
+      auto *cmd = Q->cmd;
+      u32 busy = cmd->cmd_ctrl & 1u;
+      fence();
+      u32 left = Q->own->pushed - (16u - own_free(cmd)) - busy;
+      if (before(left, t.end)) break;
       Q->initiated = left; fence(); continue;
     }
     q_complete(t, ++r);
   }
+  if (r != start) fence();
 }
 
 INLINE void q_poll() {
@@ -263,18 +267,23 @@ extern "C" void fw_put(u32 coord_niu, u32 dst, u32 src, u32 size, u32 counter, u
   a->cmd_ctrl = 1;
 }
 
-template<bool stream> static __attribute__((noinline)) void send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
+template<bool stream, bool single = false> static __attribute__((noinline)) void send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
   if constexpr (!stream) begin_ticket();
   u32 n = Q->issued, stage = SEND_STAGE + (n % QN) * 16 + (flag & 15u);
   auto &fifo = Q->fifo[1][WRITE_BUF];
   auto *c = cmd_buf(1, WRITE_BUF);
-  if (flag) write32(stage, val);
+  if constexpr (!stream) if (flag) write32(stage, val);
   c->set_write_vc(); c->packet_tag = (stream ? STREAM_TID : QTID + n % QN) << 10; c->ret.coord = coord;
-  while (size) {
-    u32 k = min_v(size, NOC_MAX_BURST);
-    c->set_range(src, dst, k); noc_push(1, WRITE_BUF, fifo);
-    if constexpr (stream) while (read32(outstanding_reg(1, STREAM_TID)) >= 32) {}
-    size -= k; src += k; dst += k;
+  if constexpr (single) {
+    c->set_range(src, dst, size); noc_push(1, WRITE_BUF, fifo);
+    if (!(fifo.pushed & 15u)) while (read32(outstanding_reg(1, STREAM_TID)) >= 32) {}
+  } else {
+    while (size) {
+      u32 k = min_v(size, NOC_MAX_BURST);
+      c->set_range(src, dst, k); noc_push(1, WRITE_BUF, fifo);
+      if constexpr (stream) if (!(fifo.pushed & 15u)) while (read32(outstanding_reg(1, STREAM_TID)) >= 32) {}
+      size -= k; src += k; dst += k;
+    }
   }
   if constexpr (stream) Q->batch = 1;
   else {
@@ -284,7 +293,10 @@ template<bool stream> static __attribute__((noinline)) void send(u32 coord, u32 
 }
 
 extern "C" void fw_send(u32 coord, u32 dst, u32 src, u32 size, u32 flag, u32 val) {
-  if (!flag && Q->issued == Q->retired) return send<true>(coord, dst, src, size, 0, 0);
+  if (!flag && Q->issued == Q->retired) {
+    if (size <= NOC_MAX_BURST) return send<true, true>(coord, dst, src, size, 0, 0);
+    return send<true>(coord, dst, src, size, 0, 0);
+  }
   send<false>(coord, dst, src, size, flag, val);
 }
 
@@ -337,9 +349,9 @@ template<bool single> INLINE void dram_linear(u32 tid, u32 lo, u32 hi, u32 at, u
 
 // Separate leaf paths keep ticket handling and the multi-page loop's register
 // saves off the issue path for a single packet. The jump table ABI is unchanged.
-enum class Dma { Ticket, Pages, Packet };
+enum class Dma { Ticket, Ticket1, Pages, Packet };
 template<Dma mode> static __attribute__((noinline)) void dma(u32 ptr, u32 off, u32 local, u32 size, u32 out, u32 val, u32 rect, u32 pitch) {
-  constexpr bool stream = mode != Dma::Ticket, single = mode == Dma::Packet;
+  constexpr bool stream = mode == Dma::Pages || mode == Dma::Packet, single = mode == Dma::Packet || mode == Dma::Ticket1;
   u32 base = read32(ptr), lo = base + off, hi = read32(ptr + 4) + (lo < base);
   bool linear = !pitch && !(Q->niu && rect) && (hi >> 31) &&
                 (single ? size <= 4096 - (lo & 4095u) : size - 1 < 128 * 4096) && !((local ^ lo) & Q->align);
@@ -350,24 +362,28 @@ template<Dma mode> static __attribute__((noinline)) void dma(u32 ptr, u32 off, u
     if (!linear) [[unlikely]] return dma_slow(lo, hi, local, size, out, val, rect, pitch);
   }
   u32 n = Q->issued;
-  if (!stream && size <= 16) readback((local + size - 1) & ~3u);
+  if constexpr (mode == Dma::Ticket) if (size <= 16) readback((local + size - 1) & ~3u);
   dram_linear<single>(stream ? STREAM_TID : QTID + n % QN, lo, hi, local, size);
   if constexpr (stream) {
     // Throttle full-grid traffic. Even another 129 pages plus the 16-entry
     // FIFO fit the 8-bit outstanding counter.
     Q->batch = 1;
-    while (read32(own_counter(STREAM_TID)) >= 12) {}
+    if (!single || !(Q->own->pushed & 3u)) while (read32(own_counter(STREAM_TID)) >= 12) {}
   } else {
     Transfer &t = Q->e[n % QN];
-    t.rect = rect; t.local = local; t.size = size;
+    t.rect = rect;
+    if constexpr (mode == Dma::Ticket) { t.local = local; t.size = size; }
     q_push(n, Q->own->pushed, out, val);
   }
 }
 
 extern "C" void fw_dma(u32 ptr, u32 off, u32 local, u32 size, u32 out, u32 val, u32 rect, u32 pitch) {
-  if (!(out | rect | pitch) && size > 16) {
-    if (size <= 4096) return dma<Dma::Packet>(ptr, off, local, size, 0, 0, 0, 0);
-    return dma<Dma::Pages>(ptr, off, local, size, 0, 0, 0, 0);
+  if (!(rect | pitch) && size > 16) {
+    if (!out) {
+      if (size <= 4096) return dma<Dma::Packet>(ptr, off, local, size, 0, 0, 0, 0);
+      return dma<Dma::Pages>(ptr, off, local, size, 0, 0, 0, 0);
+    }
+    if (size <= 4096) return dma<Dma::Ticket1>(ptr, off, local, size, out, val, 0, 0);
   }
   dma<Dma::Ticket>(ptr, off, local, size, out, val, rect, pitch);
 }

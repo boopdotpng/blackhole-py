@@ -75,8 +75,8 @@ def _iter_ref(ref, x):
   ("fused mad", lambda v: v * -1.0 + 3.0, lambda v: 3.0 - v, 3, 3.2, "sym", 0, 0),
   ("div scalar", lambda v: v / 2.0, lambda v: v / 2.0, 3, 3.2, "sym", 0, 0),
   ("div", lambda v: v / (abs(v) + 1.0), lambda v: v / (abs(v) + 1.0), 9, 9.4, "sym", 1e-5, 1e-6),
-  ("min", lambda v: v.minimum(0.0), lambda v: np.minimum(v, 0.0), 3, 4.2, "sym", 0, 0),
-  ("max_abs", lambda v: v.maximum(v * -1.0), np.abs, 4, 5.2, "sym", 0, 0),
+  ("min", lambda v: v.minimum(0.0), lambda v: np.minimum(v, 0.0), 4, 4.2, "sym", 0, 0),
+  ("max_abs", lambda v: v.maximum(v * -1.0), np.abs, 5, 5.2, "sym", 0, 0),
   ("trunc", lambda v: v.trunc(), np.trunc, 13, 13.5, "sym", 0, 0),
   ("cast f32->i32->f32", lambda v: v.cast(dtypes.i32).cast(dtypes.f32), np.trunc, 13, 13.5, "sym", 0, 0),
   ("predicated abs", lambda v: (v < 0.0).where(-v, v), np.abs, 8, 8.4, "sym", 0, 0),
@@ -235,10 +235,10 @@ def test_sfpu_i32_bools_and_comparisons(card):
   profile(card, "sfpu mul24_lo", vector, dtypes.i32, (ia_big,),
           lambda n: lambda got: np.testing.assert_array_equal(got, _iter_ref(
             lambda v: (((v.view(np.uint32).astype(np.uint64) & 0x7FFFFF) * 3) & 0x7FFFFF).astype(np.uint32).view(np.int32), ia_big)(n)),
-          TRIPS, Steady(FACES * 8 * 3.0, FACES * 8 * 4.5), op=lambda v: bh.sfpu.mul24(v, 3))
+          TRIPS, Steady(FACES * 8 * 3.0, FACES * 8 * 3.4), op=lambda v: bh.sfpu.mul24(v, 3))
   profile(card, "sfpu i32 mul32", vector, dtypes.i32, (ia_big,),
           lambda n: (ia_big.astype(np.int64) * pow(3, n, 2**32)).astype(np.int32),
-          TRIPS, Steady(FACES * 8 * 9.0, FACES * 8 * 14.0), op=lambda v: v * 3)
+          TRIPS, Steady(FACES * 8 * 9.0, FACES * 8 * 9.8), op=lambda v: v * 3)
 
 
 @hw
@@ -246,7 +246,7 @@ def test_sfpu_intrinsics_coords_and_transpose4(card):
   rng = np.random.default_rng(25)
   x, n32 = rng.uniform(-3, 3, (FACES, 16, 16)).astype(np.float32), FACES * 8
   for name, fn, ref, floor_32, limit_32 in (
-    ("ror8", bh.sfpu.ror8, lambda v: np.roll(v, 2, axis=-1), 3, 4.2),
+    ("ror8", bh.sfpu.ror8, lambda v: np.roll(v, 2, axis=-1), 4, 4.2),
     ("fold_rows max4", lambda v: bh.sfpu.fold_rows(v, "max"),
      lambda v: np.repeat(v.reshape(*v.shape[:-2], 4, 4, 16).max(-2), 4, axis=-2), 9, 12.5),
     ("setexp", lambda v: bh.sfpu.setexp(v, 127), lambda v: np.frexp(v)[0] * 2, 3, 3.2),
@@ -292,7 +292,7 @@ def test_sfpu_intrinsics_coords_and_transpose4(card):
 
 
 @hw
-def test_sfpu_reduce_bcast_and_shuffles(card):
+def test_sfpu_reduce_and_bcast(card):
   s = np.random.default_rng(77).integers(-4, 5, (8, 1, 16)).astype(np.float32)
   profile(card, "reduce sum_all 8x1r", reload, dtypes.f32, (s,), np.broadcast_to(s.sum(), (1, 16)), 4096,
           Steady(40.0, 105.0), op=lambda a: a.sum())
@@ -326,7 +326,7 @@ def test_sfpu_reduce_bcast_and_shuffles(card):
   profile(card, "bcast scale", reload, dtypes.f32, (r,), r * r.sum(), 4096, Steady(50.0, 115.0), op=lambda v: v * v.sum())
   np.testing.assert_array_equal(run_l1(card, lambda g, a, b: (a + b).pack(), (xb, r)), xb + r)
 
-  xs, n32 = np.random.default_rng(19).uniform(-2, 2, (FACES, 16, 16)).astype(np.float32), FACES * 8
+
 @hw
 def test_sfpu_composition_and_weird_fusions(card):
   x = np.random.default_rng(46).integers(-8, 9, (4, 16, 16)).astype(np.float32) / 8
@@ -589,7 +589,7 @@ def test_weird_sfpu_and_intrinsics_codegen():
   assert {w.mode for w in sr_words} == {2, 3, 6, 7, 12, 13} and all(w.rounding == 1 and w.src_b == 9 for w in sr_words)
 
 
-def test_local_composition_and_shuffles_codegen():
+def test_local_composition_and_bcast_codegen():
   for fn, rows in ((rms_norm, 1), (softmax, 1), (four_live, 16)):
     p = lower(reload, bh.Buffer((4, rows, 16), dtypes.f32, l1=True), trips=2048, op=fn)
     assert not any(o.kind == "PACK" and o.scope for o in p.ops) and sum(o.kind == "PACK" for o in p.ops) == 1

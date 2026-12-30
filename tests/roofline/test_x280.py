@@ -25,8 +25,8 @@ def test_x280_dispatch_latency(card):
   ret = assemble_rv32([])[0]
 
   for label, cores, hi, lo, bound in (
-    ("X280 dispatch 1c noop", 1, 128, 32, Steady(0.3, 6.0)),
-    (f"X280 dispatch {nw}c noop", nw, 128, 32, Steady(0.5, 10.0)),
+    ("X280 dispatch 1c noop", 1, 128, 32, Steady(0.3, 1.5)),
+    (f"X280 dispatch {nw}c noop", nw, 128, 32, Steady(0.5, 2.0)),
   ):
     prog = Program.pack((ret,) * 5, active=cores, flags=abi.PROG_DMA_ONLY)
     us_per, best, _ = slopes(lambda n: _batch_span_us(card, [prog] * n), hi, lo)
@@ -42,4 +42,4 @@ def test_x280_dispatch_latency(card):
   hit_us, miss_us = median(hit) / 64, median(miss) / len(progs)
   print(f"{card.name:8s} latency   {'X280 prog cache hit/miss':28s} {hit_us:8.3f} / {miss_us:8.3f} us/launch "
         f"(min {min(hit)/64:.3f} / {min(miss)/len(progs):.3f})", flush=True)
-  assert hit_us <= 6.0 and miss_us <= 40.0
+  assert hit_us <= 1.5 and miss_us <= 5.0

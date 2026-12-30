@@ -52,7 +52,7 @@ def test_dram_latency(card, size, write):
   try:
     # Measured tile RTT plus the memory controller (boop-docs/notes/noc_findings.md).
     # A write ACK is not a measure of when the bytes reach GDDR6.
-    model = (319 if write else 429) + (size // 64 - 1) * (1 if write else 1.4)
+    model = (319 if write else 415) + (size // 64 - 1) * (1 if write else 1.4)
     name = f"DRAM {'write ACK' if write else 'read'} {size}B"
     niu, fw = ({64: (328, 414), 4096: (400, 486)} if write else {64: (434, 516), 4096: (535, 625)})[size]
     steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
@@ -125,6 +125,38 @@ def test_dram_stream_completion(card):
     assert got == pattern
   finally:
     src.free(); dst.free()
+
+
+@hw
+@pytest.mark.parametrize("pages", [1, 4], ids=["4K", "16K"])
+def test_dram_ticket_stream(card, pages):
+  """Signalled DRAM reads (dma<Dma::Ticket1> / Ticket) with a ring of 4 flags."""
+  total, page, local, flag_base = 1 << 20, 4096, abi.DATA_BASE, abi.KERNEL_CTRL
+  chunk = pages * page
+  buf = card.alloc_dram(total)
+  def sample(npages):
+    b = RV32Builder()
+    with loop(b, npages // pages) as i:
+      off = b.op("slli", b.op("andi", i, imm=total // chunk - 1), imm=chunk.bit_length() - 1)
+      slot = b.op("slli", b.op("andi", i, imm=3), imm=2)
+      b.fw.dma(S0, off, b.op("add", b.li(local), off), chunk, b.op("add", b.li(flag_base), slot), b.op("addi", i, imm=1))
+    b.fw.drain()
+    code, ret = assemble(b), assemble_rv32([])[0]
+    prog = Program.pack((code, ret, ret, ret, ret), active=1, flags=abi.PROG_DMA_ONLY | abi.PROG_READ_PORTS,
+                        ctrl=16, scratch=(local + total,))
+    pattern = random.Random(npages).randbytes(total)
+    card.copy_host(True, buf.addr, pattern)
+    l1 = card.at(card.workers[0], local).mv[:total]
+    l1[:] = bytes(total)
+    g = Queue(); g.exec(card, prog, [buf], timed=True)
+    ts = samples_us(g.compile())
+    assert bytes(l1) == pattern
+    return ts
+  try:
+    wire = noc_flits(page)
+    limit = 225 if pages == 1 else 96
+    steady(f"FW DMA R ticket {chunk // 1024}K / 4K", card.name, sample, 4096, 1024, Steady(wire, limit * 1.05))
+  finally: buf.free()
 
 
 @hw

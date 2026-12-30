@@ -44,7 +44,7 @@ def dtype_face_bytes(dtype, rows=16):
 def pack_floor(faces, *, rows=16, dtype=dtypes.f32, row_major=False, start=0):
   pacrs = rows * ((start % 4 + faces + 3) // 4) if row_major else faces * ((rows + 3) // 4)
   nbytes = faces * dtype_face_bytes(dtype, rows)
-  return max(nbytes / L1_BW, pacrs * (1.0 if dtype is dtypes.fp8e4m3 else 2.0) if rows >= 4 else float(pacrs))
+  return max(nbytes / L1_BW, pacrs * (1.0 if dtype is dtypes.fp8e4m3 else 2.0))
 
 
 def noc_flits(nbytes):

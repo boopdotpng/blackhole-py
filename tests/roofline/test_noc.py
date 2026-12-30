@@ -55,7 +55,7 @@ def test_collectives_roofline(card):
     return Steady(model, 1.05 * dsl_base * min(1, raw / raw_base))
   send = paired("exchange", 10, ring_cycles(4096), 411, 458)
   gather = paired("gather", 10, 10 * packet, 997, 1126)
-  bar_col = paired("barrier", 10, fanin_cycles(10), 258, 259)
+  bar_col = paired("barrier", 10, fanin_cycles(10), 258, 270)
   mc_col = paired("mcast", 10, fanin_cycles(10, 4096), 311, 328)
   bar_all = paired("barrier", nw, fanin_cycles(nw), 980, 985)
   mc_all = paired("mcast", nw, fanin_cycles(nw, 4096), 1033, 1048)
@@ -111,7 +111,7 @@ def test_collectives_roofline(card):
   all4 = bh.Buffer.shard_l1(all4_np, card, layout=bh.TILED)
   all1 = bh.Buffer.shard_l1(np.arange(nw, dtype=np.float32)[:, None, None, None] + elem4[:1], card, layout=bh.TILED)
   try:
-    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(packet, 71 * 1.05),
+    steady_kernel(card, k_l1_copy, (t4,), 2048, 512, "L1 copy 4f", Steady(packet, 68 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[w]) for w in range(4)])
     steady_kernel(card, k_mcast_col, (t4,), 512, 128, "L1 mcast col 4f", mc_col,
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals[0]) for w in range(10)])
@@ -205,7 +205,8 @@ def test_dual_noc_ring_and_mesh_bisection(card):
     steady_kernel(card, _k_dual_noc_ring, (t10,), 512, 128, "Dual-NoC bidir ring 10c 8K", Steady(ring_cycles(4096), 460 * 1.05), chk_dual)
     steady_kernel(card, k_bisection_swap, (tall,), 256, 64, f"2D bisection swap {nw}c 4f", Steady(half_c * noc_flits(4096), 920 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + half_c * rows) % nw]) for w in check_ws])
-    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(ring_cycles(4096), 750 * 1.05),
+    # Column-wrap hops cross both X and Y (29-hop torus ring: 49+9*29+63 ack + 2*32+9*29 credit/completion = 698).
+    steady_kernel(card, k_ring_all, (tall,), 256, 64, f"2D ring all {nw}c 4f", Steady(698.0, 750 * 1.05),
                   lambda y, _: [np.testing.assert_array_equal(y.numpy(worker=w, raw=True), vals_all[(w + nw - 1) % nw]) for w in check_ws])
   finally:
     t10.free()

@@ -151,6 +151,11 @@ def test_pack_edge_masks_int_cast_and_odd_bf16(card):
     np.testing.assert_array_equal(oa, np.full((nf, 1, 16), 3.0, np.float32))
     np.testing.assert_array_equal(os_buf, np.full((2, 16, 16), 7.0, np.float32))
 
+  # Multi-strip ROW_MAJOR pack (strips > 1: 32x64 = 2x4 faces).
+  a32x64 = rng.uniform(-3, 3, (32, 64)).astype(np.float32)
+  o_rm2 = run_l1(card, lambda g, x: (x + 0.0).pack(dtypes.f32, layout=bh.ROW_MAJOR), (a32x64,), tilize=True)
+  np.testing.assert_array_equal(o_rm2, a32x64)
+
 
 @hw
 @pytest.mark.parametrize("name,faces,dtype,trips,limit,opts", [

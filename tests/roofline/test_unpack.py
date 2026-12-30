@@ -46,7 +46,7 @@ def test_unpack_bfp(card, dtype, nf, limit):
   x = rng.uniform(-4, 4, (nf, 16, 16)).astype(np.float32) * (2.0 ** rng.integers(-3, 4, (nf, 16, 1)))
   raw, ref = encode_dtype(x, dtype, group=nf)
   profile(card, f"unpack {dtype.name} {nf}f", reload, dtype, (raw,), ref, 8192,
-          Steady(nf * dtype_face_bytes(dtype) / L1_BW, limit))
+          Steady(max(nf * dtype_face_bytes(dtype) / L1_BW, 2.0 * nf + 1.0), limit))
 
 
 @hw
@@ -71,8 +71,10 @@ def test_unpack_row_major(card, dtype, shape, limit):
   nr, nc = h // fh, w // 16
   ref_tiled = ref_rm.reshape(nr, fh, nc, 16).swapaxes(1, 2)
   if nr == 1: ref_tiled = ref_tiled.reshape((nc, fh, 16) if nc > 1 else (fh, 16))
+  # Native 1-byte tilize unpacks 1 face/UNPACR; wider 2D RM unpacks 1 row/UNPACR (2 cyc/UNPACR floor).
+  unpacrs = (nr * nc if dtype.itemsize == 1 or fh == 1 or nc == 1 else nr * nc * fh)
   profile(card, f"unpack rm {dtype.name} {h}x{w}", reload, dtype, (data,), ref_tiled, 2048,
-          Steady((h * w * dtype.itemsize) / L1_BW, limit), in_layout=bh.ROW_MAJOR)
+          Steady(max((h * w * dtype.itemsize) / L1_BW, 2.0 * unpacrs), limit), in_layout=bh.ROW_MAJOR)
 
 
 @hw
@@ -102,6 +104,14 @@ def test_unpack_pitch_and_widen_mad(card):
     data, ref = encode_dtype(x[:4] / 2, dt)
     profile(card, f"unpack widen+MAD {dt.name}", reload, dt, (data,), ref * 2 + 1, 4096,
             Steady(max(4 * dtype_face_bytes(dt) / L1_BW, 32 * 3), 125.0), op=lambda v: v * 2.0 + 1.0)
+  # Loop-invariant L1 unpack hoisting (_hoist_loads): bias unpack stays outside the loop.
+  def hoisted_bias(g, a, b, *, trips):
+    for _, s in g.loop(trips, carry=dict(acc=a)): s.next(acc=s.acc + b)
+    return s.acc.pack()
+  profile(card, "unpack hoisted bias", hoisted_bias, dtypes.f32, (x[:4], x[4:8]),
+          lambda n: x[:4] + x[4:8] * n, 2048, Steady(4 * 8 * 4, 136.0))
+  p_h = lower(hoisted_bias, bh.Buffer((4, 16, 16), dtypes.f32, l1=True), bh.Buffer((4, 16, 16), dtypes.f32, l1=True), trips=2048)
+  assert not any(o.kind == "UNPACK" and o.scope for o in p_h.ops)
 
 
 @hw
@@ -115,6 +125,8 @@ def test_unpack_movb2d_and_fpu_bcast(card):
     ("movb2d expand 1r bf16", dtypes.bf16, x4[:1, :1], lambda v: v.bcast(row=0), np.broadcast_to(x4[:1, :1], (1, 16, 16)), 2.0, 5.0),
     ("fpu bcast row f16", dtypes.f16, x4, lambda v: v.bcast(row=0), np.broadcast_to(x4[:, :1, :], x4.shape), 16.0, 19.0),
     ("fpu bcast scalar fp8", dtypes.fp8e4m3, x4, lambda v: v.bcast(row=0, col=0), np.broadcast_to(x4[:, :1, :1], x4.shape), 8.0, 10.0),
+    ("movb2d bcast row3 f16", dtypes.f16, x4, lambda v: v.bcast(row=3), np.broadcast_to(x4[:, 3:4, :], x4.shape), 96.0, 135.0),
+    ("movb2d bcast row3 fp8", dtypes.fp8e4m3, x4, lambda v: v.bcast(row=3), np.broadcast_to(x4[:, 3:4, :], x4.shape), 96.0, 135.0),
   ]:
     data, _ = encode_dtype(raw_in, dt)
     profile(card, name, reload, dt, (data,), ref, 4096, Steady(floor, lim), load=fn)

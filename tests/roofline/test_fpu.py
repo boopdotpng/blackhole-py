@@ -26,9 +26,9 @@ def matrix_bound(m, n, height, phases, a_dt=dtypes.bf16, b_dt=dtypes.bf16, *, li
   return Steady(floor, limit)
 
 
-def elw_floor(faces, phases, a_dt, b_dt=None):
+def elw_floor(faces, phases, a_dt, b_dt=None, *, zeroacc=False):
   b_dt = a_dt if b_dt is None else b_dt
-  return max(2 * faces * phases, max(faces * dtype_face_bytes(a_dt), faces * dtype_face_bytes(b_dt)) / L1_BW)
+  return max(2 * faces * phases + (faces if zeroacc else 0), max(faces * dtype_face_bytes(a_dt), faces * dtype_face_bytes(b_dt)) / L1_BW)
 
 
 def matmul(g, a, b, *, trips=None, fidelity=None, T=False):
@@ -120,7 +120,7 @@ def test_fpu_elementwise(card, op, a_dt, b_dt, faces, phases, trans, layout, lim
   rtol = 1e-2 if dtypes.bfp4 in (a_dt, b_dt) or dtypes.bfp8 in (a_dt, b_dt) else 1e-3
   layout_tag = "RM" if layout is bh.ROW_MAJOR else "tiled"
   profile(card, f"{op} {a_dt.name}/{b_dt.name} {faces}f p{phases} {trans or layout_tag}", run_elw, (a_dt, b_dt), (da, db), ref,
-          4096 if layout is bh.TILED else 1024, Steady(elw_floor(faces, phases, a_dt, b_dt), limit),
+          4096 if layout is bh.TILED else 1024, Steady(elw_floor(faces, phases, a_dt, b_dt, zeroacc=op == "elwmul"), limit),
           in_layout=layout, rtol=rtol, atol=1e-4)
 
 
@@ -143,6 +143,14 @@ def test_fpu_elwmul_accumulate_and_live_acc(card):
                   (a[:1], b[:1], seed), (dtypes.bf16, dtypes.bf16, dtypes.f32))
   np.testing.assert_array_equal(o0, seed)
   np.testing.assert_allclose(o1, seed + np.einsum("mik,nkj->mnij", a[:1], b[:1]), rtol=1e-3, atol=1e-3)
+
+  # Short-face FPU elementwise (rows <= 8 exercises half=1, stride=16 path).
+  for rows in (4, 8):
+    sa, sb = a[:, :rows].copy(), b[:, :rows].copy()
+    oa, os_, om = run_l1(card, lambda g, x, y: (x.elwadd(y).pack(), x.elwsub(y).pack(), x.elwmul(y, fidelity=3).pack()), (sa, sb), dtypes.bf16)
+    np.testing.assert_allclose(oa, sa + sb, rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(os_, sa - sb, rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(om, sa * sb, rtol=1e-2, atol=1e-3)
 
 
 @hw
@@ -205,7 +213,7 @@ def test_fpu_reduce_gmpool_and_sum_rows(card):
     data, ref_in = encode_dtype(x4[:nf], dt, group=nf, fp8_ftz=True)
     phases = 1 if dt in (dtypes.bfp4, dtypes.fp8e4m3) else 2
     profile(card, f"fpu sum_rows {dt.name} {nf}f", reload, dt, (data,), ref_in.sum(axis=1, keepdims=True), 4096,
-            Steady(max(nf * dtype_face_bytes(dt) / L1_BW, float(nf * phases)), lim),
+            Steady(max(nf * dtype_face_bytes(dt) / L1_BW, float(max(6 if phases > 1 else 0, nf) * phases)), lim),
             load=lambda v: v.sum(over=bh.rows), rtol=2e-3, atol=5e-3)
   profile(card, "fpu sum_rows full sum bf16", reload, dtypes.bf16, (data4,), np.broadcast_to(ref4.sum(), (1, 16)), 4096,
           Steady(16.0, 72.0), load=lambda v: v.sum(), rtol=2e-3, atol=2e-2)
