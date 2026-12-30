@@ -1,6 +1,6 @@
-# Math, Reductions & Shuffles
+# Math & Reductions
 
-Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expressions emit nothing). Every `L1` handle and `Math` expression exposes the methods on `MathOps`, alongside Python operators `+`, `-`, `*`, `/`, `-x`, `abs(x)`, comparisons (`< <= > >= == !=`), bitwise ops (`& | ^ ~ << >>`), and matrix multiply (`@`).
+Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expressions emit nothing). Every `L1` and `Math` `Tile` exposes the methods below, alongside Python operators `+`, `-`, `*`, `/`, `-x`, `abs(x)`, comparisons (`< <= > >= == !=`), bitwise ops (`& | ^ ~ << >>`), and matrix multiply (`@`).
 
 - **FPU (`@`, `matmul`, `elwadd`, `elwsub`, `elwmul`)** consumes `L1` faces and writes FP32 results to Dst. Moving FP32 values into SrcA/SrcB truncates them to TF32 (10-bit mantissa).
 - **SFPU (`+`, `-`, `*`, transcendentals, lane ops)** runs directly in FP32/I32 Dst registers and automatically fuses consecutive operations.
@@ -16,15 +16,15 @@ Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expre
 
 ## FPU Matrix & Elementwise
 
-::: tinybh.compiler.dsl.MathOps.matmul
-::: tinybh.compiler.dsl.MathOps.elwadd
-::: tinybh.compiler.dsl.MathOps.elwsub
-::: tinybh.compiler.dsl.MathOps.elwmul
+::: tinybh.compiler.dsl.Tile.matmul
+::: tinybh.compiler.dsl.Tile.elwadd
+::: tinybh.compiler.dsl.Tile.elwsub
+::: tinybh.compiler.dsl.Tile.elwmul
 
 ## Packing & Direct DRAM Output
 
-::: tinybh.compiler.dsl.MathOps.pack
-::: tinybh.compiler.dsl.MathOps.dram
+::: tinybh.compiler.dsl.Tile.pack
+::: tinybh.compiler.dsl.Tile.dram
 
 ## SFPU Lane Operations
 
@@ -40,33 +40,22 @@ Math in `tinybh` is **pure and lazy** (hash-consed within each block; dead expre
 
 Pass `fast=True` on supported ops to opt into Blackhole's cheaper polynomial, 1-step NR, or 6-piece FP16 LUT approximations (audited automatically by `.precision()`).
 
-::: tinybh.compiler.dsl.MathOps.recip
-::: tinybh.compiler.dsl.MathOps.exp
-::: tinybh.compiler.dsl.MathOps.exp2
-::: tinybh.compiler.dsl.MathOps.rsqrt
-::: tinybh.compiler.dsl.MathOps.sigmoid
-::: tinybh.compiler.dsl.MathOps.silu
-::: tinybh.compiler.dsl.MathOps.tanh
-::: tinybh.compiler.dsl.MathOps.gelu
-::: tinybh.compiler.dsl.MathOps.log
-::: tinybh.compiler.dsl.MathOps.log2
-::: tinybh.compiler.dsl.MathOps.sqrt
+::: tinybh.compiler.dsl.Tile.recip
+::: tinybh.compiler.dsl.Tile.exp
+::: tinybh.compiler.dsl.Tile.exp2
+::: tinybh.compiler.dsl.Tile.rsqrt
+::: tinybh.compiler.dsl.Tile.sigmoid
+::: tinybh.compiler.dsl.Tile.silu
+::: tinybh.compiler.dsl.Tile.tanh
+::: tinybh.compiler.dsl.Tile.gelu
+::: tinybh.compiler.dsl.Tile.log
+::: tinybh.compiler.dsl.Tile.log2
+::: tinybh.compiler.dsl.Tile.sqrt
 
 ## Reductions & Broadcasts
 
 Pass `over=bh.cols` (reduce across 16 columns), `over=bh.rows` (reduce across face rows), or `over=None` (full `(1, 16)` reduction).
 
-::: tinybh.compiler.dsl.MathOps.sum
-::: tinybh.compiler.dsl.MathOps.max
-::: tinybh.compiler.dsl.MathOps.bcast
-
-## Face Shuffles, RoPE & Bitonic Sorting
-
-Require unpadded hardware faces (`valid is None`).
-
-::: tinybh.compiler.dsl.MathOps.swap_adjacent
-::: tinybh.compiler.dsl.MathOps.shift_cols
-::: tinybh.compiler.dsl.MathOps.shift_rows
-::: tinybh.compiler.dsl.MathOps.rope
-::: tinybh.compiler.dsl.MathOps.sort_step
-::: tinybh.compiler.dsl.MathOps.sort
+::: tinybh.compiler.dsl.Tile.sum
+::: tinybh.compiler.dsl.Tile.max
+::: tinybh.compiler.dsl.Tile.bcast

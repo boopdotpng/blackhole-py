@@ -16,7 +16,7 @@ Memory handles inside a kernel `Graph` are either **`DRAM`** (shared across all 
 
 ## `L1` Handles & Collectives
 
-`L1` handles support both math operations (see [Math, Reductions & Shuffles](math.md)) and NoC / Ethernet / scalar transfers. Assign `buf[i] += expr` to accumulate with hardware `Pack_L1_Acc`.
+`L1` handles support both math operations (see [Math & Reductions](math.md)) and NoC / Ethernet / scalar transfers. Pass `add=True` (or a predicate) to `.pack(to=buf[i], add=...)` to accumulate with hardware `Pack_L1_Acc`.
 
 ::: tinybh.compiler.dsl.L1
     options:

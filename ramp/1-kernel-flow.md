@@ -138,7 +138,7 @@ Here's how that same ready/free pattern shows up across the core in our usual sc
 | `dst` halves | TRISC1 | TRISC2 | Tensix semaphores (8 per core) |
 | Output slots in L1 | TRISC2 | NCRISC | L1 counters |
 
-With `@raw_kernel` (from `tinybh.raw`) you wire these handoffs explicitly. With `@bh.kernel` the compiler works out which ones you need (we'll see how in [ramp 4](4-lowering-to-5-riscvs.py)).
+With `@bh.kernel` the compiler works out which handoffs you need and emits the exact 5-RISC sync protocol automatically (we'll see how in [ramp 4](4-lowering-to-5-riscvs.py)).
 
 <details>
 <summary>What about the other units on the Tensix block diagram?</summary>
@@ -147,4 +147,4 @@ The sync unit provides semaphores for handoffs like the one between math and pac
 
 </details>
 
-Next: [2-first-kernel.py](2-first-kernel.py) — writing all 5 RISCs (and all four handoffs above) by hand with `@raw_kernel`, then watching the DSL collapse it into a few lines.
+Next: [2-first-kernel.py](2-first-kernel.py) — writing a single-core and full-chip kernel in the DSL, then inspecting the emitted 5-RISC IR (`DEBUG=2`) and disassembly (`DEBUG=3`).

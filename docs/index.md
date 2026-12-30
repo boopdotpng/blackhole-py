@@ -35,6 +35,6 @@ print(rms_scale.precision(x_spec, w_spec))
 
 - **[Quickstart](quickstart.md)**: Buffers, kernels, `@bh.jit` capture, `NULL=1`, and offline inspection.
 - **[Kernel DSL](dsl/index.md)**: `@bh.kernel`, `Graph` control flow, `DRAM`/`L1` DMA & collectives, lazy `Math` ops, and `bh.sfpu` intrinsics.
-- **[Runtime](runtime/buffer.md)**: `Buffer` layouts (`TILED`/`ROW_MAJOR`), `Queue`/`@bh.jit`, multi-card `Cluster`, and on-chip `infserver.x280` sampling.
+- **[Runtime](runtime/buffer.md)**: `Buffer` layouts (`TILED`/`ROW_MAJOR`), `Queue`/`@bh.jit`, and multi-card `Cluster`.
 - **[Verification & Profiling](tools/verify.md)**: Lean 4 equivalence & safety (`bh.verify`), precision audit, P150 GNN simulator (`bh.sim`), `VIZ=1`, and OOB hardware profiling.
-- **[Environment Variables](env_vars.md)**: `DEBUG`, `VIZ`, `NULL`, `TT_GRID`, and `bh.Context` / `bh.set_context`.
+- **[Environment Variables](env_vars.md)**: `DEBUG`, `VIZ`, `NULL`, and `bh.Context`.

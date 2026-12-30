@@ -11,9 +11,7 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
         - dram
         - l1
         - loop
-        - while_loop
         - shard
-        - blocks
         - when
         - otherwise
         - barrier
@@ -21,7 +19,7 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
 
 ## Worker Coordinates & Topology (`Core`, `CoreGroup`)
 
-::: tinybh.compiler.trace.Core
+::: tinybh.compiler.dsl.Core
     options:
       members:
         - id
@@ -32,17 +30,15 @@ Inside a `@bh.kernel` builder `def fn(g, *inputs):`, `g` is a `Graph` instance. 
         - col
         - __getitem__
 
-::: tinybh.compiler.trace.CoreGroup
+::: tinybh.compiler.dsl.CoreGroup
     options:
       members:
         - size
         - with_root
 
-::: tinybh.compiler.trace.rect
+::: tinybh.compiler.dsl.rect
 
-## Loop Helpers (`Span`, `Carry`)
-
-::: tinybh.compiler.dsl.Span
+## Loop Carry (`Carry`)
 
 ::: tinybh.compiler.dsl.Carry
     options:

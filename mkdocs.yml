@@ -11,13 +11,12 @@ nav:
     - Kernels & Lowering: dsl/index.md
     - Graph & Control Flow: dsl/graph.md
     - Memory & Collectives: dsl/memory.md
-    - Math, Reductions & Shuffles: dsl/math.md
+    - Math & Reductions: dsl/math.md
     - SFPU Intrinsics: dsl/sfpu.md
   - Runtime:
     - Buffers & Layouts: runtime/buffer.md
     - Queues & JIT: runtime/queue.md
     - Devices, Grids & Clusters: runtime/device.md
-    - X280 Sampling: runtime/x280.md
   - Verification & Profiling:
     - Verification & Precision: tools/verify.md
     - Cycle Simulator: tools/sim.md

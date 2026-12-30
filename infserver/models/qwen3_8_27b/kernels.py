@@ -301,33 +301,34 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
       return out
 
     # Six workers on a row share a KV head and one output chunk.
+    # Keep collectives uniform across all active rows; guard only the final DRAM store.
     rank = g.core.x // group * rows + g.core.y
+    part = g.core.x % group
+    peers = g.rect(g.core.x // group * group, g.core.y, group, 1)
+    rank_c = rank.clamp(0, h_kv * chunks - 1)
+    kv, j = rank_c // chunks, rank_c % chunks
+    h = kv * group
+    y = g.l1((4, 1, 16))
+    with g.when(n <= 8):
+      c = attend(qk_rot[h + part].read().view(hd_t, 1, 16), kv, j)
+      y[...] = c.o / c.l
+    with g.otherwise():
+      raw = qk_rot[h:h + group].read().view(group, hd_t, 1, 16)
+      # The FPU consumes eight rows. Only the first six are read back after the softmax merge.
+      q = g.l1((hd_t, 8, 1, 16), dtypes.bf16)
+      for d in g.loop(hd_t): q[d] = bh.stack(*(raw[i % group, d] for i in range(8)))
+      c = attend(q.view(hd_t, 8, 16), kv, j, part, group)
+      parts = bh.stack(c.m, c.l, *c.o).pack().gather(root=peers.root, at=part, count=group)
+      result = g.l1((4, 8, 16))
+      with g.when(part == 0):
+        for a, s in g.loop(group, carry=dict(peak=bh.full((8, 16), float("-inf")))): s.next(peak=s.peak.maximum(parts[a, 0]))
+        for b, r in g.loop(group, carry=dict(den=bh.zeros((8, 16)), num=bh.zeros((4, 8, 16)))):
+          scale = (parts[b, 0] - s.peak).exp()
+          r.next(den=r.den + parts[b, 1] * scale, num=r.num + parts[b, 2:] * scale)
+        result[...] = r.num / r.den
+      merged = result.mcast(to=peers).view(4, 8, 1, 16)
+      y[...] = bh.stack(*(merged[i, part] for i in range(4)))
     with g.when(rank < h_kv * chunks):
-      part = g.core.x % group
-      peers = g.rect(g.core.x // group * group, g.core.y, group, 1)
-      rank_c = rank.clamp(0, h_kv * chunks - 1)
-      kv, j = rank_c // chunks, rank_c % chunks
-      h = kv * group
-      y = g.l1((4, 1, 16))
-      with g.when(n <= 8):
-        c = attend(qk_rot[h + part].read().view(hd_t, 1, 16), kv, j)
-        y[...] = c.o / c.l
-      with g.otherwise():
-        raw = qk_rot[h:h + group].read().view(group, hd_t, 1, 16)
-        # The FPU consumes eight rows. Only the first six are read back after the softmax merge.
-        q = g.l1((hd_t, 8, 1, 16), dtypes.bf16)
-        for d in g.loop(hd_t): q[d] = bh.stack(*(raw[i % group, d] for i in range(8)))
-        c = attend(q.view(hd_t, 8, 16), kv, j, part, group)
-        parts = bh.stack(c.m, c.l, *c.o).pack().gather(root=peers.root, at=part, count=group)
-        result = g.l1((4, 8, 16))
-        with g.when(part == 0):
-          for a, s in g.loop(group, carry=dict(peak=bh.full((8, 16), float("-inf")))): s.next(peak=s.peak.maximum(parts[a, 0]))
-          for b, r in g.loop(group, carry=dict(den=bh.zeros((8, 16)), num=bh.zeros((4, 8, 16)))):
-            scale = (parts[b, 0] - s.peak).exp()
-            r.next(den=r.den + parts[b, 1] * scale, num=r.num + parts[b, 2:] * scale)
-          result[...] = r.num / r.den
-        merged = result.mcast(to=peers).view(4, 8, 1, 16)
-        y[...] = bh.stack(*(merged[i, part] for i in range(4)))
       gate = qkvg[(h_q + h + part) * chunks + j].read()
       out[(h + part) * chunks + j] = y * gate.sigmoid()
     return out

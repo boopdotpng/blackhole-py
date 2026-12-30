@@ -29,15 +29,20 @@ def matmul_peak(g, a, b, *, slab=10, slab_last=76, b_stages=4, a_stages=8, fidel
   partial = g.l1((rm, rn, 64, 64), dtypes.bf16)
   out = g.dram((c.count, rm, rn, 64, 64), dtypes.bf16)
 
-  for span in g.blocks(kt, slab, last=slab_last):
-    right = b[c.x, :, span].mcast(to=c.col, root=col_root, depth=1 if span.last else b_stages)
+  n_full, rem = divmod(kt - slab_last, slab)
+  spans = [*( (i * slab, slab, False) for i in range(n_full) ),
+           *( ((n_full * slab, rem, False),) if rem else () ),
+           (kt - slab_last, slab_last, True)]
+  for start, length, is_last in spans:
+    sl = slice(start, start + length)
+    right = b[c.x, :, sl].mcast(to=c.col, root=col_root, depth=1 if is_last else b_stages)
     for r in g.loop(rm):
-      left = a[c.y, r, span].mcast(to=c.row, root=row_root, depth=2 if span.last else a_stages)
+      left = a[c.y, r, sl].mcast(to=c.row, root=row_root, depth=2 if is_last else a_stages)
       for j in g.loop(rn):
-        for k, s in g.loop(span.length, carry=dict(acc=bh.zeros((64, 64)))):
+        for k, s in g.loop(length, carry=dict(acc=bh.zeros((64, 64)))):
           s.next(acc=s.acc + left[k].matmul(right[j, k], fidelity=fidelity))
-        partial[r, j] += s.acc
-        if span.last: out[c.id, r, j] = partial[r, j]
+        s.acc.pack(to=partial[r, j], add=(start > 0))
+        if is_last: out[c.id, r, j] = partial[r, j]
   return out
 ```
 
@@ -121,7 +126,7 @@ from tinybh import dtypes
 
 x = bh.Buffer((140, 16, 16), dtypes.bf16)
 
-# 1. GNN cycle simulator (requires retrained weights at tinybh/sim/data/p150_bhgraph7.bin)
+# 1. GNN cycle simulator (BHGRAPH8 weights at tinybh/sim/data/p150_bhgraph8.bin)
 cyc = my_kernel.cycles(x)
 
 # 2. Hardware precision & quirk auditor (UNPACK / FPU / SFPU / PACK / Pack_L1_Acc)

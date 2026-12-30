@@ -6,7 +6,7 @@ A `@bh.kernel` traces Python DSL code into a 12-op worker IR (`DMA`, `COMM`, `SC
 | --- | --- |
 | `trace` | Block-scoped IR produced from `Graph` |
 | `select` | Instruction selection (FPU/SFPU/Unpack/Pack plans & configs) |
-| `place` | L1 ring sizing, Dst register allocation & auto-spill planning |
+| `place` | L1 ring sizing, Dst register allocation & half-rotation (errors loudly on Dst overflow) |
 | `streams` | Per-RISC split (`BRISC`, `NCRISC`, `TRISC0..2`) with semaphore/L1 syncs |
 | `emit` | Final 5-RISC machine code image (`Program`) |
 

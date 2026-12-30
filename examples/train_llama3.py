@@ -636,17 +636,18 @@ def swiglu_fwd(g, gate, up):
 def swiglu_bwd(g, grad, gate, up):
   out = tuple(g.dram(gate) for _ in range(3))
   grad, gate, up, dg, du, act_t = _swiglu_blocks(g, grad, gate, up, *out)
+  half = gate.shape[1] * 2
   for i in g.shard(gate.shape[0]):
-    dy, x, u = (t[i].read(depth=2) for t in (grad, gate, up))
-    dx, dv, transposed = (g.l1(x) for _ in range(3))
-    for j in g.loop(gate.shape[1]):
+    dy, x, u = (t[i].read(depth=2).view(half, 2, 16, 16) for t in (grad, gate, up))
+    dx, dv, transposed = (g.l1((half, 2, 16, 16), gate.dtype) for _ in range(3))
+    for j in g.loop(half):
       s = x[j].sigmoid()
       silu = x[j] * s
       dv[j] = dy[j] * silu
       dx[j] = dy[j] * u[j] * s * (1. + x[j] * (1. - s))
       # Reuse the sigmoid to recover the down projection's transposed input.
       (silu * u[j]).pack(dtypes.bf16).T.pack(to=transposed[j], round=False)
-    dg[i], du[i], act_t[i] = dx, dv, transposed
+    dg[i], du[i], act_t[i] = dx.view(gate.shape[1:]), dv.view(gate.shape[1:]), transposed.view(gate.shape[1:])
   return out
 
 
