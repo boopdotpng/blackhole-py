@@ -11,7 +11,7 @@ import numpy as np
 import tinybh as b
 from tinybh import dtypes
 from tinybh.runtime.abi import WALL_CLOCK_HZ
-from tinybh.runtime.sys import visible_cards
+from tinybh.runtime.card import visible_cards
 
 _DT = {"f32": dtypes.f32, "bf16": dtypes.bf16, "bfp8": dtypes.bfp8, "f16": dtypes.f16}
 

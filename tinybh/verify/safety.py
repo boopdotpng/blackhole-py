@@ -2,49 +2,44 @@
 from __future__ import annotations
 import atexit, json, subprocess, threading
 from pathlib import Path
-from tinybh.compiler.ir import Barrier, Gather, KernelProgram, MemRef, Multicast, Op, Region, RemoteRead, Send, Store, Val
-from tinybh.compiler.lower import InstPlan, Step, Sync
+from tinybh.compiler.ir import Barrier, Gather, KernelProgram, MemRef, Multicast, Op, RemoteRead, Send, Store, Val
+from tinybh.compiler.lower import Step
 
 _BH_CHECK_BIN = Path(__file__).resolve().parents[2] / "lean" / ".lake" / "build" / "bin" / "bh_check"
+_LOCK, _PROC = threading.Lock(), None
 
 def bh_check_path() -> Path: return _BH_CHECK_BIN
 
-class _LeanClient:
-  def __init__(self):
-    self._lock, self._proc = threading.Lock(), None
-    atexit.register(self.close)
+def _kill():
+  global _PROC
+  if (p := _PROC) is None: return
+  _PROC = None
+  try:
+    if p.stdin: p.stdin.close()
+    p.terminate(); p.wait(timeout=1.0)
+  except Exception:
+    try: p.kill()
+    except Exception: pass
 
-  def query(self, payload: dict) -> dict:
-    line = json.dumps(payload, separators=(",", ":")) + "\n"
-    with self._lock:
-      for attempt in range(2):
-        if self._proc is None or self._proc.poll() is not None:
-          if not _BH_CHECK_BIN.is_file():
-            raise FileNotFoundError(f"Lean verifier binary not found at {_BH_CHECK_BIN}. Build it with: cd lean && lake build")
-          self._proc = subprocess.Popen([str(_BH_CHECK_BIN), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-        try:
-          assert self._proc.stdin and self._proc.stdout
-          self._proc.stdin.write(line); self._proc.stdin.flush()
-          if resp := self._proc.stdout.readline(): return json.loads(resp)
-        except BrokenPipeError: pass
-        self._kill()
-        if attempt == 1: raise RuntimeError("bh_check --serve exited unexpectedly")
-    raise RuntimeError("bh_check --serve failed")
+atexit.register(lambda: _LOCK.__enter__() and (_kill(), _LOCK.__exit__(None, None, None)))
 
-  def _kill(self):
-    if (p := self._proc) is None: return
-    self._proc = None
-    try:
-      if p.stdin: p.stdin.close()
-      p.terminate(); p.wait(timeout=1.0)
-    except Exception:
-      try: p.kill()
-      except Exception: pass
-
-  def close(self):
-    with self._lock: self._kill()
-
-_CLIENT = _LeanClient()
+def _query(payload: dict) -> dict:
+  global _PROC
+  line = json.dumps(payload, separators=(",", ":")) + "\n"
+  with _LOCK:
+    for attempt in range(2):
+      if _PROC is None or _PROC.poll() is not None:
+        if not _BH_CHECK_BIN.is_file():
+          raise FileNotFoundError(f"Lean verifier binary not found at {_BH_CHECK_BIN}. Build it with: cd lean && lake build")
+        _PROC = subprocess.Popen([str(_BH_CHECK_BIN), "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+      try:
+        assert _PROC.stdin and _PROC.stdout
+        _PROC.stdin.write(line); _PROC.stdin.flush()
+        if resp := _PROC.stdout.readline(): return json.loads(resp)
+      except BrokenPipeError: pass
+      _kill()
+      if attempt == 1: raise RuntimeError("bh_check --serve exited unexpectedly")
+  raise RuntimeError("bh_check --serve failed")
 
 def _ser_val(v: Val) -> dict:
   base = {"op": v.op, "vmin": int(v.vmin), "vmax": int(v.vmax)}
@@ -103,7 +98,6 @@ def _ser_op(o: Op) -> dict:
           "scope": list(o.scope), "src": [_ser_memref(m) for m in o.src], "dst": [_ser_memref(m) for m in o.dst], "origin": o.origin}
 
 def serialize_program(p: KernelProgram) -> dict:
-  """Serialize a Stage-4 (`streams` or `emit`) `KernelProgram` for Lean `bh_check`."""
   if p.streams is None or p.placement is None:
     raise ValueError(f"serialize_program requires Stage-4 ('streams') KernelProgram, got stage={p.stage!r}")
   root_space = {m.id: m.space for o in p.ops for m in (*o.dst, *o.src)} | {m.id: m.space for m in (*p.inputs, *p.outputs, *p.scratch)}
@@ -117,21 +111,19 @@ def serialize_program(p: KernelProgram) -> dict:
   }
 
 def check_safe_program(p: KernelProgram) -> bool:
-  """Verify a Stage-4 `KernelProgram` with Lean 4 `bh_check`. Raises `ValueError` on any violation."""
-  res = _CLIENT.query(serialize_program(p))
+  res = _query(serialize_program(p))
   if res.get("ok"): return True
   op_id, rule, msg = res.get("op_id", -1), res.get("rule", "safety"), res.get("msg", "unknown safety error")
   origin = next((o.origin for o in p.ops if o.id == op_id and o.origin), p.name) if op_id != -1 else p.name
   raise ValueError(f"SAFETY [{rule}] {origin}: {msg}")
 
 def check_safe(target) -> bool:
-  """Verify safety and deadlock-freedom of a `KernelProgram`, `BuiltKernel`, `Queue`, or `CompiledQueue`."""
   if isinstance(target, KernelProgram):
     return check_safe_program((target.trace or target).lower("streams") if target.streams is None else target)
   from tinybh.compiler.dsl import BuiltKernel
   if isinstance(target, BuiltKernel): return check_safe_program(target.lower(to="streams"))
-  from tinybh.runtime.graph import CompiledQueue, Queue
-  if isinstance(target, (Queue, CompiledQueue)):
+  from tinybh.runtime.graph import Queue
+  if isinstance(target, Queue):
     seen: set[int] = set()
     for op in target.ops:
       if op.kind == "exec":

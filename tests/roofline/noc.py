@@ -1,8 +1,8 @@
 """Blackhole direct NIU references. No DSL, DRAM, or firmware calls in the MMIO loops."""
 
-from tinybh.asm import ZERO
-from tinybh.compiler.ir import NCRISC
-from tinybh.raw import Stream
+from contextlib import contextmanager
+from tinybh.asm import RInst, RV32Builder, ZERO, assemble_rv32
+from tinybh.autogen import cfg
 from tinybh.runtime import Queue, abi
 from .harness import noc_flits, samples_us, steady
 
@@ -28,6 +28,18 @@ def fanin_cycles(cores, size=0):
   return 2 * 32 + 9 * (12 if cores <= 10 else 29) + noc_flits(size)
 
 
+def assemble(b): return assemble_rv32(b.insts, gp_base=abi.KERNEL_CTRL + 0x800, tp_base=cfg.INSTRN_BUF)[0]
+
+
+@contextmanager
+def loop(b, n):
+  assert n > 0
+  i, lim, top, end = b.vreg(), b.li(n), b.label(), b.label()
+  b.emit(RInst("li", i, imm=0)); b.br("beq", lim, ZERO, end); b.lbl(top)
+  yield i
+  b.emit(RInst("addi", i, i, imm=1)); b.br("blt", i, lim, top); b.lbl(end)
+
+
 def port(b, noc, buf):
   """Wait for command initiation before checking completion; no services in the measured loop."""
   base = _NOC1 if noc else _NOC0
@@ -41,7 +53,7 @@ def port(b, noc, buf):
 
 
 def _program(grid, cores, noc, step, size, trips, mode):
-  b = Stream(NCRISC)
+  b = RV32Builder()
   root, one = grid.core_noc(0), b.li(1)
   cid, flag = b.ld(ZERO, abi.CORE_ID), b.li(_FLAG)
   cmd, available, drain = port(b, noc, 2)
@@ -68,7 +80,7 @@ def _program(grid, cores, noc, step, size, trips, mode):
     if mode == "gather":
       dst = b.op("add", b.li(_DST), b.op("mul", cid, b.li(size)))
       arm(b.li(root), dst)
-    with b.loop(trips) as i:
+    with loop(b, trips) as i:
       seq, leader, join = b.op("addi", i, imm=1), b.label(), b.label()
       b.br("beq", cid, ZERO, leader)
       if mode != "gather": signal(b.li(root), b.li(_FLAG + 16))
@@ -88,12 +100,12 @@ def _program(grid, cores, noc, step, size, trips, mode):
   elif mode == "fw":
     assert noc == 1
     peer = neighbor(step)
-    with b.loop(trips): b.fw.send(peer, _DST, _SRC, size)
+    with loop(b, trips): b.fw.send(peer, _DST, _SRC, size)
     b.fw.drain()
   else:
     peer, prev, credit = neighbor(step), neighbor(-step), b.li(_FLAG + 16)
     arm(peer, b.li(_DST))
-    with b.loop(trips) as i:
+    with loop(b, trips) as i:
       if mode == "exchange":
         seq = b.op("addi", i, imm=1)
         signal(prev, credit); wait(flag, 16, seq)
@@ -103,7 +115,7 @@ def _program(grid, cores, noc, step, size, trips, mode):
       if mode != "stream": drain()
       if mode == "exchange": signal(peer, flag); wait(flag, 0, seq)
     if mode == "stream": drain()
-  code, ret = b.assemble()[0], Stream(0).assemble()[0]
+  code, ret = assemble(b), assemble_rv32([])[0]
   end = _DST + size * (cores if mode == "gather" else 1)
   return abi.Program.pack((ret, code, ret, ret, ret), flags=abi.PROG_DMA_ONLY, active=cores, ctrl=48, scratch=(end,) * cores)
 

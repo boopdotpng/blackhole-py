@@ -327,46 +327,6 @@ def test_sfpu_reduce_bcast_and_shuffles(card):
   np.testing.assert_array_equal(run_l1(card, lambda g, a, b: (a + b).pack(), (xb, r)), xb + r)
 
   xs, n32 = np.random.default_rng(19).uniform(-2, 2, (FACES, 16, 16)).astype(np.float32), FACES * 8
-  def shift_ref(axis, k):
-    def f(v):
-      y = np.roll(v, k, axis=axis)
-      if abs(k) >= v.shape[axis]: y[...] = 0
-      else: y.swapaxes(axis, 0)[slice(k) if k >= 0 else slice(k, None)] = 0
-      return y
-    return f
-  def sort_step_ref(d, size=16, desc=False):
-    def f(v):
-      j = np.arange(16)
-      asc = ((j & size) == 0) if size < 16 else np.ones(16, dtype=bool)
-      if desc: asc = ~asc
-      return np.where(((j // d) % 2 == 0) == asc, np.minimum(v, v[..., j ^ d]), np.maximum(v, v[..., j ^ d]))
-    return f
-  for name, fn, ref, floor_32, lim_32 in (
-    ("swap_adjacent", lambda v: v.swap_adjacent(), lambda v: v[..., np.arange(16) ^ 1], 2.5, 3.2),
-    ("shift_cols+3", lambda v: v.shift_cols(3), shift_ref(2, 3), 5.0, 5.4),
-    ("shift_cols-5", lambda v: v.shift_cols(-5), shift_ref(2, -5), 20.0, 21.0),
-    ("shift_rows+2", lambda v: v.shift_rows(2), shift_ref(1, 2), 4.0, 5.2),
-    ("shift_rows-3", lambda v: v.shift_rows(-3), shift_ref(1, -3), 3.25, 3.6),
-    ("shift_rows+5", lambda v: v.shift_rows(5), shift_ref(1, 5), 3.0, 5.0),
-    ("shift_rows-6", lambda v: v.shift_rows(-6), shift_ref(1, -6), 3.0, 3.25),
-    ("sort_step_1", lambda v: v.sort_step(1, 16), sort_step_ref(1, 16), 2.5, 3.2),
-    ("sort_step_4_s8_desc", lambda v: v.sort_step(4, 8, descending=True), sort_step_ref(4, 8, True), 23.0, 30.5),
-    ("sort_asc", lambda v: v.sort(), np.sort, 170.0, 192.0),
-    ("sort_desc", lambda v: v.sort(descending=True), lambda v: np.sort(v)[..., ::-1], 170.0, 192.0),
-  ):
-    profile(card, f"shuf {name}", vector, dtypes.f32, (xs,), _iter_ref(ref, xs), TRIPS, Steady(n32 * floor_32, n32 * lim_32), op=fn)
-
-  def rope_loop(g, a, cos, sin, *, trips):
-    for _, st in g.loop(trips, carry=dict(v=a)): st.next(v=st.v.rope(cos, sin))
-    return st.v.pack()
-  x4 = np.random.default_rng(20).uniform(-2, 2, (4, 16, 16)).astype(np.float32)
-  theta = np.full_like(x4, 0.01)
-  rot = x4[..., np.arange(16) ^ 1].copy()
-  rot[..., ::2] *= -1
-  profile(card, "shuf rope", rope_loop, dtypes.f32, (x4, np.cos(theta), np.sin(theta)),
-          lambda n: x4 * np.cos(n * theta) + rot * np.sin(n * theta), TRIPS, Steady(256.0, 395.0), rtol=1e-4, atol=1e-4)
-
-
 @hw
 def test_sfpu_composition_and_weird_fusions(card):
   x = np.random.default_rng(46).integers(-8, 9, (4, 16, 16)).astype(np.float32) / 8
@@ -634,17 +594,5 @@ def test_local_composition_and_shuffles_codegen():
   assert (dtypes.i32, dtypes.bool) in [tuple(v.dtype for v in o.dst) for o in p.ops if o.kind == "SFPU" and o.scope]
 
   tile = bh.Buffer((4, 16, 16), dtypes.f32, l1=True)
-  for fn, need_op, single_mop in (
-    (lambda v: v.swap_adjacent(), O.SFPSWAP, True), (lambda v: v.shift_cols(3), O.SFPSHFT2, True),
-    (lambda v: v.shift_cols(-5), O.SFPSHFT2, False), (lambda v: v.shift_rows(2), O.SFPTRANSP, True),
-    (lambda v: v.shift_rows(-3), O.SFPTRANSP, True), (lambda v: v.sort_step(4, 16), O.SFPSWAP, False),
-    (lambda v: v.sort(), O.SFPSWAP, False),
-  ):
-    p = lower(vector, tile, trips=64, op=fn)
-    words = tx(p.assembly[MATH])
-    assert not [n for n in p.lowering_notes if "auto-spilled" in n] and need_op in [w.op for w in words]
-    if single_mop: assert sum(w.op == O.MOP for w in words) == 1 and mop_config(p.assembly[MATH])[0] == 64
-    else: assert any(w.op == O.REPLAY and w.record for w in words)
-
   bc_loop = tx(inner_loop(lower(reload, tile, trips=64, op=lambda a: a.bcast(col=0)).assembly[MATH]))
   assert tt.MOP(template=1) in bc_loop and not any(w.op == O.SFPIADD for w in bc_loop)

@@ -4,24 +4,17 @@ import struct
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, replace
-from enum import Flag
 from itertools import accumulate, chain, count
-from typing import NamedTuple
 from tinybh.autogen import rv32
 from tinybh.helpers import round_up
 from tinybh.runtime import abi
 
 # ---- Worker jump-table services ----
 
-Effect = Flag("Effect", "READ_L1 WRITE_L1 NOC LINK POST WAIT")
-Service = NamedTuple("Service", [("name", str), ("argc", int), ("effects", Effect)])
-_Q = Effect.READ_L1 | Effect.WRITE_L1 | Effect.NOC
 SERVICES = {
-  abi.FW_WAIT: Service("FW_WAIT", 2, _Q | Effect.WAIT), abi.FW_ATOMIC: Service("FW_ATOMIC", 3, _Q | Effect.POST | Effect.WAIT),
-  abi.FW_BCAST: Service("FW_BCAST", 5, _Q | Effect.POST | Effect.WAIT), abi.FW_SEND: Service("FW_SEND", 6, _Q | Effect.POST),
-  abi.FW_MCAST: Service("FW_MCAST", 7, _Q | Effect.POST | Effect.WAIT),
-  abi.FW_PUT: Service("FW_PUT", 6, _Q | Effect.POST | Effect.WAIT),
-  abi.FW_DMA: Service("FW_DMA", 8, _Q | Effect.POST | Effect.WAIT), abi.FW_EXCHANGE: Service("FW_EXCHANGE", 3, _Q | Effect.LINK | Effect.WAIT),
+  abi.FW_MCAST: ("FW_MCAST", 7), abi.FW_PUT: ("FW_PUT", 6),
+  abi.FW_WAIT: ("FW_WAIT", 2), abi.FW_ATOMIC: ("FW_ATOMIC", 3), abi.FW_BCAST: ("FW_BCAST", 5),
+  abi.FW_SEND: ("FW_SEND", 6), abi.FW_DMA: ("FW_DMA", 8), abi.FW_EXCHANGE: ("FW_EXCHANGE", 3),
 }
 
 # ---- Registers & instructions ----
@@ -52,10 +45,7 @@ class RInst:
   imm: int = 0
   label: str = ""
   words: tuple[int, ...] = ()
-  args: tuple[Reg, ...] = ()   # for fw call (clobbers a0..a7)
-
-  @property
-  def service(self) -> Service | None: return SERVICES.get(self.imm) if self.op in ("call", "tail") else None
+  args: tuple[Reg | int, ...] = ()   # for fw call (clobbers a0..a7)
 
 class _FirmwareCalls:
   """Typed wrappers for the resident worker firmware jump table."""
@@ -96,11 +86,15 @@ class RV32Builder:
   def li(self, val:int) -> Reg: return self.op("li", imm=val) if val else ZERO
   def ld(self, base:Reg, off:int, op:str="lw") -> Reg: return self.op(op, base, imm=off)
   def st(self, base:Reg, val:Reg, off:int, op:str="sw"): self.insts.append(RInst(op, rs1=base, rs2=val, imm=off))
+  def lbl(self, name:str) -> None: self.emit(RInst("label", label=name))
+  def fence(self) -> None: self.emit(RInst("fence"))
+  def j(self, target:str) -> None: self.emit(RInst("j", label=target))
+  def br(self, op:str, a:Reg, b:Reg, target:str) -> None: self.emit(RInst(op, rs1=a, rs2=b, label=target))
   @property
   def fw(self) -> _FirmwareCalls: return _FirmwareCalls(self)
   def _fw_call(self, addr:int, *args:Reg|int):
     if not all(isinstance(a, (int, PReg, VReg)) for a in args): raise TypeError("expected a register or integer")
-    self.emit(RInst("call", imm=addr, args=tuple(self.li(a) if isinstance(a, int) else a for a in args)))
+    self.emit(RInst("call", imm=addr, args=args))
   def words(self, *ws:int):
     if ws and self.insts and self.insts[-1].op == "words": self.insts[-1].words += ws
     elif ws: self.insts.append(RInst("words", words=ws))
@@ -108,16 +102,16 @@ class RV32Builder:
 def _map_reg(r:Reg|None, assigned:dict[int, PReg]) -> Reg|None: return assigned.get(r.idx, r) if isinstance(r, VReg) else r
 
 def _expand_calls(reused, defs):
-  uses = Counter(r for ins in reused for r in (ins.rs1, ins.rs2, *ins.args) if r is not None)
+  uses = Counter(r for ins in reused for r in (ins.rs1, ins.rs2, *ins.args) if isinstance(r, VReg))
   literals = {i.rd: i.imm for i in reused if i.op == "li" and isinstance(i.rd, VReg) and defs[i.rd] == uses[i.rd] == 1}
   arg_lits = {r for i in reused if i.op == "call" for r in i.args if r in literals}
   expanded, call_spans, temps = [], [], count(-1, -1)
   for ins in reused:
     if ins.rd in arg_lits: continue
     if ins.op != "call": expanded.append(ins); continue
-    if (service := ins.service) is None: raise ValueError(f"unknown firmware service {ins.imm:#x}")
-    if len(ins.args) != service.argc: raise ValueError(f"{service.name} takes {service.argc} arguments, got {len(ins.args)}")
-    args = ins.args[:1] if ins.imm == abi.FW_WAIT and ins.args[0] == ZERO else ins.args
+    if (service := SERVICES.get(ins.imm)) is None: raise ValueError(f"unknown firmware service {ins.imm:#x}")
+    if len(ins.args) != service[1]: raise ValueError(f"{service[0]} takes {service[1]} arguments, got {len(ins.args)}")
+    args = ins.args[:1] if ins.imm == abi.FW_WAIT and ins.args[0] in (ZERO, 0) else ins.args
     start, snapshots = len(expanded), {}
     for j, a in enumerate(args):
       if a in ARGS[:j] and a not in snapshots:
@@ -125,7 +119,8 @@ def _expand_calls(reused, defs):
         expanded.append(RInst("mv", snapshots[a], a))
     for rd, a in zip(ARGS, args):
       a = snapshots.get(a, a)
-      expanded.append(RInst("li", rd, imm=literals[a]) if a in arg_lits else RInst("mv", rd, a))
+      if type(a) is int: expanded.append(RInst("mv", rd, ZERO) if a == 0 else RInst("li", rd, imm=a))
+      else: expanded.append(RInst("li", rd, imm=literals[a]) if a in arg_lits else RInst("mv", rd, a))
     call_spans.append((start, len(expanded)))
     expanded.append(RInst("call", imm=ins.imm))
   return expanded, call_spans

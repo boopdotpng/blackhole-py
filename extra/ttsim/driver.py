@@ -11,10 +11,10 @@ from tinybh.autogen.rv32 import jal as _jal
 from tinybh.helpers import round_up, to_mv
 from tinybh.runtime import abi
 from tinybh.runtime.card import (
-  Card, RESET_ALL, RESET_BRISC, SOFT_RESET, TAG_ENABLED_ETH, TAG_GDDR_BANKS, TAG_TENSIX_COLS, TLB_SIZE, TT_TIMEOUT_MS,
+  Allocator, Card, FileIOInterface, RESET_ALL, RESET_BRISC, SOFT_RESET, TAG_ENABLED_ETH, TAG_GDDR_BANKS,
+  TAG_TENSIX_COLS, TLB_SIZE, TT_TIMEOUT_MS,
 )
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid
-from tinybh.runtime.sys import Allocator, FileIOInterface, SysfsCardInfo
 
 # Handshake addresses shared with extra/ttsim/fw/sim_worker.cpp
 SIM_DONE, SIM_GO, SIM_READY = 0x180, 0x194, 0x198
@@ -447,17 +447,16 @@ def install(path: str | None = None):
   lib = _get_lib(path)
 
   from tinybh.compiler import sfpu as _sfpu
-  from tinybh.runtime import card as _card, cluster as _cluster, grid as _grid, sys as _sys
+  from tinybh.runtime import card as _card
   import tinybh.runtime as _rt
 
   def _sim_visible_cards() -> list[int]: return list(range(len(lib.devices)))
-  def _sim_probe_sysfs(node: int) -> SysfsCardInfo:
-    return SysfsCardInfo(node, "p100", 1 + node, f"ttsim:{node}", True)
+  def _sim_probe_sysfs(node: int) -> tuple[str, bool]: return "p100", True
 
-  for mod in (_sys, _card, _cluster, _grid, _rt):
+  for mod in (_card, _rt):
     if hasattr(mod, "visible_cards"): mod.visible_cards = _sim_visible_cards
     if hasattr(mod, "probe_sysfs"): mod.probe_sysfs = _sim_probe_sysfs
 
-  _cluster.Card = SimCard
+  _card.Card = SimCard
   _sfpu.sfpu_macro = lambda op, rows: None  # SFPLOADMACRO is explicitly out of scope in ttsim
   _installed = True

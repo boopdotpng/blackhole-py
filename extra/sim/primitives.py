@@ -97,11 +97,11 @@ def _make_scalar_ctrl(kind, cores, max_trips, with_dst):
     lim = g.param("lim", 1, max_trips + 1)
     out = g.l1((1, 16), dtypes.i32)
     if with_dst:
-      for _, s in g.while_loop(lambda i, s: s.k < lim, max_trips=max_trips, carry=dict(acc=b.zeros(x.shape[1:]), k=0)):
+      for _, s in g.loop(max_trips, cond=lambda i, s: s.k < lim, carry=dict(acc=b.zeros(x.shape[1:]), k=0)):
         s.next(acc=s.acc + x[s.k].read(), k=s.k + 1)
       out.store_l1(0, s.k)
       return s.acc.pack(), out
-    for _, s in g.while_loop(lambda i, s: s.k < lim, max_trips=max_trips, carry=dict(k=0, acc=0)):
+    for _, s in g.loop(max_trips, cond=lambda i, s: s.k < lim, carry=dict(k=0, acc=0)):
       s.next(k=s.k + 1, acc=s.acc + s.k)
     out.store_l1(0, s.acc)
     return out
@@ -154,18 +154,6 @@ def prim_scalar_ctrl_groups():
 @cache
 def _make_tensix_new(kind, cores, trips, opt, fidelity):
   @b.kernel(cores=cores)
-  def k_shuffle(g, x):
-    for _, s in g.loop(trips, carry=dict(v=x)):
-      if opt == "shift_rows": nv = s.v.shift_rows(1)
-      elif opt == "shift_cols": nv = s.v.shift_cols(-2)
-      elif opt == "swap_adjacent": nv = s.v.swap_adjacent()
-      elif opt == "rope": nv = s.v.rope(b.full(s.v.shape, 0.5), b.full(s.v.shape, 0.5))
-      elif opt == "sort_step": nv = s.v.sort_step(2, 8)
-      else: nv = s.v.sort()
-      s.next(v=nv)
-    return s.v.pack()
-
-  @b.kernel(cores=cores)
   def k_elw(g, a, b_in):
     for _, s in g.loop(trips, carry=dict(acc=b.zeros(a.shape))):
       if opt == "elwsub": s.next(acc=a.elwsub(b_in))
@@ -199,15 +187,13 @@ def _make_tensix_new(kind, cores, trips, opt, fidelity):
     for i in g.loop(trips): out[g.core.id, i % 4, :, :4] = x
     return out
 
-  return {"shuffle": k_shuffle, "elw": k_elw, "pack_opts": k_pack_opts, "rm_io": k_rm_io, "dram_2d": k_dram_2d}[kind]
+  return {"elw": k_elw, "pack_opts": k_pack_opts, "rm_io": k_rm_io, "dram_2d": k_dram_2d}[kind]
 
 
 def _tensix_new_params(r):
   kind, cores, trips, opt, fid = r["op"], r["cores"], r["trips"], r["opt"], r.get("fidelity", 1)
   k = _make_tensix_new(kind, cores, trips, opt, fid)
   dt = _DT[r["dt"]]
-  if kind == "shuffle":
-    return k, [b.Buffer((r["faces"], 16, 16), dtypes.f32, l1=True)], {}
   if kind == "elw":
     return k, [b.Buffer((r["faces"], 16, 16), dt, l1=True), b.Buffer((r["faces"], 16, 16), dt, l1=True)], {}
   if kind == "pack_opts":
@@ -221,12 +207,6 @@ def _tensix_new_params(r):
 
 def prim_tensix_new_groups():
   gid = 0
-  for cores in (1, 16, 140):
-    for faces in (1, 4):
-      gid += 1
-      yield [dict(suite="prim_tensix_new", seed=703, group=gid, op="shuffle", cores=cores, trips=32, faces=faces, dt="f32",
-                  opt=opt, variant=f"sh_{opt}")
-             for opt in ("shift_rows", "shift_cols", "swap_adjacent", "rope", "sort_step", "sort")]
   for cores in (1, 64, 140):
     for faces in (1, 4):
       gid += 1

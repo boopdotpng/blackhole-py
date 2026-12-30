@@ -12,7 +12,7 @@ from tinygrad.dtype import DType, dtypes
 from tinybh.helpers import round_up
 from . import sfpu as lr
 from .ir import MATH, PACK, ROLES, TX, UNPACK, Base, Bcast, DstCoord, Lanes, MemRef, Multicast, Op, Pack, ProgramIndex, Reduce, Region, Row, Scalar, Stack, Val
-from .ir import Barrier, Gather, RemoteRead, Send, Shuffle, Store, load_refs, op_load_refs, opener_of, val
+from .ir import Barrier, Gather, RemoteRead, Send, Store, load_refs, op_load_refs, opener_of, val
 
 # **** Instruction selection: one plan per TRISC op ****
 
@@ -70,10 +70,9 @@ class SfpuPlan(InstPlan):
   origins: tuple[str, ...] = ()
   repeat: tuple[int, int, int | None] | None = None
   macro: bool = False
-  members: tuple[int, ...] = ()
   lane_row: bool = False
   scalar: Val | None = None
-  shuffle: Shuffle | None = None
+  shuffle: Any = None
   bcast: Bcast | None = None
   reduce: Reduce | None = None
   def __repr__(self) -> str: return self.kind if self.repeat is None else f"{self.kind} ({len(self.body)} SFPU instructions)"
@@ -249,55 +248,6 @@ def _repeat_sfpu(kind: str, raw, srcs, dsts, stride: int, **kw) -> SfpuPlan:
   body = _to_symbolic_sfpu(tt.insert_sfp_nops(raw, cyclic=True), srcs, dsts)
   return SfpuPlan(kind, cfg=(cfg.MATH.fp32_dst_acc(1), *cfg.addr_mod_sets(7, dst_incr=stride)), body=body, uses_sfpu=True, repeat=(stride, 0, None), **kw)
 
-def _shuffle_plan(op):
-  (x,), a = op.src, op.arg
-  raw, fmt_, stride = [], _dst_format(x), 4
-  def shift(reg, n, mode=3): raw.extend((tt.SFPSHFT2(src=reg, dest=reg, mode=mode), tt.SFPNOP()) * n)
-  def masked(mask, mode, *words, bias=0):
-    raw.extend((tt.SFPLOADI(lreg=6, mode=tt.LoadImm.USHORT, imm=mask), tt.SFPAND(src=tt.LReg.LANE_X2, dest=6)))
-    if bias: raw.append(tt.SFPIADD(src=6, dest=6, imm=bias & 0xfff, mode=5))
-    raw.extend(_pred(tt.SFPSETCC(src=6, mode=mode), *words))
-  def load(r, off): raw.append(tt.SFPLOAD(lreg=r, addr=off, format=fmt_))
-  def store(r, off): raw.append(tt.SFPSTORE(lreg=r, addr=off, format=fmt_))
-  if a.kind == "shift_rows":
-    stride, (blocks, tail) = 16, divmod(abs(a.by), 4)
-    order = (3, 2, 1, 0) if a.by > 0 else (0, 1, 2, 3)
-    swap = (tt.SFPSWAP(src=0, dest=3), tt.SFPSWAP(src=1, dest=2)) if a.by > 0 else ()
-    for h in (0, 2):
-      for reg, group in enumerate(order):
-        row = 4 * (group + (-blocks if a.by > 0 else blocks))
-        if 0 <= row < x.rows: load(reg, row + h)
-        else: raw.append(tt.SFPMOV(src=tt.LReg.ZERO, dest=reg))
-      if tail:
-        raw.extend((tt.SFPTRANSP(), *(tt.SFPMOV(src=tt.LReg.ZERO, dest=r) for r in range(x.rows, 4)), *swap, *([tt.SFPSHFT2(mode=1)] * tail), *swap, tt.SFPTRANSP()))
-      for reg, group in enumerate(order):
-        if 4 * group < x.rows: store(reg, 4 * group + h)
-  else:
-    load(0, 0); load(1, 2)
-    if a.kind == "shift_cols":
-      for p in (0, 1):
-        q, r = divmod(p - a.by, 2)
-        if abs(q) >= 8: store(tt.LReg.ZERO, 2 * p)
-        else:
-          if q <= 0: shift(r, -q, 4)
-          else: shift(r, 8 - q); masked(14, 4, tt.SFPMOV(src=tt.LReg.ZERO, dest=r), bias=2 * (q - 8))
-          store(r, 2 * p)
-    elif a.kind == "sort_step":
-      d, pairs, mode = a.by, ((0, 1),) if a.by == 1 else ((0, 2), (1, 3)), 1 if (a.by == 1) != a.descending else 9
-      for lo, hi in pairs:
-        if d > 1: raw.append(tt.SFPMOV(src=lo, dest=hi)); shift(hi, d // 2)
-        raw.append(tt.SFPSWAP(src=hi, dest=lo, mode=mode))
-      if a.size < 16: masked(a.size, 2, *(tt.SFPSWAP(src=j, dest=i) for i, j in pairs))
-      if d > 1:
-        for _, j in pairs: shift(j, 8 - d // 2)
-        masked(d, 6, *(tt.SFPMOV(src=j, dest=i) for i, j in pairs))
-      store(0, 0); store(1, 2)
-    else:
-      raw.append(tt.SFPSWAP(src=1, dest=0))
-      if a.kind == "rotate_pairs": raw.append(tt.SFPMOV(src=0, dest=0, mode=1))
-      store(0, 0); store(1, 2)
-  return _repeat_sfpu(a.kind, raw, op.src, op.dst, stride, shuffle=a)
-
 def _broadcast_plan(op) -> SfpuPlan:
   (x,), (out,), row, col = op.src, op.dst, op.arg.row, op.arg.col
   fmt_, name = _dst_format(x), f"broadcast row={row} col={col}"
@@ -390,8 +340,7 @@ def _lane_group(group, outs, inplace: bool):
   elif dst.rows == 16 and lane is None and len(body) * dst.faces * 16 // stride >= 48 and len(body) > 1:
     sets.extend(cfg.addr_mod_sets(7, dst_incr=stride))
   plan = SfpuPlan(name, cfg=tuple(sets), setup=setup, body=body, uses_sfpu=True, exprs=tuple(exprs),
-                  origins=tuple(x.origin for x in group), repeat=(stride, drain, lane), macro=is_macro,
-                  members=tuple(x.id for x in group), lane_row=lane_row)
+                  origins=tuple(x.origin for x in group), repeat=(stride, drain, lane), macro=is_macro, lane_row=lane_row)
   return replace(group[-1], src=tuple(sources), dst=tuple(dsts), arg=plan)
 
 PASS_OVERHEAD = 7
@@ -500,7 +449,7 @@ def _fuse(ops, users):
     lanes = [ops[at] for at in where]
     try: passes = _partition(lanes, users)
     except lr.SFPUError as e: raise lr.SFPUError(f"{lanes[-1].origin}: {e}") from e
-    ends = {o.arg.members[-1] for o in passes}
+    ends = {o.id for o in passes}
     for at in where: placed[at] = None
     for at, o in zip((at for at in where if ops[at].id in ends), passes): placed[at] = replace(o, id=ops[at].id)
   for at, o in enumerate(ops):
@@ -609,7 +558,7 @@ def _named(o, fn: str) -> bool: return isinstance(o.arg, Lanes) and isinstance(o
 
 _SFPU_PLANS = {
   Bcast: _broadcast_plan, Scalar: lambda op: _scalar_plan(op.dst[0], op.arg.val),
-  Stack: lambda op: _stack_plan(op.src, op.dst[0]), Shuffle: _shuffle_plan, Reduce: _reduce_plan,
+  Stack: lambda op: _stack_plan(op.src, op.dst[0]), Reduce: _reduce_plan,
 }
 
 def _hoist(ops):
@@ -660,7 +609,7 @@ def select(p):
         selected[op.id] = _unpack_plan(op)
       case "PACK":
         a = op.arg
-        selected[op.id] = pack_plan(op.src[0], op.dst[0], a.relu, a.accumulate, a.mask, a.fill) if isinstance(a, Pack) else pack_plan(op.src[0], op.dst[0], *a)
+        selected[op.id] = pack_plan(op.src[0], op.dst[0], a.relu, a.accumulate, a.mask, a.fill)
       case "SFPU" if _named(op, "zero") and virtual_zero(op.dst[0]): selected[op.id] = _zeroacc_plan(op.dst[0])
       case "SFPU" if (fn := _SFPU_PLANS.get(type(op.arg))) is not None: selected[op.id] = fn(op)
       case "FPU":

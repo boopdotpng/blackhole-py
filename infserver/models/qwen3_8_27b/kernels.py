@@ -85,7 +85,7 @@ def make_embed_token(half_vocab: int = HALF_VOCAB, d_blk: int = D_BLK, cores: in
     b0 = g.core.id * per
     for table, t, hit in ((embed_lo, tok, tok < half_vocab), (embed_hi, tok - half_vocab, tok >= half_vocab)):
       with g.when(hit):
-        raw = table[t, b0:b0 + per].read()
+        raw = table[t.clamp(0, half_vocab - 1), b0:b0 + per].read()
         for i in g.loop(per): h[b0 + i] = raw[i]
     return h
 
@@ -305,7 +305,8 @@ def make_gqa_gated_attend(h_q: int = H_Q, h_kv: int = H_KV, hd_t: int = HD_T, *,
     with g.when(rank < h_kv * chunks):
       part = g.core.x % group
       peers = g.rect(g.core.x // group * group, g.core.y, group, 1)
-      kv, j = rank // chunks, rank % chunks
+      rank_c = rank.clamp(0, h_kv * chunks - 1)
+      kv, j = rank_c // chunks, rank_c % chunks
       h = kv * group
       y = g.l1((4, 1, 16))
       with g.when(n <= 8):

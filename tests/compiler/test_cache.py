@@ -71,7 +71,8 @@ class TestKernelCache:
       assert lower.call_count == 3
 
   def test_unwritable_cache(self):
-    with patch.object(compiler, "_write", side_effect=PermissionError):
+    from pathlib import Path
+    with patch.object(Path, "write_bytes", side_effect=PermissionError):
       image = _cache_factory(2.0).compile().image
     assert image == _cache_factory(2.0).compile().image
 

@@ -5,9 +5,9 @@ from collections import deque
 from contextlib import closing
 from tinybh.runtime.abi import ETH_X
 from tinybh.runtime.card import (ARC, ARC_BOOT_STATUS, BOOT_RESULTS, LOCK_CTL, SET_POWER_STATE,
-                                 TAG_ENABLED_ETH, TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, Card, until)
+                                 TAG_ENABLED_ETH, TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, Card, FileIOInterface,
+                                 SYSFS_ROOT as SYS, read_sysfs, until)
 from tinybh.runtime.grid import MAX_ROWS
-from tinybh.runtime.sys import FileIOInterface, SYSFS_ROOT as SYS, read_sysfs
 
 RESET_DEVICE, NOC_READ = 6, 18
 RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST = 1, 4, 5, 6

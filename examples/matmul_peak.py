@@ -26,7 +26,7 @@ def matmul_peak(g, a, b, *, slab=8, slab_first=None, slab_last=80, b_stages=5, a
   rows, rm, kt = a.shape[:-2]
   cols, rn, bk = b.shape[:-2]
   c = g.core
-  if (cols, rows) != c.grid.shape: raise ValueError(f"input grid {cols}x{rows} does not match {c.grid.label}")
+  if (cols, rows) != c.grid.shape: raise ValueError(f"input grid {cols}x{rows} does not match {c.grid.shape}")
   if a.dtype not in FORMATS or b.dtype not in FORMATS: raise TypeError("unsupported matmul input dtype")
   if kt != bk or a.shape[-2:] != (64, 16) or b.shape[-2:] != (16, 64): raise ValueError("expected matching K and 64x16 by 16x64 blocks")
   main = kt - slab_last - (slab_first or 0)
@@ -38,16 +38,22 @@ def matmul_peak(g, a, b, *, slab=8, slab_first=None, slab_last=80, b_stages=5, a
 
   # A short first slab avoids intermittent startup stalls in 16-bit HiFi2 on P150.
   # The longer final slab overlaps computation and output writes.
-  for span in g.blocks(kt, slab, first=slab_first, last=slab_last):
-    peeled = span.last or (slab_first is not None and span.first)
-    right = b[c.x, :, span].mcast(to=c.col, root=col_root, depth=1 if peeled else b_stages)
+  def run_slab(start, length, *, first=False, last=False):
+    peeled = last or (slab_first is not None and first)
+    sl = slice(start, start + length)
+    right = b[c.x, :, sl].mcast(to=c.col, root=col_root, depth=1 if peeled else b_stages)
     for r in g.loop(rm):
-      left = a[c.y, r, span].mcast(to=c.row, root=row_root, depth=2 if peeled else a_stages)
+      left = a[c.y, r, sl].mcast(to=c.row, root=row_root, depth=2 if peeled else a_stages)
       for j in g.loop(rn):
-        for k, s in g.loop(span.length, carry=dict(acc=bh.zeros((64, 64)))):
+        for k, s in g.loop(length, carry=dict(acc=bh.zeros((64, 64)))):
           s.next(acc=s.acc + left[k].matmul(right[j, k], fidelity=fidelity))
-        partial[r, j] += s.acc
-        if span.last: out[c.id, r, j] = partial[r, j]
+        s.acc.pack(to=partial[r, j], add=False if first else (True if last or slab_first else start > 0))
+        if last: out[c.id, r, j] = partial[r, j]
+
+  lo = slab_first or 0
+  if slab_first: run_slab(0, slab_first, first=True)
+  for bi in g.loop(main // slab): run_slab(lo + bi * slab, slab)
+  run_slab(kt - slab_last, slab_last, last=True)
   return out
 
 

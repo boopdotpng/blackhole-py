@@ -200,17 +200,6 @@ class Bcast:
 @dataclass(frozen=True)
 class Stack: pass
 
-@dataclass(frozen=True, slots=True)
-class Shuffle:
-  kind: str; by: int = 1; size: int = 16; descending: bool = False
-  def __post_init__(self):
-    if type(self.by) is not int: raise TypeError("shuffle distance must be a static integer")
-    if self.kind == "sort_step":
-      if type(self.size) is not int or self.size not in (2, 4, 8, 16) or self.by not in (1, 2, 4, 8) or self.by >= self.size:
-        raise ValueError("bitonic step needs powers of two with 1 <= distance < size <= 16")
-      if type(self.descending) is not bool: raise TypeError("descending must be a bool")
-    elif self.kind not in ("shift_rows", "shift_cols", "swap_adjacent", "rotate_pairs"): raise ValueError("unknown shuffle")
-
 @dataclass(frozen=True, slots=True, eq=False)
 class MemRef:
   id: int; space: str; tiles: tuple[int, ...]; dtype: DType; rows: int = 16
@@ -333,7 +322,7 @@ class KernelProgram:
   binary: Program | None = None; assembly: tuple | None = None; notes: tuple | None = None
   l1_limit: int = L1_END; return_count: int | None = None
   trace: KernelProgram | None = field(default=None, repr=False, compare=False); lowering_notes: tuple[str, ...] = ()
-  hints: tuple[ShardHint | LoopHint, ...] = ()
+  hints: tuple[ShardHint, ...] = ()
 
   def result(self, buffers):
     out = tuple(buffers[:self.return_count])
@@ -373,12 +362,6 @@ class KernelProgram:
   def precision(self, **kw):
     from tinybh.verify.precision import _analyze_kernel
     return _analyze_kernel(self if self.stage != "trace" and (self.stage != "emit" or self.placement is not None) else (self.trace or self).lower(to="select"), **kw)
-
-  def disasm(self, *, color: bool = True, fold_cfg: bool = True) -> str:
-    from tinybh.tools.disasm import format_disasm
-    p = self if self.binary is not None else self.lower(to="emit")
-    assert p.binary is not None
-    return format_disasm(p.binary.image, color=color, fold_cfg=fold_cfg)
 
   def __str__(self) -> str: return self.summary()
   def summary(self, *, color: bool = True) -> str:

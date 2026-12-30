@@ -12,7 +12,7 @@ from extra.bfp import pack_bfp4, pack_bfp8
 from tinybh import dtypes
 from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK
-from tinybh.compiler.trace import rect
+from tinybh.compiler.dsl import rect
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
 from .harness import Steady, hw, inner_loop, noc_flits, steady_kernel

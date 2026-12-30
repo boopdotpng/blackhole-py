@@ -53,12 +53,10 @@ def test_offline_compiler_passes_and_html():
   assert [s["name"] for s in vk.stages] == ["trace", "select", "place", "streams", "emit"]
   assert {"bits_off", "ops"} <= set(vk.stats["precision"])
 
-  data = {"version": 5, "kernels": dict(viz._KERNELS), "events": [], "x280": {}}
+  data = {"version": 6, "kernels": dict(viz._KERNELS), "events": []}
   rows = viz._group_rows(data)
   overview = viz.render_overview(rows)
   for token in ("Offline compiler trace", "_attention", "prec"): assert token in overview
-  detail = viz.render_detail(rows[0], stage="all", diff=True, asm_filter="trisc1")
-  for token in ("[Stage: place", "TRISC1", "precision  bits_off="): assert token in detail
 
   payload = viz.build_payload(data)
   assert payload["meta"]["offline"] and payload["kernels"][0]["disasm"]
@@ -81,20 +79,13 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
         "noc1_rd_kib": 0.0, "noc1_wr_kib": 128.0, "noc0_rd_gbps": 2.6, "noc1_wr_gbps": 0.65,
         "cyc_min": 1000, "cyc_med": 1375, "cyc_max": 1750, "skew": 1.75,
         "diagnosis": "FPU-bound (82.5%) · worker skew 1.75x",
-        "cycles": {0: 1000, 1: 1250, 2: 1500, 3: 1750},
         "workers": {w: {"cycles": 1000 + w * 250, "fpu_pct": 80.0 + w, "stall_pct": 14.0,
                         "noc0_rd_kib": 128.0, "noc1_wr_kib": 32.0} for w in range(4)},
-      },
-      "hotspots": {
-        "BRISC": [{"pc": "0x0358", "pct": 40.0, "count": 400, "asm": "0x0358  [fw] fw_wait+0xdc", "cat": "noc_wait"}],
-        "NCRISC": [], "TRISC0": [],
-        "TRISC1": [{"pc": "0x6bf8", "pct": 65.0, "count": 650, "asm": "0x6bf8  addi t6, t6, 1", "cat": "compute", "rel_pc": "0bf8"}],
-        "TRISC2": [],
       },
       "pc_profile": {
         "BRISC": {"total": 1000, "pcs": {}, "fw": [{"sym": "fw_wait", "cat": "noc_wait", "pct": 95.0, "count": 950}],
                   "cats": {"noc_wait": 95.0, "noc_issue": 5.0}, "loops": []},
-        "TRISC1": {"total": 1000, "pcs": {f"{p.binary.entries[3]:04x}": {"pct": 65.0, "count": 650, "cat": "compute"}},
+        "TRISC1": {"total": 1000, "pcs": {f"{p.binary.entries[3]:04x}": {"pct": 65.0, "count": 650, "cat": "compute", "asm": "addi t6, t6, 1"}},
                    "fw": [], "cats": {"compute": 98.0, "scalar": 2.0},
                    "loops": [{"range": "L_400..0440", "pc": f"{p.binary.entries[3]:04x}", "cat": "compute", "pct": 98.0, "count": 980, "desc": "tt.SFPMAD loop"}]},
       },
@@ -104,9 +95,6 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
       ],
     }
     viz.record_event("TT0", "exec", "_activate", p.binary.pid, 4, 12.5, oob=oob, start_us=100.0, queue="x280")
-    viz.record_x280("TT0", {"khz": 1750000, "n_workers": 140, "cp_exec_count": 1, "cp_launch_us": 1.0,
-                            "cp_code_us": 0.5, "cp_wait_us": 12.0, "dma_copy_count": 0, "dma_bytes": 0,
-                            "cpu_call_count": 0, "cpu_call_us": 0.0}, [])
 
   out = tmp_path / "trace.pkl"
   viz.save(out)
@@ -117,14 +105,11 @@ def test_viz_oob_profile_aggregation_cli_and_html(tmp_path):
   assert (len(rows), pr["cyc_min"], pr["cyc_max"], pr["skew"], len(rows[0]["workers"])) == (1, 1000, 1750, 1.75, 4)
   assert "FPU-bound" in pr["diagnosis"] and "worker skew" in pr["diagnosis"]
 
-  overview = viz.render_overview(rows, loaded["x280"])
-  for tok in ("FPU%", "82.5%", "1.75x", "X280 (TT0)"): assert tok in overview
-  detail = viz.render_detail(rows[0], grid=True, asm_filter="trisc1", hot_only=True)
-  for tok in ("Per-RISC Activity Breakdown", "noc_wait=95.0%", "compute=98.0%", "Live 5-RISC PC Hotspots",
-              "Phase Time-Series", "Worker FPU% Grid", "addi t6, t6, 1", "65.0% [#####"): assert tok in detail
+  overview = viz.render_overview(rows)
+  for tok in ("FPU%", "82.5%", "1.75x"): assert tok in overview
 
   payload = viz.build_payload(loaded)
-  assert (payload["meta"]["has_profile"], payload["meta"]["has_x280"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, True, "x280", 0.0)
+  assert (payload["meta"]["has_profile"], payload["events"][0]["queue"], payload["events"][0]["start_us"]) == (True, "x280", 0.0)
   assert payload["kernels"][0]["pc_profile"]["TRISC1"]["cats"]["compute"] == 98.0
   html = viz.render_html(loaded)
   assert "5-RISC Pipeline Activity Breakdown" in html and "addi t6, t6, 1" in html and "X280 OOB Rate" not in html

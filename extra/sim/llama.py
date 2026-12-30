@@ -7,7 +7,7 @@ import tinybh as b
 from tinybh import dtypes
 from examples import train_llama3 as t
 from tinybh.runtime.abi import WALL_CLOCK_HZ
-from tinybh.runtime.sys import visible_cards
+from tinybh.runtime.card import visible_cards
 
 
 def cases():

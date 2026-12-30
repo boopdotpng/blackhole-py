@@ -8,9 +8,9 @@ from tinybh.runtime.abi import DST_F32_FACES, SRCA_MAX_FACES, SRCB_MAX_FACES
 from tinygrad.dtype import dtypes
 from tinybh.runtime.buffer import ROW_MAJOR, TILED
 from . import dsl, sfpu
-from .dsl import Core, CoreGroup, _check_coord, _core_envs, _core_only, _physical, rect  # noqa: F401
+from .dsl import CoreGroup, _check_coord, _core_envs, _core_only, _physical
 from .ir import (
-  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, LoopHint, Matrix, MemRef, Op, Pack,
+  BRISC, MATH, NCRISC, PACK, UNPACK, Barrier, Bcast, Gather, KernelProgram, Lanes, Matrix, MemRef, Op, Pack,
   Reduce, Region, RemoteRead, Scalar, Send, ShardHint, Stack, Store, Val, has_param, load_refs, node, opener_of,
   state as register, val,
 )
@@ -22,13 +22,13 @@ def _effects(body):
     else: yield e
 
 def _l1_ids(x):
-  if isinstance(x, dsl.L1): yield from (x.id, *_l1_ids(x.offset))
-  elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, dsl.Value))
+  if isinstance(x, dsl.Tile) and x.space == "L1": yield from (x.id, *_l1_ids(x.offset))
+  elif isinstance(x, Val): yield from (r.id for r in load_refs(x) if isinstance(r, dsl.Tile))
   elif isinstance(x, (tuple, list)):
     for y in x: yield from _l1_ids(y)
 
 class _Tracer:
-  def __init__(self, g: dsl.Graph, mem_outputs: tuple[dsl.Memory, ...]):
+  def __init__(self, g: dsl.Graph, mem_outputs: tuple[dsl.Tile, ...]):
     self.g, self.mem_outputs, self.grid, self.cores, self.core = g, mem_outputs, g.grid, g.cores, g.core
     self.ops, self.scope, self.next_id, self.origin = [], (), 0, ""
     self.inputs, self.outputs, self.scratch_l1 = [], [], {}
@@ -42,9 +42,9 @@ class _Tracer:
       e = self.nodes.get(n)
       if e is None or e.op != "lane" or not (isinstance(ex := e.opts["expr"], sfpu.LBinary) and ex.op == "add") or len(e.src) != 2: continue
       for m, acc in (e.src, e.src[::-1]):
-        if (isinstance(m, dsl.Math) and (product := self.nodes.get(m.id)) is not None and product.op in ("mma", "elwmul")
+        if (isinstance(m, dsl.Tile) and m.space == "Math" and (product := self.nodes.get(m.id)) is not None and product.op in ("mma", "elwmul")
             and len(product.src) == 2 and m is product.dst and self.users[m.id] == {n}
-            and isinstance(acc, dsl.MathOps) and (acc.faces, acc.rows, dsl._dtype(acc)) == (m.faces, m.rows, dtypes.f32)):
+            and dsl._is_math(acc) and (acc.faces, acc.rows, dsl._dtype(acc)) == (m.faces, m.rows, dtypes.f32)):
           self.nodes[n] = dsl.Expr(product.op, (acc, *product.src), e.dst, product.opts, e.origin, e.seq)
           break
     self._liveness()
@@ -138,8 +138,8 @@ class _Tracer:
         if not (_core_only(px) and _core_only(py)): raise ValueError("remote peer must be inside the published group on every worker")
         for _, _, env in _core_envs(self):
           tx, ty = px.evaluate(env), py.evaluate(env)
-          if not (0 <= tx < self.grid.cols and 0 <= ty < self.grid.rows and tx * self.grid.rows + ty < self.cores):
-            raise ValueError("remote peer must be inside the published group on every worker")
+          try: _check_coord(self, tx, ty, "remote peer")
+          except ValueError: raise ValueError("remote peer must be inside the published group on every worker") from None
           if bounds:
             left, top, bw, bh = (v.evaluate(env) for v in bounds)
             if not (left <= tx < left + bw and top <= ty < top + bh):
@@ -216,7 +216,7 @@ class _Tracer:
 
   # **** Lazy DAG analysis, scheduling, and lowering ****
 
-  def _deps(self, n): return [x.id for x in self.nodes[n].src if isinstance(x, dsl.Math) and x.id in self.nodes]
+  def _deps(self, n): return [x.id for x in self.nodes[n].src if isinstance(x, dsl.Tile) and x.space == "Math" and x.id in self.nodes]
 
   def _dfs(self, roots, skip=()):
     seen, stack = set(), list(roots)
@@ -233,13 +233,13 @@ class _Tracer:
 
   def _roots(self, *es):
     return [x.id for e in _effects(es)
-            for x in (e.initial if isinstance(e, dsl.Loop) else (*e.src, *(v for v in e.opts.values() if isinstance(v, dsl.Value))))
-            if isinstance(x, dsl.Math) and x.id in self.nodes]
+            for x in (e.initial if isinstance(e, dsl.Loop) else (*e.src, *(v for v in e.opts.values() if isinstance(v, dsl.Tile))))
+            if isinstance(x, dsl.Tile) and x.space == "Math" and x.id in self.nodes]
 
   def _writes(self, *es):
     out = {}
     for e in _effects(es):
-      if isinstance(e, dsl.Expr) and isinstance(to := e.opts.get("to"), dsl.L1): out[to.id] = min(e.seq, out.get(to.id, e.seq))
+      if isinstance(e, dsl.Expr) and isinstance(to := e.opts.get("to"), dsl.Tile) and to.space == "L1": out[to.id] = min(e.seq, out.get(to.id, e.seq))
     return out
 
   def _pending(self, roots, scope): return {n for n in self._dfs(roots, self.values) if self.scopes[n] == scope}
@@ -248,7 +248,7 @@ class _Tracer:
     src = self.nodes[n].src
     if any(b in writes and writes[b] < self.nodes[n].seq for b in _l1_ids(src)): return False
     return all((all(r.id in self.values or r.id in self.nodes for r in load_refs(x)) if isinstance(x, Val)
-                else (not isinstance(x, dsl.Value) or x.id in self.values or x.id in self.nodes)) for x in src)
+                else (not isinstance(x, dsl.Tile) or x.id in self.values or x.id in self.nodes)) for x in src)
 
   def _companions(self, group, rest, scope):
     writes, wanted, extra = self._writes(*rest), self._pending(self._roots(*rest[1:]), scope) - group, set()
@@ -258,8 +258,8 @@ class _Tracer:
       for n in ns:
         if self.nodes[n].op != "lane": continue
         for x in self.nodes[n].src:
-          if isinstance(x, dsl.L1): out[self.key(x, x.transpose)] = x.faces
-          elif isinstance(x, dsl.Value) and not (x.id in ns and self.nodes[x.id].op == "lane"):
+          if isinstance(x, dsl.Tile) and x.space == "L1": out[self.key(x, x.transpose)] = x.faces
+          elif isinstance(x, dsl.Tile) and not (x.id in ns and self.nodes[x.id].op == "lane"):
             out[x.id] = (self.nodes[x.id].dst if x.id in self.nodes else x).faces
       return out
     while True:
@@ -278,9 +278,9 @@ class _Tracer:
     e, out = self.nodes[s], []
     for i, x in enumerate(e.src[1:]):
       other, mine = e.src[2 - i], set()
-      if isinstance(x, dsl.Math) and x.id in group:
+      if isinstance(x, dsl.Tile) and x.space == "Math" and x.id in group:
         for n in sorted(self._pending([x.id], self.scopes[s]) & group, reverse=True):
-          if all(u in mine or (u == s and n == x.id and not (isinstance(other, dsl.Math) and other.id == n)) for u in self.users.get(n, ())):
+          if all(u in mine or (u == s and n == x.id and not (isinstance(other, dsl.Tile) and other.space == "Math" and other.id == n)) for u in self.users.get(n, ())):
             mine.add(n)
       group -= mine; out.append(mine)
     return out
@@ -292,7 +292,7 @@ class _Tracer:
     def ready(n):
       inside = set().union(*arms[n]) if n in arms else set()
       return all(d in self.values or d in inside for m in (n, *inside) for d in self._deps(m))
-    unpacks = lambda n: any(isinstance(x, dsl.L1) for x in self.nodes[n].src)
+    unpacks = lambda n: any(isinstance(x, dsl.Tile) and x.space == "L1" for x in self.nodes[n].src)
     def lanes(made):
       out = set()
       while add := {n for n in group - out if self.nodes[n].op == "lane" and all(d in self.values or d in made or d in out for d in self._deps(n))}: out |= add
@@ -313,7 +313,7 @@ class _Tracer:
       base, self.origin = len(self.ops), self.nodes[lanes_sorted[0]].origin
       for n in lanes_sorted:
         for x in self.nodes[n].src:
-          if isinstance(x, dsl.L1): self._math(x)
+          if isinstance(x, dsl.Tile) and x.space == "L1": self._math(x)
       self.ops[base:] = [replace(o, id=i) for i, o in enumerate(sorted(self.ops[base:], key=lambda o: o.kind == "SFPU"), base)]
       for n in lanes_sorted: self._node(n)
 
@@ -332,13 +332,13 @@ class _Tracer:
       out = self.indices[v.arg]
       if out.op == "result" and self.scope[:len(s := self.ops[out.arg[0]].scope)] != s: raise ValueError(f"{out} escapes its region")
       return out
-    if v.op == "load_l1" and isinstance(v.arg, dsl.Value):
+    if v.op == "load_l1" and isinstance(v.arg, dsl.Tile):
       x = self._value(v.arg); self._use(x)
       return node(v.op, (self._scalar(v.src[0]),), x, v.vmin, v.vmax)
     return node(v.op, tuple(map(self._scalar, v.src)), v.arg, v.vmin, v.vmax)
 
   def _value(self, x):
-    if not isinstance(x, dsl.Value): return self._scalar(x)
+    if not isinstance(x, dsl.Tile): return self._scalar(x)
     if x.id not in self.values: raise ValueError("value escapes its region or has an unbound lazy axis")
     ref = self.values[x.id]
     if x.tiles == ref.tiles and x.shape == ref.shape and x.rows == ref.rows and x.offset is val(0) and x.pitch == 1 and not x.row_pitch: return ref
@@ -365,7 +365,7 @@ class _Tracer:
 
   def _math(self, x):
     v = self._value(x)
-    if not isinstance(x, dsl.L1): return v
+    if x.space != "L1": return v
     if (key := self.key(v, x.transpose)) in self.invariant_loads: return self.invariant_loads[key]
     if key not in self.loads:
       if not x.transpose and v.dtype in (dtypes.f32, dtypes.i32, dtypes.u32): ld = self._unpack(v, "Dst")
@@ -393,28 +393,28 @@ class _Tracer:
   @staticmethod
   def _fpu_bcast(e) -> bool:
     s0, out, row, col = e.src[0], e.dst, e.opts["row"], e.opts["col"]
-    return (isinstance(s0, dsl.L1) and not s0.transpose and not s0.valid and s0.faces <= 4 and col in (None, 0)
+    return (isinstance(s0, dsl.Tile) and s0.space == "L1" and not s0.transpose and not s0.valid and s0.faces <= 4 and col in (None, 0)
             and (out.rows == 16 or row is None) and s0.dtype in (dtypes.bf16, dtypes.f16, dtypes.fp8e4m3, dtypes.bfp8, dtypes.bfp4))
 
   @staticmethod
   def _fpu_reduce(e) -> bool:
     s0, kind, over = e.src[0], e.opts["kind"], e.opts["over"]
-    if over not in ("rows", None) or not isinstance(s0, dsl.L1) or s0.transpose or s0.valid or s0.rows != 16 or s0.faces > 4: return False
+    if over not in ("rows", None) or not isinstance(s0, dsl.Tile) or s0.space != "L1" or s0.transpose or s0.valid or s0.rows != 16 or s0.faces > 4: return False
     return s0.dtype in ((dtypes.bf16, dtypes.bfp8, dtypes.bfp4) if kind == "max" else (dtypes.bf16, dtypes.bfp8, dtypes.bfp4, dtypes.fp8e4m3))
 
   def _hoist_loads(self, loop):
     if loop.bound.vmax <= 1: return {}
     mutated, cands, seen_nodes = set(self._writes(loop)), {}, set()
-    other_faces = sum(x.faces for x in loop.initial if isinstance(x, dsl.MathOps))
+    other_faces = sum(x.faces for x in loop.initial if dsl._is_math(x))
     outer_val = lambda v: not isinstance(v, Val) or all((x.arg in self.indices if x.op in ("iter", "state", "result")
-                                                         else (x.arg.id in self.values if x.op == "load_l1" and isinstance(x.arg, dsl.Value) else True))
+                                                         else (x.arg.id in self.values if x.op == "load_l1" and isinstance(x.arg, dsl.Tile) else True))
                                                         for x in v.walk())
     def visit_srcs(xs):
       for x in xs:
-        if isinstance(x, dsl.L1):
+        if isinstance(x, dsl.Tile) and x.space == "L1":
           if x.id in self.values and x.id not in mutated and outer_val(x.offset):
             if (k := self.key(self._value(x), x.transpose)) not in self.invariant_loads: cands.setdefault(k, x)
-        elif isinstance(x, dsl.Math) and x.id in self.nodes and x.id not in seen_nodes:
+        elif isinstance(x, dsl.Tile) and x.space == "Math" and x.id in self.nodes and x.id not in seen_nodes:
           seen_nodes.add(x.id)
           ne = self.nodes[x.id]
           if ne.op not in ("mma", "elwadd", "elwsub", "elwmul") and not (ne.op == "bcast" and self._fpu_bcast(ne)) and not (ne.op == "reduce" and self._fpu_reduce(ne)):
@@ -423,7 +423,7 @@ class _Tracer:
       nonlocal other_faces
       for e in body:
         if isinstance(e, dsl.Branch): other_faces += 1
-        elif isinstance(e, dsl.Loop): other_faces += sum(x.faces for x in e.initial if isinstance(x, dsl.MathOps)); scan(e.body, False)
+        elif isinstance(e, dsl.Loop): other_faces += sum(x.faces for x in e.initial if dsl._is_math(x)); scan(e.body, False)
         elif e.op == "read": other_faces += 2 * e.dst.faces
         elif top and e.op in ("pack", "next"): visit_srcs(e.src)
     scan(loop.body)
@@ -443,9 +443,7 @@ class _Tracer:
       taken.add(v.id); states.append(v)
     initial = tuple(self._scalar(x) for x in loop.initial if isinstance(x, Val))
     r = self._begin("RANGE", self._scalar(loop.bound), states)
-    if loop.hint is not None:
-      hk, hp = loop.hint
-      self.hints.append(ShardHint(r.opener, hp, self.cores) if hk == "shard" else LoopHint(r.opener, hk, hp))
+    if loop.shard is not None: self.hints.append(ShardHint(r.opener, loop.shard, self.cores))
     self.indices[loop.index.arg] = r.index
     def bind(xs, refs, kind):
       it, slots = iter(refs), count()
@@ -508,7 +506,7 @@ class _Tracer:
         self.published.update((x.id, grp.bounds) for x in shared)
         return self._emit("COMM", shared, (), Barrier(m.leader, m.target, m.rect, m.peers), NCRISC)
       case "read" | "multicast" | "send" | "gather" | "exchange" | "remote_read" | "l1_copy":
-        if isinstance(kw.get("to"), dsl.L1): self.loads.clear(); self.held.clear()
+        if isinstance(kw.get("to"), dsl.Tile) and kw["to"].space == "L1": self.loads.clear(); self.held.clear()
         return self._move(e.op, self._value(src[0]), out, **{k: self._value(v) for k, v in kw.items()})
       case "write":
         x, to = self._value(src[0]), self._value(src[1])
@@ -546,7 +544,6 @@ class _Tracer:
           r = self._emit("FPU", (self._zero(res), b, self._unpack(x, "A")), (res,), Matrix("gmpool" if kw["kind"] == "max" else "sum_rows"), MATH)
           return self._reduce(r, kw["kind"], None) if kw["over"] is None else r
         return self._reduce(self._math(src[0]), **kw)
-      case "shuffle": return self._emit("SFPU", (self._math(src[0]),), (self._like(out, "Dst"),), kw["shuffle"], MATH)
       case "bcast":
         row, col = kw["row"], kw["col"]
         if row is None and col is None: raise ValueError("bcast needs row=, col= or both")
@@ -623,4 +620,4 @@ class _Tracer:
                          params=tuple(self.g.params), updates=updates, scratch=tuple(self.scratch_l1.values()),
                          return_count=len(result), hints=tuple(self.hints))
 
-def lower_graph(g: dsl.Graph, mem_outputs: tuple[dsl.Memory, ...]) -> KernelProgram: return _Tracer(g, mem_outputs).run()
+def lower_graph(g: dsl.Graph, mem_outputs: tuple[dsl.Tile, ...]) -> KernelProgram: return _Tracer(g, mem_outputs).run()

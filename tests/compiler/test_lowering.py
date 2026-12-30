@@ -7,16 +7,16 @@ from unittest.mock import patch
 import pytest
 
 import tinybh as bh
-import tinybh.raw as bh_raw
 from tinybh import dtypes
 from tinybh.autogen import cfg, tensix as tt
+from tinybh.compiler.emit import check_words
 from tinybh.compiler import dsl as authored_ir
 from tinybh.compiler.dsl import Graph
 from tinybh.compiler.emit import Emitter, check_words
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Lanes, MemRef, Row, Scalar, TX, Val, alu, load_refs, node, op_load_refs, param, val
 from tinybh.compiler.lower import pack_plan, pass_cost
 from tinybh.compiler.sfpu import SFPUError
-from tinybh.runtime import Card, P100A, P150, Queue, cluster, get_card
+from tinybh.runtime import Card, P100A, P150, Queue, card as card_mod, get_card
 from tinybh.runtime.card import Mem
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 from tinybh.tools.disasm import disassemble
@@ -45,7 +45,7 @@ def _roundtrip(kernel): return kernel.lower(to="trace").summary()
 class TestCompiler:
   def test_device_workers(self):
     cards = [object.__new__(Card) for _ in range(2)]
-    with patch.dict(cluster._cards, enumerate(cards)):
+    with patch.dict(card_mod._cards, enumerate(cards)):
       for i, (grid, count) in enumerate(((P150, P150.workers), (P100A, P100A.workers))):
         cards[i].grid = grid
         dev = get_card(i)
@@ -210,57 +210,12 @@ class TestCompiler:
     assert not any(s.reason == "alias" for s in syncs) and any(s.credits == 1 for s in syncs) and "clamp" not in pa.summary()
     assert (len(maps), len(maps[0].arg.origins)) == (1, 3)
 
-  def test_raw_kernel_scoreboard_and_guards(self):
-    @bh_raw.raw_kernel(cores=1)
-    def manual_demo(k, iters=2):
-      buf_in, buf_out = k.alloc_l1(512), k.alloc_l1(512)
-      k.brisc.read(arg=0, to=buf_in, nbytes=512)
-      k.sync(k.brisc, k.trisc0)
-      k.trisc0.cfg(cfg.UNPACK[0].base_addr[0](buf_in // 16 - 1))
-      k.trisc0.SETADCZW(counters=tt.Adc.UNPACK0, mask=15)
-      k.trisc0.UNPACR(unpacker=0, per_ctx=1, set_dvalid=1, last=1)
-      with k.trisc1.loop(iters):
-        k.trisc1.ZEROACC(mode=1, fp32=1)
-        k.trisc1.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.MATH)
-        k.trisc1.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0)
-        k.trisc1.SFPNOP()
-        k.trisc1.SFPSHFT2(src=0, dest=1, mode=3)
-        k.trisc1.STALLWAIT(stall=tt.Stall.THREAD, wait=tt.Wait.SFPU)
-      k.trisc1.SEMPOST(sems=1)
-      k.trisc2.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO)
-      k.trisc2.SEMGET(sems=1)
-      k.sync(k.trisc2, k.ncrisc)
-      k.ncrisc.write(src=buf_out, arg=1, nbytes=512)
-
-    program = manual_demo.compile()
-    assert (program.name, program.cores, program.ctrl, program.l1_end) == ("manual_demo", 1, 16, 0x16400)
-    tabs = {t["name"].split()[0]: t["src"] for t in disassemble(program.image)}
-    for role, tok in (("BRISC", "FW_DMA"), ("NCRISC", "FW_WAIT"), ("TRISC0", "UNPACR"), ("TRISC1", "SFPNOP"), ("TRISC2", "SEMGET")):
-      assert tok in tabs[role]
-
-    @bh_raw.raw_kernel(cores=1)
-    def copy_with_args(k, src, dst):
-      assert (src.shape, src.dtype, src.nbytes, src.numel, src.faces) == ((32, 32), dtypes.bf16, 2048, 1024, 4)
-      buf = k.alloc_l1(src)
-      k.brisc.read(src, to=buf)
-      k.sync(k.brisc, k.ncrisc)
-      k.ncrisc.write(buf, dst)
-    desc = bh.Buffer((32, 32), dtypes.bf16)
-    assert (copy_with_args.compile(desc, desc).cores, copy_with_args.compile(desc, desc).l1_end) == (1, 0x16800)
-    with bh.Context(NULL=1):
-      manual_demo(bh.Buffer.empty((1, 16, 16), dtypes.bf16), bh.Buffer.empty((1, 16, 16), dtypes.bf16))
-      copy_with_args(bh.Buffer.empty((32, 32), dtypes.bf16), bh.Buffer.empty((32, 32), dtypes.bf16))
-
-    for fn, exc, msg in (
-      (lambda k: (k.trisc1.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0),
-                  k.trisc1.SFPSHFT2(src=0, dest=1, mode=3)), ValueError, "missing SFPNOP"),
-      (lambda k: (k.trisc1.ZEROACC(mode=1, fp32=1), k.trisc1.SEMPOST(sems=1)), ValueError, "SEMPOST before completion"),
-      (lambda k: k.brisc.NOP(), (AttributeError, ValueError), None),
-      (lambda k: k.trisc1.read(arg=0, to=0x16000, nbytes=512), (AttributeError, ValueError), None),
+  def test_tensix_word_guards(self):
+    for words, msg in (
+      ([tt.SFPMAD(src_a=0, src_b=0, src_c=9, dest=0, mode=0), tt.SFPSHFT2(src=0, dest=1, mode=3)], "missing SFPNOP"),
+      ([tt.ZEROACC(mode=1, fp32=1), tt.SEMPOST(sems=1)], "SEMPOST before completion"),
     ):
-      with pytest.raises(exc, match=msg): bh_raw.raw_kernel(fn, cores=1).compile()
-    with pytest.raises(TypeError, match="cores="): bh_raw.raw_kernel(lambda k: None)
-    with pytest.raises(TypeError, match="cores="): bh_raw.raw_kernel()
+      with pytest.raises(ValueError, match=msg): check_words(words)
     assert tt.ELWADD(release=tt.Release.AB, addr_mod=2) == tt.ELWADD(release=3, addr_mod=2)
     assert tt.ELWADD(release=tt.Release.A | tt.Release.B).release is tt.Release.AB
 
@@ -283,8 +238,8 @@ class TestCompiler:
     @bh.kernel(cores=1)
     def narrowed(g, u, v):
       idx, out = g.param("idx", 0, 16), g.l1((1, 16, 16))
-      with g.when(idx >= 8): out[0] = v[idx - 8].read()
-      with g.otherwise(): out[0] = u[idx].read()
+      with g.when(idx >= 8): out[0] = v[(idx - 8).clamp(0, 7)].read()
+      with g.otherwise(): out[0] = u[idx.clamp(0, 7)].read()
       return out
     assert narrowed.compile(bh.Buffer((8, 16, 16)), bh.Buffer((8, 16, 16))).image
 
@@ -323,7 +278,7 @@ class TestCompiler:
       (lambda: (a + 1.0).elwmul(b), TypeError, "pack math operands first"),
       (lambda: a.elwmul(g.l1((2, 16, 16), dtypes.bf16)), ValueError, "matching shapes"),
       (lambda: g.l1((16, 16), dtypes.f16).__setitem__(..., bh.zeros((16, 16))), None, None),
-      (lambda: g.while_loop(True, max_trips=g.core.id), ValueError, "max_trips"),
+      (lambda: next(iter(g.loop(g.core.id, cond=True))), ValueError, "max_trips"),
       (lambda: g.l1((16, 16)).store_l1(0, 1), TypeError, None),
       (lambda: g.l1((16, 16), dtypes.i32).store_l1(256, 1), IndexError, None),
       (lambda: Graph("empty", cores=1).param("n", 3, 3), ValueError, "empty param"),
@@ -331,7 +286,6 @@ class TestCompiler:
     ):
       if exc is not None:
         with pytest.raises(exc, match=msg): fn()
-    with pytest.raises(ValueError, match="FP16 Pack_L1_Acc"): g.l1((16, 16), dtypes.f16)[...] += bh.zeros((16, 16))
     with pytest.raises(ValueError, match="outside control flow"):
       gl = Graph("late", cores=1)
       for _ in gl.loop(2): gl.param("n", 0, 4)
@@ -383,7 +337,7 @@ class TestCompiler:
         s.next(a=s.a + 1)
       return x[inside].read()
     def _racy(g, x):
-      for _ in g.while_loop(x.scalar(), max_trips=8): x.store_l1(0, 0)
+      for _ in g.loop(8, cond=x.scalar()): x.store_l1(0, 0)
 
     t1, t1_l1 = bh.Buffer((1, 16, 16)), bh.Buffer((16, 16), dtypes.f32, l1=True)
     for cores, fn, args, kw, exc, msg in (
@@ -403,8 +357,6 @@ class TestCompiler:
       (1, lambda g, x: _bad_branch(g, x, gap=False), (bh.Buffer((2, 16, 16), l1=True),), {"to": "trace"}, ValueError, None),
       (1, _stale, (bh.Buffer((8, 16, 16)),), {}, ValueError, "escapes"),
       (1, _racy, (bh.Buffer((16, 16), dtypes.i32, l1=True),), {}, ValueError, "condition reads"),
-      (1, lambda g, d: d.read().sort_step(8, 4).pack(), (bh.Buffer((3, 16, 16)),), {}, ValueError, None),
-      (1, lambda g, d: d.read().sort().pack(), (bh.Buffer((3, 16, 16), dtypes.i32),), {}, TypeError, None),
     ):
       with pytest.raises(exc, match=msg): bh.kernel(fn, cores=cores).lower(*args, **kw)
 
@@ -447,7 +399,8 @@ class TestCompiler:
       pl = p if p.placement is not None else p.trace.lower("place")
       return [pl.placement[o.dst[0].id].depth for o in pl.ops if o.kind == "DMA" and o.arg == "read"]
 
-    card = type("Card", (), {"grid": P150, "l1_limits": (L1_END, DATA_BASE)})()
+    card = type("Card", (), {"grid": P150, "workers": P150.worker_coords(), "l1_limits": (L1_END, DATA_BASE),
+                             "check_l1": lambda self, *a: None, "alloc_host": lambda self, n: Mem(self, 0, n, "host", type("H", (), {"__setitem__": lambda *a: None, "mv": memoryview(bytearray(n))})())})()
     x = bh.Buffer((2, 8, 16, 16), mem=Mem(card, 0, 16384, "dram"))
     assert depths(stream.lower(x)) == [8, 8]
     graph = Queue()
@@ -455,10 +408,8 @@ class TestCompiler:
     card.l1_limits = (DATA_BASE + 3 * 1024,)
     small = stream.lower(x)
     assert depths(small) == [2, 2] and small.binary.l1_end <= card.l1_limits[0]
-    with patch("tinybh.runtime.graph.CompiledQueue") as compiled:
-      graph.compile()
-      op = compiled.call_args.args[0][0]
-      assert (op.payload[0], depths(compiled.call_args.kwargs["kernels"][op.payload[0].pid])) == (small.binary, [2, 2])
+    graph.compile()
+    assert depths(graph._kernels[small.binary.pid]) == [2, 2]
     with pytest.raises(L1Overflow): stream.specialize(depth=3).lower(x)
     card.l1_limits = (DATA_BASE + 2 * 1024,)
     with pytest.raises(L1Overflow, match="depth=1"): stream.lower(x)
@@ -520,7 +471,7 @@ class TestCompiler:
       with pytest.raises(ValueError, match=err): bh.kernel(bad_peer, cores=4, how=how).lower(bh.Buffer((16, 16)))
 
   def test_lean_metadata_peer_xy_hints_and_queue_bufs(self):
-    from tinybh.compiler.ir import LoopHint, RemoteRead, ShardHint
+    from tinybh.compiler.ir import RemoteRead, ShardHint
     from tinybh.runtime.grid import P150
 
     @bh.kernel(cores=4)
@@ -538,18 +489,6 @@ class TestCompiler:
     assert len(next(o.arg for o in p.ops if isinstance(o.arg, RemoteRead)).peer_xy) == 2
     assert any(isinstance(h, ShardHint) and h.dims == (4,) and h.cores == 4 and by_id[h.opener].kind == "RANGE" for h in p.hints)
     assert bh.verify.check(rr_shard, lambda x: x.roll(-1, dims=0) + x, bh.Buffer((4, 16, 16), dtypes.bf16))
-
-    @bh.kernel(cores=4)
-    def loop_hint(g, x):
-      tile = x[g.core.id].read()
-      for _, s in g.loop(2, carry=dict(acc=bh.zeros((16, 16))), hint=("sum", ("acc",))): s.next(acc=s.acc + tile)
-      o = g.dram((4, 16, 16), dtypes.bf16)
-      o[g.core.id] = s.acc.pack(dtypes.bf16)
-      return o
-
-    pr = loop_hint.lower(bh.Buffer((4, 16, 16), dtypes.bf16), to="streams")
-    pr_by_id = {o.id: o for o in pr.ops}
-    assert any(isinstance(h, LoopHint) and h.kind == "sum" and h.payload == ("acc",) and pr_by_id[h.opener].kind == "RANGE" for h in pr.hints)
 
     @bh.kernel(cores=4)
     def add1(g, x):

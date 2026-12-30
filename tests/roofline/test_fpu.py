@@ -167,7 +167,6 @@ def test_fpu_elw_bcast(card, op, bc, b_faces, b_rows, trans, via_kw, limit):
   def run_bc(g, x, y, *, trips):
     def step():
       lx = x.T if trans else x
-      if via_kw: return g._dst(getattr(lx, op)(y, bcast=bc, **extra))
       ly = y.bcast(row=0 if bc != "col" else None, col=0 if bc != "row" else None)
       return g._dst(getattr(lx, op)(ly, **extra))
     for _ in g.loop(trips - 1): step()
@@ -406,7 +405,8 @@ def test_new_fpu_primitives_codegen():
     ("elwsub", "col", tt.Broadcast.COLUMN, O.ELWSUB),
     ("elwmul", "scalar", tt.Broadcast.SCALAR, O.ELWMUL),
   ):
-    p = lower(lambda g, a, b, _op=op_name, _bc=bc_str: getattr(a, _op)(b, bcast=_bc).pack(),
+    bc_kw = dict(row=0 if bc_str != "col" else None, col=0 if bc_str != "row" else None)
+    p = lower(lambda g, a, b, _op=op_name, _kw=bc_kw: getattr(a, _op)(b.bcast(**_kw)).pack(),
               t4_bf, t1_bf if bc_str != "col" else t4_bf)
     assert any(w.op == inst_op and w.broadcast == bc_enum for w in tx(p.assembly[MATH]))
 

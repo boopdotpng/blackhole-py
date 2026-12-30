@@ -17,7 +17,7 @@ def overlapped(g, a, b, *, trips, k, negate=False):
   total = g.l1(shape)
   for i in g.loop(trips):
     for _, c in g.loop(k, carry=dict(acc=bh.zeros(shape))): c.next(acc=c.acc + a[i % 2] @ b)
-    total[...] += -c.acc if negate else c.acc
+    (-c.acc if negate else c.acc).pack(to=total, add=i > 0)
   return total
 
 def two_maps(g, x, *, trips):
@@ -59,7 +59,7 @@ def residual_mma(g, a, b, bias, *, trips):
   residual, total = g._dst(bias), g.l1(bias.shape)
   for i in g.loop(trips):
     for _, c in g.loop(4, carry=dict(acc=bh.zeros(bias.shape))): c.next(acc=c.acc + a[i % 2] @ b)
-    total[...] += c.acc + residual
+    (c.acc + residual).pack(to=total, add=i > 0)
   return total
 
 def changing_store(g, x, *, trips, stages, dtype):
@@ -85,7 +85,7 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def while_store(g, counts, *, trips):
     out = g.l1((1, 16), dtypes.i32)
-    for i, s in g.while_loop(lambda i, s: s.total < 1000000, max_trips=trips, carry=dict(total=0)):
+    for i, s in g.loop(trips, cond=lambda i, s: s.total < 1000000, carry=dict(total=0)):
       out.store_l1(i % 16, s.total)
       s.next(total=s.total + counts.scalar(i % 16))
     out.store_l1(0, s.total)
@@ -99,16 +99,17 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def when_otherwise_and_blocks(g, x, out_mut):
     sel, acc = g.param("sel", 0, 2), g.l1((16, 16), dtypes.f32)
-    for blk in g.blocks(7, 2, first=1, last=1):
-      chunk = x[blk].view(1, 2, 16, 16).view(2, 16, 16) if blk.length == 2 else x[blk]
-      for j in range(blk.length):
-        if blk.first and j == 0:
-          with g.when(sel == 1): acc[...] = chunk[j] * 2.0
-          with g.otherwise(): acc[...] = chunk[j] * -1.0
-        else: acc[...] += chunk[j]
+    with g.when(sel == 1): acc[...] = x[0] * 2.0
+    with g.otherwise(): acc[...] = x[0] * -1.0
+    for i in g.loop(2):
+      start = 1 + i * 2
+      chunk = x[start:start + 2].view(1, 2, 16, 16).view(2, 16, 16)
+      for j in range(2): chunk[j].pack(to=acc, add=True)
+    x[5].pack(to=acc, add=True)
+    x[6].pack(to=acc, add=True)
     cnt = g.l1((1, 16), dtypes.i32)
     cnt.store_l1(0, 0)
-    for i in g.while_loop(lambda i: i < 3, max_trips=6): cnt.store_l1(i + 1, i * 10 + 1)
+    for i in g.loop(6, cond=lambda i: i < 3): cnt.store_l1(i + 1, i * 10 + 1)
     out_mut[...] = acc + bh.splat(cnt.scalar(3), (16, 16)).cast(dtypes.f32)
     return acc
 
@@ -141,7 +142,7 @@ def test_control_flow_and_dsl_features(card):
   @bh.kernel(cores=1)
   def prefix(g, counts):
     limit, offsets = g.param("limit", 0, 33), g.l1(counts)
-    for i, s in g.while_loop(lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), max_trips=8, carry=dict(total=0, a=3, b=-2)):
+    for i, s in g.loop(8, cond=lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), carry=dict(total=0, a=3, b=-2)):
       offsets.store_l1(i, s.total)
       s.next(total=s.total + counts.scalar(i), a=s.b, b=s.a)
     for j, v in enumerate((s.total, s.a, s.b)): offsets.store_l1(8 + j, v)
@@ -217,58 +218,6 @@ def test_pipeline_overlap_rings_and_raw_kernel(card):
     return buf
   np.testing.assert_array_equal(run_l1(card, block_scratch, (a,)), a + 1.0)
 
-  import tinybh.raw as bh_raw
-  @bh_raw.raw_kernel(cores=1)
-  def raw_add_one(k):
-    buf = k.alloc_l1(1024)
-    k.brisc.read(arg=0, to=buf, nbytes=1024)
-    k.sync(k.brisc, k.trisc0)
-    u0 = cfg.UNPACK[0]
-    k.trisc0.cfg(
-      u0.in_fmt(cfg.DF.FLOAT32), u0.out_fmt(cfg.DF.FLOAT32), u0.context_in_fmt[0](cfg.DF.FLOAT32), u0.context_out_fmt[0](cfg.DF.FLOAT32),
-      u0.x_dim(256), u0.y_dim(1), u0.z_dim(1), u0.w_dim(0), u0.row_stride(64), u0.face_stride(1024), u0.w_stride(16384),
-      u0.unpack_to_dst[0](1), u0.tile_x_dim[0](256), u0.dst_addr[0](64), u0.base_addr[0](buf // 16 - 1), cfg.THREAD.srca_override_addr(0),
-    )
-    k.trisc0.SETADCZW(counters=tt.Adc.UNPACK0, mask=15)
-    k.trisc0.SETADCXY(counters=tt.Adc.UNPACK0, mask=11)
-    k.trisc0.SETADCXX(counters=tt.Adc.UNPACK0, x_end=255)
-    k.trisc0.UNPACR(unpacker=0, per_ctx=1, last=1)
-    k.trisc0.STALLWAIT(stall=tt.Stall.SYNC, wait=tt.Wait.UNPACK0)
-    k.trisc0.SEMPOST(sems=1)
-    k.trisc1.SEMWAIT(stall=tt.Stall.THREAD, sems=1, cond=tt.SemWait.STALL_ON_ZERO)
-    k.trisc1.SEMGET(sems=1)
-    k.trisc1.cfg(cfg.MATH.fp32_dst_acc(1))
-    for r in range(0, 16, 2):
-      k.trisc1.SFPLOAD(lreg=0, format=tt.SfpuFormat.FP32, addr=r)
-      k.trisc1.SFPMAD(src_a=tt.LReg.ONE, src_b=0, src_c=tt.LReg.ONE, dest=0)
-      k.trisc1.SFPSTORE(lreg=0, format=tt.SfpuFormat.FP32, addr=r)
-    k.trisc1.STALLWAIT(stall=tt.Stall.SYNC, wait=tt.Wait.SFPU)
-    k.trisc1.SEMPOST(sems=2)
-    k.trisc2.SEMWAIT(stall=tt.Stall.THREAD, sems=2, cond=tt.SemWait.STALL_ON_ZERO)
-    k.trisc2.SEMGET(sems=2)
-    pc = cfg.PACK.ctx[0]
-    k.trisc2.cfg(
-      pc.in_fmt(cfg.DF.FLOAT32), pc.out_fmt(cfg.DF.FLOAT32), cfg.PACK.read_32b(1),
-      cfg.PACK.y_stride(64), cfg.PACK.z_stride(1024), cfg.PACK.w_stride(4096),
-      cfg.PACK_ADDR_MOD[0].ysrc_incr(4), cfg.PACK_ADDR_MOD[0].ydst_incr(4), pc.l1_dest_addr(buf // 16 - 1),
-    )
-    k.trisc2.SETADCXX(counters=tt.Adc.PACK, x_end=15)
-    k.trisc2.SETADCXY(counters=tt.Adc.PACK, mask=11)
-    k.trisc2.SETADCZW(counters=tt.Adc.PACK, mask=5)
-    for i in range(4): k.trisc2.PACR(rows=15, addr_mod=1 if i == 3 else 0, last=int(i == 3))
-    k.sync(k.trisc2, k.ncrisc)
-    k.ncrisc.write(src=buf, arg=1, nbytes=1024)
-
-  raw_in = np.arange(256, dtype=np.float32).reshape(16, 16)
-  bd_in = bh.Buffer.from_numpy(raw_in, dtypes.f32, device=card, layout=bh.TILED)
-  bd_out = bh.Buffer.empty((16, 16), dtypes.f32, device=card, layout=bh.TILED)
-  try:
-    raw_add_one(bd_in, bd_out)
-    np.testing.assert_array_equal(bd_out.numpy(), raw_in + 1.0)
-  finally:
-    bd_in.free()
-    bd_out.free()
-
 
 # ---- Offline codegen checks ----
 
@@ -327,7 +276,7 @@ def test_branch_swap_feedback_and_rv32_codegen():
   @bh.kernel(cores=1)
   def scan(g, counts):
     limit, out = g.param("limit", 0, 33), g.l1((16, 16), dtypes.i32)
-    for i, s in g.while_loop(lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), max_trips=16, carry=dict(total=0)):
+    for i, s in g.loop(16, cond=lambda i, s: (s.total < limit) & (counts.scalar(i) != 0), carry=dict(total=0)):
       out.store_l1(i, s.total)
       s.next(total=s.total + counts.scalar(i))
     out.store_l1(16, s.total)

@@ -25,15 +25,6 @@ def _to_rel_pc(pc: int) -> int | None:
 
 def _deltas(a, b) -> tuple[int, ...]: return tuple(int(np.uint32(b[f] - a[f])) for f in _CNT_FIELDS)
 
-def _symbolize_pc(pc: int, insts: dict[int, dict[str, Any]] | None) -> tuple[str, str, str | None]:
-  rel = _to_rel_pc(pc)
-  if rel is not None and insts and rel in insts: return f"{pc:#06x}  {insts[rel]['asm']}", str(insts[rel]["cat"]), f"{rel:04x}"
-  if 0x0200 <= pc < 0x4800:
-    from tinybh.tools.disasm import symbolize_fw_pc
-    _, label, cat = symbolize_fw_pc(pc)
-    return f"{pc:#06x}  {label}", cat, None
-  return f"{pc:#06x}", ("scalar" if rel is not None else "fw_sync"), (f"{rel:04x}" if rel is not None else None)
-
 
 class OobTrace:
   """Decoded trace captured by the out-of-band X280 hardware profiler."""
@@ -129,7 +120,7 @@ class OobTrace:
       skew = round(high / low, 2) if low else 1.0
       out.update(cyc_min=low, cyc_med=med, cyc_max=high, skew=skew)
     out["diagnosis"] = self._diagnose(fpu_pct, sfpu_pct, unpack_pct, pack_pct, stall_pct, n0_gbps, n1_gbps, skew)
-    if per_worker: out.update(cycles=cycles_map, workers=workers_map)
+    if per_worker: out["workers"] = workers_map
     return out
 
   @staticmethod
@@ -138,22 +129,6 @@ class OobTrace:
     if not img: return [{"insts": {}, "loops": []} for _ in range(5)]
     from tinybh.tools.disasm import analyze_image
     return analyze_image(bytes(img))
-
-  def pc_hotspots(self, prog: Any = None, *, tile_id: int | None = None, top: int = 5, kernel_only: bool = True,
-                  _analysis: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Per-RISC top-K live PCs with percentages, category, and symbolized RV32/Tensix/firmware disassembly."""
-    s = self._slice(tile_id, kernel_only=kernel_only)
-    if not s.shape[0]: return {r: [] for r in _RISC_NAMES}
-    analysis, n, out = (_analysis if _analysis is not None else self._analyze_prog(prog)), int(s.shape[0]), {}
-    for r_idx, rname in enumerate(_RISC_NAMES):
-      insts = analysis[r_idx]["insts"]
-      out[rname] = [
-        {"pc": f"{pc:#06x}", "pct": round(100.0 * c / n, 1), "count": c, "asm": asm_s, "cat": cat,
-         **({"rel_pc": rel_hex} if rel_hex is not None else {})}
-        for pc, c in collections.Counter(int(x) for x in s["pc"][:, r_idx]).most_common(top)
-        for asm_s, cat, rel_hex in (_symbolize_pc(pc, insts),)
-      ]
-    return out
 
   def pc_profile(self, prog: Any = None, *, tile_id: int | None = None, kernel_only: bool = True,
                  _analysis: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
@@ -173,7 +148,8 @@ class OobTrace:
         elif 0x0200 <= pc < 0x4800:
           sym, _, cat = symbolize_fw_pc(pc); fw_cnt[(sym, cat)] += c; cat_cnt[cat] = cat_cnt.get(cat, 0) + c
         else: cat_cnt["fw_sync"] += c
-      pcs_map = {f"{rel:04x}": {"pct": round(100.0 * c / n, 2), "count": c, "cat": insts[rel]["cat"] if rel in insts else "scalar"}
+      pcs_map = {f"{rel:04x}": {"pct": round(100.0 * c / n, 2), "count": c, "cat": insts[rel]["cat"] if rel in insts else "scalar",
+                                "asm": insts[rel]["asm"] if rel in insts else f"{rel:#06x}"}
                  for rel, c in sorted(rel_cnt.items(), key=lambda kv: (-kv[1], kv[0]))}
       fw_list = [{"sym": sym, "cat": cat, "pct": round(100.0 * c / n, 1), "count": c} for (sym, cat), c in fw_cnt.most_common(10)]
       cats_pct = {k: round(100.0 * cat_cnt[k] / n, 1) for k in PC_CATEGORIES if cat_cnt[k] > 0}
@@ -205,7 +181,7 @@ class OobTrace:
   def to_dict(self, prog: Any = None, *, tile_id: int | None = None, buckets: int = 8, per_worker: bool = True) -> dict[str, Any]:
     tid = self.tiles[0] if (tile_id is None and self.tiles) else (tile_id or 0)
     analysis = self._analyze_prog(prog)
-    return {"summary": self.summary(tile_id=tile_id, per_worker=per_worker), "hotspots": self.pc_hotspots(prog=prog, tile_id=tile_id, _analysis=analysis),
+    return {"summary": self.summary(tile_id=tile_id, per_worker=per_worker),
             "pc_profile": self.pc_profile(prog=prog, tile_id=tile_id, _analysis=analysis), "timeseries": self.timeseries(tile_id=tid, buckets=buckets)}
 
 
@@ -316,15 +292,6 @@ def x280_stats(card: Card) -> dict[str, Any]:
   return {**dict(zip(keys32, u32s)), "cp_launch_us": u64s[0] / 50.0, "cp_wait_us": u64s[1] / 50.0,
           "cp_code_us": u64s[2] / 50.0, "dma_bytes": u64s[3], "dma_us": u64s[4] / 50.0, "cpu_call_us": u64s[5] / 50.0,
           "sample_read_us": s_rd / 50.0, "sample_compute_us": s_cmp / 50.0, "traps": [(traps[i], traps[4 + i], traps[8 + i]) for i in range(4)]}
-
-def x280_profile(card: Card, limit: int = 256) -> list[dict[str, int | float]]:
-  """Read recent hardware profiler events recorded by X280 (20 ns mtime resolution)."""
-  head = int(card._x280_win.view(abi.X280_STATS_OFF + 36, 4, fmt="I").mv[0])
-  return [
-    {"seq": seq, "opcode": op, "start_us": t0 / 50.0, "dur_us": (t1 - t0) / 50.0, "aux0": a0, "aux1": a1}
-    for k in range(head - min(head, abi.X280_PROF_CAP, limit), head)
-    for t0, t1, seq, op, a0, a1 in (struct.unpack_from("<QQIIII", card._x280_win.mv, abi.X280_PROF_OFF + (k % abi.X280_PROF_CAP) * 32),)
-  ]
 
 def hang_report(card: Card, *, max_workers: int = 8) -> str:
   """Inspect X280 and worker L1 status registers to format a diagnostic hang report."""

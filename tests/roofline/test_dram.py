@@ -10,11 +10,10 @@ import pytest
 import tinybh as bh
 from tinybh import dtypes
 from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
-from tinybh.raw import Stream
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
 from .harness import PCIE_PEAK_GBPS, Steady, bw, dram_b_per_cyc, dram_peak_gbps, hw, noc_flits, samples_us, steady, steady_kernel
-from .noc import port
+from .noc import assemble, loop, port
 
 
 @hw
@@ -25,7 +24,7 @@ def test_dram_latency(card, size, write):
   buf, local = card.alloc_dram(4096), abi.DATA_BASE
   def sample(n, raw):
     role = int(write)
-    b = Stream(role)
+    b = RV32Builder()
     # Prime the address and VC once with the board's actual DRAM mapping.
     b.fw.dma(S0, 0, local, size); b.fw.drain()
     # Poison the priming result (read), or change the source (write), so
@@ -34,10 +33,10 @@ def test_dram_latency(card, size, write):
     if raw:
       cmd, _, drain = port(b, role, 1 + role)
       b.st(cmd, b.li(5 << 10), 24)
-      with b.loop(n): b.st(cmd, b.li(1), 64); drain()
+      with loop(b, n): b.st(cmd, b.li(1), 64); drain()
     else:
-      with b.loop(n): b.fw.dma(S0, 0, local, size); b.fw.drain()
-    code, ret = b.assemble()[0], Stream(0).assemble()[0]
+      with loop(b, n): b.fw.dma(S0, 0, local, size); b.fw.drain()
+    code, ret = assemble(b), assemble_rv32([])[0]
     prog = Program.pack((*((ret, code) if write else (code, ret)), ret, ret, ret), active=1,
                         flags=abi.PROG_DMA_ONLY, scratch=(local + size,))
     marker = n.to_bytes(4, "little") * (size // 4)
@@ -70,12 +69,12 @@ def test_dram_stream(card, pages, write):
   chunk = pages * page
   buf = card.alloc_dram(total)
   def sample(npages):
-    b = Stream(int(write))
-    with b.loop(npages // pages) as i:
+    b = RV32Builder()
+    with loop(b, npages // pages) as i:
       off = b.op("slli", b.op("andi", i, imm=total // chunk - 1), imm=chunk.bit_length() - 1)
       b.fw.dma(S0, off, b.op("add", b.li(local), off), chunk)
     b.fw.drain()
-    code, ret = b.assemble()[0], Stream(0).assemble()[0]
+    code, ret = assemble(b), assemble_rv32([])[0]
     flags = abi.PROG_DMA_ONLY | (0 if write else abi.PROG_READ_PORTS)
     prog = Program.pack((*((ret, code) if write else (code, ret)), ret, ret, ret), active=1, flags=flags, scratch=(local + total,))
     pattern = random.Random(npages).randbytes(total)
@@ -109,7 +108,7 @@ def test_dram_stream_completion(card):
     card.copy_host(True, src.addr, pattern)
     card.copy_host(True, dst.addr, bytes(size))
     card.at(card.workers[0], base).mv[:size] = bytes(size)
-    br, nc = Stream(0), Stream(1)
+    br, nc = RV32Builder(), RV32Builder()
     for k in range(2):
       off = k * size // 2
       br.fw.dma(S0, off, base + off, 16 * page)
@@ -118,8 +117,8 @@ def test_dram_stream_completion(card):
       br.fw.wait(flag, k + 1)
       nc.fw.wait(flag, k + 1)
       nc.fw.dma(nc.op("addi", S0, imm=8), off, base + off, size // 2)
-    ret = Stream(0).assemble()[0]
-    prog = Program.pack((br.assemble()[0], nc.assemble()[0], ret, ret, ret), active=1, flags=abi.PROG_DMA_ONLY,
+    ret = assemble_rv32([])[0]
+    prog = Program.pack((assemble(br), assemble(nc), ret, ret, ret), active=1, flags=abi.PROG_DMA_ONLY,
                         ctrl=16, scratch=(base + size,))
     g = Queue(); g.exec(card, prog, [src, dst]); g.compile().run(wait=True)
     card.copy_host(False, dst.addr, got := bytearray(size))
