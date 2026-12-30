@@ -48,30 +48,19 @@ class FileIOInterface:
   """Thin RAII wrapper over a Linux character-device file descriptor for `ioctl` and `mmap`."""
   def __init__(self, path:str, flags:int=os.O_RDONLY): self.fd = os.open(path, flags)
   def close(self):
-    """Close the underlying file descriptor if still open."""
-    if getattr(self, "fd", -1) >= 0:
-      os.close(self.fd)
-      self.fd = -1
+    if getattr(self, "fd", -1) >= 0: os.close(self.fd); self.fd = -1
   def __del__(self): self.close()
-  def ioctl(self, request, arg):
-    """Invoke `fcntl.ioctl` on the open file descriptor."""
-    return fcntl.ioctl(self.fd, request, arg)
-  def mmap(self, start, sz, prot, flags, offset):
-    """Map `sz` bytes from this file descriptor starting at `offset` and return the virtual address."""
-    return FileIOInterface._mmap(start, sz, prot, flags, self.fd, offset)
+  def ioctl(self, request, arg): return fcntl.ioctl(self.fd, request, arg)
+  def mmap(self, start, sz, prot, flags, offset): return FileIOInterface._mmap(start, sz, prot, flags, self.fd, offset)
   @staticmethod
   def _mmap(start, sz, prot, flags, fd, offset):
     if (x := _mmap(start, sz, prot, flags, fd, offset)) == 0xffffffffffffffff:
       raise OSError(f"Failed to mmap {sz} bytes at {hex(start)}: {os.strerror(ctypes.get_errno())}")
     return x
   @staticmethod
-  def anon_mmap(start, sz, prot, flags, offset):
-    """Allocate an anonymous `mmap` region of `sz` bytes and return its virtual address."""
-    return FileIOInterface._mmap(start, sz, prot, flags, -1, offset)
+  def anon_mmap(start, sz, prot, flags, offset): return FileIOInterface._mmap(start, sz, prot, flags, -1, offset)
   @staticmethod
-  def munmap(buf, sz):
-    """Unmap `sz` bytes starting at virtual address `buf`."""
-    return _munmap(buf, sz)
+  def munmap(buf, sz): return _munmap(buf, sz)
 
 class MMIOInterface:
   """Typed `memoryview` wrapper over a mapped MMIO or pinned host memory region."""
@@ -80,7 +69,6 @@ class MMIOInterface:
   def __getitem__(self, k): return (self.mv[k] if self.fmt == "B" else self.mv[k].tolist()) if isinstance(k, slice) else self.mv[k]
   def __setitem__(self, k, v): self.mv[k] = v
   def view(self, offset:int=0, size:int|None=None, fmt:str|None=None) -> MMIOInterface:
-    """Return a sub-window view starting at byte `offset` with optional byte `size` and element format `fmt`."""
     return MMIOInterface(self.addr + offset, (self.nbytes - offset) if size is None else size, fmt=fmt or self.fmt)
 
 class Allocator:
@@ -89,12 +77,7 @@ class Allocator:
     self.size, self.base, self.block_size = size, base, block_size
     self.free_blocks: list[tuple[int, int]] = [(0, size)] if size > 0 else []
     self.used: dict[int, int] = {}
-  @property
-  def empty(self) -> bool:
-    """True when no blocks are currently allocated."""
-    return not self.used
   def alloc(self, req_size:int) -> int:
-    """Allocate at least `req_size` bytes rounded up to `block_size` and return its address."""
     sz = round_up(max(self.block_size, req_size), self.block_size)
     for i, (lo, length) in enumerate(self.free_blocks):
       if sz <= length:
@@ -103,7 +86,6 @@ class Allocator:
         return lo + self.base
     raise MemoryError(f"Can't allocate {req_size} bytes")
   def free(self, addr:int):
-    """Return a previously allocated block at `addr` to the free list and coalesce neighbors."""
     lo = addr - self.base
     hi = lo + self.used.pop(lo)
     i = bisect_left(self.free_blocks, (lo, 0))
