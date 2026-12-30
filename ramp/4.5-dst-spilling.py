@@ -1,5 +1,5 @@
 """
-Ramp 4.5: Dst allocation, half-rotation, auto-spilling, and `Dst is full`.
+Ramp 4.5: Dst allocation, half-rotation, explicit L1 spilling, and `Dst is full`.
 
 Every Tensix core has ONE FP32 accumulator register file (`Dst`):
   512 rows x 16 cols = 32 FP32 faces (16x16 each), split into TWO 16-face halves:
@@ -7,7 +7,7 @@ Every Tensix core has ONE FP32 accumulator register file (`Dst`):
     - Half 1: rows 256..511 (16 FP32 faces)
 
 This file runs completely offline (`PYTHONPATH=. python3 ramp/4.5-dst-spilling.py`)
-and shows all 4 regimes of the Dst allocator in `tinybh/compiler/lower.py`.
+and shows the Dst allocator regimes in `tinybh/compiler/lower.py`.
 """
 from tinybh import Buffer, dtypes
 import tinybh as bh
@@ -63,26 +63,28 @@ print(p2.summary())
 
 
 """
-3. AUTOMATIC PASS CAPPING & L1 SPILLING (`select()` & `place()` in `lower.py`).
-Hold > 16 FP32 faces live in Dst at once (or > 8 distinct Dst operands in one SFPU pass)
-and lowering automatically rescues the kernel:
-  a) Caps fused SFPU passes in `select()` to <= 8 distinct external Dst operands.
-  b) Picks long-lived victim faces in `place()`, emits `PACK` to L1 scratch + `UNPACK` before use
-     (`note: auto-spilled %... to L1 %...`).
-
-It works correctly — but spills cost extra PACK/UNPACK/SYNC cycles.
-Compare `spilling_sum` (holds all 18 faces live at once) vs `streaming_sum` (accumulates
-as it goes -> 0 spills, 1 face in Dst!). Try changing `N_LIVE = 18` to `8`.
+3. EXPLICIT L1 SPILLING & STREAMING (`place()` in `lower.py`).
+The compiler never silently spills Dst to L1. Hold > 16 FP32 faces live in Dst at once
+and `place()` raises `ValueError: Dst is full`. Fix it explicitly either by:
+  a) Spilling long-lived values to L1 with `.pack(dtypes.f32)`, OR
+  b) Streaming through a `g.loop` carry (0 spills, 1 face in Dst!).
 """
 N_LIVE = 18
 
 @bh.kernel(cores=1)
-def spilling_sum(g: bh.Graph, xs: bh.DRAM):
-  vals = [xs[i].read() + 1.0 for i in range(N_LIVE)]
+def overflow_sum(g: bh.Graph, xs: bh.DRAM):
+  vals = [(xs[i].read() + 1.0)._pin() for i in range(N_LIVE)]
   total = vals[0]
   for v in vals[1:]:
-    total = total + v
+    total = (total + v)._pin()
   return total.dram(dtypes.f32)
+
+@bh.kernel(cores=1)
+def explicit_spill_sum(g: bh.Graph, xs: bh.DRAM):
+  acc = g.l1(16, 16, dtypes.f32)
+  for i in range(N_LIVE):
+    (xs[i].read() + 1.0).pack(to=acc, add=(i > 0))
+  return acc.dram(dtypes.f32)
 
 @bh.kernel(cores=1)
 def streaming_sum(g: bh.Graph, xs: bh.DRAM):
@@ -91,20 +93,23 @@ def streaming_sum(g: bh.Graph, xs: bh.DRAM):
   return s.acc.dram(dtypes.f32)
 
 xs_desc = Buffer(N_LIVE, 16, 16, dtypes.f32)
-p3_spill = spilling_sum.lower(xs_desc, to="place")
+try:
+  overflow_sum.lower(xs_desc, to="place")
+except ValueError as e:
+  print("\n=== 3a. OVERFLOW (18 live faces -> rejected loudly) ===")
+  print(f"  caught ValueError: {e}")
+p3_spill = explicit_spill_sum.lower(xs_desc, to="place")
 p3_clean = streaming_sum.lower(xs_desc, to="place")
-print("\n=== 3a. AUTO-SPILL (18 live faces -> spilled to L1) ===")
-print("\n".join(f"  {n}" for n in p3_spill.lowering_notes))
-print("\n=== 3b. STREAMING FIX (0 spills, 1 face in Dst) ===")
+print("\n=== 3b. EXPLICIT .pack(dtypes.f32) SPILL ===")
+print(p3_spill.summary())
+print("\n=== 3c. STREAMING FIX (0 spills, 1 face in Dst) ===")
 print(p3_clean.summary())
-assert not p3_clean.lowering_notes
 
 
 """
 4. HARD LIMIT (SINGLE OP > 16 FACES) & THE TWO ESCAPE HATCHES.
-`place()` can spill *between* ops, but a SINGLE atomic value/carry larger than 16 FP32 faces
-cannot fit in one Dst half — the compiler rejects it with `ValueError` (`Dst cannot fit...`
-or `Dst is full`). Two fixes:
+A single value/carry larger than 16 FP32 faces cannot fit in one Dst half — the compiler
+rejects it with `ValueError: Dst is full`. Two fixes:
   - Tile/loop over smaller blocks (<= 16 faces per carry in Dst), OR
   - Keep the large accumulator in L1 (~1.4 MB/core!) using `Pack_L1_Acc` (`pack(to=acc, add=...)`).
 """
@@ -129,7 +134,6 @@ def tiled_in_l1(g: bh.Graph, x: bh.DRAM):
   return out
 
 p4 = tiled_in_l1.lower(Buffer(17, 16, 16, dtypes.f32), to="place")
-assert not p4.lowering_notes
 print("  fixed with g.loop -> 0 spills, fits cleanly in 1 Dst face!")
 
 

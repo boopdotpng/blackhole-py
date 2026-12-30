@@ -322,7 +322,7 @@ class KernelProgram:
   credit_slots: dict | None = None; ctrl_end: int = 0
   binary: Program | None = None; assembly: tuple | None = None; notes: tuple | None = None
   l1_limit: int = L1_END; return_count: int | None = None
-  trace: KernelProgram | None = field(default=None, repr=False, compare=False); lowering_notes: tuple[str, ...] = ()
+  trace: KernelProgram | None = field(default=None, repr=False, compare=False)
   hints: tuple[ShardHint, ...] = ()
 
   def result(self, buffers):

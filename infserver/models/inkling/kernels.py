@@ -184,14 +184,18 @@ def qkv_project(g, src, gamma, W, y, query=None, *, x_map, n_s, fidelity=2):
   return y
 
 
-def _sconv(x, old, taps, pos, dyn=None, offset=0, group=()):
+def _sconv(g, x, old, taps, pos, dyn=None, offset=0, group=()):
   """Four-tap temporal convolution over a circular history, with optional dynamic weights."""
   def tap(k):
     w = taps[k, *group]
     return w if dyn is None else w + _pick(dyn, offset + k)
+  if dyn is None:
+    for k, s in g.loop(3, carry=dict(y=x * (taps[0, *group] + 1.))):
+      s.next(y=s.y + old[(pos + 3 - k) & 3, *group] * taps[k + 1, *group])
+    return s.y / math.sqrt(5.)
   y = x * (tap(0) + 1.)
   for k in (1, 2, 3): y = y + old[(pos + 4 - k) & 3, *group] * tap(k)
-  return y / (math.sqrt(5.) if dyn is None else 3.)
+  return y / 3.
 
 
 def kv_append(g, qkv, kv_ring, kv_w, cache, *, full, k_t8, dyn_row):
@@ -204,7 +208,7 @@ def kv_append(g, qkv, kv_ring, kv_w, cache, *, full, k_t8, dyn_row):
   taps = kv_w.view(2, hkv, 4, 8, 16)[i, kv].read()
   kv_ring.view(4, 2, hkv, 8, 16)[pos & 3, i, kv] = raw
   dyn = qkv.view(-1, 1, 16)[dyn_row + 2 * i + kv // 4].read() if full else None
-  x = _sconv(raw, old, taps, pos, dyn, kv % 4 * 4)
+  x = _sconv(g, raw, old, taps, pos, dyn, kv % 4 * 4)
   ss = (x * x).sum()
   norm = (i == 0).where(((ss + 1e-12).rsqrt() * math.sqrt(512)).minimum(1.), (ss / 128 + 1e-6).rsqrt())
   v = (x * norm).pack(dtypes.bf16).view(8, 1, 16)
@@ -285,7 +289,7 @@ def _residual9(g, local, ring, w, streams, row, pos, boundary, peer=None):
   for j in g.loop(3):
     x = local[j] if peer is None else local[j] + peer[j]
     ring[pos & 3, c, j] = x
-    y = _sconv(x, old, taps, pos, group=(j,))
+    y = _sconv(g, x, old, taps, pos, group=(j,))
     streams[row, c, j] = y if boundary else y + skip[j]
 
 
@@ -401,7 +405,7 @@ def moe_add(g, parts, ring, w, streams):
   x = s.acc
   old, taps, skip = ring[:, c].read(), w[c].read(), streams[row, c].read()
   ring[pos & 3, c] = x
-  streams[row, c] = _sconv(x, old, taps, pos) + skip
+  streams[row, c] = _sconv(g, x, old, taps, pos) + skip
   return ring, streams
 
 

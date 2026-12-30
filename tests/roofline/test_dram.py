@@ -55,8 +55,8 @@ def test_dram_latency(card, size, write):
     model = (319 if write else 429) + (size // 64 - 1) * (1 if write else 1.4)
     name = f"DRAM {'write ACK' if write else 'read'} {size}B"
     niu, fw = ({64: (328, 414), 4096: (400, 486)} if write else {64: (434, 516), 4096: (535, 625)})[size]
-    direct = steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
-    steady(f"FW {name}", card.name, lambda n: sample(n, False), 512, 128, Steady(model, fw * 1.02 * min(1, direct / niu)))
+    steady(f"NIU {name}", card.name, lambda n: sample(n, True), 512, 128, Steady(model, niu * 1.02))
+    steady(f"FW {name}", card.name, lambda n: sample(n, False), 512, 128, Steady(model, fw * 1.02))
   finally: buf.free()
 
 

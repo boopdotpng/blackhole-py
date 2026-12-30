@@ -353,17 +353,20 @@ def test_sfpu_composition_and_weird_fusions(card):
     profile(card, f"dst {name}", reload, dtypes.f32, (xd,), ref, 4096, Steady(floor, lim), op=fn, rtol=1e-6)
 
   rng = np.random.default_rng(32)
-  def spill_dst(g, x):
-    values = [(v + 1)._pin() for v in x]
-    total = values[0]
-    for v in values[1:]: total = (total + v)._pin()
-    return total.pack()
-  def spill_branch_join(g, x):
-    p, keep = g.param("p", 0, 2), (x[:9] + 1.0)._pin()
-    return p.where(keep, (x[:9] * 2.0)._pin()).pack(), keep.pack()
-  def spill_loop_inv(g, x):
-    vals = [(v + 1.0)._pin() for v in x]
-    for _, c in g.loop(3, carry=dict(acc=bh.zeros((16, 16)))): c.next(acc=c.acc + sum(vals))
+  def explicit_l1_sum(g, x):
+    acc = g.l1((16, 16), dtypes.f32)
+    for i, v in enumerate(x): (v + 1).pack(to=acc, add=(i > 0))
+    return acc
+  def explicit_branch_l1(g, x):
+    p, keep, out = g.param("p", 0, 2), g.l1((9, 16, 16), dtypes.f32), g.l1((9, 16, 16), dtypes.f32)
+    keep[...] = x[:9] + 1.0
+    with g.when(p): out[...] = keep
+    with g.otherwise(): out[...] = x[:9] * 2.0
+    return out, keep
+  def explicit_loop_inv(g, x):
+    tot = g.l1((16, 16), dtypes.f32)
+    for i, v in enumerate(x): (v + 1.0).pack(to=tot, add=(i > 0))
+    for _, c in g.loop(3, carry=dict(acc=bh.zeros((16, 16)))): c.next(acc=c.acc + tot)
     return c.acc.pack()
 
   d1 = rng.integers(-8, 9, (16, 16)).astype(np.float32)
@@ -371,11 +374,11 @@ def test_sfpu_composition_and_weird_fusions(card):
   d12 = rng.integers(-4, 5, (12, 16, 16)).astype(np.float32)
   for fn, data, ref_fn, sc in (
     (lambda g, x: (sum(x + i for i in range(8)) * sum(x + i for i in range(7, -1, -1))).pack(), d1, lambda d: (8 * d + 28) ** 2, {}),
-    (spill_dst, d17, lambda d: (d + 1).sum(axis=0), {}),
+    (explicit_l1_sum, d17, lambda d: (d + 1).sum(axis=0), {}),
     (lambda g, x: sum((x[i] + float(i))._pin() for i in range(10)).pack(), d12, lambda d: sum(d[i] + i for i in range(10)), {}),
-    (spill_branch_join, d12[:9].copy(), lambda d: (d + 1.0, d + 1.0), {"p": 1}),
-    (spill_branch_join, d12[:9].copy(), lambda d: (d * 2.0, d + 1.0), {"p": 0}),
-    (spill_loop_inv, d17, lambda d: (d + 1).sum(axis=0) * 3, {}),
+    (explicit_branch_l1, d12[:9].copy(), lambda d: (d + 1.0, d + 1.0), {"p": 1}),
+    (explicit_branch_l1, d12[:9].copy(), lambda d: (d * 2.0, d + 1.0), {"p": 0}),
+    (explicit_loop_inv, d17, lambda d: (d + 1).sum(axis=0) * 3, {}),
   ):
     got, want = run_l1(card, fn, (data,), **sc), ref_fn(data)
     if isinstance(want, tuple):
@@ -557,10 +560,11 @@ def test_weird_sfpu_and_intrinsics_codegen():
     if o.kind == "SFPU" and len(o.src) > 1]
   assert len(split_ops) >= 2 and all(len({s.id for s in o.src}) <= 8 for o in split_ops)
   @bh.kernel(cores=1)
-  def branch_spill(g, x):
+  def branch_overflow(g, x):
     p, k = g.param("p", 0, 2), (x[:9] + 1.0)._pin()
     return p.where(k, (x[:9] * 2.0)._pin()).pack(), k.pack()
-  assert any("across branch join" in n for n in branch_spill.lower(bh.Buffer((9, 16, 16), dtypes.f32, l1=True), to="place").lowering_notes)
+  with pytest.raises(ValueError, match="Dst is full"):
+    branch_overflow.lower(bh.Buffer((9, 16, 16), dtypes.f32, l1=True), to="place")
 
   from tinybh.compiler import sfpu as sfpu_mod
   xs = [sfpu_mod.LParam(i, dtypes.f32) + float(i + 1) for i in range(4)]

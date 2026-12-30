@@ -741,12 +741,6 @@ def _coalesce(p):
     ops.append(o)
   return ops, groups
 
-class _DstOverflow(ValueError):
-  def __init__(self, idx, i, active, size):
-    self.idx, self.i, self.active = idx, i, {k for k, (_, space, _) in active.items() if space == "Dst"}
-    live = sum(active[k][2].size for k in self.active) // 16
-    super().__init__(f"{idx.ops[i].origin}: Dst is full ({size // 16} faces needed, {live}/{DST_F32_FACES} live)")
-
 def _allocate(p, ops, groups):
   idx, args = ProgramIndex(ops), {x.id for x in p.inputs}
   outputs, scratch = {groups.get(x.id, x.id): x for x in p.outputs if x.space == "L1"}, {x.id: x for x in p.scratch}
@@ -798,7 +792,9 @@ def _assign(spans, outputs, idx, users, loop_dst, depths, limit):
       at = l1_high if l1_high + size <= limit else DATA_BASE
     for lo, hi in busy:
       if at < hi and lo < at + size: at = round_up(hi, 16)
-    if x.space == "Dst" and at + size > DST_F32_FACES * 16: raise _DstOverflow(idx, i, active, size)
+    if x.space == "Dst" and at + size > DST_F32_FACES * 16:
+      live = sum(s.size for _, space, s in active.values() if space == "Dst") // 16
+      raise ValueError(f"{idx.ops[i].origin}: Dst is full ({size // 16} faces needed, {live}/{DST_F32_FACES} live; stream with g.loop or spill to L1 with .pack(dtypes.f32))")
     if x.space == "L1" and at + size > limit: raise L1Overflow("L1 scratch exhausted")
     ring: tuple[int, ...] = ()
     if loop_idx is not None and depth > 1:
@@ -946,82 +942,9 @@ def schedule(p):
       for r in roles:
         if r != o.role: yield mk(Sync(o.role, r, "release"), o.scope, o.origin)
 
-def _spill_target(overflow, groups, reloads):
-  idx, i = overflow.idx, overflow.i
-  ops, current = idx.ops, idx.ops[i]
-  op = next(o for o in ops[i:] if o.id >= 0)
-  if current.id < 0 and op.kind in ("END", "ELSE") and op.arg.opener in idx.branches: return op, None
-  need = ({groups.get(x.id, x.id) for x in (*current.dst, *current.src) if x.space == "Dst"}
-          | {groups[x.id] for l in current.scope if l in idx.loops for x in idx.by_id[l].dst})
-  if current.id < 0 and current.scope and (arm := opener_of(current.scope[-1])) in idx.branches:
-    need.update(groups.get(x.id, x.id) for x in idx.end_ops[arm].dst)
-  candidates = {k: x for o in ops[:i] for x in o.dst if (k := groups.get(x.id, x.id)) in overflow.active and k not in need
-                and x.id >= 0 and x.id not in reloads and x.dtype is dtypes.f32 and not x.valid}
-  choices = []
-  def reads(seq, loop=None):
-    for user in seq:
-      for x in user.src:
-        if (k := groups.get(x.id, x.id)) in candidates and candidates[k].id == x.id and loop not in x.scope:
-          choices.append(candidates.pop(k))
-  reads(ops[i:])
-  for l in reversed(ops[i].scope):
-    if l in idx.loops: reads(ops[idx.pos[l]:i], l)
-  if choices: return op, choices[-1]
-  raise ValueError(f"{op.origin}: Dst cannot fit the simultaneous operands of {op.kind}")
-
-def _spill_op(op_id, kind, src, dst, origin, scope):
-  op = Op(op_id, kind, (src,), (dst,), "unpack" if kind == "UNPACK" else None, UNPACK if kind == "UNPACK" else PACK, origin, scope)
-  return replace(op, arg=_unpack_plan(op) if kind == "UNPACK" else pack_plan(src, dst))
-
-def _spill_join(p, op, ref_ids, op_ids):
-  end = ProgramIndex(p.ops).end_ops[op.arg.opener]
-  slot = max(range(len(end.dst)), key=lambda i: end.dst[i].faces)
-  x = end.dst[slot]
-  buf, ops = replace(x, id=next(ref_ids), space="L1", offset=val(0), scope=end.scope, depth=None), []
-  for o in p.ops:
-    if o.kind not in ("ELSE", "END") or o.arg.opener != end.arg.opener: ops.append(o); continue
-    arm = o.arg.opener if o.kind == "ELSE" else ~o.arg.opener
-    ops += [_spill_op(next(op_ids), "PACK", o.src[slot], buf, o.origin, o.scope + (arm,)),
-            replace(o, src=o.src[:slot] + o.src[slot + 1:], dst=o.dst[:slot] + o.dst[slot + 1:])]
-    if o is end: ops.append(_spill_op(next(op_ids), "UNPACK", buf, x, o.origin, o.scope))
-  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf} across branch join"
-  return replace(p, ops=tuple(ops), scratch=(*p.scratch, buf), lowering_notes=(*p.lowering_notes, note)), set()
-
-def _spill(p, x, ref_ids, op_ids):
-  buf, idx = replace(x, id=next(ref_ids), space="L1", offset=val(0), scope=x.scope, depth=None), ProgramIndex(p.ops)
-  definition = next(o.id for o in p.ops if any(v.id == x.id for v in o.dst))
-  before, replacements = {}, {}
-  for user in idx.users[x.id]:
-    scope = user.scope + ((user.arg.opener if user.kind == "ELSE" or user.arg.opener in idx.loops else ~user.arg.opener,)
-                          if user.kind in ("ELSE", "END") else ())
-    anchor = user.id
-    if user.kind == "FPU":
-      src_ids = {s.id for s in user.src if s.space in ("A", "B")}
-      anchor = min((o.id for o in p.ops if o.scope == user.scope and o.kind == "UNPACK" and o.dst and o.dst[0].id in src_ids),
-                   key=idx.pos.__getitem__, default=user.id)
-    replacements[user.id] = before.setdefault(anchor, replace(x, id=next(ref_ids), offset=val(0), scope=scope))
-  ops = []
-  for o in p.ops:
-    if (y := before.get(o.id)) is not None: ops.append(_spill_op(next(op_ids), "UNPACK", buf, y, o.origin, y.scope))
-    if (y := replacements.get(o.id)) is not None:
-      ref_map = {id(v): (y if v is x else replace(v, id=y.id, scope=y.scope)) for v in o.src if v.id == x.id}
-      o = replace(o, src=tuple(ref_map.get(id(v), v) for v in o.src), arg=_remap_plan(o.arg, ref_map))
-    ops.append(o)
-    if o.id == definition: ops.append(_spill_op(next(op_ids), "PACK", x, buf, o.origin, x.scope))
-  note = f"auto-spilled {x} ({x.faces} face{'s' if x.faces != 1 else ''}) to L1 {buf}"
-  return replace(p, ops=tuple(ops), lowering_notes=(*p.lowering_notes, note)), {y.id for y in before.values()}
-
 def place(p):
-  reloads: set[int] = set()
-  ref_ids = count(max((x.id for x in (*p.inputs, *p.outputs, *p.scratch, *(v for o in p.ops for v in (*o.src, *o.dst)))), default=-1) + 1)
-  op_ids = count(max((o.id for o in p.ops), default=-1) + 1)
-  while True:
-    ops, groups = _coalesce(p)
-    try: slots = _allocate(p, ops, groups); break
-    except _DstOverflow as overflow:
-      op, victim = _spill_target(overflow, groups, reloads)
-      p, added = _spill_join(p, op, ref_ids, op_ids) if victim is None else _spill(p, victim, ref_ids, op_ids)
-      reloads |= added
+  ops, groups = _coalesce(p)
+  slots = _allocate(p, ops, groups)
   for i, o in enumerate(ops):
     if isinstance(o.arg, PackPlan) and o.dst[0].row_major:
       if (x := o.src[0]).offset.op != "const": raise ValueError("dynamic Dst indexing")

@@ -152,7 +152,6 @@ def format_program(p, *, color: bool = True) -> str:
       lines.extend([l for o in stream if (l := _fmt_op(p, o, color=color, show_role=False)) is not None] or [c("  (idle)", "BLACK")])
     return "\n".join(lines)
   lines.extend(l for o in p.ops if (l := _fmt_op(p, o, color=color, show_role=True)) is not None)
-  lines.extend(c(f"  note: {n}", "YELLOW") for n in p.lowering_notes)
   if p.notes:
     for o in p.ops:
       if o.kind == "RANGE" and (parts := [(ROLES[r], "; ".join(ns[o.id])) for r, ns in enumerate(p.notes) if o.id in ns]):
