@@ -11,7 +11,7 @@ The DSL actually just traces Python ops into a 12-op IR (`DMA`, `COMM`, `SCALAR`
 There are four important tools that help with hillclimbing massively:
 
 ### formalization vs tensor spec
-When you write or bring up a new model or training loop, write the spec of the model in normal Tensor language (backed by Tinygrad via `bh.verify.Tensor` / `bh.verify.nn` / `bh.verify.function`). `bh.verify` lifts either 1 kernel or your entire model graph into symbolic expressions and proves pure-symbolic math equivalence (using Lean 4) against the Tensor spec to catch indexing bugs, wrong masks, or wrong reductions before you ever touch a card.
+When you write or bring up a new model or training loop, write the spec of the model in normal Tensor language (backed by Tinygrad via `bh.verify.Tensor` / `bh.verify.nn` / `bh.verify.function`). For supported kernels and captured queues, Lean interprets the normalized tensor DAG and the value operations of Stage 4 and proves pointwise equality. `bh.verify.check` also checks safety. Run `.precision()` separately to audit hardware precision and hazards.
 
 ```python
 import tinybh as bh
@@ -22,7 +22,9 @@ bh.verify.check(activate, lambda x: x.silu(), x)                # returns True, 
 bh.verify.check(bwd, lambda x: (x * x).sum().gradient(x)[0], x) # backward kernels via normal tinygrad .gradient()
 ```
 
-For primitives not yet lifted by `tinybh.verify` (e.g. `while_loop` scalar recurrences), verify on silicon against NumPy/PyTorch under `flock /tmp/tt-device.lock`.
+If the default proof fails, write the proof alongside the kernel. `task = bh.verify.obligation(kernel, ref, *specs)` checks safety and freezes the actual Stage 4 program and Tensor spec. `task.emit("/tmp/myproof")` generates `Problem.lean` and a starter `Proof.lean`. Edit only the proof: supply the inverse map, lemmas and `theorem certificate : Obligation`. Run `bh.verify.check(kernel, ref, *specs, proof="/tmp/myproof/Proof.lean")` to recheck against the current program. Keep the reference fixed during optimization, and return all mutated inputs from captured queues. See `examples/proofs/loss.lean` for composing two launches and `docs/tools/verify.md` for the reusable lemmas. Build via `cd lean && lake build`; checking submitted files requires `bwrap`.
+
+For primitives not yet supported by `tinybh.verify` (e.g. `while_loop` scalar recurrences), verify on silicon against NumPy/PyTorch under `flock /tmp/tt-device.lock`.
 
 ### no-device fast sim
 The simulator encoder uses BHGRAPH7. Cycle predictions require retrained P150 weights in `tinybh/sim/data/p150_bhgraph7.bin`.
@@ -128,7 +130,6 @@ for i in range(n_tokens):
 # Inspect after running (live or under NULL=1):
 print(model.decode.precision())
 model.decode.cycles()
-bh.verify.check(model.decode, ref_model)
 ```
 
 ### 2. worker coordinates, parameters, and control flow

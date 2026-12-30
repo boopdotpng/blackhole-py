@@ -48,6 +48,16 @@ abbrev TileFn (R : Type) := Nat → Nat → Nat → R
 
 def sliceTile {R : Type} (fn : TileFn R) (off : Nat) (pitch : Nat := 1) : TileFn R := fun f r c => fn (off + f * pitch) r c
 def sliceTile2D {R : Type} (fn : TileFn R) (off rowFaces rowPitch : Nat) : TileFn R := fun f r c => fn (off + (f / rowFaces) * rowPitch + f % rowFaces) r c
+
+-- A contiguous store returns a new version. Only the written faces change;
+-- untouched locations keep their previous (possibly unknown) values.
+def patchTile {R : Type} (old : TileFn R) (off count : Nat) (value : TileFn R) : TileFn R :=
+  fun f r c => if off ≤ f ∧ f < off + count then value (f - off) r c else old f r c
+
+theorem sliceTile_patchTile {R : Type} (old value : TileFn R) (off count f r c : Nat) (hf : f < count) :
+    sliceTile (patchTile old off count value) off 1 f r c = value f r c := by
+  simp [sliceTile, patchTile, hf]
+
 def unpackTranspose {R : Type} (fn : TileFn R) : TileFn R := fun f r c => fn f c r
 
 def fpuMma {R : Type} [BHField R] (acc b a : TileFn R) (aFaces : Nat) : TileFn R :=
@@ -120,10 +130,36 @@ def loopFold {α : Type} (init : α) (step : Nat → α → α) : Nat → α
   | 0     => init
   | n + 1 => step n (loopFold init step n)
 
+@[simp] theorem loopFold_id {α : Type} (init : α) (n : Nat) :
+    loopFold init (fun _ acc => acc) n = init := by
+  induction n with | zero => rfl | succ n ih => exact ih
+
 theorem loopFold_congr {α : Type} {init1 init2 : α} {step1 step2 : Nat → α → α} (n : Nat)
     (hinit : init1 = init2) (hstep : ∀ k s, k < n → step1 k s = step2 k s) :
     loopFold init1 step1 n = loopFold init2 step2 n := by
   induction n with | zero => exact hinit | succ n ih => simp only [loopFold]; rw [ih (fun k s hk => hstep k s (Nat.lt_succ_of_lt hk)), hstep n _ (Nat.lt_succ_self n)]
+
+-- Close a loop that fills a scratch tile one contiguous group at a time.
+-- This also covers zero iterations and a trailing region left untouched.
+theorem loopFold_patchTile {R : Type} (n width : Nat) (init : TileFn R) (value : Nat → TileFn R) :
+    loopFold init (fun k acc => patchTile acc (k * width) width (value k)) n =
+      fun f r c => if f < n * width then value (f / width) (f % width) r c else init f r c := by
+  induction n with
+  | zero => simp [loopFold]
+  | succ n ih =>
+    funext f r c
+    rw [loopFold, ih, patchTile]
+    rw [Nat.succ_mul]
+    by_cases h : n * width ≤ f ∧ f < n * width + width
+    · have hd : f / width = n := Nat.div_eq_of_lt_le h.1 (by rw [Nat.succ_mul]; exact h.2)
+      have hm : f % width = f - n * width := by rw [Nat.mod_eq_sub_div_mul, hd, Nat.mul_comm]
+      rw [ite_eq_left h, ite_eq_left h.2, hd, hm]
+    · rw [ite_eq_right h]; simp only [show f < n * width + width ↔ f < n * width by omega]
+
+theorem loopFold_patchFace {R : Type} (n : Nat) (init : TileFn R) (value : Nat → TileFn R) :
+    loopFold init (fun k acc => patchTile acc k 1 (value k)) n =
+      fun f r c => if f < n then value f 0 r c else init f r c := by
+  simpa [Nat.mod_one] using loopFold_patchTile n 1 init value
 
 theorem loopFold_add {R : Type} [BHField R] (n : Nat) (init : TileFn R) (delta : Nat → TileFn R) :
     ∀ f r c, loopFold init (fun k acc f r c => add (acc f r c) (delta k f r c)) n f r c = add (init f r c) (sumN n fun k => delta k f r c) := by
@@ -152,31 +188,16 @@ theorem loopFold_fpuMma_zero {R : Type} [BHField R] (n : Nat) (b a : Nat → Til
       sumN n (fun k => sumN 16 fun kk => mul (b k (if af > 1 then f / af else f) r kk) (a k (if af > 1 then f % af else 0) kk c)) :=
   loopFold_add_zero n _
 
-theorem loopFold_l1_acc {R : Type} [BHField R] (n : Nat) (delta : Nat → TileFn R) :
-    ∀ f r c, loopFold (fun _ _ _ => (zero : R)) (fun k acc f r c => if 0 < k then add (acc f r c) (delta k f r c) else delta k f r c) n f r c =
-      sumN n (fun k => delta k f r c) := by
+-- The first pack overwrites arbitrary scratch. A zero-trip loop preserves it.
+theorem loopFold_l1_acc {R : Type} [BHField R] (n : Nat) (init : TileFn R) (delta : Nat → TileFn R) :
+    ∀ f r c, loopFold init (fun k acc f r c => if 0 < k then add (acc f r c) (delta k f r c) else delta k f r c) n f r c =
+      if n = 0 then init f r c else sumN n (fun k => delta k f r c) := by
   induction n with
-  | zero => intro f r c; simp [loopFold, sumN]
+  | zero => intros; rfl
   | succ k ih =>
     intro f r c
-    cases k with
-    | zero => simp [loopFold, sumN, zero_add]
-    | succ m =>
-      rw [loopFold, sumN]
-      have hpos : 0 < m + 1 := Nat.succ_pos m
-      simp only [hpos, ↓reduceIte, ih f r c]
-
-theorem loopFold_l1_acc_ne {R : Type} [BHField R] (n : Nat) (delta : Nat → TileFn R) :
-    ∀ f r c, loopFold (fun _ _ _ => (zero : R)) (fun k acc f r c => if k ≠ 0 then add (acc f r c) (delta k f r c) else delta k f r c) n f r c =
-      sumN n (fun k => delta k f r c) := by
-  intro f r c
-  rw [loopFold_congr (step2 := fun k acc f r c => if 0 < k then add (acc f r c) (delta k f r c) else delta k f r c) n rfl
-        (fun k _ _ => by
-          funext _ _ _
-          by_cases hk : k = 0
-          · subst hk; simp
-          · have h2 : 0 < k := Nat.pos_of_ne_zero hk; simp [hk, h2])]
-  exact loopFold_l1_acc n delta f r c
+    rw [loopFold, ih]
+    cases k <;> simp [sumN, zero_add]
 
 theorem loopFold_prod2 {α β : Type} (init1 : α) (init2 : β) (step1 : Nat → α → α) (step2 : Nat → β → β) (n : Nat) :
     loopFold (init1, init2) (fun k (st : α × β) => (step1 k st.1, step2 k st.2)) n = (loopFold init1 step1 n, loopFold init2 step2 n) := by
@@ -284,15 +305,58 @@ theorem writes_disjoint_of_bijection {R : Type} (w : MultiWrites R) (wit : Write
   exact ⟨h1.2.2.1.symm.trans h2.2.2.1, h1.2.2.2.1.symm.trans h2.2.2.2.1,
          h1.2.2.2.2.1.symm.trans h2.2.2.2.2.1, h1.2.2.2.2.2.symm.trans h2.2.2.2.2.2⟩
 
--- A fresh output has no fallback value. Require the inverse witness to cover every face.
-def evalMultiOut {R : Type} (w : MultiWrites R) (wit : WriteWitness) (_h : ValidBijection w wit)
-    (_total : wit.hit = fun _ => true) (coords : List Nat) : R :=
+-- The generated obligation requires ValidBijection for both output kinds and
+-- total coverage for fresh outputs. These functions only perform the lookup.
+def evalMultiOut {R : Type} (w : MultiWrites R) (wit : WriteWitness) (coords : List Nat) : R :=
   let (f, r, c) := logicalToFace w.outLayout coords
   w.writeVal (wit.invStmt f) (wit.invCid f) (wit.invI f) (wit.invLf f) r c
 
-def evalPartialOut {R : Type} (w : MultiWrites R) (wit : WriteWitness) (_h : ValidBijection w wit) (fallback : TileFn R) (coords : List Nat) : R :=
+def evalPartialOut {R : Type} (w : MultiWrites R) (wit : WriteWitness) (fallback : TileFn R) (coords : List Nat) : R :=
   let (f, r, c) := logicalToFace w.outLayout coords
   if wit.hit f then w.writeVal (wit.invStmt f) (wit.invCid f) (wit.invI f) (wit.invLf f) r c else fallback f r c
+
+-- Read-after-write and frame rules for disjoint updates. The caller need only
+-- reason about the forward program, not how its inverse witness was chosen.
+theorem evalPartialOut_written {R : Type} {w : MultiWrites R} {wit : WriteWitness}
+    (valid : ValidBijection w wit) (old : TileFn R) (coords : List Nat)
+    (s cid i lf r c : Nat) (hs : s < w.numStmts) (hc : cid < w.cores)
+    (hi : i < w.trips s cid) (ha : w.active s cid i = true) (hl : lf < w.localFaces s)
+    (atFace : logicalToFace w.outLayout coords = (w.writeOff s cid i + lf, r, c)) :
+    evalPartialOut w wit old coords = w.writeVal s cid i lf r c := by
+  obtain ⟨_, hit, stmt, worker, trip, localFace⟩ := valid.2 s cid i lf hs hc hi ha hl
+  simp only [evalPartialOut, atFace, hit, ↓reduceIte, stmt, worker, trip, localFace]
+
+theorem evalPartialOut_untouched {R : Type} {w : MultiWrites R} {wit : WriteWitness}
+    (valid : ValidBijection w wit) (old : TileFn R) (coords : List Nat)
+    (f r c : Nat) (atFace : logicalToFace w.outLayout coords = (f, r, c))
+    (hf : f < w.outLayout.totalFaces)
+    (untouched : ∀ s cid i lf, s < w.numStmts → cid < w.cores → i < w.trips s cid →
+      w.active s cid i = true → lf < w.localFaces s → w.writeOff s cid i + lf ≠ f) :
+    evalPartialOut w wit old coords = old f r c := by
+  have miss : wit.hit f ≠ true := by
+    intro h
+    obtain ⟨hs, hc, hi, ha, hl, he⟩ := valid.1 f hf h
+    exact untouched _ _ _ _ hs hc hi ha hl he
+  simp only [evalPartialOut, atFace, ite_eq_right miss]
+
+-- Author-supplied inverse maps are proof hints, not choices of semantics.
+-- Even the set of replaced faces is fixed by the program.
+theorem evalPartialOut_unique {R : Type} {w : MultiWrites R} {a b : WriteWitness}
+    (ha : ValidBijection w a) (hb : ValidBijection w b) (old : TileFn R) (coords : List Nat)
+    (hf : (logicalToFace w.outLayout coords).1 < w.outLayout.totalFaces) :
+    evalPartialOut w a old coords = evalPartialOut w b old coords := by
+  obtain ⟨f, r, c, h⟩ : ∃ f r c, logicalToFace w.outLayout coords = (f, r, c) :=
+    ⟨_, _, _, rfl⟩
+  rw [h] at hf
+  by_cases e : a.hit f = true
+  · obtain ⟨hs, hc, hi, active, hl, he⟩ := ha.1 f hf e
+    have loc := h.trans (congrArg (fun x => (x, r, c)) he.symm)
+    exact (evalPartialOut_written ha old coords _ _ _ _ _ _ hs hc hi active hl loc).trans
+      (evalPartialOut_written hb old coords _ _ _ _ _ _ hs hc hi active hl loc).symm
+  · have absent := fun s cid i lf hs hc hi active hl (he : w.writeOff s cid i + lf = f) =>
+      e (he ▸ (ha.2 s cid i lf hs hc hi active hl).2.1)
+    exact (evalPartialOut_untouched ha old coords f r c h hf absent).trans
+      (evalPartialOut_untouched hb old coords f r c h hf absent).symm
 
 theorem validBijection_of_decidable {R : Type} (w : MultiWrites R) (wit : WriteWitness)
     (h1 : (List.range w.outLayout.totalFaces).all (fun f =>

@@ -1,10 +1,10 @@
 name = "blackhole"
 version = "0.1.0"
-defaultTargets = ["bh_check"]
+defaultTargets = ["bh_cert"]
 
 [[lean_lib]]
 name = "Blackhole"
 
 [[lean_exe]]
-name = "bh_check"
-root = "Main"
+name = "bh_cert"
+root = "Certificate"

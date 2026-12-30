@@ -171,7 +171,10 @@ def _check_bounds(p: KernelProgram, coords: list[tuple[int, int, int]], by_id: d
       return extract_c(pred.src[0], idxb, rbnds, env, not neg, d - 1)
     if not neg and pred.op == "and": return extract_c(pred.src[0], idxb, rbnds, env, False, d - 1) + extract_c(pred.src[1], idxb, rbnds, env, False, d - 1)
     if len(pred.src) != 2 or not (a := eval_iv(pred.src[0], idxb, rbnds, env, d - 1)) or not (b := eval_iv(pred.src[1], idxb, rbnds, env, d - 1)): return []
-    if pred.op == "slt": return [(pred.src[0], b[0], a[1]), (pred.src[1], b[0], a[1])] if neg else [(pred.src[0], a[0], b[1] - 1), (pred.src[1], a[0] + 1, b[1])]
+    if pred.op == "slt":
+      if neg: return [(pred.src[0], b[0], a[1]), (pred.src[1], b[0], a[1])]
+      step = pred.src[0].src[1].arg if pred.src[0].op == "mul" and pred.src[0].src[1].op == "const" and pred.src[0].src[1].arg > 0 else 1
+      return [(pred.src[0], a[0], ((b[1] - 1) // step) * step), (pred.src[1], a[0] + 1, b[1])]
     if (pred.op == "eq" and not neg) or (pred.op == "ne" and neg):
       out = [(pred.src[0], b[0], b[1]), (pred.src[1], a[0], a[1])]
       if not neg and b == (0, 0) and pred.src[0].op == "div" and (dv := eval_iv(pred.src[0].src[1], idxb, rbnds, env, d - 1)):

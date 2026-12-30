@@ -1,22 +1,30 @@
-"""Phase 3b end-to-end Lean 4 functional equivalence tests (ZERO trust in lift.py / egraph.py / tg.py rewrites)."""
+"""Offline Lean proofs comparing Stage 4 programs with tinygrad reference graphs."""
 from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
 import tinybh as bh
 from tinybh import dtypes
 from tinybh.verify.lean_equiv import (
-  build_equiv_lean_source,
   check_2card_equiv_lean,
   check_equiv_lean,
   check_layers_equiv_lean,
   check_queue_equiv_lean,
   lean_available,
-  run_lean_proof,
 )
+from tinybh.verify.proof import ProofTask
 from tinygrad import Tensor
 
 
 class TestLeanEquiv:
+  def test_scalar_laws_have_a_nontrivial_model(self):
+    problem = """import Blackhole.Equiv
+open Blackhole.Equiv
+def Obligation : Prop := ∃ s : BHField Rat, s.zero ≠ s.one ∧ s.negInf ≠ s.zero
+"""
+    assert ProofTask(problem, Path(__file__).with_name("ScalarModel.lean").read_text()).check()
+
   def test_sharded_elementwise_add_one(self):
     @bh.kernel(cores=4)
     def add_one(g, x):
@@ -172,6 +180,67 @@ class TestLeanEquiv:
       lambda a, wt: a + (a * ((a * a).sum(-1, keepdim=True) * (1.0 / 16.0) + 1e-5).rsqrt() * wt).silu(),
     ) is True
 
+  def test_queue_uses_returned_buffers_and_every_output_slot(self):
+    @bh.kernel(cores=1)
+    def fork(g, x):
+      t = x.read()
+      return (t + 1.0).dram(dtypes.f32), (t * 2.0).dram(dtypes.f32)
+
+    @bh.kernel(cores=1)
+    def inc(g, x):
+      return (x.read() + 1.0).dram(dtypes.f32)
+
+    def graph(x):
+      a, b = fork(x)
+      return inc(b), a
+
+    q = bh.Queue.capture(graph, bh.Buffer((16, 16), dtypes.f32), stage="streams")
+    assert check_queue_equiv_lean(q, lambda x: (x * 2 + 1, x + 1))
+    with pytest.raises(ValueError, match="expected 2 outputs"):
+      check_queue_equiv_lean(q, lambda x: x * 2 + 1)
+    with pytest.raises(ValueError, match="expected 2 outputs"):
+      check_queue_equiv_lean(q, lambda x: (x * 2 + 1, x + 1, x))
+    with pytest.raises(ValueError, match="LEAN_EQUIV FAILED"):
+      check_queue_equiv_lean(q, lambda x: (x * 2 + 1, x * 2 + 1))
+
+    with bh.Context(NULL=1):
+      x = bh.Buffer.empty((16, 16), dtype=dtypes.f32)
+      compiled = bh.Queue.capture(graph, x).compile()
+      assert bh.verify.check(compiled, lambda t: (t * 2 + 1, t + 1))
+
+    q.cpu_call(None, 0)
+    with pytest.raises(NotImplementedError, match="cpu_call"):
+      check_queue_equiv_lean(q, lambda x: (x * 2 + 1, x + 1))
+
+  def test_two_carries_and_reordered_function_args(self):
+    @bh.kernel(cores=1)
+    def diff(g, x, y):
+      a, b = bh.zeros((16, 16)), bh.zeros((16, 16))
+      for k, s in g.loop(2, carry=dict(a=a, b=b)):
+        s.next(a=s.a + x[k].read(), b=s.b + y[k].read())
+      return (s.a - s.b).dram(dtypes.f32)
+
+    @bh.verify.function
+    def ref(y, x):
+      return x.sum(0) - y.sum(0)
+
+    x, y = (bh.Buffer((2, 16, 16), dtypes.f32) for _ in range(2))
+    assert check_equiv_lean(diff, lambda a, b: ref(b, a), x, y)
+
+  def test_small_literal_and_function_binding(self):
+    @bh.kernel(cores=1)
+    def epsilon(g, x):
+      return (x.read() + 1e-12).dram(dtypes.f32)
+
+    @bh.verify.function
+    def ref(t):
+      return t + 1e-12
+
+    x = bh.Buffer((16, 16), dtypes.f32)
+    assert check_equiv_lean(epsilon, ref, x)
+    with pytest.raises(ValueError, match="LEAN_EQUIV FAILED"):
+      check_equiv_lean(epsilon, lambda t: t, x)
+
   def test_arbitrary_n_layer_model_composition(self):
     """Prove 1-layer residual RMSNorm kernel AND lift to arbitrary N layers via Lean `runLayers_congr`."""
     @bh.kernel(cores=4)
@@ -194,29 +263,25 @@ class TestLeanEquiv:
 
   def test_online_softmax_and_cross_layer_fusion_theorems(self):
     """Verify arbitrary-T FlashAttention online softmax and shifted cross-layer model composition in Lean."""
-    src = """import Blackhole.Equiv
+    problem = """import Blackhole.Equiv
 open Blackhole.Equiv BHField
 
-theorem flash_attn_arbitrary_T {R : Type} [BHField R]
-    (nb B : Nat) (scores vals : Nat → R) :
+def Obligation : Prop :=
+  (∀ {R : Type} [BHField R] (nb B : Nat) (scores vals : Nat → R),
     let (_, l, o) := onlineSoftmaxBlockRun B scores vals nb
     let m := maxN (nb * B) scores
     div o l =
       div (sumN (nb * B) (fun k => mul (exp (sub (scores k) m)) (vals k)))
-          (sumN (nb * B) (fun k => exp (sub (scores k) m))) :=
-  onlineSoftmaxBlock_equiv nb B scores vals
-
-theorem model_cross_layer_fusion {S W : Type}
-    (head body : W → S → S) (w0 : W) (ws : List W) (x : S) :
+          (sumN (nb * B) (fun k => exp (sub (scores k) m)))) ∧
+  (∀ {S W : Type} (head body : W → S → S) (w0 : W) (ws : List W) (x : S),
     runShiftedLayers head body w0 ws (head w0 x) =
-    runLayers (fun w s => body w (head w s)) (w0 :: ws) x :=
-  shifted_layers_equiv head body w0 ws x
-
-#print axioms flash_attn_arbitrary_T
-#print axioms model_cross_layer_fusion
+    runLayers (fun w s => body w (head w s)) (w0 :: ws) x)
 """
-    assert set(run_lean_proof(src, theorem_name="flash_attn_arbitrary_T")) <= {"propext", "Quot.sound"}
-    assert set(run_lean_proof(src, theorem_name="model_cross_layer_fusion")) <= {"propext", "Quot.sound"}
+    proof = """import Problem
+open Blackhole.Equiv BHField
+theorem certificate : Obligation := ⟨@onlineSoftmaxBlock_equiv, @shifted_layers_equiv⟩
+"""
+    assert ProofTask(problem, proof).check()
 
   def test_negative_rejects_wrong_math_overlapping_writes_and_sorry(self):
     @bh.kernel(cores=4)
@@ -242,15 +307,29 @@ theorem model_cross_layer_fusion {S W : Type}
       check_equiv_lean(overlapping_write, lambda t: t + 1.0, x)
 
     # Anti-sorry gate must reject any proof using `sorry`
-    bogus = """import Blackhole.Equiv
-open Blackhole.Equiv BHField
-theorem kernel_equiv : (1 : Nat) = 2 := by sorry
-#print axioms kernel_equiv
-"""
+    bogus = "import Problem\ntheorem certificate : Obligation := by sorry"
     with pytest.raises(ValueError, match="sorryAx"):
-      run_lean_proof(bogus, theorem_name="kernel_equiv")
+      ProofTask("import Blackhole.Equiv\ndef Obligation : Prop := (1 : Nat) = 2", bogus).check()
 
   # **** Unified `bh.verify.check` (Single Lean-Only Path) ****
+
+  def test_ideal_math_is_independent_of_precision(self, monkeypatch):
+    @bh.kernel(cores=1)
+    def fast_silu(g, x):
+      return x.read().silu(fast=True).dram(dtypes.f32)
+
+    @bh.kernel(cores=1)
+    def fp16_acc(g, x):
+      acc = g.l1((1, 16, 16), dtypes.f16)
+      for i in g.loop(2):
+        x[i].read().pack(to=acc, add=i > 0, round=True)
+      out = g.dram(acc)
+      out[...] = acc
+      return out
+
+    monkeypatch.setattr(bh.verify.precision, "_analyze_kernel", lambda *a, **kw: pytest.fail("unexpected precision audit"))
+    assert bh.verify.check(fast_silu, lambda x: x.silu(), bh.Buffer((1, 16, 16)))
+    assert bh.verify.check(fp16_acc, lambda x: x.sum(axis=0), bh.Buffer((2, 1, 16, 16)))
 
   def test_unified_verify_check_lean_only(self):
     assert lean_available() is True

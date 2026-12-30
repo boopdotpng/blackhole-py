@@ -125,7 +125,7 @@ def test_sfpu_fast_stoch_lut6_fpu_red():
     assert rep.bits_off == 0.0 and any(o.kind.startswith("gmpool") for o in rep.ops) and any(o.kind.startswith("sum_rows") for o in rep.ops)
 
 
-def test_queue_offline_precision_and_verify_gates():
+def test_queue_offline_precision_and_report_checks():
   @bh.kernel(cores=1)
   def prod_out(g, x, *, out_dt): return _to_dram(g, x.read().silu().pack(out_dt))
   def step(x):
@@ -137,14 +137,15 @@ def test_queue_offline_precision_and_verify_gates():
   assert "x2" in str(grep) and "test_precision.py:" in str(grep) and "pack f32->bf16 (intermediate)" in grep.format(verbose=True)
 
   fast_silu = bh.kernel(lambda g, x: _to_dram(g, x.read().silu(fast=True).pack(dtypes.f32)), cores=1)
-  assert bh.verify.check(fast_silu, lambda x: x.silu(), _TILE)
-  with pytest.raises(ValueError, match="PRECISION"): bh.verify.check(fast_silu, lambda x: x.silu(), _TILE, max_bits_off=1.0)
+  assert fast_silu.precision(_TILE).check()
+  with pytest.raises(ValueError, match="PRECISION"): fast_silu.precision(_TILE).check(max_bits_off=1.0)
+  with pytest.raises(ValueError, match="PRECISION"): grep.check(max_bits_off=1.0)
 
   x2 = bh.Buffer((2, 1, 16, 16))
   fp16_acc = _l1_acc_k.specialize(acc_dt=dtypes.f16, slabs=2)
   with pytest.raises(ValueError, match="HAZARD.*fp16_l1_acc_underflow_saturate"):
-    bh.verify.check(fp16_acc, lambda x: x.sum(axis=0), x2)
-  assert bh.verify.check(fp16_acc, lambda x: x.sum(axis=0), x2, allow_hazards=True)
+    fp16_acc.precision(x2).check()
+  assert fp16_acc.precision(x2).check(allow_hazards=True)
 
   relu6_k = bh.kernel(lambda g, x: _to_dram(g, x.read().pack(dtypes.bf16, relu=6.0)), cores=1)
   assert "pack_relu_thresh_bf16" in {q.code for q in bh.verify.precision.analyze(relu6_k, _TILE).quirks}

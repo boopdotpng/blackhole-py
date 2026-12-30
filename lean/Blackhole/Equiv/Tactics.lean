@@ -4,7 +4,7 @@
 import Lean
 import Blackhole.Equiv.Scalar
 import Blackhole.Equiv.TensorSpec
-import Blackhole.Equiv.KernelMath
+import Blackhole.Equiv.Lemmas
 
 namespace Blackhole.Equiv
 open BHField Lean Elab Tactic
@@ -130,7 +130,7 @@ macro "bh_simp_loops" : tactic =>
     loopFold_prod2, loopFold_prod2_fpuMma, loopFold_prod2_add,
     loopFold_fpuMma_zero, loopFold_fpuMma_fn, loopFold_fpuMma,
     loopFold_add_zero, loopFold_add_fn, loopFold_add, loopFold_max,
-    loopFold_l1_acc, loopFold_l1_acc_ne]))
+    loopFold_l1_acc, loopFold_patchTile]))
 
 macro "bh_unfold" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
   `(tactic|
@@ -144,8 +144,8 @@ macro "bh_unfold" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
       commGather, packMask, packRelu, packReluThresh, swapCard,
       TileLayout.totalFaces, shardStart, shardInvCid, shardInvI,
       loopFold_prod2, loopFold_prod2_fpuMma, loopFold_prod2_add, loopFold_fpuMma_zero, loopFold_fpuMma_fn, loopFold_fpuMma,
-      loopFold_add_zero, loopFold_add_fn, loopFold_add, loopFold_max, loopFold_l1_acc, loopFold_l1_acc_ne,
-      sumN_one, maxN_one, silu, gelu, sigmoid, exp, BHField.sub, BHField.div, rsqrt, relu, BHField.abs, BHField.min,
+      loopFold_add_zero, loopFold_add_fn, loopFold_add, loopFold_max, loopFold_l1_acc, loopFold_patchTile, patchTile,
+      sumN_one, maxN_one, silu, gelu, sigmoid, exp, log2e, BHField.sub, BHField.div, rsqrt, relu, BHField.abs, BHField.min,
       zero_add, add_zero, one_mul, mul_one, zero_mul, mul_zero, ofRat_zero, ofRat_one, if_same, mul_neg, neg_mul,
       Nat.mod_one, Nat.div_one])
 
@@ -158,5 +158,48 @@ macro "bh_finish" : tactic =>
       Nat.add_zero, Nat.zero_add, Nat.mul_one, Nat.one_mul, Nat.mul_zero, Nat.zero_mul]
     try simp (discharger := omega) only [Int.ofNat_inj, decide_eq_true_eq, sumN_ite_eq, sumN_ite_eq_symm, sumN_const_mul_inv]
     first | done | bh_close)))
+
+open Stage
+
+theorem idx_pos (p : Prop) [Decidable p] : 0 < (if p then (1:Nat) else 0) ↔ p := by split <;> simp_all
+
+macro "bh_stage" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| simp [$xs,*, WriteWitness.blocks, Stage.writes, stmtAt, Stage.run, input, workerInput, instr, scratchInstr, branch, guardWrite, nest, rangeOp,
+    recur, carry, pair, put, readRef, Plan.eval, Lane.eval, loopFold_one, idx_pos, Idx.eval, Point.atLoop, List.getD,
+    TileLayout.totalFaces])
+
+theorem idx_zero (p : Prop) [Decidable p] : ((if p then (1:Nat) else 0) = 0) ↔ ¬p := by split <;> simp_all
+macro "bh_writes" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (
+    intros
+    constructor <;> intros
+    all_goals simp +zetaDelta [$xs,*, WriteWitness.blocks, Stage.writes, stmtAt, Stage.run, input, workerInput, instr, scratchInstr, branch, guardWrite, nest,
+      rangeOp, recur, carry, pair, put, readRef, Plan.eval, Lane.eval, Nat.mod_one, decide_eq_true_eq,
+      idx_zero, Idx.eval, Point.atLoop, shardInvCid, shardInvI, List.getD, TileLayout.totalFaces] at *
+    all_goals first | omega | grind))
+
+-- Match the recurrence by definitional equality before applying the block theorem.
+theorem recogniseSoftmax {R : Type} [BHField R] (sc v : Nat → TileFn R) (n : Nat) :
+    loopFold ((fun _ _ _ => (negInf : R)), (fun _ _ _ => (zero : R)), (fun _ _ _ => (zero : R)))
+      (fun k (st : TileFn R × TileFn R × TileFn R) =>
+        let m := fun f r c => BHField.max (st.1 f r c) (sfpuRowReduce .max (sc k) f r c)
+        let alpha := fun f r c => exp (sub (st.1 f r c) (m f r c))
+        let prob := fun f r c => exp (sub (sc k f r c) (m f r c))
+        (m, fun f r c => add (mul (st.2.1 f r c) (alpha f r c)) (sfpuRowReduce .add prob f r c),
+         fpuMma (fun f r c => mul (st.2.2 f r c) (alpha f r c)) prob (v k) 1)) n =
+    loopFold ((fun _ _ _ => (negInf : R)), (fun _ _ _ => (zero : R)), (fun _ _ _ => (zero : R)))
+      (onlineSoftmaxStepTile sc v) n := rfl
+
+macro "bh_reduce" "[" spec:Lean.Parser.Tactic.simpLemma "]" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (
+    intros
+    try simp (discharger := decide) only [evalTensor, $spec, bcastCoords, listSet, listInsert, flatIndex_unflatIndex]
+    all_goals bh_stage [evalMultiOut, evalPartialOut, $xs,*]
+    all_goals try simp only [loopFold_patchFace, loopFold_patchTile]
+    all_goals try (simp only [evalUnary, evalBinary, recogniseSoftmax]; rw [loopFold_onlineSoftmaxBlock])
+    all_goals bh_unfold [$spec]))
+
+macro "bh_equiv" "[" spec:Lean.Parser.Tactic.simpLemma "]" "[" xs:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (bh_reduce [$spec] [$xs,*]; all_goals bh_finish))
 
 end Blackhole.Equiv

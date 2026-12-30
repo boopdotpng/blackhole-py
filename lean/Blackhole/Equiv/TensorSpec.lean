@@ -1,6 +1,6 @@
 /-
-  Side A — Trusted Semantics: Raw, un-rewritten tinygrad Tensor DAG (`RawTensor`)
-  and exact coordinate semantics (`evalTensor`).
+  Coordinate semantics for a normalized tinygrad Tensor DAG (`RawTensor`)
+  evaluated by `evalTensor`.
 -/
 import Blackhole.Equiv.Scalar
 
@@ -62,6 +62,7 @@ def bcastCoords (srcShape coords : List Nat) : List Nat :=
   (srcShape.zip (coords.drop (coords.length - srcShape.length))).map fun (s, c) => if s == 1 then 0 else c
 
 inductive RawTensor (R : Type) where
+  | arange
   | param   (slot : Nat) (shape : List Nat)
   | constR  (val : R) (shape : List Nat)
   | reshape (x : RawTensor R) (srcShape dstShape : List Nat)
@@ -74,8 +75,6 @@ inductive RawTensor (R : Type) where
   | unary   (op : UnaryOp) (x : RawTensor R)
   | binary  (op : BinaryOp) (a b : RawTensor R) (aShape bShape : List Nat)
   | reduce  (op : ReduceOp) (x : RawTensor R) (axis : Nat) (axisLen : Nat) (keepdim : Bool)
-  | whereLt (lhs rhs : List Nat → Int) (t f : RawTensor R)
-  | whereEq (lhs rhs : List Nat → Int) (t f : RawTensor R)
   | whereValLt (a b t f : RawTensor R) (aShape bShape tShape fShape : List Nat)
   | whereValEq (a b t f : RawTensor R) (aShape bShape tShape fShape : List Nat)
 
@@ -93,6 +92,7 @@ def inPadBounds : List Nat → List Nat → List Nat → Bool
   | _, _, _ => true
 
 def evalTensor {R : Type} [BHField R] (env : Nat → List Nat → R) : RawTensor R → List Nat → R
+  | .arange, coords => ofRat (coords.getD 0 0) 1
   | .param slot shape, coords => env slot [flatIndex shape coords]
   | .constR v _, _ => v
   | .reshape x srcShape dstShape, coords => evalTensor env x (unflatIndex srcShape (flatIndex dstShape coords))
@@ -111,8 +111,6 @@ def evalTensor {R : Type} [BHField R] (env : Nat → List Nat → R) : RawTensor
   | .reduce op x axis axisLen keepdim, coords =>
       let body (k : Nat) := evalTensor env x (if keepdim then listSet coords axis k else listInsert coords axis k)
       match op with | .add => sumN axisLen body | .max => maxN axisLen body
-  | .whereLt lhs rhs t f, coords => if decide (lhs coords < rhs coords) then evalTensor env t coords else evalTensor env f coords
-  | .whereEq lhs rhs t f, coords => if decide (lhs coords = rhs coords) then evalTensor env t coords else evalTensor env f coords
   | .whereValLt a b t f aS bS tS fS, coords =>
       if BHField.lt (evalTensor env a (bcastCoords aS coords)) (evalTensor env b (bcastCoords bS coords))
       then evalTensor env t (bcastCoords tS coords) else evalTensor env f (bcastCoords fS coords)

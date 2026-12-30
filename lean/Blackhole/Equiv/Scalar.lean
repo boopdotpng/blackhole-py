@@ -1,7 +1,5 @@
-/-
-  Ideal real-algebra axiomatization (`BHField`), finite reductions (`sumN`, `maxN`),
-  tiling / Fubini / online-softmax theorems — zero Mathlib, zero `sorry`s.
--/
+/- Abstract scalar laws for ideal algebraic equivalence. negInf is only a bottom
+   element for max. It has no absorbing arithmetic or logarithm laws. -/
 
 namespace Blackhole.Equiv
 
@@ -9,7 +7,6 @@ class BHField (R : Type) where
   zero   : R
   one    : R
   negInf : R
-  log2e  : R
   ofRat  : Int → Nat → R
   add    : R → R → R
   mul    : R → R → R
@@ -31,7 +28,6 @@ class BHField (R : Type) where
   add_assoc    : ∀ a b c : R, add (add a b) c = add a (add b c)
   add_zero     : ∀ a : R, add a zero = a
   add_neg      : ∀ a : R, add a (neg a) = zero
-  add_negInf   : ∀ a : R, add negInf a = negInf
   mul_comm     : ∀ a b : R, mul a b = mul b a
   mul_assoc    : ∀ a b c : R, mul (mul a b) c = mul a (mul b c)
   mul_one      : ∀ a : R, mul a one = a
@@ -39,24 +35,12 @@ class BHField (R : Type) where
   left_distrib : ∀ a b c : R, mul a (add b c) = add (mul a b) (mul a c)
   neg_mul      : ∀ a b : R, mul (neg a) b = neg (mul a b)
   neg_neg      : ∀ a : R, neg (neg a) = a
-  mul_log2e_negInf : mul log2e negInf = negInf
-  mul_recip    : ∀ a : R, a ≠ zero → mul a (recip a) = one
-  recip_recip  : ∀ a : R, recip (recip a) = a
-  recip_mul    : ∀ a b : R, recip (mul a b) = mul (recip a) (recip b)
-  recip_exp2   : ∀ a : R, recip (exp2 a) = exp2 (neg a)
   max_comm        : ∀ a b : R, max a b = max b a
   max_assoc       : ∀ a b c : R, max (max a b) c = max a (max b c)
   max_idem        : ∀ a : R, max a a = a
   max_negInf      : ∀ a : R, max negInf a = a
-  add_max_distrib : ∀ c a b : R, add c (max a b) = max (add c a) (add c b)
   exp2_zero   : exp2 zero = one
-  exp2_negInf : exp2 negInf = zero
   exp2_add    : ∀ a b : R, exp2 (add a b) = mul (exp2 a) (exp2 b)
-  exp2_log2   : ∀ a : R, exp2 (log2 a) = a
-  log2_exp2   : ∀ a : R, log2 (exp2 a) = a
-  log2_mul    : ∀ a b : R, log2 (mul a b) = add (log2 a) (log2 b)
-  log2_recip  : ∀ a : R, log2 (recip a) = neg (log2 a)
-  sqrt_sq     : ∀ a : R, mul (sqrt a) (sqrt a) = a
 
 namespace BHField
 
@@ -68,6 +52,7 @@ def rsqrt (a : R) : R := recip (sqrt a)
 def min (a b : R) : R := neg (max (neg a) (neg b))
 def abs (a : R) : R := max a (neg a)
 def relu (a : R) : R := max zero a
+def log2e : R := ofRat 12102203 8388608
 def ln2 : R := recip log2e
 def exp (x : R) : R := exp2 (mul log2e x)
 def sigmoid (x : R) : R := recip (add one (exp (neg x)))

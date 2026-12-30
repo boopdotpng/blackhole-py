@@ -1,6 +1,6 @@
 """Pure-symbolic functional verification, Lean 4 IR safety & equivalence verification, and offline precision auditing."""
 from tinybh.verify import precision as precision
-from tinybh.verify.compare import check
+from tinybh.verify.compare import check, obligation
 from tinybh.verify.lean_equiv import (
   check_2card_equiv_lean, check_equiv_lean, check_layers_equiv_lean, check_queue_equiv_lean, lean_available,
 )
@@ -10,7 +10,7 @@ from tinybh.verify.tg import Tensor, function, nn
 
 __all__ = [
   "GraphReport", "KernelReport", "Tensor",
-  "check", "check_2card_equiv_lean", "check_equiv_lean", "check_layers_equiv_lean", "check_queue_equiv_lean",
+  "check", "obligation", "check_2card_equiv_lean", "check_equiv_lean", "check_layers_equiv_lean", "check_queue_equiv_lean",
   "check_safe", "function", "lean_available", "nn", "precision",
 ]
 
