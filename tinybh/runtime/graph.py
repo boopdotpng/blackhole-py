@@ -71,12 +71,6 @@ class _Stream:
     if len(arg_bytes) > abi.ARG_BYTES: raise ValueError(f"{prog.name} kernargs {len(arg_bytes)} B > {abi.ARG_BYTES} B")
     self._reloc(self.pkt("IIQIIQ", abi.PKT_EXEC, len(arg_bytes), programs[key].addr, len(prog.image), 0, prog.pid, payload=arg_bytes) + abi.PKT_SIZE, rel)
 
-  def add_cpu_call(self, op_id: int, args: bytes | Sequence[Any], res_addr: int | Param = 0, flags: int = 0):
-    payload, rel = (bytes(args), []) if isinstance(args, (bytes, bytearray, memoryview)) else _pack_args(args)
-    if len(payload) > abi.CMD_STAGE_SIZE - abi.PKT_SIZE: raise ValueError("X280 CPU call exceeds command staging window")
-    if op_id == abi.CPU_OP_SAMPLE and len(payload) != abi.SAMPLE_ARG_BYTES: raise ValueError("invalid X280 sample argument size")
-    self._reloc(self.pkt("IIIIQ", abi.PKT_CPU_CALL, op_id, flags, len(payload), self._addr(res_addr, 0, len(self.blob), 16), payload=payload) + abi.PKT_SIZE, rel)
-
   def add_copy_local(self, dst: int | Param, src: int | Param, nbytes: int):
     for off in range(0, nbytes, abi.MAX_COPY):
       p = len(self.blob)
@@ -245,12 +239,6 @@ class Queue:
     if _kernel is not None: self._kernels[prog.pid] = _kernel
     self.ops.append(_Op("exec", card, timed, name or prog.name or "exec", (prog, args), r_mems, w_mems, tuple(buf_reads), tuple(buf_writes)))
 
-  def cpu_call(self, card: Card, op_id: int, args: bytes | Sequence[Any] = b"", *, res_addr: int | Mem | Param = 0,
-               flags: int = 0, reads: Sequence[Mem] = (), writes: Sequence[Mem] = (), timed: bool = False, name: str = "x280_call") -> None:
-    raw = isinstance(args, (bytes, bytearray, memoryview))
-    self._ref(*reads, *writes, res_addr, *(() if raw else args))
-    self.ops.append(_Op("cpu_call", card, timed, name, (op_id, bytes(args) if raw else tuple(args), res_addr, flags), tuple(reads), tuple(writes)))
-
   def copy(self, dst: Any, src: Any, *, nbytes: int | None = None, via: str | None = None, max_links: int | None = None,
            timed: bool = False, name: str = "") -> None:
     from tinybh.runtime.buffer import Buffer
@@ -315,10 +303,6 @@ class Queue:
           self._kernels[prog.pid] = kernel
         pargs = [patchable(a) if isinstance(a, Mem) else a for a in args] if isinstance(args, (list, tuple)) else args
         q.add_exec(prog, pargs, self.programs)
-      elif op.kind == "cpu_call":
-        op_id, args, res_addr, flags = op.payload
-        pargs = [patchable(a) if isinstance(a, Mem) else a for a in args] if isinstance(args, (list, tuple)) else args
-        q.add_cpu_call(op_id, pargs, to_addr(res_addr), flags)
       else:
         payload = tuple(to_addr(x) for x in op.payload)
         if op.kind == "copy_local" and c not in has_exec and c._fast_dma_ok():

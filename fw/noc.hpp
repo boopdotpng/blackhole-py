@@ -24,11 +24,6 @@ COLD void *memcpy(void *dst, const void *src, size_t n) {
   while (n--) { *d++ = *s++; __asm__ volatile("" ::: "memory"); }
   return dst;
 }
-COLD void *memset(void *dst, int v, size_t n) {
-  auto *d = static_cast<u8 *>(dst);
-  while (n--) { *d++ = static_cast<u8>(v); __asm__ volatile("" ::: "memory"); }
-  return dst;
-}
 }  // extern "C"
 
 INLINE void fence() { __asm__ volatile("fence" ::: "memory"); }
@@ -187,14 +182,10 @@ COLD void noc_move_tid(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32
   rem.mid = 0;
 }
 
-INLINE void noc_move(u32 niu, u32 write, u32 tid, u32 cap, u32 lo, u32 hi, u32 off, u32 size, u32 local) {
-  noc_move_tid(niu, write, tid, cap, lo + off, hi + (lo + off < off), size, local);
-}
 COLD void noc_wait(u32 niu, u32 tid, u32 acked) {
   noc_drain(niu, READ_BUF); noc_drain(niu, WRITE_BUF); wait_zero(outgoing_reg(niu, tid));
   if (acked) wait_zero(outstanding_reg(niu, tid));
 }
-COLD void noc_write(u32 lo, u32 hi, u32 local, u32 size) { noc_move(0, 1, 5, 0, lo, hi, 0, size, local); noc_wait(0, 5, 1); }
 INLINE void noc_issue_atomic(u32 niu, u32 remote, u32 coord) {
   auto *c = cmd_buf(niu, ATOMIC_BUF);
   c->targ.lo = remote; c->targ.coord = coord; noc_issue(niu, ATOMIC_BUF);

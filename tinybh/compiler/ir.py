@@ -132,6 +132,7 @@ def alu(op: str, *args) -> Val:
     case "add" if (recombined := _divmod_recombine(a, b)) is not None: return recombined
     case "sub" if a is b: return val(0)
     case "sub" if a.op == "add" and a.src[0] is b: return a.src[1]
+    case "sub" if a.op == "add" and b.op == "add" and a.src[0] is b.src[0]: return alu("sub", a.src[1], b.src[1])
     case "and" if b.op == "const" and b.arg == 0: return val(0)
     case "and" if b.op == "const" and b.arg >= 0 and (b.arg & (b.arg + 1)) == 0 and 0 <= a.vmin and a.vmax <= b.arg: return a
     case "xor" if b.op == "const" and a.op == "xor" and a.src[1] is b: return a.src[0]

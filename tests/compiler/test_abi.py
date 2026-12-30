@@ -14,7 +14,7 @@ from tinybh.tools.disasm import disassemble
 
 @pytest.mark.parametrize("addr,method,args", [
   (abi.FW_WAIT, "wait", (32, 1)),
-  (abi.FW_ATOMIC, "atomic", (32, 45, 64)),
+  (abi.FW_ATOMIC, "atomic", (32, 45)),
   (abi.FW_BCAST, "bcast", (32, 64, 45, 48, 1)),
   (abi.FW_SEND, "send", (45, 32, 64, 16, 48, 1)),
   (abi.FW_DMA, "dma", (32, 0, 64, 512, 48, 1, 0, 1, 0)),
@@ -39,8 +39,8 @@ def test_dma_2d_and_effects():
 
 
 def test_bad_call():
-  with pytest.raises(ValueError, match="FW_ATOMIC takes 3"):
-    assemble_rv32([RInst("call", imm=abi.FW_ATOMIC, args=(A0, A1))])
+  with pytest.raises(ValueError, match="FW_ATOMIC takes 2"):
+    assemble_rv32([RInst("call", imm=abi.FW_ATOMIC, args=(A0,))])
   with pytest.raises(ValueError, match="unknown firmware service"):
     assemble_rv32([RInst("call", imm=abi.WORKER_BASE)])
   fw = RV32Builder().fw
@@ -48,7 +48,6 @@ def test_bad_call():
   with pytest.raises(ValueError): fw.dma(32, 0, 64, 512, rows=4, pitch=0)
   with pytest.raises(ValueError): fw.atomic(36, 12)
   with pytest.raises(ValueError): fw.atomic(32, 1 << 16)
-  with pytest.raises(ValueError): fw.atomic(32, 12, response=36)
 
 
 def test_tail_and_listing():

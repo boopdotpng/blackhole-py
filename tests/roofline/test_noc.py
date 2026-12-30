@@ -11,7 +11,6 @@ from extra.bfp import pack_bfp4, pack_bfp8
 from tinybh import dtypes
 from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK
-from tinybh.compiler.trace import rect
 from tinybh.runtime import Queue, abi
 from tinybh.runtime.abi import Program
 from .harness import NOC_BW, Steady, hw, steady_kernel
@@ -172,7 +171,7 @@ def test_noc_dsl_variants(card):
   @bh.kernel(cores=20)
   def k_rect(g, dram_t, small_l1):
     by = (g.core.y // 2) * 2
-    sub = rect(0, by, 2, 2, root=(1, by + 1), noc=1)
+    sub = g.rect(0, by, 2, 2, root=(1, by + 1), noc=1)
     return dram_t[g.core.y // 2].mcast(to=sub), small_l1.mcast(to=sub)
 
   d_np = rng.normal(size=(5, 16, 16)).astype(np.float32)
@@ -254,11 +253,10 @@ def test_fw_abis_and_edge_cases(card):
 
   for niu in (0, 1):
     for target in (0, 1):
-      coord, peer, local = card.grid.core_noc(target) | (niu << 24), card.workers[target], card.workers[0]
+      coord, peer = card.grid.core_noc(target) | (niu << 24), card.workers[target]
       card.write32(peer, base, 10)
-      card.write32(local, base + 16, 0)
       b = RV32Builder()
-      b.fw.atomic(base, coord, response=base + 16)
+      b.fw.atomic(base, coord)
       b.fw.atomic(base, coord)
       b.fw.atomic(base, coord)
       code = assemble_rv32(b.insts)[0]
@@ -266,7 +264,7 @@ def test_fw_abis_and_edge_cases(card):
       g = Queue()
       g.exec(card, prog)
       g.compile().run(wait=True)
-      assert (card.read32(local, base + 16), card.read32(peer, base)) == (10, 13)
+      assert card.read32(peer, base) == 13
 
   tag_val = 0x5A3C1234
   for w in (0, nw // 2, nw - 1): card.write32(card.workers[w], base + 128, 0)
@@ -293,7 +291,7 @@ def test_fw_abis_and_edge_cases(card):
       br.fw.dma(S0, off, base, nbytes, out=abi.KERNEL_CTRL, val=1)
       br.fw.drain()
       nc.fw.wait(abi.KERNEL_CTRL, 1)
-      nc.fw.dma(nc.op("addi", S0, imm=8), off, base, nbytes)
+      nc.fw.dma(nc.op("addi", S0, imm=8), 0, base, nbytes)
       nc.fw.drain()
       prog = Program.pack((assemble_rv32(br.insts)[0], assemble_rv32(nc.insts)[0], ret, ret, ret),
                           ctrl=16, active=1, flags=abi.PROG_DMA_ONLY, scratch=(base + nbytes + 64,))
@@ -301,7 +299,7 @@ def test_fw_abis_and_edge_cases(card):
       g.exec(card, prog, [src_dram, dst_dram], reads=[src_dram], writes=[dst_dram])
       g.compile().run(wait=True)
       got = bytearray(nbytes)
-      card.copy_host(False, dst_dram.addr + off, got)
+      card.copy_host(False, dst_dram.addr, got)
       assert bytes(got) == payload
     finally:
       src_dram.free()
@@ -337,7 +335,7 @@ def test_noc_collectives_codegen():
   @bh.kernel(cores=20)
   def noc_variants(g, x):
     y0 = (g.core.y // 5) * 5
-    sub = rect(0, y0, 2, 5, root=(1, y0 + 2), noc=1)
+    sub = g.rect(0, y0, 2, 5, root=(1, y0 + 2), noc=1)
     with g.when(g.core.id < 3): g.l1((1, 16), dtypes.i32).store_l1(0, g.core.id)
     return (x.mcast(to=sub),
             x.send(to=(g.core.x, g.core.y + 1), source=(g.core.x, g.core.y - 1), when=(g.core.y % 2 == 0), recv_when=(g.core.y % 2 == 1)),

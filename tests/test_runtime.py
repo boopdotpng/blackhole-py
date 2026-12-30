@@ -105,21 +105,17 @@ def test_one_ordered_stream_and_ring_backpressure():
   c, q = _FakeCard(), Queue()
   h, d = c.alloc_host(64), c.alloc_dram(64)
   q.copy(d, h)
-  q.exec(c, Program(bytes(64)), [d])
-  q.cpu_call(c, abi.CPU_OP_NOP, [d, Param("pos", "i", bounds=(0, 15))])
+  q.exec(c, Program(bytes(64)), [d, Param("pos", "i", bounds=(0, 15))])
   q.copy(h, d)
   cg = q.compile()
   cg.run({"pos": 15}, wait=True)
   cmd, = c.submissions
-  assert cg.streams[c].mem is None and len(cmd) == 192
-  assert [cmd[i] for i in (0, 32, 96, 160)] == [abi.PKT_COPY, abi.PKT_EXEC, abi.PKT_CPU_CALL, abi.PKT_COPY]
-  assert struct.unpack_from("<Qi", cmd, 128) == (d.addr, 15)
+  assert cg.streams[c].mem is None and len(cmd) == 128
+  assert [cmd[i] for i in (0, 32, 96)] == [abi.PKT_COPY, abi.PKT_EXEC, abi.PKT_COPY]
+  assert struct.unpack_from("<Qi", cmd, 64) == (d.addr, 15)
   for bad in (16, -1):
     with pytest.raises(ValueError, match="outside"): cg.run({"pos": bad})
   assert len(c.submissions) == 1
-  q2 = Queue()
-  q2.cpu_call(c, abi.CPU_OP_NOP, bytes(abi.CMD_STAGE_SIZE - abi.PKT_SIZE + 1))
-  with pytest.raises(ValueError, match="staging window"): q2.compile()
 
   win, addr = _FakeHost(2 << 20), 0x1234567800
   rc = SimpleNamespace(
@@ -277,7 +273,6 @@ def test_x280_ordered_replay(card, cores):
   x = Buffer.empty((nw, 1, 16), dtypes.f32, device=card, layout=TILED)
   q.copy(x.mem, h_in)
   y = inc.enqueue(q, x)
-  q.cpu_call(card, abi.CPU_OP_NOP)
   q.copy(h_out, y.mem)
   cg = q.compile()
   try:
@@ -304,14 +299,13 @@ def test_x280_program_cache_eviction_and_boundary(card):
   after = x280_stats(card)
   assert (after["cp_exec_count"] - before["cp_exec_count"], after["cp_prog_count"] - before["cp_prog_count"]) == (259, 258)
 
-  q2 = Queue()
-  q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.CMD_STAGE_SIZE - 2 * abi.PKT_SIZE))
-  q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.PKT_SIZE))
-  before_cpu = x280_stats(card)["cpu_call_count"]
+  q2, n_boundary = Queue(), abi.CMD_STAGE_SIZE // (abi.PKT_SIZE + abi.ARG_BYTES) + 2
+  for _ in range(n_boundary): q2.exec(card, programs[0], bytes(abi.ARG_BYTES))
+  before_exec = x280_stats(card)["cp_exec_count"]
   cg = q2.compile()
-  assert cg.streams[card].mem is not None
+  assert cg.streams[card].mem is not None and cg.streams[card].mv.nbytes > abi.CMD_STAGE_SIZE
   cg.run(wait=True)
-  assert x280_stats(card)["cpu_call_count"] == before_cpu + 2
+  assert x280_stats(card)["cp_exec_count"] == before_exec + n_boundary
 
   assert len(card.workers) == card.grid.cols * card.grid.rows
   st = x280_stats(card)
@@ -351,113 +345,6 @@ def test_x280_staged_peer_replay(card):
       assert bytes(ha.host.mv[:n]) == data
   finally:
     cl.close(); ha.free(); hb.free(); a.free(); b.free()
-
-
-def test_x280_padded_logits(card):
-  import infserver.x280 as x280
-  logits = np.zeros((1, 65539), np.float32)
-  logits[0, -1] = 10
-  x = Buffer.from_numpy(np.pad(logits, ((0, 15), (0, 13))).reshape(1, 16, 4097, 16).swapaxes(-3, -2), device=card, layout=TILED).replace(valid=(1, 65539))
-  try:
-    with pytest.warns(UserWarning, match="padded 16x16"): assert x280.sample(x) == logits.size - 1
-    with pytest.raises(ValueError), pytest.warns(UserWarning, match="padded 16x16"): x280.sample(x, vocab_size=logits.size + 1)
-  finally: x.free()
-
-
-def _check_sampler_parity(cards, dtype_name: str):
-  import infserver.x280 as x280
-  from infserver.backend import SamplingParams
-  from infserver.sampler import sample_token
-  two = len(cards) == 2
-  V, half = 32768, 16384
-  logits_f32 = np.random.default_rng(321 if two else 123).standard_normal(V).astype(np.float32) * 3.0
-  logits_f32[17] = np.nan
-  if two: logits_f32[half + 55] = np.nan
-  tie_hi = (half + 200) if two else 200
-  logits_f32[100] = logits_f32[tie_hi] = 12.5
-  if dtype_name == "bf16":
-    raw_u16 = (logits_f32.view(np.uint32) >> 16).astype(np.uint16)
-    ref_logits, raw_bytes, dt = (raw_u16.astype(np.uint32) << 16).view(np.float32), raw_u16.tobytes(), dtypes.bf16
-  else:
-    ref_logits, raw_bytes, dt = logits_f32.copy(), logits_f32.tobytes(), dtypes.f32
-
-  sampler = x280.X280Sampler(cards[0])
-  cleanup = []
-  try:
-    if two:
-      b0 = Buffer.from_numpy(ref_logits[:half], dt, device=cards[0], tilize=True)
-      b1 = Buffer.from_numpy(ref_logits[half:], dt, device=cards[1], tilize=True)
-      target = [b0, b1]
-      cleanup = [b0, b1]
-      assert x280.sample(target) == sample_token(ref_logits, SamplingParams(temperature=0.0))
-    else:
-      mem = cards[0].alloc_dram(len(raw_bytes))
-      cards[0].copy_host(True, mem.addr, raw_bytes)
-      target = SimpleNamespace(mem=mem, shape=(V,), dtype=dt, face=None, valid=None)
-      cleanup = [mem]
-
-    cases = [
-      (SamplingParams(temperature=0.0), []),
-      (SamplingParams(temperature=0.0, repetition_penalty=1.3), [100, 100, tie_hi, 5]),
-      (SamplingParams(temperature=0.0, presence_penalty=0.5, frequency_penalty=0.2), [100, 100, tie_hi]),
-      (SamplingParams(temperature=0.0, logit_bias={100: -20.0, tie_hi: -20.0 if not two else 25.0, **({} if two else {777: 25.0})}), []),
-      (SamplingParams(temperature=0.8, top_k=50, top_p=0.9), []),
-      (SamplingParams(temperature=0.7, top_k=0, top_p=0.9), []),
-      (SamplingParams(temperature=0.9, top_k=0, top_p=1.0, min_p=0.05), []),
-      (SamplingParams(temperature=0.85, top_k=0, top_p=0.9, min_p=0.02, repetition_penalty=1.15), [100, tie_hi, 300]),
-    ]
-    for params, hist in cases:
-      got = sampler.sample_buffer(target, params, hist, np.random.default_rng(999))
-      assert got == sample_token(ref_logits, params, hist, np.random.default_rng(999))
-  finally:
-    sampler.close()
-    for m in cleanup: m.free()
-
-
-@pytest.mark.parametrize("dtype_name", ["bf16", "f32"])
-def test_x280_sampler_parity(card, dtype_name): _check_sampler_parity([card], dtype_name)
-
-
-@pytest.mark.parametrize("dtype_name", ["bf16", "f32"])
-def test_x280_two_card_sampler_parity(cluster, dtype_name): _check_sampler_parity([cluster[0], cluster[1]], dtype_name)
-
-
-def test_x280_jit_fused_kernel_and_sample(card):
-  import infserver.x280 as x280
-  nw = len(card.workers)
-  @tinybh.kernel(cores=nw)
-  def add_bias(g, x, b):
-    out = g.dram(x)
-    out[g.core.id] = (x[g.core.id].read() + b[g.core.id].read()).pack()
-    return out
-  @tinybh.kernel(cores=1)
-  def lookup_tok(g, table, tok_buf):
-    out = g.dram((1, 16), dtypes.f32)
-    out[...] = table[tok_buf.read().scalar(0)].read()
-    return out
-
-  rng = np.random.default_rng(7)
-  x_np, b_np = rng.standard_normal((nw, 1, 16)).astype(np.float32), rng.standard_normal((nw, 1, 16)).astype(np.float32)
-  tab_np = np.arange(nw * 16 * 16, dtype=np.float32).reshape(nw * 16, 1, 16)
-  bx, bb, btab = (Buffer.from_numpy(a, layout=TILED, device=card) for a in (x_np, b_np, tab_np))
-  try:
-    @tinybh.jit
-    def fused(x, b, tab):
-      y = add_bias(x, b)
-      tok_buf = x280.sample(y, temperature=0.0, out="dram", timed=True)
-      return y, tok_buf, lookup_tok(tab, tok_buf)
-    y, tok_buf, row = fused(bx, bb, btab)
-    ref_tok = int(np.argmax((x_np + b_np).ravel()))
-    assert int(tok_buf.numpy(raw=True).ravel()[0]) == ref_tok
-    np.testing.assert_allclose(row.numpy(raw=True).ravel(), tab_np[ref_tok].ravel())
-    assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in x280_profile(card, limit=16))
-    row.free()
-    tok_buf.free()
-    y.free()
-  finally:
-    bx.free()
-    bb.free()
-    btab.free()
 
 
 def test_x280_oob_ring_wrap_and_symbolization(card):

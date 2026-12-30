@@ -12,7 +12,7 @@ from tinybh.runtime import abi
 # ---- Worker jump-table services ----
 
 SERVICES = {
-  abi.FW_WAIT: ("FW_WAIT", 2), abi.FW_ATOMIC: ("FW_ATOMIC", 3), abi.FW_BCAST: ("FW_BCAST", 5),
+  abi.FW_WAIT: ("FW_WAIT", 2), abi.FW_ATOMIC: ("FW_ATOMIC", 2), abi.FW_BCAST: ("FW_BCAST", 5),
   abi.FW_SEND: ("FW_SEND", 6), abi.FW_DMA: ("FW_DMA", 8), abi.FW_EXCHANGE: ("FW_EXCHANGE", 3),
 }
 
@@ -52,10 +52,10 @@ class _FirmwareCalls:
   def __init__(self, b:RV32Builder): self._b = b
   def wait(self, addr:Reg|int, target:Reg|int): self._b._fw_call(abi.FW_WAIT, addr, target)
   def drain(self): self.wait(0, 0)
-  def atomic(self, addr:Reg|int, coord_niu:Reg|int, response:Reg|int=0):
+  def atomic(self, addr:Reg|int, coord_niu:Reg|int):
     if isinstance(coord_niu, int) and coord_niu & ~0x01000FFF: raise ValueError("expected a 12-bit coordinate and NIU bit 24")
-    if (isinstance(addr, int) and addr & 15) or (isinstance(response, int) and response & 15): raise ValueError("atomic address must be 16-byte aligned")
-    self._b._fw_call(abi.FW_ATOMIC, addr, coord_niu, response)
+    if isinstance(addr, int) and addr & 15: raise ValueError("atomic address must be 16-byte aligned")
+    self._b._fw_call(abi.FW_ATOMIC, addr, coord_niu)
   def bcast(self, addr:Reg|int, size:Reg|int, rect_niu:Reg|int, sent:Reg|int=0, value:Reg|int=0):
     self._b._fw_call(abi.FW_BCAST, addr, size, rect_niu, sent, value)
   def send(self, coord:Reg|int, dst:Reg|int, src:Reg|int, size:Reg|int, flag:Reg|int=0, value:Reg|int=0):

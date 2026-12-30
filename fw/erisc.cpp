@@ -7,20 +7,17 @@ namespace {
 
 constexpr u32 txq(u32 off) { return 0xFFB90000 + 2 * 0x1000 + off; }
 constexpr u32 tid_of(u32 s) { return 8 + s; }
-inline constexpr u32 TEMP = 0x10000;
 
 INLINE void send(u32 src, u32 dst, u32 len) {
   do { (void)read32(txq(0x4)); } while ((read32(txq(0x8)) >> 16) & 1u);  // BH-55
   write32(txq(0x14), src); write32(txq(0x1C), dst); write32(txq(0x18), len); write32(txq(0x4), 1u << 1);
 }
 
-void shift(u32 to, u32 from, u32 n) { copy_l1(to, from, n); readback((to + n - 1) & ~3u); fence(); }
-
 template <CmdBufIdx Buf>
 INLINE void move_slot(u32 niu, u32 s, u32 lo, u32 hi, u32 at, u32 n, u32 local) {
   if (dram_banks == 8 && !(lo & 4095u) && n == LINK_BYTES && (hi >> 31))
     return move_link_pages<Buf>(tid_of(s), ((lo >> 12) | ((hi & 255u) << 20)) + (at >> 12), local, niu);
-  noc_move(niu, Buf == WRITE_BUF, tid_of(s), 0, lo, hi, at, n, local);
+  noc_move_tid(niu, Buf == WRITE_BUF, tid_of(s), 0, lo + at, hi + (lo + at < at), n, local);
 }
 
 INLINE void send_slot(u32 s, u32 n) {
@@ -31,23 +28,21 @@ INLINE void send_slot(u32 s, u32 n) {
 template <CmdBufIdx Buf>
 void transfer(u32 niu, u32 lo, u32 hi, u32 size, u32 first) {
   constexpr bool tx = Buf == READ_BUF;
-  u32 skew = lo & (tx ? 63u : 15u), ahead = skew ? 1u : (tx ? 3u : 2u), end[LINK_SLOTS], issued = 0;
+  constexpr u32 ahead = tx ? 3u : 2u;
+  u32 end[LINK_SLOTS], issued = 0;
   for (u32 at = 0; at < size; at += LINK_BYTES) {
     while (issued < size && issued - at < ahead * LINK_BYTES) {
       u32 seq = first + issued / LINK_BYTES, s = link_slot(seq), n = min_v(size - issued, LINK_BYTES);
       if constexpr (tx) WAIT_FAST(read32(link_credit(s)) == seq - LINK_SLOTS);
-      else {
-        WAIT_FAST(read32(link_flag(s)) == seq && read32(link_flag(s) + 4) == n);
-        if (skew) shift(TEMP + skew, link_rx(s), n);
-      }
-      move_slot<Buf>(niu, s, lo, hi, issued, n, skew ? TEMP + skew : (tx ? link_tx(s) : link_rx(s)));
+      else WAIT_FAST(read32(link_flag(s)) == seq && read32(link_flag(s) + 4) == n);
+      move_slot<Buf>(niu, s, lo, hi, issued, n, tx ? link_tx(s) : link_rx(s));
       end[s] = NOC_FIFO[niu][Buf].pushed;
       if constexpr (tx) write_words(link_ready(s), seq, n);
       issued += LINK_BYTES;
     }
     u32 s = link_slot(first + at / LINK_BYTES);
     noc_wait_tid(niu, Buf, tid_of(s), end[s]);
-    if constexpr (tx) { u32 n = min_v(size - at, LINK_BYTES); if (skew) shift(link_tx(s), TEMP + skew, n); send_slot(s, n); }
+    if constexpr (tx) send_slot(s, min_v(size - at, LINK_BYTES));
     else send(link_flag(s), link_credit(s), 16);
   }
 }

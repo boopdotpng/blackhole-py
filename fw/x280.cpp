@@ -1,6 +1,5 @@
-// Unified position-independent SiFive X280 firmware for all 4 Blackhole L2CPU clusters (16 harts).
+// Position-independent SiFive X280 firmware: C0 command dispatcher + Aux C1..C3 OOB profiler.
 #include "abi.hpp"
-#include "x280_sampler.hpp"
 
 namespace {
 
@@ -11,17 +10,13 @@ inline constexpr u64 WIN_128G_SYS = 0x080430000000ULL, WIN_128G_MEM = 0x48043000
 inline constexpr u64 LOCAL_DDR_MEM = 0x400030000000ULL, LOCAL_DDR_SYS = 0x000030000000ULL, TENSIX_REG_WIN = 0xFFA00000ULL;
 inline constexpr u32 PCIE_X = 19u, PCIE_Y = 24u;
 inline constexpr u64 WINDOW_BYTES = 1ULL << 21, HOST_BYTES = 1ULL << 37;
-inline constexpr u32 C0_MCAST_TLB0 = 16, C0_SRC0 = 20, C0_TILE0 = 36, C0_AUX_MB0 = 38, C0_HLP_TLB0 = 44;
-inline constexpr u32 AUX_C0_TLB0 = 16, AUX_DMA_TLB0 = 20, OOB_TLB_BASE = 84;
-inline constexpr u64 AUX_C0_BASE = WIN_2M_SYS + AUX_C0_TLB0 * WINDOW_BYTES;
-inline constexpr u64 CTRL_BASE = X280_DDR_BASE + X280_CTRL_OFF, PROF_BASE = X280_DDR_BASE + X280_PROF_OFF;
-inline constexpr u64 SAMPLE_WS_BASE = X280_DDR_BASE + 0x100000ULL, PROG_CACHE_BASE = X280_DDR_BASE + 0x600000ULL;
-inline constexpr u64 PROG_CACHE_SIZE = 0x800000ULL, CMD_STAGE = PROG_CACHE_BASE + PROG_CACHE_SIZE;
-static_assert(CMD_STAGE + CMD_STAGE_SIZE <= X280_DDR_BASE + 0x1000000 && SAMPLE_WS_BASE + sizeof(x280_sample::SampleWorkspace) <= PROG_CACHE_BASE);
-inline constexpr u32 CLUSTER_BANK_MASK[4] = {0x21u, 0x42u, 0x84u, 0x18u};
+inline constexpr u32 C0_MCAST_TLB0 = 16, C0_SRC0 = 20, C0_TILE0 = 36, OOB_TLB_BASE = 84;
+inline constexpr u64 CTRL_BASE = X280_DDR_BASE + X280_CTRL_OFF;
+inline constexpr u64 PROG_CACHE_BASE = X280_DDR_BASE + 0x600000ULL, PROG_CACHE_SIZE = 0x800000ULL;
+inline constexpr u64 CMD_STAGE = PROG_CACHE_BASE + PROG_CACHE_SIZE;
+static_assert(CMD_STAGE + CMD_STAGE_SIZE <= X280_DDR_BASE + 0x1000000);
 
 static inline u64 rd_mtime() { return *reinterpret_cast<volatile u64 *>(CLINT_MTIME); }
-static inline u64 rd_cycle() { u64 c; __asm__ volatile("rdcycle %0" : "=r"(c)); return c; }
 static inline void fence_all() { __asm__ volatile("fence iorw, iorw" ::: "memory"); }
 static inline void fence_ow()  { __asm__ volatile("fence ow, ow" ::: "memory"); }
 static inline void cpu_pause() { __asm__ volatile(".word 0x0100000f" ::: "memory"); }
@@ -119,83 +114,11 @@ struct CopyCtx {
   }
 };
 
-struct CopyJob {
-  volatile u64 dst, src;
-  volatile u32 bytes, banks, mask, logits, total_pages, chunk_pages, next_page, active, helpers;
-};
-static CopyJob g_copy;
-
-static void steal_copy_chunks(CopyJob &job, CopyCtx &ctx) {
-  u64 dst0 = job.dst, src0 = job.src;
-  u32 bytes = job.bytes, banks = job.banks, mask = job.mask, total = job.total_pages, step = job.chunk_pages;
-  bool logits = job.logits != 0, from_dram = src0 >> 63, to_dram = dst0 >> 63;
-  u32 first_n = min_v(bytes, 4096u - static_cast<u32>((from_dram ? src0 : dst0) & 4095u));
-  for (u32 p0; (p0 = __atomic_fetch_add(const_cast<u32 *>(&job.next_page), step, __ATOMIC_RELAXED)) < total; ) {
-    for (u32 p = p0, p1 = min_v(p0 + step, total); p < p1; ++p) {
-      u32 off = p ? (first_n + (p - 1u) * 4096u) : 0u, n = p ? min_v(4096u, bytes - off) : first_n;
-      u64 src = src0 + off, dst = dst0 + off;
-      auto rd = from_dram ? page_for(src, banks) : DramPage{}, wr = to_dram ? page_for(dst, banks) : DramPage{};
-      if (mask & (1u << (from_dram ? rd.bank : wr.bank))) {
-        u64 sp = from_dram ? ctx.reads.addr_for(rd.bank, rd.offset + (src & 4095u), true) : ctx.hsrc.ptr(src, true);
-        u64 dp = logits ? dst : to_dram ? ctx.writes.addr_for(wr.bank, wr.offset + (dst & 4095u), false) : ctx.hdst.ptr(dst, false);
-        copy_cached(dp, sp, n);
-      }
-    }
-  }
-}
-
-static void cluster_striped_copy(u64 dst, u64 src, u32 bytes, u32 banks, u32 mask, bool logits, CopyCtx &ctx) {
-  if (!bytes) return;
-  u32 first_n = min_v(bytes, 4096u - static_cast<u32>(((src >> 63) ? src : dst) & 4095u));
-  u32 total = 1u + ((bytes - first_n + 4095u) >> 12);
-  g_copy.dst = dst; g_copy.src = src; g_copy.bytes = bytes; g_copy.banks = banks; g_copy.mask = mask;
-  g_copy.logits = logits ? 1u : 0u; g_copy.total_pages = total; g_copy.chunk_pages = total >= 64u ? 8u : total >= 16u ? 4u : 1u;
-  g_copy.next_page = 0u;
-  __atomic_store_n(const_cast<u32 *>(&g_copy.active), 1u, __ATOMIC_RELEASE);
-  steal_copy_chunks(g_copy, ctx);
-  __atomic_store_n(const_cast<u32 *>(&g_copy.active), 0u, __ATOMIC_SEQ_CST);
-  while (__atomic_load_n(const_cast<u32 *>(&g_copy.helpers), __ATOMIC_SEQ_CST) != 0u) cpu_pause();
-  fence_ow();
-}
-
-static inline bool helper_try_copy(CopyCtx &ctx) {
-  if (!__atomic_load_n(const_cast<u32 *>(&g_copy.active), __ATOMIC_ACQUIRE)) return false;
-  __atomic_fetch_add(const_cast<u32 *>(&g_copy.helpers), 1u, __ATOMIC_SEQ_CST);
-  if (__atomic_load_n(const_cast<u32 *>(&g_copy.active), __ATOMIC_SEQ_CST)) { steal_copy_chunks(g_copy, ctx); fence_ow(); }
-  __atomic_fetch_sub(const_cast<u32 *>(&g_copy.helpers), 1u, __ATOMIC_RELEASE);
-  return true;
-}
-
-struct HelperJob { volatile u64 gen; volatile u32 op, n, flags; volatile u64 arg0, arg1; volatile double f0, f1, f2; volatile u64 done[4]; };
-static HelperJob g_helper;
-
-// ---- Cluster 0 (8,3): Dispatcher, Program Cache, Multicast, Sampling & Helpers ----
+// ---- Cluster 0 (8,3): Dispatcher, Program Cache & Multicast ----
 static inline CtrlHdr *ctrl_hdr() { return reinterpret_cast<CtrlHdr *>(CTRL_BASE); }
 static inline volatile u32 *col_done() { return reinterpret_cast<volatile u32 *>(X280_DDR_BASE + X280_COL_DONE_OFF); }
-static inline volatile u64 *aux_done() { return reinterpret_cast<volatile u64 *>(X280_DDR_BASE + X280_AUX_DONE_OFF); }
 static inline RingEntry *cmd_ring() { return reinterpret_cast<RingEntry *>(X280_DDR_BASE + X280_RING_OFF); }
 static inline StatsBlock *stats_blk() { return reinterpret_cast<StatsBlock *>(X280_DDR_BASE + X280_STATS_OFF); }
-static inline ProfEvent *prof_ring() { return reinterpret_cast<ProfEvent *>(PROF_BASE); }
-static inline x280_sample::SampleWorkspace *sample_ws() { return reinterpret_cast<x280_sample::SampleWorkspace *>(SAMPLE_WS_BASE); }
-
-static volatile AuxMailbox *g_aux_mb[4];
-
-static void init_aux_windows() {
-  constexpr u32 aux_y[4] = {3u, 9u, 5u, 7u};
-  constexpr u64 aux_base[4] = {X280_DDR_BASE, X280_DDR_BASE, X280_DDR_BASE, X280_DDR_BASE + 0x400000ULL};
-  for (u32 cid = 1u; cid <= 3u; cid++) {
-    cfg_tlb_2m(C0_AUX_MB0 + cid - 1u, 8u, aux_y[cid], 8u, aux_y[cid], aux_base[cid], 0u);
-    g_aux_mb[cid] = reinterpret_cast<volatile AuxMailbox *>(WIN_2M_SYS + static_cast<u64>(C0_AUX_MB0 + cid - 1u) * WINDOW_BYTES + X280_AUX_MB_OFF);
-  }
-}
-
-static inline void prof_record(u32 seq, u32 opcode, u64 t0, u64 t1, u32 aux0, u32 aux1) {
-  auto *st = stats_blk();
-  if (!st->prof_enable) return;
-  u32 idx = st->prof_head;
-  prof_ring()[idx & (X280_PROF_CAP - 1u)] = {t0, t1, seq, opcode, aux0, aux1};
-  fence_ow(); st->prof_head = idx + 1;
-}
 
 struct ProgramCache {
   static constexpr u32 Capacity = PROG_CACHE_SIZE / PROG_SLOT_BYTES, Buckets = 2 * Capacity;
@@ -223,11 +146,11 @@ struct CodeSlots {
   bool valid[PROG_SLOTS];
   u32 running, generation;
   void reset() { id[0] = id[1] = 0; valid[0] = valid[1] = false; running = generation = 0; }
-  u32 place(u64 program, u32 &flags, auto broadcast) {
-    for (u32 s = 0; s < PROG_SLOTS; s++) if (valid[s] && id[s] == program) { running = s; return PROG_SLOT0 + s * PROG_SLOT_BYTES; }
+  u32 place(u64 program, bool &loaded, auto broadcast) {
+    for (u32 s = 0; s < PROG_SLOTS; s++) if (valid[s] && id[s] == program) { running = s; loaded = false; return PROG_SLOT0 + s * PROG_SLOT_BYTES; }
     u32 s = running ^ 1u, base = PROG_SLOT0 + s * PROG_SLOT_BYTES;
     broadcast(base);
-    id[s] = program; valid[s] = true; running = s; ++generation; flags |= SLOT_NEW_CODE;
+    id[s] = program; valid[s] = true; running = s; ++generation; loaded = true;
     return base;
   }
 };
@@ -268,166 +191,6 @@ static CopyCtx g_ctx;
 static TileWindow g_tile_src, g_tile_dst;
 static DispatchSlot g_slot_stage __attribute__((aligned(64)));
 
-static void rvv_argmax_slice(const float *logits, u32 lo, u32 hi, float &out_v, u32 &out_i) {
-  if (lo >= hi) { out_v = -__builtin_huge_valf(); out_i = hi; return; }
-  float bv = logits[lo]; u32 bi = lo, i = lo;
-  for (; i + 16u <= hi; i += 16u)
-    if (x280_sample::rvv_max16(logits + i, bv) > bv)
-      for (u32 j = i; j < i + 16u; j++) if (logits[j] > bv) { bv = logits[j]; bi = j; }
-  for (; i < hi; i++) if (logits[i] > bv) { bv = logits[i]; bi = i; }
-  out_v = bv; out_i = bi;
-}
-
-static void rvv_bf16_to_f32_slice(const u16 *raw, float *dst, u32 lo, u32 hi) {
-  u32 i = lo;
-  for (; i + 16u <= hi; i += 16u)
-    __asm__ volatile(
-      "vsetvli zero, %0, e16, mf2, ta, ma\n vle16.v v0, (%1)\n vsetvli zero, %0, e32, m1, ta, ma\n"
-      "vzext.vf2 v2, v0\n vsll.vi v2, v2, 16\n vand.vx v3, v2, %3\n vmseq.vx v0, v3, %3\n"
-      "vsll.vi v4, v2, 9\n vmsne.vi v4, v4, 0\n vmand.mm v0, v0, v4\n vmerge.vxm v2, v2, %4, v0\n vse32.v v2, (%2)\n"
-      :: "r"(16), "r"(raw + i), "r"(dst + i), "r"(0x7F800000u), "r"(0xFF800000u) : "memory", "v0", "v2", "v3", "v4");
-  for (; i < hi; i++) { float f = x280_sample::bf16_to_f32(raw[i]); dst[i] = (f != f) ? -__builtin_huge_valf() : f; }
-}
-
-static void rvv_f32_nan_slice(float *dst, u32 lo, u32 hi) {
-  u32 i = lo;
-  for (; i + 16u <= hi; i += 16u)
-    __asm__ volatile("vsetvli zero, %0, e32, m1, ta, ma\n vle32.v v1, (%1)\n vmfne.vv v0, v1, v1\n vmerge.vxm v1, v1, %2, v0\n vse32.v v1, (%1)\n"
-                     :: "r"(16), "r"(dst + i), "r"(0xFF800000u) : "memory", "v0", "v1");
-  for (; i < hi; i++) if (dst[i] != dst[i]) dst[i] = -__builtin_huge_valf();
-}
-
-static void run_helpers(u32 op, u32 n, const void *src, void *dst, auto first_slice) {
-  u64 gen = g_helper.gen + 1;
-  g_helper.op = op; g_helper.n = n; g_helper.arg0 = reinterpret_cast<u64>(src); g_helper.arg1 = reinterpret_cast<u64>(dst);
-  fence_ow(); g_helper.gen = gen; fence_ow();
-  first_slice((n + 3) / 4);
-  for (u32 h = 1; h < 4; ++h) while (g_helper.done[h] != gen) cpu_pause();
-  fence_all();
-}
-
-static u32 parallel_argmax_harts(const float *logits, u32 n) {
-  auto *ws = sample_ws();
-  float bv; u32 bi;
-  if (n < 4096u) { rvv_argmax_slice(logits, 0u, n, bv, bi); return bi; }
-  run_helpers(1, n, logits, nullptr, [&](u32 end) { rvv_argmax_slice(logits, 0, end, bv, bi); });
-  for (u32 h = 1; h <= 3; h++) if (float v = ws->h_max[h]; v > bv || (v == bv && ws->h_argmax[h] < bi)) { bv = v; bi = ws->h_argmax[h]; }
-  return bi;
-}
-
-static void parallel_exp_harts(const float *logits, double *probs, u32 n, double mx, double inv_t, double cut_log, bool try_fast,
-                               double &out_sum, double &out_hot_sum, u32 &out_hot_n) {
-  auto *ws = sample_ws();
-  if (n < 4096u) return x280_sample::exp_slice(logits, probs, 0, n, mx, inv_t, cut_log, try_fast, out_sum, out_hot_sum, out_hot_n);
-  g_helper.f0 = mx; g_helper.f1 = inv_t; g_helper.f2 = cut_log; g_helper.flags = try_fast ? 1u : 0u;
-  double sum, hot_sum; u32 hot_n;
-  run_helpers(4, n, logits, probs, [&](u32 end) { x280_sample::exp_slice(logits, probs, 0, end, mx, inv_t, cut_log, try_fast, sum, hot_sum, hot_n); });
-  for (u32 h = 1; h <= 3; h++) { sum += ws->h_sum[h]; hot_sum += ws->h_hot_sum[h]; hot_n += ws->h_hot_n[h]; }
-  out_sum = sum; out_hot_sum = hot_sum; out_hot_n = hot_n;
-}
-
-static bool parallel_copy(u64 dst, u64 src, u32 bytes, bool logits) {
-  auto *st = stats_blk();
-  if ((st->aux_mask & 0xE) != 0xE) return false;
-  u64 gen = ++st->aux_gen;
-  for (u32 cid = 1; cid <= 3; ++cid) {
-    auto *mb = g_aux_mb[cid];
-    mb->op = logits ? 2 : 1; mb->bytes = bytes; mb->dst = logits ? dst - X280_DDR_BASE : dst; mb->src = src; mb->bank_mask = CLUSTER_BANK_MASK[cid];
-    fence_ow(); mb->go_gen = gen;
-  }
-  fence_ow();
-  cluster_striped_copy(dst, src, bytes, st->n_banks, CLUSTER_BANK_MASK[0], logits, g_ctx);
-  for (u32 cid = 1; cid <= 3; ++cid) while (aux_done()[cid * 2] != gen) cpu_pause();
-  fence_all();
-  return true;
-}
-
-static void read_buffer(u64 src, void *out, u32 bytes) {
-  if (!(src >> 63)) return g_ctx.hsrc.read_bytes(src, out, bytes);
-  u64 dst = reinterpret_cast<u64>(out);
-  if (bytes >= 32768 && dst >= SAMPLE_WS_BASE && dst + bytes <= PROG_CACHE_BASE && parallel_copy(dst, src, bytes, true)) return;
-  cluster_striped_copy(dst, src, bytes, stats_blk()->n_banks, 0xFF, true, g_ctx);
-}
-
-static void write_token(u64 dst, u32 val) {
-  if (!(dst >> 63)) return g_ctx.hdst.write_u32(dst, val);
-  auto dp = page_for(dst, stats_blk()->n_banks);
-  *reinterpret_cast<volatile u32 *>(g_ctx.writes.addr_for(dp.bank, dp.offset + (dst & 4095), false)) = val;
-  fence_ow();
-}
-
-static void load_logits_range(u64 src_addr, u32 dst_off, u32 count, bool is_f32, u32 face_stride) {
-  auto *ws = sample_ws();
-  float *dst = ws->logits + dst_off;
-  if (face_stride) {
-    u32 elem = is_f32 ? 4u : 2u;
-    if (face_stride < 16u || face_stride > 256u) __builtin_trap();
-    u32 batch = sizeof(ws->probs) / (face_stride * elem);
-    for (u32 i = 0; i < count; ) {
-      u32 take = min_v(count - i, batch * 16u), faces = (take + 15u) / 16u;
-      read_buffer(src_addr + static_cast<u64>(i / 16u) * face_stride * elem, ws->probs, faces * face_stride * elem);
-      for (u32 j = 0; j < take; ++j) {
-        u32 at = (j / 16u) * face_stride + j % 16u;
-        float f = is_f32 ? reinterpret_cast<float *>(ws->probs)[at] : x280_sample::bf16_to_f32(reinterpret_cast<u16 *>(ws->probs)[at]);
-        dst[i + j] = (f != f) ? -__builtin_huge_valf() : f;
-      }
-      i += take;
-    }
-  } else if (!is_f32) {
-    u16 *raw = reinterpret_cast<u16 *>(ws->probs);
-    read_buffer(src_addr, raw, count * 2u);
-    if (count < 4096u) rvv_bf16_to_f32_slice(raw, dst, 0, count);
-    else run_helpers(2, count, raw, dst, [&](u32 end) { rvv_bf16_to_f32_slice(raw, dst, 0, end); });
-  } else {
-    read_buffer(src_addr, dst, count * 4u);
-    if (count < 4096u) rvv_f32_nan_slice(dst, 0, count);
-    else run_helpers(3, count, nullptr, dst, [&](u32 end) { rvv_f32_nan_slice(dst, 0, end); });
-  }
-}
-
-static void exec_cpu_call(const CpuCallPkt &p, const u32 *payload) {
-  auto *st = stats_blk();
-  u64 t0 = rd_mtime();
-  if (p.op_id == CPU_OP_SAMPLE) {
-    if (p.arg_bytes != sizeof(SampleArgs)) __builtin_trap();
-    SampleArgs sa = *reinterpret_cast<const SampleArgs *>(payload);
-    auto *ws = sample_ws();
-    u32 n = sa.vocab_size = min_v(sa.vocab_size, X280_MAX_VOCAB), face_stride = (sa.mode >> 8) & 0x1FFu;
-    bool is_f32 = (sa.mode & SAMPLE_F32) != 0u;
-    u64 t_rd0 = rd_mtime();
-    if (sa.logits_addr1 && sa.split_vocab && sa.split_vocab < n) {
-      load_logits_range(sa.logits_addr, 0, sa.split_vocab, is_f32, face_stride);
-      load_logits_range(sa.logits_addr1, sa.split_vocab, n - sa.split_vocab, is_f32, face_stride);
-    } else load_logits_range(sa.logits_addr, 0, n, is_f32, face_stride);
-    if (sa.history_addr && sa.history_len && (sa.rep_penalty != 1 || sa.pres_penalty != 0 || sa.freq_penalty != 0)) {
-      sa.history_len = min_v(sa.history_len, 65536u);
-      read_buffer(sa.history_addr, ws->hist_tmp, sa.history_len * 4);
-      x280_sample::apply_penalties(sa, ws);
-    }
-    if (sa.bias_addr && sa.bias_len) {
-      struct BiasPair { u32 tok; float bias; } bp[256];
-      for (u32 rem = sa.bias_len, take; rem; rem -= take, sa.bias_addr += static_cast<u64>(take) * sizeof(BiasPair)) {
-        read_buffer(sa.bias_addr, bp, (take = min_v(rem, 256u)) * sizeof(BiasPair));
-        for (u32 i = 0; i < take; i++) if (bp[i].tok < n) {
-          float b = bp[i].bias;
-          ws->logits[bp[i].tok] = (b == __builtin_huge_valf() || b == -__builtin_huge_valf()) ? b : ws->logits[bp[i].tok] + b;
-        }
-      }
-    }
-    u64 t_rd1 = rd_mtime();
-    u32 tok = x280_sample::run_sample(sa, ws, parallel_argmax_harts, parallel_exp_harts);
-    u64 t_cmp1 = rd_mtime();
-    st->sample_read_ticks = st->sample_read_ticks + (t_rd1 - t_rd0);
-    st->sample_compute_ticks = st->sample_compute_ticks + (t_cmp1 - t_rd1);
-    st->last_sample_tok = tok;
-    if (u64 out_addr = join_addr(p.res_lo, p.res_hi)) write_token(out_addr, tok);
-  }
-  u64 t1 = rd_mtime();
-  st->cpu_call_count = st->cpu_call_count + 1u;
-  st->cpu_call_ticks = st->cpu_call_ticks + (t1 - t0);
-  prof_record(st->cpu_call_count, PKT_CPU_CALL, t0, t1, p.op_id, st->last_sample_tok);
-}
-
 static u64 copy_pointer(u64 addr, bool read, u32 &chunk) {
   if (addr >> 63) {
     auto dp = page_for(addr, stats_blk()->n_banks);
@@ -442,22 +205,15 @@ static u64 copy_pointer(u64 addr, bool read, u32 &chunk) {
 static void exec_copy(const CopyPkt &p) {
   auto *st = stats_blk();
   u64 t0 = rd_mtime(), src = join_addr(p.src_lo, p.src_hi), dst = join_addr(p.dst_lo, p.dst_hi);
-  bool from_dram = src >> 63, to_dram = dst >> 63;
-  bool parallel = p.bytes >= 16384 && !is_tile(p.src_hi) && !is_tile(p.dst_hi) && (from_dram || to_dram) && !((src | dst) & 63)
-               && (!from_dram || !to_dram || !((src ^ dst) & 4095)) && parallel_copy(dst, src, p.bytes, false);
-  if (!parallel) {
-    for (u32 rem = p.bytes; rem; ) {
-      u32 n = min_v(rem, 65536u);
-      u64 sp = copy_pointer(src, true, n), dp = copy_pointer(dst, false, n);
-      copy_cached(dp, sp, n); src += n; dst += n; rem -= n;
-    }
-    fence_ow();
+  for (u32 rem = p.bytes; rem; ) {
+    u32 n = min_v(rem, 65536u);
+    u64 sp = copy_pointer(src, true, n), dp = copy_pointer(dst, false, n);
+    copy_cached(dp, sp, n); src += n; dst += n; rem -= n;
   }
-  u64 t1 = rd_mtime();
+  fence_ow();
   st->dma_copy_count = st->dma_copy_count + 1;
   st->dma_bytes_total = st->dma_bytes_total + p.bytes;
-  st->dma_ticks_total = st->dma_ticks_total + (t1 - t0);
-  prof_record(st->dma_copy_count, PKT_COPY, t0, t1, p.bytes, from_dram | (to_dram << 1) | (parallel << 2));
+  st->dma_ticks_total = st->dma_ticks_total + (rd_mtime() - t0);
 }
 
 static struct { u32 coord, seq; } g_link_pend[8];
@@ -519,8 +275,9 @@ struct Workers {
     u32 active = (hdr->active && hdr->active < st->n_workers) ? hdr->active : st->n_workers;
     g_mcast.route(active);
     u64 tc0 = rd_mtime();
-    u32 base = g_slots.place(id, flags, [&](u32 l1_dest) { g_mcast.bcast_bytes(l1_dest, reinterpret_cast<const void *>(code), (ep.prog_bytes + 63u) & ~63u); });
-    if (flags & SLOT_NEW_CODE) { st->cp_code_gen = g_slots.generation; st->cp_code_ticks = st->cp_code_ticks + (rd_mtime() - tc0); }
+    bool loaded = false;
+    u32 base = g_slots.place(id, loaded, [&](u32 l1_dest) { g_mcast.bcast_bytes(l1_dest, reinterpret_cast<const void *>(code), (ep.prog_bytes + 63u) & ~63u); });
+    if (loaded) { st->cp_code_gen = g_slots.generation; st->cp_code_ticks = st->cp_code_ticks + (rd_mtime() - tc0); }
     for (u32 i = 0; i < (ep.arg_bytes + 3u) / 4u; i++) g_slot_stage.args[i] = payload[i];
     for (u32 r = 0; r < 5u; r++) g_slot_stage.pc[r] = base + hdr->entry[r];
     g_slot_stage.ctrl = min_v(hdr->ctrl, CTRL_MAX); g_slot_stage.flags = flags; g_slot_stage.code_gen = g_slots.generation; g_slot_stage.active = active;
@@ -530,9 +287,7 @@ struct Workers {
     u32 go_val = 0x80000000u | (seq << 1) | parity;
     g_mcast.bcast_u32(STEP_EPOCH, go_val); fence_ow();
     last_ep = go_val; last_cols = (active + GRID_ROWS - 1u) / GRID_ROWS;
-    u64 t1 = rd_mtime();
-    st->cp_exec_count = st->cp_exec_count + 1u; st->cp_launch_ticks = st->cp_launch_ticks + (t1 - t0);
-    prof_record(seq, PKT_EXEC, t0, t1, active, flags);
+    st->cp_exec_count = st->cp_exec_count + 1u; st->cp_launch_ticks = st->cp_launch_ticks + (rd_mtime() - t0);
   }
 };
 
@@ -555,7 +310,7 @@ static void dispatch_loop() {
       else { n = min_v<u32>(bytes - off, CMD_STAGE_SIZE); g_ctx.hsrc.read_bytes(cmd_addr + off, reinterpret_cast<void *>(CMD_STAGE), n); buf = reinterpret_cast<const u32 *>(CMD_STAGE); }
       for (u32 at = 0; at < n; ) {
         PacketView pv{buf + at / sizeof(u32)};
-        u32 op = pv.opcode(), payload = op == PKT_EXEC ? pv.as<ExecPkt>().arg_bytes : op == PKT_CPU_CALL ? pv.as<CpuCallPkt>().arg_bytes : 0;
+        u32 op = pv.opcode(), payload = op == PKT_EXEC ? pv.as<ExecPkt>().arg_bytes : 0;
         if (payload > CMD_STAGE_SIZE - PKT_BYTES) __builtin_trap();
         u32 sz = PKT_BYTES + ((payload + PKT_BYTES - 1) & ~(PKT_BYTES - 1));
         if (sz > n - at) { if (!at || sz > bytes - off) __builtin_trap(); break; }
@@ -565,7 +320,6 @@ static void dispatch_loop() {
           workers.drain();
           if (op == PKT_COPY) exec_copy(pv.as<CopyPkt>());
           else if (op == PKT_LINK) exec_link(pv.as<LinkPkt>());
-          else if (op == PKT_CPU_CALL) exec_cpu_call(pv.as<CpuCallPkt>(), pv.payload());
           else exec_sync(pv.as<SyncPkt>());
         }
         at += sz; off += sz;
@@ -578,32 +332,7 @@ static void dispatch_loop() {
   }
 }
 
-static void c0_helper_loop(u64 hart) {
-  auto *ws = sample_ws();
-  CopyCtx ctx;
-  ctx.init(C0_HLP_TLB0 + static_cast<u32>(hart - 1u) * 16u, static_cast<u32>(hart * 2u), 5u);
-  for (u64 seen = 0; ; ) {
-    if (helper_try_copy(ctx)) continue;
-    u64 g = g_helper.gen;
-    if (g == seen) { cpu_pause(); continue; }
-    seen = g; fence_all();
-    u32 op = g_helper.op, n = g_helper.n, slice = (n + 3u) / 4u, lo = hart * slice, hi = min_v(lo + slice, n);
-    if (op == 1u) { float bv; u32 bi; rvv_argmax_slice(reinterpret_cast<const float *>(g_helper.arg0), lo, hi, bv, bi); ws->h_max[hart] = bv; ws->h_argmax[hart] = bi; }
-    else if (op == 2u) rvv_bf16_to_f32_slice(reinterpret_cast<const u16 *>(g_helper.arg0), reinterpret_cast<float *>(g_helper.arg1), lo, hi);
-    else if (op == 3u) rvv_f32_nan_slice(reinterpret_cast<float *>(g_helper.arg1), lo, hi);
-    else if (op == 4u) { double s, hs; u32 hn; x280_sample::exp_slice(reinterpret_cast<const float *>(g_helper.arg0), reinterpret_cast<double *>(g_helper.arg1), lo, hi, g_helper.f0, g_helper.f1, g_helper.f2, g_helper.flags != 0u, s, hs, hn); ws->h_sum[hart] = s; ws->h_hot_sum[hart] = hs; ws->h_hot_n[hart] = hn; }
-    fence_ow(); g_helper.done[hart] = g; fence_ow();
-  }
-}
-
-static u32 measure_khz() {
-  u64 t0 = rd_mtime(), c0 = rd_cycle(), n = 2000000ULL;
-  __asm__ volatile("1: addi %0, %0, -1\n bnez %0, 1b\n" : "+r"(n));
-  u64 c1 = rd_cycle(), t1 = rd_mtime();
-  return (t1 > t0) ? static_cast<u32>(((c1 - c0) * 50000ULL) / (t1 - t0)) : 0u;
-}
-
-// ---- Aux Clusters 1..3: Multi-Hart Striped Copy + OOB Profiler ----
+// ---- Aux Clusters 1..3: Out-of-Band Hardware Profiler ----
 [[gnu::noinline]] static void oob_sample_loop(OobCtrl *oc, volatile u32 *tiles, OobSample *ring, u64 hart, u32 cid) {
   u32 nt = min_v(oc->n_tiles, 140u), nh = min_v(min_v(oc->n_harts < 1u ? 1u : oc->n_harts, 3u), nt);
   if (!nt || hart > nh) return;
@@ -627,30 +356,6 @@ static u32 measure_khz() {
   fence_ow(); __atomic_fetch_and(const_cast<u32 *>(&oc->active_mask), ~hbit, __ATOMIC_RELEASE);
 }
 
-static void aux_helper_loop(u64 hart, u64 base_addr) {
-  auto *mb = reinterpret_cast<AuxMailbox *>(base_addr + X280_AUX_MB_OFF);
-  auto *oc = reinterpret_cast<OobCtrl *>(base_addr + OOB_CTRL_OFF);
-  auto *tiles = reinterpret_cast<volatile u32 *>(base_addr + OOB_TILES_OFF), *snap = reinterpret_cast<volatile u32 *>(base_addr + OOB_SNAP_OFF);
-  auto *ring = reinterpret_cast<OobSample *>(base_addr + OOB_RING_OFF);
-  while (!mb->ready) cpu_pause();
-  fence_all();
-  CopyCtx ctx;
-  ctx.init(AUX_DMA_TLB0 + static_cast<u32>(hart) * 16u, static_cast<u32>(hart * 2u), mb->local_bank);
-  for (u32 cid = mb->cluster_id; ; ) {
-    u32 cmd = oc->cmd;
-    if (cmd == 0u) { if (!helper_try_copy(ctx)) cpu_pause(); }
-    else if (cmd == 1u) oob_sample_loop(oc, tiles, ring, hart, cid);
-    else if ((cmd == 2u || cmd == 3u) && hart == 1u) {
-      for (u32 i = 0, nt = min_v(oc->n_tiles, 140u), nm = oc->noc_mode; i < nt; i++) {
-        if (cmd == 2u) { u32 d = tiles[i]; cfg_tlb_2m(OOB_TLB_BASE + i, d & 63u, (d >> 6) & 63u, d & 63u, (d >> 6) & 63u, TENSIX_REG_WIN, nm == 2u ? (i & 1u) : (nm & 1u)); }
-        else { volatile u32 *pm = reinterpret_cast<volatile u32 *>(WIN_2M_SYS + static_cast<u64>(OOB_TLB_BASE + i) * WINDOW_BYTES + 0x112100ULL); snap[2u * i] = pm[8]; snap[2u * i + 1u] = pm[9]; }
-      }
-      if (cmd == 2u) oc->head = 0u;
-      fence_ow(); oc->cmd = 0u; fence_ow();
-    } else cpu_pause();
-  }
-}
-
 static inline void enable_l2pf(u64 hart) {
   *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL) = 0x15811u;
   *reinterpret_cast<volatile u32 *>(L2PF_BASE + hart * 0x2000ULL + 4ULL) = 0x38C84Eu;
@@ -660,36 +365,35 @@ static inline void enable_l2pf(u64 hart) {
 
 extern "C" void x280_main(u64 hart, u64) {
   enable_l2pf(hart);
-  auto *hdr = ctrl_hdr();
+  if (hart != 0u) for (;;) cpu_pause();
   auto *st = stats_blk();
-  if (hart == 0u) {
-    u32 nw = st->n_workers, nb = st->n_banks, pe = st->prof_enable, am = st->aux_mask;
-    for (u64 i = 0; i < 0x2000ULL / 8ULL; i++) reinterpret_cast<volatile u64 *>(CTRL_BASE)[i] = 0ULL;
-    g_copy.active = 0; g_copy.helpers = 0; g_helper.gen = 0;
-    for (int h = 0; h < 4; h++) g_helper.done[h] = 0;
-    st->n_workers = nw ? nw : 140u; st->n_banks = (nb == 7u || nb == 8u) ? nb : 8u;
-    st->prof_enable = pe; st->aux_mask = am; st->khz = measure_khz();
-    init_aux_windows(); fence_ow();
-    dispatch_loop();
-  } else { while (!hdr->ready) cpu_pause(); fence_all(); c0_helper_loop(hart); }
+  u32 nw = st->n_workers, nb = st->n_banks;
+  for (u64 i = 0; i < 0x2000ULL / 8ULL; i++) reinterpret_cast<volatile u64 *>(CTRL_BASE)[i] = 0ULL;
+  st->n_workers = nw ? nw : 140u; st->n_banks = (nb == 7u || nb == 8u) ? nb : 8u;
+  fence_ow();
+  dispatch_loop();
 }
 
 extern "C" void aux_main(u64 hart, u64 base_addr) {
   enable_l2pf(hart);
-  if (hart != 0u) aux_helper_loop(hart, base_addr);
   auto *mb = reinterpret_cast<AuxMailbox *>(base_addr + X280_AUX_MB_OFF);
-  u32 banks = (mb->n_banks == 7u || mb->n_banks == 8u) ? mb->n_banks : 8u;
-  CopyCtx ctx; ctx.init(AUX_DMA_TLB0, 0, mb->local_bank);
-  for (u32 i = 0; i < 3; ++i) cfg_tlb_2m(AUX_C0_TLB0 + i, 8, 3, 8, 3, X280_DDR_BASE + i * WINDOW_BYTES, 0);
-  auto *c0_done = reinterpret_cast<volatile u64 *>(AUX_C0_BASE + X280_AUX_DONE_OFF + mb->cluster_id * 16);
-  g_copy.active = 0; g_copy.helpers = 0; mb->go_gen = 0ULL; fence_ow(); mb->ready = 1u; fence_ow();
-  for (u64 seen = 0ULL; ; ) {
-    u64 g = mb->go_gen;
-    if (g == seen) { cpu_pause(); continue; }
-    seen = g; fence_all();
-    bool logits = mb->op == 2u;
-    cluster_striped_copy(mb->dst + (logits ? AUX_C0_BASE : 0ULL), mb->src, mb->bytes, banks, mb->bank_mask, logits, ctx);
-    *c0_done = g; fence_ow();
+  if (hart == 0u) { fence_ow(); mb->ready = 1u; fence_ow(); for (;;) cpu_pause(); }
+  auto *oc = reinterpret_cast<OobCtrl *>(base_addr + OOB_CTRL_OFF);
+  auto *tiles = reinterpret_cast<volatile u32 *>(base_addr + OOB_TILES_OFF), *snap = reinterpret_cast<volatile u32 *>(base_addr + OOB_SNAP_OFF);
+  auto *ring = reinterpret_cast<OobSample *>(base_addr + OOB_RING_OFF);
+  while (!mb->ready) cpu_pause();
+  fence_all();
+  for (u32 cid = mb->cluster_id; ; ) {
+    u32 cmd = oc->cmd;
+    if (cmd == 1u) oob_sample_loop(oc, tiles, ring, hart, cid);
+    else if ((cmd == 2u || cmd == 3u) && hart == 1u) {
+      for (u32 i = 0, nt = min_v(oc->n_tiles, 140u), nm = oc->noc_mode; i < nt; i++) {
+        if (cmd == 2u) { u32 d = tiles[i]; cfg_tlb_2m(OOB_TLB_BASE + i, d & 63u, (d >> 6) & 63u, d & 63u, (d >> 6) & 63u, TENSIX_REG_WIN, nm == 2u ? (i & 1u) : (nm & 1u)); }
+        else { volatile u32 *pm = reinterpret_cast<volatile u32 *>(WIN_2M_SYS + static_cast<u64>(OOB_TLB_BASE + i) * WINDOW_BYTES + 0x112100ULL); snap[2u * i] = pm[8]; snap[2u * i + 1u] = pm[9]; }
+      }
+      if (cmd == 2u) oc->head = 0u;
+      fence_ow(); oc->cmd = 0u; fence_ow();
+    } else cpu_pause();
   }
 }
 

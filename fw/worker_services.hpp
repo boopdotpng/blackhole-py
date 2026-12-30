@@ -17,7 +17,7 @@ struct Queue {
   u32 outstanding, avail_shift, align;
   Transfer e[QN];
   u16 port[16];
-  u32 reads, banks, stage_tid, flag_end[2][2], flag_idx[2];
+  u32 reads, banks, flag_end[2][2], flag_idx[2];
   u16 dram_coord(u32 bank, u32 page) const { return port[bank | (page & 8u)]; }
 };
 static_assert(offsetof(Queue, fifo) == 0);
@@ -48,7 +48,7 @@ static COLD void q_init(u32 niu) {
   Q->avail_shift = 8 * buf; Q->align = niu ? 15u : 63u; Q->banks = dram_banks = bank_count();
 }
 
-INLINE void q_reset(u32 niu) { Q->issued = Q->retired = 0; Q->initiated = Q->fifo[niu][niu ? WRITE_BUF : READ_BUF].pushed; Q->stage_tid = QTID; }
+INLINE void q_reset(u32 niu) { Q->issued = Q->retired = 0; Q->initiated = Q->fifo[niu][niu ? WRITE_BUF : READ_BUF].pushed; }
 INLINE u32 tbusy(u32 n) { return read32(Q->outstanding + (n % QN) * 4); }
 INLINE u32 own_free(NocCmdBuf *cmd) { return (read32(reinterpret_cast<u32>(cmd) + NOC_CMD_BUF_AVAIL) >> Q->avail_shift) & 0xFFu; }
 INLINE void own_push(NocCmdBuf *cmd, Fifo &fifo) { push_cmd(cmd, fifo, [=] { return own_free(cmd); }); }
@@ -137,51 +137,40 @@ INLINE void q_push(u32 n, u32 end, u32 post_addr, u32 post_val) {
   t.end = end; t.addr = post_addr; t.val = post_val; Q->issued = n + 1; q_poll();
 }
 
-static COLD void wait_stage() { noc_drain(1, WRITE_BUF); wait_zero(outgoing_reg(1, Q->stage_tid)); }
-
 static COLD void q_move(u32 write, u32 tid, u32 lo, u32 hi, u32 size, u32 local) {
   u32 niu = Q->niu;
-  if (!((local ^ lo) & ((write || is_tile(hi)) ? 15u : 63u)))
+  if (write || !((local ^ lo) & (is_tile(hi) ? 15u : 63u)))
     return noc_move_tid(niu, write, tid, 128, lo, hi, size, local, Q->port);
-  if (!write && niu) wait_stage();
   while (size) {
-    u32 n;
-    if (!write) {
-      u32 stage = niu ? WRITE_STAGE : READ_STAGE, sub = lo & 63u;
-      n = min_v(size, READ_STAGE_SIZE - sub);
-      noc_move_tid(niu, 0, tid, 0, lo - sub, hi, sub + n, stage, Q->port);
-      noc_wait(niu, tid, 1);
-      copy_l1(local, stage + sub, n);
-    } else {
-      u32 at = WRITE_STAGE + (lo & 15u);
-      n = min_v(size, WRITE_STAGE_SIZE - 16);
-      wait_stage(); copy_l1(at, local, n); readback((at + n - 1) & ~3u); fence();
-      noc_move_tid(1, 1, tid, 0, lo, hi, n, at, Q->port);
-      Q->stage_tid = tid;
-    }
+    u32 stage = niu ? WRITE_STAGE : READ_STAGE, sub = lo & 63u, n = min_v(size, READ_STAGE_SIZE - sub);
+    noc_move_tid(niu, 0, tid, 0, lo - sub, hi, sub + n, stage, Q->port);
+    noc_wait(niu, tid, 1);
+    copy_l1(local, stage + sub, n);
     local += n; size -= n; lo += n; hi += lo < n;
   }
-  if (!write) fence();
+  fence();
 }
 
 static COLD void drain() { while (Q->retired != Q->issued) q_retire(); fence(); }
 static COLD void q_wait_slot() { while (Q->issued - Q->retired == QN) q_retire(); }
 
+INLINE void emit_dram_span(StreamPort port, Fifo &fifo, u32 page, u32 within, u32 at, u32 size, u32 banks) {
+  for (;;) {
+    u32 k = min_v(size, 4096u - within);
+    port.address(page, within, at, banks); port.cmd->at_len_be = k; own_push(port.cmd, fifo);
+    if (!(size -= k)) [[likely]] break;
+    at += k; page++; within = 0;
+  }
+}
+
 static __attribute__((noinline)) void dram_rows(u32 tid, u32 lo, u32 hi, u32 size, u32 rows, u32 pitch, u32 local) {
   auto port = Q->stream;
-  const u32 page_step = pitch >> 12, within_step = pitch & 4095u, fits = 4096 - size, counter = outstanding_reg(Q->niu, tid), banks = Q->banks;
+  const u32 page_step = pitch >> 12, within_step = pitch & 4095u, counter = outstanding_reg(Q->niu, tid), banks = Q->banks;
   auto fifo = *Q->own;
   u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
-  port.cmd->packet_tag = tid << 10; port.cmd->at_len_be = size;
+  port.cmd->packet_tag = tid << 10;
   for (;;) {
-    port.address(page, within, local, banks);
-    if (within > fits) [[unlikely]] {
-      u32 n0 = 4096 - within;
-      port.cmd->at_len_be = n0; own_push(port.cmd, fifo);
-      port.address(page + 1, 0, local + n0, banks);
-      port.cmd->at_len_be = size - n0; own_push(port.cmd, fifo);
-      port.cmd->at_len_be = size;
-    } else own_push(port.cmd, fifo);
+    emit_dram_span(port, fifo, page, within, local, size, banks);
     if (!--rows) break;
     page += page_step;
     if ((within += within_step) >= 4096) { within -= 4096; page++; }
@@ -189,13 +178,6 @@ static __attribute__((noinline)) void dram_rows(u32 tid, u32 lo, u32 hi, u32 siz
     if (!(rows & 63u)) while (read32(counter) > 96) {}
   }
   *Q->own = fifo;
-}
-
-static COLD void atomic_fetch_add(u32 niu, u32 addr, u32 coord, u32 response) {
-  auto *c = cmd_buf(niu, ATOMIC_BUF);
-  c->ret.lo = response; c->ctrl = ATOMIC_CTRL | CTRL_RESP_MARKED;
-  noc_issue_atomic(niu, addr, coord);
-  c->ctrl = ATOMIC_CTRL; noc_drain(niu, ATOMIC_BUF); wait_zero(outstanding_reg(niu, 1));
 }
 
 extern "C" {
@@ -206,11 +188,7 @@ void fw_wait(u32 addr, u32 target) {
   fence();
 }
 
-void fw_atomic(u32 addr, u32 coord_niu, u32 response) {
-  if (response) [[unlikely]] return atomic_fetch_add(coord_niu >> 24, addr, coord_niu & 0xFFFu, response);
-  if (coord_niu >> 24) noc_issue_atomic(1, addr, coord_niu & 0xFFFu);
-  else noc_issue_atomic(0, addr, coord_niu);
-}
+void fw_atomic(u32 addr, u32 coord_niu) { noc_issue_atomic(coord_niu >> 24, addr, coord_niu & 0xFFFu); }
 
 void fw_bcast(u32 addr, u32 size, u32 rect, u32 sent, u32 val) {
   broadcast(addr, size, rect, sent, val);
@@ -254,18 +232,12 @@ void fw_dma(u32 buf_ptr, u32 off, u32 local, u32 size_rows, u32 out, u32 val, u3
   if (Q->issued - Q->retired == QN) [[unlikely]] q_wait_slot();
   if (pitch || (Q->niu && rect) || static_cast<s32>(hi) >= 0 || size_rows - 1 >= 128 * 4096 || ((local ^ lo) & Q->align)) [[unlikely]]
     return dma_slow(lo, hi, local, size_rows, out, val, rect, pitch);
-  u32 n = Q->issued, tid = QTID + n % QN, banks = Q->banks, size = size_rows, at = local;
+  u32 n = Q->issued, tid = QTID + n % QN;
   if (size_rows <= 16) readback((local + size_rows - 1) & ~3u);
   auto port = Q->stream;
   auto fifo = *Q->own;
-  u32 page = (lo >> 12) | (hi << 20), within = lo & 4095u;
   port.cmd->packet_tag = tid << 10;
-  for (;;) {
-    u32 k = min_v(size, 4096u - within);
-    port.address(page, within, at, banks); port.cmd->at_len_be = k; own_push(port.cmd, fifo);
-    if (!(size -= k)) [[likely]] break;
-    at += k; page++; within = 0;
-  }
+  emit_dram_span(port, fifo, (lo >> 12) | (hi << 20), lo & 4095u, local, size_rows, Q->banks);
   *Q->own = fifo;
   Transfer &t = Q->e[n % QN];
   t.rect = rect; t.local = local; t.size = size_rows;
@@ -280,7 +252,8 @@ COLD void fw_exchange(u32 src, u32 dst, u32 size) {
   write32(EXCHANGE_STAGE + 16, 0);
   write_words(EXCHANGE_STAGE, src, dst | (read32(CORE_NOC) << 21), size, (count << 16) | (EXCHANGE_STAGE + 16));
   fence();
-  noc_write(link_work(slot), read32(LINK_NOC), EXCHANGE_STAGE, 16);
+  noc_move_tid(0, 1, 5, 0, link_work(slot), read32(LINK_NOC), 16, EXCHANGE_STAGE);
+  noc_wait(0, 5, 1);
   WAIT_FAST(read32(EXCHANGE_STAGE + 16) >= 1);
 }
 

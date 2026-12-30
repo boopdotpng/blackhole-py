@@ -95,7 +95,6 @@ X280_RESET_VEC_HI, X280_SCRATCH_HI, X280_RNMI_TRIG_HI, X280_RNMI_VEC_HI = (
 X280_SCRATCH_PA, X280_CCACHE_WAYEN = 0x0000_2001_0100, 0x0000_0201_0008
 X280_CLUSTERS = (abi.X280_TILE, (8, 9), (8, 5), (8, 7))
 X280_CLUSTER_BASES = (abi.X280_DDR_BASE,) * 3 + (abi.X280_DDR_BASE + 0x400000,)
-X280_CLUSTER_LOCAL_BANKS = (5, 6, 7, 7)
 X280_PLL_SOLUTIONS = {200: (128, (15, 15, 15, 15)), 1750: (140, (1, 1, 1, 1))}
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xFFB121B0, 0x47800, 1 << 11, 0x180BF
 TT_TIMEOUT_MS = float(getenv("TT_TIMEOUT_MS", 30000))
@@ -249,7 +248,7 @@ class Card:
       ct = X280_CLUSTERS[cid]
       until(f"{self.name} X280 C{cid} RNMI park", lambda ct=ct: self.read32(ct, X280_SCRATCH_HI + 0x3C) != 0 or None, 2.0, step=0.001)
     self._slew_pll4(200 if cold_mask else 1750)
-    self._x280_clusters, aux_mask = [X280_CLUSTERS[cid] for cid in want], 0
+    self._x280_clusters = [X280_CLUSTERS[cid] for cid in want]
     for cid in want:
       ct, base = X280_CLUSTERS[cid], X280_CLUSTER_BASES[cid]
       if cold_mask & (1 << (4 + cid)):
@@ -261,13 +260,12 @@ class Card:
       self.at(ct, X280_RESET_VEC_HI)[:32] = struct.pack("<4Q", *([base] * 4))
       if cid:
         self.at(ct, base)[:len(padded_fw)] = padded_fw
-        self.at(ct, base + abi.X280_AUX_MB_OFF)[:64] = struct.pack("<4I", 0, cid, X280_CLUSTER_LOCAL_BANKS[cid], self.grid.banks) + bytes(48)
+        self.at(ct, base + abi.X280_AUX_MB_OFF)[:64] = struct.pack("<2I", 0, cid) + bytes(56)
         self.at(ct, base + abi.OOB_CTRL_OFF)[:64] = bytes(64)
-        aux_mask |= 1 << cid
     win.mv[abi.X280_AUX_MB_OFF:abi.X280_AUX_MB_OFF + 64] = bytes(64)
     win.mv[abi.X280_CTRL_OFF:abi.X280_CTRL_OFF + 64] = bytes(64)
-    stats = win.view(abi.X280_STATS_OFF, 224, fmt="I").mv
-    stats[7], stats[8], stats[10], stats[52] = len(self.workers), self.grid.banks, 1, aux_mask
+    stats = win.view(abi.X280_STATS_OFF, 192, fmt="I").mv
+    stats[7], stats[8] = len(self.workers), self.grid.banks
     win.mv[:len(padded_fw)] = padded_fw
     if cold_mask: self.write32(ARC, L2CPU_RESET_REG, rst | cold_mask)
     for cid in warm: self.write32(X280_CLUSTERS[cid], X280_RNMI_TRIG_HI, 0)

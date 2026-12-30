@@ -88,7 +88,7 @@ void boot_subordinates() {
 void zero_ctrl(u32 bytes) { for (u32 a = KERNEL_CTRL; a < KERNEL_CTRL + bytes; a += 16) write_words(a, 0, 0, 0, 0); fence(); }
 
 INLINE u32 new_code(const DispatchSlot *slot, u32 last) {
-  u32 gen = slot->code_gen, stale = (read32(last) != gen) || (slot->flags & SLOT_NEW_CODE);
+  u32 gen = slot->code_gen, stale = read32(last) != gen;
   write32(last, gen);
   return stale;
 }

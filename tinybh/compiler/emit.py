@@ -363,7 +363,7 @@ class Emitter(RV32Builder):
     self.score.configure(*op.arg.cfg, *cfg.addr_mod_sets(7, dst_incr=stride if op.dst[0].rows == 16 else 16))
     if len(spec[1]) == 1: self.score.configure(*cfg.addr_mod_sets(2, srca_clear=1, srcb_clear=1, dst_clear=1, fidelity_clear=1))
     if op.id not in self.hoisted: self.score.tx(*op.arg.setup)
-    self._run_replay(spec)
+    self._run_mop(spec, W.SFPU, W.MATH)
     self.score.tx(*([tt.SFPNOP()] * drain))
     return True
 

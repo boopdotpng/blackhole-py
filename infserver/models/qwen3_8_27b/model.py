@@ -53,7 +53,7 @@ from infserver.models.qwen3_8_27b.kernels import (
   make_swiglu_gu,
   rope_tables,
 )
-from infserver.sampler import make_rng
+from infserver.sampler import make_rng, sample_token
 
 
 class Qwen3_8_27B:
@@ -443,11 +443,8 @@ class Qwen3_8_27B:
     )
     rng = make_rng(seed)
 
-    from infserver.x280 import X280Sampler
-
     tok_p = Param("tok", "i", bounds=(0, VOCAB - 1))
     pos_p = Param("pos", "i", bounds=(0, self.max_ctx - 1))
-    sampler = X280Sampler(self.ranks[0].dev)
 
     body_g = Queue(self.cluster)
     body_scratch = self.build_decode_body(body_g, tok_p, pos_p)
@@ -455,13 +452,11 @@ class Qwen3_8_27B:
 
     head_g = Queue(self.cluster)
     logit_bufs, head_scratch = self.build_head(head_g)
-    sampler.enqueue(head_g, logit_bufs, vocab_size=VOCAB)
     head_run = head_g.compile()
 
     decode_g = Queue(self.cluster)
     d_body_scratch = self.build_decode_body(decode_g, tok_p, pos_p)
     d_logits, d_head_scratch = self.build_head(decode_g)
-    sampler.enqueue(decode_g, d_logits, vocab_size=VOCAB)
     decode_run = decode_g.compile()
 
     try:
@@ -472,10 +467,10 @@ class Qwen3_8_27B:
         t_pre = time.perf_counter() - t_pre0
         return [], dict(prefill_tokens=len(prompt_ids), prefill_s=t_pre, prefill_tok_s=len(prompt_ids) / max(t_pre, 1e-9), decode_ms=0.0)
       seen = list(prompt_ids)
-      head_run.run(sampler.patches(params, seen, rng), wait=True)
+      head_run.run(wait=True)
       t_pre = time.perf_counter() - t_pre0
 
-      nxt = sampler.token()
+      nxt = sample_token(self.read_logits(logit_bufs)[:VOCAB], params, seen, rng)
       generated = [nxt]
       seen.append(nxt)
 
@@ -483,13 +478,12 @@ class Qwen3_8_27B:
       for step in range(max_new_tokens - 1):
         p = len(prompt_ids) + step
         t0 = time.perf_counter()
-        decode_run.run({"tok": int(nxt), "pos": p, **sampler.patches(params, seen, rng)}, wait=True)
-        nxt = sampler.token()
+        decode_run.run({"tok": int(nxt), "pos": p}, wait=True)
+        nxt = sample_token(self.read_logits(d_logits)[:VOCAB], params, seen, rng)
         step_times.append(time.perf_counter() - t0)
         generated.append(nxt)
         seen.append(nxt)
     finally:
-      sampler.close()
       for b in (*body_scratch, *head_scratch, *logit_bufs, *d_body_scratch, *d_head_scratch, *d_logits):
         b.free()
 

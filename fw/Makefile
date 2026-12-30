@@ -42,7 +42,7 @@ $(OUT)/worker.bin $(OUT)/worker.elf &: worker.cpp worker_services.hpp abi.hpp no
 $(OUT)/fast_dma.bin $(OUT)/fast_dma.elf &: fast_dma.cpp abi.hpp $(LINK) Makefile
 	$(call BUILD_FW,fast_dma,0x0,0x1000,$(RV32_FLAGS) -O2)
 
-$(OUT)/x280.bin $(OUT)/x280.elf $(OUT)/rnmi.bin &: x280.cpp x280_sampler.hpp abi.hpp $(LINK) Makefile
+$(OUT)/x280.bin $(OUT)/x280.elf $(OUT)/rnmi.bin &: x280.cpp abi.hpp $(LINK) Makefile
 	$(call BUILD_FW,x280,0x0,0x10000,$(RV64_FLAGS))
 	$(OBJCOPY) -j .rnmi -O binary $(OUT)/x280.elf $(OUT)/rnmi.bin
 

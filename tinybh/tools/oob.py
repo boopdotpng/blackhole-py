@@ -284,14 +284,13 @@ class OobProfiler:
 oob_profile = OobProfiler
 
 def x280_stats(card: Card) -> dict[str, Any]:
-  """Read live X280 dispatch, copy, sampler, and cycle-breakdown counters directly from coherent L3."""
-  raw = bytes(card._x280_win.mv[abi.X280_STATS_OFF:abi.X280_STATS_OFF + 208])
-  u32s, u64s, traps, (s_rd, s_cmp) = (struct.unpack_from(f, raw, o) for f, o in (("<12I", 0), ("<6Q", 48), ("<12Q", 96), ("<2Q", 192)))
-  keys32 = ("cp_work_done", "cp_prog_count", "cp_code_gen", "cp_exec_count", "dma_copy_count", "cpu_call_count",
-            "khz", "n_workers", "n_banks", "prof_head", "prof_enable", "last_sample_tok")
-  return {**dict(zip(keys32, u32s)), "cp_launch_us": u64s[0] / 50.0, "cp_wait_us": u64s[1] / 50.0,
-          "cp_code_us": u64s[2] / 50.0, "dma_bytes": u64s[3], "dma_us": u64s[4] / 50.0, "cpu_call_us": u64s[5] / 50.0,
-          "sample_read_us": s_rd / 50.0, "sample_compute_us": s_cmp / 50.0, "traps": [(traps[i], traps[4 + i], traps[8 + i]) for i in range(4)]}
+  """Read live X280 dispatch, copy, and cycle-breakdown counters directly from coherent L3."""
+  raw = bytes(card._x280_win.mv[abi.X280_STATS_OFF:abi.X280_STATS_OFF + 192])
+  u32s, u64s, traps = (struct.unpack_from(f, raw, o) for f, o in (("<12I", 0), ("<6Q", 48), ("<12Q", 96)))
+  keys32 = ("cp_work_done", "cp_prog_count", "cp_code_gen", "cp_exec_count", "dma_copy_count", None, "khz", "n_workers", "n_banks")
+  return {**{k: v for k, v in zip(keys32, u32s) if k}, "cp_launch_us": u64s[0] / 50.0, "cp_wait_us": u64s[1] / 50.0,
+          "cp_code_us": u64s[2] / 50.0, "dma_bytes": u64s[3], "dma_us": u64s[4] / 50.0,
+          "traps": [(traps[i], traps[4 + i], traps[8 + i]) for i in range(4)]}
 
 def hang_report(card: Card, *, max_workers: int = 8) -> str:
   """Inspect X280 and worker L1 status registers to format a diagnostic hang report."""
