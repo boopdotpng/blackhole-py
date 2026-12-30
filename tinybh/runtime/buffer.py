@@ -1,8 +1,6 @@
-"""Device memory descriptors and live buffers (`Buffer`), layouts (`TILED`, `ROW_MAJOR`), and L1 sharding (`ShardPlan`)."""
+"""Device memory descriptors and live buffers (`Buffer`), layouts (`TILED`, `ROW_MAJOR`), and L1 sharding."""
 from __future__ import annotations
-from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Any, Callable, Sequence, TypeAlias
 import ml_dtypes
 import numpy as np
@@ -11,7 +9,7 @@ from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
 from tinybh.runtime.card import Card, Mem, Workers
 from tinybh.runtime.cluster import get_card
-from tinybh.runtime.graph import Queue, _capture
+from tinybh.runtime.graph import Queue, _Op, _capture
 
 class Layout(Enum):
   """Physical memory layout of a `Buffer` (`TILED` 16-column Tensix faces or `ROW_MAJOR` contiguous rows)."""
@@ -117,33 +115,6 @@ def _host_array(a, dtype=None):
   if dtype is None or a.dtype != _DT_TO_NP[dtype]: raise TypeError(f"cannot upload {a.dtype} as {dtype}")
   return a, dtype
 
-@dataclass(frozen=True, slots=True)
-class ShardPlan:
-  """Mapping from logical shard keys to worker core IDs on one device."""
-  rank: int
-  groups: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
-  @property
-  def mask(self) -> int:
-    """Bitmask of all worker core IDs participating in this shard plan."""
-    return sum(1 << cid for _, ids in self.groups for cid in ids)
-  @classmethod
-  def build(cls, grid, rank:int, select:Callable[[int, int, int], int | tuple[int, ...] | None]) -> ShardPlan:
-    """Evaluate `select(rank, x, y)` across every worker on `grid` and group workers sharing a shard key."""
-    groups: dict[tuple[int, ...], list[int]] = {}
-    for cid in range(grid.workers):
-      if (key := select(rank, *divmod(cid, grid.rows))) is None: continue
-      if type(key) is int: key = (key,)
-      if not isinstance(key, tuple) or any(type(i) is not int or i < 0 for i in key): raise ValueError(f"invalid shard index {key!r}")
-      groups.setdefault(key, []).append(cid)
-    return cls(rank, tuple((k, tuple(ids)) for k, ids in groups.items()))
-  def local_shape(self, shape:tuple[int, ...]) -> tuple[int, ...]:
-    """Return the per-worker slice shape after indexing `shape` by each shard key."""
-    if not self.groups: raise ValueError("no workers selected")
-    depth = len(self.groups[0][0])
-    if any(len(k) != depth or depth >= len(shape) or any(i >= n for i, n in zip(k, shape)) for k, _ in self.groups):
-      raise ValueError(f"incompatible shard index for {shape}")
-    return shape[depth:]
-
 def _eager(fn, cl=None):
   if (g := _capture.get()) is not None: return fn(g)
   g = Queue(cl)
@@ -236,7 +207,7 @@ class Buffer:
     self.dtype, self.space, self.name = dtype, space, name
     self.layout, self.face, self.core_mask, self.valid, self.mem = layout, f, core_mask, valid, mem
     if mem is not None:
-      if mem.nbytes < self.nbytes or (mem.space != "l1" if space is AddrSpace.LOCAL else mem.space not in ("dram", "pending")):
+      if mem.nbytes < self.nbytes or mem.space != ("l1" if space is AddrSpace.LOCAL else "dram"):
         raise ValueError("buffer exceeds its backing allocation or uses the wrong address space")
       if mem.space == "l1" and (region := mem.card.l1_allocs.get(id(mem.root))):
         mask = ((1 << len(mem.card.workers)) - 1) if core_mask is None else core_mask
@@ -324,8 +295,7 @@ class Buffer:
     shp, dtype = _shape_dtype(shape, dtype)
     s = _resolve_spec(shp, dtype, layout, space=AddrSpace.GLOBAL)
     if (graph := _capture.get()) is not None and graph._offline: return s
-    card = get_card(device)
-    return s.replace(mem=(graph._alloc_dram(card, s.nbytes) if graph is not None else card.alloc_dram(s.nbytes)))
+    return s.replace(mem=get_card(device).alloc_dram(s.nbytes))
 
   @classmethod
   def l1(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike | None=None,
@@ -440,38 +410,72 @@ class Buffer:
       t.card.copy_host(True, t.mem.addr, arr)
     return t
 
-  @classmethod
-  def from_safetensors(cls, file:str | Path | Any, name:str, *, index:Any=(), **kwargs:Any) -> Buffer:
-    """Load tensor `name` (optionally sliced by `index`) from a `.safetensors` path or `safe_open` handle into a `Buffer`."""
-    if (get_slice := getattr(file, "get_slice", None)) is not None: return cls.from_numpy(get_slice(name)[index], **kwargs)
-    from safetensors import safe_open
-    with safe_open(str(file), framework="np") as f: return cls.from_numpy(f.get_slice(name)[index], **kwargs)
-
   @staticmethod
   def shard_l1(src:np.ndarray | Buffer | Any, cards:DeviceLike | Sequence[DeviceLike] | None=None,
                select:str | Callable[[int, int, int], int | tuple[int, ...] | None] | None=None, *,
                dtype:DType | None=None, layout:Layout | None=None, face:int | tuple[int, int] | None=None,
                tilize:bool=False, group:int | None=None) -> Any:
-    """Upload and shard a NumPy array, safetensors slice, or DRAM `Buffer` directly into worker L1 SRAM.
-
-    Args:
-      src: Source NumPy array, safetensors `PySafeSlice`, or existing DRAM `Buffer`.
-      cards: Single card (`0`, `Card`) or sequence of cards for multi-card sharding.
-      select: Sharding policy:
-        - `None`: shard axis 0 contiguously by logical worker ID `cid = x * rows + y`.
-        - `'replicate'`: broadcast the full tensor to every active worker.
-        - `callable(rank, x, y) -> int | tuple[int, ...] | None`: return the shard index tuple for
-          worker `(x, y)` on card `rank`, or `None` to skip that worker.
-      dtype: Target device dtype (required when converting NumPy/safetensors data).
-      layout: `bh.TILED` or `bh.ROW_MAJOR`.
-      face: Optional hardware face height override.
-      tilize: Pack dense matrices into Tensix faces before uploading.
-      group: Optional BFP shared-exponent face group size.
-
-    Returns:
-      A single L1 `Buffer` when `cards` is one device, or a tuple of per-card L1 `Buffer | None`s.
-    """
-    return _eager(lambda g: g.shard_l1(src, cards, select, dtype=dtype, layout=layout, face=face, tilize=tilize, group=group))
+    """Upload and shard a NumPy array, safetensors slice, or DRAM `Buffer` directly into worker L1 SRAM."""
+    is_buf = isinstance(src, Buffer)
+    if cards is None: cards = src.card if is_buf else 0
+    single = isinstance(cards, (int, str, Card))
+    cards_t = (get_card(cards),) if single else tuple(get_card(c) for c in cards)
+    if not cards_t or len(set(cards_t)) != len(cards_t): raise ValueError("expected distinct cards")
+    if is_buf:
+      if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout):
+        raise ValueError("expected a dense DRAM buffer with matching dtype and layout")
+      if cards_t != (src.card,) or src.dtype in dtypes.bfps: raise ValueError("use a local non-BFP DRAM source per card")
+      assert src.mem is not None
+      src.mem.check()
+      shape, dtype, layout = src.shape, src.dtype, src.layout
+    else: shape = tuple(src.get_shape()) if hasattr(src, "get_shape") else src.shape
+    if select is None and len(shape) < (3 if (tilize or (is_buf and src.face is not None)) else 2):
+      raise ValueError(f"default axis-0 sharding requires more dims for {shape}; use select='replicate'")
+    if select not in (None, "replicate") and not callable(select): raise TypeError(f"invalid select {select!r}")
+    def _run(g: Queue):
+      out = []
+      for rank, card in enumerate(cards_t):
+        groups_map: dict[tuple[int, ...], list[int]] = {}
+        for cid in range(card.grid.workers):
+          key = select(rank, *divmod(cid, card.grid.rows)) if callable(select) else (() if select == "replicate" else ((cid,) if cid < shape[0] else None))
+          if key is None: continue
+          if type(key) is int: key = (key,)
+          if not isinstance(key, tuple) or any(type(i) is not int or i < 0 for i in key): raise ValueError(f"invalid shard index {key!r}")
+          groups_map.setdefault(key, []).append(cid)
+        if not groups_map:
+          out.append(None)
+          continue
+        depth = len(next(iter(groups_map)))
+        if any(len(k) != depth or depth >= len(shape) or any(i >= n for i, n in zip(k, shape)) for k in groups_map):
+          raise ValueError(f"incompatible shard index for {shape}")
+        local, mask, uploads = shape[depth:], sum(1 << cid for ids in groups_map.values() for cid in ids), []
+        if is_buf:
+          assert src.mem is not None
+          if src.face and len(local) < 2: raise ValueError("shard only the leading buffer dimensions")
+          dst = Buffer.l1(src.replace(_tiles=src.tiles[depth:], mem=None), device=card, core_mask=mask)
+          for key, ids in groups_map.items():
+            off = 0
+            for n, idx in zip(src.tiles, key): off = off * n + idx
+            uploads.append((src.mem.view(off * dst.nbytes, dst.nbytes), ids))
+        else:
+          for key, ids in groups_map.items():
+            a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize, group=group)
+            if spec.shape != local: raise ValueError("unexpected shard shape")
+            buf = card.alloc_host(a.nbytes)
+            assert buf.host is not None
+            buf.host[:] = memoryview(a).cast("B")
+            uploads.append((buf, ids))
+          dst = Buffer.l1(spec, device=card, core_mask=mask)
+        assert dst.mem is not None
+        g._refs[id(dst.mem.root)] = dst.mem.root
+        for buf, ids in uploads:
+          g._refs[id(buf.root)] = buf.root
+          for cid in ids:
+            g.ops.append(_Op("copy_local", card, False, "shard_l1",
+                             ((1 << 62) | (card.grid.core_noc(cid) << 32) | dst.mem.addr, buf, dst.nbytes), (buf,), (dst.mem,)))
+        out.append(dst)
+      return out[0] if single else tuple(out)
+    return _eager(_run)
 
   @classmethod
   def _make(cls, shape:Shape, fn:Callable[[tuple[int, ...], Any], np.ndarray], *,

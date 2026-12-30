@@ -93,11 +93,11 @@ def _prepare_shards(q: Queue, logits: Any, vocab_size: int | None) -> tuple[Card
     (m0, n0, _, _), (m1, _, _, _) = specs
     if m1.card is card: return card, m0, m1, vsize, n0, dt, stride, (m0, m1)
     nb = min(m1.nbytes, round_up((vsize - n0) * elem, 64)) if stride == 0 else m1.nbytes
-    recv = q._alloc_dram(card, nb)
+    recv = card.alloc_dram(nb)
     q.copy(recv, m1, nbytes=nb, name="x280_logits_gather")
     return card, m0, recv, vsize, n0, dt, stride, (m0, recv)
   if stride != 0: raise ValueError("multi-shard (>2) x280.sample requires contiguous 1x16 or ROW_MAJOR logits")
-  full = q._alloc_dram(card, round_up(vsize * elem, 64))
+  full = card.alloc_dram(round_up(vsize * elem, 64))
   rem, off = vsize, 0
   for m, n, _, _ in specs:
     if rem <= 0: break

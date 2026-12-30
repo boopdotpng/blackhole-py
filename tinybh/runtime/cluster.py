@@ -40,15 +40,6 @@ class SharedRing:
     """Reset the ring's producer and consumer counters to zero."""
     if self.va is None: raise ValueError("PCIe ring is closed")
     self.ctl[0] = self.ctl[4] = 0
-  def prod_addr(self, card:Card) -> int:
-    """Return the producer counter bus address as mapped for `card`."""
-    return self.bus[card]
-  def cons_addr(self, card:Card) -> int:
-    """Return the consumer counter bus address as mapped for `card`."""
-    return self.bus[card] + 16
-  def slot_addr(self, card:Card, slot:int) -> int:
-    """Return the data payload bus address of ring `slot` as mapped for `card`."""
-    return self.bus[card] + 4096 + (slot % self.slots) * self.slot_bytes
   def close(self):
     """Unpin this ring from all cards and release its anonymous host mapping."""
     if self.va is None: return

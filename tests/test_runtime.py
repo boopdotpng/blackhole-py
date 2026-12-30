@@ -6,10 +6,8 @@ import struct
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import ml_dtypes
 import numpy as np
 import pytest
-from safetensors.numpy import save_file
 
 import tinybh
 from tinygrad.dtype import dtypes
@@ -18,7 +16,7 @@ from tinybh.runtime.abi import L1_END, Program
 from tinybh.runtime.card import Mem, RingQueue
 from tinybh.runtime.grid import worker_x, worker_y
 from tinybh.runtime.sys import Allocator, visible_cards
-from tinybh.runtime.buffer import Buffer, ROW_MAJOR, ShardPlan, TILED
+from tinybh.runtime.buffer import Buffer, ROW_MAJOR, TILED
 from tinybh.runtime.graph import _capture
 
 
@@ -63,7 +61,7 @@ def test_full_worker_grid(grid):
   assert abi.X280_TILE not in grid.worker_coords()
 
 
-def test_layouts_safetensors_and_shard_plan(tmp_path):
+def test_layouts_and_shard_l1():
   a = np.arange(2 * 37 * 19, dtype=np.float32).reshape(2, 37, 19).swapaxes(-1, -2)
   row, spec = Buffer.pack_numpy(a, layout=ROW_MAJOR)
   assert (spec.layout, row.tobytes()) == (ROW_MAJOR, a.tobytes())
@@ -98,25 +96,14 @@ def test_layouts_safetensors_and_shard_plan(tmp_path):
   np.testing.assert_array_equal(bits, [[0x3F80, 0xC020], [0x3F00, 0x4088]])
   assert bspec.dtype == dtypes.bf16
 
-  path = str(tmp_path / "model.safetensors")
-  save_file({"w": w.astype(ml_dtypes.bfloat16)}, path)
-  with patch.object(Buffer, "from_numpy", side_effect=Buffer.pack_numpy):
-    st_row, st_spec = Buffer.from_safetensors(path, "w", index=1, layout=ROW_MAJOR)
-  np.testing.assert_array_equal(st_row, bits[1])
-  assert st_spec.dtype == dtypes.bf16
-
-  p0 = ShardPlan.build(P100, 0, lambda r, x, y: (r, x) if x % 2 else None)
-  p1 = ShardPlan.build(P150, 1, lambda r, x, y: (r, x) if x % 2 else None)
-  assert (p0.mask.bit_count(), p1.mask.bit_count()) == (60, 70)
-  assert (p1.groups[-1], p0.local_shape((2, 14, 19, 37))) == (((1, 13), tuple(range(130, 140))), (19, 37))
-  with pytest.raises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: -1)
-  with pytest.raises(ValueError): ShardPlan.build(P150, 0, lambda r, x, y: () if y else 0).local_shape((14, 19, 37))
-
   card, g, arr = _FakeCard(), Queue(), np.zeros((4, 16, 16), dtype=np.float32)
-  assert (g.shard_l1(arr, card, tilize=True).shape, g.shard_l1(arr, card, tilize=True).core_mask) == ((16, 16), 0xF)
+  sh = Buffer.shard_l1(arr, card, tilize=True)
+  assert (sh.shape, sh.core_mask) == ((16, 16), 0xF)
   l1_rep = g._with_capture(lambda: Buffer.from_numpy(arr[0], tilize=True, device=card, l1=True, cores=3))
   dram_tmp = g._with_capture(lambda: Buffer.from_numpy(arr[0], tilize=True, device=card))
-  assert (l1_rep.shape, l1_rep.core_mask, dram_tmp.shape, dram_tmp.mem.space) == ((16, 16), 0x7, (16, 16), "pending")
+  assert (l1_rep.shape, l1_rep.core_mask, dram_tmp.shape, dram_tmp.mem.space) == ((16, 16), 0x7, (16, 16), "dram")
+  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda r, x, y: -1, tilize=True)
+  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda r, x, y: () if y else 0, tilize=True)
 
 
 def test_one_ordered_stream_and_ring_backpressure():
@@ -189,40 +176,6 @@ def test_jit_auto_param_patching_and_per_instance():
   m1, m2 = Model(), Model()
   assert m1.step(t1, pos.bind(3)) is t1 and m1.step(t1, pos.bind(5)) is t1 and m2.step(t1, pos.bind(7)) is t1
   assert (m1.traces, m2.traces) == (1, 1) and m1.step.queue is not m2.step.queue
-
-
-def test_liveness_dram_reuse_and_bank_staggering():
-  card, prog, g = _FakeCard(), Program(bytes(64), "dummy"), Queue()
-  x_in = Buffer((16, 16, 16), dtypes.f32, mem=card.alloc_dram(16 * 1024))
-  a, b, c, d = (g._empty((n, 16, 16), dtypes.f32, device=card) for n in (16, 32, 16, 16))
-  c_hi = c.mem.view(8192, 8192)
-  assert a.mem.space == "pending"
-  with pytest.raises(ValueError): a.mem.check()
-  with pytest.raises(ValueError): Queue().exec(card, prog, [a.mem])
-  for r, w in ((x_in.mem, a.mem), (a.mem, b.mem), (b.mem, c.mem), (c_hi, d.mem)):
-    g.exec(card, prog, [r, w], reads=[r], writes=[w])
-  cg = g.compile()
-  assert [m.space for m in (a.mem, b.mem, c.mem, d.mem, c_hi)] == ["dram"] * 5
-  assert (c_hi.addr, cg.arena_bytes[card], a.mem.addr) == (c.mem.addr + 8192, 48 * 1024, c.mem.addr)
-  assert (a.mem.addr + a.nbytes <= b.mem.addr or b.mem.addr + b.nbytes <= a.mem.addr)
-  assert (b.mem.addr + b.nbytes <= c.mem.addr or c.mem.addr + c.nbytes <= b.mem.addr)
-  assert d.mem.root is not a.mem.root and a.mem.root is b.mem.root is c.mem.root
-  a.free()
-  assert not a.mem.root._freed
-  d.free()
-  assert d.mem._freed
-
-  def bank8(addr: int) -> int:
-    p = addr >> 12
-    return (p ^ (p >> 5) ^ (p >> 9)) & 7
-  card2, g2 = _FakeCard(1 << 32, 0x10000000), Queue()
-  bufs = [g2._empty((4096, 16, 16), dtypes.f32, device=card2) for _ in range(6)]
-  out = g2._empty((16, 16, 16), dtypes.f32, device=card2)
-  for b_i in bufs[:3]: g2.exec(card2, prog, [b_i.mem], writes=[b_i.mem])
-  g2.exec(card2, prog, [x.mem for x in bufs], reads=[x.mem for x in bufs[:3]], writes=[x.mem for x in bufs[3:]])
-  g2.exec(card2, prog, [x.mem for x in bufs[3:]] + [out.mem], reads=[x.mem for x in bufs[3:]], writes=[out.mem])
-  cg2 = g2.compile()
-  assert len({bank8(x.mem.addr) for x in bufs}) == 6 and cg2.arena_bytes[card2] - 6 * (16 << 20) < 2 << 20
 
 
 def test_null_device_factories_and_dtypes():

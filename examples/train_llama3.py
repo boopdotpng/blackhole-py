@@ -991,7 +991,7 @@ def _run_step(owner, batches, reuse: bool):
       mem_slots[id(y.mem)] = root_slots[id(y.mem.root)] = (f"tgt_{i}", y.mem.addr)
     owner._losses = [trainer.step(x, y) for trainer, x, y in batches]
     owner._step_graph = graph
-    owner._compiled = graph.compile(outputs=owner._losses, _inputs=(mem_slots, root_slots))
+    owner._compiled = graph.compile(_inputs=(mem_slots, root_slots))
     owner._temps = temps
     owner._step_sig = sig
   owner._compiled.run(patches, wait=True)

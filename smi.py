@@ -4,9 +4,29 @@ import argparse, csv, glob, os, re, select, shutil, signal, sys, termios, time, 
 from collections import deque
 from contextlib import closing
 from tinybh.runtime.abi import ETH_X
-from tinybh.runtime.card import (ARC, ARC_BOOT_STATUS, BOOT_RESULTS, RESET_ASIC, RESET_ASIC_DMC, RESET_PCIE_LINK, RESET_POST,
+from tinybh.runtime.card import (ARC, ARC_BOOT_STATUS, BOOT_RESULTS, LOCK_CTL, SET_POWER_STATE,
                                  TAG_ENABLED_ETH, TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, Card, until)
-from tinybh.runtime.sys import SYSFS_ROOT as SYS, read_sysfs
+from tinybh.runtime.grid import MAX_ROWS
+from tinybh.runtime.sys import FileIOInterface, SYSFS_ROOT as SYS, read_sysfs
+
+RESET_DEVICE, NOC_READ = 6, 18
+RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST = 1, 4, 5, 6
+
+class _AttachedCard(Card):
+  def __init__(self, node: int, *, allow_reset: bool = False):
+    self.node, self.allow_reset = node, allow_reset
+    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", (os.O_RDWR if allow_reset else os.O_RDONLY) | os.O_CLOEXEC | os.O_APPEND | os.O_NONBLOCK)
+  def ioctl(self, nr: int, fmt: str, *args: int) -> tuple[int, ...]:
+    if nr != NOC_READ and not (nr == LOCK_CTL and args[1] == 2):
+      if not self.allow_reset or nr not in (RESET_DEVICE, SET_POWER_STATE): raise PermissionError("read-only card attachment")
+    return super().ioctl(nr, fmt, *args)
+  def in_use(self) -> bool: return bool(self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2)
+  def reset_device(self, flag: int) -> bool: return self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)[-1] == 0
+  def read32(self, core: tuple[int, ...], addr: int) -> int:
+    x, y = core
+    if 1 <= x <= 16 and 2 <= y < 2 + MAX_ROWS: raise PermissionError("worker reads require a powered Card")
+    return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
+  def close(self) -> None: self.fd.close()
 
 TAGS = dict(vcore_mv=6, core_w=7, asic_raw=11, aiclk=14, l2cpuclk=17, eth_live=TAG_ETH_LIVE_STATUS, hb=TAG_HEARTBEAT,
             eth_on=TAG_ENABLED_ETH, fan_rpm=41, gddr_ue=50, gddr_c=51, board_limit_w=53, board_w=54, throttle_c=56,
@@ -71,7 +91,7 @@ class Mon:
     s = dict(card=self.idx, pcie_gen=gen, pcie_width=width, pcie_max_gen=max_gen, pcie_max_width=max_width)
     if self.card is None and t >= self.retry_at:
       self.type, self.bdf = rd(f"{SYS}/tenstorrent!{self.idx}/tt_card_type") or "?", bdf(self.idx)
-      try: self.card, self.err = Card.attach(self.idx), None
+      try: self.card, self.err = _AttachedCard(self.idx), None
       except OSError as e: self.err, self.retry_at = str(e), t + 5
     if self.card is not None:
       try:
@@ -164,9 +184,9 @@ def render(mons, samples, args, live=True):
 
 def reset(idxs, sbr=True, dmc=False, force=False):
   def issue(idx, flag):
-    with closing(Card.attach(idx, allow_reset=True)) as c: return c.reset_device(flag)
+    with closing(_AttachedCard(idx, allow_reset=True)) as c: return c.reset_device(flag)
   def is_busy(i):
-    with closing(Card.attach(i)) as c: return c.in_use()
+    with closing(_AttachedCard(i)) as c: return c.in_use()
   bdfs, busy = {i: bdf(i) for i in idxs}, [i for i in idxs if is_busy(i)]
   if busy and not force: sys.exit(f"card(s) {busy} in use by another process (tt-metal / blackhole-py); stop it or pass --force")
   t0 = time.monotonic()
@@ -188,7 +208,7 @@ def reset(idxs, sbr=True, dmc=False, force=False):
       n = wait_for(f"{b} to reappear", back, 30)
       wait_for(f"{b} reset marker to clear", marker_clear, 30)
       if not issue(n, RESET_POST): raise OSError(f"POST_RESET failed for /dev/tenstorrent/{n}")
-      with closing(Card.attach(n, allow_reset=True)) as c:
+      with closing(_AttachedCard(n, allow_reset=True)) as c:
         wait_for("ARC boot", lambda: c.read32(ARC, ARC_BOOT_STATUS) & 1 or None, 15)
         def heartbeat():
           try: return c.telemetry(TAG_HEARTBEAT) or None

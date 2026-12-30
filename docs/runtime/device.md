@@ -27,7 +27,6 @@ Predefined Blackhole geometries: `P150` (`14x10 = 140` workers, 8 GDDR banks), `
     options:
       members:
         - all
-        - attach
         - alloc_dram
         - alloc_l1
         - alloc_host

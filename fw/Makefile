@@ -18,7 +18,7 @@ RV64_FLAGS := --target=riscv64-none-unknown-elf -march=rv64gcv -mabi=lp64d -mcmo
 WORKER_ABI := -fno-lto -ffixed-x6 -ffixed-x7 -ffixed-x28 -ffixed-x29 -ffixed-x30 -ffixed-x31
 
 LINK   := image.ld.in
-ELFS   := $(addprefix $(OUT)/,worker.elf erisc.elf x280.elf)
+ELFS   := $(addprefix $(OUT)/,worker.elf erisc.elf x280.elf fast_dma.elf)
 BINS   := $(ELFS:.elf=.bin) $(OUT)/rnmi.bin
 
 .PHONY: all asm clean
@@ -38,6 +38,9 @@ $(OUT)/erisc.bin $(OUT)/erisc.elf &: erisc.cpp abi.hpp noc.hpp $(LINK) Makefile
 
 $(OUT)/worker.bin $(OUT)/worker.elf &: worker.cpp worker_services.hpp abi.hpp noc.hpp $(LINK) Makefile
 	$(call BUILD_FW,worker,0x200,0x4200,$(RV32_FLAGS) $(WORKER_ABI) -O2)
+
+$(OUT)/fast_dma.bin $(OUT)/fast_dma.elf &: fast_dma.cpp abi.hpp $(LINK) Makefile
+	$(call BUILD_FW,fast_dma,0x0,0x1000,$(RV32_FLAGS) -O2)
 
 $(OUT)/x280.bin $(OUT)/x280.elf $(OUT)/rnmi.bin &: x280.cpp x280_sampler.hpp abi.hpp $(LINK) Makefile
 	$(call BUILD_FW,x280,0x0,0x10000,$(RV64_FLAGS))

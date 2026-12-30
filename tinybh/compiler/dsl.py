@@ -1347,7 +1347,7 @@ class BuiltKernel(_Launch):
           if j != arg_i and p.inputs[j].space == "L1" and other.mem is not None and m.addr < other.mem.addr + other.nbytes and other.mem.addr < m.addr + ins[arg_i].nbytes:
             raise ValueError("mutated L1 input cannot alias another L1 input")
     out = tuple(ins[upd[i]] if i in upd else (Buffer.l1(x.buffer(), device=card, cores=p.cores)
-                if x.space == "L1" else graph._empty(x.buffer(), device=cast(Any, card))) for i, x in enumerate(p.outputs))
+                if x.space == "L1" else Buffer.empty(x.buffer(), device=cast(Any, card))) for i, x in enumerate(p.outputs))
     reads, writes = [x.mem for x in ins], [m for x in out if (m := x.mem) is not None]
     assert p.binary is not None
     graph.exec(card, p.binary, reads + writes + values, reads=reads, writes=writes, timed=timed, _kernel=p, buf_reads=ins, buf_writes=out)

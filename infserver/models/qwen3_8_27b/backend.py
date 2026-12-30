@@ -93,7 +93,7 @@ class Qwen3_8_27BBackend(ModelBackend):
       hg = Queue(self.model.cluster)
       self._logit_bufs, self._head_scratch = self.model.build_head(hg)
       self._x280_sampler.enqueue(hg, self._logit_bufs, vocab_size=VOCAB)
-      self._head_run = hg.compile(outputs=self._logit_bufs)
+      self._head_run = hg.compile()
 
       # Fused body + head + X280 sample in one single decode graph (zero extra host round-trips).
       dg = Queue(self.model.cluster)
@@ -101,7 +101,7 @@ class Qwen3_8_27BBackend(ModelBackend):
       d_logits, h_scr = self.model.build_head(dg)
       self._x280_sampler.enqueue(dg, d_logits, vocab_size=VOCAB)
       self._decode_logits, self._decode_scratch = d_logits, b_scr + h_scr
-      self._decode_run = dg.compile(outputs=d_logits)
+      self._decode_run = dg.compile()
 
       cg = Queue(self.model.cluster)
       self.model.build_reset_caches(cg)

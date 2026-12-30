@@ -14,7 +14,6 @@ Blackhole Tensix math operates on native **`16x16`** faces (or short `{1, 2, 4, 
         - empty
         - l1
         - from_numpy
-        - from_safetensors
         - shard_l1
         - pack_numpy
         - randn
@@ -40,6 +39,5 @@ Blackhole Tensix math operates on native **`16x16`** faces (or short `{1, 2, 4, 
 ## Layouts & L1 Sharding
 
 ::: tinybh.runtime.buffer.Layout
-::: tinybh.runtime.buffer.ShardPlan
 ::: tinybh.runtime.buffer.split_shape
 ::: tinybh.runtime.buffer.element_shape

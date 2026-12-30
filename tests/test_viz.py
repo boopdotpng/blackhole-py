@@ -159,7 +159,7 @@ def test_viz_graph_precision_detects_cross_kernel_intermediate():
     p2 = cons.lower(bh.Buffer((1, 16, 16), dtypes.bf16), grid=P150, to="emit")
     assert viz._KERNELS[p1.binary.pid].stats["precision"]["bits_off"] == 0.0
     g = Queue()
-    m_in, m_mid, m_out = Mem(card, 0x10000, 2048, "dram"), g._alloc_dram(card, 1024), Mem(card, 0x20000, 2048, "dram")
+    m_in, m_mid, m_out = Mem(card, 0x10000, 2048, "dram"), Mem(card, 0x18000, 1024, "dram"), Mem(card, 0x20000, 2048, "dram")
     g.exec(card, p1.binary, [m_in, m_mid], reads=[m_in], writes=[m_mid], _kernel=p1)
     g.exec(card, p2.binary, [m_mid, m_out], reads=[m_mid], writes=[m_out], _kernel=p2)
     viz.record_graph_precision(g)

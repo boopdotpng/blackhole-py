@@ -9,9 +9,8 @@ from tinybh.runtime import abi
 from tinybh.runtime.grid import DRAM_BANK_SIZE, Grid, MAX_ROWS
 from tinybh.runtime.sys import Allocator, FileIOInterface, MMIOInterface, probe_sysfs, visible_cards
 
-RESET_DEVICE, PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 6, 7, 8, 10, 11, 13, 15
-SET_NOC_CLEANUP, NOC_READ = 14, 18
-RESET_PCIE_LINK, RESET_ASIC, RESET_ASIC_DMC, RESET_POST, TLB_SIZE = 1, 4, 5, 6, 2 << 20
+PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE, SET_NOC_CLEANUP = 7, 8, 10, 11, 13, 15, 14
+TLB_SIZE = 2 << 20
 ARC, ARC_BOOT_STATUS, TELEMETRY_DATA, TELEMETRY_PTR = (8, 0), 0x80030408, 0x80030430, 0x80030434
 TAG_ETH_LIVE_STATUS, TAG_HEARTBEAT, TAG_TENSIX_COLS, TAG_ENABLED_ETH, TAG_GDDR_BANKS = 21, 32, 34, 35, 36
 TAG_GDDR_MRISC_NOC2AXI_PORT, MRISC_PORTS, BOOT_RESULTS = 72, 0x2, 0x7CC00
@@ -41,38 +40,31 @@ def until(what:str, fn, timeout:float=30.0, *, step:float=0.0, on_timeout=None):
 
 @dataclass
 class Mem:
-  """Backing allocation handle for device DRAM, per-worker L1 SRAM, pinned host memory, or pending `Queue` temporary."""
+  """Backing allocation handle for device DRAM, per-worker L1 SRAM, or pinned host memory."""
   card: Card
   addr: int
   nbytes: int
-  space: str                 # "dram" | "l1" | "host" | "pending"
+  space: str                 # "dram" | "l1" | "host"
   host: MMIOInterface | _NullMem | None = None
   _heap: Allocator | None = None
   _freed: bool = False
   _parent: Mem | None = None
-  _graph: Any = None
-  _views: list[Mem] | None = None
   @property
   def root(self) -> Mem:
     """Root allocation owning this `Mem` (returns `self` if not a view)."""
     return self if self._parent is None else self._parent
   def check(self, graph:Any=None) -> None:
-    """Validate that this allocation is live and belongs to `graph` if pending."""
+    """Validate that this allocation is live."""
     if self.root._freed: raise ValueError("use of freed device memory")
-    if self.space == "pending" and (graph is None or self.root._graph is not graph):
-      raise ValueError("temporary belongs to an uncompiled or different Queue")
   def __del__(self):
-    if self._parent is None and self.space != "pending" and not getattr(self.card, "_closed", True): self.free()
+    if self._parent is None and not getattr(self.card, "_closed", True): self.free()
   def view(self, offset:int, nbytes:int) -> Mem:
     """Return a zero-copy byte-range view `[offset : offset + nbytes]` into this allocation."""
     if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes: raise ValueError(f"slice [{offset}:{offset + nbytes}] out of {self.nbytes}")
-    v = Mem(self.card, self.addr + offset, nbytes, self.space,
-            self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
-    if self.space == "pending" and self.root._views is not None: self.root._views.append(v)
-    return v
+    return Mem(self.card, self.addr + offset, nbytes, self.space,
+               self.host.view(offset, nbytes) if self.host is not None else None, _parent=self.root)
   def free(self) -> None:
     """Schedule this allocation to be freed once all previously submitted device work completes."""
-    if self.space == "pending": raise ValueError("cannot free an uncompiled graph temporary")
     if self._freed or (self._heap is None and id(self) not in self.card.l1_allocs): return
     self._freed = True
     self.card._free_mem(self)
@@ -117,10 +109,6 @@ class Card:
   def all(self) -> Workers:
     """Handle representing all active worker cores on this card (for `cores=card.all`)."""
     return Workers(self)
-  @staticmethod
-  def attach(node:int, *, allow_reset:bool=False) -> Card:
-    """Attach read-only to `/dev/tenstorrent/<node>` for telemetry/monitoring without locking or booting firmware."""
-    return _AttachedCard(node, allow_reset=allow_reset)
 
   def __init__(self, index:int=0, *, timeout_ms:float=TT_TIMEOUT_MS):
     if not 0 <= index < len(cards := visible_cards()): raise RuntimeError(f"card {index} does not exist ({len(cards)} available)")
@@ -154,8 +142,7 @@ class Card:
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv  # [0]=done (X280), [1]=submitted (host)
     self.tl[0] = self.tl[1] = 0
     self.ring = RingQueue(self)
-    self.stage, self.stagectl = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK), self.alloc_host(32)
-    self.reset_stage()
+    self.stage = self.alloc_host(abi.STAGE_SLOTS * abi.STAGE_CHUNK)
     self._closed = False
     atexit.register(self.close)
 
@@ -165,12 +152,6 @@ class Card:
     """Issue a `tt-kmd` ioctl `nr` packed with struct `fmt` and return the unpacked response fields."""
     self.fd.ioctl(0xfa00 | nr, data := bytearray(struct.pack("<" + fmt, *args)))
     return struct.unpack("<" + fmt, data)
-  def in_use(self) -> bool:
-    """Return True if another process holds the exclusive device lock."""
-    return bool(self.ioctl(LOCK_CTL, "IIB3xB3x", 4, 2, 20, 0)[-1] & 2)
-  def reset_device(self, flag:int) -> bool:
-    """Request a `tt-kmd` device reset with `flag` and return True on success."""
-    return self.ioctl(RESET_DEVICE, "IIII", 8, flag, 0, 0)[-1] == 0
   def set_power(self, on:bool):
     """Toggle card high-power / active clock state via `tt-kmd`."""
     self.ioctl(SET_POWER_STATE, "IIBBH28x", 40, 0, 0, 15, 15 if on else 0)
@@ -472,79 +453,22 @@ class Card:
     self.host_arenas[heap := Allocator(cap, base=base, block_size=64)] = (va, cap, base, mmio)
     return Mem(self, addr := heap.alloc(nbytes), nbytes, "host", mmio.view(addr - base, nbytes), heap)
 
-  def reset_stage(self):
-    """Reset the pinned host<->DRAM staging ring producer and consumer counters."""
-    assert self.stagectl.host is not None
-    ctl = self.stagectl.host.view(0, 32, fmt="I").mv
-    ctl[0] = ctl[4] = abi.STAGE_SLOTS
-
-  def feed_stage(self, n:int, cin:bool, host_mv:memoryview, off:int, nb:int):
-    """Service one pipelined staging-ring slot `n` for host-to-device (`cin=True`) or device-to-host transfer."""
-    assert self.stagectl.host is not None and self.stage.host is not None
-    ctl, stage = self.stagectl.host.view(0, 32, fmt="I").mv, self.stage.host.mv
-    self.wait_signal(ctl, (n + 1 - abi.STAGE_SLOTS if cin else n + 1) & 0xffffffff, 4)
-    pos = (n % abi.STAGE_SLOTS) * abi.STAGE_CHUNK
-    if cin: stage[pos:pos + nb] = host_mv[off:off + nb]
-    else: host_mv[off:off + nb] = stage[pos:pos + nb]
-    ctl[0] = (n + 1) & 0xffffffff
-
-  def finish_stage(self, count:int):
-    """Wait for `count` queued staging transfers to drain and reset staging counters."""
-    assert self.stagectl.host is not None
-    self.wait_signal(self.stagectl.host.view(0, 32, fmt="I").mv, (abi.STAGE_SLOTS + count) & 0xffffffff, 4)
-    self.reset_stage()
-
   def _fast_dma_ok(self) -> bool:
-    if self._closed: return False
-    nw = min(16, len(self.workers))
-    return nw > 0 and all(l >= abi.DATA_BASE + 65536 for l in self.l1_limits[:nw])
+    return not self._closed and len(self.workers) >= 16 and all(l >= abi.DATA_BASE + 65536 for l in self.l1_limits[:16])
 
-  def _get_fast_dma_prog(self):
-    if (prog := getattr(self, "_fast_dma_prog", None)) is not None: return prog
-    from tinybh.asm import RInst, RV32Builder, S0, ZERO, assemble_rv32
-    from tinybh.runtime.abi import Program
-    nw, chunk, slots = min(16, len(self.workers)), 16384, 4
-    PROD, CONS, shift, smask = abi.KERNEL_CTRL, abi.KERNEL_CTRL + 4, 14, slots - 1
-    def build_role(is_write: bool):
-      b = RV32Builder()
-      cid, n_chunks = b.ld(ZERO, abi.CORE_ID), b.ld(S0, 16)
-      buf_ptr = S0 if is_write else b.op("addi", S0, imm=8)
-      idx, step, k = b.vreg(), b.li(nw), b.vreg()
-      b.emit(RInst("addi", idx, cid, imm=0))
-      b.emit(RInst("li", k, imm=0))
-      top, done = b.label("L"), b.label("D")
-      b.emit(RInst("label", label=top))
-      b.emit(RInst("bge", rs1=idx, rs2=n_chunks, label=done))
-      k1 = b.op("addi", k, imm=1)
-      if is_write: b.fw.wait(PROD, k1)
-      else:
-        skip = b.label("W")
-        b.emit(RInst("blt", rs1=k, rs2=b.li(slots), label=skip))
-        b.fw.wait(CONS, b.op("addi", k, imm=-(slots - 1)))
-        b.emit(RInst("label", label=skip))
-      local = b.op("add", b.li(abi.DATA_BASE), b.op("slli", b.op("andi", k, imm=smask), imm=shift))
-      b.fw.dma(buf_ptr, b.op("slli", idx, imm=shift), local, chunk, out=(CONS if is_write else PROD), val=k1)
-      b.emit(RInst("add", idx, idx, step))
-      b.emit(RInst("addi", k, k, imm=1))
-      b.emit(RInst("j", label=top))
-      b.emit(RInst("label", label=done))
-      b.fw.drain()
-      return assemble_rv32(b.insts)[0]
-    ret = assemble_rv32([])[0]
-    prog = Program.pack((build_role(False), build_role(True), ret, ret, ret),
-                        active=nw, ctrl=16, flags=abi.PROG_DMA_ONLY,
-                        scratch=(abi.DATA_BASE + slots * chunk,) * nw, name="x280_fast_dma")
-    self._fast_dma_prog = prog
+  def _get_fast_dma_prog(self) -> abi.Program:
+    if (prog := getattr(self, "_fast_dma_prog", None)) is None:
+      self._fast_dma_prog = prog = abi.Program(abi.load_fw("fast_dma.bin"), "x280_fast_dma", (abi.DATA_BASE + 65536,) * 16)
     return prog
 
   def _fast_dma_mem(self) -> tuple[abi.Program, Mem]:
-    if (cached := getattr(self, "_fast_dma_prog_mem", None)) is not None: return cached
-    prog = self._get_fast_dma_prog()
-    lib = self.alloc_host(len(prog.image))
-    assert lib.host is not None
-    lib.host[:] = prog.image
-    self._fast_dma_prog_mem = (prog, lib)
-    return prog, lib
+    if (cached := getattr(self, "_fast_dma_prog_mem", None)) is None:
+      prog = self._get_fast_dma_prog()
+      lib = self.alloc_host(len(prog.image))
+      assert lib.host is not None
+      lib.host[:] = prog.image
+      self._fast_dma_prog_mem = cached = (prog, lib)
+    return cached
 
   def copy_host(self, cin:bool, addr:int, raw:Any, nbytes:int|None=None):
     """Synchronously copy `nbytes` between host buffer `raw` and device DRAM `addr` (`cin=True` uploads)."""
@@ -648,7 +572,7 @@ class NullCard(Card):
     self.timeline = self.alloc_host(16)
     assert self.timeline.host is not None
     self.tl = self.timeline.host.view(0, 16, fmt="I").mv
-    self.stage, self.stagectl = self.alloc_host(16), self.alloc_host(32)
+    self.stage = self.alloc_host(16)
   def alloc_host(self, nbytes:int) -> Mem:
     addr, self._next_host = self._next_host, self._next_host + round_up(max(64, nbytes), 64)
     return Mem(self, addr, nbytes, "host", _NullMem(nbytes))
@@ -659,24 +583,7 @@ class NullCard(Card):
     return self.tl[1]
   def wait_signal(self, mv, val:int, idx:int=0): pass
   def sync(self) -> None: self.tl[0] = self.tl[1]
-  def feed_stage(self, *args): pass
-  def finish_stage(self, count:int): pass
   def copy_host(self, cin:bool, addr:int, raw:Any, nbytes:int|None=None):
     if not cin: raise RuntimeError("no copyout on NULL")
   def trained_eth(self) -> dict: return {}
   def close(self) -> None: self._closed = True
-
-class _AttachedCard(Card):
-  # Use tt-kmd's reset-safe NOC_READ instead of mapping a TLB into the monitoring process.
-  def __init__(self, node:int, *, allow_reset:bool):
-    self.node, self.allow_reset = node, allow_reset
-    self.fd = FileIOInterface(f"/dev/tenstorrent/{node}", (os.O_RDWR if allow_reset else os.O_RDONLY) | os.O_CLOEXEC | os.O_APPEND | os.O_NONBLOCK)
-  def ioctl(self, nr:int, fmt:str, *args:int) -> tuple[int, ...]:
-    if nr != NOC_READ and not (nr == LOCK_CTL and args[1] == 2):
-      if not self.allow_reset or nr not in (RESET_DEVICE, SET_POWER_STATE): raise PermissionError("read-only card attachment")
-    return super().ioctl(nr, fmt, *args)
-  def read32(self, core:tuple[int, ...], addr:int) -> int:
-    x, y = core
-    if 1 <= x <= 16 and 2 <= y < 2 + MAX_ROWS: raise PermissionError("worker reads require a powered Card, not Card.attach()")
-    return self.ioctl(NOC_READ, "IIHHBB2xQQ", 32, 0, *core, 0, 4, addr, 0)[-1]
-  def close(self) -> None: self.fd.close()

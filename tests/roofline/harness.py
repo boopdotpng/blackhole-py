@@ -208,7 +208,7 @@ def steady_kernel(card, k, args, hi, lo, name, bound: Steady, check_fn, *, outpu
   def run_n(n):
     g = Queue()
     y = k.specialize(trips=n).enqueue(g, *args, timed=True)
-    cg = g.compile(outputs=y if outputs else None)
+    cg = g.compile()
     if flag_checks:
       flags = cg.ops[0].payload[0].flags
       for bit, want in flag_checks.items(): assert bool(flags & bit) == want, name
