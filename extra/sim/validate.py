@@ -10,7 +10,7 @@ import torch
 
 from tinybh.sim.graph import encode
 from .model import CycleModel, pack_batch
-from tinybh.sim.predict import EnsemblePredictor, Predictor, build_library
+from tinybh.sim.predict import EnsemblePredictor, Predictor
 from .train import lower, read_rows, report, split
 
 
@@ -24,7 +24,6 @@ def reference(predictor: Predictor) -> CycleModel:
 @torch.no_grad()
 def validate(rows: list[dict], weights_paths: list[str], *, holdout_models: bool = True):
   torch.set_num_threads(2)
-  lib = build_library()
   # Verify zero leakage between training rows (after excluding any eval-graph collisions) and eval splits.
   eval_keys = set()
   selected = []
@@ -45,7 +44,7 @@ def validate(rows: list[dict], weights_paths: list[str], *, holdout_models: bool
   test, programs, graphs = zip(*selected)
   all_preds = []
   for wp in weights_paths:
-    predictor = Predictor(wp, lib)
+    predictor = Predictor(wp)
     model = reference(predictor)
     py = torch.cat([model(pack_batch(list(graphs[i : i + 128]))).exp2() for i in range(0, len(graphs), 128)]).numpy()
     times, preds = [], []
@@ -62,7 +61,7 @@ def validate(rows: list[dict], weights_paths: list[str], *, holdout_models: bool
     )
     report(list(test), preds, holdout_models=holdout_models)
   if len(all_preds) > 1:
-    ens = EnsemblePredictor(weights_paths, lib)
+    ens = EnsemblePredictor(weights_paths)
     etimes, epreds = [], []
     for r, p in zip(test, programs):
       t0 = perf_counter_ns()
