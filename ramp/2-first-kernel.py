@@ -16,8 +16,8 @@ In practice, you never need to write at this layer, because the compiler guarant
 
 After this, we'll write this kernel in the DSL.
 """
-a = Buffer.randn(8, 16, dtypes.bf16)
-b = Buffer.randn(8, 16, dtypes.bf16)
+a = Buffer.from_numpy(np.random.randn(8, 16).astype(np.float32), dtypes.bf16, tilize=True)
+b = Buffer.from_numpy(np.random.randn(8, 16).astype(np.float32), dtypes.bf16, tilize=True)
 c = Buffer.empty(8, 16, dtypes.bf16)
 
 @raw_kernel(cores=1, name="raw_add")
@@ -137,8 +137,8 @@ def fused_add(g: bh.Graph, a: bh.DRAM, b: bh.DRAM):
     out[i].write(a[i].read().elwadd(b[i].read()).silu())
   return out
 
-big_a = Buffer.randn(16384, 16, 16, dtypes.bf16)
-big_b = Buffer.randn(16384, 16, 16, dtypes.bf16)
+big_a = Buffer.from_numpy(np.random.randn(16384, 16, 16).astype(np.float32), dtypes.bf16, tilize=True)
+big_b = Buffer.from_numpy(np.random.randn(16384, 16, 16).astype(np.float32), dtypes.bf16, tilize=True)
 big_out = fused_add(big_a, big_b)
 if not bh.NULL:
   x_ref = big_a.numpy() + big_b.numpy()

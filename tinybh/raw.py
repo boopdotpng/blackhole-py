@@ -216,7 +216,7 @@ class RawKernel:
 
   def enqueue(self, q: Queue, /, *args: Any, timed: bool = False) -> None:
     from tinybh.runtime.buffer import Buffer
-    from tinybh.runtime.cluster import get_card
+    from tinybh.runtime.card import get_card
     card = next((a.card for a in args if isinstance(a, Buffer) and a.mem is not None), None) or get_card()
     prog = self.compile(*(args if self._takes_args else ()), grid=card.grid, _runtime=True)
     kernargs = [a.mem if isinstance(a, Buffer) else a for a in args]

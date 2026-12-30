@@ -26,11 +26,11 @@ if TYPE_CHECKING:
     rows as rows, sfpu_ops as sfpu, splat as splat, stack as stack, zeros as zeros,
   )
   from tinybh.runtime.buffer import ROW_MAJOR as ROW_MAJOR, TILED as TILED, Buffer as Buffer
-  from tinybh.runtime.cluster import Cluster as Cluster
+  from tinybh.runtime.card import Cluster as Cluster
   from tinybh.runtime.graph import Queue as Queue, jit as jit
 
 _LAZY = {
-  "Cluster": ("tinybh.runtime.cluster", "Cluster"),
+  "Cluster": ("tinybh.runtime.card", "Cluster"),
   "Queue": ("tinybh.runtime.graph", "Queue"),
   "jit": ("tinybh.runtime.graph", "jit"),
   "sim": ("tinybh.sim", None),

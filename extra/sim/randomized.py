@@ -9,7 +9,7 @@ import numpy as np
 import tinybh as b
 from tinybh import dtypes
 from tinybh.runtime.abi import WALL_CLOCK_HZ
-from tinybh.runtime.sys import visible_cards
+from tinybh.runtime.card import visible_cards
 
 
 @cache

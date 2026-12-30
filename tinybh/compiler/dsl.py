@@ -15,7 +15,7 @@ from tinybh.helpers import DEBUG, VIZ, round_up
 from tinybh.runtime.abi import L1_END, RECT_ALL, Program
 from tinybh.runtime.buffer import ROW_MAJOR, TILED, Buffer, Layout, _shape_dtype, split_shape
 from tinybh.runtime.card import Workers
-from tinybh.runtime.cluster import get_card
+from tinybh.runtime.card import get_card
 from tinybh.runtime.graph import Param, Queue, _capture, _var_info
 from tinybh.runtime.grid import Grid, launch_config
 from . import TT_KERNEL_CACHE, cache_put, cached_emit, sfpu, specialization

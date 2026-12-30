@@ -122,8 +122,9 @@ if not bh.NULL:
 odd_buf = Buffer.from_numpy(np.random.randn(19, 25).astype(np.float32), dtypes.bf16, tilize=True)
 assert odd_buf.valid == (19, 25) and odd_buf.faces == 4
 
+from extra.bfp import pack_bfp8
 w_np = np.random.randn(16, 16).astype(np.float32) * 0.5
-w_l1 = Buffer.from_numpy(w_np, dtypes.bfp8, tilize=True, l1=True, cores=1)
+w_l1 = Buffer.from_numpy(pack_bfp8(w_np), dtypes.bfp8, layout=bh.TILED, l1=True, cores=1)
 x_in = Buffer.from_numpy(np.random.randn(16, 16).astype(np.float32) * 0.5, dtypes.bf16, tilize=True)
 
 @bh.kernel(cores=1)

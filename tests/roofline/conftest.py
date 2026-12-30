@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from tinybh.runtime import Cluster, get_cluster
-from tinybh.runtime.sys import visible_cards
+from tinybh.runtime.card import visible_cards
 from .harness import HAVE_DEVICE
 
 

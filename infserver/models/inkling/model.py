@@ -270,13 +270,13 @@ class Inkling2Mini:
     k_per = 24 // self.tp
 
     bias_src = _up(f.get_tensor(pre + "bias"), Buffer((1, 8, 1, 16), dtypes.f32))
-    (bias,) = Buffer.shard_l1(bias_src, (dev,), lambda _r, _x, _y: 0)
+    bias = Buffer.shard_l1(bias_src, dev, lambda _x, _y: 0)
     bias_src.free()
 
     l1_weights: dict[str, Buffer] = dict(bias=bias)
     router_src = _up(f.get_tensor(pre + "router"), Buffer((8, 16, 9, 1, 16, 16), dtypes.bf16))
     if r_in_l1:
-      (router_l1,) = Buffer.shard_l1(router_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 8, ((x * 10 + y) // 8) % 16))
+      router_l1 = Buffer.shard_l1(router_src, dev, lambda x, y: ((x * 10 + y) % 8, ((x * 10 + y) // 8) % 16))
       router_src.free()
       l1_weights["router"] = router_l1
     else:
@@ -285,8 +285,8 @@ class Inkling2Mini:
     o_arr = f.get_tensor(pre + "o") if self.tp == 1 else f.get_slice(pre + "o_tp2")[rank]
     o_src = _up(o_arr, Buffer((16, 8, 3, k_per, 3, 16, 16), dtypes.bf16))
     if o_in_l1:
-      (o_l1,) = Buffer.shard_l1(
-        o_src, (dev,), lambda _r, x, y: ((x * 10 + y) % 16, (x * 10 + y) // 16) if x * 10 + y < 128 else None
+      o_l1 = Buffer.shard_l1(
+        o_src, dev, lambda x, y: ((x * 10 + y) % 16, (x * 10 + y) // 16) if x * 10 + y < 128 else None
       )
       o_src.free()
       l1_weights["o"] = o_l1

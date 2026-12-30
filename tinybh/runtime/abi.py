@@ -1,5 +1,4 @@
 from __future__ import annotations
-from dataclasses import dataclass, field
 import functools, hashlib, struct
 from pathlib import Path
 from tinybh.helpers import getenv, round_up
@@ -8,10 +7,9 @@ FW_SUPPORTED_BANKS = (7, 8)
 FACE_COLS, FACE_ROWS, SRCA_MAX_FACES, SRCB_MAX_FACES, DST_F32_FACES, GRID_COLS, GRID_ROWS = 16, (1, 2, 4, 8, 16), 4, 4, 16, 14, 10
 
 @functools.cache
-def load_fw(name:str) -> bytes:
+def load_fw(name: str) -> bytes:
   return (Path(getenv("TT_LOCAL_FW", str(Path(__file__).resolve().parents[2] / "fw" / "build"))) / name).read_bytes()
 
-# ---- Worker L1 memory map & jump table (fw/abi.hpp) ----
 L1_END, WORKER_BASE, RECT_ALL, NOC_QUEUE_DEPTH = 0x180000, 0x200, 1 << 25, 8
 CORE_X, CORE_Y, CORE_ID, CORE_NOC = 0x74, 0x14, 0x18, 0x1C
 NCRISC_GO, WORK_READY, STEP_EPOCH, TRISC_BOOT = 0x30, 0x34, 0x38, 0x3C
@@ -20,7 +18,6 @@ FW_WAIT, FW_ATOMIC, FW_BCAST, FW_SEND, FW_DMA, FW_EXCHANGE = 0x204, 0x208, 0x20C
 ARG_BYTES, KERNEL_CTRL, CTRL_MAX, DATA_BASE, PROG_MAX_BYTES, PROG_HDR_BYTES = 0x1C0, 0x5000, 0xC00, 0x16000, 0x8000, 64
 PROG_DMA_ONLY, PROG_READ_PORTS, PROG_EXCHANGE = 1, 4, 8
 
-# ---- X280 command ring, packets, and L2CPU 0 (8,3) ABI ----
 RING_DEPTH, RING_ENTRY, INLINE_SLOTS, INLINE_BYTES, CMD_STAGE_SIZE = 64, 4, 16, 16384, 0x40000
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY, PKT_LINK, PKT_CPU_CALL = 32, 1, 3, 4, 5, 7, 8, 9
 LINK_ASYNC, CPU_OP_NOP, CPU_OP_SAMPLE, SAMPLE_F32, SAMPLE_RAW_U01 = 2, 0, 1, 1, 2
@@ -37,38 +34,30 @@ STAGE_SLOTS, STAGE_CHUNK, WALL_CLOCK_HZ = 4, 1 << 20, 1350.0
 class L1Overflow(ValueError):
   """Raised when a kernel image, control block, or persistent L1 buffer exceeds worker SRAM limits."""
 
-@dataclass(frozen=True)
 class Program:
   """Packed 5-RISC worker binary image (`BRISC`, `NCRISC`, `TRISC0`, `TRISC1`, `TRISC2`) ready for dispatch."""
-  image: bytes
-  name: str = ""
-  scratch: tuple[int, ...] = ()
-  entries: tuple[int, int, int, int, int] = field(init=False, repr=False, compare=False)
-  ctrl: int = field(init=False, compare=False)
-  cores: int = field(init=False, compare=False)
-  flags: int = field(init=False, compare=False)
-  l1_end: int = field(init=False, compare=False)
-  exchange: tuple[int, int] = field(init=False, repr=False, compare=False)
-  pid: int = field(init=False, repr=False, compare=False)
+  __slots__ = ("image", "name", "scratch", "entries", "ctrl", "cores", "flags", "l1_end", "exchange", "pid", "__weakref__")
 
-  def __post_init__(self):
-    if not PROG_HDR_BYTES <= len(self.image) <= PROG_MAX_BYTES:
-      raise L1Overflow(f"{self.name or 'program'}: invalid TT program size {len(self.image)} B (limit {PROG_MAX_BYTES} B)")
-    *entries, ctrl, cores, flags, ex_sz, ex_r = struct.unpack_from("<10I", self.image, 0)
-    l1_end = max(self.scratch, default=DATA_BASE)
+  def __init__(self, image: bytes, name: str = "", scratch: tuple[int, ...] = ()):
+    if not PROG_HDR_BYTES <= len(image) <= PROG_MAX_BYTES:
+      raise L1Overflow(f"{name or 'program'}: invalid TT program size {len(image)} B (limit {PROG_MAX_BYTES} B)")
+    *entries, ctrl, cores, flags, ex_sz, ex_r = struct.unpack_from("<10I", image, 0)
+    l1_end = max(scratch, default=DATA_BASE)
     if not DATA_BASE <= l1_end <= L1_END:
-      raise L1Overflow(f"{self.name}: scratch {l1_end:#x} out of worker L1 range [{DATA_BASE:#x}..{L1_END:#x}]")
-    if self.scratch and cores and len(self.scratch) != cores:
-      raise ValueError("worker scratch length does not match active cores")
-    for k, v in (("entries", tuple(entries)), ("ctrl", ctrl), ("cores", cores), ("flags", flags), ("l1_end", l1_end),
-                 ("exchange", (ex_sz, ex_r) if (flags & PROG_EXCHANGE) else (0, 0)),
-                 ("pid", int.from_bytes(hashlib.sha256(self.image).digest()[:8], "little"))):
-      object.__setattr__(self, k, v)
+      raise L1Overflow(f"{name}: scratch {l1_end:#x} out of worker L1 range [{DATA_BASE:#x}..{L1_END:#x}]")
+    if scratch and cores and len(scratch) != cores: raise ValueError("worker scratch length does not match active cores")
+    self.image, self.name, self.scratch, self.entries = image, name, scratch, tuple(entries)
+    self.ctrl, self.cores, self.flags, self.l1_end = ctrl, cores, flags, l1_end
+    self.exchange = (ex_sz, ex_r) if (flags & PROG_EXCHANGE) else (0, 0)
+    self.pid = int.from_bytes(hashlib.sha256(image).digest()[:8], "little")
+
+  def __eq__(self, other: object) -> bool:
+    return isinstance(other, Program) and (self.image, self.name, self.scratch) == (other.image, other.name, other.scratch)
+  def __hash__(self) -> int: return hash((self.image, self.name, self.scratch))
 
   @classmethod
-  def pack(cls, codes:tuple[bytes, bytes, bytes, bytes, bytes], *, ctrl:int=0, active:int=0, flags:int=0,
-           exchange:tuple[int, int]=(0, 0), name:str="", scratch:tuple[int, ...]=()) -> Program:
-    """Pack five deduplicated RV32 binary blobs `(BRISC, NCRISC, TRISC0, TRISC1, TRISC2)` with header into a `Program`."""
+  def pack(cls, codes: tuple[bytes, bytes, bytes, bytes, bytes], *, ctrl: int = 0, active: int = 0, flags: int = 0,
+           exchange: tuple[int, int] = (0, 0), name: str = "", scratch: tuple[int, ...] = ()) -> Program:
     if ctrl > CTRL_MAX: raise L1Overflow(f"TT CB control region {ctrl} bytes > {CTRL_MAX}")
     out, entries, seen = bytearray(PROG_HDR_BYTES), [], {}
     for code in codes:

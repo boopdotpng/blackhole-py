@@ -1,24 +1,21 @@
 """Device memory descriptors and live buffers (`Buffer`), layouts (`TILED`, `ROW_MAJOR`), and L1 sharding."""
 from __future__ import annotations
 from enum import Enum
-from typing import Any, Callable, Sequence, TypeAlias
-import ml_dtypes
-import numpy as np
-from tinybh.runtime.abi import FACE_COLS, FACE_ROWS
+from typing import Any, Callable, TypeAlias
+import ml_dtypes, numpy as np
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinybh.helpers import prod
-from tinybh.runtime.card import Card, Mem, Workers
-from tinybh.runtime.cluster import get_card
+from tinybh.runtime.abi import FACE_COLS, FACE_ROWS
+from tinybh.runtime.card import Card, Mem, NullCard, Workers, get_card
 from tinybh.runtime.graph import Queue, _Op, _capture
 
 class Layout(Enum):
-  """Physical memory layout of a `Buffer` (`TILED` 16-column Tensix faces or `ROW_MAJOR` contiguous rows)."""
   TILED = "tiled"
   ROW_MAJOR = "row_major"
 
 TILED, ROW_MAJOR = Layout
 
-def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType) -> tuple[int, int] | None:
+def _norm_face(face: int | tuple[int, int] | None, layout: Layout, dtype: DType) -> tuple[int, int] | None:
   if layout is ROW_MAJOR:
     if face is not None or dtype in dtypes.bfps: raise ValueError("ROW_MAJOR buffer cannot have a face shape or BFP dtype")
     return None
@@ -29,7 +26,6 @@ def _norm_face(face:int | tuple[int, int] | None, layout:Layout, dtype:DType) ->
   return (f[0], f[1])
 
 def split_shape(shape):
-  """Translate (..., matrix_height, matrix_width) (or 1D `(width,)` -> `(1, width)`) into a grid of native faces."""
   dims = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
   if len(dims) == 1: dims = (1, dims[0])
   if len(dims) < 2: raise ValueError(f"expected (..., height, width) in elements, got {dims}")
@@ -43,7 +39,6 @@ def split_shape(shape):
   return (*prefix, *tail), rows, (h, w)
 
 def element_shape(tiles, face, block):
-  """Compute the dense logical element shape from a tiled grid `tiles`, `face` `(H, W)`, and optional `block`."""
   if block is None: return (*tiles, *face) if len(tiles) < 2 else (*tiles[:-2], tiles[-2] * face[0], tiles[-1] * face[1])
   h, w = block
   return (*(tiles[:-2] if h > face[0] else tiles[:-1] if w > FACE_COLS else tiles), h, w)
@@ -53,67 +48,19 @@ _DT_TO_NP = {dt: npdt for npdt, dt in _NP_TO_DT.items()} | dict.fromkeys(dtypes.
 _ML_FLOAT = {dtypes.bf16: ml_dtypes.bfloat16, dtypes.fp8e4m3: ml_dtypes.float8_e4m3fn}
 _ML_TO_DT = {np.dtype(v): k for k, v in _ML_FLOAT.items()}
 
-def _bfp_group(block, group:int | None=None) -> int:
-  if group is not None: return group
-  return faces if block is not None and 1 <= (faces := (block[0] // 16) * (block[1] // 16)) <= 4 else 1
-
-def _pack_bfp(faces:np.ndarray, dt:DType, group:int) -> np.ndarray:
-  mag_bits, out_rows = (7, 17) if dt is dtypes.bfp8 else (3, 9)
-  prefix = faces.shape[:-2]
-  nfaces = int(prod(prefix)) if prefix else 1
-  if group < 1 or nfaces % group: raise ValueError(f"BFP group={group} does not divide {nfaces} faces")
-  bits = np.ascontiguousarray(faces, dtype=np.float32).reshape(nfaces // group, group, 16, 16).view(np.uint32)
-  sign, exp, mant = ((bits >> 31) & 1).astype(np.uint8), ((bits >> 23) & 0xFF).astype(np.int32), (bits & 0x7FFFFF).astype(np.int32)
-  is_nz = (exp > 0) & (exp < 0xFF)
-  eff_exp = np.where(is_nz, exp, 0)
-  se = eff_exp.max(axis=-1, keepdims=True)
-  shift = np.clip(se - eff_exp, 0, 24)
-  rshift = (24 - mag_bits) + shift
-  sig = np.where(is_nz & (shift <= mag_bits), (1 << 23) | mant, 0)
-  half = np.where(rshift > 0, np.left_shift(1, np.minimum(rshift - 1, 30)), 0)
-  mag = np.minimum(np.where(sig > 0, (sig + half) >> np.minimum(rshift, 30), 0), (1 << mag_bits) - 1).astype(np.uint8)
-  signed = np.where(mag == 0, 0, (sign << mag_bits) | mag).astype(np.uint8)
-  m_bytes = signed if mag_bits == 7 else (signed[..., 0::2] | (signed[..., 1::2] << 4)).astype(np.uint8)
-  exps = se[..., 0].astype(np.uint8).reshape(nfaces // group, group * 16)
-  return np.ascontiguousarray(np.concatenate([exps, m_bytes.reshape(nfaces // group, -1)], axis=-1).reshape(*prefix, out_rows, 16))
-
-def _unpack_bfp(raw:np.ndarray, dt:DType, group:int) -> np.ndarray:
-  mag_bits, out_rows = (7, 17) if dt is dtypes.bfp8 else (3, 9)
-  a = np.asarray(raw, dtype=np.uint8)
-  prefix = a.shape[:-2]
-  nfaces = int(prod(prefix)) if prefix else 1
-  if a.ndim < 2 or a.shape[-2:] != (out_rows, 16) or group < 1 or nfaces % group:
-    raise ValueError(f"invalid {dt} storage shape {a.shape} for group={group}")
-  flat = a.reshape(nfaces // group, group * out_rows * 16)
-  e, m_raw = flat[:, :group * 16].reshape(nfaces // group, group, 16, 1).astype(np.int32), flat[:, group * 16:]
-  if mag_bits == 7: m = m_raw.reshape(nfaces // group, group, 16, 16)
-  else:
-    mp = m_raw.reshape(nfaces // group, group, 16, 8)
-    m = np.stack([mp & 0xF, (mp >> 4) & 0xF], axis=-1).reshape(nfaces // group, group, 16, 16)
-  sbit, mmask = 1 << mag_bits, (1 << mag_bits) - 1
-  val = np.where((m & sbit) != 0, -1.0, 1.0).astype(np.float32) * (m & mmask).astype(np.float32) * np.ldexp(np.float32(1.0), e - 127 - (mag_bits - 1))
-  return np.ascontiguousarray(val.reshape(*prefix, 16, 16))
-
-def _eager(fn, cl=None):
-  if (g := _capture.get()) is not None: return fn(g)
-  g = Queue(cl)
-  out = fn(g)
-  if g.ops: g.compile().run(wait=True)
-  return out
-
 Shape: TypeAlias = "tuple[int, ...] | int | Buffer"
-DeviceLike: TypeAlias = int | str | Card
+DeviceLike: TypeAlias = int | Card
 CoresLike: TypeAlias = int | Workers | None
 
-def _shape_dtype(args:tuple[Any, ...], dtype:DType | None) -> tuple[Shape, DType | None]:
+def _shape_dtype(args: tuple[Any, ...], dtype: DType | None) -> tuple[Shape, DType | None]:
   if not args: raise TypeError("missing required shape argument")
   if args[-1] is None or isinstance(args[-1], DType):
     if args[-1] is not None and dtype is not None: raise TypeError("got multiple values for argument 'dtype'")
     args, dtype = args[:-1], args[-1] if args[-1] is not None else dtype
   return (args[0] if len(args) == 1 else tuple(args)), dtype
 
-def _resolve_spec(shape:Shape, dtype:DType | None=None, layout:Layout | None=None, face:int | tuple[int, int] | None=None,
-                  space:AddrSpace | None=None) -> Buffer:
+def _resolve_spec(shape: Shape, dtype: DType | None = None, layout: Layout | None = None, face: int | tuple[int, int] | None = None,
+                  space: AddrSpace | None = None) -> Buffer:
   if isinstance(shape, Buffer):
     if dtype not in (None, shape.dtype) or layout not in (None, shape.layout): raise ValueError("dtype or layout conflicts with buffer")
     if face is not None and _norm_face(face, shape.layout, shape.dtype) != shape.face: raise ValueError("face conflicts with buffer")
@@ -122,7 +69,7 @@ def _resolve_spec(shape:Shape, dtype:DType | None=None, layout:Layout | None=Non
   return Buffer((shape,) if isinstance(shape, int) else tuple(shape), dtype=dtype or dtypes.f32, space=space or AddrSpace.GLOBAL,
                 layout=layout or TILED, _face=face)
 
-def _l1_target(device:DeviceLike | None, cores:CoresLike, core_mask:int | None=None, default_mask:int | None=None) -> tuple[Card, int | None]:
+def _l1_target(device: DeviceLike | None, cores: CoresLike, core_mask: int | None = None, default_mask: int | None = None) -> tuple[Card, int | None]:
   if cores is not None and core_mask is not None: raise ValueError("pass either cores or core_mask, not both")
   if isinstance(cores, Workers):
     if device not in (None, 0, cores.card) and get_card(device) is not cores.card: raise ValueError("workers belong to a different device")
@@ -134,12 +81,12 @@ def _l1_target(device:DeviceLike | None, cores:CoresLike, core_mask:int | None=N
 
 class Buffer:
   """Device memory descriptor or live allocation in DRAM (`l1=False`) or per-worker L1 SRAM (`l1=True`)."""
-  __slots__ = ("tiles", "block", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem")
+  __slots__ = ("tiles", "block", "dtype", "space", "name", "layout", "face", "core_mask", "valid", "mem", "_offline_root")
 
-  def __init__(self, *shape:Any, dtype:DType | None=None, space:AddrSpace=AddrSpace.GLOBAL, name:str="",
-               layout:Layout=TILED, l1:bool=False, _face:int | tuple[int, int] | None=None,
-               cores:int | None=None, core_mask:int | None=None,
-               valid:tuple[int, int] | None=None, mem:Mem | None=None, _block:tuple[int, int] | None=None):
+  def __init__(self, *shape: Any, dtype: DType | None = None, space: AddrSpace = AddrSpace.GLOBAL, name: str = "",
+               layout: Layout = TILED, l1: bool = False, _face: int | tuple[int, int] | None = None,
+               cores: int | None = None, core_mask: int | None = None,
+               valid: tuple[int, int] | None = None, mem: Mem | None = None, _block: tuple[int, int] | None = None):
     shp_arg, dt = _shape_dtype(shape, dtype)
     dtype, space = (dtypes.float32 if dt is None else dt), (AddrSpace.LOCAL if l1 else space)
     if cores is not None and core_mask is not None: raise ValueError("pass either cores or core_mask, not both")
@@ -157,6 +104,7 @@ class Buffer:
                               or valid[0] > shp[-2] * f[0] or valid[1] > shp[-1] * f[1]):  # type: ignore[index]
       raise ValueError(f"invalid valid bounds {valid!r} for {layout.name} shape {shp}")
     self.tiles: tuple[int, ...] = shp
+    self._offline_root: Buffer | None = None
     self.dtype, self.space, self.name, self.layout, self.face, self.core_mask, self.valid, self.mem = dtype, space, name, layout, f, core_mask, valid, mem
     if mem is not None:
       if mem.nbytes < self.nbytes or mem.space != ("l1" if space is AddrSpace.LOCAL else "dram"):
@@ -186,7 +134,7 @@ class Buffer:
   @property
   def nbytes(self) -> int: return int(prod(self.storage_shape)) * self.dtype.itemsize
 
-  def replace(self, **kw:Any) -> Buffer:
+  def replace(self, **kw: Any) -> Buffer:
     if "face" in kw: raise TypeError("include height and width in the buffer shape")
     if "cores" in kw and "core_mask" in kw: raise ValueError("pass either cores or core_mask, not both")
     layout = kw.get("layout", self.layout)
@@ -197,17 +145,14 @@ class Buffer:
                   valid=kw.get("valid", self.valid), mem=kw.get("mem", self.mem),
                   _block=kw.get("_block", self.block if face == self.face else None))
 
-  def unpack(self, raw:np.ndarray, *, group:int | None=None) -> np.ndarray:
-    if self.dtype in dtypes.bfps:
-      blk = self.block or ((self.tiles[-2] * 16, self.tiles[-1] * 16) if len(self.tiles) >= 2 else (16, 16))
-      raw = _unpack_bfp(raw, self.dtype, _bfp_group(blk, group))
-    if self.layout is ROW_MAJOR or (self.block is None and len(self.tiles) < 2): return raw
+  def unpack(self, raw: np.ndarray) -> np.ndarray:
+    if self.layout is ROW_MAJOR or self.dtype in dtypes.bfps or (self.block is None and len(self.tiles) < 2): return raw
     fh, fw = self.face  # type: ignore[misc]
     prefix, nr, nc = (self.shape[:-2], self.block[0] // fh, self.block[1] // fw) if self.block and not self.valid else (self.tiles[:-2], self.tiles[-2], self.tiles[-1])
     dense = raw.reshape(*prefix, nr, nc, fh, fw).swapaxes(-3, -2).reshape(*prefix, nr * fh, nc * fw)
     return dense[..., :self.valid[0], :self.valid[1]] if self.valid else dense
 
-  def view(self, *shape:int | tuple[int, ...], dtype:DType | None=None) -> Buffer:
+  def view(self, *shape: int | tuple[int, ...], dtype: DType | None = None) -> Buffer:
     dt = self.dtype if dtype is None else dtype
     dims: tuple[int, ...] = tuple(shape[0]) if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape  # type: ignore[assignment]
     if self.valid:
@@ -221,17 +166,18 @@ class Buffer:
       dims = tuple(self.nbytes // unit if d == -1 else d for d in dims)
     if (out := self.replace(shape=dims, dtype=dt)).nbytes != self.nbytes:
       raise ValueError(f"cannot view {self.shape} {self.dtype} as {dims} {dt}")
+    if self.mem is None: out._offline_root = self._offline_root or self
     return out
 
   @classmethod
-  def empty(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0, layout:Layout | None=None) -> Buffer:
+  def empty(cls, *shape: Any, dtype: DType | None = None, device: DeviceLike = 0, layout: Layout | None = None) -> Buffer:
     shp, dtype = _shape_dtype(shape, dtype)
     s = _resolve_spec(shp, dtype, layout, space=AddrSpace.GLOBAL)
     return s if (g := _capture.get()) is not None and g._offline else s.replace(mem=get_card(device).alloc_dram(s.nbytes))
 
   @classmethod
-  def l1(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike | None=None,
-         layout:Layout | None=None, cores:CoresLike=None, core_mask:int | None=None) -> Buffer:
+  def l1(cls, *shape: Any, dtype: DType | None = None, device: DeviceLike | None = None,
+         layout: Layout | None = None, cores: CoresLike = None, core_mask: int | None = None) -> Buffer:
     shp, dtype = _shape_dtype(shape, dtype)
     s = _resolve_spec(shp, dtype, layout, space=AddrSpace.LOCAL)
     card, mask = _l1_target(device, cores, core_mask, s.core_mask)
@@ -242,16 +188,10 @@ class Buffer:
     if self.mem is not None: self.mem.free()
 
   @staticmethod
-  def pack_numpy(arr:np.ndarray, dtype:DType | None=None, *, shape:Shape | None=None, layout:Layout | None=None,
-                 face:int | tuple[int, int] | None=None, tilize:bool=False, group:int | None=None) -> tuple[np.ndarray, Buffer]:
-    raw_in = np.ascontiguousarray(arr)
-    target_dt = dtype or getattr(shape, "dtype", None)
-    bfp_float = target_dt in dtypes.bfps and (raw_in.dtype.kind == "f" or raw_in.dtype in _ML_TO_DT)
-    if shape is not None and face is not None: raise ValueError("include height and width in shape")
-    if bfp_float:
-      if layout is ROW_MAJOR: raise ValueError("BFP requires TILED 16x16 faces")
-      arr, dtype = raw_in.astype(np.float32, copy=False), target_dt
-    elif (ml_dt := _ML_TO_DT.get(raw_in.dtype)) is not None:
+  def pack_numpy(arr: np.ndarray, dtype: DType | None = None, *, shape: Shape | None = None,
+                 layout: Layout | None = None, tilize: bool = False) -> tuple[np.ndarray, Buffer]:
+    raw_in, target_dt = np.ascontiguousarray(arr), dtype or getattr(shape, "dtype", None)
+    if (ml_dt := _ML_TO_DT.get(raw_in.dtype)) is not None:
       if target_dt not in (None, ml_dt): raise TypeError(f"expected {ml_dt}")
       arr, dtype = raw_in.view(_DT_TO_NP[ml_dt]), ml_dt
     elif target_dt in _ML_FLOAT and raw_in.dtype.kind == "f":
@@ -260,174 +200,114 @@ class Buffer:
       dtype = target_dt or _NP_TO_DT.get(raw_in.dtype.type)
       if dtype is None or raw_in.dtype != _DT_TO_NP[dtype]: raise TypeError(f"cannot upload {raw_in.dtype} as {dtype}")
       arr = raw_in
-    valid, blk = None, None
+    valid, face = None, None
     if tilize:
-      if layout is ROW_MAJOR or shape is not None or arr.ndim < (2 if bfp_float else 1) or (not bfp_float and dtype in dtypes.bfps):
-        raise ValueError("tilize requires dense matrices/vectors without a physical shape override")
+      if layout is ROW_MAJOR or shape is not None or arr.ndim < 1 or dtype in dtypes.bfps:
+        raise ValueError("tilize requires dense non-BFP matrices/vectors without a physical shape override")
       if arr.ndim == 1: arr = arr[None, :]
       h, w = arr.shape[-2:]
-      fh, fw = _norm_face(face if (bfp_float or face is not None or h not in FACE_ROWS) else h, TILED, dtype)  # type: ignore[misc]
+      fh, fw = _norm_face(h if h in FACE_ROWS else 16, TILED, dtype)  # type: ignore[misc]
       nr, nc = (h + fh - 1) // fh, (w + fw - 1) // fw
-      exact, blk = (h, w) == (nr * fh, nc * fw), (nr * fh, nc * fw)
+      exact = (h, w) == (nr * fh, nc * fw)
       shape, layout, face = (arr.shape, TILED, None) if exact and fh == min(h, 16) else ((*arr.shape[:-2], nr, nc), TILED, (fh, fw))
       if not exact:
         valid = (h, w)
         arr = np.pad(arr, [(0, 0)] * (arr.ndim - 2) + [(0, nr * fh - h), (0, nc * fw - w)])
       arr = np.ascontiguousarray(arr.reshape(*arr.shape[:-2], nr, fh, nc, fw).swapaxes(-3, -2))
-    elif bfp_float:
-      if arr.ndim < 2 or arr.shape[-2:] != (16, 16): raise ValueError(f"expected trailing (16, 16) faces, got {arr.shape}")
-      layout = TILED
     elif layout is TILED and shape is None:
-      want = ((17 if dtype is dtypes.bfp8 else 9, 16) if dtype in dtypes.bfps
-              else _norm_face(face if face is not None else arr.shape[-2:], TILED, dtype)) if arr.ndim >= 2 else None
+      want = ((17 if dtype is dtypes.bfp8 else 9, 16) if dtype in dtypes.bfps else _norm_face(arr.shape[-2:], TILED, dtype)) if arr.ndim >= 2 else None
       if arr.ndim < 2 or arr.shape[-2:] != want: raise ValueError(f"expected trailing {want}, got {arr.shape}")
-      shape, face = ((*arr.shape[:-2], 16, 16) if dtype in dtypes.bfps else arr.shape), None
-    elif layout is None and shape is None and face is None: layout = ROW_MAJOR
+      shape = (*arr.shape[:-2], 16, 16) if dtype in dtypes.bfps else arr.shape
+    elif layout is None and shape is None: layout = ROW_MAJOR
     s = _resolve_spec(arr.shape if shape is None else shape, dtype, layout, face, AddrSpace.GLOBAL)
     if valid: s = s.replace(valid=valid)
-    if bfp_float: return _pack_bfp(arr, dtype, _bfp_group(blk or s.block, group)).reshape(s.storage_shape), s
     if s.nbytes != arr.nbytes: raise ValueError(f"from_numpy: array has {arr.nbytes} B, shape {s.storage_shape} {s.dtype} needs {s.nbytes} B")
     return arr.reshape(s.storage_shape), s
 
   @classmethod
-  def from_numpy(cls, arr:np.ndarray, dtype:DType | None=None, device:DeviceLike=0, *,
-                 shape:Shape | None=None, layout:Layout | None=None, face:int | tuple[int, int] | None=None,
-                 tilize:bool=False, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
+  def from_numpy(cls, arr: np.ndarray, dtype: DType | None = None, device: DeviceLike = 0, *,
+                 shape: Shape | None = None, layout: Layout | None = None, tilize: bool = False,
+                 l1: bool = False, cores: CoresLike = None) -> Buffer:
     if l1 or cores is not None:
       if shape is not None: raise ValueError("cannot combine shape override with l1=True")
       card, mask = _l1_target(device, cores)
-      sel = "replicate" if mask is None or mask == card.all.mask else (lambda r, x, y, m=mask, rows=card.grid.rows: () if (m >> (x * rows + y)) & 1 else None)
-      return cls.shard_l1(arr, card, sel, dtype=dtype, layout=layout, face=face, tilize=tilize, group=group)
-    arr, s = cls.pack_numpy(arr, dtype, shape=shape, layout=layout, face=face, tilize=tilize, group=group)
+      sel = "replicate" if mask is None or mask == card.all.mask else (lambda x, y, m=mask, rows=card.grid.rows: () if (m >> (x * rows + y)) & 1 else None)
+      return cls.shard_l1(arr, card, sel, dtype=dtype, layout=layout, tilize=tilize)
+    arr, s = cls.pack_numpy(arr, dtype, shape=shape, layout=layout, tilize=tilize)
     t = cls.empty(s, device=device)
-    if graph := _capture.get(): graph.copy(t, memoryview(arr.tobytes()))
-    else:
-      assert t.mem is not None
-      t.card.copy_host(True, t.mem.addr, arr)
+    if graph := _capture.get():
+      h = t.card.alloc_host(arr.nbytes); assert h.host is not None; h.host[:] = memoryview(arr).cast("B")
+      graph.copy(t, h)
+    else: assert t.mem is not None; t.card.copy_host(True, t.mem.addr, arr)
     return t
 
   @staticmethod
-  def shard_l1(src:np.ndarray | Buffer | Any, cards:DeviceLike | Sequence[DeviceLike] | None=None,
-               select:str | Callable[[int, int, int], int | tuple[int, ...] | None] | None=None, *,
-               dtype:DType | None=None, layout:Layout | None=None, face:int | tuple[int, int] | None=None,
-               tilize:bool=False, group:int | None=None) -> Any:
-    """Upload and shard a NumPy array, safetensors slice, or DRAM `Buffer` directly into worker L1 SRAM."""
+  def shard_l1(src: np.ndarray | Buffer, device: DeviceLike | None = None,
+               select: str | Callable[[int, int], int | tuple[int, ...] | None] | None = None, *,
+               dtype: DType | None = None, layout: Layout | None = None, tilize: bool = False) -> Buffer:
+    """Upload and shard a NumPy array or DRAM `Buffer` directly into worker L1 SRAM on one card."""
     is_buf = isinstance(src, Buffer)
-    cards = (src.card if is_buf else 0) if cards is None else cards
-    single = isinstance(cards, (int, str, Card))
-    cards_t = (get_card(cards),) if single else tuple(get_card(c) for c in cards)
-    if not cards_t or len(set(cards_t)) != len(cards_t): raise ValueError("expected distinct cards")
+    card = get_card((src.card if is_buf else 0) if device is None else device)
     if is_buf:
-      if tilize or face is not None or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout) or cards_t != (src.card,) or src.dtype in dtypes.bfps:
+      if tilize or src.space != AddrSpace.GLOBAL or dtype not in (None, src.dtype) or layout not in (None, src.layout) or card is not src.card or src.dtype in dtypes.bfps:
         raise ValueError("expected a local non-BFP DRAM buffer with matching dtype and layout")
-      assert src.mem is not None
-      src.mem.check()
+      assert src.mem is not None; src.mem.check()
       shape, dtype, layout = src.shape, src.dtype, src.layout
-    else: shape = tuple(src.get_shape()) if hasattr(src, "get_shape") else src.shape
+    else: shape = src.shape
     if select is None and len(shape) < (3 if (tilize or (is_buf and src.face is not None)) else 2):
       raise ValueError(f"default axis-0 sharding requires more dims for {shape}; use select='replicate'")
     if select not in (None, "replicate") and not callable(select): raise TypeError(f"invalid select {select!r}")
-    def _run(g: Queue):
-      out = []
-      for rank, card in enumerate(cards_t):
-        groups_map: dict[tuple[int, ...], list[int]] = {}
-        for cid in range(card.grid.workers):
-          key = select(rank, *divmod(cid, card.grid.rows)) if callable(select) else (() if select == "replicate" else ((cid,) if cid < shape[0] else None))
-          if key is None: continue
-          if type(key) is int: key = (key,)
-          if not isinstance(key, tuple) or any(type(i) is not int or i < 0 for i in key): raise ValueError(f"invalid shard index {key!r}")
-          groups_map.setdefault(key, []).append(cid)
-        if not groups_map: out.append(None); continue
-        depth = len(next(iter(groups_map)))
-        if any(len(k) != depth or depth >= len(shape) or any(i >= n for i, n in zip(k, shape)) for k in groups_map):
-          raise ValueError(f"incompatible shard index for {shape}")
-        local, mask, uploads = shape[depth:], sum(1 << cid for ids in groups_map.values() for cid in ids), []
-        if is_buf:
-          assert src.mem is not None
-          if src.face and len(local) < 2: raise ValueError("shard only the leading buffer dimensions")
-          dst = Buffer.l1(src.replace(_tiles=src.tiles[depth:], mem=None), device=card, core_mask=mask)
-          for key, ids in groups_map.items():
-            off = 0
-            for n, idx in zip(src.tiles, key): off = off * n + idx
-            uploads.append((src.mem.view(off * dst.nbytes, dst.nbytes), ids))
-        else:
-          for key, ids in groups_map.items():
-            a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, face=face, tilize=tilize, group=group)
-            if spec.shape != local: raise ValueError("unexpected shard shape")
-            buf = card.alloc_host(a.nbytes)
-            assert buf.host is not None
-            buf.host[:] = memoryview(a).cast("B")
-            uploads.append((buf, ids))
-          dst = Buffer.l1(spec, device=card, core_mask=mask)
-        assert dst.mem is not None
-        g._ref(dst.mem, *(buf for buf, _ in uploads))
-        for buf, ids in uploads:
-          for cid in ids:
-            g.ops.append(_Op("copy_local", card, False, "shard_l1",
-                             ((1 << 62) | (card.grid.core_noc(cid) << 32) | dst.mem.addr, buf, dst.nbytes), (buf,), (dst.mem,)))
-        out.append(dst)
-      return out[0] if single else tuple(out)
-    return _eager(_run)
+    groups_map: dict[tuple[int, ...], list[int]] = {}
+    for cid in range(card.grid.workers):
+      key = select(*divmod(cid, card.grid.rows)) if callable(select) else (() if select == "replicate" else ((cid,) if cid < shape[0] else None))
+      if key is None: continue
+      if type(key) is int: key = (key,)
+      if not isinstance(key, tuple) or any(type(i) is not int or i < 0 for i in key): raise ValueError(f"invalid shard index {key!r}")
+      groups_map.setdefault(key, []).append(cid)
+    if not groups_map: raise ValueError("shard_l1 selected no workers")
+    depth = len(next(iter(groups_map)))
+    if any(len(k) != depth or depth >= len(shape) or any(i >= n for i, n in zip(k, shape)) for k in groups_map):
+      raise ValueError(f"incompatible shard index for {shape}")
+    local, mask, uploads = shape[depth:], sum(1 << cid for ids in groups_map.values() for cid in ids), []
+    if is_buf:
+      assert src.mem is not None
+      if src.face and len(local) < 2: raise ValueError("shard only the leading buffer dimensions")
+      dst = Buffer.l1(src.replace(_tiles=src.tiles[depth:], mem=None), device=card, core_mask=mask)
+      for key, ids in groups_map.items():
+        off = 0
+        for n, idx in zip(src.tiles, key): off = off * n + idx
+        uploads.append((src.mem.view(off * dst.nbytes, dst.nbytes), ids))
+    else:
+      for key, ids in groups_map.items():
+        a, spec = Buffer.pack_numpy(src[key], dtype, layout=layout, tilize=tilize)
+        if spec.shape != local: raise ValueError("unexpected shard shape")
+        buf = card.alloc_host(a.nbytes); assert buf.host is not None; buf.host[:] = memoryview(a).cast("B")
+        uploads.append((buf, ids))
+      dst = Buffer.l1(spec, device=card, core_mask=mask)
+    assert dst.mem is not None
+    g = _capture.get() or Queue()
+    g._ref(dst.mem, *(buf for buf, _ in uploads))
+    for buf, ids in uploads:
+      for cid in ids:
+        g.ops.append(_Op("copy_local", card, False, "shard_l1", ((1 << 62) | (card.grid.core_noc(cid) << 32) | dst.mem.addr, buf, dst.nbytes), (buf,), (dst.mem,)))
+    if _capture.get() is None and g.ops: g.compile().run()
+    return dst
 
   @classmethod
-  def _make(cls, shape:Shape, fn:Callable[[tuple[int, ...], Any], np.ndarray], *,
-            dtype:DType | None=None, device:DeviceLike=0, layout:Layout | None=None,
-            l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
-    if isinstance(shape, Buffer): shape, dtype, layout = shape.shape, dtype or shape.dtype, layout or shape.layout
-    dims, dt, lay = (shape,) if isinstance(shape, int) else tuple(shape), dtype or dtypes.f32, TILED if layout is None else layout
-    npdt = np.float32 if dt in (*_ML_FLOAT, *dtypes.bfps) else _DT_TO_NP[dt]  # type: ignore[index]
-    return cls.from_numpy(fn(dims, npdt), dt, device, layout=None if lay is TILED else lay, tilize=lay is TILED, l1=l1, cores=cores, group=group)
+  def zeros(cls, *shape: Any, dtype: DType | None = None, device: DeviceLike = 0, layout: Layout | None = None) -> Buffer:
+    t = cls.empty(*shape, dtype=dtype, device=device, layout=layout)
+    if t.mem is None: return t
+    if graph := _capture.get():
+      h = t.card.alloc_host(t.nbytes); assert h.host is not None; h.host[:] = bytes(t.nbytes)
+      graph.copy(t, h)
+    else: t.card.copy_host(True, t.mem.addr, bytearray(t.nbytes), t.nbytes)
+    return t
 
-  @classmethod
-  def randn(cls, *shape:Any, dtype:DType | None=None, seed:int | None=None, **kw:Any) -> Buffer:
-    shp, dtype = _shape_dtype(shape, dtype)
-    return cls._make(shp, lambda d, npdt: np.random.default_rng(seed).standard_normal(d, dtype=np.float32).astype(npdt, copy=False), dtype=dtype, **kw)
-
-  @classmethod
-  def full(cls, *shape:Any, value:Any=None, dtype:DType | None=None, **kw:Any) -> Buffer:
-    shp, dtype = _shape_dtype(shape, dtype)
-    if value is None:
-      if not isinstance(shp, tuple) or len(shp) < 2: raise TypeError("full() missing required argument 'value'")
-      *dims, value = shp
-      shp = dims[0] if len(dims) == 1 else tuple(dims)
-    return cls._make(shp, lambda d, npdt: np.full(d, value, dtype=npdt), dtype=dtype, **kw)
-
-  @classmethod
-  def ones(cls, *shape:Any, **kw:Any) -> Buffer: return cls.full(*shape, value=1, **kw)
-
-  @classmethod
-  def arange(cls, *shape:Any, dtype:DType | None=None, **kw:Any) -> Buffer:
-    shp, dtype = _shape_dtype(shape, dtype)
-    return cls._make(shp, lambda d, npdt: np.arange(prod(d), dtype=npdt).reshape(d), dtype=dtype, **kw)
-
-  @classmethod
-  def zeros(cls, *shape:Any, dtype:DType | None=None, device:DeviceLike=0,
-            layout:Layout | None=None, l1:bool=False, cores:CoresLike=None, group:int | None=None) -> Buffer:
-    shp, dtype = _shape_dtype(shape, dtype)
-    return (cls.l1(shp, dtype=dtype, device=device, layout=layout, cores=cores) if l1 or cores is not None else cls.empty(shp, dtype=dtype, device=device, layout=layout)).zero_()
-
-  def zero_(self) -> Buffer:
-    if self.mem is None: return self
-    if self.space is AddrSpace.LOCAL:
-      from tinybh.runtime.card import NullCard
-      if _capture.get() is not None: raise ValueError("cannot zero_ an L1 buffer during graph capture")
-      self.mem.check()
-      if isinstance(self.card, NullCard): return self
-      self.card.sync()
-      zeros = bytes(self.nbytes)
-      for cid, w in enumerate(self.card.workers):
-        if self.core_mask is None or (self.core_mask >> cid & 1): self.card.at(w, self.mem.addr).mv[:self.nbytes] = zeros
-      return self
-    if graph := _capture.get(): graph.copy(self, bytearray(self.nbytes), nbytes=self.nbytes)
-    else: self.card.copy_host(True, self.mem.addr, bytearray(self.nbytes), self.nbytes)
-    return self
-
-  def numpy(self, *, worker:int | None=None, raw:bool=False, group:int | None=None) -> np.ndarray:
+  def numpy(self, *, worker: int | None = None, raw: bool = False) -> np.ndarray:
     if self.mem is None: raise ValueError("cannot read a Buffer without device memory")
     self.mem.check()
     out = np.empty(self.storage_shape, dtype=_DT_TO_NP[self.dtype])  # type: ignore[index]
     if self.space is AddrSpace.LOCAL:
-      from tinybh.runtime.card import NullCard
       if isinstance(self.card, NullCard): raise RuntimeError("no copyout on NULL")
       if type(worker) is not int or not 0 <= worker < len(self.card.workers) or (self.core_mask is not None and not (self.core_mask >> worker & 1)):
         raise ValueError("select a worker that owns this L1 buffer")
@@ -437,12 +317,14 @@ class Buffer:
       if worker is not None: raise ValueError("worker is only valid for L1")
       self.card.copy_host(False, self.mem.addr, out)
     if raw: return out
-    out = self.unpack(out, group=group)
+    out = self.unpack(out)
     return out.view(_ML_FLOAT[self.dtype]).astype(np.float32) if self.dtype in _ML_FLOAT else out
 
-  def to(self, device:DeviceLike, *, via:str | None=None) -> Buffer:
+  def to(self, device: DeviceLike, *, via: str | None = None) -> Buffer:
     dst = Buffer.empty(self.replace(mem=None), device=device)
-    _eager(lambda g: g.copy(dst, self, via=via))
+    g = _capture.get() or Queue()
+    g.copy(dst, self, via=via)
+    if _capture.get() is None and g.ops: g.compile().run()
     return dst
 
   def __repr__(self) -> str:

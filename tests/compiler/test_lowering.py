@@ -16,7 +16,7 @@ from tinybh.compiler.emit import Emitter, check_words
 from tinybh.compiler.ir import BRISC, MATH, NCRISC, PACK, UNPACK, Lanes, MemRef, Row, Scalar, TX, Val, alu, load_refs, node, op_load_refs, param, val
 from tinybh.compiler.lower import pack_plan, pass_cost
 from tinybh.compiler.sfpu import SFPUError
-from tinybh.runtime import Card, P100A, P150, Queue, cluster, get_card
+from tinybh.runtime import Card, P100A, P150, Queue, card as card_mod, get_card
 from tinybh.runtime.card import Mem
 from tinybh.runtime.abi import DATA_BASE, L1_END, L1Overflow
 from tinybh.tools.disasm import disassemble
@@ -45,7 +45,7 @@ def _roundtrip(kernel): return kernel.lower(to="trace").summary()
 class TestCompiler:
   def test_device_workers(self):
     cards = [object.__new__(Card) for _ in range(2)]
-    with patch.dict(cluster._cards, enumerate(cards)):
+    with patch.dict(card_mod._cards, enumerate(cards)):
       for i, (grid, count) in enumerate(((P150, P150.workers), (P100A, P100A.workers))):
         cards[i].grid = grid
         dev = get_card(i)
@@ -447,7 +447,8 @@ class TestCompiler:
       pl = p if p.placement is not None else p.trace.lower("place")
       return [pl.placement[o.dst[0].id].depth for o in pl.ops if o.kind == "DMA" and o.arg == "read"]
 
-    card = type("Card", (), {"grid": P150, "l1_limits": (L1_END, DATA_BASE)})()
+    card = type("Card", (), {"grid": P150, "workers": P150.worker_coords(), "l1_limits": (L1_END, DATA_BASE),
+                             "check_l1": lambda self, *a: None, "alloc_host": lambda self, n: Mem(self, 0, n, "host", type("H", (), {"__setitem__": lambda *a: None, "mv": memoryview(bytearray(n))})())})()
     x = bh.Buffer((2, 8, 16, 16), mem=Mem(card, 0, 16384, "dram"))
     assert depths(stream.lower(x)) == [8, 8]
     graph = Queue()
@@ -455,10 +456,8 @@ class TestCompiler:
     card.l1_limits = (DATA_BASE + 3 * 1024,)
     small = stream.lower(x)
     assert depths(small) == [2, 2] and small.binary.l1_end <= card.l1_limits[0]
-    with patch("tinybh.runtime.graph.CompiledQueue") as compiled:
-      graph.compile()
-      op = compiled.call_args.args[0][0]
-      assert (op.payload[0], depths(compiled.call_args.kwargs["kernels"][op.payload[0].pid])) == (small.binary, [2, 2])
+    graph.compile()
+    assert depths(graph._kernels[small.binary.pid]) == [2, 2]
     with pytest.raises(L1Overflow): stream.specialize(depth=3).lower(x)
     card.l1_limits = (DATA_BASE + 2 * 1024,)
     with pytest.raises(L1Overflow, match="depth=1"): stream.lower(x)

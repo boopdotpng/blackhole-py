@@ -13,11 +13,10 @@ import tinybh
 from tinygrad.dtype import dtypes
 from tinybh.runtime import Card, Cluster, Grid, P100, P100A, P150, Param, Queue, abi, get_cluster
 from tinybh.runtime.abi import L1_END, Program
-from tinybh.runtime.card import Mem, RingQueue
-from tinybh.runtime.grid import worker_x, worker_y
-from tinybh.runtime.sys import Allocator, visible_cards
+from tinybh.runtime.card import Allocator, Mem, visible_cards
 from tinybh.runtime.buffer import Buffer, ROW_MAJOR, TILED
 from tinybh.runtime.graph import _capture
+from tinybh.tools.oob import x280_profile, x280_stats
 
 
 class _FakeHost:
@@ -55,8 +54,8 @@ class _FakeCard(Card):
 
 @pytest.mark.parametrize("grid", [P150, P100A, Grid(1, 10, 7), Grid(7, 10, 8), Grid(13, 10, 8), Grid(4, 3)])
 def test_full_worker_grid(grid):
-  assert grid.tiles == grid.workers == grid.cols * grid.rows
-  assert grid.worker_coords() == tuple((worker_x(x), worker_y(y)) for x in range(grid.cols) for y in range(grid.rows))
+  assert grid.workers == grid.cols * grid.rows
+  assert grid.worker_coords() == tuple((x + (1 if x < 7 else 3), y + 2) for x in range(grid.cols) for y in range(grid.rows))
   assert grid.all_tiles_rect() == (*grid.core_coord(0), *grid.core_coord(grid.workers - 1))
   assert abi.X280_TILE not in grid.worker_coords()
 
@@ -71,10 +70,6 @@ def test_layouts_and_shard_l1():
   for i, j in np.ndindex(2, 3): np.testing.assert_array_equal(faces[:, i, j], padded[:, 16 * i:16 * i + 16, 16 * j:16 * j + 16])
   np.testing.assert_array_equal(spec.unpack(faces), a)
   np.testing.assert_array_equal(Buffer.pack_numpy(faces, layout=TILED)[0], faces)
-
-  f8, s8 = Buffer.pack_numpy(a, tilize=True, face=8)
-  assert (s8.tiles, s8.face, s8.valid, f8.shape) == ((2, 3, 3), (8, 16), (19, 37), (2, 3, 3, 8, 16))
-  np.testing.assert_array_equal(s8.unpack(f8), a)
 
   exact = np.arange(32 * 48, dtype=np.float32).reshape(32, 48)
   f_ex, s_ex = Buffer.pack_numpy(exact, tilize=True)
@@ -102,8 +97,8 @@ def test_layouts_and_shard_l1():
   l1_rep = g._with_capture(lambda: Buffer.from_numpy(arr[0], tilize=True, device=card, l1=True, cores=3))
   dram_tmp = g._with_capture(lambda: Buffer.from_numpy(arr[0], tilize=True, device=card))
   assert (l1_rep.shape, l1_rep.core_mask, dram_tmp.shape, dram_tmp.mem.space) == ((16, 16), 0x7, (16, 16), "dram")
-  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda r, x, y: -1, tilize=True)
-  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda r, x, y: () if y else 0, tilize=True)
+  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda x, y: -1, tilize=True)
+  with pytest.raises(ValueError): Buffer.shard_l1(arr, card, lambda x, y: () if y else 0, tilize=True)
 
 
 def test_one_ordered_stream_and_ring_backpressure():
@@ -127,18 +122,24 @@ def test_one_ordered_stream_and_ring_backpressure():
   with pytest.raises(ValueError, match="staging window"): q2.compile()
 
   win, addr = _FakeHost(2 << 20), 0x1234567800
-  ring = RingQueue(SimpleNamespace(_x280_win=win, timeline=SimpleNamespace(addr=addr), timeout_s=0, on_hang=None))
-  assert struct.unpack_from("<QQ", win.mv, abi.X280_CTRL_OFF) == (0, addr)
+  rc = SimpleNamespace(
+    _ring=win.view(abi.X280_RING_OFF, abi.RING_DEPTH * abi.RING_ENTRY * 4, fmt="I").mv,
+    _ptrs=win.view(abi.X280_CTRL_OFF, 8, fmt="I").mv,
+    _inline=win.view(abi.X280_INLINE_OFF, abi.INLINE_SLOTS * abi.INLINE_BYTES, fmt="Q").mv,
+    tl=[0, 0xFFFFFFFF], timeout_s=0, on_hang=None,
+  )
   inline = memoryview(bytes(range(256)) * (abi.INLINE_BYTES // 256))
   pinned = memoryview(bytes(abi.INLINE_BYTES + abi.PKT_SIZE))
-  ring.ptrs[1] = 0xFFFFFFFF
-  ring.submit(addr, inline, 0)
-  assert ring.ptrs[0] == 0 and struct.unpack_from("<QI", win.mv, abi.X280_RING_OFF) == (1 << 63 | abi.X280_INLINE_OFF, len(inline))
+  rc._ptrs[1] = 0xFFFFFFFF
+  Card.submit(rc, addr, inline)
+  assert rc._ptrs[0] == 0 and struct.unpack_from("<QI", win.mv, abi.X280_RING_OFF) == (1 << 63 | abi.X280_INLINE_OFF, len(inline))
   assert win.mv[abi.X280_INLINE_OFF:abi.X280_INLINE_OFF + len(inline)] == inline
-  with pytest.raises(RuntimeError, match="ring slot"): ring.submit(addr, inline, abi.INLINE_SLOTS)
-  ring.submit(addr, pinned, abi.RING_DEPTH - 1)
+  rc.tl[1] = abi.INLINE_SLOTS - 1
+  with pytest.raises(RuntimeError, match="ring slot"): Card.submit(rc, addr, inline)
+  rc.tl[1] = abi.RING_DEPTH - 2
+  Card.submit(rc, addr, pinned)
   assert struct.unpack_from("<QI", win.mv, abi.X280_RING_OFF + (abi.RING_DEPTH - 1) * 16) == (addr, len(pinned))
-  with pytest.raises(RuntimeError, match="ring slot"): ring.submit(addr, pinned, abi.RING_DEPTH)
+  with pytest.raises(RuntimeError, match="ring slot"): Card.submit(rc, addr, pinned)
 
 
 def test_jit_auto_param_patching_and_per_instance():
@@ -179,14 +180,15 @@ def test_jit_auto_param_patching_and_per_instance():
 
 
 def test_null_device_factories_and_dtypes():
+  from extra.bfp import pack_bfp4, pack_bfp8, unpack_bfp4, unpack_bfp8
   with tinybh.Context(NULL=1):
     x = Buffer.from_numpy(np.ones((16, 16), np.float32), dtypes.bf16, tilize=True)
     assert x.card.name == "NULL"
     with pytest.raises(RuntimeError, match="no copyout on NULL"): x.numpy()
     cl = tinybh.Cluster(2)
     assert [c.name for c in cl] == ["NULL", "NULL:1"] and x.to(cl[1]).card is cl[1]
-    assert Buffer.randn((32, 32), dtypes.bfp8, l1=True, cores=1).nbytes == 4 * 272
-    assert Buffer.zeros((16, 16), dtypes.bf16, l1=True, cores=4).core_mask == 0xF
+    assert Buffer((32, 32), dtypes.bfp8, l1=True, cores=1).nbytes == 4 * 272
+    assert Buffer.zeros((16, 16), dtypes.bf16).shape == (16, 16)
     assert Buffer((16, 16), dtypes.f32, l1=True, cores=4).core_mask == 0xF
     with pytest.raises(ValueError, match="either cores or core_mask"): Buffer((16, 16), dtypes.f32, l1=True, cores=4, core_mask=0xF)
 
@@ -201,18 +203,16 @@ def test_null_device_factories_and_dtypes():
 
   card = _MemCard()
   ref = np.random.default_rng(0).standard_normal((2, 32, 32), dtype=np.float32)
-  for fmt, tol in ((dtypes.f32, 0.0), (dtypes.f16, 1e-2), (dtypes.bf16, 2e-2), (dtypes.fp8e4m3, 0.15), (dtypes.bfp8, 0.05), (dtypes.bfp4, 0.4)):
-    x = Buffer.randn((2, 32, 32), fmt, device=card, seed=0)
+  for fmt, tol in ((dtypes.f32, 0.0), (dtypes.f16, 1e-2), (dtypes.bf16, 2e-2), (dtypes.fp8e4m3, 0.15)):
+    x = Buffer.from_numpy(ref.astype(np.float16) if fmt is dtypes.f16 else ref, fmt, device=card, tilize=True)
     got, raw = x.numpy(), x.numpy(raw=True)
     assert (x.shape, x.dtype, x.layout, got.shape, raw.shape) == ((2, 32, 32), fmt, TILED, (2, 32, 32), x.storage_shape)
-    if fmt in (dtypes.bf16, dtypes.fp8e4m3, dtypes.bfp8, dtypes.bfp4): assert got.dtype == np.float32
+    if fmt in (dtypes.bf16, dtypes.fp8e4m3): assert got.dtype == np.float32
     np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
-
-  np.testing.assert_allclose(Buffer.arange((32, 32), dtypes.bf16, device=card).numpy(), np.arange(1024, dtype=np.float32).reshape(32, 32), rtol=1e-2)
-  o = Buffer.ones((19, 25), dtypes.bfp8, device=card)
-  assert o.valid == (19, 25)
-  np.testing.assert_allclose(o.numpy(), np.ones((19, 25), dtype=np.float32), atol=1e-3)
-  np.testing.assert_allclose(Buffer.full((32, 32), 2.5, dtypes.bfp4, device=card).numpy(), np.full((32, 32), 2.5, dtype=np.float32), atol=0.3)
+  for fmt, pfn, ufn, tol in ((dtypes.bfp8, pack_bfp8, unpack_bfp8, 0.05), (dtypes.bfp4, pack_bfp4, unpack_bfp4, 0.4)):
+    x = Buffer.from_numpy(pfn(ref, tilize=True), fmt, device=card, layout=TILED)
+    got = ufn(x.numpy(raw=True)).swapaxes(-3, -2).reshape(2, 32, 32)
+    np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
 
 
 def test_public_api_surface_and_tinygrad_unification():
@@ -236,7 +236,7 @@ def test_public_api_surface_and_tinygrad_unification():
   assert callable(raw_kernel) and RawKernel and RawStreams and Stream and callable(tools_oob.oob_profile)
   assert not any(hasattr(tinybh.sfpu, n) for n in ("compile_sfpu", "loadi", "interleave2"))
   assert hasattr(tinybh.sfpu, "lut6") and hasattr(tinybh.sfpu, "exexp")
-  assert {"entries", "ctrl", "cores", "flags", "l1_end", "exchange", "pid"} <= {f.name for f in dc_fields(Program)}
+  assert {"entries", "ctrl", "cores", "flags", "l1_end", "exchange", "pid"} <= set(Program.__slots__)
 
   c, q = _FakeCard(), Queue()
   q.exec(c, Program(bytes(64)), [Param("pos", "i", bounds=(0, 7))])
@@ -248,13 +248,8 @@ def test_public_api_surface_and_tinygrad_unification():
   assert Buffer(4, 32, 32, dtype=dtypes.bf16, l1=True).key == Buffer((4, 32, 32), dtypes.bf16, l1=True).key
   with tinybh.Context(NULL=1):
     for a, b in (
-      (Buffer.randn(8, 16, dtypes.bf16), Buffer.randn((8, 16), dtypes.bf16)),
       (Buffer.empty(32, 32, dtypes.bf16), Buffer.empty((32, 32), dtypes.bf16)),
       (Buffer.zeros(4, 16, 16, dtype=dtypes.f32), Buffer.zeros((4, 16, 16), dtypes.f32)),
-      (Buffer.ones(8, 16, dtypes.bf16), Buffer.ones((8, 16), dtypes.bf16)),
-      (Buffer.arange(8, 16, dtypes.f32), Buffer.arange((8, 16), dtypes.f32)),
-      (Buffer.full(8, 16, value=2.5, dtype=dtypes.bf16), Buffer.full((8, 16), 2.5, dtypes.bf16)),
-      (Buffer.full(8, 16, 2.5, dtypes.bf16), Buffer.full((8, 16), 2.5, dtypes.bf16)),
       (Buffer.l1(8, 16, dtypes.bf16, cores=1), Buffer.l1((8, 16), dtypes.bf16, cores=1)),
     ):
       assert a.key == b.key
@@ -282,22 +277,23 @@ def test_x280_ordered_replay(card, cores):
     out[g.core.id] = x[g.core.id].read() + 1
     return out
   q, src = Queue(), np.arange(nw * 16, dtype=np.float32)
-  dst, x = np.empty_like(src), Buffer.empty((nw, 1, 16), dtypes.f32, device=card, layout=TILED)
-  q.copy(x.mem, memoryview(src))
+  h_in, h_out = card.alloc_host(src.nbytes), card.alloc_host(src.nbytes)
+  x = Buffer.empty((nw, 1, 16), dtypes.f32, device=card, layout=TILED)
+  q.copy(x.mem, h_in)
   y = inc.enqueue(q, x)
   q.cpu_call(card, abi.CPU_OP_NOP)
-  q.copy(memoryview(dst), y.mem)
+  q.copy(h_out, y.mem)
   cg = q.compile()
   try:
     for _ in range(3):
       seq = card.tl[1]
       src += 2
+      h_in.host[:] = memoryview(src).cast("B")
       cg.run(wait=True)
       assert card.tl[0] == card.tl[1] == (seq + 1) & 0xFFFFFFFF
-      np.testing.assert_array_equal(dst, src + 1)
+      np.testing.assert_array_equal(np.frombuffer(h_out.host.mv, np.float32), src + 1)
   finally:
-    x.free()
-    y.free()
+    h_in.free(); h_out.free(); x.free(); y.free()
 
 
 def test_x280_program_cache_eviction_and_boundary(card):
@@ -307,22 +303,22 @@ def test_x280_program_cache_eviction_and_boundary(card):
   programs = [Program(image[:40] + struct.pack("<I", i) + image[44:]) for i in range(1, 258)]
   q = Queue()
   for prog in [*programs, programs[-1], programs[0]]: q.exec(card, prog, [])
-  before = card.x280_stats()
+  before = x280_stats(card)
   q.run()
-  after = card.x280_stats()
+  after = x280_stats(card)
   assert (after["cp_exec_count"] - before["cp_exec_count"], after["cp_prog_count"] - before["cp_prog_count"]) == (259, 258)
 
   q2 = Queue()
   q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.CMD_STAGE_SIZE - 2 * abi.PKT_SIZE))
   q2.cpu_call(card, abi.CPU_OP_NOP, bytes(abi.PKT_SIZE))
-  before_cpu = card.x280_stats()["cpu_call_count"]
+  before_cpu = x280_stats(card)["cpu_call_count"]
   cg = q2.compile()
   assert cg.streams[card].mem is not None
   cg.run(wait=True)
-  assert card.x280_stats()["cpu_call_count"] == before_cpu + 2
+  assert x280_stats(card)["cpu_call_count"] == before_cpu + 2
 
-  assert len(card.workers) == card.grid.cols * card.grid.rows and isinstance(card.ring, RingQueue)
-  st = card.x280_stats()
+  assert len(card.workers) == card.grid.cols * card.grid.rows
+  st = x280_stats(card)
   assert st["khz"] > 1_500_000 and st["n_workers"] == len(card.workers) and all(t == (0, 0, 0) for t in st["traps"])
 
 
@@ -345,28 +341,27 @@ def test_x280_staged_peer_replay(card):
   cl = Cluster([card, 1], eth=False)
   n = abi.STAGE_CHUNK * abi.STAGE_SLOTS + 64
   a, b = (c.alloc_dram(n) for c in cl)
-  src, dst, q = bytearray(n), bytearray(n), Queue(cl)
+  hb, ha = cl[1].alloc_host(n), cl[0].alloc_host(n)
+  q = Queue(cl)
   try:
-    q.copy(a, bytearray(64), nbytes=64)
-    q.copy(b, src)
+    q.copy(b, hb)
     q.copy(a, b, via="pcie")
-    q.copy(dst, a)
+    q.copy(ha, a)
     cg = q.compile()
     for i in range(2):
-      src[:] = np.random.default_rng(i).bytes(n)
+      data = np.random.default_rng(i).bytes(n)
+      hb.host[:] = data
       cg.run(wait=True)
-      assert dst == src
+      assert bytes(ha.host.mv[:n]) == data
   finally:
-    cl.close()
-    a.free()
-    b.free()
+    cl.close(); ha.free(); hb.free(); a.free(); b.free()
 
 
 def test_x280_padded_logits(card):
   import infserver.x280 as x280
   logits = np.zeros((1, 65539), np.float32)
   logits[0, -1] = 10
-  x = Buffer.from_numpy(logits, device=card, tilize=True, face=16)
+  x = Buffer.from_numpy(np.pad(logits, ((0, 15), (0, 13))).reshape(1, 16, 4097, 16).swapaxes(-3, -2), device=card, layout=TILED).replace(valid=(1, 65539))
   try:
     with pytest.warns(UserWarning, match="padded 16x16"): assert x280.sample(x) == logits.size - 1
     with pytest.raises(ValueError), pytest.warns(UserWarning, match="padded 16x16"): x280.sample(x, vocab_size=logits.size + 1)
@@ -459,7 +454,7 @@ def test_x280_jit_fused_kernel_and_sample(card):
     ref_tok = int(np.argmax((x_np + b_np).ravel()))
     assert int(tok_buf.numpy(raw=True).ravel()[0]) == ref_tok
     np.testing.assert_allclose(row.numpy(raw=True).ravel(), tab_np[ref_tok].ravel())
-    assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in card.x280_profile(limit=16))
+    assert any(ev["opcode"] == abi.PKT_CPU_CALL for ev in x280_profile(card, limit=16))
     row.free()
     tok_buf.free()
     y.free()

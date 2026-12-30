@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 from tinybh.helpers import DEBUG, VIZ, colored
 from tinybh.runtime.abi import DATA_BASE, GRID_ROWS, PROG_MAX_BYTES, WALL_CLOCK_HZ
-from tinybh.runtime.grid import detect_grid
+from tinybh.runtime.grid import P150
 from tinybh.tools.disasm import PC_CATEGORIES, annotate_listing, disassemble, disassemble_folded, format_disasm
 
 DEFAULT_VIZ_PATH = "/tmp/tinybh_viz.pkl"
@@ -54,7 +54,7 @@ def _flush():
   if not VIZ.value: return
   info = f"{sum(e.kind == 'exec' for e in _EVENTS)} launch(es), {_time(sum(e.elapsed_us for e in _EVENTS))}" if _EVENTS else f"{len(_KERNELS)} offline kernel(s)"
   if VIZ.value > 0 and (sys.stdout.isatty() or sys.stderr.isatty()):
-    from tinybh.runtime.cluster import _cleanup
+    from tinybh.runtime.card import _cleanup
     _cleanup()
     host, port = os.getenv("VIZ_HOST", os.getenv("HOST", "0.0.0.0")), int(os.getenv("VIZ_PORT", os.getenv("PORT", "8000")))
     print(f"VIZ=1: {info} -> {path}", file=sys.stderr)
@@ -85,7 +85,7 @@ def record_program(snaps: list, timings_ms: dict[str, float] | None = None) -> V
 def record_raw_program(prog, *, grid=None, if_missing: bool = False) -> VizKernel | None:
   if if_missing and prog.pid in _KERNELS: return _KERNELS[prog.pid]
   _ensure_hook()
-  g = grid or detect_grid()
+  g = grid or P150
   vk = VizKernel(prog.pid, prog.name or f"raw_{prog.pid & 0xfffff:05x}", prog.cores or g.workers, prog.l1_end, prog.ctrl, prog.image,
                  (1 << prog.cores) - 1 if prog.cores > 0 else -1, g.cols, g.rows, (), dict(compile_ms=0.0, stage_ms={}))
   _KERNELS[prog.pid] = vk
@@ -222,8 +222,9 @@ def trace_queue_finish(queue, oob_profs: dict[Any, Any]) -> None:
         oob_dict = (tr if sub.n_samples < 2 else sub).to_dict(prog=prog, per_worker=True)
       record_event(c.name, op.kind, op.name, prog.pid if prog else 0, cores, us, oob=oob_dict, start_us=t0 / WALL_CLOCK_HZ, queue="x280")
   if queue.viz:
+    from tinybh.tools.oob import x280_profile, x280_stats
     for c in queue.cards:
-      if c._x280_win is not None: record_x280(c.name, c.x280_stats(), c.x280_profile(256))
+      if c._x280_win is not None: record_x280(c.name, x280_stats(c), x280_profile(c, 256))
 
 def _aggregate_oob(evs: list[VizEvent]):
   oobs = [e.oob for e in evs if e.oob and e.oob.get("summary")]
@@ -316,7 +317,7 @@ def render_detail(row: dict[str, Any], *, stage: str | None = None, diff: bool =
       out.extend(["\n[Phase Time-Series (Tile 0)]", *(f"  [{b['t0_us']:6.1f}..{b['t1_us']:6.1f}us]  FPU={b['fpu_pct']:5.1f}%  UNP={b.get('unpack_pct', 0):5.1f}%  PACK={b.get('pack_pct', 0):4.1f}%  stall={b.get('stall_pct', 0):5.1f}%  NoC0_rd={b['noc0_rd_kib']:6.1f}K  NoC1_wr={b['noc1_wr_kib']:6.1f}K  TRISC1={b['trisc1_pc']}" for b in ts)])
     nrows = v.grid_rows if v else GRID_ROWS
     if grid and workers:
-      ncols = v.grid_cols if v else (max((i // nrows for i in workers), default=detect_grid().cols - 1) + 1)
+      ncols = v.grid_cols if v else (max((i // nrows for i in workers), default=P150.cols - 1) + 1)
       out.extend([f"\n[Worker FPU% Grid ({ncols}x{nrows})]", *("".join(f"{workers[i]['fpu_pct']:6.1f}%" if (i := x * nrows + y) in workers else "      ." for x in range(ncols)) for y in range(nrows))])
     elif show_workers and workers:
       out.extend(["\n[Per-Worker Live Metrics]", *(f"  w{wid:3} ({wid // nrows:2},{wid % nrows})  {wm['cycles']:9,d} cyc  FPU={wm['fpu_pct']:5.1f}%{f'  SFPU={wm['sfpu_pct']:5.1f}%' if 'sfpu_pct' in wm else ''}  UNP={wm.get('unpack_pct', 0):5.1f}%  PACK={wm.get('pack_pct', 0):4.1f}%  NoC0_rd={wm['noc0_rd_kib']:6.1f}K  NoC1_wr={wm['noc1_wr_kib']:6.1f}K" for wid in sorted(workers, key=lambda i: workers[i]["cycles"], reverse=True) for wm in (workers[wid],))])

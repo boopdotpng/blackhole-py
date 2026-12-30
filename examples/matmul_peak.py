@@ -26,7 +26,7 @@ def matmul_peak(g, a, b, *, slab=8, slab_first=None, slab_last=80, b_stages=5, a
   rows, rm, kt = a.shape[:-2]
   cols, rn, bk = b.shape[:-2]
   c = g.core
-  if (cols, rows) != c.grid.shape: raise ValueError(f"input grid {cols}x{rows} does not match {c.grid.label}")
+  if (cols, rows) != c.grid.shape: raise ValueError(f"input grid {cols}x{rows} does not match {c.grid.shape}")
   if a.dtype not in FORMATS or b.dtype not in FORMATS: raise TypeError("unsupported matmul input dtype")
   if kt != bk or a.shape[-2:] != (64, 16) or b.shape[-2:] != (16, 64): raise ValueError("expected matching K and 64x16 by 16x64 blocks")
   main = kt - slab_last - (slab_first or 0)
